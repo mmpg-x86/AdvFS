@@ -39,9 +39,9 @@ trap 'rm -rf "$WORK"' EXIT
 
 # Build a static-friendly minimal initramfs (copy shared libs for mkfs/advfsdb)
 INITRD_DIR="$WORK/initrd"
-mkdir -p "$INITRD_DIR"/{bin,sbin,dev,proc,sys,mnt/test,tmp,lib,lib64}
+mkdir -p "$INITRD_DIR"/{bin,sbin,dev,proc,sys,mnt/test,mnt/vdb,tmp,lib,lib64}
 cp "$(command -v busybox)" "$INITRD_DIR/bin/busybox"
-for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf; do
+for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc; do
 	ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
 cp "$KO_PATH" "$INITRD_DIR/advfs.ko"
@@ -117,6 +117,31 @@ rm /mnt/test/temp.txt || fail "unlink failed"
 sync
 mkfs_advfs -s 64m -d smokedom -f default /dev/vda && fail "mkfs overwrote a mounted device"
 
+# Copying the live device gives vdb the state a crash would leave: a journal
+# with committed records and no clean marker. After a reformat, the first
+# mount must not replay it.
+cat /dev/vda > /dev/vdb || fail "device copy failed"
+mkfs_advfs -s 64m -d smokedom -f default /dev/vdb || fail "reformat failed"
+dmesg -c >/tmp/dmesg.before
+mount -t advfs /dev/vdb /mnt/vdb || fail "mount after reformat failed"
+dmesg | grep -q "(vdb): log: [0-9]* pages" || fail "journal not set up on the reformatted volume"
+dmesg | grep "transactions found" && fail "reformatted volume replayed the old journal"
+log=$(dmesg | sed -n 's/.*log allocated \([0-9]*\) pages at block \([0-9]*\).*/\1 \2/p')
+umount /mnt/vdb || fail "umount after reformat failed"
+# Page 0 holds the clean marker; no old journal page may be left after it
+[ -n "$log" ] || fail "journal was not allocated"
+left=$(dd if=/dev/vdb bs=8192 skip=$((${log#* } + 1)) count=$((${log% *} - 1)) 2>/dev/null | tr -d '\000' | wc -c)
+[ "$left" = 0 ] || fail "$left stale bytes left in the new journal"
+
+# A volume smaller than its device must not use space past its own end
+tr '\000' 'Z' </dev/zero | dd of=/dev/vdb bs=8192 count=8192 iflag=fullblock 2>/dev/null
+mkfs_advfs -s 8m -d smokedom -f default /dev/vdb || fail "small format failed"
+mount -t advfs /dev/vdb /mnt/vdb || fail "mount of small volume failed"
+dd if=/dev/zero of=/mnt/vdb/fill bs=4096 count=4096 2>/dev/null && fail "16M fit on an 8M volume"
+sync
+umount /mnt/vdb || fail "umount of small volume failed"
+[ "$(dd if=/dev/vdb bs=8192 skip=1024 2>/dev/null | tr -d 'Z' | wc -c)" = 0 ] || fail "wrote past the end of the volume"
+
 echo "[5/7] umount + remount + verify persistence"
 umount /mnt/test || fail "umount 1 failed"
 mount -t advfs /dev/vda /mnt/test || fail "remount failed"
@@ -131,9 +156,9 @@ rmmod advfs || fail "rmmod failed"
 
 echo "[7/7] sanitizer dmesg scan"
 SAN_PAT="BUG:|WARNING:|KASAN:|UBSAN:|Oops:|Call Trace:|possible circular locking|inconsistent lock state|general protection|unable to handle|null-ptr-deref"
-if dmesg | grep -qE "$SAN_PAT"; then
+if { cat /tmp/dmesg.before; dmesg; } | grep -qE "$SAN_PAT"; then
 	echo "ADVFS_SMOKE_FAIL: kernel sanitizer/bug output detected"
-	dmesg | grep -E "$SAN_PAT" | head -n 40
+	{ cat /tmp/dmesg.before; dmesg; } | grep -E "$SAN_PAT" | head -n 40
 	poweroff -f
 	exit 1
 fi

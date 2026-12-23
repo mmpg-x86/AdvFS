@@ -340,6 +340,40 @@ int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
 /* ------------------------------------------------------------------ */
 
 /*
+ * Zero a newly allocated log extent. The blocks can hold the journal of an
+ * earlier filesystem, whose pages pass log_pg_is_valid() and would be
+ * replayed onto this one.
+ */
+static int advfs_log_zero_extent(struct advfs_volume *lv, uint32_t log_blk,
+    uint32_t log_pgs)
+{
+	advfs_log_pg_t *pg;
+	uint32_t p;
+	int err = 0;
+
+	if (!lv->io.write)
+		return -EIO;
+
+	pg = kzalloc(sizeof(*pg), GFP_KERNEL);
+	if (!pg)
+		return -ENOMEM;
+
+	for (p = 0; p < log_pgs; p++) {
+		if (lv->io.write(lv->io.ctx,
+		    (uint64_t)(log_blk + p) * ADVFS_PGSZ,
+		    pg, sizeof(*pg)) != ADVFS_E_OK) {
+			err = -EIO;
+			break;
+		}
+	}
+	kfree(pg);
+
+	if (!err && lv->io.flush && lv->io.flush(lv->io.ctx) != ADVFS_E_OK)
+		err = -EIO;
+	return err;
+}
+
+/*
  * advfs_log_init -- discover or allocate the operational log.
  *
  * Reads RBMT cell 3 for an existing log extent. If not found, allocates
@@ -430,6 +464,14 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 			    "advfs: no space for log, WAL disabled\n");
 			j->active = false;
 			return 0;
+		}
+
+		/* Must be on disk before RBMT cell 3 points at the extent */
+		rc = advfs_log_zero_extent(lv, log_blk, log_pgs);
+		if (rc) {
+			advfs_extent_free(sbi->sb, NULL, log_blk, log_pgs);
+			j->active = false;
+			return rc;
 		}
 
 		/* Update RBMT cell 3 with the new log extent */
