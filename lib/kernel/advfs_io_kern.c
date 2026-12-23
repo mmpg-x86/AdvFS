@@ -115,7 +115,11 @@ kern_flush(void *ctx)
 {
 	struct advfs_kern_ctx *kc = ctx;
 
-	return sync_blockdev(kc->bdev) ? ADVFS_E_IO : ADVFS_E_OK;
+	/* sync_blockdev() only waits for the writes to complete. They can
+	 * still sit in a volatile device cache, so flush that as well. */
+	if (sync_blockdev(kc->bdev) || blkdev_issue_flush(kc->bdev))
+		return ADVFS_E_IO;
+	return ADVFS_E_OK;
 }
 
 void
