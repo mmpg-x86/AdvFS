@@ -20,12 +20,21 @@
 
 static int advfs_read_folio(struct file *file, struct folio *folio)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+	iomap_bio_read_folio(folio, &advfs_iomap_ops);
+	return 0;
+#else
 	return iomap_read_folio(folio, &advfs_iomap_ops);
+#endif
 }
 
 static void advfs_readahead(struct readahead_control *rac)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+	iomap_bio_readahead(rac, &advfs_iomap_ops);
+#else
 	iomap_readahead(rac, &advfs_iomap_ops);
+#endif
 }
 
 const struct address_space_operations advfs_aops = {
@@ -75,9 +84,12 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		return ret;
 	}
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+	ret = iomap_file_buffered_write(iocb, from, &advfs_iomap_ops, NULL,
+	    NULL);
+#else
 	ret = iomap_file_buffered_write(iocb, from, &advfs_iomap_ops, NULL);
-	if (ret > 0)
-		iocb->ki_pos += ret;
+#endif
 
 	return generic_write_sync(iocb, ret);
 }
@@ -97,7 +109,11 @@ static vm_fault_t advfs_page_mkwrite(struct vm_fault *vmf)
 	/* page_mkwrite MUST NOT acquire alloc_lock — self-deadlock
 	 * possible via copy_from_user page fault in write path.
 	 * See DP-2.L Rule R7. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+	return iomap_page_mkwrite(vmf, &advfs_iomap_ops_noalloc, NULL);
+#else
 	return iomap_page_mkwrite(vmf, &advfs_iomap_ops_noalloc);
+#endif
 }
 
 static const struct vm_operations_struct advfs_file_vm_ops = {

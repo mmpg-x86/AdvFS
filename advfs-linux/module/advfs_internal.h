@@ -13,6 +13,7 @@
 #define _ADVFS_INTERNAL_H_
 
 #include <linux/fs.h>
+#include <linux/version.h>
 #include <linux/slab.h>
 #include <linux/rcupdate.h>
 #include <linux/buffer_head.h>

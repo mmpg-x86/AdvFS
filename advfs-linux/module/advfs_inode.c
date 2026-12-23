@@ -45,7 +45,9 @@ void advfs_evict_inode(struct inode *inode)
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 
 	truncate_inode_pages_final(&inode->i_data);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0)
 	invalidate_inode_buffers(inode);
+#endif
 
 	/* When nlink drops to 0, free the file's on-disk resources:
 	 * SBM blocks (extent data) and tag directory slot.
@@ -984,16 +986,18 @@ static int advfs_fill_inode(struct inode *inode)
 			prim_cnt = ADVFS_BMT_XTNTS;
 
 		{
+			uint32_t alloc_cnt = max_t(uint32_t, prim_cnt,
+			    ADVFS_BMT_XTNTS);
 			advfs_kern_extent_t *init_xt;
 
 			/* fill_inode is pre-publish (before unlock_new_inode),
-			 * so no concurrent RCU readers exist. krealloc in
-			 * chain walk below is safe for the same reason.
-			 * Post-publish growth uses kmalloc + kfree_rcu
-			 * (see advfs_kern_extent_add). */
-			init_xt = kmalloc(
-			    prim_cnt * sizeof(advfs_kern_extent_t),
-			    GFP_NOFS);
+			 * so no concurrent RCU readers exist. Always allocate
+			 * at least ADVFS_BMT_XTNTS (2) slots so the first
+			 * write in advfs_iomap_begin (which populates xt[0]
+			 * and terminator xt[1]) never overflows a 1-slot
+			 * empty-file allocation. */
+			init_xt = kcalloc(alloc_cnt,
+			    sizeof(advfs_kern_extent_t), GFP_NOFS);
 			if (!init_xt) {
 				mutex_unlock(&sbi->scratch_lock);
 				return -ENOMEM;
@@ -1008,8 +1012,8 @@ static int advfs_fill_inode(struct inode *inode)
 			}
 
 			rcu_assign_pointer(ii->xt, init_xt);
+			ii->xt_capacity = alloc_cnt;
 		}
-		ii->xt_capacity = prim_cnt;
 		ii->xt_count = prim_cnt;
 	}
 
@@ -1294,7 +1298,11 @@ struct inode *advfs_iget(struct super_block *sb, advfs_tag_t tag)
 	    advfs_inode_set, &arg);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+	if (!(inode_state_read_once(inode) & I_NEW))
+#else
 	if (!(inode->i_state & I_NEW))
+#endif
 		return inode;
 
 	err = advfs_fill_inode(inode);

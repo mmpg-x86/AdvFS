@@ -102,8 +102,8 @@ static struct dentry *advfs_lookup(struct inode *dir, struct dentry *dentry,
 
 		err = advfs_read_dir_page(dir, pg, page_buf);
 		if (err) {
-			advfs_warn(sb, "dir page %u read failed for ino %lu\n",
-			    pg, dir->i_ino);
+			advfs_warn(sb, "dir page %u read failed for ino %llu\n",
+			    pg, (unsigned long long)dir->i_ino);
 			continue;
 		}
 
@@ -1768,8 +1768,13 @@ out_ok:
 /* advfs_mkdir / advfs_rmdir                                          */
 /* ------------------------------------------------------------------ */
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+static struct dentry *advfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode)
+#else
 static int advfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode)
+#endif
 {
 	int err = advfs_create(idmap, dir, dentry, mode | S_IFDIR, false);
 
@@ -1781,7 +1786,11 @@ static int advfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 		mark_inode_dirty(inode);
 		mark_inode_dirty(dir);
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+	return err ? ERR_PTR(err) : NULL;
+#else
 	return err;
+#endif
 }
 
 static bool advfs_dir_is_empty(struct inode *dir)

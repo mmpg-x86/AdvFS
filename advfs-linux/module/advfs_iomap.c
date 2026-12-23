@@ -99,6 +99,23 @@ static int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 				    rcu_dereference_protected(ii->xt,
 				    lockdep_is_held(&ii->xt_lock));
 
+				if (unlikely(ii->xt_capacity < 2)) {
+					advfs_kern_extent_t *grown;
+
+					grown = kcalloc(2, sizeof(*grown),
+					    GFP_NOFS);
+					if (!grown) {
+						mutex_unlock(&ii->xt_lock);
+						advfs_extent_free_vol(sb, vol,
+						    NULL, new_vdblk, 1);
+						return -ENOMEM;
+					}
+					rcu_assign_pointer(ii->xt, grown);
+					ii->xt_capacity = 2;
+					kfree_rcu_mightsleep(xt);
+					xt = grown;
+				}
+
 				xt[0].bfPage = fob;
 				xt[0].vdBlk = new_vdblk;
 				xt[0].vdIndex = vol->vd_index;
@@ -181,8 +198,8 @@ noncontiguous:
 		vol = advfs_extent_volume(sbi, extent_vd);
 		if (!vol) {
 			advfs_corrupt(sb,
-			    "ino %lu: corrupt vdIndex %u in extent\n",
-			    inode->i_ino, extent_vd);
+			    "ino %llu: corrupt vdIndex %u in extent\n",
+			    (unsigned long long)inode->i_ino, extent_vd);
 			return -EUCLEAN;
 		}
 		iomap->bdev = vol->bdev;
@@ -239,6 +256,40 @@ const struct iomap_ops advfs_iomap_ops_noalloc = {
 /* writeback                                                          */
 /* ------------------------------------------------------------------ */
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+static ssize_t advfs_writeback_range(struct iomap_writepage_ctx *wpc,
+    struct folio *folio, u64 offset, unsigned int len, u64 end_pos)
+{
+	if (offset < wpc->iomap.offset ||
+	    offset >= wpc->iomap.offset + wpc->iomap.length) {
+		int err;
+
+		err = advfs_iomap_begin(wpc->inode, offset, len, 0,
+		    &wpc->iomap, NULL);
+		if (err)
+			return err;
+	}
+
+	return iomap_add_to_ioend(wpc, folio, offset, end_pos, len);
+}
+
+static const struct iomap_writeback_ops advfs_writeback_ops = {
+	.writeback_range  = advfs_writeback_range,
+	.writeback_submit = iomap_ioend_writeback_submit,
+};
+
+int advfs_writepages(struct address_space *mapping,
+    struct writeback_control *wbc)
+{
+	struct iomap_writepage_ctx wpc = {
+		.inode = mapping->host,
+		.wbc   = wbc,
+		.ops   = &advfs_writeback_ops,
+	};
+
+	return iomap_writepages(&wpc);
+}
+#else
 static int advfs_map_blocks(struct iomap_writepage_ctx *wpc,
     struct inode *inode, loff_t offset, unsigned int len)
 {
@@ -260,3 +311,4 @@ int advfs_writepages(struct address_space *mapping,
 
 	return iomap_writepages(mapping, wbc, &wpc, &advfs_writeback_ops);
 }
+#endif

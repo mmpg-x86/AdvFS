@@ -93,7 +93,7 @@ int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
 	return 0;
 }
 
-int advfs_log_write_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
+static int advfs_log_write_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
     advfs_log_pg_t *pg)
 {
 	struct advfs_volume *lv = advfs_log_vol(sbi);

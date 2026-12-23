@@ -529,8 +529,8 @@ advfs_migrate_inode_extents(struct super_block *sb, struct inode *inode,
 restart:
 	if (++restarts > ADVFS_MIGRATE_MAX_RESTARTS) {
 		mutex_unlock(&ii->xt_lock);
-		advfs_err(sb, "migrate inode %lu: restart limit exceeded\n",
-		    inode->i_ino);
+		advfs_err(sb, "migrate inode %llu: restart limit exceeded\n",
+		    (unsigned long long)inode->i_ino);
 		return -ELOOP;
 	}
 	for (i = 0; i + 1 < ii->xt_count; i++) {
