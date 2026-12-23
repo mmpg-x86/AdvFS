@@ -23,6 +23,7 @@
 #define _ADVFS_ODS_DIR_H_
 
 #include "ods.h"
+#include "ods_endian.h"
 
 /*
  * ADVFS_DIR_ENTRY_TAG_OFF(namecount)

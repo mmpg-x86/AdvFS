@@ -433,14 +433,14 @@ test_group5(int fd, const advfs_bmt_page_t *rbmt, uint32_t *out_tag_blk)
 		    tdir.tpPgHdr.nextFreeMap);
 	}
 
-	/* numAllocTMaps == 1 (default fileset slot is allocated) */
-	if (tdir.tpPgHdr.numAllocTMaps != 1) {
+	/* numAllocTMaps == 2 (default fileset + root dir slots allocated) */
+	if (tdir.tpPgHdr.numAllocTMaps != 2) {
 		fprintf(stderr,
-		    "  FAIL: numAllocTMaps=%u want 1\n",
+		    "  FAIL: numAllocTMaps=%u want 2\n",
 		    tdir.tpPgHdr.numAllocTMaps);
 		failures++;
 	} else {
-		fprintf(stderr, "  PASS: numAllocTMaps=1\n");
+		fprintf(stderr, "  PASS: numAllocTMaps=2\n");
 	}
 
 	/* Slot 0 is the free-list anchor: freeListHead > 0 */
