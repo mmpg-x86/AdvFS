@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# post-commit: start a sashiko review of the new commit in the background.
+# Reports go to _localreviews/sashiko/ (gitignored). Enable with: make hooks
+# Skip once: SASHIKO_SKIP=1 git commit ...   (git push will still require a review)
+[ "${SASHIKO_SKIP:-0}" = 1 ] && exit 0
+
+root=$(git rev-parse --show-toplevel)
+gitdir=$(git rev-parse --git-dir)
+
+# Not during a rebase: every replayed commit would start a review. Reviews are
+# keyed by patch-id, so unchanged commits keep theirs; pre-push catches the rest.
+if [ -d "$gitdir/rebase-merge" ] || [ -d "$gitdir/rebase-apply" ]; then
+	exit 0
+fi
+
+if ! command -v "${SASHIKO_BIN:-sashiko}" >/dev/null 2>&1; then
+	echo "sashiko: not installed, commit not reviewed (git push will refuse it)" >&2
+	exit 0
+fi
+
+sha=$(git rev-parse HEAD)
+short=$(git rev-parse --short=12 HEAD)
+mkdir -p "$root/_localreviews/sashiko/logs"
+log="$root/_localreviews/sashiko/logs/$short.hook.log"
+nohup "$root/scripts/sashiko-review.sh" "$sha" >"$log" 2>&1 </dev/null &
+echo "sashiko: reviewing $short in the background (log: _localreviews/sashiko/logs/$short.hook.log)"

@@ -1,0 +1,24 @@
+# xfstests-exclude.txt — Tests excluded for unsupported AdvFS features
+# Format: one test per line (e.g., generic/001)
+# Lines starting with # are comments
+#
+# This file is committed to the repo. To update:
+#   1. Run test_xfstests_p0.sh without excludes
+#   2. Categorize failures as "bug" vs "unsupported feature"
+#   3. Add "unsupported feature" tests here with a comment
+#   4. File bugs for real failures
+#
+# Exclusion categories:
+#   XATTR    — extended attributes (Phase 5.1)
+#   FALLOCATE — fallocate(2) not implemented
+#   ODIRECT  — O_DIRECT not wired in advfs_file_fops
+#   QUOTA    — quotas not implemented (Phase 5.3)
+#   ACL      — POSIX ACLs not implemented (Phase 5.4)
+#   FIEMAP   — fiemap ioctl not implemented
+#   SYMLINK  — symlink creation not implemented
+#   REFLINK  — reflink/clone not implemented (Phase 5.2)
+#   TMPFILE  — O_TMPFILE not supported
+#   RENAME   — RENAME_EXCHANGE/RENAME_WHITEOUT not supported
+#
+# Run ./test_xfstests_p0.sh to verify. Failed tests NOT in this file
+# are real bugs that need kernel fixes.

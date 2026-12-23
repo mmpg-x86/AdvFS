@@ -1,0 +1,61 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# mkfs.advfs -- xfstests-compatible wrapper for mkfs_advfs
+#
+# xfstests calls: mkfs.advfs <device>
+# This wrapper calls mkfs_advfs with proper arguments.
+#
+# Install: sudo install -m755 mkfs.advfs /usr/local/sbin/mkfs.advfs
+#          sudo ln -sf $(pwd)/mkfs_advfs /usr/local/sbin/mkfs_advfs
+
+set -e
+
+MKFS_DIR="$(cd "$(dirname "$0")" && pwd)"
+MKFS="$MKFS_DIR/mkfs_advfs"
+
+if [ ! -x "$MKFS" ]; then
+	echo "mkfs.advfs: mkfs_advfs not found at $MKFS" >&2
+	exit 1
+fi
+
+if [ $# -lt 1 ]; then
+	echo "usage: mkfs.advfs <device|file>" >&2
+	exit 1
+fi
+
+DEVICE="$1"
+shift
+
+# mkfs_advfs uses ftruncate() internally, which fails on block devices.
+# For loop devices: format the backing file directly.
+# For real block devices: format a temp file and dd onto the device.
+if [ -b "$DEVICE" ]; then
+	SIZE_BYTES=$(/sbin/blockdev --getsize64 "$DEVICE" 2>/dev/null || echo "0")
+	SIZE_MB=$((SIZE_BYTES / 1048576))
+	[ "$SIZE_MB" -lt 2 ] && SIZE_MB=2
+
+	# Check if it's a loop device with a backing file
+	BACKING=$(/sbin/losetup -n -O BACK-FILE "$DEVICE" 2>/dev/null | tr -d '[:space:]')
+	if [ -n "$BACKING" ] && [ -f "$BACKING" ]; then
+		exec "$MKFS" -s "${SIZE_MB}m" -d default -f default "$BACKING"
+	fi
+
+	# Real block device: format temp file, dd onto device
+	TMPIMG=$(mktemp /tmp/advfs-mkfs-XXXXXX.img)
+	trap "rm -f $TMPIMG" EXIT
+	"$MKFS" -s "${SIZE_MB}m" -d default -f default "$TMPIMG"
+	dd if="$TMPIMG" of="$DEVICE" bs=1M 2>/dev/null
+	exit $?
+fi
+
+# For existing files, detect size
+if [ -f "$DEVICE" ]; then
+	SIZE_BYTES=$(stat -c %s "$DEVICE" 2>/dev/null || echo "0")
+	if [ "$SIZE_BYTES" -gt 0 ]; then
+		SIZE_MB=$((SIZE_BYTES / 1048576))
+		[ "$SIZE_MB" -lt 2 ] && SIZE_MB=2
+		exec "$MKFS" -s "${SIZE_MB}m" -d default -f default "$DEVICE"
+	fi
+fi
+
+exec "$MKFS" -d default -f default "$@" "$DEVICE"

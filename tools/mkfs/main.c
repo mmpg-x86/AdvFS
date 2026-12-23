@@ -1,0 +1,1206 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * mkfs_advfs -- create a single-volume AdvFS ODS v4 image
+ *
+ * Usage: mkfs_advfs [-s size[kmg]] [-b blksz] [-d domain] [-f fileset] <image>
+ *
+ * Implements the V4 disk initialisation sequence from:
+ *   src/sys/external/gpl2/msfs/dist/bs/bs_init.c  (bs_disk_init)
+ *
+ * Rules:
+ *   - All on-disk structs come from include/advfs/ods.h ONLY
+ *   - Every write is immediately read back and validated
+ *   - I/O goes through advfs_io_ops_t; no direct read()/write() calls
+ *   - No malloc for page buffers -- fixed-size stack buffers
+ */
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <errno.h>
+
+#include "advfs/ods.h"
+#include "advfs/ods_validate.h"
+#include "advfs/ods_endian.h"
+#include "advfs/ods_dir.h"
+#include "advfs/advfs_io.h"
+#include "advfs_io_posix.h"
+#include "advfs/advfs_errno.h"
+
+/* ------------------------------------------------------------------ */
+/* Local constants matching bs_init.c                                 */
+/* ------------------------------------------------------------------ */
+
+/* Storage cluster size for V4 (BS_CLUSTSIZE in bs_sbm.h) */
+#define MK_STG_CLUSTER		16U
+
+/* Initial page counts (INIT_*_PGS in bs_init.c) */
+#define MK_INIT_RBMT_PGS	1U
+#define MK_INIT_BMT_PGS		20U
+#define MK_INIT_TAGDIR_PGS	1U
+
+/* Percent into volume where SBM is placed (metaPhysLocPct) */
+#define MK_META_PCT		40U
+
+/* SBM page geometry (from bs_ods.h SBM_LONGS_PG / SBM_BITS_PG) */
+#define MK_SBM_LONGS_PG		((ADVFS_PGSZ - 8U) / 4U)	/* 2046 */
+#define MK_SBM_BITS_PG		(MK_SBM_LONGS_PG * 32U)	/* 65472 */
+
+/* RBMT reserved cell (BSPG_CELLS - 1) */
+#define MK_RBMT_RSVD_CELL	(ADVFS_BSPG_CELLS - 1U)		/* 27 */
+
+/* First free RBMT cell after reserved ones */
+#define MK_BFM_RSVD_CELLS	7U
+
+/* Default service class (defServiceClass = 1 in ms_public.c) */
+#define MK_DEF_SVC_CLASS	1U
+
+/* Boot blocks region (bootBlks = 32 in bs_init.c) */
+#define MK_BOOT_BLKS		32U
+
+/* Default log size pages (ADVFS_LOG_DEF_PGS) */
+#define MK_LOG_DEF_PGS		ADVFS_LOG_DEF_PGS
+
+/* Default bmtXtntPgs minimum (BS_BMT_XPND_PGS = 128 in bs_bmt.h) */
+#define MK_BMT_XPND_PGS		128U
+
+/* staticRootTagDirTag = { .num = -BFM_BFSDIR, .seq = 0 } (ms_privates.c) */
+#define MK_ROOT_TAG_NUM		((uint32_t)(-2))	/* -(BFM_BFSDIR=2) */
+#define MK_ROOT_TAG_SEQ		0U
+
+/* BS_BFTAG_RSVD_INIT(tag, vdIndex, bfm): tag.num = -(vdIndex), tag.seq = bfm */
+#define MK_RSVD_TAG_NUM(vdi)	((uint32_t)(-(int32_t)(vdi)))
+
+/* ------------------------------------------------------------------ */
+/* POSIX I/O backend                                                   */
+/* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* bmtr helpers -- write typed records into an mcell's bsMR0 array    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * bmtr_ptr -- return pointer to the terminal NIL record in a cell.
+ * bCnt in the OG code = sizeof(body) + sizeof(bsMRT).
+ * Advance = roundup(bCnt, 4).
+ */
+static uint8_t *
+bmtr_ptr(advfs_mcell_t *mc)
+{
+	advfs_mcell_rec_t hdr;
+	uint8_t *p = mc->bsMR0;
+	uint8_t *end = mc->bsMR0 + ADVFS_BSC_R_SZ;
+	size_t step;
+
+	while (p + sizeof(hdr) <= end) {
+		memcpy(&hdr, p, sizeof(hdr));
+		if (hdr.type == ADVFS_BSR_NIL)
+			return p;
+		if (hdr.bCnt < sizeof(hdr))
+			return NULL;
+		step = ((size_t)hdr.bCnt + 3U) & ~3U;
+		p += step;
+	}
+	return NULL;
+}
+
+/*
+ * bmtr_put -- append a typed record to an mcell.
+ * body_sz is the size of the body ONLY (excluding the 4-byte header).
+ * Returns pointer to zeroed body area, or NULL if no space.
+ * bCnt = body_sz + sizeof(advfs_mcell_rec_t).
+ */
+static void *
+bmtr_put(advfs_mcell_t *mc, uint8_t type, uint16_t body_sz)
+{
+	advfs_mcell_rec_t hdr;
+	uint8_t *p = bmtr_ptr(mc);
+	size_t advance;
+	uint8_t *body;
+	uint8_t *next_nil;
+
+	if (p == NULL)
+		return NULL;
+
+	advance = ((size_t)(sizeof(hdr) + body_sz) + 3U) & ~3U;
+	if (p + advance + sizeof(hdr) > mc->bsMR0 + ADVFS_BSC_R_SZ)
+		return NULL;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.bCnt    = (uint16_t)(body_sz + (uint16_t)sizeof(hdr));
+	hdr.type    = type;
+	hdr.version = 0;
+	memcpy(p, &hdr, sizeof(hdr));
+
+	body = p + sizeof(hdr);
+	memset(body, 0, body_sz);
+
+	next_nil = p + advance;
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.bCnt = (uint16_t)sizeof(hdr);
+	hdr.type = ADVFS_BSR_NIL;
+	memcpy(next_nil, &hdr, sizeof(hdr));
+
+	return body;
+}
+
+/* ------------------------------------------------------------------ */
+/* roundup helper (integer)                                            */
+/* ------------------------------------------------------------------ */
+static uint32_t
+mk_roundup(uint32_t v, uint32_t align)
+{
+	return (v + align - 1U) & ~(align - 1U);
+}
+
+/* ------------------------------------------------------------------ */
+/* SBM page structure (bsStgBmT from bs_ods.h -- not in our ods.h)   */
+/* ------------------------------------------------------------------ */
+typedef struct mk_sbm_pg {
+	uint32_t lgSqNm;
+	uint32_t xor_val;
+	uint32_t mapInt[MK_SBM_LONGS_PG];
+} mk_sbm_pg_t;
+
+typedef char mk_sbm_sz_chk[sizeof(mk_sbm_pg_t) == ADVFS_PGSZ ? 1 : -1];
+
+/*
+ * mk_sbm_set_bits -- set bits [bit_off .. bit_off+bit_cnt-1] in an SBM page.
+ * Mirrors sbm_set_pg_bits() from bs_sbm.c.
+ */
+static void
+mk_sbm_set_bits(mk_sbm_pg_t *pg, uint32_t bit_off, uint32_t bit_cnt)
+{
+	uint32_t end_bit;
+	uint32_t first_word, last_word, word_bit;
+	uint32_t mask;
+	uint32_t i;
+	const uint32_t all_set = 0xFFFFFFFFU;
+
+	if (bit_cnt == 0)
+		return;
+
+	end_bit    = bit_off + bit_cnt - 1U;
+	first_word = bit_off / 32U;
+	last_word  = end_bit / 32U;
+	word_bit   = first_word * 32U;
+
+	mask = all_set << (bit_off - word_bit);
+
+	if (first_word == last_word) {
+		mask &= all_set >> (word_bit + 31U - end_bit);
+		pg->mapInt[first_word] |= mask;
+		pg->xor_val ^= mask;
+		return;
+	}
+
+	pg->mapInt[first_word] |= mask;
+	pg->xor_val ^= mask;
+
+	for (i = first_word + 1U; i < last_word; i++) {
+		pg->mapInt[i] = all_set;
+		pg->xor_val ^= all_set;
+	}
+
+	word_bit = last_word * 32U;
+	mask = all_set >> (word_bit + 31U - end_bit);
+	pg->mapInt[last_word] |= mask;
+	pg->xor_val ^= mask;
+}
+
+/* ------------------------------------------------------------------ */
+/* Page layout parameters (computed from volume size)                 */
+/* ------------------------------------------------------------------ */
+typedef struct mk_layout {
+	uint32_t vd_blk_cnt;
+	uint32_t rbmt_first;
+	uint32_t rbmt_blks;
+	uint32_t bmt_first;
+	uint32_t bmt_blks;
+	uint32_t boot_first;
+	uint32_t boot_blks;
+	uint32_t tag_first;
+	uint32_t tag_blks;
+	uint32_t rootdir_first;
+	uint32_t rootdir_blks;
+	uint32_t sbm_first;
+	uint32_t sbm_blks;
+	uint32_t sbm_pgs;
+} mk_layout_t;
+
+static void
+mk_compute_layout(uint32_t vd_blk_cnt, mk_layout_t *L)
+{
+	uint32_t num_clusters, sbm_pgs;
+
+	L->vd_blk_cnt = vd_blk_cnt;
+
+	L->rbmt_first = MSFS_RESERVED_BLKS;
+	L->rbmt_blks  = mk_roundup(ADVFS_PGSZ_IN_BLKS * MK_INIT_RBMT_PGS,
+	    MK_STG_CLUSTER);
+
+	L->bmt_first  = L->rbmt_first + L->rbmt_blks;
+	L->bmt_blks   = mk_roundup(ADVFS_PGSZ_IN_BLKS * MK_INIT_BMT_PGS,
+	    MK_STG_CLUSTER);
+
+	L->boot_first = L->bmt_first + L->bmt_blks;
+	L->boot_blks  = MK_BOOT_BLKS;
+
+	L->tag_first  = L->boot_first + L->boot_blks;
+	L->tag_blks   = mk_roundup(ADVFS_PGSZ_IN_BLKS * MK_INIT_TAGDIR_PGS,
+	    MK_STG_CLUSTER);
+
+	L->rootdir_first = L->tag_first + L->tag_blks;
+	L->rootdir_blks  = mk_roundup(ADVFS_PGSZ_IN_BLKS, MK_STG_CLUSTER);
+
+	L->sbm_first = mk_roundup((vd_blk_cnt / 100U) * MK_META_PCT,
+	    MK_STG_CLUSTER);
+	if (L->sbm_first < L->rootdir_first + L->rootdir_blks)
+		L->sbm_first = L->rootdir_first + L->rootdir_blks;
+
+	/*
+	 * Each SBM cluster covers stg_cluster * 512 bytes = ADVFS_PGSZ bytes
+	 * = 1 AdvFS page.  So num_clusters = num pages = vd_blk_cnt.
+	 *
+	 * Historical bug: this was vd_blk_cnt / MK_STG_CLUSTER, which
+	 * double-divided (vd_blk_cnt is already in page units, MK_STG_CLUSTER
+	 * is in 512B-block units).  That made the SBM 16× too small, causing
+	 * ENOSPC after the kernel capped total_clusters to the actual volume
+	 * size.  Fixed 2026-04-05.
+	 */
+	num_clusters = vd_blk_cnt;
+	sbm_pgs = (num_clusters + MK_SBM_BITS_PG - 1U) / MK_SBM_BITS_PG;
+	if (sbm_pgs == 0)
+		sbm_pgs = 1U;
+	L->sbm_pgs  = sbm_pgs;
+	L->sbm_blks = mk_roundup(ADVFS_PGSZ_IN_BLKS * sbm_pgs, MK_STG_CLUSTER);
+}
+
+/* ------------------------------------------------------------------ */
+/* write_fake_sb -- block 16: domain_root + MSFS_MAGIC + vol_member   */
+/* ------------------------------------------------------------------ */
+static int
+write_fake_sb(advfs_io_ops_t *io, const mk_layout_t *L,
+    const advfs_domain_id_t *dom_id, const advfs_uuid_t *dom_uuid)
+{
+	uint8_t page[ADVFS_PGSZ];
+	uint8_t verify[ADVFS_PGSZ];
+	advfs_domain_root_t *root;
+	advfs_vol_member_t  *member;
+	uint64_t off;
+	uint32_t magic;
+
+	memset(page, 0, sizeof(page));
+
+	root = (advfs_domain_root_t *)(void *)&page[ADVFS_DOMAIN_ROOT_OFF];
+	root->magic       = MSFS_MAGIC;
+	root->ods_version = BFD_ODS_LAST_VERSION;
+	root->domain_id   = *dom_id;
+	root->domain_uuid = *dom_uuid;
+	root->rbmt_blk    = MSFS_RESERVED_BLKS;
+	root->vd_count    = 1;
+	root->flags       = 0;
+	root->crc32c      = advfs_crc32c(root,
+	    offsetof(advfs_domain_root_t, crc32c));
+
+	magic = MSFS_MAGIC;
+	memcpy(&page[MSFS_MAGIC_OFFSET], &magic, sizeof(magic));
+
+	member = (advfs_vol_member_t *)(void *)&page[ADVFS_VOL_MEMBER_TBL_OFF];
+	member->vdIndex    = 1;
+	member->state      = ADVFS_VD_MOUNTED;
+	member->vdBlkCnt   = L->vd_blk_cnt;
+	member->stgCluster = MK_STG_CLUSTER;
+	member->vdMntId    = *dom_id;
+
+	off = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
+	if (io->write(io->ctx, off, page, ADVFS_PGSZ) != 0) {
+		fprintf(stderr, "mkfs_advfs: write fake-sb failed\n");
+		return -1;
+	}
+	if (io->read(io->ctx, off, verify, ADVFS_PGSZ) != 0) {
+		fprintf(stderr, "mkfs_advfs: read-back fake-sb failed\n");
+		return -1;
+	}
+	if (advfs_domain_root_validate(
+	    (const advfs_domain_root_t *)(const void *)verify) != ADVFS_E_OK) {
+		fprintf(stderr, "mkfs_advfs: domain_root validate failed\n");
+		return -1;
+	}
+	if (advfs_vol_member_validate(
+	    (const advfs_vol_member_t *)(const void *)
+	    &verify[ADVFS_VOL_MEMBER_TBL_OFF],
+	    (uint64_t)L->vd_blk_cnt) != ADVFS_E_OK) {
+		fprintf(stderr, "mkfs_advfs: vol_member validate failed\n");
+		return -1;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* init_nil -- place a NIL terminator at start of bsMR0               */
+/* ------------------------------------------------------------------ */
+static void
+init_nil(advfs_mcell_t *mc)
+{
+	advfs_mcell_rec_t hdr;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.bCnt = (uint16_t)sizeof(hdr);
+	hdr.type = ADVFS_BSR_NIL;
+	memcpy(mc->bsMR0, &hdr, sizeof(hdr));
+}
+
+/* ------------------------------------------------------------------ */
+/* write_rbmt -- RBMT page 0 at block 32                              */
+/* ------------------------------------------------------------------ */
+static int
+write_rbmt(advfs_io_ops_t *io, const mk_layout_t *L,
+    const advfs_domain_id_t *dom_id)
+{
+	advfs_bmt_page_t page;
+	advfs_bmt_page_t verify;
+	advfs_mcell_t   *mc;
+	advfs_extent_rec_t *xr;
+	advfs_vol_attr_t    *va;
+	advfs_domain_attr_t  *da;
+	advfs_domain_mattr_t *dm;
+	uint64_t off;
+	uint32_t i;
+
+	memset(&page, 0, sizeof(page));
+	page.megaVersion  = BFD_ODS_LAST_VERSION;
+	page.pageId       = 0;
+	page.nextFreePg   = 0;
+	/* bmt_init_page for RBMT uses numMcells = BSPG_CELLS-1 = 27 */
+	page.freeMcellCnt = ADVFS_BSPG_CELLS - 1U;
+	page.nextfreeMCId.cell = 0;
+	page.nextfreeMCId.page = 0;
+
+	/* Chain cells 0-26; cell 26 points to {0,0}; cell 27 separate */
+	for (i = 0; i < ADVFS_BSPG_CELLS - 1U; i++) {
+		init_nil(&page.bsMCA[i]);
+		page.bsMCA[i].nextMCId.cell = i + 1U;
+		page.bsMCA[i].nextMCId.page = 0;
+	}
+	page.bsMCA[ADVFS_BSPG_CELLS - 2U].nextMCId.cell = 0;
+	page.bsMCA[ADVFS_BSPG_CELLS - 2U].nextMCId.page = 0;
+
+	/* ---- Cell 0: BFM_RBMT ---------------------------------------- */
+	mc = &page.bsMCA[0];
+	mc->tag.num      = MK_RSVD_TAG_NUM(1);
+	mc->tag.seq      = 0;
+	mc->bfSetTag.num = MK_ROOT_TAG_NUM;
+	mc->bfSetTag.seq = MK_ROOT_TAG_SEQ;
+	mc->linkSegment  = 0;
+	mc->nextVdIndex  = 1;
+	mc->nextMCId.cell = 6;
+	mc->nextMCId.page = 0;
+
+	xr = (advfs_extent_rec_t *)bmtr_put(mc, ADVFS_BSR_XTNTS,
+	    (uint16_t)sizeof(*xr));
+	if (xr == NULL) { fprintf(stderr, "mkfs_advfs: RBMT xtnt\n"); return -1; }
+	xr->type              = ADVFS_BSXMT_APPEND;
+	xr->blksPerPage       = ADVFS_PGSZ_IN_BLKS;
+	xr->firstXtnt.mcellCnt = 1;
+	xr->firstXtnt.xCnt    = 2;
+	xr->firstXtnt.bsXA[0].bfPage = 0;
+	xr->firstXtnt.bsXA[0].vdBlk  = L->rbmt_first;
+	xr->firstXtnt.bsXA[1].bfPage = MK_INIT_RBMT_PGS;
+	xr->firstXtnt.bsXA[1].vdBlk  = ADVFS_XTNT_TERM;
+
+	/* ---- Cell 1: BFM_SBM ----------------------------------------- */
+	mc = &page.bsMCA[1];
+	mc->tag.num      = MK_RSVD_TAG_NUM(1);
+	mc->tag.seq      = 1;
+	mc->bfSetTag.num = MK_ROOT_TAG_NUM;
+	mc->bfSetTag.seq = MK_ROOT_TAG_SEQ;
+
+	xr = (advfs_extent_rec_t *)bmtr_put(mc, ADVFS_BSR_XTNTS,
+	    (uint16_t)sizeof(*xr));
+	if (xr == NULL) { fprintf(stderr, "mkfs_advfs: SBM xtnt\n"); return -1; }
+	xr->type              = ADVFS_BSXMT_APPEND;
+	xr->blksPerPage       = ADVFS_PGSZ_IN_BLKS;
+	xr->firstXtnt.mcellCnt = 1;
+	xr->firstXtnt.xCnt    = 2;
+	xr->firstXtnt.bsXA[0].bfPage = 0;
+	xr->firstXtnt.bsXA[0].vdBlk  = L->sbm_first;
+	xr->firstXtnt.bsXA[1].bfPage = L->sbm_pgs;
+	xr->firstXtnt.bsXA[1].vdBlk  = ADVFS_XTNT_TERM;
+
+	/* ---- Cell 2: BFM_BFSDIR -------------------------------------- */
+	mc = &page.bsMCA[2];
+	/* tag = BS_BFTAG_RSVD_INIT(vdIndex=1, BFM_BFSDIR=2) */
+	mc->tag.num      = MK_RSVD_TAG_NUM(1);
+	mc->tag.seq      = 2;
+	mc->bfSetTag.num = MK_ROOT_TAG_NUM;
+	mc->bfSetTag.seq = MK_ROOT_TAG_SEQ;
+
+	xr = (advfs_extent_rec_t *)bmtr_put(mc, ADVFS_BSR_XTNTS,
+	    (uint16_t)sizeof(*xr));
+	if (xr == NULL) { fprintf(stderr, "mkfs_advfs: BFSDIR xtnt\n"); return -1; }
+	xr->type              = ADVFS_BSXMT_APPEND;
+	xr->blksPerPage       = ADVFS_PGSZ_IN_BLKS;
+	xr->firstXtnt.mcellCnt = 1;
+	xr->firstXtnt.xCnt    = 2;
+	xr->firstXtnt.bsXA[0].bfPage = 0;
+	xr->firstXtnt.bsXA[0].vdBlk  = L->tag_first;
+	xr->firstXtnt.bsXA[1].bfPage = MK_INIT_TAGDIR_PGS;
+	xr->firstXtnt.bsXA[1].vdBlk  = ADVFS_XTNT_TERM;
+
+	/* ---- Cell 3: BFM_FTXLOG (no storage) ------------------------- */
+	mc = &page.bsMCA[3];
+	mc->tag.num      = MK_RSVD_TAG_NUM(1);
+	mc->tag.seq      = 3;
+	mc->bfSetTag.num = MK_ROOT_TAG_NUM;
+	mc->bfSetTag.seq = MK_ROOT_TAG_SEQ;
+
+	xr = (advfs_extent_rec_t *)bmtr_put(mc, ADVFS_BSR_XTNTS,
+	    (uint16_t)sizeof(*xr));
+	if (xr == NULL) { fprintf(stderr, "mkfs_advfs: FTXLOG xtnt\n"); return -1; }
+	xr->type              = ADVFS_BSXMT_APPEND;
+	xr->blksPerPage       = ADVFS_PGSZ_IN_BLKS;
+	xr->firstXtnt.mcellCnt = 1;
+	xr->firstXtnt.xCnt    = 1;
+	xr->firstXtnt.bsXA[0].bfPage = 0;
+	xr->firstXtnt.bsXA[0].vdBlk  = ADVFS_XTNT_TERM;
+
+	/* ---- Cell 4: BFM_BMT ----------------------------------------- */
+	mc = &page.bsMCA[4];
+	mc->tag.num      = MK_RSVD_TAG_NUM(1);
+	mc->tag.seq      = 4;
+	mc->bfSetTag.num = MK_ROOT_TAG_NUM;
+	mc->bfSetTag.seq = MK_ROOT_TAG_SEQ;
+
+	xr = (advfs_extent_rec_t *)bmtr_put(mc, ADVFS_BSR_XTNTS,
+	    (uint16_t)sizeof(*xr));
+	if (xr == NULL) { fprintf(stderr, "mkfs_advfs: BMT xtnt\n"); return -1; }
+	xr->type              = ADVFS_BSXMT_APPEND;
+	xr->blksPerPage       = ADVFS_PGSZ_IN_BLKS;
+	xr->firstXtnt.mcellCnt = 1;
+	xr->firstXtnt.xCnt    = 2;
+	xr->firstXtnt.bsXA[0].bfPage = 0;
+	xr->firstXtnt.bsXA[0].vdBlk  = L->bmt_first;
+	xr->firstXtnt.bsXA[1].bfPage = MK_INIT_BMT_PGS;
+	xr->firstXtnt.bsXA[1].vdBlk  = ADVFS_XTNT_TERM;
+
+	/* ---- Cell 5: BFM_MISC ---------------------------------------- */
+	mc = &page.bsMCA[5];
+	mc->tag.num      = MK_RSVD_TAG_NUM(1);
+	mc->tag.seq      = 5;
+	mc->bfSetTag.num = MK_ROOT_TAG_NUM;
+	mc->bfSetTag.seq = MK_ROOT_TAG_SEQ;
+
+	xr = (advfs_extent_rec_t *)bmtr_put(mc, ADVFS_BSR_XTNTS,
+	    (uint16_t)sizeof(*xr));
+	if (xr == NULL) { fprintf(stderr, "mkfs_advfs: MISC xtnt\n"); return -1; }
+	xr->type              = ADVFS_BSXMT_APPEND;
+	xr->blksPerPage       = ADVFS_PGSZ_IN_BLKS;
+	xr->firstXtnt.mcellCnt = 1;
+	/* Pages 0-1 (blocks 0-31) only; terminator at page 2 */
+	xr->firstXtnt.xCnt    = 2;
+	xr->firstXtnt.bsXA[0].bfPage = 0;
+	xr->firstXtnt.bsXA[0].vdBlk  = 0;
+	xr->firstXtnt.bsXA[1].bfPage = 2;
+	xr->firstXtnt.bsXA[1].vdBlk  = ADVFS_XTNT_TERM;
+
+	/* ---- Cell 6: BFM_RBMT_EXT ------------------------------------ */
+	mc = &page.bsMCA[6];
+	mc->tag.num      = MK_RSVD_TAG_NUM(1);
+	mc->tag.seq      = 0;
+	mc->bfSetTag.num = MK_ROOT_TAG_NUM;
+	mc->bfSetTag.seq = MK_ROOT_TAG_SEQ;
+	mc->linkSegment  = 1;
+	mc->nextVdIndex  = 0;
+	mc->nextMCId.cell = 0;
+	mc->nextMCId.page = 0;
+
+	va = (advfs_vol_attr_t *)bmtr_put(mc, ADVFS_BSR_VD_ATTR,
+	    (uint16_t)sizeof(*va));
+	if (va == NULL) { fprintf(stderr, "mkfs_advfs: VD_ATTR\n"); return -1; }
+	va->vdMntId      = *dom_id;
+	va->state        = ADVFS_VD_MOUNTED;
+	va->vdIndex      = 1;
+	va->jays_new_field = 0;
+	va->vdBlkCnt     = L->vd_blk_cnt;
+	va->stgCluster   = MK_STG_CLUSTER;
+	va->maxPgSz      = ADVFS_PGSZ_IN_BLKS;
+	va->bmtXtntPgs   = MK_BMT_XPND_PGS;
+	va->serviceClass = MK_DEF_SVC_CLASS;
+
+	da = (advfs_domain_attr_t *)bmtr_put(mc, ADVFS_BSR_DMN_ATTR,
+	    (uint16_t)sizeof(*da));
+	if (da == NULL) { fprintf(stderr, "mkfs_advfs: DMN_ATTR\n"); return -1; }
+	da->bfDomainId      = *dom_id;
+	da->maxVds          = 1;
+	da->bfSetDirTag.num = MK_ROOT_TAG_NUM;
+	da->bfSetDirTag.seq = MK_ROOT_TAG_SEQ;
+
+	dm = (advfs_domain_mattr_t *)bmtr_put(mc, ADVFS_BSR_DMN_MATTR,
+	    (uint16_t)sizeof(*dm));
+	if (dm == NULL) { fprintf(stderr, "mkfs_advfs: DMN_MATTR\n"); return -1; }
+	dm->seqNum             = 1;
+	dm->uid                = 0;
+	dm->gid                = 0;
+	dm->mode               = 0755U;
+	dm->vdCnt              = 1;
+	dm->recoveryFailed     = 0;
+	dm->bfSetDirTag.num    = MK_RSVD_TAG_NUM(1);
+	dm->bfSetDirTag.seq    = 2;
+	dm->ftxLogTag.num      = MK_RSVD_TAG_NUM(1);
+	dm->ftxLogTag.seq      = 3;
+	dm->ftxLogPgs          = MK_LOG_DEF_PGS;
+
+	/* ---- Cell 27: RBMT_RSVD_CELL (not on free list) -------------- */
+	mc = &page.bsMCA[MK_RBMT_RSVD_CELL];
+	mc->tag.num      = MK_RSVD_TAG_NUM(1);
+	mc->tag.seq      = 0;
+	mc->bfSetTag.num = MK_ROOT_TAG_NUM;
+	mc->bfSetTag.seq = MK_ROOT_TAG_SEQ;
+	mc->linkSegment  = 2;
+	mc->nextVdIndex  = 0;
+	mc->nextMCId.cell = 0;
+	mc->nextMCId.page = 0;
+	init_nil(mc);
+
+	/* Free list starts at cell 7; freeMcellCnt = 27 - 7 = 20 */
+	page.freeMcellCnt      = ADVFS_BSPG_CELLS - 1U - MK_BFM_RSVD_CELLS;
+	page.nextfreeMCId.cell = MK_BFM_RSVD_CELLS;
+	page.nextfreeMCId.page = 0;
+
+	off = (uint64_t)L->rbmt_first * ADVFS_PGSZ;
+	if (io->write(io->ctx, off, &page, sizeof(page)) != 0) {
+		fprintf(stderr, "mkfs_advfs: write RBMT\n");
+		return -1;
+	}
+	if (io->read(io->ctx, off, &verify, sizeof(verify)) != 0) {
+		fprintf(stderr, "mkfs_advfs: read-back RBMT\n");
+		return -1;
+	}
+	if (advfs_bmt_page_validate(&verify) != ADVFS_E_OK) {
+		fprintf(stderr, "mkfs_advfs: RBMT page validate failed\n");
+		return -1;
+	}
+	/* vol_attr is the first record body in cell 6 */
+	{
+		const uint8_t *rp = verify.bsMCA[6].bsMR0;
+		advfs_mcell_rec_t hdr;
+		memcpy(&hdr, rp, sizeof(hdr));
+		if (hdr.type != ADVFS_BSR_VD_ATTR) {
+			fprintf(stderr, "mkfs_advfs: cell6 not VD_ATTR\n");
+			return -1;
+		}
+		if (advfs_vol_attr_validate(
+		    (const advfs_vol_attr_t *)(const void *)(rp + sizeof(hdr)),
+		    (uint64_t)L->vd_blk_cnt) != ADVFS_E_OK) {
+			fprintf(stderr, "mkfs_advfs: vol_attr validate failed\n");
+			return -1;
+		}
+	}
+
+	(void)dom_id;
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* write_bmt -- BMT page 0 at block 48                                */
+/* Cell 0 holds the default fileset BSR_BFS_ATTR record.              */
+/* ------------------------------------------------------------------ */
+static int
+write_bmt(advfs_io_ops_t *io, const mk_layout_t *L, const char *fs_name,
+    const advfs_domain_id_t *dom_id, const struct timeval *create_tv)
+{
+	advfs_bmt_page_t page;
+	advfs_bmt_page_t verify;
+	advfs_mcell_t   *mc;
+	advfs_fileset_entry_t *fs;
+	uint64_t off;
+	uint32_t i;
+
+	memset(&page, 0, sizeof(page));
+	page.megaVersion  = BFD_ODS_LAST_VERSION;
+	page.pageId       = 0;
+	page.nextFreePg   = (MK_INIT_BMT_PGS > 1U) ? 1U : (uint32_t)-1;
+	/* Cells 0-1 allocated (fileset + root dir); cells 2..27 are free */
+	page.freeMcellCnt = ADVFS_BSPG_CELLS - 2U;
+	page.nextfreeMCId.cell = 2;
+	page.nextfreeMCId.page = 0;
+
+	/* All cells start as free-chain members */
+	for (i = 0; i < ADVFS_BSPG_CELLS; i++) {
+		init_nil(&page.bsMCA[i]);
+		page.bsMCA[i].nextMCId.cell = i + 1U;
+		page.bsMCA[i].nextMCId.page = 0;
+	}
+	page.bsMCA[ADVFS_BSPG_CELLS - 1U].nextMCId.cell = 0;
+	page.bsMCA[ADVFS_BSPG_CELLS - 1U].nextMCId.page = 0;
+
+	/* ---- Cell 0: default fileset entry --------------------------- */
+	mc = &page.bsMCA[0];
+	mc->tag.num      = 1;			/* tag slot 1 in root tagdir */
+	mc->tag.seq      = (uint32_t)(ADVFS_TD_IN_USE | 1U);
+	mc->bfSetTag.num = MK_ROOT_TAG_NUM;	/* belongs to root tagdir */
+	mc->bfSetTag.seq = MK_ROOT_TAG_SEQ;
+	mc->nextVdIndex  = 0;
+	mc->nextMCId.cell = 0;
+	mc->nextMCId.page = 0;
+	init_nil(mc);
+
+	fs = (advfs_fileset_entry_t *)bmtr_put(mc, ADVFS_BSR_BFS_ATTR,
+	    (uint16_t)sizeof(*fs));
+	if (fs == NULL) {
+		fprintf(stderr, "mkfs_advfs: BMT cell0 BSR_BFS_ATTR\n");
+		return -1;
+	}
+	fs->bfSetId.domainId = *dom_id;
+	fs->bfSetId.dirTag.num = 1;
+	fs->bfSetId.dirTag.seq = (uint32_t)(ADVFS_TD_IN_USE | 1U);
+	fs->state   = ADVFS_BFS_ODS_VALID;
+	fs->cloneId = 0;
+	fs->cloneCnt = 0;
+	fs->numClones = 0;
+	fs->mode    = 0755U;
+	strncpy(fs->setName, fs_name, ADVFS_BFS_NAME_SZ - 1U);
+	fs->setName[ADVFS_BFS_NAME_SZ - 1U] = '\0';
+	if (advfs_fileset_entry_validate(fs) != ADVFS_E_OK) {
+		fprintf(stderr, "mkfs_advfs: fileset_entry validate failed\n");
+		return -1;
+	}
+
+	/* ---- Cell 1: root directory (tag 2) ----------------------------- */
+	{
+		advfs_extent_rec_t *xr;
+		advfs_fs_stat_t    *st;
+
+		mc = &page.bsMCA[1];
+		mc->tag.num      = 2;
+		mc->tag.seq      = (uint32_t)(ADVFS_TD_IN_USE | 2U);
+		mc->bfSetTag.num = 1;
+		mc->bfSetTag.seq = (uint32_t)(ADVFS_TD_IN_USE | 1U);
+		mc->nextVdIndex  = 0;
+		mc->nextMCId.cell = 0;
+		mc->nextMCId.page = 0;
+		mc->linkSegment  = 0;
+		init_nil(mc);
+
+		/* BSR_XTNTS: one extent pointing to rootdir data page */
+		xr = (advfs_extent_rec_t *)bmtr_put(mc, ADVFS_BSR_XTNTS,
+		    (uint16_t)sizeof(*xr));
+		if (xr == NULL) {
+			fprintf(stderr, "mkfs_advfs: BMT cell1 BSR_XTNTS\n");
+			return -1;
+		}
+		xr->type              = ADVFS_BSXMT_APPEND;
+		xr->blksPerPage       = ADVFS_PGSZ_IN_BLKS;
+		xr->firstXtnt.mcellCnt = 1;
+		xr->firstXtnt.xCnt    = 2;
+		xr->firstXtnt.bsXA[0].bfPage = 0;
+		xr->firstXtnt.bsXA[0].vdBlk  = L->rootdir_first;
+		xr->firstXtnt.bsXA[1].bfPage = 1;
+		xr->firstXtnt.bsXA[1].vdBlk  = ADVFS_XTNT_TERM;
+		memset(&xr->chainMCId, 0, sizeof(xr->chainMCId));
+
+		/* BMTR_FS_STAT: POSIX attributes for root directory */
+		st = (advfs_fs_stat_t *)bmtr_put(mc, ADVFS_BMTR_FS_STAT,
+		    (uint16_t)sizeof(*st));
+		if (st == NULL) {
+			fprintf(stderr, "mkfs_advfs: BMT cell1 BMTR_FS_STAT\n");
+			return -1;
+		}
+		st->advfs_st_ino.num = ADVFS_W32(2);
+		st->advfs_st_ino.seq = ADVFS_W32(ADVFS_TD_IN_USE | 2U);
+		st->advfs_st_mode    = ADVFS_W32(S_IFDIR | 0755U);
+		st->advfs_st_uid     = ADVFS_W32(0);
+		st->advfs_st_gid     = ADVFS_W32(0);
+		st->advfs_st_rdev    = ADVFS_W32(0);
+		st->advfs_st_size    = ADVFS_W64(ADVFS_PGSZ);
+		st->advfs_st_atime   = ADVFS_W64((uint64_t)create_tv->tv_sec);
+		st->advfs_st_uatime  = ADVFS_W32((uint32_t)create_tv->tv_usec);
+		st->advfs_st_mtime   = ADVFS_W64((uint64_t)create_tv->tv_sec);
+		st->advfs_st_umtime  = ADVFS_W32((uint32_t)create_tv->tv_usec);
+		st->advfs_st_ctime   = ADVFS_W64((uint64_t)create_tv->tv_sec);
+		st->advfs_st_uctime  = ADVFS_W32((uint32_t)create_tv->tv_usec);
+		st->advfs_st_flags   = ADVFS_W32(0);
+		st->dir_tag.num      = ADVFS_W32(2);
+		st->dir_tag.seq      = ADVFS_W32(ADVFS_TD_IN_USE | 2U);
+		st->frag_id          = ADVFS_W32(0);
+		st->advfs_st_nlink   = ADVFS_W32(2);
+		st->frag_offset      = ADVFS_W32(0);
+		st->_reserved        = ADVFS_W32(0);
+		if (advfs_fs_stat_validate(st) != ADVFS_E_OK) {
+			fprintf(stderr,
+			    "mkfs_advfs: root dir fs_stat validate failed\n");
+			return -1;
+		}
+	}
+
+	off = (uint64_t)L->bmt_first * ADVFS_PGSZ;
+	if (io->write(io->ctx, off, &page, sizeof(page)) != 0) {
+		fprintf(stderr, "mkfs_advfs: write BMT\n");
+		return -1;
+	}
+	if (io->read(io->ctx, off, &verify, sizeof(verify)) != 0) {
+		fprintf(stderr, "mkfs_advfs: read-back BMT\n");
+		return -1;
+	}
+	if (advfs_bmt_page_validate(&verify) != ADVFS_E_OK) {
+		fprintf(stderr, "mkfs_advfs: BMT page validate failed\n");
+		return -1;
+	}
+
+	/* ---- Write empty BMT pages 1 .. MK_INIT_BMT_PGS-1 -------------- */
+	for (i = 1; i < MK_INIT_BMT_PGS; i++) {
+		advfs_bmt_page_t ep;
+		uint32_t c;
+
+		memset(&ep, 0, sizeof(ep));
+		ep.megaVersion  = BFD_ODS_LAST_VERSION;
+		ep.pageId       = i;
+		ep.nextFreePg   = (i + 1U < MK_INIT_BMT_PGS)
+		    ? i + 1U : (uint32_t)-1;
+		ep.freeMcellCnt = ADVFS_BSPG_CELLS;
+		ep.nextfreeMCId.cell = 0;
+		ep.nextfreeMCId.page = i;
+
+		/* Build free chain: cell 0 → 1 → ... → 27 → NIL */
+		for (c = 0; c < ADVFS_BSPG_CELLS; c++) {
+			init_nil(&ep.bsMCA[c]);
+			if (c + 1U < ADVFS_BSPG_CELLS) {
+				ep.bsMCA[c].nextMCId.cell = c + 1U;
+				ep.bsMCA[c].nextMCId.page = i;
+			} else {
+				ep.bsMCA[c].nextMCId.cell = 0;
+				ep.bsMCA[c].nextMCId.page = 0;
+			}
+		}
+
+		off = (uint64_t)(L->bmt_first + i) * ADVFS_PGSZ;
+		if (io->write(io->ctx, off, &ep, sizeof(ep)) != 0) {
+			fprintf(stderr,
+			    "mkfs_advfs: write BMT page %u\n", i);
+			return -1;
+		}
+		if (io->read(io->ctx, off, &verify, sizeof(verify)) != 0) {
+			fprintf(stderr,
+			    "mkfs_advfs: read-back BMT page %u\n", i);
+			return -1;
+		}
+		if (advfs_bmt_page_validate(&verify) != ADVFS_E_OK) {
+			fprintf(stderr,
+			    "mkfs_advfs: BMT page %u validate failed\n", i);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* write_tagdir -- tag directory page 0 at block 96                   */
+/* Mirrors tagdir_init_pg0() from bs_init.c                           */
+/* ------------------------------------------------------------------ */
+static int
+write_tagdir(advfs_io_ops_t *io, const mk_layout_t *L)
+{
+	advfs_tdir_pg_t page;
+	advfs_tdir_pg_t verify;
+	uint64_t off;
+	uint32_t i;
+
+	memset(&page, 0, sizeof(page));
+
+	page.tpPgHdr.currPage     = 0;
+	page.tpPgHdr.nextFreePage = 0;
+	/* Slots 1-2 allocated (fileset + root dir); next free is slot 3 */
+	page.tpPgHdr.nextFreeMap  = 3;
+	page.tpPgHdr.numAllocTMaps = 2;
+	page.tpPgHdr.numDeadTMaps  = 0;
+
+	/* Slot 0: anchor -- freeListHead=3 because slots 1-2 are taken */
+	page.tMapA[0].u.anchor.freeListHead = 3;
+	page.tMapA[0].u.anchor.unInitPg     = 1;
+
+	/* Slot 1: in-use, default fileset -> BMT page 0, cell 0 */
+	page.tMapA[1].u.inuse.seqNo    = (uint16_t)(ADVFS_TD_IN_USE | 1U);
+	page.tMapA[1].u.inuse.vdIndex  = 1;
+	page.tMapA[1].u.inuse.bfMCId.cell = 0;
+	page.tMapA[1].u.inuse.bfMCId.page = 0;
+
+	/* Slot 2: in-use, root directory -> BMT page 0, cell 1 */
+	page.tMapA[2].u.inuse.seqNo    = (uint16_t)(ADVFS_TD_IN_USE | 2U);
+	page.tMapA[2].u.inuse.vdIndex  = 1;
+	page.tMapA[2].u.inuse.bfMCId.cell = 1;
+	page.tMapA[2].u.inuse.bfMCId.page = 0;
+
+	/* Slots 3..1021: free list chain */
+	for (i = 3; i < ADVFS_TD_TAGS_PG; i++) {
+		page.tMapA[i].u.free_slot.seqNo      = 0;
+		page.tMapA[i].u.free_slot.nextFreeMap =
+		    (i + 1U < ADVFS_TD_TAGS_PG) ? (uint32_t)(i + 1U) : 0U;
+	}
+
+	off = (uint64_t)L->tag_first * ADVFS_PGSZ;
+	if (io->write(io->ctx, off, &page, sizeof(page)) != 0) {
+		fprintf(stderr, "mkfs_advfs: write tagdir\n");
+		return -1;
+	}
+	if (io->read(io->ctx, off, &verify, sizeof(verify)) != 0) {
+		fprintf(stderr, "mkfs_advfs: read-back tagdir\n");
+		return -1;
+	}
+	if (advfs_tdir_pg_hdr_validate(&verify.tpPgHdr) != ADVFS_E_OK) {
+		fprintf(stderr, "mkfs_advfs: tagdir hdr validate failed\n");
+		return -1;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* write_rootdir_page -- root directory data page with . and ..       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * mk_dir_entry_size -- bytes for one directory entry.
+ * Layout: header(8) + name(nc) + pad((4 - nc%4), always 1-4) + tag(8)
+ */
+static uint16_t
+mk_dir_entry_size(uint32_t nc)
+{
+	uint32_t pad = 4U - (nc % 4U);
+	return (uint16_t)(8U + nc + pad + 8U);
+}
+
+/*
+ * mk_put_dir_entry -- write one dir entry into buf.
+ */
+static uint16_t
+mk_put_dir_entry(uint8_t *buf, uint32_t tag_num, const char *name)
+{
+	uint32_t nc  = (uint32_t)strlen(name);
+	uint32_t pad = 4U - (nc % 4U);
+	uint16_t sz  = mk_dir_entry_size(nc);
+	uint32_t tag_off = 8U + nc + pad;
+	uint32_t full_seq = (uint32_t)(ADVFS_TD_IN_USE | tag_num);
+
+	{
+		uint32_t tag_le  = ADVFS_W32(tag_num);
+		uint16_t sz_le   = ADVFS_W16(sz);
+		uint16_t nc16_le = ADVFS_W16((uint16_t)nc);
+		uint32_t seq_le  = ADVFS_W32(full_seq);
+
+		memset(buf, 0, sz);
+		memcpy(buf + 0, &tag_le, 4);
+		memcpy(buf + 4, &sz_le, 2);
+		memcpy(buf + 6, &nc16_le, 2);
+		memcpy(buf + 8, name, nc);
+		memcpy(buf + tag_off + 0, &tag_le, 4);
+		memcpy(buf + tag_off + 4, &seq_le, 4);
+	}
+	return sz;
+}
+
+static int
+write_rootdir_page(advfs_io_ops_t *io, const mk_layout_t *L)
+{
+	uint8_t page[ADVFS_PGSZ];
+	uint8_t verify[ADVFS_PGSZ];
+	advfs_dir_block_t trailer;
+	uint32_t off_in_pg = 0;
+	uint64_t disk_off;
+
+	memset(page, 0, sizeof(page));
+
+	/* . entry (points to tag 2) */
+	off_in_pg += mk_put_dir_entry(&page[off_in_pg], 2, ".");
+	/* .. entry (root is its own parent, points to tag 2) */
+	off_in_pg += mk_put_dir_entry(&page[off_in_pg], 2, "..");
+
+	/*
+	 * Free-space entry: covers all remaining usable space in the page.
+	 * tag_num = 0 (free), size = remaining bytes, namecount = 0.
+	 * Without this entry, the directory iterator stops at the end of
+	 * ".." and never discovers the free space — causing ENOSPC on the
+	 * very first file create.
+	 */
+	{
+		uint32_t free_space = (uint32_t)ADVFS_DIR_USABLE_SZ - off_in_pg;
+		uint32_t tag_zero = 0;
+		uint16_t fsz  = ADVFS_W16((uint16_t)free_space);
+		uint16_t fnc  = 0;	/* endian-invariant */
+
+		memcpy(&page[off_in_pg + 0], &tag_zero, 4);	/* tag_num = 0 */
+		memcpy(&page[off_in_pg + 4], &fsz, 2);		/* size */
+		memcpy(&page[off_in_pg + 6], &fnc, 2);		/* namecount = 0 */
+		/* rest of free entry is already zeroed by memset */
+	}
+
+	/* Directory block trailer at ADVFS_DIR_BLOCK_OFF */
+	memset(&trailer, 0, sizeof(trailer));
+	trailer.lastEntry_offset = off_in_pg - mk_dir_entry_size(2);
+	/* largestFreeSpace is the size of the largest contiguous free
+	 * region in the page.  For a freshly-formatted root directory
+	 * with only "." and ".." entries, all remaining space is one
+	 * contiguous free region. */
+	trailer.largestFreeSpace = (uint32_t)ADVFS_DIR_USABLE_SZ - off_in_pg;
+	trailer.pageType         = ADVFS_DIR_PAGE_SEQ;
+	memcpy(&page[ADVFS_DIR_BLOCK_OFF], &trailer, sizeof(trailer));
+
+	if (advfs_dir_block_validate(
+	    (const advfs_dir_block_t *)(const void *)
+	    &page[ADVFS_DIR_BLOCK_OFF]) != ADVFS_E_OK) {
+		fprintf(stderr, "mkfs_advfs: rootdir trailer validate failed\n");
+		return -1;
+	}
+
+	disk_off = (uint64_t)L->rootdir_first * ADVFS_PGSZ;
+	if (io->write(io->ctx, disk_off, page, sizeof(page)) != 0) {
+		fprintf(stderr, "mkfs_advfs: write rootdir page\n");
+		return -1;
+	}
+	if (io->read(io->ctx, disk_off, verify, sizeof(verify)) != 0) {
+		fprintf(stderr, "mkfs_advfs: read-back rootdir page\n");
+		return -1;
+	}
+	if (advfs_dir_block_validate(
+	    (const advfs_dir_block_t *)(const void *)
+	    &verify[ADVFS_DIR_BLOCK_OFF]) != ADVFS_E_OK) {
+		fprintf(stderr, "mkfs_advfs: rootdir page validate failed\n");
+		return -1;
+	}
+
+	/* Iterator-based readback: walk the directory page with the same
+	 * iterator the kernel uses.  This catches free-space sentinel bugs
+	 * (like the missing free entry that caused the original ENOSPC). */
+	{
+		advfs_dir_iter_t dit;
+		const advfs_dir_entry_t *de;
+		int n_entries = 0;
+
+		advfs_dir_iter_init(&dit, verify);
+		while ((de = advfs_dir_iter_next(&dit)) != NULL)
+			n_entries++;
+		/* Expect at least 3: ".", "..", and the free-space entry */
+		if (n_entries < 3) {
+			fprintf(stderr,
+			    "mkfs_advfs: rootdir iterator found only %d "
+			    "entries (expected >= 3)\n", n_entries);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* write_sbm -- SBM page(s) at sbm_first                              */
+/* Mirrors init_sbm() from bs_init.c                                  */
+/* ------------------------------------------------------------------ */
+static int
+write_sbm(advfs_io_ops_t *io, const mk_layout_t *L)
+{
+	mk_sbm_pg_t page;
+	uint64_t off;
+	uint32_t pg;
+	uint32_t first_bits, second_bits;
+	uint32_t sbm_first_page, sbm_first_bit;
+
+	/*
+	 * Despite their names, layout fields (*_first, *_blks) are
+	 * effectively in page units: mk_compute_layout multiplies
+	 * by ADVFS_PGSZ_IN_BLKS and rounds up to MK_STG_CLUSTER,
+	 * then mkfs writes at offset = field * ADVFS_PGSZ.  Since
+	 * each SBM bit = 1 page, field values map directly to SBM
+	 * bit indices.  No division needed.
+	 */
+
+	/* first range: reserved + rbmt + bmt + boot + tag + rootdir */
+	first_bits = MSFS_RESERVED_BLKS + L->rbmt_blks + L->bmt_blks +
+	    L->boot_blks + L->tag_blks + L->rootdir_blks;
+
+	/* second range: SBM itself (preallocBlks=0) */
+	second_bits    = L->sbm_blks;
+	sbm_first_page = L->sbm_first / MK_SBM_BITS_PG;
+	sbm_first_bit  = L->sbm_first % MK_SBM_BITS_PG;
+
+	for (pg = 0; pg < L->sbm_pgs; pg++) {
+		uint32_t set_bits;
+
+		memset(&page, 0, sizeof(page));
+
+		if (first_bits > 0U) {
+			set_bits = first_bits < MK_SBM_BITS_PG ?
+			    first_bits : MK_SBM_BITS_PG;
+			mk_sbm_set_bits(&page, 0, set_bits);
+			first_bits -= set_bits;
+		}
+
+		if (second_bits > 0U && pg >= sbm_first_page) {
+			if (pg == sbm_first_page) {
+				uint32_t avail = MK_SBM_BITS_PG - sbm_first_bit;
+				set_bits = second_bits < avail ?
+				    second_bits : avail;
+				mk_sbm_set_bits(&page, sbm_first_bit, set_bits);
+			} else {
+				set_bits = second_bits < MK_SBM_BITS_PG ?
+				    second_bits : MK_SBM_BITS_PG;
+				mk_sbm_set_bits(&page, 0, set_bits);
+			}
+			second_bits -= set_bits;
+		}
+
+		off = (uint64_t)(L->sbm_first + pg) * ADVFS_PGSZ;
+		if (io->write(io->ctx, off, &page, sizeof(page)) != 0) {
+			fprintf(stderr, "mkfs_advfs: write SBM page %u\n", pg);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* parse_size -- parse "64m", "128k", "1g" etc.                       */
+/* ------------------------------------------------------------------ */
+static uint64_t
+parse_size(const char *s)
+{
+	uint64_t v;
+	char *end;
+
+	v = (uint64_t)strtoull(s, &end, 10);
+	if (end == s)
+		return 0;
+	switch (*end) {
+	case 'k': case 'K': v *= 1024ULL; break;
+	case 'm': case 'M': v *= 1024ULL * 1024ULL; break;
+	case 'g': case 'G': v *= 1024ULL * 1024ULL * 1024ULL; break;
+	default: break;
+	}
+	return v;
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                                */
+/* ------------------------------------------------------------------ */
+int
+main(int argc, char *argv[])
+{
+	const char *img_path    = NULL;
+	const char *domain_name = "default";
+	const char *fileset_name = "default";
+	uint64_t    img_size    = 0;
+	uint32_t    vd_blk_cnt  = 0;
+	int         fd = -1;
+	int         opt;
+	int         rc = 0;
+	advfs_io_ops_t  io;
+	mk_layout_t     layout;
+	advfs_domain_id_t dom_id;
+	advfs_uuid_t      dom_uuid;
+	struct timeval    tv;
+
+	while ((opt = getopt(argc, argv, "s:b:d:f:")) != -1) {
+		switch (opt) {
+		case 's':
+			img_size = parse_size(optarg);
+			break;
+		case 'b':
+			/* block_size accepted but ignored */
+			break;
+		case 'd':
+			domain_name = optarg;
+			break;
+		case 'f':
+			fileset_name = optarg;
+			break;
+		default:
+			fprintf(stderr,
+			    "usage: mkfs_advfs [-s size] [-b blksz] "
+			    "[-d domain] [-f fileset] <image>\n");
+			return 1;
+		}
+	}
+
+	if (optind < argc)
+		img_path = argv[optind++];
+
+	/* Legacy positional: mkfs_advfs <image> <size> */
+	if (optind < argc && img_size == 0)
+		img_size = parse_size(argv[optind]);
+
+	if (img_path == NULL || img_size == 0) {
+		fprintf(stderr,
+		    "usage: mkfs_advfs [-s size] [-b blksz] "
+		    "[-d domain] [-f fileset] <image>\n");
+		return 1;
+	}
+
+	vd_blk_cnt = (uint32_t)(img_size / ADVFS_PGSZ);
+	if (vd_blk_cnt < 256U) {
+		fprintf(stderr, "mkfs_advfs: image too small (min 256 blocks)\n");
+		return 1;
+	}
+
+	fd = open(img_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) {
+		fprintf(stderr, "mkfs_advfs: open %s: %s\n",
+		    img_path, strerror(errno));
+		return 1;
+	}
+
+	if (ftruncate(fd, (off_t)img_size) != 0) {
+		fprintf(stderr, "mkfs_advfs: ftruncate: %s\n", strerror(errno));
+		close(fd);
+		return 1;
+	}
+
+	advfs_io_posix_init(&io, &fd);
+
+	gettimeofday(&tv, NULL);
+	dom_id.tv_sec  = (int32_t)tv.tv_sec;
+	dom_id.tv_usec = (int32_t)tv.tv_usec;
+
+	memset(&dom_uuid, 0, sizeof(dom_uuid));
+	dom_uuid.bytes[0] = (uint8_t)(tv.tv_sec >> 24);
+	dom_uuid.bytes[1] = (uint8_t)(tv.tv_sec >> 16);
+	dom_uuid.bytes[2] = (uint8_t)(tv.tv_sec >>  8);
+	dom_uuid.bytes[3] = (uint8_t)(tv.tv_sec);
+	dom_uuid.bytes[4] = (uint8_t)(tv.tv_usec >> 8);
+	dom_uuid.bytes[5] = (uint8_t)(tv.tv_usec);
+	dom_uuid.bytes[6] = 0x40;
+	dom_uuid.bytes[8] = 0x80;
+
+	mk_compute_layout(vd_blk_cnt, &layout);
+
+	if (write_fake_sb(&io, &layout, &dom_id, &dom_uuid) != 0)
+		{ rc = 1; goto done; }
+	if (write_rbmt(&io, &layout, &dom_id) != 0)
+		{ rc = 1; goto done; }
+	if (write_bmt(&io, &layout, fileset_name, &dom_id, &tv) != 0)
+		{ rc = 1; goto done; }
+	if (write_tagdir(&io, &layout) != 0)
+		{ rc = 1; goto done; }
+	if (write_rootdir_page(&io, &layout) != 0)
+		{ rc = 1; goto done; }
+	if (write_sbm(&io, &layout) != 0)
+		{ rc = 1; goto done; }
+
+	if (io.flush(io.ctx) != 0) {
+		fprintf(stderr, "mkfs_advfs: flush failed\n");
+		rc = 1;
+	}
+
+done:
+	close(fd);
+	if (rc == 0)
+		fprintf(stderr, "mkfs_advfs: %s (%u blocks, domain '%s')\n",
+		    img_path, vd_blk_cnt, domain_name);
+	return rc;
+}

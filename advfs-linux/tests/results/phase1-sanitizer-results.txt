@@ -1,0 +1,77 @@
+Warning: Permanently added '192.168.122.165' (ED25519) to the list of known hosts.
+=== KASAN hits ===
+Total: 0
+0 (including 0
+0 init messages)
+
+=== UBSAN hits ===
+bash: line 6: 0
+0: arithmetic syntax error in expression (error token is "0")
+0
+0
+
+=== LOCKDEP hits ===
+Total: 0
+0 (including 0
+0 init messages)
+
+=== BUG/WARNING ===
+bash: line 17: 0
+0: arithmetic syntax error in expression (error token is "0")
+0
+0
+
+=== kmemleak (if available) ===
+kmemleak not available (debugfs file missing)
+
+=== Full dmesg (advfs lines only, last 50) ===
+[68263.779983] [  T93222] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68263.780010] [  T93222] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68263.781726] [  T93222] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68265.285942] [  T93235] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68265.285968] [  T93235] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68265.288007] [  T93235] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68266.739278] [  T93248] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68266.739305] [  T93248] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68266.741901] [  T93248] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68268.219567] [  T93261] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68268.219598] [  T93261] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68268.221533] [  T93261] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68269.674429] [  T93274] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68269.674454] [  T93274] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68269.676372] [  T93274] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68273.276284] [  T93316] advfs: module unloaded
+[68294.915391] [  T93622] advfs: filesystem registered
+[68295.888840] [  T93636] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68295.888871] [  T93636] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68295.891157] [  T93636] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68305.156947] [  T94492] advfs: module unloaded
+[68325.461209] [  T94798] advfs: filesystem registered
+[68330.803206] [  T94964] advfs: module unloaded
+[68369.577133] [  T95025] advfs: filesystem registered
+[68370.788992] [  T95040] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68370.789021] [  T95040] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68370.791090] [  T95040] advfs (loop0): tag 2 not allocated — empty filesystem
+[68370.791920] [  T95040] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68373.380366] [  T95078] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68373.380383] [  T95078] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68373.382183] [  T95078] advfs (loop0): tag 2 not allocated — empty filesystem
+[68373.382531] [  T95078] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68375.701593] [  T95116] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68375.701619] [  T95116] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68375.704314] [  T95116] advfs (loop0): tag 2 not allocated — empty filesystem
+[68375.705034] [  T95116] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68378.267833] [  T95154] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68378.267868] [  T95154] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68378.272136] [  T95154] advfs (loop0): tag 2 not allocated — empty filesystem
+[68378.272502] [  T95154] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68380.083831] [  T95181] advfs: module unloaded
+[68400.625901] [  T95233] advfs: filesystem registered
+[68403.761700] [  T95253] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68403.761728] [  T95253] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68403.763734] [  T95253] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68407.075566] [  T95398] advfs: read-write mount not supported
+[68407.079078] [  T95398] advfs (loop0): RBMT cell 2: tagdir vdBlk=96, xCnt=2
+[68407.079091] [  T95398] advfs (loop0): RBMT cell 4: BMT vdBlk=48, xCnt=2
+[68407.082275] [  T95398] advfs (loop0): mounted (ODS v4, BMT at page 48, tagdir at page 96)
+[68493.128518] [  T96726] advfs: module unloaded

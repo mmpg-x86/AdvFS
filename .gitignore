@@ -1,0 +1,48 @@
+*.o
+*.a
+*.kmod
+tools/mkfs/mkfs_advfs
+tools/advfsdb/advfsdb
+tools/fsck/fsck_advfs
+tools/replay/advfs_replay
+tools/advfs-replay/advfs-replay
+tests/unit/test_ods
+tests/unit/test_mkfs
+tests/unit/test_advfsdb_nav
+tests/unit/test_validate
+tests/unit/test_replay
+tests/unit/test_layout
+tests/unit/test_corrupt
+*.img
+scripts/.qa_last_result
+scripts/__pycache__/
+
+# Kernel module build artifacts
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
+advfs-linux/module/.*.cmd
+advfs-linux/module/*.ko
+advfs-linux/module/*.mod*
+advfs-linux/module/modules.order
+advfs-linux/module/Module.symvers
+
+# Debian kernel source (large, not tracked)
+debian/
+
+# Tool binaries not covered above
+tools/replay/replay_advfs
+tools/advfsimg-populate/advfsimg-populate
+
+# Test binaries not covered above
+tests/unit/test_bmtr_fs_stat
+tests/unit/test_lib
+tests/unit/test_regress_001
+
+# Local-only AI reviews, sashiko reports and agent history (never published)
+_localreviews/

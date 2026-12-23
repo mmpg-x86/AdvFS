@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# lib/advfs -- NetBSD src tree build (bsd.lib.mk)
+# Destination: src/lib/libadvfs/
+#
+# Kernel-portable only; advfs_io_posix.c is in lib/userspace.
+
+LIB=	advfs
+
+SRCS=	advfs_bmt.c advfs_extents.c
+
+INCS=	include/advfs_bmt.h \
+	include/advfs_extents.h
+
+INCSDIR= /usr/include/advfs
+
+CPPFLAGS+= -I${.CURDIR}/../../include -I${.CURDIR}/include
+
+.include <bsd.lib.mk>

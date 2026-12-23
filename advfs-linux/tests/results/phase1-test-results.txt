@@ -1,0 +1,69 @@
+Warning: Permanently added '192.168.122.165' (ED25519) to the list of known hosts.
+===============================
+AdvFS Linux Module Test Suite
+===============================
+
+=== Tier: Build (fail → skip all) ===
+  test_compat_build.sh ... PASS (20102ms)
+  test_insmod.sh ... PASS (21194ms)
+
+=== Tier: Module Lifecycle ===
+  test_reload_cycle.sh ... PASS (82682ms)
+
+=== Tier: Mount ===
+  test_mount_ro.sh ... PASS (25356ms)
+  test_statfs.sh ... PASS (23048ms)
+  test_mount_corrupt_magic.sh ... PASS (23813ms)
+  test_mount_truncated.sh ... PASS (23608ms)
+  test_mount_bad_ods_version.sh ... PASS (23843ms)
+  test_mount_zero_image.sh ... PASS (23211ms)
+
+=== Tier: Content ===
+  test_stat_inode.sh ... FAIL (23682ms)
+      readme.txt: ino=4 mtime=1774993689 nlink=1 mode=644 OK
+      subdir: ino=6 mtime=1774993689 nlink=2 mode=755 OK
+    FAIL: all 4 files have the same mtime (timestamps not read from disk?)
+  test_symlink.sh ... FAIL (22008ms)
+    Looking for symlinks...
+    FAIL: no symlinks found on mounted filesystem
+      advfsimg-populate must create symlinks for this test
+  test_ls_root.sh ... PASS (23295ms)
+  test_readdir_large.sh ... FAIL (1288ms)
+    advfsdb: 4 entries
+    FAIL: only 4 entries (need 100+)
+      advfsimg-populate must support --files N
+  test_deep_directory.sh ... FAIL (22508ms)
+    Deepest directory: depth=1 path=/mnt/advfs-test/subdir
+    FAIL: max depth 1 < required 2
+      advfsimg-populate must create nested directory structures
+  test_cat_file.sh ... PASS (23088ms)
+  test_cat_large.sh ... FAIL (22477ms)
+      readme.txt: 29 bytes
+    FAIL: no file > 8192 bytes — cannot test multi-page reads
+      advfsimg-populate must create at least one file > 8K
+  test_cat_sparse.sh ... PASS (22981ms)
+
+=== Tier: BMTR_FS_STAT (real attrs) ===
+  test_real_mode.sh ... PASS (24405ms)
+  test_real_timestamps.sh ... PASS (26139ms)
+  test_file_type_from_attr.sh ... PASS (24025ms)
+  test_nlink.sh ... PASS (23166ms)
+  test_no_data_probe.sh ... PASS (23027ms)
+
+=== Tier: Robustness ===
+  test_inode_invalid_tag.sh ... PASS (23419ms)
+
+=== Tier: Stress ===
+  test_evict_inode.sh ... PASS (23886ms)
+  test_mount_umount_cycle.sh ... PASS (170338ms)
+  test_concurrent_read.sh ... PASS (31769ms)
+
+=== Tier: Gate ===
+  test_xfstests_p0.sh ... FAIL (25528ms)
+            TEST_DIR TEST_DEV
+    === Results ===
+    rm: cannot remove '/dev/null': Permission denied
+
+===============================
+Results: 21 passed, 6 failed, 0 skipped, 27 total
+Failures: test_stat_inode.sh test_symlink.sh test_readdir_large.sh test_deep_directory.sh test_cat_large.sh test_xfstests_p0.sh

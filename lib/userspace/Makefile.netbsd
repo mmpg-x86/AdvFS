@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# lib/userspace -- NetBSD src tree build (bsd.lib.mk)
+# POSIX-only I/O backend.  NOT in kernel build.
+
+LIB=	advfs_userspace
+
+SRCS=	advfs_io_posix.c
+
+INCS=	include/advfs_io_posix.h
+
+INCSDIR= /usr/include/advfs
+
+CPPFLAGS+= -I${.CURDIR}/../../include -I${.CURDIR}/include
+
+.include <bsd.lib.mk>

@@ -1,0 +1,48 @@
+Warning: Permanently added '192.168.122.165' (ED25519) to the list of known hosts.
+=== Creating test images ===
+268435456 bytes (268 MB, 256 MiB) copied, 0.826528 s, 325 MB/s
+268435456 bytes (268 MB, 256 MiB) copied, 0.787395 s, 341 MB/s
+TEST_DEV=/dev/loop0  SCRATCH_DEV=/dev/loop1
+=== Formatting test device ===
+mkfs_advfs: /tmp/advfs-xfs-test.img (32768 blocks, domain 'testdom')
+=== Testing mount ===
+/dev/loop0 on /mnt/test type advfs (ro,relatime)
+=== Running xfstests ===
+mount: /mnt/test: WARNING: source write-protected, mounted read-only.
+FSTYP         -- advfs
+PLATFORM      -- Linux/x86_64 advfs-golden 6.12.76-advfs-debug #2 SMP PREEMPT_DYNAMIC Mon Mar 30 00:10:14 PDT 2026
+MKFS_OPTIONS  -- /dev/loop1
+MOUNT_OPTIONS -- -o ro /dev/loop1 /mnt/scratch
+
+our local _scratch_mkfs routine ...
+mkfs: failed to execute mkfs.advfs: No such file or directory
+check: failed to mkfs $SCRATCH_DEV using specified options
+Interrupted!
+Passed all 0 tests
+
+=== Trying generic/452 (simple stat test) ===
+FSTYP         -- advfs
+PLATFORM      -- Linux/x86_64 advfs-golden 6.12.76-advfs-debug #2 SMP PREEMPT_DYNAMIC Mon Mar 30 00:10:14 PDT 2026
+MKFS_OPTIONS  -- /dev/loop1
+MOUNT_OPTIONS -- -o ro /dev/loop1 /mnt/scratch
+
+our local _scratch_mkfs routine ...
+mkfs: failed to execute mkfs.advfs: No such file or directory
+check: failed to mkfs $SCRATCH_DEV using specified options
+Interrupted!
+Passed all 0 tests
+
+=== Trying quick group with exclusions ===
+FSTYP         -- advfs
+PLATFORM      -- Linux/x86_64 advfs-golden 6.12.76-advfs-debug #2 SMP PREEMPT_DYNAMIC Mon Mar 30 00:10:14 PDT 2026
+MKFS_OPTIONS  -- /dev/loop1
+MOUNT_OPTIONS -- -o ro /dev/loop1 /mnt/scratch
+
+our local _scratch_mkfs routine ...
+mkfs: failed to execute mkfs.advfs: No such file or directory
+check: failed to mkfs $SCRATCH_DEV using specified options
+Interrupted!
+Passed all 0 tests
+
+=== Cleanup ===
+=== XFSTESTS COMPLETE ===

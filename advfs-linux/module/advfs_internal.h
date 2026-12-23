@@ -1,0 +1,728 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs_internal.h -- shared declarations for the advfs kernel module.
+ *
+ * Includes advfs_sb_info, advfs_inode_info, and forward declarations
+ * for functions shared across translation units.
+ *
+ * advfs-linux/module/ and lib/kernel/ follow Linux kernel coding style,
+ * NOT KNF (KNF is for NetBSD advfs-bsd/module/ only).
+ */
+
+#ifndef _ADVFS_INTERNAL_H_
+#define _ADVFS_INTERNAL_H_
+
+#include <linux/fs.h>
+#include <linux/slab.h>
+#include <linux/rcupdate.h>
+#include <linux/buffer_head.h>
+#include <linux/module.h>
+#include <linux/blkdev.h>
+#include <linux/mutex.h>
+#include <linux/atomic.h>
+#include <linux/rbtree.h>
+
+/* ADVFS_KERNEL is set via Kbuild ccflags-y */
+#include "advfs/advfs_compat.h"
+#include "advfs/ods.h"
+#include "advfs/ods_endian.h"
+#include "advfs/ods_validate.h"
+#include "advfs/ods_extent.h"
+#include "advfs/ods_dir.h"
+#include "advfs/advfs_io.h"
+#include "advfs/advfs_errno.h"
+#include "advfs_bmt.h"
+#include "advfs_extents.h"
+#include <linux/ioctl.h>
+
+/* ------------------------------------------------------------------ */
+/* Volume management ioctls (DP-4.0 §10, Phase 4.3)                  */
+/* ------------------------------------------------------------------ */
+
+#define ADVFS_IOC_MAGIC		'A'
+
+struct advfs_volume_info {
+	char		path[256];	/* device path for add */
+	uint32_t	vd_index;	/* volume index (0 = auto for add) */
+	uint32_t	flags;		/* reserved, must be 0 */
+};
+
+struct advfs_balance_info {
+	uint32_t	flags;		/* reserved, must be 0 */
+};
+
+#define ADVFS_IOC_ADD_VOLUME	_IOW(ADVFS_IOC_MAGIC, 1, struct advfs_volume_info)
+#define ADVFS_IOC_REMOVE_VOLUME	_IOW(ADVFS_IOC_MAGIC, 2, struct advfs_volume_info)
+#define ADVFS_IOC_BALANCE	_IOW(ADVFS_IOC_MAGIC, 3, struct advfs_balance_info)
+
+/* ------------------------------------------------------------------ */
+/* Logging                                                            */
+/*                                                                    */
+/* pr_fmt adds "advfs (%s): " prefix with device name.                */
+/* advfs_info/warn/err/debug pass sb->s_id as the first arg.          */
+/* For module-level messages (no sb), use printk directly.            */
+/* ------------------------------------------------------------------ */
+
+#undef pr_fmt
+#define pr_fmt(fmt) "advfs (%s): " fmt
+
+#define advfs_info(sb, fmt, ...) \
+	pr_info(fmt, (sb)->s_id, ##__VA_ARGS__)
+#define advfs_warn(sb, fmt, ...) \
+	pr_warn(fmt, (sb)->s_id, ##__VA_ARGS__)
+#define advfs_err(sb, fmt, ...) \
+	pr_err(fmt, (sb)->s_id, ##__VA_ARGS__)
+#define advfs_debug(sb, fmt, ...) \
+	pr_debug(fmt, (sb)->s_id, ##__VA_ARGS__)
+
+/* Log-only corruption reporter — caller handles the goto/return */
+#define advfs_corrupt(sb, fmt, ...) \
+	advfs_err(sb, "corrupt: " fmt, ##__VA_ARGS__)
+
+/* ------------------------------------------------------------------ */
+/* Assertions (review P0: no BUG_ON, ever)                            */
+/* ------------------------------------------------------------------ */
+
+/* Internal logic errors (programmer bugs): warn, don't crash */
+#define ADVFS_ASSERT(x) WARN_ON_ONCE(!(x))
+
+/* ------------------------------------------------------------------ */
+/* ADVFS_E_* → -errno translation                                    */
+/* ------------------------------------------------------------------ */
+
+static inline int advfs_err_to_errno(int advfs_err)
+{
+	switch (advfs_err) {
+	case ADVFS_E_OK:           return 0;
+	case ADVFS_E_IO:           return -EIO;
+	case ADVFS_E_NOMEM:        return -ENOMEM;
+	case ADVFS_E_NOENT:        return -ENOENT;
+	case ADVFS_E_BAD_MAGIC:    return -EUCLEAN;
+	case ADVFS_E_BAD_VERSION:  return -EINVAL;
+	case ADVFS_E_BAD_CHECKSUM: return -EUCLEAN;
+	case ADVFS_E_CORRUPT:      return -EUCLEAN;
+	case ADVFS_E_LEGACY_IMAGE: return -EINVAL;
+	default:                   return -EIO;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Chain depth limit (CLAUDE.md rule #7, review m1)                   */
+/* ------------------------------------------------------------------ */
+
+#define ADVFS_MAX_CHAIN_DEPTH	10000
+
+/* ------------------------------------------------------------------ */
+/* advfs_kern_ctx -- embedded in advfs_volume                         */
+/* ------------------------------------------------------------------ */
+
+struct advfs_kern_ctx {
+	struct super_block *sb;
+	struct block_device *bdev;	/* per-volume block device */
+};
+
+/* lib/kernel/advfs_io_kern.c */
+void advfs_io_kern_init(advfs_io_ops_t *io, struct advfs_kern_ctx *kc,
+    struct super_block *sb, struct block_device *bdev);
+
+/* ------------------------------------------------------------------ */
+/* FTX transaction engine types (must precede advfs_sb_info)          */
+/* ------------------------------------------------------------------ */
+
+#define FTX_MX_NEST		6
+#define FTX_MAX_SLOTS		32
+#define FTX_MAX_PINS		16	/* worst-case merged buffers:
+				 * 16 pins × 8K merged + 2×4K bh per
+				 * pin × 32 slots ≈ 8 MiB total.
+				 * Acceptable for server workloads;
+				 * revisit if FTX_MAX_SLOTS grows. */
+#define FTX_MAX_RECORDS		32
+#define FTX_NILH		NULL
+
+typedef int (*advfs_ftx_redo_fn)(struct super_block *sb,
+    const void *rec, uint32_t len);
+typedef int (*advfs_ftx_undo_fn)(struct super_block *sb,
+    const void *rec, uint32_t len);
+typedef void (*advfs_ftx_rootdone_fn)(struct super_block *sb,
+    const void *rec, uint32_t len);
+
+struct advfs_ftx_agent {
+	uint32_t		agent_id;
+	const char	       *name;
+	advfs_ftx_redo_fn	redo_fn;
+	advfs_ftx_undo_fn	undo_fn;
+	advfs_ftx_rootdone_fn	rootdone_fn;
+};
+
+#define ADVFS_FTX_MAX_AGENTS	156
+
+struct advfs_ftx_rec {
+	uint32_t	agent_id;
+	uint32_t	level;
+	void	       *redo_data;
+	uint32_t	redo_len;
+	void	       *undo_data;
+	uint32_t	undo_len;
+};
+
+struct advfs_ftx_pin {
+	struct buffer_head *bh;
+	struct buffer_head *bh2;	/* second half when ADVFS_PGSZ > s_blocksize */
+	uint8_t		   *merged;	/* 8K kmalloc'd buffer for both halves */
+	uint64_t	disk_offset;
+	bool		dirty;
+};
+
+struct advfs_ftx_handle;	/* forward decl for slot ref */
+
+struct advfs_ftx_slot {
+	uint32_t		slot_id;
+	uint32_t		txn_id;
+	bool			active;
+	uint32_t		cur_level;
+	uint32_t		open_children;
+	struct advfs_ftx_pin	pins[FTX_MAX_PINS];
+	uint32_t		nr_pins;
+	struct advfs_ftx_rec	records[FTX_MAX_RECORDS];
+	uint32_t		nr_records;
+	void		       *rootdone_data;
+	uint32_t		rootdone_len;
+	uint32_t		rootdone_agent_id;
+};
+
+struct advfs_ftx_handle {
+	struct advfs_ftx_slot  *slot;
+	uint32_t		level;
+	uint32_t		agent_id;
+	bool			done;
+};
+
+struct advfs_ftx_state {
+	struct mutex		ftx_lock;
+	struct advfs_ftx_slot	slots[FTX_MAX_SLOTS];
+	uint32_t		next_txn_id;
+	struct advfs_ftx_agent	agents[ADVFS_FTX_MAX_AGENTS];
+	bool			initialized;
+};
+
+/* ------------------------------------------------------------------ */
+/* Per-volume data structures (DP-4.0 §4)                             */
+/* ------------------------------------------------------------------ */
+
+#define ADVFS_MAX_VDI		256	/* max Virtual Disk Index per domain (Tru64 terminology) */
+
+/* Member table lives at ADVFS_VOL_MEMBER_TBL_OFF (64) in the fake SB page.
+ * Each entry is sizeof(advfs_vol_member_t) = 32 bytes.  Max vd_index that
+ * fits in ADVFS_PGSZ: (8192 - 64) / 32 = 254.  Enforce this so we never
+ * write past the page boundary. */
+#define ADVFS_MAX_SAFE_VDI \
+	((ADVFS_PGSZ - ADVFS_VOL_MEMBER_TBL_OFF) / sizeof(advfs_vol_member_t))
+
+enum advfs_vd_state {
+	ADVFS_VDS_UNUSED   = 0,	/* slot empty */
+	ADVFS_VDS_ACTIVE   = 1,	/* normal operation */
+	ADVFS_VDS_MISSING  = 2,	/* not found at mount (future degraded) */
+	ADVFS_VDS_DRAINING = 3,	/* migration in progress (Phase 4.3) */
+	ADVFS_VDS_REMOVING = 4,	/* drain complete, removal pending */
+	ADVFS_VDS_ADDING   = 5,	/* slot reserved, add in progress */
+};
+
+struct advfs_volume {
+	uint32_t		vd_index;	/* 1-based, matches on-disk */
+	enum advfs_vd_state	state;
+
+	/* Block device.
+	 * S1 (review): vols[0].bdev = sb->s_bdev, never NULL.
+	 * bdev_file is NULL for the control volume (VFS owns it).
+	 * Q5 (review): kernel 6.12 uses bdev_file_open_by_path. */
+	struct file	       *bdev_file;
+	struct block_device    *bdev;
+
+	/* Per-volume I/O context */
+	advfs_io_ops_t		io;
+	struct advfs_kern_ctx	kern_ctx;
+
+	/* Per-volume SBM allocator */
+	struct mutex		sbm_lock;
+	struct rb_root		sbm_tree;
+	uint32_t		sbm_blk;	/* SBM first block (ADVFS page#) */
+	uint32_t		sbm_pg_count;
+	uint32_t		stg_cluster;	/* 512B blocks per SBM bit */
+	uint32_t		total_clusters;
+	atomic_t		free_clusters;	/* R6: atomic for lockless read */
+
+	/* Per-volume BMT */
+	uint32_t		bmt_blk;	/* BMT first block (ADVFS page#) */
+	uint32_t		bmt_pg_count;
+	struct mutex		bmt_alloc_lock;
+
+	/* Per-volume RBMT */
+	uint32_t		rbmt_blk;
+};
+
+/* ------------------------------------------------------------------ */
+/* advfs_sb_info -- per-superblock private data                       */
+/* ------------------------------------------------------------------ */
+
+/* Mount options stored in fs_context */
+struct advfs_mount_opts {
+	char *volume_paths;		/* colon-separated: "/dev/sdb1:/dev/sdc1" */
+};
+
+struct advfs_sb_info {
+	struct super_block     *sb;		/* back-pointer set in fill_super */
+
+	/* Domain-level identity */
+	advfs_tag_t		root_tag;
+	uint32_t		ods_version;
+
+	/* Volume table — dynamically allocated, sized to max_vd_index.
+	 * Indexed by vdIndex-1. Allocated via kvcalloc after reading
+	 * domain root. UNUSED slots have state == ADVFS_VDS_UNUSED. */
+	uint32_t		vd_count;	/* expected MOUNTED volumes (from disk) */
+	uint32_t		max_vd_index;	/* highest valid vdIndex (loop bound) */
+	uint32_t		vols_alloc;	/* allocated slots in vols[] */
+	struct advfs_volume    *vols;
+
+	/* Designated volumes */
+	uint32_t		log_vd;		/* vdIndex of FTX log volume */
+	uint32_t		tagdir_vd;	/* vdIndex of tag dir volume */
+
+	/* Domain-level locks.
+	 * domain_lock: brief hold for state transitions (ACTIVE→DRAINING).
+	 * volume_ops_mutex: serializes volume management ioctls (add,
+	 * remove, balance) — prevents concurrent adds claiming same slot,
+	 * concurrent balances ping-ponging extents, etc. */
+	struct mutex		domain_lock;
+	struct mutex		volume_ops_mutex;
+
+	/* Tag directory (on designated volume) */
+	uint32_t		tagdir_blk;	/* tag dir first block (ADVFS page#) */
+	struct mutex		tagdir_lock;	/* protects tag dir pages */
+
+	/* Pre-allocated scratch buffer for lib/ BMT calls (8 KiB).
+	 * Must be used under scratch_lock. GFP_KERNEL at fill_super,
+	 * GFP_NOFS not needed since allocation is at mount time. */
+	struct mutex		scratch_lock;
+	advfs_bmt_page_t       *scratch_buf;
+
+	/* Phase 2.3b: Physical journal (write-ahead log) */
+	struct advfs_journal {
+		uint32_t	log_blk;	/* log start (ADVFS page#) */
+		uint32_t	log_pg_count;	/* total log pages */
+		uint32_t	next_lsn;	/* next LSN to assign */
+		uint32_t	tail_pg;	/* next log page to write */
+		struct mutex	log_lock;	/* DP-2.L level 3: serializes log */
+		bool		active;		/* true if journal initialized */
+	}			journal;
+
+	/* Phase 3.1a: FTX transaction engine */
+	struct advfs_ftx_state	ftx;
+
+	/* I/O statistics */
+	atomic64_t		stat_kern_reads;
+	atomic64_t		stat_io_errors;
+};
+
+/* Volume accessors */
+static inline struct advfs_volume *advfs_vol1(struct advfs_sb_info *sbi)
+{
+	return &sbi->vols[0];
+}
+
+static inline struct advfs_volume *
+advfs_extent_volume(struct advfs_sb_info *sbi, uint32_t vd_index)
+{
+	enum advfs_vd_state st;
+
+	if (vd_index == 0 || vd_index > ADVFS_MAX_VDI ||
+	    vd_index > sbi->max_vd_index)
+		return NULL;
+	st = READ_ONCE(sbi->vols[vd_index - 1].state);
+	/* ACTIVE, DRAINING, REMOVING all have valid I/O state.
+	 * UNUSED/MISSING lack a bdev; ADDING has bdev but vol->io
+	 * is not yet initialized — admitting it causes NULL deref
+	 * in iomap_begin and recovery callbacks (R2-6). */
+	if (st == ADVFS_VDS_UNUSED || st == ADVFS_VDS_MISSING ||
+	    st == ADVFS_VDS_ADDING)
+		return NULL;
+	return &sbi->vols[vd_index - 1];
+}
+
+/* Convenience accessors for designated volumes (centralized for
+ * Phase 4.2 routing — change sbi->log_vd / tagdir_vd to reroute). */
+static inline struct advfs_volume *
+advfs_log_vol(struct advfs_sb_info *sbi)
+{
+	struct advfs_volume *vol = advfs_extent_volume(sbi, sbi->log_vd);
+
+	WARN_ON_ONCE(!vol);	/* log_vd misconfigured — corrupt or Phase 4.2 bug */
+	return vol ? vol : advfs_vol1(sbi);
+}
+
+static inline struct advfs_volume *
+advfs_tagdir_vol(struct advfs_sb_info *sbi)
+{
+	struct advfs_volume *vol = advfs_extent_volume(sbi, sbi->tagdir_vd);
+
+	WARN_ON_ONCE(!vol);	/* tagdir_vd misconfigured */
+	return vol ? vol : advfs_vol1(sbi);
+}
+
+static inline struct advfs_sb_info *ADVFS_SB(struct super_block *sb)
+{
+	return sb->s_fs_info;
+}
+
+/* ------------------------------------------------------------------ */
+/* Block address conversion: AdvFS 8K pages → Linux sb blocks         */
+/*                                                                    */
+/* When PAGE_SIZE < ADVFS_PGSZ, sb->s_blocksize is PAGE_SIZE (4096).  */
+/* One AdvFS page = ADVFS_PGSZ/sb->s_blocksize Linux blocks.         */
+/* ------------------------------------------------------------------ */
+
+#define ADVFS_PAGES_PER_LIN(sb) (ADVFS_PGSZ / (sb)->s_blocksize)
+
+static inline sector_t advfs_blk_to_lin(uint32_t advfs_blk,
+    struct super_block *sb)
+{
+	return (sector_t)advfs_blk * ADVFS_PAGES_PER_LIN(sb);
+}
+
+/* ------------------------------------------------------------------ */
+/* BSR_XTRA_XTNTS — overflow extent record in chained mcells          */
+/* ------------------------------------------------------------------ */
+
+#define ADVFS_BMT_XTRA_XTNTS	32	/* extent entries per overflow mcell */
+
+typedef struct advfs_xtra_xt {
+	uint16_t       blksPerPage;
+	uint16_t       xCnt;
+	advfs_extent_t bsXA[ADVFS_BMT_XTRA_XTNTS];
+} __attribute__((packed)) advfs_xtra_xt_t;
+
+/* ------------------------------------------------------------------ */
+/* advfs_kern_extent_t — in-memory extent with embedded vdIndex        */
+/*                                                                     */
+/* On-disk, vdIndex lives in the mcell chain (BSR_XTNTS chainVdIndex). */
+/* During fill_inode mcell chain walk, we flatten into per-extent       */
+/* records. 12 bytes per extent vs 8 on-disk (DP-4.0-R2).             */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+	uint32_t	bfPage;		/* starting file-relative page */
+	uint32_t	vdBlk;		/* starting volume-relative block */
+	uint32_t	vdIndex;	/* 1-based volume index */
+} advfs_kern_extent_t;
+
+/*
+ * advfs_kern_extent_lookup — find extent covering logical page fob.
+ *
+ * Returns pointer to the matching entry (so caller can read vdIndex),
+ * or NULL if fob is not mapped (hole or beyond EOF).
+ * The last entry must be a terminator (vdBlk == ADVFS_XTNT_TERM).
+ */
+static inline advfs_kern_extent_t *
+advfs_kern_extent_lookup(advfs_kern_extent_t *xt, uint32_t count,
+    uint32_t fob)
+{
+	uint32_t i;
+
+	if (!xt || count < 2)
+		return NULL;
+
+	for (i = 0; i + 1 < count; i++) {
+		if (fob >= xt[i].bfPage && fob < xt[i + 1].bfPage) {
+			if (xt[i].vdBlk == ADVFS_XTNT_TERM ||
+			    xt[i].vdBlk == ADVFS_PERM_HOLE_START)
+				return NULL;
+			return &xt[i];
+		}
+	}
+	return NULL;
+}
+
+/* advfs_inode_info                                                   */
+/* ------------------------------------------------------------------ */
+
+struct advfs_inode_info {
+	advfs_tag_t          tag;
+	advfs_mcell_id_t     primary_mcid;
+	uint16_t             primary_vd;
+
+	/* Dynamic extent array (heap-allocated in fill_inode).
+	 * advfs_kern_extent_t carries per-extent vdIndex (DP-4.0-R2).
+	 * Protected by xt_lock for writers, RCU for readers (writeback). */
+	struct mutex         xt_lock;
+	uint32_t             xt_count;
+	uint32_t             xt_capacity;
+	advfs_kern_extent_t __rcu *xt;
+
+	struct inode         vfs_inode;	/* MUST be last */
+};
+
+static inline struct advfs_inode_info *ADVFS_I(struct inode *inode)
+{
+	return container_of(inode, struct advfs_inode_info, vfs_inode);
+}
+
+/* advfs_log.c — Tru64-compatible operational log */
+int advfs_log_init(struct advfs_sb_info *sbi);
+void advfs_log_shutdown(struct advfs_sb_info *sbi);
+int advfs_log_write_record(struct advfs_sb_info *sbi,
+    uint32_t txn_id, uint32_t agent_id,
+    const void *data, uint32_t data_len, bool is_redo,
+    bool flush_after);
+int advfs_log_write_commit(struct advfs_sb_info *sbi, uint32_t txn_id);
+int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
+    uint32_t txn_id,
+    const struct advfs_ftx_rec *records, uint32_t nr_records);
+int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out);
+int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
+    advfs_log_pg_t *pg_out);
+void advfs_log_make_pg_safe(advfs_log_pg_t *pg);
+void advfs_log_restore_pg(advfs_log_pg_t *pg);
+
+/* advfs_recovery.c — crash recovery engine */
+int advfs_recovery(struct advfs_sb_info *sbi);
+
+/* FTA_FS_UPDATE_V1 agent (Phase 3.1c) */
+#define FTA_FS_UPDATE_V1	44
+
+/* FTA_BS_BMT agents (Phase 3.1d) */
+#define FTA_BS_BMT_FREE_MCELL_V1	5
+#define FTA_BS_BMT_PUT_REC_V1		6
+#define FTA_BS_BMT_ALLOC_MCELL_V1	7
+#define FTA_BS_BMT_DEL_REC_V1		8
+
+struct ftx_mcell_rec {
+	uint32_t version;		/* 1 */
+	uint32_t bmt_page;		/* BMT page index (rel to bmt_blk) */
+	uint32_t cell;			/* cell index within page */
+	uint32_t prev_free_cell;	/* undo: previous nextfreeMCId.cell */
+	uint32_t prev_free_count;	/* undo: previous freeMcellCnt */
+	uint32_t prev_free_page;	/* undo: previous nextfreeMCId.page
+					 * (may differ from bmt_page for
+					 * cross-page free lists) */
+};
+
+/* FTA_BS_TAG agent (Phase 3.1g) */
+#define FTA_BS_TAG_WRITE_V1		40
+
+struct ftx_tag_rec {
+	uint32_t		version;	/* 1 */
+	uint32_t		slot;		/* tag dir slot index */
+	advfs_tag_record_t	old_val;	/* 8B previous slot state */
+	advfs_tag_record_t	new_val;	/* 8B new slot state */
+};
+
+/* FTA_BS_SBM agents (Phase 3.1e) */
+#define FTA_BS_SBM_ALLOC_BITS_V1	33
+#define FTA_BS_SBM_FREE_BITS_V1	36
+
+struct ftx_sbm_rec {
+	uint32_t version;		/* 1 */
+	uint32_t vd_index;		/* volume index (1-based) */
+	uint32_t start_cluster;
+	uint32_t count;
+	uint32_t _reserved[2];		/* Phase 5 COW */
+};
+
+/* FTA_BS_XTNT agents (Phase 3.1f) */
+#define FTA_BS_XTNT_UPD_REC_V1		17
+#define FTA_BS_XTNT_CRT_REC		18
+#define FTA_BS_XTNT_DEL_REC		19
+
+struct ftx_xtnt_rec {
+	uint32_t	version;		/* 1 */
+	uint32_t	tag_num;
+	uint16_t	old_xcnt;
+	uint16_t	new_xcnt;
+	advfs_extent_t	old_xt[ADVFS_BMT_XTNTS];	/* 16B */
+	advfs_extent_t	new_xt[ADVFS_BMT_XTNTS];	/* 16B */
+};
+
+/* FTA_FS directory entry agents (Phase 3.1g) */
+#define FTA_FS_REMOVE_V1		43
+#define FTA_FS_INSERT_V1		46
+#define FTA_FS_LINK_V1			47
+#define FTA_FS_CREATE_V1		48
+
+struct ftx_dir_rec {
+	uint32_t version;		/* 1 */
+	uint32_t dir_tag;		/* parent directory tag.num */
+	uint32_t page_idx;		/* directory page index */
+	uint32_t entry_offset;		/* byte offset within page */
+	uint16_t entry_size;		/* total entry size */
+	uint16_t namecount;
+	uint32_t child_tag;		/* entry's tag.num */
+	uint32_t child_seq;		/* entry's tag.seq */
+	char     name[256];		/* name bytes (fixed max) */
+};
+
+struct ftx_stat_rec {
+	uint32_t version;
+	uint32_t tag_num;
+	uint64_t old_size;
+	uint64_t new_size;
+	uint32_t old_mode;
+	uint32_t new_mode;
+	uint32_t old_nlink;
+	uint32_t new_nlink;
+};
+
+/* FTA_BS_VD agents (Phase 4.3 — online volume add/remove) */
+#define FTA_BS_VD_ADD_V1		50
+#define FTA_BS_VD_REMOVE_V1		51
+
+struct ftx_vd_add_rec {
+	uint32_t		version;	/* 1 */
+	uint32_t		vd_index;
+	uint32_t		old_vd_count;
+	uint32_t		new_vd_count;
+	advfs_vol_member_t	saved_member;	/* redo: write this entry */
+};
+
+struct ftx_vd_remove_rec {
+	uint32_t		version;	/* 1 */
+	uint32_t		vd_index;
+	uint32_t		old_vd_count;
+	uint32_t		new_vd_count;
+	advfs_vol_member_t	saved_member;	/* undo: restore entry */
+};
+
+/* advfs_inode.c — FTA_FS_UPDATE_V1 + FTA_BS_XTNT_UPD_REC_V1 agents */
+int fta_fs_update_redo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_fs_update_undo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_xtnt_upd_redo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_xtnt_upd_undo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_xtnt_overflow_redo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_xtnt_overflow_undo(struct super_block *sb, const void *rec, uint32_t len);
+extern struct kmem_cache *advfs_inode_cache;
+void advfs_init_once(void *foo);
+struct inode *advfs_iget(struct super_block *sb, advfs_tag_t tag);
+void advfs_evict_inode(struct inode *inode);
+int advfs_write_inode(struct inode *inode, struct writeback_control *wbc);
+struct inode *advfs_alloc_inode(struct super_block *sb);
+void advfs_free_inode(struct inode *inode);
+
+/* advfs_dir.c — directory operations + mutation helpers + agents */
+int fta_bmt_alloc_mcell_redo(struct super_block *sb,
+    const void *rec, uint32_t len);
+int fta_bmt_alloc_mcell_undo(struct super_block *sb,
+    const void *rec, uint32_t len);
+int fta_tag_write_redo(struct super_block *sb,
+    const void *rec, uint32_t len);
+int fta_tag_write_undo(struct super_block *sb,
+    const void *rec, uint32_t len);
+extern const struct inode_operations advfs_dir_iops;
+extern const struct file_operations advfs_dir_fops;
+
+int advfs_tag_alloc(struct super_block *sb,
+    struct advfs_ftx_handle *parent, advfs_tag_t *tag_out);
+int advfs_tag_free(struct super_block *sb,
+    struct advfs_ftx_handle *parent, advfs_tag_t *tag);
+int advfs_mcell_alloc(struct super_block *sb,
+    struct advfs_ftx_handle *parent,
+    advfs_tag_t tag, advfs_mcell_id_t *mcid_out);
+int advfs_mcell_free(struct super_block *sb,
+    struct advfs_ftx_handle *parent, advfs_mcell_id_t mcid);
+int fta_bmt_free_mcell_redo(struct super_block *sb,
+    const void *rec, uint32_t len);
+int fta_bmt_free_mcell_undo(struct super_block *sb,
+    const void *rec, uint32_t len);
+int fta_dir_insert_redo(struct super_block *sb,
+    const void *rec, uint32_t len);
+int fta_dir_insert_undo(struct super_block *sb,
+    const void *rec, uint32_t len);
+int fta_dir_remove_redo(struct super_block *sb,
+    const void *rec, uint32_t len);
+int fta_dir_remove_undo(struct super_block *sb,
+    const void *rec, uint32_t len);
+int advfs_dir_add_entry(struct inode *dir,
+    struct advfs_ftx_handle *parent,
+    const char *name, int namelen, advfs_tag_t tag);
+int advfs_dir_remove_entry(struct inode *dir,
+    struct advfs_ftx_handle *parent,
+    const char *name, int namelen);
+
+/* advfs_ioctl.c — volume management ioctls */
+long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+int fta_vd_add_redo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_vd_add_undo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_vd_remove_redo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_vd_remove_undo(struct super_block *sb, const void *rec, uint32_t len);
+
+/* advfs_file.c — shared setattr */
+int advfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+    struct iattr *iattr);
+
+/* advfs_file.c */
+extern const struct inode_operations advfs_file_iops;
+extern const struct inode_operations advfs_symlink_iops;
+extern const struct file_operations advfs_file_fops;
+extern const struct address_space_operations advfs_aops;
+
+/* advfs_ftx.c */
+int advfs_ftx_init(struct advfs_sb_info *sbi);
+void advfs_ftx_destroy(struct advfs_sb_info *sbi);
+int advfs_ftx_register_agent(struct advfs_ftx_state *ftx,
+    uint32_t agent_id, const char *name,
+    advfs_ftx_redo_fn redo_fn, advfs_ftx_undo_fn undo_fn,
+    advfs_ftx_rootdone_fn rootdone_fn);
+int advfs_ftx_start(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *parent,
+    struct advfs_ftx_handle *handle_out);
+int advfs_ftx_done(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *handle, uint32_t agent_id,
+    const void *redo_rec, uint32_t redo_len,
+    const void *undo_rec, uint32_t undo_len);
+int advfs_ftx_fail(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *handle);
+struct buffer_head *advfs_ftx_pin_page(
+    struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *handle,
+    struct block_device *bdev, uint32_t blk);
+void *advfs_ftx_pin_buf(struct advfs_ftx_handle *handle,
+    struct buffer_head *bh);
+void advfs_ftx_mark_dirty(struct advfs_ftx_handle *handle,
+    struct buffer_head *bh);
+int advfs_ftx_set_rootdone(struct advfs_ftx_handle *handle,
+    uint32_t agent_id, const void *rec, uint32_t len);
+
+/* advfs_alloc.c — SBM allocator + SBM agent callbacks */
+int fta_sbm_alloc_redo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_sbm_alloc_undo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_sbm_free_redo(struct super_block *sb, const void *rec, uint32_t len);
+int fta_sbm_free_undo(struct super_block *sb, const void *rec, uint32_t len);
+int advfs_sbm_init(struct advfs_volume *vol);
+void advfs_sbm_destroy_vol(struct advfs_volume *vol);
+
+/* Per-volume allocation (Phase 4.2) */
+struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi);
+int advfs_extent_alloc_vol(struct super_block *sb, struct advfs_volume *vol,
+    struct advfs_ftx_handle *parent,
+    uint32_t count, uint32_t *vdblk_out);
+int advfs_extent_free_vol(struct super_block *sb, struct advfs_volume *vol,
+    struct advfs_ftx_handle *parent,
+    uint32_t vdblk, uint32_t count);
+
+/* Legacy wrappers — pick volume automatically */
+int advfs_extent_alloc(struct super_block *sb,
+    struct advfs_ftx_handle *parent,
+    uint32_t count, uint32_t *vdblk_out);
+int advfs_extent_free(struct super_block *sb,
+    struct advfs_ftx_handle *parent,
+    uint32_t vdblk, uint32_t count);
+
+/* advfs_inode.c — multi-extent helpers */
+int advfs_kern_extent_add(struct advfs_inode_info *ii,
+    uint32_t fob, uint32_t vdblk, uint32_t vd_index);
+
+/* advfs_iomap.c */
+extern const struct iomap_ops advfs_iomap_ops;
+extern const struct iomap_ops advfs_iomap_ops_noalloc;
+int advfs_writepages(struct address_space *mapping,
+    struct writeback_control *wbc);
+
+#endif /* _ADVFS_INTERNAL_H_ */

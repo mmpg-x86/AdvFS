@@ -1,0 +1,62 @@
+Warning: Permanently added '192.168.122.165' (ED25519) to the list of known hosts.
+=== Testing clean_256m.img ===
+Size: 268435456 bytes
+[OK]  tagdir slot 1: seqNo=0x8001 vdIndex=1
+[OK]  BSR_BFS_ATTR: state=1 name="default" cloneId=0
+verify: OK
+
+MOUNT: OK
+total 4
+dr-xr-xr-x 2 root root    0 Dec 31  1969 .
+drwxr-xr-x 6 root root 4096 Mar 31 14:58 ..
+ENTRIES: 0
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/loop0      256M     0     0    - /mnt/advfs-ref
+SANITIZERS: clean
+
+=== Testing clean_64m.img ===
+Size: 67108864 bytes
+[OK]  tagdir slot 1: seqNo=0x8001 vdIndex=1
+[OK]  BSR_BFS_ATTR: state=1 name="default" cloneId=0
+verify: OK
+
+MOUNT: OK
+total 4
+dr-xr-xr-x 2 root root    0 Dec 31  1969 .
+drwxr-xr-x 6 root root 4096 Mar 31 14:58 ..
+ENTRIES: 0
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/loop0       64M     0     0    - /mnt/advfs-ref
+SANITIZERS: clean
+
+=== Testing clean_8m.img ===
+Size: 8388608 bytes
+[OK]  tagdir slot 1: seqNo=0x8001 vdIndex=1
+[OK]  BSR_BFS_ATTR: state=1 name="default" cloneId=0
+verify: OK
+
+MOUNT: OK
+total 4
+dr-xr-xr-x 2 root root    0 Dec 31  1969 .
+drwxr-xr-x 6 root root 4096 Mar 31 14:58 ..
+ENTRIES: 0
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/loop0      8.0M     0     0    - /mnt/advfs-ref
+SANITIZERS: clean
+
+=== Testing named_fileset.img ===
+Size: 67108864 bytes
+[OK]  tagdir slot 1: seqNo=0x8001 vdIndex=1
+[OK]  BSR_BFS_ATTR: state=1 name="userdata" cloneId=0
+verify: OK
+
+MOUNT: OK
+total 4
+dr-xr-xr-x 2 root root    0 Dec 31  1969 .
+drwxr-xr-x 6 root root 4096 Mar 31 14:58 ..
+ENTRIES: 0
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/loop0       64M     0     0    - /mnt/advfs-ref
+SANITIZERS: clean
+
+=== REFERENCE IMAGE TESTING COMPLETE ===

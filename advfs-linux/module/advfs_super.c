@@ -1,0 +1,1192 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * advfs_super.c -- superblock operations, module registration.
+ *
+ * Phase 1: read-only mount via fs_context API.
+ * Reads the domain root anchor from the fake superblock,
+ * validates via advfs_domain_root_validate(), and sets up the root inode.
+ *
+ * The advfs_domain_root_t at byte 0 of the fake superblock page is
+ * the NEW format written by mkfs_advfs.  Real Tru64 images have the
+ * domain root information in RBMT BSR_DMN_ATTR records and only the
+ * MSFS_MAGIC sentinel at byte 1372.  advfs_domain_root_validate()
+ * returns ADVFS_E_LEGACY_IMAGE for that case (not yet supported).
+ */
+
+#include <linux/fs_context.h>
+#include <linux/fs_parser.h>
+#include <linux/statfs.h>
+#include <linux/seq_file.h>
+
+#include "advfs_internal.h"
+
+/* ------------------------------------------------------------------ */
+/* Mount option parsing                                               */
+/* ------------------------------------------------------------------ */
+
+enum {
+	Opt_volumes,
+};
+
+static const struct fs_parameter_spec advfs_fs_parameters[] = {
+	fsparam_string("volumes", Opt_volumes),
+	{}
+};
+
+/* ------------------------------------------------------------------ */
+/* super_operations                                                   */
+/* ------------------------------------------------------------------ */
+
+static void advfs_put_super(struct super_block *sb)
+{
+	advfs_debug(sb, "put_super\n");
+	/* sbi freed in kill_sb — single ownership point */
+}
+
+static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
+{
+	struct super_block *sb = dentry->d_sb;
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+
+	buf->f_type = MSFS_MAGIC;
+	buf->f_bsize = sb->s_blocksize;
+	buf->f_namelen = ADVFS_DIR_MAX_NAME;
+
+	/* Sum across all mounted volumes */
+	{
+		uint32_t i;
+		uint64_t total_blks = 0, free_blks = 0;
+		bool have_sbm = false;
+
+		for (i = 0; i < sbi->max_vd_index; i++) {
+			struct advfs_volume *vol = &sbi->vols[i];
+
+			if (vol->state != ADVFS_VDS_ACTIVE)
+				continue;
+			if (vol->total_clusters == 0)
+				continue;
+			have_sbm = true;
+			total_blks += (uint64_t)vol->total_clusters *
+			    vol->stg_cluster / (sb->s_blocksize / 512);
+			{
+				int free_c = atomic_read(&vol->free_clusters);
+
+				/* Clamp to >=0: transient negative from
+				 * concurrent atomic_sub is possible. */
+				if (free_c > 0)
+					free_blks += (uint64_t)free_c *
+					    vol->stg_cluster /
+					    (sb->s_blocksize / 512);
+			}
+		}
+		if (have_sbm) {
+			buf->f_blocks = total_blks;
+			buf->f_bfree = free_blks;
+		} else {
+			buf->f_blocks = bdev_nr_sectors(sb->s_bdev) /
+			    (sb->s_blocksize / 512);
+			buf->f_bfree = buf->f_blocks;
+		}
+	}
+	buf->f_bavail = sb_rdonly(sb) ? 0 : buf->f_bfree;
+	/* Report inode capacity from tag directory geometry.
+	 * One tag dir page holds ADVFS_TD_TAGS_PG (1022) slots.
+	 * Slots 0 (anchor) and 1 (fileset) are reserved.
+	 * f_ffree must be > 0 or VFS rejects create with ENOSPC
+	 * before calling advfs_create. */
+	buf->f_files = ADVFS_TD_TAGS_PG;
+	buf->f_ffree = ADVFS_TD_TAGS_PG > 2 ? ADVFS_TD_TAGS_PG - 2 : 0;
+
+	return 0;
+}
+
+static int advfs_show_options(struct seq_file *m, struct dentry *root)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(root->d_sb);
+	uint32_t i;
+	bool first = true;
+
+	/* Show volumes= mount option if additional volumes are mounted */
+	for (i = 1; i < sbi->max_vd_index; i++) {
+		if (sbi->vols[i].state != ADVFS_VDS_ACTIVE)
+			continue;
+		if (first) {
+			seq_puts(m, ",volumes=");
+			first = false;
+		} else {
+			seq_putc(m, ':');
+		}
+		/* %pg prints the bdev name (e.g. "sdb1"), not the original
+		 * user-supplied path. Intentional: survives device renumbering
+		 * and is the standard kernel convention (cf. ext4, btrfs). */
+		seq_printf(m, "%pg", sbi->vols[i].bdev);
+	}
+	return 0;
+}
+
+static int advfs_sync_fs(struct super_block *sb, int wait)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+
+	/* Flush iomap dirty pages first, then block device buffers */
+	if (wait) {
+		uint32_t i;
+
+		sync_inodes_sb(sb);
+		/* Sync all mounted volumes */
+		for (i = 0; i < sbi->max_vd_index; i++) {
+			struct advfs_volume *vol = &sbi->vols[i];
+
+			if (vol->state == ADVFS_VDS_ACTIVE && vol->bdev)
+				sync_blockdev(vol->bdev);
+		}
+	}
+	return 0;
+}
+
+static const struct super_operations advfs_sops = {
+	.alloc_inode  = advfs_alloc_inode,
+	.free_inode   = advfs_free_inode,
+	.write_inode  = advfs_write_inode,
+	.evict_inode  = advfs_evict_inode,
+	.put_super    = advfs_put_super,
+	.statfs       = advfs_statfs,
+	.show_options = advfs_show_options,
+	.sync_fs      = advfs_sync_fs,
+};
+
+/* ------------------------------------------------------------------ */
+/* Multi-volume discovery                                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * advfs_discover_volumes -- open and validate additional domain volumes.
+ *
+ * @sb:      VFS superblock (for blocksize, rdonly flag)
+ * @sbi:     domain state (vols[] populated on success)
+ * @paths:   colon-separated device paths (e.g. "/dev/sdb1:/dev/sdc1")
+ * @dr:      domain root from control volume (for UUID match)
+ *
+ * For each additional volume:
+ *   1. Open the block device
+ *   2. Read and validate its fake superblock (domain_uuid must match)
+ *   3. Read RBMT → populate per-volume SBM/BMT/stgCluster
+ *   4. Init I/O backend
+ *   5. Init SBM allocator
+ */
+static int
+advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
+    const char *paths, const advfs_domain_root_t *ctrl_dr)
+{
+	char *buf, *p, *path;
+	int err = 0;
+
+	buf = kstrdup(paths, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	p = buf;
+	while ((path = strsep(&p, ":")) != NULL) {
+		struct advfs_volume *vol;
+		struct file *bdev_file;
+		struct block_device *bdev;
+		struct buffer_head *bh;
+		const advfs_domain_root_t *vdr;
+		advfs_bmt_page_t *rbmt;
+		const advfs_mcell_rec_t *xhdr;
+		const advfs_extent_rec_t *xxr;
+		blk_mode_t mode;
+		uint32_t on_disk_vd_index = 0;
+		uint32_t on_disk_stg_cluster = 16;
+
+		if (*path == '\0')
+			continue;
+
+		mode = sb_rdonly(sb) ? BLK_OPEN_READ :
+		    (BLK_OPEN_READ | BLK_OPEN_WRITE |
+		     BLK_OPEN_RESTRICT_WRITES);
+		bdev_file = bdev_file_open_by_path(path, mode,
+		    sbi, NULL);
+		if (IS_ERR(bdev_file)) {
+			advfs_err(sb, "cannot open volume %s: %ld\n",
+			    path, PTR_ERR(bdev_file));
+			err = PTR_ERR(bdev_file);
+			break;
+		}
+		bdev = file_bdev(bdev_file);
+
+		/* Reject duplicate bdev — control vol or already-opened vol.
+		 * Catches: same path twice, different paths to same device,
+		 * and corrupt images with distinct vdIndex on same device. */
+		if (bdev == sb->s_bdev) {
+			advfs_err(sb,
+			    "volume %s is the control volume\n", path);
+			fput(bdev_file);
+			err = -EINVAL;
+			break;
+		}
+		{
+			uint32_t vi;
+			bool dup = false;
+
+			for (vi = 0; vi < sbi->max_vd_index; vi++) {
+				if (sbi->vols[vi].state == ADVFS_VDS_ACTIVE &&
+				    sbi->vols[vi].bdev == bdev) {
+					dup = true;
+					break;
+				}
+			}
+			if (dup) {
+				advfs_err(sb,
+				    "volume %s duplicates an already-opened "
+				    "device\n", path);
+				fput(bdev_file);
+				err = -EBUSY;
+				break;
+			}
+		}
+
+		/* Match control volume blocksize on secondary volumes */
+		set_blocksize(bdev_file, sb->s_blocksize);
+
+		/* Read fake superblock from this volume */
+		bh = __bread(bdev,
+		    advfs_blk_to_lin(MSFS_FAKE_SB_BLK, sb),
+		    sb->s_blocksize);
+		if (!bh) {
+			advfs_err(sb, "cannot read superblock from %s\n",
+			    path);
+			fput(bdev_file);
+			err = -EIO;
+			break;
+		}
+
+		vdr = (const advfs_domain_root_t *)bh->b_data;
+		if (advfs_domain_root_validate(vdr) != ADVFS_E_OK) {
+			advfs_err(sb, "invalid domain root on %s\n", path);
+			brelse(bh);
+			fput(bdev_file);
+			err = -EUCLEAN;
+			break;
+		}
+
+		/* Validate domain UUID matches control volume */
+		if (memcmp(&vdr->domain_uuid, &ctrl_dr->domain_uuid,
+		    sizeof(ctrl_dr->domain_uuid)) != 0) {
+			advfs_err(sb,
+			    "domain UUID mismatch on %s\n", path);
+			brelse(bh);
+			fput(bdev_file);
+			err = -EUCLEAN;
+			break;
+		}
+		brelse(bh);
+
+		/* Read RBMT to discover on-disk vdIndex, SBM, BMT,
+		 * stgCluster.  Must read RBMT *before* selecting the
+		 * vol slot because vdIndex determines array position. */
+		rbmt = kmalloc(sizeof(*rbmt), GFP_KERNEL);
+		if (!rbmt) {
+			fput(bdev_file);
+			err = -ENOMEM;
+			break;
+		}
+
+		/* Temporary I/O context for RBMT read (vol not set up yet) */
+		{
+			advfs_io_ops_t tmp_io;
+			struct advfs_kern_ctx tmp_kc;
+
+			advfs_io_kern_init(&tmp_io, &tmp_kc, sb, bdev);
+			err = advfs_bmt_read_page(&tmp_io,
+			    MSFS_RESERVED_BLKS, rbmt);
+		}
+		if (err != ADVFS_E_OK) {
+			advfs_err(sb, "RBMT read failed on %s\n", path);
+			kfree(rbmt);
+			fput(bdev_file);
+			err = -EIO;
+			break;
+		}
+
+		/* Cell 6: BSR_VD_ATTR → vdIndex + stgCluster (single parse) */
+		{
+			const advfs_mcell_rec_t *vhdr;
+
+			vhdr = advfs_mcell_find_rec(&rbmt->bsMCA[6],
+			    ADVFS_BSR_VD_ATTR);
+			if (vhdr && vhdr->bCnt >=
+			    sizeof(advfs_mcell_rec_t) +
+			    sizeof(advfs_vol_attr_t)) {
+				const advfs_vol_attr_t *va =
+				    (const advfs_vol_attr_t *)(vhdr + 1);
+				on_disk_vd_index =
+				    ADVFS_R16(va->vdIndex);
+				on_disk_stg_cluster =
+				    ADVFS_R32(va->stgCluster);
+				if (on_disk_stg_cluster == 0 ||
+				    on_disk_stg_cluster > 1024)
+					on_disk_stg_cluster = 16;
+			}
+		}
+		if (on_disk_vd_index == 0 ||
+		    on_disk_vd_index > ADVFS_MAX_VDI) {
+			advfs_err(sb,
+			    "invalid vdIndex %u on %s\n",
+			    on_disk_vd_index, path);
+			kfree(rbmt);
+			fput(bdev_file);
+			err = -EUCLEAN;
+			break;
+		}
+
+		/* Grow vols[] if needed for this vdIndex */
+		if (on_disk_vd_index > sbi->vols_alloc) {
+			uint32_t new_alloc = on_disk_vd_index;
+			struct advfs_volume *new_vols;
+
+			new_vols = kvcalloc(new_alloc,
+			    sizeof(*new_vols), GFP_KERNEL);
+			if (!new_vols) {
+				kfree(rbmt);
+				fput(bdev_file);
+				err = -ENOMEM;
+				break;
+			}
+			memcpy(new_vols, sbi->vols,
+			    sbi->vols_alloc * sizeof(*new_vols));
+			kvfree(sbi->vols);
+			sbi->vols = new_vols;
+			sbi->vols_alloc = new_alloc;
+		}
+
+		/* Use on-disk vdIndex as array slot (1-based → 0-based) */
+		vol = &sbi->vols[on_disk_vd_index - 1];
+		if (vol->state != ADVFS_VDS_UNUSED) {
+			advfs_err(sb,
+			    "duplicate vdIndex %u on %s\n",
+			    on_disk_vd_index, path);
+			kfree(rbmt);
+			fput(bdev_file);
+			err = -EUCLEAN;
+			break;
+		}
+
+		vol->vd_index = on_disk_vd_index;
+		vol->state = ADVFS_VDS_ACTIVE;
+		vol->bdev_file = bdev_file;
+		vol->bdev = bdev;
+		advfs_io_kern_init(&vol->io, &vol->kern_ctx, sb, bdev);
+		mutex_init(&vol->sbm_lock);
+		vol->sbm_tree = RB_ROOT;
+		mutex_init(&vol->bmt_alloc_lock);
+		vol->rbmt_blk = MSFS_RESERVED_BLKS;
+
+		/* Track highest vdIndex for loop bounds */
+		if (on_disk_vd_index > sbi->max_vd_index)
+			sbi->max_vd_index = on_disk_vd_index;
+
+		/* Cell 4: BMT extent */
+		xhdr = advfs_mcell_find_rec(&rbmt->bsMCA[4],
+		    ADVFS_BSR_XTNTS);
+		if (xhdr && xhdr->bCnt >= sizeof(advfs_mcell_rec_t) +
+		    sizeof(advfs_extent_rec_t)) {
+			xxr = (const advfs_extent_rec_t *)(xhdr + 1);
+			if (ADVFS_R16(xxr->firstXtnt.xCnt) >= 2) {
+				vol->bmt_blk = ADVFS_R32(
+				    xxr->firstXtnt.bsXA[0].vdBlk);
+				vol->bmt_pg_count = ADVFS_R32(
+				    xxr->firstXtnt.bsXA[1].bfPage);
+				if (vol->bmt_pg_count == 0)
+					vol->bmt_pg_count = 1;
+			}
+		}
+
+		/* Cell 1: SBM extent */
+		xhdr = advfs_mcell_find_rec(&rbmt->bsMCA[1],
+		    ADVFS_BSR_XTNTS);
+		if (xhdr && xhdr->bCnt >= sizeof(advfs_mcell_rec_t) +
+		    sizeof(advfs_extent_rec_t)) {
+			xxr = (const advfs_extent_rec_t *)(xhdr + 1);
+			if (ADVFS_R16(xxr->firstXtnt.xCnt) >= 2) {
+				vol->sbm_blk = ADVFS_R32(
+				    xxr->firstXtnt.bsXA[0].vdBlk);
+				vol->sbm_pg_count = ADVFS_R32(
+				    xxr->firstXtnt.bsXA[1].bfPage);
+			}
+		}
+
+		/* stgCluster already extracted from BSR_VD_ATTR above */
+		vol->stg_cluster = on_disk_stg_cluster;
+		kfree(rbmt);
+
+		/* Init SBM for this volume */
+		if (vol->sbm_blk && vol->sbm_pg_count) {
+			uint32_t real_clusters;
+
+			err = advfs_sbm_init(vol);
+			if (err) {
+				advfs_err(sb,
+				    "SBM init failed on %s: %d\n",
+				    path, err);
+				fput(bdev_file);
+				vol->bdev_file = NULL;
+				vol->bdev = NULL;
+				vol->state = ADVFS_VDS_UNUSED;
+				break;
+			}
+
+			real_clusters = (uint32_t)(
+			    bdev_nr_bytes(bdev) / ADVFS_PGSZ);
+			if (vol->total_clusters > real_clusters) {
+				uint32_t used = vol->total_clusters -
+				    atomic_read(&vol->free_clusters);
+
+				vol->total_clusters = real_clusters;
+				atomic_set(&vol->free_clusters,
+				    (used < real_clusters) ?
+				    real_clusters - used : 0);
+			}
+		}
+
+		advfs_info(sb, "volume %u (%s): BMT=%u SBM=%u "
+		    "clusters=%u/%u\n",
+		    on_disk_vd_index, path, vol->bmt_blk, vol->sbm_blk,
+		    atomic_read(&vol->free_clusters),
+		    vol->total_clusters);
+	}
+
+	kfree(buf);
+
+	/* On error, close all volumes opened so far (except vol1) */
+	if (err) {
+		uint32_t i;
+
+		for (i = 1; i < sbi->max_vd_index; i++) {
+			if (sbi->vols[i].bdev_file) {
+				advfs_sbm_destroy_vol(&sbi->vols[i]);
+				fput(sbi->vols[i].bdev_file);
+				sbi->vols[i].bdev_file = NULL;
+				sbi->vols[i].bdev = NULL;
+				sbi->vols[i].state = ADVFS_VDS_UNUSED;
+			}
+		}
+	}
+
+	return err;
+}
+
+/* ------------------------------------------------------------------ */
+/* fill_super                                                         */
+/* ------------------------------------------------------------------ */
+
+static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
+{
+	struct advfs_sb_info *sbi;
+	struct buffer_head *bh = NULL;
+	const advfs_domain_root_t *dr;
+	struct inode *root_inode;
+	int err, vrc;
+
+	/* Phase 2: allow RW mount. RO still supported via mount -o ro. */
+
+	/* Warn at mount time for untested page size configurations.
+	 * We don't BUILD_BUG_ON because that prevents building on ARM64. */
+	if (PAGE_SIZE > ADVFS_PGSZ)
+		printk(KERN_WARNING "advfs: PAGE_SIZE %lu > ADVFS_PGSZ %u — untested configuration\n",
+		    PAGE_SIZE, (unsigned int)ADVFS_PGSZ);
+
+	/* Allocate per-superblock info */
+	sbi = kvzalloc(sizeof(*sbi), GFP_KERNEL);
+	if (!sbi)
+		return -ENOMEM;
+	sb->s_fs_info = sbi;
+
+	sbi->sb = sb;
+	mutex_init(&sbi->scratch_lock);
+	mutex_init(&sbi->tagdir_lock);
+	mutex_init(&sbi->domain_lock);
+	mutex_init(&sbi->volume_ops_mutex);
+	atomic64_set(&sbi->stat_kern_reads, 0);
+	atomic64_set(&sbi->stat_io_errors, 0);
+
+	/* Pre-allocate scratch buffer for lib/ BMT calls */
+	sbi->scratch_buf = kmalloc(sizeof(*sbi->scratch_buf), GFP_KERNEL);
+	if (!sbi->scratch_buf) {
+		err = -ENOMEM;
+		goto err_free_sbi;
+	}
+
+	/*
+	 * Set block size.  sb_set_blocksize rejects sizes > PAGE_SIZE,
+	 * so on x86_64 (PAGE_SIZE=4096) we use 4096, not ADVFS_PGSZ.
+	 * On systems with PAGE_SIZE >= 8192 we use ADVFS_PGSZ directly.
+	 */
+	if (!sb_set_blocksize(sb, min_t(unsigned int, ADVFS_PGSZ, PAGE_SIZE))) {
+		advfs_err(sb, "unable to set blocksize\n");
+		err = -EINVAL;
+		goto err_free_scratch;
+	}
+
+	/* Init kernel I/O backend — vol1 bdev set after domain root read */
+
+	/* Set basic superblock fields */
+	sb->s_op = &advfs_sops;
+	sb->s_magic = MSFS_MAGIC;
+	sb->s_time_gran = 1000;	/* microseconds (Tru64 struct timeval) */
+	sb->s_maxbytes = MAX_LFS_FILESIZE;
+
+	/*
+	 * Read fake superblock page (block MSFS_FAKE_SB_BLK).
+	 * With 4K blocks, AdvFS block 16 is at Linux block 16*2 = 32.
+	 * With 8K blocks, AdvFS block 16 is at Linux block 16.
+	 */
+	bh = sb_bread(sb, advfs_blk_to_lin(MSFS_FAKE_SB_BLK, sb));
+	if (!bh) {
+		advfs_err(sb, "unable to read fake superblock (block %u)\n",
+		    MSFS_FAKE_SB_BLK);
+		err = -EIO;
+		goto err_free_scratch;
+	}
+
+	/* Validate domain root using the shared validator.
+	 * This checks magic, ODS version, rbmt_blk, and CRC32C. */
+	dr = (const advfs_domain_root_t *)bh->b_data;
+	vrc = advfs_domain_root_validate(dr);
+	if (vrc == ADVFS_E_LEGACY_IMAGE) {
+		advfs_err(sb, "legacy Tru64 image (no domain root) — not yet supported\n");
+		err = -EINVAL;
+		goto err_brelse;
+	}
+	if (vrc != ADVFS_E_OK) {
+		advfs_corrupt(sb, "domain root validation failed (rc=%d, magic=0x%08x)\n",
+		    vrc, ADVFS_R32(dr->magic));
+		err = advfs_err_to_errno(vrc);
+		goto err_brelse;
+	}
+
+	sbi->ods_version = ADVFS_R32(dr->ods_version);
+	sbi->vd_count = ADVFS_R32(dr->vd_count);
+	if (sbi->vd_count == 0)
+		sbi->vd_count = 1;	/* corrupt image guard (review) */
+	/* max_vd_index is the highest vdIndex seen, used as loop bound;
+	 * NOT the same as vd_count (sparse domains have gaps). Initial
+	 * value from vd_count; updated by discover_volumes per on-disk vdIndex. */
+	sbi->max_vd_index = sbi->vd_count;
+	sbi->log_vd = 1;	/* Phase 4.1: log always on vol1. Phase 4.2 reads from BSR_DMN_ATTR */
+	sbi->tagdir_vd = 1;	/* Phase 4.1: tag dir always on vol1 */
+
+	/* Dynamically allocate volume table — sized to max_vd_index.
+	 * Only active slots get mutex_init; unused slots stay zeroed. */
+	sbi->vols_alloc = sbi->max_vd_index;
+	if (sbi->vols_alloc < 1)
+		sbi->vols_alloc = 1;
+	sbi->vols = kvcalloc(sbi->vols_alloc, sizeof(*sbi->vols), GFP_KERNEL);
+	if (!sbi->vols) {
+		err = -ENOMEM;
+		goto err_brelse;
+	}
+
+	/* Initialize volume 1 (control volume) */
+	{
+		struct advfs_volume *v1 = &sbi->vols[0];
+
+		v1->vd_index = 1;
+		v1->state = ADVFS_VDS_ACTIVE;
+		v1->bdev_file = NULL;	/* VFS owns control vol bdev */
+		v1->bdev = sb->s_bdev;
+		advfs_io_kern_init(&v1->io, &v1->kern_ctx, sb, sb->s_bdev);
+		mutex_init(&v1->sbm_lock);
+		v1->sbm_tree = RB_ROOT;
+		mutex_init(&v1->bmt_alloc_lock);
+		v1->rbmt_blk = MSFS_RESERVED_BLKS;
+		/* bmt_blk is correctly set from RBMT cell 4 below.
+		 * Do NOT set it from dr->rbmt_blk — that is the RBMT
+		 * location, not the BMT location. */
+	}
+
+	/* Discover additional volumes from mount option */
+	if (sbi->vd_count > 1) {
+		struct advfs_mount_opts *opts = fc->fs_private;
+
+		if (!opts || !opts->volume_paths) {
+			advfs_err(sb,
+			    "multi-volume domain (%u vols) requires "
+			    "volumes= mount option\n", sbi->vd_count);
+			err = -EINVAL;
+			goto err_brelse;
+		}
+
+		err = advfs_discover_volumes(sb, sbi,
+		    opts->volume_paths, dr);
+		if (err)
+			goto err_close_volumes;
+
+		/* Phase 4.2: multi-volume RW is now supported.
+		 * Per-volume SBM init + recovery routing are in place. */
+	}
+
+	/* Validate device size against volume membership table.
+	 * vdBlkCnt is in ADVFS page units per mkfs convention.
+	 * (ods.h comment says "512-byte blocks" but mkfs writes page counts;
+	 *  verified: 64MB image → vdBlkCnt=8192, 8192*8192=64MB.) */
+	{
+		const advfs_vol_member_t *vm;
+		uint64_t dev_bytes = bdev_nr_bytes(sb->s_bdev);
+		uint64_t vol_bytes;
+
+		vm = (const advfs_vol_member_t *)
+		    (bh->b_data + ADVFS_VOL_MEMBER_TBL_OFF);
+		vol_bytes = (uint64_t)ADVFS_R32(vm->vdBlkCnt) * ADVFS_PGSZ;
+		if (dev_bytes < vol_bytes) {
+			advfs_err(sb,
+			    "device truncated (%llu bytes, volume expects %llu)\n",
+			    (unsigned long long)dev_bytes,
+			    (unsigned long long)vol_bytes);
+			err = -EUCLEAN;
+			goto err_brelse;
+		}
+	}
+
+	brelse(bh);
+	bh = NULL;
+
+	/*
+	 * Discover BMT and tag directory by reading RBMT page 0.
+	 * RBMT is at block MSFS_RESERVED_BLKS (32) in ADVFS page units.
+	 * Cell 2: BSR_XTNTS for the fileset tag directory bitfile.
+	 * Cell 4: BSR_XTNTS for the BMT bitfile.
+	 * vdBlk values are in ADVFS page units (not 512-byte blocks).
+	 */
+	mutex_lock(&sbi->scratch_lock);
+	err = advfs_bmt_read_page(&advfs_vol1(sbi)->io, MSFS_RESERVED_BLKS,
+	    sbi->scratch_buf);
+	if (err != ADVFS_E_OK) {
+		mutex_unlock(&sbi->scratch_lock);
+		advfs_err(sb, "RBMT read failed: %d\n", err);
+		err = -EIO;
+		goto err_free_scratch;
+	}
+	{
+		const advfs_mcell_rec_t *xhdr;
+		const advfs_extent_rec_t *xxr;
+
+		/* Cell 2: tag directory extent */
+		xhdr = advfs_mcell_find_rec(&sbi->scratch_buf->bsMCA[2],
+		    ADVFS_BSR_XTNTS);
+		if (!xhdr || xhdr->bCnt <
+		    sizeof(advfs_mcell_rec_t) + sizeof(advfs_extent_rec_t)) {
+			mutex_unlock(&sbi->scratch_lock);
+			advfs_err(sb, "no BSR_XTNTS in RBMT cell 2\n");
+			err = -EUCLEAN;
+			goto err_free_scratch;
+		}
+		xxr = (const advfs_extent_rec_t *)(xhdr + 1);
+		if (ADVFS_R16(xxr->firstXtnt.xCnt) < 2) {
+			mutex_unlock(&sbi->scratch_lock);
+			advfs_err(sb, "RBMT cell 2 has no extent entries\n");
+			err = -EUCLEAN;
+			goto err_free_scratch;
+		}
+		/* Phase 1: tag dir must be contiguous (single extent run) */
+		if (ADVFS_R16(xxr->firstXtnt.xCnt) != 2) {
+			mutex_unlock(&sbi->scratch_lock);
+			advfs_err(sb, "fragmented tag directory not supported\n");
+			err = -EOPNOTSUPP;
+			goto err_free_scratch;
+		}
+		sbi->tagdir_blk = ADVFS_R32(xxr->firstXtnt.bsXA[0].vdBlk);
+		advfs_info(sb, "RBMT cell 2: tagdir vdBlk=%u, xCnt=%u\n",
+		    sbi->tagdir_blk,
+		    ADVFS_R16(xxr->firstXtnt.xCnt));
+
+		/* Cell 4: BMT extent.
+		 * vdBlk is in ADVFS page units (same as bmt_read_page expects). */
+		xhdr = advfs_mcell_find_rec(&sbi->scratch_buf->bsMCA[4],
+		    ADVFS_BSR_XTNTS);
+		if (!xhdr || xhdr->bCnt <
+		    sizeof(advfs_mcell_rec_t) + sizeof(advfs_extent_rec_t)) {
+			mutex_unlock(&sbi->scratch_lock);
+			advfs_err(sb, "no BSR_XTNTS in RBMT cell 4\n");
+			err = -EUCLEAN;
+			goto err_free_scratch;
+		}
+		xxr = (const advfs_extent_rec_t *)(xhdr + 1);
+		if (ADVFS_R16(xxr->firstXtnt.xCnt) < 2) {
+			mutex_unlock(&sbi->scratch_lock);
+			advfs_err(sb, "RBMT cell 4 has no extent entries\n");
+			err = -EUCLEAN;
+			goto err_free_scratch;
+		}
+		/* Phase 1: BMT must be contiguous (single extent run) */
+		if (ADVFS_R16(xxr->firstXtnt.xCnt) != 2) {
+			mutex_unlock(&sbi->scratch_lock);
+			advfs_err(sb, "fragmented BMT not supported\n");
+			err = -EOPNOTSUPP;
+			goto err_free_scratch;
+		}
+		advfs_vol1(sbi)->bmt_blk = ADVFS_R32(
+		    xxr->firstXtnt.bsXA[0].vdBlk);
+		advfs_vol1(sbi)->bmt_pg_count = ADVFS_R32(
+		    xxr->firstXtnt.bsXA[1].bfPage);
+		if (advfs_vol1(sbi)->bmt_pg_count == 0)
+			advfs_vol1(sbi)->bmt_pg_count = 1;
+		advfs_info(sb, "RBMT cell 4: BMT vdBlk=%u, pages=%u\n",
+		    advfs_vol1(sbi)->bmt_blk,
+		    advfs_vol1(sbi)->bmt_pg_count);
+
+		/* Cell 1: SBM extent */
+		xhdr = advfs_mcell_find_rec(&sbi->scratch_buf->bsMCA[1],
+		    ADVFS_BSR_XTNTS);
+		if (xhdr && xhdr->bCnt >=
+		    sizeof(advfs_mcell_rec_t) + sizeof(advfs_extent_rec_t)) {
+			xxr = (const advfs_extent_rec_t *)(xhdr + 1);
+			if (ADVFS_R16(xxr->firstXtnt.xCnt) >= 2) {
+				advfs_vol1(sbi)->sbm_blk = ADVFS_R32(
+				    xxr->firstXtnt.bsXA[0].vdBlk);
+				advfs_vol1(sbi)->sbm_pg_count = ADVFS_R32(
+				    xxr->firstXtnt.bsXA[1].bfPage);
+				advfs_info(sb,
+				    "RBMT cell 1: SBM vdBlk=%u, pages=%u\n",
+				    advfs_vol1(sbi)->sbm_blk,
+				    advfs_vol1(sbi)->sbm_pg_count);
+			}
+		}
+		/* Get stgCluster from BSR_VD_ATTR in RBMT cell 6 */
+		{
+			const advfs_mcell_rec_t *vhdr;
+
+			vhdr = advfs_mcell_find_rec(
+			    &sbi->scratch_buf->bsMCA[6],
+			    ADVFS_BSR_VD_ATTR);
+			if (vhdr && vhdr->bCnt >=
+			    sizeof(advfs_mcell_rec_t) +
+			    sizeof(advfs_vol_attr_t)) {
+				const advfs_vol_attr_t *va =
+				    (const advfs_vol_attr_t *)(vhdr + 1);
+				advfs_vol1(sbi)->stg_cluster =
+				    ADVFS_R32(va->stgCluster);
+			} else {
+				advfs_vol1(sbi)->stg_cluster = 16;
+			}
+		}
+	}
+	mutex_unlock(&sbi->scratch_lock);
+
+	advfs_debug(sb, "BMT at page %u, tagdir at page %u\n",
+	    advfs_vol1(sbi)->bmt_blk, sbi->tagdir_blk);
+
+	/* Validate device contains all discovered metadata */
+	{
+		uint64_t dev_bytes = bdev_nr_bytes(sb->s_bdev);
+		uint32_t last_meta;
+
+		last_meta = advfs_vol1(sbi)->bmt_blk;
+		if (sbi->tagdir_blk > last_meta)
+			last_meta = sbi->tagdir_blk;
+		if (dev_bytes < ((uint64_t)last_meta + 1) * ADVFS_PGSZ) {
+			advfs_err(sb,
+			    "device too small for metadata (%llu bytes, "
+			    "need page %u)\n",
+			    (unsigned long long)dev_bytes, last_meta + 1);
+			err = -EUCLEAN;
+			goto err_free_scratch;
+		}
+	}
+
+	/* Phase 2.2: init SBM allocator for vol1 */
+	{
+		struct advfs_volume *v1 = advfs_vol1(sbi);
+
+		if (v1->sbm_blk && v1->sbm_pg_count) {
+			uint32_t real_clusters;
+
+			err = advfs_sbm_init(v1);
+			if (err) {
+				advfs_err(sb, "SBM init failed: %d\n", err);
+				goto err_close_volumes;
+			}
+
+			/*
+			 * Cap total_clusters to actual volume size
+			 * (review G3/G5). SBM may have more bits than
+			 * real clusters (padding to page boundary).
+			 */
+			real_clusters = (uint32_t)(bdev_nr_bytes(
+			    v1->bdev) / ADVFS_PGSZ);
+			if (v1->total_clusters > real_clusters) {
+				uint32_t used = v1->total_clusters -
+				    atomic_read(&v1->free_clusters);
+
+				advfs_info(sb,
+				    "SBM has %u clusters, volume has %u"
+				    " — capping\n",
+				    v1->total_clusters, real_clusters);
+				v1->total_clusters = real_clusters;
+				atomic_set(&v1->free_clusters,
+				    (used < real_clusters) ?
+				    real_clusters - used : 0);
+			}
+			advfs_info(sb, "SBM: %u total, %u free clusters\n",
+			    v1->total_clusters,
+			    atomic_read(&v1->free_clusters));
+		}
+	}
+
+	/* Phase 3.1a: init FTX transaction engine */
+	advfs_ftx_init(sbi);
+
+	/* Register FTX agents */
+	advfs_ftx_register_agent(&sbi->ftx, FTA_FS_UPDATE_V1,
+	    "FTA_FS_UPDATE_V1", fta_fs_update_redo,
+	    fta_fs_update_undo, NULL);
+
+	/* Phase 3.1d: BMT agents */
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_BMT_FREE_MCELL_V1,
+	    "FTA_BS_BMT_FREE_MCELL_V1",
+	    fta_bmt_free_mcell_redo, fta_bmt_free_mcell_undo, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_BMT_PUT_REC_V1,
+	    "FTA_BS_BMT_PUT_REC_V1", NULL, NULL, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_BMT_ALLOC_MCELL_V1,
+	    "FTA_BS_BMT_ALLOC_MCELL_V1",
+	    fta_bmt_alloc_mcell_redo, fta_bmt_alloc_mcell_undo, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_BMT_DEL_REC_V1,
+	    "FTA_BS_BMT_DEL_REC_V1", NULL, NULL, NULL);
+
+	/* Phase 3.1e: SBM agents */
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_SBM_ALLOC_BITS_V1,
+	    "FTA_BS_SBM_ALLOC_BITS_V1",
+	    fta_sbm_alloc_redo, fta_sbm_alloc_undo, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_SBM_FREE_BITS_V1,
+	    "FTA_BS_SBM_FREE_BITS_V1",
+	    fta_sbm_free_redo, fta_sbm_free_undo, NULL);
+
+	/* Phase 3.1f: extent agents */
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_XTNT_UPD_REC_V1,
+	    "FTA_BS_XTNT_UPD_REC_V1",
+	    fta_xtnt_upd_redo, fta_xtnt_upd_undo, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_XTNT_CRT_REC,
+	    "FTA_BS_XTNT_CRT_REC", NULL, NULL, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_XTNT_DEL_REC,
+	    "FTA_BS_XTNT_DEL_REC",
+	    fta_xtnt_overflow_redo, fta_xtnt_overflow_undo, NULL);
+
+	/* Phase 3.1g: tag dir + directory entry agents */
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_TAG_WRITE_V1,
+	    "FTA_BS_TAG_WRITE_V1",
+	    fta_tag_write_redo, fta_tag_write_undo, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_FS_REMOVE_V1,
+	    "FTA_FS_REMOVE_V1",
+	    fta_dir_remove_redo, fta_dir_remove_undo, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_FS_INSERT_V1,
+	    "FTA_FS_INSERT_V1",
+	    fta_dir_insert_redo, fta_dir_insert_undo, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_FS_LINK_V1,
+	    "FTA_FS_LINK_V1", NULL, NULL, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_FS_CREATE_V1,
+	    "FTA_FS_CREATE_V1", NULL, NULL, NULL);
+
+	/* Phase 4.3: online volume management agents */
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_VD_ADD_V1,
+	    "FTA_BS_VD_ADD_V1", fta_vd_add_redo, fta_vd_add_undo, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_VD_REMOVE_V1,
+	    "FTA_BS_VD_REMOVE_V1",
+	    fta_vd_remove_redo, fta_vd_remove_undo, NULL);
+
+	/* Init operational log on RW mount (discovers or allocates log) */
+	if (!sb_rdonly(sb)) {
+		err = advfs_log_init(sbi);
+		if (err) {
+			advfs_warn(sb, "log init failed (%d), "
+			    "continuing without WAL\n", err);
+		} else if (sbi->journal.active) {
+			advfs_info(sb, "log: %u pages at block %u\n",
+			    sbi->journal.log_pg_count,
+			    sbi->journal.log_blk);
+
+			/* Phase 3.2: crash recovery — replay log if dirty */
+			err = advfs_recovery(sbi);
+			if (err == -EUCLEAN) {
+				advfs_warn(sb, "recovery failed, "
+				    "mounting read-only\n");
+				sb->s_flags |= SB_RDONLY;
+				err = 0;
+			}
+			if (err)
+				goto err_free_scratch;
+		}
+	} else {
+		/* RO mount: warn if dirty but allow */
+		if (advfs_vol1(sbi)->sbm_blk &&
+		    advfs_vol1(sbi)->sbm_pg_count) {
+			/* Log discovery for dirty check only */
+			advfs_log_init(sbi);
+			if (sbi->journal.active) {
+				/* Can't run full clean detection without
+				 * the log — just note it may be dirty */
+				advfs_info(sb, "read-only mount, "
+				    "recovery deferred\n");
+			}
+		}
+	}
+
+	/* Look up root directory (tag 2) — read real seqNo from tag dir */
+	{
+		advfs_tdir_pg_t *tdir;
+
+		mutex_lock(&sbi->scratch_lock);
+		err = advfs_vol1(sbi)->io.read(advfs_vol1(sbi)->io.ctx,
+		    (uint64_t)sbi->tagdir_blk * ADVFS_PGSZ,
+		    sbi->scratch_buf, ADVFS_PGSZ);
+		if (err != ADVFS_E_OK) {
+			mutex_unlock(&sbi->scratch_lock);
+			advfs_err(sb, "tag dir page 0 read failed\n");
+			err = -EIO;
+			goto err_free_scratch;
+		}
+		tdir = (advfs_tdir_pg_t *)sbi->scratch_buf;
+		if (advfs_tdir_pg_hdr_validate(&tdir->tpPgHdr) != ADVFS_E_OK) {
+			mutex_unlock(&sbi->scratch_lock);
+			advfs_corrupt(sb, "tag dir page 0 header invalid\n");
+			err = -EUCLEAN;
+			goto err_free_scratch;
+		}
+		if (!(ADVFS_R16(tdir->tMapA[2].u.inuse.seqNo) & ADVFS_TD_IN_USE)) {
+			mutex_unlock(&sbi->scratch_lock);
+			/* Blank image (no files populated).
+			 * Create a synthetic empty root directory. */
+			advfs_info(sb, "tag 2 not allocated — empty filesystem\n");
+			root_inode = new_inode(sb);
+			if (!root_inode) {
+				err = -ENOMEM;
+				goto err_free_scratch;
+			}
+			root_inode->i_ino = 2;
+			root_inode->i_mode = S_IFDIR | 0555;
+			set_nlink(root_inode, 2);
+			root_inode->i_op = &simple_dir_inode_operations;
+			root_inode->i_fop = &simple_dir_operations;
+			goto got_root;
+		}
+		sbi->root_tag.num = 2;
+		sbi->root_tag.seq = ADVFS_R16(tdir->tMapA[2].u.inuse.seqNo);
+		mutex_unlock(&sbi->scratch_lock);
+	}
+	root_inode = advfs_iget(sb, sbi->root_tag);
+	if (IS_ERR(root_inode)) {
+		err = PTR_ERR(root_inode);
+		advfs_err(sb, "root inode lookup failed: %d\n", err);
+		goto err_free_scratch;
+	}
+got_root:
+
+	sb->s_root = d_make_root(root_inode);
+	if (!sb->s_root) {
+		err = -ENOMEM;
+		goto err_free_scratch;
+	}
+
+	advfs_info(sb, "mounted (ODS v%u, %u vols, BMT at page %u, "
+	    "tagdir at page %u)\n",
+	    sbi->ods_version, sbi->vd_count,
+	    advfs_vol1(sbi)->bmt_blk, sbi->tagdir_blk);
+	return 0;
+
+err_brelse:
+	brelse(bh);
+err_close_volumes:
+	/* Close any additional volumes opened during discovery */
+	if (sbi->vols) {
+		uint32_t i;
+
+		for (i = 1; i < sbi->max_vd_index; i++) {
+			if (sbi->vols[i].bdev_file) {
+				advfs_sbm_destroy_vol(&sbi->vols[i]);
+				fput(sbi->vols[i].bdev_file);
+				sbi->vols[i].bdev_file = NULL;
+				sbi->vols[i].bdev = NULL;
+				sbi->vols[i].state = ADVFS_VDS_UNUSED;
+			}
+		}
+	}
+err_free_scratch:
+	kfree(sbi->scratch_buf);
+err_free_sbi:
+	sb->s_fs_info = NULL;
+	kvfree(sbi->vols);
+	kvfree(sbi);
+	return err;
+}
+
+/* ------------------------------------------------------------------ */
+/* fs_context API                                                     */
+/* ------------------------------------------------------------------ */
+
+static int advfs_get_tree(struct fs_context *fc)
+{
+	return get_tree_bdev(fc, advfs_fill_super);
+}
+
+static int advfs_parse_param(struct fs_context *fc,
+    struct fs_parameter *param)
+{
+	struct advfs_mount_opts *opts = fc->fs_private;
+	struct fs_parse_result result;
+	int opt;
+
+	opt = fs_parse(fc, advfs_fs_parameters, param, &result);
+	if (opt < 0)
+		return opt;
+
+	switch (opt) {
+	case Opt_volumes:
+		kfree(opts->volume_paths);
+		opts->volume_paths = kstrdup(param->string, GFP_KERNEL);
+		if (!opts->volume_paths)
+			return -ENOMEM;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static void advfs_free_fc(struct fs_context *fc)
+{
+	struct advfs_mount_opts *opts = fc->fs_private;
+
+	if (opts) {
+		kfree(opts->volume_paths);
+		kfree(opts);
+	}
+}
+
+static const struct fs_context_operations advfs_context_ops = {
+	.parse_param = advfs_parse_param,
+	.get_tree    = advfs_get_tree,
+	.free        = advfs_free_fc,
+};
+
+static int advfs_init_fs_context(struct fs_context *fc)
+{
+	struct advfs_mount_opts *opts;
+
+	opts = kzalloc(sizeof(*opts), GFP_KERNEL);
+	if (!opts)
+		return -ENOMEM;
+
+	fc->fs_private = opts;
+	fc->ops = &advfs_context_ops;
+	return 0;
+}
+
+/*
+ * advfs_kill_sb -- sole owner of sbi lifetime.
+ *
+ * kill_block_super → generic_shutdown_super → put_super (if s_root set).
+ * On fill_super failure (s_root NULL), put_super is NOT called, so
+ * fill_super's error path frees sbi itself and NULLs s_fs_info.
+ *
+ * On successful mount → umount, put_super runs but does NOT free sbi.
+ * We free it here after kill_block_super returns.
+ */
+static void advfs_kill_sb(struct super_block *sb)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+
+	/* Flush log before releasing block device.
+	 * kill_block_super releases the bdev — must flush first. */
+	if (sbi) {
+		advfs_ftx_destroy(sbi);
+		advfs_log_shutdown(sbi);
+	}
+
+	kill_block_super(sb);
+	if (sbi) {
+		uint32_t i;
+
+		/* Destroy SBM and close additional volumes (vol1's bdev
+		 * is owned by VFS — only close vols[1..N]).
+		 * Clean up ALL non-UNUSED volumes: DRAINING/REMOVING may
+		 * exist if unmount happened during a remove ioctl.
+		 * Skip ADDING volumes — sbm_lock/sbm_tree may not be
+		 * initialized yet; only close the bdev (R2-9). */
+		for (i = 0; sbi->vols && i < sbi->max_vd_index; i++) {
+			struct advfs_volume *vol = &sbi->vols[i];
+
+			if (vol->state == ADVFS_VDS_UNUSED)
+				continue;
+			if (vol->state != ADVFS_VDS_ADDING)
+				advfs_sbm_destroy_vol(vol);
+			if (vol->bdev_file) {
+				fput(vol->bdev_file);
+				vol->bdev_file = NULL;
+			}
+			vol->bdev = NULL;
+			vol->state = ADVFS_VDS_UNUSED;
+		}
+		kfree(sbi->scratch_buf);
+		kvfree(sbi->vols);
+		kvfree(sbi);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Filesystem type                                                    */
+/* ------------------------------------------------------------------ */
+
+static struct file_system_type advfs_fs_type = {
+	.owner            = THIS_MODULE,
+	.name             = "advfs",
+	.init_fs_context  = advfs_init_fs_context,
+	.kill_sb          = advfs_kill_sb,
+	.fs_flags         = FS_REQUIRES_DEV,
+	.parameters       = advfs_fs_parameters,
+};
+MODULE_ALIAS_FS("advfs");
+
+/* ------------------------------------------------------------------ */
+/* Module init/exit                                                   */
+/* ------------------------------------------------------------------ */
+
+static int __init advfs_init(void)
+{
+	int err;
+
+	BUILD_BUG_ON(sizeof(advfs_fs_stat_t) != 96);
+	BUILD_BUG_ON(sizeof(advfs_kern_extent_t) != 12);
+	/* FTX pin_page only handles 2:1 page:block ratio.  If
+	 * PAGE_SIZE != ADVFS_PGSZ/2, the merged buffer logic in
+	 * advfs_ftx_pin_page needs a loop over N sub-blocks. */
+	BUILD_BUG_ON(ADVFS_PGSZ > 2 * PAGE_SIZE);
+
+	advfs_inode_cache = kmem_cache_create("advfs_inode_cache",
+	    sizeof(struct advfs_inode_info), 0,
+	    SLAB_RECLAIM_ACCOUNT | SLAB_ACCOUNT, advfs_init_once);
+	if (!advfs_inode_cache)
+		return -ENOMEM;
+
+	err = register_filesystem(&advfs_fs_type);
+	if (err) {
+		kmem_cache_destroy(advfs_inode_cache);
+		printk(KERN_ERR "advfs: failed to register filesystem: %d\n", err);
+		return err;
+	}
+	printk(KERN_INFO "advfs: filesystem registered\n");
+	return 0;
+}
+
+static void __exit advfs_exit(void)
+{
+	unregister_filesystem(&advfs_fs_type);
+	rcu_barrier();
+	kmem_cache_destroy(advfs_inode_cache);
+	printk(KERN_INFO "advfs: module unloaded\n");
+}
+
+module_init(advfs_init);
+module_exit(advfs_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("AdvFS Project");
+MODULE_DESCRIPTION("AdvFS filesystem (DEC Tru64)");

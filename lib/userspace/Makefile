@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# lib/userspace standalone Makefile -- builds libadvfs_userspace.a
+CC     ?= cc
+CFLAGS ?= -std=c99 -Wall -Wextra -Werror
+# Always add lib-local paths
+override CFLAGS += -I../../include -Iinclude -D_POSIX_C_SOURCE=200809L
+LIB    = libadvfs_userspace.a
+OBJS   = advfs_io_posix.o
+
+.PHONY: all clean
+
+all: $(LIB)
+
+$(LIB): $(OBJS)
+	ar rcs $@ $^
+
+%.o: %.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+clean:
+	rm -f $(LIB) $(OBJS)

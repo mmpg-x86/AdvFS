@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# tools/fsck NetBSD src tree Makefile
+# For use under src/sbin/fsck_advfs/ or src/usr.sbin/fsck/
+# Requires: bsd.prog.mk from NetBSD src tree
+PROG=   fsck_advfs
+SRCS=   main.c
+CFLAGS+= -I${NETBSDSRCDIR}/sys/fs/advfs
+.include <bsd.prog.mk>

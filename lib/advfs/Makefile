@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# lib/advfs standalone Makefile -- builds libadvfs.a
+CC     ?= cc
+CFLAGS ?= -std=c99 -Wall -Wextra -Werror
+# Always add lib-local paths (works even when CFLAGS overridden from parent make)
+override CFLAGS += -I../../include -Iinclude -D_POSIX_C_SOURCE=200809L
+LIB    = libadvfs.a
+OBJS   = advfs_bmt.o advfs_extents.o
+
+.PHONY: all clean
+
+all: $(LIB)
+
+$(LIB): $(OBJS)
+	ar rcs $@ $^
+
+%.o: %.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+advfs_bmt.o: advfs_bmt.c include/advfs_bmt.h
+advfs_extents.o: advfs_extents.c include/advfs_extents.h include/advfs_bmt.h
+
+clean:
+	rm -f $(LIB) $(OBJS)

@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# pre-push: refuse to push commits that lack a clean sashiko review.
+# A commit passes when every profile it needs (linux, bsd) has a report with no
+# Critical/High findings it introduced, or a recorded waiver.
+# Emergency bypass (never for main): SASHIKO_SKIP=1 git push ...
+if [ "${SASHIKO_SKIP:-0}" = 1 ]; then
+	echo "sashiko: SASHIKO_SKIP=1, review gate skipped" >&2
+	exit 0
+fi
+
+root=$(git rev-parse --show-toplevel)
+zero=$(git hash-object --stdin </dev/null | tr '0-9a-f' '0')
+status=0
+
+while read -r lref lsha rref rsha; do
+	[ "$lsha" = "$zero" ] && continue          # deleting a remote branch
+	if [ "$rsha" = "$zero" ]; then
+		set -- "$lsha" --not --remotes        # new branch: commits on no remote yet
+	else
+		set -- "$rsha..$lsha"
+	fi
+	echo "sashiko: checking commits for $rref"
+	"$root/scripts/sashiko-review.sh" --check "$@" || status=1
+done
+
+if [ "$status" -ne 0 ]; then
+	cat >&2 <<'EOF'
+sashiko: push refused. Every commit with code changes needs a clean review.
+  review:   scripts/sashiko-review.sh <commit>    or a range: origin/main..HEAD
+  waive a false positive:
+            scripts/sashiko-review.sh --waive <commit> <linux|bsd> "reason"
+  details:  docs/process/devflow.md
+EOF
+fi
+exit "$status"

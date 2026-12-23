@@ -1,0 +1,620 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * test_mkfs -- Stage 1 gate unit test
+ *
+ * Creates a 64 MiB AdvFS image using mkfs_advfs, then validates the
+ * on-disk structures directly by pread()ing /tmp/test_mkfs_advfs.img.
+ * All block numbers are in ADVFS_PGSZ (8192-byte) units, so the byte
+ * offset for block N is N * ADVFS_PGSZ.
+ *
+ * Test groups:
+ *   1. Image geometry
+ *   2. Fake superblock  (block 16, byte offset 16*8192)
+ *   3. RBMT page 0      (block 32, byte offset 32*8192)
+ *   4. Volume attributes record in RBMT
+ *   5. Tag directory page (navigate via RBMT cell 2 extent)
+ *   6. Default fileset entry (navigate via tagdir slot 1)
+ *
+ * Exits 0 (pass) or 1 (fail).
+ */
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+
+#include "advfs/ods.h"
+#include "advfs/ods_validate.h"
+#include "advfs/advfs_errno.h"
+
+#ifndef MKFS_PATH
+#define MKFS_PATH "../../tools/mkfs/mkfs_advfs"
+#endif
+
+#define TEST_IMG	"/tmp/test_mkfs_advfs.img"
+#define TEST_SIZE_BYTES	(64ULL * 1024ULL * 1024ULL)
+
+/* Byte offset for an ADVFS block number (block numbers are PGSZ units) */
+#define BLK_OFF(blk)	((off_t)(blk) * (off_t)ADVFS_PGSZ)
+
+static int failures = 0;
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+static void
+check_fail(const char *msg)
+{
+	fprintf(stderr, "  FAIL: %s\n", msg);
+	failures++;
+}
+
+static int
+run_mkfs(void)
+{
+	pid_t pid;
+	int status;
+
+	pid = fork();
+	if (pid < 0) { perror("fork"); return -1; }
+	if (pid == 0) {
+		execl(MKFS_PATH, "mkfs_advfs",
+		    "-s", "64m", "-b", "8192",
+		    "-d", "testdom", "-f", "default",
+		    TEST_IMG, (char *)NULL);
+		perror("execl " MKFS_PATH);
+		_exit(127);
+	}
+	if (waitpid(pid, &status, 0) < 0) { perror("waitpid"); return -1; }
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		fprintf(stderr, "test_mkfs: mkfs_advfs exited %d\n",
+		    WEXITSTATUS(status));
+		return -1;
+	}
+	return 0;
+}
+
+static int
+read_blk(int fd, uint32_t blk, void *buf, size_t sz)
+{
+	ssize_t n = pread(fd, buf, sz, BLK_OFF(blk));
+	if (n < 0 || (size_t)n != sz) {
+		fprintf(stderr, "  pread blk %u @ byte %lld failed\n",
+		    blk, (long long)BLK_OFF(blk));
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * find_record -- scan an mcell's bsMR0 for a record of type `want'.
+ * Returns pointer to the body (past the 4-byte header), or NULL.
+ */
+static const void *
+find_record(const advfs_mcell_t *mc, uint8_t want)
+{
+	const uint8_t *p   = mc->bsMR0;
+	const uint8_t *end = mc->bsMR0 + ADVFS_BSC_R_SZ;
+	advfs_mcell_rec_t hdr;
+
+	while (p + sizeof(hdr) <= end) {
+		memcpy(&hdr, p, sizeof(hdr));
+		if (hdr.type == ADVFS_BSR_NIL)
+			break;
+		if (hdr.bCnt < (uint16_t)sizeof(hdr))
+			break;
+		if (hdr.type == want)
+			return p + sizeof(hdr);
+		p += ((size_t)hdr.bCnt + 3U) & ~3U;
+	}
+	return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Test group 1: image geometry                                       */
+/* ------------------------------------------------------------------ */
+static void
+test_group1(int fd)
+{
+	struct stat st;
+	uint8_t sample[512];
+	ssize_t n;
+	int all_zero;
+	size_t i;
+
+	fprintf(stderr, "Group 1: image geometry\n");
+
+	if (fstat(fd, &st) != 0) {
+		check_fail("fstat failed");
+		return;
+	}
+	if ((uint64_t)st.st_size != TEST_SIZE_BYTES) {
+		fprintf(stderr, "  FAIL: size=%lld expected %llu\n",
+		    (long long)st.st_size,
+		    (unsigned long long)TEST_SIZE_BYTES);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: file size %llu bytes\n",
+		    (unsigned long long)TEST_SIZE_BYTES);
+	}
+
+	/* Read first 512 bytes at block 16 (should have data) */
+	n = pread(fd, sample, sizeof(sample), BLK_OFF(MSFS_FAKE_SB_BLK));
+	if (n < 0) {
+		check_fail("pread block 16 failed");
+		return;
+	}
+	all_zero = 1;
+	for (i = 0; i < (size_t)n; i++) {
+		if (sample[i] != 0) { all_zero = 0; break; }
+	}
+	if (all_zero)
+		check_fail("block 16 is all zeros (mkfs wrote nothing there)");
+	else
+		fprintf(stderr, "  PASS: block 16 is not all-zero\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* Test group 2: fake superblock                                      */
+/* ------------------------------------------------------------------ */
+static void
+test_group2(int fd, uint8_t page[ADVFS_PGSZ])
+{
+	const advfs_domain_root_t *root;
+	const advfs_vol_member_t  *member;
+	uint32_t magic_at_1372;
+	uint32_t computed_crc;
+
+	fprintf(stderr, "Group 2: fake superblock (block %u @ byte %lld)\n",
+	    MSFS_FAKE_SB_BLK, (long long)BLK_OFF(MSFS_FAKE_SB_BLK));
+
+	if (read_blk(fd, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
+		check_fail("read block 16 failed");
+		return;
+	}
+
+	/* MSFS_MAGIC at MSFS_MAGIC_OFFSET (1372) */
+	memcpy(&magic_at_1372, &page[MSFS_MAGIC_OFFSET], 4);
+	if (magic_at_1372 != MSFS_MAGIC) {
+		fprintf(stderr,
+		    "  FAIL: MSFS_MAGIC at offset 1372: got 0x%08X want 0x%08X\n",
+		    magic_at_1372, MSFS_MAGIC);
+		failures++;
+	} else {
+		fprintf(stderr,
+		    "  PASS: MSFS_MAGIC at byte %lld+1372\n",
+		    (long long)BLK_OFF(MSFS_FAKE_SB_BLK));
+	}
+
+	/* domain_root at ADVFS_DOMAIN_ROOT_OFF (0) */
+	root = (const advfs_domain_root_t *)(const void *)
+	    &page[ADVFS_DOMAIN_ROOT_OFF];
+
+	if (root->magic != MSFS_MAGIC) {
+		fprintf(stderr, "  FAIL: domain_root.magic=0x%08X\n",
+		    root->magic);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: domain_root.magic=0x%08X\n",
+		    root->magic);
+	}
+
+	if (root->ods_version < FIRST_VALID_FS_VERSION ||
+	    root->ods_version > LAST_VALID_FS_VERSION) {
+		fprintf(stderr, "  FAIL: domain_root.ods_version=%u\n",
+		    root->ods_version);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: domain_root.ods_version=%u (valid)\n",
+		    root->ods_version);
+	}
+
+	if (root->rbmt_blk != MSFS_RESERVED_BLKS) {
+		fprintf(stderr,
+		    "  FAIL: domain_root.rbmt_blk=%u want %u\n",
+		    root->rbmt_blk, MSFS_RESERVED_BLKS);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: domain_root.rbmt_blk=%u\n",
+		    root->rbmt_blk);
+	}
+
+	if (root->vd_count != 1) {
+		fprintf(stderr, "  FAIL: domain_root.vd_count=%u want 1\n",
+		    root->vd_count);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: domain_root.vd_count=1\n");
+	}
+
+	computed_crc = advfs_crc32c(root,
+	    offsetof(advfs_domain_root_t, crc32c));
+	if (root->crc32c != computed_crc) {
+		fprintf(stderr,
+		    "  FAIL: domain_root CRC32C stored=0x%08X computed=0x%08X\n",
+		    root->crc32c, computed_crc);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: domain_root CRC32C valid\n");
+	}
+
+	/* vol_member[0] at ADVFS_VOL_MEMBER_TBL_OFF (64) */
+	member = (const advfs_vol_member_t *)(const void *)
+	    &page[ADVFS_VOL_MEMBER_TBL_OFF];
+
+	if (member->vdIndex != 1) {
+		fprintf(stderr, "  FAIL: vol_member.vdIndex=%u want 1\n",
+		    member->vdIndex);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: vol_member.vdIndex=1\n");
+	}
+
+	if (member->vdBlkCnt == 0) {
+		check_fail("vol_member.vdBlkCnt == 0");
+	} else {
+		fprintf(stderr, "  PASS: vol_member.vdBlkCnt=%u\n",
+		    member->vdBlkCnt);
+	}
+
+	if (member->state > ADVFS_VD_STATE_MAX) {
+		fprintf(stderr,
+		    "  FAIL: vol_member.state=%u > ADVFS_VD_STATE_MAX=%u\n",
+		    member->state, ADVFS_VD_STATE_MAX);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: vol_member.state=%u\n",
+		    member->state);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Test group 3: RBMT page                                            */
+/* ------------------------------------------------------------------ */
+static void
+test_group3(const advfs_bmt_page_t *rbmt)
+{
+	uint32_t in_use;
+
+	fprintf(stderr, "Group 3: RBMT page (block %u @ byte %lld)\n",
+	    MSFS_RESERVED_BLKS, (long long)BLK_OFF(MSFS_RESERVED_BLKS));
+
+	if (rbmt->megaVersion < FIRST_VALID_FS_VERSION ||
+	    rbmt->megaVersion > LAST_VALID_FS_VERSION) {
+		fprintf(stderr, "  FAIL: RBMT.megaVersion=%u\n",
+		    rbmt->megaVersion);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: RBMT.megaVersion=%u\n",
+		    rbmt->megaVersion);
+	}
+
+	if (rbmt->freeMcellCnt >= ADVFS_BSPG_CELLS) {
+		fprintf(stderr,
+		    "  FAIL: RBMT.freeMcellCnt=%u >= BSPG_CELLS=%u\n",
+		    rbmt->freeMcellCnt, ADVFS_BSPG_CELLS);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: RBMT.freeMcellCnt=%u\n",
+		    rbmt->freeMcellCnt);
+	}
+
+	/* Cell 0 is BFM_RBMT; its nextVdIndex chains to cell 6 */
+	if (rbmt->bsMCA[0].nextVdIndex == 0 &&
+	    rbmt->bsMCA[0].nextMCId.cell == 0 &&
+	    rbmt->bsMCA[0].nextMCId.page == 0) {
+		/* nextVdIndex==0 with empty chain is wrong: cell 0
+		 * should have nextVdIndex=1 pointing to its extent chain */
+		fprintf(stderr,
+		    "  FAIL: RBMT cell 0 nextVdIndex=0 and chain nil\n");
+		failures++;
+	} else {
+		fprintf(stderr,
+		    "  PASS: RBMT cell 0 has non-nil chain info\n");
+	}
+
+	/* At least 7 mcells in use (reserved cells 0-6) */
+	in_use = (ADVFS_BSPG_CELLS - 1U) - rbmt->freeMcellCnt;
+	if (in_use < 7U) {
+		fprintf(stderr,
+		    "  FAIL: only %u cells in use, want >= 7\n", in_use);
+		failures++;
+	} else {
+		fprintf(stderr,
+		    "  PASS: %u cells in use (>= 7 reserved)\n", in_use);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Test group 4: volume attributes record                             */
+/* ------------------------------------------------------------------ */
+static void
+test_group4(const advfs_bmt_page_t *rbmt)
+{
+	uint32_t cell;
+	const advfs_vol_attr_t *va;
+
+	fprintf(stderr, "Group 4: BSR_VD_ATTR in RBMT\n");
+
+	/* Scan cells 0-6 for BSR_VD_ATTR (lives in cell 6, BFM_RBMT_EXT) */
+	va = NULL;
+	for (cell = 0; cell < 7U; cell++) {
+		const void *body = find_record(&rbmt->bsMCA[cell],
+		    ADVFS_BSR_VD_ATTR);
+		if (body != NULL) {
+			va = (const advfs_vol_attr_t *)(const void *)body;
+			fprintf(stderr, "  found BSR_VD_ATTR in cell %u\n",
+			    cell);
+			break;
+		}
+	}
+
+	if (va == NULL) {
+		check_fail("BSR_VD_ATTR not found in RBMT cells 0-6");
+		return;
+	}
+
+	if (va->vdIndex != 1) {
+		fprintf(stderr, "  FAIL: vol_attr.vdIndex=%u want 1\n",
+		    va->vdIndex);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: vol_attr.vdIndex=1\n");
+	}
+
+	if (va->vdBlkCnt == 0) {
+		check_fail("vol_attr.vdBlkCnt == 0");
+	} else {
+		fprintf(stderr, "  PASS: vol_attr.vdBlkCnt=%u\n",
+		    va->vdBlkCnt);
+	}
+
+	if (va->state > ADVFS_VD_STATE_MAX) {
+		fprintf(stderr, "  FAIL: vol_attr.state=%u > max\n",
+		    va->state);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: vol_attr.state=%u\n", va->state);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Test group 5: tag directory page                                   */
+/* ------------------------------------------------------------------ */
+static void
+test_group5(int fd, const advfs_bmt_page_t *rbmt, uint32_t *out_tag_blk)
+{
+	const advfs_extent_rec_t *xr;
+	uint32_t tag_blk;
+	advfs_tdir_pg_t tdir;
+
+	fprintf(stderr, "Group 5: tag directory page\n");
+	*out_tag_blk = 0;
+
+	/* Navigate: RBMT cell 2 (BFM_BFSDIR) BSR_XTNTS -> tag_blk */
+	xr = (const advfs_extent_rec_t *)(const void *)
+	    find_record(&rbmt->bsMCA[2], ADVFS_BSR_XTNTS);
+	if (xr == NULL) {
+		check_fail("no BSR_XTNTS in RBMT cell 2");
+		return;
+	}
+	if (xr->firstXtnt.xCnt < 1U) {
+		check_fail("RBMT cell 2 xCnt < 1");
+		return;
+	}
+	tag_blk = xr->firstXtnt.bsXA[0].vdBlk;
+	fprintf(stderr, "  tagdir at block %u (byte %lld)\n",
+	    tag_blk, (long long)BLK_OFF(tag_blk));
+
+	if (read_blk(fd, tag_blk, &tdir, sizeof(tdir)) != 0) {
+		check_fail("read tagdir page failed");
+		return;
+	}
+
+	/* Validate header */
+	if (advfs_tdir_pg_hdr_validate(&tdir.tpPgHdr) != ADVFS_E_OK) {
+		check_fail("tagdir header validate failed");
+	} else {
+		fprintf(stderr, "  PASS: tagdir header valid\n");
+	}
+
+	/* nextFreeMap must be > 0 (slots are available) */
+	if (tdir.tpPgHdr.nextFreeMap == 0) {
+		check_fail("tagdir.nextFreeMap == 0 (page full at mkfs?)");
+	} else {
+		fprintf(stderr, "  PASS: nextFreeMap=%u\n",
+		    tdir.tpPgHdr.nextFreeMap);
+	}
+
+	/* numAllocTMaps == 1 (default fileset slot is allocated) */
+	if (tdir.tpPgHdr.numAllocTMaps != 1) {
+		fprintf(stderr,
+		    "  FAIL: numAllocTMaps=%u want 1\n",
+		    tdir.tpPgHdr.numAllocTMaps);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: numAllocTMaps=1\n");
+	}
+
+	/* Slot 0 is the free-list anchor: freeListHead > 0 */
+	if (tdir.tMapA[0].u.anchor.freeListHead == 0) {
+		check_fail("tagdir slot 0 anchor.freeListHead == 0");
+	} else {
+		fprintf(stderr,
+		    "  PASS: slot 0 anchor.freeListHead=%u\n",
+		    tdir.tMapA[0].u.anchor.freeListHead);
+	}
+
+	/* Slot 1 must be in-use (default fileset) */
+	if ((tdir.tMapA[1].u.inuse.seqNo & ADVFS_TD_IN_USE) == 0) {
+		check_fail("tagdir slot 1 is not in-use");
+	} else {
+		fprintf(stderr, "  PASS: slot 1 in-use (seqNo=0x%04X)\n",
+		    tdir.tMapA[1].u.inuse.seqNo);
+	}
+
+	*out_tag_blk = tag_blk;
+}
+
+/* ------------------------------------------------------------------ */
+/* Test group 6: default fileset entry                                */
+/* ------------------------------------------------------------------ */
+static void
+test_group6(int fd, const advfs_bmt_page_t *rbmt, uint32_t tag_blk)
+{
+	const advfs_extent_rec_t *xr;
+	uint32_t bmt_blk;
+	advfs_tdir_pg_t tdir;
+	advfs_mcell_id_t mcid;
+	uint16_t vd_idx;
+	advfs_bmt_page_t bmt_pg;
+	const advfs_fileset_entry_t *fs;
+
+	fprintf(stderr, "Group 6: default fileset entry\n");
+
+	if (tag_blk == 0) {
+		check_fail("tag_blk == 0 (group 5 failed, cannot navigate)");
+		return;
+	}
+
+	if (read_blk(fd, tag_blk, &tdir, sizeof(tdir)) != 0) {
+		check_fail("re-read tagdir failed");
+		return;
+	}
+
+	if ((tdir.tMapA[1].u.inuse.seqNo & ADVFS_TD_IN_USE) == 0) {
+		check_fail("tagdir slot 1 not in-use");
+		return;
+	}
+
+	vd_idx = tdir.tMapA[1].u.inuse.vdIndex;
+	mcid   = tdir.tMapA[1].u.inuse.bfMCId;
+	fprintf(stderr, "  slot 1 -> vdIndex=%u BMT page=%u cell=%u\n",
+	    vd_idx, mcid.page, mcid.cell);
+
+	if (vd_idx != 1) {
+		fprintf(stderr, "  FAIL: slot 1 vdIndex=%u want 1\n",
+		    vd_idx);
+		failures++;
+		return;
+	}
+
+	/* Navigate: RBMT cell 4 (BFM_BMT) BSR_XTNTS -> bmt_blk */
+	xr = (const advfs_extent_rec_t *)(const void *)
+	    find_record(&rbmt->bsMCA[4], ADVFS_BSR_XTNTS);
+	if (xr == NULL) {
+		check_fail("no BSR_XTNTS in RBMT cell 4 (BFM_BMT)");
+		return;
+	}
+	bmt_blk = xr->firstXtnt.bsXA[0].vdBlk;
+	fprintf(stderr, "  BMT at block %u (byte %lld)\n",
+	    bmt_blk, (long long)BLK_OFF(bmt_blk));
+
+	/* Read BMT page mcid.page (each BMT page is 1 block = ADVFS_PGSZ) */
+	if (read_blk(fd, bmt_blk + mcid.page, &bmt_pg, sizeof(bmt_pg)) != 0) {
+		check_fail("read BMT page failed");
+		return;
+	}
+
+	if (mcid.cell >= ADVFS_BSPG_CELLS) {
+		fprintf(stderr, "  FAIL: mcid.cell=%u >= BSPG_CELLS=%u\n",
+		    mcid.cell, ADVFS_BSPG_CELLS);
+		failures++;
+		return;
+	}
+
+	fs = (const advfs_fileset_entry_t *)(const void *)
+	    find_record(&bmt_pg.bsMCA[mcid.cell], ADVFS_BSR_BFS_ATTR);
+	if (fs == NULL) {
+		check_fail("BSR_BFS_ATTR not found in fileset mcell");
+		return;
+	}
+
+	if (fs->state != ADVFS_BFS_ODS_VALID) {
+		fprintf(stderr,
+		    "  FAIL: fileset.state=%u want %d (VALID)\n",
+		    fs->state, ADVFS_BFS_ODS_VALID);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: fileset.state=VALID\n");
+	}
+
+	if (fs->setName[0] == '\0') {
+		check_fail("fileset.setName is empty");
+	} else if (fs->setName[ADVFS_BFS_NAME_SZ - 1] != '\0') {
+		check_fail("fileset.setName not NUL-terminated");
+	} else {
+		fprintf(stderr, "  PASS: fileset.setName=\"%.*s\"\n",
+		    ADVFS_BFS_NAME_SZ - 1, fs->setName);
+	}
+
+	if (fs->cloneId != 0) {
+		fprintf(stderr, "  FAIL: fileset.cloneId=%u want 0\n",
+		    fs->cloneId);
+		failures++;
+	} else {
+		fprintf(stderr, "  PASS: fileset.cloneId=0\n");
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                                */
+/* ------------------------------------------------------------------ */
+int
+main(void)
+{
+	int fd = -1;
+	int rc = 0;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_bmt_page_t rbmt;
+	uint32_t tag_blk = 0;
+
+	fprintf(stderr, "test_mkfs: running mkfs_advfs ...\n");
+	if (run_mkfs() != 0) {
+		fprintf(stderr, "test_mkfs: FAIL (mkfs_advfs failed)\n");
+		return 1;
+	}
+
+	fd = open(TEST_IMG, O_RDONLY);
+	if (fd < 0) {
+		perror("test_mkfs: open " TEST_IMG);
+		return 1;
+	}
+
+	test_group1(fd);
+	test_group2(fd, page);
+
+	if (read_blk(fd, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
+		fprintf(stderr, "  FAIL: cannot read RBMT block %u\n",
+		    MSFS_RESERVED_BLKS);
+		failures++;
+		goto done;
+	}
+
+	test_group3(&rbmt);
+	test_group4(&rbmt);
+	test_group5(fd, &rbmt, &tag_blk);
+	test_group6(fd, &rbmt, tag_blk);
+
+done:
+	if (fd >= 0)
+		close(fd);
+	unlink(TEST_IMG);
+
+	if (failures == 0) {
+		fprintf(stderr, "test_mkfs: PASS\n");
+		rc = 0;
+	} else {
+		fprintf(stderr, "test_mkfs: FAIL (%d checks failed)\n",
+		    failures);
+		rc = 1;
+	}
+	return rc;
+}

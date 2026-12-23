@@ -1,0 +1,13 @@
+# sashiko settings for AdvFS reviews using the Codex CLI.
+# Uses your Codex sign-in; no API key is stored here.
+# Use with: SASHIKO_SETTINGS=.sashiko/settings.codex-cli.toml
+
+[ai]
+provider = "codex-cli"
+model = "gpt-6.1-sol"
+
+[ai.codex_cli]
+effort = "medium"
+
+[review]
+concurrency = 2
