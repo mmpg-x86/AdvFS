@@ -177,13 +177,13 @@ READY=true
 SMOKE_IMG=$(mktemp /tmp/advfs-smoke-XXXXXX.img)
 dd if=/dev/zero of="$SMOKE_IMG" bs=1M count=16 status=none
 SMOKE_LOOP=$(sudo losetup --find --show "$SMOKE_IMG")
-if mkfs.advfs "$SMOKE_LOOP" 2>/dev/null; then
+if sudo mkfs.advfs "$SMOKE_LOOP" 2>/dev/null; then
     echo "  mkfs.advfs wrapper: OK"
 else
     echo "  mkfs.advfs wrapper: FAILED"
     READY=false
 fi
-if fsck.advfs "$SMOKE_LOOP" 2>/dev/null; then
+if sudo fsck.advfs "$SMOKE_LOOP" 2>/dev/null; then
     echo "  fsck.advfs wrapper: OK"
 else
     echo "  fsck.advfs wrapper: FAILED (may be OK if verify not supported on raw device)"
