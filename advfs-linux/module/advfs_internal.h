@@ -249,6 +249,7 @@ struct advfs_volume {
 	uint32_t		sbm_blk;	/* SBM first block (ADVFS page#) */
 	uint32_t		sbm_pg_count;
 	uint32_t		stg_cluster;	/* 512B blocks per SBM bit */
+	uint32_t		vd_blk_cnt;	/* formatted size in pages, 0 = unknown */
 	uint32_t		total_clusters;
 	atomic_t		free_clusters;	/* R6: atomic for lockless read */
 

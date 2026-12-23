@@ -198,6 +198,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		blk_mode_t mode;
 		uint32_t on_disk_vd_index = 0;
 		uint32_t on_disk_stg_cluster = 16;
+		uint32_t on_disk_blk_cnt = 0;
 
 		if (*path == '\0')
 			continue;
@@ -322,6 +323,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 				    (const advfs_vol_attr_t *)(vhdr + 1);
 				on_disk_vd_index =
 				    ADVFS_R16(va->vdIndex);
+				on_disk_blk_cnt = ADVFS_R32(va->vdBlkCnt);
 				on_disk_stg_cluster =
 				    ADVFS_R32(va->stgCluster);
 				if (on_disk_stg_cluster == 0 ||
@@ -418,6 +420,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 
 		/* stgCluster already extracted from BSR_VD_ATTR above */
 		vol->stg_cluster = on_disk_stg_cluster;
+		vol->vd_blk_cnt = on_disk_blk_cnt;
 		kfree(rbmt);
 
 		/* Init SBM for this volume */
@@ -646,6 +649,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			err = -EUCLEAN;
 			goto err_brelse;
 		}
+		advfs_vol1(sbi)->vd_blk_cnt = ADVFS_R32(vm->vdBlkCnt);
 	}
 
 	brelse(bh);

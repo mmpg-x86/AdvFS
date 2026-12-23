@@ -888,6 +888,7 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 	advfs_io_kern_init(&vol->io, &vol->kern_ctx, sb, vol->bdev);
 	mutex_init(&vol->sbm_lock);
 	vol->sbm_tree = RB_ROOT;
+	vol->vd_blk_cnt = 0;	/* formatted to the full device */
 	mutex_init(&vol->bmt_alloc_lock);
 
 	err = advfs_sbm_init(vol);

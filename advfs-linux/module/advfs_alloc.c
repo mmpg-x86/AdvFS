@@ -328,6 +328,11 @@ int advfs_sbm_init(struct advfs_volume *vol)
 	 */
 	max_clusters = (uint32_t)(bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ);
 
+	/* A volume can be formatted smaller than its device. The SBM leaves
+	 * the bits past its end clear, so they would look free. */
+	if (vol->vd_blk_cnt && vol->vd_blk_cnt < max_clusters)
+		max_clusters = vol->vd_blk_cnt;
+
 	for (p = 0; p < vol->sbm_pg_count; p++) {
 		rc = sbm_read_page(vol, p, pg);
 		if (rc != ADVFS_E_OK) {
