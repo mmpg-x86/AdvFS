@@ -152,6 +152,8 @@ umount /mnt/test || fail "umount 2 failed"
 
 echo "[6/7] advfsdb verify post-RW + rmmod"
 advfsdb /dev/vda verify || fail "advfsdb verify post-RW failed"
+# 2 reserved tags and the 4 files, directories and symlinks left on the volume
+advfsdb /dev/vda verify | grep -q "numAllocTMaps=6$" || fail "removed files still count as allocated tags"
 rmmod advfs || fail "rmmod failed"
 
 echo "[7/7] sanitizer dmesg scan"

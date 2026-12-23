@@ -451,6 +451,8 @@ int advfs_tag_free(struct super_block *sb,
 	tdir->tMapA[slot].u.free_slot.nextFreeMap =
 	    tdir->tMapA[0].u.anchor.freeListHead;
 	tdir->tMapA[0].u.anchor.freeListHead = slot;
+	if (tdir->tpPgHdr.numAllocTMaps > 0)
+		tdir->tpPgHdr.numAllocTMaps--;
 
 	/* Build redo record (new slot state) */
 	memset(&redo, 0, sizeof(redo));
