@@ -28,6 +28,7 @@ static int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	uint32_t base_vdblk = 0;
 	uint32_t extent_vd = 0;
 	loff_t extent_start = 0, extent_end = 0;
+	loff_t hole_end = sb->s_maxbytes;
 
 	fob = (uint32_t)(pos / ADVFS_PGSZ);
 
@@ -55,6 +56,22 @@ static int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 			extent_start = (loff_t)xt[idx].bfPage * ADVFS_PGSZ;
 			extent_end = (loff_t)xt[idx + 1].bfPage *
 			    ADVFS_PGSZ;
+		} else {
+			uint32_t i;
+
+			/* The hole ends at the next extent, if there is one.
+			 * It must be reported as a whole: fiemap asks for
+			 * all offsets a file can have, and a page at a time
+			 * that never ends. */
+			for (i = 0; i + 1 < xt_cnt; i++) {
+				loff_t start = (loff_t)xt[i].bfPage *
+				    ADVFS_PGSZ;
+
+				if (start > pos && start < hole_end &&
+				    xt[i].vdBlk != ADVFS_XTNT_TERM &&
+				    xt[i].vdBlk != ADVFS_PERM_HOLE_START)
+					hole_end = start;
+			}
 		}
 		rcu_read_unlock();
 	}
@@ -180,8 +197,8 @@ noncontiguous:
 		}
 		iomap->type = IOMAP_HOLE;
 		iomap->addr = IOMAP_NULL_ADDR;
-		iomap->offset = (loff_t)fob * ADVFS_PGSZ;
-		iomap->length = ADVFS_PGSZ;
+		iomap->offset = round_down(pos, ADVFS_PGSZ);
+		iomap->length = hole_end - iomap->offset;
 		return 0;
 	}
 
@@ -256,6 +273,22 @@ const struct iomap_ops advfs_iomap_ops_noalloc = {
 /* writeback                                                          */
 /* ------------------------------------------------------------------ */
 
+/*
+ * The mapping is kept in the writeback context and used for the folios that
+ * follow. Extents stay where they are, but a write can fill a hole in the
+ * meantime, so a hole is only good for the page it was looked up for.
+ */
+static int advfs_writeback_map(struct inode *inode, loff_t offset,
+    unsigned int len, struct iomap *iomap)
+{
+	int err;
+
+	err = advfs_iomap_begin(inode, offset, len, 0, iomap, NULL);
+	if (!err && iomap->type == IOMAP_HOLE)
+		iomap->length = min_t(u64, iomap->length, ADVFS_PGSZ);
+	return err;
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
 static ssize_t advfs_writeback_range(struct iomap_writepage_ctx *wpc,
     struct folio *folio, u64 offset, unsigned int len, u64 end_pos)
@@ -264,8 +297,8 @@ static ssize_t advfs_writeback_range(struct iomap_writepage_ctx *wpc,
 	    offset >= wpc->iomap.offset + wpc->iomap.length) {
 		int err;
 
-		err = advfs_iomap_begin(wpc->inode, offset, len, 0,
-		    &wpc->iomap, NULL);
+		err = advfs_writeback_map(wpc->inode, offset, len,
+		    &wpc->iomap);
 		if (err)
 			return err;
 	}
@@ -297,7 +330,7 @@ static int advfs_map_blocks(struct iomap_writepage_ctx *wpc,
 	    offset < wpc->iomap.offset + wpc->iomap.length)
 		return 0;
 
-	return advfs_iomap_begin(inode, offset, len, 0, &wpc->iomap, NULL);
+	return advfs_writeback_map(inode, offset, len, &wpc->iomap);
 }
 
 static const struct iomap_writeback_ops advfs_writeback_ops = {

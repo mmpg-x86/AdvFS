@@ -538,7 +538,10 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_op = &advfs_sops;
 	sb->s_magic = MSFS_MAGIC;
 	sb->s_time_gran = 1000;	/* microseconds (Tru64 struct timeval) */
-	sb->s_maxbytes = MAX_LFS_FILESIZE;
+	/* Page numbers are 32 bits wide on disk, and an extent map also holds
+	 * the number of the page behind the last one */
+	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
+	    (loff_t)U32_MAX * ADVFS_PGSZ);
 
 	/*
 	 * Read fake superblock page (block MSFS_FAKE_SB_BLK).
