@@ -376,7 +376,7 @@ static int advfs_delete_inode(struct inode *inode)
 			advfs_free_runs(inode, &runs);
 	} else if (!err) {
 		list_for_each_entry(r, &runs, list)
-			advfs_extent_give(r->vol, r->start, r->count);
+			advfs_extent_release(r->vol, r->start, r->count);
 	}
 	advfs_forget_runs(&runs);
 	return err;

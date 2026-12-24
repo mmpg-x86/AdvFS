@@ -27,11 +27,13 @@
 enum {
 	Opt_volumes,
 	Opt_norecovery,
+	Opt_discard,
 };
 
 static const struct fs_parameter_spec advfs_fs_parameters[] = {
 	fsparam_string("volumes", Opt_volumes),
 	fsparam_flag("norecovery", Opt_norecovery),
+	fsparam_flag_no("discard", Opt_discard),
 	{}
 };
 
@@ -118,6 +120,8 @@ static int advfs_show_options(struct seq_file *m, struct dentry *root)
 
 	if (sbi->norecovery)
 		seq_puts(m, ",norecovery");
+	if (sbi->discard)
+		seq_puts(m, ",discard");
 
 	/* Show volumes= mount option if additional volumes are mounted */
 	for (i = 1; i < sbi->max_vd_index; i++) {
@@ -934,6 +938,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	    fta_vd_remove_redo, fta_vd_remove_undo, NULL);
 
 	sbi->norecovery = ((struct advfs_mount_opts *)fc->fs_private)->norecovery;
+	sbi->discard = ((struct advfs_mount_opts *)fc->fs_private)->discard > 0;
 	if (sbi->norecovery && !sb_rdonly(sb)) {
 		advfs_err(sb, "norecovery needs a read-only mount\n");
 		err = -EINVAL;
@@ -1104,6 +1109,9 @@ static int advfs_parse_param(struct fs_context *fc,
 	case Opt_norecovery:
 		opts->norecovery = true;
 		break;
+	case Opt_discard:
+		opts->discard = !result.negated;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1114,7 +1122,11 @@ static int advfs_reconfigure(struct fs_context *fc)
 {
 	struct super_block *sb = fc->root->d_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	struct advfs_mount_opts *opts = fc->fs_private;
 	uint32_t i;
+
+	if (opts->discard >= 0)
+		WRITE_ONCE(sbi->discard, opts->discard);
 
 	if (!sb_rdonly(sb) || (fc->sb_flags & SB_RDONLY)) {
 		sync_filesystem(sb);
@@ -1159,6 +1171,7 @@ static int advfs_init_fs_context(struct fs_context *fc)
 	if (!opts)
 		return -ENOMEM;
 
+	opts->discard = -1;
 	fc->fs_private = opts;
 	fc->ops = &advfs_context_ops;
 	return 0;

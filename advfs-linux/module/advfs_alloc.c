@@ -692,6 +692,30 @@ int advfs_extent_set_runs(struct super_block *sb,
 	return sbm_change_runs(ADVFS_SB(sb), p, n, 1);
 }
 
+/*
+ * Let the allocator have blocks that a committed transaction has freed. With
+ * the discard option the device gets to know first, while nobody can have the
+ * blocks yet. It is only a hint, so errors do not matter.
+ */
+void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
+    uint32_t count)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(vol->kern_ctx.sb);
+
+	if (READ_ONCE(sbi->discard)) {
+		/* Keeps the device open if the volume is being removed */
+		mutex_lock(&sbi->journal.log_lock);
+		if (READ_ONCE(vol->state) != ADVFS_VDS_UNUSED &&
+		    bdev_max_discard_sectors(vol->bdev))
+			blkdev_issue_discard(vol->bdev,
+			    (sector_t)start * (ADVFS_PGSZ >> SECTOR_SHIFT),
+			    (sector_t)count * (ADVFS_PGSZ >> SECTOR_SHIFT),
+			    GFP_NOFS);
+		mutex_unlock(&sbi->journal.log_lock);
+	}
+	advfs_extent_give(vol, start, count);
+}
+
 /* Clear the bits of all runs on the list, as children of parent. The caller
  * lets the allocator have the blocks once the root has committed. */
 int advfs_extent_clear_runs(struct advfs_sb_info *sbi,
@@ -748,7 +772,8 @@ int advfs_extent_free_runs(struct super_block *sb, struct list_head *runs)
 		for (i = 0; i < n; i++) {
 			r = batch[i];
 			if (!err)
-				advfs_extent_give(r->vol, r->start, r->count);
+				advfs_extent_release(r->vol, r->start,
+				    r->count);
 			else if (err == -EUCLEAN && n > 1)
 				advfs_extent_free_vol(sb, r->vol, r->start,
 				    r->count);
@@ -848,7 +873,7 @@ int advfs_extent_free_vol(struct super_block *sb, struct advfs_volume *vol,
 	}
 
 	if (done)
-		advfs_extent_give(vol, vdblk, done);
+		advfs_extent_release(vol, vdblk, done);
 	return err;
 }
 

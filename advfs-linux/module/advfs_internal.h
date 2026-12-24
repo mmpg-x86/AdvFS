@@ -320,6 +320,7 @@ struct advfs_volume {
 struct advfs_mount_opts {
 	char *volume_paths;		/* colon-separated: "/dev/sdb1:/dev/sdc1" */
 	bool norecovery;		/* leave the log alone */
+	int  discard;			/* -1: not given */
 };
 
 struct advfs_sb_info {
@@ -379,6 +380,7 @@ struct advfs_sb_info {
 						 * its pages in memory */
 	}			journal;
 	bool			norecovery;	/* mount option */
+	bool			discard;	/* mount option */
 	bool			recovered;	/* this mount replayed the log */
 	unsigned int		dio_mem_align;	/* for statx */
 	unsigned int		dio_offset_align;
@@ -809,6 +811,8 @@ int advfs_trim_volume(struct advfs_volume *vol, uint32_t from, uint32_t to,
     uint64_t minlen, uint64_t *trimmed);
 int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
     uint32_t *vdblk_out);
+void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
+    uint32_t count);
 void advfs_extent_give(struct advfs_volume *vol, uint32_t vdblk,
     uint32_t count);
 int advfs_extent_set_runs(struct super_block *sb,
