@@ -26,10 +26,12 @@
 
 enum {
 	Opt_volumes,
+	Opt_norecovery,
 };
 
 static const struct fs_parameter_spec advfs_fs_parameters[] = {
 	fsparam_string("volumes", Opt_volumes),
+	fsparam_flag("norecovery", Opt_norecovery),
 	{}
 };
 
@@ -111,6 +113,9 @@ static int advfs_show_options(struct seq_file *m, struct dentry *root)
 	struct advfs_sb_info *sbi = ADVFS_SB(root->d_sb);
 	uint32_t i;
 	bool first = true;
+
+	if (sbi->norecovery)
+		seq_puts(m, ",norecovery");
 
 	/* Show volumes= mount option if additional volumes are mounted */
 	for (i = 1; i < sbi->max_vd_index; i++) {
@@ -858,11 +863,18 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	    "FTA_BS_VD_REMOVE_V1",
 	    fta_vd_remove_redo, fta_vd_remove_undo, NULL);
 
+	sbi->norecovery = ((struct advfs_mount_opts *)fc->fs_private)->norecovery;
+	if (sbi->norecovery && !sb_rdonly(sb)) {
+		advfs_err(sb, "norecovery needs a read-only mount\n");
+		err = -EINVAL;
+		goto err_close_volumes;
+	}
+
 	/* Init operational log (discovers or, if RW, allocates log). A
 	 * read-only mount needs the replay as well: the last transactions
 	 * can be in the log only, and a page of theirs on disk without the
 	 * others. */
-	if (advfs_vol1(sbi)->io.write) {
+	if (advfs_vol1(sbi)->io.write && !sbi->norecovery) {
 		err = advfs_log_init(sbi);
 		if (err) {
 			/* It may hold transactions that need replay */
@@ -887,10 +899,11 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				goto err_close_volumes;
 		}
 	} else {
-		/* The device cannot be written to: warn if dirty but allow */
+		/* The device cannot be written to, or must not be: warn if
+		 * dirty but allow */
 		if (!advfs_log_init(sbi) && sbi->journal.active &&
 		    !advfs_log_is_clean_shutdown(sbi))
-			advfs_warn(sb, "the device is read-only and its log needs replay, recent changes can be missing\n");
+			advfs_warn(sb, "the log needs replay and is not replayed, recent changes can be missing\n");
 		sbi->journal.active = false;
 	}
 
@@ -995,6 +1008,9 @@ static int advfs_parse_param(struct fs_context *fc,
 		opts->volume_paths = kstrdup(param->string, GFP_KERNEL);
 		if (!opts->volume_paths)
 			return -ENOMEM;
+		break;
+	case Opt_norecovery:
+		opts->norecovery = true;
 		break;
 	default:
 		return -EINVAL;

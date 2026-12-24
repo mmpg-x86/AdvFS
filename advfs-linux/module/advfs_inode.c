@@ -39,6 +39,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->xt_gen = 0;
 	ii->pending = RB_ROOT;
 	ii->tail_clear = false;
+	ii->bsd_flags = 0;
 	return &ii->vfs_inode;
 }
 
@@ -1269,6 +1270,7 @@ static void advfs_stat_fill(struct inode *inode, advfs_fs_stat_t *fst)
 	fst->advfs_st_uid   = ADVFS_W32(i_uid_read(inode));
 	fst->advfs_st_gid   = ADVFS_W32(i_gid_read(inode));
 	fst->advfs_st_nlink = ADVFS_W32(inode->i_nlink);
+	fst->advfs_st_flags = ADVFS_W32(READ_ONCE(ADVFS_I(inode)->bsd_flags));
 	advfs_stat_times(fst, inode_get_atime(inode), inode_get_mtime(inode),
 	    inode_get_ctime(inode));
 }
@@ -2180,6 +2182,8 @@ static int advfs_fill_inode(struct inode *inode)
 		i_uid_write(inode, ADVFS_R32(fst.advfs_st_uid));
 		i_gid_write(inode, ADVFS_R32(fst.advfs_st_gid));
 		inode->i_size = (loff_t)ADVFS_R64(fst.advfs_st_size);
+		ADVFS_I(inode)->bsd_flags = ADVFS_R32(fst.advfs_st_flags);
+		advfs_set_inode_flags(inode);
 		if (inode->i_size < 0 || inode->i_size > sb->s_maxbytes) {
 			advfs_corrupt(sb, "tag %u: impossible size %lld\n",
 			    ii->tag.num, inode->i_size);

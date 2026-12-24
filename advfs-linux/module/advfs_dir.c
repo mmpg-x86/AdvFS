@@ -2471,6 +2471,10 @@ const struct inode_operations advfs_dir_iops = {
 	.rename  = advfs_rename,
 	.link    = advfs_link,
 	.tmpfile = advfs_tmpfile,
+	.setattr = advfs_setattr,
+	.getattr = advfs_getattr,
+	.fileattr_get = advfs_fileattr_get,
+	.fileattr_set = advfs_fileattr_set,
 };
 
 const struct file_operations advfs_dir_fops = {

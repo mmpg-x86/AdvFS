@@ -13,6 +13,7 @@
 #define _ADVFS_INTERNAL_H_
 
 #include <linux/fs.h>
+#include <linux/fileattr.h>
 #include <linux/version.h>
 #include <linux/slab.h>
 #include <linux/rcupdate.h>
@@ -43,6 +44,12 @@
 typedef const struct mnt_idmap advfs_idmap_t;
 #else
 typedef struct mnt_idmap advfs_idmap_t;
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+typedef struct file_kattr advfs_fileattr_t;
+#else
+typedef struct fileattr advfs_fileattr_t;
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -308,6 +315,7 @@ struct advfs_volume {
 /* Mount options stored in fs_context */
 struct advfs_mount_opts {
 	char *volume_paths;		/* colon-separated: "/dev/sdb1:/dev/sdc1" */
+	bool norecovery;		/* leave the log alone */
 };
 
 struct advfs_sb_info {
@@ -363,6 +371,7 @@ struct advfs_sb_info {
 		bool		failed;		/* a commit may be on disk without
 						 * its pages in memory */
 	}			journal;
+	bool			norecovery;	/* mount option */
 	bool			shutdown;	/* until the next mount, nothing
 						 * is read or written */
 
@@ -530,6 +539,8 @@ struct advfs_inode_info {
 	 * on disk. Protected by the inode lock. */
 	bool                 tail_clear;
 
+	uint32_t             bsd_flags;	/* advfs_st_flags */
+
 	struct inode         vfs_inode;	/* MUST be last */
 };
 
@@ -656,6 +667,10 @@ int fta_vd_remove_undo(struct super_block *sb, const void *rec, uint32_t len);
 /* advfs_file.c — shared setattr */
 int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
     struct kstat *stat, u32 request_mask, unsigned int flags);
+int advfs_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa);
+int advfs_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
+    advfs_fileattr_t *fa);
+void advfs_set_inode_flags(struct inode *inode);
 int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *iattr);
 

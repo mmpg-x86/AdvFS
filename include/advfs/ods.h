@@ -1124,6 +1124,14 @@ typedef struct advfs_fs_stat {
 	uint32_t    frag_offset;	/* off 88: fragment page offset */
 	uint32_t    _reserved;		/* off 92: reserved, must be zero */
 } __attribute__((packed)) advfs_fs_stat_t;
+/* advfs_st_flags has the values of BSD chflags(2). The UF_ flags are for the
+ * owner to change, the SF_ flags for root. */
+#define ADVFS_UF_NODUMP		0x00000001U
+#define ADVFS_UF_IMMUTABLE	0x00000002U
+#define ADVFS_UF_APPEND		0x00000004U
+#define ADVFS_SF_IMMUTABLE	0x00020000U
+#define ADVFS_SF_APPEND		0x00040000U
+
 /* was: statT in fs_dir.h */
 ADVFS_STATIC_ASSERT(sizeof(advfs_fs_stat_t) == 96, advfs_fs_stat_sz);
 

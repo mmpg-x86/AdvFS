@@ -621,6 +621,10 @@ int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
 	uint32_t i;
 
 	generic_fillattr(idmap, request_mask, inode, stat);
+	generic_fill_statx_attr(inode, stat);
+	stat->attributes_mask |= STATX_ATTR_NODUMP;
+	if (ADVFS_I(inode)->bsd_flags & ADVFS_UF_NODUMP)
+		stat->attributes |= STATX_ATTR_NODUMP;
 	stat->blksize = ADVFS_PGSZ;
 
 	if ((request_mask & STATX_DIOALIGN) && S_ISREG(inode->i_mode)) {
@@ -641,7 +645,68 @@ int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
 	return 0;
 }
 
+/* lsattr and chattr, as far as the flags on disk go */
+#define ADVFS_FL_SUPPORTED	(FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL)
+
+void advfs_set_inode_flags(struct inode *inode)
+{
+	uint32_t bsd = ADVFS_I(inode)->bsd_flags;
+	unsigned int flags = 0;
+
+	if (bsd & (ADVFS_UF_IMMUTABLE | ADVFS_SF_IMMUTABLE))
+		flags |= S_IMMUTABLE;
+	if (bsd & (ADVFS_UF_APPEND | ADVFS_SF_APPEND))
+		flags |= S_APPEND;
+	inode_set_flags(inode, flags, S_IMMUTABLE | S_APPEND);
+}
+
+int advfs_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa)
+{
+	struct inode *inode = d_inode(dentry);
+	u32 flags = 0;
+
+	if (IS_IMMUTABLE(inode))
+		flags |= FS_IMMUTABLE_FL;
+	if (IS_APPEND(inode))
+		flags |= FS_APPEND_FL;
+	if (ADVFS_I(inode)->bsd_flags & ADVFS_UF_NODUMP)
+		flags |= FS_NODUMP_FL;
+	fileattr_fill_flags(fa, flags);
+	return 0;
+}
+
+/* The VFS has checked the permission to change these */
+int advfs_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
+    advfs_fileattr_t *fa)
+{
+	struct inode *inode = d_inode(dentry);
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	uint32_t bsd = ii->bsd_flags;
+
+	if (advfs_is_shutdown(inode->i_sb))
+		return -EIO;
+	if (fileattr_has_fsx(fa) || fa->flags & ~ADVFS_FL_SUPPORTED)
+		return -EOPNOTSUPP;
+
+	bsd &= ~(ADVFS_UF_NODUMP | ADVFS_UF_IMMUTABLE | ADVFS_SF_IMMUTABLE |
+	    ADVFS_UF_APPEND | ADVFS_SF_APPEND);
+	if (fa->flags & FS_IMMUTABLE_FL)
+		bsd |= ADVFS_SF_IMMUTABLE;
+	if (fa->flags & FS_APPEND_FL)
+		bsd |= ADVFS_SF_APPEND;
+	if (fa->flags & FS_NODUMP_FL)
+		bsd |= ADVFS_UF_NODUMP;
+
+	WRITE_ONCE(ii->bsd_flags, bsd);
+	advfs_set_inode_flags(inode);
+	inode_set_ctime_current(inode);
+	mark_inode_dirty(inode);
+	return 0;
+}
+
 const struct inode_operations advfs_file_iops = {
+	.fileattr_get = advfs_fileattr_get,
+	.fileattr_set = advfs_fileattr_set,
 	.getattr  = advfs_getattr,
 	.setattr  = advfs_setattr,
 	.fiemap   = advfs_fiemap,
@@ -669,4 +734,6 @@ static const char *advfs_get_link(struct dentry *dentry, struct inode *inode,
 
 const struct inode_operations advfs_symlink_iops = {
 	.get_link = advfs_get_link,
+	.setattr  = advfs_setattr,
+	.getattr  = advfs_getattr,
 };
