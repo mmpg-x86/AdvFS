@@ -210,7 +210,9 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 	 * PAGE_SIZE=4096, ADVFS_BH_SIZE is 4096 (not ADVFS_PGSZ=8192).
 	 * The old sb_set_blocksize call was wrong: it either mutated a
 	 * foreign superblock or failed entirely (R2-1). */
-	set_blocksize(vol->bdev_file, ADVFS_BH_SIZE);
+	err = set_blocksize(vol->bdev_file, ADVFS_BH_SIZE);
+	if (err)
+		return err;
 
 	/*
 	 * Layout for the new volume (same as mkfs):
