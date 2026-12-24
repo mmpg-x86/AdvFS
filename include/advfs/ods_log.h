@@ -158,4 +158,156 @@ advfs_log_iter_next(advfs_log_iter_t *it)
 	return rec;
 }
 
+/* ------------------------------------------------------------------ */
+/* Records of the port's journal                                      */
+/* ------------------------------------------------------------------ */
+/*
+ * The payload of a log record is the agent id, a word that is 1 for redo
+ * and 0 for undo, and the record of that agent below.  Agent id 0 is the
+ * commit record.  All fields are little-endian.
+ */
+
+/*
+ * Data words of a commit record: the transaction id, 0xFFFFFFFF, the LSN up
+ * to which earlier commits have all their pages on disk, and the LSN of the
+ * first record of the transaction (the commit's own LSN if it has none).
+ * Older records end after the second or the third word.
+ */
+#define ADVFS_LOG_COMMIT_WORDS	4
+
+/* FTA_FS_UPDATE_V1 agent (Phase 3.1c) */
+#define FTA_FS_UPDATE_V1	44
+
+/* FTA_BS_BMT agents (Phase 3.1d) */
+#define FTA_BS_BMT_FREE_MCELL_V1	5
+#define FTA_BS_BMT_PUT_REC_V1		6
+#define FTA_BS_BMT_ALLOC_MCELL_V1	7
+#define FTA_BS_BMT_DEL_REC_V1		8
+
+struct ftx_mcell_rec {
+	uint32_t version;		/* 1 */
+	uint32_t bmt_page;		/* BMT page index (rel to bmt_blk) */
+	uint32_t cell;			/* cell index within page */
+	uint32_t prev_free_cell;	/* undo: previous nextfreeMCId.cell */
+	uint32_t prev_free_count;	/* undo: previous freeMcellCnt */
+	uint32_t prev_free_page;	/* undo: previous nextfreeMCId.page
+					 * (may differ from bmt_page for
+					 * cross-page free lists) */
+};
+
+/*
+ * FTA_BS_BMT_PUT_REC_V1 redo: one mcell and the free list head of its BMT
+ * page, as the transaction left them. Every change to a BMT page is logged
+ * this way, so that replay needs nothing but the record.
+ */
+struct ftx_cell_rec {
+	uint32_t		version;	/* 1 */
+	uint32_t		vd_index;	/* volume of the BMT */
+	uint32_t		bmt_page;	/* BMT page index (rel to bmt_blk) */
+	uint32_t		cell;		/* cell index within page */
+	advfs_mcell_id_t	nextfree;	/* page header nextfreeMCId */
+	uint32_t		free_cnt;	/* page header freeMcellCnt */
+	advfs_mcell_t		mc;
+};
+
+/* FTA_BS_TAG agent (Phase 3.1g) */
+#define FTA_BS_TAG_WRITE_V1		40
+
+struct ftx_tag_rec {
+	uint32_t		version;	/* 1 */
+	uint32_t		slot;		/* tag dir slot index */
+	advfs_tag_record_t	old_val;	/* 8B previous slot state */
+	advfs_tag_record_t	new_val;	/* 8B new slot state */
+};
+
+/* FTA_BS_SBM agents (Phase 3.1e) */
+#define FTA_BS_SBM_ALLOC_BITS_V1	33
+#define FTA_BS_SBM_FREE_BITS_V1	36
+
+struct ftx_sbm_rec {
+	uint32_t version;		/* 1 */
+	uint32_t vd_index;		/* volume index (1-based) */
+	uint32_t start_cluster;
+	uint32_t count;
+	uint32_t _reserved[2];		/* Phase 5 COW */
+};
+
+/* FTA_BS_XTNT agents (Phase 3.1f) */
+#define FTA_BS_XTNT_UPD_REC_V1		17
+#define FTA_BS_XTNT_CRT_REC		18
+#define FTA_BS_XTNT_DEL_REC		19
+
+struct ftx_xtnt_rec {
+	uint32_t	version;		/* 1 */
+	uint32_t	tag_num;
+	uint16_t	old_xcnt;
+	uint16_t	new_xcnt;
+	advfs_extent_t	old_xt[ADVFS_BMT_XTNTS];	/* 16B */
+	advfs_extent_t	new_xt[ADVFS_BMT_XTNTS];	/* 16B */
+};
+
+/* FTA_FS directory entry agents (Phase 3.1g) */
+#define FTA_FS_REMOVE_V1		43
+#define FTA_FS_INSERT_V1		46
+#define FTA_FS_LINK_V1			47
+#define FTA_FS_CREATE_V1		48
+
+struct ftx_dir_rec {
+	uint32_t version;		/* 2; 1 ends before slot_size */
+	uint32_t dir_tag;		/* parent directory tag.num */
+	uint32_t page_idx;		/* directory page index */
+	uint32_t entry_offset;		/* byte offset within page */
+	uint16_t entry_size;		/* total entry size */
+	uint16_t namecount;
+	uint32_t child_tag;		/* entry's tag.num */
+	uint32_t child_seq;		/* entry's tag.seq */
+	char     name[256];		/* name bytes (fixed max) */
+	uint32_t slot_size;		/* bytes at entry_offset that the
+					 * entry and the free entry behind
+					 * it take up; replay must not touch
+					 * anything after them */
+};
+
+struct ftx_stat_rec {
+	uint32_t version;
+	uint32_t tag_num;
+	uint64_t old_size;
+	uint64_t new_size;
+	uint32_t old_mode;
+	uint32_t new_mode;
+	uint32_t old_nlink;
+	uint32_t new_nlink;
+};
+
+/* FTA_BS_VD agents (Phase 4.3 — online volume add/remove) */
+#define FTA_BS_VD_ADD_V1		50
+#define FTA_BS_VD_REMOVE_V1		51
+
+struct ftx_vd_add_rec {
+	uint32_t		version;	/* 1 */
+	uint32_t		vd_index;
+	uint32_t		old_vd_count;
+	uint32_t		new_vd_count;
+	advfs_vol_member_t	saved_member;	/* redo: write this entry */
+};
+
+struct ftx_vd_remove_rec {
+	uint32_t		version;	/* 1 */
+	uint32_t		vd_index;
+	uint32_t		old_vd_count;
+	uint32_t		new_vd_count;
+	advfs_vol_member_t	saved_member;	/* undo: restore entry */
+};
+
+/* On disk: neither the compiler nor an edit may change these */
+ADVFS_STATIC_ASSERT(sizeof(struct ftx_mcell_rec) == 24, ftx_mcell_rec_sz);
+ADVFS_STATIC_ASSERT(sizeof(struct ftx_cell_rec) == 316, ftx_cell_rec_sz);
+ADVFS_STATIC_ASSERT(sizeof(struct ftx_tag_rec) == 24, ftx_tag_rec_sz);
+ADVFS_STATIC_ASSERT(sizeof(struct ftx_sbm_rec) == 24, ftx_sbm_rec_sz);
+ADVFS_STATIC_ASSERT(sizeof(struct ftx_xtnt_rec) == 44, ftx_xtnt_rec_sz);
+ADVFS_STATIC_ASSERT(sizeof(struct ftx_dir_rec) == 288, ftx_dir_rec_sz);
+ADVFS_STATIC_ASSERT(sizeof(struct ftx_stat_rec) == 40, ftx_stat_rec_sz);
+ADVFS_STATIC_ASSERT(sizeof(struct ftx_vd_add_rec) == 48, ftx_vd_add_rec_sz);
+ADVFS_STATIC_ASSERT(sizeof(struct ftx_vd_remove_rec) == 48, ftx_vd_remove_rec_sz);
+
 #endif /* _ADVFS_ODS_LOG_H_ */

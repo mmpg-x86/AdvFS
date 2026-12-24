@@ -30,6 +30,7 @@
 #include "advfs/ods_validate.h"
 #include "advfs/ods_extent.h"
 #include "advfs/ods_dir.h"
+#include "advfs/ods_log.h"
 #include "advfs/advfs_io.h"
 #include "advfs/advfs_errno.h"
 #include "advfs_bmt.h"
@@ -413,22 +414,10 @@ static inline sector_t advfs_blk_to_lin(uint32_t advfs_blk,
 	return (sector_t)advfs_blk * ADVFS_PAGES_PER_LIN(sb);
 }
 
-/* ------------------------------------------------------------------ */
-/* BSR_XTRA_XTNTS — overflow extent record in chained mcells          */
-/* ------------------------------------------------------------------ */
-
-#define ADVFS_BMT_XTRA_XTNTS	32	/* extent entries per overflow mcell */
-
 /* Longest extent map a file can have: the mcell chain that stores it is
  * walked with the ADVFS_MAX_CHAIN_DEPTH limit. */
 #define ADVFS_MAX_XTNTS \
 	(ADVFS_BMT_XTNTS + ADVFS_BMT_XTRA_XTNTS * ADVFS_MAX_CHAIN_DEPTH)
-
-typedef struct advfs_xtra_xt {
-	uint16_t       blksPerPage;
-	uint16_t       xCnt;
-	advfs_extent_t bsXA[ADVFS_BMT_XTRA_XTNTS];
-} __attribute__((packed)) advfs_xtra_xt_t;
 
 /* ------------------------------------------------------------------ */
 /* advfs_kern_extent_t — in-memory extent with embedded vdIndex        */
@@ -523,14 +512,6 @@ static inline struct advfs_xt_map *advfs_xt_locked(struct advfs_inode_info *ii)
 
 /* advfs_log.c — Tru64-compatible operational log */
 
-/*
- * Data words of a commit record: the transaction id, 0xFFFFFFFF, the LSN up
- * to which earlier commits have all their pages on disk, and the LSN of the
- * first record of the transaction (the commit's own LSN if it has none).
- * Older records end after the second or the third word.
- */
-#define ADVFS_LOG_COMMIT_WORDS	4
-
 int advfs_log_init(struct advfs_sb_info *sbi);
 void advfs_log_shutdown(struct advfs_sb_info *sbi);
 int advfs_log_write_record(struct advfs_sb_info *sbi,
@@ -551,130 +532,6 @@ void advfs_log_restore_pg(advfs_log_pg_t *pg);
 /* advfs_recovery.c — crash recovery engine */
 bool advfs_log_is_clean_shutdown(struct advfs_sb_info *sbi);
 int advfs_recovery(struct advfs_sb_info *sbi);
-
-/* FTA_FS_UPDATE_V1 agent (Phase 3.1c) */
-#define FTA_FS_UPDATE_V1	44
-
-/* FTA_BS_BMT agents (Phase 3.1d) */
-#define FTA_BS_BMT_FREE_MCELL_V1	5
-#define FTA_BS_BMT_PUT_REC_V1		6
-#define FTA_BS_BMT_ALLOC_MCELL_V1	7
-#define FTA_BS_BMT_DEL_REC_V1		8
-
-struct ftx_mcell_rec {
-	uint32_t version;		/* 1 */
-	uint32_t bmt_page;		/* BMT page index (rel to bmt_blk) */
-	uint32_t cell;			/* cell index within page */
-	uint32_t prev_free_cell;	/* undo: previous nextfreeMCId.cell */
-	uint32_t prev_free_count;	/* undo: previous freeMcellCnt */
-	uint32_t prev_free_page;	/* undo: previous nextfreeMCId.page
-					 * (may differ from bmt_page for
-					 * cross-page free lists) */
-};
-
-/*
- * FTA_BS_BMT_PUT_REC_V1 redo: one mcell and the free list head of its BMT
- * page, as the transaction left them. Every change to a BMT page is logged
- * this way, so that replay needs nothing but the record.
- */
-struct ftx_cell_rec {
-	uint32_t		version;	/* 1 */
-	uint32_t		vd_index;	/* volume of the BMT */
-	uint32_t		bmt_page;	/* BMT page index (rel to bmt_blk) */
-	uint32_t		cell;		/* cell index within page */
-	advfs_mcell_id_t	nextfree;	/* page header nextfreeMCId */
-	uint32_t		free_cnt;	/* page header freeMcellCnt */
-	advfs_mcell_t		mc;
-};
-
-/* FTA_BS_TAG agent (Phase 3.1g) */
-#define FTA_BS_TAG_WRITE_V1		40
-
-struct ftx_tag_rec {
-	uint32_t		version;	/* 1 */
-	uint32_t		slot;		/* tag dir slot index */
-	advfs_tag_record_t	old_val;	/* 8B previous slot state */
-	advfs_tag_record_t	new_val;	/* 8B new slot state */
-};
-
-/* FTA_BS_SBM agents (Phase 3.1e) */
-#define FTA_BS_SBM_ALLOC_BITS_V1	33
-#define FTA_BS_SBM_FREE_BITS_V1	36
-
-struct ftx_sbm_rec {
-	uint32_t version;		/* 1 */
-	uint32_t vd_index;		/* volume index (1-based) */
-	uint32_t start_cluster;
-	uint32_t count;
-	uint32_t _reserved[2];		/* Phase 5 COW */
-};
-
-/* FTA_BS_XTNT agents (Phase 3.1f) */
-#define FTA_BS_XTNT_UPD_REC_V1		17
-#define FTA_BS_XTNT_CRT_REC		18
-#define FTA_BS_XTNT_DEL_REC		19
-
-struct ftx_xtnt_rec {
-	uint32_t	version;		/* 1 */
-	uint32_t	tag_num;
-	uint16_t	old_xcnt;
-	uint16_t	new_xcnt;
-	advfs_extent_t	old_xt[ADVFS_BMT_XTNTS];	/* 16B */
-	advfs_extent_t	new_xt[ADVFS_BMT_XTNTS];	/* 16B */
-};
-
-/* FTA_FS directory entry agents (Phase 3.1g) */
-#define FTA_FS_REMOVE_V1		43
-#define FTA_FS_INSERT_V1		46
-#define FTA_FS_LINK_V1			47
-#define FTA_FS_CREATE_V1		48
-
-struct ftx_dir_rec {
-	uint32_t version;		/* 2; 1 ends before slot_size */
-	uint32_t dir_tag;		/* parent directory tag.num */
-	uint32_t page_idx;		/* directory page index */
-	uint32_t entry_offset;		/* byte offset within page */
-	uint16_t entry_size;		/* total entry size */
-	uint16_t namecount;
-	uint32_t child_tag;		/* entry's tag.num */
-	uint32_t child_seq;		/* entry's tag.seq */
-	char     name[256];		/* name bytes (fixed max) */
-	uint32_t slot_size;		/* bytes at entry_offset that the
-					 * entry and the free entry behind
-					 * it take up; replay must not touch
-					 * anything after them */
-};
-
-struct ftx_stat_rec {
-	uint32_t version;
-	uint32_t tag_num;
-	uint64_t old_size;
-	uint64_t new_size;
-	uint32_t old_mode;
-	uint32_t new_mode;
-	uint32_t old_nlink;
-	uint32_t new_nlink;
-};
-
-/* FTA_BS_VD agents (Phase 4.3 — online volume add/remove) */
-#define FTA_BS_VD_ADD_V1		50
-#define FTA_BS_VD_REMOVE_V1		51
-
-struct ftx_vd_add_rec {
-	uint32_t		version;	/* 1 */
-	uint32_t		vd_index;
-	uint32_t		old_vd_count;
-	uint32_t		new_vd_count;
-	advfs_vol_member_t	saved_member;	/* redo: write this entry */
-};
-
-struct ftx_vd_remove_rec {
-	uint32_t		version;	/* 1 */
-	uint32_t		vd_index;
-	uint32_t		old_vd_count;
-	uint32_t		new_vd_count;
-	advfs_vol_member_t	saved_member;	/* undo: restore entry */
-};
 
 /* advfs_inode.c — FTA_FS_UPDATE_V1 + FTA_BS_XTNT_UPD_REC_V1 agents */
 int fta_fs_update_redo(struct super_block *sb, const void *rec, uint32_t len);

@@ -381,6 +381,24 @@ typedef struct advfs_extent_rec {
 /* was: bsXtntRT */
 ADVFS_STATIC_ASSERT(sizeof(advfs_extent_rec_t) == 74, advfs_extent_rec_sz);
 
+/* ------------------------------------------------------------------ */
+/* advfs_xtra_xt_t -- extent entries in a chained mcell               */
+/*    was: bsXtraXtntRT in bs_ods.h                                   */
+/* ------------------------------------------------------------------ */
+/*
+ * Stored as record type ADVFS_BSR_XTRA_XTNTS.  chainVdIndex/chainMCId of
+ * the advfs_extent_rec_t name the first mcell with one, nextVdIndex and
+ * nextMCId of each mcell the next.
+ */
+#define ADVFS_BMT_XTRA_XTNTS	32	/* extent entries per overflow mcell */
+
+typedef struct advfs_xtra_xt {
+	uint16_t       blksPerPage;		/* off 0: 512-byte blocks/page */
+	uint16_t       xCnt;			/* off 2: valid entries in bsXA */
+	advfs_extent_t bsXA[ADVFS_BMT_XTRA_XTNTS]; /* off 4: extents */
+} __attribute__((packed)) advfs_xtra_xt_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_xtra_xt_t) == 260, advfs_xtra_xt_sz);
+
 /* ================================================================== */
 /* spec_002: Domain root anchor and UUID                               */
 /* ================================================================== */
