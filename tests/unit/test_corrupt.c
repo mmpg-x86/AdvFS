@@ -680,14 +680,9 @@ main(void)
 		if (fd < 0) {
 			perror("test_corrupt: open fixture");
 			fprintf(stderr,
-			    "test_corrupt: SKIP -- fixture not found, "
-			    "run 'make -C tests/images' first\n");
-			/*
-			 * Return 0 so the test suite does not fail when
-			 * the image corpus has not been generated yet.
-			 * A missing fixture is not a code defect.
-			 */
-			return 0;
+			    "test_corrupt: FAIL -- fixture not found, "
+			    "run 'make -C tests/unit fixtures' first\n");
+			return 1;	/* "make fixtures" makes it */
 		}
 		close(fd);
 	}
