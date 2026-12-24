@@ -14,6 +14,7 @@ tools are tested.
 | Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
 | Look at what is on disk, change single fields | `advfsdb` | [advfsdb.md](advfsdb.md) |
 | Look at the journal, replay it | `advfs-replay` | [advfs-replay.md](advfs-replay.md) |
+| Copy files out of a `vdump` backup of Tru64 UNIX | `advfs-vrestore` | [advfs-vrestore.md](advfs-vrestore.md) |
 
 Build all of them with `make all` in the top directory.  The programs are
 then in `tools/<name>/`.
