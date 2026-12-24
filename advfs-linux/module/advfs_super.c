@@ -63,6 +63,10 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	/* What files are allocated in, see advfs_getattr() */
 	buf->f_bsize = ADVFS_PGSZ;
 	buf->f_namelen = ADVFS_DIR_MAX_NAME;
+	/* fanotify needs one that is not 0 */
+	buf->f_fsid = uuid_is_null(&sb->s_uuid) ?
+	    u64_to_fsid(huge_encode_dev(sb->s_bdev->bd_dev)) :
+	    uuid_to_fsid(sb->s_uuid.b);
 
 	/* Sum across all mounted volumes */
 	{
@@ -206,8 +210,10 @@ void advfs_shutdown(struct super_block *sb)
 
 	/* A commit that has started may finish */
 	WRITE_ONCE(sbi->journal.failed, true);
-	if (!xchg(&sbi->shutdown, 1))
+	if (!xchg(&sbi->shutdown, 1)) {
 		pr_notice("shut down, unmount it\n", sb->s_id);
+		advfs_report_error(sb, -ESHUTDOWN);
+	}
 }
 
 static const struct super_operations advfs_sops = {
@@ -706,6 +712,11 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 
 	sbi->ods_version = ADVFS_R32(dr->ods_version);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
+	super_set_uuid(sb, dr->domain_uuid.bytes, sizeof(dr->domain_uuid));
+#else
+	memcpy(&sb->s_uuid, &dr->domain_uuid, sizeof(sb->s_uuid));
+#endif
 	sbi->vd_count = ADVFS_R32(dr->vd_count);
 	if (sbi->vd_count == 0)
 		sbi->vd_count = 1;	/* corrupt image guard (review) */

@@ -15,6 +15,9 @@
 #include <linux/fs.h>
 #include <linux/fileattr.h>
 #include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+#include <linux/fserror.h>
+#endif
 #include <linux/slab.h>
 #include <linux/rcupdate.h>
 #include <linux/buffer_head.h>
@@ -99,9 +102,21 @@ struct advfs_balance_info {
 #define advfs_debug(sb, fmt, ...) \
 	pr_debug(fmt, (sb)->s_id, ##__VA_ARGS__)
 
-/* Log-only corruption reporter — caller handles the goto/return */
-#define advfs_corrupt(sb, fmt, ...) \
-	advfs_err(sb, "corrupt: " fmt, ##__VA_ARGS__)
+/* Tell those who watch the file system with fanotify. Before the mount is
+ * complete nobody can. */
+static inline void advfs_report_error(struct super_block *sb, int error)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	if (sb->s_flags & SB_BORN)
+		fserror_report_metadata(sb, error, GFP_ATOMIC);
+#endif
+}
+
+/* Only reports corruption, the caller handles the goto/return */
+#define advfs_corrupt(sb, fmt, ...) do { \
+	advfs_err(sb, "corrupt: " fmt, ##__VA_ARGS__); \
+	advfs_report_error(sb, -EUCLEAN); \
+} while (0)
 
 /* ------------------------------------------------------------------ */
 /* Assertions (review P0: no BUG_ON, ever)                            */
