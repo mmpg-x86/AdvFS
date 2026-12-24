@@ -11,7 +11,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <ftw.h>
+#include <fts.h>
 #include <linux/fiemap.h>
 #include <linux/fs.h>
 #include <linux/ioctl.h>
@@ -48,22 +48,26 @@ count_extents(int fd)
 	return (long)fm.fm_mapped_extents;
 }
 
+/* A file below a directory can be gone by now, which is no error */
 static void
-defrag_file(const char *path)
+cannot(const char *path, int error, int level)
+{
+	if (error == ENOENT && level > 0)
+		return;
+	fprintf(stderr, "defrag_advfs: %s: %s\n", path, strerror(error));
+	failed = 1;
+}
+
+static void
+defrag_file(const char *path, int level)
 {
 	struct advfs_defrag_info info;
 	long before = -1;
-	int fd;
+	int fd, ret;
 
-	/* A program that runs cannot be opened for writing. Root does not have
-	 * to. */
-	fd = open(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
-	if (fd < 0)
-		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0) {
-		fprintf(stderr, "defrag_advfs: %s: %s\n", path,
-		    strerror(errno));
-		failed = 1;
+		cannot(path, errno, level);
 		return;
 	}
 
@@ -71,7 +75,19 @@ defrag_file(const char *path)
 		before = count_extents(fd);
 	memset(&info, 0, sizeof(info));
 	info.len = UINT64_MAX;
-	if (ioctl(fd, ADVFS_IOC_DEFRAG, &info) != 0) {
+	ret = ioctl(fd, ADVFS_IOC_DEFRAG, &info);
+	if (ret != 0 && errno == EPERM) {
+		/* Others than root need a file that is open for writing. Only
+		 * then, as a program does not start while it is. */
+		close(fd);
+		fd = open(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+		if (fd < 0) {
+			cannot(path, errno, level);
+			return;
+		}
+		ret = ioctl(fd, ADVFS_IOC_DEFRAG, &info);
+	}
+	if (ret != 0) {
 		fprintf(stderr, "defrag_advfs: %s: %s\n", path,
 		    errno == ENOTTY ? "not on AdvFS" : strerror(errno));
 		failed = 1;
@@ -83,17 +99,44 @@ defrag_file(const char *path)
 	close(fd);
 }
 
-static int
-visit(const char *path, const struct stat *st, int type, struct FTW *ftw)
+static void
+defrag_tree(char *path)
 {
-	(void)ftw;
-	if (type == FTW_F && S_ISREG(st->st_mode)) {
-		defrag_file(path);
-	} else if (type == FTW_DNR || type == FTW_NS) {
-		fprintf(stderr, "defrag_advfs: %s: cannot be read\n", path);
-		failed = 1;
+	char *paths[] = { path, NULL };
+	FTSENT *ent;
+	FTS *fts;
+
+	fts = fts_open(paths, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, NULL);
+	if (fts == NULL) {
+		cannot(path, errno, 0);
+		return;
 	}
-	return 0;
+	while (errno = 0, (ent = fts_read(fts)) != NULL) {
+		switch (ent->fts_info) {
+		case FTS_F:
+			defrag_file(ent->fts_path, ent->fts_level);
+			break;
+		case FTS_DNR:
+		case FTS_ERR:
+		case FTS_NS:
+			cannot(ent->fts_path, ent->fts_errno, ent->fts_level);
+			break;
+		case FTS_D:
+		case FTS_DP:
+			break;
+		default:
+			/* Links and devices, which are only of interest if
+			 * somebody asked for them */
+			if (ent->fts_level > 0)
+				break;
+			fprintf(stderr, "defrag_advfs: %s: not a regular file "
+			    "or directory\n", ent->fts_path);
+			failed = 1;
+		}
+	}
+	if (errno != 0)
+		cannot(path, errno, 0);
+	fts_close(fts);
 }
 
 int
@@ -109,13 +152,8 @@ main(int argc, char **argv)
 	if (optind >= argc)
 		goto usage;
 
-	for (i = optind; i < argc; i++) {
-		if (nftw(argv[i], visit, 64, FTW_PHYS | FTW_MOUNT) != 0) {
-			fprintf(stderr, "defrag_advfs: %s: %s\n", argv[i],
-			    strerror(errno));
-			failed = 1;
-		}
-	}
+	for (i = optind; i < argc; i++)
+		defrag_tree(argv[i]);
 	return failed;
 
 usage:

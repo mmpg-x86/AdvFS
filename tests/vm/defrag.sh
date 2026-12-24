@@ -46,6 +46,26 @@ try: fcntl.ioctl(3, 3<<30|32<<16|0x4104, struct.pack(\"4Q\",0,1<<40,0,0))
 except PermissionError: raise SystemExit(0)
 raise SystemExit(1)'" || fail "with a file that is open for reading"
 
+ln -s a $M/link; mkfifo $M/fifo
+for i in link fifo none; do defrag_advfs $M/$i 2> /dev/null && fail "no error for $i"; done
+defrag_advfs $M || fail "links and pipes in a directory"
+
+echo "== quota files"
+umount $M; mount -t advfs -o usrquota /dev/vda $M || fail mount
+quotacheck -uc $M && quotaon -u $M || fail quotaon
+(for ((i = 0; i < 400; i++)); do
+	echo x > $M/q$i; chown $((10000 + i * 7)) $M/q$i; [ $((i % 20)) != 0 ] || sync
+done; > /tmp/quota-done) & p=$!
+n=0
+while [ ! -e /tmp/quota-done ]; do defrag_advfs $M/aquota.user || fail "aquota.user"; n=$((n + 1)); done
+wait $p; sync; echo "$n times"
+repquota -un $M | awk '/^#/ { print $1, $3, $6 }' | sort > /tmp/q1
+quotaoff -u $M; quotacheck -um $M || fail quotacheck
+repquota -un $M | awk '/^#/ { print $1, $3, $6 }' | sort > /tmp/q2
+diff /tmp/q1 /tmp/q2 || fail "usage lost"
+[ "$(grep -c . /tmp/q1)" -gt 400 ] || fail "only $(grep -c . /tmp/q1) users"
+umount $M; check /dev/vda "quota files"; mount -t advfs /dev/vda $M || fail mount
+
 echo "== in use"
 rm -f $M/*
 frag $M/u 300 16
