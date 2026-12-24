@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # tests/integration standalone Makefile
 CC      ?= cc
-CFLAGS   = -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L
+CFLAGS   = -std=c99 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -I../../include
 
 MKFS_PATH    ?= $(abspath ../../tools/mkfs/mkfs_advfs)
 ADVFSDB_PATH ?= $(abspath ../../tools/advfsdb/advfsdb)

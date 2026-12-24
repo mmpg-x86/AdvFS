@@ -5,6 +5,7 @@
  *
  * Exercises the full pipeline:
  *   mkfs → advfsdb verify → advfs-replay scan → fsck → fsck --verify
+ * and then damages images to see fsck find it and --repair undo it.
  *
  * Each step checks exit code and key output strings.
  * Catches regressions where one tool change breaks the pipeline.
@@ -22,6 +23,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+
+#include "advfs/ods.h"
 
 #ifndef MKFS_PATH
 #define MKFS_PATH    "../../tools/mkfs/mkfs_advfs"
@@ -121,14 +124,14 @@ tool_exists(const char *path)
 /* ------------------------------------------------------------------ */
 
 /*
- * Step 1: mkfs — create a 64 MiB image.
+ * Step 1: mkfs — create an image.
  */
 static int
-step_mkfs(void)
+step_mkfs(const char *size)
 {
 	char *argv[] = {
 		(char *)"mkfs_advfs",
-		(char *)"-s", (char *)"64m",
+		(char *)"-s", (char *)(uintptr_t)size,
 		(char *)"-b", (char *)"8192",
 		(char *)"-d", (char *)"pipedom",
 		(char *)"-f", (char *)"default",
@@ -263,6 +266,163 @@ step_advfsdb_verify_post_fsck(void)
 	return 0;
 }
 
+/* Read or write one 8K block of the image */
+static int
+img_blk(uint32_t blk, void *buf, int wr)
+{
+	off_t   off = (off_t)blk * ADVFS_PGSZ;
+	ssize_t n = -1;
+	int     fd = open(PIPELINE_IMG, wr ? O_WRONLY : O_RDONLY);
+
+	if (fd >= 0) {
+		n = wr ? pwrite(fd, buf, ADVFS_PGSZ, off) :
+		    pread(fd, buf, ADVFS_PGSZ, off);
+		close(fd);
+	}
+	if (n == (ssize_t)ADVFS_PGSZ)
+		return 0;
+	fail("image", "cannot access a block");
+	return -1;
+}
+
+static int
+run_fsck(int repair)
+{
+	char *check[] = { (char *)"fsck_advfs", (char *)PIPELINE_IMG, NULL };
+	char *fix[]   = { (char *)"fsck_advfs", (char *)"--repair",
+	    (char *)PIPELINE_IMG, NULL };
+	char  out[8192];
+
+	return run_tool(FSCK_PATH, repair ? fix : check, out, sizeof(out));
+}
+
+/*
+ * Damage block `blk' of a clean image: put `bad' in place of `good'. fsck
+ * must see it, --repair must bring back `good' and leave a clean image.
+ * Without `fixable' --repair must write nothing.
+ */
+static int
+damage_blk(const char *what, uint32_t blk, void *good, void *bad, int fixable)
+{
+	uint8_t now[ADVFS_PGSZ];
+
+	if (img_blk(blk, bad, 1) != 0)
+		return -1;
+	if (run_fsck(0) != 1) {
+		fail(what, "fsck did not report the damage");
+		return -1;
+	}
+	(void)run_fsck(1);
+	if (img_blk(blk, now, 0) != 0)
+		return -1;
+	if (memcmp(now, fixable ? good : bad, sizeof(now)) != 0) {
+		fail(what, fixable ? "not repaired" : "repair wrote to it");
+		return -1;
+	}
+	if (!fixable && img_blk(blk, good, 1) != 0)
+		return -1;
+	if (run_fsck(0) != 0) {
+		fail(what, "image not clean afterwards");
+		return -1;
+	}
+	pass(what);
+	return 0;
+}
+
+/* The primary extent array of RBMT cell `cell' */
+static advfs_prim_xt_t *
+rsvd_xtnt(uint32_t *rbmt, uint32_t cell)
+{
+	advfs_mcell_t     *mc = &((advfs_bmt_page_t *)(void *)rbmt)->bsMCA[cell];
+	uint8_t           *p = mc->bsMR0;
+	advfs_mcell_rec_t  hdr;
+
+	for (;;) {
+		memcpy(&hdr, p, sizeof(hdr));
+		if (hdr.type == ADVFS_BSR_XTNTS)
+			return &((advfs_extent_rec_t *)(void *)
+			    (p + sizeof(hdr)))->firstXtnt;
+		if (hdr.type == ADVFS_BSR_NIL || hdr.bCnt < sizeof(hdr) ||
+		    p + hdr.bCnt + sizeof(hdr) > mc->bsMR0 + ADVFS_BSC_R_SZ)
+			return NULL;
+		p += ((size_t)hdr.bCnt + 3U) & ~(size_t)3U;
+	}
+}
+
+/*
+ * Step 6: fsck --repair. A 2 GiB volume has more than one bitmap page and
+ * mkfs puts the bitmap itself where a later page describes it.
+ */
+static int
+step_fsck_repair(void)
+{
+	enum { WORDS = ADVFS_PGSZ / 4, BITS = (WORDS - 2) * 32 };
+	uint32_t         rbmt[WORDS], good[WORDS], bad[WORDS], tags[WORDS];
+	advfs_prim_xt_t *sbm, *dir;
+	uint32_t         sbm_blk, sbm_pg, bit;
+
+	if (step_mkfs("2g") != 0)
+		return -1;
+	if (run_fsck(0) != 0) {
+		fail("fsck 2g", "clean image reported as damaged");
+		return -1;
+	}
+	if (img_blk(MSFS_RESERVED_BLKS, rbmt, 0) != 0)
+		return -1;
+	sbm = rsvd_xtnt(rbmt, 1);
+	dir = rsvd_xtnt(rbmt, 2);
+	if (sbm == NULL || dir == NULL) {
+		fail("fsck repair", "no extent record in the RBMT");
+		return -1;
+	}
+
+	sbm_blk = sbm->bsXA[0].vdBlk;
+	sbm_pg  = sbm_blk / BITS;
+	bit     = sbm_blk % BITS;
+	if (sbm_pg == 0) {
+		fail("fsck repair", "bitmap is described by its first page");
+		return -1;
+	}
+	if (img_blk(sbm_blk + sbm_pg, good, 0) != 0)
+		return -1;
+	memcpy(bad, good, sizeof(bad));
+	bad[2 + bit / 32] &= ~(1U << (bit % 32));
+	bad[1] ^= 1U << (bit % 32);
+	if (damage_blk("fsck: lost bit in a later bitmap page",
+	    sbm_blk + sbm_pg, good, bad, 1) != 0)
+		return -1;
+
+	if (img_blk(dir->bsXA[0].vdBlk, good, 0) != 0)
+		return -1;
+	memcpy(bad, good, sizeof(bad));
+	((advfs_tdir_pg_t *)(void *)bad)->tMapA[0].u.anchor.freeListHead = 0;
+	if (damage_blk("fsck: lost free tag list", dir->bsXA[0].vdBlk,
+	    good, bad, 1) != 0)
+		return -1;
+
+	/* An empty tag directory extent must not hide the tag directory */
+	if (img_blk(dir->bsXA[0].vdBlk, tags, 0) != 0)
+		return -1;
+	memcpy(good, rbmt, sizeof(good));
+	dir->bsXA[1].bfPage = 0;
+	if (damage_blk("fsck: empty tag directory extent",
+	    MSFS_RESERVED_BLKS, good, rbmt, 0) != 0)
+		return -1;
+	dir->bsXA[1].bfPage = rsvd_xtnt(good, 2)->bsXA[1].bfPage;
+
+	/* Bitmap repair must not write to the tag directory */
+	sbm->bsXA[0].vdBlk = dir->bsXA[0].vdBlk;
+	if (damage_blk("fsck: bitmap extent points to the tag directory",
+	    MSFS_RESERVED_BLKS, good, rbmt, 0) != 0 ||
+	    img_blk(dir->bsXA[0].vdBlk, bad, 0) != 0)
+		return -1;
+	if (memcmp(tags, bad, sizeof(tags)) != 0) {
+		fail("fsck repair", "bitmap written over the tag directory");
+		return -1;
+	}
+	return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
@@ -299,11 +459,12 @@ main(void)
 
 	fprintf(stdout, "Pipeline:\n");
 
-	if (step_mkfs()                != 0) goto done;
+	if (step_mkfs("64m")           != 0) goto done;
 	if (step_advfsdb_verify()      != 0) goto done;
 	if (step_replay_scan()         != 0) goto done;
 	if (step_fsck()                != 0) goto done;
 	if (step_advfsdb_verify_post_fsck() != 0) goto done;
+	if (step_fsck_repair()         != 0) goto done;
 
 done:
 	unlink(PIPELINE_IMG);

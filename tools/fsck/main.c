@@ -12,7 +12,7 @@
  * Four repair functions (--repair flag required):
  *   R1. Free list rebuild: scan all tagdir slots, relink free chain
  *   R2. SBM rebuild: ensure all provably-allocated blocks have SBM bits set
- *   R3. Orphaned mcells: zero BMT mcells with no valid tagdir entry
+ *   R3. Orphaned mcells: zero BMT mcells no file in the tagdir reaches
  *   R4. Stale IN_USE bits: clear tagdir IN_USE where mcell is zeroed/mismatch
  *
  * Each repair prints "[FIX]" lines, is idempotent (second run is a no-op),
@@ -76,6 +76,9 @@
 /* Maximum mcell chain depth before we declare a cycle */
 #define FSCK_MAX_CHAIN		64U
 
+/* Longest chain of extent mcells, ADVFS_MAX_CHAIN_DEPTH in the module */
+#define FSCK_MAX_XTNT_CHAIN	10000U
+
 /* Maximum tag directory pages we will walk in check_tagdir */
 #define FSCK_MAX_TDIR_PAGES	64U
 
@@ -98,7 +101,7 @@ typedef struct fsck_ctx {
 	bool		rbmt_ok;
 	/* derived from BSR_VD_ATTR, set by check_rbmt */
 	uint32_t	stgCluster;	/* 512-byte blocks per SBM bit */
-	uint32_t	vdBlkCnt;	/* total 512-byte blocks on volume */
+	uint32_t	vdBlkCnt;	/* volume size in 8K blocks, as mkfs has it */
 } fsck_ctx_t;
 
 /* ------------------------------------------------------------------ */
@@ -205,26 +208,73 @@ load_rbmt(fsck_ctx_t *ctx)
 
 /*
  * mc_rec_body -- scan mcell bsMR0 for the first record of type `want'.
- * Returns pointer to the record body (past the 4-byte header), or NULL.
+ * Returns pointer to the record body (past the 4-byte header), or NULL if
+ * there is none or its body is shorter than `min' bytes.
  */
 static const void *
-mc_rec_body(const advfs_mcell_t *mc, uint8_t want)
+mc_rec_body(const advfs_mcell_t *mc, uint8_t want, size_t min)
 {
 	const uint8_t    *p   = mc->bsMR0;
 	const uint8_t    *end = mc->bsMR0 + ADVFS_BSC_R_SZ;
 	advfs_mcell_rec_t hdr;
+	size_t            step;
 
-	while (p + sizeof(hdr) <= end) {
+	while ((size_t)(end - p) >= sizeof(hdr)) {
 		memcpy(&hdr, p, sizeof(hdr));
 		if (hdr.type == ADVFS_BSR_NIL)
 			break;
-		if (hdr.bCnt < (uint16_t)sizeof(hdr))
+		if (hdr.bCnt < sizeof(hdr) || hdr.bCnt > (size_t)(end - p))
 			break;
 		if (hdr.type == want)
-			return p + sizeof(hdr);
-		p += ((size_t)hdr.bCnt + 3U) & ~3U;
+			return hdr.bCnt - sizeof(hdr) >= min ?
+			    p + sizeof(hdr) : NULL;
+		step = ((size_t)hdr.bCnt + 3U) & ~(size_t)3U;
+		if (step > (size_t)(end - p))
+			break;
+		p += step;
 	}
 	return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Reserved bitfile extents                                           */
+/* ------------------------------------------------------------------ */
+
+/*
+ * rsvd_extent -- the run of blocks of reserved bitfile `cell'.
+ * The primary extent array has two entries, so there is one run and the
+ * entry that ends it. Returns 1 and the run, 0 if the bitfile has no
+ * storage, -1 if the map is damaged or leaves the volume.
+ */
+static int
+rsvd_extent(const fsck_ctx_t *ctx, uint32_t cell, uint32_t *blk, uint32_t *cnt)
+{
+	const advfs_extent_rec_t *xr;
+	const advfs_prim_xt_t    *xt;
+	uint64_t                  end;
+
+	xr = (const advfs_extent_rec_t *)mc_rec_body(&ctx->rbmt.bsMCA[cell],
+	    ADVFS_BSR_XTNTS, sizeof(*xr));
+	if (xr == NULL)
+		return mc_rec_body(&ctx->rbmt.bsMCA[cell], ADVFS_BSR_XTNTS,
+		    0) != NULL ? -1 : 0;
+	xt = &xr->firstXtnt;
+	if (xt->xCnt == 0 || xt->bsXA[0].vdBlk == ADVFS_XTNT_TERM)
+		return 0;
+	if (xt->xCnt != ADVFS_BMT_XTNTS || xt->bsXA[0].bfPage != 0 ||
+	    xt->bsXA[1].bfPage == 0 || xt->bsXA[1].vdBlk != ADVFS_XTNT_TERM)
+		return -1;
+	/* Only the MISC bitfile owns the reserved blocks at the start */
+	if (cell != FSCK_BFM_MISC && xt->bsXA[0].vdBlk < MSFS_FAKE_SB_BLK)
+		return -1;
+	end = (uint64_t)xt->bsXA[0].vdBlk + xt->bsXA[1].bfPage;
+	if (end > UINT32_MAX || (ctx->img_size > 0 &&
+	    end > (uint64_t)ctx->img_size / ADVFS_PGSZ) ||
+	    (ctx->vdBlkCnt > 0 && end > ctx->vdBlkCnt))
+		return -1;
+	*blk = xt->bsXA[0].vdBlk;
+	*cnt = xt->bsXA[1].bfPage;
+	return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -232,46 +282,58 @@ mc_rec_body(const advfs_mcell_t *mc, uint8_t want)
 /* ------------------------------------------------------------------ */
 
 /*
- * sbm_test_bit -- test whether AdvFS block `blk' is allocated in the SBM.
- * Returns true if the bit is set.
+ * sbm_test_bit -- test whether AdvFS block `blk' is allocated.
+ * One bit stands for one 8K page, the unit of every vdBlk, so the block
+ * number is the bit number. `sbm' caches the last page read, `sbm_pg' is
+ * its number.
+ * Returns 1 if the bit is set, 0 if it is clear, -1 if the block is past
+ * the end of the bitmap or the bitmap page cannot be read.
  */
-static bool
-sbm_test_bit(const uint8_t *sbm_page, uint32_t blk, uint32_t stgCluster)
+static int
+sbm_test_bit(fsck_ctx_t *ctx, uint32_t sbm_blk, uint32_t sbm_pgs,
+    uint32_t *sbm, uint32_t *sbm_pg, uint32_t blk)
 {
-	const uint32_t *mapInt;
-	uint32_t        bit_idx, word_idx;
+	uint32_t pg  = blk / FSCK_SBM_BITS_PG;
+	uint32_t bit = blk % FSCK_SBM_BITS_PG;
 
-	if (stgCluster == 0)
-		return false;
-
-	bit_idx = blk / stgCluster;
-
-	if (bit_idx >= FSCK_SBM_BITS_PG)
-		return false;
-
-	word_idx = bit_idx / 32U;
-
-	mapInt = (const uint32_t *)(const void *)(sbm_page +
-	    FSCK_SBM_HDR_WORDS * sizeof(uint32_t));
-
-	return (mapInt[word_idx] >> (bit_idx % 32U)) & 1U;
+	if (pg >= sbm_pgs)
+		return -1;
+	if (*sbm_pg != pg) {
+		*sbm_pg = UINT32_MAX;
+		if (read_blk(&ctx->io, sbm_blk + pg, sbm, ADVFS_PGSZ) != 0)
+			return -1;
+		*sbm_pg = pg;
+	}
+	return (int)((sbm[FSCK_SBM_HDR_WORDS + bit / 32U] >> (bit % 32U)) &
+	    1U);
 }
 
 /*
- * sbm_set_bit -- set the SBM bit for block `blk' in a writable SBM page.
+ * sbm_set_run -- set the bits of `cnt' blocks from `blk' on that lie in
+ * bitmap page `pg'.
  */
 static void
-sbm_set_bit(uint32_t *mapInt, uint32_t blk, uint32_t stgCluster)
+sbm_set_run(uint32_t *sbm, uint32_t pg, uint32_t blk, uint32_t cnt)
 {
-	uint32_t bit_idx, word_idx;
+	uint64_t first = (uint64_t)pg * FSCK_SBM_BITS_PG;
+	uint64_t b     = blk > first ? blk : first;
+	uint64_t end   = (uint64_t)blk + cnt;
 
-	if (stgCluster == 0)
-		return;
-	bit_idx = blk / stgCluster;
-	if (bit_idx >= FSCK_SBM_BITS_PG)
-		return;
-	word_idx = bit_idx / 32U;
-	mapInt[word_idx] |= 1U << (bit_idx % 32U);
+	if (end > first + FSCK_SBM_BITS_PG)
+		end = first + FSCK_SBM_BITS_PG;
+	for (; b < end; b++)
+		sbm[FSCK_SBM_HDR_WORDS + (b - first) / 32U] |=
+		    1U << ((b - first) % 32U);
+}
+
+static uint32_t
+sbm_xor(const uint32_t *sbm)
+{
+	uint32_t i, x = 0;
+
+	for (i = 0; i < FSCK_SBM_LONGS_PG; i++)
+		x ^= sbm[FSCK_SBM_HDR_WORDS + i];
+	return x;
 }
 
 /* ------------------------------------------------------------------ */
@@ -493,7 +555,7 @@ check_rbmt(fsck_ctx_t *ctx)
 	va = NULL;
 	for (cell = 0; cell <= FSCK_BFM_RSVD; cell++) {
 		const void *body = mc_rec_body(&ctx->rbmt.bsMCA[cell],
-		    ADVFS_BSR_VD_ATTR);
+		    ADVFS_BSR_VD_ATTR, sizeof(advfs_vol_attr_t));
 		if (body != NULL) {
 			va = (const advfs_vol_attr_t *)(const void *)body;
 			va_cell = cell;
@@ -529,108 +591,186 @@ check_rbmt(fsck_ctx_t *ctx)
 /* Check 3 — SBM consistency                                          */
 /* ------------------------------------------------------------------ */
 
+/* The fixed blocks: fake superblock and first RBMT page */
+static const uint32_t fsck_fixed_blk[] = {
+	MSFS_FAKE_SB_BLK, MSFS_RESERVED_BLKS
+};
+#define FSCK_FIXED_BLKS	(sizeof(fsck_fixed_blk) / sizeof(fsck_fixed_blk[0]))
+
+/*
+ * sbm_overlap -- whether the bitmap extent shares blocks with other
+ * metadata, so that at least one of the two maps is wrong.
+ */
+static bool
+sbm_overlap(const fsck_ctx_t *ctx, uint32_t sbm_blk, uint32_t sbm_pgs)
+{
+	uint32_t blk, cnt, cell;
+	size_t   i;
+
+	for (i = 0; i < FSCK_FIXED_BLKS; i++) {
+		if (fsck_fixed_blk[i] >= sbm_blk &&
+		    fsck_fixed_blk[i] - sbm_blk < sbm_pgs)
+			return true;
+	}
+	for (cell = 0; cell < FSCK_BFM_RSVD; cell++) {
+		if (cell != FSCK_BFM_SBM &&
+		    rsvd_extent(ctx, cell, &blk, &cnt) == 1 &&
+		    blk < sbm_blk + sbm_pgs && sbm_blk < blk + cnt)
+			return true;
+	}
+	return false;
+}
+
 static void
 check_sbm(fsck_ctx_t *ctx)
 {
-	const advfs_extent_rec_t *xr;
-	uint8_t                   sbm_page[ADVFS_PGSZ];
-	uint32_t                  sbm_blk;
-	uint32_t                  cell, xi, xcnt;
-	uint32_t                  stgCluster;
+	uint32_t sbm[ADVFS_PGSZ / sizeof(uint32_t)];
+	uint32_t sbm_pg = UINT32_MAX;
+	uint32_t sbm_blk, sbm_pgs, blk, cnt, cell, pg, b;
+	size_t   i;
 
 	if (load_rbmt(ctx) != 0)
 		return;
 
-	xr = (const advfs_extent_rec_t *)(const void *)
-	    mc_rec_body(&ctx->rbmt.bsMCA[FSCK_BFM_SBM], ADVFS_BSR_XTNTS);
-	if (xr == NULL) {
-		fsck_err(
-		    "SBM: no BSR_XTNTS in RBMT cell %u", FSCK_BFM_SBM);
-		return;
-	}
-	if (xr->firstXtnt.xCnt < 1U ||
-	    xr->firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM) {
-		fsck_err("SBM: BSR_XTNTS in RBMT cell %u has no extents",
+	if (rsvd_extent(ctx, FSCK_BFM_SBM, &sbm_blk, &sbm_pgs) != 1) {
+		fsck_err("SBM: no valid extent in RBMT cell %u",
 		    FSCK_BFM_SBM);
 		return;
 	}
-
-	sbm_blk = xr->firstXtnt.bsXA[0].vdBlk;
-	if (read_blk(&ctx->io, sbm_blk, sbm_page, sizeof(sbm_page)) != 0) {
-		fsck_err(
-		    "SBM: cannot read block %u (byte offset 0x%llX)",
-		    sbm_blk, (unsigned long long)BLK_OFF(sbm_blk));
-		return;
+	for (pg = 0; pg < sbm_pgs; pg++) {
+		if (read_blk(&ctx->io, sbm_blk + pg, sbm, sizeof(sbm)) != 0)
+			fsck_err(
+			    "SBM: cannot read block %u (byte offset 0x%llX)",
+			    sbm_blk + pg,
+			    (unsigned long long)BLK_OFF(sbm_blk + pg));
 	}
-	fsck_ok("SBM: page at block %u (byte offset 0x%llX)",
-	    sbm_blk, (unsigned long long)BLK_OFF(sbm_blk));
+	fsck_ok("SBM: %u page(s) at block %u (byte offset 0x%llX)",
+	    sbm_pgs, sbm_blk, (unsigned long long)BLK_OFF(sbm_blk));
 
-	stgCluster = (ctx->stgCluster > 0)
-	    ? ctx->stgCluster : ADVFS_PGSZ_IN_BLKS;
+	if (sbm_overlap(ctx, sbm_blk, sbm_pgs))
+		fsck_err("SBM: blocks %u-%u are also claimed by other"
+		    " metadata", sbm_blk, sbm_blk + sbm_pgs - 1U);
 
 	for (cell = 0; cell < FSCK_BFM_RSVD; cell++) {
-		xr = (const advfs_extent_rec_t *)(const void *)
-		    mc_rec_body(&ctx->rbmt.bsMCA[cell], ADVFS_BSR_XTNTS);
-		if (xr == NULL)
+		int rc = rsvd_extent(ctx, cell, &blk, &cnt);
+
+		if (rc < 0)
+			fsck_err("RBMT cell %u: damaged extent map", cell);
+		if (rc != 1)
 			continue;
-
-		xcnt = xr->firstXtnt.xCnt;
-		if (xcnt > ADVFS_BMT_XTNTS)
-			xcnt = ADVFS_BMT_XTNTS;
-
-		for (xi = 0; xi < xcnt; xi++) {
-			uint32_t vblk = xr->firstXtnt.bsXA[xi].vdBlk;
-			uint32_t fob  = xr->firstXtnt.bsXA[xi].bfPage;
-			uint32_t len;
-
-			if (vblk == ADVFS_XTNT_TERM)
+		for (b = 0; b < cnt; b++) {
+			rc = sbm_test_bit(ctx, sbm_blk, sbm_pgs, sbm, &sbm_pg,
+			    blk + b);
+			if (rc == 1)
+				continue;
+			fsck_err(
+			    "SBM: block %u (byte 0x%llX) claimed by"
+			    " RBMT cell %u %s",
+			    blk + b, (unsigned long long)BLK_OFF(blk + b),
+			    cell, rc == 0 ? "but NOT allocated in SBM" :
+			    "has no readable SBM bit");
+			/* One error is enough for blocks without a bit */
+			if (rc < 0)
 				break;
-
-			if (xi + 1U < xcnt &&
-			    xr->firstXtnt.bsXA[xi + 1U].vdBlk !=
-			    ADVFS_XTNT_TERM) {
-				len = xr->firstXtnt.bsXA[xi + 1U].bfPage - fob;
-			} else {
-				len = 1U;
-			}
-			if (len == 0)
-				len = 1U;
-
-			{
-				uint32_t b;
-				for (b = 0; b < len; b++) {
-					uint32_t blk = vblk + b;
-					if (!sbm_test_bit(sbm_page, blk,
-					    stgCluster)) {
-						fsck_err(
-						    "SBM: block %u (byte"
-						    " 0x%llX) claimed by"
-						    " RBMT cell %u extent[%u]"
-						    " but NOT allocated in SBM",
-						    blk,
-						    (unsigned long long)
-						    BLK_OFF(blk),
-						    cell, xi);
-					}
-				}
-			}
 		}
 	}
 
-	if (!sbm_test_bit(sbm_page, MSFS_FAKE_SB_BLK, stgCluster)) {
-		fsck_err(
-		    "SBM: fake_sb block %u (byte 0x%llX) not allocated",
-		    MSFS_FAKE_SB_BLK,
-		    (unsigned long long)BLK_OFF(MSFS_FAKE_SB_BLK));
-	}
-	if (!sbm_test_bit(sbm_page, MSFS_RESERVED_BLKS, stgCluster)) {
-		fsck_err(
-		    "SBM: RBMT block %u (byte 0x%llX) not allocated",
-		    MSFS_RESERVED_BLKS,
-		    (unsigned long long)BLK_OFF(MSFS_RESERVED_BLKS));
+	for (i = 0; i < FSCK_FIXED_BLKS; i++) {
+		blk = fsck_fixed_blk[i];
+		if (sbm_test_bit(ctx, sbm_blk, sbm_pgs, sbm, &sbm_pg,
+		    blk) != 1)
+			fsck_err(
+			    "SBM: reserved block %u (byte 0x%llX) not"
+			    " allocated", blk,
+			    (unsigned long long)BLK_OFF(blk));
 	}
 
 	fsck_ok("SBM: consistency check complete");
+}
+
+/*
+ * get_tagdir -- first block and number of pages of the tag directory.
+ * The blocks behind them belong to somebody else.
+ */
+static bool
+get_tagdir(fsck_ctx_t *ctx, uint32_t *blk, uint32_t *pgs)
+{
+	if (load_rbmt(ctx) != 0 ||
+	    rsvd_extent(ctx, FSCK_BFM_BFSDIR, blk, pgs) != 1)
+		return false;
+	if (*pgs > FSCK_MAX_TDIR_PAGES)
+		*pgs = FSCK_MAX_TDIR_PAGES;
+	return true;
+}
+
+static bool
+get_bmt(fsck_ctx_t *ctx, uint32_t *blk, uint32_t *pgs)
+{
+	return load_rbmt(ctx) == 0 &&
+	    rsvd_extent(ctx, FSCK_BFM_BMT, blk, pgs) == 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Mcells of one file                                                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * walk_mcells -- visit the primary mcell `mcid' of tag `tag_num' and every
+ * mcell with more of its extents: the first is named by chainMCId in the
+ * BSR_XTNTS record, the others by nextMCId.
+ * Marks them in `live', FSCK_MAX_BMT_PAGES * ADVFS_BSPG_CELLS entries, if
+ * it is not NULL.
+ * Returns NULL, or what is wrong and in `mcid' the mcell where it is.
+ */
+static const char *
+walk_mcells(fsck_ctx_t *ctx, uint32_t bmt_blk, uint32_t bmt_pgs,
+    uint32_t tag_num, advfs_mcell_id_t *mcid, uint8_t *live)
+{
+	const advfs_extent_rec_t *xr;
+	const advfs_mcell_t      *mc;
+	advfs_bmt_page_t          pg;
+	advfs_mcell_id_t          next;
+	uint32_t                  cur_pg = UINT32_MAX;
+	uint32_t                  depth, next_vd;
+
+	/* The primary mcell and up to FSCK_MAX_XTNT_CHAIN more */
+	for (depth = 0; depth <= FSCK_MAX_XTNT_CHAIN; depth++) {
+		if (mcid->cell >= ADVFS_BSPG_CELLS || mcid->page >= bmt_pgs)
+			return "is not in the BMT";
+		if (mcid->page != cur_pg) {
+			if (read_blk(&ctx->io, bmt_blk + mcid->page, &pg,
+			    sizeof(pg)) != 0)
+				return "cannot be read";
+			if (advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
+				return "is on an invalid BMT page";
+			cur_pg = mcid->page;
+		}
+		mc = &pg.bsMCA[mcid->cell];
+		if (mc->tag.num != tag_num)
+			return "belongs to another tag";
+		if (live != NULL && mcid->page < FSCK_MAX_BMT_PAGES)
+			live[mcid->page * ADVFS_BSPG_CELLS + mcid->cell] = 1;
+
+		if (depth == 0) {
+			if (mc_rec_body(mc, ADVFS_BSR_XTNTS, 0) == NULL)
+				return NULL;
+			xr = (const advfs_extent_rec_t *)mc_rec_body(mc,
+			    ADVFS_BSR_XTNTS, sizeof(*xr));
+			if (xr == NULL)
+				return "has a short extent record";
+			next    = xr->chainMCId;
+			next_vd = xr->chainVdIndex;
+		} else {
+			next    = mc->nextMCId;
+			next_vd = mc->nextVdIndex;
+		}
+		if (next.page == 0 && next.cell == 0)
+			return NULL;
+		if (next_vd > 1U)
+			return "continues on another volume";
+		*mcid = next;
+	}
+	return "is in a chain without an end";
 }
 
 /* ------------------------------------------------------------------ */
@@ -640,37 +780,30 @@ check_sbm(fsck_ctx_t *ctx)
 static void
 check_tagdir(fsck_ctx_t *ctx)
 {
-	const advfs_extent_rec_t *xr;
-	advfs_tdir_pg_t           tdir;
-	uint32_t                  tagdir_blk, pg, slot;
-	uint32_t                  in_use_count, free_count;
-	int                       rc;
+	advfs_tdir_pg_t tdir;
+	uint32_t        tagdir_blk, tagdir_pgs, pg, slot;
+	uint32_t        in_use_count, dead_count, free_count, dead_listed;
+	int             rc;
 
 	if (load_rbmt(ctx) != 0)
 		return;
 
-	xr = (const advfs_extent_rec_t *)(const void *)
-	    mc_rec_body(&ctx->rbmt.bsMCA[FSCK_BFM_BFSDIR], ADVFS_BSR_XTNTS);
-	if (xr == NULL || xr->firstXtnt.xCnt < 1U ||
-	    xr->firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM) {
+	if (!get_tagdir(ctx, &tagdir_blk, &tagdir_pgs)) {
 		fsck_err(
-		    "tagdir: no extents in RBMT cell %u (BFM_BFSDIR)",
+		    "tagdir: no valid extent in RBMT cell %u (BFM_BFSDIR)",
 		    FSCK_BFM_BFSDIR);
 		return;
 	}
 
-	tagdir_blk = xr->firstXtnt.bsXA[0].vdBlk;
-
-	for (pg = 0; pg < FSCK_MAX_TDIR_PAGES; pg++) {
+	for (pg = 0; pg < tagdir_pgs; pg++) {
 		uint32_t page_blk = tagdir_blk + pg;
 
 		if (read_blk(&ctx->io, page_blk, &tdir, sizeof(tdir)) != 0) {
-			if (pg == 0)
-				fsck_err(
-				    "tagdir: cannot read page 0 block %u"
-				    " (byte 0x%llX)",
-				    page_blk,
-				    (unsigned long long)BLK_OFF(page_blk));
+			fsck_err(
+			    "tagdir: cannot read page %u block %u"
+			    " (byte 0x%llX)",
+			    pg, page_blk,
+			    (unsigned long long)BLK_OFF(page_blk));
 			break;
 		}
 
@@ -687,11 +820,16 @@ check_tagdir(fsck_ctx_t *ctx)
 		}
 
 		in_use_count = 0;
+		dead_count = 0;
 		for (slot = 1; slot < ADVFS_TD_TAGS_PG; slot++) {
 			const advfs_tag_record_t *tr = &tdir.tMapA[slot];
 
-			if ((tr->u.inuse.seqNo & ADVFS_TD_IN_USE) == 0)
+			if ((tr->u.inuse.seqNo & ADVFS_TD_IN_USE) == 0) {
+				if (tr->u.free_slot.seqNo ==
+				    ADVFS_TD_DEAD_SLOT)
+					dead_count++;
 				continue;
+			}
 
 			in_use_count++;
 			rc = advfs_tag_record_validate(tr);
@@ -710,8 +848,17 @@ check_tagdir(fsck_ctx_t *ctx)
 		}
 
 		free_count = 0;
+		dead_listed = 0;
 		{
-			uint32_t next = (uint32_t)tdir.tpPgHdr.nextFreeMap;
+			/*
+			 * The anchor in slot 0 is what allocation follows.
+			 * The copy in the header of page 0 is stale on volumes
+			 * written by older modules, which is harmless.
+			 */
+			uint32_t next = pg == 0 ?
+			    tdir.tMapA[0].u.anchor.freeListHead :
+			    (uint32_t)tdir.tpPgHdr.nextFreeMap;
+			bool     bad = false;
 
 			while (next != 0 && next < ADVFS_TD_TAGS_PG &&
 			    free_count <= ADVFS_TD_TAGS_PG) {
@@ -725,8 +872,13 @@ check_tagdir(fsck_ctx_t *ctx)
 					    " at slot %u: slot has IN_USE"
 					    " bit set (free list corrupt)",
 					    pg, next);
+					bad = true;
 					break;
 				}
+				/* The module does not take these off the list */
+				if (tr->u.free_slot.seqNo ==
+				    ADVFS_TD_DEAD_SLOT)
+					dead_listed++;
 				next = tr->u.free_slot.nextFreeMap;
 				free_count++;
 			}
@@ -736,14 +888,32 @@ check_tagdir(fsck_ctx_t *ctx)
 				    "tagdir: page %u free list has more"
 				    " than %u entries (possible cycle)",
 				    pg, ADVFS_TD_TAGS_PG);
+			} else if (!bad && next != 0) {
+				fsck_err(
+				    "tagdir: page %u free list leads to"
+				    " slot %u, past the end of the page",
+				    pg, next);
+			} else if (!bad && in_use_count + dead_count +
+			    free_count - dead_listed !=
+			    ADVFS_TD_TAGS_PG - 1U) {
+				fsck_err(
+				    "tagdir: page %u has %u free slots but"
+				    " %u on the free list",
+				    pg, ADVFS_TD_TAGS_PG - 1U -
+				    in_use_count - dead_count,
+				    free_count - dead_listed);
 			}
 		}
 
-		if (tdir.tpPgHdr.numAllocTMaps != in_use_count) {
+		/* Dead slots count as allocated; the module only counts them
+		 * when it rebuilds the page after a crash */
+		if (tdir.tpPgHdr.numAllocTMaps != in_use_count &&
+		    tdir.tpPgHdr.numAllocTMaps != in_use_count + dead_count) {
 			fsck_err(
 			    "tagdir: page %u numAllocTMaps=%u but"
-			    " counted %u in-use slots",
-			    pg, tdir.tpPgHdr.numAllocTMaps, in_use_count);
+			    " counted %u in-use and %u dead slots",
+			    pg, tdir.tpPgHdr.numAllocTMaps, in_use_count,
+			    dead_count);
 		} else if (pg == 0) {
 			fsck_ok("tagdir: page 0 block %u nextFreeMap=%u"
 			    " numAllocTMaps=%u",
@@ -766,35 +936,22 @@ check_tagdir(fsck_ctx_t *ctx)
 static void
 check_tags(fsck_ctx_t *ctx)
 {
-	const advfs_extent_rec_t *xr;
-	advfs_tdir_pg_t           tdir;
-	advfs_bmt_page_t          bmt_pg;
-	uint32_t                  tagdir_blk, bmt_blk;
-	uint32_t                  pg, slot;
-	uint32_t                  tags_checked = 0, errors_found = 0;
-	int                       rc;
+	advfs_tdir_pg_t tdir;
+	uint32_t        tagdir_blk, tagdir_pgs, bmt_blk, bmt_pgs;
+	uint32_t        pg, slot;
+	uint32_t        tags_checked = 0, errors_found = 0;
+	int             rc;
 
-	if (load_rbmt(ctx) != 0)
+	/* check_tagdir() has reported a bad tag directory extent */
+	if (!get_tagdir(ctx, &tagdir_blk, &tagdir_pgs))
 		return;
-
-	xr = (const advfs_extent_rec_t *)(const void *)
-	    mc_rec_body(&ctx->rbmt.bsMCA[FSCK_BFM_BFSDIR], ADVFS_BSR_XTNTS);
-	if (xr == NULL || xr->firstXtnt.xCnt < 1U ||
-	    xr->firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM)
-		return;
-	tagdir_blk = xr->firstXtnt.bsXA[0].vdBlk;
-
-	xr = (const advfs_extent_rec_t *)(const void *)
-	    mc_rec_body(&ctx->rbmt.bsMCA[FSCK_BFM_BMT], ADVFS_BSR_XTNTS);
-	if (xr == NULL || xr->firstXtnt.xCnt < 1U ||
-	    xr->firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM) {
-		fsck_err("tags: no BMT extents in RBMT cell %u (BFM_BMT)",
+	if (!get_bmt(ctx, &bmt_blk, &bmt_pgs)) {
+		fsck_err("tags: no valid extent in RBMT cell %u (BFM_BMT)",
 		    FSCK_BFM_BMT);
 		return;
 	}
-	bmt_blk = xr->firstXtnt.bsXA[0].vdBlk;
 
-	for (pg = 0; pg < FSCK_MAX_TDIR_PAGES; pg++) {
+	for (pg = 0; pg < tagdir_pgs; pg++) {
 		if (read_blk(&ctx->io, tagdir_blk + pg, &tdir,
 		    sizeof(tdir)) != 0)
 			break;
@@ -806,20 +963,16 @@ check_tags(fsck_ctx_t *ctx)
 		for (slot = 1; slot < ADVFS_TD_TAGS_PG; slot++) {
 			const advfs_tag_record_t *tr = &tdir.tMapA[slot];
 			uint32_t tag_num;
-			uint16_t seqNo;
 			uint16_t vdIndex;
 			advfs_mcell_id_t mcid;
-			const advfs_mcell_t *mc;
+			const char *why;
 
 			if ((tr->u.inuse.seqNo & ADVFS_TD_IN_USE) == 0)
 				continue;
 
 			tag_num  = pg * ADVFS_TD_TAGS_PG + slot;
-			seqNo    = tr->u.inuse.seqNo;
 			vdIndex  = tr->u.inuse.vdIndex;
 			mcid     = tr->u.inuse.bfMCId;
-
-			(void)seqNo;
 
 			if (vdIndex == 0 || vdIndex > ADVFS_MAX_VDI) {
 				fsck_err(
@@ -829,53 +982,11 @@ check_tags(fsck_ctx_t *ctx)
 				continue;
 			}
 
-			if (mcid.cell >= ADVFS_BSPG_CELLS) {
-				fsck_err(
-				    "tag %u: mcid.cell=%u >= BSPG_CELLS=%u",
-				    tag_num, mcid.cell, ADVFS_BSPG_CELLS);
-				errors_found++;
-				continue;
-			}
-
-			if (read_blk(&ctx->io, bmt_blk + mcid.page, &bmt_pg,
-			    sizeof(bmt_pg)) != 0) {
-				fsck_err(
-				    "tag %u: cannot read BMT page %u"
-				    " (block %u, byte 0x%llX)",
-				    tag_num, mcid.page,
-				    bmt_blk + mcid.page,
-				    (unsigned long long)BLK_OFF(
-				    bmt_blk + mcid.page));
-				errors_found++;
-				continue;
-			}
-
-			rc = advfs_bmt_page_validate(&bmt_pg);
-			if (rc != ADVFS_E_OK) {
-				fsck_err(
-				    "tag %u: BMT page %u (block %u,"
-				    " byte 0x%llX) invalid (code %d)",
-				    tag_num, mcid.page,
-				    bmt_blk + mcid.page,
-				    (unsigned long long)BLK_OFF(
-				    bmt_blk + mcid.page), rc);
-				errors_found++;
-				continue;
-			}
-
-			mc = &bmt_pg.bsMCA[mcid.cell];
-
-			if (mc->tag.num != tag_num) {
-				fsck_err(
-				    "tag %u: primary mcell {pg=%u cell=%u}"
-				    " (byte 0x%llX) has tag.num=%u"
-				    " (mismatch)",
-				    tag_num, mcid.page, mcid.cell,
-				    (unsigned long long)(BLK_OFF(
-				    bmt_blk + mcid.page) +
-				    offsetof(advfs_bmt_page_t, bsMCA) +
-				    mcid.cell * sizeof(advfs_mcell_t)),
-				    mc->tag.num);
+			why = walk_mcells(ctx, bmt_blk, bmt_pgs, tag_num,
+			    &mcid, NULL);
+			if (why != NULL) {
+				fsck_err("tag %u: mcell {pg=%u cell=%u} %s",
+				    tag_num, mcid.page, mcid.cell, why);
 				errors_found++;
 				continue;
 			}
@@ -900,44 +1011,6 @@ check_tags(fsck_ctx_t *ctx)
 /* REPAIR FUNCTIONS                                                    */
 /* ================================================================== */
 
-/*
- * repair_get_tagdir_blk -- read tagdir first block from RBMT cell 2.
- * Returns 0 on failure (block 0 is never a valid tagdir block).
- */
-static uint32_t
-repair_get_tagdir_blk(fsck_ctx_t *ctx)
-{
-	const advfs_extent_rec_t *xr;
-
-	if (load_rbmt(ctx) != 0)
-		return 0;
-	xr = (const advfs_extent_rec_t *)(const void *)
-	    mc_rec_body(&ctx->rbmt.bsMCA[FSCK_BFM_BFSDIR], ADVFS_BSR_XTNTS);
-	if (xr == NULL || xr->firstXtnt.xCnt < 1U ||
-	    xr->firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM)
-		return 0;
-	return xr->firstXtnt.bsXA[0].vdBlk;
-}
-
-/*
- * repair_get_bmt_blk -- read BMT first block from RBMT cell 4.
- * Returns 0 on failure.
- */
-static uint32_t
-repair_get_bmt_blk(fsck_ctx_t *ctx)
-{
-	const advfs_extent_rec_t *xr;
-
-	if (load_rbmt(ctx) != 0)
-		return 0;
-	xr = (const advfs_extent_rec_t *)(const void *)
-	    mc_rec_body(&ctx->rbmt.bsMCA[FSCK_BFM_BMT], ADVFS_BSR_XTNTS);
-	if (xr == NULL || xr->firstXtnt.xCnt < 1U ||
-	    xr->firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM)
-		return 0;
-	return xr->firstXtnt.bsXA[0].vdBlk;
-}
-
 /* ------------------------------------------------------------------ */
 /* Repair R4 — Stale IN_USE bits                                      */
 /* ------------------------------------------------------------------ */
@@ -959,15 +1032,14 @@ repair_stale_inuse(fsck_ctx_t *ctx)
 {
 	advfs_tdir_pg_t  tdir;
 	advfs_bmt_page_t bmt_pg;
-	uint32_t         tagdir_blk, bmt_blk;
+	uint32_t         tagdir_blk, tagdir_pgs, bmt_blk, bmt_pgs;
 	uint32_t         pg, slot;
 
-	tagdir_blk = repair_get_tagdir_blk(ctx);
-	bmt_blk    = repair_get_bmt_blk(ctx);
-	if (tagdir_blk == 0 || bmt_blk == 0)
+	if (!get_tagdir(ctx, &tagdir_blk, &tagdir_pgs) ||
+	    !get_bmt(ctx, &bmt_blk, &bmt_pgs))
 		return;
 
-	for (pg = 0; pg < FSCK_MAX_TDIR_PAGES; pg++) {
+	for (pg = 0; pg < tagdir_pgs; pg++) {
 		bool page_dirty = false;
 		uint32_t page_blk = tagdir_blk + pg;
 
@@ -994,6 +1066,8 @@ repair_stale_inuse(fsck_ctx_t *ctx)
 
 			tag_num = pg * ADVFS_TD_TAGS_PG + slot;
 			mcid    = tr->u.inuse.bfMCId;
+			if (mcid.page >= bmt_pgs)
+				continue;
 
 			if (read_blk(&ctx->io, bmt_blk + mcid.page,
 			    &bmt_pg, sizeof(bmt_pg)) != 0)
@@ -1038,11 +1112,45 @@ repair_stale_inuse(fsck_ctx_t *ctx)
 /* ------------------------------------------------------------------ */
 
 /*
- * repair_orphan_mcells -- zero BMT mcells with no valid tagdir entry.
+ * mark_live_mcells -- mark every mcell that belongs to a file in the tag
+ * directory.  Returns false if damage hides some of them.
+ */
+static bool
+mark_live_mcells(fsck_ctx_t *ctx, uint32_t tagdir_blk, uint32_t tagdir_pgs,
+    uint32_t bmt_blk, uint32_t bmt_pgs, uint8_t *live)
+{
+	advfs_tdir_pg_t tdir;
+	uint32_t        pg, slot;
+
+	for (pg = 0; pg < tagdir_pgs; pg++) {
+		if (read_blk(&ctx->io, tagdir_blk + pg, &tdir,
+		    sizeof(tdir)) != 0 ||
+		    advfs_tdir_pg_hdr_validate(&tdir.tpPgHdr) != ADVFS_E_OK)
+			return false;
+
+		for (slot = 1; slot < ADVFS_TD_TAGS_PG; slot++) {
+			const advfs_tag_record_t *tr = &tdir.tMapA[slot];
+			advfs_mcell_id_t          mcid;
+
+			if ((tr->u.inuse.seqNo & ADVFS_TD_IN_USE) == 0)
+				continue;
+			mcid = tr->u.inuse.bfMCId;
+			if (tr->u.inuse.vdIndex != 1 ||
+			    walk_mcells(ctx, bmt_blk, bmt_pgs,
+			    pg * ADVFS_TD_TAGS_PG + slot, &mcid, live) != NULL)
+				return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * repair_orphan_mcells -- zero BMT mcells that no file reaches.
  *
- * An orphan is a mcell where mc->tag.num != 0 but the tagdir slot for
- * that tag number is either (a) not in-use, or (b) in-use but points
- * to a different page/cell.
+ * An orphan has a tag number but is neither the primary mcell of an
+ * in-use tag nor on the extent chain of one.  If any file cannot be
+ * followed to its end, nothing is zeroed: the mcells that look lost may
+ * be the rest of that file.
  *
  * Repair: memset the mcell to zero.  The BMT free-list header is not
  * updated here (fsck does not validate it); a future pass may rebuild
@@ -1053,17 +1161,25 @@ repair_stale_inuse(fsck_ctx_t *ctx)
 static void
 repair_orphan_mcells(fsck_ctx_t *ctx)
 {
-	advfs_tdir_pg_t  tdir;
+	static uint8_t   live[FSCK_MAX_BMT_PAGES * ADVFS_BSPG_CELLS];
 	advfs_bmt_page_t bmt_pg;
-	uint32_t         tagdir_blk, bmt_blk;
+	uint32_t         tagdir_blk, tagdir_pgs, bmt_blk, bmt_pgs;
 	uint32_t         bmt_pg_num, cell;
 
-	tagdir_blk = repair_get_tagdir_blk(ctx);
-	bmt_blk    = repair_get_bmt_blk(ctx);
-	if (tagdir_blk == 0 || bmt_blk == 0)
+	if (!get_tagdir(ctx, &tagdir_blk, &tagdir_pgs) ||
+	    !get_bmt(ctx, &bmt_blk, &bmt_pgs))
 		return;
 
-	for (bmt_pg_num = 0; bmt_pg_num < FSCK_MAX_BMT_PAGES; bmt_pg_num++) {
+	memset(live, 0, sizeof(live));
+	if (!mark_live_mcells(ctx, tagdir_blk, tagdir_pgs, bmt_blk, bmt_pgs,
+	    live)) {
+		fsck_err("repair: some files cannot be followed to their last"
+		    " mcell, orphan mcells are left alone");
+		return;
+	}
+
+	for (bmt_pg_num = 0; bmt_pg_num < bmt_pgs &&
+	    bmt_pg_num < FSCK_MAX_BMT_PAGES; bmt_pg_num++) {
 		bool page_dirty = false;
 
 		if (read_blk(&ctx->io, bmt_blk + bmt_pg_num,
@@ -1073,46 +1189,20 @@ repair_orphan_mcells(fsck_ctx_t *ctx)
 			break;
 
 		for (cell = 0; cell < ADVFS_BSPG_CELLS; cell++) {
-			advfs_mcell_t            *mc = &bmt_pg.bsMCA[cell];
-			const advfs_tag_record_t *tr;
-			uint32_t                  tag_num;
-			uint32_t                  tdir_pg, tdir_slot;
+			advfs_mcell_t *mc = &bmt_pg.bsMCA[cell];
 
-			if (mc->tag.num == 0)
+			if (mc->tag.num == 0 ||
+			    live[bmt_pg_num * ADVFS_BSPG_CELLS + cell])
 				continue;
-
-			tag_num   = mc->tag.num;
-			tdir_pg   = tag_num / ADVFS_TD_TAGS_PG;
-			tdir_slot = tag_num % ADVFS_TD_TAGS_PG;
-
-			if (tdir_slot == 0)
-				continue;  /* slot 0 is anchor, skip */
-
-			/* Read the tagdir page for this tag */
-			if (read_blk(&ctx->io, tagdir_blk + tdir_pg,
-			    &tdir, sizeof(tdir)) != 0)
-				continue;
-			if (advfs_tdir_pg_hdr_validate(&tdir.tpPgHdr) !=
-			    ADVFS_E_OK)
-				continue;
-
-			tr = &tdir.tMapA[tdir_slot];
-
-			/*
-			 * Valid if: tagdir slot is IN_USE and points exactly
-			 * to this page/cell.  Anything else is an orphan.
-			 */
-			if ((tr->u.inuse.seqNo & ADVFS_TD_IN_USE) &&
-			    tr->u.inuse.vdIndex >= 1 &&
-			    tr->u.inuse.bfMCId.page == bmt_pg_num &&
-			    tr->u.inuse.bfMCId.cell == cell)
+			/* Not a tag of this directory, or its anchor */
+			if (mc->tag.num / ADVFS_TD_TAGS_PG >= tagdir_pgs ||
+			    mc->tag.num % ADVFS_TD_TAGS_PG == 0)
 				continue;
 
 			fsck_fixed(
-			    "BMT pg %u cell %u tag %u: orphan"
-			    " (tagdir pg %u slot %u not in-use"
-			    " or points elsewhere) — zeroing mcell",
-			    bmt_pg_num, cell, tag_num, tdir_pg, tdir_slot);
+			    "BMT pg %u cell %u tag %u: orphan (no file"
+			    " reaches it) — zeroing mcell",
+			    bmt_pg_num, cell, mc->tag.num);
 
 			memset(mc, 0, sizeof(*mc));
 			page_dirty = true;
@@ -1124,10 +1214,6 @@ repair_orphan_mcells(fsck_ctx_t *ctx)
 			fsck_err(
 			    "repair_orphan_mcells: write BMT pg %u failed",
 			    bmt_pg_num);
-
-		/* Stop when the page is entirely free */
-		if (bmt_pg.freeMcellCnt == ADVFS_BSPG_CELLS)
-			break;
 	}
 }
 
@@ -1139,9 +1225,10 @@ repair_orphan_mcells(fsck_ctx_t *ctx)
  * repair_freelist -- rebuild tag directory free list from scratch.
  *
  * For each page:
- *   1. Count in-use slots → set numAllocTMaps.
+ *   1. Count in-use and dead slots → set numAllocTMaps, numDeadTMaps.
  *   2. Enumerate non-in-use, non-dead slots; link them as a chain.
- *   3. Set nextFreeMap in the page header to the first free slot.
+ *   3. Set nextFreeMap in the page header and, on page 0, the anchor in
+ *      slot 0 to the first free slot.
  *
  * Writes page back only if anything changed.
  * Idempotent: re-running on an already-correct image produces 0 writes.
@@ -1150,16 +1237,16 @@ static void
 repair_freelist(fsck_ctx_t *ctx)
 {
 	advfs_tdir_pg_t tdir;
-	uint32_t        tagdir_blk, pg;
+	uint32_t        tagdir_blk, tagdir_pgs, pg;
 
-	tagdir_blk = repair_get_tagdir_blk(ctx);
-	if (tagdir_blk == 0)
+	if (!get_tagdir(ctx, &tagdir_blk, &tagdir_pgs))
 		return;
 
-	for (pg = 0; pg < FSCK_MAX_TDIR_PAGES; pg++) {
+	for (pg = 0; pg < tagdir_pgs; pg++) {
 		bool     page_dirty  = false;
 		uint32_t page_blk    = tagdir_blk + pg;
 		uint16_t in_use_cnt  = 0;
+		uint16_t dead_cnt    = 0;
 		uint32_t first_free  = 0;	/* first free slot in scan */
 		uint32_t last_free   = 0;	/* previous free slot */
 		uint32_t slot;
@@ -1178,9 +1265,10 @@ repair_freelist(fsck_ctx_t *ctx)
 			}
 
 			/* Dead slot: not in-use, permanently dead */
-			if ((tr->u.free_slot.seqNo & ~ADVFS_TD_IN_USE) ==
-			    ADVFS_TD_DEAD_SLOT)
+			if (tr->u.free_slot.seqNo == ADVFS_TD_DEAD_SLOT) {
+				dead_cnt++;
 				continue;
+			}
 
 			/* Free slot: wire into the chain */
 			if (first_free == 0)
@@ -1212,16 +1300,23 @@ repair_freelist(fsck_ctx_t *ctx)
 			tdir.tpPgHdr.nextFreeMap = (uint16_t)first_free;
 			page_dirty = true;
 		}
-		if (tdir.tpPgHdr.numAllocTMaps != in_use_cnt) {
-			fsck_fixed(
-			    "tagdir pg %u: numAllocTMaps %u → %u"
-			    " (free list rebuilt, %u in-use slots)",
-			    pg, tdir.tpPgHdr.numAllocTMaps,
-			    in_use_cnt, in_use_cnt);
-			tdir.tpPgHdr.numAllocTMaps = in_use_cnt;
+		if (pg == 0 &&
+		    tdir.tMapA[0].u.anchor.freeListHead != first_free) {
+			tdir.tMapA[0].u.anchor.freeListHead = first_free;
+			page_dirty = true;
+		}
+		if (tdir.tpPgHdr.numAllocTMaps != in_use_cnt + dead_cnt ||
+		    tdir.tpPgHdr.numDeadTMaps != dead_cnt) {
+			tdir.tpPgHdr.numAllocTMaps =
+			    (uint16_t)(in_use_cnt + dead_cnt);
+			tdir.tpPgHdr.numDeadTMaps = dead_cnt;
 			page_dirty = true;
 		}
 
+		if (page_dirty)
+			fsck_fixed(
+			    "tagdir pg %u: free list rebuilt, %u in-use slots",
+			    pg, in_use_cnt);
 		if (page_dirty &&
 		    write_blk(ctx->fd, page_blk, &tdir, sizeof(tdir)) != 0)
 			fsck_err(
@@ -1238,128 +1333,55 @@ repair_freelist(fsck_ctx_t *ctx)
 /* ------------------------------------------------------------------ */
 
 /*
- * repair_sbm -- ensure SBM has all provably-allocated bits set.
+ * repair_sbm -- ensure the SBM has all provably-allocated bits set.
  *
- * Builds a shadow SBM starting from the on-disk copy, then ORs in bits
- * for every block provably allocated by RBMT extents plus the fixed
- * fake-sb and RBMT blocks.  Because we start from on-disk and only add
- * bits (never clear), user-file allocations not visible from RBMT are
- * preserved.
+ * Adds the bits of the reserved bitfiles and the fixed blocks to every
+ * bitmap page and never clears one: allocations of user files are not
+ * looked at here.
  *
- * If shadow differs from on-disk, rewrites the SBM page (preserving
- * lgSqNm, recomputing XOR).
- * Idempotent: re-running on a correct SBM finds no differences and
- * writes nothing.
+ * Nothing is written if the SBM extent runs into other metadata. The page
+ * checksum cannot tell whether a page is a bitmap page: the kernel module
+ * does not update it when it allocates.
+ * Idempotent: a correct SBM is not written.
  */
 static void
 repair_sbm(fsck_ctx_t *ctx)
 {
-	const advfs_extent_rec_t *xr;
-	uint8_t                   sbm_on_disk[ADVFS_PGSZ];
-	uint8_t                   sbm_shadow[ADVFS_PGSZ];
-	uint32_t                 *map_on_disk;
-	uint32_t                 *map_shadow;
-	uint32_t                  sbm_blk;
-	uint32_t                  stgCluster;
-	uint32_t                  cell, xi, xcnt;
-	uint32_t                  xor_val, i;
-	bool                      needs_write;
+	uint32_t old[ADVFS_PGSZ / sizeof(uint32_t)];
+	uint32_t sbm[ADVFS_PGSZ / sizeof(uint32_t)];
+	uint32_t sbm_blk, sbm_pgs, blk, cnt, cell, pg;
+	size_t   i;
 
-	if (load_rbmt(ctx) != 0)
+	if (load_rbmt(ctx) != 0 ||
+	    rsvd_extent(ctx, FSCK_BFM_SBM, &sbm_blk, &sbm_pgs) != 1)
 		return;
-
-	xr = (const advfs_extent_rec_t *)(const void *)
-	    mc_rec_body(&ctx->rbmt.bsMCA[FSCK_BFM_SBM], ADVFS_BSR_XTNTS);
-	if (xr == NULL || xr->firstXtnt.xCnt < 1U ||
-	    xr->firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM)
+	if (sbm_overlap(ctx, sbm_blk, sbm_pgs)) {
+		fsck_err("repair: SBM extent is damaged, not writing to it");
 		return;
-	sbm_blk = xr->firstXtnt.bsXA[0].vdBlk;
+	}
 
-	if (read_blk(&ctx->io, sbm_blk, sbm_on_disk,
-	    sizeof(sbm_on_disk)) != 0)
-		return;
+	for (pg = 0; pg < sbm_pgs; pg++) {
+		if (read_blk(&ctx->io, sbm_blk + pg, old, sizeof(old)) != 0)
+			continue;
+		memcpy(sbm, old, sizeof(sbm));
 
-	stgCluster = (ctx->stgCluster > 0)
-	    ? ctx->stgCluster : ADVFS_PGSZ_IN_BLKS;
-
-	/*
-	 * Start shadow as a copy of on-disk, then OR in provably-allocated
-	 * bits.  This ensures we never accidentally clear live allocations.
-	 */
-	memcpy(sbm_shadow, sbm_on_disk, sizeof(sbm_shadow));
-	map_shadow = (uint32_t *)(void *)
-	    (sbm_shadow + FSCK_SBM_HDR_WORDS * sizeof(uint32_t));
-
-	/* Fixed allocations: fake_sb block and RBMT block */
-	sbm_set_bit(map_shadow, MSFS_FAKE_SB_BLK,    stgCluster);
-	sbm_set_bit(map_shadow, MSFS_RESERVED_BLKS,   stgCluster);
-
-	/* Walk RBMT cells 0-5 for their extents */
-	for (cell = 0; cell < FSCK_BFM_RSVD; cell++) {
-		xr = (const advfs_extent_rec_t *)(const void *)
-		    mc_rec_body(&ctx->rbmt.bsMCA[cell], ADVFS_BSR_XTNTS);
-		if (xr == NULL)
+		for (i = 0; i < FSCK_FIXED_BLKS; i++)
+			sbm_set_run(sbm, pg, fsck_fixed_blk[i], 1);
+		for (cell = 0; cell < FSCK_BFM_RSVD; cell++) {
+			if (rsvd_extent(ctx, cell, &blk, &cnt) == 1)
+				sbm_set_run(sbm, pg, blk, cnt);
+		}
+		if (memcmp(sbm, old, sizeof(sbm)) == 0)
 			continue;
 
-		xcnt = xr->firstXtnt.xCnt;
-		if (xcnt > ADVFS_BMT_XTNTS)
-			xcnt = ADVFS_BMT_XTNTS;
-
-		for (xi = 0; xi < xcnt; xi++) {
-			uint32_t vblk = xr->firstXtnt.bsXA[xi].vdBlk;
-			uint32_t fob  = xr->firstXtnt.bsXA[xi].bfPage;
-			uint32_t len, b;
-
-			if (vblk == ADVFS_XTNT_TERM)
-				break;
-
-			if (xi + 1U < xcnt &&
-			    xr->firstXtnt.bsXA[xi + 1U].vdBlk !=
-			    ADVFS_XTNT_TERM)
-				len = xr->firstXtnt.bsXA[xi + 1U].bfPage - fob;
-			else
-				len = 1U;
-			if (len == 0)
-				len = 1U;
-
-			for (b = 0; b < len; b++)
-				sbm_set_bit(map_shadow, vblk + b, stgCluster);
-		}
+		sbm[1] = sbm_xor(sbm);
+		fsck_fixed(
+		    "SBM block %u: missing allocations detected — rewriting"
+		    " bitmap (XOR=0x%08X)", sbm_blk + pg, sbm[1]);
+		if (write_blk(ctx->fd, sbm_blk + pg, sbm, sizeof(sbm)) != 0)
+			fsck_err("repair_sbm: write SBM block %u failed",
+			    sbm_blk + pg);
 	}
-
-	/* Compare shadow vs on-disk (bitmap words only) */
-	map_on_disk = (uint32_t *)(void *)
-	    (sbm_on_disk + FSCK_SBM_HDR_WORDS * sizeof(uint32_t));
-	needs_write = false;
-	for (i = 0; i < FSCK_SBM_LONGS_PG; i++) {
-		if (map_shadow[i] != map_on_disk[i]) {
-			needs_write = true;
-			break;
-		}
-	}
-
-	if (!needs_write)
-		return;
-
-	/* Recompute XOR of all mapInt words */
-	xor_val = 0;
-	for (i = 0; i < FSCK_SBM_LONGS_PG; i++)
-		xor_val ^= map_shadow[i];
-
-	/* Write XOR into shadow header word 1 (byte offset 4) */
-	{
-		uint32_t *hdr = (uint32_t *)(void *)sbm_shadow;
-		hdr[1] = xor_val;
-	}
-
-	fsck_fixed(
-	    "SBM block %u: missing allocations detected — rewriting"
-	    " bitmap (XOR=0x%08X)",
-	    sbm_blk, xor_val);
-
-	if (write_blk(ctx->fd, sbm_blk, sbm_shadow,
-	    sizeof(sbm_shadow)) != 0)
-		fsck_err("repair_sbm: write SBM block %u failed", sbm_blk);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1377,7 +1399,7 @@ usage(const char *prog)
 	    "  Repairs performed with --repair:\n"
 	    "    R1 free-list rebuild  — recount in-use slots, relink free chain\n"
 	    "    R2 SBM rebuild        — ensure allocated blocks have SBM bits set\n"
-	    "    R3 orphan mcells      — zero BMT mcells with no tagdir entry\n"
+	    "    R3 orphan mcells      — zero BMT mcells no file reaches\n"
 	    "    R4 stale IN_USE bits  — clear IN_USE where mcell is zeroed\n"
 	    "\n"
 	    "Exit 0 = CLEAN, exit 1 = errors found, exit 2 = usage/I-O error\n",
@@ -1437,7 +1459,11 @@ main(int argc, char *argv[])
 	check_tags(&ctx);
 
 	/* ---- Repair pass (--repair only) ---- */
-	if (g_repair) {
+	if (g_repair && (load_rbmt(&ctx) != 0 ||
+	    advfs_bmt_page_validate(&ctx.rbmt) != ADVFS_E_OK)) {
+		/* It says where everything else is */
+		fsck_err("repair: RBMT page 0 is damaged, nothing is written");
+	} else if (g_repair) {
 		fprintf(stdout, "fsck_advfs: repair pass\n");
 
 		/*
