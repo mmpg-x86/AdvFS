@@ -47,7 +47,7 @@ void __init advfs_file_init(void)
 	advfs_read_ops.read_folio_range = advfs_read_folio_range;
 }
 
-static int advfs_read_folio(struct file *file, struct folio *folio)
+int advfs_iomap_read_folio(struct folio *folio, advfs_iomap_cb_t cb)
 {
 	struct iomap_read_folio_ctx ctx = {
 		.ops		= &advfs_read_ops,
@@ -55,14 +55,15 @@ static int advfs_read_folio(struct file *file, struct folio *folio)
 	};
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
-	iomap_read_folio(ADVFS_IOMAP, &ctx, NULL);
+	iomap_read_folio(cb, &ctx, NULL);
 #else
-	iomap_read_folio(ADVFS_IOMAP, &ctx);
+	iomap_read_folio(cb, &ctx);
 #endif
 	return 0;
 }
 
-static void advfs_readahead(struct readahead_control *rac)
+void advfs_iomap_readahead(struct readahead_control *rac, advfs_iomap_cb_t cb,
+    bool many_volumes)
 {
 	struct iomap_read_folio_ctx ctx = {
 		.ops	= &advfs_read_ops,
@@ -70,9 +71,9 @@ static void advfs_readahead(struct readahead_control *rac)
 	};
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
-	iomap_readahead(ADVFS_IOMAP, &ctx, NULL);
+	iomap_readahead(cb, &ctx, NULL);
 #else
-	iomap_readahead(ADVFS_IOMAP, &ctx);
+	iomap_readahead(cb, &ctx);
 #endif
 }
 #else
@@ -80,21 +81,32 @@ void __init advfs_file_init(void)
 {
 }
 
-static int advfs_read_folio(struct file *file, struct folio *folio)
+int advfs_iomap_read_folio(struct folio *folio, advfs_iomap_cb_t cb)
 {
-	return iomap_read_folio(folio, ADVFS_IOMAP);
+	return iomap_read_folio(folio, cb);
 }
 
-static void advfs_readahead(struct readahead_control *rac)
+void advfs_iomap_readahead(struct readahead_control *rac, advfs_iomap_cb_t cb,
+    bool many_volumes)
 {
 	/* iomap adds to a bio what has the next sector number. It does not
 	 * look if that is on the same device, and nobody else can. Without
 	 * readahead a bio is for one page, which is in one block. */
-	if (READ_ONCE(ADVFS_SB(rac->mapping->host->i_sb)->max_vd_index) > 1)
-		return;
-	iomap_readahead(rac, ADVFS_IOMAP);
+	if (!many_volumes)
+		iomap_readahead(rac, cb);
 }
 #endif
+
+static int advfs_read_folio(struct file *file, struct folio *folio)
+{
+	return advfs_iomap_read_folio(folio, ADVFS_IOMAP);
+}
+
+static void advfs_readahead(struct readahead_control *rac)
+{
+	advfs_iomap_readahead(rac, ADVFS_IOMAP,
+	    READ_ONCE(ADVFS_SB(rac->mapping->host->i_sb)->max_vd_index) > 1);
+}
 
 /* A swap file is written to its blocks directly. The VFS keeps them from
  * being freed, and advfs_migrate_inode_extents() does not move them. */

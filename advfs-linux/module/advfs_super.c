@@ -32,6 +32,7 @@ enum {
 	Opt_usrquota,
 	Opt_grpquota,
 	Opt_noquota,
+	Opt_fileset,
 };
 
 static const struct fs_parameter_spec advfs_fs_parameters[] = {
@@ -42,6 +43,7 @@ static const struct fs_parameter_spec advfs_fs_parameters[] = {
 	fsparam_flag("usrquota", Opt_usrquota),
 	fsparam_flag("grpquota", Opt_grpquota),
 	fsparam_flag("noquota", Opt_noquota),
+	fsparam_string("fileset", Opt_fileset),
 	{}
 };
 
@@ -243,29 +245,29 @@ static const struct super_operations advfs_sops = {
  * its devices. That also means that this does not notice a device that is
  * open already.
  */
-struct file *advfs_open_volume(struct advfs_sb_info *sbi, const char *path,
+struct file *advfs_open_volume(struct super_block *sb, const char *path,
     blk_mode_t mode)
 {
 	struct file *file;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-	file = fs_bdev_file_open_by_path(path, mode, sbi->sb, sbi->sb);
+	file = fs_bdev_file_open_by_path(path, mode, sb, sb);
 #else
-	file = bdev_file_open_by_path(path, mode, sbi->sb, &fs_holder_ops);
+	file = bdev_file_open_by_path(path, mode, sb, &fs_holder_ops);
 #endif
 	/* As for the first volume: nobody would hear of the thaw */
 	if (!IS_ERR(file) &&
 	    atomic_read(&file_bdev(file)->bd_fsfreeze_count) > 0) {
-		advfs_close_volume(sbi, file);
+		advfs_close_volume(sb, file);
 		return ERR_PTR(-EBUSY);
 	}
 	return file;
 }
 
-void advfs_close_volume(struct advfs_sb_info *sbi, struct file *bdev_file)
+void advfs_close_volume(struct super_block *sb, struct file *bdev_file)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-	fs_bdev_file_release(bdev_file, sbi->sb);
+	fs_bdev_file_release(bdev_file, sb);
 #else
 	bdev_fput(bdev_file);
 #endif
@@ -339,7 +341,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		mode = bdev_read_only(sb->s_bdev) ? BLK_OPEN_READ :
 		    (BLK_OPEN_READ | BLK_OPEN_WRITE |
 		     BLK_OPEN_RESTRICT_WRITES);
-		bdev_file = advfs_open_volume(sbi, path, mode);
+		bdev_file = advfs_open_volume(sb, path, mode);
 		if (IS_ERR(bdev_file)) {
 			advfs_err(sb, "cannot open volume %s: %ld\n",
 			    path, PTR_ERR(bdev_file));
@@ -354,7 +356,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		if (bdev == sb->s_bdev) {
 			advfs_err(sb,
 			    "volume %s is the control volume\n", path);
-			advfs_close_volume(sbi, bdev_file);
+			advfs_close_volume(sb, bdev_file);
 			err = -EINVAL;
 			break;
 		}
@@ -373,7 +375,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 				advfs_err(sb,
 				    "volume %s duplicates an already-opened "
 				    "device\n", path);
-				advfs_close_volume(sbi, bdev_file);
+				advfs_close_volume(sb, bdev_file);
 				err = -EBUSY;
 				break;
 			}
@@ -389,7 +391,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		if (!bh) {
 			advfs_err(sb, "cannot read superblock from %s\n",
 			    path);
-			advfs_close_volume(sbi, bdev_file);
+			advfs_close_volume(sb, bdev_file);
 			err = -EIO;
 			break;
 		}
@@ -398,7 +400,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		if (advfs_domain_root_validate(vdr) != ADVFS_E_OK) {
 			advfs_err(sb, "invalid domain root on %s\n", path);
 			brelse(bh);
-			advfs_close_volume(sbi, bdev_file);
+			advfs_close_volume(sb, bdev_file);
 			err = -EUCLEAN;
 			break;
 		}
@@ -409,7 +411,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			advfs_err(sb,
 			    "domain UUID mismatch on %s\n", path);
 			brelse(bh);
-			advfs_close_volume(sbi, bdev_file);
+			advfs_close_volume(sb, bdev_file);
 			err = -EUCLEAN;
 			break;
 		}
@@ -420,7 +422,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		 * vol slot because vdIndex determines array position. */
 		rbmt = kmalloc(sizeof(*rbmt), GFP_KERNEL);
 		if (!rbmt) {
-			advfs_close_volume(sbi, bdev_file);
+			advfs_close_volume(sb, bdev_file);
 			err = -ENOMEM;
 			break;
 		}
@@ -437,7 +439,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		if (err != ADVFS_E_OK) {
 			advfs_err(sb, "RBMT read failed on %s\n", path);
 			kfree(rbmt);
-			advfs_close_volume(sbi, bdev_file);
+			advfs_close_volume(sb, bdev_file);
 			err = -EIO;
 			break;
 		}
@@ -469,7 +471,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			    "invalid vdIndex %u on %s\n",
 			    on_disk_vd_index, path);
 			kfree(rbmt);
-			advfs_close_volume(sbi, bdev_file);
+			advfs_close_volume(sb, bdev_file);
 			err = -EUCLEAN;
 			break;
 		}
@@ -483,7 +485,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			advfs_err(sb, "%s is not a volume of this domain\n",
 			    path);
 			kfree(rbmt);
-			advfs_close_volume(sbi, bdev_file);
+			advfs_close_volume(sb, bdev_file);
 			err = -EINVAL;
 			break;
 		}
@@ -495,7 +497,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			    "duplicate vdIndex %u on %s\n",
 			    on_disk_vd_index, path);
 			kfree(rbmt);
-			advfs_close_volume(sbi, bdev_file);
+			advfs_close_volume(sb, bdev_file);
 			err = -EUCLEAN;
 			break;
 		}
@@ -624,34 +626,48 @@ static int advfs_check_members(struct advfs_sb_info *sbi)
 /* ------------------------------------------------------------------ */
 
 /*
- * A volume written by Tru64 has its fake superblock at block 16 of 512 bytes
- * and no domain root. All its block numbers count 512 bytes, ours 8 KB.
- * 1 if this is one, 0 if not, -EIO if that cannot be read.
+ * A volume written by Tru64 has its fake superblock at block 16 of 512 bytes.
+ * One of ours has it at block 16 of 8 KB, and can have the other one left from
+ * what was on the disk before.
  */
-static int advfs_is_tru64_volume(struct super_block *sb)
+static bool advfs_is_tru64_volume(struct super_block *sb)
 {
-	const loff_t pos = MSFS_FAKE_SB_BLK * ADVFS_BS_BLKSIZE +
-	    MSFS_MAGIC_OFFSET;
-	struct buffer_head *bh;
-	int found;
+	static const loff_t at[] = {
+		(loff_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ,
+		(loff_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ + MSFS_MAGIC_OFFSET,
+		MSFS_FAKE_SB_BLK * ADVFS_BS_BLKSIZE + MSFS_MAGIC_OFFSET,
+	};
+	bool found[ARRAY_SIZE(at)];
+	int i;
 
-	bh = sb_bread(sb, pos >> sb->s_blocksize_bits);
-	if (!bh)
-		return -EIO;
-	found = get_unaligned_le32(bh->b_data +
-	    (pos & (sb->s_blocksize - 1))) == MSFS_MAGIC;
-	brelse(bh);
-	return found;
+	if (!sb_set_blocksize(sb, ADVFS_BH_SIZE))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(at); i++) {
+		struct buffer_head *bh;
+
+		bh = sb_bread(sb, at[i] >> sb->s_blocksize_bits);
+		if (!bh)
+			return false;
+		found[i] = get_unaligned_le32(bh->b_data +
+		    (at[i] & (sb->s_blocksize - 1))) == MSFS_MAGIC;
+		brelse(bh);
+	}
+	return !found[0] && !found[1] && found[2];
 }
 
 static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
+	struct advfs_mount_opts *mount_opts = fc->fs_private;
 	struct advfs_sb_info *sbi;
 	struct buffer_head *bh = NULL;
 	const advfs_domain_root_t *dr;
 	struct inode *root_inode;
 	uint32_t i;
 	int err, vrc;
+
+	mount_opts->filled = true;
+	if (advfs_is_tru64_volume(sb))
+		return advfs_tru64_fill_super(sb, fc);
 
 	/* Phase 2: allow RW mount. RO still supported via mount -o ro. */
 
@@ -733,15 +749,9 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	vrc = advfs_domain_root_validate(dr);
 	if (vrc != ADVFS_E_OK && ADVFS_R32(dr->magic) != MSFS_MAGIC &&
 	    get_unaligned_le32(bh->b_data + MSFS_MAGIC_OFFSET) != MSFS_MAGIC) {
-		err = advfs_is_tru64_volume(sb);
-		if (err > 0) {
-			advfs_err(sb, "this volume was written by Tru64, which is not supported yet\n");
-			err = -EOPNOTSUPP;
-		} else if (!err) {
-			if (!(fc->sb_flags & SB_SILENT))
-				advfs_err(sb, "no AdvFS volume found\n");
-			err = -EINVAL;
-		}
+		if (!(fc->sb_flags & SB_SILENT))
+			advfs_err(sb, "no AdvFS volume found\n");
+		err = -EINVAL;
 		goto err_brelse;
 	}
 	if (vrc != ADVFS_E_OK) {
@@ -1171,7 +1181,7 @@ err_close_volumes:
 		advfs_sbm_destroy_vol(vol);
 		advfs_meta_destroy(&vol->bmt);
 		if (vol->bdev_file)
-			advfs_close_volume(sbi, vol->bdev_file);
+			advfs_close_volume(sb, vol->bdev_file);
 	}
 	advfs_meta_destroy(&sbi->tagdir);
 err_free_scratch:
@@ -1189,7 +1199,36 @@ err_free_sbi:
 
 static int advfs_get_tree(struct fs_context *fc)
 {
-	return get_tree_bdev(fc, advfs_fill_super);
+	const struct advfs_mount_opts *opts = fc->fs_private;
+	bool retry = false;
+	int err;
+
+	err = get_tree_bdev(fc, advfs_fill_super);
+	/* A domain of Tru64 is always read-only, also when its next fileset is
+	 * mounted without that option */
+	if (err == -EBUSY && !fc->root && !opts->filled &&
+	    !(fc->sb_flags & SB_RDONLY)) {
+		retry = true;
+		fc->sb_flags |= SB_RDONLY;
+		err = get_tree_bdev(fc, advfs_fill_super);
+	}
+	if (err)
+		return err;
+
+	if (advfs_tru64_sb(fc->root->d_sb))
+		err = advfs_tru64_select(fc, opts->fileset);
+	else if (retry)
+		err = -EBUSY;
+	else if (opts->fileset)
+		err = invalf(fc, "fileset= is only for domains of Tru64");
+	if (err) {
+		struct super_block *sb = fc->root->d_sb;
+
+		dput(fc->root);
+		fc->root = NULL;
+		deactivate_locked_super(sb);
+	}
+	return err;
 }
 
 static int advfs_parse_param(struct fs_context *fc,
@@ -1229,6 +1268,12 @@ static int advfs_parse_param(struct fs_context *fc,
 			opts->quota |= opt == Opt_usrquota ? QTYPE_MASK_USR :
 			    QTYPE_MASK_GRP;
 		break;
+	case Opt_fileset:
+		kfree(opts->fileset);
+		opts->fileset = kstrdup(param->string, GFP_KERNEL);
+		if (!opts->fileset)
+			return -ENOMEM;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1241,6 +1286,9 @@ static int advfs_reconfigure(struct fs_context *fc)
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_mount_opts *opts = fc->fs_private;
 	uint32_t i;
+
+	if (advfs_tru64_sb(sb))
+		return fc->sb_flags & SB_RDONLY ? 0 : -EROFS;
 
 	if (!sb_rdonly(sb) || (fc->sb_flags & SB_RDONLY)) {
 		if (!sb_rdonly(sb) && (fc->sb_flags & SB_RDONLY)) {
@@ -1280,6 +1328,7 @@ static void advfs_free_fc(struct fs_context *fc)
 
 	if (opts) {
 		kfree(opts->volume_paths);
+		kfree(opts->fileset);
 		kfree(opts);
 	}
 }
@@ -1319,6 +1368,11 @@ static void advfs_kill_sb(struct super_block *sb)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 
+	if (advfs_tru64_sb(sb)) {
+		advfs_tru64_kill_sb(sb);
+		return;
+	}
+
 	/* Flush log before releasing block device.
 	 * kill_block_super releases the bdev — must flush first. */
 	if (sbi) {
@@ -1352,7 +1406,7 @@ static void advfs_kill_sb(struct super_block *sb)
 				advfs_sbm_destroy_vol(vol);
 			advfs_meta_destroy(&vol->bmt);
 			if (vol->bdev_file) {
-				advfs_close_volume(sbi, vol->bdev_file);
+				advfs_close_volume(sb, vol->bdev_file);
 				vol->bdev_file = NULL;
 			}
 			vol->bdev = NULL;
@@ -1408,8 +1462,11 @@ static int __init advfs_init(void)
 
 	advfs_file_init();
 
-	err = register_filesystem(&advfs_fs_type);
+	err = advfs_tru64_init();
+	if (!err)
+		err = register_filesystem(&advfs_fs_type);
 	if (err) {
+		advfs_tru64_exit();
 		advfs_log_destroy_wq();
 		kmem_cache_destroy(advfs_inode_cache);
 		printk(KERN_ERR "advfs: failed to register filesystem: %d\n", err);
@@ -1424,6 +1481,7 @@ static void __exit advfs_exit(void)
 	unregister_filesystem(&advfs_fs_type);
 	advfs_log_destroy_wq();
 	rcu_barrier();
+	advfs_tru64_exit();
 	kmem_cache_destroy(advfs_inode_cache);
 	printk(KERN_INFO "advfs: module unloaded\n");
 }

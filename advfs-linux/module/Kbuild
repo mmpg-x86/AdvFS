@@ -20,6 +20,7 @@ advfs-y += advfs_log.o
 advfs-y += advfs_recovery.o
 advfs-y += advfs_ioctl.o
 advfs-y += advfs_quota.o
+advfs-y += advfs_tru64.o
 
 # Kernel I/O backend
 advfs-y += ../../lib/kernel/advfs_io_kern.o
