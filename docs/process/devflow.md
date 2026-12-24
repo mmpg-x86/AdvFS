@@ -9,13 +9,143 @@ How a change gets from an idea into `main`. This complements
 1. **One logical change**, subject `component: short description`
    (72 characters at most), body explaining why for anything non-trivial.
 2. **Builds and tests pass**: `make all test`; Linux module changes also build
-   with `make -C advfs-linux/module` against the target kernel.
-3. **A sashiko review.** Every commit that changes code is reviewed by
+   with `make -C advfs-linux/module` against the target kernel and pass the
+   [QEMU tests](#testing).
+3. **A sashiko review.** Every commit that changes C sources or headers
+   (`*.c`, `*.h`) is reviewed by
    [sashiko](https://github.com/sashiko-dev/sashiko) with the profile matching
    what it touches. A commit may be pushed only when each required profile has a
-   report with no introduced Critical or High findings, or a recorded waiver.
+   report from the gating reviewer with no introduced Critical or High findings,
+   or a recorded waiver.
 4. **Never commit to `main`**; work on a branch (`kernel/*`, `bsd/*`,
    `linux/*`, `tools/*`, `tests/*`, `docs/*`). Only a human merges.
+
+## Who does what
+
+| Work | Model |
+|---|---|
+| Development | Claude Opus |
+| Builds and tests | Claude Haiku |
+| Critical bugs: data loss, on-disk corruption, crashes, deadlocks, memory safety | Claude Fable |
+| Documentation | Claude Sonnet |
+| Review | Codex; agy (Gemini) in addition for small changes |
+
+## Kernels and data
+
+Kernels, VM disk images, xfstests and results are under `/data-srv/advfs-dev`
+(`ADVFS_DATA_DIR` changes it for the scripts):
+
+| Directory | Contents |
+|---|---|
+| `kernels/` | kernel sources and builds |
+| `qemu/` | temporary VM files |
+| `xfstests/` | built xfstests tree |
+| `results/` | test logs and results |
+| `reviews/sashiko/` | review reports, waivers and logs |
+
+The module is developed against mainline (`kernels/linux-mainline`). The debug
+builds are `kernels/build-mainline-advfs-gcc-debug` and
+`kernels/build-mainline-advfs-llvm-debug`. The `build-7.1.8-advfs-*-debug`
+builds are kept for comparison.
+
+### Building a debug kernel
+
+`scripts/configure-debug-kernel.sh SOURCE_TREE OUTPUT_DIR BASE_CONFIG
+LOCALVERSION [MAKE_ARGS...]` copies `BASE_CONFIG` to `OUTPUT_DIR/.config`,
+enables KASAN, lockdep, kmemleak, UBSAN, object and VM debugging, fault
+injection and what QEMU and bare metal need to boot, and runs
+`olddefconfig`. `BASE_CONFIG` must be a different file from
+`OUTPUT_DIR/.config`. It only configures; build with `make` afterwards. KCSAN
+is not enabled because it cannot be combined with KASAN.
+
+```sh
+k=/data-srv/advfs-dev/kernels
+scripts/configure-debug-kernel.sh $k/linux-mainline \
+    $k/build-mainline-advfs-gcc-debug \
+    $k/build-7.1.8-advfs-gcc-debug/.config -advfs-gcc-debug
+make -C $k/build-mainline-advfs-gcc-debug -j"$(nproc)"
+
+scripts/configure-debug-kernel.sh $k/linux-mainline \
+    $k/build-mainline-advfs-llvm-debug \
+    $k/build-7.1.8-advfs-llvm-debug/.config -advfs-llvm-debug LLVM=-19
+make -C $k/build-mainline-advfs-llvm-debug LLVM=-19 -j"$(nproc)"
+```
+
+## Testing
+
+`scripts/dev-pipeline.sh` runs, in order: the userspace builds and tests with
+GCC and Clang, the module build with GCC and LLVM, the smoke test on both debug
+kernels, and the review of `--rev` (default `HEAD`). `--run-xfstests` adds
+xfstests on bare metal. It builds in the checkout it is run from. It uses the
+mainline builds; `ADVFS_KERNEL=7.1.8` selects the 7.1.8 builds, and `KDIR_GCC`
+and `KDIR_LLVM` name other ones. `--skip-kernel` also skips the smoke test,
+which uses the modules built in that stage.
+
+```sh
+scripts/dev-pipeline.sh --skip-sashiko        # build and test
+scripts/qemu-smoke.sh <bzImage> <advfs.ko> [timeout_sec]
+scripts/qemu-xfstests.sh [-j VMs] [-t seconds] [-s size] [-o results-dir] \
+    <bzImage> <advfs.ko> -g <group> | generic/NNN...
+```
+
+`qemu-smoke.sh` boots one VM and runs a fixed set of file system tests.
+`qemu-xfstests.sh` boots one VM per test, by default 16 at a time with 3 GB of
+memory each and a limit of 300 seconds per test.
+
+`scripts/run-xfstests-nvme.sh` is different: it runs on the host, which must be
+booted into the kernel under test, and it **formats** the NVMe partitions
+labelled `advfs-xfs-test` and `advfs-xfs-scratch`.
+
+### Test machines
+
+- Both QEMU scripts use KVM if the user can read and write `/dev/kvm`, and fall
+  back to software emulation (TCG), which is many times slower.
+  `ADVFS_ACCEL=kvm` or `tcg` forces one. A session that does not have the `kvm`
+  group yet restarts itself with it.
+- They refuse a kernel whose `.config` lacks KASAN, `PROVE_LOCKING`,
+  `DEBUG_ATOMIC_SLEEP`, `DEBUG_LIST` or UBSAN; `ADVFS_ANY_KERNEL=1` runs it
+  anyway. Other missing debug options are only listed. A build directory
+  without a `.config` gets a warning and is not checked.
+
+### What makes a run fail
+
+The smoke test exits non-zero if a test step fails or the VM does not reach the
+end within the time limit, and also if:
+
+- the kernel log has a bug report (`BUG:`, `WARNING:`, KASAN, UBSAN, lockdep,
+  oops, hung task and the like; the list is `KERNEL_BUG_PAT` in
+  `scripts/qemu-lib.sh`);
+- lockdep has switched itself off, since it checks nothing after its first
+  report;
+- kmemleak finds memory that leaked since the module was loaded.
+
+`qemu-xfstests.sh` marks a test with `!` in `summary.txt` if its console log
+has a bug report, whatever the result of the test. That includes a lockdep
+that switched itself off and leaks with `advfs` in their stack trace. Its exit
+status is 0 only if every test passed or was not run and none is marked.
+
+To see that the checks themselves work after changing them or the kernel, add
+a bug to a copy of the module (a read after `kfree()`, two mutexes taken in
+both orders, a lost `kmalloc()`) and make sure that the smoke test fails.
+
+### Logs
+
+The smoke test keeps its logs in `results/smoke/<date>-<time>-<build>/`, or in
+`ADVFS_LOG_DIR`. `qemu-xfstests.sh` writes to
+`results/qemu-xfstests-<date>-<time>/`, or to the `-o` directory, with one
+subdirectory per test (`generic-NNN/`).
+
+| File | Contents |
+|---|---|
+| `run.txt` | commit, kernel, module checksum and accelerator; for xfstests also jobs, limit and xfstests version |
+| `console.log` | serial console of the VM |
+| `console.log.decoded` | the same with source lines in stack traces; made when a smoke run fails or an xfstests log has a bug report |
+| `qemu.log` | output of QEMU itself |
+| `summary.txt` | xfstests: result (`pass`, `fail`, `notrun`, `crash`, `timeout`, `error`), seconds and test |
+| `kernel-bugs.txt` | xfstests: the lines of the bug report |
+| `kmemleak.txt` | xfstests: leaks with `advfs` in the stack trace |
+| `state.txt` | xfstests: processes, blocked tasks and CPU stacks, written shortly before the time limit |
+| `check.log`, `check.full` | xfstests: output of `./check` |
 
 ## sashiko profiles: Linux vs BSD
 
@@ -25,10 +155,10 @@ the commit changes:
 
 | Paths changed | Profile | How sashiko runs |
 |---|---|---|
-| `advfs-linux/`, `lib/kernel/` | `linux` | `--project linux`: sashiko's kernel prompts, plus `.sashiko/linux-context.md` |
-| `advfs-bsd/module/`, `tools/`, `lib/userspace/`, `tests/`, scripts, Makefiles | `bsd` | `--project qemu --prompts .sashiko/netbsd`: the generic C-project pipeline with this repo's NetBSD prompts, plus `.sashiko/bsd-context.md` |
-| `include/advfs/`, `lib/advfs/` | both | Shared code is built into both kernels, so it gets both reviews |
-| `docs/`, `blog/`, `planning/`, `agents/`, `*.md`, `advfs-bsd/legacy-msfs/` | none | No code review |
+| `*.c`, `*.h` in `advfs-linux/`, `lib/kernel/` | `linux` | `--project linux`: sashiko's kernel prompts, plus `.sashiko/linux-context.md` |
+| `*.c`, `*.h` elsewhere: `advfs-bsd/module/`, `tools/`, `lib/userspace/`, `tests/` | `bsd` | `--project qemu --prompts .sashiko/netbsd`: the generic C-project pipeline with this repo's NetBSD prompts, plus `.sashiko/bsd-context.md` |
+| `*.c`, `*.h` in `include/advfs/`, `lib/advfs/` | both | Shared code is built into both kernels, so it gets both reviews |
+| Any other file (scripts, Makefiles, TOML, documentation) and `advfs-bsd/legacy-msfs/` | none | No sashiko review |
 
 The `bsd` profile borrows sashiko's QEMU pipeline because it is the
 non-kernel C workflow whose prompts can be replaced. A few built-in
@@ -41,17 +171,47 @@ grows.
 `scripts/sashiko-review.sh --classify <commit>` prints the profiles a commit
 needs.
 
+## Reviewers and effort
+
+| Reviewer | Settings | Gates the push |
+|---|---|---|
+| Codex | `.sashiko/settings.codex-cli.toml` | yes |
+| agy (Gemini) | `.sashiko/settings.agy-cli.toml` | never |
+| Claude | `.sashiko/settings.toml` | yes, when it is eligible |
+
+`SASHIKO_MODELS` lists the reviewers (default `claude,codex`), and
+`SASHIKO_DEV_MODEL` names who wrote the code (default `claude`). A reviewer of
+the author's model family is left out, so by default Codex reviews alone. With
+another author, for example `SASHIKO_DEV_MODEL=gemini`, both Claude and Codex
+review and the push needs both. Set the same value for `git push` as for the
+review.
+
+Codex reviews with effort `high`. It uses `xhigh` for a commit that touches
+`advfs_ftx.c`, `advfs_log.c`, `advfs_recovery.c` or `advfs_alloc.c` in
+`advfs-linux/module/`, `include/advfs/ods*`, `lib/advfs/`, C files in
+`tools/mkfs/` or `tools/fsck/`, or that changes a C line with locking, memory
+barrier, transaction or bitmap code. `SASHIKO_EFFORT` overrides the choice. No
+other model stands in for a failed review: the report is missing and the push
+is refused. The provider's cyber security filter stops some reviews of kernel
+code ("rejected the request" in the log); run those again.
+
+The agy quota is limited, so use it only for small changes:
+`SASHIKO_MODELS=codex,agy`. It skips commits that change more than
+`SASHIKO_AGY_MAX` C lines (default 150). Its failures and findings never block
+a push, so keep Codex in the list: the check refuses a list with only agy.
+
+By default sashiko runs a single-stage review (`--cheap`); `SASHIKO_CHEAP=0`
+runs the full multi-stage one.
+
 ## Setup (once per clone)
 
 ```sh
-cargo install sashiko          # sashiko 0.8 or later
+cargo install sashiko          # sashiko 0.9 or later
 make hooks                     # git config core.hooksPath .githooks
 ```
 
-The default provider is the Claude Code CLI (`.sashiko/settings.toml`, your
-Claude Code sign-in, no API key). For Codex use
-`SASHIKO_SETTINGS=.sashiko/settings.codex-cli.toml`. sashiko sends the patch and
-surrounding code to that provider.
+Sign in to the Codex CLI; no API key is stored in the repository. sashiko sends
+the patch and surrounding code to the reviewer's provider.
 
 ### First push of a new repository
 
@@ -68,12 +228,15 @@ scripts/sashiko-review.sh --waive "$root" bsd   "initial import of existing code
 ## What happens on each commit
 
 1. **post-commit hook** starts `scripts/sashiko-review.sh HEAD` in the
-   background. The report lands in `_localreviews/sashiko/`, which is
-   gitignored. Reviews are keyed by `git patch-id`, so a rebase that does not
-   change a commit's diff keeps its review. No reviews start during a rebase.
+   background. Reports, waivers and logs land in
+   `/data-srv/advfs-dev/reviews/sashiko/`, and `_localreviews/sashiko` in the
+   checkout is a link to it. Without `/data-srv` they stay in
+   `_localreviews/sashiko/`, which is gitignored. Reviews are keyed by
+   `git patch-id`, so a rebase that does not change a commit's diff keeps its
+   review; `SASHIKO_FORCE=1` reviews again. No reviews start during a rebase.
 2. **pre-push hook** runs `scripts/sashiko-review.sh --check` on every commit
-   being pushed and refuses the push if a required review is missing, failed,
-   or has an introduced Critical/High finding.
+   being pushed and refuses the push if a required review is missing,
+   unreadable, or has an introduced Critical/High finding.
 
 Manual use:
 
@@ -91,8 +254,9 @@ make sashiko REV=origin/main..HEAD
   following the failing-test-first rule in [tdd_policy.md](tdd_policy.md).
   The changed commit is reviewed again automatically.
 - **False positive or accepted risk**: record a waiver with a reason:
-  `scripts/sashiko-review.sh --waive <commit> <linux|bsd> "why"`. Waivers sit
-  next to the reports in `_localreviews/sashiko/`.
+  `scripts/sashiko-review.sh --waive <commit> <linux|bsd> "why"`. A reviewer
+  name before the reason (`... <linux|bsd> codex "why"`) waives that
+  reviewer's report only. Waivers sit next to the reports.
 - **Pre-existing bugs** that sashiko reports in touched code do not block a
   push; file them as issues.
 - `SASHIKO_SKIP=1 git push` bypasses the gate in an emergency. Never use it for
