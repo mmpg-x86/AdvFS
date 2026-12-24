@@ -1090,7 +1090,7 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	const struct advfs_xt_map *map;
 	bool pick = !vol;
-	uint32_t vdblk, near = 0, i;
+	uint32_t vdblk, near = 0, i, n;
 	int tries = 2;
 	int err;
 
@@ -1103,14 +1103,15 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 		return 0;
 	}
 	count = clamp_t(uint32_t, count, 1, ADVFS_FILL_MAX);
-	for (i = 0; map && i + 1 < map->count; i++) {
-		if (!advfs_vdblk_mapped(map->e[i].vdBlk))
-			continue;
-		if (map->e[i].bfPage > fob) {
+	i = map ? advfs_xt_behind(map, fob) : 0;
+	for (n = i; n > 0 && !near; n--)
+		if (advfs_vdblk_mapped(map->e[n - 1].vdBlk))
+			near = map->e[n - 1].vdIndex;
+	for (; map && i + 1 < map->count; i++) {
+		if (advfs_vdblk_mapped(map->e[i].vdBlk)) {
 			count = min(count, map->e[i].bfPage - fob);
 			break;
 		}
-		near = map->e[i].vdIndex;
 	}
 
 	/* Smaller pieces if there is no free one of that size. The chosen
@@ -2370,6 +2371,28 @@ static int advfs_inode_set(struct inode *inode, void *data)
 /* advfs_fill_inode -- populate inode from on-disk structures          */
 /* ------------------------------------------------------------------ */
 
+/* A map from disk: the pages in order, and the blocks on their volume */
+static int advfs_xt_check(struct advfs_sb_info *sbi,
+    const struct advfs_xt_map *map)
+{
+	uint32_t i;
+
+	for (i = 0; i + 1 < map->count; i++) {
+		const advfs_kern_extent_t *e = &map->e[i];
+		const struct advfs_volume *vol;
+
+		if (e[1].bfPage < e->bfPage)
+			return -EUCLEAN;
+		if (!advfs_vdblk_mapped(e->vdBlk) || e[1].bfPage == e->bfPage)
+			continue;
+		vol = advfs_extent_volume(sbi, e->vdIndex);
+		if (!vol || (vol->total_clusters && (uint64_t)e->vdBlk +
+		    (e[1].bfPage - e->bfPage) > vol->total_clusters))
+			return -EUCLEAN;
+	}
+	return 0;
+}
+
 static int advfs_fill_inode(struct inode *inode)
 {
 	struct super_block *sb = inode->i_sb;
@@ -2663,6 +2686,12 @@ static int advfs_fill_inode(struct inode *inode)
 	}
 
 	mutex_unlock(&sbi->scratch_lock);
+
+	err = advfs_xt_check(sbi, map);
+	if (err) {
+		advfs_corrupt(sb, "tag %u: damaged extent map\n", ii->tag.num);
+		return err;
+	}
 
 	/* Size and blocks from the extents, the size only as a fallback */
 	total_pages = map->count >= 2 ? map->e[map->count - 1].bfPage : 0;

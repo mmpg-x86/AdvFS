@@ -59,12 +59,11 @@ again:
 		/* The hole ends at the next extent, if there is one. It must
 		 * be reported as a whole: fiemap asks for all offsets a file
 		 * can have, and a page at a time that never ends. */
-		for (i = 0; i + 1 < map->count; i++) {
-			loff_t next = (loff_t)map->e[i].bfPage * ADVFS_PGSZ;
-
-			if (next > pos && next < end &&
-			    advfs_vdblk_mapped(map->e[i].vdBlk))
-				end = next;
+		for (i = advfs_xt_behind(map, fob); i + 1 < map->count; i++) {
+			if (!advfs_vdblk_mapped(map->e[i].vdBlk))
+				continue;
+			end = min(end, (loff_t)map->e[i].bfPage * ADVFS_PGSZ);
+			break;
 		}
 	}
 	rcu_read_unlock();

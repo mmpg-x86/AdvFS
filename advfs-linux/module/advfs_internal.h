@@ -524,6 +524,23 @@ static inline bool advfs_vdblk_mapped(uint32_t vdblk)
 	return vdblk != ADVFS_XTNT_TERM && vdblk != ADVFS_PERM_HOLE_START;
 }
 
+/* The first entry behind page fob, map->count if there is none */
+static inline uint32_t advfs_xt_behind(const struct advfs_xt_map *map,
+    uint32_t fob)
+{
+	uint32_t lo = 0, hi = map->count;
+
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2;
+
+		if (READ_ONCE(map->e[mid].bfPage) > fob)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	return lo;
+}
+
 /*
  * advfs_kern_extent_lookup — find extent covering logical page fob.
  *
@@ -538,13 +555,10 @@ advfs_kern_extent_lookup(const struct advfs_xt_map *map, uint32_t fob)
 	if (!map)
 		return NULL;
 
-	for (i = 0; i + 1 < map->count; i++) {
-		if (fob >= map->e[i].bfPage &&
-		    fob < READ_ONCE(map->e[i + 1].bfPage))
-			return advfs_vdblk_mapped(map->e[i].vdBlk) ?
-			    &map->e[i] : NULL;
-	}
-	return NULL;
+	i = advfs_xt_behind(map, fob);
+	if (i == 0 || i == map->count)
+		return NULL;
+	return advfs_vdblk_mapped(map->e[i - 1].vdBlk) ? &map->e[i - 1] : NULL;
 }
 
 /* advfs_inode_info                                                   */
