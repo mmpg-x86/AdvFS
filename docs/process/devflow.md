@@ -28,7 +28,7 @@ How a change gets from an idea into `main`. This complements
 | Builds and tests | Claude Haiku |
 | Critical bugs: data loss, on-disk corruption, crashes, deadlocks, memory safety | Claude Fable |
 | Documentation | Claude Sonnet |
-| Review | Codex; agy (Gemini) in addition for small changes |
+| Review | Claude Fable for risky changes, Codex for the rest; see [Reviewers and effort](#reviewers-and-effort) |
 
 ## Kernels and data
 
@@ -173,32 +173,34 @@ needs.
 
 ## Reviewers and effort
 
-| Reviewer | Settings | Gates the push |
-|---|---|---|
-| Codex | `.sashiko/settings.codex-cli.toml` | yes |
-| agy (Gemini) | `.sashiko/settings.agy-cli.toml` | never |
-| Claude | `.sashiko/settings.toml` | yes, when it is eligible |
+| Reviewer | Settings | Reviews | Gates the push |
+|---|---|---|---|
+| Claude Fable | `.sashiko/settings.fable.toml` | risky changes | yes |
+| Codex | `.sashiko/settings.codex-cli.toml` | the rest | yes |
+| Claude Opus | `.sashiko/settings.opus.toml` | what Codex refused twice | yes |
+| agy (Gemini) | `.sashiko/settings.agy-cli.toml` | small changes, on request | never |
 
-`SASHIKO_MODELS` lists the reviewers (default `claude,codex`), and
-`SASHIKO_DEV_MODEL` names who wrote the code (default `claude`). A reviewer of
-the author's model family is left out, so by default Codex reviews alone. With
-another author, for example `SASHIKO_DEV_MODEL=gemini`, both Claude and Codex
-review and the push needs both. Set the same value for `git push` as for the
-review.
+A change is risky if it touches `advfs_ftx.c`, `advfs_log.c`,
+`advfs_recovery.c` or `advfs_alloc.c` in `advfs-linux/module/`,
+`include/advfs/ods*`, `lib/advfs/`, or C files in `tools/mkfs/` or
+`tools/fsck/`, or if it changes a C line with locking, memory barrier,
+transaction or bitmap code.
 
-Codex reviews with effort `high`. It uses `xhigh` for a commit that touches
-`advfs_ftx.c`, `advfs_log.c`, `advfs_recovery.c` or `advfs_alloc.c` in
-`advfs-linux/module/`, `include/advfs/ods*`, `lib/advfs/`, C files in
-`tools/mkfs/` or `tools/fsck/`, or that changes a C line with locking, memory
-barrier, transaction or bitmap code. `SASHIKO_EFFORT` overrides the choice. No
-other model stands in for a failed review: the report is missing and the push
-is refused. The provider's cyber security filter stops some reviews of kernel
-code ("rejected the request" in the log); run those again.
+Claude also writes the code. Its reviews run in a session of their own that has
+not seen the development, and each report is named after its reviewer. One
+report is enough for the push, but a blocking finding in any report blocks.
 
-The agy quota is limited, so use it only for small changes:
-`SASHIKO_MODELS=codex,agy`. It skips commits that change more than
-`SASHIKO_AGY_MAX` C lines (default 150). Its failures and findings never block
-a push, so keep Codex in the list: the check refuses a list with only agy.
+The security filter of OpenAI refuses some reviews of kernel code ("rejected
+the request" in the log). `scripts/sashiko-review.sh` records that in
+`<patch-id>.<profile>.codex.refused`, and after two refusals Opus reviews the
+commit. Other failures are not counted; run those again.
+
+`SASHIKO_MODELS=codex,agy` asks for certain reviewers instead. The agy quota is
+limited: agy skips commits that change more than `SASHIKO_AGY_MAX` C lines
+(default 150). For code that Codex or Gemini wrote, set
+`SASHIKO_DEV_MODEL=codex` or `gemini`, for `git push` too; the author's own
+reports do not count then. Codex uses effort `high`, and `xhigh` for risky
+changes; `SASHIKO_EFFORT` overrides that.
 
 By default sashiko runs a single-stage review (`--cheap`); `SASHIKO_CHEAP=0`
 runs the full multi-stage one.
@@ -210,7 +212,7 @@ cargo install sashiko          # sashiko 0.9 or later
 make hooks                     # git config core.hooksPath .githooks
 ```
 
-Sign in to the Codex CLI; no API key is stored in the repository. sashiko sends
+Sign in to the Codex and Claude Code CLIs; no API key is stored in the repository. sashiko sends
 the patch and surrounding code to the reviewer's provider.
 
 ### First push of a new repository

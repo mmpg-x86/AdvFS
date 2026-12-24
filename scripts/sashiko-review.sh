@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# sashiko-review.sh -- C-only cross-model Sashiko review (Codex, Gemini, Claude).
+# sashiko-review.sh -- C-only Sashiko review (Claude Fable, Codex, Claude Opus, Gemini).
 #
 # Rules:
 #   1. ONLY C source/header files (*.c, *.h) trigger Sashiko reviews.
 #      Shell scripts, TOML, Makefiles, docs, and legacy-msfs are skipped.
-#   2. Reviewers are GPT-6.2 (codex-cli), Gemini Carbon (agy-cli) and
-#      Claude Opus 5.5 (claude-cli).
-#   3. Never review with the same model family that wrote the code:
-#      set SASHIKO_DEV_MODEL=gemini|claude|codex (default: claude,
-#      which leaves codex). agy is opt-in because of its small quota:
-#      SASHIKO_MODELS=codex,agy.
-#   4. SASHIKO_MIX=both|random controls whether all eligible models run
-#      (default: both) or one is chosen at random.
-#   5. Compact single-stage mode (--cheap) is enabled by default
+#   2. Claude writes the code. Risky changes (journal, locking, allocation,
+#      disk format, see risky()) are reviewed by Claude Fable, in a session of
+#      its own that has not seen the development. Codex reviews the rest.
+#   3. OpenAI's security filter refuses some of this code. Refusals are
+#      recorded, and after two of them for a commit Claude Opus reviews it.
+#   4. The check accepts a report of any of these, and prints whose it is. A
+#      blocking finding blocks, whoever has it.
+#   5. SASHIKO_MODELS=codex,fable,opus,agy asks for certain reviewers instead,
+#      for code that Codex or Gemini wrote with SASHIKO_DEV_MODEL=codex|gemini.
+#      agy has a small quota: it skips changes of more than SASHIKO_AGY_MAX
+#      lines (default 150), and neither its failures nor its reports gate.
+#   6. Compact single-stage mode (--cheap) is enabled by default
 #      (set SASHIKO_CHEAP=0 for full multi-stage audit).
-#   6. Codex reviews at effort high, and at xhigh what touches the journal,
-#      locking, allocation or the disk format (SASHIKO_EFFORT overrides).
-#      There is no fallback to another model: a failed review is missing.
-#   7. agy skips changes of more than SASHIKO_AGY_MAX lines (default 150), and
-#      its failures and limits never block: only the other reviewers gate.
+#   7. Codex reviews at effort high, risky changes at xhigh (SASHIKO_EFFORT
+#      overrides).
 #   8. All worktrees, logs, and reports use /data-srv/advfs-dev (not /).
 #
 # Profiles (chosen strictly from *.c / *.h files touched by a commit):
@@ -47,7 +47,6 @@ SASHIKO=${SASHIKO_BIN:-sashiko}
 OUT=${SASHIKO_OUT:-$DEFAULT_OUT}
 BLOCK=${SASHIKO_BLOCK:-Critical,High}
 DEV_MODEL=$(echo "${SASHIKO_DEV_MODEL:-claude}" | tr '[:upper:]' '[:lower:]')
-MIX=${SASHIKO_MIX:-both}
 CHEAP=${SASHIKO_CHEAP:-1}
 TIMEOUT=${SASHIKO_TIMEOUT:-5400}
 AGY_MAX=${SASHIKO_AGY_MAX:-150}
@@ -64,59 +63,38 @@ fi
 
 die() { echo "sashiko-review: $*" >&2; exit 2; }
 
-# Return eligible "model_key:settings_path" pairs excluding DEV_MODEL family
-eligible_models() {
-	if [ -n "${SASHIKO_SETTINGS:-}" ]; then
-		local key
-		key=$(basename "$SASHIKO_SETTINGS" .toml | sed 's/^settings\.//; s/^settings$/claude/')
-		echo "$key:$SASHIKO_SETTINGS"
-		return
+settings_for() { # reviewer
+	case "$1" in
+	fable|opus) echo "$ROOT/.sashiko/settings.$1.toml" ;;
+	codex|agy)  echo "$ROOT/.sashiko/settings.$1-cli.toml" ;;
+	*) die "unknown reviewer '$1' (expected: fable, codex, opus, agy)" ;;
+	esac
+}
+
+# How often Codex refused a commit
+refusals() { # patch id, profile
+	if [ -f "$OUT/$1.$2.codex.refused" ]; then wc -l < "$OUT/$1.$2.codex.refused"; else echo 0; fi
+}
+
+# commit, profile -> the reviewers to run
+reviewers_for() {
+	if [ -n "${SASHIKO_MODELS:-}" ]; then
+		echo "$SASHIKO_MODELS" | tr ',' ' '
+	elif [ "$DEV_MODEL" = codex ] || risky "$1"; then
+		echo fable
+	elif [ "$(refusals "$(patch_id "$1")" "$2")" -ge 2 ]; then
+		echo opus
+	else
+		echo codex
 	fi
+}
 
-	local list="${SASHIKO_MODELS:-claude,codex}"
-	local item path
-	local -a candidates=()
-	IFS=',' read -r -a items <<< "$list"
-	for item in "${items[@]}"; do
-		item=$(echo "$item" | tr -d '[:space:]')
-		[ -n "$item" ] || continue
-		case "$item" in
-		claude|opus*)
-			case "$DEV_MODEL" in claude*|opus*|sonnet*) continue ;; esac
-			item="claude"
-			path="$ROOT/.sashiko/settings.toml"
-			;;
-		codex|gpt*)
-			case "$DEV_MODEL" in codex*|gpt*|openai*) continue ;; esac
-			item="codex"
-			path="$ROOT/.sashiko/settings.codex-cli.toml"
-			;;
-		agy|gemini*)
-			case "$DEV_MODEL" in agy*|gemini*) continue ;; esac
-			item="agy"
-			path="$ROOT/.sashiko/settings.agy-cli.toml"
-			;;
-		*)
-			die "unsupported sashiko reviewer '$item' (expected: claude, codex, agy)"
-			;;
-		esac
-		[ -f "$path" ] || die "settings file not found for '$item': $path"
-		candidates+=("$item:$path")
-	done
-
-	[ ${#candidates[@]} -gt 0 ] || die "no eligible reviewers left after excluding SASHIKO_DEV_MODEL=$DEV_MODEL"
-
-	case "$MIX" in
-	both)
-		printf '%s\n' "${candidates[@]}"
-		;;
-	random)
-		local idx=$(( RANDOM % ${#candidates[@]} ))
-		printf '%s\n' "${candidates[$idx]}"
-		;;
-	*)
-		die "invalid SASHIKO_MIX='$MIX' (expected: both or random)"
-		;;
+# Reviewers whose report the check accepts: not the author. Fable and Opus
+# review in fresh sessions, so they count for code that Claude wrote.
+gating_reviewers() {
+	case "$DEV_MODEL" in
+	codex*|gpt*) echo "fable opus" ;;
+	*) echo "fable codex opus" ;;
 	esac
 }
 
@@ -146,17 +124,13 @@ profiles_for() {
 	echo "$p"
 }
 
-# How hard Codex looks at a commit
-effort_for() {
-	if [ -n "${SASHIKO_EFFORT:-}" ]; then echo "$SASHIKO_EFFORT"; return; fi
-	if git diff-tree --no-commit-id --name-only -r --root "$1" | grep -qE \
-	    '^advfs-linux/module/advfs_(ftx|log|recovery|alloc)\.c$|^include/advfs/ods|^lib/advfs/|^tools/(mkfs|fsck)/.*\.[ch]$' ||
-	   git show --format= -U0 "$1" -- '*.c' '*.h' | grep -qE \
-	    '^[-+].*(mutex_|spin_|rwsem|rcu_|_lock\(|_unlock\(|smp_|barrier|advfs_ftx_|sbm_)'; then
-		echo xhigh
-	else
-		echo high
-	fi
+# Does a commit touch the journal, locking, allocation or the disk format?
+# No grep -q: it ends early, and pipefail takes the broken pipe for a "no".
+risky() {
+	git diff-tree --no-commit-id --name-only -r --root "$1" | grep -E \
+	    '^advfs-linux/module/advfs_(ftx|log|recovery|alloc)\.c$|^include/advfs/ods|^lib/advfs/|^tools/(mkfs|fsck)/.*\.[ch]$' >/dev/null ||
+	git show --format= -U0 "$1" -- '*.c' '*.h' | grep -E \
+	    '^[-+].*(mutex_|spin_|rwsem|rcu_|_lock\(|_unlock\(|smp_|barrier|advfs_ftx_|sbm_)' >/dev/null
 }
 
 changed_lines() { git show --format= --numstat "$1" -- '*.c' '*.h' | awk '{ n += $1 + $2 } END { print n + 0 }'; }
@@ -210,7 +184,10 @@ run_profile() {
 	fi
 	local effort=
 	if [ "$mkey" = codex ] && [ -z "${SASHIKO_SETTINGS:-}" ]; then
-		effort=$(effort_for "$c")
+		if [ -n "${SASHIKO_EFFORT:-}" ]; then effort=$SASHIKO_EFFORT
+		elif risky "$c"; then effort=xhigh
+		else effort=high
+		fi
 		sed "s/^effort = .*/effort = \"$effort\"/" "$mcfg" > "$OUT/.runtime.codex-cli.toml"
 		mcfg="$OUT/.runtime.codex-cli.toml"
 	fi
@@ -244,14 +221,15 @@ run_profile() {
 		return 0
 	fi
 	rm -f "$tmp"
+	if [ "$mkey" = codex ] && grep -q "rejected the request" "$log"; then
+		date -u +%FT%TZ >> "$OUT/$id.$prof.codex.refused"
+	fi
 	echo "  $prof [$mkey]: sashiko FAILED (exit $rc), see $log" >&2
 	return 1
 }
 
 review() {
-	local spec=${1:-HEAD} commits c profs p pair mkey mcfg rc=0
-	local -a models
-	mapfile -t models < <(eligible_models)
+	local spec=${1:-HEAD} commits c profs p mkey rc=0
 
 	if [[ "$spec" == *..* ]]; then
 		commits=$(git rev-list --no-merges --reverse "$spec")
@@ -267,10 +245,18 @@ review() {
 			continue
 		fi
 		for p in $profs; do
-			for pair in "${models[@]}"; do
-				mkey="${pair%%:*}"
-				mcfg="${pair#*:}"
-				run_profile "$c" "$p" "$mkey" "$mcfg" ||
+			if [ -n "${SASHIKO_SETTINGS:-}" ]; then
+				mkey=$(basename "$SASHIKO_SETTINGS" .toml | sed 's/^settings\.//; s/-cli$//')
+				run_profile "$c" "$p" "$mkey" "$SASHIKO_SETTINGS" || rc=1
+				continue
+			fi
+			if [ -z "${SASHIKO_MODELS:-}" ] && [ "${SASHIKO_FORCE:-0}" != 1 ] &&
+			    [ -n "$(reports_for "$(patch_id "$c")" "$p")" ]; then
+				echo "  $p: already reviewed by $(reports_for "$(patch_id "$c")" "$p")"
+				continue
+			fi
+			for mkey in $(reviewers_for "$c" "$p"); do
+				run_profile "$c" "$p" "$mkey" "$(settings_for "$mkey")" ||
 					{ [ "$mkey" = agy ] || rc=1; }
 			done
 		done
@@ -278,13 +264,17 @@ review() {
 	return $rc
 }
 
+# patch id, profile -> the gating reviewers that have a report
+reports_for() {
+	local m l=""
+	for m in $(gating_reviewers); do
+		[ ! -s "$OUT/$1.$2.$m.json" ] || l="${l:+$l }$m"
+	done
+	echo "$l"
+}
+
 check() {
-	local status=0 c prof id rep n line pair mkey any_clean
-	local -a models
-	SASHIKO_MIX=both mapfile -t models < <(SASHIKO_MIX=both eligible_models)
-	# agy alone does not gate, so there would be nothing to check
-	printf '%s\n' "${models[@]}" | grep -qv '^agy:' ||
-		die "no reviewer that can gate in SASHIKO_MODELS=${SASHIKO_MODELS:-}"
+	local status=0 c prof id n line m models bad
 
 	for c in $(git rev-list --no-merges --reverse "$@"); do
 		line=$(git log -1 --format='%h %s' "$c" | cut -c1-60)
@@ -293,43 +283,35 @@ check() {
 			echo "  skip     none  [non-C]       $line"
 			continue
 		fi
+		id=$(patch_id "$c")
 		for prof in $profs; do
-			id=$(patch_id "$c")
 			if [ -f "$OUT/$id.$prof.waived" ]; then
 				echo "  ok       $prof [all]         $line (waived)"
 				continue
 			fi
-			any_clean=0
-			for pair in "${models[@]}"; do
-				mkey="${pair%%:*}"
-				[ "$mkey" != agy ] || continue
-				rep="$OUT/$id.$prof.$mkey.json"
-				if [ -f "$OUT/$id.$prof.$mkey.waived" ]; then
-					printf "  ok       %-5s [%-10s]  %s (waived)\n" "$prof" "$mkey" "$line"
-					any_clean=1
-				elif [ ! -s "$rep" ]; then
-					if [ "$MIX" = "random" ]; then
-						continue
-					fi
-					printf "  MISSING  %-5s [%-10s]  %s\n" "$prof" "$mkey" "$line"
-					status=1
+			models=$(reports_for "$id" "$prof")
+			if [ -z "$models" ]; then
+				printf "  MISSING  %-5s [%-10s]  %s\n" "$prof" "" "$line"
+				status=1
+				continue
+			fi
+			# Every report counts: a clean one does not outweigh another
+			bad=0
+			for m in $models; do
+				[ ! -f "$OUT/$id.$prof.$m.waived" ] || continue
+				n=$(blocking "$OUT/$id.$prof.$m.json" || echo -1)
+				case "$n" in ''|*[!0-9-]*) n=-1 ;; esac
+				[ "$n" -ne 0 ] || continue
+				bad=1
+				if [ "$n" -lt 0 ]; then
+					printf "  BROKEN   %-5s [%-10s]  %s (unreadable report)\n" "$prof" "$m" "$line"
 				else
-					n=$(blocking "$rep" || echo -1)
-					case "$n" in ''|*[!0-9-]*) n=-1 ;; esac
-					if [ "$n" -lt 0 ]; then
-						printf "  BROKEN   %-5s [%-10s]  %s (unreadable report)\n" "$prof" "$mkey" "$line"
-						status=1
-					elif [ "$n" -gt 0 ]; then
-						printf "  BLOCKED  %-5s [%-10s]  %s (%s at %s: %s)\n" "$prof" "$mkey" "$line" "$n" "$BLOCK" "$rep"
-						status=1
-					else
-						printf "  ok       %-5s [%-10s]  %s\n" "$prof" "$mkey" "$line"
-						any_clean=1
-					fi
+					printf "  BLOCKED  %-5s [%-10s]  %s (%s at %s: %s)\n" "$prof" "$m" "$line" "$n" "$BLOCK" "$OUT/$id.$prof.$m.json"
 				fi
 			done
-			if [ "$MIX" = "random" ] && [ "$any_clean" -eq 0 ]; then
-				printf "  MISSING  %-5s [random]      %s\n" "$prof" "$line"
+			if [ "$bad" = 0 ]; then
+				printf "  ok       %-5s [%-10s]  %s\n" "$prof" "$models" "$line"
+			else
 				status=1
 			fi
 		done
@@ -370,7 +352,7 @@ case "${1:-}" in
 	[ $# -eq 3 ] || [ $# -eq 4 ] || die 'usage: --waive <commit> <linux|bsd> [<model>] "<reason>"'
 	waive "$@" ;;
 -h|--help)
-	sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' ;;
+	sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ;;
 -*)
 	die "unknown option: $1 (see --help)" ;;
 *)
