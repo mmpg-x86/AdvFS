@@ -1192,11 +1192,11 @@ out:
 
 /*
  * From page *first on, find two or more extents without a hole between them,
- * no more pages than ADVFS_DEFRAG_MAX. Returns how many extents, and the pages
- * in *first and *end. 0 if there are none before page last. Called with
- * xt_lock.
+ * no more pages than ADVFS_DEFRAG_MAX. Returns how many extents, the place of
+ * the first one in the map in *at, and the pages in *first and *end. 0 if there
+ * are none before page last. Called with xt_lock.
  */
-static uint32_t advfs_defrag_find(const struct advfs_xt_map *map,
+static uint32_t advfs_defrag_find(const struct advfs_xt_map *map, uint32_t *at,
     uint32_t *first, uint32_t *end, uint32_t last)
 {
 	uint32_t i, j;
@@ -1215,25 +1215,28 @@ static uint32_t advfs_defrag_find(const struct advfs_xt_map *map,
 			;
 		if (j < i + 2)
 			continue;
+		*at = i;
 		*first = start;
 		*end = map->e[j].bfPage;
+		/* A map from a damaged disk can have entries for no pages */
+		if (*end - *first < 2)
+			continue;
 		return j - i;
 	}
 	return 0;
 }
 
 /*
- * Copy pages first to *end - 1, which are n extents, to one piece, or as many
- * extents of them from the first on as there is a piece for. That changes *end.
- * -ENOSPC if it is not even two. Called with xt_lock.
+ * Copy pages first to *end - 1, which are the n extents from entry i of the map
+ * on, to one piece, or as many of them from the first on as there is a piece
+ * for. That changes *end. -ENOSPC if it is not even two. Called with xt_lock.
  */
-static int advfs_defrag_run(struct inode *inode, uint32_t first, uint32_t *end,
-    uint32_t n, struct list_head *runs)
+static int advfs_defrag_run(struct inode *inode, uint32_t i, uint32_t first,
+    uint32_t *end, uint32_t n, struct list_head *runs)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	const struct advfs_xt_map *map = advfs_xt_locked(ii);
-	uint32_t i = advfs_xt_behind(map, first) - 1;
 	uint32_t count = *end - first;
 	struct advfs_volume *dst;
 	struct advfs_xt_map *was;
@@ -1251,6 +1254,8 @@ static int advfs_defrag_run(struct inode *inode, uint32_t first, uint32_t *end,
 			break;
 		n--;
 		count = map->e[i + n].bfPage - first;
+		if (!count)
+			break;
 	}
 	if (err)
 		goto out;
@@ -1302,7 +1307,7 @@ int advfs_defrag(struct inode *inode, uint32_t first, uint32_t last,
 
 	*moved = 0;
 	while (!err) {
-		uint32_t start, end, n;
+		uint32_t start, end, at, n;
 		LIST_HEAD(runs);
 
 		if (fatal_signal_pending(current))
@@ -1322,10 +1327,8 @@ int advfs_defrag(struct inode *inode, uint32_t first, uint32_t last,
 
 		start = first;
 		mutex_lock(&ii->xt_lock);
-		/* In a map with entries for no pages, their number says
-		 * nothing. Such a map goes with the first change. */
-		n = ii->map_odd ? 0 : advfs_defrag_find(advfs_xt_locked(ii),
-		    &start, &end, last);
+		n = advfs_defrag_find(advfs_xt_locked(ii), &at, &start, &end,
+		    last);
 		mutex_unlock(&ii->xt_lock);
 		if (!n) {
 			filemap_invalidate_unlock(mapping);
@@ -1342,7 +1345,8 @@ int advfs_defrag(struct inode *inode, uint32_t first, uint32_t last,
 		if (!err) {
 			first = end;
 			mutex_lock(&ii->xt_lock);
-			err = advfs_defrag_run(inode, start, &first, n, &runs);
+			err = advfs_defrag_run(inode, at, start, &first, n,
+			    &runs);
 			mutex_unlock(&ii->xt_lock);
 			if (!err) {
 				*moved += first - start;
