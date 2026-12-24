@@ -951,6 +951,90 @@ endless_map(void)
 	CHECK(check(true, true).nleft == 0);
 }
 
+/* Maps that the kernel module takes, and once wrote itself */
+static void
+odd_maps(void)
+{
+	advfs_check_res_t res;
+	advfs_bmt_page_t pg;
+	advfs_extent_rec_t *xr;
+	advfs_fs_stat_t *st;
+	advfs_file_t f;
+	uint32_t vd, blk;
+
+	/* The second file has only its page 5 */
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	st = advfs_rec_find(&pg.bsMCA[1], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(xr != NULL && st != NULL);
+	if (xr == NULL || st == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].bfPage = ADVFS_W32(5);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(6);
+	st->advfs_st_size = (int64_t)ADVFS_W64(6U * ADVFS_PGSZ);
+	/* Page 2 of the first file has two entries, the later one counts */
+	chain_rec(&pg, 0)->bsXA[1].bfPage = ADVFS_W32(2);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_sbm_modify(&dom, 1, BLK + 4U, 1, false) == ADVFS_E_OK);
+	CHECK(advfs_sbm_modify(&dom, 1, BLK + 7U, 1, true) == ADVFS_E_OK);
+
+	CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+	CHECK(f.map.err == ADVFS_MAP_OK && f.map.npages == 6 &&
+	    f.map.nblks == 1);
+	CHECK(!advfs_map_find(&f.map, 0, &vd, &blk));
+	CHECK(!advfs_map_find(&f.map, 4, &vd, &blk));
+	CHECK(advfs_map_find(&f.map, 5, &vd, &blk) && blk == BLK + 100U);
+	advfs_file_close(&f);
+	CHECK(advfs_file_open(&dom, FIRST, &f) == ADVFS_E_OK);
+	CHECK(f.map.err == ADVFS_MAP_OK && f.map.npages == 40);
+	CHECK(advfs_map_find(&f.map, 2, &vd, &blk) && blk == BLK + 6U);
+	CHECK(advfs_map_find(&f.map, 3, &vd, &blk) && blk == BLK + 7U);
+	CHECK(advfs_map_find(&f.map, 4, &vd, &blk) && blk == BLK + 8U);
+	advfs_file_close(&f);
+	res = check(true, true);
+	CHECK(res.nerr == 0 && res.nfixed == res.nleak);
+}
+
+/* The metadata of a volume is on it, also if the chain says otherwise */
+static void
+reserved_volume(void)
+{
+	advfs_map_t *map = &dom.vol[0].rsv[ADVFS_RSV_BMT];
+	advfs_bmt_page_t pg;
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_mcell_t *mc;
+	uint32_t off = 0, cell, npages = map->npages;
+
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK);
+	xr = advfs_rec_find(&pg.bsMCA[map->cell[0].cell], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(xr != NULL && ADVFS_R16(xr->firstXtnt.xCnt) == 2);
+	if (xr == NULL)
+		return;
+	/* The last entry goes to an mcell of its own */
+	cell = pg.nextfreeMCId.cell;
+	mc = &pg.bsMCA[cell];
+	memset(mc, 0, sizeof(*mc));
+	xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+	xx->xCnt = ADVFS_W16(1);
+	xx->bsXA[0] = xr->firstXtnt.bsXA[1];
+	xr->firstXtnt.xCnt = ADVFS_W16(1);
+	xr->chainVdIndex = ADVFS_W32(2);
+	xr->chainMCId.page = 0;
+	xr->chainMCId.cell = cell & 0x1fU;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK);
+	advfs_dom_load(&dom);
+	map = &dom.vol[0].rsv[ADVFS_RSV_BMT];
+	CHECK(map->err == ADVFS_MAP_OK && map->npages == npages &&
+	    map->ncell == 2);
+}
+
 /* A volume without its attributes is known by the volume table */
 static void
 no_vol_attr(void)
@@ -1126,6 +1210,12 @@ main(void)
 
 	printf("== a map larger than the domain\n");
 	endless_map();
+
+	printf("== maps with a hole in front, and with an empty run\n");
+	odd_maps();
+
+	printf("== the volume in the chain of a metadata file\n");
+	reserved_volume();
 
 	printf("== a volume without attributes\n");
 	no_vol_attr();

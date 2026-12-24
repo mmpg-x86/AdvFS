@@ -501,7 +501,8 @@ map_add_cell(advfs_map_t *map, const advfs_cell_ref_t *c)
 
 /*
  * Add one entry.  An entry says where a run starts; the next one, which can
- * be in another mcell, where it ends.
+ * be in another mcell, where it ends.  The kernel module also takes a map that
+ * starts behind page 0, with a hole in front, and runs without a page.
  */
 static int
 map_add_entry(advfs_dom_t *dom, advfs_map_t *map, const advfs_cell_ref_t *c,
@@ -509,11 +510,16 @@ map_add_entry(advfs_dom_t *dom, advfs_map_t *map, const advfs_cell_ref_t *c,
 {
 	uint32_t page = ADVFS_R32(x->bfPage), blk = ADVFS_R32(x->vdBlk);
 
-	if (map->nent == 0 ? page != 0 : page <= map->npages)
+	if (page < map->npages)
 		return map_fail(map, ADVFS_MAP_ORDER,
 		    "has pages out of order");
 
-	if (map->nent > 0) {
+	if (map->nent == 0) {
+		*last_blk = ADVFS_XTNT_TERM;
+		map->last_cell = *c;
+		map->last_idx = idx;
+	}
+	if (page > map->npages) {
 		const advfs_volume_t *v = advfs_dom_vol(dom,
 		    map->last_cell.vd);
 		uint32_t cnt = page - map->npages, i;
@@ -645,8 +651,9 @@ advfs_map_load(advfs_dom_t *dom, enum advfs_rsv file,
 			return rc;
 		if (next.page == 0 && next.cell == 0)
 			break;
-		/* Older volumes leave the volume out */
-		if (next.vd == 0)
+		/* Older volumes leave the volume out.  The metadata of a
+		 * volume is all on it, whatever is here. */
+		if (next.vd == 0 || file == ADVFS_RSV_RBMT)
 			next.vd = cur.vd;
 		cur = next;
 	}
