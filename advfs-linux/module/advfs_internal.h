@@ -714,6 +714,7 @@ struct advfs_new_attr {
 	kuid_t			uid;
 	kgid_t			gid;
 	uint32_t		nlink;
+	dev_t			rdev;
 	struct timespec64	time;
 };
 

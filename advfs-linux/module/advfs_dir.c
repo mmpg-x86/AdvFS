@@ -938,6 +938,7 @@ static int mcell_alloc(struct super_block *sb,
 		fst->advfs_st_gid = ADVFS_W32(from_kgid(sb->s_user_ns,
 		    attr->gid));
 		fst->advfs_st_nlink = ADVFS_W32(attr->nlink);
+		fst->advfs_st_rdev = ADVFS_W32(new_encode_dev(attr->rdev));
 		advfs_stat_times(fst, attr->time, attr->time, attr->time);
 		p += ((size_t)hdr.bCnt + 3U) & ~3U;
 
@@ -1821,6 +1822,7 @@ static void advfs_new_attr_init(struct advfs_new_attr *attr,
 	}
 	attr->mode = mode;
 	attr->nlink = nlink;
+	attr->rdev = 0;
 	attr->time = current_time(dir);
 }
 
@@ -1908,8 +1910,8 @@ static int advfs_name_inode(struct inode *dir, struct dentry *dentry,
 	return 0;
 }
 
-static int advfs_create(struct mnt_idmap *idmap, struct inode *dir,
-    struct dentry *dentry, umode_t mode, bool excl)
+static int advfs_mknod(struct mnt_idmap *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode, dev_t rdev)
 {
 	struct super_block *sb = dir->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
@@ -1926,6 +1928,7 @@ static int advfs_create(struct mnt_idmap *idmap, struct inode *dir,
 		return err;
 
 	advfs_new_attr_init(&attr, idmap, dir, mode, 1);
+	attr.rdev = rdev;
 
 	/* Root FTX: all child operations commit atomically */
 	err = advfs_ftx_start(sbi, FTX_NILH, &root_handle);
@@ -1963,6 +1966,12 @@ static int advfs_create(struct mnt_idmap *idmap, struct inode *dir,
 fail:
 	advfs_ftx_fail(sbi, &root_handle);
 	return err;
+}
+
+static int advfs_create(struct mnt_idmap *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode, bool excl)
+{
+	return advfs_mknod(idmap, dir, dentry, mode, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2578,6 +2587,7 @@ static int advfs_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 const struct inode_operations advfs_dir_iops = {
 	.lookup  = advfs_lookup,
 	.create  = advfs_create,
+	.mknod   = advfs_mknod,
 	.symlink = advfs_symlink,
 	.unlink  = advfs_unlink,
 	.mkdir   = advfs_mkdir,

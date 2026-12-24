@@ -49,7 +49,7 @@ FSCK="$WORK/src/tools/fsck/fsck_advfs"
 INITRD_DIR="$WORK/initrd"
 mkdir -p "$INITRD_DIR"/{bin,sbin,dev,proc,sys,mnt/test,mnt/vdb,tmp,lib,lib64}
 cp "$(command -v busybox)" "$INITRD_DIR/bin/busybox"
-for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc rmdir md5sum cmp truncate fallocate sort chmod readlink; do
+for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc rmdir md5sum cmp truncate fallocate sort chmod readlink mknod; do
 	ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
 cp "$KO_PATH" "$INITRD_DIR/advfs.ko"
@@ -442,7 +442,8 @@ ln /mnt/vdb/p1 /mnt/vdb/d/l1 && ln /mnt/vdb/p1 /mnt/vdb/d/l2 && ln /mnt/vdb/p1 /
 	rm /mnt/vdb/d/l2 && mkdir -p /mnt/vdb/d/sub/a /mnt/vdb/d/sub/b && rmdir /mnt/vdb/d/sub/a &&
 	mv /mnt/vdb/d/sub/b /mnt/vdb/d/b && ln -s some/target /mnt/vdb/d/s1 &&
 	: > /mnt/vdb/d/new && : > /mnt/vdb/d/old && ln /mnt/vdb/d/old /mnt/vdb/d/old2 &&
-	mv /mnt/vdb/d/new /mnt/vdb/d/old || fail "crash test links failed"
+	mv /mnt/vdb/d/new /mnt/vdb/d/old && mkdir /mnt/vdb/d/b/dev && mknod /mnt/vdb/d/b/dev/c c 250 300 &&
+	mknod /mnt/vdb/d/b/dev/p p || fail "crash test links failed"
 dd if=/dev/vdb of=/dev/vda bs=8192 count=2048 2>/dev/null || fail "crash copy failed"
 umount /mnt/vdb || fail "umount of the crash test source failed"
 mount -t advfs /dev/vda /mnt/test || fail "mount of the crash copy failed"
@@ -452,8 +453,10 @@ for f in p1 p3 p5 d/p4; do [ "$(cat /mnt/test/$f)" = "data-$f" ] || fail "conten
 [ "$(md5sum < /mnt/test/frag.a)" = "$crashsum" ] || fail "fragmented file content lost in replay"
 [ "$(stat -c %u:%g /mnt/test/p3)" = 7:8 ] || fail "owner lost in replay"
 links="$(cd /mnt/test/d && stat -c '%n %h %a %F' ../p1 . b l1 l3 old old2 s1 sub | tr '\n' ',')"
-[ "$links" = "../p1 3 644 regular file,. 4 755 directory,b 2 755 directory,l1 3 644 regular file,l3 3 644 regular file,old 1 644 regular empty file,old2 1 644 regular empty file,s1 1 777 symbolic link,sub 2 755 directory," ] ||
+[ "$links" = "../p1 3 644 regular file,. 4 755 directory,b 3 755 directory,l1 3 644 regular file,l3 3 644 regular file,old 1 644 regular empty file,old2 1 644 regular empty file,s1 1 777 symbolic link,sub 2 755 directory," ] ||
 	fail "wrong links or modes after replay: $links"
+[ "$(cd /mnt/test/d/b/dev && stat -c '%F %t:%T' c p | tr '\n' ',')" = "character special file fa:12c,fifo 0:0," ] ||
+	fail "device files lost in replay"
 [ "$(readlink /mnt/test/d/s1)" = some/target ] || fail "symlink lost in replay"
 # Check what recovery wrote before anything changes it, and let --repair loose
 # on a volume with fragmented files: it has nothing to fix there.
