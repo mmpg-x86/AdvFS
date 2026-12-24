@@ -767,6 +767,110 @@ test_tags(void)
 	advfs_dom_close(&dom);
 }
 
+/*
+ * A damaged record of a map: neither the file that the map of the storage
+ * bitmap leads to nor the mcells behind a damaged primary mcell may be written
+ * to without -y, and with it no other file may change.
+ */
+static void
+test_maps(void)
+{
+	advfs_extent_rec_t *xr;
+	advfs_mcell_rec_t hdr;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+	advfs_xtra_xt_t *xx;
+	advfs_dom_t dom;
+	advfs_mcell_t *mc;
+	uint8_t page[ADVFS_PGSZ];
+	uint32_t off = 0;
+	int rc;
+
+	printf("== the map of the storage bitmap leads to a file\n");
+	CHECK(sh("cp clean.img u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(add_file(&dom, 0, 20, S_IFREG | 0644U, 5, "file\n", true) ==
+	    ADVFS_E_OK);
+	CHECK(add_file(&dom, 1, 21, S_IFREG | 0644U, 5, "next\n", true) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK);
+	xr = advfs_rec_find(&pg.bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	/* Also with a second page, as the bitmap of a larger volume has */
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(2);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK);
+	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp u.img w.img") == 0);
+	CHECK(fsck("-p u.img") == 4);
+	CHECK(sh("cmp u.img w.img") == 0);
+	rc = fsck("-y u.img");
+	CHECK(rc == 1 || rc == 4);
+	CHECK(sh("mkdir sm") == 0);
+	CHECK(fsck("-S sm u.img") == 0);
+	CHECK(sh("cat sm/lost+found/*20 sm/lost+found/*21") == 0);
+	CHECK(strcmp(out, "file\nnext\n") == 0);
+
+	printf("== a damaged record in front of a chain of extents\n");
+	CHECK(sh("cp clean.img u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(add_file(&dom, 0, 20, S_IFREG | 0644U, 2 * ADVFS_PGSZ, "file\n",
+	    true) == ADVFS_E_OK);
+	CHECK(add_file(&dom, 1, 21, S_IFREG | 0644U, 5, "next\n", true) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	mc = &pg.bsMCA[2];
+	memset(mc, 0, sizeof(*mc));
+	mc->tag = pg.bsMCA[0].tag;
+	mc->linkSegment = ADVFS_W16(1);
+	xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+	xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+	xx->xCnt = ADVFS_W16(1);
+	xx->bsXA[0].bfPage = ADVFS_W32(2);
+	xx->bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->chainVdIndex = ADVFS_W32(1);
+	xr->chainMCId.page = PAGE;
+	xr->chainMCId.cell = 2;
+	xr->firstXtnt.mcellCnt = ADVFS_W16(2);
+	xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(BLK + 40U);
+	pg.nextfreeMCId.cell = 3;
+	pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - 3U);
+	memset(page, 'b', sizeof(page));
+	rc = advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 40U, 1, true);
+	rc |= advfs_dom_write(&dom, 1, BLK + 40U, page);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
+	CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 2);
+	advfs_file_close(&f);
+	/* The size of the record is damaged now */
+	memcpy(&hdr, pg.bsMCA[0].bsMR0, sizeof(hdr));
+	hdr.bCnt = 8;
+	memcpy(pg.bsMCA[0].bsMR0, &hdr, sizeof(hdr));
+	rc = advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp u.img w.img") == 0);
+	CHECK(fsck("-p u.img") == 4);
+	CHECK(sh("cmp u.img w.img") == 0);
+	CHECK(fsck("-y u.img") == 1);
+	CHECK(fsck("--strict u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(advfs_file_open(&dom, 21, &f) == ADVFS_E_OK);
+	CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
+	advfs_file_close(&f);
+	advfs_dom_close(&dom);
+}
+
 int
 main(void)
 {
@@ -1135,6 +1239,7 @@ main(void)
 	CHECK(sh(cmd) == 0);
 	test_no_root();
 	test_tags();
+	test_maps();
 
 	printf("== a volume of Tru64\n");
 	poke(1, 9564 - ADVFS_PGSZ, MSFS_MAGIC, 4);

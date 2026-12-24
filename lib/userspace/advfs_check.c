@@ -2434,6 +2434,9 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 {
 	const advfs_run_t x = f->map.run[r];
 	const struct volst *s = vol_st(ck, x.vd);
+	/* Only the replay and the repairs of a directory change its pages.  The
+	 * data of a file changes with the metadata that has the same block. */
+	const bool dir = ck->tag[f->tag.num].state == T_DIR;
 	bool clash = false, cut = false;
 	advfs_run_t *old = f->map.run;
 	uint32_t b, to = 0, nrun = f->map.nrun;
@@ -2455,7 +2458,7 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 		} else {
 			for (b = 0; b < x.cnt && rc == ADVFS_E_OK; b++)
 				rc = advfs_dom_copy(ck->dom, x.vd, x.blk + b,
-				    to + b);
+				    to + b, !dir);
 			if (rc == ADVFS_E_OK)
 				f->map.run[r].blk = to;
 		}

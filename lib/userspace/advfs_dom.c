@@ -38,6 +38,7 @@ struct advfs_ovl {
 	uint32_t	  blk;
 	uint32_t	  src;
 	uint8_t		 *data;		/* NULL: the content of src */
+	bool		  copy;		/* the disk does not have it yet */
 };
 
 /* What an entry was before a change */
@@ -47,6 +48,7 @@ struct advfs_undo {
 	uint32_t	   blk;
 	uint32_t	   src;
 	uint8_t		  *data;
+	bool		   copy;
 	bool		   absent;
 };
 
@@ -122,6 +124,7 @@ ovl_change(advfs_dom_t *dom, advfs_volume_t *v, uint32_t blk)
 		u->blk = blk;
 		u->src = o->src;
 		u->data = o->data;
+		u->copy = o->copy;
 		u->absent = absent;
 		u->next = dom->undo;
 		dom->undo = u;
@@ -166,6 +169,7 @@ advfs_dom_undo(advfs_dom_t *dom)
 			free(o->data);
 			o->data = u->data;
 			o->src = u->src;
+			o->copy = u->copy;
 			if (u->absent) {
 				*op = o->next;
 				free(o);
@@ -230,7 +234,8 @@ advfs_dom_write(advfs_dom_t *dom, uint32_t vd, uint32_t blk, const void *buf)
 }
 
 int
-advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst)
+advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst,
+    bool disk)
 {
 	advfs_volume_t *v = advfs_dom_vol(dom, vd);
 	uint8_t page[ADVFS_PGSZ];
@@ -242,9 +247,15 @@ advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst)
 	from = ovl_find(v, src);
 	if ((from != NULL && (from->data != NULL || from->src != src)) ||
 	    ovl_find(v, dst) != NULL) {
-		rc = advfs_dom_read(dom, vd, src, page);
-		return rc != ADVFS_E_OK ? rc :
-		    advfs_dom_write(dom, vd, dst, page);
+		/* One that is a copy itself is not on the disk */
+		rc = disk && from != NULL && !from->copy ?
+		    vol_read_raw(v, src, page) :
+		    advfs_dom_read(dom, vd, src, page);
+		if (rc == ADVFS_E_OK)
+			rc = advfs_dom_write(dom, vd, dst, page);
+		if (rc == ADVFS_E_OK)
+			ovl_find(v, dst)->copy = true;
+		return rc;
 	}
 	if (from == NULL && ovl_change(dom, v, src) == NULL)
 		return ADVFS_E_NOMEM;
@@ -252,6 +263,7 @@ advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst)
 	if (o == NULL)
 		return ADVFS_E_NOMEM;
 	o->src = src;
+	o->copy = true;
 	return ADVFS_E_OK;
 }
 

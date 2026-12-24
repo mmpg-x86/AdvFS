@@ -199,8 +199,10 @@ bool advfs_dom_complete(advfs_dom_t *dom);
 int  advfs_dom_read(advfs_dom_t *dom, uint32_t vd, uint32_t blk, void *buf);
 int  advfs_dom_write(advfs_dom_t *dom, uint32_t vd, uint32_t blk,
     const void *buf);
-/* Give block dst the content that src has on the disk */
-int  advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst);
+/* Give block dst the content of src.  With disk that is what src has on the
+ * disk, even if it was changed as a page of something else. */
+int  advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst,
+    bool disk);
 int  advfs_dom_commit(advfs_dom_t *dom);
 void advfs_dom_discard(advfs_dom_t *dom);
 /*
