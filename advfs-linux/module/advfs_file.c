@@ -358,13 +358,13 @@ const struct file_operations advfs_file_fops = {
 	.mmap        = advfs_file_mmap,
 	.fsync       = advfs_fsync,
 	.splice_read    = filemap_splice_read,
+	.splice_write   = iter_file_splice_write,
 	.fallocate      = advfs_fallocate,
 	.unlocked_ioctl = advfs_ioctl,
 	.compat_ioctl   = advfs_ioctl,
 };
 
 const struct inode_operations advfs_file_iops = {
-	.getattr  = simple_getattr,
 	.setattr  = advfs_setattr,
 	.fiemap   = advfs_fiemap,
 };
@@ -391,5 +391,4 @@ static const char *advfs_get_link(struct dentry *dentry, struct inode *inode,
 
 const struct inode_operations advfs_symlink_iops = {
 	.get_link = advfs_get_link,
-	.getattr  = simple_getattr,
 };
