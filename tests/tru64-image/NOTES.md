@@ -1,0 +1,144 @@
+# Test images in the Tru64 AdvFS layout
+
+## Purpose and independence
+
+`tru64fs.py` writes file domains in the original Tru64 on-disk layout,
+versions 3 and 4, and version 2 as far as the number in the BMT pages goes:
+Tru64 raises it to 3 in page 0 only (`bs_domain.c`), and accepts the 2 in the
+others (`check_BMT_pg` in `bs_bmt_util.c`). `mktru64.py` defines the test cases. `check.py` checks an
+image against itself. Each image comes with listings, so that the output of a
+separately written reader can be compared with them.
+
+The only source for the layout is the HP code in `advfs-bsd/legacy-msfs/dist`
+(called `dist` below). The generator must stay independent of the readers:
+do not read any Tru64 reader code, or its tests, when changing it, and do not
+change it to agree with a reader unless `dist` supports the change. A mistake
+on one side then shows as a difference.
+
+These images are not real Tru64 volumes. What they share with real ones was
+checked, see "Compared with real volumes".
+
+## Usage
+
+    mktru64.py [-l] directory [case ...]
+    check.py volume-1 [volume-2 ...]
+
+`mktru64.py -l` lists the case names. Without case names all cases are made.
+The directory is created if needed, and existing images are overwritten. Each
+volume is a 64 MB sparse file.
+
+`check.py` takes all volumes of one domain, in order. It prints the number of
+file sets and files and exits 0, or prints what failed and exits 1. Both
+programs exit 16 on wrong usage.
+
+`check.py` shares the constants and assumptions of the writer. It shows that
+an image is consistent with itself, not that the layout is right. It does not
+replay the log.
+
+## Cases
+
+Each case exists as `v3-NAME` and `v4-NAME`.
+
+| NAME      | Contents |
+|-----------|----------|
+| basic     | Empty, small and large files, directories, mode bits |
+| frags     | Every frag size over many groups; freed slots used again |
+| sparse    | Holes at the start, middle and end; a file that is only a hole |
+| extents   | Two files grown in turns, 3 to 400 extents each |
+| dirs      | Long names, many entries and links, removed entries, a page without names, deep path |
+| special   | Symbolic links, device nodes, fifo, socket, hard links |
+| proplists | Property lists from empty values to several mcells |
+| sets      | Two file sets with mcells in the same pages |
+| tags      | More than one tag page, freed tags, a grown BMT |
+| volumes   | Two volumes, two file sets, files with storage on both |
+| clone     | A file set, its clone, and changes after the clone was made |
+| dirtylog  | Last changes only in the log; the volume is still mounted |
+
+## Output files
+
+`CASE.img`, or `CASE.1.img` and `CASE.2.img` for `volumes`, are the volumes.
+`CASE.SET.list` is written for each file set. It is sorted and has one line
+per path, including `/`, `/.tags` and the quota files:
+
+    path|type|mode|uid|gid|size|nlink|mtime|rdev or link target|md5
+
+- `type` is `d`, `f`, `l`, `b`, `c`, `p` or `s`.
+- `mode` is the permission bits as four octal digits.
+- `mtime` is `sec.usec`.
+- The next field is `major:minor` for `b` and `c`, the target for `l`, and
+  empty otherwise.
+- `md5` is the checksum of the content of a regular file, empty otherwise.
+
+`CASE.SET.xattr` is written only if the set has property lists. It has sorted
+lines `path: name=0xhex`.
+
+`dirtylog` has two listings. `CASE.dirty.list` is the state expected after
+recovery: `/one`, `/dir` and `/dir/sub/large` have a new mode and uid.
+`CASE.dirty.norecovery.list` is the state without recovery. No recovery has
+been run on these images to confirm the first one.
+
+## Where the sources leave something open
+
+References are `file:line` in `dist`.
+
+| Question | Reading used | Rests on |
+|----------|--------------|----------|
+| Quota file format | One page of zeros, as if nothing was used | No source found: `msfs/fs_quota.h` is empty, and `quota_files_init()`, called at `fs/fs_dir_init.c:557`, is not there. For real files see below |
+| `quotaStatus` | `QSTS_DEFAULT` without `QUOTA_ON` and the two `QUOTA_EN` bits; version 4 adds `QSTS_LARGE_LIMITS` | `fs/fs_dir_init.c:471-474`, `msfs/ms_osf.h:164-181`; the bits that are off: volumes of Tru64 5.1B |
+| Quota grace times | 0 | Volumes of Tru64 5.1B |
+| `rdev` | `major << 20 \| minor` | No source found: `makedev()` is used (`fs/fs_create.c:434`) but not defined |
+| Width of `time_t` | 32 bits | Comment at `bsIdT`: `struct timeval` is 64 bits, `msfs/bs_public.h:70` |
+| File that begins with a hole | First extents `{0,-1},{n,-1}` | `bs/bs_create.c:650-655`, `bs/bs_stg.c:4123-4140`, `msfs/bs_ods.h:324` |
+| Storage starts on another volume | First record has `xCnt` 1 with `{0,-1}`, then the chain | `bs/bs_create.c:650-655`, `bs/bs_stg.c:3423` and `3520-3557` |
+| Index file name hash | `char` is signed | Hash: `bs/bs_index.c:909-929`, plain `char`. That `char` is signed on Alpha: no source found |
+| `pl_namelen` | Includes the NUL | `osf/msfs_proplist.c:963-966` |
+| Clean log | Volume state is dismounted and `crashRedo` of the last record points to itself | `msfs/bs_public.h:557`, `bs/bs_domain.c:4608`, `bs/ms_logger.c:1361-1372`, `bs/ftx_recovery.c:451` |
+| `.tags` | Holds only `.` and `..` | `fs/fs_dir_init.c:546-550` |
+| Copy on write for clones | One page at a time; the source copies up to 32 | `bs/bs_bitfile_sets.c:6593-6641` |
+| `bs_bfs_clone()` | Copies `fragGrps`, not `freeFragGrps` | `bs/bs_bitfile_sets.c:5095-5096` |
+| Removing a directory entry | Merges with free neighbours in the same 512 bytes | `fs/fs_dir_lookup.c:1920` and `2075` |
+| BMT growth | `bmtXtntPgs` is 128 | `msfs/bs_bmt.h:32`, `bs/bs_init.c:570-571`, `bs/bs_bmt_util.c:2527` |
+| Transaction ids, `fsDev`, domain ids, dates | Invented | Fields only: `bs/ftx_routines.c:398-402`, `msfs/bs_ods.h:490`, `msfs/bs_public.h:70` |
+
+## Where the images differ from what the source would build
+
+- Index trees are built in bulk, 300 entries per node. The source converts a
+  one page directory into one node (`bs/bs_index.c:4286`), then inserts single
+  entries and splits a full node of 510 (`bs/bs_index.c:1478`,
+  `msfs/bs_index.h:264`).
+- Clones are copied page by page, see the table above.
+
+## Compared with real volumes
+
+On 2026-12-24 `check.py` was run on volumes that Tru64 UNIX 5.1B made: a single
+volume, a file set with a clone, and a domain of two volumes, each in versions 3
+and 4. They are the test volumes of https://github.com/aspann/advfs-fuse. They
+hold Tru64 software, so nothing from them is in this repository, and nothing may
+be added.
+
+All six pass every check, without a change of `check.py`: the reserved files,
+free lists, storage bitmaps, tag directories, extent maps with their chains,
+frag groups, directories and the clone. The content of all files with a recorded
+`cksum` is right too, also in the clone.
+
+The volumes have no index files, property lists, symbolic links, devices or logs
+that need recovery, and their files are not striped. For these the sources are
+the only proof, and for the split of `rdev` there is none.
+
+What was different, and what was done:
+
+- Quota files are not empty. The entry of id 0 is at the start of the file, with
+  the KB in use at byte 8 and the number of files at byte 20 in version 3, both
+  32 bits, and at bytes 16 and 32 in version 4. So an entry seems to have 32
+  bytes in version 3, and larger fields in version 4. The images here still have
+  zeros.
+- The quota record has no grace times, and other status bits. Changed.
+- `mcellCnt` is 0 for the file with the boot blocks and the superblock. Changed.
+- Unused extents behind `xCnt` can have old content. A reader must not look at
+  them.
+
+## Not covered
+
+- Striped files.
+- Version 0 frag groups.
+- Deleting a file that a clone still shares. `unlink()` asserts against it.
