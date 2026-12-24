@@ -10,10 +10,16 @@
 #
 # Usage:
 #   scripts/qemu-xfstests.sh [-j VMs] [-t seconds] [-s size] [-o results-dir] \
-#       <bzImage> <advfs.ko> -g <group> | generic/NNN... | tests/vm/NAME.sh...
+#       [-d partition]... <bzImage> <advfs.ko> -g <group> | generic/NNN... | tests/vm/NAME.sh...
 #
 # tests/vm has tests of our own. They run in the same VM in place of xfstests
 # and pass if they exit with 0.
+#
+# -d takes a partition for the disks of the guests, ALL OF WHICH IS OVERWRITTEN,
+# instead of image files. With more than one -d the VMs are spread over them. The
+# label of the partition must start with "advfs-", and the user needs write
+# access to it, for example with setfacl. Discards and cache flushes of the
+# guest go to the drive.
 #
 # results-dir/summary.txt has one line per test: result, seconds, test.
 #   pass, fail, notrun   as reported by ./check
@@ -40,14 +46,16 @@ JOBS=16
 LIMIT=300
 SIZE=1G
 OUT=
+DISKS=()
 die() { echo "qemu-xfstests: $*" >&2; exit 2; }
 
-while getopts j:t:s:o: opt; do
+while getopts j:t:s:o:d: opt; do
 	case $opt in
 	j) JOBS=$OPTARG ;;
 	t) LIMIT=$OPTARG ;;
 	s) SIZE=$OPTARG ;;
 	o) OUT=$OPTARG ;;
+	d) DISKS+=("$OPTARG") ;;
 	*) die "bad option" ;;
 	esac
 done
@@ -74,6 +82,25 @@ else
 	TESTS=("$@")
 fi
 [ ${#TESTS[@]} -gt 0 ] || die "no tests selected"
+
+# Every VM has a slice of a partition: test and scratch device, then the log
+# of dm-log-writes
+LOG_SIZE=$((16 << 30))
+SLICE=$((2 * $(numfmt --from=iec "$SIZE") + LOG_SIZE))
+DISK_LIST=
+for d in "${DISKS[@]}"; do
+	dev=$(realpath "$d")
+	[ -b "$dev" ] && [ -w "$dev" ] || die "$d is not a block device that you can write to"
+	case $(lsblk -dno PARTLABEL "$dev") in
+	advfs-*) ;;
+	*) die "$d: the partition label does not start with advfs-" ;;
+	esac
+	[ -z "$(lsblk -no MOUNTPOINTS "$dev" | tr -d '[:space:]')" ] || die "$d is mounted"
+	[ -z "$(ls "/sys/class/block/${dev##*/}/holders")" ] || die "$d is in use"
+	n=$(((JOBS + ${#DISKS[@]} - 1) / ${#DISKS[@]}))
+	[ "$(lsblk -bdno SIZE "$dev")" -ge $((n * SLICE)) ] || die "$d is too small for $n VMs"
+	DISK_LIST+=" $dev"
+done
 
 OUT=${OUT:-$DATA_DIR/results/qemu-xfstests-$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT" "$DATA_DIR/qemu"
@@ -119,7 +146,8 @@ cp "$WORK/xfstests/common/rc" "$I/opt/xfstests-rc"
 # xfstests would wait for udevd to report them and then fail the test.
 printf '#!/bin/sh\nexit 0\n' > "$I/opt/advfs/udevadm"
 chmod +x "$I/opt/advfs"/{fsck.advfs,mkfs.advfs,udevadm}
-for m in dm-bufio dm-flakey dm-snapshot; do
+for m in dm-bufio dm-flakey dm-snapshot dm-persistent-data dm-bio-prison \
+    dm-thin-pool; do
 	f=$(find "$BUILD/drivers/md" -name "$m.ko" -print -quit 2>/dev/null)
 	[ -z "$f" ] || cp "$f" "$I/opt/"
 done
@@ -149,6 +177,7 @@ export FSTYP=advfs
 export TEST_DEV=/dev/vda
 export TEST_DIR=/mnt/test
 export SCRATCH_DEV=/dev/vdb
+export LOGWRITES_DEV=/dev/vdc
 export SCRATCH_MNT=/mnt/scratch
 export RESULT_BASE=/tmp/results
 CONFIG
@@ -186,7 +215,8 @@ hostname advfs-vm
 ip link set lo up
 echo 1 > /proc/sys/kernel/panic_on_oops
 echo 60 > /proc/sys/kernel/hung_task_timeout_secs
-for m in dm-bufio dm-flakey dm-snapshot; do
+for m in dm-bufio dm-flakey dm-snapshot dm-persistent-data dm-bio-prison \
+    dm-thin-pool; do
 	[ ! -f /opt/$m.ko ] || insmod /opt/$m.ko 2>/dev/null
 done
 chown -R 2000:2000 /home/fsgqa
@@ -262,8 +292,30 @@ run_one() {
 	echo "$t" > "$d/test"
 	[ ! -f "$ROOT/$t" ] || cp "$ROOT/$t" "$d/script.sh"
 	echo "$LIMIT" > "$d/limit"
-	truncate -s "$SIZE" "$v/test.img" "$v/scratch.img"
-	# cache=unsafe: the images only have to survive the guest
+	local disks=() list=() dev start
+	read -ra list <<< "$DISK_LIST"
+	if [ ${#list[@]} -gt 0 ]; then
+		# SLOT comes from xargs, no other VM that runs has the same. QEMU
+		# locks the whole partition, so that has to be off
+		dev=${list[SLOT % ${#list[@]}]}
+		start=$((SLOT / ${#list[@]} * SLICE))
+		PATH=$PATH:/usr/sbin blkdiscard -f -o "$start" -l "$SLICE" "$dev" ||
+			echo "$1: no discard, the disks have old contents" >&2
+		local size=$(((SLICE - LOG_SIZE) / 2))
+		vm_disk() { # offset in the slice, size
+			disks+=(-drive "driver=raw,offset=$((start + $1)),size=$2,file.driver=host_device,file.filename=$dev,file.locking=off,file.aio=io_uring,if=virtio,cache=none,discard=unmap")
+		}
+		vm_disk 0 $size
+		vm_disk $size $size
+		vm_disk $((2 * size)) "$LOG_SIZE"
+	else
+		# cache=unsafe: the images only have to survive the guest
+		truncate -s "$SIZE" "$v/test.img" "$v/scratch.img"
+		truncate -s "$LOG_SIZE" "$v/writes.img"
+		for dev in test scratch writes; do
+			disks+=(-drive "file=$v/$dev.img,format=raw,if=virtio,cache=unsafe,discard=unmap")
+		done
+	fi
 	# shellcheck disable=SC2086 # ACCEL is several options
 	timeout -k 5 "$LIMIT" qemu-system-x86_64 \
 		$ACCEL -smp 2 -m 3072 \
@@ -273,8 +325,7 @@ run_one() {
 		-virtfs "local,path=/usr,mount_tag=usr,security_model=none,readonly=on,multidevs=remap" \
 		-virtfs "local,path=$XFSTESTS_DIR,mount_tag=xfstests,security_model=none,readonly=on" \
 		-virtfs "local,path=$d,mount_tag=out,security_model=none" \
-		-drive "file=$v/test.img,format=raw,if=virtio,cache=unsafe" \
-		-drive "file=$v/scratch.img,format=raw,if=virtio,cache=unsafe" \
+		"${disks[@]}" \
 		>"$d/qemu.log" 2>&1 || rc=$?
 	rm -rf "$v"
 	# The stack traces of the state dump before a timeout are no reports
@@ -303,6 +354,7 @@ run_one() {
 export -f run_one
 ACCEL="${QEMU_ACCEL[*]}"
 export ROOT OUT WORK SIZE LIMIT BZIMAGE XFSTESTS_DIR BUILD KO ACCEL
+export DISK_LIST SLICE LOG_SIZE
 
 {
 	echo "commit $(git describe --always --dirty --abbrev=12)"
@@ -310,11 +362,12 @@ export ROOT OUT WORK SIZE LIMIT BZIMAGE XFSTESTS_DIR BUILD KO ACCEL
 	echo "module $KO $(sha256sum < "$KO" | cut -c1-16)"
 	echo "tools $TOOLS $(sha256sum < "$TOOLS/fsck/fsck_advfs" | cut -c1-16)"
 	echo "accel $QEMU_ACCEL_NAME, $JOBS at a time, limit $LIMIT s"
+	echo "disks${DISK_LIST:- image files}"
 	echo "xfstests $(git -C "$XFSTESTS_DIR" describe --always 2>/dev/null)"
 } > "$OUT/run.txt"
 
 echo "Running ${#TESTS[@]} tests, $JOBS at a time, results in $OUT"
-printf '%s\n' "${TESTS[@]}" | xargs -P "$JOBS" -I{} bash -c 'run_one {}'
+printf '%s\n' "${TESTS[@]}" | xargs -P "$JOBS" --process-slot-var=SLOT -I{} bash -c 'run_one {}'
 sort -k3 "$OUT/summary.tmp" > "$OUT/summary.txt"
 rm -f "$OUT/summary.tmp"
 echo "== $(basename "$BUILD"), $(basename "$KO")"
