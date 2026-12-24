@@ -71,6 +71,7 @@ struct sv {
 	uint32_t	 nfiles, nbad;
 	uint32_t	 npriv;		/* files that lost set-id bits */
 	bool		 priv;		/* the current one did */
+	uint64_t	 room;		/* blocks that may still be copied */
 	uint32_t	 depth;
 	bool		 is_root;	/* may set owners */
 	int		 top;		/* the target directory */
@@ -337,7 +338,7 @@ find_name(struct sv *sv, uint32_t num)
 	return n;
 }
 
-/* Remember where a file with several names went */
+/* Remember where a file went.  It can have more names than links. */
 static void
 keep_name(struct sv *sv, const advfs_file_t *f, const char *name)
 {
@@ -345,8 +346,7 @@ keep_name(struct sv *sv, const advfs_file_t *f, const char *name)
 	size_t len = strlen(name);
 
 	/* What is not in the tag directory can have the tag of another */
-	if (!f->has_attr || f->attr.nlink < 2 || f->tag.num >= sv->ntags ||
-	    find_name(sv, f->tag.num) != NULL)
+	if (f->tag.num >= sv->ntags || find_name(sv, f->tag.num) != NULL)
 		return;
 	n = malloc(sizeof(*n) + len + 1U);
 	if (n == NULL)
@@ -683,6 +683,14 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 		return ADVFS_E_OK;
 	}
 
+	/* Damaged maps can all lead to the same blocks */
+	if (f->map.nblks > sv->room) {
+		(void)seen(sv, num, true);
+		bad(sv, name, num, "left out: the files have far more data "
+		    "than the volumes");
+		return ADVFS_E_OK;
+	}
+	sv->room -= f->map.nblks;
 	fd = openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
 	if (fd < 0) {
 		bad(sv, name, num, "%s", strerror(errno));
@@ -700,6 +708,11 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	} else if (rc != ADVFS_E_OK)
 		bad(sv, name, num, "writing: %s", strerror(errno));
 	copy_meta(sv, f, fd, dfd, name);
+	/* The disk can be full, or fail, only when the data gets there */
+	if (rc == ADVFS_E_OK && fsync(fd) != 0) {
+		bad(sv, name, num, "writing: %s", strerror(errno));
+		rc = ADVFS_E_IO;
+	}
 	if (close(fd) != 0 && rc == ADVFS_E_OK) {
 		bad(sv, name, num, "writing: %s", strerror(errno));
 		rc = ADVFS_E_IO;
@@ -969,9 +982,9 @@ copy_unnamed(struct sv *sv, int top)
 	return rc;
 }
 
-/* *mode: what it had, if it was there already */
+/* *made: it was not there.  *mode: what it had. */
 static int
-open_target(const char *dir, mode_t *mode)
+open_target(const char *dir, mode_t *mode, bool *made)
 {
 	struct dirent *de;
 	struct stat st;
@@ -991,7 +1004,8 @@ open_target(const char *dir, mode_t *mode)
 	}
 	memcpy(path, dir, len);
 	path[len] = '\0';
-	if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
+	*made = mkdir(dir, 0700) == 0;
+	if (!*made && errno != EEXIST) {
 		fprintf(stderr, "%s: %s\n", dir, strerror(errno));
 		free(path);
 		return -1;
@@ -1057,7 +1071,7 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	advfs_jrnl_t j;
 	advfs_file_t root;
 	struct sv_name *n;
-	bool have_root;
+	bool have_root, made;
 	mode_t mode;
 	uint32_t i;
 	int top, rc;
@@ -1091,7 +1105,7 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	}
 	advfs_jrnl_free(&j);
 
-	top = open_target(dir, &mode);
+	top = open_target(dir, &mode, &made);
 	if (top < 0) {
 		rc = ADVFS_E_IO;
 		goto out;
@@ -1118,6 +1132,9 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 		goto out;
 	}
 	sv.ndir = 1;
+	/* Some files can share blocks by mistake, but not all of them */
+	for (i = 0; i < dom->nvol; i++)
+		sv.room += 2ULL * dom->vol[i].pgs;
 
 	rc = open_tag(&sv, ADVFS_TAG_ROOT, &root);
 	if (rc != ADVFS_E_OK) {
@@ -1135,10 +1152,15 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	if (rc == ADVFS_E_OK)
 		rc = copy_unnamed(&sv, top);
 	finish_dirs(&sv);
-	if (have_root)
+	/* A directory of the caller stays as it was */
+	if (have_root && made)
 		copy_meta(&sv, &root, top, -1, "/");
-	if (!have_root || !root.has_attr)
+	if (!made || !have_root || !root.has_attr)
 		(void)fchmod(top, mode);
+	if (fsync(top) != 0 && errno != EINVAL && rc == ADVFS_E_OK) {
+		bad(&sv, "/", ADVFS_TAG_ROOT, "writing: %s", strerror(errno));
+		rc = ADVFS_E_IO;
+	}
 	if (have_root)
 		advfs_file_close(&root);
 	close(top);

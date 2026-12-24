@@ -22,10 +22,13 @@ int advfs_file_copy(advfs_dom_t *dom, const advfs_file_t *f, int fd,
 
 /*
  * Copy everything that can be read to a new directory, or an empty one of the
- * caller.  Files
- * without a name, or with one in a directory that is lost, go to
- * lost+found there.  Set-id bits and file capabilities are left out, as the
- * volume does not have to be from a system that is trusted here.
+ * caller.  Files without a name, or with one in a directory that is lost, go
+ * to lost+found there.
+ *
+ * Files and directories get the mode, times, ACLs and extended attributes that
+ * they have on the volume, and for root also the owner; a directory of the
+ * caller keeps its own.  Set-id bits and file capabilities are left out, as
+ * the volume does not have to be from a system that is trusted here.
  *
  * The journal is replayed in memory for this, and all changes in memory are
  * dropped at the end; so there must be none before, and no savepoint.  The

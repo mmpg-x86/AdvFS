@@ -19,7 +19,7 @@ IMAGES_DIR       ?= $(abspath ../images)
 TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_replay test_layout test_corrupt \
                     test_lib test_regress_001 test_bmtr_fs_stat test_dom \
-                    test_check
+                    test_check test_salvage
 
 .PHONY: check clean all fixtures
 
@@ -94,6 +94,10 @@ test_regress_001: test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
 
 test_check: test_check.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_check.c $(LIBU) $(LIBA)
+
+test_salvage: test_salvage.c $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -DMKFS_PATH='"$(MKFS_PATH)"' -o $@ test_salvage.c \
+	    $(LIBU) $(LIBA)
 
 test_bmtr_fs_stat: test_bmtr_fs_stat.c
 	$(CC) $(CFLAGS) -o $@ test_bmtr_fs_stat.c
