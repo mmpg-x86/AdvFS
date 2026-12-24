@@ -240,6 +240,17 @@ PASSWD
 awk -F: '{ print $1 ":x:" $3 ":" }' "$I/etc/passwd" > "$I/etc/group"
 printf 'sys:x:3:\nbin:x:2:\n' >> "$I/etc/group"
 awk -F: '{ print $1 ":*:20000:0:99999:7:::" }' "$I/etc/passwd" > "$I/etc/shadow"
+# Programs that tests start by the hundred, with their libraries. The guest has
+# them in memory: 9p gets stuck when so many processes open files at once.
+for f in bash dash sh awk mawk gawk basename cat chmod chown cmp cp cut date dd \
+    diff dirname env expr find getopt grep head id ln ls md5sum mkdir mkfifo \
+    mktemp mount mv od pgrep pkill ps readlink realpath rm rmdir sed seq sleep \
+    sort stat sync tail tee timeout touch tr truncate umount uniq wc xargs; do
+	[ -x "/usr/bin/$f" ] || continue
+	echo "/usr/bin/$f"
+	# A script has none
+	ldd "/usr/bin/$f" 2>/dev/null | grep -oE '/[^ ]+' | sed 's|^/lib|/usr/lib|' || true
+done | sort -u > "$I/opt/in-memory"
 echo advfs-vm > "$I/etc/hostname"
 printf '127.0.0.1 localhost advfs-vm\n' > "$I/etc/hosts"
 ln -s /proc/mounts "$I/etc/mtab"
@@ -272,8 +283,13 @@ $B ln -sf /proc/self/fd/1 /dev/stdout
 $B ln -sf /proc/self/fd/2 /dev/stderr
 P=trans=virtio,version=9p2000.L,msize=262144
 $B mount -t 9p -o ro,cache=loose,$P usr /usr || $B poweroff -f
-$B mount -t 9p -o ro,cache=loose,$P xfstests /xfstests || $B poweroff -f
 $B insmod /opt/overlay.ko
+while read -r f; do
+	$B mkdir -p "/run/usr/${f%/*}"
+	$B cp -L "$f" "/run/usr/$f"
+done < /opt/in-memory
+$B mount -t overlay -o ro,lowerdir=/run/usr/usr:/usr overlay /usr || $B poweroff -f
+$B mount -t 9p -o ro,cache=loose,$P xfstests /xfstests || $B poweroff -f
 $B mkdir -p /tmp/ovl/upper /tmp/ovl/work
 $B mount -t overlay -o lowerdir=/xfstests,upperdir=/tmp/ovl/upper,workdir=/tmp/ovl/work \
     overlay /xfstests || $B poweroff -f
@@ -302,6 +318,9 @@ if grep -q advfs_atomic /proc/cmdline; then
 	while ! [ -b /dev/sda -a -b /dev/sdb ]; do sleep 0.1; done
 	sed -i 's,/dev/vda,/dev/sda,; s,/dev/vdb,/dev/sdb,' /etc/xfstests.config
 fi
+# This one writes as much as it can for 20 s, and must not fill the file system
+[ "$(cat /out/test)" != generic/795 ] ||
+	sed -i 's,/dev/vdb,/dev/vdc,; /LOGWRITES/d' /etc/xfstests.config
 . /etc/xfstests.config
 insmod /opt/advfs.ko && mkfs.advfs $TEST_DEV >/tmp/mkfs.log 2>&1 &&
     mount -t advfs $TEST_DEV /mnt/test && umount /mnt/test ||
