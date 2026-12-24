@@ -135,13 +135,14 @@ cat > "$I/opt/advfs/fsck.advfs" <<'FSCK'
 #!/bin/bash
 exec /opt/advfs/fsck_advfs "${@: -1}"
 FSCK
-# What xfstests has to know about AdvFS. The patched file is mounted over the
-# original in the guest.
+# What xfstests has to know about AdvFS. The patched files are mounted over
+# the originals in the guest.
 mkdir -p "$WORK/xfstests/common"
-cp "$XFSTESTS_DIR/common/rc" "$WORK/xfstests/common/rc"
+cp "$XFSTESTS_DIR"/common/{log,rc} "$WORK/xfstests/common/"
 patch -s -d "$WORK/xfstests" -p1 < "$ROOT/tests/xfstests-advfs.patch" ||
 	die "tests/xfstests-advfs.patch does not apply to $XFSTESTS_DIR"
-cp "$WORK/xfstests/common/rc" "$I/opt/xfstests-rc"
+mkdir -p "$I/opt/xfstests"
+cp "$WORK/xfstests/common"/{log,rc} "$I/opt/xfstests/"
 # There is no udevd in the guest. dmsetup makes the device nodes itself, but
 # xfstests would wait for udevd to report them and then fail the test.
 printf '#!/bin/sh\nexit 0\n' > "$I/opt/advfs/udevadm"
@@ -205,7 +206,9 @@ $B insmod /opt/overlay.ko
 $B mkdir -p /tmp/ovl/upper /tmp/ovl/work
 $B mount -t overlay -o lowerdir=/xfstests,upperdir=/tmp/ovl/upper,workdir=/tmp/ovl/work \
     overlay /xfstests || $B poweroff -f
-$B mount --bind /opt/xfstests-rc /xfstests/common/rc || $B poweroff -f
+for f in log rc; do
+	$B mount --bind /opt/xfstests/$f /xfstests/common/$f || $B poweroff -f
+done
 $B mount -t 9p -o $P out /out || $B poweroff -f
 export PATH=/opt/advfs:/usr/sbin:/usr/bin HOME=/root TERM=dumb
 export HOST_OPTIONS=/etc/xfstests.config

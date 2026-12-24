@@ -1,3 +1,26 @@
+--- a/common/log
++++ b/common/log
+@@ -265,6 +265,11 @@
+     ext4)
+         dirty=$(_scratch_ext4_logstate)
+         ;;
++    advfs)
++        /opt/advfs/fsck_advfs -n $SCRATCH_DEV | tee -a $seqres.full | \
++            grep -q "was not unmounted"
++        dirty=$((1 - $?))
++        ;;
+     *)
+         ;;
+     esac
+@@ -536,6 +541,8 @@
+ 		_notrun "This test requires dumpe2fs utility."
+ 	fi
+ 	;;
++    advfs)
++	;;
+     *)
+         _notrun "$FSTYP does not support log state probing."
+         ;;
 --- a/common/rc
 +++ b/common/rc
 @@ -1425,6 +1425,9 @@
@@ -10,3 +33,21 @@
  	*)
  		_notrun "Filesystem $FSTYP not supported in _scratch_mkfs_sized"
  		;;
+@@ -2826,7 +2829,7 @@
+ 	xfs)
+ 		_xfs_timestamp_range "$device"
+ 		;;
+-	btrfs)
++	btrfs|advfs)
+ 		echo "$s64min $s64max"
+ 		;;
+ 	overlay)
+@@ -5975,7 +5978,7 @@
+ # fs labels, and extended attribute names) as raw byte sequences.
+ _require_names_are_bytes() {
+         case "$FSTYP" in
+-        ext2|ext3|ext4|f2fs|xfs|btrfs)
++        ext2|ext3|ext4|f2fs|xfs|btrfs|advfs)
+ 		# do nothing
+ 	        ;;
+ 	*)
