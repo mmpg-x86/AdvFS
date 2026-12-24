@@ -119,6 +119,10 @@ kern_flush(void *ctx)
 	 * still sit in a volatile device cache, so flush that as well. */
 	if (sync_blockdev(kc->bdev) || blkdev_issue_flush(kc->bdev))
 		return ADVFS_E_IO;
+	/* The error of a write that nobody waited for goes to who syncs the
+	 * device first, and that can have been another program */
+	if (filemap_check_wb_err(kc->bdev->bd_mapping, kc->wb_err))
+		return ADVFS_E_IO;
 	return ADVFS_E_OK;
 }
 
@@ -128,6 +132,9 @@ advfs_io_kern_init(advfs_io_ops_t *io, struct advfs_kern_ctx *kc,
 {
 	kc->sb = sb;
 	kc->bdev = bdev;
+	/* Older errors are not ours */
+	kc->wb_err = 0;
+	errseq_check_and_advance(&bdev->bd_mapping->wb_err, &kc->wb_err);
 	io->read  = kern_read;
 	/* A read-only mount still replays the log, and can become writable
 	 * later, unless the device cannot be written to */

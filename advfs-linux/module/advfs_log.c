@@ -284,15 +284,19 @@ static int advfs_log_flush(struct advfs_sb_info *sbi)
  * After an I/O error the log has a page missing, or a commit record that may
  * or may not be on disk, and with it a transaction that the caller is about
  * to drop from memory. Only recovery can tell which, so nothing more goes
- * into this log, and no clean marker either. Caller MUST hold j->log_lock.
+ * into this log, and no clean marker either. The same if a page of the
+ * metadata was not written: the buffer cache does not try again, and only the
+ * log still has it. Caller MUST hold j->log_lock.
  */
 static void advfs_log_abort(struct advfs_sb_info *sbi)
 {
 	struct advfs_journal *j = &sbi->journal;
 
-	if (!j->failed)
-		pr_err("journal write failed, no further changes until the next mount\n",
+	if (!j->failed) {
+		pr_err("writing the journal or metadata failed, no further changes until the next mount\n",
 		    sbi->sb->s_id);
+		advfs_report_error(sbi->sb, -EIO);
+	}
 	WRITE_ONCE(j->failed, true);
 }
 
@@ -504,9 +508,12 @@ static int advfs_log_checkpoint(struct advfs_sb_info *sbi)
 	int err;
 
 	err = advfs_log_write_batch(sbi);
-	if (!err)
-		err = advfs_log_flush(sbi);
-	if (!err)
+	if (err)
+		return err;
+	err = advfs_log_flush(sbi);
+	if (err)
+		advfs_log_abort(sbi);
+	else
 		j->stable_lsn = j->commit_lsn;
 	return err;
 }
@@ -791,6 +798,9 @@ int advfs_log_force(struct advfs_sb_info *sbi)
 			if (vol && vol->bdev && blkdev_issue_flush(vol->bdev))
 				err = -EIO;
 		}
+		/* Metadata can have been in that cache */
+		if (err)
+			advfs_log_abort(sbi);
 	}
 	advfs_log_unlock(sbi);
 	return err;

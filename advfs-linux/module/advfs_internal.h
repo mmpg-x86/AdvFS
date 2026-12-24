@@ -171,6 +171,7 @@ static inline int advfs_err_to_errno(int advfs_err)
 struct advfs_kern_ctx {
 	struct super_block *sb;
 	struct block_device *bdev;	/* per-volume block device */
+	errseq_t wb_err;	/* errors of its page cache before the mount */
 };
 
 /* lib/kernel/advfs_io_kern.c */
