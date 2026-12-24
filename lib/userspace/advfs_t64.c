@@ -1,0 +1,1785 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs_t64.c -- read the files of a domain made by Tru64 UNIX.
+ * See advfs_t64.h, and ods_tru64.h for the layout.
+ *
+ * What a file is made of:
+ *  - The tag directory of its fileset has the primary mcell for each tag.
+ *    Mcells are in the BMT of a volume, and more can be chained to one.
+ *  - Its last page can be a frag, some KB in a file that all files of the
+ *    fileset share.  Here this is a run on volume 0.
+ *  - The files of a clone share the mcells of the original until that changes.
+ *    After that their maps have the pages that were saved, and all others are
+ *    still those of the original.
+ *  - A file can be striped over volumes, with a map for each stripe.
+ *
+ * What is lost is looked for elsewhere.  Without the map of a BMT its pages
+ * are found by their headers.  Without a tag, a file is found by what its
+ * primary mcell says.
+ */
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "advfs/ods_tru64.h"
+#include "advfs/advfs_errno.h"
+#include "advfs_t64.h"
+
+#define NONE		ADVFS_XTNT_TERM
+#define PERM		ADVFS_PERM_HOLE_START
+/* The kernel module takes a longer chain for a loop, too */
+#define MAX_CHAIN	100000U
+
+static bool
+has_blk(uint32_t blk)
+{
+	return blk != NONE && blk != PERM;
+}
+
+static void __attribute__((format(printf, 2, 3)))
+bad(advfs_t64_t *t, const char *fmt, ...)
+{
+	va_list ap;
+
+	t->nbad++;
+	va_start(ap, fmt);
+	vfprintf(t->log, fmt, ap);
+	va_end(ap);
+	fputc('\n', t->log);
+}
+
+/* ------------------------------------------------------------------ */
+/* Blocks and mcells                                                  */
+/* ------------------------------------------------------------------ */
+
+static int
+bytes_read(const advfs_t64_t *t, uint32_t vd, uint64_t off, void *buf,
+    size_t len)
+{
+	const advfs_volume_t *v = advfs_dom_vol(t->dom, vd);
+
+	if (v == NULL)
+		return ADVFS_E_CORRUPT;
+	return v->io.read(v->io.ctx, off, buf, len) == 0 ? ADVFS_E_OK :
+	    ADVFS_E_IO;
+}
+
+/* A page of a file or bitfile.  ADVFS_E_CORRUPT: it has no block. */
+static int
+page_read(const advfs_t64_t *t, const advfs_map_t *map, uint32_t page,
+    void *buf)
+{
+	const advfs_run_t *r = advfs_map_run(map, page);
+
+	if (r == NULL || !has_blk(r->blk))
+		return ADVFS_E_CORRUPT;
+	return bytes_read(t, r->vd, (r->blk + (uint64_t)(page - r->page) *
+	    ADVFS_T64_PG_BLKS) * ADVFS_BS_BLKSIZE, buf, ADVFS_PGSZ);
+}
+
+/* An mcell of a file, or with rsvd one of a reserved bitfile */
+static int
+cell_read(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *c,
+    advfs_mcell_t *mc)
+{
+	const advfs_volume_t *v = advfs_dom_vol(t->dom, c->vd);
+	const bool own_bmt = t->version >= ADVFS_T64_RBMT_VERSION;
+	uint64_t blk = MSFS_RESERVED_BLKS;
+	const advfs_run_t *r;
+
+	if (v == NULL || c->cell >= ADVFS_BSPG_CELLS)
+		return ADVFS_E_CORRUPT;
+	/* What the first page says leads to the others */
+	if (c->page != 0 || (!rsvd && own_bmt)) {
+		r = advfs_map_run(&v->rsv[rsvd && own_bmt ? ADVFS_RSV_RBMT :
+		    ADVFS_RSV_BMT], c->page);
+		if (r == NULL || !has_blk(r->blk))
+			return ADVFS_E_CORRUPT;
+		blk = r->blk + (uint64_t)(c->page - r->page) *
+		    ADVFS_T64_PG_BLKS;
+	}
+	return bytes_read(t, c->vd, blk * ADVFS_BS_BLKSIZE +
+	    offsetof(advfs_bmt_page_t, bsMCA) + c->cell * sizeof(*mc), mc,
+	    sizeof(*mc));
+}
+
+/* The mcell behind mc.  False at the end of the chain. */
+static bool
+cell_next(const advfs_mcell_t *mc, advfs_cell_ref_t *c)
+{
+	c->vd = ADVFS_R16(mc->nextVdIndex);
+	c->page = mc->nextMCId.page;
+	c->cell = mc->nextMCId.cell;
+	return c->vd != 0;
+}
+
+/*
+ * Look for a record in the chain of a primary mcell, and leave the mcell that
+ * has it in *mc.  NULL if there is none, or if the chain is damaged in front
+ * of it; then *broken is set.
+ */
+static const void *
+chain_find(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
+    uint32_t type, size_t min, uint32_t *len, advfs_mcell_t *mc, bool *broken)
+{
+	advfs_cell_ref_t c = *prim;
+	uint32_t n, tag = 0;
+	const void *rec;
+
+	*broken = false;
+	for (n = 0; n < MAX_CHAIN; n++) {
+		if (cell_read(t, rsvd, &c, mc) != ADVFS_E_OK)
+			break;
+		if (n == 0)
+			tag = mc->tag.num;
+		else if (mc->tag.num != tag)
+			break;
+		rec = advfs_rec_find(mc, type, min, len);
+		if (rec != NULL)
+			return rec;
+		if (!cell_next(mc, &c))
+			return NULL;
+	}
+	*broken = true;
+	return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Extent maps                                                        */
+/* ------------------------------------------------------------------ */
+
+static int
+map_fail(advfs_map_t *map, enum advfs_map_err err, const char *why)
+{
+	map->err = err;
+	map->why = why;
+	return ADVFS_E_CORRUPT;
+}
+
+/* Runs come in ascending order, but for those of a striped file */
+static int
+run_add(advfs_map_t *map, uint32_t page, uint32_t cnt, uint32_t blk,
+    uint32_t vd)
+{
+	advfs_run_t *r;
+	uint32_t n;
+
+	if (map->nrun == map->nrun_alloc) {
+		n = map->nrun_alloc ? map->nrun_alloc * 2U : 4U;
+		r = realloc(map->run, n * sizeof(*r));
+		if (r == NULL) {
+			(void)map_fail(map, ADVFS_MAP_IO, "needs more memory");
+			return ADVFS_E_NOMEM;
+		}
+		map->run = r;
+		map->nrun_alloc = n;
+	}
+	r = &map->run[map->nrun++];
+	memset(r, 0, sizeof(*r));
+	r->page = page;
+	r->cnt = cnt;
+	r->blk = blk;
+	r->vd = vd;
+	if (has_blk(blk))
+		map->nblks += cnt;
+	return ADVFS_E_OK;
+}
+
+static int
+run_cmp(const void *a, const void *b)
+{
+	const advfs_run_t *x = a, *y = b;
+
+	return x->page < y->page ? -1 : x->page > y->page;
+}
+
+/*
+ * The extents of a record, which go on where those before have ended.  Holes
+ * are left out, but not the permanent ones of a clone.
+ */
+static int
+extents_add(const advfs_t64_t *t, advfs_map_t *map, uint32_t vd,
+    const advfs_extent_t *x, uint32_t n)
+{
+	const advfs_volume_t *v = advfs_dom_vol(t->dom, vd);
+	uint32_t i, page, next, blk;
+	int rc;
+
+	if (v == NULL)
+		return map_fail(map, ADVFS_MAP_CHAIN, "goes on in a volume "
+		    "that was not given");
+	if (n == 0 || ADVFS_R32(x[0].bfPage) != map->npages)
+		return map_fail(map, ADVFS_MAP_ORDER, "has a damaged map");
+	for (i = 0; i + 1U < n; i++) {
+		page = ADVFS_R32(x[i].bfPage);
+		next = ADVFS_R32(x[i + 1U].bfPage);
+		blk = ADVFS_R32(x[i].vdBlk);
+		if (next <= page)
+			return map_fail(map, ADVFS_MAP_ORDER,
+			    "has a damaged map");
+		if (has_blk(blk) && (blk + (uint64_t)(next - page) *
+		    ADVFS_T64_PG_BLKS > (v->dev_pgs + 1ULL) *
+		    ADVFS_T64_PG_BLKS || (uint64_t)map->nblks + next - page >
+		    t->max_pgs))
+			return map_fail(map, ADVFS_MAP_RANGE, "has blocks "
+			    "outside of the volume in its map");
+		if (blk != NONE) {
+			rc = run_add(map, page, next - page, blk, vd);
+			if (rc != ADVFS_E_OK)
+				return rc;
+		}
+		map->npages = next;
+	}
+	if (has_blk(ADVFS_R32(x[n - 1U].vdBlk)))
+		return map_fail(map, ADVFS_MAP_END, "has a map without an "
+		    "end");
+	return ADVFS_E_OK;
+}
+
+/* Put the maps of the stripes together: seg pages of the first one, then seg
+ * pages of the next */
+static int
+stripes_join(const advfs_t64_t *t, advfs_map_t *map, const advfs_map_t *st,
+    uint32_t nst, uint32_t seg)
+{
+	const advfs_run_t *r;
+	uint64_t to;
+	uint32_t i, k, m, n, end;
+	int rc;
+
+	for (i = 0; i < nst; i++) {
+		for (k = 0; k < st[i].nrun; k++) {
+			r = &st[i].run[k];
+			end = r->page + r->cnt;
+			for (m = r->page; m < end; m += n) {
+				n = seg - m % seg;
+				if (n > end - m)
+					n = end - m;
+				to = (uint64_t)(m / seg) * nst * seg +
+				    (uint64_t)i * seg + m % seg;
+				if (to + n >= NONE || map->nrun > t->max_pgs) {
+					(void)map_fail(map, ADVFS_MAP_RANGE,
+					    "is too large");
+					goto sort;	/* and keep the rest */
+				}
+				rc = run_add(map, (uint32_t)to, n,
+				    !has_blk(r->blk) ? r->blk : r->blk +
+				    (m - r->page) * ADVFS_T64_PG_BLKS, r->vd);
+				if (rc != ADVFS_E_OK)
+					return rc;
+				if (to + n > map->npages)
+					map->npages = (uint32_t)to + n;
+			}
+		}
+		if (st[i].err != ADVFS_MAP_OK && map->err == ADVFS_MAP_OK)
+			(void)map_fail(map, st[i].err, st[i].why);
+	}
+sort:
+	if (map->nrun > 0)
+		qsort(map->run, map->nrun, sizeof(*map->run), run_cmp);
+	return ADVFS_E_OK;
+}
+
+/*
+ * Load the extent map of the file with this primary mcell.  The runs up to an
+ * error are kept.  Only fails without memory; see map->err for the rest.
+ *
+ * The maps of the BMTs are read with this, too.  What it has read of one so
+ * far leads to the mcells with the rest.
+ */
+static int
+map_load(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
+    advfs_map_t *map)
+{
+	const advfs_t64_shadow_t *sr;
+	const advfs_xtra_xt_t *er;
+	const advfs_t64_xtnts_t *xr;
+	const advfs_extent_t *x;
+	advfs_map_t *st = NULL, *cur = NULL, *p;
+	advfs_cell_ref_t c;
+	advfs_mcell_t mc;
+	uint32_t i, n, len, seg, tag, nst = 0;
+	bool stripe, broken;
+	int rc = ADVFS_E_OK;
+
+	memset(map, 0, sizeof(*map));
+	xr = chain_find(t, rsvd, prim, ADVFS_BSR_XTNTS, sizeof(*xr), NULL,
+	    &mc, &broken);
+	if (xr == NULL || ADVFS_R32(xr->blksPerPage) != ADVFS_T64_PG_BLKS ||
+	    (ADVFS_R32(xr->type) != ADVFS_BSXMT_APPEND &&
+	    ADVFS_R32(xr->type) != ADVFS_BSXMT_STRIPE)) {
+		(void)map_fail(map, ADVFS_MAP_NOREC, "has no map");
+		return ADVFS_E_OK;
+	}
+	tag = mc.tag.num;
+	stripe = ADVFS_R32(xr->type) == ADVFS_BSXMT_STRIPE;
+	seg = ADVFS_R32(xr->segmentSize);
+	if (stripe && (seg == 0 || seg > UINT32_MAX / ADVFS_MAX_VDI)) {
+		(void)map_fail(map, ADVFS_MAP_NOREC, "has a damaged map");
+		return ADVFS_E_OK;
+	}
+	/* In version 3 only the reserved files have extents here */
+	if (!stripe && (rsvd || t->version >= ADVFS_T64_RBMT_VERSION)) {
+		cur = map;
+		n = ADVFS_R16(xr->firstXtnt.xCnt);
+		if (n > ADVFS_BMT_XTNTS)
+			rc = map_fail(map, ADVFS_MAP_ORDER,
+			    "has a damaged map");
+		else
+			rc = extents_add(t, map, prim->vd, xr->firstXtnt.bsXA,
+			    n);
+	}
+	c.vd = ADVFS_R32(xr->chainVdIndex);
+	c.page = xr->chainMCId.page;
+	c.cell = xr->chainMCId.cell;
+	for (i = 0; rc == ADVFS_E_OK && c.vd != 0; i++) {
+		if (i == MAX_CHAIN || cell_read(t, rsvd, &c, &mc) !=
+		    ADVFS_E_OK || mc.tag.num != tag) {
+			rc = map_fail(map, ADVFS_MAP_CHAIN,
+			    "has lost a part of its map");
+			break;
+		}
+		sr = advfs_rec_find(&mc, ADVFS_T64_SHADOW_XTNTS,
+		    offsetof(advfs_t64_shadow_t, bsXA), &len);
+		if (sr != NULL && (stripe || cur == NULL)) {
+			x = sr->bsXA;
+			n = ADVFS_R16(sr->xCnt);
+			len -= (uint32_t)offsetof(advfs_t64_shadow_t, bsXA);
+			cur = map;
+			if (stripe) {
+				if (nst == ADVFS_MAX_VDI) {
+					rc = map_fail(map, ADVFS_MAP_IO,
+					    "has too many stripes");
+					break;
+				}
+				p = realloc(st, (nst + 1U) * sizeof(*st));
+				if (p == NULL) {
+					rc = ADVFS_E_NOMEM;
+					break;
+				}
+				st = p;
+				cur = &st[nst++];
+				memset(cur, 0, sizeof(*cur));
+			}
+		} else {
+			er = advfs_rec_find(&mc, ADVFS_BSR_XTRA_XTNTS,
+			    offsetof(advfs_xtra_xt_t, bsXA), &len);
+			if (er == NULL || cur == NULL) {
+				rc = map_fail(map, ADVFS_MAP_CHAIN,
+				    "has lost a part of its map");
+				break;
+			}
+			x = er->bsXA;
+			n = ADVFS_R16(er->xCnt);
+			len -= (uint32_t)offsetof(advfs_xtra_xt_t, bsXA);
+		}
+		if (n > len / sizeof(*x))
+			rc = map_fail(cur, ADVFS_MAP_ORDER,
+			    "has a damaged map");
+		else if (cur->err == ADVFS_MAP_OK)
+			rc = extents_add(t, cur, c.vd, x, n);
+		/* The other stripes can still be right */
+		if (rc == ADVFS_E_CORRUPT && stripe)
+			rc = ADVFS_E_OK;
+		(void)cell_next(&mc, &c);
+	}
+	if (stripe && map->err == ADVFS_MAP_OK && rc == ADVFS_E_OK)
+		rc = stripes_join(t, map, st, nst, seg);
+	else if (stripe && map->err != ADVFS_MAP_OK)
+		/* The place of a page depends on the number of stripes */
+		map->why = "has lost a part of its map, and as a striped file "
+		    "all of its data";
+	for (i = 0; i < nst; i++)
+		advfs_map_free(&st[i]);
+	free(st);
+	return rc == ADVFS_E_NOMEM ? rc : ADVFS_E_OK;
+}
+
+/* Take over the runs of the original with pages from..to-1 */
+static int
+fill(advfs_map_t *map, const advfs_map_t *orig, uint32_t *k, uint32_t from,
+    uint32_t to)
+{
+	const advfs_run_t *r;
+	uint32_t a, b;
+	int rc;
+
+	for (; *k < orig->nrun && orig->run[*k].page < to; (*k)++) {
+		r = &orig->run[*k];
+		a = r->page > from ? r->page : from;
+		b = r->page + r->cnt < to ? r->page + r->cnt : to;
+		if (a < b && has_blk(r->blk)) {
+			rc = run_add(map, a, b - a, r->blk + (a - r->page) *
+			    ADVFS_T64_PG_BLKS, r->vd);
+			if (rc != ADVFS_E_OK)
+				return rc;
+		}
+		if (r->page + r->cnt > to)
+			break;		/* it can go on behind this gap */
+	}
+	return ADVFS_E_OK;
+}
+
+/*
+ * Give a clone what it does not have itself.  Without an original only drop
+ * its permanent holes, which are then as good as others.
+ */
+static int
+map_merge(advfs_map_t *map, const advfs_map_t *orig, uint32_t maxpgs)
+{
+	advfs_map_t new;
+	const advfs_run_t *r;
+	uint32_t i, k = 0, at = 0;
+	int rc = ADVFS_E_OK;
+
+	memset(&new, 0, sizeof(new));
+	for (i = 0; i <= map->nrun && rc == ADVFS_E_OK; i++) {
+		r = i < map->nrun ? &map->run[i] : NULL;
+		if (orig != NULL && at < maxpgs)
+			rc = fill(&new, orig, &k, at, r != NULL &&
+			    r->page < maxpgs ? r->page : maxpgs);
+		if (r == NULL || rc != ADVFS_E_OK)
+			break;
+		if (has_blk(r->blk))
+			rc = run_add(&new, r->page, r->cnt, r->blk, r->vd);
+		at = r->page + r->cnt;
+	}
+	new.npages = map->npages;
+	if (orig != NULL) {
+		k = orig->npages < maxpgs ? orig->npages : maxpgs;
+		if (k > new.npages)
+			new.npages = k;
+	}
+	if (rc == ADVFS_E_OK) {
+		new.err = map->err;
+		new.why = map->why;
+		if (orig != NULL && new.err == ADVFS_MAP_OK) {
+			new.err = orig->err;
+			new.why = orig->why;
+		}
+	}
+	advfs_map_free(map);
+	*map = new;
+	return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Files without the tag directory                                    */
+/* ------------------------------------------------------------------ */
+
+static int
+home_cmp(const void *a, const void *b)
+{
+	const advfs_t64_home_t *x = a, *y = b;
+
+	if (x->set != y->set)
+		return x->set < y->set ? -1 : 1;
+	if (x->num != y->num)
+		return x->num < y->num ? -1 : 1;
+	return x->seq < y->seq ? -1 : x->seq > y->seq;
+}
+
+/* Whether this is the first mcell of a file or a tag directory */
+static bool
+is_prim(const advfs_mcell_t *mc)
+{
+	uint32_t num = ADVFS_R32(mc->tag.num);
+
+	return num != 0 && (int32_t)num > 0 && mc->bfSetTag.num != 0 &&
+	    advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(advfs_t64_xtnts_t),
+	    NULL) != NULL &&
+	    advfs_rec_find(mc, ADVFS_BSR_ATTR, sizeof(advfs_t64_attr_t),
+	    NULL) != NULL;
+}
+
+static bool
+is_dead(const advfs_mcell_t *mc)
+{
+	const advfs_t64_attr_t *at = advfs_rec_find(mc, ADVFS_BSR_ATTR,
+	    sizeof(*at), NULL);
+
+	return at != NULL && ADVFS_R32(at->state) < ADVFS_T64_BSRA_VALID;
+}
+
+/* Look at all mcells, once.  A file that is being deleted does not count. */
+static void
+homes_load(advfs_t64_t *t)
+{
+	const advfs_map_t *map;
+	const advfs_mcell_t *mc;
+	advfs_t64_home_t *h;
+	advfs_bmt_page_t pg;
+	uint32_t i, r, k, page, n;
+
+	if (t->have_homes)
+		return;
+	t->have_homes = true;
+	for (i = 0; i < t->dom->nvol; i++) {
+		map = &t->dom->vol[i].rsv[ADVFS_RSV_BMT];
+		for (r = 0; r < map->nrun; r++) {
+			for (k = 0; k < map->run[r].cnt; k++) {
+				page = map->run[r].page + k;
+				if (page_read(t, map, page, &pg) != ADVFS_E_OK)
+					continue;
+				for (n = 0; n < ADVFS_BSPG_CELLS; n++) {
+					mc = &pg.bsMCA[n];
+					if (!is_prim(mc) || is_dead(mc))
+						continue;
+					if (t->nhome == t->home_alloc) {
+						t->home_alloc =
+						    t->home_alloc ?
+						    t->home_alloc * 2U : 256U;
+						h = realloc(t->home,
+						    t->home_alloc *
+						    sizeof(*h));
+						if (h == NULL) {
+							t->nomem = true;
+							goto sort;
+						}
+						t->home = h;
+					}
+					h = &t->home[t->nhome++];
+					h->set = ADVFS_R32(mc->bfSetTag.num);
+					h->num = ADVFS_R32(mc->tag.num);
+					h->seq = ADVFS_R32(mc->tag.seq);
+					h->cell.vd = t->dom->vol[i].vd;
+					h->cell.page = page;
+					h->cell.cell = n;
+				}
+			}
+		}
+	}
+sort:
+	if (t->nhome > 0)
+		qsort(t->home, t->nhome, sizeof(*t->home), home_cmp);
+}
+
+/* The last of the primary mcells of a file, or NULL */
+static const advfs_t64_home_t *
+home_find(advfs_t64_t *t, uint32_t set, uint32_t num)
+{
+	const advfs_t64_home_t key = { set, num, UINT32_MAX, { 0, 0, 0 } };
+	uint32_t lo = 0, hi, mid;
+
+	homes_load(t);
+	hi = t->nhome;
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2U;
+		if (home_cmp(&t->home[mid], &key) <= 0)
+			lo = mid + 1U;
+		else
+			hi = mid;
+	}
+	if (lo == 0 || t->home[lo - 1U].set != set ||
+	    t->home[lo - 1U].num != num)
+		return NULL;
+	return &t->home[lo - 1U];
+}
+
+/* ------------------------------------------------------------------ */
+/* Files                                                              */
+/* ------------------------------------------------------------------ */
+
+/* The slot of a tag.  ADVFS_E_NOENT: there is none. */
+static int
+tag_slot(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t pages,
+    uint32_t num, advfs_tag_record_t *rec)
+{
+	advfs_tdir_pg_t td;
+	int rc;
+
+	if (num == 0 || num / ADVFS_TD_TAGS_PG >= pages)
+		return ADVFS_E_NOENT;
+	rc = page_read(t, dir, num / ADVFS_TD_TAGS_PG, &td);
+	if (rc == ADVFS_E_OK)
+		*rec = td.tMapA[num % ADVFS_TD_TAGS_PG];
+	return rc;
+}
+
+/* The primary mcell of a tag in use */
+static int
+tag_find(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t pages,
+    uint32_t num, advfs_tag_t *tag, advfs_cell_ref_t *c)
+{
+	advfs_tag_record_t rec;
+	int rc = tag_slot(t, dir, pages, num, &rec);
+
+	if (rc != ADVFS_E_OK)
+		return rc;
+	tag->num = num;
+	tag->seq = ADVFS_R16(rec.u.inuse.seqNo);
+	if (!(tag->seq & ADVFS_TD_IN_USE))
+		return ADVFS_E_NOENT;
+	c->vd = ADVFS_R16(rec.u.inuse.vdIndex);
+	c->page = rec.u.inuse.bfMCId.page;
+	c->cell = rec.u.inuse.bfMCId.cell;
+	return ADVFS_E_OK;
+}
+
+/*
+ * How many pages of a tag directory are in use.  The place of tag 0, which
+ * does not exist, has the number of the first page that was never written.
+ */
+static uint32_t
+tag_pages(const advfs_t64_t *t, const advfs_map_t *dir)
+{
+	uint32_t i, uninit = 0, npages = dir->npages;
+	advfs_tdir_pg_t td;
+
+	if (npages > UINT32_MAX / ADVFS_TD_TAGS_PG - 1U)
+		npages = UINT32_MAX / ADVFS_TD_TAGS_PG - 1U;
+	if (npages > dir->nblks)
+		npages = dir->nblks;
+	if (page_read(t, dir, 0, &td) == ADVFS_E_OK)
+		uninit = ADVFS_R32(td.tMapA[0].u.anchor.unInitPg);
+	if (uninit > 0 && uninit <= npages)
+		return uninit;
+	/* It is lost: the pages have their numbers */
+	for (i = npages; i > 0; i--) {
+		if (page_read(t, dir, i - 1U, &td) == ADVFS_E_OK &&
+		    ADVFS_R32(td.tpPgHdr.currPage) == i - 1U)
+			break;
+	}
+	return i;
+}
+
+static void
+attr_decode(const advfs_t64_t *t, const advfs_t64_stat_t *st, advfs_attr_t *a)
+{
+	memset(a, 0, sizeof(*a));
+	a->mode = ADVFS_R32(st->mode);
+	a->uid = ADVFS_R32(st->uid);
+	a->gid = ADVFS_R32(st->gid);
+	a->rdev = ADVFS_R32(st->rdev);
+	a->nlink = ADVFS_R32(st->nlink);
+	if (t->version < ADVFS_T64_RBMT_VERSION)
+		a->nlink &= 0xffffU;
+	a->flags = ADVFS_R32(st->flags);
+	a->size = (int64_t)ADVFS_R64((uint64_t)st->size);
+	a->atime = (int32_t)ADVFS_R32((uint32_t)st->atime);
+	a->mtime = (int32_t)ADVFS_R32((uint32_t)st->mtime);
+	a->ctime = (int32_t)ADVFS_R32((uint32_t)st->ctime);
+	a->uatime = (int32_t)ADVFS_R32((uint32_t)st->uatime);
+	a->umtime = (int32_t)ADVFS_R32((uint32_t)st->umtime);
+	a->uctime = (int32_t)ADVFS_R32((uint32_t)st->uctime);
+	/* One without links was deleted while it was in use.  Then our module
+	 * clears the directory, too: see advfs_attr_deleted(). */
+	if (a->nlink != 0) {
+		a->dir.num = ADVFS_R32(st->dir_tag.num);
+		a->dir.seq = ADVFS_R32(st->dir_tag.seq);
+	}
+}
+
+static int file_find(advfs_t64_set_t *s, uint32_t num, advfs_tag_t *tag,
+    advfs_cell_ref_t *c, advfs_mcell_t *mc);
+
+/* The pages that a clone does not have are those of the original */
+static int
+clone_map(advfs_t64_set_t *s, const advfs_file_t *f,
+    const advfs_t64_attr_t *at, advfs_map_t *map)
+{
+	advfs_map_t orig;
+	advfs_cell_ref_t c;
+	advfs_mcell_t mc;
+	advfs_tag_t tag;
+	int rc;
+
+	if (s->orig != NULL)
+		rc = file_find(s->orig, f->tag.num, &tag, &c, &mc);
+	else
+		rc = ADVFS_E_CORRUPT;
+	/* If the original file is gone, the clone has all of it.  Only a tag
+	 * directory without damage can tell. */
+	if ((rc == ADVFS_E_NOENT && s->orig->cell.vd != 0 &&
+	    s->orig->tagdir.err == ADVFS_MAP_OK) || (rc == ADVFS_E_OK &&
+	    tag.seq != f->tag.seq)) {
+		rc = map_merge(map, NULL, 0);
+	} else if (rc != ADVFS_E_OK) {
+		rc = map_merge(map, NULL, 0);
+		if (rc == ADVFS_E_OK && map->err == ADVFS_MAP_OK)
+			(void)map_fail(map, ADVFS_MAP_CHAIN, "is that of a "
+			    "clone, and the file it was made from is lost");
+	} else {
+		rc = map_load(s->t, false, &c, &orig);
+		if (rc == ADVFS_E_OK)
+			rc = map_merge(map, &orig, ADVFS_R32(at->maxClonePgs));
+		advfs_map_free(&orig);
+	}
+	if (rc == ADVFS_E_OK && ADVFS_R16(at->outOfSyncClone) != 0 &&
+	    map->err == ADVFS_MAP_OK)
+		(void)map_fail(map, ADVFS_MAP_CHAIN, "is that of a clone that "
+		    "had no room to save all pages");
+	return rc;
+}
+
+/* The page of a file that is a frag, as a run on volume 0 */
+static int
+frag_add(advfs_map_t *map, const advfs_t64_stat_t *st)
+{
+	const uint32_t page = ADVFS_R32(st->fragPage);
+	const uint32_t kb = ADVFS_R32(st->fragType);
+	uint32_t i;
+	int rc;
+
+	if (kb == 0)
+		return ADVFS_E_OK;
+	if (kb > ADVFS_T64_FRAG_MAX || page >= PERM - 1U ||
+	    !has_blk(ADVFS_R32(st->fragSlot))) {
+		if (map->err == ADVFS_MAP_OK)
+			(void)map_fail(map, ADVFS_MAP_RANGE,
+			    "has a damaged last page");
+		return ADVFS_E_OK;
+	}
+	if (advfs_map_run(map, page) != NULL)
+		return ADVFS_E_OK;
+	rc = run_add(map, page, 1, ADVFS_R32(st->fragSlot), 0);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	map->run[map->nrun - 1U].idx = kb;
+	for (i = map->nrun - 1U; i > 0 && map->run[i - 1U].page > page; i--) {
+		const advfs_run_t r = map->run[i];
+
+		map->run[i] = map->run[i - 1U];
+		map->run[i - 1U] = r;
+	}
+	if (page >= map->npages)
+		map->npages = page + 1U;
+	return ADVFS_E_OK;
+}
+
+/* Whether an mcell can be the primary one of a file of the set */
+static bool
+is_file(const advfs_t64_set_t *s, const advfs_mcell_t *mc)
+{
+	const uint32_t set = ADVFS_R32(mc->bfSetTag.num);
+
+	/* A clone has the mcells of the original as long as that does not
+	 * change */
+	return is_prim(mc) && (set == s->tag || (s->orig_tag != 0 &&
+	    set == s->orig_tag));
+}
+
+/* Read the file with the primary mcell f->cell, which is f->mc */
+static int
+file_load(advfs_t64_set_t *s, advfs_file_t *f)
+{
+	const advfs_t64_t *t = s->t;
+	const advfs_t64_attr_t *at;
+	const advfs_t64_stat_t *sr;
+	advfs_t64_stat_t st;
+	advfs_mcell_t mc;
+	bool broken;
+	int rc;
+
+	at = advfs_rec_find(&f->mc, ADVFS_BSR_ATTR, sizeof(*at), NULL);
+	if (at == NULL)
+		return ADVFS_E_CORRUPT;
+	/* A clone can still need a file that is being deleted */
+	if ((is_dead(&f->mc) && s->orig_tag == 0) ||
+	    f->tag.num == s->frag_tag)
+		return ADVFS_E_NOENT;
+	if (chain_find(t, false, &f->cell, ADVFS_T64_INDEX_FILE, 0, NULL, &mc,
+	    &broken) != NULL)
+		return ADVFS_E_NOENT;
+
+	sr = chain_find(t, false, &f->cell, ADVFS_BMTR_FS_STAT, sizeof(*sr),
+	    NULL, &mc, &broken);
+	f->has_attr = sr != NULL;
+	if (sr != NULL) {
+		st = *sr;
+		attr_decode(t, &st, &f->attr);
+	}
+	rc = map_load(t, false, &f->cell, &f->map);
+	if (rc == ADVFS_E_OK && s->orig_tag != 0 && at->cloneId != 0)
+		rc = clone_map(s, f, at, &f->map);
+	else if (rc == ADVFS_E_OK)
+		rc = map_merge(&f->map, NULL, 0);
+	if (rc == ADVFS_E_OK && f->has_attr)
+		rc = frag_add(&f->map, &st);
+	if (rc != ADVFS_E_OK)
+		advfs_map_free(&f->map);
+	return rc;
+}
+
+/* The primary mcell of a file, by its tag or by looking at all of them.
+ * ADVFS_E_NOENT: there is no such file. */
+static int
+file_find(advfs_t64_set_t *s, uint32_t num, advfs_tag_t *tag,
+    advfs_cell_ref_t *c, advfs_mcell_t *mc)
+{
+	const advfs_t64_home_t *h;
+	int rc;
+
+	rc = tag_find(s->t, &s->tagdir, s->src.td_pages, num, tag, c);
+	if (rc == ADVFS_E_OK) {
+		if (cell_read(s->t, false, c, mc) == ADVFS_E_OK &&
+		    is_file(s, mc) && ADVFS_R32(mc->tag.num) == num &&
+		    ADVFS_R32(mc->tag.seq) == tag->seq)
+			return ADVFS_E_OK;
+		rc = ADVFS_E_CORRUPT;
+	}
+	h = home_find(s->t, s->tag, num);
+	if (h == NULL && s->orig_tag != 0)
+		h = home_find(s->t, s->orig_tag, num);
+	if (h == NULL)
+		return rc;
+	*c = h->cell;
+	tag->num = num;
+	tag->seq = h->seq;
+	return cell_read(s->t, false, c, mc);
+}
+
+static int
+t64_open(const advfs_src_t *src, uint32_t num, advfs_file_t *f)
+{
+	int rc;
+
+	memset(f, 0, sizeof(*f));
+	rc = file_find(src->set, num, &f->tag, &f->cell, &f->mc);
+	return rc == ADVFS_E_OK ? file_load(src->set, f) : rc;
+}
+
+static int
+t64_open_cell(const advfs_src_t *src, const advfs_cell_ref_t *c,
+    advfs_file_t *f)
+{
+	const advfs_t64_set_t *s = src->set;
+	int rc;
+
+	memset(f, 0, sizeof(*f));
+	f->cell = *c;
+	rc = cell_read(s->t, false, c, &f->mc);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	if (!is_file(s, &f->mc))
+		return ADVFS_E_CORRUPT;
+	f->tag.num = ADVFS_R32(f->mc.tag.num);
+	f->tag.seq = ADVFS_R32(f->mc.tag.seq);
+	return file_load(src->set, f);
+}
+
+/* An mcell of the original is no file of the clone, unless a tag says so */
+static bool
+t64_own(const advfs_src_t *src, const advfs_file_t *f)
+{
+	const advfs_t64_set_t *s = src->set;
+
+	return ADVFS_R32(f->mc.bfSetTag.num) == s->tag;
+}
+
+static int
+t64_read(const advfs_src_t *src, const advfs_run_t *r, uint32_t i, void *buf)
+{
+	const advfs_t64_set_t *s = src->set;
+	uint8_t pg[ADVFS_PGSZ];
+	uint32_t page, off, n, done, left = r->idx * 1024U;
+	int rc;
+
+	if (r->vd != 0)
+		return bytes_read(s->t, r->vd, (r->blk + (uint64_t)i *
+		    ADVFS_T64_PG_BLKS) * ADVFS_BS_BLKSIZE, buf, ADVFS_PGSZ);
+
+	/* A frag can go on in the next page of the frag file */
+	if (!s->has_frags)
+		return ADVFS_E_CORRUPT;
+	memset(buf, 0, ADVFS_PGSZ);
+	page = r->blk / (ADVFS_PGSZ / 1024U);
+	off = r->blk % (ADVFS_PGSZ / 1024U) * 1024U;
+	for (done = 0; left > 0; done += n, left -= n, off = 0, page++) {
+		n = ADVFS_PGSZ - off < left ? ADVFS_PGSZ - off : left;
+		rc = page_read(s->t, &s->frags.map, page, pg);
+		if (rc != ADVFS_E_OK)
+			return rc;
+		memcpy((uint8_t *)buf + done, pg + off, n);
+	}
+	return ADVFS_E_OK;
+}
+
+static int
+t64_symlink(const advfs_src_t *src, const advfs_file_t *f, char *target)
+{
+	const advfs_t64_set_t *s = src->set;
+	const advfs_run_t *r;
+	const void *rec;
+	advfs_mcell_t mc;
+	uint32_t len;
+	bool broken;
+
+	rec = chain_find(s->t, false, &f->cell, ADVFS_T64_FS_DATA, 1, &len,
+	    &mc, &broken);
+	if (rec != NULL) {
+		memcpy(target, rec, len);
+		return ADVFS_E_OK;
+	}
+	r = advfs_map_run(&f->map, 0);
+	if (broken || r == NULL)
+		return ADVFS_E_CORRUPT;
+	return t64_read(src, r, 0, target);
+}
+
+static int
+t64_tag(const advfs_src_t *src, uint32_t num, advfs_tag_record_t *rec)
+{
+	const advfs_t64_set_t *s = src->set;
+
+	return tag_slot(s->t, &s->tagdir, src->td_pages, num, rec);
+}
+
+static int
+t64_tag_page(const advfs_src_t *src, uint32_t page, advfs_tdir_pg_t *td)
+{
+	const advfs_t64_set_t *s = src->set;
+
+	return page_read(s->t, &s->tagdir, page, td);
+}
+
+static const advfs_map_t *
+t64_bmt(const advfs_src_t *src, uint32_t i)
+{
+	return &src->dom->vol[i].rsv[ADVFS_RSV_BMT];
+}
+
+/* The version of the volume that a page is from, if it is not damaged */
+static uint32_t
+version_of(const advfs_bmt_page_t *pg)
+{
+	return pg->megaVersion == ADVFS_T64_OLD_VERSION ?
+	    ADVFS_T64_OLD_VERSION + 1U : pg->megaVersion;
+}
+
+/* Whether this is page number *page of a BMT, or any if that is NULL */
+static bool
+bmt_page_ok(const advfs_t64_t *t, const advfs_bmt_page_t *pg,
+    const uint32_t *page)
+{
+	uint32_t i;
+
+	if (version_of(pg) != t->version || pg->freeMcellCnt >
+	    ADVFS_BSPG_CELLS || pg->nextfreeMCId.cell >= ADVFS_BSPG_CELLS ||
+	    (page != NULL && pg->pageId != *page))
+		return false;
+	for (i = 0; page == NULL && i < ADVFS_BSPG_CELLS; i++) {
+		if (pg->bsMCA[i].nextMCId.cell >= ADVFS_BSPG_CELLS ||
+		    ADVFS_R16(pg->bsMCA[i].nextVdIndex) > ADVFS_MAX_VDI)
+			return false;
+	}
+	return true;
+}
+
+/* Its cells are looked at even if the header is damaged */
+static int
+t64_bmt_page(const advfs_src_t *src, uint32_t i, uint32_t page)
+{
+	const advfs_t64_set_t *s = src->set;
+	advfs_bmt_page_t pg;
+	int rc;
+
+	rc = page_read(s->t, t64_bmt(src, i), page, &pg);
+	if (rc != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	return bmt_page_ok(s->t, &pg, &page) ? ADVFS_E_OK : ADVFS_E_CORRUPT;
+}
+
+/* ------------------------------------------------------------------ */
+/* Directories                                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * No entry goes over a border of 512 bytes, so behind a damaged one it goes on
+ * at the next.
+ */
+static int
+dir_page(uint8_t *buf, uint32_t page,
+    int (*fn)(const advfs_dirent_t *de, void *arg), void *arg, uint32_t *nbad)
+{
+	advfs_dirent_t de;
+	uint32_t start, end, off;
+	uint16_t size;
+	int kind, rc;
+
+	for (start = 0; start < ADVFS_PGSZ; start += ADVFS_DIRBLKSIZ) {
+		end = start + ADVFS_DIRBLKSIZ;
+		if (end > ADVFS_DIR_USABLE_SZ)
+			end = ADVFS_DIR_USABLE_SZ;
+		for (off = start; off < end; off += de.size) {
+			/* The last entry has the record at the end of the page
+			 * in its size */
+			memcpy(&size, buf + off + 4, sizeof(size));
+			if (ADVFS_R16(size) == ADVFS_PGSZ - off) {
+				if (end - off < ADVFS_DIR_ENTRY_MIN)
+					break;
+				size = ADVFS_W16(end - off);
+				memcpy(buf + off + 4, &size, sizeof(size));
+			}
+			kind = advfs_dirent_decode(buf, off, &de);
+			if (kind == -1 || de.size > end - off) {
+				(*nbad)++;
+				break;
+			}
+			if (kind == -2)
+				(*nbad)++;
+			de.page = page;
+			rc = kind == 1 ? fn(&de, arg) : 0;
+			if (rc != 0)
+				return rc;
+		}
+	}
+	return 0;
+}
+
+static int
+t64_walk(const advfs_src_t *src, const advfs_file_t *dir,
+    int (*fn)(const advfs_dirent_t *de, void *arg), void *arg, uint32_t *bad)
+{
+	const advfs_run_t *r;
+	uint32_t i, k, at = 0, end = dir->map.npages;
+	uint8_t *buf;
+	int rc = 0;
+
+	*bad = 0;
+	buf = malloc(ADVFS_PGSZ);	/* fn can call this again */
+	if (buf == NULL) {
+		*bad = 1;
+		return 0;
+	}
+	/* Pages behind the end can be new ones that were never written */
+	if (dir->has_attr && dir->attr.size > 0 &&
+	    dir->attr.size / ADVFS_PGSZ < end)
+		end = (uint32_t)((dir->attr.size + ADVFS_PGSZ - 1) /
+		    ADVFS_PGSZ);
+	for (i = 0; i < dir->map.nrun && rc == 0; i++) {
+		r = &dir->map.run[i];
+		if (r->page >= end)
+			break;
+		if (r->page != at)
+			(*bad)++;	/* there are no holes */
+		at = r->page + r->cnt;
+		for (k = 0; k < r->cnt && r->page + k < end && rc == 0; k++) {
+			if (t64_read(src, r, k, buf) == ADVFS_E_OK)
+				rc = dir_page(buf, r->page + k, fn, arg, bad);
+			else
+				(*bad)++;
+		}
+	}
+	if (rc == 0 && at < end)
+		(*bad)++;
+	free(buf);
+	return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Property lists                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Reads the records of one type in the chain of a file, one after the other */
+struct pl {
+	const advfs_t64_t *t;
+	advfs_cell_ref_t c;
+	advfs_mcell_t	 mc;
+	uint32_t	 tag, ncell;
+	uint32_t	 off;		/* of the next record in mc */
+	const char	*why;		/* the chain is damaged */
+	const uint8_t	*data;		/* what is left of the entry in mc */
+	uint32_t	 left;
+	bool		 again;		/* return the last record once more */
+	const uint8_t	*rec;
+	uint32_t	 type, len;
+};
+
+/* The next record, or NULL */
+static const uint8_t *
+pl_rec(struct pl *p)
+{
+	advfs_mcell_rec_t h;
+
+	if (p->again) {
+		p->again = false;
+		return p->rec;
+	}
+	for (;;) {
+		if (p->off + sizeof(h) <= ADVFS_BSC_R_SZ) {
+			memcpy(&h, p->mc.bsMR0 + p->off, sizeof(h));
+			if (h.type != ADVFS_BSR_NIL) {
+				if (h.bCnt < sizeof(h) ||
+				    h.bCnt > ADVFS_BSC_R_SZ - p->off) {
+					p->why = "a record has a wrong size";
+					return NULL;
+				}
+				p->rec = p->mc.bsMR0 + p->off + sizeof(h);
+				p->off += (h.bCnt + 3U) & ~3U;
+				p->type = h.type;
+				p->len = h.bCnt - (uint32_t)sizeof(h);
+				return p->rec;
+			}
+		}
+		if (!cell_next(&p->mc, &p->c))
+			return NULL;
+		if (++p->ncell == MAX_CHAIN || cell_read(p->t, false, &p->c,
+		    &p->mc) != ADVFS_E_OK || p->mc.tag.num != p->tag) {
+			p->why = "the chain of mcells is damaged";
+			memset(&p->mc, 0, sizeof(p->mc));
+			return NULL;
+		}
+		p->off = 0;
+	}
+}
+
+/* The next bytes of the entry with this number.  False if they are lost; if
+ * there is another entry instead, that comes next. */
+static bool
+pl_copy(struct pl *p, uint32_t num, void *buf, uint32_t len)
+{
+	const uint32_t skip = p->t->version >= ADVFS_T64_RBMT_VERSION ?
+	    (uint32_t)sizeof(advfs_pl_data_t) : 0;
+	uint8_t *to = buf;
+	const uint8_t *rec;
+	uint32_t n;
+
+	while (len > 0) {
+		if (p->left == 0) {
+			do {
+				rec = pl_rec(p);
+			} while (rec != NULL &&
+			    p->type != ADVFS_BSR_PROPLIST_DATA &&
+			    p->type != ADVFS_BSR_PROPLIST_HEAD);
+			if (rec == NULL)
+				return false;
+			if (p->type == ADVFS_BSR_PROPLIST_HEAD) {
+				p->again = true;
+				return false;
+			}
+			if (p->len <= skip || (skip > 0 &&
+			    memcmp(rec, &num, sizeof(num)) != 0))
+				return false;
+			p->data = rec + skip;
+			p->left = p->len - skip;
+		}
+		n = len < p->left ? len : p->left;
+		memcpy(to, p->data, n);
+		to += n;
+		len -= n;
+		p->data += n;
+		p->left -= n;
+	}
+	return true;
+}
+
+#define PREFIX		"user."
+#define PAD8(n)		(((n) + 7U) & ~7U)
+
+/* One entry, whose head record is rec.  Fails only without memory. */
+static int
+pl_entry(struct pl *p, const uint8_t *rec, advfs_prop_t *e)
+{
+	const bool v4 = p->t->version >= ADVFS_T64_RBMT_VERSION;
+	const uint32_t hsz = v4 ? (uint32_t)sizeof(advfs_pl_head_t) :
+	    (uint32_t)sizeof(advfs_t64_pl_head_v3_t);
+	char name[PAD8(ADVFS_PL_NAME_MAX + 1U)];
+	uint32_t num = 0, nlen, vlen;
+
+	memcpy(&nlen, rec + hsz - 8U, 4);
+	memcpy(&vlen, rec + hsz - 4U, 4);
+	if (v4)
+		memcpy(&num, rec + offsetof(advfs_pl_head_t, pl_num), 4);
+	nlen = ADVFS_R32(nlen);
+	vlen = ADVFS_R32(vlen);
+	p->data = rec + hsz;
+	p->left = p->len - hsz;
+	if (nlen == 0 || nlen > ADVFS_PL_NAME_MAX + 1U || vlen > 65536U) {
+		e->bad = "has a wrong size";
+		return ADVFS_E_OK;
+	}
+	if (!pl_copy(p, num, name, PAD8(nlen))) {
+		e->bad = "has lost a part of its name";
+		return ADVFS_E_OK;
+	}
+	name[nlen - 1U] = '\0';
+	/* As the kernel module shows it, so that programs take it along */
+	nlen = (uint32_t)strlen(name);
+	if (nlen == 0 || nlen + sizeof(PREFIX) > sizeof(e->name)) {
+		e->bad = "has a name that is not possible here";
+		return ADVFS_E_OK;
+	}
+	memcpy(e->name, PREFIX, sizeof(PREFIX) - 1U);
+	memcpy(e->name + sizeof(PREFIX) - 1U, name, nlen + 1U);
+	e->namelen = nlen + (uint32_t)sizeof(PREFIX) - 1U;
+	e->valuelen = vlen;
+	e->value = malloc(vlen + 1U);
+	if (e->value == NULL)
+		return ADVFS_E_NOMEM;
+	if (!pl_copy(p, num, e->value, vlen))
+		e->bad = "has lost a part of its value";
+	return ADVFS_E_OK;
+}
+
+static int
+t64_props(const advfs_src_t *src, const advfs_file_t *f, advfs_props_t *pr)
+{
+	const advfs_t64_set_t *s = src->set;
+	const uint32_t hsz = s->t->version >= ADVFS_T64_RBMT_VERSION ?
+	    (uint32_t)sizeof(advfs_pl_head_t) :
+	    (uint32_t)sizeof(advfs_t64_pl_head_v3_t);
+	const uint8_t *rec;
+	advfs_prop_t *e;
+	uint64_t flags;
+	uint32_t n;
+	struct pl p;
+	int rc = ADVFS_E_OK;
+
+	memset(pr, 0, sizeof(*pr));
+	memset(&p, 0, sizeof(p));
+	p.t = s->t;
+	p.mc = f->mc;
+	p.tag = f->mc.tag.num;
+	while (rc == ADVFS_E_OK && (rec = pl_rec(&p)) != NULL) {
+		if (p.type != ADVFS_BSR_PROPLIST_HEAD)
+			continue;
+		if (p.len >= sizeof(flags)) {
+			memcpy(&flags, rec, sizeof(flags));
+			if (ADVFS_R64(flags) & ADVFS_PL_DELETED)
+				continue;
+		}
+		if (pr->nprop == pr->nprop_alloc) {
+			n = pr->nprop_alloc ? pr->nprop_alloc * 2U : 4U;
+			e = realloc(pr->prop, n * sizeof(*e));
+			if (e == NULL) {
+				rc = ADVFS_E_NOMEM;
+				break;
+			}
+			pr->prop = e;
+			pr->nprop_alloc = n;
+		}
+		e = &pr->prop[pr->nprop++];
+		memset(e, 0, sizeof(*e));
+		if (p.len < hsz)
+			e->bad = "is cut off";
+		else
+			rc = pl_entry(&p, rec, e);
+	}
+	pr->why = p.why;
+	if (rc != ADVFS_E_OK)
+		advfs_props_free(pr);
+	return rc;
+}
+
+static const advfs_src_ops_t t64_ops = {
+	.open		= t64_open,
+	.open_cell	= t64_open_cell,
+	.own		= t64_own,
+	.read		= t64_read,
+	.walk		= t64_walk,
+	.props		= t64_props,
+	.symlink	= t64_symlink,
+	.tag		= t64_tag,
+	.tag_page	= t64_tag_page,
+	.bmt		= t64_bmt,
+	.bmt_page	= t64_bmt_page,
+	.first_slot	= true,
+};
+
+/* ------------------------------------------------------------------ */
+/* Volumes                                                            */
+/* ------------------------------------------------------------------ */
+
+/* The number of a volume, 0 if it is lost */
+static uint32_t
+vol_index(const advfs_bmt_page_t *pg)
+{
+	uint32_t i, vd, tag;
+
+	/* All of the reserved files tell it in their tags */
+	for (i = 0; i < ADVFS_T64_RSVD_TAGS; i++) {
+		tag = 0U - ADVFS_R32(pg->bsMCA[i].tag.num);
+		vd = tag / ADVFS_T64_RSVD_TAGS;
+		if (tag % ADVFS_T64_RSVD_TAGS == i && vd > 0 &&
+		    vd <= ADVFS_MAX_VDI)
+			return vd;
+	}
+	vd = ADVFS_R16(pg->bsMCA[0].nextVdIndex);
+	return vd <= ADVFS_MAX_VDI ? vd : 0;
+}
+
+static int
+vols_identify(advfs_t64_t *t)
+{
+	uint32_t cnt[LAST_VALID_FS_VERSION + 1U] = { 0 }, *idx, i, k, vd;
+	advfs_bmt_page_t pg;
+	int rc = ADVFS_E_OK;
+
+	idx = calloc(t->dom->nvol, sizeof(*idx));
+	if (idx == NULL)
+		return ADVFS_E_NOMEM;
+	for (i = 0; i < t->dom->nvol; i++) {
+		advfs_volume_t *v = &t->dom->vol[i];
+
+		if (v->dev_pgs > PERM / ADVFS_T64_PG_BLKS)
+			v->dev_pgs = PERM / ADVFS_T64_PG_BLKS;
+		v->pgs = v->dev_pgs;
+		t->max_pgs += v->dev_pgs;
+		if (v->io.read(v->io.ctx, (uint64_t)MSFS_RESERVED_BLKS *
+		    ADVFS_BS_BLKSIZE, &pg, sizeof(pg)) != 0)
+			continue;
+		if (version_of(&pg) >= FIRST_VALID_FS_VERSION &&
+		    version_of(&pg) <= LAST_VALID_FS_VERSION)
+			cnt[version_of(&pg)]++;
+		idx[i] = vol_index(&pg);
+		for (k = 0; k < i && idx[i] != 0; k++) {
+			if (idx[k] != idx[i])
+				continue;
+			fprintf(stderr, "%s and %s are both volume %u\n",
+			    t->dom->vol[k].path, v->path, idx[i]);
+			rc = ADVFS_E_CORRUPT;
+			goto out;
+		}
+	}
+	t->version = cnt[LAST_VALID_FS_VERSION] >= cnt[FIRST_VALID_FS_VERSION]
+	    ? LAST_VALID_FS_VERSION : FIRST_VALID_FS_VERSION;
+	for (i = 0; i < t->dom->nvol; i++) {
+		for (vd = 1; idx[i] == 0; vd++) {
+			for (k = 0; k < t->dom->nvol && idx[k] != vd; k++)
+				continue;
+			if (k < t->dom->nvol)
+				continue;
+			idx[i] = vd;
+			bad(t, "%s: the start of the metadata is damaged; "
+			    "taking it for volume %u.", t->dom->vol[i].path,
+			    vd);
+		}
+		t->dom->vol[i].vd = idx[i];
+	}
+out:
+	free(idx);
+	return rc;
+}
+
+#define SCAN_PGS	128U
+
+/* Version 4 has a table for the reserved files, too */
+static bool
+is_rbmt(const advfs_t64_t *t, const advfs_bmt_page_t *pg)
+{
+	uint32_t i;
+
+	for (i = 1; i < ADVFS_BSPG_CELLS && t->version >=
+	    ADVFS_T64_RBMT_VERSION; i++) {
+		if ((int32_t)ADVFS_R32(pg->bsMCA[i].tag.num) < 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Find the pages of a BMT by what they look like, for those that are missing
+ * in its map.
+ */
+static int
+bmt_scan(advfs_t64_t *t, advfs_volume_t *v)
+{
+	advfs_map_t *map = &v->rsv[ADVFS_RSV_BMT], new;
+	uint32_t *blk, i, k, n, p, at, nfound = 0;
+	const advfs_bmt_page_t *pg;
+	uint8_t *buf;
+	int rc = ADVFS_E_OK;
+
+	memset(&new, 0, sizeof(new));
+	blk = calloc(v->dev_pgs, sizeof(*blk));
+	buf = malloc((size_t)SCAN_PGS * ADVFS_PGSZ);
+	if (blk == NULL || buf == NULL) {
+		free(blk);
+		free(buf);
+		return ADVFS_E_NOMEM;
+	}
+	for (at = 0; at < v->dev_pgs; at += SCAN_PGS) {
+		n = v->dev_pgs - at < SCAN_PGS ? v->dev_pgs - at : SCAN_PGS;
+		k = v->io.read(v->io.ctx, (uint64_t)at * ADVFS_PGSZ, buf,
+		    (size_t)n * ADVFS_PGSZ) != 0;
+		for (i = 0; i < n; i++) {
+			/* One bad place does not cost its neighbours */
+			if (k != 0 && v->io.read(v->io.ctx, (uint64_t)(at + i) *
+			    ADVFS_PGSZ, buf + (size_t)i * ADVFS_PGSZ,
+			    ADVFS_PGSZ) != 0)
+				continue;
+			pg = (const void *)(buf + (size_t)i * ADVFS_PGSZ);
+			if (!bmt_page_ok(t, pg, NULL) ||
+			    pg->pageId >= v->dev_pgs || blk[pg->pageId] != 0)
+				continue;
+			if (is_rbmt(t, pg))
+				continue;
+			blk[pg->pageId] = (at + i) * ADVFS_T64_PG_BLKS;
+		}
+	}
+	for (p = 0; p < v->dev_pgs && rc == ADVFS_E_OK; p++) {
+		const advfs_run_t *r = advfs_map_run(map, p);
+
+		if (r != NULL && has_blk(r->blk)) {
+			at = r->blk + (p - r->page) * ADVFS_T64_PG_BLKS;
+		} else {
+			at = blk[p];
+			if (at == 0)
+				continue;
+			nfound++;
+		}
+		n = new.nrun;
+		if (n > 0 && new.run[n - 1U].page + new.run[n - 1U].cnt == p &&
+		    new.run[n - 1U].blk + new.run[n - 1U].cnt *
+		    ADVFS_T64_PG_BLKS == at) {
+			new.run[n - 1U].cnt++;
+			new.nblks++;
+		} else {
+			rc = run_add(&new, p, 1, at, v->vd);
+		}
+		new.npages = p + 1U;
+	}
+	free(blk);
+	free(buf);
+	bad(t, "Volume %u: the metadata table %s; %u of its pages were found "
+	    "by a search.", v->vd, map->why, nfound);
+	/* What is missing now is reported where it is needed */
+	advfs_map_free(map);
+	*map = new;
+	return rc;
+}
+
+static int
+vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble)
+{
+	advfs_cell_ref_t c = { v->vd, 0, ADVFS_T64_CELL_RBMT };
+	const advfs_vol_attr_t *va;
+	advfs_mcell_t mc;
+	bool broken;
+	int rc = ADVFS_E_OK;
+
+	if (t->version >= ADVFS_T64_RBMT_VERSION) {
+		rc = map_load(t, true, &c, &v->rsv[ADVFS_RSV_RBMT]);
+		c.cell = ADVFS_T64_CELL_BMT;
+	}
+	if (rc == ADVFS_E_OK)
+		rc = map_load(t, true, &c, &v->rsv[ADVFS_RSV_BMT]);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	if (v->rsv[ADVFS_RSV_BMT].err != ADVFS_MAP_OK) {
+		*trouble = true;
+		rc = bmt_scan(t, v);
+		if (rc != ADVFS_E_OK)
+			return rc;
+	}
+	c.cell = ADVFS_T64_CELL_RBMT;
+	va = chain_find(t, true, &c, ADVFS_BSR_VD_ATTR, sizeof(*va), NULL,
+	    &mc, &broken);
+	if (va == NULL) {
+		bad(t, "Volume %u: its attributes are lost.", v->vd);
+		return ADVFS_E_OK;
+	}
+	v->vd_blk_cnt = ADVFS_R32(va->vdBlkCnt);
+	if (v->vd_blk_cnt > (v->dev_pgs + 1ULL) * ADVFS_T64_PG_BLKS)
+		bad(t, "Volume %u has %u blocks of 512 bytes, but only %llu "
+		    "are here.", v->vd, v->vd_blk_cnt, (unsigned long long)
+		    v->dev_pgs * ADVFS_T64_PG_BLKS);
+	if (ADVFS_R32(va->state) != ADVFS_VD_VIRGIN &&
+	    ADVFS_R32(va->state) != ADVFS_VD_DISMOUNTED)
+		bad(t, "Volume %u was not unmounted, and only Tru64 UNIX can "
+		    "replay its log: the last changes can be missing or "
+		    "incomplete.", v->vd);
+	return ADVFS_E_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Filesets                                                           */
+/* ------------------------------------------------------------------ */
+
+static advfs_t64_set_t *
+set_find(const advfs_t64_t *t, uint32_t tag)
+{
+	uint32_t i;
+
+	for (i = 0; i < t->nset; i++) {
+		if (t->set[i].tag == tag)
+			return &t->set[i];
+	}
+	return NULL;
+}
+
+/* c is the primary mcell of its tag directory, or that is lost.  Then only
+ * the files themselves can tell. */
+static int
+set_add(advfs_t64_t *t, uint32_t tag, const advfs_cell_ref_t *c,
+    const advfs_fileset_entry_t *fe)
+{
+	advfs_t64_set_t *s;
+
+	s = realloc(t->set, (t->nset + 1U) * sizeof(*s));
+	if (s == NULL)
+		return ADVFS_E_NOMEM;
+	t->set = s;
+	s += t->nset++;
+	memset(s, 0, sizeof(*s));
+	s->tag = tag;
+	if (c != NULL)
+		s->cell = *c;
+	if (fe != NULL) {
+		s->frag_tag = ADVFS_R32(fe->fragBfTag.num);
+		if (fe->cloneId != 0)
+			s->orig_tag = ADVFS_R32(fe->origSetTag.num);
+		memcpy(s->name, fe->setName, sizeof(fe->setName));
+	} else {
+		s->frag_tag = ADVFS_TAG_FILESET;
+	}
+	return ADVFS_E_OK;
+}
+
+/* The directory of the filesets: the newest entry of a volume tells its tag */
+static bool
+setdir_find(advfs_t64_t *t, advfs_map_t *dir, int *rc)
+{
+	uint32_t i, tag = 0, seq = 0;
+	advfs_cell_ref_t c = { 0, 0, ADVFS_T64_CELL_RBMT };
+	const advfs_domain_mattr_t *ma;
+	advfs_mcell_t mc;
+	bool broken;
+
+	*rc = ADVFS_E_OK;
+	for (i = 0; i < t->dom->nvol; i++) {
+		c.vd = t->dom->vol[i].vd;
+		ma = chain_find(t, true, &c, ADVFS_BSR_DMN_MATTR, sizeof(*ma),
+		    NULL, &mc, &broken);
+		if (ma == NULL || (tag != 0 && ADVFS_R32(ma->seqNum) <= seq))
+			continue;
+		seq = ADVFS_R32(ma->seqNum);
+		tag = 0U - ADVFS_R32(ma->bfSetDirTag.num);
+		if (ADVFS_R16(ma->vdCnt) > t->dom->nvol)
+			bad(t, "The domain has %u volumes, but only %u were "
+			    "given.", ADVFS_R16(ma->vdCnt), t->dom->nvol);
+	}
+	c.vd = tag / ADVFS_T64_RSVD_TAGS;
+	c.cell = ADVFS_T64_CELL_SETDIR;
+	if (tag % ADVFS_T64_RSVD_TAGS == ADVFS_T64_CELL_SETDIR &&
+	    advfs_dom_vol(t->dom, c.vd) != NULL) {
+		*rc = map_load(t, true, &c, dir);
+		return *rc == ADVFS_E_OK && dir->err == ADVFS_MAP_OK;
+	}
+	return false;
+}
+
+/* Find the filesets that the directory should have shown */
+static int
+sets_scan(advfs_t64_t *t)
+{
+	const advfs_fileset_entry_t *fe;
+	const advfs_t64_home_t *h;
+	advfs_mcell_t mc;
+	uint32_t i;
+	bool broken;
+	int rc;
+
+	homes_load(t);
+	/* First the tag directories, whose own set is that of the domain */
+	for (i = 0; i < t->nhome; i++) {
+		h = &t->home[i];
+		if ((int32_t)h->set > 0 || set_find(t, h->num) != NULL)
+			continue;
+		fe = chain_find(t, false, &h->cell, ADVFS_BSR_BFS_ATTR,
+		    sizeof(*fe), NULL, &mc, &broken);
+		if (fe == NULL || ADVFS_R16(fe->state) != ADVFS_BFS_ODS_VALID)
+			continue;
+		rc = set_add(t, h->num, &h->cell, fe);
+		if (rc != ADVFS_E_OK)
+			return rc;
+	}
+	/* Then those that only have files */
+	for (i = 0; i < t->nhome; i++) {
+		h = &t->home[i];
+		if ((int32_t)h->set <= 0 || set_find(t, h->set) != NULL)
+			continue;
+		bad(t, "Fileset %u: its name and its tag directory are lost.",
+		    h->set);
+		rc = set_add(t, h->set, NULL, NULL);
+		if (rc != ADVFS_E_OK)
+			return rc;
+	}
+	return ADVFS_E_OK;
+}
+
+static int
+sets_load(advfs_t64_t *t, bool trouble)
+{
+	const advfs_fileset_entry_t *fe;
+	advfs_map_t dir;
+	advfs_cell_ref_t c;
+	advfs_mcell_t mc;
+	advfs_tag_t tag;
+	uint32_t num, pages;
+	bool broken;
+	int rc, err;
+
+	memset(&dir, 0, sizeof(dir));
+	if (!setdir_find(t, &dir, &rc)) {
+		if (rc != ADVFS_E_OK) {
+			advfs_map_free(&dir);
+			return rc;
+		}
+		bad(t, "The directory of the filesets is damaged.");
+		trouble = true;
+	}
+	pages = tag_pages(t, &dir);
+	for (num = 1; num < pages * ADVFS_TD_TAGS_PG && rc == ADVFS_E_OK;
+	    num++) {
+		err = tag_find(t, &dir, pages, num, &tag, &c);
+		if (err == ADVFS_E_NOENT)
+			continue;
+		if (err != ADVFS_E_OK) {
+			bad(t, "Page %u of the directory of the filesets "
+			    "cannot be read.", num / ADVFS_TD_TAGS_PG);
+			trouble = true;
+			num += ADVFS_TD_TAGS_PG - num % ADVFS_TD_TAGS_PG - 1U;
+			continue;
+		}
+		fe = chain_find(t, false, &c, ADVFS_BSR_BFS_ATTR, sizeof(*fe),
+		    NULL, &mc, &broken);
+		if (fe == NULL || ADVFS_R32(mc.tag.num) != num) {
+			trouble = true;
+			continue;	/* found below, if it is there */
+		}
+		if (ADVFS_R16(fe->state) != ADVFS_BFS_ODS_VALID)
+			continue;	/* it is being deleted */
+		rc = set_add(t, num, &c, fe);
+	}
+	advfs_map_free(&dir);
+	if (rc == ADVFS_E_OK && (trouble || t->nset == 0))
+		rc = sets_scan(t);
+	return rc;
+}
+
+static int
+set_open(advfs_t64_set_t *s)
+{
+	advfs_t64_t *t = s->t;
+	uint32_t frag_tag;
+	char nm[4U * ADVFS_BFS_NAME_SZ + 8U];
+	int rc;
+
+	(void)advfs_name_str(s->name, (uint32_t)strlen(s->name), nm,
+	    sizeof(nm));
+	if (s->cell.vd != 0) {
+		rc = map_load(t, false, &s->cell, &s->tagdir);
+		if (rc != ADVFS_E_OK)
+			return rc;
+		if (s->tagdir.err != ADVFS_MAP_OK)
+			bad(t, "Fileset \"%s\": the tag directory %s.", nm,
+			    s->tagdir.why);
+		s->src.td_pages = tag_pages(t, &s->tagdir);
+	}
+	if (s->orig_tag != 0 && s->orig == NULL)
+		bad(t, "Fileset \"%s\" is a clone, and its original is lost: "
+		    "only what it has itself can be saved.", nm);
+	if (s->frag_tag == 0)
+		return ADVFS_E_OK;
+	/* It is no file for anybody else */
+	frag_tag = s->frag_tag;
+	s->frag_tag = 0;
+	rc = t64_open(&s->src, frag_tag, &s->frags);
+	s->frag_tag = frag_tag;
+	if (rc == ADVFS_E_NOMEM)
+		return rc;
+	s->has_frags = rc == ADVFS_E_OK;
+	if (!s->has_frags || s->frags.map.err != ADVFS_MAP_OK)
+		bad(t, "Fileset \"%s\": the frag file is %s: small files and "
+		    "the ends of others can be lost.", nm, s->has_frags ?
+		    "damaged" : "lost");
+	return ADVFS_E_OK;
+}
+
+/* Disks of two domains can have different numbers, but not the same id */
+static void
+ids_compare(advfs_t64_t *t)
+{
+	advfs_cell_ref_t c = { 0, 0, ADVFS_T64_CELL_RBMT };
+	const advfs_domain_attr_t *da;
+	advfs_domain_id_t id;
+	advfs_mcell_t mc;
+	uint32_t i, first = 0;
+	bool broken;
+
+	memset(&id, 0, sizeof(id));
+	for (i = 0; i < t->dom->nvol; i++) {
+		c.vd = t->dom->vol[i].vd;
+		da = chain_find(t, true, &c, ADVFS_BSR_DMN_ATTR, sizeof(*da),
+		    NULL, &mc, &broken);
+		if (da == NULL)
+			continue;
+		if (first == 0) {
+			first = c.vd;
+			id = da->bfDomainId;
+		} else if (memcmp(&id, &da->bfDomainId, sizeof(id)) != 0) {
+			bad(t, "Volumes %u and %u have the ids of different "
+			    "domains.  If they are not from the same one, the "
+			    "files are wrong: save those of each domain "
+			    "alone.", first, c.vd);
+		}
+	}
+}
+
+int
+advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
+{
+	bool trouble = false;
+	uint32_t i;
+	int rc;
+
+	memset(t, 0, sizeof(*t));
+	t->dom = dom;
+	t->log = log;
+	rc = vols_identify(t);
+	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
+		rc = vol_load(t, &dom->vol[i], &trouble);
+	if (rc == ADVFS_E_OK) {
+		ids_compare(t);
+		rc = sets_load(t, trouble);
+	}
+	if (rc == ADVFS_E_OK && t->nset == 0) {
+		fprintf(stderr, "there is no fileset in the domain\n");
+		rc = ADVFS_E_CORRUPT;
+	}
+	/* The array does not move any more */
+	for (i = 0; i < t->nset; i++) {
+		advfs_t64_set_t *s = &t->set[i];
+
+		s->t = t;
+		if (s->orig_tag != 0)
+			s->orig = set_find(t, s->orig_tag);
+		if (s->orig != NULL && s->orig->orig_tag != 0)
+			s->orig = NULL;		/* a clone has no clones */
+		s->src.op = &t64_ops;
+		s->src.any_tag = true;
+		s->src.dom = dom;
+		s->src.set = s;
+	}
+	/* The tags of the originals have to be there for the clones */
+	for (i = 0; i < 2U * t->nset && rc == ADVFS_E_OK; i++) {
+		if ((t->set[i % t->nset].orig_tag != 0) == (i >= t->nset))
+			rc = set_open(&t->set[i % t->nset]);
+	}
+	if (rc == ADVFS_E_OK && t->nomem)
+		rc = ADVFS_E_NOMEM;
+	if (rc != ADVFS_E_OK) {
+		if (rc == ADVFS_E_NOMEM)
+			fprintf(stderr, "not enough memory\n");
+		advfs_t64_close(t);
+	}
+	return rc;
+}
+
+void
+advfs_t64_close(advfs_t64_t *t)
+{
+	uint32_t i;
+
+	for (i = 0; i < t->nset; i++) {
+		advfs_map_free(&t->set[i].tagdir);
+		advfs_file_close(&t->set[i].frags);
+	}
+	free(t->set);
+	free(t->home);
+	memset(t, 0, sizeof(*t));
+}

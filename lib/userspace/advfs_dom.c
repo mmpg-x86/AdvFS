@@ -1271,11 +1271,6 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 	advfs_io_posix_init(&v->io, &v->fd);
 	if (vol_newer(v))
 		return ADVFS_E_BAD_VERSION;
-	if (vol_tru64(v)) {
-		fprintf(stderr, "%s: a volume made by Tru64 UNIX, which these "
-		    "tools cannot read yet; nothing was changed\n", path);
-		return ADVFS_E_LEGACY_IMAGE;
-	}
 	return ADVFS_E_OK;
 }
 
@@ -1520,6 +1515,28 @@ advfs_dom_load(advfs_dom_t *dom)
 		dom->td_pages = UINT32_MAX / ADVFS_TD_TAGS_PG - 1U;
 }
 
+/* All volumes have to be from the same system */
+static int
+vol_kind(advfs_dom_t *dom, uint32_t i, int flags)
+{
+	advfs_volume_t *v = &dom->vol[i];
+	bool tru64 = vol_tru64(v);
+
+	if (tru64 && !((flags & ADVFS_DOM_TRU64) && !dom->rw)) {
+		fprintf(stderr, "%s: a volume made by Tru64 UNIX; only "
+		    "\"fsck_advfs -S\" can read it, to save its files.  "
+		    "Nothing was changed\n", v->path);
+		return ADVFS_E_LEGACY_IMAGE;
+	}
+	if (i > 0 && tru64 != dom->tru64) {
+		fprintf(stderr, "%s and %s: only one of them was made by Tru64 "
+		    "UNIX\n", dom->vol[0].path, v->path);
+		return ADVFS_E_CORRUPT;
+	}
+	dom->tru64 = tru64;
+	return ADVFS_E_OK;
+}
+
 int
 advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 {
@@ -1541,10 +1558,14 @@ advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 	for (i = 0; i < (uint32_t)npaths; i++) {
 		dom->nvol = i + 1U;
 		rc = vol_open(dom, &dom->vol[i], paths[i]);
+		if (rc == ADVFS_E_OK)
+			rc = vol_kind(dom, i, flags);
 		if (rc != ADVFS_E_OK) {
 			advfs_dom_close(dom);
 			return rc;
 		}
+		if (dom->tru64)
+			continue;
 		vol_identify(&dom->vol[i], i);
 		for (j = 0; j < i; j++) {
 			if (dom->vol[j].vd == dom->vol[i].vd) {
@@ -1556,7 +1577,8 @@ advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 			}
 		}
 	}
-	advfs_dom_load(dom);
+	if (!dom->tru64)
+		advfs_dom_load(dom);
 	return ADVFS_E_OK;
 }
 
