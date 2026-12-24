@@ -14,7 +14,10 @@
 #
 # tests/vm has tests of our own. They run in the same VM in place of xfstests
 # and pass if they exit with 0. A line "# kernel parameters: ..." in one of them
-# is added to the command line of the kernel.
+# is added to the command line of the kernel, and modprobe finds the modules in a
+# line "# kernel modules: ...".
+#
+# QEMU_CPUS and QEMU_MEM (in MB) change the size of a VM, 2 and 3072.
 #
 # -d takes a partition for the disks of the guests, ALL OF WHICH IS OVERWRITTEN,
 # instead of image files. With more than one -d the VMs are spread over them. The
@@ -199,6 +202,23 @@ mkdir -p "$I/opt/lib/modules/$V"
 for m in scsi/scsi_common scsi/scsi_mod scsi/sd_mod scsi/scsi_debug md/dm-zero; do
 	[ ! -f "$BUILD/drivers/$m.ko" ] ||
 		cp "$BUILD/drivers/$m.ko" "$I/opt/lib/modules/$V/"
+done
+add_module() {
+	local f
+	[ ! -f "$I/opt/lib/modules/$V/$1.ko" ] || return 0
+	f=$(find "$BUILD" -name "$1.ko" -print -quit)
+	# It can be built in
+	[ -n "$f" ] || return 0
+	cp "$f" "$I/opt/lib/modules/$V/"
+	for f in $(/usr/sbin/modinfo -F depends "$f" | tr , ' '); do
+		add_module "$f"
+	done
+}
+for t in "${TESTS[@]}"; do
+	[ -f "$ROOT/$t" ] || continue
+	for m in $(sed -n 's/^# kernel modules: //p' "$ROOT/$t"); do
+		add_module "$m"
+	done
 done
 touch "$I/opt/lib/modules/$V"/modules.{order,builtin,builtin.modinfo}
 /usr/sbin/depmod -b "$I/opt" "$V"
@@ -389,7 +409,7 @@ run_one() {
 	fi
 	# shellcheck disable=SC2086 # ACCEL is several options
 	timeout -k 5 "$LIMIT" qemu-system-x86_64 \
-		$ACCEL -smp 2 -m 3072 \
+		$ACCEL -smp "${QEMU_CPUS:-2}" -m "${QEMU_MEM:-3072}" \
 		-display none -serial "file:$d/console.log" -no-reboot -nic none \
 		-kernel "$BZIMAGE" -initrd "$WORK/initrd.gz" \
 		-append "console=ttyS0 panic=-1 no5lvl nokaslr loglevel=8 printk.time=1 kmemleak=on rdinit=/init $extra" \
