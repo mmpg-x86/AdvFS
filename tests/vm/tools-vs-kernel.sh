@@ -7,6 +7,7 @@
 #   - advfsdb shows the names, attributes and contents that the kernel had
 #   - fsck_advfs -S copies out the same tree
 #   - advfs-replay leaves the crashed volume as a mount does
+#   - fsck_advfs does not repair a mounted volume
 #   - the kernel mounts what advfs-replay and "fsck_advfs -p" wrote
 # The same with domains of two volumes, if the module can add a volume.
 #
@@ -53,10 +54,10 @@ for c in sh mount umount mkdir rm ls cat dd sync echo grep dmesg insmod poweroff
     stat sleep tr printf find sort chmod chown mknod mkfifo tar seq truncate wc readlink; do
 	ln -sf busybox "$OUT/initrd/bin/$c"
 done
-# To set extended attributes and ACLs, if they are here
-for c in setfattr getfattr setfacl; do
+# fsck_advfs, and to set extended attributes and ACLs, if they are here
+for c in "$FSCK" setfattr getfattr setfacl; do
 	f=$(command -v "$c") || continue
-	rm -f "$OUT/initrd/bin/$c"
+	rm -f "$OUT/initrd/bin/${c##*/}"
 	cp "$f" "$OUT/initrd/bin/"
 	ldd "$f" | grep -o '/[^ ]*' | while read -r l; do
 		mkdir -p "$OUT/initrd${l%/*}"
@@ -123,12 +124,24 @@ insmod /advfs.ko || fail insmod
 if grep -q tools_mode=fill /proc/cmdline; then
 	mount -t advfs /dev/vda /a && mount -t advfs /dev/vdb /b || fail mount
 	fill /a || fail "fill a"
+	# More than the first pages of the BMT and of the tag directory have
+	mkdir /a/lots
+	for i in $(seq 1 2500); do echo "$i" > /a/lots/$i || fail "file $i"; done
+	# fsck must not write to a volume that is in use
+	sync
+	for o in -p -y; do
+		fsck_advfs $o /dev/vda > /tmp/fsck 2>&1
+		rc=$?
+		cat /tmp/fsck
+		[ $rc = 8 ] || fail "fsck_advfs $o of a mounted volume: exit $rc"
+	done
 	list /a > /tmp/list; tar -cf /dev/vdc -C /a . || fail tar
 	dd if=/tmp/list of=/dev/vdd conv=notrunc 2>/dev/null
 	(cd /a && find . | sort | while read -r f; do
 		/bin/getfattr -h -d -m - -e hex "$f" 2>/dev/null; done) > /tmp/attrs
 	dd if=/tmp/attrs of=/dev/vde conv=notrunc 2>/dev/null
 	umount /a || fail umount
+	fsck_advfs -p /dev/vda || fail "fsck_advfs -p after umount"
 	exec 5> /b/open; echo data >&5; rm /b/open
 	fill /b || fail "fill b"; sync
 	for i in $(seq 1 120); do
@@ -302,6 +315,15 @@ if [ -s "$OUT/attrs.kernel" ]; then
 fi
 check "advfsdb cat" cmp <("$DB" "$OUT/clean.img" cat /frag.a) "$OUT/tree.kernel/frag.a"
 check "the unmounted volume is clean" "$FSCK" --strict "$OUT/clean.img"
+grown() {
+	python3 -I - "$OUT/clean.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(json.dumps({k: v for k, v in d.items() if k != "files"}, indent=1))
+sys.exit(max(x["tag"] for x in d["files"]) <= 2044)
+PY
+}
+check "the tag directory has more than two pages" grown
 check "advfsdb verify" "$DB" "$OUT/clean.img" verify
 
 # The crashed volume: by the kernel, by advfs-replay, and by fsck -p
