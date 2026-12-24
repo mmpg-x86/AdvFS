@@ -741,6 +741,30 @@ advfs_fd_lock(int fd, const char *path)
 	return false;
 }
 
+/* Whether Tru64 UNIX made the volume.  mkfs_advfs clears the place where that
+ * has its magic number, but the module does not when it adds a volume to a
+ * domain.  So it only counts without a superblock of ours, and without the
+ * volume attributes that fsck can repair one from. */
+static bool
+vol_tru64(const advfs_volume_t *v)
+{
+	advfs_bmt_page_t pg;
+	uint32_t old, our, dr;
+	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
+
+	return v->io.read(v->io.ctx, ADVFS_TRU64_MAGIC_OFF, &old,
+	    sizeof(old)) == 0 && ADVFS_R32(old) == MSFS_MAGIC &&
+	    v->io.read(v->io.ctx, sb + MSFS_MAGIC_OFFSET, &our,
+	    sizeof(our)) == 0 && ADVFS_R32(our) != MSFS_MAGIC &&
+	    v->io.read(v->io.ctx, sb + ADVFS_DOMAIN_ROOT_OFF, &dr,
+	    sizeof(dr)) == 0 && ADVFS_R32(dr) != MSFS_MAGIC &&
+	    v->io.read(v->io.ctx, (uint64_t)MSFS_RESERVED_BLKS * ADVFS_PGSZ,
+	    &pg, sizeof(pg)) == 0 &&
+	    (advfs_bmt_page_validate(&pg) != ADVFS_E_OK ||
+	    advfs_rec_find(&pg.bsMCA[ADVFS_RBMT_ATTR_CELL], ADVFS_BSR_VD_ATTR,
+	    sizeof(advfs_vol_attr_t), NULL) == NULL);
+}
+
 static int
 vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 {
@@ -804,6 +828,11 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 	    (uint32_t)(sz / ADVFS_PGSZ);
 	v->pgs = v->dev_pgs;
 	advfs_io_posix_init(&v->io, &v->fd);
+	if (vol_tru64(v)) {
+		fprintf(stderr, "%s: a volume made by Tru64 UNIX, which these "
+		    "tools cannot read yet; nothing was changed\n", path);
+		return ADVFS_E_LEGACY_IMAGE;
+	}
 	return ADVFS_E_OK;
 }
 

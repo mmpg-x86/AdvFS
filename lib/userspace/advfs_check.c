@@ -1264,7 +1264,7 @@ check_super(struct ck *ck)
 	memcpy(&dr, buf, sizeof(dr));
 	rc = advfs_domain_root_validate(&dr);
 	if (rc == ADVFS_E_LEGACY_IMAGE)
-		goto out;	/* a Tru64 volume does not have one */
+		goto out;	/* old volumes do not have one */
 	if (rc == ADVFS_E_BAD_CHECKSUM) {
 		if (prob(ck, SAFE, "domain root: wrong checksum"))
 			bad = true;

@@ -151,12 +151,20 @@ typedef struct advfs_file {
 bool advfs_image_in_use(const struct stat *st);
 bool advfs_fd_lock(int fd, const char *path);
 
+/* Where a volume made by Tru64 UNIX has its magic number: it counts blocks of
+ * 512 bytes, so its superblock is at another place than ours */
+#define ADVFS_TRU64_MAGIC_OFF	\
+	(MSFS_FAKE_SB_BLK * ADVFS_BS_BLKSIZE + MSFS_MAGIC_OFFSET)
+
 /* Open flags */
 #define ADVFS_DOM_RW	1	/* the changes will be written */
 
 /*
  * Open the volumes in paths.  Messages go to stderr.  With ADVFS_DOM_RW a
  * device that is mounted is refused, and on Linux an image that is.
+ *
+ * A volume made by Tru64 UNIX is refused with ADVFS_E_LEGACY_IMAGE: all block
+ * numbers on it would be taken for others.
  *
  * Damaged volumes can be opened too, so what these functions return has only
  * been checked as far as it takes to read it safely.  Finding values that are

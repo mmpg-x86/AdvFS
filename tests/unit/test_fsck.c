@@ -862,6 +862,24 @@ main(void)
 	snprintf(cmd, sizeof(cmd), "cp %s/clean_64m.img clean.img",
 	    IMAGES_DIR);
 	CHECK(sh(cmd) == 0);
+
+	printf("== a volume of Tru64\n");
+	poke(1, 9564 - ADVFS_PGSZ, MSFS_MAGIC, 4);
+	/* What was on the disk before ours does not matter */
+	CHECK(fsck("-n c.img") == 0);
+	CHECK(sh("dd if=/dev/zero of=c.img bs=8k seek=16 count=1 "
+	    "conv=notrunc") == 0);
+	/* Not even if only the superblock is lost */
+	CHECK(fsck("-n c.img") == 4);
+	CHECK(sh("dd if=/dev/zero of=c.img bs=8k seek=32 count=1 "
+	    "conv=notrunc") == 0);
+	CHECK(sh("cp c.img t.img") == 0);
+	CHECK(fsck("-n c.img") == 8);
+	CHECK(strstr(out, "Tru64") != NULL);
+	CHECK(fsck("-y c.img") == 8);
+	CHECK(replay("c.img replay") == 1);
+	CHECK(strstr(out, "Tru64") != NULL);
+	CHECK(sh("cmp -s c.img t.img") == 0);
 	for (rc = 0; rc < 6; rc++) {
 		static const uint32_t vals[] = { 1000, 0x7fffffffU, 0 };
 		size_t off = rc < 3 ? offsetof(advfs_bmt_page_t, bsMCA) +

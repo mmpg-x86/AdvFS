@@ -24,7 +24,9 @@
 #define ADVFS_E_LEGACY_IMAGE   10   /* domain_root slot is zero-filled:
                                      * legacy Tru64/original AdvFS image that
                                      * predates the NetBSD port domain_root.
-                                     * Caller must use BMT discovery instead. */
+                                     * Caller must use BMT discovery instead.
+                                     * advfs_dom_open(): a volume that Tru64
+                                     * made, which cannot be read. */
 
 /*
  * Alias: ADVFS_E_BADMAGIC is an alternate name for ADVFS_E_CORRUPT used
