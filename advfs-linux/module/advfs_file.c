@@ -157,13 +157,28 @@ static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 
 	if (iocb->ki_flags & IOCB_DIRECT) {
 		struct inode *inode = file_inode(iocb->ki_filp);
-		ssize_t ret;
+		size_t behind = 0;
+		ssize_t ret = 0;
+		loff_t size;
 
 		/* So that truncate can wait for those that have started
 		 * and none begins while it frees blocks */
 		inode_lock_shared(inode);
-		ret = iomap_dio_rw(iocb, to, ADVFS_IOMAP, NULL,
-		    0, NULL, 0);
+		/* The block with the end of the file has zeros behind that.
+		 * The next one can hold anything, and the device would put it
+		 * into the buffer, behind the bytes that are reported. */
+		size = i_size_read(inode);
+		if (iocb->ki_pos < size) {
+			size = round_up(size, i_blocksize(inode)) -
+			    iocb->ki_pos;
+			if (iov_iter_count(to) > size) {
+				behind = iov_iter_count(to) - size;
+				iov_iter_truncate(to, size);
+			}
+			ret = iomap_dio_rw(iocb, to, ADVFS_IOMAP, NULL,
+			    0, NULL, 0);
+			iov_iter_reexpand(to, iov_iter_count(to) + behind);
+		}
 		inode_unlock_shared(inode);
 		return ret;
 	}
