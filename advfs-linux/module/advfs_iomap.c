@@ -130,6 +130,11 @@ again:
 		if (new || pos + length > i_size_read(inode) ||
 		    (state & (I_DIRTY_DATASYNC | I_SYNC)))
 			iomap->flags |= IOMAP_F_DIRTY;
+#ifdef ADVFS_ATOMIC_WRITES
+		/* It is in one block, see atomic_max */
+		if (flags & IOMAP_ATOMIC)
+			iomap->flags |= IOMAP_F_ATOMIC_BIO;
+#endif
 	}
 
 	iomap->type = IOMAP_MAPPED;

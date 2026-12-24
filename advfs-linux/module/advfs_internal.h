@@ -435,6 +435,11 @@ struct advfs_sb_info {
 						 * look for them */
 	unsigned int		dio_mem_align;	/* for statx */
 	unsigned int		dio_offset_align;
+	/* Sizes of atomic writes that all volumes can do, no larger than a
+	 * block of AdvFS: only that is in one piece. atomic_max is 0 if there
+	 * is a volume that has none. Like dio_mem_align. */
+	unsigned int		atomic_min;
+	unsigned int		atomic_max;
 	unsigned int		shutdown;	/* until the next mount, nothing
 						 * is read or written */
 
@@ -515,6 +520,15 @@ static inline struct advfs_sb_info *ADVFS_SB(struct super_block *sb)
 {
 	return sb->s_fs_info;
 }
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+#define ADVFS_ATOMIC_WRITES
+
+static inline bool advfs_can_atomic_write(const struct advfs_sb_info *sbi)
+{
+	return READ_ONCE(sbi->atomic_min) <= READ_ONCE(sbi->atomic_max);
+}
+#endif
 
 static inline bool advfs_is_shutdown(struct super_block *sb)
 {

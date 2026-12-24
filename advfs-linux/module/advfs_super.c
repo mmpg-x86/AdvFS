@@ -276,6 +276,13 @@ void advfs_note_dio_align(struct advfs_sb_info *sbi, struct block_device *bdev)
 	    bdev_dma_alignment(bdev) + 1));
 	WRITE_ONCE(sbi->dio_offset_align, max(sbi->dio_offset_align,
 	    bdev_logical_block_size(bdev)));
+#ifdef ADVFS_ATOMIC_WRITES
+	WRITE_ONCE(sbi->atomic_min, max(sbi->atomic_min,
+	    bdev_atomic_write_unit_min_bytes(bdev)));
+	WRITE_ONCE(sbi->atomic_max, min(sbi->atomic_max,
+	    bdev_can_atomic_write(bdev) ?
+	    bdev_atomic_write_unit_max_bytes(bdev) : 0));
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -755,6 +762,8 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		v1->state = ADVFS_VDS_ACTIVE;
 		v1->bdev_file = NULL;	/* VFS owns control vol bdev */
 		v1->bdev = sb->s_bdev;
+		sbi->atomic_min = sb->s_blocksize;
+		sbi->atomic_max = ADVFS_PGSZ;
 		advfs_note_dio_align(sbi, sb->s_bdev);
 		advfs_io_kern_init(&v1->io, &v1->kern_ctx, sb, sb->s_bdev);
 		v1->rbmt_blk = MSFS_RESERVED_BLKS;

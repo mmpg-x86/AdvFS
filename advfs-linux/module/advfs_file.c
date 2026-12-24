@@ -212,6 +212,7 @@ static const struct iomap_dio_ops advfs_dio_write_ops = {
 static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	size_t count = iov_iter_count(from);
 	bool sync = false;
 	ssize_t ret;
 
@@ -227,6 +228,19 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	ret = generic_write_checks(iocb, from);
 	if (ret <= 0)
 		goto out;
+#ifdef ADVFS_ATOMIC_WRITES
+	/* With the position and length that it has now. Aligned and not longer
+	 * than a block it is in one block. */
+	if (iocb->ki_flags & IOCB_ATOMIC) {
+		const struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+
+		ret = ret != count || count < READ_ONCE(sbi->atomic_min) ||
+		    count > READ_ONCE(sbi->atomic_max) ? -EINVAL :
+		    generic_atomic_write_valid(iocb, from);
+		if (ret)
+			goto out;
+	}
+#endif
 
 	ret = file_remove_privs(iocb->ki_filp);
 	if (ret)
@@ -330,6 +344,10 @@ static int advfs_file_open(struct inode *inode, struct file *file)
 	if (advfs_is_shutdown(inode->i_sb))
 		return -EIO;
 	file->f_mode |= FMODE_CAN_ODIRECT;
+#ifdef ADVFS_ATOMIC_WRITES
+	if (advfs_can_atomic_write(ADVFS_SB(inode->i_sb)))
+		file->f_mode |= FMODE_CAN_ATOMIC_WRITE;
+#endif
 	return dquot_file_open(inode, file);
 }
 
@@ -720,6 +738,15 @@ int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
 		stat->dio_offset_align = READ_ONCE(sbi->dio_offset_align);
 		stat->result_mask |= STATX_DIOALIGN;
 	}
+#ifdef ADVFS_ATOMIC_WRITES
+	if ((request_mask & STATX_WRITE_ATOMIC) && S_ISREG(inode->i_mode)) {
+		bool can = advfs_can_atomic_write(sbi);
+
+		generic_fill_statx_atomic_writes(stat,
+		    can ? READ_ONCE(sbi->atomic_min) : 0,
+		    can ? READ_ONCE(sbi->atomic_max) : 0, 0);
+	}
+#endif
 	return 0;
 }
 

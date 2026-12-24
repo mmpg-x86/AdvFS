@@ -716,8 +716,6 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 		}
 	}
 
-	advfs_note_dio_align(sbi, vol->bdev);
-
 	/* 3. Format the new volume */
 	err = advfs_format_new_volume(sb, vol);
 	if (err)
@@ -739,6 +737,10 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 	err = advfs_log_sync(sbi);
 	if (err)
 		goto err_destroy_sbm;
+
+	/* Before a file can have blocks there, and not if the volume is not
+	 * added after all */
+	advfs_note_dio_align(sbi, vol->bdev);
 
 	/* 6. Activate under domain_lock */
 	mutex_lock(&sbi->domain_lock);
