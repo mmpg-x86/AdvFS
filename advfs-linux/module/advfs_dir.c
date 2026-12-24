@@ -118,16 +118,18 @@ static int advfs_dir_find(struct inode *dir, const char *name, uint32_t len,
 			const advfs_tag_t *ftag;
 
 			if (ADVFS_R32(e->tag_num) == 0 ||
-			    ADVFS_R16(e->namecount) != len ||
-			    memcmp(e->name, name, len))
+			    ADVFS_R16(e->namecount) != len)
 				continue;
-
 			pos->size = ADVFS_R16(e->size);
 			pos->off = it.offset - pos->size;
-			err = -EUCLEAN;
+			/* It can be the last one in the page */
 			if (pos->size < ADVFS_DIR_ENTRY_TAG_OFF(len) +
-			    sizeof(advfs_tag_t))
+			    sizeof(advfs_tag_t)) {
+				err = -EUCLEAN;
 				goto out;
+			}
+			if (memcmp(e->name, name, len))
+				continue;
 			ftag = advfs_dir_entry_tag(e);
 			pos->tag.num = ADVFS_R32(ftag->num);
 			pos->tag.seq = ADVFS_R32(ftag->seq);
@@ -211,14 +213,74 @@ const struct export_operations advfs_export_ops = {
 /* advfs_readdir                                                      */
 /* ------------------------------------------------------------------ */
 
+/* The last pages that advfs_dtype() has read. Files that were made one after the
+ * other are next to each other in both. */
+struct advfs_dtype_pages {
+	advfs_tdir_pg_t		*tdir;
+	advfs_bmt_page_t	*bmt;
+	uint32_t		tdir_page;
+	uint32_t		bmt_page;
+	uint32_t		vd;		/* 0: bmt has no page */
+	bool			have_tdir;
+};
+
+/*
+ * The type of a file. Directories do not have it on disk, but overlayfs needs
+ * it to see whiteouts, and it spares others a stat of each file.
+ */
+static unsigned int advfs_dtype(struct super_block *sb, uint32_t tag,
+    struct advfs_dtype_pages *p)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	const advfs_tag_record_t *tr;
+	const advfs_mcell_rec_t *hdr;
+	struct advfs_volume *vol;
+	advfs_mcell_id_t mcid;
+	uint32_t vd;
+
+	if (!p->have_tdir || p->tdir_page != tag / ADVFS_TD_TAGS_PG) {
+		p->tdir_page = tag / ADVFS_TD_TAGS_PG;
+		p->have_tdir = !advfs_tagdir_get(sbi, p->tdir_page, p->tdir);
+		if (!p->have_tdir)
+			return DT_UNKNOWN;
+	}
+	tr = &p->tdir->tMapA[tag % ADVFS_TD_TAGS_PG];
+	if (!(ADVFS_R16(tr->u.inuse.seqNo) & ADVFS_TD_IN_USE))
+		return DT_UNKNOWN;
+	mcid = tr->u.inuse.bfMCId;
+	vd = ADVFS_R16(tr->u.inuse.vdIndex);
+	if (mcid.cell >= ADVFS_BSPG_CELLS)
+		return DT_UNKNOWN;
+
+	if (!p->vd || p->vd != vd || p->bmt_page != mcid.page) {
+		vol = advfs_extent_volume(sbi, vd);
+		p->vd = 0;
+		if (!vol || advfs_bmt_get(vol, mcid.page, p->bmt))
+			return DT_UNKNOWN;
+		p->vd = vd;
+		p->bmt_page = mcid.page;
+	}
+	/* The pages are from different times, if files come and go */
+	if (ADVFS_R32(p->bmt->bsMCA[mcid.cell].tag.num) != tag)
+		return DT_UNKNOWN;
+	hdr = advfs_mcell_find_rec(&p->bmt->bsMCA[mcid.cell],
+	    ADVFS_BMTR_FS_STAT);
+	if (!hdr || hdr->bCnt < sizeof(*hdr) + sizeof(advfs_fs_stat_t))
+		return DT_UNKNOWN;
+	return fs_umode_to_dtype(ADVFS_R32(
+	    ((const advfs_fs_stat_t *)(hdr + 1))->advfs_st_mode));
+}
+
 static int advfs_readdir(struct file *file, struct dir_context *ctx)
 {
 	struct inode *dir = file_inode(file);
 	struct advfs_inode_info *dii = ADVFS_I(dir);
 	uint32_t npages = advfs_dir_page_count(dii);
-	uint32_t start_page, start_off;
+	struct advfs_dtype_pages types = { };
+	uint32_t start_page;
 	uint8_t *page_buf;
 	uint32_t pg;
+	int err = 0;
 
 	if (!dir_emit_dots(file, ctx))
 		return 0;
@@ -231,22 +293,27 @@ static int advfs_readdir(struct file *file, struct dir_context *ctx)
 		ctx->pos = 2;
 
 	start_page = (ctx->pos - 2) / ADVFS_DIR_USABLE_SZ;
-	start_off  = (ctx->pos - 2) % ADVFS_DIR_USABLE_SZ;
 
-	page_buf = kmalloc(ADVFS_PGSZ, GFP_NOFS);
-	if (!page_buf)
-		return -ENOMEM;
+	page_buf = kmalloc(ADVFS_PGSZ, GFP_KERNEL);
+	types.tdir = kmalloc(sizeof(*types.tdir), GFP_KERNEL);
+	types.bmt = kmalloc(sizeof(*types.bmt), GFP_KERNEL);
+	if (!page_buf || !types.tdir || !types.bmt) {
+		err = -ENOMEM;
+		goto out;
+	}
 
-	for (pg = start_page; pg < npages && pg < ADVFS_MAX_CHAIN_DEPTH; pg++) {
+	for (pg = start_page; pg < npages; pg++) {
 		advfs_dir_iter_t it;
 		const advfs_dir_entry_t *e;
-		int err;
 
-		err = advfs_read_dir_page(dir, pg, page_buf);
-		if (err) {
-			kfree(page_buf);
-			return err;
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			goto out;
 		}
+		cond_resched();
+		err = advfs_read_dir_page(dir, pg, page_buf);
+		if (err)
+			goto out;
 
 		advfs_dir_iter_init(&it, page_buf);
 		while ((e = advfs_dir_iter_next(&it)) != NULL) {
@@ -267,20 +334,27 @@ static int advfs_readdir(struct file *file, struct dir_context *ctx)
 			    entry_off;
 			if (entry_pos < ctx->pos)
 				continue;
+			if (ADVFS_DIR_ENTRY_TAG_OFF(ADVFS_R16(e->namecount)) +
+			    sizeof(advfs_tag_t) > ADVFS_R16(e->size)) {
+				err = -EUCLEAN;
+				goto out;
+			}
 
 			if (!dir_emit(ctx, e->name, ADVFS_R16(e->namecount),
-			    ADVFS_R32(e->tag_num), DT_UNKNOWN)) {
-				kfree(page_buf);
-				return 0;
-			}
+			    ADVFS_R32(e->tag_num), advfs_dtype(dir->i_sb,
+			    ADVFS_R32(e->tag_num), &types)))
+				goto out;
 			ctx->pos = entry_pos + 1;
 		}
 	}
 
 	/* Mark end of directory */
 	ctx->pos = 2 + (loff_t)npages * ADVFS_DIR_USABLE_SZ;
+out:
+	kfree(types.bmt);
+	kfree(types.tdir);
 	kfree(page_buf);
-	return 0;
+	return err;
 }
 
 /* ------------------------------------------------------------------ */

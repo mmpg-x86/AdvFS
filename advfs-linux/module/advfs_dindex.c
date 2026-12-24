@@ -21,8 +21,9 @@
 #include <linux/hash.h>
 #include <linux/stringhash.h>
 
-/* A directory with fewer pages has no index */
+/* A directory with fewer pages has no index, and neither has one with more */
 #define DINDEX_MIN_PAGES	3
+#define DINDEX_MAX_PAGES	(1U << 20)
 
 struct advfs_dindex_name {
 	struct hlist_node	node;
@@ -115,7 +116,8 @@ static struct advfs_dindex *dindex_make(struct inode *dir, uint32_t pages)
 	ix = kzalloc(sizeof(*ix), GFP_NOFS);
 	if (!buf || !ix)
 		goto fail;
-	/* About 200 names fit into a page */
+	/* About 200 names fit into a page. When the directory has twice as
+	 * many pages the index is made again, with a larger table. */
 	ix->bits = clamp(ilog2(pages) + 7, 8, 20);
 	ix->pages = pages;
 	ix->max_pages = roundup_pow_of_two(pages + 1);
@@ -170,20 +172,21 @@ static struct advfs_dindex *dindex_get(struct inode *dir, uint32_t pages,
 	struct advfs_dindex *ix = ii->dindex;
 
 	lockdep_assert_held(&ii->dir_lock);
-	if (pages < DINDEX_MIN_PAGES)
+	if (pages < DINDEX_MIN_PAGES || pages > DINDEX_MAX_PAGES)
 		return NULL;
 	if (!make)
 		return ix && ix->pages == pages ? ix : NULL;
-	if (ix && (ix->pages != pages || ix->gone > ix->names / 2 + 64 ||
-	    (ix->bits < 20 && ix->names >> ix->bits > 4))) {
+	if (ix && (ix->pages != pages || ix->gone > ix->names / 2 + 64)) {
 		dindex_free(ix);
 		ix = NULL;
 	}
-	if (!ix) {
+	if (!ix && !ii->no_dindex) {
 		ix = dindex_make(dir, pages);
-		/* It works without */
-		if (IS_ERR(ix))
+		/* It works without. Do not read everything twice each time. */
+		if (IS_ERR(ix)) {
+			ii->no_dindex = PTR_ERR(ix) != -EINTR;
 			ix = NULL;
+		}
 	}
 	ii->dindex = ix;
 	return ix;
