@@ -40,7 +40,7 @@ SAN_FLAGS_ASAN = -fsanitize=address,undefined -fno-sanitize-recover=all -g -O1
 # Build B: LSan only — catches memory/fd leaks (incompatible with ASan)
 SAN_FLAGS_LSAN = -fsanitize=leak -fno-sanitize-recover=all -g -O1
 
-.PHONY: all all-gcc all-clang san-asan san-lsan test fuzz lint clean vm-build vm-test check-headers qa dashboard hooks sashiko
+.PHONY: all all-gcc all-clang san-asan san-lsan test fuzz tru64 lint clean vm-build vm-test check-headers qa dashboard hooks sashiko
 
 all:
 	@for d in $(SUBDIRS); do $(MAKE) -C $$d CC=$(CC) CFLAGS="$(CFLAGS)" || exit 1; done
@@ -63,6 +63,10 @@ test: check-headers all
 fuzz: all
 	$(MAKE) -C tests/fuzz check
 
+# Images in the layout of Tru64 UNIX, needs python3
+tru64:
+	$(MAKE) -C tests/tru64-image check
+
 check-headers:
 	@echo "Checking headers compile standalone..."
 	@printf '#include "advfs/ods.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
@@ -83,7 +87,7 @@ lint:
 		diff - {} && echo "lint OK" || echo "lint FAILED"
 
 clean:
-	@for d in $(SUBDIRS) tests/unit tests/integration; do $(MAKE) -C $$d clean 2>/dev/null; done
+	@for d in $(SUBDIRS) tests/unit tests/integration tests/tru64-image; do $(MAKE) -C $$d clean 2>/dev/null; done
 	find . -name '*.o' -o -name '*.a' -delete
 
 vm-build:
