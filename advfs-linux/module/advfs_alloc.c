@@ -617,9 +617,19 @@ int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
 	if (!vol || READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
 		return -ENOSPC;
 
+again:
 	mutex_lock(&vol->sbm_lock);
 
 	fr = find_best_fit(&vol->sbm_tree, count);
+	if (!fr && vol->trimming) {
+		unsigned int seq = vol->trim_seq;
+
+		/* Not full: advfs_trim_volume() has a piece, for as long as
+		 * the device needs to discard it */
+		mutex_unlock(&vol->sbm_lock);
+		wait_event(vol->trim_wait, READ_ONCE(vol->trim_seq) != seq);
+		goto again;
+	}
 	if (!fr || fr->start < ADVFS_MIN_DATA_BLK ||
 	    (uint64_t)fr->start + count > vol->total_clusters ||
 	    (fr->start % SBM_BITS_PG + (uint64_t)count - 1) / SBM_BITS_PG >=
@@ -866,4 +876,94 @@ int advfs_extent_free(struct super_block *sb,
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 
 	return advfs_extent_free_vol(sb, advfs_vol1(sbi), vdblk, count);
+}
+
+/*
+ * Discard the free space between two pages of a volume, in pieces of at least
+ * minlen bytes. A piece is taken out of the tree while the device works on
+ * it, so that nobody gets it. It still counts as free, and an allocation that
+ * finds nothing else waits for it. It can only be in the tree if the
+ * transaction that freed it is on disk. One caller at a time per volume.
+ */
+int advfs_trim_volume(struct advfs_volume *vol, uint32_t from, uint32_t to,
+    uint64_t minlen, uint64_t *trimmed)
+{
+	uint32_t min_pages = max_t(uint64_t, 1,
+	    min_t(uint64_t, DIV_ROUND_UP_ULL(minlen, ADVFS_PGSZ), UINT_MAX));
+	uint32_t pos = from;
+
+	while (pos < to) {
+		struct advfs_free_run *best = NULL;
+		struct rb_node *n;
+		uint32_t start = 0, count = 0;
+		int err;
+
+		/* The next piece by address. The tree is by size, the largest
+		 * first. */
+		mutex_lock(&vol->sbm_lock);
+		for (n = rb_first(&vol->sbm_tree); n; n = rb_next(n)) {
+			struct advfs_free_run *fr =
+			    rb_entry(n, struct advfs_free_run, node);
+			uint32_t s, e;
+
+			if (fr->count < min_pages)
+				break;
+			s = max(fr->start, pos);
+			e = min_t(uint64_t, to,
+			    (uint64_t)fr->start + fr->count);
+			if (s >= e || e - s < min_pages ||
+			    (best && s >= start))
+				continue;
+			best = fr;
+			start = s;
+			count = e - s;
+		}
+		if (best) {
+			uint32_t head = start - best->start;
+			uint32_t tail;
+
+			count = min_t(uint32_t, count, ADVFS_TRIM_MAX);
+			tail = best->count - head - count;
+			rb_erase(&best->node, &vol->sbm_tree);
+			vol->trimming = true;
+			if (head) {
+				best->count = head;
+				insert_free_run(&vol->sbm_tree, best);
+				best = tail ? kmalloc(sizeof(*best),
+				    GFP_NOFS | __GFP_NOFAIL) : NULL;
+			}
+			if (best && tail) {
+				best->start = start + count;
+				best->count = tail;
+				insert_free_run(&vol->sbm_tree, best);
+			} else {
+				kfree(best);
+			}
+		}
+		mutex_unlock(&vol->sbm_lock);
+		if (!count)
+			break;
+
+		err = blkdev_issue_discard(vol->bdev,
+		    (sector_t)start * (ADVFS_PGSZ >> SECTOR_SHIFT),
+		    (sector_t)count * (ADVFS_PGSZ >> SECTOR_SHIFT), GFP_NOFS);
+
+		best = kmalloc(sizeof(*best), GFP_NOFS | __GFP_NOFAIL);
+		best->start = start;
+		best->count = count;
+		mutex_lock(&vol->sbm_lock);
+		insert_free_run(&vol->sbm_tree, best);
+		vol->trimming = false;
+		WRITE_ONCE(vol->trim_seq, vol->trim_seq + 1);
+		mutex_unlock(&vol->sbm_lock);
+		wake_up_all(&vol->trim_wait);
+		if (err)
+			return err;
+		*trimmed += count;
+		pos = start + count;
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		cond_resched();
+	}
+	return 0;
 }

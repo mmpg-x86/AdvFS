@@ -299,6 +299,9 @@ struct advfs_volume {
 	uint32_t		vd_blk_cnt;	/* formatted size in pages, 0 = unknown */
 	uint32_t		total_clusters;
 	atomic_t		free_clusters;	/* R6: atomic for lockless read */
+	bool			trimming;	/* a piece is out of the tree */
+	unsigned int		trim_seq;	/* counts the pieces put back */
+	wait_queue_head_t	trim_wait;
 
 	/* Per-volume BMT */
 	struct advfs_meta_file	bmt;
@@ -667,6 +670,7 @@ int fta_vd_remove_undo(struct super_block *sb, const void *rec, uint32_t len);
 /* advfs_file.c — shared setattr */
 int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
     struct kstat *stat, u32 request_mask, unsigned int flags);
+extern const struct export_operations advfs_export_ops;
 int advfs_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa);
 int advfs_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
     advfs_fileattr_t *fa);
@@ -735,6 +739,9 @@ uint32_t advfs_sbm_chunk(uint32_t start, uint32_t count);
 int advfs_extent_set_bits(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *parent, struct advfs_volume *vol,
     uint32_t start, uint32_t count);
+#define ADVFS_TRIM_MAX		(1U << 14)	/* pages taken at a time */
+int advfs_trim_volume(struct advfs_volume *vol, uint32_t from, uint32_t to,
+    uint64_t minlen, uint64_t *trimmed);
 int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
     uint32_t *vdblk_out);
 void advfs_extent_give(struct advfs_volume *vol, uint32_t vdblk,

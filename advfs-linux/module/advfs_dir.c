@@ -10,6 +10,7 @@
  */
 
 #include "advfs_internal.h"
+#include <linux/exportfs.h>
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                            */
@@ -58,67 +59,121 @@ static uint32_t advfs_dir_page_count(struct advfs_inode_info *ii)
 /* advfs_lookup                                                       */
 /* ------------------------------------------------------------------ */
 
+/* The tag behind a name. -ENOENT if the directory does not have it. */
+static int advfs_dir_find(struct inode *dir, const char *name, uint32_t len,
+    advfs_tag_t *tag)
+{
+	uint32_t npages = advfs_dir_page_count(ADVFS_I(dir));
+	int err = -ENOENT;
+	uint8_t *page;
+	uint32_t pg;
+
+	page = kmalloc(ADVFS_PGSZ, GFP_NOFS);
+	if (!page)
+		return -ENOMEM;
+
+	for (pg = 0; pg < npages && pg < ADVFS_MAX_CHAIN_DEPTH; pg++) {
+		const advfs_dir_entry_t *e;
+		advfs_dir_iter_t it;
+
+		err = advfs_read_dir_page(dir, pg, page);
+		if (err) {
+			advfs_warn(dir->i_sb, "dir page %u read failed for ino %llu\n",
+			    pg, (unsigned long long)dir->i_ino);
+			break;
+		}
+		err = -ENOENT;
+
+		advfs_dir_iter_init(&it, page);
+		while ((e = advfs_dir_iter_next(&it)) != NULL) {
+			const advfs_tag_t *ftag;
+
+			if (ADVFS_R32(e->tag_num) == 0 ||
+			    ADVFS_R16(e->namecount) != len ||
+			    memcmp(e->name, name, len))
+				continue;
+
+			err = -EUCLEAN;
+			if (ADVFS_R16(e->size) < ADVFS_DIR_ENTRY_MIN_ACTIVE)
+				goto out;
+			ftag = advfs_dir_entry_tag(e);
+			tag->num = ADVFS_R32(ftag->num);
+			tag->seq = ADVFS_R32(ftag->seq);
+			err = 0;
+			goto out;
+		}
+	}
+out:
+	kfree(page);
+	return err;
+}
+
 static struct dentry *advfs_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags)
 {
-	struct super_block *sb = dir->i_sb;
-	struct advfs_inode_info *dii = ADVFS_I(dir);
-	uint32_t npages = advfs_dir_page_count(dii);
-	uint8_t *page_buf;
-	uint32_t pg;
+	struct inode *inode = NULL;
+	advfs_tag_t tag;
+	int err;
 
 	if (dentry->d_name.len > ADVFS_DIR_MAX_NAME)
 		return ERR_PTR(-ENAMETOOLONG);
 
-	page_buf = kmalloc(ADVFS_PGSZ, GFP_NOFS);
-	if (!page_buf)
-		return ERR_PTR(-ENOMEM);
-
-	for (pg = 0; pg < npages && pg < ADVFS_MAX_CHAIN_DEPTH; pg++) {
-		advfs_dir_iter_t it;
-		const advfs_dir_entry_t *e;
-		int err;
-
-		err = advfs_read_dir_page(dir, pg, page_buf);
-		if (err) {
-			advfs_warn(sb, "dir page %u read failed for ino %llu\n",
-			    pg, (unsigned long long)dir->i_ino);
-			kfree(page_buf);
-			return ERR_PTR(err);
-		}
-
-		advfs_dir_iter_init(&it, page_buf);
-		while ((e = advfs_dir_iter_next(&it)) != NULL) {
-			const advfs_tag_t *ftag;
-			advfs_tag_t tag;
-			struct inode *inode;
-
-			if (ADVFS_R32(e->tag_num) == 0)
-				continue;
-			if (ADVFS_R16(e->namecount) != dentry->d_name.len)
-				continue;
-			if (memcmp(e->name, dentry->d_name.name,
-			    ADVFS_R16(e->namecount)))
-				continue;
-
-			/* Match found */
-			if (ADVFS_R16(e->size) < ADVFS_DIR_ENTRY_MIN_ACTIVE) {
-				kfree(page_buf);
-				return ERR_PTR(-EUCLEAN);
-			}
-			ftag = advfs_dir_entry_tag(e);
-			tag.num = ADVFS_R32(ftag->num);
-			tag.seq = ADVFS_R32(ftag->seq);
-
-			kfree(page_buf);
-			inode = advfs_iget(sb, tag);
-			return d_splice_alias(inode, dentry);
-		}
+	err = advfs_dir_find(dir, dentry->d_name.name, dentry->d_name.len,
+	    &tag);
+	if (!err)
+		inode = advfs_iget(dir->i_sb, tag);
+	else if (err != -ENOENT)
+		return ERR_PTR(err);
+	/* A name for a file that does not exist is damage */
+	if (inode == ERR_PTR(-ESTALE)) {
+		advfs_corrupt(dir->i_sb, "ino %llu has a name for tag %u, which is not in use\n",
+		    (unsigned long long)dir->i_ino, tag.num);
+		inode = ERR_PTR(-EUCLEAN);
 	}
-
-	kfree(page_buf);
-	return d_splice_alias(NULL, dentry);
+	return d_splice_alias(inode, dentry);
 }
+
+/* ------------------------------------------------------------------ */
+/* File handles, for NFS and open_by_handle_at()                      */
+/* ------------------------------------------------------------------ */
+
+static struct inode *advfs_fh_inode(struct super_block *sb, u64 ino, u32 gen)
+{
+	advfs_tag_t tag = { .num = ino, .seq = gen };
+
+	/* Tag 1 is the tag directory's own */
+	if (ino < 2 || ino > U32_MAX)
+		return ERR_PTR(-ESTALE);
+	return advfs_iget(sb, tag);
+}
+
+static struct dentry *advfs_fh_to_dentry(struct super_block *sb,
+    struct fid *fid, int fh_len, int fh_type)
+{
+	return generic_fh_to_dentry(sb, fid, fh_len, fh_type, advfs_fh_inode);
+}
+
+static struct dentry *advfs_fh_to_parent(struct super_block *sb,
+    struct fid *fid, int fh_len, int fh_type)
+{
+	return generic_fh_to_parent(sb, fid, fh_len, fh_type, advfs_fh_inode);
+}
+
+static struct dentry *advfs_get_parent(struct dentry *child)
+{
+	advfs_tag_t tag;
+	int err = advfs_dir_find(d_inode(child), "..", 2, &tag);
+
+	return err ? ERR_PTR(err) :
+	    d_obtain_alias(advfs_iget(child->d_sb, tag));
+}
+
+const struct export_operations advfs_export_ops = {
+	.encode_fh    = generic_encode_ino32_fh,
+	.fh_to_dentry = advfs_fh_to_dentry,
+	.fh_to_parent = advfs_fh_to_parent,
+	.get_parent   = advfs_get_parent,
+};
 
 /* ------------------------------------------------------------------ */
 /* advfs_readdir                                                      */
@@ -2141,30 +2196,50 @@ static int advfs_rmdir(struct inode *dir, struct dentry *dentry)
 /* advfs_rename                                                       */
 /* ------------------------------------------------------------------ */
 
-/* Point ".." of a directory that moves to another parent at that parent. */
-static int advfs_dir_set_parent(struct inode *inode,
-    struct advfs_ftx_handle *handle, struct inode *parent)
+/* Let a name in a directory stand for another file */
+static int advfs_dir_set_tag(struct inode *dir,
+    struct advfs_ftx_handle *handle, const char *name, uint32_t len,
+    advfs_tag_t tag)
 {
-	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
-	struct advfs_inode_info *ii = ADVFS_I(inode);
+	uint32_t npages = advfs_dir_page_count(ADVFS_I(dir));
+	struct advfs_sb_info *sbi = ADVFS_SB(dir->i_sb);
+	uint32_t pg, vdblk, off = 0, size = 0;
 	const advfs_dir_entry_t *e;
-	advfs_dir_iter_t it;
-	struct advfs_volume *vol;
 	struct advfs_ftx_handle child;
+	struct advfs_volume *vol;
 	struct ftx_dir_rec redo;
 	struct buffer_head *bh;
-	uint32_t vdblk, off, size;
+	advfs_dir_iter_t it;
 	uint16_t size_le;
 	uint8_t *page;
 	int err;
 
-	/* Directories from before mkdir allocated a page have no ".." */
-	if (advfs_dir_page_count(ii) == 0)
-		return 0;
+	page = kmalloc(ADVFS_PGSZ, GFP_NOFS);
+	if (!page)
+		return -ENOMEM;
+	for (pg = 0; pg < npages && !size; pg++) {
+		err = advfs_read_dir_page(dir, pg, page);
+		if (err) {
+			kfree(page);
+			return err;
+		}
+		advfs_dir_iter_init(&it, page);
+		while ((e = advfs_dir_iter_next(&it)) != NULL) {
+			if (ADVFS_R32(e->tag_num) == 0 ||
+			    ADVFS_R16(e->namecount) != len ||
+			    memcmp(e->name, name, len))
+				continue;
+			size = ADVFS_R16(e->size);
+			off = it.offset - size;
+			break;
+		}
+	}
+	kfree(page);
+	if (size < ADVFS_DIR_ENTRY_TAG_OFF(len) + sizeof(advfs_tag_t))
+		return -EUCLEAN;	/* not found, or too small */
 
-	if (advfs_map_page(inode, 0, &vol, &vdblk))
+	if (advfs_map_page(dir, pg - 1, &vol, &vdblk))
 		return -EUCLEAN;
-
 	bh = advfs_ftx_pin_page(sbi, handle, vol->bdev, vdblk);
 	if (!bh)
 		return -EIO;
@@ -2172,43 +2247,102 @@ static int advfs_dir_set_parent(struct inode *inode,
 	if (!page)
 		return -EIO;
 
-	advfs_dir_iter_init(&it, page);
-	while ((e = advfs_dir_iter_next(&it)) != NULL) {
-		if (ADVFS_R32(e->tag_num) == 0 ||
-		    ADVFS_R16(e->namecount) != 2 ||
-		    e->name[0] != '.' || e->name[1] != '.')
-			continue;
-		off = it.offset - ADVFS_R16(e->size);
-		size = ADVFS_R16(e->size);
-		if (size < ADVFS_DIR_ENTRY_TAG_OFF(2) + sizeof(advfs_tag_t))
-			return -EUCLEAN;
-		advfs_dir_put_entry(page + off, "..", 2,
-		    ADVFS_I(parent)->tag);
-		/* The entry can be padded: keep its size, or the iterator
-		 * would go on inside the padding */
-		size_le = ADVFS_W16((uint16_t)size);
-		memcpy(page + off + 4, &size_le, 2);
-		advfs_ftx_mark_dirty(handle, bh);
+	advfs_dir_put_entry(page + off, name, len, tag);
+	/* The entry can be padded: keep its size, or the iterator would go on
+	 * inside the padding */
+	size_le = ADVFS_W16((uint16_t)size);
+	memcpy(page + off + 4, &size_le, 2);
+	advfs_ftx_mark_dirty(handle, bh);
 
-		/* Replayed as an insert that takes exactly this entry */
-		memset(&redo, 0, sizeof(redo));
-		redo.version = 2;
-		redo.slot_size = size;
-		redo.dir_tag = ii->tag.num;
-		redo.entry_offset = off;
-		redo.entry_size = (uint16_t)size;
-		redo.namecount = 2;
-		redo.child_tag = ADVFS_I(parent)->tag.num;
-		redo.child_seq = ADVFS_I(parent)->tag.seq;
-		memcpy(redo.name, "..", 2);
+	/* Replayed as an insert that takes exactly this entry */
+	memset(&redo, 0, sizeof(redo));
+	redo.version = 2;
+	redo.slot_size = size;
+	redo.dir_tag = ADVFS_I(dir)->tag.num;
+	redo.page_idx = pg - 1;
+	redo.entry_offset = off;
+	redo.entry_size = (uint16_t)size;
+	redo.namecount = len;
+	redo.child_tag = tag.num;
+	redo.child_seq = tag.seq;
+	memcpy(redo.name, name, len);
 
-		err = advfs_ftx_start(sbi, handle, &child);
-		if (err)
-			return err;
-		return advfs_ftx_done(sbi, &child, FTA_FS_INSERT_V1,
-		    &redo, sizeof(redo), NULL, 0);
+	err = advfs_ftx_start(sbi, handle, &child);
+	if (err)
+		return err;
+	return advfs_ftx_done(sbi, &child, FTA_FS_INSERT_V1, &redo,
+	    sizeof(redo), NULL, 0);
+}
+
+/* Point ".." of a directory that moves to another parent at that parent. */
+static int advfs_dir_set_parent(struct inode *inode,
+    struct advfs_ftx_handle *handle, struct inode *parent)
+{
+	/* Directories from before mkdir allocated a page have no ".." */
+	if (advfs_dir_page_count(ADVFS_I(inode)) == 0)
+		return 0;
+	return advfs_dir_set_tag(inode, handle, "..", 2, ADVFS_I(parent)->tag);
+}
+
+/* rename() with RENAME_EXCHANGE: the names stay and change their files */
+static int advfs_exchange(struct inode *old_dir, struct dentry *old_dentry,
+    struct inode *new_dir, struct dentry *new_dentry)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(old_dir->i_sb);
+	struct inode *a = d_inode(old_dentry), *b = d_inode(new_dentry);
+	unsigned int old_links = old_dir->i_nlink;
+	unsigned int new_links = new_dir->i_nlink;
+	struct advfs_ftx_handle handle;
+	int err;
+
+	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
+	if (err)
+		return err;
+
+	err = advfs_dir_set_tag(old_dir, &handle, old_dentry->d_name.name,
+	    old_dentry->d_name.len, ADVFS_I(b)->tag);
+	if (!err)
+		err = advfs_dir_set_tag(new_dir, &handle,
+		    new_dentry->d_name.name, new_dentry->d_name.len,
+		    ADVFS_I(a)->tag);
+	if (!err && old_dir != new_dir) {
+		if (S_ISDIR(a->i_mode))
+			err = advfs_dir_set_parent(a, &handle, new_dir);
+		if (!err && S_ISDIR(b->i_mode))
+			err = advfs_dir_set_parent(b, &handle, old_dir);
+		/* The links that ".." is */
+		if (!err && S_ISDIR(a->i_mode) != S_ISDIR(b->i_mode)) {
+			if (S_ISDIR(a->i_mode)) {
+				drop_nlink(old_dir);
+				inc_nlink(new_dir);
+			} else {
+				inc_nlink(old_dir);
+				drop_nlink(new_dir);
+			}
+			err = advfs_log_attr(old_dir, &handle);
+			if (!err)
+				err = advfs_log_attr(new_dir, &handle);
+		}
 	}
-	return -EUCLEAN;
+	if (err)
+		advfs_ftx_fail(sbi, &handle);
+	else
+		err = advfs_ftx_done(sbi, &handle, FTA_FS_INSERT_V1, NULL, 0,
+		    NULL, 0);
+	if (err) {
+		set_nlink(old_dir, old_links);
+		set_nlink(new_dir, new_links);
+		return err;
+	}
+
+	inode_set_ctime_current(a);
+	mark_inode_dirty(a);
+	inode_set_ctime_current(b);
+	mark_inode_dirty(b);
+	advfs_dir_changed(old_dir);
+	if (new_dir != old_dir)
+		advfs_dir_changed(new_dir);
+	return 0;
 }
 
 static int advfs_rename(advfs_idmap_t *idmap,
@@ -2227,8 +2361,11 @@ static int advfs_rename(advfs_idmap_t *idmap,
 	struct advfs_dir_slot slot;
 	int err;
 
-	if (flags & ~RENAME_NOREPLACE)
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
 		return -EINVAL;
+	if (flags & RENAME_EXCHANGE)
+		return advfs_exchange(old_dir, old_dentry, new_dir,
+		    new_dentry);
 
 	if (is_dir && new_inode && !advfs_dir_is_empty(new_inode))
 		return -ENOTEMPTY;

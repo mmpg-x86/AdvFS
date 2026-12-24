@@ -428,6 +428,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		vol->bdev = bdev;
 		advfs_io_kern_init(&vol->io, &vol->kern_ctx, sb, bdev);
 		mutex_init(&vol->sbm_lock);
+		init_waitqueue_head(&vol->trim_wait);
 		vol->sbm_tree = RB_ROOT;
 		mutex_init(&vol->bmt_alloc_lock);
 		vol->rbmt_blk = MSFS_RESERVED_BLKS;
@@ -564,6 +565,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* Set basic superblock fields */
 	sb->s_op = &advfs_sops;
 	sb->s_magic = MSFS_MAGIC;
+	sb->s_export_op = &advfs_export_ops;
 	sb->s_time_gran = 1000;	/* microseconds (Tru64 struct timeval) */
 	/* Page numbers are 32 bits wide on disk, and an extent map also holds
 	 * the number of the page behind the last one */
@@ -631,6 +633,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		v1->bdev = sb->s_bdev;
 		advfs_io_kern_init(&v1->io, &v1->kern_ctx, sb, sb->s_bdev);
 		mutex_init(&v1->sbm_lock);
+		init_waitqueue_head(&v1->trim_wait);
 		v1->sbm_tree = RB_ROOT;
 		mutex_init(&v1->bmt_alloc_lock);
 		v1->rbmt_blk = MSFS_RESERVED_BLKS;
@@ -1139,7 +1142,7 @@ static struct file_system_type advfs_fs_type = {
 	.name             = "advfs",
 	.init_fs_context  = advfs_init_fs_context,
 	.kill_sb          = advfs_kill_sb,
-	.fs_flags         = FS_REQUIRES_DEV,
+	.fs_flags         = FS_REQUIRES_DEV | FS_ALLOW_IDMAP,
 	.parameters       = advfs_fs_parameters,
 };
 MODULE_ALIAS_FS("advfs");

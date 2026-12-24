@@ -13,6 +13,7 @@
 #include "advfs_internal.h"
 #include <linux/falloc.h>
 #include <linux/iomap.h>
+#include <linux/swap.h>
 
 /* ------------------------------------------------------------------ */
 /* address_space_operations — fully iomap-managed                     */
@@ -37,7 +38,24 @@ static void advfs_readahead(struct readahead_control *rac)
 #endif
 }
 
+/* A swap file is written to its blocks directly. The VFS keeps them from
+ * being freed, and advfs_migrate_inode_extents() does not move them. */
+static int advfs_swap_activate(struct swap_info_struct *sis,
+    struct file *swap_file, sector_t *span)
+{
+	struct inode *inode = file_inode(swap_file);
+	int err;
+
+	/* It has to survive a crash with the blocks that it has now */
+	err = vfs_fsync(swap_file, 1);
+	if (err)
+		return err;
+	sis->bdev = advfs_vol1(ADVFS_SB(inode->i_sb))->bdev;
+	return iomap_swapfile_activate(sis, swap_file, span, ADVFS_IOMAP);
+}
+
 const struct address_space_operations advfs_aops = {
+	.swap_activate    = advfs_swap_activate,
 	.read_folio       = advfs_read_folio,
 	.readahead        = advfs_readahead,
 	.writepages       = advfs_writepages,

@@ -519,6 +519,10 @@ advfs_migrate_inode_extents(struct super_block *sb, struct inode *inode,
 	 * 10000 is generous for any realistic inode (R2-8). */
 #define ADVFS_MIGRATE_MAX_RESTARTS	10000
 
+	/* Swap goes to the blocks that the file had when it was turned on */
+	if (IS_SWAPFILE(inode))
+		return -ETXTBSY;
+
 	/* Flush dirty page cache so io.read sees current data (review S4) */
 	filemap_write_and_wait(inode->i_mapping);
 
@@ -876,6 +880,7 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 	/* 4. Init per-volume I/O and SBM allocator */
 	advfs_io_kern_init(&vol->io, &vol->kern_ctx, sb, vol->bdev);
 	mutex_init(&vol->sbm_lock);
+	init_waitqueue_head(&vol->trim_wait);
 	vol->sbm_tree = RB_ROOT;
 	vol->vd_blk_cnt = 0;	/* formatted to the full device */
 	mutex_init(&vol->bmt_alloc_lock);
@@ -1256,6 +1261,67 @@ static long advfs_ioctl_balance(struct super_block *sb,
 /* Ioctl dispatch — all volume management requires CAP_SYS_ADMIN      */
 /* ------------------------------------------------------------------ */
 
+/* The range is in bytes, over the volumes one after the other */
+static long advfs_ioctl_fitrim(struct file *file,
+    struct fstrim_range __user *arg)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	uint64_t base = 0, trimmed = 0, start, end;
+	struct fstrim_range range;
+	bool any = false;
+	uint32_t i;
+	int err;
+
+	if (copy_from_user(&range, arg, sizeof(range)))
+		return -EFAULT;
+	if (sbi->norecovery)
+		return -EROFS;
+
+	start = range.start / ADVFS_PGSZ + !!(range.start % ADVFS_PGSZ);
+	if (range.len < ADVFS_PGSZ)
+		return -EINVAL;
+	end = range.start + range.len < range.start ? U64_MAX :
+	    (range.start + range.len) / ADVFS_PGSZ;
+
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+	/* Volumes neither come nor go */
+	mutex_lock(&sbi->volume_ops_mutex);
+
+	for (i = 1; i <= sbi->max_vd_index && !err; i++) {
+		struct advfs_volume *vol = advfs_extent_volume(sbi, i);
+		uint64_t from, to;
+
+		if (!vol)
+			continue;
+		from = max(start, base) - base;
+		to = min_t(uint64_t, end > base ? end - base : 0,
+		    vol->total_clusters);
+		base += vol->total_clusters;
+		if (!bdev_max_discard_sectors(vol->bdev))
+			continue;
+		any = true;
+		if (from < to)
+			err = advfs_trim_volume(vol, from, to,
+			    max_t(uint64_t, range.minlen,
+			    bdev_discard_granularity(vol->bdev)), &trimmed);
+	}
+	if (!err && !any)
+		err = -EOPNOTSUPP;
+	else if (!err && start >= base)
+		err = -EINVAL;
+
+	mutex_unlock(&sbi->volume_ops_mutex);
+	mnt_drop_write_file(file);
+
+	range.len = trimmed * ADVFS_PGSZ;
+	if (!err && copy_to_user(arg, &range, sizeof(range)))
+		err = -EFAULT;
+	return err;
+}
+
 /*
  * Shut the filesystem down, with the interface that XFS has for it and that
  * ext4, f2fs and others took over. Commits are on disk when they return, so
@@ -1297,6 +1363,9 @@ long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	/* Unknown commands bail early without taking any locks. */
 	switch (cmd) {
+	case FITRIM:
+		return advfs_ioctl_fitrim(file,
+		    (struct fstrim_range __user *)arg);
 	case ADVFS_IOC_GOINGDOWN:
 		return advfs_ioctl_goingdown(sb, (__u32 __user *)arg);
 	case ADVFS_IOC_ADD_VOLUME:
