@@ -119,7 +119,6 @@ free_records(struct advfs_ftx_slot *slot)
 
 	for (i = 0; i < slot->nr_records; i++) {
 		kfree(slot->records[i].redo_data);
-		kfree(slot->records[i].undo_data);
 	}
 	slot->nr_records = 0;
 
@@ -165,7 +164,7 @@ release_pin(struct advfs_ftx_pin *p)
  * Release pins after an abort. The transaction only changed its own copies.
  * The buffers behind them are what the transactions before it committed, and
  * can be dirty: they must stay valid, or a read from disk would bring back an
- * older state. Undo callbacks work on the same buffers.
+ * older state.
  */
 static void
 release_pins_clean(struct advfs_ftx_slot *slot)
@@ -232,8 +231,7 @@ int advfs_ftx_start(struct advfs_sb_info *sbi,
 
 static int
 buffer_record(struct advfs_ftx_slot *slot, uint32_t agent_id,
-    uint32_t level, const void *redo, uint32_t redo_len,
-    const void *undo, uint32_t undo_len)
+    uint32_t level, const void *redo, uint32_t redo_len)
 {
 	struct advfs_ftx_rec *rec;
 
@@ -245,76 +243,64 @@ buffer_record(struct advfs_ftx_slot *slot, uint32_t agent_id,
 	rec->level = level;
 	rec->redo_data = NULL;
 	rec->redo_len = 0;
-	rec->undo_data = NULL;
-	rec->undo_len = 0;
 
 	if (redo && redo_len > 0) {
-		rec->redo_data = kmalloc(redo_len, GFP_NOFS);
+		rec->redo_data = kmemdup(redo, redo_len, GFP_NOFS);
 		if (!rec->redo_data) {
 			slot->nr_records--;
 			return -ENOMEM;
 		}
-		memcpy(rec->redo_data, redo, redo_len);
 		rec->redo_len = redo_len;
 	}
-
-	if (undo && undo_len > 0) {
-		rec->undo_data = kmalloc(undo_len, GFP_NOFS);
-		if (!rec->undo_data) {
-			kfree(rec->redo_data);
-			rec->redo_data = NULL;
-			slot->nr_records--;
-			return -ENOMEM;
-		}
-		memcpy(rec->undo_data, undo, undo_len);
-		rec->undo_len = undo_len;
-	}
-
 	return 0;
 }
 
-/* Write pinned pages to final locations */
+/* New contents for a buffer. With a log they may not be written yet. */
 static void
-ftx_apply_pins(struct advfs_ftx_slot *slot)
+ftx_apply_bh(struct advfs_sb_info *sbi, struct buffer_head *bh,
+    const uint8_t *data)
+{
+	if (sbi->journal.active) {
+		advfs_log_hold(sbi, bh, data);
+		return;
+	}
+	lock_buffer(bh);
+	memcpy(bh->b_data, data, bh->b_size);
+	unlock_buffer(bh);
+	mark_buffer_dirty(bh);
+}
+
+/*
+ * Put the pages of a committed transaction into the buffer cache.
+ *
+ * A page can be in two buffers. If the system crashes after only one of them
+ * has reached the disk, the records in the log repair the page: redo functions
+ * read and write whole pages with advfs_io_ops_t.
+ */
+static void
+ftx_apply_pins(struct advfs_sb_info *sbi, struct advfs_ftx_slot *slot)
 {
 	uint32_t i;
 
 	for (i = 0; i < slot->nr_pins; i++) {
 		struct advfs_ftx_pin *p = &slot->pins[i];
 
-		if (p->dirty && p->merged) {
-			/* Copy merged 8K buffer back to the bh, or to both
-			 * bh halves if the page spans two blocks.
-			 *
-			 * Torn-write note: if the system crashes between
-			 * the two mark_buffer_dirty calls, only the first
-			 * 4K half reaches disk.  This is safe because the
-			 * FTX log was already committed (advfs_log_commit_
-			 * transaction completed above) — recovery replays
-			 * redo records via the appropriate FTA callback.
-			 * All FTX redo/undo callbacks MUST use
-			 * advfs_io_ops_t (io.read/io.write) for I/O, not
-			 * buffer_head — this guarantees full 8K page reads
-			 * during recovery.  The torn state is self-healing.
-			 */
-			uint32_t bsz = p->bh->b_size;
-
-			memcpy(p->bh->b_data, p->merged, bsz);
-			mark_buffer_dirty(p->bh);
-			if (p->bh2) {
-				memcpy(p->bh2->b_data,
-				    p->merged + bsz, bsz);
-				mark_buffer_dirty(p->bh2);
-			}
-		} else if (p->dirty) {
-			mark_buffer_dirty(p->bh);
+		if (p->dirty) {
+			ftx_apply_bh(sbi, p->bh, p->merged);
+			if (p->bh2)
+				ftx_apply_bh(sbi, p->bh2,
+				    p->merged + p->bh->b_size);
 		}
-
 		release_pin(p);
 	}
 	slot->nr_pins = 0;
 }
 
+/*
+ * End a transaction, a root one with a commit. The undo record is not used:
+ * a transaction only changes its own copies of pages, so there is nothing to
+ * undo if it fails.
+ */
 int advfs_ftx_done(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *handle, uint32_t agent_id,
     const void *redo_rec, uint32_t redo_len,
@@ -328,7 +314,7 @@ int advfs_ftx_done(struct advfs_sb_info *sbi,
 
 	/* Buffer this level's records */
 	err = buffer_record(slot, agent_id, handle->level,
-	    redo_rec, redo_len, undo_rec, undo_len);
+	    redo_rec, redo_len);
 	if (err) {
 		/* A root transaction ends here whatever happens; the caller
 		 * of a child fails the root. */
@@ -389,39 +375,16 @@ int advfs_ftx_fail(struct advfs_sb_info *sbi,
 	struct advfs_ftx_slot *slot = handle->slot;
 	uint32_t i;
 
-	/*
-	 * R6 fix (review): level-aware abort.
-	 *
-	 * Child transactions (level > 0) share the parent's slot.
-	 * If we destroy the slot here, the parent's subsequent ftx_fail
-	 * is a use-after-free on the (possibly reallocated) slot.
-	 *
-	 * For children: undo only this level's records, unwind nesting,
-	 * and return.  The parent's ftx_fail (or ftx_done → commit_fail)
-	 * handles pins and slot cleanup.
-	 *
-	 * For root (level == 0): full cleanup as before.
-	 */
+	/* A child shares the slot with its root, whose end drops the pages.
+	 * Only its records go here, and those of its own children. */
 	if (handle->level > 0) {
-		/* Child abort: undo records at this level, remove them */
 		for (i = slot->nr_records; i > 0; i--) {
 			struct advfs_ftx_rec *rec = &slot->records[i - 1];
 
 			if (rec->level < handle->level)
-				break;	/* reached parent's records, stop */
-
-			if (rec->agent_id < ADVFS_FTX_MAX_AGENTS) {
-				struct advfs_ftx_agent *ag =
-				    &sbi->ftx.agents[rec->agent_id];
-				if (ag->undo_fn && rec->undo_data)
-					ag->undo_fn(sbi->sb,
-					    rec->undo_data, rec->undo_len);
-			}
-
+				break;
 			kfree(rec->redo_data);
-			kfree(rec->undo_data);
 			rec->redo_data = NULL;
-			rec->undo_data = NULL;
 			slot->nr_records--;
 		}
 
@@ -429,19 +392,6 @@ int advfs_ftx_fail(struct advfs_sb_info *sbi,
 		slot->cur_level--;
 		slot->open_children--;
 		return 0;
-	}
-
-	/* Root abort: undo everything, release pins, free slot */
-	for (i = slot->nr_records; i > 0; i--) {
-		struct advfs_ftx_rec *rec = &slot->records[i - 1];
-
-		if (rec->agent_id < ADVFS_FTX_MAX_AGENTS) {
-			struct advfs_ftx_agent *ag =
-			    &sbi->ftx.agents[rec->agent_id];
-			if (ag->undo_fn && rec->undo_data)
-				ag->undo_fn(sbi->sb,
-				    rec->undo_data, rec->undo_len);
-		}
 	}
 
 	/* Release pinned pages WITHOUT marking dirty */

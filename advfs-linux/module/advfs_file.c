@@ -268,8 +268,6 @@ out:
 int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
-	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
-	uint32_t i;
 	int err, ret;
 
 	if (advfs_is_shutdown(inode->i_sb))
@@ -282,24 +280,9 @@ int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	/* The size and the extent map */
 	ret = sync_inode_metadata(inode, 1);
 
-	/* The journal flushes volume 1 when it commits, but the data can be
-	 * elsewhere, and there is no commit if the inode was clean. A volume
-	 * that is being emptied still has data. log_lock keeps it open. */
-	mutex_lock(&sbi->journal.log_lock);
-	for (i = 0; i < sbi->max_vd_index; i++) {
-		struct advfs_volume *vol = &sbi->vols[i];
-
-		enum advfs_vd_state st = READ_ONCE(vol->state);
-
-		if ((st != ADVFS_VDS_ACTIVE && st != ADVFS_VDS_DRAINING) ||
-		    !vol->bdev)
-			continue;
-		err = blkdev_issue_flush(vol->bdev);
-		if (err && !ret)
-			ret = err;
-	}
-	mutex_unlock(&sbi->journal.log_lock);
-	return ret;
+	/* The commit, and the data if there was nothing to commit */
+	err = advfs_log_force(ADVFS_SB(inode->i_sb));
+	return ret ? ret : err;
 }
 
 /* ------------------------------------------------------------------ */

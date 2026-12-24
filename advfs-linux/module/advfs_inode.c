@@ -933,8 +933,8 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 	if (dst == src)
 		return -ENOSPC;
 	while ((err = advfs_extent_take(dst, count, false, &to)) == -ENOSPC &&
-	    count > 1)
-		count /= 2;
+	    (count > 1 || advfs_log_get_freed(sbi)))
+		count = max(count / 2, 1U);
 	if (err)
 		return err;
 
@@ -1125,11 +1125,12 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 		err = IS_ERR(vol) ? PTR_ERR(vol) :
 		    advfs_extent_take(vol, count, false,
 		    &vdblk);
-		if (err != -ENOSPC || IS_ERR(vol))
+		if (err != -ENOSPC)
 			break;
-		if (count > 1)
+		if (count > 1 && !IS_ERR(vol))
 			count /= 2;
-		else if (!pick || !--tries)
+		else if (!advfs_log_get_freed(sbi) &&
+		    (IS_ERR(vol) || !pick || !--tries))
 			break;
 	}
 	if (err)
@@ -2336,6 +2337,8 @@ int advfs_store_inode(struct inode *inode)
 	return advfs_store_inode_free(inode, NULL);
 }
 
+/* Only commits, also for WB_SYNC_ALL: fsync, sync and nfsd each see to it that
+ * the commit gets to the disk */
 int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
 	int err = advfs_store_inode(inode);

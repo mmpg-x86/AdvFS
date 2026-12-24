@@ -746,12 +746,12 @@ int advfs_extent_set_runs(struct super_block *sb,
 }
 
 /*
- * Let the allocator have blocks that a committed transaction has freed. With
- * the discard option the device gets to know first, while nobody can have the
- * blocks yet. It is only a hint, so errors do not matter. Not without a log,
- * as a crash can bring the file back then.
+ * Let the allocator have blocks whose release is on disk, for
+ * advfs_extent_release(). With the discard option the device gets to know
+ * first, while nobody can have the blocks yet. It is only a hint, so errors do
+ * not matter. Not without a log, as a crash can bring the file back then.
  */
-void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
+void advfs_extent_discard_give(struct advfs_volume *vol, uint32_t start,
     uint32_t count)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(vol->kern_ctx.sb);

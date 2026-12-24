@@ -74,7 +74,8 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 			total_blks += (uint64_t)vol->total_clusters *
 			    vol->stg_cluster / (ADVFS_PGSZ / 512);
 			{
-				int free_c = atomic_read(&vol->free_clusters);
+				int free_c = atomic_read(&vol->free_clusters) +
+				    atomic_read(&vol->freeing);
 
 				/* Clamp to >=0: transient negative from
 				 * concurrent atomic_sub is possible. */
@@ -609,7 +610,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&sbi->scratch_lock);
 	mutex_init(&sbi->tagdir_lock);
 	mutex_init(&sbi->grow_lock);
-	mutex_init(&sbi->journal.log_lock);
+	advfs_log_setup(sbi);
 	mutex_init(&sbi->domain_lock);
 	mutex_init(&sbi->volume_ops_mutex);
 	init_rwsem(&sbi->bdev_sem);
@@ -1060,6 +1061,8 @@ got_root:
 		/* Part of the recovery, which a read-only mount does too */
 		sb->s_flags &= ~SB_RDONLY;
 		err = advfs_delete_orphans(sb);
+		if (!err)
+			err = advfs_log_sync(sbi);
 		sb->s_flags |= rdonly;
 		if (err)
 			advfs_warn(sb, "files without a name not deleted (%d)\n",
@@ -1073,6 +1076,7 @@ got_root:
 err_brelse:
 	brelse(bh);
 err_close_volumes:
+	advfs_log_destroy(sbi);
 	/* Volume 1 has no file of its own, the others were opened here */
 	for (i = 0; sbi->vols && i < sbi->max_vd_index; i++) {
 		struct advfs_volume *vol = &sbi->vols[i];
@@ -1215,7 +1219,7 @@ static void advfs_kill_sb(struct super_block *sb)
 			sync_filesystem(sb);
 		advfs_ftx_destroy(sbi);
 		advfs_log_shutdown(sbi);
-		sbi->journal.active = false;
+		advfs_log_destroy(sbi);
 	}
 
 	kill_block_super(sb);

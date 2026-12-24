@@ -253,6 +253,28 @@ log_commit_complete(const struct advfs_log_map *map, uint32_t lsn,
 }
 
 /*
+ * Whether the log has everything from the last checkpoint before the commit
+ * record at lsn up to it. The pages of several transactions are written at the
+ * same time, so a crash can leave a gap with whole transactions behind it.
+ * *gap is where the last call has found one, 0 at first.
+ */
+static bool
+log_has_no_gap(const struct advfs_log_map *map, uint32_t lsn,
+    const uint32_t *words, uint32_t nr_words, uint32_t *gap)
+{
+	uint32_t pg_idx;
+
+	if (nr_words < 3)
+		return true;
+	if (*gap == 0 || *gap >= lsn) {
+		*gap = lsn;
+		while (log_map_has(map, *gap, &pg_idx))
+			(*gap)--;
+	}
+	return *gap <= words[2];
+}
+
+/*
  * advfs_log_scan_all -- read all valid log pages and group records by txn.
  *
  * Phase 3.1 format: each log page contains one record with layout:
@@ -276,13 +298,12 @@ log_commit_complete(const struct advfs_log_map *map, uint32_t lsn,
  * of earlier mounts. What this mount wrote is found from the page with the
  * highest LSN (log_map_has).
  *
- * Only a commit record makes the device flush, so the pages behind the last
- * flushed commit record can have reached the disk in any combination: a
- * record can be missing while a later one, or the commit record itself, is
- * there. Such a transaction never touched its home pages and is dropped.
- * The newest commit record that has all its records ends the log; from
- * there back the pages have no gaps as far as replay needs them, because
- * every flush covered them.
+ * One write takes many transactions to the log, and if it does not end, its
+ * pages can have reached the disk in any combination: a record can be missing
+ * while a later one, or a whole transaction behind it, is there. No page of
+ * these transactions was written to its place, and what comes behind a gap is
+ * dropped. The newest commit record without a gap in front of it, back to the
+ * checkpoint it names, ends the log.
  *
  * Records of a transaction are replayed in the order they were made, and
  * transactions in the order of their commit records. Names in directories
@@ -294,7 +315,7 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 	struct advfs_journal *j = &sbi->journal;
 	struct advfs_log_map map = { .nr = j->log_pg_count };
 	advfs_log_pg_t *pg;
-	uint32_t p, lsn, lo, top, end = 0;
+	uint32_t p, lsn, lo, top, end = 0, gap = 0;
 	/* Pending records not yet assigned to a txn */
 	struct advfs_rec_entry *pending = NULL;
 	uint32_t nr_pending = 0, alloc_pending = 0;
@@ -331,7 +352,8 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 
 	/* The newest commit record that has all its records */
 	for (lsn = map.highest; lsn > 0 &&
-	    map.highest - lsn <= RECOVERY_TXN_PAGES + 1; lsn--) {
+	    map.highest - lsn <= ADVFS_LOG_BATCH_PAGES +
+	    RECOVERY_TXN_PAGES + 1; lsn--) {
 		const uint32_t *words;
 		uint32_t nr_words;
 
@@ -339,9 +361,20 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 		    advfs_log_read_page(sbi, p, pg) != 0)
 			continue;
 		words = log_commit_words(pg, &nr_words);
-		if (words && log_commit_complete(&map, lsn, words, nr_words)) {
+		if (!words || !log_commit_complete(&map, lsn, words, nr_words))
+			continue;
+		if (log_has_no_gap(&map, lsn, words, nr_words, &gap)) {
 			end = lsn;
 			break;
+		}
+		/* A write that did not end is not that long: a page that was
+		 * on disk has been lost */
+		if (map.highest - gap > ADVFS_LOG_BATCH_PAGES +
+		    RECOVERY_TXN_PAGES) {
+			pr_err("the log has lost record %u, which it needs\n",
+			    sbi->sb->s_id, gap);
+			err = -EUCLEAN;
+			goto out;
 		}
 	}
 

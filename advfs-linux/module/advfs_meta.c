@@ -740,8 +740,8 @@ static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf)
 		return err;
 
 	while ((err = advfs_extent_take(vol, count, true, &blk)) == -ENOSPC &&
-	    count > 1)
-		count /= 2;
+	    (count > 1 || advfs_log_get_freed(sbi)))
+		count = max(count / 2, 1U);
 	if (err)
 		return err;
 

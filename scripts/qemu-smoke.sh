@@ -443,6 +443,7 @@ done
 listed /mnt/vdb/many 0 400 "before the crash"
 # Names in a new page that only the journal and the copy have
 links /mnt/vdb/many 400 460
+sync /mnt/vdb/many || fail "directory test: fsync failed"
 dd if=/dev/vdb of=/dev/vda bs=8192 count=2048 2>/dev/null || fail "directory test: crash copy failed"
 mount -t advfs /dev/vda /mnt/test || fail "directory test: mount of the crash copy failed"
 dmesg | grep -q "recovery redo agent" && fail "directory test: replay failed"
@@ -484,13 +485,14 @@ chown 7:8 /mnt/vdb/p3 || fail "crash test chown failed"
 crashsum=$(md5sum < /mnt/vdb/frag.a)
 sync
 rm /mnt/vdb/p2 && echo "data-p5" > /mnt/vdb/p5 && sync || fail "crash test slot reuse failed"
-# Nothing writes these inodes back before the copy is made
+# The fsync of the directory writes the journal, but nothing writes these inodes
+# back before the copy is made
 ln /mnt/vdb/p1 /mnt/vdb/d/l1 && ln /mnt/vdb/p1 /mnt/vdb/d/l2 && ln /mnt/vdb/p1 /mnt/vdb/d/l3 &&
 	rm /mnt/vdb/d/l2 && mkdir -p /mnt/vdb/d/sub/a /mnt/vdb/d/sub/b && rmdir /mnt/vdb/d/sub/a &&
 	mv /mnt/vdb/d/sub/b /mnt/vdb/d/b && ln -s some/target /mnt/vdb/d/s1 &&
 	: > /mnt/vdb/d/new && : > /mnt/vdb/d/old && ln /mnt/vdb/d/old /mnt/vdb/d/old2 &&
 	mv /mnt/vdb/d/new /mnt/vdb/d/old && mkdir /mnt/vdb/d/b/dev && mknod /mnt/vdb/d/b/dev/c c 250 300 &&
-	mknod /mnt/vdb/d/b/dev/p p || fail "crash test links failed"
+	mknod /mnt/vdb/d/b/dev/p p && sync /mnt/vdb/d || fail "crash test links failed"
 dd if=/dev/vdb of=/dev/vda bs=8192 count=2048 2>/dev/null || fail "crash copy failed"
 # A read-only mount has to replay the log as well, and may become writable
 mount -t advfs -o ro /dev/vda /mnt/test || fail "read-only mount of a dirty volume failed"

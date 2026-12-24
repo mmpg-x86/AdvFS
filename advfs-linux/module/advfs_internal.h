@@ -184,8 +184,6 @@ struct advfs_ftx_rec {
 	uint32_t	level;
 	void	       *redo_data;
 	uint32_t	redo_len;
-	void	       *undo_data;
-	uint32_t	undo_len;
 };
 
 struct advfs_ftx_pin {
@@ -302,6 +300,8 @@ struct advfs_volume {
 	uint32_t		vd_blk_cnt;	/* formatted size in pages, 0 = unknown */
 	uint32_t		total_clusters;
 	atomic_t		free_clusters;	/* R6: atomic for lockless read */
+	atomic_t		freeing;	/* free once a commit is on
+						 * disk, on journal.freed */
 	uint32_t		trimming;	/* a piece of a run with that
 						 * many pages is out of the
 						 * tree */
@@ -382,6 +382,18 @@ struct advfs_sb_info {
 						 * record on disk says */
 		uint32_t	dir_lsn;	/* last commit with names */
 		struct mutex	log_lock;	/* DP-2.L level 3: serializes log */
+
+		/* Commits that are only in memory, see advfs_log.c */
+		advfs_log_pg_t	**batch;
+		uint32_t	batch_pages;
+		uint32_t	batch_stable;	/* what its last commit record
+						 * says */
+		struct buffer_head **held;	/* changed by the batch */
+		uint32_t	nr_held;
+		struct list_head freed;		/* advfs_run, blocks freed by
+						 * the batch */
+		struct delayed_work batch_work;
+
 		bool		active;		/* true if journal initialized */
 		bool		unused;		/* there never was a record */
 		bool		failed;		/* a commit may be on disk without
@@ -646,7 +658,24 @@ int advfs_log_settle_dirs(struct advfs_sb_info *sbi);
 int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
     uint32_t txn_id,
     const struct advfs_ftx_rec *records, uint32_t nr_records,
-    void (*apply)(struct advfs_ftx_slot *slot), struct advfs_ftx_slot *slot);
+    void (*apply)(struct advfs_sb_info *sbi, struct advfs_ftx_slot *slot),
+    struct advfs_ftx_slot *slot);
+/* Pages of the largest transaction, with its commit record */
+#define ADVFS_LOG_TXN_PAGES	(FTX_MAX_RECORDS + 1)
+/* The log is written when this many pages have come together */
+#define ADVFS_LOG_BATCH_PAGES	128U
+
+/* In the buffer cache, but not to be written: see advfs_log_hold() */
+#define BH_advfs_held		BH_PrivateStart
+BUFFER_FNS(advfs_held, advfs_held)
+TAS_BUFFER_FNS(advfs_held, advfs_held)
+
+void advfs_log_setup(struct advfs_sb_info *sbi);
+void advfs_log_destroy(struct advfs_sb_info *sbi);
+int advfs_log_force(struct advfs_sb_info *sbi);
+void advfs_log_hold(struct advfs_sb_info *sbi, struct buffer_head *bh,
+    const void *data);
+bool advfs_log_get_freed(struct advfs_sb_info *sbi);
 /* Records about names in directories. Replay does them last: they need the
  * final extent maps, and nothing else needs them. */
 static inline bool advfs_agent_is_dir(uint32_t agent_id)
@@ -877,6 +906,8 @@ int advfs_trim_volume(struct advfs_volume *vol, uint32_t from, uint32_t to,
     uint64_t minlen, uint64_t *trimmed);
 int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
     bool meta, uint32_t *vdblk_out);
+void advfs_extent_discard_give(struct advfs_volume *vol, uint32_t start,
+    uint32_t count);
 void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
     uint32_t count);
 void advfs_extent_give(struct advfs_volume *vol, uint32_t vdblk,

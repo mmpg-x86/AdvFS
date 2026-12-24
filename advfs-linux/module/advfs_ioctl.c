@@ -1111,6 +1111,7 @@ static long advfs_ioctl_goingdown(struct super_block *sb, __u32 __user *arg)
 		down_read(&sb->s_umount);
 		sync_inodes_sb(sb);
 		up_read(&sb->s_umount);
+		advfs_log_force(ADVFS_SB(sb));
 		fallthrough;
 	case ADVFS_GOING_NOLOGFLUSH:
 		advfs_shutdown(sb);

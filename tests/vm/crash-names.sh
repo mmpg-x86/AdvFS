@@ -5,9 +5,9 @@
 # scripts/qemu-xfstests.sh, which runs it in a VM:
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/crash-names.sh
 #
-# Every operation is durable when it returns. So after a crash the tree must be
-# exactly as after the last operation that had returned, or as after the one
-# that was running. dm-log-writes records the writes and a mark per operation.
+# After a crash the tree must be exactly as after one of the operations, not
+# older than the last one before an fsync of any file, which takes all changes to
+# the disk. dm-log-writes records the writes and a mark per operation.
 set -u
 MB=24
 DEV=/dev/vda LOG=/dev/vdb M=/mnt/test
@@ -52,6 +52,8 @@ def mark(name):
 def record(ops, seed):
     r = random.Random(seed)
     states = [tree()]
+    synced = [0]        # the last durable operation when this one was through
+    root = os.open(M, os.O_RDONLY)
     serial = 0
     mark("op0")
     done = 0
@@ -108,16 +110,22 @@ def record(ops, seed):
             print("FAIL: %s: %s" % (op, e))
             sys.exit(1)
         done += 1
+        # Alone, or many operations with one write of the journal
+        if op == "write" or r.random() < (0.7 if done // 50 % 2 else 0.1):
+            os.fsync(root)
+            synced.append(done)
+        else:
+            synced.append(synced[-1])
         mark("op%d" % done)
         states.append(tree())
-    pickle.dump(states, open("/tmp/states", "wb"))
+    pickle.dump((states, synced), open("/tmp/states", "wb"))
 
 def compare(k):
-    states = pickle.load(open("/tmp/states", "rb"))
+    states, synced = pickle.load(open("/tmp/states", "rb"))
     have = tree()
-    want = states[k:k + 2]
-    if have in want:
+    if have in states[synced[k]:k + 2]:
         return 0
+    want = states[k:k + 2]
     # An append is not atomic: any part of it can be there
     if len(want) == 2 and have.keys() == want[0].keys() == want[1].keys():
         ok = True
@@ -129,7 +137,8 @@ def compare(k):
                 b[2].startswith(w[2]) and w[2].startswith(a[2])
         if ok:
             return 0
-    print("FAIL: not the tree after operation %d or %d" % (k, k + 1))
+    print("FAIL: not the tree after one of the operations %d to %d" %
+        (synced[k], k + 1))
     for w in want:
         for p in sorted(have.keys() | w.keys()):
             if have.get(p) != w.get(p):

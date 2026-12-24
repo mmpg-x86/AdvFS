@@ -49,6 +49,7 @@ os.rmdir(M + "/dir")
 os.rename(M + "/other", M + "/over")
 os.unlink(M + "/over")
 fd = os.open(M, os.O_RDONLY)
+os.fsync(fd)
 fcntl.ioctl(fd, 0x8004587d, struct.pack("I", 2))        # as if the power failed
 PY
 

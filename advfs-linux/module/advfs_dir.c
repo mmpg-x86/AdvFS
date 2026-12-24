@@ -199,8 +199,18 @@ static struct dentry *advfs_get_parent(struct dentry *child)
 	    d_obtain_alias(advfs_iget(child->d_sb, pos.tag));
 }
 
+/* What nfsd has told a client must survive a crash */
+static int advfs_commit_metadata(struct inode *inode)
+{
+	int err = sync_inode_metadata(inode, 1);
+	int ret = advfs_log_force(ADVFS_SB(inode->i_sb));
+
+	return err ? err : ret;
+}
+
 const struct export_operations advfs_export_ops = {
 	.encode_fh    = generic_encode_ino32_fh,
+	.commit_metadata = advfs_commit_metadata,
 	.fh_to_dentry = advfs_fh_to_dentry,
 	.fh_to_parent = advfs_fh_to_parent,
 	.get_parent   = advfs_get_parent,
@@ -1812,6 +1822,8 @@ static void advfs_dir_changed(struct inode *dir)
 {
 	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
 	mark_inode_dirty(dir);
+	if (IS_DIRSYNC(dir))
+		advfs_log_force(ADVFS_SB(dir->i_sb));
 }
 
 /* The attributes of a new file in dir, as inode_init_owner() sets them */
