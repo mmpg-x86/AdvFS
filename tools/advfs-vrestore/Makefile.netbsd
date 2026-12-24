@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# tools/advfs-vrestore NetBSD src tree Makefile
+# For use under src/usr.sbin/advfs_vrestore/
+# Requires: bsd.prog.mk from NetBSD src tree
+PROG=   advfs-vrestore
+SRCS=   main.c
+CFLAGS+= -I${NETBSDSRCDIR}/sys/fs/advfs
+LDADD+= -ladvfs_userspace
+DPADD+= ${DESTDIR}/usr/lib/libadvfs_userspace.a
+.include <bsd.prog.mk>
