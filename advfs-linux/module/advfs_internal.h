@@ -495,6 +495,9 @@ struct advfs_inode_info {
 	struct advfs_xt_map __rcu *xt;
 	/* Changes when a mapped page loses its block. Read before xt. */
 	unsigned int         xt_gen;
+	/* Blocks of the map that the bitmap on disk does not have in use
+	 * yet, see struct advfs_pending. Protected by xt_lock. */
+	struct rb_root       pending;
 
 	struct inode         vfs_inode;	/* MUST be last */
 };
@@ -787,6 +790,24 @@ int advfs_extent_alloc_vol(struct super_block *sb, struct advfs_volume *vol,
 int advfs_extent_free_vol(struct super_block *sb, struct advfs_volume *vol,
     uint32_t vdblk, uint32_t count);
 
+/* Blocks on one volume and on one page of its bitmap */
+struct advfs_run {
+	struct list_head	list;
+	struct advfs_volume	*vol;
+	uint32_t		start;
+	uint32_t		count;
+};
+#define ADVFS_RUN_BATCH		(FTX_MAX_PINS - 1)
+
+uint32_t advfs_sbm_chunk(uint32_t start, uint32_t count);
+int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
+    uint32_t *vdblk_out);
+void advfs_extent_give(struct advfs_volume *vol, uint32_t vdblk,
+    uint32_t count);
+int advfs_extent_set_runs(struct super_block *sb,
+    const struct advfs_run *runs, uint32_t n);
+int advfs_extent_free_runs(struct super_block *sb, struct list_head *runs);
+
 /* Legacy wrappers — pick volume automatically */
 int advfs_extent_alloc(struct super_block *sb,
     uint32_t count, uint32_t *vdblk_out);
@@ -799,6 +820,7 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob,
 int advfs_extent_move(struct advfs_inode_info *ii, uint32_t idx,
     uint32_t vdblk, uint32_t vd_index);
 int advfs_shrink(struct inode *inode, loff_t size);
+int advfs_pending_commit(struct inode *inode);
 int advfs_map_page(struct inode *inode, uint32_t fob,
     struct advfs_volume **vol_out, uint32_t *vdblk_out);
 void advfs_xtra_free(struct super_block *sb, struct advfs_inode_info *ii,

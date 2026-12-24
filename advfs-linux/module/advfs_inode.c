@@ -37,6 +37,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->xtra_vd = 0;
 	RCU_INIT_POINTER(ii->xt, NULL);
 	ii->xt_gen = 0;
+	ii->pending = RB_ROOT;
 	return &ii->vfs_inode;
 }
 
@@ -45,16 +46,183 @@ void advfs_free_inode(struct inode *inode)
 	kmem_cache_free(advfs_inode_cache, ADVFS_I(inode));
 }
 
+/*
+ * Blocks that a file has got since its inode was last written. The allocator
+ * does not hand them out again, but the bitmap on disk still has them as
+ * free. That is right for as long as the extent map on disk does not have
+ * them either: after a crash they belong to nobody. Their bits are set, many
+ * in one transaction, right before the map is written. If the file loses
+ * them earlier there is nothing to undo on disk.
+ */
+struct advfs_pending {
+	struct rb_node	node;		/* by volume and start */
+	uint32_t	vd_index;
+	uint32_t	start;
+	uint32_t	count;
+};
+
 static int advfs_store_inode(struct inode *inode);
 
-/*
- * Free the blocks that map has for page first and up. Nothing on disk may
- * refer to them any more and nobody may be using them. Returns the number of
- * pages that map has there.
- */
-static uint64_t advfs_free_blocks(struct inode *inode,
-    const struct advfs_xt_map *map, uint32_t first)
+/* The run with the highest start not after vdblk, or NULL */
+static struct advfs_pending *advfs_pending_find(struct advfs_inode_info *ii,
+    uint32_t vd_index, uint32_t vdblk)
 {
+	struct rb_node *n = ii->pending.rb_node;
+	struct advfs_pending *best = NULL;
+
+	while (n) {
+		struct advfs_pending *p =
+		    rb_entry(n, struct advfs_pending, node);
+
+		if (p->vd_index < vd_index ||
+		    (p->vd_index == vd_index && p->start <= vdblk)) {
+			best = p;
+			n = n->rb_right;
+		} else {
+			n = n->rb_left;
+		}
+	}
+	return best && best->vd_index == vd_index ? best : NULL;
+}
+
+static void advfs_pending_link(struct advfs_inode_info *ii,
+    struct advfs_pending *new)
+{
+	struct rb_node **link = &ii->pending.rb_node, *parent = NULL;
+
+	while (*link) {
+		struct advfs_pending *p =
+		    rb_entry(*link, struct advfs_pending, node);
+
+		parent = *link;
+		if (new->vd_index < p->vd_index ||
+		    (new->vd_index == p->vd_index && new->start < p->start))
+			link = &(*link)->rb_left;
+		else
+			link = &(*link)->rb_right;
+	}
+	rb_link_node(&new->node, parent, link);
+	rb_insert_color(&new->node, &ii->pending);
+}
+
+static void advfs_pending_add(struct advfs_inode_info *ii, uint32_t vd_index,
+    uint32_t vdblk, uint32_t count)
+{
+	struct advfs_pending *p = advfs_pending_find(ii, vd_index, vdblk);
+
+	if (p && p->start + p->count == vdblk) {
+		p->count += count;
+		return;
+	}
+	p = kmalloc(sizeof(*p), GFP_NOFS | __GFP_NOFAIL);
+	p->vd_index = vd_index;
+	p->start = vdblk;
+	p->count = count;
+	advfs_pending_link(ii, p);
+}
+
+/*
+ * Whether block vdblk is pending. *count, the length of a run that starts
+ * there, is cut to the part that is like its first block. If that part is
+ * pending it is taken out.
+ */
+static bool advfs_pending_take(struct advfs_inode_info *ii, uint32_t vd_index,
+    uint32_t vdblk, uint32_t *count)
+{
+	struct advfs_pending *p = advfs_pending_find(ii, vd_index, vdblk);
+	uint32_t before, after;
+	struct rb_node *n;
+
+	if (!p || vdblk - p->start >= p->count) {
+		n = p ? rb_next(&p->node) : rb_first(&ii->pending);
+		for (; n; n = rb_next(n)) {
+			p = rb_entry(n, struct advfs_pending, node);
+			if (p->vd_index < vd_index)
+				continue;
+			if (p->vd_index == vd_index)
+				*count = min(*count, p->start - vdblk);
+			break;
+		}
+		return false;
+	}
+
+	before = vdblk - p->start;
+	*count = min(*count, p->count - before);
+	after = p->count - before - *count;
+
+	if (before) {
+		p->count = before;
+		if (after)
+			advfs_pending_add(ii, vd_index, vdblk + *count,
+			    after);
+	} else if (after) {
+		p->start += *count;	/* keeps its place in the tree */
+		p->count = after;
+	} else {
+		rb_erase(&p->node, &ii->pending);
+		kfree(p);
+	}
+	return true;
+}
+
+/* Set the bits of all pending blocks. Called with xt_lock. */
+int advfs_pending_commit(struct inode *inode)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct advfs_run *runs;
+	int err = 0;
+
+	lockdep_assert_held(&ii->xt_lock);
+	if (RB_EMPTY_ROOT(&ii->pending))
+		return 0;
+
+	runs = kmalloc_array(ADVFS_RUN_BATCH, sizeof(*runs), GFP_NOFS);
+	if (!runs)
+		return -ENOMEM;
+
+	while (!err && !RB_EMPTY_ROOT(&ii->pending)) {
+		struct rb_node *node = rb_first(&ii->pending);
+		uint32_t n = 0, off = 0, i;
+
+		while (node && n < ADVFS_RUN_BATCH) {
+			struct advfs_pending *p =
+			    rb_entry(node, struct advfs_pending, node);
+
+			runs[n].vol = advfs_extent_volume(
+			    ADVFS_SB(inode->i_sb), p->vd_index);
+			if (!runs[n].vol) {
+				err = -EUCLEAN;
+				break;
+			}
+			runs[n].start = p->start + off;
+			runs[n].count = advfs_sbm_chunk(p->start + off,
+			    p->count - off);
+			off += runs[n++].count;
+			if (off == p->count) {
+				node = rb_next(node);
+				off = 0;
+			}
+		}
+		if (!err)
+			err = advfs_extent_set_runs(inode->i_sb, runs, n);
+		for (i = 0; !err && i < n; i++)
+			advfs_pending_take(ii, runs[i].vol->vd_index,
+			    runs[i].start, &runs[i].count);
+	}
+	kfree(runs);
+	return err;
+}
+
+/*
+ * What becomes of the blocks that map has for page first and up, and that the
+ * file has lost: pending ones go back to the allocator at once, the others
+ * are added to runs. Returns their number, both kinds. Nobody may be using
+ * the blocks any more. Called with xt_lock, except from evict.
+ */
+static uint64_t advfs_drop_blocks(struct inode *inode,
+    const struct advfs_xt_map *map, uint32_t first, struct list_head *runs)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
 	struct super_block *sb = inode->i_sb;
 	uint64_t pages = 0;
 	uint32_t i;
@@ -64,22 +232,57 @@ static uint64_t advfs_free_blocks(struct inode *inode,
 		uint32_t start = max(e->bfPage, first);
 		uint32_t end = e[1].bfPage;
 		struct advfs_volume *vol;
-		int err = -EUCLEAN;
+		uint32_t blk, n;
 
 		if (!advfs_vdblk_mapped(e->vdBlk) || end <= start)
 			continue;
 		pages += end - start;
 
+		blk = e->vdBlk + (start - e->bfPage);
 		vol = advfs_extent_volume(ADVFS_SB(sb), e->vdIndex);
-		if (vol)
-			err = advfs_extent_free_vol(sb, vol,
-			    e->vdBlk + (start - e->bfPage), end - start);
-		if (err)
-			pr_warn_ratelimited("inode %llu: blocks %u+%u not freed (%d)\n",
-			    sb->s_id, (unsigned long long)inode->i_ino,
-			    e->vdBlk + (start - e->bfPage), end - start, err);
+		if (!vol) {
+			pr_warn_ratelimited("inode %llu: blocks %u+%u not freed, no volume %u\n",
+			    sb->s_id, (unsigned long long)inode->i_ino, blk,
+			    end - start, e->vdIndex);
+			continue;
+		}
+		for (; start < end; start += n, blk += n) {
+			struct advfs_run *r;
+
+			n = end - start;
+			if (advfs_pending_take(ii, e->vdIndex, blk, &n)) {
+				advfs_extent_give(vol, blk, n);
+				continue;
+			}
+			n = advfs_sbm_chunk(blk, n);
+			r = kmalloc(sizeof(*r), GFP_NOFS | __GFP_NOFAIL);
+			r->vol = vol;
+			r->start = blk;
+			r->count = n;
+			list_add_tail(&r->list, runs);
+		}
 	}
 	return pages;
+}
+
+/* Free what advfs_drop_blocks() has collected. Nothing on disk may refer to
+ * the blocks any more. */
+static void advfs_free_runs(struct inode *inode, struct list_head *runs)
+{
+	int err = advfs_extent_free_runs(inode->i_sb, runs);
+
+	if (err)
+		pr_warn_ratelimited("inode %llu: not all blocks freed (%d)\n",
+		    inode->i_sb->s_id, (unsigned long long)inode->i_ino, err);
+}
+
+static void advfs_forget_runs(struct list_head *runs)
+{
+	struct advfs_run *r, *next;
+
+	list_for_each_entry_safe(r, next, runs, list)
+		kfree(r);
+	INIT_LIST_HEAD(runs);
 }
 
 void advfs_evict_inode(struct inode *inode)
@@ -87,6 +290,7 @@ void advfs_evict_inode(struct inode *inode)
 	struct super_block *sb = inode->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct rb_node *node;
 
 	truncate_inode_pages_final(&inode->i_data);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0)
@@ -143,9 +347,26 @@ void advfs_evict_inode(struct inode *inode)
 
 		/* The blocks last, and only if no file on disk has them any
 		 * more: the allocator gives them to the next one that asks. */
-		if (!ferr)
-			advfs_free_blocks(inode,
-			    rcu_dereference_protected(ii->xt, true), 0);
+		if (!ferr) {
+			LIST_HEAD(runs);
+
+			advfs_drop_blocks(inode,
+			    rcu_dereference_protected(ii->xt, true), 0, &runs);
+			advfs_free_runs(inode, &runs);
+		}
+	}
+
+	/* Left over if the inode could not be written: not on disk either */
+	while ((node = rb_first(&ii->pending))) {
+		struct advfs_pending *p =
+		    rb_entry(node, struct advfs_pending, node);
+		struct advfs_volume *vol =
+		    advfs_extent_volume(sbi, p->vd_index);
+
+		if (vol)
+			advfs_extent_give(vol, p->start, p->count);
+		rb_erase(node, &ii->pending);
+		kfree(p);
 	}
 
 	/* Free dynamic extent array */
@@ -333,6 +554,8 @@ int advfs_shrink(struct inode *inode, loff_t size)
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	uint32_t first = (uint32_t)DIV_ROUND_UP_ULL(size, ADVFS_PGSZ);
 	struct advfs_xt_map *cut;
+	uint64_t pages = 0;
+	LIST_HEAD(runs);
 	int err;
 
 	/* Keeps reads from putting pages behind the new end into the page
@@ -341,24 +564,24 @@ int advfs_shrink(struct inode *inode, loff_t size)
 	truncate_setsize(inode, size);
 	mutex_lock(&ii->xt_lock);
 	err = advfs_extent_cut(ii, first, &cut);
+	if (cut)
+		pages = advfs_drop_blocks(inode, cut, first, &runs);
 	mutex_unlock(&ii->xt_lock);
+	inode_sub_bytes(inode, (loff_t)pages * ADVFS_PGSZ);
 	mark_inode_dirty(inode);
 
 	/* Without memory for the new map the blocks stay in the file. They
 	 * are cleared if it grows over them. */
-	if (err || !cut) {
-		filemap_invalidate_unlock(inode->i_mapping);
-		return 0;
-	}
-
-	err = advfs_store_inode(inode);
-	if (!err) {
-		inode_sub_bytes(inode, (loff_t)advfs_free_blocks(inode, cut,
-		    first) * ADVFS_PGSZ);
-		mark_inode_dirty(inode);
+	err = 0;
+	if (!list_empty(&runs)) {
+		err = advfs_store_inode(inode);
+		if (!err)
+			advfs_free_runs(inode, &runs);
+		advfs_forget_runs(&runs);
 	}
 	filemap_invalidate_unlock(inode->i_mapping);
-	kvfree_rcu(cut, rcu);
+	if (cut)
+		kvfree_rcu(cut, rcu);
 
 	/* An old image without attributes in the mcell: nothing is stored */
 	return err == -ENODATA ? 0 : err;
@@ -442,7 +665,7 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob,
 		if (pick)
 			vol = advfs_alloc_pick_volume(sbi);
 		err = IS_ERR(vol) ? PTR_ERR(vol) :
-		    advfs_extent_alloc_vol(sb, vol, 1, &vdblk);
+		    advfs_extent_take(vol, 1, &vdblk);
 	} while (err == -ENOSPC && pick && !IS_ERR(vol) && --tries);
 	if (err)
 		goto out;
@@ -458,10 +681,12 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob,
 		    ADVFS_PGSZ >> SECTOR_SHIFT, GFP_NOFS, 0);
 	if (!err)
 		err = advfs_extent_insert(ii, fob, vdblk, vol->vd_index);
-	if (err)
-		advfs_extent_free_vol(sb, vol, vdblk, 1);
-	else
+	if (err) {
+		advfs_extent_give(vol, vdblk, 1);
+	} else {
+		advfs_pending_add(ii, vol->vd_index, vdblk, 1);
 		inode_add_bytes(inode, ADVFS_PGSZ);
+	}
 out:
 	mutex_unlock(&ii->xt_lock);
 
@@ -1361,6 +1586,12 @@ static int advfs_store_inode(struct inode *inode)
 		return 0;
 	}
 
+	/* Before the map, so that no crash leaves the file with blocks that
+	 * the allocator would give to another one */
+	err = advfs_pending_commit(inode);
+	if (err)
+		goto out;
+
 	map = advfs_xt_locked(ii);
 	xt = map ? map->e : NULL;
 	count = map ? map->count : 0;
@@ -1415,6 +1646,7 @@ static int advfs_store_inode(struct inode *inode)
 			pr_warn_ratelimited("tag %u: replaced extent mcells not freed\n",
 			    sb->s_id, ii->tag.num);
 	}
+out:
 	mutex_unlock(&ii->xt_lock);
 
 	if (err && err != -ENODATA)

@@ -544,6 +544,16 @@ restart:
 		if (!map || i + 1 >= map->count)
 			break;
 
+		/* Blocks that change hands below must be known on disk */
+		if (!RB_EMPTY_ROOT(&ii->pending)) {
+			int perr = advfs_pending_commit(inode);
+
+			if (perr) {
+				mutex_unlock(&ii->xt_lock);
+				return perr;
+			}
+		}
+
 		kxt = &map->e[i];
 		if (kxt->vdIndex != src->vd_index)
 			continue;

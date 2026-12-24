@@ -509,7 +509,7 @@ struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi)
 /* ------------------------------------------------------------------ */
 
 /* Clusters from start on that are in the same SBM page, at most count */
-static uint32_t sbm_chunk(uint32_t start, uint32_t count)
+uint32_t advfs_sbm_chunk(uint32_t start, uint32_t count)
 {
 	return min_t(uint32_t, count, SBM_BITS_PG - start % SBM_BITS_PG);
 }
@@ -575,6 +575,135 @@ static void sbm_tree_add(struct advfs_volume *vol, struct advfs_free_run *fr,
 }
 
 /*
+ * Take a run of free blocks, in memory only. Until the caller has set their
+ * bits with advfs_extent_set_runs(), a crash frees them again, so nothing on
+ * disk may refer to them.
+ */
+int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
+    uint32_t *vdblk_out)
+{
+	struct advfs_free_run *fr;
+
+	if (!vol || READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
+		return -ENOSPC;
+
+	mutex_lock(&vol->sbm_lock);
+
+	fr = find_best_fit(&vol->sbm_tree, count);
+	if (!fr || fr->start < ADVFS_MIN_DATA_BLK ||
+	    (uint64_t)fr->start + count > vol->total_clusters ||
+	    (fr->start % SBM_BITS_PG + (uint64_t)count - 1) / SBM_BITS_PG >=
+	    FTX_MAX_PINS) {
+		mutex_unlock(&vol->sbm_lock);
+		return -ENOSPC;
+	}
+
+	*vdblk_out = fr->start;
+	rb_erase(&fr->node, &vol->sbm_tree);
+	if (fr->count == count) {
+		kfree(fr);
+	} else {
+		fr->start += count;
+		fr->count -= count;
+		insert_free_run(&vol->sbm_tree, fr);
+	}
+	WARN_ON_ONCE(atomic_sub_return(count, &vol->free_clusters) < 0);
+
+	mutex_unlock(&vol->sbm_lock);
+	return 0;
+}
+
+/* Give back blocks whose bits are not set */
+void advfs_extent_give(struct advfs_volume *vol, uint32_t vdblk,
+    uint32_t count)
+{
+	sbm_tree_add(vol, kmalloc(sizeof(struct advfs_free_run),
+	    GFP_NOFS | __GFP_NOFAIL), vdblk, count);
+}
+
+/* Set or clear the bits of up to ADVFS_RUN_BATCH runs in one transaction */
+static int sbm_change_runs(struct advfs_sb_info *sbi,
+    const struct advfs_run *const *runs, uint32_t n, int set)
+{
+	struct advfs_ftx_handle handle;
+	uint32_t i;
+	int err;
+
+	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
+	if (err)
+		return err;
+	for (i = 0; i < n && !err; i++)
+		err = sbm_change_bits(sbi, runs[i]->vol, &handle,
+		    runs[i]->start, runs[i]->count, set);
+	if (err) {
+		advfs_ftx_fail(sbi, &handle);
+		return err;
+	}
+	return advfs_ftx_done(sbi, &handle, 0, NULL, 0, NULL, 0);
+}
+
+/* Mark blocks from advfs_extent_take() as in use. All of them or none. */
+int advfs_extent_set_runs(struct super_block *sb,
+    const struct advfs_run *runs, uint32_t n)
+{
+	const struct advfs_run *p[ADVFS_RUN_BATCH];
+	uint32_t i;
+
+	if (WARN_ON_ONCE(n > ADVFS_RUN_BATCH))
+		return -EINVAL;
+	for (i = 0; i < n; i++)
+		p[i] = &runs[i];
+	return sbm_change_runs(ADVFS_SB(sb), p, n, 1);
+}
+
+/*
+ * Free the blocks of all runs on the list, many to a transaction, and empty
+ * the list. As in advfs_extent_free_vol(), the allocator gets blocks only
+ * after the commit. Goes on after an error and returns the first one.
+ */
+int advfs_extent_free_runs(struct super_block *sb, struct list_head *runs)
+{
+	struct advfs_run *r, *batch[ADVFS_RUN_BATCH];
+	int ret = 0;
+
+	while (!list_empty(runs)) {
+		uint32_t n = 0, i;
+		int err;
+
+		while (n < ADVFS_RUN_BATCH &&
+		    (r = list_first_entry_or_null(runs, struct advfs_run,
+		    list))) {
+			list_del(&r->list);
+			if (r->start < ADVFS_MIN_DATA_BLK ||
+			    (uint64_t)r->start + r->count >
+			    r->vol->total_clusters) {
+				ret = ret ? ret : -EUCLEAN;
+				kfree(r);
+				continue;
+			}
+			batch[n++] = r;
+		}
+		if (!n)
+			break;
+
+		err = sbm_change_runs(ADVFS_SB(sb),
+		    (const struct advfs_run *const *)batch, n, 0);
+		/* One bad run must not keep the others */
+		for (i = 0; i < n; i++) {
+			r = batch[i];
+			if (!err)
+				advfs_extent_give(r->vol, r->start, r->count);
+			else if (err == -EUCLEAN && n > 1)
+				advfs_extent_free_vol(sb, r->vol, r->start,
+				    r->count);
+			kfree(r);
+		}
+		ret = ret ? ret : err;
+	}
+	return ret;
+}
+
+/*
  * advfs_extent_alloc_vol -- allocate `count` contiguous clusters on `vol`.
  *
  * The run is taken out of the rb-tree first, then its bits are set in a
@@ -588,50 +717,20 @@ int advfs_extent_alloc_vol(struct super_block *sb, struct advfs_volume *vol,
     uint32_t count, uint32_t *vdblk_out)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	struct advfs_free_run *fr, *spare;
 	struct advfs_ftx_handle handle;
 	uint32_t start, done, n;
 	int err;
 
-	if (!vol || READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
-		return -ENOSPC;
-
-	/* To give the run back if this fails */
-	spare = kmalloc(sizeof(*spare), GFP_NOFS);
-	if (!spare)
-		return -ENOMEM;
-
-	mutex_lock(&vol->sbm_lock);
-
-	fr = find_best_fit(&vol->sbm_tree, count);
-	if (!fr || fr->start < ADVFS_MIN_DATA_BLK ||
-	    (uint64_t)fr->start + count > vol->total_clusters ||
-	    (fr->start % SBM_BITS_PG + (uint64_t)count - 1) / SBM_BITS_PG >=
-	    FTX_MAX_PINS) {
-		mutex_unlock(&vol->sbm_lock);
-		kfree(spare);
-		return -ENOSPC;
-	}
-
-	start = fr->start;
-	rb_erase(&fr->node, &vol->sbm_tree);
-	if (fr->count == count) {
-		kfree(fr);
-	} else {
-		fr->start += count;
-		fr->count -= count;
-		insert_free_run(&vol->sbm_tree, fr);
-	}
-	WARN_ON_ONCE(atomic_sub_return(count, &vol->free_clusters) < 0);
-
-	mutex_unlock(&vol->sbm_lock);
+	err = advfs_extent_take(vol, count, &start);
+	if (err)
+		return err;
 
 	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
 	if (err)
 		goto restore;
 
 	for (done = 0; done < count && !err; done += n) {
-		n = sbm_chunk(start + done, count - done);
+		n = advfs_sbm_chunk(start + done, count - done);
 		err = sbm_change_bits(sbi, vol, &handle, start + done, n, 1);
 	}
 	if (err)
@@ -641,16 +740,13 @@ int advfs_extent_alloc_vol(struct super_block *sb, struct advfs_volume *vol,
 	if (err)
 		goto restore;
 
-	kfree(spare);
 	*vdblk_out = start;
 	return 0;
 
 restore:
 	/* What the bitmap has in use must not be handed out again */
 	if (err != -EUCLEAN)
-		sbm_tree_add(vol, spare, start, count);
-	else
-		kfree(spare);
+		advfs_extent_give(vol, start, count);
 	return err;
 }
 
@@ -688,7 +784,7 @@ int advfs_extent_free_vol(struct super_block *sb, struct advfs_volume *vol,
 		return -ENOMEM;
 
 	for (done = 0; done < count; done += n) {
-		n = sbm_chunk(vdblk + done, count - done);
+		n = advfs_sbm_chunk(vdblk + done, count - done);
 
 		err = advfs_ftx_start(sbi, FTX_NILH, &handle);
 		if (err)
