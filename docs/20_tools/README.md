@@ -12,6 +12,7 @@ tools are tested.
 |------|------|------|
 | Make a new volume | `mkfs_advfs` | [mkfs_advfs.md](mkfs_advfs.md) |
 | Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
+| Copy files off a volume made by Tru64 UNIX | `fsck_advfs -S` | [fsck_advfs.md](fsck_advfs.md#volumes-of-tru64-unix) |
 | Look at what is on disk, change single fields | `advfsdb` | [advfsdb.md](advfsdb.md) |
 | Look at the journal, replay it | `advfs-replay` | [advfs-replay.md](advfs-replay.md) |
 | Copy files out of a `vdump` backup of Tru64 UNIX | `advfs-vrestore` | [advfs-vrestore.md](advfs-vrestore.md) |
@@ -137,10 +138,14 @@ one of version 4.
   a file system without locks nothing is checked.
 - Extended attributes are only read if the mcells that hold them are on BMT
   pages of version 4.  For version 3 the tools only say that there are some.
+  This does not hold for volumes of Tru64 UNIX.
 - The `Makefile.netbsd` builds have not been run.
 - Block devices have only been tested in VMs, as virtio disks.
-- The tools have not been tried on a volume made by Tru64 UNIX.  Block
-  numbers there count 512-byte units.
+- Volumes made by Tru64 UNIX (on-disk versions 2 to 4) can only be read by
+  `fsck_advfs -S`, to copy their files out.  The other tools and modes,
+  `advfsdb <volume> salvage` too, refuse them.  Support is limited to
+  [what was tested](../50_validation/tru64_images.md#what-was-tested), and no
+  Tru64 system was available.
 - A mounted device is noticed through `O_EXCL`, and an image on a loop
   device through `/sys/block`.  Both rely on Linux.  Elsewhere images are not
   checked.  Unmount first.
@@ -160,6 +165,22 @@ and runs the tests in `tests/unit/`.  No VM is needed.
 which are made anew for each run.  `test_fsck` checks the exit status of
 `fsck_advfs` and what `-S` copies.  See
 [tests/images/README.md](../../tests/images/README.md).
+
+### Volumes in the Tru64 layout
+
+```
+$ make tru64
+$ make tru64 SEED=5 RUNS=1
+```
+
+This needs `python3`.  It makes 26 domains in the on-disk layout of Tru64
+UNIX in `tests/tru64-image/images/`, and compares what `fsck_advfs -S` copies
+out of them with their listings.  It also checks that `-n`, `-p` and `-y`
+refuse such a volume, and that `-S` does not change it.  Then it damages the
+single-volume images at random and runs `-S` again.  `fsck_advfs` is built
+with the address and undefined behaviour sanitizers for this.  `SEED` is the
+seed of the first run with damage (default 1) and `RUNS` their number (default
+200).  See [NOTES.md](../../tests/tru64-image/NOTES.md).
 
 ### Random damage
 
