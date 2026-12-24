@@ -51,4 +51,5 @@ tests/unit/test_salvage
 
 # Local-only AI reviews, sashiko reports and agent history (never published)
 _localreviews/
+tests/fuzz/fuzz_fsck
 tests/integration/test_full_pipeline
