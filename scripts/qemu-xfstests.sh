@@ -98,13 +98,23 @@ cp "$TOOLS/fsck/fsck_advfs" "$I/opt/advfs/fsck_advfs"
 cat > "$I/opt/advfs/mkfs.advfs" <<'MKFS'
 #!/bin/bash
 dev=${@: -1}
-exec /opt/advfs/mkfs_advfs -s "$(($(blockdev --getsize64 "$dev") / 1048576))m" -d xfstests -f default "$dev"
+[ "$1" != -- ] || shift
+# Another -s, from _scratch_mkfs_sized, replaces the first one
+size=$(blockdev --getsize64 "$dev" 2>/dev/null || stat -c %s "$dev")
+exec /opt/advfs/mkfs_advfs -s "$((size / 1048576))m" -d xfstests -f default "$@" </dev/null
 MKFS
 # fsck(8) and xfstests pass options that fsck_advfs does not have
 cat > "$I/opt/advfs/fsck.advfs" <<'FSCK'
 #!/bin/bash
 exec /opt/advfs/fsck_advfs "${@: -1}"
 FSCK
+# What xfstests has to know about AdvFS. The patched file is mounted over the
+# original in the guest.
+mkdir -p "$WORK/xfstests/common"
+cp "$XFSTESTS_DIR/common/rc" "$WORK/xfstests/common/rc"
+patch -s -d "$WORK/xfstests" -p1 < "$ROOT/tests/xfstests-advfs.patch" ||
+	die "tests/xfstests-advfs.patch does not apply to $XFSTESTS_DIR"
+cp "$WORK/xfstests/common/rc" "$I/opt/xfstests-rc"
 # There is no udevd in the guest. dmsetup makes the device nodes itself, but
 # xfstests would wait for udevd to report them and then fail the test.
 printf '#!/bin/sh\nexit 0\n' > "$I/opt/advfs/udevadm"
@@ -113,6 +123,10 @@ for m in dm-bufio dm-flakey dm-snapshot; do
 	f=$(find "$BUILD/drivers/md" -name "$m.ko" -print -quit 2>/dev/null)
 	[ -z "$f" ] || cp "$f" "$I/opt/"
 done
+# Some tests write to their working directory, which is mounted read-only
+f=$(find "$BUILD/fs/overlayfs" -name overlay.ko -print -quit 2>/dev/null)
+[ -n "$f" ] || die "no overlay.ko in $BUILD"
+cp "$f" "$I/opt/"
 for f in alternatives ld.so.cache ld.so.conf ld.so.conf.d nsswitch.conf mke2fs.conf perl pam.d security login.defs services protocols; do
 	[ ! -e "/etc/$f" ] || cp -a "/etc/$f" "$I/etc/" 2>/dev/null || true
 done
@@ -158,6 +172,11 @@ $B ln -sf /proc/self/fd/2 /dev/stderr
 P=trans=virtio,version=9p2000.L,msize=262144
 $B mount -t 9p -o ro,cache=loose,$P usr /usr || $B poweroff -f
 $B mount -t 9p -o ro,cache=loose,$P xfstests /xfstests || $B poweroff -f
+$B insmod /opt/overlay.ko
+$B mkdir -p /tmp/ovl/upper /tmp/ovl/work
+$B mount -t overlay -o lowerdir=/xfstests,upperdir=/tmp/ovl/upper,workdir=/tmp/ovl/work \
+    overlay /xfstests || $B poweroff -f
+$B mount --bind /opt/xfstests-rc /xfstests/common/rc || $B poweroff -f
 $B mount -t 9p -o $P out /out || $B poweroff -f
 export PATH=/opt/advfs:/usr/sbin:/usr/bin HOME=/root TERM=dumb
 export HOST_OPTIONS=/etc/xfstests.config
@@ -244,6 +263,7 @@ run_one() {
 	[ ! -f "$ROOT/$t" ] || cp "$ROOT/$t" "$d/script.sh"
 	echo "$LIMIT" > "$d/limit"
 	truncate -s "$SIZE" "$v/test.img" "$v/scratch.img"
+	# cache=unsafe: the images only have to survive the guest
 	# shellcheck disable=SC2086 # ACCEL is several options
 	timeout -k 5 "$LIMIT" qemu-system-x86_64 \
 		$ACCEL -smp 2 -m 3072 \
@@ -253,8 +273,8 @@ run_one() {
 		-virtfs "local,path=/usr,mount_tag=usr,security_model=none,readonly=on,multidevs=remap" \
 		-virtfs "local,path=$XFSTESTS_DIR,mount_tag=xfstests,security_model=none,readonly=on" \
 		-virtfs "local,path=$d,mount_tag=out,security_model=none" \
-		-drive "file=$v/test.img,format=raw,if=virtio,cache=writeback" \
-		-drive "file=$v/scratch.img,format=raw,if=virtio,cache=writeback" \
+		-drive "file=$v/test.img,format=raw,if=virtio,cache=unsafe" \
+		-drive "file=$v/scratch.img,format=raw,if=virtio,cache=unsafe" \
 		>"$d/qemu.log" 2>&1 || rc=$?
 	rm -rf "$v"
 	# The stack traces of the state dump before a timeout are no reports

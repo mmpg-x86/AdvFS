@@ -158,13 +158,16 @@ insmod /advfs.ko || fail "insmod failed"
 lsmod | grep -q advfs || fail "advfs not in lsmod"
 
 echo "[2/7] mkfs_advfs on /dev/vda (64M)"
+# Newer versions ask before they overwrite a filesystem
+FORCE=
+mkfs_advfs 2>&1 | grep -q -e "-F" && FORCE=-F
 # A size larger than the 64M device must be refused before anything is written
 for pg in 0 16; do echo "keep-me" | dd of=/dev/vda bs=8192 seek=$pg conv=notrunc 2>/dev/null; done
-mkfs_advfs -s 128m -d smokedom -f default /dev/vda && fail "mkfs accepted a size larger than the device"
+mkfs_advfs $FORCE -s 128m -d smokedom -f default /dev/vda && fail "mkfs accepted a size larger than the device"
 for pg in 0 16; do [ "$(dd if=/dev/vda bs=8192 skip=$pg count=1 2>/dev/null | head -c 7)" = "keep-me" ] || fail "refused mkfs still wrote page $pg"; done
 # Stale signature of another filesystem (ext4 magic at byte 1080)
 printf '\123\357' | dd of=/dev/vda bs=1 seek=1080 conv=notrunc 2>/dev/null
-mkfs_advfs -s 64m -d smokedom -f default /dev/vda || fail "mkfs failed"
+mkfs_advfs $FORCE -s 64m -d smokedom -f default /dev/vda || fail "mkfs failed"
 advfsdb /dev/vda verify || fail "advfsdb verify pre-mount failed"
 
 [ -z "$(dd if=/dev/vda bs=1 skip=1080 count=2 2>/dev/null | tr -d '\000')" ] || fail "mkfs left an old filesystem signature"
@@ -206,13 +209,13 @@ n=0; while [ $n -lt 80 ]; do
 	n=$((n + 1))
 done
 fragsum="$(md5sum < /mnt/test/frag.a) $(md5sum < /mnt/test/frag.b)"
-mkfs_advfs -s 64m -d smokedom -f default /dev/vda && fail "mkfs overwrote a mounted device"
+mkfs_advfs $FORCE -s 64m -d smokedom -f default /dev/vda && fail "mkfs overwrote a mounted device"
 
 # Copying the live device gives vdb the state a crash would leave: a journal
 # with committed records and no clean marker. After a reformat, the first
 # mount must not replay it.
 cat /dev/vda > /dev/vdb || fail "device copy failed"
-mkfs_advfs -s 64m -d smokedom -f default /dev/vdb || fail "reformat failed"
+mkfs_advfs $FORCE -s 64m -d smokedom -f default /dev/vdb || fail "reformat failed"
 dmesg -c >/tmp/dmesg.before
 mount -t advfs /dev/vdb /mnt/vdb || fail "mount after reformat failed"
 dmesg | grep -q "(vdb): log: [0-9]* pages" || fail "journal not set up on the reformatted volume"
@@ -226,7 +229,7 @@ left=$(dd if=/dev/vdb bs=8192 skip=$((${log#* } + 1)) count=$((${log% *} - 1)) 2
 
 # A volume smaller than its device must not use space past its own end
 tr '\000' 'Z' </dev/zero | dd of=/dev/vdb bs=8192 count=8192 iflag=fullblock 2>/dev/null
-mkfs_advfs -s 8m -d smokedom -f default /dev/vdb || fail "small format failed"
+mkfs_advfs $FORCE -s 8m -d smokedom -f default /dev/vdb || fail "small format failed"
 mount -t advfs /dev/vdb /mnt/vdb || fail "mount of small volume failed"
 dd if=/dev/zero of=/mnt/vdb/fill bs=4096 count=4096 2>/dev/null && fail "16M fit on an 8M volume"
 sync
@@ -234,7 +237,7 @@ umount /mnt/vdb || fail "umount of small volume failed"
 [ "$(dd if=/dev/vdb bs=8192 skip=1024 2>/dev/null | tr -d 'Z' | wc -c)" = 0 ] || fail "wrote past the end of the volume"
 
 # More files than the BMT and the tag directory have room for at first
-mkfs_advfs -s 64m -d smokedom -f default /dev/vdb || fail "format for many files failed"
+mkfs_advfs $FORCE -s 64m -d smokedom -f default /dev/vdb || fail "format for many files failed"
 mount -t advfs /dev/vdb /mnt/vdb || fail "mount for many files failed"
 n=0; while [ $n -lt 1500 ]; do echo $n > /mnt/vdb/f$n || fail "file $n of 1500 failed"; n=$((n + 1)); done
 umount /mnt/vdb && mount -t advfs /dev/vdb /mnt/vdb || fail "remount with 1500 files failed"
@@ -272,7 +275,7 @@ advfsdb /dev/vda block "$bmt" as bmt | grep -q "freeMcellCnt  *16$" || fail "rem
 
 # Several writers at once, each in its own directory. Their transactions
 # change the same tag directory and BMT pages, and none may undo another's.
-mkfs_advfs -s 16m -d smokedom -f default /dev/vdb || fail "format for the parallel test failed"
+mkfs_advfs $FORCE -s 16m -d smokedom -f default /dev/vdb || fail "format for the parallel test failed"
 mount -t advfs /dev/vdb /mnt/vdb || fail "mount for the parallel test failed"
 par() {
 	d=/mnt/vdb/par$1
@@ -311,7 +314,7 @@ fsck_advfs /dev/vdb || fail "fsck_advfs found errors after the parallel test"
 # full of Zs, so blocks that were not cleared show, and the neighbour has the
 # blocks that follow, so a run that is too long hits it.
 tr '\000' 'Z' </dev/zero | dd of=/dev/vdb bs=8192 count=4096 iflag=fullblock 2>/dev/null
-mkfs_advfs -s 32m -d smokedom -f default /dev/vdb || fail "format for the sparse test failed"
+mkfs_advfs $FORCE -s 32m -d smokedom -f default /dev/vdb || fail "format for the sparse test failed"
 mount -t advfs /dev/vdb /mnt/vdb || fail "mount for the sparse test failed"
 mkdir /tmp/ref
 page() { printf '%08191d\n' $1; }
@@ -384,7 +387,7 @@ umount /mnt/vdb || fail "last umount after the sparse test failed"
 fsck_advfs /dev/vdb || fail "fsck_advfs found errors after sparse files were removed"
 
 # Every change of an inode or of the names in a directory shows in its times
-mkfs_advfs -s 16m -d smokedom -f default /dev/vdb || fail "format for the time test failed"
+mkfs_advfs $FORCE -s 16m -d smokedom -f default /dev/vdb || fail "format for the time test failed"
 mount -t advfs /dev/vdb /mnt/vdb || fail "mount for the time test failed"
 mkdir /mnt/vdb/d1 /mnt/vdb/d2; echo 12345 > /mnt/vdb/f; echo x > /mnt/vdb/g
 changed() { # command, then format (%Z ctime, %Y mtime) and file, for each time
@@ -415,7 +418,7 @@ fsck_advfs /dev/vdb || fail "fsck_advfs found errors after the time test"
 
 # Directories of more than one page. The names are links to one file, and the
 # file next to them grows in between, so the pages are not in one extent.
-mkfs_advfs -s 16m -d smokedom -f default /dev/vdb || fail "format for the directory test failed"
+mkfs_advfs $FORCE -s 16m -d smokedom -f default /dev/vdb || fail "format for the directory test failed"
 mount -t advfs /dev/vdb /mnt/vdb || fail "mount for the directory test failed"
 names() { # from, to: that many names of about 40 bytes
 	n=$1; while [ $n -lt $2 ]; do echo "name-$n-0123456789012345678901234567"; n=$((n + 1)); done
@@ -469,7 +472,7 @@ fsck_advfs /dev/vdb || fail "fsck_advfs found errors after the directory test"
 # and the last transactions are both in the journal and in the copied pages.
 # Replay must keep every file readable, and a name that took over the slot,
 # tag and mcell of a removed file must not damage its neighbours.
-mkfs_advfs -s 16m -d smokedom -f default /dev/vdb || fail "format for the crash test failed"
+mkfs_advfs $FORCE -s 16m -d smokedom -f default /dev/vdb || fail "format for the crash test failed"
 mount -t advfs /dev/vdb /mnt/vdb || fail "mount for the crash test failed"
 mkdir /mnt/vdb/d || fail "crash test mkdir failed"
 for f in p1 p2 p3 d/p4; do echo "data-$f" > /mnt/vdb/$f || fail "crash test create failed"; done

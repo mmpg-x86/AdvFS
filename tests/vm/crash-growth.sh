@@ -15,7 +15,10 @@ REPLAY=/xfstests/src/log-writes/replay-log
 bad=0
 fail() { echo "FAIL: $*"; bad=$((bad + 1)); }
 
-format() { /opt/advfs/mkfs_advfs -s ${MB}m -d crash -f default $DEV >/dev/null || exit 1; }
+# Newer versions of mkfs_advfs do not overwrite a filesystem without -F
+FORCE=
+/opt/advfs/mkfs_advfs 2>&1 | grep -q -e "-F" && FORCE=-F
+format() { /opt/advfs/mkfs_advfs $FORCE -s ${MB}m -d crash -f default $DEV >/dev/null || exit 1; }
 make_files() { # first, last
 	local n
 	for ((n = $1; n <= $2; n++)); do : > $M/f$n || fail "create of f$n"; done
