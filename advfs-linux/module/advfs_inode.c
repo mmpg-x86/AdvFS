@@ -1209,7 +1209,7 @@ static uint32_t advfs_defrag_find(const struct advfs_xt_map *map,
 
 		if (start >= last)
 			break;
-		for (j = i; j + 1 < map->count &&
+		for (j = i; j + 1 < map->count && map->e[j].bfPage < last &&
 		    advfs_vdblk_mapped(map->e[j].vdBlk) &&
 		    map->e[j + 1].bfPage - start <= ADVFS_DEFRAG_MAX; j++)
 			;
@@ -1322,7 +1322,10 @@ int advfs_defrag(struct inode *inode, uint32_t first, uint32_t last,
 
 		start = first;
 		mutex_lock(&ii->xt_lock);
-		n = advfs_defrag_find(advfs_xt_locked(ii), &start, &end, last);
+		/* In a map with entries for no pages, their number says
+		 * nothing. Such a map goes with the first change. */
+		n = ii->map_odd ? 0 : advfs_defrag_find(advfs_xt_locked(ii),
+		    &start, &end, last);
 		mutex_unlock(&ii->xt_lock);
 		if (!n) {
 			filemap_invalidate_unlock(mapping);

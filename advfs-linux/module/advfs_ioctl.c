@@ -1398,7 +1398,7 @@ static long advfs_ioctl_defrag(struct file *file,
 		return -EPERM;
 	if (copy_from_user(&info, uinfo, sizeof(info)))
 		return -EFAULT;
-	if (info.flags)
+	if (info.flags || !info.len)
 		return -EINVAL;
 	if (!S_ISREG(inode->i_mode))
 		return -EINVAL;

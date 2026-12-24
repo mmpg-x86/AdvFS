@@ -77,7 +77,8 @@ struct advfs_balance_info {
 #define ADVFS_IOC_BALANCE	_IOW(ADVFS_IOC_MAGIC, 3, struct advfs_balance_info)
 
 /* For an open file. Extents that have no hole between them are put together
- * as far as there is free space for it. */
+ * as far as there is free space for it. All of an extent is copied, also if
+ * the range has only a part of it. */
 struct advfs_defrag_info {
 	uint64_t	start;		/* bytes */
 	uint64_t	len;		/* U64_MAX for all of the file */
@@ -123,9 +124,10 @@ static inline void advfs_report_error(struct super_block *sb, int error)
 #endif
 }
 
-/* Only reports corruption, the caller handles the goto/return */
+/* Only reports corruption, the caller handles the goto/return. A user can come
+ * across the same damage again and again. */
 #define advfs_corrupt(sb, fmt, ...) do { \
-	advfs_err(sb, "corrupt: " fmt, ##__VA_ARGS__); \
+	pr_err_ratelimited("corrupt: " fmt, (sb)->s_id, ##__VA_ARGS__); \
 	advfs_report_error(sb, -EUCLEAN); \
 } while (0)
 

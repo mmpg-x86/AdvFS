@@ -742,11 +742,13 @@ int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
 	}
 #ifdef ADVFS_ATOMIC_WRITES
 	if ((request_mask & STATX_WRITE_ATOMIC) && S_ISREG(inode->i_mode)) {
-		bool can = advfs_can_atomic_write(sbi);
+		/* A new volume can change them */
+		uint32_t min = READ_ONCE(sbi->atomic_min);
+		uint32_t max = READ_ONCE(sbi->atomic_max);
 
-		generic_fill_statx_atomic_writes(stat,
-		    can ? READ_ONCE(sbi->atomic_min) : 0,
-		    can ? READ_ONCE(sbi->atomic_max) : 0, 0);
+		if (min > max)
+			min = max = 0;
+		generic_fill_statx_atomic_writes(stat, min, max, 0);
 	}
 #endif
 	return 0;
