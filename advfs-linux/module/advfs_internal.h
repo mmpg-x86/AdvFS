@@ -273,6 +273,7 @@ struct advfs_meta_file {
 	uint32_t		nfree;		/* free mcells or tags */
 	uint32_t		hint;		/* pages before this one have
 						 * nothing free */
+	bool			damaged;	/* cannot grow */
 };
 
 struct advfs_volume {
@@ -381,6 +382,7 @@ struct advfs_sb_info {
 		uint32_t	dir_lsn;	/* last commit with names */
 		struct mutex	log_lock;	/* DP-2.L level 3: serializes log */
 		bool		active;		/* true if journal initialized */
+		bool		unused;		/* there never was a record */
 		bool		failed;		/* a commit may be on disk without
 						 * its pages in memory */
 	}			journal;

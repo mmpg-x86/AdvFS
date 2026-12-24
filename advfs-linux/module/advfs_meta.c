@@ -342,7 +342,12 @@ static int meta_count(struct advfs_sb_info *sbi, struct advfs_meta_file *mf,
 	while (mf->nfree < want && mf->scanned < mf->pages) {
 		mf->nfree += meta_page_free(sbi, mf, mf->scanned, buf);
 		mf->scanned++;
-		cond_resched();
+		/* Transactions wait for this lock */
+		if (mf->scanned % 16 == 0) {
+			mutex_unlock(meta_lock(sbi, mf));
+			cond_resched();
+			mutex_lock(meta_lock(sbi, mf));
+		}
 	}
 	*nfree = mf->nfree;
 	mutex_unlock(meta_lock(sbi, mf));
@@ -430,7 +435,10 @@ int advfs_meta_statfs(struct advfs_sb_info *sbi, uint64_t free_pages,
 	tags = sbi->tagdir.nfree;
 	pages = sbi->tagdir.scanned;
 	mutex_unlock(&sbi->tagdir_lock);
-	cells = READ_ONCE(advfs_vol1(sbi)->bmt.nfree);
+	/* Not all of these, as that would be a page for every 28 files */
+	err = meta_count(sbi, &advfs_vol1(sbi)->bmt, META_LOW, &cells);
+	if (err)
+		return err;
 
 	/* Every 28 files take a page of the BMT, next to which a page of
 	 * the tag directory for every 1021 does not count. */
@@ -682,6 +690,8 @@ static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf)
 
 	if (page >= META_MAX_PAGES || !vol->io.write || !vol->io.flush)
 		return -ENOSPC;
+	if (mf->damaged)
+		return -EUCLEAN;
 	count = min(count, META_MAX_PAGES - page);
 
 	/* Replay reads the map after each of its cells. That only works if
@@ -725,9 +735,12 @@ static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf)
 
 give:
 	kvfree(map);
-	/* What the bitmap has in use must not be handed out again */
+	/* What the bitmap has in use must not be handed out again. And do not
+	 * lose as many blocks with every new file. */
 	if (err != -EUCLEAN)
 		advfs_extent_give(vol, blk, count);
+	else
+		mf->damaged = true;
 	return err;
 }
 

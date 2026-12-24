@@ -145,6 +145,7 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 	uint32_t p;
 	uint32_t highest_lsn = 0;
 
+	j->unused = false;
 	pg = kmalloc(sizeof(*pg), GFP_KERNEL);
 	if (!pg)
 		return -ENOMEM;
@@ -155,6 +156,8 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 	{
 		int rc = advfs_log_read_raw(sbi, 0, pg);
 
+		/* A torn page has something in it */
+		j->unused = rc == 0 && !memchr_inv(pg, 0, sizeof(*pg));
 		if (rc == 0 &&
 		    pg->hdr.curLastRec == (int16_t)-1 &&
 		    pg->hdr.pgType == ADVFS_PGT_FTXLOG &&

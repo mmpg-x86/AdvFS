@@ -2852,6 +2852,7 @@ int advfs_delete_orphans(struct super_block *sb)
 	uint32_t page, slot, found = 0;
 	advfs_tdir_pg_t *tdir;
 	advfs_bmt_page_t *bmt;
+	bool again = false;
 	int err = 0, ret;
 
 	tdir = kmalloc(sizeof(*tdir), GFP_KERNEL);
@@ -2887,7 +2888,12 @@ int advfs_delete_orphans(struct super_block *sb)
 			/* Damage is for fsck, and must not stop the mount */
 			vol = advfs_extent_volume(sbi,
 			    ADVFS_R16(tr->u.inuse.vdIndex));
-			if (!vol || advfs_bmt_get(vol, mcid.page, bmt) ||
+			if (!vol)
+				continue;
+			ret = advfs_bmt_get(vol, mcid.page, bmt);
+			if (ret == -EIO)
+				again = true;
+			if (ret ||
 			    ADVFS_R32(bmt->bsMCA[mcid.cell].tag.num) != tag.num)
 				continue;
 			fst = advfs_stat_rec(&bmt->bsMCA[mcid.cell]);
@@ -2900,8 +2906,11 @@ int advfs_delete_orphans(struct super_block *sb)
 			}
 
 			inode = advfs_iget_unlinked(sb, tag);
-			if (IS_ERR(inode))
+			if (IS_ERR(inode)) {
+				ret = PTR_ERR(inode);
+				again |= ret == -EIO || ret == -ENOMEM;
 				continue;
+			}
 			ret = S_ISDIR(inode->i_mode) ?
 			    advfs_dir_check_empty(inode) : 0;
 			if (ret) {
@@ -2918,7 +2927,7 @@ int advfs_delete_orphans(struct super_block *sb)
 	if (found)
 		advfs_info(sb, "found %u files without a name, to be deleted\n", found);
 out:
-	if (err)
+	if (err || again)
 		WRITE_ONCE(sbi->orphans, true);
 	kfree(bmt);
 	kfree(tdir);

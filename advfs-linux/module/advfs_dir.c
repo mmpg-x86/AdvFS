@@ -105,8 +105,10 @@ static int advfs_dir_find(struct inode *dir, const char *name, uint32_t len,
 		pos->pg = known > 0 ? pages[i] : i;
 		err = advfs_read_dir_page(dir, pos->pg, page);
 		if (err) {
-			advfs_warn(dir->i_sb, "dir page %u read failed for ino %llu\n",
-			    pos->pg, (unsigned long long)dir->i_ino);
+			if (!advfs_is_shutdown(dir->i_sb))
+				pr_warn_ratelimited("dir page %u read failed for ino %llu\n",
+				    dir->i_sb->s_id, pos->pg,
+				    (unsigned long long)dir->i_ino);
 			break;
 		}
 		err = -ENOENT;
@@ -2393,6 +2395,7 @@ static int advfs_rename(advfs_idmap_t *idmap,
 		    old_dentry->d_name.name, old_dentry->d_name.len,
 		    ADVFS_I(whiteout)->tag);
 		set_nlink(whiteout, 1);
+		ADVFS_I(whiteout)->dir_tag = ADVFS_I(old_dir)->tag;
 		if (!err)
 			err = advfs_log_attr(whiteout, &root_handle);
 	} else {
