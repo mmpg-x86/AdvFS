@@ -198,7 +198,7 @@ is_end(const advfs_jrnl_t *j, uint32_t lsn)
 static int
 cmd_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn, bool dry)
 {
-	const advfs_volume_t *v = advfs_dom_foreign(dom);
+	const advfs_volume_t *v = advfs_dom_foreign(dom, false);
 	advfs_replay_t rr;
 	uint32_t n = 0;
 	int rc;

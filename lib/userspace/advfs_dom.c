@@ -821,40 +821,64 @@ sbm_pages(const advfs_bmt_page_t *rbmt)
 	return ADVFS_R32(xr->firstXtnt.bsXA[1].bfPage);
 }
 
+/* What a volume other than the first says about itself.  False if that is
+ * damaged. */
+static bool
+vol_self(advfs_dom_t *dom, const advfs_volume_t *v, advfs_vol_member_t *vm)
+{
+	uint8_t buf[ADVFS_PGSZ];
+
+	if (advfs_dom_read(dom, v->vd, MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
+		return false;
+	memcpy(vm, buf + ADVFS_VOL_MEMBER_TBL_OFF, sizeof(*vm));
+	return advfs_vol_member_validate(vm, 0) == ADVFS_E_OK &&
+	    ADVFS_R32(vm->vdIndex) == v->vd;
+}
+
 bool
 advfs_vol_member(advfs_dom_t *dom, const advfs_volume_t *v,
     const advfs_domain_id_t *id)
 {
-	uint8_t buf[ADVFS_PGSZ];
 	advfs_vol_member_t vm;
 
-	if (v->vd == 1)
-		return true;
-	if (advfs_dom_read(dom, v->vd, MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
-		return false;
-	memcpy(&vm, buf + ADVFS_VOL_MEMBER_TBL_OFF, sizeof(vm));
-	return advfs_vol_member_validate(&vm, 0) == ADVFS_E_OK &&
-	    ADVFS_R32(vm.vdIndex) == v->vd &&
-	    memcmp(&vm.vdMntId, id, sizeof(*id)) == 0;
+	return v->vd == 1 || (vol_self(dom, v, &vm) &&
+	    memcmp(&vm.vdMntId, id, sizeof(*id)) == 0);
 }
 
 const advfs_volume_t *
-advfs_dom_foreign(advfs_dom_t *dom)
+advfs_dom_foreign(advfs_dom_t *dom, bool sure)
 {
 	uint8_t buf[ADVFS_PGSZ];
+	const advfs_bmt_page_t *pg = (const void *)buf;
+	const advfs_domain_attr_t *da;
+	advfs_vol_member_t vm;
 	advfs_domain_root_t dr;
 	uint32_t i;
 	bool ok;
 
-	/* Without the id no volume is known to belong to it */
+	/* Without the id no volume is known to belong to it.  The RBMT has it
+	 * too. */
 	ok = advfs_dom_read(dom, 1, MSFS_FAKE_SB_BLK, buf) == ADVFS_E_OK;
 	if (ok) {
 		memcpy(&dr, buf, sizeof(dr));
 		ok = advfs_domain_root_validate(&dr) == ADVFS_E_OK;
 	}
+	if (!ok && advfs_dom_read(dom, 1, MSFS_RESERVED_BLKS, buf) ==
+	    ADVFS_E_OK && advfs_bmt_page_validate(pg) == ADVFS_E_OK) {
+		da = advfs_rec_find(&pg->bsMCA[ADVFS_RBMT_ATTR_CELL],
+		    ADVFS_BSR_DMN_ATTR, sizeof(*da), NULL);
+		if (da != NULL) {
+			dr.domain_id = da->bfDomainId;
+			ok = true;
+		}
+	}
+	if (sure && !ok)
+		return NULL;
 	for (i = 0; i < dom->nvol; i++) {
-		if (dom->vol[i].vd != 1 && (!ok ||
-		    !advfs_vol_member(dom, &dom->vol[i], &dr.domain_id)))
+		if (dom->vol[i].vd == 1 || (ok &&
+		    advfs_vol_member(dom, &dom->vol[i], &dr.domain_id)))
+			continue;
+		if (!sure || vol_self(dom, &dom->vol[i], &vm))
 			return &dom->vol[i];
 	}
 	return NULL;

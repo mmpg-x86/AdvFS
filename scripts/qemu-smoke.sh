@@ -517,14 +517,13 @@ links="$(cd /mnt/test/d && stat -c '%n %h %a %F' ../p1 . b l1 l3 old old2 s1 sub
 [ "$(cd /mnt/test/d/b/dev && stat -c '%F %t:%T' c p | tr '\n' ',')" = "character special file fa:12c,fifo 0:0," ] ||
 	fail "device files lost in replay"
 [ "$(readlink /mnt/test/d/s1)" = some/target ] || fail "symlink lost in replay"
-# Check what recovery wrote before anything changes it. --repair is disabled and
-# must not write.
+# Check what recovery wrote before anything changes it, and let --repair loose
+# on a volume with fragmented files: it has nothing to fix there.
 umount /mnt/test || fail "umount after replay failed"
 fsck_advfs /dev/vda || fail "fsck_advfs found errors right after replay"
-fsck_advfs --repair /dev/vda 2>&1 | grep -q "repair is disabled" || fail "fsck_advfs does not refuse --repair"
-fsck_advfs /dev/vda || fail "fsck_advfs found errors after the refused repair"
-mount -t advfs /dev/vda /mnt/test || fail "mount after fsck_advfs failed"
-[ "$(md5sum < /mnt/test/frag.a)" = "$crashsum" ] || fail "fragmented file damaged after fsck_advfs"
+fsck_advfs --repair /dev/vda | grep -q "nothing to fix" || fail "repair changed a good volume"
+mount -t advfs /dev/vda /mnt/test || fail "mount after repair failed"
+[ "$(md5sum < /mnt/test/frag.a)" = "$crashsum" ] || fail "repair damaged a fragmented file"
 echo "data-p6" > /mnt/test/p6 || fail "create after replay failed"
 umount /mnt/test || fail "second umount after replay failed"
 mount -t advfs /dev/vda /mnt/test || fail "mount after replay failed"

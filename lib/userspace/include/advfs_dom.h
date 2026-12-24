@@ -180,8 +180,9 @@ advfs_volume_t *advfs_dom_vol(const advfs_dom_t *dom, uint32_t vd);
 bool advfs_vol_member(advfs_dom_t *dom, const advfs_volume_t *v,
     const advfs_domain_id_t *id);
 /* The first volume that is not of the same domain as volume 1, or NULL.  What
- * writes without a check of the domain has to ask. */
-const advfs_volume_t *advfs_dom_foreign(advfs_dom_t *dom);
+ * writes without a check of the domain has to ask.  With sure only one that
+ * says that it is part of another domain, not one with a damaged superblock. */
+const advfs_volume_t *advfs_dom_foreign(advfs_dom_t *dom, bool sure);
 /* Whether there are as many volumes as the domain has.  True if its superblock
  * does not tell. */
 bool advfs_dom_complete(advfs_dom_t *dom);

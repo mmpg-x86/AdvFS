@@ -1222,13 +1222,13 @@ static void
 check_super(struct ck *ck)
 {
 	uint8_t buf[ADVFS_PGSZ], rbuf[ADVFS_PGSZ];
-	const advfs_bmt_page_t *rbmt = (const void *)rbuf;
-	const advfs_domain_attr_t *da;
+	advfs_bmt_page_t *rbmt = (void *)rbuf;
+	advfs_domain_attr_t *da;
 	const advfs_volume_t *v = advfs_dom_vol(ck->dom, 1), *w;
 	advfs_domain_root_t dr;
 	advfs_vol_member_t vm;
 	uint32_t magic, i, members = 0, vds, cnt;
-	bool changed = false, bad = false, kept = false;
+	bool changed = false, bad = false, kept = false, agree = false;
 	int rc;
 
 	for (i = 0; i < ck->dom->nvol; i++) {
@@ -1242,6 +1242,15 @@ check_super(struct ck *ck)
 		io_error(ck, 1, "superblock at", MSFS_FAKE_SB_BLK);
 		return;
 	}
+	w = advfs_dom_foreign(ck->dom, true);
+	if (w != NULL) {
+		/* Its blocks have nothing to do with the files here */
+		(void)prob(ck, NOFIX, "volume %u, %s, is part of another "
+		    "domain", w->vd, w->path);
+		ck->res->missing_vol = true;
+		return;
+	}
+
 	memcpy(&magic, buf + MSFS_MAGIC_OFFSET, 4);
 	if (ADVFS_R32(magic) != MSFS_MAGIC) {
 		if (prob(ck, SAFE, "superblock: the magic number is %08x",
@@ -1273,12 +1282,24 @@ check_super(struct ck *ck)
 	if (advfs_rsv_read(ck->dom, 1, ADVFS_RSV_RBMT, 0, rbuf) == ADVFS_E_OK) {
 		da = advfs_rec_find(&rbmt->bsMCA[ADVFS_RBMT_ATTR_CELL],
 		    ADVFS_BSR_DMN_ATTR, sizeof(*da), NULL);
+		for (i = 0; i < ck->dom->nvol && rc == ADVFS_E_OK; i++)
+			agree = agree || (ck->dom->vol[i].vd != 1 &&
+			    advfs_vol_member(ck->dom, &ck->dom->vol[i],
+			    &dr.domain_id));
 		if (da != NULL && memcmp(&da->bfDomainId, &dr.domain_id,
 		    sizeof(dr.domain_id)) != 0 &&
 		    prob(ck, RISK, "domain root and RBMT have different "
 		    "domain ids")) {
-			dr.domain_id = da->bfDomainId;
-			bad = true;
+			/* Another volume can tell which one is right */
+			if (agree) {
+				da->bfDomainId = dr.domain_id;
+				done(ck, advfs_rsv_write(ck->dom, 1,
+				    ADVFS_RSV_RBMT, 0, rbuf),
+				    "writing the RBMT");
+			} else {
+				dr.domain_id = da->bfDomainId;
+				bad = true;
+			}
 		}
 	}
 

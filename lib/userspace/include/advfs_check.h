@@ -32,7 +32,7 @@ typedef struct advfs_check_res {
 	uint32_t	rounds;
 	bool		fatal;		/* the domain cannot be read */
 	bool		nomem;		/* ... for lack of memory */
-	bool		missing_vol;	/* not all volumes were given */
+	bool		missing_vol;	/* or one too many */
 	bool		 shared;	/* blocks had several owners */
 	bool		unstable;	/* repairs did not come to an end */
 	/* What there is */
