@@ -452,7 +452,6 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		advfs_io_kern_init(&vol->io, &vol->kern_ctx, sb, bdev);
 		mutex_init(&vol->sbm_lock);
 		init_waitqueue_head(&vol->trim_wait);
-		vol->sbm_tree = RB_ROOT;
 		mutex_init(&vol->bmt_alloc_lock);
 		vol->rbmt_blk = MSFS_RESERVED_BLKS;
 
@@ -703,7 +702,6 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		advfs_io_kern_init(&v1->io, &v1->kern_ctx, sb, sb->s_bdev);
 		mutex_init(&v1->sbm_lock);
 		init_waitqueue_head(&v1->trim_wait);
-		v1->sbm_tree = RB_ROOT;
 		mutex_init(&v1->bmt_alloc_lock);
 		v1->rbmt_blk = MSFS_RESERVED_BLKS;
 	}

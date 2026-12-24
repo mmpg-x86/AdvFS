@@ -292,7 +292,8 @@ struct advfs_volume {
 
 	/* Per-volume SBM allocator */
 	struct mutex		sbm_lock;
-	struct rb_root		sbm_tree;
+	struct rb_root		sbm_tree;	/* by size */
+	struct rb_root		sbm_addr_tree;	/* by address */
 	uint32_t		sbm_blk;	/* SBM first block (ADVFS page#) */
 	uint32_t		sbm_pg_count;
 	uint32_t		stg_cluster;	/* 512B blocks per SBM bit */

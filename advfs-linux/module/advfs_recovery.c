@@ -686,7 +686,6 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi, uint32_t highest_lsn)
 				continue;
 
 			advfs_sbm_destroy_vol(vol);
-			vol->sbm_tree = RB_ROOT;
 			rc = advfs_sbm_init(vol);
 			if (rc) {
 				printk(KERN_ERR

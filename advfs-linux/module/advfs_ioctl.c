@@ -698,7 +698,6 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 	advfs_io_kern_init(&vol->io, &vol->kern_ctx, sb, vol->bdev);
 	mutex_init(&vol->sbm_lock);
 	init_waitqueue_head(&vol->trim_wait);
-	vol->sbm_tree = RB_ROOT;
 	mutex_init(&vol->bmt_alloc_lock);
 
 	err = advfs_sbm_init(vol);
