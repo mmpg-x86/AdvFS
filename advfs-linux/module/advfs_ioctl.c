@@ -783,12 +783,6 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	if (info.vd_index == 0 || info.vd_index > sbi->max_vd_index)
 		return -EINVAL;
 
-	/* Maps that have changed only have room for that. While a volume goes,
-	 * writing one can take all mcells of its chain. */
-	down_read(&sb->s_umount);
-	sync_inodes_sb(sb);
-	up_read(&sb->s_umount);
-
 	/* 1. Validate: not last volume, not log, not tagdir */
 	mutex_lock(&sbi->domain_lock);
 
@@ -816,8 +810,6 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	}
 
 	/* 2. Set DRAINING. sbm_lock: see advfs_extent_take() */
-	if (vol->state == ADVFS_VDS_ACTIVE)
-		WRITE_ONCE(sbi->vols_leaving, sbi->vols_leaving + 1);
 	mutex_lock(&vol->sbm_lock);
 	WRITE_ONCE(vol->state, ADVFS_VDS_DRAINING);
 	mutex_unlock(&vol->sbm_lock);
@@ -831,7 +823,6 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	if (err) {
 		mutex_lock(&sbi->domain_lock);
 		WRITE_ONCE(vol->state, ADVFS_VDS_ACTIVE);
-		WRITE_ONCE(sbi->vols_leaving, sbi->vols_leaving - 1);
 		mutex_unlock(&sbi->domain_lock);
 		printk(KERN_WARNING
 		    "advfs: volume %u migration failed (%d), re-activated\n",
@@ -887,7 +878,6 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 
 	mutex_lock(&sbi->domain_lock);
 	sbi->vd_count--;
-	WRITE_ONCE(sbi->vols_leaving, sbi->vols_leaving - 1);
 	mutex_unlock(&sbi->domain_lock);
 	mutex_unlock(&sbi->journal.log_lock);
 	up_write(&sbi->bdev_sem);

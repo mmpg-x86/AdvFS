@@ -437,9 +437,11 @@ int advfs_sbm_init(struct advfs_volume *vol)
 	atomic64_set(&vol->free_clusters, 0);
 
 	/* The bitmap has bits for more blocks than there are. A volume can
-	 * also be formatted smaller than its device. */
-	total = min_t(uint64_t, bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ,
-	    (uint64_t)vol->sbm_pg_count * SBM_BITS_PG);
+	 * also be formatted smaller than its device. The last two numbers are
+	 * holes in an extent map. */
+	total = min3((uint64_t)bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ,
+	    (uint64_t)vol->sbm_pg_count * SBM_BITS_PG,
+	    (uint64_t)ADVFS_PERM_HOLE_START);
 	if (vol->vd_blk_cnt)
 		total = min(total, vol->vd_blk_cnt);
 

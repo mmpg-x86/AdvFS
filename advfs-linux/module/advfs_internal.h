@@ -358,9 +358,6 @@ struct advfs_sb_info {
 	uint32_t		vd_count;	/* expected MOUNTED volumes (from disk) */
 	uint32_t		max_vd_index;	/* highest valid vdIndex (loop bound) */
 	uint32_t		vols_alloc;	/* allocated slots in vols[] */
-	uint32_t		vols_leaving;	/* that are being removed: neither
-						 * ACTIVE nor UNUSED. Changed
-						 * under domain_lock. */
 	struct advfs_volume    *vols;
 
 	/* Designated volumes */

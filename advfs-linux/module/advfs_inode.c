@@ -603,10 +603,7 @@ static uint32_t advfs_map_keeps(const struct advfs_inode_info *ii,
 {
 	uint32_t i;
 
-	/* No mcell stays on a volume that is being removed, see
-	 * advfs_xtra_plan() */
-	if (!map || ii->map_odd ||
-	    READ_ONCE(ADVFS_SB(ii->vfs_inode.i_sb)->vols_leaving))
+	if (!map || ii->map_odd)
 		return 0;
 	i = advfs_xt_behind(map, fob);
 	return min(ii->map_same, i ? i - 1 : 0);
@@ -979,8 +976,7 @@ static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
 	}
 
 	rcu_assign_pointer(ii->xt, map);
-	/* All of it: no mcell of the chain stays on a volume that is being
-	 * emptied */
+	/* All of it: the moves go through the map from the start */
 	advfs_map_changed(ii, 0);
 	ii->map_odd = false;
 	smp_store_release(&ii->xt_gen, ii->xt_gen + 1);
@@ -1861,6 +1857,17 @@ static uint32_t advfs_xt_fit(const advfs_kern_extent_t *xt, uint32_t count,
 	return n;
 }
 
+/* Is any of the entries more than a hole? */
+static bool advfs_xt_mapped(const advfs_kern_extent_t *xt, uint32_t count)
+{
+	uint32_t i;
+
+	for (i = 0; i < count; i++)
+		if (advfs_vdblk_mapped(xt[i].vdBlk))
+			return true;
+	return false;
+}
+
 /* The volume for a mcell that starts with these entries */
 static uint32_t advfs_xt_vd(const advfs_kern_extent_t *xt, uint32_t count)
 {
@@ -1990,10 +1997,15 @@ static int advfs_xtra_plan(struct inode *inode, const advfs_kern_extent_t *xt,
 		}
 		next = advfs_xtra_next(mc, &cur);
 
-		/* Nothing stays on a volume that is being emptied */
-		fit = READ_ONCE(advfs_extent_volume(sbi, cur.vd)->state) ==
-		    ADVFS_VDS_ACTIVE ? advfs_xt_fit(xt + plan->pos,
-		    count - plan->pos, ADVFS_BMT_XTRA_XTNTS, cur.vd) : 0;
+		/* On a volume that is being emptied a mcell stays until its
+		 * extents have moved. Going earlier would take other mcells
+		 * for a file that only has new times, say, and there may be
+		 * none. */
+		fit = advfs_xt_fit(xt + plan->pos, count - plan->pos,
+		    ADVFS_BMT_XTRA_XTNTS, cur.vd);
+		if (READ_ONCE(advfs_extent_volume(sbi, cur.vd)->state) !=
+		    ADVFS_VDS_ACTIVE && !advfs_xt_mapped(xt + plan->pos, fit))
+			fit = 0;
 		for (i = 0; i < min(n, fit); i++) {
 			if (ADVFS_R32(xtra->bsXA[i].bfPage) !=
 			    xt[plan->pos + i].bfPage ||
