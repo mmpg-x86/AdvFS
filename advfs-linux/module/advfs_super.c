@@ -28,12 +28,19 @@ enum {
 	Opt_volumes,
 	Opt_norecovery,
 	Opt_discard,
+	Opt_usrquota,
+	Opt_grpquota,
+	Opt_noquota,
 };
 
 static const struct fs_parameter_spec advfs_fs_parameters[] = {
 	fsparam_string("volumes", Opt_volumes),
 	fsparam_flag("norecovery", Opt_norecovery),
 	fsparam_flag_no("discard", Opt_discard),
+	fsparam_flag("quota", Opt_usrquota),
+	fsparam_flag("usrquota", Opt_usrquota),
+	fsparam_flag("grpquota", Opt_grpquota),
+	fsparam_flag("noquota", Opt_noquota),
 	{}
 };
 
@@ -127,6 +134,10 @@ static int advfs_show_options(struct seq_file *m, struct dentry *root)
 		seq_puts(m, ",norecovery");
 	if (sbi->discard)
 		seq_puts(m, ",discard");
+	if (sbi->quota & QTYPE_MASK_USR)
+		seq_puts(m, ",usrquota");
+	if (sbi->quota & QTYPE_MASK_GRP)
+		seq_puts(m, ",grpquota");
 
 	/* Show volumes= mount option if additional volumes are mounted */
 	down_read(&sbi->bdev_sem);
@@ -151,6 +162,7 @@ static int advfs_show_options(struct seq_file *m, struct dentry *root)
 static int advfs_sync_fs(struct super_block *sb, int wait)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	int err, ret;
 
 	if (advfs_is_shutdown(sb))
 		return -EIO;
@@ -158,9 +170,12 @@ static int advfs_sync_fs(struct super_block *sb, int wait)
 	if (!wait)
 		return 0;
 
+	/* Quota files are written like others, so this comes first */
+	err = dquot_writeback_dquots(sb, -1);
 	/* This also flushes the device caches */
 	sync_inodes_sb(sb);
-	return advfs_log_sync(sbi);
+	ret = advfs_log_sync(sbi);
+	return ret ? ret : err;
 }
 
 /*
@@ -206,6 +221,11 @@ static const struct super_operations advfs_sops = {
 	.freeze_fs    = advfs_freeze_fs,
 	.unfreeze_fs  = advfs_unfreeze_fs,
 	.shutdown     = advfs_shutdown,
+#ifdef CONFIG_QUOTA
+	.quota_read   = advfs_quota_read,
+	.quota_write  = advfs_quota_write,
+	.get_dquots   = advfs_get_dquots,
+#endif
 };
 
 /*
@@ -646,6 +666,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_magic = MSFS_MAGIC;
 	sb->s_export_op = &advfs_export_ops;
 	sb->s_xattr = advfs_xattr_handlers;
+	advfs_quota_init(sb);
 	/* A file without security attributes keeps S_NOSEC until it gets one */
 	sb->s_flags |= SB_POSIXACL | SB_NOSEC;
 	sb->s_time_gran = 1000;	/* microseconds (Tru64 struct timeval) */
@@ -956,6 +977,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	sbi->norecovery = ((struct advfs_mount_opts *)fc->fs_private)->norecovery;
 	sbi->discard = ((struct advfs_mount_opts *)fc->fs_private)->discard > 0;
+	sbi->quota = ((struct advfs_mount_opts *)fc->fs_private)->quota;
 	if (sbi->norecovery && !sb_rdonly(sb)) {
 		advfs_err(sb, "norecovery needs a read-only mount\n");
 		err = -EINVAL;
@@ -1135,6 +1157,19 @@ static int advfs_parse_param(struct fs_context *fc,
 	case Opt_discard:
 		opts->discard = !result.negated;
 		break;
+	/* These are only for quotacheck and quotaon, which look for them */
+	case Opt_usrquota:
+	case Opt_grpquota:
+	case Opt_noquota:
+		if (!IS_ENABLED(CONFIG_QUOTA) && opt != Opt_noquota)
+			return invalf(fc, "the kernel has no quota support");
+		opts->quota_set = true;
+		if (opt == Opt_noquota)
+			opts->quota = 0;
+		else
+			opts->quota |= opt == Opt_usrquota ? QTYPE_MASK_USR :
+			    QTYPE_MASK_GRP;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1149,6 +1184,12 @@ static int advfs_reconfigure(struct fs_context *fc)
 	uint32_t i;
 
 	if (!sb_rdonly(sb) || (fc->sb_flags & SB_RDONLY)) {
+		if (!sb_rdonly(sb) && (fc->sb_flags & SB_RDONLY)) {
+			int err = dquot_suspend(sb, -1);
+
+			if (err < 0)
+				return err;
+		}
 		sync_filesystem(sb);
 		goto done;
 	}
@@ -1163,7 +1204,12 @@ static int advfs_reconfigure(struct fs_context *fc)
 		    bdev_read_only(sbi->vols[i].bdev))
 			return -EROFS;
 	}
+	/* This writes to the quota files */
+	sb->s_flags &= ~SB_RDONLY;
+	dquot_resume(sb, -1);
 done:
+	if (opts->quota_set)
+		WRITE_ONCE(sbi->quota, opts->quota);
 	if (opts->discard >= 0)
 		WRITE_ONCE(sbi->discard, opts->discard);
 	return 0;
@@ -1219,8 +1265,10 @@ static void advfs_kill_sb(struct super_block *sb)
 	if (sbi) {
 		/* The clean marker has to be the last thing in the log:
 		 * write the dirty inodes first, and log nothing after it. */
-		if (sb->s_root)
+		if (sb->s_root) {
+			advfs_quota_end(sb);
 			sync_filesystem(sb);
+		}
 		advfs_ftx_destroy(sbi);
 		advfs_log_shutdown(sbi);
 		advfs_log_destroy(sbi);

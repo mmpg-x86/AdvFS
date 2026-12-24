@@ -329,7 +329,7 @@ static int advfs_file_open(struct inode *inode, struct file *file)
 	if (advfs_is_shutdown(inode->i_sb))
 		return -EIO;
 	file->f_mode |= FMODE_CAN_ODIRECT;
-	return generic_file_open(inode, file);
+	return dquot_file_open(inode, file);
 }
 
 static int advfs_file_mmap(struct file *file, struct vm_area_struct *vma)
@@ -384,6 +384,18 @@ int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	err = setattr_prepare(idmap, dentry, iattr);
 	if (err)
 		return err;
+
+	if (is_quota_modification(idmap, inode, iattr)) {
+		err = dquot_initialize(inode);
+		if (err)
+			return err;
+	}
+	if (i_uid_needs_update(idmap, iattr, inode) ||
+	    i_gid_needs_update(idmap, iattr, inode)) {
+		err = dquot_transfer(idmap, inode, iattr);
+		if (err)
+			return err;
+	}
 
 	if (iattr->ia_valid & ATTR_SIZE) {
 		inode_dio_wait(inode);
@@ -715,6 +727,9 @@ int advfs_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
 		return -EIO;
 	if (fileattr_has_fsx(fa) || fa->flags & ~ADVFS_FL_SUPPORTED)
 		return -EOPNOTSUPP;
+	/* A quota file that is in use stays immutable */
+	if (IS_NOQUOTA(inode))
+		return -EPERM;
 
 	bsd &= ~(ADVFS_UF_NODUMP | ADVFS_UF_IMMUTABLE | ADVFS_SF_IMMUTABLE |
 	    ADVFS_UF_APPEND | ADVFS_SF_APPEND);

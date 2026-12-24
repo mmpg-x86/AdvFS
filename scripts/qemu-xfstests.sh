@@ -139,11 +139,11 @@ FSCK
 # What xfstests has to know about AdvFS. The patched files are mounted over
 # the originals in the guest.
 mkdir -p "$WORK/xfstests/common"
-cp "$XFSTESTS_DIR"/common/{log,rc} "$WORK/xfstests/common/"
+cp "$XFSTESTS_DIR"/common/{log,quota,rc} "$WORK/xfstests/common/"
 patch -s -d "$WORK/xfstests" -p1 < "$ROOT/tests/xfstests-advfs.patch" ||
 	die "tests/xfstests-advfs.patch does not apply to $XFSTESTS_DIR"
 mkdir -p "$I/opt/xfstests"
-cp "$WORK/xfstests/common"/{log,rc} "$I/opt/xfstests/"
+cp "$WORK/xfstests/common"/{log,quota,rc} "$I/opt/xfstests/"
 # There is no udevd in the guest. dmsetup makes the device nodes itself, but
 # xfstests would wait for udevd to report them and then fail the test.
 printf '#!/bin/sh\nexit 0\n' > "$I/opt/advfs/udevadm"
@@ -151,6 +151,10 @@ chmod +x "$I/opt/advfs"/{fsck.advfs,mkfs.advfs,udevadm}
 for m in dm-bufio dm-flakey dm-snapshot dm-persistent-data dm-bio-prison \
     dm-thin-pool; do
 	f=$(find "$BUILD/drivers/md" -name "$m.ko" -print -quit 2>/dev/null)
+	[ -z "$f" ] || cp "$f" "$I/opt/"
+done
+for m in quota_tree quota_v2; do
+	f=$(find "$BUILD/fs/quota" -name "$m.ko" -print -quit 2>/dev/null)
 	[ -z "$f" ] || cp "$f" "$I/opt/"
 done
 # Some tests write to their working directory, which is mounted read-only
@@ -207,7 +211,7 @@ $B insmod /opt/overlay.ko
 $B mkdir -p /tmp/ovl/upper /tmp/ovl/work
 $B mount -t overlay -o lowerdir=/xfstests,upperdir=/tmp/ovl/upper,workdir=/tmp/ovl/work \
     overlay /xfstests || $B poweroff -f
-for f in log rc; do
+for f in log quota rc; do
 	$B mount --bind /opt/xfstests/$f /xfstests/common/$f || $B poweroff -f
 done
 $B mount -t 9p -o $P out /out || $B poweroff -f
@@ -220,7 +224,7 @@ ip link set lo up
 echo 1 > /proc/sys/kernel/panic_on_oops
 echo 60 > /proc/sys/kernel/hung_task_timeout_secs
 for m in dm-bufio dm-flakey dm-snapshot dm-persistent-data dm-bio-prison \
-    dm-thin-pool; do
+    dm-thin-pool quota_tree quota_v2; do
 	[ ! -f /opt/$m.ko ] || insmod /opt/$m.ko 2>/dev/null
 done
 chown -R 2000:2000 /home/fsgqa

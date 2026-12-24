@@ -23,6 +23,7 @@
 #include <linux/mutex.h>
 #include <linux/atomic.h>
 #include <linux/rbtree.h>
+#include <linux/quotaops.h>
 
 /* ADVFS_KERNEL is set via Kbuild ccflags-y */
 #include "advfs/advfs_compat.h"
@@ -328,6 +329,8 @@ struct advfs_mount_opts {
 	char *volume_paths;		/* colon-separated: "/dev/sdb1:/dev/sdc1" */
 	bool norecovery;		/* leave the log alone */
 	int  discard;			/* -1: not given */
+	unsigned int quota;		/* QTYPE_MASK_USR, _GRP */
+	bool quota_set;
 };
 
 struct advfs_sb_info {
@@ -404,6 +407,8 @@ struct advfs_sb_info {
 	}			journal;
 	bool			norecovery;	/* mount option */
 	bool			discard;	/* mount option */
+	unsigned int		quota;		/* mount options, as
+						 * QTYPE_MASK_* */
 	bool			orphans;	/* files without links can be
 						 * left: the next mount has to
 						 * look for them */
@@ -623,6 +628,10 @@ struct advfs_inode_info {
 	unsigned long        dindex_retry;	/* it could not be made: jiffies when
 						 * to try again, or 0 */
 
+#ifdef CONFIG_QUOTA
+	struct dquot __rcu  *i_dquot[MAXQUOTAS];
+#endif
+
 	/* The mcells with the extended attributes. Taken before the
 	 * transaction, and never together with xt_lock. */
 	struct rw_semaphore  xattr_sem;
@@ -672,6 +681,20 @@ int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
 #define BH_advfs_held		BH_PrivateStart
 BUFFER_FNS(advfs_held, advfs_held)
 TAS_BUFFER_FNS(advfs_held, advfs_held)
+
+/* advfs_quota.c */
+#ifdef CONFIG_QUOTA
+struct dquot __rcu **advfs_get_dquots(struct inode *inode);
+ssize_t advfs_quota_read(struct super_block *sb, int type, char *data,
+    size_t len, loff_t off);
+ssize_t advfs_quota_write(struct super_block *sb, int type, const char *data,
+    size_t len, loff_t off);
+void advfs_quota_init(struct super_block *sb);
+void advfs_quota_end(struct super_block *sb);
+#else
+static inline void advfs_quota_init(struct super_block *sb) { }
+static inline void advfs_quota_end(struct super_block *sb) { }
+#endif
 
 void advfs_log_setup(struct advfs_sb_info *sbi);
 void advfs_log_destroy(struct advfs_sb_info *sbi);

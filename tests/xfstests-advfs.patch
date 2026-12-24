@@ -51,3 +51,40 @@
  		# do nothing
  	        ;;
  	*)
+--- a/common/quota
++++ b/common/quota
+@@ -12,7 +12,7 @@
+     [ -n "$QUOTA_PROG" ] || _notrun "Quota user tools not installed"
+ 
+     case $FSTYP in
+-    ext2|ext3|ext4|f2fs)
++    ext2|ext3|ext4|f2fs|advfs)
+ 	if [ ! -d /proc/sys/fs/quota ]; then
+ 	    _notrun "Installed kernel does not support quotas"
+ 	fi
+@@ -129,6 +129,7 @@
+ _require_prjquota()
+ {
+     [ -n "$1" ] && _dev="$1" || _dev="$TEST_DEV"
++    [ "$FSTYP" != advfs ] || _notrun "$FSTYP has no project ids"
+     if [[ "$FSTYP" == ext[234] ]]; then
+ 	dumpe2fs -h $_dev 2>&1 | grep -qw project || \
+ 		_notrun "Project quota not available on this $FSTYP"
+@@ -314,7 +315,7 @@
+ 		| sed	-e 's/\bpquota/quota/g'	\
+ 			-e 's/prjquota/quota/g'`
+ 	# ocfs2 doesn't support "-o projquota"
+-	elif [[ "$FSTYP" == ocfs2 ]]; then
++	elif [[ "$FSTYP" == ocfs2 || "$FSTYP" == advfs ]]; then
+ 		OPTS=`echo $OPTS | sed -e 's/prjquota//g'`
+ 	fi
+ 	# Ensure we have the given quota option - duplicates are fine
+@@ -335,7 +336,7 @@
+ 
+ 	VFS_QUOTA=0
+ 	case $FSTYP in
+-	ext2|ext3|ext4|gfs2|bcachefs)
++	ext2|ext3|ext4|gfs2|bcachefs|advfs)
+ 		VFS_QUOTA=1
+ 		quotaon -f -u -g $SCRATCH_MNT 2>/dev/null
+ 		;;

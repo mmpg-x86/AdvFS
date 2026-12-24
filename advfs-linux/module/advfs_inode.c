@@ -45,6 +45,9 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->dir_tag = (advfs_tag_t){ };
 	ii->dindex = NULL;
 	ii->dindex_retry = 0;
+#ifdef CONFIG_QUOTA
+	memset(&ii->i_dquot, 0, sizeof(ii->i_dquot));
+#endif
 	return &ii->vfs_inode;
 }
 
@@ -512,6 +515,7 @@ void advfs_evict_inode(struct inode *inode)
 	    !advfs_is_shutdown(sb)) {
 		int err = -EROFS;
 
+		dquot_initialize(inode);
 		/* The last user of a deleted file can go away at any time,
 		 * also while the filesystem is frozen */
 		sb_start_intwrite(sb);
@@ -519,13 +523,18 @@ void advfs_evict_inode(struct inode *inode)
 		if (!sb_rdonly(sb))
 			err = advfs_delete_inode(inode);
 		sb_end_intwrite(sb);
-		if (err) {
+		if (!err) {
+			dquot_free_space_nodirty(inode,
+			    inode_get_bytes(inode));
+			dquot_free_inode(inode);
+		} else {
 			WRITE_ONCE(sbi->orphans, true);
 			pr_warn_ratelimited("tag %u: not deleted (%d), the next mount tries again\n",
 			    sb->s_id, ii->tag.num, err);
 		}
 	}
 
+	dquot_drop(inode);
 	advfs_dindex_drop(inode);
 
 	/* Left over if the inode could not be written: not on disk either */
@@ -786,7 +795,7 @@ int advfs_replace_pages(struct inode *inode, uint32_t first, uint32_t end,
 		if (err)
 			return err;
 
-		inode_sub_bytes(inode, (loff_t)pages * ADVFS_PGSZ);
+		dquot_free_space_nodirty(inode, (loff_t)pages * ADVFS_PGSZ);
 		mark_inode_dirty(inode);
 
 		/* Pages that have moved must not be written to in their new
@@ -1154,6 +1163,20 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 	if (err)
 		goto out;
 
+	/* As much as the owner may have, but the blocks are in one piece */
+	for (n = count; ; count /= 2) {
+		err = dquot_alloc_space_nodirty(inode,
+		    (qsize_t)count * ADVFS_PGSZ);
+		if (err != -EDQUOT || count == 1)
+			break;
+	}
+	if (err) {
+		advfs_extent_give(vol, vdblk, n);
+		goto out;
+	}
+	if (count < n)
+		advfs_extent_give(vol, vdblk + count, n - count);
+
 	/* If the block held metadata before, buffers for it can still be
 	 * dirty and would be written over the file's data later. */
 	clean_bdev_aliases(vol->bdev, advfs_blk_to_lin(vdblk, sb),
@@ -1169,9 +1192,9 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 		    vol->vd_index);
 	if (err) {
 		advfs_extent_give(vol, vdblk, count);
+		dquot_free_space_nodirty(inode, (qsize_t)count * ADVFS_PGSZ);
 	} else {
 		advfs_pending_add(ii, vol->vd_index, vdblk, count);
-		inode_add_bytes(inode, (loff_t)count * ADVFS_PGSZ);
 	}
 out:
 	mutex_unlock(&ii->xt_lock);

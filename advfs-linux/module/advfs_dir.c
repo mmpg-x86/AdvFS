@@ -1607,6 +1607,11 @@ static int advfs_dir_make_room(struct inode *dir, uint32_t namelen,
 	if (namelen > ADVFS_DIR_MAX_NAME)
 		return -ENAMETOOLONG;
 
+	/* It can get another block */
+	err = dquot_initialize(dir);
+	if (err)
+		return err;
+
 	err = advfs_dir_find_slot(dir, ADVFS_DIR_ENTRY_TAG_OFF(namelen) +
 	    sizeof(advfs_tag_t), slot);
 	if (err == -ENOSPC)
@@ -1969,7 +1974,16 @@ static struct inode *advfs_new_acl_inode(advfs_idmap_t *idmap,
 		return ERR_PTR(err);
 	inode = advfs_new_inode(idmap, dir, mode, rdev);
 	if (!IS_ERR(inode)) {
-		err = advfs_init_acl(inode, &acl);
+		err = dquot_initialize(inode);
+		if (!err)
+			err = dquot_alloc_inode(inode);
+		if (err) {
+			/* It was not counted, so do not take it away again */
+			dquot_drop(inode);
+			inode->i_flags |= S_NOQUOTA;
+		}
+		if (!err)
+			err = advfs_init_acl(inode, &acl);
 		if (!err)
 			err = advfs_init_security(inode, dir, name);
 		if (err) {
@@ -2002,12 +2016,13 @@ static int advfs_mknod(advfs_idmap_t *idmap, struct inode *dir,
 	if (err)
 		return err;
 
-	/* With ACLs or security labels it takes more than one transaction */
+	/* With ACLs, security labels or quota it takes more than one
+	 * transaction */
 	err = posix_acl_create(dir, &acl_mode, &acl.dfl, &acl.access);
 	if (err)
 		return err;
-	if (acl.dfl || acl.access ||
-	    advfs_has_labels(dir)) {
+	if (acl.dfl || acl.access || advfs_has_labels(dir) ||
+	    sb_any_quota_loaded(sb)) {
 		posix_acl_release(acl.dfl);
 		posix_acl_release(acl.access);
 		inode = advfs_new_acl_inode(idmap, dir, mode, rdev,
