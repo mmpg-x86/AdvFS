@@ -24,8 +24,9 @@
 #      prints whose it is. A blocking finding blocks, whoever has it.
 #   5. SASHIKO_MODELS=codex,fable,opus,agy asks for certain reviewers instead,
 #      for code that Codex or Gemini wrote with SASHIKO_DEV_MODEL=codex|gemini.
-#      agy skips changes of more than SASHIKO_AGY_MAX lines (default 150), and
-#      is left alone for five hours after it failed.
+#      agy skips changes of more than SASHIKO_AGY_MAX lines (default 150), is
+#      stopped as soon as its quota is used up, and is left alone for five
+#      hours after it failed.
 #   6. Compact single-stage mode (--cheap) is enabled by default
 #      (set SASHIKO_CHEAP=0 for full multi-stage audit).
 #   7. Codex reviews at effort high, risky changes at xhigh (SASHIKO_EFFORT
@@ -223,7 +224,18 @@ run_profile() {
 	tmp=$(mktemp "$OUT/.tmp.XXXXXX")
 	echo "  $prof [$mkey]: running sashiko (${effort:+effort=$effort, }cheap=$CHEAP, timeout=${limit}s, log: $log)"
 	rc=0
-	timeout --kill-after=15 "$limit" "$SASHIKO" "${args[@]}" "$c" </dev/null >"$tmp" 2>"$log" || rc=$?
+	timeout --kill-after=15 "$limit" "$SASHIKO" "${args[@]}" "$c" </dev/null >"$tmp" 2>"$log" &
+	local pid=$!
+	# sashiko waits for a new quota, which takes hours for agy
+	while [ "$mkey" = agy ] && kill -0 "$pid" 2>/dev/null; do
+		if grep -q "quota reached" "$log"; then
+			echo "  $prof [agy]: out of quota"
+			kill "$pid" 2>/dev/null || true
+			break
+		fi
+		sleep 2
+	done
+	wait "$pid" || rc=$?
 	if [ "${SASHIKO_NO_AI:-0}" = 1 ] && [ "$rc" -eq 0 ]; then
 		mv "$tmp" "$OUT/$id.$prof.$mkey.noai.json"
 		echo "  $prof [$mkey]: dry run OK (no AI; does not count as a review)"
