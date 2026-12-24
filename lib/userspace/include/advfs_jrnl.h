@@ -61,6 +61,9 @@ typedef struct advfs_replay {
 	uint32_t	nrec;		/* records applied */
 	uint32_t	nundo;		/* records undone */
 	uint32_t	nfail;		/* records that could not be applied */
+	bool		rest;		/* with ADVFS_E_CORRUPT: all that can
+					 * be replayed is, enough to read
+					 * files, but not to write */
 	int		err;		/* ADVFS_E_IO or _NOMEM if the last of
 					 * them failed for that, or 0 */
 } advfs_replay_t;
@@ -93,7 +96,8 @@ void advfs_jrnl_free(advfs_jrnl_t *j);
  * to_lsn if that is not 0; the journal is then left as it is.  Records that
  * cannot be applied are counted and reported to log, if there is one; the
  * caller decides whether to write what the others changed.
- * ADVFS_E_CORRUPT: a transaction that is needed is incomplete.
+ * ADVFS_E_CORRUPT: a transaction that is needed is incomplete, a volume is
+ * missing, or the maps of the metadata are damaged.
  * ADVFS_E_IO, ADVFS_E_NOMEM: it stopped there, the journal can be right.
  */
 int  advfs_jrnl_replay(advfs_dom_t *dom, const advfs_jrnl_t *j,

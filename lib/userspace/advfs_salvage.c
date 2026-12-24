@@ -1068,7 +1068,7 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	rc = advfs_jrnl_load(dom, &j, false);
 	if (rc == ADVFS_E_OK && !j.clean) {
 		rc = advfs_jrnl_replay(dom, &j, 0, &rr, log);
-		if (rc != ADVFS_E_OK) {
+		if (rc != ADVFS_E_OK && !rr.rest) {
 			advfs_dom_discard(dom);
 			advfs_dom_load(dom);
 		}
@@ -1076,7 +1076,8 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	if (rc != ADVFS_E_OK || rr.nfail > 0) {
 		sv.nbad++;
 		fprintf(log, "The journal cannot be used%s: the last changes "
-		    "can be missing.\n", rc == ADVFS_E_OK ? " completely" : "");
+		    "can be missing.\n", rc == ADVFS_E_OK || rr.rest ?
+		    " completely" : "");
 	}
 	if (rc == ADVFS_E_OK && j.empty && j.ntorn > 0) {
 		sv.nbad++;

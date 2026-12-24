@@ -1476,6 +1476,9 @@ check_reserved(struct ck *ck)
 			(void)prob(ck, NOFIX, "the tag directory cannot be "
 			    "read");
 			ok = false;
+		} else if (v->vd == 1 && ck->dom->td_err == ADVFS_E_IO) {
+			io_error(ck, 1, "tag directory behind page",
+			    ck->dom->td_pages - 1U);
 		}
 		if (!ok)
 			continue;

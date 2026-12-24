@@ -970,7 +970,9 @@ advfs_dom_load(advfs_dom_t *dom)
 {
 	uint8_t buf[ADVFS_PGSZ];
 	const advfs_tdir_pg_t *td = (const void *)buf;
+	const advfs_map_t *map;
 	uint32_t i, f, npages, uninit;
+	int rc;
 
 	for (i = 0; i < dom->nvol; i++) {
 		advfs_volume_t *v = &dom->vol[i];
@@ -991,16 +993,29 @@ advfs_dom_load(advfs_dom_t *dom)
 
 	/* Pages from unInitPg on were never written */
 	dom->td_pages = 0;
-	if (advfs_dom_vol(dom, 1) == NULL ||
-	    advfs_rsv_read(dom, 1, ADVFS_RSV_TAGDIR, 0, buf) != ADVFS_E_OK)
+	dom->td_err = ADVFS_E_CORRUPT;
+	if (advfs_dom_vol(dom, 1) == NULL)
 		return;
-	npages = advfs_dom_vol(dom, 1)->rsv[ADVFS_RSV_TAGDIR].npages;
+	map = &advfs_dom_vol(dom, 1)->rsv[ADVFS_RSV_TAGDIR];
+	if (map->err == ADVFS_MAP_IO)
+		dom->td_err = ADVFS_E_IO;
+	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_TAGDIR, 0, buf);
+	if (rc != ADVFS_E_OK) {
+		if (rc == ADVFS_E_IO)
+			dom->td_err = rc;
+		return;
+	}
+	if (map->err == ADVFS_MAP_OK)
+		dom->td_err = ADVFS_E_OK;
+	npages = map->npages;
 	uninit = ADVFS_R32(td->tMapA[0].u.anchor.unInitPg);
 	dom->td_pages = uninit > 0 && uninit < npages ? uninit : npages;
 	/* The kernel uses all pages: a wrong number must not hide files */
 	for (i = dom->td_pages; i < npages; i++) {
-		if (advfs_rsv_read(dom, 1, ADVFS_RSV_TAGDIR, i, buf) ==
-		    ADVFS_E_OK && ADVFS_R32(td->tpPgHdr.currPage) == i &&
+		rc = advfs_rsv_read(dom, 1, ADVFS_RSV_TAGDIR, i, buf);
+		if (rc == ADVFS_E_IO)
+			dom->td_err = rc;
+		if (rc == ADVFS_E_OK && ADVFS_R32(td->tpPgHdr.currPage) == i &&
 		    advfs_tdir_pg_hdr_validate(&td->tpPgHdr) == ADVFS_E_OK)
 			dom->td_pages = i + 1U;
 	}
@@ -1081,8 +1096,10 @@ advfs_tag_read(advfs_dom_t *dom, uint32_t num, advfs_tag_record_t *rec)
 	uint32_t page = num / ADVFS_TD_TAGS_PG;
 	int rc;
 
-	if (num % ADVFS_TD_TAGS_PG == 0 || page >= dom->td_pages)
+	if (num % ADVFS_TD_TAGS_PG == 0)
 		return ADVFS_E_NOENT;
+	if (page >= dom->td_pages)
+		return dom->td_err != ADVFS_E_OK ? dom->td_err : ADVFS_E_NOENT;
 	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_TAGDIR, page, buf);
 	if (rc == ADVFS_E_OK)
 		*rec = td->tMapA[num % ADVFS_TD_TAGS_PG];
@@ -1097,8 +1114,10 @@ advfs_tag_write(advfs_dom_t *dom, uint32_t num, const advfs_tag_record_t *rec)
 	uint32_t page = num / ADVFS_TD_TAGS_PG;
 	int rc;
 
-	if (num % ADVFS_TD_TAGS_PG == 0 || page >= dom->td_pages)
+	if (num % ADVFS_TD_TAGS_PG == 0)
 		return ADVFS_E_NOENT;
+	if (page >= dom->td_pages)
+		return dom->td_err != ADVFS_E_OK ? dom->td_err : ADVFS_E_NOENT;
 	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_TAGDIR, page, buf);
 	if (rc != ADVFS_E_OK)
 		return rc;
@@ -1331,7 +1350,7 @@ advfs_path_lookup(advfs_dom_t *dom, const char *path, uint32_t *tag)
 {
 	struct lookup l;
 	advfs_file_t f;
-	uint32_t cur = ADVFS_TAG_ROOT;
+	uint32_t cur = ADVFS_TAG_ROOT, bad;
 	int rc;
 
 	if (path[0] == '#') {
@@ -1355,10 +1374,12 @@ advfs_path_lookup(advfs_dom_t *dom, const char *path, uint32_t *tag)
 			advfs_file_close(&f);
 			return ADVFS_E_NOENT;
 		}
-		rc = advfs_dir_walk(dom, &f, lookup_fn, &l, NULL);
+		rc = advfs_dir_walk(dom, &f, lookup_fn, &l, &bad);
+		if (f.map.err != ADVFS_MAP_OK)
+			bad++;
 		advfs_file_close(&f);
 		if (rc == 0)
-			return ADVFS_E_NOENT;
+			return bad > 0 ? ADVFS_E_CORRUPT : ADVFS_E_NOENT;
 		cur = l.tag;
 	}
 	*tag = cur;

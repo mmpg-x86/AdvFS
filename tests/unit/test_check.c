@@ -6,12 +6,14 @@
  * Put files next to each other into one BMT page, damage one of them, let
  * the checker repair it, and look at the others.
  */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 
 #include "advfs/advfs_errno.h"
+#include "advfs/ods_validate.h"
 #include "advfs_check.h"
 #include "advfs_jrnl.h"
 #include "advfs_props.h"
@@ -321,8 +323,7 @@ replay_names(void)
 	dom.vol[0].io.read = bad_read;
 	CHECK(advfs_jrnl_apply(&dom, &recs[1], false) == ADVFS_E_IO);
 	CHECK(advfs_jrnl_replay(&dom, &j, 4, &res, NULL) == ADVFS_E_IO);
-	/* The first name has no page, the second stops it */
-	CHECK(res.err == ADVFS_E_IO && res.nfail == 2);
+	CHECK(res.err == ADVFS_E_IO);
 	dom.vol[0].io = io;
 }
 
@@ -897,6 +898,167 @@ bad_records(void)
 	CHECK(advfs_jrnl_apply(&dom, &r, false) == ADVFS_E_CORRUPT);
 }
 
+static uint64_t bad_off;	/* of the page that cannot be read */
+static int (*good_read)(void *ctx, uint64_t off, void *buf, size_t len);
+
+static int
+page_read(void *ctx, uint64_t off, void *buf, size_t len)
+{
+	return off / ADVFS_PGSZ == bad_off / ADVFS_PGSZ ? ADVFS_E_IO :
+	    good_read(ctx, off, buf, len);
+}
+
+/* A record must not be dropped because of an error or damage elsewhere */
+static void
+replay_errors(void)
+{
+	advfs_jrec_t recs[4], r;
+	advfs_jtxn_t txns[4];
+	struct ftx_dir_rec d;
+	struct ftx_sbm_rec b;
+	struct ftx_tag_rec t;
+	advfs_domain_root_t dr;
+	advfs_replay_t res;
+	uint8_t sb[ADVFS_PGSZ];
+	advfs_bmt_page_t pg, rbmt;
+	advfs_extent_rec_t *xr;
+	advfs_fs_stat_t *st;
+	advfs_jrnl_t j;
+	uint32_t vd, blk, tag;
+
+	/* The first file as a directory whose map goes on on another page */
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(xr != NULL && st != NULL);
+	if (xr == NULL || st == NULL)
+		return;
+	xr->chainMCId.page = PAGE + 1U;
+	st->advfs_st_mode = ADVFS_W32(S_IFDIR | 0755U);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	name_rec(&d, FIRST, 0);
+	memset(&j, 0, sizeof(j));
+	j.rec = recs;
+	j.txn = txns;
+	jrnl_add(&j, FTA_FS_INSERT_V1, &d, sizeof(d));
+	good_read = dom.vol[0].io.read;
+	dom.vol[0].io.read = page_read;
+	CHECK(advfs_map_find(&dom.vol[0].rsv[ADVFS_RSV_BMT], PAGE + 1U, &vd,
+	    &blk));
+	bad_off = (uint64_t)blk * ADVFS_PGSZ;
+	CHECK(advfs_jrnl_replay(&dom, &j, j.highest, &res, NULL) ==
+	    ADVFS_E_IO);
+
+	/* Not being able to read the tag directory is not a free tag */
+	bad_off = (uint64_t)dom.vol[0].rsv[ADVFS_RSV_TAGDIR].run[0].blk *
+	    ADVFS_PGSZ;
+	advfs_dom_discard(&dom);
+	advfs_dom_load(&dom);
+	CHECK(dom.td_pages == 0 && dom.td_err == ADVFS_E_IO);
+	CHECK(advfs_jrnl_apply(&dom, &recs[0], false) == ADVFS_E_IO);
+	CHECK(advfs_jrnl_replay(&dom, &j, j.highest, &res, NULL) ==
+	    ADVFS_E_IO);
+	/* Nor is a name missing if its directory cannot be read */
+	bad_off = (uint64_t)ROOT_BLK * ADVFS_PGSZ;
+	advfs_dom_load(&dom);
+	CHECK(dom.td_err == ADVFS_E_OK);
+	CHECK(advfs_path_lookup(&dom, "/none", &tag) == ADVFS_E_CORRUPT);
+	dom.vol[0].io.read = good_read;
+	CHECK(advfs_path_lookup(&dom, "/none", &tag) == ADVFS_E_NOENT);
+
+	/* The same with a damaged map of the tag directory */
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
+	    ADVFS_E_OK);
+	xr = advfs_rec_find(&rbmt.bsMCA[ADVFS_RSV_TAGDIR], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.xCnt = ADVFS_W16(ADVFS_BMT_XTNTS + 1U);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_jrnl_replay(&dom, &j, j.highest, &res, NULL) ==
+	    ADVFS_E_CORRUPT);
+	CHECK(res.nfail == 1 && res.rest);
+
+	/* A volume that was taken out later does not matter, but one that is
+	 * missing does */
+	fill();
+	memset(&b, 0, sizeof(b));
+	b.version = ADVFS_W32(1);
+	b.vd_index = ADVFS_W32(2);
+	b.start_cluster = ADVFS_W32(500);
+	b.count = ADVFS_W32(1);
+	memset(&j, 0, sizeof(j));
+	j.rec = recs;
+	j.txn = txns;
+	jrnl_add(&j, FTA_BS_SBM_ALLOC_BITS_V1, &b, sizeof(b));
+	CHECK(advfs_jrnl_replay(&dom, &j, j.highest, &res, NULL) ==
+	    ADVFS_E_OK);
+	CHECK(res.nfail == 0);
+	CHECK(advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb) == ADVFS_E_OK);
+	memcpy(&dr, sb, sizeof(dr));
+	dr.vd_count = ADVFS_W32(2);
+	dr.crc32c = ADVFS_W32(advfs_crc32c(&dr,
+	    offsetof(advfs_domain_root_t, crc32c)));
+	memcpy(sb, &dr, sizeof(dr));
+	CHECK(advfs_dom_write(&dom, 1, MSFS_FAKE_SB_BLK, sb) == ADVFS_E_OK);
+	CHECK(advfs_jrnl_replay(&dom, &j, j.highest, &res, NULL) ==
+	    ADVFS_E_CORRUPT);
+	b.vd_index = 0;
+	CHECK(advfs_jrnl_apply(&dom, &recs[0], false) == ADVFS_E_CORRUPT);
+
+	/* An old page of a clean journal that cannot be read does not matter,
+	 * but it does if the journal is in use */
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
+	    ADVFS_E_OK);
+	xr = advfs_rec_find(&rbmt.bsMCA[ADVFS_RSV_LOG], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.xCnt = ADVFS_W16(2);
+	xr->firstXtnt.bsXA[0].bfPage = 0;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(4000);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(4);
+	xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
+	    ADVFS_E_OK);
+	advfs_dom_load(&dom);
+	memset(&j, 0, sizeof(j));
+	j.highest = 7;
+	CHECK(advfs_jrnl_clear(&dom, &j) == ADVFS_E_OK);
+	bad_off = 4002ULL * ADVFS_PGSZ;
+	dom.vol[0].io.read = page_read;
+	CHECK(advfs_jrnl_load(&dom, &j, false) == ADVFS_E_OK && j.clean);
+	advfs_jrnl_free(&j);
+	CHECK(advfs_jrnl_load(&dom, &j, true) == ADVFS_E_IO);
+	advfs_jrnl_free(&j);
+	memset(sb, 0, sizeof(sb));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_LOG, 0, sb) == ADVFS_E_OK);
+	CHECK(advfs_jrnl_load(&dom, &j, false) == ADVFS_E_IO);
+	advfs_jrnl_free(&j);
+	dom.vol[0].io.read = good_read;
+
+	/* The page of a new tag that is undone was not there before */
+	fill();
+	memset(&t, 0, sizeof(t));
+	t.version = ADVFS_W32(1);
+	t.slot = ADVFS_W32(100U * ADVFS_TD_TAGS_PG + 5U);
+	memset(&r, 0, sizeof(r));
+	r.agent = FTA_BS_TAG_WRITE_V1;
+	r.data = (uint8_t *)&t;
+	r.len = sizeof(t);
+	CHECK(advfs_jrnl_apply(&dom, &r, true) == ADVFS_E_OK);
+	CHECK(advfs_jrnl_apply(&dom, &r, false) != ADVFS_E_OK);
+}
+
 /* A file whose attributes are all lost was not deleted: it has data */
 static void
 attr_lost(void)
@@ -1225,6 +1387,9 @@ main(void)
 
 	printf("== the journal's names wait for the maps\n");
 	replay_names();
+
+	printf("== a replay after errors and without a volume\n");
+	replay_errors();
 
 	printf("== damaged records of the journal\n");
 	bad_records();

@@ -115,6 +115,7 @@ typedef struct advfs_dom {
 	bool		 savepoint;
 	struct advfs_undo *undo;	/* changes since the savepoint */
 	uint32_t	 td_pages;	/* initialised tag directory pages */
+	int		 td_err;	/* why there can be more of them, or 0 */
 } advfs_dom_t;
 
 /* Attributes of a file, in host byte order */
@@ -221,7 +222,10 @@ const advfs_run_t *advfs_map_run(const advfs_map_t *map, uint32_t page);
 bool advfs_map_find(const advfs_map_t *map, uint32_t page, uint32_t *vd,
     uint32_t *blk);
 
-/* Tag directory */
+/*
+ * Tag directory.  ADVFS_E_NOENT: there is no such tag.  If a part of the
+ * directory cannot be read, a tag there gives that error instead.
+ */
 int  advfs_tag_read(advfs_dom_t *dom, uint32_t num, advfs_tag_record_t *rec);
 int  advfs_tag_write(advfs_dom_t *dom, uint32_t num,
     const advfs_tag_record_t *rec);
@@ -265,7 +269,11 @@ int  advfs_dir_walk(advfs_dom_t *dom, const advfs_file_t *dir,
  */
 int  advfs_dirent_decode(const uint8_t *page, uint32_t off,
     advfs_dirent_t *de);
-/* Find the tag of a path from the root directory, or of "#<tag>" */
+/*
+ * Find the tag of a path from the root directory, or of "#<tag>".
+ * ADVFS_E_NOENT only if all of the directory could be read, otherwise
+ * ADVFS_E_CORRUPT.
+ */
 int  advfs_path_lookup(advfs_dom_t *dom, const char *path, uint32_t *tag);
 
 /* A name with everything that is not printable escaped */

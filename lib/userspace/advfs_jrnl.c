@@ -375,7 +375,7 @@ int
 advfs_jrnl_load(advfs_dom_t *dom, advfs_jrnl_t *j, bool all)
 {
 	const advfs_volume_t *v = advfs_dom_vol(dom, 1);
-	uint32_t p, tail = UINT32_MAX;
+	uint32_t p, tail = UINT32_MAX, nio = 0;
 	advfs_log_pg_t pg;
 	bool safe, junk, weak = false;
 	int rc;
@@ -400,8 +400,16 @@ advfs_jrnl_load(advfs_dom_t *dom, advfs_jrnl_t *j, bool all)
 		bool marker;
 
 		rc = advfs_jrnl_page(dom, p, &pg, &safe);
-		if (rc != ADVFS_E_OK)
-			return rc;
+		if (rc != ADVFS_E_OK) {
+			/* Behind the marker of a clean journal nobody needs
+			 * it */
+			if (rc != ADVFS_E_IO || p == 0)
+				return rc;
+			nio++;
+			if (tail == UINT32_MAX)
+				tail = p;	/* perhaps */
+			continue;
+		}
 		marker = (int16_t)ADVFS_R16((uint16_t)pg.hdr.curLastRec) ==
 		    -1 && ADVFS_R32(pg.hdr.pgType) == ADVFS_PGT_FTXLOG;
 		if (p == 0 && marker &&
@@ -437,6 +445,9 @@ advfs_jrnl_load(advfs_dom_t *dom, advfs_jrnl_t *j, bool all)
 			j->head = p;
 		}
 	}
+	if (nio > 0 && (all || !j->clean ||
+	    (weak && j->marker_lsn <= j->highest)))
+		return ADVFS_E_IO;
 	if (j->highest == 0) {
 		/* No record at all */
 		j->empty = true;
@@ -513,6 +524,24 @@ advfs_sbm_modify(advfs_dom_t *dom, uint32_t vd, uint32_t blk, uint32_t cnt,
 	    sbm_write(dom, vd, page, &pg);
 }
 
+/*
+ * Whether a record can be about a volume that was taken out of the domain
+ * after it.  What it says does not matter then.  At the end of the replay the
+ * domain has to be complete without that volume.
+ */
+static bool
+vol_gone(advfs_dom_t *dom, uint32_t vd)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_domain_root_t dr;
+
+	if (vd < 2U || vd > ADVFS_MAX_VDI || advfs_dom_vol(dom, vd) != NULL ||
+	    advfs_dom_read(dom, 1, MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
+		return false;
+	memcpy(&dr, buf, sizeof(dr));
+	return advfs_domain_root_validate(&dr) == ADVFS_E_OK;
+}
+
 static int
 apply_sbm(advfs_dom_t *dom, const advfs_jrec_t *r, bool set)
 {
@@ -525,6 +554,9 @@ apply_sbm(advfs_dom_t *dom, const advfs_jrec_t *r, bool set)
 	memcpy(&s, r->data, sizeof(s));
 	blk = ADVFS_R32(s.start_cluster);
 	cnt = ADVFS_R32(s.count);
+	if (ADVFS_R32(s.version) == 1 &&
+	    vol_gone(dom, ADVFS_R32(s.vd_index)))
+		return ADVFS_E_OK;
 	v = advfs_dom_vol(dom, ADVFS_R32(s.vd_index));
 	if (ADVFS_R32(s.version) != 1 || v == NULL || blk >= v->pgs ||
 	    cnt > v->pgs - blk)
@@ -550,6 +582,9 @@ tag_cell(advfs_dom_t *dom, uint32_t tag, advfs_cell_ref_t *c,
 	c->cell = rec.u.inuse.bfMCId.cell;
 	if (c->cell >= ADVFS_BSPG_CELLS)
 		return ADVFS_E_CORRUPT;
+	/* A later record says where the file went */
+	if (vol_gone(dom, c->vd))
+		return ADVFS_E_NOENT;
 	rc = advfs_rsv_read(dom, c->vd, ADVFS_RSV_BMT, c->page, pg);
 	if (rc != ADVFS_E_OK)
 		return rc;
@@ -625,6 +660,22 @@ apply_xtnt(advfs_dom_t *dom, const advfs_jrec_t *r, bool undo)
 	return advfs_rsv_write(dom, c.vd, ADVFS_RSV_BMT, c.page, &pg);
 }
 
+/* A read error or no memory must not look like damage */
+static int
+load_again(advfs_dom_t *dom)
+{
+	uint32_t i, f;
+
+	advfs_dom_load(dom);
+	for (i = 0; i < dom->nvol; i++) {
+		for (f = 0; f < ADVFS_NRSV; f++) {
+			if (dom->vol[i].rsv[f].err == ADVFS_MAP_IO)
+				return ADVFS_E_IO;
+		}
+	}
+	return dom->td_err == ADVFS_E_IO ? ADVFS_E_IO : ADVFS_E_OK;
+}
+
 /* One mcell and the free list of its page, as the transaction left them */
 static int
 apply_cell(advfs_dom_t *dom, const advfs_jrec_t *r, enum advfs_rsv file)
@@ -645,6 +696,8 @@ apply_cell(advfs_dom_t *dom, const advfs_jrec_t *r, enum advfs_rsv file)
 	    cnt > ADVFS_BSPG_CELLS ||
 	    (cnt > 0 && s.nextfree.cell >= ADVFS_BSPG_CELLS))
 		return ADVFS_E_CORRUPT;
+	if (vol_gone(dom, vd))
+		return ADVFS_E_OK;
 	rc = advfs_rsv_read(dom, vd, file, page, &pg);
 	if (rc != ADVFS_E_OK)
 		return rc;
@@ -656,7 +709,7 @@ apply_cell(advfs_dom_t *dom, const advfs_jrec_t *r, enum advfs_rsv file)
 	rc = advfs_rsv_write(dom, vd, file, page, &pg);
 	/* The records behind this one can be about the new pages */
 	if (rc == ADVFS_E_OK && file == ADVFS_RSV_RBMT)
-		advfs_dom_load(dom);
+		rc = load_again(dom);
 	return rc;
 }
 
@@ -730,15 +783,15 @@ apply_tag(advfs_dom_t *dom, const advfs_jrec_t *r, bool undo)
 			return rc;
 		td.tMapA[0] = *val;
 		rc = advfs_rsv_write(dom, 1, ADVFS_RSV_TAGDIR, 0, &td);
-		if (rc == ADVFS_E_OK)
-			advfs_dom_load(dom);
-		return rc;
+		return rc == ADVFS_E_OK ? load_again(dom) : rc;
 	}
 	if ((ADVFS_R16(val->u.inuse.seqNo) & ADVFS_TD_IN_USE) &&
 	    (advfs_tag_record_validate(val) != ADVFS_E_OK ||
 	    val->u.inuse.bfMCId.cell >= ADVFS_BSPG_CELLS))
 		return ADVFS_E_CORRUPT;
-	return advfs_tag_write(dom, ADVFS_R32(s.slot), val);
+	rc = advfs_tag_write(dom, ADVFS_R32(s.slot), val);
+	/* The page of the tag was not part of the directory yet */
+	return undo && rc == ADVFS_E_NOENT ? ADVFS_E_OK : rc;
 }
 
 /* Length of an entry without the slack behind its tag */
@@ -827,6 +880,10 @@ apply_dirent(advfs_dom_t *dom, const advfs_jrec_t *r, bool insert, bool undo)
 		rc = advfs_file_open(dom, ADVFS_R32(s.dir_tag), &f);
 	if (rc != ADVFS_E_OK)
 		return rc;
+	if (f.map.err == ADVFS_MAP_IO) {
+		advfs_file_close(&f);
+		return ADVFS_E_IO;
+	}
 	/* Or the tag has a new file.  Its pages are not a directory's. */
 	if (f.has_attr && (f.attr.mode & S_IFMT) != S_IFDIR) {
 		advfs_file_close(&f);
@@ -1115,7 +1172,7 @@ apply_one(advfs_dom_t *dom, const advfs_jrec_t *r, bool undo,
 	return false;
 }
 
-/* Whether the maps of the metadata of all volumes can be used */
+/* Whether all metadata files that are needed can be found */
 static bool
 maps_ok(const advfs_dom_t *dom)
 {
@@ -1123,11 +1180,16 @@ maps_ok(const advfs_dom_t *dom)
 
 	for (i = 0; i < dom->nvol; i++) {
 		for (f = 0; f < ADVFS_NRSV; f++) {
+			/* Nothing is in the MISC file, and an added volume
+			 * only has these two */
+			if (f == ADVFS_RSV_MISC || (dom->vol[i].vd != 1 &&
+			    f != ADVFS_RSV_SBM && f != ADVFS_RSV_BMT))
+				continue;
 			if (dom->vol[i].rsv[f].err != ADVFS_MAP_OK)
 				return false;
 		}
 	}
-	return true;
+	return dom->td_err == ADVFS_E_OK;
 }
 
 static bool
@@ -1188,7 +1250,7 @@ advfs_jrnl_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn,
 	const advfs_jtxn_t *t;
 	const advfs_jrec_t *rec;
 	struct tags_gone gone = { NULL, 0 };
-	bool ok = maps_ok(dom), names;
+	bool ok, names;
 	uint32_t i, r, pass;
 	int rc;
 
@@ -1197,6 +1259,10 @@ advfs_jrnl_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn,
 		return ADVFS_E_OK;
 	if (j->lost)
 		return ADVFS_E_CORRUPT;
+	res->err = load_again(dom);
+	if (res->err != ADVFS_E_OK)
+		return res->err;
+	ok = maps_ok(dom);
 
 	for (i = 0; i < j->ntxn; i++) {
 		t = &j->txn[i];
@@ -1251,12 +1317,24 @@ advfs_jrnl_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn,
 	if (rc != ADVFS_E_OK)
 		return rc;
 
-	advfs_dom_load(dom);
-	/* Do not give up a journal that made things worse */
-	if (ok && !maps_ok(dom)) {
+	rc = load_again(dom);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	/* Do not give up a journal that made things worse, or that was
+	 * replayed by the wrong maps */
+	if (!maps_ok(dom)) {
 		if (log != NULL)
-			fprintf(log, "journal: it damages the map of a "
-			    "metadata file\n");
+			fprintf(log, ok ? "journal: it damages the map of a "
+			    "metadata file\n" : "journal: the map of a "
+			    "metadata file is damaged\n");
+		res->rest = !ok;
+		return ADVFS_E_CORRUPT;
+	}
+	if (!advfs_dom_complete(dom)) {
+		if (log != NULL)
+			fprintf(log, "journal: a volume of the domain is "
+			    "missing\n");
+		res->rest = true;
 		return ADVFS_E_CORRUPT;
 	}
 	rc = advfs_tag_relink(dom);
