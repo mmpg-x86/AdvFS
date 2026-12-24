@@ -89,13 +89,19 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 		}
 	}
 	buf->f_bavail = sb_rdonly(sb) ? 0 : buf->f_bfree;
-	/* Report inode capacity from tag directory geometry.
-	 * One tag dir page holds ADVFS_TD_TAGS_PG (1022) slots.
-	 * Slots 0 (anchor) and 1 (fileset) are reserved.
-	 * f_ffree must be > 0 or VFS rejects create with ENOSPC
-	 * before calling advfs_create. */
-	buf->f_files = ADVFS_TD_TAGS_PG;
-	buf->f_ffree = ADVFS_TD_TAGS_PG > 2 ? ADVFS_TD_TAGS_PG - 2 : 0;
+
+	/* Files take blocks as they are created, like those of XFS */
+	{
+		uint64_t files, ffree;
+		int err;
+
+		err = advfs_meta_statfs(sbi, buf->f_bavail /
+		    (ADVFS_PGSZ / sb->s_blocksize), &files, &ffree);
+		if (err)
+			return err;
+		buf->f_files = files;
+		buf->f_ffree = ffree;
+	}
 
 	return 0;
 }
@@ -388,22 +394,6 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		if (on_disk_vd_index > sbi->max_vd_index)
 			sbi->max_vd_index = on_disk_vd_index;
 
-		/* Cell 4: BMT extent */
-		xhdr = advfs_mcell_find_rec(&rbmt->bsMCA[4],
-		    ADVFS_BSR_XTNTS);
-		if (xhdr && xhdr->bCnt >= sizeof(advfs_mcell_rec_t) +
-		    sizeof(advfs_extent_rec_t)) {
-			xxr = (const advfs_extent_rec_t *)(xhdr + 1);
-			if (ADVFS_R16(xxr->firstXtnt.xCnt) >= 2) {
-				vol->bmt_blk = ADVFS_R32(
-				    xxr->firstXtnt.bsXA[0].vdBlk);
-				vol->bmt_pg_count = ADVFS_R32(
-				    xxr->firstXtnt.bsXA[1].bfPage);
-				if (vol->bmt_pg_count == 0)
-					vol->bmt_pg_count = 1;
-			}
-		}
-
 		/* Cell 1: SBM extent */
 		xhdr = advfs_mcell_find_rec(&rbmt->bsMCA[1],
 		    ADVFS_BSR_XTNTS);
@@ -421,7 +411,13 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		/* stgCluster already extracted from BSR_VD_ATTR above */
 		vol->stg_cluster = on_disk_stg_cluster;
 		vol->vd_blk_cnt = on_disk_blk_cnt;
+		err = advfs_meta_load_bmt(vol, rbmt);
 		kfree(rbmt);
+		if (err) {
+			advfs_err(sb, "no usable BMT extent map on %s: %d\n",
+			    path, err);
+			break;
+		}
 
 		/* Init SBM for this volume */
 		if (vol->sbm_blk && vol->sbm_pg_count) {
@@ -432,6 +428,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 				advfs_err(sb,
 				    "SBM init failed on %s: %d\n",
 				    path, err);
+				advfs_meta_destroy(&vol->bmt);
 				fput(bdev_file);
 				vol->bdev_file = NULL;
 				vol->bdev = NULL;
@@ -452,30 +449,16 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			}
 		}
 
-		advfs_info(sb, "volume %u (%s): BMT=%u SBM=%u "
+		advfs_info(sb, "volume %u (%s): BMT pages=%u SBM=%u "
 		    "clusters=%u/%u\n",
-		    on_disk_vd_index, path, vol->bmt_blk, vol->sbm_blk,
+		    on_disk_vd_index, path, vol->bmt.pages, vol->sbm_blk,
 		    atomic_read(&vol->free_clusters),
 		    vol->total_clusters);
 	}
 
 	kfree(buf);
 
-	/* On error, close all volumes opened so far (except vol1) */
-	if (err) {
-		uint32_t i;
-
-		for (i = 1; i < sbi->max_vd_index; i++) {
-			if (sbi->vols[i].bdev_file) {
-				advfs_sbm_destroy_vol(&sbi->vols[i]);
-				fput(sbi->vols[i].bdev_file);
-				sbi->vols[i].bdev_file = NULL;
-				sbi->vols[i].bdev = NULL;
-				sbi->vols[i].state = ADVFS_VDS_UNUSED;
-			}
-		}
-	}
-
+	/* After an error the caller closes the volumes opened so far */
 	return err;
 }
 
@@ -489,6 +472,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	struct buffer_head *bh = NULL;
 	const advfs_domain_root_t *dr;
 	struct inode *root_inode;
+	uint32_t i;
 	int err, vrc;
 
 	/* Phase 2: allow RW mount. RO still supported via mount -o ro. */
@@ -508,6 +492,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sbi->sb = sb;
 	mutex_init(&sbi->scratch_lock);
 	mutex_init(&sbi->tagdir_lock);
+	mutex_init(&sbi->grow_lock);
 	mutex_init(&sbi->journal.log_lock);
 	mutex_init(&sbi->domain_lock);
 	mutex_init(&sbi->volume_ops_mutex);
@@ -607,9 +592,6 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		v1->sbm_tree = RB_ROOT;
 		mutex_init(&v1->bmt_alloc_lock);
 		v1->rbmt_blk = MSFS_RESERVED_BLKS;
-		/* bmt_blk is correctly set from RBMT cell 4 below.
-		 * Do NOT set it from dr->rbmt_blk — that is the RBMT
-		 * location, not the BMT location. */
 	}
 
 	/* Discover additional volumes from mount option */
@@ -673,75 +655,32 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		mutex_unlock(&sbi->scratch_lock);
 		advfs_err(sb, "RBMT read failed: %d\n", err);
 		err = -EIO;
-		goto err_free_scratch;
+		goto err_close_volumes;
 	}
 	{
 		const advfs_mcell_rec_t *xhdr;
 		const advfs_extent_rec_t *xxr;
 
-		/* Cell 2: tag directory extent */
-		xhdr = advfs_mcell_find_rec(&sbi->scratch_buf->bsMCA[2],
-		    ADVFS_BSR_XTNTS);
-		if (!xhdr || xhdr->bCnt <
-		    sizeof(advfs_mcell_rec_t) + sizeof(advfs_extent_rec_t)) {
+		/* Cell 2: tag directory, cell 4: BMT */
+		err = advfs_meta_load_tagdir(sbi, sbi->scratch_buf);
+		if (!err)
+			err = advfs_meta_load_bmt(advfs_vol1(sbi),
+			    sbi->scratch_buf);
+		if (err) {
 			mutex_unlock(&sbi->scratch_lock);
-			advfs_err(sb, "no BSR_XTNTS in RBMT cell 2\n");
-			err = -EUCLEAN;
-			goto err_free_scratch;
+			advfs_err(sb, "no usable extent map for the tag directory or the BMT: %d\n",
+			    err);
+			goto err_close_volumes;
 		}
-		xxr = (const advfs_extent_rec_t *)(xhdr + 1);
-		if (ADVFS_R16(xxr->firstXtnt.xCnt) < 2) {
-			mutex_unlock(&sbi->scratch_lock);
-			advfs_err(sb, "RBMT cell 2 has no extent entries\n");
-			err = -EUCLEAN;
-			goto err_free_scratch;
-		}
-		/* Phase 1: tag dir must be contiguous (single extent run) */
-		if (ADVFS_R16(xxr->firstXtnt.xCnt) != 2) {
-			mutex_unlock(&sbi->scratch_lock);
-			advfs_err(sb, "fragmented tag directory not supported\n");
-			err = -EOPNOTSUPP;
-			goto err_free_scratch;
-		}
-		sbi->tagdir_blk = ADVFS_R32(xxr->firstXtnt.bsXA[0].vdBlk);
-		advfs_info(sb, "RBMT cell 2: tagdir vdBlk=%u, xCnt=%u\n",
-		    sbi->tagdir_blk,
-		    ADVFS_R16(xxr->firstXtnt.xCnt));
+		{
+			uint32_t td_blk = 0, bmt_blk = 0;
 
-		/* Cell 4: BMT extent.
-		 * vdBlk is in ADVFS page units (same as bmt_read_page expects). */
-		xhdr = advfs_mcell_find_rec(&sbi->scratch_buf->bsMCA[4],
-		    ADVFS_BSR_XTNTS);
-		if (!xhdr || xhdr->bCnt <
-		    sizeof(advfs_mcell_rec_t) + sizeof(advfs_extent_rec_t)) {
-			mutex_unlock(&sbi->scratch_lock);
-			advfs_err(sb, "no BSR_XTNTS in RBMT cell 4\n");
-			err = -EUCLEAN;
-			goto err_free_scratch;
+			advfs_meta_blk(&sbi->tagdir, 0, &td_blk);
+			advfs_meta_blk(&advfs_vol1(sbi)->bmt, 0, &bmt_blk);
+			advfs_info(sb, "tag directory: %u pages from block %u, BMT: %u pages from block %u\n",
+			    sbi->tagdir.pages, td_blk,
+			    advfs_vol1(sbi)->bmt.pages, bmt_blk);
 		}
-		xxr = (const advfs_extent_rec_t *)(xhdr + 1);
-		if (ADVFS_R16(xxr->firstXtnt.xCnt) < 2) {
-			mutex_unlock(&sbi->scratch_lock);
-			advfs_err(sb, "RBMT cell 4 has no extent entries\n");
-			err = -EUCLEAN;
-			goto err_free_scratch;
-		}
-		/* Phase 1: BMT must be contiguous (single extent run) */
-		if (ADVFS_R16(xxr->firstXtnt.xCnt) != 2) {
-			mutex_unlock(&sbi->scratch_lock);
-			advfs_err(sb, "fragmented BMT not supported\n");
-			err = -EOPNOTSUPP;
-			goto err_free_scratch;
-		}
-		advfs_vol1(sbi)->bmt_blk = ADVFS_R32(
-		    xxr->firstXtnt.bsXA[0].vdBlk);
-		advfs_vol1(sbi)->bmt_pg_count = ADVFS_R32(
-		    xxr->firstXtnt.bsXA[1].bfPage);
-		if (advfs_vol1(sbi)->bmt_pg_count == 0)
-			advfs_vol1(sbi)->bmt_pg_count = 1;
-		advfs_info(sb, "RBMT cell 4: BMT vdBlk=%u, pages=%u\n",
-		    advfs_vol1(sbi)->bmt_blk,
-		    advfs_vol1(sbi)->bmt_pg_count);
 
 		/* Cell 1: SBM extent */
 		xhdr = advfs_mcell_find_rec(&sbi->scratch_buf->bsMCA[1],
@@ -780,27 +719,6 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		}
 	}
 	mutex_unlock(&sbi->scratch_lock);
-
-	advfs_debug(sb, "BMT at page %u, tagdir at page %u\n",
-	    advfs_vol1(sbi)->bmt_blk, sbi->tagdir_blk);
-
-	/* Validate device contains all discovered metadata */
-	{
-		uint64_t dev_bytes = bdev_nr_bytes(sb->s_bdev);
-		uint32_t last_meta;
-
-		last_meta = advfs_vol1(sbi)->bmt_blk;
-		if (sbi->tagdir_blk > last_meta)
-			last_meta = sbi->tagdir_blk;
-		if (dev_bytes < ((uint64_t)last_meta + 1) * ADVFS_PGSZ) {
-			advfs_err(sb,
-			    "device too small for metadata (%llu bytes, "
-			    "need page %u)\n",
-			    (unsigned long long)dev_bytes, last_meta + 1);
-			err = -EUCLEAN;
-			goto err_free_scratch;
-		}
-	}
 
 	/* Phase 2.2: init SBM allocator for vol1 */
 	{
@@ -855,6 +773,8 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	    fta_bmt_free_mcell_redo, fta_bmt_free_mcell_undo, NULL);
 	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_BMT_PUT_REC_V1,
 	    "FTA_BS_BMT_PUT_REC_V1", fta_bmt_put_rec_redo, NULL, NULL);
+	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_RBMT_PUT_REC_V1,
+	    "FTA_BS_RBMT_PUT_REC_V1", fta_rbmt_put_rec_redo, NULL, NULL);
 	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_BMT_ALLOC_MCELL_V1,
 	    "FTA_BS_BMT_ALLOC_MCELL_V1",
 	    fta_bmt_alloc_mcell_redo, fta_bmt_alloc_mcell_undo, NULL);
@@ -927,7 +847,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				err = 0;
 			}
 			if (err)
-				goto err_free_scratch;
+				goto err_close_volumes;
 		}
 	} else {
 		/* The device cannot be written to: warn if dirty but allow */
@@ -942,21 +862,12 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		advfs_tdir_pg_t *tdir;
 
 		mutex_lock(&sbi->scratch_lock);
-		err = advfs_vol1(sbi)->io.read(advfs_vol1(sbi)->io.ctx,
-		    (uint64_t)sbi->tagdir_blk * ADVFS_PGSZ,
-		    sbi->scratch_buf, ADVFS_PGSZ);
-		if (err != ADVFS_E_OK) {
-			mutex_unlock(&sbi->scratch_lock);
-			advfs_err(sb, "tag dir page 0 read failed\n");
-			err = -EIO;
-			goto err_free_scratch;
-		}
 		tdir = (advfs_tdir_pg_t *)sbi->scratch_buf;
-		if (advfs_tdir_pg_hdr_validate(&tdir->tpPgHdr) != ADVFS_E_OK) {
+		err = advfs_tagdir_get(sbi, 0, tdir);
+		if (err) {
 			mutex_unlock(&sbi->scratch_lock);
-			advfs_corrupt(sb, "tag dir page 0 header invalid\n");
-			err = -EUCLEAN;
-			goto err_free_scratch;
+			advfs_err(sb, "tag dir page 0 unreadable: %d\n", err);
+			goto err_close_volumes;
 		}
 		if (!(ADVFS_R16(tdir->tMapA[2].u.inuse.seqNo) & ADVFS_TD_IN_USE)) {
 			mutex_unlock(&sbi->scratch_lock);
@@ -966,7 +877,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			root_inode = new_inode(sb);
 			if (!root_inode) {
 				err = -ENOMEM;
-				goto err_free_scratch;
+				goto err_close_volumes;
 			}
 			root_inode->i_ino = 2;
 			root_inode->i_mode = S_IFDIR | 0555;
@@ -983,39 +894,35 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (IS_ERR(root_inode)) {
 		err = PTR_ERR(root_inode);
 		advfs_err(sb, "root inode lookup failed: %d\n", err);
-		goto err_free_scratch;
+		goto err_close_volumes;
 	}
 got_root:
 
 	sb->s_root = d_make_root(root_inode);
 	if (!sb->s_root) {
 		err = -ENOMEM;
-		goto err_free_scratch;
+		goto err_close_volumes;
 	}
 
-	advfs_info(sb, "mounted (ODS v%u, %u vols, BMT at page %u, "
-	    "tagdir at page %u)\n",
-	    sbi->ods_version, sbi->vd_count,
-	    advfs_vol1(sbi)->bmt_blk, sbi->tagdir_blk);
+	advfs_info(sb, "mounted (ODS v%u, %u vols)\n",
+	    sbi->ods_version, sbi->vd_count);
 	return 0;
 
 err_brelse:
 	brelse(bh);
 err_close_volumes:
-	/* Close any additional volumes opened during discovery */
-	if (sbi->vols) {
-		uint32_t i;
+	/* Volume 1 has no file of its own, the others were opened here */
+	for (i = 0; sbi->vols && i < sbi->max_vd_index; i++) {
+		struct advfs_volume *vol = &sbi->vols[i];
 
-		for (i = 1; i < sbi->max_vd_index; i++) {
-			if (sbi->vols[i].bdev_file) {
-				advfs_sbm_destroy_vol(&sbi->vols[i]);
-				fput(sbi->vols[i].bdev_file);
-				sbi->vols[i].bdev_file = NULL;
-				sbi->vols[i].bdev = NULL;
-				sbi->vols[i].state = ADVFS_VDS_UNUSED;
-			}
-		}
+		if (vol->state != ADVFS_VDS_ACTIVE)
+			continue;
+		advfs_sbm_destroy_vol(vol);
+		advfs_meta_destroy(&vol->bmt);
+		if (vol->bdev_file)
+			fput(vol->bdev_file);
 	}
+	advfs_meta_destroy(&sbi->tagdir);
 err_free_scratch:
 	kfree(sbi->scratch_buf);
 err_free_sbi:
@@ -1155,6 +1062,7 @@ static void advfs_kill_sb(struct super_block *sb)
 				continue;
 			if (vol->state != ADVFS_VDS_ADDING)
 				advfs_sbm_destroy_vol(vol);
+			advfs_meta_destroy(&vol->bmt);
 			if (vol->bdev_file) {
 				fput(vol->bdev_file);
 				vol->bdev_file = NULL;
@@ -1162,6 +1070,7 @@ static void advfs_kill_sb(struct super_block *sb)
 			vol->bdev = NULL;
 			vol->state = ADVFS_VDS_UNUSED;
 		}
+		advfs_meta_destroy(&sbi->tagdir);
 		kfree(sbi->scratch_buf);
 		kvfree(sbi->vols);
 		kvfree(sbi);

@@ -358,6 +358,8 @@ int advfs_ftx_done(struct advfs_sb_info *sbi,
 
 commit_fail:
 	release_pins_clean(slot);
+	if (slot->meta_counted)
+		advfs_meta_forget(sbi);
 	ftx_end(sbi, slot);
 	return -EIO;
 
@@ -440,6 +442,8 @@ int advfs_ftx_fail(struct advfs_sb_info *sbi,
 
 	/* Release pinned pages WITHOUT marking dirty */
 	release_pins_clean(slot);
+	if (slot->meta_counted)
+		advfs_meta_forget(sbi);
 
 	ftx_end(sbi, slot);
 	return 0;

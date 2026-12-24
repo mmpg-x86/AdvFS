@@ -203,19 +203,27 @@ struct ftx_mcell_rec {
 struct ftx_cell_rec {
 	uint32_t		version;	/* 1 */
 	uint32_t		vd_index;	/* volume of the BMT */
-	uint32_t		bmt_page;	/* BMT page index (rel to bmt_blk) */
+	uint32_t		bmt_page;	/* BMT page index (or RBMT) */
 	uint32_t		cell;		/* cell index within page */
 	advfs_mcell_id_t	nextfree;	/* page header nextfreeMCId */
 	uint32_t		free_cnt;	/* page header freeMcellCnt */
 	advfs_mcell_t		mc;
 };
 
+/*
+ * The same for a cell of the RBMT, which has the extent maps of the BMT and
+ * the tag directory. bmt_page is a page of the RBMT. Records behind this one
+ * can be about pages that the maps did not have before.
+ */
+#define FTA_BS_RBMT_PUT_REC_V1		52
+
 /* FTA_BS_TAG agent (Phase 3.1g) */
 #define FTA_BS_TAG_WRITE_V1		40
 
 struct ftx_tag_rec {
 	uint32_t		version;	/* 1 */
-	uint32_t		slot;		/* tag dir slot index */
+	uint32_t		slot;		/* page * ADVFS_TD_TAGS_PG +
+						 * slot: the tag number */
 	advfs_tag_record_t	old_val;	/* 8B previous slot state */
 	advfs_tag_record_t	new_val;	/* 8B new slot state */
 };

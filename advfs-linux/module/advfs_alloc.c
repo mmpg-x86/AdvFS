@@ -576,6 +576,21 @@ static int sbm_change_bits(struct advfs_sb_info *sbi,
 	    FTA_BS_SBM_FREE_BITS_V1, &rec, sizeof(rec), &rec, sizeof(rec));
 }
 
+/* Mark a run from advfs_extent_take() as in use, as children of parent */
+int advfs_extent_set_bits(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *parent, struct advfs_volume *vol,
+    uint32_t start, uint32_t count)
+{
+	uint32_t done, n;
+	int err = 0;
+
+	for (done = 0; done < count && !err; done += n) {
+		n = advfs_sbm_chunk(start + done, count - done);
+		err = sbm_change_bits(sbi, vol, parent, start + done, n, 1);
+	}
+	return err;
+}
+
 /* Let the allocator have a run */
 static void sbm_tree_add(struct advfs_volume *vol, struct advfs_free_run *fr,
     uint32_t start, uint32_t count)
@@ -733,7 +748,7 @@ int advfs_extent_alloc_vol(struct super_block *sb, struct advfs_volume *vol,
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_ftx_handle handle;
-	uint32_t start, done, n;
+	uint32_t start;
 	int err;
 
 	err = advfs_extent_take(vol, count, &start);
@@ -744,10 +759,7 @@ int advfs_extent_alloc_vol(struct super_block *sb, struct advfs_volume *vol,
 	if (err)
 		goto restore;
 
-	for (done = 0; done < count && !err; done += n) {
-		n = advfs_sbm_chunk(start + done, count - done);
-		err = sbm_change_bits(sbi, vol, &handle, start + done, n, 1);
-	}
+	err = advfs_extent_set_bits(sbi, &handle, vol, start, count);
 	if (err)
 		advfs_ftx_fail(sbi, &handle);
 	else

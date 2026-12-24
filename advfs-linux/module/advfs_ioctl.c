@@ -340,11 +340,9 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 	vol->rbmt_blk = MSFS_RESERVED_BLKS;
 	vol->sbm_blk = sbm_blk;
 	vol->sbm_pg_count = sbm_pg_count;
-	vol->bmt_blk = bmt_blk;
-	vol->bmt_pg_count = 1;
 	vol->stg_cluster = 1;
 
-	return 0;
+	return advfs_meta_init_run(&vol->bmt, vol->vd_index, bmt_blk, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -719,10 +717,8 @@ static int
 advfs_migrate_volume(struct super_block *sb, struct advfs_volume *src)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	struct advfs_volume *tagdir_vol = advfs_tagdir_vol(sbi);
 	advfs_tdir_pg_t *tdir;
 	uint32_t pg;
-	bool found_any_inuse = false;
 	int err = 0;
 
 	/* GFP_NOFS: migration runs under volume_ops_mutex and triggers
@@ -731,34 +727,20 @@ advfs_migrate_volume(struct super_block *sb, struct advfs_volume *src)
 	if (!tdir)
 		return -ENOMEM;
 
-	/* Walk tag directory pages. Page 0 slot 0 is the anchor. */
-	for (pg = 0; ; pg++) {
+	/* Slot 0 is the anchor or not used */
+	for (pg = 0; pg < smp_load_acquire(&sbi->tagdir.pages); pg++) {
 		uint32_t slot;
-		int rc;
 
 		if (signal_pending(current)) {
 			err = -EINTR;
 			break;
 		}
 
-		rc = tagdir_vol->io.read(tagdir_vol->io.ctx,
-		    (uint64_t)(sbi->tagdir_blk + pg) * ADVFS_PGSZ,
-		    tdir, sizeof(*tdir));
-		if (rc != ADVFS_E_OK) {
-			/* Distinguish I/O error from past-end (review m2,
-			 * S2): if we already read pages with IN_USE
-			 * tags, a read error is unlikely to be past-end —
-			 * treat as real I/O error to avoid stopping
-			 * migration mid-walk with extents still on src. */
-			if (found_any_inuse && pg > 0) {
-				err = -EIO;
-				break;
-			}
-			break;	/* page 0 failed — empty tagdir */
-		}
+		err = advfs_tagdir_get(sbi, pg, tdir);
+		if (err)
+			break;
 
-		for (slot = (pg == 0) ? 1 : 0;
-		    slot < ADVFS_TD_TAGS_PG; slot++) {
+		for (slot = 1; slot < ADVFS_TD_TAGS_PG; slot++) {
 			advfs_tag_record_t *tr = &tdir->tMapA[slot];
 			uint16_t seqNo;
 			uint32_t tag_num;
@@ -769,7 +751,6 @@ advfs_migrate_volume(struct super_block *sb, struct advfs_volume *src)
 			if (!(seqNo & ADVFS_TD_IN_USE))
 				continue;
 
-			found_any_inuse = true;
 			tag_num = pg * ADVFS_TD_TAGS_PG + slot;
 			tag.num = tag_num;
 			tag.seq = seqNo & ~ADVFS_TD_IN_USE;
@@ -925,6 +906,7 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 err_destroy_sbm:
 	advfs_sbm_destroy_vol(vol);
 err_close_bdev:
+	advfs_meta_destroy(&vol->bmt);
 	fput(bdev_file);
 	vol->bdev_file = NULL;
 	vol->bdev = NULL;
@@ -1017,6 +999,7 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	 * under log_lock: the device must not go away under it. */
 	mutex_lock(&sbi->journal.log_lock);
 	advfs_sbm_destroy_vol(vol);
+	advfs_meta_destroy(&vol->bmt);
 	if (vol->bdev_file) {
 		fput(vol->bdev_file);
 		vol->bdev_file = NULL;
@@ -1118,7 +1101,6 @@ advfs_balance_one_extent(struct super_block *sb, struct advfs_volume *src,
     uint32_t *cursor_pg, uint32_t *cursor_slot)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	struct advfs_volume *tagdir_vol = advfs_tagdir_vol(sbi);
 	advfs_tdir_pg_t *tdir;
 	uint32_t pg;
 	int moved = 0;
@@ -1131,18 +1113,15 @@ advfs_balance_one_extent(struct super_block *sb, struct advfs_volume *src,
 		uint32_t slot, first_slot;
 		int rc;
 
-		rc = tagdir_vol->io.read(tagdir_vol->io.ctx,
-		    (uint64_t)(sbi->tagdir_blk + pg) * ADVFS_PGSZ,
-		    tdir, sizeof(*tdir));
-		if (rc != ADVFS_E_OK) {
-			/* Wrap cursor back to start for next call */
+		rc = advfs_tagdir_get(sbi, pg, tdir);
+		if (rc) {
+			/* Behind the last page or unreadable: wrap cursor back to start for next call */
 			*cursor_pg = 0;
 			*cursor_slot = 1;
 			break;
 		}
 
-		first_slot = (pg == *cursor_pg) ? *cursor_slot :
-		    ((pg == 0) ? 1 : 0);
+		first_slot = (pg == *cursor_pg) ? *cursor_slot : 1;
 
 		for (slot = first_slot;
 		    slot < ADVFS_TD_TAGS_PG && moved == 0; slot++) {

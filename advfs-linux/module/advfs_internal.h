@@ -199,6 +199,7 @@ struct advfs_ftx_slot {
 	uint32_t		rootdone_len;
 	uint32_t		rootdone_agent_id;
 	unsigned int		nofs_flags;	/* memalloc_nofs_save() */
+	bool			meta_counted;	/* advfs_meta_account() */
 };
 
 struct advfs_ftx_handle {
@@ -246,6 +247,21 @@ enum advfs_vd_state {
 	ADVFS_VDS_ADDING   = 5,	/* slot reserved, add in progress */
 };
 
+/*
+ * The BMT of a volume or the tag directory: a file without an inode that only
+ * gets longer. The lock of the file (bmt_alloc_lock, tagdir_lock) protects
+ * the counters.
+ */
+struct advfs_meta_file {
+	struct advfs_xt_map __rcu *map;
+	uint32_t		pages;
+	uint32_t		scanned;	/* nfree is about the pages
+						 * before this one */
+	uint32_t		nfree;		/* free mcells or tags */
+	uint32_t		hint;		/* pages before this one have
+						 * nothing free */
+};
+
 struct advfs_volume {
 	uint32_t		vd_index;	/* 1-based, matches on-disk */
 	enum advfs_vd_state	state;
@@ -272,8 +288,7 @@ struct advfs_volume {
 	atomic_t		free_clusters;	/* R6: atomic for lockless read */
 
 	/* Per-volume BMT */
-	uint32_t		bmt_blk;	/* BMT first block (ADVFS page#) */
-	uint32_t		bmt_pg_count;
+	struct advfs_meta_file	bmt;
 	struct mutex		bmt_alloc_lock;
 
 	/* Per-volume RBMT */
@@ -317,8 +332,10 @@ struct advfs_sb_info {
 	struct mutex		volume_ops_mutex;
 
 	/* Tag directory (on designated volume) */
-	uint32_t		tagdir_blk;	/* tag dir first block (ADVFS page#) */
+	struct advfs_meta_file	tagdir;
 	struct mutex		tagdir_lock;	/* protects tag dir pages */
+	struct mutex		grow_lock;	/* one BMT or tag directory
+						 * grows at a time */
 
 	/* Pre-allocated scratch buffer for lib/ BMT calls (8 KiB).
 	 * Must be used under scratch_lock. GFP_KERNEL at fill_super,
@@ -555,9 +572,11 @@ void advfs_free_inode(struct inode *inode);
 /* advfs_dir.c — directory operations + mutation helpers + agents */
 int fta_bmt_put_rec_redo(struct super_block *sb,
     const void *rec, uint32_t len);
+int advfs_cell_redo(struct advfs_volume *vol, uint32_t blk,
+    const struct ftx_cell_rec *r, advfs_bmt_page_t *bmt);
 int advfs_ftx_done_cell(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *handle, struct advfs_volume *vol,
-    uint32_t bmt_page, const advfs_bmt_page_t *bmt, uint32_t cell);
+    uint32_t agent, uint32_t bmt_page, const advfs_bmt_page_t *bmt, uint32_t cell);
 int advfs_tag_rebuild_free_list(struct advfs_sb_info *sbi);
 int fta_bmt_alloc_mcell_redo(struct super_block *sb,
     const void *rec, uint32_t len);
@@ -677,6 +696,9 @@ struct advfs_run {
 #define ADVFS_RUN_BATCH		(FTX_MAX_PINS - 1)
 
 uint32_t advfs_sbm_chunk(uint32_t start, uint32_t count);
+int advfs_extent_set_bits(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *parent, struct advfs_volume *vol,
+    uint32_t start, uint32_t count);
 int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
     uint32_t *vdblk_out);
 void advfs_extent_give(struct advfs_volume *vol, uint32_t vdblk,
@@ -691,7 +713,44 @@ int advfs_extent_alloc(struct super_block *sb,
 int advfs_extent_free(struct super_block *sb,
     uint32_t vdblk, uint32_t count);
 
+/* advfs_meta.c — the BMT and the tag directory */
+int advfs_meta_blk(struct advfs_meta_file *mf, uint32_t page, uint32_t *blk);
+int advfs_meta_init_run(struct advfs_meta_file *mf, uint32_t vd_index,
+    uint32_t blk, uint32_t pages);
+int advfs_meta_load_bmt(struct advfs_volume *vol, advfs_bmt_page_t *rbmt);
+int advfs_meta_load_tagdir(struct advfs_sb_info *sbi, advfs_bmt_page_t *rbmt);
+void advfs_meta_destroy(struct advfs_meta_file *mf);
+int advfs_bmt_get(struct advfs_volume *vol, uint32_t page,
+    advfs_bmt_page_t *bmt);
+int advfs_bmt_put(struct advfs_volume *vol, uint32_t page,
+    const advfs_bmt_page_t *bmt);
+advfs_bmt_page_t *advfs_bmt_pin(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *handle, struct advfs_volume *vol, uint32_t page,
+    struct buffer_head **bh);
+int advfs_tagdir_get(struct advfs_sb_info *sbi, uint32_t page,
+    advfs_tdir_pg_t *tdir);
+int advfs_tagdir_put(struct advfs_sb_info *sbi, uint32_t page,
+    const advfs_tdir_pg_t *tdir);
+advfs_tdir_pg_t *advfs_tagdir_pin(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *handle, uint32_t page, struct buffer_head **bh);
+int advfs_meta_find_free(struct advfs_sb_info *sbi,
+    struct advfs_meta_file *mf, uint32_t *page);
+void advfs_meta_account(struct advfs_ftx_handle *handle,
+    struct advfs_meta_file *mf, uint32_t page, bool freed);
+void advfs_meta_forget(struct advfs_sb_info *sbi);
+int advfs_meta_statfs(struct advfs_sb_info *sbi, uint64_t free_pages,
+    uint64_t *files, uint64_t *ffree);
+int advfs_make_file_room(struct advfs_sb_info *sbi);
+int advfs_make_mcell_room(struct advfs_sb_info *sbi);
+int fta_rbmt_put_rec_redo(struct super_block *sb, const void *rec,
+    uint32_t len);
+/* Creation runs into -ENOSPC when others were faster: how often to retry */
+#define ADVFS_ROOM_TRIES	3
+
 /* advfs_inode.c — multi-extent helpers */
+const advfs_xtra_xt_t *advfs_xtra_rec(const advfs_mcell_t *mc, uint32_t *cnt);
+void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
+    uint32_t n);
 int advfs_extent_fill(struct inode *inode, uint32_t fob,
     struct advfs_volume *vol, bool zero);
 int advfs_extent_move(struct advfs_inode_info *ii, uint32_t idx,

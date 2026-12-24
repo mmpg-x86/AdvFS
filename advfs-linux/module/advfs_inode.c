@@ -718,28 +718,26 @@ static int
 recovery_find_mcell(struct advfs_sb_info *sbi, uint32_t tag_num,
     advfs_mcell_id_t *mcid_out)
 {
+	uint32_t slot = tag_num % ADVFS_TD_TAGS_PG;
 	advfs_tdir_pg_t *tdir;
 	int rc;
-
-	if (tag_num >= ADVFS_TD_TAGS_PG)
-		return -EINVAL;
 
 	tdir = kmalloc(sizeof(*tdir), GFP_KERNEL);
 	if (!tdir)
 		return -ENOMEM;
 
-	rc = advfs_tagdir_vol(sbi)->io.read(advfs_tagdir_vol(sbi)->io.ctx,
-	    (uint64_t)sbi->tagdir_blk * ADVFS_PGSZ,
-	    tdir, sizeof(*tdir));
-	if (rc != ADVFS_E_OK) {
+	rc = advfs_tagdir_get(sbi, tag_num / ADVFS_TD_TAGS_PG, tdir);
+	if (rc) {
 		kfree(tdir);
-		return -EIO;
+		return rc;
 	}
 
 	/* A free slot has no mcell: bfMCId is the free list link there */
-	rc = (tdir->tMapA[tag_num].u.inuse.seqNo & ADVFS_TD_IN_USE) ?
+	rc = (tdir->tMapA[slot].u.inuse.seqNo & ADVFS_TD_IN_USE) ?
 	    0 : -ENOENT;
-	*mcid_out = tdir->tMapA[tag_num].u.inuse.bfMCId;
+	*mcid_out = tdir->tMapA[slot].u.inuse.bfMCId;
+	if (mcid_out->cell >= ADVFS_BSPG_CELLS)
+		rc = -ENOENT;
 	kfree(tdir);
 	return rc;
 }
@@ -761,9 +759,8 @@ recovery_find_fstat(struct advfs_sb_info *sbi, advfs_mcell_id_t mcid,
 	if (!bmt)
 		return NULL;
 
-	rc = advfs_bmt_read_page(&advfs_vol1(sbi)->io,
-	    advfs_vol1(sbi)->bmt_blk + mcid.page, bmt);
-	if (rc != ADVFS_E_OK) {
+	rc = advfs_bmt_get(advfs_vol1(sbi), mcid.page, bmt);
+	if (rc) {
 		kfree(bmt);
 		return NULL;
 	}
@@ -814,19 +811,9 @@ int fta_fs_update_redo(struct super_block *sb,
 	fst->advfs_st_mode = ADVFS_W32(r->new_mode);
 	fst->advfs_st_nlink = ADVFS_W32(r->new_nlink);
 
-	/* C8+M1: NULL guard (defense-in-depth for RO mount) + return check */
-	if (!advfs_vol1(sbi)->io.write) {
-		kfree(bmt);
-		return -EROFS;
-	}
-	if (advfs_vol1(sbi)->io.write(advfs_vol1(sbi)->io.ctx,
-	    (uint64_t)(advfs_vol1(sbi)->bmt_blk + mcid.page) * ADVFS_PGSZ,
-	    bmt, sizeof(*bmt)) != ADVFS_E_OK) {
-		kfree(bmt);
-		return -EIO;
-	}
+	err = advfs_bmt_put(advfs_vol1(sbi), mcid.page, bmt);
 	kfree(bmt);
-	return 0;
+	return err;
 }
 
 int fta_fs_update_undo(struct super_block *sb,
@@ -857,19 +844,9 @@ int fta_fs_update_undo(struct super_block *sb,
 	fst->advfs_st_mode = ADVFS_W32(r->old_mode);
 	fst->advfs_st_nlink = ADVFS_W32(r->old_nlink);
 
-	/* C8+M1: NULL guard (defense-in-depth for RO mount) + return check */
-	if (!advfs_vol1(sbi)->io.write) {
-		kfree(bmt);
-		return -EROFS;
-	}
-	if (advfs_vol1(sbi)->io.write(advfs_vol1(sbi)->io.ctx,
-	    (uint64_t)(advfs_vol1(sbi)->bmt_blk + mcid.page) * ADVFS_PGSZ,
-	    bmt, sizeof(*bmt)) != ADVFS_E_OK) {
-		kfree(bmt);
-		return -EIO;
-	}
+	err = advfs_bmt_put(advfs_vol1(sbi), mcid.page, bmt);
 	kfree(bmt);
-	return 0;
+	return err;
 }
 
 /*
@@ -901,9 +878,8 @@ int fta_xtnt_upd_redo(struct super_block *sb,
 	if (!bmt)
 		return -ENOMEM;
 
-	err = advfs_bmt_read_page(&advfs_vol1(sbi)->io,
-	    advfs_vol1(sbi)->bmt_blk + mcid.page, bmt);
-	if (err != ADVFS_E_OK) {
+	err = advfs_bmt_get(advfs_vol1(sbi), mcid.page, bmt);
+	if (err) {
 		kfree(bmt);
 		return 0;
 	}
@@ -924,19 +900,9 @@ int fta_xtnt_upd_redo(struct super_block *sb,
 		    ADVFS_W32(r->new_xt[xi].vdBlk);
 	}
 
-	/* C8+M1: NULL guard (defense-in-depth for RO mount) + return check */
-	if (!advfs_vol1(sbi)->io.write) {
-		kfree(bmt);
-		return -EROFS;
-	}
-	if (advfs_vol1(sbi)->io.write(advfs_vol1(sbi)->io.ctx,
-	    (uint64_t)(advfs_vol1(sbi)->bmt_blk + mcid.page) * ADVFS_PGSZ,
-	    bmt, sizeof(*bmt)) != ADVFS_E_OK) {
-		kfree(bmt);
-		return -EIO;
-	}
+	err = advfs_bmt_put(advfs_vol1(sbi), mcid.page, bmt);
 	kfree(bmt);
-	return 0;
+	return err;
 }
 
 int fta_xtnt_upd_undo(struct super_block *sb,
@@ -965,9 +931,8 @@ int fta_xtnt_upd_undo(struct super_block *sb,
 	if (!bmt)
 		return -ENOMEM;
 
-	err = advfs_bmt_read_page(&advfs_vol1(sbi)->io,
-	    advfs_vol1(sbi)->bmt_blk + mcid.page, bmt);
-	if (err != ADVFS_E_OK) {
+	err = advfs_bmt_get(advfs_vol1(sbi), mcid.page, bmt);
+	if (err) {
 		kfree(bmt);
 		return 0;
 	}
@@ -988,19 +953,9 @@ int fta_xtnt_upd_undo(struct super_block *sb,
 		    ADVFS_W32(r->old_xt[xi].vdBlk);
 	}
 
-	/* C8+M1: NULL guard (defense-in-depth for RO mount) + return check */
-	if (!advfs_vol1(sbi)->io.write) {
-		kfree(bmt);
-		return -EROFS;
-	}
-	if (advfs_vol1(sbi)->io.write(advfs_vol1(sbi)->io.ctx,
-	    (uint64_t)(advfs_vol1(sbi)->bmt_blk + mcid.page) * ADVFS_PGSZ,
-	    bmt, sizeof(*bmt)) != ADVFS_E_OK) {
-		kfree(bmt);
-		return -EIO;
-	}
+	err = advfs_bmt_put(advfs_vol1(sbi), mcid.page, bmt);
 	kfree(bmt);
-	return 0;
+	return err;
 }
 
 /*
@@ -1046,7 +1001,7 @@ static bool advfs_cell_set(const struct advfs_cell_ref *c)
  * The BSR_XTRA_XTNTS record of a mcell and the number of entries in it.
  * NULL if there is none or if it is too short for the count it states.
  */
-static const advfs_xtra_xt_t *
+const advfs_xtra_xt_t *
 advfs_xtra_rec(const advfs_mcell_t *mc, uint32_t *cnt)
 {
 	const advfs_mcell_rec_t *xhdr;
@@ -1076,17 +1031,9 @@ advfs_xtra_read(struct advfs_sb_info *sbi, const struct advfs_cell_ref *c,
 {
 	struct advfs_volume *vol = advfs_extent_volume(sbi, c->vd);
 
-	if (!vol || c->id.cell >= ADVFS_BSPG_CELLS ||
-	    c->id.page >= vol->bmt_pg_count) {
-		*err = -EUCLEAN;
-		return NULL;
-	}
-	if (advfs_bmt_read_page(&vol->io, vol->bmt_blk + c->id.page,
-	    bmt) != ADVFS_E_OK) {
-		*err = -EIO;
-		return NULL;
-	}
-	return &bmt->bsMCA[c->id.cell];
+	*err = !vol || c->id.cell >= ADVFS_BSPG_CELLS ? -EUCLEAN :
+	    advfs_bmt_get(vol, c->id.page, bmt);
+	return *err ? NULL : &bmt->bsMCA[c->id.cell];
 }
 
 /* The mcell that follows mc in a chain; a volume index of 0 means "same" */
@@ -1188,7 +1135,7 @@ int advfs_mcell_map_page(struct advfs_sb_info *sbi, const advfs_mcell_t *mc,
 }
 
 /* Make the record area of a chain mcell one BSR_XTRA_XTNTS record */
-static void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
+void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
     uint32_t n)
 {
 	advfs_mcell_rec_t hdr;
@@ -1261,17 +1208,12 @@ int advfs_log_attr(struct inode *inode, struct advfs_ftx_handle *parent)
 	int err;
 
 	vol = advfs_extent_volume(sbi, ii->primary_vd);
-	if (!vol || ii->primary_mcid.cell >= ADVFS_BSPG_CELLS ||
-	    ii->primary_mcid.page >= vol->bmt_pg_count)
+	if (!vol || ii->primary_mcid.cell >= ADVFS_BSPG_CELLS)
 		return -EUCLEAN;
 
-	bh = advfs_ftx_pin_page(sbi, parent, vol->bdev,
-	    vol->bmt_blk + ii->primary_mcid.page);
-	if (!bh)
-		return -EIO;
-	bmt = advfs_ftx_pin_buf(parent, bh);
-	if (!bmt)
-		return -EIO;
+	bmt = advfs_bmt_pin(sbi, parent, vol, ii->primary_mcid.page, &bh);
+	if (IS_ERR(bmt))
+		return PTR_ERR(bmt);
 
 	/* Old images have files without attributes */
 	fst = advfs_stat_rec(&bmt->bsMCA[ii->primary_mcid.cell]);
@@ -1283,8 +1225,8 @@ int advfs_log_attr(struct inode *inode, struct advfs_ftx_handle *parent)
 	err = advfs_ftx_start(sbi, parent, &child);
 	if (err)
 		return err;
-	return advfs_ftx_done_cell(sbi, &child, vol, ii->primary_mcid.page,
-	    bmt, ii->primary_mcid.cell);
+	return advfs_ftx_done_cell(sbi, &child, vol,
+	    FTA_BS_BMT_PUT_REC_V1, ii->primary_mcid.page, bmt, ii->primary_mcid.cell);
 }
 
 /*
@@ -1531,6 +1473,7 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 	/* advfs_mcell_alloc_xtra() allocates on volume 1 */
 	struct advfs_volume *vol = advfs_vol1(sbi);
 	uint32_t k = DIV_ROUND_UP(count, ADVFS_BMT_XTRA_XTNTS);
+	uint32_t tries = ADVFS_ROOM_TRIES;
 
 	while (k--) {
 		uint32_t start = k * ADVFS_BMT_XTRA_XTNTS;
@@ -1541,6 +1484,10 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 		advfs_mcell_t *mc;
 		int err;
 
+		err = advfs_make_mcell_room(sbi);
+		if (err)
+			return err;
+
 		err = advfs_ftx_start(sbi, FTX_NILH, &handle);
 		if (err)
 			return err;
@@ -1549,14 +1496,11 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 		if (err)
 			goto fail;
 
-		err = -EIO;
-		bh = advfs_ftx_pin_page(sbi, &handle, vol->bdev,
-		    vol->bmt_blk + mcid.page);
-		if (!bh)
+		bmt = advfs_bmt_pin(sbi, &handle, vol, mcid.page, &bh);
+		if (IS_ERR(bmt)) {
+			err = PTR_ERR(bmt);
 			goto fail;
-		bmt = advfs_ftx_pin_buf(&handle, bh);
-		if (!bmt)
-			goto fail;
+		}
 
 		mc = &bmt->bsMCA[mcid.cell];
 		advfs_xtra_fill(mc, xt + start, min_t(uint32_t,
@@ -1569,8 +1513,8 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 
 		err = advfs_ftx_start(sbi, &handle, &child);
 		if (!err)
-			err = advfs_ftx_done_cell(sbi, &child, vol, mcid.page,
-			    bmt, mcid.cell);
+			err = advfs_ftx_done_cell(sbi, &child, vol,
+			    FTA_BS_BMT_PUT_REC_V1, mcid.page, bmt, mcid.cell);
 		if (err)
 			goto fail;
 
@@ -1584,7 +1528,9 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 		continue;
 fail:
 		advfs_ftx_fail(sbi, &handle);
-		return err;
+		if (err != -ENOSPC || !--tries)
+			return err;
+		k++;	/* this one again */
 	}
 	return 0;
 }
@@ -1618,18 +1564,14 @@ static int advfs_inode_commit(struct inode *inode,
 
 	err = -EUCLEAN;
 	vol = advfs_extent_volume(sbi, ii->primary_vd);
-	if (!vol || ii->primary_mcid.cell >= ADVFS_BSPG_CELLS ||
-	    ii->primary_mcid.page >= vol->bmt_pg_count)
+	if (!vol || ii->primary_mcid.cell >= ADVFS_BSPG_CELLS)
 		goto fail;
 
-	err = -EIO;
-	bh = advfs_ftx_pin_page(sbi, &handle, vol->bdev,
-	    vol->bmt_blk + ii->primary_mcid.page);
-	if (!bh)
+	bmt = advfs_bmt_pin(sbi, &handle, vol, ii->primary_mcid.page, &bh);
+	if (IS_ERR(bmt)) {
+		err = PTR_ERR(bmt);
 		goto fail;
-	bmt = advfs_ftx_pin_buf(&handle, bh);
-	if (WARN_ON_ONCE(!bmt))
-		goto fail;
+	}
 
 	err = advfs_primary_fill(inode, &bmt->bsMCA[ii->primary_mcid.cell],
 	    relink && !has_tail ? grown : NULL);
@@ -1640,7 +1582,7 @@ static int advfs_inode_commit(struct inode *inode,
 	err = advfs_ftx_start(sbi, &handle, &child);
 	if (!err)
 		err = advfs_ftx_done_cell(sbi, &child, vol,
-		    ii->primary_mcid.page, bmt, ii->primary_mcid.cell);
+		    FTA_BS_BMT_PUT_REC_V1, ii->primary_mcid.page, bmt, ii->primary_mcid.cell);
 	if (err)
 		goto fail;
 
@@ -1654,14 +1596,12 @@ static int advfs_inode_commit(struct inode *inode,
 		if (!vol)
 			goto fail;
 
-		err = -EIO;
-		bh = advfs_ftx_pin_page(sbi, &handle, vol->bdev,
-		    vol->bmt_blk + plan->tail.id.page);
-		if (!bh)
+		bmt = advfs_bmt_pin(sbi, &handle, vol, plan->tail.id.page,
+		    &bh);
+		if (IS_ERR(bmt)) {
+			err = PTR_ERR(bmt);
 			goto fail;
-		bmt = advfs_ftx_pin_buf(&handle, bh);
-		if (!bmt)
-			goto fail;
+		}
 
 		/* The mcell is still what advfs_xtra_plan() has seen */
 		mc = &bmt->bsMCA[plan->tail.id.cell];
@@ -1684,7 +1624,7 @@ static int advfs_inode_commit(struct inode *inode,
 		err = advfs_ftx_start(sbi, &handle, &child);
 		if (!err)
 			err = advfs_ftx_done_cell(sbi, &child, vol,
-			    plan->tail.id.page, bmt, plan->tail.id.cell);
+			    FTA_BS_BMT_PUT_REC_V1, plan->tail.id.page, bmt, plan->tail.id.cell);
 		if (err)
 			goto fail;
 	}
@@ -1855,27 +1795,23 @@ static int advfs_fill_inode(struct inode *inode)
 
 	mutex_lock(&sbi->scratch_lock);
 
-	/* Phase A: Tag directory lookup.
-	 * tagdir_blk is in ADVFS page units from BSR_XTNTS.
-	 * Each tag dir page is ADVFS_PGSZ bytes. */
-	err = advfs_tagdir_vol(sbi)->io.read(advfs_tagdir_vol(sbi)->io.ctx,
-	    (uint64_t)(sbi->tagdir_blk + td_page) * ADVFS_PGSZ,
-	    sbi->scratch_buf, ADVFS_PGSZ);
-	if (err != ADVFS_E_OK) {
-		mutex_unlock(&sbi->scratch_lock);
-		advfs_err(sb, "tag dir read failed for tag %u\n", ii->tag.num);
-		return -EIO;
-	}
-
-	tdir = (advfs_tdir_pg_t *)sbi->scratch_buf;
-	if (advfs_tdir_pg_hdr_validate(&tdir->tpPgHdr) != ADVFS_E_OK) {
-		mutex_unlock(&sbi->scratch_lock);
-		advfs_corrupt(sb, "tag dir page %u validation failed\n", td_page);
-		return -EUCLEAN;
-	}
-	if (td_slot >= ADVFS_TD_TAGS_PG) {
+	/* Tag directory lookup. A tag that a file handle or a damaged
+	 * directory made up can be behind the last page. */
+	if (td_page >= smp_load_acquire(&sbi->tagdir.pages)) {
 		mutex_unlock(&sbi->scratch_lock);
 		return -ESTALE;
+	}
+	tdir = (advfs_tdir_pg_t *)sbi->scratch_buf;
+	err = advfs_tagdir_get(sbi, td_page, tdir);
+	if (err) {
+		mutex_unlock(&sbi->scratch_lock);
+		if (err == -EUCLEAN)
+			advfs_corrupt(sb, "tag dir page %u validation failed\n",
+			    td_page);
+		else
+			advfs_err(sb, "tag dir read failed for tag %u\n",
+			    ii->tag.num);
+		return err;
 	}
 
 	trec = tdir->tMapA[td_slot];
@@ -1899,15 +1835,14 @@ static int advfs_fill_inode(struct inode *inode)
 			    ii->tag.num, ii->primary_vd);
 			return -EUCLEAN;
 		}
-		err = advfs_bmt_read_page(&vol->io,
-		    vol->bmt_blk + ii->primary_mcid.page,
+		err = advfs_bmt_get(vol, ii->primary_mcid.page,
 		    sbi->scratch_buf);
 	}
-	if (err != ADVFS_E_OK) {
+	if (err) {
 		mutex_unlock(&sbi->scratch_lock);
 		advfs_err(sb, "BMT read failed for tag %u (page %u)\n",
 		    ii->tag.num, ii->primary_mcid.page);
-		return -EIO;
+		return err;
 	}
 
 	if (ii->primary_mcid.cell >= ADVFS_BSPG_CELLS) {
@@ -1997,7 +1932,6 @@ static int advfs_fill_inode(struct inode *inode)
 			uint32_t xcnt;
 			uint32_t start, xi;
 			struct advfs_xt_map *bigger;
-			int crc;
 
 			cbmt = kmalloc(sizeof(*cbmt), GFP_NOFS);
 			if (!cbmt) {
@@ -2016,12 +1950,10 @@ static int advfs_fill_inode(struct inode *inode)
 					err = -EUCLEAN;
 					break;
 				}
-				crc = advfs_bmt_read_page(&cvol->io,
-				    cvol->bmt_blk + chain_pg, cbmt);
+				err = advfs_bmt_get(cvol, chain_pg, cbmt);
 			}
-			if (crc != ADVFS_E_OK) {
+			if (err) {
 				kfree(cbmt);
-				err = -EIO;
 				break;
 			}
 
@@ -2101,13 +2033,12 @@ static int advfs_fill_inode(struct inode *inode)
 				mutex_unlock(&sbi->scratch_lock);
 				return -EUCLEAN;
 			}
-			err = advfs_bmt_read_page(&vol->io,
-			    vol->bmt_blk + ii->primary_mcid.page,
+			err = advfs_bmt_get(vol, ii->primary_mcid.page,
 			    sbi->scratch_buf);
 		}
-		if (err != ADVFS_E_OK) {
+		if (err) {
 			mutex_unlock(&sbi->scratch_lock);
-			return -EIO;
+			return err;
 		}
 		mc = &sbi->scratch_buf->bsMCA[ii->primary_mcid.cell];
 	}
