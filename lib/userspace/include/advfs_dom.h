@@ -121,6 +121,7 @@ typedef struct advfs_dom {
 	struct advfs_undo *undo;	/* changes since the savepoint */
 	uint32_t	 td_pages;	/* initialised tag directory pages */
 	int		 td_err;	/* why there can be more of them, or 0 */
+	bool		 tru64;		/* only advfs_t64.h can read it */
 } advfs_dom_t;
 
 /* Attributes of a file, in host byte order */
@@ -166,15 +167,20 @@ bool advfs_fd_lock(int fd, const char *path);
 
 /* Open flags */
 #define ADVFS_DOM_RW	1	/* the changes will be written */
+#define ADVFS_DOM_TRU64	2	/* take a domain made by Tru64 UNIX, too */
 
 /*
  * Open the volumes in paths.  Messages go to stderr.  With ADVFS_DOM_RW a
  * device that is mounted is refused, and on Linux an image that is.
  *
  * A volume made by Tru64 UNIX is refused with ADVFS_E_LEGACY_IMAGE: all block
- * numbers on it would be taken for others.  One of a version that is newer than
- * these tools is refused with ADVFS_E_BAD_VERSION, whatever else is damaged: a
- * repair would make it one of an old version, and lose what it has.
+ * numbers on it would be taken for others.  With ADVFS_DOM_TRU64 a domain of
+ * such volumes is opened, and dom->tru64 is set.  Nothing of it is loaded; that
+ * is for advfs_t64_open().
+ *
+ * A volume of a version that is newer than these tools is refused with
+ * ADVFS_E_BAD_VERSION, whatever else is damaged: a repair would make it one of
+ * an old version, and lose what it has.
  *
  * Damaged volumes can be opened too, so what these functions return has only
  * been checked as far as it takes to read it safely.  Finding values that are
