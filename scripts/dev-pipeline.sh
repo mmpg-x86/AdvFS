@@ -4,17 +4,17 @@
 #
 # Runs:
 #   1. Userspace dual build (GCC 14 + Clang 19 + ASan/UBSan + LSan + unit tests + shellcheck)
-#   2. Linux 7.1+ kernel module dual build (GCC 14 + sparse, LLVM 19 / ld.lld)
-#   3. QEMU TCG pre-flight smoke gate on BOTH GCC and LLVM debug kernels (no sudo/KVM)
-#   4. Cross-model C-only Sashiko code review (Claude Opus 5.5 + Codex GPT-6.2)
+#   2. Linux kernel module dual build (GCC 14 + sparse, LLVM 19 / ld.lld)
+#   3. QEMU smoke test on BOTH GCC and LLVM debug kernels (KVM if available)
+#   4. Cross-model C-only Sashiko code review (Codex GPT-6.2, see sashiko-review.sh)
 #   5. Bare-metal Samsung NVMe xfstests (if booted on a 7.1+ AdvFS debug kernel)
 #
 # Usage:
 #   scripts/dev-pipeline.sh [options]
 #     --rev <commit|a..b>   Commit or range for Sashiko review (default: HEAD)
 #     --skip-userspace      Skip Stage 1
-#     --skip-kernel         Skip Stage 2
-#     --skip-smoke          Skip Stage 3 (QEMU TCG smoke)
+#     --skip-kernel         Skip Stage 2 (and 3, which needs its modules)
+#     --skip-smoke          Skip Stage 3 (QEMU smoke)
 #     --skip-sashiko        Skip Stage 4 (Sashiko review)
 #     --run-xfstests [args] Run Stage 5 bare-metal NVMe xfstests (optional args)
 set -euo pipefail
@@ -28,8 +28,11 @@ DATA_DIR="${ADVFS_DATA_DIR:-/data-srv/advfs-dev}"
 mkdir -p "$DATA_DIR/tmp" "$DATA_DIR/results"
 export TMPDIR="$DATA_DIR/tmp"
 
-KDIR_GCC="${KDIR_GCC:-$DATA_DIR/kernels/build-7.1.8-advfs-gcc-debug}"
-KDIR_LLVM="${KDIR_LLVM:-$DATA_DIR/kernels/build-7.1.8-advfs-llvm-debug}"
+# mainline is what the module is developed against; ADVFS_KERNEL=7.1.8 is the
+# release to compare with
+KERNEL="${ADVFS_KERNEL:-mainline}"
+KDIR_GCC="${KDIR_GCC:-$DATA_DIR/kernels/build-$KERNEL-advfs-gcc-debug}"
+KDIR_LLVM="${KDIR_LLVM:-$DATA_DIR/kernels/build-$KERNEL-advfs-llvm-debug}"
 LLVM_VER="${LLVM_VER:--19}"
 
 REV="HEAD"
@@ -44,7 +47,7 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 	--rev)            REV="$2"; shift 2 ;;
 	--skip-userspace) SKIP_USER=1; shift ;;
-	--skip-kernel)    SKIP_KERN=1; shift ;;
+	--skip-kernel)    SKIP_KERN=1; SKIP_SMOKE=1; shift ;;
 	--skip-smoke)     SKIP_SMOKE=1; shift ;;
 	--skip-sashiko)   SKIP_SASHIKO=1; shift ;;
 	--run-xfstests)   RUN_XFSTESTS=1; shift; XFSTESTS_ARGS=("$@"); break ;;
@@ -69,8 +72,9 @@ if [ "$SKIP_USER" -eq 0 ]; then
 	make clean >/dev/null
 	make all-gcc >/dev/null
 	if command -v shellcheck >/dev/null 2>&1; then
-		shellcheck scripts/sashiko-review.sh scripts/qemu-smoke.sh \
-			scripts/run-xfstests-nvme.sh scripts/dev-pipeline.sh
+		shellcheck -x scripts/sashiko-review.sh scripts/qemu-smoke.sh \
+			scripts/run-xfstests-nvme.sh scripts/dev-pipeline.sh \
+			scripts/qemu-xfstests.sh scripts/configure-debug-kernel.sh
 	fi
 fi
 
@@ -102,20 +106,20 @@ if [ "$SKIP_KERN" -eq 0 ]; then
 	make all-gcc >/dev/null
 fi
 
-# ---- Stage 3: QEMU TCG smoke gate (GCC + LLVM debug kernels) ----
+# ---- Stage 3: QEMU smoke gate (GCC + LLVM debug kernels) ----
 if [ "$SKIP_SMOKE" -eq 0 ]; then
-	banner "Stage 3a: QEMU TCG Smoke Gate — GCC 7.1.8 Debug Kernel"
-	[ -f "$KO_GCC" ] || { echo "FAIL: KO_GCC missing (run without --skip-kernel)" >&2; exit 1; }
+	banner "Stage 3a: QEMU Smoke Gate — GCC $KERNEL Debug Kernel"
+	[ -f "$KO_GCC" ] || { echo "FAIL: KO_GCC missing" >&2; exit 1; }
 	scripts/qemu-smoke.sh "$KDIR_GCC/arch/x86/boot/bzImage" "$KO_GCC"
 
-	banner "Stage 3b: QEMU TCG Smoke Gate — LLVM 7.1.8 Debug Kernel"
-	[ -f "$KO_LLVM" ] || { echo "FAIL: KO_LLVM missing (run without --skip-kernel)" >&2; exit 1; }
+	banner "Stage 3b: QEMU Smoke Gate — LLVM $KERNEL Debug Kernel"
+	[ -f "$KO_LLVM" ] || { echo "FAIL: KO_LLVM missing" >&2; exit 1; }
 	scripts/qemu-smoke.sh "$KDIR_LLVM/arch/x86/boot/bzImage" "$KO_LLVM"
 fi
 
-# ---- Stage 4: Cross-model C-only Sashiko review (Opus 5.5 + GPT-6.2) ----
+# ---- Stage 4: Cross-model C-only Sashiko review ----
 if [ "$SKIP_SASHIKO" -eq 0 ]; then
-	banner "Stage 4: Sashiko C Code Review (models=${SASHIKO_MODELS:-claude,codex}, mix=${SASHIKO_MIX:-both}, dev=${SASHIKO_DEV_MODEL:-gemini})"
+	banner "Stage 4: Sashiko C Code Review (models=${SASHIKO_MODELS:-codex}, dev=${SASHIKO_DEV_MODEL:-claude})"
 	scripts/sashiko-review.sh "$REV"
 	if [[ "$REV" == *..* ]]; then
 		scripts/sashiko-review.sh --check "$REV"

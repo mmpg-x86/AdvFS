@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # qemu-xfstests.sh -- Run xfstests against advfs.ko in QEMU, one VM per test.
 #
-# Needs no root and no KVM. The guest runs from an initramfs, with the host's
+# Needs no root. Uses KVM if there is /dev/kvm. The guest runs from an
+# initramfs, with the host's
 # /usr and the built xfstests tree mounted read-only over 9p. The test and
 # scratch devices are sparse image files that are removed after each test. A
 # crash or a hang only costs the test that caused it.
@@ -14,11 +15,23 @@
 # results-dir/summary.txt has one line per test: result, seconds, test.
 #   pass, fail, notrun   as reported by ./check
 #   crash                the guest died before the test ended
-#   timeout              no result after -t seconds; TCG is slow, so this can
-#                        be a hang or only a slow test. state.txt in the
+#   timeout              no result after -t seconds: a hang or only a slow test,
+#                        above all without KVM. state.txt in the
 #                        test's directory shows what it was doing.
 #   error                the guest could not start the test
+# A "!" behind the test means that the kernel reported a bug, whatever the
+# result was; kernel-bugs.txt in the test's directory has the lines, and
+# console.log.decoded the stack traces with source lines. That includes leaks
+# that kmemleak found, and a lockdep that switched itself off.
+#
+# The exit status is 0 only if every test passed or was not run and no kernel
+# reported a bug.
 set -euo pipefail
+
+ROOT=$(git rev-parse --show-toplevel)
+# shellcheck source=scripts/qemu-lib.sh
+. "$ROOT/scripts/qemu-lib.sh"
+qemu_kvm_group "$0" "$@"
 
 JOBS=16
 LIMIT=300
@@ -38,7 +51,6 @@ done
 shift $((OPTIND - 1))
 [ $# -ge 3 ] || die "usage: $0 [-j VMs] [-t sec] [-s size] [-o dir] <bzImage> <advfs.ko> -g <group> | generic/NNN..."
 
-ROOT=$(git rev-parse --show-toplevel)
 DATA_DIR="${ADVFS_DATA_DIR:-/data-srv/advfs-dev}"
 XFSTESTS_DIR="${XFSTESTS_DIR:-$DATA_DIR/xfstests}"
 BZIMAGE=$(realpath "$1")
@@ -48,6 +60,8 @@ shift 2
 [ -f "$KO" ] || die "missing module: $KO"
 [ -x "$XFSTESTS_DIR/ltp/fsx" ] || die "xfstests is not built in $XFSTESTS_DIR"
 BUILD=${BZIMAGE%/arch/x86/boot/bzImage}
+qemu_accel
+qemu_check_config "$BUILD"
 
 if [ "$1" = -g ]; then
 	[ $# = 2 ] || die "-g takes one group"
@@ -183,6 +197,19 @@ cat /tmp/check.log
 cp /tmp/check.log /out/
 cp -r /tmp/results/. /out/ 2>/dev/null
 echo "$(( $(date +%s) - start ))" > /out/seconds
+# The checks report into the console log, where KERNEL_BUG_PAT finds them
+grep -q "debug_locks: *0" /proc/lockdep_stats 2>/dev/null &&
+    echo "BUG: lockdep switched itself off" > /dev/kmsg
+if [ -f /sys/kernel/debug/kmemleak ]; then
+	# Objects are only reported once they are some seconds old
+	sleep 6; echo scan > /sys/kernel/debug/kmemleak
+	cat /sys/kernel/debug/kmemleak > /out/kmemleak.txt
+	if grep -q '\[advfs\]' /out/kmemleak.txt; then
+		cat /out/kmemleak.txt
+	else
+		rm -f /out/kmemleak.txt
+	fi
+fi
 echo "XFSTESTS_END"
 $B sync
 $B poweroff -f
@@ -191,18 +218,19 @@ chmod +x "$I/init"
 (cd "$I" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -1 > "$WORK/initrd.gz")
 
 run_one() {
-	local t=$1 d v res secs rc=0
+	local t=$1 d v res secs bug="" rc=0
 	d="$OUT/${t//\//-}"
 	v=$(mktemp -d "$WORK/vm.XXXXXX")
 	mkdir -p "$d"
 	echo "$t" > "$d/test"
 	echo "$LIMIT" > "$d/limit"
 	truncate -s "$SIZE" "$v/test.img" "$v/scratch.img"
+	# shellcheck disable=SC2086 # ACCEL is several options
 	timeout -k 5 "$LIMIT" qemu-system-x86_64 \
-		-accel tcg,thread=multi -cpu EPYC-v4 -smp 2 -m 3072 \
+		$ACCEL -smp 2 -m 3072 \
 		-display none -serial "file:$d/console.log" -no-reboot -nic none \
 		-kernel "$BZIMAGE" -initrd "$WORK/initrd.gz" \
-		-append "console=ttyS0 panic=-1 no5lvl nokaslr loglevel=5 rdinit=/init" \
+		-append "console=ttyS0 panic=-1 no5lvl nokaslr loglevel=8 printk.time=1 kmemleak=on rdinit=/init" \
 		-virtfs "local,path=/usr,mount_tag=usr,security_model=none,readonly=on,multidevs=remap" \
 		-virtfs "local,path=$XFSTESTS_DIR,mount_tag=xfstests,security_model=none,readonly=on" \
 		-virtfs "local,path=$d,mount_tag=out,security_model=none" \
@@ -210,6 +238,12 @@ run_one() {
 		-drive "file=$v/scratch.img,format=raw,if=virtio,cache=writeback" \
 		>"$d/qemu.log" 2>&1 || rc=$?
 	rm -rf "$v"
+	if grep -aE "$KERNEL_BUG_PAT" "$d/console.log" > "$d/kernel-bugs.txt"; then
+		bug=" !"
+		qemu_decode "$d/console.log" "$BUILD" "$KO"
+	else
+		rm -f "$d/kernel-bugs.txt"
+	fi
 
 	secs=$(cat "$d/seconds" 2>/dev/null || echo "$LIMIT")
 	if [ -f "$d/seconds" ]; then
@@ -222,10 +256,19 @@ run_one() {
 	elif grep -aq XFSTESTS_START "$d/console.log"; then res=crash; secs=-
 	else res=error; secs=-
 	fi
-	printf '%-8s %5s %s\n' "$res" "$secs" "$t" | tee -a "$OUT/summary.tmp"
+	printf '%-8s %5s %s%s\n' "$res" "$secs" "$t" "$bug" | tee -a "$OUT/summary.tmp"
 }
 export -f run_one
-export OUT WORK SIZE LIMIT BZIMAGE XFSTESTS_DIR
+ACCEL="${QEMU_ACCEL[*]}"
+export OUT WORK SIZE LIMIT BZIMAGE XFSTESTS_DIR BUILD KO ACCEL
+
+{
+	echo "commit $(git describe --always --dirty --abbrev=12)"
+	echo "kernel $BZIMAGE"
+	echo "module $KO $(sha256sum < "$KO" | cut -c1-16)"
+	echo "accel $QEMU_ACCEL_NAME, $JOBS at a time, limit $LIMIT s"
+	echo "xfstests $(git -C "$XFSTESTS_DIR" describe --always 2>/dev/null)"
+} > "$OUT/run.txt"
 
 echo "Running ${#TESTS[@]} tests, $JOBS at a time, results in $OUT"
 printf '%s\n' "${TESTS[@]}" | xargs -P "$JOBS" -I{} bash -c 'run_one {}'
@@ -233,3 +276,8 @@ sort -k3 "$OUT/summary.tmp" > "$OUT/summary.txt"
 rm -f "$OUT/summary.tmp"
 echo "== $(basename "$BUILD"), $(basename "$KO")"
 awk '{ n[$1]++ } END { for (r in n) print n[r], r }' "$OUT/summary.txt" | sort -rn
+if grep -q ' !$' "$OUT/summary.txt"; then
+	echo "Kernel bug reports in:"
+	grep ' !$' "$OUT/summary.txt"
+fi
+! grep -qE '^(fail|crash|timeout|error)| !$' "$OUT/summary.txt"

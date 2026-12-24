@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# qemu-smoke.sh -- Unprivileged QEMU TCG pre-flight smoke gate for advfs.ko.
+# qemu-smoke.sh -- QEMU smoke test for advfs.ko, no root needed.
 #
-# Boots a Linux 7.1+ debug kernel (GCC or LLVM build) in software-emulated
-# QEMU (no KVM, no sudo needed) with a minimal busybox initramfs and two
-# virtual disks, then runs insmod, mount, RW/mkdir/symlink/unlink, remount,
-# advfsdb verify, rmmod, and KASAN/UBSAN/LOCKDEP/Oops dmesg checks.
+# Boots a debug kernel (GCC or LLVM build) in QEMU, with KVM if there is
+# /dev/kvm, with a minimal busybox initramfs and two virtual disks, then runs
+# insmod, mount, RW/mkdir/symlink/unlink, remount, advfsdb verify, rmmod, and
+# KASAN/UBSAN/LOCKDEP/kmemleak/Oops checks.
 #
 # Usage:
 #   scripts/qemu-smoke.sh <bzImage> <advfs.ko> [timeout_sec]
+#
+# The logs stay in $ADVFS_LOG_DIR, by default a new directory in results/:
+# console.log, with source lines in console.log.decoded if the test
+# failed, and run.txt, which says what was tested.
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
@@ -26,7 +30,16 @@ TIMEOUT=${3:-180}
 command -v qemu-system-x86_64 >/dev/null || { echo "qemu-smoke: qemu-system-x86_64 not found" >&2; exit 2; }
 command -v busybox >/dev/null || { echo "qemu-smoke: busybox not found" >&2; exit 2; }
 
+BUILD=${BZIMAGE%/arch/x86/boot/bzImage}
+# shellcheck source=scripts/qemu-lib.sh
+. "$ROOT/scripts/qemu-lib.sh"
+qemu_kvm_group "$0" "$@"
+qemu_accel
+qemu_check_config "$BUILD"
+
 DATA_DIR="${ADVFS_DATA_DIR:-/data-srv/advfs-dev}"
+LOGS=${ADVFS_LOG_DIR:-$DATA_DIR/results/smoke/$(date +%Y%m%d-%H%M%S)-$(basename "$BUILD")}
+mkdir -p "$LOGS"
 mkdir -p "$DATA_DIR/qemu"
 WORK=$(mktemp -d "$DATA_DIR/qemu/smoke.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
@@ -111,8 +124,13 @@ fail() {
 	exit 1
 }
 
-echo "=== AdvFS QEMU TCG Smoke Gate ==="
+echo "=== AdvFS QEMU Smoke Gate ==="
 uname -a
+
+mount -t debugfs debugfs /sys/kernel/debug
+dmesg | grep -q "KernelAddressSanitizer initialized" && echo "ADVFS_CHECKS: KASAN on"
+grep -q "debug_locks: *1" /proc/lockdep_stats && echo "ADVFS_CHECKS: lockdep on"
+[ -f /sys/kernel/debug/kmemleak ] && echo "ADVFS_CHECKS: kmemleak on"
 
 [ -b /dev/vda ] || fail "/dev/vda missing"
 [ -b /dev/vdb ] || fail "/dev/vdb missing"
@@ -120,6 +138,20 @@ uname -a
 # Clear boot banner messages (e.g. "RCU lockdep checking is enabled")
 # so step [7/7] scans only kernel messages emitted during the AdvFS test.
 dmesg -c >/dev/null 2>&1 || true
+
+# Memory that nothing points to any more. Looked at before the module is gone,
+# as the stack traces have no names for its functions afterwards. What the boot
+# left is cleared first, so that everything reported counts.
+leaks() {
+	[ -f /sys/kernel/debug/kmemleak ] || return 0
+	# Objects are only reported once they are some seconds old
+	sleep 6; echo scan > /sys/kernel/debug/kmemleak; sleep 6; echo scan > /sys/kernel/debug/kmemleak
+	cat /sys/kernel/debug/kmemleak > /tmp/leaks
+	[ -s /tmp/leaks ] || return 0
+	cat /tmp/leaks
+	return 1
+}
+[ ! -f /sys/kernel/debug/kmemleak ] || { echo scan > /sys/kernel/debug/kmemleak; echo clear > /sys/kernel/debug/kmemleak; }
 
 echo "[1/7] insmod advfs.ko"
 insmod /advfs.ko || fail "insmod failed"
@@ -162,7 +194,7 @@ n=0; while [ $n -lt 5 ]; do mkdir /mnt/test/loop && rmdir /mnt/test/loop || fail
 [ "$(stat -f -c %f /mnt/test)" = "$free" ] || fail "removed directories leaked space"
 echo "temp-data" > /mnt/test/temp.txt || fail "temp write failed"
 ln -s hello.txt /mnt/test/sym.txt || fail "symlink failed"
-dd if=/dev/zero of=/mnt/test/big.bin bs=4096 count=256 2>/dev/null || fail "1MB write failed"
+dd if=/dev/zero of=/mnt/test/big.bin bs=4096 count=256 conv=fsync 2>/dev/null || fail "1MB write or fsync failed"
 sync
 rm /mnt/test/temp.txt || fail "unlink failed"
 sync
@@ -472,13 +504,18 @@ for f in p1 p3 p5 p6 d/p4; do [ "$(cat /mnt/test/$f)" = "data-$f" ] || fail "con
 umount /mnt/test || fail "last umount failed"
 advfsdb /dev/vda verify || fail "advfsdb verify after replay failed"
 fsck_advfs /dev/vda || fail "fsck_advfs found errors after replay"
+leaks || fail "kmemleak found leaked memory"
 rmmod advfs || fail "rmmod failed"
 
 echo "[7/7] sanitizer dmesg scan"
-SAN_PAT="BUG:|WARNING:|KASAN:|UBSAN:|Oops:|Call Trace:|possible circular locking|inconsistent lock state|general protection|unable to handle|null-ptr-deref"
-if { cat /tmp/dmesg.before; dmesg; } | grep -qE "$SAN_PAT"; then
+# Lockdep stops at its first report: a run is only clean if it is still on
+if [ -f /proc/lockdep_stats ]; then
+	grep -q "debug_locks: *1" /proc/lockdep_stats || fail "lockdep turned itself off"
+fi
+leaks || fail "kmemleak found memory that was still in use at rmmod"
+if { cat /tmp/dmesg.before; dmesg; } | grep -qE "$(cat /bugpat)"; then
 	echo "ADVFS_SMOKE_FAIL: kernel sanitizer/bug output detected"
-	{ cat /tmp/dmesg.before; dmesg; } | grep -E "$SAN_PAT" | head -n 40
+	{ cat /tmp/dmesg.before; dmesg; } | grep -E "$(cat /bugpat)" | head -n 40
 	poweroff -f
 	exit 1
 fi
@@ -487,6 +524,7 @@ echo "ADVFS_SMOKE_PASS"
 poweroff -f
 INITEOF
 chmod +x "$INITRD_DIR/init"
+printf '%s\n' "$KERNEL_BUG_PAT" > "$INITRD_DIR/bugpat"
 
 (cd "$INITRD_DIR" && find . | cpio -o -H newc --quiet | gzip -1 > "$WORK/initrd.cpio.gz")
 
@@ -494,11 +532,16 @@ chmod +x "$INITRD_DIR/init"
 truncate -s 64M "$WORK/disk0.img"
 truncate -s 64M "$WORK/disk1.img"
 
-LOG="$WORK/console.log"
-echo "Booting QEMU TCG ($BZIMAGE + $(basename "$KO_PATH"), timeout ${TIMEOUT}s)..."
+LOG="$LOGS/console.log"
+{
+	echo "commit $(git -C "$ROOT" describe --always --dirty --abbrev=12)"
+	echo "kernel $BZIMAGE"
+	echo "module $KO_PATH $(sha256sum < "$KO_PATH" | cut -c1-16)"
+	echo "accel $QEMU_ACCEL_NAME"
+} > "$LOGS/run.txt"
+echo "Booting QEMU $QEMU_ACCEL_NAME ($BZIMAGE + $(basename "$KO_PATH"), timeout ${TIMEOUT}s)..."
 timeout "$TIMEOUT" qemu-system-x86_64 \
-	-accel tcg,thread=multi \
-	-cpu EPYC-v4 \
+	"${QEMU_ACCEL[@]}" \
 	-smp 4 \
 	-m 4096 \
 	-display none \
@@ -506,18 +549,20 @@ timeout "$TIMEOUT" qemu-system-x86_64 \
 	-no-reboot \
 	-kernel "$BZIMAGE" \
 	-initrd "$WORK/initrd.cpio.gz" \
-	-append "console=ttyS0 panic=-1 no5lvl nokaslr loglevel=4" \
+	-append "console=ttyS0 panic=-1 no5lvl nokaslr loglevel=8 printk.time=1 panic_on_oops=1 kmemleak=on" \
 	-drive "file=$WORK/disk0.img,format=raw,if=virtio,cache=writeback" \
 	-drive "file=$WORK/disk1.img,format=raw,if=virtio,cache=writeback" \
-	>"$WORK/qemu.err" 2>&1 || true
+	>"$LOGS/qemu.log" 2>&1 || true
 
-grep -E '===|\[[0-9]/7\]|ADVFS_SMOKE_|Linux version' "$LOG" || tail -n 50 "$LOG"
+grep -E '===|\[[0-9]/7\]|ADVFS_SMOKE_|ADVFS_CHECKS|Linux version' "$LOG" || tail -n 50 "$LOG"
 
+echo "Logs: $LOGS"
 if grep -q "ADVFS_SMOKE_PASS" "$LOG"; then
-	echo "PASS: QEMU TCG smoke gate clean ($BZIMAGE)"
+	echo "PASS: QEMU $QEMU_ACCEL_NAME smoke gate clean ($BZIMAGE)"
 	exit 0
 fi
 
-echo "FAIL: QEMU TCG smoke gate failed ($BZIMAGE)" >&2
+qemu_decode "$LOG" "$BUILD" "$KO_PATH"
+echo "FAIL: QEMU $QEMU_ACCEL_NAME smoke gate failed ($BZIMAGE)" >&2
 tail -n 60 "$LOG" >&2
 exit 1
