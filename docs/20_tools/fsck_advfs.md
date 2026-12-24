@@ -1,0 +1,515 @@
+# fsck_advfs: check and repair an AdvFS domain
+
+**Audience:** users of AdvFS volumes and developers of the port.
+**Source:** [`tools/fsck/main.c`](../../tools/fsck/main.c),
+[`lib/userspace/advfs_check.c`](../../lib/userspace/advfs_check.c),
+[`lib/userspace/advfs_salvage.c`](../../lib/userspace/advfs_salvage.c).
+
+---
+
+Read [A damaged volume](README.md#a-damaged-volume) before a repair.
+
+## Synopsis
+
+```
+fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...
+fsck_advfs -S directory volume ...
+```
+
+Give all volumes of the domain.  See [Several volumes](#several-volumes).
+
+## Options
+
+| Option | Meaning |
+|--------|---------|
+| `-n` | Check only.  Nothing is written.  This is the default. |
+| `-p`, `-a` | Make the repairs that cannot lose anything. |
+| `-y`, `--repair` | Make all repairs. |
+| `-S dir` | [Copy all files](#copying-files-out) that can be read to `dir`.  The volume is not changed.  Not together with `-p` or `-y`.  `-v` and `--strict` have no effect. |
+| `-v` | Print every message.  Without it, at most 20 messages of one kind are printed in a round. |
+| `--strict` | Leaks make the volume not clean.  With `-p` and `-y`, these are the leaks that are left after the repairs. |
+| `-f` | Accepted and ignored. |
+
+One-letter options can be combined, as in `-fy` or `-nv`.  `-S`, `--repair`
+and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
+`-y` are refused, together or apart.  `-p` and `-a` are the same.
+
+## What is checked
+
+The superblock, the metadata files, the mcells and extent maps, blocks with
+several owners, attributes, extended attributes and ACLs, directories and
+names, link counts, free lists and the storage bitmap.  A journal that needs
+replay is replayed first, in memory.  See
+[When the volume is written](#when-the-volume-is-written).
+
+The index and size of each volume are stored in its volume attributes and in
+the volume table.  They are compared.  If they differ, the storage bitmap and
+the size of the device help to decide which is right.  `-p` and `-y` write it
+to both.  `-p` and `-y` also build a damaged entry of the volume table again,
+if its volume is given and belongs to the domain.
+
+Pages of the journal that are not those of a journal are an error:
+`<n> of <m> pages of the journal are damaged`.  `: the last changes can be
+missing` is added, unless the journal has records and is marked clean.  If
+the journal has to be replayed, `-p` writes nothing, not even the replay, and
+exits with 4: the last changes could be lost for good.  `-y` replays what is
+left and clears these pages.  If the journal is clean, `-p` clears them too.
+Both then say `Cleared the damaged pages of the journal.`
+
+The tag directory stores how many of its pages are used.  If that number is
+too small, the pages behind it are still used, and `-p` and `-y` correct it.
+
+### A damaged tag and a missing domain root
+
+| Message | What the repair does |
+|---------|----------------------|
+| `tag <n> is damaged, its file starts at mcell <p>.<c> on volume <v>` | `-p` and `-y` point the entry of the tag directory to this mcell again. |
+| `the domain root is missing, the volume cannot be mounted` | `-y` writes a new one.  `-p` does not. |
+| `the domain root is missing, and volume <v> of the domain was not given` | None, nothing is written.  Give all volumes.  With a domain root made without that volume, the domain would be mounted without its files. |
+| `the domain root is missing, and volume <v> does not tell its domain` | None, nothing is written. |
+| `the domain root and a part of the tag directory are missing` | None, nothing is written.  Files can be on a volume that was not given.  Save them with `-S`. |
+| `the domain root is missing, and no other volume has a good one` | None, nothing is written and the exit status is 4.  Nothing else knows the UUID that the other volumes need.  Save the files with `-S`. |
+| `volume <v>: its copy of the domain root is damaged, so it cannot be mounted` | `-p` and `-y` write a copy of the domain root of volume 1. |
+| `volume <v>: its copy of the domain root is that of another domain, so it cannot be mounted` | `-y` writes a copy of the domain root of volume 1.  `-p` does not. |
+| `domain root: the magic number is missing` | `-p` and `-y` write the number.  All else in the domain root is good. |
+
+A tag is damaged if its entry in the tag directory is not in use, or leads to
+no valid mcell, but the first mcell of its file is still there.  This holds
+for every file, also for the root directory and the fileset.
+
+- If the entry has another sequence number than the mcell, it is only repaired
+  if a directory has the file.  An mcell of a deleted file can still be there.
+  This condition does not apply to the root directory and the fileset.
+- If two mcells have the same tag and sequence number, the entry is not
+  repaired.
+
+If the file of the root directory or of the fileset cannot be found this way,
+there is no repair.  The message is then
+`tag <n> (root directory) is not in use` or
+`tag <n> (fileset) is not in use`, or the same with `has no valid mcell`.
+
+The domain root is at the start of block 16.  It is missing if it is all
+zeros there.  The new one is made from the attributes of the domain.  Its UUID
+is taken from the copy on another volume.  A UUID is only made from the domain
+id for a domain of one volume.  If these attributes cannot be read, there is no
+repair.
+
+The other volumes of a domain have a copy of the domain root.  The Linux module
+mounts such a volume only if its copy is valid and has the UUID of volume 1.
+
+## Errors and leaks
+
+A line that starts with `[ERR]` is an error.  It can make the file system lose
+or mix up data, or stop.
+
+A line that starts with `[LEAK]` is a leak: space, or a file, that nothing
+refers to.  A crash can leave these behind, and they do no harm.  Leaks do not
+make a volume unclean, unless `--strict` is given.
+
+A file with link count 0, no name and no directory in its attributes
+(`parent` 0 in `advfsdb`) was deleted while it was in use, and the system
+stopped before it was closed.  This is normal on a volume that was not
+unmounted.  It is reported as
+`[LEAK] file <tag> was deleted while it was in use`.  `-p` and `-y` free it.
+
+A file with link count 0 and no name that still has a directory there was not
+deleted: its link count is wrong.  It is reported as `[LEAK] file <tag> has no name`.
+`-p` and `-y` give it a name in `lost+found`, or free it if it is empty.
+
+## The three modes
+
+| | `-n` | `-p` | `-y` |
+|-|------|------|------|
+| Writes the replayed journal | no | yes | yes |
+| Gives leaked space back | no | yes | yes |
+| Puts files without a name into `lost+found` | no | yes | yes |
+| Repairs errors that lose nothing | no | yes | yes |
+| Repairs that can lose something | no | no | yes |
+
+Repairs that lose nothing are, for example, the storage bitmap, free lists,
+the checksum of the domain root, a damaged copy of it on another volume, a
+damaged entry of the tag directory whose file is found, a missing or wrong `.`
+or `..` in a directory, and wrong link counts.  The messages for `.` are
+`directory <n>: "." is tag <m>` and `directory <n> has no "."`.
+
+Repairs that can lose something are, for example, removing a name that points
+to no file, freeing a tag without a valid mcell, cutting a damaged extent map,
+rewriting a damaged header, writing a missing domain root, and replacing a copy
+of the domain root that is that of another domain.
+
+With `-p`, files without a name get the name `#<tag>` in `lost+found`, and
+`lost+found` becomes the directory in their attributes.  If the name is taken,
+it is `#<tag>.<n>`.  Empty ones are freed, and so are those that were deleted
+while in use.
+
+A file whose mode has no valid type is an error that needs `-y`.  `-p` then
+writes no repair, and does not remove the file even if it has no name.  `-y`
+takes it for a file or a directory, going by its content.  If it has no name
+and is empty, `-y` frees it.
+
+If the first pass of `-p` finds anything that needs `-y`, or that has no
+repair, `-p` repairs nothing.  The same is so if the journal cannot be read or
+replayed completely.
+
+`-y` drops a journal that cannot be replayed, and goes on without journal
+records that cannot be applied.
+
+A journal cannot be replayed if, for example, it has lost a page that it needs:
+see [Where the journal ends](advfs-replay.md#where-the-journal-ends).
+
+## When the volume is written
+
+The journal is replayed and the repairs are made in memory.  The repairs are
+made in rounds, and checked again.  `-p` and `-y` write the replayed journal
+and the repairs together, after the check.
+
+Nothing is written, not even the replayed journal, if:
+
+- the domain cannot be checked,
+- there are read errors,
+- the repairs do not come to an end,
+- a volume is missing,
+- there is not enough memory for the check.  `fsck_advfs` then says
+  `Not enough memory.` and exits with 8.
+
+If `-p` finds that more is needed than it may do, it writes the replayed
+journal and no repair.  If the journal could not be replayed completely, or
+has to be replayed and has damaged pages, `-p` writes nothing.
+
+A single repair that fails is taken back.  Errors that have no repair stay.
+Unless one of the cases above applies, the other repairs are written, and the
+exit status is 4.
+
+With read errors the exit status is 8, in every mode.
+
+The line `The volume was not unmounted: replayed <n> transactions.` is printed
+before the check.  It ends with `in memory only` with `-n`, and with `-p` if
+pages of the journal are damaged.  Without these words it still does not say
+that anything was written.  The same holds for lines that end in `repairing`.
+
+Writing is not atomic.  If it is interrupted, part of the changes can be on
+the volume.  Run `fsck_advfs` again.
+
+## Several volumes
+
+Name all volumes of the domain on the command line:
+
+```
+$ fsck_advfs two1.img two2.img
+425 files, 12 directories, 6 other, 15078 of 20480 blocks allocated
+CLEAN
+```
+
+If a volume is not given to a check or a repair, only the superblock is
+checked, nothing is written and the exit status is 8.  The message is
+`Volume <n> of the domain was not given.`, or `the first volume of the domain
+is missing`.  `-S` without a volume other than the first copies
+what it can, reports the files that are not complete, and exits with 4.
+
+If the domain root counts more volumes than the volume table has, nothing is
+repaired and the exit status is 8:
+`the domain has <n> volumes, but only <m> are in the volume table`.
+
+Repairs can write the extent maps of files that have extents on several
+volumes.  A new `lost+found` is made on volume 1.
+
+## Extended attributes and ACLs
+
+The mcells that hold them belong to the file.  Two kinds of damage are
+reported.  Both need `-y`.
+
+| Message | What `-y` does |
+|---------|----------------|
+| `tag <n>: the list of extended attributes <why>` | Ends the list in front of the bad place.  Attributes behind it are lost. |
+| `tag <n>: an extended attribute <why>` | Removes this attribute. |
+
+For the list, `<why>` is one of:
+
+- `has no end`
+- `runs in a circle`
+- `continues in a cell that cannot exist`
+- `continues outside of the BMT`
+- `continues on a damaged BMT page`
+- `continues in the mcell of another file`
+- `continues in an mcell that is in use`
+
+For one attribute, it is one of:
+
+- `is too short`
+- `has a wrong length`
+- `is cut off`
+- `has lost a part of its value`
+
+A read error in the list is reported as a read error, and then nothing is
+repaired.  Names and values themselves are not checked.
+
+## Copying files out
+
+`-S` copies what can be read to a new directory, or to an empty one that
+belongs to the user who runs it.  A symbolic link is refused as the target.
+
+Directories are created with mode 0700.  They get their owner, mode, times,
+extended attributes and ACLs after everything is copied.  If the copy is
+killed, they stay at 0700.
+
+The target directory itself is set to mode 0700 while files are copied.  At the
+end it gets the owner, mode, times and attributes of the root directory of the
+volume.  If the root directory or its attributes are lost, it gets its old mode
+back.
+
+### What is found
+
+- A journal that needs replay is replayed in memory.
+- If the tag of the root directory is damaged, the root directory is looked
+  for by its mcell.
+- Of directories without a name, the outermost one is copied first, so that
+  what is in it keeps its place.
+- These go to `lost+found` in the target:
+  - files without a name, or below a lost directory,
+  - files whose tag was cleared, if they were not deleted,
+  - files that have lost their attributes but still have blocks,
+  - a file or directory whose name exists already in its directory,
+  - directories more than 512 levels deep.
+- If the target already has a `lost+found` from the volume, the name is
+  `lost+found.1`, `lost+found.2` and so on.
+- A file in `lost+found` is named `#<tag>`.  If that name is taken, numbers
+  that tell the files apart are added.
+- Files that were deleted while in use are not copied.  Other files without a
+  name are, also with link count 0.
+- A file with a size that is not possible is reported.  The other files are
+  still copied.
+
+### What is restored
+
+- Owners are restored only for root.
+- Set-user-ID and set-group-ID bits are never restored, and neither is the
+  attribute `security.capability`.  The volume can come from a system that is
+  not trusted.  The sticky bit is restored,
+  and the set-gid bit of directories, which only passes on the group.  If the
+  system refuses that bit, the rest of the mode is set and this is reported.
+- Of the other extended attributes, only `user.*` and the ACLs
+  `system.posix_acl_*` are copied, but not `user.overlay.*`.  All others, such
+  as `trusted.*` and the rest of `security.*`, are never restored, also for
+  root.  They are counted as attributes that were not copied.
+- Hard links are kept, going by the link count of the file.  If a link cannot
+  be made, a copy is made and reported.  The same is so for a second name of a
+  regular file whose link count is wrong.
+- These attributes and ACLs are copied for files and directories, if the
+  target file system takes them.  Those that were not copied are counted and
+  reported for each file, with a reason.  The reason for an attribute that is
+  never restored is `Operation not permitted`.
+- For symbolic links and pipes, extended attributes are not copied but
+  reported.  Copying them works on Linux only.
+- Device nodes and sockets are left out and reported.
+- If the type in the mode is not valid, or is that of a special file that has
+  blocks, the content decides: the entry is copied as a file or a directory,
+  and this is reported.
+
+### What is reported
+
+Besides the messages about single files, these say that something can be
+missing:
+
+| Message | Meaning |
+|---------|---------|
+| `The journal cannot be used: the last changes can be missing.` | The journal was not replayed. |
+| `<n> of <m> pages of the journal are damaged: the last changes can be missing.` | These pages were overwritten. |
+| `The journal cannot be used completely: the last changes can be missing.` | Some journal records could not be applied. |
+| `BMT page <n> of volume <v> cannot be used: files can be missing.` | The page cannot be read or is damaged. |
+| `The BMT of volume <v> <why>: files can be missing.` | The map of the BMT is damaged. |
+| `Tag directory page <n> cannot be read: files can be missing.` | Read error. |
+| `Tag directory page <n> is damaged: files can be missing.` | The header of the page is wrong. |
+| `Nothing in the journal can be read: the last changes can be missing.` | No page of it holds a record that can be read. |
+
+Some messages about single files:
+
+| Message | Meaning |
+|---------|---------|
+| `the target of the link is cut off` | The symbolic link was made with a shorter target. |
+| `not complete: a file with size <n> and <m> pages is not possible here` | The target refused the size or a position in the file. |
+| `the size is lost, the copy has all pages` | The stored size is negative. |
+| `the file is lost` | A name leads to a file that cannot be read. |
+| `the file is lost, and so is its name` | A tag in use leads to no file, and no name of it was found. |
+| `another name of a directory that is copied already` | The directory is copied once. |
+| `not complete: the file <why>` | The map of the file is damaged. |
+| `<n> pages could not be read` | They are holes in the copy. |
+| `extended attributes are lost` | The attributes are damaged. |
+
+If set-id bits or capabilities were left out, a line says for how many files.
+This does not count as a problem.  The last line is
+`<n> files copied, <m> problems`.  `, stopped early` is added if the copy
+could not be finished, for example because the target is full.
+
+## Examples
+
+A clean volume:
+
+```
+$ fsck_advfs x.img
+115 files, 4 directories, 1 other, 448 of 8192 blocks allocated
+CLEAN
+```
+
+A volume that was not unmounted:
+
+```
+$ fsck_advfs c.img
+The volume was not unmounted: replayed 2 transactions in memory only.
+329 files, 96 directories, 3 other, 1673 of 32768 blocks allocated
+CLEAN
+```
+
+With `-p`, when the journal was all there was to do:
+
+```
+$ fsck_advfs -p c.img
+The volume was not unmounted: replayed 2 transactions.
+329 files, 96 directories, 3 other, 1673 of 32768 blocks allocated
+CLEAN: the journal was replayed, nothing else to fix
+```
+
+With `-p`, when more is needed than `-p` may do:
+
+```
+$ fsck_advfs -p d.img
+The volume was not unmounted: replayed 2 transactions.
+[ERR]  volume 1: the header of BMT page 19 is damaged
+329 files, 96 directories, 3 other, 1673 of 32768 blocks allocated
+NOT CLEAN: some repairs can lose data, so nothing but the journal was repaired.  Use -y to make all of them, or -S first to save the files.
+```
+
+A leak:
+
+```
+$ fsck_advfs l.img
+[LEAK] volume 1: blocks 5000-5000 are allocated, but nothing uses them
+115 files, 4 directories, 1 other, 449 of 8192 blocks allocated
+CLEAN: 1 leaks, "fsck_advfs -p" frees the space or puts the files in lost+found
+
+$ fsck_advfs -p l.img
+[LEAK] volume 1: blocks 5000-5000 are allocated, but nothing uses them: repairing
+Checking again after the repairs.
+115 files, 4 directories, 1 other, 448 of 8192 blocks allocated
+1 repairs written.
+CLEAN: repaired
+```
+
+A file that was deleted while it was in use, on a volume that was not
+unmounted:
+
+```
+$ fsck_advfs crash.img
+The volume was not unmounted: replayed 2 transactions in memory only.
+[LEAK] file 3 was deleted while it was in use
+330 files, 96 directories, 3 other, 1674 of 32768 blocks allocated
+CLEAN: 1 leaks, "fsck_advfs -p" frees the space or puts the files in lost+found
+
+$ fsck_advfs -p crash.img
+The volume was not unmounted: replayed 2 transactions.
+[LEAK] file 3 was deleted while it was in use: repairing
+Checking again after the repairs.
+[LEAK] volume 1: BMT page 0 has 1 mcells without owner: repairing
+[LEAK] volume 1: blocks 944-944 are allocated, but nothing uses them: repairing
+329 files, 96 directories, 3 other, 1673 of 32768 blocks allocated
+3 repairs written.
+CLEAN: repaired
+```
+
+A damaged extended attribute:
+
+```
+$ fsck_advfs -y a.img
+[ERR]  tag 4: an extended attribute has a wrong length: repairing
+Checking again after the repairs.
+209 files, 6 directories, 3 other, 1463 of 32768 blocks allocated
+1 repairs written.
+CLEAN: repaired
+```
+
+Copying out as a user who is not root.  Tag 7 has a `trusted.` attribute, which
+`-S` never copies:
+
+```
+$ fsck_advfs -S saved k.img
+"d" (tag 7): 1 of 1 extended attributes not copied: Operation not permitted
+"node" (tag 312): special file left out (mode 20644, device 10052c)
+Set-id bits or capabilities of 1 files were left out.
+211 files copied, 2 problems
+```
+
+A file without a name:
+
+```
+$ fsck_advfs -p n.img
+[LEAK] file 3 has no name: repairing
+Checking again after the repairs.
+115 files, 5 directories, 1 other, 449 of 8192 blocks allocated
+1 repairs written.
+CLEAN: repaired
+```
+
+Damage that needs `-y`:
+
+```
+$ fsck_advfs -p b.img
+[ERR]  tag 4: wrong file type in mode 30644
+[ERR]  volume 1: blocks 128-135 are in use, but marked free: repairing
+Checking again after the repairs.
+[ERR]  tag 4: wrong file type in mode 30644
+115 files, 4 directories, 1 other, 448 of 8192 blocks allocated
+NOT CLEAN: some repairs can lose data, so nothing was repaired.  Use -y to make all of them, or -S first to save the files.
+
+$ fsck_advfs -S saved b.img
+"readme.txt" (tag 4): the file type is lost, this looks like a file
+116 files copied, 1 problems
+
+$ fsck_advfs -y b.img
+[ERR]  tag 4: wrong file type in mode 30644: repairing
+[ERR]  volume 1: blocks 128-135 are in use, but marked free: repairing
+Checking again after the repairs.
+115 files, 4 directories, 1 other, 448 of 8192 blocks allocated
+2 repairs written.
+CLEAN: repaired
+```
+
+In the `-p` run, the line that ends in `repairing` was tried in memory only.
+
+Not an AdvFS volume:
+
+```
+$ fsck_advfs zero.img
+fsck_advfs: zero.img: this is not an AdvFS volume
+```
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Clean.  Also: only leaks, without `--strict`. |
+| 1 | Errors or leaks were repaired. |
+| 4 | Errors are left.  With `--strict`, also: leaks are left. |
+| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of the domain is missing, or not enough memory. |
+| 16 | Wrong usage. |
+
+`-p` or `-y` exit with 0 if the journal replay was all there was to do, even
+though the volume was written.
+
+With `-S`, the codes are:
+
+| Code | Meaning |
+|------|---------|
+| 0 | No problems.  Set-id bits and capabilities that were left out do not count. |
+| 4 | Something is missing or incomplete, or was not restored. |
+| 8 | The copy could not start or was stopped: the volume cannot be opened, the target cannot be used or is not empty, the target is full or cannot be written, or not enough memory. |
+| 16 | Wrong usage. |
+
+## Limits
+
+- `-p` and `-y` are refused while another program is changing the volume:
+  `<volume>: another program is changing it`.  The exit status is 8.
+- A volume that is in use can be checked with `-n`.  The report can then be
+  wrong, and `fsck_advfs` says so.  `-p` and `-y` refuse it.  See
+  [the limits](README.md#limits) for how this is noticed.
+- A volume whose metadata areas overlap is not repaired.  Copy the files out
+  with `-S`.
+- Domains with more than two volumes have not been tested.
