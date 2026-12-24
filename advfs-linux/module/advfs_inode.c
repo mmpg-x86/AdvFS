@@ -1763,6 +1763,20 @@ int advfs_store_inode(struct inode *inode)
 	 * inode */
 	mutex_lock(&ii->xt_lock);
 
+	/* A crash after the commit must not show what was in new blocks
+	 * before, so what the file has for them goes to disk first. A file
+	 * that is written all the time gets new ones meanwhile; the map cannot
+	 * say on disk that they are not written yet, so there is a limit. */
+	for (i = 0; i < 3 && !RB_EMPTY_ROOT(&ii->pending) &&
+	    (mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+	    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK)); i++) {
+		mutex_unlock(&ii->xt_lock);
+		err = filemap_write_and_wait(inode->i_mapping);
+		if (err)
+			mapping_set_error(inode->i_mapping, err);
+		mutex_lock(&ii->xt_lock);
+	}
+
 	/* Before the map, so that no crash leaves the file with blocks that
 	 * the allocator would give to another one */
 	err = advfs_pending_commit(inode);

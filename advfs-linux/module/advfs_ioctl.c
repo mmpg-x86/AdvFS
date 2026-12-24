@@ -14,6 +14,7 @@
  */
 
 #include "advfs_internal.h"
+#include <linux/writeback.h>
 #include <linux/overflow.h>
 #include <linux/mount.h>
 
@@ -1324,8 +1325,7 @@ static long advfs_ioctl_fitrim(struct file *file,
 
 /*
  * Shut the filesystem down, with the interface that XFS has for it and that
- * ext4, f2fs and others took over. Commits are on disk when they return, so
- * there is no difference between the two modes that do not write the data.
+ * ext4, f2fs and others took over. Commits are on disk when they return.
  */
 static long advfs_ioctl_goingdown(struct super_block *sb, __u32 __user *arg)
 {
@@ -1343,6 +1343,12 @@ static long advfs_ioctl_goingdown(struct super_block *sb, __u32 __user *arg)
 		advfs_shutdown(sb);
 		return bdev_thaw(sb->s_bdev);
 	case ADVFS_GOING_LOGFLUSH:
+		/* Changes of attributes and sizes only get into the log when
+		 * the inode is written */
+		down_read(&sb->s_umount);
+		sync_inodes_sb(sb);
+		up_read(&sb->s_umount);
+		fallthrough;
 	case ADVFS_GOING_NOLOGFLUSH:
 		advfs_shutdown(sb);
 		return 0;
