@@ -910,18 +910,18 @@ static struct advfs_volume *
 advfs_find_most_full(struct advfs_sb_info *sbi)
 {
 	struct advfs_volume *worst = NULL;
-	int worst_free = INT_MAX;
+	int64_t worst_free = S64_MAX;
 	uint32_t active = 0, i;
 
 	for (i = 0; i < sbi->max_vd_index; i++) {
 		struct advfs_volume *vol = &sbi->vols[i];
-		int free_cnt;
+		int64_t free_cnt;
 
 		if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
 			continue;
 
 		active++;
-		free_cnt = atomic_read(&vol->free_clusters);
+		free_cnt = atomic64_read(&vol->free_clusters);
 		if (free_cnt < worst_free) {
 			worst_free = free_cnt;
 			worst = vol;
@@ -948,7 +948,7 @@ advfs_balance_converged(struct advfs_sb_info *sbi, int threshold_pct)
 		if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
 			continue;
 
-		total_free += atomic_read(&vol->free_clusters);
+		total_free += atomic64_read(&vol->free_clusters);
 		active++;
 	}
 
@@ -966,7 +966,7 @@ advfs_balance_converged(struct advfs_sb_info *sbi, int threshold_pct)
 		if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
 			continue;
 
-		delta = (int64_t)atomic_read(&vol->free_clusters) - avg;
+		delta = atomic64_read(&vol->free_clusters) - avg;
 		if (delta < 0)
 			delta = -delta;
 		if (delta * 100 > avg * threshold_pct)
@@ -1007,13 +1007,13 @@ static long advfs_ioctl_balance(struct super_block *sb,
 		for (i = 0; i < sbi->max_vd_index; i++) {
 			if (READ_ONCE(sbi->vols[i].state) != ADVFS_VDS_ACTIVE)
 				continue;
-			avg += atomic_read(&sbi->vols[i].free_clusters);
+			avg += atomic64_read(&sbi->vols[i].free_clusters);
 			active++;
 		}
-		avg = div_s64(avg, active) - atomic_read(&src->free_clusters);
+		avg = div_s64(avg, active) - atomic64_read(&src->free_clusters);
 		if (avg <= 0)
 			break;
-		budget = left = avg;
+		budget = left = min_t(int64_t, avg, U32_MAX);
 
 		err = advfs_migrate(sb, src, &left);
 		if (err == -EINTR)

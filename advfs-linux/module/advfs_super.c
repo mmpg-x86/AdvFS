@@ -82,8 +82,9 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 			total_blks += (uint64_t)vol->total_clusters *
 			    vol->stg_cluster / (ADVFS_PGSZ / 512);
 			{
-				int free_c = atomic_read(&vol->free_clusters) +
-				    atomic_read(&vol->freeing);
+				int64_t free_c =
+				    atomic64_read(&vol->free_clusters) +
+				    atomic64_read(&vol->freeing);
 
 				/* Clamp to >=0: transient negative from
 				 * concurrent atomic_sub is possible. */
@@ -113,7 +114,7 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 		int err;
 
 		err = advfs_meta_statfs(sbi, min_t(uint64_t, buf->f_bavail,
-		    max(atomic_read(&advfs_vol1(sbi)->free_clusters), 0)),
+		    max(atomic64_read(&advfs_vol1(sbi)->free_clusters), 0)),
 		    &files, &ffree);
 		if (err)
 			return err;
@@ -533,23 +534,23 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 				break;
 			}
 
-			real_clusters = (uint32_t)(
+			real_clusters = min_t(uint64_t, U32_MAX,
 			    bdev_nr_bytes(bdev) / ADVFS_PGSZ);
 			if (vol->total_clusters > real_clusters) {
 				uint32_t used = vol->total_clusters -
-				    atomic_read(&vol->free_clusters);
+				    atomic64_read(&vol->free_clusters);
 
 				vol->total_clusters = real_clusters;
-				atomic_set(&vol->free_clusters,
+				atomic64_set(&vol->free_clusters,
 				    (used < real_clusters) ?
 				    real_clusters - used : 0);
 			}
 		}
 
 		advfs_info(sb, "volume %u (%s): BMT pages=%u SBM=%u "
-		    "clusters=%u/%u\n",
+		    "clusters=%lld/%u\n",
 		    on_disk_vd_index, path, vol->bmt.pages, vol->sbm_blk,
-		    atomic_read(&vol->free_clusters),
+		    (long long)atomic64_read(&vol->free_clusters),
 		    vol->total_clusters);
 	}
 
@@ -892,24 +893,24 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			 * (review G3/G5). SBM may have more bits than
 			 * real clusters (padding to page boundary).
 			 */
-			real_clusters = (uint32_t)(bdev_nr_bytes(
-			    v1->bdev) / ADVFS_PGSZ);
+			real_clusters = min_t(uint64_t, U32_MAX,
+			    bdev_nr_bytes(v1->bdev) / ADVFS_PGSZ);
 			if (v1->total_clusters > real_clusters) {
 				uint32_t used = v1->total_clusters -
-				    atomic_read(&v1->free_clusters);
+				    atomic64_read(&v1->free_clusters);
 
 				advfs_info(sb,
 				    "SBM has %u clusters, volume has %u"
 				    " — capping\n",
 				    v1->total_clusters, real_clusters);
 				v1->total_clusters = real_clusters;
-				atomic_set(&v1->free_clusters,
+				atomic64_set(&v1->free_clusters,
 				    (used < real_clusters) ?
 				    real_clusters - used : 0);
 			}
-			advfs_info(sb, "SBM: %u total, %u free clusters\n",
+			advfs_info(sb, "SBM: %u total, %lld free clusters\n",
 			    v1->total_clusters,
-			    atomic_read(&v1->free_clusters));
+			    (long long)atomic64_read(&v1->free_clusters));
 		}
 	}
 

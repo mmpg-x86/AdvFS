@@ -418,7 +418,7 @@ static int sbm_scan_add(struct advfs_volume *vol, uint32_t start, uint32_t end)
 		return -ENOMEM;
 	fr->start = start;
 	fr->count = end - start;
-	atomic_add(fr->count, &vol->free_clusters);
+	atomic64_add(fr->count, &vol->free_clusters);
 	free_run_insert(vol, fr);
 	return 0;
 }
@@ -434,7 +434,7 @@ int advfs_sbm_init(struct advfs_volume *vol)
 	vol->sbm_tree = RB_ROOT;
 	vol->sbm_addr_tree = RB_ROOT;
 	vol->total_clusters = 0;
-	atomic_set(&vol->free_clusters, 0);
+	atomic64_set(&vol->free_clusters, 0);
 
 	/* The bitmap has bits for more blocks than there are. A volume can
 	 * also be formatted smaller than its device. */
@@ -511,11 +511,11 @@ int advfs_vol_reserve(const struct advfs_volume *vol)
 }
 
 /* Free space for data, without waiting for locks */
-static int vol_data_room(const struct advfs_volume *vol)
+static int64_t vol_data_room(const struct advfs_volume *vol)
 {
 	if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
 		return 0;
-	return atomic_read(&vol->free_clusters) -
+	return atomic64_read(&vol->free_clusters) -
 	    advfs_vol_reserve(vol);
 }
 
@@ -530,15 +530,15 @@ struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi,
 {
 	struct advfs_volume *best = near ? advfs_extent_volume(sbi, near) :
 	    NULL;
-	int best_free = 0;
+	int64_t best_free = 0;
 	uint32_t i;
 
-	if (best && vol_data_room(best) >= (int)count)
+	if (best && vol_data_room(best) >= count)
 		return best;
 	best = NULL;
 
 	for (i = 0; i < sbi->max_vd_index; i++) {
-		int room = vol_data_room(&sbi->vols[i]);
+		int64_t room = vol_data_room(&sbi->vols[i]);
 
 		if (room > best_free) {
 			best_free = room;
@@ -655,7 +655,7 @@ static void sbm_tree_add(struct advfs_volume *vol, struct advfs_free_run *fr,
 		kfree(fr);
 	} else {
 		free_run_insert(vol, fr);
-		atomic_add(count, &vol->free_clusters);
+		atomic64_add(count, &vol->free_clusters);
 	}
 	mutex_unlock(&vol->sbm_lock);
 }
@@ -686,7 +686,7 @@ again:
 		mutex_unlock(&vol->sbm_lock);
 		return -ENOSPC;
 	}
-	if (!meta && (int64_t)atomic_read(&vol->free_clusters) - count <
+	if (!meta && atomic64_read(&vol->free_clusters) - count <
 	    advfs_vol_reserve(vol)) {
 		mutex_unlock(&vol->sbm_lock);
 		return -ENOSPC;
@@ -719,7 +719,7 @@ again:
 		fr->count -= count;
 		free_run_insert(vol, fr);
 	}
-	WARN_ON_ONCE(atomic_sub_return(count, &vol->free_clusters) < 0);
+	WARN_ON_ONCE(atomic64_sub_return(count, &vol->free_clusters) < 0);
 
 	mutex_unlock(&vol->sbm_lock);
 	return 0;

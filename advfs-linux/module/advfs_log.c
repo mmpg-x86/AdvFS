@@ -534,7 +534,7 @@ static void advfs_log_give(struct list_head *freed)
 
 	list_for_each_entry_safe(r, next, freed, list) {
 		advfs_extent_discard_give(r->vol, r->start, r->count);
-		atomic_sub(r->count, &r->vol->freeing);
+		atomic64_sub(r->count, &r->vol->freeing);
 		kfree(r);
 	}
 }
@@ -597,7 +597,7 @@ void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
 	r->vol = vol;
 	r->start = start;
 	r->count = count;
-	atomic_add(count, &vol->freeing);
+	atomic64_add(count, &vol->freeing);
 
 	advfs_log_lock(sbi);
 	list_add_tail(&r->list, &j->freed);
@@ -613,12 +613,13 @@ void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
 bool advfs_log_get_freed(struct advfs_sb_info *sbi, struct advfs_volume *vol,
     int *tries)
 {
-	uint32_t i, freeing = 0;
+	int64_t freeing = 0;
+	uint32_t i;
 
 	if (vol)
-		freeing = atomic_read(&vol->freeing);
+		freeing = atomic64_read(&vol->freeing);
 	for (i = 0; !vol && i < sbi->max_vd_index; i++)
-		freeing += atomic_read(&sbi->vols[i].freeing);
+		freeing += atomic64_read(&sbi->vols[i].freeing);
 	if (!freeing || !*tries || READ_ONCE(sbi->journal.failed))
 		return false;
 	(*tries)--;

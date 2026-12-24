@@ -300,8 +300,8 @@ struct advfs_volume {
 	uint32_t		stg_cluster;	/* 512B blocks per SBM bit */
 	uint32_t		vd_blk_cnt;	/* formatted size in pages, 0 = unknown */
 	uint32_t		total_clusters;
-	atomic_t		free_clusters;	/* R6: atomic for lockless read */
-	atomic_t		freeing;	/* free once a commit is on
+	atomic64_t		free_clusters;	/* R6: atomic for lockless read */
+	atomic64_t		freeing;	/* free once a commit is on
 						 * disk, on journal.freed */
 	uint32_t		trimming;	/* a piece of a run with that
 						 * many pages is out of the
