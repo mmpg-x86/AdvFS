@@ -955,6 +955,7 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		/* Update RBMT cell 3 with the new log extent */
 		rbmt2 = kmalloc(sizeof(*rbmt2), GFP_KERNEL);
 		if (!rbmt2) {
+			advfs_extent_free(sbi->sb, log_blk, log_pgs);
 			j->active = false;
 			return -ENOMEM;
 		}
@@ -962,6 +963,7 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		rc = advfs_bmt_read_page(&lv->io, MSFS_RESERVED_BLKS, rbmt2);
 		if (rc != ADVFS_E_OK) {
 			kfree(rbmt2);
+			advfs_extent_free(sbi->sb, log_blk, log_pgs);
 			j->active = false;
 			return -EIO;
 		}
@@ -978,11 +980,8 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 			    ADVFS_W32(ADVFS_XTNT_TERM);
 		}
 
-		if (!lv->io.write) {
-			kfree(rbmt2);
-			j->active = false;
-			return 0;
-		}
+		/* If this fails nobody knows whether the page is on disk with
+		 * the log in it, so the blocks stay allocated */
 		rc = lv->io.write(lv->io.ctx,
 		    (uint64_t)MSFS_RESERVED_BLKS * ADVFS_PGSZ,
 		    rbmt2, sizeof(*rbmt2));

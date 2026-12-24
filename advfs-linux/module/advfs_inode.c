@@ -857,7 +857,8 @@ static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
 
 	rcu_assign_pointer(ii->xt, map);
 	advfs_map_changed(ii, first);
-	ii->map_odd = false;
+	/* The start is as it was, the rest is in order */
+	ii->map_odd = map->e[0].bfPage != 0;
 	/* After the map: who sees the new number sees the new map */
 	smp_store_release(&ii->xt_gen, ii->xt_gen + 1);
 	*cut = old;
@@ -1001,7 +1002,8 @@ static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
 	rcu_assign_pointer(ii->xt, map);
 	/* All of it: the moves go through the map from the start */
 	advfs_map_changed(ii, 0);
-	ii->map_odd = false;
+	/* The start is as it was, the rest is in order */
+	ii->map_odd = map->e[0].bfPage != 0;
 	smp_store_release(&ii->xt_gen, ii->xt_gen + 1);
 	*was = old;
 	return 0;
