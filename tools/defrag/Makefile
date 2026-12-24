@@ -2,7 +2,7 @@
 # tools/defrag standalone Makefile, for Linux only
 CC     ?= cc
 CFLAGS ?= -std=c99 -Wall -Wextra -Werror
-override CFLAGS += -D_GNU_SOURCE
+override CFLAGS += -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
 PROG   = defrag_advfs
 
 .PHONY: all clean
