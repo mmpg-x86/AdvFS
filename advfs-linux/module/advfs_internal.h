@@ -651,6 +651,7 @@ struct inode *advfs_iget_unlinked(struct super_block *sb, advfs_tag_t tag);
 void advfs_evict_inode(struct inode *inode);
 int advfs_write_inode(struct inode *inode, struct writeback_control *wbc);
 int advfs_store_inode(struct inode *inode);
+int advfs_store_inode_free(struct inode *inode, struct list_head *freed);
 int advfs_log_attr(struct inode *inode, struct advfs_ftx_handle *parent);
 void advfs_stat_times(advfs_fs_stat_t *fst, struct timespec64 atime,
     struct timespec64 mtime, struct timespec64 ctime);
@@ -804,6 +805,28 @@ struct advfs_run {
 };
 #define ADVFS_RUN_BATCH		(FTX_MAX_PINS - 1)
 
+/*
+ * What the transaction for an extent map can take along: runs that the map
+ * is new to, runs that it has lost, and mcells that it does not need any more.
+ * With the two mcells of the map that is at most 14 pages and 27 records.
+ */
+#define ADVFS_SET_RUNS		8
+#define ADVFS_SET_PAGES		4
+#define ADVFS_CLEAR_RUNS	14
+#define ADVFS_CLEAR_PAGES	5
+#define ADVFS_CLEAR_CELLS	3
+
+/* Runs, each on one page of the SBM, that are to go into one transaction */
+struct advfs_bits {
+	uint32_t		max_runs, max_pages;
+	uint32_t		runs, pages;
+	const struct advfs_volume *vol;	/* of the last run */
+	uint32_t		page;
+};
+bool advfs_bits_add(struct advfs_bits *b, const struct advfs_volume *vol,
+    uint32_t start);
+uint32_t advfs_sbm_last_chunk(uint32_t start, uint32_t count);
+
 uint32_t advfs_sbm_chunk(uint32_t start, uint32_t count);
 int advfs_extent_set_bits(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *parent, struct advfs_volume *vol,
@@ -874,8 +897,6 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
     uint32_t *budget);
 int advfs_shrink(struct inode *inode, loff_t size);
-/* Runs that are freed with the file in one transaction */
-#define ADVFS_DELETE_RUNS	6
 int advfs_delete_orphans(struct super_block *sb);
 int advfs_extent_clear_runs(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *parent, struct list_head *runs);

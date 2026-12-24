@@ -217,6 +217,40 @@ int advfs_pending_commit(struct inode *inode)
 }
 
 /*
+ * If the pending blocks are so few that their bits can be set by the
+ * transaction that writes the map, put them into runs, which has room for
+ * ADVFS_SET_RUNS, and return how many there are. Otherwise 0.
+ */
+static uint32_t advfs_pending_few(struct inode *inode, struct advfs_run *runs)
+{
+	struct advfs_bits bits = {
+		.max_runs = ADVFS_SET_RUNS, .max_pages = ADVFS_SET_PAGES,
+	};
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct rb_node *node;
+
+	for (node = rb_first(&ii->pending); node; node = rb_next(node)) {
+		const struct advfs_pending *p =
+		    rb_entry(node, struct advfs_pending, node);
+		struct advfs_volume *vol = advfs_extent_volume(
+		    ADVFS_SB(inode->i_sb), p->vd_index);
+		uint32_t off, n;
+
+		for (off = 0; off < p->count; off += n) {
+			struct advfs_run *r = &runs[bits.runs];
+
+			if (!vol || !advfs_bits_add(&bits, vol, p->start + off))
+				return 0;
+			n = advfs_sbm_chunk(p->start + off, p->count - off);
+			r->vol = vol;
+			r->start = p->start + off;
+			r->count = n;
+		}
+	}
+	return bits.runs;
+}
+
+/*
  * What becomes of the blocks that map has for pages first to last - 1, and
  * that the file has lost: pending ones go back to the allocator at once, the others
  * are added to runs. Returns their number, both kinds. Nobody may be using
@@ -289,6 +323,62 @@ static void advfs_forget_runs(struct list_head *runs)
 	INIT_LIST_HEAD(runs);
 }
 
+/* Whether the transaction that writes the map can free all of the runs */
+static bool advfs_runs_few(const struct list_head *runs)
+{
+	struct advfs_bits bits = {
+		.max_runs = ADVFS_CLEAR_RUNS, .max_pages = ADVFS_CLEAR_PAGES,
+	};
+	const struct advfs_run *r;
+
+	list_for_each_entry(r, runs, list)
+		if (!advfs_bits_add(&bits, r->vol, r->start))
+			return false;
+	return true;
+}
+
+/* Every step looks at all mcells of the map. With more entries than this it
+ * is better to lose blocks if there is a crash. */
+#define ADVFS_STEP_XTNTS	(1U << 15)
+
+/*
+ * Pages first to end - 1 are to be taken out of the map, from the end on and
+ * in steps that each fit into one transaction. Returns where the next step
+ * starts. Called with xt_lock.
+ */
+static uint32_t advfs_cut_from(struct advfs_inode_info *ii, uint32_t first,
+    uint32_t end)
+{
+	struct advfs_bits bits = {
+		.max_runs = ADVFS_CLEAR_RUNS, .max_pages = ADVFS_CLEAR_PAGES,
+	};
+	struct advfs_sb_info *sbi = ADVFS_SB(ii->vfs_inode.i_sb);
+	const struct advfs_xt_map *map = advfs_xt_locked(ii);
+	uint32_t i;
+
+	if (!map || map->count > ADVFS_STEP_XTNTS)
+		return first;
+
+	for (i = map->count - 1; i-- > 0; ) {
+		const advfs_kern_extent_t *e = &map->e[i];
+		uint32_t from = max(e->bfPage, first);
+		uint32_t to = min(e[1].bfPage, end);
+
+		if (e[1].bfPage <= first)
+			break;
+		while (advfs_vdblk_mapped(e->vdBlk) && from < to) {
+			uint32_t n = advfs_sbm_last_chunk(e->vdBlk +
+			    (from - e->bfPage), to - from);
+
+			if (!advfs_bits_add(&bits, advfs_extent_volume(sbi,
+			    e->vdIndex), e->vdBlk + (to - n - e->bfPage)))
+				return to;
+			to -= n;
+		}
+	}
+	return first;
+}
+
 static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
     uint32_t end, uint32_t hole, struct advfs_xt_map **cut);
 
@@ -328,11 +418,10 @@ static int advfs_delete_commit(struct inode *inode, struct list_head *runs)
 static int advfs_delete_inode(struct inode *inode)
 {
 	struct advfs_inode_info *ii = ADVFS_I(inode);
-	struct advfs_cell_ref xtra = { ii->xtra_vd, ii->xtra_mcid };
 	struct advfs_xt_map *cut;
 	struct advfs_run *r;
 	LIST_HEAD(runs);
-	uint32_t n = 0;
+	uint32_t from;
 	int err;
 
 	if (S_ISDIR(inode->i_mode)) {
@@ -341,27 +430,30 @@ static int advfs_delete_inode(struct inode *inode)
 			return err;
 	}
 
-	mutex_lock(&ii->xt_lock);
-	err = advfs_extent_replace(ii, 0, UINT_MAX, 0, &cut);
-	if (cut)
-		advfs_drop_blocks(inode, cut, 0, UINT_MAX, &runs);
-	mutex_unlock(&ii->xt_lock);
-	kvfree(cut);
-	if (err)
-		return err;
-	list_for_each_entry(r, &runs, list)
-		n++;
+	/* What does not fit into the last transaction goes before it */
+	do {
+		bool last;
 
-	/* What does not fit one transaction: first a file without blocks */
-	if (n > ADVFS_DELETE_RUNS || advfs_cell_set(&xtra)) {
-		i_size_write(inode, 0);
-		err = advfs_store_inode(inode);
-		if (!err)
-			advfs_free_runs(inode, &runs);
-		advfs_forget_runs(&runs);
+		mutex_lock(&ii->xt_lock);
+		from = advfs_cut_from(ii, 0, UINT_MAX);
+		err = advfs_extent_replace(ii, from, UINT_MAX, 0, &cut);
+		if (cut)
+			advfs_drop_blocks(inode, cut, from, UINT_MAX, &runs);
+		last = !from && !ii->xtra_vd && advfs_runs_few(&runs);
+		mutex_unlock(&ii->xt_lock);
+		kvfree(cut);
 		if (err)
 			return err;
-	}
+		if (last)
+			break;
+
+		i_size_write(inode, min_t(loff_t, i_size_read(inode),
+		    (loff_t)from * ADVFS_PGSZ));
+		err = advfs_store_inode_free(inode, &runs);
+		if (err)
+			return err;
+		cond_resched();
+	} while (from);
 
 	err = advfs_xattr_delete(inode);
 	if (!err)
@@ -629,9 +721,11 @@ static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
 
 /*
  * advfs_extent_replace() for the pages of a file, and free the blocks that
- * were in there. They go back only when the map without them is on disk. If
- * it cannot be written they stay allocated, for fsck to find, and the file
- * has changed in memory. *done says whether it has, or had nothing to change.
+ * were in there, in the transaction that writes the map. If it cannot be
+ * written they stay allocated, for fsck to find, and the file has changed in
+ * memory. Many blocks are freed in several steps, of which a crash can leave
+ * the first ones: pages are taken out from the end on. *done says whether the
+ * map in memory has all of the change.
  *
  * Called with the inode lock and the invalidate lock, with no direct I/O
  * going on and nothing of the changed part in the page cache.
@@ -640,40 +734,52 @@ int advfs_replace_pages(struct inode *inode, uint32_t first, uint32_t end,
     uint32_t hole, loff_t size, bool *done)
 {
 	struct advfs_inode_info *ii = ADVFS_I(inode);
+	/* If nothing moves this can be done in steps */
+	bool moves = end == UINT_MAX ? hole : hole != end - first;
 	struct advfs_xt_map *cut;
-	uint64_t pages = 0;
-	LIST_HEAD(runs);
+	uint32_t from;
 	int err;
 
-	mutex_lock(&ii->xt_lock);
-	err = advfs_extent_replace(ii, first, end, hole, &cut);
-	if (cut)
-		pages = advfs_drop_blocks(inode, cut, first, end, &runs);
-	/* With the map, for a writer of the inode that waits for xt_lock */
-	if (!err)
-		i_size_write(inode, size);
-	mutex_unlock(&ii->xt_lock);
-	*done = !err;
-	if (err)
-		return err;
+	do {
+		uint64_t pages = 0;
+		LIST_HEAD(runs);
 
-	inode_sub_bytes(inode, (loff_t)pages * ADVFS_PGSZ);
-	mark_inode_dirty(inode);
-
-	/* Pages that have moved must not be written to in their new place
-	 * while the map on disk has them in the old one */
-	if (!list_empty(&runs) || (cut && end != UINT_MAX &&
-	    hole != end - first)) {
-		err = advfs_store_inode(inode);
+		mutex_lock(&ii->xt_lock);
+		from = moves ? first : advfs_cut_from(ii, first, end);
+		if (!moves && end != UINT_MAX)
+			hole = end - from;
+		err = advfs_extent_replace(ii, from, end, hole, &cut);
+		if (cut)
+			pages = advfs_drop_blocks(inode, cut, from, end,
+			    &runs);
+		/* With the map, for a writer of the inode that waits for
+		 * xt_lock */
 		if (!err)
-			advfs_free_runs(inode, &runs);
-		advfs_forget_runs(&runs);
-	}
-	if (cut)
-		kvfree_rcu(cut, rcu);
+			i_size_write(inode, size);
+		mutex_unlock(&ii->xt_lock);
+		*done = !err;
+		if (err)
+			return err;
 
-	/* An old image without attributes in the mcell: nothing is stored */
-	return err == -ENODATA ? 0 : err;
+		inode_sub_bytes(inode, (loff_t)pages * ADVFS_PGSZ);
+		mark_inode_dirty(inode);
+
+		/* Pages that have moved must not be written to in their new
+		 * place while the map on disk has them in the old one */
+		if (!list_empty(&runs) || (cut && moves))
+			err = advfs_store_inode_free(inode, &runs);
+		if (cut)
+			kvfree_rcu(cut, rcu);
+		/* An old image without attributes in the mcell: nothing is
+		 * stored */
+		if (err == -ENODATA)
+			err = 0;
+		if (end != UINT_MAX)
+			end = from;
+		cond_resched();
+	} while (!err && from > first);
+
+	return err;
 }
 
 /*
@@ -916,9 +1022,7 @@ int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
 			mark_inode_dirty(inode);
 			ret = advfs_log_sync(ADVFS_SB(inode->i_sb));
 			if (!ret)
-				ret = advfs_store_inode(inode);
-			if (!ret)
-				advfs_free_runs(inode, &runs);
+				ret = advfs_store_inode_free(inode, &runs);
 			advfs_forget_runs(&runs);
 			err = ret;
 		}
@@ -1832,6 +1936,44 @@ static int advfs_xtra_free_chain(struct super_block *sb,
 }
 
 /*
+ * Free the first mcells of the chain at *from, as children of parent. The
+ * rest is for advfs_xtra_free_chain(), and also what is wrong with it.
+ */
+static int advfs_xtra_free_some(struct super_block *sb,
+    struct advfs_ftx_handle *parent, struct advfs_cell_ref *from,
+    advfs_tag_t tag)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	advfs_bmt_page_t *bmt;
+	int err = 0;
+	uint32_t n;
+
+	if (!advfs_cell_set(from))
+		return 0;
+	bmt = kmalloc(sizeof(*bmt), GFP_NOFS);
+	if (!bmt)
+		return 0;
+
+	for (n = 0; n < ADVFS_CLEAR_CELLS && advfs_cell_set(from); n++) {
+		const advfs_mcell_t *mc;
+		uint32_t cnt;
+		int rerr;
+
+		mc = advfs_xtra_read(sbi, from, bmt, &rerr);
+		if (!mc || mc->tag.num != tag.num || mc->tag.seq != tag.seq ||
+		    !advfs_xtra_rec(mc, &cnt))
+			break;
+		err = advfs_mcell_free(sb, parent,
+		    advfs_extent_volume(sbi, from->vd), from->id);
+		if (err)
+			break;
+		*from = advfs_xtra_next(mc, from);
+	}
+	kfree(bmt);
+	return err;
+}
+
+/*
  * Allocate mcells for xt[0..count) and chain them, the last one first, so
  * that every new mcell names its successor when it is written. Nothing
  * points at the new chain yet: a crash or an error leaves the file as it
@@ -1925,10 +2067,16 @@ fail:
  * new entries of the last chain mcell, and the link to the mcells that
  * advfs_xtra_grow() prepared, which takes the place of the link to the ones
  * that are dropped. The size never gets ahead of the map.
+ *
+ * The bits of the nset runs in set are set and those of the runs in clear are
+ * cleared, and the first mcells that are dropped are freed. *stale is the
+ * first one that is left.
  */
 static int advfs_inode_commit(struct inode *inode,
     const struct advfs_xtra_plan *plan, const advfs_kern_extent_t *xt,
-    uint32_t n, const struct advfs_cell_ref *grown)
+    uint32_t n, const struct advfs_cell_ref *grown,
+    const struct advfs_run *set, uint32_t nset, struct list_head *clear,
+    struct advfs_cell_ref *stale)
 {
 	/* grown can be empty: then the chain ends where plan->stale was */
 	bool relink = advfs_cell_set(grown) || advfs_cell_set(&plan->stale);
@@ -1940,8 +2088,10 @@ static int advfs_inode_commit(struct inode *inode,
 	struct advfs_volume *vol;
 	struct buffer_head *bh;
 	advfs_bmt_page_t *bmt;
+	uint32_t i;
 	int err;
 
+	*stale = plan->stale;
 	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
 	if (err)
 		return err;
@@ -2013,6 +2163,15 @@ static int advfs_inode_commit(struct inode *inode,
 			goto fail;
 	}
 
+	err = advfs_xtra_free_some(sb, &handle, stale, ii->tag);
+	for (i = 0; i < nset && !err; i++)
+		err = advfs_extent_set_bits(sbi, &handle, set[i].vol,
+		    set[i].start, set[i].count);
+	if (!err && clear)
+		err = advfs_extent_clear_runs(sbi, &handle, clear);
+	if (err)
+		goto fail;
+
 	return advfs_ftx_done(sbi, &handle, FTA_BS_BMT_PUT_REC_V1,
 	    NULL, 0, NULL, 0);
 
@@ -2021,10 +2180,20 @@ fail:
 	return err;
 }
 
-/* Write the inode and its extent map. -ENODATA if the mcell has no record for
- * the attributes; the map is not written then either. */
-int advfs_store_inode(struct inode *inode)
+/*
+ * Write the inode and its extent map. -ENODATA if the mcell has no record for
+ * the attributes; the map is not written then either.
+ *
+ * freed, if given, are the runs that the map in memory has lost. They are
+ * freed, if possible in the same transaction, so that a crash does not lose
+ * them. After an error they stay allocated. The list is empty afterwards.
+ */
+int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 {
+	struct list_head *clear = freed && advfs_runs_few(freed) ? freed : NULL;
+	struct advfs_cell_ref stale = { 0 };
+	struct advfs_run *set = NULL;
+	uint32_t nset = 0;
 	struct super_block *sb = inode->i_sb;
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	struct advfs_cell_ref grown = { 0 };
@@ -2036,10 +2205,11 @@ int advfs_store_inode(struct inode *inode)
 
 	/* C10 (ko): RO mount has io.write=NULL; VFS should not call
 	 * write_inode, but guard defensively. */
-	if (sb_rdonly(sb))
-		return 0;
-	if (advfs_is_shutdown(sb))
-		return -EIO;
+	if (sb_rdonly(sb) || advfs_is_shutdown(sb)) {
+		if (freed)
+			advfs_forget_runs(freed);
+		return sb_rdonly(sb) ? 0 : -EIO;
+	}
 
 	/* Serializes with extent growth and with another write of this
 	 * inode */
@@ -2054,16 +2224,24 @@ int advfs_store_inode(struct inode *inode)
 	    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK)); i++) {
 		mutex_unlock(&ii->xt_lock);
 		err = filemap_write_and_wait(inode->i_mapping);
-		if (err)
-			mapping_set_error(inode->i_mapping, err);
 		mutex_lock(&ii->xt_lock);
+		/* Not with old data in the blocks. fsync() gets the error as
+		 * well, from where writeback has noted it. */
+		if (err)
+			goto out;
 	}
 
-	/* Before the map, so that no crash leaves the file with blocks that
-	 * the allocator would give to another one */
-	err = advfs_pending_commit(inode);
-	if (err)
-		goto out;
+	/* The bits of new blocks are set with the map or before it, so that
+	 * no crash leaves the file with blocks that the allocator would give
+	 * to another one */
+	if (!RB_EMPTY_ROOT(&ii->pending)) {
+		set = kmalloc_array(ADVFS_SET_RUNS, sizeof(*set), GFP_NOFS);
+		if (set)
+			nset = advfs_pending_few(inode, set);
+		err = nset ? 0 : advfs_pending_commit(inode);
+		if (err)
+			goto out;
+	}
 
 	map = advfs_xt_locked(ii);
 	xt = map ? map->e : NULL;
@@ -2085,9 +2263,23 @@ int advfs_store_inode(struct inode *inode)
 			err = advfs_xtra_grow(inode, xt + pos, count - pos,
 			    &grown);
 	}
-	if (!err)
+	if (!err) {
 		err = advfs_inode_commit(inode, &plan, xt + plan.pos, n,
-		    &grown);
+		    &grown, set, nset, clear, &stale);
+		if (err == -EUCLEAN && clear) {
+			/* The bitmap may not agree that these were blocks of
+			 * the file. That must not keep it from changing. */
+			clear = NULL;
+			err = advfs_inode_commit(inode, &plan, xt + plan.pos,
+			    n, &grown, set, nset, NULL, &stale);
+		}
+	}
+	if (!err)
+		for (i = 0; i < nset; i++)
+			advfs_pending_take(ii, set[i].vol->vd_index,
+			    set[i].start, &set[i].count);
+	else if (err == -ENODATA && nset)
+		advfs_pending_commit(inode);
 
 	if (err) {
 		/* Nothing names the new mcells */
@@ -2096,24 +2288,43 @@ int advfs_store_inode(struct inode *inode)
 			pr_warn_ratelimited("tag %u: unused extent mcells not freed\n",
 			    sb->s_id, ii->tag.num);
 	} else {
-		bool stale = advfs_cell_set(&plan.stale);
-
 		if (!advfs_cell_set(&plan.tail) &&
-		    (stale || advfs_cell_set(&grown))) {
+		    (advfs_cell_set(&plan.stale) || advfs_cell_set(&grown))) {
 			ii->xtra_vd = grown.vd;
 			ii->xtra_mcid = grown.id;
 		}
-		if (stale && advfs_xtra_free_chain(sb, &plan.stale, ii->tag))
+		if (advfs_cell_set(&stale) &&
+		    advfs_xtra_free_chain(sb, &stale, ii->tag))
 			pr_warn_ratelimited("tag %u: replaced extent mcells not freed\n",
 			    sb->s_id, ii->tag.num);
 	}
 out:
 	mutex_unlock(&ii->xt_lock);
+	kfree(set);
+
+	if (freed && !err) {
+		if (clear) {
+			const struct advfs_run *r;
+
+			list_for_each_entry(r, freed, list)
+				advfs_extent_release(r->vol, r->start,
+				    r->count);
+		} else {
+			advfs_free_runs(inode, freed);
+		}
+	}
+	if (freed)
+		advfs_forget_runs(freed);
 
 	if (err && err != -ENODATA)
 		pr_err_ratelimited("tag %u: inode not written (%d)\n",
 		    sb->s_id, ii->tag.num, err);
 	return err;
+}
+
+int advfs_store_inode(struct inode *inode)
+{
+	return advfs_store_inode_free(inode, NULL);
 }
 
 int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)

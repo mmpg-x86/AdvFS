@@ -513,6 +513,28 @@ uint32_t advfs_sbm_chunk(uint32_t start, uint32_t count)
 	return min_t(uint32_t, count, SBM_BITS_PG - start % SBM_BITS_PG);
 }
 
+/* Last part of a run that is on one SBM page */
+uint32_t advfs_sbm_last_chunk(uint32_t start, uint32_t count)
+{
+	return min_t(uint32_t, count, (start + count - 1) % SBM_BITS_PG + 1);
+}
+
+/* Count one more run in b, or return false if there is no room for it */
+bool advfs_bits_add(struct advfs_bits *b, const struct advfs_volume *vol,
+    uint32_t start)
+{
+	uint32_t page = start / SBM_BITS_PG;
+	bool other = !b->runs || b->vol != vol || b->page != page;
+
+	if (b->runs >= b->max_runs || (other && b->pages >= b->max_pages))
+		return false;
+	b->runs++;
+	b->pages += other;
+	b->vol = vol;
+	b->page = page;
+	return true;
+}
+
 /*
  * Set or clear the bits of clusters that share a SBM page and log it, as a
  * child of parent. Every record is about one page: that is all that replay

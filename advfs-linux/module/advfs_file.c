@@ -515,7 +515,9 @@ static int advfs_shift_range(struct inode *inode, int mode, loff_t offset,
 	bool done;
 	int err;
 
-	/* Nothing of what moves may be in the page cache */
+	/* Nothing of what moves may be in the page cache, also if a page of
+	 * it is larger than one of the file */
+	offset = round_down(offset, PAGE_SIZE);
 	err = filemap_write_and_wait_range(inode->i_mapping, offset,
 	    LLONG_MAX);
 	if (err)
