@@ -235,6 +235,19 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 	domain_id = ((const advfs_domain_root_t *)ctrl_bh->b_data)->domain_id;
 	brelse(ctrl_bh);
 
+	/* 0. Nothing in front says any more that it is a volume of another
+	 *    filesystem or domain, or one that Tru64 has written. mkfs does the
+	 *    same. */
+	err = sync_blockdev(vol->bdev);
+	if (!err)
+		err = blkdev_issue_zeroout(vol->bdev, 0,
+		    (sector_t)MSFS_RESERVED_BLKS * (ADVFS_PGSZ >> SECTOR_SHIFT),
+		    GFP_KERNEL, 0);
+	if (err)
+		return err;
+	/* That went past the page cache */
+	invalidate_bdev(vol->bdev);
+
 	/* Write order: RBMT, SBM, BMT first, then fake superblock LAST.
 	 * If format is interrupted before the fake-sb magic is written,
 	 * the device won't be recognized as a valid AdvFS volume on
