@@ -10,7 +10,7 @@
 #
 # Usage:
 #   scripts/qemu-xfstests.sh [-j VMs] [-t seconds] [-s size] [-o results-dir] \
-#       [-d partition]... [-A] <bzImage> <advfs.ko> -g <group> | generic/NNN... | tests/vm/NAME.sh...
+#       [-d partition]... [-A] [-O] <bzImage> <advfs.ko> -g <group> | generic/NNN... | tests/vm/NAME.sh...
 #
 # tests/vm has tests of our own. They run in the same VM in place of xfstests
 # and pass if they exit with 0. A line "# kernel parameters: ..." in one of them
@@ -24,6 +24,12 @@
 #
 # -A runs xfstests on disks that can do atomic writes: two of 512 MB in the memory
 # of the guest, from scsi_debug. QEMU has none that Linux accepts.
+#
+# -O runs the tests on overlayfs with all its layers on AdvFS, as for containers.
+# -g then also takes tests of tests/overlay.
+#
+# Programs that some tests need and that the host does not have can be in
+# $ADVFS_DATA_DIR/guest-tools (or $GUEST_TOOLS_DIR): bin, lib and etc.
 #
 # results-dir/summary.txt has one line per test: result, seconds, test.
 #   pass, fail, notrun   as reported by ./check
@@ -52,9 +58,10 @@ SIZE=1G
 OUT=
 DISKS=()
 ATOMIC=
+OVERLAY=
 die() { echo "qemu-xfstests: $*" >&2; exit 2; }
 
-while getopts j:t:s:o:d:A opt; do
+while getopts j:t:s:o:d:AO opt; do
 	case $opt in
 	j) JOBS=$OPTARG ;;
 	t) LIMIT=$OPTARG ;;
@@ -62,6 +69,7 @@ while getopts j:t:s:o:d:A opt; do
 	o) OUT=$OPTARG ;;
 	d) DISKS+=("$OPTARG") ;;
 	A) ATOMIC=1 ;;
+	O) OVERLAY=1 ;;
 	*) die "bad option" ;;
 	esac
 done
@@ -71,6 +79,7 @@ shift $((OPTIND - 1))
 DATA_DIR="${ADVFS_DATA_DIR:-/data-srv/advfs-dev}"
 XFSTESTS_DIR="${XFSTESTS_DIR:-$DATA_DIR/xfstests}"
 XFSPROGS_DIR="${XFSPROGS_DIR:-$DATA_DIR/xfsprogs}"
+GUEST_TOOLS_DIR="${GUEST_TOOLS_DIR:-$DATA_DIR/guest-tools}"
 BZIMAGE=$(realpath "$1")
 KO=$(realpath "$2")
 shift 2
@@ -83,8 +92,10 @@ qemu_check_config "$BUILD"
 
 if [ "$1" = -g ]; then
 	[ $# = 2 ] || die "-g takes one group"
-	mapfile -t TESTS < <(awk -v g="$2" '/^[0-9]/ { for (i = 2; i <= NF; i++) if ($i == g) { print "generic/" $1; break } }' \
-	    "$XFSTESTS_DIR/tests/generic/group.list")
+	mapfile -t TESTS < <(for d in generic ${OVERLAY:+overlay}; do
+		awk -v g="$2" -v d=$d '/^[0-9]/ { for (i = 2; i <= NF; i++) if ($i == g) { print d "/" $1; break } }' \
+		    "$XFSTESTS_DIR/tests/$d/group.list"
+	done)
 else
 	TESTS=("$@")
 fi
@@ -149,6 +160,17 @@ FSCK
 # The xfs_io of the host can be too old for some tests
 if [ -x "$XFSPROGS_DIR/io/xfs_io" ]; then
 	cp "$XFSPROGS_DIR/io/xfs_io" "$I/opt/advfs/"
+fi
+if [ -d "$GUEST_TOOLS_DIR" ]; then
+	mkdir -p "$I/opt/advfs/lib"
+	for d in bin lib etc; do
+		[ -d "$GUEST_TOOLS_DIR/$d" ] || continue
+		case $d in
+		bin) cp "$GUEST_TOOLS_DIR/bin"/* "$I/opt/advfs/" ;;
+		lib) cp "$GUEST_TOOLS_DIR/lib"/* "$I/opt/advfs/lib/" ;;
+		etc) cp -r "$GUEST_TOOLS_DIR/etc/." "$I/etc/" ;;
+		esac
+	done
 fi
 # What xfstests has to know about AdvFS. The patched files are copied over
 # the originals in the guest, which has an overlay there.
@@ -223,6 +245,7 @@ $B mount -t devpts devpts /dev/pts
 $B mount -t tmpfs tmpfs /tmp
 $B mount -t tmpfs tmpfs /run
 $B mount -t debugfs debugfs /sys/kernel/debug
+$B mount -t cgroup2 cgroup2 /sys/fs/cgroup
 $B ln -sf /proc/self/fd /dev/fd
 $B ln -sf /proc/self/fd/0 /dev/stdin
 $B ln -sf /proc/self/fd/1 /dev/stdout
@@ -237,6 +260,7 @@ $B mount -t overlay -o lowerdir=/xfstests,upperdir=/tmp/ovl/upper,workdir=/tmp/o
 cp -r /opt/xfstests/. /xfstests/ || $B poweroff -f
 $B mount -t 9p -o $P out /out || $B poweroff -f
 export PATH=/opt/advfs:/usr/sbin:/usr/bin HOME=/root TERM=dumb
+[ ! -d /opt/advfs/lib ] || export LD_LIBRARY_PATH=/opt/advfs/lib
 export HOST_OPTIONS=/etc/xfstests.config
 # Have dmsetup make its device nodes itself, see udevadm above
 export DM_DISABLE_UDEV=1
@@ -262,6 +286,8 @@ fi
 insmod /opt/advfs.ko && mkfs.advfs $TEST_DEV >/tmp/mkfs.log 2>&1 &&
     mount -t advfs $TEST_DEV /mnt/test && umount /mnt/test ||
     { cat /tmp/mkfs.log; echo "XFSTESTS_SETUP_FAILED"; sync; $B poweroff -f; }
+# For overlayfs, xfstests only empties the file systems
+! grep -q advfs_overlay /proc/cmdline || mkfs.advfs $SCRATCH_DEV >/dev/null 2>&1
 t=$(cat /out/test)
 cd /xfstests || $B poweroff -f
 echo "XFSTESTS_START $t"
@@ -293,7 +319,9 @@ if [ -f /out/script.sh ]; then
 	fi >> /tmp/check.log
 	mkdir -p /tmp/results
 else
-	setsid bash ./check "$t" > /tmp/check.log 2>&1 </dev/null
+	overlay=
+	! grep -q advfs_overlay /proc/cmdline || overlay=-overlay
+	setsid bash ./check $overlay "$t" > /tmp/check.log 2>&1 </dev/null
 fi
 cat /tmp/check.log
 cp /tmp/check.log /out/
@@ -333,6 +361,7 @@ run_one() {
 		extra=$(sed -n 's/^# kernel parameters: //p' "$d/script.sh")
 	fi
 	[ -z "$ATOMIC" ] || extra+=" advfs_atomic"
+	[ -z "$OVERLAY" ] || extra+=" advfs_overlay"
 	echo "$LIMIT" > "$d/limit"
 	local disks=() list=() dev start
 	read -ra list <<< "$DISK_LIST"
@@ -396,7 +425,7 @@ run_one() {
 export -f run_one
 ACCEL="${QEMU_ACCEL[*]}"
 export ROOT OUT WORK SIZE LIMIT BZIMAGE XFSTESTS_DIR BUILD KO ACCEL
-export DISK_LIST SLICE LOG_SIZE ATOMIC
+export DISK_LIST SLICE LOG_SIZE ATOMIC OVERLAY
 
 {
 	echo "commit $(git describe --always --dirty --abbrev=12)"

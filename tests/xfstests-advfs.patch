@@ -1,3 +1,15 @@
+--- a/common/defrag
++++ b/common/defrag
+@@ -35,6 +35,9 @@
+     btrfs)
+ 	DEFRAG_PROG="$BTRFS_UTIL_PROG filesystem defragment"
+ 	;;
++    advfs)
++	DEFRAG_PROG=/opt/advfs/defrag_advfs
++	;;
+     *)
+         _notrun "defragmentation not supported for fstype \"$FSTYP\""
+ 	;;
 --- a/common/log
 +++ b/common/log
 @@ -265,6 +265,11 @@
@@ -56,47 +68,6 @@
      *)
          _notrun "$FSTYP does not support log configs."
          ;;
---- a/common/rc
-+++ b/common/rc
-@@ -1425,6 +1425,9 @@
- 	bcachefs)
- 		$MKFS_BCACHEFS_PROG $MKFS_OPTIONS --fs_size=$fssize $blocksize_opt "$@" $SCRATCH_DEV
- 		;;
-+	advfs)
-+		$MKFS_PROG -t advfs -- -s "$fssize" "$@" $SCRATCH_DEV
-+		;;
- 	*)
- 		_notrun "Filesystem $FSTYP not supported in _scratch_mkfs_sized"
- 		;;
-@@ -2826,7 +2829,7 @@
- 	xfs)
- 		_xfs_timestamp_range "$device"
- 		;;
--	btrfs)
-+	btrfs|advfs)
- 		echo "$s64min $s64max"
- 		;;
- 	overlay)
-@@ -5975,7 +5978,7 @@
- # fs labels, and extended attribute names) as raw byte sequences.
- _require_names_are_bytes() {
-         case "$FSTYP" in
--        ext2|ext3|ext4|f2fs|xfs|btrfs)
-+        ext2|ext3|ext4|f2fs|xfs|btrfs|advfs)
- 		# do nothing
- 	        ;;
- 	*)
-@@ -6379,6 +6382,10 @@
- 			return 0
- 		fi
- 		;;
-+	advfs)
-+		# The kernel has it since 7.0
-+		[ -n "$(grep -w fserror_report /proc/kallsyms)" ] && return 0
-+		;;
- 	esac
- 
- 	_notrun "$FSTYP does not support fanotify ioerrors"
 --- a/common/quota
 +++ b/common/quota
 @@ -12,7 +12,7 @@
@@ -134,6 +105,58 @@
  		VFS_QUOTA=1
  		quotaon -f -u -g $SCRATCH_MNT 2>/dev/null
  		;;
+--- a/common/rc
++++ b/common/rc
+@@ -1425,6 +1425,9 @@
+ 	bcachefs)
+ 		$MKFS_BCACHEFS_PROG $MKFS_OPTIONS --fs_size=$fssize $blocksize_opt "$@" $SCRATCH_DEV
+ 		;;
++	advfs)
++		$MKFS_PROG -t advfs -- -s "$fssize" "$@" $SCRATCH_DEV
++		;;
+ 	*)
+ 		_notrun "Filesystem $FSTYP not supported in _scratch_mkfs_sized"
+ 		;;
+@@ -2826,7 +2829,7 @@
+ 	xfs)
+ 		_xfs_timestamp_range "$device"
+ 		;;
+-	btrfs)
++	btrfs|advfs)
+ 		echo "$s64min $s64max"
+ 		;;
+ 	overlay)
+@@ -5975,7 +5978,7 @@
+ # fs labels, and extended attribute names) as raw byte sequences.
+ _require_names_are_bytes() {
+         case "$FSTYP" in
+-        ext2|ext3|ext4|f2fs|xfs|btrfs)
++        ext2|ext3|ext4|f2fs|xfs|btrfs|advfs)
+ 		# do nothing
+ 	        ;;
+ 	*)
+@@ -6380,6 +6383,10 @@
+ 			return 0
+ 		fi
+ 		;;
++	advfs)
++		# The kernel has it since 7.0
++		[ -n "$(grep -w fserror_report /proc/kallsyms)" ] && return 0
++		;;
+ 	esac
+ 
+ 	_notrun "$FSTYP does not support fanotify ioerrors"
+--- a/tests/generic/745
++++ b/tests/generic/745
+@@ -36,7 +36,7 @@
+ # as ext3/4 and f2fs for example, fail with ENOSPC even if we attempt to add
+ # less than 1000 xattrs with very small values.
+ case "$FSTYP" in
+-btrfs|xfs)
++btrfs|xfs|advfs)
+ 	;;
+ *)
+ 	_notrun "Requires support for > 1000 xattrs"
 --- a/tests/generic/746
 +++ b/tests/generic/746
 @@ -31,6 +31,9 @@
@@ -157,15 +180,27 @@
  	btrfs)
  		local device_size=$($BTRFS_UTIL_PROG filesystem show --raw $loop_mnt 2>&1 \
  			| sed -n "s/^.*size \([0-9]*\).*$/\1/p")
---- a/common/defrag
-+++ b/common/defrag
-@@ -35,6 +35,9 @@
-     btrfs)
- 	DEFRAG_PROG="$BTRFS_UTIL_PROG filesystem defragment"
- 	;;
-+    advfs)
-+	DEFRAG_PROG=/opt/advfs/defrag_advfs
-+	;;
+--- a/tests/generic/765
++++ b/tests/generic/765
+@@ -32,6 +32,11 @@
+         min_bsize=1024
+         max_bsize=$(_get_page_size)
+         ;;
++    "advfs")
++        # That of the VFS. Writes of 8192 bytes are also possible.
++        min_bsize=4096
++        max_bsize=4096
++        ;;
      *)
-         _notrun "defragmentation not supported for fstype \"$FSTYP\""
+         _notrun "$FSTYP does not support atomic writes"
+         ;;
+@@ -53,6 +58,9 @@
+     "ext4")
+         mkfs_opts="-b $bsize"
+         ;;
++    "advfs")
++        mkfs_opts=
++        ;;
+     *)
+         _notrun "$FSTYP does not support atomic writes"
          ;;
