@@ -2127,6 +2127,20 @@ static int advfs_create(advfs_idmap_t *idmap, struct inode *dir,
 /* advfs_unlink                                                       */
 /* ------------------------------------------------------------------ */
 
+/*
+ * A directory in dir is gone. Older versions of this module did not count a
+ * directory that was moved to another one, so the count of dir can be too low.
+ * It must not get to 0 then, or dir would be deleted with all that is in it.
+ */
+static void advfs_drop_parent_link(struct inode *dir)
+{
+	if (dir->i_nlink > 2)
+		drop_nlink(dir);
+	else
+		pr_warn_ratelimited("directory %llu has too few links, run fsck\n",
+		    dir->i_sb->s_id, (unsigned long long)dir->i_ino);
+}
+
 static int advfs_unlink(struct inode *dir, struct dentry *dentry)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(dir->i_sb);
@@ -2151,7 +2165,7 @@ static int advfs_unlink(struct inode *dir, struct dentry *dentry)
 	inode_set_ctime_current(inode);
 	if (S_ISDIR(inode->i_mode)) {
 		clear_nlink(inode);
-		drop_nlink(dir);
+		advfs_drop_parent_link(dir);
 	} else {
 		drop_nlink(inode);
 	}
@@ -2438,11 +2452,11 @@ static int advfs_exchange(struct inode *old_dir, struct dentry *old_dentry,
 		/* The links that ".." is */
 		if (!err && S_ISDIR(a->i_mode) != S_ISDIR(b->i_mode)) {
 			if (S_ISDIR(a->i_mode)) {
-				drop_nlink(old_dir);
+				advfs_drop_parent_link(old_dir);
 				inc_nlink(new_dir);
 			} else {
 				inc_nlink(old_dir);
-				drop_nlink(new_dir);
+				advfs_drop_parent_link(new_dir);
 			}
 		}
 	}
@@ -2570,14 +2584,14 @@ static int advfs_rename(advfs_idmap_t *idmap,
 		inode_set_ctime_current(new_inode);
 		if (is_dir) {
 			clear_nlink(new_inode);
-			drop_nlink(new_dir);
+			advfs_drop_parent_link(new_dir);
 		} else {
 			drop_nlink(new_inode);
 		}
 		err = advfs_log_attr(new_inode, &root_handle);
 	}
 	if (is_dir && old_dir != new_dir) {
-		drop_nlink(old_dir);
+		advfs_drop_parent_link(old_dir);
 		inc_nlink(new_dir);
 	}
 	ADVFS_I(old_inode)->dir_tag = ADVFS_I(new_dir)->tag;
