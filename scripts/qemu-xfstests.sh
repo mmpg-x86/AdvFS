@@ -108,6 +108,7 @@ fi
 LOG_SIZE=$((16 << 30))
 SLICE=$((2 * $(numfmt --from=iec "$SIZE") + LOG_SIZE))
 DISK_LIST=
+mkdir -p "$DATA_DIR/qemu"
 for d in "${DISKS[@]}"; do
 	dev=$(realpath "$d")
 	[ -b "$dev" ] && [ -w "$dev" ] || die "$d is not a block device that you can write to"
@@ -119,6 +120,9 @@ for d in "${DISKS[@]}"; do
 	[ -z "$(ls "/sys/class/block/${dev##*/}/holders")" ] || die "$d is in use"
 	n=$(((JOBS + ${#DISKS[@]} - 1) / ${#DISKS[@]}))
 	[ "$(lsblk -bdno SIZE "$dev")" -ge $((n * SLICE)) ] || die "$d is too small for $n VMs"
+	# Until the last VM has ended: each test begins with a discard
+	exec {fd}> "$DATA_DIR/qemu/${dev##*/}.lock"
+	flock -n $fd || die "$d is in use by another run of tests"
 	DISK_LIST+=" $dev"
 done
 
