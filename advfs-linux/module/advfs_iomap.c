@@ -31,7 +31,7 @@ int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	loff_t start, end;
 	uint32_t vdblk = 0;
 	uint32_t vd_index = ii->primary_vd;	/* a hole needs some volume */
-	bool new = false;
+	int new = 0;			/* pages that were a hole */
 
 	if (advfs_is_shutdown(sb))
 		return -EIO;
@@ -74,12 +74,15 @@ again:
 		 * nothing in it visible that has not been written: the rest
 		 * stays past the end until a write that extends the file
 		 * clears it. Everything else needs a page of zeros. */
-		int ret = advfs_extent_fill(inode, fob, NULL,
+		uint32_t count = DIV_ROUND_UP_ULL(min_t(loff_t,
+		    pos - page_start + length,
+		    (loff_t)ADVFS_FILL_MAX * ADVFS_PGSZ), ADVFS_PGSZ);
+		int ret = advfs_extent_fill(inode, fob, count, NULL,
 		    pos > page_start || page_start < i_size_read(inode));
 
 		if (ret < 0)
 			return ret;
-		new = ret > 0;
+		new = ret;
 		goto again;
 	}
 
@@ -105,10 +108,12 @@ again:
 		return -EIO;
 
 	if (new) {
-		/* Only this page is new, not the run that it is part of */
+		/* Only these pages are, not the run that they are part of.
+		 * A truncate cannot have made the run shorter: it waits for
+		 * the inode lock, or the folio lock of a page fault. */
 		vdblk += fob - (uint32_t)(start / ADVFS_PGSZ);
 		start = page_start;
-		end = page_start + ADVFS_PGSZ;
+		end = page_start + (loff_t)new * ADVFS_PGSZ;
 		iomap->flags |= IOMAP_F_NEW;
 	}
 

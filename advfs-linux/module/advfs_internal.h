@@ -526,6 +526,10 @@ struct advfs_inode_info {
 	 * yet, see struct advfs_pending. Protected by xt_lock. */
 	struct rb_root       pending;
 
+	/* The block with the end of the file in it has zeros behind the end,
+	 * on disk. Protected by the inode lock. */
+	bool                 tail_clear;
+
 	struct inode         vfs_inode;	/* MUST be last */
 };
 
@@ -768,11 +772,14 @@ int fta_rbmt_put_rec_redo(struct super_block *sb, const void *rec,
 const advfs_xtra_xt_t *advfs_xtra_rec(const advfs_mcell_t *mc, uint32_t *cnt);
 void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
     uint32_t n);
-int advfs_extent_fill(struct inode *inode, uint32_t fob,
+#define ADVFS_FILL_MAX		1024	/* pages at a time */
+int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
     struct advfs_volume *vol, bool zero);
 int advfs_extent_move(struct advfs_inode_info *ii, uint32_t idx,
     uint32_t vdblk, uint32_t vd_index);
 int advfs_shrink(struct inode *inode, loff_t size);
+int advfs_replace_pages(struct inode *inode, uint32_t first, uint32_t end,
+    uint32_t hole, loff_t size, bool *done);
 int advfs_pending_commit(struct inode *inode);
 int advfs_map_page(struct inode *inode, uint32_t fob,
     struct advfs_volume **vol_out, uint32_t *vdblk_out);

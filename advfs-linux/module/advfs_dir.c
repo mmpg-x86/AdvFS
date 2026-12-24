@@ -1362,7 +1362,7 @@ static int advfs_dir_add_page(struct inode *dir, struct advfs_dir_slot *slot)
 	if (!page)
 		return -ENOMEM;
 
-	err = advfs_extent_fill(dir, pg, vol, false);
+	err = advfs_extent_fill(dir, pg, 1, vol, false);
 	if (err < 0)
 		goto out;
 	err = advfs_map_page(dir, pg, &vol, &vdblk);
@@ -2021,7 +2021,7 @@ static int advfs_dir_init_page(struct inode *inode, struct inode *parent)
 	if (!page)
 		return -ENOMEM;
 
-	err = advfs_extent_fill(inode, 0, vol, false);
+	err = advfs_extent_fill(inode, 0, 1, vol, false);
 	if (err >= 0)
 		err = advfs_map_page(inode, 0, &vol, &vdblk);
 	if (err)
@@ -2386,7 +2386,7 @@ static int advfs_symlink_fill(struct inode *inode, const char *symname,
 		return -ENOMEM;
 	memcpy(buf, symname, len);
 
-	err = advfs_extent_fill(inode, 0, NULL, false);
+	err = advfs_extent_fill(inode, 0, 1, NULL, false);
 	if (err >= 0)
 		err = advfs_map_page(inode, 0, &vol, &vdblk);
 	if (err)

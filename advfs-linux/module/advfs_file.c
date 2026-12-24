@@ -44,6 +44,9 @@ const struct address_space_operations advfs_aops = {
 	.dirty_folio      = iomap_dirty_folio,
 	.release_folio    = iomap_release_folio,
 	.invalidate_folio = iomap_invalidate_folio,
+	.migrate_folio    = filemap_migrate_folio,
+	.is_partially_uptodate = iomap_is_partially_uptodate,
+	.error_remove_folio = generic_error_remove_folio,
 };
 
 /* ------------------------------------------------------------------ */
@@ -78,42 +81,25 @@ static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	return generic_file_read_iter(iocb, to);
 }
 
-/*
- * Make everything between the end of the file and to read as zeros, before
- * the file grows over it. Blocks past the end can hold anything: what was cut
- * off by a truncate, or what a write that ended inside a page did not cover.
- *
- * The page with the end in it can be in the page cache, so it is cleared
- * there. No page after it is, and dirty ones would be thrown away by
- * writeback, so the rest is cleared on disk.
- */
-static int advfs_clear_past_eof(struct inode *inode, loff_t to)
+/* Write zeros through the page cache. Holes stay holes. */
+static int advfs_zero_range(struct inode *inode, loff_t pos, loff_t len)
 {
-	loff_t pos = i_size_read(inode);
-	loff_t next = round_up(pos, i_blocksize(inode));
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+	return iomap_zero_range(inode, pos, len, NULL, ADVFS_IOMAP, NULL,
+	    NULL);
+#else
+	return iomap_zero_range(inode, pos, len, NULL, ADVFS_IOMAP);
+#endif
+}
+
+/* Clear the blocks that the file has between pos and to on disk. None of
+ * them may be in the page cache. */
+static int advfs_zero_blocks(struct inode *inode, loff_t pos, loff_t to)
+{
+	loff_t next;
 	int err;
 
-	if (pos < next && pos < to) {
-		loff_t len = min(next, to) - pos;
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-		err = iomap_zero_range(inode, pos, len, NULL,
-		    ADVFS_IOMAP, NULL, NULL);
-#else
-		err = iomap_zero_range(inode, pos, len, NULL,
-		    ADVFS_IOMAP);
-#endif
-		/* Not left to writeback: an fsync of what is written further
-		 * up takes the new size to disk, but not this page. */
-		if (!err)
-			err = filemap_write_and_wait_range(inode->i_mapping,
-			    pos, pos + len - 1);
-		if (err)
-			return err;
-	}
-
-	to = round_up(to, i_blocksize(inode));
-	for (pos = next; pos < to; pos = next) {
+	for (; pos < to; pos = next) {
 		struct iomap iomap = { };
 
 		err = advfs_iomap_begin(inode, pos, to - pos, 0,
@@ -132,6 +118,42 @@ static int advfs_clear_past_eof(struct inode *inode, loff_t to)
 		cond_resched();
 	}
 	return 0;
+}
+
+/*
+ * Make everything between the end of the file and to read as zeros, before
+ * the file grows over it. Blocks past the end can hold anything: what was cut
+ * off by a truncate, or what a write that ended inside a page did not cover.
+ *
+ * The page with the end in it can be in the page cache, so it is cleared
+ * there. No page after it is, and dirty ones would be thrown away by
+ * writeback, so the rest is cleared on disk.
+ */
+static int advfs_clear_past_eof(struct inode *inode, loff_t to)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	loff_t pos = i_size_read(inode);
+	loff_t next = round_up(pos, i_blocksize(inode));
+	int err;
+
+	if (pos < next && pos < to) {
+		loff_t len = min(next, to) - pos;
+
+		err = advfs_zero_range(inode, pos, len);
+		/* Not left to writeback if there can be something else on
+		 * disk: an fsync of what is written further up takes the new
+		 * size there, but not this page. Once is enough, writeback
+		 * and direct writes leave zeros behind the end. */
+		if (!err && !ii->tail_clear)
+			err = filemap_write_and_wait_range(inode->i_mapping,
+			    pos, pos + len - 1);
+		if (err)
+			return err;
+		if (to >= next)
+			ii->tail_clear = true;
+	}
+
+	return advfs_zero_blocks(inode, next, round_up(to, i_blocksize(inode)));
 }
 
 /*
@@ -267,6 +289,9 @@ static vm_fault_t advfs_page_mkwrite(struct vm_fault *vmf)
 	sb_start_pagefault(sb);
 	file_update_time(file);
 
+	/* No page may get dirty while fallocate() moves or frees blocks */
+	filemap_invalidate_lock_shared(file->f_mapping);
+
 	/* Holes are filled here: writeback has no block to write to and
 	 * nobody to report a full volume to. The allocation takes xt_lock
 	 * and then the transaction lock under the folio lock. Nothing that
@@ -276,6 +301,7 @@ static vm_fault_t advfs_page_mkwrite(struct vm_fault *vmf)
 #else
 	ret = iomap_page_mkwrite(vmf, ADVFS_IOMAP);
 #endif
+	filemap_invalidate_unlock_shared(file->f_mapping);
 	sb_end_pagefault(sb);
 	return ret;
 }
@@ -316,6 +342,24 @@ static int advfs_extend(struct inode *inode, loff_t size)
 	return 0;
 }
 
+/* Move the end of the file down */
+static int advfs_cut_off(struct inode *inode, loff_t size)
+{
+	loff_t end = min(round_up(size, i_blocksize(inode)),
+	    i_size_read(inode));
+	int err;
+
+	/* What is behind the new end in its page can be seen through mmap().
+	 * truncate_setsize() clears it, but not on disk, where the page comes
+	 * from when it is needed again. */
+	if (size < end) {
+		err = advfs_zero_range(inode, size, end - size);
+		if (err)
+			return err;
+	}
+	return advfs_shrink(inode, size);
+}
+
 int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *iattr)
 {
@@ -344,7 +388,7 @@ int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 		if (iattr->ia_size > i_size_read(inode))
 			err = advfs_extend(inode, iattr->ia_size);
 		else
-			err = advfs_shrink(inode, iattr->ia_size);
+			err = advfs_cut_off(inode, iattr->ia_size);
 		if (err)
 			return err;
 	}
@@ -355,61 +399,186 @@ int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 }
 
 /* ------------------------------------------------------------------ */
-/* fallocate (Phase 3.9): basic preallocation only                    */
+/* fallocate                                                          */
 /* ------------------------------------------------------------------ */
+
+/* Give the range blocks with zeros in them where it has none */
+static int advfs_fill_range(struct inode *inode, loff_t offset, loff_t len)
+{
+	uint32_t fob = (uint32_t)(offset / ADVFS_PGSZ);
+	uint32_t last = (uint32_t)((offset + len - 1) / ADVFS_PGSZ);
+
+	while (fob <= last) {
+		int n = advfs_extent_fill(inode, fob, last - fob + 1, NULL,
+		    true);
+
+		if (n < 0)
+			return n;
+		fob += max(n, 1);
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		cond_resched();
+	}
+	return 0;
+}
+
+static int advfs_preallocate(struct inode *inode, int mode, loff_t offset,
+    loff_t len)
+{
+	loff_t old_size = i_size_read(inode);
+	int err = 0;
+
+	/* First, so that it only clears blocks that the file had before. The
+	 * ones that are added are clear. */
+	if (!(mode & FALLOC_FL_KEEP_SIZE) && offset + len > old_size)
+		err = advfs_extend(inode, offset + len);
+	if (!err)
+		err = advfs_fill_range(inode, offset, len);
+	if (err && i_size_read(inode) > old_size) {
+		truncate_setsize(inode, old_size);
+		ADVFS_I(inode)->tail_clear = false;
+		mark_inode_dirty(inode);
+	}
+	return err;
+}
+
+/*
+ * Make a range read as zeros. With punch set the pages that are inside it as
+ * a whole lose their blocks, else the blocks are cleared. Called with the
+ * invalidate lock.
+ */
+static int advfs_zero_file_range(struct inode *inode, loff_t start,
+    loff_t end, bool punch)
+{
+	loff_t size = i_size_read(inode);
+	loff_t first = round_up(start, ADVFS_PGSZ);
+	loff_t last = round_down(end, ADVFS_PGSZ);
+	bool done;
+	int err;
+
+	/* What is behind the end of the file is cleared when it grows. A page
+	 * of which only that is left can go as a whole. */
+	if (end >= size)
+		last = max(last, round_up(size, ADVFS_PGSZ));
+
+	if (start < min(first, size)) {
+		err = advfs_zero_range(inode, start,
+		    min3(first, end, size) - start);
+		if (err)
+			return err;
+	}
+	if (last >= first && last < min(end, size)) {
+		err = advfs_zero_range(inode, last, min(end, size) - last);
+		if (err)
+			return err;
+	}
+	if (first >= last)
+		return 0;
+
+	truncate_pagecache_range(inode, first, last - 1);
+	if (punch)
+		return advfs_replace_pages(inode, first / ADVFS_PGSZ,
+		    last / ADVFS_PGSZ, (last - first) / ADVFS_PGSZ, size,
+		    &done);
+	return advfs_zero_blocks(inode, first, last);
+}
+
+/* Take a range out of the file, or put one in */
+static int advfs_shift_range(struct inode *inode, int mode, loff_t offset,
+    loff_t len)
+{
+	bool insert = mode & FALLOC_FL_INSERT_RANGE;
+	loff_t size = i_size_read(inode);
+	uint32_t first = offset / ADVFS_PGSZ;
+	uint32_t pages = len / ADVFS_PGSZ;
+	bool done;
+	int err;
+
+	/* Nothing of what moves may be in the page cache */
+	err = filemap_write_and_wait_range(inode->i_mapping, offset,
+	    LLONG_MAX);
+	if (err)
+		return err;
+	truncate_pagecache_range(inode, offset, LLONG_MAX);
+
+	return advfs_replace_pages(inode, first,
+	    insert ? first : first + pages, insert ? pages : 0,
+	    insert ? size + len : size - len, &done);
+}
 
 static long advfs_fallocate(struct file *file, int mode, loff_t offset,
     loff_t len)
 {
 	struct inode *inode = file_inode(file);
-	uint32_t fob, last;
-	loff_t old_size;
+	int op = mode & ~FALLOC_FL_KEEP_SIZE;
+	loff_t new_size = 0;
 	int err;
 
 	if (advfs_is_shutdown(inode->i_sb))
 		return -EIO;
-	if (mode & ~FALLOC_FL_KEEP_SIZE)
-		return -EOPNOTSUPP;
 
 	inode_lock(inode);
 
-	err = file_modified(file);
-	if (err)
+	/* vfs_fallocate() has checked the range against s_maxbytes, and that
+	 * the flags go together */
+	err = -EINVAL;
+	switch (op) {
+	case 0:
+	case FALLOC_FL_ZERO_RANGE:
+		if (!(mode & FALLOC_FL_KEEP_SIZE))
+			new_size = offset + len;
+		break;
+	case FALLOC_FL_PUNCH_HOLE:
+		break;
+	case FALLOC_FL_COLLAPSE_RANGE:
+		if ((offset | len) & (ADVFS_PGSZ - 1) ||
+		    offset + len >= i_size_read(inode))
+			goto out;
+		break;
+	case FALLOC_FL_INSERT_RANGE:
+		if ((offset | len) & (ADVFS_PGSZ - 1) ||
+		    offset >= i_size_read(inode))
+			goto out;
+		new_size = i_size_read(inode) + len;
+		break;
+	default:
+		err = -EOPNOTSUPP;
 		goto out;
-	if (!(mode & FALLOC_FL_KEEP_SIZE)) {
-		err = inode_newsize_ok(inode, offset + len);
+	}
+	if (new_size > i_size_read(inode)) {
+		err = inode_newsize_ok(inode, new_size);
 		if (err)
 			goto out;
 	}
+	err = file_modified(file);
+	if (err)
+		goto out;
 
-	/* First, so that it only clears blocks that the file had before. The
-	 * ones that are added are clear. */
-	old_size = i_size_read(inode);
-	if (!(mode & FALLOC_FL_KEEP_SIZE) && offset + len > old_size) {
-		err = advfs_extend(inode, offset + len);
-		if (err)
-			goto undo;
-	}
+	/* Before the invalidate lock, see advfs_shrink() */
+	if (op)
+		inode_dio_wait(inode);
 
-	/* vfs_fallocate() has checked the range against s_maxbytes */
-	last = (uint32_t)((offset + len - 1) / ADVFS_PGSZ);
-	for (fob = (uint32_t)(offset / ADVFS_PGSZ); fob <= last; fob++) {
-		err = advfs_extent_fill(inode, fob, NULL, true);
-		if (err < 0)
-			goto undo;
-		err = -EINTR;
-		if (fatal_signal_pending(current))
-			goto undo;
-		cond_resched();
+	switch (op) {
+	case FALLOC_FL_PUNCH_HOLE:
+	case FALLOC_FL_ZERO_RANGE:
+		filemap_invalidate_lock(inode->i_mapping);
+		err = advfs_zero_file_range(inode, offset, offset + len,
+		    op == FALLOC_FL_PUNCH_HOLE);
+		filemap_invalidate_unlock(inode->i_mapping);
+		if (!err && op == FALLOC_FL_ZERO_RANGE)
+			err = advfs_preallocate(inode, mode, offset, len);
+		break;
+	case FALLOC_FL_COLLAPSE_RANGE:
+	case FALLOC_FL_INSERT_RANGE:
+		filemap_invalidate_lock(inode->i_mapping);
+		err = advfs_shift_range(inode, op, offset, len);
+		filemap_invalidate_unlock(inode->i_mapping);
+		break;
+	default:
+		err = advfs_preallocate(inode, mode, offset, len);
 	}
-	err = 0;
-	goto out;
-
-undo:
-	if (i_size_read(inode) > old_size) {
-		truncate_setsize(inode, old_size);
-		mark_inode_dirty(inode);
-	}
+	if (!err && file->f_flags & O_SYNC)
+		err = vfs_fsync(file, 0);
 out:
 	inode_unlock(inode);
 	return err;

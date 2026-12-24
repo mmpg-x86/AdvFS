@@ -38,6 +38,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	RCU_INIT_POINTER(ii->xt, NULL);
 	ii->xt_gen = 0;
 	ii->pending = RB_ROOT;
+	ii->tail_clear = false;
 	return &ii->vfs_inode;
 }
 
@@ -213,13 +214,14 @@ int advfs_pending_commit(struct inode *inode)
 }
 
 /*
- * What becomes of the blocks that map has for page first and up, and that the
- * file has lost: pending ones go back to the allocator at once, the others
+ * What becomes of the blocks that map has for pages first to last - 1, and
+ * that the file has lost: pending ones go back to the allocator at once, the others
  * are added to runs. Returns their number, both kinds. Nobody may be using
  * the blocks any more. Called with xt_lock, except from evict.
  */
 static uint64_t advfs_drop_blocks(struct inode *inode,
-    const struct advfs_xt_map *map, uint32_t first, struct list_head *runs)
+    const struct advfs_xt_map *map, uint32_t first, uint32_t last,
+    struct list_head *runs)
 {
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	struct super_block *sb = inode->i_sb;
@@ -229,7 +231,7 @@ static uint64_t advfs_drop_blocks(struct inode *inode,
 	for (i = 0; map && i + 1 < map->count; i++) {
 		const advfs_kern_extent_t *e = &map->e[i];
 		uint32_t start = max(e->bfPage, first);
-		uint32_t end = e[1].bfPage;
+		uint32_t end = min(e[1].bfPage, last);
 		struct advfs_volume *vol;
 		uint32_t blk, n;
 
@@ -355,7 +357,8 @@ void advfs_evict_inode(struct inode *inode)
 			LIST_HEAD(runs);
 
 			advfs_drop_blocks(inode,
-			    rcu_dereference_protected(ii->xt, true), 0, &runs);
+			    rcu_dereference_protected(ii->xt, true), 0,
+			    UINT_MAX, &runs);
 			advfs_free_runs(inode, &runs);
 		}
 		sb_end_intwrite(sb);
@@ -409,13 +412,13 @@ static void advfs_xt_emit(struct advfs_xt_map *map, uint32_t *n,
 }
 
 /*
- * Map page fob, which is a hole or past the end of the map, to vdblk.
- * What lies between the end of the map and fob becomes a hole. Without an
+ * Map pages from fob on, which are a hole or past the end of the map, to
+ * vdblk. What lies between the end of the map and fob becomes a hole. Without an
  * entry for it, the run before it would seem to reach up to fob, over blocks
  * that are not this file's.
  */
 static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
-    uint32_t vdblk, uint32_t vd_index)
+    uint32_t pages, uint32_t vdblk, uint32_t vd_index)
 {
 	struct advfs_xt_map *old = advfs_xt_locked(ii);
 	uint32_t count = old ? old->count : 0;
@@ -423,7 +426,7 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 	struct advfs_xt_map *map;
 	bool done = false;
 
-	/* The usual case: the last run gets one page longer */
+	/* The usual case: the last run gets longer */
 	if (count >= 2) {
 		const advfs_kern_extent_t *last = &old->e[count - 2];
 		advfs_kern_extent_t *term = &old->e[count - 1];
@@ -432,7 +435,7 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 		    advfs_vdblk_mapped(last->vdBlk) &&
 		    last->vdIndex == vd_index &&
 		    (uint64_t)last->vdBlk + (fob - last->bfPage) == vdblk) {
-			WRITE_ONCE(term->bfPage, fob + 1);
+			WRITE_ONCE(term->bfPage, fob + pages);
 			return 0;
 		}
 	}
@@ -449,8 +452,8 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 			if (fob)
 				advfs_xt_emit(map, &n, 0, ADVFS_XTNT_TERM, 0);
 			advfs_xt_emit(map, &n, fob, vdblk, vd_index);
-			if (fob + 1 < end)
-				advfs_xt_emit(map, &n, fob + 1,
+			if (fob + pages < end)
+				advfs_xt_emit(map, &n, fob + pages,
 				    ADVFS_XTNT_TERM, 0);
 			done = true;
 		} else {
@@ -471,13 +474,14 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 			advfs_xt_emit(map, &n, start, e->vdBlk, e->vdIndex);
 			continue;
 		}
-		if (done || advfs_vdblk_mapped(e->vdBlk))
+		if (done || advfs_vdblk_mapped(e->vdBlk) || pages > end - fob)
 			goto corrupt;
 		if (fob > start)
 			advfs_xt_emit(map, &n, start, e->vdBlk, 0);
 		advfs_xt_emit(map, &n, fob, vdblk, vd_index);
-		if (fob + 1 < end)
-			advfs_xt_emit(map, &n, fob + 1, e->vdBlk, 0);
+		if (fob + pages < end)
+			advfs_xt_emit(map, &n, fob + pages, e->vdBlk,
+			    0);
 		done = true;
 	}
 
@@ -485,7 +489,7 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 		if (fob > end)
 			advfs_xt_emit(map, &n, end, ADVFS_XTNT_TERM, 0);
 		advfs_xt_emit(map, &n, fob, vdblk, vd_index);
-		end = fob + 1;
+		end = fob + pages;
 	}
 
 	map->e[n].bfPage = end;
@@ -508,35 +512,67 @@ corrupt:
 }
 
 /*
- * Take page first and everything after it out of the map. *cut is the map
- * from before, for the caller to free, or NULL if there was nothing to do.
+ * Put a hole of the given length in the place of pages first to end - 1. What
+ * is behind them moves by the difference, so this can cut the map off, make
+ * a hole in it, or take a part out or put one in. *cut is the map from
+ * before, for the caller to free, or NULL if there was nothing to do.
  */
-static int advfs_extent_cut(struct advfs_inode_info *ii, uint32_t first,
-    struct advfs_xt_map **cut)
+static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
+    uint32_t end, uint32_t hole, struct advfs_xt_map **cut)
 {
 	struct advfs_xt_map *old = advfs_xt_locked(ii);
+	uint32_t n = 0, i, old_end;
 	struct advfs_xt_map *map;
-	uint32_t n = 0, i;
 
 	*cut = NULL;
 	if (!old || old->count < 2 || old->e[old->count - 1].bfPage <= first)
 		return 0;
+	old_end = old->e[old->count - 1].bfPage;
 
-	map = kvmalloc(struct_size(map, e, (size_t)old->count + 1), GFP_NOFS);
+	/* Blocks behind the end of the file can move out of range */
+	if (old_end > end && (uint64_t)first + hole + (old_end - end) >
+	    UINT_MAX)
+		return -EFBIG;
+
+	/* At most a hole in front, one in the middle and a run split in two */
+	map = kvmalloc(struct_size(map, e, (size_t)old->count + 3), GFP_NOFS);
 	if (!map)
 		return -ENOMEM;
-	map->count = old->count + 1;
+	map->count = old->count + 3;
 
+	if (old->e[0].bfPage && first)
+		advfs_xt_emit(map, &n, 0, ADVFS_XTNT_TERM, 0);
 	for (i = 0; i + 1 < old->count && old->e[i].bfPage < first; i++)
-		map->e[n++] = old->e[i];
+		advfs_xt_emit(map, &n, old->e[i].bfPage, old->e[i].vdBlk,
+		    old->e[i].vdIndex);
+	if (hole)
+		advfs_xt_emit(map, &n, first, ADVFS_XTNT_TERM, 0);
+	for (i = 0; i + 1 < old->count; i++) {
+		const advfs_kern_extent_t *e = &old->e[i];
+		uint32_t start = max(e->bfPage, end);
+		uint32_t vdblk = e->vdBlk;
+
+		if (e[1].bfPage <= start)
+			continue;
+		if (advfs_vdblk_mapped(vdblk))
+			vdblk += start - e->bfPage;
+		advfs_xt_emit(map, &n, first + hole + (start - end), vdblk,
+		    e->vdIndex);
+	}
+
+	end = first + hole + (old_end > end ? old_end - end : 0);
 	/* No hole at the end */
 	if (n && !advfs_vdblk_mapped(map->e[n - 1].vdBlk))
-		first = map->e[--n].bfPage;
+		end = map->e[--n].bfPage;
 
-	map->e[n].bfPage = n ? first : 0;
+	map->e[n].bfPage = n ? end : 0;
 	map->e[n].vdBlk = ADVFS_XTNT_TERM;
 	map->e[n].vdIndex = 0;
 	map->count = n + 1;
+	if (map->count > ADVFS_MAX_XTNTS) {
+		kvfree(map);
+		return -EFBIG;
+	}
 
 	rcu_assign_pointer(ii->xt, map);
 	/* After the map: who sees the new number sees the new map */
@@ -546,9 +582,56 @@ static int advfs_extent_cut(struct advfs_inode_info *ii, uint32_t first,
 }
 
 /*
- * Make a regular file shorter and free what is behind the new end. The
- * blocks go back only when the map without them is on disk. If it cannot be
- * written they stay allocated, for fsck to find.
+ * advfs_extent_replace() for the pages of a file, and free the blocks that
+ * were in there. They go back only when the map without them is on disk. If
+ * it cannot be written they stay allocated, for fsck to find, and the file
+ * has changed in memory. *done says whether it has, or had nothing to change.
+ *
+ * Called with the inode lock and the invalidate lock, with no direct I/O
+ * going on and nothing of the changed part in the page cache.
+ */
+int advfs_replace_pages(struct inode *inode, uint32_t first, uint32_t end,
+    uint32_t hole, loff_t size, bool *done)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct advfs_xt_map *cut;
+	uint64_t pages = 0;
+	LIST_HEAD(runs);
+	int err;
+
+	mutex_lock(&ii->xt_lock);
+	err = advfs_extent_replace(ii, first, end, hole, &cut);
+	if (cut)
+		pages = advfs_drop_blocks(inode, cut, first, end, &runs);
+	/* With the map, for a writer of the inode that waits for xt_lock */
+	if (!err)
+		i_size_write(inode, size);
+	mutex_unlock(&ii->xt_lock);
+	*done = !err;
+	if (err)
+		return err;
+
+	inode_sub_bytes(inode, (loff_t)pages * ADVFS_PGSZ);
+	mark_inode_dirty(inode);
+
+	/* Pages that have moved must not be written to in their new place
+	 * while the map on disk has them in the old one */
+	if (!list_empty(&runs) || (cut && end != UINT_MAX &&
+	    hole != end - first)) {
+		err = advfs_store_inode(inode);
+		if (!err)
+			advfs_free_runs(inode, &runs);
+		advfs_forget_runs(&runs);
+	}
+	if (cut)
+		kvfree_rcu(cut, rcu);
+
+	/* An old image without attributes in the mcell: nothing is stored */
+	return err == -ENODATA ? 0 : err;
+}
+
+/*
+ * Make a regular file shorter and free what is behind the new end.
  *
  * Called with the inode lock and with no direct I/O going on. That cannot be
  * waited for in here: it may need a page of this file as its buffer, and the
@@ -556,40 +639,24 @@ static int advfs_extent_cut(struct advfs_inode_info *ii, uint32_t first,
  */
 int advfs_shrink(struct inode *inode, loff_t size)
 {
-	struct advfs_inode_info *ii = ADVFS_I(inode);
 	uint32_t first = (uint32_t)DIV_ROUND_UP_ULL(size, ADVFS_PGSZ);
-	struct advfs_xt_map *cut;
-	uint64_t pages = 0;
-	LIST_HEAD(runs);
+	bool done;
 	int err;
 
 	/* Keeps reads from putting pages behind the new end into the page
 	 * cache, from blocks that are about to be another file's. */
 	filemap_invalidate_lock(inode->i_mapping);
 	truncate_setsize(inode, size);
-	mutex_lock(&ii->xt_lock);
-	err = advfs_extent_cut(ii, first, &cut);
-	if (cut)
-		pages = advfs_drop_blocks(inode, cut, first, &runs);
-	mutex_unlock(&ii->xt_lock);
-	inode_sub_bytes(inode, (loff_t)pages * ADVFS_PGSZ);
-	mark_inode_dirty(inode);
-
+	ADVFS_I(inode)->tail_clear = false;
+	err = advfs_replace_pages(inode, first, UINT_MAX, 0, size, &done);
 	/* Without memory for the new map the blocks stay in the file. They
 	 * are cleared if it grows over them. */
-	err = 0;
-	if (!list_empty(&runs)) {
-		err = advfs_store_inode(inode);
-		if (!err)
-			advfs_free_runs(inode, &runs);
-		advfs_forget_runs(&runs);
+	if (!done) {
+		mark_inode_dirty(inode);
+		err = 0;
 	}
 	filemap_invalidate_unlock(inode->i_mapping);
-	if (cut)
-		kvfree_rcu(cut, rcu);
-
-	/* An old image without attributes in the mcell: nothing is stored */
-	return err == -ENODATA ? 0 : err;
+	return err;
 }
 
 /* Extent idx has been copied to vdblk on volume vd_index */
@@ -636,68 +703,89 @@ int advfs_map_page(struct inode *inode, uint32_t fob,
 }
 
 /*
- * Give page fob of the file a block, unless it has one. The block comes from
- * vol, or from the volume with the most free space if vol is NULL.
+ * Give page fob of the file a block, unless it has one, and up to count - 1
+ * pages after it, as far as the hole goes and as there is free space in one
+ * piece. The blocks come from vol, or from the volume with the most free
+ * space if vol is NULL.
  *
  * The block is AdvFS-page sized, larger than what a write to one page cache
  * page covers. With zero set it is cleared on disk before the file refers to
  * it, so that the rest does not show what was in the block before.
  *
- * Returns 1 if the page got a block and 0 if it had one already. May be
+ * Returns the number of pages that got a block, 0 if fob had one. May be
  * called with a folio of the file locked.
  */
-int advfs_extent_fill(struct inode *inode, uint32_t fob,
+int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
     struct advfs_volume *vol, bool zero)
 {
 	struct super_block *sb = inode->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
+	const struct advfs_xt_map *map;
 	bool pick = !vol;
-	uint32_t vdblk;
+	uint32_t vdblk, i;
 	int tries = 2;
 	int err;
 
 	/* Held from the lookup to the insert: page faults come here without
 	 * the inode lock, and two blocks for one page would lose one. */
 	mutex_lock(&ii->xt_lock);
-	if (advfs_kern_extent_lookup(advfs_xt_locked(ii), fob)) {
+	map = advfs_xt_locked(ii);
+	if (advfs_kern_extent_lookup(map, fob)) {
 		mutex_unlock(&ii->xt_lock);
 		return 0;
 	}
+	count = clamp_t(uint32_t, count, 1, ADVFS_FILL_MAX);
+	for (i = 0; map && i + 1 < map->count; i++) {
+		if (map->e[i].bfPage > fob &&
+		    advfs_vdblk_mapped(map->e[i].vdBlk)) {
+			count = min(count, map->e[i].bfPage - fob);
+			break;
+		}
+	}
 
-	/* The chosen volume can fill up before the allocation: try twice */
-	do {
+	/* Smaller pieces if there is no free one of that size. The chosen
+	 * volume can fill up before the allocation: try twice */
+	for (;;) {
 		if (pick)
 			vol = advfs_alloc_pick_volume(sbi);
 		err = IS_ERR(vol) ? PTR_ERR(vol) :
-		    advfs_extent_take(vol, 1, &vdblk);
-	} while (err == -ENOSPC && pick && !IS_ERR(vol) && --tries);
+		    advfs_extent_take(vol, count, &vdblk);
+		if (err != -ENOSPC || IS_ERR(vol))
+			break;
+		if (count > 1)
+			count /= 2;
+		else if (!pick || !--tries)
+			break;
+	}
 	if (err)
 		goto out;
 
 	/* If the block held metadata before, buffers for it can still be
 	 * dirty and would be written over the file's data later. */
 	clean_bdev_aliases(vol->bdev, advfs_blk_to_lin(vdblk, sb),
-	    ADVFS_PGSZ >> sb->s_blocksize_bits);
+	    (sector_t)count * (ADVFS_PGSZ >> sb->s_blocksize_bits));
 
 	if (zero)
 		err = blkdev_issue_zeroout(vol->bdev,
 		    (sector_t)vdblk * (ADVFS_PGSZ >> SECTOR_SHIFT),
-		    ADVFS_PGSZ >> SECTOR_SHIFT, GFP_NOFS, 0);
+		    (sector_t)count * (ADVFS_PGSZ >> SECTOR_SHIFT),
+		    GFP_NOFS, 0);
 	if (!err)
-		err = advfs_extent_insert(ii, fob, vdblk, vol->vd_index);
+		err = advfs_extent_insert(ii, fob, count, vdblk,
+		    vol->vd_index);
 	if (err) {
-		advfs_extent_give(vol, vdblk, 1);
+		advfs_extent_give(vol, vdblk, count);
 	} else {
-		advfs_pending_add(ii, vol->vd_index, vdblk, 1);
-		inode_add_bytes(inode, ADVFS_PGSZ);
+		advfs_pending_add(ii, vol->vd_index, vdblk, count);
+		inode_add_bytes(inode, (loff_t)count * ADVFS_PGSZ);
 	}
 out:
 	mutex_unlock(&ii->xt_lock);
 
 	if (!err) {
 		mark_inode_dirty(inode);
-		return 1;
+		return count;
 	}
 	if (err == -EUCLEAN)
 		advfs_corrupt(sb, "tag %u: extent map is not in order\n",
