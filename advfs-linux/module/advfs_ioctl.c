@@ -1087,83 +1087,6 @@ static long advfs_ioctl_fitrim(struct file *file,
 	return err;
 }
 
-/* What FS_IOC_GETFSMAP has found. A record is written when the next one is
- * known, as the last one has a flag. */
-struct advfs_fsmap_out {
-	struct fsmap_head __user *arg;
-	uint32_t	max;		/* 0: only count */
-	uint32_t	entries;
-	bool		have;		/* rec is valid */
-	struct fsmap	rec;
-};
-
-static int advfs_fsmap_flush(struct advfs_fsmap_out *out, bool last)
-{
-	if (!out->have)
-		return 0;
-	if (last)
-		out->rec.fmr_flags |= FMR_OF_LAST;
-	out->have = false;
-	return copy_to_user(&out->arg->fmh_recs[out->entries - 1], &out->rec,
-	    sizeof(out->rec)) ? -EFAULT : 0;
-}
-
-/* 1 if there is no room for the record */
-static int advfs_fsmap_add(struct advfs_fsmap_out *out, uint32_t dev,
-    uint32_t start, uint32_t end, uint64_t owner)
-{
-	int err;
-
-	if (out->max) {
-		if (out->entries == out->max)
-			return 1;
-		err = advfs_fsmap_flush(out, false);
-		if (err)
-			return err;
-		out->rec = (struct fsmap) {
-			.fmr_device = dev,
-			.fmr_flags = FMR_OF_SPECIAL_OWNER,
-			.fmr_physical = (uint64_t)start * ADVFS_PGSZ,
-			.fmr_owner = owner,
-			.fmr_length = (uint64_t)(end - start) * ADVFS_PGSZ,
-		};
-		out->have = true;
-	}
-	out->entries++;
-	return 0;
-}
-
-/* The records from byte low to byte high of a volume. The first one starts
- * with the page of low, so that a call goes on where the last one ended. */
-static int advfs_fsmap_volume(struct advfs_volume *vol, uint32_t dev,
-    uint64_t low, uint64_t high, struct advfs_fsmap_out *out)
-{
-	uint32_t total = vol->total_clusters, pos;
-	int err = 0;
-
-	if (low / ADVFS_PGSZ >= total)
-		return 0;
-	pos = low / ADVFS_PGSZ;
-
-	while (!err && pos < total && (uint64_t)pos * ADVFS_PGSZ <= high) {
-		uint32_t start, count, end = total;
-		bool is_free = false;
-
-		if (advfs_free_run_get(vol, pos, &start, &count) &&
-		    start < total) {
-			is_free = start <= pos;
-			end = is_free ? min(start + count, total) : start;
-		}
-		err = advfs_fsmap_add(out, dev, pos, end,
-		    is_free ? FMR_OWN_FREE : FMR_OWN_UNKNOWN);
-		pos = end;
-		if (fatal_signal_pending(current))
-			return -EINTR;
-		cond_resched();
-	}
-	return err;
-}
-
 static bool advfs_fsmap_key_ok(struct advfs_sb_info *sbi,
     const struct fsmap *key)
 {
@@ -1183,6 +1106,85 @@ static bool advfs_fsmap_key_ok(struct advfs_sb_info *sbi,
 	return false;
 }
 
+/* The volume with the lowest device number that is at least *dev */
+static struct advfs_volume *advfs_fsmap_volume(struct advfs_sb_info *sbi,
+    uint32_t *dev)
+{
+	struct advfs_volume *found = NULL;
+	uint32_t found_dev = 0, i;
+
+	for (i = 1; i <= sbi->max_vd_index; i++) {
+		struct advfs_volume *vol = advfs_extent_volume(sbi, i);
+		uint32_t d;
+
+		if (!vol)
+			continue;
+		d = new_encode_dev(vol->bdev->bd_dev);
+		if (d >= *dev && (!found || d < found_dev)) {
+			found = vol;
+			found_dev = d;
+		}
+	}
+	*dev = found_dev;
+	return found;
+}
+
+/*
+ * Up to max records from byte *low of device *dev on, which both move, to the
+ * key hi. Returns how many. *last is set if there are no more. The first record
+ * starts with the page of *low, so that a call goes on where the last one
+ * ended. Called with volume_ops_mutex, so that volumes neither come nor go.
+ */
+static uint32_t advfs_fsmap_some(struct advfs_sb_info *sbi, uint32_t *dev,
+    uint64_t *low, const struct fsmap *hi, struct fsmap *recs, uint32_t max,
+    bool *last)
+{
+	uint32_t n = 0;
+
+	for (;;) {
+		uint32_t want = *dev, pos, end, start, count;
+		struct advfs_volume *vol = advfs_fsmap_volume(sbi, dev);
+		bool is_free = false;
+
+		if (!vol || *dev > hi->fmr_device)
+			break;
+		if (*dev != want)
+			*low = 0;
+		if (*dev == hi->fmr_device && *low > hi->fmr_physical)
+			break;
+		end = vol->total_clusters;
+		if (*low / ADVFS_PGSZ >= end) {
+			if (*dev == U32_MAX)
+				break;
+			++*dev;
+			*low = 0;
+			continue;
+		}
+		if (n == max)
+			return n;
+
+		pos = *low / ADVFS_PGSZ;
+		if (advfs_free_run_get(vol, pos, &start, &count) &&
+		    start < end) {
+			is_free = start <= pos;
+			end = is_free ? min(start + count, end) : start;
+		}
+		*low = (uint64_t)end * ADVFS_PGSZ;
+		recs[n++] = (struct fsmap) {
+			.fmr_device = *dev,
+			.fmr_flags = FMR_OF_SPECIAL_OWNER,
+			.fmr_physical = (uint64_t)pos * ADVFS_PGSZ,
+			.fmr_owner = is_free ? FMR_OWN_FREE : FMR_OWN_UNKNOWN,
+			.fmr_length = (uint64_t)(end - pos) * ADVFS_PGSZ,
+		};
+	}
+	*last = true;
+	return n;
+}
+
+/* Records that are copied to the user at a time, without a lock */
+#define ADVFS_FSMAP_RECS	(PAGE_SIZE / sizeof(struct fsmap))
+
 /*
  * What the space of the volumes is used for: only free or not, as ext4 does it
  * for the space of files. The records are in the order of the device numbers.
@@ -1190,10 +1192,12 @@ static bool advfs_fsmap_key_ok(struct advfs_sb_info *sbi,
 static long advfs_ioctl_getfsmap(struct advfs_sb_info *sbi,
     struct fsmap_head __user *arg)
 {
-	struct advfs_fsmap_out out = { .arg = arg };
 	const struct fsmap *lo, *hi;
 	struct fsmap_head head;
-	uint64_t low, dev = 0;	/* the device numbers below are done */
+	uint32_t dev, total = 0;
+	struct fsmap *recs;
+	bool last = false;
+	uint64_t low;
 	int err = 0;
 
 	if (copy_from_user(&head, arg, sizeof(head)))
@@ -1212,49 +1216,43 @@ static long advfs_ioctl_getfsmap(struct advfs_sb_info *sbi,
 	if (lo->fmr_device > hi->fmr_device ||
 	    (lo->fmr_device == hi->fmr_device && low > hi->fmr_physical))
 		return -EINVAL;
-	out.max = head.fmh_count;
+	dev = lo->fmr_device;
 
-	/* Volumes neither come nor go */
-	err = mutex_lock_killable(&sbi->volume_ops_mutex);
-	if (err)
-		return err;
-	if (!advfs_fsmap_key_ok(sbi, lo) || !advfs_fsmap_key_ok(sbi, hi))
-		err = -EINVAL;
+	recs = kmalloc_array(ADVFS_FSMAP_RECS, sizeof(*recs), GFP_KERNEL);
+	if (!recs)
+		return -ENOMEM;
 
-	while (!err) {
-		struct advfs_volume *next = NULL;
-		uint32_t next_dev = 0, i;
+	while (!err && !last && (!head.fmh_count || total < head.fmh_count)) {
+		uint32_t n = ADVFS_FSMAP_RECS;
 
-		for (i = 1; i <= sbi->max_vd_index; i++) {
-			struct advfs_volume *vol = advfs_extent_volume(sbi, i);
-			uint32_t d;
-
-			if (!vol)
-				continue;
-			d = new_encode_dev(vol->bdev->bd_dev);
-			if (d >= dev && (!next || d < next_dev)) {
-				next = vol;
-				next_dev = d;
-			}
-		}
-		if (!next || next_dev > hi->fmr_device)
+		if (head.fmh_count)
+			n = min(n, head.fmh_count - total);
+		err = mutex_lock_killable(&sbi->volume_ops_mutex);
+		if (err)
 			break;
-		dev = (uint64_t)next_dev + 1;
-		if (next_dev < lo->fmr_device)
-			continue;
-		err = advfs_fsmap_volume(next, next_dev,
-		    next_dev == lo->fmr_device ? low : 0,
-		    next_dev == hi->fmr_device ? hi->fmr_physical : U64_MAX,
-		    &out);
-	}
-	mutex_unlock(&sbi->volume_ops_mutex);
+		if (!total && (!advfs_fsmap_key_ok(sbi, lo) ||
+		    !advfs_fsmap_key_ok(sbi, hi)))
+			err = -EINVAL;
+		else
+			n = advfs_fsmap_some(sbi, &dev, &low, hi, recs, n,
+			    &last);
+		mutex_unlock(&sbi->volume_ops_mutex);
+		if (err)
+			break;
 
-	if (err >= 0)
-		err = advfs_fsmap_flush(&out, !err);
+		if (last && n)
+			recs[n - 1].fmr_flags |= FMR_OF_LAST;
+		if (head.fmh_count && copy_to_user(&arg->fmh_recs[total],
+		    recs, n * sizeof(*recs)))
+			err = -EFAULT;
+		total += n;
+		cond_resched();
+	}
+	kfree(recs);
 	if (err)
 		return err;
 
-	head.fmh_entries = out.entries;
+	head.fmh_entries = total;
 	head.fmh_oflags = FMH_OF_DEV_T;
 	return copy_to_user(arg, &head, sizeof(head)) ? -EFAULT : 0;
 }
@@ -1299,10 +1297,12 @@ static advfs_fileset_entry_t *advfs_fileset_rec(advfs_bmt_page_t *bmt)
 {
 	advfs_mcell_rec_t *hdr = (advfs_mcell_rec_t *)advfs_mcell_find_rec(
 	    &bmt->bsMCA[0], ADVFS_BSR_BFS_ATTR);
+	advfs_fileset_entry_t *fs;
 
-	if (!hdr || hdr->bCnt < sizeof(*hdr) + sizeof(advfs_fileset_entry_t))
+	if (!hdr || hdr->bCnt < sizeof(*hdr) + sizeof(*fs))
 		return NULL;
-	return (advfs_fileset_entry_t *)(hdr + 1);
+	fs = (advfs_fileset_entry_t *)(hdr + 1);
+	return advfs_fileset_entry_validate(fs) == ADVFS_E_OK ? fs : NULL;
 }
 
 static long advfs_ioctl_get_label(struct advfs_sb_info *sbi,

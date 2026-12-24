@@ -535,6 +535,27 @@ static int advfs_shift_range(struct inode *inode, int mode, loff_t offset,
 	    insert ? size + len : size - len, &done);
 }
 
+#ifdef FALLOC_FL_WRITE_ZEROES
+/* Whether every volume can have zeros without writing them: the file can have
+ * blocks on any of them */
+static bool advfs_can_unmap_zeroes(struct advfs_sb_info *sbi)
+{
+	bool can = true;
+	uint32_t i;
+
+	/* Keeps the devices open */
+	down_read(&sbi->bdev_sem);
+	for (i = 1; i <= sbi->max_vd_index; i++) {
+		struct advfs_volume *vol = advfs_extent_volume(sbi, i);
+
+		if (vol && !bdev_write_zeroes_unmap_sectors(vol->bdev))
+			can = false;
+	}
+	up_read(&sbi->bdev_sem);
+	return can;
+}
+#endif
+
 static long advfs_fallocate(struct file *file, int mode, loff_t offset,
     loff_t len)
 {
@@ -556,7 +577,7 @@ static long advfs_fallocate(struct file *file, int mode, loff_t offset,
 	case FALLOC_FL_WRITE_ZEROES:
 		/* Every kind of zeroing gives written blocks here. As with
 		 * others, only if the device does not write them all. */
-		if (!bdev_write_zeroes_unmap_sectors(inode->i_sb->s_bdev)) {
+		if (!advfs_can_unmap_zeroes(ADVFS_SB(inode->i_sb))) {
 			err = -EOPNOTSUPP;
 			goto out;
 		}

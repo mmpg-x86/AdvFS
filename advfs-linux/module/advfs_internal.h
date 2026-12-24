@@ -619,6 +619,9 @@ struct advfs_inode_info {
 	/* Mcells that it may take to write the map, 0 if it is on disk as it
 	 * is. Protected by xt_lock. */
 	uint32_t             map_need;
+	/* So many entries of the map are at the start of the one on disk too,
+	 * UINT_MAX if that is the same. Protected by xt_lock. */
+	uint32_t             map_same;
 
 	/* The block with the end of the file in it has zeros behind the end,
 	 * on disk. Protected by the inode lock. */
@@ -1013,8 +1016,9 @@ const advfs_xtra_xt_t *advfs_xtra_rec(const advfs_mcell_t *mc, uint32_t *cnt);
 void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
     uint32_t n);
 #define ADVFS_FILL_MAX		1024	/* pages at a time */
-/* The most that one more piece adds to map_need of a file */
-#define ADVFS_PIECE_NEED	5
+/* The most that one more piece adds to map_need of a file, if the map behind it
+ * has to be written anyway */
+#define ADVFS_PIECE_NEED	6
 int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
     struct advfs_volume *vol, bool zero);
 int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,

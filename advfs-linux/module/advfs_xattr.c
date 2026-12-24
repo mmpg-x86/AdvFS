@@ -234,15 +234,27 @@ static void pl_copy(const struct pl_chain *pl, const struct pl_entry *e,
 	}
 }
 
+static bool advfs_has_xattrs(struct super_block *sb)
+{
+	/* Version 3 has records without pl_num and pl_seg */
+	return ADVFS_SB(sb)->ods_version >= 4;
+}
+
+/* Whether a part of an entry is in there */
 static bool pl_cell_used(const advfs_mcell_t *mc)
 {
 	const advfs_mcell_rec_t *rec;
 	uint32_t off, len, next;
 
-	for (off = 0; (rec = pl_rec(mc, off, &len, &next)); off = next)
-		if (rec->type == ADVFS_BSR_PROPLIST_HEAD ||
-		    rec->type == ADVFS_BSR_PROPLIST_DATA)
+	for (off = 0; (rec = pl_rec(mc, off, &len, &next)); off = next) {
+		const advfs_pl_head_t *h = (const advfs_pl_head_t *)(rec + 1);
+
+		if (rec->type == ADVFS_BSR_PROPLIST_DATA ||
+		    (rec->type == ADVFS_BSR_PROPLIST_HEAD &&
+		    len >= sizeof(*h) &&
+		    !(ADVFS_R64(h->flags) & ADVFS_PL_DELETED)))
 			return true;
+	}
 	return false;
 }
 
@@ -262,7 +274,7 @@ int advfs_xattr_fiemap(struct inode *inode,
 		return -EIO;
 	fieinfo->fi_flags &= ~FIEMAP_FLAG_XATTR;
 	ret = fiemap_prep(inode, fieinfo, start, &len, 0);
-	if (ret)
+	if (ret || !advfs_has_xattrs(inode->i_sb))
 		return ret;
 
 	down_read(&ii->xattr_sem);
@@ -328,12 +340,6 @@ static int pl_find(const struct pl_chain *pl, const char *name,
 /* ------------------------------------------------------------------ */
 /* Reading                                                            */
 /* ------------------------------------------------------------------ */
-
-static bool advfs_has_xattrs(struct super_block *sb)
-{
-	/* Version 3 has records without pl_num and pl_seg */
-	return ADVFS_SB(sb)->ods_version >= 4;
-}
 
 static int advfs_xattr_get(struct inode *inode, const char *name,
     void *buffer, size_t size)

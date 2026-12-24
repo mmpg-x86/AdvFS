@@ -46,6 +46,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->dindex = NULL;
 	ii->dindex_retry = 0;
 	ii->map_need = 0;
+	ii->map_same = UINT_MAX;
 #ifdef CONFIG_QUOTA
 	memset(&ii->i_dquot, 0, sizeof(ii->i_dquot));
 #endif
@@ -575,23 +576,58 @@ static void advfs_xt_emit(struct advfs_xt_map *map, uint32_t *n,
 	(*n)++;
 }
 
-/* The mcells that writing the map can take, when all but its first part has to
- * be written again. Called with xt_lock when the map has changed. */
-static void advfs_map_changed(struct advfs_inode_info *ii)
+/* The mcells that writing the map can take, if only the first entries of it, as
+ * many as same says, are on disk. A chain mcell with one that has changed is
+ * replaced, and all behind it, while the old ones are still in use. */
+static uint32_t advfs_map_cells(struct advfs_sb_info *sbi,
+    const struct advfs_xt_map *map, uint32_t same)
+{
+	uint32_t i, need;
+
+	/* The primary mcell has room for the first piece */
+	if (!map || !map->count || same >= map->count ||
+	    (map->count <= ADVFS_BMT_XTNTS && map->e[0].vdIndex <= 1))
+		return 0;
+	need = (map->count - same) / (ADVFS_BMT_XTRA_XTNTS - 1) + 3;
+	/* A mcell only has pieces of its own volume */
+	for (i = max(same, 1U); sbi->max_vd_index > 1 && i + 1 < map->count;
+	    i++)
+		need += map->e[i].vdIndex != map->e[i - 1].vdIndex;
+	return need;
+}
+
+/* How many entries stay if the map changes from page fob on */
+static uint32_t advfs_map_keeps(const struct advfs_inode_info *ii,
+    const struct advfs_xt_map *map, uint32_t fob)
+{
+	uint32_t i = map ? advfs_xt_behind(map, fob) : 0;
+
+	return min(ii->map_same, i ? i - 1 : 0);
+}
+
+/* Called with xt_lock when the map has changed from page fob on */
+static void advfs_map_changed(struct advfs_inode_info *ii, uint32_t fob)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(ii->vfs_inode.i_sb);
 	const struct advfs_xt_map *map = advfs_xt_locked(ii);
-	uint32_t i, need = 0;
+	uint32_t need;
 
-	/* The primary mcell has room for the first piece */
-	if (map->count > ADVFS_BMT_XTNTS || map->e[0].vdIndex > 1)
-		need = map->count / (ADVFS_BMT_XTRA_XTNTS - 1) + 2;
-	/* A mcell only has pieces of its own volume */
-	for (i = 1; need && sbi->max_vd_index > 1 && i + 1 < map->count; i++)
-		need += map->e[i].vdIndex != map->e[i - 1].vdIndex;
-
+	ii->map_same = advfs_map_keeps(ii, map, fob);
+	need = advfs_map_cells(sbi, map, ii->map_same);
 	atomic_add((int)need - (int)ii->map_need, &sbi->map_need);
 	ii->map_need = need;
+}
+
+/* What another piece at page fob can add to map_need. It counts before the
+ * piece takes its blocks. */
+static uint32_t advfs_piece_need(struct advfs_inode_info *ii, uint32_t fob)
+{
+	const struct advfs_xt_map *map = advfs_xt_locked(ii);
+	uint32_t need = advfs_map_cells(ADVFS_SB(ii->vfs_inode.i_sb), map,
+	    advfs_map_keeps(ii, map, fob));
+
+	return ADVFS_PIECE_NEED + (need > ii->map_need ?
+	    need - ii->map_need : 0);
 }
 
 /* The map on disk is the one in memory, or it does not matter any more */
@@ -599,6 +635,7 @@ static void advfs_map_saved(struct advfs_inode_info *ii)
 {
 	atomic_sub(ii->map_need, &ADVFS_SB(ii->vfs_inode.i_sb)->map_need);
 	ii->map_need = 0;
+	ii->map_same = UINT_MAX;
 }
 
 /*
@@ -626,8 +663,8 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 		    last->vdIndex == vd_index &&
 		    (uint64_t)last->vdBlk + (fob - last->bfPage) == vdblk) {
 			WRITE_ONCE(term->bfPage, fob + pages);
-			if (!ii->map_need)
-				advfs_map_changed(ii);
+			if (ii->map_same > count - 2)
+				advfs_map_changed(ii, last->bfPage);
 			return 0;
 		}
 	}
@@ -694,7 +731,7 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 	}
 
 	rcu_assign_pointer(ii->xt, map);
-	advfs_map_changed(ii);
+	advfs_map_changed(ii, fob);
 	if (old)
 		kvfree_rcu(old, rcu);
 	return 0;
@@ -768,7 +805,7 @@ static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
 	}
 
 	rcu_assign_pointer(ii->xt, map);
-	advfs_map_changed(ii);
+	advfs_map_changed(ii, first);
 	/* After the map: who sees the new number sees the new map */
 	smp_store_release(&ii->xt_gen, ii->xt_gen + 1);
 	*cut = old;
@@ -907,7 +944,9 @@ static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
 	}
 
 	rcu_assign_pointer(ii->xt, map);
-	advfs_map_changed(ii);
+	/* All of it: no mcell of the chain stays on a volume that is being
+	 * emptied */
+	advfs_map_changed(ii, 0);
 	smp_store_release(&ii->xt_gen, ii->xt_gen + 1);
 	*was = old;
 	return 0;
@@ -959,7 +998,7 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	const struct advfs_xt_map *map = advfs_xt_locked(ii);
-	uint32_t count, fob, from, to, i;
+	uint32_t count, fob, from, to, need, i;
 	struct advfs_volume *dst;
 	struct advfs_xt_map *was;
 	int waits = ADVFS_FREED_TRIES;
@@ -976,21 +1015,23 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 	count = min3(map->e[i + 1].bfPage - fob, max,
 	    (uint32_t)ADVFS_COPY_PAGES);
 
+	need = advfs_piece_need(ii, 0);
+	atomic_add(need, &sbi->map_need);
+
 	/* If possible next to what is in front of it */
 	do {
 		dst = advfs_alloc_pick_volume(sbi, i && advfs_vdblk_mapped(
 		    map->e[i - 1].vdBlk) ? map->e[i - 1].vdIndex : 0,
 		    count);
 	} while (IS_ERR(dst) && advfs_log_get_freed(sbi, NULL, &waits));
-	if (IS_ERR(dst))
-		return PTR_ERR(dst);
-	if (dst == src)
-		return -ENOSPC;
+	err = IS_ERR(dst) ? PTR_ERR(dst) : dst == src ? -ENOSPC : 0;
+	if (err)
+		goto out;
 	while ((err = advfs_extent_take(dst, count, false, &to)) == -ENOSPC &&
 	    (count > 1 || advfs_log_get_freed(sbi, dst, &waits)))
 		count = max(count / 2, 1U);
 	if (err)
-		return err;
+		goto out;
 
 	clean_bdev_aliases(dst->bdev, advfs_blk_to_lin(to, inode->i_sb),
 	    (sector_t)count * (ADVFS_PGSZ >> inode->i_sb->s_blocksize_bits));
@@ -1000,12 +1041,14 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 		    &was);
 	if (err) {
 		advfs_extent_give(dst, to, count);
-		return err;
+		goto out;
 	}
 	advfs_pending_add(ii, dst->vd_index, to, count);
 	advfs_drop_blocks(inode, was, fob, fob + count, runs);
 	kvfree_rcu(was, rcu);
-	return count;
+out:
+	atomic_sub(need, &sbi->map_need);
+	return err ? err : count;
 }
 
 /* Pages that move in one go, before the inode is written */
@@ -1147,7 +1190,7 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	const struct advfs_xt_map *map;
 	bool pick = !vol;
-	uint32_t vdblk, near = 0, i, n;
+	uint32_t vdblk, near = 0, need, i, n;
 	int tries = 2, waits = ADVFS_FREED_TRIES;
 	int err;
 
@@ -1159,8 +1202,8 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 		mutex_unlock(&ii->xt_lock);
 		return 0;
 	}
-	/* What this piece can add to map_need, before it takes the blocks */
-	atomic_add(ADVFS_PIECE_NEED, &sbi->map_need);
+	need = advfs_piece_need(ii, fob);
+	atomic_add(need, &sbi->map_need);
 	count = clamp_t(uint32_t, count, 1, ADVFS_FILL_MAX);
 	i = map ? advfs_xt_behind(map, fob) : 0;
 	for (n = i; n > 0 && !near; n--)
@@ -1226,7 +1269,7 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 		advfs_pending_add(ii, vol->vd_index, vdblk, count);
 	}
 out:
-	atomic_sub(ADVFS_PIECE_NEED, &sbi->map_need);
+	atomic_sub(need, &sbi->map_need);
 	mutex_unlock(&ii->xt_lock);
 
 	if (!err) {

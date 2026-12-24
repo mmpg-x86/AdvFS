@@ -28,7 +28,7 @@ def fail(msg):
         print('FAIL:', msg)
 
 force = ['-F'] if '-F' in run('/opt/advfs/mkfs_advfs', ok=False).stderr else []
-for rnd in range(6):
+for rnd in range(7):
     run('/opt/advfs/mkfs_advfs', *force, '-s', '128m', '-d', 'full', '-f',
         'default', DEV)
     run('mount', '-t', 'advfs', DEV, M)
@@ -39,11 +39,28 @@ for rnd in range(6):
     have = {}
     full = made = made_pages = 0
     files = [os.open('%s/f%04d' % (M, i), os.O_RDWR | os.O_CREAT)
-             for i in range((500, 900, 40, 200, 300, 60)[rnd])]
+             for i in range((500, 900, 40, 200, 300, 60, 100)[rnd])]
+    if rnd == 6:    # maps that are on disk change at the start of a full disk
+        for page in range(2, 520, 4):
+            for i, fd in enumerate(files):
+                have[i, page] = data = b'%08d' % random.randrange(10 ** 8) * 512
+                os.pwrite(fd, data, page * PG)
+        os.sync()
+        with open(M + '/fill', 'wb', buffering=0) as f:
+            try:
+                while True:
+                    f.write(b'f' * PG)
+            except OSError as e:
+                if e.errno != errno.ENOSPC:
+                    raise
+            f.truncate(max(f.tell() - 150 * PG, 0))
+        os.sync()
     while full < 50:
         i = random.randrange(len(files))
         # Every other page, so each one is an extent
-        if rnd < 4:
+        if rnd == 6:
+            page = 4 * random.randrange(4)
+        elif rnd < 4:
             page = 2 * random.randrange((60, 40, 2000, 300)[rnd])
         else:       # one file after the other: neighbours on disk
             i = min(made_pages // (50, 400)[rnd - 4], len(files) - 1)
