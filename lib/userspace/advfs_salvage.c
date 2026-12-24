@@ -858,20 +858,27 @@ scan_cells(struct sv *sv, int top, int *lf, advfs_file_t *root)
 				continue;
 			for (k = 0; k < map->run[r].cnt; k++) {
 				c.page = map->run[r].page + k;
-				if (!src->op->bmt_page(src, i, c.page)) {
-					if (root != NULL)
-						continue;
+				rc = src->op->bmt_page(src, i, c.page);
+				if (rc != ADVFS_E_OK && root == NULL) {
 					sv->nbad++;
 					fprintf(sv->log, "BMT page %u of "
-					    "volume %u cannot be used: files "
-					    "can be missing.\n", c.page, c.vd);
-					continue;
+					    "volume %u %s: files can be "
+					    "missing.\n", c.page, c.vd,
+					    rc == ADVFS_E_CORRUPT ?
+					    "is damaged" : "cannot be used");
 				}
+				if (rc == ADVFS_E_IO)
+					continue;
 				for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS;
 				    c.cell++) {
 					if (src->op->open_cell(src, &c, &f) !=
 					    ADVFS_E_OK)
 						continue;
+					if (src->op->own != NULL &&
+					    !src->op->own(src, &f)) {
+						advfs_file_close(&f);
+						continue;
+					}
 					num = f.tag.num;
 					rc = ADVFS_E_OK;
 					if (root != NULL &&
@@ -949,16 +956,18 @@ report_lost(struct sv *sv)
 	advfs_file_t f;
 	char name[16];
 	uint32_t num;
+	int rc;
 
 	for (num = ADVFS_TAG_ROOT + 1U; num < sv->ntags; num++) {
 		if (seen(sv, num, false) ||
 		    tag_bit(sv, sv->told, num, false) ||
 		    !tag_bit(sv, sv->used, num, false))
 			continue;
-		if (open_tag(sv, num, &f) == ADVFS_E_OK) {
+		rc = open_tag(sv, num, &f);
+		if (rc == ADVFS_E_OK)
 			advfs_file_close(&f);	/* deleted */
+		if (rc == ADVFS_E_OK || rc == ADVFS_E_NOENT)
 			continue;
-		}
 		snprintf(name, sizeof(name), "#%u", num);
 		bad(sv, name, num, "the file is lost, and so is its name");
 	}
@@ -983,7 +992,8 @@ copy_unnamed(struct sv *sv, int top)
 			fprintf(sv->log, "Tag directory page %u is damaged: "
 			    "files can be missing.\n", num);
 		}
-		for (i = 1; i < ADVFS_TD_TAGS_PG; i++) {
+		for (i = num > 0 && sv->src->op->first_slot ? 0U : 1U;
+		    i < ADVFS_TD_TAGS_PG; i++) {
 			if (ADVFS_R16(td.tMapA[i].u.inuse.seqNo) &
 			    ADVFS_TD_IN_USE)
 				(void)tag_bit(sv, sv->used,
@@ -1278,14 +1288,15 @@ own_bmt(const advfs_src_t *src, uint32_t i)
 	return &src->dom->vol[i].rsv[ADVFS_RSV_BMT];
 }
 
-static bool
+static int
 own_bmt_page(const advfs_src_t *src, uint32_t i, uint32_t page)
 {
 	advfs_bmt_page_t pg;
 
-	return advfs_rsv_read(src->dom, src->dom->vol[i].vd, ADVFS_RSV_BMT,
-	    page, &pg) == ADVFS_E_OK &&
-	    advfs_bmt_page_validate(&pg) == ADVFS_E_OK;
+	if (advfs_rsv_read(src->dom, src->dom->vol[i].vd, ADVFS_RSV_BMT, page,
+	    &pg) != ADVFS_E_OK || advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	return ADVFS_E_OK;
 }
 
 /*
@@ -1370,6 +1381,7 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	}
 	src.op = &own_ops;
 	src.dom = dom;
+	src.set = NULL;
 	src.td_pages = dom->td_pages;
 	src.any_tag = false;
 	rc = copy_fileset(&src, top, mode, made, log, &sum);

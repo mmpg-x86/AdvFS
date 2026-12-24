@@ -24,6 +24,9 @@ typedef struct advfs_src_ops {
 	int	(*open)(const advfs_src_t *src, uint32_t num, advfs_file_t *f);
 	int	(*open_cell)(const advfs_src_t *src, const advfs_cell_ref_t *c,
 		    advfs_file_t *f);
+	/* Whether an open file, found by its mcell, is one of this fileset.
+	 * NULL: there is only one. */
+	bool	(*own)(const advfs_src_t *src, const advfs_file_t *f);
 	/* Page i of a run with blocks */
 	int	(*read)(const advfs_src_t *src, const advfs_run_t *r,
 		    uint32_t i, void *buf);
@@ -39,9 +42,13 @@ typedef struct advfs_src_ops {
 		    advfs_tag_record_t *rec);
 	int	(*tag_page)(const advfs_src_t *src, uint32_t page,
 		    advfs_tdir_pg_t *td);
-	/* The map of the BMT of dom->vol[i], and whether a page is usable */
+	/* The map of the BMT of dom->vol[i], and the state of a page of it.
+	 * open_cell can still find something on one with ADVFS_E_CORRUPT. */
 	const advfs_map_t *(*bmt)(const advfs_src_t *src, uint32_t i);
-	bool	(*bmt_page)(const advfs_src_t *src, uint32_t i, uint32_t page);
+	int	(*bmt_page)(const advfs_src_t *src, uint32_t i, uint32_t page);
+	/* The first slot of a tag directory page is in use, too, but not that
+	 * of tag 0 */
+	bool	first_slot;
 	/* Calls fn for each file whose map leaves out a part.  False if that
 	 * cannot be checked.  NULL: it is not known how. */
 	bool	(*gaps)(const advfs_src_t *src,
@@ -51,6 +58,7 @@ typedef struct advfs_src_ops {
 struct advfs_src {
 	const advfs_src_ops_t *op;
 	advfs_dom_t	*dom;
+	void		*set;		/* for op */
 	uint32_t	 td_pages;	/* of the tag directory */
 	bool		 any_tag;	/* open finds files that are not in it */
 };

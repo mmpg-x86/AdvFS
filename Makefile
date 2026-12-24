@@ -73,6 +73,7 @@ check-headers:
 	@printf '#include "advfs/ods_extent.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
 	@printf '#include "advfs/ods_dir.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
 	@printf '#include "advfs/ods_log.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
+	@printf '#include "advfs/ods_tru64.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
 	@echo "Headers OK"
 
 lint:

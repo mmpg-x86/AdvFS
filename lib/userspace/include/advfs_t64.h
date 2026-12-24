@@ -1,0 +1,66 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs_t64.h -- read the files of a domain made by Tru64 UNIX.
+ *
+ * For volumes of the on-disk versions 3 and 4 that can be damaged.  Nothing
+ * is ever written to them.  The log is not replayed, as only Tru64 can do
+ * that; what was in it and not yet in its place is missing.
+ */
+
+#ifndef _ADVFS_T64_H_
+#define _ADVFS_T64_H_
+
+#include <stdio.h>
+
+#include "advfs_dom.h"
+#include "advfs_salvage.h"
+
+struct advfs_t64;
+
+/* A fileset.  A clone reads what it does not have from its original. */
+typedef struct advfs_t64_set {
+	struct advfs_t64 *t;
+	uint32_t	 tag;		/* in the directory of the filesets */
+	uint32_t	 orig_tag;	/* of the original, 0: not a clone */
+	struct advfs_t64_set *orig;	/* NULL also if it is lost */
+	uint32_t	 frag_tag;	/* 0: no frag file */
+	char		 name[ADVFS_BFS_NAME_SZ + 1];	/* can be empty */
+	advfs_cell_ref_t cell;		/* primary mcell of the tag directory,
+					 * volume 0: lost */
+	advfs_map_t	 tagdir;
+	advfs_file_t	 frags;
+	bool		 has_frags;
+	advfs_src_t	 src;		/* for advfs_salvage */
+} advfs_t64_set_t;
+
+/* The primary mcell of a file, found without the tag directory */
+typedef struct advfs_t64_home {
+	uint32_t	 set, num, seq;
+	advfs_cell_ref_t cell;
+} advfs_t64_home_t;
+
+typedef struct advfs_t64 {
+	advfs_dom_t	*dom;
+	FILE		*log;
+	uint32_t	 version;
+	uint32_t	 nbad;		/* problems reported to log */
+	uint64_t	 max_pgs;	/* no file has more */
+	advfs_t64_set_t	*set;
+	uint32_t	 nset;
+	advfs_t64_home_t *home;		/* sorted; from all mcells */
+	uint32_t	 nhome, home_alloc;
+	bool		 have_homes;
+	bool		 nomem;
+} advfs_t64_t;
+
+/*
+ * Read what the volumes say about themselves and the filesets.  dom was opened
+ * with ADVFS_DOM_TRU64 and has only such volumes; their maps in vol[].rsv have
+ * block numbers of 512 bytes afterwards.  Damage is reported to log and
+ * counted in nbad.  Only fails without memory, or if there is no fileset.
+ */
+int  advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log);
+void advfs_t64_close(advfs_t64_t *t);
+
+#endif /* _ADVFS_T64_H_ */
