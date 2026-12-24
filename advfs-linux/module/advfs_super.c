@@ -203,7 +203,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		if (*path == '\0')
 			continue;
 
-		mode = sb_rdonly(sb) ? BLK_OPEN_READ :
+		mode = bdev_read_only(sb->s_bdev) ? BLK_OPEN_READ :
 		    (BLK_OPEN_READ | BLK_OPEN_WRITE |
 		     BLK_OPEN_RESTRICT_WRITES);
 		bdev_file = bdev_file_open_by_path(path, mode,
@@ -901,12 +901,18 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	    "FTA_BS_VD_REMOVE_V1",
 	    fta_vd_remove_redo, fta_vd_remove_undo, NULL);
 
-	/* Init operational log on RW mount (discovers or allocates log) */
-	if (!sb_rdonly(sb)) {
+	/* Init operational log (discovers or, if RW, allocates log). A
+	 * read-only mount needs the replay as well: the last transactions
+	 * can be in the log only, and a page of theirs on disk without the
+	 * others. */
+	if (advfs_vol1(sbi)->io.write) {
 		err = advfs_log_init(sbi);
 		if (err) {
+			/* It may hold transactions that need replay */
 			advfs_warn(sb, "log init failed (%d), "
-			    "continuing without WAL\n", err);
+			    "mounting read-only\n", err);
+			sbi->journal.failed = true;
+			sb->s_flags |= SB_RDONLY;
 		} else if (sbi->journal.active) {
 			advfs_info(sb, "log: %u pages at block %u\n",
 			    sbi->journal.log_pg_count,
@@ -924,18 +930,11 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				goto err_free_scratch;
 		}
 	} else {
-		/* RO mount: warn if dirty but allow */
-		if (advfs_vol1(sbi)->sbm_blk &&
-		    advfs_vol1(sbi)->sbm_pg_count) {
-			/* Log discovery for dirty check only */
-			advfs_log_init(sbi);
-			if (sbi->journal.active) {
-				/* Can't run full clean detection without
-				 * the log — just note it may be dirty */
-				advfs_info(sb, "read-only mount, "
-				    "recovery deferred\n");
-			}
-		}
+		/* The device cannot be written to: warn if dirty but allow */
+		if (!advfs_log_init(sbi) && sbi->journal.active &&
+		    !advfs_log_is_clean_shutdown(sbi))
+			advfs_warn(sb, "the device is read-only and its log needs replay, recent changes can be missing\n");
+		sbi->journal.active = false;
 	}
 
 	/* Look up root directory (tag 2) — read real seqNo from tag dir */
@@ -1059,6 +1058,30 @@ static int advfs_parse_param(struct fs_context *fc,
 	return 0;
 }
 
+static int advfs_reconfigure(struct fs_context *fc)
+{
+	struct super_block *sb = fc->root->d_sb;
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	uint32_t i;
+
+	if (!sb_rdonly(sb) || (fc->sb_flags & SB_RDONLY)) {
+		sync_filesystem(sb);
+		return 0;
+	}
+
+	/* Without a working log nothing can be changed safely */
+	if (!sbi->journal.active || sbi->journal.failed) {
+		advfs_err(sb, "no usable log, cannot remount read-write\n");
+		return -EROFS;
+	}
+	for (i = 0; i < sbi->max_vd_index; i++) {
+		if (sbi->vols[i].state == ADVFS_VDS_ACTIVE &&
+		    bdev_read_only(sbi->vols[i].bdev))
+			return -EROFS;
+	}
+	return 0;
+}
+
 static void advfs_free_fc(struct fs_context *fc)
 {
 	struct advfs_mount_opts *opts = fc->fs_private;
@@ -1072,6 +1095,7 @@ static void advfs_free_fc(struct fs_context *fc)
 static const struct fs_context_operations advfs_context_ops = {
 	.parse_param = advfs_parse_param,
 	.get_tree    = advfs_get_tree,
+	.reconfigure = advfs_reconfigure,
 	.free        = advfs_free_fc,
 };
 

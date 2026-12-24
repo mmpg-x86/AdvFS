@@ -83,7 +83,8 @@ static struct dentry *advfs_lookup(struct inode *dir, struct dentry *dentry,
 		if (err) {
 			advfs_warn(sb, "dir page %u read failed for ino %llu\n",
 			    pg, (unsigned long long)dir->i_ino);
-			continue;
+			kfree(page_buf);
+			return ERR_PTR(err);
 		}
 
 		advfs_dir_iter_init(&it, page_buf);
@@ -1108,6 +1109,10 @@ int advfs_mcell_free(struct super_block *sb,
 /*
  * Dir entry recovery helper: read a dir page by looking up the parent
  * directory's extent map from tag dir → mcell → BSR_XTNTS.
+ *
+ * -ENOENT if there is no such directory: a later transaction in the log
+ * removed it, and its pages reached the disk. The callbacks have nothing to
+ * do then.
  */
 static int
 dir_recovery_map(struct advfs_sb_info *sbi, uint32_t dir_tag,
@@ -1139,8 +1144,9 @@ dir_recovery_map(struct advfs_sb_info *sbi, uint32_t dir_tag,
 
 	/* A free slot has no mcell: bfMCId is the free list link there */
 	mcid = trec.u.inuse.bfMCId;
-	if (!(trec.u.inuse.seqNo & ADVFS_TD_IN_USE) ||
-	    mcid.cell >= ADVFS_BSPG_CELLS ||
+	if (!(trec.u.inuse.seqNo & ADVFS_TD_IN_USE))
+		return -ENOENT;
+	if (mcid.cell >= ADVFS_BSPG_CELLS ||
 	    mcid.page >= advfs_vol1(sbi)->bmt_pg_count)
 		return -EUCLEAN;
 
@@ -1154,7 +1160,9 @@ dir_recovery_map(struct advfs_sb_info *sbi, uint32_t dir_tag,
 		kfree(bmt);
 		return -EIO;
 	}
-	if (bmt->bsMCA[mcid.cell].tag.num != dir_tag)
+	if (bmt->bsMCA[mcid.cell].tag.num == 0)
+		rc = -ENOENT;
+	else if (bmt->bsMCA[mcid.cell].tag.num != dir_tag)
 		rc = -EUCLEAN;
 	else
 		rc = advfs_mcell_map_page(sbi, &bmt->bsMCA[mcid.cell],
@@ -1263,8 +1271,11 @@ int fta_dir_insert_redo(struct super_block *sb,
 	}
 
 	err = dir_recovery_read_page(sbi, r->dir_tag, r->page_idx, page_buf);
-	if (err)
+	if (err) {
+		if (err == -ENOENT)
+			err = 0;
 		goto out;
+	}
 
 	/* The entry without the slack behind its hidden tag */
 	{
@@ -1358,7 +1369,7 @@ int fta_dir_insert_undo(struct super_block *sb,
 	err = dir_recovery_read_page(sbi, r->dir_tag, r->page_idx, page_buf);
 	if (err) {
 		kfree(page_buf);
-		return err;
+		return err == -ENOENT ? 0 : err;
 	}
 
 	memcpy(page_buf + r->entry_offset, &zero, 4);
@@ -1389,7 +1400,7 @@ int fta_dir_remove_redo(struct super_block *sb,
 	err = dir_recovery_read_page(sbi, r->dir_tag, r->page_idx, page_buf);
 	if (err) {
 		kfree(page_buf);
-		return err;
+		return err == -ENOENT ? 0 : err;
 	}
 
 	memcpy(page_buf + r->entry_offset, &zero, 4);
@@ -1438,9 +1449,13 @@ static int advfs_dir_find_slot(struct inode *dir, uint32_t need,
 		const advfs_dir_entry_t *e;
 		advfs_dir_iter_t it;
 		uint32_t run = 0;
+		int err;
 
-		if (advfs_read_dir_page(dir, pg, buf))
-			continue;
+		err = advfs_read_dir_page(dir, pg, buf);
+		if (err) {
+			kfree(buf);
+			return err;
+		}
 
 		advfs_dir_iter_init(&it, buf);
 		while ((e = advfs_dir_iter_next(&it)) != NULL) {
@@ -1706,8 +1721,10 @@ int advfs_dir_remove_entry(struct inode *dir,
 		const advfs_dir_entry_t *e;
 
 		err = advfs_read_dir_page(dir, pg, scan_buf);
-		if (err)
-			continue;
+		if (err) {
+			kfree(scan_buf);
+			return err;
+		}
 
 		advfs_dir_iter_init(&it, scan_buf);
 		while ((e = advfs_dir_iter_next(&it)) != NULL) {

@@ -188,12 +188,12 @@ sbm_modify_bits_pinned(void *data, uint32_t bit_in_pg,
 /* ------------------------------------------------------------------ */
 
 /*
- * SBM recovery helper: set or clear bits in an SBM page via io.read/io.write.
+ * SBM recovery helper: set or clear bits of one SBM page via io.read/io.write.
  * Used by redo/undo callbacks at mount-time recovery (FTX not available).
  * Phase 4.2: operates on the specified volume, not hardcoded vol1.
  */
 static int
-sbm_recovery_modify_vol(struct advfs_volume *vol, uint32_t start_cluster,
+sbm_recovery_modify_page(struct advfs_volume *vol, uint32_t start_cluster,
     uint32_t count, int set)
 {
 	struct advfs_sbm_pg *pg;
@@ -201,11 +201,6 @@ sbm_recovery_modify_vol(struct advfs_volume *vol, uint32_t start_cluster,
 	uint32_t bit_in_pg = start_cluster % SBM_BITS_PG;
 	uint32_t cur, end;
 	int rc;
-
-	/* Guard: single-page recovery only — reject cross-page spans.
-	 * Multi-page allocations would need a loop over SBM pages. */
-	if (bit_in_pg + count > SBM_BITS_PG)
-		return -EUCLEAN;
 
 	pg = kmalloc(sizeof(*pg), GFP_KERNEL);
 	if (!pg)
@@ -239,6 +234,26 @@ sbm_recovery_modify_vol(struct advfs_volume *vol, uint32_t start_cluster,
 	rc = sbm_write_page(vol, pg_idx, pg);
 	kfree(pg);
 	return rc == ADVFS_E_OK ? 0 : -EIO;
+}
+
+static int
+sbm_recovery_modify_vol(struct advfs_volume *vol, uint32_t start_cluster,
+    uint32_t count, int set)
+{
+	uint32_t n;
+	int err;
+
+	if ((uint64_t)start_cluster + count >
+	    (uint64_t)vol->sbm_pg_count * SBM_BITS_PG)
+		return -EUCLEAN;
+
+	for (; count; start_cluster += n, count -= n) {
+		n = min(count, SBM_BITS_PG - start_cluster % SBM_BITS_PG);
+		err = sbm_recovery_modify_page(vol, start_cluster, n, set);
+		if (err)
+			return err;
+	}
+	return 0;
 }
 
 /*

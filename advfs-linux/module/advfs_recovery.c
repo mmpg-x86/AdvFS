@@ -51,7 +51,7 @@ struct advfs_log_scan {
 /* Clean shutdown detection                                           */
 /* ------------------------------------------------------------------ */
 
-static bool
+bool
 advfs_log_is_clean_shutdown(struct advfs_sb_info *sbi)
 {
 	struct advfs_journal *j = &sbi->journal;
@@ -569,7 +569,7 @@ advfs_recovery_undo_pass(struct advfs_sb_info *sbi,
 				    "advfs: recovery undo agent %u "
 				    "failed: %d\n",
 				    rec->agent_id, err);
-				/* Continue — best effort */
+				return err;
 			}
 		}
 	}
@@ -635,6 +635,7 @@ advfs_recovery_redo_pass(struct advfs_sb_info *sbi,
 				    "advfs: recovery redo agent %u "
 				    "failed: %d\n",
 				    rec->agent_id, err);
+				return err;
 			}
 		}
 	}
@@ -767,6 +768,9 @@ int advfs_recovery(struct advfs_sb_info *sbi)
 
 fail:
 	printk(KERN_ERR "advfs: recovery failed, mounting read-only\n");
+	/* The log is still needed: keep unmount from marking it clean, and
+	 * remount from making the volume writable */
+	sbi->journal.failed = true;
 	advfs_log_scan_free(&scan);
 	return -EUCLEAN;
 }

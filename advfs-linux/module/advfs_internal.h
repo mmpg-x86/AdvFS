@@ -549,6 +549,7 @@ void advfs_log_make_pg_safe(advfs_log_pg_t *pg);
 void advfs_log_restore_pg(advfs_log_pg_t *pg);
 
 /* advfs_recovery.c — crash recovery engine */
+bool advfs_log_is_clean_shutdown(struct advfs_sb_info *sbi);
 int advfs_recovery(struct advfs_sb_info *sbi);
 
 /* FTA_FS_UPDATE_V1 agent (Phase 3.1c) */

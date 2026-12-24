@@ -129,7 +129,9 @@ advfs_io_kern_init(advfs_io_ops_t *io, struct advfs_kern_ctx *kc,
 	kc->sb = sb;
 	kc->bdev = bdev;
 	io->read  = kern_read;
-	if (sb->s_flags & SB_RDONLY) {
+	/* A read-only mount still replays the log, and can become writable
+	 * later, unless the device cannot be written to */
+	if (bdev_read_only(bdev)) {
 		io->write = NULL;
 		io->flush = NULL;
 	} else {

@@ -498,10 +498,9 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		goto init_state;
 	}
 
-	/* Read-only mount: no log extent found, and we cannot allocate
-	 * or write RBMT.  io.write is NULL for SB_RDONLY — calling it
-	 * would NULL-deref.  Skip log, WAL is not needed for RO. */
-	if (sb_rdonly(sbi->sb)) {
+	/* Read-only mount: nothing to replay without a log extent, and
+	 * nothing may be allocated for one. */
+	if (sb_rdonly(sbi->sb) || !lv->io.write) {
 		j->active = false;
 		return 0;
 	}
