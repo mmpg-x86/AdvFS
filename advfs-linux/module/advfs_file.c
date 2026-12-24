@@ -16,6 +16,7 @@
 #include <linux/filelock.h>
 #include <linux/fiemap.h>
 #include <linux/iomap.h>
+#include <linux/namei.h>
 #include <linux/swap.h>
 
 /* ------------------------------------------------------------------ */
@@ -984,15 +985,25 @@ const struct inode_operations advfs_special_iops = {
 static const char *advfs_get_link(struct dentry *dentry, struct inode *inode,
     struct delayed_call *done)
 {
+	loff_t size = i_size_read(inode);
 	struct page *page;
 
 	if (!dentry)
 		return ERR_PTR(-ECHILD);	/* RCU-walk: bail to ref-walk */
 
+	/* Here and not when the inode is read, so that it can be deleted */
+	if (size <= 0 || size >= PAGE_SIZE) {
+		advfs_corrupt(inode->i_sb, "ino %llu: symlink of %lld bytes\n",
+		    (unsigned long long)inode->i_ino, size);
+		return ERR_PTR(-EUCLEAN);
+	}
+
 	page = read_mapping_page(inode->i_mapping, 0, NULL);
 	if (IS_ERR(page))
 		return ERR_CAST(page);
 
+	/* Nothing on disk says that the target ends with a zero */
+	nd_terminate_link(page_address(page), size, PAGE_SIZE - 1);
 	set_delayed_call(done, page_put_link, page);
 	return page_address(page);
 }
