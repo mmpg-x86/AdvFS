@@ -307,6 +307,21 @@ sync
 both t2 'truncate -s 100 FILE && printf z | dd of=FILE bs=1 seek=15000 conv=notrunc'
 both t3 'printf short > FILE && truncate -s 100000 FILE'
 both f1 'printf short > FILE && fallocate -l 50000 FILE'
+# A shorter file gives its blocks back, also across extents and holes
+sync
+pages_free() { echo $(($(stat -f -c '%f * %s' /mnt/vdb) / 8192)); }
+before=$(pages_free)
+both t4 'for i in 1 2 3 4 5 6 7 8; do page $i; done > FILE'
+both t4 'page 9 | dd of=FILE bs=8192 seek=20 conv=notrunc'
+sync
+[ "$(pages_free)" = $((before - 9)) ] || fail "sparse test: 9 pages did not take 9 blocks"
+both t4 'truncate -s 130000 FILE'
+[ "$(pages_free)" = $((before - 8)) ] || fail "truncate did not free the last extent"
+both t4 'truncate -s 20000 FILE'
+[ "$(pages_free)" = $((before - 3)) ] || fail "truncate did not free part of an extent"
+both t4 'truncate -s 0 FILE'
+[ "$(pages_free)" = "$before" ] || fail "truncate to 0 did not free everything"
+both t4 'page 7 | dd of=FILE bs=8192 seek=2 conv=notrunc'
 # Writes through a mapping, into holes too
 both m1 'truncate -s 100000 FILE && mmapw FILE 0 start && mmapw FILE 45000 middle && mmapw FILE 99990 end'
 same "before remount"

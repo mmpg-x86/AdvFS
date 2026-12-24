@@ -493,6 +493,8 @@ struct advfs_inode_info {
 	/* Protected by xt_lock for writers, RCU for readers (writeback). */
 	struct mutex         xt_lock;
 	struct advfs_xt_map __rcu *xt;
+	/* Changes when a mapped page loses its block. Read before xt. */
+	unsigned int         xt_gen;
 
 	struct inode         vfs_inode;	/* MUST be last */
 };
@@ -796,6 +798,7 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob,
     struct advfs_volume *vol, bool zero);
 int advfs_extent_move(struct advfs_inode_info *ii, uint32_t idx,
     uint32_t vdblk, uint32_t vd_index);
+int advfs_shrink(struct inode *inode, loff_t size);
 int advfs_map_page(struct inode *inode, uint32_t fob,
     struct advfs_volume **vol_out, uint32_t *vdblk_out);
 void advfs_xtra_free(struct super_block *sb, struct advfs_inode_info *ii,

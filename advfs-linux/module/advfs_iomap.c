@@ -40,7 +40,9 @@ again:
 	start = page_start;
 	end = sb->s_maxbytes;
 
-	/* Take what is needed from the map before it can be replaced */
+	/* Take what is needed from the map before it can be replaced. An old
+	 * number with a new map only costs another lookup. */
+	iomap->validity_cookie = smp_load_acquire(&ii->xt_gen);
 	rcu_read_lock();
 	map = rcu_dereference(ii->xt);
 	kxt = advfs_kern_extent_lookup(map, fob);
@@ -108,6 +110,22 @@ again:
 		iomap->flags |= IOMAP_F_NEW;
 	}
 
+	/* An O_DSYNC direct write can need more than its data on disk: the
+	 * size, the map, or zeros in front of it. Without this flag it may
+	 * do with writing through and not call fsync. I_SYNC because the
+	 * inode is marked clean before it is written. */
+	if ((flags & IOMAP_WRITE) && (flags & IOMAP_DIRECT)) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+		unsigned long state = inode_state_read_once(inode);
+#else
+		unsigned long state = READ_ONCE(inode->i_state);
+#endif
+
+		if (new || pos + length > i_size_read(inode) ||
+		    (state & (I_DIRTY_DATASYNC | I_SYNC)))
+			iomap->flags |= IOMAP_F_DIRTY;
+	}
+
 	iomap->type = IOMAP_MAPPED;
 	iomap->offset = start;
 	iomap->length = end - start;
@@ -143,13 +161,18 @@ const struct iomap_ops advfs_iomap_ops = {
 
 /*
  * The mapping is kept in the writeback context and used for the folios that
- * follow. Extents stay where they are, but a write can fill a hole in the
- * meantime, so a hole is looked up again each time.
+ * follow. A write can fill a hole in the meantime, so a hole is looked up
+ * again each time. A block can only go away through a truncate, which waits
+ * for the folios it drops, but the file can grow again after that: then the
+ * mapping still has the old block for the new page, and xt_gen says so.
  */
 static int advfs_writeback_map(struct inode *inode, loff_t offset,
     unsigned int len, struct iomap *iomap)
 {
-	if (iomap->type == IOMAP_MAPPED && offset >= iomap->offset &&
+	if (iomap->type == IOMAP_MAPPED &&
+	    iomap->validity_cookie ==
+	    smp_load_acquire(&ADVFS_I(inode)->xt_gen) &&
+	    offset >= iomap->offset &&
 	    offset < iomap->offset + iomap->length)
 		return 0;
 

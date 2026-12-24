@@ -52,9 +52,18 @@ const struct address_space_operations advfs_aops = {
 
 static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
-	if (iocb->ki_flags & IOCB_DIRECT)
-		return iomap_dio_rw(iocb, to, &advfs_iomap_ops, NULL,
+	if (iocb->ki_flags & IOCB_DIRECT) {
+		struct inode *inode = file_inode(iocb->ki_filp);
+		ssize_t ret;
+
+		/* So that truncate can wait for those that have started
+		 * and none begins while it frees blocks */
+		inode_lock_shared(inode);
+		ret = iomap_dio_rw(iocb, to, &advfs_iomap_ops, NULL,
 		    0, NULL, 0);
+		inode_unlock_shared(inode);
+		return ret;
+	}
 	return generic_file_read_iter(iocb, to);
 }
 
@@ -266,15 +275,12 @@ int advfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (iattr->ia_valid & ATTR_SIZE) {
 		inode_dio_wait(inode);
 
-		/* Phase 2 simplified truncate: just update i_size.
-		 * Don't free extents (lazy cleanup in Phase 3). */
-		if (iattr->ia_size > i_size_read(inode)) {
+		if (iattr->ia_size > i_size_read(inode))
 			err = advfs_extend(inode, iattr->ia_size);
-			if (err)
-				return err;
-		} else {
-			truncate_setsize(inode, iattr->ia_size);
-		}
+		else
+			err = advfs_shrink(inode, iattr->ia_size);
+		if (err)
+			return err;
 	}
 
 	setattr_copy(idmap, inode, iattr);

@@ -36,6 +36,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	memset(&ii->xtra_mcid, 0, sizeof(ii->xtra_mcid));
 	ii->xtra_vd = 0;
 	RCU_INIT_POINTER(ii->xt, NULL);
+	ii->xt_gen = 0;
 	return &ii->vfs_inode;
 }
 
@@ -44,31 +45,41 @@ void advfs_free_inode(struct inode *inode)
 	kmem_cache_free(advfs_inode_cache, ADVFS_I(inode));
 }
 
-/* Free the blocks of a removed file. Nobody else has the inode any more. */
-static void advfs_free_blocks(struct inode *inode)
+static int advfs_store_inode(struct inode *inode);
+
+/*
+ * Free the blocks that map has for page first and up. Nothing on disk may
+ * refer to them any more and nobody may be using them. Returns the number of
+ * pages that map has there.
+ */
+static uint64_t advfs_free_blocks(struct inode *inode,
+    const struct advfs_xt_map *map, uint32_t first)
 {
 	struct super_block *sb = inode->i_sb;
-	const struct advfs_xt_map *map =
-	    rcu_dereference_protected(ADVFS_I(inode)->xt, true);
+	uint64_t pages = 0;
 	uint32_t i;
 
 	for (i = 0; map && i + 1 < map->count; i++) {
 		const advfs_kern_extent_t *e = &map->e[i];
+		uint32_t start = max(e->bfPage, first);
+		uint32_t end = e[1].bfPage;
 		struct advfs_volume *vol;
 		int err = -EUCLEAN;
 
-		if (!advfs_vdblk_mapped(e->vdBlk) || e[1].bfPage == e->bfPage)
+		if (!advfs_vdblk_mapped(e->vdBlk) || end <= start)
 			continue;
+		pages += end - start;
 
 		vol = advfs_extent_volume(ADVFS_SB(sb), e->vdIndex);
-		if (vol && e[1].bfPage > e->bfPage)
-			err = advfs_extent_free_vol(sb, vol, e->vdBlk,
-			    e[1].bfPage - e->bfPage);
+		if (vol)
+			err = advfs_extent_free_vol(sb, vol,
+			    e->vdBlk + (start - e->bfPage), end - start);
 		if (err)
 			pr_warn_ratelimited("inode %llu: blocks %u+%u not freed (%d)\n",
 			    sb->s_id, (unsigned long long)inode->i_ino,
-			    e->vdBlk, e[1].bfPage - e->bfPage, err);
+			    e->vdBlk + (start - e->bfPage), end - start, err);
 	}
+	return pages;
 }
 
 void advfs_evict_inode(struct inode *inode)
@@ -133,7 +144,8 @@ void advfs_evict_inode(struct inode *inode)
 		/* The blocks last, and only if no file on disk has them any
 		 * more: the allocator gives them to the next one that asks. */
 		if (!ferr)
-			advfs_free_blocks(inode);
+			advfs_free_blocks(inode,
+			    rcu_dereference_protected(ii->xt, true), 0);
 	}
 
 	/* Free dynamic extent array */
@@ -269,6 +281,89 @@ corrupt:
 	return -EUCLEAN;
 }
 
+/*
+ * Take page first and everything after it out of the map. *cut is the map
+ * from before, for the caller to free, or NULL if there was nothing to do.
+ */
+static int advfs_extent_cut(struct advfs_inode_info *ii, uint32_t first,
+    struct advfs_xt_map **cut)
+{
+	struct advfs_xt_map *old = advfs_xt_locked(ii);
+	struct advfs_xt_map *map;
+	uint32_t n = 0, i;
+
+	*cut = NULL;
+	if (!old || old->count < 2 || old->e[old->count - 1].bfPage <= first)
+		return 0;
+
+	map = kvmalloc(struct_size(map, e, (size_t)old->count + 1), GFP_NOFS);
+	if (!map)
+		return -ENOMEM;
+	map->count = old->count + 1;
+
+	for (i = 0; i + 1 < old->count && old->e[i].bfPage < first; i++)
+		map->e[n++] = old->e[i];
+	/* No hole at the end */
+	if (n && !advfs_vdblk_mapped(map->e[n - 1].vdBlk))
+		first = map->e[--n].bfPage;
+
+	map->e[n].bfPage = n ? first : 0;
+	map->e[n].vdBlk = ADVFS_XTNT_TERM;
+	map->e[n].vdIndex = 0;
+	map->count = n + 1;
+
+	rcu_assign_pointer(ii->xt, map);
+	/* After the map: who sees the new number sees the new map */
+	smp_store_release(&ii->xt_gen, ii->xt_gen + 1);
+	*cut = old;
+	return 0;
+}
+
+/*
+ * Make a regular file shorter and free what is behind the new end. The
+ * blocks go back only when the map without them is on disk. If it cannot be
+ * written they stay allocated, for fsck to find.
+ *
+ * Called with the inode lock and with no direct I/O going on. That cannot be
+ * waited for in here: it may need a page of this file as its buffer, and the
+ * fault for that waits for the invalidate lock.
+ */
+int advfs_shrink(struct inode *inode, loff_t size)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	uint32_t first = (uint32_t)DIV_ROUND_UP_ULL(size, ADVFS_PGSZ);
+	struct advfs_xt_map *cut;
+	int err;
+
+	/* Keeps reads from putting pages behind the new end into the page
+	 * cache, from blocks that are about to be another file's. */
+	filemap_invalidate_lock(inode->i_mapping);
+	truncate_setsize(inode, size);
+	mutex_lock(&ii->xt_lock);
+	err = advfs_extent_cut(ii, first, &cut);
+	mutex_unlock(&ii->xt_lock);
+	mark_inode_dirty(inode);
+
+	/* Without memory for the new map the blocks stay in the file. They
+	 * are cleared if it grows over them. */
+	if (err || !cut) {
+		filemap_invalidate_unlock(inode->i_mapping);
+		return 0;
+	}
+
+	err = advfs_store_inode(inode);
+	if (!err) {
+		inode_sub_bytes(inode, (loff_t)advfs_free_blocks(inode, cut,
+		    first) * ADVFS_PGSZ);
+		mark_inode_dirty(inode);
+	}
+	filemap_invalidate_unlock(inode->i_mapping);
+	kvfree_rcu(cut, rcu);
+
+	/* An old image without attributes in the mcell: nothing is stored */
+	return err == -ENODATA ? 0 : err;
+}
+
 /* Extent idx has been copied to vdblk on volume vd_index */
 int advfs_extent_move(struct advfs_inode_info *ii, uint32_t idx,
     uint32_t vdblk, uint32_t vd_index)
@@ -285,6 +380,7 @@ int advfs_extent_move(struct advfs_inode_info *ii, uint32_t idx,
 	map->e[idx].vdIndex = vd_index;
 
 	rcu_assign_pointer(ii->xt, map);
+	smp_store_release(&ii->xt_gen, ii->xt_gen + 1);
 	kvfree_rcu(old, rcu);
 	return 0;
 }
@@ -1237,7 +1333,9 @@ fail:
 	return err;
 }
 
-int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
+/* Write the inode and its extent map. -ENODATA if the mcell has no record for
+ * the attributes; the map is not written then either. */
+static int advfs_store_inode(struct inode *inode)
 {
 	struct super_block *sb = inode->i_sb;
 	struct advfs_inode_info *ii = ADVFS_I(inode);
@@ -1305,8 +1403,6 @@ int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 		    advfs_xtra_free_chain(sb, &grown, ii->tag))
 			pr_warn_ratelimited("tag %u: unused extent mcells not freed\n",
 			    sb->s_id, ii->tag.num);
-		if (err == -ENODATA)
-			err = 0;
 	} else {
 		bool stale = advfs_cell_set(&plan.stale);
 
@@ -1321,10 +1417,17 @@ int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 	}
 	mutex_unlock(&ii->xt_lock);
 
-	if (err)
+	if (err && err != -ENODATA)
 		pr_err_ratelimited("tag %u: inode not written (%d)\n",
 		    sb->s_id, ii->tag.num, err);
 	return err;
+}
+
+int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
+{
+	int err = advfs_store_inode(inode);
+
+	return err == -ENODATA ? 0 : err;
 }
 
 /* ------------------------------------------------------------------ */
