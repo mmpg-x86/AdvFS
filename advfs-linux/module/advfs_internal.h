@@ -781,18 +781,14 @@ void advfs_sbm_destroy_vol(struct advfs_volume *vol);
 /* Per-volume allocation (Phase 4.2) */
 struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi);
 int advfs_extent_alloc_vol(struct super_block *sb, struct advfs_volume *vol,
-    struct advfs_ftx_handle *parent,
     uint32_t count, uint32_t *vdblk_out);
 int advfs_extent_free_vol(struct super_block *sb, struct advfs_volume *vol,
-    struct advfs_ftx_handle *parent,
     uint32_t vdblk, uint32_t count);
 
 /* Legacy wrappers — pick volume automatically */
 int advfs_extent_alloc(struct super_block *sb,
-    struct advfs_ftx_handle *parent,
     uint32_t count, uint32_t *vdblk_out);
 int advfs_extent_free(struct super_block *sb,
-    struct advfs_ftx_handle *parent,
     uint32_t vdblk, uint32_t count);
 
 /* advfs_inode.c — multi-extent helpers */
@@ -805,9 +801,11 @@ int advfs_map_page(struct inode *inode, uint32_t fob,
 void advfs_xtra_free(struct super_block *sb, struct advfs_inode_info *ii,
     uint32_t tag_num);
 
+/* advfs_file.c */
+int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
+
 /* advfs_iomap.c */
 extern const struct iomap_ops advfs_iomap_ops;
-extern const struct iomap_ops advfs_iomap_ops_noalloc;
 int advfs_writepages(struct address_space *mapping,
     struct writeback_control *wbc);
 

@@ -518,7 +518,7 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		int i;
 
 		for (i = 0; i < (int)ARRAY_SIZE(try_sizes); i++) {
-			rc = advfs_extent_alloc(sbi->sb, NULL,
+			rc = advfs_extent_alloc(sbi->sb,
 			    try_sizes[i], &log_blk);
 			if (rc == 0) {
 				log_pgs = try_sizes[i];
@@ -536,7 +536,7 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		/* Must be on disk before RBMT cell 3 points at the extent */
 		rc = advfs_log_zero_extent(lv, log_blk, log_pgs);
 		if (rc) {
-			advfs_extent_free(sbi->sb, NULL, log_blk, log_pgs);
+			advfs_extent_free(sbi->sb, log_blk, log_pgs);
 			j->active = false;
 			return rc;
 		}

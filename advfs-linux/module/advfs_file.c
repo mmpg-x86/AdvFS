@@ -58,9 +58,69 @@ static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	return generic_file_read_iter(iocb, to);
 }
 
+/*
+ * Make everything between the end of the file and to read as zeros, before
+ * the file grows over it. Blocks past the end can hold anything: what was cut
+ * off by a truncate, or what a write that ended inside a page did not cover.
+ *
+ * The page with the end in it can be in the page cache, so it is cleared
+ * there. No page after it is, and dirty ones would be thrown away by
+ * writeback, so the rest is cleared on disk.
+ */
+static int advfs_clear_past_eof(struct inode *inode, loff_t to)
+{
+	loff_t pos = i_size_read(inode);
+	loff_t next = round_up(pos, i_blocksize(inode));
+	int err;
+
+	if (pos < next && pos < to) {
+		loff_t len = min(next, to) - pos;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+		err = iomap_zero_range(inode, pos, len, NULL,
+		    &advfs_iomap_ops, NULL, NULL);
+#else
+		err = iomap_zero_range(inode, pos, len, NULL,
+		    &advfs_iomap_ops);
+#endif
+		/* Not left to writeback: an fsync of what is written further
+		 * up takes the new size to disk, but not this page. */
+		if (!err)
+			err = filemap_write_and_wait_range(inode->i_mapping,
+			    pos, pos + len - 1);
+		if (err)
+			return err;
+	}
+
+	to = round_up(to, i_blocksize(inode));
+	for (pos = next; pos < to; pos = next) {
+		struct iomap iomap = { };
+
+		err = advfs_iomap_ops.iomap_begin(inode, pos, to - pos, 0,
+		    &iomap, NULL);
+		if (err)
+			return err;
+		next = min_t(loff_t, to, iomap.offset + iomap.length);
+		if (iomap.type != IOMAP_MAPPED)
+			continue;
+
+		err = blkdev_issue_zeroout(iomap.bdev,
+		    (iomap.addr + (pos - iomap.offset)) >> SECTOR_SHIFT,
+		    (next - pos) >> SECTOR_SHIFT, GFP_NOFS, 0);
+		if (err)
+			return err;
+		cond_resched();
+	}
+	return 0;
+}
+
 static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
+	struct inode *inode = file_inode(iocb->ki_filp);
+	bool sync = false;
 	ssize_t ret;
+
+	inode_lock(inode);
 
 	/* review P1: these checks must run for BOTH DIO and buffered.
 	 * generic_write_checks: RLIMIT_FSIZE, O_APPEND positioning.
@@ -68,36 +128,77 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	 * file_update_time: update mtime/ctime. */
 	ret = generic_write_checks(iocb, from);
 	if (ret <= 0)
-		return ret;
+		goto out;
 
 	ret = file_remove_privs(iocb->ki_filp);
 	if (ret)
-		return ret;
+		goto out;
 
 	ret = file_update_time(iocb->ki_filp);
 	if (ret)
-		return ret;
+		goto out;
 
-	if (iocb->ki_flags & IOCB_DIRECT) {
-		ret = iomap_dio_rw(iocb, from, &advfs_iomap_ops, NULL,
-		    IOMAP_DIO_FORCE_WAIT, NULL, 0);
-		return ret;
+	if (iocb->ki_pos > i_size_read(inode)) {
+		ret = advfs_clear_past_eof(inode, iocb->ki_pos);
+		if (ret)
+			goto out;
 	}
 
+	ret = -ENOTBLK;
+	if (iocb->ki_flags & IOCB_DIRECT)
+		ret = iomap_dio_rw(iocb, from, &advfs_iomap_ops, NULL,
+		    IOMAP_DIO_FORCE_WAIT, NULL, 0);	/* syncs itself */
+	/* Also when a direct write could not drop the page cache */
+	if (ret == -ENOTBLK) {
+		sync = true;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-	ret = iomap_file_buffered_write(iocb, from, &advfs_iomap_ops, NULL,
-	    NULL);
+		ret = iomap_file_buffered_write(iocb, from, &advfs_iomap_ops,
+		    NULL, NULL);
 #else
-	ret = iomap_file_buffered_write(iocb, from, &advfs_iomap_ops, NULL);
+		ret = iomap_file_buffered_write(iocb, from, &advfs_iomap_ops,
+		    NULL);
 #endif
+	}
+out:
+	inode_unlock(inode);
 
-	return generic_write_sync(iocb, ret);
+	return ret > 0 && sync ? generic_write_sync(iocb, ret) : ret;
 }
 
-static int advfs_file_fsync(struct file *file, loff_t start, loff_t end,
-    int datasync)
+/* For files and directories. Must not take the inode lock: a direct write
+ * that is synchronous gets here with it held. */
+int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
-	return file_write_and_wait_range(file, start, end);
+	struct inode *inode = file->f_mapping->host;
+	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+	uint32_t i;
+	int err, ret;
+
+	ret = file_write_and_wait_range(file, start, end);
+	if (ret)
+		return ret;
+
+	/* The size and the extent map */
+	ret = sync_inode_metadata(inode, 1);
+
+	/* The journal flushes volume 1 when it commits, but the data can be
+	 * elsewhere, and there is no commit if the inode was clean. A volume
+	 * that is being emptied still has data. log_lock keeps it open. */
+	mutex_lock(&sbi->journal.log_lock);
+	for (i = 0; i < sbi->max_vd_index; i++) {
+		struct advfs_volume *vol = &sbi->vols[i];
+
+		enum advfs_vd_state st = READ_ONCE(vol->state);
+
+		if ((st != ADVFS_VDS_ACTIVE && st != ADVFS_VDS_DRAINING) ||
+		    !vol->bdev)
+			continue;
+		err = blkdev_issue_flush(vol->bdev);
+		if (err && !ret)
+			ret = err;
+	}
+	mutex_unlock(&sbi->journal.log_lock);
+	return ret;
 }
 
 /* ------------------------------------------------------------------ */
@@ -106,14 +207,24 @@ static int advfs_file_fsync(struct file *file, loff_t start, loff_t end,
 
 static vm_fault_t advfs_page_mkwrite(struct vm_fault *vmf)
 {
-	/* page_mkwrite MUST NOT acquire alloc_lock — self-deadlock
-	 * possible via copy_from_user page fault in write path.
-	 * See DP-2.L Rule R7. */
+	struct file *file = vmf->vma->vm_file;
+	struct super_block *sb = file_inode(file)->i_sb;
+	vm_fault_t ret;
+
+	sb_start_pagefault(sb);
+	file_update_time(file);
+
+	/* Holes are filled here: writeback has no block to write to and
+	 * nobody to report a full volume to. The allocation takes xt_lock
+	 * and then the transaction lock under the folio lock. Nothing that
+	 * holds one of these waits for a folio or touches user memory. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-	return iomap_page_mkwrite(vmf, &advfs_iomap_ops_noalloc, NULL);
+	ret = iomap_page_mkwrite(vmf, &advfs_iomap_ops, NULL);
 #else
-	return iomap_page_mkwrite(vmf, &advfs_iomap_ops_noalloc);
+	ret = iomap_page_mkwrite(vmf, &advfs_iomap_ops);
 #endif
+	sb_end_pagefault(sb);
+	return ret;
 }
 
 static const struct vm_operations_struct advfs_file_vm_ops = {
@@ -129,6 +240,19 @@ static int advfs_file_mmap(struct file *file, struct vm_area_struct *vma)
 	return 0;
 }
 
+/* Move the end of the file up */
+static int advfs_extend(struct inode *inode, loff_t size)
+{
+	int err;
+
+	err = advfs_clear_past_eof(inode, size);
+	if (err)
+		return err;
+	truncate_setsize(inode, size);
+	mark_inode_dirty(inode);
+	return 0;
+}
+
 int advfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
     struct iattr *iattr)
 {
@@ -140,9 +264,17 @@ int advfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		return err;
 
 	if (iattr->ia_valid & ATTR_SIZE) {
+		inode_dio_wait(inode);
+
 		/* Phase 2 simplified truncate: just update i_size.
 		 * Don't free extents (lazy cleanup in Phase 3). */
-		truncate_setsize(inode, iattr->ia_size);
+		if (iattr->ia_size > i_size_read(inode)) {
+			err = advfs_extend(inode, iattr->ia_size);
+			if (err)
+				return err;
+		} else {
+			truncate_setsize(inode, iattr->ia_size);
+		}
 	}
 
 	setattr_copy(idmap, inode, iattr);
@@ -159,6 +291,7 @@ static long advfs_fallocate(struct file *file, int mode, loff_t offset,
 {
 	struct inode *inode = file_inode(file);
 	uint32_t fob, last;
+	loff_t old_size;
 	int err;
 
 	if (mode & ~FALLOC_FL_KEEP_SIZE)
@@ -166,29 +299,46 @@ static long advfs_fallocate(struct file *file, int mode, loff_t offset,
 
 	inode_lock(inode);
 
+	err = file_modified(file);
+	if (err)
+		goto out;
+	if (!(mode & FALLOC_FL_KEEP_SIZE)) {
+		err = inode_newsize_ok(inode, offset + len);
+		if (err)
+			goto out;
+	}
+
+	/* First, so that it only clears blocks that the file had before. The
+	 * ones that are added are clear. */
+	old_size = i_size_read(inode);
+	if (!(mode & FALLOC_FL_KEEP_SIZE) && offset + len > old_size) {
+		err = advfs_extend(inode, offset + len);
+		if (err)
+			goto undo;
+	}
+
 	/* vfs_fallocate() has checked the range against s_maxbytes */
 	last = (uint32_t)((offset + len - 1) / ADVFS_PGSZ);
 	for (fob = (uint32_t)(offset / ADVFS_PGSZ); fob <= last; fob++) {
 		err = advfs_extent_fill(inode, fob, NULL, true);
-		if (err < 0) {
-			inode_unlock(inode);
-			return err;
-		}
-		if (fatal_signal_pending(current)) {
-			inode_unlock(inode);
-			return -EINTR;
-		}
+		if (err < 0)
+			goto undo;
+		err = -EINTR;
+		if (fatal_signal_pending(current))
+			goto undo;
 		cond_resched();
 	}
+	err = 0;
+	goto out;
 
-	if (!(mode & FALLOC_FL_KEEP_SIZE) &&
-	    offset + len > i_size_read(inode)) {
-		i_size_write(inode, offset + len);
+undo:
+	if (i_size_read(inode) > old_size) {
+		truncate_setsize(inode, old_size);
 		mark_inode_dirty(inode);
 	}
-
+out:
 	inode_unlock(inode);
-	return 0;
+	return err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -206,7 +356,7 @@ const struct file_operations advfs_file_fops = {
 	.read_iter   = advfs_file_read_iter,
 	.write_iter  = advfs_file_write_iter,
 	.mmap        = advfs_file_mmap,
-	.fsync       = advfs_file_fsync,
+	.fsync       = advfs_fsync,
 	.splice_read    = filemap_splice_read,
 	.fallocate      = advfs_fallocate,
 	.unlocked_ioctl = advfs_ioctl,

@@ -118,14 +118,14 @@ again:
 static int advfs_iomap_end(struct inode *inode, loff_t pos, loff_t length,
     ssize_t written, unsigned flags, struct iomap *iomap)
 {
-	/* Update i_size if the write extended past EOF, and signal VFS
-	 * that inode metadata needs writeback to persist the new size
-	 * (and timestamps updated by file_update_time in write_iter). */
+	/* A buffered write has moved i_size already and only says so. A
+	 * direct write leaves it to us. Either way the new size has to get
+	 * to disk. */
 	if ((flags & IOMAP_WRITE) && written > 0) {
-		loff_t new_size = pos + written;
-
-		if (new_size > i_size_read(inode)) {
-			i_size_write(inode, new_size);
+		if (pos + written > i_size_read(inode)) {
+			i_size_write(inode, pos + written);
+			mark_inode_dirty(inode);
+		} else if (iomap->flags & IOMAP_F_SIZE_CHANGED) {
 			mark_inode_dirty(inode);
 		}
 	}
@@ -137,23 +137,6 @@ const struct iomap_ops advfs_iomap_ops = {
 	.iomap_end   = advfs_iomap_end,
 };
 
-/*
- * Non-allocating iomap ops for page_mkwrite (DP-2.L Rule R7).
- * page_mkwrite runs under folio lock — must NOT acquire sbm_lock.
- * Strip IOMAP_WRITE to prevent allocation path.
- */
-static int advfs_iomap_begin_noalloc(struct inode *inode, loff_t pos,
-    loff_t length, unsigned flags, struct iomap *iomap, struct iomap *srcmap)
-{
-	return advfs_iomap_begin(inode, pos, length,
-	    flags & ~IOMAP_WRITE, iomap, srcmap);
-}
-
-const struct iomap_ops advfs_iomap_ops_noalloc = {
-	.iomap_begin = advfs_iomap_begin_noalloc,
-	.iomap_end   = advfs_iomap_end,
-};
-
 /* ------------------------------------------------------------------ */
 /* writeback                                                          */
 /* ------------------------------------------------------------------ */
@@ -161,32 +144,27 @@ const struct iomap_ops advfs_iomap_ops_noalloc = {
 /*
  * The mapping is kept in the writeback context and used for the folios that
  * follow. Extents stay where they are, but a write can fill a hole in the
- * meantime, so a hole is only good for the page it was looked up for.
+ * meantime, so a hole is looked up again each time.
  */
 static int advfs_writeback_map(struct inode *inode, loff_t offset,
     unsigned int len, struct iomap *iomap)
 {
-	int err;
+	if (iomap->type == IOMAP_MAPPED && offset >= iomap->offset &&
+	    offset < iomap->offset + iomap->length)
+		return 0;
 
-	err = advfs_iomap_begin(inode, offset, len, 0, iomap, NULL);
-	if (!err && iomap->type == IOMAP_HOLE)
-		iomap->length = min_t(u64, iomap->length, ADVFS_PGSZ);
-	return err;
+	return advfs_iomap_begin(inode, offset, len, 0, iomap, NULL);
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
 static ssize_t advfs_writeback_range(struct iomap_writepage_ctx *wpc,
     struct folio *folio, u64 offset, unsigned int len, u64 end_pos)
 {
-	if (offset < wpc->iomap.offset ||
-	    offset >= wpc->iomap.offset + wpc->iomap.length) {
-		int err;
+	int err;
 
-		err = advfs_writeback_map(wpc->inode, offset, len,
-		    &wpc->iomap);
-		if (err)
-			return err;
-	}
+	err = advfs_writeback_map(wpc->inode, offset, len, &wpc->iomap);
+	if (err)
+		return err;
 
 	return iomap_add_to_ioend(wpc, folio, offset, end_pos, len);
 }
@@ -211,10 +189,6 @@ int advfs_writepages(struct address_space *mapping,
 static int advfs_map_blocks(struct iomap_writepage_ctx *wpc,
     struct inode *inode, loff_t offset, unsigned int len)
 {
-	if (offset >= wpc->iomap.offset &&
-	    offset < wpc->iomap.offset + wpc->iomap.length)
-		return 0;
-
 	return advfs_writeback_map(inode, offset, len, &wpc->iomap);
 }
 

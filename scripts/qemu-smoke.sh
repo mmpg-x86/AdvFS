@@ -49,13 +49,38 @@ FSCK="$WORK/src/tools/fsck/fsck_advfs"
 INITRD_DIR="$WORK/initrd"
 mkdir -p "$INITRD_DIR"/{bin,sbin,dev,proc,sys,mnt/test,mnt/vdb,tmp,lib,lib64}
 cp "$(command -v busybox)" "$INITRD_DIR/bin/busybox"
-for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc rmdir md5sum; do
+for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc rmdir md5sum cmp truncate fallocate; do
 	ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
 cp "$KO_PATH" "$INITRD_DIR/advfs.ko"
 cp "$MKFS" "$INITRD_DIR/bin/mkfs_advfs"
 cp "$ADVFSDB" "$INITRD_DIR/bin/advfsdb"
 cp "$FSCK" "$INITRD_DIR/bin/fsck_advfs"
+
+# mmapw FILE OFFSET TEXT: write TEXT through a shared mapping
+cat > "$WORK/mmapw.c" <<'CEOF'
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+int main(int argc, char **argv)
+{
+	size_t off = argc == 4 ? strtoul(argv[2], NULL, 0) : 0;
+	int fd = argc == 4 ? open(argv[1], O_RDWR) : -1;
+	char *p;
+
+	if (fd < 0)
+		return 1;
+	p = mmap(NULL, off + strlen(argv[3]), PROT_READ | PROT_WRITE,
+	    MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED)
+		return 1;
+	memcpy(p + off, argv[3], strlen(argv[3]));
+	return 0;
+}
+CEOF
+"${CC:-cc}" -O1 -static -o "$INITRD_DIR/bin/mmapw" "$WORK/mmapw.c" ||
+	{ echo "qemu-smoke: building mmapw failed" >&2; exit 2; }
 
 copy_libs() {
 	local bin=$1 lib
@@ -236,6 +261,68 @@ for w in 1 2 3 4; do
 done
 umount /mnt/vdb || fail "second umount after the parallel test failed"
 fsck_advfs /dev/vdb || fail "fsck_advfs found errors after the parallel test"
+
+# Files with holes. Each step is done to a file on the volume and to one in
+# memory, and both must read the same. Every block of the volume starts out
+# full of Zs, so blocks that were not cleared show, and the neighbour has the
+# blocks that follow, so a run that is too long hits it.
+tr '\000' 'Z' </dev/zero | dd of=/dev/vdb bs=8192 count=4096 iflag=fullblock 2>/dev/null
+mkfs_advfs -s 32m -d smokedom -f default /dev/vdb || fail "format for the sparse test failed"
+mount -t advfs /dev/vdb /mnt/vdb || fail "mount for the sparse test failed"
+mkdir /tmp/ref
+page() { printf '%08191d\n' $1; }
+both() { # name, command with FILE for the name
+	for f in /tmp/ref/$1 /mnt/vdb/$1; do
+		eval "$(echo "$2" | sed "s,FILE,$f,g")" 2>/dev/null || fail "sparse test: $2 failed on $f"
+	done
+}
+same() {
+	for f in /tmp/ref/*; do cmp $f /mnt/vdb/${f##*/} || fail "sparse test: ${f##*/} is wrong $1"; done
+}
+echo keep > /mnt/vdb/keep; sync
+sparsefree=$(stat -f -c %f /mnt/vdb)
+both s1 'page 1 > FILE'
+both near 'for i in 2 3 4 5 6 7 8 9; do page $i; done > FILE'
+sync
+both s1 'page 11 | dd of=FILE bs=8192 seek=6 conv=notrunc'
+both s1 'page 12 | dd of=FILE bs=8192 seek=3 conv=notrunc'
+both s1 'printf x | dd of=FILE bs=1 seek=17000 conv=notrunc'
+both s1 'printf y | dd of=FILE bs=1 seek=70100 conv=notrunc'
+same "before sync"
+sync
+both s2 'page 21 | dd of=FILE bs=8192 seek=5 conv=notrunc'
+# Holes that fill up between extents that are on disk already, so that the
+# chain of extent mcells changes in the middle and then gets shorter
+both s3 'i=1; while [ $i -lt 160 ]; do page $i | dd of=FILE bs=8192 seek=$i conv=notrunc; i=$((i + 2)); done'
+sync
+both s3 'for i in 80 6 2 40 100 0; do page $i | dd of=FILE bs=8192 seek=$i conv=notrunc; done'
+sync
+both s3 'i=120; while [ $i -lt 160 ]; do page $i | dd of=FILE bs=8192 seek=$i conv=notrunc; i=$((i + 2)); done'
+# What is behind the end of a file must not come back when it grows
+both t1 'for i in 1 2 3; do page $i; done > FILE'
+sync
+both t1 'truncate -s 5000 FILE && truncate -s 20000 FILE'
+both t2 'for i in 1 2 3; do page $i; done > FILE'
+sync
+both t2 'truncate -s 100 FILE && printf z | dd of=FILE bs=1 seek=15000 conv=notrunc'
+both t3 'printf short > FILE && truncate -s 100000 FILE'
+both f1 'printf short > FILE && fallocate -l 50000 FILE'
+# Writes through a mapping, into holes too
+both m1 'truncate -s 100000 FILE && mmapw FILE 0 start && mmapw FILE 45000 middle && mmapw FILE 99990 end'
+same "before remount"
+umount /mnt/vdb || fail "umount after the sparse test failed"
+mount -t advfs /dev/vdb /mnt/vdb || fail "mount after the sparse test failed"
+same "after remount"
+both s3 'page 33 | dd of=FILE bs=8192 seek=50 conv=notrunc'
+both m1 'mmapw FILE 20000 again'
+umount /mnt/vdb && fsck_advfs /dev/vdb || fail "fsck_advfs found errors after the sparse test"
+mount -t advfs /dev/vdb /mnt/vdb || fail "second mount after the sparse test failed"
+same "after the second remount"
+[ "$(cat /mnt/vdb/keep)" = keep ] || fail "sparse test damaged another file"
+for f in /tmp/ref/*; do rm /mnt/vdb/${f##*/} || fail "sparse test: unlink failed"; done
+[ "$(stat -f -c %f /mnt/vdb)" = "$sparsefree" ] || fail "removed sparse files leaked space"
+umount /mnt/vdb || fail "last umount after the sparse test failed"
+fsck_advfs /dev/vdb || fail "fsck_advfs found errors after sparse files were removed"
 
 # A copy of a mounted device is what a crash leaves behind: no clean marker,
 # and the last transactions are both in the journal and in the copied pages.

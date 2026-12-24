@@ -162,41 +162,18 @@ release_pin(struct advfs_ftx_pin *p)
 }
 
 /*
- * Release pins after FTX abort (ftx_fail path).
- *
- * D1 fix (review): undo callbacks may have written to disk via io.write
- * (raw block I/O), bypassing the buffer cache.  The pinned buffer_heads
- * still sit in the page cache with potentially stale modified data that
- * was never marked dirty.  Without clearing uptodate, the next __bread
- * of that block returns the stale in-memory buffer instead of re-reading
- * the io.write-restored on-disk state.
- *
- * NOTE: one review disagrees this is a real bug (argues undo is a harmless
- * no-op double-write of already-correct on-disk data).  Another review says it
- * IS a corruption vector.  We add clear_buffer_uptodate defensively —
- * it is correct regardless of who is right: if the on-disk state matches
- * the buffer, the re-read just returns the same data; if it doesn't, the
- * re-read returns the correct on-disk state.
+ * Release pins after an abort. The transaction only changed its own copies.
+ * The buffers behind them are what the transactions before it committed, and
+ * can be dirty: they must stay valid, or a read from disk would bring back an
+ * older state. Undo callbacks work on the same buffers.
  */
 static void
 release_pins_clean(struct advfs_ftx_slot *slot)
 {
 	uint32_t i;
 
-	for (i = 0; i < slot->nr_pins; i++) {
-		struct advfs_ftx_pin *p = &slot->pins[i];
-
-		kfree(p->merged);
-		p->merged = NULL;
-		clear_buffer_uptodate(p->bh);
-		brelse(p->bh);
-		p->bh = NULL;
-		if (p->bh2) {
-			clear_buffer_uptodate(p->bh2);
-			brelse(p->bh2);
-			p->bh2 = NULL;
-		}
-	}
+	for (i = 0; i < slot->nr_pins; i++)
+		release_pin(&slot->pins[i]);
 	slot->nr_pins = 0;
 }
 

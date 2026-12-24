@@ -572,8 +572,7 @@ restart:
 			return PTR_ERR(dst);
 		}
 
-		err = advfs_extent_alloc_vol(sb, dst, NULL,
-		    count, &new_vdblk);
+		err = advfs_extent_alloc_vol(sb, dst, count, &new_vdblk);
 		if (err) {
 			mutex_unlock(&ii->xt_lock);
 			return err;
@@ -592,8 +591,7 @@ restart:
 			tmp = kvmalloc(
 			    array_size(chunk_sz, ADVFS_PGSZ), GFP_NOFS);
 			if (!tmp) {
-				advfs_extent_free_vol(sb, dst, NULL,
-				    new_vdblk, count);
+				advfs_extent_free_vol(sb, dst, new_vdblk, count);
 				return -ENOMEM;
 			}
 
@@ -602,8 +600,7 @@ restart:
 			    tmp, (size_t)chunk_sz * ADVFS_PGSZ);
 			if (err != ADVFS_E_OK) {
 				kvfree(tmp);
-				advfs_extent_free_vol(sb, dst, NULL,
-				    new_vdblk, count);
+				advfs_extent_free_vol(sb, dst, new_vdblk, count);
 				return -EIO;
 			}
 
@@ -612,8 +609,7 @@ restart:
 			    tmp, (size_t)chunk_sz * ADVFS_PGSZ);
 			kvfree(tmp);
 			if (err != ADVFS_E_OK) {
-				advfs_extent_free_vol(sb, dst, NULL,
-				    new_vdblk, count);
+				advfs_extent_free_vol(sb, dst, new_vdblk, count);
 				return -EIO;
 			}
 		}
@@ -624,8 +620,7 @@ restart:
 		if (!map || i + 1 >= map->count) {
 			/* Array changed — free dst, restart */
 			mutex_unlock(&ii->xt_lock);
-			advfs_extent_free_vol(sb, dst, NULL,
-			    new_vdblk, count);
+			advfs_extent_free_vol(sb, dst, new_vdblk, count);
 			mutex_lock(&ii->xt_lock);
 			goto restart;
 		}
@@ -639,8 +634,7 @@ restart:
 		    kxt[1].bfPage - kxt[0].bfPage != count ||
 		    kxt->vdIndex != src->vd_index) {
 			mutex_unlock(&ii->xt_lock);
-			advfs_extent_free_vol(sb, dst, NULL,
-			    new_vdblk, count);
+			advfs_extent_free_vol(sb, dst, new_vdblk, count);
 			mutex_lock(&ii->xt_lock);
 			goto restart;
 		}
@@ -649,8 +643,7 @@ restart:
 		err = advfs_extent_move(ii, i, new_vdblk, dst->vd_index);
 		if (err) {
 			mutex_unlock(&ii->xt_lock);
-			advfs_extent_free_vol(sb, dst, NULL,
-			    new_vdblk, count);
+			advfs_extent_free_vol(sb, dst, new_vdblk, count);
 			return err;
 		}
 		mark_inode_dirty(inode);
@@ -775,7 +768,10 @@ advfs_migrate_volume(struct super_block *sb, struct advfs_volume *src)
 			if (IS_ERR(inode))
 				continue;
 
+			/* Writers clear blocks past the end of the file */
+			inode_lock(inode);
 			err = advfs_migrate_inode_extents(sb, inode, src);
+			inode_unlock(inode);
 			iput(inode);
 			cond_resched();
 
@@ -1182,8 +1178,10 @@ advfs_balance_one_extent(struct super_block *sb, struct advfs_volume *src,
 			if (has_extent) {
 				int err;
 
+				inode_lock(inode);
 				err = advfs_migrate_inode_extents(sb,
 				    inode, src);
+				inode_unlock(inode);
 				iput(inode);
 				if (err) {
 					kfree(tdir);

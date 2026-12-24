@@ -2474,6 +2474,7 @@ const struct file_operations advfs_dir_fops = {
 	.llseek         = default_llseek,
 	.read           = generic_read_dir,
 	.iterate_shared = advfs_readdir,
+	.fsync          = advfs_fsync,
 	.unlocked_ioctl = advfs_ioctl,
 	.compat_ioctl   = advfs_ioctl,
 };

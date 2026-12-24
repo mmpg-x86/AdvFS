@@ -44,6 +44,33 @@ void advfs_free_inode(struct inode *inode)
 	kmem_cache_free(advfs_inode_cache, ADVFS_I(inode));
 }
 
+/* Free the blocks of a removed file. Nobody else has the inode any more. */
+static void advfs_free_blocks(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	const struct advfs_xt_map *map =
+	    rcu_dereference_protected(ADVFS_I(inode)->xt, true);
+	uint32_t i;
+
+	for (i = 0; map && i + 1 < map->count; i++) {
+		const advfs_kern_extent_t *e = &map->e[i];
+		struct advfs_volume *vol;
+		int err = -EUCLEAN;
+
+		if (!advfs_vdblk_mapped(e->vdBlk) || e[1].bfPage == e->bfPage)
+			continue;
+
+		vol = advfs_extent_volume(ADVFS_SB(sb), e->vdIndex);
+		if (vol && e[1].bfPage > e->bfPage)
+			err = advfs_extent_free_vol(sb, vol, e->vdBlk,
+			    e[1].bfPage - e->bfPage);
+		if (err)
+			pr_warn_ratelimited("inode %llu: blocks %u+%u not freed (%d)\n",
+			    sb->s_id, (unsigned long long)inode->i_ino,
+			    e->vdBlk, e[1].bfPage - e->bfPage, err);
+	}
+}
+
 void advfs_evict_inode(struct inode *inode)
 {
 	struct super_block *sb = inode->i_sb;
@@ -61,43 +88,7 @@ void advfs_evict_inode(struct inode *inode)
 	 * and under heavy create+delete the allocator eventually
 	 * hands out blocks that overlap live metadata. */
 	if (!inode->i_nlink && !is_bad_inode(inode)) {
-		uint32_t i;
-		/* No concurrent readers during evict — safe to deref */
-		const struct advfs_xt_map *map =
-		    rcu_dereference_protected(ii->xt, true);
-
-		/* Free SBM blocks from cached extent map.
-		 * Phase 4.2: route each extent's free to its volume.
-		 *
-		 * Invariant (C12: review): extent-free here is safe from
-		 * double-free because advfs_unlink never frees extents.
-		 * If unlink is later changed to eagerly free extents,
-		 * a matching guard (like the mcell/tag guard below)
-		 * must be added here. */
-		if (map) {
-			for (i = 0; i + 1 < map->count; i++) {
-				uint32_t blk = map->e[i].vdBlk;
-				uint32_t vdi = map->e[i].vdIndex;
-				uint32_t pages;
-				struct advfs_volume *vol;
-
-				if (!advfs_vdblk_mapped(blk))
-					continue;
-
-				if (blk < (MSFS_RESERVED_BLKS + 128))
-					continue;
-
-				vol = advfs_extent_volume(sbi, vdi);
-				if (!vol)
-					continue;
-
-				pages = map->e[i + 1].bfPage -
-				    map->e[i].bfPage;
-				if (pages > 0 && pages < 0x100000)
-					advfs_extent_free_vol(sb, vol,
-					    NULL, blk, pages);
-			}
-		}
+		int ferr = 0;
 
 		/* Free mcell + tag directory slot.
 		 * Guard: if advfs_unlink already freed these eagerly
@@ -109,7 +100,6 @@ void advfs_evict_inode(struct inode *inode)
 		if (smp_load_acquire(&ii->tag.num) != 0) {
 			struct advfs_ftx_handle free_handle;
 			advfs_tag_t tag = ii->tag;
-			int ferr;
 
 			ferr = advfs_ftx_start(sbi, FTX_NILH,
 			    &free_handle);
@@ -139,6 +129,11 @@ void advfs_evict_inode(struct inode *inode)
 			/* What unlink could not free of the mcell chain */
 			advfs_xtra_free(sb, ii, inode->i_ino);
 		}
+
+		/* The blocks last, and only if no file on disk has them any
+		 * more: the allocator gives them to the next one that asks. */
+		if (!ferr)
+			advfs_free_blocks(inode);
 	}
 
 	/* Free dynamic extent array */
@@ -351,7 +346,7 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob,
 		if (pick)
 			vol = advfs_alloc_pick_volume(sbi);
 		err = IS_ERR(vol) ? PTR_ERR(vol) :
-		    advfs_extent_alloc_vol(sb, vol, NULL, 1, &vdblk);
+		    advfs_extent_alloc_vol(sb, vol, 1, &vdblk);
 	} while (err == -ENOSPC && pick && !IS_ERR(vol) && --tries);
 	if (err)
 		goto out;
@@ -368,7 +363,7 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob,
 	if (!err)
 		err = advfs_extent_insert(ii, fob, vdblk, vol->vd_index);
 	if (err)
-		advfs_extent_free_vol(sb, vol, NULL, vdblk, 1);
+		advfs_extent_free_vol(sb, vol, vdblk, 1);
 	else
 		inode_add_bytes(inode, ADVFS_PGSZ);
 out:
