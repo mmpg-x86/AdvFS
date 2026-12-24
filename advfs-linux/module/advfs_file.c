@@ -50,8 +50,19 @@ const struct address_space_operations advfs_aops = {
 /* file_operations                                                    */
 /* ------------------------------------------------------------------ */
 
+static ssize_t advfs_file_splice_read(struct file *in, loff_t *ppos,
+    struct pipe_inode_info *pipe, size_t len, unsigned int flags)
+{
+	if (advfs_is_shutdown(file_inode(in)->i_sb))
+		return -EIO;
+	return filemap_splice_read(in, ppos, pipe, len, flags);
+}
+
 static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
+	if (advfs_is_shutdown(file_inode(iocb->ki_filp)->i_sb))
+		return -EIO;
+
 	if (iocb->ki_flags & IOCB_DIRECT) {
 		struct inode *inode = file_inode(iocb->ki_filp);
 		ssize_t ret;
@@ -123,11 +134,37 @@ static int advfs_clear_past_eof(struct inode *inode, loff_t to)
 	return 0;
 }
 
+/*
+ * The size moves once the data is on the device, not when the I/O is
+ * submitted: until then the blocks can have old data in them. Called with
+ * the inode lock, since the write waits for its I/O.
+ */
+static int advfs_dio_write_end_io(struct kiocb *iocb, ssize_t size, int error,
+    unsigned int flags)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+
+	if (error || !size)
+		return error;
+	if (iocb->ki_pos + size > i_size_read(inode)) {
+		i_size_write(inode, iocb->ki_pos + size);
+		mark_inode_dirty(inode);
+	}
+	return 0;
+}
+
+static const struct iomap_dio_ops advfs_dio_write_ops = {
+	.end_io = advfs_dio_write_end_io,
+};
+
 static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	bool sync = false;
 	ssize_t ret;
+
+	if (advfs_is_shutdown(inode->i_sb))
+		return -EIO;
 
 	inode_lock(inode);
 
@@ -155,7 +192,8 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	ret = -ENOTBLK;
 	if (iocb->ki_flags & IOCB_DIRECT)
-		ret = iomap_dio_rw(iocb, from, ADVFS_IOMAP, NULL,
+		ret = iomap_dio_rw(iocb, from, ADVFS_IOMAP,
+		    &advfs_dio_write_ops,
 		    IOMAP_DIO_FORCE_WAIT, NULL, 0);	/* syncs itself */
 	/* Also when a direct write could not drop the page cache */
 	if (ret == -ENOTBLK) {
@@ -182,6 +220,9 @@ int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
 	uint32_t i;
 	int err, ret;
+
+	if (advfs_is_shutdown(inode->i_sb))
+		return -EIO;
 
 	ret = file_write_and_wait_range(file, start, end);
 	if (ret)
@@ -220,6 +261,9 @@ static vm_fault_t advfs_page_mkwrite(struct vm_fault *vmf)
 	struct super_block *sb = file_inode(file)->i_sb;
 	vm_fault_t ret;
 
+	if (advfs_is_shutdown(sb))
+		return VM_FAULT_SIGBUS;
+
 	sb_start_pagefault(sb);
 	file_update_time(file);
 
@@ -242,8 +286,18 @@ static const struct vm_operations_struct advfs_file_vm_ops = {
 	.page_mkwrite = advfs_page_mkwrite,
 };
 
+static int advfs_file_open(struct inode *inode, struct file *file)
+{
+	if (advfs_is_shutdown(inode->i_sb))
+		return -EIO;
+	file->f_mode |= FMODE_CAN_ODIRECT;
+	return generic_file_open(inode, file);
+}
+
 static int advfs_file_mmap(struct file *file, struct vm_area_struct *vma)
 {
+	if (advfs_is_shutdown(file_inode(file)->i_sb))
+		return -EIO;
 	file_accessed(file);
 	vma->vm_ops = &advfs_file_vm_ops;
 	return 0;
@@ -267,6 +321,9 @@ int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 {
 	struct inode *inode = d_inode(dentry);
 	int err;
+
+	if (advfs_is_shutdown(inode->i_sb))
+		return -EIO;
 
 	err = setattr_prepare(idmap, dentry, iattr);
 	if (err)
@@ -309,6 +366,8 @@ static long advfs_fallocate(struct file *file, int mode, loff_t offset,
 	loff_t old_size;
 	int err;
 
+	if (advfs_is_shutdown(inode->i_sb))
+		return -EIO;
 	if (mode & ~FALLOC_FL_KEEP_SIZE)
 		return -EOPNOTSUPP;
 
@@ -367,19 +426,54 @@ static int advfs_fiemap(struct inode *inode,
 }
 
 const struct file_operations advfs_file_fops = {
+	.open        = advfs_file_open,
 	.llseek      = generic_file_llseek,
 	.read_iter   = advfs_file_read_iter,
 	.write_iter  = advfs_file_write_iter,
 	.mmap        = advfs_file_mmap,
 	.fsync       = advfs_fsync,
-	.splice_read    = filemap_splice_read,
+	.splice_read    = advfs_file_splice_read,
 	.splice_write   = iter_file_splice_write,
 	.fallocate      = advfs_fallocate,
 	.unlocked_ioctl = advfs_ioctl,
 	.compat_ioctl   = advfs_ioctl,
 };
 
+/*
+ * The block size of the VFS cannot be larger than a page on older kernels,
+ * so it is 4096 where files are allocated in units of 8192. Programs want to
+ * know the latter.
+ */
+int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
+    struct kstat *stat, u32 request_mask, unsigned int flags)
+{
+	struct inode *inode = d_inode(path->dentry);
+	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+	uint32_t i;
+
+	generic_fillattr(idmap, request_mask, inode, stat);
+	stat->blksize = ADVFS_PGSZ;
+
+	if ((request_mask & STATX_DIOALIGN) && S_ISREG(inode->i_mode)) {
+		/* The file can have extents on any of the volumes */
+		for (i = 1; i <= sbi->max_vd_index; i++) {
+			struct advfs_volume *vol =
+			    advfs_extent_volume(sbi, i);
+
+			if (!vol)
+				continue;
+			stat->dio_mem_align = max(stat->dio_mem_align,
+			    bdev_dma_alignment(vol->bdev) + 1);
+			stat->dio_offset_align = max(stat->dio_offset_align,
+			    bdev_logical_block_size(vol->bdev));
+		}
+		stat->result_mask |= STATX_DIOALIGN;
+	}
+	return 0;
+}
+
 const struct inode_operations advfs_file_iops = {
+	.getattr  = advfs_getattr,
 	.setattr  = advfs_setattr,
 	.fiemap   = advfs_fiemap,
 };

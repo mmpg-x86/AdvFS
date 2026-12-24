@@ -49,7 +49,8 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 
 	buf->f_type = MSFS_MAGIC;
-	buf->f_bsize = sb->s_blocksize;
+	/* What files are allocated in, see advfs_getattr() */
+	buf->f_bsize = ADVFS_PGSZ;
 	buf->f_namelen = ADVFS_DIR_MAX_NAME;
 
 	/* Sum across all mounted volumes */
@@ -67,7 +68,7 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 				continue;
 			have_sbm = true;
 			total_blks += (uint64_t)vol->total_clusters *
-			    vol->stg_cluster / (sb->s_blocksize / 512);
+			    vol->stg_cluster / (ADVFS_PGSZ / 512);
 			{
 				int free_c = atomic_read(&vol->free_clusters);
 
@@ -76,7 +77,7 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 				if (free_c > 0)
 					free_blks += (uint64_t)free_c *
 					    vol->stg_cluster /
-					    (sb->s_blocksize / 512);
+					    (ADVFS_PGSZ / 512);
 			}
 		}
 		if (have_sbm) {
@@ -84,7 +85,7 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 			buf->f_bfree = free_blks;
 		} else {
 			buf->f_blocks = bdev_nr_sectors(sb->s_bdev) /
-			    (sb->s_blocksize / 512);
+			    (ADVFS_PGSZ / 512);
 			buf->f_bfree = buf->f_blocks;
 		}
 	}
@@ -95,8 +96,7 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 		uint64_t files, ffree;
 		int err;
 
-		err = advfs_meta_statfs(sbi, buf->f_bavail /
-		    (ADVFS_PGSZ / sb->s_blocksize), &files, &ffree);
+		err = advfs_meta_statfs(sbi, buf->f_bavail, &files, &ffree);
 		if (err)
 			return err;
 		buf->f_files = files;
@@ -134,6 +134,9 @@ static int advfs_sync_fs(struct super_block *sb, int wait)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 
+	if (advfs_is_shutdown(sb))
+		return -EIO;
+
 	/* Flush iomap dirty pages first, then block device buffers */
 	if (wait) {
 		uint32_t i;
@@ -150,6 +153,37 @@ static int advfs_sync_fs(struct super_block *sb, int wait)
 	return 0;
 }
 
+/*
+ * Everything has been written and nobody can start a change. What is left is
+ * to get the metadata of the last commits out of the buffer cache, so that a
+ * copy of the device can be used without its log.
+ */
+static int advfs_freeze_fs(struct super_block *sb)
+{
+	return advfs_log_sync(ADVFS_SB(sb));
+}
+
+/* Only there because the ioctl asks for freeze_fs and the thaw goes along */
+static int advfs_unfreeze_fs(struct super_block *sb)
+{
+	return 0;
+}
+
+/*
+ * Stop all changes at once, as if the power had failed: no transaction
+ * commits any more, and dirty pages are not written. The next mount replays
+ * the log. Also called when a device goes away.
+ */
+void advfs_shutdown(struct super_block *sb)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+
+	/* A commit that has started may finish */
+	WRITE_ONCE(sbi->journal.failed, true);
+	if (!xchg(&sbi->shutdown, true))
+		pr_notice("shut down, unmount it\n", sb->s_id);
+}
+
 static const struct super_operations advfs_sops = {
 	.alloc_inode  = advfs_alloc_inode,
 	.free_inode   = advfs_free_inode,
@@ -159,6 +193,9 @@ static const struct super_operations advfs_sops = {
 	.statfs       = advfs_statfs,
 	.show_options = advfs_show_options,
 	.sync_fs      = advfs_sync_fs,
+	.freeze_fs    = advfs_freeze_fs,
+	.unfreeze_fs  = advfs_unfreeze_fs,
+	.shutdown     = advfs_shutdown,
 };
 
 /* ------------------------------------------------------------------ */

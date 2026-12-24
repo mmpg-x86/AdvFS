@@ -33,6 +33,8 @@ int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	uint32_t vd_index = ii->primary_vd;	/* a hole needs some volume */
 	bool new = false;
 
+	if (advfs_is_shutdown(sb))
+		return -EIO;
 	if (pos >= sb->s_maxbytes)
 		return -EFBIG;
 
@@ -136,17 +138,11 @@ again:
 static int advfs_iomap_end(struct inode *inode, loff_t pos, loff_t length,
     ssize_t written, unsigned flags, struct iomap *iomap)
 {
-	/* A buffered write has moved i_size already and only says so. A
-	 * direct write leaves it to us. Either way the new size has to get
-	 * to disk. */
-	if ((flags & IOMAP_WRITE) && written > 0) {
-		if (pos + written > i_size_read(inode)) {
-			i_size_write(inode, pos + written);
-			mark_inode_dirty(inode);
-		} else if (iomap->flags & IOMAP_F_SIZE_CHANGED) {
-			mark_inode_dirty(inode);
-		}
-	}
+	/* A buffered write has moved i_size already and only says so. For a
+	 * direct write, advfs_dio_write_end_io() does both. */
+	if ((flags & IOMAP_WRITE) && written > 0 &&
+	    (iomap->flags & IOMAP_F_SIZE_CHANGED))
+		mark_inode_dirty(inode);
 	return 0;
 }
 
@@ -181,6 +177,9 @@ static int advfs_writeback_map(struct inode *inode, loff_t offset,
 	    offset < iomap->offset + iomap->length)
 		return 0;
 
+	/* iomap drops the dirty pages then */
+	if (advfs_is_shutdown(inode->i_sb))
+		return -EIO;
 	return advfs_iomap_begin(inode, offset, len, 0, iomap, NULL);
 }
 

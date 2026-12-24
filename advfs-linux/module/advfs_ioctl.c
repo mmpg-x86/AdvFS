@@ -1256,6 +1256,35 @@ static long advfs_ioctl_balance(struct super_block *sb,
 /* Ioctl dispatch — all volume management requires CAP_SYS_ADMIN      */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Shut the filesystem down, with the interface that XFS has for it and that
+ * ext4, f2fs and others took over. Commits are on disk when they return, so
+ * there is no difference between the two modes that do not write the data.
+ */
+static long advfs_ioctl_goingdown(struct super_block *sb, __u32 __user *arg)
+{
+	__u32 mode;
+	int err;
+
+	if (get_user(mode, arg))
+		return -EFAULT;
+
+	switch (mode) {
+	case ADVFS_GOING_DEFAULT:
+		err = bdev_freeze(sb->s_bdev);
+		if (err)
+			return err;
+		advfs_shutdown(sb);
+		return bdev_thaw(sb->s_bdev);
+	case ADVFS_GOING_LOGFLUSH:
+	case ADVFS_GOING_NOLOGFLUSH:
+		advfs_shutdown(sb);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct inode *inode = file_inode(file);
@@ -1268,6 +1297,8 @@ long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	/* Unknown commands bail early without taking any locks. */
 	switch (cmd) {
+	case ADVFS_IOC_GOINGDOWN:
+		return advfs_ioctl_goingdown(sb, (__u32 __user *)arg);
 	case ADVFS_IOC_ADD_VOLUME:
 	case ADVFS_IOC_REMOVE_VOLUME:
 	case ADVFS_IOC_BALANCE:

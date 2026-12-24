@@ -194,6 +194,10 @@ int advfs_ftx_start(struct advfs_sb_info *sbi,
 		struct advfs_ftx_slot *slot;
 		unsigned int nofs_flags;
 
+		/* It could not be committed */
+		if (READ_ONCE(sbi->journal.failed))
+			return -EIO;
+
 		mutex_lock(&ftx->txn_lock);
 		nofs_flags = memalloc_nofs_save();
 

@@ -65,6 +65,12 @@ struct advfs_balance_info {
 #define ADVFS_IOC_REMOVE_VOLUME	_IOW(ADVFS_IOC_MAGIC, 2, struct advfs_volume_info)
 #define ADVFS_IOC_BALANCE	_IOW(ADVFS_IOC_MAGIC, 3, struct advfs_balance_info)
 
+/* The number and the modes are those of XFS_IOC_GOINGDOWN */
+#define ADVFS_IOC_GOINGDOWN	_IOR('X', 125, __u32)
+#define ADVFS_GOING_DEFAULT	0	/* write everything first */
+#define ADVFS_GOING_LOGFLUSH	1	/* only the log */
+#define ADVFS_GOING_NOLOGFLUSH	2	/* nothing */
+
 /* ------------------------------------------------------------------ */
 /* Logging                                                            */
 /*                                                                    */
@@ -357,6 +363,8 @@ struct advfs_sb_info {
 		bool		failed;		/* a commit may be on disk without
 						 * its pages in memory */
 	}			journal;
+	bool			shutdown;	/* until the next mount, nothing
+						 * is read or written */
 
 	/* Phase 3.1a: FTX transaction engine */
 	struct advfs_ftx_state	ftx;
@@ -414,6 +422,11 @@ advfs_tagdir_vol(struct advfs_sb_info *sbi)
 static inline struct advfs_sb_info *ADVFS_SB(struct super_block *sb)
 {
 	return sb->s_fs_info;
+}
+
+static inline bool advfs_is_shutdown(struct super_block *sb)
+{
+	return READ_ONCE(ADVFS_SB(sb)->shutdown);
 }
 
 /* ------------------------------------------------------------------ */
@@ -531,6 +544,7 @@ static inline struct advfs_xt_map *advfs_xt_locked(struct advfs_inode_info *ii)
 
 int advfs_log_init(struct advfs_sb_info *sbi);
 void advfs_log_shutdown(struct advfs_sb_info *sbi);
+int advfs_log_sync(struct advfs_sb_info *sbi);
 int advfs_log_write_record(struct advfs_sb_info *sbi,
     uint32_t txn_id, uint32_t agent_id,
     const void *data, uint32_t data_len, bool is_redo,
@@ -567,6 +581,7 @@ int advfs_log_attr(struct inode *inode, struct advfs_ftx_handle *parent);
 void advfs_stat_times(advfs_fs_stat_t *fst, struct timespec64 atime,
     struct timespec64 mtime, struct timespec64 ctime);
 struct inode *advfs_alloc_inode(struct super_block *sb);
+void advfs_shutdown(struct super_block *sb);
 void advfs_free_inode(struct inode *inode);
 
 /* advfs_dir.c — directory operations + mutation helpers + agents */
@@ -635,6 +650,8 @@ int fta_vd_remove_redo(struct super_block *sb, const void *rec, uint32_t len);
 int fta_vd_remove_undo(struct super_block *sb, const void *rec, uint32_t len);
 
 /* advfs_file.c — shared setattr */
+int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
+    struct kstat *stat, u32 request_mask, unsigned int flags);
 int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *iattr);
 

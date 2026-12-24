@@ -296,7 +296,7 @@ static void advfs_log_abort(struct advfs_sb_info *sbi)
 	if (!j->failed)
 		pr_err("journal write failed, no further changes until the next mount\n",
 		    sbi->sb->s_id);
-	j->failed = true;
+	WRITE_ONCE(j->failed, true);
 }
 
 /*
@@ -366,13 +366,16 @@ int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
 	uint32_t i, first_lsn;
 	int err = 0;
 
+	/* Also when the log is closed already, during unmount */
+	if (READ_ONCE(j->failed))
+		return -EIO;
 	if (!j->active) {
 		apply(slot);
 		return 0;
 	}
 
 	mutex_lock(&j->log_lock);
-	if (j->failed) {
+	if (READ_ONCE(j->failed)) {
 		mutex_unlock(&j->log_lock);
 		return -EIO;
 	}
@@ -606,6 +609,18 @@ init_state:
 	j->commit_lsn = j->next_lsn - 1;
 	j->stable_lsn = j->commit_lsn;
 	return rc;
+}
+
+/* Take the pages of all commits to disk */
+int advfs_log_sync(struct advfs_sb_info *sbi)
+{
+	struct advfs_journal *j = &sbi->journal;
+	int err;
+
+	mutex_lock(&j->log_lock);
+	err = j->failed ? -EIO : j->active ? advfs_log_flush(sbi) : 0;
+	mutex_unlock(&j->log_lock);
+	return err;
 }
 
 void advfs_log_shutdown(struct advfs_sb_info *sbi)

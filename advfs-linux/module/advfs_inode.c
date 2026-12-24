@@ -301,8 +301,13 @@ void advfs_evict_inode(struct inode *inode)
 	 * Without this, deleted files leak SBM blocks permanently,
 	 * and under heavy create+delete the allocator eventually
 	 * hands out blocks that overlap live metadata. */
-	if (!inode->i_nlink && !is_bad_inode(inode)) {
+	if (!inode->i_nlink && !is_bad_inode(inode) &&
+	    !advfs_is_shutdown(sb)) {
 		int ferr = 0;
+
+		/* The last user of a deleted file can go away at any time,
+		 * also while the filesystem is frozen */
+		sb_start_intwrite(sb);
 
 		/* Free mcell + tag directory slot.
 		 * Guard: if advfs_unlink already freed these eagerly
@@ -353,6 +358,7 @@ void advfs_evict_inode(struct inode *inode)
 			    rcu_dereference_protected(ii->xt, true), 0, &runs);
 			advfs_free_runs(inode, &runs);
 		}
+		sb_end_intwrite(sb);
 	}
 
 	/* Left over if the inode could not be written: not on disk either */
@@ -1654,6 +1660,8 @@ int advfs_store_inode(struct inode *inode)
 	 * write_inode, but guard defensively. */
 	if (sb_rdonly(sb))
 		return 0;
+	if (advfs_is_shutdown(sb))
+		return -EIO;
 
 	/* Serializes with extent growth, with another write of this inode
 	 * and with unlink, which frees the mcells this function writes. */
