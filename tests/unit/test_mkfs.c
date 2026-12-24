@@ -625,6 +625,8 @@ test_group7(void)
 	/* Another file system needs -F, an old AdvFS volume does not */
 	if (mkfs_sh("") != 0)
 		check_fail("refuses to replace an AdvFS volume");
+	if (pwrite(fd, "\x53\x19\x08\x11", 4, 9564) != 4 || mkfs_sh("") != 0)
+		check_fail("takes an AdvFS volume for one of Tru64");
 	if (pwrite(fd, "XFSB", 4, 0) != 4 || mkfs_sh("") == 0 ||
 	    pread(fd, big, 4, 0) != 4 || memcmp(big, "XFSB", 4) != 0)
 		check_fail("replaces another file system");
@@ -633,7 +635,7 @@ test_group7(void)
 		check_fail("-F does not replace another file system");
 
 	/* RAID signs at the end, and ZFS and swap space further in */
-	for (i = 0; i < 5; i++) {
+	for (i = 0; i < 6; i++) {
 		static const struct {
 			off_t		off;
 			const char	*magic;
@@ -644,6 +646,7 @@ test_group7(void)
 			{ (32 << 20) - 8192, "\xfc\x4e\x2b\xa9", 4 },
 			{ 131072 + 5 * 1024, "\x0c\xb1\xba\x00", 4 },
 			{ 65526, "SWAPSPACE2", 10 },
+			{ 9564, "\x53\x19\x08\x11", 4 },	/* Tru64, for -F */
 		};
 
 		if (ftruncate(fd, 0) != 0 || ftruncate(fd, 32 << 20) != 0 ||
@@ -657,7 +660,11 @@ test_group7(void)
 		}
 	}
 	if (mkfs_sh("-F") != 0)
-		check_fail("-F does not replace swap space");
+		check_fail("-F does not replace a volume of Tru64");
+	/* Nothing may take it for one of Tru64 */
+	if (pread(fd, back, 4, 9564) != 4 ||
+	    memcmp(back, "\x53\x19\x08\x11", 4) == 0)
+		check_fail("the signature of Tru64 is still in the image");
 
 	/* Nor what another program is changing */
 	if (flock(fd, LOCK_EX | LOCK_NB) != 0 || mkfs_sh("-F") == 0 ||

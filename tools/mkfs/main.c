@@ -1191,6 +1191,9 @@ static const struct {
 	{ 65526, 10, "SWAPSPACE2",		"swap space" },
 	{ 9564,   4, "\x19\x01\x54\x19",	"UFS2" },
 	{ 9564,   4, "\x54\x19\x01\x00",	"UFS" },
+	/* MSFS_MAGIC, for blocks of 512 bytes */
+	{ ADVFS_TRU64_MAGIC_OFF, 4, "\x53\x19\x08\x11",
+	    "an AdvFS volume of Tru64 UNIX" },
 	{ 32768,  4, "JFS1",			"JFS" },
 	{ 32769,  5, "CD001",			"ISO 9660" },
 	{ 32769,  5, "BEA01",			"UDF" },
@@ -1242,7 +1245,7 @@ may_overwrite(int fd, const char *path)
 	/* All common file systems have something in the first 256 KiB */
 	static uint8_t buf[(MSFS_RESERVED_BLKS + 1) * ADVFS_PGSZ];
 	const char *what = NULL, *tail;
-	bool other = false;
+	bool other = false, ours;
 	uint64_t off;
 	size_t i, len = 0;
 	uint32_t magic;
@@ -1263,12 +1266,21 @@ may_overwrite(int fd, const char *path)
 		len += (size_t)n;
 	}
 	tail = tail_signature(fd, &off);
+	magic = 0;
+	i = (size_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ + MSFS_MAGIC_OFFSET;
+	if (i + sizeof(magic) <= len)
+		memcpy(&magic, buf + i, sizeof(magic));
+	ours = ADVFS_R32(magic) == MSFS_MAGIC;
 
 	/*
 	 * Others first: they may leave the AdvFS magic behind, while
 	 * wipe_signatures() removes theirs.
 	 */
 	for (i = 0; i < sizeof(signatures) / sizeof(signatures[0]); i++) {
+		/* Left from before the module added the disk to a domain */
+		if (ours && signatures[i].off == ADVFS_TRU64_MAGIC_OFF &&
+		    memcmp(signatures[i].magic, &magic, 4) == 0)
+			continue;
 		if (signatures[i].off + signatures[i].len <= len &&
 		    memcmp(buf + signatures[i].off, signatures[i].magic,
 		    signatures[i].len) == 0) {
@@ -1288,12 +1300,8 @@ may_overwrite(int fd, const char *path)
 		what = tail;
 		other = true;
 	}
-	i = (size_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ + MSFS_MAGIC_OFFSET;
-	if (what == NULL && i + sizeof(magic) <= len) {
-		memcpy(&magic, buf + i, sizeof(magic));
-		if (ADVFS_R32(magic) == MSFS_MAGIC)
-			what = "an AdvFS volume";
-	}
+	if (what == NULL && ours)
+		what = "an AdvFS volume";
 	for (i = 0; i < len && what == NULL; i++) {
 		if (buf[i] != 0)
 			what = "data";
