@@ -86,6 +86,17 @@
  		# do nothing
  	        ;;
  	*)
+@@ -6379,6 +6382,10 @@
+ 			return 0
+ 		fi
+ 		;;
++	advfs)
++		# The kernel has it since 7.0
++		[ -n "$(grep -w fserror_report /proc/kallsyms)" ] && return 0
++		;;
+ 	esac
+ 
+ 	_notrun "$FSTYP does not support fanotify ioerrors"
 --- a/common/quota
 +++ b/common/quota
 @@ -12,7 +12,7 @@
@@ -123,3 +134,26 @@
  		VFS_QUOTA=1
  		quotaon -f -u -g $SCRATCH_MNT 2>/dev/null
  		;;
+--- a/tests/generic/746
++++ b/tests/generic/746
+@@ -31,6 +31,9 @@
+ 	;;
+ xfs)
+ 	;;
++advfs)
++	_require_xfs_io_command "fsmap"
++	;;
+ *)
+ 	_notrun "Requires fs-specific way to check discard ranges"
+ esac
+@@ -85,6 +88,10 @@
+ 		 $AWK_PROG -v spb=$sectors_per_block -v agsize=$agsize \
+ 		'{ print spb * ($1 * agsize + $2), spb * ($1 * agsize + $2 + $3) - 1 }'
+ 	;;
++	advfs)
++	$XFS_IO_PROG -c "fsmap" $loop_mnt | \
++		$SED_PROG -n 's/.*\[\(.*\)\.\.\(.*\)\]: free space.*/\1 \2/p'
++	;;
+ 	btrfs)
+ 		local device_size=$($BTRFS_UTIL_PROG filesystem show --raw $loop_mnt 2>&1 \
+ 			| sed -n "s/^.*size \([0-9]*\).*$/\1/p")

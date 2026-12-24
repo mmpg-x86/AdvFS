@@ -65,6 +65,7 @@ shift $((OPTIND - 1))
 
 DATA_DIR="${ADVFS_DATA_DIR:-/data-srv/advfs-dev}"
 XFSTESTS_DIR="${XFSTESTS_DIR:-$DATA_DIR/xfstests}"
+XFSPROGS_DIR="${XFSPROGS_DIR:-$DATA_DIR/xfsprogs}"
 BZIMAGE=$(realpath "$1")
 KO=$(realpath "$2")
 shift 2
@@ -138,14 +139,18 @@ cat > "$I/opt/advfs/fsck.advfs" <<'FSCK'
 #!/bin/bash
 exec /opt/advfs/fsck_advfs "${@: -1}"
 FSCK
-# What xfstests has to know about AdvFS. The patched files are mounted over
-# the originals in the guest.
-mkdir -p "$WORK/xfstests/common"
-cp "$XFSTESTS_DIR"/common/{log,quota,rc} "$WORK/xfstests/common/"
+# The xfs_io of the host can be too old for some tests
+if [ -x "$XFSPROGS_DIR/io/xfs_io" ]; then
+	cp "$XFSPROGS_DIR/io/xfs_io" "$I/opt/advfs/"
+fi
+# What xfstests has to know about AdvFS. The patched files are copied over
+# the originals in the guest, which has an overlay there.
+while read -r f; do
+	install -D "$XFSTESTS_DIR/$f" "$WORK/xfstests/$f"
+done < <(sed -n 's|^+++ b/||p' "$ROOT/tests/xfstests-advfs.patch")
 patch -s -d "$WORK/xfstests" -p1 < "$ROOT/tests/xfstests-advfs.patch" ||
 	die "tests/xfstests-advfs.patch does not apply to $XFSTESTS_DIR"
-mkdir -p "$I/opt/xfstests"
-cp "$WORK/xfstests/common"/{log,quota,rc} "$I/opt/xfstests/"
+cp -r "$WORK/xfstests" "$I/opt/"
 # There is no udevd in the guest. dmsetup makes the device nodes itself, but
 # xfstests would wait for udevd to report them and then fail the test.
 printf '#!/bin/sh\nexit 0\n' > "$I/opt/advfs/udevadm"
@@ -159,6 +164,15 @@ for m in quota_tree quota_v2; do
 	f=$(find "$BUILD/fs/quota" -name "$m.ko" -print -quit 2>/dev/null)
 	[ -z "$f" ] || cp "$f" "$I/opt/"
 done
+# Tests load these with modprobe
+V=$(cat "$BUILD/include/config/kernel.release")
+mkdir -p "$I/opt/lib/modules/$V"
+for m in scsi/scsi_common scsi/scsi_mod scsi/sd_mod scsi/scsi_debug md/dm-zero; do
+	[ ! -f "$BUILD/drivers/$m.ko" ] ||
+		cp "$BUILD/drivers/$m.ko" "$I/opt/lib/modules/$V/"
+done
+touch "$I/opt/lib/modules/$V"/modules.{order,builtin}
+/usr/sbin/depmod -b "$I/opt" "$V"
 # Some tests write to their working directory, which is mounted read-only
 f=$(find "$BUILD/fs/overlayfs" -name overlay.ko -print -quit 2>/dev/null)
 [ -n "$f" ] || die "no overlay.ko in $BUILD"
@@ -213,14 +227,15 @@ $B insmod /opt/overlay.ko
 $B mkdir -p /tmp/ovl/upper /tmp/ovl/work
 $B mount -t overlay -o lowerdir=/xfstests,upperdir=/tmp/ovl/upper,workdir=/tmp/ovl/work \
     overlay /xfstests || $B poweroff -f
-for f in log quota rc; do
-	$B mount --bind /opt/xfstests/$f /xfstests/common/$f || $B poweroff -f
-done
+cp -r /opt/xfstests/. /xfstests/ || $B poweroff -f
 $B mount -t 9p -o $P out /out || $B poweroff -f
 export PATH=/opt/advfs:/usr/sbin:/usr/bin HOME=/root TERM=dumb
 export HOST_OPTIONS=/etc/xfstests.config
 # Have dmsetup make its device nodes itself, see udevadm above
 export DM_DISABLE_UDEV=1
+[ ! -d /usr/lib/modules ] || mount --bind /opt/lib/modules /usr/lib/modules
+# There is no udevd to load sd_mod for a new disk
+for m in dm-zero sd_mod; do modprobe $m; done
 hostname advfs-vm
 ip link set lo up
 echo 1 > /proc/sys/kernel/panic_on_oops
