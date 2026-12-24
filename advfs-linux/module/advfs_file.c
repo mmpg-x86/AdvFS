@@ -13,6 +13,7 @@
 #include "advfs_internal.h"
 #include <linux/posix_acl.h>
 #include <linux/falloc.h>
+#include <linux/filelock.h>
 #include <linux/iomap.h>
 #include <linux/swap.h>
 
@@ -55,7 +56,16 @@ static int advfs_swap_activate(struct swap_info_struct *sis,
 	return iomap_swapfile_activate(sis, swap_file, span, ADVFS_IOMAP);
 }
 
+/* FIBMAP cannot say which volume a block is on */
+static sector_t advfs_bmap(struct address_space *mapping, sector_t block)
+{
+	if (READ_ONCE(ADVFS_SB(mapping->host->i_sb)->vd_count) > 1)
+		return 0;
+	return iomap_bmap(mapping, block, ADVFS_IOMAP);
+}
+
 const struct address_space_operations advfs_aops = {
+	.bmap             = advfs_bmap,
 	.swap_activate    = advfs_swap_activate,
 	.read_folio       = advfs_read_folio,
 	.readahead        = advfs_readahead,
@@ -649,6 +659,7 @@ const struct file_operations advfs_file_fops = {
 	.splice_read    = advfs_file_splice_read,
 	.splice_write   = iter_file_splice_write,
 	.fallocate      = advfs_fallocate,
+	.setlease       = generic_setlease,
 	.unlocked_ioctl = advfs_ioctl,
 	.compat_ioctl   = advfs_ioctl,
 };

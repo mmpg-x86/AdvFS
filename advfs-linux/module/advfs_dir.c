@@ -12,6 +12,7 @@
 #include "advfs_internal.h"
 #include <linux/posix_acl.h>
 #include <linux/exportfs.h>
+#include <linux/filelock.h>
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                            */
@@ -2377,10 +2378,11 @@ static int advfs_rename(advfs_idmap_t *idmap,
 	unsigned int old_links = old_dir->i_nlink;
 	unsigned int new_links = new_dir->i_nlink;
 	unsigned int target_links = new_inode ? new_inode->i_nlink : 0;
+	struct inode *whiteout = NULL;
 	struct advfs_dir_slot slot;
 	int err;
 
-	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
 		return -EINVAL;
 	if (flags & RENAME_EXCHANGE)
 		return advfs_exchange(old_dir, old_dentry, new_dir,
@@ -2396,11 +2398,21 @@ static int advfs_rename(advfs_idmap_t *idmap,
 	if (err)
 		return err;
 
+	/* For overlayfs: takes the old name. Without a link so far. */
+	if (flags & RENAME_WHITEOUT) {
+		whiteout = advfs_new_inode(idmap, old_dir,
+		    S_IFCHR | WHITEOUT_MODE, WHITEOUT_DEV);
+		if (IS_ERR(whiteout))
+			return PTR_ERR(whiteout);
+	}
+
 	/* Root FTX: all rename steps commit atomically.
 	 * Order: remove-target → add-new → remove-source (R2-1 fix). */
 	err = advfs_ftx_start(sbi, FTX_NILH, &root_handle);
-	if (err)
+	if (err) {
+		iput(whiteout);
 		return err;
+	}
 
 	/* Step 1: Remove target if it exists */
 	if (new_inode) {
@@ -2418,8 +2430,17 @@ static int advfs_rename(advfs_idmap_t *idmap,
 		goto fail;
 
 	/* Step 3: Remove from old dir */
-	err = advfs_dir_remove_entry(old_dir, &root_handle,
-	    old_dentry->d_name.name, old_dentry->d_name.len);
+	if (whiteout) {
+		err = advfs_dir_set_tag(old_dir, &root_handle,
+		    old_dentry->d_name.name, old_dentry->d_name.len,
+		    ADVFS_I(whiteout)->tag);
+		set_nlink(whiteout, 1);
+		if (!err)
+			err = advfs_log_attr(whiteout, &root_handle);
+	} else {
+		err = advfs_dir_remove_entry(old_dir, &root_handle,
+		    old_dentry->d_name.name, old_dentry->d_name.len);
+	}
 	if (err)
 		goto fail;
 
@@ -2464,11 +2485,16 @@ static int advfs_rename(advfs_idmap_t *idmap,
 	advfs_dir_changed(old_dir);
 	if (new_dir != old_dir)
 		advfs_dir_changed(new_dir);
+	iput(whiteout);
 	return 0;
 
 fail:
 	advfs_ftx_fail(sbi, &root_handle);
 restore:
+	if (whiteout) {
+		clear_nlink(whiteout);
+		iput(whiteout);		/* deletes it */
+	}
 	if (new_inode)
 		set_nlink(new_inode, target_links);
 	set_nlink(new_dir, new_links);
@@ -2639,6 +2665,7 @@ const struct file_operations advfs_dir_fops = {
 	.llseek         = default_llseek,
 	.read           = generic_read_dir,
 	.iterate_shared = advfs_readdir,
+	.setlease       = generic_setlease,
 	.fsync          = advfs_fsync,
 	.unlocked_ioctl = advfs_ioctl,
 	.compat_ioctl   = advfs_ioctl,
