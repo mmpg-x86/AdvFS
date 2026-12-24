@@ -28,7 +28,7 @@ How a change gets from an idea into `main`. This complements
 | Builds and tests | Claude Haiku |
 | Critical bugs: data loss, on-disk corruption, crashes, deadlocks, memory safety | Claude Fable |
 | Documentation | Claude Sonnet |
-| Review | Claude Fable for risky changes, Codex for the rest; see [Reviewers and effort](#reviewers-and-effort) |
+| Review | Codex, agy (Gemini), Claude Fable for risky changes, Claude Opus as fallback; see [Reviewers and effort](#reviewers-and-effort) |
 
 ## Kernels and data
 
@@ -173,12 +173,15 @@ needs.
 
 ## Reviewers and effort
 
-| Reviewer | Settings | Reviews | Gates the push |
-|---|---|---|---|
-| Claude Fable | `.sashiko/settings.fable.toml` | risky changes | yes |
-| Codex | `.sashiko/settings.codex-cli.toml` | the rest | yes |
-| Claude Opus | `.sashiko/settings.opus.toml` | what Codex refused twice | yes |
-| agy (Gemini) | `.sashiko/settings.agy-cli.toml` | small changes, on request | never |
+Only commits that change `*.c` or `*.h` files are reviewed. Claude writes the
+code, so other models review it where they can:
+
+| Change | Reviewers |
+|---|---|
+| Risky | Claude Fable, and Codex as well if it accepts the change |
+| Other | Codex; if it refuses twice, agy (Gemini) for small changes; else Claude Opus |
+
+The settings are in `.sashiko/settings.*.toml`.
 
 A change is risky if it touches `advfs_ftx.c`, `advfs_log.c`,
 `advfs_recovery.c` or `advfs_alloc.c` in `advfs-linux/module/`,
@@ -186,21 +189,20 @@ A change is risky if it touches `advfs_ftx.c`, `advfs_log.c`,
 `tools/fsck/`, or if it changes a C line with locking, memory barrier,
 transaction or bitmap code.
 
-Claude also writes the code. Its reviews run in a session of their own that has
-not seen the development, and each report is named after its reviewer. One
-report is enough for the push, but a blocking finding in any report blocks.
+Claude reviews in a session of its own that has not seen the development, and
+each report is named after its reviewer. One report is enough for the push, but
+a blocking finding in any report blocks it.
 
 The security filter of OpenAI refuses some reviews of kernel code ("rejected
-the request" in the log). `scripts/sashiko-review.sh` records that in
-`<patch-id>.<profile>.codex.refused`, and after two refusals Opus reviews the
-commit. Other failures are not counted; run those again.
+the request" in the log). The script counts that in
+`<patch-id>.<profile>.codex.refused` and stops asking Codex after two refusals.
+The agy quota is limited: agy gets only changes of up to `SASHIKO_AGY_MAX` C
+lines (default 150), and is left alone for five hours after a failure.
 
-`SASHIKO_MODELS=codex,agy` asks for certain reviewers instead. The agy quota is
-limited: agy skips commits that change more than `SASHIKO_AGY_MAX` C lines
-(default 150). For code that Codex or Gemini wrote, set
-`SASHIKO_DEV_MODEL=codex` or `gemini`, for `git push` too; the author's own
-reports do not count then. Codex uses effort `high`, and `xhigh` for risky
-changes; `SASHIKO_EFFORT` overrides that.
+`SASHIKO_MODELS=codex,agy` asks for certain reviewers instead. For code that
+Codex or Gemini wrote, set `SASHIKO_DEV_MODEL=codex` or `gemini`, for `git push`
+too; the author's own reports do not count then. Codex uses effort `high`, and
+`xhigh` for risky changes; `SASHIKO_EFFORT` overrides that.
 
 By default sashiko runs a single-stage review (`--cheap`); `SASHIKO_CHEAP=0`
 runs the full multi-stage one.

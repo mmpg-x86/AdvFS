@@ -7,7 +7,7 @@ TOML, Makefiles, and docs are skipped.
 | File | Purpose |
 |---|---|
 | `settings.fable.toml` | Claude Fable, for risky changes |
-| `settings.opus.toml` | Claude Opus, for what Codex refused twice |
+| `settings.opus.toml` | Claude Opus, when Codex and agy cannot review a change |
 | `settings.codex-cli.toml` | Codex reviewer: Codex CLI (`gpt-6.2-sol`) |
 | `settings.agy-cli.toml` | Gemini reviewer: Antigravity CLI (`gemini-4-carbon`) |
 | `linux-context.md` | Appended to `linux` profile reviews (`--project linux`) |

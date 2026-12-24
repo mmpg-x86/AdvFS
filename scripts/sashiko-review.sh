@@ -5,17 +5,19 @@
 # Rules:
 #   1. ONLY C source/header files (*.c, *.h) trigger Sashiko reviews.
 #      Shell scripts, TOML, Makefiles, docs, and legacy-msfs are skipped.
-#   2. Claude writes the code. Risky changes (journal, locking, allocation,
-#      disk format, see risky()) are reviewed by Claude Fable, in a session of
-#      its own that has not seen the development. Codex reviews the rest.
-#   3. OpenAI's security filter refuses some of this code. Refusals are
-#      recorded, and after two of them for a commit Claude Opus reviews it.
-#   4. The check accepts a report of any of these, and prints whose it is. A
-#      blocking finding blocks, whoever has it.
+#   2. Claude writes the code, so other models review it where they can. Codex
+#      is asked first, up to twice, as OpenAI's security filter refuses some
+#      of this code. Then agy, if the change is small and its quota is not
+#      used up, and in the end Claude Opus.
+#   3. Risky changes (journal, locking, allocation, disk format, see risky())
+#      are reviewed by Claude Fable, and by Codex as well if it accepts them.
+#   4. Claude reviews in a session of its own that has not seen the
+#      development. The check needs a report of one of these reviewers and
+#      prints whose it is. A blocking finding blocks, whoever has it.
 #   5. SASHIKO_MODELS=codex,fable,opus,agy asks for certain reviewers instead,
 #      for code that Codex or Gemini wrote with SASHIKO_DEV_MODEL=codex|gemini.
-#      agy has a small quota: it skips changes of more than SASHIKO_AGY_MAX
-#      lines (default 150), and neither its failures nor its reports gate.
+#      agy skips changes of more than SASHIKO_AGY_MAX lines (default 150), and
+#      is left alone for five hours after it failed.
 #   6. Compact single-stage mode (--cheap) is enabled by default
 #      (set SASHIKO_CHEAP=0 for full multi-stage audit).
 #   7. Codex reviews at effort high, risky changes at xhigh (SASHIKO_EFFORT
@@ -76,25 +78,13 @@ refusals() { # patch id, profile
 	if [ -f "$OUT/$1.$2.codex.refused" ]; then wc -l < "$OUT/$1.$2.codex.refused"; else echo 0; fi
 }
 
-# commit, profile -> the reviewers to run
-reviewers_for() {
-	if [ -n "${SASHIKO_MODELS:-}" ]; then
-		echo "$SASHIKO_MODELS" | tr ',' ' '
-	elif [ "$DEV_MODEL" = codex ] || risky "$1"; then
-		echo fable
-	elif [ "$(refusals "$(patch_id "$1")" "$2")" -ge 2 ]; then
-		echo opus
-	else
-		echo codex
-	fi
-}
-
 # Reviewers whose report the check accepts: not the author. Fable and Opus
 # review in fresh sessions, so they count for code that Claude wrote.
 gating_reviewers() {
 	case "$DEV_MODEL" in
-	codex*|gpt*) echo "fable opus" ;;
-	*) echo "fable codex opus" ;;
+	codex*|gpt*) echo "fable opus agy" ;;
+	agy*|gemini*) echo "fable codex opus" ;;
+	*) echo "fable codex agy opus" ;;
 	esac
 }
 
@@ -178,11 +168,18 @@ run_profile() {
 		echo "  $prof [$mkey]: already reviewed ($rep)"
 		return 0
 	fi
-	if [ "$mkey" = agy ] && [ "$(changed_lines "$c")" -gt "$AGY_MAX" ]; then
-		echo "  $prof [agy]: more than $AGY_MAX lines, left to the other reviewers"
-		return 0
+	local effort='' limit=$TIMEOUT
+	if [ "$mkey" = agy ]; then
+		if [ "$(changed_lines "$c")" -gt "$AGY_MAX" ]; then
+			echo "  $prof [agy]: more than $AGY_MAX lines, left to the other reviewers"
+			return 1
+		fi
+		if [ -n "$(find "$OUT/.agy-failed" -mmin -300 2>/dev/null)" ]; then
+			echo "  $prof [agy]: failed less than five hours ago, probably out of quota"
+			return 1
+		fi
+		limit=1200
 	fi
-	local effort=
 	if [ "$mkey" = codex ] && [ -z "${SASHIKO_SETTINGS:-}" ]; then
 		if [ -n "${SASHIKO_EFFORT:-}" ]; then effort=$SASHIKO_EFFORT
 		elif risky "$c"; then effort=xhigh
@@ -203,9 +200,9 @@ run_profile() {
 	esac
 	if [ "${SASHIKO_NO_AI:-0}" = 1 ]; then args+=(--no-ai); fi
 	tmp=$(mktemp "$OUT/.tmp.XXXXXX")
-	echo "  $prof [$mkey]: running sashiko (${effort:+effort=$effort, }cheap=$CHEAP, timeout=${TIMEOUT}s, log: $log)"
+	echo "  $prof [$mkey]: running sashiko (${effort:+effort=$effort, }cheap=$CHEAP, timeout=${limit}s, log: $log)"
 	rc=0
-	timeout --kill-after=15 "$TIMEOUT" "$SASHIKO" "${args[@]}" "$c" </dev/null >"$tmp" 2>"$log" || rc=$?
+	timeout --kill-after=15 "$limit" "$SASHIKO" "${args[@]}" "$c" </dev/null >"$tmp" 2>"$log" || rc=$?
 	if [ "${SASHIKO_NO_AI:-0}" = 1 ] && [ "$rc" -eq 0 ]; then
 		mv "$tmp" "$OUT/$id.$prof.$mkey.noai.json"
 		echo "  $prof [$mkey]: dry run OK (no AI; does not count as a review)"
@@ -224,8 +221,38 @@ run_profile() {
 	if [ "$mkey" = codex ] && grep -q "rejected the request" "$log"; then
 		date -u +%FT%TZ >> "$OUT/$id.$prof.codex.refused"
 	fi
+	[ "$mkey" != agy ] || touch "$OUT/.agy-failed"
 	echo "  $prof [$mkey]: sashiko FAILED (exit $rc), see $log" >&2
 	return 1
+}
+
+# commit, profile, reviewer
+ask() { run_profile "$1" "$2" "$3" "$(settings_for "$3")"; }
+
+# Codex, unless it has refused this commit twice
+ask_codex() {
+	[ "$DEV_MODEL" != codex ] || return 1
+	while [ "$(refusals "$(patch_id "$1")" "$2")" -lt 2 ]; do
+		local before
+		before=$(refusals "$(patch_id "$1")" "$2")
+		ask "$1" "$2" codex && return 0
+		# Failed for another reason: do not try again now
+		[ "$(refusals "$(patch_id "$1")" "$2")" -gt "$before" ] || return 1
+	done
+	echo "  $2 [codex]: refused this commit twice"
+	return 1
+}
+
+review_one() { # commit, profile
+	local m
+	if [ -n "${SASHIKO_MODELS:-}" ]; then
+		for m in ${SASHIKO_MODELS//,/ }; do ask "$1" "$2" "$m" || true; done
+	elif risky "$1"; then
+		ask "$1" "$2" fable || ask "$1" "$2" opus || true
+		ask_codex "$1" "$2" || true
+	else
+		ask_codex "$1" "$2" || ask "$1" "$2" agy || ask "$1" "$2" opus || true
+	fi
 }
 
 review() {
@@ -255,10 +282,8 @@ review() {
 				echo "  $p: already reviewed by $(reports_for "$(patch_id "$c")" "$p")"
 				continue
 			fi
-			for mkey in $(reviewers_for "$c" "$p"); do
-				run_profile "$c" "$p" "$mkey" "$(settings_for "$mkey")" ||
-					{ [ "$mkey" = agy ] || rc=1; }
-			done
+			review_one "$c" "$p"
+			[ -n "$(reports_for "$(patch_id "$c")" "$p")" ] || [ "${SASHIKO_NO_AI:-0}" = 1 ] || rc=1
 		done
 	done
 	return $rc
@@ -352,7 +377,7 @@ case "${1:-}" in
 	[ $# -eq 3 ] || [ $# -eq 4 ] || die 'usage: --waive <commit> <linux|bsd> [<model>] "<reason>"'
 	waive "$@" ;;
 -h|--help)
-	sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ;;
+	sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' ;;
 -*)
 	die "unknown option: $1 (see --help)" ;;
 *)

@@ -9,3 +9,6 @@ userspace code, and both kernels' rules to include/advfs/ and lib/advfs/.
 
 Sign-off: the repository owner signs off as mmpg-x86 and has confirmed that
 name for this repository. Do not report it as a missing real name.
+
+Review only the changes to *.c and *.h files. If the commit also changes
+scripts, Makefiles, configuration or documentation, report nothing about those.
