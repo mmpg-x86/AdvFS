@@ -1,0 +1,129 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs_jrnl.h -- read and replay the journal of an AdvFS domain.
+ *
+ * Follows the rules of the kernel module (advfs_recovery.c), so that a
+ * volume looks the same after either has replayed it.  Changes go through
+ * advfs_dom_write() and stay in memory until advfs_dom_commit().
+ */
+
+#ifndef _ADVFS_JRNL_H_
+#define _ADVFS_JRNL_H_
+
+#include "advfs/ods_log.h"
+#include "advfs_dom.h"
+
+typedef struct advfs_jrec {
+	uint32_t	 lsn;
+	uint32_t	 page;		/* page of the log */
+	uint32_t	 agent;		/* 0: commit record */
+	bool		 redo;
+	uint32_t	 len;		/* bytes of data */
+	uint8_t		*data;
+} advfs_jrec_t;
+
+/* A transaction: records [first, first + nrec) of the journal */
+typedef struct advfs_jtxn {
+	uint32_t	id;
+	uint32_t	commit_lsn;
+	uint32_t	first;
+	uint32_t	nrec;
+	bool		committed;
+	bool		partial;	/* the log lacks some of its records */
+} advfs_jtxn_t;
+
+typedef struct advfs_jrnl {
+	uint32_t	 npages;
+	uint32_t	*lsn;		/* of each page, 0 if it is not valid */
+	uint32_t	 nvalid;
+	uint32_t	 ntorn;		/* pages that were written in part */
+	uint32_t	 njunk;		/* pages that are not of a journal */
+	uint32_t	 head;		/* page with the highest LSN */
+	uint32_t	 highest;
+	uint32_t	 marker_lsn;	/* of the clean marker */
+	bool		 clean;		/* nothing to replay */
+	bool		 empty;		/* never written to */
+	uint32_t	 stable_lsn;	/* commits up to here are on disk */
+	bool		 lost;		/* has a gap that no crash leaves */
+
+	advfs_jrec_t	*rec;		/* in LSN order */
+	uint32_t	 nrec;
+	uint32_t	 nrec_alloc;
+	advfs_jtxn_t	*txn;
+	uint32_t	 ntxn;
+	uint32_t	 ntxn_alloc;
+} advfs_jrnl_t;
+
+/* What a replay did */
+typedef struct advfs_replay {
+	uint32_t	ntxn;		/* transactions replayed */
+	uint32_t	nrec;		/* records applied */
+	uint32_t	nundo;		/* records undone */
+	uint32_t	nfail;		/* records that could not be applied */
+	int		err;		/* ADVFS_E_IO or _NOMEM if the last of
+					 * them failed for that, or 0 */
+} advfs_replay_t;
+
+/*
+ * Fill the pages that are not those of a journal with zeros, as if new.  A
+ * clean journal stays clean.  Only after advfs_check(): the map of a damaged
+ * volume can lead to the blocks of a file.
+ */
+int  advfs_jrnl_scrub(advfs_dom_t *dom);
+
+/*
+ * One page of the log, from memory or read.  The result, or *safe, says
+ * whether it is a complete record page; the words that hold the LSN on disk
+ * are then put back.
+ */
+bool advfs_jrnl_decode(const void *page, advfs_log_pg_t *pg);
+int  advfs_jrnl_page(advfs_dom_t *dom, uint32_t page, advfs_log_pg_t *pg,
+    bool *safe);
+
+/*
+ * Read the journal.  With all set, the records of a clean journal are read
+ * too.  ADVFS_E_CORRUPT: there is no usable log.
+ */
+int  advfs_jrnl_load(advfs_dom_t *dom, advfs_jrnl_t *j, bool all);
+void advfs_jrnl_free(advfs_jrnl_t *j);
+
+/*
+ * Replay the journal, names last, and mark it clean.  Stops after the commit record
+ * to_lsn if that is not 0; the journal is then left as it is.  Records that
+ * cannot be applied are counted and reported to log, if there is one; the
+ * caller decides whether to write what the others changed.
+ * ADVFS_E_CORRUPT: a transaction that is needed is incomplete.
+ * ADVFS_E_IO, ADVFS_E_NOMEM: it stopped there, the journal can be right.
+ */
+int  advfs_jrnl_replay(advfs_dom_t *dom, const advfs_jrnl_t *j,
+    uint32_t to_lsn, advfs_replay_t *res, FILE *log);
+
+/*
+ * After a replay without fsck: the kernel only looks for files that were
+ * deleted while in use when it replays a journal.  If there are any, *n says
+ * how many, and the journal ends with an empty transaction instead of the
+ * clean marker, as after an interrupted mount.
+ */
+int  advfs_jrnl_orphans(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t *n);
+
+/* Mark the journal clean without replaying it */
+int  advfs_jrnl_clear(advfs_dom_t *dom, const advfs_jrnl_t *j);
+
+/* Apply (or undo) a single record */
+int  advfs_jrnl_apply(advfs_dom_t *dom, const advfs_jrec_t *r, bool undo);
+
+/* Link the free tags of all pages and set their counts */
+int  advfs_tag_relink(advfs_dom_t *dom);
+
+/* A record in words */
+const char *advfs_jrnl_agent(uint32_t agent);
+void advfs_jrec_str(const advfs_jrec_t *r, char *buf, size_t sz);
+/* All transactions with their records */
+void advfs_jrnl_print(const advfs_jrnl_t *j, FILE *out);
+
+/* Set or clear bits of the storage bitmap */
+int  advfs_sbm_modify(advfs_dom_t *dom, uint32_t vd, uint32_t blk,
+    uint32_t cnt, bool set);
+
+#endif /* _ADVFS_JRNL_H_ */
