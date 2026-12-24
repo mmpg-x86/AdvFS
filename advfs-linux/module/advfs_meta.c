@@ -298,18 +298,18 @@ advfs_tdir_pg_t *advfs_tagdir_pin(struct advfs_sb_info *sbi,
  * for the pages before mf->scanned.
  */
 
-/* Mcells and tags are only allocated on volume 1 and in one tag directory */
 static struct advfs_volume *meta_vol(struct advfs_sb_info *sbi,
     struct advfs_meta_file *mf)
 {
-	return mf == &sbi->tagdir ? advfs_tagdir_vol(sbi) : advfs_vol1(sbi);
+	return mf == &sbi->tagdir ? advfs_tagdir_vol(sbi) :
+	    container_of(mf, struct advfs_volume, bmt);
 }
 
 static struct mutex *meta_lock(struct advfs_sb_info *sbi,
     struct advfs_meta_file *mf)
 {
 	return mf == &sbi->tagdir ? &sbi->tagdir_lock :
-	    &advfs_vol1(sbi)->bmt_alloc_lock;
+	    &meta_vol(sbi, mf)->bmt_alloc_lock;
 }
 
 /* Free entries of a page. One that cannot be read has none to give. */
@@ -403,11 +403,19 @@ static void meta_forget(struct advfs_sb_info *sbi, struct advfs_meta_file *mf)
 /* A transaction that had taken or freed entries was undone */
 void advfs_meta_forget(struct advfs_sb_info *sbi)
 {
+	uint32_t i;
+
 	meta_forget(sbi, &sbi->tagdir);
-	meta_forget(sbi, &advfs_vol1(sbi)->bmt);
+	for (i = 1; i <= sbi->max_vd_index; i++) {
+		struct advfs_volume *vol = advfs_extent_volume(sbi, i);
+
+		if (vol)
+			meta_forget(sbi, &vol->bmt);
+	}
 }
 
-/* Number of files, and of those that could still be created */
+/* Number of files, and of those that could still be created. free_pages is
+ * for volume 1, where new files get their mcells. */
 int advfs_meta_statfs(struct advfs_sb_info *sbi, uint64_t free_pages,
     uint64_t *files, uint64_t *ffree)
 {
@@ -438,7 +446,7 @@ int advfs_meta_statfs(struct advfs_sb_info *sbi, uint64_t free_pages,
 /* ------------------------------------------------------------------ */
 
 /* An empty page, the same as mkfs makes them */
-static void meta_new_page(void *buf, bool tagdir, uint32_t page, bool last)
+void advfs_meta_new_page(void *buf, bool tagdir, uint32_t page, bool last)
 {
 	advfs_tdir_pg_t *tdir = buf;
 	advfs_bmt_page_t *bmt = buf;
@@ -475,7 +483,7 @@ static int meta_init_run(struct advfs_volume *vol, bool tagdir, uint32_t page,
 	if (!buf)
 		return -ENOMEM;
 	for (i = 0; i < count && !err; i++) {
-		meta_new_page(buf, tagdir, page + i, i + 1 == count);
+		advfs_meta_new_page(buf, tagdir, page + i, i + 1 == count);
 		if (vol->io.write(vol->io.ctx, (uint64_t)(blk + i) *
 		    ADVFS_PGSZ, buf, ADVFS_PGSZ) != ADVFS_E_OK)
 			err = -EIO;
@@ -764,10 +772,10 @@ int advfs_make_xattr_room(struct advfs_sb_info *sbi)
 	return meta_make_room(sbi, &advfs_vol1(sbi)->bmt, META_RESERVE);
 }
 
-/* Before a transaction that allocates a mcell for an extent map */
-int advfs_make_mcell_room(struct advfs_sb_info *sbi)
+/* Before a transaction that allocates a mcell of vol for an extent map */
+int advfs_make_mcell_room(struct advfs_sb_info *sbi, struct advfs_volume *vol)
 {
-	return meta_make_room(sbi, &advfs_vol1(sbi)->bmt, 0);
+	return meta_make_room(sbi, &vol->bmt, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -789,9 +797,11 @@ int fta_rbmt_put_rec_redo(struct super_block *sb, const void *rec,
 		return -EUCLEAN;
 	if (r->version != 1)
 		return -EOPNOTSUPP;
-	vol = advfs_extent_volume(sbi, r->vd_index);
-	if (!vol || r->bmt_page != 0)
+	if (r->bmt_page != 0)
 		return -EUCLEAN;
+	vol = advfs_redo_volume(sbi, r->vd_index, &err);
+	if (!vol)
+		return err;
 
 	rbmt = kmalloc(sizeof(*rbmt), GFP_KERNEL);
 	if (!rbmt)

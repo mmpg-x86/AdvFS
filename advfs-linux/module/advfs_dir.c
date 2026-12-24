@@ -602,9 +602,9 @@ int fta_bmt_put_rec_redo(struct super_block *sb,
 	if (r->version != 1)
 		return -EOPNOTSUPP;
 
-	vol = advfs_extent_volume(sbi, r->vd_index);
+	vol = advfs_redo_volume(sbi, r->vd_index, &err);
 	if (!vol)
-		return -EUCLEAN;
+		return err;
 	err = advfs_meta_blk(&vol->bmt, r->bmt_page, &blk);
 	if (err)
 		return err;
@@ -767,13 +767,12 @@ int fta_bmt_free_mcell_undo(struct super_block *sb,
  * from is given, the records and the link of the mcell come from there.
  */
 static int mcell_alloc(struct super_block *sb,
-    struct advfs_ftx_handle *parent,
+    struct advfs_ftx_handle *parent, struct advfs_volume *vol,
     advfs_tag_t tag, const struct advfs_new_attr *attr,
     const advfs_mcell_t *from,
     advfs_mcell_id_t *mcid_out)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	struct advfs_volume *vol = advfs_vol1(sbi);
 	advfs_bmt_page_t *bmt;
 	advfs_mcell_t *mc;
 	advfs_mcell_id_t mcid;
@@ -939,27 +938,30 @@ fail:
 	return err;
 }
 
-/* Both as children of parent, after advfs_make_file_room() or
- * advfs_make_mcell_room() */
+/* As children of parent, after advfs_make_file_room() or
+ * advfs_make_mcell_room(). Primary mcells and those of attributes are on
+ * volume 1, those of extent maps on the volume that the extents are on. */
 int advfs_mcell_alloc(struct super_block *sb,
     struct advfs_ftx_handle *parent, advfs_tag_t tag,
     const struct advfs_new_attr *attr, advfs_mcell_id_t *mcid_out)
 {
-	return mcell_alloc(sb, parent, tag, attr, NULL, mcid_out);
+	return mcell_alloc(sb, parent, advfs_vol1(ADVFS_SB(sb)), tag, attr,
+	    NULL, mcid_out);
 }
 
 int advfs_mcell_alloc_xtra(struct super_block *sb,
-    struct advfs_ftx_handle *parent,
+    struct advfs_ftx_handle *parent, struct advfs_volume *vol,
     advfs_tag_t tag, advfs_mcell_id_t *mcid_out)
 {
-	return mcell_alloc(sb, parent, tag, NULL, NULL, mcid_out);
+	return mcell_alloc(sb, parent, vol, tag, NULL, NULL, mcid_out);
 }
 
 int advfs_mcell_alloc_rec(struct super_block *sb,
     struct advfs_ftx_handle *parent, advfs_tag_t tag,
     const advfs_mcell_t *from, advfs_mcell_id_t *mcid_out)
 {
-	return mcell_alloc(sb, parent, tag, NULL, from, mcid_out);
+	return mcell_alloc(sb, parent, advfs_vol1(ADVFS_SB(sb)), tag, NULL,
+	    from, mcid_out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -967,10 +969,10 @@ int advfs_mcell_alloc_rec(struct super_block *sb,
 /* ------------------------------------------------------------------ */
 
 int advfs_mcell_free(struct super_block *sb,
-    struct advfs_ftx_handle *parent, advfs_mcell_id_t mcid)
+    struct advfs_ftx_handle *parent, struct advfs_volume *vol,
+    advfs_mcell_id_t mcid)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	struct advfs_volume *vol = advfs_vol1(sbi);
 	struct advfs_ftx_handle handle;
 	struct buffer_head *bh;
 	advfs_bmt_page_t *bmt;
@@ -1803,7 +1805,8 @@ static struct inode *advfs_new_inode(advfs_idmap_t *idmap,
 	if (IS_ERR(inode) && !advfs_ftx_start(sbi, FTX_NILH, &handle)) {
 		err = advfs_tag_free(sb, &handle, &tag);
 		if (!err)
-			err = advfs_mcell_free(sb, &handle, mcid);
+			err = advfs_mcell_free(sb, &handle,
+			    advfs_vol1(ADVFS_SB(sb)), mcid);
 		if (err)
 			advfs_ftx_fail(sbi, &handle);
 		else

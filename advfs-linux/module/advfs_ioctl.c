@@ -7,10 +7,10 @@
  *
  * Add: format new device (RBMT/SBM/BMT), FTX-protected domain root
  *      update, activate for allocation.
- * Remove: DRAINING state (R7 TOCTOU) -> per-extent FTX migration ->
- *         domain root update -> detach.
- * Balance: redistribute extents from over-utilized to under-utilized
- *          volumes until within 10% of average.
+ * Remove: move all blocks and extent mcells to the other volumes, take the
+ *         volume out of the domain root, close it.
+ * Balance: move blocks from the fullest volume to the emptiest until the free
+ *          space of all of them is within 10% of the average.
  */
 
 #include "advfs_internal.h"
@@ -68,6 +68,7 @@ advfs_write_bdev_page(struct super_block *sb, struct block_device *bdev,
 		if (chunk > 0)
 			memcpy(bh->b_data, src + off, chunk);
 		set_buffer_uptodate(bh);
+		mark_buffer_dirty(bh);
 		unlock_buffer(bh);
 
 		/* Synchronous write with per-page error detection (review M3) */
@@ -80,6 +81,89 @@ advfs_write_bdev_page(struct super_block *sb, struct block_device *bdev,
 	}
 
 	return 0;
+}
+
+/* A mcell of a reserved file. The first pages of it, if it has any, are at
+ * blk. */
+static advfs_mcell_t *advfs_format_cell(advfs_bmt_page_t *rbmt, uint32_t cell,
+    uint32_t vd_index, uint32_t pages, uint32_t blk)
+{
+	advfs_mcell_t *mc = &rbmt->bsMCA[cell];
+	advfs_mcell_rec_t hdr = { };
+	advfs_extent_rec_t *xr;
+
+	memset(mc, 0, sizeof(*mc));
+	mc->tag.num = ADVFS_W32(-vd_index);
+	mc->tag.seq = ADVFS_W32(cell);
+	mc->bfSetTag.num = ADVFS_W32(-2);	/* the tag directory */
+
+	hdr.type = ADVFS_BSR_XTNTS;
+	hdr.bCnt = sizeof(hdr) + sizeof(*xr);
+	memcpy(mc->bsMR0, &hdr, sizeof(hdr));
+	xr = (advfs_extent_rec_t *)(mc->bsMR0 + sizeof(hdr));
+	xr->type = ADVFS_BSXMT_APPEND;
+	xr->blksPerPage = ADVFS_W32(ADVFS_PGSZ_IN_BLKS);
+	xr->firstXtnt.mcellCnt = ADVFS_W16(1);
+	xr->firstXtnt.xCnt = ADVFS_W16(pages ? 2 : 1);
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	if (pages) {
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk);
+		xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(pages);
+		xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	}
+	return mc;
+}
+
+/* The first and only page of the RBMT, from an empty one */
+static void advfs_format_rbmt(advfs_bmt_page_t *rbmt, uint32_t vd_index,
+    uint32_t sbm_blk, uint32_t sbm_pages, uint32_t bmt_blk,
+    uint32_t dev_pages, advfs_domain_id_t domain_id)
+{
+	const uint32_t rsvd = 7, last = ADVFS_BSPG_CELLS - 1;
+	advfs_mcell_rec_t hdr = { };
+	advfs_vol_attr_t *va;
+	advfs_mcell_t *mc;
+	uint32_t c;
+
+	rbmt->megaVersion = BFD_ODS_LAST_VERSION;
+
+	mc = advfs_format_cell(rbmt, 0, vd_index, 1, MSFS_RESERVED_BLKS);
+	mc->nextVdIndex = ADVFS_W16(vd_index);
+	mc->nextMCId.cell = 6;
+	advfs_format_cell(rbmt, 1, vd_index, sbm_pages, sbm_blk);
+	advfs_format_cell(rbmt, 2, vd_index, 0, 0);
+	advfs_format_cell(rbmt, 3, vd_index, 0, 0);
+	advfs_format_cell(rbmt, 4, vd_index, 1, bmt_blk);
+	advfs_format_cell(rbmt, 5, vd_index, 2, 0);
+
+	/* More of cell 0: what volume this is */
+	mc = advfs_format_cell(rbmt, 6, vd_index, 0, 0);
+	mc->tag.seq = 0;
+	mc->linkSegment = ADVFS_W16(1);
+	memset(mc->bsMR0, 0, sizeof(mc->bsMR0));
+	hdr.type = ADVFS_BSR_VD_ATTR;
+	hdr.bCnt = sizeof(hdr) + sizeof(*va);
+	memcpy(mc->bsMR0, &hdr, sizeof(hdr));
+	va = (advfs_vol_attr_t *)(mc->bsMR0 + sizeof(hdr));
+	va->vdMntId = domain_id;
+	va->state = ADVFS_W32(ADVFS_VD_MOUNTED);
+	va->vdIndex = ADVFS_W16(vd_index);
+	va->vdBlkCnt = ADVFS_W32(dev_pages);
+	va->stgCluster = ADVFS_W32(ADVFS_PGSZ_IN_BLKS);
+	va->maxPgSz = ADVFS_W32(ADVFS_PGSZ_IN_BLKS);
+	va->bmtXtntPgs = ADVFS_W32(128);
+	va->serviceClass = ADVFS_W32(1);
+
+	/* Reserved for a longer RBMT, and not on the free list */
+	mc = advfs_format_cell(rbmt, last, vd_index, 0, 0);
+	mc->tag.seq = 0;
+	mc->linkSegment = ADVFS_W16(2);
+	memset(mc->bsMR0, 0, sizeof(mc->bsMR0));
+
+	rbmt->nextfreeMCId.cell = rsvd;
+	rbmt->freeMcellCnt = last - rsvd;
+	for (c = rsvd; c + 1 < last; c++)
+		rbmt->bsMCA[c].nextMCId.cell = c + 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -102,6 +186,8 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 	uint32_t dev_pages;
 	uint32_t sbm_pg_count;
 	uint32_t sbm_blk, bmt_blk;
+	struct buffer_head *ctrl_bh;
+	advfs_domain_id_t domain_id;
 	int err;
 
 	/* Reject devices > 32 TiB (uint32_t page count overflow) */
@@ -137,66 +223,31 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 	sbm_pg_count = (dev_pages + 65471U) / 65472U;
 	sbm_blk = MSFS_RESERVED_BLKS + 1;	/* right after RBMT */
 	bmt_blk = sbm_blk + sbm_pg_count;
+	if (bmt_blk >= 65472U)	/* only the first page has bits set below */
+		return -EINVAL;
+
+	ctrl_bh = __bread(advfs_vol1(sbi)->bdev,
+	    advfs_blk_to_lin(MSFS_FAKE_SB_BLK, sb), sb->s_blocksize);
+	if (!ctrl_bh)
+		return -EIO;
+	domain_id = ((const advfs_domain_root_t *)ctrl_bh->b_data)->domain_id;
+	brelse(ctrl_bh);
 
 	/* Write order: RBMT, SBM, BMT first, then fake superblock LAST.
 	 * If format is interrupted before the fake-sb magic is written,
 	 * the device won't be recognized as a valid AdvFS volume on
 	 * re-scan (review M5, I4). */
 
-	/* 1. RBMT page 0: minimal mcells for SBM (cell 1) and BMT (cell 4).
-	 *    Uses buffer_head format: just set the BSR_XTNTS vdBlk fields
-	 *    so fill_super can find SBM and BMT on this volume. */
+	/* 1. RBMT page 0, as mkfs makes it. The tag directory and the log are
+	 *    on volume 1, so their cells have no extents here. */
 	{
 		advfs_bmt_page_t *rbmt;
 
 		rbmt = kzalloc(sizeof(*rbmt), GFP_KERNEL);
 		if (!rbmt)
 			return -ENOMEM;
-
-		/* BMT header: page 0, version 4 */
-		rbmt->pageId = 0;
-		rbmt->megaVersion = 4;
-		rbmt->freeMcellCnt = ADVFS_W32(0);
-
-		/* Cell 1: SBM extent — points to sbm_blk */
-		{
-			advfs_mcell_rec_t *rec;
-			advfs_extent_rec_t *xr;
-
-			rec = (advfs_mcell_rec_t *)rbmt->bsMCA[1].bsMR0;
-			rec->type = ADVFS_W16(ADVFS_BSR_XTNTS);
-			rec->bCnt = ADVFS_W16(sizeof(advfs_mcell_rec_t) +
-			    sizeof(advfs_extent_rec_t));
-			xr = (advfs_extent_rec_t *)(rec + 1);
-			memset(xr, 0, sizeof(*xr));
-			xr->firstXtnt.xCnt = ADVFS_W16(2);
-			xr->firstXtnt.bsXA[0].bfPage = ADVFS_W32(0);
-			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(sbm_blk);
-			xr->firstXtnt.bsXA[1].bfPage =
-			    ADVFS_W32(sbm_pg_count);
-			xr->firstXtnt.bsXA[1].vdBlk =
-			    ADVFS_W32(ADVFS_XTNT_TERM);
-		}
-
-		/* Cell 4: BMT extent — points to bmt_blk */
-		{
-			advfs_mcell_rec_t *rec;
-			advfs_extent_rec_t *xr;
-
-			rec = (advfs_mcell_rec_t *)rbmt->bsMCA[4].bsMR0;
-			rec->type = ADVFS_W16(ADVFS_BSR_XTNTS);
-			rec->bCnt = ADVFS_W16(sizeof(advfs_mcell_rec_t) +
-			    sizeof(advfs_extent_rec_t));
-			xr = (advfs_extent_rec_t *)(rec + 1);
-			memset(xr, 0, sizeof(*xr));
-			xr->firstXtnt.xCnt = ADVFS_W16(2);
-			xr->firstXtnt.bsXA[0].bfPage = ADVFS_W32(0);
-			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(bmt_blk);
-			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(1);
-			xr->firstXtnt.bsXA[1].vdBlk =
-			    ADVFS_W32(ADVFS_XTNT_TERM);
-		}
-
+		advfs_format_rbmt(rbmt, vol->vd_index, sbm_blk, sbm_pg_count,
+		    bmt_blk, dev_pages, domain_id);
 		err = advfs_write_bdev_page(sb, vol->bdev, MSFS_RESERVED_BLKS,
 		    rbmt, sizeof(*rbmt));
 		kfree(rbmt);
@@ -245,40 +296,28 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 		kfree(sbm_page);
 	}
 
-	/* 3. BMT page 0: empty, with free list spanning all cells */
+	/* 3. BMT page 0. Its first mcell cannot be used: the link to it, page
+	 *    0 and cell 0, is the one that ends a chain. */
 	{
-		advfs_bmt_page_t *bmt;
+		advfs_bmt_page_t *bmt = kmalloc(sizeof(*bmt), GFP_KERNEL);
 
-		bmt = kzalloc(sizeof(*bmt), GFP_KERNEL);
 		if (!bmt)
 			return -ENOMEM;
-
-		bmt->pageId = 0;
-		bmt->megaVersion = 4;
-		/* All 28 cells are free */
-		bmt->freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS);
-		bmt->nextfreeMCId.page = 0;
-		bmt->nextfreeMCId.cell = ADVFS_W16(0);
-
-		/* Chain free cells: cell 0 → 1 → 2 → ... → 27 */
-		{
-			uint32_t c;
-
-			for (c = 0; c < ADVFS_BSPG_CELLS; c++) {
-				if (c + 1 < ADVFS_BSPG_CELLS) {
-					bmt->bsMCA[c].nextMCId.page = 0;
-					bmt->bsMCA[c].nextMCId.cell =
-					    ADVFS_W16(c + 1);
-				}
-			}
-		}
-
-		err = advfs_write_bdev_page(sb, vol->bdev, bmt_blk,
-		    bmt, sizeof(*bmt));
+		advfs_meta_new_page(bmt, false, 0, true);
+		bmt->nextfreeMCId = bmt->bsMCA[0].nextMCId;
+		bmt->freeMcellCnt--;
+		memset(&bmt->bsMCA[0], 0, sizeof(bmt->bsMCA[0]));
+		bmt->bsMCA[0].tag.num = ADVFS_W32(-vol->vd_index);
+		bmt->bsMCA[0].tag.seq = ADVFS_W32(4);
+		bmt->bsMCA[0].bfSetTag.num = ADVFS_W32(-2);
+		err = advfs_write_bdev_page(sb, vol->bdev, bmt_blk, bmt,
+		    ADVFS_PGSZ);
 		kfree(bmt);
 		if (err)
 			return err;
 	}
+	if (blkdev_issue_flush(vol->bdev))
+		return -EIO;
 
 	/* 4. Fake superblock LAST — contains the magic number that
 	 *    identifies this as a valid AdvFS volume. Written after all
@@ -288,7 +327,6 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 		advfs_domain_root_t *dr;
 		advfs_vol_member_t *vm;
 		const advfs_domain_root_t *ctrl_dr;
-		struct buffer_head *ctrl_bh;
 
 		page = kzalloc(ADVFS_PGSZ, GFP_KERNEL);
 		if (!page)
@@ -314,12 +352,14 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 		dr->rbmt_blk = ADVFS_W32(MSFS_RESERVED_BLKS);
 		dr->vd_count = ctrl_dr->vd_count;
 		dr->domain_id = ctrl_dr->domain_id;
+		advfs_domain_root_seal(dr);
 
 		vm = (advfs_vol_member_t *)(page + ADVFS_VOL_MEMBER_TBL_OFF);
 		vm->vdIndex = ADVFS_W32(vol->vd_index);
 		vm->state = ADVFS_W32(1);	/* ACTIVE */
 		vm->vdBlkCnt = ADVFS_W32(dev_pages);
-		vm->stgCluster = ADVFS_W32(1);
+		vm->stgCluster = ADVFS_W32(ADVFS_PGSZ_IN_BLKS);
+		vm->vdMntId = ctrl_dr->domain_id;
 
 		/* Legacy magic sentinel */
 		{
@@ -341,7 +381,8 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 	vol->rbmt_blk = MSFS_RESERVED_BLKS;
 	vol->sbm_blk = sbm_blk;
 	vol->sbm_pg_count = sbm_pg_count;
-	vol->stg_cluster = 1;
+	vol->stg_cluster = ADVFS_PGSZ_IN_BLKS;
+	vol->vd_blk_cnt = dev_pages;
 
 	return advfs_meta_init_run(&vol->bmt, vol->vd_index, bmt_blk, 1);
 }
@@ -411,7 +452,9 @@ advfs_domain_add_member(struct super_block *sb, struct advfs_volume *vol)
 	vm->state = ADVFS_W32(1);	/* ACTIVE */
 	vm->vdBlkCnt = ADVFS_W32(
 	    (uint32_t)(bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ));
-	vm->stgCluster = ADVFS_W32(1);
+	vm->stgCluster = ADVFS_W32(ADVFS_PGSZ_IN_BLKS);
+	vm->vdMntId = dr->domain_id;
+	advfs_domain_root_seal(dr);
 
 	/* Save member entry in redo record for crash recovery */
 	memcpy(&redo.saved_member, vm, sizeof(advfs_vol_member_t));
@@ -484,6 +527,7 @@ advfs_domain_remove_member(struct super_block *sb, struct advfs_volume *vol)
 	/* Update in pinned buffer */
 	dr->vd_count = ADVFS_W32(redo.new_vd_count);
 	memset(vm, 0, sizeof(advfs_vol_member_t));
+	advfs_domain_root_seal(dr);
 
 	advfs_ftx_mark_dirty(&handle, bh);
 
@@ -492,295 +536,66 @@ advfs_domain_remove_member(struct super_block *sb, struct advfs_volume *vol)
 	return err;
 }
 
-/* ------------------------------------------------------------------ */
-/* Per-extent migration (DP-4.0 §8 TOCTOU protocol)                  */
-/*                                                                    */
-/* Migrates all extents owned by `inode` that reside on `src` volume  */
-/* to other volumes. Each extent is migrated atomically via FTX.      */
-/*                                                                    */
-/* TOCTOU (R7): src is DRAINING — allocator never returns it as a     */
-/* destination. Existing blocks stay readable until freed inside FTX. */
-/* ------------------------------------------------------------------ */
-
-/* Max pages per migration copy — 1 MiB at 8 KiB page size.
- * Prevents unbounded kvmalloc (up to 8 GiB for 1M-page extents). */
-#define ADVFS_MIGRATE_MAX_PAGES	128
-
-static int
-advfs_migrate_inode_extents(struct super_block *sb, struct inode *inode,
-    struct advfs_volume *src)
+/*
+ * Move blocks of all files from src to the other volumes: as many as *budget
+ * says, or everything there is if it is NULL. src must be DRAINING then, so
+ * that files do not get new blocks there.
+ */
+static int advfs_migrate(struct super_block *sb, struct advfs_volume *src,
+    uint32_t *budget)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	struct advfs_inode_info *ii = ADVFS_I(inode);
-	uint32_t i;
-	uint32_t restarts = 0;
-	/* Bound restarts: DRAINING prevents new extents on src, so
-	 * concurrent writers can only modify existing extents.  Restart
-	 * count should be bounded by initial xt_count * retry factor.
-	 * 10000 is generous for any realistic inode (R2-8). */
-#define ADVFS_MIGRATE_MAX_RESTARTS	10000
-
-	/* Swap goes to the blocks that the file had when it was turned on */
-	if (IS_SWAPFILE(inode))
-		return -ETXTBSY;
-
-	/* Flush dirty page cache so io.read sees current data (review S4) */
-	filemap_write_and_wait(inode->i_mapping);
-
-	mutex_lock(&ii->xt_lock);
-
-restart:
-	if (++restarts > ADVFS_MIGRATE_MAX_RESTARTS) {
-		mutex_unlock(&ii->xt_lock);
-		advfs_err(sb, "migrate inode %llu: restart limit exceeded\n",
-		    (unsigned long long)inode->i_ino);
-		return -ELOOP;
-	}
-	for (i = 0; ; i++) {
-		const struct advfs_xt_map *map = advfs_xt_locked(ii);
-		const advfs_kern_extent_t *kxt;
-		struct advfs_volume *dst;
-		uint32_t src_vdblk, src_bfpage, new_vdblk, count;
-		uint32_t chunk_off, chunk_sz;
-		int err;
-
-		if (!map || i + 1 >= map->count)
-			break;
-
-		/* Blocks that change hands below must be known on disk */
-		if (!RB_EMPTY_ROOT(&ii->pending)) {
-			int perr = advfs_pending_commit(inode);
-
-			if (perr) {
-				mutex_unlock(&ii->xt_lock);
-				return perr;
-			}
-		}
-
-		kxt = &map->e[i];
-		if (kxt->vdIndex != src->vd_index)
-			continue;
-
-		if (!advfs_vdblk_mapped(kxt->vdBlk))
-			continue;
-
-		count = kxt[1].bfPage - kxt[0].bfPage;
-		if (count == 0)
-			continue;
-		/* Reject absurdly large extents rather than silently
-		 * skipping — leaving unmigrated extents on a draining
-		 * volume causes data loss on detach (R2-8). */
-		if (count > 0x100000) {
-			mutex_unlock(&ii->xt_lock);
-			return -EFBIG;
-		}
-
-		src_vdblk = kxt->vdBlk;
-		src_bfpage = kxt->bfPage;	/* for ABA verify (review C3) */
-
-		/* 1. Allocate destination on another volume */
-		dst = advfs_alloc_pick_volume(sbi);
-		if (IS_ERR(dst)) {
-			mutex_unlock(&ii->xt_lock);
-			return PTR_ERR(dst);
-		}
-
-		err = advfs_extent_alloc_vol(sb, dst, count, &new_vdblk);
-		if (err) {
-			mutex_unlock(&ii->xt_lock);
-			return err;
-		}
-
-		/* 2. Copy data in chunks — release xt_lock during I/O */
-		mutex_unlock(&ii->xt_lock);
-
-		for (chunk_off = 0; chunk_off < count;
-		    chunk_off += chunk_sz) {
-			void *tmp;
-
-			chunk_sz = min_t(uint32_t, count - chunk_off,
-			    ADVFS_MIGRATE_MAX_PAGES);
-
-			tmp = kvmalloc(
-			    array_size(chunk_sz, ADVFS_PGSZ), GFP_NOFS);
-			if (!tmp) {
-				advfs_extent_free_vol(sb, dst, new_vdblk, count);
-				return -ENOMEM;
-			}
-
-			err = src->io.read(src->io.ctx,
-			    (uint64_t)(src_vdblk + chunk_off) * ADVFS_PGSZ,
-			    tmp, (size_t)chunk_sz * ADVFS_PGSZ);
-			if (err != ADVFS_E_OK) {
-				kvfree(tmp);
-				advfs_extent_free_vol(sb, dst, new_vdblk, count);
-				return -EIO;
-			}
-
-			err = dst->io.write(dst->io.ctx,
-			    (uint64_t)(new_vdblk + chunk_off) * ADVFS_PGSZ,
-			    tmp, (size_t)chunk_sz * ADVFS_PGSZ);
-			kvfree(tmp);
-			if (err != ADVFS_E_OK) {
-				advfs_extent_free_vol(sb, dst, new_vdblk, count);
-				return -EIO;
-			}
-		}
-
-		/* 3. Update extent + free source SBM with ordering */
-		mutex_lock(&ii->xt_lock);
-		map = advfs_xt_locked(ii);
-		if (!map || i + 1 >= map->count) {
-			/* Array changed — free dst, restart */
-			mutex_unlock(&ii->xt_lock);
-			advfs_extent_free_vol(sb, dst, new_vdblk, count);
-			mutex_lock(&ii->xt_lock);
-			goto restart;
-		}
-
-		kxt = &map->e[i];
-		/* Verify extent hasn't moved — include bfPage to close
-		 * ABA window where truncate+realloc at same index with
-		 * same physical block passes vdBlk/vdIndex check (review) */
-		if (kxt->bfPage != src_bfpage ||
-		    kxt->vdBlk != src_vdblk ||
-		    kxt[1].bfPage - kxt[0].bfPage != count ||
-		    kxt->vdIndex != src->vd_index) {
-			mutex_unlock(&ii->xt_lock);
-			advfs_extent_free_vol(sb, dst, new_vdblk, count);
-			mutex_lock(&ii->xt_lock);
-			goto restart;
-		}
-
-		/* Commit: update in-memory extent */
-		err = advfs_extent_move(ii, i, new_vdblk, dst->vd_index);
-		if (err) {
-			mutex_unlock(&ii->xt_lock);
-			advfs_extent_free_vol(sb, dst, new_vdblk, count);
-			return err;
-		}
-		mark_inode_dirty(inode);
-
-		/*
-		 * Crash safety (R2-3, review B2):
-		 *
-		 * The on-disk BSR_XTNTS format doesn't encode per-extent
-		 * vdIndex — it's inherited from the mcell's volume.  So
-		 * write_inode persists new_vdblk into the primary mcell
-		 * on primary_vd, but the actual data lives on dst.
-		 *
-		 * We do NOT call write_inode_now() here.  On crash during
-		 * migration, the on-disk BMT still has the old extent at
-		 * src_vdblk on primary_vd, which is valid because we also
-		 * defer the source SBM free to advfs_migrate_volume's
-		 * caller (the volume removal path does sync_filesystem
-		 * before detach).  Worst case = block leak on dst,
-		 * recoverable by fsck.  Never cross-linking.
-		 *
-		 * The source SBM free is done in-memory only here (the
-		 * rb-tree update lets the allocator reuse the space) but
-		 * NOT journaled — so crash recovery won't free them.
-		 *
-		 * Phase 5 TODO: proper mcell chain migration on dst
-		 * volume inside a compound FTX for full crash safety.
-		 */
-		mutex_unlock(&ii->xt_lock);
-
-		/* Invalidate page cache — force re-read from new location
-		 * so writeback doesn't write to freed source blocks (review) */
-		invalidate_inode_pages2(inode->i_mapping);
-
-		/*
-		 * Do NOT free source blocks here.  The SBM free is deferred
-		 * to after sync_filesystem() in the caller, which ensures
-		 * all dirty inodes are persisted with their new mappings
-		 * before any source blocks are released.  This prevents
-		 * cross-linking on crash: worst case is a block leak.
-		 *
-		 * For volume removal, the source SBM is destroyed entirely
-		 * when the volume is detached, so the deferred free is moot.
-		 * For balance, the caller handles the deferred free.
-		 */
-
-		/* Restart scan — indices may have shifted */
-		mutex_lock(&ii->xt_lock);
-		goto restart;
-	}
-
-	mutex_unlock(&ii->xt_lock);
-	return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* advfs_migrate_volume -- walk all inodes and migrate extents off src */
-/*                                                                    */
-/* Enumerates the tag directory to find all files, then calls          */
-/* advfs_migrate_inode_extents for each one. Interruptible.            */
-/* ------------------------------------------------------------------ */
-
-static int
-advfs_migrate_volume(struct super_block *sb, struct advfs_volume *src)
-{
-	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	uint32_t page, slot;
 	advfs_tdir_pg_t *tdir;
-	uint32_t pg;
 	int err = 0;
 
-	/* GFP_NOFS: migration runs under volume_ops_mutex and triggers
-	 * FS I/O — GFP_KERNEL could deadlock on writeback reclaim. */
-	tdir = kmalloc(sizeof(*tdir), GFP_NOFS);
+	tdir = kmalloc(sizeof(*tdir), GFP_KERNEL);
 	if (!tdir)
 		return -ENOMEM;
 
-	/* Slot 0 is the anchor or not used */
-	for (pg = 0; pg < smp_load_acquire(&sbi->tagdir.pages); pg++) {
-		uint32_t slot;
-
-		if (signal_pending(current)) {
-			err = -EINTR;
-			break;
-		}
-
-		err = advfs_tagdir_get(sbi, pg, tdir);
+	for (page = 0; page < smp_load_acquire(&sbi->tagdir.pages); page++) {
+		err = advfs_tagdir_get(sbi, page, tdir);
 		if (err)
 			break;
 
 		for (slot = 1; slot < ADVFS_TD_TAGS_PG; slot++) {
-			advfs_tag_record_t *tr = &tdir->tMapA[slot];
-			uint16_t seqNo;
-			uint32_t tag_num;
-			advfs_tag_t tag;
 			struct inode *inode;
+			advfs_tag_t tag;
 
-			seqNo = ADVFS_R16(tr->u.inuse.seqNo);
-			if (!(seqNo & ADVFS_TD_IN_USE))
+			tag.num = page * ADVFS_TD_TAGS_PG + slot;
+			tag.seq = ADVFS_R16(tdir->tMapA[slot].u.inuse.seqNo);
+			if (!(tag.seq & ADVFS_TD_IN_USE) ||
+			    tag.num <= sbi->root_tag.num)
 				continue;
-
-			tag_num = pg * ADVFS_TD_TAGS_PG + slot;
-			tag.num = tag_num;
-			tag.seq = seqNo;
-
-			inode = advfs_iget(sb, tag);
-			if (IS_ERR(inode))
-				continue;
-
-			/* Writers clear blocks past the end of the file */
-			inode_lock(inode);
-			err = advfs_migrate_inode_extents(sb, inode, src);
-			inode_unlock(inode);
-			iput(inode);
-			cond_resched();
-
-			if (err)
+			if (budget && !*budget)
 				goto out;
-
 			if (signal_pending(current)) {
 				err = -EINTR;
 				goto out;
 			}
+
+			inode = advfs_iget(sb, tag);
+			if (IS_ERR(inode)) {
+				err = PTR_ERR(inode);
+				/* Deleted meanwhile */
+				if (err == -ESTALE)
+					err = 0;
+				/* What cannot be read may be on src */
+				if (err && !budget) {
+					advfs_err(sb, "tag %u: cannot be moved off volume %u (%d)\n",
+					    tag.num, src->vd_index, err);
+					goto out;
+				}
+				err = 0;
+				continue;
+			}
+			err = advfs_move_blocks(inode, src, budget);
+			iput(inode);
+			if (err)
+				goto out;
+			cond_resched();
 		}
 	}
-
 out:
 	kfree(tdir);
 	return err;
@@ -883,7 +698,6 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 	mutex_init(&vol->sbm_lock);
 	init_waitqueue_head(&vol->trim_wait);
 	vol->sbm_tree = RB_ROOT;
-	vol->vd_blk_cnt = 0;	/* formatted to the full device */
 	mutex_init(&vol->bmt_alloc_lock);
 
 	err = advfs_sbm_init(vol);
@@ -892,6 +706,11 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 
 	/* 5. Update domain root member table (FTX-protected) */
 	err = advfs_domain_add_member(sb, vol);
+	if (err)
+		goto err_destroy_sbm;
+
+	/* Before any commit that is about the volume: a mount must not miss it */
+	err = advfs_log_sync(sbi);
 	if (err)
 		goto err_destroy_sbm;
 
@@ -961,15 +780,17 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 		return -EBUSY;	/* cannot remove the tag dir volume */
 	}
 
-	/* 2. Set DRAINING — allocator skips non-ACTIVE (R7) */
+	/* 2. Set DRAINING. sbm_lock: see advfs_extent_take() */
+	mutex_lock(&vol->sbm_lock);
 	WRITE_ONCE(vol->state, ADVFS_VDS_DRAINING);
+	mutex_unlock(&vol->sbm_lock);
 	mutex_unlock(&sbi->domain_lock);
 
 	printk(KERN_INFO "advfs: volume %u draining — migrating extents\n",
 	    vol->vd_index);
 
 	/* 3. Migrate all extents off this volume */
-	err = advfs_migrate_volume(sb, vol);
+	err = advfs_migrate(sb, vol, NULL);
 	if (err) {
 		mutex_lock(&sbi->domain_lock);
 		WRITE_ONCE(vol->state, ADVFS_VDS_ACTIVE);
@@ -1000,12 +821,27 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 		return err;
 	}
 
+	/* The domain has to be without it on disk before the device goes */
+	err = advfs_log_sync(sbi);
+	if (err)
+		return err;
+
 	/* 6. Teardown: SBM, close bdev, mark UNUSED.
 	 * A commit flushes every volume that is not UNUSED, and does so
 	 * under log_lock: the device must not go away under it. */
 	mutex_lock(&sbi->journal.log_lock);
+	mutex_lock(&vol->sbm_lock);
+	WRITE_ONCE(vol->state, ADVFS_VDS_UNUSED);
 	advfs_sbm_destroy_vol(vol);
+	mutex_unlock(&vol->sbm_lock);
 	advfs_meta_destroy(&vol->bmt);
+
+	/* So that nobody takes it for a member. It is not needed any more. */
+	if (blkdev_issue_zeroout(vol->bdev, (sector_t)MSFS_FAKE_SB_BLK *
+	    (ADVFS_PGSZ >> SECTOR_SHIFT), ADVFS_PGSZ >> SECTOR_SHIFT,
+	    GFP_NOFS, 0))
+		advfs_warn(sb, "the removed volume %u could not be marked as unused\n",
+		    info.vd_index);
 	if (vol->bdev_file) {
 		fput(vol->bdev_file);
 		vol->bdev_file = NULL;
@@ -1013,7 +849,6 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	vol->bdev = NULL;
 
 	mutex_lock(&sbi->domain_lock);
-	WRITE_ONCE(vol->state, ADVFS_VDS_UNUSED);
 	sbi->vd_count--;
 	mutex_unlock(&sbi->domain_lock);
 	mutex_unlock(&sbi->journal.log_lock);
@@ -1097,112 +932,12 @@ advfs_balance_converged(struct advfs_sb_info *sbi, int threshold_pct)
 	return true;
 }
 
-/*
- * advfs_balance_one_extent -- find one extent on `src`, migrate it to
- * the most-free volume.  Returns 1 if an extent was migrated, 0 if
- * src has no more extents to move, or negative errno on failure.
- */
-static int
-advfs_balance_one_extent(struct super_block *sb, struct advfs_volume *src,
-    uint32_t *cursor_pg, uint32_t *cursor_slot)
-{
-	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	advfs_tdir_pg_t *tdir;
-	uint32_t pg;
-	int moved = 0;
-
-	tdir = kmalloc(sizeof(*tdir), GFP_NOFS);
-	if (!tdir)
-		return -ENOMEM;
-
-	for (pg = *cursor_pg; moved == 0; pg++) {
-		uint32_t slot, first_slot;
-		int rc;
-
-		rc = advfs_tagdir_get(sbi, pg, tdir);
-		if (rc) {
-			/* Behind the last page or unreadable: wrap cursor back to start for next call */
-			*cursor_pg = 0;
-			*cursor_slot = 1;
-			break;
-		}
-
-		first_slot = (pg == *cursor_pg) ? *cursor_slot : 1;
-
-		for (slot = first_slot;
-		    slot < ADVFS_TD_TAGS_PG && moved == 0; slot++) {
-			advfs_tag_record_t *tr = &tdir->tMapA[slot];
-			struct advfs_inode_info *ii;
-			uint16_t seqNo;
-			advfs_tag_t tag;
-			struct inode *inode;
-			uint32_t j;
-			bool has_extent = false;
-
-			seqNo = ADVFS_R16(tr->u.inuse.seqNo);
-			if (!(seqNo & ADVFS_TD_IN_USE))
-				continue;
-
-			tag.num = pg * ADVFS_TD_TAGS_PG + slot;
-			tag.seq = seqNo;
-
-			inode = advfs_iget(sb, tag);
-			if (IS_ERR(inode))
-				continue;
-
-			ii = ADVFS_I(inode);
-
-			/* Quick check: does this inode have extents on src? */
-			rcu_read_lock();
-			{
-				const struct advfs_xt_map *map;
-
-				map = rcu_dereference(ii->xt);
-				for (j = 0; map && j + 1 < map->count; j++) {
-					if (map->e[j].vdIndex ==
-					    src->vd_index &&
-					    advfs_vdblk_mapped(
-					    map->e[j].vdBlk)) {
-						has_extent = true;
-						break;
-					}
-				}
-			}
-			rcu_read_unlock();
-
-			if (has_extent) {
-				int err;
-
-				inode_lock(inode);
-				err = advfs_migrate_inode_extents(sb,
-				    inode, src);
-				inode_unlock(inode);
-				iput(inode);
-				if (err) {
-					kfree(tdir);
-					return err;
-				}
-				/* Save cursor for next call */
-				*cursor_pg = pg;
-				*cursor_slot = slot + 1;
-				moved = 1;
-			} else {
-				iput(inode);
-			}
-		}
-	}
-
-	kfree(tdir);
-	return moved;
-}
-
 static long advfs_ioctl_balance(struct super_block *sb,
     struct advfs_balance_info __user *uinfo)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_balance_info info;
 	struct advfs_volume *src;
-	uint32_t cursor_pg = 0, cursor_slot = 1;
 	int passes = 0;
 	int err;
 
@@ -1216,42 +951,37 @@ static long advfs_ioctl_balance(struct super_block *sb,
 
 	printk(KERN_INFO "advfs: balance started\n");
 
-	/* Iterate: find most-full volume, migrate one extent away,
-	 * repeat until converged within 10% of average or interrupted. */
-	while (!advfs_balance_converged(sbi, 10)) {
-		if (signal_pending(current)) {
-			printk(KERN_INFO
-			    "advfs: balance interrupted after %d passes\n",
-			    passes);
-			return -EINTR;
-		}
+	/* Every pass takes the fullest volume to the average */
+	while (!advfs_balance_converged(sbi, 10) &&
+	    passes < 4 * ADVFS_MAX_SAFE_VDI) {
+		uint32_t budget, left, active = 0, i;
+		int64_t avg = 0;
 
 		src = advfs_find_most_full(sbi);
 		if (!src)
 			break;
+		for (i = 0; i < sbi->max_vd_index; i++) {
+			if (READ_ONCE(sbi->vols[i].state) != ADVFS_VDS_ACTIVE)
+				continue;
+			avg += atomic_read(&sbi->vols[i].free_clusters);
+			active++;
+		}
+		avg = div_s64(avg, active) - atomic_read(&src->free_clusters);
+		if (avg <= 0)
+			break;
+		budget = left = avg;
 
-		err = advfs_balance_one_extent(sb, src,
-		    &cursor_pg, &cursor_slot);
-		if (err < 0) {
-			printk(KERN_WARNING
-			    "advfs: balance failed on vol %u (%d)\n",
+		err = advfs_migrate(sb, src, &left);
+		if (err == -EINTR)
+			return err;
+		if (err && err != -ENOSPC) {
+			advfs_warn(sb, "balance failed on volume %u (%d)\n",
 			    src->vd_index, err);
 			return err;
 		}
-		if (err == 0)
-			break;	/* no more extents on src to migrate */
-
+		if (left == budget)
+			break;	/* nothing there that can move */
 		passes++;
-
-		/* Safety: avoid unbounded loop on pathological layouts.
-		 * 10K passes × 1 MiB/pass = 10 GiB of data moved max. */
-		if (passes > 10000) {
-			printk(KERN_INFO
-			    "advfs: balance pass limit reached\n");
-			break;
-		}
-
-		cond_resched();
 	}
 
 	printk(KERN_INFO "advfs: balance complete (%d passes)\n", passes);
@@ -1457,6 +1187,7 @@ int fta_vd_add_redo(struct super_block *sb, const void *rec, uint32_t len)
 	}
 
 	dr->vd_count = ADVFS_W32(r->new_vd_count);
+	advfs_domain_root_seal(dr);
 
 	/* Restore the member entry — redo must write the full entry,
 	 * not just vd_count (review P1.3, M1) */
@@ -1503,6 +1234,7 @@ int fta_vd_add_undo(struct super_block *sb, const void *rec, uint32_t len)
 		return -EUCLEAN;
 	}
 	dr->vd_count = ADVFS_W32(r->old_vd_count);
+	advfs_domain_root_seal(dr);
 
 	/* Zero the member entry for the added volume */
 	if (r->vd_index >= 1 && r->vd_index - 1 < ADVFS_MAX_SAFE_VDI) {
@@ -1552,6 +1284,7 @@ int fta_vd_remove_redo(struct super_block *sb, const void *rec, uint32_t len)
 		return -EUCLEAN;
 	}
 	dr->vd_count = ADVFS_W32(r->new_vd_count);
+	advfs_domain_root_seal(dr);
 
 	/* Zero the removed volume's member entry */
 	if (r->vd_index >= 1 && r->vd_index - 1 < ADVFS_MAX_SAFE_VDI) {
@@ -1598,6 +1331,7 @@ int fta_vd_remove_undo(struct super_block *sb, const void *rec, uint32_t len)
 		return -EUCLEAN;
 	}
 	dr->vd_count = ADVFS_W32(r->old_vd_count);
+	advfs_domain_root_seal(dr);
 
 	/* Restore the saved member entry */
 	if (r->vd_index >= 1 && r->vd_index - 1 < ADVFS_MAX_SAFE_VDI) {

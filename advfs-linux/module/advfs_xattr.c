@@ -464,7 +464,8 @@ static int pl_free(struct inode *inode, struct advfs_ftx_handle *parent,
 	int err = 0;
 
 	while (n-- && !err)
-		err = advfs_mcell_free(inode->i_sb, parent, ref[n].id);
+		err = advfs_mcell_free(inode->i_sb, parent,
+		    advfs_vol1(ADVFS_SB(inode->i_sb)), ref[n].id);
 	return err;
 }
 
@@ -702,6 +703,7 @@ int advfs_xattr_delete(struct inode *inode)
 		for (i = done; i < done + n && !err; i++)
 			if (pl.c[i].ref.vd == vd)
 				err = advfs_mcell_free(sb, &handle,
+				    advfs_vol1(ADVFS_SB(sb)),
 				    pl.c[i].ref.id);
 		if (err)
 			advfs_ftx_fail(sbi, &handle);

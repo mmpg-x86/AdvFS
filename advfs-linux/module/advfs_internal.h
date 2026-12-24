@@ -244,12 +244,12 @@ struct advfs_ftx_state {
 
 #define ADVFS_MAX_VDI		256	/* max Virtual Disk Index per domain (Tru64 terminology) */
 
-/* Member table lives at ADVFS_VOL_MEMBER_TBL_OFF (64) in the fake SB page.
- * Each entry is sizeof(advfs_vol_member_t) = 32 bytes.  Max vd_index that
- * fits in ADVFS_PGSZ: (8192 - 64) / 32 = 254.  Enforce this so we never
- * write past the page boundary. */
+/* Volumes for which there is room in the member table: the page also has the
+ * old magic number at MSFS_MAGIC_OFFSET. The table in memory has as many
+ * slots, so that it never moves. */
 #define ADVFS_MAX_SAFE_VDI \
-	((ADVFS_PGSZ - ADVFS_VOL_MEMBER_TBL_OFF) / sizeof(advfs_vol_member_t))
+	((MSFS_MAGIC_OFFSET - ADVFS_VOL_MEMBER_TBL_OFF) / \
+	sizeof(advfs_vol_member_t))
 
 enum advfs_vd_state {
 	ADVFS_VDS_UNUSED   = 0,	/* slot empty */
@@ -410,6 +410,26 @@ advfs_extent_volume(struct advfs_sb_info *sbi, uint32_t vd_index)
 	    st == ADVFS_VDS_ADDING)
 		return NULL;
 	return &sbi->vols[vd_index - 1];
+}
+
+/* The volume of a log record. NULL without an error: it was taken out of the
+ * domain later on, and what the record says about it does not matter. That
+ * all members are there was checked before the replay. */
+static inline struct advfs_volume *
+advfs_redo_volume(struct advfs_sb_info *sbi, uint32_t vd_index, int *err)
+{
+	struct advfs_volume *vol = advfs_extent_volume(sbi, vd_index);
+
+	*err = vol || (vd_index > 1 && vd_index <= ADVFS_MAX_SAFE_VDI) ?
+	    0 : -EUCLEAN;
+	return vol;
+}
+
+/* After a change of the domain root */
+static inline void advfs_domain_root_seal(advfs_domain_root_t *dr)
+{
+	dr->crc32c = ADVFS_W32(advfs_crc32c(dr,
+	    offsetof(advfs_domain_root_t, crc32c)));
 }
 
 /* Convenience accessors for designated volumes (centralized for
@@ -664,13 +684,14 @@ int advfs_mcell_alloc(struct super_block *sb,
     struct advfs_ftx_handle *parent, advfs_tag_t tag,
     const struct advfs_new_attr *attr, advfs_mcell_id_t *mcid_out);
 int advfs_mcell_alloc_xtra(struct super_block *sb,
-    struct advfs_ftx_handle *parent,
+    struct advfs_ftx_handle *parent, struct advfs_volume *vol,
     advfs_tag_t tag, advfs_mcell_id_t *mcid_out);
 int advfs_mcell_alloc_rec(struct super_block *sb,
     struct advfs_ftx_handle *parent, advfs_tag_t tag,
     const advfs_mcell_t *from, advfs_mcell_id_t *mcid_out);
 int advfs_mcell_free(struct super_block *sb,
-    struct advfs_ftx_handle *parent, advfs_mcell_id_t mcid);
+    struct advfs_ftx_handle *parent, struct advfs_volume *vol,
+    advfs_mcell_id_t mcid);
 int fta_bmt_free_mcell_redo(struct super_block *sb,
     const void *rec, uint32_t len);
 int fta_bmt_free_mcell_undo(struct super_block *sb,
@@ -748,7 +769,8 @@ int advfs_sbm_init(struct advfs_volume *vol);
 void advfs_sbm_destroy_vol(struct advfs_volume *vol);
 
 /* Per-volume allocation (Phase 4.2) */
-struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi);
+struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi,
+    uint32_t near, uint32_t count);
 int advfs_extent_alloc_vol(struct super_block *sb, struct advfs_volume *vol,
     uint32_t count, uint32_t *vdblk_out);
 int advfs_extent_free_vol(struct super_block *sb, struct advfs_volume *vol,
@@ -812,7 +834,9 @@ void advfs_meta_forget(struct advfs_sb_info *sbi);
 int advfs_meta_statfs(struct advfs_sb_info *sbi, uint64_t free_pages,
     uint64_t *files, uint64_t *ffree);
 int advfs_make_file_room(struct advfs_sb_info *sbi);
-int advfs_make_mcell_room(struct advfs_sb_info *sbi);
+int advfs_make_mcell_room(struct advfs_sb_info *sbi,
+    struct advfs_volume *vol);
+void advfs_meta_new_page(void *buf, bool tagdir, uint32_t page, bool last);
 int advfs_make_xattr_room(struct advfs_sb_info *sbi);
 int fta_rbmt_put_rec_redo(struct super_block *sb, const void *rec,
     uint32_t len);
@@ -826,8 +850,8 @@ void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
 #define ADVFS_FILL_MAX		1024	/* pages at a time */
 int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
     struct advfs_volume *vol, bool zero);
-int advfs_extent_move(struct advfs_inode_info *ii, uint32_t idx,
-    uint32_t vdblk, uint32_t vd_index);
+int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
+    uint32_t *budget);
 int advfs_shrink(struct inode *inode, loff_t size);
 /* Runs that are freed with the file in one transaction */
 #define ADVFS_DELETE_RUNS	6

@@ -98,7 +98,9 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 		uint64_t files, ffree;
 		int err;
 
-		err = advfs_meta_statfs(sbi, buf->f_bavail, &files, &ffree);
+		err = advfs_meta_statfs(sbi, min_t(uint64_t, buf->f_bavail,
+		    max(atomic_read(&advfs_vol1(sbi)->free_clusters), 0)),
+		    &files, &ffree);
 		if (err)
 			return err;
 		buf->f_files = files;
@@ -151,7 +153,9 @@ static int advfs_sync_fs(struct super_block *sb, int wait)
 		for (i = 0; i < sbi->max_vd_index; i++) {
 			struct advfs_volume *vol = &sbi->vols[i];
 
-			if (vol->state == ADVFS_VDS_ACTIVE && vol->bdev)
+			/* One that is being emptied still has data */
+			if ((vol->state == ADVFS_VDS_ACTIVE ||
+			    vol->state == ADVFS_VDS_DRAINING) && vol->bdev)
 				sync_blockdev(vol->bdev);
 		}
 	}
@@ -240,6 +244,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		struct block_device *bdev;
 		struct buffer_head *bh;
 		const advfs_domain_root_t *vdr;
+		const advfs_vol_member_t *member;
 		advfs_bmt_page_t *rbmt;
 		const advfs_mcell_rec_t *xhdr;
 		const advfs_extent_rec_t *xxr;
@@ -390,24 +395,18 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			break;
 		}
 
-		/* Grow vols[] if needed for this vdIndex */
-		if (on_disk_vd_index > sbi->vols_alloc) {
-			uint32_t new_alloc = on_disk_vd_index;
-			struct advfs_volume *new_vols;
-
-			new_vols = kvcalloc(new_alloc,
-			    sizeof(*new_vols), GFP_KERNEL);
-			if (!new_vols) {
-				kfree(rbmt);
-				fput(bdev_file);
-				err = -ENOMEM;
-				break;
-			}
-			memcpy(new_vols, sbi->vols,
-			    sbi->vols_alloc * sizeof(*new_vols));
-			kvfree(sbi->vols);
-			sbi->vols = new_vols;
-			sbi->vols_alloc = new_alloc;
+		/* A volume that was taken out of the domain keeps its number */
+		member = (const advfs_vol_member_t *)((const char *)ctrl_dr +
+		    ADVFS_VOL_MEMBER_TBL_OFF);
+		if (on_disk_vd_index > sbi->vols_alloc ||
+		    ADVFS_R32(member[on_disk_vd_index - 1].vdIndex) !=
+		    on_disk_vd_index) {
+			advfs_err(sb, "%s is not a volume of this domain\n",
+			    path);
+			kfree(rbmt);
+			fput(bdev_file);
+			err = -EINVAL;
+			break;
 		}
 
 		/* Use on-disk vdIndex as array slot (1-based → 0-based) */
@@ -471,11 +470,6 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 				advfs_err(sb,
 				    "SBM init failed on %s: %d\n",
 				    path, err);
-				advfs_meta_destroy(&vol->bmt);
-				fput(bdev_file);
-				vol->bdev_file = NULL;
-				vol->bdev = NULL;
-				vol->state = ADVFS_VDS_UNUSED;
 				break;
 			}
 
@@ -501,7 +495,51 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 
 	kfree(buf);
 
+	if (!err) {
+		uint32_t i, n = 0;
+
+		for (i = 0; i < sbi->max_vd_index; i++)
+			n += sbi->vols[i].state == ADVFS_VDS_ACTIVE;
+		if (n != sbi->vd_count) {
+			advfs_err(sb, "the domain has %u volumes, %u are given\n",
+			    sbi->vd_count, n);
+			err = -EINVAL;
+		}
+	}
+
 	/* After an error the caller closes the volumes opened so far */
+	return err;
+}
+
+/*
+ * After the replay of the log: that can add a volume to the domain root or
+ * take one out, but the volumes were opened before.
+ */
+static int advfs_check_members(struct advfs_sb_info *sbi)
+{
+	struct advfs_volume *vol = advfs_vol1(sbi);
+	const advfs_vol_member_t *member;
+	void *page;
+	uint32_t i;
+	int err = 0;
+
+	page = kmalloc(ADVFS_PGSZ, GFP_KERNEL);
+	if (!page)
+		return -ENOMEM;
+	if (vol->io.read(vol->io.ctx, (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ,
+	    page, ADVFS_PGSZ) != ADVFS_E_OK)
+		err = -EIO;
+	member = page + ADVFS_VOL_MEMBER_TBL_OFF;
+	for (i = 1; i < sbi->vols_alloc && !err; i++) {
+		bool open = sbi->vols[i].state == ADVFS_VDS_ACTIVE;
+
+		if (open == (ADVFS_R32(member[i].vdIndex) == i + 1))
+			continue;
+		advfs_err(sbi->sb, "recovery has %s volume %u, mount again with the volumes= that are in the domain now\n",
+		    open ? "removed" : "added", i + 1);
+		err = -EAGAIN;
+	}
+	kfree(page);
 	return err;
 }
 
@@ -615,11 +653,14 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sbi->log_vd = 1;	/* Phase 4.1: log always on vol1. Phase 4.2 reads from BSR_DMN_ATTR */
 	sbi->tagdir_vd = 1;	/* Phase 4.1: tag dir always on vol1 */
 
-	/* Dynamically allocate volume table — sized to max_vd_index.
-	 * Only active slots get mutex_init; unused slots stay zeroed. */
-	sbi->vols_alloc = sbi->max_vd_index;
-	if (sbi->vols_alloc < 1)
-		sbi->vols_alloc = 1;
+	/* Pointers to a volume stay valid when others are added */
+	sbi->vols_alloc = ADVFS_MAX_SAFE_VDI;
+	if (sbi->vd_count > sbi->vols_alloc) {
+		advfs_corrupt(sb, "domain root has %u volumes\n",
+		    sbi->vd_count);
+		err = -EUCLEAN;
+		goto err_brelse;
+	}
 	sbi->vols = kvcalloc(sbi->vols_alloc, sizeof(*sbi->vols), GFP_KERNEL);
 	if (!sbi->vols) {
 		err = -ENOMEM;
@@ -657,7 +698,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		err = advfs_discover_volumes(sb, sbi,
 		    opts->volume_paths, dr);
 		if (err)
-			goto err_close_volumes;
+			goto err_brelse;
 
 		/* Phase 4.2: multi-volume RW is now supported.
 		 * Per-volume SBM init + recovery routing are in place. */
@@ -901,6 +942,8 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				sb->s_flags |= SB_RDONLY;
 				err = 0;
 			}
+			if (!err)
+				err = advfs_check_members(sbi);
 			if (err)
 				goto err_close_volumes;
 		}

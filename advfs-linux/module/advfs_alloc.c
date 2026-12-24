@@ -265,15 +265,16 @@ int fta_sbm_alloc_redo(struct super_block *sb, const void *rec, uint32_t len)
 	const struct ftx_sbm_rec *r = rec;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_volume *vol;
+	int err;
 
 	if (len < sizeof(*r))
 		return -EUCLEAN;
 	if (r->version != 1)
 		return -EOPNOTSUPP;
 
-	vol = advfs_extent_volume(sbi, r->vd_index);
+	vol = advfs_redo_volume(sbi, r->vd_index, &err);
 	if (!vol)
-		return -EUCLEAN;
+		return err;
 
 	return sbm_recovery_modify_vol(vol, r->start_cluster, r->count, 1);
 }
@@ -283,15 +284,16 @@ int fta_sbm_alloc_undo(struct super_block *sb, const void *rec, uint32_t len)
 	const struct ftx_sbm_rec *r = rec;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_volume *vol;
+	int err;
 
 	if (len < sizeof(*r))
 		return -EUCLEAN;
 	if (r->version != 1)
 		return -EOPNOTSUPP;
 
-	vol = advfs_extent_volume(sbi, r->vd_index);
+	vol = advfs_redo_volume(sbi, r->vd_index, &err);
 	if (!vol)
-		return -EUCLEAN;
+		return err;
 
 	return sbm_recovery_modify_vol(vol, r->start_cluster, r->count, 0);
 }
@@ -301,15 +303,16 @@ int fta_sbm_free_redo(struct super_block *sb, const void *rec, uint32_t len)
 	const struct ftx_sbm_rec *r = rec;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_volume *vol;
+	int err;
 
 	if (len < sizeof(*r))
 		return -EUCLEAN;
 	if (r->version != 1)
 		return -EOPNOTSUPP;
 
-	vol = advfs_extent_volume(sbi, r->vd_index);
+	vol = advfs_redo_volume(sbi, r->vd_index, &err);
 	if (!vol)
-		return -EUCLEAN;
+		return err;
 
 	return sbm_recovery_modify_vol(vol, r->start_cluster, r->count, 0);
 }
@@ -319,15 +322,16 @@ int fta_sbm_free_undo(struct super_block *sb, const void *rec, uint32_t len)
 	const struct ftx_sbm_rec *r = rec;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_volume *vol;
+	int err;
 
 	if (len < sizeof(*r))
 		return -EUCLEAN;
 	if (r->version != 1)
 		return -EOPNOTSUPP;
 
-	vol = advfs_extent_volume(sbi, r->vd_index);
+	vol = advfs_redo_volume(sbi, r->vd_index, &err);
 	if (!vol)
-		return -EUCLEAN;
+		return err;
 
 	return sbm_recovery_modify_vol(vol, r->start_cluster, r->count, 1);
 }
@@ -483,39 +487,45 @@ void advfs_sbm_destroy_vol(struct advfs_volume *vol)
 /* Volume selection policy (DP-4.0 §5)                                */
 /* ------------------------------------------------------------------ */
 
-/*
- * advfs_alloc_pick_volume -- select volume with most free space.
- *
- * Phase 4.2: scans all ACTIVE volumes, returns the one with the
- * highest atomic_read(&vol->free_clusters). Lockless reads —
- * no sbm_lock acquisition (DP-4.0-R6).
- *
- * Returns ERR_PTR(-ENOSPC) if no ACTIVE volume has free space.
- *
- * TODO(Phase 4.3): add locality hints — prefer the volume that
- * holds the file's primary mcell (affinity) to reduce cross-volume
- * I/O. For now, most-free-space is sufficient.
- */
-struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi)
+/* Free pages that data leaves on volumes other than the first, for the mcells
+ * of the extents that are there */
+#define ADVFS_VOL_RESERVE	32
+
+/* Free space for data, without waiting for locks */
+static int vol_data_room(const struct advfs_volume *vol)
 {
-	struct advfs_volume *best = NULL;
-	int best_free = 0;	/* signed: negative atomic_read ⇒ skip */
+	if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
+		return 0;
+	return atomic_read(&vol->free_clusters) -
+	    (vol->vd_index == 1 ? 0 : ADVFS_VOL_RESERVE);
+}
+
+/*
+ * The volume for new blocks of a file: number near, where its blocks before
+ * them are, as long as it has count pages, otherwise the one with the most
+ * free space. An extent map that goes back and forth takes a mcell for every
+ * change of the volume. ERR_PTR(-ENOSPC) if all of them are full.
+ */
+struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi,
+    uint32_t near, uint32_t count)
+{
+	struct advfs_volume *best = near ? advfs_extent_volume(sbi, near) :
+	    NULL;
+	int best_free = 0;
 	uint32_t i;
 
+	if (best && vol_data_room(best) >= (int)count)
+		return best;
+	best = NULL;
+
 	for (i = 0; i < sbi->max_vd_index; i++) {
-		struct advfs_volume *vol = &sbi->vols[i];
-		int free_cnt;
+		int room = vol_data_room(&sbi->vols[i]);
 
-		if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
-			continue;
-
-		free_cnt = atomic_read(&vol->free_clusters);
-		if (free_cnt > best_free) {
-			best_free = free_cnt;
-			best = vol;
+		if (room > best_free) {
+			best_free = room;
+			best = &sbi->vols[i];
 		}
 	}
-
 	return best ? best : ERR_PTR(-ENOSPC);
 }
 
@@ -599,8 +609,13 @@ static void sbm_tree_add(struct advfs_volume *vol, struct advfs_free_run *fr,
 	fr->count = count;
 
 	mutex_lock(&vol->sbm_lock);
-	insert_free_run(&vol->sbm_tree, fr);
-	atomic_add(count, &vol->free_clusters);
+	if (READ_ONCE(vol->state) == ADVFS_VDS_UNUSED) {
+		/* Taken out of the domain after the file was deleted */
+		kfree(fr);
+	} else {
+		insert_free_run(&vol->sbm_tree, fr);
+		atomic_add(count, &vol->free_clusters);
+	}
 	mutex_unlock(&vol->sbm_lock);
 }
 
@@ -614,11 +629,18 @@ int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
 {
 	struct advfs_free_run *fr;
 
-	if (!vol || READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
+	if (!vol)
 		return -ENOSPC;
 
 again:
 	mutex_lock(&vol->sbm_lock);
+
+	/* It changes under the lock: nothing is taken from a volume once it
+	 * is being emptied */
+	if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE) {
+		mutex_unlock(&vol->sbm_lock);
+		return -ENOSPC;
+	}
 
 	fr = find_best_fit(&vol->sbm_tree, count);
 	if (!fr && vol->trimming) {
