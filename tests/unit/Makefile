@@ -28,10 +28,10 @@ all: $(TESTS)
 # Images for test_layout and test_corrupt, new ones for each run
 fixtures:
 	@cd $(IMAGES_DIR) && \
-	$(MKFS_PATH) -s 8m clean_8m.img && \
-	$(MKFS_PATH) -s 64m clean_64m.img && \
-	$(MKFS_PATH) -s 256m clean_256m.img && \
-	$(MKFS_PATH) -s 64m -f userdata named_fileset.img
+	$(MKFS_PATH) -F -s 8m clean_8m.img && \
+	$(MKFS_PATH) -F -s 64m clean_64m.img && \
+	$(MKFS_PATH) -F -s 256m clean_256m.img && \
+	$(MKFS_PATH) -F -s 64m -f userdata named_fileset.img
 
 check: all fixtures
 	@echo "=== Running unit tests ==="

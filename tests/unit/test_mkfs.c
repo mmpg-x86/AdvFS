@@ -26,6 +26,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -567,6 +568,101 @@ test_group6(int fd, const advfs_bmt_page_t *rbmt, uint32_t tag_blk)
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* Test group 7: what mkfs refuses, and what it takes over            */
+/* ------------------------------------------------------------------ */
+
+/* Run mkfs_advfs without a terminal.  Its exit status. */
+static int
+mkfs_sh(const char *fmt)
+{
+	char cmd[4096];
+	int st;
+
+	snprintf(cmd, sizeof(cmd), "'%s' %s %s </dev/null >/dev/null 2>&1",
+	    MKFS_PATH, fmt, TEST_IMG);
+	st = system(cmd);
+	return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+
+static void
+test_group7(void)
+{
+	static const char *const bad[] = {
+		"-s 64mfoo", "-s -1", "-s ' 64m'", "-s +64m", "-s 0",
+		"-s 99999999999999999999", "-s 17179869184g", "-s 1m",
+		"-s 64m -b 4096", "-s 64m -b 8192x", "-s 64m -f ''",
+		"-s 64m extra more",
+		("-s 64m -f 012345678901234567890123456789"
+		    "012345678901234567890123456789")
+	};
+	char big[8], back[16];
+	struct stat st;
+	size_t i;
+	int fd;
+
+	fprintf(stderr, "Group 7: arguments\n");
+	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		unlink(TEST_IMG);
+		if (mkfs_sh(bad[i]) == 0 || access(TEST_IMG, F_OK) == 0) {
+			fprintf(stderr, "  FAIL: accepts %s\n", bad[i]);
+			failures++;
+		}
+	}
+	if (mkfs_sh("") == 0)
+		check_fail("no size, but accepted");
+
+	/* The size of an image that is there */
+	fd = open(TEST_IMG, O_RDWR | O_CREAT, 0600);
+	if (fd < 0 || ftruncate(fd, 32 << 20) != 0 || mkfs_sh("") != 0 ||
+	    fstat(fd, &st) != 0 || st.st_size != 32 << 20)
+		check_fail("the size of the image was not taken");
+
+	/* Another file system needs -F, an old AdvFS volume does not */
+	if (mkfs_sh("") != 0)
+		check_fail("refuses to replace an AdvFS volume");
+	if (pwrite(fd, "XFSB", 4, 0) != 4 || mkfs_sh("") == 0 ||
+	    pread(fd, big, 4, 0) != 4 || memcmp(big, "XFSB", 4) != 0)
+		check_fail("replaces another file system");
+	if (mkfs_sh("-F") != 0 || pread(fd, big, 4, 0) != 4 ||
+	    memcmp(big, "XFSB", 4) == 0)
+		check_fail("-F does not replace another file system");
+
+	/* RAID signs at the end, and ZFS and swap space further in */
+	for (i = 0; i < 5; i++) {
+		static const struct {
+			off_t		off;
+			const char	*magic;
+			size_t		len;
+		} sig[] = {
+			{ 1024, "LABELONE", 8 },
+			{ (32 << 20) - 65536, "\xfc\x4e\x2b\xa9", 4 },
+			{ (32 << 20) - 8192, "\xfc\x4e\x2b\xa9", 4 },
+			{ 131072 + 5 * 1024, "\x0c\xb1\xba\x00", 4 },
+			{ 65526, "SWAPSPACE2", 10 },
+		};
+
+		if (ftruncate(fd, 0) != 0 || ftruncate(fd, 32 << 20) != 0 ||
+		    pwrite(fd, sig[i].magic, sig[i].len, sig[i].off) !=
+		    (ssize_t)sig[i].len || mkfs_sh("") != 1 ||
+		    pread(fd, back, sig[i].len, sig[i].off) !=
+		    (ssize_t)sig[i].len ||
+		    memcmp(back, sig[i].magic, sig[i].len) != 0) {
+			fprintf(stderr, "  FAIL: replaces signature %zu\n", i);
+			failures++;
+		}
+	}
+	if (mkfs_sh("-F") != 0)
+		check_fail("-F does not replace swap space");
+
+	/* Nor what another program is changing */
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0 || mkfs_sh("-F") == 0 ||
+	    fstat(fd, &st) != 0 || st.st_size != 32 << 20)
+		check_fail("replaces what another program is changing");
+	if (fd >= 0)
+		close(fd);
+}
+
 int
 main(void)
 {
@@ -606,6 +702,7 @@ main(void)
 done:
 	if (fd >= 0)
 		close(fd);
+	test_group7();
 	unlink(TEST_IMG);
 
 	if (failures == 0) {

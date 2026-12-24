@@ -3,7 +3,12 @@
 /*
  * mkfs_advfs -- create a single-volume AdvFS ODS v4 image
  *
- * Usage: mkfs_advfs [-s size[kmg]] [-b blksz] [-d domain] [-f fileset] <image>
+ * Usage: mkfs_advfs [-F] [-s size[kmgt]] [-f fileset] <device|image>
+ *
+ * Without -s the volume takes the whole device, or the size that the image
+ * has.  Only blocks of 8192 bytes exist, so -b takes nothing else.  The
+ * on-disk format has no place for a domain name: -d is accepted and ignored.
+ * On a terminal mkfs_advfs asks before it overwrites data, unless -F is given.
  *
  * Implements the V4 disk initialisation sequence from:
  *   src/sys/external/gpl2/msfs/dist/bs/bs_init.c  (bs_disk_init)
@@ -33,6 +38,8 @@
 #include "advfs/ods_endian.h"
 #include "advfs/ods_dir.h"
 #include "advfs/advfs_io.h"
+#include "advfs_check.h"
+#include "advfs_dom.h"
 #include "advfs_io_posix.h"
 #include "advfs/advfs_errno.h"
 
@@ -274,20 +281,17 @@ mk_compute_layout(uint32_t vd_blk_cnt, mk_layout_t *L)
 }
 
 /* ------------------------------------------------------------------ */
-/* write_fake_sb -- block 16: domain_root + MSFS_MAGIC + vol_member   */
+/* make_fake_sb -- block 16: domain_root + MSFS_MAGIC + vol_member    */
 /* ------------------------------------------------------------------ */
-static int
-write_fake_sb(advfs_io_ops_t *io, const mk_layout_t *L,
+static void
+make_fake_sb(uint8_t page[ADVFS_PGSZ], const mk_layout_t *L,
     const advfs_domain_id_t *dom_id, const advfs_uuid_t *dom_uuid)
 {
-	uint8_t page[ADVFS_PGSZ];
-	uint8_t verify[ADVFS_PGSZ];
 	advfs_domain_root_t *root;
 	advfs_vol_member_t  *member;
-	uint64_t off;
 	uint32_t magic;
 
-	memset(page, 0, sizeof(page));
+	memset(page, 0, ADVFS_PGSZ);
 
 	root = (advfs_domain_root_t *)(void *)&page[ADVFS_DOMAIN_ROOT_OFF];
 	root->magic       = MSFS_MAGIC;
@@ -309,8 +313,15 @@ write_fake_sb(advfs_io_ops_t *io, const mk_layout_t *L,
 	member->vdBlkCnt   = L->vd_blk_cnt;
 	member->stgCluster = MK_STG_CLUSTER;
 	member->vdMntId    = *dom_id;
+}
 
-	off = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
+static int
+write_fake_sb(advfs_io_ops_t *io, const mk_layout_t *L,
+    const uint8_t page[ADVFS_PGSZ])
+{
+	const uint64_t off = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
+	uint8_t verify[ADVFS_PGSZ];
+
 	if (io->write(io->ctx, off, page, ADVFS_PGSZ) != 0) {
 		fprintf(stderr, "mkfs_advfs: write fake-sb failed\n");
 		return -1;
@@ -995,7 +1006,7 @@ write_rootdir_page(advfs_io_ops_t *io, const mk_layout_t *L)
 static int
 write_sbm(advfs_io_ops_t *io, const mk_layout_t *L)
 {
-	advfs_sbm_page_t page;
+	advfs_sbm_page_t page, verify;
 	uint64_t off;
 	uint32_t pg;
 	uint32_t first_bits, second_bits;
@@ -1050,49 +1061,328 @@ write_sbm(advfs_io_ops_t *io, const mk_layout_t *L)
 			fprintf(stderr, "mkfs_advfs: write SBM page %u\n", pg);
 			return -1;
 		}
+		if (io->read(io->ctx, off, &verify, sizeof(verify)) != 0 ||
+		    memcmp(&page, &verify, sizeof(page)) != 0) {
+			fprintf(stderr, "mkfs_advfs: read-back SBM page %u\n",
+			    pg);
+			return -1;
+		}
 	}
 	return 0;
 }
 
 /* ------------------------------------------------------------------ */
-/* parse_size -- parse "64m", "128k", "1g" etc.                       */
+/* parse_size -- parse "64m", "128k", "1g" etc.  0 if it is no size   */
 /* ------------------------------------------------------------------ */
 static uint64_t
 parse_size(const char *s)
 {
 	uint64_t v;
+	unsigned int shift = 0;
 	char *end;
 
+	if (*s < '0' || *s > '9')
+		return 0;	/* strtoull() takes a sign and spaces */
+	errno = 0;
 	v = (uint64_t)strtoull(s, &end, 10);
-	if (end == s)
+	if (errno != 0)
 		return 0;
 	switch (*end) {
-	case 'k': case 'K': v *= 1024ULL; break;
-	case 'm': case 'M': v *= 1024ULL * 1024ULL; break;
-	case 'g': case 'G': v *= 1024ULL * 1024ULL * 1024ULL; break;
+	case 'k': case 'K': shift = 10; break;
+	case 'm': case 'M': shift = 20; break;
+	case 'g': case 'G': shift = 30; break;
+	case 't': case 'T': shift = 40; break;
 	default: break;
 	}
-	return v;
+	if (shift != 0)
+		end++;
+	if (*end != '\0' || v > (UINT64_MAX >> shift))
+		return 0;
+	return v << shift;
+}
+
+/* Where other file systems, partition tables and volume managers sign */
+static const struct {
+	uint32_t	off;
+	uint8_t		len;
+	const char	*magic;
+	const char	*name;
+} signatures[] = {
+	{ 0,      4, "XFSB",			"XFS" },
+	{ 0,      4, "\x45\x3d\xcd\x28",	"cramfs" },
+	{ 0,      4, "\xce\xfa\xad\x1b",	"BFS" },
+	{ 0,      4, "hsqs",			"squashfs" },
+	{ 0,      6, "LUKS\xba\xbe",		"LUKS" },
+	{ 0,      4, "\xfc\x4e\x2b\xa9",	"a RAID member" },
+	{ 32,     4, "NXSB",			"APFS" },
+	{ 3,      8, "NTFS    ",		"NTFS" },
+	{ 3,      8, "EXFAT   ",		"exFAT" },
+	{ 54,     3, "FAT",			"FAT" },
+	{ 82,     5, "FAT32",			"FAT" },
+	{ 512,    8, "EFI PART",		"a GPT partition table" },
+	{ 0,      8, "LABELONE",		"LVM" },
+	{ 512,    8, "LABELONE",		"LVM" },
+	{ 1024,   8, "LABELONE",		"LVM" },
+	{ 1536,   8, "LABELONE",		"LVM" },
+	{ 510,    2, "\x55\xaa",		"a boot sector" },
+	{ 1024,   4, "\x10\x20\xf5\xf2",	"F2FS" },
+	{ 1024,   4, "\xe2\xe1\xf5\xe0",	"EROFS" },
+	{ 1024,   2, "H+",			"HFS+" },
+	{ 1024,   2, "HX",			"HFS+" },
+	{ 1030,   2, "\x34\x34",		"NILFS2" },
+	{ 1040,   2, "\x7f\x13",		"MINIX" },
+	{ 1040,   2, "\x8f\x13",		"MINIX" },
+	{ 1040,   2, "\x68\x24",		"MINIX" },
+	{ 1040,   2, "\x78\x24",		"MINIX" },
+	{ 1048,   2, "\x5a\x4d",		"MINIX" },
+	{ 1080,   2, "\x53\xef",		"ext2, ext3 or ext4" },
+	{ 4086,  10, "SWAPSPACE2",		"swap space" },
+	{ 4096,   4, "\xfc\x4e\x2b\xa9",	"a RAID member" },
+	{ 4120,   8, "\xc6\x85\x73\xf6\x4e\x1a\x45\xca", "bcache" },
+	{ 4120,   8, "\xc6\x85\x73\xf6\x66\xce\x90\xa9", "bcachefs" },
+	/* The same swap space with larger pages */
+	{ 8182,  10, "SWAPSPACE2",		"swap space" },
+	{ 16374, 10, "SWAPSPACE2",		"swap space" },
+	{ 32758, 10, "SWAPSPACE2",		"swap space" },
+	{ 65526, 10, "SWAPSPACE2",		"swap space" },
+	{ 9564,   4, "\x19\x01\x54\x19",	"UFS2" },
+	{ 9564,   4, "\x54\x19\x01\x00",	"UFS" },
+	{ 32768,  4, "JFS1",			"JFS" },
+	{ 32769,  5, "CD001",			"ISO 9660" },
+	{ 32769,  5, "BEA01",			"UDF" },
+	{ 65536,  4, "\x01\x16\x19\x70",	"GFS2" },
+	{ 65588,  6, "ReIsEr",			"ReiserFS" },
+	{ 65600,  8, "_BHRfS_M",		"Btrfs" },
+	{ 66908,  4, "\x19\x01\x54\x19",	"UFS2" },
+};
+
+/* What signs at the end: RAID with metadata 0.90 or 1.0, and GPT.  Sets where
+ * it is.  An end that cannot be read can have any of them. */
+static const char *
+tail_signature(int fd, uint64_t *off)
+{
+	static const char raid[] = "\xfc\x4e\x2b\xa9";
+	uint64_t sz = advfs_io_posix_size(fd), at[3];
+	uint8_t buf[8];
+	ssize_t n;
+	int i;
+
+	if (sz < 2U * 65536U)
+		return NULL;
+	at[0] = (sz & ~(uint64_t)65535U) - 65536U;
+	at[1] = ((sz / 512U - 16U) & ~(uint64_t)7U) * 512U;
+	at[2] = (sz / 512U - 1U) * 512U;
+	for (i = 0; i < 3; i++) {
+		*off = at[i];
+		do {
+			n = pread(fd, buf, sizeof(buf), (off_t)at[i]);
+		} while (n < 0 && errno == EINTR);
+		if (n != (ssize_t)sizeof(buf))
+			return "an end that cannot be read";
+		if (i < 2 ? memcmp(buf, raid, 4) == 0 :
+		    memcmp(buf, "EFI PART", 8) == 0)
+			return i < 2 ? "a RAID member" :
+			    "a GPT partition table";
+	}
+	return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* may_overwrite -- keep data from being lost by mistake.              */
+/* Asks if there is somebody to ask.  A script may replace an AdvFS    */
+/* volume or unknown data, but needs -F to replace anything else.      */
+/* ------------------------------------------------------------------ */
+static bool
+may_overwrite(int fd, const char *path)
+{
+	/* All common file systems have something in the first 256 KiB */
+	static uint8_t buf[(MSFS_RESERVED_BLKS + 1) * ADVFS_PGSZ];
+	const char *what = NULL, *tail;
+	bool other = false;
+	uint64_t off;
+	size_t i, len = 0;
+	uint32_t magic;
+	ssize_t n;
+	int c, first;
+
+	while (len < sizeof(buf)) {
+		n = pread(fd, buf + len, sizeof(buf) - len, (off_t)len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0) {
+			fprintf(stderr, "mkfs_advfs: read %s: %s\n", path,
+			    strerror(errno));
+			return false;
+		}
+		if (n == 0)
+			break;
+		len += (size_t)n;
+	}
+	tail = tail_signature(fd, &off);
+
+	/*
+	 * Others first: they may leave the AdvFS magic behind, while
+	 * wipe_signatures() removes theirs.
+	 */
+	for (i = 0; i < sizeof(signatures) / sizeof(signatures[0]); i++) {
+		if (signatures[i].off + signatures[i].len <= len &&
+		    memcmp(buf + signatures[i].off, signatures[i].magic,
+		    signatures[i].len) == 0) {
+			what = signatures[i].name;
+			other = true;
+			break;
+		}
+	}
+	/* ZFS has 128 uberblocks, one for each KiB, and uses some of them */
+	for (i = 131072; what == NULL && i + 4U <= len; i += 1024U) {
+		if (memcmp(buf + i, "\x0c\xb1\xba\x00", 4) == 0) {
+			what = "ZFS";
+			other = true;
+		}
+	}
+	if (what == NULL && tail != NULL) {
+		what = tail;
+		other = true;
+	}
+	i = (size_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ + MSFS_MAGIC_OFFSET;
+	if (what == NULL && i + sizeof(magic) <= len) {
+		memcpy(&magic, buf + i, sizeof(magic));
+		if (ADVFS_R32(magic) == MSFS_MAGIC)
+			what = "an AdvFS volume";
+	}
+	for (i = 0; i < len && what == NULL; i++) {
+		if (buf[i] != 0)
+			what = "data";
+	}
+	if (what == NULL)
+		return true;
+	if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
+		if (other)
+			fprintf(stderr, "mkfs_advfs: %s has %s on it, use -F "
+			    "to overwrite it\n", path, what);
+		return !other;
+	}
+	fprintf(stderr, "%s has %s on it.  Overwrite it? (y/N) ", path, what);
+	first = c = getchar();
+	while (c != '\n' && c != EOF)
+		c = getchar();
+	return first == 'y' || first == 'Y';
+}
+
+/* A random (version 4) UUID */
+static bool
+make_uuid(advfs_uuid_t *uuid)
+{
+	int fd = open("/dev/urandom", O_RDONLY);
+	ssize_t n;
+
+	if (fd < 0) {
+		fprintf(stderr, "mkfs_advfs: /dev/urandom: %s\n",
+		    strerror(errno));
+		return false;
+	}
+	do {
+		n = read(fd, uuid->bytes, sizeof(uuid->bytes));
+	} while (n < 0 && errno == EINTR);
+	close(fd);
+	if (n != (ssize_t)sizeof(uuid->bytes)) {
+		fprintf(stderr, "mkfs_advfs: cannot read /dev/urandom\n");
+		return false;
+	}
+	uuid->bytes[6] = (uint8_t)((uuid->bytes[6] & 0x0fU) | 0x40U);
+	uuid->bytes[8] = (uint8_t)((uuid->bytes[8] & 0x3fU) | 0x80U);
+	return true;
+}
+
+/* Clear the superblock, so that nothing mounts what went wrong */
+static void
+invalidate(int fd)
+{
+	const off_t off = (off_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
+	static const uint8_t page[ADVFS_PGSZ];
+	uint8_t back[ADVFS_PGSZ];
+
+	if (pwrite(fd, page, sizeof(page), off) != (ssize_t)sizeof(page) ||
+	    fsync(fd) != 0 ||
+	    pread(fd, back, sizeof(back), off) != (ssize_t)sizeof(back) ||
+	    memcmp(page, back, sizeof(page)) != 0)
+		fprintf(stderr, "mkfs_advfs: cannot clear the superblock: do "
+		    "not use the volume\n");
+}
+
+/* Read the volume the way every other tool does, and check all of it */
+static int
+check_volume(int fd, const char *path, const uint8_t sb[ADVFS_PGSZ])
+{
+	advfs_check_opt_t opt = { stderr, false, false, false, false };
+	advfs_check_res_t res;
+	struct stat a, b;
+	char *paths[1];
+	advfs_dom_t dom;
+	int rc;
+#ifdef __NetBSD__
+	char fdpath[32];
+
+	/* A block device can only be opened once.  This is a dup() of fd. */
+	snprintf(fdpath, sizeof(fdpath), "/dev/fd/%d", fd);
+	path = fdpath;
+#endif
+
+	paths[0] = strdup(path);
+	if (paths[0] == NULL) {
+		fprintf(stderr, "mkfs_advfs: out of memory\n");
+		return -1;
+	}
+	rc = advfs_dom_open(&dom, paths, 1, 0);
+	free(paths[0]);
+	if (rc != ADVFS_E_OK)
+		return -1;
+	if (fstat(fd, &a) != 0 || fstat(dom.vol[0].fd, &b) != 0 ||
+	    a.st_dev != b.st_dev || a.st_ino != b.st_ino) {
+		fprintf(stderr, "mkfs_advfs: %s: this is another file now\n",
+		    path);
+		advfs_dom_close(&dom);
+		return -1;
+	}
+	/* In memory: it is not on the disk yet */
+	if (advfs_dom_write(&dom, 1, MSFS_FAKE_SB_BLK, sb) != ADVFS_E_OK ||
+	    advfs_dom_identify(&dom) != ADVFS_E_OK) {
+		fprintf(stderr, "mkfs_advfs: cannot check the new volume\n");
+		advfs_dom_close(&dom);
+		return -1;
+	}
+	advfs_check(&dom, &opt, &res);
+	advfs_dom_close(&dom);
+	if (res.fatal || res.nerr > 0 || res.nleak > 0) {
+		fprintf(stderr, "mkfs_advfs: the new volume has errors\n");
+		return -1;
+	}
+	return 0;
 }
 
 /* ------------------------------------------------------------------ */
 /* open_target -- open an image file or block device for formatting    */
 /*                                                                    */
 /* A block device is opened O_EXCL, which Linux refuses with EBUSY     */
-/* while the device is mounted or otherwise claimed.  Nothing has been */
-/* written to a block device when this fails.                          */
+/* while the device is mounted or otherwise claimed.  Nothing is       */
+/* written here, and all that follows uses the descriptor: the path    */
+/* can lead to something else later.  *created says whether the image  */
+/* is a new one, which needs may_create.                               */
 /* ------------------------------------------------------------------ */
 static int
-open_target(const char *path, uint32_t blk_cnt, uint64_t img_size,
-    bool *is_blk)
+open_target(const char *path, bool may_create, bool *is_blk, bool *created)
 {
-	uint8_t page[ADVFS_PGSZ];
 	struct stat st;
 	int fd;
 
+	*created = false;
 	*is_blk = stat(path, &st) == 0 && S_ISBLK(st.st_mode);
-	fd = *is_blk ? open(path, O_RDWR | O_EXCL) :
-	    open(path, O_RDWR | O_CREAT, 0644);
+	/* It can be a FIFO */
+	fd = open(path, O_RDWR | O_NONBLOCK | (*is_blk ? O_EXCL : 0));
+	if (fd < 0 && errno == ENOENT && may_create) {
+		fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0644);
+		*created = fd >= 0;
+	}
 	if (fd < 0) {
 		fprintf(stderr, "mkfs_advfs: open %s: %s%s\n", path,
 		    strerror(errno), errno == EBUSY ?
@@ -1112,20 +1402,11 @@ open_target(const char *path, uint32_t blk_cnt, uint64_t img_size,
 		goto fail;
 	}
 
-	if (*is_blk) {
-		/* The last page must exist, or the volume cannot mount. */
-		if (pread(fd, page, sizeof(page),
-		    (off_t)(blk_cnt - 1U) * (off_t)ADVFS_PGSZ) !=
-		    (ssize_t)sizeof(page)) {
-			fprintf(stderr, "mkfs_advfs: %s: cannot read the last "
-			    "page of the requested size (device too small?)\n",
-			    path);
-			goto fail;
-		}
-	} else if (ftruncate(fd, 0) != 0 ||
-	    ftruncate(fd, (off_t)img_size) != 0) {
-		fprintf(stderr, "mkfs_advfs: ftruncate: %s\n",
-		    strerror(errno));
+	if (!advfs_fd_lock(fd, path))
+		goto fail;
+	if (!*is_blk && advfs_image_in_use(&st)) {
+		fprintf(stderr, "mkfs_advfs: %s: a loop device uses this "
+		    "image (mounted?)\n", path);
 		goto fail;
 	}
 	return fd;
@@ -1135,21 +1416,51 @@ fail:
 	return -1;
 }
 
-/* ------------------------------------------------------------------ */
-/* wipe_signatures -- zero the pages before the fake superblock and    */
-/* the last 1 MiB, where other filesystems, ZFS and MD RAID keep the   */
-/* signatures that blkid looks for.  Must run before any metadata is   */
-/* written, because the ranges can overlap it on a small device.       */
-/* ------------------------------------------------------------------ */
+/* Make an image as large as the volume, or see that a device is */
 static int
-wipe_signatures(advfs_io_ops_t *io, uint32_t blk_cnt)
+size_target(int fd, const char *path, uint32_t blk_cnt, uint64_t img_size,
+    bool is_blk)
 {
 	uint8_t page[ADVFS_PGSZ];
-	uint32_t pg;
+
+	if (is_blk) {
+		/* The last page must exist, or the volume cannot mount. */
+		if (pread(fd, page, sizeof(page),
+		    (off_t)(blk_cnt - 1U) * (off_t)ADVFS_PGSZ) !=
+		    (ssize_t)sizeof(page)) {
+			fprintf(stderr, "mkfs_advfs: %s: cannot read the last "
+			    "page of the requested size (device too small?)\n",
+			    path);
+			return -1;
+		}
+	} else if (ftruncate(fd, 0) != 0 ||
+	    ftruncate(fd, (off_t)img_size) != 0) {
+		fprintf(stderr, "mkfs_advfs: ftruncate: %s\n",
+		    strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* wipe_signatures -- zero the pages in front of the RBMT and the      */
+/* last 1 MiB, where other filesystems, ZFS and MD RAID keep the       */
+/* signatures that blkid looks for.  Must run before any metadata is   */
+/* written, because the ranges can overlap it on a small device.       */
+/* Behind a volume that is smaller than the device only the signatures */
+/* themselves go, or the next mkfs would find them.                    */
+/* ------------------------------------------------------------------ */
+static int
+wipe_signatures(advfs_io_ops_t *io, int fd, uint32_t blk_cnt)
+{
+	uint8_t page[ADVFS_PGSZ];
+	uint32_t pg, n;
+	uint64_t off;
 
 	memset(page, 0, sizeof(page));
 	for (pg = 0; pg < blk_cnt; pg++) {
-		if (pg == MSFS_FAKE_SB_BLK && blk_cnt - pg > MK_WIPE_TAIL_PGS)
+		if (pg == MSFS_RESERVED_BLKS &&
+		    blk_cnt - pg > MK_WIPE_TAIL_PGS)
 			pg = blk_cnt - MK_WIPE_TAIL_PGS;
 		if (io->write(io->ctx, (uint64_t)pg * ADVFS_PGSZ, page,
 		    sizeof(page)) != 0) {
@@ -1158,12 +1469,42 @@ wipe_signatures(advfs_io_ops_t *io, uint32_t blk_cnt)
 			return -1;
 		}
 	}
+	for (n = 0; n < 3 && tail_signature(fd, &off) != NULL; n++) {
+		if (io->write(io->ctx, off, page, 8) != 0) {
+			/* The volume does not need it */
+			fprintf(stderr, "mkfs_advfs: cannot clear the end of "
+			    "the device\n");
+			break;
+		}
+	}
 	return 0;
 }
 
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
+static int
+flush(advfs_io_ops_t *io)
+{
+	if (io->flush(io->ctx) == 0)
+		return 0;
+	fprintf(stderr, "mkfs_advfs: flush failed\n");
+	return -1;
+}
+
+static int
+usage(void)
+{
+	fprintf(stderr,
+	    "usage: mkfs_advfs [-F] [-s size[kmgt]] [-f fileset] "
+	    "<device|image>\n"
+	    "  -F  overwrite whatever is there, without asking\n"
+	    "  -s  size, by default that of the device or the image\n"
+	    "  -f  name of the fileset (default)\n"
+	    "  -b 8192 and -d <domain> are accepted, but change nothing\n");
+	return 1;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1175,32 +1516,49 @@ main(int argc, char *argv[])
 	int         fd = -1;
 	int         opt;
 	int         rc = 0;
-	bool        is_blk;
+	bool        is_blk, created, force = false;
+	uint8_t     sb[ADVFS_PGSZ];
 	advfs_io_ops_t  io;
 	mk_layout_t     layout;
 	advfs_domain_id_t dom_id;
 	advfs_uuid_t      dom_uuid;
 	struct timeval    tv;
 
-	while ((opt = getopt(argc, argv, "s:b:d:f:")) != -1) {
+	while ((opt = getopt(argc, argv, "Fs:b:d:f:")) != -1) {
 		switch (opt) {
 		case 's':
 			img_size = parse_size(optarg);
+			if (img_size == 0) {
+				fprintf(stderr, "mkfs_advfs: \"%s\" is not a "
+				    "size\n", optarg);
+				return 1;
+			}
+			break;
+		case 'F':
+			force = true;
 			break;
 		case 'b':
-			/* block_size accepted but ignored */
+			if (parse_size(optarg) != ADVFS_PGSZ) {
+				fprintf(stderr, "mkfs_advfs: the block size "
+				    "is always %u\n", (unsigned)ADVFS_PGSZ);
+				return 1;
+			}
 			break;
 		case 'd':
 			domain_name = optarg;
 			break;
 		case 'f':
 			fileset_name = optarg;
+			if (*optarg == '\0' ||
+			    strlen(optarg) >= ADVFS_BFS_NAME_SZ) {
+				fprintf(stderr, "mkfs_advfs: a fileset name "
+				    "has 1 to %d bytes\n",
+				    ADVFS_BFS_NAME_SZ - 1);
+				return 1;
+			}
 			break;
 		default:
-			fprintf(stderr,
-			    "usage: mkfs_advfs [-s size] [-b blksz] "
-			    "[-d domain] [-f fileset] <image>\n");
-			return 1;
+			return usage();
 		}
 	}
 
@@ -1208,31 +1566,43 @@ main(int argc, char *argv[])
 		img_path = argv[optind++];
 
 	/* Legacy positional: mkfs_advfs <image> <size> */
-	if (optind < argc && img_size == 0)
-		img_size = parse_size(argv[optind]);
-
-	if (img_path == NULL || img_size == 0) {
-		fprintf(stderr,
-		    "usage: mkfs_advfs [-s size] [-b blksz] "
-		    "[-d domain] [-f fileset] <image>\n");
+	if (optind < argc && img_size == 0) {
+		img_size = parse_size(argv[optind++]);
+		if (img_size == 0)
+			return usage();
+	}
+	if (img_path == NULL || optind < argc)
+		return usage();
+	fd = open_target(img_path, img_size != 0, &is_blk, &created);
+	if (fd < 0)
 		return 1;
+	if (img_size == 0)
+		img_size = advfs_io_posix_size(fd);
+	if (img_size == 0) {
+		fprintf(stderr, "mkfs_advfs: %s: no size given, and there is "
+		    "none to take\n", img_path);
+		goto refused;
 	}
 
 	if (img_size / ADVFS_PGSZ > UINT32_MAX) {
 		fprintf(stderr, "mkfs_advfs: size too large\n");
-		return 1;
+		goto refused;
 	}
 	vd_blk_cnt = (uint32_t)(img_size / ADVFS_PGSZ);
 	mk_compute_layout(vd_blk_cnt, &layout);
 	if (vd_blk_cnt < layout.sbm_first + layout.sbm_pgs) {
 		fprintf(stderr, "mkfs_advfs: size too small for the metadata "
 		    "(min %u pages)\n", layout.sbm_first + layout.sbm_pgs);
-		return 1;
+		goto refused;
 	}
 
-	fd = open_target(img_path, vd_blk_cnt, img_size, &is_blk);
-	if (fd < 0)
-		return 1;
+	if (!force && !may_overwrite(fd, img_path)) {
+		fprintf(stderr, "mkfs_advfs: nothing written\n");
+		goto refused;
+	}
+	if (!make_uuid(&dom_uuid) ||
+	    size_target(fd, img_path, vd_blk_cnt, img_size, is_blk) != 0)
+		goto refused;
 
 	advfs_io_posix_init(&io, &fd);
 
@@ -1240,19 +1610,13 @@ main(int argc, char *argv[])
 	dom_id.tv_sec  = (int32_t)tv.tv_sec;
 	dom_id.tv_usec = (int32_t)tv.tv_usec;
 
-	memset(&dom_uuid, 0, sizeof(dom_uuid));
-	dom_uuid.bytes[0] = (uint8_t)(tv.tv_sec >> 24);
-	dom_uuid.bytes[1] = (uint8_t)(tv.tv_sec >> 16);
-	dom_uuid.bytes[2] = (uint8_t)(tv.tv_sec >>  8);
-	dom_uuid.bytes[3] = (uint8_t)(tv.tv_sec);
-	dom_uuid.bytes[4] = (uint8_t)(tv.tv_usec >> 8);
-	dom_uuid.bytes[5] = (uint8_t)(tv.tv_usec);
-	dom_uuid.bytes[6] = 0x40;
-	dom_uuid.bytes[8] = 0x80;
-
-	if (is_blk && wipe_signatures(&io, vd_blk_cnt) != 0)
+	/*
+	 * The superblock comes last: without it nothing mounts a volume that
+	 * is not complete.
+	 */
+	if (is_blk && wipe_signatures(&io, fd, vd_blk_cnt) != 0)
 		{ rc = 1; goto done; }
-	if (write_fake_sb(&io, &layout, &dom_id, &dom_uuid) != 0)
+	if (flush(&io) != 0)
 		{ rc = 1; goto done; }
 	if (write_rbmt(&io, &layout, &dom_id) != 0)
 		{ rc = 1; goto done; }
@@ -1265,15 +1629,23 @@ main(int argc, char *argv[])
 	if (write_sbm(&io, &layout) != 0)
 		{ rc = 1; goto done; }
 
-	if (io.flush(io.ctx) != 0) {
-		fprintf(stderr, "mkfs_advfs: flush failed\n");
+	make_fake_sb(sb, &layout, &dom_id, &dom_uuid);
+	if (flush(&io) != 0 || check_volume(fd, img_path, sb) != 0 ||
+	    write_fake_sb(&io, &layout, sb) != 0 || flush(&io) != 0)
 		rc = 1;
-	}
 
 done:
-	close(fd);
+	if (rc != 0)
+		invalidate(fd);
+	close(fd);	/* everything is on the disk, or cleared */
 	if (rc == 0)
-		fprintf(stderr, "mkfs_advfs: %s (%u blocks, domain '%s')\n",
+		printf("mkfs_advfs: %s (%u blocks, domain '%s')\n",
 		    img_path, vd_blk_cnt, domain_name);
 	return rc;
+
+refused:
+	close(fd);
+	if (created)
+		(void)unlink(img_path);
+	return 1;
 }
