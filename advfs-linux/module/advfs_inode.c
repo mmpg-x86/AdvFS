@@ -66,8 +66,8 @@ struct advfs_pending {
 	uint32_t	vd_index;
 	uint32_t	start;
 	uint32_t	count;
+	bool		unsaved;	/* counted in vol->unsaved */
 };
-
 
 /* The run with the highest start not after vdblk, or NULL */
 static struct advfs_pending *advfs_pending_find(struct advfs_inode_info *ii,
@@ -111,9 +111,23 @@ static void advfs_pending_link(struct advfs_inode_info *ii,
 	rb_insert_color(&new->node, &ii->pending);
 }
 
+static void advfs_pending_free(struct advfs_inode_info *ii,
+    struct advfs_pending *p)
+{
+	struct advfs_volume *vol = p->unsaved ? advfs_extent_volume(
+	    ADVFS_SB(ii->vfs_inode.i_sb), p->vd_index) : NULL;
+
+	if (vol)
+		atomic_dec(&vol->unsaved);
+	rb_erase(&p->node, &ii->pending);
+	kfree(p);
+}
+
 static void advfs_pending_add(struct advfs_inode_info *ii, uint32_t vd_index,
     uint32_t vdblk, uint32_t count)
 {
+	const struct advfs_xt_map *map = advfs_xt_locked(ii);
+	struct advfs_volume *vol;
 	struct advfs_pending *p = advfs_pending_find(ii, vd_index, vdblk);
 
 	if (p && p->start + p->count == vdblk) {
@@ -124,6 +138,12 @@ static void advfs_pending_add(struct advfs_inode_info *ii, uint32_t vd_index,
 	p->vd_index = vd_index;
 	p->start = vdblk;
 	p->count = count;
+	/* The primary mcell, on volume 1, has the first piece */
+	vol = advfs_extent_volume(ADVFS_SB(ii->vfs_inode.i_sb), vd_index);
+	p->unsaved = vol && (vd_index != 1 ||
+	    (map && map->count > ADVFS_BMT_XTNTS));
+	if (p->unsaved)
+		atomic_inc(&vol->unsaved);
 	advfs_pending_link(ii, p);
 }
 
@@ -165,8 +185,7 @@ static bool advfs_pending_take(struct advfs_inode_info *ii, uint32_t vd_index,
 		p->start += *count;	/* keeps its place in the tree */
 		p->count = after;
 	} else {
-		rb_erase(&p->node, &ii->pending);
-		kfree(p);
+		advfs_pending_free(ii, p);
 	}
 	return true;
 }
@@ -518,8 +537,7 @@ void advfs_evict_inode(struct inode *inode)
 
 		if (vol)
 			advfs_extent_give(vol, p->start, p->count);
-		rb_erase(node, &ii->pending);
-		kfree(p);
+		advfs_pending_free(ii, p);
 	}
 
 	/* Free dynamic extent array */
@@ -2343,6 +2361,12 @@ int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
 	int err = advfs_store_inode(inode);
 
+	/* It is taken for clean now, and memory pressure would drop it. Keep
+	 * it: this can work later. Who syncs the file gets the error. */
+	if (err == -ENOSPC || err == -ENOMEM) {
+		mapping_set_error(inode->i_mapping, err);
+		mark_inode_dirty(inode);
+	}
 	return err == -ENODATA ? 0 : err;
 }
 

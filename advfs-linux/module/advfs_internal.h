@@ -302,6 +302,9 @@ struct advfs_volume {
 	atomic_t		free_clusters;	/* R6: atomic for lockless read */
 	atomic_t		freeing;	/* free once a commit is on
 						 * disk, on journal.freed */
+	atomic_t		unsaved;	/* pieces of files that can
+						 * need a mcell when their
+						 * maps are written */
 	uint32_t		trimming;	/* a piece of a run with that
 						 * many pages is out of the
 						 * tree */
@@ -904,6 +907,7 @@ int advfs_extent_set_bits(struct advfs_sb_info *sbi,
 #define ADVFS_TRIM_MAX		(1U << 14)	/* pages taken at a time */
 int advfs_trim_volume(struct advfs_volume *vol, uint32_t from, uint32_t to,
     uint64_t minlen, uint64_t *trimmed);
+int advfs_vol_reserve(const struct advfs_volume *vol);
 int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
     bool meta, uint32_t *vdblk_out);
 void advfs_extent_discard_give(struct advfs_volume *vol, uint32_t start,

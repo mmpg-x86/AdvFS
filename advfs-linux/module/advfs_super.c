@@ -60,7 +60,7 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	/* Sum across all mounted volumes */
 	{
 		uint32_t i;
-		uint64_t total_blks = 0, free_blks = 0;
+		uint64_t total_blks = 0, free_blks = 0, reserved = 0;
 		bool have_sbm = false;
 
 		for (i = 0; i < sbi->max_vd_index; i++) {
@@ -71,6 +71,7 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 			if (vol->total_clusters == 0)
 				continue;
 			have_sbm = true;
+			reserved += advfs_vol_reserve(vol);
 			total_blks += (uint64_t)vol->total_clusters *
 			    vol->stg_cluster / (ADVFS_PGSZ / 512);
 			{
@@ -88,13 +89,16 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 		if (have_sbm) {
 			buf->f_blocks = total_blks;
 			buf->f_bfree = free_blks;
+			buf->f_bavail = free_blks - min(free_blks, reserved);
 		} else {
 			buf->f_blocks = bdev_nr_sectors(sb->s_bdev) /
 			    (ADVFS_PGSZ / 512);
 			buf->f_bfree = buf->f_blocks;
+			buf->f_bavail = buf->f_bfree;
 		}
 	}
-	buf->f_bavail = sb_rdonly(sb) ? 0 : buf->f_bfree;
+	if (sb_rdonly(sb))
+		buf->f_bavail = 0;
 
 	/* Files take blocks as they are created, like those of XFS */
 	{

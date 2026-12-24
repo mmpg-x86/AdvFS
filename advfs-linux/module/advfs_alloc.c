@@ -493,13 +493,30 @@ void advfs_sbm_destroy_vol(struct advfs_volume *vol)
  * of the extents that are there */
 #define ADVFS_VOL_RESERVE	32
 
+/*
+ * Free pages that data and new files leave for the BMT to grow. A file gets its
+ * blocks when it is written to, but the mcells for its extent map only when the
+ * inode goes to disk, and by then it is too late to fail: the write has
+ * succeeded. Every piece of a file that is not on disk yet takes two mcells at
+ * most, one for the piece and one if the end of the map is written again.
+ */
+int advfs_vol_reserve(const struct advfs_volume *vol)
+{
+	int base = vol->vd_index == 1 ?
+	    clamp_t(int, vol->total_clusters / 1024, 4, 64) :
+	    ADVFS_VOL_RESERVE;
+
+	return base + DIV_ROUND_UP(2 * max(atomic_read(&vol->unsaved), 0),
+	    ADVFS_BSPG_CELLS);
+}
+
 /* Free space for data, without waiting for locks */
 static int vol_data_room(const struct advfs_volume *vol)
 {
 	if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
 		return 0;
 	return atomic_read(&vol->free_clusters) -
-	    (vol->vd_index == 1 ? 0 : ADVFS_VOL_RESERVE);
+	    advfs_vol_reserve(vol);
 }
 
 /*
@@ -646,7 +663,8 @@ static void sbm_tree_add(struct advfs_volume *vol, struct advfs_free_run *fr,
 /*
  * Take a run of free blocks, in memory only. Until the caller has set their
  * bits with advfs_extent_set_runs(), a crash frees them again, so nothing on
- * disk may refer to them. meta is for the BMT.
+ * disk may refer to them. meta is for the BMT when it has to grow: it can have
+ * what others must leave, see advfs_vol_reserve().
  */
 int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
     bool meta, uint32_t *vdblk_out)
@@ -665,6 +683,11 @@ again:
 	 * mcells of files that are not through. */
 	st = READ_ONCE(vol->state);
 	if (st != ADVFS_VDS_ACTIVE && !(meta && st == ADVFS_VDS_DRAINING)) {
+		mutex_unlock(&vol->sbm_lock);
+		return -ENOSPC;
+	}
+	if (!meta && (int64_t)atomic_read(&vol->free_clusters) - count <
+	    advfs_vol_reserve(vol)) {
 		mutex_unlock(&vol->sbm_lock);
 		return -ENOSPC;
 	}

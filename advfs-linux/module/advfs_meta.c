@@ -20,9 +20,12 @@
 /* Grow when fewer entries than this are free. More than the threads that
  * can usually be between advfs_make_*_room() and their allocation. */
 #define META_LOW		64
-/* Mcells that new files leave for the extent maps of existing ones */
-#define META_RESERVE		8
+/* With less than this a map that is being written can have the pages that
+ * advfs_vol_reserve() keeps. New files and attributes stop at META_LOW then,
+ * so that they do not take the mcells that these pages give. */
+#define META_RESERVE		16
 #define META_GROW_MIN		8
+#define META_GROW_URGENT	2
 #define META_GROW_MAX		1024
 /* Tags stay below 2^31, where the reserved ones start */
 #define META_MAX_PAGES		(1U << 21)
@@ -711,8 +714,10 @@ static struct advfs_xt_map *meta_map_grown(const struct advfs_xt_map *old,
 	return map;
 }
 
-/* Half as many pages again, or what there is room for. grow_lock is held. */
-static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf)
+/* Half as many pages again, or what there is room for. With urgent a few of
+ * those that nobody else can have. grow_lock is held. */
+static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf,
+    bool urgent)
 {
 	const struct advfs_xt_map *old = rcu_dereference_protected(mf->map,
 	    lockdep_is_held(&sbi->grow_lock));
@@ -721,7 +726,8 @@ static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf)
 	bool tagdir = mf == &sbi->tagdir;
 	struct advfs_ftx_handle handle;
 	uint32_t page = mf->pages;
-	uint32_t count = clamp(page / 2, META_GROW_MIN, META_GROW_MAX);
+	uint32_t count = urgent ? META_GROW_URGENT :
+	    clamp(page / 2, META_GROW_MIN, META_GROW_MAX);
 	struct advfs_xt_map *map;
 	uint32_t blk;
 	bool join;
@@ -733,17 +739,19 @@ static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf)
 		return -EUCLEAN;
 	count = min(count, META_MAX_PAGES - page);
 
-	/* Replay reads the map after each of its cells. That only works if
-	 * there is one change of the map to replay, not two. */
-	err = advfs_log_sync(sbi);
-	if (err)
-		return err;
-
-	while ((err = advfs_extent_take(vol, count, true, &blk)) == -ENOSPC &&
+	while ((err = advfs_extent_take(vol, count, urgent, &blk)) == -ENOSPC &&
 	    (count > 1 || advfs_log_get_freed(sbi)))
 		count = max(count / 2, 1U);
 	if (err)
 		return err;
+
+	/* Replay reads the map after each of its cells. That only works if
+	 * there is one change of the map to replay, not two. */
+	err = advfs_log_sync(sbi);
+	if (err) {
+		advfs_extent_give(vol, blk, count);
+		return err;
+	}
 
 	join = last->vdBlk + (page - last->bfPage) == blk;
 	map = meta_map_grown(old, vol->vd_index, blk, count, join);
@@ -784,16 +792,17 @@ give:
 }
 
 /*
- * Grow the file if it is short of free entries. Fails only if no more than
- * reserve are left. The caller is not in a transaction. Another thread can
- * take the entries before it is, so callers try again after -ENOSPC.
+ * Grow the file if it is short of free entries. If that is not possible, it
+ * fails, unless this is for the map of a file that has its blocks already: that
+ * can have the last ones. The caller is not in a transaction. Another thread
+ * can take the entries before it is, so callers try again after -ENOSPC.
  */
 static int meta_make_room(struct advfs_sb_info *sbi,
-    struct advfs_meta_file *mf, uint32_t reserve)
+    struct advfs_meta_file *mf, bool map)
 {
 	unsigned int nofs_flags;
 	uint32_t nfree;
-	int err, grow_err = -ENOSPC;
+	int err, grow_err = 0;
 
 	err = meta_count(sbi, mf, META_LOW, &nfree);
 	if (err || nfree >= META_LOW)
@@ -804,7 +813,9 @@ static int meta_make_room(struct advfs_sb_info *sbi,
 	nofs_flags = memalloc_nofs_save();
 	err = meta_count(sbi, mf, META_LOW, &nfree);
 	if (!err && nfree < META_LOW) {
-		grow_err = meta_grow(sbi, mf);
+		grow_err = meta_grow(sbi, mf, false);
+		if (grow_err == -ENOSPC && map && nfree < META_RESERVE)
+			grow_err = meta_grow(sbi, mf, true);
 		if (!grow_err)
 			err = meta_count(sbi, mf, META_LOW, &nfree);
 	}
@@ -813,28 +824,29 @@ static int meta_make_room(struct advfs_sb_info *sbi,
 
 	if (err)
 		return err;
-	return nfree > reserve ? 0 : grow_err ? grow_err : -ENOSPC;
+	if (nfree && (map || !grow_err || mf == &sbi->tagdir))
+		return 0;
+	return grow_err ? grow_err : -ENOSPC;
 }
 
 /* Before a transaction that creates a file */
 int advfs_make_file_room(struct advfs_sb_info *sbi)
 {
-	int err = meta_make_room(sbi, &sbi->tagdir, 0);
+	int err = meta_make_room(sbi, &sbi->tagdir, false);
 
-	return err ? err : meta_make_room(sbi, &advfs_vol1(sbi)->bmt,
-	    META_RESERVE);
+	return err ? err : meta_make_room(sbi, &advfs_vol1(sbi)->bmt, false);
 }
 
 /* Before a transaction that allocates the mcells of one attribute */
 int advfs_make_xattr_room(struct advfs_sb_info *sbi)
 {
-	return meta_make_room(sbi, &advfs_vol1(sbi)->bmt, META_RESERVE);
+	return meta_make_room(sbi, &advfs_vol1(sbi)->bmt, false);
 }
 
 /* Before a transaction that allocates a mcell of vol for an extent map */
 int advfs_make_mcell_room(struct advfs_sb_info *sbi, struct advfs_volume *vol)
 {
-	return meta_make_room(sbi, &vol->bmt, 0);
+	return meta_make_room(sbi, &vol->bmt, true);
 }
 
 /* ------------------------------------------------------------------ */
