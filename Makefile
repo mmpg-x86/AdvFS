@@ -23,6 +23,9 @@ SSH_VM  = ssh -p 2222 -i ~/.ssh/netbsd_vm -o StrictHostKeyChecking=no root@local
 SHARED  = $(HOME)/research/advfs/shared
 
 SUBDIRS = lib/advfs lib/userspace tools/mkfs tools/advfsdb tools/fsck tools/replay tools/advfs-replay
+ifeq ($(shell uname -s),Linux)
+SUBDIRS += tools/defrag
+endif
 
 WARN_FLAGS = -std=c99 -Wall -Wextra -Werror -Wshadow \
 	-Wstrict-prototypes -Wdouble-promotion \

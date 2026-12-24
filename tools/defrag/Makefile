@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# tools/defrag standalone Makefile, for Linux only
+CC     ?= cc
+CFLAGS ?= -std=c99 -Wall -Wextra -Werror
+override CFLAGS += -D_GNU_SOURCE
+PROG   = defrag_advfs
+
+.PHONY: all clean
+
+all: $(PROG)
+
+$(PROG): main.c
+	$(CC) $(CFLAGS) -o $@ main.c
+
+clean:
+	rm -f $(PROG) *.o

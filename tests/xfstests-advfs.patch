@@ -157,3 +157,15 @@
  	btrfs)
  		local device_size=$($BTRFS_UTIL_PROG filesystem show --raw $loop_mnt 2>&1 \
  			| sed -n "s/^.*size \([0-9]*\).*$/\1/p")
+--- a/common/defrag
++++ b/common/defrag
+@@ -35,6 +35,9 @@
+     btrfs)
+ 	DEFRAG_PROG="$BTRFS_UTIL_PROG filesystem defragment"
+ 	;;
++    advfs)
++	DEFRAG_PROG=/opt/advfs/defrag_advfs
++	;;
+     *)
+         _notrun "defragmentation not supported for fstype \"$FSTYP\""
+         ;;

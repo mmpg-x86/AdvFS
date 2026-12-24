@@ -4,6 +4,7 @@
 tools/mkfs/mkfs_advfs
 tools/advfsdb/advfsdb
 tools/fsck/fsck_advfs
+tools/defrag/defrag_advfs
 tools/replay/advfs_replay
 tools/advfs-replay/advfs-replay
 tests/unit/test_ods

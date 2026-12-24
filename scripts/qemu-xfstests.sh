@@ -120,6 +120,7 @@ trap 'rm -rf "$WORK"' EXIT
 TOOLS=${ADVFS_TOOLS_DIR:-$ROOT/tools}
 make -s -C "$TOOLS/mkfs" >/dev/null
 make -s -C "$TOOLS/fsck" >/dev/null
+make -s -C "$ROOT/tools/defrag" >/dev/null
 
 I="$WORK/initrd"
 mkdir -p "$I"/{dev,proc,sys,run,tmp,usr,etc,root,home/fsgqa,mnt/test,mnt/scratch,xfstests,out,opt/advfs,var/tmp,var/lib}
@@ -128,6 +129,7 @@ cp "$(command -v busybox)" "$I/opt/busybox"
 cp "$KO" "$I/opt/advfs.ko"
 cp "$TOOLS/mkfs/mkfs_advfs" "$I/opt/advfs/mkfs_advfs"
 cp "$TOOLS/fsck/fsck_advfs" "$I/opt/advfs/fsck_advfs"
+cp "$ROOT/tools/defrag/defrag_advfs" "$I/opt/advfs/"
 # mkfs_advfs has no default for its options
 cat > "$I/opt/advfs/mkfs.advfs" <<'MKFS'
 #!/bin/bash
@@ -176,7 +178,7 @@ for m in scsi/scsi_common scsi/scsi_mod scsi/sd_mod scsi/scsi_debug md/dm-zero; 
 	[ ! -f "$BUILD/drivers/$m.ko" ] ||
 		cp "$BUILD/drivers/$m.ko" "$I/opt/lib/modules/$V/"
 done
-touch "$I/opt/lib/modules/$V"/modules.{order,builtin}
+touch "$I/opt/lib/modules/$V"/modules.{order,builtin,builtin.modinfo}
 /usr/sbin/depmod -b "$I/opt" "$V"
 # Some tests write to their working directory, which is mounted read-only
 f=$(find "$BUILD/fs/overlayfs" -name overlay.ko -print -quit 2>/dev/null)
