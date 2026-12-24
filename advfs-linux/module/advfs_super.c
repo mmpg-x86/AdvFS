@@ -684,6 +684,8 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	advfs_quota_init(sb);
 	/* A file without security attributes keeps S_NOSEC until it gets one */
 	sb->s_flags |= SB_POSIXACL | SB_NOSEC;
+	/* iomap tells whose writes it submits */
+	sb->s_iflags |= SB_I_CGROUPWB;
 	sb->s_time_gran = 1000;	/* microseconds (Tru64 struct timeval) */
 	/* Page numbers are 32 bits wide on disk, and an extent map also holds
 	 * the number of the page behind the last one */
