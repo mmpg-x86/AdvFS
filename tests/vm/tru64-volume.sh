@@ -26,7 +26,7 @@ fresh() { dd if=/dev/zero of=$D bs=1M count=1 conv=fsync status=none; }
 fresh
 refused "an empty disk" "no AdvFS volume"
 magic $((16 * 512 + 1372))
-refused "a volume of Tru64" "written by Tru64"
+refused "a volume of Tru64" "unknown version"
 # What is left of a Tru64 volume does not matter to one of ours
 /opt/advfs/mkfs_advfs -F -f default $D > /dev/null || exit 1
 magic $((16 * 512 + 1372))

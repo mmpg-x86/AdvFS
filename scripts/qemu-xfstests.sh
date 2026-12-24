@@ -33,6 +33,8 @@
 # Programs that some tests need and that the host does not have can be in
 # $ADVFS_DATA_DIR/guest-tools (or $GUEST_TOOLS_DIR): bin, lib and etc.
 #
+# The guest sees the directory $ADVFS_TEST_IMAGES, if that is set, as /images.
+#
 # results-dir/summary.txt has one line per test: result, seconds, test.
 #   pass, fail, notrun   as reported by ./check
 #   crash                the guest died before the test ended
@@ -267,6 +269,7 @@ fsgqa:x:2000:2000::/home/fsgqa:/bin/bash
 fsgqa2:x:2001:2001::/home/fsgqa:/bin/bash
 123456-fsgqa:x:2002:2002::/home/fsgqa:/bin/bash
 PASSWD
+[ -z "${ADVFS_TEST_IMAGES:-}" ] || mkdir "$I/images"
 awk -F: '{ print $1 ":x:" $3 ":" }' "$I/etc/passwd" > "$I/etc/group"
 printf 'sys:x:3:\nbin:x:2:\n' >> "$I/etc/group"
 awk -F: '{ print $1 ":*:20000:0:99999:7:::" }' "$I/etc/passwd" > "$I/etc/shadow"
@@ -311,6 +314,7 @@ $B mkdir -p /tmp/ovl/upper /tmp/ovl/work
 $B mount -t overlay -o lowerdir=/mnt/programs/xfstests,upperdir=/tmp/ovl/upper,workdir=/tmp/ovl/work \
     overlay /xfstests || $B poweroff -f
 cp -r /opt/xfstests/. /xfstests/ || $B poweroff -f
+[ ! -d /images ] || $B mount -t 9p -o ro,$P images /images || $B poweroff -f
 $B mount -t 9p -o $P out /out || $B poweroff -f
 export PATH=/opt/advfs:/usr/sbin:/usr/bin HOME=/root TERM=dumb
 [ ! -d /opt/advfs/lib ] || export LD_LIBRARY_PATH=/opt/advfs/lib
@@ -442,6 +446,9 @@ run_one() {
 		for dev in test scratch writes; do
 			disks+=(-drive "file=$v/$dev.img,format=raw,if=virtio,cache=unsafe,discard=unmap")
 		done
+	fi
+	if [ -n "${ADVFS_TEST_IMAGES:-}" ]; then
+		disks+=(-virtfs "local,path=$ADVFS_TEST_IMAGES,mount_tag=images,security_model=none,readonly=on")
 	fi
 	# shellcheck disable=SC2086 # ACCEL is several options
 	# The slot of the programs is behind the others, so that they stay vda to vdc
