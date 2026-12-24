@@ -925,9 +925,12 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		advfs_mcell_rec_t *xhdr2;
 		uint32_t log_blk = 0, log_pgs;
 
-		log_pgs = clamp_t(uint64_t,
-		    bdev_nr_bytes(lv->bdev) / ADVFS_PGSZ / 256,
-		    LOG_NEW_SMALL, LOG_NEW_LARGE);
+		/* The device can be larger than the volume. The number has to
+		 * be a multiple of 4. */
+		log_pgs = lv->vd_blk_cnt ?:
+		    min_t(u64, bdev_nr_bytes(lv->bdev) / ADVFS_PGSZ, U32_MAX);
+		log_pgs = rounddown_pow_of_two(clamp_t(uint32_t, log_pgs / 256,
+		    LOG_NEW_SMALL, LOG_NEW_LARGE));
 		while (advfs_extent_alloc(sbi->sb, log_pgs, &log_blk)) {
 			log_pgs /= 2;
 			if (log_pgs < LOG_NEW_MIN)
