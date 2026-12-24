@@ -129,6 +129,8 @@ static int advfs_dir_find(struct inode *dir, const char *name, uint32_t len,
 				continue;
 			if (pos->size < ADVFS_DIR_ENTRY_TAG_OFF(len) +
 			    sizeof(advfs_tag_t)) {
+				advfs_corrupt(dir->i_sb, "ino %llu: a name has no room for its tag\n",
+				    (unsigned long long)dir->i_ino);
 				err = -EUCLEAN;
 				goto out;
 			}
@@ -355,6 +357,8 @@ static int advfs_readdir(struct file *file, struct dir_context *ctx)
 			cond_resched();
 			if (ADVFS_DIR_ENTRY_TAG_OFF(ADVFS_R16(e->namecount)) +
 			    sizeof(advfs_tag_t) > ADVFS_R16(e->size)) {
+				advfs_corrupt(dir->i_sb, "ino %llu: a name has no room for its tag\n",
+				    (unsigned long long)dir->i_ino);
 				err = -EUCLEAN;
 				goto out;
 			}

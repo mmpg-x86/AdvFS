@@ -710,7 +710,9 @@ const struct file_operations advfs_file_fops = {
 	.setlease       = generic_setlease,
 	.unlocked_ioctl = advfs_ioctl,
 	.compat_ioctl   = advfs_ioctl,
-#ifdef FOP_DONTCACHE
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	/* Before, iomap left it to the file system to end the write in a task,
+	 * and the page cache only drops pages there */
 	.fop_flags      = FOP_DONTCACHE,
 #endif
 };

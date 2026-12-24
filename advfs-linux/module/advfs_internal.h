@@ -654,6 +654,9 @@ struct advfs_inode_info {
 	/* The map is as it was read, and has entries that a change of it leaves
 	 * out or puts in, wherever that change is. Protected by xt_lock. */
 	bool                 map_odd;
+	/* No mcell of the map stays on a volume that is being emptied, also if
+	 * it only has holes. Protected by xt_lock. */
+	bool                 map_leaves;
 
 	/* The block with the end of the file in it has zeros behind the end,
 	 * on disk. Protected by the inode lock. */

@@ -64,9 +64,10 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_bsize = ADVFS_PGSZ;
 	buf->f_namelen = ADVFS_DIR_MAX_NAME;
 	/* fanotify needs one that is not 0 */
-	buf->f_fsid = uuid_is_null(&sb->s_uuid) ?
-	    u64_to_fsid(huge_encode_dev(sb->s_bdev->bd_dev)) :
-	    uuid_to_fsid(sb->s_uuid.b);
+	buf->f_fsid = uuid_to_fsid(sb->s_uuid.b);
+	if (!buf->f_fsid.val[0] && !buf->f_fsid.val[1])
+		buf->f_fsid = u64_to_fsid(huge_encode_dev(
+		    sb->s_bdev->bd_dev));
 
 	/* Sum across all mounted volumes */
 	{

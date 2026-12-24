@@ -48,6 +48,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->map_need = 0;
 	ii->map_same = UINT_MAX;
 	ii->map_odd = false;
+	ii->map_leaves = false;
 #ifdef CONFIG_QUOTA
 	memset(&ii->i_dquot, 0, sizeof(ii->i_dquot));
 #endif
@@ -1112,6 +1113,7 @@ int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
 		    map->e[i].vdIndex == src->vd_index;
 	/* Only the first mcell is known here */
 	drain = drain && ii->xtra_vd;
+	ii->map_leaves = drain;
 	mutex_unlock(&ii->xt_lock);
 
 	/* Directories are on volume 1 and stay there, for the replay of the
@@ -1175,6 +1177,11 @@ int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
 	if (drain && !err)
 		err = advfs_store_inode(inode);
 out:
+	if (drain) {
+		mutex_lock(&ii->xt_lock);
+		ii->map_leaves = false;
+		mutex_unlock(&ii->xt_lock);
+	}
 	inode_unlock(inode);
 	return err == -ENODATA ? -EOPNOTSUPP : err;
 }
@@ -2003,8 +2010,9 @@ static int advfs_xtra_plan(struct inode *inode, const advfs_kern_extent_t *xt,
 		 * none. */
 		fit = advfs_xt_fit(xt + plan->pos, count - plan->pos,
 		    ADVFS_BMT_XTRA_XTNTS, cur.vd);
-		if (READ_ONCE(advfs_extent_volume(sbi, cur.vd)->state) !=
-		    ADVFS_VDS_ACTIVE && !advfs_xt_mapped(xt + plan->pos, fit))
+		if (ii->map_leaves && READ_ONCE(advfs_extent_volume(sbi,
+		    cur.vd)->state) != ADVFS_VDS_ACTIVE &&
+		    !advfs_xt_mapped(xt + plan->pos, fit))
 			fit = 0;
 		for (i = 0; i < min(n, fit); i++) {
 			if (ADVFS_R32(xtra->bsXA[i].bfPage) !=

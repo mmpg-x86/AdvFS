@@ -112,9 +112,11 @@ static int pl_load(struct inode *inode, struct pl_chain *pl)
 	kfree(bmt);
 	if (err) {
 		pl_release(pl);
-		if (err == -EUCLEAN)
+		if (err == -EUCLEAN) {
 			pr_err_ratelimited("tag %u: damaged list of extended attributes\n",
 			    inode->i_sb->s_id, ii->tag.num);
+			advfs_report_error(inode->i_sb, err);
+		}
 	}
 	return err;
 }
