@@ -220,6 +220,11 @@ static int advfs_clear_past_eof(struct inode *inode, loff_t to)
 	loff_t next = round_up(pos, i_blocksize(inode));
 	int err;
 
+	/* A direct write to the page with the end in it can still be on its
+	 * way, see advfs_dio_overwrite(). The page would be read from the
+	 * disk before that, and written after it. */
+	inode_dio_wait(inode);
+
 	if (pos < next && pos < to) {
 		loff_t len = min(next, to) - pos;
 
@@ -242,8 +247,10 @@ static int advfs_clear_past_eof(struct inode *inode, loff_t to)
 
 /*
  * The size moves once the data is on the device, not when the I/O is
- * submitted: until then the blocks can have old data in them. Called with
- * the inode lock, since the write waits for its I/O.
+ * submitted: until then the blocks can have old data in them. A write that
+ * moves it waits for its I/O with the inode lock. The others, from
+ * advfs_dio_overwrite(), can get here without: the file does not get shorter
+ * before they are done.
  */
 static int advfs_dio_write_end_io(struct kiocb *iocb, ssize_t size, int error,
     unsigned int flags)
@@ -263,6 +270,63 @@ static const struct iomap_dio_ops advfs_dio_write_ops = {
 	.end_io = advfs_dio_write_end_io,
 };
 
+/* Does the file have blocks for all of the range? */
+static bool advfs_range_mapped(struct inode *inode, loff_t pos, size_t count)
+{
+	uint32_t fob = (uint32_t)(pos / ADVFS_PGSZ);
+	uint32_t last = (uint32_t)((pos + count - 1) / ADVFS_PGSZ);
+	const struct advfs_xt_map *map;
+	uint32_t i;
+
+	rcu_read_lock();
+	map = rcu_dereference(ADVFS_I(inode)->xt);
+	i = map ? advfs_xt_behind(map, fob) : 0;
+	while (i && i < map->count && fob <= last &&
+	    advfs_vdblk_mapped(map->e[i - 1].vdBlk))
+		fob = READ_ONCE(map->e[i++].bfPage);
+	rcu_read_unlock();
+	return fob > last;
+}
+
+/*
+ * A direct write to blocks that the file has, which does not move its end.
+ * Nothing but the data changes, so it can go along with others and need not
+ * wait. Who changes the map has the inode lock and waits for direct I/O.
+ * -EAGAIN if the write is not one of these.
+ */
+static ssize_t advfs_dio_overwrite(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	ssize_t ret = -EAGAIN;
+
+	if ((iocb->ki_flags & (IOCB_APPEND | IOCB_ATOMIC)) ||
+	    !iov_iter_count(from))
+		return -EAGAIN;
+
+	inode_lock_shared(inode);
+	/* What file_remove_privs() would do needs the lock for itself */
+	if (!IS_NOSEC(inode) || iocb->ki_pos < 0 ||
+	    iocb->ki_pos >= i_size_read(inode) ||
+	    iov_iter_count(from) > i_size_read(inode) - iocb->ki_pos ||
+	    !advfs_range_mapped(inode, iocb->ki_pos, iov_iter_count(from)))
+		goto out;
+
+	/* For the limits. None of them makes this one longer. */
+	ret = generic_write_checks(iocb, from);
+	if (ret <= 0)
+		goto out;
+	ret = file_update_time(iocb->ki_filp);
+	if (ret)
+		goto out;
+	ret = iomap_dio_rw(iocb, from, ADVFS_IOMAP, &advfs_dio_write_ops, 0,
+	    NULL, 0);
+	if (ret == -ENOTBLK)
+		ret = -EAGAIN;
+out:
+	inode_unlock_shared(inode);
+	return ret;
+}
+
 static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
@@ -272,6 +336,12 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	if (advfs_is_shutdown(inode->i_sb))
 		return -EIO;
+
+	if (iocb->ki_flags & IOCB_DIRECT) {
+		ret = advfs_dio_overwrite(iocb, from);
+		if (ret != -EAGAIN)
+			return ret;
+	}
 
 	inode_lock(inode);
 
