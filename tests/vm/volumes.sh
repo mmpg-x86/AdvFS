@@ -46,14 +46,18 @@ busy() { # command
 	local n
 	mkdir -p $M/stress
 	(exec 5>> $M/log; for ((n = 0; n < 3000; n++)); do echo "line $n" >&5; done) & local w=$!
-	/xfstests/ltp/fsstress -d $M/stress -n 100000 -p 4 -S c > /dev/null 2>&1 & local f=$!
+	# From the start again and again, or it fills both volumes
+	(while [ ! -e /tmp/stop ]; do
+		rm -rf $M/stress/*
+		/xfstests/ltp/fsstress -d $M/stress -n 1500 -p 4 -S c
+	done) > /dev/null 2>&1 & local f=$!
 	python3 /tmp/mapped.py $M/mapped /tmp/stop & local m=$!
 	sleep 1
 	"$@"
 	touch /tmp/stop
 	wait $m || fail "mmap: read back something else than written"
+	wait $w $f 2> /dev/null
 	rm /tmp/stop
-	kill $f 2> /dev/null; wait $w $f 2> /dev/null
 }
 cat > /tmp/mapped.py <<'P'
 import mmap, os, random, sys

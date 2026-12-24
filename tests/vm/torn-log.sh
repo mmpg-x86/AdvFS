@@ -88,7 +88,7 @@ for rnd in range(40):
         os.sync()
         before = image()
     # All of it in one write, which takes up to 128 pages
-    count = random.choice((3, 10, 15, 20))
+    count = random.choice((3, 8, 12, 16))
     for n in range(count):
         change(n, what)
     # The names are in the journal then, and nothing is at its place

@@ -1827,11 +1827,18 @@ int advfs_dir_remove_entry(struct inode *dir,
 /* advfs_create                                                       */
 /* ------------------------------------------------------------------ */
 
-/* A directory got or lost a name */
-static void advfs_dir_changed(struct inode *dir)
+/* A directory gets or loses a name in the transaction of parent. Its times and
+ * links are on disk with the name. */
+static int advfs_dir_log_change(struct inode *dir,
+    struct advfs_ftx_handle *parent)
 {
 	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
-	mark_inode_dirty(dir);
+	return advfs_log_attr(dir, parent);
+}
+
+/* The transaction has been committed */
+static void advfs_dir_changed(struct inode *dir)
+{
 	if (IS_DIRSYNC(dir))
 		advfs_log_force(ADVFS_SB(dir->i_sb));
 }
@@ -1936,9 +1943,10 @@ static int advfs_name_inode(struct inode *dir, struct dentry *dentry,
 	ADVFS_I(inode)->dir_tag = ADVFS_I(dir)->tag;
 	if (!err)
 		err = advfs_log_attr(inode, &handle);
-	if (!err && is_dir) {
-		inc_nlink(dir);
-		err = advfs_log_attr(dir, &handle);
+	if (!err) {
+		if (is_dir)
+			inc_nlink(dir);
+		err = advfs_dir_log_change(dir, &handle);
 	}
 	if (err) {
 		/* Before the next transaction can start: it could be the one
@@ -2065,6 +2073,8 @@ again:
 
 	err = advfs_dir_add_entry(dir, &root_handle, &slot,
 	    dentry->d_name.name, dentry->d_name.len, tag);
+	if (!err)
+		err = advfs_dir_log_change(dir, &root_handle);
 	if (err)
 		goto fail;
 
@@ -2130,10 +2140,10 @@ static int advfs_unlink(struct inode *dir, struct dentry *dentry)
 	if (S_ISDIR(inode->i_mode)) {
 		clear_nlink(inode);
 		drop_nlink(dir);
-		err = advfs_log_attr(dir, &root_handle);
 	} else {
 		drop_nlink(inode);
 	}
+	err = advfs_dir_log_change(dir, &root_handle);
 	/* Without a link it stays until the last user is gone, see
 	 * advfs_evict_inode(), or until recovery finds it */
 	if (!err)
@@ -2394,6 +2404,7 @@ static int advfs_exchange(struct inode *old_dir, struct dentry *old_dentry,
 	struct inode *a = d_inode(old_dentry), *b = d_inode(new_dentry);
 	unsigned int old_links = old_dir->i_nlink;
 	unsigned int new_links = new_dir->i_nlink;
+	advfs_tag_t a_dir = ADVFS_I(a)->dir_tag, b_dir = ADVFS_I(b)->dir_tag;
 	struct advfs_ftx_handle handle;
 	int err;
 
@@ -2421,11 +2432,20 @@ static int advfs_exchange(struct inode *old_dir, struct dentry *old_dentry,
 				inc_nlink(old_dir);
 				drop_nlink(new_dir);
 			}
-			err = advfs_log_attr(old_dir, &handle);
-			if (!err)
-				err = advfs_log_attr(new_dir, &handle);
 		}
 	}
+	ADVFS_I(a)->dir_tag = ADVFS_I(new_dir)->tag;
+	ADVFS_I(b)->dir_tag = ADVFS_I(old_dir)->tag;
+	inode_set_ctime_current(a);
+	inode_set_ctime_current(b);
+	if (!err)
+		err = advfs_log_attr(a, &handle);
+	if (!err)
+		err = advfs_log_attr(b, &handle);
+	if (!err)
+		err = advfs_dir_log_change(old_dir, &handle);
+	if (!err && old_dir != new_dir)
+		err = advfs_dir_log_change(new_dir, &handle);
 	if (err)
 		advfs_ftx_fail(sbi, &handle);
 	else
@@ -2434,15 +2454,11 @@ static int advfs_exchange(struct inode *old_dir, struct dentry *old_dentry,
 	if (err) {
 		set_nlink(old_dir, old_links);
 		set_nlink(new_dir, new_links);
+		ADVFS_I(a)->dir_tag = a_dir;
+		ADVFS_I(b)->dir_tag = b_dir;
 		return err;
 	}
 
-	ADVFS_I(a)->dir_tag = ADVFS_I(new_dir)->tag;
-	ADVFS_I(b)->dir_tag = ADVFS_I(old_dir)->tag;
-	inode_set_ctime_current(a);
-	mark_inode_dirty(a);
-	inode_set_ctime_current(b);
-	mark_inode_dirty(b);
 	advfs_dir_changed(old_dir);
 	if (new_dir != old_dir)
 		advfs_dir_changed(new_dir);
@@ -2462,6 +2478,7 @@ static int advfs_rename(advfs_idmap_t *idmap,
 	unsigned int old_links = old_dir->i_nlink;
 	unsigned int new_links = new_dir->i_nlink;
 	unsigned int target_links = new_inode ? new_inode->i_nlink : 0;
+	advfs_tag_t old_tag = ADVFS_I(old_inode)->dir_tag;
 	struct inode *whiteout = NULL;
 	struct advfs_dir_slot slot;
 	int err;
@@ -2551,10 +2568,14 @@ static int advfs_rename(advfs_idmap_t *idmap,
 		drop_nlink(old_dir);
 		inc_nlink(new_dir);
 	}
-	if (!err && old_dir->i_nlink != old_links)
-		err = advfs_log_attr(old_dir, &root_handle);
-	if (!err && old_dir != new_dir && new_dir->i_nlink != new_links)
-		err = advfs_log_attr(new_dir, &root_handle);
+	ADVFS_I(old_inode)->dir_tag = ADVFS_I(new_dir)->tag;
+	inode_set_ctime_current(old_inode);
+	if (!err)
+		err = advfs_log_attr(old_inode, &root_handle);
+	if (!err)
+		err = advfs_dir_log_change(old_dir, &root_handle);
+	if (!err && old_dir != new_dir)
+		err = advfs_dir_log_change(new_dir, &root_handle);
 	if (err)
 		goto fail;
 
@@ -2565,9 +2586,6 @@ static int advfs_rename(advfs_idmap_t *idmap,
 
 	if (new_inode)
 		mark_inode_dirty(new_inode);
-	ADVFS_I(old_inode)->dir_tag = ADVFS_I(new_dir)->tag;
-	inode_set_ctime_current(old_inode);
-	mark_inode_dirty(old_inode);
 	advfs_dir_changed(old_dir);
 	if (new_dir != old_dir)
 		advfs_dir_changed(new_dir);
@@ -2583,6 +2601,7 @@ restore:
 	}
 	if (new_inode)
 		set_nlink(new_inode, target_links);
+	ADVFS_I(old_inode)->dir_tag = old_tag;
 	set_nlink(new_dir, new_links);
 	set_nlink(old_dir, old_links);
 	return err;
@@ -2620,6 +2639,8 @@ static int advfs_link(struct dentry *old_dentry, struct inode *dir,
 	ADVFS_I(inode)->dir_tag = ADVFS_I(dir)->tag;
 	inode_set_ctime_current(inode);
 	err = advfs_log_attr(inode, &root_handle);
+	if (!err)
+		err = advfs_dir_log_change(dir, &root_handle);
 	if (err)
 		advfs_ftx_fail(sbi, &root_handle);
 	else
