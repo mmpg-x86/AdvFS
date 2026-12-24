@@ -1128,22 +1128,29 @@ long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	long ret;
 
-	if (!capable(CAP_SYS_ADMIN))
-		return -EPERM;
-
-	/* Unknown commands bail early without taking any locks. */
+	/* Programs try commands of other filesystems, and only take -ENOTTY for
+	 * "there is no such thing". So this comes before the permission. */
 	switch (cmd) {
 	case FITRIM:
-		return advfs_ioctl_fitrim(file,
-		    (struct fstrim_range __user *)arg);
 	case ADVFS_IOC_GOINGDOWN:
-		return advfs_ioctl_goingdown(sb, (__u32 __user *)arg);
 	case ADVFS_IOC_ADD_VOLUME:
 	case ADVFS_IOC_REMOVE_VOLUME:
 	case ADVFS_IOC_BALANCE:
 		break;
 	default:
 		return -ENOTTY;
+	}
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	switch (cmd) {
+	case FITRIM:
+		return advfs_ioctl_fitrim(file,
+		    (struct fstrim_range __user *)arg);
+	case ADVFS_IOC_GOINGDOWN:
+		return advfs_ioctl_goingdown(sb, (__u32 __user *)arg);
+	default:
+		break;
 	}
 
 	/* Filesystem freeze protection — blocks if frozen, prevents
