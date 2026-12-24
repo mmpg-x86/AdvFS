@@ -661,7 +661,6 @@ int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
 {
 	struct inode *inode = d_inode(path->dentry);
 	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
-	uint32_t i;
 
 	generic_fillattr(idmap, request_mask, inode, stat);
 	generic_fill_statx_attr(inode, stat);
@@ -671,18 +670,8 @@ int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
 	stat->blksize = ADVFS_PGSZ;
 
 	if ((request_mask & STATX_DIOALIGN) && S_ISREG(inode->i_mode)) {
-		/* The file can have extents on any of the volumes */
-		for (i = 1; i <= sbi->max_vd_index; i++) {
-			struct advfs_volume *vol =
-			    advfs_extent_volume(sbi, i);
-
-			if (!vol)
-				continue;
-			stat->dio_mem_align = max(stat->dio_mem_align,
-			    bdev_dma_alignment(vol->bdev) + 1);
-			stat->dio_offset_align = max(stat->dio_offset_align,
-			    bdev_logical_block_size(vol->bdev));
-		}
+		stat->dio_mem_align = READ_ONCE(sbi->dio_mem_align);
+		stat->dio_offset_align = READ_ONCE(sbi->dio_offset_align);
 		stat->result_mask |= STATX_DIOALIGN;
 	}
 	return 0;

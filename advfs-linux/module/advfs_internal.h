@@ -379,7 +379,9 @@ struct advfs_sb_info {
 	}			journal;
 	bool			norecovery;	/* mount option */
 	bool			recovered;	/* this mount replayed the log */
-	bool			shutdown;	/* until the next mount, nothing
+	unsigned int		dio_mem_align;	/* for statx */
+	unsigned int		dio_offset_align;
+	unsigned int		shutdown;	/* until the next mount, nothing
 						 * is read or written */
 
 	/* Phase 3.1a: FTX transaction engine */
@@ -649,6 +651,11 @@ void advfs_stat_times(advfs_fs_stat_t *fst, struct timespec64 atime,
     struct timespec64 mtime, struct timespec64 ctime);
 struct inode *advfs_alloc_inode(struct super_block *sb);
 void advfs_shutdown(struct super_block *sb);
+struct file *advfs_open_volume(struct advfs_sb_info *sbi, const char *path,
+    blk_mode_t mode);
+void advfs_close_volume(struct advfs_sb_info *sbi, struct file *bdev_file);
+void advfs_note_dio_align(struct advfs_sb_info *sbi,
+    struct block_device *bdev);
 void advfs_free_inode(struct inode *inode);
 
 /* advfs_dir.c — directory operations + mutation helpers + agents */

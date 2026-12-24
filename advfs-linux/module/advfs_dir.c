@@ -28,6 +28,8 @@ static int advfs_read_dir_page(struct inode *dir, uint32_t page_idx,
 	uint32_t vdblk;
 	int err;
 
+	if (advfs_is_shutdown(dir->i_sb))
+		return -EIO;
 	err = advfs_map_page(dir, page_idx, &vol, &vdblk);
 	if (err)
 		return err == -ENOENT ? -EIO : err;

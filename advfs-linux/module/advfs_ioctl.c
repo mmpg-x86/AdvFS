@@ -662,9 +662,8 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 	mutex_unlock(&sbi->domain_lock);
 
 	/* 2. Open block device (kernel 6.12 API) */
-	bdev_file = bdev_file_open_by_path(info.path,
-	    BLK_OPEN_READ | BLK_OPEN_WRITE | BLK_OPEN_RESTRICT_WRITES,
-	    sbi, NULL);
+	bdev_file = advfs_open_volume(sbi, info.path,
+	    BLK_OPEN_READ | BLK_OPEN_WRITE | BLK_OPEN_RESTRICT_WRITES);
 	if (IS_ERR(bdev_file)) {
 		WRITE_ONCE(vol->state, ADVFS_VDS_UNUSED);
 		vol->vd_index = 0;
@@ -687,6 +686,8 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 			}
 		}
 	}
+
+	advfs_note_dio_align(sbi, vol->bdev);
 
 	/* 3. Format the new volume */
 	err = advfs_format_new_volume(sb, vol);
@@ -732,7 +733,7 @@ err_destroy_sbm:
 	advfs_sbm_destroy_vol(vol);
 err_close_bdev:
 	advfs_meta_destroy(&vol->bmt);
-	fput(bdev_file);
+	advfs_close_volume(sbi, bdev_file);
 	vol->bdev_file = NULL;
 	vol->bdev = NULL;
 	vol->vd_index = 0;
@@ -746,6 +747,7 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_volume_info info;
 	struct advfs_volume *vol;
+	struct file *bdev_file;
 	int err;
 
 	/* sb_rdonly check now in mnt_want_write_file (dispatch) */
@@ -842,16 +844,19 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	    GFP_NOFS, 0))
 		advfs_warn(sb, "the removed volume %u could not be marked as unused\n",
 		    info.vd_index);
-	if (vol->bdev_file) {
-		fput(vol->bdev_file);
-		vol->bdev_file = NULL;
-	}
+	bdev_file = vol->bdev_file;
+	vol->bdev_file = NULL;
 	vol->bdev = NULL;
 
 	mutex_lock(&sbi->domain_lock);
 	sbi->vd_count--;
 	mutex_unlock(&sbi->domain_lock);
 	mutex_unlock(&sbi->journal.log_lock);
+
+	/* This takes the inode lock of the device. volume_ops_mutex keeps
+	 * the slot from being used again. */
+	if (bdev_file)
+		advfs_close_volume(sbi, bdev_file);
 
 	printk(KERN_INFO "advfs: volume %u removed successfully\n",
 	    info.vd_index);

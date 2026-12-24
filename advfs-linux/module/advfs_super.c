@@ -179,7 +179,7 @@ void advfs_shutdown(struct super_block *sb)
 
 	/* A commit that has started may finish */
 	WRITE_ONCE(sbi->journal.failed, true);
-	if (!xchg(&sbi->shutdown, true))
+	if (!xchg(&sbi->shutdown, 1))
 		pr_notice("shut down, unmount it\n", sb->s_id);
 }
 
@@ -196,6 +196,40 @@ static const struct super_operations advfs_sops = {
 	.unfreeze_fs  = advfs_unfreeze_fs,
 	.shutdown     = advfs_shutdown,
 };
+
+/*
+ * Open the device of a volume other than the first. The super block is the
+ * holder, as for the first one, so that it is shut down or frozen with any of
+ * its devices. That also means that this does not notice a device that is
+ * open already.
+ */
+struct file *advfs_open_volume(struct advfs_sb_info *sbi, const char *path,
+    blk_mode_t mode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	return fs_bdev_file_open_by_path(path, mode, sbi->sb, sbi->sb);
+#else
+	return bdev_file_open_by_path(path, mode, sbi->sb, &fs_holder_ops);
+#endif
+}
+
+void advfs_close_volume(struct advfs_sb_info *sbi, struct file *bdev_file)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	fs_bdev_file_release(bdev_file, sbi->sb);
+#else
+	bdev_fput(bdev_file);
+#endif
+}
+
+/* Direct I/O has to suit all volumes, as a file can be on any of them */
+void advfs_note_dio_align(struct advfs_sb_info *sbi, struct block_device *bdev)
+{
+	WRITE_ONCE(sbi->dio_mem_align, max(sbi->dio_mem_align,
+	    bdev_dma_alignment(bdev) + 1));
+	WRITE_ONCE(sbi->dio_offset_align, max(sbi->dio_offset_align,
+	    bdev_logical_block_size(bdev)));
+}
 
 /* ------------------------------------------------------------------ */
 /* Multi-volume discovery                                             */
@@ -249,8 +283,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		mode = bdev_read_only(sb->s_bdev) ? BLK_OPEN_READ :
 		    (BLK_OPEN_READ | BLK_OPEN_WRITE |
 		     BLK_OPEN_RESTRICT_WRITES);
-		bdev_file = bdev_file_open_by_path(path, mode,
-		    sbi, NULL);
+		bdev_file = advfs_open_volume(sbi, path, mode);
 		if (IS_ERR(bdev_file)) {
 			advfs_err(sb, "cannot open volume %s: %ld\n",
 			    path, PTR_ERR(bdev_file));
@@ -265,7 +298,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		if (bdev == sb->s_bdev) {
 			advfs_err(sb,
 			    "volume %s is the control volume\n", path);
-			fput(bdev_file);
+			advfs_close_volume(sbi, bdev_file);
 			err = -EINVAL;
 			break;
 		}
@@ -284,7 +317,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 				advfs_err(sb,
 				    "volume %s duplicates an already-opened "
 				    "device\n", path);
-				fput(bdev_file);
+				advfs_close_volume(sbi, bdev_file);
 				err = -EBUSY;
 				break;
 			}
@@ -300,7 +333,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		if (!bh) {
 			advfs_err(sb, "cannot read superblock from %s\n",
 			    path);
-			fput(bdev_file);
+			advfs_close_volume(sbi, bdev_file);
 			err = -EIO;
 			break;
 		}
@@ -309,7 +342,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		if (advfs_domain_root_validate(vdr) != ADVFS_E_OK) {
 			advfs_err(sb, "invalid domain root on %s\n", path);
 			brelse(bh);
-			fput(bdev_file);
+			advfs_close_volume(sbi, bdev_file);
 			err = -EUCLEAN;
 			break;
 		}
@@ -320,7 +353,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			advfs_err(sb,
 			    "domain UUID mismatch on %s\n", path);
 			brelse(bh);
-			fput(bdev_file);
+			advfs_close_volume(sbi, bdev_file);
 			err = -EUCLEAN;
 			break;
 		}
@@ -331,7 +364,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		 * vol slot because vdIndex determines array position. */
 		rbmt = kmalloc(sizeof(*rbmt), GFP_KERNEL);
 		if (!rbmt) {
-			fput(bdev_file);
+			advfs_close_volume(sbi, bdev_file);
 			err = -ENOMEM;
 			break;
 		}
@@ -348,7 +381,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		if (err != ADVFS_E_OK) {
 			advfs_err(sb, "RBMT read failed on %s\n", path);
 			kfree(rbmt);
-			fput(bdev_file);
+			advfs_close_volume(sbi, bdev_file);
 			err = -EIO;
 			break;
 		}
@@ -380,7 +413,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			    "invalid vdIndex %u on %s\n",
 			    on_disk_vd_index, path);
 			kfree(rbmt);
-			fput(bdev_file);
+			advfs_close_volume(sbi, bdev_file);
 			err = -EUCLEAN;
 			break;
 		}
@@ -394,7 +427,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			advfs_err(sb, "%s is not a volume of this domain\n",
 			    path);
 			kfree(rbmt);
-			fput(bdev_file);
+			advfs_close_volume(sbi, bdev_file);
 			err = -EINVAL;
 			break;
 		}
@@ -406,7 +439,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			    "duplicate vdIndex %u on %s\n",
 			    on_disk_vd_index, path);
 			kfree(rbmt);
-			fput(bdev_file);
+			advfs_close_volume(sbi, bdev_file);
 			err = -EUCLEAN;
 			break;
 		}
@@ -415,6 +448,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		vol->state = ADVFS_VDS_ACTIVE;
 		vol->bdev_file = bdev_file;
 		vol->bdev = bdev;
+		advfs_note_dio_align(sbi, bdev);
 		advfs_io_kern_init(&vol->io, &vol->kern_ctx, sb, bdev);
 		mutex_init(&vol->sbm_lock);
 		init_waitqueue_head(&vol->trim_wait);
@@ -665,6 +699,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		v1->state = ADVFS_VDS_ACTIVE;
 		v1->bdev_file = NULL;	/* VFS owns control vol bdev */
 		v1->bdev = sb->s_bdev;
+		advfs_note_dio_align(sbi, sb->s_bdev);
 		advfs_io_kern_init(&v1->io, &v1->kern_ctx, sb, sb->s_bdev);
 		mutex_init(&v1->sbm_lock);
 		init_waitqueue_head(&v1->trim_wait);
@@ -1029,7 +1064,7 @@ err_close_volumes:
 		advfs_sbm_destroy_vol(vol);
 		advfs_meta_destroy(&vol->bmt);
 		if (vol->bdev_file)
-			fput(vol->bdev_file);
+			advfs_close_volume(sbi, vol->bdev_file);
 	}
 	advfs_meta_destroy(&sbi->tagdir);
 err_free_scratch:
@@ -1176,7 +1211,7 @@ static void advfs_kill_sb(struct super_block *sb)
 				advfs_sbm_destroy_vol(vol);
 			advfs_meta_destroy(&vol->bmt);
 			if (vol->bdev_file) {
-				fput(vol->bdev_file);
+				advfs_close_volume(sbi, vol->bdev_file);
 				vol->bdev_file = NULL;
 			}
 			vol->bdev = NULL;
