@@ -176,8 +176,8 @@ static int advfs_zero_range(struct inode *inode, loff_t pos, loff_t len)
 #endif
 }
 
-/* Clear the blocks that the file has between pos and to on disk. None of
- * them may be in the page cache. */
+/* Clear the blocks that the file has between pos and to on disk. What the page
+ * cache has of them must be zeros. */
 static int advfs_zero_blocks(struct inode *inode, loff_t pos, loff_t to)
 {
 	loff_t next;
@@ -210,8 +210,9 @@ static int advfs_zero_blocks(struct inode *inode, loff_t pos, loff_t to)
  * off by a truncate, or what a write that ended inside a page did not cover.
  *
  * The page with the end in it can be in the page cache, so it is cleared
- * there. No page after it is, and dirty ones would be thrown away by
- * writeback, so the rest is cleared on disk.
+ * there. Those after it are not, unless a large folio has them too, with zeros
+ * in them. Dirty ones would be thrown away by writeback, so the rest is cleared
+ * on disk.
  */
 static int advfs_clear_past_eof(struct inode *inode, loff_t to)
 {
@@ -380,13 +381,6 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			goto out;
 	}
 
-	/* The rest of a block that a buffered write only covers a part of comes
-	 * from the disk. A direct write to it must be there. */
-	if (!(iocb->ki_flags & IOCB_DIRECT) &&
-	    !IS_ALIGNED(iocb->ki_pos | iov_iter_count(from),
-	    i_blocksize(inode)))
-		inode_dio_wait(inode);
-
 	ret = -ENOTBLK;
 	if (iocb->ki_flags & IOCB_DIRECT)
 		ret = iomap_dio_rw(iocb, from, ADVFS_IOMAP,
@@ -394,6 +388,9 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		    IOMAP_DIO_FORCE_WAIT, NULL, 0);	/* syncs itself */
 	/* Also when a direct write could not drop the page cache */
 	if (ret == -ENOTBLK) {
+		/* The rest of a block that the write only covers a part of
+		 * comes from the disk. A direct write to it must be there. */
+		inode_dio_wait(inode);
 		sync = true;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
 		ret = iomap_file_buffered_write(iocb, from, ADVFS_IOMAP,
