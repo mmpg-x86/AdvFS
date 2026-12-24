@@ -404,17 +404,20 @@ static int advfs_delete_commit(struct inode *inode, struct list_head *runs)
 	struct super_block *sb = inode->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct advfs_volume *vol = advfs_extent_volume(sbi, ii->primary_vd);
 	struct advfs_ftx_handle handle;
 	advfs_tag_t tag = ii->tag;
 	int err;
 
+	if (!vol)
+		return -EUCLEAN;
 	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
 	if (err)
 		return err;
 	err = advfs_tag_free(sb, &handle, &tag);
 	if (!err)
-		err = advfs_mcell_free(sb, &handle, advfs_vol1(sbi),
-		    ii->primary_mcid);
+		err = advfs_mcell_free(sb, &handle, vol, ii->primary_mcid,
+		    tag.num);
 	if (!err)
 		err = advfs_extent_clear_runs(sbi, &handle, runs);
 	if (err) {
@@ -2324,7 +2327,8 @@ static int advfs_xtra_free_chain(struct super_block *sb,
 			}
 
 			err = advfs_mcell_free(sb, &handle,
-			    advfs_extent_volume(sbi, cur.vd), cur.id);
+			    advfs_extent_volume(sbi, cur.vd), cur.id,
+			    tag.num);
 			if (err)
 				break;
 			cur = advfs_xtra_next(mc, &cur);
@@ -2379,7 +2383,7 @@ static int advfs_xtra_free_some(struct super_block *sb,
 		    !advfs_xtra_rec(mc, &cnt))
 			break;
 		err = advfs_mcell_free(sb, parent,
-		    advfs_extent_volume(sbi, from->vd), from->id);
+		    advfs_extent_volume(sbi, from->vd), from->id, tag.num);
 		if (err)
 			break;
 		*from = advfs_xtra_next(mc, from);
@@ -2922,6 +2926,14 @@ static int advfs_fill_inode(struct inode *inode)
 	}
 
 	mc = &sbi->scratch_buf->bsMCA[ii->primary_mcid.cell];
+	if (ADVFS_R32(mc->tag.num) != ii->tag.num) {
+		uint32_t is = ADVFS_R32(mc->tag.num);
+
+		mutex_unlock(&sbi->scratch_lock);
+		advfs_corrupt(sb, "tag %u: its mcell is of tag %u\n",
+		    ii->tag.num, is);
+		return -EUCLEAN;
+	}
 
 	/* Find BSR_XTNTS */
 	hdr = advfs_mcell_find_rec(mc, ADVFS_BSR_XTNTS);

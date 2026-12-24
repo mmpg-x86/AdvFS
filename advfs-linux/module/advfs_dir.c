@@ -1097,9 +1097,10 @@ int advfs_mcell_alloc_rec(struct super_block *sb,
 /* BMT mcell free (returns mcell to BMT free list on unlink)          */
 /* ------------------------------------------------------------------ */
 
+/* Only if it belongs to the file tag */
 int advfs_mcell_free(struct super_block *sb,
     struct advfs_ftx_handle *parent, struct advfs_volume *vol,
-    advfs_mcell_id_t mcid)
+    advfs_mcell_id_t mcid, uint32_t tag)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_ftx_handle handle;
@@ -1125,6 +1126,13 @@ int advfs_mcell_free(struct super_block *sb,
 	}
 
 	mc = &bmt->bsMCA[mcid.cell];
+	if (ADVFS_R32(mc->tag.num) != tag) {
+		mutex_unlock(&vol->bmt_alloc_lock);
+		advfs_ftx_fail(sbi, &handle);
+		advfs_corrupt(sb, "tag %u: mcell %u/%u is of tag %u\n", tag,
+		    mcid.page, mcid.cell, ADVFS_R32(mc->tag.num));
+		return -EUCLEAN;
+	}
 
 	/* Push cell onto free list head */
 	mc->nextMCId = bmt->nextfreeMCId;
@@ -1916,7 +1924,7 @@ static struct inode *advfs_new_inode(advfs_idmap_t *idmap,
 		err = advfs_tag_free(sb, &handle, &tag);
 		if (!err)
 			err = advfs_mcell_free(sb, &handle,
-			    advfs_vol1(ADVFS_SB(sb)), mcid);
+			    advfs_vol1(ADVFS_SB(sb)), mcid, tag.num);
 		if (err)
 			advfs_ftx_fail(sbi, &handle);
 		else

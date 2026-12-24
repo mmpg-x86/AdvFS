@@ -880,7 +880,7 @@ int advfs_mcell_alloc_rec(struct super_block *sb,
     const advfs_mcell_t *from, advfs_mcell_id_t *mcid_out);
 int advfs_mcell_free(struct super_block *sb,
     struct advfs_ftx_handle *parent, struct advfs_volume *vol,
-    advfs_mcell_id_t mcid);
+    advfs_mcell_id_t mcid, uint32_t tag);
 int fta_bmt_free_mcell_redo(struct super_block *sb,
     const void *rec, uint32_t len);
 int fta_bmt_free_mcell_undo(struct super_block *sb,
