@@ -185,8 +185,8 @@ run_profile() {
 		elif risky "$c"; then effort=xhigh
 		else effort=high
 		fi
-		sed "s/^effort = .*/effort = \"$effort\"/" "$mcfg" > "$OUT/.runtime.codex-cli.toml"
-		mcfg="$OUT/.runtime.codex-cli.toml"
+		sed "s/^effort = .*/effort = \"$effort\"/" "$mcfg" > "$OUT/.runtime.$effort.codex-cli.toml"
+		mcfg="$OUT/.runtime.$effort.codex-cli.toml"
 	fi
 	local args=(review --settings "$mcfg" --format json)
 	if [ "$CHEAP" = 1 ]; then
@@ -255,6 +255,19 @@ review_one() { # commit, profile
 	fi
 }
 
+# At most SASHIKO_JOBS reviews at a time, over all worktrees
+take_slot() {
+	local n
+	command -v flock >/dev/null 2>&1 || return 0
+	while :; do
+		for ((n = 1; n <= ${SASHIKO_JOBS:-4}; n++)); do
+			exec 9>"$OUT/.slot.$n"
+			flock -n 9 && return 0
+		done
+		sleep $((5 + RANDOM % 10))
+	done
+}
+
 review() {
 	local spec=${1:-HEAD} commits c profs p mkey rc=0
 
@@ -263,8 +276,13 @@ review() {
 	else
 		commits=$(git rev-parse --verify "$spec^{commit}")
 	fi
-	if command -v flock >/dev/null 2>&1; then exec 9>"$OUT/.lock"; flock 9; fi
+	take_slot
 	for c in $commits; do
+		# One reviewer script per commit; the others then find its report
+		if command -v flock >/dev/null 2>&1; then
+			exec 8>"$OUT/.lock.$(patch_id "$c")"
+			flock 8
+		fi
 		git log -1 --format='%h %s' "$c"
 		profs=$(profiles_for "$c")
 		if [ -z "$profs" ]; then
