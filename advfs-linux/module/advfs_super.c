@@ -17,6 +17,7 @@
 #include <linux/fs_parser.h>
 #include <linux/statfs.h>
 #include <linux/seq_file.h>
+#include <linux/unaligned.h>
 
 #include "advfs_internal.h"
 
@@ -622,6 +623,27 @@ static int advfs_check_members(struct advfs_sb_info *sbi)
 /* fill_super                                                         */
 /* ------------------------------------------------------------------ */
 
+/*
+ * A volume written by Tru64 has its fake superblock at block 16 of 512 bytes
+ * and no domain root. All its block numbers count 512 bytes, ours 8 KB.
+ * 1 if this is one, 0 if not, -EIO if that cannot be read.
+ */
+static int advfs_is_tru64_volume(struct super_block *sb)
+{
+	const loff_t pos = MSFS_FAKE_SB_BLK * ADVFS_BS_BLKSIZE +
+	    MSFS_MAGIC_OFFSET;
+	struct buffer_head *bh;
+	int found;
+
+	bh = sb_bread(sb, pos >> sb->s_blocksize_bits);
+	if (!bh)
+		return -EIO;
+	found = get_unaligned_le32(bh->b_data +
+	    (pos & (sb->s_blocksize - 1))) == MSFS_MAGIC;
+	brelse(bh);
+	return found;
+}
+
 static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	struct advfs_sb_info *sbi;
@@ -709,9 +731,17 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * This checks magic, ODS version, rbmt_blk, and CRC32C. */
 	dr = (const advfs_domain_root_t *)bh->b_data;
 	vrc = advfs_domain_root_validate(dr);
-	if (vrc == ADVFS_E_LEGACY_IMAGE) {
-		advfs_err(sb, "legacy Tru64 image (no domain root) — not yet supported\n");
-		err = -EINVAL;
+	if (vrc != ADVFS_E_OK && ADVFS_R32(dr->magic) != MSFS_MAGIC &&
+	    get_unaligned_le32(bh->b_data + MSFS_MAGIC_OFFSET) != MSFS_MAGIC) {
+		err = advfs_is_tru64_volume(sb);
+		if (err > 0) {
+			advfs_err(sb, "this volume was written by Tru64, which is not supported yet\n");
+			err = -EOPNOTSUPP;
+		} else if (!err) {
+			if (!(fc->sb_flags & SB_SILENT))
+				advfs_err(sb, "no AdvFS volume found\n");
+			err = -EINVAL;
+		}
 		goto err_brelse;
 	}
 	if (vrc != ADVFS_E_OK) {
