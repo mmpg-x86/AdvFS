@@ -1218,6 +1218,166 @@ check_vol_attr(struct ck *ck)
 	}
 }
 
+#define VD_UNKNOWN	UINT32_MAX
+
+static bool
+not_given(struct ck *ck, uint32_t vd)
+{
+	return vd != 0 && vd <= ADVFS_MAX_VDI &&
+	    advfs_dom_vol(ck->dom, vd) == NULL;
+}
+
+/*
+ * The index of a volume that has mcells of files here and that was not given,
+ * or 0.  An mcell is where the tag directory or another mcell says.  Nothing
+ * was checked by now, so this also looks at damaged pages; a free mcell has no
+ * tag.  VD_UNKNOWN: a part of the tag directory is missing.  A page that
+ * cannot be read is reported later, and then nothing is written.
+ */
+static uint32_t
+volume_missing(struct ck *ck)
+{
+	advfs_tdir_pg_t td;
+	advfs_bmt_page_t pg;
+	uint32_t i, p, k, vd;
+	int rc;
+
+	for (p = 0; p < ck->dom->td_pages; p++) {
+		rc = advfs_rsv_read(ck->dom, 1, ADVFS_RSV_TAGDIR, p, &td);
+		if (rc == ADVFS_E_CORRUPT)
+			return VD_UNKNOWN;
+		if (rc != ADVFS_E_OK)
+			continue;
+		for (k = p == 0 ? 1U : 0U; k < ADVFS_TD_TAGS_PG; k++) {
+			vd = ADVFS_R16(td.tMapA[k].u.inuse.vdIndex);
+			if ((ADVFS_R16(td.tMapA[k].u.inuse.seqNo) &
+			    ADVFS_TD_IN_USE) && not_given(ck, vd))
+				return vd;
+		}
+	}
+	for (i = 0; i < ck->dom->nvol; i++) {
+		const advfs_volume_t *v = &ck->dom->vol[i];
+
+		for (p = 0; p < v->rsv[ADVFS_RSV_BMT].npages; p++) {
+			if (advfs_rsv_read(ck->dom, v->vd, ADVFS_RSV_BMT, p,
+			    &pg) != ADVFS_E_OK)
+				continue;
+			for (k = 0; k < ADVFS_BSPG_CELLS; k++) {
+				const advfs_mcell_t *mc = &pg.bsMCA[k];
+				const advfs_extent_rec_t *xr;
+
+				if (mc->tag.num == 0)
+					continue;
+				/* Attributes and extents have a chain each */
+				vd = ADVFS_R16(mc->nextVdIndex);
+				if (not_given(ck, vd))
+					return vd;
+				xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS,
+				    sizeof(*xr), NULL);
+				vd = xr != NULL ? ADVFS_R32(xr->chainVdIndex) :
+				    0;
+				if (not_given(ck, vd))
+					return vd;
+			}
+		}
+	}
+	return 0;
+}
+
+/*
+ * The first volumes of the port did not have a domain root, and no kernel
+ * module mounts them without one.  All that it needs is in other places.
+ * This also makes the missing entries of the volume table, which is on the
+ * same page, buf.
+ */
+static bool
+root_make(struct ck *ck, uint8_t *buf, advfs_domain_root_t *dr)
+{
+	uint8_t other[ADVFS_PGSZ];
+	advfs_bmt_page_t pg;
+	advfs_vol_member_t vm;
+	const advfs_domain_attr_t *da = NULL;
+	const advfs_volume_t *w;
+	advfs_domain_id_t id;
+	advfs_domain_root_t dr2;
+	uint32_t crc, i, n = 0;
+	bool uuid = false;
+
+	if (advfs_rsv_read(ck->dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK)
+		da = advfs_rec_find(&pg.bsMCA[ADVFS_RBMT_ATTR_CELL],
+		    ADVFS_BSR_DMN_ATTR, sizeof(*da), NULL);
+	if (da != NULL) {
+		id = da->bfDomainId;
+		/* A root for less volumes than there are would let the domain
+		 * be mounted without the others */
+		i = volume_missing(ck);
+		if (i != 0) {
+			if (i == VD_UNKNOWN)
+				(void)prob(ck, NOFIX, "the domain root and "
+				    "a part of the tag directory are missing");
+			else
+				(void)prob(ck, NOFIX, "the domain root is "
+				    "missing, and volume %u of the domain was "
+				    "not given", i);
+			ck->res->missing_vol = true;
+			return false;
+		}
+		for (i = 0; i < ck->dom->nvol; i++) {
+			w = &ck->dom->vol[i];
+			if (advfs_vol_member(ck->dom, w, &id))
+				continue;
+			(void)prob(ck, NOFIX, "the domain root is missing, "
+			    "and volume %u does not tell its domain", w->vd);
+			ck->res->missing_vol = true;
+			return false;
+		}
+	}
+	if (!prob(ck, da != NULL ? RISK : NOFIX, "the domain root is missing, "
+	    "the volume cannot be mounted"))
+		return false;
+
+	for (i = 0; i < ADVFS_MAX_VDI && member_get(buf, i, &vm); i++) {
+		w = advfs_dom_vol(ck->dom, i + 1U);
+		if (!member_ok(&vm, i)) {
+			if (w == NULL)
+				continue;
+			member_make(&vm, w, &id);
+			memcpy(buf + ADVFS_VOL_MEMBER_TBL_OFF +
+			    i * sizeof(vm), &vm, sizeof(vm));
+		}
+		n++;
+	}
+	memset(dr, 0, sizeof(*dr));
+	dr->magic = ADVFS_W32(MSFS_MAGIC);
+	dr->ods_version = ADVFS_W32(pg.megaVersion);
+	dr->vd_count = ADVFS_W32(n);
+	dr->domain_id = id;
+	dr->rbmt_blk = ADVFS_W32(MSFS_RESERVED_BLKS);
+
+	/* All volumes have the same uuid.  Without others any will do, but not
+	 * another one each time. */
+	for (i = 0; i < ck->dom->nvol && !uuid; i++) {
+		w = &ck->dom->vol[i];
+		if (w->vd == 1 || advfs_dom_read(ck->dom, w->vd,
+		    MSFS_FAKE_SB_BLK, other) != ADVFS_E_OK)
+			continue;
+		memcpy(&dr2, other, sizeof(dr2));
+		uuid = advfs_domain_root_validate(&dr2) == ADVFS_E_OK &&
+		    memcmp(&dr2.domain_id, &id, sizeof(id)) == 0;
+		if (uuid)
+			memcpy(&dr->domain_uuid, &dr2.domain_uuid,
+			    sizeof(dr->domain_uuid));
+	}
+	if (!uuid) {
+		crc = ADVFS_W32(advfs_crc32c(&id, sizeof(id)));
+		memcpy(&dr->domain_uuid, &id, sizeof(id));
+		memcpy((uint8_t *)&dr->domain_uuid + 8, &crc, sizeof(crc));
+		((uint8_t *)&dr->domain_uuid)[6] = 0x80;	/* version 8 */
+		((uint8_t *)&dr->domain_uuid)[8] = 0x80;
+	}
+	return true;
+}
+
 static void
 check_super(struct ck *ck)
 {
@@ -1263,9 +1423,24 @@ check_super(struct ck *ck)
 
 	memcpy(&dr, buf, sizeof(dr));
 	rc = advfs_domain_root_validate(&dr);
-	if (rc == ADVFS_E_LEGACY_IMAGE)
-		goto out;	/* old volumes do not have one */
-	if (rc == ADVFS_E_BAD_CHECKSUM) {
+	if (rc == ADVFS_E_LEGACY_IMAGE) {
+		/* With the magic number the checksum tells if the rest is
+		 * there, and then the number of volumes counts, too */
+		magic = dr.magic;
+		dr.magic = ADVFS_W32(MSFS_MAGIC);
+		if (advfs_domain_root_validate(&dr) == ADVFS_E_OK) {
+			rc = ADVFS_E_OK;
+			bad = prob(ck, SAFE, "domain root: the magic number "
+			    "is missing");
+		} else {
+			dr.magic = magic;
+		}
+	}
+	if (rc == ADVFS_E_LEGACY_IMAGE) {
+		if (!root_make(ck, buf, &dr))
+			goto out;
+		bad = true;
+	} else if (rc == ADVFS_E_BAD_CHECKSUM) {
 		if (prob(ck, SAFE, "domain root: wrong checksum"))
 			bad = true;
 	} else if (rc != ADVFS_E_OK) {

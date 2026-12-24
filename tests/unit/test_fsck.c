@@ -495,6 +495,123 @@ test_foreign(void)
 	CHECK(fsck("f1.img f2.img") == 0);
 }
 
+/* Without the domain root no module mounts the domain.  With it, but for too
+ * few volumes, it would be mounted without the others. */
+static void
+test_no_root(void)
+{
+#define ZERO_ROOT(img, bs, n) "dd if=/dev/zero of=" img " bs=" bs " seek=" n \
+	" count=1 conv=notrunc"
+	advfs_domain_root_t dr, old;
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	char cmd[160];
+	uint32_t i;
+
+	printf("== without the domain root\n");
+	CHECK(sh("cp clean.img u.img && " ZERO_ROOT("u.img", "8192", "16")) ==
+	    0);
+	CHECK(fsck("u.img") == 4);
+	CHECK(strstr(out, "the domain root is missing") != NULL);
+	CHECK(sh("cp u.img w.img") == 0);
+	CHECK(fsck("-p u.img") == 4);
+	CHECK(sh("cmp u.img w.img") == 0);
+	CHECK(fsck("-y u.img") == 1);
+	CHECK(fsck("--strict u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(dom.vol[0].io.read(dom.vol[0].io.ctx,
+	    (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ, &dr, sizeof(dr)) == 0);
+	CHECK(advfs_domain_root_validate(&dr) == ADVFS_E_OK &&
+	    ADVFS_R32(dr.vd_count) == 1);
+	advfs_dom_close(&dom);
+
+	/* Only its magic number is lost */
+	CHECK(sh("cp clean.img u.img && " ZERO_ROOT("u.img", "4", "32768")) ==
+	    0);
+	CHECK(fsck("-p u.img") == 1);
+	CHECK(sh("cmp u.img clean.img") == 0);
+
+	/* Two volumes; a tag tells of the second one */
+	CHECK(second_vol("clean.img", "u2.img", true) == ADVFS_E_OK);
+	CHECK(second_vol("clean.img", "u3.img", false) == ADVFS_E_OK);
+	CHECK(sh("cp clean.img u.img") == 0);
+	CHECK(list_second("u.img") == ADVFS_E_OK);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	memset(&rec, 0, sizeof(rec));
+	rec.u.inuse.seqNo = ADVFS_W16(ADVFS_TD_IN_USE | 1U);
+	rec.u.inuse.vdIndex = ADVFS_W16(2);
+	CHECK(advfs_tag_write(&dom, 30, &rec) == ADVFS_E_OK &&
+	    advfs_dom_commit(&dom) == ADVFS_E_OK);
+	CHECK(dom.vol[0].io.read(dom.vol[0].io.ctx,
+	    (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ, &old, sizeof(old)) == 0);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp u.img v.img") == 0);
+	/* All of it is lost, or only the root and not the volume table */
+	for (i = 0; i < 2U; i++) {
+		CHECK(sh(i == 0 ? "cp v.img u.img && "
+		    ZERO_ROOT("u.img", "8192", "16") : "cp v.img u.img && "
+		    ZERO_ROOT("u.img", "64", "2048")) == 0);
+		CHECK(sh("cp u.img w.img && cp u2.img w2.img") == 0);
+		CHECK(fsck("-y u.img") == 8);
+		CHECK(strstr(out, "volume 2 of the domain was not given") !=
+		    NULL);
+		CHECK(fsck("-y u.img u3.img") == 8);
+		CHECK(sh("cmp u.img w.img && cmp u2.img w2.img") == 0);
+		CHECK(fsck("-y u.img w2.img") == 1);
+		CHECK(fsck("u.img w2.img") == 0);
+		CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+		CHECK(dom.vol[0].io.read(dom.vol[0].io.ctx,
+		    (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ, &dr,
+		    sizeof(dr)) == 0);
+		CHECK(memcmp(&dr, &old, sizeof(dr)) == 0);
+		advfs_dom_close(&dom);
+	}
+
+	/* Only the magic number and the entry of volume 2 are lost.  The number
+	 * of volumes in the root is still right. */
+	CHECK(sh("cp v.img u.img && " ZERO_ROOT("u.img", "4", "32768")) == 0);
+	snprintf(cmd, sizeof(cmd), "dd if=/dev/zero of=u.img bs=4 seek=%u "
+	    "count=%u conv=notrunc", (unsigned)(MSFS_FAKE_SB_BLK * ADVFS_PGSZ +
+	    ADVFS_VOL_MEMBER_TBL_OFF + sizeof(advfs_vol_member_t)) / 4U,
+	    (unsigned)sizeof(advfs_vol_member_t) / 4U);
+	CHECK(sh(cmd) == 0);
+	CHECK(sh("cp u.img w.img && cp u2.img w2.img") == 0);
+	CHECK(fsck("u.img") == 8);
+	CHECK(fsck("-y u.img") == 8);
+	CHECK(strstr(out, "the domain has 2 volumes, but only 1") != NULL);
+	CHECK(sh("cmp u.img w.img") == 0);
+
+	/* No tag tells of it, only the map of a file that also has attributes
+	 * here, on a page with a damaged header */
+	CHECK(sh("cp clean.img u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(add_file(&dom, 0, 20, S_IFREG | 0644U, 5, "file\n", true) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	pg.bsMCA[0].nextVdIndex = ADVFS_W16(1);
+	pg.bsMCA[0].nextMCId.page = PAGE;
+	pg.bsMCA[0].nextMCId.cell = 1;
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr != NULL) {
+		xr->chainVdIndex = ADVFS_W32(2);
+		xr->chainMCId.page = 0;
+		xr->chainMCId.cell = 5;
+	}
+	pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS + 1U);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh(ZERO_ROOT("u.img", "8192", "16") " && cp u.img w.img") == 0);
+	CHECK(fsck("-y u.img") == 8);
+	CHECK(strstr(out, "volume 2 of the domain was not given") != NULL);
+	CHECK(sh("cmp u.img w.img") == 0);
+#undef ZERO_ROOT
+}
+
 int
 main(void)
 {
@@ -862,6 +979,7 @@ main(void)
 	snprintf(cmd, sizeof(cmd), "cp %s/clean_64m.img clean.img",
 	    IMAGES_DIR);
 	CHECK(sh(cmd) == 0);
+	test_no_root();
 
 	printf("== a volume of Tru64\n");
 	poke(1, 9564 - ADVFS_PGSZ, MSFS_MAGIC, 4);
