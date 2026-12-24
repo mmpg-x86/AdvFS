@@ -10,7 +10,10 @@
 #
 # Usage:
 #   scripts/qemu-xfstests.sh [-j VMs] [-t seconds] [-s size] [-o results-dir] \
-#       <bzImage> <advfs.ko> -g <group> | generic/NNN...
+#       <bzImage> <advfs.ko> -g <group> | generic/NNN... | tests/vm/NAME.sh...
+#
+# tests/vm has tests of our own. They run in the same VM in place of xfstests
+# and pass if they exit with 0.
 #
 # results-dir/summary.txt has one line per test: result, seconds, test.
 #   pass, fail, notrun   as reported by ./check
@@ -79,16 +82,18 @@ OUT=$(realpath "$OUT")
 WORK=$(mktemp -d "$DATA_DIR/qemu/xfstests.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
-make -s -C "$ROOT/tools/mkfs" >/dev/null
-make -s -C "$ROOT/tools/fsck" >/dev/null
+# Tools from another tree, for example a worktree that has a newer fsck
+TOOLS=${ADVFS_TOOLS_DIR:-$ROOT/tools}
+make -s -C "$TOOLS/mkfs" >/dev/null
+make -s -C "$TOOLS/fsck" >/dev/null
 
 I="$WORK/initrd"
 mkdir -p "$I"/{dev,proc,sys,run,tmp,usr,etc,root,home/fsgqa,mnt/test,mnt/scratch,xfstests,out,opt/advfs,var/tmp,var/lib}
 for d in bin sbin lib lib64; do ln -s "usr/$d" "$I/$d"; done
 cp "$(command -v busybox)" "$I/opt/busybox"
 cp "$KO" "$I/opt/advfs.ko"
-cp "$ROOT/tools/mkfs/mkfs_advfs" "$I/opt/advfs/mkfs_advfs"
-cp "$ROOT/tools/fsck/fsck_advfs" "$I/opt/advfs/fsck_advfs"
+cp "$TOOLS/mkfs/mkfs_advfs" "$I/opt/advfs/mkfs_advfs"
+cp "$TOOLS/fsck/fsck_advfs" "$I/opt/advfs/fsck_advfs"
 # mkfs_advfs has no default for its options
 cat > "$I/opt/advfs/mkfs.advfs" <<'MKFS'
 #!/bin/bash
@@ -184,6 +189,7 @@ start=$(date +%s)
 		echo "== 10 seconds later"
 		/usr/bin/ps -eo pid,ppid,stat,time,etime,wchan:32,args | grep -v '\]$'
 		dmesg -c >/dev/null
+		echo ADVFS_STATE_DUMP > /dev/kmsg
 		echo "== blocked tasks, then what the CPUs run"
 		echo w > /proc/sysrq-trigger
 		for _ in 1 2 3; do echo l > /proc/sysrq-trigger; sleep 2; done
@@ -192,7 +198,16 @@ start=$(date +%s)
 	cp /tmp/check.log /out/
 	cp -r /tmp/results/. /out/
 ) >/dev/null 2>&1 &
-setsid bash ./check "$t" > /tmp/check.log 2>&1 </dev/null
+if [ -f /out/script.sh ]; then
+	if setsid bash /out/script.sh > /tmp/check.log 2>&1 </dev/null; then
+		echo "Passed all 1 tests"
+	else
+		echo "Failures: $t"
+	fi >> /tmp/check.log
+	mkdir -p /tmp/results
+else
+	setsid bash ./check "$t" > /tmp/check.log 2>&1 </dev/null
+fi
 cat /tmp/check.log
 cp /tmp/check.log /out/
 cp -r /tmp/results/. /out/ 2>/dev/null
@@ -201,11 +216,14 @@ echo "$(( $(date +%s) - start ))" > /out/seconds
 grep -q "debug_locks: *0" /proc/lockdep_stats 2>/dev/null &&
     echo "BUG: lockdep switched itself off" > /dev/kmsg
 if [ -f /sys/kernel/debug/kmemleak ]; then
+	# Without the file the scan did not run
+	echo none > /out/leaks
 	# Objects are only reported once they are some seconds old
 	sleep 6; echo scan > /sys/kernel/debug/kmemleak
 	cat /sys/kernel/debug/kmemleak > /out/kmemleak.txt
 	if grep -q '\[advfs\]' /out/kmemleak.txt; then
 		cat /out/kmemleak.txt
+		echo found > /out/leaks
 	else
 		rm -f /out/kmemleak.txt
 	fi
@@ -223,6 +241,7 @@ run_one() {
 	v=$(mktemp -d "$WORK/vm.XXXXXX")
 	mkdir -p "$d"
 	echo "$t" > "$d/test"
+	[ ! -f "$ROOT/$t" ] || cp "$ROOT/$t" "$d/script.sh"
 	echo "$LIMIT" > "$d/limit"
 	truncate -s "$SIZE" "$v/test.img" "$v/scratch.img"
 	# shellcheck disable=SC2086 # ACCEL is several options
@@ -238,7 +257,10 @@ run_one() {
 		-drive "file=$v/scratch.img,format=raw,if=virtio,cache=writeback" \
 		>"$d/qemu.log" 2>&1 || rc=$?
 	rm -rf "$v"
-	if grep -aE "$KERNEL_BUG_PAT" "$d/console.log" > "$d/kernel-bugs.txt"; then
+	# The stack traces of the state dump before a timeout are no reports
+	if awk -v pat="$KERNEL_BUG_PAT" '/ADVFS_STATE_DUMP/ { dump = 1 }
+	    $0 ~ pat && !(dump && /Call Trace:/) { print; n++ }
+	    END { exit !n }' "$d/console.log" > "$d/kernel-bugs.txt"; then
 		bug=" !"
 		qemu_decode "$d/console.log" "$BUILD" "$KO"
 	else
@@ -260,12 +282,13 @@ run_one() {
 }
 export -f run_one
 ACCEL="${QEMU_ACCEL[*]}"
-export OUT WORK SIZE LIMIT BZIMAGE XFSTESTS_DIR BUILD KO ACCEL
+export ROOT OUT WORK SIZE LIMIT BZIMAGE XFSTESTS_DIR BUILD KO ACCEL
 
 {
 	echo "commit $(git describe --always --dirty --abbrev=12)"
 	echo "kernel $BZIMAGE"
 	echo "module $KO $(sha256sum < "$KO" | cut -c1-16)"
+	echo "tools $TOOLS $(sha256sum < "$TOOLS/fsck/fsck_advfs" | cut -c1-16)"
 	echo "accel $QEMU_ACCEL_NAME, $JOBS at a time, limit $LIMIT s"
 	echo "xfstests $(git -C "$XFSTESTS_DIR" describe --always 2>/dev/null)"
 } > "$OUT/run.txt"

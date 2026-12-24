@@ -173,7 +173,7 @@ echo "[3/7] mount -t advfs /dev/vda /mnt/test"
 mount -t advfs /dev/vda /mnt/test || fail "mount failed"
 
 echo "[4/7] file/dir/symlink/write/fsync ops"
-bmt=$(dmesg | sed -n 's/.*(vda): RBMT cell 4: BMT vdBlk=\([0-9]*\),.*/\1/p' | head -n 1)
+bmt=$(dmesg | sed -n 's/.*(vda): tag directory: .* BMT: [0-9]* pages from block \([0-9]*\).*/\1/p' | head -n 1)
 echo "hello-advfs-7.1" > /mnt/test/hello.txt || fail "create/write failed"
 mkdir /mnt/test/sub || fail "mkdir failed"
 [ -d /mnt/test/sub ] || fail "sub is not a directory"
@@ -232,6 +232,18 @@ dd if=/dev/zero of=/mnt/vdb/fill bs=4096 count=4096 2>/dev/null && fail "16M fit
 sync
 umount /mnt/vdb || fail "umount of small volume failed"
 [ "$(dd if=/dev/vdb bs=8192 skip=1024 2>/dev/null | tr -d 'Z' | wc -c)" = 0 ] || fail "wrote past the end of the volume"
+
+# More files than the BMT and the tag directory have room for at first
+mkfs_advfs -s 64m -d smokedom -f default /dev/vdb || fail "format for many files failed"
+mount -t advfs /dev/vdb /mnt/vdb || fail "mount for many files failed"
+n=0; while [ $n -lt 1500 ]; do echo $n > /mnt/vdb/f$n || fail "file $n of 1500 failed"; n=$((n + 1)); done
+umount /mnt/vdb && mount -t advfs /dev/vdb /mnt/vdb || fail "remount with 1500 files failed"
+[ "$(ls /mnt/vdb | wc -l)" = 1500 ] || fail "files lost after the BMT grew"
+n=0; while [ $n -lt 1500 ]; do [ "$(cat /mnt/vdb/f$n)" = $n ] || fail "wrong content in file $n"; n=$((n + 7)); done
+used=$(($(stat -f -c '%c - %d' /mnt/vdb)))
+rm /mnt/vdb/f* || fail "removing 1500 files failed"
+[ $((used - ($(stat -f -c '%c - %d' /mnt/vdb)))) = 1500 ] || fail "statfs counts files wrong"
+umount /mnt/vdb || fail "umount after many files failed"
 
 echo "[5/7] umount + remount + verify persistence"
 umount /mnt/test || fail "umount 1 failed"
