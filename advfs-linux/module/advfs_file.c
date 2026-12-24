@@ -158,63 +158,27 @@ static long advfs_fallocate(struct file *file, int mode, loff_t offset,
     loff_t len)
 {
 	struct inode *inode = file_inode(file);
-	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
-	struct advfs_inode_info *ii = ADVFS_I(inode);
-	loff_t pos;
+	uint32_t fob, last;
+	int err;
 
 	if (mode & ~FALLOC_FL_KEEP_SIZE)
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
 
-	for (pos = offset; pos < offset + len; pos += ADVFS_PGSZ) {
-		uint32_t fob = (uint32_t)(pos / ADVFS_PGSZ);
-		advfs_kern_extent_t *kxt;
-
-		rcu_read_lock();
-		kxt = advfs_kern_extent_lookup(
-		    rcu_dereference(ii->xt), READ_ONCE(ii->xt_count), fob);
-		rcu_read_unlock();
-
-		if (!kxt) {
-			struct advfs_volume *vol;
-			uint32_t new_vdblk;
-			int err;
-
-			/* R1 fix (review): ENOSPC retry */
-			vol = advfs_alloc_pick_volume(sbi);
-			if (IS_ERR(vol)) {
-				inode_unlock(inode);
-				return PTR_ERR(vol);
-			}
-			err = advfs_extent_alloc_vol(inode->i_sb, vol, NULL,
-			    1, &new_vdblk);
-			if (err == -ENOSPC) {
-				vol = advfs_alloc_pick_volume(sbi);
-				if (IS_ERR(vol)) {
-					inode_unlock(inode);
-					return PTR_ERR(vol);
-				}
-				err = advfs_extent_alloc_vol(inode->i_sb,
-				    vol, NULL, 1, &new_vdblk);
-			}
-			if (err) {
-				inode_unlock(inode);
-				return err;
-			}
-
-			mutex_lock(&ii->xt_lock);
-			err = advfs_kern_extent_add(ii, fob, new_vdblk,
-			    vol->vd_index);
-			mutex_unlock(&ii->xt_lock);
-			if (err) {
-				advfs_extent_free_vol(inode->i_sb, vol, NULL,
-				    new_vdblk, 1);
-				inode_unlock(inode);
-				return err;
-			}
-			mark_inode_dirty(inode);
+	/* vfs_fallocate() has checked the range against s_maxbytes */
+	last = (uint32_t)((offset + len - 1) / ADVFS_PGSZ);
+	for (fob = (uint32_t)(offset / ADVFS_PGSZ); fob <= last; fob++) {
+		err = advfs_extent_fill(inode, fob, NULL, true);
+		if (err < 0) {
+			inode_unlock(inode);
+			return err;
 		}
+		if (fatal_signal_pending(current)) {
+			inode_unlock(inode);
+			return -EINTR;
+		}
+		cond_resched();
 	}
 
 	if (!(mode & FALLOC_FL_KEEP_SIZE) &&

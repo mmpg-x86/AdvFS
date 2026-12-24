@@ -30,6 +30,12 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii = alloc_inode_sb(sb, advfs_inode_cache, GFP_NOFS);
 	if (!ii)
 		return NULL;
+
+	/* What evict looks at when the inode could not be filled */
+	memset(&ii->tag, 0, sizeof(ii->tag));
+	memset(&ii->xtra_mcid, 0, sizeof(ii->xtra_mcid));
+	ii->xtra_vd = 0;
+	RCU_INIT_POINTER(ii->xt, NULL);
 	return &ii->vfs_inode;
 }
 
@@ -57,7 +63,7 @@ void advfs_evict_inode(struct inode *inode)
 	if (!inode->i_nlink && !is_bad_inode(inode)) {
 		uint32_t i;
 		/* No concurrent readers during evict — safe to deref */
-		advfs_kern_extent_t *xt =
+		const struct advfs_xt_map *map =
 		    rcu_dereference_protected(ii->xt, true);
 
 		/* Free SBM blocks from cached extent map.
@@ -68,15 +74,14 @@ void advfs_evict_inode(struct inode *inode)
 		 * If unlink is later changed to eagerly free extents,
 		 * a matching guard (like the mcell/tag guard below)
 		 * must be added here. */
-		if (xt && ii->xt_count >= 2) {
-			for (i = 0; i + 1 < ii->xt_count; i++) {
-				uint32_t blk = xt[i].vdBlk;
-				uint32_t vdi = xt[i].vdIndex;
+		if (map) {
+			for (i = 0; i + 1 < map->count; i++) {
+				uint32_t blk = map->e[i].vdBlk;
+				uint32_t vdi = map->e[i].vdIndex;
 				uint32_t pages;
 				struct advfs_volume *vol;
 
-				if (blk == ADVFS_XTNT_TERM ||
-				    blk == ADVFS_PERM_HOLE_START)
+				if (!advfs_vdblk_mapped(blk))
 					continue;
 
 				if (blk < (MSFS_RESERVED_BLKS + 128))
@@ -86,7 +91,8 @@ void advfs_evict_inode(struct inode *inode)
 				if (!vol)
 					continue;
 
-				pages = xt[i + 1].bfPage - xt[i].bfPage;
+				pages = map->e[i + 1].bfPage -
+				    map->e[i].bfPage;
 				if (pages > 0 && pages < 0x100000)
 					advfs_extent_free_vol(sb, vol,
 					    NULL, blk, pages);
@@ -136,70 +142,246 @@ void advfs_evict_inode(struct inode *inode)
 	}
 
 	/* Free dynamic extent array */
-	kfree(ii->xt);
-	ii->xt = NULL;
-	ii->xt_count = 0;
-	ii->xt_capacity = 0;
+	kvfree(rcu_dereference_protected(ii->xt, true));
+	RCU_INIT_POINTER(ii->xt, NULL);
 
 	clear_inode(inode);
 }
 
 /* ------------------------------------------------------------------ */
-/* Multi-extent: add a non-contiguous extent to the in-memory array   */
-/*                                                                    */
-/* ASSUMPTION (review #1, E7): append-at-EOF only.          */
-/* Inserts new extent before the terminator. Correct for sequential   */
-/* writes but NOT for sparse/random writes into holes. Phase 4 adds   */
-/* sorted insertion with memmove for sparse write support.            */
-/*                                                                    */
-/* CONCURRENCY (review E2, review): not thread-safe. Called from      */
-/* iomap_begin under i_rwsem. Phase 4 adds alloc_lock protection     */
-/* for concurrent extent growth per DP-2.L R4.                        */
-/*                                                                    */
-/* GROWTH (review E1): O(n) krealloc per extent. Phase 4 switches  */
-/* to capacity-doubling. Acceptable for Phase 3.5 (rare fragmentation)*/
+/* Extent map changes                                                 */
 /* ------------------------------------------------------------------ */
 
-int advfs_kern_extent_add(struct advfs_inode_info *ii,
-    uint32_t fob, uint32_t vdblk, uint32_t vd_index)
+/* Add a run at the end of a map that is being built. A run that continues
+ * the one before it needs no entry. */
+static void advfs_xt_emit(struct advfs_xt_map *map, uint32_t *n,
+    uint32_t start, uint32_t vdblk, uint32_t vd_index)
 {
-	uint32_t new_count = ii->xt_count + 1;
-	advfs_kern_extent_t *old_xt;
-	advfs_kern_extent_t *new_xt;
+	if (*n) {
+		const advfs_kern_extent_t *p = &map->e[*n - 1];
 
-	if (new_count > ADVFS_MAX_XTNTS)
-		return -EFBIG;
+		if (!advfs_vdblk_mapped(vdblk)) {
+			if (p->vdBlk == vdblk)
+				return;
+		} else if (advfs_vdblk_mapped(p->vdBlk) &&
+		    p->vdIndex == vd_index &&
+		    (uint64_t)p->vdBlk + (start - p->bfPage) == vdblk) {
+			return;
+		}
+	}
+	map->e[*n].bfPage = start;
+	map->e[*n].vdBlk = vdblk;
+	map->e[*n].vdIndex = advfs_vdblk_mapped(vdblk) ? vd_index : 0;
+	(*n)++;
+}
 
-	/* C4 fix (review): allocate new array + RCU swap instead of
-	 * krealloc. Writeback's iomap_begin reads ii->xt under RCU
-	 * without i_rwsem — krealloc would free the old array while
-	 * writeback is reading it. */
-	new_xt = kmalloc(new_count * sizeof(advfs_kern_extent_t), GFP_NOFS);
-	if (!new_xt)
+/*
+ * Map page fob, which is a hole or past the end of the map, to vdblk.
+ * What lies between the end of the map and fob becomes a hole. Without an
+ * entry for it, the run before it would seem to reach up to fob, over blocks
+ * that are not this file's.
+ */
+static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
+    uint32_t vdblk, uint32_t vd_index)
+{
+	struct advfs_xt_map *old = advfs_xt_locked(ii);
+	uint32_t count = old ? old->count : 0;
+	uint32_t end = 0, n = 0, i;
+	struct advfs_xt_map *map;
+	bool done = false;
+
+	/* The usual case: the last run gets one page longer */
+	if (count >= 2) {
+		const advfs_kern_extent_t *last = &old->e[count - 2];
+		advfs_kern_extent_t *term = &old->e[count - 1];
+
+		if (fob == term->bfPage && fob > last->bfPage &&
+		    advfs_vdblk_mapped(last->vdBlk) &&
+		    last->vdIndex == vd_index &&
+		    (uint64_t)last->vdBlk + (fob - last->bfPage) == vdblk) {
+			WRITE_ONCE(term->bfPage, fob + 1);
+			return 0;
+		}
+	}
+
+	/* At most a hole is split in two around the new run */
+	map = kvmalloc(struct_size(map, e, (size_t)count + 3), GFP_NOFS);
+	if (!map)
 		return -ENOMEM;
+	map->count = count + 3;
 
-	old_xt = rcu_dereference_protected(ii->xt,
-	    lockdep_is_held(&ii->xt_lock));
-	if (old_xt)
-		memcpy(new_xt, old_xt,
-		    ii->xt_count * sizeof(advfs_kern_extent_t));
+	if (count && old->e[0].bfPage) {
+		end = old->e[0].bfPage;
+		if (fob < end) {
+			if (fob)
+				advfs_xt_emit(map, &n, 0, ADVFS_XTNT_TERM, 0);
+			advfs_xt_emit(map, &n, fob, vdblk, vd_index);
+			if (fob + 1 < end)
+				advfs_xt_emit(map, &n, fob + 1,
+				    ADVFS_XTNT_TERM, 0);
+			done = true;
+		} else {
+			advfs_xt_emit(map, &n, 0, ADVFS_XTNT_TERM, 0);
+		}
+	}
 
-	/* Shift terminator right, insert new extent before it */
-	new_xt[ii->xt_count] = new_xt[ii->xt_count - 1];
-	new_xt[ii->xt_count - 1].bfPage = fob;
-	new_xt[ii->xt_count - 1].vdBlk = vdblk;
-	new_xt[ii->xt_count - 1].vdIndex = vd_index;
-	new_xt[ii->xt_count].bfPage = fob + 1;
+	for (i = 0; i + 1 < count; i++) {
+		const advfs_kern_extent_t *e = &old->e[i];
+		uint32_t start = e->bfPage;
 
-	rcu_assign_pointer(ii->xt, new_xt);
-	/* Pair with READ_ONCE in iomap_begin writeback path */
-	WRITE_ONCE(ii->xt_count, new_count);
-	ii->xt_capacity = new_count;
+		end = e[1].bfPage;
+		if (end < start)
+			goto corrupt;
+		if (end == start)
+			continue;
+		if (fob < start || fob >= end) {
+			advfs_xt_emit(map, &n, start, e->vdBlk, e->vdIndex);
+			continue;
+		}
+		if (done || advfs_vdblk_mapped(e->vdBlk))
+			goto corrupt;
+		if (fob > start)
+			advfs_xt_emit(map, &n, start, e->vdBlk, 0);
+		advfs_xt_emit(map, &n, fob, vdblk, vd_index);
+		if (fob + 1 < end)
+			advfs_xt_emit(map, &n, fob + 1, e->vdBlk, 0);
+		done = true;
+	}
 
-	if (old_xt)
-		kfree_rcu_mightsleep(old_xt);
+	if (!done) {
+		if (fob > end)
+			advfs_xt_emit(map, &n, end, ADVFS_XTNT_TERM, 0);
+		advfs_xt_emit(map, &n, fob, vdblk, vd_index);
+		end = fob + 1;
+	}
 
+	map->e[n].bfPage = end;
+	map->e[n].vdBlk = ADVFS_XTNT_TERM;
+	map->e[n].vdIndex = 0;
+	map->count = n + 1;
+	if (map->count > ADVFS_MAX_XTNTS) {
+		kvfree(map);
+		return -EFBIG;
+	}
+
+	rcu_assign_pointer(ii->xt, map);
+	if (old)
+		kvfree_rcu(old, rcu);
 	return 0;
+
+corrupt:
+	kvfree(map);
+	return -EUCLEAN;
+}
+
+/* Extent idx has been copied to vdblk on volume vd_index */
+int advfs_extent_move(struct advfs_inode_info *ii, uint32_t idx,
+    uint32_t vdblk, uint32_t vd_index)
+{
+	struct advfs_xt_map *old = advfs_xt_locked(ii);
+	struct advfs_xt_map *map;
+
+	map = kvmalloc(struct_size(map, e, old->count), GFP_NOFS);
+	if (!map)
+		return -ENOMEM;
+	map->count = old->count;
+	memcpy(map->e, old->e, flex_array_size(map, e, old->count));
+	map->e[idx].vdBlk = vdblk;
+	map->e[idx].vdIndex = vd_index;
+
+	rcu_assign_pointer(ii->xt, map);
+	kvfree_rcu(old, rcu);
+	return 0;
+}
+
+/* Where page fob of the file is. -ENOENT for a hole. */
+int advfs_map_page(struct inode *inode, uint32_t fob,
+    struct advfs_volume **vol_out, uint32_t *vdblk_out)
+{
+	const advfs_kern_extent_t *kxt;
+	uint32_t vd_index = 0;
+
+	rcu_read_lock();
+	kxt = advfs_kern_extent_lookup(rcu_dereference(ADVFS_I(inode)->xt),
+	    fob);
+	if (kxt) {
+		*vdblk_out = kxt->vdBlk + (fob - kxt->bfPage);
+		vd_index = kxt->vdIndex;
+	}
+	rcu_read_unlock();
+	if (!kxt)
+		return -ENOENT;
+
+	*vol_out = advfs_extent_volume(ADVFS_SB(inode->i_sb), vd_index);
+	return *vol_out ? 0 : -EUCLEAN;
+}
+
+/*
+ * Give page fob of the file a block, unless it has one. The block comes from
+ * vol, or from the volume with the most free space if vol is NULL.
+ *
+ * The block is AdvFS-page sized, larger than what a write to one page cache
+ * page covers. With zero set it is cleared on disk before the file refers to
+ * it, so that the rest does not show what was in the block before.
+ *
+ * Returns 1 if the page got a block and 0 if it had one already. May be
+ * called with a folio of the file locked.
+ */
+int advfs_extent_fill(struct inode *inode, uint32_t fob,
+    struct advfs_volume *vol, bool zero)
+{
+	struct super_block *sb = inode->i_sb;
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	bool pick = !vol;
+	uint32_t vdblk;
+	int tries = 2;
+	int err;
+
+	/* Held from the lookup to the insert: page faults come here without
+	 * the inode lock, and two blocks for one page would lose one. */
+	mutex_lock(&ii->xt_lock);
+	if (advfs_kern_extent_lookup(advfs_xt_locked(ii), fob)) {
+		mutex_unlock(&ii->xt_lock);
+		return 0;
+	}
+
+	/* The chosen volume can fill up before the allocation: try twice */
+	do {
+		if (pick)
+			vol = advfs_alloc_pick_volume(sbi);
+		err = IS_ERR(vol) ? PTR_ERR(vol) :
+		    advfs_extent_alloc_vol(sb, vol, NULL, 1, &vdblk);
+	} while (err == -ENOSPC && pick && !IS_ERR(vol) && --tries);
+	if (err)
+		goto out;
+
+	/* If the block held metadata before, buffers for it can still be
+	 * dirty and would be written over the file's data later. */
+	clean_bdev_aliases(vol->bdev, advfs_blk_to_lin(vdblk, sb),
+	    ADVFS_PGSZ >> sb->s_blocksize_bits);
+
+	if (zero)
+		err = blkdev_issue_zeroout(vol->bdev,
+		    (sector_t)vdblk * (ADVFS_PGSZ >> SECTOR_SHIFT),
+		    ADVFS_PGSZ >> SECTOR_SHIFT, GFP_NOFS, 0);
+	if (!err)
+		err = advfs_extent_insert(ii, fob, vdblk, vol->vd_index);
+	if (err)
+		advfs_extent_free_vol(sb, vol, NULL, vdblk, 1);
+	else
+		inode_add_bytes(inode, ADVFS_PGSZ);
+out:
+	mutex_unlock(&ii->xt_lock);
+
+	if (!err) {
+		mark_inode_dirty(inode);
+		return 1;
+	}
+	if (err == -EUCLEAN)
+		advfs_corrupt(sb, "tag %u: extent map is not in order\n",
+		    ii->tag.num);
+	return err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -673,17 +855,17 @@ static int advfs_primary_fill(struct inode *inode, advfs_mcell_t *mc,
 	    sizeof(advfs_mcell_rec_t) + sizeof(advfs_extent_rec_t)) {
 		advfs_extent_rec_t *xr = (advfs_extent_rec_t *)
 		    ((advfs_mcell_rec_t *)xhdr + 1);
-		advfs_kern_extent_t *xt = rcu_dereference_protected(ii->xt,
-		    lockdep_is_held(&ii->xt_lock));
+		const struct advfs_xt_map *map = advfs_xt_locked(ii);
+		uint32_t n = min_t(uint32_t, map ? map->count : 0,
+		    ADVFS_BMT_XTNTS);
 		uint32_t xi;
 
-		xr->firstXtnt.xCnt = ADVFS_W16(
-		    min_t(uint32_t, ii->xt_count, ADVFS_BMT_XTNTS));
-		for (xi = 0; xi < ii->xt_count && xi < ADVFS_BMT_XTNTS; xi++) {
+		xr->firstXtnt.xCnt = ADVFS_W16(n);
+		for (xi = 0; xi < n; xi++) {
 			xr->firstXtnt.bsXA[xi].bfPage =
-			    ADVFS_W32(xt[xi].bfPage);
+			    ADVFS_W32(map->e[xi].bfPage);
 			xr->firstXtnt.bsXA[xi].vdBlk =
-			    ADVFS_W32(xt[xi].vdBlk);
+			    ADVFS_W32(map->e[xi].vdBlk);
 		}
 		if (chain) {
 			xr->chainVdIndex = ADVFS_W32(chain->vd);
@@ -697,17 +879,19 @@ static int advfs_primary_fill(struct inode *inode, advfs_mcell_t *mc,
 
 /* What the map in memory needs beyond the mcell chain that is on disk */
 struct advfs_xtra_plan {
-	struct advfs_cell_ref	tail;	/* last mcell of the chain, if any */
+	struct advfs_cell_ref	tail;	/* last mcell that stays, if any */
+	struct advfs_cell_ref	stale;	/* first mcell that is dropped */
 	bool			rewrite; /* tail gets entries from pos on */
 	uint32_t		pos;	/* first map entry not on disk as is */
-	uint32_t		depth;	/* mcells in the chain */
+	uint32_t		depth;	/* mcells that stay */
 };
 
 /*
- * Compare the mcell chain with xt[0..count). The map only grows at its end,
- * so every mcell but the last one must hold what the map has; the last one
- * may hold less and is then rewritten. Mcells take as many entries as they
- * have on disk, which need not be ADVFS_BMT_XTRA_XTNTS.
+ * Compare the mcell chain with xt[0..count). Mcells take as many entries as
+ * they have on disk, which need not be ADVFS_BMT_XTRA_XTNTS. A map that has
+ * grown at its end only needs the last mcell rewritten. If it has changed
+ * further up, a new chain replaces the old one from the first mcell on that
+ * is different.
  */
 static int advfs_xtra_plan(struct inode *inode, const advfs_kern_extent_t *xt,
     uint32_t count, struct advfs_xtra_plan *plan)
@@ -716,6 +900,7 @@ static int advfs_xtra_plan(struct inode *inode, const advfs_kern_extent_t *xt,
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	struct advfs_cell_ref cur = { ii->xtra_vd, ii->xtra_mcid };
 	advfs_bmt_page_t *bmt;
+	uint32_t depth = 0;
 	int err = 0;
 
 	memset(plan, 0, sizeof(*plan));
@@ -733,7 +918,7 @@ static int advfs_xtra_plan(struct inode *inode, const advfs_kern_extent_t *xt,
 		struct advfs_cell_ref next;
 		uint32_t n, i;
 
-		if (plan->depth++ >= ADVFS_MAX_CHAIN_DEPTH) {
+		if (depth++ >= ADVFS_MAX_CHAIN_DEPTH) {
 			err = -EUCLEAN;
 			break;
 		}
@@ -755,12 +940,14 @@ static int advfs_xtra_plan(struct inode *inode, const advfs_kern_extent_t *xt,
 				break;
 		}
 
-		if (!advfs_cell_set(&next)) {
-			plan->tail = cur;
-			if (i == n && plan->pos + n == count) {
-				plan->pos = count;
-				break;
-			}
+		if (plan->pos == count || (i < n && advfs_cell_set(&next))) {
+			plan->stale = cur;
+			break;
+		}
+		plan->tail = cur;
+		plan->depth = depth;
+		if (i < n || (!advfs_cell_set(&next) &&
+		    plan->pos + n < count && n < ADVFS_BMT_XTRA_XTNTS)) {
 			/* The rewrite takes the whole record area */
 			if ((const uint8_t *)xtra != mc->bsMR0 +
 			    sizeof(advfs_mcell_rec_t) ||
@@ -770,11 +957,9 @@ static int advfs_xtra_plan(struct inode *inode, const advfs_kern_extent_t *xt,
 			plan->rewrite = true;
 			break;
 		}
-		if (i < n) {
-			err = -EUCLEAN;
-			break;
-		}
 		plan->pos += n;
+		if (!advfs_cell_set(&next))
+			break;
 		cur = next;
 	}
 
@@ -953,12 +1138,15 @@ fail:
  * One transaction for everything that makes the inode on disk the inode in
  * memory: the attributes and first map entries in the primary mcell, the
  * new entries of the last chain mcell, and the link to the mcells that
- * advfs_xtra_grow() prepared. The size never gets ahead of the map.
+ * advfs_xtra_grow() prepared, which takes the place of the link to the ones
+ * that are dropped. The size never gets ahead of the map.
  */
 static int advfs_inode_commit(struct inode *inode,
     const struct advfs_xtra_plan *plan, const advfs_kern_extent_t *xt,
     uint32_t n, const struct advfs_cell_ref *grown)
 {
+	/* grown can be empty: then the chain ends where plan->stale was */
+	bool relink = advfs_cell_set(grown) || advfs_cell_set(&plan->stale);
 	struct super_block *sb = inode->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
@@ -968,9 +1156,6 @@ static int advfs_inode_commit(struct inode *inode,
 	struct buffer_head *bh;
 	advfs_bmt_page_t *bmt;
 	int err;
-
-	if (!advfs_cell_set(grown))
-		grown = NULL;
 
 	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
 	if (err)
@@ -992,7 +1177,7 @@ static int advfs_inode_commit(struct inode *inode,
 		goto fail;
 
 	err = advfs_primary_fill(inode, &bmt->bsMCA[ii->primary_mcid.cell],
-	    has_tail ? NULL : grown);
+	    relink && !has_tail ? grown : NULL);
 	if (err)
 		goto fail;
 	advfs_ftx_mark_dirty(&handle, bh);
@@ -1004,7 +1189,8 @@ static int advfs_inode_commit(struct inode *inode,
 	if (err)
 		goto fail;
 
-	if (has_tail && (plan->rewrite || grown)) {
+	if (has_tail && (plan->rewrite || relink)) {
+		struct advfs_cell_ref next;
 		advfs_mcell_t *mc;
 		uint32_t cnt;
 
@@ -1022,16 +1208,19 @@ static int advfs_inode_commit(struct inode *inode,
 		if (!bmt)
 			goto fail;
 
-		/* The mcell is still this file's and still the last one */
+		/* The mcell is still what advfs_xtra_plan() has seen */
 		mc = &bmt->bsMCA[plan->tail.id.cell];
+		next = advfs_xtra_next(mc, &plan->tail);
 		if (mc->tag.num != ii->tag.num || !advfs_xtra_rec(mc, &cnt) ||
-		    mc->nextMCId.page || mc->nextMCId.cell) {
+		    advfs_cell_set(&next) != advfs_cell_set(&plan->stale) ||
+		    next.id.page != plan->stale.id.page ||
+		    next.id.cell != plan->stale.id.cell) {
 			err = -EUCLEAN;
 			goto fail;
 		}
 		if (plan->rewrite)
 			advfs_xtra_fill(mc, xt, n);
-		if (grown) {
+		if (relink) {
 			mc->nextVdIndex = ADVFS_W16(grown->vd);
 			mc->nextMCId = grown->id;
 		}
@@ -1059,6 +1248,7 @@ int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	struct advfs_cell_ref grown = { 0 };
 	struct advfs_xtra_plan plan;
+	const struct advfs_xt_map *map;
 	const advfs_kern_extent_t *xt;
 	uint32_t count, n = 0, i;
 	int err;
@@ -1078,15 +1268,15 @@ int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 		return 0;
 	}
 
-	xt = rcu_dereference_protected(ii->xt, lockdep_is_held(&ii->xt_lock));
-	count = xt ? ii->xt_count : 0;
+	map = advfs_xt_locked(ii);
+	xt = map ? map->e : NULL;
+	count = map ? map->count : 0;
 
 	/* The map on disk has no volume per extent. An extent is read back
 	 * as being on the volume of the mcell that lists it, and new chain
 	 * mcells are only allocated on volume 1. */
 	for (i = 0; i + 1 < count; i++) {
-		if (xt[i].vdBlk == ADVFS_XTNT_TERM ||
-		    xt[i].vdBlk == ADVFS_PERM_HOLE_START ||
+		if (!advfs_vdblk_mapped(xt[i].vdBlk) ||
 		    xt[i].vdIndex == advfs_vol1(ADVFS_SB(sb))->vd_index)
 			continue;
 		pr_warn_ratelimited("tag %u: extent on volume %u is stored as volume %u, unreadable after remount\n",
@@ -1122,9 +1312,17 @@ int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 			    sb->s_id, ii->tag.num);
 		if (err == -ENODATA)
 			err = 0;
-	} else if (advfs_cell_set(&grown) && !advfs_cell_set(&plan.tail)) {
-		ii->xtra_vd = grown.vd;
-		ii->xtra_mcid = grown.id;
+	} else {
+		bool stale = advfs_cell_set(&plan.stale);
+
+		if (!advfs_cell_set(&plan.tail) &&
+		    (stale || advfs_cell_set(&grown))) {
+			ii->xtra_vd = grown.vd;
+			ii->xtra_mcid = grown.id;
+		}
+		if (stale && advfs_xtra_free_chain(sb, &plan.stale, ii->tag))
+			pr_warn_ratelimited("tag %u: replaced extent mcells not freed\n",
+			    sb->s_id, ii->tag.num);
 	}
 	mutex_unlock(&ii->xt_lock);
 
@@ -1176,9 +1374,10 @@ static int advfs_fill_inode(struct inode *inode)
 	const advfs_mcell_rec_t *hdr;
 	const advfs_extent_rec_t *xr;
 	advfs_tag_record_t trec;
+	struct advfs_xt_map *map;
 	advfs_fs_stat_t fst;
 	uint32_t td_page, td_slot;
-	uint32_t total_pages;
+	uint32_t total_pages, mapped_pages, i;
 	int have_fst = 0;
 	int err;
 
@@ -1269,46 +1468,29 @@ static int advfs_fill_inode(struct inode *inode)
 
 	xr = (const advfs_extent_rec_t *)(hdr + 1);
 
-	/* Allocate dynamic extent array for primary entries.
+	/* Allocate the extent map for the primary entries.
 	 * Phase 4.2: use advfs_kern_extent_t with vdIndex from primary_vd.
 	 * Primary mcell extents are always on the primary volume. */
 	{
-		uint32_t prim_cnt = ADVFS_R16(xr->firstXtnt.xCnt);
+		uint32_t prim_cnt = min_t(uint32_t,
+		    ADVFS_R16(xr->firstXtnt.xCnt), ADVFS_BMT_XTNTS);
 		uint32_t xi;
 
-		if (prim_cnt > ADVFS_BMT_XTNTS)
-			prim_cnt = ADVFS_BMT_XTNTS;
-
-		{
-			uint32_t alloc_cnt = max_t(uint32_t, prim_cnt,
-			    ADVFS_BMT_XTNTS);
-			advfs_kern_extent_t *init_xt;
-
-			/* fill_inode is pre-publish (before unlock_new_inode),
-			 * so no concurrent RCU readers exist. Always allocate
-			 * at least ADVFS_BMT_XTNTS (2) slots so the first
-			 * write in advfs_iomap_begin (which populates xt[0]
-			 * and terminator xt[1]) never overflows a 1-slot
-			 * empty-file allocation. */
-			init_xt = kcalloc(alloc_cnt,
-			    sizeof(advfs_kern_extent_t), GFP_NOFS);
-			if (!init_xt) {
-				mutex_unlock(&sbi->scratch_lock);
-				return -ENOMEM;
-			}
-
-			for (xi = 0; xi < prim_cnt; xi++) {
-				init_xt[xi].bfPage =
-				    ADVFS_R32(xr->firstXtnt.bsXA[xi].bfPage);
-				init_xt[xi].vdBlk =
-				    ADVFS_R32(xr->firstXtnt.bsXA[xi].vdBlk);
-				init_xt[xi].vdIndex = ii->primary_vd;
-			}
-
-			rcu_assign_pointer(ii->xt, init_xt);
-			ii->xt_capacity = alloc_cnt;
+		map = kvmalloc(struct_size(map, e, prim_cnt), GFP_NOFS);
+		if (!map) {
+			mutex_unlock(&sbi->scratch_lock);
+			return -ENOMEM;
 		}
-		ii->xt_count = prim_cnt;
+		map->count = prim_cnt;
+		for (xi = 0; xi < prim_cnt; xi++) {
+			map->e[xi].bfPage =
+			    ADVFS_R32(xr->firstXtnt.bsXA[xi].bfPage);
+			map->e[xi].vdBlk =
+			    ADVFS_R32(xr->firstXtnt.bsXA[xi].vdBlk);
+			map->e[xi].vdIndex = ii->primary_vd;
+		}
+		/* From here on evict frees it */
+		rcu_assign_pointer(ii->xt, map);
 	}
 	ii->xtra_vd = 0;
 	ii->xtra_mcid.page = 0;
@@ -1331,7 +1513,7 @@ static int advfs_fill_inode(struct inode *inode)
 
 		/* S1 fix (review): release scratch_lock for chain walk.
 		 * All data from scratch_buf was already copied to locals
-		 * (chain_pg, chain_cell, ii->xt[]). Null pointers to
+		 * (chain_pg, chain_cell, map). Null pointers to
 		 * prevent accidental use of stale scratch_buf. */
 		mutex_unlock(&sbi->scratch_lock);
 		xr = NULL;
@@ -1344,8 +1526,8 @@ static int advfs_fill_inode(struct inode *inode)
 			const advfs_mcell_t *cmc;
 			const advfs_xtra_xt_t *xtra;
 			uint32_t xcnt;
-			uint32_t new_cap, xi;
-			advfs_kern_extent_t *new_xt;
+			uint32_t start, xi;
+			struct advfs_xt_map *bigger;
 			int crc;
 
 			cbmt = kmalloc(sizeof(*cbmt), GFP_NOFS);
@@ -1390,34 +1572,29 @@ static int advfs_fill_inode(struct inode *inode)
 				break;
 			}
 
-			new_cap = ii->xt_count + xcnt;
-			/* krealloc is safe here: fill_inode runs before
-			 * unlock_new_inode(), so no concurrent RCU
-			 * readers exist yet. Post-publish extent growth
-			 * uses kmalloc + rcu_assign_pointer (see
-			 * advfs_kern_extent_add). */
-			new_xt = krealloc(
-			    rcu_dereference_protected(ii->xt, true),
-			    new_cap * sizeof(advfs_kern_extent_t),
-			    GFP_NOFS);
-			if (!new_xt) {
+			/* Nobody else has the inode yet, so the map can
+			 * move without RCU. */
+			start = map->count;
+			bigger = kvrealloc(map, struct_size(map, e,
+			    (size_t)start + xcnt), GFP_NOFS);
+			if (!bigger) {
 				kfree(cbmt);
 				err = -ENOMEM;
 				break;
 			}
-			rcu_assign_pointer(ii->xt, new_xt);
-			ii->xt_capacity = new_cap;
+			map = bigger;
+			map->count = start + xcnt;
+			rcu_assign_pointer(ii->xt, map);
 
 			/* Overflow extents on same vol as the mcell
 			 * (Tru64 convention: overflow mcell and its
 			 * extents live on the same volume). */
 			for (xi = 0; xi < xcnt; xi++) {
-				new_xt[ii->xt_count].bfPage =
-				    ADVFS_R32(xtra->bsXA[xi].bfPage);
-				new_xt[ii->xt_count].vdBlk =
-				    ADVFS_R32(xtra->bsXA[xi].vdBlk);
-				new_xt[ii->xt_count].vdIndex = chain_vd;
-				ii->xt_count++;
+				advfs_kern_extent_t *e = &map->e[start + xi];
+
+				e->bfPage = ADVFS_R32(xtra->bsXA[xi].bfPage);
+				e->vdBlk = ADVFS_R32(xtra->bsXA[xi].vdBlk);
+				e->vdIndex = chain_vd;
 			}
 
 			/* Follow chain: read nextVdIndex for next hop */
@@ -1484,15 +1661,13 @@ static int advfs_fill_inode(struct inode *inode)
 
 	mutex_unlock(&sbi->scratch_lock);
 
-	/* Compute size from extents (used for i_blocks and as fallback) */
-	total_pages = 0;
-	if (ii->xt_count >= 2) {
-		advfs_kern_extent_t *fxt =
-		    rcu_dereference_protected(ii->xt, true);
-		uint32_t last_bf_page = fxt[ii->xt_count - 1].bfPage;
-
-		if (last_bf_page > 0)
-			total_pages = last_bf_page;
+	/* Size and blocks from the extents, the size only as a fallback */
+	total_pages = map->count >= 2 ? map->e[map->count - 1].bfPage : 0;
+	mapped_pages = 0;
+	for (i = 0; i + 1 < map->count; i++) {
+		if (advfs_vdblk_mapped(map->e[i].vdBlk))
+			mapped_pages += map->e[i + 1].bfPage -
+			    map->e[i].bfPage;
 	}
 
 	if (have_fst && advfs_fs_stat_validate(&fst) == ADVFS_E_OK) {
@@ -1503,16 +1678,13 @@ static int advfs_fill_inode(struct inode *inode)
 		i_uid_write(inode, ADVFS_R32(fst.advfs_st_uid));
 		i_gid_write(inode, ADVFS_R32(fst.advfs_st_gid));
 		inode->i_size = (loff_t)ADVFS_R64(fst.advfs_st_size);
+		if (inode->i_size < 0 || inode->i_size > sb->s_maxbytes) {
+			advfs_corrupt(sb, "tag %u: impossible size %lld\n",
+			    ii->tag.num, inode->i_size);
+			return -EUCLEAN;
+		}
 		set_nlink(inode, ADVFS_R32(fst.advfs_st_nlink));
-		inode->i_blocks = total_pages * (ADVFS_PGSZ / 512);
-
-		/* Sanity: warn if i_size exceeds extent-backed storage */
-		if (total_pages > 0 &&
-		    inode->i_size > (loff_t)total_pages * ADVFS_PGSZ)
-			advfs_warn(sb,
-			    "tag %u: i_size %lld > extent end %lld (sparse or corrupt?)\n",
-			    ii->tag.num, inode->i_size,
-			    (loff_t)total_pages * ADVFS_PGSZ);
+		inode->i_blocks = (blkcnt_t)mapped_pages * (ADVFS_PGSZ / 512);
 
 		{
 			uint32_t usec;
@@ -1547,7 +1719,7 @@ static int advfs_fill_inode(struct inode *inode)
 		inode->i_uid = GLOBAL_ROOT_UID;
 		inode->i_gid = GLOBAL_ROOT_GID;
 		inode->i_size = (loff_t)total_pages * ADVFS_PGSZ;
-		inode->i_blocks = total_pages * (ADVFS_PGSZ / 512);
+		inode->i_blocks = (blkcnt_t)mapped_pages * (ADVFS_PGSZ / 512);
 
 		ts = current_time(inode);
 		ts.tv_sec -= ii->tag.num;

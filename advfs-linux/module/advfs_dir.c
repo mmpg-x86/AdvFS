@@ -22,37 +22,17 @@
 static int advfs_read_dir_page(struct inode *dir, uint32_t page_idx,
     void *buf)
 {
-	struct advfs_inode_info *ii = ADVFS_I(dir);
-	struct advfs_sb_info *sbi = ADVFS_SB(dir->i_sb);
-	advfs_kern_extent_t *kxt;
 	struct advfs_volume *vol;
+	uint32_t vdblk;
+	int err;
 
-	rcu_read_lock();
-	kxt = advfs_kern_extent_lookup(rcu_dereference(ii->xt),
-	    READ_ONCE(ii->xt_count), page_idx);
-	if (!kxt) {
-		rcu_read_unlock();
+	err = advfs_map_page(dir, page_idx, &vol, &vdblk);
+	if (err)
+		return err == -ENOENT ? -EIO : err;
+
+	if (vol->io.read(vol->io.ctx, (uint64_t)vdblk * ADVFS_PGSZ, buf,
+	    ADVFS_PGSZ) != ADVFS_E_OK)
 		return -EIO;
-	}
-
-	vol = advfs_extent_volume(sbi, kxt->vdIndex);
-	if (!vol) {
-		rcu_read_unlock();
-		return -EUCLEAN;
-	}
-
-	/* Capture fields before rcu_read_unlock — kxt points into the
-	 * RCU-protected extent array which can be freed after unlock.
-	 * vol comes from stable sbi->vols[] and remains valid. */
-	{
-		uint32_t vdblk = kxt->vdBlk;
-
-		rcu_read_unlock();
-
-		if (vol->io.read(vol->io.ctx,
-		    (uint64_t)vdblk * ADVFS_PGSZ, buf, ADVFS_PGSZ) != ADVFS_E_OK)
-			return -EIO;
-	}
 
 	return 0;
 }
@@ -63,19 +43,15 @@ static int advfs_read_dir_page(struct inode *dir, uint32_t page_idx,
  */
 static uint32_t advfs_dir_page_count(struct advfs_inode_info *ii)
 {
-	advfs_kern_extent_t *xt;
-	uint32_t cnt;
+	const struct advfs_xt_map *map;
+	uint32_t pages = 0;
 
 	rcu_read_lock();
-	xt = rcu_dereference(ii->xt);
-	cnt = READ_ONCE(ii->xt_count);
-	if (xt && cnt >= 2) {
-		uint32_t pages = xt[cnt - 1].bfPage;
-		rcu_read_unlock();
-		return pages;
-	}
+	map = rcu_dereference(ii->xt);
+	if (map && map->count >= 2)
+		pages = READ_ONCE(map->e[map->count - 1].bfPage);
 	rcu_read_unlock();
-	return 0;
+	return pages;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1441,8 +1417,7 @@ int advfs_dir_add_entry(struct inode *dir,
 	uint32_t pad, entry_sz, tag_off;
 	uint32_t pg;
 	uint32_t found_pg = 0, found_off = 0, found_sz = 0;
-	uint32_t found_vdblk = ADVFS_XTNT_TERM;  /* C5 fix (review) */
-	uint32_t found_vd = 0;
+	uint32_t found_vdblk;
 	bool found = false;
 	int err;
 
@@ -1468,26 +1443,12 @@ int advfs_dir_add_entry(struct inode *dir,
 			uint16_t esz  = ADVFS_R16(e->size);
 
 			if (etag == 0 && esz >= entry_sz) {
-				advfs_kern_extent_t *kxt;
-
 				/* C8 fix (review): guard underflow */
 				if (esz > it.offset)
 					continue;
 				found_pg = pg;
 				found_off = it.offset - esz;
 				found_sz = esz;
-				/* R1 fix (review/all): RCU-protect
-				 * extent lookup — writeback can swap
-				 * xt array via kfree_rcu without i_rwsem */
-				rcu_read_lock();
-				kxt = advfs_kern_extent_lookup(
-				    rcu_dereference(dii->xt),
-				    READ_ONCE(dii->xt_count), pg);
-				if (kxt) {
-					found_vdblk = kxt->vdBlk;
-					found_vd = kxt->vdIndex;
-				}
-				rcu_read_unlock();
 				found = true;
 				break;
 			}
@@ -1506,13 +1467,7 @@ int advfs_dir_add_entry(struct inode *dir,
 		struct advfs_volume *vol;
 		uint8_t *ep;
 
-		/* C5 fix (review): validate vdblk before pin */
-		if (found_vdblk == ADVFS_XTNT_TERM ||
-		    found_vdblk == ADVFS_PERM_HOLE_START)
-			return -EUCLEAN;
-
-		vol = advfs_extent_volume(sbi, found_vd);
-		if (!vol)
+		if (advfs_map_page(dir, found_pg, &vol, &found_vdblk))
 			return -EUCLEAN;
 
 		err = advfs_ftx_start(sbi,
@@ -1630,8 +1585,7 @@ int advfs_dir_remove_entry(struct inode *dir,
 	uint32_t npages = advfs_dir_page_count(dii);
 	uint32_t pg;
 	uint32_t found_pg = 0, found_off = 0;
-	uint32_t found_vdblk = ADVFS_XTNT_TERM;  /* C5 fix (review) */
-	uint32_t found_vd = 0;
+	uint32_t found_vdblk;
 	uint32_t found_tag = 0;
 	uint32_t found_seq = 0;
 	uint16_t found_entry_sz = 0;
@@ -1653,8 +1607,6 @@ int advfs_dir_remove_entry(struct inode *dir,
 
 		advfs_dir_iter_init(&it, scan_buf);
 		while ((e = advfs_dir_iter_next(&it)) != NULL) {
-			advfs_kern_extent_t *kxt;
-
 			if (ADVFS_R32(e->tag_num) == 0)
 				continue;
 			if (ADVFS_R16(e->namecount) != (uint16_t)namelen)
@@ -1677,18 +1629,6 @@ int advfs_dir_remove_entry(struct inode *dir,
 				    advfs_dir_entry_tag(e);
 				found_seq = ADVFS_R32(ht->seq);
 			}
-			/* R1 fix (review/all): RCU-protect
-			 * extent lookup — writeback can swap
-			 * xt array via kfree_rcu without i_rwsem */
-			rcu_read_lock();
-			kxt = advfs_kern_extent_lookup(
-			    rcu_dereference(dii->xt),
-			    READ_ONCE(dii->xt_count), pg);
-			if (kxt) {
-				found_vdblk = kxt->vdBlk;
-				found_vd = kxt->vdIndex;
-			}
-			rcu_read_unlock();
 			found = true;
 			break;
 		}
@@ -1698,11 +1638,6 @@ int advfs_dir_remove_entry(struct inode *dir,
 	if (!found)
 		return -ENOENT;
 
-	/* C5 fix (review): validate vdblk before pin */
-	if (found_vdblk == ADVFS_XTNT_TERM ||
-	    found_vdblk == ADVFS_PERM_HOLE_START)
-		return -EUCLEAN;
-
 	/* Phase 2: FTX pin the target dir page and zero tag_num */
 	{
 		struct advfs_ftx_handle handle;
@@ -1711,8 +1646,7 @@ int advfs_dir_remove_entry(struct inode *dir,
 		struct advfs_volume *vol;
 		uint32_t zero = 0;
 
-		vol = advfs_extent_volume(sbi, found_vd);
-		if (!vol)
+		if (advfs_map_page(dir, found_pg, &vol, &found_vdblk))
 			return -EUCLEAN;
 
 		err = advfs_ftx_start(sbi,
@@ -1973,7 +1907,6 @@ static int advfs_dir_init_page(struct inode *inode, struct inode *parent)
 	/* Journal replay of directory entries only knows volume 1, where
 	 * the mcell lives too. */
 	struct advfs_volume *vol = advfs_vol1(ADVFS_SB(sb));
-	advfs_kern_extent_t *xt;
 	advfs_dir_block_t trailer;
 	uint32_t vdblk, off, last;
 	uint16_t free_le;
@@ -1984,26 +1917,11 @@ static int advfs_dir_init_page(struct inode *inode, struct inode *parent)
 	if (!page)
 		return -ENOMEM;
 
-	err = advfs_extent_alloc_vol(sb, vol, NULL, 1, &vdblk);
+	err = advfs_extent_fill(inode, 0, vol, false);
+	if (err >= 0)
+		err = advfs_map_page(inode, 0, &vol, &vdblk);
 	if (err)
 		goto out;
-
-	mutex_lock(&ii->xt_lock);
-	xt = rcu_dereference_protected(ii->xt, lockdep_is_held(&ii->xt_lock));
-	if (WARN_ON_ONCE(!xt || ii->xt_capacity < 2 || ii->xt_count >= 2)) {
-		mutex_unlock(&ii->xt_lock);
-		advfs_extent_free_vol(sb, vol, NULL, vdblk, 1);
-		err = -EUCLEAN;
-		goto out;
-	}
-	xt[0].bfPage = 0;
-	xt[0].vdBlk = vdblk;
-	xt[0].vdIndex = vol->vd_index;
-	xt[1].bfPage = 1;
-	xt[1].vdBlk = ADVFS_XTNT_TERM;
-	xt[1].vdIndex = 0;
-	WRITE_ONCE(ii->xt_count, 2);
-	mutex_unlock(&ii->xt_lock);
 
 	last = advfs_dir_put_entry(page, ".", 1, ii->tag);
 	off = last + advfs_dir_put_entry(page + last, "..", 2,
@@ -2023,7 +1941,6 @@ static int advfs_dir_init_page(struct inode *inode, struct inode *parent)
 	}
 
 	i_size_write(inode, ADVFS_PGSZ);
-	inode->i_blocks = ADVFS_PGSZ / 512;
 out:
 	kfree(page);
 	return err;
@@ -2206,13 +2123,12 @@ static int advfs_dir_set_parent(struct inode *inode,
 	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	const advfs_dir_entry_t *e;
-	advfs_kern_extent_t *kxt;
 	advfs_dir_iter_t it;
-	struct advfs_volume *vol = NULL;
+	struct advfs_volume *vol;
 	struct advfs_ftx_handle child;
 	struct ftx_dir_rec redo;
 	struct buffer_head *bh;
-	uint32_t vdblk = 0, off, size;
+	uint32_t vdblk, off, size;
 	uint16_t size_le;
 	uint8_t *page;
 	int err;
@@ -2221,15 +2137,7 @@ static int advfs_dir_set_parent(struct inode *inode,
 	if (advfs_dir_page_count(ii) == 0)
 		return 0;
 
-	rcu_read_lock();
-	kxt = advfs_kern_extent_lookup(rcu_dereference(ii->xt),
-	    READ_ONCE(ii->xt_count), 0);
-	if (kxt) {
-		vdblk = kxt->vdBlk;
-		vol = advfs_extent_volume(sbi, kxt->vdIndex);
-	}
-	rcu_read_unlock();
-	if (!vol)
+	if (advfs_map_page(inode, 0, &vol, &vdblk))
 		return -EUCLEAN;
 
 	bh = advfs_ftx_pin_page(sbi, handle, vol->bdev, vdblk);
@@ -2445,64 +2353,37 @@ static int advfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 	inode_init_owner(idmap, inode, dir, S_IFLNK | 0777);
 	set_nlink(inode, 1);
 
-	/* Allocate 1 data page and write symlink target */
+	/* Allocate 1 data page and write symlink target. The target is read
+	 * through the page cache, straight from the disk, so it has to be
+	 * there and not only in a buffer. */
 	{
 		struct advfs_volume *vol;
+		loff_t off;
+		void *buf;
 
-		/* R1 fix (review): ENOSPC retry */
-		vol = advfs_alloc_pick_volume(sbi);
-		if (IS_ERR(vol)) {
+		buf = kzalloc(ADVFS_PGSZ, GFP_NOFS);
+		if (!buf) {
 			iput(inode);
-			return PTR_ERR(vol);
+			return -ENOMEM;
 		}
-		err = advfs_extent_alloc_vol(sb, vol, NULL, 1, &new_vdblk);
-		if (err == -ENOSPC) {
-			vol = advfs_alloc_pick_volume(sbi);
-			if (IS_ERR(vol)) {
-				iput(inode);
-				return PTR_ERR(vol);
-			}
-			err = advfs_extent_alloc_vol(sb, vol, NULL,
-			    1, &new_vdblk);
+		memcpy(buf, symname, namelen);
+
+		err = advfs_extent_fill(inode, 0, NULL, false);
+		if (err >= 0)
+			err = advfs_map_page(inode, 0, &vol, &new_vdblk);
+		if (!err) {
+			off = (loff_t)new_vdblk * ADVFS_PGSZ;
+			if (vol->io.write(vol->io.ctx, off, buf,
+			    ADVFS_PGSZ) != ADVFS_E_OK)
+				err = -EIO;
+			else
+				err = sync_blockdev_range(vol->bdev, off,
+				    off + ADVFS_PGSZ - 1);
 		}
+		kfree(buf);
 		if (err) {
 			iput(inode);
 			return err;
-		}
-
-		{
-			struct advfs_inode_info *ii = ADVFS_I(inode);
-
-			mutex_lock(&ii->xt_lock);
-			{
-				advfs_kern_extent_t *sxt =
-				    rcu_dereference_protected(ii->xt,
-				    lockdep_is_held(&ii->xt_lock));
-
-				if (sxt && ii->xt_count < 2) {
-					sxt[0].bfPage = 0;
-					sxt[0].vdBlk = new_vdblk;
-					sxt[0].vdIndex = vol->vd_index;
-					sxt[1].bfPage = 1;
-					sxt[1].vdBlk = ADVFS_XTNT_TERM;
-					sxt[1].vdIndex = 0;
-					WRITE_ONCE(ii->xt_count, 2);
-				}
-			}
-			mutex_unlock(&ii->xt_lock);
-		}
-
-		/* Write target string to data page */
-		{
-			void *buf = kzalloc(ADVFS_PGSZ, GFP_NOFS);
-
-			if (buf) {
-				memcpy(buf, symname, namelen);
-				vol->io.write(vol->io.ctx,
-				    (uint64_t)new_vdblk * ADVFS_PGSZ,
-				    buf, ADVFS_PGSZ);
-				kfree(buf);
-			}
 		}
 	}
 

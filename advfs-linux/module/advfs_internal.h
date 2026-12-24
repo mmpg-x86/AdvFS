@@ -437,28 +437,42 @@ typedef struct {
 } advfs_kern_extent_t;
 
 /*
+ * The extent map of a file: sorted by bfPage, starting at page 0, with holes
+ * as entries of their own (vdBlk == ADVFS_XTNT_TERM) and a last entry that
+ * ends the last run. Readers get the entries and their number with one
+ * pointer, so the two always belong together. A published map is replaced,
+ * not changed, except that the end of its last run can move up.
+ */
+struct advfs_xt_map {
+	struct rcu_head		rcu;
+	uint32_t		count;
+	advfs_kern_extent_t	e[] __counted_by(count);
+};
+
+static inline bool advfs_vdblk_mapped(uint32_t vdblk)
+{
+	return vdblk != ADVFS_XTNT_TERM && vdblk != ADVFS_PERM_HOLE_START;
+}
+
+/*
  * advfs_kern_extent_lookup — find extent covering logical page fob.
  *
  * Returns pointer to the matching entry (so caller can read vdIndex),
  * or NULL if fob is not mapped (hole or beyond EOF).
- * The last entry must be a terminator (vdBlk == ADVFS_XTNT_TERM).
  */
-static inline advfs_kern_extent_t *
-advfs_kern_extent_lookup(advfs_kern_extent_t *xt, uint32_t count,
-    uint32_t fob)
+static inline const advfs_kern_extent_t *
+advfs_kern_extent_lookup(const struct advfs_xt_map *map, uint32_t fob)
 {
 	uint32_t i;
 
-	if (!xt || count < 2)
+	if (!map)
 		return NULL;
 
-	for (i = 0; i + 1 < count; i++) {
-		if (fob >= xt[i].bfPage && fob < xt[i + 1].bfPage) {
-			if (xt[i].vdBlk == ADVFS_XTNT_TERM ||
-			    xt[i].vdBlk == ADVFS_PERM_HOLE_START)
-				return NULL;
-			return &xt[i];
-		}
+	for (i = 0; i + 1 < map->count; i++) {
+		if (fob >= map->e[i].bfPage &&
+		    fob < READ_ONCE(map->e[i + 1].bfPage))
+			return advfs_vdblk_mapped(map->e[i].vdBlk) ?
+			    &map->e[i] : NULL;
 	}
 	return NULL;
 }
@@ -476,13 +490,9 @@ struct advfs_inode_info {
 	uint16_t             xtra_vd;
 	advfs_mcell_id_t     xtra_mcid;
 
-	/* Dynamic extent array (heap-allocated in fill_inode).
-	 * advfs_kern_extent_t carries per-extent vdIndex (DP-4.0-R2).
-	 * Protected by xt_lock for writers, RCU for readers (writeback). */
+	/* Protected by xt_lock for writers, RCU for readers (writeback). */
 	struct mutex         xt_lock;
-	uint32_t             xt_count;
-	uint32_t             xt_capacity;
-	advfs_kern_extent_t __rcu *xt;
+	struct advfs_xt_map __rcu *xt;
 
 	struct inode         vfs_inode;	/* MUST be last */
 };
@@ -490,6 +500,12 @@ struct advfs_inode_info {
 static inline struct advfs_inode_info *ADVFS_I(struct inode *inode)
 {
 	return container_of(inode, struct advfs_inode_info, vfs_inode);
+}
+
+static inline struct advfs_xt_map *advfs_xt_locked(struct advfs_inode_info *ii)
+{
+	return rcu_dereference_protected(ii->xt,
+	    lockdep_is_held(&ii->xt_lock));
 }
 
 /* advfs_log.c — Tru64-compatible operational log */
@@ -780,8 +796,12 @@ int advfs_extent_free(struct super_block *sb,
     uint32_t vdblk, uint32_t count);
 
 /* advfs_inode.c — multi-extent helpers */
-int advfs_kern_extent_add(struct advfs_inode_info *ii,
-    uint32_t fob, uint32_t vdblk, uint32_t vd_index);
+int advfs_extent_fill(struct inode *inode, uint32_t fob,
+    struct advfs_volume *vol, bool zero);
+int advfs_extent_move(struct advfs_inode_info *ii, uint32_t idx,
+    uint32_t vdblk, uint32_t vd_index);
+int advfs_map_page(struct inode *inode, uint32_t fob,
+    struct advfs_volume **vol_out, uint32_t *vdblk_out);
 void advfs_xtra_free(struct super_block *sb, struct advfs_inode_info *ii,
     uint32_t tag_num);
 

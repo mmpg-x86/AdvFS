@@ -533,25 +533,22 @@ restart:
 		    (unsigned long long)inode->i_ino);
 		return -ELOOP;
 	}
-	for (i = 0; i + 1 < ii->xt_count; i++) {
-		advfs_kern_extent_t *xt;
-		advfs_kern_extent_t *kxt;
+	for (i = 0; ; i++) {
+		const struct advfs_xt_map *map = advfs_xt_locked(ii);
+		const advfs_kern_extent_t *kxt;
 		struct advfs_volume *dst;
 		uint32_t src_vdblk, src_bfpage, new_vdblk, count;
 		uint32_t chunk_off, chunk_sz;
 		int err;
 
-		xt = rcu_dereference_protected(ii->xt,
-		    lockdep_is_held(&ii->xt_lock));
-		if (!xt)
+		if (!map || i + 1 >= map->count)
 			break;
 
-		kxt = &xt[i];
+		kxt = &map->e[i];
 		if (kxt->vdIndex != src->vd_index)
 			continue;
 
-		if (kxt->vdBlk == ADVFS_XTNT_TERM ||
-		    kxt->vdBlk == ADVFS_PERM_HOLE_START)
+		if (!advfs_vdblk_mapped(kxt->vdBlk))
 			continue;
 
 		count = kxt[1].bfPage - kxt[0].bfPage;
@@ -623,9 +620,8 @@ restart:
 
 		/* 3. Update extent + free source SBM with ordering */
 		mutex_lock(&ii->xt_lock);
-		xt = rcu_dereference_protected(ii->xt,
-		    lockdep_is_held(&ii->xt_lock));
-		if (!xt || i + 1 >= ii->xt_count) {
+		map = advfs_xt_locked(ii);
+		if (!map || i + 1 >= map->count) {
 			/* Array changed — free dst, restart */
 			mutex_unlock(&ii->xt_lock);
 			advfs_extent_free_vol(sb, dst, NULL,
@@ -634,12 +630,13 @@ restart:
 			goto restart;
 		}
 
-		kxt = &xt[i];
+		kxt = &map->e[i];
 		/* Verify extent hasn't moved — include bfPage to close
 		 * ABA window where truncate+realloc at same index with
 		 * same physical block passes vdBlk/vdIndex check (review) */
 		if (kxt->bfPage != src_bfpage ||
 		    kxt->vdBlk != src_vdblk ||
+		    kxt[1].bfPage - kxt[0].bfPage != count ||
 		    kxt->vdIndex != src->vd_index) {
 			mutex_unlock(&ii->xt_lock);
 			advfs_extent_free_vol(sb, dst, NULL,
@@ -649,8 +646,13 @@ restart:
 		}
 
 		/* Commit: update in-memory extent */
-		kxt->vdBlk = new_vdblk;
-		kxt->vdIndex = dst->vd_index;
+		err = advfs_extent_move(ii, i, new_vdblk, dst->vd_index);
+		if (err) {
+			mutex_unlock(&ii->xt_lock);
+			advfs_extent_free_vol(sb, dst, NULL,
+			    new_vdblk, count);
+			return err;
+		}
 		mark_inode_dirty(inode);
 
 		/*
@@ -1162,20 +1164,14 @@ advfs_balance_one_extent(struct super_block *sb, struct advfs_volume *src,
 			/* Quick check: does this inode have extents on src? */
 			rcu_read_lock();
 			{
-				advfs_kern_extent_t *xt;
-				uint32_t cnt;
+				const struct advfs_xt_map *map;
 
-				/* Read count FIRST, then dereference pointer —
-				 * prevents walking past end of old array if
-				 * xt was krealloc'd (review P2.1). */
-				cnt = READ_ONCE(ii->xt_count);
-				smp_rmb();
-				xt = rcu_dereference(ii->xt);
-				for (j = 0; j + 1 < cnt && xt; j++) {
-					if (xt[j].vdIndex == src->vd_index &&
-					    xt[j].vdBlk != ADVFS_XTNT_TERM &&
-					    xt[j].vdBlk !=
-					    ADVFS_PERM_HOLE_START) {
+				map = rcu_dereference(ii->xt);
+				for (j = 0; map && j + 1 < map->count; j++) {
+					if (map->e[j].vdIndex ==
+					    src->vd_index &&
+					    advfs_vdblk_mapped(
+					    map->e[j].vdBlk)) {
 						has_extent = true;
 						break;
 					}
