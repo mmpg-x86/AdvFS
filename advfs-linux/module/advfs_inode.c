@@ -335,6 +335,12 @@ static int advfs_delete_inode(struct inode *inode)
 	uint32_t n = 0;
 	int err;
 
+	if (S_ISDIR(inode->i_mode)) {
+		err = advfs_log_settle_dirs(ADVFS_SB(inode->i_sb));
+		if (err)
+			return err;
+	}
+
 	mutex_lock(&ii->xt_lock);
 	err = advfs_extent_replace(ii, 0, UINT_MAX, 0, &cut);
 	if (cut)

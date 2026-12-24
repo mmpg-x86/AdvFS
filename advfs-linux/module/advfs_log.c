@@ -75,37 +75,62 @@ log_pg_is_valid(const advfs_log_pg_t *pg)
 /* Log page I/O                                                       */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Read or write count pages of the ring from pg_idx on, which must not reach
+ * beyond its end. A write flushes the device cache before and after.
+ *
+ * Nothing of the log is in the buffer cache, but somebody who reads the device
+ * can bring it into the page cache of the device. Writes drop it from there.
+ */
+static int advfs_log_io(struct advfs_sb_info *sbi, uint32_t pg_idx,
+    advfs_log_pg_t **pgs, uint32_t count, bool write)
+{
+	struct advfs_journal *j = &sbi->journal;
+	struct block_device *bdev = advfs_log_vol(sbi)->bdev;
+	loff_t off = (loff_t)(j->log_blk + pg_idx) * ADVFS_PGSZ;
+	loff_t end = off + (loff_t)count * ADVFS_PGSZ;
+	struct bio *bio;
+	uint32_t i;
+	int err;
+
+	if (pg_idx >= j->log_pg_count || count > j->log_pg_count - pg_idx ||
+	    end > bdev_nr_bytes(bdev))
+		return -EIO;
+
+	bio = bio_alloc(bdev, count, write ? REQ_OP_WRITE | REQ_SYNC |
+	    REQ_META | REQ_PREFLUSH | REQ_FUA : REQ_OP_READ | REQ_META,
+	    GFP_NOFS);
+	bio->bi_iter.bi_sector = off >> SECTOR_SHIFT;
+	for (i = 0; i < count; i++)
+		__bio_add_page(bio, virt_to_page(pgs[i]), ADVFS_PGSZ,
+		    offset_in_page(pgs[i]));
+	err = submit_bio_wait(bio);
+	bio_put(bio);
+	if (write)
+		invalidate_inode_pages2_range(bdev->bd_mapping,
+		    off >> PAGE_SHIFT, (end - 1) >> PAGE_SHIFT);
+	return err ? -EIO : 0;
+}
+
+/* Read a page as it is on disk */
+int advfs_log_read_raw(struct advfs_sb_info *sbi, uint32_t pg_idx,
+    advfs_log_pg_t *pg_out)
+{
+	return advfs_log_io(sbi, pg_idx, &pg_out, 1, false);
+}
+
+/* Read a page with a record. -EUCLEAN if it is not one. */
 int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
     advfs_log_pg_t *pg_out)
 {
-	struct advfs_volume *lv = advfs_log_vol(sbi);
-	uint64_t off = (uint64_t)(sbi->journal.log_blk + pg_idx) * ADVFS_PGSZ;
-	int rc;
+	int err = advfs_log_read_raw(sbi, pg_idx, pg_out);
 
-	rc = lv->io.read(lv->io.ctx, off, pg_out, sizeof(*pg_out));
-	if (rc != ADVFS_E_OK)
-		return -EIO;
-
+	if (err)
+		return err;
 	if (!log_pg_is_valid(pg_out))
 		return -EUCLEAN;
 
 	advfs_log_restore_pg(pg_out);
-	return 0;
-}
-
-static int advfs_log_write_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
-    advfs_log_pg_t *pg)
-{
-	struct advfs_volume *lv = advfs_log_vol(sbi);
-	uint64_t off = (uint64_t)(sbi->journal.log_blk + pg_idx) * ADVFS_PGSZ;
-
-	advfs_log_make_pg_safe(pg);
-
-	if (!lv->io.write)
-		return -EIO;
-	if (lv->io.write(lv->io.ctx, off, pg, sizeof(*pg)) != ADVFS_E_OK)
-		return -EIO;
-
 	return 0;
 }
 
@@ -116,7 +141,6 @@ static int advfs_log_write_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
 int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 {
 	struct advfs_journal *j = &sbi->journal;
-	struct advfs_volume *lv = advfs_log_vol(sbi);
 	advfs_log_pg_t *pg;
 	uint32_t p;
 	uint32_t highest_lsn = 0;
@@ -129,10 +153,9 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 	 * Raw read (not log_read_page) because the clean marker has
 	 * pgSafe=DIRTY and would fail safe-page validation. */
 	{
-		uint64_t off = (uint64_t)j->log_blk * ADVFS_PGSZ;
-		int rc = lv->io.read(lv->io.ctx, off, pg, sizeof(*pg));
+		int rc = advfs_log_read_raw(sbi, 0, pg);
 
-		if (rc == ADVFS_E_OK &&
+		if (rc == 0 &&
 		    pg->hdr.curLastRec == (int16_t)-1 &&
 		    pg->hdr.pgType == ADVFS_PGT_FTXLOG &&
 		    pg->hdr.pgSafe == ADVFS_LOG_DIRTY) {
@@ -148,10 +171,7 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 
 	/* Dirty log — scan for actual tail and track highest LSN */
 	for (p = 0; p < j->log_pg_count; p++) {
-		uint64_t off = (uint64_t)(j->log_blk + p) * ADVFS_PGSZ;
-		int rc = lv->io.read(lv->io.ctx, off, pg, sizeof(*pg));
-
-		if (rc != ADVFS_E_OK || !log_pg_is_valid(pg)) {
+		if (advfs_log_read_raw(sbi, p, pg) || !log_pg_is_valid(pg)) {
 			*tail_out = p;
 			j->next_lsn = highest_lsn + 1;
 			if (j->next_lsn == 0)
@@ -174,13 +194,30 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 }
 
 /* ------------------------------------------------------------------ */
-/* Record writing                                                     */
+/* Commit and checkpoint                                              */
 /* ------------------------------------------------------------------ */
 
 /*
- * Flush every volume: a transaction can change metadata on any of them, and
- * a commit record states which earlier commits are on disk (stable_lsn).
+ * A commit writes the records of one transaction to the log and waits until
+ * they are on stable storage. The pages that the transaction changed stay in
+ * the buffer cache, from where they get to the disk at any later time and in
+ * any order. A checkpoint writes all of them.
+ *
+ * Every commit record has the LSN up to which commits have their pages on
+ * disk (stable_lsn). Recovery replays the ones behind it, so their records
+ * must stay in the log: before the ring gets there, there is a checkpoint.
+ *
+ * Replay puts old contents over newer ones until it is through. That is safe
+ * for metadata that stays metadata of the same kind. Where it does not, or
+ * where a record can only be understood in the state it was written in, the
+ * change has to wait for a checkpoint: see advfs_log_settle_dirs() and
+ * meta_grow().
  */
+
+/* Pages of the largest transaction, with its commit record */
+#define LOG_TXN_PAGES	(FTX_MAX_RECORDS + 1)
+
+/* Write out every page that commits have changed, on all volumes */
 static int advfs_log_flush(struct advfs_sb_info *sbi)
 {
 	uint32_t i;
@@ -196,90 +233,16 @@ static int advfs_log_flush(struct advfs_sb_info *sbi)
 	return err;
 }
 
-/*
- * Internal: write one log record. Caller MUST hold j->log_lock.
- * The flush_after parameter triggers io->flush before returning.
- */
-static int
-advfs_log_write_record_locked(struct advfs_sb_info *sbi,
-    uint32_t txn_id, uint32_t agent_id,
-    const void *data, uint32_t data_len, bool is_redo,
-    bool flush_after)
-{
-	struct advfs_journal *j = &sbi->journal;
-	advfs_log_pg_t *pg;
-	uint32_t payload_words, total_words;
-	uint32_t *dest;
-	int err;
-
-	if (!j->active)
-		return 0;
-
-	payload_words = 2 + (data_len + 3) / 4;
-	total_words = ADVFS_LOG_REC_HDR_WORDS + payload_words;
-
-	if (total_words > ADVFS_DATA_WORDS_PG) {
-		ADVFS_ASSERT(0);
-		return -EINVAL;
-	}
-
-	pg = kmalloc(sizeof(*pg), GFP_NOFS);
-	if (!pg)
-		return -ENOMEM;
-
-	memset(pg, 0, sizeof(*pg));
-	pg->hdr.thisPageLSN.num = j->next_lsn;
-	pg->hdr.pgType = ADVFS_PGT_FTXLOG;
-	pg->hdr.curLastRec = 0;
-
-	{
-		advfs_log_rec_hdr_t *rh =
-		    (advfs_log_rec_hdr_t *)&pg->data[0];
-
-		memset(rh, 0, sizeof(*rh));
-		rh->wordCnt = total_words;
-		rh->clientWordCnt = payload_words;
-		rh->lsn.num = j->next_lsn;
-		rh->segment = 0;
-	}
-
-	dest = &pg->data[ADVFS_LOG_REC_HDR_WORDS];
-	dest[0] = agent_id;
-	dest[1] = is_redo ? 1 : 0;
-	if (data_len > 0)
-		memcpy(&dest[2], data, data_len);
-
-	pg->hdr.curLastRec = 0;
-	pg->trlr.pgType = ADVFS_PGT_FTXLOG;
-
-	j->next_lsn++;
-
-	err = advfs_log_write_page(sbi, j->tail_pg, pg);
-	j->tail_pg = (j->tail_pg + 1) % j->log_pg_count;
-
-	if (flush_after && !err)
-		err = advfs_log_flush(sbi);
-
-	kfree(pg);
-	return err;
-}
-
-/*
- * advfs_log_write_record -- public wrapper, acquires log_lock.
- * Used by standalone callers (not ftx_done root commit).
- */
-int advfs_log_write_record(struct advfs_sb_info *sbi,
-    uint32_t txn_id, uint32_t agent_id,
-    const void *data, uint32_t data_len, bool is_redo,
-    bool flush_after)
+/* Caller holds log_lock: all pages up to commit_lsn are in the buffer cache */
+static int advfs_log_checkpoint(struct advfs_sb_info *sbi)
 {
 	struct advfs_journal *j = &sbi->journal;
 	int err;
 
-	mutex_lock(&j->log_lock);
-	err = advfs_log_write_record_locked(sbi, txn_id, agent_id,
-	    data, data_len, is_redo, flush_after);
-	mutex_unlock(&j->log_lock);
+	lockdep_assert_held(&j->log_lock);
+	err = advfs_log_flush(sbi);
+	if (!err)
+		j->stable_lsn = j->commit_lsn;
 	return err;
 }
 
@@ -299,63 +262,177 @@ static void advfs_log_abort(struct advfs_sb_info *sbi)
 	WRITE_ONCE(j->failed, true);
 }
 
-/*
- * Internal: write commit sentinel. Caller MUST hold j->log_lock.
- * Flushes to stable storage.
- */
-static int
-advfs_log_write_commit_locked(struct advfs_sb_info *sbi, uint32_t txn_id,
-    uint32_t first_lsn)
+/* Pages of the log that recovery would read if the system stopped now */
+static uint32_t advfs_log_used(const struct advfs_journal *j)
 {
-	struct advfs_journal *j = &sbi->journal;
-	uint32_t commit_data[ADVFS_LOG_COMMIT_WORDS];
-	int err;
-
-	if (!j->active)
-		return 0;
-
-	commit_data[0] = txn_id;
-	commit_data[1] = 0xFFFFFFFFU;
-	commit_data[2] = j->stable_lsn;
-	commit_data[3] = first_lsn;
-
-	err = advfs_log_write_record_locked(sbi, txn_id, 0,
-	    commit_data, sizeof(commit_data), true, true);
-	if (err)
-		return err;
-
-	/* The pages of every earlier commit were dirty before this flush
-	 * started (advfs_log_commit_transaction), so they are on disk now.
-	 * The pages of this commit are not. */
-	j->stable_lsn = j->commit_lsn;
-	j->commit_lsn = j->next_lsn - 1;
-	return 0;
+	return j->next_lsn - 1 - j->disk_stable_lsn;
 }
 
-int advfs_log_write_commit(struct advfs_sb_info *sbi, uint32_t txn_id)
+/* The log page for one record. Free it with kfree(). */
+static advfs_log_pg_t *advfs_log_page(uint32_t lsn, uint32_t agent_id,
+    const void *data, uint32_t data_len)
+{
+	uint32_t payload_words = 2 + (data_len + 3) / 4;
+	uint32_t total_words = ADVFS_LOG_REC_HDR_WORDS + payload_words;
+	advfs_log_rec_hdr_t *rh;
+	advfs_log_pg_t *pg;
+	uint32_t *dest;
+
+	if (WARN_ON_ONCE(total_words > ADVFS_DATA_WORDS_PG))
+		return ERR_PTR(-EINVAL);
+	pg = kzalloc(sizeof(*pg), GFP_NOFS);
+	if (!pg)
+		return ERR_PTR(-ENOMEM);
+
+	pg->hdr.thisPageLSN.num = lsn;
+	pg->hdr.pgType = ADVFS_PGT_FTXLOG;
+	pg->hdr.curLastRec = 0;
+	pg->trlr.pgType = ADVFS_PGT_FTXLOG;
+
+	rh = (advfs_log_rec_hdr_t *)&pg->data[0];
+	rh->wordCnt = total_words;
+	rh->clientWordCnt = payload_words;
+	rh->lsn.num = lsn;
+
+	dest = &pg->data[ADVFS_LOG_REC_HDR_WORDS];
+	dest[0] = agent_id;
+	dest[1] = 1;		/* redo */
+	if (data_len > 0)
+		memcpy(&dest[2], data, data_len);
+
+	advfs_log_make_pg_safe(pg);
+	return pg;
+}
+
+/* Write count pages to the ring from tail_pg on */
+static int advfs_log_append(struct advfs_sb_info *sbi, advfs_log_pg_t **pgs,
+    uint32_t count)
 {
 	struct advfs_journal *j = &sbi->journal;
+	uint32_t n = min(count, j->log_pg_count - j->tail_pg);
 	int err;
 
-	mutex_lock(&j->log_lock);
-	err = j->failed ? -EIO :
-	    advfs_log_write_commit_locked(sbi, txn_id, j->next_lsn);
-	if (err == -EIO)
-		advfs_log_abort(sbi);
-	mutex_unlock(&j->log_lock);
+	err = advfs_log_io(sbi, j->tail_pg, pgs, n, true);
+	if (!err && n < count)
+		err = advfs_log_io(sbi, 0, pgs + n, count - n, true);
 	return err;
 }
 
 /*
- * advfs_log_commit_transaction -- batch-write all records + commit + flush.
- *
- * Holds log_lock across the entire sequence to prevent interleaving
- * between concurrent ftx_done calls (review R2 fix). The lock scope is
- * entirely within this function — callers never manage log_lock.
+ * What a transaction refers to is on disk before its commit record: data
+ * that went to other volumes can still be in their caches. The caller holds
+ * log_lock, which keeps them open.
+ */
+static int advfs_log_flush_others(struct advfs_sb_info *sbi)
+{
+	struct advfs_volume *lv = advfs_log_vol(sbi);
+	uint32_t i;
+
+	for (i = 1; i <= sbi->max_vd_index; i++) {
+		struct advfs_volume *vol = advfs_extent_volume(sbi, i);
+
+		if (vol && vol != lv && vol->io.flush &&
+		    blkdev_issue_flush(vol->bdev))
+			return -EIO;
+	}
+	return 0;
+}
+
+/* Write the records of a transaction and its commit record */
+static int advfs_log_write_txn(struct advfs_sb_info *sbi, uint32_t txn_id,
+    const struct advfs_ftx_rec *records, uint32_t nr_records)
+{
+	struct advfs_journal *j = &sbi->journal;
+	uint32_t commit_data[ADVFS_LOG_COMMIT_WORDS];
+	uint32_t i, n = 0, count = 0;
+	uint32_t stable = j->stable_lsn;
+	advfs_log_pg_t **pgs, *pg;
+	int err = 0;
+
+	pgs = kcalloc(LOG_TXN_PAGES, sizeof(*pgs), GFP_NOFS);
+	if (!pgs)
+		return -ENOMEM;
+
+	/* Only redo: nothing of a transaction is written to its place before
+	 * it is committed, so there is nothing to undo after a crash */
+	for (i = 0; i < nr_records; i++) {
+		if (!records[i].redo_data)
+			continue;
+		pg = advfs_log_page(j->next_lsn + n, records[i].agent_id,
+		    records[i].redo_data, records[i].redo_len);
+		if (IS_ERR(pg)) {
+			err = PTR_ERR(pg);
+			goto out;
+		}
+		pgs[n++] = pg;
+	}
+
+	commit_data[0] = txn_id;
+	commit_data[1] = 0xFFFFFFFFU;
+	commit_data[2] = stable;
+	commit_data[3] = j->next_lsn;
+	pg = advfs_log_page(j->next_lsn + n, 0, commit_data,
+	    sizeof(commit_data));
+	if (IS_ERR(pg)) {
+		err = PTR_ERR(pg);
+		goto out;
+	}
+	pgs[n++] = pg;
+	count = n;
+
+	err = advfs_log_flush_others(sbi);
+	if (!err)
+		err = advfs_log_append(sbi, pgs, count);
+	if (err)
+		goto out;
+
+	j->tail_pg = (j->tail_pg + count) % j->log_pg_count;
+	j->next_lsn += count;
+	j->commit_lsn = j->next_lsn - 1;
+	j->disk_stable_lsn = stable;
+out:
+	for (i = 0; i < n; i++)
+		kfree(pgs[i]);
+	kfree(pgs);
+	return err;
+}
+
+/* Make sure that count more pages do not reach the records that recovery
+ * needs */
+static int advfs_log_make_room(struct advfs_sb_info *sbi, uint32_t count)
+{
+	struct advfs_journal *j = &sbi->journal;
+	int err;
+
+	if (advfs_log_used(j) + count <= j->log_pg_count / 4 * 3)
+		return 0;
+
+	err = advfs_log_checkpoint(sbi);
+	if (err)
+		return err;
+
+	/* The next commit record tells recovery about the checkpoint. If the
+	 * log is so small that the records in front of it could be
+	 * overwritten before it is complete, an empty one goes first. */
+	if (advfs_log_used(j) + count > j->log_pg_count) {
+		err = advfs_log_write_txn(sbi, 0, NULL, 0);
+		if (err)
+			return err;
+	}
+	if (advfs_log_used(j) + count > j->log_pg_count) {
+		pr_err_ratelimited("the log has %u pages, a transaction needs %u\n",
+		    sbi->sb->s_id, j->log_pg_count, count);
+		return -ENOSPC;
+	}
+	return 0;
+}
+
+/*
+ * advfs_log_commit_transaction -- write all records and the commit record.
  *
  * apply() puts the pages of the transaction into the buffer cache. It runs
- * under log_lock, so that the flush of the next commit covers them: recovery
- * relies on that to tell which commits it must not replay.
+ * under log_lock, so that a checkpoint covers the pages of every commit
+ * before it.
  */
 int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
     uint32_t txn_id,
@@ -363,8 +440,9 @@ int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
     void (*apply)(struct advfs_ftx_slot *slot), struct advfs_ftx_slot *slot)
 {
 	struct advfs_journal *j = &sbi->journal;
-	uint32_t i, first_lsn;
-	int err = 0;
+	uint32_t i, count = 1;
+	bool dir = false;
+	int err;
 
 	/* Also when the log is closed already, during unmount */
 	if (READ_ONCE(j->failed))
@@ -374,33 +452,44 @@ int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
 		return 0;
 	}
 
+	for (i = 0; i < nr_records; i++) {
+		if (!records[i].redo_data)
+			continue;
+		count++;
+		dir |= advfs_agent_is_dir(records[i].agent_id);
+	}
+
 	mutex_lock(&j->log_lock);
-	if (READ_ONCE(j->failed)) {
-		mutex_unlock(&j->log_lock);
-		return -EIO;
-	}
-	first_lsn = j->next_lsn;
-
-	for (i = 0; i < nr_records && !err; i++) {
-		if (records[i].redo_data)
-			err = advfs_log_write_record_locked(sbi, txn_id,
-			    records[i].agent_id,
-			    records[i].redo_data, records[i].redo_len,
-			    true, false);
-		if (!err && records[i].undo_data)
-			err = advfs_log_write_record_locked(sbi, txn_id,
-			    records[i].agent_id,
-			    records[i].undo_data, records[i].undo_len,
-			    false, false);
-	}
-
+	err = j->failed ? -EIO : advfs_log_make_room(sbi, count);
 	if (!err)
-		err = advfs_log_write_commit_locked(sbi, txn_id, first_lsn);
-	if (!err)
+		err = advfs_log_write_txn(sbi, txn_id, records, nr_records);
+	if (!err) {
+		if (dir)
+			j->dir_lsn = j->commit_lsn;
 		apply(slot);
-	else if (err == -EIO)
+	} else if (err == -EIO) {
 		advfs_log_abort(sbi);
+	}
+	mutex_unlock(&j->log_lock);
+	return err;
+}
 
+/*
+ * Before the blocks of a directory are freed. Replaying a name writes to the
+ * page of the directory that the name was in. By then the page can have data
+ * of a file, or belong to a new directory with the same tag, so records of
+ * names must not be replayed any more once the directory is gone.
+ */
+int advfs_log_settle_dirs(struct advfs_sb_info *sbi)
+{
+	struct advfs_journal *j = &sbi->journal;
+	int err = 0;
+
+	mutex_lock(&j->log_lock);
+	if (j->failed)
+		err = -EIO;
+	else if (j->active && j->dir_lsn > j->stable_lsn)
+		err = advfs_log_checkpoint(sbi);
 	mutex_unlock(&j->log_lock);
 	return err;
 }
@@ -417,30 +506,15 @@ int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
 static int advfs_log_zero_extent(struct advfs_volume *lv, uint32_t log_blk,
     uint32_t log_pgs)
 {
-	advfs_log_pg_t *pg;
-	uint32_t p;
-	int err = 0;
+	const uint32_t secs = ADVFS_PGSZ >> SECTOR_SHIFT;
 
 	if (!lv->io.write)
 		return -EIO;
-
-	pg = kzalloc(sizeof(*pg), GFP_KERNEL);
-	if (!pg)
-		return -ENOMEM;
-
-	for (p = 0; p < log_pgs; p++) {
-		if (lv->io.write(lv->io.ctx,
-		    (uint64_t)(log_blk + p) * ADVFS_PGSZ,
-		    pg, sizeof(*pg)) != ADVFS_E_OK) {
-			err = -EIO;
-			break;
-		}
-	}
-	kfree(pg);
-
-	if (!err && lv->io.flush && lv->io.flush(lv->io.ctx) != ADVFS_E_OK)
-		err = -EIO;
-	return err;
+	if (blkdev_issue_zeroout(lv->bdev, (sector_t)log_blk * secs,
+	    (sector_t)log_pgs * secs, GFP_KERNEL, 0) ||
+	    blkdev_issue_flush(lv->bdev))
+		return -EIO;
+	return 0;
 }
 
 /*
@@ -608,17 +682,18 @@ init_state:
 	/* Recovery moves these past the records it finds */
 	j->commit_lsn = j->next_lsn - 1;
 	j->stable_lsn = j->commit_lsn;
+	j->disk_stable_lsn = j->commit_lsn;
 	return rc;
 }
 
-/* Take the pages of all commits to disk */
+/* Take the pages of all commits to disk, and all else that was written */
 int advfs_log_sync(struct advfs_sb_info *sbi)
 {
 	struct advfs_journal *j = &sbi->journal;
 	int err;
 
 	mutex_lock(&j->log_lock);
-	err = j->failed ? -EIO : j->active ? advfs_log_flush(sbi) : 0;
+	err = j->failed ? -EIO : j->active ? advfs_log_checkpoint(sbi) : 0;
 	mutex_unlock(&j->log_lock);
 	return err;
 }
@@ -626,42 +701,28 @@ int advfs_log_sync(struct advfs_sb_info *sbi)
 void advfs_log_shutdown(struct advfs_sb_info *sbi)
 {
 	struct advfs_journal *j = &sbi->journal;
-	struct advfs_volume *lv;
 	advfs_log_pg_t *pg;
 
-	if (!j->active)
+	if (!j->active || j->failed || !advfs_log_vol(sbi)->io.write)
 		return;
 
-	lv = advfs_log_vol(sbi);
-
-	/* Write clean shutdown marker to PAGE 0 (not tail_pg).
-	 * This invalidates the entire log — on next mount, find_tail
-	 * sees curLastRec=-1 at page 0 and returns tail=0 immediately.
-	 *
-	 * Writing to tail_pg left stale valid pages from previous sessions,
-	 * causing find_tail to advance past the log extent after ~80-100
-	 * mount cycles → panic on unmapped I/O. */
+	/* The marker always goes to page 0, where advfs_log_find_tail() looks
+	 * first. The pages behind it keep their records, which do not matter
+	 * any more: the LSN of the marker is above all of theirs, and records
+	 * after it start with page 0 again. */
 	pg = kzalloc(sizeof(*pg), GFP_KERNEL);
-	if (pg) {
-		uint64_t off = (uint64_t)j->log_blk * ADVFS_PGSZ;
+	if (!pg)
+		return;
+	pg->hdr.thisPageLSN.num = j->next_lsn;
+	pg->hdr.pgType = ADVFS_PGT_FTXLOG;
+	pg->hdr.curLastRec = -1;	/* empty = clean */
+	pg->trlr.pgType = ADVFS_PGT_FTXLOG;
+	/* No advfs_log_make_pg_safe(): this tells it from a record */
+	pg->hdr.pgSafe = ADVFS_LOG_DIRTY;
 
-		pg->hdr.thisPageLSN.num = j->next_lsn;
-		pg->hdr.pgType = ADVFS_PGT_FTXLOG;
-		pg->hdr.pgSafe = ADVFS_LOG_DIRTY;
-		pg->hdr.curLastRec = -1;	/* empty = clean */
-		pg->trlr.pgType = ADVFS_PGT_FTXLOG;
-
-		/* Write DIRECTLY via io.write — do NOT use advfs_log_write_page
-		 * which calls make_pg_safe, overwriting pgSafe from DIRTY to
-		 * CLEAN and stamping sector LSNs. The clean marker MUST have
-		 * pgSafe=DIRTY so find_tail's raw read recognizes it as a
-		 * shutdown marker, not a valid log page. */
-		/* The marker says that no record is needed any more, so the
-		 * pages of the last commits go to disk ahead of it. */
-		if (lv->io.write && !j->failed && !advfs_log_flush(sbi))
-			lv->io.write(lv->io.ctx, off, pg, sizeof(*pg));
-		if (lv->io.flush)
-			lv->io.flush(lv->io.ctx);
-		kfree(pg);
-	}
+	/* It says that no record is needed any more */
+	if (advfs_log_flush(sbi) || advfs_log_io(sbi, 0, &pg, 1, true))
+		pr_err("the log is not marked clean, the next mount replays it\n",
+		    sbi->sb->s_id);
+	kfree(pg);
 }

@@ -369,6 +369,9 @@ struct advfs_sb_info {
 		uint32_t	commit_lsn;	/* LSN of the last commit record */
 		uint32_t	stable_lsn;	/* commits up to this LSN have
 						 * all their pages on disk */
+		uint32_t	disk_stable_lsn; /* what the last commit
+						 * record on disk says */
+		uint32_t	dir_lsn;	/* last commit with names */
 		struct mutex	log_lock;	/* DP-2.L level 3: serializes log */
 		bool		active;		/* true if journal initialized */
 		bool		failed;		/* a commit may be on disk without
@@ -604,16 +607,20 @@ static inline bool advfs_cell_set(const struct advfs_cell_ref *c)
 int advfs_log_init(struct advfs_sb_info *sbi);
 void advfs_log_shutdown(struct advfs_sb_info *sbi);
 int advfs_log_sync(struct advfs_sb_info *sbi);
-int advfs_log_write_record(struct advfs_sb_info *sbi,
-    uint32_t txn_id, uint32_t agent_id,
-    const void *data, uint32_t data_len, bool is_redo,
-    bool flush_after);
-int advfs_log_write_commit(struct advfs_sb_info *sbi, uint32_t txn_id);
+int advfs_log_settle_dirs(struct advfs_sb_info *sbi);
 int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
     uint32_t txn_id,
     const struct advfs_ftx_rec *records, uint32_t nr_records,
     void (*apply)(struct advfs_ftx_slot *slot), struct advfs_ftx_slot *slot);
+/* Records about names in directories. Replay does them last: they need the
+ * final extent maps, and nothing else needs them. */
+static inline bool advfs_agent_is_dir(uint32_t agent_id)
+{
+	return agent_id == FTA_FS_INSERT_V1 || agent_id == FTA_FS_REMOVE_V1;
+}
 int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out);
+int advfs_log_read_raw(struct advfs_sb_info *sbi, uint32_t pg_idx,
+    advfs_log_pg_t *pg_out);
 int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
     advfs_log_pg_t *pg_out);
 void advfs_log_make_pg_safe(advfs_log_pg_t *pg);

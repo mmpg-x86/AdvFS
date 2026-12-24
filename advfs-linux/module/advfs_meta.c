@@ -683,6 +683,13 @@ static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf)
 	if (page >= META_MAX_PAGES || !vol->io.write || !vol->io.flush)
 		return -ENOSPC;
 	count = min(count, META_MAX_PAGES - page);
+
+	/* Replay reads the map after each of its cells. That only works if
+	 * there is one change of the map to replay, not two. */
+	err = advfs_log_sync(sbi);
+	if (err)
+		return err;
+
 	while ((err = advfs_extent_take(vol, count, &blk)) == -ENOSPC &&
 	    count > 1)
 		count /= 2;

@@ -144,22 +144,12 @@ static int advfs_sync_fs(struct super_block *sb, int wait)
 	if (advfs_is_shutdown(sb))
 		return -EIO;
 
-	/* Flush iomap dirty pages first, then block device buffers */
-	if (wait) {
-		uint32_t i;
+	if (!wait)
+		return 0;
 
-		sync_inodes_sb(sb);
-		/* Sync all mounted volumes */
-		for (i = 0; i < sbi->max_vd_index; i++) {
-			struct advfs_volume *vol = &sbi->vols[i];
-
-			/* One that is being emptied still has data */
-			if ((vol->state == ADVFS_VDS_ACTIVE ||
-			    vol->state == ADVFS_VDS_DRAINING) && vol->bdev)
-				sync_blockdev(vol->bdev);
-		}
-	}
-	return 0;
+	/* This also flushes the device caches */
+	sync_inodes_sb(sb);
+	return advfs_log_sync(sbi);
 }
 
 /*

@@ -15,9 +15,6 @@
 
 #include "advfs_internal.h"
 
-#define RECOVERY_MAX_TXNS	1000
-#define RECOVERY_MAX_RECS	4000
-
 /* ------------------------------------------------------------------ */
 /* Recovery record and transaction structures                         */
 /* ------------------------------------------------------------------ */
@@ -43,6 +40,7 @@ struct advfs_txn_scan {
 struct advfs_log_scan {
 	struct advfs_txn_scan *txns;
 	uint32_t nr_txns;
+	uint32_t max_txns;
 	uint32_t highest_lsn;
 	uint32_t stable_lsn;	/* from the newest commit record */
 };
@@ -77,12 +75,7 @@ advfs_log_is_clean_shutdown(struct advfs_sb_info *sbi)
 	 * We need to check the page AT tail_pg with a raw read.
 	 */
 	{
-		uint64_t off = (uint64_t)(j->log_blk + j->tail_pg) *
-		    ADVFS_PGSZ;
-		int rc;
-
-		rc = advfs_log_vol(sbi)->io.read(advfs_log_vol(sbi)->io.ctx, off, pg, sizeof(*pg));
-		if (rc == ADVFS_E_OK) {
+		if (advfs_log_read_raw(sbi, j->tail_pg, pg) == 0) {
 			/* Clean shutdown marker: curLastRec == -1 and
 			 * pgType == FTXLOG */
 			if (pg->hdr.curLastRec == (int16_t)-1 &&
@@ -93,11 +86,7 @@ advfs_log_is_clean_shutdown(struct advfs_sb_info *sbi)
 
 	/* Also check page 0 for freshly initialized log */
 	if (!clean && j->tail_pg == 0) {
-		uint64_t off = (uint64_t)j->log_blk * ADVFS_PGSZ;
-		int rc;
-
-		rc = advfs_log_vol(sbi)->io.read(advfs_log_vol(sbi)->io.ctx, off, pg, sizeof(*pg));
-		if (rc == ADVFS_E_OK) {
+		if (advfs_log_read_raw(sbi, 0, pg) == 0) {
 			if (pg->hdr.curLastRec == (int16_t)-1 &&
 			    pg->hdr.thisPageLSN.num == 0)
 				clean = true;
@@ -119,7 +108,7 @@ create_txn(struct advfs_log_scan *scan, uint32_t txn_id)
 {
 	uint32_t i;
 
-	if (scan->nr_txns >= RECOVERY_MAX_TXNS)
+	if (scan->nr_txns >= scan->max_txns)
 		return NULL;
 
 	i = scan->nr_txns++;
@@ -190,7 +179,7 @@ advfs_log_scan_free(struct advfs_log_scan *scan)
 		return;
 
 	advfs_log_scan_reset(scan);
-	kfree(scan->txns);
+	kvfree(scan->txns);
 	scan->txns = NULL;
 }
 
@@ -295,10 +284,9 @@ log_commit_complete(const struct advfs_log_map *map, uint32_t lsn,
  * there back the pages have no gaps as far as replay needs them, because
  * every flush covered them.
  *
- * Phase 3.2: single forward redo pass (review S2, I1).
- * Correct because: (1) records within a txn replay in dependency
- * order, (2) transactions replay in LSN order, (3) no cross-fileset
- * dependencies in single-fileset Phase 3.
+ * Records of a transaction are replayed in the order they were made, and
+ * transactions in the order of their commit records. Names in directories
+ * come after everything else, see advfs_recovery_redo_pass().
  */
 static int
 advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
@@ -315,12 +303,14 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 
 	memset(scan, 0, sizeof(*scan));
 
-	scan->txns = kcalloc(RECOVERY_MAX_TXNS,
-	    sizeof(struct advfs_txn_scan), GFP_KERNEL);
+	/* Every page can be a commit record, and there can be records
+	 * without one */
+	scan->max_txns = map.nr + 1;
+	scan->txns = kvcalloc(scan->max_txns, sizeof(*scan->txns), GFP_KERNEL);
 	pg = kmalloc(sizeof(*pg), GFP_KERNEL);
 	map.lsns = kvcalloc(map.nr, sizeof(*map.lsns), GFP_KERNEL);
 	if (!scan->txns || !pg || !map.lsns) {
-		kfree(scan->txns);
+		kvfree(scan->txns);
 		scan->txns = NULL;
 		err = -ENOMEM;
 		goto out;
@@ -581,9 +571,17 @@ advfs_recovery_undo_pass(struct advfs_sb_info *sbi,
 /* Passes 1-3: Redo committed transactions                            */
 /* ------------------------------------------------------------------ */
 
+/*
+ * The records of names (dirs), or all others. Names come last: a record has the
+ * tag of the directory and the number of the page, and finds the page through
+ * the extent map. In the middle of the replay a map can consist of mcells
+ * from different times. At the end it is right, and it still has every page
+ * that the records are about, as directories do not shrink and their pages do
+ * not move (see advfs_log_settle_dirs() for the ones that are deleted).
+ */
 static int
 advfs_recovery_redo_pass(struct advfs_sb_info *sbi,
-    struct advfs_log_scan *scan)
+    struct advfs_log_scan *scan, bool dirs)
 {
 	struct super_block *sb = sbi->sb;
 	uint32_t i;
@@ -617,8 +615,9 @@ advfs_recovery_redo_pass(struct advfs_sb_info *sbi,
 			struct advfs_rec_entry *rec = &txn->records[r];
 			struct advfs_ftx_agent *ag;
 
-			if (!rec->is_redo)
-				continue; /* only process redo records */
+			if (!rec->is_redo ||
+			    advfs_agent_is_dir(rec->agent_id) != dirs)
+				continue;
 
 			if (rec->agent_id >= ADVFS_FTX_MAX_AGENTS) {
 				WARN_ON_ONCE(1);
@@ -668,6 +667,7 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi, uint32_t highest_lsn)
 	j->tail_pg = 0;
 	j->commit_lsn = j->next_lsn - 1;
 	j->stable_lsn = j->commit_lsn;
+	j->disk_stable_lsn = j->commit_lsn;
 
 	/* Rebuild SBM free-run tree on ALL active volumes.
 	 * Phase 4.2: undo/redo callbacks may have modified SBM bits on
@@ -750,8 +750,9 @@ int advfs_recovery(struct advfs_sb_info *sbi)
 		goto fail;
 	}
 
-	/* Single forward redo pass (all agents are depth-1 children) */
-	err = advfs_recovery_redo_pass(sbi, &scan);
+	err = advfs_recovery_redo_pass(sbi, &scan, false);
+	if (!err)
+		err = advfs_recovery_redo_pass(sbi, &scan, true);
 	if (err) {
 		printk(KERN_ERR "advfs: redo pass failed: %d\n", err);
 		goto fail;

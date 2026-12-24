@@ -1390,7 +1390,20 @@ static int advfs_dir_find_slot(struct inode *dir, uint32_t need,
 	return -ENOSPC;
 }
 
-/* Write a directory page whose entries end at off, the last one at last */
+/* Write a page and wait for it. The commit that follows flushes the cache of
+ * the device. */
+static int advfs_write_page_sync(struct advfs_volume *vol, uint32_t vdblk,
+    const void *page)
+{
+	loff_t off = (loff_t)vdblk * ADVFS_PGSZ;
+
+	if (vol->io.write(vol->io.ctx, off, page, ADVFS_PGSZ) != ADVFS_E_OK)
+		return -EIO;
+	return sync_blockdev_range(vol->bdev, off, off + ADVFS_PGSZ - 1);
+}
+
+/* Write a directory page whose entries end at off, the last one at last. It
+ * is on disk before a commit can put it into the extent map. */
 static int advfs_dir_write_page(struct advfs_volume *vol, uint32_t vdblk,
     uint8_t *page, uint32_t last, uint32_t off)
 {
@@ -1404,8 +1417,7 @@ static int advfs_dir_write_page(struct advfs_volume *vol, uint32_t vdblk,
 	trailer.pageType = ADVFS_W32(ADVFS_DIR_PAGE_SEQ);
 	memcpy(page + ADVFS_DIR_BLOCK_OFF, &trailer, sizeof(trailer));
 
-	return vol->io.write(vol->io.ctx, (uint64_t)vdblk * ADVFS_PGSZ,
-	    page, ADVFS_PGSZ) == ADVFS_E_OK ? 0 : -EIO;
+	return advfs_write_page_sync(vol, vdblk, page);
 }
 
 /*
@@ -2523,7 +2535,6 @@ static int advfs_symlink_fill(struct inode *inode, const char *symname,
 {
 	struct advfs_volume *vol;
 	uint32_t vdblk;
-	loff_t off;
 	void *buf;
 	int err;
 
@@ -2538,11 +2549,7 @@ static int advfs_symlink_fill(struct inode *inode, const char *symname,
 	if (err)
 		goto out;
 
-	off = (loff_t)vdblk * ADVFS_PGSZ;
-	err = -EIO;
-	if (vol->io.write(vol->io.ctx, off, buf, ADVFS_PGSZ) != ADVFS_E_OK)
-		goto out;
-	err = sync_blockdev_range(vol->bdev, off, off + ADVFS_PGSZ - 1);
+	err = advfs_write_page_sync(vol, vdblk, buf);
 	if (!err)
 		i_size_write(inode, len);
 out:
