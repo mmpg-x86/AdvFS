@@ -753,7 +753,7 @@ advfs_migrate_volume(struct super_block *sb, struct advfs_volume *src)
 
 			tag_num = pg * ADVFS_TD_TAGS_PG + slot;
 			tag.num = tag_num;
-			tag.seq = seqNo & ~ADVFS_TD_IN_USE;
+			tag.seq = seqNo;
 
 			inode = advfs_iget(sb, tag);
 			if (IS_ERR(inode))
@@ -1138,7 +1138,7 @@ advfs_balance_one_extent(struct super_block *sb, struct advfs_volume *src,
 				continue;
 
 			tag.num = pg * ADVFS_TD_TAGS_PG + slot;
-			tag.seq = seqNo & ~ADVFS_TD_IN_USE;
+			tag.seq = seqNo;
 
 			inode = advfs_iget(sb, tag);
 			if (IS_ERR(inode))

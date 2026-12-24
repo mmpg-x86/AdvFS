@@ -1819,6 +1819,12 @@ static int advfs_fill_inode(struct inode *inode)
 		mutex_unlock(&sbi->scratch_lock);
 		return -ESTALE;
 	}
+	/* The tag has been given to another file, or the caller made up the
+	 * number. An inode for it would be a second one for the same file. */
+	if (ADVFS_R16(trec.u.inuse.seqNo) != ii->tag.seq) {
+		mutex_unlock(&sbi->scratch_lock);
+		return -ESTALE;
+	}
 
 	ii->primary_vd = ADVFS_R16(trec.u.inuse.vdIndex);
 	ii->primary_mcid = trec.u.inuse.bfMCId;
