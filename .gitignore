@@ -49,5 +49,3 @@ tests/unit/test_salvage
 # Local-only AI reviews, sashiko reports and agent history (never published)
 _localreviews/
 tests/integration/test_full_pipeline
-tools/replay/advfs_replay
-tools/replay/replay_advfs

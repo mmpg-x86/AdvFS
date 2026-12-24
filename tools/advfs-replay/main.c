@@ -1,450 +1,338 @@
+/* $NetBSD$ */
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * advfs-replay -- AdvFS FTX journal scanner / verifier
+ * advfs-replay -- look at the journal of an AdvFS domain, and replay it
  *
- * Commands:
- *   scan   -- locate the log via RBMT cell 3, read all log pages, print
- *             page sequence numbers and LSNs; detect wraparound.
- *   dump   -- walk every record on every log page and print its header
- *             fields: LSN, wordCnt, segment index.
- *   verify -- check log page CRCs, trailer consistency, detect torn writes.
+ * Usage: advfs-replay [-V volume]... <volume> <command>
  *
- * Usage: advfs-replay <image> <scan|dump|verify>
+ *   scan     the pages of the log and what a mount would replay
+ *   dump     all records
+ *   verify   look for pages that were written in part or make no sense
+ *   replay [--dry-run] [--to-lsn n]
+ *            replay the journal as the kernel does; with --to-lsn only up to
+ *            that commit record, and the journal is then left as it is
  *
- * All block numbers are in ADVFS_PGSZ (8192-byte) units.
+ * Only replay without --dry-run writes to the volume, and only when all of the
+ * journal could be replayed.
  *
- * Navigation:
- *   RBMT cell 3 BSR_XTNTS -> FTX log extent(s)
- *   In a fresh mkfs image xCnt == 1 and bsXA[0].vdBlk == ADVFS_XTNT_TERM,
- *   meaning no log pages are allocated → log is clean / empty.
+ * The exit status is 0, 1 if there is an error, and 2 for a usage error.
  */
 
-#include <stdint.h>
-#include <stddef.h>
-#include <stdbool.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
-#include <unistd.h>
 
-#include "advfs/ods.h"
-#include "advfs/ods_validate.h"
-#include "advfs/ods_log.h"
 #include "advfs/advfs_errno.h"
-
-/* Block number to byte offset */
-#define BLK_OFF(blk)	((off_t)(blk) * (off_t)ADVFS_PGSZ)
-
-/* RBMT cell that holds BSR_XTNTS for the FTX log (BFM_FTXLOG) */
-#define RBMT_CELL_FTXLOG	3U
-
-/* ------------------------------------------------------------------ */
-/* I/O helpers                                                         */
-/* ------------------------------------------------------------------ */
+#include "advfs/ods_validate.h"
+#include "advfs_dom.h"
+#include "advfs_jrnl.h"
 
 static int
-read_blk(int fd, uint32_t blk, void *buf, size_t sz)
+usage(void)
 {
-	ssize_t n = pread(fd, buf, sz, BLK_OFF(blk));
-	if (n < 0 || (size_t)n != sz) {
-		fprintf(stderr, "replay: pread block %u failed\n", blk);
-		return -1;
-	}
-	return 0;
+	fprintf(stderr,
+	    "usage: advfs-replay [-V volume]... <volume> <scan|dump|verify>\n"
+	    "       advfs-replay [-V volume]... <volume> replay [--dry-run] "
+	    "[--to-lsn n]\n");
+	return 2;
 }
 
-/* ------------------------------------------------------------------ */
-/* Record scanner (same pattern as advfsdb)                           */
-/* ------------------------------------------------------------------ */
-
-static const void *
-find_record(const advfs_mcell_t *mc, uint8_t want)
+static uint32_t
+to_replay(const advfs_jrnl_t *j)
 {
-	const uint8_t    *p   = mc->bsMR0;
-	const uint8_t    *end = mc->bsMR0 + ADVFS_BSC_R_SZ;
-	advfs_mcell_rec_t hdr;
+	uint32_t i, n = 0;
 
-	while (p + sizeof(hdr) <= end) {
-		memcpy(&hdr, p, sizeof(hdr));
-		if (hdr.type == ADVFS_BSR_NIL)
-			break;
-		if (hdr.bCnt < (uint16_t)sizeof(hdr))
-			break;
-		if (hdr.type == want)
-			return p + sizeof(hdr);
-		p += ((size_t)hdr.bCnt + 3U) & ~3U;
-	}
-	return NULL;
+	for (i = 0; i < j->ntxn && !j->clean; i++)
+		n += j->txn[i].committed && j->txn[i].commit_lsn >
+		    j->stable_lsn;
+	return n;
 }
 
-/* ------------------------------------------------------------------ */
-/* get_log_extents -- read RBMT cell 3 BSR_XTNTS                     */
-/* ------------------------------------------------------------------ */
+/* Of these, the ones that are not complete.  Then nothing can be replayed. */
+static uint32_t
+incomplete(const advfs_jrnl_t *j)
+{
+	uint32_t i, n = 0;
 
-/*
- * Fills out_xr with the BSR_XTNTS record from RBMT cell 3 (BFM_FTXLOG).
- * Returns 0 on success, -1 on error.
- *
- * The caller inspects xr->firstXtnt.xCnt and bsXA[0].vdBlk to decide
- * whether any log pages are actually allocated.
- */
+	for (i = 0; i < j->ntxn && !j->clean; i++)
+		n += j->txn[i].committed && j->txn[i].partial &&
+		    j->txn[i].commit_lsn > j->stable_lsn;
+	return n;
+}
+
 static int
-get_log_xtnts(int fd, advfs_extent_rec_t *out_xr)
+cmd_scan(advfs_dom_t *dom, const advfs_jrnl_t *j)
 {
-	advfs_bmt_page_t         rbmt;
-	const advfs_extent_rec_t *xr;
+	advfs_log_pg_t pg;
+	uint32_t p, prev = 0, wraps = 0;
+	bool safe;
 
-	if (read_blk(fd, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0)
-		return -1;
-
-	xr = (const advfs_extent_rec_t *)(const void *)
-	    find_record(&rbmt.bsMCA[RBMT_CELL_FTXLOG], ADVFS_BSR_XTNTS);
-	if (xr == NULL) {
-		fprintf(stderr,
-		    "replay: no BSR_XTNTS in RBMT cell %u (FTX log)\n",
-		    RBMT_CELL_FTXLOG);
-		return -1;
-	}
-
-	memcpy(out_xr, xr, sizeof(*out_xr));
-	return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* cmd_scan                                                            */
-/* ------------------------------------------------------------------ */
-
-/*
- * Locate the log extent, enumerate every allocated log page, print its
- * page number, thisPageLSN, pgSafe state, and curLastRec.
- *
- * Wraparound detection: tracks the last LSN seen; if the current page's
- * LSN is lower, the log has wrapped.
- */
-static int
-cmd_scan(int fd)
-{
-	advfs_extent_rec_t xr;
-	advfs_log_pg_t     pg;
-	uint32_t           log_start_blk;
-	uint32_t           log_npgs;
-	uint32_t           pgno;
-	uint32_t           prev_lsn_num;
-	uint32_t           nclean, ndirty, nwrap;
-	int                rc;
-
-	if (get_log_xtnts(fd, &xr) != 0)
-		return -1;
-
-	/*
-	 * Fresh mkfs image: xCnt == 1 and bsXA[0].vdBlk == ADVFS_XTNT_TERM
-	 * meaning no log pages have been allocated yet.
-	 */
-	if (xr.firstXtnt.xCnt < 2U ||
-	    xr.firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM) {
-		printf("log: 0 committed transactions, log is clean\n");
-		return 0;
-	}
-
-	/*
-	 * Extent map: bsXA[i].vdBlk = start block of run i,
-	 * bsXA[i+1].vdBlk = end sentinel (ADVFS_XTNT_TERM) or next run.
-	 * For Stage 1 (single-extent log) we only walk bsXA[0]..bsXA[xCnt-1].
-	 * log_npgs = bsXA[xCnt-1].bfPage - bsXA[0].bfPage
-	 * (the terminating entry's bfPage = total log page count).
-	 */
-	log_start_blk = xr.firstXtnt.bsXA[0].vdBlk;
-	log_npgs      = xr.firstXtnt.bsXA[xr.firstXtnt.xCnt - 1U].bfPage;
-
-	if (log_npgs == 0) {
-		printf("log: 0 committed transactions, log is clean\n");
-		return 0;
-	}
-
-	printf("log: start_blk=%u npgs=%u\n", log_start_blk, log_npgs);
-
-	prev_lsn_num = 0;
-	nclean = ndirty = nwrap = 0;
-
-	for (pgno = 0; pgno < log_npgs; pgno++) {
-		uint32_t blk     = log_start_blk + pgno;
-		uint32_t cur_lsn;
-
-		if (read_blk(fd, blk, &pg, sizeof(pg)) != 0)
-			return -1;
-
-		rc = advfs_log_header_validate(&pg.hdr);
-		if (rc != ADVFS_E_OK) {
-			printf("  page %5u  blk=%u  [invalid header rc=%d]\n",
-			    pgno, blk, rc);
-			continue;
-		}
-
-		if (pg.hdr.pgSafe == ADVFS_LOG_CLEAN)
-			nclean++;
+	if (j->njunk > 0)
+		printf("%u of %u pages are damaged\n", j->njunk, j->npages);
+	if (j->empty) {
+		if (j->njunk + j->ntorn > 0)
+			printf("log: nothing in it can be read\n");
 		else
-			ndirty++;
-
-		cur_lsn = pg.hdr.thisPageLSN.num;
-
-		if (prev_lsn_num != 0 && cur_lsn < prev_lsn_num) {
-			nwrap++;
-			printf("  page %5u  blk=%-6u  lsn=%-10u  %s"
-			    "  curLast=%-5d  <<WRAP>>\n",
-			    pgno, blk, cur_lsn,
-			    pg.hdr.pgSafe == ADVFS_LOG_CLEAN ? "CLEAN" : "DIRTY",
-			    (int)pg.hdr.curLastRec);
-		} else {
-			printf("  page %5u  blk=%-6u  lsn=%-10u  %s"
-			    "  curLast=%d\n",
-			    pgno, blk, cur_lsn,
-			    pg.hdr.pgSafe == ADVFS_LOG_CLEAN ? "CLEAN" : "DIRTY",
-			    (int)pg.hdr.curLastRec);
-		}
-
-		prev_lsn_num = cur_lsn;
+			printf("log: %u pages, never used, log is clean\n",
+			    j->npages);
+		return j->njunk + j->ntorn > 0;
 	}
+	for (p = 0; p < j->npages; p++) {
+		if (advfs_jrnl_page(dom, p, &pg, &safe) != ADVFS_E_OK) {
+			printf("  page %-5u cannot be read\n", p);
+			continue;
+		}
+		if (j->lsn[p] == 0)
+			continue;
+		if (j->lsn[p] < prev)
+			wraps++;
+		printf("  page %-5u lsn %-10u%s%s\n", p, j->lsn[p],
+		    j->lsn[p] < prev ? " wrap" : "",
+		    p == j->head ? " head" : "");
+		prev = j->lsn[p];
+	}
+	printf("scan: %u pages, %u with records, %u written in part, "
+	    "wraps=%u\n", j->npages, j->nvalid, j->ntorn, wraps);
+	if (j->lost) {
+		printf("log: a page that is needed is missing, so it cannot "
+		    "be replayed\n");
+		return 1;
+	}
+	if (incomplete(j) > 0) {
+		printf("log: a transaction is not complete, so it cannot be "
+		    "replayed\n");
+		return 1;
+	}
+	if (j->clean)
+		printf("log: nothing to replay, log is clean\n");
+	else
+		printf("log: %u transactions to replay%s\n", to_replay(j),
+		    j->njunk > 0 ? ", but not with damaged pages" : "");
+	return !j->clean && j->njunk > 0;
+}
 
-	printf("scan: %u pages  clean=%u  dirty=%u  wraps=%u\n",
-	    log_npgs, nclean, ndirty, nwrap);
+/* The journal cannot be read as a whole: say which pages are the reason */
+static int
+read_errors(advfs_dom_t *dom)
+{
+	const advfs_volume_t *v = advfs_dom_vol(dom, 1);
+	uint32_t p, n = 0;
+	advfs_log_pg_t pg;
+	bool safe;
+
+	for (p = 0; v != NULL && p < v->rsv[ADVFS_RSV_LOG].npages; p++) {
+		if (advfs_jrnl_page(dom, p, &pg, &safe) == ADVFS_E_OK)
+			continue;
+		printf("[ERR] page %u cannot be read\n", p);
+		n++;
+	}
+	printf("log: read errors on %u pages\n", n);
+	return 1;
+}
+
+static int
+cmd_verify(advfs_dom_t *dom, const advfs_jrnl_t *j)
+{
+	uint32_t p, nerr = 0, ntrlr = 0;
+	advfs_log_pg_t pg;
+	bool safe;
+
+	for (p = 0; p < j->npages; p++) {
+		if (advfs_jrnl_page(dom, p, &pg, &safe) != ADVFS_E_OK) {
+			printf("[ERR] page %u cannot be read\n", p);
+			nerr++;
+		} else if (safe && (ADVFS_R32(pg.trlr.pgType) !=
+		    ADVFS_PGT_FTXLOG || memcmp(&pg.trlr.dmnId, &pg.hdr.dmnId,
+		    sizeof(pg.hdr.dmnId)) != 0)) {
+			ntrlr++;
+		}
+	}
+	if (ntrlr > 0) {
+		printf("[ERR] the end of %u pages is damaged\n", ntrlr);
+		nerr++;
+	}
+	if (j->njunk > 0) {
+		printf("[ERR] %u pages are not those of a journal\n",
+		    j->njunk);
+		nerr++;
+	}
+	if (j->lost) {
+		printf("[ERR] a page is missing that no crash can have left "
+		    "out: the journal cannot be replayed\n");
+		nerr++;
+	}
+	if (incomplete(j) > 0) {
+		printf("[ERR] %u transactions have to be replayed, but are "
+		    "not complete\n", incomplete(j));
+		nerr++;
+	}
+	if (j->empty && j->ntorn > 0) {
+		printf("[ERR] nothing in the journal can be read\n");
+		nerr++;
+	}
+	/* The last page can be: its transaction did not happen then */
+	if (j->ntorn > 0)
+		printf("%u pages were written in part\n", j->ntorn);
+	printf("%u pages, %u with records, %u transactions to replay\n",
+	    j->npages, j->nvalid, to_replay(j));
+	if (nerr > 0) {
+		printf("verify: FAIL, %u errors\n", nerr);
+		return 1;
+	}
+	printf("verify: OK\n");
 	return 0;
 }
 
-/* ------------------------------------------------------------------ */
-/* cmd_dump                                                            */
-/* ------------------------------------------------------------------ */
-
-/*
- * Walk every valid log page.  For each page walk its records with
- * advfs_log_iter_next() and print the record header fields.
- */
-static int
-cmd_dump(int fd)
+/* Whether there is a transaction to replay that ends at lsn */
+static bool
+is_end(const advfs_jrnl_t *j, uint32_t lsn)
 {
-	advfs_extent_rec_t xr;
-	advfs_log_pg_t     pg;
-	uint32_t           log_start_blk;
-	uint32_t           log_npgs;
-	uint32_t           pgno;
-	uint64_t           total_recs;
+	uint32_t i;
 
-	if (get_log_xtnts(fd, &xr) != 0)
-		return -1;
+	for (i = 0; i < j->ntxn; i++) {
+		if (j->txn[i].committed && j->txn[i].commit_lsn == lsn)
+			return lsn > j->stable_lsn;
+	}
+	return false;
+}
 
-	if (xr.firstXtnt.xCnt < 2U ||
-	    xr.firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM) {
-		printf("dump: log is empty (no pages allocated)\n");
+static int
+cmd_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn, bool dry)
+{
+	const advfs_volume_t *v = advfs_dom_foreign(dom);
+	advfs_replay_t rr;
+	uint32_t n = 0;
+	int rc;
+
+	if (v != NULL) {
+		fprintf(stderr, "%s: not a volume of the same domain, or its "
+		    "superblock is damaged\n", v->path);
+		return 1;
+	}
+	if (!advfs_dom_complete(dom)) {
+		fprintf(stderr, "advfs-replay: give all volumes of the "
+		    "domain\n");
+		return 1;
+	}
+
+	if (j->njunk > 0)
+		printf("%u of %u pages of the log are damaged: the last "
+		    "changes can be missing.\n", j->njunk, j->npages);
+	if (j->empty && j->njunk + j->ntorn > 0) {
+		printf("log: nothing in it can be read\n");
+		return 1;
+	}
+	if (j->clean) {
+		printf("log: nothing to replay, log is clean\n");
 		return 0;
 	}
-
-	log_start_blk = xr.firstXtnt.bsXA[0].vdBlk;
-	log_npgs      = xr.firstXtnt.bsXA[xr.firstXtnt.xCnt - 1U].bfPage;
-
-	if (log_npgs == 0) {
-		printf("dump: log is empty\n");
-		return 0;
+	/* What was on them would be lost for good */
+	if (j->njunk > 0 && !dry) {
+		printf("Nothing is written.  fsck_advfs -y goes on without "
+		    "these pages.\n");
+		return 1;
 	}
-
-	total_recs = 0;
-
-	for (pgno = 0; pgno < log_npgs; pgno++) {
-		uint32_t           blk = log_start_blk + pgno;
-		advfs_log_iter_t   it;
-		const advfs_log_rec_hdr_t *rec;
-		uint32_t           rec_idx;
-
-		if (read_blk(fd, blk, &pg, sizeof(pg)) != 0)
-			return -1;
-
-		if (advfs_log_header_validate(&pg.hdr) != ADVFS_E_OK)
-			continue;
-
-		/* Skip unwritten pages (curLastRec == -1, no records) */
-		if (pg.hdr.curLastRec < 0)
-			continue;
-
-		advfs_log_iter_init(&it, &pg);
-		rec_idx = 0;
-
-		while ((rec = advfs_log_iter_next(&it)) != NULL) {
-			printf("  pg=%u  rec=%u  lsn=%-10u"
-			    "  wordCnt=%-5u  seg=%u%s\n",
-			    pgno, rec_idx,
-			    rec->lsn.num,
-			    rec->wordCnt,
-			    rec->segment & ~ADVFS_LOG_MORE_SEGS,
-			    (rec->segment & ADVFS_LOG_MORE_SEGS) ? "+" : "");
-			rec_idx++;
-			total_recs++;
-		}
+	if (to_lsn != 0 && !is_end(j, to_lsn)) {
+		printf("No transaction that has to be replayed ends at lsn "
+		    "%u.\n", to_lsn);
+		return 1;
 	}
-
-	printf("dump: %llu records across %u pages\n",
-	    (unsigned long long)total_recs, log_npgs);
+	if (dry)
+		advfs_jrnl_print(j, stdout);
+	rc = advfs_jrnl_replay(dom, j, to_lsn, &rr, stdout);
+	printf("%u transactions with %u records replayed, %u records undone, "
+	    "%u failed\n", rr.ntxn, rr.nrec, rr.nundo, rr.nfail);
+	if (rc == ADVFS_E_OK && rr.nfail == 0 && to_lsn == 0)
+		rc = advfs_jrnl_orphans(dom, j, &n);
+	if (rc != ADVFS_E_OK || rr.nfail > 0) {
+		printf("The journal cannot be replayed, nothing is written.\n");
+		return 1;
+	}
+	if (dry) {
+		printf("%u blocks would change\n", dom->nchanged);
+		if (j->njunk > 0)
+			printf("But a replay writes nothing because of the "
+			    "damaged pages.\n");
+		return j->njunk > 0;
+	}
+	if (advfs_dom_commit(dom) != ADVFS_E_OK) {
+		fprintf(stderr, "advfs-replay: writing failed\n");
+		return 1;
+	}
+	if (n > 0)
+		printf("%u files were deleted while they were in use: the "
+		    "next mount or fsck_advfs -p frees them\n", n);
+	else if (to_lsn == 0)
+		printf("log is clean\n");
 	return 0;
 }
-
-/* ------------------------------------------------------------------ */
-/* cmd_verify                                                          */
-/* ------------------------------------------------------------------ */
-
-/*
- * For each log page:
- *   1. Validate header with advfs_log_header_validate().
- *   2. Check trailer pgType == ADVFS_PGT_FTXLOG.
- *   3. Compare trailer dmnId with header dmnId.
- *   4. Torn-write detection: on a CLEAN page, verify that the first word
- *      of each 512-byte sector (16 sectors × 512 = 8192) equals
- *      thisPageLSN.  (lgr_make_pg_safe() stamps it there.)
- *      Sector 0 carries the header so we check sectors 1-15.
- */
-static int
-cmd_verify(int fd)
-{
-	advfs_extent_rec_t xr;
-	advfs_log_pg_t     pg;
-	uint32_t           log_start_blk;
-	uint32_t           log_npgs;
-	uint32_t           pgno;
-	uint32_t           errors;
-
-	if (get_log_xtnts(fd, &xr) != 0)
-		return -1;
-
-	if (xr.firstXtnt.xCnt < 2U ||
-	    xr.firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM) {
-		printf("[OK]  verify: log is empty, nothing to check\n");
-		printf("verify: OK\n");
-		return 0;
-	}
-
-	log_start_blk = xr.firstXtnt.bsXA[0].vdBlk;
-	log_npgs      = xr.firstXtnt.bsXA[xr.firstXtnt.xCnt - 1U].bfPage;
-
-	if (log_npgs == 0) {
-		printf("[OK]  verify: log is empty, nothing to check\n");
-		printf("verify: OK\n");
-		return 0;
-	}
-
-	errors = 0;
-
-	for (pgno = 0; pgno < log_npgs; pgno++) {
-		uint32_t blk = log_start_blk + pgno;
-		int      rc;
-
-		if (read_blk(fd, blk, &pg, sizeof(pg)) != 0)
-			return -1;
-
-		/* 1. Header validation */
-		rc = advfs_log_header_validate(&pg.hdr);
-		if (rc != ADVFS_E_OK) {
-			printf("[ERR] page %u blk %u: bad header (rc=%d)\n",
-			    pgno, blk, rc);
-			errors++;
-			continue;
-		}
-
-		/* 2. Trailer pgType */
-		if (pg.trlr.pgType != ADVFS_PGT_FTXLOG) {
-			printf("[ERR] page %u blk %u: trailer pgType=%u"
-			    " (want %u)\n",
-			    pgno, blk, pg.trlr.pgType, ADVFS_PGT_FTXLOG);
-			errors++;
-		}
-
-		/* 3. Trailer dmnId matches header dmnId */
-		if (memcmp(&pg.hdr.dmnId, &pg.trlr.dmnId,
-		    sizeof(pg.hdr.dmnId)) != 0) {
-			printf("[ERR] page %u blk %u: dmnId mismatch"
-			    " hdr vs trlr\n", pgno, blk);
-			errors++;
-		}
-
-		/*
-		 * 4. Torn-write check for CLEAN pages.
-		 *
-		 * lgr_make_pg_safe() stamps thisPageLSN into the first
-		 * 4-byte word of each 512-byte block (sectors 1-15).
-		 * The lsnOverwriteVal[] in the trailer holds the original
-		 * values so we can detect a partial write.
-		 *
-		 * We check: the current first-word of sector i equals
-		 * thisPageLSN for i in 1..15.  A mismatch means either
-		 * the page was not made safe or a torn write occurred.
-		 */
-		if (pg.hdr.pgSafe == ADVFS_LOG_CLEAN) {
-			const uint8_t *raw = (const uint8_t *)(const void *)&pg;
-			uint32_t       sect;
-			uint32_t       want_lsn = pg.hdr.thisPageLSN.num;
-
-			for (sect = 1; sect < ADVFS_PGSZ_IN_BLKS; sect++) {
-				uint32_t off = sect * 512U;
-				uint32_t word;
-
-				memcpy(&word, raw + off, sizeof(word));
-				if (word != want_lsn) {
-					printf("[ERR] page %u blk %u:"
-					    " torn-write sector %u:"
-					    " first_word=0x%08X want=0x%08X\n",
-					    pgno, blk, sect, word, want_lsn);
-					errors++;
-				}
-			}
-		}
-	}
-
-	if (errors == 0) {
-		printf("[OK]  all %u log pages verified\n", log_npgs);
-		printf("verify: OK\n");
-	} else {
-		printf("[ERR] %u error(s) found in %u log pages\n",
-		    errors, log_npgs);
-		printf("verify: FAIL\n");
-	}
-	return (errors == 0) ? 0 : 1;
-}
-
-/* ------------------------------------------------------------------ */
-/* main                                                                */
-/* ------------------------------------------------------------------ */
 
 int
 main(int argc, char *argv[])
 {
-	const char *imgpath;
+	enum { SCAN, DUMP, VERIFY, REPLAY } what;
+	char *paths[ADVFS_MAX_VDI];
+	bool dry = false;
+	uint32_t to_lsn = 0;
 	const char *cmd;
-	int         fd;
-	int         rc;
+	advfs_jrnl_t j;
+	advfs_dom_t dom;
+	int npaths = 1, i, rc;
 
-	if (argc != 3) {
-		fprintf(stderr,
-		    "usage: advfs-replay <image> <scan|dump|verify>\n");
-		return 2;
-	}
-	imgpath = argv[1];
-	cmd     = argv[2];
-
-	fd = open(imgpath, O_RDONLY);
-	if (fd < 0) {
-		perror(imgpath);
-		return 1;
-	}
-
+	for (i = 1; i + 1 < argc && strcmp(argv[i], "-V") == 0 &&
+	    npaths < ADVFS_MAX_VDI; i += 2)
+		paths[npaths++] = argv[i + 1];
+	if (i + 1 >= argc || argv[i][0] == '-')
+		return usage();
+	paths[0] = argv[i++];
+	cmd = argv[i++];
 	if (strcmp(cmd, "scan") == 0)
-		rc = cmd_scan(fd);
+		what = SCAN;
 	else if (strcmp(cmd, "dump") == 0)
-		rc = cmd_dump(fd);
+		what = DUMP;
 	else if (strcmp(cmd, "verify") == 0)
-		rc = cmd_verify(fd);
-	else {
-		fprintf(stderr,
-		    "replay: unknown command '%s'"
-		    " (scan|dump|verify)\n", cmd);
-		rc = 2;
+		what = VERIFY;
+	else if (strcmp(cmd, "replay") == 0)
+		what = REPLAY;
+	else
+		return usage();
+	for (; i < argc; i++) {
+		if (what == REPLAY && strcmp(argv[i], "--dry-run") == 0)
+			dry = true;
+		else if (what != REPLAY || strcmp(argv[i], "--to-lsn") != 0 ||
+		    i + 1 >= argc || !advfs_parse_u32(argv[++i], &to_lsn) ||
+		    to_lsn == 0)
+			return usage();
 	}
 
-	close(fd);
-	return (rc != 0) ? 1 : 0;
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (advfs_dom_open(&dom, paths, npaths, what == REPLAY && !dry ?
+	    ADVFS_DOM_RW : 0) != ADVFS_E_OK)
+		return 1;
+	if (dom.in_use)
+		printf("The volume is in use: what is reported can be "
+		    "wrong.\n");
+	rc = advfs_jrnl_load(&dom, &j, what == DUMP);
+	if (rc == ADVFS_E_IO) {
+		rc = read_errors(&dom);
+	} else if (rc == ADVFS_E_NOMEM) {
+		fprintf(stderr, "advfs-replay: not enough memory\n");
+		rc = 1;
+	} else if (rc != ADVFS_E_OK) {
+		fprintf(stderr, "advfs-replay: %s: there is no usable "
+		    "journal\n", paths[0]);
+		rc = 1;
+	} else if (what == SCAN) {
+		rc = cmd_scan(&dom, &j);
+	} else if (what == DUMP) {
+		advfs_jrnl_print(&j, stdout);
+		printf("dump: %u records in %u transactions\n", j.nrec,
+		    j.ntxn);
+	} else if (what == VERIFY) {
+		rc = cmd_verify(&dom, &j);
+	} else {
+		rc = cmd_replay(&dom, &j, to_lsn, dry);
+	}
+	advfs_jrnl_free(&j);
+	advfs_dom_close(&dom);
+	return rc;
 }

@@ -1,8 +1,0 @@
-# SPDX-License-Identifier: GPL-2.0-only
-# tools/replay NetBSD src tree Makefile
-# For use under src/sbin/replay_advfs/ or src/usr.sbin/replay/
-# Requires: bsd.prog.mk from NetBSD src tree
-PROG=   replay_advfs
-SRCS=   main.c
-CFLAGS+= -I${NETBSDSRCDIR}/sys/fs/advfs
-.include <bsd.prog.mk>
