@@ -376,6 +376,9 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 		if (err)
 			return err;
 	}
+	/* Before the domain has it as a member */
+	if (blkdev_issue_flush(vol->bdev))
+		return -EIO;
 
 	/* Store layout parameters for later use by SBM init */
 	vol->rbmt_blk = MSFS_RESERVED_BLKS;
@@ -696,9 +699,6 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 
 	/* 4. Init per-volume I/O and SBM allocator */
 	advfs_io_kern_init(&vol->io, &vol->kern_ctx, sb, vol->bdev);
-	mutex_init(&vol->sbm_lock);
-	init_waitqueue_head(&vol->trim_wait);
-	mutex_init(&vol->bmt_alloc_lock);
 
 	err = advfs_sbm_init(vol);
 	if (err)
@@ -766,7 +766,9 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	}
 
 	vol = &sbi->vols[info.vd_index - 1];
-	if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE) {
+	/* DRAINING: the last step has failed before */
+	if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE &&
+	    READ_ONCE(vol->state) != ADVFS_VDS_DRAINING) {
 		mutex_unlock(&sbi->domain_lock);
 		return -ENODEV;
 	}
@@ -830,6 +832,7 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	/* 6. Teardown: SBM, close bdev, mark UNUSED.
 	 * A commit flushes every volume that is not UNUSED, and does so
 	 * under log_lock: the device must not go away under it. */
+	down_write(&sbi->bdev_sem);
 	mutex_lock(&sbi->journal.log_lock);
 	mutex_lock(&vol->sbm_lock);
 	WRITE_ONCE(vol->state, ADVFS_VDS_UNUSED);
@@ -851,6 +854,7 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	sbi->vd_count--;
 	mutex_unlock(&sbi->domain_lock);
 	mutex_unlock(&sbi->journal.log_lock);
+	up_write(&sbi->bdev_sem);
 
 	/* This takes the inode lock of the device. volume_ops_mutex keeps
 	 * the slot from being used again. */

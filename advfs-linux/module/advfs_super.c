@@ -124,6 +124,7 @@ static int advfs_show_options(struct seq_file *m, struct dentry *root)
 		seq_puts(m, ",discard");
 
 	/* Show volumes= mount option if additional volumes are mounted */
+	down_read(&sbi->bdev_sem);
 	for (i = 1; i < sbi->max_vd_index; i++) {
 		if (sbi->vols[i].state != ADVFS_VDS_ACTIVE)
 			continue;
@@ -138,6 +139,7 @@ static int advfs_show_options(struct seq_file *m, struct dentry *root)
 		 * and is the standard kernel convention (cf. ext4, btrfs). */
 		seq_printf(m, "%pg", sbi->vols[i].bdev);
 	}
+	up_read(&sbi->bdev_sem);
 	return 0;
 }
 
@@ -210,11 +212,20 @@ static const struct super_operations advfs_sops = {
 struct file *advfs_open_volume(struct advfs_sb_info *sbi, const char *path,
     blk_mode_t mode)
 {
+	struct file *file;
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-	return fs_bdev_file_open_by_path(path, mode, sbi->sb, sbi->sb);
+	file = fs_bdev_file_open_by_path(path, mode, sbi->sb, sbi->sb);
 #else
-	return bdev_file_open_by_path(path, mode, sbi->sb, &fs_holder_ops);
+	file = bdev_file_open_by_path(path, mode, sbi->sb, &fs_holder_ops);
 #endif
+	/* As for the first volume: nobody would hear of the thaw */
+	if (!IS_ERR(file) &&
+	    atomic_read(&file_bdev(file)->bd_fsfreeze_count) > 0) {
+		advfs_close_volume(sbi, file);
+		return ERR_PTR(-EBUSY);
+	}
+	return file;
 }
 
 void advfs_close_volume(struct advfs_sb_info *sbi, struct file *bdev_file)
@@ -454,9 +465,6 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		vol->bdev = bdev;
 		advfs_note_dio_align(sbi, bdev);
 		advfs_io_kern_init(&vol->io, &vol->kern_ctx, sb, bdev);
-		mutex_init(&vol->sbm_lock);
-		init_waitqueue_head(&vol->trim_wait);
-		mutex_init(&vol->bmt_alloc_lock);
 		vol->rbmt_blk = MSFS_RESERVED_BLKS;
 
 		/* Track highest vdIndex for loop bounds */
@@ -604,6 +612,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&sbi->journal.log_lock);
 	mutex_init(&sbi->domain_lock);
 	mutex_init(&sbi->volume_ops_mutex);
+	init_rwsem(&sbi->bdev_sem);
 	atomic64_set(&sbi->stat_kern_reads, 0);
 	atomic64_set(&sbi->stat_io_errors, 0);
 
@@ -694,6 +703,12 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		goto err_brelse;
 	}
 
+	for (i = 0; i < sbi->vols_alloc; i++) {
+		mutex_init(&sbi->vols[i].sbm_lock);
+		mutex_init(&sbi->vols[i].bmt_alloc_lock);
+		init_waitqueue_head(&sbi->vols[i].trim_wait);
+	}
+
 	/* Initialize volume 1 (control volume) */
 	{
 		struct advfs_volume *v1 = &sbi->vols[0];
@@ -704,9 +719,6 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		v1->bdev = sb->s_bdev;
 		advfs_note_dio_align(sbi, sb->s_bdev);
 		advfs_io_kern_init(&v1->io, &v1->kern_ctx, sb, sb->s_bdev);
-		mutex_init(&v1->sbm_lock);
-		init_waitqueue_head(&v1->trim_wait);
-		mutex_init(&v1->bmt_alloc_lock);
 		v1->rbmt_blk = MSFS_RESERVED_BLKS;
 	}
 
@@ -1125,12 +1137,9 @@ static int advfs_reconfigure(struct fs_context *fc)
 	struct advfs_mount_opts *opts = fc->fs_private;
 	uint32_t i;
 
-	if (opts->discard >= 0)
-		WRITE_ONCE(sbi->discard, opts->discard);
-
 	if (!sb_rdonly(sb) || (fc->sb_flags & SB_RDONLY)) {
 		sync_filesystem(sb);
-		return 0;
+		goto done;
 	}
 
 	/* Without a working log nothing can be changed safely */
@@ -1143,6 +1152,9 @@ static int advfs_reconfigure(struct fs_context *fc)
 		    bdev_read_only(sbi->vols[i].bdev))
 			return -EROFS;
 	}
+done:
+	if (opts->discard >= 0)
+		WRITE_ONCE(sbi->discard, opts->discard);
 	return 0;
 }
 

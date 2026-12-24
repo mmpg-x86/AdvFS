@@ -929,7 +929,7 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 		return PTR_ERR(dst);
 	if (dst == src)
 		return -ENOSPC;
-	while ((err = advfs_extent_take(dst, count, &to)) == -ENOSPC &&
+	while ((err = advfs_extent_take(dst, count, false, &to)) == -ENOSPC &&
 	    count > 1)
 		count /= 2;
 	if (err)
@@ -1120,7 +1120,8 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 		if (pick)
 			vol = advfs_alloc_pick_volume(sbi, near, count);
 		err = IS_ERR(vol) ? PTR_ERR(vol) :
-		    advfs_extent_take(vol, count, &vdblk);
+		    advfs_extent_take(vol, count, false,
+		    &vdblk);
 		if (err != -ENOSPC || IS_ERR(vol))
 			break;
 		if (count > 1)

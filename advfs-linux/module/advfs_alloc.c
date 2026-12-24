@@ -107,6 +107,34 @@ static void free_run_insert(struct advfs_volume *vol, struct advfs_free_run *fr)
 	rb_add(&fr->node, &vol->sbm_tree, run_larger);
 }
 
+static struct advfs_free_run *free_run_after(struct advfs_free_run *fr)
+{
+	struct rb_node *n = rb_next(&fr->addr_node);
+
+	return n ? rb_entry(n, struct advfs_free_run, addr_node) : NULL;
+}
+
+/* The first run by address that ends behind pos */
+static struct advfs_free_run *free_run_from(struct advfs_volume *vol,
+    uint32_t pos)
+{
+	struct rb_node *n = vol->sbm_addr_tree.rb_node;
+	struct advfs_free_run *found = NULL;
+
+	while (n) {
+		struct advfs_free_run *fr =
+		    rb_entry(n, struct advfs_free_run, addr_node);
+
+		if ((uint64_t)fr->start + fr->count > pos) {
+			found = fr;
+			n = n->rb_left;
+		} else {
+			n = n->rb_right;
+		}
+	}
+	return found;
+}
+
 /* Find smallest run >= need (best-fit) */
 static struct advfs_free_run *
 find_best_fit(struct rb_root *root, uint32_t need)
@@ -618,12 +646,13 @@ static void sbm_tree_add(struct advfs_volume *vol, struct advfs_free_run *fr,
 /*
  * Take a run of free blocks, in memory only. Until the caller has set their
  * bits with advfs_extent_set_runs(), a crash frees them again, so nothing on
- * disk may refer to them.
+ * disk may refer to them. meta is for the BMT.
  */
 int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
-    uint32_t *vdblk_out)
+    bool meta, uint32_t *vdblk_out)
 {
 	struct advfs_free_run *fr;
+	enum advfs_vd_state st;
 
 	if (!vol)
 		return -ENOSPC;
@@ -631,15 +660,17 @@ int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
 again:
 	mutex_lock(&vol->sbm_lock);
 
-	/* It changes under the lock: nothing is taken from a volume once it
-	 * is being emptied */
-	if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE) {
+	/* It changes under the lock: no file gets blocks from a volume once
+	 * it is being emptied. Its BMT can still have to grow, for extent
+	 * mcells of files that are not through. */
+	st = READ_ONCE(vol->state);
+	if (st != ADVFS_VDS_ACTIVE && !(meta && st == ADVFS_VDS_DRAINING)) {
 		mutex_unlock(&vol->sbm_lock);
 		return -ENOSPC;
 	}
 
 	fr = find_best_fit(&vol->sbm_tree, count);
-	if (!fr && vol->trimming) {
+	if (!fr && vol->trimming >= count) {
 		unsigned int seq = vol->trim_seq;
 
 		/* Not full: advfs_trim_volume() has a piece, for as long as
@@ -717,7 +748,8 @@ int advfs_extent_set_runs(struct super_block *sb,
 /*
  * Let the allocator have blocks that a committed transaction has freed. With
  * the discard option the device gets to know first, while nobody can have the
- * blocks yet. It is only a hint, so errors do not matter.
+ * blocks yet. It is only a hint, so errors do not matter. Not without a log,
+ * as a crash can bring the file back then.
  */
 void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
     uint32_t count)
@@ -725,15 +757,19 @@ void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
 	struct advfs_sb_info *sbi = ADVFS_SB(vol->kern_ctx.sb);
 
 	if (READ_ONCE(sbi->discard)) {
+		enum advfs_vd_state st;
+
 		/* Keeps the device open if the volume is being removed */
-		mutex_lock(&sbi->journal.log_lock);
-		if (READ_ONCE(vol->state) != ADVFS_VDS_UNUSED &&
+		down_read(&sbi->bdev_sem);
+		st = READ_ONCE(vol->state);
+		if (sbi->journal.active && !sbi->journal.failed &&
+		    (st == ADVFS_VDS_ACTIVE || st == ADVFS_VDS_DRAINING) &&
 		    bdev_max_discard_sectors(vol->bdev))
 			blkdev_issue_discard(vol->bdev,
 			    (sector_t)start * (ADVFS_PGSZ >> SECTOR_SHIFT),
 			    (sector_t)count * (ADVFS_PGSZ >> SECTOR_SHIFT),
 			    GFP_NOFS);
-		mutex_unlock(&sbi->journal.log_lock);
+		up_read(&sbi->bdev_sem);
 	}
 	advfs_extent_give(vol, start, count);
 }
@@ -824,7 +860,7 @@ int advfs_extent_alloc_vol(struct super_block *sb, struct advfs_volume *vol,
 	uint32_t start;
 	int err;
 
-	err = advfs_extent_take(vol, count, &start);
+	err = advfs_extent_take(vol, count, false, &start);
 	if (err)
 		return err;
 
@@ -948,30 +984,26 @@ int advfs_trim_volume(struct advfs_volume *vol, uint32_t from, uint32_t to,
 	uint32_t pos = from;
 
 	while (pos < to) {
-		struct advfs_free_run *best = NULL;
-		struct rb_node *n;
+		struct advfs_free_run *best;
 		uint32_t start = 0, count = 0;
 		int err;
 
-		/* The next piece by address. The tree is by size, the largest
-		 * first. */
+		/* The next piece by address */
 		mutex_lock(&vol->sbm_lock);
-		for (n = rb_first(&vol->sbm_tree); n; n = rb_next(n)) {
-			struct advfs_free_run *fr =
-			    rb_entry(n, struct advfs_free_run, node);
-			uint32_t s, e;
+		for (best = free_run_from(vol, pos); best;
+		    best = free_run_after(best)) {
+			uint32_t end = min_t(uint64_t, to,
+			    (uint64_t)best->start + best->count);
 
-			if (fr->count < min_pages)
+			if (best->start >= to) {
+				best = NULL;
 				break;
-			s = max(fr->start, pos);
-			e = min_t(uint64_t, to,
-			    (uint64_t)fr->start + fr->count);
-			if (s >= e || e - s < min_pages ||
-			    (best && s >= start))
-				continue;
-			best = fr;
-			start = s;
-			count = e - s;
+			}
+			start = max(best->start, pos);
+			if (end - start >= min_pages) {
+				count = end - start;
+				break;
+			}
 		}
 		if (best) {
 			uint32_t head = start - best->start;
@@ -979,8 +1011,8 @@ int advfs_trim_volume(struct advfs_volume *vol, uint32_t from, uint32_t to,
 
 			count = min_t(uint32_t, count, ADVFS_TRIM_MAX);
 			tail = best->count - head - count;
+			vol->trimming = best->count;
 			free_run_erase(vol, best);
-			vol->trimming = true;
 			if (head) {
 				best->count = head;
 				free_run_insert(vol, best);
@@ -1008,7 +1040,7 @@ int advfs_trim_volume(struct advfs_volume *vol, uint32_t from, uint32_t to,
 		best->count = count;
 		mutex_lock(&vol->sbm_lock);
 		free_run_insert(vol, best);
-		vol->trimming = false;
+		vol->trimming = 0;
 		WRITE_ONCE(vol->trim_seq, vol->trim_seq + 1);
 		mutex_unlock(&vol->sbm_lock);
 		wake_up_all(&vol->trim_wait);
