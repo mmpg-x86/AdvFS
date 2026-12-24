@@ -49,7 +49,7 @@ FSCK="$WORK/src/tools/fsck/fsck_advfs"
 INITRD_DIR="$WORK/initrd"
 mkdir -p "$INITRD_DIR"/{bin,sbin,dev,proc,sys,mnt/test,mnt/vdb,tmp,lib,lib64}
 cp "$(command -v busybox)" "$INITRD_DIR/bin/busybox"
-for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc rmdir md5sum cmp truncate fallocate sort; do
+for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc rmdir md5sum cmp truncate fallocate sort chmod readlink; do
 	ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
 cp "$KO_PATH" "$INITRD_DIR/advfs.ko"
@@ -339,6 +339,36 @@ for f in /tmp/ref/*; do rm /mnt/vdb/${f##*/} || fail "sparse test: unlink failed
 umount /mnt/vdb || fail "last umount after the sparse test failed"
 fsck_advfs /dev/vdb || fail "fsck_advfs found errors after sparse files were removed"
 
+# Every change of an inode or of the names in a directory shows in its times
+mkfs_advfs -s 16m -d smokedom -f default /dev/vdb || fail "format for the time test failed"
+mount -t advfs /dev/vdb /mnt/vdb || fail "mount for the time test failed"
+mkdir /mnt/vdb/d1 /mnt/vdb/d2; echo 12345 > /mnt/vdb/f; echo x > /mnt/vdb/g
+changed() { # command, then format (%Z ctime, %Y mtime) and file, for each time
+	cmdline=$1; shift
+	old=; for a in "$@"; do old="$old $(stat -c $a)"; done
+	sleep 1.1
+	(cd /mnt/vdb && eval "$cmdline") || fail "time test: $cmdline failed"
+	for a in "$@"; do
+		set -- $old; was=$1; shift; old="$*"
+		[ "$(stat -c $a)" -gt "$was" ] || fail "time test: $cmdline did not change $a"
+	done
+}
+cd /mnt/vdb
+changed ': > d1/n' '%Z d1' '%Y d1'
+changed 'ln f d1/l' '%Z d1' '%Y d1' '%Z f'
+changed 'mv d1/l d2/l' '%Z d1' '%Y d1' '%Z d2' '%Y d2' '%Z f'
+changed 'mv g d2/l' '%Z d2' '%Z f'
+changed 'rm d2/l' '%Z d2' '%Y d2'
+changed 'ln -s x d1/s' '%Z d1' '%Y d1'
+changed 'mkdir d1/m' '%Z d1' '%Y d1'
+changed 'rmdir d1/m' '%Z d1' '%Y d1'
+changed 'truncate -s 3 f' '%Z f' '%Y f'
+changed 'truncate -s 9 f' '%Z f' '%Y f'
+changed 'chmod 600 f' '%Z f'
+cd /
+umount /mnt/vdb || fail "umount after the time test failed"
+fsck_advfs /dev/vdb || fail "fsck_advfs found errors after the time test"
+
 # Directories of more than one page. The names are links to one file, and the
 # file next to them grows in between, so the pages are not in one extent.
 mkfs_advfs -s 16m -d smokedom -f default /dev/vdb || fail "format for the directory test failed"
@@ -407,6 +437,12 @@ chown 7:8 /mnt/vdb/p3 || fail "crash test chown failed"
 crashsum=$(md5sum < /mnt/vdb/frag.a)
 sync
 rm /mnt/vdb/p2 && echo "data-p5" > /mnt/vdb/p5 && sync || fail "crash test slot reuse failed"
+# Nothing writes these inodes back before the copy is made
+ln /mnt/vdb/p1 /mnt/vdb/d/l1 && ln /mnt/vdb/p1 /mnt/vdb/d/l2 && ln /mnt/vdb/p1 /mnt/vdb/d/l3 &&
+	rm /mnt/vdb/d/l2 && mkdir -p /mnt/vdb/d/sub/a /mnt/vdb/d/sub/b && rmdir /mnt/vdb/d/sub/a &&
+	mv /mnt/vdb/d/sub/b /mnt/vdb/d/b && ln -s some/target /mnt/vdb/d/s1 &&
+	: > /mnt/vdb/d/new && : > /mnt/vdb/d/old && ln /mnt/vdb/d/old /mnt/vdb/d/old2 &&
+	mv /mnt/vdb/d/new /mnt/vdb/d/old || fail "crash test links failed"
 dd if=/dev/vdb of=/dev/vda bs=8192 count=2048 2>/dev/null || fail "crash copy failed"
 umount /mnt/vdb || fail "umount of the crash test source failed"
 mount -t advfs /dev/vda /mnt/test || fail "mount of the crash copy failed"
@@ -415,6 +451,10 @@ dmesg | grep -q "recovery: [1-9][0-9]* transactions found" || fail "crash copy w
 for f in p1 p3 p5 d/p4; do [ "$(cat /mnt/test/$f)" = "data-$f" ] || fail "content of $f lost in replay"; done
 [ "$(md5sum < /mnt/test/frag.a)" = "$crashsum" ] || fail "fragmented file content lost in replay"
 [ "$(stat -c %u:%g /mnt/test/p3)" = 7:8 ] || fail "owner lost in replay"
+links="$(cd /mnt/test/d && stat -c '%n %h %a %F' ../p1 . b l1 l3 old old2 s1 sub | tr '\n' ',')"
+[ "$links" = "../p1 3 644 regular file,. 4 755 directory,b 2 755 directory,l1 3 644 regular file,l3 3 644 regular file,old 1 644 regular empty file,old2 1 644 regular empty file,s1 1 777 symbolic link,sub 2 755 directory," ] ||
+	fail "wrong links or modes after replay: $links"
+[ "$(readlink /mnt/test/d/s1)" = some/target ] || fail "symlink lost in replay"
 # Check what recovery wrote before anything changes it, and let --repair loose
 # on a volume with fragmented files: it has nothing to fix there.
 umount /mnt/test || fail "umount after replay failed"

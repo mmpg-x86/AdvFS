@@ -275,6 +275,15 @@ int advfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (iattr->ia_valid & ATTR_SIZE) {
 		inode_dio_wait(inode);
 
+		/* truncate() leaves these to the filesystem, which knows
+		 * whether the size changes */
+		if (iattr->ia_size != i_size_read(inode) &&
+		    !(iattr->ia_valid & (ATTR_CTIME | ATTR_MTIME))) {
+			iattr->ia_ctime = current_time(inode);
+			iattr->ia_mtime = iattr->ia_ctime;
+			iattr->ia_valid |= ATTR_CTIME | ATTR_MTIME;
+		}
+
 		if (iattr->ia_size > i_size_read(inode))
 			err = advfs_extend(inode, iattr->ia_size);
 		else

@@ -1209,6 +1209,84 @@ static void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
 	}
 }
 
+/* The time stamps of the record count in microseconds */
+void advfs_stat_times(advfs_fs_stat_t *fst, struct timespec64 atime,
+    struct timespec64 mtime, struct timespec64 ctime)
+{
+	fst->advfs_st_atime  = ADVFS_W64(atime.tv_sec);
+	fst->advfs_st_uatime = ADVFS_W32((uint32_t)(atime.tv_nsec / 1000));
+	fst->advfs_st_mtime  = ADVFS_W64(mtime.tv_sec);
+	fst->advfs_st_umtime = ADVFS_W32((uint32_t)(mtime.tv_nsec / 1000));
+	fst->advfs_st_ctime  = ADVFS_W64(ctime.tv_sec);
+	fst->advfs_st_uctime = ADVFS_W32((uint32_t)(ctime.tv_nsec / 1000));
+}
+
+/* Everything but the size */
+static void advfs_stat_fill(struct inode *inode, advfs_fs_stat_t *fst)
+{
+	fst->advfs_st_mode  = ADVFS_W32(inode->i_mode);
+	fst->advfs_st_uid   = ADVFS_W32(i_uid_read(inode));
+	fst->advfs_st_gid   = ADVFS_W32(i_gid_read(inode));
+	fst->advfs_st_nlink = ADVFS_W32(inode->i_nlink);
+	advfs_stat_times(fst, inode_get_atime(inode), inode_get_mtime(inode),
+	    inode_get_ctime(inode));
+}
+
+/* The BMTR_FS_STAT of a mcell, or NULL */
+static advfs_fs_stat_t *advfs_stat_rec(advfs_mcell_t *mc)
+{
+	const advfs_mcell_rec_t *hdr;
+
+	hdr = advfs_mcell_find_rec(mc, ADVFS_BMTR_FS_STAT);
+	if (!hdr || hdr->bCnt < sizeof(*hdr) + sizeof(advfs_fs_stat_t))
+		return NULL;
+	return (advfs_fs_stat_t *)((advfs_mcell_rec_t *)hdr + 1);
+}
+
+/*
+ * Write the attributes of the inode in the transaction of parent, so that a
+ * link count and the names it counts change on disk together. The size stays
+ * as it is there: it must not get ahead of the extent map, which cannot be
+ * written from here, because xt_lock comes before the transaction.
+ */
+int advfs_log_attr(struct inode *inode, struct advfs_ftx_handle *parent)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct advfs_ftx_handle child;
+	struct advfs_volume *vol;
+	struct buffer_head *bh;
+	advfs_bmt_page_t *bmt;
+	advfs_fs_stat_t *fst;
+	int err;
+
+	vol = advfs_extent_volume(sbi, ii->primary_vd);
+	if (!vol || ii->primary_mcid.cell >= ADVFS_BSPG_CELLS ||
+	    ii->primary_mcid.page >= vol->bmt_pg_count)
+		return -EUCLEAN;
+
+	bh = advfs_ftx_pin_page(sbi, parent, vol->bdev,
+	    vol->bmt_blk + ii->primary_mcid.page);
+	if (!bh)
+		return -EIO;
+	bmt = advfs_ftx_pin_buf(parent, bh);
+	if (!bmt)
+		return -EIO;
+
+	/* Old images have files without attributes */
+	fst = advfs_stat_rec(&bmt->bsMCA[ii->primary_mcid.cell]);
+	if (!fst)
+		return 0;
+	advfs_stat_fill(inode, fst);
+	advfs_ftx_mark_dirty(parent, bh);
+
+	err = advfs_ftx_start(sbi, parent, &child);
+	if (err)
+		return err;
+	return advfs_ftx_done_cell(sbi, &child, vol, ii->primary_mcid.page,
+	    bmt, ii->primary_mcid.cell);
+}
+
 /*
  * Put the inode attributes and the first ADVFS_BMT_XTNTS map entries into
  * the primary mcell, and the head of the mcell chain if chain is given.
@@ -1218,38 +1296,14 @@ static int advfs_primary_fill(struct inode *inode, advfs_mcell_t *mc,
     const struct advfs_cell_ref *chain)
 {
 	struct advfs_inode_info *ii = ADVFS_I(inode);
-	const advfs_mcell_rec_t *stat_hdr, *xhdr;
+	const advfs_mcell_rec_t *xhdr;
 	advfs_fs_stat_t *fst;
-	struct timespec64 ts;
-	uint32_t usec;
 
-	stat_hdr = advfs_mcell_find_rec(mc, ADVFS_BMTR_FS_STAT);
-	if (!stat_hdr || stat_hdr->bCnt < sizeof(advfs_mcell_rec_t) +
-	    sizeof(advfs_fs_stat_t))
+	fst = advfs_stat_rec(mc);
+	if (!fst)
 		return -ENODATA;
-
-	fst = (advfs_fs_stat_t *)((advfs_mcell_rec_t *)stat_hdr + 1);
-
-	fst->advfs_st_size  = ADVFS_W64(i_size_read(inode));
-	fst->advfs_st_mode  = ADVFS_W32(inode->i_mode);
-	fst->advfs_st_uid   = ADVFS_W32(i_uid_read(inode));
-	fst->advfs_st_gid   = ADVFS_W32(i_gid_read(inode));
-	fst->advfs_st_nlink = ADVFS_W32(inode->i_nlink);
-
-	ts = inode_get_atime(inode);
-	fst->advfs_st_atime  = ADVFS_W64(ts.tv_sec);
-	usec = (ts.tv_nsec < 1000000000L) ? (uint32_t)(ts.tv_nsec / 1000) : 0;
-	fst->advfs_st_uatime = ADVFS_W32(usec);
-
-	ts = inode_get_mtime(inode);
-	fst->advfs_st_mtime  = ADVFS_W64(ts.tv_sec);
-	usec = (ts.tv_nsec < 1000000000L) ? (uint32_t)(ts.tv_nsec / 1000) : 0;
-	fst->advfs_st_umtime = ADVFS_W32(usec);
-
-	ts = inode_get_ctime(inode);
-	fst->advfs_st_ctime  = ADVFS_W64(ts.tv_sec);
-	usec = (ts.tv_nsec < 1000000000L) ? (uint32_t)(ts.tv_nsec / 1000) : 0;
-	fst->advfs_st_uctime = ADVFS_W32(usec);
+	fst->advfs_st_size = ADVFS_W64(i_size_read(inode));
+	advfs_stat_fill(inode, fst);
 
 	xhdr = advfs_mcell_find_rec(mc, ADVFS_BSR_XTNTS);
 	if (xhdr && xhdr->bCnt >=

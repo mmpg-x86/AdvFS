@@ -680,6 +680,9 @@ struct inode *advfs_iget(struct super_block *sb, advfs_tag_t tag);
 void advfs_evict_inode(struct inode *inode);
 int advfs_write_inode(struct inode *inode, struct writeback_control *wbc);
 int advfs_store_inode(struct inode *inode);
+int advfs_log_attr(struct inode *inode, struct advfs_ftx_handle *parent);
+void advfs_stat_times(advfs_fs_stat_t *fst, struct timespec64 atime,
+    struct timespec64 mtime, struct timespec64 ctime);
 struct inode *advfs_alloc_inode(struct super_block *sb);
 void advfs_free_inode(struct inode *inode);
 
@@ -705,9 +708,18 @@ int advfs_tag_alloc(struct super_block *sb,
     struct advfs_ftx_handle *parent, advfs_tag_t *tag_out);
 int advfs_tag_free(struct super_block *sb,
     struct advfs_ftx_handle *parent, advfs_tag_t *tag);
+/* What the first mcell of a new file says about it */
+struct advfs_new_attr {
+	umode_t			mode;
+	kuid_t			uid;
+	kgid_t			gid;
+	uint32_t		nlink;
+	struct timespec64	time;
+};
+
 int advfs_mcell_alloc(struct super_block *sb,
-    struct advfs_ftx_handle *parent,
-    advfs_tag_t tag, advfs_mcell_id_t *mcid_out);
+    struct advfs_ftx_handle *parent, advfs_tag_t tag,
+    const struct advfs_new_attr *attr, advfs_mcell_id_t *mcid_out);
 int advfs_mcell_alloc_xtra(struct super_block *sb,
     struct advfs_ftx_handle *parent,
     advfs_tag_t tag, advfs_mcell_id_t *mcid_out);
