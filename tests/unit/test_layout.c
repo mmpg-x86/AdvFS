@@ -39,22 +39,6 @@
 #define IMAGES_DIR "../../tests/images"
 #endif
 
-/* ------------------------------------------------------------------ */
-/* SBM page (not in ods.h -- mirrors mkfs/main.c / bs_ods.h)         */
-/* ------------------------------------------------------------------ */
-#define SBM_STG_CLUSTER  16U
-#define SBM_LONGS_PG     ((ADVFS_PGSZ - 8U) / 4U)   /* 2046 */
-#define SBM_BITS_PG      (SBM_LONGS_PG * 32U)         /* 65472 */
-
-typedef struct sbm_page {
-	uint32_t lgSqNm;
-	uint32_t xor_val;
-	uint32_t mapInt[SBM_LONGS_PG];
-} sbm_page_t;
-
-/* Compile-time size check */
-typedef char sbm_page_size_check[sizeof(sbm_page_t) == ADVFS_PGSZ ? 1 : -1];
-
 /* BLK_OFF: byte offset of an ADVFS block (block == PGSZ unit here) */
 #define BLK_OFF(blk)    ((off_t)(blk) * (off_t)ADVFS_PGSZ)
 
@@ -149,25 +133,26 @@ find_record(const advfs_mcell_t *mc, uint8_t want)
 	return NULL;
 }
 
-/* Check whether cluster `cluster_in_pg' is set in one SBM page. */
+/* Check whether block `blk_in_pg' is set in one SBM page. */
 static int
-sbm_bit_set(const sbm_page_t *pg, uint32_t bit_in_pg)
+sbm_bit_set(const advfs_sbm_page_t *pg, uint32_t bit_in_pg)
 {
 	uint32_t word = bit_in_pg / 32U;
 	uint32_t bit  = bit_in_pg % 32U;
-	if (word >= SBM_LONGS_PG)
+	if (word >= ADVFS_SBM_WORDS)
 		return 0;
-	return (pg->mapInt[word] >> bit) & 1U;
+	return (pg->map[word] >> bit) & 1U;
 }
 
-/* Check whether disk block `blk' is marked allocated in the SBM pages. */
+/*
+ * Check whether disk block `blk' is marked allocated in the SBM pages.  A bit is
+ * one 8 KiB block, whatever stgCluster (in 512-byte sectors) says.
+ */
 static int
-sbm_block_allocated(const sbm_page_t *pages, uint32_t sbm_pgs,
-    uint32_t stgCluster, uint32_t blk)
+sbm_block_allocated(const advfs_sbm_page_t *pages, uint32_t sbm_pgs, uint32_t blk)
 {
-	uint32_t cluster   = blk / stgCluster;
-	uint32_t pg_idx    = cluster / SBM_BITS_PG;
-	uint32_t bit_in_pg = cluster % SBM_BITS_PG;
+	uint32_t pg_idx    = blk / ADVFS_SBM_BITS;
+	uint32_t bit_in_pg = blk % ADVFS_SBM_BITS;
 
 	if (pg_idx >= sbm_pgs)
 		return 0;
@@ -237,19 +222,14 @@ gather_state(struct img_state *s)
 static void
 group1_sbm(struct img_state *s, const char *imgpath)
 {
-	sbm_page_t *pages;
-	uint32_t    total_clusters, set_clusters, xor_computed;
+	advfs_sbm_page_t *pages;
+	uint32_t    total_blks, set_blks, xor_computed;
 	uint32_t    pg, w, blk;
 
 	(void)imgpath;
 	fprintf(stderr, "Group 1: SBM block-map invariants\n");
 
-	if (s->stgCluster == 0) {
-		fail(s, "stgCluster == 0 (cannot walk SBM)");
-		return;
-	}
-
-	pages = (sbm_page_t *)malloc(s->sbm_pgs * sizeof(sbm_page_t));
+	pages = (advfs_sbm_page_t *)malloc(s->sbm_pgs * sizeof(advfs_sbm_page_t));
 	if (pages == NULL) {
 		fail(s, "malloc SBM pages");
 		return;
@@ -267,8 +247,7 @@ group1_sbm(struct img_state *s, const char *imgpath)
 
 	/* 1a. Reserved blocks 0-31 must be marked allocated */
 	for (blk = 0; blk < MSFS_RESERVED_BLKS; blk++) {
-		if (!sbm_block_allocated(pages, s->sbm_pgs,
-		    s->stgCluster, blk)) {
+		if (!sbm_block_allocated(pages, s->sbm_pgs, blk)) {
 			failf(s, "reserved block %u not allocated in SBM", blk);
 			/* report only first failure to avoid flood */
 			break;
@@ -279,8 +258,7 @@ group1_sbm(struct img_state *s, const char *imgpath)
 
 	/* 1b. RBMT blocks 32-63 must be allocated */
 	for (blk = MSFS_RESERVED_BLKS; blk < MSFS_RESERVED_BLKS + 32U; blk++) {
-		if (!sbm_block_allocated(pages, s->sbm_pgs,
-		    s->stgCluster, blk)) {
+		if (!sbm_block_allocated(pages, s->sbm_pgs, blk)) {
 			failf(s, "RBMT/BMT block %u not allocated in SBM", blk);
 			break;
 		}
@@ -288,11 +266,11 @@ group1_sbm(struct img_state *s, const char *imgpath)
 	if (blk == MSFS_RESERVED_BLKS + 32U)
 		fprintf(stderr, "  PASS: RBMT+BMT blocks 32-63 allocated\n");
 
-	/* 1c. XOR field: each SBM page's xor_val == XOR of all mapInt[] */
+	/* 1c. XOR field: each SBM page's xor_val == XOR of all map[] */
 	for (pg = 0; pg < s->sbm_pgs; pg++) {
 		xor_computed = 0;
-		for (w = 0; w < SBM_LONGS_PG; w++)
-			xor_computed ^= pages[pg].mapInt[w];
+		for (w = 0; w < ADVFS_SBM_WORDS; w++)
+			xor_computed ^= pages[pg].map[w];
 		if (pages[pg].xor_val != xor_computed) {
 			failf(s, "SBM page %u xor_val=0x%08X computed=0x%08X",
 			    pg, pages[pg].xor_val, xor_computed);
@@ -301,40 +279,40 @@ group1_sbm(struct img_state *s, const char *imgpath)
 	fprintf(stderr, "  PASS: SBM XOR field validates on all %u pages\n",
 	    s->sbm_pgs);
 
-	/* 1d. total_clusters = vdBlkCnt / stgCluster.
-	 *     Count set bits in first total_clusters bits.
+	/* 1d. total_blks = vdBlkCnt, one bit for each block.
+	 *     Count set bits in first total_blks bits.
 	 *     Remaining bits in SBM must all be zero (no phantom allocations). */
-	total_clusters = s->vdBlkCnt / s->stgCluster;
-	set_clusters   = 0;
+	total_blks = s->vdBlkCnt;
+	set_blks   = 0;
 	for (pg = 0; pg < s->sbm_pgs; pg++) {
-		uint32_t base = pg * SBM_BITS_PG;
-		for (w = 0; w < SBM_LONGS_PG; w++) {
+		uint32_t base = pg * ADVFS_SBM_BITS;
+		for (w = 0; w < ADVFS_SBM_WORDS; w++) {
 			uint32_t word_base = base + w * 32U;
-			uint32_t v = pages[pg].mapInt[w];
+			uint32_t v = pages[pg].map[w];
 			uint32_t bit;
 			for (bit = 0; bit < 32U; bit++) {
-				uint32_t cluster = word_base + bit;
-				if (cluster >= total_clusters) {
+				uint32_t blk = word_base + bit;
+				if (blk >= total_blks) {
 					/* bits beyond volume must be zero */
 					if ((v >> bit) & 1U) {
 						failf(s, "SBM bit %u set beyond "
-						    "volume (total_clusters=%u)",
-						    cluster, total_clusters);
+						    "volume (total_blks=%u)",
+						    blk, total_blks);
 					}
 				} else if ((v >> bit) & 1U) {
-					set_clusters++;
+					set_blks++;
 				}
 			}
 		}
 	}
 	fprintf(stderr,
-	    "  PASS: allocated=%u free=%u total_clusters=%u\n",
-	    set_clusters,
-	    total_clusters - set_clusters,
-	    total_clusters);
+	    "  PASS: allocated=%u free=%u total_blks=%u\n",
+	    set_blks,
+	    total_blks - set_blks,
+	    total_blks);
 
 	/* 1e. Not entirely allocated (there must be some free space) */
-	if (set_clusters >= total_clusters) {
+	if (set_blks >= total_blks) {
 		fail(s, "SBM: volume appears entirely allocated (no free space)");
 	} else {
 		fprintf(stderr, "  PASS: volume has free space\n");
@@ -903,6 +881,7 @@ int
 main(int argc, char *argv[])
 {
 	int total_failures = 0;
+	uint32_t missing = 0;
 
 	if (argc >= 2) {
 		/* Single image mode */
@@ -926,14 +905,19 @@ main(int argc, char *argv[])
 			fd = open(path, O_RDONLY);
 			if (fd < 0) {
 				fprintf(stderr,
-				    "SKIP: %s not found (run generate-images "
-				    "first)\n", path);
+				    "FAIL: %s not found (make -C tests/unit "
+				    "fixtures)\n", path);
+				missing++;
 				continue;
 			}
 			total_failures += run_one_image(fd, path,
 			    fixtures[i].fileset);
 			close(fd);
 		}
+
+		if (missing == NFIXTURES)
+			return 1;
+		total_failures += (int)missing;
 
 		/* Group 6: multi-image consistency */
 		total_failures += group6_multi(IMAGES_DIR);

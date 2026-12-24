@@ -11,17 +11,28 @@ LIBA              = ../../lib/advfs/libadvfs.a
 LIBU              = ../../lib/userspace/libadvfs_userspace.a
 UNITY_SRC         = ../unity/unity.c
 MKFS_PATH        ?= $(abspath ../../tools/mkfs/mkfs_advfs)
+FSCK_PATH        ?= $(abspath ../../tools/fsck/fsck_advfs)
+ADVFSDB_PATH     ?= $(abspath ../../tools/advfsdb/advfsdb)
+POPULATE_PATH    ?= $(abspath ../../tools/advfsimg-populate/advfsimg-populate)
 REPLAY_PATH      ?= $(abspath ../../tools/advfs-replay/advfs-replay)
 IMAGES_DIR       ?= $(abspath ../images)
 TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_replay test_layout test_corrupt \
                     test_lib test_regress_001 test_bmtr_fs_stat
 
-.PHONY: check clean all
+.PHONY: check clean all fixtures
 
 all: $(TESTS)
 
-check: all
+# Images for test_layout and test_corrupt, new ones for each run
+fixtures:
+	@cd $(IMAGES_DIR) && \
+	$(MKFS_PATH) -s 8m clean_8m.img && \
+	$(MKFS_PATH) -s 64m clean_64m.img && \
+	$(MKFS_PATH) -s 256m clean_256m.img && \
+	$(MKFS_PATH) -s 64m -f userdata named_fileset.img
+
+check: all fixtures
 	@echo "=== Running unit tests ==="
 	@for t in $(TESTS); do \
 		printf "  %-30s" "$$t:"; \
@@ -38,6 +49,9 @@ check: all
 	done
 	@echo "=== All tests passed ==="
 
+# A change of the format has to reach all tests
+$(TESTS): $(wildcard ../../include/advfs/*.h ../../lib/userspace/include/*.h)
+
 test_ods: test_ods.c
 	$(CC) $(CFLAGS) -o $@ $<
 
@@ -45,7 +59,11 @@ test_mkfs: test_mkfs.c
 	$(CC) $(CFLAGS) -DMKFS_PATH='"$(MKFS_PATH)"' -o $@ $<
 
 test_advfsdb_nav: test_advfsdb_nav.c
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) \
+	    -DMKFS_PATH='"$(MKFS_PATH)"' \
+	    -DADVFSDB_PATH='"$(ADVFSDB_PATH)"' \
+	    -DPOPULATE_PATH='"$(POPULATE_PATH)"' \
+	    -o $@ $<
 
 test_validate: test_validate.c
 	$(CC) $(CFLAGS) -o $@ $<
@@ -72,6 +90,9 @@ test_lib: test_lib.c $(UNITY_SRC) $(LIBA) $(LIBU)
 test_regress_001: test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) \
 	    -o $@ test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
+
+test_bmtr_fs_stat: test_bmtr_fs_stat.c
+	$(CC) $(CFLAGS) -o $@ test_bmtr_fs_stat.c
 
 $(LIBA):
 	$(MAKE) -C ../../lib/advfs CC=$(CC)

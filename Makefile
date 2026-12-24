@@ -55,7 +55,7 @@ san-asan:
 san-lsan:
 	$(MAKE) CC=clang CFLAGS="$(WARN_FLAGS) $(SAN_FLAGS_LSAN) $(BASE_FLAGS)" all
 
-test: check-headers
+test: check-headers all
 	$(MAKE) -C tests/unit check
 
 check-headers:

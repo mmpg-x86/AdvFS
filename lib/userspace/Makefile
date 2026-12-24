@@ -14,7 +14,7 @@ all: $(LIB)
 $(LIB): $(OBJS)
 	ar rcs $@ $^
 
-%.o: %.c
+%.o: %.c $(wildcard include/*.h ../../include/advfs/*.h)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 clean:

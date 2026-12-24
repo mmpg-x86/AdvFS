@@ -54,10 +54,6 @@
 /* Percent into volume where SBM is placed (metaPhysLocPct) */
 #define MK_META_PCT		40U
 
-/* SBM page geometry (from bs_ods.h SBM_LONGS_PG / SBM_BITS_PG) */
-#define MK_SBM_LONGS_PG		((ADVFS_PGSZ - 8U) / 4U)	/* 2046 */
-#define MK_SBM_BITS_PG		(MK_SBM_LONGS_PG * 32U)	/* 65472 */
-
 /* RBMT reserved cell (BSPG_CELLS - 1) */
 #define MK_RBMT_RSVD_CELL	(ADVFS_BSPG_CELLS - 1U)		/* 27 */
 
@@ -165,23 +161,12 @@ mk_roundup(uint32_t v, uint32_t align)
 	return (v + align - 1U) & ~(align - 1U);
 }
 
-/* ------------------------------------------------------------------ */
-/* SBM page structure (bsStgBmT from bs_ods.h -- not in our ods.h)   */
-/* ------------------------------------------------------------------ */
-typedef struct mk_sbm_pg {
-	uint32_t lgSqNm;
-	uint32_t xor_val;
-	uint32_t mapInt[MK_SBM_LONGS_PG];
-} mk_sbm_pg_t;
-
-typedef char mk_sbm_sz_chk[sizeof(mk_sbm_pg_t) == ADVFS_PGSZ ? 1 : -1];
-
 /*
  * mk_sbm_set_bits -- set bits [bit_off .. bit_off+bit_cnt-1] in an SBM page.
  * Mirrors sbm_set_pg_bits() from bs_sbm.c.
  */
 static void
-mk_sbm_set_bits(mk_sbm_pg_t *pg, uint32_t bit_off, uint32_t bit_cnt)
+mk_sbm_set_bits(advfs_sbm_page_t *pg, uint32_t bit_off, uint32_t bit_cnt)
 {
 	uint32_t end_bit;
 	uint32_t first_word, last_word, word_bit;
@@ -201,22 +186,22 @@ mk_sbm_set_bits(mk_sbm_pg_t *pg, uint32_t bit_off, uint32_t bit_cnt)
 
 	if (first_word == last_word) {
 		mask &= all_set >> (word_bit + 31U - end_bit);
-		pg->mapInt[first_word] |= mask;
+		pg->map[first_word] |= mask;
 		pg->xor_val ^= mask;
 		return;
 	}
 
-	pg->mapInt[first_word] |= mask;
+	pg->map[first_word] |= mask;
 	pg->xor_val ^= mask;
 
 	for (i = first_word + 1U; i < last_word; i++) {
-		pg->mapInt[i] = all_set;
+		pg->map[i] = all_set;
 		pg->xor_val ^= all_set;
 	}
 
 	word_bit = last_word * 32U;
 	mask = all_set >> (word_bit + 31U - end_bit);
-	pg->mapInt[last_word] |= mask;
+	pg->map[last_word] |= mask;
 	pg->xor_val ^= mask;
 }
 
@@ -281,7 +266,7 @@ mk_compute_layout(uint32_t vd_blk_cnt, mk_layout_t *L)
 	 * size.  Fixed 2026-04-05.
 	 */
 	num_clusters = vd_blk_cnt;
-	sbm_pgs = (num_clusters + MK_SBM_BITS_PG - 1U) / MK_SBM_BITS_PG;
+	sbm_pgs = (num_clusters + ADVFS_SBM_BITS - 1U) / ADVFS_SBM_BITS;
 	if (sbm_pgs == 0)
 		sbm_pgs = 1U;
 	L->sbm_pgs  = sbm_pgs;
@@ -1010,7 +995,7 @@ write_rootdir_page(advfs_io_ops_t *io, const mk_layout_t *L)
 static int
 write_sbm(advfs_io_ops_t *io, const mk_layout_t *L)
 {
-	mk_sbm_pg_t page;
+	advfs_sbm_page_t page;
 	uint64_t off;
 	uint32_t pg;
 	uint32_t first_bits, second_bits;
@@ -1031,8 +1016,8 @@ write_sbm(advfs_io_ops_t *io, const mk_layout_t *L)
 
 	/* second range: SBM itself (preallocBlks=0) */
 	second_bits    = L->sbm_blks;
-	sbm_first_page = L->sbm_first / MK_SBM_BITS_PG;
-	sbm_first_bit  = L->sbm_first % MK_SBM_BITS_PG;
+	sbm_first_page = L->sbm_first / ADVFS_SBM_BITS;
+	sbm_first_bit  = L->sbm_first % ADVFS_SBM_BITS;
 
 	for (pg = 0; pg < L->sbm_pgs; pg++) {
 		uint32_t set_bits;
@@ -1040,21 +1025,21 @@ write_sbm(advfs_io_ops_t *io, const mk_layout_t *L)
 		memset(&page, 0, sizeof(page));
 
 		if (first_bits > 0U) {
-			set_bits = first_bits < MK_SBM_BITS_PG ?
-			    first_bits : MK_SBM_BITS_PG;
+			set_bits = first_bits < ADVFS_SBM_BITS ?
+			    first_bits : ADVFS_SBM_BITS;
 			mk_sbm_set_bits(&page, 0, set_bits);
 			first_bits -= set_bits;
 		}
 
 		if (second_bits > 0U && pg >= sbm_first_page) {
 			if (pg == sbm_first_page) {
-				uint32_t avail = MK_SBM_BITS_PG - sbm_first_bit;
+				uint32_t avail = ADVFS_SBM_BITS - sbm_first_bit;
 				set_bits = second_bits < avail ?
 				    second_bits : avail;
 				mk_sbm_set_bits(&page, sbm_first_bit, set_bits);
 			} else {
-				set_bits = second_bits < MK_SBM_BITS_PG ?
-				    second_bits : MK_SBM_BITS_PG;
+				set_bits = second_bits < ADVFS_SBM_BITS ?
+				    second_bits : ADVFS_SBM_BITS;
 				mk_sbm_set_bits(&page, 0, set_bits);
 			}
 			second_bits -= set_bits;
