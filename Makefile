@@ -22,7 +22,8 @@ CFLAGS  = -std=c99 -Wall -Wextra -Werror -pedantic -I$(ROOT)/include
 SSH_VM  = ssh -p 2222 -i ~/.ssh/netbsd_vm -o StrictHostKeyChecking=no root@localhost
 SHARED  = $(HOME)/research/advfs/shared
 
-SUBDIRS = lib/advfs lib/userspace tools/mkfs tools/advfsdb tools/fsck tools/advfs-replay
+SUBDIRS = lib/advfs lib/userspace tools/mkfs tools/advfsdb tools/fsck tools/advfs-replay \
+	tools/advfsimg-populate
 ifeq ($(shell uname -s),Linux)
 SUBDIRS += tools/defrag
 endif
