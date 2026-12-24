@@ -762,6 +762,7 @@ int advfs_recovery(struct advfs_sb_info *sbi)
 	if (err)
 		goto fail;
 
+	sbi->recovered = true;
 	printk(KERN_INFO "advfs: recovery complete\n");
 	advfs_log_scan_free(&scan);
 	return 0;

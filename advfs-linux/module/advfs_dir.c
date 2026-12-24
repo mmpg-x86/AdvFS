@@ -126,7 +126,7 @@ static struct dentry *advfs_lookup(struct inode *dir, struct dentry *dentry,
 		return ERR_PTR(err);
 	/* A name for a file that does not exist is damage */
 	if (inode == ERR_PTR(-ESTALE)) {
-		advfs_corrupt(dir->i_sb, "ino %llu has a name for tag %u, which is not in use\n",
+		advfs_corrupt(dir->i_sb, "ino %llu has a name for tag %u, which is not in use or has no links\n",
 		    (unsigned long long)dir->i_ino, tag.num);
 		inode = ERR_PTR(-EUCLEAN);
 	}
@@ -868,6 +868,8 @@ static int mcell_alloc(struct super_block *sb,
 		fst->advfs_st_gid = ADVFS_W32(from_kgid(sb->s_user_ns,
 		    attr->gid));
 		fst->advfs_st_nlink = ADVFS_W32(attr->nlink);
+		fst->dir_tag.num = ADVFS_W32(attr->dir_tag.num);
+		fst->dir_tag.seq = ADVFS_W32(attr->dir_tag.seq);
 		fst->advfs_st_rdev = ADVFS_W32(new_encode_dev(attr->rdev));
 		advfs_stat_times(fst, attr->time, attr->time, attr->time);
 		p += ((size_t)hdr.bCnt + 3U) & ~3U;
@@ -1733,17 +1735,18 @@ static void advfs_new_attr_init(struct advfs_new_attr *attr,
 	}
 	attr->mode = mode;
 	attr->nlink = nlink;
+	attr->dir_tag = nlink ? ADVFS_I(dir)->tag : (advfs_tag_t){ };
 	attr->rdev = 0;
 	attr->time = current_time(dir);
 }
 
 /*
- * A new file that has no name yet. For what takes more than one transaction
- * to complete: a crash before it gets its name leaks it, but never leaves a
- * name for something that is not complete.
+ * A new file that has no name yet, and no links. For what takes more than one
+ * transaction to complete: after a crash before it gets its name, recovery
+ * deletes it, and there never is a name for something that is not complete.
  */
 static struct inode *advfs_new_inode(advfs_idmap_t *idmap,
-    struct inode *dir, umode_t mode, uint32_t nlink)
+    struct inode *dir, umode_t mode)
 {
 	struct super_block *sb = dir->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
@@ -1755,7 +1758,7 @@ static struct inode *advfs_new_inode(advfs_idmap_t *idmap,
 	int tries = ADVFS_ROOM_TRIES;
 	int err;
 
-	advfs_new_attr_init(&attr, idmap, dir, mode, nlink);
+	advfs_new_attr_init(&attr, idmap, dir, mode, 0);
 
 	do {
 		err = advfs_make_file_room(sbi);
@@ -1778,7 +1781,7 @@ static struct inode *advfs_new_inode(advfs_idmap_t *idmap,
 	if (err)
 		return ERR_PTR(err);
 
-	inode = advfs_iget(sb, tag);
+	inode = advfs_iget_unlinked(sb, tag);
 
 	/* Nothing names the tag yet, so nothing else can free it */
 	if (IS_ERR(inode) && !advfs_ftx_start(sbi, FTX_NILH, &handle)) {
@@ -1810,6 +1813,11 @@ static int advfs_name_inode(struct inode *dir, struct dentry *dentry,
 
 	err = advfs_dir_add_entry(dir, &handle, slot, dentry->d_name.name,
 	    dentry->d_name.len, ADVFS_I(inode)->tag);
+	/* For a directory, "." is the second one */
+	set_nlink(inode, is_dir ? 2 : 1);
+	ADVFS_I(inode)->dir_tag = ADVFS_I(dir)->tag;
+	if (!err)
+		err = advfs_log_attr(inode, &handle);
 	if (!err && is_dir) {
 		inc_nlink(dir);
 		err = advfs_log_attr(dir, &handle);
@@ -1822,6 +1830,7 @@ static int advfs_name_inode(struct inode *dir, struct dentry *dentry,
 	if (err) {
 		if (is_dir)
 			set_nlink(dir, links);
+		clear_nlink(inode);
 		return err;
 	}
 	advfs_dir_changed(dir);
@@ -1914,7 +1923,6 @@ static int advfs_unlink(struct inode *dir, struct dentry *dentry)
 	struct advfs_sb_info *sbi = ADVFS_SB(dir->i_sb);
 	struct advfs_ftx_handle root_handle;
 	struct inode *inode = d_inode(dentry);
-	struct advfs_inode_info *ii = ADVFS_I(inode);
 	unsigned int links = inode->i_nlink, dir_links = dir->i_nlink;
 	int err;
 
@@ -1938,9 +1946,11 @@ static int advfs_unlink(struct inode *dir, struct dentry *dentry)
 		err = advfs_log_attr(dir, &root_handle);
 	} else {
 		drop_nlink(inode);
-		if (inode->i_nlink)
-			err = advfs_log_attr(inode, &root_handle);
 	}
+	/* Without a link it stays until the last user is gone, see
+	 * advfs_evict_inode(), or until recovery finds it */
+	if (!err)
+		err = advfs_log_attr(inode, &root_handle);
 	if (err)
 		advfs_ftx_fail(sbi, &root_handle);
 	else
@@ -1954,78 +1964,6 @@ static int advfs_unlink(struct inode *dir, struct dentry *dentry)
 
 	mark_inode_dirty(inode);
 	advfs_dir_changed(dir);
-
-	/* Eager free — best effort, errors are non-fatal (R5-B1 fix).
-	 *
-	 * The unlink itself already succeeded: directory entry is removed,
-	 * nlink decremented, both inodes marked dirty.  Returning an error
-	 * from the eager-free path is a VFS contract violation — userspace
-	 * sees the error, retries, gets ENOENT.  evict_inode handles the
-	 * cleanup if eager free fails here.
-	 *
-	 * C1 fix: both frees run as children of a single root FTX,
-	 * making them crash-atomic.  Tag freed first so worst-case
-	 * partial commit is a leaked mcell (fsck-recoverable) rather
-	 * than a dangling tag→freed-mcell pointer (review interim). */
-	if (!inode->i_nlink) {
-		struct advfs_ftx_handle free_handle;
-		advfs_tag_t tag = ii->tag;
-		int ferr;
-
-		/* advfs_write_inode() writes these mcells under xt_lock.
-		 * Once they are freed they can be another file's, so the
-		 * lock is held until tag.num says that they are gone. */
-		mutex_lock(&ii->xt_lock);
-
-		ferr = advfs_ftx_start(sbi, FTX_NILH, &free_handle);
-		if (ferr) {
-			pr_warn_ratelimited("unlink eager-free start failed (%d)\n",
-			    dir->i_sb->s_id, ferr);
-			goto out_unlock;
-		}
-
-		ferr = advfs_tag_free(dir->i_sb, &free_handle, &tag);
-		if (ferr) {
-			pr_warn_ratelimited("unlink eager-free tag_free failed (%d)\n",
-			    dir->i_sb->s_id, ferr);
-			advfs_ftx_fail(sbi, &free_handle);
-			goto out_unlock;
-		}
-
-		ferr = advfs_mcell_free(dir->i_sb, &free_handle,
-		    ii->primary_mcid);
-		if (ferr) {
-			pr_warn_ratelimited("unlink eager-free mcell_free failed (%d)\n",
-			    dir->i_sb->s_id, ferr);
-			advfs_ftx_fail(sbi, &free_handle);
-			goto out_unlock;
-		}
-
-		ferr = advfs_ftx_done(sbi, &free_handle, FTA_FS_REMOVE_V1,
-		    NULL, 0, NULL, 0);
-		if (ferr) {
-			pr_warn_ratelimited("unlink eager-free commit failed (%d)\n",
-			    dir->i_sb->s_id, ferr);
-			goto out_unlock;
-		}
-
-		/* Mark as freed to prevent double-free in evict_inode.
-		 * tag.num=0 is the primary guard; mcid sentinel is
-		 * belt-and-suspenders.  smp_store_release ensures the
-		 * guard writes are visible before any subsequent iput
-		 * (C15: dv, KCSAN on ARM64).
-		 * Note: mcid.cell is a 5-bit bitfield in advfs_mcell_id_t
-		 * (uint32_t cell : 5), so WRITE_ONCE cannot be used —
-		 * sizeof and typeof fail on bitfields. The plain store
-		 * is safe here because smp_store_release on tag.num
-		 * below provides the ordering barrier. */
-		ii->primary_mcid.cell = ADVFS_BSPG_CELLS;
-		smp_store_release(&ii->tag.num, 0);
-
-		advfs_xtra_free(dir->i_sb, ii, tag.num);
-out_unlock:
-		mutex_unlock(&ii->xt_lock);
-	}
 
 	return 0;
 }
@@ -2095,7 +2033,7 @@ out:
 
 /*
  * The directory is complete on disk before its name is added, so a crash
- * in between leaks an unnamed directory but never leaves a broken one.
+ * in between never leaves a broken one. Recovery deletes it.
  */
 static int advfs_do_mkdir(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode)
@@ -2108,7 +2046,7 @@ static int advfs_do_mkdir(advfs_idmap_t *idmap, struct inode *dir,
 	if (err)
 		return err;
 
-	inode = advfs_new_inode(idmap, dir, mode | S_IFDIR, 2);
+	inode = advfs_new_inode(idmap, dir, mode | S_IFDIR);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
@@ -2121,7 +2059,6 @@ static int advfs_do_mkdir(advfs_idmap_t *idmap, struct inode *dir,
 	if (!err)
 		err = advfs_name_inode(dir, dentry, &slot, inode);
 	if (err) {
-		clear_nlink(inode);
 		iput(inode);
 		return err;
 	}
@@ -2144,26 +2081,26 @@ static int advfs_mkdir(advfs_idmap_t *idmap, struct inode *dir,
 }
 #endif
 
-static bool advfs_dir_is_empty(struct inode *dir)
+/* 0 if only "." and ".." are in it */
+int advfs_dir_check_empty(struct inode *dir)
 {
 	struct advfs_inode_info *dii = ADVFS_I(dir);
 	uint32_t npages = advfs_dir_page_count(dii);
 	uint8_t *buf;
 	uint32_t pg;
-	bool empty = true;
+	int err = 0;
 
 	buf = kmalloc(ADVFS_PGSZ, GFP_NOFS);
 	if (!buf)
-		return false;	/* fail safe: assume not empty */
+		return -ENOMEM;
 
-	for (pg = 0; pg < npages && empty; pg++) {
+	for (pg = 0; pg < npages && !err; pg++) {
 		advfs_dir_iter_t it;
 		const advfs_dir_entry_t *e;
 
-		if (advfs_read_dir_page(dir, pg, buf)) {
-			empty = false;	/* fail safe, as above */
+		err = advfs_read_dir_page(dir, pg, buf);
+		if (err)
 			break;
-		}
 
 		advfs_dir_iter_init(&it, buf);
 		while ((e = advfs_dir_iter_next(&it)) != NULL) {
@@ -2176,20 +2113,20 @@ static bool advfs_dir_is_empty(struct inode *dir)
 				continue;
 			if (nc == 2 && e->name[0] == '.' && e->name[1] == '.')
 				continue;
-			empty = false;
+			err = -ENOTEMPTY;
 			break;
 		}
 	}
 
 	kfree(buf);
-	return empty;
+	return err;
 }
 
 static int advfs_rmdir(struct inode *dir, struct dentry *dentry)
 {
-	if (!advfs_dir_is_empty(d_inode(dentry)))
-		return -ENOTEMPTY;
-	return advfs_unlink(dir, dentry);
+	int err = advfs_dir_check_empty(d_inode(dentry));
+
+	return err ? err : advfs_unlink(dir, dentry);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2335,6 +2272,8 @@ static int advfs_exchange(struct inode *old_dir, struct dentry *old_dentry,
 		return err;
 	}
 
+	ADVFS_I(a)->dir_tag = ADVFS_I(new_dir)->tag;
+	ADVFS_I(b)->dir_tag = ADVFS_I(old_dir)->tag;
 	inode_set_ctime_current(a);
 	mark_inode_dirty(a);
 	inode_set_ctime_current(b);
@@ -2367,8 +2306,11 @@ static int advfs_rename(advfs_idmap_t *idmap,
 		return advfs_exchange(old_dir, old_dentry, new_dir,
 		    new_dentry);
 
-	if (is_dir && new_inode && !advfs_dir_is_empty(new_inode))
-		return -ENOTEMPTY;
+	if (is_dir && new_inode) {
+		err = advfs_dir_check_empty(new_inode);
+		if (err)
+			return err;
+	}
 
 	err = advfs_dir_make_room(new_dir, new_dentry->d_name.len, &slot);
 	if (err)
@@ -2415,9 +2357,8 @@ static int advfs_rename(advfs_idmap_t *idmap,
 			drop_nlink(new_dir);
 		} else {
 			drop_nlink(new_inode);
-			if (new_inode->i_nlink)
-				err = advfs_log_attr(new_inode, &root_handle);
 		}
+		err = advfs_log_attr(new_inode, &root_handle);
 	}
 	if (is_dir && old_dir != new_dir) {
 		drop_nlink(old_dir);
@@ -2437,6 +2378,7 @@ static int advfs_rename(advfs_idmap_t *idmap,
 
 	if (new_inode)
 		mark_inode_dirty(new_inode);
+	ADVFS_I(old_inode)->dir_tag = ADVFS_I(new_dir)->tag;
 	inode_set_ctime_current(old_inode);
 	mark_inode_dirty(old_inode);
 	advfs_dir_changed(old_dir);
@@ -2483,6 +2425,7 @@ static int advfs_link(struct dentry *old_dentry, struct inode *dir,
 	}
 
 	inc_nlink(inode);
+	ADVFS_I(inode)->dir_tag = ADVFS_I(dir)->tag;
 	inode_set_ctime_current(inode);
 	err = advfs_log_attr(inode, &root_handle);
 	if (err)
@@ -2557,7 +2500,7 @@ static int advfs_symlink(advfs_idmap_t *idmap, struct inode *dir,
 	if (err)
 		return err;
 
-	inode = advfs_new_inode(idmap, dir, S_IFLNK | 0777, 1);
+	inode = advfs_new_inode(idmap, dir, S_IFLNK | 0777);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
@@ -2567,7 +2510,6 @@ static int advfs_symlink(advfs_idmap_t *idmap, struct inode *dir,
 	if (!err)
 		err = advfs_name_inode(dir, dentry, &slot, inode);
 	if (err) {
-		clear_nlink(inode);
 		iput(inode);
 		return err;
 	}
@@ -2583,12 +2525,13 @@ static int advfs_symlink(advfs_idmap_t *idmap, struct inode *dir,
 static int advfs_tmpfile(advfs_idmap_t *idmap, struct inode *dir,
     struct file *file, umode_t mode)
 {
-	struct inode *inode = advfs_new_inode(idmap, dir, mode, 1);
+	struct inode *inode = advfs_new_inode(idmap, dir, mode);
 
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
-	/* Takes the link that the inode has */
+	/* d_tmpfile() takes one link away */
+	set_nlink(inode, 1);
 	d_tmpfile(file, inode);
 	return finish_open_simple(file, 0);
 }

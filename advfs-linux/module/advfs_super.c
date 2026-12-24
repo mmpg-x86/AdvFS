@@ -902,11 +902,17 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				goto err_close_volumes;
 		}
 	} else {
-		/* The device cannot be written to, or must not be: warn if
-		 * dirty but allow */
+		/* Without a replay, metadata can be from in the middle of a
+		 * transaction. Only for who asks for it. */
 		if (!advfs_log_init(sbi) && sbi->journal.active &&
-		    !advfs_log_is_clean_shutdown(sbi))
+		    !advfs_log_is_clean_shutdown(sbi)) {
+			if (!sbi->norecovery) {
+				advfs_err(sb, "the log needs replay and the device is read-only, mount with norecovery to read it as it is\n");
+				err = -EROFS;
+				goto err_close_volumes;
+			}
 			advfs_warn(sb, "the log needs replay and is not replayed, recent changes can be missing\n");
+		}
 		sbi->journal.active = false;
 	}
 
@@ -955,6 +961,18 @@ got_root:
 	if (!sb->s_root) {
 		err = -ENOMEM;
 		goto err_close_volumes;
+	}
+
+	if (sbi->recovered) {
+		unsigned long rdonly = sb->s_flags & SB_RDONLY;
+
+		/* Part of the recovery, which a read-only mount does too */
+		sb->s_flags &= ~SB_RDONLY;
+		err = advfs_delete_orphans(sb);
+		sb->s_flags |= rdonly;
+		if (err)
+			advfs_warn(sb, "files without a name not deleted (%d)\n",
+			    err);
 	}
 
 	advfs_info(sb, "mounted (ODS v%u, %u vols)\n",

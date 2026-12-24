@@ -401,9 +401,10 @@ advfs_log_header_validate(const advfs_log_header_t *h)
 /* Validates a BMTR_FS_STAT record read from a primary mcell.         */
 /* Checks:                                                            */
 /*   - mode has a valid S_IF* type in bits 15:12                     */
-/*   - nlink > 0 (file must have at least one link)                  */
 /*   - size >= 0 (negative size is corrupt)                          */
 /*   - timestamps: any value accepted (pre-epoch is valid)           */
+/* Any link count is valid. It is 0 for a file that was deleted while  */
+/* it was in use, until the last user is gone or the next recovery.   */
 /* ------------------------------------------------------------------ */
 static inline int
 advfs_fs_stat_validate(const advfs_fs_stat_t *st)
@@ -429,10 +430,6 @@ advfs_fs_stat_validate(const advfs_fs_stat_t *st)
 	default:
 		return ADVFS_E_CORRUPT;	/* invalid or missing type bits */
 	}
-
-	/* A file with zero links should not exist on disk */
-	if (st->advfs_st_nlink == 0)
-		return ADVFS_E_CORRUPT;
 
 	/* Negative size is structural corruption */
 	if (st->advfs_st_size < 0)

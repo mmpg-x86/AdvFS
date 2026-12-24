@@ -375,6 +375,7 @@ struct advfs_sb_info {
 						 * its pages in memory */
 	}			journal;
 	bool			norecovery;	/* mount option */
+	bool			recovered;	/* this mount replayed the log */
 	bool			shutdown;	/* until the next mount, nothing
 						 * is read or written */
 
@@ -544,6 +545,11 @@ struct advfs_inode_info {
 
 	uint32_t             bsd_flags;	/* advfs_st_flags */
 
+	/* The directory of the name it got last, 0 if that is not known. On
+	 * disk it is 0 without links, which tells a file that was deleted
+	 * from one with a damaged link count. */
+	advfs_tag_t          dir_tag;
+
 	struct inode         vfs_inode;	/* MUST be last */
 };
 
@@ -556,6 +562,17 @@ static inline struct advfs_xt_map *advfs_xt_locked(struct advfs_inode_info *ii)
 {
 	return rcu_dereference_protected(ii->xt,
 	    lockdep_is_held(&ii->xt_lock));
+}
+
+/* A mcell of a file: its volume and its place in that volume's BMT */
+struct advfs_cell_ref {
+	uint32_t		vd;
+	advfs_mcell_id_t	id;
+};
+
+static inline bool advfs_cell_set(const struct advfs_cell_ref *c)
+{
+	return c->id.page != 0 || c->id.cell != 0;
 }
 
 /* advfs_log.c — Tru64-compatible operational log */
@@ -592,6 +609,7 @@ int fta_xtnt_overflow_undo(struct super_block *sb, const void *rec, uint32_t len
 extern struct kmem_cache *advfs_inode_cache;
 void advfs_init_once(void *foo);
 struct inode *advfs_iget(struct super_block *sb, advfs_tag_t tag);
+struct inode *advfs_iget_unlinked(struct super_block *sb, advfs_tag_t tag);
 void advfs_evict_inode(struct inode *inode);
 int advfs_write_inode(struct inode *inode, struct writeback_control *wbc);
 int advfs_store_inode(struct inode *inode);
@@ -603,6 +621,7 @@ void advfs_shutdown(struct super_block *sb);
 void advfs_free_inode(struct inode *inode);
 
 /* advfs_dir.c — directory operations + mutation helpers + agents */
+int advfs_dir_check_empty(struct inode *dir);
 int fta_bmt_put_rec_redo(struct super_block *sb,
     const void *rec, uint32_t len);
 int advfs_cell_redo(struct advfs_volume *vol, uint32_t blk,
@@ -632,6 +651,7 @@ struct advfs_new_attr {
 	kuid_t			uid;
 	kgid_t			gid;
 	uint32_t		nlink;
+	advfs_tag_t		dir_tag;	/* 0 without a name */
 	dev_t			rdev;
 	struct timespec64	time;
 };
@@ -800,6 +820,11 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 int advfs_extent_move(struct advfs_inode_info *ii, uint32_t idx,
     uint32_t vdblk, uint32_t vd_index);
 int advfs_shrink(struct inode *inode, loff_t size);
+/* Runs that are freed with the file in one transaction */
+#define ADVFS_DELETE_RUNS	6
+int advfs_delete_orphans(struct super_block *sb);
+int advfs_extent_clear_runs(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *parent, struct list_head *runs);
 int advfs_replace_pages(struct inode *inode, uint32_t first, uint32_t end,
     uint32_t hole, loff_t size, bool *done);
 int advfs_pending_commit(struct inode *inode);
@@ -808,8 +833,6 @@ int advfs_map_page(struct inode *inode, uint32_t fob,
 int advfs_mcell_map_page(struct advfs_sb_info *sbi, const advfs_mcell_t *mc,
     uint32_t vd, uint32_t page, struct advfs_volume **vol_out,
     uint32_t *vdblk_out);
-void advfs_xtra_free(struct super_block *sb, struct advfs_inode_info *ii,
-    uint32_t tag_num);
 
 /* advfs_file.c */
 int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);

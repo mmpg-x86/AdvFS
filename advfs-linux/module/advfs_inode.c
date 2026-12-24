@@ -40,6 +40,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->pending = RB_ROOT;
 	ii->tail_clear = false;
 	ii->bsd_flags = 0;
+	ii->dir_tag = (advfs_tag_t){ };
 	return &ii->vfs_inode;
 }
 
@@ -287,6 +288,90 @@ static void advfs_forget_runs(struct list_head *runs)
 	INIT_LIST_HEAD(runs);
 }
 
+static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
+    uint32_t end, uint32_t hole, struct advfs_xt_map **cut);
+
+/* The last step: give up the tag and the primary mcell, and the blocks in
+ * runs */
+static int advfs_delete_commit(struct inode *inode, struct list_head *runs)
+{
+	struct super_block *sb = inode->i_sb;
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct advfs_ftx_handle handle;
+	advfs_tag_t tag = ii->tag;
+	int err;
+
+	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
+	if (err)
+		return err;
+	err = advfs_tag_free(sb, &handle, &tag);
+	if (!err)
+		err = advfs_mcell_free(sb, &handle, ii->primary_mcid);
+	if (!err)
+		err = advfs_extent_clear_runs(sbi, &handle, runs);
+	if (err) {
+		advfs_ftx_fail(sbi, &handle);
+		return err;
+	}
+	return advfs_ftx_done(sbi, &handle, FTA_FS_REMOVE_V1, NULL, 0,
+	    NULL, 0);
+}
+
+/*
+ * Delete a file that has no links and no users any more. On disk it exists
+ * until here, with a link count of 0. Recovery loads such files, so that the
+ * rest of this is done after a crash.
+ */
+static int advfs_delete_inode(struct inode *inode)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct advfs_cell_ref xtra = { ii->xtra_vd, ii->xtra_mcid };
+	struct advfs_xt_map *cut;
+	struct advfs_run *r;
+	LIST_HEAD(runs);
+	uint32_t n = 0;
+	int err;
+
+	mutex_lock(&ii->xt_lock);
+	err = advfs_extent_replace(ii, 0, UINT_MAX, 0, &cut);
+	if (cut)
+		advfs_drop_blocks(inode, cut, 0, UINT_MAX, &runs);
+	mutex_unlock(&ii->xt_lock);
+	kvfree(cut);
+	if (err)
+		return err;
+	list_for_each_entry(r, &runs, list)
+		n++;
+
+	/* What does not fit one transaction: first a file without blocks */
+	if (n > ADVFS_DELETE_RUNS || advfs_cell_set(&xtra)) {
+		i_size_write(inode, 0);
+		err = advfs_store_inode(inode);
+		if (!err)
+			advfs_free_runs(inode, &runs);
+		advfs_forget_runs(&runs);
+		if (err)
+			return err;
+	}
+
+	err = advfs_delete_commit(inode, &runs);
+	if (err == -EUCLEAN && !list_empty(&runs)) {
+		/* The bitmap does not agree that these are its blocks. That
+		 * must not keep the file. */
+		LIST_HEAD(none);
+
+		err = advfs_delete_commit(inode, &none);
+		if (!err)
+			advfs_free_runs(inode, &runs);
+	} else if (!err) {
+		list_for_each_entry(r, &runs, list)
+			advfs_extent_give(r->vol, r->start, r->count);
+	}
+	advfs_forget_runs(&runs);
+	return err;
+}
+
 void advfs_evict_inode(struct inode *inode)
 {
 	struct super_block *sb = inode->i_sb;
@@ -299,70 +384,18 @@ void advfs_evict_inode(struct inode *inode)
 	invalidate_inode_buffers(inode);
 #endif
 
-	/* When nlink drops to 0, free the file's on-disk resources:
-	 * SBM blocks (extent data) and tag directory slot.
-	 * Without this, deleted files leak SBM blocks permanently,
-	 * and under heavy create+delete the allocator eventually
-	 * hands out blocks that overlap live metadata. */
 	if (!inode->i_nlink && !is_bad_inode(inode) &&
 	    !advfs_is_shutdown(sb)) {
-		int ferr = 0;
+		int err;
 
 		/* The last user of a deleted file can go away at any time,
 		 * also while the filesystem is frozen */
 		sb_start_intwrite(sb);
-
-		/* Free mcell + tag directory slot.
-		 * Guard: if advfs_unlink already freed these eagerly
-		 * (Bug 4 fix), tag.num == 0 and mcid.cell >= BSPG_CELLS.
-		 * C15 fix (review): smp_load_acquire
-		 * pairs with smp_store_release in unlink — required for
-		 * ARM64 where READ_ONCE does not provide acquire semantics,
-		 * so a stale mcid.cell could be read alongside tag.num==0. */
-		if (smp_load_acquire(&ii->tag.num) != 0) {
-			struct advfs_ftx_handle free_handle;
-			advfs_tag_t tag = ii->tag;
-
-			ferr = advfs_ftx_start(sbi, FTX_NILH,
-			    &free_handle);
-			if (!ferr) {
-				ferr = advfs_tag_free(sb, &free_handle,
-				    &tag);
-				if (!ferr)
-					ferr = advfs_mcell_free(sb,
-					    &free_handle,
-					    ii->primary_mcid);
-				if (ferr)
-					advfs_ftx_fail(sbi, &free_handle);
-				else
-					ferr = advfs_ftx_done(sbi, &free_handle,
-					    FTA_FS_REMOVE_V1,
-					    NULL, 0, NULL, 0);
-				if (!ferr)
-					advfs_xtra_free(sb, ii, tag.num);
-			}
-			/* R5-H1 fix: log free failures so admin knows
-			 * fsck is needed. evict_inode cannot fail, so the
-			 * leak is unavoidable — but silence is unacceptable. */
-			if (ferr)
-				pr_warn_ratelimited("evict tag %u: free failed (%d), leaked until fsck\n",
-				    sb->s_id, tag.num, ferr);
-		} else {
-			/* What unlink could not free of the mcell chain */
-			advfs_xtra_free(sb, ii, inode->i_ino);
-		}
-
-		/* The blocks last, and only if no file on disk has them any
-		 * more: the allocator gives them to the next one that asks. */
-		if (!ferr) {
-			LIST_HEAD(runs);
-
-			advfs_drop_blocks(inode,
-			    rcu_dereference_protected(ii->xt, true), 0,
-			    UINT_MAX, &runs);
-			advfs_free_runs(inode, &runs);
-		}
+		err = advfs_delete_inode(inode);
 		sb_end_intwrite(sb);
+		if (err)
+			pr_warn_ratelimited("tag %u: not deleted (%d), its space is lost until fsck\n",
+			    sb->s_id, ii->tag.num, err);
 	}
 
 	/* Left over if the inode could not be written: not on disk either */
@@ -1081,16 +1114,7 @@ int fta_xtnt_overflow_undo(struct super_block *sb,
 	return 0;
 }
 
-/* A mcell of a file: its volume and its place in that volume's BMT */
-struct advfs_cell_ref {
-	uint32_t		vd;
-	advfs_mcell_id_t	id;
-};
 
-static bool advfs_cell_set(const struct advfs_cell_ref *c)
-{
-	return c->id.page != 0 || c->id.cell != 0;
-}
 
 /*
  * The BSR_XTRA_XTNTS record of a mcell and the number of entries in it.
@@ -1266,11 +1290,16 @@ void advfs_stat_times(advfs_fs_stat_t *fst, struct timespec64 atime,
 /* Everything but the size */
 static void advfs_stat_fill(struct inode *inode, advfs_fs_stat_t *fst)
 {
+	advfs_tag_t parent;
+
 	fst->advfs_st_mode  = ADVFS_W32(inode->i_mode);
 	fst->advfs_st_uid   = ADVFS_W32(i_uid_read(inode));
 	fst->advfs_st_gid   = ADVFS_W32(i_gid_read(inode));
 	fst->advfs_st_nlink = ADVFS_W32(inode->i_nlink);
 	fst->advfs_st_flags = ADVFS_W32(READ_ONCE(ADVFS_I(inode)->bsd_flags));
+	parent = inode->i_nlink ? ADVFS_I(inode)->dir_tag : (advfs_tag_t){ };
+	fst->dir_tag.num = ADVFS_W32(parent.num);
+	fst->dir_tag.seq = ADVFS_W32(parent.seq);
 	advfs_stat_times(fst, inode_get_atime(inode), inode_get_mtime(inode),
 	    inode_get_ctime(inode));
 }
@@ -1529,32 +1558,6 @@ static int advfs_xtra_free_chain(struct super_block *sb,
 }
 
 /*
- * Free the BSR_XTRA_XTNTS mcells of a removed file whose tag was tag_num.
- * The primary mcell and the tag are gone by now, so a crash leaves mcells
- * without an owner for fsck and never a file whose chain names freed mcells.
- * What could not be freed stays in ii for the next call.
- */
-void advfs_xtra_free(struct super_block *sb, struct advfs_inode_info *ii,
-    uint32_t tag_num)
-{
-	struct advfs_cell_ref head = { ii->xtra_vd, ii->xtra_mcid };
-	advfs_tag_t tag = ii->tag;
-	int err;
-
-	if (!advfs_cell_set(&head))
-		return;
-
-	tag.num = tag_num;
-	err = advfs_xtra_free_chain(sb, &head, tag);
-	ii->xtra_vd = head.vd;
-	ii->xtra_mcid = head.id;
-
-	if (err)
-		pr_warn_ratelimited("tag %u: extent mcells not freed (%d)\n",
-		    sb->s_id, tag_num, err);
-}
-
-/*
  * Allocate mcells for xt[0..count) and chain them, the last one first, so
  * that every new mcell names its successor when it is written. Nothing
  * points at the new chain yet: a crash or an error leaves the file as it
@@ -1753,15 +1756,9 @@ int advfs_store_inode(struct inode *inode)
 	if (advfs_is_shutdown(sb))
 		return -EIO;
 
-	/* Serializes with extent growth, with another write of this inode
-	 * and with unlink, which frees the mcells this function writes. */
+	/* Serializes with extent growth and with another write of this
+	 * inode */
 	mutex_lock(&ii->xt_lock);
-
-	/* Freed by unlink: the mcells can be another file's by now */
-	if (smp_load_acquire(&ii->tag.num) == 0) {
-		mutex_unlock(&ii->xt_lock);
-		return 0;
-	}
 
 	/* Before the map, so that no crash leaves the file with blocks that
 	 * the allocator would give to another one */
@@ -2190,6 +2187,8 @@ static int advfs_fill_inode(struct inode *inode)
 			return -EUCLEAN;
 		}
 		set_nlink(inode, ADVFS_R32(fst.advfs_st_nlink));
+		ii->dir_tag.num = ADVFS_R32(fst.dir_tag.num);
+		ii->dir_tag.seq = ADVFS_R32(fst.dir_tag.seq);
 		inode->i_blocks = (blkcnt_t)mapped_pages * (ADVFS_PGSZ / 512);
 
 		{
@@ -2262,7 +2261,8 @@ static int advfs_fill_inode(struct inode *inode)
 /* advfs_iget                                                         */
 /* ------------------------------------------------------------------ */
 
-struct inode *advfs_iget(struct super_block *sb, advfs_tag_t tag)
+static struct inode *advfs_iget_any(struct super_block *sb, advfs_tag_t tag,
+    bool unlinked)
 {
 	struct advfs_iget_arg arg = { .tag = tag };
 	struct inode *inode;
@@ -2280,11 +2280,109 @@ struct inode *advfs_iget(struct super_block *sb, advfs_tag_t tag)
 		return inode;
 
 	err = advfs_fill_inode(inode);
+	if (!err && !inode->i_nlink && !unlinked)
+		err = -ESTALE;
 	if (err) {
-		iget_failed(inode);
+		iget_failed(inode);	/* a bad inode, which is not deleted */
 		return ERR_PTR(err);
 	}
 
 	unlock_new_inode(inode);
 	return inode;
+}
+
+/*
+ * A file that has a name or a handle. If it has no links, it must be in memory
+ * already, open. On disk that is a damaged image, or a file that only
+ * advfs_delete_orphans() should see.
+ */
+struct inode *advfs_iget(struct super_block *sb, advfs_tag_t tag)
+{
+	return advfs_iget_any(sb, tag, false);
+}
+
+/* A file that may have no links. It is deleted when the caller drops it,
+ * unless it gets one before. */
+struct inode *advfs_iget_unlinked(struct super_block *sb, advfs_tag_t tag)
+{
+	return advfs_iget_any(sb, tag, true);
+}
+
+/*
+ * Delete the files that have no links. After a crash these are the ones that
+ * were deleted while they were in use, temporary files, and new ones that had
+ * no name yet. Called at mount, when nothing else uses the filesystem.
+ */
+int advfs_delete_orphans(struct super_block *sb)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	uint32_t page, slot, found = 0;
+	advfs_tdir_pg_t *tdir;
+	advfs_bmt_page_t *bmt;
+	int err = 0, ret;
+
+	tdir = kmalloc(sizeof(*tdir), GFP_KERNEL);
+	bmt = kmalloc(sizeof(*bmt), GFP_KERNEL);
+	if (!tdir || !bmt) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	for (page = 0; page < sbi->tagdir.pages; page++) {
+		err = advfs_tagdir_get(sbi, page, tdir);
+		if (err)
+			break;
+
+		for (slot = 1; slot < ADVFS_TD_TAGS_PG; slot++) {
+			const advfs_tag_record_t *tr = &tdir->tMapA[slot];
+			advfs_mcell_id_t mcid = tr->u.inuse.bfMCId;
+			const advfs_fs_stat_t *fst;
+			struct advfs_volume *vol;
+			struct inode *inode;
+			advfs_tag_t tag;
+
+			tag.num = page * ADVFS_TD_TAGS_PG + slot;
+			tag.seq = ADVFS_R16(tr->u.inuse.seqNo);
+			if (!(tag.seq & ADVFS_TD_IN_USE) ||
+			    tag.num <= sbi->root_tag.num ||
+			    mcid.cell >= ADVFS_BSPG_CELLS)
+				continue;
+
+			/* Damage is for fsck, and must not stop the mount */
+			vol = advfs_extent_volume(sbi,
+			    ADVFS_R16(tr->u.inuse.vdIndex));
+			if (!vol || advfs_bmt_get(vol, mcid.page, bmt) ||
+			    bmt->bsMCA[mcid.cell].tag.num != tag.num)
+				continue;
+			fst = advfs_stat_rec(&bmt->bsMCA[mcid.cell]);
+			if (!fst || fst->advfs_st_nlink)
+				continue;
+			if (fst->dir_tag.num) {
+				advfs_warn(sb, "tag %u has no links but a directory, not deleted\n",
+				    tag.num);
+				continue;
+			}
+
+			inode = advfs_iget_unlinked(sb, tag);
+			if (IS_ERR(inode))
+				continue;
+			ret = S_ISDIR(inode->i_mode) ?
+			    advfs_dir_check_empty(inode) : 0;
+			if (ret) {
+				advfs_warn(sb, "directory %u has no links but names, not deleted (%d)\n",
+				    tag.num, ret);
+				set_nlink(inode, 1);	/* or iput() would */
+				iput(inode);
+				continue;
+			}
+			iput(inode);
+			found++;
+		}
+	}
+	if (found)
+		advfs_info(sb, "found %u files without a name, to be deleted\n", found);
+out:
+	kfree(bmt);
+	kfree(tdir);
+	return err;
 }

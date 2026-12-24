@@ -696,6 +696,26 @@ int advfs_extent_set_runs(struct super_block *sb,
 	return sbm_change_runs(ADVFS_SB(sb), p, n, 1);
 }
 
+/* Clear the bits of all runs on the list, as children of parent. The caller
+ * lets the allocator have the blocks once the root has committed. */
+int advfs_extent_clear_runs(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *parent, struct list_head *runs)
+{
+	struct advfs_run *r;
+	int err = 0;
+
+	list_for_each_entry(r, runs, list) {
+		err = r->start < ADVFS_MIN_DATA_BLK ||
+		    (uint64_t)r->start + r->count > r->vol->total_clusters ?
+		    -EUCLEAN :
+		    sbm_change_bits(sbi, r->vol, parent, r->start, r->count,
+		    0);
+		if (err)
+			break;
+	}
+	return err;
+}
+
 /*
  * Free the blocks of all runs on the list, many to a transaction, and empty
  * the list. As in advfs_extent_free_vol(), the allocator gets blocks only
