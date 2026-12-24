@@ -134,7 +134,7 @@ fill(void)
 	pg.nextfreeMCId.cell = CHAIN + 2U;
 	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 	    ADVFS_E_OK);
-	CHECK(advfs_tag_relink(&dom) == ADVFS_E_OK);
+	CHECK(advfs_tag_relink(&dom, false) == ADVFS_E_OK);
 }
 
 static advfs_check_res_t
@@ -643,7 +643,7 @@ tag_pages(void)
 		memset(&rec, 0, sizeof(rec));
 		CHECK(advfs_tag_write(&dom, FIRST + NFILES - 1U, &rec) ==
 		    ADVFS_E_OK);
-		CHECK(advfs_tag_relink(&dom) == ADVFS_E_OK);
+		CHECK(advfs_tag_relink(&dom, false) == ADVFS_E_OK);
 		root_name("far", FAR_TAG);
 
 		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) ==

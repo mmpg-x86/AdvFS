@@ -1034,7 +1034,7 @@ advfs_jrnl_apply(advfs_dom_t *dom, const advfs_jrec_t *r, bool undo)
 /* ------------------------------------------------------------------ */
 
 int
-advfs_tag_relink(advfs_dom_t *dom)
+advfs_tag_relink(advfs_dom_t *dom, bool holes)
 {
 	advfs_tdir_pg_t td;
 	uint32_t page, slot, head;
@@ -1043,6 +1043,8 @@ advfs_tag_relink(advfs_dom_t *dom)
 
 	for (page = 0; page < dom->td_pages; page++) {
 		rc = advfs_rsv_read(dom, 1, ADVFS_RSV_TAGDIR, page, &td);
+		if (rc == ADVFS_E_CORRUPT && holes)
+			continue;
 		if (rc != ADVFS_E_OK)
 			return rc;
 		head = 0;
@@ -1337,7 +1339,7 @@ advfs_jrnl_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn,
 		res->rest = true;
 		return ADVFS_E_CORRUPT;
 	}
-	rc = advfs_tag_relink(dom);
+	rc = advfs_tag_relink(dom, false);
 	if (rc == ADVFS_E_OK && to_lsn == 0)
 		rc = jrnl_mark_clean(dom, j->highest + 1U);
 	return rc;

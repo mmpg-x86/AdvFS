@@ -495,6 +495,31 @@ test_foreign(void)
 	CHECK(fsck("f1.img f2.img") == 0);
 }
 
+/* The first mcell of the root directory does not tell that it is one, and the
+ * tag directory does not have it */
+static int
+lose_root(advfs_dom_t *dom, bool cell)
+{
+	advfs_tag_record_t rec;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+	int rc;
+
+	rc = advfs_file_open(dom, ADVFS_TAG_ROOT, &f);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	advfs_file_close(&f);
+	memset(&rec, 0, sizeof(rec));
+	rc = advfs_tag_write(dom, ADVFS_TAG_ROOT, &rec);
+	if (cell) {
+		rc |= advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, f.cell.page, &pg);
+		memset(&pg.bsMCA[f.cell.cell].tag, 0,
+		    sizeof(pg.bsMCA[f.cell.cell].tag));
+		rc |= advfs_rsv_write(dom, 1, ADVFS_RSV_BMT, f.cell.page, &pg);
+	}
+	return rc;
+}
+
 /* Without the domain root no module mounts the domain.  With it, but for too
  * few volumes, it would be mounted without the others. */
 static void
@@ -610,6 +635,136 @@ test_no_root(void)
 	CHECK(strstr(out, "volume 2 of the domain was not given") != NULL);
 	CHECK(sh("cmp u.img w.img") == 0);
 #undef ZERO_ROOT
+}
+
+/*
+ * Tags that do not lead to their files: the root directory, a directory and a
+ * file, with what a damaged page can have.  The files are all there.
+ */
+static void
+test_tags(void)
+{
+	static const uint32_t tags[] = { ADVFS_TAG_FILESET, ADVFS_TAG_ROOT,
+	    20, 21 };
+	static const char *const names[] = { "dir", "file" };
+	static const uint8_t junk[][8] = {
+		{ 0 },
+		{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff },
+		{ 0x01, 0x80, 0x01, 0, 0, 0x05, 0, 0 },	/* another mcell */
+		{ 0x01, 0 },			/* free, used once */
+	};
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_tdir_pg_t td;
+	advfs_dom_t dom;
+	advfs_file_t f;
+	uint32_t i, k;
+	int rc;
+
+	printf("== damaged tags\n");
+	CHECK(sh("cp clean.img t.img") == 0);
+	CHECK(open_dom(&dom, "t.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 20, S_IFDIR | 0755U, 0, "", true);
+	rc |= add_file(&dom, 1, 21, S_IFREG | 0644U, 5, "file\n", true);
+	rc |= add_names(&dom, names, tags + 2, 2);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	(void)fsck("-y t.img");
+	CHECK(fsck("--strict t.img") == 0);
+	for (k = 0; k < 4U * 5U; k++) {
+		CHECK(sh("cp t.img u.img") == 0);
+		CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+		memcpy(&rec, junk[k / 5U], sizeof(rec));
+		for (i = 0; i < 4U; i++) {
+			/* One of them, or all */
+			if (k % 5U == i || k % 5U == 4U)
+				CHECK(advfs_tag_write(&dom, tags[i], &rec) ==
+				    ADVFS_E_OK);
+		}
+		CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(fsck("u.img") == 4);
+		CHECK(strstr(out, "is damaged, its file starts at") != NULL);
+		CHECK(fsck("-p u.img") == 1);
+		CHECK(fsck("--strict u.img") == 0);
+		CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+		CHECK(advfs_path_lookup(&dom, "/dir", &i) == ADVFS_E_OK &&
+		    i == 20);
+		CHECK(advfs_path_lookup(&dom, "/file", &i) == ADVFS_E_OK &&
+		    i == 21);
+		rc = advfs_file_open(&dom, 21, &f);
+		CHECK(rc == ADVFS_E_OK && f.map.npages == 1);
+		if (rc == ADVFS_E_OK)
+			advfs_file_close(&f);
+		advfs_dom_close(&dom);
+	}
+
+	/* A mcell of a file that was deleted does not bring it back */
+	CHECK(sh("cp t.img u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 2, 22, S_IFREG | 0644U, 5, "gone\n", false);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	(void)fsck("-y u.img");
+	CHECK(strstr(out, "tag 22 is damaged") == NULL);
+	CHECK(fsck("--strict u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(advfs_file_open(&dom, 22, &f) != ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	/* Nor does that of a file that fsck itself gave up */
+	CHECK(sh("cp clean.img u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 20, S_IFLNK | 0777U, 0, "", true);
+	rc |= add_names(&dom, names, tags + 2, 1);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-y u.img") == 1);
+	CHECK(strstr(out, "symlink 20 has lost its target") != NULL);
+	CHECK(fsck("--strict u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(advfs_path_lookup(&dom, "/dir", &i) != ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	/* A tag directory with a hole does not stop the repair of a tag */
+	CHECK(sh("cp t.img u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_TAGDIR, 0, &td) ==
+	    ADVFS_E_OK);
+	td.tMapA[0].u.anchor.unInitPg = 0;	/* what the map has */
+	memset(&td.tMapA[ADVFS_TAG_ROOT], 0xff, sizeof(td.tMapA[0]));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_TAGDIR, 0, &td) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK);
+	xr = advfs_rec_find(&pg.bsMCA[ADVFS_RSV_TAGDIR], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(xr != NULL && ADVFS_R16(xr->firstXtnt.xCnt) == 2);
+	if (xr != NULL) {
+		i = ADVFS_R32(xr->firstXtnt.bsXA[1].bfPage) + 1U;
+		xr->firstXtnt.mcellCnt = ADVFS_W16(2);
+		xr->chainVdIndex = ADVFS_W32(1);
+		xr->chainMCId.page = 0;
+		xr->chainMCId.cell = 20;
+		k = 0;
+		memset(&pg.bsMCA[20], 0, sizeof(pg.bsMCA[20]));
+		pg.bsMCA[20].tag = pg.bsMCA[ADVFS_RSV_TAGDIR].tag;
+		xx = rec_add(&pg.bsMCA[20], &k, ADVFS_BSR_XTRA_XTNTS,
+		    sizeof(*xx));
+		xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+		xx->xCnt = ADVFS_W16(1);
+		xx->bsXA[0].bfPage = ADVFS_W32(i);
+		xx->bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	}
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) ==
+	    ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	(void)fsck("-y u.img");
+	CHECK(strstr(out, "the tag directory has a hole") != NULL);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(advfs_path_lookup(&dom, "/file", &i) == ADVFS_E_OK && i == 21);
+	advfs_dom_close(&dom);
 }
 
 int
@@ -940,8 +1095,7 @@ main(void)
 
 	printf("== a journal, and damage without repair\n");
 	CHECK(open_dom(&dom, "l.img") == ADVFS_E_OK);
-	memset(&rec, 0, sizeof(rec));
-	rc = advfs_tag_write(&dom, ADVFS_TAG_ROOT, &rec);
+	rc = lose_root(&dom, true);
 	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
 	CHECK(sh("cp l.img m.img") == 0);
@@ -980,6 +1134,7 @@ main(void)
 	    IMAGES_DIR);
 	CHECK(sh(cmd) == 0);
 	test_no_root();
+	test_tags();
 
 	printf("== a volume of Tru64\n");
 	poke(1, 9564 - ADVFS_PGSZ, MSFS_MAGIC, 4);
@@ -1203,14 +1358,13 @@ main(void)
 
 	printf("== salvage without the tag of the root directory\n");
 	CHECK(open_dom(&dom, "a.img") == ADVFS_E_OK);
-	memset(&rec, 0, sizeof(rec));
-	rc = advfs_tag_write(&dom, ADVFS_TAG_ROOT, &rec);
+	rc = lose_root(&dom, false);
 	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
 	CHECK(fsck("-S s2 a.img") == 4);
 	CHECK(sh("cat s2/suid s2/lost+found") == 0);
 	CHECK(fsck("a.img") == 4);
-	CHECK(fsck("-y a.img") == 4);
+	CHECK(fsck("-y a.img") == 1);
 
 	printf("== salvage of links and types\n");
 	snprintf(cmd, sizeof(cmd), "cp %s/clean_64m.img b.img", IMAGES_DIR);

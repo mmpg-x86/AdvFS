@@ -65,6 +65,10 @@ struct tagst {
 	uint32_t	 dot;		/* what "." is, 0 without one */
 	uint32_t	 dotdot;
 	uint32_t	 npages;
+	/* The first mcell of the file, as the mcells say; volume 0: none */
+	advfs_cell_ref_t home;
+	uint16_t	 home_seq;
+	bool		 home_named;	/* a directory has it */
 };
 
 /* An allocation, or with cnt 0 an mcell whose claim changed */
@@ -92,6 +96,7 @@ struct ck {
 	uint32_t	 lost_found;
 	bool		 incomplete;	/* owners of blocks can be missing */
 	bool		 owners;	/* all mcells in use are claimed */
+	bool		 home_names;	/* home_named is set */
 	bool		 nomem;
 	uint32_t	 round;
 	uint32_t	 rfixed, rerr, rleak;	/* of this round */
@@ -103,6 +108,9 @@ struct ck {
 	uint32_t	 nclaim, claim_alloc;
 	struct failed	*failed;
 	uint32_t	 nfailed, failed_alloc;
+	/* Tags freed in any round.  Their mcells must not bring them back. */
+	uint8_t		*freed;
+	uint32_t	 nfreed;	/* tags that the map has room for */
 };
 
 enum sev {
@@ -785,10 +793,24 @@ tag_free(struct ck *ck, uint32_t num)
 	rec.u.free_slot.seqNo = ADVFS_W16(seq);
 	rc = advfs_tag_write(ck->dom, num, &rec);
 	if (rc == ADVFS_E_OK)
-		rc = advfs_tag_relink(ck->dom);
-	if (rc == ADVFS_E_OK)
-		ck->tag[num].state = T_FREE;
-	return rc;
+		rc = advfs_tag_relink(ck->dom, true);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	ck->tag[num].state = T_FREE;
+	if (num >= ck->nfreed) {
+		uint8_t *map = realloc(ck->freed, ck->ntags / 8U + 1U);
+
+		if (map == NULL) {
+			ck->nomem = true;
+			return ADVFS_E_NOMEM;
+		}
+		memset(map + (ck->nfreed + 7U) / 8U, 0, ck->ntags / 8U + 1U -
+		    (ck->nfreed + 7U) / 8U);
+		ck->freed = map;
+		ck->nfreed = (ck->ntags / 8U + 1U) * 8U;
+	}
+	bit_set(ck->freed, num);
+	return ADVFS_E_OK;
 }
 
 /* Append a page to a directory */
@@ -1106,7 +1128,7 @@ make_dir(struct ck *ck, const char *name)
 	if (rc == ADVFS_E_OK)
 		rc = advfs_tag_write(ck->dom, num, &rec);
 	if (rc == ADVFS_E_OK)
-		rc = advfs_tag_relink(ck->dom);
+		rc = advfs_tag_relink(ck->dom, true);
 	if (rc != ADVFS_E_OK)
 		return 0;
 	memset(&ck->tag[num], 0, sizeof(ck->tag[num]));
@@ -1797,6 +1819,141 @@ looks_like_dir(struct ck *ck, const advfs_file_t *f)
 	    de.tag.num == f->tag.num && strcmp(de.name, ".") == 0;
 }
 
+/* The mcells on the free list of a page, one bit for each */
+static uint32_t
+free_cells(const advfs_bmt_page_t *pg)
+{
+	uint32_t cells = 0, c = pg->nextfreeMCId.cell, n;
+
+	for (n = ADVFS_R32(pg->freeMcellCnt); n > 0 &&
+	    c < ADVFS_BSPG_CELLS && !(cells & (1U << c)); n--) {
+		cells |= 1U << c;
+		c = pg->bsMCA[c].nextMCId.cell;
+	}
+	return cells;
+}
+
+/*
+ * The mcells know their tags, so a file can be found without the tag
+ * directory.  Two mcells with the same tag and sequence tell nothing.
+ */
+static void
+find_homes(struct ck *ck)
+{
+	advfs_bmt_page_t pg;
+	advfs_cell_ref_t c;
+	struct tagst *t;
+	uint32_t i, num, seq, listed;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		c.vd = ck->vol[i].vd;
+		for (c.page = 0; c.page < ck->vol[i].bmt_pages; c.page++) {
+			if (advfs_rsv_read(ck->dom, c.vd, ADVFS_RSV_BMT,
+			    c.page, &pg) != ADVFS_E_OK ||
+			    advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
+				continue;	/* reported already */
+			listed = free_cells(&pg);
+			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
+				const advfs_mcell_t *mc = &pg.bsMCA[c.cell];
+
+				num = ADVFS_R32(mc->tag.num);
+				seq = ADVFS_R32(mc->tag.seq);
+				if ((listed & (1U << c.cell)) || num == 0 ||
+				    num >= ck->ntags || seq > UINT16_MAX ||
+				    (num < ck->nfreed &&
+				    bit_get(ck->freed, num)) ||
+				    !(seq & ADVFS_TD_IN_USE) ||
+				    mc->linkSegment != 0 ||
+				    (num == ADVFS_TAG_FILESET ?
+				    advfs_rec_find(mc, ADVFS_BSR_BFS_ATTR,
+				    sizeof(advfs_fileset_entry_t), NULL) :
+				    advfs_rec_find(mc, ADVFS_BMTR_FS_STAT,
+				    sizeof(advfs_fs_stat_t), NULL)) == NULL)
+					continue;
+				t = &ck->tag[num];
+				if (seq < t->home_seq)
+					continue;
+				t->home = c;
+				if (seq == t->home_seq)
+					t->home.vd = 0;
+				t->home_seq = (uint16_t)seq;
+			}
+		}
+	}
+}
+
+static int
+home_name(const advfs_dirent_t *de, void *arg)
+{
+	struct ck *ck = arg;
+
+	if (de->tag.num < ck->ntags &&
+	    de->tag.seq == ck->tag[de->tag.num].home_seq &&
+	    strcmp(de->name, ".") != 0 && strcmp(de->name, "..") != 0)
+		ck->tag[de->tag.num].home_named = true;
+	return 0;
+}
+
+/* Which of the files at home have a name.  Not every module stored in which
+ * directory a file is, so this looks at all of them. */
+static void
+find_home_names(struct ck *ck)
+{
+	advfs_file_t f;
+	uint32_t num;
+
+	ck->home_names = true;
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+		if (ck->tag[num].home.vd == 0 || advfs_file_open_cell(ck->dom,
+		    &ck->tag[num].home, &f) != ADVFS_E_OK)
+			continue;
+		if (looks_like_dir(ck, &f))
+			(void)advfs_dir_walk(ck->dom, &f, home_name, ck, NULL);
+		advfs_file_close(&f);
+	}
+}
+
+/*
+ * The tag directory does not lead to a file with tag num; rec is what it has.
+ * If the file is there nevertheless, the tag is damaged and not the file.
+ * True: this has been reported, and *fixed says whether it was repaired.
+ */
+static bool
+tag_damaged(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
+    bool *fixed)
+{
+	const struct tagst *t = &ck->tag[num];
+	advfs_tag_record_t good;
+	int rc;
+
+	*fixed = false;
+	if (t->home.vd == 0)
+		return false;
+	/* It can be the mcell of a file that was deleted long ago */
+	if (num > ADVFS_TAG_ROOT &&
+	    ADVFS_R16(rec->u.inuse.seqNo) != t->home_seq) {
+		if (!ck->home_names)
+			find_home_names(ck);
+		if (!t->home_named)
+			return false;
+	}
+	if (!prob(ck, SAFE, "tag %u is damaged, its file starts at mcell "
+	    "%u.%u on volume %u", num, t->home.page, t->home.cell,
+	    t->home.vd))
+		return true;
+	memset(&good, 0, sizeof(good));
+	good.u.inuse.seqNo = ADVFS_W16(t->home_seq);
+	good.u.inuse.vdIndex = ADVFS_W16(t->home.vd);
+	good.u.inuse.bfMCId.page = t->home.page & 0x7ffffffU;
+	good.u.inuse.bfMCId.cell = t->home.cell & 0x1fU;
+	rc = advfs_tag_write(ck->dom, num, &good);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_tag_relink(ck->dom, true);
+	done(ck, rc, "writing the tag");
+	*fixed = rc == ADVFS_E_OK;
+	return true;
+}
+
 static void
 check_attr(struct ck *ck, advfs_file_t *f, struct tagst *t)
 {
@@ -2039,6 +2196,7 @@ check_file(struct ck *ck, uint32_t num)
 	advfs_props_t props;
 	advfs_file_t f;
 	uint32_t i;
+	bool fixed;
 	int rc;
 
 	rc = advfs_tag_read(ck->dom, num, &rec);
@@ -2056,6 +2214,12 @@ check_file(struct ck *ck, uint32_t num)
 		ck->incomplete = true;
 		return;
 	}
+	if (rc == ADVFS_E_OK && !(ADVFS_R16(rec.u.inuse.seqNo) &
+	    ADVFS_TD_IN_USE) && tag_damaged(ck, num, &rec, &fixed)) {
+		if (!fixed)
+			goto damaged;
+		rc = advfs_tag_read(ck->dom, num, &rec);
+	}
 	if (rc != ADVFS_E_OK || !(ADVFS_R16(rec.u.inuse.seqNo) &
 	    ADVFS_TD_IN_USE)) {
 		if (num != ADVFS_TAG_FILESET && num != ADVFS_TAG_ROOT)
@@ -2069,6 +2233,13 @@ check_file(struct ck *ck, uint32_t num)
 	t->state = T_BAD;
 
 	rc = advfs_file_open(ck->dom, num, &f);
+	if (rc != ADVFS_E_OK && rc != ADVFS_E_IO &&
+	    tag_damaged(ck, num, &rec, &fixed)) {
+		if (!fixed)
+			goto damaged;
+		t->seq = t->home_seq;
+		rc = advfs_file_open(ck->dom, num, &f);
+	}
 	if (rc == ADVFS_E_IO) {
 		io_error(ck, f.cell.vd, "BMT page", f.cell.page);
 		t->broken = true;
@@ -2189,6 +2360,16 @@ check_file(struct ck *ck, uint32_t num)
 			    f.map.run[i].blk, f.map.run[i].cnt);
 	}
 	advfs_file_close(&f);
+	return;
+
+damaged:
+	/* Nothing may be taken from it */
+	t->seq = t->home_seq;
+	t->state = T_BAD;
+	t->broken = true;
+	ck->incomplete = true;
+	if (num <= ADVFS_TAG_ROOT)
+		ck->res->fatal = true;
 }
 
 /* The page behind the last one that the size of a file covers */
@@ -3056,7 +3237,8 @@ check_tag_free(struct ck *ck)
 			relink = true;
 	}
 	if (relink)
-		done(ck, advfs_tag_relink(ck->dom), "writing the free lists");
+		done(ck, advfs_tag_relink(ck->dom, true),
+		    "writing the free lists");
 }
 
 static void
@@ -3138,7 +3320,7 @@ round_init(struct ck *ck)
 
 	ck->rfixed = ck->rerr = ck->rleak = 0;
 	ck->nkinds = 0;
-	ck->incomplete = ck->owners = false;
+	ck->incomplete = ck->owners = ck->home_names = false;
 	ck->lost_found = 0;
 	ck->res->fatal = ck->res->missing_vol = false;
 	ck->res->nfiles = ck->res->ndirs = ck->res->nother = 0;
@@ -3197,6 +3379,7 @@ check_round(struct ck *ck)
 	}
 	load_sbm(ck);
 	check_bmt_headers(ck);
+	find_homes(ck);
 	for (num = ADVFS_TAG_FILESET; num < ck->ntags; num++)
 		check_file(ck, num);
 	if (ck->res->fatal)
@@ -3255,5 +3438,6 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 	while (ck.nfailed > 0)
 		free(ck.failed[--ck.nfailed].msg);
 	free(ck.failed);
+	free(ck.freed);
 	free(ck.claim);
 }

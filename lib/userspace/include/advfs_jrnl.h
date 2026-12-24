@@ -117,8 +117,9 @@ int  advfs_jrnl_clear(advfs_dom_t *dom, const advfs_jrnl_t *j);
 /* Apply (or undo) a single record */
 int  advfs_jrnl_apply(advfs_dom_t *dom, const advfs_jrec_t *r, bool undo);
 
-/* Link the free tags of all pages and set their counts */
-int  advfs_tag_relink(advfs_dom_t *dom);
+/* Link the free tags of all pages and set their counts.  With holes, leave out
+ * pages that the tag directory does not have; without, they are an error. */
+int  advfs_tag_relink(advfs_dom_t *dom, bool holes);
 
 /* A record in words */
 const char *advfs_jrnl_agent(uint32_t agent);
