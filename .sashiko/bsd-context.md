@@ -6,3 +6,6 @@ untrusted on-disk image, and file system code. Use AdvFS component prefixes in
 finding titles (advfs-bsd:, include/advfs:, lib/advfs:, tools/mkfs:, tests:).
 Apply NetBSD kernel rules to advfs-bsd/module/, portable C99/POSIX rules to
 userspace code, and both kernels' rules to include/advfs/ and lib/advfs/.
+
+Sign-off: the repository owner signs off as mmpg-x86 and has confirmed that
+name for this repository. Do not report it as a missing real name.

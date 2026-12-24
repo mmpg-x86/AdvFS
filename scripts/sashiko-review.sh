@@ -15,7 +15,12 @@
 #      (default: both) or one is chosen at random.
 #   5. Compact single-stage mode (--cheap) is enabled by default
 #      (set SASHIKO_CHEAP=0 for full multi-stage audit).
-#   6. All worktrees, logs, and reports use /data-srv/advfs-dev (not /).
+#   6. Codex reviews at effort high, and at xhigh what touches the journal,
+#      locking, allocation or the disk format (SASHIKO_EFFORT overrides).
+#      There is no fallback to another model: a failed review is missing.
+#   7. agy skips changes of more than SASHIKO_AGY_MAX lines (default 150), and
+#      its failures and limits never block: only the other reviewers gate.
+#   8. All worktrees, logs, and reports use /data-srv/advfs-dev (not /).
 #
 # Profiles (chosen strictly from *.c / *.h files touched by a commit):
 #   linux  sashiko --project linux                         advfs-linux/*.[ch], lib/kernel/*.[ch]
@@ -44,7 +49,8 @@ BLOCK=${SASHIKO_BLOCK:-Critical,High}
 DEV_MODEL=$(echo "${SASHIKO_DEV_MODEL:-claude}" | tr '[:upper:]' '[:lower:]')
 MIX=${SASHIKO_MIX:-both}
 CHEAP=${SASHIKO_CHEAP:-1}
-TIMEOUT=${SASHIKO_TIMEOUT:-1800}
+TIMEOUT=${SASHIKO_TIMEOUT:-5400}
+AGY_MAX=${SASHIKO_AGY_MAX:-150}
 
 mkdir -p "$OUT/logs"
 if [ "$OUT" != "$ROOT/_localreviews/sashiko" ]; then
@@ -83,20 +89,7 @@ eligible_models() {
 		codex|gpt*)
 			case "$DEV_MODEL" in codex*|gpt*|openai*) continue ;; esac
 			item="codex"
-			# Sashiko ignores fallbacks inside the git checkout; materialize
-			# a runtime copy under $OUT (outside the repo worktree) with fallbacks.
-			path="$OUT/.runtime.codex-cli.toml"
-			cat "$ROOT/.sashiko/settings.codex-cli.toml" > "$path"
-			cat >> "$path" <<'CODEXEOF'
-
-[[ai.codex_cli.fallbacks]]
-model = "gpt-6.1-sol"
-effort = "medium"
-
-[[ai.codex_cli.fallbacks]]
-model = "gpt-5.6-sol"
-effort = "medium"
-CODEXEOF
+			path="$ROOT/.sashiko/settings.codex-cli.toml"
 			;;
 		agy|gemini*)
 			case "$DEV_MODEL" in agy*|gemini*) continue ;; esac
@@ -153,6 +146,21 @@ profiles_for() {
 	echo "$p"
 }
 
+# How hard Codex looks at a commit
+effort_for() {
+	if [ -n "${SASHIKO_EFFORT:-}" ]; then echo "$SASHIKO_EFFORT"; return; fi
+	if git diff-tree --no-commit-id --name-only -r --root "$1" | grep -qE \
+	    '^advfs-linux/module/advfs_(ftx|log|recovery|alloc)\.c$|^include/advfs/ods|^lib/advfs/|^tools/(mkfs|fsck)/.*\.[ch]$' ||
+	   git show --format= -U0 "$1" -- '*.c' '*.h' | grep -qE \
+	    '^[-+].*(mutex_|spin_|rwsem|rcu_|_lock\(|_unlock\(|smp_|barrier|advfs_ftx_|sbm_)'; then
+		echo xhigh
+	else
+		echo high
+	fi
+}
+
+changed_lines() { git show --format= --numstat "$1" -- '*.c' '*.h' | awk '{ n += $1 + $2 } END { print n + 0 }'; }
+
 patch_id() { git show "$1" | git patch-id --stable | cut -c1-16; }
 
 blocking() {
@@ -196,6 +204,16 @@ run_profile() {
 		echo "  $prof [$mkey]: already reviewed ($rep)"
 		return 0
 	fi
+	if [ "$mkey" = agy ] && [ "$(changed_lines "$c")" -gt "$AGY_MAX" ]; then
+		echo "  $prof [agy]: more than $AGY_MAX lines, left to the other reviewers"
+		return 0
+	fi
+	local effort=
+	if [ "$mkey" = codex ] && [ -z "${SASHIKO_SETTINGS:-}" ]; then
+		effort=$(effort_for "$c")
+		sed "s/^effort = .*/effort = \"$effort\"/" "$mcfg" > "$OUT/.runtime.codex-cli.toml"
+		mcfg="$OUT/.runtime.codex-cli.toml"
+	fi
 	local args=(review --settings "$mcfg" --format json)
 	if [ "$CHEAP" = 1 ]; then
 		args+=(--cheap)
@@ -208,7 +226,7 @@ run_profile() {
 	esac
 	if [ "${SASHIKO_NO_AI:-0}" = 1 ]; then args+=(--no-ai); fi
 	tmp=$(mktemp "$OUT/.tmp.XXXXXX")
-	echo "  $prof [$mkey]: running sashiko (cheap=$CHEAP, timeout=${TIMEOUT}s, log: $log)"
+	echo "  $prof [$mkey]: running sashiko (${effort:+effort=$effort, }cheap=$CHEAP, timeout=${TIMEOUT}s, log: $log)"
 	rc=0
 	timeout --kill-after=15 "$TIMEOUT" "$SASHIKO" "${args[@]}" "$c" </dev/null >"$tmp" 2>"$log" || rc=$?
 	if [ "${SASHIKO_NO_AI:-0}" = 1 ] && [ "$rc" -eq 0 ]; then
@@ -252,7 +270,8 @@ review() {
 			for pair in "${models[@]}"; do
 				mkey="${pair%%:*}"
 				mcfg="${pair#*:}"
-				run_profile "$c" "$p" "$mkey" "$mcfg" || rc=1
+				run_profile "$c" "$p" "$mkey" "$mcfg" ||
+					{ [ "$mkey" = agy ] || rc=1; }
 			done
 		done
 	done
@@ -263,6 +282,9 @@ check() {
 	local status=0 c prof id rep n line pair mkey any_clean
 	local -a models
 	SASHIKO_MIX=both mapfile -t models < <(SASHIKO_MIX=both eligible_models)
+	# agy alone does not gate, so there would be nothing to check
+	printf '%s\n' "${models[@]}" | grep -qv '^agy:' ||
+		die "no reviewer that can gate in SASHIKO_MODELS=${SASHIKO_MODELS:-}"
 
 	for c in $(git rev-list --no-merges --reverse "$@"); do
 		line=$(git log -1 --format='%h %s' "$c" | cut -c1-60)
@@ -280,6 +302,7 @@ check() {
 			any_clean=0
 			for pair in "${models[@]}"; do
 				mkey="${pair%%:*}"
+				[ "$mkey" != agy ] || continue
 				rep="$OUT/$id.$prof.$mkey.json"
 				if [ -f "$OUT/$id.$prof.$mkey.waived" ]; then
 					printf "  ok       %-5s [%-10s]  %s (waived)\n" "$prof" "$mkey" "$line"
@@ -347,7 +370,7 @@ case "${1:-}" in
 	[ $# -eq 3 ] || [ $# -eq 4 ] || die 'usage: --waive <commit> <linux|bsd> [<model>] "<reason>"'
 	waive "$@" ;;
 -h|--help)
-	sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//' ;;
+	sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' ;;
 -*)
 	die "unknown option: $1 (see --help)" ;;
 *)

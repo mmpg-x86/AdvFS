@@ -8,7 +8,8 @@ max_input_tokens = 300000
 max_interactions = 45
 
 [ai.codex_cli]
-effort = "medium"
+# sashiko-review.sh raises this to xhigh for risky changes
+effort = "high"
 
 [review]
 concurrency = 2
