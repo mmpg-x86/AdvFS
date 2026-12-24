@@ -84,7 +84,7 @@ Human
   └── Dev agents  (one active at a time)
         SpecAgent    — include/advfs/ headers and validators
         mkfsAgent    — tools/mkfs/
-        ToolsAgent   — tools/advfsdb/, tools/fsck/, tools/replay/
+        ToolsAgent   — tools/advfsdb/, tools/fsck/, tools/advfs-replay/
         KernelAgent  — sys/advfs/
         Never touches lib/ or tests/ — those belong to lib-agent/test-agent
 ```
@@ -366,8 +366,8 @@ confirmed correct against reference images.
 `replay_stage1_gate` done.  `tools_stage3_gate` blocked on crash-injection
 test.  `fsck_advfs --repair` is the same as `-y`.
 
-Stage 3 gate: `advfs_replay` brings a dirty image to clean state; `fsck
---verify` exits 0; `fuzz_replay` passes 10 000 iterations.
+Stage 3 gate: `advfs-replay <image> replay` brings a dirty image to clean state;
+`fsck_advfs` exits 0; `fuzz_replay` passes 10 000 iterations.
 
 ### Stage 4 — Kernel module (BLOCKED — awaits Stage 3 gate)
 
