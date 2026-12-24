@@ -849,6 +849,12 @@ static int advfs_log_zero_extent(struct advfs_volume *lv, uint32_t log_blk,
 	return 0;
 }
 
+/* Pages of a new log: a 256th of its volume. The larger it is, the more often
+ * a page of metadata changes before a checkpoint writes it. */
+#define LOG_NEW_MIN	64	/* on a full volume */
+#define LOG_NEW_SMALL	512
+#define LOG_NEW_LARGE	8192
+
 /*
  * advfs_log_init -- discover or allocate the operational log.
  *
@@ -858,8 +864,6 @@ static int advfs_log_zero_extent(struct advfs_volume *lv, uint32_t log_blk,
  *
  * Absorbs the log discovery logic from the deleted advfs_journal_init.
  */
-#define ADVFS_LOG_DEFAULT_PGS	512
-
 int advfs_log_init(struct advfs_sb_info *sbi)
 {
 	struct advfs_journal *j = &sbi->journal;
@@ -916,25 +920,21 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 
 	/* Step 2: no log extent found — allocate from SBM */
 	{
-		static const uint32_t try_sizes[] = {
-			ADVFS_LOG_DEFAULT_PGS, 256, 128, 64
-		};
 		advfs_bmt_page_t *rbmt2;
 		advfs_extent_rec_t *xxr2;
 		advfs_mcell_rec_t *xhdr2;
-		uint32_t log_blk = 0, log_pgs = 0;
-		int i;
+		uint32_t log_blk = 0, log_pgs;
 
-		for (i = 0; i < (int)ARRAY_SIZE(try_sizes); i++) {
-			rc = advfs_extent_alloc(sbi->sb,
-			    try_sizes[i], &log_blk);
-			if (rc == 0) {
-				log_pgs = try_sizes[i];
+		log_pgs = clamp_t(uint64_t,
+		    bdev_nr_bytes(lv->bdev) / ADVFS_PGSZ / 256,
+		    LOG_NEW_SMALL, LOG_NEW_LARGE);
+		while (advfs_extent_alloc(sbi->sb, log_pgs, &log_blk)) {
+			log_pgs /= 2;
+			if (log_pgs < LOG_NEW_MIN)
 				break;
-			}
 		}
 
-		if (log_pgs == 0) {
+		if (log_pgs < LOG_NEW_MIN) {
 			printk(KERN_WARNING
 			    "advfs: no space for log, WAL disabled\n");
 			j->active = false;
