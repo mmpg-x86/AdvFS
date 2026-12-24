@@ -114,9 +114,13 @@ static int advfs_swap_activate(struct swap_info_struct *sis,
 /* FIBMAP cannot say which volume a block is on */
 static sector_t advfs_bmap(struct address_space *mapping, sector_t block)
 {
-	if (READ_ONCE(ADVFS_SB(mapping->host->i_sb)->vd_count) > 1)
+	const unsigned int shift = ADVFS_PGSHIFT - ADVFS_BH_SHIFT;
+
+	/* FIBMAP counts blocks of s_blocksize, iomap those of the inode */
+	if (READ_ONCE(ADVFS_SB(mapping->host->i_sb)->vd_count) > 1 ||
+	    block > U32_MAX)
 		return 0;
-	return iomap_bmap(mapping, block, ADVFS_IOMAP);
+	return iomap_bmap(mapping, block << shift, ADVFS_IOMAP) >> shift;
 }
 
 const struct address_space_operations advfs_aops = {

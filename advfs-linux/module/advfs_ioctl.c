@@ -35,7 +35,7 @@ static_assert(sizeof(struct advfs_balance_info) == 4,
 /* advfs_write_bdev_page -- write one ADVFS page to a block device    */
 /*                                                                    */
 /* Uses buffer_head path — same pattern as advfs_io_kern.c:kern_write */
-/* `advfs_blk` is in ADVFS page units; converted to sb->s_blocksize  */
+/* `advfs_blk` is in ADVFS page units; converted to ADVFS_BH_SIZE     */
 /* units internally.                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -43,7 +43,7 @@ static int
 advfs_write_bdev_page(struct super_block *sb, struct block_device *bdev,
     uint32_t advfs_blk, const void *data, size_t len)
 {
-	uint32_t blksz = sb->s_blocksize;
+	uint32_t blksz = ADVFS_BH_SIZE;
 	uint32_t ratio = ADVFS_PGSZ / blksz;	/* sub-blocks per AdvFS page */
 	sector_t lin_blk = (sector_t)advfs_blk * ratio;
 	uint32_t sub;
@@ -54,7 +54,7 @@ advfs_write_bdev_page(struct super_block *sb, struct block_device *bdev,
 
 	/* Write ADVFS page as `ratio` sub-blocks (1 if blksz==ADVFS_PGSZ,
 	 * 2 if blksz==4096). This handles x86_64 where PAGE_SIZE < ADVFS_PGSZ
-	 * forces sb->s_blocksize to 4096 (R2-1). */
+	 * makes ADVFS_BH_SIZE 4096. */
 	for (sub = 0; sub < ratio; sub++) {
 		struct buffer_head *bh;
 		size_t off = (size_t)sub * blksz;
@@ -207,10 +207,10 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 
 	/* Match the control volume's block size on the new device so
 	 * __getblk uses the same block addressing.  On x86_64 where
-	 * PAGE_SIZE=4096, sb->s_blocksize is 4096 (not ADVFS_PGSZ=8192).
+	 * PAGE_SIZE=4096, ADVFS_BH_SIZE is 4096 (not ADVFS_PGSZ=8192).
 	 * The old sb_set_blocksize call was wrong: it either mutated a
 	 * foreign superblock or failed entirely (R2-1). */
-	set_blocksize(vol->bdev_file, sb->s_blocksize);
+	set_blocksize(vol->bdev_file, ADVFS_BH_SIZE);
 
 	/*
 	 * Layout for the new volume (same as mkfs):
@@ -229,7 +229,7 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 		return -EINVAL;
 
 	ctrl_bh = __bread(advfs_vol1(sbi)->bdev,
-	    advfs_blk_to_lin(MSFS_FAKE_SB_BLK, sb), sb->s_blocksize);
+	    advfs_blk_to_lin(MSFS_FAKE_SB_BLK), ADVFS_BH_SIZE);
 	if (!ctrl_bh)
 		return -EIO;
 	domain_id = ((const advfs_domain_root_t *)ctrl_bh->b_data)->domain_id;
@@ -349,10 +349,10 @@ advfs_format_new_volume(struct super_block *sb, struct advfs_volume *vol)
 
 		/* Read control volume's domain root for uuid copy.
 		 * Use advfs_blk_to_lin to convert AdvFS page number to
-		 * sb->s_blocksize units — same as advfs_super.c (R2-2). */
+		 * ADVFS_BH_SIZE units — same as advfs_super.c (R2-2). */
 		ctrl_bh = __bread(advfs_vol1(sbi)->bdev,
-		    advfs_blk_to_lin(MSFS_FAKE_SB_BLK, sb),
-		    sb->s_blocksize);
+		    advfs_blk_to_lin(MSFS_FAKE_SB_BLK),
+		    ADVFS_BH_SIZE);
 		if (!ctrl_bh) {
 			kfree(page);
 			return -EIO;

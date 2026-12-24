@@ -380,12 +380,12 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 		}
 
 		/* Match control volume blocksize on secondary volumes */
-		set_blocksize(bdev_file, sb->s_blocksize);
+		set_blocksize(bdev_file, ADVFS_BH_SIZE);
 
 		/* Read fake superblock from this volume */
 		bh = __bread(bdev,
-		    advfs_blk_to_lin(MSFS_FAKE_SB_BLK, sb),
-		    sb->s_blocksize);
+		    advfs_blk_to_lin(MSFS_FAKE_SB_BLK),
+		    ADVFS_BH_SIZE);
 		if (!bh) {
 			advfs_err(sb, "cannot read superblock from %s\n",
 			    path);
@@ -690,7 +690,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * so on x86_64 (PAGE_SIZE=4096) we use 4096, not ADVFS_PGSZ.
 	 * On systems with PAGE_SIZE >= 8192 we use ADVFS_PGSZ directly.
 	 */
-	if (!sb_set_blocksize(sb, min_t(unsigned int, ADVFS_PGSZ, PAGE_SIZE))) {
+	if (!sb_set_blocksize(sb, ADVFS_BH_SIZE)) {
 		advfs_err(sb, "unable to set blocksize\n");
 		err = -EINVAL;
 		goto err_free_scratch;
@@ -719,7 +719,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * With 4K blocks, AdvFS block 16 is at Linux block 16*2 = 32.
 	 * With 8K blocks, AdvFS block 16 is at Linux block 16.
 	 */
-	bh = sb_bread(sb, advfs_blk_to_lin(MSFS_FAKE_SB_BLK, sb));
+	bh = sb_bread(sb, advfs_blk_to_lin(MSFS_FAKE_SB_BLK));
 	if (!bh) {
 		advfs_err(sb, "unable to read fake superblock (block %u)\n",
 		    MSFS_FAKE_SB_BLK);
@@ -750,6 +750,11 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		err = advfs_err_to_errno(vrc);
 		goto err_brelse;
 	}
+
+	/* For FIGETBSZ and FIBMAP. No sb_bread() from here on: the buffers have
+	 * ADVFS_BH_SIZE. */
+	sb->s_blocksize = ADVFS_PGSZ;
+	sb->s_blocksize_bits = ADVFS_PGSHIFT;
 
 	sbi->ods_version = ADVFS_R32(dr->ods_version);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
@@ -795,7 +800,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		v1->state = ADVFS_VDS_ACTIVE;
 		v1->bdev_file = NULL;	/* VFS owns control vol bdev */
 		v1->bdev = sb->s_bdev;
-		sbi->atomic_min = sb->s_blocksize;
+		sbi->atomic_min = ADVFS_BH_SIZE;
 		sbi->atomic_max = ADVFS_PGSZ;
 		advfs_note_dio_align(sbi, sb->s_bdev);
 		advfs_io_kern_init(&v1->io, &v1->kern_ctx, sb, sb->s_bdev);

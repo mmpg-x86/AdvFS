@@ -1091,8 +1091,8 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 	if (err)
 		goto out;
 
-	clean_bdev_aliases(dst->bdev, advfs_blk_to_lin(to, inode->i_sb),
-	    (sector_t)count * (ADVFS_PGSZ >> inode->i_sb->s_blocksize_bits));
+	clean_bdev_aliases(dst->bdev, advfs_blk_to_lin(to),
+	    (sector_t)count * (ADVFS_PGSZ / ADVFS_BH_SIZE));
 	err = advfs_copy_blocks(src, from, dst, to, count);
 	if (!err)
 		err = advfs_extent_remap(ii, fob, count, to, dst->vd_index,
@@ -1284,8 +1284,8 @@ static int advfs_defrag_run(struct inode *inode, uint32_t i, uint32_t first,
 	if (err)
 		goto out;
 
-	clean_bdev_aliases(dst->bdev, advfs_blk_to_lin(to, inode->i_sb),
-	    (sector_t)count * (ADVFS_PGSZ >> inode->i_sb->s_blocksize_bits));
+	clean_bdev_aliases(dst->bdev, advfs_blk_to_lin(to),
+	    (sector_t)count * (ADVFS_PGSZ / ADVFS_BH_SIZE));
 	for (fob = first; fob < first + count && !err; fob += part) {
 		const advfs_kern_extent_t *e;
 		struct advfs_volume *src;
@@ -1528,8 +1528,8 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 
 	/* If the block held metadata before, buffers for it can still be
 	 * dirty and would be written over the file's data later. */
-	clean_bdev_aliases(vol->bdev, advfs_blk_to_lin(vdblk, sb),
-	    (sector_t)count * (ADVFS_PGSZ >> sb->s_blocksize_bits));
+	clean_bdev_aliases(vol->bdev, advfs_blk_to_lin(vdblk),
+	    (sector_t)count * (ADVFS_PGSZ / ADVFS_BH_SIZE));
 
 	if (zero)
 		err = advfs_zero_new(vol->bdev, vdblk, count);
@@ -2801,6 +2801,8 @@ static int advfs_inode_set(struct inode *inode, void *data)
 	ii->tag = arg->tag;
 	inode->i_ino = arg->tag.num;
 	inode->i_generation = arg->tag.seq;
+	/* The page cache writes less than s_blocksize */
+	inode->i_blkbits = ADVFS_BH_SHIFT;
 	mutex_init(&ii->xt_lock);	/* C6 fix */
 	return 0;
 }

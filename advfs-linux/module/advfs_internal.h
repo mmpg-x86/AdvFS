@@ -218,7 +218,7 @@ struct advfs_ftx_rec {
 
 struct advfs_ftx_pin {
 	struct buffer_head *bh;
-	struct buffer_head *bh2;	/* second half when ADVFS_PGSZ > s_blocksize */
+	struct buffer_head *bh2;	/* second half when ADVFS_PGSZ > ADVFS_BH_SIZE */
 	uint8_t		   *merged;	/* 8K kmalloc'd buffer for both halves */
 	uint64_t	disk_offset;
 	bool		dirty;
@@ -552,16 +552,18 @@ static inline bool advfs_is_shutdown(struct super_block *sb)
 /* ------------------------------------------------------------------ */
 /* Block address conversion: AdvFS 8K pages → Linux sb blocks         */
 /*                                                                    */
-/* When PAGE_SIZE < ADVFS_PGSZ, sb->s_blocksize is PAGE_SIZE (4096).  */
-/* One AdvFS page = ADVFS_PGSZ/sb->s_blocksize Linux blocks.         */
+/* A buffer cannot be larger than a page of memory, so with 4 KB pages  */
+/* an AdvFS page is two of them. sb->s_blocksize is the unit in which   */
+/* files get blocks, ADVFS_PGSZ, as FIGETBSZ and FIBMAP report it.      */
 /* ------------------------------------------------------------------ */
 
-#define ADVFS_PAGES_PER_LIN(sb) (ADVFS_PGSZ / (sb)->s_blocksize)
+#define ADVFS_PGSHIFT	13	/* of ADVFS_PGSZ */
+#define ADVFS_BH_SHIFT	(PAGE_SHIFT < ADVFS_PGSHIFT ? PAGE_SHIFT : ADVFS_PGSHIFT)
+#define ADVFS_BH_SIZE	(1U << ADVFS_BH_SHIFT)
 
-static inline sector_t advfs_blk_to_lin(uint32_t advfs_blk,
-    struct super_block *sb)
+static inline sector_t advfs_blk_to_lin(uint32_t advfs_blk)
 {
-	return (sector_t)advfs_blk * ADVFS_PAGES_PER_LIN(sb);
+	return (sector_t)advfs_blk * (ADVFS_PGSZ / ADVFS_BH_SIZE);
 }
 
 /* Longest extent map a file can have: the mcell chain that stores it is

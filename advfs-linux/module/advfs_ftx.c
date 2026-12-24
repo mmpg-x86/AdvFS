@@ -408,10 +408,10 @@ int advfs_ftx_fail(struct advfs_sb_info *sbi,
 /*
  * advfs_ftx_pin_page -- pin an AdvFS page (8K) for modification.
  *
- * When ADVFS_PGSZ > sb->s_blocksize (e.g. 8K pages with 4K blocks on
+ * When ADVFS_PGSZ > ADVFS_BH_SIZE (e.g. 8K pages with 4K blocks on
  * x86_64), the page spans two linux blocks.  This function pins both
  * blocks and allocates a merged 8K buffer.  Callers MUST use the
- * returned buffer_head's b_data only for the first s_blocksize bytes;
+ * returned buffer_head's b_data only for the first ADVFS_BH_SIZE bytes;
  * for full-page access, use pin->merged via advfs_ftx_pin_buf().
  *
  * On commit, the merged buffer is split back into both buffer_heads
@@ -423,12 +423,11 @@ struct buffer_head *advfs_ftx_pin_page(
     struct block_device *bdev, uint32_t blk)
 {
 	struct advfs_ftx_slot *slot = handle->slot;
-	struct super_block *sb = sbi->sb;
 	struct buffer_head *bh, *bh2 = NULL;
 	uint8_t *merged = NULL;
 	uint64_t off = (uint64_t)blk * ADVFS_PGSZ;
 	uint32_t i;
-	uint32_t bsz = sb->s_blocksize;
+	uint32_t bsz = ADVFS_BH_SIZE;
 
 	/* Check if already pinned (must compare both offset AND bdev —
 	 * two volumes can have metadata at the same page offset). */
@@ -444,7 +443,7 @@ struct buffer_head *advfs_ftx_pin_page(
 	}
 
 	{
-		sector_t lin = advfs_blk_to_lin(blk, sb);
+		sector_t lin = advfs_blk_to_lin(blk);
 
 		bh = __bread(bdev, lin, bsz);
 		if (!bh)
@@ -502,7 +501,7 @@ struct buffer_head *advfs_ftx_pin_page(
  *
  * This is the private copy of the page that the transaction changes;
  * bh->b_data stays as it is until the commit.
- * Callers that need to access beyond the first s_blocksize bytes of
+ * Callers that need to access beyond the first ADVFS_BH_SIZE bytes of
  * the AdvFS page MUST use this function instead of bh->b_data.
  *
  * TODO(v2): O(n) linear scan over pins on every call.  With FTX_MAX_PINS
