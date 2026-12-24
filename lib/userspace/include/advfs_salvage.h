@@ -12,15 +12,48 @@
 #include <stdio.h>
 
 #include "advfs_dom.h"
+#include "advfs_props.h"
 
 /*
- * Copy the data of a file to fd, in place of what is there.  *lost gets the
- * pages that could not be read; they are left as holes.  ADVFS_E_CORRUPT: the
- * size in the attributes is not possible, the file ends behind its last block.
- * fd must not have O_APPEND.
+ * The fileset that the files come from.  The functions do what those of
+ * advfs_dom.h and advfs_props.h with such names do.
  */
-int advfs_file_copy(advfs_dom_t *dom, const advfs_file_t *f, int fd,
-    uint32_t *lost);
+typedef struct advfs_src advfs_src_t;
+
+typedef struct advfs_src_ops {
+	int	(*open)(const advfs_src_t *src, uint32_t num, advfs_file_t *f);
+	int	(*open_cell)(const advfs_src_t *src, const advfs_cell_ref_t *c,
+		    advfs_file_t *f);
+	/* Page i of a run with blocks */
+	int	(*read)(const advfs_src_t *src, const advfs_run_t *r,
+		    uint32_t i, void *buf);
+	int	(*walk)(const advfs_src_t *src, const advfs_file_t *dir,
+		    int (*fn)(const advfs_dirent_t *de, void *arg), void *arg,
+		    uint32_t *bad);
+	int	(*props)(const advfs_src_t *src, const advfs_file_t *f,
+		    advfs_props_t *p);
+	/* target has room for a page */
+	int	(*symlink)(const advfs_src_t *src, const advfs_file_t *f,
+		    char *target);
+	int	(*tag)(const advfs_src_t *src, uint32_t num,
+		    advfs_tag_record_t *rec);
+	int	(*tag_page)(const advfs_src_t *src, uint32_t page,
+		    advfs_tdir_pg_t *td);
+	/* The map of the BMT of dom->vol[i], and whether a page is usable */
+	const advfs_map_t *(*bmt)(const advfs_src_t *src, uint32_t i);
+	bool	(*bmt_page)(const advfs_src_t *src, uint32_t i, uint32_t page);
+	/* Calls fn for each file whose map leaves out a part.  False if that
+	 * cannot be checked.  NULL: it is not known how. */
+	bool	(*gaps)(const advfs_src_t *src,
+		    void (*fn)(void *arg, uint32_t tag), void *arg);
+} advfs_src_ops_t;
+
+struct advfs_src {
+	const advfs_src_ops_t *op;
+	advfs_dom_t	*dom;
+	uint32_t	 td_pages;	/* of the tag directory */
+	bool		 any_tag;	/* open finds files that are not in it */
+};
 
 /*
  * Copy everything that can be read to a new directory, or an empty one of the
