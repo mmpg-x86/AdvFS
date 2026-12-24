@@ -651,6 +651,14 @@ static int advfs_zero_file_range(struct inode *inode, loff_t start,
 	if (first >= last)
 		return 0;
 
+	/* A folio that reaches out of the range stays. It must not be dirty in
+	 * here, or writeback could go to blocks that are free by then. */
+	err = filemap_write_and_wait_range(inode->i_mapping, first, first);
+	if (!err)
+		err = filemap_write_and_wait_range(inode->i_mapping, last - 1,
+		    last - 1);
+	if (err)
+		return err;
 	truncate_pagecache_range(inode, first, last - 1);
 	if (punch)
 		return advfs_replace_pages(inode, first / ADVFS_PGSZ,
@@ -670,14 +678,15 @@ static int advfs_shift_range(struct inode *inode, int mode, loff_t offset,
 	bool done;
 	int err;
 
-	/* Nothing of what moves may be in the page cache, also if a page of
-	 * it is larger than one of the file */
-	offset = round_down(offset, PAGE_SIZE);
+	/* Nothing of what moves may be in the page cache. A truncate would
+	 * leave zeros in a folio that begins in front of it. */
 	err = filemap_write_and_wait_range(inode->i_mapping, offset,
 	    LLONG_MAX);
+	if (!err)
+		err = invalidate_inode_pages2_range(inode->i_mapping,
+		    offset >> PAGE_SHIFT, -1);
 	if (err)
 		return err;
-	truncate_pagecache_range(inode, offset, LLONG_MAX);
 
 	return advfs_replace_pages(inode, first,
 	    insert ? first : first + pages, insert ? pages : 0,

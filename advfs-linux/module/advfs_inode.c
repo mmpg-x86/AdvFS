@@ -3213,6 +3213,11 @@ static int advfs_fill_inode(struct inode *inode)
 		inode->i_op = &advfs_file_iops;
 		inode->i_fop = &advfs_file_fops;
 		inode->i_data.a_ops = &advfs_aops;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+		/* Before that a folio could be read with one bio although it
+		 * is on two volumes, see advfs_readahead() */
+		mapping_set_large_folios(inode->i_mapping);
+#endif
 		mapping_set_gfp_mask(inode->i_mapping,
 		    mapping_gfp_constraint(inode->i_mapping, ~__GFP_FS));
 	} else if (S_ISLNK(inode->i_mode)) {
