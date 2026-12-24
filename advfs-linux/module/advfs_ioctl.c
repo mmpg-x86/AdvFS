@@ -1121,6 +1121,96 @@ static long advfs_ioctl_goingdown(struct super_block *sb, __u32 __user *arg)
 	}
 }
 
+/* The label is the name of the fileset, in the first mcell of the BMT */
+static advfs_fileset_entry_t *advfs_fileset_rec(advfs_bmt_page_t *bmt)
+{
+	advfs_mcell_rec_t *hdr = (advfs_mcell_rec_t *)advfs_mcell_find_rec(
+	    &bmt->bsMCA[0], ADVFS_BSR_BFS_ATTR);
+
+	if (!hdr || hdr->bCnt < sizeof(*hdr) + sizeof(advfs_fileset_entry_t))
+		return NULL;
+	return (advfs_fileset_entry_t *)(hdr + 1);
+}
+
+static long advfs_ioctl_get_label(struct advfs_sb_info *sbi,
+    char __user *arg)
+{
+	char label[FSLABEL_MAX] = { };
+	const advfs_fileset_entry_t *fs;
+	advfs_bmt_page_t *bmt;
+	int err;
+
+	BUILD_BUG_ON(sizeof(label) <= ADVFS_BFS_NAME_SZ);
+	bmt = kmalloc(sizeof(*bmt), GFP_KERNEL);
+	if (!bmt)
+		return -ENOMEM;
+	err = advfs_bmt_get(advfs_vol1(sbi), 0, bmt);
+	fs = err ? NULL : advfs_fileset_rec(bmt);
+	if (fs)
+		memcpy(label, fs->setName, ADVFS_BFS_NAME_SZ);
+	else if (!err)
+		err = -EUCLEAN;
+	kfree(bmt);
+	if (err)
+		return err;
+	return copy_to_user(arg, label, sizeof(label)) ? -EFAULT : 0;
+}
+
+static long advfs_ioctl_set_label(struct file *file, const char __user *arg)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(file_inode(file)->i_sb);
+	struct advfs_ftx_handle handle, child;
+	/* One more than there is room for, to see that it is too long */
+	char label[ADVFS_BFS_NAME_SZ + 1] = { };
+	advfs_fileset_entry_t *fs;
+	struct buffer_head *bh;
+	advfs_bmt_page_t *bmt;
+	long err;
+
+	if (copy_from_user(label, arg, ADVFS_BFS_NAME_SZ))
+		return -EFAULT;
+	/* A fileset always has a name */
+	if (!label[0] || strlen(label) >= ADVFS_BFS_NAME_SZ)
+		return -EINVAL;
+
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
+	if (err)
+		goto out;
+	bmt = advfs_bmt_pin(sbi, &handle, advfs_vol1(sbi), 0, &bh);
+	if (IS_ERR(bmt)) {
+		err = PTR_ERR(bmt);
+		goto fail;
+	}
+	fs = advfs_fileset_rec(bmt);
+	if (!fs) {
+		err = -EUCLEAN;
+		goto fail;
+	}
+	strscpy_pad(fs->setName, label, ADVFS_BFS_NAME_SZ);
+	advfs_ftx_mark_dirty(&handle, bh);
+
+	err = advfs_ftx_start(sbi, &handle, &child);
+	if (!err)
+		err = advfs_ftx_done_cell(sbi, &child, advfs_vol1(sbi),
+		    FTA_BS_BMT_PUT_REC_V1, 0, bmt, 0);
+	if (err)
+		goto fail;
+	err = advfs_ftx_done(sbi, &handle, FTA_BS_BMT_PUT_REC_V1, NULL, 0,
+	    NULL, 0);
+	/* Tools read it from the device */
+	if (!err)
+		err = advfs_log_sync(sbi);
+	goto out;
+fail:
+	advfs_ftx_fail(sbi, &handle);
+out:
+	mnt_drop_write_file(file);
+	return err;
+}
+
 long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct inode *inode = file_inode(file);
@@ -1131,6 +1221,11 @@ long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	/* Programs try commands of other filesystems, and only take -ENOTTY for
 	 * "there is no such thing". So this comes before the permission. */
 	switch (cmd) {
+	case FS_IOC_GETFSLABEL:
+		if (advfs_is_shutdown(sb))
+			return -EIO;
+		return advfs_ioctl_get_label(sbi, (char __user *)arg);
+	case FS_IOC_SETFSLABEL:
 	case FITRIM:
 	case ADVFS_IOC_GOINGDOWN:
 	case ADVFS_IOC_ADD_VOLUME:
@@ -1144,6 +1239,8 @@ long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return -EPERM;
 
 	switch (cmd) {
+	case FS_IOC_SETFSLABEL:
+		return advfs_ioctl_set_label(file, (char __user *)arg);
 	case FITRIM:
 		return advfs_ioctl_fitrim(file,
 		    (struct fstrim_range __user *)arg);

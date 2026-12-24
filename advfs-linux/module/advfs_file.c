@@ -551,6 +551,17 @@ static long advfs_fallocate(struct file *file, int mode, loff_t offset,
 	 * the flags go together */
 	err = -EINVAL;
 	switch (op) {
+#ifdef FALLOC_FL_WRITE_ZEROES
+	case FALLOC_FL_WRITE_ZEROES:
+		/* Every kind of zeroing gives written blocks here. As with
+		 * others, only if the device does not write them all. */
+		if (!bdev_write_zeroes_unmap_sectors(inode->i_sb->s_bdev)) {
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+		op = FALLOC_FL_ZERO_RANGE;
+		fallthrough;
+#endif
 	case 0:
 	case FALLOC_FL_ZERO_RANGE:
 		if (!(mode & FALLOC_FL_KEEP_SIZE))
