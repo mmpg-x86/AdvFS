@@ -987,6 +987,7 @@ static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
 }
 
 #define ADVFS_COPY_PAGES	32	/* in one bio */
+#define ADVFS_ZERO_WRITE	(64 << 10)	/* bytes, see advfs_zero_new() */
 
 /* Copy blocks from one volume to another, past the buffer cache: what that
  * has for the blocks of a file can be from an earlier use of them. */
@@ -1393,6 +1394,36 @@ int advfs_map_page(struct inode *inode, uint32_t fob,
 }
 
 /*
+ * Clear blocks before a file refers to them. The devices have a command for
+ * it, but for a few blocks that takes many of them much longer than a write.
+ * What is behind a sparse image gets blocks from a write, as it does from the
+ * data that mostly comes next. A device that has been made read-only is left
+ * to the command, which looks.
+ */
+static int advfs_zero_new(struct block_device *bdev, uint32_t vdblk,
+    uint32_t count)
+{
+	sector_t sector = (sector_t)vdblk * (ADVFS_PGSZ >> SECTOR_SHIFT);
+	size_t len = (size_t)count * ADVFS_PGSZ;
+	struct bio *bio;
+	int err;
+
+	if (len > ADVFS_ZERO_WRITE || bdev_read_only(bdev))
+		return blkdev_issue_zeroout(bdev, sector, len >> SECTOR_SHIFT,
+		    GFP_NOFS, 0);
+
+	bio = bio_alloc(bdev, DIV_ROUND_UP(len, PAGE_SIZE),
+	    REQ_OP_WRITE | REQ_SYNC, GFP_NOFS);
+	bio->bi_iter.bi_sector = sector;
+	for (; len; len -= min_t(size_t, len, PAGE_SIZE))
+		__bio_add_page(bio, ZERO_PAGE(0),
+		    min_t(size_t, len, PAGE_SIZE), 0);
+	err = submit_bio_wait(bio);
+	bio_put(bio);
+	return err;
+}
+
+/*
  * Give page fob of the file a block, unless it has one, and up to count - 1
  * pages after it, as far as the hole goes and as there is free space in one
  * piece. The blocks come from vol, or from the volume with the most free
@@ -1478,10 +1509,7 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 	    (sector_t)count * (ADVFS_PGSZ >> sb->s_blocksize_bits));
 
 	if (zero)
-		err = blkdev_issue_zeroout(vol->bdev,
-		    (sector_t)vdblk * (ADVFS_PGSZ >> SECTOR_SHIFT),
-		    (sector_t)count * (ADVFS_PGSZ >> SECTOR_SHIFT),
-		    GFP_NOFS, 0);
+		err = advfs_zero_new(vol->bdev, vdblk, count);
 	if (!err)
 		err = advfs_extent_insert(ii, fob, count, vdblk,
 		    vol->vd_index);
