@@ -32,7 +32,7 @@ while read -r cmd; do
 	state > /tmp/have
 	diff /tmp/want /tmp/have > /tmp/diff || { fail "$cmd"; cat /tmp/diff; }
 done <<'C'
-touch a/new
+: > a/new
 mkdir a/newdir
 mknod b/fifo p
 ln a/f b/f2
