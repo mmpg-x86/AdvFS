@@ -5,12 +5,20 @@
 # Rules:
 #   1. ONLY C source/header files (*.c, *.h) trigger Sashiko reviews.
 #      Shell scripts, TOML, Makefiles, docs, and legacy-msfs are skipped.
-#   2. Claude writes the code, so other models review it where they can. Codex
-#      is asked first, up to twice, as OpenAI's security filter refuses some
-#      of this code. Then agy, if the change is small and its quota is not
-#      used up, and in the end Claude Opus.
-#   3. Risky changes (journal, locking, allocation, disk format, see risky())
-#      are reviewed by Claude Fable, and by Codex as well if it accepts them.
+#   2. Claude writes the code, so other models review it where they can. For
+#      tools and tests Codex is asked first, once. OpenAI's security filter
+#      refuses nearly all kernel code, so Codex is not asked for that. What is
+#      left goes to agy, if the change is small and its quota is not used up,
+#      and else to Claude Opus.
+#   3. Claude Fable has a small quota and is never asked on its own:
+#      SASHIKO_MODELS=fable is for critical bugs, and for changes of the
+#      journal, the recovery or the disk format about which the review of Opus
+#      leaves real doubt.
+#      The first review of a commit looks for everything. Fix what is Critical
+#      or High, and what is easy; the rest goes on a list. When a commit with
+#      the same subject comes again, with another patch, the reviewer is asked
+#      for Critical and High findings only. If a High one from such a later
+#      round is doubtful or hard to reach, --waive it with the reason.
 #   4. Claude reviews in a session of its own that has not seen the
 #      development. The check needs a report of one of these reviewers and
 #      prints whose it is. A blocking finding blocks, whoever has it.
@@ -25,9 +33,10 @@
 #   8. All worktrees, logs, and reports use /data-srv/advfs-dev (not /).
 #
 # Profiles (chosen strictly from *.c / *.h files touched by a commit):
-#   linux  sashiko --project linux                         advfs-linux/*.[ch], lib/kernel/*.[ch]
+#   linux  sashiko --project linux                         advfs-linux/*.[ch], lib/kernel/*.[ch],
+#                                                          include/advfs/*.[ch], lib/advfs/*.[ch]
 #   bsd    sashiko --project qemu --prompts .sashiko/netbsd advfs-bsd/module/*.[ch], tools/*.[ch], tests/*.[ch]
-#   both   include/advfs/*.[ch], lib/advfs/*.[ch]
+#          A commit that has both gets one review, with the first.
 #   none   non-C files (*.sh, *.toml, *.md, Makefile*, etc.)
 set -euo pipefail
 
@@ -73,11 +82,6 @@ settings_for() { # reviewer
 	esac
 }
 
-# How often Codex refused a commit
-refusals() { # patch id, profile
-	if [ -f "$OUT/$1.$2.codex.refused" ]; then wc -l < "$OUT/$1.$2.codex.refused"; else echo 0; fi
-}
-
 # Reviewers whose report the check accepts: not the author. Fable and Opus
 # review in fresh sessions, so they count for code that Claude wrote.
 gating_reviewers() {
@@ -88,19 +92,15 @@ gating_reviewers() {
 	esac
 }
 
-# commit -> "linux", "bsd", "linux bsd" or "" (ONLY *.c and *.h files!)
+# commit -> "linux", "bsd" or "" (ONLY *.c and *.h files!)
 profiles_for() {
-	local linux=0 bsd=0 f p=""
+	local linux=0 bsd=0 f
 	while IFS= read -r f; do
 		case "$f" in
 		advfs-bsd/legacy-msfs/*|_localreviews/*)
 			;;
-		advfs-linux/*.c|advfs-linux/*.h|lib/kernel/*.c|lib/kernel/*.h)
+		advfs-linux/*.c|advfs-linux/*.h|include/advfs/*.c|include/advfs/*.h|lib/kernel/*.c|lib/kernel/*.h|lib/advfs/*.c|lib/advfs/*.h)
 			linux=1
-			;;
-		include/advfs/*.c|include/advfs/*.h|lib/advfs/*.c|lib/advfs/*.h)
-			linux=1
-			bsd=1
 			;;
 		*.c|*.h)
 			bsd=1
@@ -109,9 +109,9 @@ profiles_for() {
 			;;
 		esac
 	done < <(git diff-tree --no-commit-id --name-only -r --root "$1")
-	if [ "$linux" = 1 ]; then p="linux"; fi
-	if [ "$bsd" = 1 ]; then p="${p:+$p }bsd"; fi
-	echo "$p"
+	if [ "$linux" = 1 ]; then echo linux
+	elif [ "$bsd" = 1 ]; then echo bsd
+	fi
 }
 
 # Does a commit touch the journal, locking, allocation or the disk format?
@@ -121,6 +121,22 @@ risky() {
 	    '^advfs-linux/module/advfs_(ftx|log|recovery|alloc)\.c$|^include/advfs/ods|^lib/advfs/|^tools/(mkfs|fsck)/.*\.[ch]$' >/dev/null ||
 	git show --format= -U0 "$1" -- '*.c' '*.h' | grep -E \
 	    '^[-+].*(mutex_|spin_|rwsem|rcu_|_lock\(|_unlock\(|smp_|barrier|advfs_ftx_|sbm_)' >/dev/null
+}
+
+# Does a commit touch code that runs in a kernel? lib and include do.
+kernel_code() {
+	git diff-tree --no-commit-id --name-only -r --root "$1" | grep -E \
+	    '^(advfs-linux|advfs-bsd|include/advfs|lib)/.*\.[ch]$' >/dev/null
+}
+
+# Was a commit with this subject reviewed before, with another patch?
+later_round() {
+	local id
+	id=$(patch_id "$1")
+	[ -f "$OUT/.reviewed" ] && git log -1 --format=%s "$1" |
+	    awk -v id="$id" 'NR == FNR { s = $0; next }
+		{ i = $1; sub(/^[^ ]* /, ""); if ($0 == s && i != id) f = 1 }
+		END { exit !f }' - "$OUT/.reviewed"
 }
 
 changed_lines() { git show --format= --numstat "$1" -- '*.c' '*.h' | awk '{ n += $1 + $2 } END { print n + 0 }'; }
@@ -192,10 +208,15 @@ run_profile() {
 	if [ "$CHEAP" = 1 ]; then
 		args+=(--cheap)
 	fi
+	local round=''
+	if later_round "$c"; then
+		round=$(printf '\n\n%s' "$(cat "$ROOT/.sashiko/later-round.md")")
+		echo "  $prof [$mkey]: reviewed before, asking for Critical and High findings only"
+	fi
 	case "$prof" in
-	linux) args+=(--project linux --custom-prompt "$(cat "$ROOT/.sashiko/linux-context.md")") ;;
+	linux) args+=(--project linux --custom-prompt "$(cat "$ROOT/.sashiko/linux-context.md")$round") ;;
 	bsd)   args+=(--project qemu --prompts "$ROOT/.sashiko/netbsd"
-		  --custom-prompt "$(cat "$ROOT/.sashiko/bsd-context.md")") ;;
+		  --custom-prompt "$(cat "$ROOT/.sashiko/bsd-context.md")$round") ;;
 	*)     die "unknown profile: $prof" ;;
 	esac
 	if [ "${SASHIKO_NO_AI:-0}" = 1 ]; then args+=(--no-ai); fi
@@ -212,6 +233,7 @@ run_profile() {
 	# (with the valid JSON report on stdout), and 3 when incomplete.
 	if [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && [ -s "$tmp" ] && [ "$(blocking "$tmp")" -ge 0 ]; }; then
 		mv "$tmp" "$rep"
+		echo "$id $(git log -1 --format=%s "$c")" >> "$OUT/.reviewed"
 		local nb
 		nb=$(blocking "$rep")
 		echo "  $prof [$mkey]: done, $nb blocking finding(s) -> $rep"
@@ -229,29 +251,24 @@ run_profile() {
 # commit, profile, reviewer
 ask() { run_profile "$1" "$2" "$3" "$(settings_for "$3")"; }
 
-# Codex, unless it has refused this commit twice
+# Codex, unless it has refused this commit before
 ask_codex() {
 	[ "$DEV_MODEL" != codex ] || return 1
-	while [ "$(refusals "$(patch_id "$1")" "$2")" -lt 2 ]; do
-		local before
-		before=$(refusals "$(patch_id "$1")" "$2")
-		ask "$1" "$2" codex && return 0
-		# Failed for another reason: do not try again now
-		[ "$(refusals "$(patch_id "$1")" "$2")" -gt "$before" ] || return 1
-	done
-	echo "  $2 [codex]: refused this commit twice"
-	return 1
+	if [ -f "$OUT/$(patch_id "$1").$2.codex.refused" ]; then
+		echo "  $2 [codex]: has refused this commit"
+		return 1
+	fi
+	ask "$1" "$2" codex
 }
 
 review_one() { # commit, profile
 	local m
 	if [ -n "${SASHIKO_MODELS:-}" ]; then
 		for m in ${SASHIKO_MODELS//,/ }; do ask "$1" "$2" "$m" || true; done
-	elif risky "$1"; then
-		ask "$1" "$2" fable || ask "$1" "$2" opus || true
-		ask_codex "$1" "$2" || true
+	elif ! kernel_code "$1" && ask_codex "$1" "$2"; then
+		return 0
 	else
-		ask_codex "$1" "$2" || ask "$1" "$2" agy || ask "$1" "$2" opus || true
+		ask "$1" "$2" agy || ask "$1" "$2" opus || true
 	fi
 }
 
@@ -317,7 +334,7 @@ reports_for() {
 }
 
 check() {
-	local status=0 c prof id n line m models bad
+	local status=0 c prof id n line m models bad p r
 
 	for c in $(git rev-list --no-merges --reverse "$@"); do
 		line=$(git log -1 --format='%h %s' "$c" | cut -c1-60)
@@ -338,18 +355,22 @@ check() {
 				status=1
 				continue
 			fi
-			# Every report counts: a clean one does not outweigh another
+			# Every report counts, one with the other profile too: a clean
+			# one does not outweigh another
 			bad=0
-			for m in $models; do
-				[ ! -f "$OUT/$id.$prof.$m.waived" ] || continue
-				n=$(blocking "$OUT/$id.$prof.$m.json" || echo -1)
+			for r in "$OUT/$id".{linux,bsd}.*.json; do
+				m=${r#"$OUT/$id".}
+				p=${m%%.*} m=${m#*.} m=${m%.json}
+				[ -s "$r" ] && [[ " $(gating_reviewers) " == *" $m "* ]] || continue
+				[ ! -f "$OUT/$id.$p.waived" ] && [ ! -f "$OUT/$id.$p.$m.waived" ] || continue
+				n=$(blocking "$r" || echo -1)
 				case "$n" in ''|*[!0-9-]*) n=-1 ;; esac
 				[ "$n" -ne 0 ] || continue
 				bad=1
 				if [ "$n" -lt 0 ]; then
-					printf "  BROKEN   %-5s [%-10s]  %s (unreadable report)\n" "$prof" "$m" "$line"
+					printf "  BROKEN   %-5s [%-10s]  %s (unreadable report)\n" "$p" "$m" "$line"
 				else
-					printf "  BLOCKED  %-5s [%-10s]  %s (%s at %s: %s)\n" "$prof" "$m" "$line" "$n" "$BLOCK" "$OUT/$id.$prof.$m.json"
+					printf "  BLOCKED  %-5s [%-10s]  %s (%s at %s: %s)\n" "$p" "$m" "$line" "$n" "$BLOCK" "$r"
 				fi
 			done
 			if [ "$bad" = 0 ]; then
@@ -395,7 +416,7 @@ case "${1:-}" in
 	[ $# -eq 3 ] || [ $# -eq 4 ] || die 'usage: --waive <commit> <linux|bsd> [<model>] "<reason>"'
 	waive "$@" ;;
 -h|--help)
-	sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' ;;
+	sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ;;
 -*)
 	die "unknown option: $1 (see --help)" ;;
 *)

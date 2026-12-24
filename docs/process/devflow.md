@@ -28,7 +28,7 @@ How a change gets from an idea into `main`. This complements
 | Builds and tests | Claude Haiku |
 | Critical bugs: data loss, on-disk corruption, crashes, deadlocks, memory safety | Claude Fable |
 | Documentation | Claude Sonnet |
-| Review | Codex, agy (Gemini), Claude Fable for risky changes, Claude Opus as fallback; see [Reviewers and effort](#reviewers-and-effort) |
+| Review | Codex for tools and tests; agy (Gemini) or Claude Opus for kernel code; see [Reviewers and effort](#reviewers-and-effort) |
 
 ## Kernels and data
 
@@ -155,9 +155,8 @@ the commit changes:
 
 | Paths changed | Profile | How sashiko runs |
 |---|---|---|
-| `*.c`, `*.h` in `advfs-linux/`, `lib/kernel/` | `linux` | `--project linux`: sashiko's kernel prompts, plus `.sashiko/linux-context.md` |
+| `*.c`, `*.h` in `advfs-linux/`, `lib/kernel/`, `include/advfs/`, `lib/advfs/`, also if there are others | `linux` | `--project linux`: sashiko's kernel prompts, plus `.sashiko/linux-context.md` |
 | `*.c`, `*.h` elsewhere: `advfs-bsd/module/`, `tools/`, `lib/userspace/`, `tests/` | `bsd` | `--project qemu --prompts .sashiko/netbsd`: the generic C-project pipeline with this repo's NetBSD prompts, plus `.sashiko/bsd-context.md` |
-| `*.c`, `*.h` in `include/advfs/`, `lib/advfs/` | both | Shared code is built into both kernels, so it gets both reviews |
 | Any other file (scripts, Makefiles, TOML, documentation) and `advfs-bsd/legacy-msfs/` | none | No sashiko review |
 
 The `bsd` profile borrows sashiko's QEMU pipeline because it is the
@@ -178,12 +177,26 @@ code, so other models review it where they can:
 
 | Change | Reviewers |
 |---|---|
-| Risky | Claude Fable, and Codex as well if it accepts the change |
-| Other | Codex; if it refuses twice, agy (Gemini) for small changes; else Claude Opus |
+| Tools and tests | Codex, asked once; if it refuses, as below |
+| Kernel code: `advfs-linux/`, `advfs-bsd/`, `include/advfs/`, `lib/` | agy (Gemini) for small changes; else Claude Opus |
+
+A commit gets one review, with the prompts for Linux if it changes kernel code
+for Linux or shared code.
+
+The first review of a commit looks for everything. Fix what is Critical or High
+and what is easy to fix, and put the rest on the follow-up list. If the commit
+comes back with another patch and the same subject, the reviewer is only asked
+for Critical and High findings (`.sashiko/later-round.md`), and one such round is
+normally enough. Critical findings always block. If a High finding of a later
+round is doubtful or hard to reach, waive it and write down why.
 
 The settings are in `.sashiko/settings.*.toml`.
 
-A change is risky if it touches `advfs_ftx.c`, `advfs_log.c`,
+Claude Fable has a small quota. It is only asked by hand, with
+`SASHIKO_MODELS=fable`: about critical bugs, and about changes of the journal,
+the recovery or the disk format if the review of Opus leaves real doubt.
+
+Codex reviews risky changes at a higher effort. A change is risky if it touches `advfs_ftx.c`, `advfs_log.c`,
 `advfs_recovery.c` or `advfs_alloc.c` in `advfs-linux/module/`,
 `include/advfs/ods*`, `lib/advfs/`, or C files in `tools/mkfs/` or
 `tools/fsck/`, or if it changes a C line with locking, memory barrier,
@@ -193,9 +206,10 @@ Claude reviews in a session of its own that has not seen the development, and
 each report is named after its reviewer. One report is enough for the push, but
 a blocking finding in any report blocks it.
 
-The security filter of OpenAI refuses some reviews of kernel code ("rejected
-the request" in the log). The script counts that in
-`<patch-id>.<profile>.codex.refused` and stops asking Codex after two refusals.
+The security filter of OpenAI refuses nearly all reviews of kernel code
+("rejected the request" in the log), so Codex is not asked for them. If it
+refuses another commit, the script notes that in
+`<patch-id>.<profile>.codex.refused` and does not ask again.
 The agy quota is limited: agy gets only changes of up to `SASHIKO_AGY_MAX` C
 lines (default 150), and is left alone for five hours after a failure.
 
