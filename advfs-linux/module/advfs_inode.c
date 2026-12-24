@@ -1743,7 +1743,7 @@ int fta_xtnt_upd_redo(struct super_block *sb,
 
 	mc = &bmt->bsMCA[mcid.cell];
 	xhdr = advfs_mcell_find_rec(mc, ADVFS_BSR_XTNTS);
-	if (!xhdr) {
+	if (!xhdr || xhdr->bCnt < sizeof(*xhdr) + sizeof(*xr)) {
 		kfree(bmt);
 		return 0;
 	}
@@ -1796,7 +1796,7 @@ int fta_xtnt_upd_undo(struct super_block *sb,
 
 	mc = &bmt->bsMCA[mcid.cell];
 	xhdr = advfs_mcell_find_rec(mc, ADVFS_BSR_XTNTS);
-	if (!xhdr) {
+	if (!xhdr || xhdr->bCnt < sizeof(*xhdr) + sizeof(*xr)) {
 		kfree(bmt);
 		return 0;
 	}

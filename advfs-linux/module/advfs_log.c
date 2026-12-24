@@ -970,7 +970,8 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 
 		xhdr2 = (advfs_mcell_rec_t *)advfs_mcell_find_rec(
 		    &rbmt2->bsMCA[3], ADVFS_BSR_XTNTS);
-		if (xhdr2) {
+		if (xhdr2 && xhdr2->bCnt >=
+		    sizeof(*xhdr2) + sizeof(*xxr2)) {
 			xxr2 = (advfs_extent_rec_t *)(xhdr2 + 1);
 			xxr2->firstXtnt.xCnt = ADVFS_W16(2);
 			xxr2->firstXtnt.bsXA[0].bfPage = ADVFS_W32(0);
