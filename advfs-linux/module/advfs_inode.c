@@ -937,7 +937,7 @@ int advfs_shrink(struct inode *inode, loff_t size)
 	return err;
 }
 
-/* Pages fob to fob + pages - 1, which are in one extent, have been copied to
+/* Pages fob to fob + pages - 1, which all have blocks, have been copied to
  * vdblk on volume vd_index. *old is the map from before, for the caller to
  * free. */
 static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
@@ -948,7 +948,7 @@ static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
 	struct advfs_xt_map *map;
 	uint32_t n = 0, i;
 
-	/* At most an extent becomes three */
+	/* At most one extent becomes three */
 	map = kvmalloc(struct_size(map, e, (size_t)old->count + 2), GFP_NOFS);
 	if (!map)
 		return -ENOMEM;
@@ -958,13 +958,14 @@ static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
 		const advfs_kern_extent_t *e = &old->e[i];
 		uint32_t start = e->bfPage, end = e[1].bfPage;
 
-		if (fob < start || fob >= end) {
+		if (end <= fob || start >= fob + pages) {
 			advfs_xt_emit(map, &n, start, e->vdBlk, e->vdIndex);
 			continue;
 		}
 		if (fob > start)
 			advfs_xt_emit(map, &n, start, e->vdBlk, e->vdIndex);
-		advfs_xt_emit(map, &n, fob, vdblk, vd_index);
+		if (fob >= start)
+			advfs_xt_emit(map, &n, fob, vdblk, vd_index);
 		if (fob + pages < end)
 			advfs_xt_emit(map, &n, fob + pages,
 			    e->vdBlk + (fob + pages - start), e->vdIndex);
@@ -1183,6 +1184,182 @@ out:
 		mutex_unlock(&ii->xt_lock);
 	}
 	inode_unlock(inode);
+	return err == -ENODATA ? -EOPNOTSUPP : err;
+}
+
+/* Pages of a file that defragmentation puts in one piece at most: 64 MB */
+#define ADVFS_DEFRAG_MAX	8192
+
+/*
+ * From page *first on, find two or more extents without a hole between them,
+ * no more pages than ADVFS_DEFRAG_MAX. Returns how many extents, and the pages
+ * in *first and *end. 0 if there are none before page last. Called with
+ * xt_lock.
+ */
+static uint32_t advfs_defrag_find(const struct advfs_xt_map *map,
+    uint32_t *first, uint32_t *end, uint32_t last)
+{
+	uint32_t i, j;
+
+	if (!map)
+		return 0;
+	i = advfs_xt_behind(map, *first);
+	for (i = i ? i - 1 : 0; i + 1 < map->count; i++) {
+		uint32_t start = map->e[i].bfPage;
+
+		if (start >= last)
+			break;
+		for (j = i; j + 1 < map->count &&
+		    advfs_vdblk_mapped(map->e[j].vdBlk) &&
+		    map->e[j + 1].bfPage - start <= ADVFS_DEFRAG_MAX; j++)
+			;
+		if (j < i + 2)
+			continue;
+		*first = start;
+		*end = map->e[j].bfPage;
+		return j - i;
+	}
+	return 0;
+}
+
+/*
+ * Copy pages first to *end - 1, which are n extents, to one piece, or as many
+ * extents of them from the first on as there is a piece for. That changes *end.
+ * -ENOSPC if it is not even two. Called with xt_lock.
+ */
+static int advfs_defrag_run(struct inode *inode, uint32_t first, uint32_t *end,
+    uint32_t n, struct list_head *runs)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	const struct advfs_xt_map *map = advfs_xt_locked(ii);
+	uint32_t i = advfs_xt_behind(map, first) - 1;
+	uint32_t count = *end - first;
+	struct advfs_volume *dst;
+	struct advfs_xt_map *was;
+	uint32_t to, need, fob, part;
+	int err;
+
+	need = advfs_piece_need(ii, 0);
+	atomic_add(need, &sbi->map_need);
+
+	for (;;) {
+		dst = advfs_alloc_pick_volume(sbi, map->e[i].vdIndex, count);
+		err = IS_ERR(dst) ? PTR_ERR(dst) :
+		    advfs_extent_take(dst, count, false, &to);
+		if (err != -ENOSPC || n <= 2)
+			break;
+		n--;
+		count = map->e[i + n].bfPage - first;
+	}
+	if (err)
+		goto out;
+
+	clean_bdev_aliases(dst->bdev, advfs_blk_to_lin(to, inode->i_sb),
+	    (sector_t)count * (ADVFS_PGSZ >> inode->i_sb->s_blocksize_bits));
+	for (fob = first; fob < first + count && !err; fob += part) {
+		const advfs_kern_extent_t *e;
+		struct advfs_volume *src;
+
+		while (map->e[i + 1].bfPage <= fob)
+			i++;
+		e = &map->e[i];
+		part = min3(e[1].bfPage - fob, first + count - fob,
+		    (uint32_t)ADVFS_COPY_PAGES);
+		src = advfs_extent_volume(sbi, e->vdIndex);
+		err = src ? advfs_copy_blocks(src, e->vdBlk + (fob - e->bfPage),
+		    dst, to + (fob - first), part) : -EUCLEAN;
+		cond_resched();
+	}
+	if (!err)
+		err = advfs_extent_remap(ii, first, count, to, dst->vd_index,
+		    &was);
+	if (err) {
+		advfs_extent_give(dst, to, count);
+		goto out;
+	}
+	advfs_pending_add(ii, dst->vd_index, to, count);
+	advfs_drop_blocks(inode, was, first, first + count, runs);
+	kvfree_rcu(was, rcu);
+	*end = first + count;
+out:
+	atomic_sub(need, &sbi->map_need);
+	return err;
+}
+
+/*
+ * Put the extents of a file between pages first and last - 1 together, where
+ * there is no hole between them and the free space has a piece that is large
+ * enough. Others can use the file between two pieces. *moved is the number of
+ * pages that have been copied. The times do not change.
+ */
+int advfs_defrag(struct inode *inode, uint32_t first, uint32_t last,
+    uint64_t *moved)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct address_space *mapping = inode->i_mapping;
+	int err = 0;
+
+	*moved = 0;
+	while (!err) {
+		uint32_t start, end, n;
+		LIST_HEAD(runs);
+
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		if (advfs_is_shutdown(inode->i_sb))
+			return -EIO;
+
+		inode_lock(inode);
+		if (IS_SWAPFILE(inode)) {
+			inode_unlock(inode);
+			return -ETXTBSY;
+		}
+		/* As in advfs_move_blocks(). Without writes and faults the map
+		 * stays as it is until xt_lock is taken again. */
+		inode_dio_wait(inode);
+		filemap_invalidate_lock(mapping);
+
+		start = first;
+		mutex_lock(&ii->xt_lock);
+		n = advfs_defrag_find(advfs_xt_locked(ii), &start, &end, last);
+		mutex_unlock(&ii->xt_lock);
+		if (!n) {
+			filemap_invalidate_unlock(mapping);
+			inode_unlock(inode);
+			break;
+		}
+
+		err = filemap_write_and_wait_range(mapping,
+		    (loff_t)start * ADVFS_PGSZ, (loff_t)end * ADVFS_PGSZ - 1);
+		if (!err)
+			err = invalidate_inode_pages2_range(mapping,
+			    ((loff_t)start * ADVFS_PGSZ) >> PAGE_SHIFT,
+			    ((loff_t)end * ADVFS_PGSZ - 1) >> PAGE_SHIFT);
+		if (!err) {
+			first = end;
+			mutex_lock(&ii->xt_lock);
+			err = advfs_defrag_run(inode, start, &first, n, &runs);
+			mutex_unlock(&ii->xt_lock);
+			if (!err) {
+				*moved += first - start;
+				/* The copies have to be on disk before the
+				 * map */
+				mark_inode_dirty(inode);
+				err = advfs_log_sync(ADVFS_SB(inode->i_sb));
+				if (!err)
+					err = advfs_store_inode_free(inode,
+					    &runs);
+				advfs_forget_runs(&runs);
+			} else if (err == -ENOSPC) {
+				/* Smaller ones can still find a place */
+				err = 0;
+			}
+		}
+		filemap_invalidate_unlock(mapping);
+		inode_unlock(inode);
+		cond_resched();
+	}
 	return err == -ENODATA ? -EOPNOTSUPP : err;
 }
 

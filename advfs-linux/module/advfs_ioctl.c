@@ -1386,6 +1386,42 @@ out:
 	return err;
 }
 
+static long advfs_ioctl_defrag(struct file *file,
+    struct advfs_defrag_info __user *uinfo)
+{
+	struct inode *inode = file_inode(file);
+	struct advfs_defrag_info info;
+	uint64_t end, moved;
+	int err;
+
+	if (!(file->f_mode & FMODE_WRITE) && !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&info, uinfo, sizeof(info)))
+		return -EFAULT;
+	if (info.flags)
+		return -EINVAL;
+	if (!S_ISREG(inode->i_mode))
+		return -EINVAL;
+
+	if (check_add_overflow(info.start, info.len, &end))
+		end = U64_MAX;
+	end = min_t(uint64_t, end / ADVFS_PGSZ + !!(end % ADVFS_PGSZ),
+	    U32_MAX);
+	if (info.start / ADVFS_PGSZ >= end)
+		return -EINVAL;
+
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+	err = advfs_defrag(inode, info.start / ADVFS_PGSZ, end, &moved);
+	mnt_drop_write_file(file);
+
+	info.moved = moved * ADVFS_PGSZ;
+	if (copy_to_user(uinfo, &info, sizeof(info)))
+		return -EFAULT;
+	return err;
+}
+
 long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct inode *inode = file_inode(file);
@@ -1405,6 +1441,9 @@ long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EIO;
 		return advfs_ioctl_getfsmap(sbi,
 		    (struct fsmap_head __user *)arg);
+	case ADVFS_IOC_DEFRAG:
+		return advfs_ioctl_defrag(file,
+		    (struct advfs_defrag_info __user *)arg);
 	case FS_IOC_SETFSLABEL:
 	case FITRIM:
 	case ADVFS_IOC_GOINGDOWN:

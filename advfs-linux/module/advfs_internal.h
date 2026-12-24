@@ -76,6 +76,17 @@ struct advfs_balance_info {
 #define ADVFS_IOC_REMOVE_VOLUME	_IOW(ADVFS_IOC_MAGIC, 2, struct advfs_volume_info)
 #define ADVFS_IOC_BALANCE	_IOW(ADVFS_IOC_MAGIC, 3, struct advfs_balance_info)
 
+/* For an open file. Extents that have no hole between them are put together
+ * as far as there is free space for it. */
+struct advfs_defrag_info {
+	uint64_t	start;		/* bytes */
+	uint64_t	len;		/* U64_MAX for all of the file */
+	uint64_t	moved;		/* returned: bytes that were copied */
+	uint64_t	flags;		/* reserved, must be 0 */
+};
+
+#define ADVFS_IOC_DEFRAG	_IOWR(ADVFS_IOC_MAGIC, 4, struct advfs_defrag_info)
+
 /* The number and the modes are those of XFS_IOC_GOINGDOWN */
 #define ADVFS_IOC_GOINGDOWN	_IOR('X', 125, __u32)
 #define ADVFS_GOING_DEFAULT	0	/* write everything first */
@@ -1056,6 +1067,8 @@ void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
 #define ADVFS_PIECE_NEED	6
 int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
     struct advfs_volume *vol, bool zero);
+int advfs_defrag(struct inode *inode, uint32_t first, uint32_t last,
+    uint64_t *moved);
 int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
     uint32_t *budget);
 int advfs_shrink(struct inode *inode, loff_t size);
