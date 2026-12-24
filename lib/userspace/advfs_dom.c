@@ -22,7 +22,9 @@
 #include <unistd.h>
 
 #include "advfs/ods_validate.h"
+#include "advfs/ods_tru64.h"
 #include "advfs/advfs_errno.h"
+
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
 
@@ -1142,6 +1144,29 @@ advfs_fd_lock(int fd, const char *path)
 	return false;
 }
 
+/* The first page of metadata of Tru64, which is there even if the superblock is
+ * lost: the reserved files in it have their volume in their tags */
+static bool
+page_tru64(advfs_volume_t *v)
+{
+	const uint64_t at = (uint64_t)MSFS_RESERVED_BLKS * ADVFS_BS_BLKSIZE;
+	advfs_bmt_page_t pg;
+	uint32_t i, tag, vd = 0;
+
+	if (vol_read_at(v, at, &pg, sizeof(pg)) != 0 ||
+	    pg.pageId != 0 || pg.megaVersion < ADVFS_T64_OLD_VERSION ||
+	    pg.megaVersion > LAST_VALID_FS_VERSION)
+		return false;
+	for (i = 0; i < ADVFS_T64_RSVD_TAGS - 2U; i++) {
+		tag = 0U - ADVFS_R32(pg.bsMCA[i].tag.num);
+		if (i == 0)
+			vd = tag / ADVFS_T64_RSVD_TAGS;
+		if (tag != vd * ADVFS_T64_RSVD_TAGS + i)
+			return false;
+	}
+	return vd > 0 && vd <= ADVFS_MAX_VDI;
+}
+
 /* Whether Tru64 UNIX made the volume.  mkfs_advfs clears the place where that
  * has its magic number, but the module does not when it adds a volume to a
  * domain.  So it only counts without a superblock of ours, and without the
@@ -1153,8 +1178,9 @@ vol_tru64(advfs_volume_t *v)
 	uint32_t old, our, dr;
 	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
 
-	return vol_read_at(v, ADVFS_TRU64_MAGIC_OFF, &old,
-	    sizeof(old)) == 0 && ADVFS_R32(old) == MSFS_MAGIC &&
+	return ((vol_read_at(v, ADVFS_TRU64_MAGIC_OFF, &old,
+	    sizeof(old)) == 0 && ADVFS_R32(old) == MSFS_MAGIC) ||
+	    page_tru64(v)) &&
 	    vol_read_at(v, sb + MSFS_MAGIC_OFFSET, &our,
 	    sizeof(our)) == 0 && ADVFS_R32(our) != MSFS_MAGIC &&
 	    vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr,

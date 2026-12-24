@@ -37,6 +37,7 @@
 #include "advfs_jrnl.h"
 #include "advfs_props.h"
 #include "advfs_salvage.h"
+#include "advfs_t64.h"
 
 #define MAX_DEPTH	512U	/* one open directory for each level */
 #define NHASH		65536U
@@ -1394,6 +1395,84 @@ out:
 	return rc;
 }
 
+/* Make the directory for a fileset; its name can be anything.  -1: errno */
+static int
+set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
+{
+	const char *p;
+	bool good;
+	uint32_t i;
+	int rc = -1;
+
+	snprintf(name, size, "%s", set->name);
+	good = name[0] != '\0' && strcmp(name, ".") != 0 &&
+	    strcmp(name, "..") != 0;
+	for (p = name; *p != '\0'; p++)
+		good = good && *p != '/' && (uint8_t)*p >= 0x20U &&
+		    (uint8_t)*p != 0x7fU;
+	if (good)
+		rc = mkdirat(top, name, 0700);
+	/* Also if two filesets have the same name, or if the file system does
+	 * not take the bytes in it */
+	for (i = 0; i < 100U && rc != 0 && (i < 2U || errno == EEXIST); i++) {
+		snprintf(name, size, i == 0 ? "fileset.%u" : "fileset.%u.%u",
+		    set->tag, i);
+		rc = mkdirat(top, name, 0700);
+	}
+	return rc != 0 ? -1 : openat(top, name, O_RDONLY | O_DIRECTORY |
+	    O_NOFOLLOW | O_CLOEXEC);
+}
+
+/* All filesets of a domain made by Tru64, each to a directory of its own */
+static int
+salvage_tru64(advfs_dom_t *dom, const char *dir, FILE *log)
+{
+	struct sum sum = { 0, 0, 0 };
+	char name[ADVFS_BFS_NAME_SZ + 32];
+	advfs_t64_t t;
+	mode_t mode;
+	bool made;
+	uint32_t i;
+	int top, fd, rc;
+
+	rc = advfs_t64_open(&t, dom, log);
+	if (rc != ADVFS_E_OK)	/* ADVFS_E_CORRUPT would be a copy with gaps */
+		return rc == ADVFS_E_CORRUPT ? ADVFS_E_IO : rc;
+	top = advfs_target_open(dir, &mode, &made);
+	if (top < 0) {
+		advfs_t64_close(&t);
+		return ADVFS_E_IO;
+	}
+	for (i = 0; i < t.nset && rc == ADVFS_E_OK; i++) {
+		fd = set_dir(&t.set[i], top, name, sizeof(name));
+		if (fd < 0) {
+			fprintf(stderr, "%s/%s: %s\n", dir, name,
+			    strerror(errno));
+			rc = ADVFS_E_IO;
+			break;
+		}
+		fprintf(log, "Fileset %u, to %s:\n", t.set[i].tag, name);
+		rc = copy_fileset(&t.set[i].src, fd, 0755, true, log,
+		    &sum);
+		close(fd);
+		if (rc == ADVFS_E_OK && t.nomem) {
+			fprintf(stderr, "not enough memory\n");
+			rc = ADVFS_E_NOMEM;
+		}
+	}
+	(void)fchmod(top, mode);
+	if (fsync(top) != 0 && errno != EINVAL && rc == ADVFS_E_OK) {
+		fprintf(stderr, "%s: %s\n", dir, strerror(errno));
+		rc = ADVFS_E_IO;
+	}
+	close(top);
+	sum.nbad += t.nbad;
+	if (rc != ADVFS_E_NOMEM)
+		rc = report(&sum, rc, log);
+	advfs_t64_close(&t);
+	return rc;
+}
+
 int
 advfs_salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 {
@@ -1420,7 +1499,8 @@ advfs_salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 		raised = setrlimit(RLIMIT_NOFILE, &more) == 0;
 	}
 
-	rc = salvage(dom, dir, log);
+	rc = dom->tru64 ? salvage_tru64(dom, dir, log) :
+	    salvage(dom, dir, log);
 
 	if (raised)
 		(void)setrlimit(RLIMIT_NOFILE, &lim);
