@@ -18,8 +18,16 @@ MODULE_NAME="advfs"
 MKFS="$REPO_ROOT/tools/mkfs/mkfs_advfs"
 ADVFSDB="$REPO_ROOT/tools/advfsdb/advfsdb"
 ADVFSIMG_POPULATE="$REPO_ROOT/tools/advfsimg-populate/advfsimg-populate"
+ADVFS_DATA_DIR="${ADVFS_DATA_DIR:-/data-srv/advfs-dev}"
+if [ -d "/data-srv" ] && [ -w "/data-srv" ]; then
+	mkdir -p "$ADVFS_DATA_DIR/images" "$ADVFS_DATA_DIR/tmp"
+	export TMPDIR="$ADVFS_DATA_DIR/tmp"
+	TEST_IMG_DIR="$ADVFS_DATA_DIR/images"
+else
+	TEST_IMG_DIR="/tmp"
+fi
 MOUNT_POINT="/mnt/advfs-test"
-TEST_IMG="/tmp/advfs-test-$$.img"
+TEST_IMG="$TEST_IMG_DIR/advfs-test-$$.img"
 DMESG_BEFORE=""
 
 # Unified sanitizer/bug pattern — matches all known kernel error formats.
@@ -34,8 +42,13 @@ build_and_load() {
 		return 1
 	fi
 
-	make -C "/lib/modules/$(uname -r)/build" \
-		M="$MODULE_DIR" modules 2>&1 \
+	local kdir="/lib/modules/$(uname -r)/build"
+	local -a llvm_args=()
+	if [ -f "$kdir/.config" ] && grep -q '^CONFIG_CC_IS_CLANG=y' "$kdir/.config"; then
+		llvm_args=(LLVM=-19)
+	fi
+	make -C "$kdir" \
+		M="$MODULE_DIR" "${llvm_args[@]}" modules 2>&1 \
 		|| { echo "FAIL: module build failed"; return 1; }
 
 	if [ ! -f "$MODULE_DIR/${MODULE_NAME}.ko" ]; then

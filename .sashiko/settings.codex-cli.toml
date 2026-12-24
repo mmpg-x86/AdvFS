@@ -1,10 +1,11 @@
-# sashiko settings for AdvFS reviews using the Codex CLI.
+# sashiko settings for AdvFS C code reviews using Codex CLI (GPT-6.2).
 # Uses your Codex sign-in; no API key is stored here.
-# Use with: SASHIKO_SETTINGS=.sashiko/settings.codex-cli.toml
 
 [ai]
 provider = "codex-cli"
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
+max_input_tokens = 300000
+max_interactions = 45
 
 [ai.codex_cli]
 effort = "medium"
