@@ -21,18 +21,21 @@ struct dquot __rcu **advfs_get_dquots(struct inode *inode)
 	return ADVFS_I(inode)->i_dquot;
 }
 
-/* The files are not truncated while quota is on, so there is no lock */
+/* The files are not truncated while quota is on, but their blocks can move. The
+ * invalidate lock keeps pages from being read or changed meanwhile. */
 ssize_t advfs_quota_read(struct super_block *sb, int type, char *data,
     size_t len, loff_t off)
 {
 	struct inode *inode = sb_dqopt(sb)->files[type];
 	loff_t size = i_size_read(inode);
 	size_t done = 0;
+	int err = 0;
 
 	if (off >= size)
 		return 0;
 	len = min_t(loff_t, len, size - off);
 
+	filemap_invalidate_lock_shared(inode->i_mapping);
 	while (done < len) {
 		size_t in_page = offset_in_page(off + done);
 		size_t n = min(len - done, PAGE_SIZE - in_page);
@@ -40,13 +43,16 @@ ssize_t advfs_quota_read(struct super_block *sb, int type, char *data,
 
 		page = read_mapping_page(inode->i_mapping,
 		    (off + done) >> PAGE_SHIFT, NULL);
-		if (IS_ERR(page))
-			return PTR_ERR(page);
+		if (IS_ERR(page)) {
+			err = PTR_ERR(page);
+			break;
+		}
 		memcpy_from_page(data + done, page, in_page, n);
 		put_page(page);
 		done += n;
 	}
-	return len;
+	filemap_invalidate_unlock_shared(inode->i_mapping);
+	return err ? err : len;
 }
 
 /* The caller has dqio_sem, so there is only one at a time for each file */
@@ -57,6 +63,7 @@ ssize_t advfs_quota_write(struct super_block *sb, int type, const char *data,
 	size_t done = 0;
 	int err = 0;
 
+	filemap_invalidate_lock_shared(inode->i_mapping);
 	while (done < len) {
 		loff_t pos = off + done;
 		size_t in_page = offset_in_page(pos);
@@ -90,6 +97,7 @@ ssize_t advfs_quota_write(struct super_block *sb, int type, const char *data,
 		folio_put(folio);
 		done += n;
 	}
+	filemap_invalidate_unlock_shared(inode->i_mapping);
 	if (!done)
 		return err;
 
