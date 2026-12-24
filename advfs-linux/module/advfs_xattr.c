@@ -15,6 +15,7 @@
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/xattr.h>
+#include <linux/security.h>
 
 /* What the head record and each data record of a long entry hold */
 #define PL_HEAD_BODY	(ADVFS_PL_REC - (uint32_t)sizeof(advfs_pl_head_t))
@@ -762,6 +763,45 @@ const struct xattr_handler * const advfs_xattr_handlers[] = {
 	&advfs_xattr_security,
 	NULL
 };
+
+static int advfs_set_label(struct inode *inode, const struct xattr *xattrs,
+    void *unused)
+{
+	const struct xattr *x;
+	int err = 0;
+
+	for (x = xattrs; x->name && !err; x++) {
+		char *name = kasprintf(GFP_NOFS, "%s%s", XATTR_SECURITY_PREFIX,
+		    x->name);
+
+		err = name ? advfs_xattr_set(inode, name, x->value,
+		    x->value_len, 0, inode->i_mode) : -ENOMEM;
+		kfree(name);
+	}
+	return err;
+}
+
+/* Whether there is a security module that keeps labels of files */
+bool advfs_has_labels(struct inode *inode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	ssize_t left = 0;
+	char *buf = NULL;
+
+	/* Goes down by the size of the names */
+	return !security_inode_listsecurity(inode, &buf, &left) && left < 0;
+#else
+	return security_inode_listsecurity(inode, NULL, 0) > 0;
+#endif
+}
+
+/* Give a new inode in dir the attributes of the security module */
+int advfs_init_security(struct inode *inode, struct inode *dir,
+    const struct qstr *name)
+{
+	return security_inode_init_security(inode, dir, name, advfs_set_label,
+	    NULL);
+}
 
 /* ------------------------------------------------------------------ */
 /* ACLs                                                               */

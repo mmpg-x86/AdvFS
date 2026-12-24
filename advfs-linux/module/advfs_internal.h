@@ -962,6 +962,9 @@ ssize_t advfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
 struct posix_acl *advfs_get_acl(struct inode *inode, int type, bool rcu);
 int advfs_set_acl(advfs_idmap_t *idmap, struct dentry *dentry,
     struct posix_acl *acl, int type);
+bool advfs_has_labels(struct inode *inode);
+int advfs_init_security(struct inode *inode, struct inode *dir,
+    const struct qstr *name);
 int advfs_init_acl(struct inode *inode, struct advfs_new_acl *acl);
 int advfs_xattr_delete(struct inode *inode);
 

@@ -13,7 +13,8 @@
 #       [-d partition]... <bzImage> <advfs.ko> -g <group> | generic/NNN... | tests/vm/NAME.sh...
 #
 # tests/vm has tests of our own. They run in the same VM in place of xfstests
-# and pass if they exit with 0.
+# and pass if they exit with 0. A line "# kernel parameters: ..." in one of them
+# is added to the command line of the kernel.
 #
 # -d takes a partition for the disks of the guests, ALL OF WHICH IS OVERWRITTEN,
 # instead of image files. With more than one -d the VMs are spread over them. The
@@ -288,12 +289,15 @@ chmod +x "$I/init"
 (cd "$I" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -1 > "$WORK/initrd.gz")
 
 run_one() {
-	local t=$1 d v res secs bug="" rc=0
+	local t=$1 d v res secs bug="" rc=0 extra=""
 	d="$OUT/${t//\//-}"
 	v=$(mktemp -d "$WORK/vm.XXXXXX")
 	mkdir -p "$d"
 	echo "$t" > "$d/test"
-	[ ! -f "$ROOT/$t" ] || cp "$ROOT/$t" "$d/script.sh"
+	if [ -f "$ROOT/$t" ]; then
+		cp "$ROOT/$t" "$d/script.sh"
+		extra=$(sed -n 's/^# kernel parameters: //p' "$d/script.sh")
+	fi
 	echo "$LIMIT" > "$d/limit"
 	local disks=() list=() dev start
 	read -ra list <<< "$DISK_LIST"
@@ -324,7 +328,7 @@ run_one() {
 		$ACCEL -smp 2 -m 3072 \
 		-display none -serial "file:$d/console.log" -no-reboot -nic none \
 		-kernel "$BZIMAGE" -initrd "$WORK/initrd.gz" \
-		-append "console=ttyS0 panic=-1 no5lvl nokaslr loglevel=8 printk.time=1 kmemleak=on rdinit=/init" \
+		-append "console=ttyS0 panic=-1 no5lvl nokaslr loglevel=8 printk.time=1 kmemleak=on rdinit=/init $extra" \
 		-virtfs "local,path=/usr,mount_tag=usr,security_model=none,readonly=on,multidevs=remap" \
 		-virtfs "local,path=$XFSTESTS_DIR,mount_tag=xfstests,security_model=none,readonly=on" \
 		-virtfs "local,path=$d,mount_tag=out,security_model=none" \

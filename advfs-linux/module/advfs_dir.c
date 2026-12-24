@@ -1855,11 +1855,12 @@ static int advfs_name_inode(struct inode *dir, struct dentry *dentry,
 }
 
 /*
- * A new file with the ACLs that its directory gives it, but without a name.
- * posix_acl_create() also applies the umask.
+ * A new file with the ACLs that its directory gives it and the attributes of
+ * the security module, but without a name. posix_acl_create() also applies
+ * the umask.
  */
 static struct inode *advfs_new_acl_inode(advfs_idmap_t *idmap,
-    struct inode *dir, umode_t mode, dev_t rdev)
+    struct inode *dir, umode_t mode, dev_t rdev, const struct qstr *name)
 {
 	struct advfs_new_acl acl = { NULL };
 	struct inode *inode;
@@ -1871,6 +1872,8 @@ static struct inode *advfs_new_acl_inode(advfs_idmap_t *idmap,
 	inode = advfs_new_inode(idmap, dir, mode, rdev);
 	if (!IS_ERR(inode)) {
 		err = advfs_init_acl(inode, &acl);
+		if (!err)
+			err = advfs_init_security(inode, dir, name);
 		if (err) {
 			iput(inode);
 			inode = ERR_PTR(err);
@@ -1901,14 +1904,16 @@ static int advfs_mknod(advfs_idmap_t *idmap, struct inode *dir,
 	if (err)
 		return err;
 
-	/* With ACLs it takes more than one transaction */
+	/* With ACLs or security labels it takes more than one transaction */
 	err = posix_acl_create(dir, &acl_mode, &acl.dfl, &acl.access);
 	if (err)
 		return err;
-	if (acl.dfl || acl.access) {
+	if (acl.dfl || acl.access ||
+	    advfs_has_labels(dir)) {
 		posix_acl_release(acl.dfl);
 		posix_acl_release(acl.access);
-		inode = advfs_new_acl_inode(idmap, dir, mode, rdev);
+		inode = advfs_new_acl_inode(idmap, dir, mode, rdev,
+		    &dentry->d_name);
 		if (IS_ERR(inode))
 			return PTR_ERR(inode);
 		err = advfs_name_inode(dir, dentry, &slot, inode);
@@ -2110,7 +2115,8 @@ static int advfs_do_mkdir(advfs_idmap_t *idmap, struct inode *dir,
 	if (err)
 		return err;
 
-	inode = advfs_new_acl_inode(idmap, dir, mode | S_IFDIR, 0);
+	inode = advfs_new_acl_inode(idmap, dir, mode | S_IFDIR, 0,
+	    &dentry->d_name);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
@@ -2360,8 +2366,9 @@ static int advfs_rename(advfs_idmap_t *idmap,
 
 	/* For overlayfs: takes the old name. Without a link so far. */
 	if (flags & RENAME_WHITEOUT) {
-		whiteout = advfs_new_inode(idmap, old_dir,
-		    S_IFCHR | WHITEOUT_MODE, WHITEOUT_DEV);
+		whiteout = advfs_new_acl_inode(idmap, old_dir,
+		    S_IFCHR | WHITEOUT_MODE, WHITEOUT_DEV,
+		    &old_dentry->d_name);
 		if (IS_ERR(whiteout))
 			return PTR_ERR(whiteout);
 	}
@@ -2562,7 +2569,8 @@ static int advfs_symlink(advfs_idmap_t *idmap, struct inode *dir,
 	if (err)
 		return err;
 
-	inode = advfs_new_inode(idmap, dir, S_IFLNK | 0777, 0);
+	inode = advfs_new_acl_inode(idmap, dir, S_IFLNK | 0777, 0,
+	    &dentry->d_name);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
@@ -2587,7 +2595,8 @@ static int advfs_symlink(advfs_idmap_t *idmap, struct inode *dir,
 static int advfs_tmpfile(advfs_idmap_t *idmap, struct inode *dir,
     struct file *file, umode_t mode)
 {
-	struct inode *inode = advfs_new_acl_inode(idmap, dir, mode, 0);
+	struct inode *inode = advfs_new_acl_inode(idmap, dir, mode, 0,
+	    NULL);
 
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
