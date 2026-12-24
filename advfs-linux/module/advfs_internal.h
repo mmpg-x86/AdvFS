@@ -303,9 +303,6 @@ struct advfs_volume {
 	atomic_t		free_clusters;	/* R6: atomic for lockless read */
 	atomic_t		freeing;	/* free once a commit is on
 						 * disk, on journal.freed */
-	atomic_t		unsaved;	/* pieces of files that can
-						 * need a mcell when their
-						 * maps are written */
 	uint32_t		trimming;	/* a piece of a run with that
 						 * many pages is out of the
 						 * tree */
@@ -399,6 +396,11 @@ struct advfs_sb_info {
 		struct list_head freed;		/* advfs_run, blocks freed by
 						 * the batch */
 		struct delayed_work batch_work;
+		struct list_head giving;	/* like freed, but the batch
+						 * is on disk. For
+						 * give_work, with the
+						 * discard option. */
+		struct work_struct give_work;
 
 		bool		active;		/* true if journal initialized */
 		bool		unused;		/* there never was a record */
@@ -407,6 +409,8 @@ struct advfs_sb_info {
 	}			journal;
 	bool			norecovery;	/* mount option */
 	bool			discard;	/* mount option */
+	atomic_t		map_need;	/* sum of that of all files,
+						 * for advfs_vol_reserve() */
 	unsigned int		quota;		/* mount options, as
 						 * QTYPE_MASK_* */
 	bool			orphans;	/* files without links can be
@@ -610,6 +614,9 @@ struct advfs_inode_info {
 	/* Blocks of the map that the bitmap on disk does not have in use
 	 * yet, see struct advfs_pending. Protected by xt_lock. */
 	struct rb_root       pending;
+	/* Mcells that it may take to write the map, 0 if it is on disk as it
+	 * is. Protected by xt_lock. */
+	uint32_t             map_need;
 
 	/* The block with the end of the file in it has zeros behind the end,
 	 * on disk. Protected by the inode lock. */
@@ -701,7 +708,12 @@ void advfs_log_destroy(struct advfs_sb_info *sbi);
 int advfs_log_force(struct advfs_sb_info *sbi);
 void advfs_log_hold(struct advfs_sb_info *sbi, struct buffer_head *bh,
     const void *data);
-bool advfs_log_get_freed(struct advfs_sb_info *sbi);
+/* How often an allocation waits for freed blocks */
+#define ADVFS_FREED_TRIES	3
+bool advfs_log_get_freed(struct advfs_sb_info *sbi, struct advfs_volume *vol,
+    int *tries);
+int advfs_log_init_wq(void);
+void advfs_log_destroy_wq(void);
 /* Records about names in directories. Replay does them last: they need the
  * final extent maps, and nothing else needs them. */
 static inline bool advfs_agent_is_dir(uint32_t agent_id)
@@ -992,6 +1004,8 @@ const advfs_xtra_xt_t *advfs_xtra_rec(const advfs_mcell_t *mc, uint32_t *cnt);
 void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
     uint32_t n);
 #define ADVFS_FILL_MAX		1024	/* pages at a time */
+/* The most that one more piece adds to map_need of a file */
+#define ADVFS_PIECE_NEED	5
 int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
     struct advfs_volume *vol, bool zero);
 int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,

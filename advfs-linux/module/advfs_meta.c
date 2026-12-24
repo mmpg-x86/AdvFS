@@ -729,8 +729,9 @@ static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf,
 	uint32_t count = urgent ? META_GROW_URGENT :
 	    clamp(page / 2, META_GROW_MIN, META_GROW_MAX);
 	struct advfs_xt_map *map;
+	int waits = ADVFS_FREED_TRIES;
+	bool join, draining;
 	uint32_t blk;
-	bool join;
 	int err;
 
 	if (page >= META_MAX_PAGES || !vol->io.write || !vol->io.flush)
@@ -739,8 +740,11 @@ static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf,
 		return -EUCLEAN;
 	count = min(count, META_MAX_PAGES - page);
 
-	while ((err = advfs_extent_take(vol, count, urgent, &blk)) == -ENOSPC &&
-	    (count > 1 || advfs_log_get_freed(sbi)))
+	/* No data gets onto a volume that is being emptied */
+	draining = READ_ONCE(vol->state) == ADVFS_VDS_DRAINING;
+	while ((err = advfs_extent_take(vol, count, urgent || draining,
+	    &blk)) == -ENOSPC &&
+	    (count > 1 || advfs_log_get_freed(sbi, vol, &waits)))
 		count = max(count / 2, 1U);
 	if (err)
 		return err;
@@ -825,6 +829,9 @@ static int meta_make_room(struct advfs_sb_info *sbi,
 	if (err)
 		return err;
 	if (nfree && (map || !grow_err || mf == &sbi->tagdir))
+		return 0;
+	/* Not for lack of space: the maps can still get theirs */
+	if (grow_err != -ENOSPC && nfree > META_RESERVE)
 		return 0;
 	return grow_err ? grow_err : -ENOSPC;
 }

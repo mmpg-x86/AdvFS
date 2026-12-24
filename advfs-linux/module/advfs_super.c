@@ -1341,8 +1341,15 @@ static int __init advfs_init(void)
 	if (!advfs_inode_cache)
 		return -ENOMEM;
 
+	err = advfs_log_init_wq();
+	if (err) {
+		kmem_cache_destroy(advfs_inode_cache);
+		return err;
+	}
+
 	err = register_filesystem(&advfs_fs_type);
 	if (err) {
+		advfs_log_destroy_wq();
 		kmem_cache_destroy(advfs_inode_cache);
 		printk(KERN_ERR "advfs: failed to register filesystem: %d\n", err);
 		return err;
@@ -1354,6 +1361,7 @@ static int __init advfs_init(void)
 static void __exit advfs_exit(void)
 {
 	unregister_filesystem(&advfs_fs_type);
+	advfs_log_destroy_wq();
 	rcu_barrier();
 	kmem_cache_destroy(advfs_inode_cache);
 	printk(KERN_INFO "advfs: module unloaded\n");

@@ -334,10 +334,8 @@ int advfs_ftx_done(struct advfs_sb_info *sbi,
 	ADVFS_ASSERT(slot->open_children == 0);
 
 	/*
-	 * Batch-commit all records + commit marker + flush atomically.
-	 * advfs_log_commit_transaction holds log_lock internally across
-	 * the entire sequence, preventing record interleaving between
-	 * concurrent ftx_done calls (review R2 fix).
+	 * All records and the commit record go into the batch, which is
+	 * written later. See advfs_log.c.
 	 */
 	err = advfs_log_commit_transaction(sbi, slot->txn_id,
 	    slot->records, slot->nr_records, ftx_apply_pins, slot);

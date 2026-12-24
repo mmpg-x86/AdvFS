@@ -253,6 +253,8 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 /* How long a commit can stay in memory */
 #define LOG_BATCH_TIME	(5 * HZ)
 
+static struct workqueue_struct *advfs_log_wq;
+
 /* Write out every page that commits have changed, on all volumes */
 static int advfs_log_flush(struct advfs_sb_info *sbi)
 {
@@ -395,7 +397,8 @@ static int advfs_log_add_txn(struct advfs_sb_info *sbi, uint32_t txn_id,
 	pgs[n++] = pg;
 
 	if (!j->batch_pages)
-		schedule_delayed_work(&j->batch_work, LOG_BATCH_TIME);
+		queue_delayed_work(advfs_log_wq, &j->batch_work,
+		    LOG_BATCH_TIME);
 	j->batch_pages += n;
 	j->batch_stable = j->stable_lsn;
 	j->next_lsn += n;
@@ -491,23 +494,49 @@ static void advfs_log_lock(struct advfs_sb_info *sbi)
 	mutex_lock(&sbi->journal.log_lock);
 }
 
-/* With no batch, the commits that have freed blocks are on disk: the allocator
- * can have them. Not under the lock, as that may discard them first. */
-static void advfs_log_unlock(struct advfs_sb_info *sbi)
+/* The allocator can have these blocks */
+static void advfs_log_give(struct list_head *freed)
 {
-	struct advfs_journal *j = &sbi->journal;
 	struct advfs_run *r, *next;
-	LIST_HEAD(freed);
 
-	if (!j->batch_pages && !j->failed)
-		list_splice_init(&j->freed, &freed);
-	mutex_unlock(&j->log_lock);
-
-	list_for_each_entry_safe(r, next, &freed, list) {
+	list_for_each_entry_safe(r, next, freed, list) {
 		advfs_extent_discard_give(r->vol, r->start, r->count);
 		atomic_sub(r->count, &r->vol->freeing);
 		kfree(r);
 	}
+}
+
+static void advfs_log_give_work(struct work_struct *work)
+{
+	struct advfs_journal *j = container_of(work, struct advfs_journal,
+	    give_work);
+	LIST_HEAD(freed);
+
+	mutex_lock(&j->log_lock);
+	list_splice_init(&j->giving, &freed);
+	mutex_unlock(&j->log_lock);
+	advfs_log_give(&freed);
+}
+
+/* With no batch, the commits that have freed blocks are on disk: the allocator
+ * can have them. If they are discarded first, that takes too long for the
+ * locks that the caller may have. */
+static void advfs_log_unlock(struct advfs_sb_info *sbi)
+{
+	struct advfs_journal *j = &sbi->journal;
+	LIST_HEAD(freed);
+
+	if (!j->batch_pages && !j->failed && !list_empty(&j->freed)) {
+		if (READ_ONCE(sbi->discard)) {
+			list_splice_tail_init(&j->freed, &j->giving);
+			queue_work(advfs_log_wq, &j->give_work);
+		} else {
+			list_splice_init(&j->freed, &freed);
+		}
+	}
+	mutex_unlock(&j->log_lock);
+
+	advfs_log_give(&freed);
 }
 
 static void advfs_log_batch_work(struct work_struct *work)
@@ -543,22 +572,28 @@ void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
 }
 
 /*
- * The allocator found nothing. True if it is worth another try, as there were
- * blocks that waited for their commit to get to the disk. The caller is not in
- * a transaction.
+ * The allocator found nothing on vol, or on any volume if that is NULL. True if
+ * it is worth another try, as there were blocks that waited for their commit to
+ * get to the disk. Others can be faster every time, so there is a limit. The
+ * caller is not in a transaction.
  */
-bool advfs_log_get_freed(struct advfs_sb_info *sbi)
+bool advfs_log_get_freed(struct advfs_sb_info *sbi, struct advfs_volume *vol,
+    int *tries)
 {
 	uint32_t i, freeing = 0;
 
-	for (i = 0; i < sbi->max_vd_index; i++)
+	if (vol)
+		freeing = atomic_read(&vol->freeing);
+	for (i = 0; !vol && i < sbi->max_vd_index; i++)
 		freeing += atomic_read(&sbi->vols[i].freeing);
-	if (!freeing || READ_ONCE(sbi->journal.failed))
+	if (!freeing || !*tries || READ_ONCE(sbi->journal.failed))
 		return false;
+	(*tries)--;
 
 	advfs_log_lock(sbi);
 	advfs_log_write_batch(sbi);
 	advfs_log_unlock(sbi);
+	flush_work(&sbi->journal.give_work);
 	/* Another thread can be about to give them back */
 	schedule_timeout_uninterruptible(1);
 	return true;
@@ -914,7 +949,22 @@ void advfs_log_setup(struct advfs_sb_info *sbi)
 
 	mutex_init(&j->log_lock);
 	INIT_LIST_HEAD(&j->freed);
+	INIT_LIST_HEAD(&j->giving);
 	INIT_DELAYED_WORK(&j->batch_work, advfs_log_batch_work);
+	INIT_WORK(&j->give_work, advfs_log_give_work);
+}
+
+int advfs_log_init_wq(void)
+{
+	/* Writeback can wait for it */
+	advfs_log_wq = alloc_workqueue("advfs", WQ_MEM_RECLAIM | WQ_UNBOUND,
+	    0);
+	return advfs_log_wq ? 0 : -ENOMEM;
+}
+
+void advfs_log_destroy_wq(void)
+{
+	destroy_workqueue(advfs_log_wq);
 }
 
 /* Free what belongs to the log. A batch that is left could not be written. */
@@ -924,6 +974,7 @@ void advfs_log_destroy(struct advfs_sb_info *sbi)
 	struct advfs_run *r, *next;
 
 	cancel_delayed_work_sync(&j->batch_work);
+	flush_work(&j->give_work);
 	j->active = false;
 	advfs_log_end_batch(j, false);
 	list_for_each_entry_safe(r, next, &j->freed, list)
@@ -949,6 +1000,8 @@ int advfs_log_sync(struct advfs_sb_info *sbi)
 	else	/* no log: commits only went to the buffer cache */
 		err = advfs_log_flush(sbi);
 	advfs_log_unlock(sbi);
+	/* Volumes can go away after this */
+	flush_work(&j->give_work);
 	return err;
 }
 

@@ -497,8 +497,8 @@ void advfs_sbm_destroy_vol(struct advfs_volume *vol)
  * Free pages that data and new files leave for the BMT to grow. A file gets its
  * blocks when it is written to, but the mcells for its extent map only when the
  * inode goes to disk, and by then it is too late to fail: the write has
- * succeeded. Every piece of a file that is not on disk yet takes two mcells at
- * most, one for the piece and one if the end of the map is written again.
+ * succeeded. All volumes keep the pages for all of these mcells, as it is not
+ * known which files have pieces where.
  */
 int advfs_vol_reserve(const struct advfs_volume *vol)
 {
@@ -506,8 +506,8 @@ int advfs_vol_reserve(const struct advfs_volume *vol)
 	    clamp_t(int, vol->total_clusters / 1024, 4, 64) :
 	    ADVFS_VOL_RESERVE;
 
-	return base + DIV_ROUND_UP(2 * max(atomic_read(&vol->unsaved), 0),
-	    ADVFS_BSPG_CELLS);
+	return base + DIV_ROUND_UP(max(atomic_read(
+	    &ADVFS_SB(vol->kern_ctx.sb)->map_need), 0), ADVFS_BSPG_CELLS);
 }
 
 /* Free space for data, without waiting for locks */

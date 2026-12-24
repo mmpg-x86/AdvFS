@@ -28,7 +28,7 @@ def fail(msg):
         print('FAIL:', msg)
 
 force = ['-F'] if '-F' in run('/opt/advfs/mkfs_advfs', ok=False).stderr else []
-for rnd in range(4):
+for rnd in range(6):
     run('/opt/advfs/mkfs_advfs', *force, '-s', '128m', '-d', 'full', '-f',
         'default', DEV)
     run('mount', '-t', 'advfs', DEV, M)
@@ -37,13 +37,18 @@ for rnd in range(4):
         with open('/proc/sys/vm/' + name, 'w') as f:
             f.write('360000')
     have = {}
-    full = made = 0
+    full = made = made_pages = 0
     files = [os.open('%s/f%04d' % (M, i), os.O_RDWR | os.O_CREAT)
-             for i in range((500, 900, 40, 200)[rnd])]
+             for i in range((500, 900, 40, 200, 300, 60)[rnd])]
     while full < 50:
         i = random.randrange(len(files))
         # Every other page, so each one is an extent
-        page = 2 * random.randrange((60, 40, 2000, 300)[rnd])
+        if rnd < 4:
+            page = 2 * random.randrange((60, 40, 2000, 300)[rnd])
+        else:       # one file after the other: neighbours on disk
+            i = min(made_pages // (50, 400)[rnd - 4], len(files) - 1)
+            page = 2 * made_pages
+            made_pages += 1
         data = b'%08d' % random.randrange(10 ** 8) * 512
         try:
             n = os.pwrite(files[i], data, page * PG)

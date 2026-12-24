@@ -124,9 +124,14 @@ static int advfs_dir_find(struct inode *dir, const char *name, uint32_t len,
 			pos->off = it.offset - pos->size;
 			/* It can be the last one in the page. A damaged one
 			 * does not hide the names behind it. */
-			if (pos->size < ADVFS_DIR_ENTRY_TAG_OFF(len) +
-			    sizeof(advfs_tag_t) || memcmp(e->name, name, len))
+			if (pos->size < offsetof(advfs_dir_entry_t, name) +
+			    len || memcmp(e->name, name, len))
 				continue;
+			if (pos->size < ADVFS_DIR_ENTRY_TAG_OFF(len) +
+			    sizeof(advfs_tag_t)) {
+				err = -EUCLEAN;
+				goto out;
+			}
 			ftag = advfs_dir_entry_tag(e);
 			pos->tag.num = ADVFS_R32(ftag->num);
 			pos->tag.seq = ADVFS_R32(ftag->seq);
