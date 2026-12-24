@@ -680,9 +680,9 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 {
 	struct advfs_xt_map *old = advfs_xt_locked(ii);
 	uint32_t count = old ? old->count : 0;
-	uint32_t end = 0, n = 0, i;
+	uint32_t end = 0, n = 0, from = 0, i;
 	struct advfs_xt_map *map;
-	bool done = false;
+	bool done = false, plain = count && !ii->map_odd;
 
 	/* The usual case: the last run gets longer */
 	if (count >= 2) {
@@ -721,9 +721,27 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 		}
 	}
 
-	for (i = 0; i + 1 < count; i++) {
+	/* A map in order only changes around the new run. All in front of the
+	 * hole for it, or of the end of the map, stays. */
+	if (plain) {
+		i = advfs_xt_behind(old, fob);
+		from = n = i ? i - 1 : 0;
+		memcpy(map->e, old->e, n * sizeof(map->e[0]));
+		end = old->e[n].bfPage;
+	}
+
+	for (i = from; i + 1 < count; i++) {
 		const advfs_kern_extent_t *e = &old->e[i];
 		uint32_t start = e->bfPage;
+
+		/* So does all behind the run that follows the hole, which can
+		 * have become a part of the new one */
+		if (plain && done && start > fob + pages) {
+			memcpy(&map->e[n], e, (count - 1 - i) * sizeof(*e));
+			n += count - 1 - i;
+			end = old->e[count - 1].bfPage;
+			break;
+		}
 
 		end = e[1].bfPage;
 		if (end < start)
@@ -805,8 +823,9 @@ static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
 	if (old->e[0].bfPage && first)
 		advfs_xt_emit(map, &n, 0, ADVFS_XTNT_TERM, 0);
 	for (i = 0; i + 1 < old->count && old->e[i].bfPage < first; i++)
-		advfs_xt_emit(map, &n, old->e[i].bfPage, old->e[i].vdBlk,
-		    old->e[i].vdIndex);
+		if (old->e[i + 1].bfPage > old->e[i].bfPage)
+			advfs_xt_emit(map, &n, old->e[i].bfPage,
+			    old->e[i].vdBlk, old->e[i].vdIndex);
 	if (hole)
 		advfs_xt_emit(map, &n, first, ADVFS_XTNT_TERM, 0);
 	for (i = 0; i + 1 < old->count; i++) {
@@ -958,6 +977,8 @@ static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
 		const advfs_kern_extent_t *e = &old->e[i];
 		uint32_t start = e->bfPage, end = e[1].bfPage;
 
+		if (end <= start)
+			continue;
 		if (end <= fob || start >= fob + pages) {
 			advfs_xt_emit(map, &n, start, e->vdBlk, e->vdIndex);
 			continue;
