@@ -536,7 +536,7 @@ compiled with `ADVFS_KERNEL`.
 |------------|---------|--------------|
 | Multi-volume domains | Not supported — LVM/dm required | Replace `advfs_io_ops_t` ctx with `advfs_domain_t`; add volume table |
 | Write support | Read-only mount only | Implement `kern_write` in `advfs_io_kern.c`; enable `advfs_io_ops_t.write` |
-| FTX journal replay | Not performed — requires clean unmount | Add `advfs_replay` logic from `tools/replay/` to `advfs_fill_super` |
+| FTX journal replay | Not performed — requires clean unmount | Add replay to `advfs_fill_super`; `lib/userspace/advfs_jrnl.c` (used by `tools/advfs-replay`) does it in userspace |
 | Fragmented BMT | `lib/advfs` assumes contiguous BMT pages | See `agents/tasks/lib_bmt_fragmented.json` — fix in `lib/advfs`, not here |
 | ODS v3 support | ODS v4 only tested | `BFD_ODS_LAST_VERSION = 4`; v3 differs in domain_root layout |
 
