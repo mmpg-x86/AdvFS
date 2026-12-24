@@ -3,7 +3,7 @@
 CC     ?= cc
 CFLAGS ?= -std=c99 -Wall -Wextra -Werror
 # Always add lib-local paths
-override CFLAGS += -I../../include -Iinclude -D_POSIX_C_SOURCE=200809L
+override CFLAGS += -I../../include -Iinclude -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64
 LIB    = libadvfs_userspace.a
 OBJS   = advfs_io_posix.o
 

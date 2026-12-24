@@ -41,7 +41,7 @@ trap 'rm -rf "$WORK"' EXIT
 INITRD_DIR="$WORK/initrd"
 mkdir -p "$INITRD_DIR"/{bin,sbin,dev,proc,sys,mnt/test,tmp,lib,lib64}
 cp "$(command -v busybox)" "$INITRD_DIR/bin/busybox"
-for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep; do
+for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf; do
 	ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
 cp "$KO_PATH" "$INITRD_DIR/advfs.ko"
@@ -91,8 +91,16 @@ insmod /advfs.ko || fail "insmod failed"
 lsmod | grep -q advfs || fail "advfs not in lsmod"
 
 echo "[2/7] mkfs_advfs on /dev/vda (64M)"
+# A size larger than the 64M device must be refused before anything is written
+for pg in 0 16; do echo "keep-me" | dd of=/dev/vda bs=8192 seek=$pg conv=notrunc 2>/dev/null; done
+mkfs_advfs -s 128m -d smokedom -f default /dev/vda && fail "mkfs accepted a size larger than the device"
+for pg in 0 16; do [ "$(dd if=/dev/vda bs=8192 skip=$pg count=1 2>/dev/null | head -c 7)" = "keep-me" ] || fail "refused mkfs still wrote page $pg"; done
+# Stale signature of another filesystem (ext4 magic at byte 1080)
+printf '\123\357' | dd of=/dev/vda bs=1 seek=1080 conv=notrunc 2>/dev/null
 mkfs_advfs -s 64m -d smokedom -f default /dev/vda || fail "mkfs failed"
 advfsdb /dev/vda verify || fail "advfsdb verify pre-mount failed"
+
+[ -z "$(dd if=/dev/vda bs=1 skip=1080 count=2 2>/dev/null | tr -d '\000')" ] || fail "mkfs left an old filesystem signature"
 
 echo "[3/7] mount -t advfs /dev/vda /mnt/test"
 mount -t advfs /dev/vda /mnt/test || fail "mount failed"
@@ -107,6 +115,7 @@ dd if=/dev/zero of=/mnt/test/big.bin bs=4096 count=256 2>/dev/null || fail "1MB 
 sync
 rm /mnt/test/temp.txt || fail "unlink failed"
 sync
+mkfs_advfs -s 64m -d smokedom -f default /dev/vda && fail "mkfs overwrote a mounted device"
 
 echo "[5/7] umount + remount + verify persistence"
 umount /mnt/test || fail "umount 1 failed"
