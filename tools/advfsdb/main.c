@@ -1,1236 +1,2151 @@
+/* $NetBSD$ */
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * advfsdb_advfs -- AdvFS filesystem debugger
+ * advfsdb -- AdvFS file system debugger
  *
- * Commands:
- *   verify                 -- validate all on-disk structures
- *   domain                 -- show domain identity and attributes
- *   volumes                -- show volume membership and attributes
- *   block <n>              -- hex dump of block n (n * 8192 bytes)
- *   block <n> as bmt       -- hex dump decoded as BMT page
+ * Usage: advfsdb [-r] [-V volume]... [-v index] [--rw] <volume> <command>
+ *                [args]
  *
- * Usage:
- *   advfsdb_advfs [--rw] <image> <command> [args...]
+ * Shows what is on the volumes of a domain, down to single records, and
+ * changes single fields with --rw.  Without --rw nothing is ever written.
+ * -r replays the journal in memory first, as a mount would; without it, the
+ * commands show the disk as it is.  The other volumes of the domain are given
+ * with -V.
  *
- * All block numbers are in ADVFS_PGSZ (8192-byte) units.
- * Block n is at byte offset n * ADVFS_PGSZ on disk.
+ * A file is named by its path or by "#<tag>".  Block numbers are in units of
+ * ADVFS_PGSZ (8192 bytes).
+ *
+ * The exit status is 0, 1 if something is wrong with the volume or not found,
+ * and 2 for a usage error or a volume that cannot be opened.
  */
 
-#include <stdint.h>
-#include <stddef.h>
-#include <stdbool.h>
+#include <sys/stat.h>
+
+#include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
+#include <time.h>
 #include <unistd.h>
 
-#include "advfs/ods.h"
 #include "advfs/ods_validate.h"
-#include "advfs/ods_endian.h"
-#include "advfs/ods_dir.h"
 #include "advfs/advfs_errno.h"
-#include "advfs_bmt.h"
-#include "advfs_extents.h"
+#include "advfs_check.h"
+#include "advfs_dom.h"
 #include "advfs_io_posix.h"
+#include "advfs_jrnl.h"
+#include "advfs_props.h"
+#include "advfs_salvage.h"
 
-/* Block number to byte offset (all AdvFS block numbers are PGSZ units) */
-#define BLK_OFF(blk)	((off_t)(blk) * (off_t)ADVFS_PGSZ)
+#define EX_BAD		1
+#define EX_USE		2
+#define NAME_BUF	(4U * ADVFS_DIR_MAX_NAME + 8U)
+#define ARRAY_LEN(a)	(sizeof(a) / sizeof((a)[0]))
+
+struct db {
+	advfs_dom_t	 dom;
+	bool		 rw;
+	uint32_t	 vd;		/* volume that block numbers are on */
+	int		 argc;		/* arguments of the command */
+	char		**argv;
+};
+
+static const char *const rsv_name[ADVFS_NRSV] = {
+	"RBMT", "storage bitmap", "tag directory", "log", "BMT", "misc"
+};
 
 /* ------------------------------------------------------------------ */
-/* Context                                                             */
+/* Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-typedef struct advfsdb_ctx {
-	int		fd;
-	int		rw;
-	const char     *imgpath;
-	advfs_io_ops_t	 io;		/* I/O ops backed by fd */
-	/* lazily-loaded cached pages */
-	uint8_t		 fakesb[ADVFS_PGSZ];
-	advfs_bmt_page_t rbmt;
-	bool		 fakesb_ok;
-	bool		 rbmt_ok;
-} advfsdb_ctx_t;
-
-/* ------------------------------------------------------------------ */
-/* I/O helpers                                                         */
-/* ------------------------------------------------------------------ */
-
-static int
-read_blk(advfs_io_ops_t *io, uint32_t blk, void *buf, size_t sz)
+static int __attribute__((format(printf, 1, 2)))
+fail(const char *fmt, ...)
 {
-	int rc = io->read(io->ctx, BLK_OFF(blk), buf, sz);
-	if (rc != 0)
-		fprintf(stderr, "advfsdb: I/O error at block %u\n", blk);
-	return rc;
+	va_list ap;
+
+	fflush(stdout);
+	fputs("advfsdb: ", stderr);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
+	return EX_BAD;
+}
+
+static bool
+num_arg(const char *s, const char *what, uint32_t *val)
+{
+	if (advfs_parse_u32(s, val))
+		return true;
+	(void)fail("\"%s\" is not a %s", s, what);
+	return false;
+}
+
+/* The tag that a path or "#<tag>" stands for */
+static int
+file_arg(struct db *db, const char *s, uint32_t *tag)
+{
+	int rc = advfs_path_lookup(&db->dom, s, tag);
+
+	if (rc == ADVFS_E_OK)
+		return 0;
+	return fail("%s: %s", s, rc == ADVFS_E_NOENT ? "not found" :
+	    "cannot be looked up");
 }
 
 static int
-load_fakesb(advfsdb_ctx_t *ctx)
+file_open(struct db *db, const char *s, advfs_file_t *f)
 {
-	if (ctx->fakesb_ok)
-		return 0;
-	if (read_blk(&ctx->io, MSFS_FAKE_SB_BLK, ctx->fakesb,
-	    sizeof(ctx->fakesb)) != 0)
-		return -1;
-	ctx->fakesb_ok = true;
+	uint32_t tag;
+	int rc;
+
+	if (file_arg(db, s, &tag) != 0)
+		return EX_BAD;
+	rc = advfs_file_open(&db->dom, tag, f);
+	if (rc == ADVFS_E_NOENT)
+		return fail("tag %u is not in use", tag);
+	if (rc != ADVFS_E_OK)
+		return fail("tag %u has no valid mcell", tag);
 	return 0;
 }
 
-static int
-load_rbmt(advfsdb_ctx_t *ctx)
+static uint32_t
+ntags(const struct db *db)
 {
-	uint64_t off;
+	return db->dom.td_pages * ADVFS_TD_TAGS_PG;
+}
 
-	if (ctx->rbmt_ok)
-		return 0;
-	off = (uint64_t)MSFS_RESERVED_BLKS * (uint64_t)ADVFS_PGSZ;
-	if (ctx->io.read(ctx->io.ctx, off,
-	    &ctx->rbmt, sizeof(ctx->rbmt)) != ADVFS_E_OK)
-		return -1;
-	ctx->rbmt_ok = true;
-	return 0;
+static char
+type_char(uint32_t mode)
+{
+	switch (mode & S_IFMT) {
+	case S_IFREG:	return '-';
+	case S_IFDIR:	return 'd';
+	case S_IFLNK:	return 'l';
+	case S_IFCHR:	return 'c';
+	case S_IFBLK:	return 'b';
+	case S_IFIFO:	return 'p';
+	case S_IFSOCK:	return 's';
+	default:	return '?';
+	}
+}
+
+static const char *
+type_name(uint32_t mode)
+{
+	switch (mode & S_IFMT) {
+	case S_IFREG:	return "file";
+	case S_IFDIR:	return "directory";
+	case S_IFLNK:	return "symlink";
+	case S_IFCHR:	return "character device";
+	case S_IFBLK:	return "block device";
+	case S_IFIFO:	return "fifo";
+	case S_IFSOCK:	return "socket";
+	default:	return "unknown";
+	}
+}
+
+static bool
+is_dir(const advfs_file_t *f)
+{
+	/* Volumes from before there were attributes */
+	if (!f->has_attr)
+		return f->tag.num == ADVFS_TAG_ROOT;
+	return (f->attr.mode & S_IFMT) == S_IFDIR;
+}
+
+static void
+print_time(const char *what, int64_t sec, int32_t usec)
+{
+	time_t t = (time_t)sec;
+	struct tm tm;
+	char buf[40];
+
+	if (gmtime_r(&t, &tm) == NULL ||
+	    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm) == 0)
+		snprintf(buf, sizeof(buf), "?");
+	printf("  %-6s %lld.%06d (%s UTC)\n", what, (long long)sec, (int)usec,
+	    buf);
+}
+
+static const char *
+state_name(uint32_t state)
+{
+	switch (state) {
+	case ADVFS_VD_VIRGIN:		return "VIRGIN";
+	case ADVFS_VD_MOUNTED:		return "MOUNTED";
+	case ADVFS_VD_DISMOUNTED:	return "DISMOUNTED";
+	case ADVFS_VD_DMNT_INPROG:	return "DMNT_INPROG";
+	case ADVFS_VD_ZOMBIE:		return "ZOMBIE";
+	default:			return "?";
+	}
+}
+
+/* Read a page of a reserved bitfile, with a message if that fails */
+static bool
+rsv_page(struct db *db, uint32_t vd, enum advfs_rsv file, uint32_t page,
+    void *buf)
+{
+	if (advfs_rsv_read(&db->dom, vd, file, page, buf) == ADVFS_E_OK)
+		return true;
+	(void)fail("volume %u: page %u of the %s cannot be read", vd, page,
+	    rsv_name[file]);
+	return false;
 }
 
 /* ------------------------------------------------------------------ */
-/* Record body helper                                                  */
+/* All names                                                          */
 /* ------------------------------------------------------------------ */
 
 /*
- * mc_rec_body -- find a record of type `want' in mc and return a
- * pointer to the record body (immediately past the 4-byte header).
- * Uses advfs_mcell_find_rec() from lib/advfs.  Returns NULL if the
- * record is not present or the record list is malformed.
+ * A walk through the tree from the root directory.  Each directory is visited
+ * once, so names that make a circle do no harm.
  */
-static const void *
-mc_rec_body(const advfs_mcell_t *mc, uint8_t want)
-{
-	const advfs_mcell_rec_t *h = advfs_mcell_find_rec(mc, want);
-
-	if (h == NULL)
-		return NULL;
-	return (const void *)(h + 1);
-}
-
-/* ------------------------------------------------------------------ */
-/* scan_rbmt -- scan RBMT cells 0-6 for a named record type          */
-/* ------------------------------------------------------------------ */
-
-static const void *
-scan_rbmt(advfsdb_ctx_t *ctx, uint8_t want, uint32_t *out_cell)
-{
-	uint32_t cell;
-
-	for (cell = 0; cell < 7U; cell++) {
-		const void *body = mc_rec_body(&ctx->rbmt.bsMCA[cell], want);
-		if (body != NULL) {
-			if (out_cell != NULL)
-				*out_cell = cell;
-			return body;
-		}
-	}
-	return NULL;
-}
-
-static const char *
-rbmt_cell_label(uint32_t cell)
-{
-	static const char * const labels[] = {
-		"SBM (storage bitmap)",
-		"BMT page 0",
-		"RBMT self-map",
-		"root tag directory",
-		"transaction log",
-		"default fileset BMT",
-		"domain/volume attributes",
-	};
-	if (cell < 7U)
-		return labels[cell];
-	return NULL;
-}
-
-static const char *
-vd_state_name(uint32_t state)
-{
-	switch (state) {
-	case ADVFS_VD_VIRGIN:      return "VIRGIN";
-	case ADVFS_VD_MOUNTED:     return "MOUNTED";
-	case ADVFS_VD_DISMOUNTED:  return "DISMOUNTED";
-	case ADVFS_VD_DMNT_INPROG: return "DMNT_INPROG";
-	case ADVFS_VD_ZOMBIE:      return "ZOMBIE";
-	default:                   return "?";
-	}
-}
-
-/* ------------------------------------------------------------------ */
-/* cmd_verify                                                          */
-/* ------------------------------------------------------------------ */
+struct walk {
+	struct db	*db;
+	uint32_t	*parent;	/* of a directory, 0: not found yet */
+	uint32_t	*queue;
+	uint32_t	 head, tail;
+	uint32_t	 dir;		/* the one that is read now */
+	uint32_t	*names;		/* of each tag */
+	bool		 stale;		/* the entry is not for this file */
+	bool		 broken;	/* its file cannot be read */
+	uint32_t	 nbad;		/* damaged pages and entries */
+	void		(*fn)(struct walk *w, const advfs_dirent_t *de);
+	void		*arg;
+};
 
 static int
-cmd_verify(advfsdb_ctx_t *ctx)
+walk_name(const advfs_dirent_t *de, void *arg)
 {
-	const advfs_domain_root_t  *root;
-	const advfs_vol_member_t   *member;
-	const advfs_vol_attr_t     *va;
-	const advfs_domain_attr_t  *da;
-	const advfs_domain_mattr_t *dma;
-	advfs_tdir_pg_t		    tdir;
-	uint32_t		    magic_at_1372;
-	uint32_t		    cell;
-	int			    rc, errors = 0;
+	struct walk *w = arg;
+	uint32_t num = de->tag.num;
+	advfs_file_t f;
+	int rc;
 
-	/* ---- fake superblock ---- */
-	if (load_fakesb(ctx) != 0) {
-		fprintf(stdout, "[ERR] fake_sb: cannot read block %u\n",
-		    MSFS_FAKE_SB_BLK);
-		return 1;
-	}
-
-	memcpy(&magic_at_1372, &ctx->fakesb[MSFS_MAGIC_OFFSET], 4);
-	if (magic_at_1372 != MSFS_MAGIC) {
-		fprintf(stdout,
-		    "[ERR] fake_sb: MSFS_MAGIC at +%u:"
-		    " got 0x%08X want 0x%08X\n",
-		    MSFS_MAGIC_OFFSET, magic_at_1372, MSFS_MAGIC);
-		errors++;
-	} else {
-		fprintf(stdout, "[OK]  fake_sb: MSFS_MAGIC at +%u\n",
-		    MSFS_MAGIC_OFFSET);
-	}
-
-	root = (const advfs_domain_root_t *)(const void *)
-	    &ctx->fakesb[ADVFS_DOMAIN_ROOT_OFF];
-	rc = advfs_domain_root_validate(root);
-	if (rc == ADVFS_E_OK) {
-		fprintf(stdout,
-		    "[OK]  domain_root: magic=0x%08X version=%u crc32c=ok\n",
-		    root->magic, root->ods_version);
-	} else if (rc == ADVFS_E_LEGACY_IMAGE) {
-		fprintf(stdout,
-		    "[OK]  domain_root: legacy image (zero at +0),"
-		    " using BMT discovery\n");
-	} else {
-		fprintf(stdout,
-		    "[ERR] domain_root: validate failed (code %d)\n", rc);
-		errors++;
-	}
-
-	member = (const advfs_vol_member_t *)(const void *)
-	    &ctx->fakesb[ADVFS_VOL_MEMBER_TBL_OFF];
-	rc = advfs_vol_member_validate(member, 0);
-	if (rc == ADVFS_E_OK) {
-		fprintf(stdout,
-		    "[OK]  vol_member[0]: vdIndex=%u state=%s(%u)"
-		    " vdBlkCnt=%u stgCluster=%u\n",
-		    member->vdIndex,
-		    vd_state_name(member->state), member->state,
-		    member->vdBlkCnt, member->stgCluster);
-	} else {
-		fprintf(stdout,
-		    "[ERR] vol_member[0]: validate failed (code %d)\n", rc);
-		errors++;
-	}
-
-	/* ---- RBMT ---- */
-	if (load_rbmt(ctx) != 0) {
-		fprintf(stdout, "[ERR] RBMT: cannot read block %u\n",
-		    MSFS_RESERVED_BLKS);
-		return 1;
-	}
-
-	rc = advfs_bmt_page_validate(&ctx->rbmt);
-	if (rc == ADVFS_E_OK) {
-		fprintf(stdout,
-		    "[OK]  RBMT page 0: megaVersion=%u freeMcellCnt=%u\n",
-		    ctx->rbmt.megaVersion, ctx->rbmt.freeMcellCnt);
-	} else {
-		fprintf(stdout,
-		    "[ERR] RBMT page 0: validate failed (code %d)\n", rc);
-		errors++;
-	}
-
-	/* BSR_VD_ATTR */
-	va = (const advfs_vol_attr_t *)(const void *)
-	    scan_rbmt(ctx, ADVFS_BSR_VD_ATTR, &cell);
-	if (va != NULL) {
-		rc = advfs_vol_attr_validate(va, 0);
-		if (rc == ADVFS_E_OK) {
-			fprintf(stdout,
-			    "[OK]  BSR_VD_ATTR (cell %u):"
-			    " vdIndex=%u state=%s(%u) vdBlkCnt=%u\n",
-			    cell, va->vdIndex,
-			    vd_state_name(va->state), va->state,
-			    va->vdBlkCnt);
-		} else {
-			fprintf(stdout,
-			    "[ERR] BSR_VD_ATTR: validate failed (code %d)\n",
-			    rc);
-			errors++;
-		}
-	} else {
-		fprintf(stdout,
-		    "[ERR] BSR_VD_ATTR: not found in RBMT cells 0-6\n");
-		errors++;
-	}
-
-	/* BSR_DMN_ATTR */
-	da = (const advfs_domain_attr_t *)(const void *)
-	    scan_rbmt(ctx, ADVFS_BSR_DMN_ATTR, &cell);
-	if (da != NULL) {
-		fprintf(stdout,
-		    "[OK]  BSR_DMN_ATTR (cell %u):"
-		    " bfDomainId={%d,%d} maxVds=%u\n",
-		    cell,
-		    da->bfDomainId.tv_sec, da->bfDomainId.tv_usec,
-		    da->maxVds);
-	} else {
-		fprintf(stdout,
-		    "[ERR] BSR_DMN_ATTR: not found in RBMT cells 0-6\n");
-		errors++;
-	}
-
-	/* BSR_DMN_MATTR */
-	dma = (const advfs_domain_mattr_t *)(const void *)
-	    scan_rbmt(ctx, ADVFS_BSR_DMN_MATTR, &cell);
-	if (dma != NULL) {
-		fprintf(stdout,
-		    "[OK]  BSR_DMN_MATTR (cell %u):"
-		    " seqNum=%u vdCnt=%u recoveryFailed=%u\n",
-		    cell, dma->seqNum, dma->vdCnt, dma->recoveryFailed);
-	} else {
-		fprintf(stdout,
-		    "[ERR] BSR_DMN_MATTR: not found in RBMT cells 0-6\n");
-		errors++;
-	}
-
-	/* ---- tagdir via RBMT cell 2 ---- */
-	{
-		uint32_t         tag_blk = 0;
-		advfs_bmt_page_t pg_buf;
-
-		if (advfs_extent_resolve(&ctx->io, MSFS_RESERVED_BLKS,
-		    0, 2, &pg_buf, 0, &tag_blk) != ADVFS_E_OK) {
-			fprintf(stdout,
-			    "[ERR] tagdir: no extents in RBMT cell 2\n");
-			errors++;
-		} else if (ctx->io.read(ctx->io.ctx,
-		    (uint64_t)tag_blk * (uint64_t)ADVFS_PGSZ,
-		    &tdir, sizeof(tdir)) != ADVFS_E_OK) {
-			fprintf(stdout,
-			    "[ERR] tagdir: cannot read block %u\n", tag_blk);
-			errors++;
-		} else {
-			rc = advfs_tdir_pg_hdr_validate(&tdir.tpPgHdr);
-			if (rc == ADVFS_E_OK) {
-				fprintf(stdout,
-				    "[OK]  tagdir page 0 (block %u):"
-				    " nextFreeMap=%u numAllocTMaps=%u\n",
-				    tag_blk,
-				    tdir.tpPgHdr.nextFreeMap,
-				    tdir.tpPgHdr.numAllocTMaps);
-			} else {
-				fprintf(stdout,
-				    "[ERR] tagdir page 0: validate failed"
-				    " (code %d)\n", rc);
-				errors++;
-			}
-
-			if (tdir.tpPgHdr.numAllocTMaps >= 1) {
-				rc = advfs_tag_record_validate(
-				    &tdir.tMapA[1]);
-				if (rc == ADVFS_E_OK) {
-					fprintf(stdout,
-					    "[OK]  tagdir slot 1:"
-					    " seqNo=0x%04X vdIndex=%u\n",
-					    tdir.tMapA[1].u.inuse.seqNo,
-					    tdir.tMapA[1].u.inuse.vdIndex);
-				} else {
-					fprintf(stdout,
-					    "[ERR] tagdir slot 1:"
-					    " validate failed (code %d)\n",
-					    rc);
-					errors++;
-				}
-			}
-		}
-	}
-
-	/* ---- default fileset via RBMT cell 4 (BMT) ---- */
-	{
-		uint32_t          bmt_blk_v = 0;
-		advfs_bmt_page_t  bmt_pg;
-		advfs_bmt_page_t  pg_buf;
-
-		if (advfs_extent_resolve(&ctx->io, MSFS_RESERVED_BLKS,
-		    0, 4, &pg_buf, 0, &bmt_blk_v) != ADVFS_E_OK) {
-			fprintf(stdout,
-			    "[ERR] BMT: no extents in RBMT cell 4\n");
-			errors++;
-		} else if (advfs_bmt_read_page(&ctx->io, bmt_blk_v,
-		    &bmt_pg) != ADVFS_E_OK) {
-			fprintf(stdout,
-			    "[ERR] BMT page 0: cannot read block %u\n",
-			    bmt_blk_v);
-			errors++;
-		} else {
-			const advfs_fileset_entry_t *fs =
-			    (const advfs_fileset_entry_t *)(const void *)
-			    mc_rec_body(&bmt_pg.bsMCA[0],
-			    ADVFS_BSR_BFS_ATTR);
-			if (fs == NULL) {
-				fprintf(stdout,
-				    "[ERR] BMT cell 0: BSR_BFS_ATTR"
-				    " not found\n");
-				errors++;
-			} else {
-				rc = advfs_fileset_entry_validate(fs);
-				if (rc == ADVFS_E_OK) {
-					fprintf(stdout,
-					    "[OK]  BSR_BFS_ATTR:"
-					    " state=%u name=\"%.*s\""
-					    " cloneId=%u\n",
-					    fs->state,
-					    ADVFS_BFS_NAME_SZ - 1,
-					    fs->setName,
-					    fs->cloneId);
-				} else {
-					fprintf(stdout,
-					    "[ERR] BSR_BFS_ATTR:"
-					    " validate failed (code %d)\n",
-					    rc);
-					errors++;
-				}
-			}
-		}
-	}
-
-	if (errors == 0) {
-		fprintf(stdout, "verify: OK\n");
+	if (strcmp(de->name, ".") == 0 || strcmp(de->name, "..") == 0)
 		return 0;
+	w->stale = true;
+	rc = advfs_file_open(&w->db->dom, num, &f);
+	w->broken = rc != ADVFS_E_OK && rc != ADVFS_E_NOENT;
+	if (rc == ADVFS_E_OK) {
+		if (f.tag.seq == de->tag.seq) {
+			w->stale = false;
+			w->names[num]++;
+			if (is_dir(&f) && w->parent[num] == 0) {
+				w->parent[num] = w->dir;
+				w->queue[w->tail++] = num;
+			}
+		}
+		advfs_file_close(&f);
 	}
-	fprintf(stdout, "verify: FAILED (%d error(s))\n", errors);
+	if (w->fn != NULL)
+		w->fn(w, de);
+	return 0;
+}
+
+static void
+walk_free(struct walk *w)
+{
+	free(w->parent);
+	free(w->queue);
+	free(w->names);
+}
+
+static bool
+walk_tree(struct db *db, struct walk *w,
+    void (*fn)(struct walk *w, const advfs_dirent_t *de), void *arg)
+{
+	uint32_t n = ntags(db) + 1U, bad;
+	advfs_file_t f;
+
+	memset(w, 0, sizeof(*w));
+	w->db = db;
+	w->fn = fn;
+	w->arg = arg;
+	w->parent = calloc(n, sizeof(*w->parent));
+	w->queue = calloc(n, sizeof(*w->queue));
+	w->names = calloc(n, sizeof(*w->names));
+	if (w->parent == NULL || w->queue == NULL || w->names == NULL) {
+		walk_free(w);
+		(void)fail("not enough memory");
+		return false;
+	}
+	if (ntags(db) <= ADVFS_TAG_ROOT)
+		return true;
+	w->parent[ADVFS_TAG_ROOT] = ADVFS_TAG_ROOT;
+	w->names[ADVFS_TAG_ROOT] = 1;
+	w->queue[w->tail++] = ADVFS_TAG_ROOT;
+	while (w->head < w->tail) {
+		w->dir = w->queue[w->head++];
+		if (advfs_file_open(&db->dom, w->dir, &f) != ADVFS_E_OK) {
+			w->nbad++;
+			continue;
+		}
+		(void)advfs_dir_walk(&db->dom, &f, walk_name, w, &bad);
+		w->nbad += bad;
+		advfs_file_close(&f);
+	}
+	if (w->nbad > 0)
+		fprintf(stderr, "advfsdb: %u damaged pages or entries in "
+		    "directories: names can be missing\n", w->nbad);
+	return true;
+}
+
+struct find_name {
+	uint32_t	child;
+	uint32_t	seq;
+	char		name[ADVFS_DIR_MAX_NAME + 1U];
+	uint32_t	len;
+};
+
+static int
+find_name(const advfs_dirent_t *de, void *arg)
+{
+	struct find_name *fn = arg;
+
+	if (de->tag.num != fn->child || de->tag.seq != fn->seq || strcmp(de->name, ".") == 0 ||
+	    strcmp(de->name, "..") == 0)
+		return 0;
+	memcpy(fn->name, de->name, sizeof(fn->name));
+	fn->len = de->namelen;
 	return 1;
 }
 
-/* ------------------------------------------------------------------ */
-/* cmd_domain                                                          */
-/* ------------------------------------------------------------------ */
-
-static int
-cmd_domain(advfsdb_ctx_t *ctx)
+/* Print the path of a directory that a walk has found */
+static void
+print_dir_path(struct walk *w, uint32_t dir)
 {
-	const advfs_domain_root_t  *root;
-	const advfs_domain_attr_t  *da;
-	const advfs_domain_mattr_t *dma;
-	uint32_t		    da_cell = 0, dma_cell = 0;
+	struct find_name fn;
+	char nm[NAME_BUF];
+	uint32_t d, n = 0, *way;
+	advfs_tag_record_t rec;
+	advfs_file_t f;
 
-	if (load_fakesb(ctx) != 0 || load_rbmt(ctx) != 0)
-		return 1;
-
-	/* Domain root (fake superblock offset 0) */
-	root = (const advfs_domain_root_t *)(const void *)
-	    &ctx->fakesb[ADVFS_DOMAIN_ROOT_OFF];
-
-	fprintf(stdout, "Domain\n");
-	if (root->magic == 0U) {
-		fprintf(stdout,
-		    "  (legacy image: domain_root not present)\n");
-	} else {
-		fprintf(stdout, "  magic        0x%08X (MSFS_MAGIC)\n",
-		    root->magic);
-		fprintf(stdout, "  ods_version  %u\n", root->ods_version);
-		fprintf(stdout, "  domain_id    {tv_sec=%d, tv_usec=%d}\n",
-		    root->domain_id.tv_sec, root->domain_id.tv_usec);
-		fprintf(stdout, "  rbmt_blk     %u"
-		    " (block %u = first RBMT page)\n",
-		    root->rbmt_blk, root->rbmt_blk);
-		fprintf(stdout, "  vd_count     %u\n", root->vd_count);
+	/* The depth is up to the volume, so there is no recursion here */
+	for (d = dir; d != ADVFS_TAG_ROOT; d = w->parent[d])
+		n++;
+	way = calloc(n + 1U, sizeof(*way));
+	if (way == NULL) {
+		printf("(not enough memory)");
+		return;
 	}
-	fprintf(stdout, "\n");
-
-	/* Domain attributes from RBMT */
-	da = (const advfs_domain_attr_t *)(const void *)
-	    scan_rbmt(ctx, ADVFS_BSR_DMN_ATTR, &da_cell);
-	if (da != NULL) {
-		fprintf(stdout,
-		    "Domain attributes (BSR_DMN_ATTR, cell %u vd=1)\n",
-		    da_cell);
-		fprintf(stdout, "  bfDomainId   {tv_sec=%d, tv_usec=%d}\n",
-		    da->bfDomainId.tv_sec, da->bfDomainId.tv_usec);
-		fprintf(stdout, "  maxVds       %u\n", da->maxVds);
-		fprintf(stdout,
-		    "  bfSetDirTag  {num=%u, seq=0x%08X}\n",
-		    da->bfSetDirTag.num, da->bfSetDirTag.seq);
-	} else {
-		fprintf(stdout, "Domain attributes: NOT FOUND in RBMT\n");
+	for (n = 0, d = dir; d != ADVFS_TAG_ROOT; d = w->parent[d])
+		way[n++] = d;
+	while (n-- > 0) {
+		memset(&fn, 0, sizeof(fn));
+		fn.child = way[n];
+		if (advfs_tag_read(&w->db->dom, way[n], &rec) == ADVFS_E_OK)
+			fn.seq = ADVFS_R16(rec.u.inuse.seqNo);
+		if (advfs_file_open(&w->db->dom, w->parent[way[n]], &f) ==
+		    ADVFS_E_OK) {
+			(void)advfs_dir_walk(&w->db->dom, &f, find_name, &fn,
+			    NULL);
+			advfs_file_close(&f);
+		}
+		printf("/%s", advfs_name_str(fn.name, fn.len, nm,
+		    sizeof(nm)));
 	}
-	fprintf(stdout, "\n");
-
-	/* Domain mutable attributes from RBMT */
-	dma = (const advfs_domain_mattr_t *)(const void *)
-	    scan_rbmt(ctx, ADVFS_BSR_DMN_MATTR, &dma_cell);
-	if (dma != NULL) {
-		fprintf(stdout,
-		    "Domain mutable attributes (BSR_DMN_MATTR,"
-		    " cell %u vd=1)\n", dma_cell);
-		fprintf(stdout, "  seqNum        %u\n", dma->seqNum);
-		fprintf(stdout, "  vdCnt         %u\n", dma->vdCnt);
-		fprintf(stdout, "  uid/gid/mode  %u/%u/0%04o\n",
-		    dma->uid, dma->gid, dma->mode);
-		fprintf(stdout, "  recoveryFailed %u%s\n",
-		    dma->recoveryFailed,
-		    dma->recoveryFailed ? " (DIRTY)" : " (clean)");
-		fprintf(stdout,
-		    "  bfSetDirTag   {num=%u, seq=0x%08X}\n",
-		    dma->bfSetDirTag.num, dma->bfSetDirTag.seq);
-		fprintf(stdout,
-		    "  ftxLogTag     {num=%u, seq=0x%08X}\n",
-		    dma->ftxLogTag.num, dma->ftxLogTag.seq);
-		fprintf(stdout, "  ftxLogPgs     %u\n", dma->ftxLogPgs);
-	} else {
-		fprintf(stdout,
-		    "Domain mutable attributes: NOT FOUND in RBMT\n");
-	}
-
-	return 0;
+	free(way);
 }
 
 /* ------------------------------------------------------------------ */
-/* cmd_volumes                                                         */
-/* ------------------------------------------------------------------ */
-
-static int
-cmd_volumes(advfsdb_ctx_t *ctx)
-{
-	const advfs_domain_root_t *root;
-	const advfs_vol_member_t  *member;
-	const advfs_vol_attr_t    *va;
-	uint32_t		   i, vd_count;
-	uint32_t		   va_cell = 0;
-
-	if (load_fakesb(ctx) != 0 || load_rbmt(ctx) != 0)
-		return 1;
-
-	root = (const advfs_domain_root_t *)(const void *)
-	    &ctx->fakesb[ADVFS_DOMAIN_ROOT_OFF];
-	vd_count = (root->magic == MSFS_MAGIC) ? root->vd_count : 1U;
-
-	fprintf(stdout, "Volume membership table"
-	    " (fake superblock block %u):\n", MSFS_FAKE_SB_BLK);
-
-	for (i = 0; i < vd_count && i < (uint32_t)ADVFS_MAX_VDI; i++) {
-		member = (const advfs_vol_member_t *)(const void *)
-		    &ctx->fakesb[ADVFS_VOL_MEMBER_TBL_OFF +
-		    i * sizeof(advfs_vol_member_t)];
-		fprintf(stdout, "\nVolume %u:\n", i + 1U);
-		fprintf(stdout, "  vdIndex      %u\n", member->vdIndex);
-		fprintf(stdout, "  state        %u", member->state);
-		switch (member->state) {
-		case ADVFS_VD_VIRGIN:
-			fprintf(stdout, " (VIRGIN)\n");
-			break;
-		case ADVFS_VD_MOUNTED:
-			fprintf(stdout, " (MOUNTED)\n");
-			break;
-		case ADVFS_VD_DISMOUNTED:
-			fprintf(stdout, " (DISMOUNTED)\n");
-			break;
-		case ADVFS_VD_DMNT_INPROG:
-			fprintf(stdout, " (DMNT_INPROG)\n");
-			break;
-		case ADVFS_VD_ZOMBIE:
-			fprintf(stdout, " (ZOMBIE)\n");
-			break;
-		default:
-			fprintf(stdout, "\n");
-			break;
-		}
-		fprintf(stdout, "  vdBlkCnt     %u (512-byte blocks)\n",
-		    member->vdBlkCnt);
-		fprintf(stdout, "  stgCluster   %u\n", member->stgCluster);
-		fprintf(stdout, "  vdMntId      {tv_sec=%d, tv_usec=%d}\n",
-		    member->vdMntId.tv_sec, member->vdMntId.tv_usec);
-	}
-	fprintf(stdout, "\n");
-
-	/* Volume attributes from RBMT */
-	va = (const advfs_vol_attr_t *)(const void *)
-	    scan_rbmt(ctx, ADVFS_BSR_VD_ATTR, &va_cell);
-	if (va != NULL) {
-		fprintf(stdout,
-		    "Volume attributes (BSR_VD_ATTR, RBMT cell %u):\n",
-		    va_cell);
-		fprintf(stdout, "  vdIndex      %u\n", va->vdIndex);
-		fprintf(stdout, "  state        %s(%u)\n",
-		    vd_state_name(va->state), va->state);
-		fprintf(stdout, "  vdBlkCnt     %u\n", va->vdBlkCnt);
-		fprintf(stdout, "  stgCluster   %u\n", va->stgCluster);
-		fprintf(stdout, "  maxPgSz      %u\n", va->maxPgSz);
-		fprintf(stdout, "  bmtXtntPgs   %u\n", va->bmtXtntPgs);
-		fprintf(stdout, "  serviceClass %u\n", va->serviceClass);
-	} else {
-		fprintf(stdout,
-		    "Volume attributes: BSR_VD_ATTR not found in RBMT\n");
-	}
-
-	return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* cmd_block -- hex dump of block n                                   */
-/* ------------------------------------------------------------------ */
-
-static int
-cmd_block(advfsdb_ctx_t *ctx, uint32_t blk)
-{
-	uint8_t  page[ADVFS_PGSZ];
-	size_t   i, j;
-
-	if (read_blk(&ctx->io, blk, page, sizeof(page)) != 0)
-		return 1;
-
-	fprintf(stdout, "Block %u (byte offset 0x%llX):\n",
-	    blk, (unsigned long long)BLK_OFF(blk));
-
-	for (i = 0; i < ADVFS_PGSZ; i += 16) {
-		fprintf(stdout, "  %04zX  ", i);
-		for (j = 0; j < 16; j++) {
-			if (j == 8)
-				fprintf(stdout, " ");
-			fprintf(stdout, "%02X ", page[i + j]);
-		}
-		fprintf(stdout, " |");
-		for (j = 0; j < 16; j++) {
-			unsigned char c = page[i + j];
-			fprintf(stdout, "%c",
-			    (c >= 0x20 && c < 0x7F) ? (char)c : '.');
-		}
-		fprintf(stdout, "|\n");
-	}
-	return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* cmd_block_as_bmt -- parse block as BMT page                        */
+/* Records                                                            */
 /* ------------------------------------------------------------------ */
 
 static const char *
-rec_type_name(uint8_t t)
+rec_type_name(uint32_t t)
 {
 	switch (t) {
-	case ADVFS_BSR_NIL:       return "NIL";
-	case ADVFS_BSR_XTNTS:     return "XTNTS";
-	case ADVFS_BSR_ATTR:      return "ATTR";
-	case ADVFS_BSR_VD_ATTR:   return "VD_ATTR";
-	case ADVFS_BSR_DMN_ATTR:  return "DMN_ATTR";
-	case ADVFS_BSR_XTRA_XTNTS: return "XTRA_XTNTS";
-	case ADVFS_BSR_BFS_ATTR:  return "BFS_ATTR";
-	case ADVFS_BSR_DMN_MATTR: return "DMN_MATTR";
-	case ADVFS_BMTR_FS_STAT:  return "BMTR_FS_STAT";
-	default:                  return "?";
+	case ADVFS_BSR_XTNTS:		return "XTNTS";
+	case ADVFS_BSR_ATTR:		return "ATTR";
+	case ADVFS_BSR_VD_ATTR:		return "VD_ATTR";
+	case ADVFS_BSR_DMN_ATTR:	return "DMN_ATTR";
+	case ADVFS_BSR_XTRA_XTNTS:	return "XTRA_XTNTS";
+	case ADVFS_BSR_BFS_ATTR:	return "BFS_ATTR";
+	case ADVFS_BSR_DMN_MATTR:	return "DMN_MATTR";
+	case ADVFS_BSR_PROPLIST_HEAD:	return "PROPLIST_HEAD";
+	case ADVFS_BSR_PROPLIST_DATA:	return "PROPLIST_DATA";
+	case ADVFS_BMTR_FS_STAT:	return "BMTR_FS_STAT";
+	default:			return "?";
 	}
 }
-
-/*
- * print_xtnt_cb -- advfs_extent_cb_t callback that prints one extent entry.
- * arg is a pointer to a uint32_t index counter.
- */
-static int
-print_xtnt_cb(uint32_t fob, uint32_t vdblk, uint32_t len, void *arg)
-{
-	uint32_t *ip = (uint32_t *)arg;
-
-	fprintf(stdout,
-	    "      extent[%u]: fob=%u vdBlk=%u len=%u\n",
-	    (*ip)++, fob, vdblk, len);
-	return ADVFS_E_OK;
-}
-
-static int
-cmd_block_as_bmt(advfsdb_ctx_t *ctx, uint32_t blk)
-{
-	advfs_bmt_page_t  pg;
-	advfs_bmt_page_t  ext_buf;	/* scratch for advfs_extent_walk */
-	uint32_t	  cell;
-	int		  rc;
-
-	if (ctx->io.read(ctx->io.ctx, BLK_OFF(blk), &pg,
-	    sizeof(pg)) != ADVFS_E_OK)
-		return 1;
-
-	fprintf(stdout,
-	    "Block %u as BMT page (byte offset 0x%llX):\n",
-	    blk, (unsigned long long)BLK_OFF(blk));
-
-	rc = advfs_bmt_page_validate(&pg);
-	fprintf(stdout, "  megaVersion   %u%s\n", pg.megaVersion,
-	    rc == ADVFS_E_OK ? "" : " [INVALID]");
-	fprintf(stdout, "  pageId        %u\n", pg.pageId);
-	fprintf(stdout, "  freeMcellCnt  %u\n", pg.freeMcellCnt);
-	fprintf(stdout, "  nextFreePg    %u\n", pg.nextFreePg);
-	fprintf(stdout, "\n");
-
-	for (cell = 0; cell < ADVFS_BSPG_CELLS; cell++) {
-		const advfs_mcell_t   *mc  = &pg.bsMCA[cell];
-		const uint8_t         *p   = mc->bsMR0;
-		const uint8_t         *end = mc->bsMR0 + ADVFS_BSC_R_SZ;
-		advfs_mcell_rec_t      hdr;
-		bool		       has_rec = false;
-		const char	      *label;
-
-		/* Peek at first record to skip empty cells */
-		memcpy(&hdr, p, sizeof(hdr));
-		if (hdr.type == ADVFS_BSR_NIL &&
-		    mc->tag.num == 0 && mc->bfSetTag.num == 0)
-			continue;
-
-		/* System label for RBMT reserved cells (block 32, cells 0-6) */
-		label = (blk == MSFS_RESERVED_BLKS)
-		    ? rbmt_cell_label(cell) : NULL;
-
-		if (label != NULL)
-			fprintf(stdout, "  Cell %u  [%s]:\n", cell, label);
-		else
-			fprintf(stdout, "  Cell %u:\n", cell);
-
-		fprintf(stdout, "    tag        {num=%u seq=0x%08X}\n",
-		    mc->tag.num, mc->tag.seq);
-		fprintf(stdout, "    bfSetTag   {num=%u seq=0x%08X}\n",
-		    mc->bfSetTag.num, mc->bfSetTag.seq);
-		fprintf(stdout,
-		    "    nextMCId   {page=%u cell=%u} nextVdIndex=%u\n",
-		    mc->nextMCId.page, mc->nextMCId.cell,
-		    mc->nextVdIndex);
-
-		while (p + sizeof(hdr) <= end) {
-			memcpy(&hdr, p, sizeof(hdr));
-			if (hdr.type == ADVFS_BSR_NIL)
-				break;
-			if (hdr.bCnt < (uint16_t)sizeof(hdr))
-				break;
-
-			fprintf(stdout,
-			    "    record: type=%-12s (%u) bCnt=%u\n",
-			    rec_type_name(hdr.type), hdr.type, hdr.bCnt);
-
-			/* Decode XTNTS record: print the extent map */
-			if (hdr.type == ADVFS_BSR_XTNTS) {
-				const advfs_extent_rec_t *xr;
-				uint32_t pxi = 0;
-
-				xr = (const advfs_extent_rec_t *)
-				    (const void *)(p + sizeof(hdr));
-				fprintf(stdout,
-				    "      xCnt=%u mcellCnt=%u"
-				    " blksPerPage=%u\n",
-				    xr->firstXtnt.xCnt,
-				    xr->firstXtnt.mcellCnt,
-				    xr->blksPerPage);
-				(void)advfs_extent_walk(&ctx->io, blk, 0,
-				    cell, &ext_buf, print_xtnt_cb, &pxi);
-			} else if (hdr.type == ADVFS_BMTR_FS_STAT) {
-				const advfs_fs_stat_t *st;
-				st = (const advfs_fs_stat_t *)(const void *)
-				    (p + sizeof(hdr));
-				fprintf(stdout,
-				    "      mode=0%o uid=%u gid=%u"
-				    " size=%lld nlink=%u\n",
-				    st->advfs_st_mode,
-				    st->advfs_st_uid, st->advfs_st_gid,
-				    (long long)st->advfs_st_size,
-				    st->advfs_st_nlink);
-			}
-
-			has_rec = true;
-			p += ((size_t)hdr.bCnt + 3U) & ~3U;
-		}
-		if (!has_rec)
-			fprintf(stdout, "    (no records)\n");
-	}
-	return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* Navigation helpers                                                  */
-/* ------------------------------------------------------------------ */
-
-/*
- * get_tagdir_blk -- get the first block of the tag directory.
- * Navigates via RBMT cell 2 (BFM_BFSDIR) BSR_XTNTS.
- */
-static int
-get_tagdir_blk(advfsdb_ctx_t *ctx, uint32_t *out_blk)
-{
-	advfs_bmt_page_t pg_buf;
-
-	if (advfs_extent_resolve(&ctx->io, MSFS_RESERVED_BLKS,
-	    0, 2, &pg_buf, 0, out_blk) != ADVFS_E_OK) {
-		fprintf(stderr,
-		    "advfsdb: no extents in RBMT cell 2 (tagdir)\n");
-		return -1;
-	}
-	return 0;
-}
-
-/*
- * get_bmt_blk -- get the first block of the BMT.
- * Navigates via RBMT cell 4 (BFM_BMT) BSR_XTNTS.
- */
-static int
-get_bmt_blk(advfsdb_ctx_t *ctx, uint32_t *out_blk)
-{
-	advfs_bmt_page_t pg_buf;
-
-	if (advfs_extent_resolve(&ctx->io, MSFS_RESERVED_BLKS,
-	    0, 4, &pg_buf, 0, out_blk) != ADVFS_E_OK) {
-		fprintf(stderr,
-		    "advfsdb: no extents in RBMT cell 4 (BMT)\n");
-		return -1;
-	}
-	return 0;
-}
-
-/*
- * lookup_tag_slot -- read the tag record for tag_num from the tagdir.
- *
- * Returns:
- *   0  success, slot is in-use; fills out_seqNo, out_vdIndex, out_mcid
- *   1  slot is not in-use (tag not allocated)
- *  -1  error (bad tag_num, I/O failure)
- */
-static int
-lookup_tag_slot(advfsdb_ctx_t *ctx, uint32_t tag_num,
-    uint32_t tagdir_blk, uint16_t *out_seqNo,
-    uint16_t *out_vdIndex, advfs_mcell_id_t *out_mcid)
-{
-	uint32_t       page, slot;
-	advfs_tdir_pg_t tdir;
-
-	if (tag_num == 0) {
-		fprintf(stderr, "advfsdb: tag 0 is not a valid tag number\n");
-		return -1;
-	}
-	page = tag_num / ADVFS_TD_TAGS_PG;
-	slot = tag_num % ADVFS_TD_TAGS_PG;
-
-	if (slot == 0) {
-		/*
-		 * tag_num is a multiple of ADVFS_TD_TAGS_PG; slot 0 of
-		 * any page is the anchor, not a real tag record.
-		 */
-		fprintf(stderr,
-		    "advfsdb: tag %u maps to anchor slot (invalid)\n",
-		    tag_num);
-		return -1;
-	}
-
-	if (read_blk(&ctx->io, tagdir_blk + page, &tdir,
-	    sizeof(tdir)) != 0)
-		return -1;
-
-	if ((tdir.tMapA[slot].u.inuse.seqNo & ADVFS_TD_IN_USE) == 0)
-		return 1;   /* not in-use */
-
-	*out_seqNo   = tdir.tMapA[slot].u.inuse.seqNo;
-	*out_vdIndex = tdir.tMapA[slot].u.inuse.vdIndex;
-	*out_mcid    = tdir.tMapA[slot].u.inuse.bfMCId;
-	return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* print_mcell_recs -- dump records in one mcell                      */
-/* ------------------------------------------------------------------ */
 
 static void
-print_mcell_recs(const advfs_mcell_t *mc,
-    advfs_io_ops_t *io, uint32_t bmt_blk, uint32_t pg, uint32_t cell)
+print_extents(const uint8_t *p, uint32_t cnt, uint32_t max)
 {
-	const uint8_t    *p   = mc->bsMR0;
-	const uint8_t    *end = mc->bsMR0 + ADVFS_BSC_R_SZ;
-	advfs_mcell_rec_t hdr;
-	advfs_bmt_page_t  ext_buf;	/* scratch for advfs_extent_walk */
-	bool              any = false;
+	advfs_extent_t x;
+	uint32_t i;
 
-	while (p + sizeof(hdr) <= end) {
-		memcpy(&hdr, p, sizeof(hdr));
+	if (cnt > max)
+		printf("      (only %u entries fit)\n", max);
+	for (i = 0; i < cnt && i < max; i++) {
+		memcpy(&x, p + i * sizeof(x), sizeof(x));
+		if (ADVFS_R32(x.vdBlk) == ADVFS_XTNT_TERM)
+			printf("      [%u] bfPage=%u end or hole\n", i,
+			    ADVFS_R32(x.bfPage));
+		else
+			printf("      [%u] bfPage=%u vdBlk=%u\n", i,
+			    ADVFS_R32(x.bfPage), ADVFS_R32(x.vdBlk));
+	}
+}
+
+/* Name of a fileset, safe to print */
+static const char *
+set_name(const advfs_fileset_entry_t *fs, char *buf, size_t sz)
+{
+	uint32_t n;
+
+	for (n = 0; n < ADVFS_BFS_NAME_SZ && fs->setName[n] != '\0'; n++)
+		continue;
+	return advfs_name_str((const char *)fs->setName, n, buf, sz);
+}
+
+static void
+print_mcell(const advfs_mcell_t *mc)
+{
+	uint32_t off = 0, len;
+	advfs_mcell_rec_t hdr;
+	const uint8_t *p;
+
+	printf("    tag %u.%x, set %u.%x, next mcell %u.%u on volume %u, "
+	    "segment %u\n", ADVFS_R32(mc->tag.num), ADVFS_R32(mc->tag.seq),
+	    ADVFS_R32(mc->bfSetTag.num), ADVFS_R32(mc->bfSetTag.seq),
+	    (unsigned)mc->nextMCId.page, (unsigned)mc->nextMCId.cell,
+	    ADVFS_R16(mc->nextVdIndex), ADVFS_R16(mc->linkSegment));
+
+	while (off + sizeof(hdr) <= ADVFS_BSC_R_SZ) {
+		memcpy(&hdr, mc->bsMR0 + off, sizeof(hdr));
 		if (hdr.type == ADVFS_BSR_NIL)
 			break;
-		if (hdr.bCnt < (uint16_t)sizeof(hdr))
+		printf("    record: type=%s (%u) version=%u bCnt=%u\n",
+		    rec_type_name(hdr.type), (unsigned)hdr.type,
+		    (unsigned)hdr.version, (unsigned)hdr.bCnt);
+		if (hdr.bCnt < sizeof(hdr) ||
+		    hdr.bCnt > ADVFS_BSC_R_SZ - off) {
+			printf("      the length is wrong\n");
 			break;
-
-		fprintf(stdout, "    rec: type=%-12s (%2u) bCnt=%u\n",
-		    rec_type_name(hdr.type), hdr.type, hdr.bCnt);
-
-		if (hdr.type == ADVFS_BSR_XTNTS) {
-			const advfs_extent_rec_t *xr;
-			uint32_t pxi = 0;
-
-			xr = (const advfs_extent_rec_t *)(const void *)
-			    (p + sizeof(hdr));
-			fprintf(stdout,
-			    "      xCnt=%u blksPerPage=%u\n",
-			    xr->firstXtnt.xCnt, xr->blksPerPage);
-			(void)advfs_extent_walk(io, bmt_blk, pg, cell,
-			    &ext_buf, print_xtnt_cb, &pxi);
-		} else if (hdr.type == ADVFS_BSR_BFS_ATTR) {
-			const advfs_fileset_entry_t *fs;
-			fs = (const advfs_fileset_entry_t *)(const void *)
-			    (p + sizeof(hdr));
-			fprintf(stdout,
-			    "      state=%u name=\"%.*s\" cloneId=%u\n",
-			    fs->state, ADVFS_BFS_NAME_SZ - 1,
-			    fs->setName, fs->cloneId);
-		} else if (hdr.type == ADVFS_BMTR_FS_STAT) {
-			const advfs_fs_stat_t *st;
-			st = (const advfs_fs_stat_t *)(const void *)
-			    (p + sizeof(hdr));
-			fprintf(stdout,
-			    "      mode=0%o uid=%u gid=%u size=%lld nlink=%u\n",
-			    ADVFS_R32(st->advfs_st_mode),
-			    ADVFS_R32(st->advfs_st_uid),
-			    ADVFS_R32(st->advfs_st_gid),
-			    (long long)ADVFS_R64(st->advfs_st_size),
-			    ADVFS_R32(st->advfs_st_nlink));
 		}
+		p = mc->bsMR0 + off + sizeof(hdr);
+		len = hdr.bCnt - (uint32_t)sizeof(hdr);
+		if (hdr.type == ADVFS_BSR_XTNTS &&
+		    len >= sizeof(advfs_extent_rec_t)) {
+			advfs_extent_rec_t xr;
 
-		any = true;
-		p += ((size_t)hdr.bCnt + 3U) & ~3U;
+			memcpy(&xr, p, sizeof(xr));
+			printf("      xCnt=%u mcellCnt=%u blksPerPage=%u "
+			    "chain %u.%u on volume %u\n",
+			    ADVFS_R16(xr.firstXtnt.xCnt),
+			    ADVFS_R16(xr.firstXtnt.mcellCnt),
+			    ADVFS_R32(xr.blksPerPage),
+			    (unsigned)xr.chainMCId.page,
+			    (unsigned)xr.chainMCId.cell,
+			    ADVFS_R32(xr.chainVdIndex));
+			print_extents(p + offsetof(advfs_extent_rec_t,
+			    firstXtnt) + offsetof(advfs_prim_xt_t, bsXA),
+			    ADVFS_R16(xr.firstXtnt.xCnt), ADVFS_BMT_XTNTS);
+		} else if (hdr.type == ADVFS_BSR_XTRA_XTNTS &&
+		    len >= sizeof(advfs_xtra_xt_t)) {
+			advfs_xtra_xt_t xx;
+
+			memcpy(&xx, p, sizeof(xx));
+			printf("      xCnt=%u blksPerPage=%u\n",
+			    ADVFS_R16(xx.xCnt), ADVFS_R16(xx.blksPerPage));
+			print_extents(p + offsetof(advfs_xtra_xt_t, bsXA),
+			    ADVFS_R16(xx.xCnt), ADVFS_BMT_XTRA_XTNTS);
+		} else if (hdr.type == ADVFS_BMTR_FS_STAT &&
+		    len >= sizeof(advfs_fs_stat_t)) {
+			advfs_fs_stat_t st;
+			advfs_attr_t a;
+
+			memcpy(&st, p, sizeof(st));
+			advfs_attr_decode(&st, &a);
+			printf("      mode=0%o uid=%u gid=%u size=%lld "
+			    "nlink=%u rdev=%x parent=%u\n", a.mode, a.uid,
+			    a.gid, (long long)a.size, a.nlink, a.rdev,
+			    a.dir.num);
+		} else if (hdr.type == ADVFS_BSR_PROPLIST_HEAD &&
+		    len >= sizeof(advfs_pl_head_t)) {
+			advfs_pl_head_t h;
+
+			memcpy(&h, p, sizeof(h));
+			printf("      entry %u name %u bytes, value %u "
+			    "bytes%s%s\n", ADVFS_R32(h.pl_num),
+			    ADVFS_R32(h.namelen), ADVFS_R32(h.valuelen),
+			    ADVFS_R64(h.flags) & ADVFS_PL_LARGE ?
+			    ", large" : "", ADVFS_R64(h.flags) &
+			    ADVFS_PL_DELETED ? ", deleted" : "");
+		} else if (hdr.type == ADVFS_BSR_PROPLIST_DATA &&
+		    len >= sizeof(advfs_pl_data_t)) {
+			advfs_pl_data_t d;
+
+			memcpy(&d, p, sizeof(d));
+			printf("      entry %u part %u\n",
+			    ADVFS_R32(d.pl_num), ADVFS_R32(d.pl_seg));
+		} else if (hdr.type == ADVFS_BSR_BFS_ATTR &&
+		    len >= sizeof(advfs_fileset_entry_t)) {
+			char nm[4U * ADVFS_BFS_NAME_SZ + 8U];
+			advfs_fileset_entry_t fs;
+
+			memcpy(&fs, p, sizeof(fs));
+			printf("      name=\"%s\" state=%u cloneId=%u\n",
+			    set_name(&fs, nm, sizeof(nm)),
+			    ADVFS_R16(fs.state), ADVFS_R32(fs.cloneId));
+		} else if (hdr.type == ADVFS_BSR_VD_ATTR &&
+		    len >= sizeof(advfs_vol_attr_t)) {
+			advfs_vol_attr_t va;
+
+			memcpy(&va, p, sizeof(va));
+			printf("      vdIndex=%u state=%s vdBlkCnt=%u\n",
+			    ADVFS_R16(va.vdIndex),
+			    state_name(ADVFS_R32(va.state)),
+			    ADVFS_R32(va.vdBlkCnt));
+		}
+		off += (hdr.bCnt + 3U) & ~3U;
 	}
-	if (!any)
-		fprintf(stdout, "    (no records)\n");
+	if (off == 0)
+		printf("    (no records)\n");
 }
 
 /* ------------------------------------------------------------------ */
-/* cmd_tag -- show tag record + mcell chain                           */
+/* verify                                                             */
 /* ------------------------------------------------------------------ */
 
-/* Context passed through advfs_bmt_walk_chain to tag_chain_cb. */
-struct tag_chain_arg {
-	advfs_io_ops_t *io;
-	uint32_t        bmt_blk;
-};
-
-/*
- * tag_chain_cb -- advfs_bmt_walk_chain callback for cmd_tag.
- * Prints the tag, bfSetTag, nextMCId, and records for each mcell.
- */
 static int
-tag_chain_cb(const advfs_mcell_t *mc,
-    uint32_t pg, uint32_t cell, void *arg)
+cmd_verify(struct db *db)
 {
-	struct tag_chain_arg *tca = (struct tag_chain_arg *)arg;
+	advfs_check_opt_t opt = { stdout, false, false, false, false,
+	    NULL, NULL };
+	advfs_check_res_t r;
+	advfs_replay_t rr;
+	advfs_tdir_pg_t td;
+	advfs_jrnl_t j;
+	uint32_t p, jerr = 0;
+	int rc;
 
-	fprintf(stdout,
-	    "  Cell {pg=%u cell=%u}:\n", pg, cell);
-	fprintf(stdout,
-	    "    tag       {num=%u seq=0x%08X}\n",
-	    mc->tag.num, mc->tag.seq);
-	fprintf(stdout,
-	    "    bfSetTag  {num=%u seq=0x%08X}\n",
-	    mc->bfSetTag.num, mc->bfSetTag.seq);
-	fprintf(stdout,
-	    "    nextMCId  {page=%u cell=%u} nextVdIndex=%u\n",
-	    mc->nextMCId.page, mc->nextMCId.cell,
-	    mc->nextVdIndex);
-	print_mcell_recs(mc, tca->io, tca->bmt_blk, pg, cell);
-	return ADVFS_E_OK;
-}
-
-static int
-cmd_tag(advfsdb_ctx_t *ctx, uint32_t tag_num)
-{
-	uint32_t         tagdir_blk, bmt_blk;
-	uint16_t         seqNo, vdIndex;
-	advfs_mcell_id_t mcid;
-	int              rc;
-
-	if (load_rbmt(ctx) != 0)
-		return 1;
-	if (get_tagdir_blk(ctx, &tagdir_blk) != 0)
-		return 1;
-	if (get_bmt_blk(ctx, &bmt_blk) != 0)
-		return 1;
-
-	rc = lookup_tag_slot(ctx, tag_num, tagdir_blk,
-	    &seqNo, &vdIndex, &mcid);
-	if (rc < 0)
-		return 1;
-	if (rc == 1) {
-		fprintf(stdout, "Tag %u: not allocated\n", tag_num);
-		return 0;
-	}
-
-	fprintf(stdout, "Tag %u:\n", tag_num);
-	fprintf(stdout, "  seqNo    0x%04X%s\n", seqNo,
-	    (seqNo & ADVFS_TD_IN_USE) ? " (IN_USE)" : "");
-	fprintf(stdout, "  vdIndex  %u\n", vdIndex);
-	fprintf(stdout, "  bfMCId   {page=%u cell=%u}\n",
-	    mcid.page, mcid.cell);
-	fprintf(stdout, "\n");
-
-	/* Walk the mcell chain via lib */
-	fprintf(stdout, "Mcell chain (BMT first block %u):\n", bmt_blk);
-	{
-		struct tag_chain_arg tca;
-
-		tca.io      = &ctx->io;
-		tca.bmt_blk = bmt_blk;
-		advfs_bmt_page_t walk_pg_buf;
-		rc = advfs_bmt_walk_chain(&ctx->io, bmt_blk,
-		    mcid.page, mcid.cell, tag_chain_cb, &tca, 64U, &walk_pg_buf);
-	}
+	rc = advfs_jrnl_load(&db->dom, &j, false);
 	if (rc != ADVFS_E_OK) {
-		fprintf(stderr,
-		    "advfsdb: chain walk error (code %d)\n", rc);
-		return 1;
+		printf("[ERR]  there is no usable journal\n");
+		jerr = 1;
+	} else if (j.njunk > 0) {
+		printf("[ERR]  journal: %u of %u pages are damaged\n",
+		    j.njunk, j.npages);
+		jerr = 1;
 	}
+	if (rc == ADVFS_E_OK && !j.clean) {
+		rc = advfs_jrnl_replay(&db->dom, &j, 0, &rr, stdout);
+		if (rc != ADVFS_E_OK || rr.nfail > 0) {
+			printf("[ERR]  the journal cannot be replayed\n");
+			jerr = 1;
+			/* Check what is on the disk, not a part of it */
+			advfs_dom_discard(&db->dom);
+			advfs_dom_load(&db->dom);
+		} else {
+			printf("[OK]  journal: replayed %u transactions in "
+			    "memory\n", rr.ntxn);
+		}
+	} else if (jerr == 0) {
+		printf("[OK]  journal: clean\n");
+	}
+	advfs_jrnl_free(&j);
+
+	advfs_check(&db->dom, &opt, &r);
+	for (p = 0; p < db->dom.td_pages && p < 8U; p++) {
+		if (advfs_rsv_read(&db->dom, 1, ADVFS_RSV_TAGDIR, p, &td) ==
+		    ADVFS_E_OK &&
+		    advfs_tdir_pg_hdr_validate(&td.tpPgHdr) == ADVFS_E_OK)
+			printf("[OK]  tagdir page %u: nextFreeMap=%u "
+			    "numAllocTMaps=%u\n", p,
+			    ADVFS_R16(td.tpPgHdr.nextFreeMap),
+			    ADVFS_R16(td.tpPgHdr.numAllocTMaps));
+	}
+	if (!r.fatal)
+		printf("%u files, %u directories, %u other, %llu of %llu "
+		    "blocks allocated, %u leaks\n", r.nfiles, r.ndirs,
+		    r.nother, (unsigned long long)r.nused,
+		    (unsigned long long)r.ntotal, r.nleak);
+	if (r.nomem) {
+		printf("verify: INCOMPLETE, not enough memory\n");
+		return EX_BAD;
+	}
+	if (r.missing_vol) {
+		printf("verify: INCOMPLETE, give all volumes of the domain "
+		    "with -V, and no others\n");
+		return EX_BAD;
+	}
+	if (jerr + r.nerr > 0) {
+		printf("verify: FAILED (%u error(s))\n", jerr + r.nerr);
+		return EX_BAD;
+	}
+	printf("verify: OK\n");
 	return 0;
 }
 
 /* ------------------------------------------------------------------ */
-/* cmd_dir_by_tag -- list directory contents for a given tag         */
+/* domain, volumes, fileset                                           */
 /* ------------------------------------------------------------------ */
 
-/*
- * collect_cb / collect_ctx -- callback for advfs_extent_walk() that
- * accumulates volume block numbers into a caller-supplied array.
- */
-struct collect_ctx {
-	uint32_t *blk_out;
-	uint32_t  max_blks;
-	uint32_t  nblks;
-};
-
 static int
-collect_cb(uint32_t fob, uint32_t vdblk, uint32_t len, void *arg)
+cmd_domain(struct db *db)
 {
-	struct collect_ctx *cc = (struct collect_ctx *)arg;
-	uint32_t b;
+	uint8_t sb[ADVFS_PGSZ];
+	const advfs_domain_mattr_t *dma;
+	const advfs_domain_attr_t *da;
+	const advfs_mcell_t *mc;
+	advfs_domain_root_t dr;
+	advfs_bmt_page_t pg;
+	int rc;
 
-	(void)fob;
-	for (b = 0; b < len && cc->nblks < cc->max_blks; b++)
-		cc->blk_out[cc->nblks++] = vdblk + b;
-	return ADVFS_E_OK;
+	if (advfs_dom_read(&db->dom, 1, MSFS_FAKE_SB_BLK, sb) != ADVFS_E_OK)
+		return fail("the superblock cannot be read");
+	memcpy(&dr, sb + ADVFS_DOMAIN_ROOT_OFF, sizeof(dr));
+	rc = advfs_domain_root_validate(&dr);
+	if (rc == ADVFS_E_LEGACY_IMAGE) {
+		printf("Domain root: none\n");
+	} else {
+		uint32_t i;
+
+		printf("Domain root (block %u)%s\n", MSFS_FAKE_SB_BLK,
+		    rc == ADVFS_E_OK ? "" : rc == ADVFS_E_BAD_CHECKSUM ?
+		    ": WRONG CHECKSUM" : ": DAMAGED");
+		printf("  magic          %08x\n", ADVFS_R32(dr.magic));
+		printf("  version        %u\n", ADVFS_R32(dr.ods_version));
+		printf("  domain id      %x.%x\n",
+		    ADVFS_R32((uint32_t)dr.domain_id.tv_sec),
+		    ADVFS_R32((uint32_t)dr.domain_id.tv_usec));
+		printf("  uuid           ");
+		for (i = 0; i < sizeof(dr.domain_uuid.bytes); i++)
+			printf("%s%02x", i == 4 || i == 6 || i == 8 ||
+			    i == 10 ? "-" : "", dr.domain_uuid.bytes[i]);
+		printf("\n  RBMT block     %u\n", ADVFS_R32(dr.rbmt_blk));
+		printf("  volumes        %u\n", ADVFS_R32(dr.vd_count));
+	}
+
+	if (!rsv_page(db, 1, ADVFS_RSV_RBMT, 0, &pg))
+		return EX_BAD;
+	mc = &pg.bsMCA[ADVFS_RBMT_ATTR_CELL];
+	da = advfs_rec_find(mc, ADVFS_BSR_DMN_ATTR, sizeof(*da), NULL);
+	if (da == NULL) {
+		printf("Domain attributes: MISSING\n");
+	} else {
+		printf("Domain attributes\n");
+		printf("  domain id      %x.%x\n",
+		    ADVFS_R32((uint32_t)da->bfDomainId.tv_sec),
+		    ADVFS_R32((uint32_t)da->bfDomainId.tv_usec));
+		printf("  max volumes    %u\n", ADVFS_R32(da->maxVds));
+	}
+	dma = advfs_rec_find(mc, ADVFS_BSR_DMN_MATTR, sizeof(*dma), NULL);
+	if (dma == NULL) {
+		printf("Changeable domain attributes: MISSING\n");
+	} else {
+		printf("Changeable domain attributes\n");
+		printf("  sequence       %u\n", ADVFS_R32(dma->seqNum));
+		printf("  volumes        %u\n", ADVFS_R16(dma->vdCnt));
+		printf("  owner          %u:%u mode 0%o\n",
+		    ADVFS_R32(dma->uid), ADVFS_R32(dma->gid),
+		    ADVFS_R32(dma->mode));
+		printf("  recovery %s\n", ADVFS_R16(dma->recoveryFailed) ?
+		    "      FAILED before" : "      ok");
+		printf("  log pages      %u\n", ADVFS_R32(dma->ftxLogPgs));
+	}
+	return da == NULL || dma == NULL ? EX_BAD : 0;
+}
+
+/* Count the free blocks of a volume, and the free areas by size */
+static bool
+free_space(struct db *db, const advfs_volume_t *v, uint32_t *nfree,
+    uint32_t *nrun, uint32_t *longest, uint32_t hist[32])
+{
+	advfs_sbm_page_t pg;
+	uint32_t b, bit, run = 0, k;
+
+	*nfree = *nrun = *longest = 0;
+	for (b = 0; b <= v->pgs; b++) {
+		bit = b % ADVFS_SBM_BITS;
+		if (b < v->pgs) {
+			if (bit == 0 && !rsv_page(db, v->vd, ADVFS_RSV_SBM,
+			    b / ADVFS_SBM_BITS, &pg))
+				return false;
+			if (!((ADVFS_R32(pg.map[bit / 32U]) >>
+			    (bit % 32U)) & 1U)) {
+				run++;
+				continue;
+			}
+		}
+		if (run == 0)
+			continue;
+		*nfree += run;
+		(*nrun)++;
+		if (run > *longest)
+			*longest = run;
+		for (k = 0; k < 31U && (run >> (k + 1U)) != 0; k++)
+			;
+		if (hist != NULL)
+			hist[k] += run;
+		run = 0;
+	}
+	return true;
 }
 
 static int
-cmd_dir_by_tag(advfsdb_ctx_t *ctx, uint32_t tag_num)
+cmd_volumes(struct db *db)
 {
-	uint32_t         tagdir_blk, bmt_blk;
-	uint16_t         seqNo, vdIndex;
-	advfs_mcell_id_t mcid;
-	uint32_t         blks[256];
-	uint32_t         nblks, i;
-	int              rc, found;
+	uint8_t sb[ADVFS_PGSZ];
+	advfs_vol_member_t vm;
+	uint32_t i, r, nfree, nrun, longest;
+	int ret = 0;
 
-	if (load_rbmt(ctx) != 0)
-		return 1;
-	if (get_tagdir_blk(ctx, &tagdir_blk) != 0)
-		return 1;
-	if (get_bmt_blk(ctx, &bmt_blk) != 0)
-		return 1;
+	if (advfs_dom_read(&db->dom, 1, MSFS_FAKE_SB_BLK, sb) == ADVFS_E_OK) {
+		printf("Volume table (block %u)\n", MSFS_FAKE_SB_BLK);
+		for (i = 0; i < ADVFS_MAX_VDI; i++) {
+			size_t off = ADVFS_VOL_MEMBER_TBL_OFF + i * sizeof(vm);
 
-	rc = lookup_tag_slot(ctx, tag_num, tagdir_blk,
-	    &seqNo, &vdIndex, &mcid);
-	if (rc < 0)
-		return 1;
-	if (rc == 1) {
-		fprintf(stdout,
-		    "(tag %u not allocated; directory is empty)\n",
-		    tag_num);
-		return 0;
-	}
-
-	{
-		struct collect_ctx _cc;
-		advfs_bmt_page_t   pg_buf;
-		_cc.blk_out  = blks;
-		_cc.max_blks = (uint32_t)(sizeof(blks) / sizeof(blks[0]));
-		_cc.nblks    = 0;
-		advfs_extent_walk(&ctx->io, bmt_blk, mcid.page, mcid.cell,
-		    &pg_buf, collect_cb, &_cc);
-		nblks = _cc.nblks;
-	}
-	if (nblks == 0) {
-		fprintf(stdout, "(no data blocks; directory is empty)\n");
-		return 0;
-	}
-
-	found = 0;
-	for (i = 0; i < nblks; i++) {
-		uint8_t                  page[ADVFS_PGSZ];
-		const advfs_dir_block_t *trailer;
-		advfs_dir_iter_t         it;
-		const advfs_dir_entry_t *e;
-
-		if (read_blk(&ctx->io, blks[i], page, sizeof(page)) != 0)
-			continue;
-
-		trailer = (const advfs_dir_block_t *)(const void *)
-		    &page[ADVFS_DIR_BLOCK_OFF];
-		if (advfs_dir_block_validate(trailer) != ADVFS_E_OK)
-			continue;
-
-		advfs_dir_iter_init(&it, page);
-		while ((e = advfs_dir_iter_next(&it)) != NULL) {
-			char     name_buf[ADVFS_DIR_MAX_NAME + 1];
-			uint32_t nc;
-
-			if (e->tag_num == 0)
-				continue; /* free/deleted slot */
-
-			nc = e->namecount;
-			if (nc > ADVFS_DIR_MAX_NAME)
-				nc = ADVFS_DIR_MAX_NAME;
-			memcpy(name_buf, e->name, nc);
-			name_buf[nc] = '\0';
-
-			fprintf(stdout, "  tag=%-6u  %s\n",
-			    e->tag_num, name_buf);
-			found++;
+			if (off + sizeof(vm) > MSFS_MAGIC_OFFSET)
+				break;
+			memcpy(&vm, sb + off, sizeof(vm));
+			if (vm.vdIndex == 0)
+				continue;
+			printf("  entry %u: volume %u state %s blocks %u%s\n",
+			    i + 1U, ADVFS_R32(vm.vdIndex),
+			    state_name(ADVFS_R32(vm.state)),
+			    ADVFS_R32(vm.vdBlkCnt),
+			    advfs_vol_member_validate(&vm, 0) == ADVFS_E_OK ?
+			    "" : " DAMAGED");
 		}
 	}
+	for (i = 0; i < db->dom.nvol; i++) {
+		const advfs_volume_t *v = &db->dom.vol[i];
 
-	if (found == 0)
-		fprintf(stdout, "(empty directory)\n");
-	return 0;
+		printf("Volume %u: %s, %u blocks\n", v->vd, v->path, v->pgs);
+		for (r = 0; r < ADVFS_NRSV; r++) {
+			const advfs_map_t *m = &v->rsv[r];
+			uint32_t k;
+
+			/* A volume added later has only these two */
+			if (v->vd != 1 && r != ADVFS_RSV_SBM &&
+			    r != ADVFS_RSV_BMT && m->nrun == 0)
+				continue;
+			if (m->nent == 0 && m->nrun == 0 &&
+			    m->err == ADVFS_MAP_OK)
+				continue;
+			printf("  %-15s %6u pages", rsv_name[r], m->npages);
+			for (k = 0; k < m->nrun && k < 6U; k++) {
+				if (m->run[k].blk == ADVFS_XTNT_TERM)
+					printf(", hole");
+				else
+					printf(", %u-%u", m->run[k].blk,
+					    m->run[k].blk + m->run[k].cnt - 1U);
+			}
+			printf("%s%s%s\n", k < m->nrun ? ", ..." : "",
+			    m->err != ADVFS_MAP_OK ? " DAMAGED: " : "",
+			    m->err != ADVFS_MAP_OK ? m->why : "");
+			if (m->err != ADVFS_MAP_OK)
+				ret = EX_BAD;
+		}
+		if (!free_space(db, v, &nfree, &nrun, &longest, NULL))
+			ret = EX_BAD;
+		else
+			printf("  free            %6u blocks in %u areas, the "
+			    "longest has %u\n", nfree, nrun, longest);
+	}
+	return ret;
 }
-
-/* ------------------------------------------------------------------ */
-/* cmd_ls -- list root directory (tag 2)                             */
-/* ------------------------------------------------------------------ */
 
 static int
-cmd_ls(advfsdb_ctx_t *ctx)
+cmd_fileset(struct db *db)
 {
-	return cmd_dir_by_tag(ctx, 2U);
+	char nm[4U * ADVFS_BFS_NAME_SZ + 8U];
+	const advfs_fileset_entry_t *fs;
+	uint32_t num, used = 0;
+	advfs_file_t f;
+	int rc;
+
+	if (advfs_file_open(&db->dom, ADVFS_TAG_FILESET, &f) != ADVFS_E_OK)
+		return fail("the fileset has no valid mcell");
+	fs = advfs_rec_find(&f.mc, ADVFS_BSR_BFS_ATTR, sizeof(*fs), NULL);
+	advfs_file_close(&f);
+	if (fs == NULL)
+		return fail("the fileset has no attributes");
+	rc = advfs_fileset_entry_validate(fs);
+	for (num = ADVFS_TAG_ROOT; num < ntags(db); num++) {
+		advfs_tag_record_t rec;
+
+		if (advfs_tag_read(&db->dom, num, &rec) == ADVFS_E_OK &&
+		    (ADVFS_R16(rec.u.inuse.seqNo) & ADVFS_TD_IN_USE))
+			used++;
+	}
+	printf("Fileset \"%s\"%s\n", set_name(fs, nm, sizeof(nm)),
+	    rc == ADVFS_E_OK ? "" : ": DAMAGED");
+	printf("  tag          %u\n", ADVFS_TAG_FILESET);
+	printf("  state        %u\n", ADVFS_R16(fs->state));
+	printf("  owner        %u:%u mode 0%o\n", ADVFS_R32(fs->uid),
+	    ADVFS_R32(fs->gid), ADVFS_R32(fs->mode));
+	printf("  clones       %u\n", ADVFS_R32(fs->numClones));
+	printf("  tags         %u in use, room for %u\n", used,
+	    db->dom.td_pages * (ADVFS_TD_TAGS_PG - 1U));
+	return rc == ADVFS_E_OK ? 0 : EX_BAD;
 }
 
 /* ------------------------------------------------------------------ */
-/* cmd_dir -- list directory for tag n                                */
-/* ------------------------------------------------------------------ */
-
-static int
-cmd_dir(advfsdb_ctx_t *ctx, uint32_t tag_num)
-{
-	return cmd_dir_by_tag(ctx, tag_num);
-}
-
-/* ------------------------------------------------------------------ */
-/* usage                                                               */
+/* tag, stat, cat, ls                                                 */
 /* ------------------------------------------------------------------ */
 
 static void
-usage(const char *prog)
+print_runs(const advfs_file_t *f)
 {
-	fprintf(stderr,
-	    "Usage: %s [--rw] <image> <command> [args]\n"
-	    "Commands:\n"
-	    "  verify              validate all on-disk structures\n"
-	    "  domain              show domain identity and attributes\n"
-	    "  volumes             show volume membership and attributes\n"
-	    "  block <n>           hex dump of block n\n"
-	    "  block <n> as bmt    decode block n as a BMT page\n"
-	    "  tag <n>             show tag record + mcell chain for tag n\n"
-	    "  ls                  list root directory (tag 2)\n"
-	    "  dir <n>             list directory for tag n\n",
-	    prog);
+	uint32_t i;
+
+	printf("Extent map: %u pages, %u blocks, %u runs, %u mcells\n",
+	    f->map.npages, f->map.nblks, f->map.nrun, f->map.ncell);
+	for (i = 0; i < f->map.nrun; i++) {
+		const advfs_run_t *r = &f->map.run[i];
+
+		if (r->blk == ADVFS_XTNT_TERM)
+			printf("  pages %u-%u: hole\n", r->page,
+			    r->page + r->cnt - 1U);
+		else
+			printf("  pages %u-%u: volume %u blocks %u-%u\n",
+			    r->page, r->page + r->cnt - 1U, r->vd, r->blk,
+			    r->blk + r->cnt - 1U);
+	}
+	if (f->map.err != ADVFS_MAP_OK)
+		printf("  DAMAGED: the file %s\n", f->map.why);
+}
+
+static void
+print_attr(const advfs_file_t *f)
+{
+	const advfs_attr_t *a = &f->attr;
+
+	if (!f->has_attr) {
+		printf("No attributes\n");
+		return;
+	}
+	printf("Attributes: %s\n", type_name(a->mode));
+	printf("  mode=0%o uid=%u gid=%u nlink=%u size=%lld rdev=%x "
+	    "parent=%u\n", a->mode, a->uid, a->gid, a->nlink,
+	    (long long)a->size, a->rdev, a->dir.num);
+	if (a->flags != 0)
+		printf("  flags=0x%x%s%s%s%s%s\n", a->flags,
+		    a->flags & ADVFS_UF_NODUMP ? " nodump" : "",
+		    a->flags & ADVFS_UF_IMMUTABLE ? " uimmutable" : "",
+		    a->flags & ADVFS_UF_APPEND ? " uappend" : "",
+		    a->flags & ADVFS_SF_IMMUTABLE ? " simmutable" : "",
+		    a->flags & ADVFS_SF_APPEND ? " sappend" : "");
+	print_time("atime", a->atime, a->uatime);
+	print_time("mtime", a->mtime, a->umtime);
+	print_time("ctime", a->ctime, a->uctime);
+}
+
+/* Extended attributes and ACLs.  False if some are damaged. */
+static bool
+print_props(struct db *db, const advfs_file_t *f)
+{
+	char nm[4U * (ADVFS_PL_NAME_MAX + 1U)];
+	advfs_props_t p;
+	uint32_t i, k;
+	bool ok = true;
+
+	if (advfs_props_load(&db->dom, f, &p) != ADVFS_E_OK) {
+		(void)fail("not enough memory");
+		return false;
+	}
+	if (p.nprop > 0)
+		printf("Extended attributes: %u in %u mcells\n", p.nprop,
+		    p.ncell - 1U);
+	for (i = 0; i < p.nprop; i++) {
+		const advfs_prop_t *e = &p.prop[i];
+
+		if (e->bad != NULL) {
+			printf("  [ERR]  an attribute %s\n", e->bad);
+			ok = false;
+			continue;
+		}
+		printf("  %s = ", advfs_name_str(e->name, e->namelen, nm,
+		    sizeof(nm)));
+		for (k = 0; k < e->valuelen && e->value[k] >= 0x20 &&
+		    e->value[k] < 0x7f; k++)
+			;
+		if (k == e->valuelen) {
+			printf("\"%.*s\"\n", (int)k,
+			    (const char *)e->value);
+			continue;
+		}
+		printf("0x");
+		for (k = 0; k < e->valuelen; k++)
+			printf("%02x", e->value[k]);
+		printf("\n");
+	}
+	if (p.old)
+		printf("  extended attributes in the format of version 3 are "
+		    "not shown\n");
+	if (p.why != NULL) {
+		printf("[ERR]  the list of extended attributes %s\n", p.why);
+		ok = false;
+	}
+	advfs_props_free(&p);
+	return ok;
+}
+
+static int
+cmd_stat(struct db *db)
+{
+	char target[ADVFS_PGSZ], nm[4U * ADVFS_PGSZ + 8U];
+	advfs_file_t f;
+	int ret;
+
+	if (file_open(db, db->argv[0], &f) != 0)
+		return EX_BAD;
+	printf("Tag %u.%x\n", f.tag.num, f.tag.seq);
+	print_attr(&f);
+	if (f.has_attr && (f.attr.mode & S_IFMT) == S_IFLNK &&
+	    f.attr.size > 0 && f.attr.size < ADVFS_PGSZ &&
+	    advfs_file_page(&db->dom, &f, 0, target) == ADVFS_E_OK)
+		printf("Target: %s\n", advfs_name_str(target,
+		    (uint32_t)f.attr.size, nm, sizeof(nm)));
+	ret = print_props(db, &f) ? 0 : EX_BAD;
+	print_runs(&f);
+	if (f.map.err != ADVFS_MAP_OK)
+		ret = EX_BAD;
+	advfs_file_close(&f);
+	return ret;
+}
+
+static int
+cmd_tag(struct db *db)
+{
+	const char *arg = db->argv[0];
+	advfs_tag_record_t rec;
+	advfs_bmt_page_t pg;
+	advfs_props_t props;
+	advfs_file_t f;
+	uint32_t num, i;
+	uint16_t seq;
+	int ret;
+
+	/* A bare number is a tag here */
+	if (!advfs_parse_u32(arg, &num) && file_arg(db, arg, &num) != 0)
+		return EX_BAD;
+	if (advfs_tag_read(&db->dom, num, &rec) != ADVFS_E_OK)
+		return fail("there is no tag %u", num);
+	seq = ADVFS_R16(rec.u.inuse.seqNo);
+	if (!(seq & ADVFS_TD_IN_USE)) {
+		printf("Tag %u: not allocated, sequence %x, next free %u\n",
+		    num, seq, ADVFS_R32(rec.u.free_slot.nextFreeMap));
+		return 0;
+	}
+	printf("Tag %u.%x: mcell %u.%u on volume %u\n", num, seq,
+	    (unsigned)rec.u.inuse.bfMCId.page,
+	    (unsigned)rec.u.inuse.bfMCId.cell,
+	    ADVFS_R16(rec.u.inuse.vdIndex));
+	if (advfs_file_open(&db->dom, num, &f) != ADVFS_E_OK)
+		return fail("the mcell does not belong to tag %u", num);
+	for (i = 0; i < f.map.ncell; i++) {
+		const advfs_cell_ref_t *c = &f.map.cell[i];
+
+		printf("  Mcell %u.%u on volume %u\n", c->page, c->cell,
+		    c->vd);
+		if (rsv_page(db, c->vd, ADVFS_RSV_BMT, c->page, &pg))
+			print_mcell(&pg.bsMCA[c->cell]);
+	}
+	ret = 0;
+	if (num != ADVFS_TAG_FILESET) {
+		if (advfs_props_load(&db->dom, &f, &props) == ADVFS_E_OK) {
+			for (i = 1; i < props.ncell; i++) {
+				printf("  Mcell %u.%u on volume %u\n",
+				    props.cell[i].page, props.cell[i].cell,
+				    props.cell[i].vd);
+				print_mcell(&props.mc[i]);
+			}
+			advfs_props_free(&props);
+		}
+		print_attr(&f);
+		if (!print_props(db, &f) || f.map.err != ADVFS_MAP_OK)
+			ret = EX_BAD;
+		print_runs(&f);
+	}
+	advfs_file_close(&f);
+	return ret;
+}
+
+static int
+cmd_cat(struct db *db)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_file_t f;
+	uint32_t page, lost = 0;
+	int64_t left, end;
+	size_t n;
+	int ret = 0;
+
+	if (file_open(db, db->argv[0], &f) != 0)
+		return EX_BAD;
+	left = f.has_attr ? f.attr.size : (int64_t)f.map.npages * ADVFS_PGSZ;
+	/* It can end in a hole of any size, but page numbers have 32 bits */
+	end = (int64_t)f.map.npages * ADVFS_PGSZ;
+	if (left > (int64_t)UINT32_MAX * ADVFS_PGSZ) {
+		ret = fail("the size is %lld, but there are only %u pages: "
+		    "the rest is left out", (long long)left, f.map.npages);
+		left = end;
+	} else if (left < 0) {
+		ret = fail("the size is %lld, these are all pages",
+		    (long long)left);
+		left = end;
+	}
+	for (page = 0; left > 0; page++, left -= ADVFS_PGSZ) {
+		if (advfs_file_page(&db->dom, &f, page, buf) != ADVFS_E_OK) {
+			memset(buf, 0, sizeof(buf));
+			lost++;
+		}
+		n = left < ADVFS_PGSZ ? (size_t)left : ADVFS_PGSZ;
+		if (fwrite(buf, 1, n, stdout) != n) {
+			ret = fail("writing failed");
+			break;
+		}
+	}
+	if (lost > 0)
+		ret = fail("%u pages could not be read, zeros are in their "
+		    "place", lost);
+	if (f.map.err != ADVFS_MAP_OK)
+		ret = fail("not complete: the file %s", f.map.why);
+	advfs_file_close(&f);
+	return ret;
+}
+
+struct ls {
+	struct db	*db;
+	bool		 details;
+	uint32_t	 n;
+};
+
+static int
+ls_name(const advfs_dirent_t *de, void *arg)
+{
+	struct ls *ls = arg;
+	char nm[NAME_BUF];
+	advfs_file_t f;
+
+	(void)advfs_name_str(de->name, de->namelen, nm, sizeof(nm));
+	ls->n++;
+	if (!ls->details) {
+		printf("  tag=%-6u  %s\n", de->tag.num, nm);
+		return 0;
+	}
+	if (advfs_file_open(&ls->db->dom, de->tag.num, &f) != ADVFS_E_OK) {
+		printf("  tag=%-6u  ? (no file)%30s  %s\n", de->tag.num, "",
+		    nm);
+		return 0;
+	}
+	printf("  tag=%-6u  %c%04o %5u %5u:%-5u %12lld  %s%s\n", de->tag.num,
+	    type_char(f.attr.mode), f.attr.mode & 07777U, f.attr.nlink,
+	    f.attr.uid, f.attr.gid, (long long)f.attr.size, nm,
+	    f.tag.seq != de->tag.seq ? "  (STALE: another file has the tag)" :
+	    "");
+	advfs_file_close(&f);
+	return 0;
+}
+
+static int
+list(struct db *db, const char *name, bool details)
+{
+	struct ls ls = { db, details, 0 };
+	advfs_file_t f;
+	uint32_t bad = 0;
+
+	if (file_open(db, name, &f) != 0)
+		return EX_BAD;
+	if (!is_dir(&f)) {
+		advfs_file_close(&f);
+		return fail("%s: not a directory", name);
+	}
+	(void)advfs_dir_walk(&db->dom, &f, ls_name, &ls, &bad);
+	if (ls.n == 0)
+		printf("(empty directory)\n");
+	if (bad > 0)
+		printf("  (%u damaged entries or pages)\n", bad);
+	advfs_file_close(&f);
+	return bad > 0 ? EX_BAD : 0;
+}
+
+static int
+cmd_ls(struct db *db)
+{
+	bool details = db->argc > 0 && strcmp(db->argv[0], "-l") == 0;
+
+	if (db->argc == 2 && !details) {
+		(void)fail("ls [-l] [file]");
+		return EX_USE;
+	}
+	return list(db, db->argc > (details ? 1 : 0) ?
+	    db->argv[db->argc - 1] : "/", details);
+}
+
+static int
+cmd_dir(struct db *db)
+{
+	char name[16];
+	uint32_t num;
+
+	if (!num_arg(db->argv[0], "tag", &num))
+		return EX_USE;
+	snprintf(name, sizeof(name), "#%u", num);
+	return list(db, name, false);
+}
+
+static void
+print_found(struct walk *w, const advfs_dirent_t *de)
+{
+	const uint32_t *want = w->arg;
+	char nm[NAME_BUF];
+
+	if (want != NULL && de->tag.num != *want)
+		return;
+	if (want == NULL)
+		printf("%-8u ", de->tag.num);
+	print_dir_path(w, w->dir);
+	printf("/%s%s\n", advfs_name_str(de->name, de->namelen, nm,
+	    sizeof(nm)), w->broken ? " (the file is damaged)" :
+	    w->stale ? " (the file is gone)" : "");
+}
+
+/* All paths, or those of one tag */
+static int
+cmd_names(struct db *db)
+{
+	uint32_t num = 0, n;
+	struct walk w;
+
+	if (db->argc > 0 && !num_arg(db->argv[0], "tag", &num))
+		return EX_USE;
+	if (num == ADVFS_TAG_ROOT) {
+		printf("/\n");
+		return 0;
+	}
+	if (!walk_tree(db, &w, print_found, db->argc > 0 ? &num : NULL))
+		return EX_BAD;
+	n = db->argc == 0 ? 1U : num < ntags(db) ? w.names[num] : 0;
+	walk_free(&w);
+	return n > 0 ? 0 : fail("no name leads to a valid tag %u", num);
 }
 
 /* ------------------------------------------------------------------ */
-/* main                                                                */
+/* block                                                              */
 /* ------------------------------------------------------------------ */
+
+static void
+hex_dump(const uint8_t *page)
+{
+	uint32_t i, j;
+	bool same = false;
+
+	for (i = 0; i < ADVFS_PGSZ; i += 16U) {
+		if (i > 0 && i + 16U < ADVFS_PGSZ &&
+		    memcmp(page + i, page + i - 16U, 16) == 0) {
+			if (!same)
+				printf("  *\n");
+			same = true;
+			continue;
+		}
+		same = false;
+		printf("  %04X  ", i);
+		for (j = 0; j < 16U; j++)
+			printf("%s%02X ", j == 8U ? " " : "", page[i + j]);
+		printf(" |");
+		for (j = 0; j < 16U; j++)
+			putchar(page[i + j] >= 0x20 && page[i + j] < 0x7f ?
+			    page[i + j] : '.');
+		printf("|\n");
+	}
+}
+
+static int
+show_bmt(struct db *db, uint32_t blk, const uint8_t *page)
+{
+	static const uint8_t zero[sizeof(advfs_mcell_t)];
+	advfs_bmt_page_t pg;
+	uint32_t i;
+	int rc;
+
+	(void)db;
+	memcpy(&pg, page, sizeof(pg));
+	rc = advfs_bmt_page_validate(&pg);
+	printf("  megaVersion   %u%s\n", (unsigned)pg.megaVersion,
+	    rc == ADVFS_E_OK ? "" : " [INVALID]");
+	printf("  pageId        %u\n", (unsigned)pg.pageId);
+	printf("  freeMcellCnt  %u\n", ADVFS_R32(pg.freeMcellCnt));
+	printf("  nextfreeMCId  %u.%u\n", (unsigned)pg.nextfreeMCId.page,
+	    (unsigned)pg.nextfreeMCId.cell);
+	printf("  nextFreePg    %d\n", (int)ADVFS_R32(pg.nextFreePg));
+	for (i = 0; i < ADVFS_BSPG_CELLS; i++) {
+		const advfs_mcell_t *mc = &pg.bsMCA[i];
+
+		/* A free one has nothing but the link to the next */
+		if (mc->tag.num == 0 && mc->bfSetTag.num == 0 &&
+		    memcmp(mc->bsMR0, zero, sizeof(mc->bsMR0)) == 0)
+			continue;
+		printf("  Cell %u%s%s%s:\n", i,
+		    blk == MSFS_RESERVED_BLKS && i <= ADVFS_RBMT_ATTR_CELL ?
+		    "  [" : "", blk != MSFS_RESERVED_BLKS ||
+		    i > ADVFS_RBMT_ATTR_CELL ? "" : i < ADVFS_NRSV ?
+		    rsv_name[i] : "attributes",
+		    blk == MSFS_RESERVED_BLKS && i <= ADVFS_RBMT_ATTR_CELL ?
+		    "]" : "");
+		print_mcell(mc);
+	}
+	return rc == ADVFS_E_OK ? 0 : EX_BAD;
+}
+
+static int
+show_tagdir(struct db *db, uint32_t blk, const uint8_t *page)
+{
+	advfs_tdir_pg_t td;
+	uint32_t i, first;
+	bool ok;
+
+	(void)db;
+	(void)blk;
+	memcpy(&td, page, sizeof(td));
+	ok = advfs_tdir_pg_hdr_validate(&td.tpPgHdr) == ADVFS_E_OK;
+	if (!ok)
+		printf("  DAMAGED, or not a page of the tag directory\n");
+	first = ADVFS_R32(td.tpPgHdr.currPage) * ADVFS_TD_TAGS_PG;
+	printf("  currPage      %u\n", ADVFS_R32(td.tpPgHdr.currPage));
+	printf("  nextFreePage  %u\n", ADVFS_R32(td.tpPgHdr.nextFreePage));
+	printf("  nextFreeMap   %u\n", ADVFS_R16(td.tpPgHdr.nextFreeMap));
+	printf("  numAllocTMaps %u\n", ADVFS_R16(td.tpPgHdr.numAllocTMaps));
+	printf("  numDeadTMaps  %u\n", ADVFS_R16(td.tpPgHdr.numDeadTMaps));
+	if (first == 0)
+		printf("  anchor: free list from %u, %u pages\n",
+		    ADVFS_R32(td.tMapA[0].u.anchor.freeListHead),
+		    ADVFS_R32(td.tMapA[0].u.anchor.unInitPg));
+	for (i = 1; i < ADVFS_TD_TAGS_PG; i++) {
+		const advfs_tag_record_t *r = &td.tMapA[i];
+		uint16_t seq = ADVFS_R16(r->u.inuse.seqNo);
+
+		if (seq & ADVFS_TD_IN_USE)
+			printf("  tag %u.%x: mcell %u.%u on volume %u\n",
+			    first + i, seq, (unsigned)r->u.inuse.bfMCId.page,
+			    (unsigned)r->u.inuse.bfMCId.cell,
+			    ADVFS_R16(r->u.inuse.vdIndex));
+		else if (seq == ADVFS_TD_DEAD_SLOT)
+			printf("  tag %u: dead\n", first + i);
+	}
+	return ok ? 0 : EX_BAD;
+}
+
+static int
+show_dir(struct db *db, uint32_t blk, const uint8_t *page)
+{
+	advfs_dir_block_t tr;
+	advfs_dirent_t de;
+	char nm[NAME_BUF];
+	uint32_t off;
+	int kind, ret = 0;
+
+	(void)db;
+	(void)blk;
+	for (off = 0; off < ADVFS_DIR_USABLE_SZ; off += de.size) {
+		kind = advfs_dirent_decode(page, off, &de);
+		if (kind == -1) {
+			printf("  %4u: nothing readable from here on\n", off);
+			ret = EX_BAD;
+			break;
+		}
+		printf("  %4u: size %-5u ", off, de.size);
+		if (kind == 0) {
+			printf("free\n");
+			continue;
+		}
+		if (kind != 1) {
+			/* The second copy of the tag was not looked at */
+			printf("tag %u DAMAGED\n", de.tag_num);
+			ret = EX_BAD;
+			continue;
+		}
+		printf("tag %u.%x \"%s\"\n", de.tag.num, de.tag.seq,
+		    advfs_name_str(de.name, de.namelen, nm, sizeof(nm)));
+	}
+	memcpy(&tr, page + ADVFS_DIR_BLOCK_OFF, sizeof(tr));
+	if (advfs_dir_block_validate(&tr) != ADVFS_E_OK)
+		ret = EX_BAD;
+	printf("  trailer: last entry %u, largest free %u, type %u%s\n",
+	    ADVFS_R32(tr.lastEntry_offset), ADVFS_R32(tr.largestFreeSpace),
+	    ADVFS_R32(tr.pageType),
+	    advfs_dir_block_validate(&tr) == ADVFS_E_OK ? "" : " DAMAGED");
+	return ret;
+}
+
+static int
+show_sbm(struct db *db, uint32_t blk, const uint8_t *page)
+{
+	advfs_sbm_page_t pg;
+	uint32_t vd, first = 0, p, b, from = 0, at, x = 0;
+	const advfs_volume_t *v = advfs_dom_vol(&db->dom, db->vd);
+	bool set, prev = false;
+
+	memcpy(&pg, page, sizeof(pg));
+	for (p = 0; p < v->rsv[ADVFS_RSV_SBM].npages; p++) {
+		if (advfs_map_find(&v->rsv[ADVFS_RSV_SBM], p, &vd, &at) &&
+		    at == blk)
+			first = p * ADVFS_SBM_BITS;
+	}
+	for (b = 0; b < ADVFS_SBM_WORDS; b++)
+		x ^= ADVFS_R32(pg.map[b]);
+	printf("  sequence %u, xor %08x (computed %08x)%s\n",
+	    ADVFS_R32(pg.lgSqNm), ADVFS_R32(pg.xor_val), x,
+	    x == ADVFS_R32(pg.xor_val) ? "" : " DAMAGED");
+	for (b = 0; b <= ADVFS_SBM_BITS; b++) {
+		set = b < ADVFS_SBM_BITS &&
+		    ((ADVFS_R32(pg.map[b / 32U]) >> (b % 32U)) & 1U);
+		if (set && !prev)
+			from = b;
+		if (!set && prev)
+			printf("  allocated %u-%u\n", first + from,
+			    first + b - 1U);
+		prev = set;
+	}
+	return x == ADVFS_R32(pg.xor_val) ? 0 : EX_BAD;
+}
+
+static int
+show_log(struct db *db, uint32_t blk, const uint8_t *page)
+{
+	const advfs_log_rec_hdr_t *rec;
+	advfs_log_iter_t it;
+	advfs_log_pg_t pg;
+	int rc;
+
+	(void)db;
+	(void)blk;
+	memcpy(&pg, page, sizeof(pg));
+	rc = advfs_log_header_validate(&pg.hdr);
+	printf("  lsn %u, type %u, %s, last record %d%s\n",
+	    ADVFS_R32(pg.hdr.thisPageLSN.num), ADVFS_R32(pg.hdr.pgType),
+	    ADVFS_R16(pg.hdr.pgSafe) == ADVFS_LOG_CLEAN ? "safe" : "not safe",
+	    (int)(int16_t)ADVFS_R16((uint16_t)pg.hdr.curLastRec),
+	    rc == ADVFS_E_OK ? "" : " DAMAGED");
+	if (rc != ADVFS_E_OK)
+		return EX_BAD;
+	/* The first word of each sector is the LSN on the disk */
+	(void)advfs_jrnl_decode(page, &pg);
+	advfs_log_iter_init(&it, &pg);
+	while ((rec = advfs_log_iter_next(&it)) != NULL)
+		printf("  record lsn %u, %u words\n", ADVFS_R32(rec->lsn.num),
+		    ADVFS_R32(rec->wordCnt));
+	return 0;
+}
+
+static int
+show_super(struct db *db, uint32_t blk, const uint8_t *page)
+{
+	advfs_domain_root_t dr;
+	uint32_t magic;
+	int rc;
+
+	(void)db;
+	(void)blk;
+	memcpy(&dr, page, sizeof(dr));
+	memcpy(&magic, page + MSFS_MAGIC_OFFSET, sizeof(magic));
+	rc = advfs_domain_root_validate(&dr);
+	printf("  magic %08x at %u%s\n", ADVFS_R32(magic), MSFS_MAGIC_OFFSET,
+	    ADVFS_R32(magic) == MSFS_MAGIC ? "" : " WRONG");
+	printf("  domain root: magic %08x, version %u, RBMT %u, volumes %u, "
+	    "crc %08x (computed %08x)\n", ADVFS_R32(dr.magic),
+	    ADVFS_R32(dr.ods_version), ADVFS_R32(dr.rbmt_blk),
+	    ADVFS_R32(dr.vd_count), ADVFS_R32(dr.crc32c),
+	    advfs_crc32c(&dr, offsetof(advfs_domain_root_t, crc32c)));
+	return ADVFS_R32(magic) == MSFS_MAGIC && (rc == ADVFS_E_OK ||
+	    rc == ADVFS_E_LEGACY_IMAGE) ? 0 : EX_BAD;
+}
+
+static const struct {
+	const char	*name;
+	int		(*fn)(struct db *db, uint32_t blk, const uint8_t *pg);
+} views[] = {
+	{ "bmt",	show_bmt },
+	{ "tagdir",	show_tagdir },
+	{ "dir",	show_dir },
+	{ "sbm",	show_sbm },
+	{ "log",	show_log },
+	{ "super",	show_super },
+};
+
+static int
+cmd_block(struct db *db)
+{
+	uint8_t page[ADVFS_PGSZ];
+	uint32_t blk;
+	size_t i;
+
+	if (!num_arg(db->argv[0], "block number", &blk))
+		return EX_USE;
+	if (db->argc != 1 && (db->argc != 3 ||
+	    strcmp(db->argv[1], "as") != 0)) {
+		(void)fail("block <n> [as <type>]");
+		return EX_USE;
+	}
+	for (i = 0; db->argc == 3 && i < ARRAY_LEN(views); i++) {
+		if (strcmp(db->argv[2], views[i].name) == 0)
+			break;
+	}
+	if (db->argc == 3 && i == ARRAY_LEN(views)) {
+		(void)fail("types: bmt, tagdir, dir, sbm, log, super");
+		return EX_USE;
+	}
+	if (advfs_dom_read(&db->dom, db->vd, blk, page) != ADVFS_E_OK)
+		return fail("volume %u: block %u cannot be read", db->vd, blk);
+	printf("Block %u (byte offset 0x%llX)%s%s:\n", blk,
+	    (unsigned long long)blk * ADVFS_PGSZ, db->argc == 3 ? " as " : "",
+	    db->argc == 3 ? db->argv[2] : "");
+	if (db->argc == 3)
+		return views[i].fn(db, blk, page);
+	hex_dump(page);
+	return 0;
+}
+
+/* What a block is used for */
+/* The names of the files that have a mark in the array arg */
+static void
+print_owner(struct walk *w, const advfs_dirent_t *de)
+{
+	uint8_t *hit = w->arg;
+
+	if (de->tag.num >= ntags(w->db) || !hit[de->tag.num] || w->stale)
+		return;
+	w->arg = NULL;		/* there can be several: say which one */
+	print_found(w, de);
+	w->arg = hit;
+}
+
+static int
+cmd_owner(struct db *db)
+{
+	const advfs_volume_t *v = advfs_dom_vol(&db->dom, db->vd);
+	uint32_t blk, r, i, num, n = 0, nhit = 0;
+	uint8_t *hits;
+	int ret = 0;
+	advfs_sbm_page_t pg;
+	advfs_file_t f;
+	struct walk w;
+	bool alloc;
+
+	if (!num_arg(db->argv[0], "block number", &blk))
+		return EX_USE;
+	if (blk >= v->pgs)
+		return fail("volume %u has %u blocks", v->vd, v->pgs);
+	if (!rsv_page(db, v->vd, ADVFS_RSV_SBM, blk / ADVFS_SBM_BITS, &pg))
+		return EX_BAD;
+	i = blk % ADVFS_SBM_BITS;
+	alloc = (ADVFS_R32(pg.map[i / 32U]) >> (i % 32U)) & 1U;
+	printf("Volume %u block %u: %s\n", v->vd, blk, alloc ? "allocated" :
+	    "free");
+	if (blk == MSFS_FAKE_SB_BLK) {
+		printf("  superblock\n");
+		n++;
+	}
+	for (r = 0; r < ADVFS_NRSV; r++) {
+		const advfs_map_t *m = &v->rsv[r];
+
+		for (i = 0; i < m->nrun; i++) {
+			const advfs_run_t *x = &m->run[i];
+
+			if (x->blk == ADVFS_XTNT_TERM || blk < x->blk ||
+			    blk - x->blk >= x->cnt)
+				continue;
+			printf("  page %u of the %s\n",
+			    x->page + blk - x->blk, rsv_name[r]);
+			n++;
+		}
+	}
+	hits = calloc(ntags(db) + 1U, 1);
+	if (hits == NULL)
+		return fail("not enough memory");
+	for (num = ADVFS_TAG_ROOT; num < ntags(db); num++) {
+		if (advfs_file_open(&db->dom, num, &f) != ADVFS_E_OK)
+			continue;
+		for (i = 0; i < f.map.nrun; i++) {
+			const advfs_run_t *x = &f.map.run[i];
+
+			if (x->blk == ADVFS_XTNT_TERM || x->vd != v->vd ||
+			    blk < x->blk || blk - x->blk >= x->cnt)
+				continue;
+			printf("  page %u of tag %u (%s)\n",
+			    x->page + blk - x->blk, num,
+			    type_name(f.attr.mode));
+			n++;
+			nhit += num != ADVFS_TAG_ROOT;
+			hits[num] = 1;
+		}
+		advfs_file_close(&f);
+	}
+	if (ntags(db) > ADVFS_TAG_ROOT && hits[ADVFS_TAG_ROOT])
+		printf("  /\n");
+	if (nhit > 0) {
+		if (walk_tree(db, &w, print_owner, hits))
+			walk_free(&w);
+		else
+			ret = EX_BAD;
+	}
+	free(hits);
+	if (n == 0)
+		printf("  no owner\n");
+	return n > 1 || (n == 1 && !alloc) ? EX_BAD : ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* frag, orphans                                                      */
+/* ------------------------------------------------------------------ */
+
+static int
+cmd_frag(struct db *db)
+{
+	uint32_t num, i, runs, nfiles = 0, nfrag = 0, nfree, nrun, longest;
+	uint32_t hist[32];
+	uint64_t blocks = 0, extents = 0;
+	advfs_file_t f;
+
+	for (num = ADVFS_TAG_ROOT; num < ntags(db); num++) {
+		if (advfs_file_open(&db->dom, num, &f) != ADVFS_E_OK)
+			continue;
+		/* A hole does not make a file fragmented */
+		for (i = runs = 0; i < f.map.nrun; i++)
+			runs += f.map.run[i].blk != ADVFS_XTNT_TERM;
+		if (runs > 0) {
+			nfiles++;
+			extents += runs;
+			blocks += f.map.nblks;
+		}
+		if (runs > 1) {
+			nfrag++;
+			printf("  tag %-8u %7u blocks in %5u extents, %u "
+			    "mcells\n", num, f.map.nblks, runs, f.map.ncell);
+		}
+		advfs_file_close(&f);
+	}
+	printf("%u files with blocks, %u in more than one extent\n", nfiles,
+	    nfrag);
+	if (nfiles > 0)
+		printf("%.2f extents for each file, %.1f blocks for each "
+		    "extent\n", (double)extents / nfiles,
+		    (double)blocks / (double)extents);
+	for (i = 0; i < db->dom.nvol; i++) {
+		const advfs_volume_t *v = &db->dom.vol[i];
+		uint32_t k;
+
+		memset(hist, 0, sizeof(hist));
+		if (!free_space(db, v, &nfree, &nrun, &longest, hist))
+			return EX_BAD;
+		printf("Volume %u: %u free blocks in %u areas, the longest "
+		    "has %u\n", v->vd, nfree, nrun, longest);
+		for (k = 0; k < 32U; k++) {
+			if (hist[k] > 0)
+				printf("  areas from %10lu blocks: %5.1f%% of "
+				    "the free space\n", 1UL << k,
+				    100.0 * hist[k] / nfree);
+		}
+	}
+	return 0;
+}
+
+static int
+cmd_orphans(struct db *db)
+{
+	uint32_t num, n = 0;
+	advfs_file_t f;
+	struct walk w;
+
+	if (!walk_tree(db, &w, NULL, NULL))
+		return EX_BAD;
+	for (num = ADVFS_TAG_ROOT; num < ntags(db); num++) {
+		if (w.names[num] > 0 ||
+		    advfs_file_open(&db->dom, num, &f) != ADVFS_E_OK)
+			continue;
+		printf("  tag %-8u %-10s nlink %u size %lld blocks %u\n", num,
+		    type_name(f.attr.mode), f.attr.nlink,
+		    (long long)f.attr.size, f.map.nblks);
+		advfs_file_close(&f);
+		n++;
+	}
+	walk_free(&w);
+	printf("%u files cannot be reached from the root directory\n", n);
+	return n > 0 ? EX_BAD : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* log                                                                */
+/* ------------------------------------------------------------------ */
+
+/* After a replay: so that the old records are never replayed again */
+static int
+reset_log(struct db *db)
+{
+	int rc = advfs_jrnl_reset(&db->dom, false);
+
+	if (rc == ADVFS_E_CORRUPT)
+		printf("The old records are left in the journal: it has a "
+		    "page with other data.\n");
+	else if (rc != ADVFS_E_OK)
+		return fail("the journal is replayed, but its old records "
+		    "cannot be cleared");
+	return 0;
+}
+
+static int
+cmd_log(struct db *db)
+{
+	bool replay = false, dry = false;
+	advfs_replay_t rr;
+	advfs_jrnl_t j;
+	uint32_t n = 0;
+	int i, rc, ret = 0;
+
+	for (i = 0; i < db->argc; i++) {
+		if (i == 0 && strcmp(db->argv[i], "replay") == 0) {
+			replay = true;
+		} else if (replay && strcmp(db->argv[i], "--dry-run") == 0) {
+			dry = true;
+		} else {
+			(void)fail("log [replay [--dry-run]]");
+			return EX_USE;
+		}
+	}
+	if (replay && !dry && !db->rw) {
+		(void)fail("log replay needs --rw or --dry-run");
+		return EX_USE;
+	}
+	rc = advfs_jrnl_load(&db->dom, &j, !replay);
+	if (rc != ADVFS_E_OK) {
+		advfs_jrnl_free(&j);
+		return fail("there is no usable journal");
+	}
+	printf("Journal: %u pages, %u with records, lsn up to %u, %s\n",
+	    j.npages, j.nvalid, j.highest - j.bias, j.clean ? "clean" :
+	    "needs replay");
+	if (j.njunk > 0)
+		printf("%u pages are damaged\n", j.njunk);
+	if (!replay) {
+		advfs_jrnl_print(&j, stdout);
+	} else if (j.empty && j.njunk + j.ntorn > 0) {
+		ret = fail("nothing in the journal can be read");
+	} else if (!j.clean && !dry &&
+	    advfs_dom_foreign(&db->dom, false) != NULL) {
+		ret = fail("%s is not a volume of the same domain, or its "
+		    "superblock is damaged",
+		    advfs_dom_foreign(&db->dom, false)->path);
+	} else if (!j.clean && !dry && !advfs_dom_complete(&db->dom)) {
+		ret = fail("give all volumes of the domain");
+	} else if (!j.clean && !dry && j.njunk > 0) {
+		/* What was on them would be lost for good */
+		ret = fail("nothing is written; fsck_advfs -y goes on "
+		    "without these pages");
+	} else if (!j.clean) {
+		advfs_jrnl_print(&j, stdout);
+		rc = advfs_jrnl_replay(&db->dom, &j, 0, &rr, stdout);
+		printf("%u transactions with %u records replayed, %u records "
+		    "undone, %u failed; %u blocks change\n", rr.ntxn, rr.nrec,
+		    rr.nundo, rr.nfail, db->dom.nchanged);
+		if (rc == ADVFS_E_OK && rr.nfail == 0)
+			rc = advfs_jrnl_orphans(&db->dom, &n);
+		if (rc == ADVFS_E_OK && rr.nfail == 0)
+			rc = n > 0 ? advfs_jrnl_keep(&db->dom, &j) :
+			    advfs_jrnl_clear(&db->dom, &j);
+		if (n > 0)
+			printf("%u files were deleted while they were in "
+			    "use: the next mount or fsck_advfs -p frees "
+			    "them\n", n);
+		if (rc != ADVFS_E_OK || rr.nfail > 0)
+			ret = fail("the replay failed, nothing is written");
+		else if (dry && j.njunk > 0)
+			ret = fail("a replay writes nothing because of the "
+			    "damaged pages");
+		else if (!dry && advfs_dom_commit(&db->dom) != ADVFS_E_OK)
+			ret = fail("writing failed");
+		else if (!dry)
+			ret = reset_log(db);
+	}
+	advfs_jrnl_free(&j);
+	return ret;
+}
+
+/* ------------------------------------------------------------------ */
+/* export                                                             */
+/* ------------------------------------------------------------------ */
+
+/* Bytes above 127 are written as the character with that number */
+static void
+json_str(const char *s, uint32_t len)
+{
+	uint32_t i;
+
+	putchar('"');
+	for (i = 0; i < len; i++) {
+		uint8_t c = (uint8_t)s[i];
+
+		if (c == '"' || c == '\\')
+			printf("\\%c", c);
+		else if (c < 0x20 || c >= 0x7f)
+			printf("\\u%04x", c);
+		else
+			putchar(c);
+	}
+	putchar('"');
+}
+
+static int
+json_name(const advfs_dirent_t *de, void *arg)
+{
+	uint32_t *n = arg;
+
+	printf("%s\n      {\"name\": ", (*n)++ > 0 ? "," : "");
+	json_str(de->name, de->namelen);
+	printf(", \"tag\": %u, \"seq\": %u}", de->tag.num, de->tag.seq);
+	return 0;
+}
+
+/* The values are in hex.  False if some are damaged. */
+static bool
+json_props(struct db *db, const advfs_file_t *f)
+{
+	advfs_props_t p;
+	uint32_t i, k, n = 0;
+	bool ok;
+
+	if (advfs_props_load(&db->dom, f, &p) != ADVFS_E_OK)
+		return false;
+	ok = p.why == NULL;
+	for (i = 0; i < p.nprop; i++) {
+		if (p.prop[i].bad != NULL) {
+			ok = false;
+			continue;
+		}
+		printf("%s{\"name\": ", n++ > 0 ? ", " : ", \"xattrs\": [");
+		json_str(p.prop[i].name, p.prop[i].namelen);
+		printf(", \"value\": \"");
+		for (k = 0; k < p.prop[i].valuelen; k++)
+			printf("%02x", p.prop[i].value[k]);
+		printf("\"}");
+	}
+	if (n > 0)
+		printf("]");
+	advfs_props_free(&p);
+	return ok;
+}
+
+static int
+cmd_export(struct db *db)
+{
+	const advfs_fileset_entry_t *fs;
+	uint32_t i, r, num, n = 0, k;
+	advfs_file_t f;
+
+	if (strcmp(db->argv[0], "json") != 0) {
+		(void)fail("export json");
+		return EX_USE;
+	}
+	printf("{\n  \"volumes\": [");
+	for (i = 0; i < db->dom.nvol; i++) {
+		const advfs_volume_t *v = &db->dom.vol[i];
+
+		printf("%s\n    {\"index\": %u, \"blocks\": %u, "
+		    "\"block_size\": %u, \"metadata\": [", i > 0 ? "," : "",
+		    v->vd, v->pgs, ADVFS_PGSZ);
+		for (r = k = 0; r < ADVFS_NRSV; r++) {
+			const advfs_map_t *m = &v->rsv[r];
+			uint32_t x;
+
+			for (x = 0; x < m->nrun; x++) {
+				if (m->run[x].blk == ADVFS_XTNT_TERM)
+					continue;
+				printf("%s\n      {\"what\": \"%s\", \"page\": "
+				    "%u, \"block\": %u, \"count\": %u}",
+				    k++ > 0 ? "," : "", rsv_name[r],
+				    m->run[x].page, m->run[x].blk,
+				    m->run[x].cnt);
+			}
+		}
+		printf("]}");
+	}
+	printf("],\n  \"fileset\": ");
+	if (advfs_file_open(&db->dom, ADVFS_TAG_FILESET, &f) == ADVFS_E_OK &&
+	    (fs = advfs_rec_find(&f.mc, ADVFS_BSR_BFS_ATTR, sizeof(*fs),
+	    NULL)) != NULL) {
+		for (i = 0; i < ADVFS_BFS_NAME_SZ && fs->setName[i]; i++)
+			;
+		json_str(fs->setName, i);
+	} else {
+		printf("null");
+	}
+	advfs_file_close(&f);
+	printf(",\n  \"files\": [");
+	for (num = ADVFS_TAG_ROOT; num < ntags(db); num++) {
+		if (advfs_file_open(&db->dom, num, &f) != ADVFS_E_OK)
+			continue;
+		printf("%s\n    {\"tag\": %u, \"seq\": %u, \"type\": \"%s\", "
+		    "\"mode\": %u, \"uid\": %u, \"gid\": %u, \"nlink\": %u, "
+		    "\"flags\": %u, \"parent\": %u, \"size\": %lld, "
+		    "\"mtime\": %lld, "
+		    "\"extents\": [",
+		    n++ > 0 ? "," : "", num, f.tag.seq,
+		    type_name(f.attr.mode), f.attr.mode & 07777U, f.attr.uid,
+		    f.attr.gid, f.attr.nlink, f.attr.flags,
+		    f.attr.dir.num, (long long)f.attr.size, (long long)f.attr.mtime);
+		for (i = k = 0; i < f.map.nrun; i++) {
+			const advfs_run_t *x = &f.map.run[i];
+
+			if (x->blk != ADVFS_XTNT_TERM)
+				printf("%s{\"page\": %u, \"volume\": %u, "
+				    "\"block\": %u, \"count\": %u}",
+				    k++ > 0 ? ", " : "", x->page, x->vd,
+				    x->blk, x->cnt);
+		}
+		printf("]");
+		if (!json_props(db, &f) || f.map.err != ADVFS_MAP_OK)
+			printf(", \"damaged\": true");
+		if (is_dir(&f)) {
+			k = 0;
+			printf(", \"entries\": [");
+			(void)advfs_dir_walk(&db->dom, &f, json_name, &k,
+			    NULL);
+			printf("]");
+		}
+		printf("}");
+		advfs_file_close(&f);
+	}
+	printf("]\n}\n");
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Changes                                                            */
+/* ------------------------------------------------------------------ */
+
+/* Changes are lost, or worse, if a mount replays the journal after them */
+static int
+may_write(struct db *db)
+{
+	advfs_jrnl_t j;
+	bool clean;
+	int rc;
+
+	if (!db->rw) {
+		(void)fail("this needs --rw");
+		return EX_USE;
+	}
+	rc = advfs_jrnl_load(&db->dom, &j, false);
+	/* With a damaged map there is no journal that could be replayed */
+	clean = rc == ADVFS_E_CORRUPT || (rc == ADVFS_E_OK && j.clean);
+	advfs_jrnl_free(&j);
+	if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT)
+		return fail("the journal cannot be read");
+	if (!clean)
+		return fail("the journal needs replay: do \"log replay\" or "
+		    "\"fsck_advfs -p\" first");
+	return 0;
+}
+
+static bool
+parse_i64(const char *s, int64_t *val)
+{
+	unsigned long long v = 0;
+	bool oct = s[0] == '0', neg = s[0] == '-';
+	const char *p = neg ? s + 1 : s;
+	char *end;
+
+	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+		if (!isxdigit((unsigned char)s[2]) || strlen(s) > 18U)
+			return false;
+		v = strtoull(s, &end, 16);
+		if (*end != '\0' || v > INT64_MAX)
+			return false;
+		*val = (int64_t)v;
+		return true;
+	}
+	if (*p == '\0')
+		return false;
+	for (; *p != '\0'; p++) {
+		if (*p < '0' || *p > (oct ? '7' : '9') || v > INT64_MAX / 10)
+			return false;
+		v = v * (oct ? 8U : 10U) + (unsigned)(*p - '0');
+	}
+	if (v > INT64_MAX)
+		return false;
+	*val = neg ? -(int64_t)v : (int64_t)v;
+	return true;
+}
+
+static int
+cmd_repair(struct db *db)
+{
+	static const struct {
+		const char	*name;
+		size_t		 off;
+		size_t		 sz;
+	} fields[] = {
+#define FIELD(n, m)	{ n, offsetof(advfs_fs_stat_t, m), \
+			  sizeof(((advfs_fs_stat_t *)0)->m) }
+		FIELD("mode", advfs_st_mode),
+		FIELD("uid", advfs_st_uid),
+		FIELD("gid", advfs_st_gid),
+		FIELD("rdev", advfs_st_rdev),
+		FIELD("nlink", advfs_st_nlink),
+		FIELD("flags", advfs_st_flags),
+		FIELD("parent", dir_tag.num),
+		FIELD("size", advfs_st_size),
+		FIELD("atime", advfs_st_atime),
+		FIELD("mtime", advfs_st_mtime),
+		FIELD("ctime", advfs_st_ctime),
+#undef FIELD
+	};
+	advfs_bmt_page_t pg;
+	uint8_t *st;
+	advfs_file_t f;
+	int64_t val;
+	uint32_t num, v32;
+	uint64_t v64;
+	size_t i;
+	int rc;
+
+	if (strcmp(db->argv[0], "tag") != 0) {
+		(void)fail("repair tag <n> <field> <value>");
+		return EX_USE;
+	}
+	if (!num_arg(db->argv[1], "tag", &num))
+		return EX_USE;
+	for (i = 0; i < ARRAY_LEN(fields); i++) {
+		if (strcmp(db->argv[2], fields[i].name) == 0)
+			break;
+	}
+	if (i == ARRAY_LEN(fields)) {
+		(void)fail("fields: mode, uid, gid, rdev, nlink, flags, "
+		    "parent, size, atime, mtime, ctime");
+		return EX_USE;
+	}
+	if (!parse_i64(db->argv[3], &val) ||
+	    (fields[i].sz == 4U && (val < 0 || val > UINT32_MAX)) ||
+	    (strcmp(fields[i].name, "size") == 0 && val < 0)) {
+		(void)fail("%s: \"%s\" is not a possible value",
+		    fields[i].name, db->argv[3]);
+		return EX_USE;
+	}
+	rc = may_write(db);
+	if (rc != 0)
+		return rc;
+	if (advfs_file_open(&db->dom, num, &f) != ADVFS_E_OK)
+		return fail("tag %u is not in use or has no valid mcell", num);
+	advfs_file_close(&f);
+	if (!rsv_page(db, f.cell.vd, ADVFS_RSV_BMT, f.cell.page, &pg))
+		return EX_BAD;
+	st = advfs_rec_find(&pg.bsMCA[f.cell.cell], ADVFS_BMTR_FS_STAT,
+	    sizeof(advfs_fs_stat_t), NULL);
+	if (st == NULL)
+		return fail("tag %u has no attributes", num);
+	if (fields[i].sz == 4U) {
+		memcpy(&v32, st + fields[i].off, 4);
+		/* As with chmod, permissions alone leave the type as it is */
+		if (strcmp(fields[i].name, "mode") == 0 && val <= 07777)
+			val |= ADVFS_R32(v32) & S_IFMT;
+		printf("tag %u: %s was %u (0%o), is now %lld\n", num,
+		    fields[i].name, ADVFS_R32(v32), ADVFS_R32(v32),
+		    (long long)val);
+		v32 = ADVFS_W32((uint32_t)val);
+		memcpy(st + fields[i].off, &v32, 4);
+	} else {
+		memcpy(&v64, st + fields[i].off, 8);
+		printf("tag %u: %s was %lld, is now %lld\n", num,
+		    fields[i].name, (long long)ADVFS_R64(v64),
+		    (long long)val);
+		v64 = ADVFS_W64((uint64_t)val);
+		memcpy(st + fields[i].off, &v64, 8);
+	}
+	if (advfs_rsv_write(&db->dom, f.cell.vd, ADVFS_RSV_BMT, f.cell.page,
+	    &pg) != ADVFS_E_OK || advfs_dom_commit(&db->dom) != ADVFS_E_OK)
+		return fail("writing failed");
+	return 0;
+}
+
+/* Write bytes to a block, to repair or to damage it by hand */
+static int
+cmd_poke(struct db *db)
+{
+	uint8_t page[ADVFS_PGSZ];
+	const char *hex = db->argv[2];
+	uint32_t blk, off, i, n = (uint32_t)strlen(hex) / 2U;
+	unsigned int v;
+	int rc;
+
+	if (!num_arg(db->argv[0], "block number", &blk) ||
+	    !num_arg(db->argv[1], "offset", &off))
+		return EX_USE;
+	if (n == 0 || strlen(hex) % 2U != 0 ||
+	    strspn(hex, "0123456789abcdefABCDEF") != strlen(hex) ||
+	    off >= ADVFS_PGSZ || n > ADVFS_PGSZ - off) {
+		(void)fail("poke <block> <offset> <hex bytes>, inside of the "
+		    "block");
+		return EX_USE;
+	}
+	if (!db->rw) {
+		(void)fail("this needs --rw");
+		return EX_USE;
+	}
+	if (advfs_dom_read(&db->dom, db->vd, blk, page) != ADVFS_E_OK)
+		return fail("volume %u: block %u cannot be read", db->vd, blk);
+	printf("block %u offset %u was ", blk, off);
+	for (i = 0; i < n; i++) {
+		printf("%02x", page[off + i]);
+		if (sscanf(hex + 2U * i, "%2x", &v) != 1)
+			return EX_USE;
+		page[off + i] = (uint8_t)v;
+	}
+	printf("\n");
+	rc = advfs_dom_write(&db->dom, db->vd, blk, page);
+	if (rc != ADVFS_E_OK || advfs_dom_commit(&db->dom) != ADVFS_E_OK)
+		return fail("writing failed");
+	return 0;
+}
+
+static int
+cmd_salvage(struct db *db)
+{
+	return advfs_salvage(&db->dom, db->argv[0], stdout) == ADVFS_E_OK ?
+	    0 : EX_BAD;
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                               */
+/* ------------------------------------------------------------------ */
+
+static const struct {
+	const char	*name;
+	int		 min, max;	/* number of arguments */
+	int		(*fn)(struct db *db);
+	const char	*args;
+	const char	*help;
+} cmds[] = {
+	{ "verify", 0, 0, cmd_verify, "", "check everything, like fsck -n" },
+	{ "domain", 0, 0, cmd_domain, "", "identity and attributes" },
+	{ "volumes", 0, 0, cmd_volumes, "", "volumes and their metadata" },
+	{ "fileset", 0, 0, cmd_fileset, "", "the fileset" },
+	{ "ls", 0, 2, cmd_ls, "[-l] [file]", "list a directory" },
+	{ "dir", 1, 1, cmd_dir, "<tag>", "list a directory by tag" },
+	{ "stat", 1, 1, cmd_stat, "<file>", "attributes and extents" },
+	{ "cat", 1, 1, cmd_cat, "<file>", "write the content to stdout" },
+	{ "tag", 1, 1, cmd_tag, "<tag|file>", "tag, mcells and records" },
+	{ "names", 0, 1, cmd_names, "[tag]", "all paths, or those of a tag" },
+	{ "block", 1, 3, cmd_block, "<n> [as <type>]",
+	    "show a block; bmt, tagdir, dir, sbm, log, super" },
+	{ "owner", 1, 1, cmd_owner, "<n>", "what a block is used for" },
+	{ "frag", 0, 0, cmd_frag, "", "fragmentation of files and space" },
+	{ "orphans", 0, 0, cmd_orphans, "", "files without a path" },
+	{ "log", 0, 2, cmd_log, "[replay [--dry-run]]",
+	    "show or replay the journal" },
+	{ "export", 1, 1, cmd_export, "json", "all metadata as JSON" },
+	{ "salvage", 1, 1, cmd_salvage, "<dir>", "copy all files to dir" },
+	{ "repair", 4, 4, cmd_repair, "tag <n> <field> <value>",
+	    "set an attribute (--rw)" },
+	{ "poke", 3, 3, cmd_poke, "<n> <offset> <hex>",
+	    "write bytes to a block (--rw)" },
+};
+
+static int
+usage(void)
+{
+	size_t i;
+
+	fprintf(stderr, "usage: advfsdb [-r] [-V volume]... [-v index] [--rw] "
+	    "<volume> <command> [args]\n"
+	    "  -r         replay the journal in memory first\n"
+	    "  -V volume  another volume of the domain\n"
+	    "  -v index   the volume that block numbers are on (1)\n"
+	    "  --rw       allow commands that write\n"
+	    "A file is a path or \"#<tag>\".  Commands:\n");
+	for (i = 0; i < ARRAY_LEN(cmds); i++)
+		fprintf(stderr, "  %-8s %-24s %s\n", cmds[i].name,
+		    cmds[i].args, cmds[i].help);
+	return EX_USE;
+}
+
+static int
+replay_first(struct db *db)
+{
+	advfs_replay_t rr;
+	advfs_jrnl_t j;
+	int rc, ret = 0;
+
+	rc = advfs_jrnl_load(&db->dom, &j, false);
+	if (rc != ADVFS_E_OK)
+		ret = fail("there is no usable journal");
+	else if (!j.clean && (advfs_jrnl_replay(&db->dom, &j, 0, &rr,
+	    stderr) != ADVFS_E_OK || rr.nfail > 0))
+		ret = fail("the journal cannot be replayed");
+	advfs_jrnl_free(&j);
+	return ret;
+}
 
 int
 main(int argc, char *argv[])
 {
-	advfsdb_ctx_t ctx;
-	int           argi = 1;
-	const char   *cmd;
-	int           ret;
+	char *paths[ADVFS_MAX_VDI];
+	bool replay = false;
+	struct db db;
+	int npaths = 1, i, ret;
+	size_t c;
 
-	memset(&ctx, 0, sizeof(ctx));
-
-	/* Parse --rw */
-	if (argi < argc && strcmp(argv[argi], "--rw") == 0) {
-		ctx.rw = 1;
-		argi++;
-	}
-
-	if (argi + 1 > argc) {
-		usage(argv[0]);
-		return 2;
-	}
-
-	ctx.imgpath = argv[argi++];
-	ctx.fd = open(ctx.imgpath,
-	    ctx.rw ? O_RDWR : O_RDONLY);
-	if (ctx.fd < 0) {
-		perror(ctx.imgpath);
-		return 2;
-	}
-	advfs_io_posix_init(&ctx.io, &ctx.fd);
-
-	if (argi >= argc) {
-		usage(argv[0]);
-		close(ctx.fd);
-		return 2;
-	}
-
-	cmd = argv[argi++];
-
-	if (strcmp(cmd, "verify") == 0) {
-		ret = cmd_verify(&ctx);
-	} else if (strcmp(cmd, "domain") == 0) {
-		ret = cmd_domain(&ctx);
-	} else if (strcmp(cmd, "volumes") == 0) {
-		ret = cmd_volumes(&ctx);
-	} else if (strcmp(cmd, "block") == 0) {
-		uint32_t blk;
-		if (argi >= argc) {
-			fprintf(stderr,
-			    "advfsdb: 'block' requires a block number\n");
-			close(ctx.fd);
-			return 2;
-		}
-		blk = (uint32_t)strtoul(argv[argi++], NULL, 0);
-		/* Check for "as bmt" qualifier */
-		if (argi + 1 < argc &&
-		    strcmp(argv[argi], "as") == 0 &&
-		    strcmp(argv[argi + 1], "bmt") == 0) {
-			ret = cmd_block_as_bmt(&ctx, blk);
+	memset(&db, 0, sizeof(db));
+	db.vd = 1;
+	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
+		if (strcmp(argv[i], "--rw") == 0) {
+			db.rw = true;
+		} else if (strcmp(argv[i], "-r") == 0) {
+			replay = true;
+		} else if (strcmp(argv[i], "-V") == 0 && i + 1 < argc &&
+		    npaths < ADVFS_MAX_VDI) {
+			paths[npaths++] = argv[++i];
+		} else if (strcmp(argv[i], "-v") == 0 && i + 1 < argc) {
+			if (!num_arg(argv[++i], "volume index", &db.vd))
+				return EX_USE;
 		} else {
-			ret = cmd_block(&ctx, blk);
+			return usage();
 		}
-	} else if (strcmp(cmd, "tag") == 0) {
-		uint32_t tag_num;
-		if (argi >= argc) {
-			fprintf(stderr,
-			    "advfsdb: 'tag' requires a tag number\n");
-			close(ctx.fd);
-			return 2;
-		}
-		tag_num = (uint32_t)strtoul(argv[argi++], NULL, 0);
-		ret = cmd_tag(&ctx, tag_num);
-	} else if (strcmp(cmd, "ls") == 0) {
-		ret = cmd_ls(&ctx);
-	} else if (strcmp(cmd, "dir") == 0) {
-		uint32_t tag_num;
-		if (argi >= argc) {
-			fprintf(stderr,
-			    "advfsdb: 'dir' requires a tag number\n");
-			close(ctx.fd);
-			return 2;
-		}
-		tag_num = (uint32_t)strtoul(argv[argi++], NULL, 0);
-		ret = cmd_dir(&ctx, tag_num);
-	} else {
-		fprintf(stderr, "advfsdb: unknown command '%s'\n", cmd);
-		usage(argv[0]);
-		ret = 2;
+	}
+	if (i + 1 >= argc)
+		return usage();
+	paths[0] = argv[i++];
+	for (c = 0; c < ARRAY_LEN(cmds); c++) {
+		if (strcmp(argv[i], cmds[c].name) == 0)
+			break;
+	}
+	db.argc = argc - i - 1;
+	db.argv = argv + i + 1;
+	if (c == ARRAY_LEN(cmds)) {
+		(void)fail("unknown command \"%s\"", argv[i]);
+		return usage();
+	}
+	if (db.argc < cmds[c].min || db.argc > cmds[c].max) {
+		(void)fail("%s %s", cmds[c].name, cmds[c].args);
+		return EX_USE;
+	}
+	if (replay && db.rw) {
+		(void)fail("-r is not for --rw: use \"log replay\"");
+		return EX_USE;
 	}
 
-	close(ctx.fd);
+	/* No message may go into the volume */
+	if (!advfs_io_posix_std())
+		return EX_USE;
+	if (advfs_dom_open(&db.dom, paths, npaths,
+	    db.rw ? ADVFS_DOM_RW : 0) != ADVFS_E_OK)
+		return EX_USE;
+	if (advfs_dom_vol(&db.dom, db.vd) == NULL) {
+		(void)fail("there is no volume %u", db.vd);
+		advfs_dom_close(&db.dom);
+		return EX_USE;
+	}
+	ret = replay ? replay_first(&db) : 0;
+	if (ret == 0)
+		ret = cmds[c].fn(&db);
+	advfs_dom_close(&db.dom);
+	if (fflush(stdout) != 0 || ferror(stdout))
+		ret = fail("writing to stdout failed");
 	return ret;
 }
