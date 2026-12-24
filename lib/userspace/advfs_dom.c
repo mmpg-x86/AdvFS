@@ -824,8 +824,9 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 		fprintf(stderr, "%s: too small for an AdvFS volume\n", path);
 		return ADVFS_E_IO;
 	}
-	v->dev_pgs = sz / ADVFS_PGSZ >= UINT32_MAX ? UINT32_MAX :
-	    (uint32_t)(sz / ADVFS_PGSZ);
+	/* The last two block numbers have another meaning in extent maps */
+	v->dev_pgs = sz / ADVFS_PGSZ >= ADVFS_PERM_HOLE_START ?
+	    ADVFS_PERM_HOLE_START : (uint32_t)(sz / ADVFS_PGSZ);
 	v->pgs = v->dev_pgs;
 	advfs_io_posix_init(&v->io, &v->fd);
 	if (vol_tru64(v)) {

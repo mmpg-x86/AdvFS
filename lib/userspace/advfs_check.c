@@ -1487,8 +1487,8 @@ check_reserved(struct ck *ck)
 			}
 		}
 		if (v->rsv[ADVFS_RSV_BMT].npages == 0 ||
-		    v->rsv[ADVFS_RSV_SBM].npages <
-		    (v->pgs + ADVFS_SBM_BITS - 1U) / ADVFS_SBM_BITS) {
+		    v->rsv[ADVFS_RSV_SBM].npages <= (v->pgs - 1U) /
+		    ADVFS_SBM_BITS) {
 			(void)prob(ck, NOFIX, "volume %u: the BMT or the "
 			    "storage bitmap is too short", v->vd);
 			ok = false;
@@ -1523,12 +1523,13 @@ static void
 load_sbm(struct ck *ck)
 {
 	advfs_sbm_page_t pg;
-	uint32_t i, p, w, b, n;
+	uint32_t i, p, w, b;
+	uint64_t n;
 
 	for (i = 0; i < ck->dom->nvol; i++) {
 		struct volst *s = &ck->vol[i];
 
-		for (p = 0; p * ADVFS_SBM_BITS < s->pgs; p++) {
+		for (p = 0; p <= (s->pgs - 1U) / ADVFS_SBM_BITS; p++) {
 			if (advfs_rsv_read(ck->dom, s->vd, ADVFS_RSV_SBM, p,
 			    &pg) != ADVFS_E_OK) {
 				io_error(ck, s->vd, "storage bitmap page", p);
@@ -1540,9 +1541,11 @@ load_sbm(struct ck *ck)
 				uint32_t v = ADVFS_R32(pg.map[w]);
 
 				for (b = 0; v != 0; b++, v >>= 1) {
-					n = p * ADVFS_SBM_BITS + w * 32U + b;
+					n = (uint64_t)p * ADVFS_SBM_BITS +
+					    w * 32U + b;
 					if ((v & 1U) && n < s->pgs)
-						bit_set(s->sbm, n);
+						bit_set(s->sbm,
+						    (uint32_t)n);
 				}
 			}
 		}
