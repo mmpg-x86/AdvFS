@@ -594,6 +594,26 @@ test_no_root(void)
 		advfs_dom_close(&dom);
 	}
 
+	/* The copy of the root on volume 2 */
+	for (i = 0; i < 2U; i++) {
+		CHECK(sh("cp v.img u.img && cp u2.img w2.img && "
+		    ZERO_ROOT("w2.img", "64", "2048")) == 0);
+		CHECK(i == 0 || sh(ZERO_ROOT("u.img", "64", "2048")) == 0);
+		CHECK(sh("cp u.img w.img && cp w2.img w3.img") == 0);
+		CHECK(fsck("u.img w2.img") == 4);
+		CHECK(fsck("-y u.img w2.img") == (i == 0 ? 1 : 4));
+		if (i == 0) {
+			CHECK(strstr(out, "volume 2: its copy") != NULL);
+			CHECK(fsck("u.img w2.img") == 0);
+			CHECK(sh("cmp -s w2.img w3.img") == 1);
+		} else {
+			/* Nobody knows the uuid any more */
+			CHECK(strstr(out, "no other volume has a good one") !=
+			    NULL);
+			CHECK(sh("cmp u.img w.img && cmp w2.img w3.img") == 0);
+		}
+	}
+
 	/* Only the magic number and the entry of volume 2 are lost.  The number
 	 * of volumes in the root is still right. */
 	CHECK(sh("cp v.img u.img && " ZERO_ROOT("u.img", "4", "32768")) == 0);

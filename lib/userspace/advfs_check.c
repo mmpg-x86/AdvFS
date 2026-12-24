@@ -1253,8 +1253,8 @@ not_given(struct ck *ck, uint32_t vd)
  * The index of a volume that has mcells of files here and that was not given,
  * or 0.  An mcell is where the tag directory or another mcell says.  Nothing
  * was checked by now, so this also looks at damaged pages; a free mcell has no
- * tag.  VD_UNKNOWN: a part of the tag directory is missing.  A page that
- * cannot be read is reported later, and then nothing is written.
+ * tag.  VD_UNKNOWN: a part of the tag directory is missing.  After a read
+ * error nothing is written.
  */
 static uint32_t
 volume_missing(struct ck *ck)
@@ -1268,8 +1268,10 @@ volume_missing(struct ck *ck)
 		rc = advfs_rsv_read(ck->dom, 1, ADVFS_RSV_TAGDIR, p, &td);
 		if (rc == ADVFS_E_CORRUPT)
 			return VD_UNKNOWN;
-		if (rc != ADVFS_E_OK)
+		if (rc != ADVFS_E_OK) {
+			io_error(ck, 1, "tag directory page", p);
 			continue;
+		}
 		for (k = p == 0 ? 1U : 0U; k < ADVFS_TD_TAGS_PG; k++) {
 			vd = ADVFS_R16(td.tMapA[k].u.inuse.vdIndex);
 			if ((ADVFS_R16(td.tMapA[k].u.inuse.seqNo) &
@@ -1281,8 +1283,11 @@ volume_missing(struct ck *ck)
 		const advfs_volume_t *v = &ck->dom->vol[i];
 
 		for (p = 0; p < v->rsv[ADVFS_RSV_BMT].npages; p++) {
-			if (advfs_rsv_read(ck->dom, v->vd, ADVFS_RSV_BMT, p,
-			    &pg) != ADVFS_E_OK)
+			rc = advfs_rsv_read(ck->dom, v->vd, ADVFS_RSV_BMT, p,
+			    &pg);
+			if (rc == ADVFS_E_IO)
+				io_error(ck, v->vd, "BMT page", p);
+			if (rc != ADVFS_E_OK)
 				continue;
 			for (k = 0; k < ADVFS_BSPG_CELLS; k++) {
 				const advfs_mcell_t *mc = &pg.bsMCA[k];
@@ -1354,6 +1359,22 @@ root_make(struct ck *ck, uint8_t *buf, advfs_domain_root_t *dr)
 			return false;
 		}
 	}
+	/* All volumes have the same uuid, or they are not mounted together */
+	for (i = 0; da != NULL && i < ck->dom->nvol && !uuid; i++) {
+		w = &ck->dom->vol[i];
+		if (w->vd == 1 || advfs_dom_read(ck->dom, w->vd,
+		    MSFS_FAKE_SB_BLK, other) != ADVFS_E_OK)
+			continue;
+		memcpy(&dr2, other, sizeof(dr2));
+		uuid = advfs_domain_root_validate(&dr2) == ADVFS_E_OK &&
+		    memcmp(&dr2.domain_id, &id, sizeof(id)) == 0;
+	}
+	if (da != NULL && !uuid && ck->dom->nvol > 1) {
+		(void)prob(ck, NOFIX, "the domain root is missing, and no "
+		    "other volume has a good one");
+		ck->res->fatal = true;
+		return false;
+	}
 	if (!prob(ck, da != NULL ? RISK : NOFIX, "the domain root is missing, "
 	    "the volume cannot be mounted"))
 		return false;
@@ -1376,21 +1397,11 @@ root_make(struct ck *ck, uint8_t *buf, advfs_domain_root_t *dr)
 	dr->domain_id = id;
 	dr->rbmt_blk = ADVFS_W32(MSFS_RESERVED_BLKS);
 
-	/* All volumes have the same uuid.  Without others any will do, but not
-	 * another one each time. */
-	for (i = 0; i < ck->dom->nvol && !uuid; i++) {
-		w = &ck->dom->vol[i];
-		if (w->vd == 1 || advfs_dom_read(ck->dom, w->vd,
-		    MSFS_FAKE_SB_BLK, other) != ADVFS_E_OK)
-			continue;
-		memcpy(&dr2, other, sizeof(dr2));
-		uuid = advfs_domain_root_validate(&dr2) == ADVFS_E_OK &&
-		    memcmp(&dr2.domain_id, &id, sizeof(id)) == 0;
-		if (uuid)
-			memcpy(&dr->domain_uuid, &dr2.domain_uuid,
-			    sizeof(dr->domain_uuid));
-	}
-	if (!uuid) {
+	/* Without others any uuid will do, but not another one each time */
+	if (uuid) {
+		memcpy(&dr->domain_uuid, &dr2.domain_uuid,
+		    sizeof(dr->domain_uuid));
+	} else {
 		crc = ADVFS_W32(advfs_crc32c(&id, sizeof(id)));
 		memcpy(&dr->domain_uuid, &id, sizeof(id));
 		memcpy((uint8_t *)&dr->domain_uuid + 8, &crc, sizeof(crc));
@@ -1587,6 +1598,45 @@ out:
 	if (changed)
 		done(ck, advfs_dom_write(ck->dom, 1, MSFS_FAKE_SB_BLK, buf),
 		    "writing the superblock");
+}
+
+/* The module mounts a volume only with a domain root that has the uuid of that
+ * on volume 1.  The number of volumes in it can be an old one. */
+static void
+check_roots(struct ck *ck)
+{
+	advfs_domain_root_t dr, dr2;
+	uint8_t buf[ADVFS_PGSZ];
+	const advfs_volume_t *v;
+	uint32_t i, magic;
+	bool valid;
+
+	if (advfs_dom_read(ck->dom, 1, MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
+		return;		/* reported already */
+	memcpy(&dr, buf, sizeof(dr));
+	if (advfs_domain_root_validate(&dr) != ADVFS_E_OK)
+		return;
+	for (i = 0; i < ck->dom->nvol; i++) {
+		v = &ck->dom->vol[i];
+		if (v->vd == 1 || !advfs_vol_member(ck->dom, v,
+		    &dr.domain_id) || advfs_dom_read(ck->dom, v->vd,
+		    MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
+			continue;
+		memcpy(&dr2, buf, sizeof(dr2));
+		valid = advfs_domain_root_validate(&dr2) == ADVFS_E_OK;
+		if (valid && memcmp(&dr2.domain_uuid, &dr.domain_uuid,
+		    sizeof(dr.domain_uuid)) == 0)
+			continue;
+		if (!prob(ck, valid ? RISK : SAFE, "volume %u: its copy of the "
+		    "domain root is %s, so it cannot be mounted", v->vd,
+		    valid ? "that of another domain" : "damaged"))
+			continue;
+		magic = ADVFS_W32(MSFS_MAGIC);
+		memcpy(buf, &dr, sizeof(dr));
+		memcpy(buf + MSFS_MAGIC_OFFSET, &magic, sizeof(magic));
+		done(ck, advfs_dom_write(ck->dom, v->vd, MSFS_FAKE_SB_BLK,
+		    buf), "writing the superblock");
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -3380,6 +3430,9 @@ check_round(struct ck *ck)
 		ck->res->fatal = true;
 		return;
 	}
+	if (ck->res->fatal)
+		return;
+	check_roots(ck);
 	load_sbm(ck);
 	check_bmt_headers(ck);
 	find_homes(ck);
