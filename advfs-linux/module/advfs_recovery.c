@@ -757,6 +757,10 @@ int advfs_recovery(struct advfs_sb_info *sbi)
 		goto fail;
 	}
 
+	err = advfs_meta_check_maps(sbi);
+	if (err)
+		goto fail;
+
 	/* Finalize: checkpoint log + rebuild SBM */
 	err = advfs_recovery_finalize(sbi, scan.highest_lsn);
 	if (err)

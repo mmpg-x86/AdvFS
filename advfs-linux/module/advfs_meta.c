@@ -81,6 +81,7 @@ int advfs_meta_init_run(struct advfs_meta_file *mf, uint32_t vd_index,
 	map->e[1] = (advfs_kern_extent_t){ pages, ADVFS_XTNT_TERM, vd_index };
 	meta_publish(mf, map);
 	mf->scanned = mf->hint = mf->nfree = 0;
+	mf->partial = false;
 	return 0;
 }
 
@@ -129,7 +130,15 @@ static int meta_cell(advfs_bmt_page_t *rbmt, uint32_t cell, bool primary,
 	return 0;
 }
 
-/* Read the map that starts in cell of rbmt, RBMT page 0 of vol */
+/*
+ * Read the map that starts in cell of rbmt, RBMT page 0 of vol.
+ *
+ * After a crash a cell can be linked that is not on disk yet: half a page is
+ * written at a time. The journal has it then, but replay needs the maps. So a
+ * map ends at the first thing in it that is wrong, which is where it ended
+ * before it was made longer, and is partial. advfs_meta_check_maps() has the
+ * last word after the replay.
+ */
 static int meta_load(struct advfs_volume *vol, advfs_bmt_page_t *rbmt,
     uint32_t cell, struct advfs_meta_file *mf)
 {
@@ -138,6 +147,7 @@ static int meta_load(struct advfs_volume *vol, advfs_bmt_page_t *rbmt,
 	struct advfs_xt_map *map;
 	struct meta_xtnts mx;
 	uint32_t depth = 0, n = 0, i, cur = cell;
+	bool partial = false;
 
 	if (vol->vd_blk_cnt && vol->vd_blk_cnt < limit)
 		limit = vol->vd_blk_cnt;
@@ -149,8 +159,10 @@ static int meta_load(struct advfs_volume *vol, advfs_bmt_page_t *rbmt,
 
 	do {
 		if (depth > ADVFS_BSPG_CELLS ||
-		    meta_cell(rbmt, cur, depth == 0, &mx))
-			goto bad;
+		    meta_cell(rbmt, cur, depth == 0, &mx)) {
+			partial = true;
+			break;
+		}
 		for (i = 0; i < mx.n; i++) {
 			map->e[n].bfPage = ADVFS_R32(mx.x[i].bfPage);
 			map->e[n].vdBlk = ADVFS_R32(mx.x[i].vdBlk);
@@ -162,8 +174,7 @@ static int meta_load(struct advfs_volume *vol, advfs_bmt_page_t *rbmt,
 	} while (cur);
 
 	/* No holes, and every page is on the volume */
-	if (n < 2 || map->e[0].bfPage != 0 ||
-	    map->e[n - 1].vdBlk != ADVFS_XTNT_TERM)
+	if (n < 2 || map->e[0].bfPage != 0)
 		goto bad;
 	for (i = 0; i + 1 < n; i++) {
 		uint32_t start = map->e[i].bfPage;
@@ -172,11 +183,18 @@ static int meta_load(struct advfs_volume *vol, advfs_bmt_page_t *rbmt,
 		if (end <= start || end > META_MAX_PAGES ||
 		    !advfs_vdblk_mapped(map->e[i].vdBlk) ||
 		    (uint64_t)map->e[i].vdBlk + (end - start) > limit)
-			goto bad;
+			break;
 	}
-	map->count = n;
+	/* i is now the entry that has to be the end */
+	if (i + 1 < n || map->e[i].vdBlk != ADVFS_XTNT_TERM)
+		partial = true;
+	if (!i)
+		goto bad;
+	map->e[i].vdBlk = ADVFS_XTNT_TERM;
+	map->count = i + 1;
 	meta_publish(mf, map);
 	mf->scanned = mf->hint = mf->nfree = 0;
+	mf->partial = partial;
 	return 0;
 bad:
 	kvfree(map);
@@ -192,6 +210,27 @@ int advfs_meta_load_tagdir(struct advfs_sb_info *sbi, advfs_bmt_page_t *rbmt)
 {
 	return meta_load(advfs_tagdir_vol(sbi), rbmt, RBMT_CELL_TAGDIR,
 	    &sbi->tagdir);
+}
+
+/* After the replay, if there was one: all maps have to be whole */
+int advfs_meta_check_maps(struct advfs_sb_info *sbi)
+{
+	uint32_t i;
+
+	if (sbi->tagdir.partial) {
+		advfs_err(sbi->sb, "damaged extent map of the tag directory\n");
+		return -EUCLEAN;
+	}
+	for (i = 0; i < sbi->max_vd_index; i++) {
+		const struct advfs_volume *vol = &sbi->vols[i];
+
+		if (vol->state != ADVFS_VDS_UNUSED && vol->bmt.partial) {
+			advfs_err(sbi->sb, "damaged extent map of the BMT of volume %u\n",
+			    vol->vd_index);
+			return -EUCLEAN;
+		}
+	}
+	return 0;
 }
 
 /* ------------------------------------------------------------------ */

@@ -359,7 +359,7 @@ static uint32_t advfs_cut_from(struct advfs_inode_info *ii, uint32_t first,
 	const struct advfs_xt_map *map = advfs_xt_locked(ii);
 	uint32_t i;
 
-	if (!map || map->count > ADVFS_STEP_XTNTS)
+	if (!map || !map->count || map->count > ADVFS_STEP_XTNTS)
 		return first;
 
 	for (i = map->count - 1; i-- > 0; ) {
@@ -491,12 +491,14 @@ void advfs_evict_inode(struct inode *inode)
 
 	if (!inode->i_nlink && !is_bad_inode(inode) &&
 	    !advfs_is_shutdown(sb)) {
-		int err;
+		int err = -EROFS;
 
 		/* The last user of a deleted file can go away at any time,
 		 * also while the filesystem is frozen */
 		sb_start_intwrite(sb);
-		err = advfs_delete_inode(inode);
+		/* Read-only: after an emergency remount */
+		if (!sb_rdonly(sb))
+			err = advfs_delete_inode(inode);
 		sb_end_intwrite(sb);
 		if (err) {
 			WRITE_ONCE(sbi->orphans, true);
@@ -2387,9 +2389,12 @@ static int advfs_xt_check(struct advfs_sb_info *sbi,
 			return -EUCLEAN;
 		if (!advfs_vdblk_mapped(e->vdBlk) || e[1].bfPage == e->bfPage)
 			continue;
+		/* The RBMT is right after the reserved blocks */
 		vol = advfs_extent_volume(sbi, e->vdIndex);
-		if (!vol || (vol->total_clusters && (uint64_t)e->vdBlk +
-		    (e[1].bfPage - e->bfPage) > vol->total_clusters))
+		if (!vol || e->vdBlk <= MSFS_RESERVED_BLKS ||
+		    (uint64_t)e->vdBlk + (e[1].bfPage - e->bfPage) >
+		    (vol->total_clusters ? :
+		     bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ))
 			return -EUCLEAN;
 	}
 	return 0;
@@ -2850,7 +2855,8 @@ struct inode *advfs_iget_unlinked(struct super_block *sb, advfs_tag_t tag)
 int advfs_delete_orphans(struct super_block *sb)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	uint32_t page, slot, found = 0;
+	const struct advfs_volume *bmt_vol = NULL;
+	uint32_t page, slot, found = 0, bmt_page = 0;
 	advfs_tdir_pg_t *tdir;
 	advfs_bmt_page_t *bmt;
 	bool again = false;
@@ -2870,6 +2876,7 @@ int advfs_delete_orphans(struct super_block *sb)
 		err = advfs_tagdir_get(sbi, page, tdir);
 		if (err)
 			break;
+		cond_resched();
 
 		for (slot = 1; slot < ADVFS_TD_TAGS_PG; slot++) {
 			const advfs_tag_record_t *tr = &tdir->tMapA[slot];
@@ -2891,11 +2898,18 @@ int advfs_delete_orphans(struct super_block *sb)
 			    ADVFS_R16(tr->u.inuse.vdIndex));
 			if (!vol)
 				continue;
-			ret = advfs_bmt_get(vol, mcid.page, bmt);
-			if (ret == -EIO)
-				again = true;
-			if (ret ||
-			    ADVFS_R32(bmt->bsMCA[mcid.cell].tag.num) != tag.num)
+			/* Files made one after the other share pages */
+			if (vol != bmt_vol || mcid.page != bmt_page) {
+				bmt_vol = NULL;
+				ret = advfs_bmt_get(vol, mcid.page, bmt);
+				if (ret == -EIO)
+					again = true;
+				if (ret)
+					continue;
+				bmt_vol = vol;
+				bmt_page = mcid.page;
+			}
+			if (ADVFS_R32(bmt->bsMCA[mcid.cell].tag.num) != tag.num)
 				continue;
 			fst = advfs_stat_rec(&bmt->bsMCA[mcid.cell]);
 			if (!fst || fst->advfs_st_nlink)
@@ -2915,14 +2929,16 @@ int advfs_delete_orphans(struct super_block *sb)
 			ret = S_ISDIR(inode->i_mode) ?
 			    advfs_dir_check_empty(inode) : 0;
 			if (ret) {
-				advfs_warn(sb, "directory %u has no links but names, not deleted (%d)\n",
+				again |= ret == -EIO || ret == -ENOMEM;
+				advfs_warn(sb, "directory %u has no links and is not known to be empty (%d), not deleted\n",
 				    tag.num, ret);
 				set_nlink(inode, 1);	/* or iput() would */
 				iput(inode);
 				continue;
 			}
+			found += !inode->i_nlink;
 			iput(inode);
-			found++;
+			bmt_vol = NULL;		/* it has changed */
 		}
 	}
 	if (found)

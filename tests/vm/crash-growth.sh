@@ -12,7 +12,8 @@ set -u
 MB=16
 DEV=/dev/vda LOG=/dev/vdb M=/mnt/test
 REPLAY=/xfstests/src/log-writes/replay-log
-bad=0
+RBMT=32	# its first page
+bad=0 torn_ones=0
 fail() { echo "FAIL: $*"; bad=$((bad + 1)); }
 
 # Newer versions of mkfs_advfs do not overwrite a filesystem without -F
@@ -24,6 +25,38 @@ make_files() { # first, last
 	for ((n = $1; n <= $2; n++)); do : > $M/f$n || fail "create of f$n"; done
 }
 pages() { dmesg | sed -n 's/.*tag directory: \([0-9]*\) pages.*BMT: \([0-9]*\) pages.*/\1+\2/p' | tail -n 1; }
+
+# check <image> <what is torn>: mount it, look for the files and make new ones.
+# The variables are those of scenario.
+check() {
+	local img=$1 torn=$2
+	cat "$img" > $DEV
+	dmesg -c > /dev/null
+	if ! mount -t advfs $DEV $M; then
+		fail "$name, write $e$torn: does not mount"; dmesg | grep advfs; return
+	fi
+	if dmesg | grep -q "read-only"; then
+		fail "$name, write $e$torn: mounted read-only"; dmesg | grep advfs
+	fi
+	[ "$(pages)" = "$p" ] || {
+		p=$(pages); echo "write $e$torn: $p pages"
+		gzip -1 < "$img" > "/out/${name%% *}-write$e${torn:+-torn}.img.gz"
+	}
+	synced=$(awk -v e=$e -v s="$first" '$1 < e { s = $2 } END { print s }' /tmp/synced)
+	have=$(ls $M | grep -c '^f')
+	[ "$have" -ge "$synced" ] || fail "$name, write $e$torn: $have files, $synced were synced"
+	[ "$(stat -c %F $M/f* 2>/tmp/err | grep -c 'regular')" = "$have" ] ||
+	    { fail "$name, write $e$torn: unreadable files"; head -n 3 /tmp/err; }
+	for n in 1 2 3; do echo "$n $e" > $M/new$n || fail "$name, write $e$torn: no new file"; done
+	umount $M
+	mount -t advfs $DEV $M && [ "$(cat $M/new1 $M/new2 $M/new3)" = "1 $e
+2 $e
+3 $e" ] || fail "$name, write $e$torn: new files lost"
+	umount $M
+	if ! /opt/advfs/fsck_advfs $DEV > /tmp/fsck.log 2>&1; then
+		fail "$name, write $e$torn: fsck"; grep ERR /tmp/fsck.log | head -n 5
+	fi
+}
 
 # scenario <name> <files before> <files during the recording>
 scenario() {
@@ -56,41 +89,29 @@ scenario() {
 	done < /tmp/marks
 	echo "$entries writes recorded"
 
+	dd if=/tmp/base.img of=/tmp/rbmt.old bs=8k skip=$RBMT count=1 status=none
 	p=0
 	for ((e = 1; e <= entries; e++)); do
 		$REPLAY --log $LOG --replay /tmp/base.img --start-entry $((e - 1)) --limit 1 \
 		    >/dev/null || { fail "replay of write $e"; break; }
-		cat /tmp/base.img > $DEV
-		dmesg -c > /dev/null
-		if ! mount -t advfs $DEV $M; then
-			fail "$name, write $e: does not mount"; dmesg | grep advfs; continue
+		check /tmp/base.img ""
+		# The same with only the first four sectors of the RBMT written:
+		# the cells of the maps, without the ones chained to them
+		dd if=/tmp/base.img of=/tmp/rbmt.new bs=8k skip=$RBMT count=1 status=none
+		if ! cmp -s /tmp/rbmt.new /tmp/rbmt.old; then
+			cp /tmp/base.img /tmp/torn.img
+			dd if=/tmp/rbmt.old of=/tmp/torn.img bs=512 skip=4 \
+			    seek=$((RBMT * 16 + 4)) count=12 conv=notrunc status=none
+			check /tmp/torn.img " (RBMT torn)"
+			torn_ones=$((torn_ones + 1))
 		fi
-		if dmesg | grep -q "read-only"; then
-			fail "$name, write $e: mounted read-only"; dmesg | grep advfs
-		fi
-		[ "$(pages)" = "$p" ] || {
-			p=$(pages); echo "write $e: $p pages"
-			gzip -1 < /tmp/base.img > "/out/${name%% *}-write$e.img.gz"
-		}
-		synced=$(awk -v e=$e -v s="$first" '$1 < e { s = $2 } END { print s }' /tmp/synced)
-		have=$(ls $M | grep -c '^f')
-		[ "$have" -ge "$synced" ] || fail "$name, write $e: $have files, $synced were synced"
-		[ "$(stat -c %F $M/f* 2>/tmp/err | grep -c 'regular')" = "$have" ] ||
-		    { fail "$name, write $e: unreadable files"; head -n 3 /tmp/err; }
-		for n in 1 2 3; do echo "$n $e" > $M/new$n || fail "$name, write $e: no new file"; done
-		umount $M
-		mount -t advfs $DEV $M && [ "$(cat $M/new1 $M/new2 $M/new3)" = "1 $e
-2 $e
-3 $e" ] || fail "$name, write $e: new files lost"
-		umount $M
-		if ! /opt/advfs/fsck_advfs $DEV > /tmp/fsck.log 2>&1; then
-			fail "$name, write $e: fsck"; grep ERR /tmp/fsck.log | head -n 5
-		fi
+		cp /tmp/rbmt.new /tmp/rbmt.old
 		[ $bad -lt 10 ] || { echo "too many failures"; return; }
 	done
 }
 
 scenario "BMT" 488 24
 scenario "tag directory" 950 16
-echo "$bad failures"
+[ $torn_ones -gt 0 ] || fail "no write of the RBMT seen"
+echo "$torn_ones torn writes, $bad failures"
 [ $bad = 0 ]

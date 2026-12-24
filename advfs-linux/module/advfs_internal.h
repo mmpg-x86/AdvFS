@@ -274,6 +274,7 @@ struct advfs_meta_file {
 	uint32_t		hint;		/* pages before this one have
 						 * nothing free */
 	bool			damaged;	/* cannot grow */
+	bool			partial;	/* the end is missing */
 };
 
 struct advfs_volume {
@@ -895,6 +896,7 @@ int advfs_meta_init_run(struct advfs_meta_file *mf, uint32_t vd_index,
     uint32_t blk, uint32_t pages);
 int advfs_meta_load_bmt(struct advfs_volume *vol, advfs_bmt_page_t *rbmt);
 int advfs_meta_load_tagdir(struct advfs_sb_info *sbi, advfs_bmt_page_t *rbmt);
+int advfs_meta_check_maps(struct advfs_sb_info *sbi);
 void advfs_meta_destroy(struct advfs_meta_file *mf);
 int advfs_bmt_get(struct advfs_volume *vol, uint32_t page,
     advfs_bmt_page_t *bmt);

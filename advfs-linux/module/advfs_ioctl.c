@@ -17,6 +17,7 @@
 #include <linux/writeback.h>
 #include <linux/overflow.h>
 #include <linux/mount.h>
+#include <linux/delay.h>
 
 /* Offset of mapInt[] bitmap data within an SBM page (past lgSqNm + xor_val) */
 #define ADVFS_SBM_DATA_OFF	8
@@ -539,6 +540,18 @@ advfs_domain_remove_member(struct super_block *sb, struct advfs_volume *vol)
 	return err;
 }
 
+/* -EBUSY if tag is still that of a file. Reads its page into tdir again. */
+static int advfs_tag_in_use(struct advfs_sb_info *sbi, advfs_tag_t tag,
+    advfs_tdir_pg_t *tdir)
+{
+	int err = advfs_tagdir_get(sbi, tag.num / ADVFS_TD_TAGS_PG, tdir);
+
+	if (err)
+		return err;
+	return ADVFS_R16(tdir->tMapA[tag.num % ADVFS_TD_TAGS_PG].u.inuse.seqNo)
+	    == tag.seq ? -EBUSY : 0;
+}
+
 /*
  * Move blocks of all files from src to the other volumes: as many as *budget
  * says, or everything there is if it is NULL. src must be DRAINING then, so
@@ -564,6 +577,7 @@ static int advfs_migrate(struct super_block *sb, struct advfs_volume *src,
 		for (slot = 1; slot < ADVFS_TD_TAGS_PG; slot++) {
 			struct inode *inode;
 			advfs_tag_t tag;
+			int tries = 0;
 
 			tag.num = page * ADVFS_TD_TAGS_PG + slot;
 			tag.seq = ADVFS_R16(tdir->tMapA[slot].u.inuse.seqNo);
@@ -577,12 +591,23 @@ static int advfs_migrate(struct super_block *sb, struct advfs_volume *src,
 				goto out;
 			}
 
+retry:
 			inode = advfs_iget(sb, tag);
 			if (IS_ERR(inode)) {
 				err = PTR_ERR(inode);
-				/* Deleted meanwhile */
-				if (err == -ESTALE)
+				/* Deleted meanwhile, just being made, or
+				 * without links and left for fsck. The last
+				 * one stays, and can have blocks on src. */
+				if (err == -ESTALE) {
 					err = 0;
+					if (!budget)
+						err = advfs_tag_in_use(sbi, tag,
+						    tdir);
+					if (err == -EBUSY && tries++ < 10) {
+						msleep(20);
+						goto retry;
+					}
+				}
 				/* What cannot be read may be on src */
 				if (err && !budget) {
 					advfs_err(sb, "tag %u: cannot be moved off volume %u (%d)\n",

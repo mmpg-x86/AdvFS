@@ -1003,6 +1003,10 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		sbi->journal.active = false;
 	}
 
+	err = advfs_meta_check_maps(sbi);
+	if (err && !sbi->norecovery)
+		goto err_close_volumes;
+
 	/* Look up root directory (tag 2) — read real seqNo from tag dir */
 	{
 		advfs_tdir_pg_t *tdir;

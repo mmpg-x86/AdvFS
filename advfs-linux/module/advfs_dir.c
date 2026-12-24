@@ -1913,15 +1913,22 @@ static int advfs_name_inode(struct inode *dir, struct dentry *dentry,
 		inc_nlink(dir);
 		err = advfs_log_attr(dir, &handle);
 	}
-	if (err)
+	if (err) {
+		/* Before the next transaction can start: it could be the one
+		 * that writes these inodes */
+		if (is_dir)
+			set_nlink(dir, links);
+		clear_nlink(inode);
+		ADVFS_I(inode)->dir_tag = (advfs_tag_t){ };
 		advfs_ftx_fail(sbi, &handle);
-	else
-		err = advfs_ftx_done(sbi, &handle, FTA_FS_CREATE_V1,
-		    NULL, 0, NULL, 0);
+		return err;
+	}
+	err = advfs_ftx_done(sbi, &handle, FTA_FS_CREATE_V1, NULL, 0, NULL, 0);
 	if (err) {
 		if (is_dir)
 			set_nlink(dir, links);
 		clear_nlink(inode);
+		ADVFS_I(inode)->dir_tag = (advfs_tag_t){ };
 		return err;
 	}
 	advfs_dir_changed(dir);
