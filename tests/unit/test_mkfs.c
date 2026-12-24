@@ -14,6 +14,8 @@
  *   4. Volume attributes record in RBMT
  *   5. Tag directory page (navigate via RBMT cell 2 extent)
  *   6. Default fileset entry (navigate via tagdir slot 1)
+ *   7. Arguments
+ *   8. A journal from mkfs
  *
  * Exits 0 (pass) or 1 (fail).
  */
@@ -593,6 +595,8 @@ test_group7(void)
 		"-s 99999999999999999999", "-s 17179869184g", "-s 1m",
 		"-s 64m -b 4096", "-s 64m -b 8192x", "-s 64m -f ''",
 		"-s 64m extra more",
+		"-s 64m -l 264k", "-s 64m -l 1025k", "-s 64m -l 1g",
+		"-s 64m -l x", "-s 64m -l 48m",
 		("-s 64m -f 012345678901234567890123456789"
 		    "012345678901234567890123456789")
 	};
@@ -663,6 +667,92 @@ test_group7(void)
 		close(fd);
 }
 
+/* ------------------------------------------------------------------ */
+/* Test group 8: a journal from mkfs                                  */
+/* ------------------------------------------------------------------ */
+
+/* mkfs checks the volume itself; look at the map, the pages and the end */
+static void
+test_group8(void)
+{
+	static const struct {
+		const char	*args;
+		uint32_t	 pgs;
+	} t[] = {
+		{ "-F -s 64m -l 272k", 34 },
+		{ "-F -s 64m -l 8m", 1024 },
+		/* Its bits take more than one page of the bitmap */
+		{ "-F -s 1g -l 128m", 16384 },
+	};
+	uint8_t page[ADVFS_PGSZ];
+	advfs_bmt_page_t rbmt;
+	advfs_extent_rec_t xr;
+	uint32_t blk, k, n, sbm_blk, bit;
+	advfs_sbm_page_t sbm;
+	struct stat st;
+	size_t i;
+	int fd;
+
+	fprintf(stderr, "Group 8: the journal\n");
+	for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		fd = open(TEST_IMG, O_RDWR | O_CREAT, 0600);
+		if (fd < 0 || mkfs_sh(t[i].args) != 0) {
+			fprintf(stderr, "  FAIL: %s\n", t[i].args);
+			failures++;
+			if (fd >= 0)
+				close(fd);
+			continue;
+		}
+		if (pread(fd, &rbmt, sizeof(rbmt), (off_t)MSFS_RESERVED_BLKS *
+		    ADVFS_PGSZ) != (ssize_t)sizeof(rbmt) ||
+		    fstat(fd, &st) != 0) {
+			check_fail("cannot read the RBMT");
+			close(fd);
+			continue;
+		}
+		memcpy(&xr, rbmt.bsMCA[3].bsMR0 + sizeof(advfs_mcell_rec_t),
+		    sizeof(xr));
+		blk = ADVFS_R32(xr.firstXtnt.bsXA[0].vdBlk);
+		n = ADVFS_R32(xr.firstXtnt.bsXA[1].bfPage);
+		if (ADVFS_R16(xr.firstXtnt.xCnt) != 2 || n != t[i].pgs ||
+		    ((off_t)blk + n) * ADVFS_PGSZ > st.st_size)
+			check_fail("wrong map of the journal");
+		for (k = 0; k < n; k++) {
+			if (pread(fd, page, sizeof(page), ((off_t)blk + k) *
+			    ADVFS_PGSZ) != (ssize_t)sizeof(page) ||
+			    page[0] != 0 ||
+			    memcmp(page, page + 1, sizeof(page) - 1U) != 0) {
+				check_fail("the journal is not empty");
+				break;
+			}
+		}
+		/* All its blocks are allocated, and the one behind is not */
+		memcpy(&xr, rbmt.bsMCA[1].bsMR0 + sizeof(advfs_mcell_rec_t),
+		    sizeof(xr));
+		sbm_blk = ADVFS_R32(xr.firstXtnt.bsXA[0].vdBlk);
+		for (k = blk; k <= blk + n; k++) {
+			if ((k == blk || k % ADVFS_SBM_BITS == 0) &&
+			    pread(fd, &sbm, sizeof(sbm), ((off_t)sbm_blk +
+			    k / ADVFS_SBM_BITS) * ADVFS_PGSZ) !=
+			    (ssize_t)sizeof(sbm)) {
+				check_fail("cannot read the storage bitmap");
+				break;
+			}
+			bit = k % ADVFS_SBM_BITS;
+			if (((ADVFS_R32(sbm.map[bit / 32U]) >>
+			    (bit % 32U)) & 1U) != (k < blk + n)) {
+				check_fail("wrong bits for the journal");
+				break;
+			}
+		}
+		if (i == 2 && blk / ADVFS_SBM_BITS ==
+		    (blk + n - 1U) / ADVFS_SBM_BITS)
+			check_fail("the bits are all on one page");
+		close(fd);
+	}
+	unlink(TEST_IMG);
+}
+
 int
 main(void)
 {
@@ -703,6 +793,7 @@ done:
 	if (fd >= 0)
 		close(fd);
 	test_group7();
+	test_group8();
 	unlink(TEST_IMG);
 
 	if (failures == 0) {

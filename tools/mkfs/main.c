@@ -3,11 +3,13 @@
 /*
  * mkfs_advfs -- create a single-volume AdvFS ODS v4 image
  *
- * Usage: mkfs_advfs [-F] [-s size[kmgt]] [-f fileset] <device|image>
+ * Usage: mkfs_advfs [-F] [-s size[kmgt]] [-l size[kmgt]] [-f fileset]
+ *                   <device|image>
  *
  * Without -s the volume takes the whole device, or the size that the image
  * has.  Only blocks of 8192 bytes exist, so -b takes nothing else.  The
  * on-disk format has no place for a domain name: -d is accepted and ignored.
+ * Without -l there is no journal yet: the first mount for writing makes one.
  * On a terminal mkfs_advfs asks before it overwrites data, unless -F is given.
  *
  * Implements the V4 disk initialisation sequence from:
@@ -75,6 +77,13 @@
 
 /* Default log size pages (ADVFS_LOG_DEF_PGS) */
 #define MK_LOG_DEF_PGS		ADVFS_LOG_DEF_PGS
+
+/*
+ * What the kernel takes: its largest transaction, a commit record and one page
+ * more (LOG_MIN_PAGES and LOG_MAX_PAGES in advfs_log.c)
+ */
+#define MK_LOG_MIN_PGS		34U
+#define MK_LOG_MAX_PGS		65536U
 
 /* Default bmtXtntPgs minimum (BS_BMT_XPND_PGS = 128 in bs_bmt.h) */
 #define MK_BMT_XPND_PGS		128U
@@ -230,10 +239,12 @@ typedef struct mk_layout {
 	uint32_t sbm_first;
 	uint32_t sbm_blks;
 	uint32_t sbm_pgs;
+	uint32_t log_first;	/* behind the SBM */
+	uint32_t log_pgs;	/* 0: the first mount makes the journal */
 } mk_layout_t;
 
 static void
-mk_compute_layout(uint32_t vd_blk_cnt, mk_layout_t *L)
+mk_compute_layout(uint32_t vd_blk_cnt, uint32_t log_pgs, mk_layout_t *L)
 {
 	uint32_t num_clusters, sbm_pgs;
 
@@ -278,6 +289,9 @@ mk_compute_layout(uint32_t vd_blk_cnt, mk_layout_t *L)
 		sbm_pgs = 1U;
 	L->sbm_pgs  = sbm_pgs;
 	L->sbm_blks = mk_roundup(ADVFS_PGSZ_IN_BLKS * sbm_pgs, MK_STG_CLUSTER);
+
+	L->log_first = L->sbm_first + L->sbm_blks;
+	L->log_pgs = log_pgs;
 }
 
 /* ------------------------------------------------------------------ */
@@ -456,7 +470,7 @@ write_rbmt(advfs_io_ops_t *io, const mk_layout_t *L,
 	xr->firstXtnt.bsXA[1].bfPage = MK_INIT_TAGDIR_PGS;
 	xr->firstXtnt.bsXA[1].vdBlk  = ADVFS_XTNT_TERM;
 
-	/* ---- Cell 3: BFM_FTXLOG (no storage) ------------------------- */
+	/* ---- Cell 3: BFM_FTXLOG -------------------------------------- */
 	mc = &page.bsMCA[3];
 	mc->tag.num      = MK_RSVD_TAG_NUM(1);
 	mc->tag.seq      = 3;
@@ -472,6 +486,12 @@ write_rbmt(advfs_io_ops_t *io, const mk_layout_t *L,
 	xr->firstXtnt.xCnt    = 1;
 	xr->firstXtnt.bsXA[0].bfPage = 0;
 	xr->firstXtnt.bsXA[0].vdBlk  = ADVFS_XTNT_TERM;
+	if (L->log_pgs > 0) {
+		xr->firstXtnt.xCnt    = 2;
+		xr->firstXtnt.bsXA[0].vdBlk  = L->log_first;
+		xr->firstXtnt.bsXA[1].bfPage = L->log_pgs;
+		xr->firstXtnt.bsXA[1].vdBlk  = ADVFS_XTNT_TERM;
+	}
 
 	/* ---- Cell 4: BFM_BMT ----------------------------------------- */
 	mc = &page.bsMCA[4];
@@ -557,7 +577,7 @@ write_rbmt(advfs_io_ops_t *io, const mk_layout_t *L,
 	dm->bfSetDirTag.seq    = 2;
 	dm->ftxLogTag.num      = MK_RSVD_TAG_NUM(1);
 	dm->ftxLogTag.seq      = 3;
-	dm->ftxLogPgs          = MK_LOG_DEF_PGS;
+	dm->ftxLogPgs          = L->log_pgs > 0 ? L->log_pgs : MK_LOG_DEF_PGS;
 
 	/* ---- Cell 27: RBMT_RSVD_CELL (not on free list) -------------- */
 	mc = &page.bsMCA[MK_RBMT_RSVD_CELL];
@@ -1025,8 +1045,8 @@ write_sbm(advfs_io_ops_t *io, const mk_layout_t *L)
 	first_bits = MSFS_RESERVED_BLKS + L->rbmt_blks + L->bmt_blks +
 	    L->boot_blks + L->tag_blks + L->rootdir_blks;
 
-	/* second range: SBM itself (preallocBlks=0) */
-	second_bits    = L->sbm_blks;
+	/* second range: SBM itself (preallocBlks=0), and the journal */
+	second_bits    = L->sbm_blks + L->log_pgs;
 	sbm_first_page = L->sbm_first / ADVFS_SBM_BITS;
 	sbm_first_bit  = L->sbm_first % ADVFS_SBM_BITS;
 
@@ -1064,6 +1084,30 @@ write_sbm(advfs_io_ops_t *io, const mk_layout_t *L)
 		if (io->read(io->ctx, off, &verify, sizeof(verify)) != 0 ||
 		    memcmp(&page, &verify, sizeof(page)) != 0) {
 			fprintf(stderr, "mkfs_advfs: read-back SBM page %u\n",
+			    pg);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* write_log -- an empty journal: only zeros, as the kernel makes it   */
+/* ------------------------------------------------------------------ */
+static int
+write_log(advfs_io_ops_t *io, const mk_layout_t *L)
+{
+	uint8_t page[ADVFS_PGSZ], verify[ADVFS_PGSZ];
+	uint64_t off;
+	uint32_t pg;
+
+	memset(page, 0, sizeof(page));
+	for (pg = 0; pg < L->log_pgs; pg++) {
+		off = (uint64_t)(L->log_first + pg) * ADVFS_PGSZ;
+		if (io->write(io->ctx, off, page, sizeof(page)) != 0 ||
+		    io->read(io->ctx, off, verify, sizeof(verify)) != 0 ||
+		    memcmp(page, verify, sizeof(page)) != 0) {
+			fprintf(stderr, "mkfs_advfs: write journal page %u\n",
 			    pg);
 			return -1;
 		}
@@ -1496,10 +1540,12 @@ static int
 usage(void)
 {
 	fprintf(stderr,
-	    "usage: mkfs_advfs [-F] [-s size[kmgt]] [-f fileset] "
-	    "<device|image>\n"
+	    "usage: mkfs_advfs [-F] [-s size[kmgt]] [-l size[kmgt]] "
+	    "[-f fileset] <device|image>\n"
 	    "  -F  overwrite whatever is there, without asking\n"
 	    "  -s  size, by default that of the device or the image\n"
+	    "  -l  size of the journal, 272k to 512m; without it the first "
+	    "mount makes one\n"
 	    "  -f  name of the fileset (default)\n"
 	    "  -b 8192 and -d <domain> are accepted, but change nothing\n");
 	return 1;
@@ -1512,6 +1558,8 @@ main(int argc, char *argv[])
 	const char *domain_name = "default";
 	const char *fileset_name = "default";
 	uint64_t    img_size    = 0;
+	uint64_t    log_size    = 0;
+	uint64_t    min_pgs;
 	uint32_t    vd_blk_cnt  = 0;
 	int         fd = -1;
 	int         opt;
@@ -1524,13 +1572,25 @@ main(int argc, char *argv[])
 	advfs_uuid_t      dom_uuid;
 	struct timeval    tv;
 
-	while ((opt = getopt(argc, argv, "Fs:b:d:f:")) != -1) {
+	while ((opt = getopt(argc, argv, "Fs:l:b:d:f:")) != -1) {
 		switch (opt) {
 		case 's':
 			img_size = parse_size(optarg);
 			if (img_size == 0) {
 				fprintf(stderr, "mkfs_advfs: \"%s\" is not a "
 				    "size\n", optarg);
+				return 1;
+			}
+			break;
+		case 'l':
+			log_size = parse_size(optarg);
+			if (log_size % ADVFS_PGSZ != 0 ||
+			    log_size / ADVFS_PGSZ < MK_LOG_MIN_PGS ||
+			    log_size / ADVFS_PGSZ > MK_LOG_MAX_PGS) {
+				fprintf(stderr, "mkfs_advfs: a journal has "
+				    "%u to %u pages of %u bytes\n",
+				    MK_LOG_MIN_PGS, MK_LOG_MAX_PGS,
+				    (unsigned)ADVFS_PGSZ);
 				return 1;
 			}
 			break;
@@ -1589,10 +1649,15 @@ main(int argc, char *argv[])
 		goto refused;
 	}
 	vd_blk_cnt = (uint32_t)(img_size / ADVFS_PGSZ);
-	mk_compute_layout(vd_blk_cnt, &layout);
-	if (vd_blk_cnt < layout.sbm_first + layout.sbm_pgs) {
+	mk_compute_layout(vd_blk_cnt, (uint32_t)(log_size / ADVFS_PGSZ),
+	    &layout);
+	min_pgs = layout.log_pgs > 0 ?
+	    (uint64_t)layout.log_first + layout.log_pgs :
+	    (uint64_t)layout.sbm_first + layout.sbm_pgs;
+	if (vd_blk_cnt < min_pgs) {
 		fprintf(stderr, "mkfs_advfs: size too small for the metadata "
-		    "(min %u pages)\n", layout.sbm_first + layout.sbm_pgs);
+		    "%s(min %llu pages)\n", layout.log_pgs > 0 ?
+		    "and the journal " : "", (unsigned long long)min_pgs);
 		goto refused;
 	}
 
@@ -1611,12 +1676,13 @@ main(int argc, char *argv[])
 	dom_id.tv_usec = (int32_t)tv.tv_usec;
 
 	/*
-	 * The superblock comes last: without it nothing mounts a volume that
-	 * is not complete.
+	 * The blocks can hold the journal of an earlier volume, so it has to
+	 * be empty before the RBMT points to it.  And the superblock comes
+	 * last: without it nothing mounts a volume that is not complete.
 	 */
 	if (is_blk && wipe_signatures(&io, fd, vd_blk_cnt) != 0)
 		{ rc = 1; goto done; }
-	if (flush(&io) != 0)
+	if (write_log(&io, &layout) != 0 || flush(&io) != 0)
 		{ rc = 1; goto done; }
 	if (write_rbmt(&io, &layout, &dom_id) != 0)
 		{ rc = 1; goto done; }
@@ -1628,7 +1694,6 @@ main(int argc, char *argv[])
 		{ rc = 1; goto done; }
 	if (write_sbm(&io, &layout) != 0)
 		{ rc = 1; goto done; }
-
 	make_fake_sb(sb, &layout, &dom_id, &dom_uuid);
 	if (flush(&io) != 0 || check_volume(fd, img_path, sb) != 0 ||
 	    write_fake_sb(&io, &layout, sb) != 0 || flush(&io) != 0)
