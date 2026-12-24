@@ -18,7 +18,7 @@ REPLAY_PATH      ?= $(abspath ../../tools/advfs-replay/advfs-replay)
 IMAGES_DIR       ?= $(abspath ../images)
 TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_replay test_layout test_corrupt \
-                    test_lib test_regress_001 test_bmtr_fs_stat
+                    test_lib test_regress_001 test_bmtr_fs_stat test_dom
 
 .PHONY: check clean all fixtures
 
@@ -93,6 +93,9 @@ test_regress_001: test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
 
 test_bmtr_fs_stat: test_bmtr_fs_stat.c
 	$(CC) $(CFLAGS) -o $@ test_bmtr_fs_stat.c
+
+test_dom: test_dom.c $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -o $@ test_dom.c $(LIBU) $(LIBA)
 
 $(LIBA):
 	$(MAKE) -C ../../lib/advfs CC=$(CC)

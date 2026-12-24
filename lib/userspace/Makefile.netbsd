@@ -4,9 +4,9 @@
 
 LIB=	advfs_userspace
 
-SRCS=	advfs_io_posix.c
+SRCS=	advfs_io_posix.c advfs_dom.c
 
-INCS=	include/advfs_io_posix.h
+INCS=	include/advfs_io_posix.h include/advfs_dom.h
 
 INCSDIR= /usr/include/advfs
 
