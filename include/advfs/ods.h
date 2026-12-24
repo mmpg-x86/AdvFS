@@ -63,6 +63,8 @@
 #define ADVFS_BSR_XTRA_XTNTS	5   /* extra extent records */
 #define ADVFS_BSR_BFS_ATTR	8   /* fileset attributes (advfs_fileset_entry_t) */
 #define ADVFS_BSR_DMN_MATTR	15  /* domain mutable attributes */
+#define ADVFS_BSR_PROPLIST_HEAD	19  /* property list entry (advfs_pl_head_t) */
+#define ADVFS_BSR_PROPLIST_DATA	20  /* more of an entry (advfs_pl_data_t) */
 #define ADVFS_BSR_MAX		23  /* highest defined record type */
 
 /* BMT page / mcell geometry */
@@ -173,6 +175,45 @@ typedef struct advfs_mcell {
 } __attribute__((packed)) advfs_mcell_t;
 /* was: bsMCT / bsMC */
 ADVFS_STATIC_ASSERT(sizeof(advfs_mcell_t) == 292, advfs_mcell_sz);
+
+/* ------------------------------------------------------------------ */
+/* Property lists, the extended attributes of AdvFS                    */
+/*    was: bsPropListHeadT, bsPropListPageT in bs_ods.h                */
+/* ------------------------------------------------------------------ */
+/*
+ * An entry is its name, with the NUL, and its value, each padded with zeros to
+ * a multiple of 8 bytes. One of up to ADVFS_PL_SMALL bytes is in a head record
+ * of just that size. For a longer one the head record has the size
+ * ADVFS_PL_REC, and data records of the same size follow it in the next mcells
+ * of the chain that starts with nextMCId of the primary mcell. The sizes are
+ * without the advfs_mcell_rec_t.
+ */
+#define ADVFS_PL_REC		(ADVFS_BSC_R_SZ - 2 * 4)
+#define ADVFS_PL_SMALL		(ADVFS_PL_REC / 2)
+#define ADVFS_PL_NAME_MAX	255		/* with the NUL */
+#define ADVFS_PL_ENTRY_MAX	(256 + 1292)	/* padded name and value */
+
+/* flags */
+#define ADVFS_PL_LARGE		0x0100000000000000ULL	/* has data records */
+#define ADVFS_PL_DELETED	0x0200000000000000ULL
+#define ADVFS_PL_PAGE		0x0400000000000000ULL	/* never written */
+
+typedef struct advfs_pl_head {
+	uint64_t flags;		/* off  0: ADVFS_PL_* */
+	uint32_t pl_num;	/* off  8: number of the entry in the file */
+	uint32_t spare;		/* off 12 */
+	uint32_t namelen;	/* off 16: with the NUL */
+	uint32_t valuelen;	/* off 20 */
+	uint8_t  buffer[];	/* off 24 */
+} __attribute__((packed)) advfs_pl_head_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_pl_head_t) == 24, advfs_pl_head_sz);
+
+typedef struct advfs_pl_data {
+	uint32_t pl_num;	/* off 0: as in the head */
+	uint32_t pl_seg;	/* off 4: 0 for the first data record */
+	uint8_t  buffer[];	/* off 8 */
+} __attribute__((packed)) advfs_pl_data_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_pl_data_t) == 8, advfs_pl_data_sz);
 
 /* ------------------------------------------------------------------ */
 /* 3. advfs_bmt_page_t -- one 8192-byte BMT page                      */

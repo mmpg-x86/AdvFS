@@ -550,6 +550,10 @@ struct advfs_inode_info {
 	 * from one with a damaged link count. */
 	advfs_tag_t          dir_tag;
 
+	/* The mcells with the extended attributes. Taken before the
+	 * transaction, and never together with xt_lock. */
+	struct rw_semaphore  xattr_sem;
+
 	struct inode         vfs_inode;	/* MUST be last */
 };
 
@@ -662,6 +666,9 @@ int advfs_mcell_alloc(struct super_block *sb,
 int advfs_mcell_alloc_xtra(struct super_block *sb,
     struct advfs_ftx_handle *parent,
     advfs_tag_t tag, advfs_mcell_id_t *mcid_out);
+int advfs_mcell_alloc_rec(struct super_block *sb,
+    struct advfs_ftx_handle *parent, advfs_tag_t tag,
+    const advfs_mcell_t *from, advfs_mcell_id_t *mcid_out);
 int advfs_mcell_free(struct super_block *sb,
     struct advfs_ftx_handle *parent, advfs_mcell_id_t mcid);
 int fta_bmt_free_mcell_redo(struct super_block *sb,
@@ -701,6 +708,7 @@ int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 /* advfs_file.c */
 extern const struct inode_operations advfs_file_iops;
 extern const struct inode_operations advfs_symlink_iops;
+extern const struct inode_operations advfs_special_iops;
 extern const struct file_operations advfs_file_fops;
 extern const struct address_space_operations advfs_aops;
 
@@ -805,6 +813,7 @@ int advfs_meta_statfs(struct advfs_sb_info *sbi, uint64_t free_pages,
     uint64_t *files, uint64_t *ffree);
 int advfs_make_file_room(struct advfs_sb_info *sbi);
 int advfs_make_mcell_room(struct advfs_sb_info *sbi);
+int advfs_make_xattr_room(struct advfs_sb_info *sbi);
 int fta_rbmt_put_rec_redo(struct super_block *sb, const void *rec,
     uint32_t len);
 /* Creation runs into -ENOSPC when others were faster: how often to retry */
@@ -836,6 +845,21 @@ int advfs_mcell_map_page(struct advfs_sb_info *sbi, const advfs_mcell_t *mc,
 
 /* advfs_file.c */
 int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
+
+/* advfs_xattr.c */
+/* The ACLs of a new file, from posix_acl_create() */
+struct advfs_new_acl {
+	struct posix_acl	*dfl;
+	struct posix_acl	*access;
+};
+
+extern const struct xattr_handler * const advfs_xattr_handlers[];
+ssize_t advfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
+struct posix_acl *advfs_get_acl(struct inode *inode, int type, bool rcu);
+int advfs_set_acl(advfs_idmap_t *idmap, struct dentry *dentry,
+    struct posix_acl *acl, int type);
+int advfs_init_acl(struct inode *inode, struct advfs_new_acl *acl);
+int advfs_xattr_delete(struct inode *inode);
 
 /* advfs_iomap.c */
 int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,

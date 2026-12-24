@@ -10,6 +10,7 @@
  */
 
 #include "advfs_internal.h"
+#include <linux/posix_acl.h>
 #include <linux/exportfs.h>
 
 /* ------------------------------------------------------------------ */
@@ -762,11 +763,13 @@ int fta_bmt_free_mcell_undo(struct super_block *sb,
  * A primary mcell holds BSR_XTNTS and BMTR_FS_STAT and becomes the mcell the
  * tag directory names for the tag. Any other mcell of the file holds an empty
  * BSR_XTRA_XTNTS record and leaves the tag directory alone.
- * attr has the attributes of a primary mcell and is NULL for the others.
+ * attr has the attributes of a primary mcell and is NULL for the others. If
+ * from is given, the records and the link of the mcell come from there.
  */
 static int mcell_alloc(struct super_block *sb,
     struct advfs_ftx_handle *parent,
     advfs_tag_t tag, const struct advfs_new_attr *attr,
+    const advfs_mcell_t *from,
     advfs_mcell_id_t *mcid_out)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
@@ -823,7 +826,12 @@ static int mcell_alloc(struct super_block *sb,
 	mc->nextMCId.cell = 0;
 	mc->nextMCId.page = 0;
 
-	if (!attr) {
+	if (from) {
+		mc->nextVdIndex = from->nextVdIndex;
+		mc->nextMCId = from->nextMCId;
+		mc->linkSegment = from->linkSegment;
+		memcpy(mc->bsMR0, from->bsMR0, sizeof(mc->bsMR0));
+	} else if (!attr) {
 		advfs_mcell_rec_t hdr;
 		advfs_xtra_xt_t *xtra;
 
@@ -937,14 +945,21 @@ int advfs_mcell_alloc(struct super_block *sb,
     struct advfs_ftx_handle *parent, advfs_tag_t tag,
     const struct advfs_new_attr *attr, advfs_mcell_id_t *mcid_out)
 {
-	return mcell_alloc(sb, parent, tag, attr, mcid_out);
+	return mcell_alloc(sb, parent, tag, attr, NULL, mcid_out);
 }
 
 int advfs_mcell_alloc_xtra(struct super_block *sb,
     struct advfs_ftx_handle *parent,
     advfs_tag_t tag, advfs_mcell_id_t *mcid_out)
 {
-	return mcell_alloc(sb, parent, tag, NULL, mcid_out);
+	return mcell_alloc(sb, parent, tag, NULL, NULL, mcid_out);
+}
+
+int advfs_mcell_alloc_rec(struct super_block *sb,
+    struct advfs_ftx_handle *parent, advfs_tag_t tag,
+    const advfs_mcell_t *from, advfs_mcell_id_t *mcid_out)
+{
+	return mcell_alloc(sb, parent, tag, NULL, from, mcid_out);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1746,7 +1761,7 @@ static void advfs_new_attr_init(struct advfs_new_attr *attr,
  * deletes it, and there never is a name for something that is not complete.
  */
 static struct inode *advfs_new_inode(advfs_idmap_t *idmap,
-    struct inode *dir, umode_t mode)
+    struct inode *dir, umode_t mode, dev_t rdev)
 {
 	struct super_block *sb = dir->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
@@ -1759,6 +1774,7 @@ static struct inode *advfs_new_inode(advfs_idmap_t *idmap,
 	int err;
 
 	advfs_new_attr_init(&attr, idmap, dir, mode, 0);
+	attr.rdev = rdev;
 
 	do {
 		err = advfs_make_file_room(sbi);
@@ -1837,13 +1853,42 @@ static int advfs_name_inode(struct inode *dir, struct dentry *dentry,
 	return 0;
 }
 
+/*
+ * A new file with the ACLs that its directory gives it, but without a name.
+ * posix_acl_create() also applies the umask.
+ */
+static struct inode *advfs_new_acl_inode(advfs_idmap_t *idmap,
+    struct inode *dir, umode_t mode, dev_t rdev)
+{
+	struct advfs_new_acl acl = { NULL };
+	struct inode *inode;
+	int err;
+
+	err = posix_acl_create(dir, &mode, &acl.dfl, &acl.access);
+	if (err)
+		return ERR_PTR(err);
+	inode = advfs_new_inode(idmap, dir, mode, rdev);
+	if (!IS_ERR(inode)) {
+		err = advfs_init_acl(inode, &acl);
+		if (err) {
+			iput(inode);
+			inode = ERR_PTR(err);
+		}
+	}
+	posix_acl_release(acl.dfl);
+	posix_acl_release(acl.access);
+	return inode;
+}
+
 static int advfs_mknod(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode, dev_t rdev)
 {
 	struct super_block *sb = dir->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_ftx_handle root_handle;
+	struct advfs_new_acl acl = { NULL };
 	struct advfs_new_attr attr;
+	umode_t acl_mode = mode;
 	advfs_tag_t tag;
 	advfs_mcell_id_t mcid;
 	struct inode *inode;
@@ -1855,7 +1900,25 @@ static int advfs_mknod(advfs_idmap_t *idmap, struct inode *dir,
 	if (err)
 		return err;
 
-	advfs_new_attr_init(&attr, idmap, dir, mode, 1);
+	/* With ACLs it takes more than one transaction */
+	err = posix_acl_create(dir, &acl_mode, &acl.dfl, &acl.access);
+	if (err)
+		return err;
+	if (acl.dfl || acl.access) {
+		posix_acl_release(acl.dfl);
+		posix_acl_release(acl.access);
+		inode = advfs_new_acl_inode(idmap, dir, mode, rdev);
+		if (IS_ERR(inode))
+			return PTR_ERR(inode);
+		err = advfs_name_inode(dir, dentry, &slot, inode);
+		if (err)
+			iput(inode);
+		else
+			d_instantiate(dentry, inode);
+		return err;
+	}
+
+	advfs_new_attr_init(&attr, idmap, dir, acl_mode, 1);
 	attr.rdev = rdev;
 
 again:
@@ -2046,7 +2109,7 @@ static int advfs_do_mkdir(advfs_idmap_t *idmap, struct inode *dir,
 	if (err)
 		return err;
 
-	inode = advfs_new_inode(idmap, dir, mode | S_IFDIR);
+	inode = advfs_new_acl_inode(idmap, dir, mode | S_IFDIR, 0);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
@@ -2500,7 +2563,7 @@ static int advfs_symlink(advfs_idmap_t *idmap, struct inode *dir,
 	if (err)
 		return err;
 
-	inode = advfs_new_inode(idmap, dir, S_IFLNK | 0777);
+	inode = advfs_new_inode(idmap, dir, S_IFLNK | 0777, 0);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 
@@ -2525,7 +2588,7 @@ static int advfs_symlink(advfs_idmap_t *idmap, struct inode *dir,
 static int advfs_tmpfile(advfs_idmap_t *idmap, struct inode *dir,
     struct file *file, umode_t mode)
 {
-	struct inode *inode = advfs_new_inode(idmap, dir, mode);
+	struct inode *inode = advfs_new_acl_inode(idmap, dir, mode, 0);
 
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
@@ -2553,6 +2616,9 @@ const struct inode_operations advfs_dir_iops = {
 	.tmpfile = advfs_tmpfile,
 	.setattr = advfs_setattr,
 	.getattr = advfs_getattr,
+	.listxattr = advfs_listxattr,
+	.get_inode_acl = advfs_get_acl,
+	.set_acl = advfs_set_acl,
 	.fileattr_get = advfs_fileattr_get,
 	.fileattr_set = advfs_fileattr_set,
 };

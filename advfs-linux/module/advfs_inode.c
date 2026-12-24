@@ -20,6 +20,7 @@ void advfs_init_once(void *foo)
 {
 	struct advfs_inode_info *ii = foo;
 
+	init_rwsem(&ii->xattr_sem);
 	inode_init_once(&ii->vfs_inode);
 }
 
@@ -355,7 +356,9 @@ static int advfs_delete_inode(struct inode *inode)
 			return err;
 	}
 
-	err = advfs_delete_commit(inode, &runs);
+	err = advfs_xattr_delete(inode);
+	if (!err)
+		err = advfs_delete_commit(inode, &runs);
 	if (err == -EUCLEAN && !list_empty(&runs)) {
 		/* The bitmap does not agree that these are its blocks. That
 		 * must not keep the file. */
@@ -2252,6 +2255,7 @@ static int advfs_fill_inode(struct inode *inode)
 		/* S_ISCHR, S_ISBLK, S_ISFIFO, S_ISSOCK */
 		init_special_inode(inode, inode->i_mode,
 		    new_decode_dev(ADVFS_R32(fst.advfs_st_rdev)));
+		inode->i_op = &advfs_special_iops;
 	}
 
 	return 0;

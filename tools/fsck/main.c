@@ -1194,6 +1194,11 @@ repair_orphan_mcells(fsck_ctx_t *ctx)
 			if (mc->tag.num == 0 ||
 			    live[bmt_pg_num * ADVFS_BSPG_CELLS + cell])
 				continue;
+			/* Extended attributes are in a chain of their own,
+			 * which mark_live_mcells() does not follow */
+			if (mc_rec_body(mc, ADVFS_BSR_PROPLIST_HEAD, 0) ||
+			    mc_rec_body(mc, ADVFS_BSR_PROPLIST_DATA, 0))
+				continue;
 			/* Not a tag of this directory, or its anchor */
 			if (mc->tag.num / ADVFS_TD_TAGS_PG >= tagdir_pgs ||
 			    mc->tag.num % ADVFS_TD_TAGS_PG == 0)

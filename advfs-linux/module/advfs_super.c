@@ -566,6 +566,9 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_op = &advfs_sops;
 	sb->s_magic = MSFS_MAGIC;
 	sb->s_export_op = &advfs_export_ops;
+	sb->s_xattr = advfs_xattr_handlers;
+	/* A file without security attributes keeps S_NOSEC until it gets one */
+	sb->s_flags |= SB_POSIXACL | SB_NOSEC;
 	sb->s_time_gran = 1000;	/* microseconds (Tru64 struct timeval) */
 	/* Page numbers are 32 bits wide on disk, and an extent map also holds
 	 * the number of the page behind the last one */

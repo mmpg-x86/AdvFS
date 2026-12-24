@@ -11,6 +11,7 @@
  */
 
 #include "advfs_internal.h"
+#include <linux/posix_acl.h>
 #include <linux/falloc.h>
 #include <linux/iomap.h>
 #include <linux/swap.h>
@@ -413,7 +414,9 @@ int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 
 	setattr_copy(idmap, inode, iattr);
 	mark_inode_dirty(inode);
-	return 0;
+	if (iattr->ia_valid & ATTR_MODE)
+		err = posix_acl_chmod(idmap, dentry, inode->i_mode);
+	return err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -727,7 +730,19 @@ const struct inode_operations advfs_file_iops = {
 	.fileattr_set = advfs_fileattr_set,
 	.getattr  = advfs_getattr,
 	.setattr  = advfs_setattr,
+	.listxattr = advfs_listxattr,
+	.get_inode_acl = advfs_get_acl,
+	.set_acl  = advfs_set_acl,
 	.fiemap   = advfs_fiemap,
+};
+
+/* Devices, pipes and sockets */
+const struct inode_operations advfs_special_iops = {
+	.getattr  = advfs_getattr,
+	.setattr  = advfs_setattr,
+	.listxattr = advfs_listxattr,
+	.get_inode_acl = advfs_get_acl,
+	.set_acl  = advfs_set_acl,
 };
 
 /* ------------------------------------------------------------------ */
@@ -752,6 +767,7 @@ static const char *advfs_get_link(struct dentry *dentry, struct inode *inode,
 
 const struct inode_operations advfs_symlink_iops = {
 	.get_link = advfs_get_link,
+	.listxattr = advfs_listxattr,
 	.setattr  = advfs_setattr,
 	.getattr  = advfs_getattr,
 };

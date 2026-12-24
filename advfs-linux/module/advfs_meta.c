@@ -758,6 +758,12 @@ int advfs_make_file_room(struct advfs_sb_info *sbi)
 	    META_RESERVE);
 }
 
+/* Before a transaction that allocates the mcells of one attribute */
+int advfs_make_xattr_room(struct advfs_sb_info *sbi)
+{
+	return meta_make_room(sbi, &advfs_vol1(sbi)->bmt, META_RESERVE);
+}
+
 /* Before a transaction that allocates a mcell for an extent map */
 int advfs_make_mcell_room(struct advfs_sb_info *sbi)
 {

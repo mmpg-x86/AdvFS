@@ -10,6 +10,7 @@ advfs-y += advfs_super.o
 advfs-y += advfs_inode.o
 advfs-y += advfs_dir.o
 advfs-y += advfs_file.o
+advfs-y += advfs_xattr.o
 advfs-y += advfs_iomap.o
 advfs-y += advfs_alloc.o
 advfs-y += advfs_meta.o
