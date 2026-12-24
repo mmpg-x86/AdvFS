@@ -189,6 +189,7 @@ struct advfs_ftx_slot {
 	void		       *rootdone_data;
 	uint32_t		rootdone_len;
 	uint32_t		rootdone_agent_id;
+	unsigned int		nofs_flags;	/* memalloc_nofs_save() */
 };
 
 struct advfs_ftx_handle {
@@ -199,6 +200,14 @@ struct advfs_ftx_handle {
 };
 
 struct advfs_ftx_state {
+	/* Held from the start of a root transaction to its end. A
+	 * transaction changes private copies of the pages it pins and
+	 * puts them back as a whole when it commits, so two of them on
+	 * one page would each undo what the other did. Taken after
+	 * i_rwsem and xt_lock, before every other lock of the module.
+	 * Whoever holds it must not start another root transaction, drop
+	 * the last reference to an inode, or copy to or from user space. */
+	struct mutex		txn_lock;
 	struct mutex		ftx_lock;
 	struct advfs_ftx_slot	slots[FTX_MAX_SLOTS];
 	uint32_t		next_txn_id;
@@ -314,8 +323,13 @@ struct advfs_sb_info {
 		uint32_t	log_pg_count;	/* total log pages */
 		uint32_t	next_lsn;	/* next LSN to assign */
 		uint32_t	tail_pg;	/* next log page to write */
+		uint32_t	commit_lsn;	/* LSN of the last commit record */
+		uint32_t	stable_lsn;	/* commits up to this LSN have
+						 * all their pages on disk */
 		struct mutex	log_lock;	/* DP-2.L level 3: serializes log */
 		bool		active;		/* true if journal initialized */
+		bool		failed;		/* a commit may be on disk without
+						 * its pages in memory */
 	}			journal;
 
 	/* Phase 3.1a: FTX transaction engine */
@@ -397,6 +411,11 @@ static inline sector_t advfs_blk_to_lin(uint32_t advfs_blk,
 
 #define ADVFS_BMT_XTRA_XTNTS	32	/* extent entries per overflow mcell */
 
+/* Longest extent map a file can have: the mcell chain that stores it is
+ * walked with the ADVFS_MAX_CHAIN_DEPTH limit. */
+#define ADVFS_MAX_XTNTS \
+	(ADVFS_BMT_XTNTS + ADVFS_BMT_XTRA_XTNTS * ADVFS_MAX_CHAIN_DEPTH)
+
 typedef struct advfs_xtra_xt {
 	uint16_t       blksPerPage;
 	uint16_t       xCnt;
@@ -452,6 +471,11 @@ struct advfs_inode_info {
 	advfs_mcell_id_t     primary_mcid;
 	uint16_t             primary_vd;
 
+	/* First BSR_XTRA_XTNTS mcell of the extent map, 0/0 when the map
+	 * fits the primary mcell. Protected by xt_lock. */
+	uint16_t             xtra_vd;
+	advfs_mcell_id_t     xtra_mcid;
+
 	/* Dynamic extent array (heap-allocated in fill_inode).
 	 * advfs_kern_extent_t carries per-extent vdIndex (DP-4.0-R2).
 	 * Protected by xt_lock for writers, RCU for readers (writeback). */
@@ -469,6 +493,15 @@ static inline struct advfs_inode_info *ADVFS_I(struct inode *inode)
 }
 
 /* advfs_log.c — Tru64-compatible operational log */
+
+/*
+ * Data words of a commit record: the transaction id, 0xFFFFFFFF, the LSN up
+ * to which earlier commits have all their pages on disk, and the LSN of the
+ * first record of the transaction (the commit's own LSN if it has none).
+ * Older records end after the second or the third word.
+ */
+#define ADVFS_LOG_COMMIT_WORDS	4
+
 int advfs_log_init(struct advfs_sb_info *sbi);
 void advfs_log_shutdown(struct advfs_sb_info *sbi);
 int advfs_log_write_record(struct advfs_sb_info *sbi,
@@ -478,7 +511,8 @@ int advfs_log_write_record(struct advfs_sb_info *sbi,
 int advfs_log_write_commit(struct advfs_sb_info *sbi, uint32_t txn_id);
 int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
     uint32_t txn_id,
-    const struct advfs_ftx_rec *records, uint32_t nr_records);
+    const struct advfs_ftx_rec *records, uint32_t nr_records,
+    void (*apply)(struct advfs_ftx_slot *slot), struct advfs_ftx_slot *slot);
 int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out);
 int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
     advfs_log_pg_t *pg_out);
@@ -506,6 +540,21 @@ struct ftx_mcell_rec {
 	uint32_t prev_free_page;	/* undo: previous nextfreeMCId.page
 					 * (may differ from bmt_page for
 					 * cross-page free lists) */
+};
+
+/*
+ * FTA_BS_BMT_PUT_REC_V1 redo: one mcell and the free list head of its BMT
+ * page, as the transaction left them. Every change to a BMT page is logged
+ * this way, so that replay needs nothing but the record.
+ */
+struct ftx_cell_rec {
+	uint32_t		version;	/* 1 */
+	uint32_t		vd_index;	/* volume of the BMT */
+	uint32_t		bmt_page;	/* BMT page index (rel to bmt_blk) */
+	uint32_t		cell;		/* cell index within page */
+	advfs_mcell_id_t	nextfree;	/* page header nextfreeMCId */
+	uint32_t		free_cnt;	/* page header freeMcellCnt */
+	advfs_mcell_t		mc;
 };
 
 /* FTA_BS_TAG agent (Phase 3.1g) */
@@ -551,7 +600,7 @@ struct ftx_xtnt_rec {
 #define FTA_FS_CREATE_V1		48
 
 struct ftx_dir_rec {
-	uint32_t version;		/* 1 */
+	uint32_t version;		/* 2; 1 ends before slot_size */
 	uint32_t dir_tag;		/* parent directory tag.num */
 	uint32_t page_idx;		/* directory page index */
 	uint32_t entry_offset;		/* byte offset within page */
@@ -560,6 +609,10 @@ struct ftx_dir_rec {
 	uint32_t child_tag;		/* entry's tag.num */
 	uint32_t child_seq;		/* entry's tag.seq */
 	char     name[256];		/* name bytes (fixed max) */
+	uint32_t slot_size;		/* bytes at entry_offset that the
+					 * entry and the free entry behind
+					 * it take up; replay must not touch
+					 * anything after them */
 };
 
 struct ftx_stat_rec {
@@ -609,6 +662,12 @@ struct inode *advfs_alloc_inode(struct super_block *sb);
 void advfs_free_inode(struct inode *inode);
 
 /* advfs_dir.c — directory operations + mutation helpers + agents */
+int fta_bmt_put_rec_redo(struct super_block *sb,
+    const void *rec, uint32_t len);
+int advfs_ftx_done_cell(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *handle, struct advfs_volume *vol,
+    uint32_t bmt_page, const advfs_bmt_page_t *bmt, uint32_t cell);
+int advfs_tag_rebuild_free_list(struct advfs_sb_info *sbi);
 int fta_bmt_alloc_mcell_redo(struct super_block *sb,
     const void *rec, uint32_t len);
 int fta_bmt_alloc_mcell_undo(struct super_block *sb,
@@ -625,6 +684,9 @@ int advfs_tag_alloc(struct super_block *sb,
 int advfs_tag_free(struct super_block *sb,
     struct advfs_ftx_handle *parent, advfs_tag_t *tag);
 int advfs_mcell_alloc(struct super_block *sb,
+    struct advfs_ftx_handle *parent,
+    advfs_tag_t tag, advfs_mcell_id_t *mcid_out);
+int advfs_mcell_alloc_xtra(struct super_block *sb,
     struct advfs_ftx_handle *parent,
     advfs_tag_t tag, advfs_mcell_id_t *mcid_out);
 int advfs_mcell_free(struct super_block *sb,
@@ -720,6 +782,8 @@ int advfs_extent_free(struct super_block *sb,
 /* advfs_inode.c — multi-extent helpers */
 int advfs_kern_extent_add(struct advfs_inode_info *ii,
     uint32_t fob, uint32_t vdblk, uint32_t vd_index);
+void advfs_xtra_free(struct super_block *sb, struct advfs_inode_info *ii,
+    uint32_t tag_num);
 
 /* advfs_iomap.c */
 extern const struct iomap_ops advfs_iomap_ops;

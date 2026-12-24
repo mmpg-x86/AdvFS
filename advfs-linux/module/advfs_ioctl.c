@@ -1004,7 +1004,10 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 		return err;
 	}
 
-	/* 6. Teardown: SBM, close bdev, mark UNUSED */
+	/* 6. Teardown: SBM, close bdev, mark UNUSED.
+	 * A commit flushes every volume that is not UNUSED, and does so
+	 * under log_lock: the device must not go away under it. */
+	mutex_lock(&sbi->journal.log_lock);
 	advfs_sbm_destroy_vol(vol);
 	if (vol->bdev_file) {
 		fput(vol->bdev_file);
@@ -1016,6 +1019,7 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	WRITE_ONCE(vol->state, ADVFS_VDS_UNUSED);
 	sbi->vd_count--;
 	mutex_unlock(&sbi->domain_lock);
+	mutex_unlock(&sbi->journal.log_lock);
 
 	printk(KERN_INFO "advfs: volume %u removed successfully\n",
 	    info.vd_index);

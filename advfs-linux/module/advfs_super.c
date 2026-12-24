@@ -508,6 +508,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sbi->sb = sb;
 	mutex_init(&sbi->scratch_lock);
 	mutex_init(&sbi->tagdir_lock);
+	mutex_init(&sbi->journal.log_lock);
 	mutex_init(&sbi->domain_lock);
 	mutex_init(&sbi->volume_ops_mutex);
 	atomic64_set(&sbi->stat_kern_reads, 0);
@@ -850,7 +851,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	    "FTA_BS_BMT_FREE_MCELL_V1",
 	    fta_bmt_free_mcell_redo, fta_bmt_free_mcell_undo, NULL);
 	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_BMT_PUT_REC_V1,
-	    "FTA_BS_BMT_PUT_REC_V1", NULL, NULL, NULL);
+	    "FTA_BS_BMT_PUT_REC_V1", fta_bmt_put_rec_redo, NULL, NULL);
 	advfs_ftx_register_agent(&sbi->ftx, FTA_BS_BMT_ALLOC_MCELL_V1,
 	    "FTA_BS_BMT_ALLOC_MCELL_V1",
 	    fta_bmt_alloc_mcell_redo, fta_bmt_alloc_mcell_undo, NULL);
@@ -1101,8 +1102,13 @@ static void advfs_kill_sb(struct super_block *sb)
 	/* Flush log before releasing block device.
 	 * kill_block_super releases the bdev — must flush first. */
 	if (sbi) {
+		/* The clean marker has to be the last thing in the log:
+		 * write the dirty inodes first, and log nothing after it. */
+		if (sb->s_root)
+			sync_filesystem(sb);
 		advfs_ftx_destroy(sbi);
 		advfs_log_shutdown(sbi);
+		sbi->journal.active = false;
 	}
 
 	kill_block_super(sb);

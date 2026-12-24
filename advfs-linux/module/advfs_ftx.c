@@ -6,8 +6,9 @@
  * Uses Phase 2 physical journal as bridge for persistence.
  * Phase 3.1b replaces the bridge with Tru64 log format.
  *
- * Locking: ftx_lock (level 3) held only during slot alloc/free.
- * Not held across the transaction. Slots owned by calling thread.
+ * Locking: txn_lock is held across a root transaction, so there is one
+ * transaction at a time. ftx_lock (level 3) held only during slot
+ * alloc/free. Slots owned by calling thread.
  */
 
 #include "advfs_internal.h"
@@ -56,6 +57,7 @@ int advfs_ftx_init(struct advfs_sb_info *sbi)
 	struct advfs_ftx_state *ftx = &sbi->ftx;
 	uint32_t i;
 
+	mutex_init(&ftx->txn_lock);
 	mutex_init(&ftx->ftx_lock);
 	for (i = 0; i < FTX_MAX_SLOTS; i++) {
 		ftx->slots[i].slot_id = i;
@@ -124,6 +126,24 @@ free_records(struct advfs_ftx_slot *slot)
 	kfree(slot->rootdone_data);
 	slot->rootdone_data = NULL;
 	slot->rootdone_len = 0;
+}
+
+/*
+ * End of a root transaction, committed or not. Allocations inside one must
+ * not enter filesystem reclaim: evicting an inode there starts a transaction.
+ */
+static void
+ftx_end(struct advfs_sb_info *sbi, struct advfs_ftx_slot *slot)
+{
+	unsigned int nofs_flags = slot->nofs_flags;
+
+	free_records(slot);
+	mutex_lock(&sbi->ftx.ftx_lock);
+	free_slot(&sbi->ftx, slot);
+	mutex_unlock(&sbi->ftx.ftx_lock);
+
+	memalloc_nofs_restore(nofs_flags);
+	mutex_unlock(&sbi->ftx.txn_lock);
 }
 
 /* Release a single pin: free merged buffer, brelse both bh's.
@@ -195,14 +215,22 @@ int advfs_ftx_start(struct advfs_sb_info *sbi,
 	if (parent == FTX_NILH) {
 		/* Root transaction: allocate slot */
 		struct advfs_ftx_slot *slot;
+		unsigned int nofs_flags;
+
+		mutex_lock(&ftx->txn_lock);
+		nofs_flags = memalloc_nofs_save();
 
 		mutex_lock(&ftx->ftx_lock);
 		slot = alloc_slot(ftx);
 		mutex_unlock(&ftx->ftx_lock);
 
-		if (!slot)
+		if (!slot) {
+			memalloc_nofs_restore(nofs_flags);
+			mutex_unlock(&ftx->txn_lock);
 			return -EBUSY;	/* all FTX slots in use */
+		}
 
+		slot->nofs_flags = nofs_flags;
 		handle_out->slot = slot;
 		handle_out->level = 0;
 		return 0;
@@ -264,6 +292,48 @@ buffer_record(struct advfs_ftx_slot *slot, uint32_t agent_id,
 	return 0;
 }
 
+/* Write pinned pages to final locations */
+static void
+ftx_apply_pins(struct advfs_ftx_slot *slot)
+{
+	uint32_t i;
+
+	for (i = 0; i < slot->nr_pins; i++) {
+		struct advfs_ftx_pin *p = &slot->pins[i];
+
+		if (p->dirty && p->merged) {
+			/* Copy merged 8K buffer back to the bh, or to both
+			 * bh halves if the page spans two blocks.
+			 *
+			 * Torn-write note: if the system crashes between
+			 * the two mark_buffer_dirty calls, only the first
+			 * 4K half reaches disk.  This is safe because the
+			 * FTX log was already committed (advfs_log_commit_
+			 * transaction completed above) — recovery replays
+			 * redo records via the appropriate FTA callback.
+			 * All FTX redo/undo callbacks MUST use
+			 * advfs_io_ops_t (io.read/io.write) for I/O, not
+			 * buffer_head — this guarantees full 8K page reads
+			 * during recovery.  The torn state is self-healing.
+			 */
+			uint32_t bsz = p->bh->b_size;
+
+			memcpy(p->bh->b_data, p->merged, bsz);
+			mark_buffer_dirty(p->bh);
+			if (p->bh2) {
+				memcpy(p->bh2->b_data,
+				    p->merged + bsz, bsz);
+				mark_buffer_dirty(p->bh2);
+			}
+		} else if (p->dirty) {
+			mark_buffer_dirty(p->bh);
+		}
+
+		release_pin(p);
+	}
+	slot->nr_pins = 0;
+}
+
 int advfs_ftx_done(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *handle, uint32_t agent_id,
     const void *redo_rec, uint32_t redo_len,
@@ -271,7 +341,6 @@ int advfs_ftx_done(struct advfs_sb_info *sbi,
 {
 	struct advfs_ftx_slot *slot = handle->slot;
 	int err;
-	uint32_t i;
 
 	handle->agent_id = agent_id;
 	handle->done = true;
@@ -279,8 +348,13 @@ int advfs_ftx_done(struct advfs_sb_info *sbi,
 	/* Buffer this level's records */
 	err = buffer_record(slot, agent_id, handle->level,
 	    redo_rec, redo_len, undo_rec, undo_len);
-	if (err)
+	if (err) {
+		/* A root transaction ends here whatever happens; the caller
+		 * of a child fails the root. */
+		if (handle->level == 0)
+			advfs_ftx_fail(sbi, handle);
 		return err;
+	}
 
 	if (handle->level > 0) {
 		/* Child: just buffer, parent's level restored */
@@ -299,7 +373,7 @@ int advfs_ftx_done(struct advfs_sb_info *sbi,
 	 * concurrent ftx_done calls (review R2 fix).
 	 */
 	err = advfs_log_commit_transaction(sbi, slot->txn_id,
-	    slot->records, slot->nr_records);
+	    slot->records, slot->nr_records, ftx_apply_pins, slot);
 	if (err)
 		goto commit_fail;
 
@@ -307,55 +381,12 @@ int advfs_ftx_done(struct advfs_sb_info *sbi,
 
 commit_fail:
 	release_pins_clean(slot);
-	free_records(slot);
-	mutex_lock(&sbi->ftx.ftx_lock);
-	free_slot(&sbi->ftx, slot);
-	mutex_unlock(&sbi->ftx.ftx_lock);
+	ftx_end(sbi, slot);
 	return -EIO;
 
 commit_ok:
 
-	/* Write pinned pages to final locations */
-	for (i = 0; i < slot->nr_pins; i++) {
-		struct advfs_ftx_pin *p = &slot->pins[i];
-
-		if (p->dirty && p->merged) {
-			/* Copy merged 8K buffer back to both bh halves.
-			 *
-			 * Invariant: merged != NULL ⟹ bh2 != NULL.
-			 * If this fires, pin_page allocated a merged
-			 * buffer without pinning the second block.
-			 *
-			 * Torn-write note: if the system crashes between
-			 * the two mark_buffer_dirty calls, only the first
-			 * 4K half reaches disk.  This is safe because the
-			 * FTX log was already committed (advfs_log_commit_
-			 * transaction completed above) — recovery replays
-			 * redo records via the appropriate FTA callback.
-			 * All FTX redo/undo callbacks MUST use
-			 * advfs_io_ops_t (io.read/io.write) for I/O, not
-			 * buffer_head — this guarantees full 8K page reads
-			 * during recovery.  The torn state is self-healing.
-			 */
-			uint32_t bsz = p->bh->b_size;
-
-			WARN_ON_ONCE(!p->bh2);
-			memcpy(p->bh->b_data, p->merged, bsz);
-			mark_buffer_dirty(p->bh);
-			if (p->bh2) {
-				memcpy(p->bh2->b_data,
-				    p->merged + bsz, bsz);
-				mark_buffer_dirty(p->bh2);
-			}
-		} else if (p->dirty) {
-			mark_buffer_dirty(p->bh);
-		}
-
-		release_pin(p);
-	}
-	slot->nr_pins = 0;
-
-	/* Dispatch root-done callback (outside any lock) */
+	/* Dispatch root-done callback */
 	if (slot->rootdone_agent_id > 0 &&
 	    slot->rootdone_agent_id < ADVFS_FTX_MAX_AGENTS) {
 		struct advfs_ftx_agent *ag =
@@ -365,10 +396,7 @@ commit_ok:
 			    slot->rootdone_data, slot->rootdone_len);
 	}
 
-	free_records(slot);
-	mutex_lock(&sbi->ftx.ftx_lock);
-	free_slot(&sbi->ftx, slot);
-	mutex_unlock(&sbi->ftx.ftx_lock);
+	ftx_end(sbi, slot);
 	return 0;
 }
 
@@ -436,10 +464,7 @@ int advfs_ftx_fail(struct advfs_sb_info *sbi,
 	/* Release pinned pages WITHOUT marking dirty */
 	release_pins_clean(slot);
 
-	free_records(slot);
-	mutex_lock(&sbi->ftx.ftx_lock);
-	free_slot(&sbi->ftx, slot);
-	mutex_unlock(&sbi->ftx.ftx_lock);
+	ftx_end(sbi, slot);
 	return 0;
 }
 
@@ -509,17 +534,24 @@ struct buffer_head *advfs_ftx_pin_page(
 				brelse(bh);
 				return NULL;
 			}
-
-			merged = kmalloc(ADVFS_PGSZ, GFP_NOFS);
-			if (!merged) {
-				brelse(bh2);
-				brelse(bh);
-				return NULL;
-			}
-
-			memcpy(merged, bh->b_data, bsz);
-			memcpy(merged + bsz, bh2->b_data, bsz);
+		} else if (bsz != ADVFS_PGSZ) {
+			brelse(bh);
+			return NULL;
 		}
+
+		/* The transaction works on a copy in every case: what it
+		 * changes must not be in the buffer cache, where writeback
+		 * can take it to disk, before the commit record is. */
+		merged = kmalloc(ADVFS_PGSZ, GFP_NOFS);
+		if (!merged) {
+			brelse(bh2);
+			brelse(bh);
+			return NULL;
+		}
+
+		memcpy(merged, bh->b_data, bsz);
+		if (bh2)
+			memcpy(merged + bsz, bh2->b_data, bsz);
 	}
 
 	slot->pins[slot->nr_pins].bh = bh;
@@ -535,8 +567,8 @@ struct buffer_head *advfs_ftx_pin_page(
 /*
  * advfs_ftx_pin_buf -- return the full 8K page buffer for a pinned page.
  *
- * If the page needed a merged buffer (two linux blocks), returns the
- * merged buffer.  Otherwise returns bh->b_data (ADVFS_PGSZ == bsz).
+ * This is the private copy of the page that the transaction changes;
+ * bh->b_data stays as it is until the commit.
  * Callers that need to access beyond the first s_blocksize bytes of
  * the AdvFS page MUST use this function instead of bh->b_data.
  *
@@ -552,11 +584,8 @@ void *advfs_ftx_pin_buf(struct advfs_ftx_handle *handle,
 	uint32_t i;
 
 	for (i = 0; i < slot->nr_pins; i++) {
-		if (slot->pins[i].bh == bh) {
-			if (slot->pins[i].merged)
-				return slot->pins[i].merged;
-			return bh->b_data;
-		}
+		if (slot->pins[i].bh == bh)
+			return slot->pins[i].merged;
 	}
 	/* bh was not pinned by this transaction — programming error.
 	 * Return NULL instead of bh->b_data: the 4K buffer is wrong

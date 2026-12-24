@@ -26,27 +26,36 @@ TIMEOUT=${3:-180}
 command -v qemu-system-x86_64 >/dev/null || { echo "qemu-smoke: qemu-system-x86_64 not found" >&2; exit 2; }
 command -v busybox >/dev/null || { echo "qemu-smoke: busybox not found" >&2; exit 2; }
 
-MKFS="$ROOT/tools/mkfs/mkfs_advfs"
-ADVFSDB="$ROOT/tools/advfsdb/advfsdb"
-if [ ! -x "$MKFS" ] || [ ! -x "$ADVFSDB" ]; then
-	make -C "$ROOT" all-gcc >/dev/null
-fi
-
 DATA_DIR="${ADVFS_DATA_DIR:-/data-srv/advfs-dev}"
 mkdir -p "$DATA_DIR/qemu"
 WORK=$(mktemp -d "$DATA_DIR/qemu/smoke.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
+# Build the tools from the current sources in a copy of the tree. Tools left
+# in the tree may be from another revision, and a module build leaves kernel
+# objects in lib/ that the tools cannot be linked with.
+mkdir "$WORK/src"
+(cd "$ROOT" && git ls-files -z --cached --others --exclude-standard include lib tools |
+	tar --null -T - -c) | tar -x -C "$WORK/src"
+for t in mkfs advfsdb fsck; do
+	make -C "$WORK/src/tools/$t" >"$WORK/make.log" 2>&1 ||
+		{ echo "qemu-smoke: building $t failed" >&2; cat "$WORK/make.log" >&2; exit 2; }
+done
+MKFS="$WORK/src/tools/mkfs/mkfs_advfs"
+ADVFSDB="$WORK/src/tools/advfsdb/advfsdb"
+FSCK="$WORK/src/tools/fsck/fsck_advfs"
+
 # Build a static-friendly minimal initramfs (copy shared libs for mkfs/advfsdb)
 INITRD_DIR="$WORK/initrd"
 mkdir -p "$INITRD_DIR"/{bin,sbin,dev,proc,sys,mnt/test,mnt/vdb,tmp,lib,lib64}
 cp "$(command -v busybox)" "$INITRD_DIR/bin/busybox"
-for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc; do
+for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc rmdir md5sum; do
 	ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
 cp "$KO_PATH" "$INITRD_DIR/advfs.ko"
 cp "$MKFS" "$INITRD_DIR/bin/mkfs_advfs"
 cp "$ADVFSDB" "$INITRD_DIR/bin/advfsdb"
+cp "$FSCK" "$INITRD_DIR/bin/fsck_advfs"
 
 copy_libs() {
 	local bin=$1 lib
@@ -58,6 +67,7 @@ copy_libs() {
 }
 copy_libs "$MKFS"
 copy_libs "$ADVFSDB"
+copy_libs "$FSCK"
 
 cat > "$INITRD_DIR/init" <<'INITEOF'
 #!/bin/sh
@@ -106,15 +116,39 @@ echo "[3/7] mount -t advfs /dev/vda /mnt/test"
 mount -t advfs /dev/vda /mnt/test || fail "mount failed"
 
 echo "[4/7] file/dir/symlink/write/fsync ops"
+bmt=$(dmesg | sed -n 's/.*(vda): RBMT cell 4: BMT vdBlk=\([0-9]*\),.*/\1/p' | head -n 1)
 echo "hello-advfs-7.1" > /mnt/test/hello.txt || fail "create/write failed"
 mkdir /mnt/test/sub || fail "mkdir failed"
 [ -d /mnt/test/sub ] || fail "sub is not a directory"
+echo "in-sub" > /mnt/test/sub/file.txt || fail "create in a new directory failed"
+mkdir /mnt/test/sub/deep /mnt/test/sub/deep/er || fail "nested mkdir failed"
+echo "in-deeper" > /mnt/test/sub/deep/er/file.txt || fail "create in a nested directory failed"
+[ "$(ls /mnt/test/sub | tr '\n' ' ')" = "deep file.txt " ] || fail "wrong listing of a new directory"
+[ "$(stat -c %h /mnt/test/sub)" = 3 ] || fail "wrong link count on a directory with one subdirectory"
+rmdir /mnt/test/sub 2>/dev/null && fail "rmdir removed a directory with files in it"
+mkdir /mnt/test/gone && rmdir /mnt/test/gone || fail "rmdir of an empty directory failed"
+[ ! -e /mnt/test/gone ] || fail "directory still there after rmdir"
+mkdir /mnt/test/moved && mv /mnt/test/moved /mnt/test/sub/ || fail "move of a directory failed"
+echo "in-moved" > /mnt/test/sub/moved/file.txt || fail "create in a moved directory failed"
+[ "$(stat -c %h /mnt/test/sub)" = 4 ] || fail "wrong link count after moving a directory in"
+# Removed directories must give their space back; step 6 checks the tags
+free=$(stat -f -c %f /mnt/test)
+n=0; while [ $n -lt 5 ]; do mkdir /mnt/test/loop && rmdir /mnt/test/loop || fail "mkdir/rmdir failed in round $n"; n=$((n + 1)); done
+[ "$(stat -f -c %f /mnt/test)" = "$free" ] || fail "removed directories leaked space"
 echo "temp-data" > /mnt/test/temp.txt || fail "temp write failed"
 ln -s hello.txt /mnt/test/sym.txt || fail "symlink failed"
 dd if=/dev/zero of=/mnt/test/big.bin bs=4096 count=256 2>/dev/null || fail "1MB write failed"
 sync
 rm /mnt/test/temp.txt || fail "unlink failed"
 sync
+# Two files that grow in turns get one extent per page: 81 map entries each,
+# which is the primary mcell and three more. Every page has its own content.
+fragfree=$(stat -f -c %f /mnt/test)
+n=0; while [ $n -lt 80 ]; do
+	printf '%08191d\n' $n >> /mnt/test/frag.a && printf '%08191d\n' $((n + 1000)) >> /mnt/test/frag.b || fail "append $n failed"
+	n=$((n + 1))
+done
+fragsum="$(md5sum < /mnt/test/frag.a) $(md5sum < /mnt/test/frag.b)"
 mkfs_advfs -s 64m -d smokedom -f default /dev/vda && fail "mkfs overwrote a mounted device"
 
 # Copying the live device gives vdb the state a crash would leave: a journal
@@ -147,13 +181,100 @@ umount /mnt/test || fail "umount 1 failed"
 mount -t advfs /dev/vda /mnt/test || fail "remount failed"
 [ "$(cat /mnt/test/hello.txt)" = "hello-advfs-7.1" ] || fail "hello.txt content mismatch"
 [ -L /mnt/test/sym.txt ] || fail "symlink lost after remount"
+[ "$(cat /mnt/test/sub/file.txt)" = "in-sub" ] || fail "file in a directory lost after remount"
+[ "$(cat /mnt/test/sub/deep/er/file.txt)" = "in-deeper" ] || fail "file in a nested directory lost after remount"
+[ "$(cat /mnt/test/sub/moved/file.txt)" = "in-moved" ] || fail "file in a moved directory lost after remount"
+[ "$(ls /mnt/test/sub | tr '\n' ' ')" = "deep file.txt moved " ] || fail "wrong directory listing after remount"
+[ "$(stat -c %h /mnt/test/sub)" = 4 ] || fail "wrong directory link count after remount"
 [ "$(stat -c %s /mnt/test/big.bin)" = "1048576" ] || fail "big.bin size mismatch"
+[ "$(stat -c %s /mnt/test/frag.a)" = 655360 ] || fail "fragmented file has the wrong size after remount"
+[ "$(md5sum < /mnt/test/frag.a) $(md5sum < /mnt/test/frag.b)" = "$fragsum" ] || fail "fragmented file content changed after remount"
+rm /mnt/test/frag.a /mnt/test/frag.b || fail "unlink of a fragmented file failed"
+[ "$(stat -f -c %f /mnt/test)" = "$fragfree" ] || fail "removed fragmented files leaked space"
 umount /mnt/test || fail "umount 2 failed"
 
 echo "[6/7] advfsdb verify post-RW + rmmod"
 advfsdb /dev/vda verify || fail "advfsdb verify post-RW failed"
-# 2 reserved tags and the 4 files, directories and symlinks left on the volume
-advfsdb /dev/vda verify | grep -q "numAllocTMaps=6$" || fail "removed files still count as allocated tags"
+fsck_advfs /dev/vda || fail "fsck_advfs found errors"
+# 2 reserved tags and the 10 files, directories and symlinks left on the volume
+advfsdb /dev/vda verify | grep -q "numAllocTMaps=12$" || fail "removed files still count as allocated tags"
+# The 12 primary mcells are all that is left in use on the first BMT page
+advfsdb /dev/vda block "$bmt" as bmt | grep -q "freeMcellCnt  *16$" || fail "removed files leaked mcells"
+
+# Several writers at once, each in its own directory. Their transactions
+# change the same tag directory and BMT pages, and none may undo another's.
+mkfs_advfs -s 16m -d smokedom -f default /dev/vdb || fail "format for the parallel test failed"
+mount -t advfs /dev/vdb /mnt/vdb || fail "mount for the parallel test failed"
+par() {
+	d=/mnt/vdb/par$1
+	mkdir $d || return 1
+	i=0; while [ $i -lt 24 ]; do
+		echo "par$1-$i" > $d/f$i || return 1
+		[ $((i % 3)) != 0 ] || rm $d/f$i || return 1
+		[ $((i % 6)) != 1 ] || printf '%08191d\n' $(($1 * 100 + i)) >> $d/big || return 1
+		i=$((i + 1))
+	done
+}
+parpids=""
+for w in 1 2 3 4; do par $w & parpids="$parpids $!"; done
+for pid in $parpids; do wait $pid || fail "a parallel writer failed"; done
+umount /mnt/vdb || fail "umount after the parallel test failed"
+mount -t advfs /dev/vdb /mnt/vdb || fail "mount after the parallel test failed"
+for w in 1 2 3 4; do
+	d=/mnt/vdb/par$w
+	[ "$(ls $d | wc -l)" = 17 ] || fail "parallel test: $d has $(ls $d | wc -l) names, not 17"
+	i=0; while [ $i -lt 24 ]; do
+		if [ $((i % 3)) = 0 ]; then
+			[ ! -e $d/f$i ] || fail "parallel test: removed $d/f$i is back"
+		else
+			[ "$(cat $d/f$i)" = "par$w-$i" ] || fail "parallel test: wrong content in $d/f$i"
+		fi
+		i=$((i + 1))
+	done
+	want=$(for i in 1 7 13 19; do printf '%08191d\n' $((w * 100 + i)); done | md5sum)
+	[ "$(md5sum < $d/big)" = "$want" ] || fail "parallel test: wrong content in $d/big"
+done
+umount /mnt/vdb || fail "second umount after the parallel test failed"
+fsck_advfs /dev/vdb || fail "fsck_advfs found errors after the parallel test"
+
+# A copy of a mounted device is what a crash leaves behind: no clean marker,
+# and the last transactions are both in the journal and in the copied pages.
+# Replay must keep every file readable, and a name that took over the slot,
+# tag and mcell of a removed file must not damage its neighbours.
+mkfs_advfs -s 16m -d smokedom -f default /dev/vdb || fail "format for the crash test failed"
+mount -t advfs /dev/vdb /mnt/vdb || fail "mount for the crash test failed"
+mkdir /mnt/vdb/d || fail "crash test mkdir failed"
+for f in p1 p2 p3 d/p4; do echo "data-$f" > /mnt/vdb/$f || fail "crash test create failed"; done
+n=0; while [ $n -lt 4 ]; do
+	printf '%08191d\n' $n >> /mnt/vdb/frag.a && printf '%08191d\n' $((n + 1000)) >> /mnt/vdb/frag.b || fail "crash test append failed"
+	n=$((n + 1))
+done
+chown 7:8 /mnt/vdb/p3 || fail "crash test chown failed"
+crashsum=$(md5sum < /mnt/vdb/frag.a)
+sync
+rm /mnt/vdb/p2 && echo "data-p5" > /mnt/vdb/p5 && sync || fail "crash test slot reuse failed"
+dd if=/dev/vdb of=/dev/vda bs=8192 count=2048 2>/dev/null || fail "crash copy failed"
+umount /mnt/vdb || fail "umount of the crash test source failed"
+mount -t advfs /dev/vda /mnt/test || fail "mount of the crash copy failed"
+dmesg | grep -q "recovery: [1-9][0-9]* transactions found" || fail "crash copy was not replayed"
+[ "$(ls /mnt/test | tr '\n' ' ')" = "d frag.a frag.b p1 p3 p5 " ] || fail "wrong names after replay: $(ls /mnt/test | tr '\n' ' ')"
+for f in p1 p3 p5 d/p4; do [ "$(cat /mnt/test/$f)" = "data-$f" ] || fail "content of $f lost in replay"; done
+[ "$(md5sum < /mnt/test/frag.a)" = "$crashsum" ] || fail "fragmented file content lost in replay"
+[ "$(stat -c %u:%g /mnt/test/p3)" = 7:8 ] || fail "owner lost in replay"
+# Check what recovery wrote before anything changes it, and let --repair loose
+# on a volume with fragmented files: it has nothing to fix there.
+umount /mnt/test || fail "umount after replay failed"
+fsck_advfs /dev/vda || fail "fsck_advfs found errors right after replay"
+fsck_advfs --repair /dev/vda | grep -q "nothing to fix" || fail "repair changed a good volume"
+mount -t advfs /dev/vda /mnt/test || fail "mount after repair failed"
+[ "$(md5sum < /mnt/test/frag.a)" = "$crashsum" ] || fail "repair damaged a fragmented file"
+echo "data-p6" > /mnt/test/p6 || fail "create after replay failed"
+umount /mnt/test || fail "second umount after replay failed"
+mount -t advfs /dev/vda /mnt/test || fail "mount after replay failed"
+for f in p1 p3 p5 p6 d/p4; do [ "$(cat /mnt/test/$f)" = "data-$f" ] || fail "content of $f lost after replay and remount"; done
+umount /mnt/test || fail "last umount failed"
+advfsdb /dev/vda verify || fail "advfsdb verify after replay failed"
+fsck_advfs /dev/vda || fail "fsck_advfs found errors after replay"
 rmmod advfs || fail "rmmod failed"
 
 echo "[7/7] sanitizer dmesg scan"

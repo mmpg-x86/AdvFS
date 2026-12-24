@@ -32,7 +32,9 @@ struct advfs_rec_entry {
 
 struct advfs_txn_scan {
 	uint32_t txn_id;
+	uint32_t commit_lsn;	/* LSN of the commit record */
 	bool     committed;
+	bool     partial;	/* some of its records are not in the log */
 	struct advfs_rec_entry *records;
 	uint32_t nr_records;
 	uint32_t alloc_records;
@@ -42,6 +44,7 @@ struct advfs_log_scan {
 	struct advfs_txn_scan *txns;
 	uint32_t nr_txns;
 	uint32_t highest_lsn;
+	uint32_t stable_lsn;	/* from the newest commit record */
 };
 
 /* ------------------------------------------------------------------ */
@@ -109,15 +112,12 @@ advfs_log_is_clean_shutdown(struct advfs_sb_info *sbi)
 /* Log scanning — collect all records grouped by transaction          */
 /* ------------------------------------------------------------------ */
 
+/* Transaction ids start again at every mount, so an id does not tell two
+ * transactions in the log apart: every commit record gets an entry. */
 static struct advfs_txn_scan *
-find_or_create_txn(struct advfs_log_scan *scan, uint32_t txn_id)
+create_txn(struct advfs_log_scan *scan, uint32_t txn_id)
 {
 	uint32_t i;
-
-	for (i = 0; i < scan->nr_txns; i++) {
-		if (scan->txns[i].txn_id == txn_id)
-			return &scan->txns[i];
-	}
 
 	if (scan->nr_txns >= RECOVERY_MAX_TXNS)
 		return NULL;
@@ -166,87 +166,265 @@ txn_add_record(struct advfs_txn_scan *txn, uint32_t agent_id,
 	return 0;
 }
 
+/* Forget the transactions collected so far */
+static void
+advfs_log_scan_reset(struct advfs_log_scan *scan)
+{
+	uint32_t i, j;
+
+	for (i = 0; i < scan->nr_txns; i++) {
+		struct advfs_txn_scan *txn = &scan->txns[i];
+
+		for (j = 0; j < txn->nr_records; j++)
+			kfree(txn->records[j].data);
+		kfree(txn->records);
+	}
+	scan->nr_txns = 0;
+	scan->stable_lsn = 0;
+}
+
+static void
+advfs_log_scan_free(struct advfs_log_scan *scan)
+{
+	if (!scan->txns)
+		return;
+
+	advfs_log_scan_reset(scan);
+	kfree(scan->txns);
+	scan->txns = NULL;
+}
+
+/* A transaction has at most this many log pages before its commit record */
+#define RECOVERY_TXN_PAGES	(2 * FTX_MAX_RECORDS)
+
+/* The valid pages of the log: lsns[p] is the LSN of ring page p, or 0 */
+struct advfs_log_map {
+	uint32_t *lsns;
+	uint32_t  nr;		/* pages in the ring */
+	uint32_t  head;		/* page with the highest LSN */
+	uint32_t  highest;
+};
+
+/*
+ * One record takes one page and one LSN, and pages are written in ring
+ * order, so the page with the highest LSN fixes where any other LSN of this
+ * mount is. True if the log has that page; *pg_idx is where.
+ */
+static bool
+log_map_has(const struct advfs_log_map *map, uint32_t lsn, uint32_t *pg_idx)
+{
+	uint32_t back = map->highest - lsn;
+
+	if (lsn == 0 || lsn > map->highest || back >= map->nr)
+		return false;
+	*pg_idx = (map->head + map->nr - back) % map->nr;
+	return map->lsns[*pg_idx] == lsn;
+}
+
+/* The data words of a commit record, NULL if pg holds another record */
+static const uint32_t *
+log_commit_words(const advfs_log_pg_t *pg, uint32_t *nr_words)
+{
+	const advfs_log_rec_hdr_t *rh =
+	    (const advfs_log_rec_hdr_t *)&pg->data[0];
+	const uint32_t *payload = &pg->data[ADVFS_LOG_REC_HDR_WORDS];
+
+	if (rh->wordCnt <= ADVFS_LOG_REC_HDR_WORDS ||
+	    rh->clientWordCnt > ADVFS_DATA_WORDS_PG ||
+	    rh->clientWordCnt < 4 ||
+	    payload[0] != 0 || payload[3] != 0xFFFFFFFFU)
+		return NULL;
+
+	*nr_words = rh->clientWordCnt - 2;
+	return &payload[2];
+}
+
+/*
+ * Whether the log has every record of the transaction that the commit record
+ * at lsn ends. Commit records that do not name their first record come from
+ * a module that could not tell either; they count as complete.
+ */
+static bool
+log_commit_complete(const struct advfs_log_map *map, uint32_t lsn,
+    const uint32_t *words, uint32_t nr_words)
+{
+	uint32_t first, l, pg_idx;
+
+	if (nr_words < ADVFS_LOG_COMMIT_WORDS)
+		return true;
+
+	first = words[3];
+	if (first > lsn || lsn - first > RECOVERY_TXN_PAGES)
+		return false;
+	for (l = first; l < lsn; l++) {
+		if (!log_map_has(map, l, &pg_idx))
+			return false;
+	}
+	return true;
+}
+
 /*
  * advfs_log_scan_all -- read all valid log pages and group records by txn.
  *
- * Record layout per page (one record per page in Phase 3.1b):
- *   data[0..11]: advfs_log_rec_hdr_t (12 words)
- *   data[12]:    agent_id
- *   data[13]:    is_redo (1 or 0)
- *   data[14..N]: agent-specific payload
+ * Phase 3.1 format: each log page contains one record with layout:
+ *   advfs_log_rec_hdr_t (12 words) + payload:
+ *     word[0]: agent_id
+ *     word[1]: is_redo (1=redo, 0=undo)
+ *     word[2..]: agent-specific data
  *
- * Commit sentinel (agent_id == 0):
- *   data[14]:    txn_id
- *   data[15]:    0xFFFFFFFF
+ * Commit sentinel: agent_id=0, data[0]=txn_id, data[1]=0xFFFFFFFF
  *
- * Transaction grouping: records are written sequentially by ftx_done —
- * all redo/undo records for a txn, then the commit. We accumulate
- * records into a "pending" list and assign them to a txn_id when the
- * commit is seen. Records after the last commit are uncommitted.
+ * Transaction grouping (review S3):
+ *   Phase 3.1 records do NOT carry an explicit txn_id per record.
+ *   All records between two consecutive commit sentinels belong to
+ *   the transaction identified by the later sentinel's data[0].
+ *   This is correct because advfs_log_commit_transaction() holds
+ *   log_lock across all record writes + commit sentinel, so no
+ *   interleaving is possible.
  *
- * ASSUMPTION (review C1/R2, S1, R1, item 1):
- * Records for a single transaction are contiguous in the log. This
- * holds because ftx_done holds log_lock across the entire root commit
- * (all redo/undo records + commit sentinel written atomically under
- * one log_lock acquisition — review R2 fix). No interleaving between
- * concurrent transactions is possible.
- * If per-record log_lock is added in Phase 4, each record must carry
- * its txn_id and grouping must use that instead of the pending-list
- * approach.
+ * Page order is not record order: the log is a ring, and a clean unmount
+ * only rewrites page 0, so pages behind the tail still hold valid records
+ * of earlier mounts. What this mount wrote is found from the page with the
+ * highest LSN (log_map_has).
+ *
+ * Only a commit record makes the device flush, so the pages behind the last
+ * flushed commit record can have reached the disk in any combination: a
+ * record can be missing while a later one, or the commit record itself, is
+ * there. Such a transaction never touched its home pages and is dropped.
+ * The newest commit record that has all its records ends the log; from
+ * there back the pages have no gaps as far as replay needs them, because
+ * every flush covered them.
  *
  * Phase 3.2: single forward redo pass (review S2, I1).
  * Correct because: (1) records within a txn replay in dependency
  * order, (2) transactions replay in LSN order, (3) no cross-fileset
- * dependencies. Phase 4 (clone filesets) requires 3-pass separation.
+ * dependencies in single-fileset Phase 3.
  */
 static int
 advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 {
 	struct advfs_journal *j = &sbi->journal;
+	struct advfs_log_map map = { .nr = j->log_pg_count };
 	advfs_log_pg_t *pg;
-	uint32_t p;
+	uint32_t p, lsn, lo, top, end = 0;
 	/* Pending records not yet assigned to a txn */
 	struct advfs_rec_entry *pending = NULL;
 	uint32_t nr_pending = 0, alloc_pending = 0;
+	uint32_t i;
 	int err = 0;
 
 	memset(scan, 0, sizeof(*scan));
 
 	scan->txns = kcalloc(RECOVERY_MAX_TXNS,
 	    sizeof(struct advfs_txn_scan), GFP_KERNEL);
-	if (!scan->txns)
-		return -ENOMEM;
-
 	pg = kmalloc(sizeof(*pg), GFP_KERNEL);
-	if (!pg) {
+	map.lsns = kvcalloc(map.nr, sizeof(*map.lsns), GFP_KERNEL);
+	if (!scan->txns || !pg || !map.lsns) {
 		kfree(scan->txns);
 		scan->txns = NULL;
-		return -ENOMEM;
+		err = -ENOMEM;
+		goto out;
 	}
 
-	for (p = 0; p < j->log_pg_count; p++) {
+	for (p = 0; p < map.nr; p++) {
+		if (advfs_log_read_page(sbi, p, pg) != 0)
+			continue;
+		map.lsns[p] = pg->hdr.thisPageLSN.num;
+		if (map.lsns[p] > map.highest) {
+			map.highest = map.lsns[p];
+			map.head = p;
+		}
+	}
+	scan->highest_lsn = map.highest;
+	if (map.highest == 0)
+		goto out;
+
+	/* The newest commit record that has all its records */
+	for (lsn = map.highest; lsn > 0 &&
+	    map.highest - lsn <= RECOVERY_TXN_PAGES + 1; lsn--) {
+		const uint32_t *words;
+		uint32_t nr_words;
+
+		if (!log_map_has(&map, lsn, &p) ||
+		    advfs_log_read_page(sbi, p, pg) != 0)
+			continue;
+		words = log_commit_words(pg, &nr_words);
+		if (words && log_commit_complete(&map, lsn, words, nr_words)) {
+			end = lsn;
+			break;
+		}
+	}
+
+	/* Without one, all there is are records of a transaction that did
+	 * not commit, behind the highest LSN or in front of it */
+	lo = top = end ? end : map.highest;
+	while (log_map_has(&map, lo - 1, &p))
+		lo--;
+	while (log_map_has(&map, top + 1, &p))
+		top++;
+
+	for (lsn = lo; lsn <= top; lsn++) {
 		advfs_log_rec_hdr_t *rh;
+		const uint32_t *words;
 		uint32_t *payload;
 		uint32_t agent_id, is_redo_flag;
-		uint32_t payload_words, data_words, data_len;
-		uint32_t lsn;
-		int rc;
+		uint32_t payload_words, nr_words, data_len;
 
-		rc = advfs_log_read_page(sbi, p, pg);
-		if (rc == -EUCLEAN)
-			break;	/* torn page = log tail */
-		if (rc != 0)
-			break;	/* I/O error = stop scanning */
+		if (!log_map_has(&map, lsn, &p) ||
+		    advfs_log_read_page(sbi, p, pg) != 0) {
+			err = -EIO;
+			goto out;
+		}
 
-		/* Empty page (clean shutdown marker) */
-		if (pg->hdr.curLastRec == (int16_t)-1)
-			break;
+		words = log_commit_words(pg, &nr_words);
+		if (words) {
+			struct advfs_txn_scan *txn;
+			uint32_t first = nr_words >= ADVFS_LOG_COMMIT_WORDS ?
+			    words[3] : 0;
+
+			/* Behind the end: a commit record without all its
+			 * records, and those that are there */
+			if (lsn > end) {
+				for (i = 0; i < nr_pending; i++)
+					kfree(pending[i].data);
+				nr_pending = 0;
+				break;
+			}
+
+			/* Assign all pending records to this txn */
+			txn = create_txn(scan, words[0]);
+			if (!txn) {
+				err = -ENOMEM;
+				goto out;
+			}
+			txn->committed = true;
+			txn->commit_lsn = lsn;
+			txn->partial = first != 0 &&
+			    (first < lo || first > lsn);
+			/* Commit records without the third word come from
+			 * a module that did not track it: replay all. */
+			scan->stable_lsn = nr_words >= 3 ? words[2] : 0;
+
+			for (i = 0; i < nr_pending; i++) {
+				/* Records in front of the first one are
+				 * what a failed commit left behind */
+				if (pending[i].lsn >= first)
+					err = txn_add_record(txn,
+					    pending[i].agent_id,
+					    pending[i].is_redo,
+					    pending[i].data,
+					    pending[i].data_len,
+					    pending[i].lsn);
+				kfree(pending[i].data);
+				pending[i].data = NULL;
+				if (err)
+					goto out;
+			}
+			nr_pending = 0;
+			continue;
+		}
 
 		rh = (advfs_log_rec_hdr_t *)&pg->data[0];
-		lsn = rh->lsn.num;
-
-		if (lsn > scan->highest_lsn)
-			scan->highest_lsn = lsn;
 
 		/* Extract payload after record header */
 		if (rh->wordCnt <= ADVFS_LOG_REC_HDR_WORDS)
@@ -262,46 +440,12 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 		agent_id = payload[0];
 		is_redo_flag = payload[1];
 
-		/* Check for commit sentinel */
-		if (agent_id == 0 && payload_words >= 2) {
-			uint32_t *commit_data = &payload[2];
-			uint32_t txn_id;
-			struct advfs_txn_scan *txn;
-			uint32_t i;
-
-			if (payload_words < 4)
-				continue;
-
-			txn_id = commit_data[0];
-			if (commit_data[1] != 0xFFFFFFFFU)
-				continue; /* not a commit sentinel */
-
-			/* Assign all pending records to this txn */
-			txn = find_or_create_txn(scan, txn_id);
-			if (!txn) {
-				err = -ENOMEM;
-				goto out;
-			}
-			txn->committed = true;
-
-			for (i = 0; i < nr_pending; i++) {
-				err = txn_add_record(txn,
-				    pending[i].agent_id,
-				    pending[i].is_redo,
-				    pending[i].data,
-				    pending[i].data_len,
-				    pending[i].lsn);
-				kfree(pending[i].data);
-				if (err)
-					goto out;
-			}
-			nr_pending = 0;
+		/* Agent 0 is the commit record's; anything else it has
+		 * is not a record */
+		if (agent_id == 0)
 			continue;
-		}
 
-		/* Non-commit record: add to pending list */
-		data_words = payload_words - 2;
-		data_len = data_words * 4;
+		data_len = (payload_words - 2) * 4;
 
 		/* M3 fix (review): cap allocation from untrusted on-disk value */
 		if (data_len > ADVFS_PGSZ) {
@@ -347,9 +491,8 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 	 * synthetic uncommitted transaction for them */
 	if (nr_pending > 0) {
 		struct advfs_txn_scan *txn;
-		uint32_t i;
 
-		txn = find_or_create_txn(scan, 0xFFFFFFFEU);
+		txn = create_txn(scan, 0xFFFFFFFEU);
 		if (!txn) {
 			err = -ENOMEM;
 			goto out;
@@ -364,6 +507,7 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 			    pending[i].data_len,
 			    pending[i].lsn);
 			kfree(pending[i].data);
+			pending[i].data = NULL;
 			if (err)
 				goto out;
 		}
@@ -372,35 +516,12 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 
 out:
 	/* Free any remaining pending records on error */
-	{
-		uint32_t i;
-
-		for (i = 0; i < nr_pending; i++)
-			kfree(pending[i].data);
-	}
+	for (i = 0; i < nr_pending; i++)
+		kfree(pending[i].data);
 	kfree(pending);
 	kfree(pg);
+	kvfree(map.lsns);
 	return err;
-}
-
-static void
-advfs_log_scan_free(struct advfs_log_scan *scan)
-{
-	uint32_t i, j;
-
-	if (!scan->txns)
-		return;
-
-	for (i = 0; i < scan->nr_txns; i++) {
-		struct advfs_txn_scan *txn = &scan->txns[i];
-
-		for (j = 0; j < txn->nr_records; j++)
-			kfree(txn->records[j].data);
-		kfree(txn->records);
-	}
-	kfree(scan->txns);
-	scan->txns = NULL;
-	scan->nr_txns = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -475,6 +596,22 @@ advfs_recovery_redo_pass(struct advfs_sb_info *sbi,
 		if (!txn->committed)
 			continue;
 
+		/* All pages of this transaction are on disk, and later
+		 * ones may have changed them or given their blocks to
+		 * file data since. */
+		if (txn->commit_lsn <= scan->stable_lsn)
+			continue;
+
+		/* Nothing overwrites the records of a transaction whose
+		 * pages can still be missing; without them it cannot be
+		 * replayed in part. */
+		if (txn->partial) {
+			printk(KERN_ERR
+			    "advfs: recovery: records of the transaction at LSN %u are missing\n",
+			    txn->commit_lsn);
+			return -EUCLEAN;
+		}
+
 		/* Walk records in FORWARD order */
 		for (r = 0; r < txn->nr_records; r++) {
 			struct advfs_rec_entry *rec = &txn->records[r];
@@ -510,10 +647,26 @@ advfs_recovery_redo_pass(struct advfs_sb_info *sbi,
 /* ------------------------------------------------------------------ */
 
 static int
-advfs_recovery_finalize(struct advfs_sb_info *sbi)
+advfs_recovery_finalize(struct advfs_sb_info *sbi, uint32_t highest_lsn)
 {
-	/* Write clean shutdown marker to log (same as advfs_log_shutdown) */
+	struct advfs_journal *j = &sbi->journal;
+	int err;
+
+	/* Tag redo restores the slots; the free list links them */
+	err = advfs_tag_rebuild_free_list(sbi);
+	if (err)
+		return err;
+
+	/* Write clean shutdown marker to log (same as advfs_log_shutdown).
+	 * It goes to page 0 with an LSN above every record found, and the
+	 * next record has to replace it there: a marker left in place would
+	 * hide the records of this mount from the next recovery. */
+	j->next_lsn = highest_lsn + 1;
 	advfs_log_shutdown(sbi);
+	j->next_lsn++;
+	j->tail_pg = 0;
+	j->commit_lsn = j->next_lsn - 1;
+	j->stable_lsn = j->commit_lsn;
 
 	/* Rebuild SBM free-run tree on ALL active volumes.
 	 * Phase 4.2: undo/redo callbacks may have modified SBM bits on
@@ -580,7 +733,8 @@ int advfs_recovery(struct advfs_sb_info *sbi)
 	if (err)
 		goto fail;
 
-	if (scan.nr_txns == 0) {
+	/* No record at all: a log that was never written to */
+	if (scan.highest_lsn == 0) {
 		advfs_log_scan_free(&scan);
 		return 0;
 	}
@@ -603,12 +757,9 @@ int advfs_recovery(struct advfs_sb_info *sbi)
 	}
 
 	/* Finalize: checkpoint log + rebuild SBM */
-	err = advfs_recovery_finalize(sbi);
+	err = advfs_recovery_finalize(sbi, scan.highest_lsn);
 	if (err)
 		goto fail;
-
-	/* Update LSN counter past recovered records */
-	sbi->journal.next_lsn = scan.highest_lsn + 1;
 
 	printk(KERN_INFO "advfs: recovery complete\n");
 	advfs_log_scan_free(&scan);
