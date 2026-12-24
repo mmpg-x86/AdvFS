@@ -477,6 +477,16 @@ ln /mnt/vdb/p1 /mnt/vdb/d/l1 && ln /mnt/vdb/p1 /mnt/vdb/d/l2 && ln /mnt/vdb/p1 /
 	mv /mnt/vdb/d/new /mnt/vdb/d/old && mkdir /mnt/vdb/d/b/dev && mknod /mnt/vdb/d/b/dev/c c 250 300 &&
 	mknod /mnt/vdb/d/b/dev/p p || fail "crash test links failed"
 dd if=/dev/vdb of=/dev/vda bs=8192 count=2048 2>/dev/null || fail "crash copy failed"
+# A read-only mount has to replay the log as well, and may become writable
+mount -t advfs -o ro /dev/vda /mnt/test || fail "read-only mount of a dirty volume failed"
+[ "$(cat /mnt/test/p5)" = data-p5 ] && [ "$(stat -c %h /mnt/test/p1)" = 3 ] || fail "read-only mount did not replay the log"
+echo x 2>/dev/null > /mnt/test/ro && fail "wrote to a read-only mount"
+mount -o remount,rw /mnt/test && echo rw > /mnt/test/rw && sync || fail "remount read-write failed"
+mount -o remount,ro /mnt/test || fail "remount read-only failed"
+umount /mnt/test || fail "umount after remounts failed"
+fsck_advfs /dev/vda || fail "fsck_advfs found errors after the remounts"
+mount -t advfs /dev/vda /mnt/test && [ "$(cat /mnt/test/rw)" = rw ] && umount /mnt/test || fail "file written after the remount is lost"
+dd if=/dev/vdb of=/dev/vda bs=8192 count=2048 2>/dev/null || fail "second crash copy failed"
 umount /mnt/vdb || fail "umount of the crash test source failed"
 mount -t advfs /dev/vda /mnt/test || fail "mount of the crash copy failed"
 dmesg | grep -q "recovery: [1-9][0-9]* transactions found" || fail "crash copy was not replayed"
