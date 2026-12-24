@@ -493,16 +493,18 @@ main(int argc, char *argv[])
 	/* Messages of the library go to stderr: keep the order */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (advfs_dom_open(&dom, &argv[i], argc - i,
-	    mode != M_CHECK ? ADVFS_DOM_RW : 0) != ADVFS_E_OK)
+	    mode != M_CHECK ? ADVFS_DOM_RW :
+	    salvage != NULL ? ADVFS_DOM_TRU64 : 0) != ADVFS_E_OK)
 		return EX_OPER;
-	if (no_advfs(&dom)) {
+	if (!dom.tru64 && no_advfs(&dom)) {
 		advfs_dom_close(&dom);
 		return EX_OPER;
 	}
 	if (dom.in_use)
 		printf("The volume is in use: what is reported can be "
 		    "wrong.\n");
-	if (salvage != NULL && (v = advfs_dom_foreign(&dom, true)) != NULL) {
+	if (salvage != NULL && !dom.tru64 &&
+	    (v = advfs_dom_foreign(&dom, true)) != NULL) {
 		printf("Nothing saved: volume %u, %s, is part of another "
 		    "domain.\n", v->vd, v->path);
 		ret = EX_OPER;
