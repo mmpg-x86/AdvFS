@@ -56,3 +56,6 @@ tests/unit/test_vrestore
 _localreviews/
 tests/fuzz/fuzz_fsck
 tests/integration/test_full_pipeline
+tests/tru64-image/fsck_san
+tests/tru64-image/images/
+__pycache__/
