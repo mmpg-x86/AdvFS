@@ -21,6 +21,41 @@
      *)
          _notrun "$FSTYP does not support log state probing."
          ;;
+@@ -590,6 +597,24 @@
+     echo "  /dev/null     data=ordered,journal_checksum"
+ }
+ 
++# mkfs_advfs has no options for the log. mkfs.advfs of the guest takes the
++# first column as the name of the fileset.
++_advfs_log_config()
++{
++    echo "# mkfs-opt             mount-opt"
++    echo "# ------------------------------"
++    echo "  test1     relatime"
++    echo "  test2     discard"
++    echo "  test3     dirsync"
++    echo "  test4     sync"
++    echo "  test5     usrquota,grpquota"
++    echo "  test6     nodiscard,relatime"
++    echo "  test7     discard,dirsync"
++    echo "  test8     discard,sync"
++    echo "  test9     discard,usrquota,grpquota"
++    echo "  test10    dirsync,usrquota,grpquota"
++}
++
+ _get_log_configs()
+ {
+     case "$FSTYP" in
+@@ -602,6 +627,9 @@
+     ext4)
+         _ext4_log_config
+         ;;
++    advfs)
++        _advfs_log_config
++        ;;
+     *)
+         _notrun "$FSTYP does not support log configs."
+         ;;
 --- a/common/rc
 +++ b/common/rc
 @@ -1425,6 +1425,9 @@

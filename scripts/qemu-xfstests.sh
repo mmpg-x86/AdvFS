@@ -129,6 +129,8 @@ dev=${@: -1}
 [ "$1" != -- ] || shift
 # Another -s, from _scratch_mkfs_sized, replaces the first one
 size=$(blockdev --getsize64 "$dev" 2>/dev/null || stat -c %s "$dev")
+# -l comes from _advfs_log_config
+[ "$1" != -l ] || set -- -f "${@:2}"
 exec /opt/advfs/mkfs_advfs -s "$((size / 1048576))m" -d xfstests -f default "$@" </dev/null
 MKFS
 # fsck(8) and xfstests pass options that fsck_advfs does not have
