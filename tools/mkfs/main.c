@@ -284,9 +284,10 @@ mk_compute_layout(uint32_t vd_blk_cnt, uint32_t log_pgs, mk_layout_t *L)
 	 * size.  Fixed 2026-04-05.
 	 */
 	num_clusters = vd_blk_cnt;
-	sbm_pgs = (num_clusters + ADVFS_SBM_BITS - 1U) / ADVFS_SBM_BITS;
-	if (sbm_pgs == 0)
-		sbm_pgs = 1U;
+	/* Rounded up; the sum could overflow on a volume of nearly 32 TiB */
+	sbm_pgs = num_clusters / ADVFS_SBM_BITS;
+	if (sbm_pgs == 0 || num_clusters % ADVFS_SBM_BITS != 0)
+		sbm_pgs++;
 	L->sbm_pgs  = sbm_pgs;
 	L->sbm_blks = mk_roundup(ADVFS_PGSZ_IN_BLKS * sbm_pgs, MK_STG_CLUSTER);
 
@@ -1652,7 +1653,8 @@ main(int argc, char *argv[])
 		goto refused;
 	}
 
-	if (img_size / ADVFS_PGSZ > UINT32_MAX) {
+	/* The last two block numbers have another meaning in extent maps */
+	if (img_size / ADVFS_PGSZ > ADVFS_PERM_HOLE_START) {
 		fprintf(stderr, "mkfs_advfs: size too large\n");
 		goto refused;
 	}
