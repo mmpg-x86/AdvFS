@@ -3,7 +3,7 @@
  * advfs_file.c -- file operations and address_space_operations.
  *
  * Phase 2: entire address space is iomap-managed. Both reads and writes
- * go through advfs_iomap_ops. This prevents the buffer_head vs iomap
+ * go through advfs_iomap_begin(). This prevents the buffer_head vs iomap
  * folio state conflict that caused the writeback hang (review R1 finding).
  *
  * The old block_read_full_folio + mpage_readahead path is removed.
@@ -21,19 +21,19 @@
 static int advfs_read_folio(struct file *file, struct folio *folio)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-	iomap_bio_read_folio(folio, &advfs_iomap_ops);
+	iomap_bio_read_folio(folio, ADVFS_IOMAP);
 	return 0;
 #else
-	return iomap_read_folio(folio, &advfs_iomap_ops);
+	return iomap_read_folio(folio, ADVFS_IOMAP);
 #endif
 }
 
 static void advfs_readahead(struct readahead_control *rac)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-	iomap_bio_readahead(rac, &advfs_iomap_ops);
+	iomap_bio_readahead(rac, ADVFS_IOMAP);
 #else
-	iomap_readahead(rac, &advfs_iomap_ops);
+	iomap_readahead(rac, ADVFS_IOMAP);
 #endif
 }
 
@@ -59,7 +59,7 @@ static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		/* So that truncate can wait for those that have started
 		 * and none begins while it frees blocks */
 		inode_lock_shared(inode);
-		ret = iomap_dio_rw(iocb, to, &advfs_iomap_ops, NULL,
+		ret = iomap_dio_rw(iocb, to, ADVFS_IOMAP, NULL,
 		    0, NULL, 0);
 		inode_unlock_shared(inode);
 		return ret;
@@ -87,10 +87,10 @@ static int advfs_clear_past_eof(struct inode *inode, loff_t to)
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
 		err = iomap_zero_range(inode, pos, len, NULL,
-		    &advfs_iomap_ops, NULL, NULL);
+		    ADVFS_IOMAP, NULL, NULL);
 #else
 		err = iomap_zero_range(inode, pos, len, NULL,
-		    &advfs_iomap_ops);
+		    ADVFS_IOMAP);
 #endif
 		/* Not left to writeback: an fsync of what is written further
 		 * up takes the new size to disk, but not this page. */
@@ -105,7 +105,7 @@ static int advfs_clear_past_eof(struct inode *inode, loff_t to)
 	for (pos = next; pos < to; pos = next) {
 		struct iomap iomap = { };
 
-		err = advfs_iomap_ops.iomap_begin(inode, pos, to - pos, 0,
+		err = advfs_iomap_begin(inode, pos, to - pos, 0,
 		    &iomap, NULL);
 		if (err)
 			return err;
@@ -155,16 +155,16 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	ret = -ENOTBLK;
 	if (iocb->ki_flags & IOCB_DIRECT)
-		ret = iomap_dio_rw(iocb, from, &advfs_iomap_ops, NULL,
+		ret = iomap_dio_rw(iocb, from, ADVFS_IOMAP, NULL,
 		    IOMAP_DIO_FORCE_WAIT, NULL, 0);	/* syncs itself */
 	/* Also when a direct write could not drop the page cache */
 	if (ret == -ENOTBLK) {
 		sync = true;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-		ret = iomap_file_buffered_write(iocb, from, &advfs_iomap_ops,
+		ret = iomap_file_buffered_write(iocb, from, ADVFS_IOMAP,
 		    NULL, NULL);
 #else
-		ret = iomap_file_buffered_write(iocb, from, &advfs_iomap_ops,
+		ret = iomap_file_buffered_write(iocb, from, ADVFS_IOMAP,
 		    NULL);
 #endif
 	}
@@ -228,9 +228,9 @@ static vm_fault_t advfs_page_mkwrite(struct vm_fault *vmf)
 	 * and then the transaction lock under the folio lock. Nothing that
 	 * holds one of these waits for a folio or touches user memory. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-	ret = iomap_page_mkwrite(vmf, &advfs_iomap_ops, NULL);
+	ret = iomap_page_mkwrite(vmf, ADVFS_IOMAP, NULL);
 #else
-	ret = iomap_page_mkwrite(vmf, &advfs_iomap_ops);
+	ret = iomap_page_mkwrite(vmf, ADVFS_IOMAP);
 #endif
 	sb_end_pagefault(sb);
 	return ret;
@@ -262,7 +262,7 @@ static int advfs_extend(struct inode *inode, loff_t size)
 	return 0;
 }
 
-int advfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *iattr)
 {
 	struct inode *inode = d_inode(dentry);
@@ -363,7 +363,7 @@ out:
 static int advfs_fiemap(struct inode *inode,
     struct fiemap_extent_info *fieinfo, u64 start, u64 len)
 {
-	return iomap_fiemap(inode, fieinfo, start, len, &advfs_iomap_ops);
+	return iomap_fiemap(inode, fieinfo, start, len, ADVFS_IOMAP);
 }
 
 const struct file_operations advfs_file_fops = {

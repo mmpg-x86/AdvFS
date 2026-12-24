@@ -35,6 +35,14 @@
 #include "advfs_bmt.h"
 #include "advfs_extents.h"
 #include <linux/ioctl.h>
+#include <linux/iomap.h>
+
+/* 7.4 made the idmap argument of the inode operations const */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+typedef const struct mnt_idmap advfs_idmap_t;
+#else
+typedef struct mnt_idmap advfs_idmap_t;
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Volume management ioctls (DP-4.0 §10, Phase 4.3)                  */
@@ -750,7 +758,7 @@ int fta_vd_remove_redo(struct super_block *sb, const void *rec, uint32_t len);
 int fta_vd_remove_undo(struct super_block *sb, const void *rec, uint32_t len);
 
 /* advfs_file.c — shared setattr */
-int advfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *iattr);
 
 /* advfs_file.c */
@@ -844,7 +852,15 @@ void advfs_xtra_free(struct super_block *sb, struct advfs_inode_info *ii,
 int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 
 /* advfs_iomap.c */
+int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+    unsigned flags, struct iomap *iomap, struct iomap *srcmap);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+DECLARE_IOMAP_ITER_NEXT(advfs_iomap_next);
+#define ADVFS_IOMAP	advfs_iomap_next
+#else
 extern const struct iomap_ops advfs_iomap_ops;
+#define ADVFS_IOMAP	(&advfs_iomap_ops)
+#endif
 int advfs_writepages(struct address_space *mapping,
     struct writeback_control *wbc);
 

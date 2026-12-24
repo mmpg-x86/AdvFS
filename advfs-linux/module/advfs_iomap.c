@@ -17,7 +17,7 @@
 #include "advfs_internal.h"
 #include <linux/iomap.h>
 
-static int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
     unsigned flags, struct iomap *iomap, struct iomap *srcmap)
 {
 	struct super_block *sb = inode->i_sb;
@@ -150,10 +150,15 @@ static int advfs_iomap_end(struct inode *inode, loff_t pos, loff_t length,
 	return 0;
 }
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+DEFINE_IOMAP_ITER_NEXT_END(advfs_iomap_next, advfs_iomap_begin,
+    advfs_iomap_end);
+#else
 const struct iomap_ops advfs_iomap_ops = {
 	.iomap_begin = advfs_iomap_begin,
 	.iomap_end   = advfs_iomap_end,
 };
+#endif
 
 /* ------------------------------------------------------------------ */
 /* writeback                                                          */

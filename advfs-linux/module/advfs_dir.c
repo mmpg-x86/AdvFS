@@ -1809,7 +1809,7 @@ static void advfs_dir_changed(struct inode *dir)
 
 /* The attributes of a new file in dir, as inode_init_owner() sets them */
 static void advfs_new_attr_init(struct advfs_new_attr *attr,
-    struct mnt_idmap *idmap, struct inode *dir, umode_t mode, uint32_t nlink)
+    advfs_idmap_t *idmap, struct inode *dir, umode_t mode, uint32_t nlink)
 {
 	struct user_namespace *ns = dir->i_sb->s_user_ns;
 
@@ -1831,7 +1831,7 @@ static void advfs_new_attr_init(struct advfs_new_attr *attr,
  * to complete: a crash before it gets its name leaks it, but never leaves a
  * name for something that is not complete.
  */
-static struct inode *advfs_new_inode(struct mnt_idmap *idmap,
+static struct inode *advfs_new_inode(advfs_idmap_t *idmap,
     struct inode *dir, umode_t mode, uint32_t nlink)
 {
 	struct super_block *sb = dir->i_sb;
@@ -1910,7 +1910,7 @@ static int advfs_name_inode(struct inode *dir, struct dentry *dentry,
 	return 0;
 }
 
-static int advfs_mknod(struct mnt_idmap *idmap, struct inode *dir,
+static int advfs_mknod(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode, dev_t rdev)
 {
 	struct super_block *sb = dir->i_sb;
@@ -1968,8 +1968,13 @@ fail:
 	return err;
 }
 
-static int advfs_create(struct mnt_idmap *idmap, struct inode *dir,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+static int advfs_create(advfs_idmap_t *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode)
+#else
+static int advfs_create(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode, bool excl)
+#endif
 {
 	return advfs_mknod(idmap, dir, dentry, mode, 0);
 }
@@ -2166,7 +2171,7 @@ out:
  * The directory is complete on disk before its name is added, so a crash
  * in between leaks an unnamed directory but never leaves a broken one.
  */
-static int advfs_do_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+static int advfs_do_mkdir(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode)
 {
 	struct advfs_dir_slot slot;
@@ -2200,13 +2205,13 @@ static int advfs_do_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
-static struct dentry *advfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+static struct dentry *advfs_mkdir(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode)
 {
 	return ERR_PTR(advfs_do_mkdir(idmap, dir, dentry, mode));
 }
 #else
-static int advfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+static int advfs_mkdir(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode)
 {
 	return advfs_do_mkdir(idmap, dir, dentry, mode);
@@ -2335,7 +2340,7 @@ static int advfs_dir_set_parent(struct inode *inode,
 	return -EUCLEAN;
 }
 
-static int advfs_rename(struct mnt_idmap *idmap,
+static int advfs_rename(advfs_idmap_t *idmap,
     struct inode *old_dir, struct dentry *old_dentry,
     struct inode *new_dir, struct dentry *new_dentry,
     unsigned int flags)
@@ -2529,7 +2534,7 @@ out:
 }
 
 /* As with mkdir, the symlink is complete before it gets its name */
-static int advfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
+static int advfs_symlink(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, const char *symname)
 {
 	uint32_t len = strlen(symname);
@@ -2567,7 +2572,7 @@ static int advfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 /* advfs_tmpfile                                                      */
 /* ------------------------------------------------------------------ */
 
-static int advfs_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
+static int advfs_tmpfile(advfs_idmap_t *idmap, struct inode *dir,
     struct file *file, umode_t mode)
 {
 	struct inode *inode = advfs_new_inode(idmap, dir, mode, 1);
