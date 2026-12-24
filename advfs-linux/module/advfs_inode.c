@@ -41,6 +41,8 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->xt_gen = 0;
 	ii->pending = RB_ROOT;
 	ii->tail_clear = false;
+	ii->safe_size = 0;
+	ii->size_cuts = 0;
 	ii->bsd_flags = 0;
 	ii->dir_tag = (advfs_tag_t){ };
 	ii->dindex = NULL;
@@ -868,6 +870,18 @@ static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
 	return 0;
 }
 
+/* The file is not longer than size any more. What it gets behind that from now
+ * on has to go to the disk again before its size does. */
+void advfs_size_cut(struct inode *inode, loff_t size)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+
+	mutex_lock(&ii->xt_lock);
+	ii->safe_size = min(ii->safe_size, size);
+	ii->size_cuts++;
+	mutex_unlock(&ii->xt_lock);
+}
+
 /*
  * advfs_extent_replace() for the pages of a file, and free the blocks that
  * were in there, in the transaction that writes the map. If it cannot be
@@ -903,8 +917,11 @@ int advfs_replace_pages(struct inode *inode, uint32_t first, uint32_t end,
 			    &runs);
 		/* With the map, for a writer of the inode that waits for
 		 * xt_lock */
-		if (!err)
+		if (!err) {
 			i_size_write(inode, size);
+			ii->safe_size = min(ii->safe_size, size);
+			ii->size_cuts++;
+		}
 		mutex_unlock(&ii->xt_lock);
 		*done = !err;
 		if (err)
@@ -948,6 +965,7 @@ int advfs_shrink(struct inode *inode, loff_t size)
 	 * cache, from blocks that are about to be another file's. */
 	filemap_invalidate_lock(inode->i_mapping);
 	truncate_setsize(inode, size);
+	advfs_size_cut(inode, size);
 	ADVFS_I(inode)->tail_clear = false;
 	err = advfs_replace_pages(inode, first, UINT_MAX, 0, size, &done);
 	/* Without memory for the new map the blocks stay in the file. They
@@ -2142,6 +2160,16 @@ static uint32_t advfs_xt_cells(const advfs_kern_extent_t *xt, uint32_t count,
 	return n;
 }
 
+/* The size that the file can have on disk now */
+static loff_t advfs_disk_size(struct inode *inode)
+{
+	loff_t size = i_size_read(inode);
+
+	lockdep_assert_held(&ADVFS_I(inode)->xt_lock);
+	return S_ISREG(inode->i_mode) ?
+	    min(size, ADVFS_I(inode)->safe_size) : size;
+}
+
 /*
  * Put the inode attributes and the first ADVFS_BMT_XTNTS map entries into
  * the primary mcell, and the head of the mcell chain if chain is given.
@@ -2157,7 +2185,7 @@ static int advfs_primary_fill(struct inode *inode, advfs_mcell_t *mc,
 	fst = advfs_stat_rec(mc);
 	if (!fst)
 		return -ENODATA;
-	fst->advfs_st_size = ADVFS_W64(i_size_read(inode));
+	fst->advfs_st_size = ADVFS_W64(advfs_disk_size(inode));
 	advfs_stat_fill(inode, fst);
 
 	xhdr = advfs_mcell_find_rec(mc, ADVFS_BSR_XTNTS);
@@ -2644,19 +2672,28 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 	mutex_lock(&ii->xt_lock);
 
 	/* A crash after the commit must not show what was in new blocks
-	 * before, so what the file has for them goes to disk first. A file
-	 * that is written all the time gets new ones meanwhile; the map cannot
-	 * say on disk that they are not written yet, so there is a limit. */
-	for (i = 0; i < 3 && !RB_EMPTY_ROOT(&ii->pending) &&
-	    (mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
-	    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK)); i++) {
+	 * before. Those inside the file were cleared when it got them. Those
+	 * behind its end were not, so what the file has for them goes to disk
+	 * before the size does. It can grow meanwhile: that is for the next
+	 * time, as whoever moves the end marks the inode dirty after that. If
+	 * it was cut off meanwhile, nobody knows what is on disk. */
+	while (S_ISREG(inode->i_mode) &&
+	    i_size_read(inode) > ii->safe_size) {
+		loff_t from = ii->safe_size, size = i_size_read(inode);
+		unsigned int cuts = ii->size_cuts;
+
 		mutex_unlock(&ii->xt_lock);
-		err = filemap_write_and_wait(inode->i_mapping);
+		err = filemap_write_and_wait_range(inode->i_mapping, from,
+		    size - 1);
 		mutex_lock(&ii->xt_lock);
 		/* Not with old data in the blocks. fsync() gets the error as
 		 * well, from where writeback has noted it. */
 		if (err)
 			goto out;
+		if (cuts == ii->size_cuts) {
+			ii->safe_size = size;
+			break;
+		}
 	}
 
 	/* The bits of new blocks are set with the map or before it, so that
@@ -3174,6 +3211,7 @@ static int advfs_fill_inode(struct inode *inode)
 			    ii->tag.num, inode->i_size);
 			return -EUCLEAN;
 		}
+		ii->safe_size = inode->i_size;
 		set_nlink(inode, ADVFS_R32(fst.advfs_st_nlink));
 		ii->dir_tag.num = ADVFS_R32(fst.dir_tag.num);
 		ii->dir_tag.seq = ADVFS_R32(fst.dir_tag.seq);

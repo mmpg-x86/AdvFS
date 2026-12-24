@@ -678,6 +678,12 @@ struct advfs_inode_info {
 	 * on disk. Protected by the inode lock. */
 	bool                 tail_clear;
 
+	/* Of a regular file: up to here the blocks have what was written to
+	 * them, or zeros. The size on disk is never more. Changes of the size
+	 * to less count in size_cuts. Protected by xt_lock. */
+	loff_t               safe_size;
+	unsigned int         size_cuts;
+
 	uint32_t             bsd_flags;	/* advfs_st_flags */
 
 	/* The directory of the name it got last, 0 if that is not known. On
@@ -1076,6 +1082,7 @@ int advfs_defrag(struct inode *inode, uint32_t first, uint32_t last,
     uint64_t *moved);
 int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
     uint32_t *budget);
+void advfs_size_cut(struct inode *inode, loff_t size);
 int advfs_shrink(struct inode *inode, loff_t size);
 int advfs_delete_orphans(struct super_block *sb);
 int advfs_extent_clear_runs(struct advfs_sb_info *sbi,

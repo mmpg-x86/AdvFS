@@ -629,6 +629,7 @@ static int advfs_preallocate(struct inode *inode, int mode, loff_t offset,
 		err = advfs_fill_range(inode, offset, len);
 	if (err && i_size_read(inode) > old_size) {
 		truncate_setsize(inode, old_size);
+		advfs_size_cut(inode, old_size);
 		ADVFS_I(inode)->tail_clear = false;
 		mark_inode_dirty(inode);
 	}
