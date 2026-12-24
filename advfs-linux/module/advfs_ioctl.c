@@ -18,6 +18,7 @@
 #include <linux/overflow.h>
 #include <linux/mount.h>
 #include <linux/delay.h>
+#include <linux/fsmap.h>
 
 /* Offset of mapInt[] bitmap data within an SBM page (past lgSqNm + xor_val) */
 #define ADVFS_SBM_DATA_OFF	8
@@ -1086,6 +1087,178 @@ static long advfs_ioctl_fitrim(struct file *file,
 	return err;
 }
 
+/* What FS_IOC_GETFSMAP has found. A record is written when the next one is
+ * known, as the last one has a flag. */
+struct advfs_fsmap_out {
+	struct fsmap_head __user *arg;
+	uint32_t	max;		/* 0: only count */
+	uint32_t	entries;
+	bool		have;		/* rec is valid */
+	struct fsmap	rec;
+};
+
+static int advfs_fsmap_flush(struct advfs_fsmap_out *out, bool last)
+{
+	if (!out->have)
+		return 0;
+	if (last)
+		out->rec.fmr_flags |= FMR_OF_LAST;
+	out->have = false;
+	return copy_to_user(&out->arg->fmh_recs[out->entries - 1], &out->rec,
+	    sizeof(out->rec)) ? -EFAULT : 0;
+}
+
+/* 1 if there is no room for the record */
+static int advfs_fsmap_add(struct advfs_fsmap_out *out, uint32_t dev,
+    uint32_t start, uint32_t end, uint64_t owner)
+{
+	int err;
+
+	if (out->max) {
+		if (out->entries == out->max)
+			return 1;
+		err = advfs_fsmap_flush(out, false);
+		if (err)
+			return err;
+		out->rec = (struct fsmap) {
+			.fmr_device = dev,
+			.fmr_flags = FMR_OF_SPECIAL_OWNER,
+			.fmr_physical = (uint64_t)start * ADVFS_PGSZ,
+			.fmr_owner = owner,
+			.fmr_length = (uint64_t)(end - start) * ADVFS_PGSZ,
+		};
+		out->have = true;
+	}
+	out->entries++;
+	return 0;
+}
+
+/* The records from byte low to byte high of a volume. The first one starts
+ * with the page of low, so that a call goes on where the last one ended. */
+static int advfs_fsmap_volume(struct advfs_volume *vol, uint32_t dev,
+    uint64_t low, uint64_t high, struct advfs_fsmap_out *out)
+{
+	uint32_t total = vol->total_clusters, pos;
+	int err = 0;
+
+	if (low / ADVFS_PGSZ >= total)
+		return 0;
+	pos = low / ADVFS_PGSZ;
+
+	while (!err && pos < total && (uint64_t)pos * ADVFS_PGSZ <= high) {
+		uint32_t start, count, end = total;
+		bool is_free = false;
+
+		if (advfs_free_run_get(vol, pos, &start, &count) &&
+		    start < total) {
+			is_free = start <= pos;
+			end = is_free ? min(start + count, total) : start;
+		}
+		err = advfs_fsmap_add(out, dev, pos, end,
+		    is_free ? FMR_OWN_FREE : FMR_OWN_UNKNOWN);
+		pos = end;
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		cond_resched();
+	}
+	return err;
+}
+
+static bool advfs_fsmap_key_ok(struct advfs_sb_info *sbi,
+    const struct fsmap *key)
+{
+	uint32_t i;
+
+	if (memchr_inv(key->fmr_reserved, 0, sizeof(key->fmr_reserved)))
+		return false;
+	if (key->fmr_device == 0 || key->fmr_device == U32_MAX)
+		return true;
+	for (i = 1; i <= sbi->max_vd_index; i++) {
+		struct advfs_volume *vol = advfs_extent_volume(sbi, i);
+
+		if (vol && new_encode_dev(vol->bdev->bd_dev) ==
+		    key->fmr_device)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * What the space of the volumes is used for: only free or not, as ext4 does it
+ * for the space of files. The records are in the order of the device numbers.
+ */
+static long advfs_ioctl_getfsmap(struct advfs_sb_info *sbi,
+    struct fsmap_head __user *arg)
+{
+	struct advfs_fsmap_out out = { .arg = arg };
+	const struct fsmap *lo, *hi;
+	struct fsmap_head head;
+	uint64_t low, dev = 0;	/* the device numbers below are done */
+	int err = 0;
+
+	if (copy_from_user(&head, arg, sizeof(head)))
+		return -EFAULT;
+	lo = &head.fmh_keys[0];
+	hi = &head.fmh_keys[1];
+	if (head.fmh_iflags != FMH_IF_VALID ||
+	    memchr_inv(head.fmh_reserved, 0, sizeof(head.fmh_reserved)))
+		return -EINVAL;
+	/* No record has an offset in a file */
+	if (lo->fmr_offset || (hi->fmr_offset && hi->fmr_offset != U64_MAX))
+		return -EINVAL;
+	/* The last record of a call is the low key of the next one */
+	if (check_add_overflow(lo->fmr_physical, lo->fmr_length, &low))
+		return -EINVAL;
+	if (lo->fmr_device > hi->fmr_device ||
+	    (lo->fmr_device == hi->fmr_device && low > hi->fmr_physical))
+		return -EINVAL;
+	out.max = head.fmh_count;
+
+	/* Volumes neither come nor go */
+	err = mutex_lock_killable(&sbi->volume_ops_mutex);
+	if (err)
+		return err;
+	if (!advfs_fsmap_key_ok(sbi, lo) || !advfs_fsmap_key_ok(sbi, hi))
+		err = -EINVAL;
+
+	while (!err) {
+		struct advfs_volume *next = NULL;
+		uint32_t next_dev = 0, i;
+
+		for (i = 1; i <= sbi->max_vd_index; i++) {
+			struct advfs_volume *vol = advfs_extent_volume(sbi, i);
+			uint32_t d;
+
+			if (!vol)
+				continue;
+			d = new_encode_dev(vol->bdev->bd_dev);
+			if (d >= dev && (!next || d < next_dev)) {
+				next = vol;
+				next_dev = d;
+			}
+		}
+		if (!next || next_dev > hi->fmr_device)
+			break;
+		dev = (uint64_t)next_dev + 1;
+		if (next_dev < lo->fmr_device)
+			continue;
+		err = advfs_fsmap_volume(next, next_dev,
+		    next_dev == lo->fmr_device ? low : 0,
+		    next_dev == hi->fmr_device ? hi->fmr_physical : U64_MAX,
+		    &out);
+	}
+	mutex_unlock(&sbi->volume_ops_mutex);
+
+	if (err >= 0)
+		err = advfs_fsmap_flush(&out, !err);
+	if (err)
+		return err;
+
+	head.fmh_entries = out.entries;
+	head.fmh_oflags = FMH_OF_DEV_T;
+	return copy_to_user(arg, &head, sizeof(head)) ? -EFAULT : 0;
+}
+
 /*
  * Shut the filesystem down, with the interface that XFS has for it and that
  * ext4, f2fs and others took over. Commits are on disk when they return.
@@ -1225,6 +1398,11 @@ long advfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (advfs_is_shutdown(sb))
 			return -EIO;
 		return advfs_ioctl_get_label(sbi, (char __user *)arg);
+	case FS_IOC_GETFSMAP:
+		if (advfs_is_shutdown(sb))
+			return -EIO;
+		return advfs_ioctl_getfsmap(sbi,
+		    (struct fsmap_head __user *)arg);
 	case FS_IOC_SETFSLABEL:
 	case FITRIM:
 	case ADVFS_IOC_GOINGDOWN:

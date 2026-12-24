@@ -993,6 +993,26 @@ int advfs_extent_free(struct super_block *sb,
 }
 
 /*
+ * The next run of free blocks that ends behind pos, or false. Blocks count as
+ * used while a transaction that frees them is not on disk, and while they are
+ * discarded.
+ */
+bool advfs_free_run_get(struct advfs_volume *vol, uint32_t pos,
+    uint32_t *start, uint32_t *count)
+{
+	const struct advfs_free_run *fr;
+
+	mutex_lock(&vol->sbm_lock);
+	fr = free_run_from(vol, pos);
+	if (fr) {
+		*start = fr->start;
+		*count = fr->count;
+	}
+	mutex_unlock(&vol->sbm_lock);
+	return fr;
+}
+
+/*
  * Discard the free space between two pages of a volume, in pieces of at least
  * minlen bytes. A piece is taken out of the tree while the device works on
  * it, so that nobody gets it. It still counts as free, and an allocation that

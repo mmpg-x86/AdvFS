@@ -14,6 +14,7 @@
 #include <linux/posix_acl.h>
 #include <linux/falloc.h>
 #include <linux/filelock.h>
+#include <linux/fiemap.h>
 #include <linux/iomap.h>
 #include <linux/swap.h>
 
@@ -630,6 +631,8 @@ out:
 static int advfs_fiemap(struct inode *inode,
     struct fiemap_extent_info *fieinfo, u64 start, u64 len)
 {
+	if (fieinfo->fi_flags & FIEMAP_FLAG_XATTR)
+		return advfs_xattr_fiemap(inode, fieinfo, start, len);
 	return iomap_fiemap(inode, fieinfo, start, len, ADVFS_IOMAP);
 }
 

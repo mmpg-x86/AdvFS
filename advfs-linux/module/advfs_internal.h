@@ -939,6 +939,8 @@ uint32_t advfs_sbm_chunk(uint32_t start, uint32_t count);
 int advfs_extent_set_bits(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *parent, struct advfs_volume *vol,
     uint32_t start, uint32_t count);
+bool advfs_free_run_get(struct advfs_volume *vol, uint32_t pos,
+    uint32_t *start, uint32_t *count);
 #define ADVFS_TRIM_MAX		(1U << 14)	/* pages taken at a time */
 int advfs_trim_volume(struct advfs_volume *vol, uint32_t from, uint32_t to,
     uint64_t minlen, uint64_t *trimmed);
@@ -1035,6 +1037,8 @@ struct advfs_new_acl {
 
 extern const struct xattr_handler * const advfs_xattr_handlers[];
 ssize_t advfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
+int advfs_xattr_fiemap(struct inode *inode,
+    struct fiemap_extent_info *fieinfo, u64 start, u64 len);
 struct posix_acl *advfs_get_acl(struct inode *inode, int type, bool rcu);
 int advfs_set_acl(advfs_idmap_t *idmap, struct dentry *dentry,
     struct posix_acl *acl, int type);

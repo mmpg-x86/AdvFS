@@ -15,6 +15,7 @@
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/xattr.h>
+#include <linux/fiemap.h>
 #include <linux/security.h>
 
 /* What the head record and each data record of a long entry hold */
@@ -231,6 +232,75 @@ static void pl_copy(const struct pl_chain *pl, const struct pl_entry *e,
 		start += body;
 		body = PL_DATA_BODY;
 	}
+}
+
+static bool pl_cell_used(const advfs_mcell_t *mc)
+{
+	const advfs_mcell_rec_t *rec;
+	uint32_t off, len, next;
+
+	for (off = 0; (rec = pl_rec(mc, off, &len, &next)); off = next)
+		if (rec->type == ADVFS_BSR_PROPLIST_HEAD ||
+		    rec->type == ADVFS_BSR_PROPLIST_DATA)
+			return true;
+	return false;
+}
+
+/*
+ * Where the attributes of a file are, for FIEMAP_FLAG_XATTR: every mcell with
+ * a part of them is an extent, at the offset that it has in the chain.
+ */
+int advfs_xattr_fiemap(struct inode *inode,
+    struct fiemap_extent_info *fieinfo, u64 start, u64 len)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct pl_chain pl;
+	uint32_t i, last = 0;
+	int ret;
+
+	if (advfs_is_shutdown(inode->i_sb))
+		return -EIO;
+	fieinfo->fi_flags &= ~FIEMAP_FLAG_XATTR;
+	ret = fiemap_prep(inode, fieinfo, start, &len, 0);
+	if (ret)
+		return ret;
+
+	down_read(&ii->xattr_sem);
+	ret = pl_load(inode, &pl);
+	up_read(&ii->xattr_sem);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < pl.n; i++)
+		if (pl_cell_used(&pl.c[i].mc))
+			last = i + 1;
+
+	for (i = 0; i < last && !ret; i++) {
+		const struct advfs_cell_ref *ref = &pl.c[i].ref;
+		u64 off = (u64)i * sizeof(advfs_mcell_t);
+		struct advfs_volume *vol;
+		uint32_t blk;
+
+		if (off >= start + len)
+			break;
+		if (off + sizeof(advfs_mcell_t) <= start ||
+		    !pl_cell_used(&pl.c[i].mc))
+			continue;
+		vol = advfs_extent_volume(ADVFS_SB(inode->i_sb), ref->vd);
+		ret = vol ? advfs_meta_blk(&vol->bmt, ref->id.page, &blk) :
+		    -EUCLEAN;
+		if (ret)
+			break;
+		ret = fiemap_fill_next_extent(fieinfo, off,
+		    (u64)blk * ADVFS_PGSZ +
+		    offsetof(advfs_bmt_page_t, bsMCA) +
+		    ref->id.cell * sizeof(advfs_mcell_t),
+		    sizeof(advfs_mcell_t), FIEMAP_EXTENT_DATA_INLINE |
+		    (i + 1 == last ? FIEMAP_EXTENT_LAST : 0));
+	}
+	pl_release(&pl);
+	/* 1 is the end of the caller's array */
+	return min(ret, 0);
 }
 
 /* The name with its NUL. False if it is no string of that length. */
