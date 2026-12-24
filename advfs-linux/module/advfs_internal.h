@@ -580,6 +580,10 @@ struct advfs_inode_info {
 	 * from one with a damaged link count. */
 	advfs_tag_t          dir_tag;
 
+	/* Of a large directory, see advfs_dindex.c */
+	struct mutex         dir_lock;
+	struct advfs_dindex *dindex;
+
 	/* The mcells with the extended attributes. Taken before the
 	 * transaction, and never together with xt_lock. */
 	struct rw_semaphore  xattr_sem;
@@ -664,8 +668,21 @@ void advfs_note_dio_align(struct advfs_sb_info *sbi,
     struct block_device *bdev);
 void advfs_free_inode(struct inode *inode);
 
+/* advfs_dindex.c — names of large directories, in memory */
+int advfs_dindex_lookup(struct inode *dir, uint32_t pages, const char *name,
+    uint32_t len, uint32_t *found, int max, bool make);
+uint32_t advfs_dindex_room(struct inode *dir, uint32_t pages, uint32_t start,
+    uint32_t need);
+void advfs_dindex_no_room(struct inode *dir, uint32_t page, uint32_t most);
+void advfs_dindex_new_page(struct inode *dir, uint32_t page);
+void advfs_dindex_added(struct inode *dir, uint32_t page, const char *name,
+    uint32_t len);
+void advfs_dindex_removed(struct inode *dir, uint32_t page);
+void advfs_dindex_drop(struct inode *dir);
+
 /* advfs_dir.c — directory operations + mutation helpers + agents */
 int advfs_dir_check_empty(struct inode *dir);
+int advfs_read_dir_page(struct inode *dir, uint32_t page_idx, void *buf);
 int fta_bmt_put_rec_redo(struct super_block *sb,
     const void *rec, uint32_t len);
 int advfs_cell_redo(struct advfs_volume *vol, uint32_t blk,

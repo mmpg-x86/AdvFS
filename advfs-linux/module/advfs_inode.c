@@ -21,6 +21,7 @@ void advfs_init_once(void *foo)
 	struct advfs_inode_info *ii = foo;
 
 	init_rwsem(&ii->xattr_sem);
+	mutex_init(&ii->dir_lock);
 	inode_init_once(&ii->vfs_inode);
 }
 
@@ -42,6 +43,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->tail_clear = false;
 	ii->bsd_flags = 0;
 	ii->dir_tag = (advfs_tag_t){ };
+	ii->dindex = NULL;
 	return &ii->vfs_inode;
 }
 
@@ -501,6 +503,8 @@ void advfs_evict_inode(struct inode *inode)
 			    sb->s_id, ii->tag.num, err);
 		}
 	}
+
+	advfs_dindex_drop(inode);
 
 	/* Left over if the inode could not be written: not on disk either */
 	while ((node = rb_first(&ii->pending))) {

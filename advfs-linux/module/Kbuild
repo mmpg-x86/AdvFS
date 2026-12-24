@@ -9,6 +9,7 @@ obj-m += advfs.o
 advfs-y += advfs_super.o
 advfs-y += advfs_inode.o
 advfs-y += advfs_dir.o
+advfs-y += advfs_dindex.o
 advfs-y += advfs_file.o
 advfs-y += advfs_xattr.o
 advfs-y += advfs_iomap.o

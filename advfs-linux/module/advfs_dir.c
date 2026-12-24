@@ -22,7 +22,7 @@
  * Read one directory page given the directory's cached extent map.
  * Returns 0 on success, -errno on failure.
  */
-static int advfs_read_dir_page(struct inode *dir, uint32_t page_idx,
+int advfs_read_dir_page(struct inode *dir, uint32_t page_idx,
     void *buf)
 {
 	struct advfs_volume *vol;
@@ -63,27 +63,50 @@ static uint32_t advfs_dir_page_count(struct advfs_inode_info *ii)
 /* advfs_lookup                                                       */
 /* ------------------------------------------------------------------ */
 
-/* The tag behind a name. -ENOENT if the directory does not have it. */
+/* The entry of a name */
+struct advfs_dir_pos {
+	uint32_t	pg;
+	uint32_t	off;		/* in the page */
+	uint32_t	size;
+	advfs_tag_t	tag;
+};
+
+/*
+ * Where a name is. -ENOENT if the directory does not have it. The caller has
+ * locked the directory, except for "..", which does not use the index. index
+ * says that one can be made: not if a transaction has changed the directory,
+ * as this reads the pages without the change.
+ */
 static int advfs_dir_find(struct inode *dir, const char *name, uint32_t len,
-    advfs_tag_t *tag)
+    struct advfs_dir_pos *pos, bool index)
 {
 	uint32_t npages = advfs_dir_page_count(ADVFS_I(dir));
+	uint32_t pages[4], i;
 	int err = -ENOENT;
 	uint8_t *page;
-	uint32_t pg;
+	int known = -1;
+
+	if (len != 2 || memcmp(name, "..", 2))
+		known = advfs_dindex_lookup(dir, npages, name, len, pages,
+		    ARRAY_SIZE(pages), index);
+	if (!known)
+		return -ENOENT;
+	if (known > 0)
+		npages = known;
 
 	page = kmalloc(ADVFS_PGSZ, GFP_NOFS);
 	if (!page)
 		return -ENOMEM;
 
-	for (pg = 0; pg < npages && pg < ADVFS_MAX_CHAIN_DEPTH; pg++) {
+	for (i = 0; i < npages; i++) {
 		const advfs_dir_entry_t *e;
 		advfs_dir_iter_t it;
 
-		err = advfs_read_dir_page(dir, pg, page);
+		pos->pg = known > 0 ? pages[i] : i;
+		err = advfs_read_dir_page(dir, pos->pg, page);
 		if (err) {
 			advfs_warn(dir->i_sb, "dir page %u read failed for ino %llu\n",
-			    pg, (unsigned long long)dir->i_ino);
+			    pos->pg, (unsigned long long)dir->i_ino);
 			break;
 		}
 		err = -ENOENT;
@@ -97,12 +120,15 @@ static int advfs_dir_find(struct inode *dir, const char *name, uint32_t len,
 			    memcmp(e->name, name, len))
 				continue;
 
+			pos->size = ADVFS_R16(e->size);
+			pos->off = it.offset - pos->size;
 			err = -EUCLEAN;
-			if (ADVFS_R16(e->size) < ADVFS_DIR_ENTRY_MIN_ACTIVE)
+			if (pos->size < ADVFS_DIR_ENTRY_TAG_OFF(len) +
+			    sizeof(advfs_tag_t))
 				goto out;
 			ftag = advfs_dir_entry_tag(e);
-			tag->num = ADVFS_R32(ftag->num);
-			tag->seq = ADVFS_R32(ftag->seq);
+			pos->tag.num = ADVFS_R32(ftag->num);
+			pos->tag.seq = ADVFS_R32(ftag->seq);
 			err = 0;
 			goto out;
 		}
@@ -116,22 +142,22 @@ static struct dentry *advfs_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags)
 {
 	struct inode *inode = NULL;
-	advfs_tag_t tag;
+	struct advfs_dir_pos pos;
 	int err;
 
 	if (dentry->d_name.len > ADVFS_DIR_MAX_NAME)
 		return ERR_PTR(-ENAMETOOLONG);
 
 	err = advfs_dir_find(dir, dentry->d_name.name, dentry->d_name.len,
-	    &tag);
+	    &pos, true);
 	if (!err)
-		inode = advfs_iget(dir->i_sb, tag);
+		inode = advfs_iget(dir->i_sb, pos.tag);
 	else if (err != -ENOENT)
 		return ERR_PTR(err);
 	/* A name for a file that does not exist is damage */
 	if (inode == ERR_PTR(-ESTALE)) {
 		advfs_corrupt(dir->i_sb, "ino %llu has a name for tag %u, which is not in use or has no links\n",
-		    (unsigned long long)dir->i_ino, tag.num);
+		    (unsigned long long)dir->i_ino, pos.tag.num);
 		inode = ERR_PTR(-EUCLEAN);
 	}
 	return d_splice_alias(inode, dentry);
@@ -165,11 +191,11 @@ static struct dentry *advfs_fh_to_parent(struct super_block *sb,
 
 static struct dentry *advfs_get_parent(struct dentry *child)
 {
-	advfs_tag_t tag;
-	int err = advfs_dir_find(d_inode(child), "..", 2, &tag);
+	struct advfs_dir_pos pos;
+	int err = advfs_dir_find(d_inode(child), "..", 2, &pos, false);
 
 	return err ? ERR_PTR(err) :
-	    d_obtain_alias(advfs_iget(child->d_sb, tag));
+	    d_obtain_alias(advfs_iget(child->d_sb, pos.tag));
 }
 
 const struct export_operations advfs_export_ops = {
@@ -1361,10 +1387,11 @@ static int advfs_dir_find_slot(struct inode *dir, uint32_t need,
 	if (!buf)
 		return -ENOMEM;
 
-	for (pg = 0; pg < npages; pg++) {
+	for (pg = advfs_dindex_room(dir, npages, 0, need); pg < npages;
+	    pg = advfs_dindex_room(dir, npages, pg + 1, need)) {
 		const advfs_dir_entry_t *e;
+		uint32_t run = 0, most = 0;
 		advfs_dir_iter_t it;
-		uint32_t run = 0;
 		int err;
 
 		err = advfs_read_dir_page(dir, pg, buf);
@@ -1380,6 +1407,7 @@ static int advfs_dir_find_slot(struct inode *dir, uint32_t need,
 				continue;
 			}
 			run += ADVFS_R16(e->size);
+			most = max(most, run);
 			if (run < need)
 				continue;
 			slot->pg = pg;
@@ -1388,6 +1416,7 @@ static int advfs_dir_find_slot(struct inode *dir, uint32_t need,
 			kfree(buf);
 			return 0;
 		}
+		advfs_dindex_no_room(dir, pg, most);
 	}
 	kfree(buf);
 	return -ENOSPC;
@@ -1463,6 +1492,8 @@ static int advfs_dir_add_page(struct inode *dir, struct advfs_dir_slot *slot)
 	}
 	if (err)
 		advfs_shrink(dir, (loff_t)pg * ADVFS_PGSZ);
+	else
+		advfs_dindex_new_page(dir, pg);
 
 	slot->pg = pg;
 	slot->off = 0;
@@ -1612,6 +1643,7 @@ static int advfs_dir_add_entry(struct inode *dir,
 		redo.child_tag = tag.num;
 		redo.child_seq = tag.seq;
 		memcpy(redo.name, name, min_t(int, namelen, 255));
+		advfs_dindex_added(dir, found_pg, name, namelen);
 
 		return advfs_ftx_done(sbi, &handle, FTA_FS_INSERT_V1,
 		    &redo, sizeof(redo), &redo, sizeof(redo));
@@ -1627,65 +1659,13 @@ int advfs_dir_remove_entry(struct inode *dir,
     const char *name, int namelen)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(dir->i_sb);
-	struct advfs_inode_info *dii = ADVFS_I(dir);
-	uint8_t *scan_buf;
-	uint32_t npages = advfs_dir_page_count(dii);
-	uint32_t pg;
-	uint32_t found_pg = 0, found_off = 0;
+	struct advfs_dir_pos pos;
 	uint32_t found_vdblk;
-	uint32_t found_tag = 0;
-	uint32_t found_seq = 0;
-	uint16_t found_entry_sz = 0;
-	bool found = false;
 	int err;
 
-	/* Phase 1: scan dir pages via io.read to find the entry */
-	scan_buf = kmalloc(ADVFS_PGSZ, GFP_NOFS);
-	if (!scan_buf)
-		return -ENOMEM;
-
-	for (pg = 0; pg < npages && !found; pg++) {
-		advfs_dir_iter_t it;
-		const advfs_dir_entry_t *e;
-
-		err = advfs_read_dir_page(dir, pg, scan_buf);
-		if (err) {
-			kfree(scan_buf);
-			return err;
-		}
-
-		advfs_dir_iter_init(&it, scan_buf);
-		while ((e = advfs_dir_iter_next(&it)) != NULL) {
-			if (ADVFS_R32(e->tag_num) == 0)
-				continue;
-			if (ADVFS_R16(e->namecount) != (uint16_t)namelen)
-				continue;
-			if (memcmp(e->name, name, namelen))
-				continue;
-
-			/* C8 fix (review): guard underflow */
-			if (ADVFS_R16(e->size) > it.offset)
-				continue;
-			found_pg = pg;
-			found_off = it.offset - ADVFS_R16(e->size);
-			found_entry_sz = ADVFS_R16(e->size);
-			found_tag = ADVFS_R32(e->tag_num);
-			/* Capture child_seq from the hidden tag so undo
-			 * can re-insert with the correct generation
-			 * (review INFO-2: seq=0 risks stale iget). */
-			{
-				const advfs_tag_t *ht =
-				    advfs_dir_entry_tag(e);
-				found_seq = ADVFS_R32(ht->seq);
-			}
-			found = true;
-			break;
-		}
-	}
-	kfree(scan_buf);
-
-	if (!found)
-		return -ENOENT;
+	err = advfs_dir_find(dir, name, namelen, &pos, false);
+	if (err)
+		return err;
 
 	/* Phase 2: FTX pin the target dir page and zero tag_num */
 	{
@@ -1695,7 +1675,7 @@ int advfs_dir_remove_entry(struct inode *dir,
 		struct advfs_volume *vol;
 		uint32_t zero = 0;
 
-		if (advfs_map_page(dir, found_pg, &vol, &found_vdblk))
+		if (advfs_map_page(dir, pos.pg, &vol, &found_vdblk))
 			return -EUCLEAN;
 
 		err = advfs_ftx_start(sbi,
@@ -1718,7 +1698,7 @@ int advfs_dir_remove_entry(struct inode *dir,
 				advfs_ftx_fail(sbi, &handle);
 				return -EIO;
 			}
-			memcpy((uint8_t *)pbuf + found_off, &zero, 4);
+			memcpy((uint8_t *)pbuf + pos.off, &zero, 4);
 		}
 
 		advfs_ftx_mark_dirty(&handle, bh);
@@ -1726,15 +1706,16 @@ int advfs_dir_remove_entry(struct inode *dir,
 		/* Build undo record (for restore on ftx_fail) */
 		memset(&undo, 0, sizeof(undo));
 		undo.version = 2;
-		undo.slot_size = found_entry_sz;
+		undo.slot_size = pos.size;
 		undo.dir_tag = ADVFS_I(dir)->tag.num;
-		undo.page_idx = found_pg;
-		undo.entry_offset = found_off;
-		undo.entry_size = found_entry_sz;
+		undo.page_idx = pos.pg;
+		undo.entry_offset = pos.off;
+		undo.entry_size = pos.size;
 		undo.namecount = (uint16_t)namelen;
-		undo.child_tag = found_tag;
-		undo.child_seq = found_seq;
+		undo.child_tag = pos.tag.num;
+		undo.child_seq = pos.tag.seq;
 		memcpy(undo.name, name, min_t(int, namelen, 255));
+		advfs_dindex_removed(dir, pos.pg);
 
 		return advfs_ftx_done(sbi, &handle, FTA_FS_REMOVE_V1,
 		    &undo, sizeof(undo), &undo, sizeof(undo));
@@ -2219,44 +2200,21 @@ static int advfs_dir_set_tag(struct inode *dir,
     struct advfs_ftx_handle *handle, const char *name, uint32_t len,
     advfs_tag_t tag)
 {
-	uint32_t npages = advfs_dir_page_count(ADVFS_I(dir));
 	struct advfs_sb_info *sbi = ADVFS_SB(dir->i_sb);
-	uint32_t pg, vdblk, off = 0, size = 0;
-	const advfs_dir_entry_t *e;
 	struct advfs_ftx_handle child;
+	struct advfs_dir_pos pos;
 	struct advfs_volume *vol;
 	struct ftx_dir_rec redo;
 	struct buffer_head *bh;
-	advfs_dir_iter_t it;
 	uint16_t size_le;
+	uint32_t vdblk;
 	uint8_t *page;
 	int err;
 
-	page = kmalloc(ADVFS_PGSZ, GFP_NOFS);
-	if (!page)
-		return -ENOMEM;
-	for (pg = 0; pg < npages && !size; pg++) {
-		err = advfs_read_dir_page(dir, pg, page);
-		if (err) {
-			kfree(page);
-			return err;
-		}
-		advfs_dir_iter_init(&it, page);
-		while ((e = advfs_dir_iter_next(&it)) != NULL) {
-			if (ADVFS_R32(e->tag_num) == 0 ||
-			    ADVFS_R16(e->namecount) != len ||
-			    memcmp(e->name, name, len))
-				continue;
-			size = ADVFS_R16(e->size);
-			off = it.offset - size;
-			break;
-		}
-	}
-	kfree(page);
-	if (size < ADVFS_DIR_ENTRY_TAG_OFF(len) + sizeof(advfs_tag_t))
-		return -EUCLEAN;	/* not found, or too small */
-
-	if (advfs_map_page(dir, pg - 1, &vol, &vdblk))
+	err = advfs_dir_find(dir, name, len, &pos, false);
+	if (err)
+		return err == -ENOENT ? -EUCLEAN : err;
+	if (advfs_map_page(dir, pos.pg, &vol, &vdblk))
 		return -EUCLEAN;
 	bh = advfs_ftx_pin_page(sbi, handle, vol->bdev, vdblk);
 	if (!bh)
@@ -2265,21 +2223,21 @@ static int advfs_dir_set_tag(struct inode *dir,
 	if (!page)
 		return -EIO;
 
-	advfs_dir_put_entry(page + off, name, len, tag);
+	advfs_dir_put_entry(page + pos.off, name, len, tag);
 	/* The entry can be padded: keep its size, or the iterator would go on
 	 * inside the padding */
-	size_le = ADVFS_W16((uint16_t)size);
-	memcpy(page + off + 4, &size_le, 2);
+	size_le = ADVFS_W16((uint16_t)pos.size);
+	memcpy(page + pos.off + 4, &size_le, 2);
 	advfs_ftx_mark_dirty(handle, bh);
 
 	/* Replayed as an insert that takes exactly this entry */
 	memset(&redo, 0, sizeof(redo));
 	redo.version = 2;
-	redo.slot_size = size;
+	redo.slot_size = pos.size;
 	redo.dir_tag = ADVFS_I(dir)->tag.num;
-	redo.page_idx = pg - 1;
-	redo.entry_offset = off;
-	redo.entry_size = (uint16_t)size;
+	redo.page_idx = pos.pg;
+	redo.entry_offset = pos.off;
+	redo.entry_size = (uint16_t)pos.size;
 	redo.namecount = len;
 	redo.child_tag = tag.num;
 	redo.child_seq = tag.seq;
