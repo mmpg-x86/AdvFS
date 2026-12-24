@@ -615,9 +615,31 @@ static int advfs_fiemap(struct inode *inode,
 	return iomap_fiemap(inode, fieinfo, start, len, ADVFS_IOMAP);
 }
 
+/* Writes and write faults allocate at once, so the extent map alone says
+ * where the holes are */
+static loff_t advfs_file_llseek(struct file *file, loff_t offset, int whence)
+{
+	struct inode *inode = file->f_mapping->host;
+
+	if (whence != SEEK_HOLE && whence != SEEK_DATA)
+		return generic_file_llseek(file, offset, whence);
+	if (advfs_is_shutdown(inode->i_sb))
+		return -EIO;
+
+	inode_lock_shared(inode);
+	if (whence == SEEK_HOLE)
+		offset = iomap_seek_hole(inode, offset, ADVFS_IOMAP);
+	else
+		offset = iomap_seek_data(inode, offset, ADVFS_IOMAP);
+	inode_unlock_shared(inode);
+	if (offset < 0)
+		return offset;
+	return vfs_setpos(file, offset, inode->i_sb->s_maxbytes);
+}
+
 const struct file_operations advfs_file_fops = {
 	.open        = advfs_file_open,
-	.llseek      = generic_file_llseek,
+	.llseek      = advfs_file_llseek,
 	.read_iter   = advfs_file_read_iter,
 	.write_iter  = advfs_file_write_iter,
 	.mmap        = advfs_file_mmap,
