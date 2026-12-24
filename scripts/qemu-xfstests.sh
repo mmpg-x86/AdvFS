@@ -3,10 +3,9 @@
 # qemu-xfstests.sh -- Run xfstests against advfs.ko in QEMU, one VM per test.
 #
 # Needs no root. Uses KVM if there is /dev/kvm. The guest runs from an
-# initramfs, with the host's
-# /usr and the built xfstests tree mounted read-only over 9p. The test and
-# scratch devices are sparse image files that are removed after each test. A
-# crash or a hang only costs the test that caused it.
+# initramfs, with the host's /usr and the built xfstests tree in a read-only
+# disk image. The test and scratch devices are sparse image files that are
+# removed after each test. A crash or a hang only costs the test that caused it.
 #
 # Usage:
 #   scripts/qemu-xfstests.sh [-j VMs] [-t seconds] [-s size] [-o results-dir] \
@@ -136,8 +135,35 @@ make -s -C "$TOOLS/mkfs" >/dev/null
 make -s -C "$TOOLS/fsck" >/dev/null
 make -s -C "$ROOT/tools/defrag" >/dev/null
 
+# The programs of the host and xfstests, in an image that all VMs read. Not over
+# 9p: that gets stuck when a thousand processes open files at once, as in
+# generic/224. Made again when a package or xfstests has changed.
+key=$( (stat -c %Y /var/lib/dpkg/status; realpath "$XFSTESTS_DIR"
+	find "$XFSTESTS_DIR" -type f -printf '%p %T@ %s\n' | sort) | sha256sum)
+PROGRAMS=$DATA_DIR/qemu/programs-${key:0:16}.img
+exec 9> "$DATA_DIR/qemu/programs.lock"
+flock 9
+if [ ! -f "$PROGRAMS" ]; then
+	echo "Making an image of the programs"
+	skip=(usr/src 'usr/lib/modules/*' usr/lib/{firefox-esr,libreoffice,llvm-*}
+	    usr/share/{backgrounds,doc,fonts,gimp,help,ibus,icons,libreoffice,locale,man,wallpapers})
+	tar=$WORK/programs.tar
+	# What only root can read is left out. Nobody can write to it.
+	tar -cf "$tar" --ignore-failed-read --warning=no-failed-read \
+	    --owner=root --group=root --exclude-from=<(printf '%s\n' "${skip[@]}") \
+	    --transform="s|^${XFSTESTS_DIR#/}|xfstests|" -C / usr "${XFSTESTS_DIR#/}"
+	mb=$(($(stat -c %s "$tar") / 1048576 * 5 / 4 + 300))
+	PATH=$PATH:/usr/sbin mke2fs -q -t ext4 -O ^has_journal -m 0 -i 8192 \
+	    -d "$tar" "$PROGRAMS.new" "${mb}m" || die "cannot make $PROGRAMS"
+	rm "$tar"
+	# A VM that still has an old one keeps it open
+	find "$DATA_DIR/qemu" -maxdepth 1 -name 'programs-*.img' -delete
+	mv "$PROGRAMS.new" "$PROGRAMS"
+fi
+flock -u 9
+
 I="$WORK/initrd"
-mkdir -p "$I"/{dev,proc,sys,run,tmp,usr,etc,root,home/fsgqa,mnt/test,mnt/scratch,xfstests,out,opt/advfs,var/tmp,var/lib}
+mkdir -p "$I"/{dev,proc,sys,run,tmp,usr,etc,root,home/fsgqa,mnt/test,mnt/scratch,mnt/programs,xfstests,out,opt/advfs,var/tmp,var/lib}
 for d in bin sbin lib lib64; do ln -s "usr/$d" "$I/$d"; done
 cp "$(command -v busybox)" "$I/opt/busybox"
 cp "$KO" "$I/opt/advfs.ko"
@@ -240,17 +266,6 @@ PASSWD
 awk -F: '{ print $1 ":x:" $3 ":" }' "$I/etc/passwd" > "$I/etc/group"
 printf 'sys:x:3:\nbin:x:2:\n' >> "$I/etc/group"
 awk -F: '{ print $1 ":*:20000:0:99999:7:::" }' "$I/etc/passwd" > "$I/etc/shadow"
-# Programs that tests start by the hundred, with their libraries. The guest has
-# them in memory: 9p gets stuck when so many processes open files at once.
-for f in bash dash sh awk mawk gawk basename cat chmod chown cmp cp cut date dd \
-    diff dirname env expr find getopt grep head id ln ls md5sum mkdir mkfifo \
-    mktemp mount mv od pgrep pkill ps readlink realpath rm rmdir sed seq sleep \
-    sort stat sync tail tee timeout touch tr truncate umount uniq wc xargs; do
-	[ -x "/usr/bin/$f" ] || continue
-	echo "/usr/bin/$f"
-	# A script has none
-	ldd "/usr/bin/$f" 2>/dev/null | grep -oE '/[^ ]+' | sed 's|^/lib|/usr/lib|' || true
-done | sort -u > "$I/opt/in-memory"
 echo advfs-vm > "$I/etc/hostname"
 printf '127.0.0.1 localhost advfs-vm\n' > "$I/etc/hosts"
 ln -s /proc/mounts "$I/etc/mtab"
@@ -282,16 +297,14 @@ $B ln -sf /proc/self/fd/0 /dev/stdin
 $B ln -sf /proc/self/fd/1 /dev/stdout
 $B ln -sf /proc/self/fd/2 /dev/stderr
 P=trans=virtio,version=9p2000.L,msize=262144
-$B mount -t 9p -o ro,cache=loose,$P usr /usr || $B poweroff -f
+for d in /sys/block/vd*; do
+	[ "$($B cat $d/serial)" != programs ] || PROGRAMS=/dev/${d##*/}
+done
+$B mount -t ext4 -o ro,noload $PROGRAMS /mnt/programs || $B poweroff -f
+$B mount -o bind /mnt/programs/usr /usr
 $B insmod /opt/overlay.ko
-while read -r f; do
-	$B mkdir -p "/run/usr/${f%/*}"
-	$B cp -L "$f" "/run/usr/$f"
-done < /opt/in-memory
-$B mount -t overlay -o ro,lowerdir=/run/usr/usr:/usr overlay /usr || $B poweroff -f
-$B mount -t 9p -o ro,cache=loose,$P xfstests /xfstests || $B poweroff -f
 $B mkdir -p /tmp/ovl/upper /tmp/ovl/work
-$B mount -t overlay -o lowerdir=/xfstests,upperdir=/tmp/ovl/upper,workdir=/tmp/ovl/work \
+$B mount -t overlay -o lowerdir=/mnt/programs/xfstests,upperdir=/tmp/ovl/upper,workdir=/tmp/ovl/work \
     overlay /xfstests || $B poweroff -f
 cp -r /opt/xfstests/. /xfstests/ || $B poweroff -f
 $B mount -t 9p -o $P out /out || $B poweroff -f
@@ -427,15 +440,16 @@ run_one() {
 		done
 	fi
 	# shellcheck disable=SC2086 # ACCEL is several options
+	# The slot of the programs is behind the others, so that they stay vda to vdc
 	timeout -k 5 "$LIMIT" qemu-system-x86_64 \
 		$ACCEL -smp "${QEMU_CPUS:-2}" -m "${QEMU_MEM:-3072}" \
 		-display none -serial "file:$d/console.log" -no-reboot -nic none \
 		-kernel "$BZIMAGE" -initrd "$WORK/initrd.gz" \
 		-append "console=ttyS0 panic=-1 no5lvl nokaslr loglevel=8 printk.time=1 kmemleak=on rdinit=/init $extra" \
-		-virtfs "local,path=/usr,mount_tag=usr,security_model=none,readonly=on,multidevs=remap" \
-		-virtfs "local,path=$XFSTESTS_DIR,mount_tag=xfstests,security_model=none,readonly=on" \
 		-virtfs "local,path=$d,mount_tag=out,security_model=none" \
 		"${disks[@]}" \
+		-drive "file=$PROGRAMS,format=raw,if=none,id=programs,readonly=on" \
+		-device virtio-blk-pci,drive=programs,serial=programs,addr=0x1e \
 		>"$d/qemu.log" 2>&1 || rc=$?
 	rm -rf "$v"
 	# The stack traces of the state dump before a timeout are no reports
@@ -463,7 +477,7 @@ run_one() {
 }
 export -f run_one
 ACCEL="${QEMU_ACCEL[*]}"
-export ROOT OUT WORK SIZE LIMIT BZIMAGE XFSTESTS_DIR BUILD KO ACCEL
+export ROOT OUT WORK SIZE LIMIT BZIMAGE PROGRAMS BUILD KO ACCEL
 export DISK_LIST SLICE LOG_SIZE ATOMIC OVERLAY
 
 {
