@@ -31,6 +31,7 @@ int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	loff_t start, end;
 	uint32_t vdblk = 0;
 	uint32_t vd_index = ii->primary_vd;	/* a hole needs some volume */
+	bool boundary = false;
 	int new = 0;			/* pages that were a hole */
 
 	if (advfs_is_shutdown(sb))
@@ -53,6 +54,7 @@ again:
 		vd_index = kxt->vdIndex;
 		start = (loff_t)kxt->bfPage * ADVFS_PGSZ;
 		end = (loff_t)READ_ONCE(kxt[1].bfPage) * ADVFS_PGSZ;
+		boundary = kxt > map->e && kxt[-1].vdIndex != vd_index;
 	} else if (map) {
 		uint32_t i;
 
@@ -137,6 +139,11 @@ again:
 #endif
 	}
 
+	/* Writeback adds to a bio what has the next sector number, and does
+	 * not look if that is on the same device */
+	if (boundary)
+		iomap->flags |= IOMAP_F_BOUNDARY;
+
 	iomap->type = IOMAP_MAPPED;
 	iomap->offset = start;
 	iomap->length = end - start;
@@ -189,6 +196,8 @@ static int advfs_writeback_map(struct inode *inode, loff_t offset,
 	/* iomap drops the dirty pages then */
 	if (advfs_is_shutdown(inode->i_sb))
 		return -EIO;
+	/* Those of the last mapping */
+	iomap->flags = 0;
 	return advfs_iomap_begin(inode, offset, len, 0, iomap, NULL);
 }
 

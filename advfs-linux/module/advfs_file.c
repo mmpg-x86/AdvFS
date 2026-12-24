@@ -22,24 +22,78 @@
 /* address_space_operations — fully iomap-managed                     */
 /* ------------------------------------------------------------------ */
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+/* iomap adds to a bio what has the next sector number. It does not look if
+ * that is on the same device. */
+static int advfs_read_folio_range(const struct iomap_iter *iter,
+    struct iomap_read_folio_ctx *ctx, size_t len)
+{
+	const struct bio *bio = ctx->read_ctx;
+
+	if (bio && bio->bi_bdev != iter->iomap.bdev) {
+		iomap_bio_read_ops.submit_read(iter, ctx);
+		ctx->read_ctx = NULL;
+	}
+	return iomap_bio_read_folio_range(iter, ctx, len);
+}
+
+/* submit_read is only known to iomap, see advfs_file_init() */
+static struct iomap_read_ops advfs_read_ops __ro_after_init;
+
+void __init advfs_file_init(void)
+{
+	advfs_read_ops = iomap_bio_read_ops;
+	advfs_read_ops.read_folio_range = advfs_read_folio_range;
+}
+
 static int advfs_read_folio(struct file *file, struct folio *folio)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-	iomap_bio_read_folio(folio, ADVFS_IOMAP);
-	return 0;
+	struct iomap_read_folio_ctx ctx = {
+		.ops		= &advfs_read_ops,
+		.cur_folio	= folio,
+	};
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+	iomap_read_folio(ADVFS_IOMAP, &ctx, NULL);
 #else
-	return iomap_read_folio(folio, ADVFS_IOMAP);
+	iomap_read_folio(ADVFS_IOMAP, &ctx);
 #endif
+	return 0;
 }
 
 static void advfs_readahead(struct readahead_control *rac)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-	iomap_bio_readahead(rac, ADVFS_IOMAP);
+	struct iomap_read_folio_ctx ctx = {
+		.ops	= &advfs_read_ops,
+		.rac	= rac,
+	};
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+	iomap_readahead(ADVFS_IOMAP, &ctx, NULL);
 #else
-	iomap_readahead(rac, ADVFS_IOMAP);
+	iomap_readahead(ADVFS_IOMAP, &ctx);
 #endif
 }
+#else
+void __init advfs_file_init(void)
+{
+}
+
+static int advfs_read_folio(struct file *file, struct folio *folio)
+{
+	return iomap_read_folio(folio, ADVFS_IOMAP);
+}
+
+static void advfs_readahead(struct readahead_control *rac)
+{
+	/* iomap adds to a bio what has the next sector number. It does not
+	 * look if that is on the same device, and nobody else can. Without
+	 * readahead a bio is for one page, which is in one block. */
+	if (READ_ONCE(ADVFS_SB(rac->mapping->host->i_sb)->max_vd_index) > 1)
+		return;
+	iomap_readahead(rac, ADVFS_IOMAP);
+}
+#endif
 
 /* A swap file is written to its blocks directly. The VFS keeps them from
  * being freed, and advfs_migrate_inode_extents() does not move them. */

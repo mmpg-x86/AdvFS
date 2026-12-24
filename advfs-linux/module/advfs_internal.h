@@ -1088,6 +1088,7 @@ int advfs_mcell_map_page(struct advfs_sb_info *sbi, const advfs_mcell_t *mc,
     uint32_t *vdblk_out);
 
 /* advfs_file.c */
+void advfs_file_init(void);
 int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 
 /* advfs_xattr.c */

@@ -1371,6 +1371,8 @@ static int __init advfs_init(void)
 		return err;
 	}
 
+	advfs_file_init();
+
 	err = register_filesystem(&advfs_fs_type);
 	if (err) {
 		advfs_log_destroy_wq();
