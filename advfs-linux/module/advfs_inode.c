@@ -2261,6 +2261,13 @@ fail:
 	return err;
 }
 
+static void advfs_store_group(struct advfs_sb_info *sbi, bool *group)
+{
+	if (!*group)
+		advfs_log_group_begin(sbi);
+	*group = true;
+}
+
 /*
  * Write the inode and its extent map. -ENODATA if the mcell has no record for
  * the attributes; the map is not written then either.
@@ -2276,12 +2283,14 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 	struct advfs_run *set = NULL;
 	uint32_t nset = 0;
 	struct super_block *sb = inode->i_sb;
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	struct advfs_cell_ref grown = { 0 };
 	struct advfs_xtra_plan plan;
 	const struct advfs_xt_map *map;
 	const advfs_kern_extent_t *xt;
 	uint32_t count, n = 0, i;
+	bool group = false;
 	int err;
 
 	/* C10 (ko): RO mount has io.write=NULL; VFS should not call
@@ -2319,6 +2328,8 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 		set = kmalloc_array(ADVFS_SET_RUNS, sizeof(*set), GFP_NOFS);
 		if (set)
 			nset = advfs_pending_few(inode, set);
+		if (!nset)
+			advfs_store_group(sbi, &group);
 		err = nset ? 0 : advfs_pending_commit(inode);
 		if (err)
 			goto out;
@@ -2337,6 +2348,11 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 			    ADVFS_BMT_XTRA_XTNTS, plan.tail.vd);
 			pos += n;
 		}
+		/* If it takes more than the transaction that writes the
+		 * inode */
+		if (pos < count || advfs_cell_set(&plan.stale) ||
+		    (freed && !clear))
+			advfs_store_group(sbi, &group);
 		if (plan.depth + advfs_xt_cells(xt + pos, count - pos, NULL) >
 		    ADVFS_MAX_CHAIN_DEPTH)
 			err = -EFBIG;
@@ -2398,6 +2414,8 @@ out:
 	}
 	if (freed)
 		advfs_forget_runs(freed);
+	if (group)
+		advfs_log_group_end(sbi);
 
 	if (err && err != -ENODATA)
 		pr_err_ratelimited("tag %u: inode not written (%d)\n",

@@ -140,7 +140,8 @@ int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
 
 /* The most pages in one write: the last transaction starts with the batch
  * nearly full */
-#define LOG_BATCH_MAX	(ADVFS_LOG_BATCH_PAGES + ADVFS_LOG_TXN_PAGES)
+#define LOG_BATCH_MAX	(ADVFS_LOG_GROUP_PAGES + ADVFS_LOG_TXN_PAGES)
+static_assert(LOG_BATCH_MAX <= BIO_MAX_VECS);	/* advfs_log_io() */
 
 int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 {
@@ -235,6 +236,12 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
  * disk (stable_lsn). Recovery replays the ones behind it, so their records
  * must stay in the log: before the ring gets there, there is a checkpoint.
  *
+ * Some changes take more than one transaction, and a crash between them loses
+ * blocks, which are in use but in no file. Such transactions are a group, see
+ * advfs_log_group_begin(): if possible they get into the same batch, and
+ * recovery takes all of them or none. Nothing else may depend on that. A group
+ * can be larger than a batch, and nobody waits for long for one to end.
+ *
  * Replay puts old contents over newer ones until it is through. That is safe
  * for metadata that stays metadata of the same kind. Where it does not, or
  * where a record can only be understood in the state it was written in, the
@@ -248,10 +255,12 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 #define LOG_MAX_PAGES	65536
 
 #define LOG_TXN_BUFS	(2 * FTX_MAX_PINS)
-#define LOG_HELD_MAX	(ADVFS_LOG_BATCH_PAGES * 4 + LOG_TXN_BUFS)
+#define LOG_HELD_MAX	(ADVFS_LOG_GROUP_PAGES * 4 + LOG_TXN_BUFS)
 
 /* How long a commit can stay in memory */
 #define LOG_BATCH_TIME	(5 * HZ)
+/* How long a write of the batch waits for groups to end */
+#define LOG_GROUP_TIME	(HZ / 20)
 
 static struct workqueue_struct *advfs_log_wq;
 
@@ -369,7 +378,7 @@ static int advfs_log_add_txn(struct advfs_sb_info *sbi, uint32_t txn_id,
 {
 	struct advfs_journal *j = &sbi->journal;
 	advfs_log_pg_t **pgs = j->batch + j->batch_pages, *pg;
-	uint32_t commit_data[ADVFS_LOG_COMMIT_WORDS];
+	uint32_t commit_data[ADVFS_LOG_COMMIT_MORE + 1];
 	uint32_t i, n = 0;
 
 	lockdep_assert_held(&j->log_lock);
@@ -390,6 +399,7 @@ static int advfs_log_add_txn(struct advfs_sb_info *sbi, uint32_t txn_id,
 	commit_data[1] = 0xFFFFFFFFU;
 	commit_data[2] = j->stable_lsn;
 	commit_data[3] = j->next_lsn;
+	commit_data[ADVFS_LOG_COMMIT_MORE] = j->groups != 0;
 	pg = advfs_log_page(j->next_lsn + n, 0, commit_data,
 	    sizeof(commit_data));
 	if (IS_ERR(pg))
@@ -450,6 +460,17 @@ static void advfs_log_end_batch(struct advfs_journal *j, bool written)
 	j->nr_held = 0;
 }
 
+/* The batch is written as it is, so its last commit record must not say that
+ * more belongs to it: somebody can rely on that this one is replayed */
+static void advfs_log_close_batch(struct advfs_journal *j)
+{
+	advfs_log_pg_t *pg = j->batch[j->batch_pages - 1];
+
+	advfs_log_restore_pg(pg);
+	pg->data[ADVFS_LOG_REC_HDR_WORDS + 2 + ADVFS_LOG_COMMIT_MORE] = 0;
+	advfs_log_make_pg_safe(pg);
+}
+
 /* Take all commits to stable storage. The caller holds log_lock. */
 static int advfs_log_write_batch(struct advfs_sb_info *sbi)
 {
@@ -462,6 +483,7 @@ static int advfs_log_write_batch(struct advfs_sb_info *sbi)
 	if (!j->batch_pages)
 		return 0;
 
+	advfs_log_close_batch(j);
 	err = advfs_log_flush_others(sbi);
 	if (!err)
 		err = advfs_log_append(sbi, j->batch, j->batch_pages);
@@ -492,6 +514,17 @@ static int advfs_log_checkpoint(struct advfs_sb_info *sbi)
 static void advfs_log_lock(struct advfs_sb_info *sbi)
 {
 	mutex_lock(&sbi->journal.log_lock);
+}
+
+/* The same before the batch is written, if that can wait a moment */
+static void advfs_log_lock_idle(struct advfs_sb_info *sbi)
+{
+	struct advfs_journal *j = &sbi->journal;
+
+	if (READ_ONCE(j->groups))
+		wait_event_timeout(j->group_wait, !READ_ONCE(j->groups),
+		    LOG_GROUP_TIME);
+	advfs_log_lock(sbi);
 }
 
 /* The allocator can have these blocks */
@@ -544,7 +577,7 @@ static void advfs_log_batch_work(struct work_struct *work)
 	struct advfs_sb_info *sbi = container_of(to_delayed_work(work),
 	    struct advfs_sb_info, journal.batch_work);
 
-	advfs_log_lock(sbi);
+	advfs_log_lock_idle(sbi);
 	advfs_log_write_batch(sbi);
 	advfs_log_unlock(sbi);
 }
@@ -631,6 +664,56 @@ static int advfs_log_make_room(struct advfs_sb_info *sbi, uint32_t count)
 	return 0;
 }
 
+/* The size at which a batch is written although it ends inside a group */
+static uint32_t advfs_log_group_pages(const struct advfs_journal *j)
+{
+	return min(ADVFS_LOG_GROUP_PAGES, j->log_pg_count / 2);
+}
+
+/* Whether the batch has to be written now */
+static bool advfs_log_batch_full(const struct advfs_journal *j)
+{
+	return j->batch_pages >= (j->groups ? advfs_log_group_pages(j) :
+	    min(ADVFS_LOG_BATCH_PAGES, j->log_pg_count / 4)) ||
+	    j->nr_held > LOG_HELD_MAX - LOG_TXN_BUFS;
+}
+
+/*
+ * The transactions from here to advfs_log_group_end() should be replayed
+ * together or not at all. Those of other threads in between are then part of
+ * the group too. The caller is not in a transaction.
+ */
+void advfs_log_group_begin(struct advfs_sb_info *sbi)
+{
+	struct advfs_journal *j = &sbi->journal;
+
+	advfs_log_lock(sbi);
+	/* A checkpoint writes the batch, so better now than in the middle. The
+	 * commit record makes the space in front of the checkpoint free. */
+	if (!j->groups && j->active && !j->failed && advfs_log_used(j) +
+	    advfs_log_group_pages(j) > j->log_pg_count / 4 * 3 &&
+	    !advfs_log_checkpoint(sbi) &&
+	    !advfs_log_add_txn(sbi, 0, NULL, 0))
+		advfs_log_write_batch(sbi);
+	WRITE_ONCE(j->groups, j->groups + 1);
+	advfs_log_unlock(sbi);
+}
+
+void advfs_log_group_end(struct advfs_sb_info *sbi)
+{
+	struct advfs_journal *j = &sbi->journal;
+	bool last;
+
+	advfs_log_lock(sbi);
+	last = j->groups == 1;
+	WRITE_ONCE(j->groups, j->groups - 1);
+	if (last && advfs_log_batch_full(j))
+		advfs_log_write_batch(sbi);
+	advfs_log_unlock(sbi);
+	if (last)
+		wake_up_all(&j->group_wait);
+}
+
 /*
  * advfs_log_commit_transaction -- add a transaction to the batch.
  *
@@ -674,9 +757,7 @@ int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
 		apply(sbi, slot);
 		/* An error ends the log. This transaction is in memory like
 		 * the ones before it: whoever syncs it gets the error. */
-		if (j->batch_pages >= min(ADVFS_LOG_BATCH_PAGES,
-		    j->log_pg_count / 4) ||
-		    j->nr_held > LOG_HELD_MAX - LOG_TXN_BUFS)
+		if (advfs_log_batch_full(j))
 			advfs_log_write_batch(sbi);
 	} else if (err == -EIO) {
 		advfs_log_abort(sbi);
@@ -693,7 +774,7 @@ int advfs_log_force(struct advfs_sb_info *sbi)
 	uint32_t i;
 	int err = 0;
 
-	advfs_log_lock(sbi);
+	advfs_log_lock_idle(sbi);
 	if (j->failed) {
 		err = -EIO;
 	} else if (j->batch_pages) {
@@ -948,6 +1029,7 @@ void advfs_log_setup(struct advfs_sb_info *sbi)
 	struct advfs_journal *j = &sbi->journal;
 
 	mutex_init(&j->log_lock);
+	init_waitqueue_head(&j->group_wait);
 	INIT_LIST_HEAD(&j->freed);
 	INIT_LIST_HEAD(&j->giving);
 	INIT_DELAYED_WORK(&j->batch_work, advfs_log_batch_work);
@@ -986,8 +1068,9 @@ void advfs_log_destroy(struct advfs_sb_info *sbi)
 	j->held = NULL;
 }
 
-/* Take the pages of all commits to disk, and all else that was written */
-int advfs_log_sync(struct advfs_sb_info *sbi)
+/* Take the pages of all commits to disk, and all else that was written. This
+ * one is also for a caller whose locks can keep a group from ending. */
+int advfs_log_sync_now(struct advfs_sb_info *sbi)
 {
 	struct advfs_journal *j = &sbi->journal;
 	int err;
@@ -1003,6 +1086,15 @@ int advfs_log_sync(struct advfs_sb_info *sbi)
 	/* Volumes can go away after this */
 	flush_work(&j->give_work);
 	return err;
+}
+
+int advfs_log_sync(struct advfs_sb_info *sbi)
+{
+	struct advfs_journal *j = &sbi->journal;
+
+	wait_event_timeout(j->group_wait, !READ_ONCE(j->groups),
+	    LOG_GROUP_TIME);
+	return advfs_log_sync_now(sbi);
 }
 
 /*

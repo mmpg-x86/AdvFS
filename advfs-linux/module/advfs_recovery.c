@@ -303,7 +303,8 @@ log_has_no_gap(const struct advfs_log_map *map, uint32_t lsn,
  * while a later one, or a whole transaction behind it, is there. No page of
  * these transactions was written to its place, and what comes behind a gap is
  * dropped. The newest commit record without a gap in front of it, back to the
- * checkpoint it names, ends the log.
+ * checkpoint it names, ends the log, unless it says that what follows
+ * belongs to it (ADVFS_LOG_COMMIT_MORE).
  *
  * Records of a transaction are replayed in the order they were made, and
  * transactions in the order of their commit records. Names in directories
@@ -315,7 +316,7 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 	struct advfs_journal *j = &sbi->journal;
 	struct advfs_log_map map = { .nr = j->log_pg_count };
 	advfs_log_pg_t *pg;
-	uint32_t p, lsn, lo, top, end = 0, gap = 0;
+	uint32_t p, lsn, lo, top, end = 0, inside = 0, gap = 0;
 	/* Pending records not yet assigned to a txn */
 	struct advfs_rec_entry *pending = NULL;
 	uint32_t nr_pending = 0, alloc_pending = 0;
@@ -352,7 +353,7 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 
 	/* The newest commit record that has all its records */
 	for (lsn = map.highest; lsn > 0 &&
-	    map.highest - lsn <= ADVFS_LOG_BATCH_PAGES +
+	    map.highest - lsn <= ADVFS_LOG_GROUP_PAGES +
 	    RECOVERY_TXN_PAGES + 1; lsn--) {
 		const uint32_t *words;
 		uint32_t nr_words;
@@ -364,12 +365,17 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 		if (!words || !log_commit_complete(&map, lsn, words, nr_words))
 			continue;
 		if (log_has_no_gap(&map, lsn, words, nr_words, &gap)) {
+			if (nr_words > ADVFS_LOG_COMMIT_MORE &&
+			    words[ADVFS_LOG_COMMIT_MORE]) {
+				inside = inside ? inside : lsn;
+				continue;
+			}
 			end = lsn;
 			break;
 		}
 		/* A write that did not end is not that long: a page that was
 		 * on disk has been lost */
-		if (map.highest - gap > ADVFS_LOG_BATCH_PAGES +
+		if (map.highest - gap > ADVFS_LOG_GROUP_PAGES +
 		    RECOVERY_TXN_PAGES) {
 			pr_err("the log has lost record %u, which it needs\n",
 			    sbi->sb->s_id, gap);
@@ -377,6 +383,11 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 			goto out;
 		}
 	}
+
+	/* No write ends inside a group, so this should not be. Better to lose
+	 * blocks than transactions. */
+	if (!end)
+		end = inside;
 
 	/* Without one, all there is are records of a transaction that did
 	 * not commit, behind the highest LSN or in front of it */

@@ -172,8 +172,13 @@ advfs_log_iter_next(advfs_log_iter_t *it)
  * to which earlier commits have all their pages on disk, and the LSN of the
  * first record of the transaction (the commit's own LSN if it has none).
  * Older records end after the second or the third word.
+ *
+ * There can be a fifth word. If it is not 0, the transactions behind this one
+ * belong to it: without them blocks are in use that no file has. Recovery does
+ * not end the log here unless it has to.
  */
 #define ADVFS_LOG_COMMIT_WORDS	4
+#define ADVFS_LOG_COMMIT_MORE	4	/* index of the fifth word */
 
 /* FTA_FS_UPDATE_V1 agent (Phase 3.1c) */
 #define FTA_FS_UPDATE_V1	44

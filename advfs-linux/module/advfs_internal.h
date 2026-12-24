@@ -391,6 +391,8 @@ struct advfs_sb_info {
 		uint32_t	batch_pages;
 		uint32_t	batch_stable;	/* what its last commit record
 						 * says */
+		uint32_t	groups;		/* advfs_log_group_begin() */
+		wait_queue_head_t group_wait;	/* until there are none */
 		struct buffer_head **held;	/* changed by the batch */
 		uint32_t	nr_held;
 		struct list_head freed;		/* advfs_run, blocks freed by
@@ -673,6 +675,9 @@ static inline bool advfs_cell_set(const struct advfs_cell_ref *c)
 int advfs_log_init(struct advfs_sb_info *sbi);
 int advfs_log_shutdown(struct advfs_sb_info *sbi);
 int advfs_log_sync(struct advfs_sb_info *sbi);
+int advfs_log_sync_now(struct advfs_sb_info *sbi);
+void advfs_log_group_begin(struct advfs_sb_info *sbi);
+void advfs_log_group_end(struct advfs_sb_info *sbi);
 int advfs_log_settle_dirs(struct advfs_sb_info *sbi);
 int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
     uint32_t txn_id,
@@ -683,6 +688,8 @@ int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
 #define ADVFS_LOG_TXN_PAGES	(FTX_MAX_RECORDS + 1)
 /* The log is written when this many pages have come together */
 #define ADVFS_LOG_BATCH_PAGES	128U
+/* It waits until then if not all of a group is there */
+#define ADVFS_LOG_GROUP_PAGES	192U
 
 /* In the buffer cache, but not to be written: see advfs_log_hold() */
 #define BH_advfs_held		BH_PrivateStart

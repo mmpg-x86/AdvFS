@@ -751,7 +751,7 @@ static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf,
 
 	/* Replay reads the map after each of its cells. That only works if
 	 * there is one change of the map to replay, not two. */
-	err = advfs_log_sync(sbi);
+	err = advfs_log_sync_now(sbi);
 	if (err) {
 		advfs_extent_give(vol, blk, count);
 		return err;
