@@ -949,8 +949,10 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		}
 	} else {
 		/* Without a replay, metadata can be from in the middle of a
-		 * transaction. Only for who asks for it. */
+		 * transaction. Only for who asks for it. A log whose next
+		 * LSN is 1 never had a record. */
 		if (!advfs_log_init(sbi) && sbi->journal.active &&
+		    sbi->journal.next_lsn != 1 &&
 		    !advfs_log_is_clean_shutdown(sbi)) {
 			if (!sbi->norecovery) {
 				advfs_err(sb, "the log needs replay and the device is read-only, mount with norecovery to read it as it is\n");

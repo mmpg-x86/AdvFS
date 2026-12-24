@@ -654,6 +654,8 @@ static int advfs_xattr_set(struct inode *inode, const char *name,
 	if (err) {
 		inode->i_mode = old_mode;
 		inode_set_ctime_to_ts(inode, ctime);
+		/* Writeback can have come in between */
+		mark_inode_dirty(inode);
 	}
 out_pl:
 	pl_release(&pl);
