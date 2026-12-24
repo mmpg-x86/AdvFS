@@ -657,17 +657,17 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi, uint32_t highest_lsn)
 	if (err)
 		return err;
 
-	/* Write clean shutdown marker to log (same as advfs_log_shutdown).
-	 * It goes to page 0 with an LSN above every record found, and the
-	 * next record has to replace it there: a marker left in place would
-	 * hide the records of this mount from the next recovery. */
+	/* The log starts again at page 0, with an LSN above every record
+	 * found. It is not marked clean: files without links are deleted
+	 * later in this mount, and if that does not get to its end the next
+	 * mount has to look for them. */
 	j->next_lsn = highest_lsn + 1;
-	advfs_log_shutdown(sbi);
-	j->next_lsn++;
+	j->commit_lsn = highest_lsn;
 	j->tail_pg = 0;
-	j->commit_lsn = j->next_lsn - 1;
-	j->stable_lsn = j->commit_lsn;
-	j->disk_stable_lsn = j->commit_lsn;
+	sbi->orphans = true;
+	err = advfs_log_shutdown(sbi);
+	if (err)
+		return err;
 
 	/* Rebuild SBM free-run tree on ALL active volumes.
 	 * Phase 4.2: undo/redo callbacks may have modified SBM bits on
@@ -762,7 +762,6 @@ int advfs_recovery(struct advfs_sb_info *sbi)
 	if (err)
 		goto fail;
 
-	sbi->recovered = true;
 	printk(KERN_INFO "advfs: recovery complete\n");
 	advfs_log_scan_free(&scan);
 	return 0;

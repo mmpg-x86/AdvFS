@@ -217,6 +217,11 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 /* Pages of the largest transaction, with its commit record */
 #define LOG_TXN_PAGES	(FTX_MAX_RECORDS + 1)
 
+/* A log has room for one more page than that, see advfs_log_make_room() */
+#define LOG_MIN_PAGES	(LOG_TXN_PAGES + 1)
+/* No log that anything makes comes near this */
+#define LOG_MAX_PAGES	65536
+
 /* Write out every page that commits have changed, on all volumes */
 static int advfs_log_flush(struct advfs_sb_info *sbi)
 {
@@ -671,6 +676,16 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 	}
 
 init_state:
+	if (j->log_pg_count < LOG_MIN_PAGES ||
+	    j->log_pg_count > LOG_MAX_PAGES ||
+	    ((u64)j->log_blk + j->log_pg_count) * ADVFS_PGSZ >
+	    bdev_nr_bytes(lv->bdev)) {
+		pr_err("no valid log: %u pages at block %u\n",
+		    sbi->sb->s_id, j->log_pg_count, j->log_blk);
+		j->active = false;
+		return -EUCLEAN;
+	}
+
 	/* next_lsn is set by advfs_log_find_tail from on-disk state.
 	 * Do NOT reset to 1 — that breaks LSN monotonicity across
 	 * mount sessions and causes safe-page validation failures
@@ -693,18 +708,41 @@ int advfs_log_sync(struct advfs_sb_info *sbi)
 	int err;
 
 	mutex_lock(&j->log_lock);
-	err = j->failed ? -EIO : j->active ? advfs_log_checkpoint(sbi) : 0;
+	if (j->failed)
+		err = -EIO;
+	else if (j->active)
+		err = advfs_log_checkpoint(sbi);
+	else	/* no log: commits only went to the buffer cache */
+		err = advfs_log_flush(sbi);
 	mutex_unlock(&j->log_lock);
 	return err;
 }
 
-void advfs_log_shutdown(struct advfs_sb_info *sbi)
+/*
+ * End the log, at unmount and after a replay. A log that is marked clean is
+ * not looked at by the next mount, and neither are files without links. If
+ * there can be some, a commit record without changes ends the log instead.
+ */
+int advfs_log_shutdown(struct advfs_sb_info *sbi)
 {
 	struct advfs_journal *j = &sbi->journal;
 	advfs_log_pg_t *pg;
+	int err;
 
 	if (!j->active || j->failed || !advfs_log_vol(sbi)->io.write)
-		return;
+		return 0;
+
+	if (READ_ONCE(sbi->orphans)) {
+		mutex_lock(&j->log_lock);
+		err = advfs_log_checkpoint(sbi);
+		if (!err)
+			err = advfs_log_write_txn(sbi, 0, NULL, 0);
+		mutex_unlock(&j->log_lock);
+		if (err)
+			pr_err("the end of the log is not written (%d), the next mount replays all of it\n",
+			    sbi->sb->s_id, err);
+		return err;
+	}
 
 	/* The marker always goes to page 0, where advfs_log_find_tail() looks
 	 * first. The pages behind it keep their records, which do not matter
@@ -712,7 +750,7 @@ void advfs_log_shutdown(struct advfs_sb_info *sbi)
 	 * after it start with page 0 again. */
 	pg = kzalloc(sizeof(*pg), GFP_KERNEL);
 	if (!pg)
-		return;
+		return -ENOMEM;
 	pg->hdr.thisPageLSN.num = j->next_lsn;
 	pg->hdr.pgType = ADVFS_PGT_FTXLOG;
 	pg->hdr.curLastRec = -1;	/* empty = clean */
@@ -721,8 +759,12 @@ void advfs_log_shutdown(struct advfs_sb_info *sbi)
 	pg->hdr.pgSafe = ADVFS_LOG_DIRTY;
 
 	/* It says that no record is needed any more */
-	if (advfs_log_flush(sbi) || advfs_log_io(sbi, 0, &pg, 1, true))
+	err = advfs_log_flush(sbi);
+	if (!err)
+		err = advfs_log_io(sbi, 0, &pg, 1, true);
+	if (err)
 		pr_err("the log is not marked clean, the next mount replays it\n",
 		    sbi->sb->s_id);
 	kfree(pg);
+	return err;
 }

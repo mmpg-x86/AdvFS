@@ -1039,7 +1039,7 @@ got_root:
 		goto err_close_volumes;
 	}
 
-	if (sbi->recovered) {
+	if (sbi->orphans && !sbi->journal.failed) {
 		unsigned long rdonly = sb->s_flags & SB_RDONLY;
 
 		/* Part of the recovery, which a read-only mount does too */

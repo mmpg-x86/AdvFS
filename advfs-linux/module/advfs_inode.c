@@ -403,9 +403,11 @@ void advfs_evict_inode(struct inode *inode)
 		sb_start_intwrite(sb);
 		err = advfs_delete_inode(inode);
 		sb_end_intwrite(sb);
-		if (err)
-			pr_warn_ratelimited("tag %u: not deleted (%d), its space is lost until fsck\n",
+		if (err) {
+			WRITE_ONCE(sbi->orphans, true);
+			pr_warn_ratelimited("tag %u: not deleted (%d), the next mount tries again\n",
 			    sb->s_id, ii->tag.num, err);
+		}
 	}
 
 	/* Left over if the inode could not be written: not on disk either */
@@ -2614,6 +2616,9 @@ int advfs_delete_orphans(struct super_block *sb)
 		goto out;
 	}
 
+	/* Set again by a file that cannot be deleted */
+	WRITE_ONCE(sbi->orphans, false);
+
 	for (page = 0; page < sbi->tagdir.pages; page++) {
 		err = advfs_tagdir_get(sbi, page, tdir);
 		if (err)
@@ -2638,7 +2643,7 @@ int advfs_delete_orphans(struct super_block *sb)
 			vol = advfs_extent_volume(sbi,
 			    ADVFS_R16(tr->u.inuse.vdIndex));
 			if (!vol || advfs_bmt_get(vol, mcid.page, bmt) ||
-			    bmt->bsMCA[mcid.cell].tag.num != tag.num)
+			    ADVFS_R32(bmt->bsMCA[mcid.cell].tag.num) != tag.num)
 				continue;
 			fst = advfs_stat_rec(&bmt->bsMCA[mcid.cell]);
 			if (!fst || fst->advfs_st_nlink)
@@ -2668,6 +2673,8 @@ int advfs_delete_orphans(struct super_block *sb)
 	if (found)
 		advfs_info(sb, "found %u files without a name, to be deleted\n", found);
 out:
+	if (err)
+		WRITE_ONCE(sbi->orphans, true);
 	kfree(bmt);
 	kfree(tdir);
 	return err;

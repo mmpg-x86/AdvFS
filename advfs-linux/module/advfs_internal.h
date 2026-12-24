@@ -381,7 +381,9 @@ struct advfs_sb_info {
 	}			journal;
 	bool			norecovery;	/* mount option */
 	bool			discard;	/* mount option */
-	bool			recovered;	/* this mount replayed the log */
+	bool			orphans;	/* files without links can be
+						 * left: the next mount has to
+						 * look for them */
 	unsigned int		dio_mem_align;	/* for statx */
 	unsigned int		dio_offset_align;
 	unsigned int		shutdown;	/* until the next mount, nothing
@@ -610,7 +612,7 @@ static inline bool advfs_cell_set(const struct advfs_cell_ref *c)
 /* advfs_log.c — Tru64-compatible operational log */
 
 int advfs_log_init(struct advfs_sb_info *sbi);
-void advfs_log_shutdown(struct advfs_sb_info *sbi);
+int advfs_log_shutdown(struct advfs_sb_info *sbi);
 int advfs_log_sync(struct advfs_sb_info *sbi);
 int advfs_log_settle_dirs(struct advfs_sb_info *sbi);
 int advfs_log_commit_transaction(struct advfs_sb_info *sbi,
