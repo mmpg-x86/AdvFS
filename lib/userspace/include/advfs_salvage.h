@@ -7,6 +7,8 @@
 #ifndef _ADVFS_SALVAGE_H_
 #define _ADVFS_SALVAGE_H_
 
+#include <sys/types.h>
+
 #include <stdio.h>
 
 #include "advfs_dom.h"
@@ -37,5 +39,13 @@ int advfs_file_copy(advfs_dom_t *dom, const advfs_file_t *f, int fd,
  * something is missing or not complete, and has been reported to log.
  */
 int advfs_salvage(advfs_dom_t *dom, const char *dir, FILE *log);
+
+/*
+ * Open the directory that files are copied to: a new one, or an empty one of
+ * the caller.  Only the caller can enter it until its mode is set again;
+ * *mode gets the old one, and *made says that it was not there.  -1: this has
+ * been reported to stderr.
+ */
+int advfs_target_open(const char *dir, mode_t *mode, bool *made);
 
 #endif /* _ADVFS_SALVAGE_H_ */
