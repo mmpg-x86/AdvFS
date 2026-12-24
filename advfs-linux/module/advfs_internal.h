@@ -343,6 +343,9 @@ struct advfs_sb_info {
 	uint32_t		vd_count;	/* expected MOUNTED volumes (from disk) */
 	uint32_t		max_vd_index;	/* highest valid vdIndex (loop bound) */
 	uint32_t		vols_alloc;	/* allocated slots in vols[] */
+	uint32_t		vols_leaving;	/* that are being removed: neither
+						 * ACTIVE nor UNUSED. Changed
+						 * under domain_lock. */
 	struct advfs_volume    *vols;
 
 	/* Designated volumes */
@@ -622,6 +625,9 @@ struct advfs_inode_info {
 	/* So many entries of the map are at the start of the one on disk too,
 	 * UINT_MAX if that is the same. Protected by xt_lock. */
 	uint32_t             map_same;
+	/* The map is as it was read, and has entries that a change of it leaves
+	 * out or puts in, wherever that change is. Protected by xt_lock. */
+	bool                 map_odd;
 
 	/* The block with the end of the file in it has zeros behind the end,
 	 * on disk. Protected by the inode lock. */

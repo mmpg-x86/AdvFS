@@ -2617,6 +2617,7 @@ static int advfs_link(struct dentry *old_dentry, struct inode *dir,
 	struct advfs_sb_info *sbi = ADVFS_SB(dir->i_sb);
 	struct advfs_ftx_handle root_handle;
 	struct inode *inode = d_inode(old_dentry);
+	advfs_tag_t old_tag = ADVFS_I(inode)->dir_tag;
 	struct advfs_dir_slot slot;
 	int err;
 
@@ -2648,6 +2649,7 @@ static int advfs_link(struct dentry *old_dentry, struct inode *dir,
 		    NULL, 0, NULL, 0);
 	if (err) {
 		drop_nlink(inode);
+		ADVFS_I(inode)->dir_tag = old_tag;
 		return err;
 	}
 

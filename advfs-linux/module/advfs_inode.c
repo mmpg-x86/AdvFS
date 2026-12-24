@@ -47,6 +47,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->dindex_retry = 0;
 	ii->map_need = 0;
 	ii->map_same = UINT_MAX;
+	ii->map_odd = false;
 #ifdef CONFIG_QUOTA
 	memset(&ii->i_dquot, 0, sizeof(ii->i_dquot));
 #endif
@@ -600,9 +601,41 @@ static uint32_t advfs_map_cells(struct advfs_sb_info *sbi,
 static uint32_t advfs_map_keeps(const struct advfs_inode_info *ii,
     const struct advfs_xt_map *map, uint32_t fob)
 {
-	uint32_t i = map ? advfs_xt_behind(map, fob) : 0;
+	uint32_t i;
 
+	/* No mcell stays on a volume that is being removed, see
+	 * advfs_xtra_plan() */
+	if (!map || ii->map_odd ||
+	    READ_ONCE(ADVFS_SB(ii->vfs_inode.i_sb)->vols_leaving))
+		return 0;
+	i = advfs_xt_behind(map, fob);
 	return min(ii->map_same, i ? i - 1 : 0);
+}
+
+/* Does the map have entries that advfs_xt_emit() would not make, or not start
+ * at page 0? The first change then moves the entries behind them. */
+static bool advfs_map_is_odd(const struct advfs_xt_map *map)
+{
+	uint32_t i;
+
+	if (map->count && map->e[0].bfPage)
+		return true;
+	for (i = 0; i + 1 < map->count; i++) {
+		const advfs_kern_extent_t *e = &map->e[i];
+
+		if (e[1].bfPage <= e->bfPage)
+			return true;
+		if (i + 2 >= map->count)
+			break;
+		if (!advfs_vdblk_mapped(e[1].vdBlk) ?
+		    e[1].vdBlk == e->vdBlk :
+		    advfs_vdblk_mapped(e->vdBlk) &&
+		    e[1].vdIndex == e->vdIndex &&
+		    (uint64_t)e->vdBlk + (e[1].bfPage - e->bfPage) ==
+		    e[1].vdBlk)
+			return true;
+	}
+	return false;
 }
 
 /* Called with xt_lock when the map has changed from page fob on */
@@ -732,6 +765,7 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 
 	rcu_assign_pointer(ii->xt, map);
 	advfs_map_changed(ii, fob);
+	ii->map_odd = false;
 	if (old)
 		kvfree_rcu(old, rcu);
 	return 0;
@@ -806,6 +840,7 @@ static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
 
 	rcu_assign_pointer(ii->xt, map);
 	advfs_map_changed(ii, first);
+	ii->map_odd = false;
 	/* After the map: who sees the new number sees the new map */
 	smp_store_release(&ii->xt_gen, ii->xt_gen + 1);
 	*cut = old;
@@ -947,6 +982,7 @@ static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
 	/* All of it: no mcell of the chain stays on a volume that is being
 	 * emptied */
 	advfs_map_changed(ii, 0);
+	ii->map_odd = false;
 	smp_store_release(&ii->xt_gen, ii->xt_gen + 1);
 	*was = old;
 	return 0;
@@ -2818,6 +2854,8 @@ static int advfs_fill_inode(struct inode *inode)
 		}
 		mc = &sbi->scratch_buf->bsMCA[ii->primary_mcid.cell];
 	}
+
+	ii->map_odd = advfs_map_is_odd(map);
 
 	/* Scan for BMTR_FS_STAT in the same mcell (before releasing lock) */
 	{
