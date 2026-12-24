@@ -49,6 +49,11 @@ raise SystemExit(1)'" || fail "with a file that is open for reading"
 ln -s a $M/link; mkfifo $M/fifo
 for i in link fifo none; do defrag_advfs $M/$i 2> /dev/null && fail "no error for $i"; done
 defrag_advfs $M || fail "links and pipes in a directory"
+# A file of another file system, on one of these
+touch $M/point /tmp/other; mount --bind /tmp/other $M/point || fail bind
+defrag_advfs $M || fail "mounted file in a directory"
+defrag_advfs $M/point 2> /dev/null && fail "no error for a file that is not on AdvFS"
+umount $M/point
 
 echo "== quota files"
 umount $M; mount -t advfs -o usrquota /dev/vda $M || fail mount

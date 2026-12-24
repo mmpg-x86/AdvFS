@@ -58,18 +58,38 @@ cannot(const char *path, int error, int level)
 	failed = 1;
 }
 
+/* Open the file that fts has seen, and not one that has its name now. Without
+ * it the return value is -1. */
+static int
+open_same(const char *path, int flags, const struct stat *seen, int level)
+{
+	struct stat st;
+	int fd;
+
+	fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) {
+		cannot(path, errno, level);
+		return -1;
+	}
+	if (fstat(fd, &st) != 0 || st.st_dev != seen->st_dev ||
+	    st.st_ino != seen->st_ino) {
+		cannot(path, ENOENT, level);
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
 static void
-defrag_file(const char *path, int level)
+defrag_file(const char *path, const struct stat *seen, int level)
 {
 	struct advfs_defrag_info info;
 	long before = -1;
 	int fd, ret;
 
-	fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-	if (fd < 0) {
-		cannot(path, errno, level);
+	fd = open_same(path, O_RDONLY, seen, level);
+	if (fd < 0)
 		return;
-	}
 
 	if (verbose)
 		before = count_extents(fd);
@@ -80,11 +100,9 @@ defrag_file(const char *path, int level)
 		/* Others than root need a file that is open for writing. Only
 		 * then, as a program does not start while it is. */
 		close(fd);
-		fd = open(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
-		if (fd < 0) {
-			cannot(path, errno, level);
+		fd = open_same(path, O_RDWR, seen, level);
+		if (fd < 0)
 			return;
-		}
 		ret = ioctl(fd, ADVFS_IOC_DEFRAG, &info);
 	}
 	if (ret != 0) {
@@ -103,6 +121,7 @@ static void
 defrag_tree(char *path)
 {
 	char *paths[] = { path, NULL };
+	dev_t dev = 0;
 	FTSENT *ent;
 	FTS *fts;
 
@@ -114,7 +133,12 @@ defrag_tree(char *path)
 	while (errno = 0, (ent = fts_read(fts)) != NULL) {
 		switch (ent->fts_info) {
 		case FTS_F:
-			defrag_file(ent->fts_path, ent->fts_level);
+			/* FTS_XDEV is only for directories, but a file can be
+			 * a mount point, too */
+			if (ent->fts_level > 0 && ent->fts_statp->st_dev != dev)
+				break;
+			defrag_file(ent->fts_path, ent->fts_statp,
+			    ent->fts_level);
 			break;
 		case FTS_DNR:
 		case FTS_ERR:
@@ -122,6 +146,9 @@ defrag_tree(char *path)
 			cannot(ent->fts_path, ent->fts_errno, ent->fts_level);
 			break;
 		case FTS_D:
+			if (ent->fts_level == 0)
+				dev = ent->fts_statp->st_dev;
+			break;
 		case FTS_DP:
 			break;
 		default:
