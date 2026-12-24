@@ -679,6 +679,7 @@ void advfs_init_once(void *foo);
 struct inode *advfs_iget(struct super_block *sb, advfs_tag_t tag);
 void advfs_evict_inode(struct inode *inode);
 int advfs_write_inode(struct inode *inode, struct writeback_control *wbc);
+int advfs_store_inode(struct inode *inode);
 struct inode *advfs_alloc_inode(struct super_block *sb);
 void advfs_free_inode(struct inode *inode);
 
@@ -724,9 +725,6 @@ int fta_dir_remove_redo(struct super_block *sb,
     const void *rec, uint32_t len);
 int fta_dir_remove_undo(struct super_block *sb,
     const void *rec, uint32_t len);
-int advfs_dir_add_entry(struct inode *dir,
-    struct advfs_ftx_handle *parent,
-    const char *name, int namelen, advfs_tag_t tag);
 int advfs_dir_remove_entry(struct inode *dir,
     struct advfs_ftx_handle *parent,
     const char *name, int namelen);
@@ -823,6 +821,9 @@ int advfs_shrink(struct inode *inode, loff_t size);
 int advfs_pending_commit(struct inode *inode);
 int advfs_map_page(struct inode *inode, uint32_t fob,
     struct advfs_volume **vol_out, uint32_t *vdblk_out);
+int advfs_mcell_map_page(struct advfs_sb_info *sbi, const advfs_mcell_t *mc,
+    uint32_t vd, uint32_t page, struct advfs_volume **vol_out,
+    uint32_t *vdblk_out);
 void advfs_xtra_free(struct super_block *sb, struct advfs_inode_info *ii,
     uint32_t tag_num);
 

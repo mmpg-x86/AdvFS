@@ -67,6 +67,9 @@ static struct dentry *advfs_lookup(struct inode *dir, struct dentry *dentry,
 	uint8_t *page_buf;
 	uint32_t pg;
 
+	if (dentry->d_name.len > ADVFS_DIR_MAX_NAME)
+		return ERR_PTR(-ENAMETOOLONG);
+
 	page_buf = kmalloc(ADVFS_PGSZ, GFP_NOFS);
 	if (!page_buf)
 		return ERR_PTR(-ENOMEM);
@@ -1104,9 +1107,8 @@ dir_recovery_map(struct advfs_sb_info *sbi, uint32_t dir_tag,
 	advfs_bmt_page_t *bmt;
 	advfs_tag_record_t trec;
 	advfs_mcell_id_t mcid;
-	const advfs_mcell_rec_t *xhdr;
-	const advfs_extent_rec_t *xxr;
-	uint32_t vdblk, xcnt;
+	struct advfs_volume *vol;
+	uint32_t vdblk;
 	int rc;
 
 	if (dir_tag >= ADVFS_TD_TAGS_PG)
@@ -1142,24 +1144,17 @@ dir_recovery_map(struct advfs_sb_info *sbi, uint32_t dir_tag,
 		kfree(bmt);
 		return -EIO;
 	}
-	xhdr = advfs_mcell_find_rec(&bmt->bsMCA[mcid.cell],
-	    ADVFS_BSR_XTNTS);
-	if (!xhdr || bmt->bsMCA[mcid.cell].tag.num != dir_tag ||
-	    xhdr->bCnt < sizeof(*xhdr) + sizeof(*xxr)) {
-		kfree(bmt);
-		return -EUCLEAN;
-	}
-	xxr = (const advfs_extent_rec_t *)(xhdr + 1);
-	xcnt = ADVFS_R16(xxr->firstXtnt.xCnt);
-	vdblk = xcnt > ADVFS_BMT_XTNTS ? ADVFS_XTNT_TERM :
-	    advfs_extent_lookup((const advfs_extent_t *)xxr->firstXtnt.bsXA,
-	    xcnt, page_idx);
+	if (bmt->bsMCA[mcid.cell].tag.num != dir_tag)
+		rc = -EUCLEAN;
+	else
+		rc = advfs_mcell_map_page(sbi, &bmt->bsMCA[mcid.cell],
+		    advfs_vol1(sbi)->vd_index, page_idx, &vol, &vdblk);
 	kfree(bmt);
+	if (rc)
+		return rc;
 
 	/* The caller reads and writes the page on volume 1 */
-	if (vdblk == ADVFS_XTNT_TERM || vdblk == ADVFS_PERM_HOLE_START ||
-	    (advfs_vol1(sbi)->vd_blk_cnt &&
-	    vdblk >= advfs_vol1(sbi)->vd_blk_cnt))
+	if (vol != advfs_vol1(sbi))
 		return -EUCLEAN;
 
 	*vdblk_out = vdblk;
@@ -1403,63 +1398,162 @@ int fta_dir_remove_undo(struct super_block *sb,
 }
 
 /* ------------------------------------------------------------------ */
-/* Directory entry add (Phase 3.1g: scan-then-pin via FTX)           */
+/* Directory entry add: find or make room, then pin via FTX           */
 /* ------------------------------------------------------------------ */
 
-int advfs_dir_add_entry(struct inode *dir,
-    struct advfs_ftx_handle *parent,
+/* Free bytes in a directory: sz of them at off in page pg */
+struct advfs_dir_slot {
+	uint32_t pg;
+	uint32_t off;
+	uint32_t sz;
+};
+
+/*
+ * Find need free bytes in a row. Free entries that follow each other count as
+ * one: removed names are never merged on disk, and pages full of small free
+ * entries would have no room for a longer name.
+ */
+static int advfs_dir_find_slot(struct inode *dir, uint32_t need,
+    struct advfs_dir_slot *slot)
+{
+	uint32_t npages = advfs_dir_page_count(ADVFS_I(dir));
+	uint8_t *buf;
+	uint32_t pg;
+
+	buf = kmalloc(ADVFS_PGSZ, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+
+	for (pg = 0; pg < npages; pg++) {
+		const advfs_dir_entry_t *e;
+		advfs_dir_iter_t it;
+		uint32_t run = 0;
+
+		if (advfs_read_dir_page(dir, pg, buf))
+			continue;
+
+		advfs_dir_iter_init(&it, buf);
+		while ((e = advfs_dir_iter_next(&it)) != NULL) {
+			if (ADVFS_R32(e->tag_num) != 0) {
+				run = 0;
+				continue;
+			}
+			run += ADVFS_R16(e->size);
+			if (run < need)
+				continue;
+			slot->pg = pg;
+			slot->off = it.offset - run;
+			slot->sz = run;
+			kfree(buf);
+			return 0;
+		}
+	}
+	kfree(buf);
+	return -ENOSPC;
+}
+
+/* Write a directory page whose entries end at off, the last one at last */
+static int advfs_dir_write_page(struct advfs_volume *vol, uint32_t vdblk,
+    uint8_t *page, uint32_t last, uint32_t off)
+{
+	uint16_t free_le = ADVFS_W16((uint16_t)(ADVFS_DIR_USABLE_SZ - off));
+	advfs_dir_block_t trailer;
+
+	memcpy(page + off + 4, &free_le, 2);
+
+	trailer.lastEntry_offset = ADVFS_W32(last);
+	trailer.largestFreeSpace = ADVFS_W32(ADVFS_DIR_USABLE_SZ - off);
+	trailer.pageType = ADVFS_W32(ADVFS_DIR_PAGE_SEQ);
+	memcpy(page + ADVFS_DIR_BLOCK_OFF, &trailer, sizeof(trailer));
+
+	return vol->io.write(vol->io.ctx, (uint64_t)vdblk * ADVFS_PGSZ,
+	    page, ADVFS_PGSZ) == ADVFS_E_OK ? 0 : -EIO;
+}
+
+/*
+ * Add an empty page to a directory. It is on disk, and in the extent map
+ * there, before a transaction puts a name into it: replaying the entry looks
+ * the page up through that map. A crash in between leaves an empty page.
+ */
+static int advfs_dir_add_page(struct inode *dir, struct advfs_dir_slot *slot)
+{
+	/* Journal replay of directory entries only knows volume 1 */
+	struct advfs_volume *vol = advfs_vol1(ADVFS_SB(dir->i_sb));
+	uint32_t pg = advfs_dir_page_count(ADVFS_I(dir));
+	uint32_t vdblk;
+	uint8_t *page;
+	int err;
+
+	/* Without a first page there is no ".." either: an old image */
+	if (pg == 0 || pg >= ADVFS_MAX_CHAIN_DEPTH)
+		return -ENOSPC;
+
+	/* Nor can the map of an old directory without attributes be written.
+	 * Find that out before a block is allocated for it. */
+	err = advfs_store_inode(dir);
+	if (err)
+		return err == -ENODATA ? -ENOSPC : err;
+
+	page = kzalloc(ADVFS_PGSZ, GFP_NOFS);
+	if (!page)
+		return -ENOMEM;
+
+	err = advfs_extent_fill(dir, pg, vol, false);
+	if (err < 0)
+		goto out;
+	err = advfs_map_page(dir, pg, &vol, &vdblk);
+	if (!err)
+		err = advfs_dir_write_page(vol, vdblk, page, 0, 0);
+	if (!err) {
+		i_size_write(dir, ((loff_t)pg + 1) * ADVFS_PGSZ);
+		err = advfs_store_inode(dir);
+	}
+	if (err)
+		advfs_shrink(dir, (loff_t)pg * ADVFS_PGSZ);
+
+	slot->pg = pg;
+	slot->off = 0;
+	slot->sz = ADVFS_DIR_USABLE_SZ;
+out:
+	kfree(page);
+	return err;
+}
+
+/*
+ * Find the place for a new name, in a new page if need be. The caller holds
+ * the lock of the directory until advfs_dir_add_entry() has used the slot,
+ * and has no transaction yet: a new page takes several of its own.
+ */
+static int advfs_dir_make_room(struct inode *dir, uint32_t namelen,
+    struct advfs_dir_slot *slot)
+{
+	int err;
+
+	if (namelen > ADVFS_DIR_MAX_NAME)
+		return -ENAMETOOLONG;
+
+	err = advfs_dir_find_slot(dir, ADVFS_DIR_ENTRY_TAG_OFF(namelen) +
+	    sizeof(advfs_tag_t), slot);
+	if (err == -ENOSPC)
+		err = advfs_dir_add_page(dir, slot);
+	return err;
+}
+
+static int advfs_dir_add_entry(struct inode *dir,
+    struct advfs_ftx_handle *parent, const struct advfs_dir_slot *slot,
     const char *name, int namelen, advfs_tag_t tag)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(dir->i_sb);
-	struct advfs_inode_info *dii = ADVFS_I(dir);
-	uint8_t *scan_buf;
-	uint32_t npages = advfs_dir_page_count(dii);
+	uint32_t found_pg = slot->pg, found_off = slot->off;
+	uint32_t found_sz = slot->sz;
 	uint32_t pad, entry_sz, tag_off;
-	uint32_t pg;
-	uint32_t found_pg = 0, found_off = 0, found_sz = 0;
 	uint32_t found_vdblk;
-	bool found = false;
 	int err;
 
 	pad = 4U - ((uint32_t)namelen % 4U);
 	entry_sz = 8U + (uint32_t)namelen + pad + 8U;
 
-	/* Phase 1: scan dir pages via io.read to find a free slot */
-	scan_buf = kmalloc(ADVFS_PGSZ, GFP_NOFS);
-	if (!scan_buf)
-		return -ENOMEM;
-
-	for (pg = 0; pg < npages && !found; pg++) {
-		advfs_dir_iter_t it;
-		const advfs_dir_entry_t *e;
-
-		err = advfs_read_dir_page(dir, pg, scan_buf);
-		if (err)
-			continue;
-
-		advfs_dir_iter_init(&it, scan_buf);
-		while ((e = advfs_dir_iter_next(&it)) != NULL) {
-			uint32_t etag = ADVFS_R32(e->tag_num);
-			uint16_t esz  = ADVFS_R16(e->size);
-
-			if (etag == 0 && esz >= entry_sz) {
-				/* C8 fix (review): guard underflow */
-				if (esz > it.offset)
-					continue;
-				found_pg = pg;
-				found_off = it.offset - esz;
-				found_sz = esz;
-				found = true;
-				break;
-			}
-		}
-	}
-	kfree(scan_buf);
-
-	if (!found)
-		return -ENOSPC;
-
-	/* Phase 2: FTX pin the target dir page and write entry */
+	/* FTX pin the target dir page and write entry */
 	{
 		struct advfs_ftx_handle handle;
 		struct buffer_head *bh;
@@ -1705,7 +1799,12 @@ static int advfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	advfs_tag_t tag;
 	advfs_mcell_id_t mcid;
 	struct inode *inode;
+	struct advfs_dir_slot slot;
 	int err;
+
+	err = advfs_dir_make_room(dir, dentry->d_name.len, &slot);
+	if (err)
+		return err;
 
 	/* Root FTX: all child operations commit atomically */
 	err = advfs_ftx_start(sbi, FTX_NILH, &root_handle);
@@ -1720,8 +1819,8 @@ static int advfs_create(struct mnt_idmap *idmap, struct inode *dir,
 	if (err)
 		goto fail;
 
-	err = advfs_dir_add_entry(dir, &root_handle, dentry->d_name.name,
-	    dentry->d_name.len, tag);
+	err = advfs_dir_add_entry(dir, &root_handle, &slot,
+	    dentry->d_name.name, dentry->d_name.len, tag);
 	if (err)
 		goto fail;
 
@@ -1907,9 +2006,7 @@ static int advfs_dir_init_page(struct inode *inode, struct inode *parent)
 	/* Journal replay of directory entries only knows volume 1, where
 	 * the mcell lives too. */
 	struct advfs_volume *vol = advfs_vol1(ADVFS_SB(sb));
-	advfs_dir_block_t trailer;
 	uint32_t vdblk, off, last;
-	uint16_t free_le;
 	uint8_t *page;
 	int err;
 
@@ -1926,21 +2023,9 @@ static int advfs_dir_init_page(struct inode *inode, struct inode *parent)
 	last = advfs_dir_put_entry(page, ".", 1, ii->tag);
 	off = last + advfs_dir_put_entry(page + last, "..", 2,
 	    ADVFS_I(parent)->tag);
-	free_le = ADVFS_W16((uint16_t)(ADVFS_DIR_USABLE_SZ - off));
-	memcpy(page + off + 4, &free_le, 2);
-
-	trailer.lastEntry_offset = ADVFS_W32(last);
-	trailer.largestFreeSpace = ADVFS_W32(ADVFS_DIR_USABLE_SZ - off);
-	trailer.pageType = ADVFS_W32(ADVFS_DIR_PAGE_SEQ);
-	memcpy(page + ADVFS_DIR_BLOCK_OFF, &trailer, sizeof(trailer));
-
-	if (vol->io.write(vol->io.ctx, (uint64_t)vdblk * ADVFS_PGSZ,
-	    page, ADVFS_PGSZ) != ADVFS_E_OK) {
-		err = -EIO;
-		goto out;
-	}
-
-	i_size_write(inode, ADVFS_PGSZ);
+	err = advfs_dir_write_page(vol, vdblk, page, last, off);
+	if (!err)
+		i_size_write(inode, ADVFS_PGSZ);
 out:
 	kfree(page);
 	return err;
@@ -1960,7 +2045,12 @@ static int advfs_do_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 	advfs_mcell_id_t mcid;
 	struct inode *inode;
 	struct timespec64 now;
+	struct advfs_dir_slot slot;
 	int err;
+
+	err = advfs_dir_make_room(dir, dentry->d_name.len, &slot);
+	if (err)
+		return err;
 
 	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
 	if (err)
@@ -2018,8 +2108,8 @@ static int advfs_do_mkdir(struct mnt_idmap *idmap, struct inode *dir,
 	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
 	if (err)
 		goto discard;
-	err = advfs_dir_add_entry(dir, &handle, dentry->d_name.name,
-	    dentry->d_name.len, tag);
+	err = advfs_dir_add_entry(dir, &handle, &slot,
+	    dentry->d_name.name, dentry->d_name.len, tag);
 	if (err) {
 		advfs_ftx_fail(sbi, &handle);
 		goto discard;
@@ -2196,6 +2286,7 @@ static int advfs_rename(struct mnt_idmap *idmap,
 	struct inode *old_inode = d_inode(old_dentry);
 	struct inode *new_inode = d_inode(new_dentry);
 	bool is_dir = S_ISDIR(old_inode->i_mode);
+	struct advfs_dir_slot slot;
 	int err;
 
 	if (flags & ~RENAME_NOREPLACE)
@@ -2203,6 +2294,10 @@ static int advfs_rename(struct mnt_idmap *idmap,
 
 	if (is_dir && new_inode && !advfs_dir_is_empty(new_inode))
 		return -ENOTEMPTY;
+
+	err = advfs_dir_make_room(new_dir, new_dentry->d_name.len, &slot);
+	if (err)
+		return err;
 
 	/* Root FTX: all rename steps commit atomically.
 	 * Order: remove-target → add-new → remove-source (R2-1 fix). */
@@ -2219,7 +2314,7 @@ static int advfs_rename(struct mnt_idmap *idmap,
 	}
 
 	/* Step 2: Add to new dir */
-	err = advfs_dir_add_entry(new_dir, &root_handle,
+	err = advfs_dir_add_entry(new_dir, &root_handle, &slot,
 	    new_dentry->d_name.name, new_dentry->d_name.len,
 	    ADVFS_I(old_inode)->tag);
 	if (err)
@@ -2278,14 +2373,19 @@ static int advfs_link(struct dentry *old_dentry, struct inode *dir,
 	struct advfs_sb_info *sbi = ADVFS_SB(dir->i_sb);
 	struct advfs_ftx_handle root_handle;
 	struct inode *inode = d_inode(old_dentry);
+	struct advfs_dir_slot slot;
 	int err;
+
+	err = advfs_dir_make_room(dir, dentry->d_name.len, &slot);
+	if (err)
+		return err;
 
 	err = advfs_ftx_start(sbi, FTX_NILH, &root_handle);
 	if (err)
 		return err;
 
-	err = advfs_dir_add_entry(dir, &root_handle, dentry->d_name.name,
-	    dentry->d_name.len, ADVFS_I(inode)->tag);
+	err = advfs_dir_add_entry(dir, &root_handle, &slot,
+	    dentry->d_name.name, dentry->d_name.len, ADVFS_I(inode)->tag);
 	if (err) {
 		advfs_ftx_fail(sbi, &root_handle);
 		return err;
@@ -2318,10 +2418,15 @@ static int advfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 	struct inode *inode;
 	uint32_t namelen = strlen(symname);
 	uint32_t new_vdblk;
+	struct advfs_dir_slot slot;
 	int err;
 
 	if (namelen >= ADVFS_PGSZ)
 		return -ENAMETOOLONG;
+
+	err = advfs_dir_make_room(dir, dentry->d_name.len, &slot);
+	if (err)
+		return err;
 
 	err = advfs_ftx_start(sbi, FTX_NILH, &root_handle);
 	if (err)
@@ -2335,7 +2440,7 @@ static int advfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 	if (err)
 		goto fail;
 
-	err = advfs_dir_add_entry(dir, &root_handle,
+	err = advfs_dir_add_entry(dir, &root_handle, &slot,
 	    dentry->d_name.name, dentry->d_name.len, tag);
 	if (err)
 		goto fail;

@@ -49,7 +49,7 @@ FSCK="$WORK/src/tools/fsck/fsck_advfs"
 INITRD_DIR="$WORK/initrd"
 mkdir -p "$INITRD_DIR"/{bin,sbin,dev,proc,sys,mnt/test,mnt/vdb,tmp,lib,lib64}
 cp "$(command -v busybox)" "$INITRD_DIR/bin/busybox"
-for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc rmdir md5sum cmp truncate fallocate; do
+for cmd in sh mount umount mkdir rm ls cat dd sync echo grep head tail dmesg insmod rmmod lsmod poweroff touch ln mv stat df sleep tr printf sed wc rmdir md5sum cmp truncate fallocate sort; do
 	ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
 cp "$KO_PATH" "$INITRD_DIR/advfs.ko"
@@ -338,6 +338,58 @@ for f in /tmp/ref/*; do rm /mnt/vdb/${f##*/} || fail "sparse test: unlink failed
 [ "$(stat -f -c %f /mnt/vdb)" = "$sparsefree" ] || fail "removed sparse files leaked space"
 umount /mnt/vdb || fail "last umount after the sparse test failed"
 fsck_advfs /dev/vdb || fail "fsck_advfs found errors after sparse files were removed"
+
+# Directories of more than one page. The names are links to one file, and the
+# file next to them grows in between, so the pages are not in one extent.
+mkfs_advfs -s 16m -d smokedom -f default /dev/vdb || fail "format for the directory test failed"
+mount -t advfs /dev/vdb /mnt/vdb || fail "mount for the directory test failed"
+names() { # from, to: that many names of about 40 bytes
+	n=$1; while [ $n -lt $2 ]; do echo "name-$n-0123456789012345678901234567"; n=$((n + 1)); done
+}
+links() { # directory, from, to
+	for l in $(names $2 $3); do ln /mnt/vdb/one $1/$l || fail "directory test: link $l failed"; done
+}
+listed() { # directory, from, to, when
+	names $2 $3 | sort > /tmp/want; ls $1 | grep '^name-' | sort > /tmp/got
+	cmp /tmp/want /tmp/got || fail "directory test: wrong names $4"
+}
+echo one > /mnt/vdb/one
+links /mnt/vdb 0 200
+dirfree=$(stat -f -c %f /mnt/vdb)
+mkdir /mnt/vdb/many || fail "directory test: mkdir failed"
+n=0; while [ $n -lt 400 ]; do
+	links /mnt/vdb/many $n $((n + 50))
+	page $n >> /mnt/vdb/gap && sync || fail "directory test: append failed"
+	n=$((n + 50))
+done
+[ "$(stat -c %s /mnt/vdb/many)" -ge 24576 ] || fail "directory test: the directory did not grow"
+listed /mnt/vdb/many 0 400 "before the crash"
+# Names in a new page that only the journal and the copy have
+links /mnt/vdb/many 400 460
+dd if=/dev/vdb of=/dev/vda bs=8192 count=2048 2>/dev/null || fail "directory test: crash copy failed"
+mount -t advfs /dev/vda /mnt/test || fail "directory test: mount of the crash copy failed"
+dmesg | grep -q "recovery redo agent" && fail "directory test: replay failed"
+listed /mnt/test 0 200 "in the root after replay"
+listed /mnt/test/many 0 460 "after replay"
+for l in $(names 440 460); do [ "$(cat /mnt/test/many/$l)" = one ] || fail "directory test: $l is unreadable after replay"; done
+umount /mnt/test || fail "directory test: umount after replay failed"
+fsck_advfs /dev/vda || fail "fsck_advfs found errors in the directory test after replay"
+# Longer names go where shorter ones were
+size=$(stat -c %s /mnt/vdb/many)
+for l in $(names 100 460); do rm /mnt/vdb/many/$l || fail "directory test: unlink failed"; done
+long=$(printf '%0240d' 0)
+n=0; while [ $n -lt 40 ]; do ln /mnt/vdb/one /mnt/vdb/many/$long$n || fail "directory test: long link failed"; n=$((n + 1)); done
+[ "$(stat -c %s /mnt/vdb/many)" = "$size" ] || fail "directory test: free space in the directory was not used"
+umount /mnt/vdb || fail "directory test: umount failed"
+fsck_advfs /dev/vdb || fail "fsck_advfs found errors in the directory test"
+mount -t advfs /dev/vdb /mnt/vdb || fail "directory test: second mount failed"
+listed /mnt/vdb/many 0 100 "after remount"
+[ "$(ls /mnt/vdb/many | wc -l)" = 140 ] || fail "directory test: long names are missing"
+rmdir /mnt/vdb/many 2>/dev/null && fail "directory test: rmdir of a full directory"
+rm -r /mnt/vdb/many && rm /mnt/vdb/gap || fail "directory test: rm failed"
+[ "$(stat -f -c %f /mnt/vdb)" = "$dirfree" ] || fail "directory test: a removed directory leaked space"
+umount /mnt/vdb || fail "directory test: last umount failed"
+fsck_advfs /dev/vdb || fail "fsck_advfs found errors after the directory test"
 
 # A copy of a mounted device is what a crash leaves behind: no clean marker,
 # and the last transactions are both in the journal and in the copied pages.

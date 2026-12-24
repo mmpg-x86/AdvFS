@@ -61,7 +61,6 @@ struct advfs_pending {
 	uint32_t	count;
 };
 
-static int advfs_store_inode(struct inode *inode);
 
 /* The run with the highest start not after vdblk, or NULL */
 static struct advfs_pending *advfs_pending_find(struct advfs_inode_info *ii,
@@ -1102,6 +1101,92 @@ advfs_xtra_next(const advfs_mcell_t *mc, const struct advfs_cell_ref *c)
 	return next;
 }
 
+/* Look for page in n map entries. True once the entry behind it shows up;
+ * *hit is then the extent it is in. */
+static bool advfs_xtnt_scan(const advfs_extent_t *x, uint32_t n, uint32_t vd,
+    uint32_t page, advfs_kern_extent_t *hit)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		if (ADVFS_R32(x[i].bfPage) > page)
+			return true;
+		hit->bfPage = ADVFS_R32(x[i].bfPage);
+		hit->vdBlk = ADVFS_R32(x[i].vdBlk);
+		hit->vdIndex = vd;
+	}
+	return false;
+}
+
+/*
+ * Where page of a file is, from the mcells on disk. For journal replay, which
+ * runs before there are inodes. mc is the primary mcell, from volume vd.
+ */
+int advfs_mcell_map_page(struct advfs_sb_info *sbi, const advfs_mcell_t *mc,
+    uint32_t vd, uint32_t page, struct advfs_volume **vol_out,
+    uint32_t *vdblk_out)
+{
+	advfs_kern_extent_t hit = { .vdBlk = ADVFS_XTNT_TERM };
+	uint32_t tag_num = mc->tag.num;
+	const advfs_mcell_rec_t *xhdr;
+	const advfs_extent_rec_t *xr;
+	struct advfs_cell_ref cur;
+	advfs_bmt_page_t *bmt;
+	uint32_t cnt, depth = 0;
+	bool found;
+	int err = 0;
+
+	xhdr = advfs_mcell_find_rec(mc, ADVFS_BSR_XTNTS);
+	if (!xhdr || xhdr->bCnt < sizeof(*xhdr) + sizeof(*xr))
+		return -EUCLEAN;
+	xr = (const advfs_extent_rec_t *)(xhdr + 1);
+	cnt = ADVFS_R16(xr->firstXtnt.xCnt);
+	if (cnt > ADVFS_BMT_XTNTS)
+		return -EUCLEAN;
+	found = advfs_xtnt_scan((const advfs_extent_t *)xr->firstXtnt.bsXA,
+	    cnt, vd, page, &hit);
+
+	cur.vd = ADVFS_R32(xr->chainVdIndex);
+	if (!cur.vd)
+		cur.vd = vd;
+	cur.id = xr->chainMCId;
+
+	bmt = kmalloc(sizeof(*bmt), GFP_NOFS);
+	if (!bmt)
+		return -ENOMEM;
+	while (!found) {
+		const advfs_xtra_xt_t *xtra;
+
+		if (!advfs_cell_set(&cur) || depth++ >= ADVFS_MAX_CHAIN_DEPTH) {
+			err = -EUCLEAN;
+			break;
+		}
+		mc = advfs_xtra_read(sbi, &cur, bmt, &err);
+		if (!mc)
+			break;
+		xtra = mc->tag.num == tag_num ? advfs_xtra_rec(mc, &cnt) : NULL;
+		if (!xtra) {
+			err = -EUCLEAN;
+			break;
+		}
+		found = advfs_xtnt_scan((const advfs_extent_t *)xtra->bsXA,
+		    cnt, cur.vd, page, &hit);
+		cur = advfs_xtra_next(mc, &cur);
+	}
+	kfree(bmt);
+	if (err)
+		return err;
+
+	if (!advfs_vdblk_mapped(hit.vdBlk))
+		return -EUCLEAN;
+	*vol_out = advfs_extent_volume(sbi, hit.vdIndex);
+	*vdblk_out = hit.vdBlk + (page - hit.bfPage);
+	if (!*vol_out || ((*vol_out)->vd_blk_cnt &&
+	    *vdblk_out >= (*vol_out)->vd_blk_cnt))
+		return -EUCLEAN;
+	return 0;
+}
+
 /* Make the record area of a chain mcell one BSR_XTRA_XTNTS record */
 static void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
     uint32_t n)
@@ -1560,7 +1645,7 @@ fail:
 
 /* Write the inode and its extent map. -ENODATA if the mcell has no record for
  * the attributes; the map is not written then either. */
-static int advfs_store_inode(struct inode *inode)
+int advfs_store_inode(struct inode *inode)
 {
 	struct super_block *sb = inode->i_sb;
 	struct advfs_inode_info *ii = ADVFS_I(inode);
