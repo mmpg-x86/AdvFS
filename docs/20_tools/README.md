@@ -53,7 +53,8 @@ then in `tools/<name>/`.
    $ fsck_advfs -S /some/empty/dir copy.img
    ```
 
-   Set-user-ID and set-group-ID bits and file capabilities are not restored, and of the extended
+   `advfsdb copy.img salvage <dir>` does the same.  Set-user-ID and
+   set-group-ID bits and file capabilities are not restored, and of the extended
    attributes only `user.*` and the ACLs are.  See
    [Copying files out](fsck_advfs.md#copying-files-out).
 
@@ -82,10 +83,10 @@ is one more reason for the copy.
 Format version 5 has its own magic number in the superblock.  The tools cannot
 read it, and nothing makes volumes of version 5 yet.
 
-`fsck_advfs`, in every mode, and `advfs-replay`, with every command, refuse a
-volume of version 5 or newer and change nothing.  `fsck_advfs` exits with 8,
-`advfs-replay` with 1.  The superblock has a magic number at its start, and a
-second old one further on.  A volume is refused if
+`fsck_advfs`, in every mode, and `advfs-replay` and `advfsdb`, with every
+command, refuse a volume of version 5 or newer and change nothing.
+`fsck_advfs` exits with 8, the others with 1.  The superblock has a magic
+number at its start, and a second old one further on.  A volume is refused if
 
 - the first magic number is that of version 5,
 - or it is the old one, the version is above 4 and the checksum is right,
@@ -104,11 +105,8 @@ new superblock is written, the volume is still one of version 4 and is
 accepted.
 
 [`mkfs_advfs`](mkfs_advfs.md#what-happens-to-old-data) replaces such a volume
-only with `-F` or after a yes.  `advfsimg-populate` writes only to a volume
-whose superblock it knows.  It says `not a volume made by mkfs_advfs, or its
-version is not known` and exits with 1.  `advfsdb` does not refuse the volume.
-It reads it as one of version 4, so what it shows can be wrong.  It has no
-command that writes.
+only with `-F` or after a yes.  `advfsimg-populate` refuses it with the same
+message as the others.
 
 Limit: if a change to version 5 was interrupted, and the first magic number of
 the old superblock is damaged later, the volume is refused, although it is still
@@ -117,12 +115,13 @@ one of version 4.
 ## Limits
 
 - Domains with several volumes are supported: give all volumes to the tool.
-  `fsck_advfs` takes them as arguments.  `advfs-replay` takes the others with
-  `-V`.  This has been tested with domains of two volumes that the
+  `fsck_advfs` takes them as arguments.  `advfsdb` and `advfs-replay` take the
+  others with `-V`.  This has been tested with domains of two volumes that the
   Linux module made, not with more.
 - `mkfs_advfs` makes single volumes only.
 - Only one program at a time can change an image or a device through
-  `fsck_advfs -p` or `-y` or `advfs-replay replay`.  Others are told `another program is changing it`.  On
+  `mkfs_advfs`, `fsck_advfs -p` or `-y`, `advfsdb --rw` or
+  `advfs-replay replay`.  Others are told `another program is changing it`.  On
   a file system without locks nothing is checked.
 - Extended attributes are only read if the mcells that hold them are on BMT
   pages of version 4.  For version 3 the tools only say that there are some.
