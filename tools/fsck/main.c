@@ -9,18 +9,18 @@
  *   4. Tag directory: page header valid, free list acyclic, in-use slots ok
  *   5. Tags: every in-use tag's primary mcell validates and tag matches
  *
- * Four repair functions (--repair flag required):
+ * --repair is disabled until the new fsck is in: these checks can report a good
+ * volume with more than about 500 files as damaged, and a repair would then
+ * damage it. Nothing is ever written. The four repair functions are not called:
  *   R1. Free list rebuild: scan all tagdir slots, relink free chain
  *   R2. SBM rebuild: ensure all provably-allocated blocks have SBM bits set
  *   R3. Orphaned mcells: zero BMT mcells no file in the tagdir reaches
  *   R4. Stale IN_USE bits: clear tagdir IN_USE where mcell is zeroed/mismatch
  *
- * Each repair prints "[FIX]" lines, is idempotent (second run is a no-op),
- * and requires the --repair flag.  Read-only by default.
+ * Each repair prints "[FIX]" lines and is idempotent (second run is a no-op).
  *
  * Usage:
  *   fsck_advfs <image>
- *   fsck_advfs --repair <image>
  *
  * Exit 0 = CLEAN, exit 1 = errors found, exit 2 = usage/I-O error.
  */
@@ -110,7 +110,7 @@ typedef struct fsck_ctx {
 
 static int g_errors  = 0;
 static int g_repairs = 0;
-static int g_repair  = 0;	/* set to 1 by --repair flag */
+static int g_repair  = 0;	/* always 0 while --repair is disabled */
 
 /* N5: forward declarations with attribute so Clang -Wformat-nonliteral accepts
  * vfprintf(stderr, fmt, ap) inside the definitions below. */
@@ -1397,15 +1397,12 @@ static void
 usage(const char *prog)
 {
 	fprintf(stderr,
-	    "Usage: %s [--repair] <image>\n"
+	    "Usage: %s <image>\n"
 	    "\n"
-	    "  --repair   fix structural problems in-place (requires write access)\n"
+	    "Checks the volume and writes nothing. It can wrongly report a volume with\n"
+	    "more than about 500 files as damaged.\n"
 	    "\n"
-	    "  Repairs performed with --repair:\n"
-	    "    R1 free-list rebuild  — recount in-use slots, relink free chain\n"
-	    "    R2 SBM rebuild        — ensure allocated blocks have SBM bits set\n"
-	    "    R3 orphan mcells      — zero BMT mcells no file reaches\n"
-	    "    R4 stale IN_USE bits  — clear IN_USE where mcell is zeroed\n"
+	    "--repair is disabled until the new fsck is in.\n"
 	    "\n"
 	    "Exit 0 = CLEAN, exit 1 = errors found, exit 2 = usage/I-O error\n",
 	    prog);
@@ -1421,28 +1418,28 @@ main(int argc, char *argv[])
 	fsck_ctx_t  ctx;
 	off_t       sz;
 	const char *imgpath;
-	int         open_flags;
 
 	/*
-	 * Argument parsing: [--repair] <image>
+	 * Argument parsing: <image>. --repair is refused wherever it is.
 	 */
-	if (argc == 2) {
-		g_repair = 0;
-		imgpath  = argv[1];
-	} else if (argc == 3 && strcmp(argv[1], "--repair") == 0) {
-		g_repair = 1;
-		imgpath  = argv[2];
-	} else {
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--repair") == 0) {
+			fprintf(stderr, "fsck_advfs: --repair is disabled until"
+			    " the new fsck is in, nothing was written\n");
+			return 2;
+		}
+	}
+	if (argc != 2) {
 		usage(argv[0]);
 		return 2;
 	}
+	imgpath = argv[1];
 
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.imgpath    = imgpath;
 	ctx.stgCluster = ADVFS_PGSZ_IN_BLKS;	/* safe default (=16) */
 
-	open_flags = g_repair ? O_RDWR : O_RDONLY;
-	ctx.fd = open(ctx.imgpath, open_flags);
+	ctx.fd = open(ctx.imgpath, O_RDONLY);
 	if (ctx.fd < 0) {
 		perror(ctx.imgpath);
 		return 2;
@@ -1463,7 +1460,7 @@ main(int argc, char *argv[])
 	check_tagdir(&ctx);
 	check_tags(&ctx);
 
-	/* ---- Repair pass (--repair only) ---- */
+	/* ---- Repair pass (disabled) ---- */
 	if (g_repair && (load_rbmt(&ctx) != 0 ||
 	    advfs_bmt_page_validate(&ctx.rbmt) != ADVFS_E_OK)) {
 		/* It says where everything else is */
@@ -1499,5 +1496,7 @@ main(int argc, char *argv[])
 		return 0;
 	}
 	fprintf(stdout, "ERRORS FOUND: %d\n", g_errors);
+	fprintf(stdout, "Note: this check can wrongly report a volume with more than"
+	    " about 500 files as damaged.\n");
 	return 1;
 }
