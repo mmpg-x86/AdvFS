@@ -44,7 +44,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->bsd_flags = 0;
 	ii->dir_tag = (advfs_tag_t){ };
 	ii->dindex = NULL;
-	ii->no_dindex = false;
+	ii->dindex_retry = 0;
 	return &ii->vfs_inode;
 }
 

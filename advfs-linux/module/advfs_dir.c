@@ -122,13 +122,10 @@ static int advfs_dir_find(struct inode *dir, const char *name, uint32_t len,
 				continue;
 			pos->size = ADVFS_R16(e->size);
 			pos->off = it.offset - pos->size;
-			/* It can be the last one in the page */
+			/* It can be the last one in the page. A damaged one
+			 * does not hide the names behind it. */
 			if (pos->size < ADVFS_DIR_ENTRY_TAG_OFF(len) +
-			    sizeof(advfs_tag_t)) {
-				err = -EUCLEAN;
-				goto out;
-			}
-			if (memcmp(e->name, name, len))
+			    sizeof(advfs_tag_t) || memcmp(e->name, name, len))
 				continue;
 			ftag = advfs_dir_entry_tag(e);
 			pos->tag.num = ADVFS_R32(ftag->num);
@@ -229,7 +226,7 @@ struct advfs_dtype_pages {
  * it to see whiteouts, and it spares others a stat of each file.
  */
 static unsigned int advfs_dtype(struct super_block *sb, uint32_t tag,
-    struct advfs_dtype_pages *p)
+    uint32_t seq, struct advfs_dtype_pages *p)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	const advfs_tag_record_t *tr;
@@ -245,7 +242,8 @@ static unsigned int advfs_dtype(struct super_block *sb, uint32_t tag,
 			return DT_UNKNOWN;
 	}
 	tr = &p->tdir->tMapA[tag % ADVFS_TD_TAGS_PG];
-	if (!(ADVFS_R16(tr->u.inuse.seqNo) & ADVFS_TD_IN_USE))
+	if (!(ADVFS_R16(tr->u.inuse.seqNo) & ADVFS_TD_IN_USE) ||
+	    ADVFS_R16(tr->u.inuse.seqNo) != seq)
 		return DT_UNKNOWN;
 	mcid = tr->u.inuse.bfMCId;
 	vd = ADVFS_R16(tr->u.inuse.vdIndex);
@@ -334,6 +332,12 @@ static int advfs_readdir(struct file *file, struct dir_context *ctx)
 			    entry_off;
 			if (entry_pos < ctx->pos)
 				continue;
+			/* The type can take two more pages to read */
+			if (fatal_signal_pending(current)) {
+				err = -EINTR;
+				goto out;
+			}
+			cond_resched();
 			if (ADVFS_DIR_ENTRY_TAG_OFF(ADVFS_R16(e->namecount)) +
 			    sizeof(advfs_tag_t) > ADVFS_R16(e->size)) {
 				err = -EUCLEAN;
@@ -342,7 +346,8 @@ static int advfs_readdir(struct file *file, struct dir_context *ctx)
 
 			if (!dir_emit(ctx, e->name, ADVFS_R16(e->namecount),
 			    ADVFS_R32(e->tag_num), advfs_dtype(dir->i_sb,
-			    ADVFS_R32(e->tag_num), &types)))
+			    ADVFS_R32(e->tag_num),
+			    ADVFS_R32(advfs_dir_entry_tag(e)->seq), &types)))
 				goto out;
 			ctx->pos = entry_pos + 1;
 		}

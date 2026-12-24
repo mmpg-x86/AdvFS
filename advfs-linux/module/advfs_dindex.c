@@ -180,11 +180,15 @@ static struct advfs_dindex *dindex_get(struct inode *dir, uint32_t pages,
 		dindex_free(ix);
 		ix = NULL;
 	}
-	if (!ix && !ii->no_dindex) {
+	if (!ix && (!ii->dindex_retry ||
+	    time_after(jiffies, ii->dindex_retry))) {
 		ix = dindex_make(dir, pages);
-		/* It works without. Do not read everything twice each time. */
+		/* It works without. Do not read everything twice each time,
+		 * but memory can be short for a moment only. */
+		ii->dindex_retry = 0;
 		if (IS_ERR(ix)) {
-			ii->no_dindex = PTR_ERR(ix) != -EINTR;
+			if (PTR_ERR(ix) != -EINTR)
+				ii->dindex_retry = (jiffies + 30 * HZ) | 1;
 			ix = NULL;
 		}
 	}

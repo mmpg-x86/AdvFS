@@ -605,7 +605,8 @@ struct advfs_inode_info {
 	/* Of a large directory, see advfs_dindex.c */
 	struct mutex         dir_lock;
 	struct advfs_dindex *dindex;
-	bool                 no_dindex;	/* it could not be made */
+	unsigned long        dindex_retry;	/* it could not be made: jiffies when
+						 * to try again, or 0 */
 
 	/* The mcells with the extended attributes. Taken before the
 	 * transaction, and never together with xt_lock. */
