@@ -380,6 +380,13 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			goto out;
 	}
 
+	/* The rest of a block that a buffered write only covers a part of comes
+	 * from the disk. A direct write to it must be there. */
+	if (!(iocb->ki_flags & IOCB_DIRECT) &&
+	    !IS_ALIGNED(iocb->ki_pos | iov_iter_count(from),
+	    i_blocksize(inode)))
+		inode_dio_wait(inode);
+
 	ret = -ENOTBLK;
 	if (iocb->ki_flags & IOCB_DIRECT)
 		ret = iomap_dio_rw(iocb, from, ADVFS_IOMAP,

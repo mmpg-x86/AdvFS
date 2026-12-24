@@ -1,8 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # A direct write to the block with the end of the file in it, which is still on
-# its way to a slow disk when the file grows. For scripts/qemu-xfstests.sh,
-# which runs it in a VM:
+# its way to a slow disk when the file grows, or when the page cache reads the
+# block. For scripts/qemu-xfstests.sh, which runs it in a VM:
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/dio-eof.sh
 # kernel modules: dm-delay
 DEV=/dev/vdb M=/mnt/scratch
@@ -14,7 +14,7 @@ mkfs.advfs $DEV > /dev/null 2>&1 || fail mkfs
 modprobe dm-delay
 dmsetup create slow --table "$(table 0)" || fail "no dm-delay"
 mount -t advfs /dev/mapper/slow $M || fail mount
-for how in "pwrite -q 100k 4k" "falloc 0 100k" "truncate 100k"; do
+for how in "pwrite -q -S 1 4700 10" "pwrite -q 100k 4k" "falloc 0 100k" "truncate 100k"; do
 	rm -f $M/f
 	xfs_io -f -c "pwrite -q -S 1 0 5000" -c fsync $M/f; sync
 	echo 3 > /proc/sys/vm/drop_caches
