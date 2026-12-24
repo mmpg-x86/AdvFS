@@ -10,7 +10,7 @@
 #
 # Usage:
 #   scripts/qemu-xfstests.sh [-j VMs] [-t seconds] [-s size] [-o results-dir] \
-#       [-d partition]... <bzImage> <advfs.ko> -g <group> | generic/NNN... | tests/vm/NAME.sh...
+#       [-d partition]... [-A] <bzImage> <advfs.ko> -g <group> | generic/NNN... | tests/vm/NAME.sh...
 #
 # tests/vm has tests of our own. They run in the same VM in place of xfstests
 # and pass if they exit with 0. A line "# kernel parameters: ..." in one of them
@@ -21,6 +21,9 @@
 # label of the partition must start with "advfs-", and the user needs write
 # access to it, for example with setfacl. Discards and cache flushes of the
 # guest go to the drive.
+#
+# -A runs xfstests on disks that can do atomic writes: two of 512 MB in the memory
+# of the guest, from scsi_debug. QEMU has none that Linux accepts.
 #
 # results-dir/summary.txt has one line per test: result, seconds, test.
 #   pass, fail, notrun   as reported by ./check
@@ -48,15 +51,17 @@ LIMIT=300
 SIZE=1G
 OUT=
 DISKS=()
+ATOMIC=
 die() { echo "qemu-xfstests: $*" >&2; exit 2; }
 
-while getopts j:t:s:o:d: opt; do
+while getopts j:t:s:o:d:A opt; do
 	case $opt in
 	j) JOBS=$OPTARG ;;
 	t) LIMIT=$OPTARG ;;
 	s) SIZE=$OPTARG ;;
 	o) OUT=$OPTARG ;;
 	d) DISKS+=("$OPTARG") ;;
+	A) ATOMIC=1 ;;
 	*) die "bad option" ;;
 	esac
 done
@@ -246,8 +251,14 @@ for m in dm-bufio dm-flakey dm-snapshot dm-persistent-data dm-bio-prison \
 done
 chown -R 2000:2000 /home/fsgqa
 chmod 1777 /tmp /var/tmp
-insmod /opt/advfs.ko && mkfs.advfs /dev/vda >/tmp/mkfs.log 2>&1 &&
-    mount -t advfs /dev/vda /mnt/test && umount /mnt/test ||
+if grep -q advfs_atomic /proc/cmdline; then
+	modprobe scsi_debug add_host=2 per_host_store=1 dev_size_mb=512 atomic_wr=1
+	while ! [ -b /dev/sda -a -b /dev/sdb ]; do sleep 0.1; done
+	sed -i 's,/dev/vda,/dev/sda,; s,/dev/vdb,/dev/sdb,' /etc/xfstests.config
+fi
+. /etc/xfstests.config
+insmod /opt/advfs.ko && mkfs.advfs $TEST_DEV >/tmp/mkfs.log 2>&1 &&
+    mount -t advfs $TEST_DEV /mnt/test && umount /mnt/test ||
     { cat /tmp/mkfs.log; echo "XFSTESTS_SETUP_FAILED"; sync; $B poweroff -f; }
 t=$(cat /out/test)
 cd /xfstests || $B poweroff -f
@@ -319,6 +330,7 @@ run_one() {
 		cp "$ROOT/$t" "$d/script.sh"
 		extra=$(sed -n 's/^# kernel parameters: //p' "$d/script.sh")
 	fi
+	[ -z "$ATOMIC" ] || extra+=" advfs_atomic"
 	echo "$LIMIT" > "$d/limit"
 	local disks=() list=() dev start
 	read -ra list <<< "$DISK_LIST"
@@ -382,7 +394,7 @@ run_one() {
 export -f run_one
 ACCEL="${QEMU_ACCEL[*]}"
 export ROOT OUT WORK SIZE LIMIT BZIMAGE XFSTESTS_DIR BUILD KO ACCEL
-export DISK_LIST SLICE LOG_SIZE
+export DISK_LIST SLICE LOG_SIZE ATOMIC
 
 {
 	echo "commit $(git describe --always --dirty --abbrev=12)"
