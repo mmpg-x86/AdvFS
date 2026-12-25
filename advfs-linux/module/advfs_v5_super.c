@@ -273,7 +273,7 @@ static int v5_load_volume(struct super_block *sb, uint32_t vd,
 	if (err)
 		return err;
 	v = advfs5_cellrec_find(c, ADVFS5_CR_VOLUME);
-	vol->reserve = ADVFS_R64(v->reserve);
+	vol->reserve = min(ADVFS_R64(v->reserve), vol->nblk);
 	if (ADVFS_R64(v->member) != vol->member) {
 		advfs_err(sb, "volume %u: the header is of member %llu, but the metadata of member %llu\n",
 		    vd, vol->member, ADVFS_R64(v->member));

@@ -289,12 +289,12 @@ mounts() {	# block size
 	check "$1: empty mount"
 }
 
-# mkfs <KiB of a block>: V is a device with a new filesystem
+# mkfs <KiB of a block> [MiB]: V is a device with a new filesystem
 mkfs() {
 	[ -z "$V" ] || losetup -d "$V"
 	V=
 	rm -f $I
-	truncate -s 300m $I
+	truncate -s "${2:-300}m" $I
 	/opt/advfs/mkfs_advfs -x v5 -b "$1"k $I > /tmp/err 2>&1 || return 1
 	V=$(losetup -f --show $I)
 }
@@ -386,6 +386,44 @@ P
 	check "large $1"
 }
 
+# As many names as there is room for, and then all of them go. A deletion can need
+# blocks, for the first entry in the list of unfinished work and others.
+full() {	# block size
+	mkfs $1 $(($1 > 16 ? 300 : 64))
+	mnt rw || { fail "full $1: no mount"; return; }
+	python3 - $M <<'P' || fail "full $1"
+import errno, os, sys
+mnt, n = sys.argv[1], 0
+def until_full(make):
+    global n
+    d = 0
+    while True:
+        try:
+            if n % 5000 == 0:
+                d = n
+                os.mkdir(f"{mnt}/d{d}")
+            make(f"{mnt}/d{d}/{n}")
+        except OSError as e:
+            if e.errno != errno.ENOSPC:
+                raise
+            return
+        n += 1
+# Folders have a block each, files only a part of one, and names even less
+until_full(os.mkdir)
+until_full(lambda p: os.close(os.open(p, os.O_CREAT | os.O_EXCL)))
+st = os.statvfs(mnt)
+print(f"{n} names, {st.f_bavail} of {st.f_blocks} blocks free, reserve {st.f_bfree}")
+P
+	umount $M
+	check "full $1"
+	mnt rw || { fail "full $1: no mount after it"; return; }
+	rm -rf $M/* || fail "full $1: files cannot be deleted"
+	[ -z "$(ls $M)" ] || fail "full $1: not empty"
+	df $M | tail -n 1
+	umount $M
+	check "full $1, deleted"
+}
+
 for bs in 4 16 64; do
 	if ! mkfs $bs; then
 		echo "mkfs does not know version 5"; exit 77
@@ -404,6 +442,7 @@ for bs in 4 16 64; do
 	check "$bs: new"
 	mounts $bs
 	large $bs
+	full $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do
 		for how in end flush crash; do
 			names $bs $seed ${V5_OPS:-1500} $how
