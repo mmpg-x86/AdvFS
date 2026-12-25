@@ -98,7 +98,8 @@ int advfs_log5_close(struct advfs_log5 *l);
 int advfs_log5_commit(struct advfs_log5 *l, const struct advfs_log5_change *c,
     uint32_t nr, const struct advfs_log5_free *f, uint32_t nr_free);
 
-/* The most blocks in one transaction */
+/* The most blocks that one transaction can change, at least 64 if the ring has
+ * the size that mkfs gives it. It can free any number. */
 uint32_t advfs_log5_max_blocks(const struct advfs_log5 *l);
 
 /* All commits and all data written before are durable */
