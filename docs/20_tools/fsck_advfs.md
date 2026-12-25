@@ -3,7 +3,8 @@
 **Audience:** users of AdvFS volumes and developers of the port.
 **Source:** [`tools/fsck/main.c`](../../tools/fsck/main.c),
 [`tools/fsck/v5.c`](../../tools/fsck/v5.c) and
-[`lib/userspace/advfs5_check.c`](../../lib/userspace/advfs5_check.c) (version 5),
+[`lib/userspace/advfs5_check.c`](../../lib/userspace/advfs5_check.c) and
+[`lib/userspace/advfs5_fix.c`](../../lib/userspace/advfs5_fix.c) (version 5),
 [`lib/userspace/advfs_check.c`](../../lib/userspace/advfs_check.c),
 [`lib/userspace/advfs_salvage.c`](../../lib/userspace/advfs_salvage.c),
 [`lib/userspace/advfs_t64.c`](../../lib/userspace/advfs_t64.c).
@@ -43,8 +44,8 @@ and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
 ## Format version 5
 
 [Format version 5](README.md#format-version-5) is EXPERIMENTAL.  `fsck_advfs`
-checks such a volume, but it cannot repair errors yet.  The rest of this page is
-about version 4, unless it says otherwise.
+checks such a volume and frees leaks, but it cannot repair errors yet.  The rest
+of this page is about version 4, unless it says otherwise.
 
 `fsck_advfs` does this if the first volume that is given certainly [has version
 5](README.md#which-version-a-volume-has) and has a header that can be used.
@@ -59,24 +60,26 @@ are looked at too.
 | Line | Meaning |
 |------|---------|
 | `[ERR]` | An error. |
-| `[LEAK]` | Blocks or cells that are marked as used, but nothing uses them. |
-| `[OLD]` | Something that is out of date, such as a copy of the header.  It is not an error. |
+| `[LEAK]` | Blocks that are marked as used, but nothing uses them. |
+| `[OLD]` | A copy of the header or a sum of the free space summary that is out of date.  It is not an error. |
 
 If the copies are not equal to the header, or the header is damaged, the state
 of its three places is printed, as [`advfsdb header`](advfsdb.md#header) does
 it.
 
 `-n` writes nothing.  `-p` and `-y` are the same for now.  They write only if
-there is no error:
+there is no error, no volume is missing and nothing on the volume is unknown to
+`fsck_advfs`:
 
 1. They replay the log to the disk, if it needs it.
 2. They write the two copies of the header again, if these were not equal to it.
-3. If they have written, they check the volume once more.
+3. They free leaks and correct the sums of the free space summary.  These
+   changes go through the log of the volume.  After a power cut the volume has
+   no error, and the next run finishes the work.
+4. If they have written, they check the volume once more.
 
-With any error they write nothing, not even the replay.  Leaks are only
-reported.  A damaged header at byte 131072 with a good copy is an error, and it
-is not repaired yet.  `[OLD]` lines about the free space summary do not make
-`fsck_advfs` write anything by themselves.
+With any error they write nothing, not even the replay.  A damaged header at
+byte 131072 with a good copy is an error, and it is not repaired yet.
 
 `-v` has no effect.  After 1000 lines, more are only counted.  `-S` does not
 know version 5 and exits with 8.
@@ -102,16 +105,32 @@ CLEAN: repaired
 
 The first command exits with 0, the second one with 1.
 
+A leak is freed in the same way:
+
+```
+$ fsck_advfs -n leak.img
+[LEAK] volume 1: blocks 32777-32779 are marked as used, but nothing uses them
+3 files, 2 folders, 1 other, 618 of 65536 blocks in use
+CLEAN: 1 leaks, "fsck_advfs -p" frees the space
+
+$ fsck_advfs -p leak.img
+[LEAK] volume 1: blocks 32777-32779 are marked as used, but nothing uses them
+3 files, 2 folders, 1 other, 618 of 65536 blocks in use
+Freed 1 areas that nothing used.
+CLEAN: repaired
+```
+
 ### The last lines and the exit status
 
 | Output | Exit status |
 |--------|-------------|
 | `CLEAN` | 0.  Also after a replay of the log: `The volume was not unmounted: the log was replayed.` |
-| `CLEAN: repaired` | 1.  The copies of the header were written again. |
-| `CLEAN: <n> leaks` | 0, or 1 if the copies of the header were written. |
-| `NOT CLEAN: <n> leaks` | 4, with `--strict`. |
+| `CLEAN: repaired` | 1.  Something other than the log was written.  The lines before say what: `The copies of the header were written again.`, `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
+| `CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 0.  Only with `-n`. |
+| `NOT CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 4.  Only with `-n --strict`.  `-p` and `-y` leave no leaks. |
 | `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written. |
 | `NOT CLEAN: the log cannot be replayed: <why>; nothing was written` | 4 |
+| `NOT CLEAN: this cannot be repaired: <why>; nothing was written` | 4.  `-p` and `-y` cannot write to this volume, for example because its drive has larger sectors than the log was made for. |
 | `INCOMPLETE: give all volumes of the filesystem` | 8 |
 | `These volumes are not of one filesystem.` | 8 |
 | `NOT KNOWN: <why>` | 8.  Not all could be checked. |
@@ -119,6 +138,7 @@ The first command exits with 0, the second one with 1.
 
 It is also 8 if a volume cannot be opened, has no good header of version 5 or
 cannot be written.  With `-p` and `-y`, this includes a volume that is in use.
+It is also 8 if the check after the writes does not pass.
 
 ### When it is refused
 

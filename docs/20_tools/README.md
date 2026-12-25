@@ -104,7 +104,7 @@ cannot mount them.
 |------|--------------------------|
 | `mkfs_advfs -x v5` | [Makes one](mkfs_advfs.md#volumes-of-version-5). |
 | `advfsdb` | [Shows and checks it](advfsdb.md#volumes-of-version-5).  It cannot write it, and not all commands are there yet. |
-| `fsck_advfs` | [Checks it](fsck_advfs.md#format-version-5).  `-p` and `-y` replay the log and write the copies of the header, if there is no error.  `-S` does not know it. |
+| `fsck_advfs` | [Checks it](fsck_advfs.md#format-version-5).  If there is no error, `-p` and `-y` replay the log, write the copies of the header and free leaks.  `-S` does not know it. |
 | `advfs-replay` | [Shows and replays the log](advfs-replay.md#volumes-of-version-5). |
 
 Of the others, only `advfs-replay ... replay` and `fsck_advfs -p` and `-y`
