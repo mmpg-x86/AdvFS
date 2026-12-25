@@ -168,6 +168,22 @@ advfs_log_iter_next(advfs_log_iter_t *it)
  */
 
 /*
+ * The LSN has 32 bits. Before it wraps around the log is zeroed and starts
+ * again with 1. Logs that went past the end have been written by older modules:
+ * they have LSNs above ADVFS_LOG_LSN_WRAPPED next to very small ones, which are
+ * newer.
+ */
+#define ADVFS_LOG_LSN_LIMIT	0xE0000000U
+#define ADVFS_LOG_LSN_WRAPPED	0xF0000000U
+
+/*
+ * firstLogRec.lsn of the page that marks the log as clean, if no page behind it
+ * has a higher LSN than this one, apart from the start of a write that a crash
+ * has cut off. 0 if nobody has looked.
+ */
+#define ADVFS_LOG_MARK_CHECKED	0x4B43484CU
+
+/*
  * Data words of a commit record: the transaction id, 0xFFFFFFFF, the LSN up
  * to which earlier commits have all their pages on disk, and the LSN of the
  * first record of the transaction (the commit's own LSN if it has none).

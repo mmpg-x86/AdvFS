@@ -438,6 +438,8 @@ struct advfs_sb_info {
 
 		bool		active;		/* true if journal initialized */
 		bool		unused;		/* there never was a record */
+		bool		restart;	/* old records have higher LSNs
+						 * than new ones will have */
 		bool		failed;		/* a commit may be on disk without
 						 * its pages in memory */
 	}			journal;
