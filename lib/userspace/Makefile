@@ -7,7 +7,7 @@ override CFLAGS += -I../../include -I../../lib/advfs/include -Iinclude -D_POSIX_
 LIB    = libadvfs_userspace.a
 OBJS   = advfs_io_posix.o advfs_dom.o advfs_jrnl.o advfs_check.o advfs_salvage.o advfs_props.o \
          advfs_vdump.o advfs_t64.o advfs_metadump.o advfs_compare.o \
-         advfs5_hdrs.o
+         advfs5_hdrs.o advfs5_vol.o
 
 .PHONY: all clean
 
