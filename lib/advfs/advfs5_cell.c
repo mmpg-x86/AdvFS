@@ -761,21 +761,33 @@ move_rest(advfs5_cell_t *c, uint32_t from, uint32_t to)
 	return true;
 }
 
-void *
-advfs5_cellrec_add(advfs5_cell_t *c, uint32_t type, uint32_t len)
+static void *
+add_at(advfs5_cell_t *c, uint32_t off, uint32_t type, uint32_t len)
 {
-	uint32_t used = ADVFS_R16(c->used);
-	advfs5_cellrec_t *r = (advfs5_cellrec_t *)(c->recs + used);
+	advfs5_cellrec_t *r = (advfs5_cellrec_t *)(c->recs + off);
 
-	if (len > ADVFS5_CELL_ROOM || round8(HDR + len) > ADVFS5_CELL_ROOM -
-	    used)
+	if (len > ADVFS5_CELL_ROOM ||
+	    !move_rest(c, off, off + round8(HDR + len)))
 		return NULL;
 	memset(r, 0, round8(HDR + len));
 	r->type = ADVFS_W16((uint16_t)type);
 	r->len = ADVFS_W16((uint16_t)(HDR + len));
 	r->version = ADVFS5_CR_VERSION;
-	c->used = ADVFS_W16((uint16_t)(used + round8(HDR + len)));
 	return r + 1;
+}
+
+void *
+advfs5_cellrec_add(advfs5_cell_t *c, uint32_t type, uint32_t len)
+{
+	return add_at(c, ADVFS_R16(c->used), type, len);
+}
+
+void *
+advfs5_cellrec_add_behind(advfs5_cell_t *c, const advfs5_cellrec_t *r,
+    uint32_t type, uint32_t len)
+{
+	return add_at(c, (uint32_t)((const uint8_t *)r - c->recs) +
+	    round8(ADVFS_R16(r->len)), type, len);
 }
 
 bool
