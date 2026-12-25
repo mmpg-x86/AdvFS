@@ -576,10 +576,11 @@ test_no_root(void)
 
 	/* The same with a wrong checksum: the number of volumes is not made
 	 * smaller, and one that is too small is not taken for right */
+	/* This byte of a random UUID is never an X */
 	snprintf(cmd + strlen(cmd), sizeof(cmd) - strlen(cmd), " && "
 	    "printf X | dd of=u.img bs=1 seek=%zu conv=notrunc",
 	    MSFS_FAKE_SB_BLK * (size_t)ADVFS_PGSZ +
-	    offsetof(advfs_domain_root_t, domain_uuid));
+	    offsetof(advfs_domain_root_t, domain_uuid) + 6U);
 	for (i = 0; i < 2U; i++) {
 		CHECK(sh("cp v.img u.img") == 0 && sh(cmd) == 0);
 		CHECK(sh("cp u.img w.img") == 0);
