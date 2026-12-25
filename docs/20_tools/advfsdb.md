@@ -333,7 +333,8 @@ domain`.
 
 `metadump` makes an image of a volume that has its metadata and not the
 contents of its files.  Others can look into it with the same tools when
-something is wrong with the volume.
+something is wrong with the volume.  This section is about version 4.  For
+version 5 see [metadump on version 5](#metadump-on-version-5).
 
 ```
 $ advfsdb x.img metadump x.meta
@@ -498,11 +499,12 @@ unpacks it as a sparse file again.  Say which tools made the image and whether
 | `volumes` | [The volumes, their metadata files and free space](#verify-volumes-and-fileset). |
 | `fileset` | [All filesets](#verify-volumes-and-fileset). |
 | `ls [-l] [file]`, `stat <file>`, `tag <file>`, `cat <file>` | [Folders and files](#files-on-version-5). |
+| `metadump [-n] <image>...` | [A copy of the metadata](#metadump-on-version-5). |
 
-`domain`, `dir`, `names`, `owner`, `frag`, `orphans`, `export`, `metadump`,
-`salvage`, `repair` and `poke` are not there yet.  They say `<volume> has
+`domain`, `dir`, `names`, `owner`, `frag`, `orphans`, `export`, `salvage`,
+`repair` and `poke` are not there yet.  They say `<volume> has
 version 5 of the format, and "<command>" does not know it yet` and exit with 2.
-Nothing can be written yet.
+Nothing can be written to the volumes yet.
 
 [`mkfs_advfs -x v5`](mkfs_advfs.md#volumes-of-version-5) makes such volumes.
 The examples of `header` and `block` are from one of 64 MiB.
@@ -684,6 +686,56 @@ For `cell file`, `bitmap` and `summary` the number is how many blocks the file
 has, without holes.  The ranges behind it are blocks of the volume.
 `held back` is what is reserved for metadata.  `numbers` is how many file
 numbers the file directory has room for.
+
+### metadump on version 5
+
+The command and its arguments are those of [version 4](#the-images).  Give one
+image for each volume: first the one for the volume in front of `metadump`, then
+those for the `-V` volumes in their order.  Volume 1 has the log and must be
+given.  An image must not exist.  After an error that stops the run, no image of
+it is left.  An image has the size of the volume, is sparse and has mode 0600.
+
+```
+$ advfsdb f.img metadump f.meta
+f.meta: volume 1, 18 of 65536 blocks
+Names are scrambled, but their lengths, dots, sizes, times and owners are as they were.
+
+$ fsck_advfs -n f.meta
+3 files, 2 folders, 1 other, 615 of 65536 blocks in use
+CLEAN
+```
+
+The image has the headers and the blocks of metadata that the check finds.  The
+rest is zeros, so the data of files is not in it.
+
+Without `-n`:
+
+- The log is replayed first, and the image has an empty log.
+- Names of files, extended attributes, filesets and the file system get other
+  characters.  Lengths and dots stay.  `lost+found` and the prefixes such as
+  `user.` stay.
+- The values of extended attributes and ACLs, the targets of symbolic links and
+  the contents of tiny files are not in the image.  Only their lengths are.
+- Sizes, times, owners and block numbers are as they were.
+- A block or cell that does not look like metadata is left out.  `metadump` says
+  `<n> blocks or cells do not look like metadata, and are left out.`
+- A damaged copy of the header is left out.
+
+`fsck_advfs` says about the same of the images as of the volumes, but not for
+what is left out.
+
+With `-n` everything is as it is on the volume, with the log.  Names, the
+contents of tiny files, extended attributes and targets of links are in the
+image.  A damaged block is copied as it is, whatever is in it.  `fsck_advfs`
+says the same of the images as of the volumes.  Use `-n` for a damaged volume,
+if its owner agrees to share all this.
+
+The exit status is 1 if a volume is missing, something cannot be read, the check
+finds errors or, without `-n`, something is left out.  Blocks of metadata can
+then be missing in the images, but the images are written.  Errors that [`-p` of
+`fsck_advfs`](fsck_advfs.md#format-version-5) repairs in the fixed cells, the
+bitmap and the summary do not count as errors here.  So with `-n` the exit status
+can be 0 for a volume that has them.
 
 ### Files on version 5
 
