@@ -304,6 +304,10 @@ quiet() {	# block size
 	sleep 35	# longer than blocks wait for more of the journal
 	[ "$a" = "$(sha256sum < $I)" ] || fail "quiet $1: written while read-only"
 	check "quiet $1"
+	# Also not by the unmount: fsck may have worked meanwhile
+	umount $M
+	[ "$a" = "$(sha256sum < $I)" ] || fail "quiet $1: written by umount"
+	mnt rw && mount -o remount,ro $M || fail "quiet $1: remount,ro again"
 	mount -o remount,rw $M && touch $M/d/new || fail "quiet $1: remount,rw"
 	umount $M
 	check "quiet $1, mounted again"

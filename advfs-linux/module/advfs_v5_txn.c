@@ -1572,11 +1572,17 @@ int advfs_v5_stop(struct super_block *sb)
 	return err;
 }
 
-void advfs_v5_go_on(struct super_block *sb)
+int advfs_v5_go_on(struct super_block *sb)
 {
-	mutex_lock(&V5_SB(sb)->txn_lock);
-	V5_SB(sb)->stopped = false;
-	mutex_unlock(&V5_SB(sb)->txn_lock);
+	struct v5_sb *vs = V5_SB(sb);
+	int err;
+
+	mutex_lock(&vs->txn_lock);
+	err = advfs_log5_go_on(&vs->log);
+	if (!err)
+		vs->stopped = false;
+	mutex_unlock(&vs->txn_lock);
+	return err;
 }
 
 int advfs_v5_txn_init(struct super_block *sb)

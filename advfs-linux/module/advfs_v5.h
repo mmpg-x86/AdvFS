@@ -249,7 +249,7 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 int advfs_v5_txn_init(struct super_block *sb);
 /* Everything gets to its place, and transactions fail until advfs_v5_go_on() */
 int advfs_v5_stop(struct super_block *sb);
-void advfs_v5_go_on(struct super_block *sb);
+int advfs_v5_go_on(struct super_block *sb);
 void advfs_v5_txn_exit(struct v5_sb *vs);
 
 /*

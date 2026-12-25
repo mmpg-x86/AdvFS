@@ -1035,8 +1035,9 @@ static int v5_get_writable(struct super_block *sb)
 	struct v5_sb *vs = V5_SB(sb);
 	int err = v5_may_write(sb);
 
-	if (!err && vs->log.read_only)
-		err = advfs_log5_make_writable(&vs->log);
+	if (!err)
+		err = vs->log.read_only ? advfs_log5_make_writable(&vs->log) :
+		    advfs_log5_go_on(&vs->log);
 	if (err)
 		return err;
 	/* The VFS does it after that and keeps all others from writing until then,
@@ -1049,6 +1050,8 @@ static int v5_get_writable(struct super_block *sb)
 	/* Nothing may be written later */
 	if (vs->txn)
 		advfs_v5_stop(sb);
+	else
+		advfs_log5_quiet(&vs->log);
 	advfs_v5_txn_exit(vs);
 	if (vs->ioend_wq)
 		destroy_workqueue(vs->ioend_wq);
@@ -1238,10 +1241,8 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 		errorf(fc, "the journal has failed, unmount it and mount it again");
 		return -EROFS;
 	}
-	if (vs->txn) {
-		advfs_v5_go_on(sb);
-		return 0;
-	}
+	if (vs->txn)
+		return advfs_v5_go_on(sb);
 	if (!vs->experimental) {
 		errorf(fc, "writing version 5 is not finished, the mount option experimental lets you try it");
 		return -EROFS;

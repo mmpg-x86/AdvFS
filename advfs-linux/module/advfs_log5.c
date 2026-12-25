@@ -745,10 +745,36 @@ int advfs_log5_reclaim(struct advfs_log5 *l)
 
 int advfs_log5_quiet(struct advfs_log5 *l)
 {
-	int err = advfs_log5_reclaim(l);
+	int err;
 
+	if (l->read_only || l->quiet)
+		return 0;
+	err = advfs_log5_reclaim(l);
 	cancel_delayed_work_sync(&l->batch_work);
 	cancel_delayed_work_sync(&l->tail_work);
+	if (err)
+		return err;
+	mutex_lock(&l->tail_lock);
+	mutex_lock(&l->lock);
+	err = log5_anchors(l, 0, true);
+	mutex_unlock(&l->lock);
+	mutex_unlock(&l->tail_lock);
+	l->quiet = !err;
+	return err;
+}
+
+int advfs_log5_go_on(struct advfs_log5 *l)
+{
+	int err;
+
+	if (!l->quiet)
+		return 0;
+	mutex_lock(&l->tail_lock);
+	mutex_lock(&l->lock);
+	err = log5_anchors(l, 0, false);
+	mutex_unlock(&l->lock);
+	mutex_unlock(&l->tail_lock);
+	l->quiet = err;
 	return err;
 }
 
@@ -1429,7 +1455,7 @@ int advfs_log5_close(struct advfs_log5 *l)
 {
 	int err = 0;
 
-	if (!l->read_only) {
+	if (!l->read_only && !l->quiet) {
 		cancel_delayed_work_sync(&l->batch_work);
 		err = advfs_log5_force(l);
 		cancel_delayed_work_sync(&l->tail_work);

@@ -84,6 +84,7 @@ struct advfs_log5 {
 	bool			failed;		/* nothing more is written */
 	bool			read_only;	/* the blocks of the log are
 						 * only in memory */
+	bool			quiet;		/* see advfs_log5_quiet() */
 };
 
 /* A block that a transaction has changed */
@@ -142,8 +143,10 @@ void advfs_log5_shutdown(struct advfs_log5 *l);
 /* The allocator found nothing: get blocks back that were freed */
 int advfs_log5_reclaim(struct advfs_log5 *l);
 
-/* Everything gets to its place, and nothing is written after this until the next
- * commit. The caller sees to it that there is none at the same time. */
+/* Everything gets to its place, the log is as after an unmount, and nothing is
+ * written any more, also not by advfs_log5_close(). The caller sees to it that
+ * there is no commit before advfs_log5_go_on(). */
 int advfs_log5_quiet(struct advfs_log5 *l);
+int advfs_log5_go_on(struct advfs_log5 *l);
 
 #endif /* _ADVFS_LOG5_H */
