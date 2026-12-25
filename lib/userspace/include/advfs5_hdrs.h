@@ -29,9 +29,12 @@ typedef struct advfs5_copy {
 	int		 err;		/* errno, if it could not be read */
 	enum advfs5_hdr_state state;
 	bool		 other;		/* good, but of another file system */
-	/* The first block of the metadata that it leads to, if state is OK */
-	int		 meta_err;	/* errno, if that could not be read */
-	enum advfs5_blk_state meta;
+	/* The first block of the metadata that it leads to, and the copy of
+	 * that block, if state is OK */
+	struct {
+		int	 err;		/* errno, if it could not be read */
+		enum advfs5_blk_state state;
+	}		 meta[2];
 	advfs5_hdr_t	 h;		/* only of use if state is OK */
 } advfs5_copy_t;
 
@@ -48,8 +51,9 @@ typedef struct advfs5_hdrs {
 /*
  * Read the header and both copies of the open device or image fd, which has
  * size bytes.  The header counts if it is good, and else the newest copy that
- * leads to metadata of its own.  If the first two places are damaged, the far
- * copy is looked for in the last whole 64 KiB.  True if there is a good one.
+ * leads to metadata of its own: the first block of it or the copy of that one.
+ * If the first two places are damaged, the far copy is looked for in the last
+ * whole 64 KiB.  True if there is a good one.
  */
 bool advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs);
 

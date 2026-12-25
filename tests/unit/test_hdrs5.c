@@ -23,6 +23,9 @@ static int fd, nfail;
 	}								\
 } while (0)
 
+#define META		64U	/* as in hdr5_base() */
+#define META_COPY	70U
+
 static void
 put_far(uint64_t pos, uint64_t generation, uint8_t uuid, uint64_t far_pos)
 {
@@ -31,6 +34,7 @@ put_far(uint64_t pos, uint64_t generation, uint8_t uuid, uint64_t far_pos)
 	hdr5_base(&h);
 	h.blk_cnt = ADVFS_W64((FAR_POS + ADVFS5_HDR_UNIT) / 4096U);
 	h.log_blk = ADVFS_W64(80);
+	h.meta_copy = ADVFS_W64(META_COPY);
 	h.log_blk_cnt = ADVFS_W64(512);
 	h.far_pos = ADVFS_W64(far_pos);
 	h.pos = ADVFS_W64(pos);
@@ -46,25 +50,30 @@ put(uint64_t pos, uint64_t generation, uint8_t uuid)
 	put_far(pos, generation, uuid, FAR_POS);
 }
 
-/* The first block of the metadata of all these headers */
+/* The first block of the metadata of all these headers, or its copy */
 static void
-put_meta(uint8_t uuid)
+put_block(uint64_t at, uint8_t uuid)
 {
 	const struct advfs5_blk_owner owner = {
 		.magic = ADVFS5_BLK_CELLS, .file = 256, .pos = 1,
 	};
 	uint8_t blk[4096];
 	advfs5_hdr_t h;
-	uint64_t at;
 
 	hdr5_base(&h);
 	h.meta_uuid[0] = uuid;
-	at = ADVFS_R64(h.meta_blk);
 	advfs5_blk_init(blk, sizeof(blk), h.meta_uuid, advfs5_addr(1, at),
 	    &owner);
 	advfs5_blk_seal(blk, sizeof(blk), 5);
 	CHECK(pwrite(fd, blk, sizeof(blk), (off_t)at * 4096) ==
 	    (ssize_t)sizeof(blk));
+}
+
+static void
+put_meta(uint8_t uuid)
+{
+	put_block(META, uuid);
+	put_block(META_COPY, uuid);
 }
 
 static void
@@ -142,6 +151,12 @@ main(void)
 	CHECK(best(false) == ADVFS5_COPY_NEAR);
 	put_meta(2);
 	CHECK(best(false) == ADVFS5_COPY_FAR);
+	/* One of the two blocks is enough */
+	put_block(META, 3);
+	CHECK(best(false) == ADVFS5_COPY_FAR);
+	put_block(META, 2);
+	put_block(META_COPY, 3);
+	CHECK(best(false) == ADVFS5_COPY_FAR);
 	CHECK(advfs5_hdrs_read(fd, SIZE, &hs) && !hs.unsure &&
 	    hs.copy[ADVFS5_COPY_NEAR].other);
 	/* Also if it is not where the older one had its far copy */
@@ -158,7 +173,7 @@ main(void)
 	put(ADVFS5_HDR_POS, 1, 1);
 	CHECK(advfs5_hdrs_read(fd, SIZE, &hs) && !hs.unsure &&
 	    hs.best == ADVFS5_COPY_MAIN &&
-	    hs.copy[ADVFS5_COPY_MAIN].meta == ADVFS5_BLK_UUID);
+	    hs.copy[ADVFS5_COPY_MAIN].meta[0].state == ADVFS5_BLK_UUID);
 
 	wipe(ADVFS5_HDR_NEAR_POS);
 

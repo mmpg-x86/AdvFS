@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "advfs/ods.h"
+#include "advfs/ods5_file.h"
 #include "advfs/ods_endian.h"
 #include "advfs/ods_validate.h"
 #include "advfs5_crc.h"
@@ -39,23 +40,31 @@ read_at(int fd, uint64_t pos, uint8_t *buf, size_t len)
 	return len;
 }
 
-/* Whether the first block of the metadata belongs to the header */
+/* Whether the first block of the metadata belongs to the header, or the copy of
+ * that block */
 static void
-copy_meta(int fd, advfs5_copy_t *c)
+copy_meta(int fd, advfs5_copy_t *c, int i)
 {
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_CELLS,
+		.file = ADVFS5_FIXED_FILE(ADVFS_R16(c->h.vd_index),
+		    ADVFS5_FIXED_CELLS),
+		.pos = ADVFS5_FIXED_BLK,
+	};
 	const uint32_t size = ADVFS_R32(c->h.blk_size);
-	const uint64_t blk = ADVFS_R64(c->h.meta_blk);
+	const uint64_t blk = i == 0 ? ADVFS_R64(c->h.meta_blk) :
+	    ADVFS_R64(c->h.meta_copy);
 	uint8_t *buf = malloc(size);
 
-	c->meta = ADVFS5_BLK_NONE;
+	c->meta[i].state = ADVFS5_BLK_NONE;
 	if (buf == NULL)
-		c->meta_err = ENOMEM;
+		c->meta[i].err = ENOMEM;
 	else if (read_at(fd, blk << advfs5_hdr_blk_bits(&c->h), buf, size) !=
 	    size)
-		c->meta_err = errno;
+		c->meta[i].err = errno;
 	else
-		c->meta = advfs5_blk_check(buf, size, c->h.meta_uuid,
-		    advfs5_addr(ADVFS_R16(c->h.vd_index), blk), NULL);
+		c->meta[i].state = advfs5_blk_check(buf, size, c->h.meta_uuid,
+		    advfs5_addr(ADVFS_R16(c->h.vd_index), blk), &owner);
 	free(buf);
 }
 
@@ -74,8 +83,10 @@ copy_read(int fd, uint64_t pos, advfs5_copy_t *c)
 	}
 	memcpy(&c->h, buf, sizeof(c->h));
 	c->state = advfs5_hdr_check(&c->h, pos);
-	if (c->state == ADVFS5_HDR_OK)
-		copy_meta(fd, c);
+	if (c->state == ADVFS5_HDR_OK) {
+		copy_meta(fd, c, 0);
+		copy_meta(fd, c, 1);
+	}
 }
 
 static bool
@@ -86,9 +97,16 @@ good(const advfs5_copy_t *c)
 }
 
 static bool
+block_good(const advfs5_copy_t *c, int i)
+{
+	return c->meta[i].err == 0 && c->meta[i].state == ADVFS5_BLK_OK;
+}
+
+/* One of the two is enough to find the rest */
+static bool
 meta_good(const advfs5_copy_t *c)
 {
-	return c->meta_err == 0 && c->meta == ADVFS5_BLK_OK;
+	return block_good(c, 0) || block_good(c, 1);
 }
 
 static bool
@@ -292,7 +310,7 @@ advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out)
 	};
 	const advfs5_copy_t *c;
 	uint64_t gen, used = 0;
-	int i;
+	int i, k;
 
 	if (hs->best >= 0)
 		used = ADVFS_R64(hs->copy[hs->best].h.generation);
@@ -312,12 +330,19 @@ advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out)
 		else if (c->other)
 			fprintf(out, "of another file system\n");
 		else
-			fprintf(out, "generation %" PRIu64 "%s%s%s\n", gen,
+			fprintf(out, "generation %" PRIu64 "%s", gen,
 			    i == hs->best ? ", used" : gen < used ? ", old" :
 			    gen > used ? ", of a change that was interrupted" :
-			    "", meta_good(c) ? "" : ", its metadata: ",
-			    meta_good(c) ? "" : c->meta_err != 0 ?
-			    strerror(c->meta_err) :
-			    advfs5_blk_strstate(c->meta));
+			    "");
+		for (k = 0; good(c) && k < 2; k++) {
+			if (!block_good(c, k))
+				fprintf(out, ", its metadata%s: %s",
+				    k == 0 ? "" : " (copy)",
+				    c->meta[k].err != 0 ?
+				    strerror(c->meta[k].err) :
+				    advfs5_blk_strstate(c->meta[k].state));
+		}
+		if (good(c))
+			fprintf(out, "\n");
 	}
 }

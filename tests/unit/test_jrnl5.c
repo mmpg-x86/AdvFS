@@ -56,6 +56,7 @@ put_hdr(uint32_t vd)
 	h.log_blk = ADVFS_W64(vd == 1 ? (uint64_t)LOG_BLK : 0);
 	h.log_blk_cnt = ADVFS_W64(vd == 1 ? (uint64_t)LOG_CNT : 0);
 	h.meta_blk = ADVFS_W64((uint64_t)META);
+	h.meta_copy = ADVFS_W64(META + 1ULL);
 	h.far_pos = ADVFS_W64((uint64_t)(NBLK - 16U) * BLK);
 	advfs5_hdr_seal(&h);
 	put(fd[vd - 1U], ADVFS5_HDR_POS, &h, sizeof(h));

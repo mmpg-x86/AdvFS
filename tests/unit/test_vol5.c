@@ -37,6 +37,7 @@ put(uint64_t pos, uint32_t blk_size, uint32_t flags)
 	h.align_size = ADVFS_W32(blk_size);
 	h.blk_cnt = ADVFS_W64(SIZE / blk_size);
 	h.meta_blk = ADVFS_W64(ADVFS5_RESERVED / blk_size);
+	h.meta_copy = ADVFS_W64(ADVFS5_RESERVED / blk_size + 2U);
 	h.log_blk = ADVFS_W64((1U << 20) / blk_size);
 	h.log_blk_cnt = ADVFS_W64((1U << 20) / blk_size);
 	h.far_pos = 0;
@@ -104,6 +105,12 @@ blocks(const char *path, uint32_t blk_size)
 	    (ssize_t)blk_size);
 	CHECK(advfs5_vol_meta(&v, at + 1U, NULL, buf, &state) == ADVFS_E_OK &&
 	    state == ADVFS5_BLK_ADDR);
+	owner.pos = 1;
+	advfs5_blk_init(buf, blk_size, v.h->meta_uuid, advfs5_addr(1, at + 2U),
+	    &owner);
+	advfs5_blk_seal(buf, blk_size, 5);
+	CHECK(pwrite(fd, buf, blk_size, (off_t)((at + 2U) * blk_size)) ==
+	    (ssize_t)blk_size);
 	CHECK(advfs5_vol_read(&v, v.nblk - 1U, buf) == ADVFS_E_OK);
 	CHECK(advfs5_vol_read(&v, v.nblk, buf) == ADVFS_E_SIZE_OVERFLOW);
 	advfs5_vol_close(&v);
@@ -175,7 +182,9 @@ tools(const char *path)
 
 	/* Damaged metadata, a damaged copy, then no good one at all */
 	put_magic(ADVFS5_RESERVED + 100U, 1);
-	DB("header", 1, "used, its metadata: ");
+	DB("header", 1, "used, its metadata: wrong checksum\n");
+	put_magic(ADVFS5_RESERVED + 2U * 65536U + 100U, 1);
+	DB("header", 1, "wrong checksum, its metadata (copy): ");
 	put_magic(ADVFS5_HDR_NEAR_POS + 40U, 1);
 	DB("header", 1, "near copy at byte 196608: ");
 	FSCK("-n", "generation 7, used");

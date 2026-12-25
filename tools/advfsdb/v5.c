@@ -70,7 +70,8 @@ meta_ok(const advfs5_hdrs_t *hs)
 	for (i = 0; i < ADVFS5_COPIES; i++) {
 		c = &hs->copy[i];
 		if (c->pos != 0 && c->err == 0 && c->state == ADVFS5_HDR_OK &&
-		    (c->meta_err != 0 || c->meta != ADVFS5_BLK_OK))
+		    (c->meta[0].err != 0 || c->meta[0].state != ADVFS5_BLK_OK ||
+		    c->meta[1].err != 0 || c->meta[1].state != ADVFS5_BLK_OK))
 			return false;
 	}
 	return true;
@@ -91,6 +92,7 @@ cmd_header(const advfs5_vol_t *v)
 	print_uuid("uuid", h->uuid);
 	print_uuid("metadata uuid", h->meta_uuid);
 	print_num("volume", ADVFS_R16(h->vd_index), "");
+	print_num("member", ADVFS_R64(h->member), "");
 	print_num("block size", ADVFS_R32(h->blk_size), " bytes");
 	print_num("blocks", ADVFS_R64(h->blk_cnt), v->hdrs.cut ?
 	    ", more than the device has" : "");
@@ -102,6 +104,7 @@ cmd_header(const advfs5_vol_t *v)
 	else
 		printf("  %-15son volume 1\n", "log");
 	print_num("metadata at", ADVFS_R64(h->meta_blk), "");
+	print_num("copy of it at", ADVFS_R64(h->meta_copy), "");
 	printf("  %-15s0x%" PRIx64 " incompatible, 0x%" PRIx64 " read-only, "
 	    "0x%" PRIx64 " log\n", "features", ADVFS_R64(h->incompat),
 	    ADVFS_R64(h->ro_compat), ADVFS_R64(h->log_incompat));
