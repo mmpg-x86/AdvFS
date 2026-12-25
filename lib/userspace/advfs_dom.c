@@ -40,6 +40,7 @@ struct advfs_ovl {
 	uint8_t		 *data;		/* NULL: the content of src */
 	bool		  copy;		/* the disk does not have it yet */
 	uint8_t		  step;		/* when it is written, see W_* */
+	uint32_t	  led;		/* BMT: other pages lead to these */
 };
 
 /* What an entry was before a change */
@@ -458,11 +459,129 @@ write_untag(advfs_volume_t *v, const struct advfs_ovl *o)
 	    ADVFS_E_OK;
 }
 
+/* The volume of the mcell that vd, id in an mcell of volume from leads to, or
+ * 0.  Older volumes leave the volume out. */
+static uint32_t
+ref_vd(uint32_t from, uint32_t vd, advfs_mcell_id_t id)
+{
+	if (vd != 0 || (id.page == 0 && id.cell == 0))
+		return vd;
+	return from;
+}
+
+/* The mcell at *c leads to vd, id: note it if that is on another page */
+static void
+note_ref(advfs_dom_t *dom, const advfs_cell_ref_t *c, uint32_t vd,
+    advfs_mcell_id_t id)
+{
+	uint32_t blk, bvd;
+	advfs_volume_t *v;
+	struct advfs_ovl *o;
+
+	vd = ref_vd(c->vd, vd, id);
+	v = advfs_dom_vol(dom, vd);
+	if (vd == 0 || v == NULL || id.cell >= ADVFS_BSPG_CELLS ||
+	    (vd == c->vd && id.page == c->page) ||
+	    !advfs_map_find(&v->rsv[ADVFS_RSV_BMT], id.page, &bvd, &blk) ||
+	    bvd != vd)
+		return;
+	o = ovl_find(v, blk);
+	if (o != NULL)
+		o->led |= 1U << id.cell;
+}
+
+/* Find what leads from one BMT page to another on the disk */
+static int
+find_refs(advfs_dom_t *dom)
+{
+	const advfs_extent_rec_t *xr;
+	const advfs_mcell_t *mc;
+	advfs_bmt_page_t pg;
+	advfs_cell_ref_t c;
+	uint32_t i, vd, blk;
+
+	for (i = 0; i < dom->nvol; i++) {
+		c.vd = dom->vol[i].vd;
+		for (c.page = 0; c.page < dom->vol[i].rsv[ADVFS_RSV_BMT].npages;
+		    c.page++) {
+			if (!advfs_map_find(&dom->vol[i].rsv[ADVFS_RSV_BMT],
+			    c.page, &vd, &blk) || vd != c.vd)
+				continue;
+			if (vol_read_raw(&dom->vol[i], blk, &pg) !=
+			    ADVFS_E_OK)
+				return ADVFS_E_IO;
+			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
+				mc = &pg.bsMCA[c.cell];
+				if (mc->tag.num == 0)
+					continue;
+				note_ref(dom, &c, ADVFS_R16(mc->nextVdIndex),
+				    mc->nextMCId);
+				xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS,
+				    sizeof(*xr), NULL);
+				if (xr != NULL)
+					note_ref(dom, &c,
+					    ADVFS_R32(xr->chainVdIndex),
+					    xr->chainMCId);
+			}
+		}
+	}
+	return ADVFS_E_OK;
+}
+
+/* The bit of the mcell that vd, id leads to, if that is on the same page */
+static uint32_t
+bit_here(const advfs_volume_t *v, const advfs_bmt_page_t *pg, uint32_t vd,
+    advfs_mcell_id_t id)
+{
+	return ref_vd(v->vd, vd, id) == v->vd && id.page == pg->pageId &&
+	    id.cell < ADVFS_BSPG_CELLS ? 1U << id.cell : 0;
+}
+
+/*
+ * Which mcells of the page on the disk have to stay when what leads to the new
+ * ones is written: those that another page can still lead to, and what these
+ * lead to, if the new page has nothing else in their place.  Only extents: the
+ * tag directory leads to the others.
+ */
+static uint32_t
+cells_led(const advfs_volume_t *v, const struct advfs_ovl *o,
+    const advfs_bmt_page_t *pg, const advfs_bmt_page_t *new)
+{
+	uint32_t i, led = o->led, before;
+	const advfs_extent_rec_t *xr;
+	const advfs_mcell_t *mc;
+
+	for (i = 0; i < ADVFS_BSPG_CELLS; i++) {
+		if (advfs_rec_find(&pg->bsMCA[i], ADVFS_BSR_XTRA_XTNTS,
+		    offsetof(advfs_xtra_xt_t, bsXA), NULL) == NULL)
+			led |= 1U << i;
+	}
+	do {
+		before = led;
+		for (i = 0; i < ADVFS_BSPG_CELLS; i++) {
+			mc = &pg->bsMCA[i];
+			if (!(led & (1U << i)) || mc->tag.num == 0 ||
+			    new->bsMCA[i].tag.num != 0)
+				continue;
+			led |= bit_here(v, pg, ADVFS_R16(mc->nextVdIndex),
+			    mc->nextMCId);
+			xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr),
+			    NULL);
+			if (xr != NULL)
+				led |= bit_here(v, pg,
+				    ADVFS_R32(xr->chainVdIndex),
+				    xr->chainMCId);
+		}
+	} while (led != before);
+	return led;
+}
+
 /*
  * Write a BMT page in three steps.  The chain of a file can go through several
  * pages, so an mcell must be there before another page leads to it, and stay
  * as long as one can still lead to it.  This works if a repair puts new mcells
- * only in places that are free on the disk.
+ * only in places that are free on the disk, or if it changes a chain that is
+ * on one page.
  */
 static int
 write_bmt(advfs_volume_t *v, const struct advfs_ovl *o, int step)
@@ -470,16 +589,18 @@ write_bmt(advfs_volume_t *v, const struct advfs_ovl *o, int step)
 	advfs_bmt_page_t pg, new;
 	advfs_mcell_id_t next;
 	bool kept = false;
-	uint32_t i, n = 0;
+	uint32_t i, led, n = 0;
 
 	if (vol_read_raw(v, o->blk, &pg) != ADVFS_E_OK)
 		return ADVFS_E_IO;
 	memcpy(&new, o->data, sizeof(new));
+	led = cells_led(v, o, &pg, &new);
 	/* A page that makes no sense has no mcells to keep */
 	for (i = 0; step != W_CELLS_FREE && i < ADVFS_BSPG_CELLS &&
 	    advfs_bmt_page_validate(&pg) == ADVFS_E_OK; i++) {
 		if (pg.bsMCA[i].tag.num == 0 ||
-		    (step == W_BMT && new.bsMCA[i].tag.num != 0))
+		    (step == W_BMT && (new.bsMCA[i].tag.num != 0 ||
+		    !(led & (1U << i)))))
 			continue;
 		new.bsMCA[i] = pg.bsMCA[i];
 		kept = true;
@@ -549,8 +670,8 @@ now_in_use(const advfs_dom_t *dom)
  * if it ends half way.  First the copies, because a later write can change the
  * page they are made from.  Then what is allocated, then the new mcells, those
  * that lead to them, the tags, and the names of those.  Mcells are freed behind
- * the tags.  So nothing leads to something that is not on the disk yet, or not
- * any more.  The journal is last: it is not
+ * the tags, if another page can lead to them.  So nothing leads to something
+ * that is not on the disk yet, or not any more.  The journal is last: it is not
  * marked clean before what it was replayed to is on the disk.  After an error
  * the changes stay in memory; what is on the disk is a mix of old and new
  * pages.
@@ -575,9 +696,12 @@ advfs_dom_commit(advfs_dom_t *dom)
 			for (o = v->ovl[b]; o != NULL; o = o->next) {
 				if (write_step(v, o, &o->step) != ADVFS_E_OK)
 					return ADVFS_E_IO;
+				o->led = 0;
 			}
 		}
 	}
+	if (find_refs(dom) != ADVFS_E_OK)
+		return ADVFS_E_IO;
 	for (step = W_COPY; step < W_STEPS; step++) {
 		for (i = 0; i < dom->nvol; i++) {
 			v = &dom->vol[i];

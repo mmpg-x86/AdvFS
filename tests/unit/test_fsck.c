@@ -1130,7 +1130,7 @@ make_long(advfs_dom_t *dom, uint32_t cell, uint32_t tag, const uint32_t p[2])
  * on the same page as its first one.  k: 0 all blocks of the second file,
  * 1 some in the middle, 2 it has another mcell already, 3 one block is of the
  * metadata, 4 and more: it has a map from make_long(), 9: which also has one
- * block twice.
+ * block twice, 10 and 11: without the numbers of the volumes, as in old ones.
  */
 static bool
 make_shared(const char *image, uint32_t k)
@@ -1138,7 +1138,8 @@ make_shared(const char *image, uint32_t k)
 	static const char *const names[] = { "one", "two" };
 	static const uint32_t tags[] = { 10, 11 };
 	static const uint32_t pages[][2] = { { 3, PAGE }, { PAGE, 3 },
-	    { 3, 3 }, { 3, 4 }, { 1, 5 }, { 4, 3 } };
+	    { 3, 3 }, { 3, 4 }, { 1, 5 }, { 4, 3 }, { 5, 1 },
+	    { 3, PAGE } };
 	const uint32_t blk = k < 4 ? BLK + 60U : LONG + 40U;
 	uint8_t page[ADVFS_PGSZ];
 	advfs_extent_rec_t *xr;
@@ -1180,7 +1181,20 @@ make_shared(const char *image, uint32_t k)
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
 		rc |= advfs_sbm_modify(&dom, 1, LONG + 52U, 1, false);
 	}
+	for (i = 0; k >= 10 && i < LONG_CELLS; i++) {
+		b = pages[k - 4U][i % 2U];
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, b, &pg);
+		pg.bsMCA[4U + i].nextVdIndex = 0;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, b, &pg);
+	}
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	if (k >= 10) {
+		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		if (xr == NULL)
+			return false;
+		xr->chainVdIndex = 0;
+	}
 	for (i = 0; i < (k > 3 ? 1U : 2U); i++) {
 		xr = advfs_rec_find(&pg.bsMCA[i], ADVFS_BSR_XTNTS, sizeof(*xr),
 		    NULL);
@@ -1254,7 +1268,7 @@ test_cut_shared(void)
 	bool hit;
 	int rc;
 
-	for (k = 0; k < 10; k++) {
+	for (k = 0; k < 12; k++) {
 		printf("== the separation of shared blocks ends half way, %u\n",
 		    k);
 		CHECK(make_shared("d.img", k));

@@ -644,14 +644,58 @@ map_divide(const struct xt *x, uint32_t nx, struct xt_cell *c, uint32_t vd)
 }
 
 /*
+ * Whether the new chain can take the place of the old one with one write: all
+ * mcells of the old one are on one page, and the primary mcell, which is on
+ * another, still leads to the first of them and has the same extents.
+ */
+static bool
+chain_in_place(struct ck *ck, const advfs_file_t *f, const struct xt *x,
+    const struct xt_cell *c, uint32_t n)
+{
+	const advfs_cell_ref_t *old = f->map.cell, *at = NULL;
+	const advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	uint32_t i;
+
+	if (n < 2U || f->map.ncell < 2U || c[1].ref.vd != old[1].vd ||
+	    advfs_rsv_read_disk(ck->dom, f->cell.vd, ADVFS_RSV_BMT,
+	    f->cell.page, &pg) != ADVFS_E_OK)
+		return false;
+	xr = advfs_rec_find(&pg.bsMCA[f->cell.cell], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	if (xr == NULL || ADVFS_R16(xr->firstXtnt.xCnt) != c[0].n ||
+	    ADVFS_R32(xr->chainVdIndex) != old[1].vd ||
+	    xr->chainMCId.page != old[1].page ||
+	    xr->chainMCId.cell != old[1].cell)
+		return false;
+	for (i = 0; i < c[0].n; i++) {
+		if (memcmp(&xr->firstXtnt.bsXA[i], &x[i].x,
+		    sizeof(x[i].x)) != 0)
+			return false;
+	}
+	for (i = 1; i < f->map.ncell; i++) {
+		if (cell_unused(ck, &old[i]))
+			continue;
+		if (at == NULL)
+			at = &old[i];
+		if (old[i].vd != at->vd || old[i].page != at->page)
+			return false;
+	}
+	return true;
+}
+
+/*
  * Find mcells for a map.  Those of the old chain are taken again only if they
- * change in the same write as the first one, or if this run has added them.
+ * change in the same write as the first one, if all others change in one write,
+ * or if this run has added them.
  * The others become free, and new ones take their place, so that the file has
  * either the old chain or the new one if the run ends half way.
  */
 static int
-map_cells(struct ck *ck, const advfs_file_t *f, struct xt_cell *c, uint32_t n)
+map_cells(struct ck *ck, const advfs_file_t *f, const struct xt *x,
+    struct xt_cell *c, uint32_t n)
 {
+	const bool place = chain_in_place(ck, f, x, c, n);
 	const advfs_cell_ref_t *old = f->map.cell;
 	uint32_t i, k;
 	int rc;
@@ -665,7 +709,8 @@ map_cells(struct ck *ck, const advfs_file_t *f, struct xt_cell *c, uint32_t n)
 			if (!c[k].have && c[k].ref.vd == old[i].vd)
 				break;
 		}
-		if ((old[i].vd != f->cell.vd || old[i].page != f->cell.page) &&
+		if (!place &&
+		    (old[i].vd != f->cell.vd || old[i].page != f->cell.page) &&
 		    !cell_unused(ck, &old[i]))
 			k = n;
 		if (k < n) {
@@ -736,7 +781,7 @@ map_store(struct ck *ck, advfs_file_t *f)
 	}
 	n = map_divide(x, nx, c, f->cell.vd);
 	c[0].ref = f->cell;
-	rc = map_cells(ck, f, c, n);
+	rc = map_cells(ck, f, x, c, n);
 	if (rc == ADVFS_E_OK)
 		rc = cell_read(ck, &f->cell, &pg);
 	if (rc != ADVFS_E_OK)
