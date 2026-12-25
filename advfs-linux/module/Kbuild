@@ -23,6 +23,8 @@ advfs-y += advfs_ioctl.o
 advfs-y += advfs_quota.o
 advfs-y += advfs_tru64.o
 advfs-y += advfs_v5_meta.o
+advfs-y += advfs_v5_inode.o
+advfs-y += advfs_v5_dir.o
 
 # KUnit tests, which run when the module is loaded. For a kernel with
 # CONFIG_KUNIT: make ... CONFIG_ADVFS_KUNIT_TEST=y
