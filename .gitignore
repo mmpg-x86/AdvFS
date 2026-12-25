@@ -63,3 +63,6 @@ tests/tru64-image/fsck_san
 tests/tru64-image/migrate_san
 tests/tru64-image/images/
 __pycache__/
+tests/corpus/san/
+tests/corpus/volumes/
+tests/corpus/volumes.new/
