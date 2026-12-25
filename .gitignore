@@ -48,6 +48,7 @@ tests/unit/io_fault.so
 tests/unit/test_lib
 tests/unit/test_regress_001
 tests/unit/test_salvage
+tests/unit/test_units
 
 # Local-only AI reviews, sashiko reports and agent history (never published)
 _localreviews/
