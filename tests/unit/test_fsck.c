@@ -2515,6 +2515,35 @@ test_doubt(void)
 	}
 	}
 	}
+	/* The only copy was at the end before the device has grown, or only its
+	 * magic number is damaged too */
+	for (m = 0; m < 3; m++) {
+		CHECK(sh("cp clean.img c.img") == 0);
+		fd = open(path, O_RDWR);
+		CHECK(fd >= 0 && fstat(fd, &st) == 0);
+		if (fd < 0)
+			return;
+		far_pos = (uint64_t)st.st_size / 65536U * 65536U - 65536U;
+		put_main(fd, 1);
+		put_copy(fd, m == 2 ? ADVFS5_HDR_NEAR_POS : far_pos, far_pos,
+		    P_GOOD);
+		if (m == 2)
+			CHECK(pwrite(fd, "x", 1, (off_t)ADVFS5_HDR_NEAR_POS) ==
+			    1);
+		else
+			CHECK(ftruncate(fd, st.st_size + (5 << 20)) == 0);
+		if (m == 1)
+			CHECK(pwrite(fd, "x", 1, (off_t)far_pos) == 1);
+		CHECK(close(fd) == 0);
+		CHECK(sh("cp c.img t.img") == 0);
+		for (k = 0; k < 2; k++)
+			CHECK(fsck(cmds[k]) == 8);
+		CHECK(replay("c.img replay") != 0);
+		snprintf(cmd, sizeof(cmd), "%s --rw c.img poke 40 0 ff",
+		    ADVFSDB_PATH);
+		CHECK(sh(cmd) != 0);
+		CHECK(sh("cmp c.img t.img") == 0);
+	}
 	/* No trace of version 5, but the superblock cannot be read */
 	CHECK(sh("cp clean.img c.img") == 0);
 	for (k = 0; k < 2; k++) {

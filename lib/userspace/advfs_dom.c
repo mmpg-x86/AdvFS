@@ -1209,6 +1209,7 @@ vol_newer(const advfs_dom_t *dom, advfs_volume_t *v)
 	const char *what = newer;
 	enum advfs5_kind kind = ADVFS5_KIND_YES;
 	advfs_domain_root_t dr;
+	bool good = false;
 
 	/* A version number that is only damaged does not fit to the checksum */
 	if (vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr, sizeof(dr)) != 0) {
@@ -1219,6 +1220,15 @@ vol_newer(const advfs_dom_t *dom, advfs_volume_t *v)
 		kind = advfs5_vol_kind(v->fd);
 	} else if (ADVFS_R32(dr.ods_version) <= LAST_VALID_FS_VERSION) {
 		kind = ADVFS5_KIND_NO;
+		good = true;
+	}
+	/* Copies can be anywhere, and a repair would write over them */
+	if (kind == ADVFS5_KIND_NO && dom->rw && !good) {
+		fprintf(stderr, "%s: the superblock is damaged: looking for a "
+		    "header of version 5 on the whole volume, which can take "
+		    "long\n", v->path);
+		if (advfs5_hdrs_any(v->fd, advfs_io_posix_size(v->fd)))
+			kind = ADVFS5_KIND_UNSURE;
 	}
 	switch (kind) {
 	case ADVFS5_KIND_NO:

@@ -201,11 +201,22 @@ advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs)
 	return true;
 }
 
+/* A header of version 5 where only the magic number is damaged */
+static bool
+magic_lost(const advfs5_hdr_t *h)
+{
+	advfs5_hdr_t t = *h;
+
+	t.magic = ADVFS_W32(ADVFS_MAGIC_V5);
+	return h->magic != t.magic && ADVFS_R32(h->crc32c) ==
+	    advfs5_crc32c(&t, offsetof(advfs5_hdr_t, crc32c));
+}
+
 /* What a place says that is not the main one */
 static void
 kind_copy(const advfs5_copy_t *c, bool near, bool *yes, bool *doubt)
 {
-	if (c->err != 0)
+	if (c->err != 0 || magic_lost(&c->h))
 		*doubt = true;
 	else if (c->state == ADVFS5_HDR_NONE)
 		return;
@@ -239,11 +250,8 @@ advfs5_hdrs_kind(int fd, uint64_t size)
 	if (magic == MSFS_MAGIC && ADVFS_R32(dr.crc32c) ==
 	    advfs_crc32c(&dr, offsetof(advfs_domain_root_t, crc32c)))
 		return ADVFS5_KIND_NO;
-	/* A header of version 5 where only the magic number is damaged */
 	memcpy(&c.h, buf, sizeof(c.h));
-	c.h.magic = ADVFS_W32(ADVFS_MAGIC_V5);
-	if (ADVFS_R32(c.h.crc32c) ==
-	    advfs5_crc32c(&c.h, offsetof(advfs5_hdr_t, crc32c)))
+	if (magic_lost(&c.h))
 		doubt = true;
 
 	copy_read(fd, ADVFS5_HDR_NEAR_POS, &c);
@@ -264,6 +272,24 @@ advfs5_hdrs_kind(int fd, uint64_t size)
 		return ADVFS5_KIND_UNSURE;
 	return yes ? ADVFS5_KIND_YES : doubt ? ADVFS5_KIND_UNSURE :
 	    ADVFS5_KIND_NO;
+}
+
+bool
+advfs5_hdrs_any(int fd, uint64_t size)
+{
+	advfs5_copy_t c;
+	uint64_t pos;
+
+	for (pos = 0; pos < size; pos += ADVFS5_HDR_UNIT) {
+		copy_read(fd, pos, &c);
+		/* A file can hold an image, whose headers are for other
+		 * places */
+		if (c.err != 0 || magic_lost(&c.h) ||
+		    (c.state != ADVFS5_HDR_NONE &&
+		    c.state != ADVFS5_HDR_POSITION))
+			return true;
+	}
+	return false;
 }
 
 bool
