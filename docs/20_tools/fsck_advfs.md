@@ -132,6 +132,16 @@ still have the tag of the file.  The message is
 up to page <q>`, or `with more,` if the longer map is still damaged.  `-y`
 links them to the file again.  `-p` does not.
 
+In a sparse file the reference can be lost where a hole starts, and the map
+then ends without an error.  If the size of the file reaches the pages of the
+mcells behind, they are reported in the same way: `-p` frees nothing, and `-y`
+links them.  Mcells behind the size of the file are what a crash leaves when a
+file grows, and are leaks.
+
+Limit: a crash while something was written into a hole of a file that already
+had a larger size leaves mcells that look the same.  `-p` reports them too
+instead of freeing them.
+
 `-y` links the next mcell only if it is sure that none is lost in between, and
 that the blocks can be those of the file.  An extent ends where the next one
 starts, so a wrong link would give the file blocks of other files.  Otherwise
@@ -141,6 +151,10 @@ repairs that, the exit status is 4 and nothing of the file is freed; `-S` can
 copy the part in front of the damage.  With such an error `-p` writes no
 repair, and `-y` makes other repairs but does not report or free leaked mcells
 and blocks.
+
+A free list of a BMT page that leads to an mcell with a part of a file is
+damaged.  It is ignored as a whole when `fsck_advfs` looks for files, and is
+made again.
 
 ## Errors and leaks
 
@@ -222,13 +236,42 @@ see [Where the journal ends](advfs-replay.md#where-the-journal-ends).
 ## When the volume is written
 
 The journal is replayed and the repairs are made in memory.  The repairs are
-made in rounds, and checked again.  `-p` and `-y` write the replayed journal
-and the repairs together, after the check.
+made in rounds, and checked again.  After the check, `-p` and `-y` write in two
+steps:
+
+1. The replayed journal is written.  Then the journal is marked clean and
+   [emptied](advfs-replay.md#the-journal-is-emptied).
+2. The check and the repairs are made again, and the repairs are written.
+
+So no repair is on the disk while the journal still has to be replayed.  The
+same is so for a journal that `-y` gives up.  If the repairs of the first check
+cannot be made again, the message is `the journal was replayed, but the repairs
+cannot be made again; run fsck again`, and the exit status is 8.  This also
+happens if a read fails after the first step.
+
+Limit: if blocks had several owners, everything is written in one step, because
+the replay alone could write to a block of a file.  If that step is
+interrupted, the journal can still need replay, and the replay then goes over a
+part of the repairs.
+
+`SIGHUP`, `SIGINT` and `SIGTERM` wait until a step is written.  Other signals,
+a crash or a loss of power do not wait.
+
+If `-p` writes only the replayed journal, it empties it too.  If there are
+[deleted files](advfs-replay.md#deleted-files), the journal is then not marked
+clean, so that the next mount looks for them.  If the newest LSN is 4294967294
+or 4294967295, it is marked clean, and a later `-p` or `-y` frees them.
+
+The journal is not emptied if errors are left and blocks had several owners, or
+if its map is damaged.  A run with nothing to replay or repair writes nothing.
+If emptying it fails, the message is `the changes are written, but the old
+records of the journal cannot be cleared`, and the exit status is 8.
 
 Nothing is written, not even the replayed journal, if:
 
 - the domain cannot be checked,
-- there are read errors,
+- a read failed at any time since the volume was opened, even once,
+- a loop device has taken the image since it was opened,
 - the repairs do not come to an end,
 - `-y` has no space for a copy of shared blocks,
 - a volume is missing,
@@ -236,22 +279,30 @@ Nothing is written, not even the replayed journal, if:
   `Not enough memory.` and exits with 8.
 
 If `-p` finds that more is needed than it may do, it writes the replayed
-journal and no repair.  If the journal could not be replayed completely, or
-has to be replayed and has damaged pages, `-p` writes nothing.
+journal and no repair, unless blocks have several owners.  If the journal could
+not be replayed completely, or has to be replayed and has damaged pages, `-p`
+writes nothing.
 
 A single repair that fails is taken back.  Errors that have no repair stay.
 Unless one of the cases above applies, the other repairs are written, and the
 exit status is 4.
 
-With read errors the exit status is 8, in every mode.
+With read errors the exit status is 8, in every mode.  A check that finds
+nothing wrong, but could not read everything, ends with `NOT KNOWN: not
+everything could be read`.  For a loop device the message is `<volume>: the
+image is in use by a loop device`, then `writing the changes failed; run fsck
+again`, and the exit status is 8.
+
+A journal that could not be replayed counts as an error that is left, unless
+the journal is clean after the repair.
 
 The line `The volume was not unmounted: replayed <n> transactions.` is printed
 before the check.  It ends with `in memory only` with `-n`, and with `-p` if
 pages of the journal are damaged.  Without these words it still does not say
 that anything was written.  The same holds for lines that end in `repairing`.
 
-Writing is not atomic.  If it is interrupted, part of the changes can be on
-the volume.  Run `fsck_advfs` again.
+A step is not atomic.  If it is interrupted, part of its changes can be on the
+volume.  Run `fsck_advfs` again.
 
 ## Several volumes
 
