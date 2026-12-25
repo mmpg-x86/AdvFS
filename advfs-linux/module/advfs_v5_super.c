@@ -116,6 +116,23 @@ static void v5_drop_volume(struct super_block *sb, struct v5_vol *vol)
 	kfree(vol);
 }
 
+/* The device needs pages that nobody changes while they are written, as for checksums.
+ * The VFS only looks at the first device. */
+static void v5_stable_writes(struct super_block *sb, struct block_device *bdev)
+{
+	struct inode *inode;
+
+	if (!bdev_stable_writes(bdev) || sb->s_iflags & SB_I_STABLE_WRITES)
+		return;
+	/* An inode that comes after this looks at it in advfs_v5_init_data() */
+	sb->s_iflags |= SB_I_STABLE_WRITES;
+	smp_mb();	/* pairs with the one there */
+	spin_lock(&sb->s_inode_list_lock);
+	list_for_each_entry(inode, &sb->s_inodes, i_sb_list)
+		mapping_set_stable_writes(inode->i_mapping);
+	spin_unlock(&sb->s_inode_list_lock);
+}
+
 /* The volume belongs to the filesystem from here on, with its file */
 int advfs_v5_take_volume(struct super_block *sb, struct block_device *bdev,
     struct file *file, const char *name, const advfs5_hdr_t *h,
@@ -184,6 +201,7 @@ int advfs_v5_take_volume(struct super_block *sb, struct block_device *bdev,
 	vol->hdr = vol->first = *h;
 	vol->meta_blk = ADVFS_R64(h->meta_blk);
 	vol->meta_copy = ADVFS_R64(h->meta_copy);
+	v5_stable_writes(sb, bdev);
 	/* With everything that is set above, for those who have no lock */
 	smp_store_release(&vs->vol[vd], vol);
 	if (vd == 1)

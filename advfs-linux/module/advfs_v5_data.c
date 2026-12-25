@@ -935,6 +935,11 @@ void advfs_v5_init_data(struct inode *inode)
 	inode->i_blkbits = bits;
 	mapping_set_folio_min_order(inode->i_mapping, bits > PAGE_SHIFT ?
 	    bits - PAGE_SHIFT : 0);
+	/* A volume that was added at the same time can need it. The order was not set atomically and
+	 * can have undone what v5_stable_writes() did, so look after that. */
+	smp_mb();
+	if (inode->i_sb->s_iflags & SB_I_STABLE_WRITES)
+		mapping_set_stable_writes(inode->i_mapping);
 #endif
 }
 
