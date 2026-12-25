@@ -272,6 +272,70 @@ for page in (nr // PG - 1, nr // PG - 2, 0, 40):
             run('umount', M)
             fsck(what)
 
+print('== a crash at each write of the replay')
+def rotate(img, by):
+    """Each record of the journal is that many pages further on"""
+    log, by = img[first:first + nr], by % (nr // PG) * PG
+    img[first:first + nr] = log[nr - by:] + log[:nr - by]
+def replay_crashes(what, img, want):
+    restore(img)
+    run('dmsetup', 'create', 'lw', '--table', '0 %d log-writes %s %s' % (MB * 2048, DEV, LOG))
+    ok = mount(what, '/dev/mapper/lw')
+    if ok:
+        same(what, want)
+        crash()
+    run('dmsetup', 'remove', 'lw')
+    with open('/tmp/base.img', 'wb') as f:
+        f.write(img)
+    writes = int(run(REPLAY, '--log', LOG, '--num-entries').stdout) if ok else 0
+    for e in range(writes):
+        run(REPLAY, '--log', LOG, '--replay', '/tmp/base.img', '--start-entry', str(e), '--limit', '1')
+        with open('/tmp/base.img', 'rb') as f:
+            restore(f.read())
+        at = '%s, write %d of %d' % (what, e, writes)
+        if mount(at):
+            same(at, want)
+            run('umount', M)
+            fsck(at)
+    print(what, writes, 'writes', flush=True)
+
+# The last write has gone around the end of the ring, but its record in the first
+# page is missing. The others of it must never count.
+restore(clean)
+mount('around')
+work('around', 400)
+around_want = files()
+around = image()
+for i in range(3):
+    os.mkdir('%s/d/new%d' % (M, i))
+    fd = os.open(M + '/d', os.O_RDONLY)
+    os.fsync(fd)
+    os.close(fd)
+later = image()
+run('umount', M)
+top = newest(around)
+new = {(off - first) // PG: n for off, n, _ in pages(later) if n > top}
+if len(new) < 4 or sorted(new.values()) != list(range(top + 1, top + 1 + len(new))):
+    sys.exit('not the journal for this: %s' % new)
+lost = [p for p in new if new[p] == top + 1][0]
+for p in set(new) - {lost}:
+    around[first + p * PG:first + p * PG + PG] = part(later, p)
+for end in (1, 2, 100, 400):
+    img = shift(around, (end - top - 1) & 0xffffffff)
+    rotate(img, -lost)
+    replay_crashes('around the end, lost record %d' % end, img, around_want)
+
+# The same with a torn first page, and no numbers left for the next records. The
+# pages in front of the end have records of an older mount.
+for end, left in ((-6, 9), (-3, 5), (-16, 20), (-6, 3)):
+    img = shift(long, (end - newest(long)) & 0xffffffff)
+    rotate(img, nr // PG - 1 - left - head)
+    for p in range(nr // PG - left, nr // PG):
+        img[first + p * PG:first + p * PG + PG] = renumber(img, p, end - 5000 - 3 * p)
+    one = renumber(img, 0, end + left + 1)
+    img[first:first + 3 * 512] = one[:3 * 512]
+    replay_crashes('torn first page, last number %d, %d pages left' % (end, left), img, long_want)
+
 print('== the first page is torn, and the numbers have wrapped around')
 restore(dirty)
 mount('replayed')
