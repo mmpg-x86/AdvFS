@@ -399,6 +399,9 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 		return EX_OPER;
 	if (r.nfixed > 0)
 		printf("%u repairs written.\n", r.nfixed);
+	if (r.nfreed > 0)
+		printf("Freed %llu blocks that were allocated, but that "
+		    "nothing used.\n", (unsigned long long)r.nfreed);
 	if (junk > 0)
 		printf("Cleared the damaged pages of the journal.\n");
 	if (jerr > 0 && !journal_ok(dom))

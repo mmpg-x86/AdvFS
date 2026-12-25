@@ -30,6 +30,7 @@ typedef struct advfs_check_res {
 	uint32_t	nunsafe;	/* those that need fix_all */
 	uint32_t	nleak;		/* leaks that the first pass found */
 	uint32_t	nfixed;		/* repairs made */
+	uint64_t	nfreed;		/* blocks that they freed as leaks */
 	uint32_t	nleft;		/* errors the last pass still found */
 	uint32_t	nleak_left;
 	uint32_t	nio;		/* read errors */

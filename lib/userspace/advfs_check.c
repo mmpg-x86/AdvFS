@@ -71,6 +71,7 @@ struct tagst {
 	uint16_t	 home_seq;
 	bool		 home_named;	/* a directory has it */
 	bool		 lost;		/* in use, but leads to no file */
+	const char	*odd;		/* why its map can be damaged */
 };
 
 /* An mcell that goes on with the extent map of a file */
@@ -109,6 +110,7 @@ struct ck {
 	bool		 maps;		/* those of the volumes are set */
 	bool		 crowded;	/* no space to separate shared blocks */
 	bool		 hold;		/* only report */
+	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
 					 * its own, see check_missed() */
 	bool		 nomem;
@@ -682,6 +684,12 @@ map_store(struct ck *ck, advfs_file_t *f)
 	advfs_mcell_rec_t hdr;
 	advfs_bmt_page_t pg;
 	int rc = ADVFS_E_OK;
+
+	/* The size tells about a hole at the end */
+	while (f->map.nrun > 0 &&
+	    f->map.run[f->map.nrun - 1U].blk == ADVFS_XTNT_TERM)
+		f->map.npages = f->map.run[--f->map.nrun].page;
+	f->map.odd = NULL;
 
 	for (i = 0; i < f->map.nrun && rc == ADVFS_E_OK; i++) {
 		const advfs_run_t *r = &f->map.run[i];
@@ -2982,6 +2990,7 @@ check_file(struct ck *ck, uint32_t num)
 	t->has_attr = f.has_attr;
 	t->nlink = f.attr.nlink;
 	t->npages = f.map.npages;
+	t->odd = f.map.odd;
 	for (i = 0; i < f.map.nrun; i++) {
 		if (f.map.run[i].blk != ADVFS_XTNT_TERM)
 			(void)claim_blocks(ck, f.map.run[i].vd,
@@ -3339,7 +3348,7 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	const bool dir = ck->tag[f->tag.num].state == T_DIR;
 	bool clash = false, cut = false;
 	advfs_run_t *old = f->map.run;
-	uint32_t b, to = 0, nrun = f->map.nrun, need = 0;
+	uint32_t b, to = 0, nrun = f->map.nrun, need = 0, pieces = 1;
 	int rc;
 
 	for (b = x.blk; b < x.blk + x.cnt; b++) {
@@ -3370,9 +3379,12 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 			if (rc == ADVFS_E_OK)
 				f->map.run[r].blk = to;
 		}
+		/* It can drop some at the end */
+		pieces = f->map.nrun - nrun + 1U;
 		if (rc == ADVFS_E_OK)
 			rc = map_store(ck, f);
 		if (rc != ADVFS_E_OK) {
+			pieces = 1;
 			if (f->map.run != old)
 				free(f->map.run);
 			f->map.run = old;
@@ -3387,7 +3399,7 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	}
 	for (b = x.blk; b < x.blk + x.cnt; b++)
 		bit_set(seen, b);
-	return f->map.nrun - nrun + 1U;
+	return pieces;
 }
 
 /*
@@ -4156,12 +4168,25 @@ static void
 sbm_run(struct ck *ck, const struct volst *s, uint32_t from, uint32_t to,
     bool set)
 {
+	int rc;
+
 	if (prob(ck, set ? SAFE : LEAK, set ?
 	    "volume %u: blocks %u-%u are in use, but marked free" :
 	    "volume %u: blocks %u-%u are allocated, but nothing uses them",
-	    s->vd, from, to - 1U))
-		done(ck, advfs_sbm_modify(ck->dom, s->vd, from, to - from,
-		    set), "writing the storage bitmap");
+	    s->vd, from, to - 1U)) {
+		rc = advfs_sbm_modify(ck->dom, s->vd, from, to - from, set);
+		if (rc == ADVFS_E_OK && !set)
+			ck->res->nfreed += to - from;
+		done(ck, rc, "writing the storage bitmap");
+	}
+}
+
+/* Whether a block is allocated, but nothing uses it */
+static bool
+blk_leaked(const struct volst *s, uint32_t b)
+{
+	return bit_get(s->sbm, b) && !bit_get(s->used, b) && b >= s->pad &&
+	    (b < s->pad_from || b >= s->pad_to);
 }
 
 static void
@@ -4186,9 +4211,7 @@ check_sbm(struct ck *ck)
 					ck->res->nused++;
 				if (used && !alloc)
 					what = 1;
-				else if (alloc && !used && b >= s->pad &&
-				    (b < s->pad_from || b >= s->pad_to) &&
-				    !ck->incomplete)
+				else if (!ck->incomplete && blk_leaked(s, b))
 					what = 2;
 			}
 			if (what == prev)
@@ -4644,6 +4667,53 @@ check_missed(struct ck *ck, bool old, bool keep)
 }
 
 /*
+ * Files with a map that can be read, but that the module does not write.  A
+ * damaged entry can leave out blocks, and then they look like those that a
+ * crash has left behind.  This is no error if there are none.  True if nothing
+ * may be freed.
+ */
+static bool
+check_odd(struct ck *ck)
+{
+	const struct volst *s;
+	bool leaked = false, keep = false;
+	uint32_t i, b, num;
+	advfs_file_t f;
+	int rc;
+
+	for (i = 0; i < ck->dom->nvol && !leaked; i++) {
+		s = &ck->vol[i];
+		for (b = 0; s->sbm != NULL && b < s->pgs && !leaked; b++)
+			leaked = blk_leaked(s, b);
+	}
+	/* Those of later rounds are from files that a repair has freed */
+	if (ck->round == 1 && !leaked)
+		ck->no_leaks = true;
+	if (ck->no_leaks)
+		return false;
+	for (num = ADVFS_TAG_ROOT; leaked && num < ck->ntags; num++) {
+		const struct tagst *t = &ck->tag[num];
+
+		if (t->odd == NULL || t->deleted ||
+		    (t->state != T_FILE && t->state != T_DIR))
+			continue;
+		if (!prob(ck, RISK, "tag %u %s, and blocks that nothing uses "
+		    "can be from it", num, t->odd)) {
+			keep = true;
+			continue;
+		}
+		rc = advfs_file_open(ck->dom, num, &f);
+		if (rc == ADVFS_E_OK) {
+			rc = map_store(ck, &f);
+			advfs_file_close(&f);
+		}
+		done(ck, rc, "writing the extent map");
+		keep = keep || rc != ADVFS_E_OK;
+	}
+	return keep;
+}
+
+/*
  * What is about to be freed, but has the tag of a file that is there: one wrong
  * reference can lead around a part of the file, and all that is left makes
  * sense.  Only free what a crash can have left behind.
@@ -4660,6 +4730,8 @@ check_left(struct ck *ck)
 
 	keep = check_missed(ck, false, false);
 	keep = check_missed(ck, true, keep);
+	if (!keep)
+		keep = check_odd(ck);
 
 	left = left_find(ck, &nleft);
 	for (i = 0; i < nleft && !ck->nomem; i++) {

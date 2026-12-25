@@ -485,7 +485,8 @@ now_in_use(const advfs_dom_t *dom)
  * that lead to them, and the names of those.  So nothing leads to something
  * that is not on the disk yet, or not any more.  The journal is last: it is not
  * marked clean before what it was replayed to is on the disk.  After an error
- * the changes stay in memory; what is on the disk is a mix of old and new pages.
+ * the changes stay in memory; what is on the disk is a mix of old and new
+ * pages.
  */
 int
 advfs_dom_commit(advfs_dom_t *dom)
@@ -685,6 +686,15 @@ map_add_entry(advfs_dom_t *dom, advfs_map_t *map, const advfs_cell_ref_t *c,
 		*last_blk = ADVFS_XTNT_TERM;
 		map->last_cell = *c;
 		map->last_idx = idx;
+		if (page > 0)
+			map->odd = "has an extent map that starts behind "
+			    "page 0";
+	} else if (page == map->npages && map->open) {
+		map->odd = "has an extent without pages";
+	} else if (page > map->npages && !map->open &&
+	    blk == ADVFS_XTNT_TERM) {
+		/* The module joins them, and has none at the end */
+		map->odd = "has a hole at the end, or two in a row";
 	}
 	if (page > map->npages) {
 		const advfs_volume_t *v = advfs_dom_vol(dom,
@@ -808,6 +818,8 @@ advfs_map_load(advfs_dom_t *dom, enum advfs_rsv file,
 				return map_fail(map, ADVFS_MAP_CHAIN,
 				    "continues in a mcell with a wrong count");
 			rc = map_add_cell(map, &cur);
+			if (n == 0)
+				map->odd = "has an mcell without extents";
 			for (i = 0; i < n && rc == ADVFS_E_OK; i++)
 				rc = map_add_entry(dom, map, &cur, i,
 				    &xx->bsXA[i], &blk);
@@ -825,6 +837,12 @@ advfs_map_load(advfs_dom_t *dom, enum advfs_rsv file,
 			next.vd = cur.vd;
 		cur = next;
 	}
+	if (map->nent == 0)
+		map->odd = "has an extent map without an entry";
+	else if (map->npages == 0 && (map->last_cell.vd != prim->vd ||
+	    map->last_cell.page != prim->page ||
+	    map->last_cell.cell != prim->cell))
+		map->odd = "has a chain of mcells without a page";
 	if (map->open)
 		return map_fail(map, ADVFS_MAP_END,
 		    "has a last extent without an end");

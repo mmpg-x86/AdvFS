@@ -1511,6 +1511,137 @@ test_two(void)
 	}
 }
 
+/* A map that can be read, but that no module writes, and blocks that nothing
+ * uses: one can be the reason for the other */
+static void
+test_odd(void)
+{
+	static const struct {
+		uint16_t	n;
+		uint32_t	page[2], blk[2];
+		const char	*msg;
+	} odd[] = {
+		{ 0, { 0, 1 }, { BLK + 20U, ADVFS_XTNT_TERM },
+		    "has an extent map without an entry" },
+		{ 2, { 0, 0 }, { BLK + 20U, ADVFS_XTNT_TERM },
+		    "has an extent without pages" },
+		{ 2, { 0, 1 }, { ADVFS_XTNT_TERM, ADVFS_XTNT_TERM },
+		    "has a hole at the end" },
+		{ 2, { 1, 2 }, { BLK + 60U, ADVFS_XTNT_TERM },
+		    "has an extent map that starts behind page 0" },
+	};
+	static const char *const names[] = { "file" };
+	static const uint32_t tags[] = { 20 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	advfs_xtra_xt_t *xx;
+	uint32_t i, k, leak, off;
+	int rc;
+
+	printf("== extent maps that can be shorter than they were\n");
+	for (i = 0; i < 2U * sizeof(odd) / sizeof(odd[0]); i++) {
+		leak = i % 2U;
+		CHECK(sh("cp clean.img o.img") == 0);
+		CHECK(open_dom(&dom, "o.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 5, "file\n", true);
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
+		    sizeof(*xr), NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.xCnt = ADVFS_W16(odd[i / 2U].n);
+		for (k = 0; k < 2; k++) {
+			xr->firstXtnt.bsXA[k].bfPage =
+			    ADVFS_W32(odd[i / 2U].page[k]);
+			xr->firstXtnt.bsXA[k].vdBlk =
+			    ADVFS_W32(odd[i / 2U].blk[k]);
+		}
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, leak != 0);
+		if (odd[i / 2U].blk[0] == BLK + 60U)
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 60U, 1, true);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		if (leak == 0) {
+			CHECK(fsck("--strict o.img") == 0);
+			continue;
+		}
+		CHECK(sh("cp o.img w.img") == 0);
+		CHECK(fsck("-p o.img") == 4);
+		CHECK(strstr(out, odd[i / 2U].msg) != NULL);
+		CHECK(sh("cmp o.img w.img") == 0);
+		CHECK(fsck("-y o.img") == 1);
+		CHECK(strstr(out, "Freed 1 blocks") != NULL);
+		CHECK(fsck("--strict o.img") == 0);
+	}
+	/* An mcell that adds nothing: 0: without an entry, 1: with the end.
+	 * 2: also a file that was deleted in use, whose blocks are free only
+	 * after the first round: they are not from the other one. */
+	for (i = 0; i < 3; i++) {
+		CHECK(sh("cp clean.img o.img") == 0);
+		CHECK(open_dom(&dom, "o.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 5, "file\n", true);
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
+		    sizeof(*xr), NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		if (i > 0)
+			xr->firstXtnt.xCnt = 0;
+		xr->chainVdIndex = ADVFS_W32(1);
+		xr->chainMCId.page = PAGE;
+		xr->chainMCId.cell = 1;
+		memset(&pg.bsMCA[1], 0, sizeof(pg.bsMCA[1]));
+		pg.bsMCA[1].tag = pg.bsMCA[0].tag;
+		off = 0;
+		xx = rec_add(&pg.bsMCA[1], &off, ADVFS_BSR_XTRA_XTNTS,
+		    sizeof(*xx));
+		xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+		xx->xCnt = ADVFS_W16(i > 0 ? 1 : 0);
+		xx->bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		pg.nextfreeMCId.page = PAGE;
+		pg.nextfreeMCId.cell = 2;
+		pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - 2U);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		if (i > 0)
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
+		if (i < 2)
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 60U, 1, true);
+		nlink = 0;
+		if (i == 2)
+			rc |= add_file(&dom, 2, 21, S_IFREG | 0644U, 5,
+			    "gone\n", true);
+		nlink = 1;
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		if (i == 2) {
+			CHECK(fsck("-p o.img") == 1);
+			CHECK(strstr(out, "Freed 1 blocks") != NULL);
+			CHECK(fsck("--strict o.img") == 0);
+			continue;
+		}
+		CHECK(fsck("-p o.img") == 4);
+		CHECK(strstr(out, i == 0 ? "has an mcell without extents" :
+		    "has a chain of mcells without a page") != NULL);
+		CHECK(fsck("-y o.img") == 1);
+		CHECK(fsck("--strict o.img") == 0);
+	}
+	CHECK(sh("cp clean.img o.img") == 0);
+	CHECK(open_dom(&dom, "o.img") == ADVFS_E_OK);
+	CHECK(advfs_sbm_modify(&dom, 1, BLK + 20U, 3, true) == ADVFS_E_OK);
+	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-p o.img") == 1);
+	CHECK(strstr(out, "Freed 3 blocks") != NULL);
+}
+
 /* The free list of a BMT page leads into a file */
 static void
 test_free_list(void)
@@ -1926,6 +2057,7 @@ main(void)
 	test_free_list();
 	test_skip();
 	test_two();
+	test_odd();
 	test_faults();
 	test_cut();
 

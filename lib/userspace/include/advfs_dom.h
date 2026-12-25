@@ -88,6 +88,9 @@ typedef struct advfs_map {
 	bool		 open;		/* the last one has a block */
 	enum advfs_map_err err;
 	const char	*why;		/* the error in words */
+	/* Something that can be read, but that the module does not write: an
+	 * entry can be damaged, and leave blocks out.  NULL: nothing */
+	const char	*odd;
 } advfs_map_t;
 
 struct advfs_ovl;
