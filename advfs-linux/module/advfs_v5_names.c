@@ -503,6 +503,7 @@ static int create_txn(struct v5_txn *t, void *arg)
 	advfs5_file_t *f;
 	uint32_t reuse;
 
+	advfs_v5_txn_keep_reserve(t);
 	if (advfs_v5_new_num(t, vi->set, &vi->file, &reuse, &num))
 		return -EIO;
 	inode->i_generation = reuse;
@@ -764,6 +765,7 @@ static int link_txn(struct v5_txn *t, void *arg)
 {
 	struct names *a = arg;
 
+	advfs_v5_txn_keep_reserve(t);
 	a->worked = false;
 	if (!rec_get(t, &a->r_dir, a->dir) ||
 	    !rec_get(t, &a->r_inode, a->inode) ||
@@ -906,6 +908,9 @@ static int rename_txn(struct v5_txn *t, void *arg)
 	struct v5_rec *r_dir2 = move ? &a->r_dir2 : &a->r_dir;
 	int more = 0, more2 = 0;	/* names of the folders */
 
+	/* If a file goes away, this can free blocks */
+	if (!a->inode2)
+		advfs_v5_txn_keep_reserve(t);
 	a->worked = false;
 	if (!rec_get(t, &a->r_dir, dir) || (move &&
 	    !rec_get(t, &a->r_dir2, dir2)) ||

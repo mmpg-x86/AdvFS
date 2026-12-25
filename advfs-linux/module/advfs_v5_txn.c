@@ -61,6 +61,7 @@ struct v5_txn {
 	uint32_t		nr_map;
 	struct txn_map		map[TXN_MAPS];
 	int64_t			free;		/* more free blocks */
+	bool			keep;		/* the reserve */
 	uint8_t			*scratch;
 
 	/* The size of a file in memory, and what it is after the end */
@@ -498,9 +499,17 @@ static uint32_t find_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
 	uint32_t from, len = 0, first = 0, pass;
 	uint64_t areas, start, area, i;
 	bool any = !goal || goal >= vol->nblk;
+	int64_t room;
 
 	if (t->err)
 		return 0;
+	room = atomic64_read(&vs->free) + t->free - (t->keep ? vol->reserve :
+	    0);
+	if (room <= 0) {
+		advfs_v5_txn_fail(t, -ENOSPC);
+		return 0;
+	}
+	want = min_t(int64_t, want, room);
 	if (any)
 		goal = vol->next_blk < vol->nblk ? vol->next_blk : 0;
 	areas = DIV_ROUND_UP_ULL(vol->nblk, bits);
@@ -536,6 +545,17 @@ static uint32_t find_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
 		vol->next_blk = *blk + len;
 	t->free -= len;
 	return len;
+}
+
+/*
+ * This transaction leaves the reserve alone. Without that, a volume could get so
+ * full that not even a deletion works, which can need a few blocks before it gives
+ * some back. So whatever only makes the filesystem fuller calls this first. Data has
+ * a limit of its own, see fill_txn().
+ */
+void advfs_v5_txn_keep_reserve(struct v5_txn *t)
+{
+	t->keep = true;
 }
 
 /*
@@ -1188,6 +1208,7 @@ static struct v5_txn *txn_begin(struct super_block *sb)
 	t->err = 0;
 	t->nr = t->nr_free = t->nr_map = 0;
 	t->free = 0;
+	t->keep = false;
 	t->grow_cells = false;
 	t->grow_dir = NULL;
 	t->size = NULL;
@@ -1298,7 +1319,7 @@ void advfs_v5_txn_size(struct v5_txn *t, uint64_t *size, uint64_t new_size)
  * first cell of the file has its size. */
 static int grow_file(struct super_block *sb, struct v5_map *map, uint64_t cell,
     const struct advfs5_cell_owner *owner, uint32_t vd, uint32_t magic,
-    uint64_t *blks)
+    uint64_t *blks, bool keep)
 {
 	struct v5_sb *vs = V5_SB(sb);
 	struct advfs5_blk_owner blk = { .file = owner->file,
@@ -1311,6 +1332,7 @@ static int grow_file(struct super_block *sb, struct v5_map *map, uint64_t cell,
 	uint32_t i, want;
 	uint64_t goal = 0;
 
+	t->keep = keep;
 	if (!m)
 		return txn_end(t, 0, NULL, NULL);
 	x.off = *blks;
@@ -1344,7 +1366,8 @@ static int grow_file(struct super_block *sb, struct v5_map *map, uint64_t cell,
 	return txn_end(t, 0, NULL, NULL);
 }
 
-static int txn_grow(struct super_block *sb, bool cells, struct v5_set *set)
+static int txn_grow(struct super_block *sb, bool cells, struct v5_set *set,
+    bool keep)
 {
 	struct v5_vol *vol = V5_SB(sb)->vol[1];
 	struct advfs5_cell_owner owner = {};
@@ -1353,12 +1376,12 @@ static int txn_grow(struct super_block *sb, bool cells, struct v5_set *set)
 		owner.file = ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_CELLS);
 		return grow_file(sb, &vol->cells, advfs5_cell_addr(1,
 		    ADVFS5_FIXED_BLK, ADVFS5_FIXED_CELLS), &owner, 1,
-		    ADVFS5_BLK_CELLS, &vol->cell_blks);
+		    ADVFS5_BLK_CELLS, &vol->cell_blks, keep);
 	}
 	owner.file = ADVFS5_DIRECTORY_FILE(set->num);
 	owner.reuse = set->reuse;
 	return grow_file(sb, &set->dir, set->cell, &owner, 1, ADVFS5_BLK_FILES,
-	    &set->dir_blks);
+	    &set->dir_blks, keep);
 }
 
 /*
@@ -1373,7 +1396,7 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 	struct v5_sb *vs = V5_SB(sb);
 	struct v5_set *set;
 	struct v5_txn *t;
-	bool cells, waited = false;
+	bool cells, keep, waited = false;
 	int err;
 
 	for (;;) {
@@ -1386,9 +1409,10 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 		/* Whoever comes next can use it */
 		cells = t->grow_cells;
 		set = t->grow_dir;
+		keep = t->keep;
 		err = txn_end(t, err, done, arg);
 		if (err == -EAGAIN && (cells || set))
-			err = txn_grow(sb, cells, set);
+			err = txn_grow(sb, cells, set, keep);
 		else if (err != -ENOSPC)
 			return err;
 		if (err == -ENOSPC && !waited && any_busy(vs)) {

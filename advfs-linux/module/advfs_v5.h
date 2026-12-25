@@ -197,6 +197,7 @@ void advfs_v5_txn_exit(struct v5_sb *vs);
  * keeps the error, so that only the result of the last one has to be looked at.
  * What they return stays valid until the end of the transaction.
  */
+void advfs_v5_txn_keep_reserve(struct v5_txn *t);
 uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t vd, uint64_t goal,
     uint32_t want, uint64_t *blk);
 int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
