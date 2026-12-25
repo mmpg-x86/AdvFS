@@ -26,12 +26,22 @@ typedef struct advfs5_map {
 	size_t		 ntree, tree_alloc;
 } advfs5_map_t;
 
+/* The last block of a value, with len bytes of it */
+typedef struct advfs5_tail {
+	uint32_t	 vd, len;
+	uint64_t	 blk;
+} advfs5_tail_t;
+
 /* A bit for each block of a volume, or for each cell */
 typedef struct advfs5_seen {
 	uint8_t		*meta[ADVFS5_MAX_VD + 1];	/* blocks of metadata,
 					 * damaged ones too */
 	uint8_t		*value[ADVFS5_MAX_VD + 1];	/* with values of
-					 * attributes or targets of links */
+					 * attributes whose checksum is right */
+	advfs5_tail_t	*tail;		/* where those end */
+	size_t		 ntail, tail_alloc;
+	uint64_t	 nother;	/* values and targets of links with
+					 * blocks that can be anything */
 	uint8_t		*more[ADVFS5_MAX_VD + 1];	/* cells where a list
 					 * of the blocks of a value goes on */
 	uint64_t	 nmore[ADVFS5_MAX_VD + 1];	/* cells that have a

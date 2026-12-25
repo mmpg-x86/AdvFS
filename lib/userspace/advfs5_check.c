@@ -224,17 +224,41 @@ mark_map(struct check *ck, const advfs5_map_t *map, const char *who)
 	return n + map->ntree;
 }
 
-/* These blocks have a value or a target */
+/* The n pieces at e have a value of len bytes, and all of them were read */
 static void
-see_values(struct check *ck, const struct advfs5_extent *x)
+see_value(struct check *ck, const advfs5_extent_t *e, uint32_t n, uint32_t len)
 {
-	const advfs5_dev_t *v = ck->fs.vol[x->vd];
-	uint64_t i;
+	const uint32_t size = ck->fs.blk_size;
+	advfs5_seen_t *seen = ck->fs.seen;
+	advfs5_tail_t *t;
+	uint64_t at, blk, k;
+	uint32_t i;
 
-	if (ck->fs.seen == NULL || v == NULL || x->unwritten)
+	if (seen == NULL || n == 0 || len == 0)
 		return;
-	for (i = x->blk; i < v->nblk && i - x->blk < x->len; i++)
-		ck->fs.seen->value[x->vd][i / 8U] |= (uint8_t)(1U << i % 8U);
+	if (seen->ntail == seen->tail_alloc) {
+		t = realloc(seen->tail, (2U * seen->tail_alloc + 64U) *
+		    sizeof(*t));
+		if (t == NULL) {
+			ck->rc = ADVFS_E_NOMEM;
+			return;
+		}
+		seen->tail = t;
+		seen->tail_alloc = 2U * seen->tail_alloc + 64U;
+	}
+	t = &seen->tail[seen->ntail++];
+	for (i = 0; i < n; i++) {
+		at = ADVFS_R64(e[i].at) & ADVFS5_EXT_ADDR;
+		for (k = 0; k < ADVFS_R64(e[i + 1U].off) - ADVFS_R64(e[i].off);
+		    k++) {
+			blk = advfs5_addr_blk(at) + k;
+			seen->value[advfs5_addr_vd(at)][blk / 8U] |=
+			    (uint8_t)(1U << blk % 8U);
+			t->vd = advfs5_addr_vd(at);
+			t->blk = blk;
+		}
+	}
+	t->len = (len - 1U) % size + 1U;
 }
 
 /* The list of an attribute goes on in this cell, which was read */
@@ -490,11 +514,12 @@ attr_blocks(struct check *ck, const struct attr *a, const char *who)
 		    x.len > blks - done) {
 			err(ck, "%s: wrong list of the blocks of an attribute",
 			    who);
+			if (ck->fs.seen != NULL)
+				ck->fs.seen->nother++;
 			free(e);
 			return done;
 		}
 		mark(ck, x.vd, x.blk, x.len, who);
-		see_values(ck, &x);
 		for (k = 0; ok && k < x.len; k++) {
 			ok = fine(ck, advfs5_fs_raw(&ck->fs, x.vd, x.blk + k,
 			    ck->buf), who);
@@ -505,13 +530,20 @@ attr_blocks(struct check *ck, const struct attr *a, const char *who)
 		}
 		done += x.len;
 	}
-	free(e);
-	if (ok && done != blks)
+	if (ok && done != blks) {
 		err(ck, "%s: an attribute has %" PRIu64 " blocks, and not %"
 		    PRIu64, who, done, blks);
-	else if (ok && advfs5_crc32c(ck->value, a->len) != a->crc)
+		ok = false;
+	} else if (ok && advfs5_crc32c(ck->value, a->len) != a->crc) {
 		err(ck, "%s: the value of an attribute has a wrong checksum",
 		    who);
+		ok = false;
+	}
+	if (ok)
+		see_value(ck, e, n, a->len);
+	else if (ck->fs.seen != NULL)
+		ck->fs.seen->nother++;
+	free(e);
 	return done;
 }
 
@@ -684,7 +716,6 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		.fileset = s->num, .file = num, .reuse = file->reuse,
 	};
 	uint64_t blks, n, data = 0, size;
-	size_t i;
 	const advfs5_file_t *f;
 	advfs5_map_t map;
 	advfs5_cell_t c;
@@ -712,10 +743,9 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 
 	ok = fine(ck, advfs5_fs_map(&ck->fs, &c, &map), who);
 	n = mark_map(ck, &map, who);
-	for (i = 0; file->type == ADVFS5_FT_LNK && i < map.n; i++) {
-		if (map.x[i].vd != 0)
-			see_values(ck, &map.x[i]);
-	}
+	/* No module writes a target like this, and nothing can check it */
+	if (file->type == ADVFS5_FT_LNK && map.n > 0 && ck->fs.seen != NULL)
+		ck->fs.seen->nother++;
 	n += check_chain(ck, &c, &data, who);
 	if (ok && blks != n)
 		err(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
@@ -2160,6 +2190,7 @@ advfs5_seen_free(advfs5_seen_t *seen)
 		free(seen->value[vd]);
 		free(seen->more[vd]);
 	}
+	free(seen->tail);
 	memset(seen, 0, sizeof(*seen));
 }
 

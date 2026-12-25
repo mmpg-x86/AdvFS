@@ -21,7 +21,9 @@
  *
  * Without scramble all of that is as it is on the volume, with the log.  So the
  * contents of tiny files, values of attributes and targets of links are there,
- * and the check says the same about the images as about the volumes.
+ * and the check says the same about the images as about the volumes.  But blocks
+ * and pages of the log whose checksum is wrong are left out, as they can have
+ * the contents of files or what was on the drive before.
  *
  * With scramble the log is replayed first, and is empty then.  Names get other
  * characters, the same for the same name.  Contents of tiny files, targets of

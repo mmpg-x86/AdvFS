@@ -1537,15 +1537,20 @@ dumps(int line, size_t n)
 	char copy[64], args[80];
 	advfs5_check_res_t was;
 	struct stat a, b;
-	int rc;
+	int rc, left;
 
 	rc = check();
 	was = res;
 	strcpy(want, out);
 	snprintf(copy, sizeof(copy), "%s.dump", path);
 	snprintf(args, sizeof(args), "metadump -n %s", copy);
-	if (run(ADVFSDB_PATH, "", args) != (rc != ADVFS_E_OK || was.nerr > 0 ||
-	    was.missing) || check_at(copy) != rc || strcmp(want, out) != 0 ||
+	left = run(ADVFSDB_PATH, "", args);
+	if (left == 1 && strstr(out, "are left out") != NULL) {
+		/* A damaged block, so something is wrong with both */
+		CHECK(was.nerr + was.nfix > 0);
+		CHECK(check_at(copy) != ADVFS_E_OK || res.nerr + res.nfix > 0);
+	} else if (left != (rc != ADVFS_E_OK || was.nerr > 0 || was.missing) ||
+	    check_at(copy) != rc || strcmp(want, out) != 0 ||
 	    memcmp(&was, &res, sizeof(was)) != 0) {
 		printf("FAIL: line %d: blocks of %u, damage %zu: the copy "
 		    "gives\n%s\nand not\n%s\n", line, bs, n, out, want);
@@ -1942,6 +1947,108 @@ same_header(void)
 
 	CHECK(pread(fd, &h, sizeof(h), (off_t)ADVFS5_HDR_POS) ==
 	    (ssize_t)sizeof(h) && memcmp(&h, &hdr, sizeof(h)) == 0);
+}
+
+#define SECRET	"old contents of the drive"
+
+static void
+secret(uint64_t pos)
+{
+	CHECK(pwrite(fd, SECRET, sizeof(SECRET), (off_t)pos) ==
+	    (ssize_t)sizeof(SECRET));
+}
+
+/* A plain copy, where nothing may be of a file or of a time before.  It returns
+ * how the copy of it went, and that of the check is in res. */
+static int
+plain(int line)
+{
+	char copy[64], args[80];
+	int rc;
+
+	snprintf(copy, sizeof(copy), "%s.dump", path);
+	snprintf(args, sizeof(args), "metadump -n %s", copy);
+	rc = run(ADVFSDB_PATH, "", args);
+	if (has(copy, SECRET, sizeof(SECRET) - 1U)) {
+		printf("FAIL: line %d: blocks of %u: the copy has old "
+		    "contents\n", line, bs);
+		nfail++;
+	}
+	CHECK(check_at(copy) == ADVFS_E_OK);
+	(void)unlink(copy);
+	return rc;
+}
+
+static void
+secrets(void)
+{
+	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
+	const uint64_t log = ADVFS_R64(hdr.log_blk) * bs;
+	uint8_t *mem = calloc(1, len);
+	const uint64_t at[] = { bitmap, summary, files, files + 1U, root,
+	    cells + 1U, ADVFS_R64(hdr.meta_copy), new + B_TREE,
+	    new + B_FOLDER };
+	advfs5_hdr_t h = hdr;
+	uint8_t page[512];
+	uint32_t i;
+
+	CHECK(mem != NULL);
+	if (mem == NULL)
+		return;
+	/* Behind the header, the value and an anchor, and in the ring */
+	secret(ADVFS5_HDR_POS + 600U);
+	secret(ADVFS5_HDR_NEAR_POS + 600U);
+	secret((new + B_VALUE) * bs + VALUE_LEN);
+	secret(log + 600U);
+	secret(log + ADVFS_R64(hdr.log_blk_cnt) * bs / 2U);
+	CHECK(plain(__LINE__) == 0 && res.nerr + res.nfix == 0);
+	/* In the place of an anchor */
+	for (i = 0; i < 2U; i++) {
+		const uint64_t a = i == 0 ? log : log +
+		    ADVFS_R64(hdr.log_blk_cnt) * bs - ADVFS_R32(hdr.align_size);
+
+		CHECK(pread(fd, page, sizeof(page), (off_t)a) == 512);
+		secret(a);
+		CHECK(plain(__LINE__) == 1);
+		CHECK(pwrite(fd, page, sizeof(page), (off_t)a) == 512);
+	}
+	keep(mem, false);
+
+	/* Only the log has the block, and a file was in its place */
+	log_tiny("HELLO");
+	secret((cells + 2U) * bs);
+	secret((cells + 2U) * bs + 300U);
+	CHECK(plain(__LINE__) == 0 && res.nerr + res.nfix == 0 && res.replay);
+	keep(mem, true);
+	log_tiny("hello");
+	FSCK("-p", 0, "the log was replayed.\n");
+	keep(mem, false);
+
+	for (i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+		secret(at[i] * bs);
+		secret(at[i] * bs + 300U);
+		CHECK(plain(__LINE__) == 1);
+		keep(mem, true);
+	}
+	/* The value itself */
+	secret((new + B_VALUE) * bs + 100U);
+	CHECK(plain(__LINE__) == 1 && res.nerr > 0);
+	keep(mem, true);
+	/* The header leads to the contents of a file */
+	secret((new + B_DATA) * bs);
+	h.meta_blk = ADVFS_W64(new + B_DATA);
+	put_hdrs(&h, true);
+	CHECK(plain(__LINE__) == 1);
+	put_hdrs(&hdr, true);
+	keep(mem, true);
+	/* Something else is in the place of a header */
+	CHECK(pread(fd, page, sizeof(page), (off_t)ADVFS5_HDR_NEAR_POS) == 512);
+	secret(ADVFS5_HDR_NEAR_POS);
+	CHECK(plain(__LINE__) == 1);
+	CHECK(pwrite(fd, page, sizeof(page), (off_t)ADVFS5_HDR_NEAR_POS) ==
+	    512);
+	good(__LINE__);
+	free(mem);
 }
 
 /* fsck with these arguments writes nothing to what keep() knows */
@@ -3150,6 +3257,7 @@ main(void)
 		headers();
 		show();
 		fsck();
+		secrets();
 		space();
 		log_tiny("order");
 		leaked();

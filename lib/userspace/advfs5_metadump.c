@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "advfs/advfs_errno.h"
+#include "advfs/ods5_log.h"
 #include "advfs/ods_endian.h"
 #include "advfs5_check.h"
 #include "advfs5_crc.h"
@@ -25,7 +26,7 @@
 #include "advfs_io_posix.h"
 #include "advfs_scramble.h"
 
-#define HDR_LEN		4096U		/* that is written for a header */
+#define HDR_LEN		4096U		/* that has to fit for a header */
 
 struct md5 {
 	advfs5_view_t	 fs;
@@ -241,38 +242,65 @@ put(int fd, uint64_t pos, const void *p, size_t len)
 	return true;
 }
 
-/* A part that is no block of metadata, as it is */
 static bool
-copy(struct md5 *md, const advfs5_dev_t *v, int fd, uint64_t pos, size_t len)
+is_zero(const uint8_t *p, size_t len)
 {
-	uint8_t page[HDR_LEN];
-	const int err = advfs5_vol_pread(v, pos, page, len);
-
-	if (err == 0)
-		return put(fd, pos, page, len);
-	fprintf(md->log, "Volume %u, byte %" PRIu64 " cannot be read.\n",
-	    v->vd, pos);
-	md->bad = true;
-	return true;
+	while (len > 0 && p[len - 1U] == 0)
+		len--;
+	return len == 0;
 }
 
 static bool
 put_headers(struct md5 *md, const advfs5_dev_t *v, int fd)
 {
-	const uint64_t pos[] = { ADVFS5_HDR_POS, ADVFS5_HDR_NEAR_POS,
-	    ADVFS_R64(v->h->far_pos) };
-	/* What follows the header can be anything */
-	const size_t len = md->scramble ? sizeof(advfs5_hdr_t) : HDR_LEN;
+	const advfs5_copy_t *c;
 	uint32_t i;
 
-	for (i = 0; i < 3U; i++) {
-		if (pos[i] == 0 || pos[i] > v->hdrs.size - HDR_LEN ||
-		    (md->scramble && v->hdrs.copy[i].state != ADVFS5_HDR_OK))
+	for (i = 0; i < ADVFS5_COPIES; i++) {
+		c = &v->hdrs.copy[i];
+		if (c->pos == 0 || c->pos > v->hdrs.size - HDR_LEN)
 			continue;
-		if (!copy(md, v, fd, pos[i], len))
+		if (c->err != 0) {
+			fprintf(md->log, "Volume %u, byte %" PRIu64 " cannot "
+			    "be read.\n", v->vd, c->pos);
+			md->bad = true;
+			continue;
+		}
+		/* One that is damaged can still show how that happened, but
+		 * without its magic number it can be anything */
+		if (md->scramble ? c->state != ADVFS5_HDR_OK :
+		    c->state == ADVFS5_HDR_NONE) {
+			md->nleft += !is_zero((const uint8_t *)&c->h,
+			    sizeof(c->h));
+			continue;
+		}
+		/* What follows it can be anything */
+		if (!put(fd, c->pos, &c->h, sizeof(c->h)))
 			return false;
 	}
 	return true;
+}
+
+/* The bytes of the log at p that are not from a time before the log: an anchor,
+ * or a whole page of the ring */
+static size_t
+log_part(const advfs5_dev_t *v, const uint8_t *p)
+{
+	const advfs5_anchor_t *a = (const void *)p;
+	const advfs5_logpg_t *pg = (const void *)p;
+
+	if (ADVFS_R32(a->magic) == ADVFS5_ANCHOR_MAGIC &&
+	    memcmp(a->meta_uuid, v->h->meta_uuid, sizeof(a->meta_uuid)) == 0 &&
+	    ADVFS_R32(a->crc32c) == advfs5_crc32c(a, offsetof(advfs5_anchor_t,
+	    crc32c)))
+		return sizeof(*a);
+	if (ADVFS_R32(pg->magic) == ADVFS5_LOGPG_MAGIC &&
+	    memcmp(pg->meta_uuid, v->h->meta_uuid,
+	    sizeof(pg->meta_uuid)) == 0 && ADVFS_R32(pg->crc32c) ==
+	    advfs5_crc32c_hole(p, ADVFS5_LOG_PGSZ, offsetof(advfs5_logpg_t,
+	    crc32c)))
+		return ADVFS5_LOG_PGSZ;
+	return 0;
 }
 
 static bool
@@ -280,13 +308,69 @@ put_log(struct md5 *md, const advfs5_dev_t *v, int fd)
 {
 	const uint64_t pos = ADVFS_R64(v->h->log_blk) << v->blk_bits;
 	const uint64_t len = ADVFS_R64(v->h->log_blk_cnt) << v->blk_bits;
+	const uint64_t last = advfs5_log_anchor_off(&md->fs.jrnl.geo, 1);
+	uint8_t page[ADVFS5_LOG_PGSZ];
 	uint64_t i;
+	size_t n;
 
-	for (i = 0; v->vd == 1 && !md->scramble && i < len; i += HDR_LEN) {
-		if (!copy(md, v, fd, pos + i, HDR_LEN))
+	for (i = 0; v->vd == 1 && !md->scramble && i < len; i += sizeof(page)) {
+		if (advfs5_vol_pread(v, pos + i, page, sizeof(page)) != 0) {
+			fprintf(md->log, "Volume %u, byte %" PRIu64 " cannot "
+			    "be read.\n", v->vd, pos + i);
+			md->bad = true;
+			continue;
+		}
+		/* mkfs does not clear the ring, so other pages are normal, but
+		 * not in the places of the anchors */
+		n = log_part(v, page);
+		if (n == 0 && (i == 0 || i == last) &&
+		    !is_zero(page, sizeof(page)))
+			md->nleft++;
+		if (!put(fd, pos + i, page, n))
 			return false;
 	}
 	return true;
+}
+
+static int
+tail_cmp(const void *pa, const void *pb)
+{
+	const advfs5_tail_t *a = pa, *b = pb;
+
+	if (a->vd != b->vd)
+		return a->vd < b->vd ? -1 : 1;
+	return a->blk < b->blk ? -1 : a->blk > b->blk;
+}
+
+/* What follows the value in its last block can be anything */
+static void
+clear_tail(struct md5 *md, uint32_t vd, uint64_t blk)
+{
+	const advfs5_tail_t key = { .vd = vd, .blk = blk }, *t;
+
+	t = md->seen.ntail == 0 ? NULL : bsearch(&key, md->seen.tail,
+	    md->seen.ntail, sizeof(key), tail_cmp);
+	if (t != NULL)
+		memset(md->buf + t->len, 0, md->fs.blk_size - t->len);
+}
+
+/* Whether block blk of the volume, which is in md->buf, is what the check has
+ * found in it.  What is in its place can be the contents of a file if it is
+ * damaged, or if only the log has the metadata. */
+static bool
+plain_blk(struct md5 *md, const advfs5_dev_t *v, uint64_t blk, bool meta)
+{
+	if (meta && advfs5_blk_check(md->buf, v->blk_size, v->h->meta_uuid,
+	    advfs5_addr(v->vd, blk), NULL) == ADVFS5_BLK_OK)
+		return true;
+	if (is_set(md->seen.value[v->vd], blk)) {
+		clear_tail(md, v->vd, blk);
+		return true;
+	}
+	if (advfs5_jrnl_find(&md->fs.jrnl, v->vd, blk) == NULL &&
+	    !is_zero(md->buf, v->blk_size))
+		md->nleft++;
+	return false;
 }
 
 /* Block blk of the volume.  False only if it could not be written. */
@@ -304,6 +388,8 @@ put_blk(struct md5 *md, const advfs5_dev_t *v, int fd, uint64_t blk,
 		md->bad = true;
 		return true;
 	}
+	if (!md->scramble && !plain_blk(md, v, blk, meta))
+		return true;
 	if (md->scramble && (!meta || !scramble_blk(md, v->vd, blk))) {
 		md->nleft += meta;
 		return true;
@@ -424,9 +510,13 @@ dump(struct md5 *md, const advfs5_dev_t *vol, uint32_t nvol, char *const out[])
 	uint32_t i, done;
 	int rc = ADVFS_E_OK;
 
-	if (!md->scramble)
+	if (!md->scramble) {
 		advfs5_jrnl_each(j, see_logged, md);
-	else if (j->state != ADVFS5_LOG_OK || j->replay != ADVFS5_LOG_OK) {
+		if (md->seen.ntail > 0)
+			qsort(md->seen.tail, md->seen.ntail,
+			    sizeof(*md->seen.tail), tail_cmp);
+		md->nleft += md->seen.nother;
+	} else if (j->state != ADVFS5_LOG_OK || j->replay != ADVFS5_LOG_OK) {
 		fprintf(md->log, "The log cannot be used, and it is left "
 		    "out.\n");
 		md->bad = true;
