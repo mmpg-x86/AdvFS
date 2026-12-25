@@ -687,6 +687,44 @@ advfs5_cell_t *advfs_v5_txn_cell(struct v5_txn *t, uint64_t addr,
 	return NULL;
 }
 
+/* The same, to look at it: a copy of the cell, with what this transaction has
+ * changed in it */
+int advfs_v5_txn_read_cell(struct v5_txn *t, uint64_t addr,
+    const struct advfs5_cell_owner *owner, advfs5_cell_t *c)
+{
+	struct v5_sb *vs = V5_SB(t->sb);
+	struct advfs5_cell_pos pos;
+	const advfs5_cell_t *mine;
+	struct advfs5_extent x;
+	struct v5_vol *vol;
+	int i = -1, err = 0;
+
+	if (t->err)
+		return t->err;
+	if (advfs5_cell_pos(vs->blk_size, addr, &pos) && vs->vol[pos.vd]) {
+		vol = vs->vol[pos.vd];
+		if (pos.blk == ADVFS5_FIXED_BLK) {
+			i = txn_find(t, pos.vd, vol->meta_blk);
+		} else {
+			err = advfs_v5_lookup(t->sb, &vol->cells, pos.blk, &x);
+			if (!err && x.vd)
+				i = txn_find(t, x.vd, x.blk + pos.blk - x.off);
+		}
+	}
+	if (i >= 0) {
+		mine = advfs_v5_txn_cell(t, addr, owner);
+		if (mine)
+			*c = *mine;
+	} else {
+		/* This reports a wrong address */
+		if (!err)
+			err = advfs_v5_read_cell(t->sb, addr, owner, c);
+		if (err)
+			advfs_v5_txn_fail(t, err);
+	}
+	return t->err;
+}
+
 /* The next block of a file with maps whose bit is clear, from *pos on. False if
  * there is none before end. */
 static bool find_room(struct v5_txn *t, struct v5_map *map,

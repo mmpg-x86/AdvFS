@@ -25,15 +25,7 @@
 			    sizeof(advfs5_part_t))
 #define DATA_MORE	(ADVFS5_CELL_ROOM - 8 - sizeof(advfs5_part_t))
 
-/* The record of a file, and what it is after the transaction */
-struct v5_rec {
-	struct inode	*inode;
-	advfs5_file_t	*f;
-	advfs5_file_t	after;
-	bool		contents;	/* mtime has changed */
-};
-
-static struct advfs5_cell_owner file_owner(struct inode *inode)
+struct advfs5_cell_owner advfs_v5_file_owner(struct inode *inode)
 {
 	return (struct advfs5_cell_owner){
 		.fileset = V5_I(inode)->set->num, .file = V5_I(inode)->file,
@@ -47,7 +39,7 @@ static struct advfs5_cell_owner file_owner(struct inode *inode)
 /* The record in the first cell, to change it */
 advfs5_file_t *advfs_v5_txn_file(struct v5_txn *t, struct inode *inode)
 {
-	const struct advfs5_cell_owner owner = file_owner(inode);
+	const struct advfs5_cell_owner owner = advfs_v5_file_owner(inode);
 	advfs5_cell_t *c = advfs_v5_txn_cell(t, V5_I(inode)->cell, &owner);
 
 	return c ? (advfs5_file_t *)advfs5_cellrec_find(c, ADVFS5_CR_FILE) :
@@ -94,7 +86,7 @@ void advfs_v5_rec_from_inode(advfs5_file_t *f, struct inode *inode)
 	f->change = ADVFS_W64(ADVFS_R64(f->change) + 1);
 }
 
-static bool rec_get(struct v5_txn *t, struct v5_rec *r, struct inode *inode)
+bool advfs_v5_rec_get(struct v5_txn *t, struct v5_rec *r, struct inode *inode)
 {
 	r->inode = inode;
 	r->f = advfs_v5_txn_file(t, inode);
@@ -103,7 +95,7 @@ static bool rec_get(struct v5_txn *t, struct v5_rec *r, struct inode *inode)
 	return r->f;
 }
 
-static void rec_time(struct v5_rec *r, struct timespec64 now, bool contents)
+void advfs_v5_rec_time(struct v5_rec *r, struct timespec64 now, bool contents)
 {
 	advfs5_file_t *f = r->f;
 
@@ -138,7 +130,7 @@ static int folder_nlink(struct v5_txn *t, struct v5_rec *r, int more)
 
 /* The transaction has worked, and another one cannot change the file before this
  * is done. The caller need not have the lock of the inode. */
-static void rec_done(struct v5_rec *r)
+void advfs_v5_rec_done(struct v5_rec *r)
 {
 	struct inode *inode = r->inode;
 	const advfs5_file_t *f = &r->after;
@@ -176,7 +168,7 @@ static void *folder_grow(struct v5_txn *t, struct v5_rec *dir,
 {
 	struct super_block *sb = dir->inode->i_sb;
 	struct v5_sb *vs = V5_SB(sb);
-	const struct advfs5_cell_owner cell = file_owner(dir->inode);
+	const struct advfs5_cell_owner cell = advfs_v5_file_owner(dir->inode);
 	struct v5_inode *vi = V5_I(dir->inode);
 	struct advfs5_extent x = { .vd = 1, .len = 1 }, last;
 	struct advfs5_blk_owner owner;
@@ -453,6 +445,8 @@ struct create {
 	uint32_t		link_len;
 	struct v5_rec		dir_rec, rec;
 	uint64_t		work;
+	struct v5_attr		*attrs;
+	bool			evm;
 };
 
 static bool put_data(advfs5_cell_t *c, const char *data, uint32_t off,
@@ -470,7 +464,7 @@ static bool put_data(advfs5_cell_t *c, const char *data, uint32_t off,
 
 static int put_link(struct v5_txn *t, struct create *a, advfs5_cell_t *c)
 {
-	struct advfs5_cell_owner owner = file_owner(a->inode);
+	struct advfs5_cell_owner owner = advfs_v5_file_owner(a->inode);
 	uint32_t off, len = min_t(uint32_t, a->link_len, DATA_FIRST);
 	uint64_t addr;
 
@@ -501,7 +495,9 @@ static int create_txn(struct v5_txn *t, void *arg)
 	advfs5_filenum_t *num;
 	advfs5_cell_t *c;
 	advfs5_file_t *f;
+	const struct v5_attr *attr;
 	uint32_t reuse;
+	int err;
 
 	advfs_v5_txn_keep_reserve(t);
 	if (advfs_v5_new_num(t, vi->set, &vi->file, &reuse, &num))
@@ -511,7 +507,7 @@ static int create_txn(struct v5_txn *t, void *arg)
 	vi->map.owner = (struct advfs5_blk_owner){
 		.magic = ADVFS5_BLK_TREE, .fileset = vi->set->num,
 		.file = vi->file, .reuse = reuse };
-	owner = file_owner(inode);
+	owner = advfs_v5_file_owner(inode);
 	c = advfs_v5_new_cell(t, 1, &owner, &vi->cell);
 	if (!c)
 		return -EIO;
@@ -533,15 +529,20 @@ static int create_txn(struct v5_txn *t, void *arg)
 	a->rec.f = f;
 	if (a->link && put_link(t, a, c))
 		return -EIO;
+	for (attr = a->attrs; attr; attr = attr->next) {
+		err = advfs_v5_add_attr(t, inode, attr);
+		if (err)
+			return err;
+	}
 	if (S_ISDIR(inode->i_mode) && !folder_grow(t, &a->rec, dir))
 		return -EIO;
 	if (advfs_v5_txn_count(t, vi->set, 1, 0))
 		return -EIO;
 	if (a->name) {
-		if (!rec_get(t, &a->dir_rec, dir) ||
+		if (!advfs_v5_rec_get(t, &a->dir_rec, dir) ||
 		    name_add(t, &a->dir_rec, a->name, inode))
 			return -EIO;
-		rec_time(&a->dir_rec, inode_get_ctime(inode), true);
+		advfs_v5_rec_time(&a->dir_rec, inode_get_ctime(inode), true);
 		if (S_ISDIR(inode->i_mode))
 			rec_nlink(a->dir_rec.f, 1);
 		a->dir_rec.after = *a->dir_rec.f;
@@ -556,7 +557,7 @@ static void create_done(void *arg)
 {
 	struct create *a = arg;
 
-	rec_done(&a->dir_rec);
+	advfs_v5_rec_done(&a->dir_rec);
 	V5_I(a->inode)->set->files++;
 }
 
@@ -567,17 +568,19 @@ static int force_if_sync(struct inode *a, struct inode *b)
 	return advfs_log5_force(&V5_SB(a->i_sb)->log);
 }
 
-/* Access lists cannot be written yet, and must not be left out */
-static int check_acl(struct inode *dir, umode_t *mode)
+/* The attributes that a new file has from the start */
+static int first_attrs(struct create *a, struct posix_acl *def,
+    struct posix_acl *acl)
 {
-	struct posix_acl *def = NULL, *acl = NULL;
-	int err;
+	int err = 0;
 
-	err = posix_acl_create(dir, mode, &def, &acl);
-	if (!err && (def || acl))
-		err = -EOPNOTSUPP;
-	posix_acl_release(def);
-	posix_acl_release(acl);
+	if (def)
+		err = advfs_v5_new_acl(&a->attrs, def, ACL_TYPE_DEFAULT);
+	if (!err && acl)
+		err = advfs_v5_new_acl(&a->attrs, acl, ACL_TYPE_ACCESS);
+	if (!err)
+		err = advfs_v5_new_security(&a->attrs, a->inode, a->dir,
+		    a->name, &a->evm);
 	return err;
 }
 
@@ -586,6 +589,7 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 {
 	struct create *a;
 	struct super_block *sb = dir->i_sb;
+	struct posix_acl *def = NULL, *acl = NULL;
 	struct v5_inode *vi;
 	struct inode *inode;
 	int err;
@@ -600,7 +604,7 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 	if (name && advfs_v5_index_make(dir))
 		return ERR_PTR(-EINTR);
 	if (!S_ISLNK(mode)) {
-		err = check_acl(dir, &mode);
+		err = posix_acl_create(dir, &mode, &def, &acl);
 		if (err)
 			return ERR_PTR(err);
 	}
@@ -608,7 +612,8 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 	inode = a ? new_inode(sb) : NULL;
 	if (!inode) {
 		kfree(a);
-		return ERR_PTR(-ENOMEM);
+		err = -ENOMEM;
+		goto out_acl;
 	}
 	vi = V5_I(inode);
 	inode_init_owner(idmap, inode, dir, mode);
@@ -633,7 +638,10 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 		err = 0;
 	}
 	if (!err)
+		err = first_attrs(a, def, acl);
+	if (!err)
 		err = advfs_v5_run(sb, create_txn, create_done, a);
+	advfs_v5_free_attrs(a->attrs);
 	if (err) {
 		/* There is nothing of it on the disk */
 		vi->file = 0;
@@ -641,7 +649,7 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 		make_bad_inode(inode);
 		iput(inode);
 		kfree(a);
-		return ERR_PTR(err);
+		goto out_acl;
 	}
 	if (!advfs_v5_fill_file(inode, &a->rec.after)) {
 		WARN_ON_ONCE(1);
@@ -650,19 +658,28 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 		advfs_v5_set_link(inode);
 		vi->work = a->work;
 		cache_no_acl(inode);
+		if (def)
+			set_cached_acl(inode, ACL_TYPE_DEFAULT, def);
+		if (acl)
+			set_cached_acl(inode, ACL_TYPE_ACCESS, acl);
 		if (advfs_v5_insert(inode)) {
 			/* Its number was free a moment ago */
 			WARN_ON_ONCE(1);
 			err = -EIO;
 		}
 	}
+	if (!err && a->evm && advfs_v5_new_evm(inode, dir, name))
+		advfs_err(sb, "file %llu of %s has no checksum for EVM\n",
+		    vi->file, vi->set->name);
 	if (err) {
 		make_bad_inode(inode);
 		iput(inode);
-		inode = ERR_PTR(err);
 	}
 	kfree(a);
-	return inode;
+out_acl:
+	posix_acl_release(def);
+	posix_acl_release(acl);
+	return err ? ERR_PTR(err) : inode;
 }
 
 static int create_named(advfs_idmap_t *idmap, struct inode *dir,
@@ -755,10 +772,10 @@ static void names_done(void *arg)
 
 	if (a->worked)
 		V5_I(a->inode2 ? a->inode2 : a->inode)->work = a->work;
-	rec_done(&a->r_dir);
-	rec_done(&a->r_dir2);
-	rec_done(&a->r_inode);
-	rec_done(&a->r_inode2);
+	advfs_v5_rec_done(&a->r_dir);
+	advfs_v5_rec_done(&a->r_dir2);
+	advfs_v5_rec_done(&a->r_inode);
+	advfs_v5_rec_done(&a->r_inode2);
 }
 
 static int link_txn(struct v5_txn *t, void *arg)
@@ -767,8 +784,8 @@ static int link_txn(struct v5_txn *t, void *arg)
 
 	advfs_v5_txn_keep_reserve(t);
 	a->worked = false;
-	if (!rec_get(t, &a->r_dir, a->dir) ||
-	    !rec_get(t, &a->r_inode, a->inode) ||
+	if (!advfs_v5_rec_get(t, &a->r_dir, a->dir) ||
+	    !advfs_v5_rec_get(t, &a->r_inode, a->inode) ||
 	    name_add(t, &a->r_dir, a->name, a->inode))
 		return -EIO;
 	/* O_TMPFILE, which gets its first name */
@@ -779,8 +796,8 @@ static int link_txn(struct v5_txn *t, void *arg)
 		a->r_inode.f->parent_reuse = ADVFS_W32(a->dir->i_generation);
 	}
 	rec_nlink(a->r_inode.f, 1);
-	rec_time(&a->r_inode, a->now, false);
-	rec_time(&a->r_dir, a->now, true);
+	advfs_v5_rec_time(&a->r_inode, a->now, false);
+	advfs_v5_rec_time(&a->r_dir, a->now, true);
 	a->r_dir.after = *a->r_dir.f;
 	a->r_inode.after = *a->r_inode.f;
 	return 0;
@@ -830,7 +847,7 @@ static int lose_name(struct v5_txn *t, struct names *a, struct v5_rec *r)
 		r->f->nlink = 0;
 	else if (r->f->nlink)
 		rec_nlink(r->f, -1);
-	rec_time(r, a->now, false);
+	advfs_v5_rec_time(r, a->now, false);
 	r->after = *r->f;
 	if (r->f->nlink)
 		return 0;
@@ -843,13 +860,13 @@ static int unlink_txn(struct v5_txn *t, void *arg)
 	struct names *a = arg;
 
 	a->worked = false;
-	if (!rec_get(t, &a->r_dir, a->dir) ||
-	    !rec_get(t, &a->r_inode, a->inode) ||
+	if (!advfs_v5_rec_get(t, &a->r_dir, a->dir) ||
+	    !advfs_v5_rec_get(t, &a->r_inode, a->inode) ||
 	    name_remove(t, a->dir, a->name))
 		return -EIO;
 	if (S_ISDIR(a->inode->i_mode) && folder_nlink(t, &a->r_dir, -1))
 		return -EIO;
-	rec_time(&a->r_dir, a->now, true);
+	advfs_v5_rec_time(&a->r_dir, a->now, true);
 	a->r_dir.after = *a->r_dir.f;
 	return lose_name(t, a, &a->r_inode);
 }
@@ -912,10 +929,10 @@ static int rename_txn(struct v5_txn *t, void *arg)
 	if (!a->inode2)
 		advfs_v5_txn_keep_reserve(t);
 	a->worked = false;
-	if (!rec_get(t, &a->r_dir, dir) || (move &&
-	    !rec_get(t, &a->r_dir2, dir2)) ||
-	    !rec_get(t, &a->r_inode, a->inode) ||
-	    (a->inode2 && !rec_get(t, &a->r_inode2, a->inode2)))
+	if (!advfs_v5_rec_get(t, &a->r_dir, dir) || (move &&
+	    !advfs_v5_rec_get(t, &a->r_dir2, dir2)) ||
+	    !advfs_v5_rec_get(t, &a->r_inode, a->inode) ||
+	    (a->inode2 && !advfs_v5_rec_get(t, &a->r_inode2, a->inode2)))
 		return -EIO;
 	if (S_ISDIR(a->inode->i_mode)) {
 		more--;
@@ -936,14 +953,14 @@ static int rename_txn(struct v5_txn *t, void *arg)
 		return -EIO;
 	if (folder_nlink(t, r_dir2, more2) || folder_nlink(t, &a->r_dir, more))
 		return -EIO;
-	rec_time(&a->r_dir, a->now, true);
-	rec_time(r_dir2, a->now, true);
-	rec_time(&a->r_inode, a->now, false);
+	advfs_v5_rec_time(&a->r_dir, a->now, true);
+	advfs_v5_rec_time(r_dir2, a->now, true);
+	advfs_v5_rec_time(&a->r_inode, a->now, false);
 	a->r_dir.after = *a->r_dir.f;
 	r_dir2->after = *r_dir2->f;
 	a->r_inode.after = *a->r_inode.f;
 	if (a->exchange) {
-		rec_time(&a->r_inode2, a->now, false);
+		advfs_v5_rec_time(&a->r_inode2, a->now, false);
 		a->r_inode2.after = *a->r_inode2.f;
 	} else if (a->inode2) {
 		return lose_name(t, a, &a->r_inode2);
@@ -1030,14 +1047,14 @@ static int cut_txn(struct v5_txn *t, void *arg)
 	struct v5_inode *vi = V5_I(inode);
 	struct v5_sb *vs = V5_SB(inode->i_sb);
 	const uint32_t bits = advfs5_group_blks(vs->blk_size);
-	const struct advfs5_cell_owner owner = file_owner(inode);
+	const struct advfs5_cell_owner owner = advfs_v5_file_owner(inode);
 	struct advfs5_extent x;
 	struct txn_map *m;
 	uint64_t len = 0;
 	int64_t blks;
 
 	a->more = a->worked = false;
-	if (!rec_get(t, &a->rec, inode))
+	if (!advfs_v5_rec_get(t, &a->rec, inode))
 		return -EIO;
 	if (a->sized)
 		a->rec.f->size = ADVFS_W64(a->size);
@@ -1089,7 +1106,7 @@ static void cut_done(void *arg)
 	struct cut *a = arg;
 	struct v5_inode *vi = V5_I(a->inode);
 
-	rec_done(&a->rec);
+	advfs_v5_rec_done(&a->rec);
 	if (a->worked)
 		vi->work = a->work;
 	if (a->sized || vi->uncut)
@@ -1135,82 +1152,37 @@ int advfs_v5_truncate(struct inode *inode, uint64_t size, bool keep)
 	    blk_size), true, size);
 }
 
-/* The blocks of the value of an attribute. Its list can go on in the next
- * cells, and the last entry of each part ends where the next one begins. */
-struct values {
-	bool			open;
-	advfs5_extent_t		last;
+struct delete {
+	struct inode	*inode;
+	bool		more;
 };
-
-static int free_value(struct v5_txn *t, struct values *v,
-    const advfs5_extent_t *e, uint32_t n)
-{
-	uint32_t blk_size = V5_SB(advfs_v5_txn_sb(t))->blk_size, i;
-	struct advfs5_extent x;
-
-	for (i = 0; i < n; i++) {
-		if (v->open) {
-			if (!advfs5_extent_get(&v->last, ADVFS_R64(e[i].off),
-			    blk_size, &x) || !x.vd)
-				return -EUCLEAN;
-			if (advfs_v5_free(t, x.vd, x.blk, x.len, false))
-				return -EIO;
-		}
-		v->open = e[i].at;
-		v->last = e[i];
-	}
-	return 0;
-}
-
-static int free_values(struct v5_txn *t, struct values *v,
-    const advfs5_cell_t *c)
-{
-	const advfs5_cellrec_t *r = NULL;
-	int err;
-
-	while ((r = advfs5_cellrec_next(c, r))) {
-		uint32_t len = ADVFS_R16(r->len) - sizeof(*r), head;
-		const advfs5_attr_t *a = (const void *)(r + 1);
-
-		if (!advfs5_cellrec_known(r))
-			continue;
-		if (ADVFS_R16(r->type) == ADVFS5_CR_ATTR) {
-			if (!(ADVFS_R16(a->flags) & ADVFS5_ATTR_BLKS))
-				continue;
-			head = sizeof(*a) + ALIGN(a->name_len, 8);
-			v->open = false;
-		} else if (ADVFS_R16(r->type) == ADVFS5_CR_ATTR_MORE &&
-		    v->open) {
-			head = sizeof(advfs5_part_t);
-		} else {
-			continue;
-		}
-		err = free_value(t, v, (const void *)(r + 1) + head,
-		    (len - head) / sizeof(advfs5_extent_t));
-		if (err)
-			return err;
-	}
-	return 0;
-}
 
 /* Nothing is left but the cells and the blocks of attributes */
 static int delete_txn(struct v5_txn *t, void *arg)
 {
-	struct inode *inode = arg;
+	struct delete *a = arg;
+	struct inode *inode = a->inode;
 	struct v5_inode *vi = V5_I(inode);
-	struct advfs5_cell_owner owner = file_owner(inode);
+	struct advfs5_cell_owner owner = advfs_v5_file_owner(inode);
 	uint64_t addr = vi->cell, next, blks = 0;
-	struct values v = {};
+	struct v5_values v = {};
 	int err;
 
+	/* Many attributes take more than one transaction */
+	a->more = false;
+	err = advfs_v5_cut_cells(t, inode, false, &a->more);
+	if (err)
+		return err;
+	if (a->more || advfs_v5_txn_half_full(t)) {
+		a->more = true;
+		return 0;
+	}
 	do {
 		advfs5_cell_t *c;
 		const advfs5_file_t *f;
 
-		/* Hundreds of attributes: it stays in the list, and fsck can
-		 * free it */
 		if (advfs_v5_txn_half_full(t))
-			return -EFBIG;
+			return -EUCLEAN;
 		c = advfs_v5_txn_cell(t, addr, &owner);
 		if (!c)
 			return -EIO;
@@ -1219,7 +1191,7 @@ static int delete_txn(struct v5_txn *t, void *arg)
 		if (f)
 			blks = ADVFS_R64(f->blks);
 		next = ADVFS_R64(c->next);
-		err = free_values(t, &v, c);
+		err = advfs_v5_free_values(t, &v, c);
 		if (err || advfs_v5_free_cell(t, addr, &owner))
 			return err ? err : -EIO;
 		addr = next;
@@ -1233,17 +1205,24 @@ static int delete_txn(struct v5_txn *t, void *arg)
 
 static void delete_done(void *arg)
 {
-	V5_I(arg)->set->files--;
+	struct delete *a = arg;
+
+	if (!a->more)
+		V5_I(a->inode)->set->files--;
 }
 
 /* The last user of a file without a name is gone */
 void advfs_v5_delete(struct inode *inode)
 {
+	struct delete a = { .inode = inode };
 	int err = advfs_v5_cut(inode, 0);
 
-	if (!err)
-		err = advfs_v5_run(inode->i_sb, delete_txn, delete_done,
-		    inode);
+	do {
+		if (!err)
+			err = advfs_v5_run(inode->i_sb, delete_txn,
+			    delete_done, &a);
+		cond_resched();
+	} while (!err && a.more);
 	if (err && !advfs_v5_shut_down(inode->i_sb))
 		advfs_err(inode->i_sb, "file %llu of %s cannot be deleted, error %d. The next mount tries it again.\n",
 		    V5_I(inode)->file, V5_I(inode)->set->name, err);
@@ -1354,7 +1333,6 @@ int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *attr)
 {
 	struct inode *inode = d_inode(dentry);
-	struct posix_acl *acl;
 	int err;
 
 	if (advfs_v5_read_only(inode))
@@ -1362,15 +1340,6 @@ int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	err = setattr_prepare(idmap, dentry, attr);
 	if (err)
 		return err;
-	if (attr->ia_valid & ATTR_MODE && !S_ISLNK(inode->i_mode)) {
-		/* It would have to change too */
-		acl = get_inode_acl(inode, ACL_TYPE_ACCESS);
-		if (IS_ERR(acl))
-			return PTR_ERR(acl);
-		posix_acl_release(acl);
-		if (acl)
-			return -EOPNOTSUPP;
-	}
 	if (attr->ia_valid & ATTR_SIZE) {
 		/* truncate() leaves these to the filesystem, which knows
 		 * whether the size changes */
@@ -1388,6 +1357,8 @@ int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	err = advfs_v5_write_attrs(inode);
 	if (err)
 		mark_inode_dirty(inode);
+	else if (attr->ia_valid & ATTR_MODE && !S_ISLNK(inode->i_mode))
+		err = posix_acl_chmod(idmap, dentry, inode->i_mode);
 	return err;
 }
 
@@ -1406,5 +1377,6 @@ const struct inode_operations advfs_v5_dir_iops = {
 	.getattr	= advfs_v5_getattr,
 	.listxattr	= advfs_v5_listxattr,
 	.get_inode_acl	= advfs_v5_get_acl,
+	.set_acl	= advfs_v5_set_acl,
 	.fileattr_get	= advfs_v5_fileattr_get,
 };

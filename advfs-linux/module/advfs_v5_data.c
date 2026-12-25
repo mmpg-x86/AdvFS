@@ -1057,6 +1057,7 @@ const struct inode_operations advfs_v5_file_iops = {
 	.getattr	= advfs_v5_getattr,
 	.listxattr	= advfs_v5_listxattr,
 	.get_inode_acl	= advfs_v5_get_acl,
+	.set_acl	= advfs_v5_set_acl,
 	.fileattr_get	= advfs_v5_fileattr_get,
 	.fiemap		= v5_fiemap,
 };

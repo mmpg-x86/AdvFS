@@ -194,6 +194,7 @@ static int v5_attr_get(struct inode *inode, int space, const char *name,
 	struct v5_attrs at;
 	int err, ret = 0;
 
+	down_read(&V5_I(inode)->attr_sem);
 	err = v5_attrs_open(inode, &at);
 	while (!err) {
 		err = v5_attrs_next(&at);
@@ -208,6 +209,7 @@ static int v5_attr_get(struct inode *inode, int space, const char *name,
 		else if (buffer)
 			err = v5_attr_value(&at, buffer);
 	}
+	up_read(&V5_I(inode)->attr_sem);
 	if (err == -EUCLEAN)
 		advfs_corrupt(inode->i_sb, "file %llu of %s has damaged attributes\n",
 		    V5_I(inode)->file, V5_I(inode)->set->name);
@@ -226,18 +228,21 @@ static const struct xattr_handler v5_xattr_user = {
 	.prefix	= XATTR_USER_PREFIX,
 	.flags	= ADVFS5_ATTR_USER,
 	.get	= v5_xattr_get,
+	.set	= advfs_v5_xattr_set,
 };
 
 static const struct xattr_handler v5_xattr_trusted = {
 	.prefix	= XATTR_TRUSTED_PREFIX,
 	.flags	= ADVFS5_ATTR_TRUSTED,
 	.get	= v5_xattr_get,
+	.set	= advfs_v5_xattr_set,
 };
 
 static const struct xattr_handler v5_xattr_security = {
 	.prefix	= XATTR_SECURITY_PREFIX,
 	.flags	= ADVFS5_ATTR_SECURITY,
 	.get	= v5_xattr_get,
+	.set	= advfs_v5_xattr_set,
 };
 
 const struct xattr_handler * const advfs_v5_xattr_handlers[] = {
@@ -261,6 +266,7 @@ ssize_t advfs_v5_listxattr(struct dentry *dentry, char *buffer, size_t size)
 	ssize_t used = 0;
 	int err;
 
+	down_read(&V5_I(inode)->attr_sem);
 	err = v5_attrs_open(inode, &at);
 	while (!err) {
 		size_t len, n;
@@ -287,6 +293,7 @@ ssize_t advfs_v5_listxattr(struct dentry *dentry, char *buffer, size_t size)
 		if (used > XATTR_LIST_MAX)
 			err = -E2BIG;
 	}
+	up_read(&V5_I(inode)->attr_sem);
 	kfree(at.ch);
 	return err == -ENODATA ? used : err;
 }
@@ -301,15 +308,24 @@ struct posix_acl *advfs_v5_get_acl(struct inode *inode, int type, bool rcu)
 
 	if (rcu)
 		return ERR_PTR(-ECHILD);
-	size = v5_attr_get(inode, space, "", NULL, 0);
-	if (size == -ENODATA || !size)
+	do {
+		size = v5_attr_get(inode, space, "", NULL, 0);
+		if (size == -ENODATA || !size)
+			return NULL;
+		if (size < 0)
+			return ERR_PTR(size);
+		value = kvmalloc(size, GFP_KERNEL);
+		if (!value)
+			return ERR_PTR(-ENOMEM);
+		size = v5_attr_get(inode, space, "", value, size);
+		if (size >= 0)
+			break;
+		/* Somebody has changed it just now, or an error */
+		kvfree(value);
+		value = NULL;
+	} while (size == -ERANGE);
+	if (size == -ENODATA)
 		return NULL;
-	if (size < 0)
-		return ERR_PTR(size);
-	value = kvmalloc(size, GFP_KERNEL);
-	if (!value)
-		return ERR_PTR(-ENOMEM);
-	size = v5_attr_get(inode, space, "", value, size);
 	acl = size < 0 ? ERR_PTR(size) :
 	    posix_acl_from_xattr(&init_user_ns, value, size);
 	kvfree(value);
@@ -444,6 +460,7 @@ static const struct inode_operations v5_special_iops = {
 	.getattr	= advfs_v5_getattr,
 	.listxattr	= advfs_v5_listxattr,
 	.get_inode_acl	= advfs_v5_get_acl,
+	.set_acl	= advfs_v5_set_acl,
 };
 
 bool advfs_v5_fill_file(struct inode *inode, const advfs5_file_t *f)
@@ -613,8 +630,9 @@ static int v5_fill_inode(struct inode *inode)
 	kfree(ch);
 	if (err != -ENODATA)
 		return err;
-	/* All of the contents, or none of them for a hole */
-	if (vi->tiny && got != i_size_read(inode))
+	/* All of the contents, or none of them for a hole. A deletion can have
+	 * begun with the cells. */
+	if (vi->tiny && got != i_size_read(inode) && inode->i_nlink)
 		return -EUCLEAN;
 	advfs_v5_set_link(inode);
 	if (S_ISLNK(inode->i_mode) && !vi->tiny && !vi->map.list &&
@@ -738,6 +756,7 @@ struct inode *advfs_v5_alloc_inode(struct super_block *sb)
 		return NULL;
 	memset(vi, 0, offsetof(struct v5_inode, vfs_inode));
 	init_rwsem(&vi->map.sem);
+	init_rwsem(&vi->attr_sem);
 	INIT_WORK(&vi->ioend_work, advfs_v5_ioend_work);
 	INIT_LIST_HEAD(&vi->ioends);
 	spin_lock_init(&vi->ioend_lock);
