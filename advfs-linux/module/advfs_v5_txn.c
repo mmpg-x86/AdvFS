@@ -1739,7 +1739,7 @@ static int txn_check_cells(struct v5_txn *t)
 		for (k = 0; k < n; k++) {
 			enum advfs5_cell_state state;
 
-			if (!t->c[i].fresh && !memcmp(&c[k], &old[k],
+			if (!t->c[i].fresh && advfs_log5_same(&c[k], &old[k],
 			    sizeof(*c)))
 				continue;
 			state = advfs5_cell_check(&c[k], size, NULL, &type);

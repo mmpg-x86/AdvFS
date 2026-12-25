@@ -19,6 +19,7 @@
 #include "advfs_log5.h"
 
 #define GRAIN		8U		/* changes are found in this unit */
+#define CHUNK		8U		/* of these are looked at at once */
 #define BATCH_PAGES	1024U		/* of a batch, 4 MiB */
 #define BATCH_BLOCKS	64U		/* or more, so that these fit */
 #define BATCH_TIME	(HZ / 2)
@@ -885,22 +886,28 @@ static void log5_batch_add(struct advfs_log5 *l, struct advfs_log5_blk *b)
 static void log5_apply(struct advfs_log5 *l, const struct advfs_log5_change *c)
 {
 	struct advfs_log5_blk *b = c->bh->b_private;
-	const uint64_t *new = c->data, *old;
-	uint32_t i;
+	const uint64_t *new = c->data;
+	uint64_t *old;
+	uint32_t i, k, n = log5_grains(l);
 
 	if (!b)
 		b = log5_blk_new(l, c->bh, c->vd);
 	/* If it is on the way to its place, that has to end */
 	lock_buffer(c->bh);
-	old = (const uint64_t *)c->bh->b_data;
+	old = (uint64_t *)c->bh->b_data;
 	b->whole |= c->fresh || !b->base;
 	b->gone = false;
 	/* The header only changes with a new owner. What log5_place() does to
-	 * it is not a change. */
-	for (i = sizeof(advfs5_blk_t) / GRAIN; i < log5_grains(l); i++)
-		if (new[i] != old[i])
-			__set_bit(i, b->changed);
-	memcpy(c->bh->b_data, c->data, l->blk_size);
+	 * it is not a change. Most of a large block is as before. */
+	for (i = 0; i < n; i += CHUNK) {
+		if (advfs_log5_same(new + i, old + i, CHUNK * GRAIN))
+			continue;
+		for (k = i; k < i + CHUNK; k++)
+			if (new[k] != old[k] &&
+			    k >= sizeof(advfs5_blk_t) / GRAIN)
+				__set_bit(k, b->changed);
+		memcpy(old + i, new + i, CHUNK * GRAIN);
+	}
 	set_buffer_uptodate(c->bh);
 	set_buffer_advfs_checked(c->bh);
 	unlock_buffer(c->bh);

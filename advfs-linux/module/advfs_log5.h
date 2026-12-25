@@ -30,6 +30,25 @@ struct advfs_log5_blk;
 #define BH_advfs_checked	(BH_PrivateStart + 1)
 BUFFER_FNS(advfs_checked, advfs_checked)
 
+/* As !memcmp() for whole numbers of 64 bits, without a branch for each of them. Most
+ * of a large block is as it was. */
+static inline bool advfs_log5_same(const void *a, const void *b, size_t len)
+{
+	const uint64_t *x = a, *y = b;
+	size_t i, n = len / 8;
+
+	for (i = 0; i + 8 <= n; i += 8)
+		if ((x[i] ^ y[i]) | (x[i + 1] ^ y[i + 1]) |
+		    (x[i + 2] ^ y[i + 2]) | (x[i + 3] ^ y[i + 3]) |
+		    (x[i + 4] ^ y[i + 4]) | (x[i + 5] ^ y[i + 5]) |
+		    (x[i + 6] ^ y[i + 6]) | (x[i + 7] ^ y[i + 7]))
+			return false;
+	for (; i < n; i++)
+		if (x[i] != y[i])
+			return false;
+	return true;
+}
+
 /* A segment that is under way */
 struct advfs_log5_seg {
 	struct advfs_log5	*log;
