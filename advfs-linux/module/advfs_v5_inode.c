@@ -919,6 +919,7 @@ struct inode *advfs_v5_alloc_inode(struct super_block *sb)
 	spin_lock_init(&vi->ioend_lock);
 	spin_lock_init(&vi->acc_lock);
 	INIT_LIST_HEAD(&vi->acc_list);
+	INIT_LIST_HEAD(&vi->dios);
 	INIT_LIST_HEAD(&vi->ahead);
 	mutex_init(&vi->index_lock);
 	return &vi->vfs_inode;

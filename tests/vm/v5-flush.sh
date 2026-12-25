@@ -86,6 +86,22 @@ counting() {	# KiB of a block, files
 	umount $M
 }
 
+# One file is written all the time, so that its data is never all on the disk
+busy() {	# KiB of a block, name, options of fio
+	local kid name=$2 size
+	size=$(($(room) / 2))m
+	fallocate -l $size $M/$name || fail "$name $1: fallocate"
+	fio --name=x --filename=$M/$name --rw=randwrite --bs="$1"k --size=$size \
+	    --norandommap --time_based --runtime=25 --output=/tmp/fio.txt \
+	    "${@:3}" & kid=$!
+	sleep 12
+	py files "$name-" 2000 || fail "$name $1: no room for files"
+	kill -0 $kid 2>/dev/null || echo "the files were slower"
+	wait $kid || { fail "$name $1: fio"; tail -n 5 /tmp/fio.txt; }
+	grep -E "err=|IOPS" /tmp/fio.txt
+	rm -r "$M/$name"*
+}
+
 page=$(getconf PAGESIZE)
 modprobe dm-delay
 for bs in ${V5_BLOCKS:-4 16 64}; do
@@ -100,6 +116,14 @@ for bs in ${V5_BLOCKS:-4 16 64}; do
 	counting "$bs" 12000
 	dmsetup remove slow || fail "dmsetup remove"
 	check "$bs: counting"
+	mount -t advfs -o experimental "$V" $M || fail "$bs: no mount"
+	rm -r $M/*
+	echo "== blocks of $bs KiB: direct writes that never pause"
+	busy "$bs" direct --direct=1 --ioengine=libaio --iodepth=32
+	echo "== blocks of $bs KiB: a file that is always dirty"
+	busy "$bs" dirty --numjobs=4 --ioengine=psync --thread
+	umount $M
+	check "$bs: busy"
 done
 echo "$bad failures"
 [ $bad = 0 ]

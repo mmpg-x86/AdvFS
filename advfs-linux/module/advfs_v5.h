@@ -124,6 +124,8 @@ struct v5_sb {
 	atomic64_t		accepted;
 	spinlock_t		acc_lock;
 	struct list_head	acc_list;	/* the files with this data */
+	struct srcu_struct	acc_srcu;	/* from setting blocks aside until
+						 * the data is in the page cache */
 	struct list_head	ahead;		/* those with blocks behind their
 						 * end. Also with acc_lock. */
 	struct mutex		ahead_lock;	/* one thread takes them back */
@@ -192,12 +194,17 @@ struct v5_inode {
 	struct work_struct	ioend_work;	/* after writing */
 	spinlock_t		ioend_lock;
 	struct list_head	ioends;
+	struct list_head	dios;		/* direct writes to unwritten
+						 * blocks. With ioend_lock. */
 	spinlock_t		acc_lock;	/* for the next ones. Taken
 						 * before that of v5_sb. */
 	unsigned int		acc_users;	/* writes under way */
-	uint64_t		acc;		/* its part of accepted */
+	uint64_t		acc;		/* its part of accepted, for data
+						 * in the page cache */
+	uint64_t		acc_old;	/* the same, from before a flush of
+						 * the filesystem began */
 	uint64_t		acc_from, acc_end;	/* the last blocks */
-	struct list_head	acc_list;	/* if acc is not 0 */
+	struct list_head	acc_list;	/* if one of them is not 0 */
 	/* Blocks that the file has because it grows, with the inode lock: what is
 	 * behind its end in there goes away when nobody writes any more */
 	uint64_t		ahead_from, ahead_end;

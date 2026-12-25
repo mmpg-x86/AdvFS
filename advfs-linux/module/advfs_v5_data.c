@@ -32,6 +32,7 @@
 #include <linux/pagemap.h>
 #include <linux/sched/signal.h>
 #include <linux/splice.h>
+#include <linux/srcu.h>
 #include <linux/writeback.h>
 
 #include "advfs_v5.h"
@@ -89,6 +90,10 @@ static struct advfs5_cell_owner file_owner(struct inode *inode)
  * for. So writes to unwritten blocks say how many blocks they can need at most, and
  * others leave these alone until all data of the file is on the disk.
  *
+ * A file that is never quiet does not get there. So who has no room writes the data of
+ * all files, and then gives back what was set aside before that began. Direct writes
+ * each have their own part and give it back at their end.
+ *
  * Each write is a piece of its own, and can divide a leaf that is full, unless it
  * goes on where the last one ended. A long one can come to the disk page by page.
  */
@@ -134,7 +139,7 @@ static bool v5_accept(struct inode *inode, uint64_t off, uint64_t len)
 		atomic64_sub(need, &vs->accepted);
 		ret = false;
 	} else {
-		if (!vi->acc) {
+		if (!vi->acc && !vi->acc_old) {
 			spin_lock(&vs->acc_lock);
 			list_add_tail(&vi->acc_list, &vs->acc_list);
 			spin_unlock(&vs->acc_lock);
@@ -150,31 +155,30 @@ static bool v5_accept(struct inode *inode, uint64_t off, uint64_t len)
 /* The caller has both locks */
 static void v5_give_back(struct v5_sb *vs, struct v5_inode *vi)
 {
-	atomic64_sub(vi->acc, &vs->accepted);
+	atomic64_sub(vi->acc + vi->acc_old, &vs->accepted);
 	vi->acc = 0;
+	vi->acc_old = 0;
 	list_del_init(&vi->acc_list);
 }
 
-/* Is all data of the file on the disk, and its map changed? dio is 1 for the end of
- * a direct write, which still counts itself. */
-static bool v5_settled(struct v5_inode *vi, int dio)
+/* Is all data of the page cache on the disk, and the map changed? */
+static bool v5_settled(struct v5_inode *vi)
 {
 	struct inode *inode = &vi->vfs_inode;
 
-	return vi->acc && !vi->acc_users &&
-	    atomic_read(&inode->i_dio_count) <= dio &&
+	return (vi->acc || vi->acc_old) && !vi->acc_users &&
 	    !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) &&
 	    !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK);
 }
 
 /* Data has come to the disk, or a write ends */
-static void v5_settle(struct inode *inode, int dio)
+static void v5_settle(struct inode *inode)
 {
 	struct v5_sb *vs = V5_SB(inode->i_sb);
 	struct v5_inode *vi = V5_I(inode);
 
 	spin_lock(&vi->acc_lock);
-	if (v5_settled(vi, dio)) {
+	if (v5_settled(vi)) {
 		spin_lock(&vs->acc_lock);
 		v5_give_back(vs, vi);
 		spin_unlock(&vs->acc_lock);
@@ -189,7 +193,7 @@ void advfs_v5_accept_drop(struct inode *inode)
 	struct v5_inode *vi = V5_I(inode);
 
 	spin_lock(&vi->acc_lock);
-	if (vi->acc) {
+	if (vi->acc || vi->acc_old) {
 		spin_lock(&vs->acc_lock);
 		v5_give_back(vs, vi);
 		spin_unlock(&vs->acc_lock);
@@ -198,42 +202,146 @@ void advfs_v5_accept_drop(struct inode *inode)
 }
 
 #if ADVFS_V5_WRITE
-/* Between these two, data that was accepted need not be in the page cache yet */
-static void v5_write_begin(struct inode *inode)
+/*
+ * A direct write to unwritten blocks. It says once what it can need for all of them.
+ * There is no place for that in the iocb, or in what iomap has.
+ */
+struct v5_dio {
+	struct list_head	list;
+	const struct kiocb	*iocb;
+	uint64_t		acc;
+};
+
+/* What iomap has for v5_iomap_begin() */
+struct v5_dio_begin {
+	const struct kiocb	*iocb;
+	bool			accepted;
+};
+
+static int v5_accept_dio(struct inode *inode, struct v5_dio_begin *b, uint64_t len)
 {
+	struct v5_sb *vs = V5_SB(inode->i_sb);
+	struct v5_inode *vi = V5_I(inode);
+	struct v5_dio *d;
+
+	if (b->accepted)
+		return 0;
+	d = kmalloc(sizeof(*d), GFP_NOFS);
+	if (!d)
+		return -ENOMEM;
+	d->iocb = b->iocb;
+	d->acc = ACC_FILE + ACC_PIECE + len / ACC_PART;
+	if (atomic64_add_return(d->acc, &vs->accepted) + v5_floor(vs) >
+	    (uint64_t)atomic64_read(&vs->free)) {
+		atomic64_sub(d->acc, &vs->accepted);
+		kfree(d);
+		return -ENOSPC;
+	}
+	spin_lock_irq(&vi->ioend_lock);
+	list_add_tail(&d->list, &vi->dios);
+	spin_unlock_irq(&vi->ioend_lock);
+	b->accepted = true;
+	return 0;
+}
+
+/* It has ended. Can be in an interrupt. */
+static void v5_settle_dio(struct inode *inode, const struct kiocb *iocb)
+{
+	struct v5_inode *vi = V5_I(inode);
+	struct v5_dio *d, *found = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vi->ioend_lock, flags);
+	list_for_each_entry(d, &vi->dios, list) {
+		if (d->iocb == iocb) {
+			list_del(&d->list);
+			found = d;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&vi->ioend_lock, flags);
+	if (found)
+		atomic64_sub(found->acc, &V5_SB(inode->i_sb)->accepted);
+	kfree(found);
+}
+
+/* Between these two, data that was accepted need not be in the page cache yet. The
+ * caller has the inode lock or invalidate_lock already: those who have them can wait
+ * for the end of this. */
+static int v5_write_begin(struct inode *inode)
+{
+	int idx = srcu_read_lock(&V5_SB(inode->i_sb)->acc_srcu);
+
 	spin_lock(&V5_I(inode)->acc_lock);
 	V5_I(inode)->acc_users++;
 	spin_unlock(&V5_I(inode)->acc_lock);
+	return idx;
 }
 
-static void v5_write_end(struct inode *inode)
+static void v5_write_end(struct inode *inode, int idx)
 {
 	spin_lock(&V5_I(inode)->acc_lock);
 	V5_I(inode)->acc_users--;
 	spin_unlock(&V5_I(inode)->acc_lock);
-	v5_settle(inode, 0);
+	v5_settle(inode);
+	srcu_read_unlock(&V5_SB(inode->i_sb)->acc_srcu, idx);
 }
 
 #define FLUSH_TRIES	4
 #define UMOUNT_TRIES	500U	/* with 10 ms between them */
+#define WRITERS_WAIT	(5 * HZ)
+
+/* All that is set aside becomes old, or what is old is given back */
+static void v5_accepted_old(struct v5_sb *vs, bool give_back)
+{
+	struct v5_inode *vi;
+	LIST_HEAD(todo);
+
+	spin_lock(&vs->acc_lock);
+	list_splice_init(&vs->acc_list, &todo);
+	while (!list_empty(&todo)) {
+		vi = list_first_entry(&todo, struct v5_inode, acc_list);
+		/* The others take them that way, and can take it off this list */
+		if (!spin_trylock(&vi->acc_lock)) {
+			spin_unlock(&vs->acc_lock);
+			cond_resched();
+			spin_lock(&vs->acc_lock);
+			continue;
+		}
+		list_move_tail(&vi->acc_list, &vs->acc_list);
+		if (!give_back) {
+			vi->acc_old += vi->acc;
+			vi->acc = 0;
+		} else if (!vi->acc || v5_settled(vi)) {
+			v5_give_back(vs, vi);
+		} else {
+			atomic64_sub(vi->acc_old, &vs->accepted);
+			vi->acc_old = 0;
+		}
+		spin_unlock(&vi->acc_lock);
+	}
+	spin_unlock(&vs->acc_lock);
+}
 
 /* Write all data, and free the blocks that were set aside for it. The caller has
  * s_umount. */
 void advfs_v5_flush_data(struct super_block *sb)
 {
 	struct v5_sb *vs = V5_SB(sb);
-	struct v5_inode *vi, *next;
+	unsigned long end = jiffies + WRITERS_WAIT;
+	unsigned long writers;
+	bool old;
 
+	v5_accepted_old(vs, false);
+	/* The data for it can still be on its way to the page cache. That can need
+	 * mmap_lock, which the caller can have, so do not wait for ever. */
+	writers = start_poll_synchronize_srcu(&vs->acc_srcu);
+	while (!(old = poll_state_synchronize_srcu(&vs->acc_srcu, writers)) &&
+	    time_before(jiffies, end) && !fatal_signal_pending(current))
+		msleep(1);
 	sync_inodes_sb(sb);
-	spin_lock(&vs->acc_lock);
-	list_for_each_entry_safe(vi, next, &vs->acc_list, acc_list) {
-		if (!spin_trylock(&vi->acc_lock))
-			continue;	/* the others take them that way */
-		if (v5_settled(vi, 0))
-			v5_give_back(vs, vi);
-		spin_unlock(&vi->acc_lock);
-	}
-	spin_unlock(&vs->acc_lock);
+	if (old)
+		v5_accepted_old(vs, true);
 }
 
 /* The same without s_umount. Whoever has it to unmount or freeze can wait for the
@@ -487,10 +595,16 @@ static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 		uint64_t blk = pos >> vs->blk_bits, n;
 
 		x.len = min(x.len, blk - x.off + ACC_LEN);
-		n = min_t(uint64_t, x.off + x.len, ((pos + length - 1) >>
-		    vs->blk_bits) + 1) - blk;
-		if (!v5_accept(inode, blk, n))
+		n = ((pos + length - 1) >> vs->blk_bits) + 1 - blk;
+		if (flags & IOMAP_DIRECT) {
+			err = v5_accept_dio(inode, container_of(iomap,
+			    struct iomap_iter, iomap)->private, n);
+			if (err)
+				return err;
+		} else if (!v5_accept(inode, blk,
+		    min(n, x.off + x.len - blk))) {
 			return -ENOSPC;
+		}
 	}
 	iomap->offset = x.off << vs->blk_bits;
 	/* s_maxbytes is not in the last block, whose end is not a loff_t */
@@ -661,7 +775,7 @@ void advfs_v5_ioend_work(struct work_struct *work)
 		iomap_finish_ioends(io, err);
 		cond_resched();
 	}
-	v5_settle(inode, 0);
+	v5_settle(inode);
 }
 
 static void v5_end_bio(struct bio *bio)
@@ -1052,9 +1166,9 @@ static int v5_dio_written(struct kiocb *iocb, ssize_t size, int error,
 	if (!error && end > i_size_read(inode))
 		i_size_write(inode, end);
 out:
-	/* Others have nothing to give back, and can end in an interrupt */
-	if (flags & IOMAP_DIO_UNWRITTEN)
-		v5_settle(inode, 1);
+	/* Others have nothing to give back */
+	if (flags & IOMAP_DIO_UNWRITTEN || error || size <= 0)
+		v5_settle_dio(inode, iocb);
 	return error;
 }
 
@@ -1071,6 +1185,7 @@ static ssize_t v5_dio_shared(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct v5_inode *vi = V5_I(inode);
+	struct v5_dio_begin b = { .iocb = iocb };
 	const loff_t pos = iocb->ki_pos;
 	size_t len = iov_iter_count(from);
 	loff_t size;
@@ -1092,7 +1207,7 @@ static ssize_t v5_dio_shared(struct kiocb *iocb, struct iov_iter *from)
 	if (!ret)
 		ret = iomap_dio_rw(iocb, from, V5_IOMAP, &v5_dio_ops,
 		    (pos | len) & (i_blocksize(inode) - 1) ?
-		    IOMAP_DIO_OVERWRITE_ONLY : 0, NULL, 0);
+		    IOMAP_DIO_OVERWRITE_ONLY : 0, &b, 0);
 	if (ret == -ENOTBLK)
 		ret = -EAGAIN;
 out:
@@ -1106,8 +1221,10 @@ static ssize_t v5_write_once(struct kiocb *iocb, struct iov_iter *from,
     bool wait, bool *synced)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	struct v5_dio_begin b = { .iocb = iocb };
 	loff_t size, end;
 	ssize_t ret;
+	int idx;
 
 	*synced = false;
 	if (iocb->ki_flags & IOCB_DIRECT && !wait) {
@@ -1140,7 +1257,7 @@ static ssize_t v5_write_once(struct kiocb *iocb, struct iov_iter *from,
 	ret = -ENOTBLK;
 	if (iocb->ki_flags & IOCB_DIRECT) {
 		ret = iomap_dio_rw(iocb, from, V5_IOMAP, &v5_dio_ops,
-		    IOMAP_DIO_FORCE_WAIT, NULL, 0);
+		    IOMAP_DIO_FORCE_WAIT, &b, 0);
 		/* It can have changed blocks behind the end, and the page cache
 		 * need not know */
 		if (ret < 0 && ret != -ENOTBLK && end > size)
@@ -1148,9 +1265,12 @@ static ssize_t v5_write_once(struct kiocb *iocb, struct iov_iter *from,
 		*synced = ret != -ENOTBLK;
 	}
 	/* Also if the pages could not be dropped for a direct write */
-	if (ret == -ENOTBLK)
+	if (ret == -ENOTBLK) {
+		idx = v5_write_begin(inode);
 		ret = iomap_file_buffered_write(iocb, from, V5_IOMAP,
 		    &v5_write_ops, NULL);
+		v5_write_end(inode, idx);
+	}
 out:
 	inode_unlock(inode);
 	return ret;
@@ -1167,9 +1287,7 @@ static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		struct iov_iter rest = *from;
 		const loff_t pos = iocb->ki_pos;
 
-		v5_write_begin(inode);
 		ret = v5_write_once(iocb, from, done || tries, &synced);
-		v5_write_end(inode);
 		if (ret > 0) {
 			done += ret;
 			sync |= !synced;
@@ -1368,17 +1486,18 @@ static vm_fault_t v5_page_mkwrite(struct vm_fault *vmf)
 	struct super_block *sb = file_inode(file)->i_sb;
 	unsigned int tries = 0;
 	vm_fault_t ret;
+	int idx;
 
 	if (advfs_v5_shut_down(sb))
 		return VM_FAULT_SIGBUS;
 	sb_start_pagefault(sb);
 	file_update_time(file);
 	do {
-		v5_write_begin(file_inode(file));
 		filemap_invalidate_lock_shared(file->f_mapping);
+		idx = v5_write_begin(file_inode(file));
 		ret = iomap_page_mkwrite(vmf, V5_IOMAP, NULL);
+		v5_write_end(file_inode(file), idx);
 		filemap_invalidate_unlock_shared(file->f_mapping);
-		v5_write_end(file_inode(file));
 	} while (ret == VM_FAULT_SIGBUS && v5_flush_accepted(sb, &tries));
 	sb_end_pagefault(sb);
 	return ret;

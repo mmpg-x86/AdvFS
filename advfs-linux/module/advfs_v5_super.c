@@ -875,6 +875,8 @@ static int v5_write_inode(struct inode *inode, struct writeback_control *wbc)
 
 static void v5_put_super(struct super_block *sb)
 {
+	/* Who takes blocks gives them back, or others miss them */
+	WARN_ON_ONCE(atomic64_read(&V5_SB(sb)->accepted));
 	v5_put_buffers(V5_SB(sb));
 }
 
@@ -1140,6 +1142,11 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	vs = kvzalloc(sizeof(*vs), GFP_KERNEL);
 	if (!vs)
 		return -ENOMEM;
+	err = init_srcu_struct(&vs->acc_srcu);
+	if (err) {
+		kvfree(vs);
+		return err;
+	}
 	/* From here on advfs_v5_kill_sb() frees everything */
 	sb->s_fs_info = &vs->sbi;
 	sb->s_op = &v5_sops;
@@ -1327,5 +1334,8 @@ void advfs_v5_kill_sb(struct super_block *sb)
 	}
 	kfree(vs->volume_paths);
 	kvfree(vs->sbi.vols);
+	/* Nobody waits any more for what a flush has started */
+	synchronize_srcu(&vs->acc_srcu);
+	cleanup_srcu_struct(&vs->acc_srcu);
 	kvfree(vs);
 }
