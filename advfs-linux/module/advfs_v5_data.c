@@ -965,7 +965,7 @@ static ssize_t v5_write_once(struct kiocb *iocb, struct iov_iter *from,
     bool wait, bool *synced)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
-	loff_t size;
+	loff_t size, end;
 	ssize_t ret;
 
 	*synced = false;
@@ -987,7 +987,8 @@ static ssize_t v5_write_once(struct kiocb *iocb, struct iov_iter *from,
 	/* Those that share a block with this one */
 	inode_dio_wait(inode);
 	size = i_size_read(inode);
-	if (!ret && iocb->ki_pos + (loff_t)iov_iter_count(from) > size)
+	end = iocb->ki_pos + iov_iter_count(from);
+	if (!ret && end > size)
 		ret = v5_clean_tail(inode);
 	/* Behind the end, the last page can have anything from a mapping */
 	if (!ret && iocb->ki_pos > size)
@@ -999,6 +1000,10 @@ static ssize_t v5_write_once(struct kiocb *iocb, struct iov_iter *from,
 	if (iocb->ki_flags & IOCB_DIRECT) {
 		ret = iomap_dio_rw(iocb, from, V5_IOMAP, &v5_dio_ops,
 		    IOMAP_DIO_FORCE_WAIT, NULL, 0);
+		/* It can have changed blocks behind the end, and the page cache
+		 * need not know */
+		if (ret < 0 && ret != -ENOTBLK && end > size)
+			V5_I(inode)->tail = V5_TAIL_DIRTY;
 		*synced = ret != -ENOTBLK;
 	}
 	/* Also if the pages could not be dropped for a direct write */
