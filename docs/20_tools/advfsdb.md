@@ -27,8 +27,8 @@ Options come before the volume.
 
 A file is named by its path or by `#<tag>`.  Block numbers count blocks of
 8 KiB.  Numbers are decimal, or hex with `0x`.  A volume of
-[format version 5](#volumes-of-version-5) has its own block size and only two
-commands.
+[format version 5](#volumes-of-version-5) has its own block size and only
+three commands.
 
 ## Commands
 
@@ -485,8 +485,8 @@ unpacks it as a sparse file again.  Say which tools made the image and whether
 
 ## Volumes of version 5
 
-[Format version 5](README.md#format-version-5) is shown by `header` and
-`block <n>`.  Nothing makes such volumes yet.  The examples are from an image
+[Format version 5](README.md#format-version-5) is shown by `header`,
+`block <n>` and `log`.  Nothing makes such volumes yet.  The examples are from an image
 made the way `tests/unit/test_vol5.c` makes one, with a far copy added.
 
 `advfsdb` uses these commands on a volume that [has version
@@ -497,7 +497,11 @@ exits with 2.  The command `header` reads any volume as one of version 5.
 - Every other command exits with 2.
 - `-r`, `-V` and `--rw` exit with 2.  This is so for `header` on any volume.
 - With `block`, a `-v` other than the number of the volume exits with 2.
-- If there is no good header, `block` exits with 2 and names `header`.
+- If there is no good header, every command but `header` exits with 2.  It says
+  to look with `header`, and that the volume can also have version 4 with an
+  interrupted change to version 5.
+- If the header has an incompatible feature that `advfsdb` does not know, it
+  warns that what is shown can be wrong.
 - The volume is only read.  If it is in use, a warning says that what is shown
   can be wrong.
 
@@ -528,6 +532,11 @@ The first three lines are the three places of the header.  The far copy is at a
 place that the header names.  If neither of the first two places is good, it is
 looked for in the last whole 64 KiB.  `far copy  none` means that there is no
 place for it.
+
+The near copy can lead to metadata that is damaged or of another file system,
+for example one that an older file system has left.  If it is the one that
+counts so far, and the last whole 64 KiB has a good header with good metadata
+of its own, that one is shown and used as the far copy.
 
 A line says what is wrong with its place, for example `wrong checksum`,
 `not a header of version 5` or `of an upgrade that has not finished`.  A good
@@ -576,6 +585,32 @@ one, the fields that it has of itself follow.  Then come its bytes.  A block tha
 `not a block of metadata`, without fields, and the exit status is 0.  A damaged
 one shows what is wrong in the first line, and the exit status is 1.  So is it
 for a block behind the end of the volume, or one that cannot be read.
+
+### log
+
+`log` shows [the log](advfs-replay.md#volumes-of-version-5) and changes nothing.
+It takes no arguments, so there is no `log replay`.  The log is on volume 1.
+
+```
+$ advfsdb one.img log
+log: 254 pages of 4096 bytes from byte 1052672 on
+anchor A: generation 4, epoch 3, tail is segment 1 at page 252, durable up to 2
+anchor B: the same
+  segment 1: page 252, 1 pages, 0 records, transactions 0 to 0, durable up to 0
+  segment 2: page 253, 2 pages, 1 records, transactions 1 to 5, durable up to 1
+  segment 3: page 1, 1 pages, 1 records, transactions 6 to 6, durable up to 2
+  volume 1 block 600: segments 2 to 3, ok
+log: 3 segments in use, 1 blocks to write
+```
+
+The exit status is 1 if the log is damaged or cannot be read, or if the volume
+is not volume 1.
+
+`log` also says [whether the blocks are in place](advfs-replay.md#the-output),
+and if the log cannot be replayed to the disk, why.  This does not change the
+exit status.  `advfsdb` takes one volume of version 5.  So for a log that
+changes blocks of another one, the reason is
+`it changes a volume that is not given`.
 
 ## Changing a volume
 

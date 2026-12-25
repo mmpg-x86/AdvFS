@@ -3,6 +3,8 @@
 **Audience:** developers of the port.
 **Source:** [`tools/advfs-replay/main.c`](../../tools/advfs-replay/main.c),
 [`lib/userspace/advfs_jrnl.c`](../../lib/userspace/advfs_jrnl.c).
+For version 5: [`tools/advfs-replay/v5.c`](../../tools/advfs-replay/v5.c),
+[`lib/userspace/advfs5_jrnl.c`](../../lib/userspace/advfs5_jrnl.c).
 
 ---
 
@@ -16,6 +18,9 @@ advfs-replay [-V volume]... <volume> replay [--dry-run] [--to-lsn n]
 `advfs-replay` shows the journal and replays it.  The replay follows the
 rules of the kernel module.  `fsck_advfs -p` replays the journal too, so this
 tool is for looking at the journal, or for replaying and nothing else.
+
+Up to the examples, this page is about version 4.  See
+[Volumes of version 5](#volumes-of-version-5) for the other one.
 
 ## Commands and options
 
@@ -263,8 +268,123 @@ $ advfs-replay x.img scan
 log: 0 pages without a record, log is clean
 ```
 
-A volume of [format version 5](README.md#format-version-5) or newer is refused
-by every command, and nothing is changed.  The exit status is 1.
+## Volumes of version 5
+
+The commands work on [format version 5](README.md#format-version-5) too, which
+calls the journal the log.  Nothing makes such volumes yet.  The examples are
+from images made the way `tests/unit/test_jrnl5.c` makes them.
+
+The volume in front of the command decides which version is meant, in the same
+way as [for `advfsdb`](advfsdb.md#volumes-of-version-5).  Give more volumes with
+`-V`.  The log is on volume 1, which has to be one of them.  `--to-lsn` is not
+for version 5 and exits with 2.
+
+| Command | What it shows or does |
+|---------|-----------------------|
+| `scan` | The anchors, the segments, and the blocks that would get a wrong header. |
+| `dump` | The anchors, the segments and every block that the log changes.  It does not print single records. |
+| `verify` | The anchors, and `verify: OK` or `verify: FAIL`. |
+| `replay --dry-run` | The anchors and every block that the log changes. |
+| `replay` | Write these blocks and leave the log clean. |
+
+They say how many segments are in use and how many blocks are to write, or what
+is wrong with the log.
+
+```
+$ advfs-replay one.img scan
+log: 254 pages of 4096 bytes from byte 1052672 on
+anchor A: generation 4, epoch 3, tail is segment 1 at page 252, durable up to 2
+anchor B: the same
+  segment 1: page 252, 1 pages, 0 records, transactions 0 to 0, durable up to 0
+  segment 2: page 253, 2 pages, 1 records, transactions 1 to 5, durable up to 1
+  segment 3: page 1, 1 pages, 1 records, transactions 6 to 6, durable up to 2
+log: 3 segments in use, 1 blocks to write
+
+$ advfs-replay one.img replay
+log: 254 pages of 4096 bytes from byte 1052672 on
+anchor A: generation 4, epoch 3, tail is segment 1 at page 252, durable up to 2
+anchor B: the same
+log: 3 segments in use, 1 blocks to write
+1 blocks written, log is clean
+
+$ advfs-replay one.img replay
+log: nothing to replay, log is clean
+```
+
+### The output
+
+- **Anchors.**  The log has two.  The line of the newer one shows where the log
+  starts (the tail), and `clean` if it is marked so.  The other line says
+  `the same`, `older` or `not valid`.
+- **Segments.**  Each line has the number of the segment, its first page, its
+  size, the number of records, its transactions, and up to which segment the
+  log was durable when it was written.
+- **Blocks.**  `volume 1 block 600: segments 2 to 3, ok` is a block that the
+  replay makes from segments 2 to 3, and what is wrong with its header.
+
+If there are blocks to write and the log is marked clean, the tools read them
+from the disk.  The line with their number then ends with one of these:
+
+| End of the line | Meaning |
+|-----------------|---------|
+| `, which are in place already` | Both anchors are the same, all volumes of the blocks are given, and each block is on the disk. |
+| `, although it is marked as clean` | One of these is not so, and `replay` does not take the mark. |
+
+A log that is not marked clean has neither.
+
+If the log is good but `replay` would [refuse](#when-replay-writes-nothing) to
+write it, they also print `log: it cannot be replayed to the disk: <reason>`.
+`verify` is about the log and can still say `verify: OK`.  `replay --dry-run`
+exits with 1.
+
+### Read errors
+
+A page of the log that cannot be read can be where the log ends, for example
+after a torn write.  This is only so if the drive says that it cannot read the
+page: the error is `ENODATA` or `EILSEQ`.  On Linux, a read that fails with
+`EIO` is tried again with direct I/O, to get this error.  `advfs-replay` then
+says `log: page <n> (byte <offset>) cannot be read`.
+
+Every other error stops the reading.  The tools say
+`log: <error>, which says nothing about the log`, `verify` fails and `replay`
+writes nothing.  Another try can work.
+
+### When replay writes nothing
+
+`replay` first looks whether there is anything to do.  If both anchors are the
+same and marked clean, and the blocks of the log are in place, it says
+`log: nothing to replay, log is clean`, writes nothing and exits with 0.
+
+Else it refuses in these cases.  It says
+`The log cannot be replayed: <reason>; nothing was written.` and exits with 1.
+
+| `<reason>` | Meaning |
+|------------|---------|
+| `cannot be read`, `no valid anchor`, `written by a newer version`, `the oldest segment is damaged`, `a segment in the middle is damaged`, `wrong record`, `a block for a change is missing` | What is wrong with the log. |
+| `no such block, or no memory` | A record is for a block that cannot hold metadata, or there is not enough memory.  A line in front of it says which. |
+| `it changes a volume that is not given` | Give it with `-V`. |
+| `the header of a volume is damaged` | The header at byte 131072 is not the one that is used: only a copy is left. |
+| `a volume is larger than its device` | |
+| `the file system has features that are not known here` | The header of volume 1 has an unknown feature: incompatible, read-only or log.  The headers of the other volumes are not looked at for this. |
+| `the drive has larger sectors than the log was made for` | The sectors of the device of volume 1 are larger than the alignment. |
+| `it is damaged` | None of the above, but a block would get a wrong header. |
+
+`scan`, `dump` and `verify` print these reasons too if the log itself is good,
+[as above](#the-output).  This does not change their exit status.
+
+A record for a block that cannot hold metadata counts as damage: a block of the
+header area, of the log or of the far copy, or one behind the end of the volume.
+
+`replay` writes the anchors, the blocks, an empty segment and the anchors again.
+It can be interrupted at any point and run again.  If a write fails, it says
+`writing failed, run it again` and exits with 1.
+
+The exit status is 1 also if a volume has no good header, if volume 1 is not
+given, or if the volumes do not belong together.  For a volume without a good
+header the message says that it can also have version 4 with an interrupted
+change to version 5.
+
+### A volume in doubt
 
 A volume with a damaged superblock can be [in
 doubt](README.md#a-volume-in-doubt).  `scan`, `dump`, `verify` and

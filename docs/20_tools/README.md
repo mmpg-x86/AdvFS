@@ -95,17 +95,17 @@ is one more reason for the copy.
 ## Format version 5
 
 Format version 5 has its own magic number in the superblock, which it calls the
-header.  The tools can show the header of such a volume and single blocks of its
-metadata.  They cannot check, repair or list it.  Nothing makes volumes of
-version 5 yet.
+header.  The tools can show the header of such a volume, single blocks of its
+metadata and its log, and replay the log.  They cannot check, repair or list
+it.  Nothing makes volumes of version 5 yet.
 
 | Tool | On a volume of version 5 |
 |------|--------------------------|
-| `advfsdb` | [`header` and `block <n>`](advfsdb.md#volumes-of-version-5) show it.  Every other command exits with 2. |
+| `advfsdb` | [`header`, `block <n>` and `log`](advfsdb.md#volumes-of-version-5) show it.  Every other command exits with 2. |
 | `fsck_advfs` | Refuses in every mode, then [prints the state of the header and its copies](fsck_advfs.md#format-version-5).  Exit status 8. |
-| `advfs-replay` | Refuses every command.  Exit status 1. |
+| `advfs-replay` | [Shows and replays the log](advfs-replay.md#volumes-of-version-5). |
 
-Nothing on the volume is changed.
+Only `advfs-replay ... replay` writes to such a volume.
 
 ### Which version a volume has
 
@@ -136,17 +136,17 @@ It is also in doubt if there is such a header, but the first magic number is the
 old one, with a wrong checksum.  Without any of these, the volume is taken as
 one of version 4.  The second magic number does not count here.
 
-A volume of version 5 or newer is refused, and nothing is changed.  The message
-is `<volume>: this volume has version 5 of the format, or a newer one, which
+The other tools refuse a volume of version 5 or newer, and change nothing.  The
+message is `<volume>: this volume has version 5 of the format, or a newer one, which
 these tools do not know; nothing was changed`.  If the first magic number is
 neither of the two, it is `<volume>: the superblock is damaged, and there is a
 copy of one of version 5: the volume has version 5 of the format, which these
 tools do not know, or version 4 and its change to version 5 was interrupted;
 nothing was changed`.
 
-`advfsdb` shows a volume of version 5 with its own commands.  A newer version
-with the old magic number is refused with the first message, and exit status 2,
-except for `header`.
+`advfsdb` and `advfs-replay` handle a volume of version 5 with their own
+commands.  A newer version with the old magic number is refused with the first
+message: `advfsdb` exits with 2, except for `header`, and `advfs-replay` with 1.
 
 [`mkfs_advfs`](mkfs_advfs.md#what-happens-to-old-data) replaces a volume of
 version 5 only with `-F` or after a yes.
