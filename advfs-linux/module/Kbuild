@@ -58,6 +58,7 @@ advfs-y += ../../lib/advfs/advfs5_tree.o
 advfs-y += ../../lib/advfs/advfs5_map.o
 advfs-y += ../../lib/advfs/advfs5_space.o
 advfs-y += ../../lib/advfs/advfs5_quota.o
+advfs-y += ../../lib/advfs/advfs5_newvol.o
 
 # Include paths:
 #  - project include/ for advfs/ods.h, advfs/advfs_compat.h, etc.

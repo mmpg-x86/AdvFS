@@ -15,6 +15,7 @@
 #include "tree5_vectors.h"
 #include "map5_vectors.h"
 #include "edit5_vectors.h"
+#include "newvol5_vectors.h"
 #include "quota5_vectors.h"
 #include "units_vectors.h"
 
@@ -360,6 +361,22 @@ static void advfs_test_quota5(struct kunit *test)
 		    "%s, line of quota5_vectors.h", quota5_vectors[i].what);
 }
 
+/* The metadata of a volume that is added */
+static void advfs_test_newvol5(struct kunit *test)
+{
+	struct newvol5_test *t = kvzalloc(sizeof(*t), GFP_KERNEL);
+	size_t i;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	for (i = 0; i < NEWVOL5_VECTORS; i++) {
+		KUNIT_EXPECT_EQ_MSG(test, newvol5_run(t, &newvol5_vectors[i]),
+		    0, "%s, line of newvol5_vectors.h",
+		    newvol5_vectors[i].what);
+		cond_resched();
+	}
+	kvfree(t);
+}
+
 static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_units),
 	KUNIT_CASE(advfs_test_blk_disk),
@@ -372,6 +389,7 @@ static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_tree5),
 	KUNIT_CASE(advfs_test_map5),
 	KUNIT_CASE(advfs_test_edit5),
+	KUNIT_CASE(advfs_test_newvol5),
 	KUNIT_CASE(advfs_test_quota5),
 	{}
 };

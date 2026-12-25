@@ -772,11 +772,12 @@ cell5_run_places(void)
 		advfs5_extent_t e = { .off = 0,
 			.at = ADVFS_W64(ADVFS5_EXT_HOLE) };
 		struct advfs5_extent x;
+		uint32_t rest;
+		const uint64_t all = advfs_div64(1ULL << 63, i, &rest);
 
 		/* 2^63 bytes, and no more */
-		if (!advfs5_extent_get(&e, (1ULL << 63) / i, i, &x) ||
-		    x.len != (1ULL << 63) / i ||
-		    advfs5_extent_get(&e, (1ULL << 63) / i + 1, i, &x))
+		if (!advfs5_extent_get(&e, all, i, &x) || x.len != all ||
+		    advfs5_extent_get(&e, all + 1, i, &x))
 			return __LINE__;
 	}
 	return 0;
