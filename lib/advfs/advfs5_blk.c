@@ -102,8 +102,14 @@ advfs5_blk_check(const void *blk, uint32_t size, const uint8_t uuid[16],
 		return ADVFS5_BLK_UUID;
 	if (ADVFS_R64(h->addr) != addr)
 		return ADVFS5_BLK_ADDR;
-	if (!owner)
-		return ADVFS5_BLK_OK;
+	return owner ? advfs5_blk_fits(blk, owner) : ADVFS5_BLK_OK;
+}
+
+enum advfs5_blk_state
+advfs5_blk_fits(const void *blk, const struct advfs5_blk_owner *owner)
+{
+	const advfs5_blk_t *h = blk;
+
 	if (ADVFS_R32(h->magic) != owner->magic)
 		return ADVFS5_BLK_KIND;
 	if (ADVFS_R64(h->fileset) != owner->fileset ||
