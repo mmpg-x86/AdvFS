@@ -24,7 +24,7 @@ static int fd, nfail;
 } while (0)
 
 static void
-put(uint64_t pos, uint64_t generation, uint8_t uuid)
+put_far(uint64_t pos, uint64_t generation, uint8_t uuid, uint64_t far_pos)
 {
 	advfs5_hdr_t h;
 
@@ -32,12 +32,39 @@ put(uint64_t pos, uint64_t generation, uint8_t uuid)
 	h.blk_cnt = ADVFS_W64((FAR_POS + ADVFS5_HDR_UNIT) / 4096U);
 	h.log_blk = ADVFS_W64(80);
 	h.log_blk_cnt = ADVFS_W64(512);
-	h.far_pos = ADVFS_W64(FAR_POS);
+	h.far_pos = ADVFS_W64(far_pos);
 	h.pos = ADVFS_W64(pos);
 	h.generation = ADVFS_W64(generation);
 	h.meta_uuid[0] = uuid;
 	advfs5_hdr_seal(&h);
 	CHECK(pwrite(fd, &h, sizeof(h), (off_t)pos) == (ssize_t)sizeof(h));
+}
+
+static void
+put(uint64_t pos, uint64_t generation, uint8_t uuid)
+{
+	put_far(pos, generation, uuid, FAR_POS);
+}
+
+/* The first block of the metadata of all these headers */
+static void
+put_meta(uint8_t uuid)
+{
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_CELLS, .file = 256, .pos = 1,
+	};
+	uint8_t blk[4096];
+	advfs5_hdr_t h;
+	uint64_t at;
+
+	hdr5_base(&h);
+	h.meta_uuid[0] = uuid;
+	at = ADVFS_R64(h.meta_blk);
+	advfs5_blk_init(blk, sizeof(blk), h.meta_uuid, advfs5_addr(1, at),
+	    &owner);
+	advfs5_blk_seal(blk, sizeof(blk), 5);
+	CHECK(pwrite(fd, blk, sizeof(blk), (off_t)at * 4096) ==
+	    (ssize_t)sizeof(blk));
 }
 
 static void
@@ -79,6 +106,7 @@ main(void)
 	CHECK(best(false) == -1);
 	CHECK(!advfs5_hdrs_search(fd, SIZE, 0, &c, &nerr));
 
+	put_meta(1);
 	put(FAR_POS, 7, 1);
 	put(ADVFS5_HDR_NEAR_POS, 7, 1);
 	put(ADVFS5_HDR_POS, 7, 1);
@@ -106,6 +134,33 @@ main(void)
 	put(FAR_POS, 99, 2);
 	put(ADVFS5_HDR_POS, 1, 1);
 	CHECK(best(false) == ADVFS5_COPY_MAIN);
+
+	/* Without the header the copy counts that has metadata of its own, also
+	 * if it is the older one */
+	wipe(ADVFS5_HDR_POS);
+	put(ADVFS5_HDR_NEAR_POS, 1, 1);
+	CHECK(best(false) == ADVFS5_COPY_NEAR);
+	put_meta(2);
+	CHECK(best(false) == ADVFS5_COPY_FAR);
+	CHECK(advfs5_hdrs_read(fd, SIZE, &hs) && !hs.unsure &&
+	    hs.copy[ADVFS5_COPY_NEAR].other);
+	/* Also if it is not where the older one had its far copy */
+	put_far(ADVFS5_HDR_NEAR_POS, 1, 1, 0);
+	CHECK(best(false) == ADVFS5_COPY_FAR);
+	put_far(ADVFS5_HDR_NEAR_POS, 1, 1, FAR_POS - ADVFS5_HDR_UNIT);
+	CHECK(best(false) == ADVFS5_COPY_FAR);
+	put(ADVFS5_HDR_NEAR_POS, 1, 1);
+	/* If none has, one is only good enough to look at */
+	put_meta(3);
+	CHECK(best(false) == ADVFS5_COPY_NEAR);
+	CHECK(advfs5_hdrs_read(fd, SIZE, &hs) && hs.unsure);
+	/* But the header always counts */
+	put(ADVFS5_HDR_POS, 1, 1);
+	CHECK(advfs5_hdrs_read(fd, SIZE, &hs) && !hs.unsure &&
+	    hs.best == ADVFS5_COPY_MAIN &&
+	    hs.copy[ADVFS5_COPY_MAIN].meta == ADVFS5_BLK_UUID);
+
+	wipe(ADVFS5_HDR_NEAR_POS);
 
 	/* An image in a file of the volume is in another place than it says */
 	put(ADVFS5_HDR_POS, 9, 3);

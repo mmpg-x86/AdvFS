@@ -5,6 +5,7 @@
  */
 #include <errno.h>
 #include <inttypes.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -14,35 +15,64 @@
 /* A disk may only read whole sectors of this size */
 #define READ_SZ		4096U
 
+/* Read len bytes.  What is missing at the end of an image is 0.  Returns how
+ * many could be read, and errno is set if that is not all of them. */
+static size_t
+read_at(int fd, uint64_t pos, uint8_t *buf, size_t len)
+{
+	size_t off;
+	ssize_t n;
+
+	memset(buf, 0, len);
+	for (off = 0; off < len; off += (size_t)n) {
+		n = pread(fd, buf + off, len - off, (off_t)(pos + off));
+		if (n < 0 && errno == EINTR)
+			n = 0;
+		else if (n < 0)
+			return off;
+		else if (n == 0)
+			break;
+	}
+	return len;
+}
+
+/* Whether the first block of the metadata belongs to the header */
+static void
+copy_meta(int fd, advfs5_copy_t *c)
+{
+	const uint32_t size = ADVFS_R32(c->h.blk_size);
+	const uint64_t blk = ADVFS_R64(c->h.meta_blk);
+	uint8_t *buf = malloc(size);
+
+	c->meta = ADVFS5_BLK_NONE;
+	if (buf == NULL)
+		c->meta_err = ENOMEM;
+	else if (read_at(fd, blk << advfs5_hdr_blk_bits(&c->h), buf, size) !=
+	    size)
+		c->meta_err = errno;
+	else
+		c->meta = advfs5_blk_check(buf, size, c->h.meta_uuid,
+		    advfs5_addr(ADVFS_R16(c->h.vd_index), blk), NULL);
+	free(buf);
+}
+
 static void
 copy_read(int fd, uint64_t pos, advfs5_copy_t *c)
 {
 	uint8_t buf[READ_SZ];
-	size_t off;
-	ssize_t n;
 
 	memset(c, 0, sizeof(*c));
 	c->pos = pos;
 	c->state = ADVFS5_HDR_NONE;
-	memset(buf, 0, sizeof(buf));
-	/* What is missing at the end of an image is 0 */
-	for (off = 0; off < sizeof(buf); off += (size_t)n) {
-		n = pread(fd, buf + off, sizeof(buf) - off,
-		    (off_t)(pos + off));
-		if (n < 0 && errno == EINTR) {
-			n = 0;
-		} else if (n < 0) {
-			/* The header can be in front of the bad sector */
-			if (off >= sizeof(c->h))
-				break;
-			c->err = errno;
-			return;
-		} else if (n == 0) {
-			break;
-		}
+	/* The header can be in front of a bad sector */
+	if (read_at(fd, pos, buf, sizeof(buf)) < sizeof(c->h)) {
+		c->err = errno;
+		return;
 	}
 	memcpy(&c->h, buf, sizeof(c->h));
 	c->state = advfs5_hdr_check(&c->h, pos);
+	if (c->state == ADVFS5_HDR_OK)
+		copy_meta(fd, c);
 }
 
 static bool
@@ -52,15 +82,30 @@ good(const advfs5_copy_t *c)
 	    !c->other;
 }
 
+static bool
+meta_good(const advfs5_copy_t *c)
+{
+	return c->meta_err == 0 && c->meta == ADVFS5_BLK_OK;
+}
+
+static bool
+same_fs(const advfs5_hdr_t *a, const advfs5_hdr_t *b)
+{
+	return memcmp(a->meta_uuid, b->meta_uuid, sizeof(a->meta_uuid)) == 0 &&
+	    a->vd_index == b->vd_index;
+}
+
 /*
  * A good header decides, also if a copy is newer: then a change was interrupted
- * before it got there.  Without it the newest good copy counts.  An older file
- * system can have left its far copy near the end of the device, so all have to
- * be of the same one as the first good one, which is nearer to the start.
+ * before it got there.  Without it the newest copy counts that leads to
+ * metadata of its own.  An older file system can have left its far copy near
+ * the end of the device.  If nothing else tells which one is right, that is the
+ * one nearer to the start.
  */
 static void
 choose(advfs5_hdrs_t *hs)
 {
+	const advfs5_copy_t *b;
 	advfs5_copy_t *c;
 	int i;
 
@@ -70,18 +115,21 @@ choose(advfs5_hdrs_t *hs)
 		c->other = false;
 		if (!good(c))
 			continue;
-		if (hs->best < 0) {
+		b = hs->best < 0 ? NULL : &hs->copy[hs->best];
+		if (b == NULL || (hs->best != ADVFS5_COPY_MAIN &&
+		    (meta_good(c) != meta_good(b) ? meta_good(c) :
+		    same_fs(&c->h, &b->h) && ADVFS_R64(c->h.generation) >
+		    ADVFS_R64(b->h.generation))))
 			hs->best = i;
-			continue;
-		}
-		if (memcmp(c->h.meta_uuid, hs->copy[hs->best].h.meta_uuid,
-		    sizeof(c->h.meta_uuid)) != 0 ||
-		    c->h.vd_index != hs->copy[hs->best].h.vd_index)
-			c->other = true;
-		else if (hs->best != ADVFS5_COPY_MAIN &&
-		    ADVFS_R64(c->h.generation) >
-		    ADVFS_R64(hs->copy[hs->best].h.generation))
-			hs->best = i;
+	}
+	if (hs->best < 0)
+		return;
+	b = &hs->copy[hs->best];
+	hs->unsure = hs->best != ADVFS5_COPY_MAIN && !meta_good(b);
+	for (i = 0; i < ADVFS5_COPIES; i++) {
+		c = &hs->copy[i];
+		if (good(c))
+			c->other = !same_fs(&c->h, &b->h);
 	}
 }
 
@@ -89,21 +137,34 @@ bool
 advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs)
 {
 	const advfs5_hdr_t *h;
-	uint64_t far_pos = 0;
+	uint64_t last = 0, far_pos;
+	advfs5_copy_t old;
 
 	memset(hs, 0, sizeof(*hs));
 	hs->size = size;
 	copy_read(fd, ADVFS5_HDR_POS, &hs->copy[ADVFS5_COPY_MAIN]);
 	copy_read(fd, ADVFS5_HDR_NEAR_POS, &hs->copy[ADVFS5_COPY_NEAR]);
 	choose(hs);
-	if (hs->best >= 0)
-		far_pos = ADVFS_R64(hs->copy[hs->best].h.far_pos);
-	else if (size >= ADVFS5_RESERVED + (uint64_t)ADVFS5_HDR_UNIT)
-		far_pos = size / ADVFS5_HDR_UNIT * ADVFS5_HDR_UNIT -
+	/* Where it is if the device still has its size */
+	if (size >= ADVFS5_RESERVED + (uint64_t)ADVFS5_HDR_UNIT)
+		last = size / ADVFS5_HDR_UNIT * ADVFS5_HDR_UNIT -
 		    ADVFS5_HDR_UNIT;
+	far_pos = hs->best >= 0 ? ADVFS_R64(hs->copy[hs->best].h.far_pos) :
+	    last;
 	if (far_pos != 0) {
 		copy_read(fd, far_pos, &hs->copy[ADVFS5_COPY_FAR]);
 		choose(hs);
+	}
+	/* An older file system can have left the near copy, with another place
+	 * for the far one */
+	if (hs->unsure && last != 0 && last != far_pos) {
+		old = hs->copy[ADVFS5_COPY_FAR];
+		copy_read(fd, last, &hs->copy[ADVFS5_COPY_FAR]);
+		if (good(&hs->copy[ADVFS5_COPY_FAR]) &&
+		    meta_good(&hs->copy[ADVFS5_COPY_FAR]))
+			choose(hs);
+		else
+			hs->copy[ADVFS5_COPY_FAR] = old;
 	}
 	if (hs->best < 0)
 		return false;
@@ -178,9 +239,12 @@ advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out)
 		else if (c->other)
 			fprintf(out, "of another file system\n");
 		else
-			fprintf(out, "generation %" PRIu64 "%s\n", gen,
+			fprintf(out, "generation %" PRIu64 "%s%s%s\n", gen,
 			    i == hs->best ? ", used" : gen < used ? ", old" :
 			    gen > used ? ", of a change that was interrupted" :
-			    "");
+			    "", meta_good(c) ? "" : ", its metadata: ",
+			    meta_good(c) ? "" : c->meta_err != 0 ?
+			    strerror(c->meta_err) :
+			    advfs5_blk_strstate(c->meta));
 	}
 }

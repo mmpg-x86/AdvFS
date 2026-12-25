@@ -3,8 +3,7 @@
 /*
  * advfs5_hdrs.h -- the header of a volume of version 5 and its copies
  *
- * Only reads.  Whether the metadata that a header leads to belongs to it is
- * not looked at here: that needs the blocks of version 5.
+ * Only reads.
  */
 
 #ifndef _ADVFS5_HDRS_H_
@@ -14,6 +13,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "advfs5_blk.h"
 #include "advfs5_hdr.h"
 
 enum {
@@ -29,21 +29,27 @@ typedef struct advfs5_copy {
 	int		 err;		/* errno, if it could not be read */
 	enum advfs5_hdr_state state;
 	bool		 other;		/* good, but of another file system */
+	/* The first block of the metadata that it leads to, if state is OK */
+	int		 meta_err;	/* errno, if that could not be read */
+	enum advfs5_blk_state meta;
 	advfs5_hdr_t	 h;		/* only of use if state is OK */
 } advfs5_copy_t;
 
 typedef struct advfs5_hdrs {
 	advfs5_copy_t	 copy[ADVFS5_COPIES];
 	int		 best;		/* the one that counts, or -1 */
+	bool		 unsure;	/* that is a copy, and its metadata is
+					 * damaged or not its own: good enough
+					 * to look at, but not for a repair */
 	uint64_t	 size;		/* of the device */
 	bool		 cut;		/* the volume is larger than that */
 } advfs5_hdrs_t;
 
 /*
  * Read the header and both copies of the open device or image fd, which has
- * size bytes.  The header counts if it is good, and else the newest copy.  If
- * the first two places are damaged, the far copy is looked for in the last
- * whole 64 KiB.  True if there is a good one.
+ * size bytes.  The header counts if it is good, and else the newest copy that
+ * leads to metadata of its own.  If the first two places are damaged, the far
+ * copy is looked for in the last whole 64 KiB.  True if there is a good one.
  */
 bool advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs);
 
