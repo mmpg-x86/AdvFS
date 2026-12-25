@@ -648,6 +648,11 @@ memory.  The log is on volume 1, so volume 1 has to be given.
 all could be checked.  It exits with 0 only for `OK`.  Leaks alone are still
 `OK`.
 
+A volume has a copy of the metadata block with its fixed cells.  If one of the
+two is damaged, all commands read from the good one.  `verify` still counts it
+as an error.  [`fsck_advfs -p`](fsck_advfs.md#format-version-5) writes both
+again.
+
 ```
 $ advfsdb f.img verify
 3 files, 2 folders, 1 other, 615 of 65536 blocks in use, 0 leaks
