@@ -36,7 +36,7 @@ static uint64_t mix(uint64_t x)
 	return x ^ x >> 31;
 }
 
-static uint32_t rnd(uint32_t n)
+uint32_t rnd(uint32_t n)
 {
 	rng += 0x9E3779B97F4A7C15ULL;
 	return mix(rng) % n;
@@ -189,12 +189,18 @@ static void crash(void)
 	}
 }
 
+void sim_crashed(void)
+{
+	longjmp(crashed, 1);
+}
+
 static void step(void)
 {
 	if (++steps == crash_at) {
 		trace("CRASH\n");
 		crash();
-		longjmp(crashed, 1);
+		log5_abandon();
+		sim_crashed();
 	}
 }
 
@@ -261,6 +267,11 @@ bool io_done(int id)
 	return i < 0 || ops[i].arrived;
 }
 
+bool io_durable(int id)
+{
+	return find(id) < 0;
+}
+
 void io_wait(int id)
 {
 	/* Others can be faster */
@@ -272,6 +283,22 @@ void io_wait(int id)
 			step();
 		}
 	}
+}
+
+bool io_progress(void)
+{
+	int i, n = 0;
+
+	for (i = 0; i < nr_ops; i++)
+		n += !ops[i].arrived;
+	if (!n)
+		return false;
+	n = rnd(n);
+	for (i = 0; ops[i].arrived || n--; i++)
+		;
+	arrive(i);
+	step();
+	return true;
 }
 
 /* Some of the writes that are under way arrive */
@@ -392,7 +419,6 @@ static void state_at(uint64_t txn, struct state *s)
 		act(s, &acts[i]);
 }
 
-static struct log5 l;
 static uint64_t next_txn;
 static uint64_t nr_values;	/* transactions can be done again, not these */
 
@@ -409,16 +435,16 @@ static void do_act(enum what what, int b, uint32_t off, uint32_t len)
 	act(&cur, &a);
 	switch (what) {
 	case CHANGE:
-		log5_change(&l, b, off, cur.c[b] + off, len);
+		log5_change(log5_main, b, off, cur.c[b] + off, len);
 		break;
 	case NEW:
-		log5_new(&l, b);
+		log5_new(log5_main, b);
 		break;
 	case RELEASE:
-		log5_free(&l, b);
+		log5_free(log5_main, b);
 		break;
 	case WRITE_DATA:
-		log5_data(&l, b, cur.c[b]);
+		log5_data(log5_main, b, cur.c[b]);
 		break;
 	}
 }
@@ -437,7 +463,7 @@ static bool right_seq(uint64_t seq, uint64_t txn)
 }
 
 /* The result of a failure, NULL if all is as after this transaction */
-static const char *compare(uint64_t txn)
+static const char *compare(struct log5 *l, uint64_t txn)
 {
 	static struct state want;
 	static char msg[200];
@@ -450,7 +476,7 @@ static const char *compare(uint64_t txn)
 
 		if (want.kind[b] == FREE)
 			continue;
-		io_read(BLK_OFF(&geo, b), buf, BLKSZ);
+		log5_read(l, b, buf);
 		if (skip && advfs5_blk_check(buf, BLKSZ, geo.uuid,
 		    advfs5_addr(1, b), NULL) != ADVFS5_BLK_OK) {
 			snprintf(msg, sizeof(msg), "block %d: checksum", b);
@@ -499,22 +525,28 @@ static void restore(void)
  */
 static int try_mount(const char *what, int want_err, uint64_t want)
 {
-	static struct log5 t;
 	uint64_t txn = 0;
 	const char *why = NULL;
 	long at = crash_at;
 	int err;
 
+	bool read_only = log5_is_module && rnd(3) == 0;
+	int id = next_id;
+
 	crash_at = 0;
-	trace("-- %s\n", what);
-	err = log5_mount(&t, &geo, &txn);
+	trace("-- %s%s\n", what, read_only ? ", read-only" : "");
+	err = log5_mount(log5_other, &geo, read_only, &txn);
 	crash_at = at;
 	if (err != want_err)
 		why = want_err ? "mounted" : "not mounted";
 	else if (!err && txn != want)
 		why = "another transaction";
 	else if (!err)
-		why = compare(txn);
+		why = compare(log5_other, txn);
+	if (read_only && !err)
+		log5_unmount(log5_other);
+	if (read_only && next_id != id)
+		why = "written";
 	restore();
 	return why ? fail(what, why) : 0;
 }
@@ -593,18 +625,19 @@ out:
 	return bad;
 }
 
-static void transaction(int max_blk)
+/* hot: half of the changes are to four blocks that are never freed */
+static void transaction(int max_blk, int blocks, int keep, bool hot)
 {
 	uint64_t used = 0;
 	int n = 1 + rnd(max_blk), i, b;
 
-	log5_begin(&l, next_txn, n);
+	log5_begin(log5_main, next_txn, n);
 	for (i = 0; i < n; i++) {
-		b = rnd(2) ? rnd(4) : rnd(NBLK);
+		b = hot && rnd(2) ? rnd(4) : rnd(blocks);
 		if (used >> b & 1)
 			continue;
 		used |= 1ULL << b;
-		if (cur.kind[b] == META && (b < 4 || rnd(8))) {
+		if (cur.kind[b] == META && ((hot && b < 4) || rnd(keep))) {
 			int k = 1 + rnd(3);
 
 			while (k--) {
@@ -618,14 +651,15 @@ static void transaction(int max_blk)
 			}
 		} else if (cur.kind[b] != FREE) {
 			do_act(RELEASE, b, 0, 0);
-		} else if (b >= 4 && rnd(2) && log5_free_for_data(&l, b)) {
+		} else if (b >= 4 && rnd(2) && log5_free_for_data(log5_main, b)) {
 			do_act(WRITE_DATA, b, 0, 0);
-		} else {
+		} else if (log5_free_for_meta(log5_main, b)) {
 			do_act(NEW, b, 0, 0);
 			do_act(CHANGE, b, BLK_HDR, BLKSZ - BLK_HDR);
 		}
 	}
 	next_txn++;
+	log5_end(log5_main);
 }
 
 static int history(void)
@@ -634,7 +668,7 @@ static int history(void)
 	/* Steps to a crash: somewhere, in a recovery, at its anchors */
 	static const uint32_t ends[] = { 1000, 1000, 30, 8 };
 	int mounts = 2 + rnd(8), m, i, max_blk, eager, busy;
-	bool tight;
+	bool tight, few, hot;
 	volatile uint64_t low = 0;
 	const char *why;
 	uint64_t txn;
@@ -667,6 +701,8 @@ static int history(void)
 	next_txn = 1;
 	nr_values = 0;
 	max_blk = 1 + rnd(5);
+	few = log5_is_module && rnd(2);
+	hot = !few || rnd(2);
 	eager = tight ? 1000 : 1 + rnd(20);
 	busy = 1 + rnd(4);
 	trace("ring %u, unit %u, largest segment %u, %u at a time, sectors %u "
@@ -685,13 +721,13 @@ static int history(void)
 		crash_at = rnd(8) ? 1 + rnd(ends[rnd(4)]) : 0;
 		txn = 0;
 		if (setjmp(crashed) == 0) {
-			int err = log5_mount(&l, &geo, &txn);
+			int err = log5_mount(log5_main, &geo, false, &txn);
 
 			if (err)
 				return fail("mount", "refused");
 			if (txn < low || txn >= next_txn)
 				return fail("mount", "wrong transaction");
-			why = compare(txn);
+			why = compare(log5_main, txn);
 			if (why)
 				return fail("mount", why);
 			state_at(txn, &cur);
@@ -700,36 +736,37 @@ static int history(void)
 			next_txn = txn + 1;
 			low = txn;
 			for (i = 0; i < NBLK; i++)
-				l.blk[i].meta = cur.kind[i] == META;
+				log5_set_block(log5_main, i, cur.kind[i] != FREE,
+				    cur.kind[i] == META);
 			count.mounts++;
-			count.segments -= l.r.next_seq;
+			count.segments -= log5_next_seq(log5_main);
 			phase = 1;
 
 			n = 1 + rnd(400);
-			while (n--) {
-				transaction(max_blk);
+			while (n-- && !log5_has_failed(log5_main)) {
+				transaction(max_blk, few ? 12 : NBLK, few ? 2 : 8, hot);
 				if (rnd(busy) == 0)
 					io_some(3);
 				if (rnd(eager) == 0)
-					log5_commit(&l);
+					log5_commit(log5_main);
 				if (rnd(3 * eager) == 0)
-					log5_sync(&l);
+					log5_sync(log5_main);
 				if (rnd(tight ? 200 : 3) == 0)
-					log5_place(&l, rnd(NBLK));
+					log5_place(log5_main, rnd(NBLK));
 				if (rnd(tight ? 200 : 30) == 0)
-					log5_move_tail(&l);
-				log5_poll(&l);
+					log5_move_tail(log5_main);
+				log5_poll(log5_main);
 			}
 			if (rnd(2)) {
-				log5_unmount(&l);
-				clean = true;
+				log5_unmount(log5_main);
+				clean = !log5_has_failed(log5_main);
 			}
 			crash_at = 0;
 			crash();
 		}
 		if (phase == 1) {
-			count.segments += l.r.next_seq;
-			low = l.r.durable_txn;
+			count.segments += log5_next_seq(log5_main);
+			low = log5_durable_txn(log5_main);
 		}
 		if (clean)
 			low = next_txn - 1;

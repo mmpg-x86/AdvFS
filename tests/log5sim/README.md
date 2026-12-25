@@ -1,19 +1,29 @@
 # A model of the log of version 5
 
-The module does not have the log of version 5 yet. This is a small version of it
-that runs outside the kernel, and a simulator that cuts the power at any step. It
-is there to find gaps in the design before there is kernel code.
+This is a simulator that cuts the power at any step, and two things that it can
+run:
 
-Segments, anchors, the scan and the replay are the code that the module will use,
-`lib/advfs/advfs5_log.c`, and so are the rules for what may be written when,
-`lib/advfs/advfs5_run.c`. The blocks and the writes in `log5.c` are only a model.
-`tests/logsim` is the simulator for the log of version 4.
+- `ksim` has the log of the module, `advfs-linux/module/advfs_log5.c`, with a
+  small replacement for what it needs of the kernel (`module5.c`, `kernel5.h`).
+- `sim` has a small model of the log, `log5.c`. It was there first, to find gaps
+  in the design, and it is easier to change.
+
+Both use the same code for segments, anchors, the scan and the replay,
+`lib/advfs/advfs5_log.c`, and for what may be written when,
+`lib/advfs/advfs5_run.c`. `tests/logsim` is the simulator for the log of version
+4.
 
     sh tests/log5sim/build.sh /tmp/log5
     sh tests/log5sim/run.sh /tmp/log5/sim 400000      # must print "no failures"
+    sh tests/log5sim/run.sh /tmp/log5/ksim 400000     # and here too
     ASAN_OPTIONS=detect_leaks=0 /tmp/log5/sim-san 1 1000
+    ASAN_OPTIONS=detect_leaks=0 /tmp/log5/ksim-san 1 1000
     /tmp/log5/sim -v 4336                             # trace of one history
     sh tests/log5sim/mutants.sh /tmp/log5m            # does it find bugs?
+    tests/log5sim/module-mutants.py /tmp/log5k        # and in the module?
+
+Mutants 19 and 20 of the module are rare: about 30 of 1,000,000 histories find
+them.
 
 ## What a history is
 
@@ -38,10 +48,32 @@ After each mount and each power cut, recovery runs three more times on a copy:
 without anchor A, without anchor B, and with damage in the log, which is a wrong
 byte or a read error. The blocks must be as after the last transaction in the
 log, and that must not be older than the last one that was durable. Each block
-must have the number of the segment with its last change. With the damage, the mount must be refused if
-anything on the disk says that the segment was durable, and otherwise the log ends
-in front of it. That can only be so for as many segments at the end as can be
-under way at a time.
+must have the number of the segment with its last change. With the damage, the mount must be
+refused if anything on the disk says that the segment was durable, and otherwise
+the log ends in front of it. That can only be so for as many segments at the end
+as can be under way at a time.
+
+In `ksim`, some histories have only 12 blocks, so that a block is freed and used
+again while segments with its older contents are still under way.
+
+## What ksim has more
+
+The work that the module queues, programs that wait in fsync, and the
+transactions are threads. One runs at a time, and another one can go on at each
+lock, each wait and each I/O. In some histories a write or a flush fails, and then
+the module must stop, free everything, and leave a disk that the next mount can
+use. A mount can run out of memory. One of three mounts on a copy is read-only: it
+must not write anything, and the blocks in memory must be right.
+
+It also checks that a buffer does not change while it is written, that a block
+that is given back is not needed by a replay, that all file data from before an
+fsync are durable after it, and that nothing is left after an unmount.
+
+In between, somebody else reads blocks of the device into their buffers, as a
+backup of the device or a search for filesystems does.
+
+It does not see what depends on the memory model of the processor, or a missing
+wake-up.
 
 ## Rules that the design did not have
 
@@ -77,7 +109,7 @@ comes from writing the model, and the last three from reviews.
 
 ## Limits
 
-There is one thread, one volume, one open batch, and blocks of 4 KiB. Anchors are
-written while nothing else begins. Blocks are not carried forward, there is no
-fast commit, and no write fails. A read-only mount is not in it. The unit is never
-smaller than a physical sector of the drive, which the module has to check.
+There is one volume, one open batch, and blocks of 4 KiB. In `sim` there is one
+thread, anchors are written while nothing else begins, and no write fails. Blocks
+are not carried forward, and there is no fast commit. The unit is never smaller
+than a physical sector of the drive. The module checks that at a mount.

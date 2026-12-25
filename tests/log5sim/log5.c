@@ -1,28 +1,55 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * log5.c -- a first model of the log of version 5, see README.md
+ * log5.c -- a model of the log of version 5, see README.md
  *
  * One thread, one volume, blocks of 4 KiB, and one open batch. The code of the
  * module makes and reads the log (lib/advfs/advfs5_log.c), and it says what may
  * be written when (lib/advfs/advfs5_run.c). Here are the blocks and the writes.
  */
-#include <stdio.h>
-#include <stdlib.h>
-
 #include "log5.h"
 
 #ifndef BUG
 #define BUG 0			/* see mutants.sh */
 #endif
 
-#define CHECK(x)							\
-	do {								\
-		if (!(x)) {						\
-			printf("CHECK %s:%d: %s\n", __FILE__, __LINE__, #x); \
-			fflush(stdout);					\
-			abort();					\
-		}							\
-	} while (0)
+struct segment {
+	struct advfs5_log_seg s;
+	int io[2];			/* -1: it has arrived */
+	/* What becomes true when it is durable */
+	uint64_t whole, freed;		/* bitmaps of blocks */
+};
+
+struct block {
+	uint8_t mem[BLKSZ];
+	bool meta;
+	/* In the open batch */
+	bool open, whole, freed;
+	uint64_t changed[BLKSZ / GRAIN / 64];
+	uint64_t base;		/* segment with the whole block, for pieces. 0:
+				 * the next change needs the whole block */
+	uint64_t last;		/* last segment with a record of it */
+	uint64_t pin;		/* the log is needed from this segment on, 0:
+				 * the block is in its place */
+	uint64_t free_seq;	/* it was freed in this segment */
+	int placing;		/* 0: no, 1: the write is under way, 2: done,
+				 * but not flushed */
+	int place_io;
+	uint64_t place_seq;	/* with the changes up to this segment */
+};
+
+struct log5 {
+	struct advfs5_run r;
+	struct advfs5_run_seg seg[MAX_LIVE];
+	struct segment live[MAX_LIVE];	/* the one with number n is at n %
+					 * MAX_LIVE */
+	struct block blk[NBLK];
+	bool open;
+	uint64_t open_first, open_last;	/* transactions */
+	bool data_written;		/* and not flushed */
+};
+
+static struct log5 logs[2];
+struct log5 *const log5_main = &logs[0], *const log5_other = &logs[1];
 
 uint32_t max_live = MAX_LIVE;
 
@@ -38,22 +65,6 @@ static uint8_t **seg_pages(void)
 		page[i] = pages_mem[i];
 	memset(pages_mem, 0xAA, sizeof(pages_mem));
 	return page;
-}
-
-static int io_page(void *ctx, uint64_t off, void *buf, size_t len)
-{
-	(void)ctx;
-	return io_read(off, buf, len);
-}
-
-static struct advfs5_log_io *log_io(void)
-{
-	static uint8_t buf[7 * PG];
-	static struct advfs5_log_io io;
-
-	io = (struct advfs5_log_io){ .read = io_page, .buf = buf,
-		.buf_pages = 7 };
-	return &io;
 }
 
 static void write_anchors(const struct advfs5_log_geo *g,
@@ -112,47 +123,9 @@ static void write_segment(struct log5 *l, struct segment *t,
 	    (s->pages - first) * PG, IO_FUA);
 }
 
-/* For the simulator: does a segment say that this one was durable? */
-bool log5_is_known(const struct advfs5_log_geo *g, uint64_t epoch, uint64_t seq)
-{
-	struct advfs5_log_seg t;
-	uint32_t pos;
-
-	for (pos = 0; pos < g->ring; pos += g->unit)
-		if (advfs5_log_segment(log_io(), g, epoch, pos, &t) ==
-		    ADVFS5_LOG_OK && t.seq > seq && t.durable_seq >= seq)
-			return true;
-	return false;
-}
-
 /* ------------------------------------------------------------------ */
 /* Recovery                                                           */
 /* ------------------------------------------------------------------ */
-
-/* Steps 1 to 4, and a list of the segments for the simulator */
-int log5_scan(const struct advfs5_log_geo *g, struct log5_scan *s)
-{
-	struct advfs5_log_geo n = *g;
-	enum advfs5_log_state state;
-	uint32_t pos;
-
-	n.max_seg = n.max_flight = 0;	/* they come from the anchors */
-	state = advfs5_log_scan(log_io(), &n, &s->scan);
-	if (state != ADVFS5_LOG_OK) {
-		trace("scan: %s\n", advfs5_log_strstate(state));
-		return -EUCLEAN;
-	}
-	CHECK(n.max_seg == g->max_seg && n.max_flight == g->max_flight);
-
-	s->nseg = 0;
-	pos = s->scan.anchor.tail_pos;
-	do {
-		CHECK(advfs5_log_segment(log_io(), g, s->scan.anchor.epoch, pos,
-		    &s->seg[s->nseg]) == ADVFS5_LOG_OK);
-		pos = (pos + s->seg[s->nseg].pages) % g->ring;
-	} while (s->seg[s->nseg++].seq != s->scan.last.seq);
-	return 0;
-}
 
 static struct advfs5_log_blk *get_block(void *ctx, uint32_t vd, uint64_t blk)
 {
@@ -215,22 +188,13 @@ static void start_epoch(struct log5 *l, uint64_t txn)
 	new_anchors(l, 0, false);
 }
 
-void log5_format(const struct advfs5_log_geo *g)
-{
-	static struct log5 l;
-
-	memset(&l, 0, sizeof(l));
-	advfs5_run_start(&l.r, g, 1, 0, 1, 0, l.seg, max_live);
-	start_epoch(&l, 0);
-}
-
-struct log5_scan log5_mounted;
-
-int log5_mount(struct log5 *l, const struct advfs5_log_geo *g, uint64_t *last_txn)
+int log5_mount(struct log5 *l, const struct advfs5_log_geo *g, bool read_only,
+    uint64_t *last_txn)
 {
 	struct advfs5_log_anchor a;
 	int err, b, first;
 
+	CHECK(!read_only);
 	err = log5_scan(g, &log5_mounted);
 	if (!err)
 		err = replay(g, &log5_mounted);
@@ -565,4 +529,50 @@ void log5_unmount(struct log5 *l)
 	make_room(l);
 	CHECK(l->r.tail_seq == l->r.durable_seq);
 	new_anchors(l, 0, true);
+}
+
+/* ------------------------------------------------------------------ */
+/* The rest of log5.h                                                 */
+/* ------------------------------------------------------------------ */
+
+const bool log5_is_module = false;
+
+void log5_read(struct log5 *l, int b, void *buf)
+{
+	io_read(BLK_OFF(&l->r.geo, b), buf, BLKSZ);
+}
+
+bool log5_has_failed(const struct log5 *l)
+{
+	(void)l;
+	return false;
+}
+
+void log5_abandon(void)
+{
+}
+
+void log5_set_block(struct log5 *l, int b, bool used, bool meta)
+{
+	l->blk[b].meta = used && meta;
+}
+
+uint64_t log5_next_seq(const struct log5 *l)
+{
+	return l->r.next_seq;
+}
+
+uint64_t log5_durable_txn(const struct log5 *l)
+{
+	return l->r.durable_txn;
+}
+
+void log5_end(struct log5 *l)
+{
+	(void)l;
+}
+
+bool log5_free_for_meta(const struct log5 *l, int b)
+{
+	return !l->blk[b].meta;
 }
