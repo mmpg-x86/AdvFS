@@ -287,6 +287,22 @@ advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst,
 	return ADVFS_E_OK;
 }
 
+bool
+advfs_dom_same(advfs_dom_t *dom, uint32_t vd, uint32_t blk, uint32_t vd2,
+    uint32_t blk2, bool disk)
+{
+	int (*rd)(advfs_volume_t *, uint32_t, void *) =
+	    disk ? vol_read_raw : vol_read;
+	advfs_volume_t *v = advfs_dom_vol(dom, vd);
+	advfs_volume_t *v2 = advfs_dom_vol(dom, vd2);
+	uint8_t page[ADVFS_PGSZ], page2[ADVFS_PGSZ];
+
+	return v != NULL && v2 != NULL && blk < v->pgs && blk2 < v2->pgs &&
+	    rd(v, blk, page) == ADVFS_E_OK &&
+	    rd(v2, blk2, page2) == ADVFS_E_OK &&
+	    memcmp(page, page2, sizeof(page)) == 0;
+}
+
 void
 advfs_dom_discard(advfs_dom_t *dom)
 {

@@ -4351,6 +4351,90 @@ pages_wrong(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
 	return false;
 }
 
+/* The page behind the last one of an mcell with n extents.  False: not known */
+static bool
+cell_end(struct ck *ck, const struct xtra *x, const advfs_mcell_t *mc,
+    const advfs_xtra_xt_t *xx, uint32_t n, uint32_t *end)
+{
+	const advfs_xtra_xt_t *yy;
+	advfs_bmt_page_t pg;
+	advfs_cell_ref_t c;
+
+	*end = ADVFS_R32(xx->bsXA[n - 1U].bfPage);
+	if (ADVFS_R32(xx->bsXA[n - 1U].vdBlk) == ADVFS_XTNT_TERM)
+		return true;
+	/* The last extent goes on up to the first one of the next mcell */
+	c.vd = ADVFS_R16(mc->nextVdIndex);
+	c.page = mc->nextMCId.page;
+	c.cell = mc->nextMCId.cell;
+	if (c.cell >= ADVFS_BSPG_CELLS || cell_read(ck, &c, &pg) != ADVFS_E_OK)
+		return false;
+	mc = &pg.bsMCA[c.cell];
+	yy = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA) + sizeof(yy->bsXA[0]), NULL);
+	if (yy == NULL || ADVFS_R16(yy->xCnt) == 0 ||
+	    ADVFS_R32(mc->tag.num) != x->num ||
+	    ADVFS_R32(mc->tag.seq) != x->seq ||
+	    ADVFS_R32(yy->bsXA[0].bfPage) <= *end)
+		return false;
+	*end = ADVFS_R32(yy->bsXA[0].bfPage);
+	return true;
+}
+
+/*
+ * Whether the map has the same data for all pages of the mcell, only in other
+ * blocks.  An interrupted separation of shared blocks leaves such an mcell: it
+ * leads to the copies, but nothing leads to it yet.  The file loses nothing
+ * without it.  A page of the metadata is no data of the file, so the copy has
+ * a hole instead.
+ */
+static bool
+pages_same(struct ck *ck, const advfs_file_t *f, const struct xtra *x)
+{
+	const bool dir = ck->tag[f->tag.num].state == T_DIR;
+	uint32_t i, n, len, page, end, next, vd, blk, b;
+	const advfs_xtra_xt_t *xx;
+	const struct volst *s;
+	advfs_bmt_page_t pg;
+	bool hole;
+
+	if (cell_read(ck, &x->ref, &pg) != ADVFS_E_OK)
+		return false;
+	xx = advfs_rec_find(&pg.bsMCA[x->ref.cell], ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA), &len);
+	if (xx == NULL)
+		return false;
+	n = (len - (uint32_t)offsetof(advfs_xtra_xt_t, bsXA)) /
+	    (uint32_t)sizeof(advfs_extent_t);
+	if (n > ADVFS_R16(xx->xCnt))
+		n = ADVFS_R16(xx->xCnt);
+	if (n == 0 || !cell_end(ck, x, &pg.bsMCA[x->ref.cell], xx, n, &end) ||
+	    end > f->map.npages)
+		return false;
+	for (i = 0; i < n; i++) {
+		page = ADVFS_R32(xx->bsXA[i].bfPage);
+		b = ADVFS_R32(xx->bsXA[i].vdBlk);
+		hole = b == ADVFS_XTNT_TERM || b == ADVFS_PERM_HOLE_START;
+		next = i + 1U < n ? ADVFS_R32(xx->bsXA[i + 1U].bfPage) : end;
+		if (next < page || next > end)
+			return false;
+		for (; page < next; page++, b += !hole) {
+			if (!advfs_map_find(&f->map, page, &vd, &blk)) {
+				if (!hole)
+					return false;
+				continue;
+			}
+			s = vol_st(ck, vd);
+			if (hole ? s == NULL || blk >= s->pgs ||
+			    !bit_get(s->rsv, blk) :
+			    !advfs_dom_same(ck->dom, vd, blk, x->ref.vd, b,
+			    !dir))
+				return false;
+		}
+	}
+	return true;
+}
+
 /*
  * Put an mcell back into the chain that leaves it out, behind the one with the
  * number at.  This is only right if all others stay in the chain.
@@ -4644,7 +4728,8 @@ check_missed(struct ck *ck, bool old, bool keep)
 		}
 		place = cell_place(ck, &f, x, piece, npiece, &at);
 		wrong = hole ||
-		    pages_wrong(ck, &f, x, piece, npiece);
+		    (pages_wrong(ck, &f, x, piece, npiece) &&
+		    !pages_same(ck, &f, x));
 		/* Blocks that the file got again are nothing it has lost */
 		if (!missed && !place && !wrong)
 			;

@@ -1056,6 +1056,141 @@ test_cut(void)
 	}
 }
 
+/*
+ * Two files with the same blocks, and not enough space for a copy in one
+ * piece, so that the map of the second one needs another mcell.  That is not
+ * on the same page as its first one.  k: 0 all blocks of the second file,
+ * 1 some in the middle, 2 it has another mcell already, 3 one block is of the
+ * metadata.
+ */
+static bool
+make_shared(const char *image, uint32_t k)
+{
+	static const char *const names[] = { "one", "two" };
+	static const uint32_t tags[] = { 10, 11 };
+	const uint32_t blk = BLK + 60U;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_mcell_t *mc;
+	advfs_sbm_page_t sbm;
+	uint32_t i, b, vd, sb, off = 0, last, meta;
+	advfs_dom_t dom;
+	char cmd[64];
+	int rc;
+
+	snprintf(cmd, sizeof(cmd), "cp clean.img %s", image);
+	if (sh(cmd) != 0 || open_dom(&dom, image) != ADVFS_E_OK)
+		return false;
+	/* One block, the storage bitmap */
+	meta = advfs_dom_vol(&dom, 1)->rsv[ADVFS_RSV_SBM].run[0].blk;
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 4 * ADVFS_PGSZ, "", true);
+	rc |= add_file(&dom, 1, 11, S_IFREG | 0644U,
+	    (k == 2 ? 5 : k == 3 ? 6 : 4) * ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 2);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 2, false);
+	rc |= advfs_sbm_modify(&dom, 1, blk, 8, true);
+	for (i = 0; i < 8; i++) {
+		memset(page, (int)('a' + i), sizeof(page));
+		rc |= advfs_dom_write(&dom, 1, blk + i, page);
+	}
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	for (i = 0; i < 2; i++) {
+		xr = advfs_rec_find(&pg.bsMCA[i], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		if (xr == NULL)
+			return false;
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk);
+		if (i == 0 && k == 1)
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk + 1U);
+		xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(4);
+		if (i == 0 && k == 1)
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(2);
+		if (i == 1 && k == 2) {
+			xr->firstXtnt.mcellCnt = ADVFS_W16(2);
+			xr->firstXtnt.xCnt = ADVFS_W16(1);
+			xr->chainVdIndex = ADVFS_W32(1);
+			xr->chainMCId.page = 1;
+			xr->chainMCId.cell = 20;
+		}
+		if (k == 3) {
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(meta - 4U);
+			xr->firstXtnt.bsXA[1].bfPage =
+			    ADVFS_W32(i == 0 ? 2 : 6);
+		}
+	}
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	if (k == 3)
+		rc |= advfs_sbm_modify(&dom, 1, meta - 4U, 6, true);
+	if (k == 2) {
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 1, &pg);
+		mc = &pg.bsMCA[20];
+		memset(mc, 0, sizeof(*mc));
+		mc->tag.num = ADVFS_W32(11);
+		mc->tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+		mc->linkSegment = ADVFS_W16(1);
+		xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+		xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+		xx->xCnt = ADVFS_W16(2);
+		xx->bsXA[0].bfPage = ADVFS_W32(4);
+		xx->bsXA[0].vdBlk = ADVFS_W32(blk + 6U);
+		xx->bsXA[1].bfPage = ADVFS_W32(5);
+		xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 1, &pg);
+	}
+	/* Only every fourth block is free from here on */
+	last = advfs_dom_vol(&dom, 1)->pgs;
+	for (b = 0; b < last && rc == ADVFS_E_OK; b++) {
+		if (!advfs_map_find(&advfs_dom_vol(&dom, 1)->rsv[ADVFS_RSV_SBM],
+		    b / ADVFS_SBM_BITS, &vd, &sb) ||
+		    advfs_dom_read(&dom, vd, sb, &sbm) != ADVFS_E_OK)
+			return false;
+		i = b % ADVFS_SBM_BITS;
+		if (!(ADVFS_R32(sbm.map[i / 32U]) & (1U << (i % 32U))) &&
+		    (b < BLK + 100U || b > BLK + 140U || b % 4U != 0))
+			rc |= advfs_sbm_modify(&dom, 1, b, 1, true);
+	}
+	rc |= advfs_tag_relink(&dom, true);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_dom_commit(&dom);
+	advfs_dom_close(&dom);
+	return rc == ADVFS_E_OK;
+}
+
+/* The same for -y, which separates shared blocks */
+static void
+test_cut_shared(void)
+{
+	uint32_t k, n;
+	bool hit;
+	int rc;
+
+	for (k = 0; k < 4; k++) {
+		printf("== the separation of shared blocks ends half way, %u\n",
+		    k);
+		CHECK(make_shared("d.img", k));
+		CHECK(sh("cp d.img good.img") == 0);
+		CHECK(sh("rm -rf q0 && mkdir q0") == 0 &&
+		    fsck("-S q0 d.img") == 0);
+		CHECK(fsck("-y good.img") == 1);
+		CHECK(strstr(out, "have another owner") != NULL);
+		CHECK(fsck("--strict good.img") == 0);
+		for (n = 1, hit = true; hit && n < 200; n++) {
+			CHECK(sh("cp d.img w.img") == 0);
+			rc = fault("FAULT_WRITE", n, "-y w.img", &hit);
+			CHECK(rc == (hit ? 99 : 1));
+			CHECK(fsck("-y w.img") <= 1);
+			CHECK(fsck("--strict w.img") == 0);
+			CHECK(sh("rm -rf q1 && mkdir q1") == 0);
+			CHECK(fsck("-S q1 w.img") == 0);
+			if (k != 3)
+				CHECK(sh("diff -r q0 q1") == 0);
+		}
+		CHECK(n > 6 && n < 200);
+	}
+}
+
 /* A sparse file whose first mcell has lost the way to the others.  Its map
  * ends well, as there is a hole. */
 static void
@@ -2108,6 +2243,7 @@ main(void)
 	test_same_page();
 	test_faults();
 	test_cut();
+	test_cut_shared();
 
 	printf("== a volume of Tru64\n");
 	poke(1, 9564 - ADVFS_PGSZ, MSFS_MAGIC, 4);
