@@ -359,6 +359,7 @@ struct advfs_mount_opts {
 	unsigned int quota;		/* QTYPE_MASK_USR, _GRP */
 	bool quota_set;
 	bool filled;			/* advfs_fill_super() was called */
+	int	format;			/* what the user says it is, 0: nothing */
 };
 
 struct advfs_sb_info {

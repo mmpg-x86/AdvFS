@@ -33,6 +33,15 @@ enum {
 	Opt_grpquota,
 	Opt_noquota,
 	Opt_fileset,
+	Opt_format,
+};
+
+enum { FORMAT_ANY = 0, FORMAT_LINUX, FORMAT_TRU64 };
+
+static const struct constant_table advfs_param_format[] = {
+	{ "linux",	FORMAT_LINUX },
+	{ "tru64",	FORMAT_TRU64 },
+	{}
 };
 
 static const struct fs_parameter_spec advfs_fs_parameters[] = {
@@ -44,6 +53,7 @@ static const struct fs_parameter_spec advfs_fs_parameters[] = {
 	fsparam_flag("grpquota", Opt_grpquota),
 	fsparam_flag("noquota", Opt_noquota),
 	fsparam_string("fileset", Opt_fileset),
+	fsparam_enum("format", Opt_format, advfs_param_format),
 	{}
 };
 
@@ -655,18 +665,24 @@ static int advfs_is_tru64_volume(struct super_block *sb, struct fs_context *fc)
 		    (at[i] & (sb->s_blocksize - 1))) == MSFS_MAGIC;
 		brelse(bh);
 	}
-	if (!found[2]) {
+	if (!found[2] || (opts->format == FORMAT_LINUX &&
+	    (found[0] || found[1]))) {
 		if (opts->fileset)
 			return invalf(fc, "fileset= is only for domains of Tru64");
+		if (opts->format == FORMAT_TRU64)
+			return invalf(fc, "this is no domain of Tru64");
 		return 0;
 	}
-	if ((!found[0] && !found[1]) || opts->fileset)
+	if (!found[0] && !found[1]) {
+		if (opts->format == FORMAT_LINUX)
+			return invalf(fc, "this is a domain of Tru64");
+		return 1;
+	}
+	if (opts->fileset || opts->format == FORMAT_TRU64)
 		return 1;
 	advfs_err(sb, "this has the signature of Tru64 and also that of a volume made on Linux\n");
-	advfs_err(sb, "if Tru64 made the filesystem last, mount it with fileset=NAME, which never writes\n");
-	advfs_err(sb, "if not, clear the 4 bytes of the old signature at byte %llu of the device\n",
-	    at[2]);
-	return invalf(fc, "signatures of Tru64 and of Linux, see the kernel log");
+	advfs_err(sb, "mount it with format=tru64, which never writes, or with format=linux if mkfs_advfs made the filesystem last\n");
+	return invalf(fc, "signatures of Tru64 and of Linux, use format=tru64 or format=linux");
 }
 
 static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
@@ -1290,6 +1306,9 @@ static int advfs_parse_param(struct fs_context *fc,
 		opts->fileset = kstrdup(param->string, GFP_KERNEL);
 		if (!opts->fileset)
 			return -ENOMEM;
+		break;
+	case Opt_format:
+		opts->format = result.uint_32;
 		break;
 	default:
 		return -EINVAL;
