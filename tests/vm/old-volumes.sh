@@ -307,6 +307,34 @@ for path in sorted(glob.glob('/images/tru64-*.list')):
     umount()
     if get([v])[0] != v:
         fail(case + ': written to')
+
+print('== version 1 of Tru64, which is a guess')
+v = bytearray(load('tru64-v2-frags'))
+number, = struct.unpack_from('<I', v, 32 * 512 + 12)
+if number >> 27 != 2:
+    sys.exit('no version 2')
+struct.pack_into('<I', v, 32 * 512 + 12, number & (1 << 27) - 1 | 1 << 27)
+v = bytes(v)
+put([v])
+if mount('version 1', '-r', quiet=True):
+    fail('version 1: mounted without the option')
+    umount()
+elif 'experimental' not in run('dmesg').stdout:
+    fail('version 1: no hint at the option')
+if mount('version 1', '-r', '-o', 'experimental'):
+    if 'is a guess' not in run('dmesg').stdout:
+        fail('version 1: no warning')
+    have = run('python3', '/images/list.py', M, 'plain').stdout.splitlines()
+    want = open('/images/tru64-v2-frags.frags.list').read().splitlines()
+    if sorted(have) != sorted(want):
+        fail('version 1: other files')
+    os.makedirs('/mnt/again', exist_ok=True)
+    if run('mount', '-t', 'advfs', '-r', VDA, '/mnt/again').returncode == 0:
+        fail('version 1: mounted again without the option')
+        run('umount', '/mnt/again')
+    umount()
+if get([v])[0] != v:
+    fail('version 1: written to')
 print('%d failures' % bad)
 sys.exit(bad != 0)
 P

@@ -56,6 +56,11 @@ from what the code expects. `tru64-v2-frags` has only such groups. In
 `tru64-v3-raised` Tru64 has raised the number to 3, which it only does in the
 first page of each BMT, and has added groups of the new kind.
 
+Version 1 was used for field tests only, and HP's code says nothing about its
+layout. With the mount option `experimental` the module reads it like version 2,
+which is a guess. The test only changes the number in a volume of version 2: it
+shows that the option works, and not that the guess is right.
+
 ## Making new ones
 
 `make.sh` and `fill.py` made our own volumes. `make.sh` runs in the VM with the

@@ -34,6 +34,7 @@ enum {
 	Opt_noquota,
 	Opt_fileset,
 	Opt_format,
+	Opt_experimental,
 };
 
 enum { FORMAT_ANY = 0, FORMAT_LINUX, FORMAT_TRU64 };
@@ -54,6 +55,7 @@ static const struct fs_parameter_spec advfs_fs_parameters[] = {
 	fsparam_flag("noquota", Opt_noquota),
 	fsparam_string("fileset", Opt_fileset),
 	fsparam_enum("format", Opt_format, advfs_param_format),
+	fsparam_flag("experimental", Opt_experimental),
 	{}
 };
 
@@ -1321,6 +1323,9 @@ static int advfs_parse_param(struct fs_context *fc,
 		break;
 	case Opt_format:
 		opts->format = result.uint_32;
+		break;
+	case Opt_experimental:
+		opts->experimental = true;
 		break;
 	default:
 		return -EINVAL;
