@@ -213,12 +213,13 @@ static int name_add(struct v5_txn *t, struct v5_rec *dir,
 {
 	struct v5_sb *vs = V5_SB(inode->i_sb);
 	struct v5_inode *vi = V5_I(dir->inode);
-	uint64_t blk, blks = i_size_read(dir->inode) >> vs->blk_bits;
+	uint64_t blk;
 	const uint32_t need = advfs5_dirent_len(name->len);
 	struct advfs5_blk_owner owner;
 	void *data = NULL;
 
-	for (blk = vi->room_blk; blk < blks; blk++) {
+	for (blk = vi->room_blk; advfs_v5_index_room(dir->inode, need, &blk);
+	    blk++) {
 		struct buffer_head *bh;
 		const void *p;
 		uint32_t room;
@@ -231,6 +232,7 @@ static int name_add(struct v5_txn *t, struct v5_rec *dir,
 		brelse(bh);
 		if (room < SHORTEST && blk == vi->room_blk)
 			vi->room_blk++;
+		advfs_v5_index_set_room(dir->inode, blk, room);
 		if (room >= need) {
 			data = advfs_v5_txn_map_get(t, &vi->map, &owner);
 			break;
@@ -249,6 +251,8 @@ static int name_add(struct v5_txn *t, struct v5_rec *dir,
 		    vi->file, vi->set->name);
 		return -EUCLEAN;
 	}
+	/* Also if the transaction fails: then it has a name too many */
+	advfs_v5_index_add(dir->inode, name, blk);
 	return 0;
 }
 
@@ -258,10 +262,10 @@ static advfs5_dirent_t *name_find(struct v5_txn *t, struct inode *dir,
 {
 	struct v5_sb *vs = V5_SB(dir->i_sb);
 	struct v5_inode *vi = V5_I(dir);
-	uint64_t blk, blks = i_size_read(dir) >> vs->blk_bits;
 	struct advfs5_blk_owner owner;
+	uint64_t blk;
 
-	for (blk = 0; blk < blks; blk++) {
+	for (blk = 0; advfs_v5_index_find(dir, name, &blk); blk++) {
 		struct buffer_head *bh;
 		const void *p;
 		bool here;
@@ -297,6 +301,7 @@ static int name_remove(struct v5_txn *t, struct inode *dir,
 		return -EIO;
 	advfs5_folder_remove(data, V5_SB(dir->i_sb)->blk_size, e);
 	V5_I(dir)->room_blk = min(V5_I(dir)->room_blk, blk);
+	advfs_v5_index_remove(dir, blk);
 	return 0;
 }
 
@@ -587,6 +592,8 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 	/* Projects come with quotas */
 	if (V5_I(dir)->flags & ADVFS5_FL_PROJINHERIT)
 		return ERR_PTR(-EOPNOTSUPP);
+	if (name && advfs_v5_index_make(dir))
+		return ERR_PTR(-EINTR);
 	if (!S_ISLNK(mode)) {
 		err = check_acl(dir, &mode);
 		if (err)
@@ -785,6 +792,8 @@ static int v5_link(struct dentry *old, struct inode *dir,
 	/* The VFS does it only between mounts */
 	if (V5_I(dir)->set != V5_I(inode)->set)
 		return -EXDEV;
+	if (advfs_v5_index_make(dir))
+		return -EINTR;
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a)
 		return -ENOMEM;
@@ -843,6 +852,8 @@ static int v5_unlink(struct inode *dir, struct dentry *dentry)
 
 	if (advfs_v5_read_only(dir) || advfs_v5_read_only(inode))
 		return -EROFS;
+	if (advfs_v5_index_make(dir))
+		return -EINTR;
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a)
 		return -ENOMEM;
@@ -947,6 +958,8 @@ static int v5_rename(advfs_idmap_t *idmap, struct inode *dir,
 		if (err <= 0)
 			return err ? err : -ENOTEMPTY;
 	}
+	if (advfs_v5_index_make(dir) || advfs_v5_index_make(dir2))
+		return -EINTR;
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a)
 		return -ENOMEM;

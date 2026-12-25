@@ -70,13 +70,15 @@ struct dentry *advfs_v5_dir_lookup(struct inode *dir, struct dentry *dentry,
 {
 	const struct qstr *name = &dentry->d_name;
 	struct v5_sb *vs = V5_SB(dir->i_sb);
-	uint64_t blk, blks = i_size_read(dir) >> vs->blk_bits;
 	struct inode *inode = NULL;
+	uint64_t blk;
 	uint8_t type = 0;
 
 	if (name->len > ADVFS5_NAME_MAX)
 		return ERR_PTR(-ENAMETOOLONG);
-	for (blk = 0; blk < blks && !inode; blk++) {
+	if (advfs_v5_index_make(dir))
+		return ERR_PTR(-EINTR);
+	for (blk = 0; !inode && advfs_v5_index_find(dir, name, &blk); blk++) {
 		const advfs5_dirent_t *e = NULL;
 		struct buffer_head *bh;
 
