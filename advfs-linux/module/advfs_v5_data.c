@@ -24,6 +24,7 @@
  */
 
 #include <linux/backing-dev.h>
+#include <linux/delay.h>
 #include <linux/falloc.h>
 #include <linux/filelock.h>
 #include <linux/iomap.h>
@@ -206,6 +207,21 @@ static void v5_write_end(struct inode *inode)
 }
 
 #define FLUSH_TRIES	4
+#define UMOUNT_TRIES	500U	/* with 10 ms between them */
+
+/* Whoever has it to unmount or freeze can wait for the caller. Others, such as those
+ * who turn quotas on, are ready soon. */
+static bool v5_hold_umount(struct super_block *sb)
+{
+	uint32_t i;
+
+	for (i = 0; !down_read_trylock(&sb->s_umount); i++) {
+		if (i == UMOUNT_TRIES || fatal_signal_pending(current))
+			return false;
+		msleep(10);
+	}
+	return true;
+}
 
 /*
  * There was no room. If blocks for the maps of accepted data are the reason, write
@@ -230,8 +246,7 @@ static bool v5_flush_accepted(struct super_block *sb, unsigned int *tries)
 		ret = *tries == 1;
 		goto out;
 	}
-	/* Whoever has it to unmount or freeze can wait for the caller */
-	if (!down_read_trylock(&sb->s_umount))
+	if (!v5_hold_umount(sb))
 		goto out;
 	sync_inodes_sb(sb);
 	up_read(&sb->s_umount);
