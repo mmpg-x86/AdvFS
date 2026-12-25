@@ -141,7 +141,7 @@ cell5_make(advfs5_cell_t *c, enum cell5_base base)
 		memcpy(p + 8, "../some/where", 13);
 		/* It goes on in the next cell */
 		c->next = ADVFS_W64(advfs5_cell_addr(1, 9, 7));
-		cell5_add_attr(c, 65536, 100);
+		cell5_add_attr(c, 1024, 100);
 		break;
 	case CELL5_LONG:
 		cell5_add_file(c, 0100644, 0, 0);
@@ -238,6 +238,7 @@ struct cell5_vector {
 #define VOLS		(R1 + 136)
 #define V(n, field)	IN(VOLS + 8 + 40 * (n), advfs5_vol_t, field)
 #define L(n, field)	IN(R2 + 24 + 16 * (n), advfs5_extent_t, field)
+#define FSNR		IN(R1, advfs5_fs_t, nr_vols)
 #define ANY		{ 0, 0, 0 }
 #define OK(b)		CELL5_##b, ADVFS5_CELL_OK, 0
 #define BAD(b, s)	CELL5_##b, ADVFS5_CELL_##s, 0
@@ -278,17 +279,29 @@ static const struct cell5_vector cell5_vectors[] = {
 	{ "value in blocks", OK(LONG), { ANY } },
 	{ "list of a value that goes on", OK(LONG),
 	    { { C(next), 1ULL << 52 | 9 << 7 | 7 },
-	      { A(R2, value_len), 65536 }, { L(2, at), 1ULL << 52 | 9 } } },
+	      { A(R2, value_len), 65536 }, { L(2, at), 1ULL << 52 | 900 } } },
 	{ "largest tiny file", OK(TINY), { { F(size), 4096 } } },
 	{ "table in the next cell", OK(FS), { { C(kind), 2 }, { C(place), 1 },
 	    { REC(R1, type), 77 }, { VOLS + 8, 2, 1 }, { V(0, vd_index), 2 },
 	    { V(1, vd_index), 3 } } },
+	{ "first blocks behind the headers", OK(FILE),
+	    { { E(0, at), 1ULL << 52 | 64 } } },
+	{ "tree behind the headers", OK(TREE),
+	    { { T(root), 1ULL << 52 | 64 } } },
+	{ "contents in two records", OK(TINY), { { C(used), 224 },
+	    { REC(TATTR, type), 4 }, { REC(TATTR, len), 24 },
+	    { TATTR + 8, 8, 13 }, { F(size), 21 } } },
+	{ "more volumes in the next cell", OK(FS), { { FSNR, 12 },
+	    { C(next), 1ULL << 52 | 9 << 7 } } },
 	{ "volume that is being added", OK(FS), { { V(1, state), 2 } } },
+	{ "newer table of volumes", OK(FS), { { REC(VOLS, version), 2 } } },
 
 	/* Wrong */
 	{ "unknown kind", BAD(FILE, BAD_KIND), { { C(kind), 3 } } },
 	{ "file 0", BAD(FILE, OWNER), { { C(file), 0 } } },
 	{ "file 1", BAD(FILE, OWNER), { { C(file), 1 } } },
+	{ "file 6", BAD(FILE, OWNER), { { C(file), 6 } } },
+	{ "file 15", BAD(FILE, OWNER), { { C(file), 15 } } },
 	{ "too large fileset", BAD(FILE, OWNER), { { C(fileset),
 	    1ULL << 32 } } },
 	{ "directory of fileset 0", BAD(DIRECTORY, OWNER),
@@ -312,6 +325,10 @@ static const struct cell5_vector cell5_vectors[] = {
 	{ "next cell in the second map", BAD(TINY, NEXT),
 	    { { C(next), 1ULL << 52 | 31744 << 7 } } },
 	{ "next cell on no volume", BAD(TINY, NEXT), { { C(next), 1 << 7 } } },
+	{ "next cell with a fixed use", BAD(TINY, NEXT),
+	    { { C(next), 1ULL << 52 | 1 << 7 | 7 } } },
+	{ "volume table on volume 2", BAD(FS, NEXT), { { FSNR, 12 },
+	    { C(next), 2ULL << 52 | 9 << 7 } } },
 	{ "mark in the address of the next cell", BAD(TINY, NEXT),
 	    { { C(next), 1ULL << 60 | 1ULL << 52 | 1 << 7 } } },
 	{ "too many bytes", BAD(FILE, USED), { { C(used), 464 } } },
@@ -353,6 +370,8 @@ static const struct cell5_vector cell5_vectors[] = {
 	{ "no type of the file", BADREC(FILE, VALUE, FILE), { { F(mode),
 	    0644 } } },
 	{ "type 3", BADREC(FILE, VALUE, FILE), { { F(mode), 0030644 } } },
+	{ "root folder that is a file", BADREC(FILE, VALUE, FILE),
+	    { { C(file), 2 } } },
 	{ "negative size", BADREC(FILE, VALUE, FILE),
 	    { { F(size), 1ULL << 63 } } },
 	{ "too many nanoseconds", BADREC(FILE, VALUE, FILE),
@@ -392,6 +411,12 @@ static const struct cell5_vector cell5_vectors[] = {
 	    { { E(0, at), 1ULL << 63 | 1ULL << 52 | 5000 } } },
 	{ "more blocks than there can be", BADREC(FILE, VALUE, EXTENTS),
 	    { { E(0, at), (2ULL << 52) - 9 } } },
+	{ "piece in the headers", BADREC(FILE, VALUE, EXTENTS),
+	    { { E(0, at), 1ULL << 52 | 32 } } },
+	{ "piece at the end of the headers", BADREC(FILE, VALUE, EXTENTS),
+	    { { E(0, at), 1ULL << 52 | 63 } } },
+	{ "tree in the headers", BADREC(TREE, VALUE, ROOT),
+	    { { T(root), 1ULL << 52 | 63 } } },
 	{ "tree without a height", BADREC(TREE, VALUE, ROOT),
 	    { { T(height), 0 } } },
 	{ "tree with height 9", BADREC(TREE, VALUE, ROOT),
@@ -443,7 +468,7 @@ static const struct cell5_vector cell5_vectors[] = {
 	{ "list of a value with half an entry", BADREC(LONG, LEN, ATTR),
 	    { { REC(R2, len), 72 }, { C(used), 240 } } },
 	{ "list of a value without an end", BADREC(LONG, LEN, ATTR),
-	    { { A(R2, value_len), 65536 }, { L(2, at), 1ULL << 52 | 9 } } },
+	    { { A(R2, value_len), 65536 }, { L(2, at), 1ULL << 52 | 900 } } },
 	{ "list of a value with only an end", BADREC(LONG, VALUE, ATTR),
 	    { { REC(R2, len), 48 }, { C(used), 216 }, { L(0, at), 0 } } },
 	{ "list for a longer value", BADREC(LONG, VALUE, ATTR),
@@ -453,13 +478,22 @@ static const struct cell5_vector cell5_vectors[] = {
 	{ "hole in a value", BADREC(LONG, VALUE, ATTR),
 	    { { L(1, at), ADVFS5_EXT_HOLE } } },
 	{ "unwritten value", BADREC(LONG, VALUE, ATTR),
-	    { { L(1, at), ADVFS5_EXT_UNWRITTEN | 1ULL << 52 | 9 } } },
+	    { { L(1, at), ADVFS5_EXT_UNWRITTEN | 1ULL << 52 | 900 } } },
 	{ "value on no volume", BADREC(LONG, VALUE, ATTR),
 	    { { L(1, at), 9 } } },
 	{ "list of a value that starts at 1", BADREC(LONG, VALUE, ATTR),
 	    { { L(0, off), 1 } } },
 	{ "too large tiny file", BADREC(TINY, VALUE, DATA),
 	    { { F(size), 4097 } } },
+	{ "contents twice", BADREC(TINY, VALUE, DATA), { { C(used), 224 },
+	    { REC(TATTR, type), 4 }, { REC(TATTR, len), 24 },
+	    { TATTR + 8, 8, 12 }, { F(size), 21 } } },
+	{ "second contents behind the size", BADREC(TINY, VALUE, DATA),
+	    { { C(used), 224 }, { REC(TATTR, type), 4 },
+	      { REC(TATTR, len), 24 }, { TATTR + 8, 8, 2000 },
+	      { F(size), 21 } } },
+	{ "value that needs blocks", BADREC(TINY, VALUE, ATTR),
+	    { { A(TATTR, value_len), 1025 } } },
 	{ "more contents than the size", BADREC(TINY, VALUE, DATA),
 	    { { F(size), 12 } } },
 
@@ -499,6 +533,24 @@ static const struct cell5_vector cell5_vectors[] = {
 	    { { V(1, state), 4 } } },
 	{ "volume of 0 blocks", BADREC(FS, VALUE, VOLS),
 	    { { V(1, blk_cnt), 0 } } },
+	{ "volume of too many blocks", BADREC(FS, VALUE, VOLS),
+	    { { V(1, blk_cnt), (1ULL << 52) + 1 } } },
+	{ "volume 1 that is being added", BADREC(FS, VALUE, VOLS),
+	    { { V(0, state), 2 } } },
+	{ "member number twice", BADREC(FS, VALUE, VOLS),
+	    { { V(1, member), 1 } } },
+	{ "member number that is still to come", BADREC(FS, VALUE, VOLS),
+	    { { V(1, member), 5 } } },
+	{ "fewer volumes than there should be", BADREC(FS, VALUE, VOLS),
+	    { { FSNR, 3 } } },
+	{ "more volumes than there should be", BADREC(FS, VALUE, VOLS),
+	    { { FSNR, 1 } } },
+	{ "a next cell without volumes", BADREC(FS, VALUE, VOLS),
+	    { { C(next), 1ULL << 52 | 9 << 7 } } },
+	{ "table of 7 bytes", BADREC(FS, LEN, VOLS),
+	    { { REC(VOLS, len), 15 }, { C(used), 152 } } },
+	{ "table with 12 entries", BADREC(FS, LEN, VOLS),
+	    { { VOLS + 10, 2, 12 } } },
 	{ "table without a member number", BADREC(FS, VALUE, VOLS),
 	    { { V(1, member), 0 } } },
 };
@@ -547,12 +599,22 @@ static const struct cell5_access_vector cell5_access_vectors[] = {
 	/* In fixed cells that is never harmless */
 	{ CELL5_FS, ADVFS5_REFUSE, { { REC(VOLS, version), 2 },
 	    { REC(VOLS, unknown), 2 } } },
+	{ CELL5_FS, ADVFS5_REFUSE, { { REC(VOLS, type), 77 },
+	    { REC(VOLS, unknown), 2 } } },
+	{ CELL5_VOLUME, ADVFS5_REFUSE, { { REC(R1 + 72, type), 77 },
+	    { REC(R1 + 72, unknown), 2 } } },
+	/* The check finds that too, but this does not read behind the cell */
+	{ CELL5_FILE, ADVFS5_READ_ONLY, { { REC(R1, type), 77 },
+	    { REC(R1, unknown), 2 }, { REC(R1, len), 448 },
+	    { REC(R1 + 448, type), 1 }, { REC(R1 + 448, len), 8 },
+	    { REC(R1 + 448, version), 1 }, { C(used), 456 } } },
 };
 
 #undef C
 #undef F
 #undef E
 #undef T
+#undef FSNR
 #undef L
 #undef A
 #undef V
@@ -749,7 +811,7 @@ static const struct folder5_vector folder5_vectors[] = {
 	{ "name that is not UTF-8", false, ADVFS5_FOLDER_OK, 0,
 	    { { E3 + NAME, 1, 0xFF } } },
 	{ "name with three dots", false, ADVFS5_FOLDER_OK, 0,
-	    { { E3 + NAME, 4, 0x2E2E2E }, { D(E3, name_len), 3 } } },
+	    { { E3 + NAME, 8, 0x2E2E2E }, { D(E3, name_len), 3 } } },
 
 	{ "length 0", false, ADVFS5_FOLDER_LEN, E3, { { D(E3, len), 0 } } },
 	{ "length 8", false, ADVFS5_FOLDER_LEN, E4, { { D(E4, len), 8 } } },
@@ -780,9 +842,22 @@ static const struct folder5_vector folder5_vectors[] = {
 	{ ".. is a file", false, ADVFS5_FOLDER_DOTS, 168,
 	    { { D(168, type), 8 } } },
 	{ ".. twice", false, ADVFS5_FOLDER_DOTS, E3,
-	    { { E3 + NAME, 2, 0x2E2E }, { D(E3, name_len), 2 } } },
+	    { { E3 + NAME, 8, 0x2E2E }, { D(E3, name_len), 2 } } },
 	{ ". in a later block", true, ADVFS5_FOLDER_DOTS, 144,
-	    { { 144 + NAME, 1, '.' }, { D(144, name_len), 1 } } },
+	    { { 144 + NAME, 8, '.' }, { D(144, name_len), 1 } } },
+	{ "padding that is not zero", false, ADVFS5_FOLDER_NAME, E3,
+	    { { E3 + NAME + 7, 1, 1 } } },
+	{ "another name of the root folder", false, ADVFS5_FOLDER_FILE, E5,
+	    { { D(E5, file), 2 } } },
+	{ "name of a quota file", false, ADVFS5_FOLDER_FILE, E3,
+	    { { D(E3, file), 3 } } },
+	{ "name of file 15", false, ADVFS5_FOLDER_FILE, E3,
+	    { { D(E3, file), 15 } } },
+	{ ".. is a quota file", false, ADVFS5_FOLDER_FILE, 168,
+	    { { D(168, file), 3 } } },
+	{ "8 bytes are left with the length of an entry", false,
+	    ADVFS5_FOLDER_LEN, 4088, { { D(E5, len), 4096 - E5 - 8 },
+	    { 4088, 8, 1 } } },
 	{ "largest is too small", false, ADVFS5_FOLDER_LARGEST, 0,
 	    { { 128, 2, 56 } } },
 	{ "largest is too large", false, ADVFS5_FOLDER_LARGEST, 0,

@@ -39,14 +39,17 @@ static enum advfs5_folder_state
 entry_check(const advfs5_dirent_t *e)
 {
 	const uint8_t *name = (const uint8_t *)(e + 1);
-	uint32_t i;
+	uint32_t i, want;
 
 	if (!e->file)
 		return e->name_len || e->type ? ADVFS5_FOLDER_FREE :
 		    ADVFS5_FOLDER_OK;
-	if (e->name_len == 0 ||
-	    advfs5_dirent_len(e->name_len) > ADVFS_R16(e->len))
+	want = advfs5_dirent_len(e->name_len);
+	if (e->name_len == 0 || want > ADVFS_R16(e->len))
 		return ADVFS5_FOLDER_NAME;
+	for (i = e->name_len; i < want - ENTRY; i++)
+		if (name[i])
+			return ADVFS5_FOLDER_NAME;
 	for (i = 0; i < e->name_len; i++)
 		if (name[i] == 0 || name[i] == '/')
 			return ADVFS5_FOLDER_NAME;
@@ -73,6 +76,7 @@ advfs5_folder_check(const void *blk, uint32_t size, uint32_t *at)
 	for (off = START; off < size; off += len, n++) {
 		const advfs5_dirent_t *e = entry_at(blk, off);
 		enum advfs5_folder_state state;
+		uint64_t file;
 		uint32_t want;
 
 		*at = off;
@@ -90,6 +94,12 @@ advfs5_folder_check(const void *blk, uint32_t size, uint32_t *at)
 		    (want == 1 && (e->file != h->file ||
 		    e->reuse != h->reuse)))
 			return ADVFS5_FOLDER_DOTS;
+		/* The root folder has no other name, and the files of the
+		 * filesystem itself have none */
+		file = ADVFS_R64(e->file);
+		if (file && file < ADVFS5_FILE_FIRST &&
+		    !(want && file == ADVFS5_FILE_ROOT))
+			return ADVFS5_FOLDER_FILE;
 		if (!e->file && len > largest)
 			largest = len;
 	}
@@ -157,6 +167,7 @@ advfs5_folder_strstate(enum advfs5_folder_state state)
 		[ADVFS5_FOLDER_NAME] = "impossible name",
 		[ADVFS5_FOLDER_TYPE] = "unknown type of file",
 		[ADVFS5_FOLDER_DOTS] = "\".\" or \"..\" is wrong, or in the wrong place",
+		[ADVFS5_FOLDER_FILE] = "a file that cannot have a name",
 		[ADVFS5_FOLDER_LARGEST] = "wrong size of the largest free entry",
 	};
 

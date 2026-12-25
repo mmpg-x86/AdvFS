@@ -20,6 +20,7 @@ enum advfs5_folder_state {
 				 * a name */
 	ADVFS5_FOLDER_TYPE,
 	ADVFS5_FOLDER_DOTS,	/* "." and ".." are not where they should be */
+	ADVFS5_FOLDER_FILE,	/* root folder or a file without a name */
 	ADVFS5_FOLDER_LARGEST,	/* all entries are right, but not the size of
 				 * the largest free one */
 	ADVFS5_FOLDER_STATES

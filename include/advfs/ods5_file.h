@@ -29,6 +29,7 @@ typedef struct {
 } __attribute__((packed)) advfs5_extent_t;
 
 ADVFS_STATIC_ASSERT(sizeof(advfs5_extent_t) == 16, advfs5_extent_sz);
+ADVFS_STATIC_ASSERT(offsetof(advfs5_extent_t, at) == 8, advfs5_extent_o8);
 
 #define ADVFS5_EXT_ADDR		((1ULL << 60) - 1)
 #define ADVFS5_EXT_HOLE		(1ULL << 60)	/* no volume and no block */
@@ -52,7 +53,7 @@ typedef struct {
 
 ADVFS_STATIC_ASSERT(sizeof(advfs5_tree_t) == 64, advfs5_tree_sz);
 
-#define ADVFS5_TREE_EXTENTS	1U
+#define ADVFS5_TREE_EXTENTS	1U	/* 2 to 6 are kept for later ones */
 #define ADVFS5_TREE_VERSION	1U
 #define ADVFS5_TREE_MAX_HEIGHT	8U
 
@@ -119,6 +120,7 @@ ADVFS_STATIC_ASSERT(sizeof(advfs5_cellrec_t) == 8, advfs5_cellrec_sz);
 #define ADVFS5_CR_VOLS		10U	/* there and in its chain */
 #define ADVFS5_CR_RESERVED	11U	/* in fixed cell 5 */
 #define ADVFS5_CR_VERSION	1U
+/* 12 is kept for the root of the index of a folder */
 
 /* What code may do that does not know a record. All other values are as 0. */
 #define ADVFS5_UNKNOWN_REFUSE	0U	/* not use the file. Always so for a
@@ -227,6 +229,7 @@ typedef struct {
 } __attribute__((packed)) advfs5_attr_t;
 
 ADVFS_STATIC_ASSERT(sizeof(advfs5_attr_t) == 16, advfs5_attr_sz);
+ADVFS_STATIC_ASSERT(offsetof(advfs5_attr_t, value_len) == 4, advfs5_attr_o4);
 
 #define ADVFS5_ATTR_USER	1U
 #define ADVFS5_ATTR_TRUSTED	2U
@@ -309,6 +312,7 @@ typedef struct {
 
 ADVFS_STATIC_ASSERT(sizeof(advfs5_vols_t) == 8, advfs5_vols_sz);
 ADVFS_STATIC_ASSERT(sizeof(advfs5_vol_t) == 40, advfs5_vol_sz);
+ADVFS_STATIC_ASSERT(offsetof(advfs5_vol_t, member) == 16, advfs5_vol_o16);
 
 #define ADVFS5_VOL_IN_USE	1U
 #define ADVFS5_VOL_ADDING	2U
@@ -384,6 +388,7 @@ typedef struct {
 
 ADVFS_STATIC_ASSERT(sizeof(advfs5_folder_t) == 16, advfs5_folder_sz);
 ADVFS_STATIC_ASSERT(sizeof(advfs5_dirent_t) == 16, advfs5_dirent_sz);
+ADVFS_STATIC_ASSERT(offsetof(advfs5_dirent_t, len) == 12, advfs5_dirent_o12);
 
 #define ADVFS5_NAME_MAX		255U
 
