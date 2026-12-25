@@ -177,11 +177,12 @@ advfs_log_iter_next(advfs_log_iter_t *it)
 #define ADVFS_LOG_LSN_WRAPPED	0xF0000000U
 
 /*
- * firstLogRec.lsn of the page that marks the log as clean, if no page behind it
- * has a higher LSN than this one, apart from the start of a write that a crash
- * has cut off. 0 if nobody has looked.
+ * firstLogRec.lsn of the page that marks the log as clean, if there is no older
+ * record behind it: all other pages have been zeroed. Else 0. A crash in the
+ * first write after the mark can leave the pages of that write there, but not
+ * its first page, which replaces the mark. Then nothing old may be found.
  */
-#define ADVFS_LOG_MARK_CHECKED	0x4B43484CU
+#define ADVFS_LOG_MARK_ZEROED	0x4B43484CU
 
 /*
  * Data words of a commit record: the transaction id, 0xFFFFFFFF, the LSN up

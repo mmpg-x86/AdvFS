@@ -43,6 +43,7 @@ struct advfs_log_scan {
 	uint32_t max_txns;
 	bool     empty;		/* no record at all */
 	uint32_t highest_lsn;
+	uint32_t highest_pg;	/* where it is */
 	uint32_t stable_lsn;	/* from the newest commit record, with the
 				 * bias of the map like commit_lsn */
 };
@@ -406,6 +407,7 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 	if (err || map.highest == 0)
 		goto out;
 	scan->highest_lsn = map.highest - map.bias;
+	scan->highest_pg = map.head;
 	scan->empty = false;
 
 	/* The newest commit record that has all its records */
@@ -747,10 +749,15 @@ advfs_recovery_redo_pass(struct advfs_sb_info *sbi,
 /* Post-recovery finalize                                             */
 /* ------------------------------------------------------------------ */
 
+/* More than the records before advfs_log_restart() has got to LSN 1 */
+#define RECOVERY_LSN_SPARE	16
+
 static int
-advfs_recovery_finalize(struct advfs_sb_info *sbi, uint32_t highest_lsn)
+advfs_recovery_finalize(struct advfs_sb_info *sbi,
+    const struct advfs_log_scan *scan)
 {
 	struct advfs_journal *j = &sbi->journal;
+	uint32_t skip;
 	int err;
 
 	/* Tag redo restores the slots; the free list links them */
@@ -758,15 +765,29 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi, uint32_t highest_lsn)
 	if (err)
 		return err;
 
-	/* The log starts again at page 0, with an LSN above every record
-	 * found. It is not marked clean: files without links are deleted
-	 * later in this mount, and if that does not get to its end the next
-	 * mount has to look for them. */
-	if (highest_lsn == U32_MAX)
-		highest_lsn = 0;
-	j->next_lsn = highest_lsn + 1;
-	j->commit_lsn = highest_lsn;
-	j->tail_pg = 0;
+	/* The log goes on behind the last record found. What is in front of
+	 * that must stay until the next record is on disk, or another recovery
+	 * would replay only a part of it. It is not marked clean: files
+	 * without links are deleted later in this mount, and if that does not
+	 * get to its end the next mount has to look for them. */
+	j->next_lsn = scan->highest_lsn + 1;
+	j->tail_pg = (scan->highest_pg + 1) % j->log_pg_count;
+	err = advfs_log_clear_torn(sbi);
+	if (err)
+		return err;
+	/* Nor may the LSNs come to their end before the log can start again.
+	 * Leave out the last ones and 0, which is none for older modules, and
+	 * their pages as well. But page 0 must tell what is new. */
+	skip = 1 - j->next_lsn;
+	if (skip <= RECOVERY_LSN_SPARE) {
+		j->next_lsn = 1;
+		if (j->tail_pg && j->tail_pg + skip < j->log_pg_count)
+			j->tail_pg += skip;
+		else
+			j->tail_pg = 0;
+		j->restart = true;
+	}
+	j->commit_lsn = j->next_lsn - 1;
 	sbi->orphans = true;
 	err = advfs_log_shutdown(sbi);
 	if (err)
@@ -865,7 +886,7 @@ int advfs_recovery(struct advfs_sb_info *sbi)
 		goto fail;
 
 	/* Finalize: checkpoint log + rebuild SBM */
-	err = advfs_recovery_finalize(sbi, scan.highest_lsn);
+	err = advfs_recovery_finalize(sbi, &scan);
 	if (err)
 		goto fail;
 
