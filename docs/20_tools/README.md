@@ -96,15 +96,15 @@ is one more reason for the copy.
 
 Format version 5 has its own magic number in the superblock, which it calls the
 header.  The tools can show such a volume, list and read its files, check it and
-replay its log.  They cannot repair errors in it yet.  Only `mkfs_advfs -x v5`
-makes such volumes.  It is EXPERIMENTAL: the format can still change.  The Linux module
-cannot mount them.
+replay its log.  They can repair only little in it.  Only `mkfs_advfs -x v5`
+makes such volumes.  It is EXPERIMENTAL: the format can still change.  The
+Linux module cannot mount them.
 
 | Tool | On a volume of version 5 |
 |------|--------------------------|
 | `mkfs_advfs -x v5` | [Makes one](mkfs_advfs.md#volumes-of-version-5). |
 | `advfsdb` | [Shows and checks it](advfsdb.md#volumes-of-version-5).  It cannot write it, and not all commands are there yet. |
-| `fsck_advfs` | [Checks it](fsck_advfs.md#format-version-5).  If there is no error, `-p` and `-y` replay the log, write the copies of the header and free leaks.  `-S` does not know it. |
+| `fsck_advfs` | [Checks it](fsck_advfs.md#format-version-5).  If there is no error, `-p` and `-y` replay the log, write the copies of the header and free leaks.  `-y` also writes a damaged header again.  `-S` does not know it. |
 | `advfs-replay` | [Shows and replays the log](advfs-replay.md#volumes-of-version-5). |
 
 Of the others, only `advfs-replay ... replay` and `fsck_advfs -p` and `-y`

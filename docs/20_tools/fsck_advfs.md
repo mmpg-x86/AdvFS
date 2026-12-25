@@ -44,8 +44,9 @@ and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
 ## Format version 5
 
 [Format version 5](README.md#format-version-5) is EXPERIMENTAL.  `fsck_advfs`
-checks such a volume and frees leaks, but it cannot repair errors yet.  The rest
-of this page is about version 4, unless it says otherwise.
+checks such a volume and frees leaks.  The only error that it can repair is a
+damaged header.  The rest of this page is about version 4, unless it says
+otherwise.
 
 `fsck_advfs` does this if the first volume that is given certainly [has version
 5](README.md#which-version-a-volume-has) and has a header that can be used.
@@ -67,19 +68,26 @@ If the copies are not equal to the header, or the header is damaged, the state
 of its three places is printed, as [`advfsdb header`](advfsdb.md#header) does
 it.
 
-`-n` writes nothing.  `-p` and `-y` are the same for now.  They write only if
-there is no error, no volume is missing and nothing on the volume is unknown to
-`fsck_advfs`:
+`-n` writes nothing.  `-p` and `-y` write only if there is no error, no volume
+is missing and nothing on the volume is unknown to `fsck_advfs`.  `-y` also
+writes if the only errors are damaged headers that it can write again.
 
-1. They replay the log to the disk, if it needs it.
-2. They write the two copies of the header again, if these were not equal to it.
-3. They free leaks and correct the sums of the free space summary.  These
-   changes go through the log of the volume.  After a power cut the volume has
-   no error, and the next run finishes the work.
-4. If they have written, they check the volume once more.
+1. `-y` writes a damaged header at byte 131072 again, from its newest good
+   copy.  The check is made with that copy.
+2. They replay the log to the disk, if it needs it.
+3. They write the two copies of the header again, if these were not equal to it.
+4. They free leaks and correct the sums of the free space summary.  These
+   changes go through the log of the volume.  After a power cut in this step the
+   volume has no error, and the next run finishes the work.
+5. If they have written, they check the volume once more.
 
-With any error they write nothing, not even the replay.  A damaged header at
-byte 131072 with a good copy is an error, and it is not repaired yet.
+With any other error they write nothing, not even the replay.  A header is not
+written again if the metadata that its copy leads to is damaged, if the volume
+is larger than its device, or if `fsck_advfs` may only read the volume: it has
+unknown features, or the drive has larger sectors than the log was made for.
+
+If `fsck_advfs` may only read the volume and only leaks or old sums are wrong,
+`-p` and `-y` leave them.  They print `The free space is left as it is: <why>`.
 
 `-v` has no effect.  After 1000 lines, more are only counted.  `-S` does not
 know version 5 and exits with 8.
@@ -120,17 +128,41 @@ Freed 1 areas that nothing used.
 CLEAN: repaired
 ```
 
+A damaged header needs `-y`:
+
+```
+$ fsck_advfs -p a.img
+[ERR]  a.img: the header is damaged, and one of its copies was used
+header    at byte 131072: wrong checksum
+near copy at byte 196608: generation 1, used
+far copy  at byte 67043328: generation 1
+0 files, 1 folders, 0 other, 604 of 16384 blocks in use
+NOT CLEAN: 1 errors, 0 leaks; nothing was written; "fsck_advfs -y" writes the header again
+
+$ fsck_advfs -y a.img
+[ERR]  a.img: the header is damaged, and one of its copies was used
+header    at byte 131072: wrong checksum
+near copy at byte 196608: generation 1, used
+far copy  at byte 67043328: generation 1
+0 files, 1 folders, 0 other, 604 of 16384 blocks in use
+The header was written again from a copy.
+The copies of the header were written again.
+CLEAN: repaired
+```
+
 ### The last lines and the exit status
 
 | Output | Exit status |
 |--------|-------------|
 | `CLEAN` | 0.  Also after a replay of the log: `The volume was not unmounted: the log was replayed.` |
-| `CLEAN: repaired` | 1.  Something other than the log was written.  The lines before say what: `The copies of the header were written again.`, `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
+| `CLEAN: repaired` | 1.  Something other than the log was written.  The lines before say what: `The header was written again from a copy.`, `The copies of the header were written again.`, `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
 | `CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 0.  Only with `-n`. |
-| `NOT CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 4.  Only with `-n --strict`.  `-p` and `-y` leave no leaks. |
-| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written. |
+| `NOT CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 4.  Only with `-n --strict`. |
+| `CLEAN: <n> leaks` | 0.  `-p` and `-y`, after `The free space is left as it is: <why>`. |
+| `NOT CLEAN: <n> leaks` | 4.  The same with `--strict`. |
+| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`. |
 | `NOT CLEAN: the log cannot be replayed: <why>; nothing was written` | 4 |
-| `NOT CLEAN: this cannot be repaired: <why>; nothing was written` | 4.  `-p` and `-y` cannot write to this volume, for example because its drive has larger sectors than the log was made for. |
+| `NOT CLEAN: this cannot be repaired: <why>; nothing was written` | 4.  The copies of the header are not equal to it, and `fsck_advfs` may only read the volume. |
 | `INCOMPLETE: give all volumes of the filesystem` | 8 |
 | `These volumes are not of one filesystem.` | 8 |
 | `NOT KNOWN: <why>` | 8.  Not all could be checked. |
@@ -138,7 +170,8 @@ CLEAN: repaired
 
 It is also 8 if a volume cannot be opened, has no good header of version 5 or
 cannot be written.  With `-p` and `-y`, this includes a volume that is in use.
-It is also 8 if the check after the writes does not pass.
+It is also 8 if the check after the writes does not pass.  If neither the header
+nor a copy of it is good, the volume is [refused](#when-it-is-refused).
 
 ### When it is refused
 
