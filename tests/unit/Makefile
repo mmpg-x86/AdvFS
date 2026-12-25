@@ -22,7 +22,8 @@ TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_lib test_regress_001 test_bmtr_fs_stat test_dom \
                     test_check test_salvage test_fsck test_jrnl \
                     test_vrestore test_metadump test_compare \
-                    test_units test_hdr5 test_blk5 test_log5 test_cell5 \
+                    test_units test_hdr5 test_crc5 test_blk5 \
+                    test_log5 test_cell5 \
                     test_hdrs5 test_vol5 test_jrnl5 \
                     test_mkfs5
 
@@ -130,6 +131,9 @@ test_units: test_units.c units_vectors.h ../../include/advfs/advfs_units.h
 
 test_hdr5: test_hdr5.c hdr5_vectors.h $(LIBA)
 	$(CC) $(CFLAGS) -o $@ test_hdr5.c $(LIBA)
+
+test_crc5: test_crc5.c ../../lib/advfs/advfs5_crc.c
+	$(CC) $(CFLAGS) -o $@ test_crc5.c
 
 test_blk5: test_blk5.c blk5_vectors.h $(LIBA)
 	$(CC) $(CFLAGS) -o $@ test_blk5.c $(LIBA)

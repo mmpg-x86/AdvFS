@@ -57,6 +57,7 @@ tests/unit/test_vrestore
 tests/unit/test_units
 tests/unit/test_hdr5
 tests/unit/test_blk5
+tests/unit/test_crc5
 tests/unit/test_log5
 tests/unit/test_hdrs5
 tests/unit/test_vol5
