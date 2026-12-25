@@ -142,9 +142,10 @@ advfs_log_iter_next(advfs_log_iter_t *it)
 		return NULL;
 	}
 
-	/* wordCnt must cover at least the header itself and fit in data[]. */
+	/* wordCnt must cover at least the header itself and fit in data[].
+	 * Do not add to it: it can be anything, and the sum would wrap. */
 	if (rec->wordCnt < ADVFS_LOG_REC_HDR_WORDS ||
-	    (uint32_t)it->cur + rec->wordCnt > ADVFS_DATA_WORDS_PG) {
+	    rec->wordCnt > ADVFS_DATA_WORDS_PG - (uint32_t)it->cur) {
 		it->done = true;
 		return NULL;
 	}

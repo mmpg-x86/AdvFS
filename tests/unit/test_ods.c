@@ -756,6 +756,14 @@ test_log_iter(void)
 	CHECK(r == NULL,         "third iter_next should return NULL (sentinel)");
 	CHECK(it.done == true,   "iter should be done after sentinel");
 
+	/* A length that wraps around must not lead back to rec0 */
+	rec1->wordCnt = 0U - ADVFS_LOG_REC_HDR_WORDS;
+	advfs_log_iter_init(&it, &pg);
+	r = advfs_log_iter_next(&it);
+	CHECK(r != NULL,         "rec0 should be there before a bad length");
+	r = advfs_log_iter_next(&it);
+	CHECK(r == NULL,         "a length that wraps should end the walk");
+
 	/* NULL page: iter_next immediately returns NULL */
 	advfs_log_iter_init(&it, NULL);
 	CHECK(it.done == true,   "NULL page should set done=true");
