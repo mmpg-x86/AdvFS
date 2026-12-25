@@ -26,13 +26,16 @@
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_dir.h"
 #include "advfs_compare.h"
+#include "advfs_jrnl.h"
 
 /* Tags of advfsimg-populate */
 #define T_HELLO		3U
 #define T_README	4U
-#define T_BIG		8U	/* 3 pages */
+#define T_BIG		8U
+#define BIG_PAGES	3U
 #define T_LAST		121U	/* file_109.dat */
 #define BIG_SIZE	(20U * ADVFS_PGSZ)
+#define FREE_BLK	5000U
 
 static char dir[] = "/tmp/test_compare.XXXXXX";
 static char out[64], logname[64], text[65536];
@@ -448,6 +451,101 @@ lost_names(void)
 	lose_name("hello.txt", true);
 }
 
+/* Let the map of the large file end at another page */
+static void
+cut_map(uint32_t to)
+{
+	advfs_cell_ref_t cell;
+	advfs_extent_rec_t *xr;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_bmt_page_t pg;
+	uint32_t i, blk;
+
+	(void)attr_of(T_BIG, &pg, &cell);
+	xr = advfs_rec_find(&pg.bsMCA[cell.cell], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	/* advfs_check() does not look for lost blocks in the space that mkfs
+	 * sets aside, where the file is at first */
+	blk = ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk);
+	if (blk != FREE_BLK) {
+		for (i = 0; i < BIG_PAGES; i++) {
+			CHECK(advfs_dom_read(&dom, 1, blk + i, page) ==
+			    ADVFS_E_OK);
+			CHECK(advfs_dom_write(&dom, 1, FREE_BLK + i, page) ==
+			    ADVFS_E_OK);
+		}
+		CHECK(advfs_sbm_modify(&dom, 1, FREE_BLK, BIG_PAGES, true) ==
+		    ADVFS_E_OK);
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(FREE_BLK);
+	}
+	/* The last entry has the page where the map ends */
+	CHECK(ADVFS_R16(xr->firstXtnt.xCnt) == 2);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(to);
+	attr_put(&pg, &cell);
+	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
+}
+
+/* Change the link of the fileset to its second mcell, which it does not have.
+ * That is no error for advfs_check(), but not all owners are known then. */
+static void
+lose_owners(bool lost)
+{
+	advfs_bmt_page_t pg;
+	advfs_mcell_t *mc;
+	advfs_file_t f;
+
+	CHECK(advfs_file_open(&dom, ADVFS_TAG_FILESET, &f) == ADVFS_E_OK);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, f.cell.page, &pg) ==
+	    ADVFS_E_OK);
+	mc = &pg.bsMCA[f.cell.cell];
+	mc->nextVdIndex = ADVFS_W16(lost ? 1 : 0);
+	mc->nextMCId.page = lost ? 0x7ffffffU : 0;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, f.cell.page, &pg) ==
+	    ADVFS_E_OK);
+	advfs_file_close(&f);
+	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
+}
+
+/* A map that ends too early looks like a file with a hole at its end */
+static void
+short_map(void)
+{
+	FILE *f = tmpfile();
+	size_t n;
+
+	printf("== map that ends too early\n");
+	cut_map(BIG_PAGES);
+	copy(0);
+	CHECK(compare(0) == ADVFS_E_OK);
+	cut_map(BIG_PAGES - 1U);
+	snprintf(out, sizeof(out), "%s/%d", dir, ncopy++);
+	CHECK(f != NULL && advfs_salvage(&dom, out, 0, f) == ADVFS_E_CORRUPT);
+	if (f != NULL) {
+		rewind(f);
+		n = fread(text, 1, sizeof(text) - 1U, f);
+		text[n] = '\0';
+		fclose(f);
+		CHECK(strstr(text, "areas of the volume are allocated") !=
+		    NULL);
+		CHECK(strstr(text, "\"bigfile.dat\" (tag 8): its extent map "
+		    "ends at page 2 of 20") != NULL);
+		CHECK(strstr(text, " 2 problems") != NULL);
+	}
+	/* The comparison sees the same hole */
+	EXPECT(0, 0, 1, "areas of the volume are allocated, but no file has "
+	    "them");
+	lose_owners(true);
+	(void)compare(0);
+	printf("%s", text);
+	CHECK(strstr(text, "The mcells cannot be checked") != NULL);
+	lose_owners(false);
+	cut_map(BIG_PAGES);
+	CHECK(compare(0) == ADVFS_E_CORRUPT);
+}
+
 /* What the volume itself lacks */
 static void
 damaged(void)
@@ -471,11 +569,11 @@ damaged(void)
 	/* It would replay the journal */
 	CHECK(compare(ADVFS_COPY_ALL) == ADVFS_E_IO);
 	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
-	EXPECT(ADVFS_COPY_ALL, 2, 2, "/hello.txt: owner ",
+	EXPECT(ADVFS_COPY_ALL, 2, 3, "/hello.txt: owner ",
 	    "/hello.txt: flags 1", "/readme.txt: the file is lost on the "
 	    "volume");
 	CHECK(unlink(at("readme.txt")) == 0);
-	EXPECT(ADVFS_COPY_ALL, 3, 2, "/readme.txt: the file is lost on the "
+	EXPECT(ADVFS_COPY_ALL, 3, 3, "/readme.txt: the file is lost on the "
 	    "volume", "/: modification time");
 
 	/* Nobody else gets the rights of that user */
@@ -522,6 +620,7 @@ main(void)
 	links();
 	attributes();
 	lost_names();
+	short_map();
 	damaged();
 
 	advfs_dom_close(&dom);

@@ -1342,7 +1342,7 @@ t64_props(const advfs_src_t *src, const advfs_file_t *f, advfs_props_t *pr)
  * have itself from its original. */
 static bool
 t64_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg,
-    uint32_t *nerr)
+    uint32_t *nerr, uint32_t *nlost)
 {
 	const advfs_t64_set_t *s = src->set;
 	uint32_t i;
@@ -1352,7 +1352,7 @@ t64_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg,
 		    (s->orig_tag != 0 && s->t->shared[i].set == s->orig_tag))
 			fn(arg, s->t->shared[i].num);
 	}
-	*nerr = 0;
+	*nerr = *nlost = 0;	/* the bitmaps were compared before */
 	return true;
 }
 
@@ -2122,6 +2122,7 @@ blocks_check(advfs_t64_t *t)
 			    "the storage bitmap: they can have other data.",
 			    t->dom->vol[i].vd,
 			    (unsigned long long)nfree * bit_blks(t) / 2U);
+		t->leaks = t->leaks || nlost > 0;
 		if (nlost > 0)
 			bad(t, "Volume %u: %llu KB are in use, but no file has "
 			    "them: files can lack a part, or be missing.",
@@ -2184,6 +2185,8 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 	}
 	if (rc == ADVFS_E_OK)
 		rc = blocks_check(t);
+	for (i = 0; i < t->nset; i++)
+		t->set[i].src.leaks = t->leaks;
 	if (rc == ADVFS_E_OK && t->nomem)
 		rc = ADVFS_E_NOMEM;
 	if (rc != ADVFS_E_OK) {

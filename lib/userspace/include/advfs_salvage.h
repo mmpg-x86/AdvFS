@@ -52,10 +52,11 @@ typedef struct advfs_src_ops {
 	bool	first_slot;
 	/* Calls fn for each file whose map leaves out a part, or has blocks of
 	 * other files.  *nerr: all errors that were found and not reported.
-	 * False if this cannot be checked. */
+	 * *nlost: areas that are allocated, but no file has them.  False if
+	 * this cannot be checked. */
 	bool	(*gaps)(const advfs_src_t *src,
 		    void (*fn)(void *arg, uint32_t tag), void *arg,
-		    uint32_t *nerr);
+		    uint32_t *nerr, uint32_t *nlost);
 } advfs_src_ops_t;
 
 struct advfs_src {
@@ -64,6 +65,8 @@ struct advfs_src {
 	void		*set;		/* for op */
 	uint32_t	 td_pages;	/* of the tag directory */
 	bool		 any_tag;	/* open finds files that are not in it */
+	bool		 leaks;		/* it was reported that blocks have
+					 * lost their file */
 };
 
 /*
