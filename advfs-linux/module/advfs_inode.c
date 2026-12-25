@@ -474,7 +474,8 @@ static int advfs_delete_inode(struct inode *inode)
 			break;
 
 		i_size_write(inode, min_t(loff_t, i_size_read(inode),
-		    (loff_t)from * ADVFS_PGSZ));
+		    (loff_t)advfs_to_bytes(ADVFS_SB(inode->i_sb),
+		    from)));
 		err = advfs_store_inode_free(inode, &runs);
 		if (err)
 			return err;
@@ -936,7 +937,8 @@ int advfs_replace_pages(struct inode *inode, advfs_fob_t first,
 		if (err)
 			return err;
 
-		dquot_free_space_nodirty(inode, (loff_t)pages * ADVFS_PGSZ);
+		dquot_free_space_nodirty(inode,
+		    advfs_to_bytes(ADVFS_SB(inode->i_sb), pages));
 		mark_inode_dirty(inode);
 
 		/* Pages that have moved must not be written to in their new
@@ -966,7 +968,7 @@ int advfs_replace_pages(struct inode *inode, advfs_fob_t first,
  */
 int advfs_shrink(struct inode *inode, loff_t size)
 {
-	advfs_fob_t first = DIV_ROUND_UP_ULL(size, ADVFS_PGSZ);
+	advfs_fob_t first = advfs_to_blks_up(ADVFS_SB(inode->i_sb), size);
 	bool done;
 	int err;
 
@@ -1040,16 +1042,17 @@ static int advfs_extent_remap(struct advfs_inode_info *ii, advfs_fob_t fob,
 	return 0;
 }
 
-#define ADVFS_COPY_PAGES	32	/* in one bio */
+#define ADVFS_COPY_BYTES	(256 << 10)	/* in one bio */
 #define ADVFS_ZERO_WRITE	(64 << 10)	/* bytes, see advfs_zero_new() */
 
 /* Copy blocks from one volume to another, past the buffer cache: what that
  * has for the blocks of a file can be from an earlier use of them. */
-static int advfs_copy_blocks(struct advfs_volume *src, advfs_blk_t from,
+static int advfs_copy_blocks(struct advfs_sb_info *sbi,
+    struct advfs_volume *src, advfs_blk_t from,
     struct advfs_volume *dst, advfs_blk_t to, uint32_t count)
 {
-	size_t len = (size_t)count * ADVFS_PGSZ, off;
-	struct page *pages[ADVFS_COPY_PAGES * ADVFS_PGSZ / PAGE_SIZE + 1];
+	size_t len = advfs_to_bytes(sbi, count), off;
+	struct page *pages[ADVFS_COPY_BYTES / PAGE_SIZE + 1];
 	uint32_t n = DIV_ROUND_UP(len, PAGE_SIZE), i;
 	int err = 0, dir;
 
@@ -1066,8 +1069,8 @@ static int advfs_copy_blocks(struct advfs_volume *src, advfs_blk_t from,
 
 		bio = bio_alloc(vol->bdev, n, dir ? REQ_OP_WRITE : REQ_OP_READ,
 		    GFP_NOFS);
-		bio->bi_iter.bi_sector = (sector_t)(dir ? to : from) *
-		    (ADVFS_PGSZ >> SECTOR_SHIFT);
+		bio->bi_iter.bi_sector = advfs_to_sectors(sbi,
+		    dir ? to : from);
 		for (i = 0, off = 0; i < n; i++, off += PAGE_SIZE)
 			__bio_add_page(bio, pages[i],
 			    min_t(size_t, PAGE_SIZE, len - off), 0);
@@ -1104,7 +1107,7 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 	fob = map->e[i].bfPage;
 	from = map->e[i].vdBlk;
 	count = min3(map->e[i + 1].bfPage - fob, (advfs_fob_t)max,
-	    (advfs_fob_t)ADVFS_COPY_PAGES);
+	    (advfs_fob_t)advfs_to_blks(sbi, ADVFS_COPY_BYTES));
 
 	need = advfs_piece_need(ii, 0);
 	atomic_add(need, &sbi->map_need);
@@ -1124,9 +1127,8 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 	if (err)
 		goto out;
 
-	clean_bdev_aliases(dst->bdev, advfs_blk_to_lin(to),
-	    (sector_t)count * (ADVFS_PGSZ / ADVFS_BH_SIZE));
-	err = advfs_copy_blocks(src, from, dst, to, count);
+	advfs_clean_aliases(sbi, dst->bdev, to, count);
+	err = advfs_copy_blocks(sbi, src, from, dst, to, count);
 	if (!err)
 		err = advfs_extent_remap(ii, fob, count, to, dst->vd_index,
 		    &was);
@@ -1142,8 +1144,8 @@ out:
 	return err ? err : count;
 }
 
-/* Pages that move in one go, before the inode is written */
-#define ADVFS_MOVE_BATCH	1024
+/* Bytes that move in one go, before the inode is written */
+#define ADVFS_MOVE_BATCH	(8 << 20)
 
 /*
  * Move blocks of a file from src to other volumes, as many as *budget says,
@@ -1155,6 +1157,7 @@ out:
 int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
     uint32_t *budget)
 {
+	const struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	const struct advfs_xt_map *map;
 	bool data = false, drain;
@@ -1202,7 +1205,8 @@ int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
 		int n = 0, ret;
 
 		mutex_lock(&ii->xt_lock);
-		while (done < ADVFS_MOVE_BATCH && (!budget || *budget)) {
+		while (done < advfs_to_blks(sbi, ADVFS_MOVE_BATCH) &&
+		    (!budget || *budget)) {
 			n = advfs_move_piece(inode, src,
 			    budget ? *budget : UINT_MAX, &runs);
 			if (n <= 0)
@@ -1244,17 +1248,18 @@ out:
 	return err == -ENODATA ? -EOPNOTSUPP : err;
 }
 
-/* Pages of a file that defragmentation puts in one piece at most: 64 MB */
-#define ADVFS_DEFRAG_MAX	8192
+/* What defragmentation puts in one piece at most, in bytes */
+#define ADVFS_DEFRAG_MAX	(64 << 20)
 
 /*
  * From page *first on, find two or more extents without a hole between them,
- * no more pages than ADVFS_DEFRAG_MAX. Returns how many extents, the place of
- * the first one in the map in *at, and the pages in *first and *end. 0 if there
- * are none before page last. Called with xt_lock.
+ * no more than max pages. Returns how many extents, the place of the first one
+ * in the map in *at, and the pages in *first and *end. 0 if there are none
+ * before page last. Called with xt_lock.
  */
 static uint32_t advfs_defrag_find(const struct advfs_xt_map *map, uint32_t *at,
-    advfs_fob_t *first, advfs_fob_t *end, advfs_fob_t last)
+    advfs_fob_t *first, advfs_fob_t *end, advfs_fob_t last,
+    advfs_fob_t max)
 {
 	uint32_t i, j;
 
@@ -1268,7 +1273,7 @@ static uint32_t advfs_defrag_find(const struct advfs_xt_map *map, uint32_t *at,
 			break;
 		for (j = i; j + 1 < map->count && map->e[j].bfPage < last &&
 		    advfs_blk_mapped(map->e[j].vdBlk) &&
-		    map->e[j + 1].bfPage - start <= ADVFS_DEFRAG_MAX; j++)
+		    map->e[j + 1].bfPage - start <= max; j++)
 			;
 		if (j < i + 2)
 			continue;
@@ -1319,8 +1324,7 @@ static int advfs_defrag_run(struct inode *inode, uint32_t i, advfs_fob_t first,
 	if (err)
 		goto out;
 
-	clean_bdev_aliases(dst->bdev, advfs_blk_to_lin(to),
-	    (sector_t)count * (ADVFS_PGSZ / ADVFS_BH_SIZE));
+	advfs_clean_aliases(sbi, dst->bdev, to, count);
 	for (fob = first; fob < first + count && !err; fob += part) {
 		const advfs_kern_extent_t *e;
 		struct advfs_volume *src;
@@ -1329,9 +1333,9 @@ static int advfs_defrag_run(struct inode *inode, uint32_t i, advfs_fob_t first,
 			i++;
 		e = &map->e[i];
 		part = min3(e[1].bfPage - fob, first + count - fob,
-		    (advfs_fob_t)ADVFS_COPY_PAGES);
+		    (advfs_fob_t)advfs_to_blks(sbi, ADVFS_COPY_BYTES));
 		src = advfs_extent_volume(sbi, e->vdIndex);
-		err = src ? advfs_copy_blocks(src, e->vdBlk + (fob - e->bfPage),
+		err = src ? advfs_copy_blocks(sbi, src, e->vdBlk + (fob - e->bfPage),
 		    dst, to + (fob - first), part) : -EUCLEAN;
 		cond_resched();
 	}
@@ -1360,6 +1364,7 @@ out:
 int advfs_defrag(struct inode *inode, advfs_fob_t first, advfs_fob_t last,
     uint64_t *moved)
 {
+	const struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	struct address_space *mapping = inode->i_mapping;
 	int err = 0;
@@ -1388,7 +1393,7 @@ int advfs_defrag(struct inode *inode, advfs_fob_t first, advfs_fob_t last,
 		start = first;
 		mutex_lock(&ii->xt_lock);
 		n = advfs_defrag_find(advfs_xt_locked(ii), &at, &start, &end,
-		    last);
+		    last, advfs_to_blks(sbi, ADVFS_DEFRAG_MAX));
 		mutex_unlock(&ii->xt_lock);
 		if (!n) {
 			filemap_invalidate_unlock(mapping);
@@ -1397,11 +1402,11 @@ int advfs_defrag(struct inode *inode, advfs_fob_t first, advfs_fob_t last,
 		}
 
 		err = filemap_write_and_wait_range(mapping,
-		    (loff_t)start * ADVFS_PGSZ, (loff_t)end * ADVFS_PGSZ - 1);
+		    advfs_to_bytes(sbi, start), advfs_to_bytes(sbi, end) - 1);
 		if (!err)
 			err = invalidate_inode_pages2_range(mapping,
-			    ((loff_t)start * ADVFS_PGSZ) >> PAGE_SHIFT,
-			    ((loff_t)end * ADVFS_PGSZ - 1) >> PAGE_SHIFT);
+			    advfs_to_bytes(sbi, start) >> PAGE_SHIFT,
+			    (advfs_to_bytes(sbi, end) - 1) >> PAGE_SHIFT);
 		if (!err) {
 			first = end;
 			mutex_lock(&ii->xt_lock);
@@ -1459,11 +1464,11 @@ int advfs_map_page(struct inode *inode, advfs_fob_t fob,
  * data that mostly comes next. A device that has been made read-only is left
  * to the command, which looks.
  */
-static int advfs_zero_new(struct block_device *bdev, advfs_blk_t vdblk,
-    uint32_t count)
+static int advfs_zero_new(struct advfs_sb_info *sbi, struct block_device *bdev,
+    advfs_blk_t vdblk, uint32_t count)
 {
-	sector_t sector = (sector_t)vdblk * (ADVFS_PGSZ >> SECTOR_SHIFT);
-	size_t len = (size_t)count * ADVFS_PGSZ;
+	sector_t sector = advfs_to_sectors(sbi, vdblk);
+	size_t len = advfs_to_bytes(sbi, count);
 	struct bio *bio;
 	int err;
 
@@ -1518,7 +1523,8 @@ int advfs_extent_fill(struct inode *inode, advfs_fob_t fob, uint64_t want,
 	}
 	need = advfs_piece_need(ii, fob);
 	atomic_add(need, &sbi->map_need);
-	count = clamp_t(uint64_t, want, 1, ADVFS_FILL_MAX);
+	count = clamp_t(uint64_t, want, 1,
+	    advfs_to_blks(sbi, ADVFS_FILL_BYTES));
 	i = map ? advfs_xt_behind(map, fob) : 0;
 	for (n = i; n > 0 && !near; n--)
 		if (advfs_blk_mapped(map->e[n - 1].vdBlk))
@@ -1553,7 +1559,7 @@ int advfs_extent_fill(struct inode *inode, advfs_fob_t fob, uint64_t want,
 	/* As much as the owner may have, but the blocks are in one piece */
 	for (n = count; ; count /= 2) {
 		err = dquot_alloc_space_nodirty(inode,
-		    (qsize_t)count * ADVFS_PGSZ);
+		    advfs_to_bytes(sbi, count));
 		if (err != -EDQUOT || count == 1)
 			break;
 	}
@@ -1566,17 +1572,16 @@ int advfs_extent_fill(struct inode *inode, advfs_fob_t fob, uint64_t want,
 
 	/* If the block held metadata before, buffers for it can still be
 	 * dirty and would be written over the file's data later. */
-	clean_bdev_aliases(vol->bdev, advfs_blk_to_lin(vdblk),
-	    (sector_t)count * (ADVFS_PGSZ / ADVFS_BH_SIZE));
+	advfs_clean_aliases(sbi, vol->bdev, vdblk, count);
 
 	if (zero)
-		err = advfs_zero_new(vol->bdev, vdblk, count);
+		err = advfs_zero_new(sbi, vol->bdev, vdblk, count);
 	if (!err)
 		err = advfs_extent_insert(ii, fob, count, vdblk,
 		    vol->vd_index);
 	if (err) {
 		advfs_extent_give(vol, vdblk, count);
-		dquot_free_space_nodirty(inode, (qsize_t)count * ADVFS_PGSZ);
+		dquot_free_space_nodirty(inode, advfs_to_bytes(sbi, count));
 	} else {
 		advfs_pending_add(ii, vol->vd_index, vdblk, count);
 	}
@@ -2870,7 +2875,7 @@ static int advfs_inode_set(struct inode *inode, void *data)
 	inode->i_ino = arg->tag.num;
 	inode->i_generation = arg->tag.seq;
 	/* The page cache writes less than s_blocksize */
-	inode->i_blkbits = ADVFS_BH_SHIFT;
+	inode->i_blkbits = ADVFS_SB(inode->i_sb)->bh_bits;
 	mutex_init(&ii->xt_lock);	/* C6 fix */
 	return 0;
 }
@@ -3244,7 +3249,8 @@ static int advfs_fill_inode(struct inode *inode)
 		set_nlink(inode, ADVFS_R32(fst.advfs_st_nlink));
 		ii->dir_tag.num = ADVFS_R32(fst.dir_tag.num);
 		ii->dir_tag.seq = ADVFS_R32(fst.dir_tag.seq);
-		inode->i_blocks = (blkcnt_t)mapped_pages * (ADVFS_PGSZ / 512);
+		inode->i_blocks = advfs_to_sectors(ADVFS_SB(sb),
+		    mapped_pages);
 
 		{
 			uint32_t usec;
@@ -3278,8 +3284,9 @@ static int advfs_fill_inode(struct inode *inode)
 		set_nlink(inode, 1);
 		inode->i_uid = GLOBAL_ROOT_UID;
 		inode->i_gid = GLOBAL_ROOT_GID;
-		inode->i_size = (loff_t)total_pages * ADVFS_PGSZ;
-		inode->i_blocks = (blkcnt_t)mapped_pages * (ADVFS_PGSZ / 512);
+		inode->i_size = advfs_to_bytes(ADVFS_SB(sb), total_pages);
+		inode->i_blocks = advfs_to_sectors(ADVFS_SB(sb),
+		    mapped_pages);
 
 		ts = current_time(inode);
 		ts.tv_sec -= ii->tag.num;

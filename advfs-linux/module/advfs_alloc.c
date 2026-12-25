@@ -438,7 +438,8 @@ static int sbm_scan_add(struct advfs_volume *vol, advfs_blk_t start,
 uint64_t advfs_vol_blks(const struct advfs_volume *vol)
 {
 	uint64_t blks = min_t(uint64_t, ADVFS_PERM_HOLE_START,
-	    (uint64_t)bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ);
+	    advfs_to_blks(ADVFS_SB(vol->kern_ctx.sb),
+	    bdev_nr_bytes(vol->bdev)));
 
 	return vol->vd_blk_cnt ? min_t(uint64_t, blks, vol->vd_blk_cnt) : blks;
 }
@@ -817,9 +818,8 @@ void advfs_extent_discard_give(struct advfs_volume *vol, advfs_blk_t start,
 		    (st == ADVFS_VDS_ACTIVE || st == ADVFS_VDS_DRAINING) &&
 		    bdev_max_discard_sectors(vol->bdev))
 			blkdev_issue_discard(vol->bdev,
-			    (sector_t)start * (ADVFS_PGSZ >> SECTOR_SHIFT),
-			    (sector_t)count * (ADVFS_PGSZ >> SECTOR_SHIFT),
-			    GFP_NOFS);
+			    advfs_to_sectors(sbi, start),
+			    advfs_to_sectors(sbi, count), GFP_NOFS);
 		up_read(&sbi->bdev_sem);
 	}
 	advfs_extent_give(vol, start, count);
@@ -1049,8 +1049,9 @@ bool advfs_free_run_get(struct advfs_volume *vol, advfs_blk_t pos,
 int advfs_trim_volume(struct advfs_volume *vol, advfs_blk_t from,
     advfs_blk_t to, uint64_t minlen, uint64_t *trimmed)
 {
+	const struct advfs_sb_info *sbi = ADVFS_SB(vol->kern_ctx.sb);
 	uint64_t min_pages = max_t(uint64_t, 1,
-	    minlen / ADVFS_PGSZ + !!(minlen % ADVFS_PGSZ));
+	    advfs_to_blks_up(sbi, minlen));
 	advfs_blk_t pos = from;
 
 	while (pos < to) {
@@ -1078,7 +1079,8 @@ int advfs_trim_volume(struct advfs_volume *vol, advfs_blk_t from,
 			uint64_t head = start - best->start;
 			uint64_t tail;
 
-			count = min_t(uint64_t, count, ADVFS_TRIM_MAX);
+			count = min_t(uint64_t, count,
+			    advfs_to_blks(sbi, ADVFS_TRIM_BYTES));
 			tail = best->count - head - count;
 			vol->trimming = best->count;
 			free_run_erase(vol, best);
@@ -1101,8 +1103,8 @@ int advfs_trim_volume(struct advfs_volume *vol, advfs_blk_t from,
 			break;
 
 		err = blkdev_issue_discard(vol->bdev,
-		    (sector_t)start * (ADVFS_PGSZ >> SECTOR_SHIFT),
-		    (sector_t)count * (ADVFS_PGSZ >> SECTOR_SHIFT), GFP_NOFS);
+		    advfs_to_sectors(sbi, start),
+		    advfs_to_sectors(sbi, count), GFP_NOFS);
 
 		best = kmalloc(sizeof(*best), GFP_NOFS | __GFP_NOFAIL);
 		best->start = start;
