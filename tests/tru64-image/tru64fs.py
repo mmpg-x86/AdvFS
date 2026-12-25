@@ -566,9 +566,11 @@ class TagDir:
 
 class Domain:
     def __init__(self, paths, nblks, version=4, prealloc=1, log_pages=512,
+                 frag_version=1,
                  id_=(0x3ad3c1f0, 0x000a5f3c), mount=(0x3ad4e2b0, 0x4c1d8),
                  now=0x3ad3c200, bmt_xtnt_pgs=128):
         self.version = version
+        self.frag_version = frag_version
         self.cluster = 16 if version >= 4 else 2
         self.id = id_
         self.mount = mount
@@ -919,6 +921,8 @@ class FileSet:
         self.files = {}
         self.shared = set()
         self.frag_grps = [[NIL32, NIL32] for _ in range(8)]
+        self.frag_version = dom.frag_version
+        self.text = False
         self.free_frag_grps = 0
         self.context = [0] * 8
         self.frag_tag = (0, 0)
@@ -1079,7 +1083,11 @@ class FileSet:
              vol=None, chunk=None, frag=True, vols=None):
         """A file with made up content; holes: ranges of pages."""
         n = self.make(path, stat.S_IFREG | mode, uid, gid, vol)
-        data = hashlib.shake_128(path.encode()).digest(size)
+        if self.text:			# for images that get small with xz
+            data = b''.join(b'%s %d\n' % (path.encode(), i)
+                            for i in range(size // (len(path) + 3) + 1))[:size]
+        else:
+            data = hashlib.shake_128(path.encode()).digest(size)
         skip = {p for a, b in holes for p in range(a, b)}
         self.fill(n, data, skip, chunk, frag, vols)
         return n
@@ -1140,6 +1148,8 @@ class FileSet:
         """frag_group_init(), or a group without a type"""
         m, o = self.fragbf.pin(pg)
         m[o:o + 1024] = bytes(1024)
+        if self.frag_version == 0:
+            return self.frag_header_v0(pg, typ, nxt)
         lst = [0] * 128
         cnt = 0
         if typ:
@@ -1158,6 +1168,29 @@ class FileSet:
                          *self.dom.id, *self.tag, 1, pg * 8 + 1
                          if typ else 0)
         struct.pack_into('<128H', m, o + 48, *lst)
+
+    # Before AdvFS V3 the free frags of a group were linked through headers in
+    # the frags. HP's code still has the branches for "version == 0", but not
+    # the ones that made such a group: that is taken from what they expect.
+
+    def frag_link_v0(self, f, typ, nxt):
+        """The header of a free frag, fragHdrT"""
+        m, o = self.fragbf.pin(f // 8)
+        struct.pack_into('<3I', m, o + f % 8 * 1024, nxt, f, typ)
+
+    def frag_header_v0(self, pg, typ, nxt):
+        cnt = 127 // typ if typ else 0
+        ids = [pg * 8 + 1 + i * typ for i in range(cnt)]
+        m, o = self.fragbf.pin(pg)
+        struct.pack_into('<5Ii4I', m, o, ids[0] if ids else NIL32,
+                         ids[-1] if ids else NIL32, nxt, pg, typ, cnt,
+                         *self.dom.id, *self.tag)
+        for f, n in zip(ids, ids[1:] + [NIL32]):
+            self.frag_link_v0(f, typ, n)
+
+    def frag_is_v0(self, pg):
+        m, o = self.fragbf.pg(pg)
+        return struct.unpack_from('<I', m, o + 40)[0] == 0
 
     def frag_alloc(self, typ):
         g = self.frag_grps
@@ -1182,8 +1215,19 @@ class FileSet:
             self.free_frag_grps -= 1
         pg = g[typ][0]
         m, o = self.fragbf.pin(pg)
-        slot, = struct.unpack_from('<H', m, o + 48)
-        m[o + 48:o + 50] = m[o + 48 + slot * 2:o + 50 + slot * 2]
+        if self.frag_is_v0(pg):
+            f, = struct.unpack_from('<I', m, o)
+            slot = f - pg * 8
+            mf, of = self.fragbf.pin(f // 8)
+            nxt, me, t = struct.unpack_from('<3I', mf, of + f % 8 * 1024)
+            assert (me, t) == (f, typ)
+            struct.pack_into('<I', mf, of + f % 8 * 1024, NIL32)
+            struct.pack_into('<I', m, o, nxt)
+            if nxt == NIL32:
+                struct.pack_into('<I', m, o + 4, NIL32)
+        else:
+            slot, = struct.unpack_from('<H', m, o + 48)
+            m[o + 48:o + 50] = m[o + 48 + slot * 2:o + 50 + slot * 2]
         left = struct.unpack_from('<i', m, o + 20)[0] - 1
         struct.pack_into('<i', m, o + 20, left)
         if not left:
@@ -1200,8 +1244,18 @@ class FileSet:
         pg = f // 128 * 16
         slot = f % 128
         m, o = self.fragbf.pin(pg)
-        m[o + 48 + slot * 2:o + 50 + slot * 2] = m[o + 48:o + 50]
-        struct.pack_into('<H', m, o + 48, slot)
+        if self.frag_is_v0(pg):
+            last, = struct.unpack_from('<I', m, o + 4)
+            if last != NIL32:
+                ml, ol = self.fragbf.pin(last // 8)
+                struct.pack_into('<I', ml, ol + last % 8 * 1024, f)
+            else:
+                struct.pack_into('<I', m, o, f)
+            self.frag_link_v0(f, typ, NIL32)
+            struct.pack_into('<I', m, o + 4, f)
+        else:
+            m[o + 48 + slot * 2:o + 50 + slot * 2] = m[o + 48:o + 50]
+            struct.pack_into('<H', m, o + 48, slot)
         cnt = struct.unpack_from('<i', m, o + 20)[0] + 1
         struct.pack_into('<i', m, o + 20, cnt)
         if cnt == 1:

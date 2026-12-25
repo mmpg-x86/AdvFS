@@ -332,6 +332,21 @@ class Dom:
             need(h[3] == g, 'self')
             lst = struct.unpack_from('<128H', frag[g], 48)
             s, free = lst[0], set()
+            if not struct.unpack_from('<I', frag[g], 40)[0] and h[4]:
+                # pre-ADVFS V3: linked through the free frags
+                f, last = h[0], NIL
+                while f != NIL:
+                    need(f // 128 == g // 16 and f % 128 not in free,
+                         'free frag of version 0')
+                    n, me, t = struct.unpack_from('<3I', frag[f // 8],
+                                                  f % 8 * 1024)
+                    need((me, t) == (f, h[4]), 'header of a free frag')
+                    free.add(f % 128)
+                    f, last = n, f
+                need(last == h[1], 'last free frag')
+                s = 0xffff
+            elif not struct.unpack_from('<I', frag[g], 40)[0]:
+                s = 0xffff
             while s != 0xffff:
                 need(s and s not in free, 'free slots')
                 free.add(s)
