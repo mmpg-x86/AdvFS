@@ -2,6 +2,8 @@
 
 **Audience:** users of AdvFS volumes and developers of the port.
 **Source:** [`tools/fsck/main.c`](../../tools/fsck/main.c),
+[`tools/fsck/v5.c`](../../tools/fsck/v5.c) and
+[`lib/userspace/advfs5_check.c`](../../lib/userspace/advfs5_check.c) (version 5),
 [`lib/userspace/advfs_check.c`](../../lib/userspace/advfs_check.c),
 [`lib/userspace/advfs_salvage.c`](../../lib/userspace/advfs_salvage.c),
 [`lib/userspace/advfs_t64.c`](../../lib/userspace/advfs_t64.c).
@@ -40,23 +42,92 @@ and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
 
 ## Format version 5
 
-A volume of [format version 5](README.md#format-version-5) or newer is refused
-in every mode, also with `-n` and `-S`, and nothing is changed.  The exit status
-is 8.
+[Format version 5](README.md#format-version-5) is EXPERIMENTAL.  `fsck_advfs`
+checks such a volume, but it cannot repair errors yet.  The rest of this page is
+about version 4, unless it says otherwise.
 
-For a volume of version 5, `fsck_advfs` prints the refusal and then one line for
-each place of the header: at byte 131072, the near copy at byte 196608, and the
-far copy.  The lines are those of [`advfsdb header`](advfsdb.md#header).  A
-volume that has a good superblock with a version above 4 gets the message only.
+`fsck_advfs` does this if the first volume that is given certainly [has version
+5](README.md#which-version-a-volume-has) and has a header that can be used.
+Give all volumes.
+
+### What is done
+
+The check is the one of [`advfsdb verify`](advfsdb.md#verify-volumes-and-fileset),
+made on what the log says after a replay in memory.  The header and its copies
+are looked at too.
+
+| Line | Meaning |
+|------|---------|
+| `[ERR]` | An error. |
+| `[LEAK]` | Blocks or cells that are marked as used, but nothing uses them. |
+| `[OLD]` | Something that is out of date, such as a copy of the header.  It is not an error. |
+
+If the copies are not equal to the header, or the header is damaged, the state
+of its three places is printed, as [`advfsdb header`](advfsdb.md#header) does
+it.
+
+`-n` writes nothing.  `-p` and `-y` are the same for now.  They write only if
+there is no error:
+
+1. They replay the log to the disk, if it needs it.
+2. They write the two copies of the header again, if these were not equal to it.
+3. If they have written, they check the volume once more.
+
+With any error they write nothing, not even the replay.  Leaks are only
+reported.  A damaged header at byte 131072 with a good copy is an error, and it
+is not repaired yet.  `[OLD]` lines about the free space summary do not make
+`fsck_advfs` write anything by themselves.
+
+`-v` has no effect.  After 1000 lines, more are only counted.  `-S` does not
+know version 5 and exits with 8.
 
 ```
-$ fsck_advfs -n v5.img
-v5.img: this volume has version 5 of the format, or a newer one, which these tools do not know; nothing was changed
-v5.img:
-header    at byte 131072: generation 7, used
-near copy at byte 196608: generation 7
-far copy  at byte 8323072: generation 7
+$ fsck_advfs -n near.img
+[OLD]  near.img: the copies of the header are not equal to it
+header    at byte 131072: generation 1, used
+near copy at byte 196608: wrong checksum
+far copy  at byte 268369920: generation 1
+3 files, 2 folders, 1 other, 615 of 65536 blocks in use
+CLEAN
+
+$ fsck_advfs -p near.img
+[OLD]  near.img: the copies of the header are not equal to it
+header    at byte 131072: generation 1, used
+near copy at byte 196608: wrong checksum
+far copy  at byte 268369920: generation 1
+3 files, 2 folders, 1 other, 615 of 65536 blocks in use
+The copies of the header were written again.
+CLEAN: repaired
 ```
+
+The first command exits with 0, the second one with 1.
+
+### The last lines and the exit status
+
+| Output | Exit status |
+|--------|-------------|
+| `CLEAN` | 0.  Also after a replay of the log: `The volume was not unmounted: the log was replayed.` |
+| `CLEAN: repaired` | 1.  The copies of the header were written again. |
+| `CLEAN: <n> leaks` | 0, or 1 if the copies of the header were written. |
+| `NOT CLEAN: <n> leaks` | 4, with `--strict`. |
+| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written. |
+| `NOT CLEAN: the log cannot be replayed: <why>; nothing was written` | 4 |
+| `INCOMPLETE: give all volumes of the filesystem` | 8 |
+| `These volumes are not of one filesystem.` | 8 |
+| `NOT KNOWN: <why>` | 8.  Not all could be checked. |
+| `<volume>: the volume has features that this program does not know` | 8.  Nothing is checked. |
+
+It is also 8 if a volume cannot be opened, has no good header of version 5 or
+cannot be written.  With `-p` and `-y`, this includes a volume that is in use.
+
+### When it is refused
+
+A volume of a newer version than 5 is refused in every mode.  So is a volume of
+version 5 without a header that can be used, and a list of volumes in which a
+later one has version 5 and the first one does not.  The exit status is 8 and
+nothing is changed.  `fsck_advfs` prints the refusal.  For a volume with the
+magic number of version 5 or with a damaged superblock, lines about the three
+places of the header can follow.
 
 A volume with a damaged superblock can be [in
 doubt](README.md#a-volume-in-doubt), for example after a change to version 5 was
@@ -935,7 +1006,7 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 | 0 | Clean.  Also: only leaks, without `--strict`. |
 | 1 | Errors or leaks were repaired. |
 | 4 | Errors are left.  With `--strict`, also: leaks are left. |
-| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, with `-p` and `-y` a volume that [can have version 5](README.md#a-volume-in-doubt), a volume of the domain is missing, or not enough memory. |
+| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of a newer format version, [version 5 cases](#the-last-lines-and-the-exit-status), with `-p` and `-y` a volume that [can have version 5](README.md#a-volume-in-doubt), a volume of the domain is missing, or not enough memory. |
 | 16 | Wrong usage. |
 
 `-p` or `-y` exit with 0 if the journal replay was all there was to do, even

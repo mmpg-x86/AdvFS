@@ -327,7 +327,8 @@ log: nothing to replay, log is clean
 Every command first prints `<volume>: the header and its copies are not the
 same; advfsdb header shows them` for each volume whose header and copies are not
 all good and of the same generation.  This does not change the exit status, and
-`replay` does not make the copies equal.
+`replay` does not make the copies equal.  [`fsck_advfs -p`](fsck_advfs.md#format-version-5)
+does, if it finds no error and the header at byte 131072 is good.
 
 If there are blocks to write and the log is marked clean, the tools read them
 from the disk.  The line with their number then ends with one of these:

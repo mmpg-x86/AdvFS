@@ -96,18 +96,19 @@ is one more reason for the copy.
 
 Format version 5 has its own magic number in the superblock, which it calls the
 header.  The tools can show such a volume, list and read its files, check it and
-replay its log.  They cannot repair it.  Only `mkfs_advfs -x v5` makes such
-volumes.  It is EXPERIMENTAL: the format can still change.  The Linux module
+replay its log.  They cannot repair errors in it yet.  Only `mkfs_advfs -x v5`
+makes such volumes.  It is EXPERIMENTAL: the format can still change.  The Linux module
 cannot mount them.
 
 | Tool | On a volume of version 5 |
 |------|--------------------------|
 | `mkfs_advfs -x v5` | [Makes one](mkfs_advfs.md#volumes-of-version-5). |
 | `advfsdb` | [Shows and checks it](advfsdb.md#volumes-of-version-5).  It cannot write it, and not all commands are there yet. |
-| `fsck_advfs` | Refuses in every mode, then [prints the state of the header and its copies](fsck_advfs.md#format-version-5).  Exit status 8. |
+| `fsck_advfs` | [Checks it](fsck_advfs.md#format-version-5).  `-p` and `-y` replay the log and write the copies of the header, if there is no error.  `-S` does not know it. |
 | `advfs-replay` | [Shows and replays the log](advfs-replay.md#volumes-of-version-5). |
 
-Of the others, only `advfs-replay ... replay` writes to such a volume.
+Of the others, only `advfs-replay ... replay` and `fsck_advfs -p` and `-y`
+write to such a volume.
 
 ### Which version a volume has
 
@@ -152,8 +153,8 @@ copy of one of version 5: the volume has version 5 of the format, which these
 tools do not know, or version 4 and its change to version 5 was interrupted;
 nothing was changed`.
 
-`advfsdb` and `advfs-replay` handle a volume of version 5 with their own
-commands.  A newer version with the old magic number is refused with the first
+`advfsdb`, `advfs-replay` and `fsck_advfs` handle a volume of version 5 with
+code of their own.  A newer version with the old magic number is refused with the first
 message: `advfsdb` exits with 2, except for `header`, and `advfs-replay` with 1.
 
 [`mkfs_advfs`](mkfs_advfs.md#what-happens-to-old-data) replaces a volume of
