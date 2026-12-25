@@ -65,7 +65,10 @@ then in `tools/<name>/`.
    ```
 
    If it stops because more is needed, decide, and then use `-y`.  `-y` can
-   remove damaged files, names and parts of files.
+   remove damaged files, names and parts of files.  Some files can still be
+   there although nothing leads to them.  `-p` does not free them, and `-y`
+   gets them back.  See
+   [A file that nothing leads to](fsck_advfs.md#a-file-that-nothing-leads-to).
 
 5. Check again with `fsck_advfs -n`.
 

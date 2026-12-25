@@ -59,6 +59,11 @@ Both then say `Cleared the damaged pages of the journal.`
 The tag directory stores how many of its pages are used.  If that number is
 too small, the pages behind it are still used, and `-p` and `-y` correct it.
 
+If more than one file has a tag behind the end of the tag directory, a part of
+the tag directory is missing:
+`the tag directory has <n> tags, but there are <m> files with higher ones`.
+Nothing is repaired and the exit status is 4.  Save the files with `-S`.
+
 ### A damaged tag and a missing domain root
 
 | Message | What the repair does |
@@ -96,6 +101,46 @@ repair.
 
 The other volumes of a domain have a copy of the domain root.  The Linux module
 mounts such a volume only if its copy is valid and has the UUID of volume 1.
+
+### A file that nothing leads to
+
+A file can still be there although its tag does not lead to it, and the tag
+cannot be repaired as above.  This is an error, not a leak.  `-p` reports it,
+writes no repair and exits with 4.  It does not free the mcells or blocks of
+such a file.  `-y` gives the file its tag back, or a new one if the tag is that
+of another file or of several.  A file without a name then gets one in
+`lost+found`.
+
+| Message | What `-y` does |
+|---------|----------------|
+| `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell. |
+| `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file a new tag. |
+| `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell. |
+
+Nothing is left to keep of a file that was deleted, of an empty one without
+blocks, or of one whose blocks are all in use by others.  Its mcells are leaks.
+If its tag is still in use, that is an error which needs `-y`:
+`tag <n> leads to no file, and nothing is left of the one that it had`.  A file
+with a damaged extent map is kept, unless it was deleted.
+
+### A broken chain of extent mcells
+
+The extent map of a large file continues in further mcells.  If a reference to
+the next one is wrong, the rest of the map is cut off, but the mcells behind it
+still have the tag of the file.  The message is
+`tag <n>: its extent map ends at page <p>, but there are mcells with the rest,
+up to page <q>`, or `with more,` if the longer map is still damaged.  `-y`
+links them to the file again.  `-p` does not.
+
+`-y` links the next mcell only if it is sure that none is lost in between, and
+that the blocks can be those of the file.  An extent ends where the next one
+starts, so a wrong link would give the file blocks of other files.  Otherwise
+the message is `tag <n>: its extent map ends at page <p>, and what is between
+that and mcell <p>.<c> on volume <v>, with page <q>, is not known`.  No option
+repairs that, the exit status is 4 and nothing of the file is freed; `-S` can
+copy the part in front of the damage.  With such an error `-p` writes no
+repair, and `-y` makes other repairs but does not report or free leaked mcells
+and blocks.
 
 ## Errors and leaks
 
@@ -136,6 +181,15 @@ Repairs that can lose something are, for example, removing a name that points
 to no file, freeing a tag without a valid mcell, cutting a damaged extent map,
 rewriting a damaged header, writing a missing domain root, and replacing a copy
 of the domain root that is that of another domain.
+
+`-y` is also needed to get back [a file that nothing leads
+to](#a-file-that-nothing-leads-to), and to link [a broken chain of extent
+mcells](#a-broken-chain-of-extent-mcells).
+
+If blocks have several owners, `-y` leaves them to one and gives each of the
+others a copy.  If the volume has no contiguous free space for a copy, that
+file gets a hole there instead: `no space for a copy, tag <n> gets a hole
+instead`.
 
 With `-p`, files without a name get the name `#<tag>` in `lost+found`, and
 `lost+found` becomes the directory in their attributes.  If the name is taken,
@@ -210,8 +264,24 @@ If the domain root counts more volumes than the volume table has, nothing is
 repaired and the exit status is 8:
 `the domain has <n> volumes, but only <m> are in the volume table`.
 
+If the checksum of the domain root is wrong, its number of volumes is not
+trusted.  It is still not lowered while a tag or an mcell refers to a volume
+that was not given: `the domain root has a wrong checksum, and a volume of the
+domain was not given`, with exit status 8.  Otherwise `-y` lowers it to the
+number in the volume table.  `-p` does not.
+
 Repairs can write the extent maps of files that have extents on several
 volumes.  A new `lost+found` is made on volume 1.
+
+## Using the checker from a program
+
+`advfs_check()` in
+[`advfs_check.h`](../../lib/userspace/include/advfs_check.h) does the check
+and the repairs.  Replay the journal first.  If it was not replayed, the
+function repairs nothing, unless `no_journal` is set, and then what is only in
+the journal is lost.  Do not commit the repairs if the result has `fatal`,
+`nomem`, `missing_vol`, `unstable` or read errors (`nio`): they are
+incomplete.  `advfs_dom_discard()` drops them.
 
 ## Extended attributes and ACLs
 
