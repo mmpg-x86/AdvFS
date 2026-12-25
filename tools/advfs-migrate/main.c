@@ -53,6 +53,7 @@
 #include "advfs_compare.h"
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
+#include "advfs_props.h"
 #include "advfs_salvage.h"
 #include "advfs_t64.h"
 
@@ -226,6 +227,32 @@ go_on(void)
 	return false;
 }
 
+/* An unfinished copy looks like any other volume, but for its mark */
+static void
+check_mark(void)
+{
+	advfs_file_t root;
+	advfs_props_t pl;
+	uint32_t i;
+
+	/* If this does not work, the copy finds out */
+	if (g.own.op->open(&g.own, ADVFS_TAG_ROOT, &root) != ADVFS_E_OK)
+		return;
+	if (g.own.op->props(&g.own, &root, &pl) == ADVFS_E_OK) {
+		for (i = 0; i < pl.nprop; i++) {
+			if (pl.prop[i].bad == NULL &&
+			    strcmp(pl.prop[i].name, MARK) == 0) {
+				printf("The source is a copy itself, and it "
+				    "was interrupted: not all files are "
+				    "there.\n");
+				g.nbad++;
+			}
+		}
+		advfs_props_free(&pl);
+	}
+	advfs_file_close(&root);
+}
+
 /* False: it was reported */
 static bool
 source_open(char **vols, int nvol)
@@ -260,6 +287,7 @@ source_open(char **vols, int nvol)
 		printf("The domain has more volumes than were given.\n");
 		g.nbad++;
 	}
+	check_mark();
 	return true;
 }
 
@@ -296,6 +324,22 @@ list_sets(void)
 	}
 }
 
+/* Name all that is not in the copy.  Without src that are the clones. */
+static void
+name_left_out(const advfs_src_t *src)
+{
+	const advfs_t64_set_t *s;
+	uint32_t i;
+
+	for (i = 0; i < g.t.nset; i++) {
+		s = &g.t.set[i];
+		if (src != NULL ? &s->src != src : s->orig_tag != 0)
+			printf("Fileset %s%s left out (-f copies it).\n",
+			    set_name(s), s->orig_tag != 0 ?
+			    " is a clone, and" : " is");
+	}
+}
+
 /*
  * The fileset to copy.  NULL: it was reported, or -d.  Clones are old states of
  * another one: only who asks for them gets them.
@@ -320,8 +364,10 @@ choose(void)
 			n++;
 		}
 	}
-	if (n == 1)
+	if (n == 1) {
+		name_left_out(src);
 		return src;
+	}
 	if (g.fileset != NULL && n == 0)
 		fprintf(stderr, "there is no fileset with the name \"%s\"\n",
 		    g.fileset);
@@ -344,7 +390,7 @@ choose(void)
 static int
 compare(const advfs_src_t *src, const int *fd)
 {
-	advfs_compare_sum_t sum = { 0, 0, 0, 0 };
+	advfs_compare_sum_t sum = { 0, 0, 0, 0, 0 };
 	uint32_t i, n = src != NULL ? 1 : g.t.nset;
 	int rc = ADVFS_E_OK;
 
@@ -381,12 +427,14 @@ copy(const advfs_src_t *src, int top, int *fd, advfs_copy_sum_t *sum)
 		return advfs_copy_fileset(src, top, ADVFS_COPY_ALL, stdout,
 		    sum);
 	}
+	name_left_out(NULL);
+	/* The many filesets of a damaged domain must not each fill the disk */
+	sum->room = 0;
+	for (i = 0; i < (uint32_t)g.dom.nvol; i++)
+		sum->room += 4ULL * (ADVFS_PGSZ / 1024U) * g.dom.vol[i].pgs;
 	for (i = 0; i < g.t.nset && rc == ADVFS_E_OK; i++) {
-		if (g.t.set[i].orig_tag != 0) {
-			printf("Fileset %s is a clone, and left out (-f copies "
-			    "it).\n", set_name(&g.t.set[i]));
+		if (g.t.set[i].orig_tag != 0)
 			continue;
-		}
 		fd[i] = advfs_t64_set_dir(&g.t.set[i], top, name,
 		    sizeof(name));
 		if (fd[i] < 0) {
@@ -399,6 +447,16 @@ copy(const advfs_src_t *src, int top, int *fd, advfs_copy_sum_t *sum)
 		    stdout, sum);
 	}
 	return rc;
+}
+
+/* Not all file systems can do that for a directory.  False: it was reported */
+static bool
+sync_dir(int fd)
+{
+	if (fsync(fd) == 0 || errno == EINVAL)
+		return true;
+	fprintf(stderr, "%s: writing: %s\n", g.dir, strerror(errno));
+	return false;
 }
 
 static int
@@ -430,10 +488,16 @@ migrate(const advfs_src_t *src)
 	}
 
 	marked = mark(top);
+	if (!marked && errno != ENOTSUP && errno != EOPNOTSUPP) {
+		fprintf(stderr, "%s: " MARK ": %s\n", g.dir, strerror(errno));
+		(void)fchmod(top, mode);
+		goto out;
+	}
 	if (!marked)
 		printf("note: the directory takes no extended attributes, so "
 		    "it has no sign if this is interrupted\n");
-	(void)fsync(top);
+	if (!sync_dir(top))
+		goto out;
 	rc = copy(src, top, fd, &sum);
 	if (rc == ADVFS_E_OK && g.t.nomem) {
 		fprintf(stderr, "not enough memory\n");
@@ -455,11 +519,11 @@ migrate(const advfs_src_t *src)
 		fprintf(stderr, "%s: " MARK ": %s\n", g.dir, strerror(errno));
 		goto out;
 	}
-	(void)fsync(top);
+	if (!sync_dir(top))
+		goto out;
 	printf("Comparing the copy with the old volume.\n");
 	ret = compare(src, fd);
-	/* With a list that is not in force, the rights are not the same */
-	if (ret == EX_SAME && g.nbad + sum.nbad + sum.nacl > 0)
+	if (ret == EX_SAME && g.nbad + sum.nbad > 0)
 		ret = EX_LEFT;
 out:
 	for (i = 0; i < n; i++) {
