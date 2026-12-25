@@ -915,14 +915,38 @@ tag_forget(struct ck *ck, uint32_t num)
 	return ADVFS_E_OK;
 }
 
-/* Give up a file.  The next round finds its mcells and blocks without
- * owner. */
+/*
+ * Give up a file.  The next round finds its mcells and blocks without owner.
+ * But while the owners of some are not known, nothing of that is freed, and
+ * then another run would take the first mcell for a file that lost its tag.
+ * So that one goes with the tag, like in the kernel module.  It is not in the
+ * free list yet, which can be damaged.  A tag that leads to another mcell is
+ * wrong itself, and that mcell can be a part of the file.
+ */
 static int
 tag_free(struct ck *ck, uint32_t num)
 {
-	int rc = tag_clear(ck, num);
+	const advfs_cell_ref_t *c = &ck->tag[num].home;
+	advfs_tag_record_t rec;
+	advfs_bmt_page_t pg;
+	int rc;
 
-	return rc == ADVFS_E_OK ? tag_forget(ck, num) : rc;
+	rc = advfs_tag_read(ck->dom, num, &rec);
+	if (rc == ADVFS_E_OK)
+		rc = tag_clear(ck, num);
+	if (rc == ADVFS_E_OK)
+		rc = tag_forget(ck, num);
+	if (rc != ADVFS_E_OK || c->vd == 0 ||
+	    ADVFS_R16(rec.u.inuse.vdIndex) != c->vd ||
+	    rec.u.inuse.bfMCId.page != c->page ||
+	    rec.u.inuse.bfMCId.cell != c->cell ||
+	    ADVFS_R16(rec.u.inuse.seqNo) != ck->tag[num].home_seq)
+		return rc;
+	rc = cell_read(ck, c, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	memset(&pg.bsMCA[c->cell], 0, sizeof(pg.bsMCA[c->cell]));
+	return cell_write(ck, c, &pg);
 }
 
 /* A free tag that no lost file had, and the sequence number for its next use.

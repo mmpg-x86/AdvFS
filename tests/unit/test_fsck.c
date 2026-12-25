@@ -1850,6 +1850,53 @@ test_freed(void)
 }
 
 /*
+ * The map from test_freed() has blocks that are not known, so nothing without
+ * an owner is freed.  A file that is given up must not come back then.
+ */
+static void
+test_given_up(void)
+{
+	static const char *const names[] = { "long", "norec" };
+	static const uint32_t tags[] = { 10, 12 };
+	static const uint32_t pages[2] = { 3, 3 };
+	advfs_mcell_rec_t *hdr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== a file is given up while owners are not known\n");
+	CHECK(sh("cp clean.img u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_file(&dom, 1, 12, S_IFREG | 0644U, 5, "12345", true);
+	rc |= add_names(&dom, names, tags, 2);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+	rc |= make_long(&dom, 0, 10, pages);
+	rc |= advfs_sbm_modify(&dom, 1, LONG + 2U, 6, true);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	memset(&pg.bsMCA[4], 0, sizeof(pg.bsMCA[4]));
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	/* The other one has no extents any more */
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[1].bsMR0;
+	CHECK(hdr->type == ADVFS_BSR_XTNTS);
+	hdr->type = 200;
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-y u.img") == 4);
+	CHECK(strstr(out, "tag 12 has no valid extent record: repairing") !=
+	    NULL);
+	CHECK(sh("cp u.img w.img") == 0);
+	CHECK(fsck("-n u.img") == 4);
+	CHECK(strstr(out, "tag 12") == NULL);
+	CHECK(fsck("-y u.img") == 4);
+	CHECK(strstr(out, "repairing") == NULL);
+	CHECK(sh("cmp u.img w.img") == 0);
+}
+
+/*
  * Two wrong references in one file.  It has a page in each of the mcells 0 to
  * 4, and only the last has an entry for the end, so that no hole tells about
  * the gaps.
@@ -2728,6 +2775,7 @@ main(void)
 	test_free_list();
 	test_skip();
 	test_freed();
+	test_given_up();
 	test_two();
 	test_holes();
 	test_odd();
