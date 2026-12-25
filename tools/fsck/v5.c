@@ -27,11 +27,13 @@
 static uint32_t
 headers(const advfs5_dev_t *v, bool *differ)
 {
+	const char *why = NULL;
 	uint32_t nerr = 0;
 
 	if (v->hdrs.best != ADVFS5_COPY_MAIN) {
 		printf("[ERR]  %s: the header is damaged, and one of its "
 		    "copies was used\n", v->path);
+		why = advfs5_vol_no_restore(v);
 		nerr++;
 	} else if (!advfs5_hdrs_same(&v->hdrs)) {
 		printf("[OLD]  %s: the copies of the header are not equal to "
@@ -40,6 +42,8 @@ headers(const advfs5_dev_t *v, bool *differ)
 	}
 	if (nerr > 0 || *differ)
 		advfs5_hdrs_print(&v->hdrs, stdout);
+	if (why != NULL)
+		printf("The header cannot be written again: %s\n", why);
 	return nerr;
 }
 
@@ -244,6 +248,13 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 	}
 	any = any || nlost > 0;		/* the copies can differ, too */
 	ret = verdict(rc, &r, nerr, nlost, mode);
+	/* -p says so, too */
+	if (ret == EX_CLEAN && mode == M_CHECK && any &&
+	    (why = read_only(v, n)) != NULL) {
+		printf("NOT CLEAN: the copies of the header cannot be written "
+		    "again: %s\n", why);
+		return EX_LEFT;
+	}
 	/* Leaks do no harm */
 	if (ret == EX_CLEAN && mode != M_CHECK && !r.replay && !any &&
 	    r.nfix + r.nleak + r.nold > 0)

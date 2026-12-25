@@ -344,6 +344,20 @@ advfs5_hdrs_same(const advfs5_hdrs_t *hs)
 	return true;
 }
 
+/* What a damaged header still says about its age, if it looks like ours */
+static void
+print_claim(const advfs5_copy_t *c, const advfs5_hdr_t *used, FILE *out)
+{
+	const uint64_t gen = ADVFS_R64(c->h.generation);
+
+	if (ADVFS_R32(c->h.magic) != ADVFS_MAGIC_V5 || used == NULL ||
+	    !same_fs(&c->h, used))
+		return;
+	fprintf(out, ", it says generation %" PRIu64 "%s", gen,
+	    gen > ADVFS_R64(used->generation) ?
+	    ", newer than the one that is used" : "");
+}
+
 void
 advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out)
 {
@@ -367,9 +381,12 @@ advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out)
 		fprintf(out, "at byte %" PRIu64 ": ", c->pos);
 		if (c->err != 0)
 			fprintf(out, "%s\n", strerror(c->err));
-		else if (c->state != ADVFS5_HDR_OK)
-			fprintf(out, "%s\n", advfs5_hdr_strstate(c->state));
-		else if (c->other)
+		else if (c->state != ADVFS5_HDR_OK) {
+			fprintf(out, "%s", advfs5_hdr_strstate(c->state));
+			print_claim(c, hs->best >= 0 ?
+			    &hs->copy[hs->best].h : NULL, out);
+			fprintf(out, "\n");
+		} else if (c->other)
 			fprintf(out, "of another file system\n");
 		else
 			fprintf(out, "generation %" PRIu64 "%s", gen,

@@ -59,6 +59,9 @@ int advfs5_vol_flush(const advfs5_dev_t *v);
 /* Whether the header is lost, but a copy is certain enough to write it again */
 bool advfs5_vol_lost(const advfs5_dev_t *v);
 
+/* Why the lost header cannot be written again, or NULL */
+const char *advfs5_vol_no_restore(const advfs5_dev_t *v);
+
 /*
  * Write the lost header again.  *v then uses it.  The check of the filesystem
  * must have passed with the copy, as the module trusts the header more.

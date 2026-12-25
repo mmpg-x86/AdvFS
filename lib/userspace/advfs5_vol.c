@@ -227,13 +227,37 @@ put_hdr(const advfs5_dev_t *v, const advfs5_hdr_t *h, uint64_t pos)
 	return rc == ADVFS_E_OK ? advfs5_vol_flush(v) : rc;
 }
 
+const char *
+advfs5_vol_no_restore(const advfs5_dev_t *v)
+{
+	const advfs5_copy_t *c;
+	int i;
+
+	for (i = 0; i < ADVFS5_COPIES; i++) {
+		c = &v->hdrs.copy[i];
+		/* A good header can be there, and it can be newer */
+		if (c->pos != 0 && c->err != 0)
+			return "not all places of the header could be read";
+		if (c->pos != 0 && c->state == ADVFS5_HDR_UNFINISHED)
+			return "an upgrade to version 5 has not finished";
+	}
+	if (v->hdrs.unsure)
+		return "the metadata that the copy leads to is damaged";
+	if (v->hdrs.cut)
+		return "the volume is larger than its device";
+	if (v->sector > ADVFS_R32(v->h->align_size))
+		return "the drive has larger sectors than the volume was made "
+		    "for";
+	if (advfs5_hdr_access(v->h, true) != ADVFS5_READ_WRITE)
+		return "the volume has features that are not known here";
+	return NULL;
+}
+
 bool
 advfs5_vol_lost(const advfs5_dev_t *v)
 {
 	return v->h != NULL && v->hdrs.best != ADVFS5_COPY_MAIN &&
-	    !v->hdrs.unsure && !v->hdrs.cut &&
-	    v->sector <= ADVFS_R32(v->h->align_size) &&
-	    advfs5_hdr_access(v->h, true) == ADVFS5_READ_WRITE;
+	    advfs5_vol_no_restore(v) == NULL;
 }
 
 int
@@ -244,7 +268,11 @@ advfs5_vol_restore(advfs5_dev_t *v)
 	if (!advfs5_vol_lost(v))
 		return ADVFS_E_CORRUPT;
 	rc = put_hdr(v, v->h, ADVFS5_HDR_POS);
-	return rc == ADVFS_E_OK ? advfs5_vol_reread(v) : rc;
+	if (rc == ADVFS_E_OK)
+		rc = advfs5_vol_reread(v);
+	/* The drive did not keep it */
+	return rc == ADVFS_E_OK && v->hdrs.best != ADVFS5_COPY_MAIN ?
+	    ADVFS_E_IO : rc;
 }
 
 int

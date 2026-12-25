@@ -1597,6 +1597,16 @@ put_hdrs(const advfs5_hdr_t *h, bool copies)
 }
 
 static void
+put_hdr_at(const advfs5_hdr_t *h, uint64_t pos)
+{
+	advfs5_hdr_t t = *h;
+
+	t.pos = ADVFS_W64(pos);
+	advfs5_hdr_seal(&t);
+	CHECK(pwrite(fd, &t, sizeof(t), (off_t)pos) == (ssize_t)sizeof(t));
+}
+
+static void
 spoil(uint64_t pos)
 {
 	CHECK(pwrite(fd, "x", 1, (off_t)pos + 20) == 1);
@@ -1858,8 +1868,8 @@ same_header(void)
 
 /* fsck with these arguments writes nothing to what keep() knows */
 static void
-refused(int line, const char *args, int want, const char *text,
-    const uint8_t *mem)
+refused_by(int line, const char *prog, const char *args, int want,
+    const char *text, const uint8_t *mem)
 {
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
 	uint8_t *now = calloc(1, len);
@@ -1867,10 +1877,17 @@ refused(int line, const char *args, int want, const char *text,
 	CHECK(now != NULL);
 	if (now == NULL)
 		return;
-	expect(line, run(FSCK_PATH, args, ""), want, text);
+	expect(line, run(prog, args, ""), want, text);
 	keep(now, false);
 	CHECK(memcmp(now, mem, len) == 0);
 	free(now);
+}
+
+static void
+refused(int line, const char *args, int want, const char *text,
+    const uint8_t *mem)
+{
+	refused_by(line, FSCK_PATH, args, want, text, mem);
 }
 
 static void
@@ -1985,6 +2002,10 @@ fsck(void)
 	h.log_incompat = ADVFS_W64(1ULL << 40);
 	put_hdrs(&h, true);
 	FSCK("-n", 0, "\nCLEAN\n");
+	spoil(ADVFS5_HDR_NEAR_POS);
+	FSCK("-n", 4, "NOT CLEAN: the copies of the header cannot be ");
+	FSCK("-p", 4, "nothing was written");
+	put_hdrs(&h, true);
 	keep(mem, false);
 	log_tiny("HELLO");
 	for (k = 0; k < 3U; k++) {
@@ -2105,6 +2126,34 @@ fsck(void)
 	refused(__LINE__, "-n", 4, "one of its copies was used", bad);
 	refused(__LINE__, "-p", 4, "nothing was written; \"fsck_advfs -y\" "
 	    "writes the header again\n", bad);
+	CHECK(strstr(out, "wrong checksum, it says generation 1\n") != NULL);
+	/* It could be a good one, and newer */
+	for (k = 0; k < 3U; k++) {
+		static const uint64_t at_pos[] = { ADVFS5_HDR_POS,
+		    ADVFS5_HDR_NEAR_POS };
+
+		if (k == 2U && far_pos == 0)
+			break;
+		snprintf(cmd, sizeof(cmd), "FAULT_PAGE=%" PRIu64
+		    " LD_PRELOAD=%s %s", (k == 2U ? far_pos : at_pos[k]) /
+		    8192U, FAULT_PATH, FSCK_PATH);
+		refused_by(__LINE__, cmd, "-y", 4, "cannot be written again: "
+		    "not all places", bad);
+	}
+	/* Nor is one known to be right during an upgrade */
+	h = hdr;
+	h.flags = ADVFS_W32(ADVFS5_HDR_UPGRADING);
+	put_hdr_at(&h, ADVFS5_HDR_NEAR_POS);
+	refused(__LINE__, "-y", 4, "cannot be written again: an upgrade", bad);
+	put_hdr_at(&hdr, ADVFS5_HDR_NEAR_POS);
+	/* What it says is not certain, but should be known */
+	h = hdr;
+	h.generation = ADVFS_W64(9ULL);
+	put_hdr_at(&h, ADVFS5_HDR_POS);
+	spoil(ADVFS5_HDR_POS);
+	refused(__LINE__, "-n", 4, "it says generation 9, newer than", bad);
+	put_hdr_at(&hdr, ADVFS5_HDR_POS);
+	spoil(ADVFS5_HDR_POS);
 	/* Another error: it could be the wrong copy */
 	blks();
 	keep(bad, false);
