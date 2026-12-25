@@ -193,7 +193,7 @@ static int
 run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 {
 	advfs_check_opt_t opt = { stdout, mode != M_CHECK, mode == M_ALL,
-	    verbose };
+	    verbose, false };
 	advfs_check_res_t r;
 	uint32_t jerr = 0, junk;
 	bool replayed, changed;
@@ -205,6 +205,8 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 	if (mode == M_CHECK && junk > 0)
 		jerr++;
 
+	/* Without a usable one -y goes on, as nobody can replay it */
+	opt.no_journal = mode == M_ALL && jerr > 0;
 	advfs_check(dom, &opt, &r);
 	summary(&r);
 	if (r.nio > 0)

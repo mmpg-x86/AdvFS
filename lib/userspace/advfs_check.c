@@ -4127,6 +4127,18 @@ check_round(struct ck *ck)
 	check_sbm(ck);
 }
 
+/* What is only in the journal looks like damage until it is replayed */
+static bool
+journal_clean(advfs_dom_t *dom)
+{
+	advfs_jrnl_t j;
+	bool clean;
+
+	clean = advfs_jrnl_load(dom, &j, false) == ADVFS_E_OK && j.clean;
+	advfs_jrnl_free(&j);
+	return clean;
+}
+
 void
 advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
     advfs_check_res_t *res)
@@ -4136,6 +4148,11 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 
 	/* Some of the others need the safe ones */
 	o.fix_safe |= o.fix_all;
+	if (o.fix_safe && !o.no_journal && !journal_clean(dom)) {
+		fprintf(opt->out, "The journal was not replayed, so nothing "
+		    "is repaired.\n");
+		o.fix_safe = o.fix_all = false;
+	}
 	memset(res, 0, sizeof(*res));
 	memset(&ck, 0, sizeof(ck));
 	ck.dom = dom;

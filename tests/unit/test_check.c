@@ -141,7 +141,7 @@ fill(void)
 static advfs_check_res_t
 check(bool safe, bool all)
 {
-	advfs_check_opt_t opt = { stdout, safe, all, false };
+	advfs_check_opt_t opt = { stdout, safe, all, false, false };
 	advfs_check_res_t res;
 
 	advfs_check(&dom, &opt, &res);
@@ -222,6 +222,30 @@ bad_read(void *ctx, uint64_t off, void *buf, size_t len)
 	(void)buf;
 	(void)len;
 	return ADVFS_E_IO;
+}
+
+/* A journal of 4 pages, which a new volume does not have */
+static void
+make_log(void)
+{
+	advfs_bmt_page_t rbmt;
+	advfs_extent_rec_t *xr;
+
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
+	    ADVFS_E_OK);
+	xr = advfs_rec_find(&rbmt.bsMCA[ADVFS_RSV_LOG], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.xCnt = ADVFS_W16(2);
+	xr->firstXtnt.bsXA[0].bfPage = 0;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(4000);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(4);
+	xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
+	    ADVFS_E_OK);
+	advfs_dom_load(&dom);
 }
 
 /*
@@ -1017,21 +1041,7 @@ replay_errors(void)
 	/* An old page of a clean journal that cannot be read does not matter,
 	 * but it does if the journal is in use */
 	fill();
-	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
-	    ADVFS_E_OK);
-	xr = advfs_rec_find(&rbmt.bsMCA[ADVFS_RSV_LOG], ADVFS_BSR_XTNTS,
-	    sizeof(*xr), NULL);
-	CHECK(xr != NULL);
-	if (xr == NULL)
-		return;
-	xr->firstXtnt.xCnt = ADVFS_W16(2);
-	xr->firstXtnt.bsXA[0].bfPage = 0;
-	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(4000);
-	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(4);
-	xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
-	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
-	    ADVFS_E_OK);
-	advfs_dom_load(&dom);
+	make_log();
 	memset(&j, 0, sizeof(j));
 	j.highest = 7;
 	CHECK(advfs_jrnl_clear(&dom, &j) == ADVFS_E_OK);
@@ -1348,6 +1358,7 @@ lost_files(void)
 {
 	advfs_tag_record_t rec;
 	advfs_check_res_t res;
+	advfs_log_pg_t log;
 	advfs_bmt_page_t pg, now;
 	advfs_extent_rec_t *x, *v;
 	advfs_fs_stat_t *st;
@@ -1508,6 +1519,24 @@ lost_files(void)
 	    ADVFS_E_OK);
 	res = check(true, true);
 	CHECK(res.fatal);
+
+	printf("== a journal that was not replayed\n");
+	fill();
+	make_log();
+	lose(SLOT_ZERO);
+	memset(&log, 0, sizeof(log));
+	log.hdr.thisPageLSN.num = ADVFS_W32(0x7fffff00U);
+	log.hdr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
+	log.hdr.pgSafe = ADVFS_W16(ADVFS_LOG_CLEAN);
+	log.trlr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
+	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++)
+		memcpy((uint8_t *)&log + i * ADVFS_BS_BLKSIZE,
+		    &log.hdr.thisPageLSN.num, 4);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_LOG, 0, &log) == ADVFS_E_OK);
+	i = dom.nchanged;
+	res = check(true, true);
+	CHECK(res.nfixed == 0 && res.nerr > 0 && dom.nchanged == i);
+	CHECK(advfs_file_open(&dom, FIRST, &f) == ADVFS_E_NOENT);
 }
 
 int

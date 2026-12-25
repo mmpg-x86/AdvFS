@@ -21,6 +21,8 @@ typedef struct advfs_check_opt {
 	bool		 fix_safe;	/* repairs that cannot lose anything */
 	bool		 fix_all;	/* the others too */
 	bool		 verbose;	/* no limit for messages of one kind */
+	bool		 no_journal;	/* repair although the journal is not
+					 * clean, and lose what is in it */
 } advfs_check_opt_t;
 
 typedef struct advfs_check_res {
