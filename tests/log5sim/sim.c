@@ -347,6 +347,19 @@ void io_flush(int vd)
 	step();
 }
 
+static uint8_t overlay[MAX_RING * PG];
+static uint64_t overlay_off;
+static size_t overlay_len;
+
+void io_overlay(uint64_t off, const void *buf, size_t len)
+{
+	CHECK(len <= sizeof(overlay));
+	if (len)
+		memcpy(overlay, buf, len);
+	overlay_off = off;
+	overlay_len = len;
+}
+
 int io_read(uint64_t off, void *buf, size_t len)
 {
 	int i;
@@ -370,6 +383,15 @@ int io_read(uint64_t off, void *buf, size_t len)
 		if (o->arrived && a < e)
 			memcpy((uint8_t *)buf + (a - off),
 			    o->data + (a - o->off), e - a);
+	}
+	if (overlay_len && off < overlay_off + overlay_len &&
+	    overlay_off < off + len) {
+		uint64_t a = overlay_off > off ? overlay_off : off;
+		uint64_t e = overlay_off + overlay_len < off + len ?
+		    overlay_off + overlay_len : off + len;
+
+		memcpy((uint8_t *)buf + (a - off), overlay + (a - overlay_off),
+		    e - a);
 	}
 	return 0;
 }

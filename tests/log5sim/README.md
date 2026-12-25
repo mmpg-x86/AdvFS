@@ -75,6 +75,10 @@ fsync are durable after it, and that nothing is left after an unmount.
 In between, somebody else reads blocks of the device into their buffers, as a
 backup of the device or a search for filesystems does.
 
+The mount can also be made read-only and writable again. In some of these cases the log
+on the device is another one by then, because it was mounted somewhere else or an older
+copy came back. Then it must stay read-only and must not write anything.
+
 When a mount begins a new epoch, all blocks that its replay has written must be durable
 on every volume. The first segment of the epoch is written after a flush of all
 volumes too, so without this check nobody would notice if one of the two flushes was
