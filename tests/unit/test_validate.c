@@ -160,6 +160,7 @@ test_bmt_and_tags(void)
 #define TDIR(field, value, want) TRY(advfs_tdir_pg_hdr_t,		\
 	advfs_tdir_pg_hdr_validate(p), h, field, value, want)
 	TDIR(nextFreeMap, ADVFS_TD_TAGS_PG - 1, ADVFS_E_OK);
+	TDIR(nextFreeMap, ADVFS_TD_TAGS_PG, ADVFS_E_OK);
 	TDIR(nextFreeMap, ADVFS_TD_TAGS_PG + 1, ADVFS_E_CORRUPT);
 	TDIR(numAllocTMaps, ADVFS_TD_TAGS_PG, ADVFS_E_OK);
 	TDIR(numAllocTMaps, ADVFS_TD_TAGS_PG + 1, ADVFS_E_CORRUPT);
