@@ -36,6 +36,13 @@ static struct buffer_head *v5_read(struct super_block *sb, uint32_t vd,
 	bh = __getblk(vol->bdev, blk, vs->blk_size);
 	if (!bh)
 		return ERR_PTR(-ENOMEM);
+	if (!buffer_uptodate(bh)) {
+		/* Nobody can see the new contents as checked */
+		lock_buffer(bh);
+		if (!buffer_uptodate(bh))
+			clear_buffer_advfs_checked(bh);
+		unlock_buffer(bh);
+	}
 	ret = bh_read(bh, REQ_META);
 	if (ret < 0) {
 		pr_err_ratelimited("volume %u, block %llu: cannot be read\n",
@@ -194,7 +201,7 @@ bad:
 }
 
 /* Has the volume these blocks for files? */
-static bool v5_has_blks(const struct v5_sb *vs, const struct advfs5_extent *x)
+bool advfs_v5_has_blks(const struct v5_sb *vs, const struct advfs5_extent *x)
 {
 	const struct v5_vol *vol = vs->vol[x->vd];
 	uint64_t log = ADVFS_R64(vs->hdr.log_blk);
@@ -231,7 +238,7 @@ int advfs_v5_lookup(struct super_block *sb, const struct v5_map *map,
 		x->len = max(V5_MAX_BLKS(vs), blk + 1) - x->off;
 		x->vd = 0;
 		x->unwritten = false;
-	} else if (x->vd && !v5_has_blks(vs, x)) {
+	} else if (x->vd && !advfs_v5_has_blks(vs, x)) {
 		advfs_corrupt(sb, "file %llu of fileset %llu cannot have the blocks %llu to %llu of volume %u\n",
 		    map->owner.file, map->owner.fileset, x->blk,
 		    x->blk + x->len - 1, x->vd);

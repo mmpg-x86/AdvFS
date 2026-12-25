@@ -109,6 +109,7 @@ struct buffer_head *advfs_v5_map_bread(struct super_block *sb,
 
 /* The piece with a block, or the hole. After the last piece there is a hole up to
  * the largest block that a file can have. */
+bool advfs_v5_has_blks(const struct v5_sb *vs, const struct advfs5_extent *x);
 int advfs_v5_lookup(struct super_block *sb, const struct v5_map *map,
     uint64_t blk, struct advfs5_extent *x);
 

@@ -39,7 +39,7 @@ static int v5_read_hdr(struct super_block *sb, struct block_device *bdev,
 		return -EINVAL;
 	}
 	if (state != ADVFS5_HDR_OK) {
-		advfs_err(sb, "%s: the header is damaged: %s\n", name,
+		advfs_err(sb, "%s: the header of version 5 is damaged: %s\n", name,
 		    advfs5_hdr_strstate(state));
 		return -EUCLEAN;
 	}
@@ -72,6 +72,10 @@ static int v5_add_volume(struct super_block *sb, struct block_device *bdev,
 	vol = kzalloc(sizeof(*vol), GFP_KERNEL);
 	if (!vol)
 		return -ENOMEM;
+	/* Another program can have the device open. Then its cache can have
+	 * buffers of an earlier mount, and the marks that they are checked. */
+	sync_blockdev(bdev);
+	invalidate_bdev(bdev);
 	vol->bdev = bdev;
 	vol->file = file;
 	vol->nblk = ADVFS_R64(h->blk_cnt);
@@ -388,7 +392,7 @@ static struct v5_set *v5_get_set(struct super_block *sb, const char *name)
 	struct v5_set *found = NULL, *set;
 	uint32_t reuse, count = 0;
 	uint64_t num, cell;
-	int err;
+	int err, bad = 0;
 
 	mutex_lock(&vs->lock);
 	for (num = 1; !(err = v5_next_set(sb, &num, &cell, &reuse)); num++) {
@@ -397,12 +401,16 @@ static struct v5_set *v5_get_set(struct super_block *sb, const char *name)
 			err = PTR_ERR(set);
 			if (err == -ENOMEM)
 				break;
-			/* It does not keep the others from being used */
+			/* It does not keep the others from being used, but
+			 * may be the one that is meant */
 			advfs_err(sb, "fileset %llu cannot be used: %d\n", num,
 			    err);
+			bad = err;
+			count++;
 			continue;
 		}
-		if (name ? !strcmp(set->name, name) : !count++) {
+		count++;
+		if (name ? !strcmp(set->name, name) : !found) {
 			found = set;
 			if (name) {
 				err = 0;
@@ -418,7 +426,9 @@ static struct v5_set *v5_get_set(struct super_block *sb, const char *name)
 		advfs_err(sb, "there is more than one fileset, choose one with fileset=\n");
 		err = -EINVAL;
 	}
-	if (!err && !found) {
+	if (!err && !found && bad) {
+		err = bad;
+	} else if (!err && !found) {
 		advfs_err(sb, "there is no fileset %s\n", name ? name : "");
 		err = -ENOENT;
 	}
@@ -527,7 +537,7 @@ static int v5_statfs(struct dentry *dentry, struct kstatfs *buf)
 	struct super_block *sb = dentry->d_sb;
 	struct v5_set *set = V5_I(d_inode(dentry))->set;
 	struct v5_sb *vs = V5_SB(sb);
-	uint64_t blks = 0, reserve = 0, free = 0;
+	uint64_t blks = 0, reserve = 0, free = 0, bfree;
 	uint32_t vd;
 	int err = 0;
 
@@ -539,10 +549,12 @@ static int v5_statfs(struct dentry *dentry, struct kstatfs *buf)
 		/* Damage there is no reason not to show the rest */
 		if (err != -EINTR && err != -ENOMEM) {
 			vs->free = err ? 0 : free;
-			vs->free_known = true;
+			/* An error of the device can be gone the next time */
+			vs->free_known = err != -EIO;
 			err = 0;
 		}
 	}
+	bfree = vs->free;
 	mutex_unlock(&vs->lock);
 	if (err)
 		return err;
@@ -555,8 +567,8 @@ static int v5_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_type = sb->s_magic;
 	buf->f_bsize = vs->blk_size;
 	buf->f_blocks = blks;
-	buf->f_bfree = vs->free;
-	buf->f_bavail = vs->free - min(vs->free, reserve);
+	buf->f_bfree = bfree;
+	buf->f_bavail = bfree - min(bfree, reserve);
 	/* Every free block has room for the cells of new files */
 	buf->f_ffree = buf->f_bavail * advfs5_cells_per_blk(vs->blk_size);
 	buf->f_files = set->files + buf->f_ffree;
@@ -683,7 +695,8 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_time_gran = 1;
 	sb->s_time_min = S64_MIN;
 	sb->s_time_max = S64_MAX;
-	sb->s_maxbytes = MAX_LFS_FILESIZE;
+	sb->s_maxbytes = min_t(u64, MAX_LFS_FILESIZE,
+	    (LLONG_MAX >> vs->blk_bits) << vs->blk_bits);
 
 	err = v5_add_volume(sb, sb->s_bdev, NULL, "the volume", &h);
 	if (!err && opts->volume_paths) {
