@@ -1,0 +1,282 @@
+# advfs-migrate: move an old volume to a new one
+
+**Audience:** users who have an old AdvFS volume and want its files on a new
+one.
+**Source:** [`tools/advfs-migrate/main.c`](../../tools/advfs-migrate/main.c).
+
+---
+
+## What it does
+
+`advfs-migrate` reads the old volume itself and copies its files into a
+directory.  The directory is on a new volume, which is mounted.  Then it
+compares the copy with the old volume.
+
+The old volume can be one of the Linux module or one of Tru64 UNIX (on-disk
+versions 2 to 4).  Support for Tru64 is limited to
+[what was tested](../50_validation/tru64_images.md#what-was-tested).
+
+**Warning:** ACLs of Tru64 UNIX are not in force on the new volume.  Files can
+be readable for more users than before.  Check the permissions of the new files
+before others get access to them.
+
+- The old volume is only read.  It is not converted and not repaired.
+- The tool does not write the new volume itself.  The kernel does, as for any
+  program that makes files.
+- It does not make or mount the new volume.
+- It does not continue a copy that was interrupted.
+
+Keep the old volume until you have checked the new one.
+
+## Walk through
+
+Run these as root.  `old.img` and `new.img` can also be block devices.  An
+image needs `-o loop` to be mounted.  A device does not.
+
+```
+# mkfs_advfs -s 10g new.img
+# mount -t advfs -o loop new.img /mnt/new
+# advfs-migrate old.img /mnt/new
+# echo $?
+# umount /mnt/new
+```
+
+The old volume must not be mounted.  The new volume must have room for all the
+files.
+
+Read the exit status.  0 means that the comparison found no difference and
+that nothing was reported as lost.  After any other status, read the messages
+before you use the new volume.
+
+## Synopsis
+
+```
+advfs-migrate [-adi] [-f fileset] [-V volume]... source directory
+advfs-migrate -c [-a] [-f fileset] [-V volume]... source directory
+advfs-migrate -l [-V volume]... source
+```
+
+## Options
+
+| Option | Meaning |
+|--------|---------|
+| `-V volume` | Another volume of the domain.  Give it once for each.  All volumes are needed. |
+| `-l` | List the filesets, and copy nothing. |
+| `-f name` | Copy this fileset of a Tru64 domain. |
+| `-d` | Copy all filesets of a Tru64 domain, each to a directory of its own. |
+| `-c` | Copy nothing.  Compare `directory` with the old volume. |
+| `-i` | Copy although parts of the source are known to be missing.  Not with `-c`. |
+| `-a` | `directory` may be on a file system other than AdvFS. |
+
+`-f` and `-d` are only for Tru64 domains.  A domain of the Linux module has one
+fileset.
+
+## The target directory
+
+The directory must exist.  The tool does not make it: a missing directory often
+means that the new volume is not mounted.
+
+Without `-a` it must be on a mounted AdvFS volume.  To copy, it must also be
+empty and belong to the user who runs the tool.  While the tool copies, the
+directory has mode 0700.  Then it gets the mode of the old root directory.
+With `-d` it keeps its own mode.
+
+The block size and the format version of the new volume do not matter to the
+tool.  `mkfs_advfs` decides them.  Today its block size is always 8192.
+
+## Exit statuses
+
+| Status | Meaning |
+|--------|---------|
+| 0 | The comparison found the same, and nothing was reported as lost.  Also the status of `-l`. |
+| 4 | Something is lost or different. |
+| 8 | Nothing was copied, or not all could be. |
+| 16 | Wrong usage. |
+
+## Tru64 UNIX: filesets and clones
+
+A domain of Tru64 can have several filesets.  List them first:
+
+```
+# advfs-migrate -l old.img
+  orig
+  clone (a clone of orig)
+```
+
+If there is one fileset that is not a clone, it is copied without `-f`.
+Otherwise the tool lists the filesets and stops with status 8.  Then there are
+two ways:
+
+- One volume for each fileset.  Use `-f name`.  `-f` also copies a clone, in
+  full.
+- One volume for all.  Use `-d`.  Each fileset gets a directory with its name.
+  If the name cannot be used, the directory is `fileset.<tag>`, with a number
+  added if that is taken.  Clones are left out.
+
+A clone does not share blocks with its original in the copy.
+
+`-c` cannot be used with `-d`.  To check one fileset of such a copy again, use
+`-c -f name` with its directory:
+
+```
+# advfs-migrate -c -f orig old.img /mnt/new/orig
+```
+
+## Volumes that were not unmounted, and -i
+
+For a volume of the Linux module, the tool replays the journal in memory.  A
+volume that was not unmounted then needs no option.
+
+The tool cannot replay the log of Tru64 UNIX.
+
+| Tru64 volume | What happens without `-i` |
+|--------------|---------------------------|
+| version 2 or 3, unmounted | copied |
+| version 2 or 3, not unmounted | nothing is copied |
+| version 4 | nothing is copied, also if it was unmounted |
+
+On version 4 the last changes can be in the log only, also after a clean
+unmount.  Whenever the log can be needed, the tool says:
+
+```
+The last changes can be in the log of Tru64 UNIX only, also after a clean unmount.  This tool cannot replay it.
+```
+
+Without `-i` it then stops:
+
+```
+Nothing is copied.  With -i it goes on without what is missing.
+```
+
+`-i` is needed for every case where something is known to be missing before
+the copy starts.  Other examples are a volume that was not given, and a journal
+that cannot be used.  With `-i` the exit status is at best 4.
+
+`-c` and `-l` copy nothing and take no `-i`.  `-c` prints what is known to be
+missing and compares.  Its exit status is then at best 4.  `-c` with `-i` is
+wrong usage.
+
+## What is copied
+
+- Files, directories, symbolic links, FIFOs and sockets.
+- Hard links stay hard links.
+- Holes stay holes.
+- Owners, groups and modes, with set-user-ID, set-group-ID and sticky bits.
+  A set-ID bit is left out if the owner or group could not be set.
+- Access and modification times.
+- Device nodes of a Linux module volume.
+- The attributes of the old root directory, on the target directory.
+- All extended attributes of a Linux module volume, under their own names.
+  This includes POSIX ACLs and file capabilities.
+- Properties of Tru64 files, as `user.` attributes.
+- Files that have no name go to `lost+found/#<tag>`.
+
+Run the tool as root.  Without root, owners are not set, and what needs their
+rights is left out.  This is counted as a problem, so the status is not 0.
+
+## What is not copied
+
+- **Device nodes of Tru64.**  Their numbers mean other devices on Linux.  Each
+  is reported, and the comparison shows it as missing.  Make them again by hand.
+- **Tru64 ACLs as ACLs.**  The tool does not translate them.  What is in a
+  property list of Tru64 becomes a `user.` attribute, which does not limit
+  access.  Files can be readable for more users than before.
+- **File flags** (`chflags`).  They are reported.
+- **Change times.**  The new volume has its own.
+- Properties whose name is longer than 250 bytes.  They are reported.
+- Extended attributes that the new file system refuses.  They are reported.
+  Linux does not allow `user.` attributes on symbolic links, FIFOs, sockets and
+  devices.
+- Extended attributes of a version 3 volume of the Linux module.  They are
+  reported.
+- Snapshot sharing.  A clone is copied as ordinary files.
+
+## The comparison
+
+After the copy the tool reads both sides and compares:
+
+- the names in every directory, both ways,
+- file types, sizes and contents,
+- targets of symbolic links,
+- which names are hard links to the same file,
+- owners, groups and modes (not the mode of a symbolic link),
+- access times (not of symbolic links) and modification times, to the
+  microsecond,
+- device numbers,
+- extended attributes, both ways.  `security.` attributes other than
+  `security.capability` that only the copy has are ignored.
+
+It does not compare change times or file flags.  A part that is a hole on one
+side must read as zeros on the other.  If the copy has fewer holes, that is a
+note, not a difference.
+
+The comparison prints one line for each difference, and then a summary:
+
+```
+/dir/two: mode 0755 in place of 4755
+10 files compared, 1 differences, 0 things that cannot be compared
+```
+
+"Cannot be compared" is for what is damaged or lost on the old volume.  Both
+numbers give status 4.
+
+`-c` compares again later:
+
+```
+# advfs-migrate -c old.img /mnt/new
+```
+
+Use it before the new volume is put to use.  A change there is a difference.
+Reading a file or a directory can change its access time, which counts too.
+
+The comparison reads the old volume with the same code as the copy.  It finds
+what went wrong on the way to the new volume.  It does not find an error in the
+reading of the old format.
+
+## An interrupted run
+
+Before it copies, the tool sets the attribute `user.advfs-migrate.unfinished`
+on the target directory.  It removes it when the copy has come to its end and
+is written to disk, before the comparison.  The attribute says only that the
+copy did not come to its end.  What could not be copied is reported, and does
+not keep it.  A run that is interrupted, or that stops early, for example on a
+full volume, leaves it.  Later runs refuse the directory, `-c` too:
+
+```
+/mnt/new: an earlier run was interrupted, and not all files are there.  Make the volume again with mkfs_advfs, or empty the directory and remove its attribute user.advfs-migrate.unfinished.
+```
+
+Start again with a new volume.  The tool does not continue: it cannot tell a
+half copied file from a complete one without comparing all of it.
+
+If the run is interrupted during the comparison, the copy has come to its end.
+Run `-c`.
+
+A directory that takes no extended attributes (possible with `-a`) gets no such
+mark.  The tool says so.
+
+## Limits
+
+- On NetBSD the tool sets no mark for an interrupted run.  The NetBSD build has
+  not been run.
+- A damaged volume is copied as far as it can be read.  What is lost is
+  reported.  To repair a volume of the Linux module first, see
+  [A damaged volume](README.md#a-damaged-volume), and work on a copy.
+- No Tru64 system was available.  Check files that matter.
+- Whether a source is mounted is found by Linux means.  See
+  [Limits](README.md#limits).
+
+## Tests
+
+`make tru64` runs `tests/tru64-image/test-migrate.py`.  It runs the tool on
+images in the Tru64 layout, into a plain directory (`-a`), with and without
+damage.
+
+`tests/vm/migrate.sh` moves volumes in a VM, with the Linux module:
+
+```
+$ scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/migrate.sh
+```
+
+With `ADVFS_TEST_IMAGES=tests/tru64-image/images`, after `make tru64`, it also
+moves volumes in the Tru64 layout.

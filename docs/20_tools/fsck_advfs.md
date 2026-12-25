@@ -664,11 +664,13 @@ Support is limited to what was tested.  See
 Tru64 system was available.  Do not rely on the copy as the only one: keep the
 volumes.
 
-Only `-S` reads such volumes.  `-n`, `-p` and `-y` refuse them and exit with
-8, and so do the other tools that open volumes, each with its own exit status:
+Of `fsck_advfs`, only `-S` reads such volumes.  `-n`, `-p` and `-y` refuse
+them and exit with 8.
+[`advfs-migrate`](advfs-migrate.md) reads them too.  The other tools that open
+volumes refuse them, each with its own exit status:
 
 ```
-x.img: a volume made by Tru64 UNIX; only "fsck_advfs -S" can read it, to save its files.  Nothing was changed
+x.img: a volume made by Tru64 UNIX; only "advfs-migrate", which moves its files to a new volume, and "fsck_advfs -S", which saves them, can read it.  Nothing was changed
 ```
 
 Nothing is written to the volumes.  Give all volumes of the domain.  Volumes
