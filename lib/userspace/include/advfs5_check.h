@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "advfs5_fix.h"
 #include "advfs5_vol.h"
 
 typedef struct advfs5_check_res {
@@ -35,5 +36,13 @@ typedef struct advfs5_check_res {
  */
 int advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
     advfs5_check_res_t *res);
+
+/*
+ * The same, and what frees all leaks and corrects the sums goes to *fix, which
+ * the caller frees.  It stays empty if there is any error, or if something is
+ * missing or not known: what looks like a leak can belong to it.
+ */
+int advfs5_check_fix(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
+    advfs5_check_res_t *res, advfs5_fix_t *fix);
 
 #endif /* _ADVFS5_CHECK_H_ */

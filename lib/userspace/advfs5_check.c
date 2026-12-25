@@ -63,6 +63,7 @@ struct check {
 	uint8_t		*buf;		/* one block */
 	uint8_t		*value;		/* of an attribute */
 	uint32_t	 bits;		/* in a block of the bitmap */
+	advfs5_fix_t	*fix;		/* or NULL */
 };
 
 /* ------------------------------------------------------------------ */
@@ -1356,6 +1357,144 @@ check_space(struct check *ck, uint32_t vd, const advfs5_map_t *bitmap,
 	free(s.sum);
 }
 
+/* The block of a metadata file, for a change.  It can be on any volume. */
+static advfs5_change_t
+change(const advfs5_map_t *map, uint64_t pos, uint8_t *data)
+{
+	advfs5_change_t c = { 0, 0, data };
+	struct advfs5_extent x;
+
+	if (advfs5_map_find(map, pos, &x)) {
+		c.vd = x.vd;
+		c.blk = x.blk + pos - x.off;
+	}
+	return c;
+}
+
+/* Clear the bits of leaks in block n of the bitmap.  True if there were any. */
+static bool
+fix_bits(const struct check *ck, uint32_t vd, uint64_t n, uint8_t *bits)
+{
+	const uint64_t first = n * ck->bits;
+	bool changed = false;
+	uint64_t b;
+	uint32_t i;
+	uint8_t want;
+
+	for (i = 0; i < ck->bits / 8U; i++) {
+		b = first + i * 8ULL;
+		if (b >= ck->size[vd])
+			break;
+		want = ck->used[vd][b / 8U];
+		if (ck->size[vd] - b < 8U)
+			want |= (uint8_t)(0xffU << (ck->size[vd] - b));
+		changed = changed || bits[i] != want;
+		bits[i] = want;
+	}
+	return changed;
+}
+
+/* The bitmap with level 0 of the summary, and the sums for the next one */
+static bool
+fix_bitmap(struct check *ck, uint32_t vd, const advfs5_map_t *map,
+    const advfs5_map_t *summary, struct sums *s)
+{
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_BITMAP,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_BITMAP),
+	};
+	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
+	    sizeof(advfs5_area_t));
+	uint8_t *buf = malloc(ck->fs.blk_size);
+	const advfs5_area_t *have;
+	struct advfs5_fix_area a;
+	advfs5_change_t c;
+	bool ok = buf != NULL;
+	uint64_t i;
+
+	have = (const void *)(buf + (ok ? sizeof(advfs5_blk_t) : 0));
+	for (i = 0; ok && i < map->end; i++) {
+		if (i % per == 0)
+			ok = sum_block(ck, summary, vd, 0, i / per, buf,
+			    "summary");
+		owner.pos = i;
+		ok = ok && fine(ck, advfs5_fs_block(&ck->fs, map, &owner,
+		    ck->buf), "bitmap");
+		if (!ok)
+			break;
+		a.sum = have[i % per];
+		if (fix_bits(ck, vd, i, ck->buf + sizeof(advfs5_blk_t))) {
+			area_of(ck->buf + sizeof(advfs5_blk_t), ck->bits,
+			    &a.sum);
+			a.sum.flags = have[i % per].flags;
+			a.bits = change(map, i, ck->buf);
+			a.entry = (uint32_t)(i % per);
+			c = change(summary, ADVFS5_SUM_BLK(0) + i / per, NULL);
+			a.sum_vd = c.vd;
+			a.sum_blk = c.blk;
+			ok = advfs5_fix_area(ck->fix, &a, ck->fs.blk_size);
+		}
+		add_sum(&s->sum[i / per], ADVFS_R32(a.sum.free),
+		    ADVFS_R32(a.sum.longest), ADVFS_R32(a.sum.flags));
+	}
+	s->n = (map->end + per - 1U) / per;
+	free(buf);
+	return ok;
+}
+
+static bool
+fix_levels(struct check *ck, uint32_t vd, const advfs5_map_t *map,
+    struct sums *s)
+{
+	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
+	    sizeof(advfs5_areas_t));
+	advfs5_areas_t *a = (void *)(ck->buf + sizeof(advfs5_blk_t));
+	advfs5_areas_t sum, *new_sum;
+	advfs5_change_t c;
+	uint64_t i, k, n;
+	uint32_t l;
+	bool changed;
+
+	for (l = 1; s->n > 1U; l++, s->n = n) {
+		n = (s->n + per - 1U) / per;
+		for (i = 0; i < n; i++) {
+			if (!sum_block(ck, map, vd, l, i, ck->buf, "summary"))
+				return false;
+			memset(&sum, 0, sizeof(sum));
+			changed = false;
+			for (k = 0; k < per && i * per + k < s->n; k++) {
+				new_sum = &s->sum[i * per + k];
+				changed = changed || memcmp(&a[k], new_sum,
+				    sizeof(*a)) != 0;
+				a[k] = *new_sum;
+				add_sum(&sum, ADVFS_R64(new_sum->free),
+				    ADVFS_R32(new_sum->longest),
+				    ADVFS_R32(new_sum->flags));
+			}
+			c = change(map, ADVFS5_SUM_BLK(l) + i, ck->buf);
+			if (changed && !advfs5_fix_sum(ck->fix, &c,
+			    ck->fs.blk_size))
+				return false;
+			s->sum[i] = sum;
+		}
+	}
+	return true;
+}
+
+/* Only after a check without an error, so all maps are right */
+static void
+fix_space(struct check *ck, uint32_t vd, const advfs5_map_t *bitmap,
+    const advfs5_map_t *summary)
+{
+	struct sums s = { calloc((size_t)bitmap->end, sizeof(*s.sum)), 0 };
+
+	if ((s.sum == NULL || !fix_bitmap(ck, vd, bitmap, summary, &s) ||
+	    !fix_levels(ck, vd, summary, &s)) && ck->rc == ADVFS_E_OK &&
+	    ck->res->nerr == 0)
+		ck->rc = ADVFS_E_NOMEM;
+	free(s.sum);
+}
+
 /* ------------------------------------------------------------------ */
 /* Volumes                                                            */
 /* ------------------------------------------------------------------ */
@@ -1635,6 +1774,13 @@ check_all(struct check *ck, uint8_t *fixed[])
 		if (bitmap[vd].end > 0)
 			check_space(ck, vd, &bitmap[vd], &sum[vd]);
 		ck->res->nblk += ck->size[vd];
+	}
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		if (ck->fix != NULL && ck->rc == ADVFS_E_OK &&
+		    ck->res->nerr == 0 && !ck->res->missing &&
+		    !ck->res->newer && ck->res->nleak + ck->res->nold > 0 &&
+		    fixed[vd] != NULL)
+			fix_space(ck, vd, &bitmap[vd], &sum[vd]);
 		advfs5_map_free(&bitmap[vd]);
 		advfs5_map_free(&sum[vd]);
 	}
@@ -1663,14 +1809,24 @@ int
 advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
     advfs5_check_res_t *res)
 {
+	return advfs5_check_fix(dev, ndev, out, res, NULL);
+}
+
+int
+advfs5_check_fix(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
+    advfs5_check_res_t *res, advfs5_fix_t *fix)
+{
 	uint8_t *fixed[ADVFS5_MAX_VD + 1] = { NULL };
 	struct check *ck = calloc(1, sizeof(*ck));
 	uint32_t i, vd;
 	int rc;
 
 	memset(res, 0, sizeof(*res));
+	if (fix != NULL)
+		memset(fix, 0, sizeof(*fix));
 	if (ck == NULL)
 		return ADVFS_E_NOMEM;
+	ck->fix = fix;
 	ck->res = res;
 	ck->out = out;
 	rc = advfs5_fs_open(&ck->fs, dev, ndev);
@@ -1710,6 +1866,8 @@ advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		    "has a change from segment %" PRIu64,
 		    ck->fs.jrnl.scan.last.seq, ck->fs.newest);
 	rc = ck->rc;
+	if (fix != NULL && (rc != ADVFS_E_OK || res->nerr > 0))
+		advfs5_fix_free(fix);
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		free(fixed[vd]);
 		free(ck->used[vd]);
