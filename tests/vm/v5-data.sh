@@ -795,6 +795,7 @@ if n < free - (16 << 20) or n > free or used() > before - (48 << 20):
 if trim(least=total) != 0 or not 0 < trim(total // 2, 16 << 20) <= 16 << 20:
     sys.exit("other lengths")
 fails(errno.EINVAL, total * 2)
+fails(errno.EINVAL, (1 << 64) - 10)
 fails(errno.EINVAL, 0, bs - 1)
 open("/proc/sys/vm/drop_caches", "w").write("3")
 if open(f"{mnt}/keep", "rb").read() != keep:

@@ -1641,11 +1641,21 @@ int advfs_v5_trim_area(struct super_block *sb, struct v5_vol *vol, uint64_t area
 	}
 	if (map)
 		brelse(bh);
-	for (i = 0; i < nr && !err; i++)
-		err = busy_add(vol, vs->blk_size, start + run[i].from,
-		    run[i].len, true);
-	if (err)
-		nr = i - 1;	/* the last one stays busy, see busy_add() */
+	for (i = 0; i < nr; i++) {
+		const struct advfs5_extent x = { .vd = vol->vd,
+			.blk = start + run[i].from, .len = run[i].len };
+
+		/* A damaged bitmap must not cost the log too */
+		if (!advfs_v5_has_blks(vs, &x)) {
+			err = txn_corrupt(t, "the bitmap says it is free",
+			    vol->vd, x.blk);
+			break;
+		}
+		err = busy_add(vol, vs->blk_size, x.blk, x.len, true);
+		if (err)
+			break;
+	}
+	nr = i;		/* one that fails stays busy, see busy_add() */
 	WRITE_ONCE(vs->trims, vs->trims + 1);
 	err = txn_end(t, err, NULL, NULL);
 

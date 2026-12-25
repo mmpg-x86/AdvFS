@@ -1189,6 +1189,8 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_quota_types = QTYPE_MASK_USR | QTYPE_MASK_GRP |
 	    QTYPE_MASK_PRJ;
 	vs->sbi.quota = opts->quota;
+	if (opts->discard > 0)
+		advfs_warn(sb, "the option discard does nothing with version 5, fstrim does it\n");
 	if (!sb_rdonly(sb) && !opts->experimental) {
 		advfs_warn(sb, "writing version 5 is not finished, mounting read-only. The mount option experimental lets you try it.\n");
 		sb->s_flags |= SB_RDONLY;

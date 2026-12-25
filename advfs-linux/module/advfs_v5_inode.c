@@ -471,7 +471,8 @@ static int v5_ioctl_trim(struct file *file, struct fstrim_range __user *arg)
 		return -EROFS;
 	if (range.len < vs->blk_size)
 		return -EINVAL;
-	start = DIV64_U64_ROUND_UP(range.start, vs->blk_size);
+	start = (range.start >> vs->blk_bits) +
+	    !!(range.start & (vs->blk_size - 1));
 	if (check_add_overflow(range.start, range.len, &end))
 		end = U64_MAX;
 	end >>= vs->blk_bits;
@@ -480,6 +481,7 @@ static int v5_ioctl_trim(struct file *file, struct fstrim_range __user *arg)
 		return err;
 	/* Blocks that were freed not long ago are free for this too then */
 	err = advfs_log5_reclaim(&vs->log);
+	mnt_drop_write_file(file);
 	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++) {
 		struct v5_vol *vol = vs->vol[vd];
 		uint64_t from, to, least;
@@ -505,13 +507,18 @@ static int v5_ioctl_trim(struct file *file, struct fstrim_range __user *arg)
 				break;
 			}
 			cond_resched();
+			/* The whole device can take minutes, and a freeze
+			 * need not wait for more than one area */
+			err = mnt_want_write_file(file);
+			if (err)
+				break;
 			err = advfs_v5_trim_area(file_inode(file)->i_sb, vol,
 			    area, first, min_t(uint64_t, bits,
 			    to - area * bits), least, &first, &trimmed);
+			mnt_drop_write_file(file);
 			from = area * bits + first;
 		}
 	}
-	mnt_drop_write_file(file);
 	if (!err && !any)
 		err = -EOPNOTSUPP;
 	else if (!err && start >= base)
