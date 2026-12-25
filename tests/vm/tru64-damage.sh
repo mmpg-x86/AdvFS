@@ -51,6 +51,31 @@ def read_all():
             except OSError:
                 pass
 
+def log_pages(data):
+    """LSN and offset of the pages of the log, the oldest first"""
+    found = []
+    for at in range(0, len(data) - PG + 1, 512):
+        lsn, kind = struct.unpack_from("<II", data, at)
+        if kind == 3 and lsn and data[at + 4:at + 16] == data[at + PG - 12:at + PG]:
+            found.append((lsn, at))
+    return sorted(found)
+
+def rewind(data, log):
+    """Let the recovery start at the oldest page, not only for the last changes"""
+    if not log:
+        return []
+    at = log[-1][1] + 32
+    end = at + 2022 * 4
+    while at + 92 <= end:
+        lsn, = struct.unpack_from("<I", data, at + 4)
+        words, = struct.unpack_from("<I", data, at + 32)
+        if not lsn:
+            return [(at + 68, struct.pack("<HHI", 0, 0, log[0][0]))]
+        if words <= 12:
+            break
+        at += words * 4
+    return []
+
 def main():
     n = mounts = 0
     images = [i for i in sorted(glob.glob("/images/*.img"))
@@ -75,13 +100,16 @@ def main():
         meta = [p for p in range(2, len(data) // PG)
                 if PG // 3 < data.count(0, p * PG, (p + 1) * PG) < PG]
         names = {m.decode() for m in re.findall(rb"\0([a-z0-9]{3,12})\0{20}", data)}
+        log = log_pages(data)
+        start_early = rewind(data, log)
         stop = time.time() + each
         while time.time() < stop:
             rnd = random.Random(seed + n)
             n += 1
-            changed = []
+            changed = start_early[:] if rnd.random() < 0.5 else []
+            in_log = log and rnd.random() < 0.4
             for _ in range(rnd.choice((1, 1, 3, 10, 50))):
-                page = rnd.choice(meta) * PG
+                page = rnd.choice(log)[1] if in_log else rnd.choice(meta) * PG
                 words = [i for i in range(0, PG, 4) if data[page + i:page + i + 4] != b"\0" * 4]
                 at = page + (rnd.choice(words) if rnd.random() < 0.8 else rnd.randrange(0, PG, 4))
                 old, = struct.unpack_from("<I", data, at)
@@ -94,7 +122,8 @@ def main():
                     f.seek(at)
                     f.write(new)
             for name in rnd.sample(sorted(names), min(2, len(names))) + [None]:
-                opt = "norecovery" + volumes + (",fileset=" + name if name else "")
+                opt = ("norecovery" if rnd.random() < 0.3 else "ro") + volumes
+                opt += ",fileset=" + name if name else ""
                 if not quiet("mount", "-t", "advfs", "-o", opt, DISK, MNT):
                     continue
                 mounts += 1
@@ -111,7 +140,7 @@ def main():
             with open(DISK, "r+b") as f:
                 for at, new in changed:
                     f.seek(at)
-                    f.write(data[at:at + 4])
+                    f.write(data[at:at + len(new)])
     print("%d damaged images, %d mounts" % (n, mounts))
     sys.exit(mounts == 0)
 
