@@ -75,8 +75,8 @@ our code nor our reading of HP's code had any part in producing.
 ## What this does not show
 
 - The reader is **read-only**.
-- It does not yet replay the Tru64 log. A domain that was not unmounted
-  cleanly is refused, unless you mount it with `norecovery`.
+- When this was first written, it did not replay the Tru64 log, and a domain
+  that was not unmounted cleanly needed `norecovery`. See the update below.
 - The domains that span two volumes mount, but have no recorded checksums.
   Reading striped files correctly is unproven.
 - Indexed directories and property lists have only been tested with images
@@ -101,3 +101,11 @@ work.
 
 For a compatibility project, the first test should have been a disk made by
 somebody else.
+
+---
+
+*Update, 25 December:* the reader now
+[replays the Tru64 log](https://github.com/mmpg-x86/AdvFS/pull/6) when it
+mounts, in memory only, so still nothing is written to the volume. It passed a
+run of 2,507 damaged Tru64 images on four debug kernels. It has not been tried
+on a log left behind by a crashed Tru64 system.
