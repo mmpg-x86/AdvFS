@@ -38,6 +38,21 @@ struct file {
 	bool		 reached;	/* a folder, from the root */
 	bool		 named;		/* a folder: there is one name */
 	bool		 work;		/* it is in the list to be deleted */
+	uint64_t	 cell;		/* address of the first one */
+	/* For a folder */
+	uint64_t	 up;		/* what ".." says, or 0 */
+	uint32_t	 up_reuse;
+	uint32_t	 up_off;	/* that entry, in block up_blk */
+	uint64_t	 up_blk;	/* address */
+	char		*inside;	/* one of its names, if the record says
+					 * that it has none itself */
+};
+
+/* An entry in the list of unfinished work */
+struct work {
+	advfs5_work_t	 e;		/* file is 0 when it was looked at */
+	uint64_t	 blk;		/* address */
+	uint32_t	 off;
 };
 
 struct fileset {
@@ -60,7 +75,7 @@ struct check {
 	uint8_t		*used[ADVFS5_MAX_VD + 1];	/* bits */
 	uint8_t		*trees[ADVFS5_MAX_VD + 1];	/* by area */
 	uint8_t		*cell[ADVFS5_MAX_VD + 1];	/* kind and SEEN */
-	advfs5_work_t	*work;
+	struct work	*work;
 	size_t		 nwork;
 	uint8_t		*buf;		/* one block */
 	uint8_t		*value;		/* of an attribute */
@@ -103,6 +118,19 @@ fixable(struct check *ck, const char *fmt, ...)
 	va_list ap;
 
 	ck->res->nfix++;
+	va_start(ap, fmt);
+	say(ck, "[ERR]", fmt, ap);
+	va_end(ap);
+}
+
+/* The same in files and folders.  patch() tells what repairs it. */
+static void
+mend(struct check *ck, const char *fmt, ...)
+{
+	va_list ap;
+
+	ck->res->nfix++;
+	ck->res->nmend++;
 	va_start(ap, fmt);
 	say(ck, "[ERR]", fmt, ap);
 	va_end(ap);
@@ -154,6 +182,63 @@ no_blocks(const struct check *ck, const advfs5_map_t *map, uint64_t blk)
 
 	return advfs5_map_find(map, blk, &x) && ck->fs.vol[x.vd] == NULL ?
 	    x.off + x.len - 1U : blk;
+}
+
+/* ------------------------------------------------------------------ */
+/* Repairs in files and folders                                       */
+/* ------------------------------------------------------------------ */
+
+/* The address of block pos, which was read with this map */
+static uint64_t
+blk_addr(const advfs5_map_t *map, uint64_t pos)
+{
+	struct advfs5_extent x;
+
+	if (!advfs5_map_find(map, pos, &x) || x.vd == 0)
+		return 0;
+	return advfs5_addr(x.vd, x.blk + pos - x.off);
+}
+
+/* Write len bytes to byte off of the block, and clear those behind them */
+static void
+patch(struct check *ck, uint64_t addr, uint32_t off, const void *data,
+    uint32_t len, uint32_t clear)
+{
+	if (ck->fix != NULL && !advfs5_fix_patch(ck->fix, addr, off, data, len,
+	    clear))
+		ck->rc = ADVFS_E_NOMEM;
+}
+
+/* Byte off of the cell with address addr, which was read */
+static void
+patch_cell(struct check *ck, uint64_t addr, size_t off, const void *data,
+    uint32_t len)
+{
+	struct advfs5_cell_pos pos;
+
+	if (!advfs5_cell_pos(ck->fs.blk_size, addr, &pos))
+		return;
+	patch(ck, blk_addr(&ck->fs.cells[pos.vd], pos.blk),
+	    (uint32_t)(sizeof(advfs5_blk_t) + pos.cell * sizeof(advfs5_cell_t) +
+	    off), data, len, 0);
+}
+
+/* A field of the file record, which is the first one of the cell */
+#define FIELD(field)	(offsetof(advfs5_cell_t, recs) +		\
+	sizeof(advfs5_cellrec_t) + offsetof(advfs5_file_t, field))
+
+static void
+patch64(struct check *ck, uint64_t cell, size_t off, uint64_t n)
+{
+	n = ADVFS_W64(n);
+	patch_cell(ck, cell, off, &n, sizeof(n));
+}
+
+static void
+patch32(struct check *ck, uint64_t cell, size_t off, uint32_t n)
+{
+	n = ADVFS_W32(n);
+	patch_cell(ck, cell, off, &n, sizeof(n));
 }
 
 /* ------------------------------------------------------------------ */
@@ -305,6 +390,7 @@ take_cell(struct check *ck, uint64_t addr, const char *who)
 /* The map of a group, for the blocks of the file from ck->group on */
 struct group {
 	uint8_t		*bits;
+	uint64_t	 addr;		/* of the map */
 	uint64_t	 first;
 	bool		 ok;
 	const char	*who;
@@ -315,6 +401,16 @@ group_free(struct group *g)
 {
 	free(g->bits);
 	g->bits = NULL;
+}
+
+/* The other value for a bit of the map */
+static void
+group_flip(struct check *ck, struct group *g, uint64_t bit)
+{
+	const uint32_t off = (uint32_t)(sizeof(advfs5_blk_t) + bit / 8U);
+
+	g->bits[off] ^= (uint8_t)(1U << bit % 8U);
+	patch(ck, g->addr, off, &g->bits[off], 1, 0);
 }
 
 /* Block pos of a file with maps.  True if it is not one of them, and then it is
@@ -340,30 +436,38 @@ group_block(struct check *ck, struct group *g, const advfs5_map_t *map,
 	g->first = pos;
 	g->ok = fine(ck, advfs5_fs_block(&ck->fs, map, owner, g->bits),
 	    g->who);
-	if (g->ok && !is_set(g->bits + sizeof(advfs5_blk_t), 0))
-		err(ck, "%s: the map in block %" PRIu64 " calls itself free",
+	g->addr = blk_addr(map, pos);
+	if (g->ok && !is_set(g->bits + sizeof(advfs5_blk_t), 0)) {
+		mend(ck, "%s: the map in block %" PRIu64 " calls itself free",
 		    g->who, pos);
+		group_flip(ck, g, 0);
+	}
 	return false;
 }
 
 /* Whether the map says of block pos that it is full */
 static void
-group_full(struct check *ck, const struct group *g, uint64_t pos, bool full)
+group_full(struct check *ck, struct group *g, uint64_t pos, bool full)
 {
-	if (g->ok && is_set(g->bits + sizeof(advfs5_blk_t), pos - g->first) !=
+	if (!g->ok || is_set(g->bits + sizeof(advfs5_blk_t), pos - g->first) ==
 	    full)
-		err(ck, "%s: block %" PRIu64 " is %s, but its map says "
-		    "something else", g->who, pos, full ? "full" : "not full");
+		return;
+	mend(ck, "%s: block %" PRIu64 " is %s, but its map says something "
+	    "else", g->who, pos, full ? "full" : "not full");
+	group_flip(ck, g, pos - g->first);
 }
 
 /*
  * The first cell of a metadata file of the filesystem, which has no holes with
- * whole.  False if it has no usable map.
+ * whole.  False if it has no usable map.  addr is the address of the cell, or 0
+ * for a fixed one, whose copy has to change with it.
  */
 static bool
-meta_file(struct check *ck, const advfs5_cell_t *c, advfs5_map_t *map,
-    bool whole, const char *who)
+meta_file(struct check *ck, const advfs5_cell_t *c, uint64_t addr,
+    advfs5_map_t *map, bool whole, const char *who)
 {
+	void (*const say_it)(struct check *, const char *, ...) =
+	    addr == 0 ? err : mend;
 	const advfs5_file_t *f = advfs5_cellrec_find(c, ADVFS5_CR_FILE);
 	uint64_t n, total = 0;
 	uint32_t i;
@@ -380,12 +484,19 @@ meta_file(struct check *ck, const advfs5_cell_t *c, advfs5_map_t *map,
 		return false;
 	}
 	n = mark_map(ck, map, who);
-	if (ADVFS_R64(f->blks) != n)
-		err(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
-		    n, ADVFS_R64(f->blks));
-	if (ADVFS_R64(f->size) != map->end * ck->fs.blk_size)
-		err(ck, "%s: it ends at block %" PRIu64 ", but has %" PRIu64
+	if (ADVFS_R64(f->blks) != n) {
+		say_it(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64,
+		    who, n, ADVFS_R64(f->blks));
+		if (addr != 0)
+			patch64(ck, addr, FIELD(blks), n);
+	}
+	if (ADVFS_R64(f->size) != map->end * ck->fs.blk_size) {
+		say_it(ck, "%s: it ends at block %" PRIu64 ", but has %" PRIu64
 		    " bytes", who, map->end, ADVFS_R64(f->size));
+		if (addr != 0)
+			patch64(ck, addr, FIELD(size), map->end *
+			    ck->fs.blk_size);
+	}
 	if (ADVFS_R16(f->mode) >> ADVFS5_FT_SHIFT != ADVFS5_FT_REG)
 		err(ck, "%s: it has the type of another file", who);
 	for (k = 0; whole && k < map->n; k++) {
@@ -725,6 +836,7 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 	snprintf(who, sizeof(who), "file %" PRIu64 " of fileset %" PRIu64, num,
 	    s->num);
 	file->used = true;
+	file->cell = addr;
 	if (!take_cell(ck, addr, who) ||
 	    !fine(ck, advfs5_fs_cell(&ck->fs, addr, &owner, &c), who))
 		return;
@@ -747,20 +859,32 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 	if (file->type == ADVFS5_FT_LNK && map.n > 0 && ck->fs.seen != NULL)
 		ck->fs.seen->nother++;
 	n += check_chain(ck, &c, &data, who);
-	if (ok && blks != n)
-		err(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
+	if (ok && blks != n) {
+		mend(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
 		    n, blks);
-	if (data > 0 && data != size)
-		err(ck, "%s: it has %" PRIu64 " bytes, and not %" PRIu64, who,
+		patch64(ck, addr, FIELD(blks), n);
+		blks = n;
+	}
+	if (data > 0 && data != size) {
+		mend(ck, "%s: it has %" PRIu64 " bytes, and not %" PRIu64, who,
 		    data, size);
+		patch64(ck, addr, FIELD(size), data);
+		size = data;
+	}
 	/* Its blocks can be gone already if it is being deleted */
 	if (file->type == ADVFS5_FT_LNK && file->nlink > 0 && (size == 0 ||
 	    size > ADVFS5_DATA_MAX || (ok && data == 0 && map.n == 0)))
 		err(ck, "%s: a symbolic link without a right target", who);
-	if (file->type == ADVFS5_FT_DIR && ok && ((size == 0 &&
-	    file->nlink > 0) || size != map.end * ck->fs.blk_size))
-		err(ck, "%s: a folder with %" PRIu64 " blocks and %" PRIu64
+	if (file->type == ADVFS5_FT_DIR && ok && map.end == 0 &&
+	    file->nlink > 0) {
+		err(ck, "%s: a folder with 0 blocks and %" PRIu64 " bytes", who,
+		    size);
+	} else if (file->type == ADVFS5_FT_DIR && ok &&
+	    size != map.end * ck->fs.blk_size) {
+		mend(ck, "%s: a folder with %" PRIu64 " blocks and %" PRIu64
 		    " bytes", who, map.end, size);
+		patch64(ck, addr, FIELD(size), map.end * ck->fs.blk_size);
+	}
 	count_file(ck, s, num, file->type, blks);
 	advfs5_map_free(&map);
 }
@@ -836,59 +960,80 @@ names_check(struct check *ck, struct names *l, const char *who)
 	free(at);
 }
 
-static void
-check_name(struct check *ck, struct fileset *s, uint64_t folder,
+/* Entry e of the folder, in the block at addr.  False if it has to go. */
+static bool
+check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
     const advfs5_dirent_t *e, const char *who)
 {
 	const uint8_t *name = (const uint8_t *)(e + 1);
+	const uint32_t off = (uint32_t)((const uint8_t *)e - ck->buf);
 	const uint64_t num = ADVFS_R64(e->file);
-	const bool self = e->name_len == 1 && name[0] == '.';
-	const bool up = e->name_len == 2 && name[0] == '.' && name[1] == '.';
-	const struct file *here = &s->file[folder];
+	struct file *here = &s->file[folder];
 	struct file *f = num < s->nfile ? &s->file[num] : NULL;
+	const uint8_t none[2] = { 0, 0 };
 
-	/* It was deleted while a program had it open.  The folder that it was
-	 * in can be gone, too, and its number can have another file. */
-	if (here->nlink == 0 && (self || up) && folder != ADVFS5_FILE_ROOT) {
-		if (up && (num != here->parent ||
-		    ADVFS_R32(e->reuse) != here->parent_reuse))
-			err(ck, "%s: \"..\" leads to file %" PRIu64, who, num);
-		return;
+	/* The check of the block has seen that these are in their place, and
+	 * that "." is this folder.  They count when it is known whether the
+	 * folder has a name. */
+	if (e->name_len == 1 && name[0] == '.')
+		return true;
+	if (e->name_len == 2 && name[0] == '.' && name[1] == '.') {
+		here->up = num;
+		here->up_reuse = ADVFS_R32(e->reuse);
+		here->up_blk = addr;
+		here->up_off = off;
+		return true;
 	}
-	if (here->nlink == 0)
-		err(ck, "%s: it has no name, but \"%s\" is in it", who,
-		    name_str(name, e->name_len));
-	if (f == NULL || !f->used) {
-		err(ck, "%s: \"%s\" leads to file %" PRIu64 ", which does not "
-		    "exist", who, name_str(name, e->name_len), num);
-		return;
+	if (f == NULL || !f->used || ADVFS_R32(e->reuse) != f->reuse) {
+		if (f == NULL || !f->used)
+			mend(ck, "%s: \"%s\" leads to file %" PRIu64 ", which "
+			    "does not exist", who, name_str(name, e->name_len),
+			    num);
+		else
+			mend(ck, "%s: \"%s\" is from another file with the "
+			    "number %" PRIu64, who, name_str(name,
+			    e->name_len), num);
+		/* The length stays */
+		patch(ck, addr, off, NULL, 0, offsetof(advfs5_dirent_t, len));
+		patch(ck, addr, off + (uint32_t)offsetof(advfs5_dirent_t,
+		    name_len), none, sizeof(none), ADVFS_R16(e->len) -
+		    (uint32_t)sizeof(*e));
+		return false;
+	}
+	if (here->nlink == 0 && here->inside == NULL) {
+		here->inside = strdup(name_str(name, e->name_len));
+		if (here->inside == NULL)
+			ck->rc = ADVFS_E_NOMEM;
 	}
 	f->seen++;
-	if (ADVFS_R32(e->reuse) != f->reuse)
-		err(ck, "%s: \"%s\" is from another file with the number %"
-		    PRIu64, who, name_str(name, e->name_len), num);
 	if (f->type == 0)
-		return;		/* it was said that it is bad */
-	if (e->type != f->type)
-		err(ck, "%s: \"%s\" has the wrong type", who,
+		return true;	/* it was said that it is bad */
+	if (e->type != f->type) {
+		mend(ck, "%s: \"%s\" has the wrong type", who,
 		    name_str(name, e->name_len));
-	if (self ? num != folder : up && (num != here->parent ||
-	    ADVFS_R32(e->reuse) != here->parent_reuse))
-		err(ck, "%s: \"%s\" leads to file %" PRIu64, who,
-		    name_str(name, e->name_len), num);
-	if (self || up || f->type != ADVFS5_FT_DIR)
-		return;
-	if (f->named)
+		patch(ck, addr, off + (uint32_t)offsetof(advfs5_dirent_t, type),
+		    &f->type, 1, 0);
+	}
+	if (f->type != ADVFS5_FT_DIR)
+		return true;
+	if (f->named) {
 		err(ck, "%s: \"%s\" is another name of folder %" PRIu64, who,
 		    name_str(name, e->name_len), num);
-	f->named = true;
-	if (f->parent != folder || f->parent_reuse != here->reuse)
-		err(ck, "%s: \"%s\" says that it is in folder %" PRIu64, who,
+	} else if (f->parent != folder || f->parent_reuse != here->reuse) {
+		mend(ck, "%s: \"%s\" says that it is in folder %" PRIu64, who,
 		    name_str(name, e->name_len), f->parent);
+		f->parent = folder;
+		f->parent_reuse = here->reuse;
+		patch64(ck, f->cell, FIELD(parent), folder);
+		patch32(ck, f->cell, FIELD(parent_reuse), here->reuse);
+	}
+	f->named = true;
+	return true;
 }
 
 static void
-check_folder(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
+check_folder(struct check *ck, struct fileset *s, uint64_t num,
+    uint64_t at_cell)
 {
 	const struct advfs5_cell_owner cell = {
 		.fileset = s->num, .file = num, .reuse = s->file[num].reuse,
@@ -902,6 +1047,7 @@ check_folder(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 	struct names l;
 	advfs5_map_t map;
 	advfs5_cell_t c;
+	uint64_t addr;
 	uint32_t at;
 	char who[80];
 
@@ -909,7 +1055,7 @@ check_folder(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 	    num, s->num);
 	memset(&l, 0, sizeof(l));
 	/* Errors in both were reported with the file */
-	if (advfs5_fs_cell(&ck->fs, addr, &cell, &c) != ADVFS_E_OK)
+	if (advfs5_fs_cell(&ck->fs, at_cell, &cell, &c) != ADVFS_E_OK)
 		return;
 	if (advfs5_fs_map(&ck->fs, &c, &map) != ADVFS_E_OK) {
 		advfs5_map_free(&map);
@@ -922,17 +1068,22 @@ check_folder(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 			continue;
 		}
 		state = advfs5_folder_check(ck->buf, ck->fs.blk_size, &at);
-		if (state != ADVFS5_FOLDER_OK)
+		addr = blk_addr(&map, owner.pos);
+		if (state == ADVFS5_FOLDER_LARGEST) {
+			mend(ck, "%s: block %" PRIu64 ": %s", who, owner.pos,
+			    advfs5_folder_strstate(state));
+			patch(ck, addr, 0, NULL, 0, 0);
+		} else if (state != ADVFS5_FOLDER_OK) {
 			err(ck, "%s: block %" PRIu64 ", byte %u: %s", who,
 			    owner.pos, at, advfs5_folder_strstate(state));
-		if (state != ADVFS5_FOLDER_OK && state != ADVFS5_FOLDER_LARGEST)
 			continue;
+		}
 		e = NULL;
 		while ((e = advfs5_dirent_next(ck->buf, ck->fs.blk_size, e)) !=
 		    NULL) {
-			if (e->file == 0)
+			if (e->file == 0 ||
+			    !check_name(ck, s, num, addr, e, who))
 				continue;
-			check_name(ck, s, num, e, who);
 			if (!name_add(&l, (const uint8_t *)(e + 1),
 			    e->name_len)) {
 				ck->rc = ADVFS_E_NOMEM;
@@ -950,6 +1101,7 @@ out:
 /* Filesets                                                           */
 /* ------------------------------------------------------------------ */
 
+/* Is this file in the list to be deleted? */
 static bool
 has_work(const struct check *ck, uint64_t fileset, uint64_t file,
     uint32_t reuse)
@@ -957,12 +1109,24 @@ has_work(const struct check *ck, uint64_t fileset, uint64_t file,
 	size_t i;
 
 	for (i = 0; i < ck->nwork; i++) {
-		if (ADVFS_R64(ck->work[i].file) == file &&
-		    ADVFS_R64(ck->work[i].fileset) == fileset &&
-		    ADVFS_R32(ck->work[i].reuse) == reuse)
+		if (ADVFS_R64(ck->work[i].e.file) == file &&
+		    ADVFS_R64(ck->work[i].e.fileset) == fileset &&
+		    ADVFS_R16(ck->work[i].e.kind) == ADVFS5_WORK_DELETE &&
+		    ADVFS_R32(ck->work[i].e.reuse) == reuse)
 			return true;
 	}
 	return false;
+}
+
+/* Whether a folder leads to it.  A folder needs a name, "." and ".." are not
+ * enough. */
+static bool
+has_name(const struct fileset *s, uint64_t num)
+{
+	const struct file *f = &s->file[num];
+
+	return num == ADVFS5_FILE_ROOT || (f->type == ADVFS5_FT_DIR ?
+	    f->named : f->seen > 0);
 }
 
 /* A mount with writes does what the list says, or refuses if it cannot be so.
@@ -970,43 +1134,103 @@ has_work(const struct check *ck, uint64_t fileset, uint64_t file,
 static void
 check_work(struct check *ck, struct fileset *s)
 {
-	advfs5_work_t *w;
+	struct work *w;
 	struct file *f;
 	uint64_t num;
 	uint32_t kind;
 	size_t i;
+	bool drop;
 
 	for (i = 0; i < ck->nwork; i++) {
 		w = &ck->work[i];
-		num = ADVFS_R64(w->file);
-		kind = ADVFS_R16(w->kind);
-		if (num == 0 || ADVFS_R64(w->fileset) != s->num)
+		num = ADVFS_R64(w->e.file);
+		kind = ADVFS_R16(w->e.kind);
+		if (num == 0 || ADVFS_R64(w->e.fileset) != s->num)
 			continue;
-		w->file = 0;
+		w->e.file = 0;
+		drop = false;
 		f = num < s->nfile ? &s->file[num] : NULL;
-		if (f == NULL || !f->used || f->reuse != ADVFS_R32(w->reuse)) {
-			if (!ck->res->missing)
-				err(ck, "%s: file %" PRIu64 " is in the list "
-				    "of unfinished work, but does not exist",
-				    s->who, num);
+		if (f == NULL || !f->used || f->reuse !=
+		    ADVFS_R32(w->e.reuse)) {
+			if (ck->res->missing)
+				continue;
+			mend(ck, "%s: file %" PRIu64 " is in the list of "
+			    "unfinished work, but does not exist", s->who, num);
+			drop = true;
+		} else if (f->type == 0) {
+			continue;	/* it was said that it is bad */
+		} else if (kind == ADVFS5_WORK_DELETE && has_name(s, num)) {
+			mend(ck, "%s: file %" PRIu64 " is to be deleted, but "
+			    "has %u names", s->who, num, f->seen);
+			drop = true;
+		} else if (kind == ADVFS5_WORK_TRUNCATE && (!has_name(s, num) ||
+		    f->type != ADVFS5_FT_REG)) {
+			mend(ck, "%s: file %" PRIu64 " is to be truncated, but "
+			    "%s", s->who, num, has_name(s, num) ?
+			    "is not a regular file" : "has no name");
+			drop = true;
+		} else if (kind == ADVFS5_WORK_DELETE && f->work) {
+			mend(ck, "%s: file %" PRIu64 " is to be deleted twice",
+			    s->who, num);
+			drop = true;
+		} else if (kind == ADVFS5_WORK_DELETE) {
+			f->work = true;
+		}
+		if (drop)
+			patch(ck, w->blk, w->off, NULL, 0, sizeof(w->e));
+	}
+}
+
+/* The entries "." and ".." of all folders, now that the folder with the name of
+ * each of them is known */
+static void
+check_dots(struct check *ck, struct fileset *s)
+{
+	struct { uint64_t file; uint32_t reuse; } up;
+	struct file *f;
+	uint64_t i;
+	bool wrong;
+
+	for (i = ADVFS5_FILE_ROOT; i < s->nfile; i++) {
+		f = &s->file[i];
+		if (f->type != ADVFS5_FT_DIR)
+			continue;
+		wrong = f->up_blk != 0 && (f->up != f->parent ||
+		    f->up_reuse != f->parent_reuse);
+		/* The check of names has made it right if there is one */
+		if (wrong && f->parent != ADVFS5_FILE_ROOT &&
+		    f->parent < ADVFS5_FILE_FIRST) {
+			err(ck, "folder %" PRIu64 " of fileset %" PRIu64 ": it "
+			    "says that it is in file %" PRIu64, i, s->num,
+			    f->parent);
+		} else if (wrong) {
+			mend(ck, "folder %" PRIu64 " of fileset %" PRIu64
+			    ": \"..\" leads to file %" PRIu64, i, s->num,
+			    f->up);
+			up.file = ADVFS_W64(f->parent);
+			up.reuse = ADVFS_W32(f->parent_reuse);
+			patch(ck, f->up_blk, f->up_off, &up.file,
+			    sizeof(up.file), 0);
+			patch(ck, f->up_blk, f->up_off + (uint32_t)offsetof(
+			    advfs5_dirent_t, reuse), &up.reuse,
+			    sizeof(up.reuse), 0);
+		}
+		/* A folder without a name was deleted while a program had it
+		 * open.  The one that it was in can be gone, too, and its
+		 * number can have another file. */
+		if (!has_name(s, i) && f->nlink == 0) {
+			if (f->inside != NULL)
+				err(ck, "folder %" PRIu64 " of fileset %" PRIu64
+				    ": it has no name, but \"%s\" is in it", i,
+				    s->num, f->inside);
 			continue;
 		}
-		if (f->type == 0)
-			continue;	/* it was said that it is bad */
-		if (kind == ADVFS5_WORK_DELETE && f->nlink > 0)
-			err(ck, "%s: file %" PRIu64 " is to be deleted, but "
-			    "has %u names", s->who, num, f->nlink);
-		else if (kind == ADVFS5_WORK_TRUNCATE && (f->nlink == 0 ||
-		    f->type != ADVFS5_FT_REG))
-			err(ck, "%s: file %" PRIu64 " is to be truncated, but "
-			    "%s", s->who, num, f->nlink == 0 ? "has no name" :
-			    "is not a regular file");
-		if (kind != ADVFS5_WORK_DELETE)
-			continue;
-		if (f->work)
-			err(ck, "%s: file %" PRIu64 " is to be deleted twice",
-			    s->who, num);
-		f->work = true;
+		if (f->up_blk == 0)
+			continue;	/* its first block is damaged */
+		f->seen++;
+		if (f->parent < s->nfile && s->file[f->parent].reuse ==
+		    f->parent_reuse)
+			s->file[f->parent].seen++;
 	}
 }
 
@@ -1022,9 +1246,19 @@ check_links(struct check *ck, struct fileset *s)
 		if (f->type == 0 || (i > ADVFS5_FILE_ROOT &&
 		    i < ADVFS5_FILE_FIRST))
 			continue;
-		if (f->nlink != f->seen)
+		if (f->nlink != f->seen && has_name(s, i)) {
+			mend(ck, "%s: file %" PRIu64 " has %u names, and not %u",
+			    s->who, i, f->seen, f->nlink);
+			patch32(ck, f->cell, FIELD(nlink), f->seen);
+			f->nlink = f->seen;
+		} else if (f->nlink != f->seen) {
 			err(ck, "%s: file %" PRIu64 " has %u names, and not %u",
 			    s->who, i, f->seen, f->nlink);
+		} else if (f->nlink != 0 && !has_name(s, i)) {
+			/* "." and those of its folders count, but lead nowhere */
+			err(ck, "%s: folder %" PRIu64 " has no name", s->who,
+			    i);
+		}
 		if (f->nlink == 0 && !has_work(ck, s->num, i, f->reuse))
 			err(ck, "%s: file %" PRIu64 " has no name, and is not "
 			    "in the list of unfinished work", s->who, i);
@@ -1138,6 +1372,7 @@ read_directory(struct check *ck, const advfs5_map_t *map,
 static void
 check_files(struct check *ck, struct fileset *s, const advfs5_filenum_t *e)
 {
+	struct file *root = &s->file[ADVFS5_FILE_ROOT];
 	uint64_t i;
 
 	for (i = 0; i < s->nfile; i++) {
@@ -1150,6 +1385,15 @@ check_files(struct check *ck, struct fileset *s, const advfs5_filenum_t *e)
 		else
 			check_file(ck, s, i, ADVFS_R64(e[i].cell));
 	}
+	if (s->nfile > ADVFS5_FILE_ROOT && root->type == ADVFS5_FT_DIR &&
+	    (root->parent != ADVFS5_FILE_ROOT ||
+	    root->parent_reuse != root->reuse)) {
+		mend(ck, "%s: the root folder has a parent", s->who);
+		root->parent = ADVFS5_FILE_ROOT;
+		root->parent_reuse = root->reuse;
+		patch64(ck, root->cell, FIELD(parent), root->parent);
+		patch32(ck, root->cell, FIELD(parent_reuse), root->reuse);
+	}
 	for (i = ADVFS5_FILE_ROOT; i < s->nfile; i++) {
 		if (s->file[i].type == ADVFS5_FT_DIR)
 			check_folder(ck, s, i, ADVFS_R64(e[i].cell));
@@ -1157,11 +1401,9 @@ check_files(struct check *ck, struct fileset *s, const advfs5_filenum_t *e)
 		    i <= ADVFS5_FILE_PRJQUOTA)
 			check_quota(ck, s, i, ADVFS_R64(e[i].cell));
 	}
-	if (s->nfile <= ADVFS5_FILE_ROOT ||
-	    s->file[ADVFS5_FILE_ROOT].type != ADVFS5_FT_DIR)
+	if (s->nfile <= ADVFS5_FILE_ROOT || root->type != ADVFS5_FT_DIR)
 		err(ck, "%s: there is no root folder", s->who);
-	else if (s->file[ADVFS5_FILE_ROOT].parent != ADVFS5_FILE_ROOT)
-		err(ck, "%s: the root folder has a parent", s->who);
+	check_dots(ck, s);
 	check_links(ck, s);
 	check_work(ck, s);
 }
@@ -1177,6 +1419,7 @@ check_fileset(struct check *ck, uint64_t num, const advfs5_filenum_t *entry)
 		.file = owner.file, .reuse = owner.reuse,
 	};
 	const advfs5_fileset_t *rec;
+	uint64_t sums[2], i;
 	advfs5_filenum_t *e;
 	struct fileset s;
 	advfs5_map_t map;
@@ -1192,7 +1435,7 @@ check_fileset(struct check *ck, uint64_t num, const advfs5_filenum_t *entry)
 		return;
 	if (c.next != 0)
 		err(ck, "%s: its cell has another one behind it", who);
-	if (!meta_file(ck, &c, &map, true, who))
+	if (!meta_file(ck, &c, ADVFS_R64(entry->cell), &map, true, who))
 		return;
 	e = read_directory(ck, &map, &blk, &s.nfile, who);
 	s.file = e == NULL ? NULL : calloc((size_t)s.nfile + 1U,
@@ -1205,10 +1448,17 @@ check_fileset(struct check *ck, uint64_t num, const advfs5_filenum_t *entry)
 	rec = advfs5_cellrec_find(&c, ADVFS5_CR_FILESET);
 	if (rec != NULL && !ck->res->missing && !ck->res->newer &&
 	    (ADVFS_R64(rec->files) != s.count ||
-	    ADVFS_R64(rec->blks) != s.blks))
-		err(ck, "%s: it has %" PRIu64 " files with %" PRIu64
+	    ADVFS_R64(rec->blks) != s.blks)) {
+		mend(ck, "%s: it has %" PRIu64 " files with %" PRIu64
 		    " blocks, and not %" PRIu64 " with %" PRIu64, who, s.count,
 		    s.blks, ADVFS_R64(rec->files), ADVFS_R64(rec->blks));
+		sums[0] = ADVFS_W64(s.count);
+		sums[1] = ADVFS_W64(s.blks);
+		patch_cell(ck, ADVFS_R64(entry->cell), (size_t)((const uint8_t *)
+		    &rec->files - (const uint8_t *)&c), sums, sizeof(sums));
+	}
+	for (i = 0; i < s.nfile; i++)
+		free(s.file[i].inside);
 out:
 	free(s.file);
 	free(e);
@@ -1226,7 +1476,7 @@ check_filesets(struct check *ck, const advfs5_cell_t *fixed)
 	advfs5_map_t map;
 	uint64_t i, n = 0;
 
-	if (!meta_file(ck, &fixed[ADVFS5_FIXED_FILESETS], &map, true, who))
+	if (!meta_file(ck, &fixed[ADVFS5_FIXED_FILESETS], 0, &map, true, who))
 		return;
 	e = read_directory(ck, &map, &owner, &n, who);
 	for (i = 0; e != NULL && i < n; i++) {
@@ -1238,11 +1488,11 @@ check_filesets(struct check *ck, const advfs5_cell_t *fixed)
 			check_fileset(ck, i, &e[i]);
 	}
 	for (i = 0; e != NULL && !ck->res->missing && i < ck->nwork; i++) {
-		if (ck->work[i].file != 0)
+		if (ck->work[i].e.file != 0)
 			err(ck, "list of unfinished work: file %" PRIu64 " is "
 			    "in fileset %" PRIu64 ", which cannot be used",
-			    ADVFS_R64(ck->work[i].file),
-			    ADVFS_R64(ck->work[i].fileset));
+			    ADVFS_R64(ck->work[i].e.file),
+			    ADVFS_R64(ck->work[i].e.fileset));
 	}
 	free(e);
 	advfs5_map_free(&map);
@@ -2020,11 +2270,11 @@ load_work(struct check *ck, const advfs5_cell_t *fixed)
 	    sizeof(advfs5_work_t));
 	const advfs5_work_t *w = (const void *)(ck->buf +
 	    sizeof(advfs5_blk_t));
-	advfs5_work_t *all;
+	struct work *all;
 	advfs5_map_t map;
 	uint32_t i, kind;
 
-	if (!meta_file(ck, &fixed[ADVFS5_FIXED_WORK], &map, true, who))
+	if (!meta_file(ck, &fixed[ADVFS5_FIXED_WORK], 0, &map, true, who))
 		return;
 	for (owner.pos = 0; owner.pos < map.end; owner.pos++) {
 		if (!fine(ck, advfs5_fs_block(&ck->fs, &map, &owner, ck->buf),
@@ -2045,7 +2295,11 @@ load_work(struct check *ck, const advfs5_cell_t *fixed)
 			if (kind != ADVFS5_WORK_DELETE &&
 			    kind != ADVFS5_WORK_TRUNCATE)
 				err(ck, "%s: unknown kind %u", who, kind);
-			ck->work[ck->nwork++] = w[i];
+			all = &ck->work[ck->nwork++];
+			all->e = w[i];
+			all->blk = blk_addr(&map, owner.pos);
+			all->off = (uint32_t)((const uint8_t *)&w[i] -
+			    ck->buf);
 		}
 	}
 	advfs5_map_free(&map);
@@ -2080,17 +2334,18 @@ check_all(struct check *ck, uint8_t *fixed[])
 		c = (const void *)(fixed[vd] + sizeof(advfs5_blk_t));
 		check_places(ck, vd, c);
 		snprintf(who, sizeof(who), "cell file of volume %u", vd);
-		if (meta_file(ck, &c[ADVFS5_FIXED_CELLS], &map, true, who)) {
+		if (meta_file(ck, &c[ADVFS5_FIXED_CELLS], 0, &map, true,
+		    who)) {
 			check_first(ck, vd, &map, who);
 			advfs5_map_free(&map);
 		}
 		snprintf(who, sizeof(who), "bitmap of volume %u", vd);
-		if (meta_file(ck, &c[ADVFS5_FIXED_BITMAP], &bitmap[vd], true,
-		    who) && bitmap[vd].end == 0)
+		if (meta_file(ck, &c[ADVFS5_FIXED_BITMAP], 0, &bitmap[vd],
+		    true, who) && bitmap[vd].end == 0)
 			err(ck, "%s: it is empty", who);
 		snprintf(who, sizeof(who), "summary of volume %u", vd);
-		if (meta_file(ck, &c[ADVFS5_FIXED_SUMMARY], &sum[vd], false,
-		    who) && sum[vd].end == 0)
+		if (meta_file(ck, &c[ADVFS5_FIXED_SUMMARY], 0, &sum[vd],
+		    false, who) && sum[vd].end == 0)
 			err(ck, "%s: it is empty", who);
 	}
 	c = (const void *)(fixed[1] + sizeof(advfs5_blk_t));
@@ -2108,8 +2363,8 @@ check_all(struct check *ck, uint8_t *fixed[])
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		if (ck->fix != NULL && ck->rc == ADVFS_E_OK &&
 		    ck->res->nerr == 0 && !ck->res->missing &&
-		    !ck->res->newer && ck->res->nfix + ck->res->nleak +
-		    ck->res->nold > 0 && fixed[vd] != NULL)
+		    !ck->res->newer && ck->res->nfix - ck->res->nmend +
+		    ck->res->nleak + ck->res->nold > 0 && fixed[vd] != NULL)
 			fix_space(ck, vd, &bitmap[vd], &sum[vd]);
 		advfs5_map_free(&bitmap[vd]);
 		advfs5_map_free(&sum[vd]);
@@ -2270,7 +2525,8 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		err(ck, "log: a block has a change from segment %" PRIu64
 		    ", so there can be no new log", res->newest);
 	rc = ck->rc;
-	if (fix != NULL && (rc != ADVFS_E_OK || res->nerr > 0))
+	if (fix != NULL && (rc != ADVFS_E_OK || res->nerr > 0 ||
+	    res->missing || res->newer))
 		advfs5_fix_free(fix);
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		free(fixed[vd]);

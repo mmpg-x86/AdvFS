@@ -10,8 +10,10 @@
  * That is certain, as the check knows the owner of each block then.  -y also
  * writes a damaged header again, from its newest copy, if the check finds
  * nothing wrong with that one, and fixed cells from a copy that is older.  In the
- * same way it makes a new log if a segment that was durable is damaged.  Other
- * repairs of errors are not there yet.
+ * same way it makes a new log if a segment that was durable is damaged, and it
+ * corrects errors in files and folders if the check knows what is right.  All
+ * that is only written if no other error is left: files without a name, damaged
+ * folders and lost cells are not repaired yet.
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -149,7 +151,7 @@ write_out(advfs5_dev_t *v, uint32_t n, const advfs5_check_res_t *r, bool copies,
 	}
 	/* The new log comes at the end of that, also without repairs */
 	if (ret == EX_CLEAN && (r->cut || fix->ncells + fix->nfirst +
-	    fix->narea + fix->nsum > 0) &&
+	    fix->narea + fix->nsum + fix->npatch > 0) &&
 	    advfs5_fix_write(fix, v, n, r->newest) != ADVFS_E_OK) {
 		printf("[ERR]  writing the repairs failed; run fsck again%s\n",
 		    r->cut ? ", and replace the drive if that does not help" :
@@ -164,6 +166,8 @@ static const char *
 advice(const advfs5_check_res_t *r, bool only_fix, bool only_lost, bool back,
     enum mode mode)
 {
+	if (only_fix && r->nmend > 0)
+		return "; \"fsck_advfs -y\" repairs that";
 	if (only_fix)
 		return back ? "; \"fsck_advfs -y\" goes back to the older cells" :
 		    "; \"fsck_advfs -p\" repairs that";
@@ -185,7 +189,8 @@ verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, uint32_t nlost,
     enum mode mode)
 {
 	const bool only_lost = nerr == nlost && r->nerr == 0;
-	const bool back = r->nback > 0 && mode != M_ALL;
+	/* Repairs that only -y makes */
+	const bool back = r->nback + r->nmend > 0 && mode != M_ALL;
 
 	if (rc == ADVFS_E_NOENT || r->missing) {
 		printf("INCOMPLETE: give all volumes of the filesystem\n");
@@ -316,7 +321,10 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 		printf("The copies of the header were written again.\n");
 	if (cells > 0)
 		printf("The fixed cells were written again from their copy.\n");
-	if (r.nfix > cells)
+	if (r.nmend > 0)
+		printf("%" PRIu64 " errors in files and folders were "
+		    "repaired.\n", r.nmend);
+	if (r.nfix - r.nmend > cells)
 		printf("The bitmap or its summary was repaired.\n");
 	if (r.nleak > 0)
 		printf("Freed %" PRIu64 " areas that nothing used.\n",

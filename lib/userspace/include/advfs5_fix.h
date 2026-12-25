@@ -27,6 +27,16 @@ struct advfs5_fix_area {
 	advfs5_area_t	 sum;
 };
 
+/* A change of some bytes in a block of metadata */
+struct advfs5_fix_patch {
+	uint64_t	 addr;		/* of the block */
+	size_t		 nr;		/* the later ones win */
+	uint32_t	 off;		/* in the block */
+	uint32_t	 len;		/* of data */
+	uint32_t	 clear;		/* bytes behind those get zero */
+	uint8_t		 data[16];
+};
+
 typedef struct advfs5_fix {
 	advfs5_change_t	*cells;		/* pairs: the fixed cells of a volume,
 					 * and the copy of them */
@@ -39,6 +49,8 @@ typedef struct advfs5_fix {
 	advfs5_change_t	*sum;		/* blocks of the levels above, which are
 					 * only hints */
 	size_t		 nsum;
+	struct advfs5_fix_patch *patch;
+	size_t		 npatch;
 } advfs5_fix_t;
 
 /* Add one, whose block of size bytes is copied.  False if there is no memory. */
@@ -49,15 +61,20 @@ bool advfs5_fix_cells(advfs5_fix_t *fix, const advfs5_change_t c[2],
 bool advfs5_fix_first(advfs5_fix_t *fix, const advfs5_change_t *c,
     uint32_t size);
 bool advfs5_fix_sum(advfs5_fix_t *fix, const advfs5_change_t *c, uint32_t size);
+
+/* Add one with up to 16 bytes at data.  In a block of a folder the size of the
+ * largest free entry is made right, too, so all can be 0 there. */
+bool advfs5_fix_patch(advfs5_fix_t *fix, uint64_t addr, uint32_t off,
+    const void *data, uint32_t len, uint32_t clear);
 void advfs5_fix_free(advfs5_fix_t *fix);
 
 /*
  * Write them to the nvol volumes at vol, which were opened to write and whose
- * log is clean.  A power cut can leave a part of them out, but the filesystem
- * is right at every time.  If the log is damaged and cut_log of volume 1 is set,
- * this makes a new one at the end, and until then no mount accepts the volume.
- * newest is the one of the check.  Returns ADVFS_E_IO, ADVFS_E_NOMEM or
- * ADVFS_E_CORRUPT.
+ * log is clean.  A power cut can leave a part of them out, but nothing is wrong
+ * then that was right before.  If the log is damaged and cut_log of volume 1 is
+ * set, this makes a new one at the end, and until then no mount accepts the
+ * volume.  The patches come after that, because they need a log.  newest is the
+ * one of the check.  Returns ADVFS_E_IO, ADVFS_E_NOMEM or ADVFS_E_CORRUPT.
  */
 int advfs5_fix_write(const advfs5_fix_t *fix, const advfs5_dev_t *vol,
     uint32_t nvol, uint64_t newest);

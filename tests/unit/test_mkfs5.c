@@ -1033,6 +1033,18 @@ work_twice(void)
 	work_again(ADVFS5_WORK_DELETE, 2);
 }
 
+/* A file with this number was deleted before, and that entry is still there */
+static void
+work_old(void)
+{
+	advfs5_work_t *w;
+
+	work_twice();
+	w = get(new + B_FREE);
+	w[0].reuse = ADVFS_W32(REUSE - 1U);
+	put(new + B_FREE, w);
+}
+
 /* Its blocks are free, and then the power failed */
 static void
 no_blocks(void)
@@ -1056,6 +1068,14 @@ open_parent(void)
 	open_folder();
 	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t,
 	    r->parent = ADVFS_W64((uint64_t)F_LINK));
+}
+
+/* No folder can have this number, and nothing says which is right */
+static void
+open_nowhere(void)
+{
+	open_folder();
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t, r->parent = 0);
 }
 
 /* The root can never be deleted */
@@ -2176,9 +2196,9 @@ fsck(void)
 	refused(__LINE__, "-S /nonexistent", 8, "-S does not know it", mem);
 
 	/* Errors and leaks */
-	blks();
+	name_twice();
 	keep(bad, false);
-	refused(__LINE__, "-n", 4, "NOT CLEAN: 2 errors, 0 leaks\n", bad);
+	refused(__LINE__, "-n", 4, "NOT CLEAN: 1 errors, 0 leaks\n", bad);
 	refused(__LINE__, "-p", 4, "nothing was written", bad);
 	refused(__LINE__, "-y", 4, "nothing was written", bad);
 	/* Nor is the log replayed then */
@@ -2420,7 +2440,7 @@ fsck(void)
 	put_hdr_at(&hdr, ADVFS5_HDR_POS);
 	spoil(ADVFS5_HDR_POS);
 	/* Another error: it could be the wrong copy */
-	blks();
+	name_twice();
 	keep(bad, false);
 	refused(__LINE__, "-y", 4, "nothing was written, as", bad);
 	keep(mem, true);
@@ -2592,6 +2612,9 @@ start_again(int line, const char *tiny)
 	}
 }
 
+/* Errors that can be there after a power cut, as they were there before */
+static uint64_t mended;
+
 /* The writes before number n that no flush has made durable are lost, or a part
  * of them.  Then all is as it was before. */
 static void
@@ -2613,7 +2636,7 @@ power_cut(int line, uint32_t n, const int to[2], int64_t fd1, const char *two,
 	if (log_gone)
 		start_again(line, tiny);
 	else if (two[0] != '\0' ? run(FSCK_PATH, "-n", two) != 0 :
-	    check() != ADVFS_E_OK || res.nerr + res.nfix != 0) {
+	    check() != ADVFS_E_OK || res.nerr != 0 || res.nfix > mended) {
 		printf("FAIL: line %d: blocks of %u, before write %u:\n%s\n",
 		    line, bs, n, out);
 		nfail++;
@@ -2832,6 +2855,178 @@ static off_t
 ring(void)
 {
 	return (off_t)(ADVFS_R64(hdr.log_blk) * bs + ADVFS_R32(hdr.align_size));
+}
+
+/* Errors in files and folders that can be there together */
+static void
+spoil_files(void)
+{
+	blks();
+	nlink();
+	tiny_size();
+	folder_size();
+	parent();
+	name_type();
+	name_dots();
+	files_map();
+	cells_map();
+	fileset_files();
+	add_name(root, "gone", 99, REUSE, ADVFS5_FT_REG);
+	add_name(new + B_FOLDER, "stale", F_TINY, REUSE - 1U, ADVFS5_FT_REG);
+	work_reuse();
+	folder_largest();
+}
+
+/* Fixed cells do not fill a large block, and the others there are for all files.
+ * Move one there, with a wrong number of links. */
+static void
+fixed_nlink(void)
+{
+	const uint32_t n = ADVFS5_FIXED_COUNT;
+	advfs5_cell_t *from = get(cells + 2U), *to = get(cells + 1U);
+	advfs5_filenum_t *f = get(files + 1U);
+
+	to[n] = from[C_TINY];
+	memset(&from[C_TINY], 0, sizeof(*from));
+	put(cells + 2U, from);
+	put_fixed(to);
+	f[F_TINY].cell = ADVFS_W64(advfs5_cell_addr(1, 1, n));
+	put(files + 1U, f);
+	good(__LINE__);
+	IN_FIXED(n, ADVFS5_CR_FILE, advfs5_file_t, r->nlink = ADVFS_W32(9));
+}
+
+static void
+root_nlink(void)
+{
+	IN_CELL(C_ROOT, ADVFS5_CR_FILE, advfs5_file_t, r->nlink = 0);
+}
+
+/* The only name of a folder is from an older file.  The number of links is what
+ * is left without that name. */
+static void
+no_way_in(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	entry(h, 5)->reuse = ADVFS_W32(REUSE - 1U);
+	put(root, h);
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->nlink = ADVFS_W32(1));
+}
+
+/* What only -y repairs, and nothing is lost by it */
+static void
+files_test(void)
+{
+	static void (*const make[])(void) = {
+		files_map, cells_map, blks, nlink, tiny_size, folder_size,
+		parent, name_file, name_reuse, name_type, name_byte, name_dots,
+		folder_largest, fileset_files, work_named, work_folder,
+		work_reuse, work_none, work_twice, work_old, open_parent,
+		root_nlink, spoil_files, fixed_nlink,
+	};
+	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
+	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);
+	uint32_t i, k;
+	char cmd[1024];
+	int rc;
+
+	CHECK(mem != NULL && bad != NULL);
+	if (mem == NULL || bad == NULL)
+		return;
+	keep(mem, false);
+	for (i = 0; i < sizeof(make) / sizeof(make[0]); i++) {
+		if (make[i] == fixed_nlink && advfs5_cells_per_blk(bs) <=
+		    ADVFS5_FIXED_COUNT)
+			continue;
+		make[i]();
+		keep(bad, false);
+		refused(__LINE__, "-n", 4, "; \"fsck_advfs -y\" repairs that\n",
+		    bad);
+		refused(__LINE__, "-p", 4, "nothing was written; \"fsck_advfs "
+		    "-y\" repairs that\n", bad);
+		FSCK("-y", 1, " errors in files and folders were repaired.\n");
+		CHECK(strstr(out, "\nCLEAN: repaired\n") != NULL);
+		CHECK(strstr(out, "bitmap") == NULL);
+		good(__LINE__);
+		CHECK(run(ADVFSDB_PATH, "", "cat /folder/again") == 0 ||
+		    make[i] == open_parent || make[i] == work_twice ||
+		    make[i] == work_old);
+		keep(mem, true);
+	}
+	/* The names that were left out are really gone */
+	spoil_files();
+	FSCK("-y", 1, "14 errors in files and folders were repaired.\n");
+	CHECK(run(ADVFSDB_PATH, "", "ls /") == 0 &&
+	    strstr(out, "gone") == NULL && strstr(out, "tiny") != NULL);
+	CHECK(run(ADVFSDB_PATH, "", "ls /folder") == 0 &&
+	    strstr(out, "stale") == NULL && strstr(out, "again") != NULL);
+	CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0 &&
+	    strcmp(out, "hello") == 0);
+	CHECK(!has(path, "gone", 5) && !has(path, "stale", 6));
+	keep(mem, true);
+
+	/* After a replay, with leaks, and with a log that is damaged */
+	for (i = 0; i < 2U; i++) {
+		spoil_files();
+		log_tiny("HELLO");
+		if (i == 1)
+			spoil_log(1);
+		spoil_space(1U | 2U | 8U | 128U);
+		FSCK("-y", 1, i == 0 ? "the log was replayed.\n" :
+		    "A new log was made.");
+		CHECK(strstr(out, "errors in files and folders") != NULL);
+		good(__LINE__);
+		CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0 &&
+		    strcmp(out, "HELLO") == 0);
+		keep(mem, true);
+	}
+
+	/* Not together with an error that cannot be repaired.  A file without a
+	 * name needs its entry to be deleted. */
+	for (i = 0; i < 4U; i++) {
+		if (i == 0) {
+			spoil_files();
+			name_folder();
+		} else if (i == 1U) {
+			work_no_name();
+		} else if (i == 2U) {
+			no_way_in();
+		} else {
+			open_nowhere();
+		}
+		keep(bad, false);
+		refused(__LINE__, "-y", 4, "nothing was written, as", bad);
+		keep(mem, true);
+	}
+
+	/* A power cut at each write.  Another run does the rest. */
+	for (k = 1; bs == 4096U && k < 99U; k++) {
+		spoil_files();
+		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
+		    FAULT_PATH, k, FSCK_PATH);
+		rc = run(cmd, "-y", "");
+		CHECK(rc == 99 || rc == 1);
+		CHECK(check() == ADVFS_E_OK && res.nerr == 0 && res.nfix <= 14);
+		if (rc == 1)
+			break;
+		CHECK(run(FSCK_PATH, "-y", "") <= 1);
+		good(__LINE__);
+		keep(mem, true);
+	}
+	CHECK(bs != 4096U || (k > 10U && k < 99U));
+	keep(mem, true);
+	/* And lost, half written or destroyed blocks */
+	spoil_files();
+	mended = 14;
+	CHECK(lost_writes(__LINE__, "-y", NULL, "", -1) > 5U);
+	mended = 0;
+	CHECK(memcmp(on_disk(), "hello", 5) == 0);
+	keep(mem, true);
+	good(__LINE__);
+	free(mem);
+	free(bad);
 }
 
 static void
@@ -3619,6 +3814,7 @@ main(void)
 		secrets();
 		spares();
 		space();
+		files_test();
 		lost_log();
 		log_tiny("order");
 		leaked();
