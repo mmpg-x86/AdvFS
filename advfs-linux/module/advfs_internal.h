@@ -353,10 +353,13 @@ struct advfs_volume {
 /* Mount options stored in fs_context */
 struct advfs_mount_opts {
 	char *volume_paths;		/* colon-separated: "/dev/sdb1:/dev/sdc1" */
+	char *fileset;			/* of a Tru64 domain */
 	bool norecovery;		/* leave the log alone */
 	int  discard;			/* -1: not given */
 	unsigned int quota;		/* QTYPE_MASK_USR, _GRP */
 	bool quota_set;
+	bool filled;			/* advfs_fill_super() was called */
+	int	format;			/* what the user says it is, 0: nothing */
 };
 
 struct advfs_sb_info {
@@ -819,9 +822,9 @@ void advfs_stat_times(advfs_fs_stat_t *fst, struct timespec64 atime,
     struct timespec64 mtime, struct timespec64 ctime);
 struct inode *advfs_alloc_inode(struct super_block *sb);
 void advfs_shutdown(struct super_block *sb);
-struct file *advfs_open_volume(struct advfs_sb_info *sbi, const char *path,
+struct file *advfs_open_volume(struct super_block *sb, const char *path,
     blk_mode_t mode);
-void advfs_close_volume(struct advfs_sb_info *sbi, struct file *bdev_file);
+void advfs_close_volume(struct super_block *sb, struct file *bdev_file);
 void advfs_note_dio_align(struct advfs_sb_info *sbi,
     struct block_device *bdev);
 void advfs_free_inode(struct inode *inode);
@@ -1132,5 +1135,32 @@ extern const struct iomap_ops advfs_iomap_ops;
 #endif
 int advfs_writepages(struct address_space *mapping,
     struct writeback_control *wbc);
+
+/* The callback that iomap gets in place of iomap_ops since 7.4 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+typedef iomap_iter_next_fn advfs_iomap_cb_t;
+#else
+typedef const struct iomap_ops *advfs_iomap_cb_t;
+#endif
+int advfs_iomap_read_folio(struct folio *folio, advfs_iomap_cb_t cb);
+void advfs_iomap_readahead(struct readahead_control *rac, advfs_iomap_cb_t cb,
+    bool many_volumes);
+
+static inline bool advfs_inode_is_new(struct inode *inode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+	return inode_state_read_once(inode) & I_NEW;
+#else
+	return inode->i_state & I_NEW;
+#endif
+}
+
+/* advfs_tru64.c */
+int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc);
+int advfs_tru64_select(struct fs_context *fc, const char *name);
+bool advfs_tru64_sb(struct super_block *sb);
+void advfs_tru64_kill_sb(struct super_block *sb);
+int advfs_tru64_init(void);
+void advfs_tru64_exit(void);
 
 #endif /* _ADVFS_INTERNAL_H_ */

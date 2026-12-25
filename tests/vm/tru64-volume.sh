@@ -26,11 +26,41 @@ fresh() { dd if=/dev/zero of=$D bs=1M count=1 conv=fsync status=none; }
 fresh
 refused "an empty disk" "no AdvFS volume"
 magic $((16 * 512 + 1372))
-refused "a volume of Tru64" "written by Tru64"
-# What is left of a Tru64 volume does not matter to one of ours
+refused "a volume of Tru64" "unknown version"
+mount -t advfs -o format=linux $D $M 2>/dev/null &&
+	{ echo "FAIL: Tru64 was mounted as ours"; umount $M; bad=$((bad + 1)); }
+# With both signatures it can be a volume of Tru64 on a disk that was ours before,
+# so nothing may be written to it until the user says that it is ours.
 /opt/advfs/mkfs_advfs -F -f default $D > /dev/null || exit 1
+mounts() { # what, options
+	if mount -t advfs ${2:+-o "$2"} $D $M; then umount $M; else
+		echo "FAIL: $1, options '$2'"; bad=$((bad + 1)); fi
+}
+not() { # what, options
+	mount -t advfs -o "$2" $D $M 2>/dev/null || return 0
+	echo "FAIL: $1 was mounted with $2"; umount $M; bad=$((bad + 1))
+}
+sum() { dd if=$D bs=1M count=64 iflag=direct status=none | md5sum; }
+mount -t advfs $D $M && echo content > $M/file && umount $M || exit 1
 magic $((16 * 512 + 1372))
-if mount -t advfs $D $M; then umount $M; else echo "FAIL: ours"; bad=$((bad + 1)); fi
+before=$(sum)
+refused "a volume with both signatures" "signature of Tru64 and also"
+not "ours" fileset=default
+not "ours" format=tru64
+[ "$before" = "$(sum)" ] || { echo "FAIL: a refused mount has written"; bad=$((bad + 1)); }
+if mount -t advfs -o format=linux $D $M; then
+	[ "$(cat $M/file)" = content ] && echo more >> $M/file ||
+		{ echo "FAIL: the content of ours"; bad=$((bad + 1)); }
+	umount $M
+else
+	echo "FAIL: ours with format=linux"; bad=$((bad + 1))
+fi
+# Only ours
+dd if=/dev/zero of=$D bs=1 seek=$((16 * 512 + 1372)) count=4 conv=notrunc,fsync status=none
+not "ours" fileset=default
+not "ours" format=tru64
+mounts "ours" ""
+mounts "ours" format=linux
 dd if=/dev/zero of=$D bs=1 seek=$((16 * 8192)) count=64 conv=notrunc,fsync status=none
 refused "a damaged volume" "domain root validation failed"
 fresh
