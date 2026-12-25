@@ -74,7 +74,8 @@ per path, including `/`, `/.tags` and the quota files:
 
 - `type` is `d`, `f`, `l`, `b`, `c`, `p` or `s`.
 - `mode` is the permission bits as four octal digits.
-- `mtime` is `sec.usec`.
+- `mtime` is `sec.nsec`: the fields that are named for microseconds in
+  `ods_tru64.h` have nanoseconds.
 - The next field is `major:minor` for `b` and `c`, the target for `l`, and
   empty otherwise.
 - `md5` is the checksum of the content of a regular file, empty otherwise.
