@@ -306,8 +306,8 @@ static const struct iomap_dio_ops advfs_dio_write_ops = {
 /* Does the file have blocks for all of the range? */
 static bool advfs_range_mapped(struct inode *inode, loff_t pos, size_t count)
 {
-	uint32_t fob = (uint32_t)(pos / ADVFS_PGSZ);
-	uint32_t last = (uint32_t)((pos + count - 1) / ADVFS_PGSZ);
+	advfs_fob_t fob = pos / ADVFS_PGSZ;
+	advfs_fob_t last = (pos + count - 1) / ADVFS_PGSZ;
 	const struct advfs_xt_map *map;
 	uint32_t i;
 
@@ -315,7 +315,7 @@ static bool advfs_range_mapped(struct inode *inode, loff_t pos, size_t count)
 	map = rcu_dereference(ADVFS_I(inode)->xt);
 	i = map ? advfs_xt_behind(map, fob) : 0;
 	while (i && i < map->count && fob <= last &&
-	    advfs_vdblk_mapped(map->e[i - 1].vdBlk))
+	    advfs_blk_mapped(map->e[i - 1].vdBlk))
 		fob = READ_ONCE(map->e[i++].bfPage);
 	rcu_read_unlock();
 	return fob > last;
@@ -615,8 +615,8 @@ int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 /* Give the range blocks with zeros in them where it has none */
 static int advfs_fill_range(struct inode *inode, loff_t offset, loff_t len)
 {
-	uint32_t fob = (uint32_t)(offset / ADVFS_PGSZ);
-	uint32_t last = (uint32_t)((offset + len - 1) / ADVFS_PGSZ);
+	advfs_fob_t fob = offset / ADVFS_PGSZ;
+	advfs_fob_t last = (offset + len - 1) / ADVFS_PGSZ;
 
 	while (fob <= last) {
 		int n = advfs_extent_fill(inode, fob, last - fob + 1, NULL,
@@ -708,8 +708,8 @@ static int advfs_shift_range(struct inode *inode, int mode, loff_t offset,
 {
 	bool insert = mode & FALLOC_FL_INSERT_RANGE;
 	loff_t size = i_size_read(inode);
-	uint32_t first = offset / ADVFS_PGSZ;
-	uint32_t pages = len / ADVFS_PGSZ;
+	advfs_fob_t first = offset / ADVFS_PGSZ;
+	advfs_fob_t pages = len / ADVFS_PGSZ;
 	bool done;
 	int err;
 

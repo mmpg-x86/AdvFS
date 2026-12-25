@@ -41,7 +41,7 @@ static_assert(sizeof(struct advfs_balance_info) == 4,
 
 static int
 advfs_write_bdev_page(struct super_block *sb, struct block_device *bdev,
-    uint32_t advfs_blk, const void *data, size_t len)
+    advfs_blk_t advfs_blk, const void *data, size_t len)
 {
 	uint32_t blksz = ADVFS_BH_SIZE;
 	uint32_t ratio = ADVFS_PGSZ / blksz;	/* sub-blocks per AdvFS page */
@@ -1159,7 +1159,8 @@ static uint32_t advfs_fsmap_some(struct advfs_sb_info *sbi, uint32_t *dev,
 	uint32_t n = 0;
 
 	for (;;) {
-		uint32_t want = *dev, pos, end, start, count;
+		uint64_t pos, end, start, count;
+		uint32_t want = *dev;
 		struct advfs_volume *vol = advfs_fsmap_volume(sbi, dev);
 		bool is_free = false;
 
@@ -1186,13 +1187,13 @@ static uint32_t advfs_fsmap_some(struct advfs_sb_info *sbi, uint32_t *dev,
 			is_free = start <= pos;
 			end = is_free ? min(start + count, end) : start;
 		}
-		*low = (uint64_t)end * ADVFS_PGSZ;
+		*low = end * ADVFS_PGSZ;
 		recs[n++] = (struct fsmap) {
 			.fmr_device = *dev,
 			.fmr_flags = FMR_OF_SPECIAL_OWNER,
-			.fmr_physical = (uint64_t)pos * ADVFS_PGSZ,
+			.fmr_physical = pos * ADVFS_PGSZ,
 			.fmr_owner = is_free ? FMR_OWN_FREE : FMR_OWN_UNKNOWN,
-			.fmr_length = (uint64_t)(end - pos) * ADVFS_PGSZ,
+			.fmr_length = (end - pos) * ADVFS_PGSZ,
 		};
 	}
 	*last = true;
@@ -1421,7 +1422,7 @@ static long advfs_ioctl_defrag(struct file *file,
 	if (check_add_overflow(info.start, info.len, &end))
 		end = U64_MAX;
 	end = min_t(uint64_t, end / ADVFS_PGSZ + !!(end % ADVFS_PGSZ),
-	    U32_MAX);
+	    ADVFS_FOB_DISK_MAX);
 	if (info.start / ADVFS_PGSZ >= end)
 		return -EINVAL;
 

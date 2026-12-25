@@ -99,7 +99,7 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 				continue;
 			have_sbm = true;
 			reserved += advfs_vol_reserve(vol);
-			total_blks += (uint64_t)vol->total_clusters *
+			total_blks += vol->total_clusters *
 			    vol->stg_cluster / (ADVFS_PGSZ / 512);
 			{
 				int64_t free_c =
@@ -553,7 +553,7 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 
 		/* Init SBM for this volume */
 		if (vol->sbm_blk && vol->sbm_pg_count) {
-			uint32_t real_clusters;
+			uint64_t real_clusters;
 
 			err = advfs_sbm_init(vol);
 			if (err) {
@@ -563,10 +563,10 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 				break;
 			}
 
-			real_clusters = min_t(uint64_t, U32_MAX,
-			    bdev_nr_bytes(bdev) / ADVFS_PGSZ);
+			real_clusters = (uint64_t)bdev_nr_bytes(bdev) /
+			    ADVFS_PGSZ;
 			if (vol->total_clusters > real_clusters) {
-				uint32_t used = vol->total_clusters -
+				uint64_t used = vol->total_clusters -
 				    atomic64_read(&vol->free_clusters);
 
 				vol->total_clusters = real_clusters;
@@ -576,8 +576,8 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 			}
 		}
 
-		advfs_info(sb, "volume %u (%s): BMT pages=%u SBM=%u "
-		    "clusters=%lld/%u\n",
+		advfs_info(sb, "volume %u (%s): BMT pages=%u SBM=%llu "
+		    "clusters=%lld/%llu\n",
 		    on_disk_vd_index, path, vol->bmt.pages, vol->sbm_blk,
 		    (long long)atomic64_read(&vol->free_clusters),
 		    vol->total_clusters);
@@ -766,7 +766,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* Page numbers are 32 bits wide on disk, and an extent map also holds
 	 * the number of the page behind the last one */
 	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
-	    (loff_t)U32_MAX * ADVFS_PGSZ);
+	    (loff_t)ADVFS_FOB_DISK_MAX * ADVFS_PGSZ);
 
 	/*
 	 * Read fake superblock page (block MSFS_FAKE_SB_BLK).
@@ -939,11 +939,11 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			goto err_close_volumes;
 		}
 		{
-			uint32_t td_blk = 0, bmt_blk = 0;
+			advfs_blk_t td_blk = 0, bmt_blk = 0;
 
 			advfs_meta_blk(&sbi->tagdir, 0, &td_blk);
 			advfs_meta_blk(&advfs_vol1(sbi)->bmt, 0, &bmt_blk);
-			advfs_info(sb, "tag directory: %u pages from block %u, BMT: %u pages from block %u\n",
+			advfs_info(sb, "tag directory: %u pages from block %llu, BMT: %u pages from block %llu\n",
 			    sbi->tagdir.pages, td_blk,
 			    advfs_vol1(sbi)->bmt.pages, bmt_blk);
 		}
@@ -960,7 +960,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				advfs_vol1(sbi)->sbm_pg_count = ADVFS_R32(
 				    xxr->firstXtnt.bsXA[1].bfPage);
 				advfs_info(sb,
-				    "RBMT cell 1: SBM vdBlk=%u, pages=%u\n",
+				    "RBMT cell 1: SBM vdBlk=%llu, pages=%u\n",
 				    advfs_vol1(sbi)->sbm_blk,
 				    advfs_vol1(sbi)->sbm_pg_count);
 			}
@@ -991,7 +991,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		struct advfs_volume *v1 = advfs_vol1(sbi);
 
 		if (v1->sbm_blk && v1->sbm_pg_count) {
-			uint32_t real_clusters;
+			uint64_t real_clusters;
 
 			err = advfs_sbm_init(v1);
 			if (err) {
@@ -1004,14 +1004,14 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			 * (review G3/G5). SBM may have more bits than
 			 * real clusters (padding to page boundary).
 			 */
-			real_clusters = min_t(uint64_t, U32_MAX,
-			    bdev_nr_bytes(v1->bdev) / ADVFS_PGSZ);
+			real_clusters = (uint64_t)bdev_nr_bytes(v1->bdev) /
+			    ADVFS_PGSZ;
 			if (v1->total_clusters > real_clusters) {
-				uint32_t used = v1->total_clusters -
+				uint64_t used = v1->total_clusters -
 				    atomic64_read(&v1->free_clusters);
 
 				advfs_info(sb,
-				    "SBM has %u clusters, volume has %u"
+				    "SBM has %llu clusters, volume has %llu"
 				    " — capping\n",
 				    v1->total_clusters, real_clusters);
 				v1->total_clusters = real_clusters;
@@ -1019,7 +1019,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				    (used < real_clusters) ?
 				    real_clusters - used : 0);
 			}
-			advfs_info(sb, "SBM: %u total, %lld free clusters\n",
+			advfs_info(sb, "SBM: %llu total, %lld free clusters\n",
 			    v1->total_clusters,
 			    (long long)atomic64_read(&v1->free_clusters));
 		}
@@ -1109,7 +1109,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			sbi->journal.failed = true;
 			sb->s_flags |= SB_RDONLY;
 		} else if (sbi->journal.active) {
-			advfs_info(sb, "log: %u pages at block %u\n",
+			advfs_info(sb, "log: %u pages at block %llu\n",
 			    sbi->journal.log_pg_count,
 			    sbi->journal.log_blk);
 
@@ -1496,7 +1496,6 @@ static int __init advfs_init(void)
 	int err;
 
 	BUILD_BUG_ON(sizeof(advfs_fs_stat_t) != 96);
-	BUILD_BUG_ON(sizeof(advfs_kern_extent_t) != 12);
 	/* FTX pin_page only handles 2:1 page:block ratio.  If
 	 * PAGE_SIZE != ADVFS_PGSZ/2, the merged buffer logic in
 	 * advfs_ftx_pin_page needs a loop over N sub-blocks. */
