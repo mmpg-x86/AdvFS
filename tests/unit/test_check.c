@@ -1271,6 +1271,101 @@ log_map(void)
 	CHECK(memcmp(&pg.bsMCA[cell], &was, sizeof(was)) == 0);
 }
 
+static bool
+allocated(uint32_t blk)
+{
+	advfs_sbm_page_t sbm;
+	uint32_t n = blk % ADVFS_SBM_BITS;
+
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_SBM, blk / ADVFS_SBM_BITS,
+	    &sbm) == ADVFS_E_OK);
+	return (ADVFS_R32(sbm.map[n / 32U]) >> (n % 32U)) & 1U;
+}
+
+/* The second file has three blocks from blk on, of which another has some, and
+ * nfree single blocks are free */
+static void
+share(uint32_t blk, uint32_t nfree)
+{
+	advfs_extent_rec_t *xr;
+	advfs_fs_stat_t *st;
+	advfs_bmt_page_t pg;
+	uint32_t b;
+
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	st = advfs_rec_find(&pg.bsMCA[1], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(xr != NULL && st != NULL);
+	if (xr == NULL || st == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(3);
+	st->advfs_st_size = (int64_t)ADVFS_W64(3 * ADVFS_PGSZ);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	for (b = 0; b < dom.vol[0].pgs; b++) {
+		if (!allocated(b) && (b % 2U == 0 || b < FAR ||
+		    b >= FAR + 2U * nfree))
+			CHECK(advfs_sbm_modify(&dom, 1, b, 1, true) ==
+			    ADVFS_E_OK);
+	}
+}
+
+static void
+shared_blocks(void)
+{
+	advfs_check_res_t res;
+	uint8_t page[ADVFS_PGSZ], now[ADVFS_PGSZ];
+	uint32_t nfree, vd, blk;
+	advfs_fs_stat_t *st;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+
+	for (nfree = 0; nfree < 2; nfree++) {
+		printf("== a shared block, %u blocks are free\n", nfree);
+		share(BLK + 1U, nfree);
+		res = check(true, true);
+		CHECK(res.nerr > 0 && res.nleft == 0 && res.nleak_left == 0);
+		CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+		CHECK(f.map.npages == 3 && f.map.nblks == 3);
+		CHECK(advfs_map_find(&f.map, 1, &vd, &blk) && blk != BLK + 2U);
+		/* In one piece if there is space, or only the shared one */
+		CHECK(advfs_map_find(&f.map, 0, &vd, &blk) &&
+		    (blk == BLK + 1U) == (nfree == 1));
+		advfs_file_close(&f);
+	}
+
+	/* Nothing is freed because the map of the first file is not complete */
+	printf("== a directory shares a block, no space for a copy\n");
+	share(BLK - 1U, 0);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	st = advfs_rec_find(&pg.bsMCA[1], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(st != NULL);
+	if (st != NULL)
+		st->advfs_st_mode = ADVFS_W32(S_IFDIR | 0755U);
+	pg.bsMCA[CHAIN].tag.num = 0;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_dom_read(&dom, 1, BLK, page) == ADVFS_E_OK);
+	res = check(true, true);
+	CHECK(res.nleft > 0 && res.fatal);
+	CHECK(advfs_dom_read(&dom, 1, BLK, now) == ADVFS_E_OK);
+	CHECK(memcmp(page, now, sizeof(page)) == 0);
+
+	printf("== blocks of the metadata, no space for a copy\n");
+	share(MSFS_RESERVED_BLKS, 0);
+	res = check(true, true);
+	CHECK(res.nerr > 0 && res.nleft == 0);
+	CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+	CHECK(f.map.npages == 3 && f.map.nblks < 3);
+	advfs_file_close(&f);
+}
+
 /* Ways to lose a file, of which only the reference to it is damaged */
 enum lose {
 	SLOT_ZERO, SLOTS_ZERO, SLOT_OTHER, SLOT_NOWHERE, CELL_TAG,
@@ -1336,17 +1431,6 @@ lose(enum lose how)
 	CHECK(advfs_tag_write(&dom, FIRST, &rec) == ADVFS_E_OK);
 	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 	    ADVFS_E_OK);
-}
-
-static bool
-allocated(uint32_t blk)
-{
-	advfs_sbm_page_t sbm;
-	uint32_t n = blk % ADVFS_SBM_BITS;
-
-	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_SBM, blk / ADVFS_SBM_BITS,
-	    &sbm) == ADVFS_E_OK);
-	return (ADVFS_R32(sbm.map[n / 32U]) >> (n % 32U)) & 1U;
 }
 
 /*
@@ -1566,6 +1650,7 @@ main(void)
 	others(40);
 
 	lost_files();
+	shared_blocks();
 
 	printf("== an extent map with pages out of order\n");
 	fill();

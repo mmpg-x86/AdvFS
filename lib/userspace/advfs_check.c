@@ -107,6 +107,8 @@ struct ck {
 	bool		 owners;	/* all mcells in use are claimed */
 	bool		 home_names;	/* home_named is set */
 	bool		 maps;		/* those of the volumes are set */
+	bool		 crowded;	/* no space to separate shared blocks */
+	bool		 hold;		/* only report */
 	bool		 nomem;
 	uint32_t	 round;
 	uint32_t	 rfixed, rerr, rleak;	/* of this round */
@@ -199,6 +201,7 @@ prob(struct ck *ck, enum sev sev, const char *fmt, ...)
 		fix = ck->opt->fix_safe;
 	else if (sev == RISK)
 		fix = ck->opt->fix_all;
+	fix = fix && !ck->hold;
 	if (fix) {
 		const struct failed *f = failed_find(ck, ck->msg);
 
@@ -3098,41 +3101,95 @@ file_end(const advfs_file_t *f)
 	return n < UINT32_MAX ? (uint32_t)n : UINT32_MAX;
 }
 
+/* Allocate the first free blocks from *from on, up to max of them */
+static int
+blocks_some(struct ck *ck, uint32_t vd, uint32_t max, uint32_t *from,
+    uint32_t *blk, uint32_t *cnt)
+{
+	struct volst *v = vol_st(ck, vd);
+	uint32_t b = *from, n;
+
+	while (b < v->pgs && (bit_get(v->used, b) || bit_get(v->sbm, b)))
+		b++;
+	for (n = 0; n < max && n < v->pgs - b && !bit_get(v->used, b + n) &&
+	    !bit_get(v->sbm, b + n); n++) {
+		bit_set(v->used, b + n);
+		bit_set(v->sbm, b + n);
+	}
+	if (n == 0)
+		return ADVFS_E_NOENT;
+	claim_note(ck, vd, b, n, NULL, false);
+	*blk = b;
+	*cnt = n;
+	*from = b + n;
+	return advfs_sbm_modify(ck->dom, vd, b, n, true);
+}
+
+/* Whether the volume has cnt free blocks */
+static bool
+blocks_left(const struct volst *v, uint32_t cnt)
+{
+	uint32_t b;
+
+	for (b = MIN_DATA_BLK; v->sbm != NULL && b < v->pgs && cnt > 0; b++) {
+		if (!bit_get(v->used, b) && !bit_get(v->sbm, b))
+			cnt--;
+	}
+	return cnt == 0;
+}
+
+enum { DUP_NONE, DUP_FILE, DUP_META };
+
+/* Whether a block has an owner already, and what */
+static int
+dup_kind(const struct volst *s, const uint8_t *seen, uint32_t blk)
+{
+	if (!bit_get(s->dup, blk) || !bit_get(seen, blk))
+		return DUP_NONE;
+	return bit_get(s->rsv, blk) ? DUP_META : DUP_FILE;
+}
+
 /*
- * Make holes where the blocks of a run have another owner.  The runs that the
- * file had before are still there, for the caller.
+ * Copy only the blocks of a run that another file has, to wherever there is
+ * space.  What is in a block of the metadata is not from this file, so that
+ * becomes a hole.  The runs that the file had before are still there, for the
+ * caller.
  */
 static int
-dup_cut(advfs_file_t *f, uint32_t r, const struct volst *s,
-    const uint8_t *seen)
+dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
+    const uint8_t *seen, bool raw)
 {
 	const advfs_run_t x = f->map.run[r];
-	uint32_t i, n = 0, tail = f->map.nrun - r - 1U;
-	bool clash, prev = false;
+	uint32_t i, k, n, m, to, from = MIN_DATA_BLK;
+	uint32_t tail = f->map.nrun - r - 1U;
 	advfs_run_t *run;
+	int kind, rc = ADVFS_E_OK;
 
-	for (i = 0; i < x.cnt; i++) {
-		clash = bit_get(s->dup, x.blk + i) && bit_get(seen, x.blk + i);
-		if (i == 0 || clash != prev)
-			n++;
-		prev = clash;
-	}
-	run = malloc((r + n + tail) * sizeof(*run));
+	run = malloc(((size_t)r + x.cnt + tail) * sizeof(*run));
 	if (run == NULL)
 		return ADVFS_E_NOMEM;
 	memcpy(run, f->map.run, r * sizeof(*run));
-	memcpy(&run[r + n], &f->map.run[r + 1U], tail * sizeof(*run));
-	for (i = 0, n = r; i < x.cnt; i++) {
-		clash = bit_get(s->dup, x.blk + i) && bit_get(seen, x.blk + i);
-		if (i == 0 || clash != prev) {
-			run[n] = x;
-			run[n].page = x.page + i;
-			run[n].blk = clash ? ADVFS_XTNT_TERM : x.blk + i;
-			run[n++].cnt = 0;
-		}
-		run[n - 1U].cnt++;
-		prev = clash;
+	for (i = 0, n = r; i < x.cnt && rc == ADVFS_E_OK; i += m, n++) {
+		kind = dup_kind(s, seen, x.blk + i);
+		for (m = 1; i + m < x.cnt &&
+		    dup_kind(s, seen, x.blk + i + m) == kind; m++)
+			;
+		to = kind == DUP_META ? ADVFS_XTNT_TERM : x.blk + i;
+		if (kind == DUP_FILE)
+			rc = blocks_some(ck, x.vd, m, &from, &to, &m);
+		for (k = 0; kind == DUP_FILE && k < m && rc == ADVFS_E_OK; k++)
+			rc = advfs_dom_copy(ck->dom, x.vd, x.blk + i + k,
+			    to + k, raw);
+		run[n] = x;
+		run[n].page = x.page + i;
+		run[n].blk = to;
+		run[n].cnt = m;
 	}
+	if (rc != ADVFS_E_OK) {
+		free(run);
+		return rc;
+	}
+	memcpy(&run[n], &f->map.run[r + 1U], tail * sizeof(*run));
 	f->map.run = run;
 	f->map.nrun = f->map.nrun_alloc = n + tail;
 	return ADVFS_E_OK;
@@ -3140,8 +3197,8 @@ dup_cut(advfs_file_t *f, uint32_t r, const struct volst *s,
 
 /*
  * Look at the blocks of a run.  If one of them has an owner already, the file
- * gets a copy of the run, or without space for that, holes in it.  Returns
- * the number of runs that it is now.
+ * gets a copy of the run, or without enough space in one piece, of these
+ * blocks.  Returns the number of runs that it is now.
  */
 static uint32_t
 dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
@@ -3153,11 +3210,21 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	const bool dir = ck->tag[f->tag.num].state == T_DIR;
 	bool clash = false, cut = false;
 	advfs_run_t *old = f->map.run;
-	uint32_t b, to = 0, nrun = f->map.nrun;
+	uint32_t b, to = 0, nrun = f->map.nrun, need = 0;
 	int rc;
 
-	for (b = x.blk; b < x.blk + x.cnt; b++)
-		clash = clash || (bit_get(s->dup, b) && bit_get(seen, b));
+	for (b = x.blk; b < x.blk + x.cnt; b++) {
+		clash = clash || dup_kind(s, seen, b) != DUP_NONE;
+		need += dup_kind(s, seen, b) == DUP_FILE;
+	}
+	if (clash && f->map.err == ADVFS_MAP_OK && !blocks_left(s, need)) {
+		/* The leaks can be enough for the next round */
+		(void)prob(ck, NOFIX, "tag %u: some of the blocks %u-%u at "
+		    "page %u have another owner, and there is no space for a "
+		    "copy", f->tag.num, x.blk, x.blk + x.cnt - 1U, x.page);
+		ck->crowded = true;
+		clash = false;
+	}
 	/* What was not read of a map would be lost if it was written */
 	if (clash && prob(ck, f->map.err == ADVFS_MAP_OK ? RISK : NOFIX,
 	    "tag %u: some of the blocks %u-%u at page "
@@ -3165,10 +3232,8 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	    x.page)) {
 		rc = blocks_alloc(ck, x.vd, x.cnt, &to);
 		if (rc == ADVFS_E_NOENT) {
-			fprintf(ck->opt->out, "        no space for a copy, "
-			    "tag %u gets a hole instead\n", f->tag.num);
 			cut = true;
-			rc = dup_cut(f, r, s, seen);
+			rc = dup_pieces(ck, f, r, s, seen, !dir);
 		} else {
 			for (b = 0; b < x.cnt && rc == ADVFS_E_OK; b++)
 				rc = advfs_dom_copy(ck->dom, x.vd, x.blk + b,
@@ -4042,6 +4107,7 @@ round_init(struct ck *ck)
 	ck->rfixed = ck->rerr = ck->rleak = 0;
 	ck->nkinds = 0;
 	ck->incomplete = ck->owners = ck->home_names = ck->maps = false;
+	ck->crowded = false;
 	ck->lost_found = ck->nbehind = 0;
 	ck->res->fatal = ck->res->missing_vol = false;
 	ck->res->nfiles = ck->res->ndirs = ck->res->nother = 0;
@@ -4120,7 +4186,10 @@ check_round(struct ck *ck)
 	check_lost(ck);
 	ck->owners = !ck->incomplete;
 	check_dups(ck);
+	/* A repair of a directory could write to a block of another file */
+	ck->hold = ck->crowded;
 	check_tree(ck);
+	ck->hold = false;
 	check_rbmt_free(ck);
 	check_bmt_free(ck);
 	check_tag_free(ck);
@@ -4186,6 +4255,9 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 			break;
 		}
 	}
+	/* The repairs, and the replay, are not only in blocks of their own */
+	if (ck.crowded && o.fix_all)
+		res->fatal = true;
 	while (ck.nfailed > 0)
 		free(ck.failed[--ck.nfailed].msg);
 	free(ck.failed);
