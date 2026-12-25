@@ -83,15 +83,21 @@ Format version 5 has its own magic number in the superblock.  The tools cannot
 read it, and nothing makes volumes of version 5 yet.
 
 `fsck_advfs`, in every mode, and `advfs-replay`, with every command, refuse a
-volume of version 5 or newer and change nothing:
-`<volume>: this volume has version 5 of the format, or a newer one, which these
-tools do not know; nothing was changed`.  `fsck_advfs` exits with 8,
-`advfs-replay` with 1.  A volume is refused if
+volume of version 5 or newer and change nothing.  `fsck_advfs` exits with 8,
+`advfs-replay` with 1.  The superblock has a magic number at its start, and a
+second old one further on.  A volume is refused if
 
-- the superblock has the magic number of version 5,
-- or it has the old magic number, a version above 4 and the right checksum,
-- or both magic numbers of the superblock are gone and block 24 has a copy of a
-  superblock of version 5.
+- the first magic number is that of version 5,
+- or it is the old one, the version is above 4 and the checksum is right,
+- or it is neither of the two and block 24 has a copy of a superblock of
+  version 5.  The second magic number does not matter here.
+
+In the first two cases the message is
+`<volume>: this volume has version 5 of the format, or a newer one, which these
+tools do not know; nothing was changed`.  In the last one it is
+`<volume>: the superblock is damaged, and there is a copy of one of version 5:
+the volume has version 5 of the format, which these tools do not know, or
+version 4 and its change to version 5 was interrupted; nothing was changed`.
 
 A change to version 5 writes that copy first.  If it is interrupted before the
 new superblock is written, the volume is still one of version 4 and is
@@ -104,8 +110,8 @@ version is not known` and exits with 1.  `advfsdb` does not refuse the volume.
 It reads it as one of version 4, so what it shows can be wrong.  It has no
 command that writes.
 
-Limit: if a change to version 5 was interrupted, and both magic numbers of the
-old superblock are damaged later, the volume is refused, although it is still
+Limit: if a change to version 5 was interrupted, and the first magic number of
+the old superblock is damaged later, the volume is refused, although it is still
 one of version 4.
 
 ## Limits

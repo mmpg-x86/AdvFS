@@ -1057,19 +1057,90 @@ test_cut(void)
 	}
 }
 
+/* A file of 40 pages, each with a run of its own from block LONG on, has them
+ * in LONG_CELLS mcells behind the first one.  A new map needs only two. */
+#define LONG		(BLK + 200U)
+#define LONG_CELLS	8U
+
+/*
+ * Give the file of add_file() with that tag, in mcell cell, such a map.  The
+ * chain goes to and fro between the BMT pages p[0] and p[1].
+ */
+static int
+make_long(advfs_dom_t *dom, uint32_t cell, uint32_t tag, const uint32_t p[2])
+{
+	uint8_t page[ADVFS_PGSZ];
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_mcell_t *mc;
+	uint32_t i, k, n, off;
+	int rc = 0;
+
+	for (i = 0; i < 40; i++) {
+		memset(page, (int)('0' + i), sizeof(page));
+		rc |= advfs_dom_write(dom, 1, LONG + 2U * i, page);
+		rc |= advfs_sbm_modify(dom, 1, LONG + 2U * i, 1, true);
+	}
+	rc |= advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[cell], ADVFS_BSR_XTNTS, sizeof(*xr),
+	    NULL);
+	if (xr == NULL)
+		return ADVFS_E_CORRUPT;
+	xr->firstXtnt.mcellCnt = ADVFS_W16(1U + LONG_CELLS);
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(LONG);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(1);
+	xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(LONG + 2U);
+	xr->chainVdIndex = ADVFS_W32(1);
+	xr->chainMCId.page = p[0] & 0x7ffffffU;
+	xr->chainMCId.cell = 4;
+	rc |= advfs_rsv_write(dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	for (i = 2, k = 0; k < LONG_CELLS; k++) {
+		rc |= advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, p[k % 2U], &pg);
+		mc = &pg.bsMCA[4U + k];
+		memset(mc, 0, sizeof(*mc));
+		mc->tag.num = ADVFS_W32(tag);
+		mc->tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+		mc->linkSegment = ADVFS_W16((uint16_t)(k + 1U));
+		if (k + 1U < LONG_CELLS) {
+			mc->nextVdIndex = ADVFS_W16(1);
+			mc->nextMCId.page = p[(k + 1U) % 2U] & 0x7ffffffU;
+			mc->nextMCId.cell = (5U + k) & 0x1fU;
+		}
+		off = 0;
+		xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+		xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+		for (n = 0; n < 5 && i < 40; n++, i++) {
+			xx->bsXA[n].bfPage = ADVFS_W32(i);
+			xx->bsXA[n].vdBlk = ADVFS_W32(LONG + 2U * i);
+		}
+		if (i == 40) {
+			xx->bsXA[n].bfPage = ADVFS_W32(i);
+			xx->bsXA[n++].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		}
+		xx->xCnt = ADVFS_W16((uint16_t)n);
+		rc |= advfs_rsv_write(dom, 1, ADVFS_RSV_BMT, p[k % 2U], &pg);
+	}
+	return rc;
+}
+
 /*
  * Two files with the same blocks, and not enough space for a copy in one
  * piece, so that the map of the second one needs another mcell.  That is not
  * on the same page as its first one.  k: 0 all blocks of the second file,
  * 1 some in the middle, 2 it has another mcell already, 3 one block is of the
- * metadata.
+ * metadata, 4 and more: it has a map from make_long(), 9: which also has one
+ * block twice, 10 and 11: without the numbers of the volumes, as in old ones.
  */
 static bool
 make_shared(const char *image, uint32_t k)
 {
 	static const char *const names[] = { "one", "two" };
 	static const uint32_t tags[] = { 10, 11 };
-	const uint32_t blk = BLK + 60U;
+	static const uint32_t pages[][2] = { { 3, PAGE }, { PAGE, 3 },
+	    { 3, 3 }, { 3, 4 }, { 1, 5 }, { 4, 3 }, { 5, 1 },
+	    { 3, PAGE } };
+	const uint32_t blk = k < 4 ? BLK + 60U : LONG + 40U;
 	uint8_t page[ADVFS_PGSZ];
 	advfs_extent_rec_t *xr;
 	advfs_xtra_xt_t *xx;
@@ -1088,7 +1159,8 @@ make_shared(const char *image, uint32_t k)
 	meta = advfs_dom_vol(&dom, 1)->rsv[ADVFS_RSV_SBM].run[0].blk;
 	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 4 * ADVFS_PGSZ, "", true);
 	rc |= add_file(&dom, 1, 11, S_IFREG | 0644U,
-	    (k == 2 ? 5 : k == 3 ? 6 : 4) * ADVFS_PGSZ, "", true);
+	    (k == 2 ? 5 : k == 3 ? 6 : k > 3 ? 40 : 4) * ADVFS_PGSZ, "",
+	    true);
 	rc |= add_names(&dom, names, tags, 2);
 	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 2, false);
 	rc |= advfs_sbm_modify(&dom, 1, blk, 8, true);
@@ -1096,8 +1168,34 @@ make_shared(const char *image, uint32_t k)
 		memset(page, (int)('a' + i), sizeof(page));
 		rc |= advfs_dom_write(&dom, 1, blk + i, page);
 	}
+	if (k > 3)
+		rc |= make_long(&dom, 1, 11, pages[k - 4U]);
+	if (k == 9) {
+		/* Page 26 is the last one of the fifth mcell */
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
+		xx = advfs_rec_find(&pg.bsMCA[8], ADVFS_BSR_XTRA_XTNTS,
+		    sizeof(*xx), NULL);
+		if (xx == NULL)
+			return false;
+		xx->bsXA[4].vdBlk = ADVFS_W32(LONG + 20U);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
+		rc |= advfs_sbm_modify(&dom, 1, LONG + 52U, 1, false);
+	}
+	for (i = 0; k >= 10 && i < LONG_CELLS; i++) {
+		b = pages[k - 4U][i % 2U];
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, b, &pg);
+		pg.bsMCA[4U + i].nextVdIndex = 0;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, b, &pg);
+	}
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
-	for (i = 0; i < 2; i++) {
+	if (k >= 10) {
+		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		if (xr == NULL)
+			return false;
+		xr->chainVdIndex = 0;
+	}
+	for (i = 0; i < (k > 3 ? 1U : 2U); i++) {
 		xr = advfs_rec_find(&pg.bsMCA[i], ADVFS_BSR_XTNTS, sizeof(*xr),
 		    NULL);
 		if (xr == NULL)
@@ -1147,6 +1245,9 @@ make_shared(const char *image, uint32_t k)
 		    b / ADVFS_SBM_BITS, &vd, &sb) ||
 		    advfs_dom_read(&dom, vd, sb, &sbm) != ADVFS_E_OK)
 			return false;
+		/* Nothing may look like the rest of that extent */
+		if (k == 9 && b == LONG + 21U)
+			continue;
 		i = b % ADVFS_SBM_BITS;
 		if (!(ADVFS_R32(sbm.map[i / 32U]) & (1U << (i % 32U))) &&
 		    (b < BLK + 100U || b > BLK + 140U || b % 4U != 0))
@@ -1167,7 +1268,7 @@ test_cut_shared(void)
 	bool hit;
 	int rc;
 
-	for (k = 0; k < 4; k++) {
+	for (k = 0; k < 12; k++) {
 		printf("== the separation of shared blocks ends half way, %u\n",
 		    k);
 		CHECK(make_shared("d.img", k));
@@ -1190,6 +1291,197 @@ test_cut_shared(void)
 		}
 		CHECK(n > 6 && n < 200);
 	}
+}
+
+/*
+ * A map from make_long() with a damaged extent.  The repair leaves out what is
+ * behind it, so the next run can find an old mcell that has more than the new
+ * map, but cannot be put back.
+ */
+static void
+test_cut_damaged(void)
+{
+	static const char *const names[] = { "long" };
+	static const uint32_t tags[] = { 10 };
+	/* All mcells on one page but the first, on two, and all on one */
+	static const uint32_t pages[][2] = { { 3, 3 }, { 3, 4 },
+	    { PAGE, PAGE } };
+	/* The mcell, its extent, and the page it gets.  0: also no block */
+	static const uint32_t bad[][3] = { { 2, 3, 0 }, { 7, 2, 0 },
+	    { 3, 0, 1 } };
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t j, k, n, i, at;
+	bool hit;
+	int rc;
+
+	for (j = 0; j < 9; j++) {
+		k = j / 3U;
+		i = j % 3U;
+		printf("== the repair of a damaged map ends half way, %u\n",
+		    j);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
+		    "", true);
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+		rc |= make_long(&dom, 0, 10, pages[k]);
+		at = pages[k][bad[i][0] % 2U];
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, at, &pg);
+		xx = advfs_rec_find(&pg.bsMCA[4U + bad[i][0]],
+		    ADVFS_BSR_XTRA_XTNTS, sizeof(*xx), NULL);
+		CHECK(xx != NULL);
+		if (xx == NULL)
+			return;
+		xx->bsXA[bad[i][1]].bfPage = ADVFS_W32(bad[i][2]);
+		if (bad[i][2] == 0)
+			xx->bsXA[bad[i][1]].vdBlk = 0;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, at, &pg);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp d.img good.img") == 0);
+		CHECK(fsck("-y good.img") == 1);
+		CHECK(strstr(out, "out of order") != NULL);
+		CHECK(fsck("--strict good.img") == 0);
+		CHECK(sh("rm -rf q0 && mkdir q0") == 0);
+		CHECK(fsck("-S q0 good.img") == 0);
+		for (n = 1, hit = true; hit && n < 200; n++) {
+			CHECK(sh("cp d.img w.img") == 0);
+			rc = fault("FAULT_WRITE", n, "-y w.img", &hit);
+			CHECK(rc == (hit ? 99 : 1));
+			rc = fsck("-y w.img");
+			/* This mcell alone looks valid, so if the mcells in
+			 * front of it are gone, nothing says that it is the
+			 * damaged one: a known limit */
+			if (j == 5U && rc == 4) {
+				CHECK(strstr(out, "leaves out mcell") != NULL);
+				continue;
+			}
+			CHECK(rc <= 1);
+			CHECK(fsck("--strict w.img") == 0);
+			CHECK(sh("rm -rf q1 && mkdir q1") == 0);
+			CHECK(fsck("-S q1 w.img") == 0);
+			CHECK(sh("diff -r q0 q1") == 0);
+		}
+		CHECK(n > 3 && n < 200);
+	}
+}
+
+/*
+ * A directory with a hole, and with a map from make_long().  The safe repairs
+ * close the hole, so all behind it gets another place in the map.  If they end
+ * half way they must be able to go on, without a repair that is not safe.
+ */
+static void
+test_cut_dir(void)
+{
+	static const char *const names[] = { "sub", "file" };
+	static const char *const dots[] = { ".", "..", "in" };
+	static const uint32_t tags[] = { 11, 10 };
+	static const uint32_t dtags[] = { 11, ADVFS_TAG_ROOT, 12 };
+	static const uint32_t pages[][2] = { { 3, PAGE }, { PAGE, 3 },
+	    { 3, 4 } };
+	uint8_t page[ADVFS_PGSZ];
+	advfs_dir_block_t tr;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t k, n, i, cell;
+	uint16_t v16;
+	bool hit;
+	int rc;
+
+	for (k = 0; k < 3; k++) {
+		printf("== closing a hole of a directory ends half way, %u\n",
+		    k);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 5, "one\n", true);
+		nlink = 2;
+		in_dir = ADVFS_TAG_ROOT;
+		rc |= add_file(&dom, 1, 11, S_IFDIR | 0755U,
+		    40 * ADVFS_PGSZ, "", true);
+		nlink = 1;
+		in_dir = 0;
+		rc |= add_file(&dom, 2, 12, S_IFREG | 0644U, 5, "two\n", true);
+		rc |= add_names(&dom, names, tags, 2);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 11U, 1, false);
+		rc |= make_long(&dom, 1, 11, pages[k]);
+		for (i = 0; i < 40; i++) {
+			memset(page, 0, sizeof(page));
+			v16 = ADVFS_W16(ADVFS_DIR_USABLE_SZ);
+			memcpy(page + 4, &v16, 2);
+			memset(&tr, 0, sizeof(tr));
+			tr.largestFreeSpace = ADVFS_W32(ADVFS_DIR_USABLE_SZ);
+			tr.pageType = ADVFS_W32(ADVFS_DIR_PAGE_SEQ);
+			memcpy(page + ADVFS_DIR_BLOCK_OFF, &tr, sizeof(tr));
+			rc |= advfs_dom_write(&dom, 1, LONG + 2U * i, page);
+		}
+		rc |= add_names_at(&dom, LONG, dots, dtags, 2);
+		rc |= add_names_at(&dom, LONG + 60U, &dots[2], &dtags[2], 1);
+		/* Page 12 is the first one of the third mcell */
+		cell = 6;
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[k][0], &pg);
+		xx = advfs_rec_find(&pg.bsMCA[cell], ADVFS_BSR_XTRA_XTNTS,
+		    sizeof(*xx), NULL);
+		CHECK(xx != NULL);
+		if (xx == NULL)
+			return;
+		xx->bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[k][0],
+		    &pg);
+		rc |= advfs_sbm_modify(&dom, 1, LONG + 24U, 1, false);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp d.img good.img") == 0);
+		CHECK(fsck("-p good.img") == 1);
+		CHECK(strstr(out, "has 1 holes") != NULL);
+		CHECK(fsck("--strict good.img") == 0);
+		for (n = 1, hit = true; hit && n < 200; n++) {
+			CHECK(sh("cp d.img w.img") == 0);
+			rc = fault("FAULT_WRITE", n, "-p w.img", &hit);
+			CHECK(rc == (hit ? 99 : 1));
+			CHECK(fsck("-p w.img") <= 1);
+			CHECK(fsck("--strict w.img") == 0);
+			CHECK(sh("rm -rf sh && mkdir sh") == 0);
+			CHECK(fsck("-S sh w.img") == 0);
+			CHECK(sh("cat sh/file sh/sub/in | tr -d '\\0'") == 0 &&
+			    strcmp(out, "one\ntwo\n") == 0);
+		}
+		printf("%u writes\n", n - 2U);
+		CHECK(n > 3 && n < 200);
+	}
+
+	/* The third mcell has only a hole, and the second one leads around it,
+	 * so its last extent seems to go on over blocks that are free */
+	printf("== a hole of a directory that its map leaves out\n");
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+	xx = advfs_rec_find(&pg.bsMCA[6], ADVFS_BSR_XTRA_XTNTS, sizeof(*xx),
+	    NULL);
+	CHECK(xx != NULL);
+	if (xx == NULL)
+		return;
+	xx->xCnt = ADVFS_W16(1);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+	for (i = 13; i < 17; i++)
+		rc |= advfs_sbm_modify(&dom, 1, LONG + 2U * i, 1, false);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
+	pg.bsMCA[5].nextMCId.page = 4;
+	pg.bsMCA[5].nextMCId.cell = 7;
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp d.img w.img") == 0);
+	CHECK(fsck("-p w.img") == 4);
+	CHECK(strstr(out, "leaves out mcell 3.6") != NULL);
+	CHECK(sh("cmp d.img w.img") == 0);
+	CHECK(fsck("-y w.img") == 1);
+	CHECK(fsck("--strict w.img") == 0);
 }
 
 /* A sparse file whose first mcell has lost the way to the others.  Its map
@@ -1517,6 +1809,91 @@ test_skip(void)
 	CHECK(make_skip("k.img", S_OLD_ATTR, 0, 0));
 	CHECK(fsck("-p k.img") == 1);
 	CHECK(fsck("--strict k.img") == 0);
+}
+
+/*
+ * A map from make_long() whose first reference leads to a free mcell.  An
+ * interrupted repair of another file can leave that, and also blocks that are
+ * allocated and that nobody has.  They tell nothing about the pages that the
+ * mcell had.
+ */
+static void
+test_freed(void)
+{
+	static const char *const names[] = { "long" };
+	static const uint32_t tags[] = { 10 };
+	static const uint32_t pages[2] = { 3, 3 };
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== the next mcell of a map was freed\n");
+	CHECK(sh("cp clean.img f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+	rc |= make_long(&dom, 0, 10, pages);
+	/* It had the pages 2 to 6 */
+	rc |= advfs_sbm_modify(&dom, 1, LONG + 2U, 6, true);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	memset(&pg.bsMCA[4], 0, sizeof(pg.bsMCA[4]));
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	/* The first run makes the list of free mcells */
+	CHECK(fsck("-y f.img") == 4);
+	CHECK(fsck("-y f.img") == 4);
+	CHECK(strstr(out, "what is between that and mcell 3.5 on volume 1, "
+	    "with page 7, is not known") != NULL);
+}
+
+/*
+ * The map from test_freed() has blocks that are not known, so nothing without
+ * an owner is freed.  A file that is given up must not come back then.
+ */
+static void
+test_given_up(void)
+{
+	static const char *const names[] = { "long", "norec" };
+	static const uint32_t tags[] = { 10, 12 };
+	static const uint32_t pages[2] = { 3, 3 };
+	advfs_mcell_rec_t *hdr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== a file is given up while owners are not known\n");
+	CHECK(sh("cp clean.img u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_file(&dom, 1, 12, S_IFREG | 0644U, 5, "12345", true);
+	rc |= add_names(&dom, names, tags, 2);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+	rc |= make_long(&dom, 0, 10, pages);
+	rc |= advfs_sbm_modify(&dom, 1, LONG + 2U, 6, true);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	memset(&pg.bsMCA[4], 0, sizeof(pg.bsMCA[4]));
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	/* The other one has no extents any more */
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[1].bsMR0;
+	CHECK(hdr->type == ADVFS_BSR_XTNTS);
+	hdr->type = 200;
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-y u.img") == 4);
+	CHECK(strstr(out, "tag 12 has no valid extent record: repairing") !=
+	    NULL);
+	CHECK(sh("cp u.img w.img") == 0);
+	CHECK(fsck("-n u.img") == 4);
+	CHECK(strstr(out, "tag 12") == NULL);
+	CHECK(fsck("-y u.img") == 4);
+	CHECK(strstr(out, "repairing") == NULL);
+	CHECK(sh("cmp u.img w.img") == 0);
 }
 
 /*
@@ -2397,6 +2774,8 @@ main(void)
 	test_hole();
 	test_free_list();
 	test_skip();
+	test_freed();
+	test_given_up();
 	test_two();
 	test_holes();
 	test_odd();
@@ -2404,9 +2783,11 @@ main(void)
 	test_faults();
 	test_cut();
 	test_cut_shared();
+	test_cut_damaged();
+	test_cut_dir();
 
 	printf("== a volume of version 5\n");
-	for (i = 0; i < 5; i++) {
+	for (i = 0; i < 6; i++) {
 		advfs_domain_root_t dr;
 		uint8_t sb[ADVFS_PGSZ];
 		uint32_t magic;
@@ -2415,7 +2796,8 @@ main(void)
 
 		/* 0: complete.  1: the old second magic number is still there.
 		 * 2: only the copy.  3: only the copy, while the volume still
-		 * has version 4.  4: a version after that. */
+		 * has version 4.  4: a version after that.  5: as 3, but the
+		 * first sector is damaged. */
 		CHECK(sh("cp clean.img c.img") == 0);
 		snprintf(path, sizeof(path), "%s/c.img", dir);
 		fp = fopen(path, "r+");
@@ -2435,7 +2817,7 @@ main(void)
 			magic = 0;
 			memcpy(sb + MSFS_MAGIC_OFFSET, &magic, sizeof(magic));
 		}
-		if (i == 2 || i == 3) {
+		if (i == 2 || i == 3 || i == 5) {
 			CHECK(fseek(fp, 24 * ADVFS_PGSZ, SEEK_SET) == 0 &&
 			    fwrite(sb, sizeof(sb), 1, fp) == 1);
 			memset(sb, 0, sizeof(sb));
@@ -2443,12 +2825,14 @@ main(void)
 		if (i != 3)
 			CHECK(fseek(fp, MSFS_FAKE_SB_BLK * ADVFS_PGSZ,
 			    SEEK_SET) == 0 &&
-			    fwrite(sb, sizeof(sb), 1, fp) == 1);
+			    fwrite(sb, i == 5 ? 512 : sizeof(sb), 1, fp) == 1);
 		CHECK(fclose(fp) == 0);
 		CHECK(sh("cp c.img t.img && rm -rf v5 && mkdir v5") == 0);
 		rc = i == 3 ? 0 : 8;
 		CHECK(fsck("c.img") == rc);
 		CHECK((strstr(out, "version 5") != NULL) == (rc != 0));
+		CHECK((strstr(out, "or version 4") != NULL) ==
+		    (i == 2 || i == 5));
 		CHECK(fsck("-p c.img") == rc);
 		CHECK(fsck("-y c.img") == rc);
 		CHECK(fsck("-S v5 c.img") == rc);
