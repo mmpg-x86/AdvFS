@@ -1541,6 +1541,23 @@ lost_files(void)
 	    sizeof(pg.bsMCA[CHAIN].nextMCId));
 	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 	    ADVFS_E_OK);
+	/* The file has pages there, says its size: so the reference is lost */
+	res = check(true, false);
+	CHECK(res.nleft > 0 && res.nunsafe > 0);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &now) ==
+	    ADVFS_E_OK);
+	CHECK(memcmp(&now.bsMCA[CHAIN + 1U], &pg.bsMCA[CHAIN + 1U],
+	    sizeof(advfs_mcell_t)) == 0);
+	/* They are behind the size */
+	st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(st != NULL);
+	if (st != NULL)
+		st->advfs_st_size = 0;
+	advfs_dom_discard(&dom);
+	fill();
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
 	res = check(false, false);
 	CHECK(res.nleak > 0 && res.nunsafe == 0);
 

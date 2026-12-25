@@ -2375,6 +2375,18 @@ chain_blocks(struct ck *ck, const advfs_map_t *map, uint32_t page)
 	return true;
 }
 
+/* The page behind the last one that the size of a file covers */
+static uint32_t
+file_end(const advfs_file_t *f)
+{
+	uint64_t n;
+
+	if (!f->has_attr || f->attr.size < 0)
+		return UINT32_MAX;
+	n = ((uint64_t)f->attr.size + ADVFS_PGSZ - 1U) / ADVFS_PGSZ;
+	return n < UINT32_MAX ? (uint32_t)n : UINT32_MAX;
+}
+
 /*
  * The extent map of a file ends with an error.  If that is because of a wrong
  * reference to the next mcell, the others are still there with their tag, and
@@ -2383,8 +2395,10 @@ chain_blocks(struct ck *ck, const advfs_map_t *map, uint32_t page)
  * blocks that it never had.  False if there are mcells that were not linked,
  * and this was reported; otherwise f is the file as it is now.
  *
- * A map that ends without an error is left alone: a crash while a sparse file
- * grows leaves mcells behind that were never part of it.
+ * A map can also end without an error although the reference is lost, if there
+ * is a hole at that place.  But a crash while a file grows leaves mcells behind
+ * that were never part of it.  Those are behind its size, which the module
+ * writes in the same transaction as the reference.
  */
 static bool
 chain_repair(struct ck *ck, advfs_file_t *f, uint32_t seq)
@@ -2399,8 +2413,8 @@ chain_repair(struct ck *ck, advfs_file_t *f, uint32_t seq)
 again:
 	have = f->map.ncell;
 	sure = false;
-	if (f->map.err != ADVFS_MAP_CHAIN && f->map.err != ADVFS_MAP_END &&
-	    f->map.err != ADVFS_MAP_ORDER)
+	if (f->map.err != ADVFS_MAP_OK && f->map.err != ADVFS_MAP_CHAIN &&
+	    f->map.err != ADVFS_MAP_END && f->map.err != ADVFS_MAP_ORDER)
 		return true;
 	if (f->map.err == ADVFS_MAP_ORDER) {
 		/* Only if it goes back to an mcell that it has already */
@@ -2412,7 +2426,8 @@ again:
 	if (have == 0)
 		return true;
 	x = chain_find(ck, f, seq, f->map.cell, have, &only);
-	if (x == NULL)
+	if (x == NULL ||
+	    (f->map.err == ADVFS_MAP_OK && file_end(f) <= x->page))
 		return true;
 	at = &f->map.cell[have - 1U];
 
@@ -3087,18 +3102,6 @@ check_lost(struct ck *ck)
 		}
 	}
 	ck->incomplete = ck->incomplete || keep;
-}
-
-/* The page behind the last one that the size of a file covers */
-static uint32_t
-file_end(const advfs_file_t *f)
-{
-	uint64_t n;
-
-	if (!f->has_attr || f->attr.size < 0)
-		return UINT32_MAX;
-	n = ((uint64_t)f->attr.size + ADVFS_PGSZ - 1U) / ADVFS_PGSZ;
-	return n < UINT32_MAX ? (uint32_t)n : UINT32_MAX;
 }
 
 /* Allocate the first free blocks from *from on, up to max of them */

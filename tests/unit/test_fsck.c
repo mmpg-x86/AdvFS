@@ -877,6 +877,80 @@ test_maps(void)
 	advfs_dom_close(&dom);
 }
 
+/* A sparse file whose first mcell has lost the way to the others.  Its map
+ * ends well, as there is a hole. */
+static void
+test_hole(void)
+{
+	advfs_xtra_xt_t *xx;
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_mcell_t *mc;
+	uint8_t page[ADVFS_PGSZ];
+	uint32_t off, i, k;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== a lost reference behind a hole\n");
+	for (i = 0; i < 2; i++) {
+		static const char *const names[] = { "sparse" };
+		static const uint32_t tags[] = { 20 };
+
+		CHECK(sh("cp clean.img h.img") == 0);
+		CHECK(open_dom(&dom, "h.img") == ADVFS_E_OK);
+		/* In the second case the mcell is behind the size, as after a
+		 * crash while the file grew */
+		rc = add_file(&dom, 0, 20, S_IFREG | 0644U,
+		    i == 0 ? 4 * ADVFS_PGSZ : 5, "file\n", true);
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		mc = &pg.bsMCA[1];
+		memset(mc, 0, sizeof(*mc));
+		mc->tag = pg.bsMCA[0].tag;
+		mc->linkSegment = ADVFS_W16(1);
+		off = 0;
+		xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+		xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+		xx->xCnt = ADVFS_W16(2);
+		xx->bsXA[0].bfPage = ADVFS_W32(2);
+		xx->bsXA[0].vdBlk = ADVFS_W32(BLK + 40U);
+		xx->bsXA[1].bfPage = ADVFS_W32(4);
+		xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
+		    sizeof(*xr), NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		pg.nextfreeMCId.cell = 2;
+		pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - 2U);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 40U, 2, true);
+		memset(page, 'h', sizeof(page));
+		for (k = 0; k < 2; k++)
+			rc |= advfs_dom_write(&dom, 1, BLK + 40U + k, page);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+
+		CHECK(sh("cp h.img w.img") == 0);
+		if (i == 1) {
+			(void)fsck("h.img");
+			CHECK(strstr(out, "tag 20") == NULL);
+			CHECK(fsck("-p h.img") == 1);
+			CHECK(fsck("--strict h.img") == 0);
+			continue;
+		}
+		CHECK(fsck("h.img") == 4);
+		CHECK(fsck("-p h.img") == 4);
+		CHECK(sh("cmp h.img w.img") == 0);
+		CHECK(fsck("-y h.img") == 1);
+		CHECK(fsck("--strict h.img") == 0);
+		CHECK(sh("mkdir sh && true") == 0);
+		CHECK(fsck("-S sh h.img") == 0);
+		CHECK(sh("tail -c 16384 sh/sparse | tr -d h | wc -c") == 0);
+		CHECK(atoi(out) == 0);
+	}
+}
+
 int
 main(void)
 {
@@ -1250,6 +1324,7 @@ main(void)
 	test_no_root();
 	test_tags();
 	test_maps();
+	test_hole();
 
 	printf("== a volume of Tru64\n");
 	poke(1, 9564 - ADVFS_PGSZ, MSFS_MAGIC, 4);
