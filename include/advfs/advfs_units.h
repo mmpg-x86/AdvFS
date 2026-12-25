@@ -2,8 +2,8 @@
 /*
  * advfs_units.h -- between bytes and the blocks of a volume
  *
- * A block has 1 << bits bytes: 13 for the volumes up to version 4, 12 to 16
- * for version 5. For the kernel and for the tools.
+ * A block has 1 << bits bytes: 13 for the volumes up to version 4, and 12, 14
+ * or 16 for version 5. For the kernel and for the tools.
  */
 
 #ifndef _ADVFS_UNITS_H

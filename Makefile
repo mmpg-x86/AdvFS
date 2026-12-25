@@ -64,6 +64,8 @@ check-headers:
 	@printf '#include "advfs/advfs_io.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
 	@printf '#include "advfs/advfs_errno.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
 	@printf '#include "advfs/ods_endian.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
+	@printf '#include "advfs/advfs_units.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
+	@printf '#include "advfs/ods5.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
 	@printf '#include "advfs/ods_validate.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
 	@printf '#include "advfs/ods_extent.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null
 	@printf '#include "advfs/ods_dir.h"\ntypedef int advfs_dummy_t;\n' | $(CC) $(CFLAGS) -x c -c - -o /dev/null

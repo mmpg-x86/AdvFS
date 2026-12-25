@@ -19,7 +19,7 @@ IMAGES_DIR       ?= $(abspath ../images)
 TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_replay test_layout test_corrupt \
                     test_lib test_regress_001 test_bmtr_fs_stat test_dom \
-                    test_check test_salvage test_fsck test_jrnl test_units
+                    test_check test_salvage test_fsck test_jrnl test_units test_hdr5
 
 .PHONY: check clean all fixtures
 
@@ -106,6 +106,9 @@ test_jrnl: test_jrnl.c log_image.h $(LIBA) $(LIBU)
 
 test_units: test_units.c units_vectors.h ../../include/advfs/advfs_units.h
 	$(CC) $(CFLAGS) -o $@ test_units.c
+
+test_hdr5: test_hdr5.c hdr5_vectors.h $(LIBA)
+	$(CC) $(CFLAGS) -o $@ test_hdr5.c $(LIBA)
 
 test_check: test_check.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_check.c $(LIBU) $(LIBA)
