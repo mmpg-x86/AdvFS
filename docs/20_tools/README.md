@@ -77,6 +77,37 @@ nothing else.  See
 [When the volume is written](fsck_advfs.md#when-the-volume-is-written).  This
 is one more reason for the copy.
 
+## Format version 5
+
+Format version 5 has its own magic number in the superblock.  The tools cannot
+read it, and nothing makes volumes of version 5 yet.
+
+`fsck_advfs`, in every mode, and `advfs-replay`, with every command, refuse a
+volume of version 5 or newer and change nothing:
+`<volume>: this volume has version 5 of the format, or a newer one, which these
+tools do not know; nothing was changed`.  `fsck_advfs` exits with 8,
+`advfs-replay` with 1.  A volume is refused if
+
+- the superblock has the magic number of version 5,
+- or it has the old magic number, a version above 4 and the right checksum,
+- or both magic numbers of the superblock are gone and block 24 has a copy of a
+  superblock of version 5.
+
+A change to version 5 writes that copy first.  If it is interrupted before the
+new superblock is written, the volume is still one of version 4 and is
+accepted.
+
+[`mkfs_advfs`](mkfs_advfs.md#what-happens-to-old-data) replaces such a volume
+only with `-F` or after a yes.  `advfsimg-populate` writes only to a volume
+whose superblock it knows.  It says `not a volume made by mkfs_advfs, or its
+version is not known` and exits with 1.  `advfsdb` does not refuse the volume.
+It reads it as one of version 4, so what it shows can be wrong.  It has no
+command that writes.
+
+Limit: if a change to version 5 was interrupted, and both magic numbers of the
+old superblock are damaged later, the volume is refused, although it is still
+one of version 4.
+
 ## Limits
 
 - Domains with several volumes are supported: give all volumes to the tool.

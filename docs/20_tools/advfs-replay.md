@@ -185,6 +185,9 @@ $ advfs-replay x.img scan
 log: 0 pages without a record, log is clean
 ```
 
+A volume of [format version 5](README.md#format-version-5) or newer is refused
+by every command, and nothing is changed.  The exit status is 1.
+
 ## Exit codes
 
 | Code | Meaning |

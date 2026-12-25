@@ -34,6 +34,10 @@ One-letter options can be combined, as in `-fy` or `-nv`.  `-S`, `--repair`
 and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
 `-y` are refused, together or apart.  `-p` and `-a` are the same.
 
+A volume of [format version 5](README.md#format-version-5) or newer is refused
+in every mode, also with `-n` and `-S`, and nothing is changed.  The exit status
+is 8.
+
 ## What is checked
 
 The superblock, the metadata files, the mcells and extent maps, blocks with
@@ -743,7 +747,7 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 | 0 | Clean.  Also: only leaks, without `--strict`. |
 | 1 | Errors or leaks were repaired. |
 | 4 | Errors are left.  With `--strict`, also: leaks are left. |
-| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of the domain is missing, or not enough memory. |
+| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, a volume of the domain is missing, or not enough memory. |
 | 16 | Wrong usage. |
 
 `-p` or `-y` exit with 0 if the journal replay was all there was to do, even
