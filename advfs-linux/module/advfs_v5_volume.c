@@ -536,7 +536,7 @@ int advfs_v5_add_volume(struct super_block *sb, const char *path, uint32_t vd)
 	w->blk_size = vs->blk_size;
 	err = write_volume(w, &v, h);
 	/* As it is in its first place now */
-	vol->hdr = *h;
+	vol->hdr = vol->first = *h;
 	if (!err)
 		err = load_volume(sb, vol, &v);
 	if (err)
@@ -690,7 +690,7 @@ static int take_all(struct super_block *sb, struct v5_vol *vol)
 }
 
 /* Out of what /proc/mounts shows */
-static void remove_path(struct v5_sb *vs, const char *path)
+void advfs_v5_remove_path(struct v5_sb *vs, const char *path)
 {
 	const size_t len = strlen(path);
 	char *p;
@@ -790,7 +790,7 @@ int advfs_v5_remove_volume(struct super_block *sb, uint32_t vd)
 		advfs_warn(sb, "volume %u is removed, but its header could not be deleted\n",
 		    vd);
 	writer_wait(w);
-	remove_path(vs, vol->path);
+	advfs_v5_remove_path(vs, vol->path);
 	detach(sb, vol);
 	write_counts(sb);
 	advfs_info(sb, "volume %u removed\n", vd);

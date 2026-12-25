@@ -46,7 +46,8 @@ struct v5_vol {
 	struct block_device	*bdev;
 	uint64_t		nblk;
 	uint64_t		member;
-	advfs5_hdr_t		hdr;
+	advfs5_hdr_t		hdr;		/* the newest copy */
+	advfs5_hdr_t		first;		/* what the first place has */
 	uint64_t		meta_blk, meta_copy;
 	uint64_t		reserve;	/* blocks */
 	atomic64_t		free;		/* blocks */
@@ -408,6 +409,7 @@ int advfs_v5_take_volume(struct super_block *sb, struct block_device *bdev,
 void advfs_v5_use_volume(struct v5_sb *vs, struct v5_vol *vol);
 int advfs_v5_load_volume(struct super_block *sb, uint32_t vd, advfs5_cell_t *c);
 int advfs_v5_equal_fixed(struct super_block *sb, struct v5_vol *vol);
+void advfs_v5_remove_path(struct v5_sb *vs, const char *path);
 int advfs_v5_check_places(struct super_block *sb, struct v5_vol *vol);
 int advfs_v5_count_free(struct super_block *sb, uint32_t vd, uint64_t *free);
 void advfs_v5_put_volume(struct super_block *sb, struct v5_vol *vol);

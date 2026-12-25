@@ -776,6 +776,18 @@ static int log5_scan_again(struct advfs_log5 *l, struct advfs5_log_scan *scan)
 	return -ESTALE;
 }
 
+bool advfs_log5_has_volume(struct advfs_log5 *l, const struct block_device *bdev)
+{
+	const struct advfs_log5_blk *b;
+	bool found = false;
+
+	mutex_lock(&l->lock);
+	list_for_each_entry(b, &l->pinned, list)
+		found |= b->bh->b_bdev == bdev;
+	mutex_unlock(&l->lock);
+	return found;
+}
+
 int advfs_log5_quiet(struct advfs_log5 *l)
 {
 	int err;
