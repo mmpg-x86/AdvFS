@@ -408,6 +408,7 @@ static int v5_going_down(struct super_block *sb, __u32 __user *arg)
 		up_read(&sb->s_umount);
 		advfs_log5_force(&vs->log);
 	}
+	WRITE_ONCE(vs->down, true);
 	advfs_log5_shutdown(&vs->log);
 	return 0;
 }
