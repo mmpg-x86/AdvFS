@@ -7,12 +7,6 @@
 
 #include "advfs_v5.h"
 
-/* The buffer was checked after it was read. A block that the log has changed in
- * memory has a wrong checksum until it is written, so that is only looked at
- * once. */
-#define BH_advfs_checked	(BH_PrivateStart + 1)
-BUFFER_FNS(advfs_checked, advfs_checked)
-
 /* The last block that a file can have, and one more */
 #define V5_MAX_BLKS(vs)		((1ULL << 63) >> (vs)->blk_bits)
 

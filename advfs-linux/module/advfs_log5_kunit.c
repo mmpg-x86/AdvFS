@@ -518,6 +518,13 @@ static void fill_allocator(struct log5_test *t)
 			advfs_extent_give(t->vol, t->first + i, 1);
 }
 
+/* The allocator of the old formats is as good as any for this */
+static void give(struct advfs_log5 *l, uint32_t vd, uint64_t blk,
+    uint32_t count)
+{
+	advfs_extent_give(advfs_extent_volume(l->sbi, vd), blk, count);
+}
+
 static bool open_log(struct log5_test *t, bool read_only, const char *when)
 {
 	int err = advfs_log5_open(t->sbi, t->log, test_uuid, t->vol,
@@ -525,6 +532,7 @@ static bool open_log(struct log5_test *t, bool read_only, const char *when)
 
 	if (err)
 		KUNIT_FAIL(t->test, "%s: open failed, error %d", when, err);
+	t->log->give = give;
 	t->open = !err;
 	return !err;
 }

@@ -152,6 +152,8 @@ void log5_abandon(void)
 }
 
 static void note_work(const struct delayed_work *work);
+static void give(struct advfs_log5 *k, uint32_t vd, uint64_t blk,
+    uint32_t count);
 
 static void thread_main(void)
 {
@@ -601,6 +603,7 @@ static int open_log(struct log5 *l, const struct advfs5_log_geo *g,
 	alloc_fails = io_fails = read_fails = 0;
 	if (err)
 		all_is_free();
+	l->k.give = give;
 	return err;
 }
 
@@ -766,13 +769,13 @@ void log5_data(struct log5 *l, int b, const void *p)
 	l->blk[b].data_io = write_wait(b, p);
 }
 
-void advfs_extent_discard_give(struct advfs_volume *vol, advfs_blk_t blk,
-    advfs_blk_t count)
+static void give(struct advfs_log5 *k, uint32_t vd, uint64_t blk,
+    uint32_t count)
 {
 	static const uint8_t trash[BLKSZ] = { 0xEE };
 	int b = blk - first_blk;
 
-	CHECK(vol == &the_vol && count == 1 && b >= 0 && b < NBLK);
+	CHECK(k == &mounted->k && vd == 1 && count == 1 && b >= 0 && b < NBLK);
 	CHECK(mounted->blk[b].used && !mounted->blk[b].meta);
 	/* A discard, so nobody may need what was in it */
 	if (rnd(2))

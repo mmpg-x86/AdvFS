@@ -595,8 +595,8 @@ static void log5_give(struct advfs_log5 *l, struct list_head *out)
 	struct advfs_log5_run *r, *next;
 
 	list_for_each_entry_safe(r, next, out, list) {
-		advfs_extent_discard_give(advfs_extent_volume(l->sbi, r->f.vd),
-		    r->f.blk, r->f.count);
+		if (l->give)
+			l->give(l, r->f.vd, r->f.blk, r->f.count);
 		kfree(r);
 	}
 }
@@ -794,6 +794,7 @@ static void log5_apply(struct advfs_log5 *l, const struct advfs_log5_change *c)
 			__set_bit(i, b->changed);
 	memcpy(c->bh->b_data, c->data, l->blk_size);
 	set_buffer_uptodate(c->bh);
+	set_buffer_advfs_checked(c->bh);
 	unlock_buffer(c->bh);
 	log5_batch_add(l, b);
 }
