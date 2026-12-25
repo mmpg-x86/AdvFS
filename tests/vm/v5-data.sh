@@ -66,7 +66,8 @@ class Test:
         f = r.choice(self.files)
         what = r.choice(["write"] * 6 + ["append"] * 3 + ["read"] * 3 +
                         ["cut"] * 3 + ["map"] * 2 + ["part"] * 3 +
-                        ["fsync", "fsync", "drop", "again", "sync", "vec"])
+                        ["fsync", "fsync", "drop", "again", "sync", "vec"] +
+                        ["punch", "zero", "alloc", "alloc"])
         fd = os.open(self.path(f), os.O_RDWR | os.O_CREAT, 0o644)
         size, pos = len(f.data), self.place(f)
         n = r.choice([r.randrange(1, 200), r.randrange(1, 9000), 4096,
@@ -81,6 +82,18 @@ class Test:
             if got != n:
                 sys.exit(f"wrote {got} of {n}")
             self.put(f, pos, data)
+        elif what in ("punch", "zero", "alloc"):
+            # As the flags of fallocate(): 1 keeps the size
+            mode = {"punch": 3, "zero": r.choice([16, 17]),
+                    "alloc": r.randrange(2)}[what]
+            if libc.fallocate(fd, mode, ctypes.c_long(pos), ctypes.c_long(n)):
+                sys.exit(f"{what}: {os.strerror(ctypes.get_errno())}")
+            if what != "alloc":
+                k = min(size, pos + n)
+                if pos < k:
+                    self.put(f, pos, bytes(k - pos))
+            if not mode & 1 and pos + n > size:
+                self.cut(f, pos + n)
         elif what == "read":
             self.compare(f, pos, os.pread(fd, n, pos), f.data[pos:pos + n])
         elif what == "cut":
@@ -264,7 +277,7 @@ stress() {	# block size, seed
 	done
 	ops="-f creat=4 -f mkdir=1 -f link=1 -f rename=3 -f unlink=4 -f write=20
 	    -f writev=5 -f truncate=8 -f read=5 -f mread=5 -f mwrite=10
-	    -f fsync=2 -f fdatasync=2 -f sync=1 -f stat=1 -f fiemap=2"
+	    -f fallocate=2 -f punch=3 -f zero=2 -f fsync=2 -f fdatasync=2 -f sync=1 -f stat=1 -f fiemap=2"
 	mkdir $M/s
 	$d/fsstress -d $M/s -p 6 -n 100000 -s "$2" -z $ops > /dev/null 2>&1 &
 	i=$!

@@ -809,7 +809,7 @@ static int v5_link(struct dentry *old, struct inode *dir,
 	a->now = current_time(inode);
 	/* Without a name it was not in the list for that */
 	err = V5_I(inode)->uncut ? advfs_v5_truncate(inode,
-	    V5_I(inode)->disk_size) : 0;
+	    V5_I(inode)->disk_size, false) : 0;
 	if (!err)
 		err = advfs_v5_run(dir->i_sb, link_txn, names_done, a);
 	if (!err) {
@@ -1127,10 +1127,12 @@ int advfs_v5_cut(struct inode *inode, uint64_t blks)
 	return cut(inode, blks, false, 0);
 }
 
-int advfs_v5_truncate(struct inode *inode, uint64_t size)
+int advfs_v5_truncate(struct inode *inode, uint64_t size, bool keep)
 {
-	return cut(inode, DIV_ROUND_UP_ULL(size, V5_SB(inode->i_sb)->blk_size),
-	    true, size);
+	const uint32_t blk_size = V5_SB(inode->i_sb)->blk_size;
+
+	return cut(inode, DIV_ROUND_UP_ULL(keep ? MAX_LFS_FILESIZE : size,
+	    blk_size), true, size);
 }
 
 /* The blocks of the value of an attribute. Its list can go on in the next
