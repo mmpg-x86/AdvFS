@@ -204,7 +204,9 @@ In `export json`, a file with extended attributes has `xattrs`, a list of
 "xattrs": [{"name": "user.comment", "value": "6120636f6d6d656e74"}, {"name": "user.empty", "value": ""}]
 ```
 
-A file with damaged attributes has `"damaged": true`.
+A file or directory has `"damaged": true` if its attributes or its extent map
+are damaged, or if a directory has damaged pages or entries.  `export` then
+exits with 1.
 
 Every file in the JSON has `parent` and `flags`, both numbers.  `stat` and
 `tag` print the flags only if one is set.  The values are those of BSD `chflags`:
@@ -252,9 +254,17 @@ Block 416 (byte offset 0x340000) as dir:
 ...
 ```
 
+The kernel module does not write the xor of a storage bitmap page.  If it
+differs from the computed one, `block <n> as sbm` prints `not current`.  This
+is not damage, and the exit status is 0.
+
 `owner` prints the paths of the files that use the block, each with its tag.
 If directories are damaged, `names`, `owner` and `orphans` warn:
 `advfsdb: <n> damaged pages or entries in directories: names can be missing`.
+
+If the mcell of a tag in use cannot be read, `export`, `orphans`, `frag` and
+`owner` print `advfsdb: tag <n> has no valid mcell` on standard error and exit
+with 1.
 
 ### A volume that was not unmounted
 
@@ -327,17 +337,19 @@ It does not change any name, or the sequence number that is stored with the
 tag.
 
 `repair` refuses a volume whose journal needs replay, because a replay would
-overwrite the change.
+overwrite the change.  Like `log replay`, it writes nothing, and exits with 1,
+if a volume given with `-V` is not of the same domain or has a damaged
+superblock.
 
 ```
 $ advfsdb x.img repair tag 3 mode 0600
 advfsdb: this needs --rw
 
 $ advfsdb --rw x.img repair tag 3 nlink 5
-tag 3: nlink was 1 (01), is now 5
+tag 3: nlink was 1 (01), is now 5 (05)
 
 $ advfsdb --rw k.img repair tag 4 flags 2
-tag 4: flags was 0 (00), is now 2
+tag 4: flags was 0 (00), is now 2 (02)
 ```
 
 Extended attributes cannot be changed with `repair`.
