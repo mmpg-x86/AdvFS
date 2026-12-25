@@ -12,6 +12,9 @@
  * Without -l there is no journal yet: the first mount for writing makes one.
  * On a terminal mkfs_advfs asks before it overwrites data, unless -F is given.
  *
+ * With -x v5 it makes a volume of version 5, which is still in development:
+ * see v5.c.
+ *
  * Implements the V4 disk initialisation sequence from:
  *   src/sys/external/gpl2/msfs/dist/bs/bs_init.c  (bs_disk_init)
  *
@@ -43,10 +46,13 @@
 #include "advfs/ods_endian.h"
 #include "advfs/ods_dir.h"
 #include "advfs/advfs_io.h"
+#include "advfs5_vol.h"
 #include "advfs_check.h"
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
 #include "advfs/advfs_errno.h"
+
+#include "mkfs.h"
 
 /* ------------------------------------------------------------------ */
 /* Local constants matching bs_init.c                                 */
@@ -1414,9 +1420,8 @@ may_overwrite(int fd, const char *path, bool is_blk)
 	return first == 'y' || first == 'Y';
 }
 
-/* A random (version 4) UUID */
-static bool
-make_uuid(advfs_uuid_t *uuid)
+bool
+make_random(void *buf, uint32_t len)
 {
 	int fd = open("/dev/urandom", O_RDONLY);
 	ssize_t n;
@@ -1427,13 +1432,22 @@ make_uuid(advfs_uuid_t *uuid)
 		return false;
 	}
 	do {
-		n = read(fd, uuid->bytes, sizeof(uuid->bytes));
+		n = read(fd, buf, len);
 	} while (n < 0 && errno == EINTR);
 	close(fd);
-	if (n != (ssize_t)sizeof(uuid->bytes)) {
+	if (n != (ssize_t)len) {
 		fprintf(stderr, "mkfs_advfs: cannot read /dev/urandom\n");
 		return false;
 	}
+	return true;
+}
+
+/* A random (version 4) UUID */
+static bool
+make_uuid(advfs_uuid_t *uuid)
+{
+	if (!make_random(uuid->bytes, sizeof(uuid->bytes)))
+		return false;
 	uuid->bytes[6] = (uint8_t)((uuid->bytes[6] & 0x0fU) | 0x40U);
 	uuid->bytes[8] = (uint8_t)((uuid->bytes[8] & 0x3fU) | 0x80U);
 	return true;
@@ -1572,9 +1586,9 @@ fail:
 	return -1;
 }
 
-/* Make an image as large as the volume, or see that a device is */
+/* Make an image of img_size bytes, or see that a device has end bytes */
 static int
-size_target(int fd, const char *path, uint32_t blk_cnt, uint64_t img_size,
+size_target(int fd, const char *path, uint64_t end, uint64_t img_size,
     bool is_blk)
 {
 	uint8_t page[ADVFS_PGSZ];
@@ -1582,8 +1596,7 @@ size_target(int fd, const char *path, uint32_t blk_cnt, uint64_t img_size,
 	if (is_blk) {
 		/* The last page must exist, or the volume cannot mount. */
 		if (pread(fd, page, sizeof(page),
-		    (off_t)(blk_cnt - 1U) * (off_t)ADVFS_PGSZ) !=
-		    (ssize_t)sizeof(page)) {
+		    (off_t)(end - ADVFS_PGSZ)) != (ssize_t)sizeof(page)) {
 			fprintf(stderr, "mkfs_advfs: %s: cannot read the last "
 			    "page of the requested size (device too small?)\n",
 			    path);
@@ -1618,11 +1631,11 @@ flush(advfs_io_ops_t *io)
 /* ranges can overlap it on a small device.                            */
 /* ------------------------------------------------------------------ */
 static int
-wipe_signatures(advfs_io_ops_t *io, int fd, uint32_t blk_cnt)
+wipe_signatures(advfs_io_ops_t *io, int fd, uint64_t blk_cnt)
 {
 	uint8_t page[ADVFS_PGSZ];
-	uint32_t pg;
-	uint64_t off, end = (uint64_t)blk_cnt * ADVFS_PGSZ;
+	uint64_t pg;
+	uint64_t off, end = blk_cnt * ADVFS_PGSZ;
 	uint64_t sz = advfs_io_posix_size(fd);
 
 	memset(page, 0, sizeof(page));
@@ -1632,8 +1645,8 @@ wipe_signatures(advfs_io_ops_t *io, int fd, uint32_t blk_cnt)
 			pg = blk_cnt - MK_WIPE_TAIL_PGS;
 		if (io->write(io->ctx, (uint64_t)pg * ADVFS_PGSZ, page,
 		    sizeof(page)) != 0) {
-			fprintf(stderr, "mkfs_advfs: wipe page %u failed\n",
-			    pg);
+			fprintf(stderr, "mkfs_advfs: wipe page %llu "
+			    "failed\n", (unsigned long long)pg);
 			return -1;
 		}
 	}
@@ -1668,7 +1681,64 @@ usage(void)
 	    "  -l  size of the journal, 272k to 512m; without it the first "
 	    "mount makes one\n"
 	    "  -f  name of the fileset (default)\n"
-	    "  -b 8192 and -d <domain> are accepted, but change nothing\n");
+	    "  -b 8192 and -d <domain> are accepted, but change nothing\n"
+	    "  -x v5  make a volume of version 5.  EXPERIMENTAL: its format can "
+	    "still\n     change, and then nothing can read it any more.  "
+	    "With it:\n"
+	    "     -b  block size, 4k (the default), 16k or 64k\n"
+	    "     -l  size of the log, up to 1g and a quarter of the volume\n"
+	    "     -d  name of the file system\n");
+	return 1;
+}
+
+/* A volume of version 5.  The target is open, and closed here. */
+static int
+main_v5(struct v5 *m, int fd, bool is_blk, bool created, bool force)
+{
+	uint64_t end;
+	advfs_io_ops_t io;
+
+	if (m->size == 0)
+		m->size = advfs_io_posix_size(fd);
+	if (m->size == 0) {
+		fprintf(stderr, "mkfs_advfs: %s: no size given, and there is "
+		    "none to take\n", m->path);
+		goto refused;
+	}
+	if (m->size > INT64_MAX) {
+		fprintf(stderr, "mkfs_advfs: size too large\n");
+		goto refused;
+	}
+	m->sector = advfs5_vol_sector(fd);
+	if (!v5_plan(m))
+		goto refused;
+	if (!force && !may_overwrite(fd, m->path, is_blk)) {
+		fprintf(stderr, "mkfs_advfs: nothing written\n");
+		goto refused;
+	}
+	end = m->nblk * m->blk_size;
+	/* The question can have waited for hours */
+	if (in_loop(fd, m->path) ||
+	    size_target(fd, m->path, end - end % ADVFS_PGSZ, m->size,
+	    is_blk) != 0)
+		goto refused;
+	advfs_io_posix_init(&io, &fd);
+	if ((is_blk && wipe_signatures(&io, fd, end / ADVFS_PGSZ) != 0) ||
+	    v5_make(m, fd) != 0) {
+		invalidate(fd);
+		close(fd);
+		return 1;
+	}
+	close(fd);
+	printf("mkfs_advfs: %s (version 5, EXPERIMENTAL: %llu blocks of %u "
+	    "bytes, log of %llu MiB)\n", m->path, (unsigned long long)m->nblk,
+	    m->blk_size, (unsigned long long)(m->log_cnt * m->blk_size >> 20));
+	return 0;
+
+refused:
+	close(fd);
+	if (created)
+		(void)unlink(m->path);
 	return 1;
 }
 
@@ -1676,16 +1746,21 @@ int
 main(int argc, char *argv[])
 {
 	const char *img_path    = NULL;
-	const char *domain_name = "default";
+	const char *domain_name = NULL;
+	const char *blk_arg = NULL;
+	const char *log_arg = NULL;
 	const char *fileset_name = "default";
 	uint64_t    img_size    = 0;
 	uint64_t    log_size    = 0;
 	uint64_t    min_pgs;
+	uint64_t    blk_size;
 	uint32_t    vd_blk_cnt  = 0;
 	int         fd = -1;
 	int         opt;
 	int         rc = 0;
 	bool        is_blk, created, force = false;
+	bool        v5 = false;
+	struct v5   m;
 	uint8_t     sb[ADVFS_PGSZ];
 	advfs_io_ops_t  io;
 	mk_layout_t     layout;
@@ -1698,7 +1773,7 @@ main(int argc, char *argv[])
 		perror("mkfs_advfs: /dev/null");
 		return 1;
 	}
-	while ((opt = getopt(argc, argv, "Fs:l:b:d:f:")) != -1) {
+	while ((opt = getopt(argc, argv, "Fs:l:b:d:f:x:")) != -1) {
 		switch (opt) {
 		case 's':
 			img_size = parse_size(optarg);
@@ -1709,26 +1784,18 @@ main(int argc, char *argv[])
 			}
 			break;
 		case 'l':
-			log_size = parse_size(optarg);
-			if (log_size % ADVFS_PGSZ != 0 ||
-			    log_size / ADVFS_PGSZ < MK_LOG_MIN_PGS ||
-			    log_size / ADVFS_PGSZ > MK_LOG_MAX_PGS) {
-				fprintf(stderr, "mkfs_advfs: a journal has "
-				    "%u to %u pages of %u bytes\n",
-				    MK_LOG_MIN_PGS, MK_LOG_MAX_PGS,
-				    (unsigned)ADVFS_PGSZ);
-				return 1;
-			}
+			log_arg = optarg;
 			break;
 		case 'F':
 			force = true;
 			break;
 		case 'b':
-			if (parse_size(optarg) != ADVFS_PGSZ) {
-				fprintf(stderr, "mkfs_advfs: the block size "
-				    "is always %u\n", (unsigned)ADVFS_PGSZ);
-				return 1;
-			}
+			blk_arg = optarg;
+			break;
+		case 'x':
+			if (strcmp(optarg, "v5") != 0)
+				return usage();
+			v5 = true;
 			break;
 		case 'd':
 			domain_name = optarg;
@@ -1759,6 +1826,49 @@ main(int argc, char *argv[])
 	}
 	if (img_path == NULL || optind < argc)
 		return usage();
+	if (log_arg != NULL)
+		log_size = parse_size(log_arg);
+	if (v5) {
+		memset(&m, 0, sizeof(m));
+		m.path = img_path;
+		m.fileset = fileset_name;
+		m.name = domain_name != NULL ? domain_name : "";
+		m.size = img_size;
+		m.log_size = log_size;
+		blk_size = blk_arg == NULL ? 4096U : parse_size(blk_arg);
+		if (blk_size != 4096U && blk_size != 16384U &&
+		    blk_size != 65536U) {
+			fprintf(stderr, "mkfs_advfs: version 5 has blocks of "
+			    "4096, 16384 or 65536 bytes\n");
+			return 1;
+		}
+		m.blk_size = (uint32_t)blk_size;
+		if (strlen(m.name) >= 64U) {
+			fprintf(stderr, "mkfs_advfs: a name has at most 63 "
+			    "bytes\n");
+			return 1;
+		}
+		if (log_arg != NULL && log_size == 0) {
+			fprintf(stderr, "mkfs_advfs: \"%s\" is not a size\n",
+			    log_arg);
+			return 1;
+		}
+		fd = open_target(img_path, img_size != 0, &is_blk, &created);
+		return fd < 0 ? 1 : main_v5(&m, fd, is_blk, created, force);
+	}
+	if (blk_arg != NULL && parse_size(blk_arg) != ADVFS_PGSZ) {
+		fprintf(stderr, "mkfs_advfs: the block size is always %u\n",
+		    (unsigned)ADVFS_PGSZ);
+		return 1;
+	}
+	if (log_arg != NULL && (log_size % ADVFS_PGSZ != 0 ||
+	    log_size / ADVFS_PGSZ < MK_LOG_MIN_PGS ||
+	    log_size / ADVFS_PGSZ > MK_LOG_MAX_PGS)) {
+		fprintf(stderr, "mkfs_advfs: a journal has %u to %u pages of "
+		    "%u bytes\n", MK_LOG_MIN_PGS, MK_LOG_MAX_PGS,
+		    (unsigned)ADVFS_PGSZ);
+		return 1;
+	}
 	fd = open_target(img_path, img_size != 0, &is_blk, &created);
 	if (fd < 0)
 		return 1;
@@ -1794,7 +1904,8 @@ main(int argc, char *argv[])
 	}
 	/* The question can have waited for hours */
 	if (in_loop(fd, img_path) || !make_uuid(&dom_uuid) ||
-	    size_target(fd, img_path, vd_blk_cnt, img_size, is_blk) != 0)
+	    size_target(fd, img_path, (uint64_t)vd_blk_cnt * ADVFS_PGSZ,
+	    img_size, is_blk) != 0)
 		goto refused;
 
 	advfs_io_posix_init(&io, &fd);
@@ -1833,7 +1944,8 @@ done:
 	close(fd);	/* everything is on the disk, or cleared */
 	if (rc == 0)
 		printf("mkfs_advfs: %s (%u blocks, domain '%s')\n",
-		    img_path, vd_blk_cnt, domain_name);
+		    img_path, vd_blk_cnt, domain_name != NULL ? domain_name :
+		    "default");
 	return rc;
 
 refused:

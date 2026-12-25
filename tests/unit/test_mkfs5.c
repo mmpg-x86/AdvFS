@@ -1,0 +1,1143 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * test_mkfs5 -- volumes of version 5 that mkfs_advfs makes, and whether the
+ * check of the tools finds what is wrong in one
+ *
+ * Files are added here by hand, as mkfs only makes an empty filesystem.  All
+ * damage has right checksums.
+ */
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+
+#include "advfs/advfs_errno.h"
+#include "advfs/ods5_file.h"
+#include "advfs/ods_endian.h"
+#include "advfs5_blk.h"
+#include "advfs5_cell.h"
+#include "advfs5_check.h"
+#include "advfs5_crc.h"
+#include "advfs5_folder.h"
+
+#define MIB		(1ULL << 20)
+#define NEW_BLKS	16U	/* for the files that are added */
+
+static char path[] = "/tmp/test_mkfs5.XXXXXX";
+static char out[65536];
+static int fd, nfail;
+
+static uint32_t bs;		/* bytes in a block */
+static advfs5_hdr_t hdr;
+/* Blocks: cell file, directory of filesets, file directory, root folder,
+ * summary, bitmap, the first block of the new files, and all */
+static uint64_t cells, filesets, files, root, summary, bitmap, new, nblk;
+
+#define CHECK(x) do {							\
+	if (!(x)) {							\
+		printf("FAIL: line %d: %s\n", __LINE__, #x);		\
+		nfail++;						\
+	}								\
+} while (0)
+
+/* ------------------------------------------------------------------ */
+/* Programs                                                           */
+/* ------------------------------------------------------------------ */
+
+static int
+run(const char *prog, const char *args, const char *more)
+{
+	char cmd[1024];
+	size_t n;
+	FILE *p;
+	int st;
+
+	snprintf(cmd, sizeof(cmd), "%s %s %s %s 2>&1", prog, args, path, more);
+	p = popen(cmd, "r");
+	if (p == NULL)
+		return -1;
+	n = fread(out, 1, sizeof(out) - 1U, p);
+	out[n] = '\0';
+	st = pclose(p);
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static void
+expect(int line, int rc, int want, const char *text)
+{
+	if (rc == want && strstr(out, text) != NULL)
+		return;
+	printf("FAIL: line %d: exit status %d, and not %d with \"%s\":\n%s\n",
+	    line, rc, want, text, out);
+	nfail++;
+}
+
+#define MKFS(args, want, text)						\
+	expect(__LINE__, run(MKFS_PATH, args, ""), want, text)
+
+static void
+resize(uint64_t size)
+{
+	CHECK(ftruncate(fd, 0) == 0 && ftruncate(fd, (off_t)size) == 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* The check                                                          */
+/* ------------------------------------------------------------------ */
+
+static advfs5_check_res_t res;
+
+static int
+check(void)
+{
+	advfs5_dev_t v;
+	FILE *f = tmpfile();
+	size_t n;
+	int rc;
+
+	memset(&res, 0, sizeof(res));
+	out[0] = '\0';
+	if (f == NULL)
+		return ADVFS_E_NOMEM;
+	rc = advfs5_vol_open(&v, path, false);
+	if (rc == ADVFS_E_OK) {
+		rc = advfs5_check(&v, 1, f, &res);
+		advfs5_vol_close(&v);
+	}
+	rewind(f);
+	n = fread(out, 1, sizeof(out) - 1U, f);
+	out[n] = '\0';
+	fclose(f);
+	return rc;
+}
+
+static void
+good(int line)
+{
+	const int rc = check();
+
+	if (rc == ADVFS_E_OK && res.nerr + res.nleak + res.nold == 0 &&
+	    out[0] == '\0')
+		return;
+	printf("FAIL: line %d: blocks of %u: check gives %d:\n%s\n", line, bs,
+	    rc, out);
+	nfail++;
+}
+
+/* ------------------------------------------------------------------ */
+/* Blocks                                                             */
+/* ------------------------------------------------------------------ */
+
+/* Each call has its own buffer, up to four of them */
+static void *
+get(uint64_t blk)
+{
+	static uint8_t bufs[4][65536];
+	static uint32_t n;
+	uint8_t *p = bufs[n++ % 4U];
+
+	CHECK(pread(fd, p, bs, (off_t)(blk * bs)) == (ssize_t)bs);
+	return p + sizeof(advfs5_blk_t);
+}
+
+static void
+put(uint64_t blk, void *p)
+{
+	uint8_t *b = (uint8_t *)p - sizeof(advfs5_blk_t);
+
+	((advfs5_blk_t *)(void *)b)->addr = ADVFS_W64(advfs5_addr(1, blk));
+	advfs5_blk_seal(b, bs, 0);
+	CHECK(pwrite(fd, b, bs, (off_t)(blk * bs)) == (ssize_t)bs);
+}
+
+/* The fixed cells are there twice */
+static void
+put_fixed(void *p)
+{
+	put(cells + 1U, p);
+	put(ADVFS_R64(hdr.meta_copy), p);
+}
+
+static void *
+init(uint32_t magic, uint64_t fileset, uint64_t file, uint32_t reuse,
+    uint64_t pos)
+{
+	const struct advfs5_blk_owner owner = {
+		.magic = magic, .fileset = fileset, .file = file,
+		.reuse = reuse, .pos = pos,
+	};
+	uint8_t *p = get(0);
+
+	advfs5_blk_init(p - sizeof(advfs5_blk_t), bs, hdr.meta_uuid,
+	    advfs5_addr(1, 1), &owner);
+	return p;
+}
+
+/* Find all places of a new volume from what the design says of its cells */
+static uint64_t
+place(uint32_t n)
+{
+	const advfs5_cell_t *c = get(cells + 1U);
+	const advfs5_extent_t *e = advfs5_cellrec_find(&c[n],
+	    ADVFS5_CR_EXTENTS);
+
+	CHECK(e != NULL);
+	return e == NULL ? 0 : advfs5_addr_blk(ADVFS_R64(e->at) &
+	    ADVFS5_EXT_ADDR);
+}
+
+static void
+places(void)
+{
+	const advfs5_cell_t *c;
+	const advfs5_filenum_t *f;
+	const advfs5_extent_t *e;
+
+	CHECK(pread(fd, &hdr, sizeof(hdr), (off_t)ADVFS5_HDR_POS) ==
+	    (ssize_t)sizeof(hdr));
+	bs = ADVFS_R32(hdr.blk_size);
+	nblk = ADVFS_R64(hdr.blk_cnt);
+	cells = ADVFS_R64(hdr.meta_blk) - 1U;
+	CHECK(place(ADVFS5_FIXED_CELLS) == cells);
+	bitmap = place(ADVFS5_FIXED_BITMAP);
+	summary = place(ADVFS5_FIXED_SUMMARY);
+	filesets = place(ADVFS5_FIXED_FILESETS);
+	f = get(filesets + 1U);
+	CHECK(ADVFS_R64(f[1].cell) == advfs5_cell_addr(1, 2, 0));
+	c = get(cells + 2U);
+	e = advfs5_cellrec_find(&c[0], ADVFS5_CR_EXTENTS);
+	files = advfs5_addr_blk(ADVFS_R64(e->at));
+	f = get(files + 1U);
+	CHECK(ADVFS_R64(f[2].cell) == advfs5_cell_addr(1, 2, 1));
+	e = advfs5_cellrec_find(&c[1], ADVFS5_CR_EXTENTS);
+	root = advfs5_addr_blk(ADVFS_R64(e->at));
+	/* All blocks there are free, and in one area */
+	new = nblk / 2U;
+	if (new % advfs5_group_blks(bs) + NEW_BLKS > advfs5_group_blks(bs))
+		new += NEW_BLKS;
+}
+
+/* Mark blocks of one area, and make its entry in the summary right */
+static void
+set_bits(uint64_t blk, uint32_t n, bool used, uint32_t flags)
+{
+	const uint32_t bits = advfs5_group_blks(bs);
+	const uint64_t area = blk / bits;
+	uint32_t i, run = 0, free = 0, longest = 0, head = 0, runs = 0;
+	uint8_t *b = get(bitmap + area);
+	advfs5_area_t *a = (advfs5_area_t *)get(summary + 1U) + area;
+
+	for (i = (uint32_t)(blk % bits); n-- > 0; i++) {
+		if (used)
+			b[i / 8U] |= (uint8_t)(1U << i % 8U);
+		else
+			b[i / 8U] &= (uint8_t)~(1U << i % 8U);
+	}
+	put(bitmap + area, b);
+	for (i = 0; i < bits; i++) {
+		if (b[i / 8U] >> i % 8U & 1U) {
+			run = 0;
+			continue;
+		}
+		free++;
+		if (run++ == 0)
+			runs++;
+		head = run == i + 1U ? run : head;
+		longest = run > longest ? run : longest;
+	}
+	a->free = ADVFS_W32(free);
+	a->longest = ADVFS_W32(longest);
+	a->head = ADVFS_W32(head);
+	a->tail = ADVFS_W32(run);
+	a->runs = ADVFS_W32(runs);
+	a->flags = ADVFS_W32(ADVFS_R32(a->flags) | flags);
+	put(summary + 1U, a - area);
+}
+
+/* ------------------------------------------------------------------ */
+/* Files                                                              */
+/* ------------------------------------------------------------------ */
+
+/* Cells in block 2 of the cell file, after the two of mkfs */
+#define C_FSET		0U
+#define C_ROOT		1U
+#define C_TREE		2U	/* a file with a tree, and an attribute with
+				 * blocks */
+#define C_TINY		3U	/* two names */
+#define C_LINK		4U
+#define C_FOLDER	5U
+#define C_ATTR		6U	/* an attribute in two cells */
+#define C_ATTR2		7U
+#define F_TREE		16U
+#define F_TINY		17U
+#define F_LINK		18U
+#define F_FOLDER	19U
+#define F_ATTR		20U
+#define REUSE		5U	/* of all of them */
+
+/* Blocks from new on */
+#define B_TREE		0U	/* the root and two leaves */
+#define B_LEAF		1U
+#define B_LEAF2		2U
+#define B_DATA		3U	/* three blocks */
+#define B_VALUE		6U	/* up to two */
+#define B_FOLDER	8U
+#define B_FREE		9U	/* behind it nothing has been used */
+
+#define VALUE_LEN	5000U
+#define VALUE_BLKS	((VALUE_LEN + bs - 1U) / bs)
+#define LONG_LEN	500U	/* the value in two cells */
+
+static void *
+rec(advfs5_cell_t *c, uint32_t type, size_t len)
+{
+	const uint32_t used = ADVFS_R16(c->used);
+	advfs5_cellrec_t *r = (void *)(c->recs + used);
+
+	r->type = ADVFS_W16((uint16_t)type);
+	r->len = ADVFS_W16((uint16_t)(len + 8U));
+	r->version = 1;
+	c->used = ADVFS_W16((uint16_t)(used + ((len + 15U) & ~(size_t)7U)));
+	return r + 1;
+}
+
+static advfs5_file_t *
+file(advfs5_cell_t *c, uint64_t num, uint32_t type, uint64_t size)
+{
+	advfs5_file_t *f;
+
+	c->kind = ADVFS5_CELL_FIRST;
+	c->fileset = ADVFS_W64(1ULL);
+	c->file = ADVFS_W64(num);
+	c->reuse = ADVFS_W32(REUSE);
+	f = rec(c, ADVFS5_CR_FILE, sizeof(*f));
+	f->mode = ADVFS_W16((uint16_t)(type << ADVFS5_FT_SHIFT | 0644U));
+	f->nlink = ADVFS_W32(1);
+	f->size = ADVFS_W64(size);
+	f->parent = ADVFS_W64(2ULL);
+	f->parent_reuse = ADVFS_W32(1);
+	f->change = ADVFS_W64(1ULL);
+	return f;
+}
+
+static void
+tiny(advfs5_cell_t *c, const char *s)
+{
+	advfs5_part_t *p = rec(c, ADVFS5_CR_DATA, sizeof(*p) + strlen(s));
+
+	memcpy(p + 1, s, strlen(s));
+}
+
+/* An attribute "test".  Returns where its first len bytes go. */
+static void *
+attr(advfs5_cell_t *c, const void *value, uint32_t value_len, size_t len,
+    uint32_t flags)
+{
+	advfs5_attr_t *a = rec(c, ADVFS5_CR_ATTR, sizeof(*a) + 8U + len);
+
+	a->space = ADVFS5_ATTR_USER;
+	a->name_len = 4;
+	a->flags = ADVFS_W16((uint16_t)flags);
+	a->value_len = ADVFS_W32(value_len);
+	a->crc32c = ADVFS_W32(advfs5_crc32c(value, value_len));
+	memcpy(a + 1, "test", 4);
+	return (uint8_t *)(a + 1) + 8U;
+}
+
+static void
+add_name(uint64_t folder, const char *name, uint64_t num, uint32_t reuse,
+    uint32_t type)
+{
+	advfs5_folder_t *h = get(folder);
+	const uint8_t *blk = (uint8_t *)h - sizeof(advfs5_blk_t);
+	const uint32_t need = advfs5_dirent_len((uint32_t)strlen(name));
+	const advfs5_dirent_t *e = NULL;
+	advfs5_dirent_t *n;
+	uint32_t left;
+
+	while ((e = advfs5_dirent_next(blk, bs, e)) != NULL && e->file != 0)
+		;
+	CHECK(e != NULL);
+	if (e == NULL)
+		return;
+	n = (void *)((uint8_t *)h + ((const uint8_t *)e - (uint8_t *)h));
+	left = ADVFS_R16(n->len) - need;
+	n->file = ADVFS_W64(num);
+	n->reuse = ADVFS_W32(reuse);
+	n->len = ADVFS_W16((uint16_t)need);
+	n->name_len = (uint8_t)strlen(name);
+	n->type = (uint8_t)type;
+	memcpy(n + 1, name, strlen(name));
+	n = (void *)((uint8_t *)n + need);
+	n->len = ADVFS_W16((uint16_t)left);
+	h->largest = ADVFS_W16((uint16_t)left);
+	put(folder, h);
+}
+
+static void
+leaf(uint32_t b, uint64_t off, uint32_t n, uint64_t right)
+{
+	advfs5_tree_t *t = init(ADVFS5_BLK_TREE, 1, F_TREE, REUSE, 0);
+	advfs5_extent_t *e = (void *)(t + 1);
+	uint32_t i;
+
+	t->type = ADVFS_W16(ADVFS5_TREE_EXTENTS);
+	t->version = ADVFS5_TREE_VERSION;
+	t->count = ADVFS_W32(n);
+	t->first = ADVFS_W64(off);
+	t->right = ADVFS_W64(right);
+	/* Each second block is a hole */
+	for (i = 0; i < n; i++) {
+		e[i].off = ADVFS_W64(off + i);
+		e[i].at = ADVFS_W64((off + i) % 2U ? (uint64_t)ADVFS5_EXT_HOLE :
+		    advfs5_addr(1, new + B_DATA + (off + i) / 2U));
+	}
+	t->end = ADVFS_W64(off + n);
+	put(new + b, t);
+}
+
+static void
+make_tree(advfs5_cell_t *c)
+{
+	advfs5_file_t *f = file(c, F_TREE, ADVFS5_FT_REG, 5U * bs - 100U);
+	advfs5_root_t *r = rec(c, ADVFS5_CR_ROOT, sizeof(*r));
+	advfs5_extent_t *e;
+	advfs5_tree_t *t;
+	uint8_t *p;
+
+	f->extents = ADVFS_W64(5ULL);
+	f->blks = ADVFS_W64((uint64_t)B_VALUE + VALUE_BLKS);
+	r->root = ADVFS_W64(advfs5_addr(1, new + B_TREE));
+	r->height = 2;
+	r->type = ADVFS5_TREE_EXTENTS;
+	r->count = ADVFS_W64(5ULL);
+	t = init(ADVFS5_BLK_TREE, 1, F_TREE, REUSE, 0);
+	t->type = ADVFS_W16(ADVFS5_TREE_EXTENTS);
+	t->version = ADVFS5_TREE_VERSION;
+	t->level = 1;
+	t->count = ADVFS_W32(2);
+	t->end = ADVFS_W64(UINT64_MAX);
+	e = (void *)(t + 1);
+	e[0].at = ADVFS_W64(advfs5_addr(1, new + B_LEAF));
+	e[1].off = ADVFS_W64(3ULL);
+	e[1].at = ADVFS_W64(advfs5_addr(1, new + B_LEAF2));
+	put(new + B_TREE, t);
+	leaf(B_LEAF, 0, 3, advfs5_addr(1, new + B_LEAF2));
+	leaf(B_LEAF2, 3, 2, 0);
+
+	p = calloc(2, 65536);
+	CHECK(p != NULL);
+	if (p == NULL)
+		return;
+	memset(p, 'v', VALUE_LEN);
+	CHECK(pwrite(fd, p, (size_t)VALUE_BLKS * bs, (off_t)((new + B_VALUE) *
+	    bs)) == (ssize_t)(VALUE_BLKS * bs));
+	e = attr(c, p, VALUE_LEN, 2U * sizeof(*e), ADVFS5_ATTR_BLKS);
+	e[0].at = ADVFS_W64(advfs5_addr(1, new + B_VALUE));
+	e[1].off = ADVFS_W64((uint64_t)VALUE_BLKS);
+	free(p);
+}
+
+static void
+make_files(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+	advfs5_filenum_t *n;
+	advfs5_fileset_t *s;
+	advfs5_file_t *f;
+	advfs5_extent_t *e;
+	advfs5_part_t *part;
+	uint8_t value[LONG_LEN], *p;
+	uint32_t i;
+
+	/* Not one of the buffers that get() uses again */
+	p = malloc(65536);
+	CHECK(p != NULL);
+	if (p == NULL)
+		return;
+	memcpy(p, (uint8_t *)c - sizeof(advfs5_blk_t), bs);
+	c = (void *)(p + sizeof(advfs5_blk_t));
+
+	make_tree(&c[C_TREE]);
+	f = file(&c[C_TINY], F_TINY, ADVFS5_FT_REG, 5);
+	f->nlink = ADVFS_W32(2);
+	tiny(&c[C_TINY], "hello");
+	memcpy(attr(&c[C_TINY], "short", 5, 5, 0), "short", 5);
+	file(&c[C_LINK], F_LINK, ADVFS5_FT_LNK, 6);
+	tiny(&c[C_LINK], "folder");
+	f = file(&c[C_FOLDER], F_FOLDER, ADVFS5_FT_DIR, bs);
+	f->nlink = ADVFS_W32(2);
+	f->extents = f->blks = ADVFS_W64(1ULL);
+	e = rec(&c[C_FOLDER], ADVFS5_CR_EXTENTS, 2U * sizeof(*e));
+	e[0].at = ADVFS_W64(advfs5_addr(1, new + B_FOLDER));
+	e[1].off = ADVFS_W64(1ULL);
+
+	for (i = 0; i < LONG_LEN; i++)
+		value[i] = (uint8_t)i;
+	file(&c[C_ATTR], F_ATTR, ADVFS5_FT_REG, 0);
+	c[C_ATTR].next = ADVFS_W64(advfs5_cell_addr(1, 2, C_ATTR2));
+	memcpy(attr(&c[C_ATTR], value, LONG_LEN, 200, 0), value, 200);
+	c[C_ATTR2] = c[C_ATTR];
+	c[C_ATTR2].kind = ADVFS5_CELL_MORE;
+	c[C_ATTR2].next = 0;
+	c[C_ATTR2].place = ADVFS_W16(1);
+	c[C_ATTR2].used = 0;
+	memset(c[C_ATTR2].recs, 0, sizeof(c[C_ATTR2].recs));
+	part = rec(&c[C_ATTR2], ADVFS5_CR_ATTR_MORE, sizeof(*part) + LONG_LEN -
+	    200U);
+	part->off = ADVFS_W32(200);
+	memcpy(part + 1, value + 200, LONG_LEN - 200U);
+
+	s = (void *)(uintptr_t)advfs5_cellrec_find(&c[C_FSET],
+	    ADVFS5_CR_FILESET);
+	s->files = ADVFS_W64(6ULL);
+	s->blks = ADVFS_W64((uint64_t)B_VALUE + VALUE_BLKS + 2U);
+	f = (void *)(uintptr_t)advfs5_cellrec_find(&c[C_ROOT], ADVFS5_CR_FILE);
+	f->nlink = ADVFS_W32(3);
+	put(cells + 2U, c);
+	free(p);
+	if (advfs5_cells_per_blk(bs) == 8U) {
+		p = get(cells);
+		p[0] |= 4;
+		put(cells, p);
+	}
+
+	n = get(files + 1U);
+	for (i = 0; i < 5U; i++) {
+		n[F_TREE + i].cell = ADVFS_W64(advfs5_cell_addr(1, 2, C_TREE +
+		    i));
+		n[F_TREE + i].reuse = ADVFS_W32(REUSE);
+	}
+	put(files + 1U, n);
+
+	p = init(ADVFS5_BLK_FOLDER, 1, F_FOLDER, REUSE, 0);
+	advfs5_folder_init(p - sizeof(advfs5_blk_t), bs, 2, 1);
+	put(new + B_FOLDER, p);
+	add_name(root, "tree", F_TREE, REUSE, ADVFS5_FT_REG);
+	add_name(root, "tiny", F_TINY, REUSE, ADVFS5_FT_REG);
+	add_name(root, "link", F_LINK, REUSE, ADVFS5_FT_LNK);
+	add_name(root, "folder", F_FOLDER, REUSE, ADVFS5_FT_DIR);
+	add_name(root, "attr", F_ATTR, REUSE, ADVFS5_FT_REG);
+	add_name(new + B_FOLDER, "again", F_TINY, REUSE, ADVFS5_FT_REG);
+	set_bits(new, B_VALUE + VALUE_BLKS, true, ADVFS5_AREA_TREES);
+	set_bits(new + B_FOLDER, 1, true, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Damage                                                             */
+/* ------------------------------------------------------------------ */
+
+static void *
+find(advfs5_cell_t *c, uint32_t type)
+{
+	void *p = (void *)(uintptr_t)advfs5_cellrec_find(c, type);
+
+	CHECK(p != NULL);
+	return p;
+}
+
+/* Change something in record type of cell n: in block 2, or a fixed one */
+#define CHANGE(blk, writer, n, type, kind, stmt) do {			\
+	advfs5_cell_t *c_ = get(blk);					\
+	kind *r = find(&c_[n], type);					\
+	stmt;								\
+	writer;								\
+} while (0)
+#define IN_CELL(n, type, kind, stmt)					\
+	CHANGE(cells + 2U, put(cells + 2U, c_), n, type, kind, stmt)
+#define IN_FIXED(n, type, kind, stmt)					\
+	CHANGE(cells + 1U, put_fixed(c_), n, type, kind, stmt)
+
+static advfs5_dirent_t *
+entry(advfs5_folder_t *h, uint32_t n)
+{
+	const uint8_t *blk = (uint8_t *)h - sizeof(advfs5_blk_t);
+	const advfs5_dirent_t *e = NULL;
+
+	do
+		e = advfs5_dirent_next(blk, bs, e);
+	while (n-- > 0);
+	return (void *)(uintptr_t)e;
+}
+
+static void
+bad_reuse(void)
+{
+	advfs5_filenum_t *n = get(files + 1U);
+
+	n[F_TINY].reuse = ADVFS_W32(REUSE + 1U);
+	put(files + 1U, n);
+}
+
+static void
+lost_file(void)
+{
+	advfs5_filenum_t *n = get(files + 1U);
+
+	n[F_LINK].cell = 0;
+	put(files + 1U, n);
+}
+
+static void
+two_numbers(void)
+{
+	advfs5_filenum_t *n = get(files + 1U);
+
+	n[F_ATTR + 1U] = n[F_ATTR];
+	put(files + 1U, n);
+}
+
+static void
+files_map(void)
+{
+	uint8_t *p = get(files);
+
+	p[0] |= 2;
+	put(files, p);
+}
+
+static void
+cells_map(void)
+{
+	uint8_t *p = get(cells);
+
+	p[0] ^= 4;
+	put(cells, p);
+}
+
+static void
+blks(void)
+{
+	IN_CELL(C_TREE, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->blks = ADVFS_W64(1ULL));
+}
+
+static void
+nlink(void)
+{
+	IN_CELL(C_TINY, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->nlink = ADVFS_W32(3));
+}
+
+static void
+tiny_size(void)
+{
+	IN_CELL(C_TINY, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->size = ADVFS_W64(6ULL));
+}
+
+static void
+folder_size(void)
+{
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->size = ADVFS_W64(2ULL * bs));
+}
+
+static void
+parent(void)
+{
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->parent = ADVFS_W64((uint64_t)F_FOLDER));
+}
+
+static void
+attr_value(void)
+{
+	IN_CELL(C_TINY, ADVFS5_CR_ATTR, advfs5_attr_t,
+	    ((uint8_t *)(r + 1))[8] ^= 1);
+}
+
+static void
+attr_part(void)
+{
+	IN_CELL(C_ATTR2, ADVFS5_CR_ATTR_MORE, advfs5_part_t,
+	    r->off = ADVFS_W32(208));
+}
+
+static void
+attr_end(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+
+	c[C_ATTR].next = 0;
+	put(cells + 2U, c);
+}
+
+static void
+attr_blks(void)
+{
+	const uint8_t z = 'z';
+
+	CHECK(pwrite(fd, &z, 1, (off_t)((new + B_VALUE) * bs + 9U)) == 1);
+}
+
+static void
+chain_loop(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+
+	c[C_ATTR2].next = ADVFS_W64(advfs5_cell_addr(1, 2, C_ATTR2));
+	put(cells + 2U, c);
+}
+
+static void
+cell_kind(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+
+	c[C_LINK].kind = 9;
+	put(cells + 2U, c);
+}
+
+static void
+owner_twice(void)
+{
+	IN_CELL(C_FOLDER, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[0].at = ADVFS_W64(advfs5_addr(1, new + B_DATA)));
+}
+
+static void
+behind_end(void)
+{
+	advfs5_tree_t *t = get(new + B_LEAF2);
+	advfs5_extent_t *e = (void *)(t + 1);
+
+	e[1].at = ADVFS_W64(advfs5_addr(1, nblk));
+	put(new + B_LEAF2, t);
+}
+
+static void
+tree_right(void)
+{
+	advfs5_tree_t *t = get(new + B_LEAF);
+
+	t->right = 0;
+	put(new + B_LEAF, t);
+}
+
+static void
+tree_order(void)
+{
+	advfs5_tree_t *t = get(new + B_LEAF);
+	advfs5_extent_t *e = (void *)(t + 1);
+
+	e[1].off = ADVFS_W64(2ULL);
+	put(new + B_LEAF, t);
+}
+
+static void
+tree_owner(void)
+{
+	advfs5_tree_t *t = get(new + B_LEAF2);
+	advfs5_blk_t *b = (void *)((uint8_t *)t - sizeof(advfs5_blk_t));
+
+	b->file = ADVFS_W64((uint64_t)F_TINY);
+	put(new + B_LEAF2, t);
+}
+
+static void
+tree_mark(void)
+{
+	advfs5_area_t *a = get(summary + 1U);
+
+	a[new / advfs5_group_blks(bs)].flags = 0;
+	put(summary + 1U, a);
+}
+
+/* The names in the root folder: ".", "..", tree, tiny, link, folder, attr */
+static void
+name_twice(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	memcpy(entry(h, 3) + 1, "tree", 4);
+	put(root, h);
+}
+
+static void
+name_file(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	entry(h, 3)->file = ADVFS_W64(99ULL);
+	put(root, h);
+}
+
+static void
+name_reuse(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	entry(h, 3)->reuse = ADVFS_W32(REUSE - 1U);
+	put(root, h);
+}
+
+static void
+name_type(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	entry(h, 3)->type = ADVFS5_FT_LNK;
+	put(root, h);
+}
+
+static void
+name_folder(void)
+{
+	add_name(new + B_FOLDER, "again2", F_FOLDER, REUSE, ADVFS5_FT_DIR);
+}
+
+static void
+name_dots(void)
+{
+	advfs5_folder_t *h = get(new + B_FOLDER);
+
+	entry(h, 1)->reuse = ADVFS_W32(9);
+	put(new + B_FOLDER, h);
+}
+
+static void
+folder_largest(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	h->largest = ADVFS_W16(8);
+	put(root, h);
+}
+
+static void
+folder_loop(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	/* Its only name is in itself */
+	entry(h, 5)->file = 0;
+	entry(h, 5)->name_len = 0;
+	entry(h, 5)->type = 0;
+	put(root, h);
+	parent();
+	name_folder();
+}
+
+static void
+fileset_files(void)
+{
+	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
+	    r->files = ADVFS_W64(7ULL));
+}
+
+static void
+no_name(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	IN_CELL(C_LINK, ADVFS5_CR_FILE, advfs5_file_t, r->nlink = 0);
+	entry(h, 4)->file = 0;
+	entry(h, 4)->name_len = 0;
+	entry(h, 4)->type = 0;
+	memset(entry(h, 4) + 1, 0, 8);
+	put(root, h);
+}
+
+static void
+newer(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+
+	((advfs5_cellrec_t *)(void *)c[C_TREE].recs)->version = 2;
+	put(cells + 2U, c);
+}
+
+static void
+marked_free(void)
+{
+	set_bits(new + B_DATA, 1, false, 0);
+}
+
+static void
+leaked(void)
+{
+	set_bits(new + B_FREE, 3, true, 0);
+}
+
+static void
+end_free(void)
+{
+	const uint32_t bits = advfs5_group_blks(bs);
+
+	set_bits(nblk / bits * bits + bits - 1U, 1, false, 0);
+}
+
+static void
+sum_entry(void)
+{
+	advfs5_area_t *a = get(summary + 1U);
+
+	a[0].free = ADVFS_W32(ADVFS_R32(a[0].free) - 1U);
+	put(summary + 1U, a);
+}
+
+static void
+sum_header(void)
+{
+	advfs5_summary_t *s = get(summary);
+
+	s->levels = 2;
+	put(summary, s);
+}
+
+static void
+fixed_copy(void)
+{
+	advfs5_cell_t *c = get(cells + 1U);
+
+	c[ADVFS5_FIXED_WORK].reuse = ADVFS_W32(1);
+	put(cells + 1U, c);
+}
+
+static void
+one_copy(void)
+{
+	const uint32_t zero = 0;
+
+	CHECK(pwrite(fd, &zero, 4, (off_t)((cells + 1U) * bs + 200U)) == 4);
+}
+
+static void
+volume_member(void)
+{
+	IN_FIXED(ADVFS5_FIXED_VOLUME, ADVFS5_CR_VOLUME, advfs5_volume_t,
+	    r->member = ADVFS_W64(7ULL));
+}
+
+static void
+volume_reserve(void)
+{
+	IN_FIXED(ADVFS5_FIXED_VOLUME, ADVFS5_CR_VOLUME, advfs5_volume_t,
+	    r->reserve = ADVFS_W64(nblk + 1U));
+}
+
+static void
+next_member(void)
+{
+	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_FS, advfs5_fs_t,
+	    r->next_member = ADVFS_W64(1ULL));
+}
+
+static void
+table_size(void)
+{
+	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_VOLS, advfs5_vols_t,
+	    ((advfs5_vol_t *)(r + 1))->blk_cnt = ADVFS_W64(nblk + 9U));
+}
+
+static void
+bitmap_short(void)
+{
+	IN_FIXED(ADVFS5_FIXED_BITMAP, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[1].off = ADVFS_W64(ADVFS_R64(r[1].off) - 1U));
+	IN_FIXED(ADVFS5_FIXED_BITMAP, ADVFS5_CR_FILE, advfs5_file_t,
+	    { r->blks = ADVFS_W64(ADVFS_R64(r->blks) - 1U);
+	    r->size = ADVFS_W64(ADVFS_R64(r->size) - bs); });
+}
+
+static const struct damage {
+	void		(*make)(void);
+	const char	*text;
+} damages[] = {
+	{ bad_reuse,	"belongs to another file" },
+	{ lost_file,	"but nothing leads to it" },
+	{ lost_file,	"which does not exist" },
+	{ two_numbers,	"has another owner too" },
+	{ files_map,	"block 1 is not full, but its map" },
+	{ cells_map,	"but its map" },
+	{ blks,		"and not 1" },
+	{ nlink,	"has 2 names, and not 3" },
+	{ tiny_size,	"it has 5 bytes, and not 6" },
+	{ folder_size,	"a folder with 1 blocks" },
+	{ parent,	"says that it is in folder 19" },
+	{ attr_value,	"wrong length or checksum" },
+	{ attr_part,	"is not where it should be" },
+	{ attr_end,	"a record has a wrong length" },
+	{ attr_end,	"but nothing leads to it" },
+	{ attr_blks,	"wrong checksum" },
+	{ chain_loop,	"has another owner too" },
+	{ cell_kind,	"cell 1.2.4: " },
+	{ owner_twice,	"1 blocks have another owner too" },
+	{ behind_end,	"[ERR]" },
+	{ tree_right,	"file 16 of fileset 1: " },
+	{ tree_order,	"file 16 of fileset 1: " },
+	{ tree_owner,	"file 16 of fileset 1: " },
+	{ tree_mark,	"has blocks of trees" },
+	{ name_twice,	"the name \"tree\" is there twice" },
+	{ name_file,	"leads to file 99, which does not exist" },
+	{ name_reuse,	"is from another file" },
+	{ name_type,	"\"tiny\" has the wrong type" },
+	{ name_folder,	"is another name of folder 19" },
+	{ name_dots,	"\"..\" leads to file 2" },
+	{ folder_largest, "largest" },
+	{ folder_loop,	"folder 19 is not below the root" },
+	{ fileset_files, "it has 6 files with" },
+	{ no_name,	"is not in the list of unfinished work" },
+	{ newer,	"it has a newer version" },
+	{ marked_free,	"are in use, but marked free" },
+	{ leaked,	"[LEAK]" },
+	{ end_free,	"blocks behind its end are marked free" },
+	{ sum_entry,	"does not agree with the bitmap" },
+	{ sum_header,	"wrong header: 2 levels" },
+	{ fixed_copy,	"the copy is different" },
+	{ one_copy,	"fixed cells of volume 1: " },
+	{ volume_member, "its record says member 7" },
+	{ volume_reserve, "more blocks are held back" },
+	{ next_member,	"[ERR]" },
+	{ table_size,	"and not" },
+	{ bitmap_short,	"[ERR]" },
+};
+
+/* All blocks that the functions above change */
+static void
+keep(uint8_t *mem, bool restore)
+{
+	const uint64_t copy = ADVFS_R64(hdr.meta_copy);
+	const struct { uint64_t at, n; } part[] = {
+		{ cells, 64U }, { new, NEW_BLKS }, { copy, 1 },
+	};
+	size_t len;
+	uint32_t i;
+
+	for (i = 0; i < 3U; i++, mem += len) {
+		len = (size_t)part[i].n * bs;
+		CHECK((restore ? pwrite(fd, mem, len, (off_t)(part[i].at * bs))
+		    : pread(fd, mem, len, (off_t)(part[i].at * bs))) ==
+		    (ssize_t)len);
+	}
+}
+
+static void
+damage(void)
+{
+	uint8_t *mem = malloc((size_t)(64U + NEW_BLKS + 1U) * 65536U);
+	size_t i;
+	int rc;
+
+	CHECK(mem != NULL);
+	if (mem == NULL)
+		return;
+	keep(mem, false);
+	for (i = 0; i < sizeof(damages) / sizeof(damages[0]); i++) {
+		damages[i].make();
+		rc = check();
+		if (rc != ADVFS_E_OK || res.nerr + res.nleak == 0 ||
+		    strstr(out, damages[i].text) == NULL) {
+			printf("FAIL: blocks of %u, damage %zu, \"%s\" is not "
+			    "found (%d):\n%s\n", bs, i, damages[i].text, rc,
+			    out);
+			nfail++;
+		}
+		keep(mem, true);
+	}
+	free(mem);
+	good(__LINE__);
+}
+
+/* ------------------------------------------------------------------ */
+/* Volumes                                                            */
+/* ------------------------------------------------------------------ */
+
+static void
+volume(uint32_t kib, uint64_t size)
+{
+	char args[128];
+
+	resize(size);
+	snprintf(args, sizeof(args), "-x v5 -b %uk", kib);
+	MKFS(args, 0, "EXPERIMENTAL");
+	places();
+	CHECK(bs == kib * 1024U && nblk == size / bs);
+	good(__LINE__);
+	CHECK(res.nfolder == 1 && res.nfile == 0 && res.nblk == nblk);
+	CHECK(!res.replay && !res.missing && !res.newer);
+}
+
+static void
+sizes(void)
+{
+	static const uint32_t kib[] = { 4, 16, 64 };
+	uint32_t i, k, per;
+
+	for (i = 0; i < 3U; i++) {
+		volume(kib[i], 128U * MIB);
+		volume(kib[i], 128U * MIB + 65536U + 512U);
+		volume(kib[i], 1000U * MIB - 4096U);
+		/* An end in the last blocks of an area, and in the first */
+		per = advfs5_group_blks(kib[i] * 1024U);
+		for (k = 0; k < 3U; k++)
+			volume(kib[i], (uint64_t)(4U * per + k - 1U) *
+			    kib[i] * 1024U);
+		/* Three levels of the summary with blocks of 4 KiB */
+		volume(kib[i], 6U * (MIB << 20));
+		CHECK(run(ADVFSDB_PATH, "", "header") == 0);
+		CHECK(run(REPLAY_PATH, "", "verify") == 0);
+		CHECK(strstr(out, "differ") == NULL);
+	}
+}
+
+static void
+options(void)
+{
+	uint8_t zero[512] = { 0 }, first[512];
+
+	resize(256U * MIB);
+	MKFS("-x v6", 1, "usage");
+	MKFS("-x v5 -b 8k", 1, "");
+	MKFS("-x v5 -l 1m", 1, "a log has 2 to 1024 MiB");
+	MKFS("-x v5 -b 64k -l 16m", 1, "a log has 32 to 1024 MiB");
+	MKFS("-x v5 -l 65m", 1, "needs a volume of 260 MiB");
+	MKFS("-x v5 -l 2g", 1, "a log has");
+	MKFS("-x v5 -s 1m", 1, "");
+	MKFS("-b 4k", 1, "");
+	/* None of them has written anything */
+	CHECK(pread(fd, first, 512, (off_t)ADVFS5_HDR_POS) == 512 &&
+	    memcmp(first, zero, 512) == 0);
+
+	MKFS("-x v5 -l 64m -d data -f homes", 0, "log of 64 MiB");
+	places();
+	good(__LINE__);
+	CHECK(ADVFS_R64(hdr.log_blk_cnt) == 64U * MIB / 4096U);
+	CHECK(run("grep -c homes", "", "") == 0);
+	/* Another one is only made over it with -F */
+	MKFS("-x v5", 1, "-F");
+	MKFS("-x v5 -F -b 16k", 0, "16384 bytes");
+	good(__LINE__);
+	/* And version 4 leaves nothing of it */
+	MKFS("-F", 0, "");
+	CHECK(check() == ADVFS_E_CORRUPT);
+}
+
+int
+main(void)
+{
+	static const uint32_t kib[] = { 4, 16, 64 };
+	uint32_t i;
+
+	fd = mkstemp(path);
+	if (fd < 0) {
+		perror(path);
+		return 1;
+	}
+	options();
+	sizes();
+	for (i = 0; i < 3U; i++) {
+		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
+		make_files();
+		good(__LINE__);
+		CHECK(res.nfolder == 2 && res.nfile == 3 && res.nother == 1);
+		damage();
+	}
+	(void)unlink(path);
+	printf("test_mkfs5: %d failed\n", nfail);
+	return nfail != 0;
+}

@@ -74,3 +74,4 @@ __pycache__/
 tests/corpus/san/
 tests/corpus/volumes/
 tests/corpus/volumes.new/
+tests/unit/test_mkfs5
