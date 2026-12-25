@@ -12,6 +12,9 @@
  *   - a repair that says it is complete leaves something behind,
  *   - repairs do not come to an end,
  *   - the journal is not clean after a repair,
+ *   - more runs than usual end with errors that have no repair, with a volume
+ *     that cannot be repaired at all, or with the loss of a file that the
+ *     damage did not touch.  See limit().
  *   - the checker crashes (build it with the sanitizers).
  * A single run prints what the checker says.  The image has to be clean and
  * is not changed.
@@ -134,7 +137,7 @@ damage(advfs_dom_t *dom)
 	static const uint32_t vals[] = { 0, 1, 2, 3, 0xffffffffU, 0x7fffffffU,
 	    0x8000U, 0xffffU, 28, 1022, 160, 0x80000000U };
 	uint8_t pg[ADVFS_PGSZ], other[ADVFS_PGSZ];
-	uint32_t n = 1U + rnd(6), i, vd, blk, off, v, len;
+	uint32_t n = 1U + rnd(6), i, vd, blk, off, v, len, tries = 100;
 
 	while (n-- > 0) {
 		i = rnd(nmeta);
@@ -184,7 +187,12 @@ damage(advfs_dom_t *dom)
 			memcpy(pg + off, other, len);
 			break;
 		}
-		(void)advfs_dom_write(dom, vd, blk, pg);
+		/* Zeros in place of zeros are no damage */
+		if (advfs_dom_read(dom, vd, blk, other) == ADVFS_E_OK &&
+		    memcmp(pg, other, sizeof(pg)) == 0 && tries-- > 0)
+			n++;
+		else
+			(void)advfs_dom_write(dom, vd, blk, pg);
 	}
 }
 
@@ -503,18 +511,26 @@ ref_words(advfs_mcell_t *mc, bool chain, uint8_t **vd, uint32_t *nvd,
 	return true;
 }
 
-/* The safe repairs, and then all.  Counts what is lost without a word. */
+/*
+ * The safe repairs, and then all.  Counts what is lost without a word, and what
+ * is reported but not put right: it can be unknown what was in front of an
+ * mcell.  With one wrong reference nothing is beyond repair.  attr: it leads to
+ * extended attributes.  The safe repairs report and keep those, but all repairs
+ * give them up.
+ */
 static void
-try_ref(advfs_dom_t *dom, FILE *out, uint32_t num, const char *what,
-    uint32_t *silent, uint32_t *lost)
+try_ref(advfs_dom_t *dom, FILE *out, uint32_t num, bool attr, const char *what,
+    uint32_t *silent, uint32_t *lost, uint32_t *given)
 {
 	advfs_check_opt_t opt = { out, true, false, true, true, NULL,
 	    NULL };
 	advfs_check_res_t res;
 	uint32_t tag;
+	bool told;
 
 	advfs_check(dom, &opt, &res);
 	tag = changed(dom);
+	told = res.nleft > 0;
 	if (tag != 0 && !res.fatal && res.nleft == 0) {
 		printf("tag %u, %s: the safe repairs end well, but tag %u is "
 		    "not what it was\n", num, what, tag);
@@ -522,8 +538,31 @@ try_ref(advfs_dom_t *dom, FILE *out, uint32_t num, const char *what,
 	}
 	opt.fix_all = true;
 	advfs_check(dom, &opt, &res);
-	if (changed(dom) != 0)
+	tag = changed(dom);
+	if (!res.fatal && tag == num && attr && told) {
+		(*given)++;
+	} else if (res.fatal || (tag != 0 && res.nleft == 0)) {
+		printf("tag %u, %s: all repairs %s, but tag %u is not what it "
+		    "was\n", num, what, res.fatal ? "give up" : "end well",
+		    tag);
+		(*silent)++;
+	} else if (tag != 0 || res.nleft > 0) {
 		(*lost)++;
+	}
+}
+
+/*
+ * Some damage has no repair, but it is rare.  True if it was not: then it is
+ * the checker that does not repair what it could.  A few are always possible,
+ * so that this makes sense for a small number of runs, too.
+ */
+static bool
+limit(const char *what, uint32_t n, uint32_t runs, uint32_t percent)
+{
+	if (n <= 3U + (uint32_t)((uint64_t)runs * percent / 100U))
+		return false;
+	printf("%u of %u runs %s: that is too many\n", n, runs, what);
+	return true;
 }
 
 /*
@@ -535,7 +574,7 @@ static int
 all_refs(advfs_dom_t *dom, FILE *out, uint32_t first, uint32_t step)
 {
 	uint32_t i, k, bit, nvd, nid = sizeof(advfs_mcell_id_t), runs = 0;
-	uint32_t silent = 0, lost = 0, ncell, n;
+	uint32_t silent = 0, lost = 0, given = 0, ncell, n, nlong = 0, nprops = 0;
 	const advfs_cell_ref_t *c, *to;
 	advfs_props_t props;
 	advfs_bmt_page_t pg;
@@ -546,6 +585,22 @@ all_refs(advfs_dom_t *dom, FILE *out, uint32_t first, uint32_t step)
 
 	if (first >= nfiles) {
 		printf("There are only %u files.\n", nfiles);
+		return 2;
+	}
+	for (i = 0; i < nfiles; i++) {
+		if (advfs_file_open(dom, files[i].num, &f) != ADVFS_E_OK ||
+		    advfs_props_load(dom, &f, &props) != ADVFS_E_OK)
+			return 2;
+		nlong += f.map.ncell > 2U;
+		nprops += props.ncell > 1U;
+		advfs_props_free(&props);
+		advfs_file_close(&f);
+	}
+	printf("%u files, %u with a long extent map, %u with attributes in "
+	    "other mcells\n", nfiles, nlong, nprops);
+	if (nlong == 0 || nprops == 0) {
+		printf("No reference to damage leads anywhere: this needs "
+		    "another volume.\n");
 		return 2;
 	}
 	for (i = first; i < nfiles; i += step) {
@@ -601,16 +656,18 @@ all_refs(advfs_dom_t *dom, FILE *out, uint32_t first, uint32_t step)
 				snprintf(cur, sizeof(cur), "tag %u, %s: "
 				    "died\n", files[i].num, what);
 				alarm(TIMEOUT);
-				try_ref(dom, out, files[i].num, what, &silent,
-				    &lost);
+				try_ref(dom, out, files[i].num, k >= n, what,
+				    &silent, &lost, &given);
 				runs++;
 			}
 		}
 		free(cell);
 	}
-	printf("%u files, %u wrong references: %u lost something without a "
-	    "word, %u were not put right by all repairs\n", nfiles, runs,
-	    silent, lost);
+	printf("%u wrong references: %u lost something without a word, %u "
+	    "were not put right by all repairs, %u made them give up extended "
+	    "attributes\n", runs, silent, lost, given);
+	if (limit("were not put right", lost, runs, 3))
+		silent++;
 	return silent > 0;
 }
 
@@ -618,7 +675,7 @@ int
 main(int argc, char *argv[])
 {
 	uint32_t seed, i, runs, fatal = 0, left = 0, good = 0, bad = 0, r2 = 0;
-	uint32_t lost, less = 0, gone = 0, n, tag;
+	uint32_t lost, less = 0, gone = 0, ngone = 0, n, tag;
 	int rc;
 	bool refs;
 	enum jstate st;
@@ -701,9 +758,11 @@ main(int argc, char *argv[])
 			continue;
 		}
 		n = count_lost(&dom, true);
-		if (n > 0 && getenv("FUZZ_LOST") != NULL)
-			printf("seed %u: %u undamaged files lost\n", seed, n);
+		if (n > 0)
+			printf("seed %u: all repairs lost %u undamaged "
+			    "files\n", seed, n);
 		gone += n;
+		ngone += n > 0;
 		st = repair(&dom, out, &b, false, NULL, NULL, NULL);
 		if (b.fatal ||
 		    b.nerr != a.nleft || b.nleak != a.nleak_left) {
@@ -736,5 +795,9 @@ main(int argc, char *argv[])
 	free(files);
 	if (good + left == 0)
 		printf("No run was checked again.\n");
+	if (limit("have errors left", left, runs, 10) |
+	    limit("are beyond repair", fatal, runs, 8) |
+	    limit("lost undamaged files", ngone, runs, 1))
+		bad++;
 	return bad > 0 || good + left == 0;
 }
