@@ -1623,8 +1623,40 @@ flush(advfs_io_ops_t *io)
 	return -1;
 }
 
+static int
+wipe(advfs_io_ops_t *io, uint64_t pg, uint64_t end)
+{
+	uint8_t page[ADVFS_PGSZ];
+
+	memset(page, 0, sizeof(page));
+	for (; pg < end; pg++) {
+		if (io->write(io->ctx, pg * ADVFS_PGSZ, page,
+		    sizeof(page)) != 0) {
+			fprintf(stderr, "mkfs_advfs: wipe page %llu "
+			    "failed\n", (unsigned long long)pg);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* The place of the far copy of a version 5 volume that is there, or 0 */
+static uint64_t
+old_far_copy(int fd)
+{
+	const uint64_t size = advfs_io_posix_size(fd);
+	advfs5_hdrs_t hs;
+	uint64_t pos;
+
+	if (!advfs5_hdrs_read(fd, size, &hs))
+		return 0;
+	pos = ADVFS_R64(hs.copy[hs.best].h.far_pos);
+	return pos < size && size - pos >= ADVFS_PGSZ ? pos : 0;
+}
+
 /* ------------------------------------------------------------------ */
-/* wipe_signatures -- zero the pages in front of the RBMT and the      */
+/* wipe_signatures -- zero the pages up to the first one of the RBMT,  */
+/* the far copy of the header of an old volume of version 5, and the   */
 /* last 1 MiB of the device, and of a volume that is smaller, where    */
 /* other filesystems, ZFS and RAID keep the signatures that blkid      */
 /* looks for.  Must run before any metadata is written, because the    */
@@ -1634,24 +1666,26 @@ static int
 wipe_signatures(advfs_io_ops_t *io, int fd, uint64_t blk_cnt)
 {
 	uint8_t page[ADVFS_PGSZ];
-	uint64_t pg;
+	const uint64_t old = old_far_copy(fd);
+	uint64_t pg = blk_cnt > MK_WIPE_TAIL_PGS ?
+	    blk_cnt - MK_WIPE_TAIL_PGS : 0;
 	uint64_t off, end = blk_cnt * ADVFS_PGSZ;
 	uint64_t sz = advfs_io_posix_size(fd);
 
+	/*
+	 * An old superblock or header may not come back with new metadata
+	 * behind it, or with an end that is lost.  So they go first, and the
+	 * metadata page that a superblock of version 4 can be made from again.
+	 * The far copy of a header would lead a search to the old volume.
+	 */
 	memset(page, 0, sizeof(page));
-	for (pg = 0; pg < blk_cnt; pg++) {
-		if (pg == MSFS_RESERVED_BLKS &&
-		    blk_cnt - pg > MK_WIPE_TAIL_PGS)
-			pg = blk_cnt - MK_WIPE_TAIL_PGS;
-		if (io->write(io->ctx, (uint64_t)pg * ADVFS_PGSZ, page,
-		    sizeof(page)) != 0) {
-			fprintf(stderr, "mkfs_advfs: wipe page %llu "
-			    "failed\n", (unsigned long long)pg);
-			return -1;
-		}
-	}
-	/* An old superblock may not come back with the new journal behind it */
-	if (flush(io) != 0)
+	if (wipe(io, 0, MSFS_RESERVED_BLKS) != 0 ||
+	    /* The new volume does not need it if it ends in front of it */
+	    (old != 0 && wipe(io, old / ADVFS_PGSZ, old / ADVFS_PGSZ + 1U) !=
+	    0 && old < end) || flush(io) != 0 ||
+	    wipe(io, MSFS_RESERVED_BLKS, MSFS_RESERVED_BLKS + 1U) != 0 ||
+	    wipe(io, pg > MSFS_RESERVED_BLKS ? pg : MSFS_RESERVED_BLKS + 1U,
+	    blk_cnt) != 0 || flush(io) != 0)
 		return -1;
 	off = sz > MK_WIPE_TAIL_PGS * ADVFS_PGSZ ?
 	    sz - MK_WIPE_TAIL_PGS * ADVFS_PGSZ : 0;
