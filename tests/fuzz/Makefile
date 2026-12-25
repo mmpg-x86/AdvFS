@@ -8,7 +8,8 @@ CFLAGS   = -std=c99 -Wall -Wextra -Werror -O1 -g \
            -I../../lib/userspace/include \
            -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64
 LIB      = ../../lib/userspace
-SRCS     = $(addprefix $(LIB)/advfs_,dom.c jrnl.c check.c props.c io_posix.c) \
+SRCS     = $(addprefix $(LIB)/advfs_,dom.c jrnl.c check.c props.c io_posix.c \
+               scramble.c) \
            $(wildcard $(LIB)/advfs5_*.c ../../lib/advfs/advfs5_*.c)
 MKFS    ?= ../../tools/mkfs/mkfs_advfs
 FILL    ?= ../../tools/advfsimg-populate/advfsimg-populate
