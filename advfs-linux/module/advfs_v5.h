@@ -273,6 +273,8 @@ void advfs_v5_txn_grow_quota(struct v5_txn *t, struct v5_quota *q,
     uint64_t pos);
 uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t vd, uint64_t goal,
     uint32_t want, uint64_t *blk);
+uint32_t advfs_v5_alloc_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
+    uint32_t want, uint32_t look, uint64_t *blk, uint32_t *found);
 uint32_t advfs_v5_alloc_data(struct v5_txn *t, uint32_t vd, uint64_t goal,
     uint32_t want, uint32_t more, uint64_t *blk);
 int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
@@ -388,6 +390,11 @@ bool advfs_v5_cut_all_ahead(struct super_block *sb, struct inode *like,
 void advfs_v5_init_data(struct inode *inode);
 void advfs_v5_ioend_work(struct work_struct *work);
 int advfs_v5_set_size(struct inode *inode, loff_t size);
+int advfs_v5_may_change(struct inode *inode);
+
+/* advfs_v5_defrag.c */
+int advfs_v5_defrag(struct inode *inode, uint64_t pos, uint64_t end,
+    uint64_t *moved);
 
 /* advfs_v5_dir.c */
 extern const struct file_operations advfs_v5_dir_fops;

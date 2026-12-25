@@ -504,6 +504,255 @@ P
 	check "ahead $1"
 }
 
+# Pieces of files are put together: with holes, unwritten blocks, while others use the
+# file, on a full volume, and with a crash in the middle
+together() {	# block size
+	mkfs $1 $(($1 > 16 ? 600 : 200))
+	mnt rw || { fail "together $1: no mount"; return; }
+	cat > /tmp/together.py <<'P'
+import ctypes, errno, fcntl, hashlib, mmap, os, random, signal, struct, sys, time
+mnt, bs, how = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+libc, c = ctypes.CDLL(None, use_errno=True), ctypes.c_long
+def extents(name):
+    fd = os.open(f"{mnt}/{name}", os.O_RDONLY)
+    a = bytearray(struct.pack("=QQLLLL", 0, 1 << 62, 1, 0, 4000, 0)) + bytes(56 * 4000)
+    fcntl.ioctl(fd, 0xc020660b, a)
+    os.close(fd)
+    out = []
+    for i in range(struct.unpack_from("=L", a, 20)[0]):
+        log, phys, n, _, _, fl = struct.unpack_from("=QQQQQL", a, 32 + 56 * i)
+        out.append((log, phys, n, bool(fl & 0x800)))
+    return out
+def pieces(name):
+    n, end = 0, None
+    for log, phys, size, _ in extents(name):
+        n += end != (log, phys)
+        end = (log + size, phys + size)
+    return n
+def state(name):
+    """which bytes are data, unwritten and holes"""
+    out = []
+    for log, _, n, un in extents(name):
+        if out and out[-1][0] + out[-1][1] == log and out[-1][2] == un:
+            out[-1][1] += n
+        else:
+            out.append([log, n, un])
+    return out
+def defrag(name):
+    fd = os.open(f"{mnt}/{name}", os.O_RDONLY)
+    try:
+        r = fcntl.ioctl(fd, 0xc0204104, struct.pack("4Q", 0, (1 << 64) - 1, 0, 0))
+    finally:
+        os.close(fd)
+    return struct.unpack("4Q", r)[2]
+def digest(name):
+    return hashlib.sha256(open(f"{mnt}/{name}", "rb").read()).hexdigest()
+def scatter(name, blocks, seed):
+    rnd, at = random.Random(seed), list(range(blocks))
+    rnd.shuffle(at)
+    fd = os.open(f"{mnt}/{name}", os.O_RDWR | os.O_CREAT)
+    for n, b in enumerate(at):
+        if b % 97 == 5:
+            continue                            # a hole
+        if b % 31 == 7:
+            os.posix_fallocate(fd, b * bs, bs)  # unwritten, or a hole that is none
+        else:
+            os.pwrite(fd, rnd.randbytes(bs), b * bs)
+        if n % 50 == 0:
+            os.fsync(fd)
+    os.pwrite(fd, b"end", blocks * bs)
+    os.fsync(fd)
+    os.close(fd)
+
+if how == "check":                              # after a crash
+    want = open("/tmp/together.sum").read()
+    if digest("c") != want:
+        sys.exit("other contents after a crash")
+    defrag("c")
+    os.sync()
+    if digest("c") != want:
+        sys.exit("other contents after a crash and another time")
+    st = os.stat(f"{mnt}/c")
+    n = sum(x[2] for x in extents("c"))
+    if st.st_blocks * 512 > n + 16 * bs:
+        sys.exit(f"{st.st_blocks * 512} bytes are used for {n}")
+    sys.exit()
+if how == "crash":
+    scatter("c", 1500, 3)
+    os.sync()
+    open("/tmp/together.sum", "w").write(digest("c"))
+    if not os.fork():
+        try:
+            defrag("c")
+        except OSError:
+            pass
+        os._exit(0)
+    time.sleep(float(sys.argv[4]))
+    fd = os.open(mnt, os.O_RDONLY)
+    fcntl.ioctl(fd, 0x8004587d, struct.pack("I", int(sys.argv[5])))
+    os.wait()
+    sys.exit()
+
+scatter("a", 1500, 1)
+before, st, what, n = digest("a"), os.stat(f"{mnt}/a"), state("a"), pieces("a")
+moved = defrag("a")
+os.sync()
+now = os.stat(f"{mnt}/a")
+print(f"{n} pieces, {pieces('a')} after {moved // 1024} KiB")
+if digest("a") != before or state("a") != what:
+    sys.exit("other contents")
+if (st.st_mtime_ns, st.st_ctime_ns, st.st_size) != (now.st_mtime_ns, now.st_ctime_ns, now.st_size):
+    sys.exit("other times or size")
+holes = sum(1 for i, x in enumerate(what) if i and what[i - 1][0] + what[i - 1][1] != x[0]) + 1
+if n < 100 or pieces("a") > holes + 1:
+    sys.exit(f"not together, there are {holes} parts")
+if now.st_blocks > st.st_blocks + 8 * bs // 512:
+    sys.exit(f"{now.st_blocks} sectors, before {st.st_blocks}")
+if defrag("a"):
+    sys.exit("again some work")
+open("/proc/sys/vm/drop_caches", "w").write("3")
+if digest("a") != before:
+    sys.exit("other contents on the disk")
+
+# Others write, read and map it
+size, end = 600 * bs, time.time() + 8
+fd = os.open(f"{mnt}/u", os.O_RDWR | os.O_CREAT)
+kids = []
+for k in range(4):                              # each has its own blocks
+    kids.append(os.fork())
+    if kids[-1]:
+        continue
+    rnd, want = random.Random(k), {}
+    fd = os.open(f"{mnt}/u", os.O_RDWR | (os.O_DIRECT if k == 1 else 0))
+    buf = mmap.mmap(-1, bs)
+    m = mmap.mmap(fd, 0) if k == 2 and os.ftruncate(fd, size) is None else None
+    while time.time() < end:
+        b = rnd.randrange(150) * 4 + k
+        if b in want and rnd.random() < 0.5:
+            if k == 1:
+                os.preadv(fd, [buf], b * bs)
+                got = buf[:]
+            else:
+                got = m[b * bs:(b + 1) * bs] if m else os.pread(fd, bs, b * bs)
+            if got != want[b]:
+                print(f"process {k}, block {b} is different")
+                os._exit(1)
+        elif k != 2 and rnd.random() < 0.2:
+            if libc.fallocate(fd, 3, c(b * bs), c(bs)):
+                os._exit(2)
+            want[b] = bytes(bs)
+        else:
+            buf[:] = want[b] = rnd.randbytes(16) * (bs // 16)
+            if m:
+                m[b * bs:(b + 1) * bs] = want[b]
+            else:
+                os.pwritev(fd, [buf], b * bs)
+    os._exit(0)
+n = moved = busy = 0
+while time.time() < end:
+    try:
+        moved += defrag("u")
+        n += 1
+    except OSError as e:
+        if e.errno != errno.EBUSY:              # a mapped page is dirty again
+            raise
+        busy += 1
+if any([os.waitpid(k, 0)[1] for k in kids]):
+    sys.exit("a process failed")
+print(f"{n} times with others, {moved // 1024} KiB, {busy} times busy")
+
+# Blocks in the place that it needs for itself
+def last_block():
+    fd, low, high = os.open(f"{mnt}/last", os.O_RDWR | os.O_CREAT), 0, 1 << 63
+    while high - low > 1:
+        mid = (low + high) // 2
+        try:
+            os.ftruncate(fd, mid)
+            low = mid
+        except OSError:
+            high = mid
+    os.close(fd)
+    os.unlink(f"{mnt}/last")
+    return low // bs
+keep, last = 1, last_block()
+scatter("p", 200, 5)
+fd = os.open(f"{mnt}/p", os.O_RDWR)
+for b in range(last - 60, last, 2):
+    if libc.fallocate(fd, keep, c(b * bs), c(bs)):
+        sys.exit("no block behind the end")
+os.close(fd)
+before = digest("p")
+defrag("p")
+if digest("p") != before or pieces("p") > 10:
+    sys.exit(f"{pieces('p')} pieces with blocks at the last place")
+start = last - (4 << 20) // bs
+fd = os.open(f"{mnt}/far", os.O_RDWR | os.O_CREAT)
+os.pwrite(fd, b"x" * bs, (start - 3) * bs)
+os.fsync(fd)
+os.pwrite(fd, b"y" * bs, (start - 2) * bs)
+if libc.fallocate(fd, keep, c((start - 1) * bs), c(2 * bs)):
+    sys.exit("no block behind a far end")
+os.fsync(fd)
+defrag("far")
+if os.pread(fd, 2 * bs, (start - 3) * bs) != b"x" * bs + b"y" * bs:
+    sys.exit("other contents of a far block")
+os.close(fd)
+os.unlink(f"{mnt}/far")
+
+# No free place is better than what the file has
+part = 5 << 20
+fds = [os.open(f"{mnt}/{n}", os.O_RDWR | os.O_CREAT) for n in ("two", "between")]
+for at in range(2):
+    for fd in fds:
+        os.posix_fallocate(fd, at * part, part)
+        os.pwrite(fd, bytes([at + 1]) * part, at * part)
+        os.fsync(fd)
+
+# Not much space left
+fd = os.open(f"{mnt}/fill", os.O_RDWR | os.O_CREAT)
+size = 64 << 20
+while size >= bs:
+    try:
+        os.posix_fallocate(fd, os.fstat(fd).st_size, size)
+    except OSError:
+        size //= 2
+size = os.fstat(fd).st_size
+for at in range(0, size - (9 << 20), 9 << 20):
+    if libc.fallocate(fd, 3, c(at), c(9 << 19)):
+        sys.exit("no hole")
+n, before = pieces("two"), digest("two")
+moved = defrag("two")
+print(f"{n} pieces, {pieces('two')} after {moved // 1024} KiB without a better place")
+if pieces("two") > n or moved or digest("two") != before:
+    sys.exit("useless work")
+for at in range(0, size, 9 << 20):
+    try:
+        os.posix_fallocate(fd, at, min(9 << 20, size - at))
+    except OSError as e:                        # its map can need a block more
+        if e.errno != errno.ENOSPC:
+            raise
+before = digest("u")
+defrag("u")
+if digest("u") != before:
+    sys.exit("other contents on a full volume")
+P
+	python3 /tmp/together.py $M $(($1 * 1024)) use || fail "together $1"
+	umount $M
+	check "together $1"
+	for i in 0.02:1 0.05:2 0.1:1 0.2:2 0.3:1; do
+		mkfs $1 $(($1 > 16 ? 600 : 200))
+		mnt rw || { fail "together $1: no mount"; return; }
+		python3 /tmp/together.py $M $(($1 * 1024)) crash ${i%:*} ${i#*:} ||
+		    fail "together $1, crash $i"
+		umount $M
+		check "together $1, crash $i"
+		mnt rw && python3 /tmp/together.py $M $(($1 * 1024)) check ||
+		    fail "together $1, after crash $i"
+		umount $M
+		check "together $1, after crash $i"
+	done
+}
+
 stress() {	# block size, seed
 	local d=/xfstests/ltp ops i
 	[ -x $d/fsx ] && [ -x $d/fsstress ] || return 0
@@ -572,6 +821,7 @@ for bs in ${V5_BLOCKS:-4 16 64}; do
 	pieces $bs
 	small $bs
 	ahead $bs
+	together $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do
 		for how in end flush crash; do
 			data $bs $seed ${V5_OPS:-1500} $how

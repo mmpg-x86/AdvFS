@@ -535,6 +535,7 @@ struct find {
 	uint32_t	look;		/* a run of that many is a good one */
 	bool		data;		/* at the goal, one block is enough */
 	bool		tree;		/* for blocks of a tree */
+	uint32_t	*found;		/* how many there are, or NULL */
 };
 
 static uint32_t find_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
@@ -603,6 +604,8 @@ static uint32_t find_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
 			len = find_in_area(t, vol, area, 0, look, &first);
 		cond_resched();
 	}
+	if (f->found)
+		*f->found = len;
 	len = min(len, want);
 	if (!len) {
 		advfs_v5_txn_fail(t, -ENOSPC);
@@ -661,6 +664,16 @@ uint32_t advfs_v5_alloc_data(struct v5_txn *t, uint32_t vd, uint64_t goal,
 {
 	const struct find f = { .want = want, .more = more, .look = FIND_LOOK,
 		.data = true };
+
+	return find_run(t, vd, goal, &f, blk);
+}
+
+/* All of them in one run, and best in one that has look blocks. found is how many it
+ * has, as far as somebody looked. */
+uint32_t advfs_v5_alloc_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
+    uint32_t want, uint32_t look, uint64_t *blk, uint32_t *found)
+{
+	const struct find f = { .want = want, .look = look, .found = found };
 
 	return find_run(t, vd, goal, &f, blk);
 }

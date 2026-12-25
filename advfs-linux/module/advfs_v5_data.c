@@ -766,7 +766,7 @@ void advfs_v5_init_data(struct inode *inode)
 #if ADVFS_V5_WRITE
 /* Is there a reason why the contents of this file cannot change? The caller has
  * the inode lock. */
-static int v5_may_change(struct inode *inode)
+int advfs_v5_may_change(struct inode *inode)
 {
 	if (advfs_v5_read_only(inode))
 		return -EROFS;
@@ -1105,7 +1105,7 @@ static ssize_t v5_write_once(struct kiocb *iocb, struct iov_iter *from,
 	ret = generic_write_checks(iocb, from);
 	if (ret <= 0)
 		goto out;
-	ret = v5_may_change(inode);
+	ret = advfs_v5_may_change(inode);
 	if (!ret)
 		ret = kiocb_modified(iocb);
 	/* Those that share a block with this one */
@@ -1193,7 +1193,7 @@ int advfs_v5_set_size(struct inode *inode, loff_t size)
 	if (size == old && (vi->tiny || (!vi->uncut && !vi->map.list &&
 	    !vi->map.height && vi->disk_size == size)))
 		return 0;
-	err = v5_may_change(inode);
+	err = advfs_v5_may_change(inode);
 	if (err)
 		return err;
 	inode_dio_wait(inode);
@@ -1304,7 +1304,7 @@ static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
-	err = v5_may_change(inode);
+	err = advfs_v5_may_change(inode);
 	if (!err && !(mode & FALLOC_FL_KEEP_SIZE))
 		err = inode_newsize_ok(inode, max(end, i_size_read(inode)));
 	if (!err)

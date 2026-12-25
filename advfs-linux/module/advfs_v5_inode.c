@@ -429,9 +429,36 @@ static int v5_going_down(struct super_block *sb, __u32 __user *arg)
 	return 0;
 }
 
+static long v5_ioctl_defrag(struct file *file,
+    struct advfs_defrag_info __user *uinfo)
+{
+	struct inode *inode = file_inode(file);
+	struct advfs_defrag_info info;
+	uint64_t end;
+	int err;
+
+	if (!(file->f_mode & FMODE_WRITE) && !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&info, uinfo, sizeof(info)))
+		return -EFAULT;
+	if (info.flags || !info.len || !S_ISREG(inode->i_mode))
+		return -EINVAL;
+	if (check_add_overflow(info.start, info.len, &end))
+		end = U64_MAX;
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+	err = advfs_v5_defrag(inode, info.start, end, &info.moved);
+	mnt_drop_write_file(file);
+	return copy_to_user(uinfo, &info, sizeof(info)) ? -EFAULT : err;
+}
+
 long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
+	case ADVFS_IOC_DEFRAG:
+		return v5_ioctl_defrag(file,
+		    (struct advfs_defrag_info __user *)arg);
 	case ADVFS_IOC_GOINGDOWN:
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
