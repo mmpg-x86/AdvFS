@@ -299,6 +299,28 @@ def blocks(t):
             rc, log = t.salvage(path)
             if rc != 4 or any(x not in log for x in text):
                 fail(case, 'with a block of', name, 'exit status', rc, log)
+    # Many files have a part in the frag file, but its map is in no message
+    with open(t.vols('v4-basic')[0], 'rb') as f:
+        data = bytearray(f.read())
+    maps = [(struct.unpack_from('<I', data, off + 8)[0], recs[1] + 64)
+            for off, recs in cells(data) if 1 in recs and
+            struct.unpack_from('<H', data, recs[1] + 58)[0] == 2]
+    frag = [o for tag, o in maps if tag == 1][-1]
+    file = [o for tag, o in maps if tag > 5 and
+            data[o:o + 4] != b'\xff\xff\xff\xff'][-1]
+    data[frag:frag + 4] = data[file:file + 4]
+    with open(path, 'wb') as f:
+        f.write(data)
+    rc, log = t.salvage(path)
+    if rc != 4 or 'the frag file has blocks of other files' not in log:
+        fail('v4-basic with blocks of the frag file: exit status', rc, log)
+    # The device can be larger than the volume
+    for case in ('v3-basic', 'v4-basic'):
+        shutil.copyfile(t.vols(case)[0], path)
+        os.truncate(path, 1 << 30)
+        rc, log = t.salvage(path)
+        if rc != t.salvage(t.vols(case)[0])[0] or 'bitmap' in log:
+            fail(case, 'on a larger device: exit status', rc, log)
     # A fileset in a state that nobody knows
     for case in ('v3-basic', 'v4-basic'):
         with open(t.vols(case)[0], 'rb') as f:

@@ -1930,23 +1930,30 @@ blocks_files(advfs_t64_t *t, struct blocks *b, const advfs_volume_t *v,
 	advfs_cell_ref_t c = { v->vd, 0, 0 };
 	advfs_bmt_page_t pg;
 	advfs_map_t map;
+	uint32_t r, k;
 	int rc = ADVFS_E_OK;
 
-	for (c.page = 0; c.page < bmt->npages; c.page++) {
-		if (page_read(t, bmt, c.page, &pg) != ADVFS_E_OK)
+	/* A damaged map can have a hole of any size */
+	for (r = 0; r < bmt->nrun; r++) {
+		if (bmt->run[r].blk == ADVFS_XTNT_TERM)
 			continue;
-		for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
-			if (!is_prim(&pg.bsMCA[c.cell]))
+		for (k = 0; k < bmt->run[r].cnt; k++) {
+			c.page = bmt->run[r].page + k;
+			if (page_read(t, bmt, c.page, &pg) != ADVFS_E_OK)
 				continue;
-			rc = map_load(t, false, &c, &map);
-			if (rc == ADVFS_E_OK && shared)
-				rc = blocks_shared(t, b, &map,
-				    &pg.bsMCA[c.cell]);
-			else if (rc == ADVFS_E_OK)
-				blocks_use(t, b, &map);
-			advfs_map_free(&map);
-			if (rc != ADVFS_E_OK)
-				return rc;
+			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
+				if (!is_prim(&pg.bsMCA[c.cell]))
+					continue;
+				rc = map_load(t, false, &c, &map);
+				if (rc == ADVFS_E_OK && shared)
+					rc = blocks_shared(t, b, &map,
+					    &pg.bsMCA[c.cell]);
+				else if (rc == ADVFS_E_OK)
+					blocks_use(t, b, &map);
+				advfs_map_free(&map);
+				if (rc != ADVFS_E_OK)
+					return rc;
+			}
 		}
 	}
 	return rc;
@@ -1979,7 +1986,12 @@ blocks_rsvd(advfs_t64_t *t, struct blocks *b, const advfs_volume_t *v)
 		vb->have_sbm = map.err == ADVFS_MAP_OK;
 		for (p = 0; (uint64_t)p * ADVFS_SBM_BITS < vb->nbits; p++) {
 			if (page_read(t, &map, p, &pg) != ADVFS_E_OK) {
-				vb->have_sbm = false;
+				/* It only covers the volume, and the device
+				 * can be larger */
+				if (p == 0 || v->vd_blk_cnt == 0 ||
+				    (uint64_t)p * ADVFS_SBM_BITS *
+				    bit_blks(t) < v->vd_blk_cnt)
+					vb->have_sbm = false;
 				break;
 			}
 			for (i = 0; i < ADVFS_SBM_BITS; i++) {
@@ -1994,6 +2006,32 @@ blocks_rsvd(advfs_t64_t *t, struct blocks *b, const advfs_volume_t *v)
 	}
 	blocks_use(t, b, &v->rsv[ADVFS_RSV_BMT]);
 	return ADVFS_E_OK;
+}
+
+/* The frag file is no file for anybody, so it has to be named here */
+static void
+frags_check(advfs_t64_t *t)
+{
+	char nm[4U * ADVFS_BFS_NAME_SZ + 8U];
+	const advfs_t64_set_t *s;
+	uint32_t i, k;
+
+	for (i = 0; i < t->nset; i++) {
+		s = &t->set[i];
+		for (k = 0; k < t->nshared; k++) {
+			if (s->frag_tag == 0 || t->shared[k].num !=
+			    s->frag_tag || (t->shared[k].set != s->tag &&
+			    (s->orig_tag == 0 ||
+			    t->shared[k].set != s->orig_tag)))
+				continue;
+			bad(t, "Fileset \"%s\": the frag file has blocks of "
+			    "other files: small files and the ends of others "
+			    "can have wrong contents.",
+			    advfs_name_str(s->name, (uint32_t)strlen(s->name),
+			    nm, sizeof(nm)));
+			break;
+		}
+	}
 }
 
 /*
@@ -2056,6 +2094,7 @@ blocks_check(advfs_t64_t *t)
 	}
 	for (i = 0; i < t->dom->nvol && rc == ADVFS_E_OK; i++)
 		rc = blocks_files(t, b, &t->dom->vol[i], true);
+	frags_check(t);
 	for (i = 0; i < t->dom->nvol; i++) {
 		free(b[i].used);
 		free(b[i].twice);
