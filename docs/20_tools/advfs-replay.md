@@ -322,6 +322,11 @@ log: nothing to replay, log is clean
 - **Blocks.**  `volume 1 block 600: segments 2 to 3, ok` is a block that the
   replay makes from segments 2 to 3, and what is wrong with its header.
 
+Every command first prints `<volume>: the header and its copies are not the
+same; advfsdb header shows them` for each volume whose header and copies are not
+all good and of the same generation.  This does not change the exit status, and
+`replay` does not make the copies equal.
+
 If there are blocks to write and the log is marked clean, the tools read them
 from the disk.  The line with their number then ends with one of these:
 
