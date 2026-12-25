@@ -8,7 +8,8 @@
 # CASE.SET.list has the files of a fileset, one in a line, sorted:
 #   path|type|mode|uid|gid|size|nlink|mtime|rdev or link target|md5
 # CASE.SET.xattr has the property lists: "path: name=0x<value>"
-# CASE.SET.norecovery.list is what is there without a replay of the log.
+# CASE.SET.norecovery.list is what is there without a replay of the log, and
+# CASE.SET.list what is there with it.
 set -u
 M=/mnt/test bad=0 n=0
 # With "user." in front these names are too long for Linux
@@ -71,11 +72,6 @@ for img in /images/*.img; do
 		more=$opt
 		if [ "${set%.norecovery}" != "$set" ]; then
 			set=${set%.norecovery} more=$opt,norecovery
-		elif [ -e "${list%.list}.norecovery.list" ]; then
-			# Not possible yet, but it must not show the old state silently
-			mount -t advfs -o "fileset=$set$opt" /dev/vda $M 2>/dev/null &&
-				{ echo "FAIL: $case: mounted without a replay"; bad=$((bad + 1)); umount $M; }
-			continue
 		fi
 		n=$((n + 1))
 		dmesg -C
