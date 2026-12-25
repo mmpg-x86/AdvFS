@@ -15,6 +15,7 @@ Without names it takes all volumes.  For each it checks:
   The first module (9afbe82) has left an error in its own volumes.
 - fsck_advfs changes nothing if it says that all is well, but for the replay of
   the journal.
+- advfs-replay changes nothing if the journal is clean.
 - After fsck_advfs -p or -y says that all is well or repaired (exit status 0 or
   1), -n finds nothing, and the same run again changes nothing."""
 
@@ -170,8 +171,10 @@ class Volume:
             rc, log = self.command(text)
             n = self.diff()
             fsck = text.startswith('fsck')
-            if n > 0 and (kept or (fsck and rc == 0 and
-                                   b'replayed' not in log)):
+            # A journal that is clean has nothing to replay
+            idle = not fsck and self.name.endswith('-clean')
+            if n > 0 and (kept or idle or (fsck and rc == 0 and
+                                           b'replayed' not in log)):
                 self.fail('%s: exit status %s, changed %d pages' % (
                     text, rc, n), log)
             if kept and rc == 0:

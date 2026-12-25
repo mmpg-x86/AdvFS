@@ -78,6 +78,8 @@ Volumes of real Tru64 machines never go into the collection or the repository.
   module (`9afbe82`), which have an error of their own.
 - `fsck_advfs -p` and `-y` change nothing when they exit with 0, except to
   replay the journal.
+- `advfs-replay replay` changes nothing on a volume whose name ends in
+  `-clean`.
 - After `fsck_advfs -p` or `-y` has exited with 0 or 1, `-n` finds nothing, and
   the same command again changes nothing.
 
