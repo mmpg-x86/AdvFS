@@ -923,6 +923,29 @@ file_link(void)
 	mode(C_TINY, ADVFS5_FT_LNK);
 }
 
+/* Both the cell and the name of a folder say that it is something else */
+static void
+folder_both(uint32_t type, uint32_t name)
+{
+	advfs5_folder_t *h = get(root);
+
+	mode(C_FOLDER, type);
+	entry(h, 5)->type = (uint8_t)name;
+	put(root, h);
+}
+
+static void
+folder_reg_fifo(void)
+{
+	folder_both(ADVFS5_FT_REG, ADVFS5_FT_FIFO);
+}
+
+static void
+folder_reg_reg(void)
+{
+	folder_both(ADVFS5_FT_REG, ADVFS5_FT_REG);
+}
+
 static void
 file_fifo(void)
 {
@@ -1529,8 +1552,10 @@ static const struct damage {
 	{ name_byte,	"\"\\x9biny\" has the wrong type" },
 	{ name_no_folder, "\"folder\" has the wrong type" },
 	{ root_file,	"[ERR]" },
-	{ folder_file,	"is a folder, but file 19 is a regular file" },
-	{ folder_link,	"is a folder, but file 19 is a symbolic link" },
+	{ folder_file,	"19 is a regular file, but has blocks of a folder" },
+	{ folder_link,	"19 is a symbolic link, but has blocks of a folder" },
+	{ folder_reg_fifo, "19 is a regular file, but has blocks of a folder" },
+	{ folder_reg_reg, "19 is a regular file, but has blocks of a folder" },
 	{ file_link,	"is a regular file, but file 17 is a symbolic" },
 	{ file_fifo,	"is a regular file, but file 20 is a special" },
 	{ link_file,	"is a symbolic link, but file 18 is a regular" },
@@ -1658,10 +1683,13 @@ dumps(int line, size_t n)
 	advfs5_check_res_t was;
 	struct stat a, b;
 	int rc, left;
+	bool hidden;
 
 	rc = check();
 	was = res;
 	strcpy(want, out);
+	/* Not in the copy, which has no contents of files */
+	hidden = strstr(want, "has blocks of a folder") != NULL;
 	snprintf(copy, sizeof(copy), "%s.dump", path);
 	snprintf(args, sizeof(args), "metadump -n %s", copy);
 	left = run(ADVFSDB_PATH, "", args);
@@ -1670,8 +1698,8 @@ dumps(int line, size_t n)
 		CHECK(was.nerr + was.nfix > 0);
 		CHECK(check_at(copy) != ADVFS_E_OK || res.nerr + res.nfix > 0);
 	} else if (left != (rc != ADVFS_E_OK || was.nerr > 0 || was.missing) ||
-	    check_at(copy) != rc || strcmp(want, out) != 0 ||
-	    memcmp(&was, &res, sizeof(was)) != 0) {
+	    check_at(copy) != rc || (!hidden && (strcmp(want, out) != 0 ||
+	    memcmp(&was, &res, sizeof(was)) != 0))) {
 		printf("FAIL: line %d: blocks of %u, damage %zu: the copy "
 		    "gives\n%s\nand not\n%s\n", line, bs, n, out, want);
 		nfail++;
@@ -2908,6 +2936,8 @@ space(void)
 
 static uint32_t max_seg;	/* for spoil_log(), in units, or 0 */
 
+static uint64_t log_top;	/* the highest number in the anchors */
+
 /* Anchors that say that n more segments than there are were durable.  With
  * n = 0 there are none. */
 static void
@@ -2925,6 +2955,7 @@ spoil_log(uint32_t n)
 	CHECK(j.state == ADVFS5_LOG_OK);
 	a = j.scan.anchor;
 	a.durable_seq = j.scan.last.seq + n;
+	log_top = a.durable_seq;
 	if (max_seg != 0)
 		j.geo.max_seg = max_seg * j.geo.unit;
 	for (i = 0; i < 2; i++) {
@@ -2939,11 +2970,39 @@ spoil_log(uint32_t n)
 	advfs5_vol_close(&v);
 }
 
+/* What a segment with this number has left in the place of the block */
+static void
+newer_tiny(uint64_t seq)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+
+	memcpy((advfs5_part_t *)find(&c[C_TINY], ADVFS5_CR_DATA) + 1, "newer",
+	    5);
+	put_seq(cells + 2U, c, seq);
+}
+
 /* The first page of the ring, where the tail is */
 static off_t
 ring(void)
 {
 	return (off_t)(ADVFS_R64(hdr.log_blk) * bs + ADVFS_R32(hdr.align_size));
+}
+
+/* And nobody knows if there are leaks */
+static void
+file_short_half(void)
+{
+	file_short();
+	half(bitmap);
+}
+
+/* The record of the directory of a fileset, with a leak */
+static void
+files_short(void)
+{
+	IN_CELL(C_FSET, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) + 2U));
+	leaked();
 }
 
 /* Errors in files and folders that can be there together */
@@ -3021,7 +3080,8 @@ files_test(void)
 	static void (*const lose[])(void) = {
 		root_file, folder_file, folder_link, file_link, file_fifo,
 		link_file,
-		folder_short, file_short,
+		folder_short, file_short, file_short_half, files_short,
+		folder_reg_fifo, folder_reg_reg,
 	};
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
 	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);
@@ -3420,6 +3480,7 @@ lost_log(void)
 	advfs5_cell_t *c;
 	advfs5_file_t *f;
 	char cmd[1024];
+	uint64_t far;
 	uint32_t i;
 	int rc;
 
@@ -3598,13 +3659,9 @@ lost_log(void)
 	/* A power cut at each write */
 	for (i = 1; bs == 4096U && i < 60U; i++) {
 		log_tiny("HELLO");
-		if (i % 2U != 0) {
-			c = get(cells + 2U);
-			memcpy((advfs5_part_t *)find(&c[C_TINY],
-			    ADVFS5_CR_DATA) + 1, "newer", 5);
-			put_seq(cells + 2U, c, 100000U * i);
-		}
 		spoil_log(i % 3U);
+		if (i % 2U != 0)
+			newer_tiny(log_top + 1U);
 		spoil_space(1U | 2U | 8U | 16U | 64U | 128U);
 		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
 		    FAULT_PATH, i, FSCK_PATH);
@@ -3634,6 +3691,40 @@ lost_log(void)
 		    "", -1) > 4U);
 	}
 	log_gone = false;
+	/* The right kind of block, but no segment can have that number.  The
+	 * last one that can is kept. */
+	far = 2U * (ADVFS_R64(hdr.log_blk_cnt) * bs - 2U *
+	    ADVFS_R32(hdr.align_size)) / ADVFS5_LOG_PGSZ;
+	for (i = 0; i < 4U; i++) {
+		log_tiny("HELLO");
+		spoil_log(1);
+		newer_tiny(i == 0 ? 1ULL << 40 : i == 1U ? (1ULL << 62) - 1U :
+		    log_top + far + 3U - i);
+		keep(bad, false);
+		refused(__LINE__, "-n", 4, i < 3U ? "1 blocks are newer on the "
+		    "disk, but belong" : "1 blocks are newer on the disk, and "
+		    "stay", bad);
+		FSCK("-y", 1, "CLEAN: repaired\n");
+		good(__LINE__);
+		CHECK(memcmp(on_disk(), i < 3U ? "HELLO" : "newer", 5) == 0);
+	}
+	/* Without an anchor nothing is replayed, and nothing is replaced.  The
+	 * numbers of the new log go on behind that of the block. */
+	log_tiny("HELLO");
+	spoil_log(0);
+	newer_tiny(1ULL << 41);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	CHECK(strstr(out, "on the disk") == NULL);
+	good(__LINE__);
+	CHECK(memcmp(on_disk(), "newer", 5) == 0);
+	/* So the limit has moved, too */
+	log_tiny("HELLO");
+	spoil_log(1);
+	CHECK(log_top > 1ULL << 41);
+	newer_tiny(log_top + 1U);
+	FSCK("-y", 1, "1 blocks are newer on the disk, and stay");
+	good(__LINE__);
+	CHECK(memcmp(on_disk(), "newer", 5) == 0);
 	log_tiny("hello");
 	FSCK("-p", 0, "CLEAN\n");
 	free(bad);
