@@ -2053,8 +2053,8 @@ cmd_metadump(struct db *db)
 static int
 cmd_salvage(struct db *db)
 {
-	return advfs_salvage(&db->dom, db->argv[0], stdout) == ADVFS_E_OK ?
-	    0 : EX_BAD;
+	return advfs_salvage(&db->dom, db->argv[0], 0, stdout) ==
+	    ADVFS_E_OK ? 0 : EX_BAD;
 }
 
 /* ------------------------------------------------------------------ */
