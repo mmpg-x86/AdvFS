@@ -10,6 +10,7 @@ import glob
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -150,6 +151,8 @@ def acls(t):
     # Even if all is copied: the rights are others
     t.expect(4, '1 files or directories had an access control list', '-a',
              t.img('v3-proplists'), t.new)
+    t.expect(4, '1 files or directories had an access control list that is '
+             'not', '-ac', t.img('v3-proplists'), t.new)
     if 'user.tru64.DEC_ACL_ACC' not in os.listxattr(os.path.join(t.new,
                                                                  'dir')):
         fail('v3-proplists: the list is not kept')
@@ -168,12 +171,16 @@ def filesets(t):
         fail('v3-sets: -d made', os.listdir(t.new))
     one = sorted(os.listdir(os.path.join(t.new, 'second')))
     t.empty()
-    t.expect(DONE, 'Comparing the copy', '-a', '-f', 'second', sets, t.new)
+    _, log = t.expect(DONE, 'Comparing the copy', '-a', '-f', 'second', sets,
+                      t.new)
     if sorted(os.listdir(t.new)) != one:
         fail('v3-sets: -f second has other files than -d')
+    if 'Fileset first is left out' not in log:
+        fail('v3-sets: -f second does not name the other fileset')
     t.empty()
     # The clone is only an older state
-    t.expect(DONE, 'Comparing the copy', '-a', clone, t.new)
+    t.expect(DONE, 'Fileset clone is a clone, and left out', '-a', clone,
+             t.new)
     t.empty()
     t.expect(DONE, 'is a clone, and left out', '-ad', clone, t.new)
     if os.listdir(t.new) != ['orig']:
@@ -181,6 +188,89 @@ def filesets(t):
     t.empty()
     t.expect(DONE, 'Comparing the copy', '-a', '-f', 'clone', clone, t.new)
     t.empty()
+
+
+def records(data, kind):
+    """Offset of each mcell of a file with such a record, and of that"""
+    for page in range(2 * PG, len(data), PG):
+        for off in range(page + 16, page + 16 + 28 * 292, 292):
+            tag, settag = struct.unpack_from('<I4xI', data, off + 8)
+            o = off + 24
+            while tag != 0 and settag != 0 and o + 4 <= off + 292:
+                size, k = struct.unpack_from('<HB', data, o)
+                if k == 0 or size < 4 or o + size > off + 292:
+                    break
+                if k == kind:
+                    yield off, o + 4
+                o += (size + 3) & ~3
+
+
+def lost(t):
+    """Damage that leaves a volume that makes sense.  Nothing is copied unless
+    somebody wants what is left, and that is never called complete."""
+    path = os.path.join(t.tmp, 'x.img')
+
+    def attr(data, name):
+        """The attributes of a fileset"""
+        return next(o for _, o in records(data, 8)
+                    if data[o + 88:].startswith(name + b'\0'))
+
+    def chain(data):
+        at = [o for _, o in records(data, 1) if any(data[o + 4:o + 8])][-1]
+        data[at + 4:at + 12] = bytes(8)
+
+    def shared(data):
+        at = [o + 12 for _, o in records(data, 6)]
+        data[at[-1]:at[-1] + 4] = data[at[0]:at[0] + 4]
+
+    def state(data):
+        data[attr(data, b'orig') + 48] = 7
+
+    def clone_id(data):
+        data[attr(data, b'clone') + 52] = 0
+
+    def orig_tag(data):
+        # An ordinary fileset that looks like a clone of the other one
+        struct.pack_into('<3I', data, attr(data, b'second') + 32, 1, 0x8001,
+                         0)
+        struct.pack_into('<I', data, attr(data, b'second') + 52, 1)
+
+    def clones(data):
+        data[attr(data, b'orig') + 60] = 2
+
+    def link(data):
+        # The first file has lost a second name
+        for _, o in records(data, 255):
+            mode, n = (struct.unpack_from('<I', data, o + 8)[0],
+                       struct.unpack_from('<H', data, o + 76)[0])
+            if mode >> 12 == 8 and n == 1:
+                data[o + 76] = 2
+                return
+        assert False
+
+    for case, damage, start, text in (
+            ('v3-extents', chain, 8, 'KB are in use, but no file has them'),
+            ('v3-extents', shared, 8, 'belong to more than one file'),
+            ('v3-clone', state, 8, 'has the state 7'),
+            ('v3-clone', clone_id, 8, 'its files can be incomplete'),
+            ('v3-sets', orig_tag, 8, 'says that it has 0 clones, and there '
+             'are 1'),
+            ('v3-clone', clones, 8, 'says that it has 2 clones, and there '
+             'are 1'),
+            ('v3-basic', link, 4, 'has 1 names, but there were 2')):
+        with open(t.img(case), 'rb') as f:
+            data = bytearray(f.read())
+        damage(data)
+        with open(path, 'wb') as f:
+            f.write(data)
+        if start == 8:
+            t.refuse(8, text, '-a', path, t.new)
+        t.expect(4, text, '-ai', path, t.new)
+        _, log = t.expect(4, '', '-ac', path, t.new)
+        if damage is link and 'the volume has 1 names for it' not in log:
+            fail(case, 'compared: no message about the lost name')
+        t.empty()
+    os.unlink(path)
 
 
 def damaged(t, seed, runs):
@@ -234,6 +324,7 @@ def main(argv):
         copied(t)
         filesets(t)
         acls(t)
+        lost(t)
         damaged(t, seed, runs)
     finally:
         t.remove(t.tmp)
