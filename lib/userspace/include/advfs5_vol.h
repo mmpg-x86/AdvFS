@@ -32,6 +32,8 @@ typedef struct advfs5_dev {
 	uint64_t	 nblk;
 	bool		 newer;		/* has something incompatible that is not
 					 * known here: only to look at */
+	bool		 cut_log;	/* set by the caller: a log that is
+					 * damaged ends in front of that */
 } advfs5_dev_t;
 
 /* Whether fd is a volume of version 5, also if its header is damaged */

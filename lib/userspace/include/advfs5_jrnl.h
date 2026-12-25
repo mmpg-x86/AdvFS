@@ -19,6 +19,9 @@
 #include "advfs5_run.h"
 #include "advfs5_vol.h"
 
+/* A log with such a number of a segment or an epoch is not made again */
+#define ADVFS5_JRNL_MAX		(1ULL << 62)
+
 /* A block that the replay has put together */
 typedef struct advfs5_jblk {
 	struct advfs5_jblk *next;
@@ -40,6 +43,14 @@ typedef struct advfs5_jrnl {
 	uint32_t	 bad_vd;	/* that, because of this block */
 	uint64_t	 bad_blk;
 	bool		 missing;	/* a volume that has some of them */
+	/* With cut_log of volume 1, if the scan was bad for this reason.  Then
+	 * state is ADVFS5_LOG_OK, and only what comes before was replayed. */
+	enum advfs5_log_state cut;
+	uint64_t	 top;		/* no segment had a higher number */
+	uint64_t	 top_epoch;
+	uint32_t	*bad;		/* pages of the ring that cannot be
+					 * read */
+	uint32_t	 nbad;
 	/* Only between advfs5_jrnl_begin() and advfs5_jrnl_end() */
 	struct advfs5_run run;
 	struct advfs5_run_seg seg[2U * ADVFS5_LOG_MAX_FLIGHT];
@@ -104,6 +115,12 @@ int advfs5_jrnl_write(advfs5_jrnl_t *j);
  * number and the checksum in their headers.  It returns when they are in their
  * place.  After the end the log is as an unmount leaves it.
  *
+ * If the log was cut, the start puts its blocks in their place, and a commit
+ * does it without the log.  Until the end has made a new log, no mount accepts
+ * the old one, so an interrupted repair starts again.  Before the end the caller
+ * raises top to the newest number in any block of metadata, as the ring does not
+ * always tell it.
+ *
  * After an error, nothing more can be written with *j, and the log has to be
  * replayed.  ADVFS_E_CORRUPT means that a block cannot hold metadata, or
  * that the header in data has another address.
@@ -128,6 +145,9 @@ void advfs5_jrnl_print(advfs5_jrnl_t *j, bool segs, FILE *out);
  * those that have none, and with all one line for each block.
  */
 bool advfs5_jrnl_blocks(const advfs5_jrnl_t *j, bool all, FILE *out);
+
+/* If the log was cut: why, the pages that cannot be read, and what is lost */
+void advfs5_jrnl_lost(const advfs5_jrnl_t *j, FILE *out);
 
 /* What is wrong with the log, or how much there is to replay */
 void advfs5_jrnl_result(const advfs5_jrnl_t *j, FILE *out);
