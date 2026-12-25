@@ -581,6 +581,24 @@ For those see [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 - A file with a size that is not possible is reported.  The other files are
   still copied.
 
+### Areas that no file has
+
+For a volume that is not of Tru64 UNIX, the check can find areas that are
+allocated although no file has them.  `-S` then says:
+
+```
+<n> areas of the volume are allocated, but no file has them: files can lack a part.
+```
+
+This counts as a problem, and the exit status is 4.  Each file whose extent map
+ends before its size is then named:
+`its extent map ends at page <p> of <n>, so it can lack a part`.  A file with a
+hole at its end can be named too.
+
+A crash while a file was being deleted can leave such areas too.  Then nothing
+is missing, and `fsck_advfs -p` frees them.  Look at the named files before you
+run `-p`: it ends the evidence.
+
 ### What is restored
 
 - Owners are restored only for root.
