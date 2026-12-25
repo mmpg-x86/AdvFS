@@ -77,7 +77,8 @@ struct sv {
 	uint32_t	 nfiles, nbad;
 	uint32_t	 npriv;		/* files that lost set-id bits */
 	bool		 priv;		/* the current one did */
-	uint64_t	 room;		/* blocks that may still be copied */
+	bool		 no_acl;	/* it lost its ACL, or maybe */
+	uint64_t	 room;		/* KB that may still be copied */
 	uint32_t	 depth;
 	bool		 is_root;	/* may set owners */
 	int		 top;		/* the target directory */
@@ -648,9 +649,24 @@ note_behind(struct sv *sv, const advfs_file_t *f, const char *name)
 		    (uint32_t)strlen(name), nm, sizeof(nm)), f->tag.num, n);
 }
 
+/* The frags of Tru64 are smaller than a page */
+static uint64_t
+data_kb(const advfs_map_t *map)
+{
+	uint64_t kb = (uint64_t)map->nblks * (ADVFS_PGSZ / 1024U);
+	uint32_t i;
+
+	for (i = 0; i < map->nrun; i++) {
+		if (map->run[i].vd == 0 && map->run[i].blk != ADVFS_XTNT_TERM)
+			kb -= ADVFS_PGSZ / 1024U - map->run[i].idx;
+	}
+	return kb;
+}
+
 static int
 copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 {
+	uint64_t kb;
 	uint32_t num = f->tag.num, lost, type, dir, was;
 	int fd, rc = ADVFS_E_OK;
 	bool guess;
@@ -721,13 +737,14 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	}
 
 	/* Damaged maps can all lead to the same blocks */
-	if (f->map.nblks > sv->room) {
+	kb = data_kb(&f->map);
+	if (kb > sv->room) {
 		(void)seen(sv, num, true);
 		bad(sv, name, num, "left out: the files have far more data "
 		    "than the volumes");
 		return ADVFS_E_OK;
 	}
-	sv->room -= f->map.nblks;
+	sv->room -= kb;
 	fd = openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
 	if (fd < 0) {
 		bad(sv, name, num, "%s", strerror(errno));
@@ -1119,6 +1136,7 @@ note_gap(void *arg, uint32_t tag)
 
 /* What was copied in all */
 struct sum {
+	uint64_t	 room;		/* KB that may still be copied */
 	uint32_t	 nfiles, nbad, npriv;
 };
 
@@ -1131,6 +1149,7 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 	struct sv sv;
 	advfs_file_t root;
 	struct sv_name *n;
+	uint64_t room = 0;
 	bool have_root;
 	uint32_t i;
 	int rc;
@@ -1160,7 +1179,10 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 	sv.ndir = 1;
 	/* Some files can share blocks by mistake, but not all of them */
 	for (i = 0; i < src->dom->nvol; i++)
-		sv.room += 2ULL * src->dom->vol[i].pgs;
+		room += 2ULL * (ADVFS_PGSZ / 1024U) * src->dom->vol[i].pgs;
+	if (room > sum->room)
+		room = sum->room;
+	sv.room = room;
 	if (src->op->gaps != NULL && !src->op->gaps(src, note_gap, &sv)) {
 		sv.nbad++;
 		fprintf(log, "The mcells cannot be checked: parts of files "
@@ -1212,6 +1234,7 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 		fprintf(stderr, "not enough memory\n");
 		rc = ADVFS_E_NOMEM;
 	}
+	sum->room -= room - sv.room;
 	sum->nfiles += sv.nfiles;
 	sum->nbad += sv.nbad;
 	sum->npriv += sv.npriv;
@@ -1337,7 +1360,7 @@ static const advfs_src_ops_t own_ops = {
 static int
 salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 {
-	struct sum sum = { 0, 0, 0 };
+	struct sum sum = { UINT64_MAX, 0, 0, 0 };
 	advfs_src_t src;
 	advfs_replay_t rr;
 	advfs_jrnl_t j;
@@ -1425,7 +1448,7 @@ set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
 static int
 salvage_tru64(advfs_dom_t *dom, const char *dir, FILE *log)
 {
-	struct sum sum = { 0, 0, 0 };
+	struct sum sum = { UINT64_MAX, 0, 0, 0 };
 	char name[ADVFS_BFS_NAME_SZ + 32];
 	advfs_t64_t t;
 	mode_t mode;
@@ -1441,6 +1464,11 @@ salvage_tru64(advfs_dom_t *dom, const char *dir, FILE *log)
 		advfs_t64_close(&t);
 		return ADVFS_E_IO;
 	}
+	/* A clone shares the blocks of its fileset, but the many filesets of a
+	 * damaged domain must not each fill the target again */
+	sum.room = 0;
+	for (i = 0; i < dom->nvol; i++)
+		sum.room += 4ULL * (ADVFS_PGSZ / 1024U) * dom->vol[i].pgs;
 	for (i = 0; i < t.nset && rc == ADVFS_E_OK; i++) {
 		fd = set_dir(&t.set[i], top, name, sizeof(name));
 		if (fd < 0) {
