@@ -480,7 +480,7 @@ static int log5_write_batch(struct advfs_log5 *l)
 	log5_seg_submit(seg, first, s.pages - first, 0, 0);
 	log5_seg_put(seg);
 
-	if (l->run.used > l->run.geo.ring / 2)
+	if (advfs5_run_half_full(&l->run))
 		mod_delayed_work(advfs_log_wq, &l->tail_work, 0);
 	else
 		queue_delayed_work(advfs_log_wq, &l->tail_work, PLACE_TIME);
@@ -551,11 +551,18 @@ static bool log5_place_some(struct advfs_log5 *l, uint64_t upto)
 	list_for_each_entry_safe(b, next, &l->pinned, list) {
 		if (b->pin > upto || n == PLACE_BLOCKS)
 			break;
-		if (!b->gone && list_empty(&b->batch) &&
-		    advfs5_run_may_place(&l->run, b->last)) {
-			log5_place(l, b);
-			n++;
+		if (b->gone)
+			continue;
+		if (!list_empty(&b->batch) ||
+		    !advfs5_run_may_place(&l->run, b->last)) {
+			/* A block that changes all the time would hold the
+			 * tail. Its next change is whole, so that the log
+			 * does not need the older segments for it. */
+			b->base = 0;
+			continue;
 		}
+		log5_place(l, b);
+		n++;
 	}
 	blk_finish_plug(&plug);
 	return n == PLACE_BLOCKS && !log5_failed(l);
@@ -690,7 +697,7 @@ static void log5_tail_work(struct work_struct *work)
 
 	mutex_lock(&l->tail_lock);
 	mutex_lock(&l->lock);
-	all = l->run.used <= l->run.geo.ring / 2;
+	all = !advfs5_run_half_full(&l->run);
 	mutex_unlock(&l->lock);
 	/* The rest if no other segment comes */
 	if (!log5_checkpoint(l, all) && !all)
