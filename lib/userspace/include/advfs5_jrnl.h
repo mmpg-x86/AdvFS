@@ -55,8 +55,9 @@ typedef struct advfs5_jrnl {
 					 * the first page is good, and that are
 					 * not replayed */
 	uint64_t	 nkept;		/* blocks that are newer on the disk */
-	uint64_t	 nother;	/* the same, but with another owner, so they
-					 * are replaced */
+	uint64_t	 nother;	/* the same, but with another owner or
+					 * an impossible number, so they are
+					 * replaced */
 	/* Only between advfs5_jrnl_begin() and advfs5_jrnl_end() */
 	struct advfs5_run run;
 	struct advfs5_run_seg seg[2U * ADVFS5_LOG_MAX_FLIGHT];

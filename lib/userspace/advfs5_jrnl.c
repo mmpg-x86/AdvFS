@@ -281,11 +281,21 @@ same_owner(const uint8_t *a, const uint8_t *b)
 
 /* A block can have been written to its place from a segment behind the damage.
  * The replay would make it older, and it is the only thing that is left of that
- * segment.  If it has another owner, nothing that is left leads to it, and it can
- * be the contents of a file that only look like a block. */
+ * segment.  If it has another owner, nothing that is left leads to it, and it
+ * can be the contents of a file that only look like a block.
+ *
+ * The same is true if no segment can have its number.  The newest segments can
+ * be missing in the anchors and in the ring.  But each has at least a page, the
+ * pages are used in turn, and none is used again before an anchor has a tail
+ * behind it.  So from the tail on there are at most as many as pages, and at
+ * most as many again if the newer one of the two anchors is lost.  Without an
+ * anchor nothing is replayed, and nothing is known about the numbers. */
 static bool
 keep_newer(advfs5_jrnl_t *j, uint8_t *buf)
 {
+	const bool known = j->scan.valid[0] || j->scan.valid[1];
+	const uint64_t max = known ? j->top + 2U * (uint64_t)j->geo.ring :
+	    UINT64_MAX;
 	advfs5_jblk_t **p, *b;
 	uint64_t seq;
 	uint32_t i;
@@ -298,7 +308,7 @@ keep_newer(advfs5_jrnl_t *j, uint8_t *buf)
 			}
 			if (!seq_on_disk(j, b->vd, b->blk, buf, &seq))
 				return false;
-			if (seq == NO_SEQ || seq <= b->b.last ||
+			if (seq == NO_SEQ || seq <= b->b.last || seq > max ||
 			    !same_owner(b->b.data, buf)) {
 				j->nother += seq != NO_SEQ && seq > b->b.last;
 				p = &b->next;
@@ -1086,7 +1096,8 @@ advfs5_jrnl_lost(const advfs5_jrnl_t *j, FILE *out)
 		    "and stay as they are.\n", j->nkept);
 	if (j->nother > 0)
 		fprintf(out, "       %" PRIu64 " blocks are newer on the disk, "
-		    "but belong to something else, and are replaced.\n",
+		    "but belong to something else or to no segment that can "
+		    "be, and are replaced.\n",
 		    j->nother);
 	fprintf(out, "       Files can have old contents, or some of other "
 	    "files.\n");
