@@ -314,12 +314,12 @@ repair.
 | Error | Repair |
 |-------|--------|
 | `file <n> has <n> names, and not <n>`, for a file that has a name | The number of links is set. |
-| `it has <n> blocks, and not <n>` | The number of blocks is set. |
+| `it has <n> blocks, and not <n>` | The number of blocks is set, but see below for blocks that nothing leads to. |
 | `it has <n> bytes, and not <n>`: the contents of a tiny file are shorter or longer | The size is set to the length of the contents. |
-| `a folder with <n> blocks and <n> bytes` | The size is set. |
+| `a folder with <n> blocks and <n> bytes` | The size is set, but see below for blocks that nothing leads to. |
 | `"<name>" says that it is in folder <n>`, `the root folder has a parent` | The parent in the record of the folder is set. |
 | `".." leads to file <n>` | `..` is set to the parent. |
-| `"<name>" has the wrong type` | The entry gets the type of the file record. |
+| `"<name>" has the wrong type`: the file record says folder, or it says regular file and the entry says special file (fifo, socket or device) | The entry gets the type of the file record. |
 | `"<name>" leads to file <n>, which does not exist`, `"<name>" is from another file with the number <n>` | The name is removed. |
 | `wrong size of the largest free entry` | The size in the folder block is set. |
 | `it has <n> files with <n> blocks, and not <n> with <n>` | The sums of the fileset are set. |
@@ -331,14 +331,33 @@ repair.
 
 No block and no cell is freed by these repairs, and no file is removed.
 
-After a quota was turned off, `fsck_advfs` prints `Quotas were turned off.  Turn
-them on again: that counts the files.`  Limits that are in the quota file stay.
+For each quota that was turned off, `fsck_advfs` prints `The quotas for users of
+fileset <n> were turned off, so their limits are not enforced.` (or `groups`).
+It names up to 8 quotas.  For more it adds `The same for <n> more quotas.`  Then
+it prints `Turn them on again: that counts the files.`  Limits that are in the
+quota file stay.
+
+If `-y` changes the number of blocks of a file in a fileset with quotas for
+projects, it prints `The quotas for projects were not corrected: their use can
+be wrong now.`
+
+In all other cases of a wrong type the error is `"<name>" is a <kind>, but file
+<n> is a <kind>`, where a kind is `regular file`, `folder`, `symbolic link` or
+`special file`.  It is not repaired, because the names in a folder or the target
+of a link would be lost.
+
+A file can have fewer blocks than its record says, and a folder can be larger
+than its blocks.  If there are also blocks that nothing leads to, these can be
+theirs.  Then `files have fewer blocks than they should have, and blocks that
+nothing leads to can be theirs` is an error that is not repaired.
 
 These are not repaired: a file without a name that is not in the list of files
 to be deleted, a folder without a name whose record has an impossible parent, a
 damaged folder block, a damaged block of a quota, a damaged or lost cell, a
-block with two owners, a name that is twice in a folder, a second name of a
-folder, and wrong numbers of the metadata files in the fixed cells.
+block with two owners, a name that is twice in a folder, an entry with a wrong
+type that is not named in the table, fewer blocks than the records say together
+with blocks that nothing leads to, a second name of a folder, and wrong numbers
+of the metadata files in the fixed cells.
 
 ```
 $ fsck_advfs -p a.img
@@ -362,7 +381,7 @@ The first command exits with 4, the second one with 1.
 | Output | Exit status |
 |--------|-------------|
 | `CLEAN` | 0.  Also after a replay of the log: `The volume was not unmounted: the log was replayed.` |
-| `CLEAN: repaired` | 1.  Something was written that was not only a replay of the log.  The lines before say what: `A new log was made.  All that could be replayed was replayed before.`, `The header was written again from a copy.`, `The copies of the header were written again.`, `The fixed cells were written again from their copy.`, `<n> errors in files and folders were repaired.`, `Quotas were turned off.  Turn them on again: that counts the files.`, `The use of <n> users and groups was corrected in the quotas.`, `The bitmap or its summary was repaired.` (also if only the summary was wrong), `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
+| `CLEAN: repaired` | 1.  Something was written that was not only a replay of the log.  The lines before say what: `A new log was made.  All that could be replayed was replayed before.`, `The header was written again from a copy.`, `The copies of the header were written again.`, `The fixed cells were written again from their copy.`, `<n> errors in files and folders were repaired.`, `The quotas for users of fileset <n> were turned off, so their limits are not enforced.`, `The same for <n> more quotas.`, `Turn them on again: that counts the files.`, `The quotas for projects were not corrected: their use can be wrong now.`, `The use of <n> users and groups was corrected in the quotas.`, `The bitmap or its summary was repaired.` (also if only the summary was wrong), `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
 | `CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 0.  Only with `-n`. |
 | `NOT CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 4.  Only with `-n --strict`. |
 | `CLEAN: <n> leaks` | 0.  `-p` and `-y`, after `The free space is left as it is: <why>`. |
