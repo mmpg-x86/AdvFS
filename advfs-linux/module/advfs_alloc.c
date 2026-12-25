@@ -570,21 +570,21 @@ struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi,
 /* ------------------------------------------------------------------ */
 
 /* Clusters from start on that are in the same SBM page, at most count */
-uint32_t advfs_sbm_chunk(advfs_blk_t start, uint32_t count)
+uint32_t advfs_sbm_chunk(advfs_blk_t start, uint64_t count)
 {
 	uint32_t bit;
 
 	sbm_page_of(start, &bit);
-	return min_t(uint32_t, count, SBM_BITS_PG - bit);
+	return min_t(uint64_t, count, SBM_BITS_PG - bit);
 }
 
 /* Last part of a run that is on one SBM page */
-uint32_t advfs_sbm_last_chunk(advfs_blk_t start, uint32_t count)
+uint32_t advfs_sbm_last_chunk(advfs_blk_t start, uint64_t count)
 {
 	uint32_t bit;
 
 	sbm_page_of(start + count - 1, &bit);
-	return min_t(uint32_t, count, bit + 1);
+	return min_t(uint64_t, count, bit + 1);
 }
 
 /* Count one more run in b, or return false if there is no room for it */
@@ -670,7 +670,7 @@ int advfs_extent_set_bits(struct advfs_sb_info *sbi,
 
 /* Let the allocator have a run */
 static void sbm_tree_add(struct advfs_volume *vol, struct advfs_free_run *fr,
-    advfs_blk_t start, uint32_t count)
+    advfs_blk_t start, uint64_t count)
 {
 	fr->start = start;
 	fr->count = count;
@@ -755,7 +755,7 @@ again:
 
 /* Give back blocks whose bits are not set */
 void advfs_extent_give(struct advfs_volume *vol, advfs_blk_t vdblk,
-    uint32_t count)
+    uint64_t count)
 {
 	sbm_tree_add(vol, kmalloc(sizeof(struct advfs_free_run),
 	    GFP_NOFS | __GFP_NOFAIL), vdblk, count);

@@ -1422,7 +1422,7 @@ static long advfs_ioctl_defrag(struct file *file,
 	if (check_add_overflow(info.start, info.len, &end))
 		end = U64_MAX;
 	end = min_t(uint64_t, end / ADVFS_PGSZ + !!(end % ADVFS_PGSZ),
-	    U32_MAX);
+	    ADVFS_FOB_DISK_MAX);
 	if (info.start / ADVFS_PGSZ >= end)
 		return -EINVAL;
 

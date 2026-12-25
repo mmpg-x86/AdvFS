@@ -23,7 +23,7 @@ int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	struct super_block *sb = inode->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
-	uint32_t fob = (uint32_t)(pos / ADVFS_PGSZ);
+	advfs_fob_t fob = pos / ADVFS_PGSZ;
 	loff_t page_start = (loff_t)fob * ADVFS_PGSZ;
 	const advfs_kern_extent_t *kxt;
 	const struct advfs_xt_map *map;
@@ -112,7 +112,7 @@ again:
 		/* Only these pages are, not the run that they are part of.
 		 * A truncate cannot have made the run shorter: it waits for
 		 * the inode lock, or the folio lock of a page fault. */
-		vdblk += fob - (uint32_t)(start / ADVFS_PGSZ);
+		vdblk += fob - (advfs_fob_t)(start / ADVFS_PGSZ);
 		start = page_start;
 		end = page_start + (loff_t)new * ADVFS_PGSZ;
 		iomap->flags |= IOMAP_F_NEW;

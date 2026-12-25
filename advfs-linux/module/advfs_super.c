@@ -764,7 +764,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* Page numbers are 32 bits wide on disk, and an extent map also holds
 	 * the number of the page behind the last one */
 	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
-	    (loff_t)U32_MAX * ADVFS_PGSZ);
+	    (loff_t)ADVFS_FOB_DISK_MAX * ADVFS_PGSZ);
 
 	/*
 	 * Read fake superblock page (block MSFS_FAKE_SB_BLK).
@@ -1491,7 +1491,6 @@ static int __init advfs_init(void)
 	int err;
 
 	BUILD_BUG_ON(sizeof(advfs_fs_stat_t) != 96);
-	BUILD_BUG_ON(sizeof(advfs_kern_extent_t) != 16);
 	/* FTX pin_page only handles 2:1 page:block ratio.  If
 	 * PAGE_SIZE != ADVFS_PGSZ/2, the merged buffer logic in
 	 * advfs_ftx_pin_page needs a loop over N sub-blocks. */

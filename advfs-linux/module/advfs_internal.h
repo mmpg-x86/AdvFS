@@ -298,6 +298,14 @@ enum advfs_vd_state {
 typedef u64 advfs_blk_t;
 
 /*
+ * The number of a page in a file. Like pgoff_t it has the size of a machine
+ * word, so that the end of an extent map can move while others read it. A file
+ * cannot be longer than the page cache can count.
+ */
+typedef unsigned long advfs_fob_t;
+#define ADVFS_FOB_END	(~(advfs_fob_t)0)	/* behind all pages */
+
+/*
  * The BMT of a volume or the tag directory: a file without an inode that only
  * gets longer. The lock of the file (bmt_alloc_lock, tagdir_lock) protects
  * the counters.
@@ -598,6 +606,8 @@ static inline bool advfs_blk_mapped(advfs_blk_t blk)
 	return blk < ADVFS_BLK_PERM_HOLE;
 }
 
+#define ADVFS_FOB_DISK_MAX	U32_MAX
+
 /*
  * Between a block number and how the volumes store it. The allocator has no
  * blocks that do not fit, see advfs_vol_blks().
@@ -611,6 +621,13 @@ static inline uint32_t advfs_blk_to_disk(advfs_blk_t blk)
 	return (uint32_t)blk;
 }
 
+/* The same for the pages of files. s_maxbytes keeps them below the limit. */
+static inline uint32_t advfs_fob_to_disk(advfs_fob_t fob)
+{
+	WARN_ON_ONCE(fob > ADVFS_FOB_DISK_MAX);
+	return (uint32_t)fob;
+}
+
 static inline advfs_blk_t advfs_blk_from_disk(uint32_t blk)
 {
 	return blk == ADVFS_XTNT_TERM ? ADVFS_BLK_NONE :
@@ -622,12 +639,12 @@ static inline advfs_blk_t advfs_blk_from_disk(uint32_t blk)
 /*                                                                     */
 /* On-disk, vdIndex lives in the mcell chain (BSR_XTNTS chainVdIndex). */
 /* During fill_inode mcell chain walk, we flatten into per-extent       */
-/* records. 16 bytes per extent vs 8 on-disk (DP-4.0-R2).             */
+/* records. 24 bytes per extent vs 8 on-disk (DP-4.0-R2).             */
 /* ------------------------------------------------------------------ */
 
 typedef struct {
 	advfs_blk_t	vdBlk;		/* starting volume-relative block */
-	uint32_t	bfPage;		/* starting file-relative page */
+	advfs_fob_t	bfPage;		/* starting file-relative page */
 	uint32_t	vdIndex;	/* 1-based volume index */
 } advfs_kern_extent_t;
 
@@ -646,7 +663,7 @@ struct advfs_xt_map {
 
 /* The first entry behind page fob, map->count if there is none */
 static inline uint32_t advfs_xt_behind(const struct advfs_xt_map *map,
-    uint32_t fob)
+    advfs_fob_t fob)
 {
 	uint32_t lo = 0, hi = map->count;
 
@@ -668,7 +685,7 @@ static inline uint32_t advfs_xt_behind(const struct advfs_xt_map *map,
  * or NULL if fob is not mapped (hole or beyond EOF).
  */
 static inline const advfs_kern_extent_t *
-advfs_kern_extent_lookup(const struct advfs_xt_map *map, uint32_t fob)
+advfs_kern_extent_lookup(const struct advfs_xt_map *map, advfs_fob_t fob)
 {
 	uint32_t i;
 
@@ -1044,9 +1061,9 @@ struct advfs_bits {
 };
 bool advfs_bits_add(struct advfs_bits *b, const struct advfs_volume *vol,
     advfs_blk_t start);
-uint32_t advfs_sbm_last_chunk(advfs_blk_t start, uint32_t count);
+uint32_t advfs_sbm_last_chunk(advfs_blk_t start, uint64_t count);
 
-uint32_t advfs_sbm_chunk(advfs_blk_t start, uint32_t count);
+uint32_t advfs_sbm_chunk(advfs_blk_t start, uint64_t count);
 int advfs_extent_set_bits(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *parent, struct advfs_volume *vol,
     advfs_blk_t start, uint32_t count);
@@ -1063,7 +1080,7 @@ void advfs_extent_discard_give(struct advfs_volume *vol, advfs_blk_t start,
 void advfs_extent_release(struct advfs_volume *vol, advfs_blk_t start,
     uint32_t count);
 void advfs_extent_give(struct advfs_volume *vol, advfs_blk_t vdblk,
-    uint32_t count);
+    uint64_t count);
 int advfs_extent_set_runs(struct super_block *sb,
     const struct advfs_run *runs, uint32_t n);
 int advfs_extent_free_runs(struct super_block *sb, struct list_head *runs);
@@ -1121,9 +1138,9 @@ void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
 /* The most that one more piece adds to map_need of a file, if the map behind it
  * has to be written anyway */
 #define ADVFS_PIECE_NEED	6
-int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
+int advfs_extent_fill(struct inode *inode, advfs_fob_t fob, uint64_t count,
     struct advfs_volume *vol, bool zero);
-int advfs_defrag(struct inode *inode, uint32_t first, uint32_t last,
+int advfs_defrag(struct inode *inode, advfs_fob_t first, advfs_fob_t last,
     uint64_t *moved);
 int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
     uint32_t *budget);
@@ -1132,10 +1149,10 @@ int advfs_shrink(struct inode *inode, loff_t size);
 int advfs_delete_orphans(struct super_block *sb);
 int advfs_extent_clear_runs(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *parent, struct list_head *runs);
-int advfs_replace_pages(struct inode *inode, uint32_t first, uint32_t end,
-    uint32_t hole, loff_t size, bool *done);
+int advfs_replace_pages(struct inode *inode, advfs_fob_t first,
+    advfs_fob_t end, advfs_fob_t hole, loff_t size, bool *done);
 int advfs_pending_commit(struct inode *inode);
-int advfs_map_page(struct inode *inode, uint32_t fob,
+int advfs_map_page(struct inode *inode, advfs_fob_t fob,
     struct advfs_volume **vol_out, advfs_blk_t *vdblk_out);
 int advfs_mcell_map_page(struct advfs_sb_info *sbi, const advfs_mcell_t *mc,
     uint32_t vd, uint32_t page, struct advfs_volume **vol_out,

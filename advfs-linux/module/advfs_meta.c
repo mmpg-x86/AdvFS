@@ -627,7 +627,7 @@ static int meta_map_add(struct advfs_sb_info *sbi,
 	} else if (mx.n < mx.max) {
 		mx.x[mx.n - 1].vdBlk =
 		    ADVFS_W32(advfs_blk_to_disk(blk));
-		mx.x[mx.n].bfPage = ADVFS_W32(end.bfPage);
+		mx.x[mx.n].bfPage = ADVFS_W32(page + count);
 		mx.x[mx.n].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
 		if (depth) {
 			uint32_t n;
