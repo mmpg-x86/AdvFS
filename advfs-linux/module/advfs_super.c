@@ -657,12 +657,15 @@ static int advfs_is_tru64_volume(struct super_block *sb, struct fs_context *fc)
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(at); i++) {
 		struct buffer_head *bh;
+		u32 magic;
 
 		bh = sb_bread(sb, at[i] >> sb->s_blocksize_bits);
 		if (!bh)
 			return -EIO;
-		found[i] = get_unaligned_le32(bh->b_data +
-		    (at[i] & (sb->s_blocksize - 1))) == MSFS_MAGIC;
+		magic = get_unaligned_le32(bh->b_data +
+		    (at[i] & (sb->s_blocksize - 1)));
+		found[i] = magic == MSFS_MAGIC ||
+		    (i == 0 && magic == ADVFS_MAGIC_V5);
 		brelse(bh);
 	}
 	if (!found[2] || (opts->format == FORMAT_LINUX &&
@@ -779,6 +782,11 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* Validate domain root using the shared validator.
 	 * This checks magic, ODS version, rbmt_blk, and CRC32C. */
 	dr = (const advfs_domain_root_t *)bh->b_data;
+	if (ADVFS_R32(dr->magic) == ADVFS_MAGIC_V5) {
+		advfs_err(sb, "this volume has version 5 of the format, this module only knows the versions before it\n");
+		err = -EINVAL;
+		goto err_brelse;
+	}
 	vrc = advfs_domain_root_validate(dr);
 	if (vrc != ADVFS_E_OK && ADVFS_R32(dr->magic) != MSFS_MAGIC &&
 	    get_unaligned_le32(bh->b_data + MSFS_MAGIC_OFFSET) != MSFS_MAGIC) {
