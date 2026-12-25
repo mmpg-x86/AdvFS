@@ -208,6 +208,10 @@ int  advfs_dom_write(advfs_dom_t *dom, uint32_t vd, uint32_t blk,
  * disk, even if it was changed as a page of something else. */
 int  advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst,
     bool disk);
+/* Whether two blocks have the same data, with disk what they have on the disk.
+ * Also false if one of them cannot be read. */
+bool advfs_dom_same(advfs_dom_t *dom, uint32_t vd, uint32_t blk, uint32_t vd2,
+    uint32_t blk2, bool disk);
 /*
  * Write the changes.  Nothing is written if a read has failed since the
  * domain was opened, even if it worked later: what was decided without that

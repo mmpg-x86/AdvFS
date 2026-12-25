@@ -304,7 +304,7 @@ static int
 run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 {
 	advfs_check_opt_t opt = { stdout, mode != M_CHECK, mode == M_ALL,
-	    verbose, false };
+	    verbose, false, NULL, NULL };
 	advfs_check_res_t r;
 	uint32_t jerr = 0, junk;
 	bool replayed, changed, dirty;
