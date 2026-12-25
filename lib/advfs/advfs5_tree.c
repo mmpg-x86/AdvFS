@@ -45,6 +45,35 @@ is_addr(uint64_t addr, uint32_t size)
 	    advfs5_addr_blk(addr) >= ADVFS5_RESERVED / size;
 }
 
+/* A block of the index of a folder */
+static enum advfs5_tree_state
+names_check(const void *blk, uint32_t size, uint32_t *at)
+{
+	const advfs5_tree_t *t = head(blk);
+	const advfs5_extent_t *e = entries(blk);
+	uint32_t i, n = ADVFS_R32(t->count);
+
+	if (t->level >= ADVFS5_INDEX_MAX_HEIGHT)
+		return ADVFS5_TREE_BAD_LEVEL;
+	if (n == 0 || n > advfs5_tree_max(size))
+		return ADVFS5_TREE_BAD_COUNT;
+	if (t->first || t->end || t->right)
+		return ADVFS5_TREE_BAD_RIGHT;
+	for (i = 0; i < n; i++) {
+		uint64_t key = ADVFS_R64(e[i].off), to = ADVFS_R64(e[i].at);
+
+		*at = i;
+		if (i ? key <= ADVFS_R64(e[i - 1].off) : t->level && key)
+			return ADVFS5_TREE_BAD_KEYS;
+		if ((key & ADVFS5_INDEX_MAX_SAME) == ADVFS5_INDEX_MAX_SAME)
+			return ADVFS5_TREE_BAD_KEYS;
+		if (t->level ? !is_addr(to, size) : to > ADVFS5_INDEX_MAX_BLK)
+			return ADVFS5_TREE_BAD_ENTRY;
+	}
+	*at = 0;
+	return ADVFS5_TREE_OK;
+}
+
 enum advfs5_tree_state
 advfs5_tree_check(const void *blk, uint32_t size, uint32_t *at)
 {
@@ -54,6 +83,9 @@ advfs5_tree_check(const void *blk, uint32_t size, uint32_t *at)
 	uint64_t end = ADVFS_R64(t->end);
 
 	*at = 0;
+	if (ADVFS_R16(t->type) == ADVFS5_TREE_NAMES &&
+	    t->version == ADVFS5_TREE_VERSION)
+		return names_check(blk, size, at);
 	if (ADVFS_R16(t->type) != ADVFS5_TREE_EXTENTS ||
 	    t->version != ADVFS5_TREE_VERSION)
 		return ADVFS5_TREE_BAD_TYPE;
@@ -88,7 +120,8 @@ advfs5_tree_fits(const void *blk, const struct advfs5_tree_want *want)
 	const advfs5_tree_t *t = head(blk);
 	bool last = want->end == NO_END;
 
-	if (t->level != want->level || ADVFS_R64(t->first) != want->first ||
+	if (ADVFS_R16(t->type) != ADVFS5_TREE_EXTENTS ||
+	    t->level != want->level || ADVFS_R64(t->first) != want->first ||
 	    !t->right != last)
 		return ADVFS5_TREE_BAD_PARENT;
 	/* The end of the last one was checked, or nobody else knows it */

@@ -53,9 +53,23 @@ typedef struct {
 
 ADVFS_STATIC_ASSERT(sizeof(advfs5_tree_t) == 64, advfs5_tree_sz);
 
-#define ADVFS5_TREE_EXTENTS	1U	/* 2 to 6 are kept for later ones */
+#define ADVFS5_TREE_EXTENTS	1U	/* 3 to 6 are kept for later ones */
+#define ADVFS5_TREE_NAMES	2U	/* the index of a folder */
 #define ADVFS5_TREE_VERSION	1U
 #define ADVFS5_TREE_MAX_HEIGHT	8U
+
+/*
+ * The index of a folder. The entries of a leaf are the key of a name and the number
+ * of the block in the folder that has it. The key is the lowest 48 bits of the hash
+ * of the name, and the position of the name among those with the same hash, from 0
+ * without a gap. Above the leaves the first entry has the key 0, and stands for all
+ * from where the block begins. Only the parent knows where that is: first, end and
+ * right are 0. No block is without entries.
+ */
+#define ADVFS5_INDEX_MAX_HEIGHT	6U
+#define ADVFS5_INDEX_POS_BITS	16U
+#define ADVFS5_INDEX_MAX_SAME	0xFFFFU	/* names with the same hash */
+#define ADVFS5_INDEX_MAX_BLK	((1ULL << 51) - 1)
 
 /* ------------------------------------------------------------------ */
 /* Cells                                                              */

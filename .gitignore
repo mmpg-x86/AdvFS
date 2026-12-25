@@ -58,6 +58,7 @@ tests/unit/test_map5
 tests/unit/test_edit5
 tests/unit/test_newvol5
 tests/unit/test_quota5
+tests/unit/test_index5
 
 # Local-only AI reviews, sashiko reports and agent history (never published)
 _localreviews/

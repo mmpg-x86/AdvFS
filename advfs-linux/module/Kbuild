@@ -58,6 +58,7 @@ advfs-y += ../../lib/advfs/advfs5_log.o
 advfs-y += ../../lib/advfs/advfs5_run.o
 advfs-y += ../../lib/advfs/advfs5_tree.o
 advfs-y += ../../lib/advfs/advfs5_map.o
+advfs-y += ../../lib/advfs/advfs5_index.o
 advfs-y += ../../lib/advfs/advfs5_space.o
 advfs-y += ../../lib/advfs/advfs5_quota.o
 advfs-y += ../../lib/advfs/advfs5_newvol.o

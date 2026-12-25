@@ -14,6 +14,7 @@
 #include "hdr5_vectors.h"
 #include "tree5_vectors.h"
 #include "map5_vectors.h"
+#include "index5_vectors.h"
 #include "edit5_vectors.h"
 #include "newvol5_vectors.h"
 #include "quota5_vectors.h"
@@ -354,6 +355,24 @@ static void advfs_test_map5(struct kunit *test)
 	kvfree(t);
 }
 
+/* Random names in the index of a folder, against a list of them */
+static void advfs_test_index5(struct kunit *test)
+{
+	struct index5_test *t = kvzalloc(sizeof(*t), GFP_KERNEL);
+	u32 seed;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	for (seed = 0; seed < INDEX5_HASHES; seed++)
+		KUNIT_EXPECT_EQ_MSG(test, index5_hash_run(&index5_hashes[seed]),
+		    0, "hash %u, line of index5_vectors.h", seed);
+	for (seed = 1; seed <= 10; seed++) {
+		KUNIT_EXPECT_EQ_MSG(test, index5_run(t, seed, 1000), 0,
+		    "history %u, line of index5_vectors.h", seed);
+		cond_resched();
+	}
+	kvfree(t);
+}
+
 /* The use of a user or group, and its limits */
 static void advfs_test_quota5(struct kunit *test)
 {
@@ -391,6 +410,7 @@ static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_cell5),
 	KUNIT_CASE(advfs_test_tree5),
 	KUNIT_CASE(advfs_test_map5),
+	KUNIT_CASE(advfs_test_index5),
 	KUNIT_CASE(advfs_test_edit5),
 	KUNIT_CASE(advfs_test_newvol5),
 	KUNIT_CASE(advfs_test_quota5),

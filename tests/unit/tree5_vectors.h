@@ -13,8 +13,9 @@
 #include "advfs5_tree.h"
 
 /* Blocks have 4096 bytes. The leaf has the pieces 100-109, a hole up to 119 and
- * 120-124, and the block above it has the leaves 0-, 100- and 125-. */
-enum { TREE5_LEAF, TREE5_INNER };
+ * 120-124, and the block above it has the leaves 0-, 100- and 125-. The leaf of an
+ * index has the keys 0x10000, 0x10001 and 0x50000. */
+enum { TREE5_LEAF, TREE5_INNER, TREE5_NAMES, TREE5_NAMES_INNER };
 
 struct tree5_vector {
 	const char		*name;
@@ -34,6 +35,8 @@ struct tree5_vector {
 #define ALL		(~0ULL)
 #define LEAF(s)		TREE5_LEAF, ADVFS5_TREE_##s
 #define INNER(s)	TREE5_INNER, ADVFS5_TREE_##s
+#define NAMES(s)	TREE5_NAMES, ADVFS5_TREE_##s
+#define NAMES_INNER(s)	TREE5_NAMES_INNER, ADVFS5_TREE_##s
 
 static const struct tree5_vector tree5_vectors[] = {
 	{ "leaf", LEAF(OK), 0, { { 0, 0, 0 } } },
@@ -48,7 +51,7 @@ static const struct tree5_vector tree5_vectors[] = {
 	    { { H(right), 255ULL << 52 | 64 } } },
 
 	{ "type 0", LEAF(BAD_TYPE), 0, { { H(type), 0 } } },
-	{ "type 2", LEAF(BAD_TYPE), 0, { { H(type), 2 } } },
+	{ "type 3", LEAF(BAD_TYPE), 0, { { H(type), 3 } } },
 	{ "version 2", LEAF(BAD_TYPE), 0, { { H(version), 2 } } },
 	{ "level 8", INNER(BAD_LEVEL), 0, { { H(level), 8 } } },
 	{ "no entries", LEAF(BAD_COUNT), 0, { { H(count), 0 } } },
@@ -80,12 +83,51 @@ static const struct tree5_vector tree5_vectors[] = {
 	    { { H(right), 0 } } },
 	{ "neighbour, but no end", INNER(BAD_RIGHT), 0,
 	    { { H(end), ALL } } },
+
+	{ "leaf of an index", NAMES(OK), 0, { { 0, 0, 0 } } },
+	{ "inner block of an index", NAMES_INNER(OK), 0, { { 0, 0, 0 } } },
+	{ "index, first key 0", NAMES(OK), 0, { { E(0, off), 0 } } },
+	{ "index, block 0 and the last one", NAMES(OK), 0,
+	    { { E(0, at), 0 }, { E(1, at), (1ULL << 51) - 1 } } },
+	{ "index, highest key", NAMES(OK), 0, { { E(2, off), ALL - 1 } } },
+	{ "index, the most entries", NAMES(BAD_KEYS), 3,
+	    { { H(count), 244 } } },
+	{ "leaf of a map as one of an index", LEAF(BAD_RIGHT), 0,
+	    { { H(type), 2 } } },
+	{ "index, version 2", NAMES(BAD_TYPE), 0, { { H(version), 2 } } },
+	{ "index, level 5", NAMES_INNER(OK), 0, { { H(level), 5 } } },
+	{ "index, level 6", NAMES_INNER(BAD_LEVEL), 0, { { H(level), 6 } } },
+	{ "index, no entries", NAMES(BAD_COUNT), 0, { { H(count), 0 } } },
+	{ "index, too many entries", NAMES(BAD_COUNT), 0,
+	    { { H(count), 245 } } },
+	{ "index, first key in the header", NAMES(BAD_RIGHT), 0,
+	    { { H(first), 0x10000 } } },
+	{ "index, end in the header", NAMES(BAD_RIGHT), 0,
+	    { { H(end), ALL } } },
+	{ "index, right neighbour", NAMES(BAD_RIGHT), 0,
+	    { { H(right), VOL1(800) } } },
+	{ "index, the same key twice", NAMES(BAD_KEYS), 1,
+	    { { E(1, off), 0x10000 } } },
+	{ "index, keys that go down", NAMES_INNER(BAD_KEYS), 2,
+	    { { E(2, off), 0x4FFFF } } },
+	{ "index, inner block with a first key", NAMES_INNER(BAD_KEYS), 0,
+	    { { E(0, off), 1 } } },
+	{ "index, position 65535", NAMES(BAD_KEYS), 1,
+	    { { E(1, off), 0x1FFFF } } },
+	{ "index, block that no folder has", NAMES(BAD_ENTRY), 1,
+	    { { E(1, at), 1ULL << 51 } } },
+	{ "index, child in the first 256 KiB", NAMES_INNER(BAD_ENTRY), 0,
+	    { { E(0, at), VOL1(63) } } },
+	{ "index, child without a volume", NAMES_INNER(BAD_ENTRY), 2,
+	    { { E(2, at), 5000 } } },
 };
 
 #undef H
 #undef E
 #undef LEAF
 #undef INNER
+#undef NAMES
+#undef NAMES_INNER
 
 static inline void
 tree5_put(uint8_t *blk, unsigned int off, unsigned int size, uint64_t value)
@@ -103,18 +145,27 @@ tree5_make(uint8_t *blk, int base)
 		ADVFS5_EXT_HOLE, 120, VOL1(64) };
 	static const uint64_t inner[] = { 0, VOL1(700), 100, VOL1(64), 125,
 		2ULL << 52 | 700 };
-	const uint64_t *e = base == TREE5_LEAF ? leaf : inner;
+	static const uint64_t names[] = { 0x10000, 7, 0x10001, 9, 0x50000, 7 };
+	static const uint64_t names_inner[] = { 0, VOL1(700), 0x50000, VOL1(64),
+		0x900000, 2ULL << 52 | 700 };
+	const uint64_t *e = base == TREE5_LEAF ? leaf :
+	    base == TREE5_INNER ? inner :
+	    base == TREE5_NAMES ? names : names_inner;
 	advfs5_tree_t *t = (advfs5_tree_t *)(blk + sizeof(advfs5_blk_t));
 	unsigned int i;
 
 	memset(blk, 0, 4096);
-	t->type = ADVFS_W16(ADVFS5_TREE_EXTENTS);
 	t->version = ADVFS5_TREE_VERSION;
-	t->level = base == TREE5_LEAF ? 0 : 1;
+	t->level = base == TREE5_LEAF || base == TREE5_NAMES ? 0 : 1;
 	t->count = ADVFS_W32(3);
-	t->first = ADVFS_W64(e[0]);
-	t->end = ADVFS_W64(base == TREE5_LEAF ? 125 : 5000);
-	t->right = ADVFS_W64(VOL1(800));
+	if (base == TREE5_NAMES || base == TREE5_NAMES_INNER) {
+		t->type = ADVFS_W16(ADVFS5_TREE_NAMES);
+	} else {
+		t->type = ADVFS_W16(ADVFS5_TREE_EXTENTS);
+		t->first = ADVFS_W64(e[0]);
+		t->end = ADVFS_W64(base == TREE5_LEAF ? 125 : 5000);
+		t->right = ADVFS_W64(VOL1(800));
+	}
 	for (i = 0; i < 6; i++)
 		tree5_put(blk, 192 + 8 * i, 8, e[i]);
 }
