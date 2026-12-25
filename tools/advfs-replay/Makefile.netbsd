@@ -3,7 +3,7 @@
 # For use under src/sbin/advfs_replay/
 # Requires: bsd.prog.mk from NetBSD src tree
 PROG=   advfs-replay
-SRCS=   main.c
+SRCS=   main.c v5.c
 CFLAGS+= -I${NETBSDSRCDIR}/sys/fs/advfs
 LDADD+= -ladvfs_userspace -ladvfs
 DPADD+= ${DESTDIR}/usr/lib/libadvfs_userspace.a \

@@ -15,17 +15,24 @@
  * Only replay without --dry-run writes to the volume, and only when all of the
  * journal could be replayed.
  *
+ * v5.c does the same for volumes of version 5.
+ *
  * The exit status is 0, 1 if there is an error, and 2 for a usage error.
  */
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_validate.h"
+#include "advfs5_vol.h"
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
 #include "advfs_jrnl.h"
+
+#include "replay.h"
 
 static int
 usage(void)
@@ -301,10 +308,23 @@ cmd_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn, bool dry)
 	return 0;
 }
 
+static bool
+is_v5(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	bool unfinished, ret;
+
+	if (fd < 0)
+		return false;	/* advfs_dom_open() says why */
+	ret = advfs5_vol_is(fd, &unfinished);
+	(void)close(fd);
+	return ret;
+}
+
 int
 main(int argc, char *argv[])
 {
-	enum { SCAN, DUMP, VERIFY, REPLAY } what;
+	enum command what;
 	char *paths[ADVFS_MAX_VDI];
 	bool dry = false;
 	uint32_t to_lsn = 0;
@@ -342,6 +362,14 @@ main(int argc, char *argv[])
 	if (!advfs_io_posix_std())
 		return 1;
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (is_v5(paths[0])) {
+		if (to_lsn != 0) {
+			fprintf(stderr, "advfs-replay: --to-lsn is not for "
+			    "volumes of version 5\n");
+			return 2;
+		}
+		return v5_run(paths, (uint32_t)npaths, what, dry);
+	}
 	if (advfs_dom_open(&dom, paths, npaths, what == REPLAY && !dry ?
 	    ADVFS_DOM_RW : 0) != ADVFS_E_OK)
 		return 1;

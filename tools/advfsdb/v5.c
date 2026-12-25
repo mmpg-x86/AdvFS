@@ -11,6 +11,7 @@
 
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_endian.h"
+#include "advfs5_jrnl.h"
 #include "advfs5_vol.h"
 
 #include "advfsdb.h"
@@ -164,6 +165,26 @@ cmd_block(const advfs5_vol_t *v, const char *arg)
 	return state == ADVFS5_BLK_OK || state == ADVFS5_BLK_NONE ? 0 : EX_BAD;
 }
 
+static int
+cmd_log(const advfs5_vol_t *v)
+{
+	advfs5_jrnl_t j;
+	bool ok;
+	int rc;
+
+	rc = advfs5_jrnl_load(&j, v, 1);
+	if (rc != ADVFS_E_OK)
+		return fail("%s: %s", v->path, rc == ADVFS_E_NOENT ? "the log "
+		    "is on volume 1" : rc == ADVFS_E_NOMEM ? "out of memory" :
+		    "the log is too large");
+	advfs5_jrnl_print(&j, true, stdout);
+	ok = j.state == ADVFS5_LOG_OK && j.replay == ADVFS5_LOG_OK &&
+	    advfs5_jrnl_blocks(&j, true, stdout);
+	advfs5_jrnl_result(&j, stdout);
+	advfs5_jrnl_free(&j);
+	return ok ? 0 : EX_BAD;
+}
+
 int
 v5_run(const char *path, uint32_t vd, const char *cmd, int argc, char **argv)
 {
@@ -191,9 +212,11 @@ v5_run(const char *path, uint32_t vd, const char *cmd, int argc, char **argv)
 		ret = EX_USE;
 	} else if (strcmp(cmd, "block") == 0 && argc == 1) {
 		ret = cmd_block(&v, argv[0]);
+	} else if (strcmp(cmd, "log") == 0 && argc == 0) {
+		ret = cmd_log(&v);
 	} else {
-		(void)fail("%s has version 5 of the format: only \"header\" "
-		    "and \"block <n>\" know it yet", path);
+		(void)fail("%s has version 5 of the format: only \"header\", "
+		    "\"block <n>\" and \"log\" know it yet", path);
 		ret = EX_USE;
 	}
 	advfs5_vol_close(&v);

@@ -1,0 +1,64 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs5_jrnl.h -- the log of a file system of version 5
+ *
+ * advfs5_log.h finds and replays it, this gives it the volumes and the memory.
+ * Nothing is written.
+ */
+
+#ifndef _ADVFS5_JRNL_H_
+#define _ADVFS5_JRNL_H_
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "advfs5_log.h"
+#include "advfs5_vol.h"
+
+/* A block that the replay has put together */
+typedef struct advfs5_jblk {
+	struct advfs5_jblk *next;
+	uint32_t	 vd;
+	uint64_t	 blk;
+	struct advfs5_log_blk b;	/* base is 0 if nothing is known */
+} advfs5_jblk_t;
+
+typedef struct advfs5_jrnl {
+	const advfs5_vol_t *vol[ADVFS5_MAX_VD + 1];	/* by number */
+	struct advfs5_log_geo geo;
+	struct advfs5_log_io io;
+	struct advfs5_log_scan scan;
+	enum advfs5_log_state state;	/* of the scan */
+	enum advfs5_log_state replay;	/* only if the scan is good */
+	advfs5_jblk_t	**hash;
+	uint64_t	 nblk;		/* that a replay would write */
+	bool		 nomem;		/* so replay is ADVFS5_LOG_CALLER */
+	uint32_t	 bad_vd;	/* that, because of this block */
+	uint64_t	 bad_blk;
+	bool		 missing;	/* a volume that has some of them */
+} advfs5_jrnl_t;
+
+/*
+ * Read the log on volume 1, which is one of the nvol at vol, and replay it in
+ * memory.  They stay open as long as *j is used.  state and replay say how that
+ * went.  Returns ADVFS_E_NOENT if there is no volume 1, ADVFS_E_CORRUPT if two
+ * volumes do not belong together, and then *j cannot be used.
+ */
+int advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_vol_t *vol, uint32_t nvol);
+void advfs5_jrnl_free(advfs5_jrnl_t *j);
+
+/* The anchors, and with segs one line for each segment */
+void advfs5_jrnl_print(advfs5_jrnl_t *j, bool segs, FILE *out);
+
+/*
+ * Whether each block of the replay has a header that fits to its place.  Prints
+ * those that have none, and with all one line for each block.
+ */
+bool advfs5_jrnl_blocks(const advfs5_jrnl_t *j, bool all, FILE *out);
+
+/* What is wrong with the log, or how much there is to replay */
+void advfs5_jrnl_result(const advfs5_jrnl_t *j, FILE *out);
+
+#endif /* _ADVFS5_JRNL_H_ */

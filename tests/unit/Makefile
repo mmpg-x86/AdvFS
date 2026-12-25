@@ -22,7 +22,8 @@ TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_lib test_regress_001 test_bmtr_fs_stat test_dom \
                     test_check test_salvage test_fsck test_jrnl \
                     test_vrestore test_metadump test_compare \
-                    test_units test_hdr5 test_blk5 test_log5 test_hdrs5 test_vol5
+                    test_units test_hdr5 test_blk5 test_log5 test_hdrs5 test_vol5 \
+                    test_jrnl5
 
 .PHONY: check clean all fixtures
 
@@ -141,6 +142,10 @@ test_hdrs5: test_hdrs5.c hdr5_vectors.h $(LIBA) $(LIBU)
 test_vol5: test_vol5.c hdr5_vectors.h $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -DFSCK_PATH='"$(FSCK_PATH)"' \
 	    -DADVFSDB_PATH='"$(ADVFSDB_PATH)"' -o $@ test_vol5.c $(LIBU) $(LIBA)
+
+test_jrnl5: test_jrnl5.c hdr5_vectors.h $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -DADVFSDB_PATH='"$(ADVFSDB_PATH)"' \
+	    -DREPLAY_PATH='"$(REPLAY_PATH)"' -o $@ test_jrnl5.c $(LIBU) $(LIBA)
 
 test_check: test_check.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_check.c $(LIBU) $(LIBA)

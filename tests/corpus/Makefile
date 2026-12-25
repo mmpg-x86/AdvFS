@@ -25,7 +25,8 @@ all: $(TOOLS) volumes
 san/fsck_advfs: ../../tools/fsck/main.c
 san/advfsdb: ../../tools/advfsdb/main.c ../../tools/advfsdb/v5.c \
              ../../tools/advfsdb/advfsdb.h
-san/advfs-replay: ../../tools/advfs-replay/main.c
+san/advfs-replay: ../../tools/advfs-replay/main.c \
+                  ../../tools/advfs-replay/v5.c ../../tools/advfs-replay/replay.h
 san/advfs-migrate: ../../tools/advfs-migrate/main.c
 san/advfs-vrestore: ../../tools/advfs-vrestore/main.c
 $(TOOLS): $(SRCS) $(HDRS)
