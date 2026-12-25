@@ -250,18 +250,25 @@ advfs5_vol_restore(advfs5_dev_t *v)
 int
 advfs5_vol_copies(const advfs5_dev_t *v)
 {
-	/* The far one first, and never both at a time */
-	uint64_t pos[2] = { 0, ADVFS5_HDR_NEAR_POS };
+	/* Never both at a time, and none that is good already */
+	static const int order[2] = { ADVFS5_COPY_FAR, ADVFS5_COPY_NEAR };
+	uint64_t pos;
 	uint32_t i;
 	int rc;
 
 	if (v->h == NULL || v->hdrs.best != ADVFS5_COPY_MAIN || v->hdrs.cut)
 		return ADVFS_E_CORRUPT;
-	pos[0] = ADVFS_R64(v->h->far_pos);
+	/* One that was read as good can be only in the cache of the drive */
+	rc = advfs5_vol_flush(v);
+	if (rc != ADVFS_E_OK)
+		return rc;
 	for (i = 0; i < 2U; i++) {
-		if (pos[i] == 0)
-			continue;	/* there was no place for it */
-		rc = put_hdr(v, v->h, pos[i]);
+		pos = order[i] == ADVFS5_COPY_FAR ? ADVFS_R64(v->h->far_pos) :
+		    ADVFS5_HDR_NEAR_POS;
+		/* There can be no place for the far one */
+		if (pos == 0 || advfs5_hdrs_equal(&v->hdrs, order[i]))
+			continue;
+		rc = put_hdr(v, v->h, pos);
 		if (rc != ADVFS_E_OK)
 			return rc;
 	}

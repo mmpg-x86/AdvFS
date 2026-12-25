@@ -1893,6 +1893,15 @@ fsck(void)
 	FSCK("-n", 0, "CLEAN\n");
 	CHECK(strstr(out, "[OLD]") == NULL);
 
+	/* A copy that is good is not written again */
+	spoil(ADVFS5_HDR_NEAR_POS);
+	if (far_pos != 0) {
+		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=2 %s",
+		    FAULT_PATH, FSCK_PATH);
+		expect(__LINE__, run(cmd, "-p", ""), 1, "CLEAN: repaired\n");
+	}
+	put_hdrs(&hdr, true);
+
 	/* A mark that is not known: nobody can say that it is clean */
 	h.ro_compat = ADVFS_W64(1ULL << 40);
 	put_hdrs(&h, true);

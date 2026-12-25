@@ -323,18 +323,22 @@ same_hdr(const advfs5_hdr_t *a, const advfs5_hdr_t *b)
 }
 
 bool
+advfs5_hdrs_equal(const advfs5_hdrs_t *hs, int n)
+{
+	return hs->best >= 0 && good(&hs->copy[n]) &&
+	    same_hdr(&hs->copy[n].h, &hs->copy[hs->best].h);
+}
+
+bool
 advfs5_hdrs_same(const advfs5_hdrs_t *hs)
 {
 	int i;
 
-	if (hs->best < 0)
-		return false;
 	for (i = 0; i < ADVFS5_COPIES; i++) {
 		/* A volume can have no place for a far copy */
 		if (i == ADVFS5_COPY_FAR && hs->copy[i].pos == 0)
 			continue;
-		if (!good(&hs->copy[i]) ||
-		    !same_hdr(&hs->copy[i].h, &hs->copy[hs->best].h))
+		if (!advfs5_hdrs_equal(hs, i))
 			return false;
 	}
 	return true;

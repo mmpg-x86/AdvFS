@@ -65,6 +65,9 @@ bool advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs);
 bool advfs5_hdrs_search(int fd, uint64_t size, uint64_t from,
     advfs5_copy_t *c, uint64_t *nerr);
 
+/* Whether the copy in place n is equal to the one that counts */
+bool advfs5_hdrs_equal(const advfs5_hdrs_t *hs, int n);
+
 /* Whether each place that should have the header has a copy equal to it */
 bool advfs5_hdrs_same(const advfs5_hdrs_t *hs);
 
