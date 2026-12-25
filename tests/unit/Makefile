@@ -98,6 +98,7 @@ io_fault.so: io_fault.c
 test_fsck: test_fsck.c log_image.h io_fault.so $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -DFAULT_PATH='"$(abspath io_fault.so)"' \
 	    -DFSCK_PATH='"$(FSCK_PATH)"' \
+	    -DADVFSDB_PATH='"$(ADVFSDB_PATH)"' \
 	    -DREPLAY_PATH='"$(REPLAY_PATH)"' -o $@ test_fsck.c \
 	    $(LIBU) $(LIBA)
 

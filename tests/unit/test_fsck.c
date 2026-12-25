@@ -420,8 +420,14 @@ test_foreign(void)
 		CHECK(strstr(out, "part of another domain") != NULL);
 		CHECK(fsck("-p f1.img f3.img") == 8);
 		CHECK(fsck("-y f1.img f3.img") == 8);
+		CHECK(sh(ADVFSDB_PATH " --rw -V f3.img f1.img "
+		    "repair tag 2 uid 77") == 1);
+		CHECK(strstr(out, "f3.img is not a volume of the same domain")
+		    != NULL);
 		CHECK(sh("cmp f1.img w1.img && cmp f3.img w3.img") == 0);
 	}
+	CHECK(sh(ADVFSDB_PATH " --rw -V f2.img f1.img repair tag 2 uid 0") ==
+	    0);
 	CHECK(fsck("-y f1.img f2.img") == 1);
 	CHECK(fsck("f1.img f2.img") == 0);
 
