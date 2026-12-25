@@ -197,8 +197,8 @@ static int v5_equal_fixed(struct super_block *sb, struct v5_vol *vol)
 	for (i = 0; i < 2; i++) {
 		bh[i] = advfs_v5_bread(sb, advfs5_addr(vol->vd, blk[i]),
 		    &owner);
-		if (IS_ERR(bh[i]) && bh[i] != ERR_PTR(-EUCLEAN) &&
-		    bh[i] != ERR_PTR(-EIO))
+		/* What cannot be read could be the newer one */
+		if (IS_ERR(bh[i]) && bh[i] != ERR_PTR(-EUCLEAN))
 			err = PTR_ERR(bh[i]);
 	}
 	if (IS_ERR(bh[0]) && IS_ERR(bh[1]))
@@ -878,9 +878,10 @@ bool advfs_v5_sb(struct super_block *sb)
 	return sb->s_op == &v5_sops;
 }
 
-/* Write a copy of the header if it is not equal to the header */
+/* Write a copy of the header if it is not equal to the header. Without fix, only
+ * see if both can be of the same volume. */
 static int v5_equal_hdr(struct super_block *sb, struct v5_vol *vol,
-    const advfs5_hdr_t *hdr, uint64_t pos)
+    const advfs5_hdr_t *hdr, uint64_t pos, bool fix)
 {
 	struct v5_sb *vs = V5_SB(sb);
 	advfs5_hdr_t *h, want = *hdr;
@@ -893,7 +894,22 @@ static int v5_equal_hdr(struct super_block *sb, struct v5_vol *vol,
 	if (!bh)
 		return -EIO;
 	h = (advfs5_hdr_t *)(bh->b_data + (pos & (vs->blk_size - 1)));
-	if (memcmp(h, &want, sizeof(want))) {
+	if (!fix) {
+		/* If one of them is wrong here, so is what would be written */
+		if (advfs5_hdr_check(h, pos) == ADVFS5_HDR_OK &&
+		    !memcmp(h->meta_uuid, want.meta_uuid,
+		    sizeof(want.meta_uuid)) &&
+		    h->vd_index == want.vd_index &&
+		    (h->meta_blk != want.meta_blk ||
+		    h->meta_copy != want.meta_copy ||
+		    h->far_pos != want.far_pos ||
+		    h->log_blk != want.log_blk ||
+		    h->log_blk_cnt != want.log_blk_cnt)) {
+			advfs_err(sb, "volume %u: the header and its copy at byte %llu do not agree where the metadata is, run fsck\n",
+			    vol->vd, pos);
+			err = -EUCLEAN;
+		}
+	} else if (memcmp(h, &want, sizeof(want))) {
 		advfs_warn(sb, "volume %u: writing the copy of the header at byte %llu again\n",
 		    vol->vd, pos);
 		lock_buffer(bh);
@@ -905,6 +921,34 @@ static int v5_equal_hdr(struct super_block *sb, struct v5_vol *vol,
 	}
 	brelse(bh);
 	return err;
+}
+
+/*
+ * Before anything of the header, the fixed cells and their copies is written: are
+ * they where they have to be? A header with a wrong address can have the right
+ * checksum, and then the contents of a file would be overwritten.
+ */
+static int v5_check_places(struct super_block *sb, struct v5_vol *vol)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const uint64_t far_pos = ADVFS_R64(vs->hdr.far_pos);
+	struct advfs5_extent x;
+	int err;
+
+	err = v5_equal_hdr(sb, vol, &vs->hdr, ADVFS5_HDR_NEAR_POS, false);
+	if (!err && far_pos)
+		err = v5_equal_hdr(sb, vol, &vs->hdr, far_pos, false);
+	if (!err)
+		err = advfs_v5_lookup(sb, &vol->cells, ADVFS5_FIXED_BLK, &x);
+	if (err)
+		return err;
+	if (x.vd != vol->vd || x.unwritten ||
+	    x.blk + ADVFS5_FIXED_BLK - x.off != vol->meta_blk) {
+		advfs_err(sb, "volume %u: the first block of metadata is not where the header has it, run fsck\n",
+		    vol->vd);
+		return -EUCLEAN;
+	}
+	return 0;
 }
 
 /* Can there be a writable mount? Before the log is opened. */
@@ -965,9 +1009,12 @@ static int v5_begin_write(struct super_block *sb)
 	mutex_unlock(&vs->lock);
 	if (err)
 		return err;
-	err = v5_equal_hdr(sb, vol, &vs->hdr, ADVFS5_HDR_NEAR_POS);
+	err = v5_check_places(sb, vol);
+	if (err)
+		return err;
+	err = v5_equal_hdr(sb, vol, &vs->hdr, ADVFS5_HDR_NEAR_POS, true);
 	if (!err && far_pos)
-		err = v5_equal_hdr(sb, vol, &vs->hdr, far_pos);
+		err = v5_equal_hdr(sb, vol, &vs->hdr, far_pos, true);
 	if (!err)
 		err = v5_equal_fixed(sb, vol);
 	if (err) {

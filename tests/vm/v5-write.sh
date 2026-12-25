@@ -309,6 +309,63 @@ quiet() {	# block size
 	check "quiet $1, mounted again"
 }
 
+# The volume without its journal
+nolog() {	# block size
+	local at n
+	at=$(od -An -tu8 -j $((131072 + 104)) -N8 $I)
+	n=$(od -An -tu8 -j $((131072 + 112)) -N8 $I)
+	(dd bs="$1k" count=$((at)); dd bs="$1k" skip=$((at + n))) < $I \
+	    2>/dev/null | sha256sum
+}
+
+# A header that says that the metadata is where a file is, with the right checksum
+moved() {	# block size, how many of its copies
+	local a far
+	mkfs $1
+	mnt rw || { fail "moved $*: no mount"; return; }
+	seq 200000 > $M/file
+	umount $M
+	losetup -d "$V"
+	far=$(($(stat -c %s $I) / 65536 * 65536 - 65536))
+	python3 - $I $(($1 * 1024)) $2 131072 196608 $far <<'P' || fail "moved $*"
+import struct, sys
+def crc32c(data):
+    c = 0xffffffff
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = c >> 1 ^ (0x82f63b78 if c & 1 else 0)
+    return c ^ 0xffffffff
+name, bs, copies = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+with open(name, "r+b") as f:
+    f.seek(int(sys.argv[4]))
+    h = f.read(512)
+    if crc32c(h[:508]) != struct.unpack("<I", h[508:])[0]:
+        sys.exit("other checksum")
+    meta, copy = struct.unpack("<Q", h[120:128])[0], struct.unpack("<Q", h[176:184])[0]
+    # A block with the same contents, but at another place
+    f.seek(meta * bs)
+    blk = bytearray(f.read(bs))
+    to = copy - 5
+    f.seek(to * bs)
+    f.write(blk)
+    for pos in sys.argv[4:4 + copies]:
+        f.seek(int(pos))
+        h = bytearray(f.read(512))
+        h[120:128] = struct.pack("<Q", copy)
+        h[176:184] = struct.pack("<Q", to)
+        h[508:] = struct.pack("<I", crc32c(h[:508]))
+        f.seek(int(pos))
+        f.write(h)
+P
+	a=$(nolog $1)
+	V=$(losetup -f --show $I)
+	mnt rw && { fail "moved $*: writable"; umount $M; }
+	[ "$a" = "$(nolog $1)" ] || fail "moved $*: written"
+	dmesg | tail -n 5 | grep "metadata is" || fail "moved $*: other error"
+	dmesg -C
+}
+
 # A read-only mount gets writable for the first time, after a crash, while others
 # read what was only in the journal
 later() {	# block size
@@ -531,6 +588,8 @@ for bs in 4 16 64; do
 	mounts $bs
 	[ $bs != 4 ] || quiet $bs
 	later $bs
+	moved $bs 1
+	moved $bs 3
 	large $bs
 	full $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do

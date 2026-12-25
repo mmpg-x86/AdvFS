@@ -116,6 +116,11 @@ advfs5_dirent_next(const void *blk, uint32_t size, const advfs5_dirent_t *prev)
 	if (prev)
 		off = (uint32_t)((const uint8_t *)prev - (const uint8_t *)blk) +
 		    ADVFS_R16(prev->len);
+	/* All was checked, but the memory can have changed */
+	if (off < size && (size - off < ENTRY ||
+	    ADVFS_R16(entry_at(blk, off)->len) < ENTRY ||
+	    ADVFS_R16(entry_at(blk, off)->len) > size - off))
+		return NULL;
 	return off < size ? entry_at(blk, off) : NULL;
 }
 
@@ -258,11 +263,15 @@ bool
 advfs5_folder_empty(const void *blk, uint32_t size)
 {
 	const advfs5_dirent_t *e = NULL;
+	uint32_t left = size - START;
 
-	while ((e = advfs5_dirent_next(blk, size, e)) != NULL)
+	while ((e = advfs5_dirent_next(blk, size, e)) != NULL) {
 		if (e->file && !dots(e))
 			return false;
-	return true;
+		left -= ADVFS_R16(e->len);
+	}
+	/* Nobody knows what is behind a wrong entry */
+	return left == 0;
 }
 
 const char *
