@@ -1,0 +1,651 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * advfs_v5_data.c -- contents of files of version 5
+ *
+ * Reading and writing go through iomap and the page cache. A write into a hole
+ * gives the file blocks at once, in a transaction, but they are marked as
+ * unwritten. When their data is on the disk, a second transaction takes the mark
+ * away. So whatever is lost in a crash reads as zeros, and never as what the
+ * blocks had before.
+ *
+ * The size works the same way: i_size changes with the write, and the record of
+ * the file, with disk_size as its copy, only after the data at the new end was
+ * written. What is in front of that and not written yet reads as zeros then: from
+ * a hole, from unwritten blocks, or from the zeros that are always on the disk
+ * behind the end of a file in its last block. The log flushes the device before it
+ * writes a segment, so the data is durable before a change that tells about it.
+ *
+ * Lock order: i_rwsem, invalidate_lock, folio lock, transaction, map.
+ */
+
+#include <linux/backing-dev.h>
+#include <linux/filelock.h>
+#include <linux/iomap.h>
+#include <linux/mm.h>
+#include <linux/pagemap.h>
+#include <linux/sched/signal.h>
+#include <linux/splice.h>
+#include <linux/writeback.h>
+
+#include "advfs_v5.h"
+
+/* The most blocks that a write gets at once */
+#define FILL_BLKS	2048U
+
+/* ------------------------------------------------------------------ */
+/* Where the contents are                                             */
+/* ------------------------------------------------------------------ */
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+DECLARE_IOMAP_ITER_NEXT(v5_iomap_next);
+#define V5_IOMAP	v5_iomap_next
+#else
+static const struct iomap_ops v5_iomap_ops;
+#define V5_IOMAP	(&v5_iomap_ops)
+#endif
+
+/*
+ * For validity_cookie. Whoever reads it before the map and finds it the same
+ * later knows that the map did not change. A new map with an old number only
+ * costs another look.
+ */
+static unsigned int map_gen(struct inode *inode)
+{
+	return smp_load_acquire(&V5_I(inode)->map.gen);
+}
+
+struct fill {
+	struct inode	*inode;
+	uint64_t	off, len;
+	uint64_t	blks;		/* of the file after that */
+};
+
+static struct advfs5_cell_owner file_owner(struct inode *inode)
+{
+	return (struct advfs5_cell_owner){
+		.fileset = V5_I(inode)->set->num, .file = V5_I(inode)->file,
+		.reuse = inode->i_generation };
+}
+
+/* How many blocks can data take? The reserve is for what frees blocks and for
+ * the maps of files. */
+static uint64_t room_for_data(struct v5_sb *vs)
+{
+	uint64_t free = atomic64_read(&vs->free);
+
+	return free - min(free, vs->vol[1]->reserve);
+}
+
+/* Unwritten blocks for a hole, or for the first part of it */
+static int fill_txn(struct v5_txn *t, void *arg)
+{
+	struct fill *a = arg;
+	struct inode *inode = a->inode;
+	struct super_block *sb = inode->i_sb;
+	struct v5_inode *vi = V5_I(inode);
+	const struct advfs5_cell_owner owner = file_owner(inode);
+	struct advfs5_extent hole, x;
+	struct txn_map *m;
+	uint64_t goal = 0, want;
+	advfs5_file_t *f;
+	int64_t blks;
+	int err;
+
+	if (a->off) {
+		err = advfs_v5_lookup(sb, &vi->map, a->off - 1, &x);
+		if (err)
+			return err;
+		if (x.vd == 1)
+			goal = x.blk + a->off - x.off;
+	}
+	err = advfs_v5_lookup(sb, &vi->map, a->off, &hole);
+	if (err)
+		return err;
+	a->blks = inode->i_blocks >> (V5_SB(sb)->blk_bits - SECTOR_SHIFT);
+	if (hole.vd)
+		return 0;	/* somebody was faster */
+	want = min3(a->len, hole.off + hole.len - a->off,
+	    room_for_data(V5_SB(sb)));
+	if (!want)
+		return -ENOSPC;
+	x = (struct advfs5_extent){ .off = a->off, .vd = 1, .unwritten = true };
+	x.len = advfs_v5_alloc(t, 1, goal, min(want, FILL_BLKS), &x.blk);
+	m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
+	if (!m || advfs_v5_map_set(m, &x))
+		return -EIO;
+	blks = advfs_v5_map_done(m, x.len);
+	f = advfs_v5_txn_file(t, inode);
+	if (!f)
+		return -EIO;
+	advfs_v5_rec_from_inode(f, inode);
+	a->blks = ADVFS_R64(f->blks);
+	return advfs_v5_txn_count(t, vi->set, 0, blks);
+}
+
+static void set_blks(struct inode *inode, uint64_t blks)
+{
+	inode->i_blocks = blks << (V5_SB(inode->i_sb)->blk_bits -
+	    SECTOR_SHIFT);
+}
+
+static void fill_done(void *arg)
+{
+	struct fill *a = arg;
+
+	set_blks(a->inode, a->blks);
+}
+
+static int v5_fill_hole(struct inode *inode, loff_t pos, loff_t len)
+{
+	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
+	struct fill a = { .inode = inode, .off = pos >> bits };
+
+	a.len = ((pos + len - 1) >> bits) - a.off + 1;
+	return advfs_v5_run(inode->i_sb, fill_txn, fill_done, &a);
+}
+
+static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+    unsigned int flags, struct iomap *iomap, struct iomap *srcmap)
+{
+	struct super_block *sb = inode->i_sb;
+	struct v5_inode *vi = V5_I(inode);
+	struct v5_sb *vs = V5_SB(sb);
+	loff_t size = i_size_read(inode);
+	struct advfs5_extent x;
+	int err;
+
+	if (flags & IOMAP_WRITE && advfs_v5_shut_down(sb))
+		return -EIO;
+	iomap->bdev = sb->s_bdev;
+	if (vi->tiny) {
+		if (WARN_ON_ONCE(flags & IOMAP_WRITE))
+			return -EIO;
+		iomap->type = IOMAP_HOLE;
+		iomap->addr = IOMAP_NULL_ADDR;
+		iomap->offset = 0;
+		iomap->length = size;
+		if (pos < size) {
+			iomap->type = IOMAP_INLINE;
+			iomap->inline_data = vi->tiny;
+		} else {
+			iomap->offset = size;
+			iomap->length = sb->s_maxbytes - size;
+		}
+		return 0;
+	}
+
+	for (;;) {
+		/* A search for data or holes can look at a billion pieces */
+		cond_resched();
+		if (flags & IOMAP_REPORT && fatal_signal_pending(current))
+			return -EINTR;
+		iomap->validity_cookie = map_gen(inode);
+		err = advfs_v5_lookup(sb, &vi->map, pos >> vs->blk_bits, &x);
+		if (!err && !x.vd && flags & IOMAP_WRITE)
+			err = v5_fill_hole(inode, pos, length);
+		else if (!err)
+			break;
+		if (err)
+			return err;
+	}
+	iomap->offset = x.off << vs->blk_bits;
+	/* s_maxbytes is not in the last block, whose end is not a loff_t */
+	iomap->length = min_t(u64, x.len, (LLONG_MAX >> vs->blk_bits) -
+	    x.off) << vs->blk_bits;
+	iomap->type = IOMAP_HOLE;
+	iomap->addr = IOMAP_NULL_ADDR;
+	if (!x.vd)
+		return 0;
+	iomap->type = x.unwritten ? IOMAP_UNWRITTEN : IOMAP_MAPPED;
+	iomap->bdev = vs->vol[x.vd]->bdev;
+	iomap->addr = x.blk << vs->blk_bits;
+	return 0;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+DEFINE_IOMAP_ITER_NEXT(v5_iomap_next, v5_iomap_begin);
+#else
+static const struct iomap_ops v5_iomap_ops = {
+	.iomap_begin = v5_iomap_begin,
+};
+#endif
+
+/* ------------------------------------------------------------------ */
+/* The page cache                                                     */
+/* ------------------------------------------------------------------ */
+
+static int v5_read_folio(struct file *file, struct folio *folio)
+{
+	return advfs_iomap_read_folio(folio, V5_IOMAP);
+}
+
+static void v5_readahead(struct readahead_control *rac)
+{
+	advfs_iomap_readahead(rac, V5_IOMAP,
+	    V5_SB(rac->mapping->host->i_sb)->vol_count > 1);
+}
+
+#if ADVFS_V5_WRITE
+/* Data is on the disk: take the mark of unwritten blocks away, and set the
+ * size */
+struct written {
+	struct inode	*inode;
+	uint64_t	off, end;	/* blocks */
+	uint64_t	size;		/* the file has at least that */
+	uint64_t	next;		/* the first one that is not done */
+	uint64_t	blks, disk_size;	/* of the file after that */
+};
+
+static int written_txn(struct v5_txn *t, void *arg)
+{
+	struct written *a = arg;
+	struct inode *inode = a->inode;
+	struct super_block *sb = inode->i_sb;
+	struct v5_inode *vi = V5_I(inode);
+	const struct advfs5_cell_owner owner = file_owner(inode);
+	uint64_t pos = a->off, size;
+	struct txn_map *m = NULL;
+	struct advfs5_extent x;
+	int64_t blks = 0;
+	advfs5_file_t *f;
+	int err;
+
+	for (; pos < a->end && !advfs_v5_txn_half_full(t); pos = x.off +
+	    x.len) {
+		/* What the file had before this transaction: the pieces that it
+		 * has changed are in front of pos */
+		err = advfs_v5_lookup(sb, &vi->map, pos, &x);
+		if (err)
+			return err;
+		if (WARN_ON_ONCE(!x.vd))
+			return -EIO;
+		x.blk += pos - x.off;
+		x.len = min(a->end, x.off + x.len) - pos;
+		x.off = pos;
+		if (!x.unwritten)
+			continue;
+		x.unwritten = false;
+		if (!m)
+			m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
+		if (!m || advfs_v5_map_set(m, &x))
+			return -EIO;
+	}
+	a->next = pos;
+	/* A truncate may have made it shorter, and waits for this write */
+	size = min_t(uint64_t, a->size, i_size_read(inode));
+	a->disk_size = vi->disk_size;
+	if (pos >= a->end && size > a->disk_size)
+		a->disk_size = size;
+	else if (!m)
+		return 0;
+	if (m)
+		blks = advfs_v5_map_done(m, 0);
+	f = advfs_v5_txn_file(t, inode);
+	if (!f)
+		return -EIO;
+	advfs_v5_rec_from_inode(f, inode);
+	f->size = ADVFS_W64(a->disk_size);
+	a->blks = ADVFS_R64(f->blks);
+	return blks ? advfs_v5_txn_count(t, vi->set, 0, blks) : 0;
+}
+
+static void written_done(void *arg)
+{
+	struct written *a = arg;
+
+	set_blks(a->inode, a->blks);
+	WRITE_ONCE(V5_I(a->inode)->disk_size, a->disk_size);
+}
+
+static int v5_written(struct inode *inode, loff_t pos, uint64_t len)
+{
+	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
+	struct written a = { .inode = inode, .off = pos >> bits,
+		.end = (pos + len + (1U << bits) - 1) >> bits,
+		.size = pos + len };
+	int err;
+
+	if (!len)
+		return 0;
+	do {
+		err = advfs_v5_run(inode->i_sb, written_txn, written_done, &a);
+		a.off = a.next;
+		cond_resched();
+	} while (!err && a.off < a.end);
+	return err;
+}
+
+static struct iomap_ioend *next_ioend(struct list_head *list)
+{
+	return list_first_entry_or_null(list, struct iomap_ioend, io_list);
+}
+
+void advfs_v5_ioend_work(struct work_struct *work)
+{
+	struct v5_inode *vi = container_of(work, struct v5_inode, ioend_work);
+	struct inode *inode = &vi->vfs_inode;
+	struct super_block *sb = inode->i_sb;
+	struct iomap_ioend *io;
+	LIST_HEAD(list);
+
+	spin_lock_irq(&vi->ioend_lock);
+	list_splice_init(&vi->ioends, &list);
+	spin_unlock_irq(&vi->ioend_lock);
+
+	/* After the last one of them the inode can be gone */
+	iomap_sort_ioends(&list);
+	while ((io = next_ioend(&list))) {
+		int err;
+
+		list_del_init(&io->io_list);
+		iomap_ioend_try_merge(io, &list);
+		err = blk_status_to_errno(io->io_bio.bi_status);
+		if (!err)
+			err = v5_written(inode, io->io_offset, io->io_size);
+		if (err && !advfs_v5_shut_down(sb))
+			advfs_err(sb, "writing file %llu of %s failed at byte %lld: %d\n",
+			    vi->file, vi->set->name, io->io_offset, err);
+		iomap_finish_ioends(io, err);
+		cond_resched();
+	}
+}
+
+static void v5_end_bio(struct bio *bio)
+{
+	struct iomap_ioend *io = iomap_ioend_from_bio(bio);
+	struct v5_inode *vi = V5_I(io->io_inode);
+	unsigned long flags;
+
+	spin_lock_irqsave(&vi->ioend_lock, flags);
+	if (list_empty(&vi->ioends))
+		queue_work(V5_SB(io->io_inode->i_sb)->ioend_wq,
+		    &vi->ioend_work);
+	list_add_tail(&io->io_list, &vi->ioends);
+	spin_unlock_irqrestore(&vi->ioend_lock, flags);
+}
+
+static ssize_t v5_writeback_range(struct iomap_writepage_ctx *wpc,
+    struct folio *folio, u64 pos, unsigned int len, u64 end)
+{
+	struct inode *inode = wpc->inode;
+	struct iomap *map = &wpc->iomap;
+	int err;
+
+	if (pos < map->offset || pos >= map->offset + map->length ||
+	    map->validity_cookie != map_gen(inode)) {
+		/* iomap drops the dirty pages then */
+		if (advfs_v5_shut_down(inode->i_sb))
+			return -EIO;
+		map->flags = 0;
+		err = v5_iomap_begin(inode, pos, len, 0, map, NULL);
+		if (err)
+			return err;
+	}
+	/* A fault makes all of a large folio dirty. What was behind the end then
+	 * can be a hole now with zeros, and iomap goes over it. */
+	return iomap_add_to_ioend(wpc, folio, pos, end, len);
+}
+
+static int v5_writeback_submit(struct iomap_writepage_ctx *wpc, int error)
+{
+	struct iomap_ioend *io = wpc->wb_ctx;
+
+	/* What needs a transaction is ended by a thread */
+	if (io->io_flags & IOMAP_IOEND_UNWRITTEN || io->io_offset +
+	    io->io_size > READ_ONCE(V5_I(io->io_inode)->disk_size)) {
+		io->io_bio.bi_end_io = v5_end_bio;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+		/* And not by one more */
+		bio_clear_flag(&io->io_bio, BIO_COMPLETE_IN_TASK);
+#endif
+	}
+	return iomap_ioend_writeback_submit(wpc, error);
+}
+
+static const struct iomap_writeback_ops v5_writeback_ops = {
+	.writeback_range	= v5_writeback_range,
+	.writeback_submit	= v5_writeback_submit,
+};
+
+static int v5_writepages(struct address_space *mapping,
+    struct writeback_control *wbc)
+{
+	struct iomap_writepage_ctx wpc = {
+		.inode	= mapping->host,
+		.wbc	= wbc,
+		.ops	= &v5_writeback_ops,
+	};
+
+	return iomap_writepages(&wpc);
+}
+
+/* While data is copied, writeback can take the mark of unwritten blocks away,
+ * and drop the page. Then it has to be read, and not filled with zeros. */
+static bool v5_iomap_valid(struct inode *inode, const struct iomap *iomap)
+{
+	return iomap->validity_cookie == map_gen(inode);
+}
+
+static const struct iomap_write_ops v5_write_ops = {
+	.iomap_valid	= v5_iomap_valid,
+};
+#else
+void advfs_v5_ioend_work(struct work_struct *work)
+{
+}
+#endif
+
+const struct address_space_operations advfs_v5_aops = {
+	.read_folio	= v5_read_folio,
+	.readahead	= v5_readahead,
+#if ADVFS_V5_WRITE
+	.writepages	= v5_writepages,
+	.dirty_folio	= iomap_dirty_folio,
+	.error_remove_folio = generic_error_remove_folio,
+#endif
+	.release_folio	= iomap_release_folio,
+	.invalidate_folio = iomap_invalidate_folio,
+	.migrate_folio	= filemap_migrate_folio,
+	.is_partially_uptodate = iomap_is_partially_uptodate,
+};
+
+/* A block is written as a whole, so it has to be in one folio */
+void advfs_v5_init_data(struct inode *inode)
+{
+#if ADVFS_V5_WRITE
+	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
+
+	inode->i_blkbits = bits;
+	mapping_set_folio_min_order(inode->i_mapping, bits > PAGE_SHIFT ?
+	    bits - PAGE_SHIFT : 0);
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* Writing                                                            */
+/* ------------------------------------------------------------------ */
+
+#if ADVFS_V5_WRITE
+/* Is there a reason why the contents of this file cannot change? The caller has
+ * the inode lock. */
+static int v5_may_change(struct inode *inode)
+{
+	if (advfs_v5_read_only(inode))
+		return -EROFS;
+	if (advfs_v5_shut_down(inode->i_sb))
+		return -EIO;
+	/* That what is in cells gets blocks is still missing */
+	if (V5_I(inode)->tiny)
+		return -EOPNOTSUPP;
+	/* A truncate that has failed left blocks with old data behind the end */
+	if (V5_I(inode)->uncut ||
+	    READ_ONCE(V5_I(inode)->disk_size) > i_size_read(inode))
+		return advfs_v5_truncate(inode, i_size_read(inode));
+	return 0;
+}
+
+static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	loff_t size;
+	ssize_t ret;
+
+	inode_lock(inode);
+	ret = generic_write_checks(iocb, from);
+	if (ret <= 0)
+		goto out;
+	ret = v5_may_change(inode);
+	if (!ret)
+		ret = kiocb_modified(iocb);
+	size = i_size_read(inode);
+	/* Behind the end, the last page can have anything from a mapping */
+	if (!ret && iocb->ki_pos > size)
+		ret = iomap_zero_range(inode, size, iocb->ki_pos - size, NULL,
+		    V5_IOMAP, &v5_write_ops, NULL);
+	if (!ret)
+		ret = iomap_file_buffered_write(iocb, from, V5_IOMAP,
+		    &v5_write_ops, NULL);
+out:
+	inode_unlock(inode);
+	return ret > 0 ? generic_write_sync(iocb, ret) : ret;
+}
+
+int advfs_v5_set_size(struct inode *inode, loff_t size)
+{
+	struct address_space *mapping = inode->i_mapping;
+	loff_t old = i_size_read(inode), disk_size;
+	struct v5_inode *vi = V5_I(inode);
+	bool zeroed = false;
+	int err;
+
+	if (!S_ISREG(inode->i_mode))
+		return -EINVAL;
+	if (size == old && (vi->tiny || (!vi->uncut && !vi->map.list &&
+	    !vi->map.height && vi->disk_size == size)))
+		return 0;
+	err = v5_may_change(inode);
+	if (err)
+		return err;
+	filemap_invalidate_lock(mapping);
+	if (size > old)
+		err = iomap_zero_range(inode, old, size - old, &zeroed,
+		    V5_IOMAP, &v5_write_ops, NULL);
+	else
+		err = iomap_truncate_page(inode, size, &zeroed, V5_IOMAP,
+		    &v5_write_ops, NULL);
+	if (err)
+		goto out;
+	truncate_setsize(inode, size);
+	/* The transaction sets the size, so all data up to there comes first,
+	 * and also the zeros from above: what is cut off now must not come back
+	 * when the file grows */
+	disk_size = READ_ONCE(vi->disk_size);
+	if (size > disk_size && (zeroed || old != disk_size))
+		err = filemap_write_and_wait_range(mapping, disk_size,
+		    size - 1);
+	else if (zeroed)
+		err = filemap_write_and_wait_range(mapping, size - 1,
+		    size - 1);
+	if (!err)
+		err = advfs_v5_truncate(inode, size);
+	if (err && size > old && vi->disk_size != size)
+		truncate_setsize(inode, old);
+out:
+	filemap_invalidate_unlock(mapping);
+	return err;
+}
+
+static vm_fault_t v5_page_mkwrite(struct vm_fault *vmf)
+{
+	struct file *file = vmf->vma->vm_file;
+	struct super_block *sb = file_inode(file)->i_sb;
+	vm_fault_t ret;
+
+	if (advfs_v5_shut_down(sb))
+		return VM_FAULT_SIGBUS;
+	sb_start_pagefault(sb);
+	file_update_time(file);
+	filemap_invalidate_lock_shared(file->f_mapping);
+	ret = iomap_page_mkwrite(vmf, V5_IOMAP, NULL);
+	filemap_invalidate_unlock_shared(file->f_mapping);
+	sb_end_pagefault(sb);
+	return ret;
+}
+
+static const struct vm_operations_struct v5_vm_ops = {
+	.fault		= filemap_fault,
+	.map_pages	= filemap_map_pages,
+	.page_mkwrite	= v5_page_mkwrite,
+};
+
+static int v5_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct inode *inode = file_inode(file);
+
+	if (advfs_v5_read_only(inode) || V5_I(inode)->tiny)
+		return generic_file_readonly_mmap(file, vma);
+	file_accessed(file);
+	vma->vm_ops = &v5_vm_ops;
+	return 0;
+}
+#else
+int advfs_v5_set_size(struct inode *inode, loff_t size)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
+/* ------------------------------------------------------------------ */
+/* Files                                                              */
+/* ------------------------------------------------------------------ */
+
+static loff_t v5_llseek(struct file *file, loff_t offset, int whence)
+{
+	struct inode *inode = file->f_mapping->host;
+
+	switch (whence) {
+	case SEEK_HOLE:
+		offset = iomap_seek_hole(inode, offset, V5_IOMAP);
+		break;
+	case SEEK_DATA:
+		offset = iomap_seek_data(inode, offset, V5_IOMAP);
+		break;
+	default:
+		return generic_file_llseek(file, offset, whence);
+	}
+	if (offset < 0)
+		return offset;
+	return vfs_setpos(file, offset, inode->i_sb->s_maxbytes);
+}
+
+static int v5_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+    u64 start, u64 len)
+{
+	return iomap_fiemap(inode, info, start, len, V5_IOMAP);
+}
+
+const struct file_operations advfs_v5_file_fops = {
+	.llseek		= v5_llseek,
+	.read_iter	= generic_file_read_iter,
+#if ADVFS_V5_WRITE
+	.write_iter	= v5_write_iter,
+	.splice_write	= iter_file_splice_write,
+	.mmap		= v5_mmap,
+#else
+	.mmap		= generic_file_readonly_mmap,
+#endif
+	.splice_read	= filemap_splice_read,
+	.fsync		= advfs_v5_fsync,
+	.setlease	= generic_setlease,
+	.unlocked_ioctl	= advfs_v5_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
+};
+
+const struct inode_operations advfs_v5_file_iops = {
+	.setattr	= advfs_v5_setattr,
+	.getattr	= advfs_v5_getattr,
+	.listxattr	= advfs_v5_listxattr,
+	.get_inode_acl	= advfs_v5_get_acl,
+	.fileattr_get	= advfs_v5_fileattr_get,
+	.fiemap		= v5_fiemap,
+};
