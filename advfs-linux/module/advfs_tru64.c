@@ -7,7 +7,10 @@
  * a file system of its own: it shares the name, the mount options and the
  * opening of the devices with the rest of the module, and nothing else.
  *
- * On-disk versions 3 (Digital UNIX 3 and 4) and 4 (Tru64 UNIX 5). The layout
+ * On-disk versions 2 (AdvFS 1 and 2), 3 (Digital UNIX 3 and 4) and 4 (Tru64
+ * UNIX 5). Version 2 only has older headers in the frag file, which are not
+ * needed to read files: Tru64 itself takes such a volume for version 3, after
+ * it has changed the number in the first page of each BMT. The layout
  * is that of bs_ods.h, bs_public.h and fs_dir.h of the original sources. All
  * of it is little-endian, and all sizes are those of the Alpha.
  *
@@ -47,7 +50,8 @@
 #define T64_REC_BYTES		268	/* room for records in an mcell */
 #define T64_RSVD_TAGS		6
 #define T64_MAX_VD		256
-#define T64_FIRST_VERSION	3
+#define T64_FIRST_VERSION	2
+#define T64_FRAGS_VERSION	3	/* new headers in the frag file */
 #define T64_LAST_VERSION	4
 #define T64_RBMT_VERSION	4	/* reserved files have their own BMT */
 
@@ -1871,13 +1875,15 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 	version = le32_to_cpu(hdr.id_version) >> 27;
 	if (le32_to_cpu(magic) != MSFS_MAGIC || version < T64_FIRST_VERSION ||
 	    version > T64_LAST_VERSION ||
-	    (ts->vol_count && version != ts->version)) {
+	    (ts->vol_count && max_t(u32, version, T64_FRAGS_VERSION) !=
+	     max_t(u32, ts->version, T64_FRAGS_VERSION))) {
 		advfs_err(sb, "%pg: no volume of this domain, or an unknown version (%u)\n",
 		    bdev, version);
 		err = -EINVAL;
 		goto fail;
 	}
-	ts->version = version;
+	/* Tru64 raises 2 to 3 one volume after the other, so there can be both */
+	ts->version = max(ts->version, version);
 
 	/* The first mcell leads to the one with the attributes of the volume,
 	 * and so has the number of the volume */
