@@ -905,6 +905,7 @@ void advfs_log_hold(struct advfs_sb_info *sbi, struct buffer_head *bh,
 #define ADVFS_FREED_TRIES	3
 bool advfs_log_get_freed(struct advfs_sb_info *sbi, struct advfs_volume *vol,
     int *tries);
+extern struct workqueue_struct *advfs_log_wq;
 int advfs_log_init_wq(void);
 void advfs_log_destroy_wq(void);
 /* Records about names in directories. Replay does them last: they need the
