@@ -1,0 +1,39 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs5_check.h -- whether a filesystem of version 5 is as it should be
+ */
+
+#ifndef _ADVFS5_CHECK_H_
+#define _ADVFS5_CHECK_H_
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "advfs5_vol.h"
+
+typedef struct advfs5_check_res {
+	uint64_t	 nerr;		/* what is wrong */
+	uint64_t	 nleak;		/* areas in use that nothing owns */
+	uint64_t	 nold;		/* sums of the free space that are only
+					 * hints, and wrong */
+	uint64_t	 nfile, nfolder, nother;
+	uint64_t	 nused, nblk;	/* blocks, on all volumes */
+	bool		 replay;	/* the log has to be replayed: that was
+					 * done in memory */
+	bool		 missing;	/* not all volumes were given */
+	bool		 newer;		/* has something that is not known here,
+					 * and can own blocks */
+} advfs5_check_res_t;
+
+/*
+ * Check the ndev volumes at dev, which were opened.  Only reads.  Each error is
+ * a line in out, which starts with [ERR], [LEAK] or [OLD].  Without another
+ * result than ADVFS_E_OK all has been looked at.  The contents of quota files
+ * are not compared with the use.
+ */
+int advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
+    advfs5_check_res_t *res);
+
+#endif /* _ADVFS5_CHECK_H_ */

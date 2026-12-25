@@ -1,0 +1,1675 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs5_check.c -- whether a filesystem of version 5 is as it should be
+ *
+ * Written from the design of the format and not from the code that makes such
+ * volumes, so that an error in one of them shows up.
+ */
+#include <inttypes.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "advfs/advfs_errno.h"
+#include "advfs/ods5_file.h"
+#include "advfs/ods_endian.h"
+#include "advfs5_blk.h"
+#include "advfs5_cell.h"
+#include "advfs5_crc.h"
+#include "advfs5_folder.h"
+
+#include "advfs5_check.h"
+#include "advfs5_fs.h"
+
+#define MAX_LINES	1000U	/* more errors are only counted */
+#define SEEN		0x80U	/* a file has this cell */
+
+/* A file of a fileset, by its number */
+struct file {
+	uint64_t	 parent;
+	uint32_t	 parent_reuse;
+	uint32_t	 reuse;
+	uint32_t	 nlink;		/* what the record says */
+	uint32_t	 seen;		/* names that lead to it */
+	uint8_t		 type;		/* 0: there is none, or it is bad */
+	bool		 used;		/* the number */
+	bool		 reached;	/* a folder, from the root */
+	bool		 named;		/* a folder: there is one name */
+};
+
+struct fileset {
+	uint64_t	 num;
+	struct file	*file;
+	uint64_t	 nfile;
+	uint64_t	 blks, count;
+	const char	*who;
+};
+
+struct check {
+	advfs5_view_t	 fs;
+	advfs5_check_res_t *res;
+	FILE		*out;
+	int		 rc;		/* the first error that is no damage */
+	uint64_t	 lines;
+	uint64_t	 size[ADVFS5_MAX_VD + 1];	/* by the table */
+	uint8_t		*used[ADVFS5_MAX_VD + 1];	/* bits */
+	uint8_t		*trees[ADVFS5_MAX_VD + 1];	/* by area */
+	uint8_t		*cell[ADVFS5_MAX_VD + 1];	/* kind and SEEN */
+	advfs5_work_t	*work;
+	size_t		 nwork;
+	uint8_t		*buf;		/* one block */
+	uint8_t		*value;		/* of an attribute */
+	uint32_t	 bits;		/* in a block of the bitmap */
+};
+
+/* ------------------------------------------------------------------ */
+/* Messages                                                           */
+/* ------------------------------------------------------------------ */
+
+static void
+say(struct check *ck, const char *kind, const char *fmt, va_list ap)
+{
+	if (ck->lines++ < MAX_LINES) {
+		fprintf(ck->out, "%-7s", kind);
+		vfprintf(ck->out, fmt, ap);
+		putc('\n', ck->out);
+	} else if (ck->lines == MAX_LINES + 1U) {
+		fprintf(ck->out, "        (more are only counted)\n");
+	}
+}
+
+static void
+err(struct check *ck, const char *fmt, ...)
+{
+	va_list ap;
+
+	ck->res->nerr++;
+	va_start(ap, fmt);
+	say(ck, "[ERR]", fmt, ap);
+	va_end(ap);
+}
+
+static void
+leak(struct check *ck, const char *fmt, ...)
+{
+	va_list ap;
+
+	ck->res->nleak++;
+	va_start(ap, fmt);
+	say(ck, "[LEAK]", fmt, ap);
+	va_end(ap);
+}
+
+static void
+old(struct check *ck, const char *fmt, ...)
+{
+	va_list ap;
+
+	ck->res->nold++;
+	va_start(ap, fmt);
+	say(ck, "[OLD]", fmt, ap);
+	va_end(ap);
+}
+
+/* A function of advfs5_fs.h has failed.  True if it has not. */
+static bool
+fine(struct check *ck, int rc, const char *who)
+{
+	if (rc == ADVFS_E_OK)
+		return true;
+	if (rc != ADVFS_E_CORRUPT && rc != ADVFS_E_NOENT &&
+	    ck->rc == ADVFS_E_OK)
+		ck->rc = rc;
+	/* That a volume is missing was said once */
+	if (rc != ADVFS_E_NOENT || !ck->res->missing)
+		err(ck, "%s: %s", who, ck->fs.why);
+	return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* What is in use                                                     */
+/* ------------------------------------------------------------------ */
+
+static bool
+is_set(const uint8_t *bits, uint64_t n)
+{
+	return bits[n / 8U] & 1U << n % 8U;
+}
+
+static void
+mark(struct check *ck, uint32_t vd, uint64_t blk, uint64_t len,
+    const char *who)
+{
+	uint8_t *bits = ck->used[vd];
+	uint64_t i, first = 0, twice = 0;
+
+	if (bits == NULL)
+		return;
+	for (i = blk; i < blk + len; i++) {
+		if (i >= ck->fs.vol[vd]->nblk) {
+			err(ck, "%s: volume %u has no block %" PRIu64, who, vd,
+			    i);
+			return;
+		}
+		if (is_set(bits, i) && twice++ == 0)
+			first = i;
+		bits[i / 8U] |= (uint8_t)(1U << i % 8U);
+	}
+	if (twice > 0)
+		err(ck, "%s: %" PRIu64 " blocks have another owner too, the "
+		    "first is %" PRIu64 " on volume %u", who, twice, first, vd);
+}
+
+/* Returns how many blocks there are, with those of the tree */
+static uint64_t
+mark_map(struct check *ck, const advfs5_map_t *map, const char *who)
+{
+	const struct advfs5_extent *x;
+	uint64_t n = 0, blk;
+	uint32_t vd;
+	size_t i;
+
+	for (i = 0; i < map->n; i++) {
+		x = &map->x[i];
+		if (x->vd == 0)
+			continue;
+		mark(ck, x->vd, x->blk, x->len, who);
+		n += x->len;
+	}
+	for (i = 0; i < map->ntree; i++) {
+		vd = advfs5_addr_vd(map->tree[i]);
+		blk = advfs5_addr_blk(map->tree[i]);
+		mark(ck, vd, blk, 1, who);
+		if (ck->trees[vd] != NULL && blk < ck->fs.vol[vd]->nblk)
+			ck->trees[vd][blk / ck->bits] = 1;
+	}
+	return n + map->ntree;
+}
+
+/* A file has this cell.  False, with a message, if another one has it too. */
+static bool
+take_cell(struct check *ck, uint64_t addr, const char *who)
+{
+	struct advfs5_cell_pos pos;
+	uint8_t *kind;
+
+	/* Who reads it finds out that it does not exist */
+	if (!advfs5_cell_pos(ck->fs.blk_size, addr, &pos) ||
+	    ck->cell[pos.vd] == NULL || pos.blk >= ck->fs.cells[pos.vd].end)
+		return true;
+	kind = &ck->cell[pos.vd][pos.blk *
+	    advfs5_cells_per_blk(ck->fs.blk_size) + pos.cell];
+	if (*kind & SEEN) {
+		err(ck, "%s: cell %u.%" PRIu64 ".%u has another owner too",
+		    who, pos.vd, pos.blk, pos.cell);
+		return false;
+	}
+	*kind |= SEEN;
+	return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Files of the filesystem itself                                     */
+/* ------------------------------------------------------------------ */
+
+/* The map of a group, for the blocks of the file from ck->group on */
+struct group {
+	uint8_t		*bits;
+	uint64_t	 first;
+	bool		 ok;
+	const char	*who;
+};
+
+static void
+group_free(struct group *g)
+{
+	free(g->bits);
+	g->bits = NULL;
+}
+
+/* Block pos of a file with maps.  True if it is not one of them, and then it is
+ * in ck->buf. */
+static bool
+group_block(struct check *ck, struct group *g, const advfs5_map_t *map,
+    struct advfs5_blk_owner *owner, uint64_t pos, uint32_t magic)
+{
+	const bool is_map = advfs5_is_map(ck->fs.blk_size, pos);
+
+	if (g->bits == NULL) {
+		g->bits = malloc(ck->fs.blk_size);
+		if (g->bits == NULL) {
+			ck->rc = ADVFS_E_NOMEM;
+			return false;
+		}
+	}
+	owner->magic = is_map ? ADVFS5_BLK_MAP : magic;
+	owner->pos = pos;
+	if (!is_map)
+		return fine(ck, advfs5_fs_block(&ck->fs, map, owner, ck->buf),
+		    g->who);
+	g->first = pos;
+	g->ok = fine(ck, advfs5_fs_block(&ck->fs, map, owner, g->bits),
+	    g->who);
+	if (g->ok && !is_set(g->bits + sizeof(advfs5_blk_t), 0))
+		err(ck, "%s: the map in block %" PRIu64 " calls itself free",
+		    g->who, pos);
+	return false;
+}
+
+/* Whether the map says of block pos that it is full */
+static void
+group_full(struct check *ck, const struct group *g, uint64_t pos, bool full)
+{
+	if (g->ok && is_set(g->bits + sizeof(advfs5_blk_t), pos - g->first) !=
+	    full)
+		err(ck, "%s: block %" PRIu64 " is %s, but its map says "
+		    "something else", g->who, pos, full ? "full" : "not full");
+}
+
+/*
+ * The first cell of a metadata file of the filesystem, which has no holes with
+ * whole.  False if it has no usable map.
+ */
+static bool
+meta_file(struct check *ck, const advfs5_cell_t *c, advfs5_map_t *map,
+    bool whole, const char *who)
+{
+	const advfs5_file_t *f = advfs5_cellrec_find(c, ADVFS5_CR_FILE);
+	uint64_t n, total = 0;
+	uint32_t i;
+	size_t k;
+
+	memset(map, 0, sizeof(*map));
+	if (advfs5_cell_access(c) != ADVFS5_READ_WRITE || f == NULL) {
+		err(ck, "%s: it has something that is not known here", who);
+		ck->res->newer = true;
+		return false;
+	}
+	if (!fine(ck, advfs5_fs_map(&ck->fs, c, map), who)) {
+		advfs5_map_free(map);
+		return false;
+	}
+	n = mark_map(ck, map, who);
+	if (ADVFS_R64(f->blks) != n)
+		err(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
+		    n, ADVFS_R64(f->blks));
+	if (ADVFS_R64(f->size) != map->end * ck->fs.blk_size)
+		err(ck, "%s: it ends at block %" PRIu64 ", but has %" PRIu64
+		    " bytes", who, map->end, ADVFS_R64(f->size));
+	if (ADVFS_R16(f->mode) >> ADVFS5_FT_SHIFT != ADVFS5_FT_REG)
+		err(ck, "%s: it has the type of another file", who);
+	for (k = 0; whole && k < map->n; k++) {
+		if (map->x[k].vd != 0 && !map->x[k].unwritten)
+			continue;
+		err(ck, "%s: it has a hole", who);
+		advfs5_map_free(map);
+		return false;
+	}
+	/* Or the loops over all of it take years */
+	for (i = 1; i <= ADVFS5_MAX_VD; i++)
+		total += ck->fs.vol[i] != NULL ? ck->fs.vol[i]->nblk : 0;
+	if (whole && map->end > total && !ck->res->missing) {
+		err(ck, "%s: it is larger than all volumes", who);
+		advfs5_map_free(map);
+		return false;
+	}
+	return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cells                                                              */
+/* ------------------------------------------------------------------ */
+
+/* All cells of a volume, for themselves */
+static void
+check_cells(struct check *ck, uint32_t vd)
+{
+	const uint32_t per = advfs5_cells_per_blk(ck->fs.blk_size);
+	const advfs5_map_t *map = &ck->fs.cells[vd];
+	struct advfs5_blk_owner owner = {
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_CELLS),
+	};
+	enum advfs5_cell_state state;
+	const advfs5_cell_t *c;
+	struct group g;
+	uint64_t pos;
+	uint32_t i, type;
+	char who[48];
+	bool full;
+
+	snprintf(who, sizeof(who), "cells of volume %u", vd);
+	memset(&g, 0, sizeof(g));
+	g.who = who;
+	if (map->end > ck->fs.vol[vd]->nblk || map->end < 2U) {
+		err(ck, "%s: their file cannot be used", who);
+		return;
+	}
+	ck->cell[vd] = calloc((size_t)map->end, per);
+	if (ck->cell[vd] == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return;
+	}
+	for (pos = 0; pos < map->end; pos++) {
+		if (!group_block(ck, &g, map, &owner, pos, ADVFS5_BLK_CELLS))
+			continue;
+		full = true;
+		c = (const void *)(ck->buf + sizeof(advfs5_blk_t));
+		for (i = 0; i < per; i++) {
+			state = advfs5_cell_check(&c[i], ck->fs.blk_size, NULL,
+			    &type);
+			if (state != ADVFS5_CELL_OK)
+				err(ck, "cell %u.%" PRIu64 ".%u: %s", vd, pos,
+				    i, advfs5_cell_strstate(state));
+			ck->cell[vd][pos * per + i] = c[i].kind & ~SEEN;
+			/* The spare fixed ones are not for files */
+			if (c[i].kind == ADVFS5_CELL_FREE &&
+			    (pos != ADVFS5_FIXED_BLK ||
+			    i >= ADVFS5_FIXED_COUNT))
+				full = false;
+		}
+		group_full(ck, &g, pos, full);
+	}
+	group_free(&g);
+}
+
+/* Cells that no file has.  Only when all files were looked at. */
+static void
+check_lost_cells(struct check *ck, uint32_t vd)
+{
+	const uint32_t per = advfs5_cells_per_blk(ck->fs.blk_size);
+	const uint64_t n = ck->fs.cells[vd].end * per;
+	uint64_t i;
+
+	for (i = 0; ck->cell[vd] != NULL && i < n; i++) {
+		if (ck->cell[vd][i] != ADVFS5_CELL_FREE &&
+		    !(ck->cell[vd][i] & SEEN))
+			err(ck, "cell %u.%" PRIu64 ".%u is in use, but nothing "
+			    "leads to it", vd, i / per, (unsigned)(i % per));
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Attributes                                                         */
+/* ------------------------------------------------------------------ */
+
+/* An attribute that can go on in the next cell */
+struct attr {
+	bool		 open;
+	bool		 blks;		/* the bytes are a list */
+	uint32_t	 len, crc;	/* of the value */
+	uint32_t	 got;		/* bytes */
+};
+
+/* Read the value of an attribute that has its own blocks */
+static uint64_t
+attr_blocks(struct check *ck, const struct attr *a, const char *who)
+{
+	const uint32_t size = ck->fs.blk_size;
+	const uint32_t n = a->got / (uint32_t)sizeof(advfs5_extent_t) - 1U;
+	const uint64_t blks = (a->len + size - 1U) / size;
+	advfs5_extent_t *e = malloc(a->got);
+	struct advfs5_extent x;
+	uint64_t k, done = 0;
+	uint32_t i, len;
+	bool ok = true;
+
+	if (e == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return 0;
+	}
+	memcpy(e, ck->value, a->got);
+	for (i = 0; ok && i < n; i++) {
+		if (!advfs5_extent_get(&e[i], ADVFS_R64(e[i + 1U].off), size,
+		    &x) || x.vd == 0 || x.unwritten || x.off != done ||
+		    x.len > blks - done) {
+			err(ck, "%s: wrong list of the blocks of an attribute",
+			    who);
+			free(e);
+			return done;
+		}
+		mark(ck, x.vd, x.blk, x.len, who);
+		for (k = 0; ok && k < x.len; k++) {
+			ok = fine(ck, advfs5_fs_raw(&ck->fs, x.vd, x.blk + k,
+			    ck->buf), who);
+			len = a->len - (uint32_t)(done + k) * size;
+			if (ok)
+				memcpy(ck->value + (done + k) * size, ck->buf,
+				    len < size ? len : size);
+		}
+		done += x.len;
+	}
+	free(e);
+	if (ok && done != blks)
+		err(ck, "%s: an attribute has %" PRIu64 " blocks, and not %"
+		    PRIu64, who, done, blks);
+	else if (ok && advfs5_crc32c(ck->value, a->len) != a->crc)
+		err(ck, "%s: the value of an attribute has a wrong checksum",
+		    who);
+	return done;
+}
+
+/* Add len bytes, and look whether that is all.  Returns its blocks. */
+static uint64_t
+attr_add(struct check *ck, struct attr *a, const uint8_t *p, uint32_t len,
+    const char *who)
+{
+	const advfs5_extent_t *e;
+
+	if (len > ADVFS5_ATTR_MAX_VALUE - a->got) {
+		a->open = false;
+		err(ck, "%s: an attribute is too long", who);
+		return 0;
+	}
+	memcpy(ck->value + a->got, p, len);
+	a->got += len;
+	if (!a->blks) {
+		if (a->got < a->len)
+			return 0;
+		a->open = false;
+		if (a->got > a->len || advfs5_crc32c(ck->value, a->len) !=
+		    a->crc)
+			err(ck, "%s: the value of an attribute has a wrong "
+			    "length or checksum", who);
+		return 0;
+	}
+	if (a->got % sizeof(*e) != 0 || a->got < 2U * sizeof(*e))
+		return 0;
+	e = (const void *)(ck->value + a->got - sizeof(*e));
+	if (e->at != 0)
+		return 0;
+	a->open = false;
+	return attr_blocks(ck, a, who);
+}
+
+/* The attributes in a cell.  Returns their blocks. */
+static uint64_t
+check_attrs(struct check *ck, struct attr *a, const advfs5_cell_t *c,
+    const char *who)
+{
+	const advfs5_cellrec_t *r = NULL;
+	const advfs5_attr_t *h;
+	const advfs5_part_t *part;
+	uint32_t len, name;
+	uint64_t n = 0;
+	bool more = a->open;
+
+	while ((r = advfs5_cellrec_next(c, r)) != NULL) {
+		len = ADVFS_R16(r->len) - (uint32_t)sizeof(*r);
+		if (r->version != ADVFS5_CR_VERSION)
+			continue;
+		if (ADVFS_R16(r->type) == ADVFS5_CR_ATTR_MORE) {
+			part = (const void *)(r + 1);
+			if (!a->open || ADVFS_R32(part->off) != a->got) {
+				err(ck, "%s: a part of an attribute is not "
+				    "where it should be", who);
+				a->open = more = false;
+				continue;
+			}
+			more = false;
+			n += attr_add(ck, a, (const uint8_t *)(part + 1), len -
+			    (uint32_t)sizeof(*part), who);
+		} else if (ADVFS_R16(r->type) == ADVFS5_CR_ATTR) {
+			h = (const void *)(r + 1);
+			name = (h->name_len + 7U) & ~7U;
+			memset(a, 0, sizeof(*a));
+			a->open = true;
+			a->blks = ADVFS_R16(h->flags) & ADVFS5_ATTR_BLKS;
+			a->len = ADVFS_R32(h->value_len);
+			a->crc = ADVFS_R32(h->crc32c);
+			n += attr_add(ck, a, (const uint8_t *)(h + 1) + name,
+			    len - (uint32_t)sizeof(*h) - name, who);
+		}
+	}
+	if (more && a->open) {
+		err(ck, "%s: an attribute does not go on in the next cell",
+		    who);
+		a->open = false;
+	}
+	return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* Files                                                              */
+/* ------------------------------------------------------------------ */
+
+/* The contents of a tiny file in this cell */
+static void
+check_data(struct check *ck, const advfs5_cell_t *c, uint64_t *got,
+    const char *who)
+{
+	const advfs5_cellrec_t *r = NULL;
+	const advfs5_part_t *part;
+
+	while ((r = advfs5_cellrec_next(c, r)) != NULL) {
+		if (ADVFS_R16(r->type) != ADVFS5_CR_DATA ||
+		    r->version != ADVFS5_CR_VERSION)
+			continue;
+		part = (const void *)(r + 1);
+		if (ADVFS_R32(part->off) != *got)
+			err(ck, "%s: a part of its contents is missing", who);
+		*got = ADVFS_R32(part->off) + ADVFS_R16(r->len) -
+		    (uint64_t)sizeof(*r) - sizeof(*part);
+	}
+}
+
+/* The chain of cells behind the first one.  Returns blocks of attributes. */
+static uint64_t
+check_chain(struct check *ck, const advfs5_cell_t *first, uint64_t *data,
+    const char *who)
+{
+	struct advfs5_cell_owner owner = {
+		.fileset = ADVFS_R64(first->fileset),
+		.file = ADVFS_R64(first->file),
+		.reuse = ADVFS_R32(first->reuse),
+	};
+	advfs5_cell_t c = *first;
+	struct attr a;
+	uint64_t n = 0;
+
+	memset(&a, 0, sizeof(a));
+	for (;;) {
+		if (advfs5_cell_access(&c) != ADVFS5_READ_WRITE &&
+		    !ck->res->newer) {
+			ck->res->newer = true;
+			err(ck, "%s: it has something that is not known here",
+			    who);
+		}
+		check_data(ck, &c, data, who);
+		n += check_attrs(ck, &a, &c, who);
+		if (c.next == 0)
+			break;
+		owner.place++;
+		/* A cell is only taken once, so this ends */
+		if (!take_cell(ck, ADVFS_R64(c.next), who) || !fine(ck,
+		    advfs5_fs_cell(&ck->fs, ADVFS_R64(c.next), &owner, &c),
+		    who))
+			return n;
+	}
+	if (a.open)
+		err(ck, "%s: the end of an attribute is missing", who);
+	return n;
+}
+
+static void
+count_file(struct check *ck, struct fileset *s, uint64_t num, uint8_t type,
+    uint64_t blks)
+{
+	/* Quotas are not files of anybody */
+	if (num != ADVFS5_FILE_ROOT && num < ADVFS5_FILE_FIRST)
+		return;
+	s->count++;
+	s->blks += blks;
+	if (type == ADVFS5_FT_REG)
+		ck->res->nfile++;
+	else if (type == ADVFS5_FT_DIR)
+		ck->res->nfolder++;
+	else
+		ck->res->nother++;
+}
+
+static void
+check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
+{
+	struct file *file = &s->file[num];
+	const struct advfs5_cell_owner owner = {
+		.fileset = s->num, .file = num, .reuse = file->reuse,
+	};
+	uint64_t blks, n, data = 0, size;
+	const advfs5_file_t *f;
+	advfs5_map_t map;
+	advfs5_cell_t c;
+	char who[80];
+	bool ok;
+
+	snprintf(who, sizeof(who), "file %" PRIu64 " of fileset %" PRIu64, num,
+	    s->num);
+	file->used = true;
+	if (!take_cell(ck, addr, who) ||
+	    !fine(ck, advfs5_fs_cell(&ck->fs, addr, &owner, &c), who))
+		return;
+	f = advfs5_cellrec_find(&c, ADVFS5_CR_FILE);
+	if (f == NULL) {
+		err(ck, "%s: it has a newer version", who);
+		ck->res->newer = true;
+		return;
+	}
+	size = ADVFS_R64(f->size);
+	blks = ADVFS_R64(f->blks);
+	file->type = (uint8_t)(ADVFS_R16(f->mode) >> ADVFS5_FT_SHIFT);
+	file->nlink = ADVFS_R32(f->nlink);
+	file->parent = ADVFS_R64(f->parent);
+	file->parent_reuse = ADVFS_R32(f->parent_reuse);
+
+	ok = fine(ck, advfs5_fs_map(&ck->fs, &c, &map), who);
+	n = mark_map(ck, &map, who);
+	n += check_chain(ck, &c, &data, who);
+	if (ok && blks != n)
+		err(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
+		    n, blks);
+	if (data > 0 && data != size)
+		err(ck, "%s: it has %" PRIu64 " bytes, and not %" PRIu64, who,
+		    data, size);
+	if (file->type == ADVFS5_FT_LNK && (size == 0 ||
+	    size > ADVFS5_DATA_MAX || (ok && data == 0 && map.n == 0)))
+		err(ck, "%s: a symbolic link without a right target", who);
+	if (file->type == ADVFS5_FT_DIR && ok && (size == 0 ||
+	    size != map.end * ck->fs.blk_size))
+		err(ck, "%s: a folder with %" PRIu64 " blocks and %" PRIu64
+		    " bytes", who, map.end, size);
+	count_file(ck, s, num, file->type, blks);
+	advfs5_map_free(&map);
+}
+
+/* ------------------------------------------------------------------ */
+/* Folders                                                            */
+/* ------------------------------------------------------------------ */
+
+/* All names of a folder: a byte with the length, and then the name */
+struct names {
+	uint8_t		*mem;
+	size_t		 len, alloc, n;
+};
+
+static int
+name_cmp(const void *pa, const void *pb)
+{
+	const uint8_t *a = *(const uint8_t *const *)pa;
+	const uint8_t *b = *(const uint8_t *const *)pb;
+
+	return a[0] != b[0] ? (a[0] < b[0] ? -1 : 1) :
+	    memcmp(a + 1, b + 1, a[0]);
+}
+
+static bool
+name_add(struct names *l, const uint8_t *name, uint8_t len)
+{
+	uint8_t *mem;
+
+	if (l->alloc - l->len < len + 1U) {
+		mem = realloc(l->mem, 2U * l->alloc + 4096U);
+		if (mem == NULL)
+			return false;
+		l->mem = mem;
+		l->alloc = 2U * l->alloc + 4096U;
+	}
+	l->mem[l->len] = len;
+	memcpy(l->mem + l->len + 1U, name, len);
+	l->len += len + 1U;
+	l->n++;
+	return true;
+}
+
+/* For a message */
+static const char *
+name_str(const uint8_t *name, uint8_t len)
+{
+	static char buf[ADVFS5_NAME_MAX + 1];
+	uint32_t i;
+
+	for (i = 0; i < len; i++)
+		buf[i] = name[i] < ' ' || name[i] == 127 ? '?' : (char)name[i];
+	buf[len] = '\0';
+	return buf;
+}
+
+static void
+names_check(struct check *ck, struct names *l, const char *who)
+{
+	const uint8_t **at = malloc((l->n + 1U) * sizeof(*at));
+	size_t i, off;
+
+	if (at == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return;
+	}
+	for (i = off = 0; i < l->n; i++) {
+		at[i] = l->mem + off;
+		off += l->mem[off] + 1U;
+	}
+	qsort(at, l->n, sizeof(*at), name_cmp);
+	for (i = 1; i < l->n; i++) {
+		if (name_cmp(&at[i - 1U], &at[i]) == 0)
+			err(ck, "%s: the name \"%s\" is there twice", who,
+			    name_str(at[i] + 1, at[i][0]));
+	}
+	free(at);
+}
+
+static void
+check_name(struct check *ck, struct fileset *s, uint64_t folder,
+    const advfs5_dirent_t *e, const char *who)
+{
+	const uint8_t *name = (const uint8_t *)(e + 1);
+	const uint64_t num = ADVFS_R64(e->file);
+	const bool self = e->name_len == 1 && name[0] == '.';
+	const bool up = e->name_len == 2 && name[0] == '.' && name[1] == '.';
+	const struct file *here = &s->file[folder];
+	struct file *f = num < s->nfile ? &s->file[num] : NULL;
+
+	if (f == NULL || !f->used) {
+		err(ck, "%s: \"%s\" leads to file %" PRIu64 ", which does not "
+		    "exist", who, name_str(name, e->name_len), num);
+		return;
+	}
+	f->seen++;
+	if (ADVFS_R32(e->reuse) != f->reuse)
+		err(ck, "%s: \"%s\" is from another file with the number %"
+		    PRIu64, who, name_str(name, e->name_len), num);
+	if (f->type == 0)
+		return;		/* it was said that it is bad */
+	if (e->type != f->type)
+		err(ck, "%s: \"%s\" has the wrong type", who,
+		    name_str(name, e->name_len));
+	if (self ? num != folder : up && (num != here->parent ||
+	    ADVFS_R32(e->reuse) != here->parent_reuse))
+		err(ck, "%s: \"%s\" leads to file %" PRIu64, who,
+		    name_str(name, e->name_len), num);
+	if (self || up || f->type != ADVFS5_FT_DIR)
+		return;
+	if (f->named)
+		err(ck, "%s: \"%s\" is another name of folder %" PRIu64, who,
+		    name_str(name, e->name_len), num);
+	f->named = true;
+	if (f->parent != folder || f->parent_reuse != here->reuse)
+		err(ck, "%s: \"%s\" says that it is in folder %" PRIu64, who,
+		    name_str(name, e->name_len), f->parent);
+}
+
+static void
+check_folder(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
+{
+	const struct advfs5_cell_owner cell = {
+		.fileset = s->num, .file = num, .reuse = s->file[num].reuse,
+	};
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_FOLDER, .fileset = s->num, .file = num,
+		.reuse = s->file[num].reuse,
+	};
+	const advfs5_dirent_t *e;
+	enum advfs5_folder_state state;
+	struct names l;
+	advfs5_map_t map;
+	advfs5_cell_t c;
+	uint32_t at;
+	char who[80];
+
+	snprintf(who, sizeof(who), "folder %" PRIu64 " of fileset %" PRIu64,
+	    num, s->num);
+	memset(&l, 0, sizeof(l));
+	/* Errors in both were reported with the file */
+	if (advfs5_fs_cell(&ck->fs, addr, &cell, &c) != ADVFS_E_OK)
+		return;
+	if (advfs5_fs_map(&ck->fs, &c, &map) != ADVFS_E_OK) {
+		advfs5_map_free(&map);
+		return;
+	}
+	for (owner.pos = 0; owner.pos < map.end; owner.pos++) {
+		/* So this ends at the first hole, which can be huge */
+		if (!fine(ck, advfs5_fs_block(&ck->fs, &map, &owner, ck->buf),
+		    who)) {
+			struct advfs5_extent x;
+
+			if (advfs5_map_find(&map, owner.pos, &x) && x.vd == 0)
+				owner.pos = x.off + x.len - 1U;
+			continue;
+		}
+		state = advfs5_folder_check(ck->buf, ck->fs.blk_size, &at);
+		if (state != ADVFS5_FOLDER_OK)
+			err(ck, "%s: block %" PRIu64 ", byte %u: %s", who,
+			    owner.pos, at, advfs5_folder_strstate(state));
+		if (state != ADVFS5_FOLDER_OK && state != ADVFS5_FOLDER_LARGEST)
+			continue;
+		e = NULL;
+		while ((e = advfs5_dirent_next(ck->buf, ck->fs.blk_size, e)) !=
+		    NULL) {
+			if (e->file == 0)
+				continue;
+			check_name(ck, s, num, e, who);
+			if (!name_add(&l, (const uint8_t *)(e + 1),
+			    e->name_len)) {
+				ck->rc = ADVFS_E_NOMEM;
+				goto out;
+			}
+		}
+	}
+	names_check(ck, &l, who);
+out:
+	free(l.mem);
+	advfs5_map_free(&map);
+}
+
+/* ------------------------------------------------------------------ */
+/* Filesets                                                           */
+/* ------------------------------------------------------------------ */
+
+static bool
+has_work(const struct check *ck, uint64_t fileset, uint64_t file,
+    uint32_t reuse)
+{
+	size_t i;
+
+	for (i = 0; i < ck->nwork; i++) {
+		if (ADVFS_R64(ck->work[i].file) == file &&
+		    ADVFS_R64(ck->work[i].fileset) == fileset &&
+		    ADVFS_R32(ck->work[i].reuse) == reuse)
+			return true;
+	}
+	return false;
+}
+
+/* Whether each folder is below the root, and each file has all its names */
+static void
+check_links(struct check *ck, struct fileset *s)
+{
+	uint64_t i, k, n;
+	struct file *f;
+
+	for (i = ADVFS5_FILE_ROOT; i < s->nfile; i++) {
+		f = &s->file[i];
+		if (f->type == 0 || (i > ADVFS5_FILE_ROOT &&
+		    i < ADVFS5_FILE_FIRST))
+			continue;
+		if (f->nlink != f->seen)
+			err(ck, "%s: file %" PRIu64 " has %u names, and not %u",
+			    s->who, i, f->seen, f->nlink);
+		if (f->nlink == 0 && !has_work(ck, s->num, i, f->reuse))
+			err(ck, "%s: file %" PRIu64 " has no name, and is not "
+			    "in the list of unfinished work", s->who, i);
+		if (f->type != ADVFS5_FT_DIR || f->reached || f->nlink == 0)
+			continue;
+		/* Up to one that is known to be in the tree */
+		for (k = i, n = 0; k < s->nfile && !s->file[k].reached &&
+		    s->file[k].type == ADVFS5_FT_DIR && n <= s->nfile; n++) {
+			if (k == ADVFS5_FILE_ROOT)
+				break;
+			k = s->file[k].parent;
+		}
+		if (k >= s->nfile || (k != ADVFS5_FILE_ROOT &&
+		    !s->file[k].reached)) {
+			err(ck, "%s: folder %" PRIu64 " is not below the root",
+			    s->who, i);
+			continue;
+		}
+		for (k = i; k != ADVFS5_FILE_ROOT && !s->file[k].reached;
+		    k = s->file[k].parent)
+			s->file[k].reached = true;
+	}
+}
+
+/* Blocks with the use of users, groups or projects.  Many can be missing. */
+static void
+check_quota(struct check *ck, const struct fileset *s, uint64_t num,
+    uint64_t addr)
+{
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_QUOTA, .fileset = s->num, .file = num,
+		.reuse = s->file[num].reuse,
+	};
+	const struct advfs5_cell_owner cell = {
+		.fileset = s->num, .file = num, .reuse = s->file[num].reuse,
+	};
+	advfs5_map_t map;
+	advfs5_cell_t c;
+	uint64_t k;
+	size_t i;
+
+	if (advfs5_fs_cell(&ck->fs, addr, &cell, &c) != ADVFS_E_OK)
+		return;
+	if (advfs5_fs_map(&ck->fs, &c, &map) == ADVFS_E_OK) {
+		for (i = 0; i < map.n; i++) {
+			for (k = 0; map.x[i].vd != 0 && k < map.x[i].len;
+			    k++) {
+				owner.pos = map.x[i].off + k;
+				(void)fine(ck, advfs5_fs_block(&ck->fs, &map,
+				    &owner, ck->buf), "quotas");
+			}
+		}
+	}
+	advfs5_map_free(&map);
+}
+
+/* Read all entries of a file directory.  Gives the addresses and counters. */
+static advfs5_filenum_t *
+read_directory(struct check *ck, const advfs5_map_t *map,
+    struct advfs5_blk_owner *owner, uint64_t *nfile, const char *who)
+{
+	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
+	    sizeof(advfs5_filenum_t));
+	const advfs5_filenum_t *e;
+	advfs5_filenum_t *all;
+	struct group g;
+	uint64_t pos, n = 0;
+	uint32_t i, spare;
+	bool full;
+
+	all = calloc((size_t)map->end + 1U, per * sizeof(*all));
+	if (all == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return NULL;
+	}
+	memset(&g, 0, sizeof(g));
+	g.who = who;
+	for (pos = 0; pos < map->end; pos++) {
+		if (advfs5_is_map(ck->fs.blk_size, pos)) {
+			(void)group_block(ck, &g, map, owner, pos, 0);
+			continue;
+		}
+		if (!group_block(ck, &g, map, owner, pos, ADVFS5_BLK_FILES)) {
+			n += per;
+			continue;
+		}
+		e = (const void *)(ck->buf + sizeof(advfs5_blk_t));
+		full = true;
+		spare = 0;
+		for (i = 0; i < per; i++, n++) {
+			all[n] = e[i];
+			if (e[i].cell != 0 ||
+			    ADVFS_R32(e[i].reuse) == ADVFS5_MAX_REUSE)
+				continue;
+			/* The first numbers are not for all files */
+			if (n < ADVFS5_FILE_FIRST)
+				spare++;
+			else
+				full = false;
+		}
+		if (spare == 0 || !full)
+			group_full(ck, &g, pos, full);
+	}
+	group_free(&g);
+	*nfile = n;
+	return all;
+}
+
+static void
+check_files(struct check *ck, struct fileset *s, const advfs5_filenum_t *e)
+{
+	uint64_t i;
+
+	for (i = 0; i < s->nfile; i++) {
+		s->file[i].reuse = ADVFS_R32(e[i].reuse);
+		if (e[i].cell == 0)
+			continue;
+		if (i < ADVFS5_FILE_ROOT)
+			err(ck, "%s: file %" PRIu64 " is in use, and must not",
+			    s->who, i);
+		else
+			check_file(ck, s, i, ADVFS_R64(e[i].cell));
+	}
+	for (i = ADVFS5_FILE_ROOT; i < s->nfile; i++) {
+		if (s->file[i].type == ADVFS5_FT_DIR)
+			check_folder(ck, s, i, ADVFS_R64(e[i].cell));
+		else if (s->file[i].type != 0 && i >= ADVFS5_FILE_USRQUOTA &&
+		    i <= ADVFS5_FILE_PRJQUOTA)
+			check_quota(ck, s, i, ADVFS_R64(e[i].cell));
+	}
+	if (s->nfile <= ADVFS5_FILE_ROOT ||
+	    s->file[ADVFS5_FILE_ROOT].type != ADVFS5_FT_DIR)
+		err(ck, "%s: there is no root folder", s->who);
+	else if (s->file[ADVFS5_FILE_ROOT].parent != ADVFS5_FILE_ROOT)
+		err(ck, "%s: the root folder has a parent", s->who);
+	check_links(ck, s);
+}
+
+static void
+check_fileset(struct check *ck, uint64_t num, const advfs5_filenum_t *entry)
+{
+	const struct advfs5_cell_owner owner = {
+		.file = ADVFS5_DIRECTORY_FILE(num),
+		.reuse = ADVFS_R32(entry->reuse),
+	};
+	struct advfs5_blk_owner blk = {
+		.file = owner.file, .reuse = owner.reuse,
+	};
+	const advfs5_fileset_t *rec;
+	advfs5_filenum_t *e;
+	struct fileset s;
+	advfs5_map_t map;
+	advfs5_cell_t c;
+	char who[48];
+
+	snprintf(who, sizeof(who), "fileset %" PRIu64, num);
+	memset(&s, 0, sizeof(s));
+	s.num = num;
+	s.who = who;
+	if (!take_cell(ck, ADVFS_R64(entry->cell), who) || !fine(ck,
+	    advfs5_fs_cell(&ck->fs, ADVFS_R64(entry->cell), &owner, &c), who))
+		return;
+	if (c.next != 0)
+		err(ck, "%s: its cell has another one behind it", who);
+	if (!meta_file(ck, &c, &map, true, who))
+		return;
+	e = read_directory(ck, &map, &blk, &s.nfile, who);
+	s.file = e == NULL ? NULL : calloc((size_t)s.nfile + 1U,
+	    sizeof(*s.file));
+	if (s.file == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		goto out;
+	}
+	check_files(ck, &s, e);
+	rec = advfs5_cellrec_find(&c, ADVFS5_CR_FILESET);
+	if (rec != NULL && !ck->res->missing && !ck->res->newer &&
+	    (ADVFS_R64(rec->files) != s.count ||
+	    ADVFS_R64(rec->blks) != s.blks))
+		err(ck, "%s: it has %" PRIu64 " files with %" PRIu64
+		    " blocks, and not %" PRIu64 " with %" PRIu64, who, s.count,
+		    s.blks, ADVFS_R64(rec->files), ADVFS_R64(rec->blks));
+out:
+	free(s.file);
+	free(e);
+	advfs5_map_free(&map);
+}
+
+static void
+check_filesets(struct check *ck, const advfs5_cell_t *fixed)
+{
+	static const char who[] = "directory of filesets";
+	struct advfs5_blk_owner owner = {
+		.file = ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_FILESETS),
+	};
+	advfs5_filenum_t *e;
+	advfs5_map_t map;
+	uint64_t i, n = 0;
+
+	if (!meta_file(ck, &fixed[ADVFS5_FIXED_FILESETS], &map, true, who))
+		return;
+	e = read_directory(ck, &map, &owner, &n, who);
+	for (i = 0; e != NULL && i < n; i++) {
+		if (e[i].cell == 0)
+			continue;
+		if (i == 0 || i > ADVFS5_MAX_FILESET)
+			err(ck, "%s: %" PRIu64 " cannot be a fileset", who, i);
+		else
+			check_fileset(ck, i, &e[i]);
+	}
+	free(e);
+	advfs5_map_free(&map);
+}
+
+/* ------------------------------------------------------------------ */
+/* Free space                                                         */
+/* ------------------------------------------------------------------ */
+
+/* The summary as it should be, one level after the other */
+struct sums {
+	advfs5_areas_t	*sum;		/* of the blocks of the last level */
+	uint64_t	 n;
+};
+
+/* If 64 bits from bit n on are the same, which is so for most of a volume.  n
+ * is a multiple of 64. */
+static bool
+all_same(const uint8_t *bits, uint64_t n)
+{
+	uint64_t x;
+
+	memcpy(&x, bits + n / 8U, sizeof(x));
+	return x == 0 || x == UINT64_MAX;
+}
+
+static void
+area_of(const uint8_t *bits, uint32_t n, advfs5_area_t *a)
+{
+	uint32_t i, len, run = 0, free = 0, longest = 0, head = 0, runs = 0;
+
+	for (i = 0; i < n; i += len) {
+		len = i % 64U == 0 && n - i >= 64U && all_same(bits, i) ?
+		    64U : 1U;
+		if (is_set(bits, i)) {
+			run = 0;
+			continue;
+		}
+		free += len;
+		runs += run == 0;
+		run += len;
+		if (run == i + len)
+			head = run;
+		if (run > longest)
+			longest = run;
+	}
+	memset(a, 0, sizeof(*a));
+	a->free = ADVFS_W32(free);
+	a->longest = ADVFS_W32(longest);
+	a->head = ADVFS_W32(head);
+	a->tail = ADVFS_W32(run);
+	a->runs = ADVFS_W32(runs);
+}
+
+/* A run of blocks where the bitmap is wrong in the same way */
+struct wrong {
+	uint64_t	 from;
+	int		 kind;		/* 0: none */
+};
+
+static void
+wrong_end(struct check *ck, struct wrong *w, uint32_t vd, uint64_t to)
+{
+	if (w->kind == 1)
+		err(ck, "volume %u: blocks %" PRIu64 "-%" PRIu64 " are in use, "
+		    "but marked free", vd, w->from, to - 1U);
+	else if (w->kind == 2 && !ck->res->missing && !ck->res->newer)
+		leak(ck, "volume %u: blocks %" PRIu64 "-%" PRIu64 " are "
+		    "marked as used, but nothing uses them", vd, w->from,
+		    to - 1U);
+	else if (w->kind == 3)
+		err(ck, "volume %u: blocks behind its end are marked free",
+		    vd);
+	w->kind = 0;
+}
+
+static void
+compare_bits(struct check *ck, struct wrong *w, uint32_t vd, uint64_t first,
+    const uint8_t *bits)
+{
+	bool want, is;
+	uint64_t b;
+	uint32_t i, len;
+	int kind;
+
+	for (i = 0; i < ck->bits; i += len) {
+		b = first + i;
+		len = i % 64U == 0 && ck->size[vd] >= 64U && b <=
+		    ck->size[vd] - 64U && all_same(bits, i) &&
+		    all_same(ck->used[vd], b) ? 64U : 1U;
+		is = is_set(bits, i);
+		want = b >= ck->size[vd] || is_set(ck->used[vd], b);
+		kind = is == want ? 0 : is ? 2 : b >= ck->size[vd] ? 3 : 1;
+		if (kind != w->kind) {
+			wrong_end(ck, w, vd, b);
+			w->kind = kind;
+			w->from = b;
+		}
+		if (b < ck->size[vd])
+			ck->res->nused += is ? len : 0;
+	}
+}
+
+/* Block n of a level of the summary, in buf, or false */
+static bool
+sum_block(struct check *ck, const advfs5_map_t *map, uint32_t vd,
+    uint32_t level, uint64_t n, uint8_t *buf, const char *who)
+{
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_SUMMARY,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_SUMMARY),
+		.pos = ADVFS5_SUM_BLK(level) + n,
+	};
+
+	return fine(ck, advfs5_fs_block(&ck->fs, map, &owner, buf), who);
+}
+
+static void
+add_sum(advfs5_areas_t *s, uint64_t free, uint32_t longest, uint32_t flags)
+{
+	s->free = ADVFS_W64(ADVFS_R64(s->free) + free);
+	if (longest > ADVFS_R32(s->longest))
+		s->longest = ADVFS_W32(longest);
+	s->flags = ADVFS_W32(ADVFS_R32(s->flags) | flags);
+}
+
+/* The bitmap with level 0 of the summary, whose map can be NULL */
+static void
+check_bitmap(struct check *ck, uint32_t vd, const advfs5_map_t *map,
+    const advfs5_map_t *summary, struct sums *s, const char *who)
+{
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_BITMAP,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_BITMAP),
+	};
+	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
+	    sizeof(advfs5_area_t));
+	const advfs5_area_t *have = NULL;
+	uint8_t *buf = malloc(ck->fs.blk_size);
+	struct wrong w = { 0, 0 };
+	advfs5_area_t a;
+	uint32_t flags;
+	uint64_t i;
+
+	if (buf == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return;
+	}
+	for (i = 0; i < map->end; i++) {
+		if (summary != NULL && i % per == 0)
+			have = sum_block(ck, summary, vd, 0, i / per, buf,
+			    who) ? (const void *)(buf + sizeof(advfs5_blk_t)) :
+			    NULL;
+		owner.pos = i;
+		if (!fine(ck, advfs5_fs_block(&ck->fs, map, &owner, ck->buf),
+		    who)) {
+			wrong_end(ck, &w, vd, i * ck->bits);
+			continue;
+		}
+		compare_bits(ck, &w, vd, i * ck->bits, ck->buf +
+		    sizeof(advfs5_blk_t));
+		area_of(ck->buf + sizeof(advfs5_blk_t), ck->bits, &a);
+		flags = have != NULL ? ADVFS_R32(have[i % per].flags) : 0;
+		if (have != NULL && memcmp(&a, &have[i % per],
+		    offsetof(advfs5_area_t, flags)) != 0)
+			err(ck, "%s: the entry for area %" PRIu64 " does not "
+			    "agree with the bitmap", who, i);
+		if (have != NULL && !(flags & ADVFS5_AREA_TREES) &&
+		    ck->trees[vd][i])
+			err(ck, "%s: area %" PRIu64 " has blocks of trees, but "
+			    "no mark for that", who, i);
+		add_sum(&s->sum[i / per], ADVFS_R32(a.free),
+		    ADVFS_R32(a.longest), flags);
+	}
+	wrong_end(ck, &w, vd, i * ck->bits);
+	s->n = (map->end + per - 1U) / per;
+	free(buf);
+}
+
+/* The levels above level 0.  They are only hints. */
+static void
+check_levels(struct check *ck, uint32_t vd, const advfs5_map_t *map,
+    struct sums *s, uint64_t areas, const char *who)
+{
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_SUMMARY,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_SUMMARY),
+	};
+	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
+	    sizeof(advfs5_areas_t));
+	const uint8_t *p = ck->buf + sizeof(advfs5_blk_t);
+	const advfs5_areas_t *a = (const void *)p;
+	const advfs5_summary_t *h = (const void *)p;
+	uint32_t levels = 1, l;
+	advfs5_areas_t sum;
+	uint64_t i, k, n;
+
+	for (n = s->n; n > 1U; n = (n + per - 1U) / per)
+		levels++;
+	if (!fine(ck, advfs5_fs_block(&ck->fs, map, &owner, ck->buf), who))
+		return;
+	if (ADVFS_R32(h->version) != ADVFS5_SUM_VERSION ||
+	    h->levels != levels || ADVFS_R64(h->count) != areas) {
+		err(ck, "%s: wrong header: %u levels and %" PRIu64 " areas",
+		    who, h->levels, ADVFS_R64(h->count));
+		return;
+	}
+	for (l = 1; l < levels; l++, s->n = n) {
+		n = (s->n + per - 1U) / per;
+		for (i = 0; i < n; i++) {
+			memset(&sum, 0, sizeof(sum));
+			if (!sum_block(ck, map, vd, l, i, ck->buf, who))
+				return;
+			for (k = 0; k < per && i * per + k < s->n; k++) {
+				if (memcmp(&a[k], &s->sum[i * per + k],
+				    sizeof(*a)) != 0)
+					old(ck, "%s: entry %" PRIu64 " of "
+					    "level %u", who, i * per + k, l);
+				add_sum(&sum,
+				    ADVFS_R64(s->sum[i * per + k].free),
+				    ADVFS_R32(s->sum[i * per + k].longest),
+				    ADVFS_R32(s->sum[i * per + k].flags));
+			}
+			s->sum[i] = sum;
+		}
+	}
+}
+
+/* When all blocks in use are known.  Both files were marked before. */
+static void
+check_space(struct check *ck, uint32_t vd, const advfs5_map_t *bitmap,
+    const advfs5_map_t *summary)
+{
+	const uint64_t want = (ck->size[vd] + ck->bits - 1U) / ck->bits;
+	struct sums s;
+	char who[48];
+
+	snprintf(who, sizeof(who), "bitmap of volume %u", vd);
+	if (bitmap->end != want) {
+		err(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
+		    bitmap->end, want);
+		return;
+	}
+	s.n = 0;
+	s.sum = calloc((size_t)want, sizeof(*s.sum));
+	if (s.sum == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return;
+	}
+	snprintf(who, sizeof(who), "free space of volume %u", vd);
+	check_bitmap(ck, vd, bitmap, summary->end > 0 ? summary : NULL, &s,
+	    who);
+	if (summary->end > 0)
+		check_levels(ck, vd, summary, &s, want, who);
+	free(s.sum);
+}
+
+/* ------------------------------------------------------------------ */
+/* Volumes                                                            */
+/* ------------------------------------------------------------------ */
+
+/* Both blocks with the fixed cells.  Only address and checksum differ. */
+static bool
+check_fixed(struct check *ck, uint32_t vd, uint8_t *buf)
+{
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_CELLS,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_CELLS),
+		.pos = ADVFS5_FIXED_BLK,
+	};
+	const advfs5_hdr_t *h = ck->fs.vol[vd]->h;
+	struct advfs5_cell_owner cell = { .fileset = 0 };
+	enum advfs5_cell_state state;
+	const advfs5_cell_t *c;
+	advfs5_blk_t *b = (void *)ck->buf;
+	const advfs5_blk_t *a = (const void *)buf;
+	uint32_t i, type, n;
+	char who[48];
+	bool ok, ok2;
+
+	snprintf(who, sizeof(who), "fixed cells of volume %u", vd);
+	ok = fine(ck, advfs5_fs_meta(&ck->fs, advfs5_addr(vd,
+	    ADVFS_R64(h->meta_blk)), &owner, buf), who);
+	ok2 = fine(ck, advfs5_fs_meta(&ck->fs, advfs5_addr(vd,
+	    ADVFS_R64(h->meta_copy)), &owner, ck->buf), who);
+	if (ok && ok2) {
+		b->addr = a->addr;
+		b->crc32c = a->crc32c;
+		if (memcmp(ck->buf, buf, ck->fs.blk_size) != 0)
+			err(ck, "%s: the copy is different", who);
+	} else if (ok2) {
+		memcpy(buf, ck->buf, ck->fs.blk_size);
+	} else if (!ok) {
+		return false;
+	}
+	c = (const void *)(buf + sizeof(advfs5_blk_t));
+	n = vd == 1 ? ADVFS5_FIXED_FS + 1U : ADVFS5_FIXED_VOLUME + 1U;
+	for (i = 0; i < ADVFS5_FIXED_COUNT; i++) {
+		if (i >= n || (vd != 1 && (i == ADVFS5_FIXED_WORK ||
+		    i == ADVFS5_FIXED_FILESETS))) {
+			if (c[i].kind != ADVFS5_CELL_FREE)
+				err(ck, "%s: cell %u is in use, and must not",
+				    who, i);
+			continue;
+		}
+		cell.file = ADVFS5_FIXED_FILE(vd, i);
+		state = advfs5_cell_check(&c[i], ck->fs.blk_size, &cell,
+		    &type);
+		if (state != ADVFS5_CELL_OK) {
+			err(ck, "%s: cell %u: %s", who, i,
+			    advfs5_cell_strstate(state));
+			ok = ok2 = false;
+		}
+		if (i != ADVFS5_FIXED_FS && c[i].next != 0)
+			err(ck, "%s: cell %u has another one behind it", who,
+			    i);
+		(void)take_cell(ck, advfs5_cell_addr(vd, ADVFS5_FIXED_BLK, i),
+		    who);
+	}
+	return ok || ok2;
+}
+
+static void
+check_vol_entry(struct check *ck, const advfs5_vol_t *e)
+{
+	const uint32_t vd = ADVFS_R16(e->vd_index);
+	const advfs5_dev_t *v = ck->fs.vol[vd];
+
+	if (v == NULL) {
+		if (ADVFS_R16(e->state) == ADVFS5_VOL_ADDING)
+			return;
+		ck->res->missing = true;
+		err(ck, "volume %u is missing: member %" PRIu64 ", %" PRIu64
+		    " blocks", vd, ADVFS_R64(e->member), ADVFS_R64(e->blk_cnt));
+		return;
+	}
+	if (e->member != v->h->member)
+		err(ck, "volume %u is member %" PRIu64 ", and not %" PRIu64,
+		    vd, ADVFS_R64(v->h->member), ADVFS_R64(e->member));
+	ck->size[vd] = ADVFS_R64(e->blk_cnt);
+	/* The header is changed first */
+	if (ck->size[vd] > v->nblk) {
+		err(ck, "volume %u has %" PRIu64 " blocks, and not %" PRIu64,
+		    vd, v->nblk, ck->size[vd]);
+		ck->size[vd] = v->nblk;
+	}
+}
+
+/* Which volumes there are.  Before all that looks for blocks. */
+static void
+check_table(struct check *ck, const advfs5_cell_t *first)
+{
+	static const char who[] = "table of volumes";
+	struct advfs5_cell_owner owner = {
+		.file = ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_FS),
+	};
+	const advfs5_fs_t *f = advfs5_cellrec_find(first, ADVFS5_CR_FS);
+	const advfs5_vols_t *t;
+	const advfs5_vol_t *e;
+	advfs5_cell_t c = *first;
+	uint32_t i, n = 0, last = 0;
+	uint64_t max = 0;
+
+	if (f == NULL || advfs5_cell_access(first) != ADVFS5_READ_WRITE) {
+		err(ck, "%s: it has something that is not known here", who);
+		ck->res->newer = true;
+		return;
+	}
+	for (;;) {
+		t = advfs5_cellrec_find(&c, ADVFS5_CR_VOLS);
+		if (t != NULL && ADVFS_R16(t->first) != n)
+			err(ck, "%s: a part of it is missing", who);
+		e = (const void *)(t + 1);
+		for (i = 0; t != NULL && i < ADVFS_R16(t->count); i++, n++) {
+			if (ADVFS_R16(e[i].vd_index) <= last)
+				err(ck, "%s: it is not in order", who);
+			last = ADVFS_R16(e[i].vd_index);
+			if (ADVFS_R64(e[i].member) > max)
+				max = ADVFS_R64(e[i].member);
+			check_vol_entry(ck, &e[i]);
+		}
+		if (c.next == 0)
+			break;
+		owner.place++;
+		if (owner.place > ADVFS5_MAX_VD ||
+		    advfs5_addr_vd(ADVFS_R64(c.next)) != 1) {
+			err(ck, "%s: its cells leave volume 1 or never end",
+			    who);
+			break;
+		}
+		if (!take_cell(ck, ADVFS_R64(c.next), who) || !fine(ck,
+		    advfs5_fs_cell(&ck->fs, ADVFS_R64(c.next), &owner, &c),
+		    who))
+			break;
+	}
+	if (n != ADVFS_R16(f->nr_vols))
+		err(ck, "%s: it has %u volumes, and not %u", who, n,
+		    ADVFS_R16(f->nr_vols));
+	if (ADVFS_R64(f->next_member) <= max)
+		err(ck, "%s: the next member would be %" PRIu64 ", which was "
+		    "in use", who, ADVFS_R64(f->next_member));
+	for (i = 1; i <= ADVFS5_MAX_VD; i++) {
+		if (ck->fs.vol[i] != NULL && ck->size[i] == 0) {
+			err(ck, "volume %u is not in the table", i);
+			ck->size[i] = ck->fs.vol[i]->nblk;
+		}
+	}
+}
+
+/* What no file has: the header and its copies, the log, and fixed cells */
+static void
+check_places(struct check *ck, uint32_t vd, const advfs5_cell_t *c)
+{
+	const advfs5_dev_t *v = ck->fs.vol[vd];
+	const advfs5_volume_t *r = advfs5_cellrec_find(&c[ADVFS5_FIXED_VOLUME],
+	    ADVFS5_CR_VOLUME);
+	const uint32_t size = ck->fs.blk_size;
+	const uint64_t far_pos = ADVFS_R64(v->h->far_pos);
+
+	mark(ck, vd, 0, ADVFS5_RESERVED / size, "header");
+	if (far_pos != 0)
+		mark(ck, vd, far_pos / size, ADVFS5_HDR_UNIT / size,
+		    "far copy of the header");
+	mark(ck, vd, ADVFS_R64(v->h->log_blk), ADVFS_R64(v->h->log_blk_cnt),
+	    "log");
+	mark(ck, vd, ADVFS_R64(v->h->meta_copy), 1, "copy of the fixed cells");
+	if (r == NULL || advfs5_cell_access(&c[ADVFS5_FIXED_VOLUME]) !=
+	    ADVFS5_READ_WRITE) {
+		err(ck, "volume %u: it has something that is not known here",
+		    vd);
+		ck->res->newer = true;
+	} else if (r->member != v->h->member) {
+		err(ck, "volume %u: its record says member %" PRIu64, vd,
+		    ADVFS_R64(r->member));
+	} else if (ADVFS_R64(r->reserve) > ck->size[vd]) {
+		err(ck, "volume %u: more blocks are held back than there are",
+		    vd);
+	}
+}
+
+/* The list of unfinished work, whose blocks can be missing */
+static void
+load_work(struct check *ck, const advfs5_cell_t *fixed)
+{
+	static const char who[] = "list of unfinished work";
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_WORK,
+		.file = ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_WORK),
+	};
+	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
+	    sizeof(advfs5_work_t));
+	const advfs5_work_t *w = (const void *)(ck->buf +
+	    sizeof(advfs5_blk_t));
+	advfs5_work_t *all;
+	advfs5_map_t map;
+	uint32_t i, kind;
+
+	if (!meta_file(ck, &fixed[ADVFS5_FIXED_WORK], &map, true, who))
+		return;
+	for (owner.pos = 0; owner.pos < map.end; owner.pos++) {
+		if (!fine(ck, advfs5_fs_block(&ck->fs, &map, &owner, ck->buf),
+		    who))
+			continue;
+		all = realloc(ck->work, (ck->nwork + per) * sizeof(*all));
+		if (all == NULL) {
+			ck->rc = ADVFS_E_NOMEM;
+			break;
+		}
+		ck->work = all;
+		for (i = 0; i < per; i++) {
+			if (w[i].file == 0)
+				continue;
+			kind = ADVFS_R16(w[i].kind);
+			if (kind != ADVFS5_WORK_DELETE &&
+			    kind != ADVFS5_WORK_TRUNCATE)
+				err(ck, "%s: unknown kind %u", who, kind);
+			ck->work[ck->nwork++] = w[i];
+		}
+	}
+	advfs5_map_free(&map);
+}
+
+static void
+check_all(struct check *ck, uint8_t *fixed[])
+{
+	advfs5_map_t bitmap[ADVFS5_MAX_VD + 1], sum[ADVFS5_MAX_VD + 1], map;
+	const advfs5_cell_t *c;
+	uint32_t vd;
+	char who[48];
+
+	memset(bitmap, 0, sizeof(bitmap));
+	memset(sum, 0, sizeof(sum));
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		if (ck->fs.vol[vd] == NULL)
+			continue;
+		check_cells(ck, vd);
+		if (!check_fixed(ck, vd, fixed[vd])) {
+			free(fixed[vd]);
+			fixed[vd] = NULL;
+		}
+	}
+	if (fixed[1] == NULL)
+		return;		/* nothing can be found without it */
+	c = (const void *)(fixed[1] + sizeof(advfs5_blk_t));
+	check_table(ck, &c[ADVFS5_FIXED_FS]);
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		if (fixed[vd] == NULL)
+			continue;
+		c = (const void *)(fixed[vd] + sizeof(advfs5_blk_t));
+		check_places(ck, vd, c);
+		snprintf(who, sizeof(who), "cell file of volume %u", vd);
+		if (meta_file(ck, &c[ADVFS5_FIXED_CELLS], &map, true, who))
+			advfs5_map_free(&map);
+		snprintf(who, sizeof(who), "bitmap of volume %u", vd);
+		(void)meta_file(ck, &c[ADVFS5_FIXED_BITMAP], &bitmap[vd], true,
+		    who);
+		snprintf(who, sizeof(who), "summary of volume %u", vd);
+		(void)meta_file(ck, &c[ADVFS5_FIXED_SUMMARY], &sum[vd], false,
+		    who);
+	}
+	c = (const void *)(fixed[1] + sizeof(advfs5_blk_t));
+	load_work(ck, c);
+	check_filesets(ck, c);
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		if (fixed[vd] == NULL)
+			continue;
+		if (!ck->res->missing)
+			check_lost_cells(ck, vd);
+		if (bitmap[vd].end > 0)
+			check_space(ck, vd, &bitmap[vd], &sum[vd]);
+		ck->res->nblk += ck->size[vd];
+		advfs5_map_free(&bitmap[vd]);
+		advfs5_map_free(&sum[vd]);
+	}
+}
+
+int
+advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
+    advfs5_check_res_t *res)
+{
+	uint8_t *fixed[ADVFS5_MAX_VD + 1] = { NULL };
+	struct check *ck = calloc(1, sizeof(*ck));
+	uint32_t i, vd;
+	int rc;
+
+	memset(res, 0, sizeof(*res));
+	if (ck == NULL)
+		return ADVFS_E_NOMEM;
+	ck->res = res;
+	ck->out = out;
+	rc = advfs5_fs_open(&ck->fs, dev, ndev);
+	if (rc != ADVFS_E_OK) {
+		free(ck);
+		return rc;
+	}
+	if (ck->fs.jrnl.state != ADVFS5_LOG_OK ||
+	    ck->fs.jrnl.replay != ADVFS5_LOG_OK)
+		err(ck, "log: %s", advfs5_log_strstate(ck->fs.jrnl.state !=
+		    ADVFS5_LOG_OK ? ck->fs.jrnl.state : ck->fs.jrnl.replay));
+	else
+		res->replay = !advfs5_jrnl_clean(&ck->fs.jrnl);
+	ck->bits = advfs5_group_blks(ck->fs.blk_size);
+	ck->buf = malloc(ck->fs.blk_size);
+	ck->value = malloc(ADVFS5_ATTR_MAX_VALUE + ck->fs.blk_size);
+	if (ck->buf == NULL || ck->value == NULL)
+		ck->rc = ADVFS_E_NOMEM;
+	for (i = 0; i < ndev; i++) {
+		vd = dev[i].vd;
+		fixed[vd] = malloc(ck->fs.blk_size);
+		ck->used[vd] = calloc((size_t)(dev[i].nblk / 8U + 1U), 1);
+		ck->trees[vd] = calloc((size_t)(dev[i].nblk / ck->bits + 1U),
+		    1);
+		if (fixed[vd] == NULL || ck->used[vd] == NULL ||
+		    ck->trees[vd] == NULL)
+			ck->rc = ADVFS_E_NOMEM;
+	}
+	if (ck->rc == ADVFS_E_OK)
+		check_all(ck, fixed);
+	rc = ck->rc;
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		free(fixed[vd]);
+		free(ck->used[vd]);
+		free(ck->trees[vd]);
+		free(ck->cell[vd]);
+	}
+	free(ck->work);
+	free(ck->buf);
+	free(ck->value);
+	advfs5_fs_close(&ck->fs);
+	free(ck);
+	return rc;
+}
