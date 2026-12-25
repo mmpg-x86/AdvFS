@@ -40,29 +40,43 @@ room for that.
 ## What happens to old data
 
 For an image file the old content is thrown away, and the file gets the new
-size.  On a block device the first 32 blocks and the last 1 MiB of the volume
-are zeroed, so that old signatures are gone.  If the volume is smaller than the
-device, the signatures of a RAID member and of a GPT partition table near the
-end of the device are cleared too.
+size.  If the file system cannot hold a file of that size, the image stays as
+it is.
 
-Without `-F`, `mkfs_advfs` looks at the first 264 KiB first, and near the end
-for the signatures of a RAID member and of a GPT partition table.  Other data
-is not seen: a target with zeros in the first 264 KiB and neither of these at
-the end is overwritten.
+On a block device the first 32 blocks and the last 1 MiB of the volume are
+zeroed, so that old signatures are gone.  If the volume is smaller than the
+device, the last 1 MiB of the device is zeroed too.  If that fails,
+`mkfs_advfs` says `cannot clear the end of the device` and goes on.
+
+Without `-F`, `mkfs_advfs` looks for data first:
+
+| Target | Where it looks |
+|--------|----------------|
+| image file | all of it, but not its holes |
+| block device | the first 264 KiB, 256 KiB at 1 MiB, 2 MiB, 4 MiB and each further doubling, and the last 1 MiB |
+
+Limit: on a block device, data elsewhere is not seen.  A device that is zeros
+in all of these places is overwritten.
 
 | What is found | On a terminal | Without a terminal |
 |---------------|---------------|--------------------|
 | nothing but zeros | goes on | goes on |
-| unknown data | asks | goes on |
-| an AdvFS volume, another file system, ZFS, bcache, a partition table, a RAID, LVM or LUKS member, swap space | asks | refuses |
+| anything else | asks | refuses |
 
-Only the signatures that `mkfs_advfs` knows are recognised.  Others count as
-unknown data.  An end of the target that cannot be read counts as a file
-system: without a terminal it needs `-F`.
+The question, and the message of a refusal, say what is there if `mkfs_advfs`
+knows it: an AdvFS volume, another file system, ZFS, bcache, a partition table
+(also GPT on sectors of 4 KiB), a BSD disklabel, a RAID, LVM or LUKS member, or
+swap space (also with a hibernated system).  Else it says `data`.  It says `an
+end that cannot be read` if it cannot read where a RAID or GPT signature can
+be.
+
+`mkfs_advfs` asks on `/dev/tty`, so the question is seen also if the messages
+go to a file.  It asks only if standard input is a terminal.
 
 `mkfs_advfs` opens and locks the target first, and only then looks at it.  A
-device that is mounted or in use, and an image that a loop device uses, are
-refused, also with `-F`.
+device that is mounted or in use, and a block device or an image that a loop
+device uses, are refused, also with `-F`.  `mkfs_advfs` looks for a loop device
+again after the question.
 
 ## Checks
 
@@ -117,8 +131,23 @@ $ mkfs_advfs -s 64m -l 512m z.img
 mkfs_advfs: size too small for the metadata and the journal (min 68800 pages)
 ```
 
-The line that sums up the new volume goes to standard output.  Errors and
-questions go to standard error.
+The line that sums up the new volume goes to standard output.  Errors go to
+standard error, and the question to `/dev/tty`.
+
+## mkfs.advfs
+
+[`tools/mkfs/mkfs.advfs`](../../tools/mkfs/mkfs.advfs) is a wrapper for
+xfstests and `mkfs(8)`.  It runs the `mkfs_advfs` that is in the same directory
+and passes all options on.  The options can be in front of the target or behind
+it:
+
+```
+$ mkfs.advfs x.img </dev/null
+mkfs_advfs: x.img has an AdvFS volume on it, use -F to overwrite it
+mkfs_advfs: nothing written
+$ mkfs.advfs x.img -F
+mkfs_advfs: x.img (8192 blocks, domain 'default')
+```
 
 ## Exit codes
 

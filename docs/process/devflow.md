@@ -94,7 +94,11 @@ memory each and a limit of 300 seconds per test.
 
 `scripts/run-xfstests-nvme.sh` is different: it runs on the host, which must be
 booted into the kernel under test, and it **formats** the NVMe partitions
-labelled `advfs-xfs-test` and `advfs-xfs-scratch`.
+labelled `advfs-xfs-test` and `advfs-xfs-scratch`.  It runs `mkfs.advfs -F` on
+a partition only if the serial number of its drive is in the list of test
+drives, one serial number on each line: `$ADVFS_DATA_DIR/test-drives`, or the
+file that `ADVFS_TEST_DRIVES` names.  It never formats a drive that holds `/` or
+the data directory.  Otherwise it stops with exit status 2.
 
 ### Test machines
 
