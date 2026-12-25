@@ -659,7 +659,10 @@ mark_sbm(struct md *md)
 				rc = sbm_check(md, i, r->page + k,
 				    (uint32_t)(at - md->dom->vol), r->blk + k,
 				    &pg, &ok);
-				if (rc == ADVFS_E_OK && ok)
+				/* Zeros are right too, so a wrong map can
+				 * lead to any number of such pages */
+				if (rc == ADVFS_E_OK && ok && r->page + k <=
+				    (v->pgs - 1U) / ADVFS_SBM_BITS)
 					rc = sbm_keep(md, (uint32_t)(at -
 					    md->dom->vol), r->blk + k, &pg);
 				if (rc != ADVFS_E_OK)
