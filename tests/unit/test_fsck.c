@@ -22,6 +22,7 @@
 #include "advfs/ods_validate.h"
 #include "advfs_dom.h"
 #include "advfs_jrnl.h"
+#include "log_image.h"
 
 #ifndef IMAGES_DIR
 #define IMAGES_DIR "../images"
@@ -213,61 +214,6 @@ make_dir(advfs_dom_t *dom, uint32_t tag, uint32_t self)
 	memset(page, 0, sizeof(page));
 	rc = advfs_dom_write(dom, 1, BLK + tag, page);
 	return rc | add_names_at(dom, BLK + tag, names, tags, 2);
-}
-
-/* A page of the journal with one record: words[] is the payload */
-static int
-log_page(advfs_dom_t *dom, uint32_t page, uint32_t lsn, const void *words,
-    uint32_t n)
-{
-	uint8_t buf[ADVFS_PGSZ];
-	advfs_log_pg_t *pg = (void *)buf;
-	advfs_log_rec_hdr_t rh;
-	uint32_t i, v32;
-
-	memset(buf, 0, sizeof(buf));
-	pg->hdr.thisPageLSN.num = ADVFS_W32(lsn);
-	pg->hdr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
-	pg->hdr.pgSafe = ADVFS_W16(ADVFS_LOG_CLEAN);
-	pg->trlr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
-	memset(&rh, 0, sizeof(rh));
-	rh.wordCnt = ADVFS_W32(ADVFS_LOG_REC_HDR_WORDS + n);
-	rh.clientWordCnt = ADVFS_W32(n);
-	memcpy(buf + sizeof(pg->hdr), &rh, sizeof(rh));
-	memcpy(buf + sizeof(pg->hdr) + sizeof(rh), words, n * 4U);
-	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++) {
-		memcpy(&v32, buf + i * ADVFS_BS_BLKSIZE, 4);
-		pg->trlr.lsnOverwriteVal[i - 1U].num = v32;
-	}
-	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++) {
-		v32 = ADVFS_W32(lsn);
-		memcpy(buf + i * ADVFS_BS_BLKSIZE, &v32, 4);
-	}
-	return advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, page, buf);
-}
-
-/* A new volume gets its journal with the first mount */
-static int
-make_log(advfs_dom_t *dom, uint32_t blk, uint32_t n)
-{
-	advfs_bmt_page_t pg;
-	advfs_extent_rec_t *xr;
-	int rc;
-
-	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_RBMT, 0, &pg);
-	xr = advfs_rec_find(&pg.bsMCA[ADVFS_RSV_LOG], ADVFS_BSR_XTNTS,
-	    sizeof(*xr), NULL);
-	if (rc != ADVFS_E_OK || xr == NULL)
-		return ADVFS_E_CORRUPT;
-	xr->firstXtnt.xCnt = ADVFS_W16(2);
-	xr->firstXtnt.bsXA[0].bfPage = 0;
-	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk);
-	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(n);
-	xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
-	rc = advfs_rsv_write(dom, 1, ADVFS_RSV_RBMT, 0, &pg);
-	rc |= advfs_sbm_modify(dom, 1, blk, n, true);
-	advfs_dom_load(dom);
-	return rc;
 }
 
 /* What advfs_dom_commit() writes: whether a block of the journal, from LOG to
@@ -1007,6 +953,9 @@ main(void)
 	CHECK(sh("cmp a.img j.img") == 0);
 	CHECK(fsck("-p a.img") == 0);
 	CHECK(strstr(out, "the journal was replayed") != NULL);
+	/* The old records are gone */
+	CHECK(replay("a.img scan") == 0);
+	CHECK(strstr(out, "without a record") != NULL);
 	CHECK(fsck("-p a.img") == 0);
 	CHECK(strstr(out, "nothing to fix") != NULL);
 
@@ -1082,6 +1031,7 @@ main(void)
 	CHECK(open_dom(&dom, "o.img") == ADVFS_E_OK);
 	CHECK(advfs_jrnl_load(&dom, &j, false) == ADVFS_E_OK && !j.clean);
 	CHECK(advfs_jrnl_replay(&dom, &j, 0, &rr, stdout) == ADVFS_E_OK);
+	CHECK(advfs_jrnl_clear(&dom, &j) == ADVFS_E_OK);
 	advfs_jrnl_free(&j);
 	memset(&order, 0, sizeof(order));
 	order.write = dom.vol[0].io.write;
@@ -1354,7 +1304,7 @@ main(void)
 	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
 	CHECK(replay("c.img scan") == 1);
-	CHECK(strstr(out, "never used") == NULL);
+	CHECK(strstr(out, "without a record") == NULL);
 	CHECK(fsck("c.img") == 4);
 	CHECK(strstr(out, "1 of 4 pages of the journal are damaged") != NULL);
 	CHECK(fsck("-p c.img") == 1);
@@ -1581,13 +1531,17 @@ main(void)
 	rc |= log_commits(&dom, 1000, 1002, 0, 0);
 	CHECK(advfs_jrnl_load(&dom, &j, false) == ADVFS_E_OK);
 	CHECK(advfs_jrnl_replay(&dom, &j, 0, &rr, stdout) == ADVFS_E_OK);
-	CHECK(advfs_jrnl_orphans(&dom, &j, &i) == ADVFS_E_OK && i == 1);
+	CHECK(advfs_jrnl_orphans(&dom, &i) == ADVFS_E_OK && i == 1);
+	CHECK(advfs_jrnl_keep(&dom, &j) == ADVFS_E_OK);
 	advfs_jrnl_free(&j);
+	/* Not before the changes are written */
+	CHECK(advfs_jrnl_reset(&dom, true) == ADVFS_E_IO);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	CHECK(advfs_jrnl_reset(&dom, true) == ADVFS_E_OK);
 	CHECK(advfs_jrnl_load(&dom, &j, false) == ADVFS_E_OK);
 	CHECK(!j.clean && !j.lost && j.ntxn == 1 && j.nrec == 0 &&
 	    j.txn[0].committed && j.txn[0].commit_lsn == 1003);
 	advfs_jrnl_free(&j);
-	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
 	CHECK(fsck("-S s4 b.img") == 0);
 	CHECK(sh("cat s4/lost+found/*") == 0 &&

@@ -72,7 +72,7 @@ cmd_scan(advfs_dom_t *dom, const advfs_jrnl_t *j)
 		if (j->njunk + j->ntorn > 0)
 			printf("log: nothing in it can be read\n");
 		else
-			printf("log: %u pages, never used, log is clean\n",
+			printf("log: %u pages without a record, log is clean\n",
 			    j->npages);
 		return j->njunk + j->ntorn > 0;
 	}
@@ -242,7 +242,10 @@ cmd_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn, bool dry)
 	printf("%u transactions with %u records replayed, %u records undone, "
 	    "%u failed\n", rr.ntxn, rr.nrec, rr.nundo, rr.nfail);
 	if (rc == ADVFS_E_OK && rr.nfail == 0 && to_lsn == 0)
-		rc = advfs_jrnl_orphans(dom, j, &n);
+		rc = advfs_jrnl_orphans(dom, &n);
+	if (rc == ADVFS_E_OK && rr.nfail == 0 && to_lsn == 0)
+		rc = n > 0 ? advfs_jrnl_keep(dom, j) :
+		    advfs_jrnl_clear(dom, j);
 	if (rc != ADVFS_E_OK || rr.nfail > 0) {
 		printf("The journal cannot be replayed, nothing is written.\n");
 		return 1;
@@ -258,9 +261,18 @@ cmd_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn, bool dry)
 		fprintf(stderr, "advfs-replay: writing failed\n");
 		return 1;
 	}
+	rc = to_lsn == 0 ? advfs_jrnl_reset(dom, false) : ADVFS_E_OK;
+	if (rc == ADVFS_E_CORRUPT) {
+		printf("The old records are left in the log: it has a page "
+		    "with other data.\n");
+	} else if (rc != ADVFS_E_OK) {
+		fprintf(stderr, "advfs-replay: the journal is replayed, but "
+		    "its old records cannot be cleared\n");
+		return 1;
+	}
 	if (n > 0)
-		printf("%u files were deleted while they were in use: the "
-		    "next mount or fsck_advfs -p frees them\n", n);
+		printf("%u files were deleted while they were in use: "
+		    "fsck_advfs -p frees them\n", n);
 	else if (to_lsn == 0)
 		printf("log is clean\n");
 	return 0;

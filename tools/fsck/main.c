@@ -12,7 +12,8 @@
  *
  * A journal that needs replay is replayed first, in memory if nothing may be
  * written.  Repairs are tried in memory too, and go to the disk only when a
- * whole check of the result has nothing more to repair.
+ * whole check of the result has nothing more to repair.  The replayed journal
+ * is written before them.
  *
  * Space and files that nothing refers to are leaks.  A crash can leave them
  * behind and they do no harm, so they do not make a volume unclean, unless
@@ -22,6 +23,7 @@
  * 8 operational error, 16 usage.
  */
 
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -87,7 +89,7 @@ no_advfs(advfs_dom_t *dom)
  */
 static int
 replay(advfs_dom_t *dom, enum mode mode, uint32_t *nerr, uint32_t *junk,
-    bool *replayed)
+    bool *replayed, FILE *out)
 {
 	advfs_replay_t rr;
 	advfs_jrnl_t j;
@@ -97,19 +99,19 @@ replay(advfs_dom_t *dom, enum mode mode, uint32_t *nerr, uint32_t *junk,
 	*junk = 0;
 	rc = advfs_jrnl_load(dom, &j, false);
 	if (rc == ADVFS_E_IO || rc == ADVFS_E_NOMEM) {
-		printf("[ERR]  the journal cannot be read\n");
+		fprintf(out, "[ERR]  the journal cannot be read\n");
 		advfs_jrnl_free(&j);
 		return EX_OPER;
 	}
 	if (rc != ADVFS_E_OK) {
 		/* The check has more to say about a damaged map */
-		printf("[ERR]  there is no usable journal\n");
+		fprintf(out, "[ERR]  there is no usable journal\n");
 		(*nerr)++;
 		goto out;
 	}
 	*junk = j.njunk;
 	if (j.njunk > 0)
-		printf("[ERR]  %u of %u pages of the journal are damaged%s\n",
+		fprintf(out, "[ERR]  %u of %u pages of the journal are damaged%s\n",
 		    j.njunk, j.npages, j.clean && !j.empty ? "" :
 		    ": the last changes can be missing");
 	if (j.clean)
@@ -118,19 +120,23 @@ replay(advfs_dom_t *dom, enum mode mode, uint32_t *nerr, uint32_t *junk,
 	if (j.njunk > 0 && mode == M_PREEN)
 		(*nerr)++;
 
-	rc = advfs_jrnl_replay(dom, &j, 0, &rr, stdout);
+	rc = advfs_jrnl_replay(dom, &j, 0, &rr, out);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_jrnl_clear(dom, &j);
 	if (rc == ADVFS_E_OK && rr.nfail == 0) {
 		*replayed = mode == M_ALL ||
 		    (mode == M_PREEN && j.njunk == 0);
-		printf("The volume was not unmounted: replayed %u "
+		fprintf(out, "The volume was not unmounted: replayed %u "
 		    "transactions%s.\n", rr.ntxn,
 		    *replayed ? "" : " in memory only");
 		goto out;
 	}
 
-	if (rr.err != 0 || rc == ADVFS_E_IO || rc == ADVFS_E_NOMEM) {
-		printf("[ERR]  the journal cannot be replayed: %s\n",
-		    rr.err == ADVFS_E_IO || rc == ADVFS_E_IO ?
+	if (rr.err != 0 || rc == ADVFS_E_IO || rc == ADVFS_E_NOMEM ||
+	    advfs_dom_nio(dom) > 0) {
+		fprintf(out, "[ERR]  the journal cannot be replayed: %s\n",
+		    rr.err == ADVFS_E_IO || rc == ADVFS_E_IO ||
+		    advfs_dom_nio(dom) > 0 ?
 		    "read error" : "not enough memory");
 		ret = EX_OPER;
 		goto out;
@@ -139,22 +145,59 @@ replay(advfs_dom_t *dom, enum mode mode, uint32_t *nerr, uint32_t *junk,
 	/* The kernel does not mount such a volume for writing */
 	(*nerr)++;
 	if (rc != ADVFS_E_OK) {
-		printf("[ERR]  the journal cannot be replayed (error %d)\n",
+		fprintf(out, "[ERR]  the journal cannot be replayed (error %d)\n",
 		    rc);
 		advfs_dom_discard(dom);
 		advfs_dom_load(dom);
 		if (mode == M_ALL) {
-			printf("       going on without it\n");
+			fprintf(out, "       going on without it\n");
 			if (advfs_jrnl_clear(dom, &j) != ADVFS_E_OK)
 				ret = EX_OPER;
 		}
 	} else {
-		printf("[ERR]  %u records of the journal cannot be "
+		fprintf(out, "[ERR]  %u records of the journal cannot be "
 		    "replayed%s\n", rr.nfail,
 		    mode == M_ALL ? ": going on without them" : "");
 	}
 out:
 	advfs_jrnl_free(&j);
+	return ret;
+}
+
+/* The old records are of no use after a repair, only a danger */
+static int
+reset(advfs_dom_t *dom)
+{
+	if (advfs_jrnl_reset(dom, true) == ADVFS_E_OK)
+		return EX_CLEAN;
+	printf("[ERR]  the changes are written, but the old records of the "
+	    "journal cannot be cleared\n");
+	return EX_OPER;
+}
+
+/*
+ * Write the changes.  A signal has to wait: half of them on the disk is worse
+ * than before.  With empty the old records of the journal go, too.
+ */
+static int
+write_out(advfs_dom_t *dom, bool empty)
+{
+	sigset_t set, old;
+	int rc, ret = EX_CLEAN;
+
+	sigemptyset(&set);
+	sigaddset(&set, SIGHUP);
+	sigaddset(&set, SIGINT);
+	sigaddset(&set, SIGTERM);
+	(void)sigprocmask(SIG_BLOCK, &set, &old);
+	rc = advfs_dom_commit(dom);
+	if (rc != ADVFS_E_OK) {
+		printf("[ERR]  writing the changes failed; run fsck again\n");
+		ret = EX_OPER;
+	} else if (empty) {
+		ret = reset(dom);
+	}
+	(void)sigprocmask(SIG_SETMASK, &old, NULL);
 	return ret;
 }
 
@@ -164,6 +207,7 @@ replay_only(advfs_dom_t *dom)
 {
 	advfs_replay_t rr;
 	advfs_jrnl_t j;
+	uint32_t n = 0;
 	int rc;
 
 	advfs_dom_discard(dom);
@@ -171,12 +215,78 @@ replay_only(advfs_dom_t *dom)
 	rc = advfs_jrnl_load(dom, &j, false);
 	if (rc == ADVFS_E_OK)
 		rc = advfs_jrnl_replay(dom, &j, 0, &rr, NULL);
-	advfs_jrnl_free(&j);
 	if (rc == ADVFS_E_OK)
-		rc = advfs_dom_commit(dom);
-	if (rc != ADVFS_E_OK)
-		printf("[ERR]  writing the replayed pages failed\n");
-	return rc;
+		rc = advfs_jrnl_orphans(dom, &n);
+	if (rc == ADVFS_E_OK)
+		rc = n > 0 ? advfs_jrnl_keep(dom, &j) :
+		    advfs_jrnl_clear(dom, &j);
+	advfs_jrnl_free(&j);
+	if (rc != ADVFS_E_OK) {
+		printf("[ERR]  the journal cannot be replayed again\n");
+		return EX_OPER;
+	}
+	return write_out(dom, true);
+}
+
+/*
+ * Write the replayed journal, or that it is given up, and then make the
+ * repairs in r again.  If they went to the disk together, a crash half way
+ * would leave a journal that is replayed over a part of them.
+ */
+static int
+replay_first(advfs_dom_t *dom, enum mode mode, const advfs_check_opt_t *opt,
+    const advfs_check_res_t *r, uint32_t junk)
+{
+	advfs_check_opt_t quiet = *opt;
+	uint32_t nerr = 0, njunk;
+	advfs_check_res_t again;
+	bool replayed;
+	FILE *null;
+	int ret;
+
+	null = fopen("/dev/null", "w");
+	if (null == NULL) {
+		printf("[ERR]  /dev/null cannot be opened, nothing was "
+		    "repaired\n");
+		return EX_OPER;
+	}
+	advfs_dom_discard(dom);
+	advfs_dom_load(dom);
+	ret = replay(dom, mode, &nerr, &njunk, &replayed, null);
+	if (ret == EX_CLEAN && junk > 0 &&
+	    advfs_jrnl_scrub(dom) != ADVFS_E_OK)
+		ret = EX_OPER;
+	if (ret != EX_CLEAN)
+		printf("[ERR]  the journal cannot be replayed again, nothing "
+		    "was repaired\n");
+	else
+		ret = write_out(dom, true);
+	if (ret == EX_CLEAN) {
+		quiet.out = null;
+		advfs_check(dom, &quiet, &again);
+		if (again.nomem || again.fatal || again.unstable ||
+		    again.nfixed != r->nfixed || again.nleft != r->nleft ||
+		    advfs_dom_nio(dom) > 0) {
+			printf("[ERR]  the journal was replayed, but the "
+			    "repairs cannot be made again; run fsck again\n");
+			ret = EX_OPER;
+		}
+	}
+	fclose(null);
+	return ret;
+}
+
+/* Whether the kernel can mount the volume without a replay */
+static bool
+journal_ok(advfs_dom_t *dom)
+{
+	advfs_jrnl_t j;
+	bool ok;
+
+	advfs_dom_load(dom);
+	ok = advfs_jrnl_load(dom, &j, false) == ADVFS_E_OK && j.clean;
+	advfs_jrnl_free(&j);
+	return ok;
 }
 
 static void
@@ -196,12 +306,13 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 	    verbose, false };
 	advfs_check_res_t r;
 	uint32_t jerr = 0, junk;
-	bool replayed, changed;
+	bool replayed, changed, dirty;
 	int ret;
 
-	ret = replay(dom, mode, &jerr, &junk, &replayed);
+	ret = replay(dom, mode, &jerr, &junk, &replayed, stdout);
 	if (ret != EX_CLEAN)
 		return ret;
+	dirty = dom->nchanged > 0;
 	if (mode == M_CHECK && junk > 0)
 		jerr++;
 
@@ -209,6 +320,9 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 	opt.no_journal = mode == M_ALL && jerr > 0;
 	advfs_check(dom, &opt, &r);
 	summary(&r);
+	/* Also those that did not stop the check */
+	if (r.nio < advfs_dom_nio(dom))
+		r.nio = advfs_dom_nio(dom);
 	if (r.nio > 0)
 		printf("%u read errors: the device may be failing, copy it "
 		    "first.\n", r.nio);
@@ -226,6 +340,10 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 			printf("NOT CLEAN: %u errors, %u leaks\n",
 			    jerr + r.nerr, r.nleak);
 			return r.nio ? EX_OPER : EX_LEFT;
+		}
+		if (r.nio > 0) {
+			printf("NOT KNOWN: not everything could be read\n");
+			return EX_OPER;
 		}
 		if (r.nleak > 0) {
 			printf("%s: %u leaks, \"fsck_advfs -p\" frees "
@@ -257,7 +375,7 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 	if (mode == M_PREEN && (r.nunsafe > 0 || jerr > 0)) {
 		/* The replay could write to blocks that are also a file's */
 		replayed = replayed && !r.shared;
-		if (replayed && replay_only(dom) != ADVFS_E_OK)
+		if (replayed && replay_only(dom) != EX_CLEAN)
 			return EX_OPER;
 		printf("NOT CLEAN: some repairs can lose data, so nothing "
 		    "%swas repaired.  Use -y to make all of them, or -S first "
@@ -271,15 +389,18 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 		return EX_OPER;
 	}
 	changed = dom->nchanged > 0;
-	if (changed && advfs_dom_commit(dom) != ADVFS_E_OK) {
-		printf("[ERR]  writing the repairs failed; run fsck again\n");
+	/* The replay alone could write to blocks that are also a file's */
+	if (dirty && r.nfixed > 0 && !r.shared &&
+	    replay_first(dom, mode, &opt, &r, junk) != EX_CLEAN)
 		return EX_OPER;
-	}
+	/* While something is wrong the blocks can also be those of a file */
+	if (changed && write_out(dom, r.nleft == 0 || !r.shared) != EX_CLEAN)
+		return EX_OPER;
 	if (r.nfixed > 0)
 		printf("%u repairs written.\n", r.nfixed);
 	if (junk > 0)
 		printf("Cleared the damaged pages of the journal.\n");
-	if (jerr > 0 && !changed)
+	if (jerr > 0 && !journal_ok(dom))
 		r.nleft += jerr;
 	if (r.nleft > 0 || (strict && r.nleak_left > 0)) {
 		printf("NOT CLEAN: %u errors and %u leaks are left\n", r.nleft,

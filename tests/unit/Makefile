@@ -19,7 +19,7 @@ IMAGES_DIR       ?= $(abspath ../images)
 TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_replay test_layout test_corrupt \
                     test_lib test_regress_001 test_bmtr_fs_stat test_dom \
-                    test_check test_salvage test_fsck
+                    test_check test_salvage test_fsck test_jrnl
 
 .PHONY: check clean all fixtures
 
@@ -92,10 +92,13 @@ test_regress_001: test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) \
 	    -o $@ test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
 
-test_fsck: test_fsck.c $(LIBA) $(LIBU)
+test_fsck: test_fsck.c log_image.h $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -DFSCK_PATH='"$(FSCK_PATH)"' \
 	    -DREPLAY_PATH='"$(REPLAY_PATH)"' -o $@ test_fsck.c \
 	    $(LIBU) $(LIBA)
+
+test_jrnl: test_jrnl.c log_image.h $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -o $@ test_jrnl.c $(LIBU) $(LIBA)
 
 test_check: test_check.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_check.c $(LIBU) $(LIBA)

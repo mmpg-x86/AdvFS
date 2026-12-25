@@ -19,6 +19,12 @@
 /* The module writes when it has this many pages, and then flushes */
 #define JRNL_BATCH_PAGES	192U
 
+/* Pages that are zeroed at a time */
+#define JRNL_ZERO_PAGES		256U
+
+/* An empty journal starts again with LSN 1 instead of this one or more */
+#define JRNL_LSN_RESTART	0xE0000000U
+
 /* Commit records can have a word more than ADVFS_LOG_COMMIT_WORDS.  If it is
  * not 0, the transactions behind this one belong to it. */
 #define JRNL_COMMIT_MORE	ADVFS_LOG_COMMIT_WORDS
@@ -1075,38 +1081,57 @@ advfs_tag_relink(advfs_dom_t *dom, bool holes)
 	return ADVFS_E_OK;
 }
 
-/* The page that a clean unmount leaves at the start of the log */
+/*
+ * Put the page that a clean unmount leaves at the start of the log.  If that
+ * replaces a record, only the first sector changes: when a crash cuts off the
+ * write, there is either the marker or still the record.  A page that is
+ * neither would hide the newest records, and older ones would be replayed.
+ */
 static int
-jrnl_mark_clean(advfs_dom_t *dom, uint32_t lsn)
+jrnl_mark(advfs_dom_t *dom, uint32_t lsn, bool replace)
 {
-	advfs_log_pg_t pg;
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_log_pg_t *pg = (void *)buf;
+	int rc;
 
-	memset(&pg, 0, sizeof(pg));
-	pg.hdr.thisPageLSN.num = ADVFS_W32(lsn);
-	pg.hdr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
-	pg.hdr.pgSafe = ADVFS_W16(ADVFS_LOG_DIRTY);
-	pg.hdr.curLastRec = -1;
-	pg.trlr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
-	return advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, 0, &pg);
+	memset(buf, 0, sizeof(buf));
+	if (replace) {
+		rc = advfs_rsv_read(dom, 1, ADVFS_RSV_LOG, 0, buf);
+		if (rc != ADVFS_E_OK)
+			return rc;
+		memset(buf, 0, ADVFS_BS_BLKSIZE);
+	} else {
+		pg->trlr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
+	}
+	pg->hdr.thisPageLSN.num = ADVFS_W32(lsn);
+	pg->hdr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
+	pg->hdr.pgSafe = ADVFS_W16(ADVFS_LOG_DIRTY);
+	pg->hdr.curLastRec = -1;
+	return advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, 0, buf);
+}
+
+/* The LSN for a marker in front of old records */
+static uint32_t
+jrnl_next(const advfs_jrnl_t *j)
+{
+	/* Pages that a crash left behind the marker can have a higher LSN */
+	uint32_t lsn = j->highest > j->marker_lsn ? j->highest :
+	    j->marker_lsn;
+
+	return lsn == UINT32_MAX ? lsn : lsn + 1U;
 }
 
 int
 advfs_jrnl_clear(advfs_dom_t *dom, const advfs_jrnl_t *j)
 {
-	/* Pages that a crash left behind the marker can have a higher LSN */
-	return jrnl_mark_clean(dom, (j->highest > j->marker_lsn ?
-	    j->highest : j->marker_lsn) + 1U);
+	return jrnl_mark(dom, jrnl_next(j), true);
 }
 
 int
-advfs_jrnl_orphans(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t *n)
+advfs_jrnl_orphans(advfs_dom_t *dom, uint32_t *n)
 {
-	uint8_t buf[ADVFS_PGSZ];
-	advfs_log_pg_t *pg = (void *)buf;
-	advfs_log_rec_hdr_t rh;
-	uint32_t w[2U + ADVFS_LOG_COMMIT_WORDS];
-	uint32_t i, num, lsn = j->highest + 1U;
 	advfs_file_t f;
+	uint32_t num;
 	int rc;
 
 	*n = 0;
@@ -1121,10 +1146,18 @@ advfs_jrnl_orphans(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t *n)
 			(*n)++;
 		advfs_file_close(&f);
 	}
-	if (*n == 0)
-		return ADVFS_E_OK;
+	return ADVFS_E_OK;
+}
 
-	/* A commit record: all commits before it are on disk */
+/* A commit record without a transaction: all commits before it are on disk */
+static int
+jrnl_commit(advfs_dom_t *dom, uint32_t page, uint32_t lsn)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_log_pg_t *pg = (void *)buf;
+	advfs_log_rec_hdr_t rh;
+	uint32_t w[2U + ADVFS_LOG_COMMIT_WORDS], i;
+
 	w[0] = 0;
 	w[1] = ADVFS_W32(1);
 	w[2] = 0;
@@ -1147,7 +1180,128 @@ advfs_jrnl_orphans(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t *n)
 	lsn = ADVFS_W32(lsn);
 	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++)
 		memcpy(buf + i * ADVFS_BS_BLKSIZE, &lsn, 4);
-	return advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, 0, buf);
+	return advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, page, buf);
+}
+
+int
+advfs_jrnl_keep(advfs_dom_t *dom, const advfs_jrnl_t *j)
+{
+	/* There is no LSN left for another record */
+	if (j->highest >= UINT32_MAX - 1U)
+		return advfs_jrnl_clear(dom, j);
+	return jrnl_commit(dom, (j->head + 1U) % j->npages, j->highest + 1U);
+}
+
+/* Whether all pages are empty or have the header of a journal */
+static int
+jrnl_all_pages(advfs_dom_t *dom, uint32_t npages)
+{
+	static const uint8_t zero[ADVFS_PGSZ];
+	advfs_log_pg_t pg;
+	uint32_t p;
+	int rc = ADVFS_E_OK;
+
+	for (p = 0; p < npages && rc == ADVFS_E_OK; p++) {
+		rc = advfs_rsv_read(dom, 1, ADVFS_RSV_LOG, p, &pg);
+		if (rc == ADVFS_E_OK &&
+		    advfs_log_header_validate(&pg.hdr) != ADVFS_E_OK &&
+		    memcmp(&pg, zero, sizeof(pg)) != 0)
+			rc = ADVFS_E_CORRUPT;
+	}
+	return rc;
+}
+
+/* Zero all pages but the first one and page keep */
+static int
+jrnl_zero(advfs_dom_t *dom, uint32_t npages, uint32_t keep)
+{
+	static const uint8_t zero[ADVFS_PGSZ];
+	uint8_t buf[ADVFS_PGSZ];
+	uint32_t p;
+	int rc = ADVFS_E_OK;
+
+	for (p = 1; p < npages && rc == ADVFS_E_OK; p++) {
+		if (p == keep)
+			continue;
+		rc = advfs_rsv_read(dom, 1, ADVFS_RSV_LOG, p, buf);
+		if (rc == ADVFS_E_OK && memcmp(buf, zero, sizeof(buf)) != 0)
+			rc = advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, p, zero);
+		if (rc == ADVFS_E_OK && dom->nchanged >= JRNL_ZERO_PAGES)
+			rc = advfs_dom_commit(dom);
+	}
+	return rc == ADVFS_E_OK ? advfs_dom_commit(dom) : rc;
+}
+
+/* All but the record of advfs_jrnl_keep(), which has the highest LSN */
+static int
+reset_kept(advfs_dom_t *dom, const advfs_jrnl_t *j)
+{
+	static const uint8_t zero[ADVFS_PGSZ];
+	const advfs_jtxn_t *t = j->ntxn > 0 ? &j->txn[j->ntxn - 1U] : NULL;
+	int rc;
+
+	if (j->lost || t == NULL || !t->committed || t->nrec > 0 ||
+	    t->commit_lsn != j->highest || j->stable_lsn != j->highest - 1U)
+		return ADVFS_E_CORRUPT;		/* it is needed */
+	rc = jrnl_zero(dom, j->npages, j->head);
+	if (rc == ADVFS_E_OK && j->head != 0)
+		rc = advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, 0, zero);
+	return rc == ADVFS_E_OK ? advfs_dom_commit(dom) : rc;
+}
+
+/* The marker is there until page 0 changes for the last time, so nothing is
+ * replayed */
+static int
+reset_clean(advfs_dom_t *dom, const advfs_jrnl_t *j)
+{
+	uint32_t lsn = jrnl_next(j);
+	advfs_log_pg_t pg;
+	int rc;
+
+	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_LOG, 0, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	if (ADVFS_R32(pg.hdr.pgType) == ADVFS_PGT_FTXLOG &&
+	    ADVFS_R16(pg.hdr.pgSafe) == ADVFS_LOG_DIRTY &&
+	    (int16_t)ADVFS_R16((uint16_t)pg.hdr.curLastRec) == -1) {
+		if (j->marker_lsn > j->highest)
+			lsn = j->marker_lsn;
+	} else {
+		if (j->nvalid + j->ntorn + j->njunk == 0)
+			return ADVFS_E_OK;	/* never written to */
+		/* An older module can have left the marker in another page */
+		rc = jrnl_mark(dom, lsn, true);
+		if (rc == ADVFS_E_OK)
+			rc = advfs_dom_commit(dom);
+	}
+	if (rc == ADVFS_E_OK)
+		rc = jrnl_zero(dom, j->npages, 0);
+	if (rc == ADVFS_E_OK)
+		rc = jrnl_mark(dom, lsn >= JRNL_LSN_RESTART ? 1U : lsn,
+		    false);
+	return rc == ADVFS_E_OK ? advfs_dom_commit(dom) : rc;
+}
+
+int
+advfs_jrnl_reset(advfs_dom_t *dom, bool checked)
+{
+	const advfs_volume_t *v = advfs_dom_vol(dom, 1);
+	advfs_jrnl_t j;
+	int rc;
+
+	if (dom->nchanged > 0)
+		return ADVFS_E_IO;
+	/* Nobody can replay one with a damaged map */
+	if (v != NULL && (v->rsv[ADVFS_RSV_LOG].err != ADVFS_MAP_OK ||
+	    v->rsv[ADVFS_RSV_LOG].nblks != v->rsv[ADVFS_RSV_LOG].npages))
+		return ADVFS_E_OK;
+	rc = advfs_jrnl_load(dom, &j, false);
+	if (rc == ADVFS_E_OK && !checked)
+		rc = jrnl_all_pages(dom, j.npages);
+	if (rc == ADVFS_E_OK && j.npages > 0)
+		rc = j.clean ? reset_clean(dom, &j) : reset_kept(dom, &j);
+	advfs_jrnl_free(&j);
+	return rc;
 }
 
 /* False if the record could not be applied */
@@ -1339,10 +1493,7 @@ advfs_jrnl_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn,
 		res->rest = true;
 		return ADVFS_E_CORRUPT;
 	}
-	rc = advfs_tag_relink(dom, false);
-	if (rc == ADVFS_E_OK && to_lsn == 0)
-		rc = jrnl_mark_clean(dom, j->highest + 1U);
-	return rc;
+	return advfs_tag_relink(dom, false);
 }
 
 /* ------------------------------------------------------------------ */
