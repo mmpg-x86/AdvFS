@@ -5,10 +5,12 @@
  *
  * Usage: fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...
  *        fsck_advfs -S directory volume ...
+ *        fsck_advfs -n --upgrade volume
  *
  * Without an option, or with -n, nothing is written.  -p makes the repairs
  * that cannot lose anything and stops if there is more to do; -y (--repair)
  * makes all repairs.  -S copies all files that can be read to a directory.
+ * --upgrade tells whether a volume of version 4 can become one of version 5.
  *
  * A journal that needs replay is replayed first, in memory if nothing may be
  * written.  Repairs are tried in memory too, and go to the disk only when a
@@ -38,6 +40,7 @@
 #include "advfs_io_posix.h"
 #include "advfs_jrnl.h"
 #include "advfs_salvage.h"
+#include "advfs_upgrade.h"
 
 #include "fsck.h"
 
@@ -47,12 +50,15 @@ usage(void)
 	fprintf(stderr,
 	    "usage: fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...\n"
 	    "       fsck_advfs -S directory volume ...\n"
+	    "       fsck_advfs -n --upgrade volume\n"
 	    "  -n        check only (default)\n"
 	    "  -p, -a    make the repairs that cannot lose anything\n"
 	    "  -y        make all repairs (also --repair)\n"
 	    "  -v        print every message\n"
 	    "  --strict  space or files without owner count as errors\n"
-	    "  -S dir    copy all files that can be read to dir\n");
+	    "  -S dir    copy all files that can be read to dir\n"
+	    "  --upgrade  tell whether the volume can be changed to version "
+	    "5\n");
 	return EX_USAGE_;
 }
 
@@ -500,12 +506,32 @@ letter(char c, enum mode *mode, int *nmode, bool *verbose)
 	return true;
 }
 
+/* Only a trial so far: nothing is written */
+static int
+upgrade(advfs_dom_t *dom, bool verbose)
+{
+	int rc = advfs_upgrade_check(dom, verbose, stdout);
+
+	if (rc == ADVFS_E_OK) {
+		printf("Nothing on this volume forbids the upgrade to version "
+		    "5.  Whether the free space is enough was not checked.\n");
+		return EX_CLEAN;
+	}
+	printf("%s\n", rc == ADVFS_E_CORRUPT ?
+	    "This volume cannot be upgraded as it is." : rc == ADVFS_E_NOMEM ?
+	    "Not known: there is not enough memory.  Try it on a larger "
+	    "machine." :
+	    "Not known: not everything could be read.  The device may be "
+	    "failing, copy it first.");
+	return EX_OPER;
+}
+
 int
 main(int argc, char *argv[])
 {
 	enum mode mode = M_CHECK;
 	const char *salvage = NULL;
-	bool verbose = false, strict = false, ok = true;
+	bool verbose = false, strict = false, up = false, ok = true;
 	const advfs_volume_t *v;
 	advfs_dom_t dom;
 	int i, k, rc, flags, ret, nmode = 0;
@@ -521,6 +547,8 @@ main(int argc, char *argv[])
 			ok = letter('y', &mode, &nmode, &verbose);
 		} else if (strcmp(a, "--strict") == 0) {
 			strict = true;
+		} else if (strcmp(a, "--upgrade") == 0) {
+			up = true;
 		} else if (strcmp(a, "-S") == 0) {
 			if (++i >= argc)
 				return usage();
@@ -534,6 +562,13 @@ main(int argc, char *argv[])
 	}
 	if (i >= argc || (salvage != NULL && mode != M_CHECK))
 		return usage();
+	if (up && (salvage != NULL || strict || mode != M_CHECK))
+		return usage();
+	if (up && nmode == 0) {
+		fprintf(stderr, "fsck_advfs: --upgrade can only be tried yet, "
+		    "together with -n\n");
+		return EX_USAGE_;
+	}
 
 	if (!advfs_io_posix_std())
 		return EX_OPER;
@@ -543,6 +578,10 @@ main(int argc, char *argv[])
 	    salvage != NULL ? ADVFS_DOM_TRU64 : 0;
 	rc = advfs_dom_open(&dom, &argv[i], argc - i, flags | ADVFS_DOM_NEWER);
 	if (rc == ADVFS_E_BAD_VERSION && is_v5(argv[i])) {
+		if (up) {
+			printf("%s has version 5 already.\n", argv[i]);
+			return EX_OPER;
+		}
 		if (salvage == NULL)
 			return v5_run(&argv[i], (uint32_t)(argc - i), mode,
 			    strict);
@@ -578,6 +617,8 @@ main(int argc, char *argv[])
 		ret = advfs_salvage(&dom, salvage, 0, stdout);
 		ret = ret == ADVFS_E_OK ? EX_CLEAN :
 		    ret == ADVFS_E_CORRUPT ? EX_LEFT : EX_OPER;
+	} else if (up) {
+		ret = upgrade(&dom, verbose);
 	} else {
 		ret = run(&dom, mode, verbose, strict);
 	}

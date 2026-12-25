@@ -53,6 +53,7 @@ tests/unit/test_metadump
 tests/unit/test_compare
 tests/unit/test_regress_001
 tests/unit/test_salvage
+tests/unit/test_upgrade
 tests/unit/test_vrestore
 tests/unit/test_units
 tests/unit/test_hdr5

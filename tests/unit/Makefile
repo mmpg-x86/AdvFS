@@ -24,7 +24,7 @@ TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_vrestore test_metadump test_compare test_units \
                     test_hdr5 test_crc5 test_blk5 test_log5 test_cell5 test_hdrs5 \
                     test_vol5 test_jrnl5 test_mkfs5 test_tree5 test_map5 \
-                    test_edit5
+                    test_edit5 test_upgrade
 
 .PHONY: check clean all fixtures
 
@@ -177,6 +177,10 @@ test_tree5: test_tree5.c tree5_vectors.h $(LIBA)
 
 test_check: test_check.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_check.c $(LIBU) $(LIBA)
+
+test_upgrade: test_upgrade.c $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -DFSCK_PATH='"$(FSCK_PATH)"' -o $@ test_upgrade.c \
+	    $(LIBU) $(LIBA)
 
 test_salvage: test_salvage.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -DMKFS_PATH='"$(MKFS_PATH)"' -o $@ test_salvage.c \
