@@ -26,6 +26,18 @@ typedef struct advfs5_map {
 	size_t		 ntree, tree_alloc;
 } advfs5_map_t;
 
+/* A bit for each block of a volume, or for each cell */
+typedef struct advfs5_seen {
+	uint8_t		*meta[ADVFS5_MAX_VD + 1];	/* blocks of metadata,
+					 * damaged ones too */
+	uint8_t		*value[ADVFS5_MAX_VD + 1];	/* with values of
+					 * attributes or targets of links */
+	uint8_t		*more[ADVFS5_MAX_VD + 1];	/* cells where a list
+					 * of the blocks of a value goes on */
+	uint64_t	 nmore[ADVFS5_MAX_VD + 1];	/* cells that have a
+					 * bit in more */
+} advfs5_seen_t;
+
 typedef struct advfs5_view {
 	const advfs5_dev_t *vol[ADVFS5_MAX_VD + 1];	/* by number */
 	uint32_t	 blk_size;
@@ -33,6 +45,7 @@ typedef struct advfs5_view {
 	advfs5_map_t	 cells[ADVFS5_MAX_VD + 1];	/* of the cell files */
 	uint64_t	 newest;	/* number of a segment in the blocks
 					 * that were read */
+	advfs5_seen_t	*seen;		/* gets what is read, or NULL */
 	char		 why[200];	/* what was wrong, after an error */
 } advfs5_view_t;
 

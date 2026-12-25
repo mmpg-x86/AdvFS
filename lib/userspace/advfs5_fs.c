@@ -70,6 +70,9 @@ advfs5_fs_meta(advfs5_view_t *fs, uint64_t addr,
 	enum advfs5_blk_state state;
 	int rc = advfs5_fs_raw(fs, vd, blk, buf);
 
+	if (fs->seen != NULL && vd <= ADVFS5_MAX_VD && fs->vol[vd] != NULL &&
+	    blk < fs->vol[vd]->nblk)
+		fs->seen->meta[vd][blk / 8U] |= (uint8_t)(1U << blk % 8U);
 	if (rc != ADVFS_E_OK)
 		return rc;
 	state = advfs5_blk_check(buf, fs->blk_size,

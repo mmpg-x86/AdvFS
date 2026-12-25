@@ -221,6 +221,34 @@ mark_map(struct check *ck, const advfs5_map_t *map, const char *who)
 	return n + map->ntree;
 }
 
+/* These blocks have a value or a target */
+static void
+see_values(struct check *ck, const struct advfs5_extent *x)
+{
+	const advfs5_dev_t *v = ck->fs.vol[x->vd];
+	uint64_t i;
+
+	if (ck->fs.seen == NULL || v == NULL || x->unwritten)
+		return;
+	for (i = x->blk; i < v->nblk && i - x->blk < x->len; i++)
+		ck->fs.seen->value[x->vd][i / 8U] |= (uint8_t)(1U << i % 8U);
+}
+
+/* The list of an attribute goes on in this cell, which was read */
+static void
+see_more(struct check *ck, uint64_t addr)
+{
+	struct advfs5_cell_pos pos;
+	uint64_t i;
+
+	if (ck->fs.seen == NULL || !advfs5_cell_pos(ck->fs.blk_size, addr,
+	    &pos))
+		return;
+	i = pos.blk * advfs5_cells_per_blk(ck->fs.blk_size) + pos.cell;
+	if (i < ck->fs.seen->nmore[pos.vd])
+		ck->fs.seen->more[pos.vd][i / 8U] |= (uint8_t)(1U << i % 8U);
+}
+
 /* A file has this cell.  False, with a message, if another one has it too. */
 static bool
 take_cell(struct check *ck, uint64_t addr, const char *who)
@@ -463,6 +491,7 @@ attr_blocks(struct check *ck, const struct attr *a, const char *who)
 			return done;
 		}
 		mark(ck, x.vd, x.blk, x.len, who);
+		see_values(ck, &x);
 		for (k = 0; ok && k < x.len; k++) {
 			ok = fine(ck, advfs5_fs_raw(&ck->fs, x.vd, x.blk + k,
 			    ck->buf), who);
@@ -599,7 +628,7 @@ check_chain(struct check *ck, const advfs5_cell_t *first, uint64_t *data,
 	};
 	advfs5_cell_t c = *first;
 	struct attr a;
-	uint64_t n = 0;
+	uint64_t n = 0, addr;
 
 	memset(&a, 0, sizeof(a));
 	for (;;) {
@@ -613,12 +642,14 @@ check_chain(struct check *ck, const advfs5_cell_t *first, uint64_t *data,
 		n += check_attrs(ck, &a, &c, who);
 		if (c.next == 0)
 			break;
+		addr = ADVFS_R64(c.next);
 		owner.place++;
 		/* A cell is only taken once, so this ends */
-		if (!take_cell(ck, ADVFS_R64(c.next), who) || !fine(ck,
-		    advfs5_fs_cell(&ck->fs, ADVFS_R64(c.next), &owner, &c),
-		    who))
+		if (!take_cell(ck, addr, who) || !fine(ck,
+		    advfs5_fs_cell(&ck->fs, addr, &owner, &c), who))
 			return n;
+		if (a.open && a.blks)
+			see_more(ck, addr);
 	}
 	if (a.open)
 		err(ck, "%s: the end of an attribute is missing", who);
@@ -650,6 +681,7 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		.fileset = s->num, .file = num, .reuse = file->reuse,
 	};
 	uint64_t blks, n, data = 0, size;
+	size_t i;
 	const advfs5_file_t *f;
 	advfs5_map_t map;
 	advfs5_cell_t c;
@@ -677,6 +709,10 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 
 	ok = fine(ck, advfs5_fs_map(&ck->fs, &c, &map), who);
 	n = mark_map(ck, &map, who);
+	for (i = 0; file->type == ADVFS5_FT_LNK && i < map.n; i++) {
+		if (map.x[i].vd != 0)
+			see_values(ck, &map.x[i]);
+	}
 	n += check_chain(ck, &c, &data, who);
 	if (ok && blks != n)
 		err(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
@@ -1973,20 +2009,62 @@ check_log(struct check *ck)
 		ck->rc = ADVFS_E_IO;
 }
 
-int
-advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
-    advfs5_check_res_t *res)
+static bool
+seen_new(advfs5_seen_t *seen, const advfs5_view_t *fs, uint32_t vd)
 {
-	return advfs5_check_fix(dev, ndev, out, res, NULL);
+	const uint64_t nblk = fs->vol[vd]->nblk;
+	const size_t blks = (size_t)(nblk / 8U + 1U);
+	const advfs5_map_t *map = &fs->cells[vd];
+
+	/* With holes the end can be anywhere */
+	seen->nmore[vd] = map->end <= nblk ? map->end *
+	    advfs5_cells_per_blk(fs->blk_size) : 0;
+	seen->meta[vd] = calloc(blks, 1);
+	seen->value[vd] = calloc(blks, 1);
+	seen->more[vd] = calloc((size_t)(seen->nmore[vd] / 8U + 1U), 1);
+	return seen->meta[vd] != NULL && seen->value[vd] != NULL &&
+	    seen->more[vd] != NULL;
 }
 
-int
-advfs5_check_fix(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
-    advfs5_check_res_t *res, advfs5_fix_t *fix)
+/* These blocks were read before seen was there */
+static void
+see_trees(advfs5_seen_t *seen, const advfs5_view_t *fs, uint32_t vd)
+{
+	const advfs5_map_t *map = &fs->cells[vd];
+	uint64_t blk;
+	uint32_t v;
+	size_t i;
+
+	for (i = 0; i < map->ntree; i++) {
+		v = advfs5_addr_vd(map->tree[i]);
+		blk = advfs5_addr_blk(map->tree[i]);
+		if (v <= ADVFS5_MAX_VD && seen->meta[v] != NULL &&
+		    blk < fs->vol[v]->nblk)
+			seen->meta[v][blk / 8U] |= (uint8_t)(1U << blk % 8U);
+	}
+}
+
+void
+advfs5_seen_free(advfs5_seen_t *seen)
+{
+	uint32_t vd;
+
+	for (vd = 0; vd <= ADVFS5_MAX_VD; vd++) {
+		free(seen->meta[vd]);
+		free(seen->value[vd]);
+		free(seen->more[vd]);
+	}
+	memset(seen, 0, sizeof(*seen));
+}
+
+static int
+check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
+    advfs5_check_res_t *res, advfs5_fix_t *fix, advfs5_seen_t *seen)
 {
 	uint8_t *fixed[ADVFS5_MAX_VD + 1] = { NULL };
 	struct check *ck = calloc(1, sizeof(*ck));
 	uint32_t i, vd;
+	bool no_log;
 	int rc;
 
 	memset(res, 0, sizeof(*res));
@@ -2003,6 +2081,10 @@ advfs5_check_fix(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		return rc;
 	}
 	check_log(ck);
+	/* All else can still be read, and has to be found */
+	no_log = seen != NULL && ck->rc == ADVFS_E_IO;
+	if (no_log)
+		ck->rc = ADVFS_E_OK;
 	ck->bits = advfs5_group_blks(ck->fs.blk_size);
 	ck->buf = malloc(ck->fs.blk_size);
 	ck->value = malloc(ADVFS5_ATTR_MAX_VALUE + ck->fs.blk_size);
@@ -2021,12 +2103,19 @@ advfs5_check_fix(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		ck->used[vd] = calloc((size_t)(dev[i].nblk / 8U + 1U), 1);
 		ck->trees[vd] = calloc((size_t)(dev[i].nblk / ck->bits + 1U),
 		    1);
+		if (seen != NULL && !seen_new(seen, &ck->fs, vd))
+			ck->rc = ADVFS_E_NOMEM;
 		if (fixed[vd] == NULL || ck->used[vd] == NULL ||
 		    ck->trees[vd] == NULL)
 			ck->rc = ADVFS_E_NOMEM;
 	}
+	for (i = 0; seen != NULL && ck->rc == ADVFS_E_OK && i < ndev; i++)
+		see_trees(seen, &ck->fs, dev[i].vd);
+	ck->fs.seen = seen;
 	if (ck->rc == ADVFS_E_OK)
 		check_all(ck, fixed);
+	if (no_log && ck->rc == ADVFS_E_OK)
+		ck->rc = ADVFS_E_IO;
 	/* No block may get to its place before the log has it */
 	if (ck->fs.jrnl.state == ADVFS5_LOG_OK &&
 	    ck->fs.newest > ck->fs.jrnl.scan.last.seq)
@@ -2048,4 +2137,26 @@ advfs5_check_fix(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 	advfs5_fs_close(&ck->fs);
 	free(ck);
 	return rc;
+}
+
+int
+advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
+    advfs5_check_res_t *res)
+{
+	return check_it(dev, ndev, out, res, NULL, NULL);
+}
+
+int
+advfs5_check_fix(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
+    advfs5_check_res_t *res, advfs5_fix_t *fix)
+{
+	return check_it(dev, ndev, out, res, fix, NULL);
+}
+
+int
+advfs5_check_seen(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
+    advfs5_check_res_t *res, advfs5_seen_t *seen)
+{
+	memset(seen, 0, sizeof(*seen));
+	return check_it(dev, ndev, out, res, NULL, seen);
 }

@@ -66,6 +66,10 @@ void advfs5_jrnl_free(advfs5_jrnl_t *j);
 const advfs5_jblk_t *advfs5_jrnl_find(const advfs5_jrnl_t *j, uint32_t vd,
     uint64_t blk);
 
+/* Call fn for each block that the log has */
+void advfs5_jrnl_each(const advfs5_jrnl_t *j, void (*fn)(uint32_t vd,
+    uint64_t blk, void *arg), void *arg);
+
 /*
  * Whether all is in place, so that nothing has to be written.  False too if a
  * block cannot be read.

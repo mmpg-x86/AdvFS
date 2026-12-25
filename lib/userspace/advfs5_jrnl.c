@@ -181,6 +181,19 @@ advfs5_jrnl_free(advfs5_jrnl_t *j)
 /* Writing                                                            */
 /* ------------------------------------------------------------------ */
 
+void
+advfs5_jrnl_each(const advfs5_jrnl_t *j, void (*fn)(uint32_t vd, uint64_t blk,
+    void *arg), void *arg)
+{
+	const advfs5_jblk_t *b;
+	uint32_t i;
+
+	for (i = 0; i < HASH_SZ; i++) {
+		for (b = j->hash[i]; b != NULL; b = b->next)
+			fn(b->vd, b->blk, arg);
+	}
+}
+
 bool
 advfs5_jrnl_clean(const advfs5_jrnl_t *j)
 {

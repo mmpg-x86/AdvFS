@@ -12,6 +12,7 @@
 #include <stdio.h>
 
 #include "advfs5_fix.h"
+#include "advfs5_fs.h"
 #include "advfs5_vol.h"
 
 typedef struct advfs5_check_res {
@@ -48,5 +49,14 @@ int advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
  */
 int advfs5_check_fix(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
     advfs5_check_res_t *res, advfs5_fix_t *fix);
+
+/*
+ * The same without repairs, and *seen gets the blocks of metadata, as they are
+ * after a replay of the log.  What a damaged block leads to is not there.  The
+ * caller frees *seen, also after an error.
+ */
+int advfs5_check_seen(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
+    advfs5_check_res_t *res, advfs5_seen_t *seen);
+void advfs5_seen_free(advfs5_seen_t *seen);
 
 #endif /* _ADVFS5_CHECK_H_ */
