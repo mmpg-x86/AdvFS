@@ -56,6 +56,7 @@ advfs5_hdr_check(const advfs5_hdr_t *h, uint64_t pos)
 	uint64_t log = ADVFS_R64(h->log_blk);
 	uint64_t log_cnt = ADVFS_R64(h->log_blk_cnt);
 	uint64_t meta = ADVFS_R64(h->meta_blk);
+	uint64_t copy = ADVFS_R64(h->meta_copy);
 	uint64_t far_pos = ADVFS_R64(h->far_pos);
 	uint32_t align = ADVFS_R32(h->align_size);
 	uint32_t vd = ADVFS_R16(h->vd_index);
@@ -85,7 +86,7 @@ advfs5_hdr_check(const advfs5_hdr_t *h, uint64_t pos)
 	if (!bits || !size_bits(align))
 		return ADVFS5_HDR_BLK_SIZE;
 	if (vd == 0 || vd > ADVFS5_MAX_VD ||
-	    is_zero(h->meta_uuid, sizeof(h->meta_uuid)))
+	    is_zero(h->meta_uuid, sizeof(h->meta_uuid)) || !h->member)
 		return ADVFS5_HDR_VOLUME;
 
 	/* From here on all blocks of the volume can be counted in bytes */
@@ -113,13 +114,19 @@ advfs5_hdr_check(const advfs5_hdr_t *h, uint64_t pos)
 	    overlap(advfs_blks_to_bytes(meta, bits), 1ULL << bits, log,
 	    log_len))
 		return ADVFS5_HDR_META;
+	if (copy >= cnt || advfs_blks_to_bytes(copy, bits) < ADVFS5_RESERVED ||
+	    copy == meta || overlap(advfs_blks_to_bytes(copy, bits),
+	    1ULL << bits, log, log_len))
+		return ADVFS5_HDR_META;
 
 	if (far_pos && (far_pos < ADVFS5_RESERVED ||
 	    (far_pos & (ADVFS5_HDR_UNIT - 1)) || far_pos >= bytes ||
 	    bytes - far_pos < ADVFS5_HDR_UNIT ||
 	    overlap(far_pos, ADVFS5_HDR_UNIT, log, log_len) ||
 	    overlap(far_pos, ADVFS5_HDR_UNIT,
-	    advfs_blks_to_bytes(meta, bits), 1ULL << bits)))
+	    advfs_blks_to_bytes(meta, bits), 1ULL << bits) ||
+	    overlap(far_pos, ADVFS5_HDR_UNIT,
+	    advfs_blks_to_bytes(copy, bits), 1ULL << bits)))
 		return ADVFS5_HDR_FAR;
 
 	if (ADVFS_R16(h->hash_type) != ADVFS5_HASH_SIPHASH_2_4)
@@ -139,7 +146,7 @@ advfs5_hdr_strstate(enum advfs5_hdr_state state)
 		[ADVFS5_HDR_UNFINISHED] = "of an upgrade that has not finished",
 		[ADVFS5_HDR_FLAGS] = "unknown marks",
 		[ADVFS5_HDR_BLK_SIZE] = "impossible block size",
-		[ADVFS5_HDR_VOLUME] = "impossible volume number or UUID",
+		[ADVFS5_HDR_VOLUME] = "impossible volume number, member number or UUID",
 		[ADVFS5_HDR_SIZE] = "impossible volume size",
 		[ADVFS5_HDR_LOG] = "impossible place of the log",
 		[ADVFS5_HDR_META] = "impossible place of the metadata",

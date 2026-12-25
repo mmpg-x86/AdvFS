@@ -26,7 +26,7 @@ advfs-y += advfs_tru64.o
 # KUnit tests, which run when the module is loaded. For a kernel with
 # CONFIG_KUNIT: make ... CONFIG_ADVFS_KUNIT_TEST=y
 ifneq ($(CONFIG_KUNIT),)
-advfs-$(CONFIG_ADVFS_KUNIT_TEST) += advfs_kunit.o
+advfs-$(CONFIG_ADVFS_KUNIT_TEST) += advfs_kunit.o advfs_log5_kunit.o
 CFLAGS_advfs_kunit.o += -I$(src)/../../tests/unit
 endif
 
@@ -38,7 +38,9 @@ advfs-y += ../../lib/advfs/advfs_bmt.o
 advfs-y += ../../lib/advfs/advfs_extents.o
 advfs-y += ../../lib/advfs/advfs5_hdr.o
 advfs-y += ../../lib/advfs/advfs5_blk.o
+advfs-y += ../../lib/advfs/advfs5_cell.o
 advfs-y += ../../lib/advfs/advfs5_crc.o
+advfs-y += ../../lib/advfs/advfs5_folder.o
 advfs-y += ../../lib/advfs/advfs5_log.o
 advfs-y += ../../lib/advfs/advfs5_run.o
 
