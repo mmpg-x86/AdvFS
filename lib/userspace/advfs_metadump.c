@@ -28,7 +28,7 @@
 enum {
 	K_NONE, K_TARGET, K_DIR, K_LOG, K_SBM, K_TAGDIR, K_BMT, K_SUPER,
 	K_MASK = 0x3f,
-	K_BAD = 0x40,		/* does not look like a K_SBM or K_TAGDIR */
+	K_BAD = 0x40,		/* does not look like a K_TAGDIR */
 	K_DATA = 0x80		/* also part of a regular file */
 };
 
@@ -47,12 +47,22 @@ struct fix {
 	uint32_t	 word, val;
 };
 
+/* A page of a storage bitmap that was checked: this is what is copied */
+#define SBM_HASH	1024U
+
+struct sbm {
+	struct sbm	*next;
+	uint32_t	 vol, blk;	/* it is block blk of dom->vol[vol] */
+	advfs_sbm_page_t pg;
+};
+
 struct md {
 	advfs_dom_t	*dom;
 	FILE		*log;
 	bool		 scramble;
 	uint8_t		 key[16];
 	uint8_t		**kind;		/* of each block of each volume */
+	struct sbm	*sbm[SBM_HASH];
 	struct fix	*fix;		/* what is wrong in the bitmaps */
 	size_t		 nfix, fix_alloc;
 	uint32_t	 nleft;		/* pages that were left out */
@@ -358,12 +368,9 @@ page_ok(uint32_t kind, const uint8_t *pg)
 		return true;
 	if (kind & K_DATA)
 		return false;
-	if (kind & K_BAD) {
-		kind &= K_MASK;
-		if (kind == K_SBM || kind == K_TAGDIR)
-			return false;
-	}
-	switch (kind) {
+	if ((kind & K_BAD) && (kind & K_MASK) == K_TAGDIR)
+		return false;
+	switch (kind & K_MASK) {
 	case K_BMT:
 		return advfs_bmt_page_validate((const void *)pg) ==
 		    ADVFS_E_OK;
@@ -544,6 +551,7 @@ sbm_check(struct md *md, uint32_t i, uint32_t idx, uint32_t at, uint32_t blk,
 {
 	const advfs_volume_t *v = &md->dom->vol[i];
 	const uint64_t first = (uint64_t)idx * ADVFS_SBM_BITS;
+	const size_t nfix = md->nfix;
 	uint32_t w, val, n = 0;
 	struct fix *fix;
 
@@ -570,6 +578,8 @@ sbm_check(struct md *md, uint32_t i, uint32_t idx, uint32_t at, uint32_t blk,
 		fix->val = val;
 	}
 	*ok = n <= SBM_WRONG_MAX;
+	if (!*ok)
+		md->nfix = nfix;
 	return ADVFS_E_OK;
 }
 
@@ -590,6 +600,39 @@ sbm_page(struct md *md, uint32_t vol, uint32_t blk, advfs_sbm_page_t *pg)
 		xor_val ^= pg->map[i];
 	pg->lgSqNm = 0;
 	pg->xor_val = xor_val;
+}
+
+/* The checked page in block blk of dom->vol[vol], or NULL */
+static const advfs_sbm_page_t *
+sbm_find(const struct md *md, uint32_t vol, uint32_t blk)
+{
+	const struct sbm *s;
+
+	for (s = md->sbm[blk % SBM_HASH]; s != NULL; s = s->next) {
+		if (s->vol == vol && s->blk == blk)
+			return &s->pg;
+	}
+	return NULL;
+}
+
+static int
+sbm_keep(struct md *md, uint32_t vol, uint32_t blk, const advfs_sbm_page_t *pg)
+{
+	struct sbm *s;
+
+	if (sbm_find(md, vol, blk) != NULL)
+		return ADVFS_E_OK;
+	s = malloc(sizeof(*s));
+	if (s == NULL) {
+		fprintf(stderr, "not enough memory\n");
+		return ADVFS_E_NOMEM;
+	}
+	s->vol = vol;
+	s->blk = blk;
+	s->pg = *pg;
+	s->next = md->sbm[blk % SBM_HASH];
+	md->sbm[blk % SBM_HASH] = s;
+	return ADVFS_E_OK;
 }
 
 /* The pages of the storage bitmaps, when all other blocks are marked */
@@ -616,10 +659,11 @@ mark_sbm(struct md *md)
 				rc = sbm_check(md, i, r->page + k,
 				    (uint32_t)(at - md->dom->vol), r->blk + k,
 				    &pg, &ok);
+				if (rc == ADVFS_E_OK && ok)
+					rc = sbm_keep(md, (uint32_t)(at -
+					    md->dom->vol), r->blk + k, &pg);
 				if (rc != ADVFS_E_OK)
 					return rc;
-				if (!ok)
-					mark(md, r->vd, r->blk + k, 1, K_BAD);
 			}
 		}
 	}
@@ -721,15 +765,16 @@ mark_all(struct md *md)
 
 /*
  * The blocks that are marked now, and the bitmap as it will be with the changes
- * in the journal: a bitmap that is copied together with its journal does not
- * have them yet.
+ * in the journal.  Before them it does not agree with the maps, and can be
+ * anything, so with -n too it is copied with them.  The replay of the copied
+ * journal makes the same changes once more.
  */
 static int
 mark_blocks(struct md *md)
 {
 	advfs_replay_t rr;
 	advfs_jrnl_t j;
-	uint32_t i, k;
+	uint32_t i;
 	FILE *null;
 	int rc;
 
@@ -752,16 +797,8 @@ mark_blocks(struct md *md)
 	rc = mark_sbm(md);
 	if (rc != ADVFS_E_OK || md->scramble)
 		return rc;
-	/* Which pages of the bitmap are bad is all that stays */
-	for (i = 0; i < md->dom->nvol; i++) {
-		for (k = 0; k < md->dom->vol[i].pgs; k++) {
-			if ((md->kind[i][k] & (K_MASK | K_BAD)) !=
-			    (K_SBM | K_BAD))
-				md->kind[i][k] = 0;
-			else
-				md->kind[i][k] = K_BAD;
-		}
-	}
+	for (i = 0; i < md->dom->nvol; i++)
+		memset(md->kind[i], 0, md->dom->vol[i].pgs);
 	md->nleft = 0;
 	advfs_dom_discard(md->dom);
 	advfs_dom_load(md->dom);
@@ -791,6 +828,7 @@ static int
 write_vol(struct md *md, uint32_t i, const char *out)
 {
 	const advfs_volume_t *v = &md->dom->vol[i];
+	const advfs_sbm_page_t *sbm;
 	uint8_t page[ADVFS_PGSZ];
 	uint32_t blk, kind, npages = 0;
 	bool made;
@@ -814,12 +852,16 @@ write_vol(struct md *md, uint32_t i, const char *out)
 			md->nbad++;
 			continue;
 		}
-		if (!page_ok(kind, page)) {
+		sbm = (kind & K_MASK) == K_SBM ? sbm_find(md, i, blk) : NULL;
+		if (!page_ok(kind, page) ||
+		    ((kind & K_MASK) == K_SBM && sbm == NULL)) {
 			md->nleft++;
 			continue;
 		}
-		if ((kind & K_MASK) == K_SBM)
+		if (sbm != NULL) {
+			memcpy(page, sbm, sizeof(page));
 			sbm_page(md, i, blk, (void *)page);
+		}
 		if (md->scramble)
 			page_scramble(md, v->vd, kind & K_MASK, page);
 		if (write_page(fd, blk, page) != 0)
@@ -892,6 +934,7 @@ get_key(uint8_t key[16])
 int
 advfs_metadump(advfs_dom_t *dom, char *const out[], bool scrambled, FILE *log)
 {
+	struct sbm *next;
 	struct md md;
 	uint32_t i;
 	int rc = ADVFS_E_OK;
@@ -942,6 +985,12 @@ out:
 		free(md.kind[i]);
 	free(md.kind);
 	free(md.fix);
+	for (i = 0; i < SBM_HASH; i++) {
+		for (; md.sbm[i] != NULL; md.sbm[i] = next) {
+			next = md.sbm[i]->next;
+			free(md.sbm[i]);
+		}
+	}
 	advfs_dom_discard(dom);
 	advfs_dom_load(dom);
 	return rc;

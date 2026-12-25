@@ -46,7 +46,7 @@ log_page(advfs_dom_t *dom, uint32_t page, uint32_t lsn, const void *words,
 }
 
 /* A new volume gets its journal with the first mount */
-static int
+static inline int
 make_log(advfs_dom_t *dom, uint32_t blk, uint32_t n)
 {
 	advfs_bmt_page_t pg;

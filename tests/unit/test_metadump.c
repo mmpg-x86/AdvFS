@@ -20,6 +20,7 @@
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_validate.h"
 #include "advfs_dom.h"
+#include "log_image.h"
 
 static char dir[] = "/tmp/test_metadump.XXXXXX";
 static char out[16384];
@@ -62,6 +63,8 @@ enum damage {
 	TAGS_FREE,	/* and so is the tag directory */
 	LINK_TYPE,	/* /hello.txt has the type of a symlink */
 	RECORDS,	/* records in its mcell have wrong lengths */
+	SBM_LATER,	/* SBM_FREE, but the journal has the right map */
+	SBM_BITS,	/* the storage bitmap has a bit only in the journal */
 };
 
 #define SECRET	"what is in a file"
@@ -100,6 +103,59 @@ old_data(advfs_dom_t *dom, uint32_t cell, bool few)
 		return ADVFS_E_CORRUPT;
 	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk);
 	return advfs_rsv_write(dom, 1, ADVFS_RSV_RBMT, 0, buf);
+}
+
+/* A journal with one transaction, which has one record */
+static int
+one_record(advfs_dom_t *dom, uint32_t type, const void *rec, size_t len)
+{
+	const uint32_t commit[6] = { 0, 1, ADVFS_W32(7), 0xffffffffU,
+	    ADVFS_W32(999), ADVFS_W32(1000) };
+	uint32_t w[120];
+	int rc;
+
+	if (len > sizeof(w) - 8U)
+		return ADVFS_E_CORRUPT;
+	memset(w, 0, sizeof(w));
+	w[0] = ADVFS_W32(type);
+	w[1] = ADVFS_W32(1);
+	memcpy(&w[2], rec, len);
+	rc = log_page(dom, 0, 1000, w, 2U + (uint32_t)(len + 3U) / 4U);
+	return rc | log_page(dom, 1, 1001, commit, 6);
+}
+
+/* The bitmap is only right after the replay */
+static int
+later(advfs_dom_t *dom, enum damage what)
+{
+	const uint32_t blk = dom->vol[0].rsv[ADVFS_RSV_TAGDIR].run[0].blk;
+	struct ftx_cell_rec cell;
+	struct ftx_sbm_rec bits;
+	advfs_bmt_page_t pg;
+	int rc;
+
+	if (what == SBM_BITS) {
+		memset(&bits, 0, sizeof(bits));
+		bits.version = ADVFS_W32(1);
+		bits.vd_index = ADVFS_W32(1);
+		bits.start_cluster = ADVFS_W32(blk);
+		bits.count = ADVFS_W32(1);
+		rc = one_record(dom, FTA_BS_SBM_ALLOC_BITS_V1, &bits,
+		    sizeof(bits));
+		return rc | advfs_sbm_modify(dom, 1, blk, 1, false);
+	}
+	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_RBMT, 0, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	memset(&cell, 0, sizeof(cell));
+	cell.version = ADVFS_W32(1);
+	cell.vd_index = ADVFS_W32(1);
+	cell.cell = ADVFS_W32(ADVFS_RSV_SBM);
+	cell.nextfree = pg.nextfreeMCId;
+	cell.free_cnt = pg.freeMcellCnt;
+	cell.mc = pg.bsMCA[ADVFS_RSV_SBM];
+	rc = one_record(dom, FTA_BS_RBMT_PUT_REC_V1, &cell, sizeof(cell));
+	return rc | old_data(dom, ADVFS_RSV_SBM, false);
 }
 
 /* Change the primary mcell of /hello.txt */
@@ -171,6 +227,8 @@ make_damage(advfs_dom_t *dom, enum damage what)
 
 	if (what == SBM_FREE)
 		return old_data(dom, ADVFS_RSV_SBM, false);
+	if (what == SBM_LATER || what == SBM_BITS)
+		return later(dom, what);
 	if (what == SBM_TEXT)
 		return old_data(dom, ADVFS_RSV_SBM, true);
 	if (what == TAGS_FREE)
@@ -337,6 +395,19 @@ main(void)
 	CHECK(sh(DB "b metadump -n l") == 1 &&
 	    strstr(out, "left out") != NULL);
 	CHECK(sh("grep -a -q xxxx l") == 1);
+
+	/* A bitmap that is only right with the changes in the journal */
+	CHECK(sh("cp i j") == 0 && sh("mv j b") == 0);
+	CHECK(damage(SBM_LATER) == ADVFS_E_OK);
+	CHECK(sh("grep -a -q '" SECRET "' b && " FSCK "b") == 0);
+	CHECK(sh(DB "b metadump -n o") == 1 &&
+	    strstr(out, "1 blocks of metadata") != NULL);
+	CHECK(sh("grep -a '" SECRET "' o") == 1);
+	CHECK(sh("cp i b") == 0 && damage(SBM_BITS) == ADVFS_E_OK);
+	CHECK(sh(DB "b metadump -n p") == 0);
+	CHECK(sh(FSCK "b > 1 && " FSCK "p > 2 && cmp 1 2") == 0);
+	CHECK(sh(DB "p log replay --dry-run") == 0 &&
+	    strstr(out, "blocks-alloc") != NULL);
 
 	snprintf(cmd, sizeof(cmd), "rm -r %s", dir);
 	if (system(cmd) != 0)
