@@ -142,6 +142,7 @@ make -s -C "$TOOLS/mkfs" >/dev/null
 make -s -C "$TOOLS/fsck" >/dev/null
 make -s -C "$TOOLS/advfs-replay" >/dev/null
 make -s -C "$ROOT/tools/defrag" >/dev/null
+make -s -C "$ROOT/tools/advfs-migrate" >/dev/null
 
 # The programs of the host and xfstests, in an image that all VMs read. Not over
 # 9p: that gets stuck when a thousand processes open files at once, as in
@@ -178,7 +179,7 @@ cp "$KO" "$I/opt/advfs.ko"
 cp "$TOOLS/mkfs/mkfs_advfs" "$I/opt/advfs/mkfs_advfs"
 cp "$TOOLS/fsck/fsck_advfs" "$I/opt/advfs/fsck_advfs"
 cp "$TOOLS/advfs-replay/advfs-replay" "$I/opt/advfs/advfs-replay"
-cp "$ROOT/tools/defrag/defrag_advfs" "$I/opt/advfs/"
+cp "$ROOT/tools/defrag/defrag_advfs" "$ROOT/tools/advfs-migrate/advfs-migrate" "$I/opt/advfs/"
 # mkfs_advfs has no default for its options
 cat > "$I/opt/advfs/mkfs.advfs" <<'MKFS'
 #!/bin/bash
