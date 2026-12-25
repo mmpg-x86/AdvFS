@@ -67,7 +67,7 @@ class Test:
         what = r.choice(["write"] * 6 + ["append"] * 3 + ["read"] * 3 +
                         ["cut"] * 3 + ["map"] * 2 + ["part"] * 3 +
                         ["fsync", "fsync", "drop", "again", "sync", "vec"] +
-                        ["punch", "zero", "alloc", "alloc"])
+                        ["direct"] * 4 + ["punch", "zero", "alloc", "alloc"])
         fd = os.open(self.path(f), os.O_RDWR | os.O_CREAT, 0o644)
         size, pos = len(f.data), self.place(f)
         n = r.choice([r.randrange(1, 200), r.randrange(1, 9000), 4096,
@@ -82,6 +82,23 @@ class Test:
             if got != n:
                 sys.exit(f"wrote {got} of {n}")
             self.put(f, pos, data)
+        elif what == "direct":
+            # Whole blocks, sectors, and what goes over the end
+            unit = r.choice([512, 4096, 65536])
+            pos &= -unit
+            n = max(unit, n & -unit)
+            d = os.open(self.path(f), os.O_RDWR | os.O_DIRECT |
+                        r.choice([0, 0, os.O_DSYNC]))
+            with mmap.mmap(-1, n) as m:
+                if r.random() < 0.3:
+                    got = os.preadv(d, [m], pos)
+                    self.compare(f, pos, m[:got], f.data[pos:pos + n])
+                else:
+                    m[:] = data = self.fill(pos, n, f)
+                    if os.pwritev(d, [m], pos) != n:
+                        sys.exit("a short direct write")
+                    self.put(f, pos, data)
+            os.close(d)
         elif what in ("punch", "zero", "alloc"):
             # As the flags of fallocate(): 1 keeps the size
             mode = {"punch": 3, "zero": r.choice([16, 17]),
@@ -286,12 +303,19 @@ stress() {	# block size, seed
 	[ -x $d/fsx ] && [ -x $d/fsstress ] || return 0
 	mkfs $1 600
 	mnt rw || { fail "stress $*: no mount"; return; }
+	# The first two with direct I/O, in sectors and in pages
 	for i in 1 2 3 4; do
-		$d/fsx -q -N 20000 -S $(($2 * 10 + i)) -l 600000 -o 70000 \
+		case $i in
+		1) set -- "$1" "$2" -Z -r 512 -w 512 -t 512;;
+		2) set -- "$1" "$2" -Z -r 4096 -w 4096 -t 4096;;
+		*) set -- "$1" "$2";;
+		esac
+		$d/fsx "${@:3}" -q -N 20000 -S $(($2 * 10 + i)) -l 600000 -o 70000 \
 		    $M/fsx$i > /tmp/fsx$i 2>&1 &
 	done
 	ops="-f creat=4 -f mkdir=1 -f link=1 -f rename=3 -f unlink=4 -f write=20
 	    -f writev=5 -f truncate=8 -f read=5 -f mread=5 -f mwrite=10
+	    -f dwrite=8 -f dread=4 -f awrite=6 -f aread=3 -f uring_write=4
 	    -f fallocate=2 -f punch=3 -f zero=2 -f fsync=2 -f fdatasync=2 -f sync=1 -f stat=1 -f fiemap=2"
 	mkdir $M/s
 	$d/fsstress -d $M/s -p 6 -n 100000 -s "$2" -z $ops > /dev/null 2>&1 &

@@ -990,7 +990,8 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 		advfs_warn(sb, "writing version 5 is not finished, mounting read-only. The mount option experimental lets you try it.\n");
 		sb->s_flags |= SB_RDONLY;
 	}
-	sb->s_flags |= SB_POSIXACL;
+	/* A file without security attributes keeps S_NOSEC until it gets one */
+	sb->s_flags |= SB_POSIXACL | SB_NOSEC;
 	sb->s_time_gran = 1;
 	sb->s_max_links = U32_MAX - 1;
 	sb->s_time_min = S64_MIN;

@@ -341,6 +341,25 @@ int advfs_v5_getattr(advfs_idmap_t *idmap, const struct path *path,
 	generic_fillattr(idmap, request_mask, inode, stat);
 	stat->dev = vi->set->dev;
 	stat->blksize = V5_SB(inode->i_sb)->blk_size;
+	if (request_mask & STATX_DIOALIGN && S_ISREG(inode->i_mode) &&
+	    !vi->tiny) {
+		struct v5_sb *vs = V5_SB(inode->i_sb);
+		uint32_t vd;
+
+		/* What suits all volumes */
+		stat->result_mask |= STATX_DIOALIGN;
+		for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+			struct block_device *bdev;
+
+			if (!vs->vol[vd])
+				continue;
+			bdev = vs->vol[vd]->bdev;
+			stat->dio_mem_align = max(stat->dio_mem_align,
+			    bdev_dma_alignment(bdev) + 1);
+			stat->dio_offset_align = max(stat->dio_offset_align,
+			    bdev_logical_block_size(bdev));
+		}
+	}
 	return 0;
 }
 

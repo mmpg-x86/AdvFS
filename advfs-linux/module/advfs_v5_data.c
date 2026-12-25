@@ -15,6 +15,11 @@
  * behind the end of a file in its last block. The log flushes the device before it
  * writes a segment, so the data is durable before a change that tells about it.
  *
+ * Direct writes do the same when the device has the data. Those that change the
+ * end of the file, or a part of a block that is not written yet, have the inode
+ * lock for themselves. The others share it, so whoever takes blocks away gets the
+ * lock and then waits for them with inode_dio_wait().
+ *
  * Lock order: i_rwsem, invalidate_lock, folio lock, transaction, map.
  */
 
@@ -182,6 +187,12 @@ static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 			return -EINTR;
 		iomap->validity_cookie = map_gen(inode);
 		err = advfs_v5_lookup(sb, &vi->map, pos >> vs->blk_bits, &x);
+#ifdef IOMAP_OVERWRITE_ONLY
+		if (!err && flags & IOMAP_OVERWRITE_ONLY && (!x.vd ||
+		    x.unwritten || (pos + length - 1) >> vs->blk_bits >=
+		    x.off + x.len))
+			return -EAGAIN;
+#endif
 		if (!err && !x.vd && flags & IOMAP_WRITE)
 			err = v5_fill_hole(inode, pos, length);
 		else if (!err)
@@ -198,6 +209,10 @@ static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	if (!x.vd)
 		return 0;
 	iomap->type = x.unwritten ? IOMAP_UNWRITTEN : IOMAP_MAPPED;
+	/* For O_DSYNC: the change that gave the file these blocks can still be
+	 * only in memory */
+	if (flags & IOMAP_WRITE)
+		iomap->flags |= IOMAP_F_DIRTY;
 	iomap->bdev = vs->vol[x.vd]->bdev;
 	iomap->addr = x.blk << vs->blk_bits;
 	return 0;
@@ -233,6 +248,7 @@ struct written {
 	struct inode	*inode;
 	uint64_t	off, end;	/* blocks */
 	uint64_t	size;		/* the file has at least that */
+	bool		direct;		/* nobody can make it shorter now */
 	uint64_t	next;		/* the first one that is not done */
 	uint64_t	blks, disk_size;	/* of the file after that */
 };
@@ -273,7 +289,8 @@ static int written_txn(struct v5_txn *t, void *arg)
 	}
 	a->next = pos;
 	/* A truncate may have made it shorter, and waits for this write */
-	size = min_t(uint64_t, a->size, i_size_read(inode));
+	size = a->direct ? a->size : min_t(uint64_t, a->size,
+	    i_size_read(inode));
 	a->disk_size = vi->disk_size;
 	if (pos >= a->end && size > a->disk_size)
 		a->disk_size = size;
@@ -298,12 +315,13 @@ static void written_done(void *arg)
 	WRITE_ONCE(V5_I(a->inode)->disk_size, a->disk_size);
 }
 
-static int v5_written(struct inode *inode, loff_t pos, uint64_t len)
+static int v5_written(struct inode *inode, loff_t pos, uint64_t len,
+    bool direct)
 {
 	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
 	struct written a = { .inode = inode, .off = pos >> bits,
 		.end = (pos + len + (1U << bits) - 1) >> bits,
-		.size = pos + len };
+		.size = pos + len, .direct = direct };
 	int err;
 
 	if (!len)
@@ -342,7 +360,8 @@ void advfs_v5_ioend_work(struct work_struct *work)
 		iomap_ioend_try_merge(io, &list);
 		err = blk_status_to_errno(io->io_bio.bi_status);
 		if (!err)
-			err = v5_written(inode, io->io_offset, io->io_size);
+			err = v5_written(inode, io->io_offset, io->io_size,
+			    false);
 		if (err && !advfs_v5_shut_down(sb))
 			advfs_err(sb, "writing file %llu of %s failed at byte %lld: %d\n",
 			    vi->file, vi->set->name, io->io_offset, err);
@@ -642,11 +661,78 @@ static int v5_clean_tail(struct inode *inode)
 	return err;
 }
 
+/* The device has the data */
+static int v5_dio_written(struct kiocb *iocb, ssize_t size, int error,
+    unsigned int flags)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	loff_t end = iocb->ki_pos + size;
+
+	if (error || size <= 0)
+		return error;
+	if (flags & IOMAP_DIO_UNWRITTEN ||
+	    end > READ_ONCE(V5_I(inode)->disk_size))
+		error = v5_written(inode, iocb->ki_pos, size, true);
+	/* Only with the inode lock, which the writer still has then */
+	if (!error && end > i_size_read(inode))
+		i_size_write(inode, end);
+	return error;
+}
+
+static const struct iomap_dio_ops v5_dio_ops = {
+	.end_io	= v5_dio_written,
+};
+
+/*
+ * A direct write that can go along with others: it ends inside of the file, and
+ * has whole blocks, or changes only what is written already. -EAGAIN if it is
+ * none of these.
+ */
+static ssize_t v5_dio_shared(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct v5_inode *vi = V5_I(inode);
+	const loff_t pos = iocb->ki_pos;
+	size_t len = iov_iter_count(from);
+	loff_t size;
+	ssize_t ret = -EAGAIN;
+
+	if (iocb->ki_flags & IOCB_APPEND || !len || pos < 0)
+		return -EAGAIN;
+	inode_lock_shared(inode);
+	size = i_size_read(inode);
+	if (!IS_NOSEC(inode) || pos >= size || len > size - pos || vi->tiny ||
+	    vi->uncut || READ_ONCE(vi->disk_size) != size ||
+	    advfs_v5_read_only(inode) || advfs_v5_shut_down(inode->i_sb))
+		goto out;
+	ret = generic_write_checks(iocb, from);
+	if (ret <= 0)
+		goto out;
+	len = ret;	/* a limit can have made it shorter */
+	ret = file_update_time(iocb->ki_filp);
+	if (!ret)
+		ret = iomap_dio_rw(iocb, from, V5_IOMAP, &v5_dio_ops,
+		    (pos | len) & (i_blocksize(inode) - 1) ?
+		    IOMAP_DIO_OVERWRITE_ONLY : 0, NULL, 0);
+	if (ret == -ENOTBLK)
+		ret = -EAGAIN;
+out:
+	inode_unlock_shared(inode);
+	return ret;
+}
+
 static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	bool synced = false;
 	loff_t size;
 	ssize_t ret;
+
+	if (iocb->ki_flags & IOCB_DIRECT) {
+		ret = v5_dio_shared(iocb, from);
+		if (ret != -EAGAIN)
+			return ret;
+	}
 
 	inode_lock(inode);
 	ret = generic_write_checks(iocb, from);
@@ -655,6 +741,8 @@ static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	ret = v5_may_change(inode);
 	if (!ret)
 		ret = kiocb_modified(iocb);
+	/* Those that share a block with this one */
+	inode_dio_wait(inode);
 	size = i_size_read(inode);
 	if (!ret && iocb->ki_pos + (loff_t)iov_iter_count(from) > size)
 		ret = v5_clean_tail(inode);
@@ -662,12 +750,21 @@ static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (!ret && iocb->ki_pos > size)
 		ret = iomap_zero_range(inode, size, iocb->ki_pos - size, NULL,
 		    V5_IOMAP, &v5_write_ops, NULL);
-	if (!ret)
+	if (ret)
+		goto out;
+	ret = -ENOTBLK;
+	if (iocb->ki_flags & IOCB_DIRECT) {
+		ret = iomap_dio_rw(iocb, from, V5_IOMAP, &v5_dio_ops,
+		    IOMAP_DIO_FORCE_WAIT, NULL, 0);
+		synced = ret != -ENOTBLK;
+	}
+	/* Also if the pages could not be dropped for a direct write */
+	if (ret == -ENOTBLK)
 		ret = iomap_file_buffered_write(iocb, from, V5_IOMAP,
 		    &v5_write_ops, NULL);
 out:
 	inode_unlock(inode);
-	return ret > 0 ? generic_write_sync(iocb, ret) : ret;
+	return ret > 0 && !synced ? generic_write_sync(iocb, ret) : ret;
 }
 
 int advfs_v5_set_size(struct inode *inode, loff_t size)
@@ -686,6 +783,7 @@ int advfs_v5_set_size(struct inode *inode, loff_t size)
 	err = v5_may_change(inode);
 	if (err)
 		return err;
+	inode_dio_wait(inode);
 	if (size > old) {
 		err = v5_clean_tail(inode);
 		if (err)
@@ -796,6 +894,7 @@ static long v5_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
 		err = file_modified(file);
 	if (err)
 		goto out;
+	inode_dio_wait(inode);
 	if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) {
 		filemap_invalidate_lock(mapping);
 		err = v5_punch(inode, pos, end, mode & FALLOC_FL_ZERO_RANGE);
@@ -856,6 +955,45 @@ int advfs_v5_set_size(struct inode *inode, loff_t size)
 /* Files                                                              */
 /* ------------------------------------------------------------------ */
 
+static ssize_t v5_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	size_t behind = 0;
+	ssize_t ret = 0;
+	loff_t size;
+
+	if (!(iocb->ki_flags & IOCB_DIRECT))
+		return generic_file_read_iter(iocb, to);
+	/* So that nobody takes the blocks away */
+	inode_lock_shared(inode);
+	if (V5_I(inode)->tiny) {
+		inode_unlock_shared(inode);
+		iocb->ki_flags &= ~IOCB_DIRECT;
+		return generic_file_read_iter(iocb, to);
+	}
+	/* The block with the end has zeros behind that. The next one can have
+	 * anything, and the device would put it into the buffer. */
+	size = i_size_read(inode);
+	if (iocb->ki_pos < size) {
+		size = round_up(size, i_blocksize(inode)) - iocb->ki_pos;
+		if (iov_iter_count(to) > size) {
+			behind = iov_iter_count(to) - size;
+			iov_iter_truncate(to, size);
+		}
+		ret = iomap_dio_rw(iocb, to, V5_IOMAP, NULL, 0, NULL, 0);
+		iov_iter_reexpand(to, iov_iter_count(to) + behind);
+	}
+	inode_unlock_shared(inode);
+	file_accessed(iocb->ki_filp);
+	return ret;
+}
+
+static int v5_open(struct inode *inode, struct file *file)
+{
+	file->f_mode |= FMODE_CAN_ODIRECT;
+	return generic_file_open(inode, file);
+}
+
 static loff_t v5_llseek(struct file *file, loff_t offset, int whence)
 {
 	struct inode *inode = file->f_mapping->host;
@@ -883,7 +1021,8 @@ static int v5_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 
 const struct file_operations advfs_v5_file_fops = {
 	.llseek		= v5_llseek,
-	.read_iter	= generic_file_read_iter,
+	.open		= v5_open,
+	.read_iter	= v5_read_iter,
 #if ADVFS_V5_WRITE
 	.write_iter	= v5_write_iter,
 	.fallocate	= v5_fallocate,
