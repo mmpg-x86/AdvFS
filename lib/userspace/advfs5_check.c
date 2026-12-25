@@ -2002,6 +2002,16 @@ check_log(struct check *ck)
 		err(ck, "log: these blocks in it are damaged");
 	else
 		ck->res->replay = !advfs5_jrnl_clean(j);
+	if (j->state == ADVFS5_LOG_NEWER || j->replay == ADVFS5_LOG_NEWER)
+		ck->res->newer = true;
+	/* That is about the records, and a clean log has none */
+	if ((j->state != ADVFS5_LOG_OK || j->replay != ADVFS5_LOG_OK ||
+	    !advfs5_jrnl_clean(j)) && advfs5_hdr_access(ck->fs.vol[1]->h, true) ==
+	    ADVFS5_REFUSE && advfs5_hdr_access(ck->fs.vol[1]->h, false) !=
+	    ADVFS5_REFUSE) {
+		err(ck, "log: it has features that are not known here");
+		ck->res->newer = true;
+	}
 	/* That says nothing about the log */
 	if (j->nomem)
 		ck->rc = ADVFS_E_NOMEM;
@@ -2092,7 +2102,9 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		ck->rc = ADVFS_E_NOMEM;
 	for (i = 0; i < ndev; i++) {
 		vd = dev[i].vd;
-		if (dev[i].newer) {
+		/* Nothing that it can mean is checked here, so the volume is
+		 * not known to be clean, also if it could still be read */
+		if (advfs5_hdr_access(dev[i].h, false) != ADVFS5_READ_WRITE) {
 			err(ck, "volume %u has features that are not known "
 			    "here", vd);
 			res->newer = true;

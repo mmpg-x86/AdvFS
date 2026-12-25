@@ -1535,6 +1535,7 @@ show(void)
 	const char *opts = "", *text;
 	char twice[64];
 	uint8_t *mem = malloc((size_t)(64U + NEW_BLKS + 1U) * 65536U);
+	advfs5_hdr_t h = hdr;
 	uint32_t i;
 
 	CHECK(mem != NULL);
@@ -1682,6 +1683,11 @@ show(void)
 	spoil(ADVFS5_HDR_POS);
 	DB("verify", 1, "the header is damaged, and one of its copies");
 	CHECK(strstr(out, "verify: FAILED (1 error(s))\n") != NULL);
+	put_hdrs(&hdr, true);
+	h.ro_compat = ADVFS_W64(1ULL << 40);
+	put_hdrs(&h, true);
+	DB("verify", 1, "features that are not known here");
+	DB("cat /tiny", 0, "hello");
 	put_hdrs(&hdr, true);
 	free(mem);
 	good(__LINE__);
@@ -1875,27 +1881,45 @@ fsck(void)
 	FSCK("-n", 0, "CLEAN\n");
 	CHECK(strstr(out, "[OLD]") == NULL);
 
-	/* A mark that says: only read it */
-	h.ro_compat = ADVFS_W64(1ULL << 40);
-	put_hdrs(&h, false);
-	spoil(ADVFS5_HDR_NEAR_POS);
-	FSCK("-n", 0, "[OLD]  ");
-	keep(bad, false);
-	refused(__LINE__, "-p", 4, "features that are not known here; nothing "
-	    "was written", bad);
-	FSCK("-n", 0, "near copy at byte 196608: wrong checksum");
-	put_hdrs(&hdr, false);
-	FSCK("-p", 1, "CLEAN: repaired\n");
-	/* Leaks do no harm there */
-	h = hdr;
+	/* A mark that is not known: nobody can say that it is clean */
 	h.ro_compat = ADVFS_W64(1ULL << 40);
 	put_hdrs(&h, true);
-	leaked();
-	keep(bad, false);
-	refused(__LINE__, "-p", 0, "not known here\nCLEAN: 1 leaks\n", bad);
-	refused(__LINE__, "-p --strict", 4, "NOT CLEAN: 1 leaks\n", bad);
+	for (k = 0; k < 3U; k++) {
+		if (k == 1U)
+			spoil(ADVFS5_HDR_NEAR_POS);
+		if (k == 2U)
+			leaked();
+		keep(bad, false);
+		refused(__LINE__, "-n", 8, "features that are not known here\n",
+		    bad);
+		CHECK(strstr(out, "NOT KNOWN: ") != NULL);
+		refused(__LINE__, "-p", 8, "NOT KNOWN: ", bad);
+		refused(__LINE__, "-y", 8, "NOT KNOWN: ", bad);
+	}
 	put_hdrs(&hdr, true);
 	FSCK("-p", 1, "CLEAN: repaired\n");
+	/* One that is only about the records of the log */
+	h = hdr;
+	h.log_incompat = ADVFS_W64(1ULL << 40);
+	put_hdrs(&h, true);
+	FSCK("-n", 0, "\nCLEAN\n");
+	keep(mem, false);
+	log_tiny("HELLO");
+	for (k = 0; k < 3U; k++) {
+		static const char *const opt[] = { "-n", "-p", "-y" };
+
+		keep(bad, false);
+		refused(__LINE__, opt[k], 8, "log: it has features that are "
+		    "not known here\n", bad);
+		CHECK(strstr(out, "NOT KNOWN: ") != NULL);
+	}
+	CHECK(run(ADVFSDB_PATH, "", "verify") == 1);
+	/* Also if the records are not what this code thinks */
+	put_log(new + B_DATA, bad + sizeof(advfs5_blk_t));
+	FSCK("-n", 8, "log: it has features that are not known here\n");
+	put_hdrs(&hdr, true);
+	log_tiny("hello");
+	FSCK("-p", 0, "the log was replayed.\nCLEAN\n");
 
 	/* One of the two blocks with the fixed cells is damaged */
 	for (k = 0; k < 2U; k++) {
@@ -1911,8 +1935,7 @@ fsck(void)
 		h.ro_compat = ADVFS_W64(1ULL << 40);
 		put_hdrs(&h, true);
 		keep(bad, false);
-		refused(__LINE__, "-p", 4, "not known here; nothing was "
-		    "written\n", bad);
+		refused(__LINE__, "-p", 8, "NOT KNOWN: ", bad);
 		put_hdrs(&hdr, true);
 		if (k == 1U)
 			leaked();
@@ -2725,10 +2748,9 @@ two_volumes(uint32_t kib)
 	bad.ro_compat = ADVFS_W64(1ULL << 40);
 	put_hdrs(&bad, true);
 	fd = fd2;
-	expect(__LINE__, run(FSCK_PATH, "-y", two), 4, "cannot be written "
-	    "again: the file system has features");
-	CHECK(strstr(out, "nothing was written") != NULL);
-	expect(__LINE__, run(FSCK_PATH, "-n", two), 4, "cannot be written");
+	expect(__LINE__, run(FSCK_PATH, "-y", two), 8, "volume 1 has features "
+	    "that are not known here\n");
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 8, "NOT KNOWN: ");
 	CHECK(strstr(out, "fsck_advfs -y") == NULL);
 	CHECK(pread(fd, after, sizeof(after), (off_t)ADVFS5_HDR_POS) ==
 	    (ssize_t)sizeof(after) &&
