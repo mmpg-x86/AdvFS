@@ -101,7 +101,11 @@ static int log5_rw(struct advfs_log5 *l, uint64_t off, void *buf, size_t len,
 
 static int log5_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
-	return log5_rw(ctx, off, buf, len, REQ_OP_READ | REQ_META);
+	int err = log5_rw(ctx, off, buf, len, REQ_OP_READ | REQ_META);
+
+	/* BLK_STS_MEDIUM and BLK_STS_PROTECTION. A device with only -EIO for
+	 * everything does not tell enough. */
+	return err == -ENODATA || err == -EILSEQ ? ADVFS5_LOG_MEDIUM : err;
 }
 
 static int log5_flush(struct advfs_log5 *l, struct advfs_volume *but)
@@ -1052,6 +1056,19 @@ static int log5_recover(struct advfs_log5 *l, struct advfs5_log_geo *g)
 	goto out;
 
 bad:
+	if (io.error) {
+		/* That can be over the next time, so there is nothing to
+		 * repair */
+		if (scan.bad_page != ADVFS5_LOG_NO_PAGE)
+			pr_err("reading page %u of the journal (byte %llu) failed with error %d\n",
+			    l->sbi->sb->s_id, scan.bad_page,
+			    log5_page_at(l, g, scan.bad_page), io.error);
+		else
+			pr_err("reading the journal failed with error %d\n",
+			    l->sbi->sb->s_id, io.error);
+		err = io.error;
+		goto out;
+	}
 	if (state == ADVFS5_LOG_IO && scan.bad_page != ADVFS5_LOG_NO_PAGE)
 		pr_err("page %u of the journal (byte %llu) cannot be read, run fsck\n",
 		    l->sbi->sb->s_id, scan.bad_page,

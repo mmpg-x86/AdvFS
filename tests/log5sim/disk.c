@@ -10,7 +10,7 @@ struct log5_scan log5_mounted;
 static int io_page(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	(void)ctx;
-	return io_read(off, buf, len);
+	return io_read(off, buf, len) ? ADVFS5_LOG_MEDIUM : 0;
 }
 
 struct advfs5_log_io *log_io(void)

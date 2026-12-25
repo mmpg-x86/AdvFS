@@ -117,6 +117,10 @@ MUTANTS = [
 		 "\tlog5_seg_put(seg);",
 		 "s.pages - first, 0, 0);"),
 	]),
+	("every error counts as a page that cannot be read", [
+		("return err == -ENODATA || err == -EILSEQ ? ADVFS5_LOG_MEDIUM : err;",
+		 "return err ? ADVFS5_LOG_MEDIUM : 0;"),
+	]),
 	("the replay works in the buffers", [
 		("\t\tr->b.data = kmalloc(l->blk_size, GFP_KERNEL);",
 		 "\t\tr->b.data = bh->b_data;"),
