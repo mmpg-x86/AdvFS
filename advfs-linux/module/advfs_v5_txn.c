@@ -1522,6 +1522,14 @@ int advfs_v5_map_set(struct txn_map *m, const struct advfs5_extent *x)
 	return map_state(m, advfs5_map_set(&m->m, &m->io, x));
 }
 
+/* See advfs5_map_move() */
+int advfs_v5_map_move(struct txn_map *m, struct advfs5_extent *x, uint64_t to)
+{
+	if (m->t->err)
+		return m->t->err;
+	return map_state(m, advfs5_map_move(&m->m, &m->io, x, to));
+}
+
 /* The last piece, or one with a length of 0. False after an error. */
 bool advfs_v5_map_last(struct txn_map *m, struct advfs5_extent *x)
 {

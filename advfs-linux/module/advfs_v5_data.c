@@ -1392,7 +1392,8 @@ static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	return sync ? generic_write_sync(iocb, done) : done;
 }
 
-int advfs_v5_set_size(struct inode *inode, loff_t size)
+/* The caller has the inode lock and invalidate_lock */
+static int v5_set_size(struct inode *inode, loff_t size)
 {
 	struct address_space *mapping = inode->i_mapping;
 	loff_t old = i_size_read(inode), disk_size;
@@ -1400,8 +1401,6 @@ int advfs_v5_set_size(struct inode *inode, loff_t size)
 	bool zeroed = false;
 	int err;
 
-	if (!S_ISREG(inode->i_mode))
-		return -EINVAL;
 	if (size == old && (vi->tiny || (!vi->uncut && !vi->map.list &&
 	    !vi->map.height && vi->disk_size == size)))
 		return 0;
@@ -1417,7 +1416,6 @@ int advfs_v5_set_size(struct inode *inode, loff_t size)
 		/* Until it has worked */
 		vi->tail = V5_TAIL_DIRTY;
 	}
-	filemap_invalidate_lock(mapping);
 	if (size > old)
 		err = iomap_zero_range(inode, old, size - old, &zeroed,
 		    V5_IOMAP, &v5_write_ops, NULL);
@@ -1425,7 +1423,7 @@ int advfs_v5_set_size(struct inode *inode, loff_t size)
 		err = iomap_truncate_page(inode, size, &zeroed, V5_IOMAP,
 		    &v5_write_ops, NULL);
 	if (err)
-		goto out;
+		return err;
 	truncate_setsize(inode, size);
 	/* The transaction sets the size, so all data up to there comes first,
 	 * and also the zeros from above: what is cut off now must not come back
@@ -1446,8 +1444,18 @@ int advfs_v5_set_size(struct inode *inode, loff_t size)
 	/* That has cut them off too */
 	if (!err && size <= old)
 		advfs_v5_forget_ahead(inode);
-out:
-	filemap_invalidate_unlock(mapping);
+	return err;
+}
+
+int advfs_v5_set_size(struct inode *inode, loff_t size)
+{
+	int err;
+
+	if (!S_ISREG(inode->i_mode))
+		return -EINVAL;
+	filemap_invalidate_lock(inode->i_mapping);
+	err = v5_set_size(inode, size);
+	filemap_invalidate_unlock(inode->i_mapping);
 	return err;
 }
 
@@ -1477,6 +1485,160 @@ static int v5_punch(struct inode *inode, loff_t pos, loff_t end, bool keep)
 	return err;
 }
 
+/* All pieces of a file from off on get another place, by so many blocks. pos is how
+ * far this is done: from off to the end, or from the end back to off. */
+struct shift {
+	struct inode	*inode;
+	uint64_t	off, by;	/* blocks */
+	bool		back;		/* to make room at off */
+	uint64_t	pos, next;
+	bool		done;
+	uint64_t	blks;		/* of the file after that */
+};
+
+static int shift_txn(struct v5_txn *t, void *arg)
+{
+	struct shift *a = arg;
+	struct inode *inode = a->inode;
+	struct super_block *sb = inode->i_sb;
+	struct v5_inode *vi = V5_I(inode);
+	const struct advfs5_cell_owner owner = file_owner(inode);
+	struct txn_map *m = NULL;
+	struct advfs5_extent x;
+	uint64_t pos = a->pos;
+	advfs5_file_t *f;
+	int64_t blks;
+	int err, n = 0;
+
+	a->blks = inode->i_blocks >> (V5_SB(sb)->blk_bits - SECTOR_SHIFT);
+	a->done = false;
+	for (; !a->done && n < PUNCH_PIECES && !advfs_v5_txn_half_full(t);
+	    n++) {
+		/* The map from before this transaction. What that has changed is
+		 * on the other side of pos. */
+		err = advfs_v5_lookup(sb, &vi->map, a->back ? pos - 1 : pos,
+		    &x);
+		if (err)
+			return err;
+		if (a->back) {
+			x.len = pos - x.off;
+			if (x.off < a->off) {
+				x.blk += a->off - x.off;
+				x.len -= a->off - x.off;
+				x.off = a->off;
+			}
+		} else {
+			x.blk += pos - x.off;
+			x.len -= pos - x.off;
+			x.off = pos;
+		}
+		if (x.vd) {
+			if (!m)
+				m = advfs_v5_txn_map(t, &vi->map, vi->cell,
+				    &owner);
+			/* It can be only a part of the piece */
+			if (!m || advfs_v5_map_move(m, &x, a->back ?
+			    x.off + a->by : x.off - a->by))
+				return -EIO;
+		}
+		pos = a->back ? x.off : x.off + x.len;
+		a->done = a->back ? pos <= a->off :
+		    pos > sb->s_maxbytes >> V5_SB(sb)->blk_bits;
+	}
+	a->next = pos;
+	if (!m)
+		return 0;
+	/* The tree can have more or fewer blocks */
+	blks = advfs_v5_map_done(m, 0);
+	f = advfs_v5_txn_file(t, inode);
+	if (!f)
+		return -EIO;
+	advfs_v5_rec_from_inode(f, inode);
+	a->blks = ADVFS_R64(f->blks);
+	return advfs_v5_txn_count(t, inode, 0, blks);
+}
+
+static void shift_done(void *arg)
+{
+	struct shift *a = arg;
+
+	set_blks(a->inode, a->blks);
+}
+
+/*
+ * Take the range out of a file, or put a hole there, and move everything behind it.
+ * The caller has the inode lock and invalidate_lock. If the file has more pieces than
+ * fit into one transaction, it can have a part of them at the new place after a crash
+ * or an error, as with other filesystems. begun is set if it must not be tried again.
+ */
+static int v5_shift(struct inode *inode, loff_t pos, loff_t len, bool insert,
+    bool *begun)
+{
+	struct super_block *sb = inode->i_sb;
+	struct address_space *mapping = inode->i_mapping;
+	struct v5_inode *vi = V5_I(inode);
+	const uint32_t bits = V5_SB(sb)->blk_bits;
+	const uint64_t last = sb->s_maxbytes >> bits;
+	const loff_t from = round_down(pos, max_t(loff_t, i_blocksize(inode),
+	    PAGE_SIZE));
+	const loff_t size = i_size_read(inode);
+	struct punch p = { .inode = inode, .off = pos >> bits,
+		.end = (pos + len) >> bits, .always = true };
+	struct shift s = { .inode = inode, .by = len >> bits, .back = insert,
+		.off = (insert ? pos : pos + len) >> bits };
+	struct advfs5_extent x;
+	int err;
+
+	/* The page cache has nothing at the old places then. This comes before the
+	 * first change, as it can fail because there is no room. */
+	err = filemap_write_and_wait_range(mapping, from, LLONG_MAX);
+	if (err)
+		return err;
+	if (insert) {
+		/* Also what was reserved behind the end has to fit. The map can go on
+		 * after the last piece, with holes. */
+		x.off = last + 1;
+		do {
+			err = advfs_v5_lookup(sb, &vi->map, x.off - 1, &x);
+			if (err)
+				return err;
+			cond_resched();
+		} while (!x.vd && x.off > s.off);
+		s.pos = x.vd ? x.off + x.len : x.off;
+		if (s.pos > s.off && s.pos + s.by > last)
+			return -EFBIG;
+		/* The new end has only zeros in front of it */
+		err = v5_set_size(inode, size + len);
+		if (err)
+			return err;
+		*begun = true;
+		/* What was behind the old end is zeros now */
+		err = filemap_write_and_wait_range(mapping, from, LLONG_MAX);
+		if (err) {
+			v5_set_size(inode, size);
+			return err;
+		}
+	} else {
+		s.pos = s.off;
+	}
+	truncate_pagecache_range(inode, from, -1);
+	if (!insert) {
+		err = v5_punch_blks(&p);
+		if (err)
+			return err;
+		*begun = true;
+	}
+	s.done = insert && s.pos <= s.off;
+	while (!err && !s.done) {
+		err = advfs_v5_run(sb, shift_txn, shift_done, &s);
+		/* Also if it has only seen holes, and has changed nothing */
+		if (!err)
+			s.pos = s.next;
+		cond_resched();
+	}
+	return err || insert ? err : v5_set_size(inode, size - len);
+}
+
 static int v5_fill_range(struct inode *inode, loff_t pos, loff_t end)
 {
 	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
@@ -1503,21 +1665,42 @@ static int v5_fill_range(struct inode *inode, loff_t pos, loff_t end)
 	return 0;
 }
 
-static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
-    loff_t len)
+/* Can the range be taken out of the file, or put into it? */
+static int v5_may_shift(struct inode *inode, int mode, loff_t pos, loff_t len)
 {
+	const loff_t size = i_size_read(inode);
+
+	if ((pos | len) & (i_blocksize(inode) - 1))
+		return -EINVAL;
+	if (mode & FALLOC_FL_COLLAPSE_RANGE)
+		return pos + len >= size ? -EINVAL : 0;
+	if (pos >= size)
+		return -EINVAL;
+	if (len > inode->i_sb->s_maxbytes - size)
+		return -EFBIG;
+	return inode_newsize_ok(inode, size + len);
+}
+
+static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
+    loff_t len, bool *begun)
+{
+	const int shift = mode & (FALLOC_FL_COLLAPSE_RANGE |
+	    FALLOC_FL_INSERT_RANGE);
 	struct inode *inode = file_inode(file);
 	struct address_space *mapping = inode->i_mapping;
 	const loff_t end = pos + len;
 	int err;
 
 	if (!S_ISREG(inode->i_mode) || mode & ~(FALLOC_FL_KEEP_SIZE |
-	    FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE))
+	    FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE |
+	    FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE))
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
 	err = advfs_v5_may_change(inode);
-	if (!err && !(mode & FALLOC_FL_KEEP_SIZE))
+	if (!err && shift)
+		err = v5_may_shift(inode, mode, pos, len);
+	else if (!err && !(mode & FALLOC_FL_KEEP_SIZE))
 		err = inode_newsize_ok(inode, max(end, i_size_read(inode)));
 	if (!err)
 		err = file_modified(file);
@@ -1526,6 +1709,13 @@ static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
 	inode_dio_wait(inode);
 	/* What the file gets now is to stay */
 	advfs_v5_cut_ahead(inode);
+	if (shift) {
+		filemap_invalidate_lock(mapping);
+		err = v5_shift(inode, pos, len, mode & FALLOC_FL_INSERT_RANGE,
+		    begun);
+		filemap_invalidate_unlock(mapping);
+		goto out;
+	}
 	if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) {
 		filemap_invalidate_lock(mapping);
 		err = v5_punch(inode, pos, end, mode & FALLOC_FL_ZERO_RANGE);
@@ -1544,14 +1734,16 @@ static long v5_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
 {
 	struct inode *inode = file_inode(file);
 	unsigned int tries = 0;
+	bool begun = false;
 	int err;
 
-	/* What was done already is no work the second time */
+	/* What was done already is no work the second time, but nothing may be moved
+	 * twice */
 	do {
-		err = v5_fallocate_once(file, mode, pos, len);
-	} while ((err == -ENOSPC && v5_flush_accepted(inode->i_sb, &tries)) ||
-	    (err == -EDQUOT && !tries++ &&
-	    advfs_v5_cut_all_ahead(inode->i_sb, inode, false)));
+		err = v5_fallocate_once(file, mode, pos, len, &begun);
+	} while (!begun && ((err == -ENOSPC &&
+	    v5_flush_accepted(inode->i_sb, &tries)) || (err == -EDQUOT &&
+	    !tries++ && advfs_v5_cut_all_ahead(inode->i_sb, inode, false))));
 	if (!err && (file->f_flags & O_DSYNC || IS_SYNC(inode)))
 		err = vfs_fsync(file, 0);
 	return err;
