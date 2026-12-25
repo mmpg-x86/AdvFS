@@ -528,6 +528,9 @@ static uint32_t area_longest(struct v5_txn *t, struct v5_vol *vol,
 	return longest;
 }
 
+/* What advfs_v5_trim_area() takes at once */
+#define TRIM_RUNS	16
+
 /* What to look for */
 struct find {
 	uint32_t	want;		/* blocks */
@@ -1601,6 +1604,68 @@ static int txn_grow(struct super_block *sb, bool cells, struct v5_set *set,
 }
 
 /*
+ * Tell the device that free blocks of an area need not keep their contents, for runs
+ * with least blocks or more from first up to end. They count as busy meanwhile, so no
+ * transaction takes them. next is where to go on, and done gets how many they were.
+ */
+int advfs_v5_trim_area(struct super_block *sb, struct v5_vol *vol, uint64_t area,
+    uint32_t first, uint32_t end, uint32_t least, uint32_t *next,
+    uint64_t *done)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const uint64_t start = area * advfs5_group_blks(vs->blk_size);
+	const uint32_t shift = vs->blk_bits - SECTOR_SHIFT;
+	struct { uint32_t from, len; } run[TRIM_RUNS];
+	struct buffer_head *bh;
+	uint32_t i, nr = 0;
+	struct v5_txn *t;
+	const void *map;
+	int err = 0;
+
+	/* Whoever finds no free blocks because of this waits for it */
+	mutex_lock(&vs->trim_lock);
+	t = txn_begin(sb);
+	map = t->err ? NULL : area_map(t, vol, area, &bh);
+	while (map && first < end && nr < TRIM_RUNS) {
+		run[nr].from = advfs5_bits_next(map, vs->blk_size, first,
+		    false);
+		if (run[nr].from >= end) {
+			first = end;
+			break;
+		}
+		first = min(end, advfs5_bits_next(map, vs->blk_size,
+		    run[nr].from, true));
+		run[nr].len = first - run[nr].from;
+		if (run[nr].len >= least)
+			nr++;
+	}
+	if (map)
+		brelse(bh);
+	for (i = 0; i < nr && !err; i++)
+		err = busy_add(vol, vs->blk_size, start + run[i].from,
+		    run[i].len, true);
+	if (err)
+		nr = i - 1;	/* the last one stays busy, see busy_add() */
+	WRITE_ONCE(vs->trims, vs->trims + 1);
+	err = txn_end(t, err, NULL, NULL);
+
+	for (i = 0; i < nr; i++) {
+		if (!err)
+			err = blkdev_issue_discard(vol->bdev,
+			    (start + run[i].from) << shift,
+			    (sector_t)run[i].len << shift, GFP_NOFS);
+		if (!err)
+			*done += run[i].len;
+		busy_add(vol, vs->blk_size, start + run[i].from, run[i].len,
+		    false);
+	}
+	WRITE_ONCE(vs->trims, vs->trims + 1);
+	mutex_unlock(&vs->trim_lock);
+	*next = first;
+	return err;
+}
+
+/*
  * Run fn in a transaction, and commit it if fn returns 0 and nothing else has
  * failed. fn can run more than once, each time from the start. done, if it is not
  * NULL, runs when it has worked and before any other transaction, and changes what
@@ -1613,15 +1678,19 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 	struct v5_set *set;
 	struct v5_quota *quota;
 	struct v5_txn *t;
-	bool cells, keep, waited = false;
+	bool cells, keep, waited = false, held = false;
+	unsigned int trims;
 	uint64_t pos;
 	int err;
 
 	if (!vs->txn)
 		return -EROFS;
 	for (;;) {
-		if (advfs_v5_shut_down(sb))
-			return -EIO;
+		if (advfs_v5_shut_down(sb)) {
+			err = -EIO;
+			break;
+		}
+		trims = READ_ONCE(vs->trims);
 		t = txn_begin(sb);
 		err = fn(t, arg);
 		if (!err)
@@ -1638,14 +1707,23 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 		else if (err == -EAGAIN && quota)
 			err = advfs_v5_quota_grow(sb, quota, pos, keep);
 		else if (err != -ENOSPC)
-			return err;
-		if (err == -ENOSPC && !waited && any_busy(vs)) {
+			break;
+		if (err == -ENOSPC && !held && (trims % 2 ||
+		    READ_ONCE(vs->trims) != trims)) {
+			/* Without the blocks that advfs_v5_trim_area() had */
+			mutex_lock(&vs->trim_lock);
+			held = true;
+			err = 0;
+		} else if (err == -ENOSPC && !waited && any_busy(vs)) {
 			waited = true;
 			err = advfs_log5_reclaim(&vs->log);
 		}
 		if (err)
-			return err;
+			break;
 	}
+	if (held)
+		mutex_unlock(&vs->trim_lock);
+	return err;
 }
 
 /* The device can be made read-only after this, so nothing may be left for later */

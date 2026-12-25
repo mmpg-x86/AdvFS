@@ -129,6 +129,9 @@ struct v5_sb {
 	struct mutex		ahead_lock;	/* one thread takes them back */
 	unsigned int		ahead_cuts;	/* how often that was done */
 	struct mutex		flush_lock;	/* one thread writes it */
+	struct mutex		trim_lock;	/* before txn_lock */
+	unsigned int		trims;		/* odd: some free blocks are
+						 * busy because of that */
 	bool			unknown;	/* records in fixed cells */
 	bool			vols_change;	/* a volume is being added or
 						 * removed */
@@ -253,6 +256,9 @@ typedef int (*advfs_v5_txn_fn)(struct v5_txn *t, void *arg);
 typedef void (*advfs_v5_done_fn)(void *arg);
 
 /* Run fn as a transaction, and then done. fn can run more than once. */
+int advfs_v5_trim_area(struct super_block *sb, struct v5_vol *vol, uint64_t area,
+    uint32_t first, uint32_t end, uint32_t least, uint32_t *next,
+    uint64_t *done);
 int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg);
 int advfs_v5_txn_init(struct super_block *sb);

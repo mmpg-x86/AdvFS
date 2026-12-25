@@ -1124,6 +1124,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&vs->lock);
 	mutex_init(&vs->txn_lock);
 	mutex_init(&vs->flush_lock);
+	mutex_init(&vs->trim_lock);
 	spin_lock_init(&vs->acc_lock);
 	INIT_LIST_HEAD(&vs->acc_list);
 	INIT_LIST_HEAD(&vs->ahead);

@@ -453,12 +453,84 @@ static long v5_ioctl_defrag(struct file *file,
 	return copy_to_user(uinfo, &info, sizeof(info)) ? -EFAULT : err;
 }
 
+/* Offsets count the bytes of all volumes, one after the other */
+static int v5_ioctl_trim(struct file *file, struct fstrim_range __user *arg)
+{
+	struct v5_sb *vs = V5_SB(file_inode(file)->i_sb);
+	const uint32_t bits = advfs5_group_blks(vs->blk_size);
+	uint64_t start, end, base = 0, trimmed = 0;
+	struct fstrim_range range;
+	bool any = false;
+	uint32_t vd;
+	int err;
+
+	if (copy_from_user(&range, arg, sizeof(range)))
+		return -EFAULT;
+	if (!vs->txn)
+		return -EROFS;
+	if (range.len < vs->blk_size)
+		return -EINVAL;
+	start = DIV64_U64_ROUND_UP(range.start, vs->blk_size);
+	if (check_add_overflow(range.start, range.len, &end))
+		end = U64_MAX;
+	end >>= vs->blk_bits;
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+	/* Blocks that were freed not long ago are free for this too then */
+	err = advfs_log5_reclaim(&vs->log);
+	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++) {
+		struct v5_vol *vol = vs->vol[vd];
+		uint64_t from, to, least;
+
+		if (!vol)
+			continue;
+		from = max(start, base) - base;
+		to = min(end > base ? end - base : 0, vol->nblk);
+		base += vol->nblk;
+		if (!bdev_max_discard_sectors(vol->bdev))
+			continue;
+		any = true;
+		least = max_t(uint64_t, range.minlen,
+		    bdev_discard_granularity(vol->bdev));
+		least = (least >> vs->blk_bits) + !!(least &
+		    (vs->blk_size - 1));
+		while (from < to && least <= bits && !err) {
+			uint32_t first;
+			const uint64_t area = div_u64_rem(from, bits, &first);
+
+			if (fatal_signal_pending(current)) {
+				err = -EINTR;
+				break;
+			}
+			cond_resched();
+			err = advfs_v5_trim_area(file_inode(file)->i_sb, vol,
+			    area, first, min_t(uint64_t, bits,
+			    to - area * bits), least, &first, &trimmed);
+			from = area * bits + first;
+		}
+	}
+	mnt_drop_write_file(file);
+	if (!err && !any)
+		err = -EOPNOTSUPP;
+	else if (!err && start >= base)
+		err = -EINVAL;
+	range.len = trimmed << vs->blk_bits;
+	if (!err && copy_to_user(arg, &range, sizeof(range)))
+		err = -EFAULT;
+	return err;
+}
+
 long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
 	case ADVFS_IOC_DEFRAG:
 		return v5_ioctl_defrag(file,
 		    (struct advfs_defrag_info __user *)arg);
+	case FITRIM:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		return v5_ioctl_trim(file, (struct fstrim_range __user *)arg);
 	case ADVFS_IOC_GOINGDOWN:
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;

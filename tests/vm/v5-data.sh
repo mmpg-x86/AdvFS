@@ -753,6 +753,92 @@ P
 	done
 }
 
+# The device gets to know which blocks are free, also while others write
+trim() {	# block size
+	mkfs $1 $(($1 > 16 ? 600 : 200))
+	mnt rw || { fail "trim $1: no mount"; return; }
+	cat > /tmp/trim.py <<'P'
+import errno, fcntl, os, random, struct, sys, time
+mnt, bs, image = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+def trim(start=0, size=(1 << 64) - 1, least=0):
+    fd = os.open(mnt, os.O_RDONLY)
+    try:
+        r = fcntl.ioctl(fd, 0xc0185879, struct.pack("3Q", start, size, least))
+    finally:
+        os.close(fd)
+    return struct.unpack("3Q", r)[1]
+def used():
+    return os.stat(image).st_blocks * 512
+def fails(want, *a):
+    try:
+        trim(*a)
+    except OSError as e:
+        if e.errno == want:
+            return
+        raise
+    sys.exit(f"no error {errno.errorcode[want]}")
+st = os.statvfs(mnt)
+free, total = st.f_bfree * bs, st.f_blocks * bs
+keep = random.Random(1).randbytes(8 << 20)
+with open(f"{mnt}/keep", "wb") as f:
+    f.write(keep)
+with open(f"{mnt}/gone", "wb") as f:
+    f.write(random.Random(2).randbytes(64 << 20))
+os.sync()
+os.unlink(f"{mnt}/gone")
+os.sync()
+time.sleep(1)
+before = used()
+n = trim()
+if n < free - (16 << 20) or n > free or used() > before - (48 << 20):
+    sys.exit(f"{n} bytes, {used()} are used and before {before}")
+if trim(least=total) != 0 or not 0 < trim(total // 2, 16 << 20) <= 16 << 20:
+    sys.exit("other lengths")
+fails(errno.EINVAL, total * 2)
+fails(errno.EINVAL, 0, bs - 1)
+open("/proc/sys/vm/drop_caches", "w").write("3")
+if open(f"{mnt}/keep", "rb").read() != keep:
+    sys.exit("other contents")
+# Little space, and all the time some of it is on its way
+fd = os.open(f"{mnt}/fill", os.O_RDWR | os.O_CREAT)
+while os.statvfs(mnt).f_bavail * bs > 24 << 20:
+    os.posix_fallocate(fd, os.fstat(fd).st_size, 4 << 20)
+os.sync()
+end, kids = time.time() + 10, []
+for k in range(4):
+    kids.append(os.fork())
+    if kids[-1]:
+        continue
+    try:
+        r, i = random.Random(k), 0
+        while time.time() < end:
+            i += 1
+            data = r.randbytes(bs) * r.randrange(1, (4 << 20) // bs)
+            fd = os.open(f"{mnt}/w{k}", os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+            os.write(fd, data)
+            os.fsync(fd)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            if os.pread(fd, len(data), 0) != data:
+                raise ValueError("other contents")
+            os.close(fd)
+        os._exit(0)
+    except BaseException as e:
+        print("trim:", k, i, repr(e))
+        sys.stdout.flush()
+        os._exit(1)
+n = 0
+while time.time() < end:
+    trim()
+    n += 1
+if any([os.waitpid(k, 0)[1] for k in kids]):
+    sys.exit("a process failed")
+print(f"{n} times with others")
+P
+	python3 /tmp/trim.py $M $(($1 * 1024)) $I || fail "trim $1"
+	umount $M
+	check "trim $1"
+}
+
 stress() {	# block size, seed
 	local d=/xfstests/ltp ops i
 	[ -x $d/fsx ] && [ -x $d/fsstress ] || return 0
@@ -822,6 +908,7 @@ for bs in ${V5_BLOCKS:-4 16 64}; do
 	small $bs
 	ahead $bs
 	together $bs
+	trim $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do
 		for how in end flush crash; do
 			data $bs $seed ${V5_OPS:-1500} $how
