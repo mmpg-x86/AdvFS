@@ -1294,6 +1294,83 @@ test_cut_shared(void)
 }
 
 /*
+ * A map from make_long() with a damaged extent.  The repair leaves out what is
+ * behind it, so the next run can find an old mcell that has more than the new
+ * map, but cannot be put back.
+ */
+static void
+test_cut_damaged(void)
+{
+	static const char *const names[] = { "long" };
+	static const uint32_t tags[] = { 10 };
+	/* All mcells on one page but the first, on two, and all on one */
+	static const uint32_t pages[][2] = { { 3, 3 }, { 3, 4 },
+	    { PAGE, PAGE } };
+	/* The mcell, its extent, and the page it gets.  0: also no block */
+	static const uint32_t bad[][3] = { { 2, 3, 0 }, { 7, 2, 0 },
+	    { 3, 0, 1 } };
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t j, k, n, i, at;
+	bool hit;
+	int rc;
+
+	for (j = 0; j < 9; j++) {
+		k = j / 3U;
+		i = j % 3U;
+		printf("== the repair of a damaged map ends half way, %u\n",
+		    j);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
+		    "", true);
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+		rc |= make_long(&dom, 0, 10, pages[k]);
+		at = pages[k][bad[i][0] % 2U];
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, at, &pg);
+		xx = advfs_rec_find(&pg.bsMCA[4U + bad[i][0]],
+		    ADVFS_BSR_XTRA_XTNTS, sizeof(*xx), NULL);
+		CHECK(xx != NULL);
+		if (xx == NULL)
+			return;
+		xx->bsXA[bad[i][1]].bfPage = ADVFS_W32(bad[i][2]);
+		if (bad[i][2] == 0)
+			xx->bsXA[bad[i][1]].vdBlk = 0;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, at, &pg);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp d.img good.img") == 0);
+		CHECK(fsck("-y good.img") == 1);
+		CHECK(strstr(out, "out of order") != NULL);
+		CHECK(fsck("--strict good.img") == 0);
+		CHECK(sh("rm -rf q0 && mkdir q0") == 0);
+		CHECK(fsck("-S q0 good.img") == 0);
+		for (n = 1, hit = true; hit && n < 200; n++) {
+			CHECK(sh("cp d.img w.img") == 0);
+			rc = fault("FAULT_WRITE", n, "-y w.img", &hit);
+			CHECK(rc == (hit ? 99 : 1));
+			rc = fsck("-y w.img");
+			/* This mcell alone looks valid, so if the mcells in
+			 * front of it are gone, nothing says that it is the
+			 * damaged one: a known limit */
+			if (j == 5U && rc == 4) {
+				CHECK(strstr(out, "leaves out mcell") != NULL);
+				continue;
+			}
+			CHECK(rc <= 1);
+			CHECK(fsck("--strict w.img") == 0);
+			CHECK(sh("rm -rf q1 && mkdir q1") == 0);
+			CHECK(fsck("-S q1 w.img") == 0);
+			CHECK(sh("diff -r q0 q1") == 0);
+		}
+		CHECK(n > 3 && n < 200);
+	}
+}
+
+/*
  * A directory with a hole, and with a map from make_long().  The safe repairs
  * close the hole, so all behind it gets another place in the map.  If they end
  * half way they must be able to go on, without a repair that is not safe.
@@ -2619,6 +2696,7 @@ main(void)
 	test_faults();
 	test_cut();
 	test_cut_shared();
+	test_cut_damaged();
 	test_cut_dir();
 
 	printf("== a volume of version 5\n");

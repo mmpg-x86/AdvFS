@@ -4483,6 +4483,77 @@ pages_wrong(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
 }
 
 /*
+ * Whether block blk2 has a copy of the metadata in blk from before a repair.  A
+ * file can have such blocks in a damaged map, and gets a copy of all of them.
+ * Then the repair goes on and changes a BMT page or a bitmap.
+ */
+static bool
+meta_copy(struct ck *ck, uint32_t vd, uint32_t blk, uint32_t vd2, uint32_t blk2)
+{
+	const struct volst *s = vol_st(ck, vd);
+	uint32_t w[ADVFS_PGSZ / 4U], w2[ADVFS_PGSZ / 4U];
+	uint32_t i, same = 0, other = 0;
+	advfs_bmt_page_t pg, pg2;
+
+	if (s == NULL || blk >= s->pgs || !bit_get(s->rsv, blk) ||
+	    advfs_dom_read(ck->dom, vd, blk, &pg) != ADVFS_E_OK ||
+	    advfs_dom_read(ck->dom, vd2, blk2, &pg2) != ADVFS_E_OK)
+		return false;
+	if (advfs_bmt_page_validate(&pg) == ADVFS_E_OK &&
+	    advfs_bmt_page_validate(&pg2) == ADVFS_E_OK &&
+	    pg.pageId == pg2.pageId && pg.megaVersion == pg2.megaVersion)
+		return true;
+	/* The others do not say what they are.  Data that has nothing to do
+	 * with the metadata has none of its numbers at the same place. */
+	memcpy(w, &pg, sizeof(w));
+	memcpy(w2, &pg2, sizeof(w2));
+	for (i = 0; i < ADVFS_PGSZ / 4U; i++) {
+		if (w[i] != w2[i])
+			other++;
+		else if (w[i] != 0)
+			same++;
+	}
+	return same >= 16U && same / 4U > other;
+}
+
+/* Whether the map has the same data as these n extents of an mcell, which end
+ * at page end */
+static bool
+extents_same(struct ck *ck, const advfs_file_t *f, uint32_t vd,
+    const advfs_extent_t *x, uint32_t n, uint32_t end)
+{
+	const bool dir = ck->tag[f->tag.num].state == T_DIR;
+	uint32_t i, page, next, vd2, blk, b;
+	const struct volst *s;
+	bool hole;
+
+	for (i = 0; i < n; i++) {
+		page = ADVFS_R32(x[i].bfPage);
+		b = ADVFS_R32(x[i].vdBlk);
+		hole = b == ADVFS_XTNT_TERM || b == ADVFS_PERM_HOLE_START;
+		next = i + 1U < n ? ADVFS_R32(x[i + 1U].bfPage) : end;
+		if (next < page || next > end)
+			return false;
+		for (; page < next; page++, b += !hole) {
+			if (!advfs_map_find(&f->map, page, &vd2, &blk)) {
+				if (!hole)
+					return false;
+				if (page >= f->map.npages)
+					break;
+				continue;
+			}
+			s = vol_st(ck, vd2);
+			if (hole ? s == NULL || blk >= s->pgs ||
+			    !bit_get(s->rsv, blk) :
+			    !advfs_dom_same(ck->dom, vd2, blk, vd, b, !dir) &&
+			    !meta_copy(ck, vd2, blk, vd, b))
+				return false;
+		}
+	}
+	return true;
+}
+
+/*
  * Whether the map has the same data for all pages of the mcell, only in other
  * blocks.  An interrupted separation of shared blocks leaves such an mcell: it
  * leads to the copies, but nothing leads to it yet.  The file loses nothing
@@ -4498,12 +4569,10 @@ static bool
 pages_same(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
     bool known)
 {
-	const bool dir = ck->tag[f->tag.num].state == T_DIR;
-	uint32_t i, n, len, page, end, next, vd, blk, b;
+	uint32_t n, len, end, b;
 	const advfs_xtra_xt_t *xx;
 	const struct volst *s;
 	advfs_bmt_page_t pg;
-	bool hole;
 
 	if (cell_read(ck, &x->ref, &pg) != ADVFS_E_OK)
 		return false;
@@ -4530,30 +4599,69 @@ pages_same(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
 		    !bit_get(s->used, b); b++)
 			end++;
 	}
-	if (end > f->map.npages)
+	return end <= f->map.npages &&
+	    extents_same(ck, f, x->ref.vd, xx->bsXA, n, end);
+}
+
+/*
+ * Whether the mcell is damaged, and the map has all that can be read of it.
+ * The repair of such a map leaves out what is behind the damage, and if it is
+ * interrupted, then the old mcell still is there.  It cannot be put back: the
+ * map would only be damaged again.
+ */
+static bool
+cell_damaged(struct ck *ck, const advfs_file_t *f, const struct xtra *x)
+{
+	const struct volst *s = vol_st(ck, x->ref.vd);
+	bool hole, wrong, bad = false, some = false;
+	uint32_t i, n, len, page, end, blk;
+	const advfs_xtra_xt_t *xx;
+	const advfs_mcell_t *mc;
+	advfs_bmt_page_t pg;
+
+	if (s == NULL || cell_read(ck, &x->ref, &pg) != ADVFS_E_OK)
 		return false;
+	mc = &pg.bsMCA[x->ref.cell];
+	xx = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA), &len);
+	if (xx == NULL)
+		return false;
+	n = (len - (uint32_t)offsetof(advfs_xtra_xt_t, bsXA)) /
+	    (uint32_t)sizeof(advfs_extent_t);
+	if (n > ADVFS_R16(xx->xCnt))
+		n = ADVFS_R16(xx->xCnt);
 	for (i = 0; i < n; i++) {
 		page = ADVFS_R32(xx->bsXA[i].bfPage);
-		b = ADVFS_R32(xx->bsXA[i].vdBlk);
-		hole = b == ADVFS_XTNT_TERM || b == ADVFS_PERM_HOLE_START;
-		next = i + 1U < n ? ADVFS_R32(xx->bsXA[i + 1U].bfPage) : end;
-		if (next < page || next > end)
-			return false;
-		for (; page < next; page++, b += !hole) {
-			if (!advfs_map_find(&f->map, page, &vd, &blk)) {
-				if (!hole)
-					return false;
-				continue;
-			}
-			s = vol_st(ck, vd);
-			if (hole ? s == NULL || blk >= s->pgs ||
-			    !bit_get(s->rsv, blk) :
-			    !advfs_dom_same(ck->dom, vd, blk, x->ref.vd, b,
-			    !dir))
-				return false;
+		blk = ADVFS_R32(xx->bsXA[i].vdBlk);
+		hole = blk == ADVFS_XTNT_TERM || blk == ADVFS_PERM_HOLE_START;
+		wrong = !hole && blk >= s->pgs;
+		end = page + 1U;
+		if (i + 1U < n) {
+			end = ADVFS_R32(xx->bsXA[i + 1U].bfPage);
+			/* Nothing behind that is in the map.  It can be this
+			 * page that is damaged, or the next one, so the extent
+			 * has no known end. */
+			if (end <= page)
+				break;
+			/* If only the block is wrong, the map goes on */
+			wrong = wrong || (!hole && end - page > s->pgs - blk);
+			if (!hole && !wrong && i + 2U < n &&
+			    ADVFS_R32(xx->bsXA[i + 2U].bfPage) <= end)
+				end = page + 1U;
+		} else if (!hole && ADVFS_R16(mc->nextVdIndex) == 0 &&
+		    mc->nextMCId.page == 0 && mc->nextMCId.cell == 0) {
+			break;
 		}
+		bad = bad || wrong;
+		if (hole || wrong)
+			continue;
+		if (!extents_same(ck, f, x->ref.vd, &xx->bsXA[i], 1, end))
+			return false;
+		some = true;
 	}
-	return true;
+	/* If nothing can be read, the map has to end there */
+	return (bad || i < n) && (some || f->map.npages ==
+	    ADVFS_R32(xx->bsXA[0].bfPage));
 }
 
 /*
@@ -4900,6 +5008,19 @@ check_missed(struct ck *ck, bool old, bool keep)
 			continue;
 		}
 		missed = cell_missed(ck, &f, &x->ref, &hole, &moved);
+		if ((missed || moved) && cell_damaged(ck, &f, x)) {
+			if (!old && ck->opt->left_out != NULL)
+				ck->opt->left_out(ck->opt->arg, x->num);
+			if (old && prob(ck, keep ? NOFIX : RISK, "tag %u: "
+			    "mcell %u.%u on volume %u is damaged, and its "
+			    "extent map has all that can be read of it",
+			    x->num, x->ref.page, x->ref.cell, x->ref.vd))
+				done(ck, ADVFS_E_OK, "");  /* it is freed */
+			else
+				keep = keep || old;
+			advfs_file_close(&f);
+			continue;
+		}
 		if ((!missed && !moved) || dir_whole(ck, &f, x) ||
 		    !left_pieces(ck, x, &piece, &npiece)) {
 			advfs_file_close(&f);
