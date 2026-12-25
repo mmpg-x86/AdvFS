@@ -2960,6 +2960,23 @@ ring(void)
 	return (off_t)(ADVFS_R64(hdr.log_blk) * bs + ADVFS_R32(hdr.align_size));
 }
 
+/* And nobody knows if there are leaks */
+static void
+file_short_half(void)
+{
+	file_short();
+	half(bitmap);
+}
+
+/* The record of the directory of a fileset, with a leak */
+static void
+files_short(void)
+{
+	IN_CELL(C_FSET, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) + 2U));
+	leaked();
+}
+
 /* Errors in files and folders that can be there together */
 static void
 spoil_files(void)
@@ -3035,7 +3052,7 @@ files_test(void)
 	static void (*const lose[])(void) = {
 		root_file, folder_file, folder_link, file_link, file_fifo,
 		link_file,
-		folder_short, file_short,
+		folder_short, file_short, file_short_half, files_short,
 	};
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
 	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);

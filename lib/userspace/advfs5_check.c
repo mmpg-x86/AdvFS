@@ -88,6 +88,8 @@ struct check {
 	uint32_t	 bits;		/* in a block of the bitmap */
 	bool		 is_short;	/* by its record a file should have more
 					 * blocks than it has */
+	bool		 no_bits;	/* a part of a bitmap cannot be read, so
+					 * its leaks are not known */
 	advfs5_fix_t	*fix;		/* or NULL */
 };
 
@@ -493,6 +495,8 @@ meta_file(struct check *ck, const advfs5_cell_t *c, uint64_t addr,
 	}
 	n = mark_map(ck, map, who);
 	if (ADVFS_R64(f->blks) != n) {
+		if (ADVFS_R64(f->blks) > n)
+			ck->is_short = true;
 		say_it(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64,
 		    who, n, ADVFS_R64(f->blks));
 		if (addr != 0)
@@ -1957,6 +1961,7 @@ check_bitmap(struct check *ck, uint32_t vd, const advfs5_map_t *map,
 	struct wrong w = { 0, 0 };
 	advfs5_area_t a;
 	uint32_t flags;
+	enum got got;
 	uint64_t i;
 
 	if (buf == NULL) {
@@ -1969,7 +1974,10 @@ check_bitmap(struct check *ck, uint32_t vd, const advfs5_map_t *map,
 			    ADVFS5_FIXED_SUMMARY, ADVFS5_SUM_BLK(0) + i / per,
 			    buf, who) == GOT_IT ? (const void *)(buf +
 			    sizeof(advfs5_blk_t)) : NULL;
-		if (bits_block(ck, map, vd, i, &a, who) == GOT_ERROR) {
+		got = bits_block(ck, map, vd, i, &a, who);
+		if (got != GOT_IT)
+			ck->no_bits = true;
+		if (got == GOT_ERROR) {
 			wrong_end(ck, &w, vd, i * ck->bits);
 			continue;
 		}
@@ -2614,6 +2622,9 @@ check_all(struct check *ck, uint8_t *fixed[])
 	if (ck->is_short && ck->res->nleak > 0)
 		err(ck, "files have fewer blocks than they should have, and "
 		    "blocks that nothing leads to can be theirs");
+	else if (ck->is_short && ck->no_bits)
+		err(ck, "files have fewer blocks than they should have, and "
+		    "with a damaged bitmap nobody knows which are theirs");
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		if (ck->fix != NULL && ck->rc == ADVFS_E_OK &&
 		    ck->res->nerr == 0 && !ck->res->missing &&
