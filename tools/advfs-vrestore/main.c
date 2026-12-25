@@ -786,6 +786,7 @@ got_data(const advfs_vd_event_t *ev)
 {
 	size_t done = 0;
 	ssize_t n;
+	bool stop;
 
 	while (g.out >= 0 && done < ev->len) {
 		n = pwrite(g.out, ev->data + done, ev->len - done,
@@ -795,12 +796,15 @@ got_data(const advfs_vd_event_t *ev)
 		if (n <= 0) {
 			if (n == 0)
 				errno = ENOSPC;
-			bad(last_path(g.prop_file), "%s", strerror(errno));
+			bad(last_path(g.prop_file), "not complete: %s",
+			    strerror(errno));
+			g.nfile--;
 			/* No other file would do better */
-			if (errno != EFBIG && errno != EINVAL)
-				return 1;
+			stop = errno != EFBIG && errno != EINVAL;
 			close(g.out);
 			g.out = -1;
+			if (stop)
+				return 1;
 			break;
 		}
 		done += (size_t)n;
@@ -972,7 +976,7 @@ summary(const advfs_vd_info_t *in, int rc)
 			fprintf(stderr, "Quotas were left out.\n");
 	}
 	fprintf(stderr, "%u files %s, %u problems%s\n", g.nfile, g.extract ?
-	    "copied" : "found", g.nbad + in->nbad, rc > 0 ?
+	    "copied" : "found", g.nbad + in->nbad, rc != 0 ?
 	    ", stopped early" : "");
 }
 
@@ -1084,8 +1088,13 @@ main(int argc, char **argv)
 			return 2;
 	}
 	rc = advfs_vdump_read(vd, event, NULL);
-	if (g.out >= 0)
+	if (g.out >= 0) {
+		if (rc != 0) {
+			bad(last_path(g.prop_file), "not complete");
+			g.nfile--;
+		}
 		close(g.out);
+	}
 	plan();
 	list_dirs();
 	if (g.extract)
