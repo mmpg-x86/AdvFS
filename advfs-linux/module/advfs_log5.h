@@ -46,6 +46,7 @@ struct advfs_log5 {
 	uint32_t		blk_size;
 	struct advfs_volume	*vol;		/* that has it */
 	uint64_t		start, end;	/* there, in bytes */
+	struct advfs5_log_geo	geo;
 
 	/* For everything below. Can be held during a wait for a write, but
 	 * end_io functions do not take it. */
@@ -111,6 +112,10 @@ struct advfs_log5_free {
 int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
     const uint8_t uuid[16], struct advfs_volume *vol, uint64_t start,
     uint64_t len, uint32_t unit, uint32_t blk_size, bool read_only);
+
+/* After it was opened read-only: write what was in it, and begin a new epoch.
+ * Others can read the blocks meanwhile. After an error it is still read-only. */
+int advfs_log5_make_writable(struct advfs_log5 *l);
 
 /* Everything goes to its place, and the log is marked clean */
 int advfs_log5_close(struct advfs_log5 *l);

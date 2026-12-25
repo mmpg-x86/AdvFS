@@ -118,12 +118,14 @@ struct v5_sb {
 	bool			log_open;
 	bool			down;		/* no reads any more */
 	bool			norecovery;
+	bool			experimental;
 	/* How many blocks can the maps of files need for data that is in the
 	 * page cache, or on its way to the device? At most that. */
 	atomic64_t		accepted;
 	spinlock_t		acc_lock;
 	struct list_head	acc_list;	/* the files with this data */
 	struct mutex		flush_lock;	/* one thread writes it */
+	bool			unknown;	/* records in fixed cells */
 	bool			vols_change;	/* a volume is being added or
 						 * removed */
 	char			*volume_paths;

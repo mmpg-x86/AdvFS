@@ -278,8 +278,11 @@ mounts() {	# block size
 	check "$1: remounted"
 	mount -o remount,rw $M || fail "$1: remount,rw"
 	umount $M
-	mount -t advfs "$V" $M
-	mount -o remount,rw $M 2>/dev/null && fail "$1: writable after ro"
+	mount -t advfs -o ro "$V" $M
+	mount -i -o remount,rw $M 2>/dev/null &&
+	    fail "$1: writable without experimental"
+	mount -i -o remount,rw,experimental $M && touch $M/new && rm $M/new ||
+	    fail "$1: not writable after ro"
 	umount $M
 	sync
 	for pos in 196608 $far; do
@@ -304,6 +307,59 @@ quiet() {	# block size
 	mount -o remount,rw $M && touch $M/d/new || fail "quiet $1: remount,rw"
 	umount $M
 	check "quiet $1, mounted again"
+}
+
+# A read-only mount gets writable for the first time, after a crash, while others
+# read what was only in the journal
+later() {	# block size
+	local a i n r
+	mkfs $1
+	mnt rw || { fail "later $1: no mount"; return; }
+	mkdir $M/d{1..20}
+	for i in {1..400}; do echo "file $i" > $M/d$((i % 20 + 1))/f$i; done
+	head -c 5000000 /dev/urandom > $M/long
+	python3 - $M <<'P'
+import fcntl, os, struct, sys
+m = sys.argv[1]
+os.sync()
+# Files that have to be deleted, and a crash after they are durable
+fd = [os.open(f"{m}/d1/gone{i}", os.O_CREAT | os.O_RDWR) for i in range(50)]
+for i, f in enumerate(fd):
+    os.write(f, bytes(20000))
+    os.fsync(f)
+    os.unlink(f"{m}/d1/gone{i}")
+d = os.open(m, os.O_RDONLY)
+os.fsync(d)
+fcntl.ioctl(d, 0x8004587D, struct.pack("I", 2))
+P
+	umount $M
+	mnt ro || { fail "later $1: read-only"; return; }
+	a=$(find $M -type f -exec sha256sum {} + | sort | sha256sum)
+	n=$(df --output=iused $M | tail -n 1)
+	for r in 1 2 3; do
+		( for i in {1..15}; do
+			echo 3 > /proc/sys/vm/drop_caches
+			[ "$a" = "$(find $M -type f -exec sha256sum {} + | sort |
+			    sha256sum)" ] || echo "reader $r, round $i"
+		done > /tmp/reader$r 2>&1 ) &
+	done
+	sleep 1
+	mount -o remount,rw $M || fail "later $1: remount,rw"
+	[ $((n - 50)) = $(($(df --output=iused $M | tail -n 1))) ] ||
+	    fail "later $1: files are not deleted"
+	wait
+	cat /tmp/reader[123]
+	[ ! -s /tmp/reader1 ] && [ ! -s /tmp/reader2 ] && [ ! -s /tmp/reader3 ] ||
+	    fail "later $1: other contents"
+	[ "$a" = "$(find $M -type f -exec sha256sum {} + | sort | sha256sum)" ] ||
+	    fail "later $1: other contents after it"
+	for i in {1..300}; do echo more > $M/d3/m$i; done
+	rm $M/d2/f*
+	umount $M
+	check "later $1"
+	mnt ro && [ "$(cat $M/d3/m*)" = "$(yes more | head -300)" ] ||
+	    fail "later $1: lost files"
+	umount $M
 }
 
 # mkfs <KiB of a block> [MiB]: V is a device with a new filesystem
@@ -474,6 +530,7 @@ for bs in 4 16 64; do
 	check "$bs: new"
 	mounts $bs
 	[ $bs != 4 ] || quiet $bs
+	later $bs
 	large $bs
 	full $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do

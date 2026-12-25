@@ -162,11 +162,8 @@ static int v5_fixed_cell(struct super_block *sb, uint32_t vd, uint32_t n,
 		advfs_err(sb, "volume %u has records that this module does not know\n",
 		    vd);
 		err = -EINVAL;
-	} else if (!err && !sb_rdonly(sb) &&
-	    advfs5_cell_access(c) != ADVFS5_READ_WRITE) {
-		advfs_err(sb, "volume %u has records that this module does not know, so it can only be mounted read-only\n",
-		    vd);
-		err = -EROFS;
+	} else if (!err && advfs5_cell_access(c) != ADVFS5_READ_WRITE) {
+		V5_SB(sb)->unknown = true;	/* for v5_begin_write() */
 	}
 	return err;
 }
@@ -239,7 +236,9 @@ out:
 				brelse(bh[i]);
 		return err;
 	}
+	/* Both can be there from a try that failed later */
 	brelse(vol->fixed);
+	brelse(vol->fixed_copy);
 	vol->fixed = bh[0];
 	vol->fixed_copy = bh[1];
 	return 0;
@@ -349,6 +348,8 @@ static int v5_check_volumes(struct super_block *sb, advfs5_cell_t *c)
 
 		if (advfs5_cell_access(c) == ADVFS5_REFUSE)
 			return -EINVAL;
+		if (advfs5_cell_access(c) != ADVFS5_READ_WRITE)
+			vs->unknown = true;
 		v = advfs5_cellrec_find(c, ADVFS5_CR_VOLS);
 		if (!v || ADVFS_R16(v->first) != n)
 			goto bad;
@@ -791,6 +792,8 @@ static int v5_show_options(struct seq_file *m, struct dentry *root)
 	seq_show_option(m, "fileset", V5_I(d_inode(root))->set->name);
 	if (vs->norecovery)
 		seq_puts(m, ",norecovery");
+	if (vs->experimental)
+		seq_puts(m, ",experimental");
 	if (vs->sbi.quota & QTYPE_MASK_USR)
 		seq_puts(m, ",usrquota");
 	if (vs->sbi.quota & QTYPE_MASK_GRP)
@@ -933,12 +936,35 @@ static int v5_begin_write(struct super_block *sb)
 	struct v5_sb *vs = V5_SB(sb);
 	struct v5_vol *vol = vs->vol[1];
 	uint64_t far_pos = ADVFS_R64(vs->hdr.far_pos);
+	advfs5_cell_t *c;
 	int err;
 
-	err = v5_count_all_free(sb);
+	if (vs->vols_change) {
+		advfs_err(sb, "a volume was being added or removed, which this module cannot finish yet, mount it read-only\n");
+		return -EROFS;
+	}
+	c = kmalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	err = v5_fixed_cell(sb, 1, ADVFS5_FIXED_WORK, c);
+	if (!err) {
+		vs->work_blks = v5_file_blks(sb, c);
+		err = advfs_v5_map_init(&vs->work, c);
+	}
+	kfree(c);
+	if (!err && vs->unknown) {
+		advfs_err(sb, "the metadata has records that this module does not know, so the filesystem can only be mounted read-only\n");
+		err = -EROFS;
+	}
 	if (err)
 		return err;
-	vs->free_known = true;
+	/* v5_statfs() can do that too */
+	mutex_lock(&vs->lock);
+	err = v5_count_all_free(sb);
+	vs->free_known = !err;
+	mutex_unlock(&vs->lock);
+	if (err)
+		return err;
 	err = v5_equal_hdr(sb, vol, &vs->hdr, ADVFS5_HDR_NEAR_POS);
 	if (!err && far_pos)
 		err = v5_equal_hdr(sb, vol, &vs->hdr, far_pos);
@@ -951,7 +977,38 @@ static int v5_begin_write(struct super_block *sb)
 	}
 	vs->ioend_wq = alloc_workqueue("advfs-end/%s", WQ_MEM_RECLAIM |
 	    WQ_UNBOUND, 0, sb->s_id);
-	return vs->ioend_wq ? advfs_v5_txn_init(sb) : -ENOMEM;
+	err = vs->ioend_wq ? advfs_v5_txn_init(sb) : -ENOMEM;
+	return err ? err : advfs_v5_finish_work(sb);
+}
+
+/* The first time that a read-only mount gets writable. After an error it can be
+ * tried again. */
+static int v5_get_writable(struct super_block *sb)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	int err = v5_may_write(sb);
+
+	if (!err && vs->log.read_only)
+		err = advfs_log5_make_writable(&vs->log);
+	if (err)
+		return err;
+	/* The VFS does it after that and keeps all others from writing until then,
+	 * but the end of a deletion needs it */
+	sb->s_flags &= ~SB_RDONLY;
+	err = v5_begin_write(sb);
+	if (!err)
+		return 0;
+	sb->s_flags |= SB_RDONLY;
+	/* Nothing may be written later */
+	if (vs->txn)
+		advfs_v5_stop(sb);
+	advfs_v5_txn_exit(vs);
+	if (vs->ioend_wq)
+		destroy_workqueue(vs->ioend_wq);
+	vs->ioend_wq = NULL;
+	advfs_v5_map_free(&vs->work);
+	vs->stopped = false;
+	return err;
 }
 
 static int v5_open_log(struct super_block *sb)
@@ -1010,6 +1067,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	vs->blk_bits = advfs5_hdr_blk_bits(&h);
 	vs->blk_size = 1U << vs->blk_bits;
 	vs->norecovery = opts->norecovery;
+	vs->experimental = opts->experimental;
 	vs->sbi.vols = kvcalloc(ADVFS5_MAX_VD, sizeof(*vs->sbi.vols),
 	    GFP_KERNEL);
 	if (!vs->sbi.vols)
@@ -1079,17 +1137,6 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	for (vd = 2; vd <= ADVFS5_MAX_VD && !err; vd++)
 		if (vs->vol[vd])
 			err = v5_load_volume(sb, vd, c);
-	if (!err && !sb_rdonly(sb) && vs->vols_change) {
-		advfs_err(sb, "a volume was being added or removed, which this module cannot finish yet, mount it read-only\n");
-		err = -EROFS;
-	}
-	if (!err && !sb_rdonly(sb)) {
-		err = v5_fixed_cell(sb, 1, ADVFS5_FIXED_WORK, c);
-		if (!err) {
-			vs->work_blks = v5_file_blks(sb, c);
-			err = advfs_v5_map_init(&vs->work, c);
-		}
-	}
 	if (!err)
 		err = v5_fixed_cell(sb, 1, ADVFS5_FIXED_FILESETS, c);
 	if (!err) {
@@ -1102,8 +1149,6 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	kfree(c);
 	if (!err && !sb_rdonly(sb))
 		err = v5_begin_write(sb);
-	if (!err && !sb_rdonly(sb))
-		err = advfs_v5_finish_work(sb);
 	if (err)
 		return err;
 
@@ -1123,11 +1168,14 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 {
 	const struct advfs_mount_opts *opts = fc->fs_private;
 	struct super_block *sb = fc->root->d_sb;
+	struct v5_sb *vs = V5_SB(sb);
 	int err;
 
 	/* Only the tools for quotas look at them */
 	if (opts->quota_set)
-		WRITE_ONCE(V5_SB(sb)->sbi.quota, opts->quota);
+		WRITE_ONCE(vs->sbi.quota, opts->quota);
+	if (opts->experimental)
+		vs->experimental = true;
 	if (!(fc->sb_flags_mask & SB_RDONLY))
 		return 0;
 	if (fc->sb_flags & SB_RDONLY) {
@@ -1137,13 +1185,21 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 		err = advfs_v5_shut_down(sb) ? 0 : sync_filesystem(sb);
 		return err ? err : advfs_v5_stop(sb);
 	}
-	/* What a writable mount needs is made ready only at the first one */
-	if (V5_SB(sb)->txn && !advfs_v5_shut_down(sb)) {
+	if (!sb_rdonly(sb))
+		return 0;
+	if (advfs_v5_shut_down(sb)) {
+		errorf(fc, "the journal has failed, unmount it and mount it again");
+		return -EROFS;
+	}
+	if (vs->txn) {
 		advfs_v5_go_on(sb);
 		return 0;
 	}
-	errorf(fc, "to write, unmount it and mount it again");
-	return -EROFS;
+	if (!vs->experimental) {
+		errorf(fc, "writing version 5 is not finished, the mount option experimental lets you try it");
+		return -EROFS;
+	}
+	return v5_get_writable(sb);
 }
 
 void advfs_v5_kill_sb(struct super_block *sb)
