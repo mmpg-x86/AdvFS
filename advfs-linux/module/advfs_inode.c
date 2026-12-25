@@ -2878,8 +2878,7 @@ static int advfs_xt_check(struct advfs_sb_info *sbi,
 		vol = advfs_extent_volume(sbi, e->vdIndex);
 		if (!vol || e->vdBlk <= MSFS_RESERVED_BLKS ||
 		    (uint64_t)e->vdBlk + (e[1].bfPage - e->bfPage) >
-		    (vol->total_clusters ? :
-		     bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ))
+		    (vol->total_clusters ?: advfs_vol_blks(vol)))
 			return -EUCLEAN;
 	}
 	return 0;

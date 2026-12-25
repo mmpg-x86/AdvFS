@@ -973,6 +973,7 @@ int fta_sbm_alloc_redo(struct super_block *sb, const void *rec, uint32_t len);
 int fta_sbm_alloc_undo(struct super_block *sb, const void *rec, uint32_t len);
 int fta_sbm_free_redo(struct super_block *sb, const void *rec, uint32_t len);
 int fta_sbm_free_undo(struct super_block *sb, const void *rec, uint32_t len);
+uint64_t advfs_vol_blks(const struct advfs_volume *vol);
 int advfs_sbm_init(struct advfs_volume *vol);
 void advfs_sbm_destroy_vol(struct advfs_volume *vol);
 

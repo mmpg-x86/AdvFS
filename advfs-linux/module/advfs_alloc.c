@@ -423,6 +423,19 @@ static int sbm_scan_add(struct advfs_volume *vol, uint32_t start, uint32_t end)
 	return 0;
 }
 
+/*
+ * How many blocks the volume can have. It can be formatted smaller than its
+ * device. The numbers have 32 bits on disk, and the last two are holes in an
+ * extent map.
+ */
+uint64_t advfs_vol_blks(const struct advfs_volume *vol)
+{
+	uint64_t blks = min_t(uint64_t, ADVFS_PERM_HOLE_START,
+	    (uint64_t)bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ);
+
+	return vol->vd_blk_cnt ? min_t(uint64_t, blks, vol->vd_blk_cnt) : blks;
+}
+
 int advfs_sbm_init(struct advfs_volume *vol)
 {
 	uint32_t total, cluster = 0, run_start = 0;
@@ -436,14 +449,9 @@ int advfs_sbm_init(struct advfs_volume *vol)
 	vol->total_clusters = 0;
 	atomic64_set(&vol->free_clusters, 0);
 
-	/* The bitmap has bits for more blocks than there are. A volume can
-	 * also be formatted smaller than its device. The last two numbers are
-	 * holes in an extent map. */
-	total = min3((uint64_t)bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ,
-	    (uint64_t)vol->sbm_pg_count * SBM_BITS_PG,
-	    (uint64_t)ADVFS_PERM_HOLE_START);
-	if (vol->vd_blk_cnt)
-		total = min(total, vol->vd_blk_cnt);
+	/* The bitmap has bits for more blocks than there are */
+	total = min(advfs_vol_blks(vol),
+	    (uint64_t)vol->sbm_pg_count * SBM_BITS_PG);
 
 	pg = kmalloc(sizeof(*pg), GFP_KERNEL);
 	if (!pg)

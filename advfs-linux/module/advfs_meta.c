@@ -145,15 +145,11 @@ static int meta_cell(advfs_bmt_page_t *rbmt, uint32_t cell, bool primary,
 static int meta_load(struct advfs_volume *vol, advfs_bmt_page_t *rbmt,
     uint32_t cell, struct advfs_meta_file *mf)
 {
-	uint32_t limit = (uint32_t)min_t(uint64_t, U32_MAX,
-	    bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ);
+	uint64_t limit = advfs_vol_blks(vol);
 	struct advfs_xt_map *map;
 	struct meta_xtnts mx;
 	uint32_t depth = 0, n = 0, i, cur = cell;
 	bool partial = false;
-
-	if (vol->vd_blk_cnt && vol->vd_blk_cnt < limit)
-		limit = vol->vd_blk_cnt;
 
 	map = meta_map_alloc(ADVFS_BMT_XTNTS +
 	    ADVFS_BMT_XTRA_XTNTS * ADVFS_BSPG_CELLS);
