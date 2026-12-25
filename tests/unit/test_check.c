@@ -24,6 +24,7 @@
 
 #define FIRST	10U		/* tag of the damaged file */
 #define NFILES	8U		/* files, with tags from FIRST on */
+#define FAR	(BLK + 100U * NFILES + 100U)	/* free blocks */
 #define CHAIN	NFILES		/* first mcell of the chain of FIRST */
 #define PAGE	2U		/* BMT page of all of them */
 #define ROOT_BLK 416U		/* root directory of a new volume */
@@ -1263,19 +1264,25 @@ log_map(void)
 /* Ways to lose a file, of which only the reference to it is damaged */
 enum lose {
 	SLOT_ZERO, SLOTS_ZERO, SLOT_OTHER, SLOT_NOWHERE, CELL_TAG,
-	CELL_TAG_OTHER, LOSE_END
+	CELL_TAG_OTHER, CHAIN_END, CHAIN_OTHER, CHAIN_NOWHERE, CHAIN_SECOND,
+	CHAIN_BOTH, LOSE_END
 };
 
 static void
 lose(enum lose how)
 {
 	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
 	advfs_bmt_page_t pg;
 	uint32_t i;
 
 	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 	    ADVFS_E_OK);
 	CHECK(advfs_tag_read(&dom, FIRST, &rec) == ADVFS_E_OK);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
 	switch (how) {
 	case SLOT_ZERO:
 	case SLOTS_ZERO:
@@ -1296,12 +1303,40 @@ lose(enum lose how)
 	case CELL_TAG_OTHER:
 		pg.bsMCA[0].tag.num = ADVFS_W32(FIRST + 1U);
 		break;
+	case CHAIN_BOTH:
+		memset(&pg.bsMCA[CHAIN].nextMCId, 0,
+		    sizeof(pg.bsMCA[CHAIN].nextMCId));
+		/* FALLTHROUGH */
+	case CHAIN_END:
+		memset(&xr->chainMCId, 0, sizeof(xr->chainMCId));
+		break;
+	case CHAIN_OTHER:
+		xr->chainMCId.cell = 1;
+		break;
+	case CHAIN_NOWHERE:
+		xr->chainMCId.page = 0x7ffffffU;
+		break;
+	case CHAIN_SECOND:
+		memset(&pg.bsMCA[CHAIN].nextMCId, 0,
+		    sizeof(pg.bsMCA[CHAIN].nextMCId));
+		break;
 	case LOSE_END:
 		break;
 	}
 	CHECK(advfs_tag_write(&dom, FIRST, &rec) == ADVFS_E_OK);
 	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 	    ADVFS_E_OK);
+}
+
+static bool
+allocated(uint32_t blk)
+{
+	advfs_sbm_page_t sbm;
+	uint32_t n = blk % ADVFS_SBM_BITS;
+
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_SBM, blk / ADVFS_SBM_BITS,
+	    &sbm) == ADVFS_E_OK);
+	return (ADVFS_R32(sbm.map[n / 32U]) >> (n % 32U)) & 1U;
 }
 
 /*
@@ -1313,7 +1348,8 @@ lost_files(void)
 {
 	advfs_tag_record_t rec;
 	advfs_check_res_t res;
-	advfs_bmt_page_t pg;
+	advfs_bmt_page_t pg, now;
+	advfs_extent_rec_t *x, *v;
 	advfs_fs_stat_t *st;
 	advfs_file_t f;
 	uint32_t i;
@@ -1343,6 +1379,75 @@ lost_files(void)
 		CHECK(res.nleft == 0 && !res.fatal);
 		others(40);
 	}
+
+	/* The first extent in front of a lost mcell has no known end */
+	for (how = 0; how < 7; how++) {
+		printf("== lost mcell in a chain, case %d\n", how);
+		fill();
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		if (how == 0)
+			pg.bsMCA[CHAIN].tag.num = 0;
+		else if (how == 1)
+			pg.bsMCA[CHAIN].tag.num = ADVFS_W32(FIRST + 1U);
+		else if (how == 2)
+			chain_rec(&pg, 0)->xCnt = ADVFS_W16(99);
+		else if (how == 3)
+			memset(pg.bsMCA[CHAIN].bsMR0, 0, ADVFS_BSC_R_SZ);
+		if (how >= 5) {
+			/* All blocks behind the last extent are those of a file
+			 * with a higher tag */
+			x = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
+			    sizeof(*x), NULL);
+			v = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS,
+			    sizeof(*v), NULL);
+			CHECK(x != NULL && v != NULL);
+			if (x == NULL || v == NULL)
+				return;
+			x->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(FAR);
+			v->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(FAR + 1U);
+			v->firstXtnt.bsXA[1].bfPage = ADVFS_W32(33);
+			CHECK(advfs_sbm_modify(&dom, 1, FAR, 34, true) ==
+			    ADVFS_E_OK);
+		}
+		if (how == 5)
+			memset(&pg.bsMCA[CHAIN], 0x5a, sizeof(pg.bsMCA[0]));
+		if (how == 4 || how == 6) {
+			pg.bsMCA[CHAIN].tag.num = 0;
+			CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE,
+			    &pg) == ADVFS_E_OK);
+			lose(CHAIN_END);
+			CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE,
+			    &pg) == ADVFS_E_OK);
+		}
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		res = check(true, true);
+		CHECK(res.nleft > 0 && !res.fatal);
+		CHECK(advfs_file_open(&dom, FIRST, &f) == ADVFS_E_OK);
+		CHECK(f.map.npages < 34U && f.map.err != ADVFS_MAP_OK);
+		advfs_file_close(&f);
+		/* The end of the file is still there */
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &now) ==
+		    ADVFS_E_OK);
+		CHECK(memcmp(&now.bsMCA[CHAIN + 1U], &pg.bsMCA[CHAIN + 1U],
+		    sizeof(advfs_mcell_t)) == 0);
+		for (i = 34; i < 40; i++)
+			CHECK(allocated(BLK + 2U * i));
+	}
+
+	printf("== mcells that a crash left behind a sparse file\n");
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	chain_rec(&pg, 0)->bsXA[ADVFS_BMT_XTRA_XTNTS - 1U].vdBlk =
+	    ADVFS_W32(ADVFS_XTNT_TERM);
+	memset(&pg.bsMCA[CHAIN].nextMCId, 0,
+	    sizeof(pg.bsMCA[CHAIN].nextMCId));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	res = check(false, false);
+	CHECK(res.nleak > 0 && res.nunsafe == 0);
 
 	printf("== a deleted file is not lost\n");
 	fill();
@@ -1475,7 +1580,7 @@ main(void)
 	    ADVFS_E_OK);
 	res = check(true, true);
 	CHECK(res.nerr > 0 && res.nleft == 0);
-	others(1);
+	others(40);
 
 	printf("== a wrong file type stays without permission to repair it\n");
 	fill();
