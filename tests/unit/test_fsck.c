@@ -1812,6 +1812,44 @@ test_skip(void)
 }
 
 /*
+ * A map from make_long() whose first reference leads to a free mcell.  An
+ * interrupted repair of another file can leave that, and also blocks that are
+ * allocated and that nobody has.  They tell nothing about the pages that the
+ * mcell had.
+ */
+static void
+test_freed(void)
+{
+	static const char *const names[] = { "long" };
+	static const uint32_t tags[] = { 10 };
+	static const uint32_t pages[2] = { 3, 3 };
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== the next mcell of a map was freed\n");
+	CHECK(sh("cp clean.img f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+	rc |= make_long(&dom, 0, 10, pages);
+	/* It had the pages 2 to 6 */
+	rc |= advfs_sbm_modify(&dom, 1, LONG + 2U, 6, true);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	memset(&pg.bsMCA[4], 0, sizeof(pg.bsMCA[4]));
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	/* The first run makes the list of free mcells */
+	CHECK(fsck("-y f.img") == 4);
+	CHECK(fsck("-y f.img") == 4);
+	CHECK(strstr(out, "what is between that and mcell 3.5 on volume 1, "
+	    "with page 7, is not known") != NULL);
+}
+
+/*
  * Two wrong references in one file.  It has a page in each of the mcells 0 to
  * 4, and only the last has an entry for the end, so that no hole tells about
  * the gaps.
@@ -2689,6 +2727,7 @@ main(void)
 	test_hole();
 	test_free_list();
 	test_skip();
+	test_freed();
 	test_two();
 	test_holes();
 	test_odd();

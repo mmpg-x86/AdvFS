@@ -2371,8 +2371,11 @@ chain_gap(struct ck *ck, const advfs_file_t *f, const advfs_cell_ref_t *at,
 		return false;		/* outside of the BMT */
 	if (rc != ADVFS_E_OK || advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
 		return true;
+	/* An interrupted repair can have freed it: it had the tag of another
+	 * file, or was taken for a leak.  Then the length of the extent in
+	 * front of it is not known. */
 	if (free_cells(&pg) & (1U << to.cell))
-		return false;
+		return page - f->map.npages > 1U;
 	mc = &pg.bsMCA[to.cell];
 	num = ADVFS_R32(mc->tag.num);
 	if (num == 0 || num == f->tag.num)
