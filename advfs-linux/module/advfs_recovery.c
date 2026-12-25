@@ -874,6 +874,7 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi,
     const struct advfs_log_scan *scan)
 {
 	struct advfs_journal *j = &sbi->journal;
+	const bool wrapped = j->restart;	/* see log_map_read() */
 	uint32_t skip;
 	int err;
 
@@ -889,25 +890,27 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi,
 	 * get to its end the next mount has to look for them. */
 	j->next_lsn = scan->highest_lsn + 1;
 	j->tail_pg = (scan->highest_pg + 1) % j->log_pg_count;
+	/* Nor may the LSNs come to their end before the log can start again.
+	 * Leave out the last ones and 0, which is none for older modules, and
+	 * their pages as well. But page 0 must tell what is new, also if it is
+	 * torn. */
+	skip = 1 - j->next_lsn;
+	if (skip <= RECOVERY_LSN_SPARE)
+		j->restart = true;
 	if (scan->stale) {
 		err = advfs_log_forget(sbi);
 		j->tail_pg = 0;
 	} else {
-		err = advfs_log_clear_torn(sbi);
+		err = advfs_log_clear_torn(sbi, wrapped);
 	}
 	if (err)
 		return err;
-	/* Nor may the LSNs come to their end before the log can start again.
-	 * Leave out the last ones and 0, which is none for older modules, and
-	 * their pages as well. But page 0 must tell what is new. */
-	skip = 1 - j->next_lsn;
 	if (skip <= RECOVERY_LSN_SPARE) {
 		j->next_lsn = 1;
 		if (j->tail_pg && j->tail_pg + skip < j->log_pg_count)
 			j->tail_pg += skip;
 		else
 			j->tail_pg = 0;
-		j->restart = true;
 	}
 	j->commit_lsn = j->next_lsn - 1;
 	sbi->orphans = true;

@@ -642,12 +642,16 @@ static int advfs_log_write_end(struct advfs_sb_info *sbi, uint32_t *last)
  * write is torn as well, the two together could look like a whole page. So
  * these get a page without a record. It is not all zero, as that would be a
  * log that was never used if it is page 0.
+ *
+ * If the LSNs have wrapped around, recovery cannot tell that whole pages behind
+ * the end are of that write, see log_map_wrapped(). They would continue the
+ * next record, so they go as well.
  */
-int advfs_log_clear_torn(struct advfs_sb_info *sbi)
+int advfs_log_clear_torn(struct advfs_sb_info *sbi, bool wrapped)
 {
 	struct advfs_journal *j = &sbi->journal;
 	advfs_log_pg_t *pg, *empty;
-	uint32_t i, p;
+	uint32_t i, p, lsn;
 	int err = -ENOMEM;
 
 	pg = kmalloc(sizeof(*pg), GFP_NOFS);
@@ -665,8 +669,11 @@ int advfs_log_clear_torn(struct advfs_sb_info *sbi)
 		 * new, see log_map_read(). Such a log starts again soon. */
 		if (p == 0 && j->restart)
 			continue;
+		lsn = j->next_lsn + i - j->log_pg_count;
 		if (!advfs_log_read_raw(sbi, p, pg) &&
-		    (log_pg_is_valid(pg) || !memchr_inv(pg, 0, sizeof(*pg))))
+		    (log_pg_is_valid(pg) ?
+		     !wrapped || pg->hdr.thisPageLSN.num == lsn :
+		     !memchr_inv(pg, 0, sizeof(*pg))))
 			continue;
 		err = advfs_log_io(sbi, p, &empty, 1, true);
 	}
