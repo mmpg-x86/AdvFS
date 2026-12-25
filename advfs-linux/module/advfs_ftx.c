@@ -420,12 +420,12 @@ int advfs_ftx_fail(struct advfs_sb_info *sbi,
 struct buffer_head *advfs_ftx_pin_page(
     struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *handle,
-    struct block_device *bdev, uint32_t blk)
+    struct block_device *bdev, advfs_blk_t blk)
 {
 	struct advfs_ftx_slot *slot = handle->slot;
 	struct buffer_head *bh, *bh2 = NULL;
 	uint8_t *merged = NULL;
-	uint64_t off = (uint64_t)blk * ADVFS_PGSZ;
+	uint64_t off = blk * ADVFS_PGSZ;
 	uint32_t i;
 	uint32_t bsz = ADVFS_BH_SIZE;
 

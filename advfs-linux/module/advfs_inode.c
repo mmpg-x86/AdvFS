@@ -1035,8 +1035,8 @@ static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
 
 /* Copy blocks from one volume to another, past the buffer cache: what that
  * has for the blocks of a file can be from an earlier use of them. */
-static int advfs_copy_blocks(struct advfs_volume *src, uint32_t from,
-    struct advfs_volume *dst, uint32_t to, uint32_t count)
+static int advfs_copy_blocks(struct advfs_volume *src, advfs_blk_t from,
+    struct advfs_volume *dst, advfs_blk_t to, uint32_t count)
 {
 	size_t len = (size_t)count * ADVFS_PGSZ, off;
 	struct page *pages[ADVFS_COPY_PAGES * ADVFS_PGSZ / PAGE_SIZE + 1];
@@ -1444,7 +1444,7 @@ int advfs_map_page(struct inode *inode, uint32_t fob,
  * data that mostly comes next. A device that has been made read-only is left
  * to the command, which looks.
  */
-static int advfs_zero_new(struct block_device *bdev, uint32_t vdblk,
+static int advfs_zero_new(struct block_device *bdev, advfs_blk_t vdblk,
     uint32_t count)
 {
 	sector_t sector = (sector_t)vdblk * (ADVFS_PGSZ >> SECTOR_SHIFT);

@@ -292,6 +292,12 @@ enum advfs_vd_state {
 };
 
 /*
+ * The number of a block, in AdvFS pages from the start of its volume. The
+ * volumes that there are today store it with 32 bits.
+ */
+typedef u64 advfs_blk_t;
+
+/*
  * The BMT of a volume or the tag directory: a file without an inode that only
  * gets longer. The lock of the file (bmt_alloc_lock, tagdir_lock) protects
  * the counters.
@@ -409,7 +415,7 @@ struct advfs_sb_info {
 
 	/* Phase 2.3b: Physical journal (write-ahead log) */
 	struct advfs_journal {
-		uint32_t	log_blk;	/* log start (ADVFS page#) */
+		advfs_blk_t	log_blk;	/* log start */
 		uint32_t	log_pg_count;	/* total log pages */
 		uint32_t	next_lsn;	/* next LSN to assign */
 		uint32_t	tail_pg;	/* next log page to write */
@@ -572,7 +578,7 @@ static inline bool advfs_is_shutdown(struct super_block *sb)
 #define ADVFS_BH_SHIFT	(PAGE_SHIFT < ADVFS_PGSHIFT ? PAGE_SHIFT : ADVFS_PGSHIFT)
 #define ADVFS_BH_SIZE	(1U << ADVFS_BH_SHIFT)
 
-static inline sector_t advfs_blk_to_lin(uint32_t advfs_blk)
+static inline sector_t advfs_blk_to_lin(advfs_blk_t advfs_blk)
 {
 	return (sector_t)advfs_blk * (ADVFS_PGSZ / ADVFS_BH_SIZE);
 }
@@ -856,7 +862,7 @@ int advfs_dir_check_empty(struct inode *dir);
 int advfs_read_dir_page(struct inode *dir, uint32_t page_idx, void *buf);
 int fta_bmt_put_rec_redo(struct super_block *sb,
     const void *rec, uint32_t len);
-int advfs_cell_redo(struct advfs_volume *vol, uint32_t blk,
+int advfs_cell_redo(struct advfs_volume *vol, advfs_blk_t blk,
     const struct ftx_cell_rec *r, advfs_bmt_page_t *bmt);
 int advfs_ftx_done_cell(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *handle, struct advfs_volume *vol,
@@ -960,7 +966,7 @@ int advfs_ftx_fail(struct advfs_sb_info *sbi,
 struct buffer_head *advfs_ftx_pin_page(
     struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *handle,
-    struct block_device *bdev, uint32_t blk);
+    struct block_device *bdev, advfs_blk_t blk);
 void *advfs_ftx_pin_buf(struct advfs_ftx_handle *handle,
     struct buffer_head *bh);
 void advfs_ftx_mark_dirty(struct advfs_ftx_handle *handle,

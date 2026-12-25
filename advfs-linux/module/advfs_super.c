@@ -1107,7 +1107,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			sbi->journal.failed = true;
 			sb->s_flags |= SB_RDONLY;
 		} else if (sbi->journal.active) {
-			advfs_info(sb, "log: %u pages at block %u\n",
+			advfs_info(sb, "log: %u pages at block %llu\n",
 			    sbi->journal.log_pg_count,
 			    sbi->journal.log_blk);
 

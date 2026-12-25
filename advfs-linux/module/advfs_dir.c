@@ -690,10 +690,10 @@ int advfs_ftx_done_cell(struct advfs_sb_info *sbi,
 }
 
 /* Replay r into the page at blk. bmt is the page afterwards. */
-int advfs_cell_redo(struct advfs_volume *vol, uint32_t blk,
+int advfs_cell_redo(struct advfs_volume *vol, advfs_blk_t blk,
     const struct ftx_cell_rec *r, advfs_bmt_page_t *bmt)
 {
-	uint64_t off = (uint64_t)blk * ADVFS_PGSZ;
+	uint64_t off = blk * ADVFS_PGSZ;
 
 	/* mcell_alloc() takes nextfree without looking at the mcell */
 	if (r->cell >= ADVFS_BSPG_CELLS || r->free_cnt > ADVFS_BSPG_CELLS ||
@@ -1532,7 +1532,7 @@ static int advfs_dir_find_slot(struct inode *dir, uint32_t need,
 
 /* Write a page and wait for it. The commit that follows flushes the cache of
  * the device. */
-static int advfs_write_page_sync(struct advfs_volume *vol, uint32_t vdblk,
+static int advfs_write_page_sync(struct advfs_volume *vol, advfs_blk_t vdblk,
     const void *page)
 {
 	loff_t off = (loff_t)vdblk * ADVFS_PGSZ;
@@ -1544,7 +1544,7 @@ static int advfs_write_page_sync(struct advfs_volume *vol, uint32_t vdblk,
 
 /* Write a directory page whose entries end at off, the last one at last. It
  * is on disk before a commit can put it into the extent map. */
-static int advfs_dir_write_page(struct advfs_volume *vol, uint32_t vdblk,
+static int advfs_dir_write_page(struct advfs_volume *vol, advfs_blk_t vdblk,
     uint8_t *page, uint32_t last, uint32_t off)
 {
 	uint16_t free_le = ADVFS_W16((uint16_t)(ADVFS_DIR_USABLE_SZ - off));

@@ -295,8 +295,8 @@ int advfs_tagdir_put(struct advfs_sb_info *sbi, uint32_t page,
 }
 
 static void *meta_pin_blk(struct advfs_sb_info *sbi,
-    struct advfs_ftx_handle *handle, struct advfs_volume *vol, uint32_t blk,
-    struct buffer_head **bh)
+    struct advfs_ftx_handle *handle, struct advfs_volume *vol,
+    advfs_blk_t blk, struct buffer_head **bh)
 {
 	void *buf;
 
@@ -520,7 +520,7 @@ void advfs_meta_new_page(void *buf, bool tagdir, uint32_t page, bool last)
 
 /* Write the pages of a new run, which nothing refers to yet */
 static int meta_init_run(struct advfs_volume *vol, bool tagdir, uint32_t page,
-    uint32_t blk, uint32_t count)
+    advfs_blk_t blk, uint32_t count)
 {
 	void *buf = kmalloc(ADVFS_PGSZ, GFP_NOFS);
 	uint32_t i;
@@ -530,8 +530,8 @@ static int meta_init_run(struct advfs_volume *vol, bool tagdir, uint32_t page,
 		return -ENOMEM;
 	for (i = 0; i < count && !err; i++) {
 		advfs_meta_new_page(buf, tagdir, page + i, i + 1 == count);
-		if (vol->io.write(vol->io.ctx, (uint64_t)(blk + i) *
-		    ADVFS_PGSZ, buf, ADVFS_PGSZ) != ADVFS_E_OK)
+		if (vol->io.write(vol->io.ctx, (blk + i) * ADVFS_PGSZ,
+		    buf, ADVFS_PGSZ) != ADVFS_E_OK)
 			err = -EIO;
 	}
 	/* The transaction must not be on disk before them */

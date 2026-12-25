@@ -41,7 +41,7 @@ static_assert(sizeof(struct advfs_balance_info) == 4,
 
 static int
 advfs_write_bdev_page(struct super_block *sb, struct block_device *bdev,
-    uint32_t advfs_blk, const void *data, size_t len)
+    advfs_blk_t advfs_blk, const void *data, size_t len)
 {
 	uint32_t blksz = ADVFS_BH_SIZE;
 	uint32_t ratio = ADVFS_PGSZ / blksz;	/* sub-blocks per AdvFS page */

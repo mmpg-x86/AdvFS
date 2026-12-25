@@ -1066,7 +1066,7 @@ int advfs_log_settle_dirs(struct advfs_sb_info *sbi)
  * earlier filesystem, whose pages pass log_pg_is_valid() and would be
  * replayed onto this one.
  */
-static int advfs_log_zero_extent(struct advfs_volume *lv, uint32_t log_blk,
+static int advfs_log_zero_extent(struct advfs_volume *lv, advfs_blk_t log_blk,
     uint32_t log_pgs)
 {
 	const uint32_t secs = ADVFS_PGSZ >> SECTOR_SHIFT;
@@ -1138,7 +1138,7 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 	if (j->log_blk != 0 && j->log_pg_count != 0) {
 		printk(KERN_WARNING
 		    "advfs: log_init: RBMT check failed but log extent "
-		    "already set at blk %u — using existing\n", j->log_blk);
+		    "already set at blk %llu — using existing\n", j->log_blk);
 		goto init_state;
 	}
 
@@ -1245,9 +1245,9 @@ init_state:
 	}
 	if (j->log_pg_count < LOG_MIN_PAGES ||
 	    j->log_pg_count > LOG_MAX_PAGES ||
-	    ((u64)j->log_blk + j->log_pg_count) * ADVFS_PGSZ >
+	    (j->log_blk + j->log_pg_count) * ADVFS_PGSZ >
 	    bdev_nr_bytes(lv->bdev)) {
-		pr_err("no valid log: %u pages at block %u\n",
+		pr_err("no valid log: %u pages at block %llu\n",
 		    sbi->sb->s_id, j->log_pg_count, j->log_blk);
 		j->active = false;
 		return -EUCLEAN;
