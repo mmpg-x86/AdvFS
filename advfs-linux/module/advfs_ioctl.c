@@ -706,7 +706,7 @@ static long advfs_ioctl_add_volume(struct super_block *sb,
 	mutex_unlock(&sbi->domain_lock);
 
 	/* 2. Open block device (kernel 6.12 API) */
-	bdev_file = advfs_open_volume(sbi, info.path,
+	bdev_file = advfs_open_volume(sbi->sb, info.path,
 	    BLK_OPEN_READ | BLK_OPEN_WRITE | BLK_OPEN_RESTRICT_WRITES);
 	if (IS_ERR(bdev_file)) {
 		WRITE_ONCE(vol->state, ADVFS_VDS_UNUSED);
@@ -775,7 +775,7 @@ err_destroy_sbm:
 	advfs_sbm_destroy_vol(vol);
 err_close_bdev:
 	advfs_meta_destroy(&vol->bmt);
-	advfs_close_volume(sbi, bdev_file);
+	advfs_close_volume(sbi->sb, bdev_file);
 	vol->bdev_file = NULL;
 	vol->bdev = NULL;
 	vol->vd_index = 0;
@@ -902,7 +902,7 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	/* This takes the inode lock of the device. volume_ops_mutex keeps
 	 * the slot from being used again. */
 	if (bdev_file)
-		advfs_close_volume(sbi, bdev_file);
+		advfs_close_volume(sbi->sb, bdev_file);
 
 	printk(KERN_INFO "advfs: volume %u removed successfully\n",
 	    info.vd_index);

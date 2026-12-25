@@ -57,9 +57,9 @@ log_pg_is_valid(const advfs_log_pg_t *pg)
 	uint32_t lsn_val = pg->hdr.thisPageLSN.num;
 	int i;
 
-	if (pg->hdr.pgSafe != ADVFS_LOG_CLEAN)
-		return false;
-	if (lsn_val == 0)
+	/* An LSN of 0 is only in a log that has wrapped around */
+	if (pg->hdr.pgSafe != ADVFS_LOG_CLEAN ||
+	    pg->hdr.pgType != ADVFS_PGT_FTXLOG)
 		return false;
 
 	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++) {
@@ -151,6 +151,8 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 	uint32_t highest_lsn = 0;
 
 	j->unused = false;
+	j->restart = false;
+	j->used_pgs = j->log_pg_count;
 	pg = kmalloc(sizeof(*pg), GFP_KERNEL);
 	if (!pg)
 		return -ENOMEM;
@@ -173,13 +175,22 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 			 * the marker. Do not use the same LSNs again. */
 			*tail_out = 0;
 			highest_lsn = pg->hdr.thisPageLSN.num;
+			j->restart = highest_lsn >= ADVFS_LOG_LSN_LIMIT ||
+			    pg->hdr.firstLogRec.lsn.num !=
+			    ADVFS_LOG_MARK_ZEROED;
 			for (p = 1; p < min(LOG_BATCH_MAX, j->log_pg_count);
 			    p++) {
-				if (!advfs_log_read_raw(sbi, p, pg) &&
-				    log_pg_is_valid(pg))
+				if (advfs_log_read_raw(sbi, p, pg) ||
+				    !memchr_inv(pg, 0, sizeof(*pg)))
+					continue;
+				/* A torn one has to go as well */
+				j->restart = true;
+				if (log_pg_is_valid(pg))
 					highest_lsn = max(highest_lsn,
 					    pg->hdr.thisPageLSN.num);
 			}
+			if (!j->restart)
+				j->used_pgs = 0;
 			j->next_lsn = highest_lsn + 1;
 			if (j->next_lsn == 0)
 				j->next_lsn = 1;
@@ -350,6 +361,8 @@ static int advfs_log_append(struct advfs_sb_info *sbi, advfs_log_pg_t **pgs,
 	uint32_t n = min(count, j->log_pg_count - j->tail_pg);
 	int err;
 
+	j->used_pgs = max(j->used_pgs, min(j->tail_pg + count,
+	    j->log_pg_count));
 	err = advfs_log_io(sbi, j->tail_pg, pgs, n, true);
 	if (!err && n < count)
 		err = advfs_log_io(sbi, 0, pgs + n, count - n, true);
@@ -501,6 +514,87 @@ static int advfs_log_write_batch(struct advfs_sb_info *sbi)
 	return 0;
 }
 
+/* Zero count pages of the ring from pg_idx on */
+static int advfs_log_zero(struct advfs_sb_info *sbi, uint32_t pg_idx,
+    uint32_t count)
+{
+	const uint32_t secs = ADVFS_PGSZ >> SECTOR_SHIFT;
+	struct block_device *bdev = advfs_log_vol(sbi)->bdev;
+	sector_t sector = (sector_t)(sbi->journal.log_blk + pg_idx) * secs;
+	loff_t off = (loff_t)sector << SECTOR_SHIFT;
+
+	if (!count)
+		return 0;
+	if (blkdev_issue_zeroout(bdev, sector, (sector_t)count * secs,
+	    GFP_NOFS, 0))
+		return -EIO;
+	invalidate_inode_pages2_range(bdev->bd_mapping, off >> PAGE_SHIFT,
+	    (off + (loff_t)count * ADVFS_PGSZ - 1) >> PAGE_SHIFT);
+	return 0;
+}
+
+/* The LSNs start with 1 again. There is nothing in memory that has one. */
+static void advfs_log_first_lsn(struct advfs_journal *j)
+{
+	j->next_lsn = 1;
+	j->commit_lsn = 0;
+	j->stable_lsn = 0;
+	j->disk_stable_lsn = 0;
+	j->batch_stable = 0;
+	j->dir_lsn = 0;
+}
+
+static int advfs_log_write_marker(struct advfs_sb_info *sbi, bool zeroed)
+{
+	struct advfs_journal *j = &sbi->journal;
+	advfs_log_pg_t *pg;
+	int err;
+
+	pg = kzalloc(sizeof(*pg), GFP_NOFS);
+	if (!pg)
+		return -ENOMEM;
+	pg->hdr.thisPageLSN.num = j->next_lsn;
+	pg->hdr.pgType = ADVFS_PGT_FTXLOG;
+	pg->hdr.curLastRec = -1;	/* empty = clean */
+	pg->trlr.pgType = ADVFS_PGT_FTXLOG;
+	/* No advfs_log_make_pg_safe(): this tells it from a record */
+	pg->hdr.pgSafe = ADVFS_LOG_DIRTY;
+	if (zeroed)
+		pg->hdr.firstLogRec.lsn.num = ADVFS_LOG_MARK_ZEROED;
+	err = advfs_log_io(sbi, 0, &pg, 1, true);
+	kfree(pg);
+	return err;
+}
+
+/*
+ * No record is needed any more, and recovery would see that without page 0, or
+ * there is a marker in it already. The marker always goes to page 0, where
+ * advfs_log_find_tail() looks first, and records after it start with page 0
+ * again. If that first write is torn, the marker is gone, and recovery would
+ * replay what it finds in the other pages. So these are zeroed, and then the
+ * marker says so. All it has is in the first sector of the page, so there is
+ * always one of the two on disk.
+ */
+static int advfs_log_mark_clean(struct advfs_sb_info *sbi)
+{
+	struct advfs_journal *j = &sbi->journal;
+	int err;
+
+	err = advfs_log_write_marker(sbi, false);
+	if (!err && j->used_pgs > 1)
+		err = advfs_log_zero(sbi, 1, j->used_pgs - 1);
+	if (err)
+		return err;
+	if (j->next_lsn >= ADVFS_LOG_LSN_LIMIT)
+		advfs_log_first_lsn(j);
+	err = advfs_log_write_marker(sbi, true);
+	if (err)
+		return err;
+	j->used_pgs = 0;
+	j->restart = false;
+	return 0;
+}
+
 /* All pages up to commit_lsn get to their place. The caller holds log_lock. */
 static int advfs_log_checkpoint(struct advfs_sb_info *sbi)
 {
@@ -515,6 +609,134 @@ static int advfs_log_checkpoint(struct advfs_sb_info *sbi)
 		advfs_log_abort(sbi);
 	else
 		j->stable_lsn = j->commit_lsn;
+	return err;
+}
+
+/*
+ * All pages of all commits get to their place, and a commit record says so. It
+ * is not in page 0 but in *last. Then a write to any other page can be torn:
+ * recovery needs nothing of them. The caller holds log_lock.
+ */
+static int advfs_log_write_end(struct advfs_sb_info *sbi, uint32_t *last)
+{
+	struct advfs_journal *j = &sbi->journal;
+	int err;
+
+	do {
+		err = advfs_log_checkpoint(sbi);
+		if (!err)
+			err = advfs_log_add_txn(sbi, 0, NULL, 0);
+		if (err)
+			return err;
+		*last = j->tail_pg;
+		err = advfs_log_write_batch(sbi);
+		if (err)
+			return err;
+	} while (!*last);
+	return 0;
+}
+
+/*
+ * Before the log goes on at tail_pg after a crash: pages of the write that has
+ * not ended can be there in part, with the LSNs that come next. If the next
+ * write is torn as well, the two together could look like a whole page. So
+ * these get a page without a record. It is not all zero, as that would be a
+ * log that was never used if it is page 0.
+ *
+ * If the LSNs have wrapped around, recovery cannot tell that whole pages behind
+ * the end are of that write, see log_map_wrapped(). They would continue the
+ * next record, so they go as well.
+ */
+int advfs_log_clear_torn(struct advfs_sb_info *sbi, bool wrapped)
+{
+	struct advfs_journal *j = &sbi->journal;
+	advfs_log_pg_t *pg, *empty;
+	uint32_t i, p, lsn;
+	int err = -ENOMEM;
+
+	pg = kmalloc(sizeof(*pg), GFP_NOFS);
+	empty = kzalloc(sizeof(*empty), GFP_NOFS);
+	if (!pg || !empty)
+		goto out;
+	empty->hdr.pgType = ADVFS_PGT_FTXLOG;
+	empty->hdr.pgSafe = ADVFS_LOG_DIRTY;
+	empty->trlr.pgType = ADVFS_PGT_FTXLOG;
+
+	err = 0;
+	for (i = 0; !err && i < min(LOG_BATCH_MAX, j->log_pg_count); i++) {
+		p = (j->tail_pg + i) % j->log_pg_count;
+		/* In a log that has wrapped around it can still tell what is
+		 * new, see log_map_read(). Such a log starts again soon. */
+		if (p == 0 && j->restart)
+			continue;
+		lsn = j->next_lsn + i - j->log_pg_count;
+		if (!advfs_log_read_raw(sbi, p, pg) &&
+		    (log_pg_is_valid(pg) ?
+		     !wrapped || pg->hdr.thisPageLSN.num == lsn :
+		     !memchr_inv(pg, 0, sizeof(*pg))))
+			continue;
+		err = advfs_log_io(sbi, p, &empty, 1, true);
+	}
+out:
+	kfree(empty);
+	kfree(pg);
+	return err;
+}
+
+/*
+ * After a crash in the first write behind page 0 that has left nothing else:
+ * the log is empty, but not marked clean. All of the old records go before
+ * page 0, which tells that they are old, is written again.
+ */
+int advfs_log_forget(struct advfs_sb_info *sbi)
+{
+	return advfs_log_zero(sbi, 1, sbi->journal.log_pg_count - 1);
+}
+
+/*
+ * Take old records out of the log before the LSNs come to their end, or if the
+ * log has some that look newer than the next ones. If there is a crash in
+ * between, recovery must find nothing to do, and must see that. So
+ *
+ * - advfs_log_write_end().
+ * - the other pages are zeroed, but not page 0: what is there is from the time
+ *   after the last mount, which tells recovery what is old and what is new.
+ * - page 0 gets a commit record with the first LSN. Together with one above
+ *   ADVFS_LOG_LSN_WRAPPED or without any other it is the newest, else the
+ *   other one is. Both have nothing in front of them to replay.
+ * - that other one is zeroed as well.
+ *
+ * The caller holds log_lock.
+ */
+static int advfs_log_restart(struct advfs_sb_info *sbi)
+{
+	struct advfs_journal *j = &sbi->journal;
+	uint32_t last;
+	int err;
+
+	err = advfs_log_write_end(sbi, &last);
+	if (err)
+		return err;
+
+	err = advfs_log_zero(sbi, 1, last - 1);
+	if (!err)
+		err = advfs_log_zero(sbi, last + 1, j->log_pg_count - last - 1);
+	if (!err && j->commit_lsn >= ADVFS_LOG_LSN_LIMIT) {
+		advfs_log_first_lsn(j);
+		j->tail_pg = 0;
+		err = advfs_log_add_txn(sbi, 0, NULL, 0);
+		if (err)
+			goto out;
+		err = advfs_log_write_batch(sbi);
+		if (!err)
+			err = advfs_log_zero(sbi, last, 1);
+		j->stable_lsn = j->commit_lsn;
+	}
+out:
+	if (err)
+		advfs_log_abort(sbi);
+	else
+		j->restart = false;
 	return err;
 }
 
@@ -647,6 +869,11 @@ static int advfs_log_make_room(struct advfs_sb_info *sbi, uint32_t count)
 	struct advfs_journal *j = &sbi->journal;
 	int err;
 
+	if (unlikely(j->restart || j->next_lsn >= ADVFS_LOG_LSN_LIMIT)) {
+		err = advfs_log_restart(sbi);
+		if (err)
+			return err;
+	}
 	if (advfs_log_used(j) + count <= j->log_pg_count / 4 * 3)
 		return 0;
 
@@ -1034,6 +1261,13 @@ init_state:
 	j->commit_lsn = j->next_lsn - 1;
 	j->stable_lsn = j->commit_lsn;
 	j->disk_stable_lsn = j->commit_lsn;
+	if (!rc && j->restart && lv->io.write && !sbi->norecovery) {
+		/* Records of an older module, or of a torn first write */
+		rc = advfs_log_mark_clean(sbi);
+		j->commit_lsn = j->next_lsn - 1;
+		j->stable_lsn = j->commit_lsn;
+		j->disk_stable_lsn = j->commit_lsn;
+	}
 	return rc;
 }
 
@@ -1119,7 +1353,7 @@ int advfs_log_sync(struct advfs_sb_info *sbi)
 int advfs_log_shutdown(struct advfs_sb_info *sbi)
 {
 	struct advfs_journal *j = &sbi->journal;
-	advfs_log_pg_t *pg;
+	uint32_t last;
 	int err;
 
 	if (!j->active || j->failed || !advfs_log_vol(sbi)->io.write)
@@ -1139,30 +1373,17 @@ int advfs_log_shutdown(struct advfs_sb_info *sbi)
 		return err;
 	}
 
-	/* The marker always goes to page 0, where advfs_log_find_tail() looks
-	 * first. The pages behind it keep their records, which do not matter
-	 * any more: the LSN of the marker is above all of theirs, and records
-	 * after it start with page 0 again. */
-	pg = kzalloc(sizeof(*pg), GFP_KERNEL);
-	if (!pg)
-		return -ENOMEM;
-
-	/* It says that no record is needed any more */
 	advfs_log_lock(sbi);
 	err = advfs_log_checkpoint(sbi);
-	pg->hdr.thisPageLSN.num = j->next_lsn;
-	pg->hdr.pgType = ADVFS_PGT_FTXLOG;
-	pg->hdr.curLastRec = -1;	/* empty = clean */
-	pg->trlr.pgType = ADVFS_PGT_FTXLOG;
-	/* No advfs_log_make_pg_safe(): this tells it from a record */
-	pg->hdr.pgSafe = ADVFS_LOG_DIRTY;
-
-	if (!err)
-		err = advfs_log_io(sbi, 0, &pg, 1, true);
+	/* If nothing was written to the log, it still is marked clean */
+	if (!err && j->used_pgs) {
+		err = advfs_log_write_end(sbi, &last);
+		if (!err)
+			err = advfs_log_mark_clean(sbi);
+	}
 	advfs_log_unlock(sbi);
 	if (err)
 		pr_err("the log is not marked clean, the next mount replays it\n",
 		    sbi->sb->s_id);
-	kfree(pg);
 	return err;
 }

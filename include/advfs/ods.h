@@ -961,6 +961,7 @@ ADVFS_STATIC_ASSERT(sizeof(advfs_dir_block_t) == 12, advfs_dir_block_sz);
  * that page's data[] array, and the record's LSN for disambiguation.
  *
  * The nil sentinel (logNilRecord / logEndOfRecords) has all fields zero.
+ * Volumes of Tru64 have -1 as the page and the offset, only the LSN is zero.
  *
  * Field layout (packed, 8 bytes):
  *   off 0: page (2)   -- 0-based log page number
