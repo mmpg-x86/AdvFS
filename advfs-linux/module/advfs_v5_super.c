@@ -432,7 +432,9 @@ static struct v5_set *v5_load_set(struct super_block *sb, uint32_t num,
 		set->files = ADVFS_R64(f->files);
 		/* Also a read-only mount can be writable later */
 		set->read_only = advfs5_cell_access(c) != ADVFS5_READ_WRITE ||
-		    ADVFS_R32(f->flags) & ADVFS5_FSET_READONLY;
+		    ADVFS_R32(f->flags) & (ADVFS5_FSET_READONLY |
+		    ADVFS5_FSET_USRQUOTA | ADVFS5_FSET_GRPQUOTA |
+		    ADVFS5_FSET_PRJQUOTA);	/* nobody counts yet */
 		set->cell = cell;
 		set->dir_blks = v5_file_blks(sb, c);
 		err = advfs_v5_map_init(&set->dir, c);
@@ -482,6 +484,28 @@ static int v5_next_set(struct super_block *sb, uint64_t *num, uint64_t *cell,
 			return err;
 	}
 	return -ENOENT;
+}
+
+/* A fileset that was loaded is kept, or the one that is there already is used in
+ * its place */
+static struct v5_set *v5_keep_set(struct v5_sb *vs, struct v5_set *new)
+{
+	struct v5_set *set;
+	int err;
+
+	list_for_each_entry(set, &vs->sets, list) {
+		if (set->num == new->num) {
+			v5_free_set(new);
+			return set;
+		}
+	}
+	err = get_anon_bdev(&new->dev);
+	if (err) {
+		v5_free_set(new);
+		return ERR_PTR(err);
+	}
+	list_add_tail(&new->list, &vs->sets);
+	return new;
 }
 
 /*
@@ -535,22 +559,33 @@ static struct v5_set *v5_get_set(struct super_block *sb, const char *name)
 		err = -ENOENT;
 	}
 	if (!err) {
-		list_for_each_entry(set, &vs->sets, list) {
-			if (set->num == found->num) {
-				v5_free_set(found);
-				found = set;
-				goto out;
-			}
-		}
-		err = get_anon_bdev(&found->dev);
-		if (!err)
-			list_add_tail(&found->list, &vs->sets);
+		found = v5_keep_set(vs, found);
+	} else {
+		if (found)
+			v5_free_set(found);
+		found = ERR_PTR(err);
 	}
-	if (err && found)
-		v5_free_set(found);
-out:
 	mutex_unlock(&vs->lock);
-	return err ? ERR_PTR(err) : found;
+	return found;
+}
+
+/* The fileset with this number */
+struct v5_set *advfs_v5_get_set(struct super_block *sb, uint64_t num)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct v5_set *set;
+	uint32_t reuse;
+	uint64_t cell;
+	int err;
+
+	mutex_lock(&vs->lock);
+	err = advfs_v5_file_lookup(sb, &vs->set_dir, ADVFS5_FIXED_FILE(1,
+	    ADVFS5_FIXED_FILESETS), 0, num, &cell, &reuse);
+	set = err ? ERR_PTR(err) : v5_load_set(sb, num, cell, reuse);
+	if (!IS_ERR(set))
+		set = v5_keep_set(vs, set);
+	mutex_unlock(&vs->lock);
+	return set;
 }
 
 static struct inode *v5_root(struct super_block *sb, const char *name)
@@ -771,6 +806,11 @@ static void v5_shutdown(struct super_block *sb)
 		advfs_log5_shutdown(&V5_SB(sb)->log);
 }
 
+static int v5_write_inode(struct inode *inode, struct writeback_control *wbc)
+{
+	return advfs_v5_write_attrs(inode);
+}
+
 static void v5_put_super(struct super_block *sb)
 {
 	v5_put_buffers(V5_SB(sb));
@@ -780,6 +820,7 @@ static const struct super_operations v5_sops = {
 	.alloc_inode	= advfs_v5_alloc_inode,
 	.free_inode	= advfs_v5_free_inode,
 	.evict_inode	= advfs_v5_evict_inode,
+	.write_inode	= v5_write_inode,
 	.put_super	= v5_put_super,
 	.statfs		= v5_statfs,
 	.sync_fs	= v5_sync_fs,
@@ -913,6 +954,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&vs->lock);
 	mutex_init(&vs->txn_lock);
 	init_rwsem(&vs->set_dir.sem);
+	init_rwsem(&vs->work.sem);
 	INIT_LIST_HEAD(&vs->sets);
 	memcpy(vs->uuid, h.meta_uuid, sizeof(vs->uuid));
 	vs->blk_bits = advfs5_hdr_blk_bits(&h);
@@ -940,6 +982,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	sb->s_flags |= SB_POSIXACL;
 	sb->s_time_gran = 1;
+	sb->s_max_links = U32_MAX - 1;
 	sb->s_time_min = S64_MIN;
 	sb->s_time_max = S64_MAX;
 	sb->s_maxbytes = min_t(u64, MAX_LFS_FILESIZE,
@@ -980,6 +1023,13 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	for (vd = 2; vd <= ADVFS5_MAX_VD && !err; vd++)
 		if (vs->vol[vd])
 			err = v5_load_volume(sb, vd, c);
+	if (!err && !sb_rdonly(sb)) {
+		err = v5_fixed_cell(sb, 1, ADVFS5_FIXED_WORK, c);
+		if (!err) {
+			vs->work_blks = v5_file_blks(sb, c);
+			err = advfs_v5_map_init(&vs->work, c);
+		}
+	}
 	if (!err)
 		err = v5_fixed_cell(sb, 1, ADVFS5_FIXED_FILESETS, c);
 	if (!err) {
@@ -992,6 +1042,8 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	kfree(c);
 	if (!err && !sb_rdonly(sb))
 		err = v5_begin_write(sb);
+	if (!err && !sb_rdonly(sb))
+		err = advfs_v5_finish_work(sb);
 	if (err)
 		return err;
 
@@ -1035,6 +1087,7 @@ void advfs_v5_kill_sb(struct super_block *sb)
 	list_for_each_entry_safe(set, next, &vs->sets, list)
 		v5_free_set(set);
 	advfs_v5_map_free(&vs->set_dir);
+	advfs_v5_map_free(&vs->work);
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		struct v5_vol *vol = vs->vol[vd];
 
