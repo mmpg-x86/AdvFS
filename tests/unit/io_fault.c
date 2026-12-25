@@ -7,6 +7,9 @@
  * FAULT_PAGE=n   each pread() of the page n of a volume fails
  * FAULT_ERRNO=n  the error of a failed pread(), EIO without it
  * FAULT_WRITE=n  the program ends in place of the n-th pwrite(), with 99
+ * FAULT_TRACE=f  each pwrite() and fsync() is added to the file f: the place
+ *                and the length, 8 bytes each, and the data; for a fsync() the
+ *                place is -1 and the length 0
  * FAULT_BLK=1    a regular file that is not empty looks like a block device
  *
  * It says "io_fault" on stderr when it did that.
@@ -17,6 +20,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -80,6 +84,33 @@ pread(int fd, void *buf, size_t len, off_t off)
 	return pread64(fd, buf, len, off);
 }
 
+/* Not to have a trace is an error, which the test sees */
+static void
+trace(off64_t off, const void *buf, size_t len)
+{
+	const char *name = getenv("FAULT_TRACE");
+	const long long head[2] = { off, (long long)len };
+	int fd;
+
+	if (name == NULL)
+		return;
+	fd = open(name, O_WRONLY | O_APPEND);
+	if (fd < 0 || write(fd, head, sizeof(head)) != (ssize_t)sizeof(head) ||
+	    write(fd, buf, len) != (ssize_t)len)
+		_exit(98);
+	close(fd);
+}
+
+int
+fsync(int fd)
+{
+	int (*next)(int);
+
+	*(void **)&next = dlsym(RTLD_NEXT, "fsync");
+	trace(-1, "", 0);
+	return next(fd);
+}
+
 ssize_t
 pwrite64(int fd, const void *buf, size_t len, off64_t off)
 {
@@ -87,6 +118,7 @@ pwrite64(int fd, const void *buf, size_t len, off64_t off)
 
 	*(void **)&next = dlsym(RTLD_NEXT, "pwrite64");
 	bad_write();
+	trace(off, buf, len);
 	return next(fd, buf, len, off);
 }
 

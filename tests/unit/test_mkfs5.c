@@ -1659,6 +1659,111 @@ leak_areas(uint32_t step, uint32_t max)
 	return n;
 }
 
+/* ------------------------------------------------------------------ */
+/* Lost writes                                                        */
+/* ------------------------------------------------------------------ */
+
+#define MAX_WRITES	4096U
+#define SECTOR		512U
+
+/* What fsck has written, in this order.  A flush has no data. */
+static struct written {
+	int64_t		 off, len;
+	uint8_t		*data, *old;
+} wr[MAX_WRITES];
+
+static uint32_t
+load_trace(const char *name)
+{
+	FILE *f = fopen(name, "r");
+	uint32_t n = 0;
+
+	CHECK(f != NULL);
+	while (f != NULL && n < MAX_WRITES && fread(&wr[n], 8, 2, f) == 2) {
+		wr[n].data = malloc((size_t)wr[n].len + 1U);
+		wr[n].old = malloc((size_t)wr[n].len + 1U);
+		CHECK(wr[n].data != NULL && wr[n].old != NULL &&
+		    fread(wr[n].data, 1, (size_t)wr[n].len, f) ==
+		    (size_t)wr[n].len);
+		n++;
+	}
+	CHECK(n > 0 && n < MAX_WRITES);
+	if (f != NULL)
+		fclose(f);
+	return n;
+}
+
+/* Write all of w, or only some of its sectors */
+static void
+write_some(const struct written *w, bool all)
+{
+	int64_t i;
+
+	if (!all && rand() % 3 == 0)
+		return;
+	all = all || rand() % 2 == 0;
+	for (i = 0; i < w->len; i += SECTOR) {
+		if (all || rand() % 2 == 0)
+			CHECK(pwrite(fd, w->data + i, SECTOR, (off_t)(w->off +
+			    i)) == (ssize_t)SECTOR);
+	}
+}
+
+/*
+ * A power cut can lose each sector that was written after the last flush, and
+ * keep a later one.  fsck writes to a copy of the volume, and then the volume
+ * gets a part of that.  At no time may there be an error, and the change that
+ * was only in the log has to be there.  Returns how many flushes there were.
+ */
+static uint32_t
+lost_writes(int line, const char *args, const char *tiny)
+{
+	char cmd[1024], copy[64], file[64];
+	uint32_t from, to, i, k, n, nflush = 0;
+	int rc;
+
+	snprintf(copy, sizeof(copy), "%s.copy", path);
+	snprintf(file, sizeof(file), "%s.trace", path);
+	snprintf(cmd, sizeof(cmd), "cp --sparse=always %s %s && : >%s && "
+	    "LD_PRELOAD=%s FAULT_TRACE=%s %s %s %s >/dev/null 2>&1", path, copy,
+	    file, FAULT_PATH, file, FSCK_PATH, args, copy);
+	rc = system(cmd);
+	CHECK(WIFEXITED(rc) && WEXITSTATUS(rc) == 1);
+	n = load_trace(file);
+	for (from = 0; from < n; from = to + 1U, nflush++) {
+		for (to = from; to < n && wr[to].off >= 0; to++)
+			CHECK(pread(fd, wr[to].old, (size_t)wr[to].len,
+			    (off_t)wr[to].off) == (ssize_t)wr[to].len);
+		for (k = 0; k < 12U && to > from; k++) {
+			for (i = from; i < to; i++)
+				write_some(&wr[i], false);
+			rc = check();
+			if (rc != ADVFS_E_OK || res.nerr != 0) {
+				printf("FAIL: line %d: blocks of %u, writes %u "
+				    "to %u of %u: %d\n%s\n", line, bs, from,
+				    to, n, rc, out);
+				nfail++;
+			}
+			CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0 &&
+			    strcmp(out, tiny) == 0);
+			for (i = to; i-- > from; )
+				CHECK(pwrite(fd, wr[i].old, (size_t)wr[i].len,
+				    (off_t)wr[i].off) == (ssize_t)wr[i].len);
+		}
+		for (i = from; i < to; i++)
+			write_some(&wr[i], true);
+	}
+	/* Now it is what fsck has made of the copy */
+	good(line);
+	for (i = 0; i < n; i++) {
+		free(wr[i].data);
+		free(wr[i].old);
+	}
+	(void)unlink(copy);
+	(void)unlink(file);
+	return nflush;
+}
+
 /* Is a volume with leaks right, but for them? */
 static bool
 only_leaks(void)
@@ -2119,6 +2224,14 @@ main(void)
 		headers();
 		show();
 		fsck();
+		log_tiny("order");
+		leaked();
+		spoil(ADVFS5_HDR_NEAR_POS);
+		CHECK(lost_writes(__LINE__, "-p", "order") > 8U);
+		log_tiny("ORDER");
+		leaked();
+		spoil(ADVFS5_HDR_POS);
+		CHECK(lost_writes(__LINE__, "-y", "ORDER") > 8U);
 	}
 	for (i = 0; i < 3U; i++)
 		two_volumes(kib[i]);
