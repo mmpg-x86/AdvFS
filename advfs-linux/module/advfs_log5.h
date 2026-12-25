@@ -45,7 +45,7 @@ struct advfs_log5 {
 	struct advfs_sb_info	*sbi;
 	uint32_t		blk_size;
 	struct advfs_volume	*vol;		/* that has it */
-	uint64_t		start;		/* there, in bytes */
+	uint64_t		start, end;	/* there, in bytes */
 
 	/* For everything below. Can be held during a wait for a write, but
 	 * end_io functions do not take it. */
