@@ -93,4 +93,45 @@ ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, dev_size) == 136, advfs5_hdr_o136);
 ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, hash_seed) == 152, advfs5_hdr_o152);
 ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, crc32c) == 508, advfs5_hdr_o508);
 
+/*
+ * The address of a block in the filesystem: the block in bits 0 to 51, the
+ * volume in bits 52 to 59, and 0 in the others. 0 is no address.
+ */
+#define ADVFS5_ADDR_BLK_BITS	52U
+#define ADVFS5_ADDR_BLK_MASK	((1ULL << ADVFS5_ADDR_BLK_BITS) - 1)
+
+/* Kinds of metadata blocks, for magic */
+#define ADVFS5_BLK_CELLS	0x43355641U	/* "AV5C" on disk: cells */
+#define ADVFS5_BLK_MAP		0x4D355641U	/* "AV5M": blocks of a group
+						 * with nothing free */
+#define ADVFS5_BLK_FILES	0x46355641U	/* "AV5F": file directory */
+#define ADVFS5_BLK_TREE		0x54355641U	/* "AV5T" */
+#define ADVFS5_BLK_BITMAP	0x42355641U	/* "AV5B": free space */
+#define ADVFS5_BLK_SUMMARY	0x53355641U	/* "AV5S": of the bitmap */
+#define ADVFS5_BLK_FOLDER	0x44355641U	/* "AV5D" */
+#define ADVFS5_BLK_WORK		0x57355641U	/* "AV5W": unfinished work */
+
+/* At the start of every block of metadata */
+typedef struct {
+	uint32_t	magic;		/* off 0: ADVFS5_BLK_ */
+	uint32_t	crc32c;		/* off 4: of the block, with 0 here */
+	uint8_t		meta_uuid[16];	/* off 8: as in the volume header */
+	uint64_t	addr;		/* off 24: of this block */
+	uint64_t	file;		/* off 32: number of the owner */
+	uint32_t	reuse;		/* off 40: reuse counter of the owner */
+	uint32_t	spare1;		/* off 44 */
+	uint64_t	seq;		/* off 48: segment of the log with the
+					 * last change */
+	uint64_t	pos;		/* off 56: of this block in the owner,
+					 * 0 in a block of a tree */
+	uint64_t	fileset;	/* off 64: of the owner, 0 for metadata
+					 * of the filesystem itself */
+	uint8_t		spare2[56];	/* off 72 */
+} __attribute__((packed)) advfs5_blk_t;
+
+ADVFS_STATIC_ASSERT(sizeof(advfs5_blk_t) == 128, advfs5_blk_sz);
+ADVFS_STATIC_ASSERT(offsetof(advfs5_blk_t, addr) == 24, advfs5_blk_o24);
+ADVFS_STATIC_ASSERT(offsetof(advfs5_blk_t, seq) == 48, advfs5_blk_o48);
+ADVFS_STATIC_ASSERT(offsetof(advfs5_blk_t, fileset) == 64, advfs5_blk_o64);
+
 #endif /* _ADVFS_ODS5_H */

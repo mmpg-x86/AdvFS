@@ -8,6 +8,7 @@
 #include <kunit/test.h>
 
 #include "advfs_internal.h"
+#include "blk5_vectors.h"
 #include "hdr5_vectors.h"
 #include "units_vectors.h"
 
@@ -199,12 +200,47 @@ static void advfs_test_hdr5(struct kunit *test)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* The header of metadata blocks of version 5                         */
+/* ------------------------------------------------------------------ */
+
+static void advfs_test_blk5(struct kunit *test)
+{
+	uint8_t *blk = kunit_kzalloc(test, 65536, GFP_KERNEL);
+	uint32_t size;
+	size_t i;
+
+	KUNIT_ASSERT_NOT_NULL(test, blk);
+	for (size = 4096; size <= 65536; size *= 4) {
+		for (i = 0; i < ARRAY_SIZE(blk5_vectors); i++) {
+			const struct blk5_vector *v = &blk5_vectors[i];
+
+			KUNIT_EXPECT_EQ_MSG(test,
+			    blk5_run(v, blk, size, false), v->want,
+			    "%s, %u bytes", v->name, size);
+			KUNIT_EXPECT_EQ_MSG(test,
+			    blk5_run(v, blk, size, true), v->scan,
+			    "%s, %u bytes, scan", v->name, size);
+		}
+	}
+	/* The kernel has its own function for the checksum */
+	KUNIT_EXPECT_EQ(test, blk5_golden(blk), BLK5_GOLDEN_CRC);
+
+	for (i = 0; i < ARRAY_SIZE(blk5_addr_vectors); i++) {
+		const struct blk5_addr_vector *v = &blk5_addr_vectors[i];
+
+		KUNIT_EXPECT_EQ_MSG(test, advfs5_addr(v->vd, v->blk), v->addr,
+		    "case %zu", i);
+	}
+}
+
 static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_units),
 	KUNIT_CASE(advfs_test_blk_disk),
 	KUNIT_CASE(advfs_test_sbm_chunk),
 	KUNIT_CASE(advfs_test_lookup),
 	KUNIT_CASE(advfs_test_hdr5),
+	KUNIT_CASE(advfs_test_blk5),
 	{}
 };
 
