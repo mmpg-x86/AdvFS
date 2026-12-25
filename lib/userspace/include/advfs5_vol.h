@@ -56,6 +56,13 @@ int advfs5_vol_write(const advfs5_dev_t *v, uint64_t pos, const void *buf,
     size_t len);
 int advfs5_vol_flush(const advfs5_dev_t *v);
 
+/* Make the copies of the header equal to it.  Only if that is a good one, and
+ * after a replay of the log. */
+int advfs5_vol_copies(const advfs5_dev_t *v);
+
+/* Read the header and its copies again */
+int advfs5_vol_reread(advfs5_dev_t *v);
+
 /* Read len bytes at byte pos.  0 or errno, and ENODATA or EILSEQ
  * only if the drive says that it cannot read them any more. */
 int advfs5_vol_pread(const advfs5_dev_t *v, uint64_t pos, void *buf,

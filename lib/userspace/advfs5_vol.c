@@ -59,6 +59,21 @@ open_failed(advfs5_dev_t *v, const char *why)
 }
 
 int
+advfs5_vol_reread(advfs5_dev_t *v)
+{
+	v->h = NULL;
+	if (!advfs5_hdrs_read(v->fd, advfs_io_posix_size(v->fd), &v->hdrs))
+		return ADVFS_E_CORRUPT;
+	v->h = &v->hdrs.copy[v->hdrs.best].h;
+	v->vd = ADVFS_R16(v->h->vd_index);
+	v->blk_size = ADVFS_R32(v->h->blk_size);
+	v->blk_bits = advfs5_hdr_blk_bits(v->h);
+	v->nblk = ADVFS_R64(v->h->blk_cnt);
+	v->newer = advfs5_hdr_access(v->h, false) == ADVFS5_REFUSE;
+	return ADVFS_E_OK;
+}
+
+int
 advfs5_vol_open(advfs5_dev_t *v, const char *path, bool rw)
 {
 	/* It can be a FIFO */
@@ -89,15 +104,7 @@ advfs5_vol_open(advfs5_dev_t *v, const char *path, bool rw)
 		return open_failed(v, "it is in use by a loop device");
 	v->sector = advfs5_vol_sector(v->fd);
 	v->in_use = v->in_use || advfs_image_in_use(&st);
-	if (!advfs5_hdrs_read(v->fd, advfs_io_posix_size(v->fd), &v->hdrs))
-		return ADVFS_E_CORRUPT;
-	v->h = &v->hdrs.copy[v->hdrs.best].h;
-	v->vd = ADVFS_R16(v->h->vd_index);
-	v->blk_size = ADVFS_R32(v->h->blk_size);
-	v->blk_bits = advfs5_hdr_blk_bits(v->h);
-	v->nblk = ADVFS_R64(v->h->blk_cnt);
-	v->newer = advfs5_hdr_access(v->h, false) == ADVFS5_REFUSE;
-	return ADVFS_E_OK;
+	return advfs5_vol_reread(v);
 }
 
 void
@@ -203,4 +210,34 @@ advfs5_vol_meta(const advfs5_dev_t *v, uint64_t blk,
 		*state = advfs5_blk_check(buf, v->blk_size, v->h->meta_uuid,
 		    advfs5_addr(v->vd, blk), owner);
 	return rc;
+}
+
+int
+advfs5_vol_copies(const advfs5_dev_t *v)
+{
+	/* The far one first, and never both at a time */
+	uint64_t pos[2] = { 0, ADVFS5_HDR_NEAR_POS };
+	uint8_t buf[4096];
+	advfs5_hdr_t h;
+	uint32_t i;
+	int rc;
+
+	if (v->h == NULL || v->hdrs.best != ADVFS5_COPY_MAIN || v->hdrs.cut)
+		return ADVFS_E_CORRUPT;
+	h = *v->h;
+	pos[0] = ADVFS_R64(h.far_pos);
+	for (i = 0; i < 2U; i++) {
+		if (pos[i] == 0)
+			continue;	/* there was no place for it */
+		h.pos = ADVFS_W64(pos[i]);
+		advfs5_hdr_seal(&h);
+		memset(buf, 0, sizeof(buf));
+		memcpy(buf, &h, sizeof(h));
+		rc = advfs5_vol_write(v, pos[i], buf, sizeof(buf));
+		if (rc == ADVFS_E_OK)
+			rc = advfs5_vol_flush(v);
+		if (rc != ADVFS_E_OK)
+			return rc;
+	}
+	return ADVFS_E_OK;
 }
