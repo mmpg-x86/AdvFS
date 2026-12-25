@@ -182,7 +182,8 @@ mark(struct check *ck, uint32_t vd, uint64_t blk, uint64_t len,
 		return;
 	}
 	for (i = blk; i < blk + len; i++) {
-		if (i >= ck->fs.vol[vd]->nblk) {
+		/* The header can have a new size already */
+		if (i >= ck->size[vd]) {
 			err(ck, "%s: volume %u has no block %" PRIu64, who, vd,
 			    i);
 			return;
@@ -1826,12 +1827,13 @@ check_table(struct check *ck, const advfs5_cell_t *first)
 	uint32_t i, n = 0, last = 0;
 	uint64_t max = 0;
 
-	if (f == NULL || advfs5_cell_access(first) != ADVFS5_READ_WRITE) {
-		err(ck, "%s: it has something that is not known here", who);
-		ck->res->newer = true;
-		return;
-	}
 	for (;;) {
+		/* What else is in the table counts */
+		if (advfs5_cell_access(&c) != ADVFS5_READ_WRITE) {
+			err(ck, "%s: it has something that is not known here",
+			    who);
+			ck->res->newer = true;
+		}
 		t = advfs5_cellrec_find(&c, ADVFS5_CR_VOLS);
 		if (t != NULL && ADVFS_R16(t->first) != n)
 			err(ck, "%s: a part of it is missing", who);
@@ -1858,17 +1860,18 @@ check_table(struct check *ck, const advfs5_cell_t *first)
 		    who))
 			break;
 	}
-	if (n != ADVFS_R16(f->nr_vols))
+	if (f != NULL && !ck->res->newer && n != ADVFS_R16(f->nr_vols))
 		err(ck, "%s: it has %u volumes, and not %u", who, n,
 		    ADVFS_R16(f->nr_vols));
-	if (ADVFS_R64(f->next_member) <= max)
+	if (f != NULL && ADVFS_R64(f->next_member) <= max)
 		err(ck, "%s: the next member would be %" PRIu64 ", which was "
 		    "in use", who, ADVFS_R64(f->next_member));
 	for (i = 1; i <= ADVFS5_MAX_VD; i++) {
-		if (ck->fs.vol[i] != NULL && ck->size[i] == 0) {
+		if (ck->fs.vol[i] == NULL || ck->size[i] != 0)
+			continue;
+		if (!ck->res->newer)
 			err(ck, "volume %u is not in the table", i);
-			ck->size[i] = ck->fs.vol[i]->nblk;
-		}
+		ck->size[i] = ck->fs.vol[i]->nblk;
 	}
 }
 

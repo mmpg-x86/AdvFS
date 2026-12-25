@@ -1130,6 +1130,37 @@ table_size(void)
 	    ((advfs5_vol_t *)(r + 1))->blk_cnt = ADVFS_W64(nblk + 9U));
 }
 
+/* The last block has the far copy of the header */
+static void
+table_small(void)
+{
+	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_VOLS, advfs5_vols_t,
+	    ((advfs5_vol_t *)(r + 1))->blk_cnt = ADVFS_W64(nblk - 1U));
+}
+
+/* A record that is not known, in the second cell of the table */
+static void
+table_newer(void)
+{
+	advfs5_cell_t *c = get(cells + 2U), *more = &c[C_ATTR2];
+	advfs5_cellrec_t *r = (void *)more->recs;
+
+	memset(more, 0, sizeof(*more));
+	more->file = ADVFS_W64(ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_FS));
+	more->kind = ADVFS5_CELL_MORE;
+	more->place = ADVFS_W16(1);
+	more->used = ADVFS_W16(8);
+	r->type = ADVFS_W16(77);
+	r->len = ADVFS_W16(8);
+	r->version = 1;
+	put(cells + 2U, c);
+	c = get(cells + 1U);
+	c[ADVFS5_FIXED_FS].next = ADVFS_W64(advfs5_cell_addr(1, 2, C_ATTR2));
+	put_fixed(c);
+	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_FS, advfs5_fs_t,
+	    { r->nr_vols = ADVFS_W16(2); r->next_member = ADVFS_W64(3ULL); });
+}
+
 static void
 bitmap_short(void)
 {
@@ -1337,6 +1368,8 @@ static const struct damage {
 	{ volume_reserve, "more blocks are held back" },
 	{ next_member,	"[ERR]" },
 	{ table_size,	"and not" },
+	{ table_small,	"volume 1 has no block" },
+	{ table_newer,	"table of volumes: it has something that is not known" },
 	{ bitmap_short,	"[ERR]" },
 	{ bitmap_empty,	"bitmap of volume 1: it is empty" },
 	{ summary_empty, "summary of volume 1: it is empty" },
@@ -1487,6 +1520,7 @@ damage(void)
 			    out);
 			nfail++;
 		}
+		CHECK(damages[i].make != table_newer || res.newer);
 		dumps(__LINE__, i);
 		keep(mem, true);
 	}
