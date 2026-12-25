@@ -18,6 +18,7 @@
 
 #include <linux/buffer_head.h>
 #include <linux/quotaops.h>
+#include <linux/statfs.h>
 
 #include "advfs_v5.h"
 
@@ -974,6 +975,32 @@ static int v5_get_nextdqblk(struct super_block *sb, struct kqid *qid,
 		}
 	}
 	return -ENOENT;
+}
+
+/* A folder of a project is as large as the limit of the project */
+void advfs_v5_quota_statfs(struct inode *inode, struct kstatfs *buf)
+{
+	const struct v5_inode *vi = V5_I(inode);
+	struct v5_quota *q = quota_on(inode->i_sb, PRJQUOTA);
+	advfs5_quota_t e;
+	uint64_t most, use;
+
+	if (IS_ERR(q) || !vi->project || !(vi->flags & ADVFS5_FL_PROJINHERIT) ||
+	    read_entry(inode->i_sb, q, vi->project, &e))
+		return;
+	most = ADVFS_R64(e.blks_soft) ?: ADVFS_R64(e.blks_hard);
+	use = ADVFS_R64(e.blks);
+	if (most && most < buf->f_blocks) {
+		buf->f_blocks = most;
+		buf->f_bfree = min(buf->f_bfree, most - min(use, most));
+		buf->f_bavail = min(buf->f_bavail, buf->f_bfree);
+	}
+	most = ADVFS_R64(e.files_soft) ?: ADVFS_R64(e.files_hard);
+	use = ADVFS_R64(e.files);
+	if (most && most < buf->f_files) {
+		buf->f_files = most;
+		buf->f_ffree = min(buf->f_ffree, most - min(use, most));
+	}
 }
 
 const struct quotactl_ops advfs_v5_quotactl_ops = {

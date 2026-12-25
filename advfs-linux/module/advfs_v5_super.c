@@ -798,6 +798,7 @@ static int v5_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_files = set->files + buf->f_ffree;
 	buf->f_namelen = ADVFS5_NAME_MAX;
 	buf->f_fsid = u64_to_fsid(huge_encode_dev(set->dev));
+	advfs_v5_quota_statfs(d_inode(dentry), buf);
 	return 0;
 }
 

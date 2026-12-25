@@ -443,6 +443,7 @@ int advfs_v5_quota_load(struct super_block *sb, struct v5_set *set,
     uint32_t flags, advfs5_cell_t *c);
 void advfs_v5_quota_show(struct super_block *sb, const struct v5_set *set);
 void advfs_v5_quota_free(struct v5_set *set);
+void advfs_v5_quota_statfs(struct inode *inode, struct kstatfs *buf);
 int advfs_v5_quota_grow(struct super_block *sb, struct v5_quota *q,
     uint64_t pos, bool keep);
 int advfs_v5_quota_charge(struct v5_txn *t, struct inode *inode,

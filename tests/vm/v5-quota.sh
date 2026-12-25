@@ -201,10 +201,16 @@ def project():
     fails(errno.EXDEV, os.rename, M + "/before", d + "/l")
     attrs(M + "/before", 0, 42)
     os.rename(M + "/before", d + "/l")
+    os.mkdir(M + "/before2")
     expect(get(2, 42)[1], 6)
     # Its limits count for everybody but root
     os.chmod(d, 0o777)
     limits(2, 42, bh=get(2, 42)[0] + 10 * bs, ih=8)
+    st, all = os.statvfs(d + "/sub"), os.statvfs(M)
+    expect((st.f_blocks, st.f_bavail, st.f_files, st.f_ffree),
+           (get(2, 42)[0] // bs + 10, 10, 8, 2))
+    if all.f_blocks <= st.f_blocks or os.statvfs(M + "/before2").f_blocks != all.f_blocks:
+        raise ValueError("size of the whole volume")
     def hard():
         with open(f, "wb", 0) as h:
             n = 0
