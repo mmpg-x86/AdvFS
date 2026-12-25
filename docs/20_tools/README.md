@@ -95,15 +95,15 @@ is one more reason for the copy.
 ## Format version 5
 
 Format version 5 has its own magic number in the superblock, which it calls the
-header.  The tools can show the header of such a volume, single blocks of its
-metadata and its log, and replay the log.  They cannot check, repair or list
-it.  Only `mkfs_advfs -x v5` makes such volumes.  It is EXPERIMENTAL: the
-format can still change.  The Linux module cannot mount them.
+header.  The tools can show such a volume, list and read its files, check it and
+replay its log.  They cannot repair it.  Only `mkfs_advfs -x v5` makes such
+volumes.  It is EXPERIMENTAL: the format can still change.  The Linux module
+cannot mount them.
 
 | Tool | On a volume of version 5 |
 |------|--------------------------|
 | `mkfs_advfs -x v5` | [Makes one](mkfs_advfs.md#volumes-of-version-5). |
-| `advfsdb` | [`header`, `block <n>` and `log`](advfsdb.md#volumes-of-version-5) show it.  Every other command exits with 2. |
+| `advfsdb` | [Shows and checks it](advfsdb.md#volumes-of-version-5).  It cannot write it, and not all commands are there yet. |
 | `fsck_advfs` | Refuses in every mode, then [prints the state of the header and its copies](fsck_advfs.md#format-version-5).  Exit status 8. |
 | `advfs-replay` | [Shows and replays the log](advfs-replay.md#volumes-of-version-5). |
 
@@ -132,7 +132,8 @@ It is [in doubt](#a-volume-in-doubt) if there is no such header, but
 - one of these places or the one at byte 131072 cannot be read,
 - or one has a header with the mark of an unfinished change,
 - or one of the two far places has a damaged header,
-- or at byte 131072 only the magic number of a version 5 header is damaged.
+- or at byte 131072 or in one of these places only the magic number of a
+  version 5 header is damaged.
 
 It is also in doubt if there is such a header, but the first magic number is the
 old one, with a wrong checksum.  Without any of these, the volume is taken as
@@ -157,6 +158,20 @@ message: `advfsdb` exits with 2, except for `header`, and `advfs-replay` with 1.
 
 [`mkfs_advfs`](mkfs_advfs.md#what-happens-to-old-data) replaces a volume of
 version 5 only with `-F` or after a yes.
+
+### The search before a write
+
+A volume with a damaged superblock can have copies of a header at other places,
+for example after the device has grown.  So before such a volume is opened for
+writing, and nothing above speaks for version 5, the tools look at the start of
+every 64 KiB of the device.  They say `<volume>: the superblock is damaged:
+looking for a header of version 5 on the whole volume, which can take long`.
+The volume is in doubt if one of these places has a header of version 5, a
+damaged one too, or cannot be read.  A good header that was made for another
+place does not count, as a file can hold an image.
+
+This concerns `fsck_advfs -p` and `-y`, `advfs-replay ... replay`,
+`advfsdb --rw` and `advfsimg-populate`.  Reading does not search.
 
 ### A volume in doubt
 

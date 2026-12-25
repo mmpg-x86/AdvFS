@@ -63,6 +63,12 @@ doubt](README.md#a-volume-in-doubt), for example after a change to version 5 was
 cut off.  `-n` and `-S` read it as one of version 4 and say so.  `-p` and `-y`
 refuse it with exit status 8, print the same lines and change nothing.
 
+Before `-p` and `-y` write to a volume with a damaged superblock, they can
+[search every 64 KiB of the device](README.md#the-search-before-a-write) for a
+header of version 5.  This can take long on a large volume, and a message says
+so.  `-n` and `-S` do not search.  So `-p` or `-y` can refuse a volume that `-n`
+reads without a word about version 5.
+
 ## What is checked
 
 The superblock, the metadata files, the mcells and extent maps, blocks with

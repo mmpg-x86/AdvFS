@@ -8,7 +8,8 @@
 ## Synopsis
 
 ```
-advfsdb [-r] [-V volume]... [-v index] [--rw] <volume> <command> [args]
+advfsdb [-r] [-V volume]... [-v index] [-f fileset] [--rw]
+        <volume> <command> [args]
 ```
 
 `advfsdb` runs one command and exits.  It shows what is on the volumes of a
@@ -23,12 +24,13 @@ Options come before the volume.
 | `-r` | Replay the journal in memory first, as a mount would.  Without it, the commands show the disk as it is.  Not together with `--rw`. |
 | `-V volume` | Another volume of the domain.  Can be given several times. |
 | `-v index` | The volume that block numbers are on, from 1.  Default: 1.  `-v 0` is wrong usage. |
+| `-f fileset` | [Version 5](#volumes-of-version-5) only: the fileset, by name or as `#<number>`.  Default: the first one. |
 | `--rw` | Allow commands that write. |
 
 A file is named by its path or by `#<tag>`.  Block numbers count blocks of
 8 KiB.  Numbers are decimal, or hex with `0x`.  A volume of
-[format version 5](#volumes-of-version-5) has its own block size and only
-three commands.
+[format version 5](#volumes-of-version-5) has its own block size and not all of
+the commands.
 
 ## Commands
 
@@ -485,19 +487,41 @@ unpacks it as a sparse file again.  Say which tools made the image and whether
 
 ## Volumes of version 5
 
-[Format version 5](README.md#format-version-5) is shown by `header`,
-`block <n>` and `log`.  [`mkfs_advfs -x
-v5`](mkfs_advfs.md#volumes-of-version-5) makes such volumes.  The examples of
-`header` and `block` are from one of 64 MiB.
+[Format version 5](README.md#format-version-5) is shown by these commands:
+
+| Command | What it does on version 5 |
+|---------|---------------------------|
+| `header` | [The header and its copies](#header). |
+| `block <n>` | [One block of metadata](#block). |
+| `log` | [The log](#log). |
+| `verify` | [The complete check](#verify-volumes-and-fileset). |
+| `volumes` | [The volumes, their metadata files and free space](#verify-volumes-and-fileset). |
+| `fileset` | [All filesets](#verify-volumes-and-fileset). |
+| `ls [-l] [file]`, `stat <file>`, `tag <file>`, `cat <file>` | [Folders and files](#files-on-version-5). |
+
+`domain`, `dir`, `names`, `owner`, `frag`, `orphans`, `export`, `metadump`,
+`salvage`, `repair` and `poke` are not there yet.  They say `<volume> has
+version 5 of the format, and "<command>" does not know it yet` and exit with 2.
+Nothing can be written yet.
+
+[`mkfs_advfs -x v5`](mkfs_advfs.md#volumes-of-version-5) makes such volumes.
+The examples of `header` and `block` are from one of 64 MiB.
 
 `advfsdb` uses these commands on a volume that [has version
 5](README.md#which-version-a-volume-has).  A volume [in
 doubt](README.md#a-volume-in-doubt) is read as one of version 4, and `--rw`
-exits with 2.  The command `header` reads any volume as one of version 5.
+exits with 2.  Before `--rw` opens a volume with a damaged superblock, it can
+[search the whole volume](README.md#the-search-before-a-write).  The command
+`header` reads any volume as one of version 5.
 
-- Every other command exits with 2.
-- `-r`, `-V` and `--rw` exit with 2.  This is so for `header` on any volume.
-- With `block`, a `-v` other than the number of the volume exits with 2.
+- The log is always replayed in memory.  `-r` and `--rw` exit with 2.  This is
+  so for `header` on any volume.
+- `-V` gives more volumes of the same file system.  `header` takes one volume
+  only.
+- `-f` is for `ls`, `stat`, `tag` and `cat`.  Other commands exit with 2.  On a
+  volume of version 4 `-f` exits with 2 too.
+- `-v` has to be the number of a volume that is given.  `block` reads from that
+  volume.  `header` does not look at it.
 - If there is no good header, every command but `header` exits with 2.  It says
   to look with `header`, and that the volume can also have version 4 with an
   interrupted change to version 5.
@@ -606,14 +630,112 @@ anchor B: the same
 log: 3 segments in use, 1 blocks to write
 ```
 
-The exit status is 1 if the log is damaged or cannot be read, or if the volume
-is not volume 1.
+The exit status is 1 if the log is damaged or cannot be read, or if volume 1 is
+not given.
 
 `log` also says [whether the blocks are in place](advfs-replay.md#the-output),
 and if the log cannot be replayed to the disk, why.  This does not change the
-exit status.  `advfsdb` takes one volume of version 5.  So for a log that
-changes blocks of another one, the reason is
-`it changes a volume that is not given`.
+exit status.  If the log changes blocks of another volume, give that one with
+`-V`, or the reason is `it changes a volume that is not given`.
+
+### verify, volumes and fileset
+
+These and the file commands below see the file system with the log replayed in
+memory.  The log is on volume 1, so volume 1 has to be given.
+
+`verify` checks everything.  It ends with `verify: OK`, with
+`verify: FAILED (<n> error(s))` or with `verify: INCOMPLETE, <reason>`, if not
+all could be checked.  It exits with 0 only for `OK`.  Leaks alone are still
+`OK`.
+
+```
+$ advfsdb f.img verify
+3 files, 2 folders, 1 other, 615 of 65536 blocks in use, 0 leaks
+verify: OK
+```
+
+The image of this and the next examples has 256 MiB.  It was made by `mkfs_advfs
+-x v5`, and the files were added as `tests/unit/test_mkfs5.c` does it.
+
+```
+$ advfsdb f.img volumes
+Filesystem "", 1 volume(s)
+  volume 1: in use, member 1, 65536 blocks
+Volume 1: f.img, 65536 blocks of 4096 bytes
+  cell file             3 blocks, 64-66
+  bitmap                3 blocks, 74-76
+  free              64921 blocks in 3 areas, the longest has 32742
+  summary               2 blocks, 72-72, hole, 73-73
+  held back          3276 blocks
+
+$ advfsdb f.img fileset
+Fileset 1 "default"
+  files        6
+  blocks       10
+  numbers      248
+```
+
+For `cell file`, `bitmap` and `summary` the number is how many blocks the file
+has, without holes.  The ranges behind it are blocks of the volume.
+`held back` is what is reserved for metadata.  `numbers` is how many file
+numbers the file directory has room for.
+
+### Files on version 5
+
+A file is a path from the root folder, or `#<number>`.  Symbolic links are not
+followed.  `-f` chooses the fileset.
+
+```
+$ advfsdb f.img ls -l
+  tag=2       d0755     3     0:0             4096  .
+  tag=2       d0755     3     0:0             4096  ..
+  tag=16      -0644     1     0:0            20380  tree
+  tag=17      -0644     2     0:0                5  tiny
+  tag=18      l0644     1     0:0                6  link
+  tag=19      d0644     2     0:0             4096  folder
+  tag=20      -0644     1     0:0                0  attr
+
+$ advfsdb f.img stat /tiny
+File 17, reuse 5, 1 cells, the first is 0x10000000000103
+Attributes: file
+  mode=0100644 uid=0 gid=0 project=0 nlink=2 size=5 blks=0 parent=2
+  atime  0.000000 (1970-01-01 00:00:00 UTC)
+  mtime  0.000000 (1970-01-01 00:00:00 UTC)
+  ctime  0.000000 (1970-01-01 00:00:00 UTC)
+Extended attributes:
+  user.test = "short"
+Contents: in the cells
+
+$ advfsdb f.img tag /attr
+File 20, reuse 5
+Cell 0: volume 1 block 2 cell 6, 400 bytes of records
+  record 1 (file), version 1, 168 bytes
+  record 5 (attribute), version 1, 232 bytes
+Cell 1: volume 1 block 2 cell 7, 320 bytes of records
+  record 6 (more of an attribute), version 1, 316 bytes
+```
+
+The contents of a small file can be in its cells.  For another file `stat` ends
+with its extent map:
+
+```
+Extent map: 5 blocks, 5 pieces, 3 blocks of a tree
+  blocks 0-0: volume 1 blocks 32771-32771
+  blocks 1-1: hole
+  blocks 2-2: volume 1 blocks 32772-32772
+  blocks 3-3: hole
+  blocks 4-4: volume 1 blocks 32773-32773
+```
+
+`stat` also shows the target of a symbolic link.  `cat` writes the contents to
+standard output.
+
+What is damaged is named, the rest is shown, and the exit status is 1.  A
+damaged attribute has `[ERR]`.  `cat` writes zeros for blocks that cannot be
+read, and says how many.  `ls -l` marks a name whose number belongs to another
+file now with `STALE`.  If the log is damaged, these commands, and `volumes` and
+`fileset`, say `The log is damaged: the blocks are shown as they are on the
+disk`, and exit with 1.
 
 ## Changing a volume
 

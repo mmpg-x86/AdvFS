@@ -396,7 +396,9 @@ change to version 5.
 A volume with a damaged superblock can be [in
 doubt](README.md#a-volume-in-doubt).  `scan`, `dump`, `verify` and
 `replay --dry-run` read it as one of version 4 and say so.  `replay` refuses it
-and exits with 1.
+and exits with 1.  Before `replay` writes to a volume with a damaged superblock,
+it can [search the whole volume](README.md#the-search-before-a-write) for a
+header of version 5, which can take long.
 
 ## Exit codes
 
