@@ -2431,11 +2431,43 @@ map_has(const advfs_map_t *map, uint32_t vd, uint32_t blk, uint32_t *page)
 	return false;
 }
 
+/* Whether a block cannot be one of a file: it is free, or two have it */
+static bool
+blk_bad(struct ck *ck, uint32_t vd, uint32_t blk)
+{
+	const struct volst *s = vol_st(ck, vd);
+
+	return s == NULL || s->sbm == NULL || blk >= s->pgs ||
+	    !bit_get(s->sbm, blk) || bit_get(s->dup, blk);
+}
+
+/* Whether the map has such a block for one of cnt pages */
+static bool
+map_bad(struct ck *ck, const advfs_map_t *map, uint32_t page, uint32_t cnt)
+{
+	const advfs_run_t *r;
+	uint32_t i, b;
+
+	for (i = 0; i < map->nrun; i++) {
+		r = &map->run[i];
+		if (r->blk == ADVFS_XTNT_TERM)
+			continue;
+		b = r->page < page ? page - r->page : 0;
+		for (; b < r->cnt && (r->page + b) - page < cnt; b++) {
+			if (blk_bad(ck, r->vd, r->blk + b))
+				return true;
+		}
+	}
+	return false;
+}
+
 /*
  * Whether the file has lost pages with the mcell at c: they are not in its map,
  * but their blocks are allocated, and nobody has them.  hole: whether the map
  * has nothing at all for one of them.  moved: whether the map has one of the
- * blocks, but for another page.
+ * blocks, but for another page, or a bad block where the mcell has a hole.  If
+ * the block there is good, then the mcell is one from before the hole was
+ * filled, or was never linked after the hole was made.
  *
  * A crash can leave mcells with extents behind that never were in the map, or
  * are not any more.  The module allocates and frees the blocks of those
@@ -2470,6 +2502,11 @@ cell_missed(struct ck *ck, const advfs_file_t *f, const advfs_cell_ref_t *c,
 		/* Nothing tells how long the last one is */
 		cnt = i + 1U < n ? ADVFS_R32(xx->bsXA[i + 1U].bfPage) : page;
 		cnt = cnt > page ? cnt - page : 1U;
+		if (blk == ADVFS_XTNT_TERM || blk == ADVFS_PERM_HOLE_START) {
+			/* The extent in front of it can seem to go on here */
+			*moved = *moved || map_bad(ck, &f->map, page, cnt);
+			continue;
+		}
 		for (; cnt > 0 && page < file_end(f) && blk < s->pgs;
 		    cnt--, page++, blk++) {
 			mapped = advfs_map_find(&f->map, page, &vd, &b);
@@ -4302,11 +4339,9 @@ static bool
 blk_wrong(struct ck *ck, const struct piece *p, uint32_t np, uint32_t vd,
     uint32_t blk)
 {
-	const struct volst *s = vol_st(ck, vd);
 	uint32_t i;
 
-	if (s == NULL || s->sbm == NULL || blk >= s->pgs ||
-	    !bit_get(s->sbm, blk) || bit_get(s->dup, blk))
+	if (blk_bad(ck, vd, blk))
 		return true;
 	for (i = 0; i < np; i++) {
 		if (p[i].vd == vd && blk >= p[i].blk &&
@@ -4314,6 +4349,37 @@ blk_wrong(struct ck *ck, const struct piece *p, uint32_t np, uint32_t vd,
 			return true;
 	}
 	return false;
+}
+
+/* The page behind the last one of an mcell with n extents.  False: not known */
+static bool
+cell_end(struct ck *ck, const struct xtra *x, const advfs_mcell_t *mc,
+    const advfs_xtra_xt_t *xx, uint32_t n, uint32_t *end)
+{
+	const advfs_xtra_xt_t *yy;
+	advfs_bmt_page_t pg;
+	advfs_cell_ref_t c;
+
+	*end = ADVFS_R32(xx->bsXA[n - 1U].bfPage);
+	if (ADVFS_R32(xx->bsXA[n - 1U].vdBlk) == ADVFS_XTNT_TERM &&
+	    ADVFS_R16(mc->nextVdIndex) == 0)
+		return true;
+	/* The last extent, or hole, goes on up to the next mcell */
+	c.vd = ADVFS_R16(mc->nextVdIndex);
+	c.page = mc->nextMCId.page;
+	c.cell = mc->nextMCId.cell;
+	if (c.cell >= ADVFS_BSPG_CELLS || cell_read(ck, &c, &pg) != ADVFS_E_OK)
+		return false;
+	mc = &pg.bsMCA[c.cell];
+	yy = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA) + sizeof(yy->bsXA[0]), NULL);
+	if (yy == NULL || ADVFS_R16(yy->xCnt) == 0 ||
+	    ADVFS_R32(mc->tag.num) != x->num ||
+	    ADVFS_R32(mc->tag.seq) != x->seq ||
+	    ADVFS_R32(yy->bsXA[0].bfPage) <= *end)
+		return false;
+	*end = ADVFS_R32(yy->bsXA[0].bfPage);
+	return true;
 }
 
 /* Whether the map has wrong blocks for a page of the mcell */
@@ -4337,8 +4403,7 @@ pages_wrong(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
 		n = ADVFS_R16(xx->xCnt);
 	if (n == 0)
 		return false;
-	end = ADVFS_R32(xx->bsXA[n - 1U].bfPage);
-	if (ADVFS_R32(xx->bsXA[n - 1U].vdBlk) != ADVFS_XTNT_TERM &&
+	if (!cell_end(ck, x, &pg.bsMCA[x->ref.cell], xx, n, &end) &&
 	    end < f->map.npages)
 		end++;
 	if (end > f->map.npages)
@@ -4349,36 +4414,6 @@ pages_wrong(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
 			return true;
 	}
 	return false;
-}
-
-/* The page behind the last one of an mcell with n extents.  False: not known */
-static bool
-cell_end(struct ck *ck, const struct xtra *x, const advfs_mcell_t *mc,
-    const advfs_xtra_xt_t *xx, uint32_t n, uint32_t *end)
-{
-	const advfs_xtra_xt_t *yy;
-	advfs_bmt_page_t pg;
-	advfs_cell_ref_t c;
-
-	*end = ADVFS_R32(xx->bsXA[n - 1U].bfPage);
-	if (ADVFS_R32(xx->bsXA[n - 1U].vdBlk) == ADVFS_XTNT_TERM)
-		return true;
-	/* The last extent goes on up to the first one of the next mcell */
-	c.vd = ADVFS_R16(mc->nextVdIndex);
-	c.page = mc->nextMCId.page;
-	c.cell = mc->nextMCId.cell;
-	if (c.cell >= ADVFS_BSPG_CELLS || cell_read(ck, &c, &pg) != ADVFS_E_OK)
-		return false;
-	mc = &pg.bsMCA[c.cell];
-	yy = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
-	    offsetof(advfs_xtra_xt_t, bsXA) + sizeof(yy->bsXA[0]), NULL);
-	if (yy == NULL || ADVFS_R16(yy->xCnt) == 0 ||
-	    ADVFS_R32(mc->tag.num) != x->num ||
-	    ADVFS_R32(mc->tag.seq) != x->seq ||
-	    ADVFS_R32(yy->bsXA[0].bfPage) <= *end)
-		return false;
-	*end = ADVFS_R32(yy->bsXA[0].bfPage);
-	return true;
 }
 
 /*

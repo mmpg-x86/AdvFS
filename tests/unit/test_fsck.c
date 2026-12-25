@@ -1646,6 +1646,148 @@ test_two(void)
 	}
 }
 
+/*
+ * A file whose blocks were in one piece, until holes were punched into it.
+ * Then the extent in front of an mcell that is left out seems to go on over
+ * its holes, and has the right blocks everywhere else.  It has 8 pages.
+ */
+static void
+test_holes(void)
+{
+	static const char *const names[] = { "file" };
+	static const uint32_t tags[] = { 20 };
+	/* The first page of an extent or hole in the mcells 1 to 3 */
+	static const struct {
+		uint32_t	n[3], page[3][2];
+		bool		hole[3][2];
+	} map[] = {
+		/* It starts with a hole */
+		{ { 2, 1, 2 }, { { 1, 2 }, { 4, 0 }, { 7, 8 } },
+		    { { true, false }, { true, false }, { false, true } } },
+		/* It ends with one */
+		{ { 2, 2, 2 }, { { 1, 2 }, { 4, 5 }, { 7, 8 } },
+		    { { false, true }, { false, true }, { false, true } } },
+	};
+	const uint32_t blk = BLK + 40U;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	uint32_t i, k, m, b, off, skip;
+	advfs_mcell_t *mc;
+	advfs_dom_t dom;
+	bool hole;
+	int rc;
+
+	printf("== an mcell with holes that is left out\n");
+	for (m = 0; m < 2; m++) {
+		/* 0: a good one.  Then the mcell that is left out.  3: none is,
+		 * but there is one for a hole that was never made */
+		for (skip = 0; skip < 4 - m; skip++) {
+			CHECK(sh("cp clean.img h.img") == 0);
+			CHECK(open_dom(&dom, "h.img") == ADVFS_E_OK);
+			rc = add_file(&dom, 0, 20, S_IFREG | 0644U,
+			    8 * ADVFS_PGSZ, "", true);
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
+			rc |= add_names(&dom, names, tags, 1);
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE,
+			    &pg);
+			xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
+			    sizeof(*xr), NULL);
+			CHECK(xr != NULL);
+			if (xr == NULL)
+				return;
+			xr->firstXtnt.mcellCnt = ADVFS_W16(4);
+			xr->firstXtnt.xCnt = ADVFS_W16(1);
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk);
+			xr->chainVdIndex = ADVFS_W32(1);
+			xr->chainMCId.page = PAGE;
+			xr->chainMCId.cell = skip == 1 ? 2 : 1;
+			for (b = 0, hole = false, i = 0; i < 3; i++) {
+				mc = &pg.bsMCA[i + 1U];
+				memset(mc, 0, sizeof(*mc));
+				mc->tag = pg.bsMCA[0].tag;
+				off = 0;
+				xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS,
+				    sizeof(*xx));
+				xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+				xx->xCnt = ADVFS_W16((uint16_t)map[m].n[i]);
+				for (k = 0; k < map[m].n[i]; k++) {
+					for (; b < map[m].page[i][k]; b++) {
+						memset(page, (int)('0' + b),
+						    sizeof(page));
+						rc |= advfs_dom_write(&dom, 1,
+						    blk + b, page);
+						if (!hole)
+							rc |= advfs_sbm_modify(
+							    &dom, 1, blk + b,
+							    1, true);
+					}
+					hole = map[m].hole[i][k];
+					xx->bsXA[k].bfPage = ADVFS_W32(b);
+					xx->bsXA[k].vdBlk = ADVFS_W32(hole ?
+					    ADVFS_XTNT_TERM : blk + b);
+				}
+				if (i < 2) {
+					mc->nextVdIndex = ADVFS_W16(1);
+					mc->nextMCId.page = PAGE;
+					mc->nextMCId.cell = (skip == 2 &&
+					    i == 0 ? 3U : i + 2U) & 0x1fU;
+				}
+			}
+			k = 4;
+			if (skip == 3) {
+				/* As mcell 1, but page 2 is a hole, too */
+				mc = &pg.bsMCA[k++];
+				*mc = pg.bsMCA[1];
+				mc->nextVdIndex = 0;
+				memset(&mc->nextMCId, 0, sizeof(mc->nextMCId));
+				off = 0;
+				xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS,
+				    sizeof(*xx));
+				xx->xCnt = ADVFS_W16(4);
+				xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+				xx->bsXA[2].bfPage = ADVFS_W32(3);
+				xx->bsXA[2].vdBlk = ADVFS_W32(blk + 3U);
+				xx->bsXA[3].bfPage = ADVFS_W32(4);
+				xx->bsXA[3].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+			}
+			pg.nextfreeMCId.cell = k & 0x1fU;
+			pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - k);
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE,
+			    &pg);
+			rc |= advfs_tag_relink(&dom, true);
+			CHECK(rc == ADVFS_E_OK &&
+			    advfs_dom_commit(&dom) == ADVFS_E_OK);
+			advfs_dom_close(&dom);
+
+			CHECK(sh("rm -rf h1 && mkdir h1") == 0);
+			if (skip == 3) {
+				CHECK(fsck("-p h.img") == 1);
+				CHECK(strstr(out, "leaves out") == NULL);
+				CHECK(fsck("--strict h.img") == 0);
+				CHECK(fsck("-S h1 h.img") == 0);
+				CHECK(sh("cmp holes h1/file") == 0);
+				continue;
+			}
+			if (skip == 0) {
+				CHECK(fsck("--strict h.img") == 0);
+				CHECK(fsck("-S h1 h.img") == 0);
+				CHECK(sh("mv h1/file holes") == 0);
+				continue;
+			}
+			CHECK(sh("cp h.img w.img") == 0);
+			CHECK(fsck("-p h.img") == 4);
+			CHECK(strstr(out, "leaves out mcell") != NULL);
+			CHECK(sh("cmp h.img w.img") == 0);
+			CHECK(fsck("-y h.img") == 1);
+			CHECK(fsck("--strict h.img") == 0);
+			CHECK(fsck("-S h1 h.img") == 0);
+			CHECK(sh("cmp holes h1/file") == 0);
+		}
+	}
+}
+
 /* A map that can be read, but that no module writes, and blocks that nothing
  * uses: one can be the reason for the other */
 static void
@@ -2239,6 +2381,7 @@ main(void)
 	test_free_list();
 	test_skip();
 	test_two();
+	test_holes();
 	test_odd();
 	test_same_page();
 	test_faults();
