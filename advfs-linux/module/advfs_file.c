@@ -127,11 +127,11 @@ static int advfs_swap_activate(struct swap_info_struct *sis,
 /* FIBMAP cannot say which volume a block is on */
 static sector_t advfs_bmap(struct address_space *mapping, sector_t block)
 {
-	const unsigned int shift = ADVFS_PGSHIFT - ADVFS_BH_SHIFT;
+	const struct advfs_sb_info *sbi = ADVFS_SB(mapping->host->i_sb);
+	const unsigned int shift = sbi->blk_bits - sbi->bh_bits;
 
 	/* FIBMAP counts blocks of s_blocksize, iomap those of the inode */
-	if (READ_ONCE(ADVFS_SB(mapping->host->i_sb)->vd_count) > 1 ||
-	    block > U32_MAX)
+	if (READ_ONCE(sbi->vd_count) > 1 || block > U32_MAX)
 		return 0;
 	return iomap_bmap(mapping, block << shift, ADVFS_IOMAP) >> shift;
 }
@@ -306,8 +306,9 @@ static const struct iomap_dio_ops advfs_dio_write_ops = {
 /* Does the file have blocks for all of the range? */
 static bool advfs_range_mapped(struct inode *inode, loff_t pos, size_t count)
 {
-	advfs_fob_t fob = pos / ADVFS_PGSZ;
-	advfs_fob_t last = (pos + count - 1) / ADVFS_PGSZ;
+	const struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+	advfs_fob_t fob = advfs_to_blks(sbi, pos);
+	advfs_fob_t last = advfs_to_blks(sbi, pos + count - 1);
 	const struct advfs_xt_map *map;
 	uint32_t i;
 
@@ -615,8 +616,9 @@ int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 /* Give the range blocks with zeros in them where it has none */
 static int advfs_fill_range(struct inode *inode, loff_t offset, loff_t len)
 {
-	advfs_fob_t fob = offset / ADVFS_PGSZ;
-	advfs_fob_t last = (offset + len - 1) / ADVFS_PGSZ;
+	const struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+	advfs_fob_t fob = advfs_to_blks(sbi, offset);
+	advfs_fob_t last = advfs_to_blks(sbi, offset + len - 1);
 
 	while (fob <= last) {
 		int n = advfs_extent_fill(inode, fob, last - fob + 1, NULL,
@@ -661,16 +663,17 @@ static int advfs_preallocate(struct inode *inode, int mode, loff_t offset,
 static int advfs_zero_file_range(struct inode *inode, loff_t start,
     loff_t end, bool punch)
 {
-	loff_t size = i_size_read(inode);
-	loff_t first = round_up(start, ADVFS_PGSZ);
-	loff_t last = round_down(end, ADVFS_PGSZ);
+	const struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+	loff_t size = i_size_read(inode), bsize = 1LL << sbi->blk_bits;
+	loff_t first = round_up(start, bsize);
+	loff_t last = round_down(end, bsize);
 	bool done;
 	int err;
 
 	/* What is behind the end of the file is cleared when it grows. A page
 	 * of which only that is left can go as a whole. */
 	if (end >= size)
-		last = max(last, round_up(size, ADVFS_PGSZ));
+		last = max(last, round_up(size, bsize));
 
 	if (start < min(first, size)) {
 		err = advfs_zero_range(inode, start,
@@ -696,9 +699,9 @@ static int advfs_zero_file_range(struct inode *inode, loff_t start,
 		return err;
 	truncate_pagecache_range(inode, first, last - 1);
 	if (punch)
-		return advfs_replace_pages(inode, first / ADVFS_PGSZ,
-		    last / ADVFS_PGSZ, (last - first) / ADVFS_PGSZ, size,
-		    &done);
+		return advfs_replace_pages(inode, advfs_to_blks(sbi, first),
+		    advfs_to_blks(sbi, last),
+		    advfs_to_blks(sbi, last - first), size, &done);
 	return advfs_zero_blocks(inode, first, last);
 }
 
@@ -708,8 +711,9 @@ static int advfs_shift_range(struct inode *inode, int mode, loff_t offset,
 {
 	bool insert = mode & FALLOC_FL_INSERT_RANGE;
 	loff_t size = i_size_read(inode);
-	advfs_fob_t first = offset / ADVFS_PGSZ;
-	advfs_fob_t pages = len / ADVFS_PGSZ;
+	const struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+	advfs_fob_t first = advfs_to_blks(sbi, offset);
+	advfs_fob_t pages = advfs_to_blks(sbi, len);
 	bool done;
 	int err;
 
@@ -753,6 +757,7 @@ static long advfs_fallocate(struct file *file, int mode, loff_t offset,
     loff_t len)
 {
 	struct inode *inode = file_inode(file);
+	loff_t bsize = 1LL << ADVFS_SB(inode->i_sb)->blk_bits;
 	int op = mode & ~FALLOC_FL_KEEP_SIZE;
 	loff_t new_size = 0;
 	int err;
@@ -785,12 +790,12 @@ static long advfs_fallocate(struct file *file, int mode, loff_t offset,
 	case FALLOC_FL_PUNCH_HOLE:
 		break;
 	case FALLOC_FL_COLLAPSE_RANGE:
-		if ((offset | len) & (ADVFS_PGSZ - 1) ||
+		if ((offset | len) & (bsize - 1) ||
 		    offset + len >= i_size_read(inode))
 			goto out;
 		break;
 	case FALLOC_FL_INSERT_RANGE:
-		if ((offset | len) & (ADVFS_PGSZ - 1) ||
+		if ((offset | len) & (bsize - 1) ||
 		    offset >= i_size_read(inode))
 			goto out;
 		new_size = i_size_read(inode) + len;
@@ -908,7 +913,7 @@ int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
 	stat->attributes_mask |= STATX_ATTR_NODUMP;
 	if (ADVFS_I(inode)->bsd_flags & ADVFS_UF_NODUMP)
 		stat->attributes |= STATX_ATTR_NODUMP;
-	stat->blksize = ADVFS_PGSZ;
+	stat->blksize = 1U << sbi->blk_bits;
 
 	if ((request_mask & STATX_DIOALIGN) && S_ISREG(inode->i_mode)) {
 		stat->dio_mem_align = READ_ONCE(sbi->dio_mem_align);

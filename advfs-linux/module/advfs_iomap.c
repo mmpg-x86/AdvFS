@@ -23,8 +23,8 @@ int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	struct super_block *sb = inode->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
-	advfs_fob_t fob = pos / ADVFS_PGSZ;
-	loff_t page_start = (loff_t)fob * ADVFS_PGSZ;
+	advfs_fob_t fob = advfs_to_blks(sbi, pos);
+	loff_t page_start = advfs_to_bytes(sbi, fob);
 	const advfs_kern_extent_t *kxt;
 	const struct advfs_xt_map *map;
 	struct advfs_volume *vol;
@@ -52,8 +52,8 @@ again:
 	if (kxt) {
 		vdblk = kxt->vdBlk;
 		vd_index = kxt->vdIndex;
-		start = (loff_t)kxt->bfPage * ADVFS_PGSZ;
-		end = (loff_t)READ_ONCE(kxt[1].bfPage) * ADVFS_PGSZ;
+		start = advfs_to_bytes(sbi, kxt->bfPage);
+		end = advfs_to_bytes(sbi, READ_ONCE(kxt[1].bfPage));
 		boundary = kxt > map->e && kxt[-1].vdIndex != vd_index;
 	} else if (map) {
 		uint32_t i;
@@ -64,7 +64,8 @@ again:
 		for (i = advfs_xt_behind(map, fob); i + 1 < map->count; i++) {
 			if (!advfs_blk_mapped(map->e[i].vdBlk))
 				continue;
-			end = min(end, (loff_t)map->e[i].bfPage * ADVFS_PGSZ);
+			end = min_t(loff_t, end,
+			    advfs_to_bytes(sbi, map->e[i].bfPage));
 			break;
 		}
 	}
@@ -75,9 +76,8 @@ again:
 		 * nothing in it visible that has not been written: the rest
 		 * stays past the end until a write that extends the file
 		 * clears it. Everything else needs a page of zeros. */
-		uint32_t count = DIV_ROUND_UP_ULL(min_t(loff_t,
-		    pos - page_start + length,
-		    (loff_t)ADVFS_FILL_MAX * ADVFS_PGSZ), ADVFS_PGSZ);
+		uint32_t count = advfs_to_blks_up(sbi, min_t(loff_t,
+		    pos - page_start + length, ADVFS_FILL_BYTES));
 		int ret = advfs_extent_fill(inode, fob, count, NULL,
 		    pos > page_start || page_start < i_size_read(inode));
 
@@ -112,9 +112,9 @@ again:
 		/* Only these pages are, not the run that they are part of.
 		 * A truncate cannot have made the run shorter: it waits for
 		 * the inode lock, or the folio lock of a page fault. */
-		vdblk += fob - (advfs_fob_t)(start / ADVFS_PGSZ);
+		vdblk += fob - advfs_to_blks(sbi, start);
 		start = page_start;
-		end = page_start + (loff_t)new * ADVFS_PGSZ;
+		end = page_start + advfs_to_bytes(sbi, new);
 		iomap->flags |= IOMAP_F_NEW;
 	}
 
@@ -147,7 +147,7 @@ again:
 	iomap->type = IOMAP_MAPPED;
 	iomap->offset = start;
 	iomap->length = end - start;
-	iomap->addr = vdblk * ADVFS_PGSZ;
+	iomap->addr = advfs_to_bytes(sbi, vdblk);
 	return 0;
 }
 

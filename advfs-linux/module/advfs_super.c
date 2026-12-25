@@ -76,7 +76,7 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 
 	buf->f_type = MSFS_MAGIC;
 	/* What files are allocated in, see advfs_getattr() */
-	buf->f_bsize = ADVFS_PGSZ;
+	buf->f_bsize = 1U << sbi->blk_bits;
 	buf->f_namelen = ADVFS_DIR_MAX_NAME;
 	/* fanotify needs one that is not 0 */
 	buf->f_fsid = uuid_to_fsid(sb->s_uuid.b);
@@ -99,8 +99,8 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 				continue;
 			have_sbm = true;
 			reserved += advfs_vol_reserve(vol);
-			total_blks += vol->total_clusters *
-			    vol->stg_cluster / (ADVFS_PGSZ / 512);
+			total_blks += vol->total_clusters * vol->stg_cluster >>
+			    (sbi->blk_bits - SECTOR_SHIFT);
 			{
 				int64_t free_c =
 				    atomic64_read(&vol->free_clusters) +
@@ -110,8 +110,8 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 				 * concurrent atomic_sub is possible. */
 				if (free_c > 0)
 					free_blks += (uint64_t)free_c *
-					    vol->stg_cluster /
-					    (ADVFS_PGSZ / 512);
+					    vol->stg_cluster >>
+					    (sbi->blk_bits - SECTOR_SHIFT);
 			}
 		}
 		if (have_sbm) {
@@ -119,8 +119,8 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 			buf->f_bfree = free_blks;
 			buf->f_bavail = free_blks - min(free_blks, reserved);
 		} else {
-			buf->f_blocks = bdev_nr_sectors(sb->s_bdev) /
-			    (ADVFS_PGSZ / 512);
+			buf->f_blocks = bdev_nr_sectors(sb->s_bdev) >>
+			    (sbi->blk_bits - SECTOR_SHIFT);
 			buf->f_bfree = buf->f_blocks;
 			buf->f_bavail = buf->f_bfree;
 		}
@@ -749,10 +749,6 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* iomap tells whose writes it submits */
 	sb->s_iflags |= SB_I_CGROUPWB;
 	sb->s_time_gran = 1000;	/* microseconds (Tru64 struct timeval) */
-	/* Page numbers are 32 bits wide on disk, and an extent map also holds
-	 * the number of the page behind the last one */
-	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
-	    (loff_t)ADVFS_FOB_DISK_MAX * ADVFS_PGSZ);
 
 	/*
 	 * Read fake superblock page (block MSFS_FAKE_SB_BLK).
@@ -790,10 +786,18 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		goto err_brelse;
 	}
 
+	/* All versions so far have blocks of the size of their metadata pages */
+	sbi->blk_bits = ADVFS_PGSHIFT;
+	sbi->bh_bits = min_t(unsigned int, PAGE_SHIFT, sbi->blk_bits);
+
 	/* For FIGETBSZ and FIBMAP. No sb_bread() from here on: the buffers have
-	 * ADVFS_BH_SIZE. */
-	sb->s_blocksize = ADVFS_PGSZ;
-	sb->s_blocksize_bits = ADVFS_PGSHIFT;
+	 * the size of bh_bits. */
+	sb->s_blocksize = 1UL << sbi->blk_bits;
+	sb->s_blocksize_bits = sbi->blk_bits;
+	/* Page numbers are 32 bits wide on disk, and an extent map also holds
+	 * the number of the page behind the last one */
+	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
+	    advfs_to_bytes(sbi, ADVFS_FOB_DISK_MAX));
 
 	sbi->ods_version = ADVFS_R32(dr->ods_version);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
@@ -839,8 +843,8 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		v1->state = ADVFS_VDS_ACTIVE;
 		v1->bdev_file = NULL;	/* VFS owns control vol bdev */
 		v1->bdev = sb->s_bdev;
-		sbi->atomic_min = ADVFS_BH_SIZE;
-		sbi->atomic_max = ADVFS_PGSZ;
+		sbi->atomic_min = 1U << sbi->bh_bits;
+		sbi->atomic_max = 1U << sbi->blk_bits;
 		advfs_note_dio_align(sbi, sb->s_bdev);
 		advfs_io_kern_init(&v1->io, &v1->kern_ctx, sb, sb->s_bdev);
 		v1->rbmt_blk = MSFS_RESERVED_BLKS;

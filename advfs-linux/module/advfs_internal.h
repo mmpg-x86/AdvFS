@@ -30,6 +30,7 @@
 
 /* ADVFS_KERNEL is set via Kbuild ccflags-y */
 #include "advfs/advfs_compat.h"
+#include "advfs/advfs_units.h"
 #include "advfs/ods.h"
 #include "advfs/ods_endian.h"
 #include "advfs/ods_validate.h"
@@ -387,6 +388,11 @@ struct advfs_sb_info {
 	advfs_tag_t		root_tag;
 	uint32_t		ods_version;
 
+	/* The size of a block, in which files and the allocator count, and of
+	 * a buffer, which cannot be larger than a page of memory */
+	unsigned int		blk_bits;
+	unsigned int		bh_bits;
+
 	/* Volume table — dynamically allocated, sized to max_vd_index.
 	 * Indexed by vdIndex-1. Allocated via kvcalloc after reading
 	 * domain root. UNUSED slots have state == ADVFS_VDS_UNUSED. */
@@ -590,6 +596,41 @@ static inline bool advfs_is_shutdown(struct super_block *sb)
 static inline sector_t advfs_blk_to_lin(advfs_blk_t advfs_blk)
 {
 	return (sector_t)advfs_blk * (ADVFS_PGSZ / ADVFS_BH_SIZE);
+}
+
+/*
+ * The same for what files and the allocator count in. The size of these blocks
+ * belongs to the file system. That of the metadata pages of versions 3 and 4,
+ * ADVFS_PGSZ, is part of their format.
+ */
+static inline u64 advfs_to_blks(const struct advfs_sb_info *sbi, u64 bytes)
+{
+	return advfs_bytes_to_blks(bytes, sbi->blk_bits);
+}
+
+static inline u64 advfs_to_blks_up(const struct advfs_sb_info *sbi, u64 bytes)
+{
+	return advfs_bytes_to_blks_up(bytes, sbi->blk_bits);
+}
+
+static inline u64 advfs_to_bytes(const struct advfs_sb_info *sbi, u64 blks)
+{
+	return advfs_blks_to_bytes(blks, sbi->blk_bits);
+}
+
+static inline sector_t advfs_to_sectors(const struct advfs_sb_info *sbi,
+    u64 blks)
+{
+	return advfs_blks_to_sectors(blks, sbi->blk_bits);
+}
+
+/* The blocks get new contents past the buffers that there can be for them */
+static inline void advfs_clean_aliases(const struct advfs_sb_info *sbi,
+    struct block_device *bdev, advfs_blk_t blk, u64 count)
+{
+	unsigned int shift = sbi->blk_bits - sbi->bh_bits;
+
+	clean_bdev_aliases(bdev, blk << shift, count << shift);
 }
 
 /* Longest extent map a file can have: the mcell chain that stores it is
@@ -1070,7 +1111,7 @@ int advfs_extent_set_bits(struct advfs_sb_info *sbi,
     advfs_blk_t start, uint32_t count);
 bool advfs_free_run_get(struct advfs_volume *vol, advfs_blk_t pos,
     advfs_blk_t *start, uint64_t *count);
-#define ADVFS_TRIM_MAX		(1U << 14)	/* pages taken at a time */
+#define ADVFS_TRIM_BYTES	(128 << 20)	/* taken at a time */
 int advfs_trim_volume(struct advfs_volume *vol, advfs_blk_t from,
     advfs_blk_t to, uint64_t minlen, uint64_t *trimmed);
 int advfs_vol_reserve(const struct advfs_volume *vol);
@@ -1135,7 +1176,7 @@ int fta_rbmt_put_rec_redo(struct super_block *sb, const void *rec,
 const advfs_xtra_xt_t *advfs_xtra_rec(const advfs_mcell_t *mc, uint32_t *cnt);
 void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
     uint32_t n);
-#define ADVFS_FILL_MAX		1024	/* pages at a time */
+#define ADVFS_FILL_BYTES	(8 << 20)	/* at a time */
 /* The most that one more piece adds to map_need of a file, if the map behind it
  * has to be written anyway */
 #define ADVFS_PIECE_NEED	6
