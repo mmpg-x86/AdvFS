@@ -49,6 +49,11 @@ typedef struct advfs5_jrnl {
 int advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_dev_t *vol, uint32_t nvol);
 void advfs5_jrnl_free(advfs5_jrnl_t *j);
 
+/* The block as the replay has made it, or NULL if it did not change, or the log
+ * is bad.  Its header and checksum are not up to date: that takes b.last. */
+const advfs5_jblk_t *advfs5_jrnl_find(const advfs5_jrnl_t *j, uint32_t vd,
+    uint64_t blk);
+
 /*
  * Whether all is in place, so that nothing has to be written.  False too if a
  * block cannot be read.

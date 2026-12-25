@@ -54,12 +54,32 @@ may_hold(const advfs5_dev_t *v, uint64_t blk)
 	    pos - log_pos(v) >= log_len(v);
 }
 
+static advfs5_jblk_t **
+head_of(const advfs5_jrnl_t *j, uint32_t vd, uint64_t blk)
+{
+	return &j->hash[(blk ^ vd * 40503U) % HASH_SZ];
+}
+
+const advfs5_jblk_t *
+advfs5_jrnl_find(const advfs5_jrnl_t *j, uint32_t vd, uint64_t blk)
+{
+	const advfs5_jblk_t *b;
+
+	if (j->state != ADVFS5_LOG_OK || j->replay != ADVFS5_LOG_OK)
+		return NULL;
+	for (b = *head_of(j, vd, blk); b != NULL; b = b->next) {
+		if (b->blk == blk && b->vd == vd)
+			return b->b.base != 0 ? b : NULL;
+	}
+	return NULL;
+}
+
 static struct advfs5_log_blk *
 get_blk(void *ctx, uint32_t vd, uint64_t blk)
 {
 	advfs5_jrnl_t *j = ctx;
 	const uint32_t size = j->vol[1]->blk_size;
-	advfs5_jblk_t **head = &j->hash[(blk ^ vd * 40503U) % HASH_SZ], *b;
+	advfs5_jblk_t **head = head_of(j, vd, blk), *b;
 
 	for (b = *head; b != NULL; b = b->next) {
 		if (b->blk == blk && b->vd == vd)
