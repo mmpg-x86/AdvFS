@@ -7,7 +7,8 @@
  * before. advfs_v5_super.c has the mount, advfs_v5_meta.c reads blocks, maps and
  * cells, advfs_v5_inode.c has files and their attributes, advfs_v5_data.c the
  * contents of files, and advfs_v5_dir.c folders. advfs_v5_txn.c has the
- * transactions, and advfs_v5_names.c what creates, renames and deletes files.
+ * transactions, advfs_v5_names.c what creates, renames and deletes files, and
+ * advfs_v5_attr.c what changes attributes.
  *
  * A super block is for the filesystem with all its volumes. Every mount shows a
  * fileset, whose files have a device number of their own.
@@ -138,6 +139,8 @@ struct v5_inode {
 						 * after its data is written.
 						 * Changed by transactions. */
 	enum v5_tail		tail;
+	struct rw_semaphore	attr_sem;	/* its cells after the first
+						 * one, and all attributes */
 	struct work_struct	ioend_work;	/* after writing */
 	spinlock_t		ioend_lock;
 	struct list_head	ioends;
@@ -230,6 +233,8 @@ void *advfs_v5_init_blk(struct v5_txn *t, uint64_t addr,
     const struct advfs5_blk_owner *owner);
 advfs5_cell_t *advfs_v5_txn_cell(struct v5_txn *t, uint64_t addr,
     const struct advfs5_cell_owner *owner);
+int advfs_v5_txn_read_cell(struct v5_txn *t, uint64_t addr,
+    const struct advfs5_cell_owner *owner, advfs5_cell_t *c);
 advfs5_cell_t *advfs_v5_new_cell(struct v5_txn *t, uint32_t vd,
     const struct advfs5_cell_owner *owner, uint64_t *addr);
 int advfs_v5_free_cell(struct v5_txn *t, uint64_t addr,
@@ -328,7 +333,65 @@ void advfs_v5_index_add(struct inode *dir, const struct qstr *name,
 void advfs_v5_index_remove(struct inode *dir, uint64_t blk);
 void advfs_v5_index_drop(struct inode *dir);
 
+/* advfs_v5_attr.c */
+
+/* An attribute to write */
+struct v5_attr {
+	struct v5_attr		*next;
+	const char		*name;		/* without the prefix */
+	const void		*value;		/* NULL removes it */
+	uint32_t		size;
+	uint8_t			name_len;
+	uint8_t			space;		/* ADVFS5_ATTR_ */
+	uint8_t			data[];		/* what the pointers can be
+						 * to */
+};
+
+/* The blocks of the value of an attribute, to free them. The list can go on in
+ * the next cells, and the last entry of each part ends where the next one
+ * begins. */
+struct v5_values {
+	bool			open;
+	advfs5_extent_t		last;
+	uint64_t		blks;		/* that are free now */
+};
+
+int advfs_v5_add_attr(struct v5_txn *t, struct inode *inode,
+    const struct v5_attr *attr);
+int advfs_v5_free_values(struct v5_txn *t, struct v5_values *v,
+    const advfs5_cell_t *c);
+/* Free cells from the end of the chain, but never the first one. more is set if
+ * another transaction has to go on. */
+int advfs_v5_cut_cells(struct v5_txn *t, struct inode *inode, bool only_empty,
+    bool *more);
+/* Put the attributes of a new file into a list */
+int advfs_v5_new_acl(struct v5_attr **list, struct posix_acl *acl, int type);
+int advfs_v5_new_security(struct v5_attr **list, struct inode *inode,
+    struct inode *dir, const struct qstr *name, bool *evm);
+/* If evm was set: the file has its number now, and gets the checksum of EVM */
+int advfs_v5_new_evm(struct inode *inode, struct inode *dir,
+    const struct qstr *name);
+void advfs_v5_free_attrs(struct v5_attr *list);
+int advfs_v5_xattr_set(const struct xattr_handler *handler,
+    advfs_idmap_t *idmap, struct dentry *dentry, struct inode *inode,
+    const char *name, const void *value, size_t size, int flags);
+int advfs_v5_set_acl(advfs_idmap_t *idmap, struct dentry *dentry,
+    struct posix_acl *acl, int type);
+
 /* advfs_v5_names.c */
+
+/* The record of a file, and what it is after the transaction */
+struct v5_rec {
+	struct inode		*inode;
+	advfs5_file_t		*f;
+	advfs5_file_t		after;
+	bool			contents;	/* mtime has changed */
+};
+
+struct advfs5_cell_owner advfs_v5_file_owner(struct inode *inode);
+bool advfs_v5_rec_get(struct v5_txn *t, struct v5_rec *r, struct inode *inode);
+void advfs_v5_rec_time(struct v5_rec *r, struct timespec64 now, bool contents);
+void advfs_v5_rec_done(struct v5_rec *r);
 extern const struct inode_operations advfs_v5_dir_iops;
 void advfs_v5_delete(struct inode *inode);
 /* Free the blocks behind the first ones, in as many transactions as it takes */
