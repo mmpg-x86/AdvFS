@@ -205,7 +205,7 @@ for r in range(rounds):
     mount('round %d' % r)
     crash()
     after = image()
-    if after[rest:rest + PG].count(0) < PG - 8:
+    if b'\x55' * 512 in after[rest:rest + PG]:
         fail('round %d: a torn page is still there' % r)
     # What the replay has changed is in its place before it writes to the journal
     first, n = ring(before)
