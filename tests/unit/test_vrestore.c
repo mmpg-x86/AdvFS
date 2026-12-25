@@ -398,6 +398,7 @@ save(const char *name, uint32_t from, uint32_t to)
 
 /* ---- The files --------------------------------------------------------- */
 
+#define SYNC_BLKS	120U
 #define BIG	700000U
 #define RND	150000U
 #define PART	5000U
@@ -956,6 +957,7 @@ test_wrong(void)
 {
 	char path[64];
 	struct stat st;
+	uint32_t i;
 
 	what = "a file with the mode of a directory";
 	begin("5.1", 8192, 0, false, false);
@@ -980,6 +982,37 @@ test_wrong(void)
 	CHECK(extract("v") == 1);
 	CHECK(strstr(out, "file: it has 200 bytes") != NULL);
 	CHECK(sh("cmp -n 200 src/a/big dst/file") == 0);
+
+	what = "a file that is too large";
+	begin("5.1", 8192, 0, false, false);
+	item(DIR_HDR, 2, S_IFDIR | 0755U, 512, 2, ".");
+	item(FILE_ATTR, 10, S_IFREG | 0644U, 200000, 2, "file");
+	stream(FILE_DATA, big, 200000, 0);
+	item(FILE_ATTR, 11, S_IFREG | 0644U, 200, 2, "small");
+	stream(FILE_DATA, big, 200, 0);
+	end();
+	save("v", 0, w.n);
+	CHECK(sh("chmod -R u+rwx dst; rm -r dst; ulimit -f 100; "
+	    VRESTORE_PATH " -x -C dst v") == 1);
+	CHECK(strstr(out, "file: not complete: ") != NULL);
+	CHECK(strstr(out, "\n1 files copied, 1 problems\n") != NULL);
+	CHECK(sh("cmp -n 200 src/a/big dst/small") == 0);
+
+	/* Each of them could be the next block, and none is */
+	what = "a header in each sector";
+	begin("5.1", 65536, 8, false, false);
+	item(DIR_HDR, 2, S_IFDIR | 0755U, 512, 2, ".");
+	end();
+	for (i = 1; i < SYNC_BLKS * 65536U / 512U; i++) {
+		uint8_t *b = w.buf + i * 512U;
+
+		memcpy(b, w.buf, HDR);
+		put16(b + 14, 1U + i);
+		put16(b + 16, 0);
+		put16(b + 16, crc16(b, HDR));
+	}
+	save("v", 0, SYNC_BLKS);
+	CHECK(sh("timeout 20 " VRESTORE_PATH " -t v") == 1);
 
 	what = "a directory without a place";
 	begin("5.1", 8192, 0, false, false);
@@ -1065,7 +1098,8 @@ main(int argc, char **argv)
 	xattrs = sh("setfattr -n user.x -v y src && setfattr -x user.x src")
 	    == 0;
 	if (!xattrs)
-		printf("SKIP: no extended attributes in %s\n", dir);
+		printf("NOTE: no extended attributes in %s, so they are not "
+		    "tested\n", dir);
 	test_good(xattrs);
 	test_damaged();
 	test_groups();
@@ -1078,5 +1112,5 @@ main(int argc, char **argv)
 	(void)sh("chmod -R u+rwx dst; cd / && rm -r \"$OLDPWD\"");
 	free(w.buf);
 	printf("%s\n", nfail == 0 ? "PASS" : "FAIL");
-	return nfail != 0 ? 1 : xattrs ? 0 : 77;
+	return nfail != 0;
 }
