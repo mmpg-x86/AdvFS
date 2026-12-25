@@ -8,6 +8,7 @@
 #include <kunit/test.h>
 
 #include "advfs_internal.h"
+#include "hdr5_vectors.h"
 #include "units_vectors.h"
 
 /* ------------------------------------------------------------------ */
@@ -157,11 +158,40 @@ static void advfs_test_lookup(struct kunit *test)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* The volume header of version 5                                     */
+/* ------------------------------------------------------------------ */
+
+static void advfs_test_hdr5(struct kunit *test)
+{
+	advfs5_hdr_t *h = kunit_kzalloc(test, sizeof(*h), GFP_KERNEL);
+	size_t i;
+
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	for (i = 0; i < ARRAY_SIZE(hdr5_vectors); i++)
+		KUNIT_EXPECT_EQ_MSG(test, hdr5_run(&hdr5_vectors[i], h),
+		    hdr5_vectors[i].want, "%s", hdr5_vectors[i].name);
+
+	for (i = 0; i < ARRAY_SIZE(hdr5_access_vectors); i++) {
+		const struct hdr5_access_vector *v = &hdr5_access_vectors[i];
+
+		hdr5_base(h);
+		h->incompat = ADVFS_W64(v->incompat);
+		h->ro_compat = ADVFS_W64(v->ro_compat);
+		h->log_incompat = ADVFS_W64(v->log_incompat);
+		KUNIT_EXPECT_EQ_MSG(test, advfs5_hdr_access(h, false),
+		    v->clean, "case %zu", i);
+		KUNIT_EXPECT_EQ_MSG(test, advfs5_hdr_access(h, true),
+		    v->replay, "case %zu", i);
+	}
+}
+
 static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_units),
 	KUNIT_CASE(advfs_test_blk_disk),
 	KUNIT_CASE(advfs_test_sbm_chunk),
 	KUNIT_CASE(advfs_test_lookup),
+	KUNIT_CASE(advfs_test_hdr5),
 	{}
 };
 

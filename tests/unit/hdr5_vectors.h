@@ -1,0 +1,211 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * hdr5_vectors.h -- headers of version 5 that are right or wrong
+ *
+ * For test_hdr5 and for the KUnit tests of the module. Each case is the header
+ * of hdr5_base() with a few fields changed.
+ */
+
+#ifndef _HDR5_VECTORS_H
+#define _HDR5_VECTORS_H
+
+#include "advfs/ods_endian.h"
+#include "advfs5_hdr.h"
+
+#define HDR5_FAR	((1ULL << 40) - ADVFS5_HDR_UNIT)
+
+struct hdr5_change {
+	size_t		off;
+	unsigned int	size;		/* bytes, 0 ends the list */
+	uint64_t	value;
+};
+
+struct hdr5_vector {
+	const char		*name;
+	uint64_t		at;	/* found there, 0: ADVFS5_HDR_POS */
+	bool			unsealed;
+	enum advfs5_hdr_state	want;
+	struct hdr5_change	change[6];
+};
+
+/* Volume 1 of 1 TiB with blocks of 4 KiB and a log of 512 MiB */
+static inline void
+hdr5_base(advfs5_hdr_t *h)
+{
+	size_t i;
+
+	memset(h, 0, sizeof(*h));
+	h->magic = ADVFS_W32(ADVFS_MAGIC_V5);
+	h->layout_rev = ADVFS_W32(ADVFS5_LAYOUT_REV);
+	h->generation = ADVFS_W64(7);
+	h->pos = ADVFS_W64(ADVFS5_HDR_POS);
+	for (i = 0; i < 16; i++) {
+		h->meta_uuid[i] = (uint8_t)(0xA0 + i);
+		h->uuid[i] = (uint8_t)(0xB0 + i);
+		h->hash_seed[i] = (uint8_t)(0xC0 + i);
+	}
+	h->blk_cnt = ADVFS_W64(1ULL << 28);
+	h->blk_size = ADVFS_W32(4096);
+	h->align_size = ADVFS_W32(4096);
+	h->vd_index = ADVFS_W16(1);
+	h->log_blk = ADVFS_W64(1024);
+	h->log_blk_cnt = ADVFS_W64(131072);
+	h->meta_blk = ADVFS_W64(64);
+	h->far_pos = ADVFS_W64(HDR5_FAR);
+	h->dev_size = ADVFS_W64(1ULL << 40);
+	h->hash_type = ADVFS_W16(ADVFS5_HASH_SIPHASH_2_4);
+}
+
+#define F(field)	offsetof(advfs5_hdr_t, field), \
+			sizeof(((advfs5_hdr_t *)0)->field)
+
+static const struct hdr5_vector hdr5_vectors[] = {
+	/* Right */
+	{ "as it is", 0, false, ADVFS5_HDR_OK, { { 0, 0, 0 } } },
+	{ "near copy", ADVFS5_HDR_NEAR_POS, false, ADVFS5_HDR_OK,
+	    { { F(pos), ADVFS5_HDR_NEAR_POS } } },
+	{ "far copy", HDR5_FAR, false, ADVFS5_HDR_OK,
+	    { { F(pos), HDR5_FAR } } },
+	{ "no far copy", 0, false, ADVFS5_HDR_OK, { { F(far_pos), 0 } } },
+	{ "volume 255", 0, false, ADVFS5_HDR_OK,
+	    { { F(vd_index), 255 }, { F(log_blk), 0 },
+	      { F(log_blk_cnt), 0 } } },
+	{ "blocks of 16 KiB", 0, false, ADVFS5_HDR_OK,
+	    { { F(blk_size), 16384 }, { F(blk_cnt), 1ULL << 26 } } },
+	{ "blocks of 64 KiB", 0, false, ADVFS5_HDR_OK,
+	    { { F(blk_size), 65536 }, { F(blk_cnt), 1ULL << 24 } } },
+	{ "unit of 64 KiB", 0, false, ADVFS5_HDR_OK,
+	    { { F(align_size), 65536 } } },
+	{ "largest volume, 4 KiB", 0, false, ADVFS5_HDR_OK,
+	    { { F(blk_cnt), 0x7FFFFFFFFFFFFULL } } },
+	{ "largest volume, 64 KiB", 0, false, ADVFS5_HDR_OK,
+	    { { F(blk_size), 65536 }, { F(blk_cnt), 0x7FFFFFFFFFFFULL } } },
+	{ "smallest log", 0, false, ADVFS5_HDR_OK,
+	    { { F(log_blk_cnt), 3 } } },
+	{ "log to the end", 0, false, ADVFS5_HDR_OK,
+	    { { F(log_blk_cnt), (1ULL << 28) - 1024 }, { F(far_pos), 0 } } },
+	{ "metadata in the last block", 0, false, ADVFS5_HDR_OK,
+	    { { F(meta_blk), (1ULL << 28) - 1 }, { F(far_pos), 0 } } },
+
+	/* Wrong */
+	{ "magic of version 4", 0, false, ADVFS5_HDR_NONE,
+	    { { F(magic), 0x12345678 } } },
+	{ "changed after the checksum", 0, true, ADVFS5_HDR_CRC,
+	    { { F(generation), 8 } } },
+	{ "spare changed after the checksum", 0, true, ADVFS5_HDR_CRC,
+	    { { 507, 1, 1 } } },
+	{ "layout revision 0", 0, false, ADVFS5_HDR_REV,
+	    { { F(layout_rev), 0 } } },
+	{ "next layout revision", 0, false, ADVFS5_HDR_REV,
+	    { { F(layout_rev), ADVFS5_LAYOUT_REV + 1 } } },
+	{ "header at the near place", ADVFS5_HDR_NEAR_POS, false,
+	    ADVFS5_HDR_POSITION, { { 0, 0, 0 } } },
+	{ "copy at the main place", 0, false, ADVFS5_HDR_POSITION,
+	    { { F(pos), ADVFS5_HDR_NEAR_POS } } },
+	{ "a place that is not the far one", 1ULL << 30, false,
+	    ADVFS5_HDR_POSITION, { { F(pos), 1ULL << 30 } } },
+	{ "copy of an unfinished upgrade", ADVFS5_HDR_NEAR_POS, false,
+	    ADVFS5_HDR_UNFINISHED,
+	    { { F(pos), ADVFS5_HDR_NEAR_POS },
+	      { F(flags), ADVFS5_HDR_UPGRADING } } },
+	{ "unknown flag", 0, false, ADVFS5_HDR_FLAGS,
+	    { { F(flags), 0x80000000U } } },
+	{ "blocks of 0", 0, false, ADVFS5_HDR_BLK_SIZE,
+	    { { F(blk_size), 0 } } },
+	{ "blocks of 8 KiB", 0, false, ADVFS5_HDR_BLK_SIZE,
+	    { { F(blk_size), 8192 } } },
+	{ "blocks of 128 KiB", 0, false, ADVFS5_HDR_BLK_SIZE,
+	    { { F(blk_size), 131072 } } },
+	{ "unit of 0", 0, false, ADVFS5_HDR_BLK_SIZE,
+	    { { F(align_size), 0 } } },
+	{ "unit of 512", 0, false, ADVFS5_HDR_BLK_SIZE,
+	    { { F(align_size), 512 } } },
+	{ "volume 0", 0, false, ADVFS5_HDR_VOLUME, { { F(vd_index), 0 } } },
+	{ "volume 256", 0, false, ADVFS5_HDR_VOLUME,
+	    { { F(vd_index), 256 } } },
+	{ "no UUID", 0, false, ADVFS5_HDR_VOLUME,
+	    { { 24, 8, 0 }, { 32, 8, 0 } } },
+	{ "no blocks", 0, false, ADVFS5_HDR_SIZE, { { F(blk_cnt), 0 } } },
+	{ "only the reserved part", 0, false, ADVFS5_HDR_SIZE,
+	    { { F(blk_cnt), 64 } } },
+	{ "a block too many, 4 KiB", 0, false, ADVFS5_HDR_SIZE,
+	    { { F(blk_cnt), 0x8000000000000ULL } } },
+	{ "a block too many, 64 KiB", 0, false, ADVFS5_HDR_SIZE,
+	    { { F(blk_size), 65536 }, { F(blk_cnt), 0x800000000000ULL } } },
+	{ "all ones", 0, false, ADVFS5_HDR_SIZE, { { F(blk_cnt), ~0ULL } } },
+	{ "no log", 0, false, ADVFS5_HDR_LOG,
+	    { { F(log_blk), 0 }, { F(log_blk_cnt), 0 } } },
+	{ "log in the reserved part", 0, false, ADVFS5_HDR_LOG,
+	    { { F(log_blk), 63 } } },
+	{ "log behind the end", 0, false, ADVFS5_HDR_LOG,
+	    { { F(log_blk), 1ULL << 28 } } },
+	{ "log over the end", 0, false, ADVFS5_HDR_LOG,
+	    { { F(log_blk_cnt), (1ULL << 28) - 1023 } } },
+	{ "log with a length that starts again at 0", 0, false,
+	    ADVFS5_HDR_LOG, { { F(log_blk_cnt), ~0ULL - 512 } } },
+	{ "log without a ring", 0, false, ADVFS5_HDR_LOG,
+	    { { F(log_blk_cnt), 2 } } },
+	{ "log not on a unit", 0, false, ADVFS5_HDR_LOG,
+	    { { F(align_size), 16384 }, { F(log_blk), 1025 } } },
+	{ "log with a part of a unit", 0, false, ADVFS5_HDR_LOG,
+	    { { F(align_size), 16384 }, { F(log_blk_cnt), 131073 } } },
+	{ "log on volume 2", 0, false, ADVFS5_HDR_LOG,
+	    { { F(vd_index), 2 } } },
+	{ "metadata in the reserved part", 0, false, ADVFS5_HDR_META,
+	    { { F(meta_blk), 63 } } },
+	{ "metadata behind the end", 0, false, ADVFS5_HDR_META,
+	    { { F(meta_blk), 1ULL << 28 } } },
+	{ "metadata in the log", 0, false, ADVFS5_HDR_META,
+	    { { F(meta_blk), 1024 } } },
+	{ "far copy in the reserved part", 0, false, ADVFS5_HDR_FAR,
+	    { { F(far_pos), 196608 } } },
+	{ "far copy not on a unit", 0, false, ADVFS5_HDR_FAR,
+	    { { F(far_pos), HDR5_FAR - 4096 } } },
+	{ "far copy behind the end", 0, false, ADVFS5_HDR_FAR,
+	    { { F(far_pos), 1ULL << 40 } } },
+	{ "far copy over the end", 0, false, ADVFS5_HDR_FAR,
+	    { { F(blk_cnt), (1ULL << 28) - 1 } } },
+	{ "far copy in the log", 0, false, ADVFS5_HDR_FAR,
+	    { { F(far_pos), 4194304 } } },
+	{ "far copy over the metadata", 0, false, ADVFS5_HDR_FAR,
+	    { { F(far_pos), 262144 } } },
+	{ "hash 0", 0, false, ADVFS5_HDR_HASH, { { F(hash_type), 0 } } },
+	{ "hash 2", 0, false, ADVFS5_HDR_HASH, { { F(hash_type), 2 } } },
+};
+
+/* The header of a case, and what the check says about it */
+static inline enum advfs5_hdr_state
+hdr5_run(const struct hdr5_vector *v, advfs5_hdr_t *h)
+{
+	const struct hdr5_change *c = v->change;
+	unsigned int i;
+
+	hdr5_base(h);
+	advfs5_hdr_seal(h);
+	for (; c < v->change + 6 && c->size; c++)
+		for (i = 0; i < c->size; i++)
+			((uint8_t *)h)[c->off + i] =
+			    (uint8_t)(c->value >> (8 * i));
+	if (!v->unsealed)
+		advfs5_hdr_seal(h);
+	return advfs5_hdr_check(h, v->at ? v->at : ADVFS5_HDR_POS);
+}
+
+/* How the volume may be used with these marks */
+struct hdr5_access_vector {
+	uint64_t		incompat, ro_compat, log_incompat;
+	enum advfs5_access	clean, replay;
+};
+
+static const struct hdr5_access_vector hdr5_access_vectors[] = {
+	{ 0, 0, 0, ADVFS5_READ_WRITE, ADVFS5_READ_WRITE },
+	{ 1ULL << 63, 0, 0, ADVFS5_REFUSE, ADVFS5_REFUSE },
+	{ 0, 1ULL << 63, 0, ADVFS5_READ_ONLY, ADVFS5_READ_ONLY },
+	{ 0, 0, 1ULL << 63, ADVFS5_READ_WRITE, ADVFS5_REFUSE },
+	{ 0, 1ULL << 63, 1ULL << 63, ADVFS5_READ_ONLY, ADVFS5_REFUSE },
+	{ 1ULL << 63, 1ULL << 63, 0, ADVFS5_REFUSE, ADVFS5_REFUSE },
+};
+
+#undef F
+
+#endif /* _HDR5_VECTORS_H */
