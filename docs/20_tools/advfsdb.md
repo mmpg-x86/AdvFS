@@ -772,11 +772,10 @@ counted, because `mkfs_advfs` does not clear them.
 The exit status is 1 if a volume is missing, something cannot be read, the check
 finds errors or something is counted as left out.  Blocks of metadata can then be
 missing in the images, but the images are written.  Errors that
-[`fsck_advfs`](fsck_advfs.md#format-version-5) can repair in the fixed cells,
-the bitmap and the summary do not count as errors of the check here.  So the
-exit status can be 0 for a volume with wrong entries in a block of the bitmap or
-the summary that has a right checksum.  A damaged block that is left out and
-counted makes it 1.
+[`fsck_advfs`](fsck_advfs.md#format-version-5) can repair do not count as errors
+of the check here.  So the exit status can be 0 for a volume with wrong entries
+in a block of metadata that has a right checksum.  A damaged block that is left
+out and counted makes it 1.
 
 ### Files on version 5
 
