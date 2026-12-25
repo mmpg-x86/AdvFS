@@ -875,6 +875,12 @@ int advfs_log5_force(struct advfs_log5 *l)
 	return err;
 }
 
+void advfs_log5_shutdown(struct advfs_log5 *l)
+{
+	WRITE_ONCE(l->failed, true);
+	wake_up_all(&l->wait);
+}
+
 /* ------------------------------------------------------------------ */
 /* Mount and unmount                                                  */
 /* ------------------------------------------------------------------ */
