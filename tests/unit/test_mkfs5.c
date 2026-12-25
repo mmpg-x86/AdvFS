@@ -1506,6 +1506,29 @@ metadump(void)
 	(void)unlink(copy);
 }
 
+/* The header and its copies, with one change by the caller */
+static void
+put_hdrs(const advfs5_hdr_t *h, bool copies)
+{
+	const uint64_t pos[] = { ADVFS5_HDR_POS, ADVFS5_HDR_NEAR_POS,
+	    ADVFS_R64(h->far_pos) };
+	advfs5_hdr_t t = *h;
+	uint32_t i;
+
+	for (i = 0; i < (copies ? 3U : 1U); i++) {
+		t.pos = ADVFS_W64(pos[i]);
+		advfs5_hdr_seal(&t);
+		CHECK(pwrite(fd, &t, sizeof(t), (off_t)pos[i]) ==
+		    (ssize_t)sizeof(t));
+	}
+}
+
+static void
+spoil(uint64_t pos)
+{
+	CHECK(pwrite(fd, "x", 1, (off_t)pos + 20) == 1);
+}
+
 static void
 show(void)
 {
@@ -1652,6 +1675,14 @@ show(void)
 	DB("ls /folder", 1, "  (1 damaged blocks or pieces)\n");
 	DB("cat /folder/again", 1, "not found, but the folder is damaged");
 	keep(mem, true);
+	/* The header, which fsck calls an error too */
+	spoil(ADVFS5_HDR_NEAR_POS);
+	DB("verify", 0, "the copies of the header are not equal to it\n");
+	put_hdrs(&hdr, true);
+	spoil(ADVFS5_HDR_POS);
+	DB("verify", 1, "the header is damaged, and one of its copies");
+	CHECK(strstr(out, "verify: FAILED (1 error(s))\n") != NULL);
+	put_hdrs(&hdr, true);
 	free(mem);
 	good(__LINE__);
 }
@@ -1662,23 +1693,6 @@ show(void)
 
 #define FSCK(args, want, text)						\
 	expect(__LINE__, run(FSCK_PATH, args, ""), want, text)
-
-/* The header and its copies, with one change by the caller */
-static void
-put_hdrs(const advfs5_hdr_t *h, bool copies)
-{
-	const uint64_t pos[] = { ADVFS5_HDR_POS, ADVFS5_HDR_NEAR_POS,
-	    ADVFS_R64(h->far_pos) };
-	advfs5_hdr_t t = *h;
-	uint32_t i;
-
-	for (i = 0; i < (copies ? 3U : 1U); i++) {
-		t.pos = ADVFS_W64(pos[i]);
-		advfs5_hdr_seal(&t);
-		CHECK(pwrite(fd, &t, sizeof(t), (off_t)pos[i]) ==
-		    (ssize_t)sizeof(t));
-	}
-}
 
 /* Leave this new contents of a block in the log, as before an unmount.  It
  * is the next epoch, and the numbers go on. */
@@ -1751,12 +1765,6 @@ on_disk(void)
 
 	return (uint8_t *)find(&c[C_TINY], ADVFS5_CR_DATA) +
 	    sizeof(advfs5_part_t);
-}
-
-static void
-spoil(uint64_t pos)
-{
-	CHECK(pwrite(fd, "x", 1, (off_t)pos + 20) == 1);
 }
 
 /* The header is the one of mkfs again */

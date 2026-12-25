@@ -68,8 +68,20 @@ static int
 cmd_verify(const advfs5_dev_t *v, uint32_t nvol)
 {
 	advfs5_check_res_t r;
-	int rc = advfs5_check(v, nvol, stdout, &r);
+	uint32_t i, nerr = 0;
+	int rc;
 
+	for (i = 0; i < nvol; i++) {
+		if (v[i].hdrs.best != ADVFS5_COPY_MAIN) {
+			printf("[ERR]  %s: the header is damaged, and one of "
+			    "its copies was used\n", v[i].path);
+			nerr++;
+		} else if (!advfs5_hdrs_same(&v[i].hdrs)) {
+			printf("[OLD]  %s: the copies of the header are not "
+			    "equal to it\n", v[i].path);
+		}
+	}
+	rc = advfs5_check(v, nvol, stdout, &r);
 	if (rc == ADVFS_E_NOENT)
 		return fail("the log is on volume 1, which is not given");
 	if (rc == ADVFS_E_OK)
@@ -86,9 +98,9 @@ cmd_verify(const advfs5_dev_t *v, uint32_t nvol)
 		    "there is something that this program does not know");
 		return EX_BAD;
 	}
-	if (r.nerr + r.nfix > 0) {
-		printf("verify: FAILED (%" PRIu64 " error(s))\n", r.nerr +
-		    r.nfix);
+	if (nerr + r.nerr + r.nfix > 0) {
+		printf("verify: FAILED (%" PRIu64 " error(s))\n", nerr +
+		    r.nerr + r.nfix);
 		return EX_BAD;
 	}
 	printf("verify: OK\n");
