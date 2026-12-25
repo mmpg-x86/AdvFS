@@ -2608,7 +2608,7 @@ main(void)
 	test_cut_dir();
 
 	printf("== a volume of version 5\n");
-	for (i = 0; i < 5; i++) {
+	for (i = 0; i < 6; i++) {
 		advfs_domain_root_t dr;
 		uint8_t sb[ADVFS_PGSZ];
 		uint32_t magic;
@@ -2617,7 +2617,8 @@ main(void)
 
 		/* 0: complete.  1: the old second magic number is still there.
 		 * 2: only the copy.  3: only the copy, while the volume still
-		 * has version 4.  4: a version after that. */
+		 * has version 4.  4: a version after that.  5: as 3, but the
+		 * first sector is damaged. */
 		CHECK(sh("cp clean.img c.img") == 0);
 		snprintf(path, sizeof(path), "%s/c.img", dir);
 		fp = fopen(path, "r+");
@@ -2637,7 +2638,7 @@ main(void)
 			magic = 0;
 			memcpy(sb + MSFS_MAGIC_OFFSET, &magic, sizeof(magic));
 		}
-		if (i == 2 || i == 3) {
+		if (i == 2 || i == 3 || i == 5) {
 			CHECK(fseek(fp, 24 * ADVFS_PGSZ, SEEK_SET) == 0 &&
 			    fwrite(sb, sizeof(sb), 1, fp) == 1);
 			memset(sb, 0, sizeof(sb));
@@ -2645,12 +2646,14 @@ main(void)
 		if (i != 3)
 			CHECK(fseek(fp, MSFS_FAKE_SB_BLK * ADVFS_PGSZ,
 			    SEEK_SET) == 0 &&
-			    fwrite(sb, sizeof(sb), 1, fp) == 1);
+			    fwrite(sb, i == 5 ? 512 : sizeof(sb), 1, fp) == 1);
 		CHECK(fclose(fp) == 0);
 		CHECK(sh("cp c.img t.img && rm -rf v5 && mkdir v5") == 0);
 		rc = i == 3 ? 0 : 8;
 		CHECK(fsck("c.img") == rc);
 		CHECK((strstr(out, "version 5") != NULL) == (rc != 0));
+		CHECK((strstr(out, "or version 4") != NULL) ==
+		    (i == 2 || i == 5));
 		CHECK(fsck("-p c.img") == rc);
 		CHECK(fsck("-y c.img") == rc);
 		CHECK(fsck("-S v5 c.img") == rc);
