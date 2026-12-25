@@ -439,6 +439,14 @@ name, a folder without a name that was deleted while open and whose record has
 an impossible parent, and wrong numbers of the metadata files in the fixed
 cells.
 
+An error `<n> blocks have another owner too, the first is <n> on volume <n>` is
+not repaired, because nobody can say which owner is right.  At the end of the
+check, lines such as `file 16 of fileset 1 has blocks <n>-<n> of volume <n>`
+name the owners of these blocks: files, file directories, the header, the log,
+the copy of the fixed cells, the cell file, the bitmap, the summary, the
+directory of filesets and the list of unfinished work, but not attributes.
+After 64 ranges of shared blocks the check only says that there are more.
+
 ```
 $ fsck_advfs -p a.img
 [ERR]  folder 2 of fileset 1: block 0: wrong size of the largest free entry
