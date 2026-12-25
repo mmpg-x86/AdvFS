@@ -190,12 +190,17 @@ better use -b <size>`.  Sectors larger than 64 KiB are refused.
 
 What is said above about [old data](#what-happens-to-old-data) holds here too.
 On a block device `mkfs_advfs` also discards the range of the new volume, unless
-`-K` is given.  This happens after all checks and questions, and before anything
-is written.  Nothing behind the end of the volume is discarded.  A device that
-has no discard is no error.  If a discard fails, `mkfs_advfs` says `the device
-cannot be discarded: <reason>` and goes on.  It does not depend on what
-discarded blocks contain.  Image files are emptied instead, as with version 4,
-also with `-K`.
+`-K` is given.  This happens after all checks and questions.  Before the discard,
+`mkfs_advfs` clears the start of the device, with the superblock, the header and
+its near copy, and the far copy of an old volume of version 5.  It flushes the
+device.  So a power cut in the discard does not leave an old header without its
+metadata.  After the discard it clears the same places again, with the rest
+that it always clears.  With `-K` they are cleared once.
+
+Nothing behind the end of the volume is discarded.  A device that has no discard
+is no error.  If a discard fails, `mkfs_advfs` says `the device cannot be
+discarded: <reason>` and goes on.  It does not depend on what discarded blocks
+contain.  Image files are emptied instead, as with version 4, also with `-K`.
 
 ## mkfs.advfs
 

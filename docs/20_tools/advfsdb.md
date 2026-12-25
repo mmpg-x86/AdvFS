@@ -734,25 +734,49 @@ Without `-n`:
 - The values of extended attributes and ACLs, the targets of symbolic links and
   the contents of tiny files are not in the image.  Only their lengths are.
 - Sizes, times, owners and block numbers are as they were.
-- A block or cell that does not look like metadata is left out.  `metadump` says
-  `<n> blocks or cells do not look like metadata, and are left out.`
+- Spare fields and the unused parts of blocks of metadata are zeros.
+- Bits of the bitmap behind the end of the volume are set.
+- A block or cell that does not look like metadata is left out.
 - A damaged copy of the header is left out.
 
 `fsck_advfs` says about the same of the images as of the volumes, but not for
 what is left out.
 
-With `-n` everything is as it is on the volume, with the log.  Names, the
-contents of tiny files, extended attributes and targets of links are in the
-image.  A damaged block is copied as it is, whatever is in it.  `fsck_advfs`
-says the same of the images as of the volumes.  Use `-n` for a damaged volume,
-if its owner agrees to share all this.
+With `-n` names, the contents of tiny files, extended attributes and targets of
+links are in the image, as they are on the volume, with the log.  A block of
+metadata with a right checksum is copied whole.  Only these are copied:
+
+- blocks of metadata with a right checksum,
+- the blocks of a value of an attribute, if the value has a right checksum.
+  What follows the value in its last block is zeros.
+- pages and anchors of the log with a right checksum,
+- the 512 bytes of each place of the header that has the magic number, also of a
+  damaged one.
+
+A target of a symbolic link that is in blocks of its own is never copied.  No
+program writes a target in this way.
+
+A block that only the log has is not copied, and this is no error.  Other damaged
+blocks, values and targets, and places of the header without the magic number,
+are left out.  So `fsck_advfs` can say something else of the image than of the
+volume at these places.  Use `-n` for a damaged volume, if its owner agrees to
+share all this.
+
+In both cases `metadump` says `<n> blocks or cells do not look like metadata, and
+are left out.` if it counts something that it left out.  With `-n`, blocks and
+places of the header that are all zeros are not counted.  The log anchors are at
+the start of the first and of the last unit of the log.  Such a place that is
+neither all zeros nor a valid anchor is counted.  Other pages of the log are not
+counted, because `mkfs_advfs` does not clear them.
 
 The exit status is 1 if a volume is missing, something cannot be read, the check
-finds errors or, without `-n`, something is left out.  Blocks of metadata can
-then be missing in the images, but the images are written.  Errors that
+finds errors or something is counted as left out.  Blocks of metadata can then be
+missing in the images, but the images are written.  Errors that
 [`fsck_advfs`](fsck_advfs.md#format-version-5) can repair in the fixed cells,
-the bitmap and the summary do not count as errors here.  So with `-n` the exit
-status can be 0 for a volume that has them.
+the bitmap and the summary do not count as errors of the check here.  So the
+exit status can be 0 for a volume with wrong entries in a block of the bitmap or
+the summary that has a right checksum.  A damaged block that is left out and
+counted makes it 1.
 
 ### Files on version 5
 
