@@ -201,6 +201,10 @@ records must be of one round and the one before it.  If they are not, nothing
 tells which ones are the newest.  The journal cannot be replayed, and `scan`
 says that a page that is needed is missing.
 
+If the journal is clean, this is no error.  `scan` then says that the log is
+clean, and `dump` says `The log is clean, but not all of its old records can be
+shown.`  Both exit with 0.
+
 If all records are old, what they have changed is in its place.  Nothing is
 replayed, but `replay` still looks for [deleted files](#deleted-files).  `scan`
 and `dump` say:
