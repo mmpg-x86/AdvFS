@@ -100,17 +100,17 @@ blocks.  If the rest of the check finds no error, the owner of each block is
 known.  So these can be repaired: damaged blocks of both, blocks that are in use
 but marked free, and wrong entries.
 
-The use in the quotas of users and groups is compared with the files.  This is
-done only for a fileset whose quota is on, which its record says.  What a quota
-that is off says does not matter.  Counted are the root folder and all files with
-a number from 16 up, also deleted ones that are still open, each with the blocks
-in its record.  Quotas for projects are not compared.
+The use in the quotas of users, groups and projects is compared with the files.
+This is done only for a fileset whose quota is on, which its record says.  What a
+quota that is off says does not matter.  Counted are the root folder and all
+files with a number from 16 up, also deleted ones that are still open, each with
+the blocks in its record.
 
 A wrong entry is an `[ERR]` line, for example `fileset 1: user 1000 has 2 files
 with 5 blocks, and not 1 with 4 as in the quotas`.  `-p` and `-y` correct it.
 Limits are never changed.  The end of a grace time is cleared if there is no
 more than the soft limit.  It is not started.  Then `fsck_advfs` prints `The use
-of <n> users and groups was corrected in the quotas.`
+of <n> users, groups and projects was corrected in the quotas.`
 
 A header can have marks for features.  An unknown read-only mark on any volume
 is `volume <n> has features that are not known here`.  An unknown mark for the
@@ -346,24 +346,31 @@ repair.
 | `block <n> is full, but its map says something else` (or `not full`), `the map in block <n> calls itself free` | The bit in the map is changed. |
 | `it has <n> blocks, and not <n>` or `it ends at block <n>, but has <n> bytes`, for a `fileset <n>` | The blocks and bytes of its file directory are set. |
 | An entry of the list of unfinished work: the file does not exist, it is to be deleted but has names or is there twice, or it is to be truncated but has no name or is not a regular file | The entry is removed. |
-| `<n> users have files and no place in the quotas, the first is <id>` (or `groups`): the quota has no block for them | The quota is turned off. |
-| `the quotas for users are on, but file <n> does not exist` (or `groups`) | The quota is turned off. |
+| `<n> users have files and no place in the quotas, the first is <id>` (or `groups`, `projects`): the quota has no block for them | The quota is turned off. |
+| `the quotas for users are on, but file <n> does not exist` (or `groups`, `projects`) | The quota is turned off. |
+| `file <n> is in cell <v>.<p>.<c>, but its entry is free` (or `does not lead there`) | The entry of the file directory gets the address of that cell.  The cell is the first one of the file.  In the directory of filesets, `<n>` is the number of a fileset. |
+| `the entry of file <n> does not lead to a cell of that file` | There is no first cell of the file, and the entry is freed.  Not in the directory of filesets. |
+| `cell <v>.<p>.<c> is a part of a file that does not exist` | A later cell of a file that has no first cell is freed. |
 
-No block and no cell is freed by these repairs, and no file is removed.  Names
-are removed.  A file that loses its only name gets one in `/lost+found`.
+No block is freed by these repairs.  An entry of a file directory is freed only
+if there is no first cell of the file, and a cell only if it is a later cell of
+such a file.  Names are removed.  A file that loses its only name gets one in
+`/lost+found`.
+
+A damaged cell, or a damaged block of cells or of a file directory, is an error
+that is not repaired, so nothing is written then.  It could be what is missing.
+If two cells say that they are the first one of a file, the entry leads to one of
+them.  The other one is `cell <v>.<p>.<c> is in use, but nothing leads to it`,
+which is not repaired.
 
 A damaged folder block keeps no names if its header does not say that it is this
 block of this folder.
 
 For each quota that was turned off, `fsck_advfs` prints `The quotas for users of
-fileset <n> were turned off, so their limits are not enforced.` (or `groups`).
-It names up to 8 quotas.  For more it adds `The same for <n> more quotas.`  Then
-it prints `Turn them on again: that counts the files.`  Limits that are in the
-quota file stay.
-
-If `-y` changes the number of blocks of a file in a fileset with quotas for
-projects, it prints `The quotas for projects were not corrected: their use can
-be wrong now.`
+fileset <n> were turned off, so their limits are not enforced.` (or `groups`,
+`projects`).  It names up to 8 quotas.  For more it adds `The same for <n> more
+quotas.`  Then it prints `Turn them on again: that counts the files.`  Limits
+that are in the quota file stay.
 
 In all other cases of a wrong type the error is `"<name>" is a <kind>, but file
 <n> is a <kind>`, where a kind is `regular file`, `folder`, `symbolic link` or
@@ -371,25 +378,28 @@ In all other cases of a wrong type the error is `"<name>" is a <kind>, but file
 of a link would be lost.
 
 A file can have fewer blocks than its record says, and a folder can be larger
-than its blocks.  If there are also blocks that nothing leads to, these can be
-theirs.  Then `files have fewer blocks than they should have, and blocks that
+than its blocks.  An entry or a cell that is freed can also have led to blocks.
+If there are then also blocks that nothing leads to, these can belong to such a
+file.  Then `files have fewer blocks than they should have, and blocks that
 nothing leads to can be theirs` is an error that is not repaired.  A damaged
 bitmap does not say which blocks nothing leads to.  Then the error is `files
 have fewer blocks than they should have, and with a damaged bitmap nobody knows
 which are theirs`.  The file directory of a fileset with too few blocks counts,
 too.
 
-If the type in an entry differs from the file record, or the number of names of a
-file is wrong, the first 16 blocks of the file are looked at first.  This is
-done for a file whose record does not say folder.  If one of the blocks is a
-folder block of that file, the error is `fileset <n>: file <n> is a <kind>, but
-has blocks of a folder`.  It is not repaired.  An image of `advfsdb metadump`
-has no contents of files, so it does not show this error.
+If a file has no name, a wrong number of names, or another type than its entry
+says, its first 16 blocks are looked at first.  This is done for a file whose
+record does not say folder.  If one of the blocks is a folder block of that file,
+the error is `fileset <n>: file <n> is a <kind>, but has blocks of a folder`.  It
+is not repaired.  The same is true if one of the blocks cannot be read.  An image
+of `advfsdb metadump` has no contents of files, so it does not show this error.
 
 These are not repaired: a folder block that cannot be read, a damaged block of
-a file directory, a damaged block of a quota, a damaged or lost cell, a block
-or a cell with two owners, a folder with 0 blocks that has a name, a symbolic
-link without a right target, an entry with a wrong type that is not named in
+a file directory, a damaged block of a quota, a damaged cell, a cell that
+nothing leads to and that is not named in the table, a block or a cell with two
+owners, a folder with 0 blocks that has a name, a symbolic link without a right
+target, a folder or a symbolic link that has no name and no contents and is not
+in the list of unfinished work, an entry with a wrong type that is not named in
 the table, fewer blocks than the records say together with blocks that nothing
 leads to or with a damaged bitmap, a file with blocks of a folder whose record
 does not say folder, if its type or number of names is wrong or it has no name,
@@ -416,8 +426,14 @@ The first command exits with 4, the second one with 1.
 ### Files without a name
 
 `-y` puts each file and folder that has no name into the folder `lost+found` of
-its fileset.  A file that was deleted while open, and is in the list of
-unfinished work to be deleted, is not one of them.
+its fileset.  A file that was deleted while open is not one of them: it is in
+the list of unfinished work to be deleted, and its record counts no links.
+
+A file in that list whose record counts links has lost its name.  `-y` takes it
+from the list first, and gives it a name in a later pass.
+
+A folder or a symbolic link without contents gets no name.  It is `file <n> has
+no name and no contents, and is not in the list of unfinished work`.
 
 The name is `#<number>`.  The number is the file number, which `ls -i` shows as
 the inode number.  If the name is taken, `.1`, `.2` and so on is added.  If
@@ -445,7 +461,7 @@ writing the names failed; run fsck again` and exits with 8.
 | Output | Exit status |
 |--------|-------------|
 | `CLEAN` | 0.  Also after a replay of the log: `The volume was not unmounted: the log was replayed.` |
-| `CLEAN: repaired` | 1.  Something was written that was not only a replay of the log.  The lines before say what: `A new log was made.  All that could be replayed was replayed before.`, `The header was written again from a copy.`, `The copies of the header were written again.`, `The fixed cells were written again from their copy.`, `<n> errors in files and folders were repaired.` (files that got a name are not counted here), `fileset <n>: made the folder /lost+found`, `fileset <n>: file <n> is "#<n>" in the folder for lost files now`, `The quotas for users of fileset <n> were turned off, so their limits are not enforced.`, `The same for <n> more quotas.`, `Turn them on again: that counts the files.`, `The quotas for projects were not corrected: their use can be wrong now.`, `The use of <n> users and groups was corrected in the quotas.`, `The bitmap or its summary was repaired.` (also if only the summary was wrong), `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
+| `CLEAN: repaired` | 1.  Something was written that was not only a replay of the log.  The lines before say what: `A new log was made.  All that could be replayed was replayed before.`, `The header was written again from a copy.`, `The copies of the header were written again.`, `The fixed cells were written again from their copy.`, `<n> errors in files and folders were repaired.` (files that got a name are not counted here), `fileset <n>: made the folder /lost+found`, `fileset <n>: file <n> is "#<n>" in the folder for lost files now`, `The quotas for users of fileset <n> were turned off, so their limits are not enforced.`, `The same for <n> more quotas.`, `Turn them on again: that counts the files.`, `The use of <n> users, groups and projects was corrected in the quotas.`, `The bitmap or its summary was repaired.` (also if only the summary was wrong), `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
 | `CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 0.  Only with `-n`. |
 | `NOT CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 4.  Only with `-n --strict`. |
 | `CLEAN: <n> leaks` | 0.  `-p` and `-y`, after `The free space is left as it is: <why>`. |
