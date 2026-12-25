@@ -35,6 +35,7 @@
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
 #include "advfs_jrnl.h"
+#include "advfs_metadump.h"
 #include "advfs_props.h"
 #include "advfs_salvage.h"
 
@@ -2029,6 +2030,26 @@ cmd_poke(struct db *db)
 	return 0;
 }
 
+/* Images to send to others.  The files' data is not in them. */
+static int
+cmd_metadump(struct db *db)
+{
+	const bool plain = strcmp(db->argv[0], "-n") == 0;
+	const int first = plain ? 1 : 0;
+	int rc;
+
+	if (db->argc - first != (int)db->dom.nvol)
+		return fail("give an image for each volume, in the same "
+		    "order");
+	rc = advfs_metadump(&db->dom, &db->argv[first], !plain, stdout);
+	if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT)
+		return EX_BAD;
+	printf(plain ? "The names of all files, targets of links and extended "
+	    "attributes are in it.\n" : "Names are scrambled, but their "
+	    "lengths, dots, sizes, times and owners are as they were.\n");
+	return rc == ADVFS_E_OK ? 0 : EX_BAD;
+}
+
 static int
 cmd_salvage(struct db *db)
 {
@@ -2065,6 +2086,8 @@ static const struct {
 	{ "log", 0, 2, cmd_log, "[replay [--dry-run]]",
 	    "show or replay the journal" },
 	{ "export", 1, 1, cmd_export, "json", "all metadata as JSON" },
+	{ "metadump", 1, ADVFS_MAX_VDI + 1, cmd_metadump,
+	    "[-n] <image>...", "copy the metadata; -n: real names" },
 	{ "salvage", 1, 1, cmd_salvage, "<dir>", "copy all files to dir" },
 	{ "repair", 4, 4, cmd_repair, "tag <n> <field> <value>",
 	    "set an attribute (--rw)" },
