@@ -951,6 +951,44 @@ test_hole(void)
 	}
 }
 
+/* The free list of a BMT page leads into a file */
+static void
+test_free_list(void)
+{
+	static const char *const names[] = { "file" };
+	static const uint32_t tags[] = { 20 };
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== a free list that leads to a file in use\n");
+	CHECK(sh("cp clean.img l2.img") == 0);
+	CHECK(open_dom(&dom, "l2.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 5, "file\n", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	pg.nextfreeMCId.cell = 0;
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	/* The tag is damaged, too: only the mcell knows the file */
+	{
+		advfs_tag_record_t rec;
+
+		memset(&rec, 0, sizeof(rec));
+		rec.u.inuse.seqNo = ADVFS_W16(ADVFS_TD_IN_USE | 1U);
+		rec.u.inuse.vdIndex = ADVFS_W16(1);
+		rec.u.inuse.bfMCId.page = PAGE;
+		rec.u.inuse.bfMCId.cell = 9;
+		rc |= advfs_tag_write(&dom, 20, &rec);
+	}
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-p l2.img") == 1);
+	CHECK(fsck("--strict l2.img") == 0);
+	CHECK(sh("mkdir sl") == 0);
+	CHECK(fsck("-S sl l2.img") == 0);
+	CHECK(sh("cat sl/file") == 0 && strcmp(out, "file\n") == 0);
+}
+
 int
 main(void)
 {
@@ -1325,6 +1363,7 @@ main(void)
 	test_tags();
 	test_maps();
 	test_hole();
+	test_free_list();
 
 	printf("== a volume of Tru64\n");
 	poke(1, 9564 - ADVFS_PGSZ, MSFS_MAGIC, 4);

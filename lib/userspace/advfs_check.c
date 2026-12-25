@@ -1927,16 +1927,31 @@ looks_like_dir(struct ck *ck, const advfs_file_t *f)
 	    de.tag.num == f->tag.num && strcmp(de.name, ".") == 0;
 }
 
-/* The mcells on the free list of a page, one bit for each */
+/*
+ * The mcells on the free list of a page, one bit for each.  The module clears
+ * an mcell that it frees, so one that still has a tag and a part of a file is
+ * in use, and the list leads to it because it is damaged.  Then nobody can say
+ * where it went wrong, and it does not count at all.
+ */
 static uint32_t
 free_cells(const advfs_bmt_page_t *pg)
 {
 	uint32_t cells = 0, c = pg->nextfreeMCId.cell, n;
+	const advfs_mcell_t *mc;
 
 	for (n = ADVFS_R32(pg->freeMcellCnt); n > 0 &&
 	    c < ADVFS_BSPG_CELLS && !(cells & (1U << c)); n--) {
+		mc = &pg->bsMCA[c];
+		if (mc->tag.num != 0 &&
+		    (advfs_rec_find(mc, ADVFS_BSR_XTNTS,
+		    sizeof(advfs_extent_rec_t), NULL) != NULL ||
+		    advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+		    offsetof(advfs_xtra_xt_t, bsXA), NULL) != NULL ||
+		    advfs_rec_find(mc, ADVFS_BMTR_FS_STAT,
+		    sizeof(advfs_fs_stat_t), NULL) != NULL))
+			return 0;
 		cells |= 1U << c;
-		c = pg->bsMCA[c].nextMCId.cell;
+		c = mc->nextMCId.cell;
 	}
 	return cells;
 }
