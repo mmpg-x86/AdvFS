@@ -365,9 +365,11 @@ Here tag 3 is `/hello.txt` on `x.img`, and tag 7 is a symbolic link to it.
 ### What is in an image
 
 An image has the superblock, the metadata files (RBMT, BMT, tag directory and
-storage bitmap), the directories and the targets of symbolic links.  All other
-blocks are zeros, so the data of files is not in it.  A damaged volume can be
-an exception, see [below](#a-damaged-volume).
+storage bitmap), the directories and the targets of symbolic links.  A target
+is copied only if it is as the Linux module writes it: one page, with less than
+4096 bytes, no control characters, and zeros behind it.  All other blocks are
+zeros, so the data of files is not in it.  A damaged volume can be an
+exception, see [below](#a-damaged-volume).
 
 ### Names
 
@@ -379,12 +381,15 @@ Without `-n`:
 - Dots stay, and so does the length in bytes.  Letters, digits, `-` and `_`
   stay in this group, but change among each other.  The same is so for other
   punctuation, and for bytes that are not ASCII.
-- `lost+found`, a fileset name `default` and the prefixes `user.`, `security.`
-  and `system.posix_acl_` stay.
-- The values of extended attributes become zeros of the same length.  ACLs
-  stay, with the user and group numbers in them.
+- `lost+found`, a fileset name `default`, the prefixes `user.` and `security.`
+  and the names `system.posix_acl_access` and `system.posix_acl_default` stay.
+  What is behind a prefix is changed.
+- The values of extended attributes become zeros of the same length.  The
+  values of these two ACLs stay, with the user and group numbers in them.
 - Unused parts of directories and mcells are zeros, so deleted names are not
-  in the image.
+  in the image.  The same is so for the unused parts of the superblock, of the
+  tag directory and of fileset names, and for what is behind the numbers in a
+  record.
 
 Sizes, times, owners, modes, the tree of directories and the ids of the domain
 are as they were.
@@ -428,7 +433,11 @@ are left out with and without `-n`:
 
 - a block that is also part of a regular file,
 - a BMT page that is not valid,
-- a tag directory page whose header is not valid,
+- a tag directory page whose header is not valid, or that does not have the
+  number of its place,
+- a page of the storage bitmap that does not agree with the blocks in use,
+- the target of a symbolic link that is not as described
+  [above](#what-is-in-an-image),
 - a superblock without its magic number,
 - a page of a directory that does not look like one,
 - with `-n`, a page of the journal that has no valid header and is not all
@@ -437,10 +446,19 @@ are left out with and without `-n`:
 A block that cannot be read is left out too, and is reported as
 `Volume <v>, block <n> cannot be read.`
 
-The pages of the storage bitmap have nothing to recognise them by.  If the map
-of the bitmap itself is damaged and leads to the blocks of a file that nothing
-else leads to any more, its data is copied, with and without `-n`, and the exit
-status can be 0.
+Nothing in a page of the storage bitmap says that it is one.  So it is
+compared with the blocks that are in use, as they are after a replay of the
+journal.  The page is left out if more than 16 of its words of 32 bits differ.
+Words that are all 0 or all 1 are not counted.
+
+Limits, in which data of a file can be in an image and the exit status can be
+0:
+
+- A damaged map of the storage bitmap leads to the data of a file that nothing
+  else leads to any more, and that data passes this comparison.
+- The type of a small file without control characters was damaged to that of a
+  symbolic link.  The two cannot be told apart.  With `-n` the content of the
+  file is in the image.  Without `-n` it is scrambled like a link target.
 
 ### Sending it
 
