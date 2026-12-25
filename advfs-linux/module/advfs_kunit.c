@@ -257,6 +257,8 @@ static void advfs_test_log5(struct kunit *test)
 		KUNIT_EXPECT_EQ_MSG(test,
 		    advfs5_log_geo_valid(&log5_geo_vectors[i].geo),
 		    log5_geo_vectors[i].valid, "case %zu", i);
+
+	KUNIT_EXPECT_EQ_MSG(test, log5_run_rules(), 0, "step");
 }
 
 static struct kunit_case advfs_test_cases[] = {

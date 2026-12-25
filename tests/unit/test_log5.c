@@ -14,6 +14,7 @@ main(void)
 	static struct log5_mem mem;
 	size_t i, n = sizeof(log5_vectors) / sizeof(log5_vectors[0]);
 	size_t ng = sizeof(log5_geo_vectors) / sizeof(log5_geo_vectors[0]);
+	uint32_t rule = log5_run_rules();
 	int bad = 0;
 
 	for (i = 0; i < n; i++) {
@@ -30,6 +31,10 @@ main(void)
 			printf("FAIL: geometry, case %zu\n", i);
 			bad++;
 		}
+	}
+	if (rule) {
+		printf("FAIL: what may be written, step %u\n", rule);
+		bad++;
 	}
 	printf("%zu logs, %zu geometries, %d failures\n", n, ng, bad);
 	return bad != 0;

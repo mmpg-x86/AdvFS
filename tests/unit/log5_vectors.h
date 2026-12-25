@@ -12,6 +12,7 @@
 #include "advfs/ods_endian.h"
 #include "advfs5_crc.h"
 #include "advfs5_log.h"
+#include "advfs5_run.h"
 
 #define LOG5_RING	32U
 #define LOG5_PAGES	(LOG5_RING + 2)
@@ -391,5 +392,116 @@ static const struct log5_geo_vector log5_geo_vectors[] = {
 };
 
 #undef G
+
+/* ------------------------------------------------------------------ */
+/* What may be written when                                           */
+/* ------------------------------------------------------------------ */
+
+enum log5_rule_op {
+	LOG5_WRITE,		/* a segment of n pages */
+	LOG5_ARRIVES,		/* segment n */
+	LOG5_BEGIN,		/* anchors, blocks need segment n */
+	LOG5_END,		/* they are durable */
+};
+
+/* One after the other, in a ring of 32 pages with segments of up to 8 */
+struct log5_rule {
+	enum log5_rule_op op;
+	uint32_t	n;
+	/* What has to be so after it */
+	uint32_t	durable, known, tail, used;
+	bool		room, may_write;
+};
+
+static const struct log5_rule log5_rules[] = {
+	/* The first segment of an epoch, number 21 at page 30 */
+	{ LOG5_WRITE, 1,	20, 20, 21, 1,	true, true },
+	{ LOG5_ARRIVES, 21,	21, 20, 21, 1,	true, true },
+	{ LOG5_BEGIN, 0,	21, 20, 21, 1,	true, true },
+	{ LOG5_END, 0,		21, 21, 21, 1,	true, true },
+	/* Three are the limit, and they arrive in another order */
+	{ LOG5_WRITE, 8,	21, 21, 21, 9,	true, true },
+	{ LOG5_WRITE, 2,	21, 21, 21, 11,	true, true },
+	{ LOG5_WRITE, 1,	21, 21, 21, 12,	true, false },
+	{ LOG5_ARRIVES, 24,	21, 21, 21, 12,	true, false },
+	{ LOG5_ARRIVES, 23,	21, 21, 21, 12,	true, false },
+	{ LOG5_ARRIVES, 22,	24, 21, 21, 12,	true, true },
+	/* 25 tells that 24 was durable, once it is durable itself */
+	{ LOG5_WRITE, 8,	24, 21, 21, 20,	true, true },
+	{ LOG5_ARRIVES, 25,	25, 24, 21, 20,	true, true },
+	/* Now 23 pages are used, and one of the 9 free ones is not for us */
+	{ LOG5_WRITE, 3,	25, 24, 21, 23,	true, true },
+	{ LOG5_WRITE, 1,	25, 24, 21, 24,	false, true },
+	/* The room is there only after the anchors */
+	{ LOG5_BEGIN, 23,	25, 24, 21, 24,	false, true },
+	{ LOG5_ARRIVES, 26,	26, 25, 21, 24,	false, true },
+	{ LOG5_END, 0,		26, 25, 23, 15,	true, true },
+	/* The tail stays at the newest durable segment */
+	{ LOG5_BEGIN, 27,	26, 25, 23, 15,	true, true },
+	{ LOG5_END, 0,		26, 26, 26, 4,	true, true },
+	{ LOG5_ARRIVES, 27,	27, 26, 26, 4,	true, true },
+	/* Eight segments are as many as there is memory for */
+	{ LOG5_WRITE, 1,	27, 26, 26, 5,	true, true },
+	{ LOG5_ARRIVES, 28,	28, 27, 26, 5,	true, true },
+	{ LOG5_WRITE, 1,	28, 27, 26, 6,	true, true },
+	{ LOG5_ARRIVES, 29,	29, 28, 26, 6,	true, true },
+	{ LOG5_WRITE, 1,	29, 28, 26, 7,	true, true },
+	{ LOG5_ARRIVES, 30,	30, 29, 26, 7,	true, true },
+	{ LOG5_WRITE, 1,	30, 29, 26, 8,	true, true },
+	{ LOG5_ARRIVES, 31,	31, 30, 26, 8,	true, true },
+	{ LOG5_WRITE, 1,	31, 30, 26, 9,	true, true },
+	{ LOG5_WRITE, 1,	31, 30, 26, 10,	false, true },
+};
+
+/* The first rule that is not kept, counted from 1, or 0 */
+static inline uint32_t
+log5_run_rules(void)
+{
+	const struct advfs5_log_geo g = { .ring = 32, .unit = 1, .max_seg = 8,
+		.max_flight = 3 };
+	const uint32_t n = sizeof(log5_rules) / sizeof(log5_rules[0]);
+	struct advfs5_log_anchor a = { 0 };
+	struct advfs5_run_seg seg[8];
+	struct advfs5_run r;
+	uint32_t i, pos = 30;
+
+	advfs5_run_start(&r, &g, 2, 7, 21, pos, seg, 8);
+	for (i = 0; i < n; i++) {
+		const struct log5_rule *v = &log5_rules[i];
+		struct advfs5_log_seg s = { .pages = v->n, .crc = i };
+
+		switch (v->op) {
+		case LOG5_WRITE:
+			advfs5_run_next(&r, &s);
+			if (s.pos != pos || s.durable_seq != v->durable)
+				return i + 1;
+			advfs5_run_add(&r, &s);
+			pos = (pos + v->n) % 32;
+			break;
+		case LOG5_ARRIVES:
+			advfs5_run_done(&r, v->n);
+			break;
+		case LOG5_BEGIN:
+			advfs5_run_anchor(&r, v->n, false, &a);
+			if (a.durable_seq != v->durable || a.epoch != 2)
+				return i + 1;
+			break;
+		case LOG5_END:
+			advfs5_run_anchor_done(&r, &a);
+			break;
+		}
+		if (r.durable_seq != v->durable || r.known_seq != v->known ||
+		    r.tail_seq != v->tail || r.used != v->used ||
+		    advfs5_run_room(&r) != v->room ||
+		    advfs5_run_may_write(&r) != v->may_write ||
+		    advfs5_run_may_place(&r, v->known + 1) ||
+		    !advfs5_run_may_place(&r, v->known) ||
+		    advfs5_run_may_reuse(&r, v->known + 1, 0) ||
+		    advfs5_run_may_reuse(&r, v->known, v->tail) ||
+		    !advfs5_run_may_reuse(&r, v->known, v->tail - 1))
+			return i + 1;
+	}
+	return 0;
+}
 
 #endif /* _LOG5_VECTORS_H */
