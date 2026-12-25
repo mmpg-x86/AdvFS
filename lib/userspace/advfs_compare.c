@@ -32,6 +32,7 @@
 #include "advfs/advfs_errno.h"
 #include "advfs_compare.h"
 #include "advfs_props.h"
+#include "advfs_t64.h"
 
 #define MAX_DEPTH	514U	/* one open directory for each level */
 #define NHASH		65536U
@@ -75,6 +76,7 @@ struct cm {
 	uint32_t	 ndiff;		/* differences */
 	uint32_t	 nbad;		/* what cannot be compared */
 	uint32_t	 nfilled;	/* files with fewer holes than before */
+	uint32_t	 nacl;		/* files with an ACL of Tru64 */
 	bool		 nomem;
 	const char	*path[MAX_DEPTH];
 	uint32_t	 depth;
@@ -442,6 +444,7 @@ compare_props(struct cm *cm, const advfs_file_t *f, int dfd, const char *name)
 	advfs_props_t pl;
 	ssize_t n, len;
 	uint32_t i, nbad = 0;
+	bool t64_acl = false;
 	int err;
 
 	/* There is no other way to those of a symlink in an open directory */
@@ -457,6 +460,8 @@ compare_props(struct cm *cm, const advfs_file_t *f, int dfd, const char *name)
 			nbad++;
 		if (e->bad != NULL || !advfs_copy_prop(e->name, cm->flags))
 			continue;
+		t64_acl = t64_acl || strncmp(e->name, ADVFS_T64_ACL,
+		    sizeof(ADVFS_T64_ACL) - 1U) == 0;
 		n = get_prop(cm, path, e->name);
 		err = errno;
 		(void)advfs_name_str(e->name, e->namelen, nm, sizeof(nm));
@@ -468,6 +473,7 @@ compare_props(struct cm *cm, const advfs_file_t *f, int dfd, const char *name)
 			diff(cm, name, "extended attribute %s has another "
 			    "value", nm);
 	}
+	cm->nacl += t64_acl;
 	if (nbad > 0 || pl.old || pl.why != NULL)
 		unknown(cm, name, "extended attributes cannot be read from the "
 		    "volume");
@@ -1034,6 +1040,7 @@ advfs_compare_fileset(const advfs_src_t *src, int top, uint32_t flags,
 	sum->ndiff += cm->ndiff;
 	sum->nbad += cm->nbad;
 	sum->nfilled += cm->nfilled;
+	sum->nacl += cm->nacl;
 	for (h = 0; h < NHASH; h++) {
 		while ((p = cm->files[h]) != NULL) {
 			cm->files[h] = p->next;
@@ -1055,7 +1062,10 @@ advfs_compare_report(const advfs_compare_sum_t *sum, FILE *log)
 		    "volume, and take more space\n", sum->nfilled);
 	fprintf(log, "%u files compared, %u differences, %u things that cannot "
 	    "be compared\n", sum->nfiles, sum->ndiff, sum->nbad);
-	return sum->ndiff + sum->nbad > 0 ? ADVFS_E_CORRUPT : ADVFS_E_OK;
+	if (sum->nacl > 0)
+		fprintf(log, "%u files or directories had an access control "
+		    "list that is not in force\n", sum->nacl);
+	return sum->ndiff + sum->nbad + sum->nacl > 0 ? ADVFS_E_CORRUPT : ADVFS_E_OK;
 }
 
 int
@@ -1067,7 +1077,7 @@ advfs_compare_open(const char *dir)
 int
 advfs_compare(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 {
-	advfs_compare_sum_t sum = { 0, 0, 0, 0 };
+	advfs_compare_sum_t sum = { 0, 0, 0, 0, 0 };
 	advfs_src_t src;
 	int top, rc;
 

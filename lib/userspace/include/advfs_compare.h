@@ -35,6 +35,8 @@ typedef struct advfs_compare_sum {
 	uint32_t	 ndiff;		/* differences */
 	uint32_t	 nbad;		/* what cannot be compared */
 	uint32_t	 nfilled;	/* files with fewer holes */
+	uint32_t	 nacl;		/* files with an ACL of Tru64, which is
+					 * not in force even if it was copied */
 } advfs_compare_sum_t;
 
 /* The same for one fileset, and an open directory.  Only errors that end the
