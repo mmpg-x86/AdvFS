@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -74,6 +75,20 @@ advfs_io_posix_init(advfs_io_ops_t *io, int *fdp)
 	io->write = posix_write;
 	io->flush = posix_flush;
 	io->ctx   = fdp;
+}
+
+bool
+advfs_io_posix_std(void)
+{
+	int fd;
+
+	do {
+		fd = open("/dev/null", O_RDWR);
+	} while (fd >= 0 && fd <= STDERR_FILENO);
+	if (fd < 0)
+		return false;
+	close(fd);
+	return true;
 }
 
 /* 1: the page is there, 0: it is behind the end, -1: read error */

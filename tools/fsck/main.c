@@ -30,6 +30,7 @@
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_validate.h"
 #include "advfs_check.h"
+#include "advfs_io_posix.h"
 #include "advfs_jrnl.h"
 #include "advfs_salvage.h"
 
@@ -484,6 +485,8 @@ main(int argc, char *argv[])
 	if (i >= argc || (salvage != NULL && mode != M_CHECK))
 		return usage();
 
+	if (!advfs_io_posix_std())
+		return EX_OPER;
 	/* Messages of the library go to stderr: keep the order */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (advfs_dom_open(&dom, &argv[i], argc - i,

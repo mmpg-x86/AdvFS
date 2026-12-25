@@ -24,6 +24,7 @@
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_validate.h"
 #include "advfs_dom.h"
+#include "advfs_io_posix.h"
 #include "advfs_jrnl.h"
 
 static int
@@ -316,6 +317,8 @@ main(int argc, char *argv[])
 			return usage();
 	}
 
+	if (!advfs_io_posix_std())
+		return 1;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (advfs_dom_open(&dom, paths, npaths, what == REPLAY && !dry ?
 	    ADVFS_DOM_RW : 0) != ADVFS_E_OK)
