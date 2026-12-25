@@ -841,6 +841,7 @@ struct inode *advfs_v5_alloc_inode(struct super_block *sb)
 		return NULL;
 	memset(vi, 0, offsetof(struct v5_inode, vfs_inode));
 	init_rwsem(&vi->map.sem);
+	mutex_init(&vi->index_lock);
 	return &vi->vfs_inode;
 }
 
@@ -860,6 +861,7 @@ void advfs_v5_evict_inode(struct inode *inode)
 		sb_end_intwrite(inode->i_sb);
 	}
 	clear_inode(inode);
+	advfs_v5_index_drop(inode);
 	advfs_v5_map_free(&vi->map);
 }
 

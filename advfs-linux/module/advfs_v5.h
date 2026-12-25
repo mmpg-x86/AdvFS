@@ -117,6 +117,10 @@ struct v5_inode {
 						 * in the list of unfinished
 						 * work */
 	uint64_t		room_blk;	/* a folder has no room before */
+	struct mutex		index_lock;	/* for making the index */
+	unsigned long		index_wait;	/* jiffies, or 0. None before
+						 * that. */
+	struct v5_index		*index;		/* of a large folder */
 	struct inode		vfs_inode;
 };
 
@@ -261,6 +265,17 @@ extern const struct file_operations advfs_v5_dir_fops;
 struct advfs5_blk_owner advfs_v5_folder_owner(struct inode *dir, uint64_t blk);
 struct dentry *advfs_v5_dir_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags);
+
+/* advfs_v5_index.c */
+int advfs_v5_index_make(struct inode *dir);
+bool advfs_v5_index_find(struct inode *dir, const struct qstr *name,
+    uint64_t *blk);
+bool advfs_v5_index_room(struct inode *dir, uint32_t len, uint64_t *blk);
+void advfs_v5_index_set_room(struct inode *dir, uint64_t blk, uint32_t len);
+void advfs_v5_index_add(struct inode *dir, const struct qstr *name,
+    uint64_t blk);
+void advfs_v5_index_remove(struct inode *dir, uint64_t blk);
+void advfs_v5_index_drop(struct inode *dir);
 
 /* advfs_v5_names.c */
 extern const struct inode_operations advfs_v5_dir_iops;

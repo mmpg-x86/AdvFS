@@ -343,6 +343,49 @@ fcntl.ioctl(os.open('$M', 0), 0x8004587D, b'\2\0\0\0')"
 	check "stress $*, deleted"
 }
 
+# A folder with many names, which has an index in memory
+large() {	# block size
+	mkfs $1
+	mnt rw || { fail "large $1: no mount"; return; }
+	python3 - $M/d <<'P' || fail "large $1"
+import os, random, sys
+d, rnd, have = sys.argv[1], random.Random(5), set()
+os.mkdir(d)
+for i in range(30000):
+    n = f"{rnd.randrange(12000)}" + "y" * rnd.randrange(60)
+    if have and i % 7 == 0 and n not in have:
+        # Inside of the folder, which can make it larger
+        old = next(iter(have))
+        os.rename(f"{d}/{old}", f"{d}/{n}")
+        have.remove(old)
+        have.add(n)
+        continue
+    if have and rnd.random() < (0.2 if i < 20000 else 0.8):
+        n = rnd.choice(sorted(have)) if i % 50 == 0 else next(iter(have))
+        os.unlink(f"{d}/{n}")
+        have.remove(n)
+    elif n in have:
+        try:
+            os.open(f"{d}/{n}", os.O_CREAT | os.O_EXCL)
+            sys.exit(f"{n} was made again")
+        except FileExistsError:
+            pass
+    else:
+        os.close(os.open(f"{d}/{n}", os.O_CREAT | os.O_EXCL))
+        have.add(n)
+# The names from the index, and not those that the VFS knows
+keep = os.open(d, 0)
+open("/proc/sys/vm/drop_caches", "w").write("2")
+if not all(os.path.exists(f"{d}/{n}") for n in have):
+    sys.exit("a name cannot be found")
+if set(os.listdir(d)) != have or any(os.path.exists(f"{d}/{i}z") for i in range(500)):
+    sys.exit("other names")
+print(f"{len(have)} names, {os.stat(d).st_size} bytes")
+P
+	umount $M
+	check "large $1"
+}
+
 for bs in 4 16 64; do
 	if ! mkfs $bs; then
 		echo "mkfs does not know version 5"; exit 77
@@ -360,6 +403,7 @@ for bs in 4 16 64; do
 	umount $M
 	check "$bs: new"
 	mounts $bs
+	large $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do
 		for how in end flush crash; do
 			names $bs $seed ${V5_OPS:-1500} $how
