@@ -10,6 +10,15 @@ tools at a real image, and a step-by-step validation checklist.
 
 ---
 
+## Public test images
+
+Test images made on Tru64 5.1B are public in
+<https://github.com/aspann/advfs-fuse>, in format versions 3 and 4. No Tru64
+installation is needed to use them. This project uses them for local tests only,
+and nothing from them may be committed to this repository.
+
+---
+
 ## 1. Internet Archive Sources
 
 All versions listed below are hosted on the Internet Archive
@@ -80,7 +89,7 @@ Use this version specifically to test V3 format handling (no RBMT,
 `BFM_BMT_V3` in mcell 0 instead of `BFM_RBMT`).  The mcell layout
 differs from V4; see §4 for details.
 
-### Tru64 UNIX 4.0F (V4 format — single-disc option)
+### Tru64 UNIX 4.0F (V3 format, single-disc option)
 
 | Item | Value |
 |------|-------|
@@ -88,14 +97,16 @@ differs from V4; see §4 for details.
 | Page | <https://archive.org/details/tru-64-unix-4.0-f> |
 | Download | <https://archive.org/download/tru-64-unix-4.0-f/Tru64%20UNIX%204.0F.iso> |
 | Size | 626 MB (single ISO) |
-| ODS version | V4 |
+| ODS version | V3 (`dmnVersion = 3`) |
 
-Smallest download that gives a V4 image.  Useful for quick tests.
+A single ISO for quick V3 tests.  Format version 4 came with Tru64 5, so 4.0F
+writes version 3.  For a V4 image, the smallest download listed here is the
+5.1A operating system disc (599 MB).
 
 ### Quick-download commands
 
 ```bash
-# Recommended: 5.1B operating system disc (smallest single download)
+# Recommended: 5.1B, all discs in one ZIP (4.69 GB)
 # (Inside the zip; extract after download)
 wget 'https://archive.org/download/tru-64-unix-5.1-b/Tru64%20Unix%205.1B.zip'
 
@@ -103,7 +114,7 @@ wget 'https://archive.org/download/tru-64-unix-5.1-b/Tru64%20Unix%205.1B.zip'
 wget 'https://archive.org/download/compaq-tru64-unix-5.1a/\
 compaq-tru64-unix-5.1a-operating-system-volume-1.iso'
 
-# Or: 4.0F, single file
+# Or: 4.0F, single file (gives a V3 image)
 wget 'https://archive.org/download/tru-64-unix-4.0-f/Tru64%20UNIX%204.0F.iso'
 ```
 
