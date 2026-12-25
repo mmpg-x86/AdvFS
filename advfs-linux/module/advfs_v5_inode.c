@@ -810,6 +810,7 @@ struct inode *advfs_v5_alloc_inode(struct super_block *sb)
 	spin_lock_init(&vi->ioend_lock);
 	spin_lock_init(&vi->acc_lock);
 	INIT_LIST_HEAD(&vi->acc_list);
+	INIT_LIST_HEAD(&vi->ahead);
 	mutex_init(&vi->index_lock);
 	return &vi->vfs_inode;
 }
@@ -849,6 +850,16 @@ void advfs_v5_evict_inode(struct inode *inode)
 			advfs_v5_delete(inode);
 		sb_end_intwrite(inode->i_sb);
 	}
+	/* This can be the reclaim of memory, which must not wait for the end of a
+	 * freeze. If the file is deleted these blocks are gone, and so is its number:
+	 * create() can wait for the end of this with the lock for transactions. */
+	if (vi->ahead_end && inode->i_nlink &&
+	    sb_start_intwrite_trylock(inode->i_sb)) {
+		advfs_v5_cut_ahead(inode);
+		sb_end_intwrite(inode->i_sb);
+	}
+	if (vi->ahead_end)
+		advfs_v5_forget_ahead(inode);
 	clear_inode(inode);
 	advfs_v5_index_drop(inode);
 	advfs_v5_map_free(&vi->map);

@@ -39,6 +39,12 @@
 /* The most blocks that a write gets at once */
 #define FILL_BLKS	2048U
 
+/* A file that grows and has at least that many bytes gets more blocks than it needs
+ * now, as many as it has, so that it is in few pieces if others grow too. */
+#define AHEAD_SIZE	SZ_64K
+#define AHEAD_MOST	SZ_8M
+#define AHEAD_ROOM	64	/* at most this part of the room */
+
 /* ------------------------------------------------------------------ */
 /* Where the contents are                                             */
 /* ------------------------------------------------------------------ */
@@ -64,7 +70,9 @@ static unsigned int map_gen(struct inode *inode)
 struct fill {
 	struct inode	*inode;
 	uint64_t	off, len;
+	uint64_t	ahead;		/* so many more, if they are there */
 	uint64_t	blks;		/* of the file after that */
+	uint64_t	end;		/* of what it has got */
 };
 
 static struct advfs5_cell_owner file_owner(struct inode *inode)
@@ -224,9 +232,10 @@ static bool v5_hold_umount(struct super_block *sb)
 }
 
 /*
- * There was no room. If blocks for the maps of accepted data are the reason, write
- * all data of the filesystem, as then most of them are free again. False if another
- * try is of no use. tries begins with 0. The caller has no folio lock.
+ * There was no room. Take the blocks away that files only have because they grow. If
+ * those for the maps of accepted data are the reason, write all data of the
+ * filesystem, as then most of them are free again. False if another try is of no use.
+ * tries begins with 0. The caller has no folio lock.
  */
 static bool v5_flush_accepted(struct super_block *sb, unsigned int *tries)
 {
@@ -234,16 +243,17 @@ static bool v5_flush_accepted(struct super_block *sb, unsigned int *tries)
 	const uint64_t most = ACC_FILE + ACC_PIECE + ACC_LEN / ACC_PART;
 	struct v5_inode *vi, *next;
 	uint64_t acc;
-	bool ret = false;
+	bool ret;
 
 	if (++*tries > FLUSH_TRIES)
 		return false;
+	ret = advfs_v5_cut_all_ahead(sb, NULL, false);
 	mutex_lock(&vs->flush_lock);
 	acc = atomic64_read(&vs->accepted) + v5_floor(vs);
 	if (acc <= vs->vol[1]->reserve &&
 	    acc + most <= (uint64_t)atomic64_read(&vs->free)) {
 		/* Another thread was faster, or it was not this */
-		ret = *tries == 1;
+		ret |= *tries == 1;
 		goto out;
 	}
 	if (!v5_hold_umount(sb))
@@ -305,7 +315,7 @@ static int fill_txn(struct v5_txn *t, void *arg)
 	const struct advfs5_cell_owner owner = file_owner(inode);
 	struct advfs5_extent hole, x;
 	struct txn_map *m;
-	uint64_t goal = 0, want;
+	uint64_t goal = 0, want, more, room = room_for_data(V5_SB(sb));
 	advfs5_file_t *f;
 	int64_t blks;
 	int err;
@@ -321,15 +331,18 @@ static int fill_txn(struct v5_txn *t, void *arg)
 	if (err)
 		return err;
 	a->blks = inode->i_blocks >> (V5_SB(sb)->blk_bits - SECTOR_SHIFT);
+	a->end = 0;
 	if (hole.vd)
 		return 0;	/* somebody was faster */
-	want = min3(a->len, hole.off + hole.len - a->off,
-	    room_for_data(V5_SB(sb)));
+	hole.len -= a->off - hole.off;
+	want = min3(a->len, hole.len, room);
 	if (!want)
 		return -ENOSPC;
+	more = min3(a->ahead, hole.len - want, (room - want) / AHEAD_ROOM);
 	x = (struct advfs5_extent){ .off = a->off, .vd = 1, .unwritten = true };
 	advfs_v5_txn_use_limits(t);
-	x.len = advfs_v5_alloc_data(t, 1, goal, want, &x.blk);
+	x.len = advfs_v5_alloc_data(t, 1, goal, want, more, &x.blk);
+	a->end = x.off + x.len;
 	m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
 	if (!m || advfs_v5_map_set(m, &x))
 		return -EIO;
@@ -355,19 +368,50 @@ static void fill_done(void *arg)
 	set_blks(a->inode, a->blks);
 }
 
-static int v5_fill_hole(struct inode *inode, loff_t pos, loff_t len)
+/* The caller has the inode lock, or is the only one with this inode */
+static void set_ahead(struct inode *inode, uint64_t from, uint64_t end)
+{
+	struct v5_sb *vs = V5_SB(inode->i_sb);
+	struct v5_inode *vi = V5_I(inode);
+
+	if (from != vi->ahead_end || !end)
+		vi->ahead_from = from;
+	vi->ahead_end = end;
+	spin_lock(&vs->acc_lock);
+	if (!end)
+		list_del_init(&vi->ahead);
+	else if (list_empty(&vi->ahead))
+		list_add_tail(&vi->ahead, &vs->ahead);
+	spin_unlock(&vs->acc_lock);
+}
+
+/* grows is set for data at the end of a file. */
+static int v5_fill_hole(struct inode *inode, loff_t pos, loff_t len, bool grows)
 {
 	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
 	struct fill a = { .inode = inode, .off = pos >> bits };
+	struct v5_inode *vi = V5_I(inode);
+	const loff_t size = i_size_read(inode);
 	int err;
 
 	a.len = min_t(uint64_t, ((pos + len - 1) >> bits) - a.off + 1,
 	    FILL_BLKS);
-	do {
+	/* Only one range of blocks can be ahead */
+	if (grows && size >= AHEAD_SIZE && (a.off == vi->ahead_end ||
+	    size >> bits >= vi->ahead_end))
+		a.ahead = min_t(loff_t, size, AHEAD_MOST) >> bits;
+	for (;;) {
 		err = advfs_v5_run(inode->i_sb, fill_txn, fill_done, &a);
 		/* As much as the limits of its user and group allow */
-		a.len /= 2;
-	} while (err == -EDQUOT && a.len);
+		if (err != -EDQUOT || (!a.ahead && a.len == 1))
+			break;
+		if (a.ahead)
+			a.ahead = 0;
+		else
+			a.len /= 2;
+	}
+	if (!err && a.end > a.off + a.len)
+		set_ahead(inode, a.off, a.end);
 	return err;
 }
 
@@ -415,7 +459,9 @@ static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 			return -EAGAIN;
 #endif
 		if (!err && !x.vd && flags & IOMAP_WRITE)
-			err = v5_fill_hole(inode, pos, length);
+			err = v5_fill_hole(inode, pos, length, !(flags &
+			    (IOMAP_DIRECT | IOMAP_FAULT | IOMAP_ZERO)) &&
+			    pos <= size && pos + length > size);
 		else if (!err)
 			break;
 		if (err)
@@ -745,6 +791,7 @@ struct punch {
 	uint64_t	off, end;	/* blocks */
 	bool		keep;		/* only mark them */
 	uint64_t	next;
+	bool		always;		/* also if the process was killed */
 	uint64_t	blks;		/* of the file after that */
 };
 
@@ -769,7 +816,7 @@ static int punch_txn(struct v5_txn *t, void *arg)
 		advfs_v5_txn_keep_reserve(t);
 	for (; pos < a->end && n < PUNCH_PIECES && !advfs_v5_txn_half_full(t);
 	    pos = x.off + x.len, n++) {
-		if (fatal_signal_pending(current))
+		if (!a->always && fatal_signal_pending(current))
 			return -EINTR;
 		/* The map from before this transaction, see written_txn() */
 		err = advfs_v5_lookup(sb, &vi->map, pos, &x);
@@ -826,6 +873,83 @@ static int v5_punch_blks(struct punch *a)
 		cond_resched();
 	}
 	return err;
+}
+
+/* The blocks stay */
+void advfs_v5_forget_ahead(struct inode *inode)
+{
+	set_ahead(inode, 0, 0);
+}
+
+/* Nobody writes any more, or the blocks are needed. The caller has the inode lock,
+ * or is the only one with this inode. */
+void advfs_v5_cut_ahead(struct inode *inode)
+{
+	struct v5_inode *vi = V5_I(inode);
+	struct punch a = { .inode = inode, .end = vi->ahead_end,
+		.always = true };
+
+	if (!vi->ahead_end)
+		return;
+	a.off = max(vi->ahead_from, DIV_ROUND_UP_ULL(i_size_read(inode),
+	    i_blocksize(inode)));
+	advfs_v5_forget_ahead(inode);
+	/* After an error the file has them as after a fallocate() */
+	if (!sb_rdonly(inode->i_sb) && !advfs_v5_read_only(inode) &&
+	    !advfs_v5_shut_down(inode->i_sb))
+		v5_punch_blks(&a);
+}
+
+/* Do both count for the same limits? */
+static bool same_owner(struct inode *a, struct inode *b)
+{
+	return V5_I(a)->set == V5_I(b)->set && (uid_eq(a->i_uid, b->i_uid) ||
+	    gid_eq(a->i_gid, b->i_gid));
+}
+
+/*
+ * The same for all files that nobody uses just now, or only those with the owner or
+ * the group of one. With wait also for those that somebody uses, if the caller has
+ * no lock of an inode. Was there one?
+ */
+bool advfs_v5_cut_all_ahead(struct super_block *sb, struct inode *like,
+    bool wait)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const unsigned int cuts = READ_ONCE(vs->ahead_cuts);
+	struct inode *inode;
+	struct v5_inode *vi;
+	LIST_HEAD(list);
+	bool ret;
+
+	mutex_lock(&vs->ahead_lock);
+	spin_lock(&vs->acc_lock);
+	list_splice_init(&vs->ahead, &list);
+	while ((vi = list_first_entry_or_null(&list, struct v5_inode,
+	    ahead))) {
+		list_move_tail(&vi->ahead, &vs->ahead);
+		inode = &vi->vfs_inode;
+		if ((like && !same_owner(inode, like)) || !igrab(inode))
+			continue;
+		spin_unlock(&vs->acc_lock);
+		if (wait)
+			inode_lock(inode);
+		if (wait || inode_trylock(inode)) {
+			if (vi->ahead_end)
+				WRITE_ONCE(vs->ahead_cuts,
+				    vs->ahead_cuts + 1);
+			advfs_v5_cut_ahead(inode);
+			inode_unlock(inode);
+		}
+		iput(inode);
+		cond_resched();
+		spin_lock(&vs->acc_lock);
+	}
+	spin_unlock(&vs->acc_lock);
+	/* Or another thread did it, while this one waited */
+	ret = vs->ahead_cuts != cuts;
+	mutex_unlock(&vs->ahead_lock);
+	return ret;
 }
 
 /* Are there only zeros in the last block behind the end? Most files have that,
@@ -1020,7 +1144,7 @@ static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	struct inode *inode = file_inode(iocb->ki_filp);
 	unsigned int tries = 0;
 	ssize_t ret, done = 0;
-	bool synced, sync = false;
+	bool synced, sync = false, cut = false;
 
 	for (;;) {
 		struct iov_iter rest = *from;
@@ -1036,6 +1160,12 @@ static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			/* The rest would go behind what others append */
 			if (iocb->ki_flags & IOCB_APPEND)
 				break;
+		} else if (ret == -EDQUOT && iocb->ki_pos == pos && !cut) {
+			*from = rest;
+			cut = true;
+			if (!advfs_v5_cut_all_ahead(inode->i_sb, inode, false))
+				break;
+			continue;
 		} else if (ret == -ENOSPC && iocb->ki_pos == pos) {
 			*from = rest;
 		} else {
@@ -1101,6 +1231,9 @@ int advfs_v5_set_size(struct inode *inode, loff_t size)
 		truncate_setsize(inode, old);
 	else if (!err)
 		vi->tail = V5_TAIL_CLEAN;
+	/* That has cut them off too */
+	if (!err && size <= old)
+		advfs_v5_forget_ahead(inode);
 out:
 	filemap_invalidate_unlock(mapping);
 	return err;
@@ -1145,7 +1278,7 @@ static int v5_fill_range(struct inode *inode, loff_t pos, loff_t end)
 		err = advfs_v5_lookup(inode->i_sb, &V5_I(inode)->map,
 		    pos >> bits, &x);
 		if (!err && !x.vd) {
-			err = v5_fill_hole(inode, pos, end - pos);
+			err = v5_fill_hole(inode, pos, end - pos, false);
 			if (!err)
 				continue;
 		}
@@ -1179,6 +1312,8 @@ static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
 	if (err)
 		goto out;
 	inode_dio_wait(inode);
+	/* What the file gets now is to stay */
+	advfs_v5_cut_ahead(inode);
 	if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) {
 		filemap_invalidate_lock(mapping);
 		err = v5_punch(inode, pos, end, mode & FALLOC_FL_ZERO_RANGE);
@@ -1202,7 +1337,9 @@ static long v5_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
 	/* What was done already is no work the second time */
 	do {
 		err = v5_fallocate_once(file, mode, pos, len);
-	} while (err == -ENOSPC && v5_flush_accepted(inode->i_sb, &tries));
+	} while ((err == -ENOSPC && v5_flush_accepted(inode->i_sb, &tries)) ||
+	    (err == -EDQUOT && !tries++ &&
+	    advfs_v5_cut_all_ahead(inode->i_sb, inode, false)));
 	if (!err && (file->f_flags & O_DSYNC || IS_SYNC(inode)))
 		err = vfs_fsync(file, 0);
 	return err;
@@ -1248,7 +1385,40 @@ static int v5_mmap(struct file *file, struct vm_area_struct *vma)
 	vma->vm_ops = &v5_vm_ops;
 	return 0;
 }
+/* The last one that could write has closed the file. If that is not the first time,
+ * it is a file that somebody opens for each piece, and its blocks stay until it
+ * leaves the memory. */
+static int v5_release(struct inode *inode, struct file *file)
+{
+	struct v5_inode *vi = V5_I(inode);
+
+	if (!(file->f_mode & FMODE_WRITE) || !READ_ONCE(vi->ahead_end) ||
+	    atomic_read(&inode->i_writecount) != 1 ||
+	    !sb_start_write_trylock(inode->i_sb))
+		return 0;
+	inode_lock(inode);
+	if (!vi->ahead_kept)
+		advfs_v5_cut_ahead(inode);
+	vi->ahead_kept = true;
+	inode_unlock(inode);
+	sb_end_write(inode->i_sb);
+	return 0;
+}
 #else
+void advfs_v5_forget_ahead(struct inode *inode)
+{
+}
+
+void advfs_v5_cut_ahead(struct inode *inode)
+{
+}
+
+bool advfs_v5_cut_all_ahead(struct super_block *sb, struct inode *like,
+    bool wait)
+{
+	return false;
+}
+
 int advfs_v5_set_size(struct inode *inode, loff_t size)
 {
 	return -EOPNOTSUPP;
@@ -1341,6 +1511,7 @@ const struct file_operations advfs_v5_file_fops = {
 	.read_iter	= v5_read_iter,
 #if ADVFS_V5_WRITE
 	.write_iter	= v5_write_iter,
+	.release	= v5_release,
 	.fallocate	= v5_fallocate,
 	.splice_write	= iter_file_splice_write,
 	.mmap		= v5_mmap,

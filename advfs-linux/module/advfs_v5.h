@@ -124,6 +124,10 @@ struct v5_sb {
 	atomic64_t		accepted;
 	spinlock_t		acc_lock;
 	struct list_head	acc_list;	/* the files with this data */
+	struct list_head	ahead;		/* those with blocks behind their
+						 * end. Also with acc_lock. */
+	struct mutex		ahead_lock;	/* one thread takes them back */
+	unsigned int		ahead_cuts;	/* how often that was done */
 	struct mutex		flush_lock;	/* one thread writes it */
 	bool			unknown;	/* records in fixed cells */
 	bool			vols_change;	/* a volume is being added or
@@ -185,6 +189,11 @@ struct v5_inode {
 	uint64_t		acc;		/* its part of accepted */
 	uint64_t		acc_from, acc_end;	/* the last blocks */
 	struct list_head	acc_list;	/* if acc is not 0 */
+	/* Blocks that the file has because it grows, with the inode lock: what is
+	 * behind its end in there goes away when nobody writes any more */
+	uint64_t		ahead_from, ahead_end;
+	bool			ahead_kept;	/* not at each close */
+	struct list_head	ahead;		/* if ahead_end is not 0 */
 	uint64_t		room_blk;	/* a folder has no room before */
 	struct mutex		index_lock;	/* for making the index */
 	unsigned long		index_wait;	/* jiffies, or 0. None before
@@ -265,7 +274,7 @@ void advfs_v5_txn_grow_quota(struct v5_txn *t, struct v5_quota *q,
 uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t vd, uint64_t goal,
     uint32_t want, uint64_t *blk);
 uint32_t advfs_v5_alloc_data(struct v5_txn *t, uint32_t vd, uint64_t goal,
-    uint32_t want, uint64_t *blk);
+    uint32_t want, uint32_t more, uint64_t *blk);
 int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
     bool meta);
 int advfs_v5_txn_fail(struct v5_txn *t, int err);
@@ -372,6 +381,10 @@ uint64_t advfs_v5_reserved(const struct v5_sb *vs);
 void advfs_v5_accept_drop(struct inode *inode);
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg);
+void advfs_v5_forget_ahead(struct inode *inode);
+void advfs_v5_cut_ahead(struct inode *inode);
+bool advfs_v5_cut_all_ahead(struct super_block *sb, struct inode *like,
+    bool wait);
 void advfs_v5_init_data(struct inode *inode);
 void advfs_v5_ioend_work(struct work_struct *work);
 int advfs_v5_set_size(struct inode *inode, loff_t size);

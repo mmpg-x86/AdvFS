@@ -382,6 +382,128 @@ P
 	check "small $1"
 }
 
+# Files that grow together are in few pieces, and what they got for that goes away
+ahead() {	# block size
+	mkfs $1 $(($1 > 16 ? 1200 : 400))
+	mnt rw || { fail "ahead $1: no mount"; return; }
+	python3 - $M $(($1 * 1024)) <<'P' || fail "ahead $1"
+import errno, fcntl, os, signal, struct, sys, time
+mnt, bs = sys.argv[1], int(sys.argv[2])
+mib = 1 << 20
+def pieces(fd):
+    a = bytearray(struct.pack("=QQLLLL", 0, 1 << 62, 1, 0, 0, 0))
+    fcntl.ioctl(fd, 0xc020660b, a)
+    return struct.unpack_from("=L", a, 20)[0]
+def used(name):
+    return os.stat(f"{mnt}/{name}").st_blocks * 512
+def tight(name, what):
+    size = os.stat(f"{mnt}/{name}").st_size
+    if used(name) > ((size + bs - 1) // bs + 1) * bs:   # and a tree
+        sys.exit(f"{what}: {name} has {used(name)} bytes for {size}")
+def free():
+    st = os.statvfs(mnt)
+    return st.f_bfree
+def new(name):
+    return os.open(f"{mnt}/{name}", os.O_RDWR | os.O_CREAT, 0o666)
+
+before = free()
+fds = [new(f"g{i}") for i in range(4)]
+block = bytes(range(256)) * (bs // 256)
+for n in range(16 * mib // bs):
+    for i, fd in enumerate(fds):
+        os.write(fd, block)
+more = [used(f"g{i}") for i in range(4)]
+for fd in fds:
+    os.fsync(fd)
+    n = pieces(fd)
+    if n > 40:
+        sys.exit(f"{n} pieces for 16 MiB")
+    print(f"{n} pieces", end=", ")
+print(f"most ahead: {(max(more) - 16 * mib) // 1024} KiB")
+if max(more) == 16 * mib:
+    sys.exit("nothing was ahead")
+for i, fd in enumerate(fds):
+    os.close(fd)
+    tight(f"g{i}", "closed")
+
+# More than the end of the blocks ahead, less than that, holes, and a truncate
+fd = new("mix")
+for n in range(min(300, 6 * mib // bs)):
+    os.write(fd, block * (n % 5 + 1))
+os.pwrite(fd, block, 40 * mib)
+os.ftruncate(fd, 41 * mib)
+os.lseek(fd, 0, 2)
+for n in range(100):
+    os.write(fd, block)
+os.ftruncate(fd, 30 * mib + 5)
+if os.pread(fd, bs, 0) != block or os.pread(fd, bs, 20 * mib).strip(bytes(1)):
+    sys.exit("other contents")
+os.close(fd)
+tight("mix", "truncated")
+
+# What somebody has asked for stays
+fd = new("asked")
+os.write(fd, block * (mib // bs))
+libc = __import__("ctypes").CDLL(None, use_errno=True)
+c = __import__("ctypes").c_long
+if libc.fallocate(fd, 1, c(0), c(8 * mib)):
+    sys.exit("no fallocate")
+os.write(fd, block)
+os.close(fd)
+if used("asked") // bs - 8 * mib // bs not in (0, 1):
+    sys.exit(f"8 MiB were allocated, there are {used('asked')} bytes")
+
+# A process that is killed
+kid = os.fork()
+if not kid:
+    fd = new("killed")
+    while True:
+        os.write(fd, block)
+time.sleep(0.5)
+os.kill(kid, signal.SIGKILL)
+os.waitpid(kid, 0)
+tight("killed", "killed")
+
+# Files that are opened for each piece keep it, until the memory is needed
+for n in range(200):
+    fd = os.open(f"{mnt}/log", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    os.write(fd, block)
+    os.close(fd)
+
+# Open files with blocks ahead, and then all of the space is needed
+for n in ("killed", "g0", "g1", "g2", "g3", "mix", "asked"):
+    os.unlink(f"{mnt}/{n}")
+fds = [new(f"o{i}") for i in range(8)]
+for n in range(4 * mib // bs):
+    for fd in fds:
+        os.write(fd, block)
+fd, size = new("rest"), 0
+try:
+    while True:
+        size += os.write(fd, block * 16)
+except OSError as e:
+    if e.errno != errno.ENOSPC:
+        raise
+for f in fds:
+    os.fsync(f)
+os.fsync(fd)
+for i in range(8):
+    tight(f"o{i}", "no space")
+print(f"{size // mib} MiB more, {free()} blocks free")
+for fd in fds + [fd]:
+    os.close(fd)
+os.sync()
+for i in range(8):
+    os.unlink(f"{mnt}/o{i}")
+os.unlink(f"{mnt}/rest")
+os.unlink(f"{mnt}/log")
+if before - free() > 64:
+    sys.exit(f"{before - free()} blocks are missing")
+P
+	umount $M
+	check "ahead $1"
+}
+
 stress() {	# block size, seed
 	local d=/xfstests/ltp ops i
 	[ -x $d/fsx ] && [ -x $d/fsstress ] || return 0
@@ -449,6 +571,7 @@ for bs in ${V5_BLOCKS:-4 16 64}; do
 	full $bs
 	pieces $bs
 	small $bs
+	ahead $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do
 		for how in end flush crash; do
 			data $bs $seed ${V5_OPS:-1500} $how

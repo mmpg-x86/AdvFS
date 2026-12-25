@@ -1126,6 +1126,8 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&vs->flush_lock);
 	spin_lock_init(&vs->acc_lock);
 	INIT_LIST_HEAD(&vs->acc_list);
+	INIT_LIST_HEAD(&vs->ahead);
+	mutex_init(&vs->ahead_lock);
 	init_rwsem(&vs->set_dir.sem);
 	init_rwsem(&vs->work.sem);
 	INIT_LIST_HEAD(&vs->sets);
@@ -1248,6 +1250,7 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 	if (fc->sb_flags & SB_RDONLY) {
 		if (sb_rdonly(sb))
 			return 0;
+		advfs_v5_cut_all_ahead(sb, NULL, true);
 		/* After an error of the journal nothing can be written */
 		err = advfs_v5_shut_down(sb) ? 0 : sync_filesystem(sb);
 		return err ? err : advfs_v5_stop(sb);

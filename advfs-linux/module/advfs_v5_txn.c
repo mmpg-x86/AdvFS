@@ -531,6 +531,7 @@ static uint32_t area_longest(struct v5_txn *t, struct v5_vol *vol,
 /* What to look for */
 struct find {
 	uint32_t	want;		/* blocks */
+	uint32_t	more;		/* so many more if there is room */
 	uint32_t	look;		/* a run of that many is a good one */
 	bool		data;		/* at the goal, one block is enough */
 	bool		tree;		/* for blocks of a tree */
@@ -555,7 +556,7 @@ static uint32_t find_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
 		advfs_v5_txn_fail(t, -ENOSPC);
 		return 0;
 	}
-	want = min_t(int64_t, min(f->want, bits), room);
+	want = min_t(int64_t, min(f->want + f->more, bits), room);
 	look = clamp(f->look, want, bits);
 	if (any)
 		goal = vol->next_blk < vol->nblk ? vol->next_blk : 0;
@@ -572,7 +573,7 @@ static uint32_t find_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
 	for (i = 0; !len && !t->err && i < min(areas, FIND_AREAS); i++) {
 		uint32_t longest;
 
-		if (i >= FIND_NEAR && best >= want)
+		if (i >= FIND_NEAR && best >= max(f->want, f->look))
 			break;
 		area = start + i < areas ? start + i : start + i - areas;
 		longest = area_longest(t, vol, area);
@@ -653,11 +654,12 @@ uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t vd, uint64_t goal,
 
 /* The same for the data of a file. The blocks at the goal are the best ones, also if
  * there are only a few. Otherwise a run with room for more is better, as nobody
- * knows how long the file gets. */
+ * knows how long the file gets. More blocks than want are only taken if they are in
+ * the same run. */
 uint32_t advfs_v5_alloc_data(struct v5_txn *t, uint32_t vd, uint64_t goal,
-    uint32_t want, uint64_t *blk)
+    uint32_t want, uint32_t more, uint64_t *blk)
 {
-	const struct find f = { .want = want, .look = FIND_LOOK,
+	const struct find f = { .want = want, .more = more, .look = FIND_LOOK,
 		.data = true };
 
 	return find_run(t, vd, goal, &f, blk);

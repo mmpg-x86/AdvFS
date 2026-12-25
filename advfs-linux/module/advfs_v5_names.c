@@ -1435,6 +1435,8 @@ static int v5_chown(advfs_idmap_t *idmap, struct inode *inode,
 		    attr->ia_vfsgid);
 	if (uid_eq(a.kuid, inode->i_uid) && gid_eq(a.kgid, inode->i_gid))
 		return 0;
+	/* The new owner need not have room for them */
+	advfs_v5_cut_ahead(inode);
 	a.uid = from_kuid(i_user_ns(inode), a.kuid);
 	a.gid = from_kgid(i_user_ns(inode), a.kgid);
 	return advfs_v5_run(inode->i_sb, owner_txn, owner_done, &a);
