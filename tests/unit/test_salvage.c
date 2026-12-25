@@ -176,6 +176,30 @@ damage(void)
 	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
 }
 
+/* A FIFO has rights, too */
+static void
+make_fifo(void)
+{
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_fs_stat_t *st;
+
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(st != NULL && xr != NULL);
+	if (st == NULL || xr == NULL)
+		return;
+	xr->firstXtnt.xCnt = ADVFS_W16(1);
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	st->advfs_st_mode = ADVFS_W32(S_IFIFO | 0664U);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
+}
+
 static mode_t
 mode_of(const char *path)
 {
@@ -249,6 +273,13 @@ main(void)
 		CHECK(strstr(text, "1 pages behind the end") != NULL);
 		CHECK(strstr(text, "errors in the volume") != NULL);
 	}
+
+	make_fifo();
+	snprintf(out, sizeof(out), "%s/fifo", dir);
+	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_CORRUPT);
+	snprintf(path, sizeof(path), "%s/name000", out);
+	CHECK(stat(path, &st) == 0 && S_ISFIFO(st.st_mode) &&
+	    (st.st_mode & 07777U) == 0604);
 
 	/* The disk is full, and that is known late */
 	snprintf(out, sizeof(out), "%s/full", dir);
