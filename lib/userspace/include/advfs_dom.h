@@ -237,6 +237,9 @@ void advfs_dom_undo(advfs_dom_t *dom);
 /* A page of a reserved bitfile */
 int  advfs_rsv_read(advfs_dom_t *dom, uint32_t vd, enum advfs_rsv file,
     uint32_t page, void *buf);
+/* The same as it is on the disk, without the changes in memory */
+int  advfs_rsv_read_disk(advfs_dom_t *dom, uint32_t vd, enum advfs_rsv file,
+    uint32_t page, void *buf);
 int  advfs_rsv_write(advfs_dom_t *dom, uint32_t vd, enum advfs_rsv file,
     uint32_t page, const void *buf);
 

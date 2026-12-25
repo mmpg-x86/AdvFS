@@ -356,8 +356,10 @@ enum {
 	W_COPY,		/* from other blocks, before a write changes those */
 	W_NEW,		/* what is new in the bitmaps, and in blocks that were
 			 * free; also tags that are freed */
-	W_BMT,
+	W_CELLS,	/* new mcells, in places that were free */
+	W_BMT,		/* what leads to those; the ones to free stay */
 	W_TAGDIR,
+	W_CELLS_FREE,
 	W_REST,		/* directories, and the bitmaps as they are to be */
 	W_LOG,
 	W_STEPS
@@ -456,6 +458,51 @@ write_untag(advfs_volume_t *v, const struct advfs_ovl *o)
 	    ADVFS_E_OK;
 }
 
+/*
+ * Write a BMT page in three steps.  The chain of a file can go through several
+ * pages, so an mcell must be there before another page leads to it, and stay
+ * as long as one can still lead to it.  This works if a repair puts new mcells
+ * only in places that are free on the disk.
+ */
+static int
+write_bmt(advfs_volume_t *v, const struct advfs_ovl *o, int step)
+{
+	advfs_bmt_page_t pg, new;
+	advfs_mcell_id_t next;
+	bool kept = false;
+	uint32_t i, n = 0;
+
+	if (vol_read_raw(v, o->blk, &pg) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	memcpy(&new, o->data, sizeof(new));
+	/* A page that makes no sense has no mcells to keep */
+	for (i = 0; step != W_CELLS_FREE && i < ADVFS_BSPG_CELLS &&
+	    advfs_bmt_page_validate(&pg) == ADVFS_E_OK; i++) {
+		if (pg.bsMCA[i].tag.num == 0 ||
+		    (step == W_BMT && new.bsMCA[i].tag.num != 0))
+			continue;
+		new.bsMCA[i] = pg.bsMCA[i];
+		kept = true;
+	}
+	if (kept) {
+		memset(&next, 0, sizeof(next));
+		for (i = ADVFS_BSPG_CELLS; i-- > 0;) {
+			/* 0/0 ends the list, so it is never in it */
+			if (new.bsMCA[i].tag.num != 0 ||
+			    (new.pageId == 0 && i == 0))
+				continue;
+			new.bsMCA[i].nextMCId = next;
+			next.cell = i & 0x1fU;
+			next.page = new.pageId;
+			n++;
+		}
+		new.nextfreeMCId = next;
+		new.freeMcellCnt = ADVFS_W32(n);
+	}
+	return memcmp(&pg, &new, sizeof(pg)) == 0 ? ADVFS_E_OK :
+	    write_block(v, o->blk, (const uint8_t *)&new);
+}
+
 /* One step of advfs_dom_commit() for one block */
 static int
 write_ovl(advfs_volume_t *v, const struct advfs_ovl *o, int step)
@@ -467,6 +514,9 @@ write_ovl(advfs_volume_t *v, const struct advfs_ovl *o, int step)
 		return write_alloc(v, o);
 	if (step == W_NEW && o->step == W_TAGDIR)
 		return write_untag(v, o);
+	if ((step == W_CELLS || step == W_BMT || step == W_CELLS_FREE) &&
+	    o->step == W_BMT && in_rsv(v, ADVFS_RSV_BMT, o->blk))
+		return write_bmt(v, o, step);
 	if (o->step != step || (step == W_COPY && o->src == o->blk))
 		return ADVFS_E_OK;
 	if (step != W_COPY)
@@ -497,9 +547,10 @@ now_in_use(const advfs_dom_t *dom)
 /*
  * Write the changes, in an order that leaves something that can be repaired
  * if it ends half way.  First the copies, because a later write can change the
- * page they are made from.  Then what is allocated, then the mcells, the tags
- * that lead to them, and the names of those.  So nothing leads to something
- * that is not on the disk yet, or not any more.  The journal is last: it is not
+ * page they are made from.  Then what is allocated, then the new mcells, those
+ * that lead to them, the tags, and the names of those.  Mcells are freed behind
+ * the tags.  So nothing leads to something that is not on the disk yet, or not
+ * any more.  The journal is last: it is not
  * marked clean before what it was replayed to is on the disk.  After an error
  * the changes stay in memory; what is on the disk is a mix of old and new
  * pages.
@@ -573,6 +624,20 @@ advfs_rsv_read(advfs_dom_t *dom, uint32_t vd, enum advfs_rsv file,
 	if (v == NULL || !advfs_map_find(&v->rsv[file], page, &bvd, &blk))
 		return ADVFS_E_CORRUPT;
 	return advfs_dom_read(dom, bvd, blk, buf);
+}
+
+int
+advfs_rsv_read_disk(advfs_dom_t *dom, uint32_t vd, enum advfs_rsv file,
+    uint32_t page, void *buf)
+{
+	advfs_volume_t *v = advfs_dom_vol(dom, vd);
+	uint32_t blk, bvd;
+
+	if (v == NULL || !advfs_map_find(&v->rsv[file], page, &bvd, &blk))
+		return ADVFS_E_CORRUPT;
+	v = advfs_dom_vol(dom, bvd);
+	return v == NULL || blk >= v->pgs ? ADVFS_E_CORRUPT :
+	    vol_read_raw(v, blk, buf);
 }
 
 int
