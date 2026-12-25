@@ -409,7 +409,8 @@ P
 	V=$(losetup -f --show $I)
 	mnt rw && { fail "moved $*: writable"; umount $M; }
 	[ "$a" = "$(nolog $1)" ] || fail "moved $*: written"
-	dmesg | tail -n 5 | grep "metadata is" || fail "moved $*: other error"
+	dmesg | tail -n 5 | grep -E "metadata is|do not agree" ||
+	    fail "moved $*: other error"
 	dmesg -C
 }
 

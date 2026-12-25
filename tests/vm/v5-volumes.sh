@@ -34,12 +34,12 @@ def data(name, size):
     seed = hashlib.sha256(name.encode()).digest()
     return (seed * (size // 32 + 1))[:size]
 
-if CMD in ("add", "remove"):
+if CMD in ("add", "remove", "cancel"):
     # path or number, what it returns, a number for a new one
     if CMD == "add":
         got = ioctl(1, ARGS[0], int(ARGS[2]) if len(ARGS) > 2 else 0)
     else:
-        got = ioctl(2, "", int(ARGS[0]))
+        got = ioctl(2, "", int(ARGS[0]), 1 if CMD == "cancel" else 0)
     if got != ARGS[1]:
         sys.exit(f"{CMD} {ARGS[0]}: {got}, not {ARGS[1]}")
 elif CMD == "down":
@@ -272,6 +272,8 @@ mnt() {		# numbers of the other volumes
 	[ $# = 0 ] || o=$o,volumes=${V[$1]}
 	mount -t advfs -o "$o" "${V[1]}" $M
 }
+# Has the mount this volume? A disk that is none any more, or not yet, does not matter.
+has() { grep " $M " /proc/mounts | grep -q "volumes=[^,]*$1"; }
 size() { stat -f -c '%b * %S / 1048576' $M | xargs expr; }
 
 adding() {	# KiB of a block
@@ -330,7 +332,7 @@ adding() {	# KiB of a block
 
 # The filesystem fails while a volume is added
 crash() {	# KiB of a block
-	local i kid with=0 without=0 early=0
+	local i kid with=0 without=0 early=0 sum
 	echo "== blocks of $1 KiB: fail while a volume is added"
 	device 1 200m; device 2 300m
 	/opt/advfs/mkfs_advfs -F -x v5 -b "$1"k "${V[1]}" > /tmp/err 2>&1 || return
@@ -346,7 +348,10 @@ crash() {	# KiB of a block
 		py down $((1 + i % 2)) "$DOWN" 2>/dev/null
 		wait $kid && early=$((early + 1))
 		umount $M
-		if mount -t advfs -o experimental,volumes=/dev/mapper/slow "${V[1]}" $M 2>/dev/null; then
+		sum=$(sha256sum < $W/2.img)
+		mount -t advfs -o experimental,volumes=/dev/mapper/slow "${V[1]}" $M ||
+		    { fail "crash $1: no mount"; break; }
+		if has /dev/mapper/slow; then
 			with=$((with + 1))
 			py check "x$i" > /dev/null || fail "crash $1: check"
 			umount $M
@@ -356,6 +361,9 @@ crash() {	# KiB of a block
 			continue
 		fi
 		without=$((without + 1))
+		umount $M
+		[ "$sum" = "$(sha256sum < $W/2.img)" ] ||
+		    fail "crash $1: written to a disk that is no volume"
 		mnt || { fail "crash $1: neither with nor without it"; break; }
 		py check $(seq -f x%g 1 "$i") > /dev/null || fail "crash $1: check"
 		umount $M
@@ -424,9 +432,84 @@ removing() {	# KiB of a block
 	umount $M
 }
 
+# Disks that were volumes once, or never, are still given to the mount
+leftover() {	# KiB of a block
+	local bs=$1 sum n
+	echo "== blocks of $bs KiB: disks that are no volumes any more"
+	device 1 200m; device 2 100m; device 3 100m; device 4 100m
+	/opt/advfs/mkfs_advfs -F -x v5 -b "$bs"k "${V[1]}" > /tmp/err 2>&1 || return
+	mnt || { fail "$bs: no mount"; return; }
+	py add "${V[2]}" OK || fail "$bs: add 2"
+	py write a 100 || fail "$bs: write a"
+	py cancel 2 EINVAL || fail "$bs: cancel without a removal"
+	py cancel 9 ENODEV || fail "$bs: cancel for no volume"
+	umount $M
+	# As it was before it was removed
+	cp $W/2.img $W/old.img
+	mnt 2 || fail "$bs: no mount with 2"
+	py remove 2 OK || fail "$bs: remove 2"
+	umount $M
+	mnt 2 || fail "$bs: no mount with a disk without a header"
+	has "${V[2]}" && fail "$bs: a disk without a header is used"
+	umount $M
+	cat $W/old.img > "${V[2]}"; sync "${V[2]}"
+	sum=$(sha256sum < $W/2.img)
+	for i in 1 2; do
+		mnt 2 || { fail "$bs: no mount with the old disk"; break; }
+		has "${V[2]}" && fail "$bs: the old disk is used"
+		dmesg | tail -n 5 | grep -q "${V[2]} is not used" || fail "$bs: no message"
+		umount $M
+		mount -t advfs -o "ro,norecovery,volumes=${V[2]}" "${V[1]}" $M ||
+		    fail "$bs: no mount without the journal"
+		umount $M
+		mnt 2 || fail "$bs: no mount after that"
+		py write "b$i" 20 || fail "$bs: write b"
+		py down 1 "$DOWN"
+		umount $M
+	done
+	# Its number has another one now
+	mnt; py add "${V[3]}" OK 2 || fail "$bs: add 3"
+	py write c 100 || fail "$bs: write c"
+	py down 1 "$DOWN"
+	umount $M
+	for i in "2 3" "3 2" "3 4 2"; do
+		mnt $i || { fail "$bs: no mount with $i"; continue; }
+		has "${V[3]}" || fail "$bs: $i: volume 2 is not there"
+		has "${V[2]}" && fail "$bs: $i: the old disk is used"
+		py check a b1 b2 c || fail "$bs: $i: check"
+		umount $M
+		mount -t advfs -o "ro,norecovery,volumes=${V[2]}:${V[3]}" "${V[1]}" $M ||
+		    fail "$bs: $i: no mount without the journal"
+		umount $M
+		mnt $i || fail "$bs: $i: no mount after that"
+		# A second mount has the same options
+		(M=$M.2; mkdir -p $M; mnt $i && umount $M) || fail "$bs: $i: no second mount"
+		(M=$M.2; mnt 4 2>/dev/null && umount $M) &&
+		    fail "$bs: $i: a second mount without volume 2"
+		py down 1 "$DOWN"
+		umount $M
+	done
+	# And what is needed must be there, also for what the journal has
+	n=$(sha256sum < $W/1.img)
+	mnt 2 2>/dev/null && { fail "$bs: a mount with the old disk only"; umount $M; }
+	mnt 4 2>/dev/null && { fail "$bs: a mount with an empty disk only"; umount $M; }
+	for i in "${V[1]}:${V[3]}" "${V[3]}:${V[1]}" "${V[1]}"; do
+		mount -t advfs -o "experimental,volumes=$i" "${V[2]}" $M 2>/dev/null &&
+		    { fail "$bs: a mount by the old disk"; umount $M; }
+	done
+	[ "$n" = "$(sha256sum < $W/1.img)" ] || fail "$bs: written although a volume is missing"
+	[ "$sum" = "$(sha256sum < $W/2.img)" ] || fail "$bs: written to the old disk"
+	mnt 3 || { fail "$bs: no mount in the end"; return; }
+	py check a b1 b2 c || fail "$bs: check in the end"
+	umount $M
+	check "$bs: the old disk is not used" 1 3
+	rm $W/old.img
+	device 4 24m
+}
+
 # The filesystem fails while a volume is removed
 crash_remove() {	# KiB of a block
-	local i n kid with=0 without=0 early=0 both=1 took=0 start full=0 free
+	local i n kid with=0 without=0 early=0 both=1 took=0 start full=0 free cancels=0
 	echo "== blocks of $1 KiB: fail while a volume is removed"
 	device 1 200m; device 2 100m
 	/opt/advfs/mkfs_advfs -F -x v5 -b "$1"k "${V[1]}" > /tmp/err 2>&1 || return
@@ -453,7 +536,8 @@ crash_remove() {	# KiB of a block
 		py down $((1 + i % 2)) "$DOWN" 2>/dev/null
 		wait $kid && early=$((early + 1))
 		umount $M
-		if mnt 2 2>/dev/null; then
+		mnt 2 || { fail "crash $1: no mount after it"; break; }
+		if has "${V[2]}"; then
 			with=$((with + 1))
 			py check "y$i" > /dev/null || fail "crash $1: check with it"
 			umount $M
@@ -470,11 +554,26 @@ crash_remove() {	# KiB of a block
 				    fail "crash $1: volume $n is not in use again"
 				py check z > /dev/null || fail "crash $1: check z"
 				rm -r $M/z
+			elif dmesg | tail -n 3 | grep -q "volume $n is being removed"; then
+				# Or somebody decides that
+				cancels=$((cancels + 1))
+				free=$(stat -f -c %f $M)
+				py cancel "$n" OK || fail "crash $1: cancel"
+				[ "$(stat -f -c %f $M)" -gt "$free" ] ||
+				    fail "crash $1: volume $n is not in use after a cancel"
+				py cancel "$n" EINVAL || fail "crash $1: cancel twice"
+				py check "y$i" > /dev/null || fail "crash $1: check after a cancel"
+				umount $M
+				check "crash $1: cancelled" 1 2 > /dev/null || break
+				mnt 2 || { fail "crash $1: no mount after a cancel"; break; }
+				dmesg | tail -n 3 | grep -q "is being removed" &&
+				    fail "crash $1: the cancel is forgotten"
 			fi
 			py remove "$n" OK || { fail "crash $1: remove again"; break; }
 			umount $M
 		fi
 		without=$((without + 1))
+		mountpoint -q $M && umount $M
 		mnt || { fail "crash $1: neither with nor without it"; break; }
 		py check "y$i" > /dev/null || fail "crash $1: check without it"
 		umount $M
@@ -482,8 +581,8 @@ crash_remove() {	# KiB of a block
 		both=1
 	done
 	mountpoint -q $M && umount $M
-	[ $full = 1 ] || fail "crash $1: no removal was only begun"
-	echo "$with with the volume, $without without in the end, $early after the end, $took ms"
+	[ $full = 1 ] && [ $cancels -gt 0 ] || fail "crash $1: no removal was only begun"
+	echo "$with with the volume, $without without in the end, $early after the end, $cancels cancelled, $took ms"
 }
 
 DOWN=${DOWN:-0x8004587d}
@@ -494,6 +593,7 @@ for bs in ${V5_BLOCKS:-4 16 64}; do
 	adding "$bs" || break
 	crash "$bs"
 	removing "$bs"
+	leftover "$bs"
 	crash_remove "$bs"
 done
 echo "$bad failures"
