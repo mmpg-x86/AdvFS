@@ -781,6 +781,13 @@ int advfs_v5_remove_volume(struct super_block *sb, uint32_t vd)
 		return -EBUSY;
 	if (!vol)
 		return -ENODEV;
+	/* The VFS keeps this one open until the end of the mount, and shuts the
+	 * filesystem down if it goes away */
+	if (!vol->file) {
+		advfs_err(sb, "volume %u is the one that was mounted. Mount by volume 1 to remove it.\n",
+		    vd);
+		return -EBUSY;
+	}
 	w = kzalloc(sizeof(*w), GFP_KERNEL);
 	tab = kvzalloc(sizeof(*tab), GFP_KERNEL);
 	if (!w || !tab) {
