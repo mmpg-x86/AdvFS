@@ -35,9 +35,12 @@ A seed is one history: a log of 40 to 512 pages, sectors of 512 or 4096 bytes,
 and 2 to 10 mounts, each with the old or the new module. A mount does up to 300
 transactions over 48 metadata blocks, with syncs and with metadata written
 early. Most of them crash in a write to the log, in zeroing it, or in a flush
-of the metadata, and any part of the sectors of that write can be lost,
-and any part of a zeroing that no flush has followed. The recovery can crash as
-well.
+of the metadata, and any part of the sectors of that write can be lost. The
+recovery can crash as well.
+
+The device has a cache. A write without `REQ_FUA`, zeroing, and metadata stay in
+it until the next flush, and at a crash each of them is on the disk, or lost, or
+some of its sectors are. This is also so for a crash right after an unmount.
 
 Before every mount, a full recovery runs on a copy. The metadata must then be
 as they were after one of the transactions since the last sync.
@@ -52,7 +55,8 @@ They fail with 2e2813d as the new module:
     sim -m 74345
 
 5037 failed with a first version of the fix. Changes to `sim.c` must not change
-the order of the random numbers, or these seeds become other histories.
+the order of the random numbers, or these seeds become other histories. What the
+cache loses has its own random numbers for that reason.
 
 ## Changes to the recovery
 
@@ -84,11 +88,9 @@ There is one thread. The redo records are only a block number and a value, so
 directories, freed blocks and more than one volume are not covered. No
 allocation and no I/O fails.
 
-A write to the log is durable as soon as it is done, and is only torn if the
-crash is in it. So a write without `REQ_PREFLUSH` or `REQ_FUA` stops the
-simulator with an error, but it does not show what such a write could lose.
-Metadata are on the disk after the flush of their volume, also as soon as that
-is done. Only zeroing can stay in the cache of the device.
+The file system's record of where the log is, is not there, so nothing shows if
+the zeroing of a new log is flushed before that record is written. A sync with
+nothing to write does not flush the device here.
 
 When the modules take turns, a failure of the old one is only counted, also if
 it was the new one that has written the log. Use `-w new` to see whether an old
