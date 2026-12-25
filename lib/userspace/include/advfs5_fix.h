@@ -37,6 +37,15 @@ struct advfs5_fix_patch {
 	uint8_t		 data[16];
 };
 
+/* A file that has lost its name */
+struct advfs5_fix_lost {
+	uint64_t	 fileset, file;
+	uint64_t	 cell;		/* address of the first one */
+	uint32_t	 reuse;
+	uint32_t	 nlink;		/* with one name */
+	uint8_t		 type;		/* ADVFS5_FT_ */
+};
+
 typedef struct advfs5_fix {
 	advfs5_change_t	*cells;		/* pairs: the fixed cells of a volume,
 					 * and the copy of them */
@@ -49,8 +58,12 @@ typedef struct advfs5_fix {
 	advfs5_change_t	*sum;		/* blocks of the levels above, which are
 					 * only hints */
 	size_t		 nsum;
-	struct advfs5_fix_patch *patch;
+	advfs5_change_t	*block;		/* new blocks for damaged ones */
+	size_t		 nblock;
+	struct advfs5_fix_patch *patch;	/* after those */
 	size_t		 npatch;
+	struct advfs5_fix_lost *lost;	/* not for advfs5_fix_write() */
+	size_t		 nlost;
 } advfs5_fix_t;
 
 /* Add one, whose block of size bytes is copied.  False if there is no memory. */
@@ -61,6 +74,9 @@ bool advfs5_fix_cells(advfs5_fix_t *fix, const advfs5_change_t c[2],
 bool advfs5_fix_first(advfs5_fix_t *fix, const advfs5_change_t *c,
     uint32_t size);
 bool advfs5_fix_sum(advfs5_fix_t *fix, const advfs5_change_t *c, uint32_t size);
+bool advfs5_fix_block(advfs5_fix_t *fix, uint64_t addr, uint8_t *data,
+    uint32_t size);
+bool advfs5_fix_lost(advfs5_fix_t *fix, const struct advfs5_fix_lost *l);
 
 /* Add one with up to 16 bytes at data.  In a block of a folder the size of the
  * largest free entry is made right, too, so all can be 0 there. */

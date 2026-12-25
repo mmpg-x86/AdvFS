@@ -467,17 +467,23 @@ advfs5_fs_open(advfs5_view_t *fs, const advfs5_dev_t *vol, uint32_t nvol)
 }
 
 void
+advfs5_fs_changed(advfs5_view_t *fs)
+{
+	if (fs->kept == NULL)
+		return;
+	free(fs->kept->at);
+	free(fs->kept->data);
+	free(fs->kept);
+	fs->kept = NULL;
+}
+
+void
 advfs5_fs_close(advfs5_view_t *fs)
 {
 	uint32_t i;
 
 	for (i = 0; i <= ADVFS5_MAX_VD; i++)
 		advfs5_map_free(&fs->cells[i]);
-	if (fs->kept != NULL) {
-		free(fs->kept->at);
-		free(fs->kept->data);
-		free(fs->kept);
-		fs->kept = NULL;
-	}
+	advfs5_fs_changed(fs);
 	advfs5_jrnl_free(&fs->jrnl);
 }

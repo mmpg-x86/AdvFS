@@ -88,6 +88,30 @@ advfs5_fix_sum(advfs5_fix_t *fix, const advfs5_change_t *c, uint32_t size)
 }
 
 bool
+advfs5_fix_block(advfs5_fix_t *fix, uint64_t addr, uint8_t *data, uint32_t size)
+{
+	const advfs5_change_t c = {
+		.vd = advfs5_addr_vd(addr), .blk = advfs5_addr_blk(addr),
+		.data = data,
+	};
+
+	return add(&fix->block, &fix->nblock, &c, size);
+}
+
+bool
+advfs5_fix_lost(advfs5_fix_t *fix, const struct advfs5_fix_lost *l)
+{
+	struct advfs5_fix_lost *list = grow(fix->lost, fix->nlost,
+	    sizeof(*list));
+
+	if (list == NULL)
+		return false;
+	fix->lost = list;
+	list[fix->nlost++] = *l;
+	return true;
+}
+
+bool
 advfs5_fix_patch(advfs5_fix_t *fix, uint64_t addr, uint32_t off,
     const void *data, uint32_t len, uint32_t clear)
 {
@@ -121,6 +145,10 @@ advfs5_fix_free(advfs5_fix_t *fix)
 		free(fix->area[i].bits.data);
 	for (i = 0; i < fix->nsum; i++)
 		free(fix->sum[i].data);
+	for (i = 0; i < fix->nblock; i++)
+		free(fix->block[i].data);
+	free(fix->block);
+	free(fix->lost);
 	free(fix->cells);
 	free(fix->first);
 	free(fix->area);
@@ -282,7 +310,7 @@ static int
 write_patches(const advfs5_fix_t *fix, const advfs5_dev_t *vol, uint32_t nvol,
     uint64_t newest)
 {
-	struct advfs5_fix_patch *p = malloc(fix->npatch * sizeof(*p));
+	struct advfs5_fix_patch *p = malloc((fix->npatch + 1U) * sizeof(*p));
 	uint8_t *buf = malloc((size_t)PATCHED * vol->blk_size);
 	advfs5_jrnl_t j;
 	uint32_t max;
@@ -294,7 +322,8 @@ write_patches(const advfs5_fix_t *fix, const advfs5_dev_t *vol, uint32_t nvol,
 		free(buf);
 		return ADVFS_E_NOMEM;
 	}
-	memcpy(p, fix->patch, fix->npatch * sizeof(*p));
+	if (fix->npatch > 0)
+		memcpy(p, fix->patch, fix->npatch * sizeof(*p));
 	qsort(p, fix->npatch, sizeof(*p), patch_cmp);
 	rc = advfs5_jrnl_load(&j, vol, nvol);
 	if (rc == ADVFS_E_OK) {
@@ -304,6 +333,8 @@ write_patches(const advfs5_fix_t *fix, const advfs5_dev_t *vol, uint32_t nvol,
 		max = max < PATCHED ? max : PATCHED;
 		rc = max < 2U || j.cut != ADVFS5_LOG_OK ? ADVFS_E_CORRUPT :
 		    advfs5_jrnl_begin(&j);
+		if (rc == ADVFS_E_OK)
+			rc = commit_list(&j, fix->block, fix->nblock, max);
 		for (i = 0; rc == ADVFS_E_OK && i < fix->npatch; )
 			i += commit_patches(&j, &p[i], fix->npatch - i, buf,
 			    max, &rc);
@@ -352,6 +383,6 @@ advfs5_fix_write(const advfs5_fix_t *fix, const advfs5_dev_t *vol,
 		rc = advfs5_jrnl_end(&j);
 	free(c);
 	advfs5_jrnl_free(&j);
-	return rc == ADVFS_E_OK && fix->npatch > 0 ?
+	return rc == ADVFS_E_OK && fix->nblock + fix->npatch > 0 ?
 	    write_patches(fix, vol, nvol, newest) : rc;
 }

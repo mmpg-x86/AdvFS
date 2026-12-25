@@ -18,7 +18,7 @@
 #include "advfs5_vol.h"
 
 /* The pieces of a file.  They follow each other, from its block 0 to end. */
-typedef struct advfs5_map {
+typedef struct advfs5_pieces {
 	struct advfs5_extent *x;	/* holes have volume 0 */
 	size_t		 n, alloc;
 	uint64_t	 end;		/* blocks */
@@ -103,9 +103,12 @@ int advfs5_fs_block(advfs5_view_t *fs, const advfs5_map_t *map,
 /*
  * A cell by its address, which has to belong to owner.  Blocks that were read
  * and are good are kept for the next cells, so what is written to the volume
- * later is not seen.
+ * later is not seen before advfs5_fs_changed().
  */
 int advfs5_fs_cell(advfs5_view_t *fs, uint64_t addr,
     const struct advfs5_cell_owner *owner, advfs5_cell_t *c);
+
+/* The caller has written to the volumes */
+void advfs5_fs_changed(advfs5_view_t *fs);
 
 #endif /* _ADVFS5_FS_H_ */
