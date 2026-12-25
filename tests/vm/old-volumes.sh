@@ -72,6 +72,7 @@ def crash():
     umount()
 
 FSCK = '/opt/advfs/fsck_advfs'
+REPLAY = '/opt/advfs/advfs-replay'
 new_fsck = '-n ' in run(FSCK).stdout       # else it knows no other options
 def fsck(n):
     """The errors it reports"""
@@ -278,11 +279,13 @@ for name, v in (('version 5', other), ('version 5, old second signature', new),
         log = run('dmesg').stdout
         if 'version 5' not in log and 'signature' not in log:
             fail('%s: no message that says why: %s' % (name, log))
-    # Not yet -y, which would make it version 4 again. That has to be refused
-    # before mkfs can make version 5.
-    for opts in ([['-n'], ['-p'], ['-S', '/tmp/salvage']] if new_fsck else [[]]):
-        cmd = [FSCK, *opts, VDA] if new_fsck else [FSCK, VDA, *opts]
+    # -y would make it version 4 again
+    cmds = [[FSCK, *opts, VDA] for opts in (['-n'], ['-p'], ['-y'], ['-S', '/tmp/salvage'])]
+    cmds += [[REPLAY, VDA, *opts] for opts in (['scan'], ['replay'])]
+    for cmd in cmds if new_fsck else [[FSCK, VDA]]:
         r = run(*cmd)
+        if new_fsck and 'version 5' not in r.stdout:
+            fail('%s: %s does not say why: %s' % (name, ' '.join(cmd), r.stdout[-300:]))
         if r.returncode == 0:
             fail('%s: %s has no error: %s' % (name, ' '.join(cmd), r.stdout[-300:]))
         if get([v])[0] != v:
