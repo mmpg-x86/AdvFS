@@ -310,8 +310,9 @@ extern const struct inode_operations advfs_v5_dir_iops;
 void advfs_v5_delete(struct inode *inode);
 /* Free the blocks behind the first ones, in as many transactions as it takes */
 int advfs_v5_cut(struct inode *inode, uint64_t blks);
-/* The same behind a new size, which the file has after the first of them */
-int advfs_v5_truncate(struct inode *inode, uint64_t size);
+/* The same behind a new size, which the file has after the first of them. With
+ * keep, the blocks behind it stay. */
+int advfs_v5_truncate(struct inode *inode, uint64_t size, bool keep);
 int advfs_v5_finish_work(struct super_block *sb);
 int advfs_v5_write_attrs(struct inode *inode);
 int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,

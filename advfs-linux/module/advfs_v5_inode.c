@@ -732,7 +732,7 @@ static void evict_uncut(struct inode *inode)
 {
 	struct super_block *sb = inode->i_sb;
 	int err = sb_rdonly(sb) ? -EROFS :
-	    advfs_v5_truncate(inode, V5_I(inode)->disk_size);
+	    advfs_v5_truncate(inode, V5_I(inode)->disk_size, false);
 
 	if (!err || advfs_v5_shut_down(sb))
 		return;

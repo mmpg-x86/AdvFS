@@ -19,6 +19,7 @@
  */
 
 #include <linux/backing-dev.h>
+#include <linux/falloc.h>
 #include <linux/filelock.h>
 #include <linux/iomap.h>
 #include <linux/mm.h>
@@ -480,7 +481,7 @@ static int v5_may_change(struct inode *inode)
 	/* A truncate that has failed left blocks with old data behind the end */
 	if (V5_I(inode)->uncut ||
 	    READ_ONCE(V5_I(inode)->disk_size) > i_size_read(inode))
-		return advfs_v5_truncate(inode, i_size_read(inode));
+		return advfs_v5_truncate(inode, i_size_read(inode), false);
 	return 0;
 }
 
@@ -547,11 +548,188 @@ int advfs_v5_set_size(struct inode *inode, loff_t size)
 		err = filemap_write_and_wait_range(mapping, size - 1,
 		    size - 1);
 	if (!err)
-		err = advfs_v5_truncate(inode, size);
+		err = advfs_v5_truncate(inode, size, size > old);
 	if (err && size > old && vi->disk_size != size)
 		truncate_setsize(inode, old);
 out:
 	filemap_invalidate_unlock(mapping);
+	return err;
+}
+
+/* How many pieces a transaction looks at, if there is nothing to do for them */
+#define PUNCH_PIECES	1000
+
+/* Take blocks out of the middle of a file, or mark them as unwritten */
+struct punch {
+	struct inode	*inode;
+	uint64_t	off, end;	/* blocks */
+	bool		keep;		/* only mark them */
+	uint64_t	next;
+	uint64_t	blks;		/* of the file after that */
+};
+
+static int punch_txn(struct v5_txn *t, void *arg)
+{
+	struct punch *a = arg;
+	struct inode *inode = a->inode;
+	struct super_block *sb = inode->i_sb;
+	struct v5_inode *vi = V5_I(inode);
+	const struct advfs5_cell_owner owner = file_owner(inode);
+	/* So that the blocks are in few areas */
+	const uint64_t most = 2ULL * advfs5_group_blks(V5_SB(sb)->blk_size);
+	struct txn_map *m = NULL;
+	struct advfs5_extent x, new;
+	uint64_t pos = a->off;
+	int64_t blks = 0;
+	advfs5_file_t *f;
+	int err, n = 0;
+
+	a->blks = inode->i_blocks >> (V5_SB(sb)->blk_bits - SECTOR_SHIFT);
+	for (; pos < a->end && n < PUNCH_PIECES && !advfs_v5_txn_half_full(t);
+	    pos = x.off + x.len, n++) {
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		/* The map from before this transaction, see written_txn() */
+		err = advfs_v5_lookup(sb, &vi->map, pos, &x);
+		if (err)
+			return err;
+		x.blk += pos - x.off;
+		x.len = min(a->end, x.off + x.len) - pos;
+		x.off = pos;
+		if (!x.vd || (a->keep && x.unwritten))
+			continue;
+		x.len = min(x.len, most);
+		if (a->keep) {
+			new = x;
+			new.unwritten = true;
+		} else {
+			new = (struct advfs5_extent){ .off = x.off,
+				.len = x.len };
+			blks -= x.len;
+		}
+		if (!m)
+			m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
+		if (!m || advfs_v5_map_set(m, &new))
+			return -EIO;
+		if (!a->keep &&
+		    advfs_v5_free(t, x.vd, x.blk, x.len, false))
+			return -EIO;
+	}
+	a->next = pos;
+	if (!m)
+		return 0;
+	blks = advfs_v5_map_done(m, blks);
+	f = advfs_v5_txn_file(t, inode);
+	if (!f)
+		return -EIO;
+	advfs_v5_rec_from_inode(f, inode);
+	a->blks = ADVFS_R64(f->blks);
+	return advfs_v5_txn_count(t, vi->set, 0, blks);
+}
+
+static void punch_done(void *arg)
+{
+	struct punch *a = arg;
+
+	set_blks(a->inode, a->blks);
+}
+
+static int v5_punch_blks(struct punch *a)
+{
+	int err = 0;
+
+	while (!err && a->off < a->end) {
+		err = advfs_v5_run(a->inode->i_sb, punch_txn, punch_done, a);
+		a->off = a->next;
+		cond_resched();
+	}
+	return err;
+}
+
+/* Zeros from pos to end. The blocks that are in there as a whole go away, or stay
+ * as unwritten ones. The caller has the inode lock and invalidate_lock. */
+static int v5_punch(struct inode *inode, loff_t pos, loff_t end, bool keep)
+{
+	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
+	const loff_t unit = max_t(loff_t, i_blocksize(inode), PAGE_SIZE);
+	struct address_space *mapping = inode->i_mapping;
+	struct punch a = { .inode = inode, .end = end >> bits, .keep = keep,
+		.off = (pos + i_blocksize(inode) - 1) >> bits };
+	loff_t from = round_down(pos, unit), to = round_up(end, unit) - 1;
+	loff_t size = i_size_read(inode);
+	int err;
+
+	/* Writeback of these blocks has to be over */
+	err = filemap_write_and_wait_range(mapping, from, to);
+	if (err)
+		return err;
+	truncate_pagecache_range(inode, from, to);
+	err = v5_punch_blks(&a);
+	/* The rest is at most a part of the first and the last block */
+	if (!err && pos < size)
+		err = iomap_zero_range(inode, pos, min(end, size) - pos, NULL,
+		    V5_IOMAP, &v5_write_ops, NULL);
+	return err;
+}
+
+static int v5_fill_range(struct inode *inode, loff_t pos, loff_t end)
+{
+	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
+	struct advfs5_extent x;
+	int err;
+
+	while (pos < end) {
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		cond_resched();
+		err = advfs_v5_lookup(inode->i_sb, &V5_I(inode)->map,
+		    pos >> bits, &x);
+		if (!err && !x.vd) {
+			err = v5_fill_hole(inode, pos, end - pos);
+			if (!err)
+				continue;
+		}
+		if (err)
+			return err;
+		if (x.off + x.len > (uint64_t)(end - 1) >> bits)
+			break;
+		pos = (x.off + x.len) << bits;
+	}
+	return 0;
+}
+
+static long v5_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
+{
+	struct inode *inode = file_inode(file);
+	struct address_space *mapping = inode->i_mapping;
+	const loff_t end = pos + len;
+	int err;
+
+	if (!S_ISREG(inode->i_mode) || mode & ~(FALLOC_FL_KEEP_SIZE |
+	    FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE))
+		return -EOPNOTSUPP;
+
+	inode_lock(inode);
+	err = v5_may_change(inode);
+	if (!err && !(mode & FALLOC_FL_KEEP_SIZE))
+		err = inode_newsize_ok(inode, max(end, i_size_read(inode)));
+	if (!err)
+		err = file_modified(file);
+	if (err)
+		goto out;
+	if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) {
+		filemap_invalidate_lock(mapping);
+		err = v5_punch(inode, pos, end, mode & FALLOC_FL_ZERO_RANGE);
+		filemap_invalidate_unlock(mapping);
+	}
+	if (!err && !(mode & FALLOC_FL_PUNCH_HOLE))
+		err = v5_fill_range(inode, pos, end);
+	if (!err && !(mode & FALLOC_FL_KEEP_SIZE) && end > i_size_read(inode))
+		err = advfs_v5_set_size(inode, end);
+out:
+	inode_unlock(inode);
+	if (!err && (file->f_flags & O_DSYNC || IS_SYNC(inode)))
+		err = vfs_fsync(file, 0);
 	return err;
 }
 
@@ -629,6 +807,7 @@ const struct file_operations advfs_v5_file_fops = {
 	.read_iter	= generic_file_read_iter,
 #if ADVFS_V5_WRITE
 	.write_iter	= v5_write_iter,
+	.fallocate	= v5_fallocate,
 	.splice_write	= iter_file_splice_write,
 	.mmap		= v5_mmap,
 #else
