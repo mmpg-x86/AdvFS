@@ -27,6 +27,7 @@ advfs-y += advfs_v5_meta.o
 advfs-y += advfs_v5_txn.o
 advfs-y += advfs_v5_names.o
 advfs-y += advfs_v5_attr.o
+advfs-y += advfs_v5_quota.o
 advfs-y += advfs_v5_inode.o
 advfs-y += advfs_v5_data.o
 advfs-y += advfs_v5_dir.o
@@ -55,6 +56,7 @@ advfs-y += ../../lib/advfs/advfs5_run.o
 advfs-y += ../../lib/advfs/advfs5_tree.o
 advfs-y += ../../lib/advfs/advfs5_map.o
 advfs-y += ../../lib/advfs/advfs5_space.o
+advfs-y += ../../lib/advfs/advfs5_quota.o
 
 # Include paths:
 #  - project include/ for advfs/ods.h, advfs/advfs_compat.h, etc.

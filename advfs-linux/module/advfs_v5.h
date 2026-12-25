@@ -7,8 +7,9 @@
  * before. advfs_v5_super.c has the mount, advfs_v5_meta.c reads blocks, maps and
  * cells, advfs_v5_inode.c has files and their attributes, advfs_v5_data.c the
  * contents of files, and advfs_v5_dir.c folders. advfs_v5_txn.c has the
- * transactions, advfs_v5_names.c what creates, renames and deletes files, and
- * advfs_v5_attr.c what changes attributes.
+ * transactions, advfs_v5_names.c what creates, renames and deletes files,
+ * advfs_v5_attr.c what changes attributes, and advfs_v5_quota.c the use and the
+ * limits of users and groups.
  *
  * A super block is for the filesystem with all its volumes. Every mount shows a
  * fileset, whose files have a device number of their own. The first one that is
@@ -24,6 +25,7 @@
 #include "advfs5_folder.h"
 #include "advfs5_hdr.h"
 #include "advfs5_map.h"
+#include "advfs5_quota.h"
 #include "advfs5_tree.h"
 
 /* Where the blocks of a file are: a list, a tree, or nowhere */
@@ -65,12 +67,34 @@ struct v5_vol {
 	uint64_t		nr_busy;
 };
 
+/* As USRQUOTA and GRPQUOTA. The quotas of projects are missing. */
+#define V5_QUOTAS	2
+
+/* Of users or of groups. Transactions change it. */
+enum v5_quota_state {
+	V5_QUOTA_OFF,
+	V5_QUOTA_COUNT,		/* files before ->next are counted */
+	V5_QUOTA_ON,
+};
+
+struct v5_quota {
+	enum v5_quota_state	state;
+	uint64_t		next;
+	uint64_t		cell;		/* of its file, or 0 */
+	uint32_t		reuse;
+	struct v5_map		map;
+	struct advfs5_quota_grace grace;
+};
+
 struct v5_set {
 	struct list_head	list;
 	uint32_t		num;
 	uint32_t		reuse;
 	char			name[65];
 	bool			read_only;
+	bool			uncounted;	/* its files cannot even be
+						 * deleted, as nobody would
+						 * count that */
 	bool			mounted;	/* its root was */
 	dev_t			dev;
 	uint64_t		files;
@@ -78,6 +102,7 @@ struct v5_set {
 	struct v5_map		dir;		/* file directory */
 	uint64_t		dir_blks;	/* its size */
 	uint64_t		next_blk;	/* where to look in it */
+	struct v5_quota		quota[V5_QUOTAS];
 };
 
 struct v5_sb {
@@ -231,11 +256,16 @@ void advfs_v5_txn_exit(struct v5_sb *vs);
  * What they return stays valid until the end of the transaction.
  */
 void advfs_v5_txn_keep_reserve(struct v5_txn *t);
+void advfs_v5_txn_use_limits(struct v5_txn *t);
+bool advfs_v5_txn_limits(const struct v5_txn *t);
+void advfs_v5_txn_grow_quota(struct v5_txn *t, struct v5_quota *q,
+    uint64_t pos);
 uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t vd, uint64_t goal,
     uint32_t want, uint64_t *blk);
 int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
     bool meta);
 int advfs_v5_txn_fail(struct v5_txn *t, int err);
+int advfs_v5_txn_err(const struct v5_txn *t);
 struct super_block *advfs_v5_txn_sb(const struct v5_txn *t);
 bool advfs_v5_txn_half_full(const struct v5_txn *t);
 void advfs_v5_txn_size(struct v5_txn *t, uint64_t *size, uint64_t new_size);
@@ -256,6 +286,9 @@ int advfs_v5_free_cell(struct v5_txn *t, uint64_t addr,
 int advfs_v5_new_num(struct v5_txn *t, struct v5_set *set, uint64_t *num,
     uint32_t *reuse, advfs5_filenum_t **entry);
 int advfs_v5_free_num(struct v5_txn *t, struct v5_set *set, uint64_t num);
+/* The entry of a number, to change it */
+advfs5_filenum_t *advfs_v5_txn_num(struct v5_txn *t, struct v5_set *set,
+    uint64_t num);
 
 /* The map of a file, to change it */
 struct txn_map *advfs_v5_txn_map(struct v5_txn *t, struct v5_map *map,
@@ -267,10 +300,11 @@ bool advfs_v5_map_last(struct txn_map *m, struct advfs5_extent *x);
 int64_t advfs_v5_map_done(struct txn_map *m, int64_t blks);
 
 /* The record in the first cell of a file, to change it, and what the inode has
- * for it. More or fewer files and blocks in a fileset. */
+ * for it. The file is new or gone, or has more or fewer blocks: this counts for
+ * the fileset and the quotas. */
 advfs5_file_t *advfs_v5_txn_file(struct v5_txn *t, struct inode *inode);
 void advfs_v5_rec_from_inode(advfs5_file_t *f, struct inode *inode);
-int advfs_v5_txn_count(struct v5_txn *t, struct v5_set *set, int64_t files,
+int advfs_v5_txn_count(struct v5_txn *t, struct inode *inode, int64_t files,
     int64_t blks);
 
 /* For the log */
@@ -350,6 +384,19 @@ void advfs_v5_index_add(struct inode *dir, const struct qstr *name,
     uint64_t blk);
 void advfs_v5_index_remove(struct inode *dir, uint64_t blk);
 void advfs_v5_index_drop(struct inode *dir);
+
+/* advfs_v5_quota.c */
+extern const struct quotactl_ops advfs_v5_quotactl_ops;
+int advfs_v5_quota_load(struct super_block *sb, struct v5_set *set,
+    uint32_t flags, advfs5_cell_t *c);
+void advfs_v5_quota_show(struct super_block *sb, const struct v5_set *set);
+void advfs_v5_quota_free(struct v5_set *set);
+int advfs_v5_quota_grow(struct super_block *sb, struct v5_quota *q,
+    uint64_t pos, bool keep);
+int advfs_v5_quota_charge(struct v5_txn *t, struct inode *inode,
+    int64_t files, int64_t blks);
+int advfs_v5_quota_move(struct v5_txn *t, struct inode *inode, uint32_t uid,
+    uint32_t gid, uint64_t blks);
 
 /* advfs_v5_attr.c */
 

@@ -93,7 +93,7 @@ static int count_blks(struct v5_txn *t, struct inode *inode, int64_t more)
 	if (!f)
 		return -EIO;
 	f->blks = ADVFS_W64(ADVFS_R64(f->blks) + more);
-	return advfs_v5_txn_count(t, V5_I(inode)->set, 0, more);
+	return advfs_v5_txn_count(t, inode, 0, more);
 }
 
 /* ------------------------------------------------------------------ */
@@ -581,8 +581,10 @@ static int set_txn(struct v5_txn *t, void *arg)
 	bool more;
 	int ret, err;
 
-	if (a->attr.value && !(a->flags & SET_SAME_SIZE))
+	if (a->attr.value && !(a->flags & SET_SAME_SIZE)) {
 		advfs_v5_txn_keep_reserve(t);
+		advfs_v5_txn_use_limits(t);
+	}
 	if (!advfs_v5_rec_get(t, &a->rec, inode))
 		return -EIO;
 	ret = remove_attr(t, inode, &a->attr, &blks);

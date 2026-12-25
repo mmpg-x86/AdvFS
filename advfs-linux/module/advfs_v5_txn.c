@@ -62,6 +62,7 @@ struct v5_txn {
 	struct txn_map		map[TXN_MAPS];
 	int64_t			free;		/* more free blocks */
 	bool			keep;		/* the reserve */
+	bool			limits;		/* of quotas matter */
 	uint8_t			*scratch;
 
 	/* The size of a file in memory, and what it is after the end */
@@ -70,6 +71,8 @@ struct v5_txn {
 	/* What has to grow before this can work */
 	bool			grow_cells;
 	struct v5_set		*grow_dir;
+	struct v5_quota		*grow_quota;
+	uint64_t		quota_pos;
 };
 
 /* Blocks of an area that were freed, but are still needed by the log */
@@ -82,6 +85,11 @@ int advfs_v5_txn_fail(struct v5_txn *t, int err)
 {
 	if (!t->err)
 		t->err = err;
+	return t->err;
+}
+
+int advfs_v5_txn_err(const struct v5_txn *t)
+{
 	return t->err;
 }
 
@@ -558,6 +566,18 @@ void advfs_v5_txn_keep_reserve(struct v5_txn *t)
 	t->keep = true;
 }
 
+/* This makes things fuller because somebody wants it, and fails if that is over
+ * the limits of a user or group */
+void advfs_v5_txn_use_limits(struct v5_txn *t)
+{
+	t->limits = true;
+}
+
+bool advfs_v5_txn_limits(const struct v5_txn *t)
+{
+	return t->limits;
+}
+
 /*
  * Take up to want blocks in one run, near goal if it is not 0. Returns how many,
  * or 0 with an error in the transaction.
@@ -940,6 +960,19 @@ int advfs_v5_new_num(struct v5_txn *t, struct v5_set *set, uint64_t *num,
 	return t->err;
 }
 
+advfs5_filenum_t *advfs_v5_txn_num(struct v5_txn *t, struct v5_set *set,
+    uint64_t num)
+{
+	struct advfs5_blk_owner owner = dir_owner(set);
+	advfs5_filenum_t *e;
+	uint32_t i;
+
+	owner.magic = ADVFS5_BLK_FILES;
+	owner.pos = advfs5_filenum_blk(V5_SB(t->sb)->blk_size, num, &i);
+	e = after_hdr(advfs_v5_txn_map_get(t, &set->dir, &owner));
+	return e ? e + i : NULL;
+}
+
 /* The counter stays, for the next file with this number */
 int advfs_v5_free_num(struct v5_txn *t, struct v5_set *set, uint64_t num)
 {
@@ -1250,8 +1283,10 @@ static struct v5_txn *txn_begin(struct super_block *sb)
 	t->nr = t->nr_free = t->nr_map = 0;
 	t->free = 0;
 	t->keep = false;
+	t->limits = false;
 	t->grow_cells = false;
 	t->grow_dir = NULL;
+	t->grow_quota = NULL;
 	t->size = NULL;
 	/* Somebody can still have a file open after a forced remount */
 	if (V5_SB(sb)->stopped)
@@ -1377,6 +1412,15 @@ struct super_block *advfs_v5_txn_sb(const struct v5_txn *t)
 	return t->sb;
 }
 
+/* A block of a quota is missing. This transaction is made again with it. */
+void advfs_v5_txn_grow_quota(struct v5_txn *t, struct v5_quota *q,
+    uint64_t pos)
+{
+	t->grow_quota = q;
+	t->quota_pos = pos;
+	advfs_v5_txn_fail(t, -EAGAIN);
+}
+
 /* For work that can be divided: the next step belongs in a new transaction */
 bool advfs_v5_txn_half_full(const struct v5_txn *t)
 {
@@ -1476,8 +1520,10 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 {
 	struct v5_sb *vs = V5_SB(sb);
 	struct v5_set *set;
+	struct v5_quota *quota;
 	struct v5_txn *t;
 	bool cells, keep, waited = false;
+	uint64_t pos;
 	int err;
 
 	if (!vs->txn)
@@ -1492,10 +1538,14 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 		/* Whoever comes next can use it */
 		cells = t->grow_cells;
 		set = t->grow_dir;
+		quota = t->grow_quota;
+		pos = t->quota_pos;
 		keep = t->keep;
 		err = txn_end(t, err, done, arg);
 		if (err == -EAGAIN && (cells || set))
 			err = txn_grow(sb, cells, set, keep);
+		else if (err == -EAGAIN && quota)
+			err = advfs_v5_quota_grow(sb, quota, pos, keep);
 		else if (err != -ENOSPC)
 			return err;
 		if (err == -ENOSPC && !waited && any_busy(vs)) {

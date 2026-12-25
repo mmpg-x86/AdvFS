@@ -15,6 +15,7 @@
 #include "tree5_vectors.h"
 #include "map5_vectors.h"
 #include "edit5_vectors.h"
+#include "quota5_vectors.h"
 #include "units_vectors.h"
 
 /* ------------------------------------------------------------------ */
@@ -349,6 +350,16 @@ static void advfs_test_map5(struct kunit *test)
 	kvfree(t);
 }
 
+/* The use of a user or group, and its limits */
+static void advfs_test_quota5(struct kunit *test)
+{
+	size_t i;
+
+	for (i = 0; i < QUOTA5_VECTORS; i++)
+		KUNIT_EXPECT_EQ_MSG(test, quota5_run(&quota5_vectors[i]), 0,
+		    "%s, line of quota5_vectors.h", quota5_vectors[i].what);
+}
+
 static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_units),
 	KUNIT_CASE(advfs_test_blk_disk),
@@ -361,6 +372,7 @@ static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_tree5),
 	KUNIT_CASE(advfs_test_map5),
 	KUNIT_CASE(advfs_test_edit5),
+	KUNIT_CASE(advfs_test_quota5),
 	{}
 };
 

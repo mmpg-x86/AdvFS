@@ -20,7 +20,7 @@ TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_replay test_layout test_corrupt \
                     test_lib test_regress_001 test_bmtr_fs_stat test_dom \
                     test_check test_salvage test_fsck test_jrnl test_units test_hdr5 \
-                    test_blk5 test_log5 test_cell5 test_tree5 test_map5 test_edit5
+                    test_blk5 test_log5 test_cell5 test_tree5 test_map5 test_edit5 test_quota5
 
 .PHONY: check clean all fixtures
 
@@ -125,6 +125,9 @@ test_edit5: test_edit5.c edit5_vectors.h $(LIBA)
 
 test_map5: test_map5.c map5_vectors.h $(LIBA)
 	$(CC) $(CFLAGS) -o $@ test_map5.c $(LIBA)
+
+test_quota5: test_quota5.c quota5_vectors.h $(LIBA)
+	$(CC) $(CFLAGS) -o $@ test_quota5.c $(LIBA)
 
 test_tree5: test_tree5.c tree5_vectors.h $(LIBA)
 	$(CC) $(CFLAGS) -o $@ test_tree5.c $(LIBA)

@@ -313,7 +313,8 @@ static int fill_txn(struct v5_txn *t, void *arg)
 	if (!want)
 		return -ENOSPC;
 	x = (struct advfs5_extent){ .off = a->off, .vd = 1, .unwritten = true };
-	x.len = advfs_v5_alloc(t, 1, goal, min(want, FILL_BLKS), &x.blk);
+	advfs_v5_txn_use_limits(t);
+	x.len = advfs_v5_alloc(t, 1, goal, want, &x.blk);
 	m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
 	if (!m || advfs_v5_map_set(m, &x))
 		return -EIO;
@@ -323,7 +324,7 @@ static int fill_txn(struct v5_txn *t, void *arg)
 		return -EIO;
 	advfs_v5_rec_from_inode(f, inode);
 	a->blks = ADVFS_R64(f->blks);
-	return advfs_v5_txn_count(t, vi->set, 0, blks);
+	return advfs_v5_txn_count(t, inode, 0, blks);
 }
 
 static void set_blks(struct inode *inode, uint64_t blks)
@@ -343,9 +344,16 @@ static int v5_fill_hole(struct inode *inode, loff_t pos, loff_t len)
 {
 	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
 	struct fill a = { .inode = inode, .off = pos >> bits };
+	int err;
 
-	a.len = ((pos + len - 1) >> bits) - a.off + 1;
-	return advfs_v5_run(inode->i_sb, fill_txn, fill_done, &a);
+	a.len = min_t(uint64_t, ((pos + len - 1) >> bits) - a.off + 1,
+	    FILL_BLKS);
+	do {
+		err = advfs_v5_run(inode->i_sb, fill_txn, fill_done, &a);
+		/* As much as the limits of its user and group allow */
+		a.len /= 2;
+	} while (err == -EDQUOT && a.len);
+	return err;
 }
 
 static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
@@ -511,7 +519,7 @@ static int written_txn(struct v5_txn *t, void *arg)
 	advfs_v5_rec_from_inode(f, inode);
 	f->size = ADVFS_W64(a->disk_size);
 	a->blks = ADVFS_R64(f->blks);
-	return blks ? advfs_v5_txn_count(t, vi->set, 0, blks) : 0;
+	return blks ? advfs_v5_txn_count(t, inode, 0, blks) : 0;
 }
 
 static void written_done(void *arg)
@@ -783,7 +791,7 @@ static int punch_txn(struct v5_txn *t, void *arg)
 		return -EIO;
 	advfs_v5_rec_from_inode(f, inode);
 	a->blks = ADVFS_R64(f->blks);
-	return advfs_v5_txn_count(t, vi->set, 0, blks);
+	return advfs_v5_txn_count(t, inode, 0, blks);
 }
 
 static void punch_done(void *arg)

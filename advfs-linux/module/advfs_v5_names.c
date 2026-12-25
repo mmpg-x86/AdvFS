@@ -46,10 +46,11 @@ advfs5_file_t *advfs_v5_txn_file(struct v5_txn *t, struct inode *inode)
 	    NULL;
 }
 
-/* More or fewer files and blocks in a fileset */
-int advfs_v5_txn_count(struct v5_txn *t, struct v5_set *set, int64_t files,
+/* A file is new or gone, or has more or fewer blocks */
+int advfs_v5_txn_count(struct v5_txn *t, struct inode *inode, int64_t files,
     int64_t blks)
 {
+	const struct v5_set *set = V5_I(inode)->set;
 	const struct advfs5_cell_owner owner = {
 		.file = ADVFS5_DIRECTORY_FILE(set->num), .reuse = set->reuse };
 	advfs5_fileset_t *f;
@@ -63,7 +64,7 @@ int advfs_v5_txn_count(struct v5_txn *t, struct v5_set *set, int64_t files,
 	f = (advfs5_fileset_t *)advfs5_cellrec_find(c, ADVFS5_CR_FILESET);
 	f->files = ADVFS_W64(ADVFS_R64(f->files) + files);
 	f->blks = ADVFS_W64(ADVFS_R64(f->blks) + blks);
-	return 0;
+	return advfs_v5_quota_charge(t, inode, files, blks);
 }
 
 /* What the inode has and other code changes without a transaction */
@@ -188,7 +189,7 @@ static void *folder_grow(struct v5_txn *t, struct v5_rec *dir,
 		return NULL;
 	data = advfs_v5_init_blk(t, advfs5_addr(1, x.blk), &owner);
 	blks = advfs_v5_map_done(m, 1);
-	if (!data || advfs_v5_txn_count(t, vi->set, 0, blks))
+	if (!data || advfs_v5_txn_count(t, dir->inode, 0, blks))
 		return NULL;
 	/* The record can have moved */
 	dir->f = advfs_v5_txn_file(t, dir->inode);
@@ -500,6 +501,7 @@ static int create_txn(struct v5_txn *t, void *arg)
 	int err;
 
 	advfs_v5_txn_keep_reserve(t);
+	advfs_v5_txn_use_limits(t);
 	if (advfs_v5_new_num(t, vi->set, &vi->file, &reuse, &num))
 		return -EIO;
 	inode->i_generation = reuse;
@@ -536,7 +538,7 @@ static int create_txn(struct v5_txn *t, void *arg)
 	}
 	if (S_ISDIR(inode->i_mode) && !folder_grow(t, &a->rec, dir))
 		return -EIO;
-	if (advfs_v5_txn_count(t, vi->set, 1, 0))
+	if (advfs_v5_txn_count(t, inode, 1, 0))
 		return -EIO;
 	if (a->name) {
 		if (!advfs_v5_rec_get(t, &a->dir_rec, dir) ||
@@ -783,6 +785,7 @@ static int link_txn(struct v5_txn *t, void *arg)
 	struct names *a = arg;
 
 	advfs_v5_txn_keep_reserve(t);
+	advfs_v5_txn_use_limits(t);
 	a->worked = false;
 	if (!advfs_v5_rec_get(t, &a->r_dir, a->dir) ||
 	    !advfs_v5_rec_get(t, &a->r_inode, a->inode) ||
@@ -926,8 +929,10 @@ static int rename_txn(struct v5_txn *t, void *arg)
 	int more = 0, more2 = 0;	/* names of the folders */
 
 	/* If a file goes away, this can free blocks */
-	if (!a->inode2)
+	if (!a->inode2) {
 		advfs_v5_txn_keep_reserve(t);
+		advfs_v5_txn_use_limits(t);
+	}
 	a->worked = false;
 	if (!advfs_v5_rec_get(t, &a->r_dir, dir) || (move &&
 	    !advfs_v5_rec_get(t, &a->r_dir2, dir2)) ||
@@ -1098,7 +1103,7 @@ static int cut_txn(struct v5_txn *t, void *arg)
 	a->rec.after = *a->rec.f;
 	if (cut_work(t, a))
 		return -EIO;
-	return advfs_v5_txn_count(t, vi->set, 0, blks);
+	return advfs_v5_txn_count(t, inode, 0, blks);
 }
 
 static void cut_done(void *arg)
@@ -1198,7 +1203,7 @@ static int delete_txn(struct v5_txn *t, void *arg)
 		owner.place++;
 	} while (addr);
 	if (advfs_v5_free_num(t, vi->set, vi->file) ||
-	    advfs_v5_txn_count(t, vi->set, -1, -(int64_t)blks))
+	    advfs_v5_txn_count(t, inode, -1, -(int64_t)blks))
 		return -EIO;
 	return work_remove(t, inode, vi->work);
 }
@@ -1262,6 +1267,11 @@ int advfs_v5_finish_work(struct super_block *sb)
 			set = advfs_v5_get_set(sb, ADVFS_R64(w.fileset));
 			if (IS_ERR(set))
 				return PTR_ERR(set);
+			if (set->uncounted) {
+				advfs_err(sb, "unfinished work for file %llu of %s would make its quotas wrong, so the filesystem can only be mounted read-only\n",
+				    ADVFS_R64(w.file), set->name);
+				return -EROFS;
+			}
 			inode = advfs_v5_iget_deleted(sb, set,
 			    ADVFS_R64(w.file),
 			    ADVFS_R32(w.reuse));
@@ -1329,6 +1339,70 @@ int advfs_v5_write_attrs(struct inode *inode)
 	return advfs_v5_run(inode->i_sb, attrs_txn, NULL, inode);
 }
 
+/* Another owner. This has a transaction of its own, as other ones write what the
+ * inode has, and the quotas have to be those of what the record has. */
+struct owner {
+	struct inode	*inode;
+	uint32_t	uid, gid;
+	kuid_t		kuid;
+	kgid_t		kgid;
+	bool		new_mode;	/* without setuid */
+	umode_t		mode;
+};
+
+static int owner_txn(struct v5_txn *t, void *arg)
+{
+	struct owner *a = arg;
+	advfs5_file_t *f = advfs_v5_txn_file(t, a->inode);
+	int err;
+
+	if (!f)
+		return -EIO;
+	advfs_v5_txn_keep_reserve(t);
+	advfs_v5_txn_use_limits(t);
+	advfs_v5_rec_from_inode(f, a->inode);
+	err = advfs_v5_quota_move(t, a->inode, a->uid, a->gid,
+	    ADVFS_R64(f->blks));
+	if (err)
+		return err;
+	f->uid = ADVFS_W32(a->uid);
+	f->gid = ADVFS_W32(a->gid);
+	if (a->new_mode)
+		f->mode = ADVFS_W16(a->mode);
+	return 0;
+}
+
+static void owner_done(void *arg)
+{
+	struct owner *a = arg;
+
+	a->inode->i_uid = a->kuid;
+	a->inode->i_gid = a->kgid;
+	if (a->new_mode)
+		a->inode->i_mode = a->mode;
+}
+
+static int v5_chown(advfs_idmap_t *idmap, struct inode *inode,
+    const struct iattr *attr)
+{
+	struct owner a = { .inode = inode, .kuid = inode->i_uid,
+		.kgid = inode->i_gid,
+		.new_mode = attr->ia_valid & ATTR_MODE,
+		.mode = attr->ia_mode };
+
+	if (attr->ia_valid & ATTR_UID)
+		a.kuid = from_vfsuid(idmap, i_user_ns(inode),
+		    attr->ia_vfsuid);
+	if (attr->ia_valid & ATTR_GID)
+		a.kgid = from_vfsgid(idmap, i_user_ns(inode),
+		    attr->ia_vfsgid);
+	if (uid_eq(a.kuid, inode->i_uid) && gid_eq(a.kgid, inode->i_gid))
+		return 0;
+	a.uid = from_kuid(i_user_ns(inode), a.kuid);
+	a.gid = from_kgid(i_user_ns(inode), a.kgid);
+	return advfs_v5_run(inode->i_sb, owner_txn, owner_done, &a);
+}
+
 int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *attr)
 {
@@ -1338,6 +1412,8 @@ int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	if (advfs_v5_read_only(inode))
 		return -EROFS;
 	err = setattr_prepare(idmap, dentry, attr);
+	if (!err)
+		err = v5_chown(idmap, inode, attr);
 	if (err)
 		return err;
 	if (attr->ia_valid & ATTR_MODE) {

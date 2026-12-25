@@ -397,6 +397,7 @@ bad:
 static void v5_free_set(struct v5_set *set)
 {
 	advfs_v5_map_free(&set->dir);
+	advfs_v5_quota_free(set);
 	if (set->dev && !MAJOR(set->dev))
 		free_anon_bdev(set->dev);
 	kfree(set);
@@ -410,6 +411,7 @@ static struct v5_set *v5_load_set(struct super_block *sb, uint32_t num,
 	struct v5_set *set = kzalloc(sizeof(*set), GFP_KERNEL);
 	advfs5_cell_t *c = kmalloc(sizeof(*c), GFP_KERNEL);
 	const advfs5_fileset_t *f;
+	uint32_t flags = 0;
 	int err = -ENOMEM;
 
 	if (set)
@@ -432,19 +434,23 @@ static struct v5_set *v5_load_set(struct super_block *sb, uint32_t num,
 		set->reuse = reuse;
 		memcpy(set->name, f->name, sizeof(f->name));
 		set->files = ADVFS_R64(f->files);
+		flags = ADVFS_R32(f->flags);
 		/* Also a read-only mount can be writable later */
 		set->read_only = advfs5_cell_access(c) != ADVFS5_READ_WRITE ||
-		    ADVFS_R32(f->flags) & (ADVFS5_FSET_READONLY |
-		    ADVFS5_FSET_USRQUOTA | ADVFS5_FSET_GRPQUOTA |
-		    ADVFS5_FSET_PRJQUOTA);	/* nobody counts yet */
+		    flags & (ADVFS5_FSET_READONLY |
+		    ADVFS5_FSET_PRJQUOTA);
+		set->uncounted = flags & ADVFS5_FSET_PRJQUOTA;
 		set->cell = cell;
 		set->dir_blks = v5_file_blks(sb, c);
 		err = advfs_v5_map_init(&set->dir, c);
 	}
+	if (!err)
+		err = advfs_v5_quota_load(sb, set, flags, c);
 	kfree(c);
 	if (!err)
 		return set;
-	kfree(set);
+	if (set)
+		v5_free_set(set);
 	return ERR_PTR(err);
 }
 
@@ -618,6 +624,7 @@ static struct inode *v5_root(struct super_block *sb, const char *name)
 	if (IS_ERR(set))
 		return ERR_CAST(set);
 	v5_mounted(sb, set);
+	advfs_v5_quota_show(sb, set);
 	/* The check of its cell has seen that it is a folder */
 	return advfs_v5_iget(sb, set, ADVFS5_FILE_ROOT, 0, true);
 }
@@ -784,6 +791,10 @@ static int v5_show_options(struct seq_file *m, struct dentry *root)
 	seq_show_option(m, "fileset", V5_I(d_inode(root))->set->name);
 	if (vs->norecovery)
 		seq_puts(m, ",norecovery");
+	if (vs->sbi.quota & QTYPE_MASK_USR)
+		seq_puts(m, ",usrquota");
+	if (vs->sbi.quota & QTYPE_MASK_GRP)
+		seq_puts(m, ",grpquota");
 	if (vs->volume_paths)
 		seq_show_option(m, "volumes", vs->volume_paths);
 	return 0;
@@ -1015,6 +1026,9 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	sb->s_magic = MSFS_MAGIC;
 	sb->s_xattr = advfs_v5_xattr_handlers;
+	sb->s_qcop = &advfs_v5_quotactl_ops;
+	sb->s_quota_types = QTYPE_MASK_USR | QTYPE_MASK_GRP;
+	vs->sbi.quota = opts->quota;
 	if (!sb_rdonly(sb) && !opts->experimental) {
 		advfs_warn(sb, "writing version 5 is not finished, mounting read-only. The mount option experimental lets you try it.\n");
 		sb->s_flags |= SB_RDONLY;
@@ -1107,9 +1121,13 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 
 int advfs_v5_reconfigure(struct fs_context *fc)
 {
+	const struct advfs_mount_opts *opts = fc->fs_private;
 	struct super_block *sb = fc->root->d_sb;
 	int err;
 
+	/* Only the tools for quotas look at them */
+	if (opts->quota_set)
+		WRITE_ONCE(V5_SB(sb)->sbi.quota, opts->quota);
 	if (!(fc->sb_flags_mask & SB_RDONLY))
 		return 0;
 	if (fc->sb_flags & SB_RDONLY) {
