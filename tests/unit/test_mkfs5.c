@@ -3005,6 +3005,14 @@ files_short(void)
 	leaked();
 }
 
+static void
+files_size(void)
+{
+	IN_CELL(C_FSET, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->size = ADVFS_W64(ADVFS_R64(r->size) + bs));
+	leaked();
+}
+
 /* Errors in files and folders that can be there together */
 static void
 spoil_files(void)
@@ -3081,6 +3089,7 @@ files_test(void)
 		root_file, folder_file, folder_link, file_link, file_fifo,
 		link_file,
 		folder_short, file_short, file_short_half, files_short,
+		files_size,
 		folder_reg_fifo, folder_reg_reg,
 	};
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
@@ -3112,6 +3121,15 @@ files_test(void)
 		    make[i] == work_old);
 		keep(mem, true);
 	}
+	/* Nobody knows if a block that cannot be read is one of a folder */
+	folder_reg_fifo();
+	keep(bad, false);
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_ERRNO=61 FAULT_PAGE=%u "
+	    "%s", FAULT_PATH, (unsigned)((new + B_FOLDER) * bs / 8192U),
+	    FSCK_PATH);
+	expect(__LINE__, run(cmd, "-y", ""), 8, "cannot be read");
+	refused(__LINE__, "-n", 4, "blocks of a folder", bad);
+	keep(mem, true);
 	/* The names that were left out are really gone */
 	spoil_files();
 	FSCK("-y", 1, "14 errors in files and folders were repaired.\n");
@@ -3604,6 +3622,7 @@ lost_log(void)
 		c = get(cells + 1U);
 		f = find(&c[ADVFS5_FIXED_BITMAP], ADVFS5_CR_FILE);
 		f->change = ADVFS_W64(77ULL + i);
+		/* No segment can have the number of the last one */
 		put_seq(i == 0 ? cells + 1U : ADVFS_R64(hdr.meta_copy), c,
 		    i == 2U ? 1ULL << 40 : 3000U + 1000U * i);
 		spoil_log(1);

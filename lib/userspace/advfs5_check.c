@@ -38,7 +38,9 @@ struct file {
 	bool		 reached;	/* a folder, from the root */
 	bool		 named;		/* a folder: there is one name */
 	bool		 work;		/* it is in the list to be deleted */
-	bool		 told;		/* that it has blocks of a folder */
+	bool		 looked;	/* was_folder() knows the answer */
+	bool		 folder;	/* which is this */
+	bool		 told;		/* and it was printed */
 	uint64_t	 cell;		/* address of the first one */
 	/* Whose it is, for the quotas */
 	bool		 counted;
@@ -504,6 +506,8 @@ meta_file(struct check *ck, const advfs5_cell_t *c, uint64_t addr,
 			patch64(ck, addr, FIELD(blks), n);
 	}
 	if (ADVFS_R64(f->size) != map->end * ck->fs.blk_size) {
+		if (ADVFS_R64(f->size) > map->end * ck->fs.blk_size)
+			ck->is_short = true;
 		say_it(ck, "%s: it ends at block %" PRIu64 ", but has %" PRIu64
 		    " bytes", who, map->end, ADVFS_R64(f->size));
 		if (addr != 0)
@@ -1005,9 +1009,9 @@ type_str(uint8_t type)
 /* Whether a file that does not say that it is a folder has a block of its own
  * folder.  Only for files with another error: its owner can write that, too. */
 static bool
-was_folder(struct check *ck, const struct fileset *s, uint64_t num)
+was_folder(struct check *ck, struct fileset *s, uint64_t num)
 {
-	const struct file *f = &s->file[num];
+	struct file *f = &s->file[num];
 	const struct advfs5_cell_owner cell = {
 		.fileset = s->num, .file = num, .reuse = f->reuse,
 	};
@@ -1018,34 +1022,41 @@ was_folder(struct check *ck, const struct fileset *s, uint64_t num)
 	struct advfs5_extent x;
 	advfs5_map_t map;
 	advfs5_cell_t c;
-	bool found = false;
 	uint64_t addr;
 	uint8_t *buf;
+	int rc;
 
-	if (f->type == ADVFS5_FT_DIR ||
-	    advfs5_fs_cell(&ck->fs, f->cell, &cell, &c) != ADVFS_E_OK)
-		return false;
+	if (f->type == ADVFS5_FT_DIR || f->looked)
+		return f->folder;
+	f->looked = true;
 	buf = malloc(ck->fs.blk_size);
 	if (buf == NULL) {
 		ck->rc = ADVFS_E_NOMEM;
 		return false;
 	}
-	if (advfs5_fs_map(&ck->fs, &c, &map) == ADVFS_E_OK) {
-		for (; !found && owner.pos < FOLDER_BLKS; owner.pos++) {
-			if (!advfs5_map_find(&map, owner.pos, &x))
-				break;
-			addr = blk_addr(&map, owner.pos);
-			/* The number of the change does not count */
-			found = addr != 0 && !x.unwritten &&
-			    advfs5_fs_raw(&ck->fs, x.vd, advfs5_addr_blk(addr),
-			    buf) == ADVFS_E_OK && advfs5_blk_check(buf,
-			    ck->fs.blk_size, ck->fs.vol[x.vd]->h->meta_uuid,
-			    addr, &owner) == ADVFS5_BLK_OK;
-		}
+	memset(&map, 0, sizeof(map));
+	rc = advfs5_fs_cell(&ck->fs, f->cell, &cell, &c);
+	if (rc == ADVFS_E_OK)
+		rc = advfs5_fs_map(&ck->fs, &c, &map);
+	for (; rc == ADVFS_E_OK && !f->folder && owner.pos < FOLDER_BLKS;
+	    owner.pos++) {
+		if (!advfs5_map_find(&map, owner.pos, &x))
+			break;
+		addr = blk_addr(&map, owner.pos);
+		if (addr == 0 || x.unwritten)
+			continue;
+		rc = advfs5_fs_raw(&ck->fs, x.vd, advfs5_addr_blk(addr), buf);
+		/* The number of the change does not count */
+		f->folder = rc == ADVFS_E_OK && advfs5_blk_check(buf,
+		    ck->fs.blk_size, ck->fs.vol[x.vd]->h->meta_uuid, addr,
+		    &owner) == ADVFS5_BLK_OK;
 	}
+	/* What is damaged was found before, but not what cannot be read */
+	if (rc != ADVFS_E_CORRUPT)
+		(void)fine(ck, rc, s->who);
 	advfs5_map_free(&map);
 	free(buf);
-	return found;
+	return f->folder;
 }
 
 static void
