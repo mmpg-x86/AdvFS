@@ -4,7 +4,8 @@
  * advfs5_jrnl.h -- the log of a file system of version 5
  *
  * advfs5_log.h finds and replays it, this gives it the volumes and the memory.
- * Only advfs5_jrnl_write() changes something.
+ * Only advfs5_jrnl_write() and the functions with advfs5_change_t change
+ * something.
  */
 
 #ifndef _ADVFS5_JRNL_H_
@@ -15,6 +16,7 @@
 #include <stdio.h>
 
 #include "advfs5_log.h"
+#include "advfs5_run.h"
 #include "advfs5_vol.h"
 
 /* A block that the replay has put together */
@@ -38,7 +40,17 @@ typedef struct advfs5_jrnl {
 	uint32_t	 bad_vd;	/* that, because of this block */
 	uint64_t	 bad_blk;
 	bool		 missing;	/* a volume that has some of them */
+	/* Only between advfs5_jrnl_begin() and advfs5_jrnl_end() */
+	struct advfs5_run run;
+	struct advfs5_run_seg seg[2U * ADVFS5_LOG_MAX_FLIGHT];
 } advfs5_jrnl_t;
+
+/* The new contents of a block of metadata, with its header */
+typedef struct advfs5_change {
+	uint32_t	 vd;
+	uint64_t	 blk;
+	uint8_t		*data;
+} advfs5_change_t;
 
 /*
  * Read the log on volume 1, which is one of the nvol at vol, and replay it in
@@ -73,6 +85,22 @@ const char *advfs5_jrnl_refuse(const advfs5_jrnl_t *j);
  * Returns ADVFS_E_IO or ADVFS_E_NOMEM if it failed.
  */
 int advfs5_jrnl_write(advfs5_jrnl_t *j);
+
+/*
+ * Change blocks through the log.  It has to be clean, and *j as it was loaded.
+ * All changes of one commit are there after a power cut, or none of them.  A
+ * commit takes up to advfs5_jrnl_room() blocks, each only once, and sets the
+ * number and the checksum in their headers.  It returns when they are in their
+ * place.  After the end the log is as an unmount leaves it.
+ *
+ * After an error, nothing more can be written with *j, and the log has to be
+ * replayed.  ADVFS_E_CORRUPT means that a block cannot hold metadata, or
+ * that the header in data has another address.
+ */
+int advfs5_jrnl_begin(advfs5_jrnl_t *j);
+uint32_t advfs5_jrnl_room(const advfs5_jrnl_t *j);
+int advfs5_jrnl_commit(advfs5_jrnl_t *j, const advfs5_change_t *c, uint32_t n);
+int advfs5_jrnl_end(advfs5_jrnl_t *j);
 
 /*
  * Make an empty log where v->h says, which needs not be on the disk yet.  What

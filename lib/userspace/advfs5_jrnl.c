@@ -262,6 +262,19 @@ put_anchors(const advfs5_jrnl_t *j, const struct advfs5_log_anchor *a,
 }
 
 static bool
+flush_all(const advfs5_jrnl_t *j)
+{
+	uint32_t i;
+
+	for (i = 1; i <= ADVFS5_MAX_VD; i++) {
+		if (j->vol[i] != NULL &&
+		    advfs5_vol_flush(j->vol[i]) != ADVFS_E_OK)
+			return false;
+	}
+	return true;
+}
+
+static bool
 put_blocks(const advfs5_jrnl_t *j)
 {
 	const uint32_t size = j->vol[1]->blk_size;
@@ -276,12 +289,7 @@ put_blocks(const advfs5_jrnl_t *j)
 				return false;
 		}
 	}
-	for (i = 1; i <= ADVFS5_MAX_VD; i++) {
-		if (j->vol[i] != NULL &&
-		    advfs5_vol_flush(j->vol[i]) != ADVFS_E_OK)
-			return false;
-	}
-	return true;
+	return flush_all(j);
 }
 
 /* The first segment of the new epoch, which is empty.  mem has room for it. */
@@ -340,6 +348,158 @@ advfs5_jrnl_write(advfs5_jrnl_t *j)
 		rc = ADVFS_E_OK;
 out:
 	free(mem);
+	return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Changes                                                            */
+/* ------------------------------------------------------------------ */
+
+/* Pages of a segment with n whole blocks */
+static uint32_t
+seg_pages(const advfs5_jrnl_t *j, uint32_t n)
+{
+	return advfs5_log_pages(&j->geo, sizeof(advfs5_seg_t) + (uint64_t)n *
+	    advfs5_log_whole_len(j->vol[1]->blk_size));
+}
+
+/* The next segment, with these blocks, durable.  *seq gets its number. */
+static int
+put_changes(advfs5_jrnl_t *j, const advfs5_change_t *c, uint32_t n,
+    uint64_t *seq)
+{
+	const advfs5_dev_t *v = j->vol[1];
+	const uint32_t size = v->blk_size;
+	const uint32_t max = seg_pages(j, n);
+	uint8_t *mem = calloc(max, ADVFS5_LOG_PGSZ);
+	uint8_t **page = calloc(max, sizeof(*page));
+	struct advfs5_log_build b;
+	struct advfs5_log_seg s;
+	bool ok = mem != NULL && page != NULL;
+	int rc = ok ? ADVFS_E_IO : ADVFS_E_NOMEM;
+	uint32_t i;
+
+	for (i = 0; ok && i < max; i++)
+		page[i] = mem + (size_t)i * ADVFS5_LOG_PGSZ;
+	memset(&s, 0, sizeof(s));
+	s.first_txn = s.last_txn = j->run.durable_txn + (n > 0);
+	advfs5_run_next(&j->run, &s);
+	if (ok)
+		advfs5_log_begin(&b, page, max);
+	for (i = 0; ok && i < n; i++)
+		ok = advfs5_log_add_whole(&b, c[i].vd, c[i].blk, c[i].data,
+		    size);
+	if (ok)
+		ok = advfs5_run_room(&j->run) && advfs5_log_finish(&b, &j->geo,
+		    j->run.epoch, &s);
+	if (ok) {
+		advfs5_run_add(&j->run, &s);
+		*seq = s.seq;
+	}
+	/* It can go on at the start of the ring */
+	for (i = 0; ok && i < s.pages; i++)
+		ok = advfs5_vol_write(v, log_pos(v) + advfs5_log_ring_off(
+		    &j->geo, (s.pos + i) % j->geo.ring), page[i],
+		    ADVFS5_LOG_PGSZ) == ADVFS_E_OK;
+	if (ok && advfs5_vol_flush(v) == ADVFS_E_OK) {
+		(void)advfs5_run_done(&j->run, s.seq);
+		rc = ADVFS_E_OK;
+	}
+	free(page);
+	free(mem);
+	return rc;
+}
+
+/* The tail goes to the newest segment, so all before it has to be in place */
+static bool
+move_tail(advfs5_jrnl_t *j, bool clean)
+{
+	struct advfs5_log_anchor a;
+
+	advfs5_run_anchor(&j->run, 0, clean, &a);
+	if (!put_anchors(j, &a, 0))
+		return false;
+	advfs5_run_anchor_done(&j->run, &a);
+	return true;
+}
+
+int
+advfs5_jrnl_begin(advfs5_jrnl_t *j)
+{
+	struct advfs5_log_anchor a;
+	uint64_t seq;
+	int first, rc;
+
+	if (!advfs5_jrnl_clean(j) || advfs5_jrnl_refuse(j) != NULL)
+		return ADVFS_E_IO;
+	/* As a mount does it */
+	if (advfs5_vol_flush(j->vol[1]) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	first = advfs5_run_recover(&j->scan, &a);
+	if (!put_anchors(j, &a, first))
+		return ADVFS_E_IO;
+	memset(j->seg, 0, sizeof(j->seg));
+	advfs5_run_after(&j->run, &j->geo, &j->scan, &a, j->seg,
+	    2U * ADVFS5_LOG_MAX_FLIGHT);
+	rc = put_changes(j, NULL, 0, &seq);
+	if (rc == ADVFS_E_OK && !move_tail(j, false))
+		rc = ADVFS_E_IO;
+	return rc;
+}
+
+uint32_t
+advfs5_jrnl_room(const advfs5_jrnl_t *j)
+{
+	uint32_t n = 0;
+
+	while (n < 64U && seg_pages(j, n + 1U) <= j->geo.max_seg)
+		n++;
+	return n;
+}
+
+int
+advfs5_jrnl_commit(advfs5_jrnl_t *j, const advfs5_change_t *c, uint32_t n)
+{
+	const uint32_t size = j->vol[1]->blk_size;
+	const advfs5_blk_t *b;
+	uint64_t seq = 0;
+	uint32_t i;
+	int rc;
+
+	/* The log could never be replayed with a block that does not exist, and
+	 * one with another address would replace something else */
+	for (i = 0; i < n; i++) {
+		b = (const void *)c[i].data;
+		if (c[i].vd == 0 || c[i].vd > ADVFS5_MAX_VD ||
+		    j->vol[c[i].vd] == NULL ||
+		    !may_hold(j->vol[c[i].vd], c[i].blk) ||
+		    ADVFS_R64(b->addr) != advfs5_addr(c[i].vd, c[i].blk))
+			return ADVFS_E_CORRUPT;
+	}
+	rc = put_changes(j, c, n, &seq);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	/* A block may only go to its place if the anchors know that its segment
+	 * was durable.  The tail is that segment, and stays there. */
+	if (!move_tail(j, false))
+		return ADVFS_E_IO;
+	for (i = 0; i < n; i++) {
+		advfs5_blk_seal(c[i].data, size, seq);
+		if (advfs5_vol_write(j->vol[c[i].vd], c[i].blk *
+		    (uint64_t)size, c[i].data, size) != ADVFS_E_OK)
+			return ADVFS_E_IO;
+	}
+	return flush_all(j) ? ADVFS_E_OK : ADVFS_E_IO;
+}
+
+int
+advfs5_jrnl_end(advfs5_jrnl_t *j)
+{
+	uint64_t seq;
+	int rc = put_changes(j, NULL, 0, &seq);
+
+	if (rc == ADVFS_E_OK && !move_tail(j, true))
+		rc = ADVFS_E_IO;
 	return rc;
 }
 
