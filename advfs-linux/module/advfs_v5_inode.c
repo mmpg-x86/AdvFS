@@ -448,6 +448,13 @@ int advfs_v5_getattr(advfs_idmap_t *idmap, const struct path *path,
 	return 0;
 }
 
+/* Not without a transaction */
+int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
+    struct iattr *attr)
+{
+	return -EROFS;
+}
+
 int advfs_v5_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa)
 {
 	uint32_t f = V5_I(d_inode(dentry))->flags;
@@ -472,6 +479,7 @@ static const struct file_operations v5_file_fops = {
 };
 
 static const struct inode_operations v5_file_iops = {
+	.setattr	= advfs_v5_setattr,
 	.getattr	= advfs_v5_getattr,
 	.listxattr	= advfs_v5_listxattr,
 	.get_inode_acl	= advfs_v5_get_acl,
@@ -480,18 +488,21 @@ static const struct inode_operations v5_file_iops = {
 };
 
 static const struct inode_operations v5_fast_symlink_iops = {
+	.setattr	= advfs_v5_setattr,
 	.getattr	= advfs_v5_getattr,
 	.listxattr	= advfs_v5_listxattr,
 	.get_link	= simple_get_link,
 };
 
 static const struct inode_operations v5_symlink_iops = {
+	.setattr	= advfs_v5_setattr,
 	.getattr	= advfs_v5_getattr,
 	.listxattr	= advfs_v5_listxattr,
 	.get_link	= page_get_link,
 };
 
 static const struct inode_operations v5_special_iops = {
+	.setattr	= advfs_v5_setattr,
 	.getattr	= advfs_v5_getattr,
 	.listxattr	= advfs_v5_listxattr,
 	.get_inode_acl	= advfs_v5_get_acl,
@@ -733,6 +744,7 @@ struct inode *advfs_v5_alloc_inode(struct super_block *sb)
 	if (!vi)
 		return NULL;
 	memset(vi, 0, offsetof(struct v5_inode, vfs_inode));
+	init_rwsem(&vi->map.sem);
 	return &vi->vfs_inode;
 }
 

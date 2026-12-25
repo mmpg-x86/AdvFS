@@ -1310,7 +1310,9 @@ static int advfs_reconfigure(struct fs_context *fc)
 	struct advfs_mount_opts *opts = fc->fs_private;
 	uint32_t i;
 
-	if (advfs_tru64_sb(sb) || advfs_v5_sb(sb))
+	if (advfs_v5_sb(sb))
+		return advfs_v5_reconfigure(fc);
+	if (advfs_tru64_sb(sb))
 		return (fc->sb_flags_mask & SB_RDONLY) &&
 		    !(fc->sb_flags & SB_RDONLY) ? -EROFS : 0;
 

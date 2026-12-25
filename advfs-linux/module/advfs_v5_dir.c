@@ -120,6 +120,7 @@ const struct file_operations advfs_v5_dir_fops = {
 
 const struct inode_operations advfs_v5_dir_iops = {
 	.lookup		= v5_lookup,
+	.setattr	= advfs_v5_setattr,
 	.getattr	= advfs_v5_getattr,
 	.listxattr	= advfs_v5_listxattr,
 	.get_inode_acl	= advfs_v5_get_acl,
