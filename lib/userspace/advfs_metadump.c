@@ -23,6 +23,7 @@
 #include "advfs_dom.h"
 #include "advfs_jrnl.h"
 #include "advfs_metadump.h"
+#include "advfs_scramble.h"
 
 /* Kinds of blocks.  Of several the highest counts. */
 enum {
@@ -60,99 +61,6 @@ struct md {
 	uint32_t	 nbad;
 };
 
-/* ---- Names ------------------------------------------------------------- */
-
-static uint64_t
-rotl(uint64_t x, unsigned int n)
-{
-	return x << n | x >> (64U - n);
-}
-
-static void
-sip_round(uint64_t v[4])
-{
-	v[0] += v[1]; v[1] = rotl(v[1], 13) ^ v[0]; v[0] = rotl(v[0], 32);
-	v[2] += v[3]; v[3] = rotl(v[3], 16) ^ v[2];
-	v[0] += v[3]; v[3] = rotl(v[3], 21) ^ v[0];
-	v[2] += v[1]; v[1] = rotl(v[1], 17) ^ v[2]; v[2] = rotl(v[2], 32);
-}
-
-/* SipHash-2-4: without the key nobody can try which name it was */
-static uint64_t
-sip(const uint8_t key[16], const uint8_t *p, size_t len)
-{
-	uint64_t k0 = 0, k1 = 0, m, v[4];
-	size_t i, k;
-
-	for (i = 0; i < 8U; i++) {
-		k0 |= (uint64_t)key[i] << 8U * i;
-		k1 |= (uint64_t)key[8U + i] << 8U * i;
-	}
-	v[0] = k0 ^ 0x736f6d6570736575ULL;
-	v[1] = k1 ^ 0x646f72616e646f6dULL;
-	v[2] = k0 ^ 0x6c7967656e657261ULL;
-	v[3] = k1 ^ 0x7465646279746573ULL;
-	for (i = 0; i <= len / 8U; i++) {
-		m = i == len / 8U ? (uint64_t)(len & 0xffU) << 56 : 0;
-		for (k = 0; k < 8U && i * 8U + k < len; k++)
-			m |= (uint64_t)p[i * 8U + k] << 8U * k;
-		v[3] ^= m;
-		sip_round(v);
-		sip_round(v);
-		v[0] ^= m;
-	}
-	v[2] ^= 0xff;
-	for (i = 0; i < 4U; i++)
-		sip_round(v);
-	return v[0] ^ v[1] ^ v[2] ^ v[3];
-}
-
-/* Another character of the same class.  Dots stay, so that no name turns into
- * "." or "..", and so do the characters that no name can have. */
-static uint8_t
-turn(uint8_t c, uint64_t by)
-{
-	static const char abc[] = "abcdefghijklmnopqrstuvwxyz"
-	    "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
-	static const char sign[] = " !\"#$%&'()*+,:;<=>?@[\\]^`{|}~";
-	const char *at;
-
-	if (c == '\0' || c == '/' || c == '.')
-		return c;
-	if (c >= 0x80U)
-		return (uint8_t)(0x80U + (c - 0x80U + by % 0x80U) % 0x80U);
-	at = strchr(abc, c);
-	if (at != NULL)
-		return (uint8_t)abc[((size_t)(at - abc) + by % 64U) % 64U];
-	at = strchr(sign, c);
-	if (at != NULL)
-		return (uint8_t)sign[((size_t)(at - sign) +
-		    by % (sizeof(sign) - 1U)) % (sizeof(sign) - 1U)];
-	/* 1 to 31 and 127 */
-	c = c == 127U ? 31U : (uint8_t)(c - 1U);
-	c = (uint8_t)((c + by % 32U) % 32U);
-	return c == 31U ? 127U : (uint8_t)(c + 1U);
-}
-
-/*
- * Each character is turned by a hash of those in front of it, and then of
- * those behind it.  Both can be undone with the key, so two names of the same
- * length are never the same afterwards.
- */
-static void
-scramble(const struct md *md, uint8_t *name, size_t len)
-{
-	size_t i;
-
-	if ((len == 10U && memcmp(name, "lost+found", len) == 0) || len == 0)
-		return;
-	for (i = len; i-- > 0;)
-		name[i] = turn(name[i], sip(md->key, name, i) + len);
-	for (i = 0; i < len; i++)
-		name[i] = turn(name[i], sip(md->key, name + i + 1U,
-		    len - i - 1U) + len);
-}
-
 /* ---- Pages ------------------------------------------------------------- */
 
 /* Zeros instead of what was deleted, and other names */
@@ -177,7 +85,7 @@ dir_page(const struct md *md, uint8_t *pg)
 		}
 		n = de.namelen;
 		tag = (uint32_t)ADVFS_DIR_ENTRY_TAG_OFF(n);
-		scramble(md, pg + off + 8U, n);
+		advfs_scramble(md->key, pg + off + 8U, n);
 		memset(pg + off + 8U + n, 0, tag - 8U - n);
 		tag += (uint32_t)sizeof(advfs_tag_t);
 		memset(pg + off + tag, 0, de.size - tag);
@@ -205,7 +113,7 @@ target_page(const struct md *md, uint8_t *pg)
 		for (n = 0; at + n < ADVFS_PGSZ && pg[at + n] != '\0' &&
 		    pg[at + n] != '/'; n++)
 			;
-		scramble(md, pg + at, n);
+		advfs_scramble(md->key, pg + at, n);
 		if (at + n >= ADVFS_PGSZ || pg[at + n] == '\0') {
 			memset(pg + at + n, 0, ADVFS_PGSZ - at - n);
 			return;
@@ -259,7 +167,7 @@ prop_head(const struct md *md, uint8_t *rec, uint32_t len)
 			break;
 		}
 	}
-	scramble(md, name, n);
+	advfs_scramble(md->key, name, n);
 }
 
 /* The size of a record that has only numbers, or 0 */
@@ -309,7 +217,7 @@ mcell(const struct md *md, advfs_mcell_t *mc)
 					;
 				memset(rec + len, 0, ADVFS_BFS_NAME_SZ - len);
 				if (len != 7U || memcmp(rec, "default", 7) != 0)
-					scramble(md, rec, len);
+					advfs_scramble(md->key, rec, len);
 				break;
 			}
 			memset(rec, 0, len);
@@ -875,20 +783,6 @@ replay(struct md *md)
 	}
 }
 
-static int
-get_key(uint8_t key[16])
-{
-	const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-	const ssize_t n = fd < 0 ? -1 : read(fd, key, 16);
-
-	if (fd >= 0)
-		close(fd);
-	if (n == 16)
-		return ADVFS_E_OK;
-	fprintf(stderr, "/dev/urandom cannot be read\n");
-	return ADVFS_E_IO;
-}
-
 int
 advfs_metadump(advfs_dom_t *dom, char *const out[], bool scrambled, FILE *log)
 {
@@ -905,7 +799,7 @@ advfs_metadump(advfs_dom_t *dom, char *const out[], bool scrambled, FILE *log)
 		md.nbad++;
 	}
 	if (scrambled) {
-		rc = get_key(md.key);
+		rc = advfs_scramble_key(md.key);
 		if (rc != ADVFS_E_OK)
 			return rc;
 		replay(&md);
