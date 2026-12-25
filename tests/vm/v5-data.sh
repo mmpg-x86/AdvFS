@@ -186,6 +186,21 @@ if sys.argv[1] == "check":
         if err:
             sys.exit(f"file {f.nr}: {err}")
         same += got == f.data
+        # What was written behind the end before the crash must not come back
+        fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o644)
+        far = len(got) + 200000
+        if f.nr % 2:
+            os.pwrite(fd, b"end", far)
+        else:
+            os.pwrite(fd, b"x", len(got))
+            os.pwrite(fd, b"\0", len(got))
+            os.ftruncate(fd, far)
+        os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        if any(os.pread(fd, 200000, len(got))):
+            sys.exit(f"file {f.nr}: old data behind the end")
+        os.ftruncate(fd, len(got))
+        os.close(fd)
     print(f"{same} of {len(files)} files have everything")
 else:
     main(*sys.argv[1:])

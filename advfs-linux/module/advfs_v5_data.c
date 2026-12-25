@@ -485,77 +485,6 @@ static int v5_may_change(struct inode *inode)
 	return 0;
 }
 
-static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
-{
-	struct inode *inode = file_inode(iocb->ki_filp);
-	loff_t size;
-	ssize_t ret;
-
-	inode_lock(inode);
-	ret = generic_write_checks(iocb, from);
-	if (ret <= 0)
-		goto out;
-	ret = v5_may_change(inode);
-	if (!ret)
-		ret = kiocb_modified(iocb);
-	size = i_size_read(inode);
-	/* Behind the end, the last page can have anything from a mapping */
-	if (!ret && iocb->ki_pos > size)
-		ret = iomap_zero_range(inode, size, iocb->ki_pos - size, NULL,
-		    V5_IOMAP, &v5_write_ops, NULL);
-	if (!ret)
-		ret = iomap_file_buffered_write(iocb, from, V5_IOMAP,
-		    &v5_write_ops, NULL);
-out:
-	inode_unlock(inode);
-	return ret > 0 ? generic_write_sync(iocb, ret) : ret;
-}
-
-int advfs_v5_set_size(struct inode *inode, loff_t size)
-{
-	struct address_space *mapping = inode->i_mapping;
-	loff_t old = i_size_read(inode), disk_size;
-	struct v5_inode *vi = V5_I(inode);
-	bool zeroed = false;
-	int err;
-
-	if (!S_ISREG(inode->i_mode))
-		return -EINVAL;
-	if (size == old && (vi->tiny || (!vi->uncut && !vi->map.list &&
-	    !vi->map.height && vi->disk_size == size)))
-		return 0;
-	err = v5_may_change(inode);
-	if (err)
-		return err;
-	filemap_invalidate_lock(mapping);
-	if (size > old)
-		err = iomap_zero_range(inode, old, size - old, &zeroed,
-		    V5_IOMAP, &v5_write_ops, NULL);
-	else
-		err = iomap_truncate_page(inode, size, &zeroed, V5_IOMAP,
-		    &v5_write_ops, NULL);
-	if (err)
-		goto out;
-	truncate_setsize(inode, size);
-	/* The transaction sets the size, so all data up to there comes first,
-	 * and also the zeros from above: what is cut off now must not come back
-	 * when the file grows */
-	disk_size = READ_ONCE(vi->disk_size);
-	if (size > disk_size && (zeroed || old != disk_size))
-		err = filemap_write_and_wait_range(mapping, disk_size,
-		    size - 1);
-	else if (zeroed)
-		err = filemap_write_and_wait_range(mapping, size - 1,
-		    size - 1);
-	if (!err)
-		err = advfs_v5_truncate(inode, size, size > old);
-	if (err && size > old && vi->disk_size != size)
-		truncate_setsize(inode, old);
-out:
-	filemap_invalidate_unlock(mapping);
-	return err;
-}
-
 /* How many pieces a transaction looks at, if there is nothing to do for them */
 #define PUNCH_PIECES	1000
 
@@ -643,6 +572,156 @@ static int v5_punch_blks(struct punch *a)
 		a->off = a->next;
 		cond_resched();
 	}
+	return err;
+}
+
+/* Are there only zeros in the last block behind the end? Most files have that,
+ * and need not wait for a write. */
+static bool v5_tail_is_zero(struct inode *inode, loff_t size, loff_t next)
+{
+	struct folio *folio = read_mapping_folio(inode->i_mapping,
+	    size >> PAGE_SHIFT, NULL);
+	bool zero = true;
+
+	/* Whoever writes the zeros finds the error too */
+	if (IS_ERR(folio))
+		return false;
+	/* Writeback puts zeros there before they are on the disk */
+	folio_lock(folio);
+	if (folio_test_dirty(folio) || folio_test_writeback(folio))
+		zero = false;
+	while (zero && size < next) {
+		size_t off = offset_in_folio(folio, size);
+		size_t len = min_t(size_t, next - size,
+		    PAGE_SIZE - offset_in_page(size));
+		void *p = kmap_local_folio(folio, off);
+
+		zero = !memchr_inv(p, 0, len);
+		kunmap_local(p);
+		size += len;
+	}
+	folio_unlock(folio);
+	folio_put(folio);
+	return zero;
+}
+
+/*
+ * Data gets to the disk before the transaction that makes the file longer. After a
+ * crash between the two, the last block has something behind the end, and there can
+ * be more blocks with data. Nobody may see that when the file grows, so before the
+ * first write that does it, the last block gets zeros, and the others are marked
+ * as unwritten. After that there is nothing any more, as long as the inode is in
+ * memory. The caller has the inode lock.
+ */
+static int v5_clean_tail(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	struct v5_inode *vi = V5_I(inode);
+	const loff_t size = i_size_read(inode);
+	const loff_t next = round_up(size, i_blocksize(inode));
+	struct punch a = { .inode = inode, .keep = true,
+		.off = next >> V5_SB(sb)->blk_bits,
+		.end = (sb->s_maxbytes >> V5_SB(sb)->blk_bits) + 1 };
+	bool zeroed = false;
+	int err = 0;
+
+	if (vi->tail == V5_TAIL_CLEAN)
+		return 0;
+	if (vi->map.list || vi->map.height) {
+		if (size < next && (vi->tail == V5_TAIL_DIRTY ||
+		    !v5_tail_is_zero(inode, size, next)))
+			err = iomap_zero_range(inode, size, next - size,
+			    &zeroed, V5_IOMAP, &v5_write_ops, NULL);
+		if (!err && zeroed)
+			err = filemap_write_and_wait_range(inode->i_mapping,
+			    size - 1, size - 1);
+		if (!err)
+			err = v5_punch_blks(&a);
+	}
+	vi->tail = err ? V5_TAIL_DIRTY : V5_TAIL_CLEAN;
+	return err;
+}
+
+static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	loff_t size;
+	ssize_t ret;
+
+	inode_lock(inode);
+	ret = generic_write_checks(iocb, from);
+	if (ret <= 0)
+		goto out;
+	ret = v5_may_change(inode);
+	if (!ret)
+		ret = kiocb_modified(iocb);
+	size = i_size_read(inode);
+	if (!ret && iocb->ki_pos + (loff_t)iov_iter_count(from) > size)
+		ret = v5_clean_tail(inode);
+	/* Behind the end, the last page can have anything from a mapping */
+	if (!ret && iocb->ki_pos > size)
+		ret = iomap_zero_range(inode, size, iocb->ki_pos - size, NULL,
+		    V5_IOMAP, &v5_write_ops, NULL);
+	if (!ret)
+		ret = iomap_file_buffered_write(iocb, from, V5_IOMAP,
+		    &v5_write_ops, NULL);
+out:
+	inode_unlock(inode);
+	return ret > 0 ? generic_write_sync(iocb, ret) : ret;
+}
+
+int advfs_v5_set_size(struct inode *inode, loff_t size)
+{
+	struct address_space *mapping = inode->i_mapping;
+	loff_t old = i_size_read(inode), disk_size;
+	struct v5_inode *vi = V5_I(inode);
+	bool zeroed = false;
+	int err;
+
+	if (!S_ISREG(inode->i_mode))
+		return -EINVAL;
+	if (size == old && (vi->tiny || (!vi->uncut && !vi->map.list &&
+	    !vi->map.height && vi->disk_size == size)))
+		return 0;
+	err = v5_may_change(inode);
+	if (err)
+		return err;
+	if (size > old) {
+		err = v5_clean_tail(inode);
+		if (err)
+			return err;
+	} else {
+		/* Until it has worked */
+		vi->tail = V5_TAIL_DIRTY;
+	}
+	filemap_invalidate_lock(mapping);
+	if (size > old)
+		err = iomap_zero_range(inode, old, size - old, &zeroed,
+		    V5_IOMAP, &v5_write_ops, NULL);
+	else
+		err = iomap_truncate_page(inode, size, &zeroed, V5_IOMAP,
+		    &v5_write_ops, NULL);
+	if (err)
+		goto out;
+	truncate_setsize(inode, size);
+	/* The transaction sets the size, so all data up to there comes first,
+	 * and also the zeros from above: what is cut off now must not come back
+	 * when the file grows */
+	disk_size = READ_ONCE(vi->disk_size);
+	if (size > disk_size && (zeroed || old != disk_size))
+		err = filemap_write_and_wait_range(mapping, disk_size,
+		    size - 1);
+	else if (zeroed)
+		err = filemap_write_and_wait_range(mapping, size - 1,
+		    size - 1);
+	if (!err)
+		err = advfs_v5_truncate(inode, size, size > old);
+	if (err && size > old && vi->disk_size != size)
+		truncate_setsize(inode, old);
+	else if (!err)
+		vi->tail = V5_TAIL_CLEAN;
+out:
+	filemap_invalidate_unlock(mapping);
 	return err;
 }
 
