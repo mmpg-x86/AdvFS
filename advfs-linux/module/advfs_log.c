@@ -1160,8 +1160,7 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 
 		/* The device can be larger than the volume. The number has to
 		 * be a multiple of 4. */
-		pgs = lv->vd_blk_cnt ?:
-		    (uint64_t)bdev_nr_bytes(lv->bdev) / ADVFS_PGSZ;
+		pgs = advfs_vol_blks(lv);
 		log_pgs = clamp_t(uint64_t, pgs / 256, LOG_NEW_SMALL,
 		    LOG_NEW_LARGE);
 		log_pgs = rounddown_pow_of_two(log_pgs);
@@ -1179,7 +1178,8 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		}
 
 		/* Must be on disk before RBMT cell 3 points at the extent */
-		rc = advfs_log_zero_extent(lv, log_blk, log_pgs);
+		rc = advfs_blk_fits(log_blk) ?
+		    advfs_log_zero_extent(lv, log_blk, log_pgs) : -EOVERFLOW;
 		if (rc) {
 			advfs_extent_free(sbi->sb, log_blk, log_pgs);
 			j->active = false;

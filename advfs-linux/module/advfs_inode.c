@@ -2025,14 +2025,18 @@ int advfs_mcell_map_page(struct advfs_sb_info *sbi, const advfs_mcell_t *mc,
 	return 0;
 }
 
-/* Make the record area of a chain mcell one BSR_XTRA_XTNTS record */
-void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
+/* Make the record area of a chain mcell one BSR_XTRA_XTNTS record. Nothing has
+ * changed if there is an error. */
+int advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
     uint32_t n)
 {
 	advfs_mcell_rec_t hdr;
 	advfs_xtra_xt_t *xtra;
+	int err = advfs_xtnts_fit(xt, n);
 	uint32_t i;
 
+	if (err)
+		return err;
 	memset(mc->bsMR0, 0, ADVFS_BSC_R_SZ);
 	hdr.bCnt = sizeof(advfs_mcell_rec_t) + sizeof(advfs_xtra_xt_t);
 	hdr.type = ADVFS_BSR_XTRA_XTNTS;
@@ -2047,6 +2051,7 @@ void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
 		xtra->bsXA[i].vdBlk =
 		    ADVFS_W32(advfs_blk_to_disk(xt[i].vdBlk));
 	}
+	return 0;
 }
 
 /* The time stamps of the record count in microseconds */
@@ -2203,12 +2208,19 @@ static int advfs_primary_fill(struct inode *inode, advfs_mcell_t *mc,
     const struct advfs_cell_ref *chain)
 {
 	struct advfs_inode_info *ii = ADVFS_I(inode);
+	const struct advfs_xt_map *map = advfs_xt_locked(ii);
+	uint32_t n = map ? advfs_xt_fit(map->e, map->count, ADVFS_BMT_XTNTS,
+	    ii->primary_vd) : 0;
 	const advfs_mcell_rec_t *xhdr;
 	advfs_fs_stat_t *fst;
+	int err;
 
 	fst = advfs_stat_rec(mc);
 	if (!fst)
 		return -ENODATA;
+	err = n ? advfs_xtnts_fit(map->e, n) : 0;
+	if (err)
+		return err;
 	fst->advfs_st_size = ADVFS_W64(advfs_disk_size(inode));
 	advfs_stat_fill(inode, fst);
 
@@ -2217,9 +2229,6 @@ static int advfs_primary_fill(struct inode *inode, advfs_mcell_t *mc,
 	    sizeof(advfs_mcell_rec_t) + sizeof(advfs_extent_rec_t)) {
 		advfs_extent_rec_t *xr = (advfs_extent_rec_t *)
 		    ((advfs_mcell_rec_t *)xhdr + 1);
-		const struct advfs_xt_map *map = advfs_xt_locked(ii);
-		uint32_t n = map ? advfs_xt_fit(map->e, map->count,
-		    ADVFS_BMT_XTNTS, ii->primary_vd) : 0;
 		uint32_t xi;
 
 		xr->firstXtnt.xCnt = ADVFS_W16(n);
@@ -2307,8 +2316,9 @@ static int advfs_xtra_plan(struct inode *inode, const advfs_kern_extent_t *xt,
 		for (i = 0; i < min(n, fit); i++) {
 			if (ADVFS_R32(xtra->bsXA[i].bfPage) !=
 			    xt[plan->pos + i].bfPage ||
-			    ADVFS_R32(xtra->bsXA[i].vdBlk) !=
-			    advfs_blk_to_disk(xt[plan->pos + i].vdBlk))
+			    advfs_blk_from_disk(ADVFS_R32(
+			    xtra->bsXA[i].vdBlk)) !=
+			    xt[plan->pos + i].vdBlk)
 				break;
 		}
 
@@ -2498,7 +2508,9 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 		}
 
 		mc = &bmt->bsMCA[mcid.cell];
-		advfs_xtra_fill(mc, xt + start, end - start);
+		err = advfs_xtra_fill(mc, xt + start, end - start);
+		if (err)
+			goto fail;
 		if (advfs_cell_set(head)) {
 			mc->nextVdIndex = ADVFS_W16(head->vd);
 			mc->nextMCId = head->id;
@@ -2618,8 +2630,11 @@ static int advfs_inode_commit(struct inode *inode,
 			err = -EUCLEAN;
 			goto fail;
 		}
-		if (plan->rewrite)
-			advfs_xtra_fill(mc, xt, n);
+		if (plan->rewrite) {
+			err = advfs_xtra_fill(mc, xt, n);
+			if (err)
+				goto fail;
+		}
 		if (relink) {
 			mc->nextVdIndex = ADVFS_W16(grown->vd);
 			mc->nextMCId = grown->id;
