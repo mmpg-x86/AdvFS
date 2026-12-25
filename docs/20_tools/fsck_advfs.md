@@ -173,6 +173,16 @@ header has a newer version is not touched: it is an error that stays.
 6. `-y` corrects the errors in files and folders.
 7. If they have written, they check the volume once more.
 
+A repair can show other errors.  If errors are left after step 7, `-y` prints
+`There is more to repair now:` and starts again with the check.  Each such pass
+prints its own errors and last lines.  It makes at most 16 passes.  Then it says
+`NOT CLEAN: run fsck again` and exits with 4.  If a later pass finds an error
+that cannot be repaired, the last line says `nothing more was written` in place
+of `nothing was written`.
+
+[Files without a name](#files-without-a-name) get their names last, in a pass in
+which nothing else is wrong, because this takes space.
+
 Steps 4 to 6 go through the log of the volume.  A power cut in step 5 or 6 can
 leave some of the errors that the step repairs.  The next run repairs them.
 
@@ -322,11 +332,16 @@ repair.
 | `it has <n> blocks, and not <n>` | The number of blocks is set, but see below for blocks that nothing leads to. |
 | `it has <n> bytes, and not <n>`: the contents of a tiny file are shorter or longer | The size is set to the length of the contents. |
 | `a folder with <n> blocks and <n> bytes` | The size is set, but see below for blocks that nothing leads to. |
-| `"<name>" says that it is in folder <n>`, `the root folder has a parent` | The parent in the record of the folder is set. |
+| `folder <n> is in folder <n>, but says that it is in folder <n>`, `the root folder has a parent` | The parent in the record of the folder is set. |
 | `".." leads to file <n>` | `..` is set to the parent. |
 | `"<name>" has the wrong type`: the file record says folder, or it says regular file and the entry says special file (fifo, socket or device) and the file has no blocks of a folder (see below) | The entry gets the type of the file record. |
 | `"<name>" leads to file <n>, which does not exist`, `"<name>" is from another file with the number <n>` | The name is removed. |
 | `wrong size of the largest free entry` | The size in the folder block is set. |
+| `block <n>: <why>; <n> names in it are good`: a damaged folder block | The block is made again.  It keeps the names that can still be read and that lead to an existing file with the same type. |
+| `the name "<name>" is there twice, the second one is that of file <n>` | The second name is removed. |
+| `"<name>" is another name of folder <n>, which is also in folder <n>` | One name stays: the one in the folder that the record of the folder says, else the first one.  The other is removed. |
+| `folder <n> is not below the root, but below itself` | A name in the circle is removed.  That folder then has no name. |
+| `file <n> has no name`, `folder <n> has no name`, `folder <n> has no name, but "<name>" is in it`, `file <n> has no name, and is not in the list of unfinished work` | It gets a name in [`/lost+found`](#files-without-a-name). |
 | `it has <n> files with <n> blocks, and not <n> with <n>` | The sums of the fileset are set. |
 | `block <n> is full, but its map says something else` (or `not full`), `the map in block <n> calls itself free` | The bit in the map is changed. |
 | `it has <n> blocks, and not <n>` or `it ends at block <n>, but has <n> bytes`, for a `fileset <n>` | The blocks and bytes of its file directory are set. |
@@ -334,7 +349,11 @@ repair.
 | `<n> users have files and no place in the quotas, the first is <id>` (or `groups`): the quota has no block for them | The quota is turned off. |
 | `the quotas for users are on, but file <n> does not exist` (or `groups`) | The quota is turned off. |
 
-No block and no cell is freed by these repairs, and no file is removed.
+No block and no cell is freed by these repairs, and no file is removed.  Names
+are removed.  A file that loses its only name gets one in `/lost+found`.
+
+A damaged folder block keeps no names if its header does not say that it is this
+block of this folder.
 
 For each quota that was turned off, `fsck_advfs` prints `The quotas for users of
 fileset <n> were turned off, so their limits are not enforced.` (or `groups`).
@@ -367,15 +386,15 @@ folder block of that file, the error is `fileset <n>: file <n> is a <kind>, but
 has blocks of a folder`.  It is not repaired.  An image of `advfsdb metadump`
 has no contents of files, so it does not show this error.
 
-These are not repaired: a file without a name that is not in the list of files
-to be deleted, a folder without a name whose record has an impossible parent, a
-damaged folder block, a damaged block of a quota, a damaged or lost cell, a
-block with two owners, a name that is twice in a folder, an entry with a wrong
-type that is not named in the table, fewer blocks than the records say together
-with blocks that nothing leads to, a second name of a folder, a file with
-blocks of a folder whose record does not say folder, if its type or number of
-names is wrong, fewer blocks than the records say with a damaged bitmap, and
-wrong numbers of the metadata files in the fixed cells.
+These are not repaired: a folder block that cannot be read, a damaged block of
+a file directory, a damaged block of a quota, a damaged or lost cell, a block
+or a cell with two owners, a folder with 0 blocks that has a name, a symbolic
+link without a right target, an entry with a wrong type that is not named in
+the table, fewer blocks than the records say together with blocks that nothing
+leads to or with a damaged bitmap, a file with blocks of a folder whose record
+does not say folder, if its type or number of names is wrong or it has no name,
+a folder without a name that was deleted while open and whose record has an
+impossible parent, and wrong numbers of the metadata files in the fixed cells.
 
 ```
 $ fsck_advfs -p a.img
@@ -394,17 +413,46 @@ CLEAN: repaired
 
 The first command exits with 4, the second one with 1.
 
+### Files without a name
+
+`-y` puts each file and folder that has no name into the folder `lost+found` of
+its fileset.  A file that was deleted while open, and is in the list of
+unfinished work to be deleted, is not one of them.
+
+The name is `#<number>`.  The number is the file number, which `ls -i` shows as
+the inode number.  If the name is taken, `.1`, `.2` and so on is added.  If
+`lost+found` is something that is not a folder, `lost+found.1` is used, and so
+on.  A new folder has mode 0700, and user and group 0.
+
+User, group, mode and contents of a file stay.  Its change time is set.  A
+folder comes with everything in it.
+
+```
+fileset <n>: made the folder /lost+found
+fileset <n>: file <n> is "#<n>" in the folder for lost files now
+```
+
+The second line says `folder <n>` for a folder.  Each file is one change in the
+log, so a power cut leaves a file with its name or without it.
+
+If there is no space, `fsck_advfs` says `NOT CLEAN: there is no space for the
+names of <n> files; delete something, and run fsck again` and exits with 4.  The
+files named before that keep their names.  If writing fails, it says `[ERR]
+writing the names failed; run fsck again` and exits with 8.
+
 ### The last lines and the exit status
 
 | Output | Exit status |
 |--------|-------------|
 | `CLEAN` | 0.  Also after a replay of the log: `The volume was not unmounted: the log was replayed.` |
-| `CLEAN: repaired` | 1.  Something was written that was not only a replay of the log.  The lines before say what: `A new log was made.  All that could be replayed was replayed before.`, `The header was written again from a copy.`, `The copies of the header were written again.`, `The fixed cells were written again from their copy.`, `<n> errors in files and folders were repaired.`, `The quotas for users of fileset <n> were turned off, so their limits are not enforced.`, `The same for <n> more quotas.`, `Turn them on again: that counts the files.`, `The quotas for projects were not corrected: their use can be wrong now.`, `The use of <n> users and groups was corrected in the quotas.`, `The bitmap or its summary was repaired.` (also if only the summary was wrong), `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
+| `CLEAN: repaired` | 1.  Something was written that was not only a replay of the log.  The lines before say what: `A new log was made.  All that could be replayed was replayed before.`, `The header was written again from a copy.`, `The copies of the header were written again.`, `The fixed cells were written again from their copy.`, `<n> errors in files and folders were repaired.` (files that got a name are not counted here), `fileset <n>: made the folder /lost+found`, `fileset <n>: file <n> is "#<n>" in the folder for lost files now`, `The quotas for users of fileset <n> were turned off, so their limits are not enforced.`, `The same for <n> more quotas.`, `Turn them on again: that counts the files.`, `The quotas for projects were not corrected: their use can be wrong now.`, `The use of <n> users and groups was corrected in the quotas.`, `The bitmap or its summary was repaired.` (also if only the summary was wrong), `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
 | `CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 0.  Only with `-n`. |
 | `NOT CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 4.  Only with `-n --strict`. |
 | `CLEAN: <n> leaks` | 0.  `-p` and `-y`, after `The free space is left as it is: <why>`. |
 | `NOT CLEAN: <n> leaks` | 4.  The same with `--strict`. |
 | `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If the log is good and damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`.  If the only errors can be repaired and some are in files and folders, `-n` and `-p` add `"fsck_advfs -y" repairs that`.  Else, if the only errors are ones in the fixed cells, the free space and the use in the quotas, `-n` adds `"fsck_advfs -p" repairs that`, and if a line ends with `from an earlier time`, `-n` and `-p` add `"fsck_advfs -y" goes back to the older cells` instead.  If the log is damaged and `-y` can repair all errors, `-n` and `-p` add `make a copy of the volume first, then "fsck_advfs -y" makes a new log`. |
+| `NOT CLEAN: there is no space for the names of <n> files; delete something, and run fsck again` | 4 |
+| `NOT CLEAN: run fsck again` | 4.  `-y` after 16 passes. |
 | `NOT CLEAN: the copies of the header cannot be written again: <why>` | 4.  Only with `-n`.  The copies are not equal to the header, `fsck_advfs` may only read the volume, and the check finds no error. |
 | `NOT CLEAN: the log cannot be replayed: <why>; nothing was written` | 4 |
 | `NOT CLEAN: this cannot be repaired: <why>; nothing was written` | 4.  `fsck_advfs` may only read the volume, and the copies of the header are not equal to it or there are errors in the fixed cells, the free space, the quotas or files and folders that could be repaired. |
@@ -415,8 +463,9 @@ The first command exits with 4, the second one with 1.
 
 It is also 8 if a volume cannot be opened, has no good header of version 5 or
 cannot be written.  With `-p` and `-y`, this includes a volume that is in use.
-It is also 8 if the check after the writes does not pass.  If neither the header
-nor a copy of it is good, the volume is [refused](#when-it-is-refused).
+It is also 8 if the check after the writes does not pass.  With `-y`, errors
+that are left after the writes lead to another pass instead.  If neither the
+header nor a copy of it is good, the volume is [refused](#when-it-is-refused).
 
 ### When it is refused
 

@@ -325,6 +325,40 @@ Each process of the second part prints:
 520 wrong references: 0 lost something without a word, 6 were not put right by all repairs, 330 made them give up extended attributes
 ```
 
+### Random histories
+
+`tests/fuzz/hist5.c` tests `fsck_advfs -y` on volumes of version 5 with a
+damaged log.  It is not part of `make test`.
+
+```
+$ make
+$ make -C tests/fuzz histories
+$ make -C tests/fuzz histories HISTS=1000 SEEDS="7 8" JOBS=2
+```
+
+| Variable | Meaning | Default |
+|----------|---------|---------|
+| `HISTS` | Runs in each process. | 200 |
+| `SEEDS` | One process for each seed and each block size, 16 and 64 KiB. | `1 2 3 4 5 6` |
+| `JOBS` | Processes at a time. | the number of processors |
+| `FSCK` | The `fsck_advfs` to test.  Use another one to compare two versions with the same volumes. | `tools/fsck/fsck_advfs` |
+
+A run makes a new volume, and makes, links, renames and deletes files in a few
+commits of the log.  Each block is then in its place as one of these commits
+left it, and a segment in the middle of the log is damaged.  So the blocks can
+be from different times, as after a drive has lost writes.  Then `fsck_advfs -y`
+runs.  A run fails if the exit status is not 0, 1 or 4, or if the status is 0 or
+1 and `fsck_advfs -n` does not find the volume clean.  It also fails if a file
+that still had a cell has another number, owner, mode or contents afterwards, if
+a name of such a file is gone, or if the output does not have a name or number
+that is gone.  A process stops after 5 failures.
+
+Each process prints a line like `16 KiB, seed 1: <n> repaired, <n> given up, <n>
+failed`, and a `FAIL:` line for each failed run. `make` returns an error if a
+run has failed or if a process has repaired nothing. A run is given up if the
+exit status is 4. That is not a failure. The number shows how much `-y` cannot
+repair yet.
+
 ### Moving volumes
 
 `tests/vm/migrate.sh` moves volumes to new ones in a VM.  See
