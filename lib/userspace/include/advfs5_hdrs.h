@@ -89,9 +89,10 @@ enum advfs5_kind advfs5_hdrs_kind(int fd, uint64_t size);
  * Whether any 64 KiB of the device begin with a header of version 5, a damaged
  * one too, or cannot be read.  That is for a volume whose kind is
  * ADVFS5_KIND_NO without a good superblock, before something is written: the far
- * copy is not at the end after the device has grown.  Slow on a large one.
+ * copy is not at the end after the device has grown.  Slow on a large one.  True:
+ * *c is the place.
  */
-bool advfs5_hdrs_any(int fd, uint64_t size);
+bool advfs5_hdrs_any(int fd, uint64_t size, advfs5_copy_t *c);
 
 /* One line for each place, and what is wrong with it */
 void advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out);

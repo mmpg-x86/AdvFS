@@ -934,11 +934,13 @@ check_quota(struct check *ck, const struct fileset *s, uint64_t num,
 		return;
 	if (advfs5_fs_map(&ck->fs, &c, &map) == ADVFS_E_OK) {
 		for (i = 0; i < map.n; i++) {
-			for (k = 0; ck->fs.vol[map.x[i].vd] != NULL &&
-			    k < map.x[i].len; k++) {
+			for (k = 0; map.x[i].vd != 0 && k < map.x[i].len;
+			    k++) {
 				owner.pos = map.x[i].off + k;
-				(void)fine(ck, advfs5_fs_block(&ck->fs, &map,
-				    &owner, ck->buf), "quotas");
+				if (!fine(ck, advfs5_fs_block(&ck->fs, &map,
+				    &owner, ck->buf), "quotas") &&
+				    ck->fs.vol[map.x[i].vd] == NULL)
+					break;
 			}
 		}
 	}

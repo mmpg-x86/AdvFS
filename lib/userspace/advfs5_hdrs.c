@@ -275,18 +275,19 @@ advfs5_hdrs_kind(int fd, uint64_t size)
 }
 
 bool
-advfs5_hdrs_any(int fd, uint64_t size)
+advfs5_hdrs_any(int fd, uint64_t size, advfs5_copy_t *c)
 {
-	advfs5_copy_t c;
 	uint64_t pos;
 
 	for (pos = 0; pos < size; pos += ADVFS5_HDR_UNIT) {
-		copy_read(fd, pos, &c);
+		copy_read(fd, pos, c);
 		/* A file can hold an image, whose headers are for other
-		 * places */
-		if (c.err != 0 || magic_lost(&c.h) ||
-		    (c.state != ADVFS5_HDR_NONE &&
-		    c.state != ADVFS5_HDR_POSITION))
+		 * places, also if it has another layout */
+		if (c->state == ADVFS5_HDR_REV && ADVFS_R64(c->h.pos) != pos)
+			continue;
+		if (c->err != 0 || magic_lost(&c->h) ||
+		    (c->state != ADVFS5_HDR_NONE &&
+		    c->state != ADVFS5_HDR_POSITION))
 			return true;
 	}
 	return false;

@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -1209,6 +1210,7 @@ vol_newer(const advfs_dom_t *dom, advfs_volume_t *v)
 	const char *what = newer;
 	enum advfs5_kind kind = ADVFS5_KIND_YES;
 	advfs_domain_root_t dr;
+	advfs5_copy_t c;
 	bool good = false;
 
 	/* A version number that is only damaged does not fit to the checksum */
@@ -1223,12 +1225,16 @@ vol_newer(const advfs_dom_t *dom, advfs_volume_t *v)
 		good = true;
 	}
 	/* Copies can be anywhere, and a repair would write over them */
-	if (kind == ADVFS5_KIND_NO && dom->rw && !good) {
+	if (kind == ADVFS5_KIND_NO && dom->rw && !good && !vol_tru64(v)) {
 		fprintf(stderr, "%s: the superblock is damaged: looking for a "
 		    "header of version 5 on the whole volume, which can take "
 		    "long\n", v->path);
-		if (advfs5_hdrs_any(v->fd, advfs_io_posix_size(v->fd)))
+		if (advfs5_hdrs_any(v->fd, advfs_io_posix_size(v->fd), &c)) {
+			fprintf(stderr, "%s: byte %" PRIu64 ": %s\n", v->path,
+			    c.pos, c.err != 0 ? strerror(c.err) :
+			    "a header of version 5, or what is left of one");
 			kind = ADVFS5_KIND_UNSURE;
+		}
 	}
 	switch (kind) {
 	case ADVFS5_KIND_NO:
