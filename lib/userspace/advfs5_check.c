@@ -21,6 +21,7 @@
 
 #include "advfs5_check.h"
 #include "advfs5_fs.h"
+#include "advfs_dom.h"
 
 #define MAX_LINES	1000U	/* more errors are only counted */
 #define SEEN		0x80U	/* a file has this cell */
@@ -775,13 +776,9 @@ name_add(struct names *l, const uint8_t *name, uint8_t len)
 static const char *
 name_str(const uint8_t *name, uint8_t len)
 {
-	static char buf[ADVFS5_NAME_MAX + 1];
-	uint32_t i;
+	static char buf[4U * ADVFS5_NAME_MAX + 8U];
 
-	for (i = 0; i < len; i++)
-		buf[i] = name[i] < ' ' || name[i] == 127 ? '?' : (char)name[i];
-	buf[len] = '\0';
-	return buf;
+	return advfs_name_str((const char *)name, len, buf, sizeof(buf));
 }
 
 static void

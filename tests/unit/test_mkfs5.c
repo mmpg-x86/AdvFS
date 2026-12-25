@@ -823,6 +823,17 @@ name_twice(void)
 	put(root, h);
 }
 
+/* A terminal would take the byte as the start of a command */
+static void
+name_byte(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	*(uint8_t *)(entry(h, 3) + 1) = 0x9b;
+	entry(h, 3)->type = ADVFS5_FT_LNK;
+	put(root, h);
+}
+
 static void
 name_file(void)
 {
@@ -1277,6 +1288,7 @@ static const struct damage {
 	{ name_file,	"leads to file 99, which does not exist" },
 	{ name_reuse,	"is from another file" },
 	{ name_type,	"\"tiny\" has the wrong type" },
+	{ name_byte,	"\"\\x9biny\" has the wrong type" },
 	{ name_folder,	"is another name of folder 19" },
 	{ name_dots,	"\"..\" leads to file 2" },
 	{ folder_largest, "largest" },
