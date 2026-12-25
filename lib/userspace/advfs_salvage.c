@@ -605,6 +605,7 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 {
 	static const char acl[] = "system.posix_acl_access";
 	uint32_t i, nfail = 0, nbad = 0;
+	bool acl_set = false;
 	int err = 0;
 	advfs_props_t p;
 
@@ -636,8 +637,10 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 			nfail++;
 			continue;
 		}
-		if (set_prop(sv, e, fd, dfd, name) == 0)
+		if (set_prop(sv, e, fd, dfd, name) == 0) {
+			acl_set = acl_set || strcmp(e->name, acl) == 0;
 			continue;
+		}
 		err = errno;
 #else
 		(void)fd;
@@ -652,6 +655,9 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 		sv->no_acl = false;
 	else if (p.why != NULL)
 		sv->no_acl = true;
+	/* It is there, and the damage is somewhere else */
+	if (acl_set)
+		sv->no_acl = false;
 	if (nfail > 0)
 		bad(sv, name, f->tag.num, "%u of %u extended attributes not "
 		    "copied: %s", nfail, p.nprop, strerror(err));
