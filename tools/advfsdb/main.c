@@ -1951,9 +1951,9 @@ cmd_repair(struct db *db)
 		/* As with chmod, permissions alone leave the type as it is */
 		if (strcmp(fields[i].name, "mode") == 0 && val <= 07777)
 			val |= ADVFS_R32(v32) & S_IFMT;
-		printf("tag %u: %s was %u (0%o), is now %lld\n", num,
+		printf("tag %u: %s was %u (0%o), is now %lld (0%llo)\n", num,
 		    fields[i].name, ADVFS_R32(v32), ADVFS_R32(v32),
-		    (long long)val);
+		    (long long)val, (unsigned long long)val);
 		v32 = ADVFS_W32((uint32_t)val);
 		memcpy(st + fields[i].off, &v32, 4);
 	} else {
