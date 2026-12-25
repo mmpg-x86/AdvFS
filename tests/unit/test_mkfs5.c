@@ -8,6 +8,7 @@
  * damage has right checksums.
  */
 #define _GNU_SOURCE		/* SEEK_DATA */
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -3116,7 +3117,11 @@ main(void)
 	many_leaks(4, 64U * (MIB << 10), 1, false);
 	many_leaks(4, 64U * (MIB << 10), 90, true);
 	many_leaks(16, 6U * (MIB << 20), 7, false);
-	many_leaks(64, 100U * (MIB << 20), 50, false);
+	/* Not every file system has files of this size */
+	if (ftruncate(fd, (off_t)(100U * (MIB << 20))) != 0 && errno == EFBIG)
+		printf("test_mkfs5: no volume of 100 TiB here\n");
+	else
+		many_leaks(64, 100U * (MIB << 20), 50, false);
 	(void)unlink(path);
 	printf("test_mkfs5: %d failed\n", nfail);
 	return nfail != 0;
