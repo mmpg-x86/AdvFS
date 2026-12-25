@@ -127,6 +127,17 @@ fine(struct check *ck, int rc, const char *who)
 	return false;
 }
 
+/* The last block of the piece with block blk if it has no blocks here: it can
+ * be huge then.  Else blk. */
+static uint64_t
+no_blocks(const struct check *ck, const advfs5_map_t *map, uint64_t blk)
+{
+	struct advfs5_extent x;
+
+	return advfs5_map_find(map, blk, &x) && ck->fs.vol[x.vd] == NULL ?
+	    x.off + x.len - 1U : blk;
+}
+
 /* ------------------------------------------------------------------ */
 /* What is in use                                                     */
 /* ------------------------------------------------------------------ */
@@ -805,13 +816,9 @@ check_folder(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		return;
 	}
 	for (owner.pos = 0; owner.pos < map.end; owner.pos++) {
-		/* So this ends at the first hole, which can be huge */
 		if (!fine(ck, advfs5_fs_block(&ck->fs, &map, &owner, ck->buf),
 		    who)) {
-			struct advfs5_extent x;
-
-			if (advfs5_map_find(&map, owner.pos, &x) && x.vd == 0)
-				owner.pos = x.off + x.len - 1U;
+			owner.pos = no_blocks(ck, &map, owner.pos);
 			continue;
 		}
 		state = advfs5_folder_check(ck->buf, ck->fs.blk_size, &at);
@@ -918,8 +925,8 @@ check_quota(struct check *ck, const struct fileset *s, uint64_t num,
 		return;
 	if (advfs5_fs_map(&ck->fs, &c, &map) == ADVFS_E_OK) {
 		for (i = 0; i < map.n; i++) {
-			for (k = 0; map.x[i].vd != 0 && k < map.x[i].len;
-			    k++) {
+			for (k = 0; ck->fs.vol[map.x[i].vd] != NULL &&
+			    k < map.x[i].len; k++) {
 				owner.pos = map.x[i].off + k;
 				(void)fine(ck, advfs5_fs_block(&ck->fs, &map,
 				    &owner, ck->buf), "quotas");
@@ -1542,8 +1549,10 @@ load_work(struct check *ck, const advfs5_cell_t *fixed)
 		return;
 	for (owner.pos = 0; owner.pos < map.end; owner.pos++) {
 		if (!fine(ck, advfs5_fs_block(&ck->fs, &map, &owner, ck->buf),
-		    who))
+		    who)) {
+			owner.pos = no_blocks(ck, &map, owner.pos);
 			continue;
+		}
 		all = realloc(ck->work, (ck->nwork + per) * sizeof(*all));
 		if (all == NULL) {
 			ck->rc = ADVFS_E_NOMEM;
@@ -1595,11 +1604,13 @@ check_all(struct check *ck, uint8_t *fixed[])
 		if (meta_file(ck, &c[ADVFS5_FIXED_CELLS], &map, true, who))
 			advfs5_map_free(&map);
 		snprintf(who, sizeof(who), "bitmap of volume %u", vd);
-		(void)meta_file(ck, &c[ADVFS5_FIXED_BITMAP], &bitmap[vd], true,
-		    who);
+		if (meta_file(ck, &c[ADVFS5_FIXED_BITMAP], &bitmap[vd], true,
+		    who) && bitmap[vd].end == 0)
+			err(ck, "%s: it is empty", who);
 		snprintf(who, sizeof(who), "summary of volume %u", vd);
-		(void)meta_file(ck, &c[ADVFS5_FIXED_SUMMARY], &sum[vd], false,
-		    who);
+		if (meta_file(ck, &c[ADVFS5_FIXED_SUMMARY], &sum[vd], false,
+		    who) && sum[vd].end == 0)
+			err(ck, "%s: it is empty", who);
 	}
 	c = (const void *)(fixed[1] + sizeof(advfs5_blk_t));
 	load_work(ck, c);

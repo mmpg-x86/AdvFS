@@ -944,6 +944,50 @@ bitmap_short(void)
 	    r->size = ADVFS_W64(ADVFS_R64(r->size) - bs); });
 }
 
+/* A file of the metadata without contents */
+static void
+empty(uint32_t n)
+{
+	advfs5_cell_t *c = get(cells + 1U);
+	advfs5_file_t *f = find(&c[n], ADVFS5_CR_FILE);
+
+	f->size = f->blks = f->extents = 0;
+	c[n].used = ADVFS_W16(sizeof(advfs5_cellrec_t) + sizeof(*f));
+	memset(c[n].recs + sizeof(advfs5_cellrec_t) + sizeof(*f), 0,
+	    sizeof(c[n].recs) - sizeof(advfs5_cellrec_t) - sizeof(*f));
+	put_fixed(c);
+}
+
+static void
+bitmap_empty(void)
+{
+	empty(ADVFS5_FIXED_BITMAP);
+}
+
+static void
+summary_empty(void)
+{
+	empty(ADVFS5_FIXED_SUMMARY);
+}
+
+/* A folder with a huge piece on a volume that is not given */
+static void
+other_volume(void)
+{
+	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_VOLS, advfs5_vols_t, {
+	    advfs5_vol_t *v = (void *)(r + 1);
+	    r->count = ADVFS_W16(2);
+	    v[1].vd_index = ADVFS_W16(2);
+	    v[1].state = ADVFS_W16(ADVFS5_VOL_IN_USE);
+	    v[1].blk_cnt = v[0].blk_cnt;
+	    v[1].member = ADVFS_W64(2ULL); });
+	IN_CELL(C_FOLDER, ADVFS5_CR_EXTENTS, advfs5_extent_t, {
+	    r[0].at = ADVFS_W64(advfs5_addr(2, 64));
+	    r[1].off = ADVFS_W64(1ULL << 40); });
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->size = ADVFS_W64((uint64_t)bs << 40));
+}
+
 static const struct damage {
 	void		(*make)(void);
 	const char	*text;
@@ -995,6 +1039,9 @@ static const struct damage {
 	{ next_member,	"[ERR]" },
 	{ table_size,	"and not" },
 	{ bitmap_short,	"[ERR]" },
+	{ bitmap_empty,	"bitmap of volume 1: it is empty" },
+	{ summary_empty, "summary of volume 1: it is empty" },
+	{ other_volume,	"" },
 };
 
 /* All blocks that the functions above change */
