@@ -342,6 +342,8 @@ static int write_hdrs(struct vol_writer *w, uint64_t far_pos, advfs5_hdr_t *h)
 	int err;
 
 	for (i = 0; i < ARRAY_SIZE(pos); i++) {
+		if (!pos[i])	/* no copy at the end */
+			continue;
 		if (h) {
 			h->pos = ADVFS_W64(pos[i]);
 			advfs5_hdr_seal(h);
@@ -588,7 +590,8 @@ static int own_blks(struct super_block *sb, struct v5_vol *vol, uint64_t *blks)
 	int err = c ? 0 : -ENOMEM;
 
 	/* The headers, and the copy of the fixed cells */
-	*blks = (ADVFS5_RESERVED + ADVFS5_HDR_UNIT) / size + 1;
+	*blks = (ADVFS5_RESERVED + (vol->hdr.far_pos ? ADVFS5_HDR_UNIT : 0)) /
+	    size + 1;
 	for (n = ADVFS5_FIXED_CELLS; n <= ADVFS5_FIXED_SUMMARY && !err; n++) {
 		const advfs5_file_t *f;
 
