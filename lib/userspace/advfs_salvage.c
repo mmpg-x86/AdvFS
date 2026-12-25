@@ -1312,17 +1312,11 @@ note_gap(void *arg, uint32_t tag)
 	(void)tag_bit(sv, sv->gap, tag, true);
 }
 
-/* What was copied in all */
-struct sum {
-	uint64_t	 room;		/* KB that may still be copied */
-	uint32_t	 nfiles, nbad, npriv;
-};
-
 /* Copy a fileset to the directory top.  If made is set, that gets the
  * attributes of the root directory of the fileset, else or without one mode. */
 static int
 copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
-    uint32_t flags, FILE *log, struct sum *sum)
+    uint32_t flags, FILE *log, advfs_copy_sum_t *sum)
 {
 	struct sv sv;
 	advfs_file_t root;
@@ -1435,7 +1429,7 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 }
 
 static int
-report(const struct sum *sum, int rc, FILE *log)
+report(const advfs_copy_sum_t *sum, int rc, FILE *log)
 {
 	if (sum->npriv > 0)
 		fprintf(log, "Set-id bits or capabilities of %u files were "
@@ -1598,7 +1592,7 @@ advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log)
 static int
 salvage(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 {
-	struct sum sum = { UINT64_MAX, 0, 0, 0 };
+	advfs_copy_sum_t sum = { UINT64_MAX, 0, 0, 0 };
 	advfs_src_t src;
 	mode_t mode;
 	bool made;
@@ -1621,9 +1615,8 @@ out:
 	return rc;
 }
 
-/* Make the directory for a fileset; its name can be anything.  -1: errno */
-static int
-set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
+int
+advfs_t64_set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
 {
 	const char *p;
 	bool good;
@@ -1653,7 +1646,7 @@ set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
 static int
 salvage_tru64(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 {
-	struct sum sum = { UINT64_MAX, 0, 0, 0 };
+	advfs_copy_sum_t sum = { UINT64_MAX, 0, 0, 0 };
 	char name[ADVFS_BFS_NAME_SZ + 32];
 	advfs_t64_t t;
 	mode_t mode;
@@ -1675,7 +1668,7 @@ salvage_tru64(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 	for (i = 0; i < dom->nvol; i++)
 		sum.room += 4ULL * (ADVFS_PGSZ / 1024U) * dom->vol[i].pgs;
 	for (i = 0; i < t.nset && rc == ADVFS_E_OK; i++) {
-		fd = set_dir(&t.set[i], top, name, sizeof(name));
+		fd = advfs_t64_set_dir(&t.set[i], top, name, sizeof(name));
 		if (fd < 0) {
 			fprintf(stderr, "%s/%s: %s\n", dir, name,
 			    strerror(errno));
@@ -1719,29 +1712,59 @@ advfs_raise_nofile(struct rlimit *was)
 	return setrlimit(RLIMIT_NOFILE, &more) == 0;
 }
 
-int
-advfs_salvage(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
-{
-	struct sigaction ign, was;
-	struct rlimit lim;
-	bool raised, sig;
-	int rc;
+/* What the process needs for a copy, and what it had */
+struct env {
+	struct sigaction was;
+	struct rlimit	 lim;
+	bool		 raised, sig;
+};
 
-	if (dom->nchanged > 0 || dom->savepoint)
-		return ADVFS_E_IO;
+static void
+env_set(struct env *env)
+{
+	struct sigaction ign;
 
 	/* A file that is too large is an error like others, not the end */
 	memset(&ign, 0, sizeof(ign));
 	ign.sa_handler = SIG_IGN;
 	sigemptyset(&ign.sa_mask);
-	sig = sigaction(SIGXFSZ, &ign, &was) == 0;
-	raised = advfs_raise_nofile(&lim);
+	env->sig = sigaction(SIGXFSZ, &ign, &env->was) == 0;
+	env->raised = advfs_raise_nofile(&env->lim);
+}
+
+static void
+env_restore(const struct env *env)
+{
+	if (env->raised)
+		(void)setrlimit(RLIMIT_NOFILE, &env->lim);
+	if (env->sig)
+		(void)sigaction(SIGXFSZ, &env->was, NULL);
+}
+
+int
+advfs_copy_fileset(const advfs_src_t *src, int top, uint32_t flags, FILE *log,
+    advfs_copy_sum_t *sum)
+{
+	struct env env;
+	int rc;
+
+	env_set(&env);
+	rc = copy_fileset(src, top, 0755, true, flags, log, sum);
+	env_restore(&env);
+	return rc;
+}
+
+int
+advfs_salvage(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
+{
+	struct env env;
+	int rc;
+
+	if (dom->nchanged > 0 || dom->savepoint)
+		return ADVFS_E_IO;
+	env_set(&env);
 	rc = dom->tru64 ? salvage_tru64(dom, dir, flags, log) :
 	    salvage(dom, dir, flags, log);
-
-	if (raised)
-		(void)setrlimit(RLIMIT_NOFILE, &lim);
-	if (sig)
-		(void)sigaction(SIGXFSZ, &was, NULL);
+	env_restore(&env);
 	return rc;
 }

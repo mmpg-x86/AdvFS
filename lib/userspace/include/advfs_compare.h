@@ -30,4 +30,20 @@
 int advfs_compare(advfs_dom_t *dom, const char *dir, uint32_t flags,
     FILE *log);
 
+typedef struct advfs_compare_sum {
+	uint32_t	 nfiles;
+	uint32_t	 ndiff;		/* differences */
+	uint32_t	 nbad;		/* what cannot be compared */
+	uint32_t	 nfilled;	/* files with fewer holes */
+} advfs_compare_sum_t;
+
+/* The same for one fileset, and an open directory.  Only errors that end the
+ * comparison are returned; the rest is added to sum. */
+int advfs_compare_fileset(const advfs_src_t *src, int top, uint32_t flags,
+    FILE *log, advfs_compare_sum_t *sum);
+/* Say what is in sum.  ADVFS_E_CORRUPT if there are differences. */
+int advfs_compare_report(const advfs_compare_sum_t *sum, FILE *log);
+/* Open a directory for it without a change of its times.  -1: errno */
+int advfs_compare_open(const char *dir);
+
 #endif /* _ADVFS_COMPARE_H_ */
