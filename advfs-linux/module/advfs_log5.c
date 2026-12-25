@@ -728,12 +728,15 @@ int advfs_log5_reclaim(struct advfs_log5 *l)
 	seq = l->run.next_seq - 1;
 	/* A block that others change at the same time can hold the tail. Its
 	 * next change is whole then, so this ends. */
-	while (!err && l->run.tail_seq < seq) {
+	while (!err) {
 		mutex_unlock(&l->lock);
+		/* Also if the tail is there already: blocks of the last segment
+		 * can still have no place, and a freeze needs all of them */
 		err = log5_checkpoint(l, true);
 		mutex_lock(&l->lock);
-		if (!err && l->run.tail_seq < seq)
-			err = log5_write_batch(l);
+		if (err || l->run.tail_seq >= seq)
+			break;
+		err = log5_write_batch(l);
 	}
 	mutex_unlock(&l->lock);
 	mutex_unlock(&l->tail_lock);
