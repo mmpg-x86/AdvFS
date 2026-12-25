@@ -55,6 +55,8 @@ typedef struct advfs5_jrnl {
 					 * the first page is good, and that are
 					 * not replayed */
 	uint64_t	 nkept;		/* blocks that are newer on the disk */
+	uint64_t	 nother;	/* the same, but with another owner, so they
+					 * are replaced */
 	/* Only between advfs5_jrnl_begin() and advfs5_jrnl_end() */
 	struct advfs5_run run;
 	struct advfs5_run_seg seg[2U * ADVFS5_LOG_MAX_FLIGHT];
@@ -91,8 +93,9 @@ void advfs5_jrnl_each(const advfs5_jrnl_t *j, void (*fn)(uint32_t vd,
  */
 bool advfs5_jrnl_clean(const advfs5_jrnl_t *j);
 
-/* The newest number that one of the blocks of the replay has on the disk now.
- * No block may get there before the log has the segment. */
+/* The newest number that one of the blocks in the log has on the disk now.  If
+ * the log is clean, that can be no newer one than the log has.  Before a replay
+ * it says nothing: a block that was a part of a file can have anything there. */
 uint64_t advfs5_jrnl_newest(const advfs5_jrnl_t *j);
 
 /*

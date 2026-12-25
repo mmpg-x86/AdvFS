@@ -248,7 +248,8 @@ free_blk(advfs5_jblk_t *b)
 #define NO_SEQ		UINT64_MAX
 
 /* Read block blk as it is on the disk.  *seq is NO_SEQ if it is no good one, and
- * 0 if it is from mkfs.  Returns false if that is not known. */
+ * 0 if it is from mkfs.  The owner can be anyone.  Returns false if that is not
+ * known. */
 static bool
 seq_on_disk(advfs5_jrnl_t *j, uint32_t vd, uint64_t blk, uint8_t *buf,
     uint64_t *seq)
@@ -269,9 +270,19 @@ seq_on_disk(advfs5_jrnl_t *j, uint32_t vd, uint64_t blk, uint8_t *buf,
 	return true;
 }
 
+static bool
+same_owner(const uint8_t *a, const uint8_t *b)
+{
+	const advfs5_blk_t *x = (const void *)a, *y = (const void *)b;
+
+	return x->magic == y->magic && x->fileset == y->fileset &&
+	    x->file == y->file && x->reuse == y->reuse && x->pos == y->pos;
+}
+
 /* A block can have been written to its place from a segment behind the damage.
  * The replay would make it older, and it is the only thing that is left of that
- * segment. */
+ * segment.  If it has another owner, nothing that is left leads to it, and it can
+ * be the contents of a file that only look like a block. */
 static bool
 keep_newer(advfs5_jrnl_t *j, uint8_t *buf)
 {
@@ -287,7 +298,9 @@ keep_newer(advfs5_jrnl_t *j, uint8_t *buf)
 			}
 			if (!seq_on_disk(j, b->vd, b->blk, buf, &seq))
 				return false;
-			if (seq == NO_SEQ || seq <= b->b.last) {
+			if (seq == NO_SEQ || seq <= b->b.last ||
+			    !same_owner(b->b.data, buf)) {
+				j->nother += seq != NO_SEQ && seq > b->b.last;
 				p = &b->next;
 				continue;
 			}
@@ -323,7 +336,8 @@ same_copy(advfs5_jrnl_t *j, uint32_t vd, uint8_t *buf[2])
 		}
 	}
 	/* The check knows what to do if one is damaged */
-	if (seq[0] == seq[1] || seq[0] == NO_SEQ || seq[1] == NO_SEQ)
+	if (seq[0] == seq[1] || seq[0] == NO_SEQ || seq[1] == NO_SEQ ||
+	    !same_owner(buf[0], buf[1]))
 		return true;
 	i = seq[0] > seq[1] ? 0 : 1;
 	to = get_blk(j, vd, blk[!i]);
@@ -1070,6 +1084,10 @@ advfs5_jrnl_lost(const advfs5_jrnl_t *j, FILE *out)
 	if (j->nkept > 0)
 		fprintf(out, "       %" PRIu64 " blocks are newer on the disk, "
 		    "and stay as they are.\n", j->nkept);
+	if (j->nother > 0)
+		fprintf(out, "       %" PRIu64 " blocks are newer on the disk, "
+		    "but belong to something else, and are replaced.\n",
+		    j->nother);
 	fprintf(out, "       Files can have old contents, or some of other "
 	    "files.\n");
 }

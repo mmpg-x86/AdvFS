@@ -3378,13 +3378,41 @@ lost_log(void)
 	FSCK("-y", 1, "CLEAN: repaired\n");
 	good(__LINE__);
 	CHECK(memcmp(on_disk(), "HELLO", 5) == 0);
-	/* With a good log no block can be newer.  Nothing is written then. */
+	/* A new block can have been a part of a file, whose owner can write there
+	 * what looks like a newer block.  The replay does not care. */
+	for (i = 0; i < 4U; i++) {
+		log_tiny(i % 2U != 0 ? "HELLO" : "hello");
+		c = get(cells + 2U);
+		if (i < 2U)
+			c = init(ADVFS5_BLK_FOLDER, 1, F_LINK, REUSE, 0);
+		put_seq(cells + 2U, c, 1ULL << (i < 2U ? 40 : 62));
+		keep(bad, false);
+		refused(__LINE__, "-n", 0, "\nCLEAN\n", bad);
+		FSCK(i % 2U != 0 ? "-p" : "-y", 0, "the log was replayed.\n"
+		    "CLEAN\n");
+		good(__LINE__);
+		CHECK(memcmp(on_disk(), i % 2U != 0 ? "HELLO" : "hello", 5) ==
+		    0);
+	}
+	/* The same if the log is damaged */
+	log_tiny("HELLO");
+	put_seq(cells + 2U, init(ADVFS5_BLK_FOLDER, 1, F_LINK, REUSE, 0),
+	    1ULL << 62);
+	spoil_log(1);
+	keep(bad, false);
+	refused(__LINE__, "-n", 4, "1 blocks are newer on the disk, but belong "
+	    "to something else", bad);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	good(__LINE__);
+	CHECK(memcmp(on_disk(), "HELLO", 5) == 0);
+	/* With a clean log no block can be newer.  Nothing is written then. */
 	log_tiny("hello");
+	FSCK("-p", 0, "CLEAN\n");
 	c = get(cells + 2U);
 	put_seq(cells + 2U, c, 2500);
 	keep(bad, false);
-	refused(__LINE__, "-y", 4, "but a block has a change from segment 2500",
-	    bad);
+	refused(__LINE__, "-y", 4, "but a block has a change from segment "
+	    "2500", bad);
 	spoil_log(1);
 	FSCK("-y", 1, "CLEAN: repaired\n");
 	/* Segments that have no room for a repair */
