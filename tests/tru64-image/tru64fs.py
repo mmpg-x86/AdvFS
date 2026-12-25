@@ -597,7 +597,7 @@ class Domain:
 
     def tick(self):
         self.now += 1
-        return self.now, self.now * 7919 % 1000000
+        return self.now, self.now * 791900123 % 1000000000
 
     # -- bs_init.c ----------------------------------------------------
 
@@ -1585,7 +1585,7 @@ class FileSet:
                 m = n.copy()
                 m.bf = bf
                 md5 = hashlib.md5(self.content(m)).hexdigest()
-            out.append('%s|%s|%04o|%d|%d|%d|%d|%d.%06d|%s|%s' % (
+            out.append('%s|%s|%04o|%d|%d|%d|%d|%d.%09d|%s|%s' % (
                 path, t, stat.S_IMODE(n.mode), n.uid, n.gid, n.size,
                 n.nlink, *n.mtime, extra, md5))
             for k, v in n.xattr.items():

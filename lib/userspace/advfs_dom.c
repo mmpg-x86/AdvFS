@@ -1669,6 +1669,15 @@ advfs_tag_write(advfs_dom_t *dom, uint32_t num, const advfs_tag_record_t *rec)
 	return advfs_rsv_write(dom, 1, ADVFS_RSV_TAGDIR, page, buf);
 }
 
+/* Nanoseconds of the microseconds in a time; 0 if they are damaged */
+static int32_t
+nsec_of(int32_t field)
+{
+	const uint32_t usec = ADVFS_R32((uint32_t)field);
+
+	return usec < 1000000U ? (int32_t)(usec * 1000U) : 0;
+}
+
 void
 advfs_attr_decode(const advfs_fs_stat_t *st, advfs_attr_t *a)
 {
@@ -1682,9 +1691,9 @@ advfs_attr_decode(const advfs_fs_stat_t *st, advfs_attr_t *a)
 	a->atime = (int64_t)ADVFS_R64((uint64_t)st->advfs_st_atime);
 	a->mtime = (int64_t)ADVFS_R64((uint64_t)st->advfs_st_mtime);
 	a->ctime = (int64_t)ADVFS_R64((uint64_t)st->advfs_st_ctime);
-	a->uatime = (int32_t)ADVFS_R32((uint32_t)st->advfs_st_uatime);
-	a->umtime = (int32_t)ADVFS_R32((uint32_t)st->advfs_st_umtime);
-	a->uctime = (int32_t)ADVFS_R32((uint32_t)st->advfs_st_uctime);
+	a->atime_ns = nsec_of(st->advfs_st_uatime);
+	a->mtime_ns = nsec_of(st->advfs_st_umtime);
+	a->ctime_ns = nsec_of(st->advfs_st_uctime);
 	a->dir.num = ADVFS_R32(st->dir_tag.num);
 	a->dir.seq = ADVFS_R32(st->dir_tag.seq);
 }

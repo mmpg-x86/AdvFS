@@ -157,7 +157,7 @@ is_dir(const advfs_file_t *f)
 }
 
 static void
-print_time(const char *what, int64_t sec, int32_t usec)
+print_time(const char *what, int64_t sec, int32_t nsec)
 {
 	time_t t = (time_t)sec;
 	struct tm tm;
@@ -166,8 +166,8 @@ print_time(const char *what, int64_t sec, int32_t usec)
 	if (gmtime_r(&t, &tm) == NULL ||
 	    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm) == 0)
 		snprintf(buf, sizeof(buf), "?");
-	printf("  %-6s %lld.%06d (%s UTC)\n", what, (long long)sec, (int)usec,
-	    buf);
+	printf("  %-6s %lld.%06d (%s UTC)\n", what, (long long)sec,
+	    (int)(nsec / 1000), buf);
 }
 
 static const char *
@@ -848,9 +848,9 @@ print_attr(const advfs_file_t *f)
 		    a->flags & ADVFS_UF_APPEND ? " uappend" : "",
 		    a->flags & ADVFS_SF_IMMUTABLE ? " simmutable" : "",
 		    a->flags & ADVFS_SF_APPEND ? " sappend" : "");
-	print_time("atime", a->atime, a->uatime);
-	print_time("mtime", a->mtime, a->umtime);
-	print_time("ctime", a->ctime, a->uctime);
+	print_time("atime", a->atime, a->atime_ns);
+	print_time("mtime", a->mtime, a->mtime_ns);
+	print_time("ctime", a->ctime, a->ctime_ns);
 }
 
 /* Extended attributes and ACLs.  False if some are damaged. */

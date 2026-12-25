@@ -92,8 +92,8 @@ def one_file(name, p, want):
     drop = STICKY | (SET_ID if kind != 'd' else 0)
     if (stat.S_IMODE(st.st_mode) | drop) != (mode | drop):
         fail(name, 'has mode %o' % stat.S_IMODE(st.st_mode))
-    sec, usec = mtime.split('.')
-    if st.st_mtime_ns // 1000 != int(sec) * 1000000 + int(usec):
+    sec, nsec = mtime.split('.')
+    if st.st_mtime_ns != int(sec) * 1000000000 + int(nsec):
         fail(name, 'has another mtime')
     if kind == 'd':
         return
