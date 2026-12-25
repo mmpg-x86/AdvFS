@@ -648,7 +648,12 @@ put_segment(const advfs5_jrnl_t *j, struct advfs5_run *r, uint8_t *mem)
 	s.first_txn = s.last_txn = j->scan.last.last_txn;
 	advfs5_run_next(r, &s);
 	advfs5_log_begin(&b, page, j->geo.unit);
-	/* It is one alignment unit, so it does not wrap */
+	/* Rule: this segment is exactly one alignment unit, at the place of the
+	 * first missing segment.  So it does not wrap.  And as each segment has
+	 * a unit at least, a later one that proves the damage of the old log
+	 * stays, and a mount refuses the volume until the first new anchor is
+	 * there.  If it were longer, a mount could replay the old log over the
+	 * repairs. */
 	if (!advfs5_log_finish(&b, &j->geo, r->epoch, &s))
 		return false;
 	advfs5_run_add(r, &s);

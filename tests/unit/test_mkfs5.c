@@ -2970,6 +2970,56 @@ spoil_log(uint32_t n)
 	advfs5_vol_close(&v);
 }
 
+/* A segment is missing behind those of log_tiny(), which had this many units.
+ * The anchors do not know that it was durable, but the next segment does, which
+ * is as small as it can be. */
+static void
+lose_segment(uint32_t units)
+{
+	const uint64_t at = ADVFS_R64(hdr.log_blk) * bs;
+	struct advfs5_log_anchor a;
+	struct advfs5_log_build b;
+	struct advfs5_log_seg s;
+	uint8_t sector[512], *page[ADVFS5_HDR_UNIT / ADVFS5_LOG_PGSZ];
+	advfs5_jrnl_t j;
+	advfs5_dev_t v;
+	uint32_t i;
+
+	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK);
+	CHECK(advfs5_jrnl_load(&j, &v, 1) == ADVFS_E_OK);
+	CHECK(j.state == ADVFS5_LOG_OK);
+	a = j.scan.anchor;
+	a.durable_seq = a.tail_seq;
+	a.clean = false;
+	for (i = 0; i < 2U; i++) {
+		advfs5_log_anchor_fill(sector, &j.geo, (int)i, &a);
+		CHECK(pwrite(fd, sector, 512, (off_t)(at +
+		    advfs5_log_anchor_off(&j.geo, (int)i))) == 512);
+	}
+	for (i = 0; i < j.geo.unit; i++) {
+		page[i] = calloc(1, ADVFS5_LOG_PGSZ);
+		CHECK(page[i] != NULL);
+	}
+	log_top = j.scan.last.seq + 2U;
+	s = (struct advfs5_log_seg){ .seq = log_top,
+	    .durable_seq = log_top - 1U, .first_txn = 1, .last_txn = 1,
+	    .pos = j.scan.last.pos + j.scan.last.pages + units * j.geo.unit };
+	advfs5_log_begin(&b, page, j.geo.unit);
+	CHECK(advfs5_log_finish(&b, &j.geo, a.epoch, &s) &&
+	    s.pages == j.geo.unit);
+	for (i = 0; i < s.pages; i++) {
+		CHECK(pwrite(fd, page[i], ADVFS5_LOG_PGSZ, (off_t)(at +
+		    advfs5_log_ring_off(&j.geo, s.pos + i))) ==
+		    ADVFS5_LOG_PGSZ);
+		free(page[i]);
+	}
+	advfs5_jrnl_free(&j);
+	CHECK(advfs5_jrnl_load(&j, &v, 1) == ADVFS_E_OK);
+	CHECK(j.state == ADVFS5_LOG_GAP);
+	advfs5_jrnl_free(&j);
+	advfs5_vol_close(&v);
+}
+
 /* What a segment with this number has left in the place of the block */
 static void
 newer_tiny(uint64_t seq)
@@ -3708,6 +3758,20 @@ lost_log(void)
 		if (i == 3U)
 			half(ADVFS_R64(hdr.meta_copy));
 		CHECK(lost_writes(__LINE__, "-y", i % 3U == 0 ? "hello" : "HELLO",
+		    "", -1) > 4U);
+	}
+	/* Only a later segment proves that one is missing.  Until there is a new
+	 * anchor, nothing may destroy it: else a mount would take the old log
+	 * for a good one, and replay it over the repairs. */
+	for (i = 0; i < 4U; i++) {
+		log_tiny("hello");
+		FSCK("-p", 0, "CLEAN\n");
+		log_tiny("HELLO");
+		lose_segment(1U + i % 2U);
+		if (i >= 2U)
+			newer_tiny(log_top - 1U);
+		spoil_space(1U | 2U | 8U | 16U | 128U);
+		CHECK(lost_writes(__LINE__, "-y", i < 2U ? "HELLO" : "newer",
 		    "", -1) > 4U);
 	}
 	log_gone = false;
