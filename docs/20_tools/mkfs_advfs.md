@@ -53,11 +53,11 @@ the end is overwritten.
 | What is found | On a terminal | Without a terminal |
 |---------------|---------------|--------------------|
 | nothing but zeros | goes on | goes on |
-| an AdvFS volume or unknown data | asks | goes on |
-| another file system, ZFS, bcache, a partition table, a RAID, LVM or LUKS member, swap space | asks | refuses |
+| unknown data | asks | goes on |
+| an AdvFS volume, another file system, ZFS, bcache, a partition table, a RAID, LVM or LUKS member, swap space | asks | refuses |
 
 Only the signatures that `mkfs_advfs` knows are recognised.  Others count as
-unknown data.  An end of the target that cannot be read counts as another file
+unknown data.  An end of the target that cannot be read counts as a file
 system: without a terminal it needs `-F`.
 
 `mkfs_advfs` opens and locks the target first, and only then looks at it.  A

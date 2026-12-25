@@ -90,7 +90,7 @@ else
 fi
 SIZE_MB=\$((SIZE_BYTES / 1048576))
 # Pass the device itself: mkfs_advfs refuses one that is mounted or in use.
-exec $TOOLS_DIR/mkfs/mkfs_advfs -s \${SIZE_MB}m -d xfstests -f default "\$DEVICE"
+exec $TOOLS_DIR/mkfs/mkfs_advfs -F -s \${SIZE_MB}m -d xfstests -f default "\$DEVICE"
 MKFS_WRAPPER
 sudo chmod +x /usr/local/bin/mkfs.advfs
 

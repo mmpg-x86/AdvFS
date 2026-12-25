@@ -1237,8 +1237,8 @@ tail_signature(int fd, uint64_t *off)
 
 /* ------------------------------------------------------------------ */
 /* may_overwrite -- keep data from being lost by mistake.              */
-/* Asks if there is somebody to ask.  A script may replace an AdvFS    */
-/* volume or unknown data, but needs -F to replace anything else.      */
+/* Asks if there is somebody to ask.  A script may replace unknown     */
+/* data, but needs -F to replace a file system, also one of AdvFS.     */
 /* ------------------------------------------------------------------ */
 static bool
 may_overwrite(int fd, const char *path)
@@ -1246,7 +1246,7 @@ may_overwrite(int fd, const char *path)
 	/* All common file systems have something in the first 256 KiB */
 	static uint8_t buf[(MSFS_RESERVED_BLKS + 1) * ADVFS_PGSZ];
 	const char *what = NULL, *tail;
-	bool other = false, ours;
+	bool known = false, ours;
 	uint64_t off;
 	size_t i, len = 0;
 	uint32_t magic;
@@ -1286,7 +1286,7 @@ may_overwrite(int fd, const char *path)
 		    memcmp(buf + signatures[i].off, signatures[i].magic,
 		    signatures[i].len) == 0) {
 			what = signatures[i].name;
-			other = true;
+			known = true;
 			break;
 		}
 	}
@@ -1294,15 +1294,17 @@ may_overwrite(int fd, const char *path)
 	for (i = 131072; what == NULL && i + 4U <= len; i += 1024U) {
 		if (memcmp(buf + i, "\x0c\xb1\xba\x00", 4) == 0) {
 			what = "ZFS";
-			other = true;
+			known = true;
 		}
 	}
 	if (what == NULL && tail != NULL) {
 		what = tail;
-		other = true;
+		known = true;
 	}
-	if (what == NULL && ours)
+	if (what == NULL && ours) {
 		what = "an AdvFS volume";
+		known = true;
+	}
 	for (i = 0; i < len && what == NULL; i++) {
 		if (buf[i] != 0)
 			what = "data";
@@ -1310,10 +1312,10 @@ may_overwrite(int fd, const char *path)
 	if (what == NULL)
 		return true;
 	if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
-		if (other)
+		if (known)
 			fprintf(stderr, "mkfs_advfs: %s has %s on it, use -F "
 			    "to overwrite it\n", path, what);
-		return !other;
+		return !known;
 	}
 	fprintf(stderr, "%s has %s on it.  Overwrite it? (y/N) ", path, what);
 	first = c = getchar();

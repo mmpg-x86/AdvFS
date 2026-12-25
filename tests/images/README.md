@@ -10,10 +10,10 @@ Regenerate with:
 or manually:
 
     MKFS=../../tools/mkfs/mkfs_advfs
-    $MKFS -s   8m -b 8192 -d test8m    -f default  clean_8m.img
-    $MKFS -s  64m -b 8192 -d test64m   -f default  clean_64m.img
-    $MKFS -s 256m -b 8192 -d test256m  -f default  clean_256m.img
-    $MKFS -s  64m -b 8192 -d nameddom  -f userdata named_fileset.img
+    $MKFS -F -s   8m -b 8192 -d test8m    -f default  clean_8m.img
+    $MKFS -F -s  64m -b 8192 -d test64m   -f default  clean_64m.img
+    $MKFS -F -s 256m -b 8192 -d test256m  -f default  clean_256m.img
+    $MKFS -F -s  64m -b 8192 -d nameddom  -f userdata named_fileset.img
 
 ## Images
 

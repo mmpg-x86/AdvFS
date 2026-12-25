@@ -601,7 +601,7 @@ test_group7(void)
 		("-s 64m -f 012345678901234567890123456789"
 		    "012345678901234567890123456789")
 	};
-	char big[8], back[16];
+	char big[8], back[16], uuid[16];
 	struct stat st;
 	size_t i;
 	int fd;
@@ -623,11 +623,22 @@ test_group7(void)
 	    fstat(fd, &st) != 0 || st.st_size != 32 << 20)
 		check_fail("the size of the image was not taken");
 
-	/* Another file system needs -F, an old AdvFS volume does not */
-	if (mkfs_sh("") != 0)
-		check_fail("refuses to replace an AdvFS volume");
-	if (pwrite(fd, "\x53\x19\x08\x11", 4, 9564) != 4 || mkfs_sh("") != 0)
+	/* A file system needs -F, also an old AdvFS volume.  UUIDs differ. */
+	if (pread(fd, uuid, 16, 131072 + 16) != 16 || mkfs_sh("") != 1 ||
+	    pread(fd, back, 16, 131072 + 16) != 16 ||
+	    memcmp(uuid, back, 16) != 0)
+		check_fail("replaces an AdvFS volume");
+	if (mkfs_sh("-F") != 0 || pread(fd, back, 16, 131072 + 16) != 16 ||
+	    memcmp(uuid, back, 16) == 0)
+		check_fail("-F does not replace an AdvFS volume");
+	if (pwrite(fd, "\x53\x19\x08\x11", 4, 9564) != 4 ||
+	    system("'" MKFS_PATH "' " TEST_IMG " </dev/null 2>&1 | "
+	    "grep -q 'has an AdvFS volume on it'") != 0)
 		check_fail("takes an AdvFS volume for one of Tru64");
+	/* Unknown data does not */
+	if (ftruncate(fd, 0) != 0 || ftruncate(fd, 32 << 20) != 0 ||
+	    pwrite(fd, "data", 4, 0) != 4 || mkfs_sh("") != 0)
+		check_fail("refuses to replace unknown data");
 	if (pwrite(fd, "XFSB", 4, 0) != 4 || mkfs_sh("") == 0 ||
 	    pread(fd, big, 4, 0) != 4 || memcmp(big, "XFSB", 4) != 0)
 		check_fail("replaces another file system");
