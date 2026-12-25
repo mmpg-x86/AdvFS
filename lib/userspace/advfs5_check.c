@@ -1761,6 +1761,29 @@ check_fixed(struct check *ck, uint32_t vd, uint8_t *buf)
 	return ok || ok2;
 }
 
+/* The header leads to the first fixed cells without the map of the cell file.
+ * If the two do not agree, one of them is wrong, and what the header leads to
+ * can belong to a file. */
+static void
+check_first(struct check *ck, uint32_t vd, const advfs5_map_t *map,
+    const char *who)
+{
+	const uint64_t want = ADVFS_R64(ck->fs.vol[vd]->h->meta_blk);
+	struct advfs5_extent x;
+	uint64_t blk;
+
+	if (!advfs5_map_find(map, ADVFS5_FIXED_BLK, &x) || x.vd == 0 ||
+	    x.unwritten) {
+		err(ck, "%s: it has no block %u", who, ADVFS5_FIXED_BLK);
+		return;
+	}
+	blk = x.blk + (ADVFS5_FIXED_BLK - x.off);
+	if (x.vd != vd || blk != want)
+		err(ck, "%s: its block %u is block %" PRIu64 " of volume %u, "
+		    "but the header says block %" PRIu64, who, ADVFS5_FIXED_BLK,
+		    blk, x.vd, want);
+}
+
 static void
 check_vol_entry(struct check *ck, const advfs5_vol_t *e)
 {
@@ -1953,8 +1976,10 @@ check_all(struct check *ck, uint8_t *fixed[])
 		c = (const void *)(fixed[vd] + sizeof(advfs5_blk_t));
 		check_places(ck, vd, c);
 		snprintf(who, sizeof(who), "cell file of volume %u", vd);
-		if (meta_file(ck, &c[ADVFS5_FIXED_CELLS], &map, true, who))
+		if (meta_file(ck, &c[ADVFS5_FIXED_CELLS], &map, true, who)) {
+			check_first(ck, vd, &map, who);
 			advfs5_map_free(&map);
+		}
 		snprintf(who, sizeof(who), "bitmap of volume %u", vd);
 		if (meta_file(ck, &c[ADVFS5_FIXED_BITMAP], &bitmap[vd], true,
 		    who) && bitmap[vd].end == 0)

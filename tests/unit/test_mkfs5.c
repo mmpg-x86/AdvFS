@@ -1076,6 +1076,32 @@ one_copy(void)
 	CHECK(pwrite(fd, &zero, 4, (off_t)((cells + 1U) * bs + 200U)) == 4);
 }
 
+/* The cell file has another block with the fixed cells than the header */
+static void
+other_first(void)
+{
+	advfs5_cell_t *c = get(cells + 1U);
+	advfs5_cell_t *f = &c[ADVFS5_FIXED_CELLS];
+	advfs5_extent_t *e = find(f, ADVFS5_CR_EXTENTS);
+	advfs5_cellrec_t *r = (advfs5_cellrec_t *)(void *)e - 1;
+	const uint32_t more = 2U * sizeof(*e);
+
+	/* Nothing is behind it in the cell */
+	CHECK((uint8_t *)r + ADVFS_R16(r->len) == f->recs +
+	    ADVFS_R16(f->used));
+	r->len = ADVFS_W16((uint16_t)(ADVFS_R16(r->len) + more));
+	f->used = ADVFS_W16((uint16_t)(ADVFS_R16(f->used) + more));
+	e[3] = e[1];
+	e[1].off = ADVFS_W64(1ULL);
+	e[1].at = ADVFS_W64(advfs5_addr(1, new + B_FREE));
+	e[2].off = ADVFS_W64(2ULL);
+	e[2].at = ADVFS_W64(advfs5_addr(1, cells + 2U));
+	((advfs5_file_t *)find(f, ADVFS5_CR_FILE))->extents = ADVFS_W64(3ULL);
+	put_fixed(c);
+	put(new + B_FREE, c);
+	set_bits(new + B_FREE, 1, true, 0);
+}
+
 static void
 volume_member(void)
 {
@@ -1306,6 +1332,7 @@ static const struct damage {
 	{ sum_header,	"wrong header: 2 levels" },
 	{ fixed_copy,	"the copy is different" },
 	{ one_copy,	"fixed cells of volume 1: " },
+	{ other_first,	"but the header says block" },
 	{ volume_member, "its record says member 7" },
 	{ volume_reserve, "more blocks are held back" },
 	{ next_member,	"[ERR]" },
@@ -1965,13 +1992,31 @@ fsck(void)
 		CHECK((k == 1U) == (strstr(out, "Freed 1 areas") != NULL));
 		good(__LINE__);
 	}
+	/* The header says that they are in a block of a file, and that is no
+	 * reason to write them there */
+	h = hdr;
+	h.meta_blk = ADVFS_W64(new + B_DATA);
+	put_hdrs(&h, true);
+	keep(bad, false);
+	refused(__LINE__, "-n", 4, "but the header says block", bad);
+	refused(__LINE__, "-p", 4, "nothing was written", bad);
+	refused(__LINE__, "-y", 4, "nothing was written", bad);
+	put_hdrs(&hdr, true);
+	/* The other way round: the right block is no leak */
+	other_first();
+	keep(bad, false);
+	refused(__LINE__, "-n", 4, "but the header says block", bad);
+	refused(__LINE__, "-p", 4, "nothing was written", bad);
+	refused(__LINE__, "-y", 4, "nothing was written", bad);
+	keep(mem, true);
+	good(__LINE__);
 	/* After a replay */
-	log_tiny("HELLO");
+	log_tiny("howdy");
 	CHECK(pwrite(fd, "damaged", 7, (off_t)(ADVFS_R64(hdr.meta_blk) * bs +
 	    200U)) == 7);
 	FSCK("-p", 1, "the log was replayed.\nThe fixed cells");
 	good(__LINE__);
-	CHECK(memcmp(on_disk(), "HELLO", 5) == 0);
+	CHECK(memcmp(on_disk(), "howdy", 5) == 0);
 
 	/* A power cut at each write */
 	for (k = 1; bs == 4096U && k < 30U; k++) {
