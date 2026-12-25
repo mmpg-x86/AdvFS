@@ -9,6 +9,7 @@
 
 #include "advfs_internal.h"
 #include "blk5_vectors.h"
+#include "log5_vectors.h"
 #include "hdr5_vectors.h"
 #include "units_vectors.h"
 
@@ -234,6 +235,30 @@ static void advfs_test_blk5(struct kunit *test)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* The log of version 5                                               */
+/* ------------------------------------------------------------------ */
+
+static void advfs_test_log5(struct kunit *test)
+{
+	struct log5_mem *mem = kvmalloc(sizeof(*mem), GFP_KERNEL);
+	size_t i;
+
+	KUNIT_ASSERT_NOT_NULL(test, mem);
+	for (i = 0; i < ARRAY_SIZE(log5_vectors); i++) {
+		const char *why = log5_run(&log5_vectors[i], mem);
+
+		KUNIT_EXPECT_NULL_MSG(test, why, "%s: %s",
+		    log5_vectors[i].name, why);
+	}
+	kvfree(mem);
+
+	for (i = 0; i < ARRAY_SIZE(log5_geo_vectors); i++)
+		KUNIT_EXPECT_EQ_MSG(test,
+		    advfs5_log_geo_valid(&log5_geo_vectors[i].geo),
+		    log5_geo_vectors[i].valid, "case %zu", i);
+}
+
 static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_units),
 	KUNIT_CASE(advfs_test_blk_disk),
@@ -241,6 +266,7 @@ static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_lookup),
 	KUNIT_CASE(advfs_test_hdr5),
 	KUNIT_CASE(advfs_test_blk5),
+	KUNIT_CASE(advfs_test_log5),
 	{}
 };
 
