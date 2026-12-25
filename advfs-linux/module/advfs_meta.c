@@ -563,6 +563,7 @@ static int meta_new_cell(advfs_bmt_page_t *rbmt, uint32_t primary,
 	const advfs_mcell_t *pmc = &rbmt->bsMCA[primary];
 	advfs_mcell_t *mc;
 	uint32_t c = rbmt->nextfreeMCId.cell;
+	int err;
 
 	if (rbmt->freeMcellCnt == 0)
 		return -ENOSPC;
@@ -578,7 +579,9 @@ static int meta_new_cell(advfs_bmt_page_t *rbmt, uint32_t primary,
 	mc->tag = pmc->tag;
 	mc->bfSetTag = pmc->bfSetTag;
 	mc->linkSegment = segment;
-	advfs_xtra_fill(mc, e, 1);
+	err = advfs_xtra_fill(mc, e, 1);
+	if (err)
+		return err;
 	*cell = c;
 	return 0;
 }
@@ -603,6 +606,8 @@ static int meta_map_add(struct advfs_sb_info *sbi,
 	advfs_mcell_t *mc;
 	int err;
 
+	if (!advfs_blk_fits(blk))
+		return -EOVERFLOW;
 	rbmt = meta_pin_blk(sbi, handle, vol, vol->rbmt_blk, &bh);
 	if (IS_ERR(rbmt))
 		return PTR_ERR(rbmt);

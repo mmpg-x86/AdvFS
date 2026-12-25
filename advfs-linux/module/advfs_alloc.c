@@ -624,6 +624,9 @@ static int sbm_change_bits(struct advfs_sb_info *sbi,
 	void *buf;
 	int err;
 
+	if (!advfs_blk_fits(start + count - 1))
+		return -EOVERFLOW;
+
 	bh = advfs_ftx_pin_page(sbi, parent, vol->bdev,
 	    vol->sbm_blk + page);
 	if (!bh)

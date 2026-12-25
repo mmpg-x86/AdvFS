@@ -71,6 +71,19 @@ static void advfs_test_blk_disk(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, advfs_blk_mapped(0xFFFFFFFF));
 	KUNIT_EXPECT_TRUE(test, advfs_blk_mapped(1ULL << 48));
 
+	/* Those have no place in versions 3 and 4 */
+	KUNIT_EXPECT_TRUE(test, advfs_blk_fits(0xFFFFFFFD));
+	KUNIT_EXPECT_FALSE(test, advfs_blk_fits(0xFFFFFFFE));
+	KUNIT_EXPECT_FALSE(test, advfs_blk_fits(0xFFFFFFFF));
+	KUNIT_EXPECT_FALSE(test, advfs_blk_fits(1ULL << 32));
+	KUNIT_EXPECT_FALSE(test, advfs_blk_fits((1ULL << 32) + 5));
+	KUNIT_EXPECT_TRUE(test, advfs_blk_fits(ADVFS_BLK_PERM_HOLE));
+	KUNIT_EXPECT_TRUE(test, advfs_blk_fits(ADVFS_BLK_NONE));
+	KUNIT_EXPECT_TRUE(test, advfs_fob_fits(ADVFS_FOB_DISK_MAX));
+	/* The same number as on disk where a machine word has 32 bits */
+	KUNIT_EXPECT_EQ(test, advfs_fob_fits(ADVFS_FOB_END),
+	    BITS_PER_LONG == 32);
+
 	KUNIT_EXPECT_EQ(test, advfs_fob_to_disk(0), 0);
 	KUNIT_EXPECT_EQ(test, advfs_fob_to_disk(ADVFS_FOB_DISK_MAX),
 	    0xFFFFFFFF);

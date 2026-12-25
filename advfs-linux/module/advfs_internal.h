@@ -650,23 +650,35 @@ static inline bool advfs_blk_mapped(advfs_blk_t blk)
 
 #define ADVFS_FOB_DISK_MAX	U32_MAX
 
+/* Can versions 3 and 4 store the number? A block that is none always fits. */
+static inline bool advfs_blk_fits(advfs_blk_t blk)
+{
+	return !advfs_blk_mapped(blk) || blk < ADVFS_PERM_HOLE_START;
+}
+
+static inline bool advfs_fob_fits(advfs_fob_t fob)
+{
+	return fob <= ADVFS_FOB_DISK_MAX;
+}
+
 /*
  * Between a block number and how the volumes store it. The allocator has no
- * blocks that do not fit, see advfs_vol_blks().
+ * blocks that do not fit, see advfs_vol_blks(). Callers still look before
+ * they change anything, as the rest of the number would be another block.
  */
 static inline uint32_t advfs_blk_to_disk(advfs_blk_t blk)
 {
 	if (!advfs_blk_mapped(blk))
 		return blk == ADVFS_BLK_NONE ? ADVFS_XTNT_TERM :
 		    ADVFS_PERM_HOLE_START;
-	WARN_ON_ONCE(blk >= ADVFS_PERM_HOLE_START);
+	WARN_ON_ONCE(!advfs_blk_fits(blk));
 	return (uint32_t)blk;
 }
 
 /* The same for the pages of files. s_maxbytes keeps them below the limit. */
 static inline uint32_t advfs_fob_to_disk(advfs_fob_t fob)
 {
-	WARN_ON_ONCE(fob > ADVFS_FOB_DISK_MAX);
+	WARN_ON_ONCE(!advfs_fob_fits(fob));
 	return (uint32_t)fob;
 }
 
@@ -689,6 +701,17 @@ typedef struct {
 	advfs_fob_t	bfPage;		/* starting file-relative page */
 	uint32_t	vdIndex;	/* 1-based volume index */
 } advfs_kern_extent_t;
+
+/* 0 if all entries can be stored on disk, else -EOVERFLOW */
+static inline int advfs_xtnts_fit(const advfs_kern_extent_t *e, uint32_t n)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++)
+		if (!advfs_blk_fits(e[i].vdBlk) || !advfs_fob_fits(e[i].bfPage))
+			return -EOVERFLOW;
+	return 0;
+}
 
 /*
  * The extent map of a file: sorted by bfPage, starting at page 0, with holes
@@ -1174,7 +1197,7 @@ int fta_rbmt_put_rec_redo(struct super_block *sb, const void *rec,
 
 /* advfs_inode.c — multi-extent helpers */
 const advfs_xtra_xt_t *advfs_xtra_rec(const advfs_mcell_t *mc, uint32_t *cnt);
-void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
+int advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
     uint32_t n);
 #define ADVFS_FILL_BYTES	(8 << 20)	/* at a time */
 /* The most that one more piece adds to map_need of a file, if the map behind it
