@@ -416,8 +416,7 @@ a crash or a loss of power do not wait.
 
 If `-p` writes only the replayed journal, it empties it too.  If there are
 [deleted files](advfs-replay.md#deleted-files), the journal is then not marked
-clean, so that the next mount looks for them.  If the newest LSN is 4294967294
-or 4294967295, it is marked clean, and a later `-p` or `-y` frees them.
+clean, so that the next mount looks for them.
 
 The journal is not emptied if errors are left and blocks had several owners, or
 if its map is damaged.  A run with nothing to replay or repair writes nothing.

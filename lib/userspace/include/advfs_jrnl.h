@@ -15,7 +15,8 @@
 #include "advfs_dom.h"
 
 typedef struct advfs_jrec {
-	uint32_t	 lsn;
+	uint32_t	 lsn;		/* with the bias of the journal */
+	uint32_t	 num;		/* the LSN as it is on the disk */
 	uint32_t	 page;		/* page of the log */
 	uint32_t	 agent;		/* 0: commit record */
 	bool		 redo;
@@ -35,7 +36,12 @@ typedef struct advfs_jtxn {
 
 typedef struct advfs_jrnl {
 	uint32_t	 npages;
-	uint32_t	*lsn;		/* of each page, 0 if it is not valid */
+	uint32_t	*lsn;		/* of each page, 0 if it is not valid or
+					 * from an earlier mount */
+	uint32_t	 bias;		/* added to all LSNs here, but not to
+					 * marker_lsn, if they are low */
+	bool		 stale;		/* all records are from before the last
+					 * mount or unmount */
 	uint32_t	 nvalid;
 	uint32_t	 ntorn;		/* pages that were written in part */
 	uint32_t	 njunk;		/* pages that are not of a journal */
@@ -45,7 +51,7 @@ typedef struct advfs_jrnl {
 	bool		 clean;		/* nothing to replay */
 	bool		 empty;		/* never written to */
 	uint32_t	 stable_lsn;	/* commits up to here are on disk */
-	bool		 lost;		/* has a gap that no crash leaves */
+	bool		 lost;		/* a page that is needed is missing */
 
 	advfs_jrec_t	*rec;		/* in LSN order */
 	uint32_t	 nrec;
@@ -93,7 +99,8 @@ void advfs_jrnl_free(advfs_jrnl_t *j);
 
 /*
  * Replay the journal, names last.  Stops after the commit record to_lsn if
- * that is not 0.  The journal is left as it is, see advfs_jrnl_clear().
+ * that is not 0; the bias has been added to it.  The journal is left as it is,
+ * see advfs_jrnl_clear().
  * Records that cannot be applied are counted and reported to log, if there is
  * one; the caller decides whether to write what the others changed.
  * ADVFS_E_CORRUPT: a transaction that is needed is incomplete, a volume is

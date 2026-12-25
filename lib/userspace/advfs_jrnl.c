@@ -22,8 +22,19 @@
 /* Pages that are zeroed at a time */
 #define JRNL_ZERO_PAGES		256U
 
-/* An empty journal starts again with LSN 1 instead of this one or more */
-#define JRNL_LSN_RESTART	0xE0000000U
+/* Pages that one write can take to the journal */
+#define JRNL_WRITE_PAGES	(JRNL_BATCH_PAGES + JRNL_TXN_PAGES / 2U + 1U)
+
+/* The words of a torn first page can be this far from each other and from those
+ * of the other pages, as a mount and an unmount without a write between them
+ * take one LSN */
+#define JRNL_LSN_NEAR		(1U << 17)
+
+/* LSNs below this get a bias, so that those before them stay lower */
+#define JRNL_LSN_LOW		(0U - ADVFS_LOG_LSN_WRAPPED)
+
+/* With so many LSNs left, a new record gets LSN 1 */
+#define JRNL_LSN_SPARE		16U
 
 /* Commit records can have a word more than ADVFS_LOG_COMMIT_WORDS.  If it is
  * not 0, the transactions behind this one belong to it. */
@@ -43,7 +54,9 @@ advfs_jrnl_decode(const void *page, advfs_log_pg_t *pg)
 	memcpy(buf, page, sizeof(buf));
 	memcpy(pg, buf, sizeof(*pg));
 	lsn = pg->hdr.thisPageLSN.num;
-	if (ADVFS_R16(pg->hdr.pgSafe) != ADVFS_LOG_CLEAN || lsn == 0)
+	/* An LSN of 0 is only in a journal that has wrapped around */
+	if (ADVFS_R16(pg->hdr.pgSafe) != ADVFS_LOG_CLEAN || (lsn == 0 &&
+	    ADVFS_R32(pg->hdr.pgType) != ADVFS_PGT_FTXLOG))
 		return false;
 	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++) {
 		memcpy(&word, buf + i * ADVFS_BS_BLKSIZE, 4);
@@ -70,6 +83,13 @@ advfs_jrnl_page(advfs_dom_t *dom, uint32_t page, advfs_log_pg_t *pg,
 	if (rc == ADVFS_E_OK)
 		*safe = advfs_jrnl_decode(buf, pg);
 	return rc;
+}
+
+/* Whether LSN a comes after b, also across the end of the numbers */
+static bool
+lsn_after(uint32_t a, uint32_t b)
+{
+	return a != b && a - b < 1U << 31;
 }
 
 /* A new journal is full of zeros; anything else needs a valid header */
@@ -149,10 +169,11 @@ word_at(const uint8_t *p, uint32_t i)
 	return ADVFS_R32(v);
 }
 
-/* True for a commit record; words[] gets its data, 0 where it ends early */
+/* True for a commit record; words[] gets its data, 0 where it ends early.  LSNs
+ * in it get the bias of the journal. */
 static bool
-page_commit(const advfs_log_pg_t *pg, uint32_t words[JRNL_COMMIT_MAX],
-    uint32_t *nwords)
+page_commit(const advfs_jrnl_t *j, const advfs_log_pg_t *pg,
+    uint32_t words[JRNL_COMMIT_MAX], uint32_t *nwords)
 {
 	const uint8_t *p;
 	uint32_t n, i;
@@ -164,6 +185,8 @@ page_commit(const advfs_log_pg_t *pg, uint32_t words[JRNL_COMMIT_MAX],
 	*nwords = n - 2U;
 	for (i = 0; i < JRNL_COMMIT_MAX; i++)
 		words[i] = i < *nwords ? word_at(p, i + 2U) : 0;
+	for (i = 2; i < ADVFS_LOG_COMMIT_WORDS && i < *nwords; i++)
+		words[i] += j->bias;
 	return true;
 }
 
@@ -234,6 +257,7 @@ add_rec(advfs_jrnl_t *j, uint32_t lsn, uint32_t page, const uint8_t *p,
 	j->rec = q;
 	r = &j->rec[j->nrec];
 	r->lsn = lsn;
+	r->num = lsn - j->bias;
 	r->page = page;
 	r->agent = word_at(p, 0);
 	r->redo = word_at(p, 1) == 1;
@@ -290,7 +314,7 @@ jrnl_collect(advfs_dom_t *dom, advfs_jrnl_t *j)
 		rc = advfs_jrnl_page(dom, page, &pg, &safe);
 		if (rc != ADVFS_E_OK)
 			return rc;
-		if (!page_commit(&pg, words, &nwords) ||
+		if (!page_commit(j, &pg, words, &nwords) ||
 		    !commit_complete(j, lsn, words, nwords))
 			continue;
 		if (!no_gap(j, lsn, words, nwords, &gap)) {
@@ -322,13 +346,13 @@ jrnl_collect(advfs_dom_t *dom, advfs_jrnl_t *j)
 	if (end == 0 && j->highest - lo > JRNL_BATCH_PAGES + JRNL_TXN_PAGES)
 		j->lost = true;
 
-	for (lsn = lo; lsn <= top; lsn++) {
+	for (lsn = lo; lsn - lo <= top - lo; lsn++) {
 		if (!jrnl_has(j, lsn, &page))
 			return ADVFS_E_CORRUPT;
 		rc = advfs_jrnl_page(dom, page, &pg, &safe);
 		if (rc != ADVFS_E_OK)
 			return rc;
-		if (page_commit(&pg, words, &nwords)) {
+		if (page_commit(j, &pg, words, &nwords)) {
 			if (lsn > end) {
 				/* Without all its records */
 				while (j->nrec > first)
@@ -377,14 +401,214 @@ jrnl_collect(advfs_dom_t *dom, advfs_jrnl_t *j)
 	return ADVFS_E_OK;
 }
 
+/* What page 0 tells about the journal if it is not the clean marker */
+struct first_page {
+	uint32_t	 num;		/* its LSN */
+	bool		 known;
+	bool		 used;		/* not only zeros */
+};
+
+/* The LSNs of the pages, as on the disk */
+struct pages {
+	uint32_t	*num;
+	bool		*valid;
+	uint32_t	 n;
+};
+
+/* Whether two LSNs can be from mounts that follow each other */
+static bool
+lsn_near(uint32_t a, uint32_t b)
+{
+	return a - b <= JRNL_LSN_NEAR || b - a <= JRNL_LSN_NEAR;
+}
+
+/*
+ * The first page has the LSN of its record at the start of each sector, a
+ * marker only in the first one.  If it is torn, the latest of them tells which
+ * write it was.  But only if all of them can be from the last few writes, and
+ * one of the other pages as well: else the page is damaged.
+ */
+static void
+first_look(const uint8_t *buf, struct first_page *fp)
+{
+	const advfs_log_pg_t *pg = (const void *)buf;
+	static const uint8_t zero[ADVFS_PGSZ];
+	uint32_t i, lsn;
+
+	fp->used = memcmp(buf, zero, sizeof(zero)) != 0;
+	if (ADVFS_R32(pg->hdr.pgType) != ADVFS_PGT_FTXLOG)
+		return;
+	for (i = 0; i < ADVFS_PGSZ_IN_BLKS; i++) {
+		lsn = word_at(buf, i * (ADVFS_BS_BLKSIZE / 4U));
+		if (lsn == 0)
+			continue;
+		if (fp->known && !lsn_near(lsn, fp->num)) {
+			fp->known = false;
+			return;
+		}
+		if (!fp->known || lsn_after(lsn, fp->num))
+			fp->num = lsn;
+		fp->known = true;
+	}
+}
+
+/* Whether the LSNs have wrapped around since the oldest of them */
+static bool
+has_wrapped(const struct pages *l)
+{
+	bool high = false, low = false;
+	uint32_t p;
+
+	for (p = 0; p < l->n; p++) {
+		high |= l->valid[p] && l->num[p] >= ADVFS_LOG_LSN_WRAPPED;
+		low |= l->valid[p] && l->num[p] < JRNL_LSN_LOW;
+	}
+	return high && low;
+}
+
+/*
+ * How far the LSN of a page is behind n, the one of page 0.  False if it is not
+ * of the last mount.  Each page has the next LSN, so the place of a page and
+ * its LSN tell which one page 0 had in that round.  Every round of a mount gives
+ * the same, but for whole rounds.  If the LSNs have wrapped around, one that
+ * comes after n is more likely very old.
+ */
+static bool
+page_fits(const struct pages *l, uint32_t p, uint32_t n, bool wrapped,
+    int32_t *age)
+{
+	int32_t diff;
+
+	*age = (int32_t)(l->num[p] - n);
+	diff = *age - (int32_t)p;
+	return diff % (int32_t)l->n == 0 && (!wrapped || diff <= 0);
+}
+
+/*
+ * Every mount of a module that leaves the records of earlier ones in the
+ * journal starts in page 0.  So forget the pages that do not fit to n, the LSN
+ * of that.  They can have any LSN, also a higher one.  False if there are no
+ * others: then page 0 is the torn first write of a mount, and all else is old.
+ *
+ * Old records can fit by chance.  If page 0 is torn, and there is nothing behind
+ * it, then the record in front of it must be there.  Else do not trust them,
+ * and take the newest of all.  If the mount has only begun, that is one of the
+ * mount before, and it does no harm to replay it.
+ */
+static bool
+last_mount(struct pages *l, uint32_t n, uint32_t *newest)
+{
+	const bool wrapped = has_wrapped(l);
+	int32_t age, top = INT32_MIN, top_all = INT32_MIN;
+	uint32_t p, newest_all = 0;
+	bool fits;
+
+	for (p = 0; p < l->n; p++) {
+		if (!l->valid[p] || !lsn_near(l->num[p], n))
+			continue;
+		fits = page_fits(l, p, n, wrapped, &age);
+		if (age > top_all) {
+			top_all = age;
+			newest_all = p;
+		}
+		if (fits && age > top) {
+			top = age;
+			*newest = p;
+		}
+	}
+	if (top == INT32_MIN)
+		return false;
+	if (top < -1) {
+		*newest = newest_all;
+		return true;
+	}
+	for (p = 0; p < l->n; p++) {
+		if (!lsn_near(l->num[p], n) ||
+		    !page_fits(l, p, n, wrapped, &age))
+			l->valid[p] = false;
+	}
+	return true;
+}
+
+/*
+ * The same without the LSN of page 0.  If the LSNs have wrapped around, then
+ * all pages must be of one mount, as nothing tells which was the last one.
+ * Else the result is false.
+ */
+static bool
+any_mount(const struct pages *l, uint32_t *newest)
+{
+	const bool wrapped = has_wrapped(l);
+	uint32_t p, start, s = 0;
+	bool found = false;
+
+	*newest = 0;
+	for (p = 0; p < l->n; p++) {
+		if (!l->valid[p])
+			continue;
+		start = l->num[p] - p;
+		if (!found || start == s + l->n)
+			s = start;
+		else if (wrapped && start != s && start != s - l->n)
+			return false;
+		if (!wrapped && (!found || l->num[p] > l->num[*newest]))
+			*newest = p;
+		found = true;
+	}
+	for (p = 0; p < l->n && wrapped; p++) {
+		if (l->valid[p] && l->num[p] - p == s)
+			*newest = p;
+	}
+	return true;
+}
+
+/*
+ * Find the newest record.  LSNs at the start of the numbers get a bias, as all
+ * others do then, so that newer ones are always higher.
+ */
+static void
+jrnl_order(advfs_jrnl_t *j, struct pages *l, struct first_page *fp)
+{
+	uint32_t p, newest = 0;
+	bool near = false;
+
+	for (p = 0; p < l->n; p++)
+		near |= l->valid[p] && lsn_near(l->num[p], fp->num);
+	fp->known = fp->known && near;
+	if (fp->known)
+		j->stale = !last_mount(l, fp->num, &newest);
+	else if (j->nvalid > 0)
+		j->lost = !any_mount(l, &newest);
+	else if (j->ntorn > JRNL_WRITE_PAGES)
+		j->lost = true;		/* more than one write has */
+	else
+		j->stale = fp->used;
+	if (j->stale) {
+		memset(l->valid, 0, l->n * sizeof(*l->valid));
+		l->num[0] = fp->known ? fp->num : 0;
+	}
+	if ((j->nvalid > 0 && l->num[newest] < JRNL_LSN_LOW) ||
+	    (fp->known && fp->num < JRNL_LSN_LOW))
+		j->bias = 1U << 31;
+	if (j->nvalid > 0) {
+		j->head = newest;
+		j->highest = l->num[newest] + j->bias;
+	}
+	for (p = 0; p < l->n; p++)
+		j->lsn[p] = l->valid[p] ? l->num[p] + j->bias : 0;
+}
+
 int
 advfs_jrnl_load(advfs_dom_t *dom, advfs_jrnl_t *j, bool all)
 {
 	const advfs_volume_t *v = advfs_dom_vol(dom, 1);
 	uint32_t p, tail = UINT32_MAX, nio = 0;
-	advfs_log_pg_t pg;
+	struct pages l = { NULL, NULL, 0 };
+	struct first_page fp = { 0 };
+	uint8_t buf[ADVFS_PGSZ];
 	bool safe, junk, weak = false;
-	int rc;
+	advfs_log_pg_t pg;
+	int rc = ADVFS_E_OK;
 
 	memset(j, 0, sizeof(*j));
 	if (v == NULL)
@@ -399,23 +623,30 @@ advfs_jrnl_load(advfs_dom_t *dom, advfs_jrnl_t *j, bool all)
 	if (v->rsv[ADVFS_RSV_LOG].nblks != j->npages)
 		return ADVFS_E_CORRUPT;		/* has holes */
 	j->lsn = calloc(j->npages, sizeof(*j->lsn));
-	if (j->lsn == NULL)
-		return ADVFS_E_NOMEM;
+	l.n = j->npages;
+	l.num = calloc(l.n, sizeof(*l.num));
+	l.valid = calloc(l.n, sizeof(*l.valid));
+	if (j->lsn == NULL || l.num == NULL || l.valid == NULL) {
+		rc = ADVFS_E_NOMEM;
+		goto out;
+	}
 
 	for (p = 0; p < j->npages; p++) {
 		bool marker;
 
-		rc = advfs_jrnl_page(dom, p, &pg, &safe);
+		rc = advfs_rsv_read(dom, 1, ADVFS_RSV_LOG, p, buf);
 		if (rc != ADVFS_E_OK) {
 			/* Behind the marker of a clean journal nobody needs
 			 * it */
 			if (rc != ADVFS_E_IO || p == 0)
-				return rc;
+				goto out;
+			rc = ADVFS_E_OK;
 			nio++;
 			if (tail == UINT32_MAX)
 				tail = p;	/* perhaps */
 			continue;
 		}
+		safe = advfs_jrnl_decode(buf, &pg);
 		marker = (int16_t)ADVFS_R16((uint16_t)pg.hdr.curLastRec) ==
 		    -1 && ADVFS_R32(pg.hdr.pgType) == ADVFS_PGT_FTXLOG;
 		if (p == 0 && marker &&
@@ -426,8 +657,11 @@ advfs_jrnl_load(advfs_dom_t *dom, advfs_jrnl_t *j, bool all)
 		junk = page_junk(&pg);
 		if (junk)
 			j->njunk++;
-		if (p == 0)
+		if (p == 0) {
 			weak = junk && j->clean;
+			if (!junk)
+				first_look(buf, &fp);
+		}
 		/* advfs_jrnl_scrub() clears the damaged ones */
 		if (!safe || junk) {
 			/* Older modules put the marker behind the records */
@@ -445,27 +679,39 @@ advfs_jrnl_load(advfs_dom_t *dom, advfs_jrnl_t *j, bool all)
 			continue;
 		}
 		j->nvalid++;
-		j->lsn[p] = ADVFS_R32(pg.hdr.thisPageLSN.num);
-		if (j->lsn[p] > j->highest) {
-			j->highest = j->lsn[p];
-			j->head = p;
-		}
+		l.valid[p] = true;
+		l.num[p] = ADVFS_R32(pg.hdr.thisPageLSN.num);
 	}
-	if (nio > 0 && (all || !j->clean ||
-	    (weak && j->marker_lsn <= j->highest)))
-		return ADVFS_E_IO;
-	if (j->highest == 0) {
-		/* No record at all */
-		j->empty = true;
-		j->clean = true;
-		return ADVFS_E_OK;
+	if (l.valid[0]) {
+		fp.num = l.num[0];
+		fp.known = true;
 	}
 	/* A damaged page that looks like the marker, but is not the newest */
-	if (weak && j->marker_lsn <= j->highest)
-		j->clean = false;
+	for (p = 0; p < j->npages && weak; p++) {
+		if (l.valid[p] && !lsn_after(j->marker_lsn, l.num[p]))
+			weak = j->clean = false;
+	}
+	if (nio > 0 && (all || !j->clean)) {
+		rc = ADVFS_E_IO;
+		goto out;
+	}
+	/* The records in front of the marker are only to look at */
+	if (j->clean)
+		memset(&fp, 0, sizeof(fp));
+	jrnl_order(j, &l, &fp);
 	if (j->clean && !all)
-		return ADVFS_E_OK;
-	return jrnl_collect(dom, j);
+		j->lost = false;	/* nobody needs it */
+	if (j->highest == 0 && !j->stale) {
+		/* No record at all */
+		j->empty = !j->lost;
+		j->clean |= j->empty;
+	} else if (!j->lost && !j->stale && (!j->clean || all)) {
+		rc = jrnl_collect(dom, j);
+	}
+out:
+	free(l.num);
+	free(l.valid);
+	return rc;
 }
 
 void
@@ -1086,6 +1332,7 @@ advfs_tag_relink(advfs_dom_t *dom, bool holes)
  * replaces a record, only the first sector changes: when a crash cuts off the
  * write, there is either the marker or still the record.  A page that is
  * neither would hide the newest records, and older ones would be replayed.
+ * Without that all other pages are empty, and the marker says so.
  */
 static int
 jrnl_mark(advfs_dom_t *dom, uint32_t lsn, bool replace)
@@ -1101,6 +1348,7 @@ jrnl_mark(advfs_dom_t *dom, uint32_t lsn, bool replace)
 			return rc;
 		memset(buf, 0, ADVFS_BS_BLKSIZE);
 	} else {
+		pg->hdr.firstLogRec.lsn.num = ADVFS_W32(ADVFS_LOG_MARK_ZEROED);
 		pg->trlr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
 	}
 	pg->hdr.thisPageLSN.num = ADVFS_W32(lsn);
@@ -1114,11 +1362,12 @@ jrnl_mark(advfs_dom_t *dom, uint32_t lsn, bool replace)
 static uint32_t
 jrnl_next(const advfs_jrnl_t *j)
 {
-	/* Pages that a crash left behind the marker can have a higher LSN */
-	uint32_t lsn = j->highest > j->marker_lsn ? j->highest :
-	    j->marker_lsn;
+	uint32_t lsn = j->highest - j->bias;
 
-	return lsn == UINT32_MAX ? lsn : lsn + 1U;
+	/* Pages that a crash left behind the marker can have a higher LSN */
+	if (j->clean && (j->highest == 0 || !lsn_after(lsn, j->marker_lsn)))
+		lsn = j->marker_lsn;
+	return lsn == UINT32_MAX ? 1U : lsn + 1U;
 }
 
 int
@@ -1183,13 +1432,87 @@ jrnl_commit(advfs_dom_t *dom, uint32_t page, uint32_t lsn)
 	return advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, page, buf);
 }
 
+/*
+ * Give a page that is no record the LSN that it would have in the round before
+ * the one that is written now.  With that at the start of each sector, a crash
+ * in the middle of the next write to it cannot make a page out of two.
+ */
+static int
+jrnl_filler(advfs_dom_t *dom, uint32_t page, uint32_t lsn)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_log_pg_t *pg = (void *)buf;
+	uint32_t i;
+
+	memset(buf, 0, sizeof(buf));
+	pg->hdr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
+	pg->hdr.pgSafe = ADVFS_W16(ADVFS_LOG_DIRTY);
+	pg->trlr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
+	lsn = ADVFS_W32(lsn);
+	for (i = 0; i < ADVFS_PGSZ_IN_BLKS; i++)
+		memcpy(buf + i * ADVFS_BS_BLKSIZE, &lsn, 4);
+	return advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, page, buf);
+}
+
+/*
+ * Clear what does not belong to this mount from the pages that the next writes
+ * take.  lsn is the one of the next record, in page.  Page 0 tells which pages
+ * are of the last mount, so it must have the right one, however far it is.
+ * What does not look like a page of a journal stays.  first: whether that page
+ * is one of them, as the record goes to another one.
+ */
+static int
+clear_old(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t page, uint32_t lsn,
+    bool first)
+{
+	static const uint8_t zero[ADVFS_PGSZ];
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_log_pg_t pg;
+	uint32_t i, p, num;
+	bool safe;
+	int rc;
+
+	for (i = first ? 0 : 1; i < j->npages; i++) {
+		p = (page + i) % j->npages;
+		if (i >= JRNL_WRITE_PAGES && p != 0)
+			continue;
+		num = lsn + i - j->npages;
+		rc = advfs_rsv_read(dom, 1, ADVFS_RSV_LOG, p, buf);
+		if (rc != ADVFS_E_OK)
+			return rc;
+		safe = advfs_jrnl_decode(buf, &pg);
+		if (p == 0 && num == 0)
+			continue;
+		if (page_junk(&pg) || (safe &&
+		    ADVFS_R32(pg.hdr.thisPageLSN.num) == num) || (p != 0 &&
+		    memcmp(buf, zero, sizeof(zero)) == 0))
+			continue;
+		rc = jrnl_filler(dom, p, num);
+		if (rc != ADVFS_E_OK)
+			return rc;
+	}
+	return ADVFS_E_OK;
+}
+
 int
 advfs_jrnl_keep(advfs_dom_t *dom, const advfs_jrnl_t *j)
 {
-	/* There is no LSN left for another record */
-	if (j->highest >= UINT32_MAX - 1U)
-		return advfs_jrnl_clear(dom, j);
-	return jrnl_commit(dom, (j->head + 1U) % j->npages, j->highest + 1U);
+	uint32_t page = (j->head + 1U) % j->npages, skip;
+	uint32_t lsn = j->highest - j->bias + 1U;
+	int rc;
+
+	/* Leave out the last LSNs and 0, which is none for older modules, and
+	 * their pages as well */
+	skip = 1U - lsn;
+	if (skip <= JRNL_LSN_SPARE) {
+		lsn = 1;
+		page = (page + skip) % j->npages;
+	}
+	rc = clear_old(dom, j, page, lsn, page == lsn);
+	/* Else page 0 would have LSN 0 */
+	if (page == lsn)
+		page = 0;
+	return rc == ADVFS_E_OK ? jrnl_commit(dom, page, lsn) : rc;
 }
 
 /* Whether all pages are empty or have the header of a journal */
@@ -1236,16 +1559,18 @@ jrnl_zero(advfs_dom_t *dom, uint32_t npages, uint32_t keep)
 static int
 reset_kept(advfs_dom_t *dom, const advfs_jrnl_t *j)
 {
-	static const uint8_t zero[ADVFS_PGSZ];
 	const advfs_jtxn_t *t = j->ntxn > 0 ? &j->txn[j->ntxn - 1U] : NULL;
+	uint32_t first = j->highest - j->bias - j->head;
 	int rc;
 
 	if (j->lost || t == NULL || !t->committed || t->nrec > 0 ||
 	    t->commit_lsn != j->highest || j->stable_lsn != j->highest - 1U)
 		return ADVFS_E_CORRUPT;		/* it is needed */
 	rc = jrnl_zero(dom, j->npages, j->head);
+	/* Not zero: with that a record cut off by a crash still has an LSN in
+	 * page 0 that can be told from an old one */
 	if (rc == ADVFS_E_OK && j->head != 0)
-		rc = advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, 0, zero);
+		rc = jrnl_filler(dom, 0, first);
 	return rc == ADVFS_E_OK ? advfs_dom_commit(dom) : rc;
 }
 
@@ -1264,7 +1589,7 @@ reset_clean(advfs_dom_t *dom, const advfs_jrnl_t *j)
 	if (ADVFS_R32(pg.hdr.pgType) == ADVFS_PGT_FTXLOG &&
 	    ADVFS_R16(pg.hdr.pgSafe) == ADVFS_LOG_DIRTY &&
 	    (int16_t)ADVFS_R16((uint16_t)pg.hdr.curLastRec) == -1) {
-		if (j->marker_lsn > j->highest)
+		if (lsn == j->marker_lsn + 1U)
 			lsn = j->marker_lsn;
 	} else {
 		if (j->nvalid + j->ntorn + j->njunk == 0)
@@ -1277,7 +1602,7 @@ reset_clean(advfs_dom_t *dom, const advfs_jrnl_t *j)
 	if (rc == ADVFS_E_OK)
 		rc = jrnl_zero(dom, j->npages, 0);
 	if (rc == ADVFS_E_OK)
-		rc = jrnl_mark(dom, lsn >= JRNL_LSN_RESTART ? 1U : lsn,
+		rc = jrnl_mark(dom, lsn >= ADVFS_LOG_LSN_LIMIT ? 1U : lsn,
 		    false);
 	return rc == ADVFS_E_OK ? advfs_dom_commit(dom) : rc;
 }
@@ -1323,7 +1648,7 @@ apply_one(advfs_dom_t *dom, const advfs_jrec_t *r, bool undo,
 	res->nfail++;
 	if (log != NULL)
 		fprintf(log, "journal: the %s record at LSN %u cannot be "
-		    "%s (error %d)\n", advfs_jrnl_agent(r->agent), r->lsn,
+		    "%s (error %d)\n", advfs_jrnl_agent(r->agent), r->num,
 		    undo ? "undone" : "replayed", rc);
 	return false;
 }
@@ -1641,7 +1966,8 @@ advfs_jrnl_print(const advfs_jrnl_t *j, FILE *out)
 		if (!x->committed)
 			fprintf(out, ", not committed\n");
 		else
-			fprintf(out, ", commit lsn %u%s\n", x->commit_lsn,
+			fprintf(out, ", commit lsn %u%s\n",
+			    x->commit_lsn - j->bias,
 			    !j->clean && x->commit_lsn > j->stable_lsn ?
 			    ", to replay" : "");
 		for (r = x->first; r < x->first + x->nrec; r++) {
@@ -1649,7 +1975,7 @@ advfs_jrnl_print(const advfs_jrnl_t *j, FILE *out)
 
 			advfs_jrec_str(rec, buf, sizeof(buf));
 			fprintf(out, "  lsn %-8u page %-4u %-4s %-15s %s\n",
-			    rec->lsn, rec->page, rec->agent == 0 ? "" :
+			    rec->num, rec->page, rec->agent == 0 ? "" :
 			    rec->redo ? "redo" : "undo",
 			    advfs_jrnl_agent(rec->agent), buf);
 		}

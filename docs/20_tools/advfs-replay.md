@@ -21,7 +21,7 @@ tool is for looking at the journal, or for replaying and nothing else.
 
 | Command | What it does |
 |---------|--------------|
-| `scan` | The pages of the log with their LSN, how many pages are damaged, and how many transactions a mount would replay.  It also exits with 1 if the journal has to be replayed and has damaged pages (the last line ends with `, but not with damaged pages`), or if a transaction that has to be replayed is not complete (`log: a transaction is not complete, so it cannot be replayed`). |
+| `scan` | The pages of the log with their LSN, how many pages are damaged, and how many transactions a mount would replay.  It also exits with 1 if the journal has to be replayed and has damaged pages (the last line ends with `, but not with damaged pages`), or if a transaction that has to be replayed is not complete (`log: a transaction is not complete, so it cannot be replayed`).  It marks pages that do not count with `old`, see [which records are of the last mount](#which-records-are-of-the-last-mount). |
 | `dump` | All records, by transaction. |
 | `verify` | Look for pages that cannot be read, pages that are not those of a journal, pages with a damaged end (trailer), missing pages that are needed, and incomplete transactions that are needed. |
 | `replay` | Replay the journal and [empty it](#the-journal-is-emptied).  See also [Deleted files](#deleted-files). |
@@ -72,9 +72,12 @@ transaction that has to be replayed ends at `n`, it says
 `replay`, `fsck_advfs -p` and `fsck_advfs -y` empty the journal after they
 have written a replay or a repair, also when `-p` writes only the replayed
 journal.  This way a later recovery cannot replay the old records over what is
-newer.  The marker of a clean journal is written first, then the pages behind
-it are zeroed, and then the marker is written for the last time.  `scan` then
-says `log: <n> pages without a record, log is clean`.  The LSNs go on from
+newer.  First page 0 gets the marker of a clean journal, if it has none.  Then
+the pages behind it are zeroed, and then the marker is written for the last
+time.  `scan` then
+says `log: <n> pages without a record, log is clean`.  The marker that is written
+last says that all other pages are zero (`ADVFS_LOG_MARK_ZEROED` in
+[`include/advfs/ods_log.h`](../../include/advfs/ods_log.h)).  The LSNs go on from
 where they were.  If the next one would be `0xE0000000` or more, an emptied
 journal starts again with 1.  With [deleted files](#deleted-files) the journal
 is emptied in another way.
@@ -104,10 +107,30 @@ A file that was deleted while it was in use has link count 0 and no directory
 in its attributes.  The Linux module looks for such files only when it replays
 the journal.  So if `replay` finds any, it does not mark the journal clean.  It
 adds an empty transaction behind the newest record, writes it together with the
-replay, and then zeroes all other pages.  It does not do this if the newest
-LSN is 4294967294 or 4294967295: then the journal is marked clean, the next
-mount does not look for these files, and only `fsck_advfs -p` or `-y` frees
-them.  `replay` prints this in place of `log is clean`:
+replay, and then zeroes all other pages.  The journal stays one to replay.
+
+The transaction gets the next LSN and the next page.  If the next LSN is 0 or
+one of the 15 in front of it, the transaction gets LSN 1, and its page moves on
+by as many pages as LSNs were left out, around the end of the journal if need
+be.  If page 0 would then have LSN 0 in this round, the transaction goes to
+page 0.
+
+The journal can still have old records, which could seem to continue the
+transaction.  So `replay` first fills some pages: the 224 behind the page of the
+transaction, and page 0.  If the transaction goes to page 0 instead of its page,
+that page is filled too.  A filled page has no record.  It has the header of a
+journal page that is not safe to use, and at the start of each sector the LSN
+that the page would have in the round before this one.  So a crash in the middle
+of a later write cannot make one page out of two.  Pages that have a record with
+this LSN, and pages that do not look like a page of a journal, are left.  So are
+pages of zeros, except page 0.  Page 0 is also left if that LSN would be 0.  The
+filled pages are written and flushed before the transaction.
+
+After the replay is written, all pages but page 0 and that of the transaction
+are zeroed.  If the transaction is not in page 0, page 0 then gets a page
+without a record, with the LSN that it has in the round of the transaction.
+
+`replay` prints this in place of `log is clean`:
 
 ```
 $ advfs-replay o.img replay
@@ -134,7 +157,8 @@ A crash can leave pages of the journal unwritten.  Behind the last checkpoint,
 the journal ends in front of the first missing page, and what comes after it is
 dropped.  A crash leaves such a gap only near the end.  If the missing page is
 more than 256 pages before the newest record, the journal is damaged and cannot
-be replayed.  `scan` and `verify` report this and exit with 1.
+be replayed.  The same is so if the newest records have no end of a transaction
+for more than 256 pages.  `scan` and `verify` report this and exit with 1.
 
 Some changes take more than one transaction.  The commit records in the middle
 of such a group are marked.  The journal does not end at a marked record, but
@@ -142,6 +166,56 @@ at the newest unmarked one before it, so that the group is replayed as a whole
 or not at all.  If there is no unmarked one, the journal ends at the newest
 marked one without a gap in front of it.  Then blocks can be left in use that
 no file has, which `fsck_advfs` reports as leaks.
+
+A commit record can have more words than the tools know.  It is used like any
+other, and the further words are ignored.
+
+## Which records are of the last mount
+
+Older kernel modules start every mount in page 0 and leave the records of
+earlier mounts in the pages behind.  Each page from page 0 on has the next LSN.
+The LSN has 32 bits, and these modules let it wrap around.  So an old record can
+have a higher LSN than a new one.
+
+If the journal is not clean, the tools take n, the LSN of page 0.  If page 0 has
+no whole record, n is the latest LSN at the start of its sectors.  Sectors with
+0 there do not count.  This n is used only if page 0 has the type of a journal
+page, its LSNs are close to each other, and the LSN of some record is close to
+n.  Close means within 131072.
+
+The tools then look at the records with an LSN close to n.  Let N be the number
+of pages of the journal.  A record in page p with LSN n + a fits if a - p is a
+multiple of N.  The journal has wrapped LSNs if it has LSNs below `0x10000000`
+and LSNs from `0xF0000000` on.  Then a - p must also not be above 0.
+
+- If no record fits, page 0 is the torn first write of a mount.  All records are
+  old.
+- Else the fitting record with the highest a is the newest.  All records that do
+  not fit, or are not close to n, are ignored.
+- But if that a is below -1, the records can fit by chance.  Then the record
+  with the highest a of all that are close to n is the newest, and none is
+  ignored.
+
+If n is not known, the highest LSN is the newest.  But with wrapped LSNs, all
+records must be of one round and the one before it.  If they are not, nothing
+tells which ones are the newest.  The journal cannot be replayed, and `scan`
+says that a page that is needed is missing.
+
+If all records are old, what they have changed is in its place.  Nothing is
+replayed, but `replay` still looks for [deleted files](#deleted-files).  `scan`
+and `dump` say:
+
+```
+All records are from before the last mount or unmount, and none is needed.
+```
+
+They say the same if no page has a record and page 0 is not all zeros, unless
+page 0 does not look like a page of a journal.  With more than 225
+pages written in part and no record, the journal cannot be replayed instead.
+
+`scan` shows a whole record that is ignored as `page <p> lsn <n> old`.  If all
+records are old, it shows all of them so.  Its count of pages `with records`
+includes these pages.
 
 ## Examples
 
@@ -204,6 +278,12 @@ version 5.  The exit status is 1.
   then exits with 1.
 - `replay` is refused while another program is changing the volume:
   `<volume>: another program is changing it`.
+- `replay` also leaves the old records, with `it has a page with other data`,
+  if a crash cut off the first write to a page that was zero before, so that its
+  first sector is zero and others are not.  This is harmless.
+- The tools do not tell a marker of a clean journal that a crash has cut off
+  from a torn write of records.  Old records that fit its LSN are then taken for
+  new ones.
 - A journal that cannot be replayed is not touched.  `fsck_advfs -y` can drop
   it.
 - `scan`, `dump` and `verify` do not say that a volume of the domain was not

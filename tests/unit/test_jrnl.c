@@ -126,12 +126,18 @@ links(advfs_dom_t *dom, uint32_t val)
 	return ADVFS_R32(st->advfs_st_nlink);
 }
 
+/* Records before the next ones that may not be on the disk */
+static uint32_t unflushed;
+/* Words that a later version could add to a commit record */
+static uint32_t more_words;
+
 /* A record that sets the link count, and the commit record behind it */
 static int
 log_links(advfs_dom_t *dom, uint32_t page, uint32_t lsn, uint32_t val)
 {
 	uint32_t w[2U + sizeof(struct ftx_stat_rec) / 4U];
-	uint32_t c[6] = { 0, 1, ADVFS_W32(7), 0xffffffffU };
+	uint32_t c[10] = { 0, 1, ADVFS_W32(7), 0xffffffffU, 0, 0, 0,
+	    0x12345678U, 0xffffffffU, 1 };
 	struct ftx_stat_rec s;
 	int rc;
 
@@ -145,10 +151,11 @@ log_links(advfs_dom_t *dom, uint32_t page, uint32_t lsn, uint32_t val)
 	w[0] = ADVFS_W32(FTA_FS_UPDATE_V1);
 	w[1] = ADVFS_W32(1);
 	memcpy(&w[2], &s, sizeof(s));
-	c[4] = ADVFS_W32(lsn - 1U);
+	c[4] = ADVFS_W32(lsn - 1U - unflushed);
 	c[5] = ADVFS_W32(lsn);
 	rc = log_page(dom, page, lsn, w, sizeof(w) / 4U);
-	return rc | log_page(dom, (page + 1U) % NLOG, lsn + 1U, c, 6);
+	return rc | log_page(dom, (page + 1U) % NLOG, lsn + 1U, c,
+	    more_words > 0 ? 7U + more_words : 6U);
 }
 
 /* Records in pages 1 to 7 and then 0, the one there has the LSN first + 7 */
@@ -251,32 +258,49 @@ begin(void)
 	record = true;
 }
 
-/* Replay a journal whose pages 1 to 0 have LSNs from first on, repair, and
- * crash at each step, and at the first write of the next mount */
+/* The next mount does not start in page 0.  Its records are on the disk up to
+ * the end of the journal, and a crash cuts off the first write to page 0. */
 static void
-repair(advfs_dom_t *dom, uint32_t first, bool orphans)
+go_on(advfs_dom_t *dom, uint32_t page, uint32_t lsn)
+{
+	uint32_t val = NEW;
+
+	reopen(dom);
+	for (; page + 1U < NLOG; page += 2, lsn += 2) {
+		val = LATER + page;
+		CHECK(log_links(dom, page, lsn, val) == ADVFS_E_OK);
+	}
+	CHECK(advfs_dom_commit(dom) == ADVFS_E_OK);
+	begin();
+	CHECK(log_links(dom, page % NLOG, lsn, LATER) == ADVFS_E_OK);
+	CHECK(advfs_dom_commit(dom) == ADVFS_E_OK);
+	crashes(dom, val, LATER, UINT32_MAX, true);
+	CHECK(recover(dom, true) == LATER);
+}
+
+/*
+ * Replay the journal that is on the disk, repair, and crash at each step, and
+ * at the first write of the next mount.  lsn is the one that is expected at the
+ * end, in page at.
+ */
+static void
+drain(advfs_dom_t *dom, uint32_t ntxn, bool kept, uint32_t at, uint32_t lsn)
 {
 	static const uint8_t zero[ADVFS_PGSZ];
-	uint32_t p, lsn, settled, last = first + NLOG - 1U, val, at;
-	bool kept = orphans && last < UINT32_MAX - 1U;
+	/* advfs-replay repairs nothing */
+	uint32_t val = kept ? NEW : REPAIRED, p, settled;
 	advfs_log_pg_t pg;
 	advfs_replay_t rr;
 	advfs_jrnl_t j;
 
-	printf("== the LSNs start at %u%s\n", first,
-	    orphans ? ", with deleted files" : "");
-	fill(dom, first);
 	CHECK(advfs_jrnl_load(dom, &j, false) == ADVFS_E_OK);
-	CHECK(!j.clean && !j.lost && j.head == 0);
-	CHECK(j.highest == last);
+	CHECK(!j.clean && !j.lost && j.stale == (ntxn == 0));
 	begin();
 	CHECK(advfs_jrnl_replay(dom, &j, 0, &rr, stdout) == ADVFS_E_OK);
-	CHECK((orphans ? advfs_jrnl_keep(dom, &j) :
+	CHECK((kept ? advfs_jrnl_keep(dom, &j) :
 	    advfs_jrnl_clear(dom, &j)) == ADVFS_E_OK);
 	advfs_jrnl_free(&j);
-	CHECK(rr.ntxn == 1 && links(dom, 0) == NEW);
-	/* advfs-replay repairs nothing */
-	val = kept ? NEW : REPAIRED;
+	CHECK(rr.ntxn == ntxn && links(dom, 0) == NEW);
 	CHECK(links(dom, val) == val);
 	CHECK(advfs_dom_commit(dom) == ADVFS_E_OK);
 	settled = nwr;
@@ -284,20 +308,28 @@ repair(advfs_dom_t *dom, uint32_t first, bool orphans)
 	crashes(dom, NEW, val, settled, kept);
 
 	/* What is left */
-	at = kept ? 1U : 0;
 	for (p = 0; p < NLOG; p++) {
+		if (p == 0 && at != 0 && lsn != at) {
+			/* A page without a record */
+			memcpy(&pg, disk + LOG * ADVFS_PGSZ, sizeof(pg));
+			CHECK(ADVFS_R32(pg.hdr.thisPageLSN.num) == lsn - at);
+			CHECK(ADVFS_R16(pg.hdr.pgSafe) == ADVFS_LOG_DIRTY &&
+			    pg.hdr.curLastRec == 0);
+			continue;
+		}
 		CHECK(p == at || memcmp(disk + (LOG + p) * ADVFS_PGSZ, zero,
 		    sizeof(zero)) == 0);
 	}
 	memcpy(&pg, disk + (LOG + at) * ADVFS_PGSZ, sizeof(pg));
-	lsn = ADVFS_R32(pg.hdr.thisPageLSN.num);
+	CHECK(ADVFS_R32(pg.hdr.thisPageLSN.num) == lsn);
 	if (kept) {
-		CHECK(lsn == last + 1U);
 		CHECK(recover(dom, true) == NEW);
+		if (lsn < 0U - 4U * NLOG)
+			go_on(dom, at + 1U, lsn + 1U);
 		return;
 	}
-	CHECK(lsn == (last >= 0xDFFFFFFFU ? 1U : last + 1U));
 	CHECK(ADVFS_R16(pg.hdr.pgSafe) == ADVFS_LOG_DIRTY);
+	CHECK(ADVFS_R32(pg.hdr.firstLogRec.lsn.num) == ADVFS_LOG_MARK_ZEROED);
 
 	/* The next mount writes its first records over that page */
 	begin();
@@ -305,6 +337,204 @@ repair(advfs_dom_t *dom, uint32_t first, bool orphans)
 	CHECK(advfs_dom_commit(dom) == ADVFS_E_OK);
 	crashes(dom, REPAIRED, LATER, UINT32_MAX, false);
 	CHECK(recover(dom, false) == LATER);
+}
+
+/* A journal whose pages 1 to 0 have LSNs from first on */
+static void
+repair(advfs_dom_t *dom, uint32_t first, bool orphans)
+{
+	uint32_t lsn = first + NLOG, skip = 1U - lsn, at = 1;
+
+	printf("== the LSNs start at %u%s\n", first,
+	    orphans ? ", with deleted files" : "");
+	fill(dom, first);
+	if (!orphans) {
+		at = 0;
+		if (lsn == 0 || lsn > ADVFS_LOG_LSN_LIMIT - 1U)
+			lsn = 1;
+	} else if (skip <= 16U) {
+		at = (at + skip) % NLOG;
+		lsn = 1;
+		/* Page 0 cannot have LSN 0 */
+		if (at == lsn)
+			at = 0;
+	}
+	drain(dom, 1, orphans, at, lsn);
+}
+
+/* Page 0 as a crash leaves it that cuts off the write of a record with this
+ * LSN: what was there is in the other sectors */
+static void
+tear(advfs_dom_t *dom, uint32_t lsn, uint32_t mask)
+{
+	uint32_t w[2] = { ADVFS_W32(FTA_FS_UPDATE_V1), ADVFS_W32(1) }, s;
+	uint8_t old[ADVFS_PGSZ], new[ADVFS_PGSZ];
+
+	CHECK(advfs_rsv_read(dom, 1, ADVFS_RSV_LOG, 0, old) == ADVFS_E_OK);
+	CHECK(log_page(dom, 0, lsn, w, 2) == ADVFS_E_OK);
+	CHECK(advfs_rsv_read(dom, 1, ADVFS_RSV_LOG, 0, new) == ADVFS_E_OK);
+	for (s = 0; s < SECS; s++) {
+		if (mask & (1U << s))
+			memcpy(old + s * ADVFS_BS_BLKSIZE,
+			    new + s * ADVFS_BS_BLKSIZE, ADVFS_BS_BLKSIZE);
+	}
+	CHECK(advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, 0, old) == ADVFS_E_OK);
+}
+
+/* An empty journal, and the value that all of the old ones have set */
+static void
+blank(advfs_dom_t *dom, uint32_t val)
+{
+	memcpy(disk, start, sizeof(disk));
+	reopen(dom);
+	CHECK(links(dom, val) == val);
+}
+
+static void
+ready(advfs_dom_t *dom)
+{
+	CHECK(advfs_dom_commit(dom) == ADVFS_E_OK);
+	reopen(dom);
+}
+
+/* The first write after a mount is torn, and an older module has left all
+ * records of the mount before, which start with lsn in page 0 */
+static void
+stale(advfs_dom_t *dom, uint32_t lsn, uint32_t x, uint32_t mask, bool kept)
+{
+	uint32_t p, next = kept || x + 1U < ADVFS_LOG_LSN_LIMIT ? x + 1U : 1U;
+
+	printf("== old records from %u, and a torn page 0 with %u%s\n", lsn, x,
+	    kept ? ", with deleted files" : "");
+	blank(dom, NEW);
+	for (p = 0; p < NLOG; p += 2)
+		CHECK(log_links(dom, p, lsn + p, OLD + p) == ADVFS_E_OK);
+	tear(dom, x, mask);
+	ready(dom);
+	drain(dom, 0, kept, kept ? 1 : 0, next);
+}
+
+/*
+ * The LSNs have wrapped around, and the last write went from the end of the
+ * journal to its start.  It has not got to page 0, but to the two behind it.
+ * What they have is not complete, and must not become it later.
+ */
+static void
+rest_behind(advfs_dom_t *dom, bool kept)
+{
+	uint32_t s = 0U - 7U, p;
+
+	printf("== a write that has not got to page 0%s\n",
+	    kept ? ", with deleted files" : "");
+	blank(dom, OLD);
+	for (p = 0; p < NLOG; p += 2)
+		CHECK(log_links(dom, p, s + p, p == 6 ? NEW : OLD) ==
+		    ADVFS_E_OK);
+	unflushed = 1;
+	CHECK(log_links(dom, 1, s + NLOG + 1U, OLD) == ADVFS_E_OK);
+	unflushed = 0;
+	CHECK(log_links(dom, 3, s + 3U, OLD) == ADVFS_E_OK);
+	CHECK(log_links(dom, 4, s + 4U, OLD) == ADVFS_E_OK);
+	ready(dom);
+	/* With such LSNs they look like very old ones, and are forgotten */
+	drain(dom, 1, kept, 0, kept ? 1 : s + NLOG + 3U);
+}
+
+/*
+ * The last LSNs, and page 0 is torn.  The next record is so near to the end of
+ * the LSNs that it gets 1.  The last pages are from the round before.
+ */
+static void
+torn_at_end(advfs_dom_t *dom, bool kept)
+{
+	uint32_t s = 0U - 5U;
+
+	printf("== page 0 is torn when the LSNs end%s\n",
+	    kept ? ", with deleted files" : "");
+	blank(dom, OLD);
+	CHECK(log_links(dom, 6, s - NLOG + 6U, OLD) == ADVFS_E_OK);
+	CHECK(log_links(dom, 0, s, OLD) == ADVFS_E_OK);
+	CHECK(log_links(dom, 1, s + 1U, OLD) == ADVFS_E_OK);
+	CHECK(log_links(dom, 3, s + 3U, NEW) == ADVFS_E_OK);
+	tear(dom, s + NLOG, 0xff00);
+	ready(dom);
+	drain(dom, 1, kept, kept ? 6 : 0, 1);
+}
+
+/*
+ * As before, but all of the last mount has high LSNs, and one page is from the
+ * round after 1.  The new record goes on with the high ones.
+ */
+static void
+rest_low(advfs_dom_t *dom)
+{
+	uint32_t s = 0U - 100U, p;
+
+	printf("== an old page that would continue the new record\n");
+	blank(dom, OLD);
+	for (p = 0; p < NLOG; p += 2)
+		CHECK(log_links(dom, p, s + p, p == 6 ? NEW : OLD) ==
+		    ADVFS_E_OK);
+	CHECK(log_links(dom, 1, 2, OLD) == ADVFS_E_OK);
+	CHECK(log_links(dom, 3, s + 3U, OLD) == ADVFS_E_OK);
+	CHECK(log_links(dom, 4, s + 4U, OLD) == ADVFS_E_OK);
+	ready(dom);
+	drain(dom, 1, true, 0, s + NLOG);
+}
+
+/*
+ * An older module writes all of the marker, not only its first sector.  If a
+ * crash cuts that off, page 0 can as well be a torn record.  The records in
+ * front of it do not go on up to it, so nothing is forgotten, and they are
+ * replayed.  What they have changed is in its place, so that does no harm.
+ */
+static void
+torn_marker(advfs_dom_t *dom, uint32_t s, bool kept)
+{
+	uint8_t page[ADVFS_PGSZ];
+	uint32_t p;
+
+	printf("== a marker of an older module is torn, LSN %u%s\n", s,
+	    kept ? ", with deleted files" : "");
+	blank(dom, NEW);
+	for (p = 0; p < NLOG; p += 2)
+		CHECK(log_links(dom, p, s + p, p == 6 ? NEW : OLD) ==
+		    ADVFS_E_OK);
+	CHECK(advfs_rsv_read(dom, 1, ADVFS_RSV_LOG, 0, page) == ADVFS_E_OK);
+	memset(page + 5U * ADVFS_BS_BLKSIZE, 0, 3U * ADVFS_BS_BLKSIZE);
+	CHECK(advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, 0, page) == ADVFS_E_OK);
+	ready(dom);
+	drain(dom, 1, kept, 0, s + NLOG);
+}
+
+/* The LSNs have wrapped around, and nothing tells which records are new */
+static void
+no_order(advfs_dom_t *dom)
+{
+	static const uint8_t zero[ADVFS_PGSZ];
+	advfs_replay_t rr;
+	advfs_jrnl_t j;
+
+	printf("== without page 0\n");
+	blank(dom, NEW);
+	CHECK(log_links(dom, 1, 1, OLD) == ADVFS_E_OK);
+	CHECK(log_links(dom, 4, 0U - 100U, OLD) == ADVFS_E_OK);
+	CHECK(advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, 0, zero) == ADVFS_E_OK);
+	ready(dom);
+	CHECK(advfs_jrnl_load(dom, &j, false) == ADVFS_E_OK);
+	CHECK(j.lost && !j.clean && !j.empty);
+	CHECK(advfs_jrnl_replay(dom, &j, 0, &rr, NULL) == ADVFS_E_CORRUPT);
+	advfs_jrnl_free(&j);
+	CHECK(dom->nchanged == 0);
+	/* With a marker nobody has to know */
+	CHECK(advfs_jrnl_load(dom, &j, false) == ADVFS_E_OK);
+	CHECK(advfs_jrnl_clear(dom, &j) == ADVFS_E_OK);
+	advfs_jrnl_free(&j);
+	ready(dom);
+	CHECK(advfs_jrnl_load(dom, &j, false) == ADVFS_E_OK);
+	CHECK(!j.lost && j.clean);
+	advfs_jrnl_free(&j);
+	CHECK(recover(dom, false) == NEW);
 }
 
 /* A clean journal of an older module: the marker is behind the records, or in
@@ -371,8 +601,9 @@ int
 main(void)
 {
 	/* An empty journal with a high LSN starts again with 1 */
-	static const uint32_t firsts[] = { 1000, 0xDFFFFFF7U, 0xDFFFFFF8U,
-	    0xE0000010U, 0xFFFFFFF6U, 0xFFFFFFF7U };
+	static const uint32_t firsts[] = { 2, 1000, 0xDFFFFFF7U, 0xDFFFFFF8U,
+	    0xE0000010U, 0xFFFFFFE4U, 0xFFFFFFF6U, 0xFFFFFFF7U, 0xFFFFFFF8U,
+	    0xFFFFFFF9U, 0xFFFFFFFAU, 0xFFFFFFFCU, 0xFFFFFFFEU };
 	static char path[] = IMAGES_DIR "/clean_8m.img";
 	char *const paths[] = { path };
 	advfs_io_ops_t io;
@@ -403,6 +634,21 @@ main(void)
 
 	for (i = 0; i < 2U * sizeof(firsts) / sizeof(firsts[0]); i++)
 		repair(&dom, firsts[i / 2U], i % 2U != 0);
+	for (i = 0; i < 2; i++) {
+		stale(&dom, 1000, 1500, 0xffff & ~2U, i != 0);
+		stale(&dom, 1000, 1500, 0x5555, i != 0);
+		stale(&dom, 0xDFFFFF00U, 0xE0000101U, 0xff, i != 0);
+		stale(&dom, 0U - 5U, 100, 0xff00, i != 0);
+		rest_behind(&dom, i != 0);
+		torn_at_end(&dom, i != 0);
+		torn_marker(&dom, 1000, i != 0);
+		torn_marker(&dom, 0xD0000000U, i != 0);
+	}
+	printf("== commit records with more words\n");
+	for (more_words = 3; more_words > 0; more_words--)
+		repair(&dom, 1000, more_words == 2);
+	rest_low(&dom);
+	no_order(&dom);
 	old_marker(&dom, false);
 	old_marker(&dom, true);
 	other_data(&dom);
