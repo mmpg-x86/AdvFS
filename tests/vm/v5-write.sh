@@ -313,6 +313,49 @@ quiet() {	# block size
 	check "quiet $1, mounted again"
 }
 
+# Other contents of the device since it got read-only, as after going back to a
+# snapshot: then what is in memory does not fit, and it must not get writable
+changed() {	# block size
+	local old=$W/old.img how
+	mkfs $1
+	mnt rw || { fail "changed $1: no mount"; return; }
+	echo one > $M/one
+	umount $M
+	cp $I $old
+	for how in "rw first" "ro first"; do
+		mnt rw || { fail "changed $1, $how: no mount"; return; }
+		echo two > $M/two
+		if [ "$how" = "ro first" ]; then
+			umount $M
+			mnt ro || { fail "changed $1, $how: no mount"; return; }
+		else
+			mount -o remount,ro $M || fail "changed $1, $how: remount,ro"
+		fi
+		dd if=$old of=$I bs=1M conv=notrunc,nocreat 2>/dev/null
+		mount -i -o remount,rw,experimental $M 2>/dev/null &&
+		    fail "changed $1, $how: writable"
+		dmesg | tail -n 5 | grep -q 'changed since the mount' ||
+		    fail "changed $1, $how: no message"
+		umount $M
+		cmp $I $old || fail "changed $1, $how: written"
+		mnt rw && [ "$(ls $M)" = one ] ||
+		    fail "changed $1, $how: no mount after it"
+		umount $M
+		check "changed $1, $how"
+		cp $I $old
+	done
+	# Only the header, as after a repair
+	mnt ro
+	spoil 131088
+	mount -i -o remount,rw,experimental $M 2>/dev/null &&
+	    fail "changed $1: writable with another header"
+	spoil 131088
+	mount -i -o remount,rw,experimental $M ||
+	    fail "changed $1: not writable with the right header"
+	umount $M
+	rm $old
+}
+
 # The volume without its journal
 nolog() {	# block size
 	local at n
@@ -711,6 +754,7 @@ for bs in 4 16 64; do
 	check "$bs: new"
 	mounts $bs
 	[ $bs != 4 ] || quiet $bs
+	changed $bs
 	later $bs
 	moved $bs 1
 	moved $bs 3

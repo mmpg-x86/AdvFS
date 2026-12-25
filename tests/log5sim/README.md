@@ -53,6 +53,9 @@ refused if anything on the disk says that the segment was durable, and otherwise
 the log ends in front of it. That can only be so for as many segments at the end
 as can be under way at a time.
 
+In half of the histories of `ksim`, a part of the blocks is on a second volume with a
+cache of its own. `sim` has one volume.
+
 In `ksim`, some histories have only 12 blocks, so that a block is freed and used
 again while segments with its older contents are still under way.
 
@@ -78,8 +81,7 @@ one that succeeds. Now and then the filesystem is shut down, and the next mount
 has to go on from there.
 
 It does not see what depends on the memory model of the processor, or a missing
-wake-up. Nor does it see a missing flush of another volume, as there is only one,
-or a record for a block outside the volume, as nothing writes one.
+wake-up. Nor does it see a record for a block outside the volume, as nothing writes one.
 
 ## Rules that the design did not have
 
@@ -115,7 +117,7 @@ comes from writing the model, and the last three from reviews.
 
 ## Limits
 
-There is one volume, one open batch, and blocks of 4 KiB. In `sim` there is one
+There is one open batch, and blocks of 4 KiB. In `sim` there is one
 thread, anchors are written while nothing else begins, no write fails, and blocks
 are not carried forward. There is no fast commit. The unit is never smaller
 than a physical sector of the drive. The module checks that at a mount.

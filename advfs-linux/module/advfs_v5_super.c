@@ -15,6 +15,8 @@
 
 #include "advfs_v5.h"
 
+#define HDR_BUF	4096	/* for the largest sectors */
+
 /* ------------------------------------------------------------------ */
 /* Volumes                                                            */
 /* ------------------------------------------------------------------ */
@@ -1044,6 +1046,26 @@ static int v5_begin_write(struct super_block *sb)
 	return err ? err : advfs_v5_finish_work(sb);
 }
 
+/* Nothing was written since this mount got read-only, so the header must be what it
+ * was. What fsck repairs changes it. Not from the cache of the device. */
+static int v5_same_hdr(struct super_block *sb, struct v5_vol *vol)
+{
+	void *buf = kmalloc(HDR_BUF, GFP_KERNEL);
+	int err;
+
+	if (!buf)
+		return -ENOMEM;
+	err = bdev_rw_virt(vol->bdev, ADVFS5_HDR_POS >> SECTOR_SHIFT, buf,
+	    HDR_BUF, REQ_OP_READ);
+	if (!err && memcmp(buf, &V5_SB(sb)->hdr, sizeof(advfs5_hdr_t))) {
+		advfs_err(sb, "volume %u was changed since the mount, unmount it and mount it again\n",
+		    vol->vd);
+		err = -ESTALE;
+	}
+	kfree(buf);
+	return err;
+}
+
 /* The first time that a read-only mount gets writable. After an error it can be
  * tried again. */
 static int v5_get_writable(struct super_block *sb)
@@ -1051,6 +1073,8 @@ static int v5_get_writable(struct super_block *sb)
 	struct v5_sb *vs = V5_SB(sb);
 	int err = v5_may_write(sb);
 
+	if (!err)
+		err = v5_same_hdr(sb, vs->vol[1]);
 	if (!err)
 		err = vs->log.read_only ? advfs_log5_make_writable(&vs->log) :
 		    advfs_log5_go_on(&vs->log);
@@ -1263,8 +1287,10 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 		errorf(fc, "the journal has failed, unmount it and mount it again");
 		return -EROFS;
 	}
-	if (vs->txn)
-		return advfs_v5_go_on(sb);
+	if (vs->txn) {
+		err = v5_same_hdr(sb, vs->vol[1]);
+		return err ? err : advfs_v5_go_on(sb);
+	}
 	if (!vs->experimental) {
 		errorf(fc, "writing version 5 is not finished, the mount option experimental lets you try it");
 		return -EROFS;

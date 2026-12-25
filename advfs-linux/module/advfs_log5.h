@@ -41,6 +41,15 @@ struct advfs_log5_seg {
 	uint32_t		nr_blk;
 };
 
+/* What the log on the device was when this mount has seen or written it last. Kept
+ * while nothing is written. */
+struct advfs_log5_mark {
+	uint64_t	generation, epoch;	/* of the anchors */
+	uint64_t	tried;			/* to write this generation */
+	uint64_t	seq, txn;		/* of the last segment */
+	uint32_t	crc;
+};
+
 struct advfs_log5 {
 	struct advfs_sb_info	*sbi;
 	uint32_t		blk_size;
@@ -85,6 +94,7 @@ struct advfs_log5 {
 	bool			read_only;	/* the blocks of the log are
 						 * only in memory */
 	bool			quiet;		/* see advfs_log5_quiet() */
+	struct advfs_log5_mark	mark;		/* with one of these two */
 };
 
 /* A block that a transaction has changed */

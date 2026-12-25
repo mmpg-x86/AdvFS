@@ -903,6 +903,24 @@ void log5_poll(struct log5 *l)
 	work_is_queued(&l->k);
 	if (rnd(4) == 0)
 		rewrite(l, rnd(NBLK));
+	/* mount -o remount,ro and then rw */
+	if (rnd(400) == 0 && !log5_failed(&l->k)) {
+		int err = advfs_log5_quiet(&l->k), id = io_write_count();
+
+		CHECK(!err || has_failed);
+		CHECK(err || (l->k.quiet && !l->k.nr_placed &&
+		    list_empty(&l->k.pinned)));
+		if (rnd(4) == 0)
+			alloc_fails = 1;
+		if (!err)
+			err = advfs_log5_go_on(&l->k);
+		if (err == -ENOMEM && !log5_failed(&l->k)) {
+			CHECK(io_write_count() == id);
+			err = advfs_log5_go_on(&l->k);
+		}
+		alloc_fails = 0;
+		CHECK(!err || (has_failed && log5_failed(&l->k)));
+	}
 	if (rnd(5000) == 0) {
 		trace("shutdown\n");
 		has_failed = true;

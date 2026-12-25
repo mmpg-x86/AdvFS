@@ -743,6 +743,35 @@ int advfs_log5_reclaim(struct advfs_log5 *l)
 	return err;
 }
 
+/* The log as it is on the device now. An error if that is not what the mount has seen
+ * there: then somebody else has written it, or has brought back older contents of the
+ * device, and what is in memory does not fit any more. */
+static int log5_scan_again(struct advfs_log5 *l, struct advfs5_log_scan *scan)
+{
+	struct advfs5_log_io io = { .read = log5_read, .ctx = l,
+		.buf_pages = READ_PAGES };
+	const struct advfs_log5_mark *m = &l->mark;
+	struct advfs5_log_geo g = l->geo;
+	enum advfs5_log_state state;
+
+	io.buf = kmalloc_array(READ_PAGES, ADVFS5_LOG_PGSZ, GFP_KERNEL);
+	if (!io.buf)
+		return -ENOMEM;
+	state = advfs5_log_scan(&io, &g, scan);
+	kfree(io.buf);
+	if (io.error)
+		return io.error;
+	if (state == ADVFS5_LOG_OK &&
+	    (scan->anchor.generation == m->generation ||
+	    scan->anchor.generation == m->tried) &&
+	    scan->anchor.epoch == m->epoch && scan->last.seq == m->seq &&
+	    scan->last.last_txn == m->txn && scan->last.crc == m->crc)
+		return 0;
+	pr_err("the device was changed since the mount, unmount it and mount it again\n",
+	    l->sbi->sb->s_id);
+	return -ESTALE;
+}
+
 int advfs_log5_quiet(struct advfs_log5 *l)
 {
 	int err;
@@ -757,6 +786,9 @@ int advfs_log5_quiet(struct advfs_log5 *l)
 	mutex_lock(&l->tail_lock);
 	mutex_lock(&l->lock);
 	err = log5_anchors(l, 0, true);
+	l->mark = (struct advfs_log5_mark){ .generation = l->run.generation,
+		.epoch = l->run.epoch, .seq = l->run.next_seq - 1,
+		.txn = l->run.durable_txn, .crc = l->run.prev_crc };
 	mutex_unlock(&l->lock);
 	mutex_unlock(&l->tail_lock);
 	l->quiet = !err;
@@ -765,10 +797,14 @@ int advfs_log5_quiet(struct advfs_log5 *l)
 
 int advfs_log5_go_on(struct advfs_log5 *l)
 {
+	struct advfs5_log_scan scan;
 	int err;
 
 	if (!l->quiet)
 		return 0;
+	err = log5_scan_again(l, &scan);
+	if (err)
+		return err;
 	mutex_lock(&l->tail_lock);
 	mutex_lock(&l->lock);
 	err = log5_anchors(l, 0, false);
@@ -1198,6 +1234,10 @@ static int log5_recover(struct advfs_log5 *l)
 	}
 	log5_replay_end(l, &rp, !err);
 	l->next_txn = scan.last.last_txn + 1;
+	l->mark = (struct advfs_log5_mark){
+		.generation = scan.anchor.generation,
+		.epoch = scan.anchor.epoch, .seq = scan.last.seq,
+		.txn = scan.last.last_txn, .crc = scan.last.crc };
 	if (!err && !l->read_only)
 		err = log5_begin(l, &scan, &a);
 	goto out;
@@ -1412,30 +1452,20 @@ static int log5_place_replayed(struct advfs_log5 *l)
 
 int advfs_log5_make_writable(struct advfs_log5 *l)
 {
-	struct advfs5_log_io io = { .read = log5_read, .ctx = l,
-		.buf_pages = READ_PAGES };
 	struct advfs5_log_anchor a;
 	struct advfs5_log_scan scan;
-	enum advfs5_log_state state;
 	int err, first;
 
 	if (!log5_right_sectors(l))
 		return -EINVAL;
-	io.buf = kmalloc_array(READ_PAGES, ADVFS5_LOG_PGSZ, GFP_KERNEL);
-	if (!io.buf)
-		return -ENOMEM;
+	err = log5_scan_again(l, &scan);
+	if (err)
+		return err;
 	/* The same as in log5_recover(), with blocks that are in memory */
-	state = advfs5_log_scan(&io, &l->geo, &scan);
-	kfree(io.buf);
-	if (io.error)
-		return io.error;
-	if (state != ADVFS5_LOG_OK ||
-	    scan.last.last_txn + 1 != l->next_txn) {
-		pr_err("the journal has changed since the mount\n",
-		    l->sbi->sb->s_id);
-		return -EIO;
-	}
 	first = advfs5_run_recover(&scan, &a);
+	/* Another try can find them, or one of them */
+	l->mark.generation = scan.anchor.generation;
+	l->mark.tried = a.generation;
 	if (blkdev_issue_flush(l->vol->bdev) ||
 	    log5_write_anchors(l, &l->geo, &a, first))
 		return -EIO;
