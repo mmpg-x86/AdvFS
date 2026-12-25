@@ -64,6 +64,23 @@ bool advfs5_hdrs_search(int fd, uint64_t size, uint64_t from,
 /* Whether each place that should have a good header of this generation has it */
 bool advfs5_hdrs_same(const advfs5_hdrs_t *hs);
 
+/* Whether a volume has version 5 */
+enum advfs5_kind {
+	ADVFS5_KIND_NO,		/* an older one, or nothing of ours */
+	ADVFS5_KIND_YES,
+	ADVFS5_KIND_UNSURE	/* it can be an older one: only to read */
+};
+
+/*
+ * Look at the first magic numbers of the header and of its copies, of a volume
+ * that can be damaged.  A superblock of version 4 with a right checksum counts:
+ * that is so until the last step of a change to version 5, and mkfs_advfs can
+ * have written it later.  Without one, each copy of a version 5 header and each
+ * place that cannot be read is a doubt.  The mark of a change that was not
+ * finished is no proof of version 4, as the copies lose it after the last step.
+ */
+enum advfs5_kind advfs5_hdrs_kind(int fd, uint64_t size);
+
 /* One line for each place, and what is wrong with it */
 void advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out);
 

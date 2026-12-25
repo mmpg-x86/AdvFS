@@ -2113,11 +2113,11 @@ static bool
 is_v5(const char *path)
 {
 	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-	bool unfinished, ret;
+	bool ret;
 
 	if (fd < 0)
 		return false;	/* advfs_dom_open() says why */
-	ret = advfs5_vol_is(fd, &unfinished);
+	ret = advfs5_vol_kind(fd) == ADVFS5_KIND_YES;
 	(void)close(fd);
 	return ret;
 }

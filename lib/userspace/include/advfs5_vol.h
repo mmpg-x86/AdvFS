@@ -31,13 +31,8 @@ typedef struct advfs5_vol {
 					 * known here: only to look at */
 } advfs5_vol_t;
 
-/*
- * Whether fd is a volume of version 5, also if its header is damaged.  A volume
- * whose change to version 5 was interrupted is none: *unfinished is set if its
- * old superblock is damaged and there is a copy with the mark of this.  The far
- * copy does not matter, as a volume of version 4 can have an old one there.
- */
-bool advfs5_vol_is(int fd, bool *unfinished);
+/* Whether fd is a volume of version 5, also if its header is damaged */
+enum advfs5_kind advfs5_vol_kind(int fd);
 
 /*
  * Open a volume or an image, and read its header and the copies.  Returns

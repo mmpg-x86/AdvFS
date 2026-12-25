@@ -1194,47 +1194,55 @@ vol_tru64(advfs_volume_t *v)
 }
 
 /*
- * Whether the volume has a newer version of the format.  A volume that is
- * changed to version 5 gets a copy of the new superblock first.  The old
- * superblock counts until the new one takes its place, and so does one that
- * mkfs_advfs has written later.  But if its first magic number is damaged,
- * then a copy tells that the volume can be one of version 5, unless it is
- * good and has the mark of a change that was not finished.
+ * Whether the volume has a newer version of the format, or can have one and is
+ * to be written.  A volume that is changed to version 5 gets copies of the new
+ * header first.  The old superblock counts until the new one takes its place,
+ * and so does one that mkfs_advfs has written later.  But if it is damaged,
+ * then nothing is written as long as anything can be left of version 5.
  */
 static bool
-vol_newer(advfs_volume_t *v)
+vol_newer(const advfs_dom_t *dom, advfs_volume_t *v)
 {
 	static const char *const newer = "this volume has version 5 of the "
 	    "format, or a newer one, which these tools do not know";
 	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
-	advfs_domain_root_t dr;
 	const char *what = newer;
-	bool unfinished;
+	enum advfs5_kind kind = ADVFS5_KIND_YES;
+	advfs_domain_root_t dr;
 
-	if (vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr, sizeof(dr)) != 0)
-		return false;
-	if (ADVFS_R32(dr.magic) == MSFS_MAGIC) {
-		/* A damaged version number does not fit to the checksum */
-		if (ADVFS_R32(dr.ods_version) <= LAST_VALID_FS_VERSION ||
-		    ADVFS_R32(dr.crc32c) != advfs_crc32c(&dr,
-		    offsetof(advfs_domain_root_t, crc32c)))
-			return false;
-	} else if (ADVFS_R32(dr.magic) != ADVFS_MAGIC_V5) {
-		if (!advfs5_vol_is(v->fd, &unfinished)) {
-			if (unfinished)
-				fprintf(stderr, "%s: the change of this volume "
-				    "to version 5 of the format was "
-				    "interrupted, it still has version 4\n",
-				    v->path);
-			return false;
-		}
-		what = "the superblock is damaged, and there is a copy of one "
-		    "of version 5: the volume has version 5 of the format, "
-		    "which these tools do not know, or version 4 and its "
-		    "change to version 5 was interrupted";
+	/* A version number that is only damaged does not fit to the checksum */
+	if (vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr, sizeof(dr)) != 0) {
+		memset(&dr, 0, sizeof(dr));
+		kind = advfs5_vol_kind(v->fd);
+	} else if (ADVFS_R32(dr.magic) != MSFS_MAGIC || ADVFS_R32(dr.crc32c) !=
+	    advfs_crc32c(&dr, offsetof(advfs_domain_root_t, crc32c))) {
+		kind = advfs5_vol_kind(v->fd);
+	} else if (ADVFS_R32(dr.ods_version) <= LAST_VALID_FS_VERSION) {
+		kind = ADVFS5_KIND_NO;
 	}
-	fprintf(stderr, "%s: %s; nothing was changed\n", v->path, what);
-	return true;
+	switch (kind) {
+	case ADVFS5_KIND_NO:
+		return false;
+	case ADVFS5_KIND_YES:
+		if (ADVFS_R32(dr.magic) != ADVFS_MAGIC_V5 &&
+		    ADVFS_R32(dr.magic) != MSFS_MAGIC)
+			what = "the superblock is damaged, and there is a copy "
+			    "of one of version 5: the volume has version 5 of "
+			    "the format, which these tools do not know, or "
+			    "version 4 and its change to version 5 was "
+			    "interrupted";
+		fprintf(stderr, "%s: %s; nothing was changed\n", v->path,
+		    what);
+		return true;
+	case ADVFS5_KIND_UNSURE:
+		break;
+	}
+	fprintf(stderr, "%s: the superblock is damaged, and there is a header "
+	    "of version 5 or a place for one that cannot be read: the volume "
+	    "can have version 5 of the format, or version 4%s\n",
+	    v->path, dom->rw ? "; nothing was changed" : ".  It is read as "
+	    "one of version 4, and must not be repaired");
+	return dom->rw;
 }
 
 static int
@@ -1301,7 +1309,7 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 	    ADVFS_PERM_HOLE_START : (uint32_t)(sz / ADVFS_PGSZ);
 	v->pgs = v->dev_pgs;
 	advfs_io_posix_init(&v->io, &v->fd);
-	if (vol_newer(v))
+	if (vol_newer(dom, v))
 		return ADVFS_E_BAD_VERSION;
 	return ADVFS_E_OK;
 }

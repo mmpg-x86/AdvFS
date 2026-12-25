@@ -18,35 +18,10 @@
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
 
-/* 0 if it cannot be read */
-static uint32_t
-magic_at(int fd, uint64_t pos, advfs5_hdr_t *h)
+enum advfs5_kind
+advfs5_vol_kind(int fd)
 {
-	advfs_io_ops_t io;
-
-	advfs_io_posix_init(&io, &fd);
-	return io.read(io.ctx, pos, h, sizeof(*h)) == 0 ?
-	    ADVFS_R32(h->magic) : 0;
-}
-
-bool
-advfs5_vol_is(int fd, bool *unfinished)
-{
-	advfs5_hdr_t h;
-	uint32_t magic;
-
-	*unfinished = false;
-	/* Both versions have their first magic number there.  A good old one
-	 * counts until the change is done, and so does one that mkfs_advfs has
-	 * written later. */
-	magic = magic_at(fd, ADVFS5_HDR_POS, &h);
-	if (magic == ADVFS_MAGIC_V5 || magic == MSFS_MAGIC)
-		return magic == ADVFS_MAGIC_V5;
-	if (magic_at(fd, ADVFS5_HDR_NEAR_POS, &h) != ADVFS_MAGIC_V5)
-		return false;
-	*unfinished = advfs5_hdr_check(&h, ADVFS5_HDR_NEAR_POS) ==
-	    ADVFS5_HDR_UNFINISHED;
-	return !*unfinished;
+	return advfs5_hdrs_kind(fd, advfs_io_posix_size(fd));
 }
 
 int

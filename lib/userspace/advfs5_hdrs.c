@@ -9,7 +9,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "advfs/ods.h"
 #include "advfs/ods_endian.h"
+#include "advfs/ods_validate.h"
+#include "advfs5_crc.h"
 #include "advfs5_hdrs.h"
 
 /* A disk may only read whole sectors of this size */
@@ -133,11 +136,20 @@ choose(advfs5_hdrs_t *hs)
 	}
 }
 
+/* The place of the far copy, if the device still has its size, or 0 */
+static uint64_t
+last_unit(uint64_t size)
+{
+	return size < ADVFS5_RESERVED + (uint64_t)ADVFS5_HDR_UNIT ? 0 :
+	    size / ADVFS5_HDR_UNIT * ADVFS5_HDR_UNIT - ADVFS5_HDR_UNIT;
+}
+
 bool
 advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs)
 {
 	const advfs5_hdr_t *h;
-	uint64_t last = 0, far_pos;
+	const uint64_t last = last_unit(size);
+	uint64_t far_pos;
 	advfs5_copy_t old;
 
 	memset(hs, 0, sizeof(*hs));
@@ -145,10 +157,6 @@ advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs)
 	copy_read(fd, ADVFS5_HDR_POS, &hs->copy[ADVFS5_COPY_MAIN]);
 	copy_read(fd, ADVFS5_HDR_NEAR_POS, &hs->copy[ADVFS5_COPY_NEAR]);
 	choose(hs);
-	/* Where it is if the device still has its size */
-	if (size >= ADVFS5_RESERVED + (uint64_t)ADVFS5_HDR_UNIT)
-		last = size / ADVFS5_HDR_UNIT * ADVFS5_HDR_UNIT -
-		    ADVFS5_HDR_UNIT;
 	far_pos = hs->best >= 0 ? ADVFS_R64(hs->copy[hs->best].h.far_pos) :
 	    last;
 	if (far_pos != 0) {
@@ -173,6 +181,71 @@ advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs)
 	hs->cut = size != 0 && ADVFS_R64(h->blk_cnt) <<
 	    advfs5_hdr_blk_bits(h) > size;
 	return true;
+}
+
+/* What a place says that is not the main one */
+static void
+kind_copy(const advfs5_copy_t *c, bool near, bool *yes, bool *doubt)
+{
+	if (c->err != 0)
+		*doubt = true;
+	else if (c->state == ADVFS5_HDR_NONE)
+		return;
+	else if (c->state == ADVFS5_HDR_UNFINISHED)
+		*doubt = true;
+	/* Something damaged at the end can be from an older file system */
+	else if (c->state == ADVFS5_HDR_OK || near)
+		*yes = true;
+	else
+		*doubt = true;
+}
+
+enum advfs5_kind
+advfs5_hdrs_kind(int fd, uint64_t size)
+{
+	const uint64_t last = last_unit(size);
+	uint8_t buf[READ_SZ];
+	advfs_domain_root_t dr;
+	advfs5_copy_t c;
+	uint64_t far_pos = 0;
+	uint32_t magic = 0;
+	bool yes = false, doubt = false;
+
+	/* The headers have one sector */
+	if (read_at(fd, ADVFS5_HDR_POS, buf, sizeof(buf)) < sizeof(c.h))
+		doubt = true;
+	memcpy(&dr, buf, sizeof(dr));
+	magic = ADVFS_R32(dr.magic);
+	if (magic == ADVFS_MAGIC_V5)
+		return ADVFS5_KIND_YES;
+	if (magic == MSFS_MAGIC && ADVFS_R32(dr.crc32c) ==
+	    advfs_crc32c(&dr, offsetof(advfs_domain_root_t, crc32c)))
+		return ADVFS5_KIND_NO;
+	/* A header of version 5 where only the magic number is damaged */
+	memcpy(&c.h, buf, sizeof(c.h));
+	c.h.magic = ADVFS_W32(ADVFS_MAGIC_V5);
+	if (ADVFS_R32(c.h.crc32c) ==
+	    advfs5_crc32c(&c.h, offsetof(advfs5_hdr_t, crc32c)))
+		doubt = true;
+
+	copy_read(fd, ADVFS5_HDR_NEAR_POS, &c);
+	kind_copy(&c, true, &yes, &doubt);
+	/* A change to version 5 can have found another place for it */
+	if (c.state == ADVFS5_HDR_OK || c.state == ADVFS5_HDR_UNFINISHED)
+		far_pos = ADVFS_R64(c.h.far_pos);
+	if (far_pos != 0 && far_pos != last && far_pos < size) {
+		copy_read(fd, far_pos, &c);
+		kind_copy(&c, false, &yes, &doubt);
+	}
+	if (last != 0) {
+		copy_read(fd, last, &c);
+		kind_copy(&c, false, &yes, &doubt);
+	}
+	/* One of the two magic numbers is wrong */
+	if (yes && magic == MSFS_MAGIC)
+		return ADVFS5_KIND_UNSURE;
+	return yes ? ADVFS5_KIND_YES : doubt ? ADVFS5_KIND_UNSURE :
+	    ADVFS5_KIND_NO;
 }
 
 bool

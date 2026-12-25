@@ -64,12 +64,12 @@ usage(void)
 static void
 show_v5(const char *path)
 {
-	bool unfinished, is = false;
+	bool is = false;
 	advfs5_vol_t v;
 	int rc, fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 
 	if (fd >= 0) {
-		is = advfs5_vol_is(fd, &unfinished);
+		is = advfs5_vol_kind(fd) != ADVFS5_KIND_NO;
 		(void)close(fd);
 	}
 	if (!is)

@@ -2406,6 +2406,124 @@ test_free_list(void)
 	CHECK(sh("cat sl/file") == 0 && strcmp(out, "file\n") == 0);
 }
 
+/* What a place for the header or for a copy of it has */
+enum place { P_NONE, P_MARKED, P_GOOD, P_FAULT, P_COUNT };
+
+static void
+put_copy(int fd, uint64_t pos, uint64_t far_pos, enum place what)
+{
+	advfs5_hdr_t h;
+
+	if (what != P_MARKED && what != P_GOOD)
+		return;
+	hdr5_base(&h);
+	h.pos = ADVFS_W64(pos);
+	h.far_pos = ADVFS_W64(far_pos);
+	h.log_blk_cnt = ADVFS_W64(256);
+	h.blk_cnt = ADVFS_W64(far_pos / 4096U + 16U);
+	h.flags = ADVFS_W32(what == P_MARKED ? ADVFS5_HDR_UPGRADING : 0);
+	advfs5_hdr_seal(&h);
+	CHECK(pwrite(fd, &h, sizeof(h), (off_t)pos) == (ssize_t)sizeof(h));
+}
+
+/* Main place: 0 the old superblock, 1 that with a wrong checksum, 2 zeros, 3 a
+ * header of version 5 with a wrong magic number */
+static void
+put_main(int fd, int what)
+{
+	uint8_t sec[512] = { 0 };
+	advfs5_hdr_t h;
+
+	CHECK(pread(fd, sec, sizeof(sec), (off_t)ADVFS5_HDR_POS) == 512);
+	if (what == 1) {
+		sec[offsetof(advfs_domain_root_t, crc32c)] ^= 1;
+	} else if (what == 2) {
+		memset(sec, 0, sizeof(sec));
+	} else if (what == 3) {
+		hdr5_base(&h);
+		advfs5_hdr_seal(&h);
+		memcpy(sec, &h, sizeof(sec));
+		sec[1] ^= 1;
+	}
+	CHECK(pwrite(fd, sec, sizeof(sec), (off_t)ADVFS5_HDR_POS) == 512);
+}
+
+/*
+ * A superblock that is damaged, with all that can be left of a change to
+ * version 5.  Nothing is written unless the volume certainly has version 4, and
+ * the header alone does not tell that: the mark of a change that was not
+ * finished can still be there after the last step.
+ */
+static void
+test_doubt(void)
+{
+	static const char *const cmds[] = { "-y c.img", "-p c.img" };
+	struct stat st;
+	uint64_t far_pos;
+	char path[64], cmd[1200];
+	int m, near, far, fd, k, rc;
+	bool hit, ok;
+	long page;
+
+	printf("== a volume that can have version 5\n");
+	snprintf(path, sizeof(path), "%s/c.img", dir);
+	for (m = 0; m < 4; m++) {
+	for (near = 0; near < P_COUNT; near++) {
+	for (far = 0; far < P_COUNT; far++) {
+		if (near == P_FAULT && far == P_FAULT)
+			continue;	/* only one page can fail */
+		CHECK(sh("cp clean.img c.img") == 0);
+		fd = open(path, O_RDWR);
+		CHECK(fd >= 0 && fstat(fd, &st) == 0);
+		if (fd < 0)
+			return;
+		far_pos = (uint64_t)st.st_size / 65536U * 65536U - 65536U;
+		put_main(fd, m);
+		put_copy(fd, ADVFS5_HDR_NEAR_POS, far_pos, (enum place)near);
+		put_copy(fd, far_pos, far_pos, (enum place)far);
+		CHECK(close(fd) == 0);
+		CHECK(sh("cp c.img t.img") == 0);
+		page = near == P_FAULT ? 24 : far == P_FAULT ?
+		    (long)(far_pos / ADVFS_PGSZ) : -1;
+		/* All places can be read, and only the superblock is bad */
+		ok = m == 0 || (m != 3 && near == P_NONE && far == P_NONE);
+		for (k = 0; k < 2; k++) {
+			rc = page < 0 ? fsck(cmds[k]) :
+			    fault("FAULT_PAGE", page, cmds[k], &hit);
+			if (ok ? rc == 8 && page < 0 : rc != 8 ||
+			    sh("cmp c.img t.img") != 0) {
+				printf("FAIL: main %d, near %d, far %d, %s: "
+				    "%d\n%s\n", m, near, far, cmds[k], rc,
+				    out);
+				nfail++;
+			}
+			CHECK(sh("cp t.img c.img") == 0);
+		}
+		if (page >= 0 || ok)
+			continue;
+		CHECK(replay("c.img replay") != 0);
+		snprintf(cmd, sizeof(cmd), "%s --rw c.img poke 40 0 ff",
+		    ADVFSDB_PATH);
+		CHECK(sh(cmd) != 0);
+		CHECK(sh("cmp c.img t.img") == 0);
+		/* Only the mark: it can still be looked at */
+		if (near != P_GOOD && far != P_GOOD) {
+			CHECK(fsck("-n c.img") == 4);
+			CHECK(strstr(out, "read as one of version 4") != NULL);
+		}
+		CHECK(sh("cmp c.img t.img") == 0);
+	}
+	}
+	}
+	/* No trace of version 5, but the superblock cannot be read */
+	CHECK(sh("cp clean.img c.img") == 0);
+	for (k = 0; k < 2; k++) {
+		CHECK(fault("FAULT_PAGE", 16, cmds[k], &hit) == 8 && hit);
+		CHECK(strstr(out, "can have version 5") != NULL);
+		CHECK(sh("cmp c.img clean.img") == 0);
+	}
+}
+
 int
 main(void)
 {
@@ -2795,9 +2913,8 @@ main(void)
 	test_cut_dir();
 
 	printf("== a volume of version 5\n");
-	for (i = 0; i < 7; i++) {
+	for (i = 0; i < 6; i++) {
 		advfs_domain_root_t dr;
-		advfs5_hdr_t h5;
 		uint8_t sb[ADVFS_PGSZ];
 		uint32_t magic;
 		FILE *fp;
@@ -2806,8 +2923,7 @@ main(void)
 		/* 0: complete.  1: the old second magic number is still there.
 		 * 2: only the copy.  3: only the copy, while the volume still
 		 * has version 4.  4: a version after that.  5: as 3, but the
-		 * first sector is damaged.  6: as 5, but the copy is a good
-		 * one with the mark of a change that was not finished. */
+		 * first sector is damaged. */
 		CHECK(sh("cp clean.img c.img") == 0);
 		snprintf(path, sizeof(path), "%s/c.img", dir);
 		fp = fopen(path, "r+");
@@ -2827,14 +2943,7 @@ main(void)
 			magic = 0;
 			memcpy(sb + MSFS_MAGIC_OFFSET, &magic, sizeof(magic));
 		}
-		if (i == 6) {
-			hdr5_base(&h5);
-			h5.pos = ADVFS_W64(ADVFS5_HDR_NEAR_POS);
-			h5.flags = ADVFS_W32(ADVFS5_HDR_UPGRADING);
-			advfs5_hdr_seal(&h5);
-			memcpy(sb, &h5, sizeof(h5));
-		}
-		if (i == 2 || i == 3 || i >= 5) {
+		if (i == 2 || i == 3 || i == 5) {
 			CHECK(fseek(fp, 24 * ADVFS_PGSZ, SEEK_SET) == 0 &&
 			    fwrite(sb, sizeof(sb), 1, fp) == 1);
 			memset(sb, 0, sizeof(sb));
@@ -2842,17 +2951,8 @@ main(void)
 		if (i != 3)
 			CHECK(fseek(fp, MSFS_FAKE_SB_BLK * ADVFS_PGSZ,
 			    SEEK_SET) == 0 &&
-			    fwrite(sb, i >= 5 ? 512 : sizeof(sb), 1, fp) == 1);
+			    fwrite(sb, i == 5 ? 512 : sizeof(sb), 1, fp) == 1);
 		CHECK(fclose(fp) == 0);
-		if (i == 6) {
-			/* Repaired as one of version 4 */
-			CHECK(fsck("c.img") == 4);
-			CHECK(strstr(out, "still has version 4") != NULL);
-			CHECK(fsck("-y c.img") == 1);
-			CHECK(fsck("c.img") == 0);
-			CHECK(strstr(out, "version 5") == NULL);
-			break;
-		}
 		CHECK(sh("cp c.img t.img && rm -rf v5 && mkdir v5") == 0);
 		rc = i == 3 ? 0 : 8;
 		CHECK(fsck("c.img") == rc);
@@ -2866,6 +2966,7 @@ main(void)
 		CHECK((strstr(out, "version 5") != NULL) == (rc != 0));
 		CHECK(sh("cmp c.img t.img") == 0);
 	}
+	test_doubt();
 	CHECK(sh("cp clean.img c.img") == 0);
 
 	printf("== a volume of Tru64\n");

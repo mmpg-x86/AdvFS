@@ -56,22 +56,20 @@ put_magic(uint64_t pos, uint32_t magic)
 static void
 kinds(void)
 {
-	bool unfinished;
-
-	CHECK(!advfs5_vol_is(fd, &unfinished) && !unfinished);
+	CHECK(advfs5_vol_kind(fd) == ADVFS5_KIND_NO);
 	put(ADVFS5_HDR_NEAR_POS, 4096, 0);
-	CHECK(advfs5_vol_is(fd, &unfinished) && !unfinished);
-	/* A good superblock of version 4 counts */
+	CHECK(advfs5_vol_kind(fd) == ADVFS5_KIND_YES);
+	/* A superblock of version 4 that is damaged is no proof */
 	put_magic(ADVFS5_HDR_POS, MSFS_MAGIC);
-	CHECK(!advfs5_vol_is(fd, &unfinished) && !unfinished);
+	CHECK(advfs5_vol_kind(fd) == ADVFS5_KIND_UNSURE);
 	put_magic(ADVFS5_HDR_POS, ADVFS_MAGIC_V5);
-	CHECK(advfs5_vol_is(fd, &unfinished) && !unfinished);
+	CHECK(advfs5_vol_kind(fd) == ADVFS5_KIND_YES);
 	/* The mark, and the same with a wrong checksum */
 	put_magic(ADVFS5_HDR_POS, 0);
 	put(ADVFS5_HDR_NEAR_POS, 4096, ADVFS5_HDR_UPGRADING);
-	CHECK(!advfs5_vol_is(fd, &unfinished) && unfinished);
+	CHECK(advfs5_vol_kind(fd) == ADVFS5_KIND_UNSURE);
 	put_magic(ADVFS5_HDR_NEAR_POS + 40U, 1);
-	CHECK(advfs5_vol_is(fd, &unfinished) && !unfinished);
+	CHECK(advfs5_vol_kind(fd) == ADVFS5_KIND_YES);
 }
 
 static void
