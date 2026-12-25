@@ -46,7 +46,8 @@ and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
 [Format version 5](README.md#format-version-5) is EXPERIMENTAL.  `fsck_advfs`
 checks such a volume and frees leaks.  It can repair only these errors: a damaged
 header, damaged fixed cells that have a good copy, and errors in the bitmap and
-the summary of the free space.  The rest of this page is about version 4, unless
+the summary of the free space.  Some damage of these kinds [cannot be
+repaired](#what-is-done).  The rest of this page is about version 4, unless
 it says otherwise.
 
 `fsck_advfs` does this if the first volume that is given certainly [has version
@@ -67,12 +68,29 @@ are looked at too.
 
 If the copies are not equal to the header, or the header is damaged, the state
 of its three places is printed, as [`advfsdb header`](advfsdb.md#header) does
-it.
+it.  For a damaged header it can show the generation that the header claims.
 
 The metadata block with the fixed cells of a volume leads to everything else.
 The volume has a copy of it in another place.  If one of the two is damaged, the
 tools read from the good one.  This is an error, `fixed cells of volume <n>:
 ..., but block <b> has them, too`.
+
+The line ends with `, from an earlier time` if the damaged block has a higher
+log sequence number than the good one.  The good one is then older.  Only `-y`
+goes back to it.  `-n` and `-p` write nothing and exit with 4.
+
+The header and the map of the cell file must give the same block for the first
+fixed cells.  If they do not, it is an error, `cell file of volume <n>: its block
+1 is block <b> of volume <v>, but the header says block <w>`, or `... it has no
+block 1`.  It is not repaired.
+
+A block that is behind the size of its volume in the volume table is an error.
+The size in the header does not count here.
+
+The list of unfinished work is checked.  A file in it must exist, and its
+fileset must be usable.  A file that is to be deleted must have no name, and must
+not be in the list twice for this.  A file that is to be truncated must be a
+regular file and must have a name.  These errors are not repaired.
 
 The bitmap and the summary of the free space follow from the owners of the
 blocks.  If the rest of the check finds no error, the owner of each block is
@@ -83,15 +101,17 @@ A header can have marks for features.  An unknown read-only mark on any volume
 is `volume <n> has features that are not known here`.  An unknown mark for the
 log is `log: it has features that are not known here`, but only if the log is not
 clean.  Both end with `NOT KNOWN: ...` and exit status 8 in all modes, and
-nothing is written.
+nothing is written.  The same is true for an unknown record in any cell of the
+volume table.
 
 `fsck_advfs` may only read a volume if the drive has larger sectors than the log
 was made for, or if the header has an unknown mark for the log and the log is
 clean.
 
 `-n` writes nothing.  `-p` and `-y` write only if there is no error other than
-those in the fixed cells and the free space that are named above, no volume is
-missing and nothing on the volume is unknown to `fsck_advfs`.  `-y` also writes
+those in the fixed cells and the free space that can be repaired, no volume is
+missing and nothing on the volume is unknown to `fsck_advfs`.  `-p` also writes
+nothing if a line ends with `from an earlier time`.  `-y` also writes
 if the other errors are only damaged headers that it can write again.  A summary
 whose header has a newer version is not touched: it is an error that stays.
 
@@ -108,12 +128,20 @@ Steps 4 and 5 go through the log of the volume.  After a power cut in step 5 the
 volume can still have errors in the bitmap and the summary, but no others, and
 the next run repairs them.
 
-With any other error they write nothing, not even the replay.  A header is not
-written again if both blocks of the fixed cells that its copy leads to are
-damaged, if the volume is larger than its device, if the header has an unknown
-mark for the log, or if the drive has larger sectors than the log was made for.
-In the last case `fsck_advfs` can print `The header cannot be written again:
-<why>`.
+With any other error they write nothing, not even the replay.
+
+A damaged header at byte 131072 is written again only if all of this is true:
+
+- all places of the header could be read,
+- no place has the mark of an upgrade that has not finished,
+- at least one of the two blocks of the fixed cells that the copy leads to is
+  good,
+- the volume is not larger than its device,
+- the drive has no larger sectors than the volume was made for,
+- the header has no mark that is not known,
+- and the log allows writes.
+
+Else `fsck_advfs` prints `The header cannot be written again: <why>`.
 
 If `fsck_advfs` may only read the volume and only leaks or old sums are wrong,
 `-p` and `-y` leave them.  They print `The free space is left as it is: <why>`.
@@ -214,7 +242,8 @@ CLEAN: repaired
 | `NOT CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 4.  Only with `-n --strict`. |
 | `CLEAN: <n> leaks` | 0.  `-p` and `-y`, after `The free space is left as it is: <why>`. |
 | `NOT CLEAN: <n> leaks` | 4.  The same with `--strict`. |
-| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`.  With `-n`, if the only errors are ones in the fixed cells and the free space that `-p` repairs, it adds `"fsck_advfs -p" repairs that`. |
+| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`.  With `-n`, if the only errors are ones in the fixed cells and the free space that `-p` repairs, it adds `"fsck_advfs -p" repairs that`.  If the only errors can be repaired and a line ends with `from an earlier time`, `-n` and `-p` add `"fsck_advfs -y" goes back to the older cells` instead. |
+| `NOT CLEAN: the copies of the header cannot be written again: <why>` | 4.  Only with `-n`.  The copies are not equal to the header, `fsck_advfs` may only read the volume, and the check finds no error. |
 | `NOT CLEAN: the log cannot be replayed: <why>; nothing was written` | 4 |
 | `NOT CLEAN: this cannot be repaired: <why>; nothing was written` | 4.  `fsck_advfs` may only read the volume, and the copies of the header are not equal to it or there are errors in the fixed cells or the free space that could be repaired. |
 | `INCOMPLETE: give all volumes of the filesystem` | 8 |

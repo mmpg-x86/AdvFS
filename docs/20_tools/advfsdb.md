@@ -578,6 +578,11 @@ one shows its generation, and can add:
 | `of a change that was interrupted` | Its generation is higher than that of the one used. |
 | `its metadata: <what>` | The first block of the metadata that it leads to is damaged or cannot be read.  `its metadata (copy)` says the same of the copy of that block. |
 
+A damaged header that still has the magic number of version 5 and is of the same
+file system as the one used also shows `it says generation <n>`.  It adds `,
+newer than the one that is used` if that is so.  This number comes from a damaged
+block and can be wrong.
+
 `of another file system` stands for a good header that does not belong to the
 one used.  `log` says `on volume 1` if the volume has no log of its own.
 `blocks` says `more than the device has` if the device is too small.
@@ -658,7 +663,7 @@ with `INCOMPLETE`.
 A volume has a copy of the metadata block with its fixed cells.  If one of the
 two is damaged, all commands read from the good one.  `verify` still counts it
 as an error.  [`fsck_advfs -p`](fsck_advfs.md#format-version-5) writes both
-again.
+again.  If the line ends with `from an earlier time`, only `fsck_advfs -y` does.
 
 ```
 $ advfsdb f.img verify
@@ -744,10 +749,10 @@ if its owner agrees to share all this.
 
 The exit status is 1 if a volume is missing, something cannot be read, the check
 finds errors or, without `-n`, something is left out.  Blocks of metadata can
-then be missing in the images, but the images are written.  Errors that [`-p` of
-`fsck_advfs`](fsck_advfs.md#format-version-5) repairs in the fixed cells, the
-bitmap and the summary do not count as errors here.  So with `-n` the exit status
-can be 0 for a volume that has them.
+then be missing in the images, but the images are written.  Errors that
+[`fsck_advfs`](fsck_advfs.md#format-version-5) can repair in the fixed cells,
+the bitmap and the summary do not count as errors here.  So with `-n` the exit
+status can be 0 for a volume that has them.
 
 ### Files on version 5
 
