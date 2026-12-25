@@ -97,15 +97,17 @@ is one more reason for the copy.
 Format version 5 has its own magic number in the superblock, which it calls the
 header.  The tools can show the header of such a volume, single blocks of its
 metadata and its log, and replay the log.  They cannot check, repair or list
-it.  Nothing makes volumes of version 5 yet.
+it.  Only `mkfs_advfs -x v5` makes such volumes.  It is EXPERIMENTAL: the
+format can still change.  The Linux module cannot mount them.
 
 | Tool | On a volume of version 5 |
 |------|--------------------------|
+| `mkfs_advfs -x v5` | [Makes one](mkfs_advfs.md#volumes-of-version-5). |
 | `advfsdb` | [`header`, `block <n>` and `log`](advfsdb.md#volumes-of-version-5) show it.  Every other command exits with 2. |
 | `fsck_advfs` | Refuses in every mode, then [prints the state of the header and its copies](fsck_advfs.md#format-version-5).  Exit status 8. |
 | `advfs-replay` | [Shows and replays the log](advfs-replay.md#volumes-of-version-5). |
 
-Only `advfs-replay ... replay` writes to such a volume.
+Of the others, only `advfs-replay ... replay` writes to such a volume.
 
 ### Which version a volume has
 

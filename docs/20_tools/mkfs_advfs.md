@@ -1,7 +1,8 @@
 # mkfs_advfs: make an AdvFS volume
 
 **Audience:** users of AdvFS volumes and developers of the port.
-**Source:** [`tools/mkfs/main.c`](../../tools/mkfs/main.c).
+**Source:** [`tools/mkfs/main.c`](../../tools/mkfs/main.c), and
+[`tools/mkfs/v5.c`](../../tools/mkfs/v5.c) for version 5.
 
 ---
 
@@ -9,11 +10,17 @@
 
 ```
 mkfs_advfs [-F] [-s size[kmgt]] [-l size[kmgt]] [-f fileset] <device|image>
+mkfs_advfs -x v5 [-F] [-b 4k|16k|64k] [-s size] [-l size] [-d name]
+           [-f fileset] <device|image>
 ```
 
 `mkfs_advfs` makes a domain with one volume and one fileset.  The volume is a
 block device or an image file.  An image file is created if it does not
 exist.
+
+The options and sections below are for the version 4 format, which is what
+`mkfs_advfs` makes without `-x`.  For `-x v5` see [Volumes of version
+5](#volumes-of-version-5).
 
 ## Options
 
@@ -137,6 +144,49 @@ mkfs_advfs: size too small for the metadata and the journal (min 68800 pages)
 
 The line that sums up the new volume goes to standard output.  Errors go to
 standard error, and the question to `/dev/tty`.
+
+## Volumes of version 5
+
+**EXPERIMENTAL.**  `mkfs_advfs -x v5` makes a volume of [format version
+5](README.md#format-version-5).  The format can still change, and then nothing
+can read such a volume any more.  Use it for development only.  The Linux module
+cannot mount it.
+
+| Option | Meaning |
+|--------|---------|
+| `-b size` | Block size: `4k` (default), `16k` or `64k`. |
+| `-l size` | Size of the log.  At least 2 MiB, with 16k blocks 8 MiB, with 64k blocks 32 MiB.  At most 1 GiB and a quarter of the volume.  It is rounded down to 64 KiB. |
+| `-d name` | Name of the file system, up to 63 bytes.  Default: empty. |
+| `-f name` | Name of the fileset, 1 to 31 bytes.  Default: `default`. |
+| `-s size` | As for version 4. |
+| `-F` | As for version 4. |
+
+Without `-l` the log is 1/128 of a volume below 8 GiB and 1/2048 of a larger
+one, at least the minimum above and at most 1 GiB.
+
+```
+$ mkfs_advfs -x v5 -s 64m v.img
+mkfs_advfs: v.img (version 5, EXPERIMENTAL: 16384 blocks of 4096 bytes, log of 2 MiB)
+```
+
+The new file system has one volume and one fileset with an empty root folder,
+and an empty log.  A 20th of the volume, at most 64 MiB, is noted as reserved
+for metadata.
+
+`mkfs_advfs` writes everything but the header first and reads it again with a
+complete check of version 5.  A volume with an error or a leak gets no header,
+so it is never valid.  Then it writes the two copies of the header, and the
+header at byte 131072 last.
+
+The smallest volume is 8 MiB with blocks of 4 KiB, 32 MiB with 16 KiB and
+128 MiB with 64 KiB.  A smaller one is refused because of the log, for example
+`a log of 2 MiB needs a volume of 8 MiB`.
+
+On a drive with sectors larger than the block size it warns, because a power cut
+can destroy more than one block: `<device> has sectors of <n> bytes: ...
+better use -b <size>`.  Sectors larger than 64 KiB are refused.
+
+What is said above about [old data](#what-happens-to-old-data) holds here too.
 
 ## mkfs.advfs
 

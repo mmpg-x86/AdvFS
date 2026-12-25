@@ -486,8 +486,9 @@ unpacks it as a sparse file again.  Say which tools made the image and whether
 ## Volumes of version 5
 
 [Format version 5](README.md#format-version-5) is shown by `header`,
-`block <n>` and `log`.  Nothing makes such volumes yet.  The examples are from an image
-made the way `tests/unit/test_vol5.c` makes one, with a far copy added.
+`block <n>` and `log`.  [`mkfs_advfs -x
+v5`](mkfs_advfs.md#volumes-of-version-5) makes such volumes.  The examples of
+`header` and `block` are from one of 64 MiB.
 
 `advfsdb` uses these commands on a volume that [has version
 5](README.md#which-version-a-volume-has).  A volume [in
@@ -508,22 +509,24 @@ exits with 2.  The command `header` reads any volume as one of version 5.
 ### header
 
 ```
-$ advfsdb v5.img header
-header    at byte 131072: generation 7, used
-near copy at byte 196608: generation 7
-far copy  at byte 8323072: generation 7
+$ advfsdb v.img header
+header    at byte 131072: generation 1, used
+near copy at byte 196608: generation 1
+far copy  at byte 67043328: generation 1
 
-  layout         1
-  generation     7
-  uuid           b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf
-  metadata uuid  a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf
+  layout         2
+  generation     1
+  uuid           4d99d7a9-6c26-4795-96a9-4baf3292be29
+  metadata uuid  4d99d7a9-6c26-4795-96a9-4baf3292be29
   volume         1
+  member         1
   block size     4096 bytes
-  blocks         2048
+  blocks         16384
   alignment      4096 bytes
-  device size    8388608 bytes
-  log            256 blocks at block 256
-  metadata at    64
+  device size    67108864 bytes
+  log            512 blocks at block 80
+  metadata at    65
+  copy of it at  16367
   features       0x0 incompatible, 0x0 read-only, 0x0 log
   name hash      1 (SipHash-2-4)
 ```
@@ -547,7 +550,7 @@ one shows its generation, and can add:
 | `used` | The fields below are from this one. |
 | `old` | Its generation is lower than that of the one used. |
 | `of a change that was interrupted` | Its generation is higher than that of the one used. |
-| `its metadata: <what>` | The first block of the metadata that it leads to is damaged or cannot be read. |
+| `its metadata: <what>` | The first block of the metadata that it leads to is damaged or cannot be read.  `its metadata (copy)` says the same of the copy of that block. |
 
 `of another file system` stands for a good header that does not belong to the
 one used.  `log` says `on volume 1` if the volume has no log of its own.
@@ -567,16 +570,16 @@ Else it is 0.
 Block numbers are in the block size of the volume.  `as <type>` is not known.
 
 ```
-$ advfsdb v5.img block 64
-Block 64 (byte offset 0x40000) of volume 1: metadata
+$ advfsdb v.img block 65
+Block 65 (byte offset 0x41000) of volume 1: metadata
   kind           cells
-  address        0x10000000000040 (volume 1, block 64)
+  address        0x10000000000041 (volume 1, block 65)
   fileset        0
   file           256
   reuse          0
   position       1
-  log segment    5
-  0000  41 56 35 43 60 73 4F 43  A0 A1 A2 A3 A4 A5 A6 A7  |AV5C`sOC........|
+  log segment    0
+  0000  41 56 35 43 70 BF FC DC  4D 99 D7 A9 6C 26 47 95  |AV5Cp...M...l&G.|
 ...
 ```
 

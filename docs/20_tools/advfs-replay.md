@@ -271,8 +271,10 @@ log: 0 pages without a record, log is clean
 ## Volumes of version 5
 
 The commands work on [format version 5](README.md#format-version-5) too, which
-calls the journal the log.  Nothing makes such volumes yet.  The examples are
-from images made the way `tests/unit/test_jrnl5.c` makes them.
+calls the journal the log.  [`mkfs_advfs -x
+v5`](mkfs_advfs.md#volumes-of-version-5) makes such volumes, with an empty log.
+The examples are from images made the way `tests/unit/test_jrnl5.c` makes
+them.
 
 The volume in front of the command decides which version is meant, in the same
 way as [for `advfsdb`](advfsdb.md#volumes-of-version-5).  Give more volumes with
