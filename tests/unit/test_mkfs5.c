@@ -7,11 +7,15 @@
  * Files are added here by hand, as mkfs only makes an empty filesystem.  All
  * damage has right checksums.
  */
+#define _GNU_SOURCE		/* SEEK_DATA */
+#include <fcntl.h>
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include "advfs/advfs_errno.h"
@@ -50,16 +54,12 @@ static uint64_t cells, filesets, files, root, summary, bitmap, new, nblk;
 /* ------------------------------------------------------------------ */
 
 static int
-run(const char *prog, const char *args, const char *more)
+sh(const char *cmd)
 {
-	char cmd[1024];
 	size_t n;
 	FILE *p;
 	int st;
 
-	/* From a terminal mkfs would ask, and wait */
-	snprintf(cmd, sizeof(cmd), "%s </dev/null %s %s %s 2>&1", prog, args,
-	    path, more);
 	p = popen(cmd, "r");
 	if (p == NULL)
 		return -1;
@@ -67,6 +67,17 @@ run(const char *prog, const char *args, const char *more)
 	out[n] = '\0';
 	st = pclose(p);
 	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static int
+run(const char *prog, const char *args, const char *more)
+{
+	char cmd[1024];
+
+	/* From a terminal mkfs would ask, and wait */
+	snprintf(cmd, sizeof(cmd), "%s </dev/null %s %s %s 2>&1", prog, args,
+	    path, more);
+	return sh(cmd);
 }
 
 static void
@@ -101,7 +112,7 @@ resize(uint64_t size)
 static advfs5_check_res_t res;
 
 static int
-check(void)
+check_at(const char *name)
 {
 	advfs5_dev_t v;
 	FILE *f = tmpfile();
@@ -112,7 +123,7 @@ check(void)
 	out[0] = '\0';
 	if (f == NULL)
 		return ADVFS_E_NOMEM;
-	rc = advfs5_vol_open(&v, path, false);
+	rc = advfs5_vol_open(&v, name, false);
 	if (rc == ADVFS_E_OK) {
 		rc = advfs5_check(&v, 1, f, &res);
 		advfs5_vol_close(&v);
@@ -122,6 +133,12 @@ check(void)
 	out[n] = '\0';
 	fclose(f);
 	return rc;
+}
+
+static int
+check(void)
+{
+	return check_at(path);
 }
 
 static void
@@ -695,6 +712,43 @@ chain_loop(void)
 	put(cells + 2U, c);
 }
 
+/* A value goes on in a cell that is far behind a hole of the cell file */
+static void
+far_cell(void)
+{
+	static const uint8_t none[VALUE_LEN];
+	const uint64_t far = 1ULL << 32;
+	advfs5_cell_t *c = get(cells + 1U);
+	advfs5_cell_t *f = &c[ADVFS5_FIXED_CELLS];
+	advfs5_extent_t *e = find(f, ADVFS5_CR_EXTENTS);
+	advfs5_cellrec_t *r = (advfs5_cellrec_t *)(void *)e - 1;
+	advfs5_blk_t *b;
+
+	CHECK((uint8_t *)r + ADVFS_R16(r->len) == f->recs + ADVFS_R16(f->used));
+	f->used = ADVFS_W16((uint16_t)(ADVFS_R16(f->used) - ADVFS_R16(r->len) +
+	    sizeof(*r) + 4U * sizeof(*e)));
+	r->len = ADVFS_W16((uint16_t)(sizeof(*r) + 4U * sizeof(*e)));
+	e[1].at = ADVFS_W64((uint64_t)ADVFS5_EXT_HOLE);
+	e[2].off = ADVFS_W64(far);
+	e[2].at = ADVFS_W64(advfs5_addr(1, new + B_FREE));
+	e[3].off = ADVFS_W64(far + 1U);
+	e[3].at = 0;
+	((advfs5_file_t *)find(f, ADVFS5_CR_FILE))->extents = ADVFS_W64(3ULL);
+	put_fixed(c);
+
+	c = get(cells + 2U);
+	memset(c[C_ATTR].recs, 0, sizeof(c[C_ATTR].recs));
+	c[C_ATTR].used = 0;
+	file(&c[C_ATTR], F_ATTR, ADVFS5_FT_REG, 0);
+	c[C_ATTR].next = ADVFS_W64(advfs5_cell_addr(1, far, C_ATTR2));
+	e = attr(&c[C_ATTR], none, VALUE_LEN, sizeof(*e), ADVFS5_ATTR_BLKS);
+	e[0].at = ADVFS_W64(advfs5_addr(1, new + B_VALUE));
+	put(cells + 2U, c);
+	b = (advfs5_blk_t *)(void *)c - 1;
+	b->pos = ADVFS_W64(far);
+	put(new + B_FREE, c);
+}
+
 static void
 cell_kind(void)
 {
@@ -1194,6 +1248,7 @@ static const struct damage {
 	{ attr_end,	"but nothing leads to it" },
 	{ attr_blks,	"wrong checksum" },
 	{ chain_loop,	"has another owner too" },
+	{ far_cell,	"their file cannot be used" },
 	{ cell_kind,	"cell 1.2.4: " },
 	{ owner_twice,	"1 blocks have another owner too" },
 	{ behind_end,	"[ERR]" },
@@ -1254,6 +1309,107 @@ keep(uint8_t *mem, bool restore)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* Copies of the metadata                                             */
+/* ------------------------------------------------------------------ */
+
+/* Whether the file has these bytes */
+static bool
+has(const char *name, const void *data, size_t len)
+{
+	const uint8_t *want = data;
+	const int f = open(name, O_RDONLY);
+	uint8_t buf[65536 + 64];
+	off_t pos = 0;
+	bool yes = false;
+	ssize_t n;
+	size_t i;
+
+	CHECK(f >= 0 && len <= 64U);
+	while (f >= 0 && !yes && (pos = lseek(f, pos, SEEK_DATA)) >= 0 &&
+	    (n = pread(f, buf, sizeof(buf), pos)) > 0) {
+		for (i = 0; !yes && i + len <= (size_t)n; i++)
+			yes = buf[i] == want[0] &&
+			    memcmp(buf + i, want, len) == 0;
+		pos += n > 64 ? n - 64 : n;
+	}
+	if (f >= 0)
+		close(f);
+	return yes;
+}
+
+/* No name, value or target of make_files() */
+static bool
+private(const char *name)
+{
+	static const char *const word[] = { "again", "folder", "hello",
+	    "short", "vvvvv" };
+	uint8_t value[16];
+	uint32_t i, k;
+
+	for (i = 0; i < sizeof(word) / sizeof(word[0]); i++) {
+		if (has(name, word[i], strlen(word[i])))
+			return false;
+	}
+	/* Both parts of the long value */
+	for (k = 32; k <= 208U; k += 176U) {
+		for (i = 0; i < sizeof(value); i++)
+			value[i] = (uint8_t)(k + i);
+		if (has(name, value, sizeof(value)))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The check says the same of a plain copy, whatever is wrong with the volume.
+ * One with other names never shows the old ones, and has no errors if the
+ * volume has none.
+ */
+static void
+dumps(int line, size_t n)
+{
+	static char want[sizeof(out)];
+	char copy[64], args[80];
+	advfs5_check_res_t was;
+	struct stat a, b;
+	int rc;
+
+	rc = check();
+	was = res;
+	strcpy(want, out);
+	snprintf(copy, sizeof(copy), "%s.dump", path);
+	snprintf(args, sizeof(args), "metadump -n %s", copy);
+	if (run(ADVFSDB_PATH, "", args) != (rc != ADVFS_E_OK || was.nerr > 0 ||
+	    was.missing) || check_at(copy) != rc || strcmp(want, out) != 0 ||
+	    memcmp(&was, &res, sizeof(was)) != 0) {
+		printf("FAIL: line %d: blocks of %u, damage %zu: the copy "
+		    "gives\n%s\nand not\n%s\n", line, bs, n, out, want);
+		nfail++;
+	}
+	CHECK(stat(path, &a) == 0 && stat(copy, &b) == 0 &&
+	    a.st_size == b.st_size && (b.st_mode & 0777) == 0600);
+	(void)unlink(copy);
+
+	snprintf(args, sizeof(args), "metadump %s", copy);
+	rc = run(ADVFSDB_PATH, "", args);
+	if (rc != 0 && (rc != 1 || was.nerr + was.nfix == 0)) {
+		printf("FAIL: line %d: blocks of %u, damage %zu: %d\n%s\n",
+		    line, bs, n, rc, out);
+		nfail++;
+	}
+	CHECK(private(copy));
+	rc = check_at(copy);
+	if (was.nerr + was.nfix == 0 && (rc != ADVFS_E_OK || res.replay ||
+	    res.nerr + res.nfix > 0 || res.nleak != was.nleak ||
+	    res.nfile != was.nfile || res.nfolder != was.nfolder)) {
+		printf("FAIL: line %d: blocks of %u, damage %zu: the copy with "
+		    "other names gives\n%s\n", line, bs, n, out);
+		nfail++;
+	}
+	(void)unlink(copy);
+}
+
 static void
 damage(void)
 {
@@ -1275,6 +1431,7 @@ damage(void)
 			    out);
 			nfail++;
 		}
+		dumps(__LINE__, i);
 		keep(mem, true);
 	}
 	open_folder();
@@ -1298,6 +1455,39 @@ damage(void)
 
 #define DB(cmd, want, text)						\
 	expect(__LINE__, run(ADVFSDB_PATH, opts, cmd), want, text)
+
+static void
+metadump(void)
+{
+	const char *opts = "";
+	char copy[64], args[80], prog[512];
+	int f;
+
+	CHECK(!private(path));
+	dumps(__LINE__, 0);
+	snprintf(copy, sizeof(copy), "%s.dump", path);
+	snprintf(args, sizeof(args), "metadump %s", copy);
+	f = open(copy, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	CHECK(f >= 0 && write(f, "mine", 4) == 4 && close(f) == 0);
+	DB(args, 1, "File exists");
+	CHECK(has(copy, "mine", 4));
+	(void)unlink(copy);
+	DB("metadump", 2, "metadump [-n] <image>...");
+	DB("metadump -n", 2, "an image for each volume");
+	DB("metadump /dev/null/a /dev/null/b", 2, "an image for each volume");
+	DB("metadump /dev/null/a", 1, "/dev/null/a: ");
+
+	/* A log that cannot be read hides nothing else */
+	snprintf(prog, sizeof(prog), "LD_PRELOAD=%s FAULT_ERRNO=6 "
+	    "FAULT_PAGE=%u %s", FAULT_PATH,
+	    (unsigned)(ADVFS_R64(hdr.log_blk) * bs / 8192U), ADVFSDB_PATH);
+	expect(__LINE__, run(prog, "", args), 1,
+	    "Not everything could be read.");
+	CHECK(strstr(out, "io_fault") != NULL);
+	CHECK(check_at(copy) == ADVFS_E_OK && res.nerr == 0 &&
+	    res.nfile == 3 && res.nfolder == 2);
+	(void)unlink(copy);
+}
 
 static void
 show(void)
@@ -2367,6 +2557,43 @@ make_vol2(const advfs5_hdr_t *one)
 	advfs5_hdr_seal(&hdr);
 }
 
+/* An image of each of the volumes at path and two, and of only one of them */
+static void
+dump_two(const char *two)
+{
+	char img[2][64], args[80], cmd[256];
+	const char *opt;
+	uint32_t i;
+
+	snprintf(img[0], sizeof(img[0]), "%s.one", path);
+	snprintf(img[1], sizeof(img[1]), "%s.two", path);
+	snprintf(args, sizeof(args), "-V %s", two);
+	for (i = 0; i < 2U; i++) {
+		opt = i == 0 ? "-n" : "";
+		snprintf(cmd, sizeof(cmd), "metadump %s %s %s", opt, img[0],
+		    img[1]);
+		expect(__LINE__, run(ADVFSDB_PATH, args, cmd), 0,
+		    ".two: volume 2, ");
+		/* The second one is there already, so there is none */
+		CHECK(unlink(img[0]) == 0);
+		expect(__LINE__, run(ADVFSDB_PATH, args, cmd), 1,
+		    ".two: File exists");
+		CHECK(access(img[0], F_OK) != 0);
+		CHECK(unlink(img[1]) == 0);
+
+		CHECK(run(ADVFSDB_PATH, args, cmd) == 0);
+		snprintf(cmd, sizeof(cmd), "%s -n %s %s", FSCK_PATH, img[1],
+		    img[0]);
+		expect(__LINE__, sh(cmd), 0, "blocks in use\nCLEAN\n");
+		CHECK(unlink(img[0]) == 0 && unlink(img[1]) == 0);
+
+		snprintf(cmd, sizeof(cmd), "metadump %s %s", opt, img[0]);
+		expect(__LINE__, run(ADVFSDB_PATH, "", cmd), 1,
+		    "A volume of the filesystem is missing.");
+		CHECK(unlink(img[0]) == 0);
+	}
+}
+
 static void
 two_volumes(uint32_t kib)
 {
@@ -2397,6 +2624,7 @@ two_volumes(uint32_t kib)
 	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
 	    "blocks in use\nCLEAN\n");
 	expect(__LINE__, run(ADVFSDB_PATH, "", "verify"), 1, "missing");
+	dump_two(two);
 
 	/* A leak on the second one */
 	fd = fd2;
@@ -2416,6 +2644,12 @@ two_volumes(uint32_t kib)
 	fd = fd1;
 	put_log(bitmap, p);
 	hdr = two_hdr;
+	/* A copy of volume 1 leaves the block in the log */
+	snprintf(args, sizeof(args), "metadump -n %s.one", path);
+	expect(__LINE__, run(ADVFSDB_PATH, "", args), 1,
+	    ".one: volume 1, ");
+	snprintf(args, sizeof(args), "%s.one", path);
+	CHECK(unlink(args) == 0);
 	CHECK(pwrite(fd2, "half", 4, (off_t)(bitmap * bs + 200U)) == 4);
 	CHECK(lost_writes(__LINE__, "-p", NULL, two, fd2) > 8U);
 	fd = fd2;
@@ -2542,6 +2776,7 @@ main(void)
 		make_files();
 		good(__LINE__);
 		CHECK(res.nfolder == 2 && res.nfile == 3 && res.nother == 1);
+		metadump();
 		damage();
 		headers();
 		show();
@@ -2549,6 +2784,7 @@ main(void)
 		space();
 		log_tiny("order");
 		leaked();
+		dumps(__LINE__, 0);
 		spoil(ADVFS5_HDR_NEAR_POS);
 		CHECK(lost_writes(__LINE__, "-p", "order", "", -1) > 8U);
 		log_tiny("ORDER");

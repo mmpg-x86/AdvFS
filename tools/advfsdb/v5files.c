@@ -13,6 +13,7 @@
 #include "advfs/ods_endian.h"
 #include "advfs5_check.h"
 #include "advfs5_file.h"
+#include "advfs5_metadump.h"
 #include "advfs_dom.h"
 
 #include "advfsdb.h"
@@ -25,6 +26,28 @@ struct db5 {
 	int		 argc;
 	char		**argv;
 };
+
+/* Images to send to others */
+static int
+cmd_metadump(const advfs5_dev_t *v, uint32_t nvol, int argc, char **argv)
+{
+	const bool plain = argc > 0 && strcmp(argv[0], "-n") == 0;
+	const int first = plain ? 1 : 0;
+	int rc;
+
+	if (argc - first != (int)nvol) {
+		(void)fail("give an image for each volume, in the same order");
+		return EX_USE;
+	}
+	rc = advfs5_metadump(v, nvol, &argv[first], !plain, stdout);
+	if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT)
+		return EX_BAD;
+	printf(plain ? "Names, the contents of tiny files, extended "
+	    "attributes and targets of links are in it.\n" : "Names are "
+	    "scrambled, but their lengths, dots, sizes, times and owners are "
+	    "as they were.\n");
+	return rc == ADVFS_E_OK ? 0 : EX_BAD;
+}
 
 /* The bytes of a name up to the first zero */
 static uint32_t
@@ -720,6 +743,9 @@ v5_files(const advfs5_dev_t *v, uint32_t nvol, const char *set,
 
 	if (strcmp(cmd, "verify") == 0)
 		return set != NULL ? v5_no_set(cmd) : cmd_verify(v, nvol);
+	if (strcmp(cmd, "metadump") == 0)
+		return set != NULL ? v5_no_set(cmd) :
+		    cmd_metadump(v, nvol, argc, argv);
 	for (c = 0; c < n && strcmp(cmd, cmds[c].name) != 0; c++)
 		;
 	if (c == n)
