@@ -167,8 +167,9 @@ which has page <q>`.  `-p` frees nothing and exits with 4.  `-y` puts the mcell
 back into the chain.  If it fits nowhere and the map has nothing for one of its
 pages, no option repairs that, and nothing of the file is freed.  This is
 reported only for an mcell with a page inside the size of the file, whose block
-is allocated and belongs to no file.  Otherwise the mcell is what a crash
-leaves, and a leak.
+is allocated and belongs to no file, or if the extent in front of the gap seems
+to go on over its blocks.  Otherwise the mcell is what a crash leaves, and a
+leak.
 
 Limit: a crash can cause this message too.  A large change of an extent map
 takes the module several transactions.  If the system stops between them, the
@@ -176,12 +177,14 @@ blocks can be allocated although the mcell was never linked.  `-y` then links
 blocks into what was a hole, and they can hold old data of deleted files.
 After a small change the blocks are not allocated, and the mcell is a leak.
 
-If the map has other blocks for all these pages, and the mcell fits nowhere,
-the message is `tag <n>: mcell <p>.<c> on volume <v> has other blocks for page
-<q> than its extent map`.  One of the two is an old copy.  The module can leave
-that after a crash while it moved many blocks, for example in a defragment.
-`-p` keeps the mcell and exits with 4.  `-y` frees it, and the file keeps what
-its map says.
+The map can also have other blocks for the pages of the mcell.  An extent has
+no length of its own, so the one in front of the gap can seem to go on over
+them.  If something is wrong with those blocks, `-y` puts the mcell back, as it
+does with a hole.  If nothing is wrong with them, the mcell is an old copy.  The
+message is then `tag <n>: mcell <p>.<c> on volume <v> has other blocks for page
+<q> than its extent map`.  The module can leave such a copy after a crash while
+it moved many blocks, for example in a defragment.  `-p` keeps the mcell and
+exits with 4.  `-y` frees it, and the file keeps what its map says.
 
 An mcell of a file can also hold something else, like extended attributes.  If
 nothing leads to it, the message is `tag <n>: mcell <p>.<c> on volume <v> has
@@ -203,6 +206,31 @@ it is left over.
 A free list of a BMT page that leads to an mcell with a part of a file is
 damaged.  It is ignored as a whole when `fsck_advfs` looks for files, and is
 made again.
+
+### A map that can have lost an extent
+
+A damaged entry can leave blocks out of an extent map that still can be read.
+They then look like a leak.  Many such maps are never written by the module.
+The message is `tag <n> <reason>, and blocks that nothing uses can be from it`,
+with one of these reasons:
+
+- `has an extent map without an entry`,
+- `has an extent without pages`,
+- `has a hole at the end, or two in a row`,
+- `has an extent map that starts behind page 0`,
+- `has an mcell without extents` or `has a chain of mcells without a page`.
+
+Older volumes can have such maps and be fine.  So this is only reported if there
+are blocks that are allocated and that nothing uses.  Then `-p` frees nothing
+and exits with 4.  `-y` writes the map as the module would, and frees the
+blocks.
+
+When blocks were freed as leaks, the line `Freed <n> blocks that were
+allocated, but that nothing used.` follows `<n> repairs written.`
+
+Limit: an entry in the middle of a file can be damaged so that it reads as a
+hole.  The file then looks like a sparse one, and `-p` frees the blocks of that
+hole.  The line with the number of freed blocks is the only sign.
 
 ## Errors and leaks
 
@@ -588,6 +616,7 @@ $ fsck_advfs -p l.img
 Checking again after the repairs.
 115 files, 4 directories, 1 other, 448 of 8192 blocks allocated
 1 repairs written.
+Freed 1 blocks that were allocated, but that nothing used.
 CLEAN: repaired
 ```
 
@@ -609,6 +638,7 @@ Checking again after the repairs.
 [LEAK] volume 1: blocks 944-944 are allocated, but nothing uses them: repairing
 329 files, 96 directories, 3 other, 1673 of 32768 blocks allocated
 3 repairs written.
+Freed 1 blocks that were allocated, but that nothing used.
 CLEAN: repaired
 ```
 
