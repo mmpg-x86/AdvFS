@@ -35,8 +35,8 @@ and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
 `-y` are refused, together or apart.  `-p` and `-a` are the same.
 
 A volume of [format version 5](README.md#format-version-5) or newer is refused
-in every mode, also with `-n` and `-S`, and nothing is changed.  The exit status
-is 8.
+in every mode, also with `-n` and `-S`, and nothing is changed.  So is a damaged
+one that can be of version 5.  The exit status is 8.
 
 ## What is checked
 
@@ -175,6 +175,10 @@ is allocated and belongs to no file, or if the extent in front of the gap seems
 to go on over its blocks, or if the map has a wrong block where the mcell has
 a hole.  The last case is for files with punched holes.  Otherwise the mcell is
 what a crash leaves, and a leak.
+
+A directory has lost nothing if its map still has all the blocks of the mcell,
+for any pages.  The mcell is then not reported as left out, but is a leak.  An
+interrupted repair that closed a hole can leave such mcells.
 
 Limit: a crash can cause this message too.  A large change of an extent map
 takes the module several transactions.  If the system stops between them, the
@@ -355,19 +359,33 @@ Within a step the blocks are written in this order, with a flush after each
 part:
 
 1. the copies of shared blocks,
-2. what is newly allocated in the storage bitmaps, and blocks that were not in
-   use,
-3. the mcells,
-4. the tag directory,
-5. the directories and the other blocks, and the bitmaps as they are to be, so
+2. what is newly allocated in the storage bitmaps, blocks that were not in
+   use, and tags that are freed,
+3. new mcells, in places that were free on the disk,
+4. the other changes of mcells, which lead to the new ones.  Mcells that are to
+   be freed stay,
+5. the tag directory,
+6. the mcells that are freed,
+7. the directories and the other blocks, and the bitmaps as they are to be, so
    also what was freed,
-6. the journal.
+8. the journal.
+
+A new extent map is written to mcells that were free on the disk.  Of the old
+mcells behind the first one, only those on its page are used again, as they
+change in the same write.  So a file has its old map or its new one if the run
+ends half way.
+
+Limit: a run does not use mcells again that it has freed, leaked ones too.  If
+the BMT has no other free mcell, the repair that needs one fails and is taken
+back, and the exit status is 4.  A later run can use what this one has freed.
 
 So if a run with `-p` ends half way, another run with `-p` can go on.  This has
 been tested by ending the program at each write while it made `lost+found`, gave
 back leaked blocks and freed a deleted file, with a clean and with a dirty
-journal.  For `-y` it has been tested for the separation of the shared blocks of
-files, not of directories, and not for other repairs.  One state is not like that of a
+journal.  It has also been tested while `-p` closed the hole of a directory
+whose map goes through several BMT pages.  For `-y` it has been tested for the
+separation of the shared blocks of files, also of files with such maps, not of
+directories, and not for other repairs.  One state is not like that of a
 crash: a new `lost+found` that has no tag yet.  `-p` [gives it its tag
 back](#a-file-that-nothing-leads-to).
 

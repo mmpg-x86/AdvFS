@@ -186,7 +186,8 @@ log: 0 pages without a record, log is clean
 ```
 
 A volume of [format version 5](README.md#format-version-5) or newer is refused
-by every command, and nothing is changed.  The exit status is 1.
+by every command, and nothing is changed.  So is a damaged one that can be of
+version 5.  The exit status is 1.
 
 ## Exit codes
 
