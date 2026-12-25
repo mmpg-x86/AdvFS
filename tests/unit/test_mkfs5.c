@@ -3686,12 +3686,17 @@ lost_names(void)
 /* Blocks from new on */
 #define B_USERS		0U	/* three */
 #define B_GROUPS	3U
+#define B_PROJECTS	4U
 /* Cells in block 2 of the cell file */
 #define C_USERS		2U
 #define C_GROUPS	3U
 #define C_OWNED		4U	/* three files without contents */
+#define C_PROJECTS	7U
 
 static uint32_t person;		/* has two files */
+#define PROJECT		7U
+#define ALL_QUOTAS	(ADVFS5_FSET_USRQUOTA | ADVFS5_FSET_GRPQUOTA |	\
+	ADVFS5_FSET_PRJQUOTA)
 #define LAST_ID		(UINT32_MAX - 1U)	/* has one */
 
 static void
@@ -3715,7 +3720,16 @@ quota_block(uint32_t b, uint64_t num, uint64_t id, uint64_t nfile,
 	put(new + b, q - id % per);
 }
 
-/* The files with the use of users and groups, and some files that they own */
+/* The entry of an id, and in *p what put() needs */
+static advfs5_quota_t *
+quota_of(uint32_t b, uint32_t id, advfs5_quota_t **p)
+{
+	*p = get(new + b);
+	return *p + id % advfs5_per_blk(bs, sizeof(**p));
+}
+
+/* The files with the use of users, groups and projects, and some files that
+ * they own */
 static void
 make_quotas(void)
 {
@@ -3726,7 +3740,9 @@ make_quotas(void)
 	advfs5_filenum_t *n;
 	advfs5_fileset_t *s;
 	advfs5_extent_t *e;
+	advfs5_quota_t *p, *q;
 	advfs5_file_t *f;
+	uint8_t *map;
 	uint32_t i;
 
 	person = 2U * per + 5U;
@@ -3734,7 +3750,12 @@ make_quotas(void)
 	quota_block(B_USERS + 1U, ADVFS5_FILE_USRQUOTA, person, 2, 0);
 	quota_block(B_USERS + 2U, ADVFS5_FILE_USRQUOTA, LAST_ID, 1, 0);
 	quota_block(B_GROUPS, ADVFS5_FILE_GRPQUOTA, 0, 4, 1);
-	set_bits(new, 4, true, 0);
+	quota_block(B_PROJECTS, ADVFS5_FILE_PRJQUOTA, 0, 2, 1);
+	q = quota_of(B_PROJECTS, PROJECT, &p);
+	q->files = ADVFS_W64(2ULL);
+	q->files_hard = ADVFS_W64(9ULL);
+	put(new + B_PROJECTS, p);
+	set_bits(new, 5, true, 0);
 
 	c = get(cells + 2U);
 	f = file(&c[C_USERS], ADVFS5_FILE_USRQUOTA, ADVFS5_FT_REG,
@@ -3757,15 +3778,26 @@ make_quotas(void)
 	e = rec(&c[C_GROUPS], ADVFS5_CR_EXTENTS, 2U * sizeof(*e));
 	e[0].at = ADVFS_W64(advfs5_addr(1, new + B_GROUPS));
 	e[1].off = ADVFS_W64(1ULL);
+	f = file(&c[C_PROJECTS], ADVFS5_FILE_PRJQUOTA, ADVFS5_FT_REG, bs);
+	f->extents = f->blks = ADVFS_W64(1ULL);
+	e = rec(&c[C_PROJECTS], ADVFS5_CR_EXTENTS, 2U * sizeof(*e));
+	e[0].at = ADVFS_W64(advfs5_addr(1, new + B_PROJECTS));
+	e[1].off = ADVFS_W64(1ULL);
 	for (i = 0; i < 3U; i++) {
 		f = file(&c[C_OWNED + i], ADVFS5_FILE_FIRST + i, ADVFS5_FT_REG,
 		    0);
 		f->uid = ADVFS_W32(i < 2U ? person : LAST_ID);
+		f->project = ADVFS_W32(i > 0 ? PROJECT : 0U);
 	}
 	s = find(&c[C_FSET], ADVFS5_CR_FILESET);
 	s->files = ADVFS_W64(4ULL);
-	s->flags = ADVFS_W32(ADVFS5_FSET_USRQUOTA | ADVFS5_FSET_GRPQUOTA);
+	s->flags = ADVFS_W32(ALL_QUOTAS);
 	put(cells + 2U, c);
+	if (advfs5_cells_per_blk(bs) == 8U) {
+		map = get(cells);
+		map[0] |= 4;
+		put(cells, map);
+	}
 
 	n = get(files + 1U);
 	for (i = 0; i < 5U; i++) {
@@ -3775,18 +3807,13 @@ make_quotas(void)
 		n[num].cell = ADVFS_W64(advfs5_cell_addr(1, 2, C_USERS + i));
 		n[num].reuse = ADVFS_W32(REUSE);
 	}
+	n[ADVFS5_FILE_PRJQUOTA].cell = ADVFS_W64(advfs5_cell_addr(1, 2,
+	    C_PROJECTS));
+	n[ADVFS5_FILE_PRJQUOTA].reuse = ADVFS_W32(REUSE);
 	put(files + 1U, n);
 	for (i = 0; i < 3U; i++)
 		add_name(root, name[i], ADVFS5_FILE_FIRST + i, REUSE,
 		    ADVFS5_FT_REG);
-}
-
-/* The entry of an id, and in *p what put() needs */
-static advfs5_quota_t *
-quota_of(uint32_t b, uint32_t id, advfs5_quota_t **p)
-{
-	*p = get(new + b);
-	return *p + id % advfs5_per_blk(bs, sizeof(**p));
 }
 
 static void
@@ -3808,6 +3835,9 @@ spoil_quotas(void)
 	q = quota_of(B_GROUPS, 0, &p);
 	q->files = ADVFS_W64(3ULL);
 	put(new + B_GROUPS, p);
+	q = quota_of(B_PROJECTS, PROJECT, &p);
+	q->files = ADVFS_W64(1ULL);
+	put(new + B_PROJECTS, p);
 }
 
 /* A user without a place in the quota */
@@ -3820,18 +3850,50 @@ no_entry(void)
 }
 
 static void
-no_quota_file(void)
+remove_quota(uint64_t num, uint32_t n, uint32_t b)
 {
-	advfs5_filenum_t *n = get(files + 1U);
+	advfs5_filenum_t *f = get(files + 1U);
 	advfs5_cell_t *c;
+	uint8_t *map;
 
-	n[ADVFS5_FILE_GRPQUOTA].cell = 0;
-	put(files + 1U, n);
+	f[num].cell = 0;
+	put(files + 1U, f);
 	c = get(cells + 2U);
-	memset(&c[C_GROUPS], 0, sizeof(*c));
+	memset(&c[n], 0, sizeof(*c));
 	put(cells + 2U, c);
-	set_bits(new + B_GROUPS, 1, false, 0);
+	set_bits(new + b, 1, false, 0);
+	if (advfs5_cells_per_blk(bs) == 8U) {
+		map = get(cells);
+		map[0] &= (uint8_t)~4U;
+		put(cells, map);
+	}
 }
+
+static void
+no_groups(void)
+{
+	remove_quota(ADVFS5_FILE_GRPQUOTA, C_GROUPS, B_GROUPS);
+}
+
+static void
+no_projects(void)
+{
+	remove_quota(ADVFS5_FILE_PRJQUOTA, C_PROJECTS, B_PROJECTS);
+}
+
+/* With nothing to correct, only the mark goes */
+static const struct {
+	void		(*make)(void);
+	uint32_t	flag;
+	const char	*what, *text;
+} offs[] = {
+	{ no_entry,	ADVFS5_FSET_USRQUOTA, "users",
+	    "fileset 1: 1 users have files and no place in the quotas" },
+	{ no_groups,	ADVFS5_FSET_GRPQUOTA, "groups",
+	    "the quotas for groups are on, but file 4 does not exist\n" },
+	{ no_projects,	ADVFS5_FSET_PRJQUOTA, "projects",
+	    "the quotas for projects are on, but file 5 does not exist\n" },
+};
 
 static void
 quotas(void)
@@ -3853,7 +3915,7 @@ quotas(void)
 
 	spoil_quotas();
 	keep(bad, false);
-	refused(__LINE__, "-n", 4, "NOT CLEAN: 5 errors, 0 leaks; \"fsck_advfs "
+	refused(__LINE__, "-n", 4, "NOT CLEAN: 6 errors, 0 leaks; \"fsck_advfs "
 	    "-p\" repairs that\n", bad);
 	snprintf(text, sizeof(text), "fileset 1: user %u has 2 files with 0 "
 	    "blocks, and not 0 with 0 as in the quotas\n", person);
@@ -3862,9 +3924,11 @@ quotas(void)
 	    "as") != NULL);
 	CHECK(strstr(out, "user 1 has 0 files with 0 blocks, and not 1 with 0 "
 	    "as") != NULL);
+	CHECK(strstr(out, "project 7 has 2 files with 0 blocks, and not 1 with "
+	    "0 as") != NULL);
 	CHECK(run(ADVFSDB_PATH, "", "verify") == 1);
-	FSCK("-p", 1, "The use of 5 users and groups was corrected in the "
-	    "quotas.\nCLEAN: repaired\n");
+	FSCK("-p", 1, "The use of 6 users, groups and projects was corrected "
+	    "in the quotas.\nCLEAN: repaired\n");
 	CHECK(strstr(out, "files and folders") == NULL &&
 	    strstr(out, "bitmap") == NULL);
 	good(__LINE__);
@@ -3883,45 +3947,30 @@ quotas(void)
 	spoil_quotas();
 	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t, r->flags = 0);
 	good(__LINE__);
-	no_quota_file();
+	no_groups();
+	no_projects();
 	good(__LINE__);
 	keep(mem, true);
 
-	/* With nothing to correct, only the mark goes */
-	for (i = 0; i < 2U; i++) {
-		if (i == 0)
-			no_entry();
-		else
-			no_quota_file();
+	for (i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
+		offs[i].make();
 		keep(bad, false);
-		refused(__LINE__, "-p", 4, i == 0 ? "fileset 1: 1 users have "
-		    "files and no place in the quotas" : "the quotas for groups "
-		    "are on, but file 4 does not exist\n", bad);
+		refused(__LINE__, "-p", 4, offs[i].text, bad);
 		CHECK(strstr(out, "\"fsck_advfs -y\" repairs that") != NULL);
-		FSCK("-y", 1, i == 0 ? "The quotas for users of fileset 1 were "
-		    "turned off, so their limits are not enforced.\nTurn them "
-		    "on" : "The quotas for groups of fileset 1 were turned "
-		    "off, so their limits are not enforced.\nTurn them on");
-		CHECK(strstr(out, "projects") == NULL);
+		snprintf(text, sizeof(text), "The quotas for %s of fileset 1 "
+		    "were turned off, so their limits are not enforced.\n"
+		    "Turn them on", offs[i].what);
+		FSCK("-y", 1, text);
 		good(__LINE__);
 		s = find((advfs5_cell_t *)get(cells + 2U) + C_FSET,
 		    ADVFS5_CR_FILESET);
-		CHECK(ADVFS_R32(s->flags) == (i == 0 ? ADVFS5_FSET_GRPQUOTA :
-		    ADVFS5_FSET_USRQUOTA));
+		CHECK(ADVFS_R32(s->flags) == (ALL_QUOTAS & ~offs[i].flag));
 		keep(mem, true);
 	}
 
 	/* The use follows what is repaired in the files */
 	IN_CELL(C_ROOT, ADVFS5_CR_FILE, advfs5_file_t, r->blks = 0);
 	FSCK("-y", 1, "1 errors in files and folders were repaired.\nCLEAN");
-	keep(mem, true);
-	/* But not that of projects */
-	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
-	    r->flags |= ADVFS_W32(ADVFS5_FSET_PRJQUOTA));
-	good(__LINE__);
-	IN_CELL(C_ROOT, ADVFS5_CR_FILE, advfs5_file_t, r->blks = 0);
-	FSCK("-y", 1, "The quotas for projects were not corrected: their use "
-	    "can be wrong now.\nCLEAN");
 	/* The blocks of a quota are of nobody */
 	IN_CELL(C_USERS, ADVFS5_CR_FILE, advfs5_file_t, r->blks = 0);
 	FSCK("-y", 1, "1 errors in files and folders were repaired.\nCLEAN");
@@ -3931,7 +3980,7 @@ quotas(void)
 	spoil_quotas();
 	CHECK(pwrite(fd, "x", 1, (off_t)((new + B_USERS) * bs + bs / 2U)) == 1);
 	keep(bad, false);
-	refused(__LINE__, "-y", 4, "NOT CLEAN: 4 errors", bad);
+	refused(__LINE__, "-y", 4, "NOT CLEAN: 5 errors", bad);
 	CHECK(strstr(out, "no place") == NULL);
 	keep(mem, true);
 
@@ -3948,7 +3997,7 @@ quotas(void)
 		rc = run(cmd, "-p", "");
 		CHECK(rc == 99 || rc == 1);
 		CHECK(check() == ADVFS_E_OK && res.nerr == 0 &&
-		    res.nfix == res.nuse && res.nfix <= 5U);
+		    res.nfix == res.nuse && res.nfix <= 6U);
 		if (rc == 1)
 			break;
 		CHECK(run(FSCK_PATH, "-p", "") <= 1);

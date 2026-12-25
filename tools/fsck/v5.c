@@ -268,24 +268,22 @@ verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, uint32_t nlost,
 static void
 quotas(const advfs5_check_res_t *r)
 {
+	static const char *const kind[] = { "users", "groups", "projects" };
 	const uint32_t max = sizeof(r->off) / sizeof(r->off[0]);
 	uint32_t i;
 
 	for (i = 0; i < r->noff && i < max; i++)
 		printf("The quotas for %s of fileset %" PRIu64 " were turned "
 		    "off, so their limits are not enforced.\n",
-		    r->off[i].file == ADVFS5_FILE_USRQUOTA ? "users" : "groups",
+		    kind[r->off[i].file - ADVFS5_FILE_USRQUOTA],
 		    r->off[i].fileset);
 	if (r->noff > max)
 		printf("The same for %u more quotas.\n", r->noff - max);
 	if (r->noff > 0)
 		printf("Turn them on again: that counts the files.\n");
-	if (r->prj_blks)
-		printf("The quotas for projects were not corrected: their use "
-		    "can be wrong now.\n");
 	if (r->nuse > 0)
-		printf("The use of %" PRIu64 " users and groups was corrected "
-		    "in the quotas.\n", r->nuse);
+		printf("The use of %" PRIu64 " users, groups and projects was "
+		    "corrected in the quotas.\n", r->nuse);
 }
 
 /* The last line if nothing is written */

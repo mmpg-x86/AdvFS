@@ -35,6 +35,8 @@ struct place {
 };
 
 /* A file of a fileset, by its number */
+#define QUOTAS		3U	/* in the order of their files and marks */
+
 struct file {
 	uint64_t	 parent;
 	uint32_t	 parent_reuse;
@@ -53,7 +55,7 @@ struct file {
 	uint64_t	 cell;		/* address of the first one */
 	/* Whose it is, for the quotas */
 	bool		 counted;
-	uint32_t	 uid, gid;
+	uint32_t	 id[QUOTAS];	/* user, group and project */
 	uint64_t	 blks;
 	/* For a folder */
 	struct place	 name;		/* the only one, or none */
@@ -1006,8 +1008,9 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 	file->nlink = ADVFS_R32(f->nlink);
 	file->parent = ADVFS_R64(f->parent);
 	file->parent_reuse = ADVFS_R32(f->parent_reuse);
-	file->uid = ADVFS_R32(f->uid);
-	file->gid = ADVFS_R32(f->gid);
+	file->id[0] = ADVFS_R32(f->uid);
+	file->id[1] = ADVFS_R32(f->gid);
+	file->id[2] = ADVFS_R32(f->project);
 
 	ok = fine(ck, advfs5_fs_map(&ck->fs, &c, &map), who);
 	n = mark_map(ck, &map, who);
@@ -1022,8 +1025,6 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		    n, blks);
 		patch64(ck, addr, FIELD(blks), n);
 		blks = n;
-		if ((s->flags & ADVFS5_FSET_PRJQUOTA) && is_counted(num))
-			ck->res->prj_blks = true;
 	}
 	if (data > 0 && data != size) {
 		mend(ck, "%s: it has %" PRIu64 " bytes, and not %" PRIu64, who,
@@ -1770,7 +1771,9 @@ check_links(struct check *ck, struct fileset *s)
 /* Quotas                                                             */
 /* ------------------------------------------------------------------ */
 
-/* What the files of a user or group add up to */
+static const char *const quota_kind[QUOTAS] = { "user", "group", "project" };
+
+/* What the files of a user, group or project add up to */
 struct use {
 	uint32_t	 id;
 	bool		 seen;		/* the quota has a place for it */
@@ -1793,13 +1796,13 @@ use_cmp(const void *pa, const void *pb)
 
 /* The same files are counted for the sums of the fileset */
 static bool
-count_uses(const struct fileset *s, bool group, struct uses *l)
+count_uses(const struct fileset *s, uint64_t kind, struct uses *l)
 {
 	const struct file *f;
 	size_t n = 0, k = 0;
 	uint64_t i;
 
-	l->kind = group ? "group" : "user";
+	l->kind = quota_kind[kind];
 	l->n = 0;
 	l->u = calloc((size_t)s->count + 1U, sizeof(*l->u));
 	if (l->u == NULL)
@@ -1808,7 +1811,7 @@ count_uses(const struct fileset *s, bool group, struct uses *l)
 		f = &s->file[i];
 		if (!f->counted)
 			continue;
-		l->u[n].id = group ? f->gid : f->uid;
+		l->u[n].id = f->id[kind];
 		l->u[n].files = 1;
 		l->u[n++].blks = f->blks;
 	}
@@ -1922,10 +1925,9 @@ quota_off(struct check *ck, struct fileset *s, uint64_t num)
 static void
 check_quota(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 {
-	const uint32_t flag = ADVFS5_FSET_USRQUOTA << (num -
-	    ADVFS5_FILE_USRQUOTA);
-	const bool compare = (s->flags & flag) && !ck->res->missing &&
-	    !ck->res->newer && num != ADVFS5_FILE_PRJQUOTA;
+	const uint64_t kind = num - ADVFS5_FILE_USRQUOTA;
+	const bool compare = (s->flags & (ADVFS5_FSET_USRQUOTA << kind)) &&
+	    !ck->res->missing && !ck->res->newer;
 	struct uses l = { .u = NULL };
 	uint64_t missing = 0, first = 0;
 	bool good, all;
@@ -1943,7 +1945,7 @@ check_quota(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 
 	if (advfs5_fs_cell(&ck->fs, addr, &cell, &c) != ADVFS_E_OK)
 		return;
-	if (compare && !count_uses(s, num == ADVFS5_FILE_GRPQUOTA, &l)) {
+	if (compare && !count_uses(s, kind, &l)) {
 		ck->rc = ADVFS_E_NOMEM;
 		return;
 	}
@@ -1982,19 +1984,19 @@ static void
 check_no_quota(struct check *ck, struct fileset *s)
 {
 	uint64_t num;
-	uint32_t flag = ADVFS5_FSET_USRQUOTA;
+	uint32_t i;
 
 	if (ck->res->missing)
 		return;
-	for (num = ADVFS5_FILE_USRQUOTA; num <= ADVFS5_FILE_GRPQUOTA; num++) {
-		if ((s->flags & flag) && (num >= s->nfile ||
-		    !s->file[num].used)) {
+	for (i = 0; i < QUOTAS; i++) {
+		num = ADVFS5_FILE_USRQUOTA + i;
+		if ((s->flags & (ADVFS5_FSET_USRQUOTA << i)) &&
+		    (num >= s->nfile || !s->file[num].used)) {
 			mend(ck, "%s: the quotas for %ss are on, but file %"
-			    PRIu64 " does not exist", s->who, num ==
-			    ADVFS5_FILE_USRQUOTA ? "user" : "group", num);
+			    PRIu64 " does not exist", s->who, quota_kind[i],
+			    num);
 			quota_off(ck, s, num);
 		}
-		flag <<= 1;
 	}
 }
 
