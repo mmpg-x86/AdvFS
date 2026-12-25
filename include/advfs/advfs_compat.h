@@ -20,6 +20,7 @@
 #include <linux/stddef.h>
 #include <linux/string.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 
 #else /* userspace */
 
@@ -29,6 +30,18 @@
 #include <string.h>
 
 #endif /* ADVFS_KERNEL */
+
+/* n / d, and what is left. 32-bit kernels have no operator for it. */
+static inline uint64_t
+advfs_div64(uint64_t n, uint32_t d, uint32_t *rem)
+{
+#ifdef ADVFS_KERNEL
+	return div_u64_rem(n, d, rem);
+#else
+	*rem = (uint32_t)(n % d);
+	return n / d;
+#endif
+}
 
 /*
  * ADVFS_STATIC_ASSERT -- compile-time assertion.
