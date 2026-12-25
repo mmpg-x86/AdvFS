@@ -18,8 +18,9 @@
 
 #define crc_add(crc, p, len)	crc32c(crc, p, len)
 #else
-#if defined(__x86_64__) && defined(__GNUC__)
-/* The instruction of SSE4.2.  Whether the CPU has it is known at run time. */
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(_KERNEL)
+/* The instruction of SSE4.2.  Whether the CPU has it is known at run time, but
+ * no kernel has what the compiler needs for that. */
 #define CRC_SSE
 __attribute__((target("sse4.2")))
 static uint32_t
