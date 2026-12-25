@@ -24,7 +24,7 @@ SSH_VM  = ssh -p 2222 -i ~/.ssh/netbsd_vm -o StrictHostKeyChecking=no root@local
 SHARED  = $(HOME)/research/advfs/shared
 
 SUBDIRS = lib/advfs lib/userspace tools/mkfs tools/advfsdb tools/fsck tools/advfs-replay \
-	tools/advfsimg-populate tools/advfs-vrestore
+	tools/advfsimg-populate tools/advfs-vrestore tools/advfs-migrate
 ifeq ($(shell uname -s),Linux)
 SUBDIRS += tools/defrag
 endif
