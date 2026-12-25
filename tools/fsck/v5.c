@@ -104,7 +104,8 @@ again(advfs5_dev_t *v, uint32_t n, bool *more)
 		    advfs5_hdrs_same(&v[i].hdrs);
 	ok = ok && advfs5_check(v, n, null, &r) == ADVFS_E_OK &&
 	    !r.replay && !r.cut && !r.missing && !r.newer;
-	if (ok && r.nerr + r.nfix + r.nleak + r.nold > 0) {
+	/* With records that are not known these are left as they are */
+	if (ok && r.nerr + r.nfix + (r.unknown ? 0 : r.nleak + r.nold) > 0) {
 		ok = more != NULL;
 		if (ok)
 			*more = true;
@@ -208,7 +209,7 @@ advice(const advfs5_check_res_t *r, bool only_fix, bool only_lost, bool back,
 		return back ? "; \"fsck_advfs -y\" goes back to the older cells" :
 		    "; \"fsck_advfs -p\" repairs that";
 	if (!only_lost)
-		return mode == M_CHECK ? "" :
+		return mode == M_CHECK || r->nerr == 0 ? "" :
 		    ", as this repair of version 5 is not there yet";
 	if (r->cut)
 		return "; make a copy of the volume first, then \"fsck_advfs "
@@ -316,10 +317,10 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 {
 	bool differ, any = false, lost = false, names;
 	uint64_t cells;
-	advfs5_check_res_t r;
+	advfs5_check_res_t r, left;
 	advfs5_fix_t fix;
 	uint32_t i, nerr = 0, nlost = 0;
-	const char *why = NULL;
+	const char *why = NULL, *keep = NULL;
 	int rc, ret;
 
 	for (i = 0; i < n; i++) {
@@ -348,6 +349,23 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 			printf("There can be no new log: %s\n", why);
 		why = NULL;
 	}
+	left = r;
+	if (rc == ADVFS_E_OK && r.unknown && !r.missing && !r.newer &&
+	    r.nfix + r.nleak + r.nold > 0) {
+		keep = "there are records that this program does not know, and "
+		    "what looks wrong can be right because of them.  Use a "
+		    "newer fsck_advfs";
+		if (nerr + r.nerr + r.nfix > 0) {
+			printf("NOT CLEAN: %" PRIu64 " errors, %" PRIu64
+			    " leaks: this cannot be repaired: %s; %s\n", nerr +
+			    r.nerr + r.nfix, r.nleak, keep, nothing(first));
+			if (mode != M_CHECK)
+				advfs5_fix_free(&fix);
+			return EX_LEFT;
+		}
+		/* The log and the headers have nothing to do with that */
+		r.nleak = r.nold = 0;
+	}
 	ret = verdict(rc, &r, nerr, nlost, mode, first);
 	/* -p says so, too */
 	if (ret == EX_CLEAN && mode == M_CHECK && any &&
@@ -370,7 +388,7 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 		if (mode != M_CHECK)
 			advfs5_fix_free(&fix);
 		if (ret == EX_CLEAN)
-			ret = leaks(&r, strict, why);
+			ret = leaks(&left, strict, keep != NULL ? keep : why);
 		return ret;
 	}
 	/* That takes space, so everything else has to be right first.  A patch
@@ -410,6 +428,10 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 	if (r.nold > 0)
 		printf("The sums of the free space were corrected.\n");
 	any = any || r.cut || r.nfix + r.nleak + r.nold > 0;
+	if (keep != NULL) {
+		ret = leaks(&left, strict, keep);
+		return ret == EX_CLEAN && any ? EX_FIXED : ret;
+	}
 	if (more != NULL && *more)
 		return EX_FIXED;
 	printf("CLEAN%s\n", any ? ": repaired" : "");
@@ -451,7 +473,8 @@ v5_run(char *const *paths, uint32_t n, enum mode mode, bool strict)
 		rc = advfs5_vol_open(&v[nopen], paths[nopen], mode != M_CHECK);
 		if (rc == ADVFS_E_CORRUPT)
 			fprintf(stderr, "%s: there is no good header of "
-			    "version 5\n", paths[nopen]);
+			    "version 5.  Leave it out if it was removed from "
+			    "the filesystem.\n", paths[nopen]);
 		if (rc != ADVFS_E_OK)
 			continue;
 		v[nopen].cut_log = true;

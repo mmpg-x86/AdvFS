@@ -882,6 +882,19 @@ find_first(const struct check *ck, uint64_t fileset, uint64_t file, size_t *n)
 }
 
 /* All cells of a volume, for themselves */
+/* Whether each record is known.  Also in a cell that nothing leads to. */
+static bool
+all_known(const advfs5_cell_t *c)
+{
+	const advfs5_cellrec_t *r = NULL;
+
+	while ((r = advfs5_cellrec_next(c, r)) != NULL) {
+		if (!advfs5_cellrec_known(r))
+			return false;
+	}
+	return true;
+}
+
 static void
 check_cells(struct check *ck, uint32_t vd)
 {
@@ -930,6 +943,9 @@ check_cells(struct check *ck, uint32_t vd)
 			    c[i].kind : UNREAD;
 			if (state != ADVFS5_CELL_OK)
 				ck->unread = true;
+			else if (c[i].kind != ADVFS5_CELL_FREE &&
+			    !all_known(&c[i]))
+				ck->res->unknown = true;
 			if (state == ADVFS5_CELL_OK && c[i].kind ==
 			    ADVFS5_CELL_FIRST && !add_first(ck, &c[i],
 			    advfs5_cell_addr(vd, pos, i)))
@@ -3722,7 +3738,7 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		    ", so there can be no new log", res->newest);
 	rc = ck->rc;
 	if (fix != NULL && (rc != ADVFS_E_OK || res->nerr > 0 ||
-	    res->missing || res->newer))
+	    res->missing || res->newer || res->unknown))
 		advfs5_fix_free(fix);
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		free(fixed[vd]);

@@ -48,6 +48,10 @@ typedef struct advfs5_check_res {
 	bool		 missing;	/* not all volumes were given */
 	bool		 newer;		/* has something that is not known here,
 					 * and can own blocks */
+	bool		 unknown;	/* a cell has a record that is not known
+					 * here, with any mark: what looks like a
+					 * leak or a wrong count can be right,
+					 * and there is no repair for it */
 } advfs5_check_res_t;
 
 /*

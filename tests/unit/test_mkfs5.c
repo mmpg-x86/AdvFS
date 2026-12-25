@@ -2725,6 +2725,75 @@ hdr_conflict(uint8_t *mem)
 	put_hdrs(&hdr, true);
 }
 
+/* A record that is not known can own blocks and be counted, whatever its mark
+ * says.  So nothing is freed or counted again. */
+static void
+not_known(void)
+{
+	uint8_t *mem = calloc(1, (size_t)(64U + NEW_BLKS + 1U) * bs);
+	uint8_t *was = calloc(1, (size_t)(64U + NEW_BLKS + 1U) * bs);
+	advfs5_cell_t *c;
+	uint32_t i;
+
+	CHECK(mem != NULL && was != NULL);
+	if (mem == NULL || was == NULL)
+		return;
+	keep(was, false);
+	for (i = ADVFS5_UNKNOWN_REFUSE; i <= ADVFS5_UNKNOWN_KEEP; i++) {
+		keep(was, true);
+		c = get(cells + 2U);
+		(void)rec(&c[C_TINY], 77, 8);
+		((advfs5_cellrec_t *)(void *)(c[C_TINY].recs +
+		    ADVFS_R16(c[C_TINY].used) - 16U))->unknown = (uint8_t)i;
+		put(cells + 2U, c);
+		if (i == ADVFS5_UNKNOWN_KEEP)
+			FSCK("-y", 0, "blocks in use\nCLEAN\n");
+		leaked();
+		keep(mem, false);
+		if (i != ADVFS5_UNKNOWN_KEEP) {
+			refused(__LINE__, "-p", 8, "NOT KNOWN: ", mem);
+			refused(__LINE__, "-y", 8, "NOT KNOWN: ", mem);
+			continue;
+		}
+		refused(__LINE__, "-n", 0, "CLEAN: 1 leaks\n", mem);
+		CHECK(strstr(out, "records that this program does not know") !=
+		    NULL);
+		refused(__LINE__, "-p", 0, "CLEAN: 1 leaks\n", mem);
+		refused(__LINE__, "-y --strict", 4, "NOT CLEAN: 1 leaks\n",
+		    mem);
+		/* The copies of the header are written all the same */
+		spoil(ADVFS5_HDR_NEAR_POS);
+		COPIES("-p", 1, "CLEAN: 1 leaks\n");
+		FSCK("-n", 0, "CLEAN: 1 leaks\n");
+		CHECK(strstr(out, "[OLD]") == NULL);
+		/* A count that is wrong */
+		IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
+		    r->files = ADVFS_W64(ADVFS_R64(r->files) + 1U));
+		keep(mem, false);
+		refused(__LINE__, "-p", 4, "nothing was written", mem);
+		refused(__LINE__, "-y", 4, "nothing was written", mem);
+		/* In a cell that nothing leads to, if there is one */
+		if (advfs5_cells_per_blk(bs) <= C_ATTR2 + 1U)
+			continue;
+		keep(was, true);
+		c = get(cells + 2U);
+		c[C_ATTR2 + 1U] = c[C_TINY];
+		c[C_ATTR2 + 1U].file = ADVFS_W64(999ULL);
+		(void)rec(&c[C_ATTR2 + 1U], 77, 8);
+		((advfs5_cellrec_t *)(void *)(c[C_ATTR2 + 1U].recs +
+		    ADVFS_R16(c[C_ATTR2 + 1U].used) - 16U))->unknown =
+		    (uint8_t)i;
+		put(cells + 2U, c);
+		leaked();
+		keep(mem, false);
+		refused(__LINE__, "-p", 4, "nothing was written", mem);
+	}
+	keep(was, true);
+	good(__LINE__);
+	free(mem);
+	free(was);
+}
+
 /* All of that, also without a place for the far copy, as after an upgrade */
 static void
 hdr_copies(void)
@@ -5732,6 +5801,7 @@ main(void)
 		CHECK(lost_writes(__LINE__, "-y", "ORDER", "", -1) > 8U);
 		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
 		make_files();
+		not_known();
 		trees();
 		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
 		hdr_copies();
