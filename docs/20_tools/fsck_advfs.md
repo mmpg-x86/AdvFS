@@ -712,9 +712,16 @@ differences:
   keeps mode 0700.
 - The log is not replayed.  After a crash the last changes can be missing or
   incomplete.  This is reported if the attributes of the volume can be read.
-- Property lists become `user.*` attributes.  Those whose name is too long for
-  Linux (more than 250 bytes) are lost and reported as
+- Properties become `user.tru64.<name>` attributes.  Those whose name is too
+  long for Linux (more than 244 bytes) are lost and reported as
   `extended attributes are lost`.
+- ACLs of Tru64 are not in force in the copy.  Other users can have more rights
+  than before.  A list is kept as an attribute whose name starts with
+  `user.tru64.DEC_ACL`, and `-S` says how many files and directories had one.
+  This does not change the exit status.  The lists are not converted: the
+  public manuals of Tru64 describe the entries, but differ between the
+  versions.  They do not say how a list is stored in the property, and no
+  volume with a list was available.
 - As for other volumes, device nodes and sockets are left out, and so are
   set-user-ID and set-group-ID bits.
 

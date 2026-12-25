@@ -18,7 +18,7 @@ versions 2 to 4).  Support for Tru64 is limited to
 
 **Warning:** ACLs of Tru64 UNIX are not in force on the new volume.  Files can
 be readable for more users than before.  Check the permissions of the new files
-before others get access to them.
+before others get access to them.  See [Tru64 ACLs](#tru64-acls).
 
 - The old volume is only read.  It is not converted and not repaired.
 - The tool does not write the new volume itself.  The kernel does, as for any
@@ -89,7 +89,7 @@ tool.  `mkfs_advfs` decides them.  Today its block size is always 8192.
 | Status | Meaning |
 |--------|---------|
 | 0 | The comparison found the same, and nothing was reported as lost.  Also the status of `-l`. |
-| 4 | Something is lost or different. |
+| 4 | Something is lost or different, or a Tru64 ACL is not in force. |
 | 8 | Nothing was copied, or not all could be. |
 | 16 | Wrong usage. |
 
@@ -168,7 +168,8 @@ wrong usage.
 - The attributes of the old root directory, on the target directory.
 - All extended attributes of a Linux module volume, under their own names.
   This includes POSIX ACLs and file capabilities.
-- Properties of Tru64 files, as `user.` attributes.
+- Properties of Tru64 files, as `user.tru64.<name>` attributes.  This includes
+  the ACLs, which are [not in force](#tru64-acls).
 - Files that have no name go to `lost+found/#<tag>`.
 
 Run the tool as root.  Without root, owners are not set, and what needs their
@@ -178,18 +179,39 @@ rights is left out.  This is counted as a problem, so the status is not 0.
 
 - **Device nodes of Tru64.**  Their numbers mean other devices on Linux.  Each
   is reported, and the comparison shows it as missing.  Make them again by hand.
-- **Tru64 ACLs as ACLs.**  The tool does not translate them.  What is in a
-  property list of Tru64 becomes a `user.` attribute, which does not limit
-  access.  Files can be readable for more users than before.
+- **Tru64 ACLs as ACLs.**  See [Tru64 ACLs](#tru64-acls).
 - **File flags** (`chflags`).  They are reported.
 - **Change times.**  The new volume has its own.
-- Properties whose name is longer than 250 bytes.  They are reported.
+- Properties whose name is longer than 244 bytes.  They are reported.
 - Extended attributes that the new file system refuses.  They are reported.
   Linux does not allow `user.` attributes on symbolic links, FIFOs, sockets and
   devices.
 - Extended attributes of a version 3 volume of the Linux module.  They are
   reported.
 - Snapshot sharing.  A clone is copied as ordinary files.
+
+## Tru64 ACLs
+
+Tru64 keeps an ACL in the property list of a file.  The tool keeps it as an
+attribute whose name starts with `user.tru64.DEC_ACL`.  Such an attribute does
+not limit access.  Other users can have more rights than before.
+
+The lists are not converted to POSIX ACLs.  The public manuals of Tru64
+describe the entries of a list, but they differ between the versions.  They do
+not say how a list is stored in the property.  No volume with a list was
+available.
+
+After the copy the tool says how many files and directories had a list:
+
+```
+1 files or directories had an access control list.  It is not in force, look at user.tru64.DEC_ACL*.
+```
+
+The exit status is then 4, also if everything else is the same.  `-c` does not
+say this, and can exit with 0.
+
+A symbolic link, FIFO or socket cannot have the attribute on Linux.  That is
+reported.
 
 ## The comparison
 
