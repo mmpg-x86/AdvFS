@@ -55,6 +55,8 @@ typedef struct advfs5_jrnl {
 					 * the first page is good, and that are
 					 * not replayed */
 	uint64_t	 nkept;		/* blocks that are newer on the disk */
+	uint64_t	 nother;	/* the same, but with another owner, so they
+					 * are replaced */
 	/* Only between advfs5_jrnl_begin() and advfs5_jrnl_end() */
 	struct advfs5_run run;
 	struct advfs5_run_seg seg[2U * ADVFS5_LOG_MAX_FLIGHT];
@@ -91,8 +93,9 @@ void advfs5_jrnl_each(const advfs5_jrnl_t *j, void (*fn)(uint32_t vd,
  */
 bool advfs5_jrnl_clean(const advfs5_jrnl_t *j);
 
-/* The newest number that one of the blocks of the replay has on the disk now.
- * No block may get there before the log has the segment. */
+/* The newest number that one of the blocks in the log has on the disk now.  If
+ * the log is clean, that can be no newer one than the log has.  Before a replay
+ * it says nothing: a block that was a part of a file can have anything there. */
 uint64_t advfs5_jrnl_newest(const advfs5_jrnl_t *j);
 
 /*
@@ -123,9 +126,9 @@ int advfs5_jrnl_write(advfs5_jrnl_t *j);
  * number and the checksum in their headers.  It returns when they are in their
  * place.  After the end the log is as an unmount leaves it.
  *
- * If the log was cut, a block that is newer on the disk than the replay makes it
- * is not one of the replay: it was written from a segment that is lost, and is
- * the best that there is.  The start puts the others in their place, and a commit
+ * If the log was cut, a block that is newer on the disk than the replay makes it,
+ * and has the same owner and kind, is not one of the replay: it was written from
+ * a segment that is lost, and is the best that there is.  The start puts the others in their place, and a commit
  * does it without the log.  Until the end has made a new log, no mount accepts
  * the old one, so an interrupted repair starts again.  Before the end the caller
  * raises top to the newest number in any block of metadata, as the ring does not

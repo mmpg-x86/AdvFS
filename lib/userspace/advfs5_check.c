@@ -2729,9 +2729,10 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 	if (no_log && ck->rc == ADVFS_E_OK)
 		ck->rc = ADVFS_E_IO;
 	/* No block may get to its place before the log has it */
-	res->newest = advfs5_jrnl_newest(&ck->fs.jrnl);
-	if (res->newest < ck->fs.newest)
-		res->newest = ck->fs.newest;
+	res->newest = ck->fs.newest;
+	if (ck->fs.jrnl.state == ADVFS5_LOG_OK && !res->cut && !res->replay &&
+	    res->newest < advfs5_jrnl_newest(&ck->fs.jrnl))
+		res->newest = advfs5_jrnl_newest(&ck->fs.jrnl);
 	if (ck->fs.jrnl.state == ADVFS5_LOG_OK && !res->cut &&
 	    res->newest > ck->fs.jrnl.scan.last.seq)
 		err(ck, "log: it ends with segment %" PRIu64 ", but a block "
