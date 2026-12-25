@@ -136,7 +136,7 @@ main(void)
 	db("", "block 32 as bmt", 0, "freeMcellCnt");
 	db("", "block 400 as tagdir", 0, "numAllocTMaps");
 	db("", "block 416 as tagdir", 1, "DAMAGED");
-	db("", "block 400 as sbm", 1, "DAMAGED");
+	db("", "block 400 as sbm", 0, "not current");
 	db("", "block 416 as dir", 0, "..");
 	db("", "owner 32", 0, "page 0 of the RBMT");
 	db("", "owner 1000", 0, "free");
