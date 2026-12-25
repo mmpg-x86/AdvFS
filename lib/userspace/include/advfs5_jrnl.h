@@ -79,6 +79,13 @@ bool advfs5_jrnl_clean(const advfs5_jrnl_t *j);
 const char *advfs5_jrnl_refuse(const advfs5_jrnl_t *j);
 
 /*
+ * The same, if the headers for which advfs5_vol_lost() is true are written
+ * again before that.  Marks of the filesystem count only on volume 1, so this
+ * has to be asked before the header of any volume is written.
+ */
+const char *advfs5_jrnl_refuse_lost(const advfs5_jrnl_t *j);
+
+/*
  * Write the blocks, and leave the log as an unmount does.  Only if the function
  * above has nothing against it, and with volumes that were opened to write.  If
  * it is interrupted at any point, another run does the rest.  *j is old then.

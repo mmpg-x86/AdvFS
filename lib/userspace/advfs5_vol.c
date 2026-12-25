@@ -212,30 +212,56 @@ advfs5_vol_meta(const advfs5_dev_t *v, uint64_t blk,
 	return rc;
 }
 
+/* Write the header h to byte pos, and flush */
+static int
+put_hdr(const advfs5_dev_t *v, const advfs5_hdr_t *h, uint64_t pos)
+{
+	uint8_t buf[4096] = { 0 };
+	advfs5_hdr_t t = *h;
+	int rc;
+
+	t.pos = ADVFS_W64(pos);
+	advfs5_hdr_seal(&t);
+	memcpy(buf, &t, sizeof(t));
+	rc = advfs5_vol_write(v, pos, buf, sizeof(buf));
+	return rc == ADVFS_E_OK ? advfs5_vol_flush(v) : rc;
+}
+
+bool
+advfs5_vol_lost(const advfs5_dev_t *v)
+{
+	return v->h != NULL && v->hdrs.best != ADVFS5_COPY_MAIN &&
+	    !v->hdrs.unsure && !v->hdrs.cut &&
+	    v->sector <= ADVFS_R32(v->h->align_size) &&
+	    advfs5_hdr_access(v->h, true) == ADVFS5_READ_WRITE;
+}
+
+int
+advfs5_vol_restore(advfs5_dev_t *v)
+{
+	int rc;
+
+	if (!advfs5_vol_lost(v))
+		return ADVFS_E_CORRUPT;
+	rc = put_hdr(v, v->h, ADVFS5_HDR_POS);
+	return rc == ADVFS_E_OK ? advfs5_vol_reread(v) : rc;
+}
+
 int
 advfs5_vol_copies(const advfs5_dev_t *v)
 {
 	/* The far one first, and never both at a time */
 	uint64_t pos[2] = { 0, ADVFS5_HDR_NEAR_POS };
-	uint8_t buf[4096];
-	advfs5_hdr_t h;
 	uint32_t i;
 	int rc;
 
 	if (v->h == NULL || v->hdrs.best != ADVFS5_COPY_MAIN || v->hdrs.cut)
 		return ADVFS_E_CORRUPT;
-	h = *v->h;
-	pos[0] = ADVFS_R64(h.far_pos);
+	pos[0] = ADVFS_R64(v->h->far_pos);
 	for (i = 0; i < 2U; i++) {
 		if (pos[i] == 0)
 			continue;	/* there was no place for it */
-		h.pos = ADVFS_W64(pos[i]);
-		advfs5_hdr_seal(&h);
-		memset(buf, 0, sizeof(buf));
-		memcpy(buf, &h, sizeof(h));
-		rc = advfs5_vol_write(v, pos[i], buf, sizeof(buf));
-		if (rc == ADVFS_E_OK)
-			rc = advfs5_vol_flush(v);
+		rc = put_hdr(v, v->h, pos[i]);
 		if (rc != ADVFS_E_OK)
 			return rc;
 	}

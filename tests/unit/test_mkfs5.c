@@ -1426,6 +1426,16 @@ spoil(uint64_t pos)
 	CHECK(pwrite(fd, "x", 1, (off_t)pos + 20) == 1);
 }
 
+/* The header is the one of mkfs again */
+static void
+same_header(void)
+{
+	advfs5_hdr_t h;
+
+	CHECK(pread(fd, &h, sizeof(h), (off_t)ADVFS5_HDR_POS) ==
+	    (ssize_t)sizeof(h) && memcmp(&h, &hdr, sizeof(h)) == 0);
+}
+
 /* fsck with these arguments writes nothing to what keep() knows */
 static void
 refused(int line, const char *args, int want, const char *text,
@@ -1570,9 +1580,56 @@ fsck(void)
 	spoil(ADVFS5_HDR_POS);
 	keep(bad, false);
 	refused(__LINE__, "-n", 4, "one of its copies was used", bad);
-	refused(__LINE__, "-y", 4, "nothing was written", bad);
+	refused(__LINE__, "-p", 4, "nothing was written; \"fsck_advfs -y\" "
+	    "writes the header again\n", bad);
+	/* Another error: it could be the wrong copy */
+	blks();
+	keep(bad, false);
+	refused(__LINE__, "-y", 4, "nothing was written, as", bad);
+	keep(mem, true);
+	log_tiny("HELLO");
+	leaked();
+	FSCK("-y", 1, "The header was written again from a copy.\n"
+	    "The volume was not unmounted: the log was replayed.\n"
+	    "The copies of the header were written again.\n"
+	    "Freed 1 areas that nothing used.\nCLEAN: repaired\n");
+	CHECK(memcmp(on_disk(), "HELLO", 5) == 0);
+	same_header();
+	/* The far one is the only one left */
+	spoil(ADVFS5_HDR_POS);
+	spoil(ADVFS5_HDR_NEAR_POS);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	same_header();
+
+	/* A power cut at each write */
+	for (k = 1; bs == 4096U && k < 60U; k++) {
+		log_tiny("again");
+		spoil(ADVFS5_HDR_POS);
+		spoil(k % 2U == 0 ? far_pos : ADVFS5_HDR_NEAR_POS);
+		leaked();
+		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
+		    FAULT_PATH, k, FSCK_PATH);
+		rc = run(cmd, "-y", "");
+		if (rc == 1)
+			break;
+		CHECK(rc == 99);
+		CHECK(run(FSCK_PATH, "-n", "") == (k == 1 ? 4 : 0));
+		rc = run(FSCK_PATH, "-y", "");
+		CHECK(rc == 0 || rc == 1);
+		CHECK(memcmp(on_disk(), "again", 5) == 0);
+		same_header();
+		good(__LINE__);
+		log_tiny("other");
+		FSCK("-p", 0, "CLEAN\n");
+	}
+	CHECK(bs != 4096U || (k > 15U && k < 60U));
+
+	/* Nothing is left */
+	CHECK(pread(fd, &first, 1, (off_t)ADVFS5_HDR_POS + 20) == 1);
+	spoil(ADVFS5_HDR_POS);
 	spoil(ADVFS5_HDR_NEAR_POS);
 	spoil(far_pos);
+	keep(bad, false);
 	refused(__LINE__, "-y", 8, "nothing was changed", bad);
 	CHECK(pwrite(fd, &first, 1, (off_t)ADVFS5_HDR_POS + 20) == 1);
 	FSCK("-p", 1, "CLEAN: repaired\n");
@@ -1904,8 +1961,8 @@ two_volumes(uint32_t kib)
 	/* So that each bitmap has one block */
 	const uint64_t size = (kib == 4U ? 64U : 128U) * MIB;
 	const uint64_t at = 900;	/* free on both */
-	advfs5_hdr_t one;
-	uint8_t was[8], *p;
+	uint8_t was[8], before[4096], after[4096], *p;
+	advfs5_hdr_t one, bad;
 
 	CHECK(fd2 >= 0);
 	volume(kib, size);
@@ -1954,8 +2011,31 @@ two_volumes(uint32_t kib)
 	CHECK(pread(fd, was, 8, (off_t)(at * bs)) == 8 &&
 	    memcmp(was, "precious", 8) == 0);
 
-	vol = 1;
+	/* The header of volume 2 is lost, and volume 1 may not be written */
+	spoil(ADVFS5_HDR_POS);
+	CHECK(pread(fd, before, sizeof(before), (off_t)ADVFS5_HDR_POS) ==
+	    (ssize_t)sizeof(before));
 	fd = fd1;
+	bad = one;
+	bad.ro_compat = ADVFS_W64(1ULL << 40);
+	put_hdrs(&bad, true);
+	fd = fd2;
+	expect(__LINE__, run(FSCK_PATH, "-y", two), 4, "cannot be written "
+	    "again: the file system has features");
+	CHECK(strstr(out, "nothing was written") != NULL);
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 4, "cannot be written");
+	CHECK(strstr(out, "fsck_advfs -y") == NULL);
+	CHECK(pread(fd, after, sizeof(after), (off_t)ADVFS5_HDR_POS) ==
+	    (ssize_t)sizeof(after) &&
+	    memcmp(before, after, sizeof(after)) == 0);
+	fd = fd1;
+	put_hdrs(&one, true);
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 4, "fsck_advfs -y");
+	expect(__LINE__, run(FSCK_PATH, "-y", two), 1, "written again from");
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
+	    "blocks in use\nCLEAN\n");
+
+	vol = 1;
 	close(fd2);
 	(void)unlink(two);
 }

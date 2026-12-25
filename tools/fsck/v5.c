@@ -7,8 +7,9 @@
  * nothing is wrong with that, the log is replayed to the disk, and the copies
  * of the header are made equal to it.  A writable mount does both, too.  Then
  * leaks are freed and the sums of the free space corrected, through the log.
- * That is certain, as the check knows the owner of each block then.  Repairs of
- * errors are not there yet.
+ * That is certain, as the check knows the owner of each block then.  -y also
+ * writes a damaged header again, from its newest copy, if the check finds
+ * nothing wrong with that one.  Other repairs of errors are not there yet.
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -92,7 +93,7 @@ again(advfs5_dev_t *v, uint32_t n)
 	return EX_OPER;
 }
 
-/* Why the volumes may not be written, or NULL */
+/* Why the volumes may not be written, or NULL.  Lost headers are no reason. */
 static const char *
 read_only(advfs5_dev_t *v, uint32_t n)
 {
@@ -100,20 +101,39 @@ read_only(advfs5_dev_t *v, uint32_t n)
 	advfs5_jrnl_t j;
 
 	if (advfs5_jrnl_load(&j, v, n) == ADVFS_E_OK) {
-		why = advfs5_jrnl_refuse(&j);
+		why = advfs5_jrnl_refuse_lost(&j);
 		advfs5_jrnl_free(&j);
 	}
 	return why;
 }
 
-/* The log and the copies of the header, and what is in fix */
+/* All headers that are lost.  The next steps need them. */
+static int
+restore(advfs5_dev_t *v, uint32_t n)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		if (!advfs5_vol_lost(&v[i]) ||
+		    advfs5_vol_restore(&v[i]) == ADVFS_E_OK)
+			continue;
+		printf("[ERR]  %s: writing the header failed; run fsck again\n",
+		    v[i].path);
+		return EX_OPER;
+	}
+	return EX_CLEAN;
+}
+
+/* The headers, the log and the copies of the header, and what is in fix */
 static int
 write_out(advfs5_dev_t *v, uint32_t n, bool log, bool copies,
     const advfs5_fix_t *fix)
 {
-	int ret = replay(v, n, log);
+	int ret = restore(v, n);
 	uint32_t i;
 
+	if (ret == EX_CLEAN)
+		ret = replay(v, n, log);
 	for (i = 0; i < n && ret == EX_CLEAN && copies; i++) {
 		if (advfs5_vol_copies(&v[i]) == ADVFS_E_OK)
 			continue;
@@ -129,10 +149,14 @@ write_out(advfs5_dev_t *v, uint32_t n, bool log, bool copies,
 	return ret == EX_CLEAN ? again(v, n) : ret;
 }
 
-/* What the check says.  EX_CLEAN if there is no error.  There can be leaks. */
+/* What the check says, with nerr more errors, where nlost are headers that can
+ * be written again.  EX_CLEAN if -y can go on.  There can be leaks. */
 static int
-verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, enum mode mode)
+verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, uint32_t nlost,
+    enum mode mode)
 {
+	const bool only_lost = nerr == nlost && r->nerr == 0;
+
 	if (rc == ADVFS_E_NOENT || r->missing) {
 		printf("INCOMPLETE: give all volumes of the filesystem\n");
 		return EX_OPER;
@@ -157,11 +181,13 @@ verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, enum mode mode)
 		    "does not know\n");
 		return EX_OPER;
 	}
-	if (nerr + r->nerr > 0) {
-		printf("NOT CLEAN: %" PRIu64 " errors, %" PRIu64 " leaks%s\n",
+	if (nerr + r->nerr > 0 && (mode != M_ALL || !only_lost)) {
+		printf("NOT CLEAN: %" PRIu64 " errors, %" PRIu64 " leaks%s%s\n",
 		    nerr + r->nerr, r->nleak, mode == M_CHECK ? "" :
-		    "; nothing was written, as the repair of version 5 is not "
-		    "there yet");
+		    "; nothing was written", only_lost ?
+		    "; \"fsck_advfs -y\" writes the header again" :
+		    mode == M_CHECK ? "" :
+		    ", as this repair of version 5 is not there yet");
 		return EX_LEFT;
 	}
 	return EX_CLEAN;
@@ -189,17 +215,26 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 	bool differ, any = false;
 	advfs5_check_res_t r;
 	advfs5_fix_t fix;
-	uint32_t i, nerr = 0;
+	uint32_t i, nerr = 0, nlost = 0;
 	const char *why = NULL;
-	int rc, ret = EX_CLEAN;
+	int rc, ret;
 
 	for (i = 0; i < n; i++) {
 		differ = false;
 		nerr += headers(&v[i], &differ);
 		any = any || differ;
+		nlost += advfs5_vol_lost(&v[i]);
 	}
 	rc = advfs5_check_fix(v, n, stdout, &r, mode != M_CHECK ? &fix : NULL);
-	ret = verdict(rc, &r, nerr, mode);
+	/* No header is written if the filesystem as a whole forbids it */
+	if (nlost > 0 && rc == ADVFS_E_OK && !r.missing && !r.newer &&
+	    (why = read_only(v, n)) != NULL) {
+		printf("The header cannot be written again: %s\n", why);
+		nlost = 0;
+		why = NULL;
+	}
+	any = any || nlost > 0;		/* the copies can differ, too */
+	ret = verdict(rc, &r, nerr, nlost, mode);
 	/* Leaks do no harm */
 	if (ret == EX_CLEAN && mode != M_CHECK && !r.replay && !any &&
 	    r.nleak + r.nold > 0)
@@ -216,6 +251,8 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 	advfs5_fix_free(&fix);
 	if (ret != EX_CLEAN)
 		return ret;
+	if (nlost > 0)
+		printf("The header was written again from a copy.\n");
 	if (r.replay)
 		printf("The volume was not unmounted: the log was replayed.\n");
 	if (any)

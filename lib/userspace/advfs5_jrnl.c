@@ -210,8 +210,9 @@ advfs5_jrnl_clean(const advfs5_jrnl_t *j)
 	return ok;
 }
 
-const char *
-advfs5_jrnl_refuse(const advfs5_jrnl_t *j)
+/* With lost, a header that can be written again is no reason */
+static const char *
+refuse(const advfs5_jrnl_t *j, bool lost)
 {
 	const advfs5_dev_t *v;
 	uint32_t vd;
@@ -226,7 +227,8 @@ advfs5_jrnl_refuse(const advfs5_jrnl_t *j)
 		v = j->vol[vd];
 		if (v == NULL)
 			continue;
-		if (v->hdrs.best != ADVFS5_COPY_MAIN)
+		if (v->hdrs.best != ADVFS5_COPY_MAIN &&
+		    !(lost && advfs5_vol_lost(v)))
 			return "the header of a volume is damaged";
 		if (v->hdrs.cut)
 			return "a volume is larger than its device";
@@ -238,6 +240,18 @@ advfs5_jrnl_refuse(const advfs5_jrnl_t *j)
 		return "the drive has larger sectors than the log was made "
 		    "for";
 	return NULL;
+}
+
+const char *
+advfs5_jrnl_refuse(const advfs5_jrnl_t *j)
+{
+	return refuse(j, false);
+}
+
+const char *
+advfs5_jrnl_refuse_lost(const advfs5_jrnl_t *j)
+{
+	return refuse(j, true);
 }
 
 static bool
