@@ -53,6 +53,9 @@ typedef struct advfs_t64 {
 	bool		 have_homes;
 	advfs_t64_home_t *shared;	/* files with blocks of others */
 	uint32_t	 nshared;
+	/* Changes can be in the log and not in their place.  With version 4
+	 * that is possible also after a clean unmount. */
+	bool		 log_used;
 	bool		 nomem;
 } advfs_t64_t;
 
