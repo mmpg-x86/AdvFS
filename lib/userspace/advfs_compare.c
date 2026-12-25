@@ -951,11 +951,11 @@ check_unnamed(struct cm *cm)
 static void
 compare_root(struct cm *cm, int top)
 {
-	uint32_t nerr = 0;
+	uint32_t nerr = 0, nlost = 0;
 	advfs_file_t root;
 	struct stat st;
 
-	if (!cm->src->op->gaps(cm->src, add_gap, cm, &nerr)) {
+	if (!cm->src->op->gaps(cm->src, add_gap, cm, &nerr, &nlost)) {
 		cm->nbad++;
 		fprintf(cm->log, "The mcells cannot be checked: parts of files "
 		    "can be missing without a message.\n");
@@ -965,6 +965,11 @@ compare_root(struct cm *cm, int top)
 		fprintf(cm->log, "fsck_advfs finds %u errors in the volume.  "
 		    "Files that have no message here can have wrong contents "
 		    "too.\n", nerr);
+	}
+	if (nlost > 0) {
+		cm->nbad++;
+		fprintf(cm->log, "%u areas of the volume are allocated, but no "
+		    "file has them: files can lack a part.\n", nlost);
 	}
 	if (cm->ngap > 0)
 		qsort(cm->gap, cm->ngap, sizeof(*cm->gap), tag_cmp);

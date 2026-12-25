@@ -4306,6 +4306,8 @@ sbm_run(struct ck *ck, const struct volst *s, uint32_t from, uint32_t to,
 {
 	int rc;
 
+	if (!set && ck->round == 1)
+		ck->res->nlost++;
 	if (prob(ck, set ? SAFE : LEAK, set ?
 	    "volume %u: blocks %u-%u are in use, but marked free" :
 	    "volume %u: blocks %u-%u are allocated, but nothing uses them",
@@ -5312,6 +5314,8 @@ check_round(struct ck *ck)
 	check_rbmt_free(ck);
 	check_bmt_free(ck);
 	check_tag_free(ck);
+	if (ck->round == 1)
+		ck->res->incomplete = ck->incomplete;
 	check_sbm(ck);
 	ck->hold = false;
 }
