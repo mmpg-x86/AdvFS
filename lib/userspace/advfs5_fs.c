@@ -309,11 +309,18 @@ advfs5_fs_block(advfs5_view_t *fs, const advfs5_map_t *map,
     const struct advfs5_blk_owner *owner, void *buf)
 {
 	struct advfs5_extent x;
+	uint64_t blk;
 
 	if (!advfs5_map_find(map, owner->pos, &x) || x.vd == 0 || x.unwritten)
 		return bad(fs, "its block %" PRIu64 " is missing", owner->pos);
-	return advfs5_fs_meta(fs, advfs5_addr(x.vd, x.blk + owner->pos -
-	    x.off), owner, buf);
+	blk = x.blk + owner->pos - x.off;
+	/* The one with the fixed cells has more cells, and a copy of all */
+	if (owner->magic == ADVFS5_BLK_CELLS && owner->fileset == 0 &&
+	    owner->file == ADVFS5_FIXED_FILE(x.vd, ADVFS5_FIXED_CELLS) &&
+	    owner->pos == ADVFS5_FIXED_BLK && fs->vol[x.vd] != NULL &&
+	    blk == ADVFS_R64(fs->vol[x.vd]->h->meta_blk))
+		return advfs5_fs_fixed(fs, x.vd, buf);
+	return advfs5_fs_meta(fs, advfs5_addr(x.vd, blk), owner, buf);
 }
 
 int

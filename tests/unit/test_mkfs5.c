@@ -129,8 +129,8 @@ good(int line)
 {
 	const int rc = check();
 
-	if (rc == ADVFS_E_OK && res.nerr + res.nleak + res.nold == 0 &&
-	    out[0] == '\0')
+	if (rc == ADVFS_E_OK && out[0] == '\0' && res.nerr + res.ncopy +
+	    res.nleak + res.nold == 0)
 		return;
 	printf("FAIL: line %d: blocks of %u: check gives %d:\n%s\n", line, bs,
 	    rc, out);
@@ -1172,7 +1172,7 @@ damage(void)
 	for (i = 0; i < sizeof(damages) / sizeof(damages[0]); i++) {
 		damages[i].make();
 		rc = check();
-		if (rc != ADVFS_E_OK || res.nerr + res.nleak == 0 ||
+		if (rc != ADVFS_E_OK || res.nerr + res.ncopy + res.nleak == 0 ||
 		    strstr(out, damages[i].text) == NULL) {
 			printf("FAIL: blocks of %u, damage %zu, \"%s\" is not "
 			    "found (%d):\n%s\n", bs, i, damages[i].text, rc,
@@ -1461,6 +1461,7 @@ fsck(void)
 	uint8_t *mem = calloc(1, len), *bad = calloc(1, len), first;
 	advfs5_hdr_t h = hdr;
 	char cmd[1024];
+	uint64_t at;
 	uint32_t k;
 	int rc;
 
@@ -1554,6 +1555,38 @@ fsck(void)
 	refused(__LINE__, "-p --strict", 4, "NOT CLEAN: 1 leaks\n", bad);
 	put_hdrs(&hdr, true);
 	FSCK("-p", 1, "CLEAN: repaired\n");
+
+	/* One of the two blocks with the fixed cells is damaged */
+	for (k = 0; k < 2U; k++) {
+		at = ADVFS_R64(k == 0 ? hdr.meta_blk : hdr.meta_copy);
+		CHECK(pwrite(fd, "damaged", 7, (off_t)(at * bs + 200U)) == 7);
+		keep(bad, false);
+		refused(__LINE__, "-n", 4, "wrong checksum, but block", bad);
+		CHECK(strstr(out, "NOT CLEAN: 1 errors, 0 leaks; \"fsck_advfs "
+		    "-p\" writes the cells again\n") != NULL);
+		CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0);
+		CHECK(run(ADVFSDB_PATH, "", "verify") == 1);
+		h = hdr;
+		h.ro_compat = ADVFS_W64(1ULL << 40);
+		put_hdrs(&h, true);
+		keep(bad, false);
+		refused(__LINE__, "-p", 4, "not known here; nothing was "
+		    "written\n", bad);
+		put_hdrs(&hdr, true);
+		if (k == 1U)
+			leaked();
+		FSCK("-p", 1, "The fixed cells were written again from their "
+		    "copy.\n");
+		CHECK((k == 1U) == (strstr(out, "Freed 1 areas") != NULL));
+		good(__LINE__);
+	}
+	/* After a replay */
+	log_tiny("HELLO");
+	CHECK(pwrite(fd, "damaged", 7, (off_t)(ADVFS_R64(hdr.meta_blk) * bs +
+	    200U)) == 7);
+	FSCK("-p", 1, "the log was replayed.\nThe fixed cells");
+	good(__LINE__);
+	CHECK(memcmp(on_disk(), "HELLO", 5) == 0);
 
 	/* A power cut at each write */
 	for (k = 1; bs == 4096U && k < 30U; k++) {

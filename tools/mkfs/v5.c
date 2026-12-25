@@ -688,7 +688,7 @@ v5_make(const struct v5 *m, int fd)
 	/* Read all of it as the other tools do.  They share the headers of the
 	 * format and a few helpers with this file, but not the layout. */
 	if (advfs5_check(&mk.v, 1, stderr, &res) != ADVFS_E_OK ||
-	    res.nerr > 0 || res.nleak > 0 || res.nold > 0 || res.replay) {
+	    res.nerr + res.ncopy + res.nleak + res.nold > 0 || res.replay) {
 		fprintf(stderr, "mkfs_advfs: the new volume has errors\n");
 		goto out;
 	}

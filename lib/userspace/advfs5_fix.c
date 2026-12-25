@@ -46,21 +46,34 @@ advfs5_fix_area(advfs5_fix_t *fix, const struct advfs5_fix_area *a,
 	return true;
 }
 
-bool
-advfs5_fix_sum(advfs5_fix_t *fix, const advfs5_change_t *c, uint32_t size)
+static bool
+add(advfs5_change_t **to, size_t *n, const advfs5_change_t *c, uint32_t size)
 {
-	advfs5_change_t *list = grow(fix->sum, fix->nsum, sizeof(*list));
+	advfs5_change_t *list = grow(*to, *n, sizeof(*list));
 
 	if (list == NULL)
 		return false;
-	fix->sum = list;
-	list += fix->nsum;
+	*to = list;
+	list += *n;
 	*list = *c;
 	list->data = copy(c->data, size);
 	if (list->data == NULL)
 		return false;
-	fix->nsum++;
+	(*n)++;
 	return true;
+}
+
+bool
+advfs5_fix_cells(advfs5_fix_t *fix, const advfs5_change_t c[2], uint32_t size)
+{
+	return add(&fix->cells, &fix->ncells, &c[0], size) &&
+	    add(&fix->cells, &fix->ncells, &c[1], size);
+}
+
+bool
+advfs5_fix_sum(advfs5_fix_t *fix, const advfs5_change_t *c, uint32_t size)
+{
+	return add(&fix->sum, &fix->nsum, c, size);
 }
 
 void
@@ -68,10 +81,13 @@ advfs5_fix_free(advfs5_fix_t *fix)
 {
 	size_t i;
 
+	for (i = 0; i < fix->ncells; i++)
+		free(fix->cells[i].data);
 	for (i = 0; i < fix->narea; i++)
 		free(fix->area[i].bits.data);
 	for (i = 0; i < fix->nsum; i++)
 		free(fix->sum[i].data);
+	free(fix->cells);
 	free(fix->area);
 	free(fix->sum);
 	memset(fix, 0, sizeof(*fix));
@@ -135,6 +151,9 @@ advfs5_fix_write(const advfs5_fix_t *fix, const advfs5_dev_t *vol,
 		rc = ADVFS_E_CORRUPT;	/* no log is that small */
 	else
 		rc = advfs5_jrnl_begin(&j);
+	/* Both of a pair at once: they have to be equal */
+	for (i = 0; rc == ADVFS_E_OK && i + 1U < fix->ncells; i += 2U)
+		rc = advfs5_jrnl_commit(&j, &fix->cells[i], 2);
 	for (i = 0; rc == ADVFS_E_OK && i < fix->narea; )
 		i += commit_areas(&j, fix, i, c, max, &rc);
 	for (i = 0; rc == ADVFS_E_OK && i < fix->nsum; i += n) {

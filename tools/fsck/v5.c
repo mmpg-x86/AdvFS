@@ -83,8 +83,8 @@ again(advfs5_dev_t *v, uint32_t n)
 		ok = advfs5_vol_reread(&v[i]) == ADVFS_E_OK &&
 		    advfs5_hdrs_same(&v[i].hdrs);
 	ok = ok && advfs5_check(v, n, null, &r) == ADVFS_E_OK &&
-	    r.nerr + r.nleak + r.nold == 0 && !r.replay && !r.missing &&
-	    !r.newer;
+	    r.nerr + r.ncopy + r.nleak + r.nold == 0 && !r.replay &&
+	    !r.missing && !r.newer;
 	if (null != NULL)
 		fclose(null);
 	if (ok)
@@ -141,7 +141,7 @@ write_out(advfs5_dev_t *v, uint32_t n, bool log, bool copies,
 		    v[i].path);
 		ret = EX_OPER;
 	}
-	if (ret == EX_CLEAN && fix->narea + fix->nsum > 0 &&
+	if (ret == EX_CLEAN && fix->ncells + fix->narea + fix->nsum > 0 &&
 	    advfs5_fix_write(fix, v, n) != ADVFS_E_OK) {
 		printf("[ERR]  writing the repairs failed; run fsck again\n");
 		ret = EX_OPER;
@@ -181,10 +181,12 @@ verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, uint32_t nlost,
 		    "does not know\n");
 		return EX_OPER;
 	}
-	if (nerr + r->nerr > 0 && (mode != M_ALL || !only_lost)) {
+	if (nerr + r->nerr > 0 ? mode != M_ALL || !only_lost :
+	    r->ncopy > 0 && mode == M_CHECK) {
 		printf("NOT CLEAN: %" PRIu64 " errors, %" PRIu64 " leaks%s%s\n",
-		    nerr + r->nerr, r->nleak, mode == M_CHECK ? "" :
-		    "; nothing was written", only_lost ?
+		    nerr + r->nerr + r->ncopy, r->nleak, mode == M_CHECK ? "" :
+		    "; nothing was written", nerr + r->nerr == 0 ?
+		    "; \"fsck_advfs -p\" writes the cells again" : only_lost ?
 		    "; \"fsck_advfs -y\" writes the header again" :
 		    mode == M_CHECK ? "" :
 		    ", as this repair of version 5 is not there yet");
@@ -237,8 +239,14 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 	ret = verdict(rc, &r, nerr, nlost, mode);
 	/* Leaks do no harm */
 	if (ret == EX_CLEAN && mode != M_CHECK && !r.replay && !any &&
-	    r.nleak + r.nold > 0)
+	    r.ncopy + r.nleak + r.nold > 0)
 		why = read_only(v, n);
+	if (why != NULL && r.ncopy > 0) {
+		printf("NOT CLEAN: this cannot be repaired: %s; nothing was "
+		    "written\n", why);
+		advfs5_fix_free(&fix);
+		return EX_LEFT;
+	}
 	if (ret != EX_CLEAN || mode == M_CHECK || why != NULL) {
 		if (mode != M_CHECK)
 			advfs5_fix_free(&fix);
@@ -246,7 +254,7 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 			ret = leaks(&r, strict, why);
 		return ret;
 	}
-	if (r.replay || any || r.nleak + r.nold > 0)
+	if (r.replay || any || r.ncopy + r.nleak + r.nold > 0)
 		ret = write_out(v, n, r.replay, any, &fix);
 	advfs5_fix_free(&fix);
 	if (ret != EX_CLEAN)
@@ -257,12 +265,14 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 		printf("The volume was not unmounted: the log was replayed.\n");
 	if (any)
 		printf("The copies of the header were written again.\n");
+	if (r.ncopy > 0)
+		printf("The fixed cells were written again from their copy.\n");
 	if (r.nleak > 0)
 		printf("Freed %" PRIu64 " areas that nothing used.\n",
 		    r.nleak);
 	if (r.nold > 0)
 		printf("The sums of the free space were corrected.\n");
-	any = any || r.nleak + r.nold > 0;
+	any = any || r.ncopy + r.nleak + r.nold > 0;
 	printf("CLEAN%s\n", any ? ": repaired" : "");
 	return any ? EX_FIXED : EX_CLEAN;
 }

@@ -28,6 +28,9 @@ struct advfs5_fix_area {
 };
 
 typedef struct advfs5_fix {
+	advfs5_change_t	*cells;		/* pairs: the fixed cells of a volume,
+					 * and the copy of them */
+	size_t		 ncells;
 	struct advfs5_fix_area *area;
 	size_t		 narea;
 	advfs5_change_t	*sum;		/* blocks of the levels above, which are
@@ -37,6 +40,8 @@ typedef struct advfs5_fix {
 
 /* Add one, whose block of size bytes is copied.  False if there is no memory. */
 bool advfs5_fix_area(advfs5_fix_t *fix, const struct advfs5_fix_area *a,
+    uint32_t size);
+bool advfs5_fix_cells(advfs5_fix_t *fix, const advfs5_change_t c[2],
     uint32_t size);
 bool advfs5_fix_sum(advfs5_fix_t *fix, const advfs5_change_t *c, uint32_t size);
 void advfs5_fix_free(advfs5_fix_t *fix);

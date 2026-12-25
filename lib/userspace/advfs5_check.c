@@ -93,6 +93,18 @@ err(struct check *ck, const char *fmt, ...)
 	va_end(ap);
 }
 
+/* An error that a copy makes good */
+static void
+copied(struct check *ck, const char *fmt, ...)
+{
+	va_list ap;
+
+	ck->res->ncopy++;
+	va_start(ap, fmt);
+	say(ck, "[ERR]", fmt, ap);
+	va_end(ap);
+}
+
 static void
 leak(struct check *ck, const char *fmt, ...)
 {
@@ -1499,6 +1511,42 @@ fix_space(struct check *ck, uint32_t vd, const advfs5_map_t *bitmap,
 /* Volumes                                                            */
 /* ------------------------------------------------------------------ */
 
+/* One of the two blocks with the fixed cells is damaged, and the other one is
+ * in buf.  What makes both right goes to ck->fix. */
+static void
+one_copy(struct check *ck, uint32_t vd, uint64_t blk, const char *why,
+    const uint8_t *buf)
+{
+	const advfs5_hdr_t *h = ck->fs.vol[vd]->h;
+	const uint32_t size = ck->fs.blk_size;
+	const uint64_t at[2] = { ADVFS_R64(h->meta_blk),
+	    ADVFS_R64(h->meta_copy) };
+	advfs5_change_t c[2];
+	uint8_t *data;
+	uint32_t i;
+
+	copied(ck, "fixed cells of volume %u: %s, but block %" PRIu64 " has "
+	    "them, too", vd, why, at[blk == at[0]]);
+	if (ck->fix == NULL)
+		return;
+	data = malloc(2U * (size_t)size);
+	if (data == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return;
+	}
+	for (i = 0; i < 2U; i++) {
+		c[i].vd = vd;
+		c[i].blk = at[i];
+		c[i].data = data + (size_t)i * size;
+		memcpy(c[i].data, buf, size);
+		((advfs5_blk_t *)(void *)c[i].data)->addr =
+		    ADVFS_W64(advfs5_addr(vd, at[i]));
+	}
+	if (!advfs5_fix_cells(ck->fix, c, size))
+		ck->rc = ADVFS_E_NOMEM;
+	free(data);
+}
+
 /* Both blocks with the fixed cells.  Only address and checksum differ. */
 static bool
 check_fixed(struct check *ck, uint32_t vd, uint8_t *buf)
@@ -1515,23 +1563,37 @@ check_fixed(struct check *ck, uint32_t vd, uint8_t *buf)
 	advfs5_blk_t *b = (void *)ck->buf;
 	const advfs5_blk_t *a = (const void *)buf;
 	uint32_t i, type, n;
-	char who[48];
+	char who[48], why[sizeof(ck->fs.why)];
 	bool ok, ok2;
+	int rc, rc2;
 
 	snprintf(who, sizeof(who), "fixed cells of volume %u", vd);
-	ok = fine(ck, advfs5_fs_meta(&ck->fs, advfs5_addr(vd,
-	    ADVFS_R64(h->meta_blk)), &owner, buf), who);
-	ok2 = fine(ck, advfs5_fs_meta(&ck->fs, advfs5_addr(vd,
-	    ADVFS_R64(h->meta_copy)), &owner, ck->buf), who);
-	if (ok && ok2) {
+	rc = advfs5_fs_meta(&ck->fs, advfs5_addr(vd, ADVFS_R64(h->meta_blk)),
+	    &owner, buf);
+	memcpy(why, ck->fs.why, sizeof(why));
+	rc2 = advfs5_fs_meta(&ck->fs, advfs5_addr(vd,
+	    ADVFS_R64(h->meta_copy)), &owner, ck->buf);
+	if (rc == ADVFS_E_CORRUPT && rc2 == ADVFS_E_OK) {
+		memcpy(buf, ck->buf, ck->fs.blk_size);
+		one_copy(ck, vd, ADVFS_R64(h->meta_blk), why, buf);
+		ok = ok2 = true;
+	} else if (rc == ADVFS_E_OK && rc2 == ADVFS_E_CORRUPT) {
+		one_copy(ck, vd, ADVFS_R64(h->meta_copy), ck->fs.why, buf);
+		ok = ok2 = true;
+	} else {
+		ok2 = fine(ck, rc2, who);
+		memcpy(ck->fs.why, why, sizeof(why));
+		ok = fine(ck, rc, who);
+	}
+	if (rc != ADVFS_E_OK && rc2 != ADVFS_E_OK)
+		return false;
+	if (rc == ADVFS_E_OK && rc2 == ADVFS_E_OK) {
 		b->addr = a->addr;
 		b->crc32c = a->crc32c;
 		if (memcmp(ck->buf, buf, ck->fs.blk_size) != 0)
 			err(ck, "%s: the copy is different", who);
-	} else if (ok2) {
+	} else if (rc != ADVFS_E_OK) {
 		memcpy(buf, ck->buf, ck->fs.blk_size);
-	} else if (!ok) {
-		return false;
 	}
 	c = (const void *)(buf + sizeof(advfs5_blk_t));
 	n = vd == 1 ? ADVFS5_FIXED_FS + 1U : ADVFS5_FIXED_VOLUME + 1U;

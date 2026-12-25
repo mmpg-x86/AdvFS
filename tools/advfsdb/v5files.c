@@ -63,8 +63,9 @@ cmd_verify(const advfs5_dev_t *v, uint32_t nvol)
 		    "there is something that this program does not know");
 		return EX_BAD;
 	}
-	if (r.nerr > 0) {
-		printf("verify: FAILED (%" PRIu64 " error(s))\n", r.nerr);
+	if (r.nerr + r.ncopy > 0) {
+		printf("verify: FAILED (%" PRIu64 " error(s))\n", r.nerr +
+		    r.ncopy);
 		return EX_BAD;
 	}
 	printf("verify: OK\n");
