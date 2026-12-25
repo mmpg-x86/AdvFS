@@ -410,6 +410,9 @@ struct advfs_sb_info {
 		uint32_t	log_pg_count;	/* total log pages */
 		uint32_t	next_lsn;	/* next LSN to assign */
 		uint32_t	tail_pg;	/* next log page to write */
+		uint32_t	used_pgs;	/* pages from the start of the
+						 * ring that can have a record,
+						 * 0: it is marked clean */
 		uint32_t	commit_lsn;	/* LSN of the last commit record */
 		uint32_t	stable_lsn;	/* commits up to this LSN have
 						 * all their pages on disk */
@@ -438,6 +441,8 @@ struct advfs_sb_info {
 
 		bool		active;		/* true if journal initialized */
 		bool		unused;		/* there never was a record */
+		bool		restart;	/* old records have higher LSNs
+						 * than new ones will have */
 		bool		failed;		/* a commit may be on disk without
 						 * its pages in memory */
 	}			journal;
@@ -737,6 +742,8 @@ static inline bool advfs_cell_set(const struct advfs_cell_ref *c)
 
 int advfs_log_init(struct advfs_sb_info *sbi);
 int advfs_log_shutdown(struct advfs_sb_info *sbi);
+int advfs_log_clear_torn(struct advfs_sb_info *sbi, bool wrapped);
+int advfs_log_forget(struct advfs_sb_info *sbi);
 int advfs_log_sync(struct advfs_sb_info *sbi);
 int advfs_log_sync_now(struct advfs_sb_info *sbi);
 void advfs_log_group_begin(struct advfs_sb_info *sbi);
