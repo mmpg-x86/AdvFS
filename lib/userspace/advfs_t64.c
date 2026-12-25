@@ -1234,7 +1234,7 @@ pl_copy(struct pl *p, uint32_t num, void *buf, uint32_t len)
 	return true;
 }
 
-#define PREFIX		"user."
+#define PREFIX		ADVFS_T64_PROP
 #define PAD8(n)		(((n) + 7U) & ~7U)
 
 /* One entry, whose head record is rec.  Fails only without memory. */
@@ -1264,7 +1264,8 @@ pl_entry(struct pl *p, const uint8_t *rec, advfs_prop_t *e)
 		return ADVFS_E_OK;
 	}
 	name[nlen - 1U] = '\0';
-	/* As the kernel module shows it, so that programs take it along */
+	/* User attributes have no meaning for the system, and programs take
+	 * them along.  advfs-vrestore has the same names. */
 	nlen = (uint32_t)strlen(name);
 	if (nlen == 0 || nlen + sizeof(PREFIX) > sizeof(e->name)) {
 		e->bad = "has a name that is not possible here";

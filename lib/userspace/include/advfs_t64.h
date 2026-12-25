@@ -40,6 +40,11 @@ typedef struct advfs_t64_home {
 	advfs_cell_ref_t cell;
 } advfs_t64_home_t;
 
+/* What the names of the properties of Tru64 get in front, and how those of its
+ * access control lists start then */
+#define ADVFS_T64_PROP		"user.tru64."
+#define ADVFS_T64_ACL		ADVFS_T64_PROP "DEC_ACL"
+
 typedef struct advfs_t64 {
 	advfs_dom_t	*dom;
 	FILE		*log;

@@ -135,12 +135,12 @@ def attributes(t, case, fset, listing, log):
         for line in f:
             path, rest = line.rstrip('\n').split(': ', 1)
             name, value = rest.split('=0x')
-            # Linux has room for 255 bytes with "user."
-            if len(name) > 250:
+            # Linux has room for 255 bytes with "user.tru64."
+            if len(name) > 244:
                 if 'extended attributes are lost' not in log:
                     fail(case, 'does not tell of an attribute')
                 continue
-            want.setdefault(path, {})['user.' + name] = bytes.fromhex(value)
+            want.setdefault(path, {})['user.tru64.' + name] = bytes.fromhex(value)
     for path, p in found(os.path.join(t.out, fset)).items():
         if os.path.islink(p):
             continue

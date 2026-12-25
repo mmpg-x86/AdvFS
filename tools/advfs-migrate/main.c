@@ -404,7 +404,7 @@ copy(const advfs_src_t *src, int top, int *fd, advfs_copy_sum_t *sum)
 static int
 migrate(const advfs_src_t *src)
 {
-	advfs_copy_sum_t sum = { UINT64_MAX, 0, 0, 0 };
+	advfs_copy_sum_t sum = { UINT64_MAX, 0, 0, 0, 0 };
 	const uint32_t n = src != NULL ? 1 : g.t.nset;
 	mode_t mode = 0755;
 	uint32_t i;
@@ -441,6 +441,7 @@ migrate(const advfs_src_t *src)
 	}
 	if (src == NULL)
 		(void)fchmod(top, mode);
+	advfs_copy_acl_note(&sum, stdout);
 	printf("%u files copied, %u problems%s\n", sum.nfiles, sum.nbad,
 	    rc != ADVFS_E_OK ? ", stopped early" : "");
 	if (rc != ADVFS_E_OK)
@@ -457,7 +458,8 @@ migrate(const advfs_src_t *src)
 	(void)fsync(top);
 	printf("Comparing the copy with the old volume.\n");
 	ret = compare(src, fd);
-	if (ret == EX_SAME && g.nbad + sum.nbad > 0)
+	/* With a list that is not in force, the rights are not the same */
+	if (ret == EX_SAME && g.nbad + sum.nbad + sum.nacl > 0)
 		ret = EX_LEFT;
 out:
 	for (i = 0; i < n; i++) {

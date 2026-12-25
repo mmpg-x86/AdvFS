@@ -146,6 +146,16 @@ def copied(t):
     t.empty()
 
 
+def acls(t):
+    # Even if all is copied: the rights are others
+    t.expect(4, '1 files or directories had an access control list', '-a',
+             t.img('v3-proplists'), t.new)
+    if 'user.tru64.DEC_ACL_ACC' not in os.listxattr(os.path.join(t.new,
+                                                                 'dir')):
+        fail('v3-proplists: the list is not kept')
+    t.empty()
+
+
 def filesets(t):
     sets, clone = t.img('v3-sets'), t.img('v3-clone')
     _, log = t.expect(0, 'first', '-l', sets)
@@ -223,6 +233,7 @@ def main(argv):
         refused(t)
         copied(t)
         filesets(t)
+        acls(t)
         damaged(t, seed, runs)
     finally:
         t.remove(t.tmp)
