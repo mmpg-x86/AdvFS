@@ -117,6 +117,9 @@ uint32_t advfs_log5_max_blocks(const struct advfs_log5 *l);
 /* All commits and all data written before are durable */
 int advfs_log5_force(struct advfs_log5 *l);
 
+/* Nothing more is written, and the next mount replays what is durable */
+void advfs_log5_shutdown(struct advfs_log5 *l);
+
 /* The allocator found nothing: get blocks back that were freed */
 int advfs_log5_reclaim(struct advfs_log5 *l);
 
