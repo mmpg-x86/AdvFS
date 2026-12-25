@@ -44,6 +44,7 @@ tests/unit/test_check
 tests/unit/test_dom
 tests/unit/test_fsck
 tests/unit/test_jrnl
+tests/unit/io_fault.so
 tests/unit/test_lib
 tests/unit/test_regress_001
 tests/unit/test_salvage

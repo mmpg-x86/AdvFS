@@ -877,6 +877,129 @@ test_maps(void)
 	advfs_dom_close(&dom);
 }
 
+/* fsck_advfs with one of the faults of io_fault.c.  *hit: it happened. */
+static int
+fault(const char *what, uint32_t n, const char *args, bool *hit)
+{
+	char cmd[1024];
+	int rc;
+
+	snprintf(cmd, sizeof(cmd), "%s=%u LD_PRELOAD=%s %s %s", what, n,
+	    FAULT_PATH, FSCK_PATH, args);
+	rc = sh(cmd);
+	*hit = strstr(out, "io_fault") != NULL;
+	return rc;
+}
+
+/* Whether two images are the same but for the journal */
+static bool
+same(const char *a, const char *b)
+{
+	char cmd[512];
+
+	snprintf(cmd, sizeof(cmd), "cp %s x1 && cp %s x2 && for i in x1 x2; "
+	    "do dd if=/dev/zero of=$i bs=%u seek=%u count=4 conv=notrunc "
+	    "2>/dev/null; done; cmp x1 x2", a, b, ADVFS_PGSZ, LOG);
+	return sh(cmd) == 0;
+}
+
+/*
+ * Stop fsck_advfs before each of its writes, and let its reads fail.  Another
+ * run must then come to the same result as one without a fault.  While the
+ * journal still has to be replayed there may be no repair on the disk: the
+ * replay would go over it.
+ */
+static void
+test_faults(void)
+{
+	static const char *const names[] = { "one", "two", "gone" };
+	static const uint32_t tags[] = { 10, 11, 15 };
+	static const char *const modes[] = { "-p", "-y" };
+	advfs_dom_t dom;
+	uint32_t m, k, nread, page;
+	char cmd[128];
+	bool hit;
+	int rc;
+
+	for (m = 0; m < 2; m++) {
+		printf("== faults with %s\n", modes[m]);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 5, "one\n", true);
+		nlink = 3;
+		rc |= add_file(&dom, 1, 11, S_IFREG | 0644U, 5, "two\n", true);
+		nlink = 1;
+		/* Only -y takes away the name of a file that is not there */
+		rc |= add_names(&dom, names, tags, 2U + m);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+		rc |= advfs_sbm_modify(&dom, 1, 3000, 2, true);
+		rc |= make_log(&dom, LOG, 4);
+		rc |= log_blocks(&dom, BLK + 10U, 1);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		page = dom.vol[0].rsv[ADVFS_RSV_TAGDIR].run[0].blk;
+		advfs_dom_close(&dom);
+		CHECK(sh("cp d.img good.img && cp d.img rep.img") == 0);
+		snprintf(cmd, sizeof(cmd), "%s good.img", modes[m]);
+		CHECK(fsck(cmd) == 1);
+		CHECK(strstr(out, "replayed 1 transactions.") != NULL);
+		CHECK(replay("rep.img replay") == 0);
+
+		snprintf(cmd, sizeof(cmd), "%s w.img", modes[m]);
+		for (k = 1, hit = true; hit && k < 200; k++) {
+			CHECK(sh("cp d.img w.img") == 0);
+			rc = fault("FAULT_WRITE", k, cmd, &hit);
+			CHECK(rc == (hit ? 99 : 1));
+			CHECK(replay("w.img scan") == 0);
+			if (strstr(out, "log is clean") == NULL) {
+				CHECK(sh("cp w.img v.img") == 0);
+				CHECK(replay("v.img replay") == 0);
+				CHECK(same("v.img", "rep.img"));
+			}
+			CHECK(fsck(cmd) <= 1);
+			CHECK(same("w.img", "good.img"));
+		}
+		printf("%u writes\n", k - 2U);
+		CHECK(k > 6 && k < 200);
+
+		/* A check says nothing about what it could not read */
+		CHECK(sh("cp d.img w.img") == 0);
+		for (k = 1, hit = true; hit && k < 5000; k++) {
+			rc = fault("FAULT_READ", k, "good.img", &hit);
+			CHECK(rc == (hit ? 8 : 0));
+		}
+		nread = k - 2U;
+		printf("%u reads\n", nread);
+		for (k = 1, hit = true; hit && k < 20000; k += nread / 23U) {
+			CHECK(sh("cp d.img w.img") == 0);
+			rc = fault("FAULT_READ", k, cmd, &hit);
+			CHECK(rc == (hit ? 8 : 1));
+			if (strstr(out, "nothing was written") != NULL)
+				CHECK(sh("cmp w.img d.img") == 0);
+			else
+				CHECK(k > 100);
+			CHECK(fsck(cmd) <= 1);
+			CHECK(same("w.img", "good.img"));
+		}
+		CHECK(!hit);
+
+		/* The tag directory cannot be read at all */
+		CHECK(sh("cp d.img w.img") == 0);
+		CHECK(fault("FAULT_PAGE", page, "w.img", &hit) == 8 && hit);
+		CHECK(fault("FAULT_PAGE", page, cmd, &hit) == 8 && hit);
+		CHECK(sh("cmp w.img d.img") == 0);
+	}
+
+	/* The volume must not get the descriptor of the messages */
+	CHECK(sh("cp d.img w.img") == 0);
+	(void)fsck("-n w.img <&- >&- 2>&-");
+	CHECK(sh("cmp w.img d.img") == 0);
+	(void)fsck("-y w.img <&- >&- 2>&-");
+	CHECK(same("w.img", "good.img"));
+	CHECK(sh("cp rep.img w.img && cp d.img v.img") == 0);
+	(void)replay("v.img replay <&- >&- 2>&-");
+	CHECK(same("v.img", "w.img"));
+}
+
 /* A sparse file whose first mcell has lost the way to the others.  Its map
  * ends well, as there is a hole. */
 static void
@@ -1364,6 +1487,7 @@ main(void)
 	test_maps();
 	test_hole();
 	test_free_list();
+	test_faults();
 
 	printf("== a volume of Tru64\n");
 	poke(1, 9564 - ADVFS_PGSZ, MSFS_MAGIC, 4);
