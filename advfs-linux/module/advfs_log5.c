@@ -20,6 +20,7 @@
 
 #define GRAIN		8U		/* changes are found in this unit */
 #define BATCH_PAGES	1024U		/* of a batch, 4 MiB */
+#define BATCH_BLOCKS	64U		/* or more, so that these fit */
 #define BATCH_TIME	(HZ / 2)
 #define PLACE_TIME	(30 * HZ)	/* until all blocks are in their place,
 					 * at the latest */
@@ -46,6 +47,7 @@ struct advfs_log5_blk {
 	uint64_t		place_seq;	/* it is written as of then */
 	bool			whole;	/* in the open batch */
 	bool			gone;	/* freed */
+	bool			charged;	/* in batch_len */
 	bool			placing;
 	unsigned long		changed[];	/* a bit for each GRAIN */
 };
@@ -343,7 +345,11 @@ static int log5_wait_unlocked(struct advfs_log5 *l, uint64_t seq)
 
 static uint32_t log5_batch_pages(const struct advfs_log5 *l)
 {
-	return min(l->run.geo.max_seg, BATCH_PAGES);
+	uint64_t len = sizeof(advfs5_seg_t) + (uint64_t)BATCH_BLOCKS *
+	    advfs5_log_whole_len(l->blk_size);
+
+	return min(l->run.geo.max_seg,
+	    max(advfs5_log_pages(&l->run.geo, len), BATCH_PAGES));
 }
 
 uint32_t advfs_log5_max_blocks(const struct advfs_log5 *l)
@@ -452,7 +458,7 @@ static int log5_write_batch(struct advfs_log5 *l)
 			b->refs++;
 		}
 		b->last = s.seq;
-		b->whole = false;
+		b->whole = b->charged = false;
 		bitmap_zero(b->changed, log5_grains(l));
 		list_del_init(&b->batch);
 	}
@@ -747,11 +753,15 @@ static int log5_batch_begin(struct advfs_log5 *l, uint32_t nr)
 
 static void log5_batch_add(struct advfs_log5 *l, struct advfs_log5_blk *b)
 {
+	/* The log has nothing of a block that is only freed */
+	if (!b->gone && !b->charged) {
+		b->charged = true;
+		l->batch_len += advfs5_log_whole_len(l->blk_size);
+	}
 	if (!list_empty(&b->batch))
 		return;
 	list_add_tail(&b->batch, &l->batch);
 	l->nr_batch++;
-	l->batch_len += advfs5_log_whole_len(l->blk_size);
 }
 
 static void log5_apply(struct advfs_log5 *l, const struct advfs_log5_change *c)
@@ -803,17 +813,15 @@ static void log5_forget(struct advfs_log5 *l, uint32_t vd, uint64_t blk)
 int advfs_log5_commit(struct advfs_log5 *l, const struct advfs_log5_change *c,
     uint32_t nr, const struct advfs_log5_free *f, uint32_t nr_free)
 {
-	uint32_t i, meta = 0;
+	uint32_t i;
 	uint64_t j;
 	int err;
 
 	if (l->read_only)
 		return -EROFS;
-	for (i = 0; i < nr_free; i++)
-		meta += f[i].meta ? f[i].count : 0;
-	if (WARN_ON_ONCE(nr + meta > advfs_log5_max_blocks(l)))
+	if (WARN_ON_ONCE(nr > advfs_log5_max_blocks(l)))
 		return -ENOSPC;
-	err = log5_batch_begin(l, nr + meta);
+	err = log5_batch_begin(l, nr);
 	if (err)
 		return err;
 
