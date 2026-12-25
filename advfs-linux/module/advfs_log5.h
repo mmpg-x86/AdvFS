@@ -5,6 +5,8 @@
 #ifndef _ADVFS_LOG5_H
 #define _ADVFS_LOG5_H
 
+#include <linux/buffer_head.h>
+
 #include "advfs5_blk.h"
 #include "advfs5_log.h"
 #include "advfs5_run.h"
@@ -22,6 +24,11 @@ struct advfs_log5_blk;
  * once the block goes to its place. Whoever checks blocks must do that when they
  * are read from the disk, and not each time that a buffer is used.
  */
+
+/* The contents of the buffer were checked. The log sets it for what it puts there
+ * itself, which has no right checksum yet. */
+#define BH_advfs_checked	(BH_PrivateStart + 1)
+BUFFER_FNS(advfs_checked, advfs_checked)
 
 /* A segment that is under way */
 struct advfs_log5_seg {
@@ -46,6 +53,10 @@ struct advfs_log5 {
 	struct advfs5_run	run;
 	struct advfs5_run_seg	*live;
 	struct advfs_log5_seg	seg[ADVFS5_LOG_MAX_FLIGHT];
+
+	/* Freed blocks can be used again. Under tail_lock. */
+	void			(*give)(struct advfs_log5 *l, uint32_t vd,
+				    uint64_t blk, uint32_t count);
 
 	/* The open batch */
 	bool			open;

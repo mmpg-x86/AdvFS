@@ -20,6 +20,8 @@ mkdir -p "$OUT/module"
 cp "$KLOG" "$OUT/module/advfs_log5.c"
 cp "$REPO/advfs-linux/module/advfs_log5.h" "$OUT/module/"
 echo '#include "kernel5.h"' >"$OUT/module/advfs_internal.h"
+mkdir -p "$OUT/module/linux"
+echo '#include "kernel5.h"' >"$OUT/module/linux/buffer_head.h"
 
 build()
 {

@@ -314,6 +314,11 @@ void lock_buffer(struct buffer_head *bh);
 void unlock_buffer(struct buffer_head *bh);
 #define get_bh(b)		((void)(b)->count++)
 #define set_buffer_uptodate(b)	((void)((b)->uptodate = true))
+#define BUFFER_FNS(bit, name)						\
+	static inline void set_buffer_##name(struct buffer_head *bh)	\
+	{								\
+		(void)bh;						\
+	}
 #define clear_buffer_uptodate(b)	((void)((b)->uptodate = false))
 
 /* ---- the module ---- */
@@ -334,7 +339,5 @@ struct advfs_sb_info {
 
 #define advfs_extent_volume(s, i)	((i) == 1 ? (s)->vol : NULL)
 void advfs_report_error(struct super_block *sb, int error);
-void advfs_extent_discard_give(struct advfs_volume *vol, advfs_blk_t blk,
-    advfs_blk_t count);
 
 #endif
