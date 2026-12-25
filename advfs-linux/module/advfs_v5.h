@@ -128,7 +128,8 @@ struct v5_sb {
 						 * the data is in the page cache */
 	struct list_head	ahead;		/* those with blocks behind their
 						 * end. Also with acc_lock. */
-	struct mutex		ahead_lock;	/* one thread takes them back */
+	struct mutex		ahead_lock;	/* one thread at a time tries to take
+						 * them back */
 	unsigned int		ahead_cuts;	/* how often that was done */
 	struct mutex		flush_lock;	/* one thread writes it */
 	/* The thread that turns quotas on has s_umount for a long time. If others

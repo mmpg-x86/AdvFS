@@ -1754,13 +1754,16 @@ int advfs_v5_stop(struct super_block *sb)
 int advfs_v5_go_on(struct super_block *sb)
 {
 	struct v5_sb *vs = V5_SB(sb);
+	unsigned int nofs;
 	int err;
 
+	nofs = memalloc_nofs_save();
 	mutex_lock(&vs->txn_lock);
 	err = advfs_log5_go_on(&vs->log);
 	if (!err)
 		vs->stopped = false;
 	mutex_unlock(&vs->txn_lock);
+	memalloc_nofs_restore(nofs);
 	return err;
 }
 

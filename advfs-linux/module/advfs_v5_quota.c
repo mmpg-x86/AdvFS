@@ -981,21 +981,22 @@ static int v5_get_nextdqblk(struct super_block *sb, struct kqid *qid,
 void advfs_v5_quota_statfs(struct inode *inode, struct kstatfs *buf)
 {
 	const struct v5_inode *vi = V5_I(inode);
-	struct v5_quota *q = quota_on(inode->i_sb, PRJQUOTA);
+	struct v5_quota *q = &vi->set->quota[PRJQUOTA];
 	advfs5_quota_t e;
 	uint64_t most, use;
 
-	if (IS_ERR(q) || !vi->project || !(vi->flags & ADVFS5_FL_PROJINHERIT) ||
+	if (READ_ONCE(q->state) != V5_QUOTA_ON || !vi->project ||
+	    !(vi->flags & ADVFS5_FL_PROJINHERIT) ||
 	    read_entry(inode->i_sb, q, vi->project, &e))
 		return;
-	most = ADVFS_R64(e.blks_soft) ?: ADVFS_R64(e.blks_hard);
+	most = min_not_zero(ADVFS_R64(e.blks_soft), ADVFS_R64(e.blks_hard));
 	use = ADVFS_R64(e.blks);
 	if (most && most < buf->f_blocks) {
 		buf->f_blocks = most;
 		buf->f_bfree = min(buf->f_bfree, most - min(use, most));
 		buf->f_bavail = min(buf->f_bavail, buf->f_bfree);
 	}
-	most = ADVFS_R64(e.files_soft) ?: ADVFS_R64(e.files_hard);
+	most = min_not_zero(ADVFS_R64(e.files_soft), ADVFS_R64(e.files_hard));
 	use = ADVFS_R64(e.files);
 	if (most && most < buf->f_files) {
 		buf->f_files = most;

@@ -1053,9 +1053,13 @@ static int v5_begin_write(struct super_block *sb)
  * was. What fsck repairs changes it. Not from the cache of the device. */
 static int v5_same_hdr(struct super_block *sb, struct v5_vol *vol)
 {
-	void *buf = kmalloc(HDR_BUF, GFP_KERNEL);
-	int err;
+	void *buf;
+	/* Others can have written through the page cache of the device */
+	int err = sync_blockdev(vol->bdev);
 
+	if (err)
+		return err;
+	buf = kmalloc(HDR_BUF, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	err = bdev_rw_virt(vol->bdev, ADVFS5_HDR_POS >> SECTOR_SHIFT, buf,

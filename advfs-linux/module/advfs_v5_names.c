@@ -1436,10 +1436,21 @@ static int v5_chown(advfs_idmap_t *idmap, struct inode *inode,
 	struct owner a = { .inode = inode, .kuid = inode->i_uid,
 		.kgid = inode->i_gid, .mode = inode->i_mode };
 
-	/* The new owner must never have a setuid file of the old one. The rest of
-	 * the mode changes together with the ACL. */
-	if (attr->ia_valid & ATTR_MODE)
-		a.mode &= attr->ia_mode | ~(S_ISUID | S_ISGID);
+	/* The new owner must never have a setuid file of the old one. If there is
+	 * an ACL, the rest of the mode changes together with that. */
+	if (attr->ia_valid & ATTR_MODE) {
+		struct posix_acl *acl = NULL;
+
+		if (IS_POSIXACL(inode) && !S_ISLNK(inode->i_mode))
+			acl = get_inode_acl(inode, ACL_TYPE_ACCESS);
+		if (IS_ERR(acl))
+			return PTR_ERR(acl);
+		if (acl)
+			a.mode &= attr->ia_mode | ~(S_ISUID | S_ISGID);
+		else
+			a.mode = attr->ia_mode;
+		posix_acl_release(acl);
+	}
 	a.new_mode = a.mode != inode->i_mode;
 
 	if (attr->ia_valid & ATTR_UID)
