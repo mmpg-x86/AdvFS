@@ -33,6 +33,7 @@
 #include <linux/sched/signal.h>
 #include <linux/splice.h>
 #include <linux/srcu.h>
+#include <linux/swap.h>
 #include <linux/writeback.h>
 
 #include "advfs_v5.h"
@@ -912,6 +913,36 @@ void advfs_v5_ioend_work(struct work_struct *work)
 }
 #endif
 
+#if ADVFS_V5_WRITE
+/* Swap goes to the blocks of the file directly. The caller has the inode lock, and what
+ * moves blocks looks for S_SWAPFILE under it. */
+static int v5_swap_activate(struct swap_info_struct *sis, struct file *file,
+    sector_t *span)
+{
+	struct inode *inode = file_inode(file);
+	struct v5_sb *vs = V5_SB(inode->i_sb);
+	struct advfs5_extent x;
+	int err;
+
+	err = advfs_v5_may_change(inode);
+	if (err)
+		return err;
+	/* All of it must be on one volume. A file that begins with a hole is refused
+	 * in any case. */
+	if (!V5_I(inode)->tiny) {
+		err = advfs_v5_lookup(inode->i_sb, &V5_I(inode)->map, 0, &x);
+		if (err)
+			return err;
+		if (x.vd) {
+			sis->bdev = v5_bdev(vs, x.vd);
+			if (!sis->bdev)
+				return -EIO;
+		}
+	}
+	return iomap_swapfile_activate(sis, file, span, V5_IOMAP);
+}
+#endif
+
 const struct address_space_operations advfs_v5_aops = {
 	.read_folio	= v5_read_folio,
 	.readahead	= v5_readahead,
@@ -919,6 +950,7 @@ const struct address_space_operations advfs_v5_aops = {
 	.writepages	= v5_writepages,
 	.dirty_folio	= iomap_dirty_folio,
 	.error_remove_folio = generic_error_remove_folio,
+	.swap_activate	= v5_swap_activate,
 #endif
 	.release_folio	= iomap_release_folio,
 	.invalidate_folio = iomap_invalidate_folio,
@@ -1698,6 +1730,9 @@ static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
 
 	inode_lock(inode);
 	err = advfs_v5_may_change(inode);
+	/* The VFS has looked without the lock */
+	if (!err && IS_SWAPFILE(inode))
+		err = -ETXTBSY;
 	if (!err && shift)
 		err = v5_may_shift(inode, mode, pos, len);
 	else if (!err && !(mode & FALLOC_FL_KEEP_SIZE))
