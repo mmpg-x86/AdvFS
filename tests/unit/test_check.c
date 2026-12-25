@@ -141,7 +141,8 @@ fill(void)
 static advfs_check_res_t
 check(bool safe, bool all)
 {
-	advfs_check_opt_t opt = { stdout, safe, all, false, false };
+	advfs_check_opt_t opt = { stdout, safe, all, false, false, NULL,
+	    NULL };
 	advfs_check_res_t res;
 
 	advfs_check(&dom, &opt, &res);

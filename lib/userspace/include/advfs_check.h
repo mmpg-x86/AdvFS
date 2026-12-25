@@ -23,6 +23,9 @@ typedef struct advfs_check_opt {
 	bool		 verbose;	/* no limit for messages of one kind */
 	bool		 no_journal;	/* repair although the journal is not
 					 * clean, and lose what is in it */
+	/* If set, called for each file whose extent map leaves out an mcell */
+	void		(*left_out)(void *arg, uint32_t tag);
+	void		*arg;
 } advfs_check_opt_t;
 
 typedef struct advfs_check_res {

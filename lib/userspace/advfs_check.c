@@ -4779,6 +4779,8 @@ check_missed(struct ck *ck, bool old, bool keep)
 		} else if (!old && (place || wrong)) {
 			keep = ck->doubt = true;
 			last = x->num;		/* the next round has more */
+			if (ck->opt->left_out != NULL)
+				ck->opt->left_out(ck->opt->arg, x->num);
 			if (prob(ck, place ? RISK : NOFIX, "tag %u: its extent "
 			    "map leaves out mcell %u.%u on volume %u, which "
 			    "has page %u", x->num, x->ref.page, x->ref.cell,
@@ -5001,7 +5003,8 @@ check_round(struct ck *ck)
 	if (ck->res->fatal)
 		return;
 	check_lost(ck);
-	if (!ck->incomplete)
+	/* Without all owners it can report too much, but that is only told */
+	if (!ck->incomplete || ck->opt->left_out != NULL)
 		check_left(ck);
 	ck->owners = !ck->incomplete;
 	/* What is wrong with the blocks of a file tells that another mcell is

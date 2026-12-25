@@ -1432,6 +1432,10 @@ test_skip(void)
 
 		CHECK(make_skip("k.img", S_SKIP, 0, 0));
 		CHECK(sh("cp k.img w.img") == 0);
+		CHECK(sh("rm -rf k1 && mkdir k1") == 0);
+		CHECK(fsck("-S k1 k.img") == 4);
+		CHECK(strstr(out, "\"file\" (tag 20): not complete: its extent "
+		    "map leaves out a part") != NULL);
 		CHECK(fsck("k.img") == 4);
 		CHECK(strstr(out, "tag 20: its extent map leaves out mcell") !=
 		    NULL);
@@ -1618,6 +1622,9 @@ test_two(void)
 			CHECK(sh("mv k1/file two") == 0);
 			continue;
 		}
+		CHECK(fsck("-S k1 t2.img") == 4);
+		CHECK(strstr(out, "leaves out a part") != NULL);
+		CHECK(sh("rm -rf k1 && mkdir k1") == 0);
 		CHECK(sh("cp t2.img w.img") == 0);
 		CHECK(fsck("-p t2.img") == 4);
 		CHECK(sh("cmp t2.img w.img") == 0);
@@ -1673,10 +1680,10 @@ test_holes(void)
 	advfs_extent_rec_t *xr;
 	advfs_xtra_xt_t *xx;
 	advfs_bmt_page_t pg;
-	uint32_t i, k, m, b, off, skip;
+	uint32_t i, k, m, b, off, skip, sbm;
 	advfs_mcell_t *mc;
 	advfs_dom_t dom;
-	bool hole;
+	bool hole, hit;
 	int rc;
 
 	printf("== an mcell with holes that is left out\n");
@@ -1756,6 +1763,7 @@ test_holes(void)
 			pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - k);
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE,
 			    &pg);
+			sbm = dom.vol[0].rsv[ADVFS_RSV_SBM].run[0].blk;
 			rc |= advfs_tag_relink(&dom, true);
 			CHECK(rc == ADVFS_E_OK &&
 			    advfs_dom_commit(&dom) == ADVFS_E_OK);
@@ -1776,6 +1784,14 @@ test_holes(void)
 				CHECK(sh("mv h1/file holes") == 0);
 				continue;
 			}
+			CHECK(fsck("-S h1 h.img") == 4);
+			CHECK(strstr(out, "leaves out a part") != NULL);
+			CHECK(sh("rm -rf h1 && mkdir h1") == 0);
+			/* Nothing can be found without the storage bitmap */
+			CHECK(fault("FAULT_PAGE", sbm, "-S h1 h.img", &hit) ==
+			    4 && hit);
+			CHECK(strstr(out, "cannot be checked") != NULL);
+			CHECK(sh("rm -rf h1 && mkdir h1") == 0);
 			CHECK(sh("cp h.img w.img") == 0);
 			CHECK(fsck("-p h.img") == 4);
 			CHECK(strstr(out, "leaves out mcell") != NULL);

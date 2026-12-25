@@ -33,6 +33,7 @@
 
 #include "advfs/ods_validate.h"
 #include "advfs/advfs_errno.h"
+#include "advfs_check.h"
 #include "advfs_jrnl.h"
 #include "advfs_props.h"
 #include "advfs_salvage.h"
@@ -67,6 +68,7 @@ struct sv {
 	uint8_t		*seen;		/* tags that were copied */
 	uint8_t		*told;		/* tags reported as lost */
 	uint8_t		*used;		/* tags in use */
+	uint8_t		*gap;		/* tags whose maps lack a part */
 	uint32_t	 ntags;
 	uint32_t	 nfiles, nbad;
 	uint32_t	 npriv;		/* files that lost set-id bits */
@@ -551,6 +553,9 @@ copy_names(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	if (f->map.err != ADVFS_MAP_OK)
 		bad(sv, name, f->tag.num, "%s: names can be missing",
 		    f->map.why);
+	if (tag_bit(sv, sv->gap, f->tag.num, false))
+		bad(sv, name, f->tag.num, "its extent map leaves out a part: "
+		    "names can be missing");
 	stop = advfs_dir_walk(sv->dom, f, copy_child, &e, &nbad);
 	if (nbad > 0)
 		bad(sv, name, f->tag.num, "%u damaged entries", nbad);
@@ -719,6 +724,9 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	}
 	if (f->map.err != ADVFS_MAP_OK)
 		bad(sv, name, num, "not complete: the file %s", f->map.why);
+	if (tag_bit(sv, sv->gap, num, false))
+		bad(sv, name, num, "not complete: its extent map leaves out a "
+		    "part, and pages of the copy can be wrong");
 	if (lost > 0)
 		bad(sv, name, num, "%u pages could not be read", lost);
 	note_behind(sv, f, name);
@@ -1063,6 +1071,40 @@ open_target(const char *dir, mode_t *mode, bool *made)
 	return fd;
 }
 
+static void
+note_gap(void *arg, uint32_t tag)
+{
+	struct sv *sv = arg;
+
+	(void)tag_bit(sv, sv->gap, tag, true);
+}
+
+/*
+ * Which files lack an mcell, although what is left of their maps makes sense.
+ * Only a look at all mcells tells that, as fsck does it.
+ */
+static void
+find_gaps(struct sv *sv)
+{
+	advfs_check_opt_t opt;
+	advfs_check_res_t res;
+
+	memset(&opt, 0, sizeof(opt));
+	memset(&res, 0, sizeof(res));
+	opt.left_out = note_gap;
+	opt.arg = sv;
+	opt.out = fopen("/dev/null", "w");
+	if (opt.out != NULL) {
+		advfs_check(sv->dom, &opt, &res);
+		fclose(opt.out);
+	}
+	if (opt.out == NULL || res.fatal || res.nio > 0) {
+		sv->nbad++;
+		fprintf(sv->log, "The mcells cannot be checked: parts of "
+		    "files can be missing without a message.\n");
+	}
+}
+
 static int
 salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 {
@@ -1118,13 +1160,15 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	sv.seen = calloc(1, sv.ntags / 8U + 1U);
 	sv.told = calloc(1, sv.ntags / 8U + 1U);
 	sv.used = calloc(1, sv.ntags / 8U + 1U);
+	sv.gap = calloc(1, sv.ntags / 8U + 1U);
 	sv.names = calloc(NHASH, sizeof(*sv.names));
 	if (sv.seen == NULL || sv.told == NULL || sv.used == NULL ||
-	    sv.names == NULL) {
+	    sv.gap == NULL || sv.names == NULL) {
 		(void)fchmod(top, mode);
 		free(sv.seen);
 		free(sv.told);
 		free(sv.used);
+		free(sv.gap);
 		free(sv.names);
 		close(top);
 		fprintf(stderr, "%s: out of memory\n", dir);
@@ -1135,6 +1179,7 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	/* Some files can share blocks by mistake, but not all of them */
 	for (i = 0; i < dom->nvol; i++)
 		sv.room += 2ULL * dom->vol[i].pgs;
+	find_gaps(&sv);
 
 	rc = open_tag(&sv, ADVFS_TAG_ROOT, &root);
 	if (rc != ADVFS_E_OK) {
@@ -1177,6 +1222,7 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	free(sv.seen);
 	free(sv.told);
 	free(sv.used);
+	free(sv.gap);
 	if (sv.npriv > 0)
 		fprintf(log, "Set-id bits or capabilities of %u files were "
 		    "left out.\n", sv.npriv);
