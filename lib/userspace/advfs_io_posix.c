@@ -6,7 +6,12 @@
  * Userspace only.  Uses pread(2)/pwrite(2)/fsync(2).
  */
 
+#define _NETBSD_SOURCE	/* fsync_range() */
 #include <sys/stat.h>
+#ifdef __NetBSD__
+#include <sys/dkio.h>
+#include <sys/ioctl.h>
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -65,6 +70,25 @@ posix_flush(void *ctx)
 {
 	int fd = *(const int *)ctx;
 
+#ifdef __NetBSD__
+	/* fsync() leaves the data in the cache of the disk there.  A file system
+	 * can flush that for its files, and a disk has to be asked itself.  Not
+	 * every device can do it. */
+	struct stat st;
+	int force = 1;
+
+	if (fstat(fd, &st) == 0 && S_ISBLK(st.st_mode)) {
+		if (fsync(fd) != 0)
+			return ADVFS_E_IO;
+		if (ioctl(fd, DIOCCACHESYNC, &force) == 0)
+			return ADVFS_E_OK;
+	} else if (fsync_range(fd, FFILESYNC | FDISKSYNC, 0, 0) == 0) {
+		return ADVFS_E_OK;
+	}
+	if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTTY &&
+	    errno != ENODEV)
+		return ADVFS_E_IO;
+#endif
 	return (fsync(fd) == 0) ? ADVFS_E_OK : ADVFS_E_IO;
 }
 
