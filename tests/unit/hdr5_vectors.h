@@ -14,6 +14,8 @@
 
 #define HDR5_FAR	((1ULL << 40) - ADVFS5_HDR_UNIT)
 
+#define HDR5_COPY	(1ULL << 23)	/* a block */
+
 struct hdr5_change {
 	size_t		off;
 	unsigned int	size;		/* bytes, 0 ends the list */
@@ -54,6 +56,8 @@ hdr5_base(advfs5_hdr_t *h)
 	h->far_pos = ADVFS_W64(HDR5_FAR);
 	h->dev_size = ADVFS_W64(1ULL << 40);
 	h->hash_type = ADVFS_W16(ADVFS5_HASH_SIPHASH_2_4);
+	h->member = ADVFS_W64(1);
+	h->meta_copy = ADVFS_W64(HDR5_COPY);
 }
 
 #define F(field)	offsetof(advfs5_hdr_t, field), \
@@ -83,7 +87,8 @@ static const struct hdr5_vector hdr5_vectors[] = {
 	{ "smallest log", 0, false, ADVFS5_HDR_OK,
 	    { { F(log_blk_cnt), 3 } } },
 	{ "log to the end", 0, false, ADVFS5_HDR_OK,
-	    { { F(log_blk_cnt), (1ULL << 28) - 1024 }, { F(far_pos), 0 } } },
+	    { { F(log_blk_cnt), (1ULL << 28) - 1024 }, { F(far_pos), 0 },
+	      { F(meta_copy), 65 } } },
 	{ "metadata in the last block", 0, false, ADVFS5_HDR_OK,
 	    { { F(meta_blk), (1ULL << 28) - 1 }, { F(far_pos), 0 } } },
 
@@ -157,6 +162,18 @@ static const struct hdr5_vector hdr5_vectors[] = {
 	    { { F(meta_blk), 1ULL << 28 } } },
 	{ "metadata in the log", 0, false, ADVFS5_HDR_META,
 	    { { F(meta_blk), 1024 } } },
+	{ "no member number", 0, false, ADVFS5_HDR_VOLUME,
+	    { { F(member), 0 } } },
+	{ "no copy of the metadata", 0, false, ADVFS5_HDR_META,
+	    { { F(meta_copy), 0 } } },
+	{ "copy of the metadata in the same place", 0, false, ADVFS5_HDR_META,
+	    { { F(meta_copy), 64 } } },
+	{ "copy of the metadata behind the end", 0, false, ADVFS5_HDR_META,
+	    { { F(meta_copy), 1ULL << 28 } } },
+	{ "copy of the metadata in the log", 0, false, ADVFS5_HDR_META,
+	    { { F(meta_copy), 132095 } } },
+	{ "far copy over the copy of the metadata", 0, false, ADVFS5_HDR_FAR,
+	    { { F(far_pos), HDR5_COPY * 4096 } } },
 	{ "far copy in the reserved part", 0, false, ADVFS5_HDR_FAR,
 	    { { F(far_pos), 196608 } } },
 	{ "far copy not on a unit", 0, false, ADVFS5_HDR_FAR,
