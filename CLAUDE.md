@@ -1,22 +1,26 @@
 # CLAUDE.md — AdvFS NetBSD Port (fs_research)
 
 ## Project
-Port AdvFS (DEC Tru64 Advanced File System) to NetBSD 10.1.
-Stage A: legacy on-disk format, full read-write, eventual upstream into NetBSD src tree.
+Port AdvFS (DEC Tru64 Advanced File System) to Linux and NetBSD 10.1.
+Current work is the Linux kernel module; the NetBSD kernel module stays a goal.
+Stage A: legacy on-disk format, full read-write, eventual upstream.
 Stage B: NVMe-optimised format (future, not in scope until Stage A is stable).
 
-FreeBSD is explicitly out of scope. Targets are: NetBSD (primary kernel goal), Linux (production benchmarks).
+FreeBSD is explicitly out of scope. Targets are: Linux (current kernel work), NetBSD (kernel goal after Linux).
 
 ### High-level roadmap
 
 | Stage | Goal | Status |
 |-------|------|--------|
 | 0–8   | ODS, tools, tests | done |
-| 9a    | FUSE read-only (NetBSD puffs) | in progress |
-| 9b    | Real Tru64 image validation | blocked on 9a |
-| 10    | NetBSD kernel module | PRIMARY GOAL |
-| 11    | Linux kernel module | production target |
+| 9a    | FUSE read-only (NetBSD puffs) | not current work |
+| 9b    | Real Tru64 volumes, read-only mount (Linux) | done, on main |
+| 10    | NetBSD kernel module | goal, planned after Linux is ready for upstream |
+| 11    | Linux kernel module | CURRENT WORK, on main |
 | 12    | Benchmarks vs ext4/XFS | talk payoff |
+
+The steps and pull requests are in
+[docs/40_design/linux_production_roadmap.md](docs/40_design/linux_production_roadmap.md).
 
 ## Environment
 
