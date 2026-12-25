@@ -41,6 +41,7 @@
 #include "advfs/advfs_errno.h"
 #include "advfs_bmt.h"
 #include "advfs_extents.h"
+#include "advfs5_hdr.h"
 #include <linux/ioctl.h>
 #include <linux/iomap.h>
 

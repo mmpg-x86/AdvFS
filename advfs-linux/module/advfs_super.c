@@ -676,6 +676,30 @@ static int advfs_is_tru64_volume(struct super_block *sb, struct fs_context *fc)
 	return invalf(fc, "signatures of Tru64 and of Linux, use format=tru64 or format=linux");
 }
 
+/* A volume of version 5. Nothing can be mounted yet, but the message says why. */
+static int advfs5_check_mount(struct super_block *sb, const advfs5_hdr_t *h)
+{
+	enum advfs5_hdr_state state = advfs5_hdr_check(h, ADVFS5_HDR_POS);
+
+	if (state == ADVFS5_HDR_REV) {
+		advfs_err(sb, "this volume has version 5 of the format with layout revision %u, this module only knows revision %u\n",
+		    ADVFS_R32(h->layout_rev), ADVFS5_LAYOUT_REV);
+		return -EINVAL;
+	}
+	if (state != ADVFS5_HDR_OK) {
+		advfs_err(sb, "this volume has version 5 of the format, but its header is damaged: %s\n",
+		    advfs5_hdr_strstate(state));
+		return -EUCLEAN;
+	}
+	if (advfs5_hdr_access(h, false) == ADVFS5_REFUSE) {
+		advfs_err(sb, "this volume has version 5 of the format with features that this module does not know: 0x%llx\n",
+		    ADVFS_R64(h->incompat) & ~ADVFS5_INCOMPAT_KNOWN);
+		return -EINVAL;
+	}
+	advfs_err(sb, "this volume has version 5 of the format, which this module cannot mount yet\n");
+	return -EINVAL;
+}
+
 static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	struct advfs_mount_opts *mount_opts = fc->fs_private;
@@ -767,8 +791,8 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * This checks magic, ODS version, rbmt_blk, and CRC32C. */
 	dr = (const advfs_domain_root_t *)bh->b_data;
 	if (ADVFS_R32(dr->magic) == ADVFS_MAGIC_V5) {
-		advfs_err(sb, "this volume has version 5 of the format, this module only knows the versions before it\n");
-		err = -EINVAL;
+		err = advfs5_check_mount(sb,
+		    (const advfs5_hdr_t *)bh->b_data);
 		goto err_brelse;
 	}
 	vrc = advfs_domain_root_validate(dr);
