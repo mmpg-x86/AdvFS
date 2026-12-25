@@ -69,6 +69,13 @@ const char *advfs5_jrnl_refuse(const advfs5_jrnl_t *j);
  */
 int advfs5_jrnl_write(advfs5_jrnl_t *j);
 
+/*
+ * Make an empty log where v->h says, which needs not be on the disk yet.  What
+ * is in the place does not matter if the UUID of the metadata is a new one.
+ * ADVFS_E_SIZE_OVERFLOW if there can be no log of this size.
+ */
+int advfs5_jrnl_format(const advfs5_dev_t *v);
+
 /* The anchors, and with segs one line for each segment */
 void advfs5_jrnl_print(advfs5_jrnl_t *j, bool segs, FILE *out);
 

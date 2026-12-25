@@ -87,11 +87,24 @@ get_blk(void *ctx, uint32_t vd, uint64_t blk)
 	return &b->b;
 }
 
+/* What the header of volume 1 says of the log */
+static bool
+geo_of(const advfs5_dev_t *v, struct advfs5_log_geo *g)
+{
+	uint64_t pages;
+
+	memcpy(g->uuid, v->h->meta_uuid, sizeof(g->uuid));
+	g->unit = ADVFS_R32(v->h->align_size) / ADVFS5_LOG_PGSZ;
+	/* The check of the header has seen that there are three units */
+	pages = log_len(v) / ADVFS5_LOG_PGSZ - 2U * g->unit;
+	g->ring = (uint32_t)pages;
+	return pages <= INT32_MAX;
+}
+
 int
 advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_dev_t *vol, uint32_t nvol)
 {
 	const advfs5_dev_t *v;
-	uint64_t pages;
 	uint32_t i;
 
 	memset(j, 0, sizeof(*j));
@@ -106,14 +119,8 @@ advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_dev_t *vol, uint32_t nvol)
 	v = j->vol[1];
 	if (v == NULL)
 		return ADVFS_E_NOENT;
-
-	memcpy(j->geo.uuid, v->h->meta_uuid, sizeof(j->geo.uuid));
-	j->geo.unit = ADVFS_R32(v->h->align_size) / ADVFS5_LOG_PGSZ;
-	/* The check of the header has seen that there are three units */
-	pages = log_len(v) / ADVFS5_LOG_PGSZ - 2U * j->geo.unit;
-	if (pages > INT32_MAX)
+	if (!geo_of(v, &j->geo))
 		return ADVFS_E_CORRUPT;
-	j->geo.ring = (uint32_t)pages;
 
 	j->io.read = log_read;
 	j->io.ctx = (void *)(uintptr_t)v;
@@ -310,6 +317,49 @@ advfs5_jrnl_write(advfs5_jrnl_t *j)
 		goto out;
 	advfs5_run_anchor(&r, 0, true, &a);
 	if (put_anchors(j, &a, 0))
+		rc = ADVFS_E_OK;
+out:
+	free(mem);
+	return rc;
+}
+
+int
+advfs5_jrnl_format(const advfs5_dev_t *v)
+{
+	struct advfs5_run_seg seg[2U * ADVFS5_LOG_MAX_FLIGHT];
+	struct advfs5_log_anchor a;
+	struct advfs5_run r;
+	advfs5_jrnl_t j;
+	uint8_t *mem;
+	size_t len;
+	int rc = ADVFS_E_IO;
+
+	memset(&j, 0, sizeof(j));
+	j.vol[1] = v;
+	if (!geo_of(v, &j.geo))
+		return ADVFS_E_SIZE_OVERFLOW;
+	j.geo.max_seg = j.geo.ring / 4U < ADVFS5_LOG_MAX_SEG ?
+	    j.geo.ring / 4U : ADVFS5_LOG_MAX_SEG;
+	j.geo.max_seg -= j.geo.max_seg % j.geo.unit;
+	j.geo.max_flight = ADVFS5_LOG_MAX_FLIGHT;
+	if (!advfs5_log_geo_valid(&j.geo))
+		return ADVFS_E_SIZE_OVERFLOW;
+	len = (size_t)j.geo.unit * ADVFS5_LOG_PGSZ;
+	mem = calloc(1, len);
+	if (mem == NULL)
+		return ADVFS_E_NOMEM;
+	/* Both anchors have a unit for themselves, which is zero otherwise */
+	if (advfs5_vol_write(v, log_pos(v), mem, len) != ADVFS_E_OK ||
+	    advfs5_vol_write(v, log_pos(v) + advfs5_log_anchor_off(&j.geo, 1),
+	    mem, len) != ADVFS_E_OK)
+		goto out;
+	memset(seg, 0, sizeof(seg));
+	advfs5_run_start(&r, &j.geo, 1, 0, 1, 0, seg,
+	    2U * ADVFS5_LOG_MAX_FLIGHT);
+	if (!put_segment(&j, &r, mem))
+		goto out;
+	advfs5_run_anchor(&r, 0, true, &a);
+	if (put_anchors(&j, &a, 0))
 		rc = ADVFS_E_OK;
 out:
 	free(mem);

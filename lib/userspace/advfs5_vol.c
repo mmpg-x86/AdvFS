@@ -33,18 +33,18 @@ advfs5_vol_kind(int fd)
 	return advfs5_hdrs_kind(fd, advfs_io_posix_size(fd));
 }
 
-/* The physical sector, or 0 */
-static uint32_t
-sector_size(int fd, const struct stat *st)
+uint32_t
+advfs5_vol_sector(int fd)
 {
 #ifdef BLKPBSZGET
 	unsigned int size;
+	struct stat st;
 
-	if (S_ISBLK(st->st_mode) && ioctl(fd, BLKPBSZGET, &size) == 0)
+	if (fstat(fd, &st) == 0 && S_ISBLK(st.st_mode) &&
+	    ioctl(fd, BLKPBSZGET, &size) == 0)
 		return size;
 #else
 	(void)fd;
-	(void)st;
 #endif
 	return 0;
 }
@@ -87,7 +87,7 @@ advfs5_vol_open(advfs5_dev_t *v, const char *path, bool rw)
 		return open_failed(v, NULL);
 	if (rw && advfs_image_in_use(&st))
 		return open_failed(v, "it is in use by a loop device");
-	v->sector = sector_size(v->fd, &st);
+	v->sector = advfs5_vol_sector(v->fd);
 	v->in_use = v->in_use || advfs_image_in_use(&st);
 	if (!advfs5_hdrs_read(v->fd, advfs_io_posix_size(v->fd), &v->hdrs))
 		return ADVFS_E_CORRUPT;

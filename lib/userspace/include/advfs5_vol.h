@@ -37,6 +37,9 @@ typedef struct advfs5_dev {
 /* Whether fd is a volume of version 5, also if its header is damaged */
 enum advfs5_kind advfs5_vol_kind(int fd);
 
+/* The physical sector of a device, 0 if it is not known */
+uint32_t advfs5_vol_sector(int fd);
+
 /*
  * Open a volume or an image, and read its header and the copies.  Returns
  * ADVFS_E_CORRUPT without a good one: only hdrs can be used then, and it has to
