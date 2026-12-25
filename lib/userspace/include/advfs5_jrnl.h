@@ -26,7 +26,7 @@ typedef struct advfs5_jblk {
 } advfs5_jblk_t;
 
 typedef struct advfs5_jrnl {
-	const advfs5_vol_t *vol[ADVFS5_MAX_VD + 1];	/* by number */
+	const advfs5_dev_t *vol[ADVFS5_MAX_VD + 1];	/* by number */
 	struct advfs5_log_geo geo;
 	struct advfs5_log_io io;
 	struct advfs5_log_scan scan;
@@ -46,7 +46,7 @@ typedef struct advfs5_jrnl {
  * went.  Returns ADVFS_E_NOENT if there is no volume 1, ADVFS_E_CORRUPT if two
  * volumes do not belong together, and then *j cannot be used.
  */
-int advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_vol_t *vol, uint32_t nvol);
+int advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_dev_t *vol, uint32_t nvol);
 void advfs5_jrnl_free(advfs5_jrnl_t *j);
 
 /*

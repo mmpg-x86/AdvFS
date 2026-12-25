@@ -78,7 +78,7 @@ meta_ok(const advfs5_hdrs_t *hs)
 }
 
 static int
-cmd_header(const advfs5_vol_t *v)
+cmd_header(const advfs5_dev_t *v)
 {
 	const advfs5_hdr_t *h = v->h;
 
@@ -116,7 +116,7 @@ cmd_header(const advfs5_vol_t *v)
 }
 
 static int
-cmd_block(const advfs5_vol_t *v, const char *arg)
+cmd_block(const advfs5_dev_t *v, const char *arg)
 {
 	enum advfs5_blk_state state;
 	unsigned long long blk;
@@ -169,7 +169,7 @@ cmd_block(const advfs5_vol_t *v, const char *arg)
 }
 
 static int
-cmd_log(const advfs5_vol_t *v)
+cmd_log(const advfs5_dev_t *v)
 {
 	advfs5_jrnl_t j;
 	bool ok;
@@ -191,7 +191,7 @@ cmd_log(const advfs5_vol_t *v)
 int
 v5_run(const char *path, uint32_t vd, const char *cmd, int argc, char **argv)
 {
-	advfs5_vol_t v;
+	advfs5_dev_t v;
 	int rc, ret;
 
 	rc = advfs5_vol_open(&v, path, false);

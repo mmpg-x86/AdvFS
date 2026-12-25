@@ -163,7 +163,7 @@ tool(int line, const char *cmd, int rc, const char *text)
 static void
 library(void)
 {
-	advfs5_vol_t v[2];
+	advfs5_dev_t v[2];
 	const advfs5_jblk_t *b = NULL;
 	advfs5_jrnl_t j;
 	uint32_t i;

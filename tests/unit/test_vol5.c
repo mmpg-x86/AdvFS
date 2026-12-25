@@ -82,7 +82,7 @@ blocks(const char *path, uint32_t blk_size)
 	const uint64_t at = ADVFS5_RESERVED / blk_size;
 	enum advfs5_blk_state state;
 	static uint8_t buf[1U << ADVFS5_MAX_BLK_BITS];
-	advfs5_vol_t v;
+	advfs5_dev_t v;
 
 	put(ADVFS5_HDR_POS, blk_size, 0);
 	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK);
@@ -199,7 +199,7 @@ main(void)
 {
 	char path[] = "/tmp/test_vol5.XXXXXX";
 	static uint8_t buf[1U << ADVFS5_MAX_BLK_BITS];
-	advfs5_vol_t v;
+	advfs5_dev_t v;
 
 	fd = mkstemp(path);
 	if (fd < 0 || ftruncate(fd, (off_t)SIZE) != 0) {

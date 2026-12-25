@@ -16,7 +16,7 @@
 #include "advfs5_blk.h"
 #include "advfs5_hdrs.h"
 
-typedef struct advfs5_vol {
+typedef struct advfs5_dev {
 	const char	*path;
 	int		 fd;
 	bool		 rw;
@@ -32,7 +32,7 @@ typedef struct advfs5_vol {
 	uint64_t	 nblk;
 	bool		 newer;		/* has something incompatible that is not
 					 * known here: only to look at */
-} advfs5_vol_t;
+} advfs5_dev_t;
 
 /* Whether fd is a volume of version 5, also if its header is damaged */
 enum advfs5_kind advfs5_vol_kind(int fd);
@@ -45,28 +45,28 @@ enum advfs5_kind advfs5_vol_kind(int fd);
  *
  * With rw it is locked until it is closed, and one that is in use is refused.
  */
-int advfs5_vol_open(advfs5_vol_t *v, const char *path, bool rw);
-void advfs5_vol_close(advfs5_vol_t *v);
+int advfs5_vol_open(advfs5_dev_t *v, const char *path, bool rw);
+void advfs5_vol_close(advfs5_dev_t *v);
 
 /* len bytes at byte pos, and make all writes durable.  ADVFS_E_IO if not. */
-int advfs5_vol_write(const advfs5_vol_t *v, uint64_t pos, const void *buf,
+int advfs5_vol_write(const advfs5_dev_t *v, uint64_t pos, const void *buf,
     size_t len);
-int advfs5_vol_flush(const advfs5_vol_t *v);
+int advfs5_vol_flush(const advfs5_dev_t *v);
 
 /* Read len bytes at byte pos.  0 or errno, and ENODATA or EILSEQ
  * only if the drive says that it cannot read them any more. */
-int advfs5_vol_pread(const advfs5_vol_t *v, uint64_t pos, void *buf,
+int advfs5_vol_pread(const advfs5_dev_t *v, uint64_t pos, void *buf,
     size_t len);
 
 /* Read block blk to buf, which has blk_size bytes.  Returns ADVFS_E_IO if that
  * fails, ADVFS_E_SIZE_OVERFLOW if the volume has no such block */
-int advfs5_vol_read(const advfs5_vol_t *v, uint64_t blk, void *buf);
+int advfs5_vol_read(const advfs5_dev_t *v, uint64_t blk, void *buf);
 
 /*
  * The same for a block of metadata.  Without an error *state says whether it is
  * one that belongs there, and to owner if that is not NULL.
  */
-int advfs5_vol_meta(const advfs5_vol_t *v, uint64_t blk,
+int advfs5_vol_meta(const advfs5_dev_t *v, uint64_t blk,
     const struct advfs5_blk_owner *owner, void *buf,
     enum advfs5_blk_state *state);
 

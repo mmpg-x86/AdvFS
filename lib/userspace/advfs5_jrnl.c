@@ -18,13 +18,13 @@
 #define HASH_SZ		65536U
 
 static uint64_t
-log_pos(const advfs5_vol_t *v)
+log_pos(const advfs5_dev_t *v)
 {
 	return ADVFS_R64(v->h->log_blk) << v->blk_bits;
 }
 
 static uint64_t
-log_len(const advfs5_vol_t *v)
+log_len(const advfs5_dev_t *v)
 {
 	return ADVFS_R64(v->h->log_blk_cnt) << v->blk_bits;
 }
@@ -32,7 +32,7 @@ log_len(const advfs5_vol_t *v)
 static int
 log_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
-	const advfs5_vol_t *v = ctx;
+	const advfs5_dev_t *v = ctx;
 	int err = advfs5_vol_pread(v, log_pos(v) + off, buf, len);
 
 	return err == ENODATA || err == EILSEQ ? ADVFS5_LOG_MEDIUM : -err;
@@ -40,7 +40,7 @@ log_read(void *ctx, uint64_t off, void *buf, size_t len)
 
 /* Whether a block can hold metadata: no header, no log */
 static bool
-may_hold(const advfs5_vol_t *v, uint64_t blk)
+may_hold(const advfs5_dev_t *v, uint64_t blk)
 {
 	uint64_t pos, far_pos = ADVFS_R64(v->h->far_pos);
 
@@ -88,9 +88,9 @@ get_blk(void *ctx, uint32_t vd, uint64_t blk)
 }
 
 int
-advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_vol_t *vol, uint32_t nvol)
+advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_dev_t *vol, uint32_t nvol)
 {
-	const advfs5_vol_t *v;
+	const advfs5_dev_t *v;
 	uint64_t pages;
 	uint32_t i;
 
@@ -186,7 +186,7 @@ advfs5_jrnl_clean(const advfs5_jrnl_t *j)
 const char *
 advfs5_jrnl_refuse(const advfs5_jrnl_t *j)
 {
-	const advfs5_vol_t *v;
+	const advfs5_dev_t *v;
 	uint32_t vd;
 
 	if (j->state != ADVFS5_LOG_OK)
@@ -217,7 +217,7 @@ static bool
 put_anchors(const advfs5_jrnl_t *j, const struct advfs5_log_anchor *a,
     int first)
 {
-	const advfs5_vol_t *v = j->vol[1];
+	const advfs5_dev_t *v = j->vol[1];
 	/* All of the page: a drive that cannot read it can take a new place */
 	static uint8_t page[ADVFS5_LOG_PGSZ];
 	int i, which;
@@ -261,7 +261,7 @@ put_blocks(const advfs5_jrnl_t *j)
 static bool
 put_segment(const advfs5_jrnl_t *j, struct advfs5_run *r, uint8_t *mem)
 {
-	const advfs5_vol_t *v = j->vol[1];
+	const advfs5_dev_t *v = j->vol[1];
 	struct advfs5_log_build b;
 	struct advfs5_log_seg s;
 	uint8_t *page[ADVFS5_HDR_UNIT / ADVFS5_LOG_PGSZ];

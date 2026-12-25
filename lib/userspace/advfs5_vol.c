@@ -50,7 +50,7 @@ sector_size(int fd, const struct stat *st)
 }
 
 static int
-open_failed(advfs5_vol_t *v, const char *why)
+open_failed(advfs5_dev_t *v, const char *why)
 {
 	if (why != NULL)
 		fprintf(stderr, "%s: %s\n", v->path, why);
@@ -59,7 +59,7 @@ open_failed(advfs5_vol_t *v, const char *why)
 }
 
 int
-advfs5_vol_open(advfs5_vol_t *v, const char *path, bool rw)
+advfs5_vol_open(advfs5_dev_t *v, const char *path, bool rw)
 {
 	/* It can be a FIFO */
 	const int flags = (rw ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_CLOEXEC;
@@ -101,7 +101,7 @@ advfs5_vol_open(advfs5_vol_t *v, const char *path, bool rw)
 }
 
 void
-advfs5_vol_close(advfs5_vol_t *v)
+advfs5_vol_close(advfs5_dev_t *v)
 {
 	if (v->fd >= 0)
 		close(v->fd);
@@ -130,7 +130,7 @@ read_all(int fd, uint64_t pos, void *buf, size_t len)
 }
 
 int
-advfs5_vol_pread(const advfs5_vol_t *v, uint64_t pos, void *buf, size_t len)
+advfs5_vol_pread(const advfs5_dev_t *v, uint64_t pos, void *buf, size_t len)
 {
 	int err = read_all(v->fd, pos, buf, len);
 #if defined(__linux__) && defined(O_DIRECT)
@@ -159,7 +159,7 @@ advfs5_vol_pread(const advfs5_vol_t *v, uint64_t pos, void *buf, size_t len)
 }
 
 int
-advfs5_vol_read(const advfs5_vol_t *v, uint64_t blk, void *buf)
+advfs5_vol_read(const advfs5_dev_t *v, uint64_t blk, void *buf)
 {
 	advfs_io_ops_t io;
 	int fd = v->fd;
@@ -172,7 +172,7 @@ advfs5_vol_read(const advfs5_vol_t *v, uint64_t blk, void *buf)
 }
 
 int
-advfs5_vol_write(const advfs5_vol_t *v, uint64_t pos, const void *buf,
+advfs5_vol_write(const advfs5_dev_t *v, uint64_t pos, const void *buf,
     size_t len)
 {
 	advfs_io_ops_t io;
@@ -183,7 +183,7 @@ advfs5_vol_write(const advfs5_vol_t *v, uint64_t pos, const void *buf,
 }
 
 int
-advfs5_vol_flush(const advfs5_vol_t *v)
+advfs5_vol_flush(const advfs5_dev_t *v)
 {
 	advfs_io_ops_t io;
 	int fd = v->fd;
@@ -193,7 +193,7 @@ advfs5_vol_flush(const advfs5_vol_t *v)
 }
 
 int
-advfs5_vol_meta(const advfs5_vol_t *v, uint64_t blk,
+advfs5_vol_meta(const advfs5_dev_t *v, uint64_t blk,
     const struct advfs5_blk_owner *owner, void *buf,
     enum advfs5_blk_state *state)
 {

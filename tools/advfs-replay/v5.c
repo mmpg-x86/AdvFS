@@ -57,7 +57,7 @@ run(advfs5_jrnl_t *j, enum command what, bool dry)
 int
 v5_run(char *const *paths, uint32_t n, enum command what, bool dry)
 {
-	advfs5_vol_t *v = calloc(n, sizeof(*v));
+	advfs5_dev_t *v = calloc(n, sizeof(*v));
 	advfs5_jrnl_t j;
 	uint32_t i, nopen;
 	int rc = ADVFS_E_OK, ret = 1;

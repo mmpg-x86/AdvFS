@@ -65,7 +65,7 @@ static void
 show_v5(const char *path)
 {
 	bool is = false;
-	advfs5_vol_t v;
+	advfs5_dev_t v;
 	int rc, fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 
 	if (fd >= 0) {
