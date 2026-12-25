@@ -24,6 +24,8 @@ typedef struct advfs5_check_res {
 	uint64_t	 nmend;		/* those of nfix in files and folders,
 					 * and not in the fixed cells, bitmap or
 					 * summary */
+	uint64_t	 nlost;		/* those of nmend that are files without
+					 * a name */
 	uint64_t	 nuse;		/* those of nfix in the use of a user or
 					 * group in the quotas */
 	uint64_t	 nleak;		/* areas in use that nothing owns */

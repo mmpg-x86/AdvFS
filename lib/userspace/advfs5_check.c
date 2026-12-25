@@ -26,6 +26,13 @@
 #define MAX_LINES	1000U	/* more errors are only counted */
 #define SEEN		0x80U	/* a file has this cell */
 
+/* An entry of a folder */
+struct place {
+	uint64_t	 addr;		/* of the block, or 0 */
+	uint32_t	 off;
+	uint32_t	 len;		/* of the entry */
+};
+
 /* A file of a fileset, by its number */
 struct file {
 	uint64_t	 parent;
@@ -35,18 +42,23 @@ struct file {
 	uint32_t	 seen;		/* names that lead to it */
 	uint8_t		 type;		/* 0: there is none, or it is bad */
 	bool		 used;		/* the number */
-	bool		 reached;	/* a folder, from the root */
-	bool		 named;		/* a folder: there is one name */
 	bool		 work;		/* it is in the list to be deleted */
 	bool		 looked;	/* was_folder() knows the answer */
 	bool		 folder;	/* which is this */
 	bool		 told;		/* and it was printed */
+	bool		 lost;		/* nothing leads to it */
+	bool		 empty;		/* a folder or symbolic link whose
+					 * contents are gone */
 	uint64_t	 cell;		/* address of the first one */
 	/* Whose it is, for the quotas */
 	bool		 counted;
 	uint32_t	 uid, gid;
 	uint64_t	 blks;
 	/* For a folder */
+	struct place	 name;		/* the only one, or none */
+	uint64_t	 in;		/* the folder with the name */
+	uint32_t	 in_reuse;
+	uint64_t	 walk;		/* the last one that came by */
 	uint64_t	 up;		/* what ".." says, or 0 */
 	uint32_t	 up_reuse;
 	uint32_t	 up_off;	/* that entry, in block up_blk */
@@ -906,11 +918,14 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 	    file->type != ADVFS5_FT_REG)
 		err(ck, "%s: a quota that is not a regular file", who);
 	/* Its blocks can be gone already if it is being deleted */
-	if (file->type == ADVFS5_FT_LNK && file->nlink > 0 && (size == 0 ||
-	    size > ADVFS5_DATA_MAX || (ok && data == 0 && map.n == 0)))
+	if (file->type == ADVFS5_FT_LNK)
+		file->empty = size == 0 || size > ADVFS5_DATA_MAX ||
+		    (ok && data == 0 && map.n == 0);
+	else if (file->type == ADVFS5_FT_DIR)
+		file->empty = ok && map.end == 0;
+	if (file->type == ADVFS5_FT_LNK && file->empty && file->nlink > 0)
 		err(ck, "%s: a symbolic link without a right target", who);
-	if (file->type == ADVFS5_FT_DIR && ok && map.end == 0 &&
-	    file->nlink > 0) {
+	if (file->type == ADVFS5_FT_DIR && file->empty && file->nlink > 0) {
 		err(ck, "%s: a folder with 0 blocks and %" PRIu64 " bytes", who,
 		    size);
 	} else if (file->type == ADVFS5_FT_DIR && ok &&
@@ -929,27 +944,53 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 /* Folders                                                            */
 /* ------------------------------------------------------------------ */
 
-/* All names of a folder: a byte with the length, and then the name */
+struct name {
+	const uint8_t	*name;		/* a byte with the length, and then the
+					 * name */
+	size_t		 nr;
+	uint64_t	 file;
+	struct place	 at;
+};
+
+/* All names of a folder */
 struct names {
 	uint8_t		*mem;
-	size_t		 len, alloc, n;
+	size_t		 len, alloc;
+	struct name	*name;
+	size_t		 n, name_alloc;
 };
+
+static bool
+same_name(const struct name *a, const struct name *b)
+{
+	return a->name[0] == b->name[0] &&
+	    memcmp(a->name + 1, b->name + 1, a->name[0]) == 0;
+}
 
 static int
 name_cmp(const void *pa, const void *pb)
 {
-	const uint8_t *a = *(const uint8_t *const *)pa;
-	const uint8_t *b = *(const uint8_t *const *)pb;
+	const struct name *a = pa, *b = pb;
+	int c = a->name[0] != b->name[0] ? (int)a->name[0] - b->name[0] :
+	    memcmp(a->name + 1, b->name + 1, a->name[0]);
 
-	return a[0] != b[0] ? (a[0] < b[0] ? -1 : 1) :
-	    memcmp(a + 1, b + 1, a[0]);
+	return c != 0 ? c : a->nr < b->nr ? -1 : a->nr > b->nr;
 }
 
 static bool
-name_add(struct names *l, const uint8_t *name, uint8_t len)
+name_add(struct names *l, const advfs5_dirent_t *e, const struct place *at)
 {
+	const uint8_t len = e->name_len;
+	struct name *more;
 	uint8_t *mem;
 
+	if (l->n == l->name_alloc) {
+		more = realloc(l->name, (2U * l->n + 64U) * sizeof(*more));
+		if (more == NULL)
+			return false;
+		l->name = more;
+		l->name_alloc = 2U * l->n + 64U;
+	}
 	if (l->alloc - l->len < len + 1U) {
 		mem = realloc(l->mem, 2U * l->alloc + 4096U);
 		if (mem == NULL)
@@ -958,9 +999,11 @@ name_add(struct names *l, const uint8_t *name, uint8_t len)
 		l->alloc = 2U * l->alloc + 4096U;
 	}
 	l->mem[l->len] = len;
-	memcpy(l->mem + l->len + 1U, name, len);
+	memcpy(l->mem + l->len + 1U, e + 1, len);
 	l->len += len + 1U;
-	l->n++;
+	l->name[l->n].nr = l->n;
+	l->name[l->n].file = ADVFS_R64(e->file);
+	l->name[l->n++].at = *at;
 	return true;
 }
 
@@ -973,27 +1016,16 @@ name_str(const uint8_t *name, uint8_t len)
 	return advfs_name_str((const char *)name, len, buf, sizeof(buf));
 }
 
+/* Make this entry a free one with the same length */
 static void
-names_check(struct check *ck, struct names *l, const char *who)
+drop_name(struct check *ck, const struct place *at)
 {
-	const uint8_t **at = malloc((l->n + 1U) * sizeof(*at));
-	size_t i, off;
+	const uint8_t none[2] = { 0, 0 };
 
-	if (at == NULL) {
-		ck->rc = ADVFS_E_NOMEM;
-		return;
-	}
-	for (i = off = 0; i < l->n; i++) {
-		at[i] = l->mem + off;
-		off += l->mem[off] + 1U;
-	}
-	qsort(at, l->n, sizeof(*at), name_cmp);
-	for (i = 1; i < l->n; i++) {
-		if (name_cmp(&at[i - 1U], &at[i]) == 0)
-			err(ck, "%s: the name \"%s\" is there twice", who,
-			    name_str(at[i] + 1, at[i][0]));
-	}
-	free(at);
+	patch(ck, at->addr, at->off, NULL, 0, offsetof(advfs5_dirent_t, len));
+	patch(ck, at->addr, at->off + (uint32_t)offsetof(advfs5_dirent_t,
+	    name_len), none, sizeof(none), at->len -
+	    (uint32_t)sizeof(advfs5_dirent_t));
 }
 
 static const char *
@@ -1069,17 +1101,75 @@ said_folder(struct check *ck, struct fileset *s, uint64_t num)
 	    s->who, num, type_str(s->file[num].type));
 }
 
-/* Entry e of the folder, in the block at addr.  False if it has to go. */
+/* The first one of two equal names stays, because that is what a mount finds */
+static void
+names_check(struct check *ck, struct fileset *s, struct names *l,
+    const char *who)
+{
+	const struct name *n = l->name;
+	struct file *f;
+	size_t i, off;
+
+	if (l->n == 0)
+		return;
+	for (i = off = 0; i < l->n; i++) {
+		l->name[i].name = l->mem + off;
+		off += l->mem[off] + 1U;
+	}
+	qsort(l->name, l->n, sizeof(*n), name_cmp);
+	for (i = 1; i < l->n; i++) {
+		if (!same_name(&n[i - 1U], &n[i]))
+			continue;
+		mend(ck, "%s: the name \"%s\" is there twice, the second one "
+		    "is that of file %" PRIu64, who, name_str(n[i].name + 1,
+		    n[i].name[0]), n[i].file);
+		drop_name(ck, &n[i].at);
+		f = &s->file[n[i].file];
+		f->seen--;
+		if (f->name.addr == n[i].at.addr && f->name.off == n[i].at.off)
+			f->name.addr = 0;
+	}
+}
+
+/*
+ * Folder number num has a name here, and can have none anywhere else.  The one
+ * that its record knows wins, or else the first one.  False if this name has to
+ * go.
+ */
 static bool
-check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
-    const advfs5_dirent_t *e, const char *who)
+folder_name(struct check *ck, struct fileset *s, uint64_t num, uint64_t folder,
+    const struct place *at, const char *name, const char *who)
+{
+	const uint32_t reuse = s->file[folder].reuse;
+	struct file *f = &s->file[num];
+
+	if (f->name.addr != 0) {
+		mend(ck, "%s: \"%s\" is another name of folder %" PRIu64
+		    ", which is also in folder %" PRIu64, who, name, num,
+		    f->in);
+		if (f->parent != folder || f->parent_reuse != reuse ||
+		    (f->in == folder && f->in_reuse == reuse)) {
+			drop_name(ck, at);
+			return false;
+		}
+		drop_name(ck, &f->name);
+		f->seen--;
+	}
+	f->name = *at;
+	f->in = folder;
+	f->in_reuse = reuse;
+	return true;
+}
+
+/* Entry e of the folder, which is at this place.  False if it has to go. */
+static bool
+check_name(struct check *ck, struct fileset *s, uint64_t folder,
+    const struct place *at, const advfs5_dirent_t *e, const char *who)
 {
 	const uint8_t *name = (const uint8_t *)(e + 1);
-	const uint32_t off = (uint32_t)((const uint8_t *)e - ck->buf);
 	const uint64_t num = ADVFS_R64(e->file);
 	struct file *here = &s->file[folder];
 	struct file *f = num < s->nfile ? &s->file[num] : NULL;
-	const uint8_t none[2] = { 0, 0 };
 
 	/* The check of the block has seen that these are in their place, and
 	 * that "." is this folder.  They count when it is known whether the
@@ -1089,8 +1179,8 @@ check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
 	if (e->name_len == 2 && name[0] == '.' && name[1] == '.') {
 		here->up = num;
 		here->up_reuse = ADVFS_R32(e->reuse);
-		here->up_blk = addr;
-		here->up_off = off;
+		here->up_blk = at->addr;
+		here->up_off = at->off;
 		return true;
 	}
 	if (f == NULL || !f->used || ADVFS_R32(e->reuse) != f->reuse) {
@@ -1102,13 +1192,12 @@ check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
 			mend(ck, "%s: \"%s\" is from another file with the "
 			    "number %" PRIu64, who, name_str(name,
 			    e->name_len), num);
-		/* The length stays */
-		patch(ck, addr, off, NULL, 0, offsetof(advfs5_dirent_t, len));
-		patch(ck, addr, off + (uint32_t)offsetof(advfs5_dirent_t,
-		    name_len), none, sizeof(none), ADVFS_R16(e->len) -
-		    (uint32_t)sizeof(*e));
+		drop_name(ck, at);
 		return false;
 	}
+	if (f->type == ADVFS5_FT_DIR && !folder_name(ck, s, num, folder, at,
+	    name_str(name, e->name_len), who))
+		return false;
 	if (here->nlink == 0 && here->inside == NULL) {
 		here->inside = strdup(name_str(name, e->name_len));
 		if (here->inside == NULL)
@@ -1131,23 +1220,96 @@ check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
 	} else if (e->type != f->type) {
 		mend(ck, "%s: \"%s\" has the wrong type", who,
 		    name_str(name, e->name_len));
-		patch(ck, addr, off + (uint32_t)offsetof(advfs5_dirent_t, type),
-		    &f->type, 1, 0);
+		patch(ck, at->addr, at->off + (uint32_t)offsetof(
+		    advfs5_dirent_t, type), &f->type, 1, 0);
 	}
-	if (f->type != ADVFS5_FT_DIR)
-		return true;
-	if (f->named) {
-		err(ck, "%s: \"%s\" is another name of folder %" PRIu64, who,
-		    name_str(name, e->name_len), num);
-	} else if (f->parent != folder || f->parent_reuse != here->reuse) {
-		mend(ck, "%s: \"%s\" says that it is in folder %" PRIu64, who,
-		    name_str(name, e->name_len), f->parent);
-		f->parent = folder;
-		f->parent_reuse = here->reuse;
-		patch64(ck, f->cell, FIELD(parent), folder);
-		patch32(ck, f->cell, FIELD(parent_reuse), here->reuse);
+	return true;
+}
+
+/* Bytes of the entry at e, of which there are room, if it can be believed though
+ * the block is damaged.  Else 0. */
+static uint32_t
+good_name(const struct fileset *s, const uint8_t *p, uint32_t room)
+{
+	const advfs5_dirent_t *e = (const void *)p;
+	const uint8_t *name = (const uint8_t *)(e + 1);
+	const uint64_t num = ADVFS_R64(e->file);
+	uint32_t i, need;
+
+	if (room < sizeof(*e) || num < ADVFS5_FILE_FIRST || num >= s->nfile ||
+	    !s->file[num].used || s->file[num].type != e->type ||
+	    s->file[num].reuse != ADVFS_R32(e->reuse) || e->name_len == 0)
+		return 0;
+	need = advfs5_dirent_len(e->name_len);
+	if (need > room || ADVFS_R16(e->len) < need ||
+	    ADVFS_R16(e->len) % 8U != 0 || ADVFS_R16(e->len) > room ||
+	    (name[0] == '.' && (e->name_len == 1 || (e->name_len == 2 &&
+	    name[1] == '.'))))
+		return 0;
+	for (i = 0; i < need - sizeof(*e); i++) {
+		if (i < e->name_len ? name[i] == 0 || name[i] == '/' :
+		    name[i] != 0)
+			return 0;
 	}
-	f->named = true;
+	return need;
+}
+
+/*
+ * Make a new block of a folder for the one at addr, which is damaged, with the
+ * names that are still good.  It is in ck->buf then.  False if there can be
+ * none.
+ */
+static bool
+new_block(struct check *ck, const struct fileset *s, uint64_t addr,
+    const struct advfs5_blk_owner *owner, const char *who, const char *why)
+{
+	const uint32_t size = ck->fs.blk_size;
+	const uint32_t start = sizeof(advfs5_blk_t) + sizeof(advfs5_folder_t);
+	const uint32_t vd = advfs5_addr_vd(addr);
+	const struct file *f = &s->file[owner->file];
+	const advfs5_blk_t *h = (const void *)ck->buf;
+	const advfs5_dirent_t *e;
+	const uint8_t *uuid;
+	uint64_t parent = 0;
+	uint32_t off, len, n = 0;
+	uint8_t *old;
+	bool ours;
+
+	if (addr == 0 || ck->fs.vol[vd] == NULL || advfs5_fs_raw(&ck->fs, vd,
+	    advfs5_addr_blk(addr), ck->buf) != ADVFS_E_OK)
+		return false;
+	old = malloc(size);
+	if (old == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return false;
+	}
+	memcpy(old, ck->buf, size);
+	uuid = ck->fs.vol[vd]->h->meta_uuid;
+	/* Names of another folder do not belong here */
+	ours = memcmp(h->meta_uuid, uuid, sizeof(h->meta_uuid)) == 0 &&
+	    ADVFS_R64(h->addr) == addr && advfs5_blk_fits(h, owner) ==
+	    ADVFS5_BLK_OK;
+	advfs5_blk_init(ck->buf, size, uuid, addr, owner);
+	if (owner->pos == 0)
+		parent = f->parent < ADVFS5_FILE_FIRST ? ADVFS5_FILE_ROOT :
+		    f->parent;
+	advfs5_folder_init(ck->buf, size, parent, f->parent_reuse);
+	for (off = start; ours && off < size; off += len) {
+		len = good_name(s, old + off, size - off);
+		if (len == 0) {
+			len = 8;
+			continue;
+		}
+		e = (const void *)(old + off);
+		if (advfs5_folder_add(ck->buf, size, e + 1, e->name_len,
+		    ADVFS_R64(e->file), ADVFS_R32(e->reuse), e->type) != NULL)
+			n++;
+	}
+	free(old);
+	mend(ck, "%s: block %" PRIu64 ": %s; %u names in it are good", who,
+	    owner->pos, why, n);
+	if (ck->fix != NULL && !advfs5_fix_block(ck->fix, addr, ck->buf, size))
+		ck->rc = ADVFS_E_NOMEM;
 	return true;
 }
 
@@ -1164,12 +1326,14 @@ check_folder(struct check *ck, struct fileset *s, uint64_t num,
 	};
 	const advfs5_dirent_t *e;
 	enum advfs5_folder_state state;
+	struct advfs5_extent x;
 	struct names l;
+	struct place p;
 	advfs5_map_t map;
 	advfs5_cell_t c;
-	uint64_t addr;
 	uint32_t at;
-	char who[80];
+	char who[80], why[sizeof(ck->fs.why)];
+	int rc;
 
 	snprintf(who, sizeof(who), "folder %" PRIu64 " of fileset %" PRIu64,
 	    num, s->num);
@@ -1182,38 +1346,48 @@ check_folder(struct check *ck, struct fileset *s, uint64_t num,
 		return;
 	}
 	for (owner.pos = 0; owner.pos < map.end; owner.pos++) {
-		if (!fine(ck, advfs5_fs_block(&ck->fs, &map, &owner, ck->buf),
-		    who)) {
+		p.addr = advfs5_map_find(&map, owner.pos, &x) && !x.unwritten ?
+		    blk_addr(&map, owner.pos) : 0;
+		rc = advfs5_fs_block(&ck->fs, &map, &owner, ck->buf);
+		memcpy(why, ck->fs.why, sizeof(why));
+		if (rc != ADVFS_E_OK && (rc != ADVFS_E_CORRUPT ||
+		    !new_block(ck, s, p.addr, &owner, who, why))) {
+			memcpy(ck->fs.why, why, sizeof(why));
+			(void)fine(ck, rc, who);
 			owner.pos = no_blocks(ck, &map, owner.pos);
 			continue;
 		}
 		state = advfs5_folder_check(ck->buf, ck->fs.blk_size, &at);
-		addr = blk_addr(&map, owner.pos);
 		if (state == ADVFS5_FOLDER_LARGEST) {
 			mend(ck, "%s: block %" PRIu64 ": %s", who, owner.pos,
 			    advfs5_folder_strstate(state));
-			patch(ck, addr, 0, NULL, 0, 0);
+			patch(ck, p.addr, 0, NULL, 0, 0);
 		} else if (state != ADVFS5_FOLDER_OK) {
-			err(ck, "%s: block %" PRIu64 ", byte %u: %s", who,
-			    owner.pos, at, advfs5_folder_strstate(state));
-			continue;
+			snprintf(why, sizeof(why), "byte %u: %s", at,
+			    advfs5_folder_strstate(state));
+			if (!new_block(ck, s, p.addr, &owner, who, why)) {
+				err(ck, "%s: block %" PRIu64 ": %s", who,
+				    owner.pos, why);
+				continue;
+			}
 		}
 		e = NULL;
 		while ((e = advfs5_dirent_next(ck->buf, ck->fs.blk_size, e)) !=
 		    NULL) {
-			if (e->file == 0 ||
-			    !check_name(ck, s, num, addr, e, who))
+			p.off = (uint32_t)((const uint8_t *)e - ck->buf);
+			p.len = ADVFS_R16(e->len);
+			if (e->file == 0 || !check_name(ck, s, num, &p, e, who))
 				continue;
-			if (!name_add(&l, (const uint8_t *)(e + 1),
-			    e->name_len)) {
+			if (!name_add(&l, e, &p)) {
 				ck->rc = ADVFS_E_NOMEM;
 				goto out;
 			}
 		}
 	}
-	names_check(ck, &l, who);
+	names_check(ck, s, &l, who);
 out:
 	free(l.mem);
+	free(l.name);
 	advfs5_map_free(&map);
 }
 
@@ -1246,7 +1420,7 @@ has_name(const struct fileset *s, uint64_t num)
 	const struct file *f = &s->file[num];
 
 	return num == ADVFS5_FILE_ROOT || (f->type == ADVFS5_FT_DIR ?
-	    f->named : f->seen > 0);
+	    f->name.addr != 0 : f->seen > 0);
 }
 
 /* A mount with writes does what the list says, or refuses if it cannot be so.
@@ -1295,10 +1469,69 @@ check_work(struct check *ck, struct fileset *s)
 			drop = true;
 		} else if (kind == ADVFS5_WORK_DELETE) {
 			f->work = true;
+			drop = f->lost;		/* it was said why */
 		}
 		if (drop)
 			patch(ck, w->blk, w->off, NULL, 0, sizeof(w->e));
 	}
+}
+
+/* What the records of folders say, now that the names of all are known */
+static void
+check_parents(struct check *ck, struct fileset *s)
+{
+	struct file *f;
+	uint64_t i;
+
+	for (i = ADVFS5_FILE_FIRST; i < s->nfile; i++) {
+		f = &s->file[i];
+		if (f->name.addr == 0 || (f->parent == f->in &&
+		    f->parent_reuse == f->in_reuse))
+			continue;
+		mend(ck, "%s: folder %" PRIu64 " is in folder %" PRIu64 ", but "
+		    "says that it is in folder %" PRIu64, s->who, i, f->in,
+		    f->parent);
+		f->parent = f->in;
+		f->parent_reuse = f->in_reuse;
+		patch64(ck, f->cell, FIELD(parent), f->parent);
+		patch32(ck, f->cell, FIELD(parent_reuse), f->parent_reuse);
+	}
+}
+
+/* Folders whose names lead in a circle: one of them loses its name, and is found
+ * as one without a name then */
+static void
+check_circles(struct check *ck, struct fileset *s)
+{
+	struct file *f;
+	uint64_t i, k;
+
+	for (i = ADVFS5_FILE_FIRST; i < s->nfile; i++) {
+		/* Each one is passed once, and each name is in a folder */
+		for (k = i; s->file[k].walk == 0 && k != ADVFS5_FILE_ROOT &&
+		    s->file[k].name.addr != 0; k = s->file[k].in)
+			s->file[k].walk = i;
+		f = &s->file[k];
+		if (f->walk != i || k == ADVFS5_FILE_ROOT || f->name.addr == 0)
+			continue;
+		mend(ck, "%s: folder %" PRIu64 " is not below the root, but "
+		    "below itself", s->who, k);
+		drop_name(ck, &f->name);
+		f->name.addr = 0;
+		f->seen--;
+	}
+}
+
+/* Is it a file, and nothing leads to it?  One that is being deleted has no name
+ * either. */
+static bool
+is_lost(const struct check *ck, const struct fileset *s, uint64_t num)
+{
+	const struct file *f = &s->file[num];
+
+	return num >= ADVFS5_FILE_FIRST && f->type != 0 && !has_name(s, num) &&
+	    (f->nlink != 0 || f->inside != NULL ||
+	    !has_work(ck, s->num, num, f->reuse));
 }
 
 /* The entries "." and ".." of all folders, now that the folder with the name of
@@ -1315,6 +1548,12 @@ check_dots(struct check *ck, struct fileset *s)
 		f = &s->file[i];
 		if (f->type != ADVFS5_FT_DIR)
 			continue;
+		/* It gets a new parent */
+		f->lost = is_lost(ck, s, i);
+		if (f->lost) {
+			f->seen++;
+			continue;
+		}
 		wrong = f->up_blk != 0 && (f->up != f->parent ||
 		    f->up_reuse != f->parent_reuse);
 		/* The check of names has made it right if there is one */
@@ -1338,13 +1577,8 @@ check_dots(struct check *ck, struct fileset *s)
 		/* A folder without a name was deleted while a program had it
 		 * open.  The one that it was in can be gone, too, and its
 		 * number can have another file. */
-		if (!has_name(s, i) && f->nlink == 0) {
-			if (f->inside != NULL)
-				err(ck, "folder %" PRIu64 " of fileset %" PRIu64
-				    ": it has no name, but \"%s\" is in it", i,
-				    s->num, f->inside);
+		if (!has_name(s, i))
 			continue;
-		}
 		if (f->up_blk == 0)
 			continue;	/* its first block is damaged */
 		f->seen++;
@@ -1354,55 +1588,64 @@ check_dots(struct check *ck, struct fileset *s)
 	}
 }
 
-/* Whether each folder is below the root, and each file has all its names */
+/* A file or folder without a name.  Its other errors do not matter: the repair
+ * makes what it needs for one new. */
+static void
+lost_file(struct check *ck, const struct fileset *s, uint64_t num)
+{
+	const struct file *f = &s->file[num];
+	struct advfs5_fix_lost l = {
+		.fileset = s->num, .file = num, .cell = f->cell,
+		.reuse = f->reuse, .type = f->type,
+	};
+
+	/* A name would not make a good folder or link of it */
+	if (f->empty) {
+		err(ck, "%s: file %" PRIu64 " has no name and no contents, and "
+		    "is not in the list of unfinished work", s->who, num);
+		return;
+	}
+	if (f->inside != NULL)
+		mend(ck, "%s: folder %" PRIu64 " has no name, but \"%s\" is in "
+		    "it", s->who, num, f->inside);
+	else if (f->nlink != 0)
+		mend(ck, "%s: %s %" PRIu64 " has no name", s->who, f->type ==
+		    ADVFS5_FT_DIR ? "folder" : "file", num);
+	else
+		mend(ck, "%s: file %" PRIu64 " has no name, and is not in the "
+		    "list of unfinished work", s->who, num);
+	ck->res->nlost++;
+	l.nlink = f->type == ADVFS5_FT_DIR ? f->seen + 1U : 1U;
+	if (ck->fix != NULL && !advfs5_fix_lost(ck->fix, &l))
+		ck->rc = ADVFS_E_NOMEM;
+}
+
+/* Whether each file has all its names */
 static void
 check_links(struct check *ck, struct fileset *s)
 {
-	uint64_t i, k, n;
 	struct file *f;
+	uint64_t i;
 
 	for (i = ADVFS5_FILE_ROOT; i < s->nfile; i++) {
 		f = &s->file[i];
 		if (f->type == 0 || (i > ADVFS5_FILE_ROOT &&
 		    i < ADVFS5_FILE_FIRST))
 			continue;
-		if (f->nlink != f->seen && has_name(s, i) &&
+		if (f->lost || is_lost(ck, s, i)) {
+			f->lost = true;
+			if (was_folder(ck, s, i))
+				said_folder(ck, s, i);
+			else
+				lost_file(ck, s, i);
+		} else if (f->nlink != f->seen && has_name(s, i) &&
 		    was_folder(ck, s, i)) {
 			said_folder(ck, s, i);
 		} else if (f->nlink != f->seen && has_name(s, i)) {
 			mend(ck, "%s: file %" PRIu64 " has %u names, and not %u",
 			    s->who, i, f->seen, f->nlink);
 			patch32(ck, f->cell, FIELD(nlink), f->seen);
-			f->nlink = f->seen;
-		} else if (f->nlink != f->seen) {
-			err(ck, "%s: file %" PRIu64 " has %u names, and not %u",
-			    s->who, i, f->seen, f->nlink);
-		} else if (f->nlink != 0 && !has_name(s, i)) {
-			/* "." and those of its folders count, but lead nowhere */
-			err(ck, "%s: folder %" PRIu64 " has no name", s->who,
-			    i);
 		}
-		if (f->nlink == 0 && !has_work(ck, s->num, i, f->reuse))
-			err(ck, "%s: file %" PRIu64 " has no name, and is not "
-			    "in the list of unfinished work", s->who, i);
-		if (f->type != ADVFS5_FT_DIR || f->reached || f->nlink == 0)
-			continue;
-		/* Up to one that is known to be in the tree */
-		for (k = i, n = 0; k < s->nfile && !s->file[k].reached &&
-		    s->file[k].type == ADVFS5_FT_DIR && n <= s->nfile; n++) {
-			if (k == ADVFS5_FILE_ROOT)
-				break;
-			k = s->file[k].parent;
-		}
-		if (k >= s->nfile || (k != ADVFS5_FILE_ROOT &&
-		    !s->file[k].reached)) {
-			err(ck, "%s: folder %" PRIu64 " is not below the root",
-			    s->who, i);
-			continue;
-		}
-		for (k = i; k != ADVFS5_FILE_ROOT && !s->file[k].reached;
-		    k = s->file[k].parent)
-			s->file[k].reached = true;
 	}
 }
 
@@ -1725,6 +1968,8 @@ check_files(struct check *ck, struct fileset *s, const advfs5_filenum_t *e)
 	check_no_quota(ck, s);
 	if (s->nfile <= ADVFS5_FILE_ROOT || root->type != ADVFS5_FT_DIR)
 		err(ck, "%s: there is no root folder", s->who);
+	check_parents(ck, s);
+	check_circles(ck, s);
 	check_dots(ck, s);
 	check_links(ck, s);
 	check_work(ck, s);

@@ -28,6 +28,7 @@
 #include "advfs5_crc.h"
 #include "advfs5_folder.h"
 #include "advfs5_jrnl.h"
+#include "advfs5_space.h"
 
 #define MIB		(1ULL << 20)
 #define NEW_BLKS	16U	/* for the files that are added */
@@ -1164,6 +1165,39 @@ no_blocks(void)
 	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) - 1U));
 }
 
+/* A folder or a link that was deleted, but the list does not say so */
+static void
+empty_folder(void)
+{
+	advfs5_work_t *w;
+
+	open_folder();
+	no_blocks();
+	w = get(new + B_FREE);
+	memset(w, 0, sizeof(*w));
+	put(new + B_FREE, w);
+}
+
+static void
+empty_link(void)
+{
+	advfs5_folder_t *h = get(root);
+	advfs5_file_t *f;
+	advfs5_cell_t *c;
+
+	advfs5_folder_remove((uint8_t *)h - sizeof(advfs5_blk_t), bs,
+	    entry(h, 4));
+	put(root, h);
+	c = get(cells + 2U);
+	f = find(&c[C_LINK], ADVFS5_CR_FILE);
+	f->nlink = 0;
+	f->size = 0;
+	c[C_LINK].used = ADVFS_W16((uint16_t)(sizeof(*f) + 8U));
+	memset(c[C_LINK].recs + sizeof(*f) + 8U, 0, sizeof(c->recs) -
+	    sizeof(*f) - 8U);
+	put(cells + 2U, c);
+}
+
 static void
 open_parent(void)
 {
@@ -1562,7 +1596,7 @@ static const struct damage {
 	{ name_folder,	"is another name of folder 19" },
 	{ name_dots,	"\"..\" leads to file 2" },
 	{ folder_largest, "largest" },
-	{ folder_loop,	"folder 19 is not below the root" },
+	{ folder_loop,	"folder 19 is not below the root, but below itself" },
 	{ fileset_files, "it has 6 files with" },
 	{ no_name,	"is not in the list of unfinished work" },
 	{ work_named,	"file 16 is to be deleted, but has 1 names" },
@@ -1572,9 +1606,11 @@ static const struct damage {
 	{ work_set,	"is in fileset 7, which cannot be used" },
 	{ work_no_name,	"file 19 is to be truncated, but has no name" },
 	{ work_twice,	"file 19 is to be deleted twice" },
+	{ empty_folder,	"file 19 has no name and no contents, and is not in" },
+	{ empty_link,	"file 18 has no name and no contents, and is not in" },
 	{ open_parent,	"\"..\" leads to file 16" },
 	{ no_root,	"file 2 has 2 names, and not 0" },
-	{ open_not_empty, "it has no name, but \"again\" is in it" },
+	{ open_not_empty, "has no name, but \"again\" is in it" },
 	{ newer,	"it has a newer version" },
 	{ marked_free,	"are in use, but marked free" },
 	{ leaked,	"[LEAK]" },
@@ -2313,7 +2349,7 @@ fsck(void)
 	refused(__LINE__, "-S /nonexistent", 8, "-S does not know it", mem);
 
 	/* Errors and leaks */
-	name_twice();
+	attr_value();
 	keep(bad, false);
 	refused(__LINE__, "-n", 4, "NOT CLEAN: 1 errors, 0 leaks\n", bad);
 	refused(__LINE__, "-p", 4, "nothing was written", bad);
@@ -2557,7 +2593,7 @@ fsck(void)
 	put_hdr_at(&hdr, ADVFS5_HDR_POS);
 	spoil(ADVFS5_HDR_POS);
 	/* Another error: it could be the wrong copy */
-	name_twice();
+	attr_value();
 	keep(bad, false);
 	refused(__LINE__, "-y", 4, "nothing was written, as", bad);
 	keep(mem, true);
@@ -3158,18 +3194,13 @@ files_test(void)
 		keep(mem, true);
 	}
 
-	/* Not together with an error that cannot be repaired.  A file without a
-	 * name needs its entry to be deleted. */
-	for (i = 0; i < 4U + sizeof(lose) / sizeof(lose[0]); i++) {
-		if (i >= 4U) {
-			lose[i - 4U]();
+	/* Not together with an error that cannot be repaired */
+	for (i = 0; i < 2U + sizeof(lose) / sizeof(lose[0]); i++) {
+		if (i >= 2U) {
+			lose[i - 2U]();
 		} else if (i == 0) {
 			spoil_files();
-			name_folder();
-		} else if (i == 1U) {
-			work_no_name();
-		} else if (i == 2U) {
-			no_way_in();
+			attr_value();
 		} else {
 			open_nowhere();
 		}
@@ -3202,6 +3233,343 @@ files_test(void)
 	CHECK(memcmp(on_disk(), "hello", 5) == 0);
 	keep(mem, true);
 	good(__LINE__);
+	free(mem);
+	free(bad);
+}
+
+/* ------------------------------------------------------------------ */
+/* Files without a name                                               */
+/* ------------------------------------------------------------------ */
+
+/* A wrong checksum of a block, and nothing else */
+static void
+root_bad(void)
+{
+	half(root);
+}
+
+static void
+folder_bad(void)
+{
+	half(new + B_FOLDER);
+}
+
+/* The block of the folder is one of another file, so no name counts */
+static void
+folder_other(void)
+{
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_FOLDER, .fileset = 1, .file = F_LINK,
+		.reuse = REUSE,
+	};
+	uint8_t *p = get(new + B_FOLDER);
+	advfs5_blk_t *h = (advfs5_blk_t *)(void *)(p - sizeof(*h));
+
+	h->file = ADVFS_W64(owner.file);
+	put(new + B_FOLDER, p);
+}
+
+/* The first entry behind ".." has a length that cannot be */
+static void
+root_len(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	entry(h, 2)->len = ADVFS_W16(12);
+	put(root, h);
+}
+
+/* The number of names that F_TINY has more */
+static void
+more_links(uint32_t n)
+{
+	IN_CELL(C_TINY, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->nlink = ADVFS_W32(ADVFS_R32(r->nlink) + n));
+}
+
+/* The name of the folder is that of a file */
+static void
+name_taken(void)
+{
+	no_way_in();
+	add_name(root, "lost+found", F_TINY, REUSE, ADVFS5_FT_REG);
+	more_links(1);
+}
+
+/* No name fits into the root folder */
+static void
+root_full(void)
+{
+	advfs5_folder_t *h;
+	char name[232];
+	uint32_t n = 0;
+
+	no_way_in();
+	memset(name, 'n', sizeof(name) - 1U);
+	name[sizeof(name) - 1U] = '\0';
+	while (h = get(root), ADVFS_R16(h->largest) >= 24U) {
+		if (ADVFS_R16(h->largest) < 248U)
+			name[ADVFS_R16(h->largest) - 24U] = '\0';
+		snprintf(name, 6, "%05u", n++);
+		name[5] = 'n';
+		add_name(root, name, F_TINY, REUSE, ADVFS5_FT_REG);
+	}
+	more_links(n);
+}
+
+/* The folder is full, and its cell has an attribute that goes on in the next
+ * one, so nothing can come behind that */
+static void
+full_attr(void)
+{
+	advfs5_folder_t *h = get(root);
+	uint8_t value[200];
+	char name[232];
+	advfs5_cell_t *c;
+	advfs5_extent_t *x;
+	advfs5_file_t *f;
+	uint32_t n, left;
+
+	/* Its name goes back to the free space */
+	n = ADVFS_R16(entry(h, 6)->len) + ADVFS_R16(entry(h, 7)->len);
+	memset(entry(h, 7), 0, sizeof(*entry(h, 7)));
+	memset(entry(h, 6), 0, 24);
+	entry(h, 6)->len = ADVFS_W16((uint16_t)n);
+	h->largest = ADVFS_W16((uint16_t)n);
+	put(root, h);
+	add_name(root, "lost+found", F_ATTR, REUSE, ADVFS5_FT_DIR);
+
+	c = get(cells + 2U);
+	memcpy(value, (uint8_t *)((advfs5_attr_t *)find(&c[C_ATTR],
+	    ADVFS5_CR_ATTR) + 1) + 8, sizeof(value));
+	n = ADVFS_R32(((advfs5_attr_t *)find(&c[C_ATTR], ADVFS5_CR_ATTR))->
+	    crc32c);
+	memset(c[C_ATTR].recs, 0, sizeof(c[C_ATTR].recs));
+	c[C_ATTR].used = 0;
+	f = file(&c[C_ATTR], F_ATTR, ADVFS5_FT_DIR, bs);
+	f->nlink = ADVFS_W32(2);
+	f->extents = f->blks = ADVFS_W64(1ULL);
+	x = rec(&c[C_ATTR], ADVFS5_CR_EXTENTS, 2U * sizeof(*x));
+	x[0].at = ADVFS_W64(advfs5_addr(1, new + B_FREE));
+	x[1].off = ADVFS_W64(1ULL);
+	memcpy(attr(&c[C_ATTR], value, LONG_LEN, sizeof(value), 0), value,
+	    sizeof(value));
+	((advfs5_attr_t *)find(&c[C_ATTR], ADVFS5_CR_ATTR))->crc32c =
+	    ADVFS_W32(n);
+	put(cells + 2U, c);
+	IN_CELL(C_ROOT, ADVFS5_CR_FILE, advfs5_file_t, r->nlink = ADVFS_W32(4));
+	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
+	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) + 1U));
+
+	h = init(ADVFS5_BLK_FOLDER, 1, F_ATTR, REUSE, 0);
+	advfs5_folder_init((uint8_t *)h - sizeof(advfs5_blk_t), bs, 2, 1);
+	put(new + B_FREE, h);
+	/* 16 bytes are left, which is less than any name needs */
+	for (n = 0; h = get(new + B_FREE), left = ADVFS_R16(h->largest),
+	    left > 16U; n++) {
+		snprintf(name, sizeof(name), "%0*u", left < 264U ? (int)left -
+		    32 : left < 512U ? 128 : 231, n);
+		add_name(new + B_FREE, name, F_TINY, REUSE, ADVFS5_FT_REG);
+	}
+	more_links(n);
+	set_bits(new + B_FREE, 1, true, 0);
+	good(__LINE__);
+	no_name();
+}
+
+/* All free numbers of the first block have been used too often */
+static void
+no_numbers(void)
+{
+	advfs5_filenum_t *f = get(files + 1U);
+	uint32_t i;
+	uint8_t *map;
+
+	for (i = ADVFS5_FILE_FIRST; i < advfs5_per_blk(bs, sizeof(*f)); i++) {
+		if (f[i].cell == 0)
+			f[i].reuse = ADVFS_W32(ADVFS5_MAX_REUSE);
+	}
+	put(files + 1U, f);
+	map = get(files);
+	map[0] |= 2;
+	put(files, map);
+	no_name();
+}
+
+/* What -y puts into /lost+found, or what else it does with names */
+static const struct {
+	void		(*make)(void);
+	uint32_t	n;		/* files in /lost+found */
+	const char	*cmd;		/* for advfsdb */
+	const char	*text;		/* what it prints */
+} losts[] = {
+	{ name_twice,	0, "cat /folder/again", "hello" },
+	{ name_folder,	0, "cat /folder/again", "hello" },
+	{ folder_loop,	1, "cat /lost+found/#19/again", "hello" },
+	{ no_name,	1, "ls /lost+found", "#18" },
+	{ no_way_in,	1, "cat /lost+found/#19/again", "hello" },
+	{ work_no_name,	1, "ls /lost+found", "#19" },
+	{ open_not_empty, 1, "cat /lost+found/#19/again", "hello" },
+	{ name_taken,	1, "cat /lost+found.1/#19/again", "hello" },
+	{ root_full,	1, "cat /lost+found/#19/again", "hello" },
+	{ full_attr,	1, "ls /lost+found", "#18" },
+	{ full_attr,	1, "stat /lost+found", "user.test" },
+	{ no_numbers,	1, "stat /lost+found/#18", "File 18, " },
+	{ root_bad,	1, "ls /lost+found", "#16" },
+	{ folder_bad,	0, "cat /tiny", "hello" },
+	{ folder_other,	0, "ls /", "folder" },
+	{ root_len,	1, "cat /folder/again", "hello" },
+};
+
+/* One file has all blocks that were free, so there is no place for the folder */
+static void
+no_space(void)
+{
+	const uint32_t bits = advfs5_group_blks(bs);
+	advfs5_cell_t *c, old;
+	advfs5_file_t *f;
+	advfs5_extent_t list[12];
+	uint64_t blk, n = 0;
+	uint32_t run, i = 0;
+	uint8_t *b, *map;
+
+	memset(list, 0, sizeof(list));
+	for (blk = 0; blk < nblk; blk += run) {
+		b = get(bitmap + blk / bits) - sizeof(advfs5_blk_t);
+		i = advfs5_bits_next(b, bs, (uint32_t)(blk % bits), false);
+		run = i - (uint32_t)(blk % bits);
+		if (run > 0)
+			continue;
+		run = advfs5_bits_next(b, bs, i, true) - i;
+		for (i = 0; list[i].at != 0; i++)
+			;
+		CHECK(i < 11U);
+		if (i == 11U)
+			return;
+		list[i].at = ADVFS_W64(advfs5_addr(1, blk));
+		n += run;
+		list[i + 1U].off = ADVFS_W64(n);
+		set_bits(blk, run, true, 0);
+	}
+	for (i = 0; list[i].at != 0; i++)
+		;
+	c = get(cells + 2U);
+	memset(&c[C_ATTR], 0, sizeof(*c));
+	memset(&c[C_ATTR2], 0, sizeof(*c));
+	f = file(&c[C_ATTR], F_ATTR, ADVFS5_FT_REG, n * bs);
+	f->blks = ADVFS_W64(n);
+	f->extents = ADVFS_W64((uint64_t)i);
+	memcpy(rec(&c[C_ATTR], ADVFS5_CR_EXTENTS, (i + 1U) * sizeof(*list)),
+	    list, (i + 1U) * sizeof(*list));
+	old = c[C_FSET];
+	((advfs5_fileset_t *)find(&c[C_FSET], ADVFS5_CR_FILESET))->blks =
+	    ADVFS_W64(n + ADVFS_R64(((advfs5_fileset_t *)find(&old,
+	    ADVFS5_CR_FILESET))->blks));
+	put(cells + 2U, c);
+	if (advfs5_cells_per_blk(bs) == 8U) {
+		map = get(cells);
+		map[0] &= (uint8_t)~4U;
+		put(cells, map);
+	}
+}
+
+static void
+lost_names(void)
+{
+	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
+	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);
+	uint32_t i, k, n;
+	char cmd[1024];
+	const char *p;
+	int rc;
+
+	CHECK(mem != NULL && bad != NULL);
+	if (mem == NULL || bad == NULL)
+		return;
+	keep(mem, false);
+	for (i = 0; i < sizeof(losts) / sizeof(losts[0]); i++) {
+		losts[i].make();
+		keep(bad, false);
+		refused(__LINE__, "-n", 4, "; \"fsck_advfs -y\" repairs that\n",
+		    bad);
+		refused(__LINE__, "-p", 4, "nothing was written; \"fsck_advfs "
+		    "-y\" repairs that\n", bad);
+		FSCK("-y", 1, "\nCLEAN: repaired\n");
+		for (n = 0, p = out; (p = strstr(p, " in the folder for lost "
+		    "files now\n")) != NULL; p++)
+			n++;
+		if (n != losts[i].n) {
+			printf("FAIL: damage %u: %u files\n%s\n", i, n, out);
+			nfail++;
+		}
+		good(__LINE__);
+		if (run(ADVFSDB_PATH, "", losts[i].cmd) != 0 ||
+		    strstr(out, losts[i].text) == NULL) {
+			printf("FAIL: damage %u: %s: %s\n", i, losts[i].cmd,
+			    out);
+			nfail++;
+		}
+		keep(mem, true);
+	}
+	good(__LINE__);
+
+	/* No space: nothing changes, and a second run gives the same */
+	no_space();
+	good(__LINE__);
+	no_name();
+	keep(bad, false);
+	for (i = 0; i < 2U; i++) {
+		FSCK("-y", 4, "NOT CLEAN: there is no space for the names of 1 "
+		    "files");
+		CHECK(check() == ADVFS_E_OK && res.nerr == 0 &&
+		    res.nfix == 1U && res.nlost == 1U);
+	}
+	keep(mem, true);
+	good(__LINE__);
+
+	/* A power cut at each write */
+	for (i = 0; bs == 4096U && i < 3U; i++) {
+		for (k = 1; k < 199U; k++) {
+			if (i == 0)
+				root_full();
+			else if (i == 1U)
+				no_numbers();
+			else
+				open_not_empty();
+			snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s "
+			    "FAULT_WRITE=%u %s", FAULT_PATH, k, FSCK_PATH);
+			rc = run(cmd, "-y", "");
+			CHECK(rc == 99 || rc == 1);
+			CHECK(check() == ADVFS_E_OK && res.nerr == 0 &&
+			    res.nfix <= 3U);
+			if (rc == 1)
+				break;
+			/* The kernel would delete it */
+			CHECK(strstr(out, "is to be deleted, but has") == NULL);
+			CHECK(run(FSCK_PATH, "-y", "") <= 1);
+			good(__LINE__);
+			CHECK(run(ADVFSDB_PATH, "", i == 1U ?
+			    "stat /lost+found/#18" :
+			    "cat /lost+found/#19/again") == 0);
+			keep(mem, true);
+		}
+		CHECK(k > 20U && k < 199U);
+		keep(mem, true);
+	}
+	/* And lost, half written or destroyed blocks */
+	for (i = 0; i < 3U; i++) {
+		if (i == 0)
+			root_full();
+		else if (i == 1U)
+			root_bad();
+		else
+			no_numbers();
+		mended = i == 1U ? 1000U : 3U;
+		CHECK(lost_writes(__LINE__, "-y", NULL, "", -1) > 5U);
+		mended = 0;
+		keep(mem, true);
+		good(__LINE__);
+	}
 	free(mem);
 	free(bad);
 }
@@ -3494,7 +3862,7 @@ lost_log(void)
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
 	uint8_t *bad = calloc(1, len);
 	advfs5_hdr_t h = hdr;
-	advfs5_folder_t *folder;
+	advfs5_filenum_t *num;
 	advfs5_cell_t *c;
 	advfs5_file_t *f;
 	char cmd[1024];
@@ -3636,12 +4004,12 @@ lost_log(void)
 	/* Another error: nothing is written */
 	log_tiny("hello");
 	spoil_log(1);
-	name_twice();
+	two_numbers();
 	keep(bad, false);
 	refused(__LINE__, "-y", 4, "nothing was written", bad);
-	folder = get(root);
-	memcpy(entry(folder, 3) + 1, "tiny", 4);
-	put(root, folder);
+	num = get(files + 1U);
+	memset(&num[F_ATTR + 1U], 0, sizeof(*num));
+	put(files + 1U, num);
 	FSCK("-y", 1, "CLEAN: repaired\n");
 	good(__LINE__);
 	/* A mark for the log that is not known */
@@ -4144,6 +4512,143 @@ dump_two(const char *two)
 	}
 }
 
+/* Volume 1 goes to path, and volume 2 to two, whose header is in hdr then */
+static void
+make_two(const char *two, uint32_t kib, uint64_t size, advfs5_hdr_t *one)
+{
+	char args[256];
+
+	vol = 1;
+	volume(kib, size);
+	*one = hdr;
+	in_table();
+	snprintf(args, sizeof(args), "cp --sparse=always %s %s", path, two);
+	CHECK(system(args) == 0);
+	/* The second one is made at path as well, and then they change */
+	volume(kib, size);
+	make_vol2(one);
+	snprintf(args, sizeof(args), "t=$(mktemp) && cp --sparse=always %s $t "
+	    "&& cp --sparse=always %s %s && cp --sparse=always $t %s && "
+	    "rm $t", path, two, path, two);
+	CHECK(system(args) == 0);
+}
+
+#define MORE_CELLS	15U	/* blocks */
+
+/* The free cells in block pos of a cell file go to F_TINY.  Each of them has an
+ * attribute, and leads to the one before it. */
+static void
+fill_cells(advfs5_cell_t *c, uint64_t pos, uint64_t *next, uint32_t *place)
+{
+	advfs5_cell_t *p;
+	uint32_t i;
+	uint8_t *value;
+
+	for (i = 0; i < advfs5_cells_per_blk(bs); i++) {
+		p = &c[i];
+		if (p->kind != ADVFS5_CELL_FREE)
+			continue;
+		memset(p, 0, sizeof(*p));
+		p->kind = ADVFS5_CELL_MORE;
+		p->fileset = ADVFS_W64(1ULL);
+		p->file = ADVFS_W64((uint64_t)F_TINY);
+		p->reuse = ADVFS_W32(REUSE);
+		p->next = ADVFS_W64(*next);
+		p->place = ADVFS_W16((uint16_t)*place);
+		value = attr(p, "x", 1, 1, 0);
+		value[0] = 'x';
+		snprintf((char *)value - 8, 5, "%04u", *place);
+		*next = advfs5_cell_addr(vol, pos, i);
+		--*place;
+	}
+}
+
+/*
+ * All cells of both volumes are in use.  Volume 1 has one free block, but its
+ * list of blocks with cells is full, so another one needs a tree, too.  The new
+ * folder has to go to volume 2, and nothing of the try on volume 1 may stay.
+ */
+static void
+part_space(const char *two, int fd1, int fd2, const advfs5_hdr_t *one)
+{
+	const advfs5_hdr_t hdr2 = hdr;
+	const uint32_t per = advfs5_cells_per_blk(bs);
+	const uint64_t at = 1200;	/* for more blocks with cells */
+	/* no_space() leaves one cell in block 2 of volume 1 free */
+	uint32_t i, k, place = per + 1U + MORE_CELLS * per;
+	uint64_t first, next = 0;
+	advfs5_extent_t *x;
+	advfs5_cell_t *c;
+	advfs5_file_t *f;
+	uint8_t *p;
+
+	/* Volume 2, whose second block has no cell in use */
+	fd = fd2;
+	c = get(cells + 2U);
+	fill_cells(c, 2, &next, &place);
+	put(cells + 2U, c);
+	p = get(cells);
+	p[0] |= 4;
+	put(cells, p);
+
+	hdr = *one;
+	fd = fd1;
+	vol = 1;
+	make_files();
+	for (i = 0; i < MORE_CELLS; i++) {
+		c = init(ADVFS5_BLK_CELLS, 0, ADVFS5_FIXED_FILE(1,
+		    ADVFS5_FIXED_CELLS), 0, 3U + i);
+		fill_cells(c, 3U + i, &next, &place);
+		/* Each block is before the last one, so no two are one piece */
+		put(at + MORE_CELLS - 1U - i, c);
+	}
+	set_bits(at, MORE_CELLS, true, 0);
+	c = get(cells + 1U);
+	f = find(&c[ADVFS5_FIXED_CELLS], ADVFS5_CR_FILE);
+	f->size = ADVFS_W64((uint64_t)(3U + MORE_CELLS) * bs);
+	f->blks = ADVFS_W64((uint64_t)(3U + MORE_CELLS));
+	f->extents = ADVFS_W64((uint64_t)(1U + MORE_CELLS));
+	x = find(&c[ADVFS5_FIXED_CELLS], ADVFS5_CR_EXTENTS);
+	i = (uint32_t)((uint8_t *)x - 8 - c[ADVFS5_FIXED_CELLS].recs);
+	CHECK(ADVFS_R16(c[ADVFS5_FIXED_CELLS].used) == i + 8U + 2U *
+	    sizeof(*x));
+	first = x[0].at;
+	c[ADVFS5_FIXED_CELLS].used = ADVFS_W16((uint16_t)i);
+	x = rec(&c[ADVFS5_FIXED_CELLS], ADVFS5_CR_EXTENTS,
+	    (2U + MORE_CELLS) * sizeof(*x));
+	x[0].at = first;
+	for (k = 0; k <= MORE_CELLS; k++) {
+		x[k + 1U].off = ADVFS_W64((uint64_t)(3U + k));
+		if (k < MORE_CELLS)
+			x[k + 1U].at = ADVFS_W64(advfs5_addr(1, at +
+			    MORE_CELLS - 1U - k));
+	}
+	put_fixed(c);
+	set_bits(at + MORE_CELLS, 1, true, 0);
+	no_space();
+	set_bits(at + MORE_CELLS, 1, false, 0);
+	c = get(cells + 2U);
+	fill_cells(c, 2, &next, &place);
+	CHECK(place == 0);
+	c[C_TINY].next = ADVFS_W64(next);
+	put(cells + 2U, c);
+	p = get(cells);
+	for (i = 2; i < 3U + MORE_CELLS; i++)
+		p[i / 8U] |= (uint8_t)(1U << i % 8U);
+	put(cells, p);
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
+	    "blocks in use\nCLEAN\n");
+
+	no_name();
+	expect(__LINE__, run(FSCK_PATH, "-y", two), 1, "in the folder for lost "
+	    "files now\n");
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
+	    "blocks in use\nCLEAN\n");
+	hdr = hdr2;
+	fd = fd2;
+	vol = 2;
+}
+
 static void
 two_volumes(uint32_t kib)
 {
@@ -4156,18 +4661,7 @@ two_volumes(uint32_t kib)
 	advfs5_hdr_t one, bad, two_hdr;
 
 	CHECK(fd2 >= 0);
-	volume(kib, size);
-	one = hdr;
-	in_table();
-	snprintf(args, sizeof(args), "cp --sparse=always %s %s", path, two);
-	CHECK(system(args) == 0);
-	/* The second one is made at path as well, and then they change */
-	volume(kib, size);
-	make_vol2(&one);
-	snprintf(args, sizeof(args), "t=$(mktemp) && cp --sparse=always %s $t "
-	    "&& cp --sparse=always %s %s && cp --sparse=always $t %s && "
-	    "rm $t", path, two, path, two);
-	CHECK(system(args) == 0);
+	make_two(two, kib, size, &one);
 
 	CHECK(run(FSCK_PATH, "-n", "") == 8 &&
 	    strstr(out, "INCOMPLETE") != NULL);
@@ -4245,7 +4739,13 @@ two_volumes(uint32_t kib)
 	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
 	    "blocks in use\nCLEAN\n");
 
+	if (kib == 4U) {
+		fd = fd1;
+		make_two(two, kib, size, &one);
+		part_space(two, fd1, fd2, &one);
+	}
 	vol = 1;
+	fd = fd1;
 	close(fd2);
 	(void)unlink(two);
 }
@@ -4345,6 +4845,9 @@ main(void)
 		leaked();
 		spoil(ADVFS5_HDR_POS);
 		CHECK(lost_writes(__LINE__, "-y", "ORDER", "", -1) > 8U);
+		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
+		make_files();
+		lost_names();
 	}
 	for (i = 0; i < 3U; i++) {
 		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
