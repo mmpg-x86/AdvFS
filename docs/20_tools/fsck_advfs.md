@@ -168,8 +168,9 @@ back into the chain.  If it fits nowhere and the map has nothing for one of its
 pages, no option repairs that, and nothing of the file is freed.  This is
 reported only for an mcell with a page inside the size of the file, whose block
 is allocated and belongs to no file, or if the extent in front of the gap seems
-to go on over its blocks.  Otherwise the mcell is what a crash leaves, and a
-leak.
+to go on over its blocks, or if the map has a wrong block where the mcell has
+a hole.  The last case is for files with punched holes.  Otherwise the mcell is
+what a crash leaves, and a leak.
 
 Limit: a crash can cause this message too.  A large change of an extent map
 takes the module several transactions.  If the system stops between them, the
@@ -179,12 +180,23 @@ After a small change the blocks are not allocated, and the mcell is a leak.
 
 The map can also have other blocks for the pages of the mcell.  An extent has
 no length of its own, so the one in front of the gap can seem to go on over
-them.  If something is wrong with those blocks, `-y` puts the mcell back, as it
-does with a hole.  If nothing is wrong with them, the mcell is an old copy.  The
-message is then `tag <n>: mcell <p>.<c> on volume <v> has other blocks for page
-<q> than its extent map`.  The module can leave such a copy after a crash while
-it moved many blocks, for example in a defragment.  `-p` keeps the mcell and
-exits with 4.  `-y` frees it, and the file keeps what its map says.
+them.  If something is wrong with those blocks, and their data is not that of
+the mcell's blocks, `-y` puts the mcell back, as it does with a hole.  If
+nothing is wrong with them, or the data is the same, the mcell is taken for a
+copy that the file does not need.  The message is then
+`tag <n>: mcell <p>.<c> on volume <v> has other blocks for page <q> than its
+extent map`.  `-p` keeps the mcell and exits with 4.  `-y` frees it, and the
+file keeps what its map says.
+
+Two things leave such a copy:
+
+- a crash while the module moved many blocks, for example in a defragment,
+- an interrupted `-y` that [separated shared blocks](#the-three-modes).  A
+  later `-y` frees the copy and separates the blocks again.
+
+Limit: if the data differs by then, the mcell is kept and reported as
+`leaves out`.  This can happen for a directory that the interrupted run also
+repaired.
 
 An mcell of a file can also hold something else, like extended attributes.  If
 nothing leads to it, the message is `tag <n>: mcell <p>.<c> on volume <v> has
@@ -281,6 +293,11 @@ others a copy.  It copies the whole run of blocks if there is free space for it
 in one piece.  Otherwise it copies only the shared blocks, to wherever there is
 space, and a block that is shared with the metadata becomes a hole.
 
+A directory that shares a page with another one is repaired only after the
+pages are separated.  As long as `-y` cannot separate some shared blocks, for
+example because the map of the file is damaged, it repairs no directory, name
+or link count.
+
 If there are not enough free blocks for that, the message is `tag <n>: some of
 the blocks <a>-<b> at page <p> have another owner, and there is no space for a
 copy`.  That round then repairs no directory, name or link count, because a
@@ -345,7 +362,8 @@ part:
 So if a run with `-p` ends half way, another run with `-p` can go on.  This has
 been tested by ending the program at each write while it made `lost+found`, gave
 back leaked blocks and freed a deleted file, with a clean and with a dirty
-journal.  It has not been tested for `-y`.  One state is not like that of a
+journal.  For `-y` it has been tested for the separation of the shared blocks of
+files, not of directories, and not for other repairs.  One state is not like that of a
 crash: a new `lost+found` that has no tag yet.  `-p` [gives it its tag
 back](#a-file-that-nothing-leads-to).
 
@@ -413,7 +431,8 @@ If a volume is not given to a check or a repair, only the superblock is
 checked, nothing is written and the exit status is 8.  The message is
 `Volume <n> of the domain was not given.`, or `the first volume of the domain
 is missing`.  `-S` without a volume other than the first copies
-what it can, reports the files that are not complete, and exits with 4.
+what it can, reports the files that are not complete, and exits with 4.  It
+cannot check the mcells then, and says so.
 
 If the domain root counts more volumes than the volume table has, nothing is
 repaired and the exit status is 8:
@@ -484,6 +503,12 @@ back.
 
 ### What is found
 
+Before it copies, `-S` checks the domain as `-n` does, without the messages of
+the check.  This finds the files whose extent map
+[leaves out an mcell](#a-broken-chain-of-extent-mcells), although the map can
+be read.  They are named, and count as problems.  If damage keeps the check
+from finding the owners of all blocks, it can name files that lack nothing.
+
 - A journal that needs replay is replayed in memory.
 - If the tag of the root directory is damaged, the root directory is looked
   for by its mcell.
@@ -545,6 +570,7 @@ missing:
 | `Tag directory page <n> cannot be read: files can be missing.` | Read error. |
 | `Tag directory page <n> is damaged: files can be missing.` | The header of the page is wrong. |
 | `Nothing in the journal can be read: the last changes can be missing.` | No page of it holds a record that can be read. |
+| `The mcells cannot be checked: parts of files can be missing without a message.` | The check of the domain did not come to its end, for example because a volume is missing. |
 
 Some messages about single files:
 
@@ -557,6 +583,8 @@ Some messages about single files:
 | `the file is lost, and so is its name` | A tag in use leads to no file, and no name of it was found. |
 | `another name of a directory that is copied already` | The directory is copied once. |
 | `not complete: the file <why>` | The map of the file is damaged. |
+| `not complete: its extent map leaves out a part, and pages of the copy can be wrong` | A file lacks an mcell. |
+| `its extent map leaves out a part: names can be missing` | The same for a directory. |
 | `<n> pages could not be read` | They are holes in the copy. |
 | `extended attributes are lost` | The attributes are damaged. |
 
@@ -726,7 +754,7 @@ With `-S`, the codes are:
 | Code | Meaning |
 |------|---------|
 | 0 | No problems.  Set-id bits and capabilities that were left out do not count. |
-| 4 | Something is missing or incomplete, or was not restored. |
+| 4 | Something is missing or incomplete, was not restored, or could not be checked. |
 | 8 | The copy could not start or was stopped: the volume cannot be opened, the target cannot be used or is not empty, the target is full or cannot be written, or not enough memory. |
 | 16 | Wrong usage. |
 
