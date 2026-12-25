@@ -421,6 +421,11 @@ int advfs_v5_next_num(struct super_block *sb, struct v5_map *dir,
 /* advfs_v5_volume.c */
 int advfs_v5_finish_volumes(struct super_block *sb);
 int advfs_v5_add_volume(struct super_block *sb, const char *path, uint32_t vd);
+int advfs_v5_remove_volume(struct super_block *sb, uint32_t vd);
+
+/* advfs_v5_move.c */
+/* Everything that files and filesets have on this volume gets another place */
+int advfs_v5_move_all(struct super_block *sb, uint32_t vd, uint64_t *kept);
 
 /* advfs_v5_inode.c */
 /* Take over the record of a file. False if it cannot be. */

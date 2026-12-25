@@ -29,6 +29,7 @@ advfs-y += advfs_v5_names.o
 advfs-y += advfs_v5_attr.o
 advfs-y += advfs_v5_quota.o
 advfs-y += advfs_v5_volume.o
+advfs-y += advfs_v5_move.o
 advfs-y += advfs_v5_inode.o
 advfs-y += advfs_v5_data.o
 advfs-y += advfs_v5_defrag.o

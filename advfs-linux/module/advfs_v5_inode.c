@@ -546,19 +546,29 @@ static long v5_ioctl_volume(struct file *file, unsigned int cmd,
 	if (info.flags || info.vd_index > ADVFS5_MAX_VD)
 		return -EINVAL;
 	info.path[sizeof(info.path) - 1] = '\0';
-	err = mnt_want_write_file(file);
+	/* In the same order as fstrim, which lets a freeze in between */
+	err = mutex_lock_killable(&vs->vols_lock);
 	if (err)
 		return err;
-	mutex_lock(&vs->vols_lock);
-	err = vs->txn ? advfs_v5_add_volume(sb, info.path, info.vd_index) :
-	    -EROFS;
+	err = mnt_want_write_file(file);
+	if (!err) {
+		if (!vs->txn)
+			err = -EROFS;
+		else if (cmd == ADVFS_IOC_ADD_VOLUME)
+			err = advfs_v5_add_volume(sb, info.path, info.vd_index);
+		else
+			err = advfs_v5_remove_volume(sb, info.vd_index);
+		mnt_drop_write_file(file);
+	}
 	mutex_unlock(&vs->vols_lock);
-	mnt_drop_write_file(file);
 	return err;
 }
 
 long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
+	struct mutex *vols_lock = &V5_SB(file_inode(file)->i_sb)->vols_lock;
+	int err;
+
 	switch (cmd) {
 	case ADVFS_IOC_DEFRAG:
 		return v5_ioctl_defrag(file,
@@ -566,8 +576,15 @@ long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case FITRIM:
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
-		return v5_ioctl_trim(file, (struct fstrim_range __user *)arg);
+		/* No volume goes away meanwhile */
+		err = mutex_lock_killable(vols_lock);
+		if (err)
+			return err;
+		err = v5_ioctl_trim(file, (struct fstrim_range __user *)arg);
+		mutex_unlock(vols_lock);
+		return err;
 	case ADVFS_IOC_ADD_VOLUME:
+	case ADVFS_IOC_REMOVE_VOLUME:
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
 		return v5_ioctl_volume(file, cmd,

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * advfs_v5_volume.c -- adding a volume to a filesystem of version 5
+ * advfs_v5_volume.c -- add volumes to a filesystem of version 5, and remove them
  *
  * The table of the volumes says which ones a filesystem has. It is on volume 1, in the
  * fixed cell of the filesystem and those behind it. A new volume is in there before
  * anything is written to it, as one that is being added, so that its member number is
  * never used again. A mount does without it until its state is in use, and the next
  * writable one takes it out of the table.
+ *
+ * A volume that is being removed gets no new blocks, and advfs_v5_move.c takes
+ * everything off it. A mount still needs it. It is out of the table when nothing is left
+ * on it, also in the log.
  */
 
 #include "advfs_internal.h"
@@ -182,12 +186,17 @@ static void table_done(void *arg)
 	struct v5_vol *vol = tab->vol;
 	struct v5_sb *vs = tab->vs;
 
-	if (!vol || vol->state != ADVFS5_VOL_ADDING ||
-	    tab->state != ADVFS5_VOL_IN_USE)
+	if (!vol || vol->state == tab->state)
 		return;
-	atomic64_add(atomic64_read(&vol->free), &vs->free);
-	atomic64_add(vol->reserve, &vs->reserve);
-	advfs_v5_use_volume(vs, vol);
+	if (tab->state == ADVFS5_VOL_IN_USE) {
+		atomic64_add(atomic64_read(&vol->free), &vs->free);
+		atomic64_add(vol->reserve, &vs->reserve);
+		if (vol->state == ADVFS5_VOL_ADDING)
+			advfs_v5_use_volume(vs, vol);
+	} else {
+		atomic64_sub(atomic64_read(&vol->free), &vs->free);
+		atomic64_sub(vol->reserve, &vs->reserve);
+	}
 	smp_store_release(&vol->state, tab->state);
 }
 
@@ -561,6 +570,232 @@ out:
 		advfs_close_volume(sb, file);
 	kvfree(tab);
 	kfree(h);
+	kfree(w);
+	return err;
+}
+
+/* ------------------------------------------------------------------ */
+/* Remove a volume                                                    */
+/* ------------------------------------------------------------------ */
+
+/* The blocks that a volume has for itself */
+static int own_blks(struct super_block *sb, struct v5_vol *vol, uint64_t *blks)
+{
+	const uint32_t size = V5_SB(sb)->blk_size;
+	struct advfs5_cell_owner owner = {};
+	advfs5_cell_t *c = kmalloc(sizeof(*c), GFP_KERNEL);
+	uint32_t n;
+	int err = c ? 0 : -ENOMEM;
+
+	/* The headers, and the copy of the fixed cells */
+	*blks = (ADVFS5_RESERVED + ADVFS5_HDR_UNIT) / size + 1;
+	for (n = ADVFS5_FIXED_CELLS; n <= ADVFS5_FIXED_SUMMARY && !err; n++) {
+		const advfs5_file_t *f;
+
+		owner.file = ADVFS5_FIXED_FILE(vol->vd, n);
+		err = advfs_v5_read_cell(sb, advfs5_cell_addr(vol->vd,
+		    ADVFS5_FIXED_BLK, n), &owner, c);
+		if (err)
+			break;
+		f = advfs5_cellrec_find(c, ADVFS5_CR_FILE);
+		*blks += ADVFS_R64(f->blks);
+	}
+	kfree(c);
+	return err;
+}
+
+/* Is something left in the cell file? */
+static int no_cells(struct super_block *sb, struct v5_vol *vol)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const uint32_t n = advfs5_cells_per_blk(vs->blk_size);
+	struct advfs5_blk_owner owner = { .magic = ADVFS5_BLK_CELLS,
+		.file = ADVFS5_FIXED_FILE(vol->vd, ADVFS5_FIXED_CELLS) };
+	int err = 0;
+
+	for (; owner.pos < vol->cell_blks && !err; owner.pos++) {
+		struct buffer_head *bh;
+		const advfs5_cell_t *c;
+		uint32_t i;
+
+		if (advfs5_is_map(vs->blk_size, owner.pos))
+			continue;
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		cond_resched();
+		bh = advfs_v5_map_bread(sb, &vol->cells, &owner);
+		if (IS_ERR(bh))
+			return PTR_ERR(bh);
+		c = (const void *)(bh->b_data + sizeof(advfs5_blk_t));
+		i = owner.pos == ADVFS5_FIXED_BLK ? ADVFS5_FIXED_COUNT : 0;
+		for (; i < n && !err; i++) {
+			if (c[i].kind == ADVFS5_CELL_FREE)
+				continue;
+			advfs_err(sb, "volume %u still has a cell of file %llu of fileset %llu\n",
+			    vol->vd, ADVFS_R64(c[i].file),
+			    ADVFS_R64(c[i].fileset));
+			err = -EBUSY;
+		}
+		brelse(bh);
+	}
+	return err;
+}
+
+/* Is there room for what is on it? Others can still take that. */
+static int room_for(struct super_block *sb, const struct v5_vol *vol,
+    uint64_t own)
+{
+	const struct v5_sb *vs = V5_SB(sb);
+	uint64_t free = atomic64_read(&vs->free);
+	uint64_t keep = max(atomic64_read(&vs->reserve),
+	    atomic64_read(&vs->accepted));
+	const uint64_t here = atomic64_read(&vol->free);
+	const uint64_t used = vol->nblk - own - min(vol->nblk - own, here);
+
+	if (vol->state == ADVFS5_VOL_IN_USE) {
+		free -= min(free, here);
+		keep -= min(keep, vol->reserve);
+	}
+	if (free > keep && free - keep > used)
+		return 0;
+	advfs_err(sb, "volume %u has %llu blocks of files, and the others only have room for %llu\n",
+	    vol->vd, used, free - min(free, keep));
+	return -ENOSPC;
+}
+
+static int take_all(struct super_block *sb, struct v5_vol *vol)
+{
+	uint64_t own, kept;
+	int err;
+
+	err = advfs_v5_move_all(sb, vol->vd, &kept);
+	if (!err)
+		err = no_cells(sb, vol);
+	if (!err)
+		err = own_blks(sb, vol, &own);
+	if (!err && own + atomic64_read(&vol->free) != vol->nblk) {
+		advfs_err(sb, "volume %u still has %lld blocks that are in use, run fsck\n",
+		    vol->vd, vol->nblk - own - atomic64_read(&vol->free));
+		err = -EBUSY;
+	}
+	if (err == -EBUSY && kept)
+		advfs_err(sb, "%llu files cannot be changed, and some of that can be of them\n",
+		    kept);
+	/* A mount without the volume cannot replay something for it */
+	if (!err)
+		err = advfs_log5_renew(&V5_SB(sb)->log);
+	if (!err && WARN_ON_ONCE(READ_ONCE(vol->nr_busy)))
+		err = -EBUSY;
+	return err;
+}
+
+/* Out of what /proc/mounts shows */
+static void remove_path(struct v5_sb *vs, const char *path)
+{
+	const size_t len = strlen(path);
+	char *p;
+
+	mutex_lock(&vs->lock);
+	for (p = vs->volume_paths; p && *p;) {
+		const size_t n = strcspn(p, ":");
+
+		if (n != len || strncmp(p, path, len)) {
+			p += n + (p[n] == ':');
+			continue;
+		}
+		if (p[n])
+			memmove(p, p + n + 1, strlen(p + n + 1) + 1);
+		else
+			p[p > vs->volume_paths ? -1 : 0] = '\0';
+		break;
+	}
+	if (vs->volume_paths && !*vs->volume_paths) {
+		kfree(vs->volume_paths);
+		vs->volume_paths = NULL;
+	}
+	mutex_unlock(&vs->lock);
+}
+
+/* It is not in the table any more, and nothing refers to it */
+static void detach(struct super_block *sb, struct v5_vol *vol)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct advfs_volume *av = &vs->sbi.vols[vol->vd - 1];
+
+	mutex_lock(&vs->txn_lock);
+	vs->vol_count--;
+	mutex_unlock(&vs->txn_lock);
+	down_write(&vs->sbi.bdev_sem);
+	WRITE_ONCE(av->state, ADVFS_VDS_UNUSED);
+	av->bdev = NULL;
+	av->bdev_file = NULL;
+	up_write(&vs->sbi.bdev_sem);
+	forget(sb, vol);
+}
+
+/* The caller has vols_lock, and the filesystem stays writable */
+int advfs_v5_remove_volume(struct super_block *sb, uint32_t vd)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct v5_vol *vol = vd <= ADVFS5_MAX_VD ? advfs_v5_vol(vs, vd) : NULL;
+	struct vol_writer *w;
+	struct table *tab;
+	uint64_t own;
+	int err;
+
+	if (!vd)
+		return -EINVAL;
+	/* It has the log and the table */
+	if (vd == 1)
+		return -EBUSY;
+	if (!vol)
+		return -ENODEV;
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	tab = kvzalloc(sizeof(*tab), GFP_KERNEL);
+	if (!w || !tab) {
+		err = -ENOMEM;
+		goto out;
+	}
+	tab->vd = vd;
+	tab->blk_cnt = vol->nblk;
+	tab->member = vol->member;
+	tab->vol = vol;
+	tab->state = ADVFS5_VOL_REMOVING;
+	err = own_blks(sb, vol, &own);
+	if (!err)
+		err = room_for(sb, vol, own);
+	if (!err && vol->state != ADVFS5_VOL_REMOVING)
+		err = table_change(sb, tab);
+	if (!err)
+		err = take_all(sb, vol);
+	if (!err) {
+		tab->state = 0;
+		tab->vol = NULL;
+		err = table_change(sb, tab);
+	}
+	if (err) {
+		advfs_warn(sb, "volume %u is not removed: %d\n", vd, err);
+		/* Also if an earlier removal has not got to its end. After an
+		 * error of the log nobody knows if the table is on the disk, but
+		 * then nothing is written here either. */
+		tab->state = ADVFS5_VOL_IN_USE;
+		tab->vol = vol;
+		if (vol->state != ADVFS5_VOL_IN_USE)
+			table_change(sb, tab);
+		goto out;
+	}
+	w->vol = vol;
+	w->blk_size = vs->blk_size;
+	if (write_hdrs(w, ADVFS_R64(vol->hdr.far_pos), NULL))
+		advfs_warn(sb, "volume %u is removed, but its header could not be deleted\n",
+		    vd);
+	writer_wait(w);
+	remove_path(vs, vol->path);
+	detach(sb, vol);
+	write_counts(sb);
+	advfs_info(sb, "volume %u removed\n", vd);
+out:
+	kvfree(tab);
 	kfree(w);
 	return err;
 }
