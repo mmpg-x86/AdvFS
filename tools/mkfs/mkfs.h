@@ -19,6 +19,7 @@ struct v5 {
 	uint64_t	 log_size;	/* bytes, 0: by the size */
 	uint32_t	 blk_size;
 	uint32_t	 sector;	/* of the device, 0: not known */
+	bool		 keep;		/* do not discard the device */
 	/* From v5_plan(), in blocks */
 	uint64_t	 nblk;
 	uint32_t	 align;		/* bytes */

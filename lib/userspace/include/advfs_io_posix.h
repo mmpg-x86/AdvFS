@@ -43,4 +43,10 @@ uint64_t advfs_io_posix_size(int fd);
 /* The same in whole pages by trying to read them, for devices without size */
 uint64_t advfs_io_posix_probe(int fd);
 
+/*
+ * Tell a block device that nobody needs these bytes any more.  They can read as
+ * anything afterwards.  0, or an errno; ENOTSUP if it cannot be done here.
+ */
+int advfs_io_posix_discard(int fd, uint64_t off, uint64_t len);
+
 #endif /* _ADVFS_IO_POSIX_H_ */

@@ -10,7 +10,7 @@
 
 ```
 mkfs_advfs [-F] [-s size[kmgt]] [-l size[kmgt]] [-f fileset] <device|image>
-mkfs_advfs -x v5 [-F] [-b 4k|16k|64k] [-s size] [-l size] [-d name]
+mkfs_advfs -x v5 [-F] [-K] [-b 4k|16k|64k] [-s size] [-l size] [-d name]
            [-f fileset] <device|image>
 ```
 
@@ -160,6 +160,7 @@ cannot mount it.
 | `-f name` | Name of the fileset, 1 to 31 bytes.  Default: `default`. |
 | `-s size` | As for version 4. |
 | `-F` | As for version 4. |
+| `-K` | Do not discard the device first. |
 
 Without `-l` the log is 1/128 of a volume below 8 GiB, but at least the minimum
 above.  From 8 GiB on it is 1/2048 of the volume, at least 64 MiB and at most
@@ -188,6 +189,13 @@ can destroy more than one block: `<device> has sectors of <n> bytes: ...
 better use -b <size>`.  Sectors larger than 64 KiB are refused.
 
 What is said above about [old data](#what-happens-to-old-data) holds here too.
+On a block device `mkfs_advfs` also discards the range of the new volume, unless
+`-K` is given.  This happens after all checks and questions, and before anything
+is written.  Nothing behind the end of the volume is discarded.  A device that
+has no discard is no error.  If a discard fails, `mkfs_advfs` says `the device
+cannot be discarded: <reason>` and goes on.  It does not depend on what
+discarded blocks contain.  Image files are emptied instead, as with version 4,
+also with `-K`.
 
 ## mkfs.advfs
 

@@ -8,6 +8,10 @@
 
 #define _NETBSD_SOURCE	/* fsync_range() */
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/ioctl.h>
+#include <linux/fs.h>	/* BLKDISCARD */
+#endif
 #ifdef __NetBSD__
 #include <sys/dkio.h>
 #include <sys/ioctl.h>
@@ -177,4 +181,29 @@ advfs_io_posix_size(int fd)
 	if (fstat(fd, &st) == 0 && S_ISBLK(st.st_mode))
 		return advfs_io_posix_probe(fd);
 	return 0;
+}
+
+int
+advfs_io_posix_discard(int fd, uint64_t off, uint64_t len)
+{
+#ifdef BLKDISCARD
+	/* In parts, so that a signal can end it */
+	const uint64_t part = 1ULL << 31;
+
+	while (len > 0) {
+		uint64_t range[2] = { off, len < part ? len : part };
+
+		if (ioctl(fd, BLKDISCARD, range) != 0)
+			return errno == EOPNOTSUPP || errno == ENOTTY ?
+			    ENOTSUP : errno;
+		off += range[1];
+		len -= range[1];
+	}
+	return 0;
+#else
+	(void)fd;
+	(void)off;
+	(void)len;
+	return ENOTSUP;
+#endif
 }

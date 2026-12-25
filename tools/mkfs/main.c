@@ -1663,7 +1663,7 @@ old_far_copy(int fd)
 /* ranges can overlap it on a small device.                            */
 /* ------------------------------------------------------------------ */
 static int
-wipe_signatures(advfs_io_ops_t *io, int fd, uint64_t blk_cnt)
+wipe_signatures(advfs_io_ops_t *io, int fd, uint64_t blk_cnt, bool discard)
 {
 	uint8_t page[ADVFS_PGSZ];
 	const uint64_t old = old_far_copy(fd);
@@ -1671,7 +1671,13 @@ wipe_signatures(advfs_io_ops_t *io, int fd, uint64_t blk_cnt)
 	    blk_cnt - MK_WIPE_TAIL_PGS : 0;
 	uint64_t off, end = blk_cnt * ADVFS_PGSZ;
 	uint64_t sz = advfs_io_posix_size(fd);
+	int err;
 
+	/* The blocks need not read as zeros after it, so all else is the same */
+	err = discard ? advfs_io_posix_discard(fd, 0, end) : 0;
+	if (err != 0 && err != ENOTSUP)
+		fprintf(stderr, "mkfs_advfs: the device cannot be discarded: "
+		    "%s\n", strerror(err));
 	/*
 	 * An old superblock or header may not come back with new metadata
 	 * behind it, or with an end that is lost.  So they go first, and the
@@ -1721,7 +1727,8 @@ usage(void)
 	    "With it:\n"
 	    "     -b  block size, 4k (the default), 16k or 64k\n"
 	    "     -l  size of the log, up to 1g and a quarter of the volume\n"
-	    "     -d  name of the file system\n");
+	    "     -d  name of the file system\n"
+	    "     -K  do not discard the device first\n");
 	return 1;
 }
 
@@ -1757,7 +1764,8 @@ main_v5(struct v5 *m, int fd, bool is_blk, bool created, bool force)
 	    is_blk) != 0)
 		goto refused;
 	advfs_io_posix_init(&io, &fd);
-	if ((is_blk && wipe_signatures(&io, fd, end / ADVFS_PGSZ) != 0) ||
+	if ((is_blk && wipe_signatures(&io, fd, end / ADVFS_PGSZ,
+	    !m->keep) != 0) ||
 	    v5_make(m, fd) != 0) {
 		invalidate(fd);
 		close(fd);
@@ -1793,7 +1801,7 @@ main(int argc, char *argv[])
 	int         opt;
 	int         rc = 0;
 	bool        is_blk, created, force = false;
-	bool        v5 = false;
+	bool        v5 = false, keep = false;
 	struct v5   m;
 	uint8_t     sb[ADVFS_PGSZ];
 	advfs_io_ops_t  io;
@@ -1807,7 +1815,7 @@ main(int argc, char *argv[])
 		perror("mkfs_advfs: /dev/null");
 		return 1;
 	}
-	while ((opt = getopt(argc, argv, "Fs:l:b:d:f:x:")) != -1) {
+	while ((opt = getopt(argc, argv, "FKs:l:b:d:f:x:")) != -1) {
 		switch (opt) {
 		case 's':
 			img_size = parse_size(optarg);
@@ -1822,6 +1830,9 @@ main(int argc, char *argv[])
 			break;
 		case 'F':
 			force = true;
+			break;
+		case 'K':
+			keep = true;
 			break;
 		case 'b':
 			blk_arg = optarg;
@@ -1869,6 +1880,7 @@ main(int argc, char *argv[])
 		m.name = domain_name != NULL ? domain_name : "";
 		m.size = img_size;
 		m.log_size = log_size;
+		m.keep = keep;
 		blk_size = blk_arg == NULL ? 4096U : parse_size(blk_arg);
 		if (blk_size != 4096U && blk_size != 16384U &&
 		    blk_size != 65536U) {
@@ -1889,6 +1901,11 @@ main(int argc, char *argv[])
 		}
 		fd = open_target(img_path, img_size != 0, &is_blk, &created);
 		return fd < 0 ? 1 : main_v5(&m, fd, is_blk, created, force);
+	}
+	if (keep) {
+		fprintf(stderr, "mkfs_advfs: -K is for version 5: version 4 "
+		    "discards nothing\n");
+		return 1;
 	}
 	if (blk_arg != NULL && parse_size(blk_arg) != ADVFS_PGSZ) {
 		fprintf(stderr, "mkfs_advfs: the block size is always %u\n",
@@ -1953,7 +1970,7 @@ main(int argc, char *argv[])
 	 * be empty before the RBMT points to it.  And the superblock comes
 	 * last: without it nothing mounts a volume that is not complete.
 	 */
-	if (is_blk && wipe_signatures(&io, fd, vd_blk_cnt) != 0)
+	if (is_blk && wipe_signatures(&io, fd, vd_blk_cnt, false) != 0)
 		{ rc = 1; goto done; }
 	if (write_log(&io, &layout) != 0 || flush(&io) != 0)
 		{ rc = 1; goto done; }

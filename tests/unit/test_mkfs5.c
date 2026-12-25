@@ -2738,6 +2738,7 @@ options(void)
 	MKFS("-x v5 -l 2g", 1, "a log has");
 	MKFS("-x v5 -s 1m", 1, "");
 	MKFS("-b 4k", 1, "");
+	MKFS("-K", 1, "-K is for version 5");
 	/* None of them has written anything */
 	CHECK(pread(fd, first, 512, (off_t)ADVFS5_HDR_POS) == 512 &&
 	    memcmp(first, zero, 512) == 0);

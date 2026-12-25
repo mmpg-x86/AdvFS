@@ -60,6 +60,45 @@ check "nothing is left at the end" 0 cmp -n 1048576 /dev/zero $DEV 0 $((SIZE - 1
 check "the smaller volume can be mounted" 0 mount -t advfs $DEV $M
 umount $M
 
+# Version 5 discards what it will use, and only that. A device in memory reads as
+# zeros after it.
+modprobe scsi_debug dev_size_mb=300 lbpu=1 lbprz=1 2>/dev/null; sleep 2
+S=$(ls -d /sys/bus/pseudo/drivers/scsi_debug/adapter*/host*/target*/*/block/* 2>/dev/null | head -n 1)
+S=/dev/${S##*/}
+far=$((200 * 1048576)) near=$((100 * 1048576))
+sdata() {
+	for at in $near $far; do
+		printf data | dd of=$S bs=64k oflag=seek_bytes seek=$at conv=fsync 2>/dev/null
+	done
+}
+s_at() { [ "$(dd if=$S bs=4 iflag=skip_bytes,count_bytes skip=$1 count=4 2>/dev/null | tr -d '\0')" = "$2" ]; }
+if [ -b "$S" ]; then
+	sdata
+	check "version 5 on a device without a filesystem" 0 $MKFS -x v5 -s 160m $S
+	check "it discards the range of the volume" 0 s_at $near ""
+	check "and nothing behind it" 0 s_at $far data
+	sdata
+	check "version 5 over version 5 needs -F" 1 $MKFS -x v5 -s 160m $S
+	check "a refusal discards nothing" 0 s_at $near data
+	check "-K" 0 $MKFS -x v5 -F -K -s 160m $S
+	check "-K discards nothing" 0 s_at $near data
+	check "the volume is good" 0 /opt/advfs/fsck_advfs -n $S
+	rmmod scsi_debug
+else
+	echo "FAIL: no scsi_debug"
+	fails=$((fails + 1))
+fi
+# No discard here, so version 5 has to work without it
+modprobe scsi_debug dev_size_mb=300 lbpu=0 lbpws=0 lbpws10=0 2>/dev/null; sleep 2
+S=$(ls -d /sys/bus/pseudo/drivers/scsi_debug/adapter*/host*/target*/*/block/* 2>/dev/null | head -n 1)
+S=/dev/${S##*/}
+if [ -b "$S" ]; then
+	check "a device without discard" 0 $MKFS -x v5 $S
+	mv /tmp/out /tmp/out2
+	check "no message about it" 1 grep discard /tmp/out2
+	rmmod scsi_debug
+fi
+
 modprobe loop 2>/dev/null
 if L=$(losetup -f --show $DEV 2>/dev/null); then
 	check "a device that a loop device uses" 1 $MKFS -F $DEV
