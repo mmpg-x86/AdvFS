@@ -1000,6 +1000,62 @@ test_faults(void)
 	CHECK(same("v.img", "w.img"));
 }
 
+/*
+ * Stop the safe repairs at each write while they make lost+found, give back
+ * blocks, and take away a deleted file.  Another run must be able to go on: no
+ * repair may be left that is not a safe one.
+ */
+static void
+test_cut(void)
+{
+	static const char *const names[] = { "one" };
+	static const uint32_t tags[] = { 10 };
+	advfs_dom_t dom;
+	uint32_t k, i;
+	char cmd[128];
+	bool hit;
+	int rc;
+
+	for (i = 0; i < 2; i++) {
+		printf("== the safe repairs end half way, %s journal\n",
+		    i == 0 ? "clean" : "dirty");
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 5, "one\n", true);
+		rc |= add_file(&dom, 1, 11, S_IFREG | 0644U, 5, "lost\n",
+		    true);
+		nlink = 0;
+		rc |= add_file(&dom, 2, 12, S_IFREG | 0644U, 5, "gone\n",
+		    true);
+		nlink = 1;
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_sbm_modify(&dom, 1, 3000, 2, true);
+		if (i == 1) {
+			rc |= make_log(&dom, LOG, 4);
+			rc |= log_blocks(&dom, BLK + 10U, 1);
+		}
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp d.img good.img") == 0);
+		CHECK(fsck("-p good.img") == 1);
+		CHECK(fsck("--strict good.img") == 0);
+		for (k = 1, hit = true; hit && k < 200; k++) {
+			CHECK(sh("cp d.img w.img") == 0);
+			snprintf(cmd, sizeof(cmd), "-p w.img");
+			rc = fault("FAULT_WRITE", k, cmd, &hit);
+			CHECK(rc == (hit ? 99 : 1));
+			CHECK(fsck("-p w.img") <= 1);
+			CHECK(fsck("--strict w.img") == 0);
+			CHECK(sh("rm -rf sh && mkdir sh") == 0);
+			CHECK(fsck("-S sh w.img") == 0);
+			CHECK(sh("cat $(find sh -type f | sort -r) | tr -d "
+			    "'\\0'") == 0 && strcmp(out, "one\nlost\n") == 0);
+		}
+		printf("%u writes\n", k - 2U);
+		CHECK(k > 6 && k < 200);
+	}
+}
+
 /* A sparse file whose first mcell has lost the way to the others.  Its map
  * ends well, as there is a hole. */
 static void
@@ -1871,6 +1927,7 @@ main(void)
 	test_skip();
 	test_two();
 	test_faults();
+	test_cut();
 
 	printf("== a volume of Tru64\n");
 	poke(1, 9564 - ADVFS_PGSZ, MSFS_MAGIC, 4);

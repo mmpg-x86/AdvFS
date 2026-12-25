@@ -3039,13 +3039,40 @@ file_gone(struct ck *ck, const advfs_file_t *f)
 	return true;
 }
 
-/* A file whose tag does not lead to it, and that no directory has */
+static int
+not_found(const advfs_dirent_t *de, void *arg)
+{
+	char name[16];
+
+	(void)arg;
+	snprintf(name, sizeof(name), "#%u", de->tag.num);
+	return strcmp(de->name, ".") != 0 && strcmp(de->name, "..") != 0 &&
+	    strcmp(de->name, name) != 0;
+}
+
+/* Whether a file is an undamaged directory that is empty, or has nothing but
+ * files that this program gave a name */
+static bool
+is_lost_found(struct ck *ck, const advfs_file_t *f)
+{
+	uint32_t bad = 0;
+
+	return f->has_attr && (f->attr.mode & S_IFMT) == S_IFDIR &&
+	    f->map.err == ADVFS_MAP_OK && looks_like_dir(ck, f) &&
+	    advfs_dir_walk(ck->dom, f, not_found, NULL, &bad) == 0 && bad == 0;
+}
+
+/*
+ * A file whose tag does not lead to it, and that no directory has.  It can be
+ * an old one whose tag was given up, so it does not come back without being
+ * asked for.  But a run that ends half way can leave a new lost+found so.
+ */
 static void
 check_lost_file(struct ck *ck, uint32_t num)
 {
 	struct tagst *t = &ck->tag[num];
 	advfs_file_t f;
-	bool gone = cell_claimed(ck, &t->home);
+	bool gone = cell_claimed(ck, &t->home), ours = false;
 	int rc;
 
 	if (!gone) {
@@ -3055,6 +3082,7 @@ check_lost_file(struct ck *ck, uint32_t num)
 			return;
 		}
 		gone = file_gone(ck, &f);
+		ours = !t->lost && is_lost_found(ck, &f);
 		advfs_file_close(&f);
 	}
 	if (gone) {
@@ -3072,7 +3100,8 @@ check_lost_file(struct ck *ck, uint32_t num)
 		ck->incomplete = true;
 		return;
 	}
-	if (prob(ck, RISK, "tag %u does not lead to its file, which has no "
+	if (prob(ck, ours ? SAFE : RISK,
+	    "tag %u does not lead to its file, which has no "
 	    "name and starts at mcell %u.%u on volume %u", num, t->home.page,
 	    t->home.cell, t->home.vd) && tag_restore(ck, num)) {
 		t->lost = t->broken = false;

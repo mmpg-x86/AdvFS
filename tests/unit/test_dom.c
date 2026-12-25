@@ -34,8 +34,13 @@ static int
 mem_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	(void)ctx;
-	if (off + len > sizeof(disk) || count() != ADVFS_E_OK)
+	if (count() != ADVFS_E_OK)
 		return ADVFS_E_IO;
+	if (off + len > sizeof(disk)) {
+		/* A bitmap that has everything allocated */
+		memset(buf, 0xff, len);
+		return ADVFS_E_OK;
+	}
 	memcpy(buf, &disk[0][0] + off, len);
 	return ADVFS_E_OK;
 }
@@ -98,7 +103,7 @@ main(void)
 	dom.vol[0].io.write = mem_write;
 	dom.vol[0].io.flush = mem_flush;
 
-	for (fail_at = 1;; fail_at++) {
+	for (fail_at = 1; fail_at < 1000; fail_at++) {
 		for (i = 0; i < NPAGES; i++)
 			memset(disk[i], (int)i, ADVFS_PGSZ);
 		ncall = -1000;
@@ -137,7 +142,7 @@ main(void)
 		advfs_dom_discard(&dom);
 	}
 	ncall = -1000;
-	if (!right(&dom))
+	if (!right(&dom) || fail_at < 10 || fail_at == 1000)
 		nfail++;
 
 	/* A copy of what is on the disk, and one of that copy */
