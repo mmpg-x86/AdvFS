@@ -14,10 +14,16 @@
  * nobody can put something else in the way of a link to a file.
  */
 
+#define _DEFAULT_SOURCE		/* mknodat() */
+#define _NETBSD_SOURCE
+
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#endif
 
 #include <dirent.h>
 #include <errno.h>
@@ -67,6 +73,7 @@ struct sv_name {
 
 struct sv {
 	const advfs_src_t *src;
+	uint32_t	 flags;		/* ADVFS_COPY_* */
 	FILE		*log;
 	uint8_t		**seen;		/* tags that were copied */
 	uint8_t		**told;		/* tags reported as lost */
@@ -314,6 +321,18 @@ is_dir(struct sv *sv, const advfs_file_t *f)
 	return file_type(sv, f, &guess) == S_IFDIR;
 }
 
+bool
+advfs_copy_dev(const advfs_src_t *src, uint32_t rdev, dev_t *dev)
+{
+	/* The numbers of Tru64 mean other devices here */
+	if (src->dom->tru64)
+		return false;
+	/* As new_encode_dev() of Linux makes it */
+	*dev = makedev((rdev >> 8) & 0xfffU,
+	    (rdev & 0xffU) | ((rdev >> 12) & 0xfff00U));
+	return true;
+}
+
 /* Take down a new directory in the current one.  0 without memory. */
 static uint32_t
 dir_add(struct sv *sv, const char *name, const advfs_cell_ref_t *cell)
@@ -433,45 +452,75 @@ lost_priv(struct sv *sv)
 	sv->priv = true;
 }
 
+/* The owner of fd, or of name in dfd if fd is -1 */
+static void
+set_owner(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
+    const char *name)
+{
+	int rc = -1;
+
+	if (!f->has_attr || !sv->is_root)
+		return;
+	/* -1 would leave it with root */
+	errno = EINVAL;
+	if (f->attr.uid != UINT32_MAX && f->attr.gid != UINT32_MAX)
+		rc = fd >= 0 ? fchown(fd, f->attr.uid, f->attr.gid) :
+		    fchownat(dfd, name, f->attr.uid, f->attr.gid,
+		    AT_SYMLINK_NOFOLLOW);
+	if (rc != 0)
+		bad(sv, name, f->tag.num, "owner not set: %s",
+		    strerror(errno));
+}
+
+/* The mode that a copy gets.  Set-id bits only go to one that belongs to the
+ * same user or group, or somebody else would get the rights. */
+static mode_t
+copy_mode(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
+{
+	uint32_t mode = f->attr.mode, keep = 01777U;
+	struct stat st;
+
+	/* Set-gid on a directory only passes on its group */
+	if ((mode & S_IFMT) == S_IFDIR)
+		keep |= S_ISGID;
+	if ((sv->flags & ADVFS_COPY_ALL) && fd >= 0 && fstat(fd, &st) == 0) {
+		if (st.st_uid == f->attr.uid)
+			keep |= S_ISUID;
+		if (st.st_gid == f->attr.gid)
+			keep |= S_ISGID;
+	}
+	/* On a directory set-uid means nothing */
+	if ((mode & 06000U & ~keep) && ((mode & S_IFMT) == S_IFREG ||
+	    (sv->flags & ADVFS_COPY_ALL)))
+		lost_priv(sv);
+	/* With an ACL these are the most that anybody in it can have, and not
+	 * the rights of the group */
+	if (sv->no_acl && (mode & 070U)) {
+		mode &= ~070U;
+		bad(sv, name, f->tag.num, "the ACL is lost, so the group gets "
+		    "no rights");
+	}
+	return mode & keep;
+}
+
 /*
- * Set the attributes of fd, or of name in dfd if fd is -1.  The mode is only
- * set by descriptor: a name could be a symlink by now.
+ * Set the mode and the times of fd, or the times of name in dfd if fd is -1.
+ * The mode is only set by descriptor: a name could be a symlink by now.
  */
 static void
 set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
     const char *name)
 {
 	struct timespec ts[2];
-	mode_t mode;
-	int rc;
+	mode_t mode = 0;
+	int rc = 0;
 
 	if (!f->has_attr)
 		return;
-	if (sv->is_root) {
-		/* -1 would leave it with root */
-		errno = EINVAL;
-		rc = -1;
-		if (f->attr.uid != UINT32_MAX && f->attr.gid != UINT32_MAX)
-			rc = fd >= 0 ? fchown(fd, f->attr.uid, f->attr.gid) :
-			    fchownat(dfd, name, f->attr.uid, f->attr.gid,
-			    AT_SYMLINK_NOFOLLOW);
-		if (rc != 0)
-			bad(sv, name, f->tag.num, "owner not set: %s",
-			    strerror(errno));
+	if (fd >= 0) {
+		mode = copy_mode(sv, f, fd, name);
+		rc = fchmod(fd, mode);
 	}
-	if ((f->attr.mode & S_IFMT) == S_IFREG && (f->attr.mode & 06000U))
-		lost_priv(sv);
-	/* Set-gid on a directory only passes on its group */
-	mode = f->attr.mode & ((f->attr.mode & S_IFMT) == S_IFDIR ? 03777U :
-	    01777U);
-	/* With an ACL these are the most that anybody in it can have, and not
-	 * the rights of the group */
-	if (sv->no_acl && fd >= 0 && (mode & 070U)) {
-		mode &= ~(mode_t)070U;
-		bad(sv, name, f->tag.num, "the ACL is lost, so the group gets "
-		    "no rights");
-	}
-	rc = fd >= 0 ? fchmod(fd, mode) : 0;
 	/* NetBSD refuses all of it if the group is not one of the caller */
 	if (rc != 0 && errno == EPERM && (mode & S_ISGID) &&
 	    fchmod(fd, mode & ~(mode_t)S_ISGID) == 0)
@@ -490,12 +539,47 @@ set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 		    strerror(errno));
 }
 
+bool
+advfs_copy_prop(const char *name, uint32_t flags)
+{
+	if (flags & ADVFS_COPY_ALL)
+		return true;
+	/* Others are for the system, and some of them give rights or change
+	 * what an overlay mount shows */
+	return strncmp(name, "system.posix_acl_", 17) == 0 ||
+	    (strncmp(name, "user.", 5) == 0 &&
+	    strncmp(name, "user.overlay.", 13) != 0);
+}
+
+#ifdef __linux__
+/* Without fd, as for a symlink, there is only the way by the name */
+static int
+set_prop(struct sv *sv, const advfs_prop_t *e, int fd, int dfd,
+    const char *name)
+{
+	/* With SELinux a new file has a label already, which is replaced */
+	const bool all = sv->flags & ADVFS_COPY_ALL;
+	const int create = all ? 0 : XATTR_CREATE;
+	char path[ADVFS_DIR_MAX_NAME + 48U];
+
+	if (fd >= 0)
+		return fsetxattr(fd, e->name, e->value, e->valuelen, create);
+	if (!all) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	snprintf(path, sizeof(path), "/proc/self/fd/%d/%s", dfd, name);
+	return lsetxattr(path, e->name, e->value, e->valuelen, create);
+}
+#endif
+
 /*
- * Extended attributes and ACLs go to fd.  Without one, as for a symlink, or if
- * the target does not take them, say how many are left out.
+ * Extended attributes and ACLs go to fd, or to name in dfd if fd is -1.  Say
+ * how many the target does not take.
  */
 static void
-copy_props(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
+copy_props(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
+    const char *name)
 {
 	static const char acl[] = "system.posix_acl_access";
 	uint32_t i, nfail = 0, nbad = 0;
@@ -520,25 +604,22 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
 		}
 #ifdef __linux__
 		/* The same as a set-id bit */
-		if (strcmp(e->name, "security.capability") == 0) {
+		if (strcmp(e->name, "security.capability") == 0 &&
+		    !(sv->flags & ADVFS_COPY_ALL)) {
 			lost_priv(sv);
 			continue;
 		}
-		/* Others are for the system, and some of them give rights or
-		 * change what an overlay mount shows */
-		if ((strncmp(e->name, "user.", 5) != 0 &&
-		    strncmp(e->name, "system.posix_acl_", 17) != 0) ||
-		    strncmp(e->name, "user.overlay.", 13) == 0) {
+		if (!advfs_copy_prop(e->name, sv->flags)) {
 			err = EPERM;
 			nfail++;
 			continue;
 		}
-		if (fd >= 0 && fsetxattr(fd, e->name, e->value, e->valuelen,
-		    XATTR_CREATE) == 0)
+		if (set_prop(sv, e, fd, dfd, name) == 0)
 			continue;
-		err = fd >= 0 ? errno : EOPNOTSUPP;
+		err = errno;
 #else
 		(void)fd;
+		(void)dfd;
 		err = ENOTSUP;
 #endif
 		sv->no_acl = sv->no_acl || strcmp(e->name, acl) == 0;
@@ -566,7 +647,13 @@ copy_meta(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
     const char *name)
 {
 	sv->priv = false;
-	copy_props(sv, f, fd, name);
+	/* First: this takes away file capabilities and set-id bits */
+	set_owner(sv, f, fd, dfd, name);
+	/* With them nothing could be linked or put into it any more */
+	if ((sv->flags & ADVFS_COPY_ALL) && f->has_attr && f->attr.flags != 0)
+		bad(sv, name, f->tag.num, "flags %x (chflags) not set",
+		    f->attr.flags);
+	copy_props(sv, f, fd, dfd, name);
 	set_attr(sv, f, fd, dfd, name);
 }
 
@@ -700,6 +787,44 @@ data_kb(const advfs_map_t *map)
 	return kb;
 }
 
+/* FIFOs, and with ADVFS_COPY_ALL sockets and devices */
+static int
+copy_special(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
+{
+	const uint32_t num = f->tag.num, type = f->attr.mode & S_IFMT;
+	const mode_t mode = f->attr.mode & 01777U;
+	const bool all = sv->flags & ADVFS_COPY_ALL;
+	mode_t mask;
+	dev_t dev = 0;
+	int rc;
+
+	if (type != S_IFIFO && !(all && (type == S_IFSOCK ||
+	    advfs_copy_dev(sv->src, f->attr.rdev, &dev)))) {
+		(void)seen(sv, num, true);
+		bad(sv, name, num, "special file left out (mode %o, "
+		    "device %x)", f->attr.mode, f->attr.rdev);
+		return ADVFS_E_OK;
+	}
+	mask = umask(0);
+	rc = type == S_IFIFO ? mkfifoat(dfd, name, mode) :
+	    mknodat(dfd, name, (mode_t)type | mode, dev);
+	rc = rc != 0 ? errno : 0;
+	(void)umask(mask);
+	if (rc != 0) {
+		bad(sv, name, num, "%s", strerror(rc));
+		/* If the system does not make such files, or not for this
+		 * user, there is no other place */
+		if (rc == EPERM || rc == EINVAL || rc == EOPNOTSUPP)
+			(void)seen(sv, num, true);
+		return no_target(rc) ? ADVFS_E_IO : ADVFS_E_OK;
+	}
+	(void)seen(sv, num, true);
+	copy_meta(sv, f, -1, dfd, name);
+	keep_name(sv, f, name);
+	sv->nfiles++;
+	return ADVFS_E_OK;
+}
+
 static int
 copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 {
@@ -749,29 +874,8 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 		return ADVFS_E_OK;
 	if (type == S_IFLNK)
 		return copy_symlink(sv, f, dfd, name);
-	if (type != S_IFREG) {
-		mode_t mask = umask(0);
-
-		fd = type == S_IFIFO ?
-		    mkfifoat(dfd, name, f->attr.mode & 0777U) : -1;
-		if (fd != 0 && type == S_IFIFO) {
-			rc = errno;
-			(void)umask(mask);
-			bad(sv, name, num, "%s", strerror(rc));
-			return no_target(rc) ? ADVFS_E_IO : ADVFS_E_OK;
-		}
-		(void)umask(mask);
-		(void)seen(sv, num, true);
-		if (fd == 0) {
-			copy_meta(sv, f, -1, dfd, name);
-			keep_name(sv, f, name);
-			sv->nfiles++;
-		} else {
-			bad(sv, name, num, "special file left out (mode %o, "
-			    "device %x)", f->attr.mode, f->attr.rdev);
-		}
-		return ADVFS_E_OK;
-	}
+	if (type != S_IFREG)
+		return copy_special(sv, f, dfd, name);
 
 	/* Damaged maps can all lead to the same blocks */
 	kb = data_kb(&f->map);
@@ -1177,11 +1281,11 @@ struct sum {
 	uint32_t	 nfiles, nbad, npriv;
 };
 
-/* Copy a fileset to the directory top.  If that was made for it, it gets the
+/* Copy a fileset to the directory top.  If made is set, that gets the
  * attributes of the root directory of the fileset, else or without one mode. */
 static int
 copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
-    FILE *log, struct sum *sum)
+    uint32_t flags, FILE *log, struct sum *sum)
 {
 	struct sv sv;
 	advfs_file_t root;
@@ -1194,6 +1298,7 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 
 	memset(&sv, 0, sizeof(sv));
 	sv.src = src;
+	sv.flags = flags;
 	sv.top = top;
 	sv.log = log;
 	sv.is_root = geteuid() == 0;
@@ -1215,6 +1320,11 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 		return ADVFS_E_NOMEM;
 	}
 	sv.ndir = 1;
+	if ((flags & ADVFS_COPY_ALL) && !sv.is_root) {
+		sv.nbad++;
+		fprintf(log, "Owners are not set, and what needs their rights "
+		    "is left out: only root can do that.\n");
+	}
 	/* Some files can share blocks by mistake, but not all of them */
 	for (i = 0; i < src->dom->nvol; i++)
 		room += 2ULL * (ADVFS_PGSZ / 1024U) * src->dom->vol[i].pgs;
@@ -1403,16 +1513,13 @@ static const advfs_src_ops_t own_ops = {
 	.gaps		= own_gaps,
 };
 
-static int
-salvage(advfs_dom_t *dom, const char *dir, FILE *log)
+uint32_t
+advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log)
 {
-	struct sum sum = { UINT64_MAX, 0, 0, 0 };
-	advfs_src_t src;
 	advfs_replay_t rr;
 	advfs_jrnl_t j;
-	mode_t mode;
-	bool made;
-	int top, rc;
+	uint32_t nbad = 0;
+	int rc;
 
 	memset(&rr, 0, sizeof(rr));
 	/* In memory; without a replay the last changes would be missing */
@@ -1425,34 +1532,47 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 		}
 	}
 	if (rc != ADVFS_E_OK || rr.nfail > 0) {
-		sum.nbad++;
+		nbad++;
 		fprintf(log, "The journal cannot be used%s: the last changes "
 		    "can be missing.\n", rc == ADVFS_E_OK || rr.rest ?
 		    " completely" : "");
 	}
 	if (rc == ADVFS_E_OK && j.empty && j.ntorn > 0) {
-		sum.nbad++;
+		nbad++;
 		fprintf(log, "Nothing in the journal can be read: the last "
 		    "changes can be missing.\n");
 	}
 	if (j.njunk > 0) {
-		sum.nbad++;
+		nbad++;
 		fprintf(log, "%u of %u pages of the journal are damaged: the "
 		    "last changes can be missing.\n", j.njunk, j.npages);
 	}
 	advfs_jrnl_free(&j);
 
+	memset(src, 0, sizeof(*src));
+	src->op = &own_ops;
+	src->dom = dom;
+	src->td_pages = dom->td_pages;
+	return nbad;
+}
+
+static int
+salvage(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
+{
+	struct sum sum = { UINT64_MAX, 0, 0, 0 };
+	advfs_src_t src;
+	mode_t mode;
+	bool made;
+	int top, rc;
+
+	sum.nbad = advfs_src_init(&src, dom, log);
 	top = advfs_target_open(dir, &mode, &made);
 	if (top < 0) {
 		rc = ADVFS_E_IO;
 		goto out;
 	}
-	src.op = &own_ops;
-	src.dom = dom;
-	src.set = NULL;
-	src.td_pages = dom->td_pages;
-	src.any_tag = false;
-	rc = copy_fileset(&src, top, mode, made, log, &sum);
+	rc = copy_fileset(&src, top, mode, made || (flags & ADVFS_COPY_ALL),
+	    flags, log, &sum);
 	close(top);
 	if (rc != ADVFS_E_NOMEM)
 		rc = report(&sum, rc, log);
@@ -1492,7 +1612,7 @@ set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
 
 /* All filesets of a domain made by Tru64, each to a directory of its own */
 static int
-salvage_tru64(advfs_dom_t *dom, const char *dir, FILE *log)
+salvage_tru64(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 {
 	struct sum sum = { UINT64_MAX, 0, 0, 0 };
 	char name[ADVFS_BFS_NAME_SZ + 32];
@@ -1524,8 +1644,8 @@ salvage_tru64(advfs_dom_t *dom, const char *dir, FILE *log)
 			break;
 		}
 		fprintf(log, "Fileset %u, to %s:\n", t.set[i].tag, name);
-		rc = copy_fileset(&t.set[i].src, fd, 0700, true, log,
-		    &sum);
+		rc = copy_fileset(&t.set[i].src, fd, 0700, true, flags,
+		    log, &sum);
 		close(fd);
 		if (rc == ADVFS_E_OK && t.nomem) {
 			fprintf(stderr, "not enough memory\n");
@@ -1545,13 +1665,27 @@ salvage_tru64(advfs_dom_t *dom, const char *dir, FILE *log)
 	return rc;
 }
 
-int
-advfs_salvage(advfs_dom_t *dom, const char *dir, FILE *log)
+bool
+advfs_raise_nofile(struct rlimit *was)
 {
 	const rlim_t want = MAX_DEPTH + 64U;
+	struct rlimit more;
+
+	if (getrlimit(RLIMIT_NOFILE, was) != 0 ||
+	    was->rlim_cur == RLIM_INFINITY || was->rlim_cur >= want)
+		return false;
+	more = *was;
+	more.rlim_cur = was->rlim_max == RLIM_INFINITY ||
+	    was->rlim_max > want ? want : was->rlim_max;
+	return setrlimit(RLIMIT_NOFILE, &more) == 0;
+}
+
+int
+advfs_salvage(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
+{
 	struct sigaction ign, was;
-	struct rlimit lim, more;
-	bool raised = false, sig;
+	struct rlimit lim;
+	bool raised, sig;
 	int rc;
 
 	if (dom->nchanged > 0 || dom->savepoint)
@@ -1562,17 +1696,9 @@ advfs_salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	ign.sa_handler = SIG_IGN;
 	sigemptyset(&ign.sa_mask);
 	sig = sigaction(SIGXFSZ, &ign, &was) == 0;
-	/* One directory is open for each level */
-	if (getrlimit(RLIMIT_NOFILE, &lim) == 0 &&
-	    lim.rlim_cur != RLIM_INFINITY && lim.rlim_cur < want) {
-		more = lim;
-		more.rlim_cur = lim.rlim_max == RLIM_INFINITY ||
-		    lim.rlim_max > want ? want : lim.rlim_max;
-		raised = setrlimit(RLIMIT_NOFILE, &more) == 0;
-	}
-
-	rc = dom->tru64 ? salvage_tru64(dom, dir, log) :
-	    salvage(dom, dir, log);
+	raised = advfs_raise_nofile(&lim);
+	rc = dom->tru64 ? salvage_tru64(dom, dir, flags, log) :
+	    salvage(dom, dir, flags, log);
 
 	if (raised)
 		(void)setrlimit(RLIMIT_NOFILE, &lim);

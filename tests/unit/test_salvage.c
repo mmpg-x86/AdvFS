@@ -211,7 +211,7 @@ main(void)
 	/* All names of the first file are one file here, and as the others
 	 * share their blocks, only some of them fit twice into the volume */
 	snprintf(out, sizeof(out), "%s/new", dir);
-	CHECK(advfs_salvage(&dom, out, stdout) == ADVFS_E_CORRUPT);
+	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_CORRUPT);
 	CHECK(mode_of(out) == 0755);
 	snprintf(path, sizeof(path), "%s/name000", out);
 	CHECK(stat(path, &st) == 0 && st.st_nlink == NNAMES &&
@@ -229,7 +229,7 @@ main(void)
 	/* A directory of the caller stays as it is */
 	snprintf(out, sizeof(out), "%s/old", dir);
 	CHECK(mkdir(out, 0700) == 0 && chmod(out, 0711) == 0);
-	CHECK(advfs_salvage(&dom, out, stdout) == ADVFS_E_CORRUPT);
+	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_CORRUPT);
 	CHECK(mode_of(out) == 0711);
 
 	/* The group bits were the mask of the ACL */
@@ -237,7 +237,7 @@ main(void)
 	snprintf(out, sizeof(out), "%s/damaged", dir);
 	log = tmpfile();
 	CHECK(log != NULL &&
-	    advfs_salvage(&dom, out, log) == ADVFS_E_CORRUPT);
+	    advfs_salvage(&dom, out, 0, log) == ADVFS_E_CORRUPT);
 	snprintf(path, sizeof(path), "%s/name000", out);
 	CHECK(stat(path, &st) == 0 && st.st_size == 0 &&
 	    (st.st_mode & 07777U) == 0600);
@@ -253,7 +253,7 @@ main(void)
 	/* The disk is full, and that is known late */
 	snprintf(out, sizeof(out), "%s/full", dir);
 	sync_err = ENOSPC;
-	CHECK(advfs_salvage(&dom, out, stdout) == ADVFS_E_IO);
+	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_IO);
 
 	advfs_dom_close(&dom);
 	snprintf(cmd, sizeof(cmd), "rm -r %s", dir);

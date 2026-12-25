@@ -509,7 +509,7 @@ main(int argc, char *argv[])
 		    "domain.\n", v->vd, v->path);
 		ret = EX_OPER;
 	} else if (salvage != NULL) {
-		ret = advfs_salvage(&dom, salvage, stdout);
+		ret = advfs_salvage(&dom, salvage, 0, stdout);
 		ret = ret == ADVFS_E_OK ? EX_CLEAN :
 		    ret == ADVFS_E_CORRUPT ? EX_LEFT : EX_OPER;
 	} else {
