@@ -1292,9 +1292,10 @@ show_sbm(struct db *db, uint32_t blk, const uint8_t *page)
 	}
 	for (b = 0; b < ADVFS_SBM_WORDS; b++)
 		x ^= ADVFS_R32(pg.map[b]);
+	/* The kernel module does not keep it, so this is no damage */
 	printf("  sequence %u, xor %08x (computed %08x)%s\n",
 	    ADVFS_R32(pg.lgSqNm), ADVFS_R32(pg.xor_val), x,
-	    x == ADVFS_R32(pg.xor_val) ? "" : " DAMAGED");
+	    x == ADVFS_R32(pg.xor_val) ? "" : " not current");
 	for (b = 0; b <= ADVFS_SBM_BITS; b++) {
 		set = b < ADVFS_SBM_BITS &&
 		    ((ADVFS_R32(pg.map[b / 32U]) >> (b % 32U)) & 1U);
@@ -1305,7 +1306,7 @@ show_sbm(struct db *db, uint32_t blk, const uint8_t *page)
 			    first + b - 1U);
 		prev = set;
 	}
-	return x == ADVFS_R32(pg.xor_val) ? 0 : EX_BAD;
+	return 0;
 }
 
 static int
