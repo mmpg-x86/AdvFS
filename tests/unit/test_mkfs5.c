@@ -728,6 +728,15 @@ tiny_size(void)
 	    r->size = ADVFS_W64(6ULL));
 }
 
+/* Blocks behind the end are not one: what was written before the size went to the
+ * log, and what was allocated in advance */
+static void
+written_behind(void)
+{
+	IN_CELL(C_TREE, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->size = ADVFS_W64(1ULL));
+}
+
 static void
 folder_size(void)
 {
@@ -2633,6 +2642,11 @@ fsck(void)
 	refused(__LINE__, "-n", 0, "CLEAN\n", mem);
 	refused(__LINE__, "-p", 0, "3 files, 2 folders, 1 other, ", mem);
 	refused(__LINE__, "-S /nonexistent", 8, "-S does not know it", mem);
+	written_behind();
+	keep(bad, false);
+	refused(__LINE__, "-n", 0, "CLEAN\n", bad);
+	refused(__LINE__, "-y", 0, "CLEAN\n", bad);
+	keep(mem, true);
 
 	/* Errors and leaks */
 	attr_value();
