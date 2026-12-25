@@ -73,13 +73,13 @@ void advfs_free_inode(struct inode *inode)
 struct advfs_pending {
 	struct rb_node	node;		/* by volume and start */
 	uint32_t	vd_index;
-	uint32_t	start;
 	uint32_t	count;
+	advfs_blk_t	start;
 };
 
 /* The run with the highest start not after vdblk, or NULL */
 static struct advfs_pending *advfs_pending_find(struct advfs_inode_info *ii,
-    uint32_t vd_index, uint32_t vdblk)
+    uint32_t vd_index, advfs_blk_t vdblk)
 {
 	struct rb_node *n = ii->pending.rb_node;
 	struct advfs_pending *best = NULL;
@@ -127,7 +127,7 @@ static void advfs_pending_free(struct advfs_inode_info *ii,
 }
 
 static void advfs_pending_add(struct advfs_inode_info *ii, uint32_t vd_index,
-    uint32_t vdblk, uint32_t count)
+    advfs_blk_t vdblk, uint32_t count)
 {
 	struct advfs_pending *p = advfs_pending_find(ii, vd_index, vdblk);
 
@@ -148,7 +148,7 @@ static void advfs_pending_add(struct advfs_inode_info *ii, uint32_t vd_index,
  * pending it is taken out.
  */
 static bool advfs_pending_take(struct advfs_inode_info *ii, uint32_t vd_index,
-    uint32_t vdblk, uint32_t *count)
+    advfs_blk_t vdblk, uint32_t *count)
 {
 	struct advfs_pending *p = advfs_pending_find(ii, vd_index, vdblk);
 	uint32_t before, after;
@@ -161,7 +161,8 @@ static bool advfs_pending_take(struct advfs_inode_info *ii, uint32_t vd_index,
 			if (p->vd_index < vd_index)
 				continue;
 			if (p->vd_index == vd_index)
-				*count = min(*count, p->start - vdblk);
+				*count = min_t(uint64_t, *count,
+				    p->start - vdblk);
 			break;
 		}
 		return false;
@@ -287,7 +288,8 @@ static uint64_t advfs_drop_blocks(struct inode *inode,
 		uint32_t start = max(e->bfPage, first);
 		uint32_t end = min(e[1].bfPage, last);
 		struct advfs_volume *vol;
-		uint32_t blk, n;
+		advfs_blk_t blk;
+		uint32_t n;
 
 		if (!advfs_vdblk_mapped(e->vdBlk) || end <= start)
 			continue;
@@ -296,7 +298,7 @@ static uint64_t advfs_drop_blocks(struct inode *inode,
 		blk = e->vdBlk + (start - e->bfPage);
 		vol = advfs_extent_volume(ADVFS_SB(sb), e->vdIndex);
 		if (!vol) {
-			pr_warn_ratelimited("inode %llu: blocks %u+%u not freed, no volume %u\n",
+			pr_warn_ratelimited("inode %llu: blocks %llu+%u not freed, no volume %u\n",
 			    sb->s_id, (unsigned long long)inode->i_ino, blk,
 			    end - start, e->vdIndex);
 			continue;
@@ -1077,7 +1079,8 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	const struct advfs_xt_map *map = advfs_xt_locked(ii);
-	uint32_t count, fob, from, to, need, i;
+	uint32_t count, fob, need, i;
+	advfs_blk_t from, to;
 	struct advfs_volume *dst;
 	struct advfs_xt_map *was;
 	int waits = ADVFS_FREED_TRIES;
@@ -1285,7 +1288,8 @@ static int advfs_defrag_run(struct inode *inode, uint32_t i, uint32_t first,
 	uint32_t count = *end - first;
 	struct advfs_volume *dst;
 	struct advfs_xt_map *was;
-	uint32_t to, need, fob, part;
+	uint32_t need, fob, part;
+	advfs_blk_t to;
 	int err;
 
 	need = advfs_piece_need(ii, 0);
@@ -1488,7 +1492,8 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	const struct advfs_xt_map *map;
 	bool pick = !vol;
-	uint32_t vdblk, near = 0, need, i, n;
+	uint32_t near = 0, need, i, n;
+	advfs_blk_t vdblk;
 	int tries = 2, waits = ADVFS_FREED_TRIES;
 	int err;
 

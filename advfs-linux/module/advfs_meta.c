@@ -588,7 +588,8 @@ static int meta_new_cell(advfs_bmt_page_t *rbmt, uint32_t primary,
  */
 static int meta_map_add(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *handle, struct advfs_volume *vol,
-    uint32_t primary, uint32_t page, uint32_t blk, uint32_t count, bool join)
+    uint32_t primary, uint32_t page, advfs_blk_t blk, uint32_t count,
+    bool join)
 {
 	advfs_kern_extent_t end = { page + count, ADVFS_XTNT_TERM, 0 };
 	uint32_t cell = primary, depth = 0, new_cell;
@@ -620,7 +621,8 @@ static int meta_map_add(struct advfs_sb_info *sbi,
 	if (join) {
 		mx.x[mx.n - 1].bfPage = ADVFS_W32(page + count);
 	} else if (mx.n < mx.max) {
-		mx.x[mx.n - 1].vdBlk = ADVFS_W32(blk);
+		mx.x[mx.n - 1].vdBlk =
+		    ADVFS_W32(advfs_blk_to_disk(blk));
 		mx.x[mx.n].bfPage = ADVFS_W32(end.bfPage);
 		mx.x[mx.n].vdBlk = ADVFS_W32(end.vdBlk);
 		if (depth) {
@@ -641,7 +643,8 @@ static int meta_map_add(struct advfs_sb_info *sbi,
 		    &new_cell);
 		if (err)
 			return err;
-		mx.x[mx.n - 1].vdBlk = ADVFS_W32(blk);
+		mx.x[mx.n - 1].vdBlk =
+		    ADVFS_W32(advfs_blk_to_disk(blk));
 
 		/* Logged before the link to it: replay reads the map after
 		 * every record */
@@ -692,7 +695,7 @@ static int meta_log_anchor(struct advfs_sb_info *sbi,
 
 /* The map with a run added, for when the transaction has committed */
 static struct advfs_xt_map *meta_map_grown(const struct advfs_xt_map *old,
-    uint32_t vd_index, uint32_t blk, uint32_t count, bool join)
+    uint32_t vd_index, advfs_blk_t blk, uint32_t count, bool join)
 {
 	uint32_t end = old->count - 1;
 	struct advfs_xt_map *map = meta_map_alloc(old->count + !join);
@@ -727,7 +730,7 @@ static int meta_grow(struct advfs_sb_info *sbi, struct advfs_meta_file *mf,
 	struct advfs_xt_map *map;
 	int waits = ADVFS_FREED_TRIES;
 	bool join, draining;
-	uint32_t blk;
+	advfs_blk_t blk;
 	int err;
 
 	if (page >= META_MAX_PAGES || !vol->io.write || !vol->io.flush)

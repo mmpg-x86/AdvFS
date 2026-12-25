@@ -1159,7 +1159,8 @@ static uint32_t advfs_fsmap_some(struct advfs_sb_info *sbi, uint32_t *dev,
 	uint32_t n = 0;
 
 	for (;;) {
-		uint32_t want = *dev, pos, end, start, count;
+		uint64_t pos, end, start, count;
+		uint32_t want = *dev;
 		struct advfs_volume *vol = advfs_fsmap_volume(sbi, dev);
 		bool is_free = false;
 
@@ -1186,13 +1187,13 @@ static uint32_t advfs_fsmap_some(struct advfs_sb_info *sbi, uint32_t *dev,
 			is_free = start <= pos;
 			end = is_free ? min(start + count, end) : start;
 		}
-		*low = (uint64_t)end * ADVFS_PGSZ;
+		*low = end * ADVFS_PGSZ;
 		recs[n++] = (struct fsmap) {
 			.fmr_device = *dev,
 			.fmr_flags = FMR_OF_SPECIAL_OWNER,
-			.fmr_physical = (uint64_t)pos * ADVFS_PGSZ,
+			.fmr_physical = pos * ADVFS_PGSZ,
 			.fmr_owner = is_free ? FMR_OWN_FREE : FMR_OWN_UNKNOWN,
-			.fmr_length = (uint64_t)(end - pos) * ADVFS_PGSZ,
+			.fmr_length = (end - pos) * ADVFS_PGSZ,
 		};
 	}
 	*last = true;

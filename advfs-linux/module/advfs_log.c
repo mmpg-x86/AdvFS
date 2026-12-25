@@ -819,7 +819,7 @@ static void advfs_log_batch_work(struct work_struct *work)
  * Let the allocator have blocks that a committed transaction has freed, now or
  * once the commit is on disk.
  */
-void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
+void advfs_extent_release(struct advfs_volume *vol, advfs_blk_t start,
     uint32_t count)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(vol->kern_ctx.sb);
@@ -1154,14 +1154,17 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		advfs_bmt_page_t *rbmt2;
 		advfs_extent_rec_t *xxr2;
 		advfs_mcell_rec_t *xhdr2;
-		uint32_t log_blk = 0, log_pgs;
+		advfs_blk_t log_blk = 0;
+		uint32_t log_pgs;
+		uint64_t pgs;
 
 		/* The device can be larger than the volume. The number has to
 		 * be a multiple of 4. */
-		log_pgs = lv->vd_blk_cnt ?:
-		    min_t(u64, bdev_nr_bytes(lv->bdev) / ADVFS_PGSZ, U32_MAX);
-		log_pgs = rounddown_pow_of_two(clamp_t(uint32_t, log_pgs / 256,
-		    LOG_NEW_SMALL, LOG_NEW_LARGE));
+		pgs = lv->vd_blk_cnt ?:
+		    (uint64_t)bdev_nr_bytes(lv->bdev) / ADVFS_PGSZ;
+		log_pgs = clamp_t(uint64_t, pgs / 256, LOG_NEW_SMALL,
+		    LOG_NEW_LARGE);
+		log_pgs = rounddown_pow_of_two(log_pgs);
 		while (advfs_extent_alloc(sbi->sb, log_pgs, &log_blk)) {
 			log_pgs /= 2;
 			if (log_pgs < LOG_NEW_MIN)
@@ -1206,7 +1209,8 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 			xxr2 = (advfs_extent_rec_t *)(xhdr2 + 1);
 			xxr2->firstXtnt.xCnt = ADVFS_W16(2);
 			xxr2->firstXtnt.bsXA[0].bfPage = ADVFS_W32(0);
-			xxr2->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(log_blk);
+			xxr2->firstXtnt.bsXA[0].vdBlk =
+			    ADVFS_W32(advfs_blk_to_disk(log_blk));
 			xxr2->firstXtnt.bsXA[1].bfPage = ADVFS_W32(log_pgs);
 			xxr2->firstXtnt.bsXA[1].vdBlk =
 			    ADVFS_W32(ADVFS_XTNT_TERM);
@@ -1232,7 +1236,7 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		j->log_pg_count = log_pgs;
 
 		printk(KERN_INFO
-		    "advfs: log allocated %u pages at block %u\n",
+		    "advfs: log allocated %u pages at block %llu\n",
 		    log_pgs, log_blk);
 	}
 
