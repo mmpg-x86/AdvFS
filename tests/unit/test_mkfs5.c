@@ -32,6 +32,7 @@ static char out[65536];
 static int fd, nfail;
 
 static uint32_t bs;		/* bytes in a block */
+static uint32_t vol = 1;	/* number of the volume behind fd */
 static advfs5_hdr_t hdr;
 /* Blocks: cell file, directory of filesets, file directory, root folder,
  * summary, bitmap, the first block of the new files, and all */
@@ -157,7 +158,7 @@ put(uint64_t blk, void *p)
 {
 	uint8_t *b = (uint8_t *)p - sizeof(advfs5_blk_t);
 
-	((advfs5_blk_t *)(void *)b)->addr = ADVFS_W64(advfs5_addr(1, blk));
+	((advfs5_blk_t *)(void *)b)->addr = ADVFS_W64(advfs5_addr(vol, blk));
 	advfs5_blk_seal(b, bs, 0);
 	CHECK(pwrite(fd, b, bs, (off_t)(blk * bs)) == (ssize_t)bs);
 }
@@ -237,7 +238,9 @@ set_bits(uint64_t blk, uint32_t n, bool used, uint32_t flags)
 	const uint64_t area = blk / bits;
 	uint32_t i, run = 0, free = 0, longest = 0, head = 0, runs = 0;
 	uint8_t *b = get(bitmap + area);
-	advfs5_area_t *a = (advfs5_area_t *)get(summary + 1U) + area;
+	const uint32_t per = advfs5_per_blk(bs, sizeof(advfs5_area_t));
+	advfs5_area_t *a = (advfs5_area_t *)get(summary + 1U + area / per) +
+	    area % per;
 
 	for (i = (uint32_t)(blk % bits); n-- > 0; i++) {
 		if (used)
@@ -263,7 +266,7 @@ set_bits(uint64_t blk, uint32_t n, bool used, uint32_t flags)
 	a->tail = ADVFS_W32(run);
 	a->runs = ADVFS_W32(runs);
 	a->flags = ADVFS_W32(ADVFS_R32(a->flags) | flags);
-	put(summary + 1U, a - area);
+	put(summary + 1U + area / per, a - area % per);
 }
 
 /* ------------------------------------------------------------------ */
@@ -981,7 +984,7 @@ summary_empty(void)
 
 /* A folder with a huge piece on a volume that is not given */
 static void
-other_volume(void)
+in_table(void)
 {
 	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_VOLS, advfs5_vols_t, {
 	    advfs5_vol_t *v = (void *)(r + 1);
@@ -996,6 +999,12 @@ other_volume(void)
 	    v[1].member = ADVFS_W64(2ULL); });
 	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_FS, advfs5_fs_t,
 	    { r->nr_vols = ADVFS_W16(2); r->next_member = ADVFS_W64(3ULL); });
+}
+
+static void
+other_volume(void)
+{
+	in_table();
 	IN_CELL(C_FOLDER, ADVFS5_CR_EXTENTS, advfs5_extent_t, {
 	    r[0].at = ADVFS_W64(advfs5_addr(2, 64));
 	    r[1].off = ADVFS_W64(1ULL << 40); });
@@ -1321,17 +1330,30 @@ show(void)
 #define FSCK(args, want, text)						\
 	expect(__LINE__, run(FSCK_PATH, args, ""), want, text)
 
-/* Leave this new contents of a block in the log, as before an unmount.  Each
- * call takes another epoch. */
+/* The header and its copies, with one change by the caller */
+static void
+put_hdrs(const advfs5_hdr_t *h, bool copies)
+{
+	const uint64_t pos[] = { ADVFS5_HDR_POS, ADVFS5_HDR_NEAR_POS,
+	    ADVFS_R64(h->far_pos) };
+	advfs5_hdr_t t = *h;
+	uint32_t i;
+
+	for (i = 0; i < (copies ? 3U : 1U); i++) {
+		t.pos = ADVFS_W64(pos[i]);
+		advfs5_hdr_seal(&t);
+		CHECK(pwrite(fd, &t, sizeof(t), (off_t)pos[i]) ==
+		    (ssize_t)sizeof(t));
+	}
+}
+
+/* Leave this new contents of a block in the log, as before an unmount.  It
+ * is the next epoch, and the numbers go on. */
 static void
 put_log(uint64_t blk, void *new_blk)
 {
-	static uint64_t epoch = 100;
-	struct advfs5_log_anchor a = {
-		.generation = 2U * epoch, .epoch = epoch, .tail_seq = 1,
-		.durable_seq = 1,
-	};
-	struct advfs5_log_seg s = { .seq = 1 };
+	struct advfs5_log_anchor a;
+	struct advfs5_log_seg s;
 	const uint64_t at = ADVFS_R64(hdr.log_blk) * bs;
 	struct advfs5_log_build b;
 	uint8_t sector[512], *page[48];
@@ -1341,6 +1363,12 @@ put_log(uint64_t blk, void *new_blk)
 
 	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK);
 	CHECK(advfs5_jrnl_load(&j, &v, 1) == ADVFS_E_OK);
+	memset(&s, 0, sizeof(s));
+	s.seq = j.scan.last.seq + 1U;
+	memset(&a, 0, sizeof(a));
+	a.generation = j.scan.anchor.generation + 1U;
+	a.epoch = j.scan.anchor.epoch + 1U;
+	a.tail_seq = a.durable_seq = s.seq;
 	for (i = 0; i < 48U; i++) {
 		page[i] = calloc(1, ADVFS5_LOG_PGSZ);
 		CHECK(page[i] != NULL);
@@ -1356,12 +1384,13 @@ put_log(uint64_t blk, void *new_blk)
 		if (i == 1)
 			CHECK(advfs5_log_add_whole(&b, 1, blk,
 			    (uint8_t *)new_blk - sizeof(advfs5_blk_t), bs));
-		CHECK(advfs5_log_finish(&b, &j.geo, epoch, &s));
+		CHECK(advfs5_log_finish(&b, &j.geo, a.epoch, &s));
 		for (k = 0; k < s.pages; k++)
 			CHECK(pwrite(fd, page[k], ADVFS5_LOG_PGSZ, (off_t)(at +
 			    advfs5_log_ring_off(&j.geo, s.pos + k))) ==
 			    ADVFS5_LOG_PGSZ);
-		s = (struct advfs5_log_seg){ .seq = 2, .durable_seq = 1,
+		s = (struct advfs5_log_seg){ .seq = s.seq + 1U,
+		    .durable_seq = s.seq,
 		    .first_txn = 1, .last_txn = 1, .prev_crc = s.crc,
 		    .pos = s.pages };
 	}
@@ -1369,7 +1398,6 @@ put_log(uint64_t blk, void *new_blk)
 		free(page[i]);
 	advfs5_jrnl_free(&j);
 	advfs5_vol_close(&v);
-	epoch += 10U;	/* a replay takes the next one */
 }
 
 /* The contents of file "tiny" are other ones in the log */
@@ -1398,18 +1426,6 @@ spoil(uint64_t pos)
 	CHECK(pwrite(fd, "x", 1, (off_t)pos + 20) == 1);
 }
 
-/* Only in the header that counts */
-static void
-put_ro_mark(uint64_t marks)
-{
-	advfs5_hdr_t h = hdr;
-
-	h.ro_compat = ADVFS_W64(marks);
-	advfs5_hdr_seal(&h);
-	CHECK(pwrite(fd, &h, sizeof(h), (off_t)ADVFS5_HDR_POS) ==
-	    (ssize_t)sizeof(h));
-}
-
 /* fsck with these arguments writes nothing to what keep() knows */
 static void
 refused(int line, const char *args, int want, const char *text,
@@ -1433,6 +1449,7 @@ fsck(void)
 	const uint64_t far_pos = ADVFS_R64(hdr.far_pos);
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
 	uint8_t *mem = calloc(1, len), *bad = calloc(1, len), first;
+	advfs5_hdr_t h = hdr;
 	char cmd[1024];
 	uint32_t k;
 	int rc;
@@ -1458,10 +1475,14 @@ fsck(void)
 	log_tiny("hello");
 	leaked();
 	keep(bad, false);
-	FSCK("-p", 0, "the log was replayed.\n");
-	CHECK(strstr(out, "\nCLEAN: 1 leaks\n") != NULL);
+	refused(__LINE__, "-n", 0, "\nCLEAN: 1 leaks, ", bad);
+	FSCK("-p", 1, "the log was replayed.\nFreed 1 areas that nothing "
+	    "used.\n");
+	CHECK(strstr(out, "\nCLEAN: repaired\n") != NULL);
+	good(__LINE__);
 	keep(bad, true);
-	refused(__LINE__, "-n --strict", 4, "NOT CLEAN: 1 leaks\n", bad);
+	refused(__LINE__, "-n --strict", 4, "NOT CLEAN: 1 leaks, ", bad);
+	keep(mem, true);
 	newer();
 	keep(bad, false);
 	refused(__LINE__, "-p", 8, "does not know\n", bad);
@@ -1503,14 +1524,25 @@ fsck(void)
 	CHECK(strstr(out, "[OLD]") == NULL);
 
 	/* A mark that says: only read it */
-	put_ro_mark(1ULL << 40);
+	h.ro_compat = ADVFS_W64(1ULL << 40);
+	put_hdrs(&h, false);
 	spoil(ADVFS5_HDR_NEAR_POS);
 	FSCK("-n", 0, "[OLD]  ");
 	keep(bad, false);
 	refused(__LINE__, "-p", 4, "features that are not known here; nothing "
 	    "was written", bad);
 	FSCK("-n", 0, "near copy at byte 196608: wrong checksum");
-	put_ro_mark(0);
+	put_hdrs(&hdr, false);
+	FSCK("-p", 1, "CLEAN: repaired\n");
+	/* Leaks do no harm there */
+	h = hdr;
+	h.ro_compat = ADVFS_W64(1ULL << 40);
+	put_hdrs(&h, true);
+	leaked();
+	keep(bad, false);
+	refused(__LINE__, "-p", 0, "not known here\nCLEAN: 1 leaks\n", bad);
+	refused(__LINE__, "-p --strict", 4, "NOT CLEAN: 1 leaks\n", bad);
+	put_hdrs(&hdr, true);
 	FSCK("-p", 1, "CLEAN: repaired\n");
 
 	/* A power cut at each write */
@@ -1550,6 +1582,80 @@ fsck(void)
 	free(bad);
 }
 
+/* A block that nothing uses, in each step-th area, up to max.  Returns how
+ * many. */
+static uint32_t
+leak_areas(uint32_t step, uint32_t max)
+{
+	const uint32_t bits = advfs5_group_blks(bs);
+	const uint8_t *b;
+	uint32_t n = 0;
+	uint64_t i;
+
+	for (i = 0; (i + 1U) * bits <= nblk && n < max; i += step) {
+		b = get(bitmap + i);
+		if (b[bits / 16U] != 0)
+			continue;
+		set_bits(i * bits + bits / 2U, 1, true, 0);
+		n++;
+	}
+	return n;
+}
+
+/* Is a volume with leaks right, but for them? */
+static bool
+only_leaks(void)
+{
+	return check() == ADVFS_E_OK && res.nerr == 0;
+}
+
+/* Many leaks, which take many commits and more than one level of sums */
+static void
+many_leaks(uint32_t kib, uint64_t size, uint32_t step, bool cut)
+{
+	char args[64], cmd[1024], text[128];
+	uint32_t k, n;
+	int rc;
+
+	resize(size);
+	snprintf(args, sizeof(args), "-x v5 -b %uk -l %um", kib,
+	    kib == 64U ? 32U : kib == 16U ? 8U : 2U);
+	MKFS(args, 0, "EXPERIMENTAL");
+	places();
+	n = leak_areas(step, UINT32_MAX);
+	CHECK(only_leaks() && res.nleak == n && res.nold > 0);
+	FSCK("-n", 0, "[OLD]");
+	snprintf(text, sizeof(text), "Freed %u areas that nothing used.\n"
+	    "The sums of the free space were corrected.\nCLEAN: repaired\n",
+	    n);
+	FSCK("-p", 1, text);
+	good(__LINE__);
+	FSCK("-p", 0, "CLEAN\n");
+	CHECK(run(REPLAY_PATH, "", "verify") == 0);
+
+	/* A commit of each size */
+	for (k = 1; cut && k < 70U; k++) {
+		CHECK(leak_areas(1, k) == k);
+		FSCK("-p", 1, "CLEAN: repaired\n");
+	}
+
+	/* A power cut at each write */
+	for (k = 1; cut && k < 100U; k++) {
+		CHECK(leak_areas(step, n) == n);
+		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
+		    FAULT_PATH, k, FSCK_PATH);
+		rc = run(cmd, "-p", "");
+		if (rc == 1)
+			break;
+		CHECK(rc == 99);
+		CHECK(only_leaks() && res.nleak <= n);
+		rc = run(FSCK_PATH, "-p", "");
+		CHECK(rc == 1 || rc == 0);
+		good(__LINE__);
+	}
+	CHECK(!cut || k == 36U);
+}
+
 /* ------------------------------------------------------------------ */
 /* Volumes                                                            */
 /* ------------------------------------------------------------------ */
@@ -1567,23 +1673,6 @@ volume(uint32_t kib, uint64_t size)
 	good(__LINE__);
 	CHECK(res.nfolder == 1 && res.nfile == 0 && res.nblk == nblk);
 	CHECK(!res.replay && !res.missing && !res.newer);
-}
-
-/* The header and its copies, with one change by the caller */
-static void
-put_hdrs(const advfs5_hdr_t *h, bool copies)
-{
-	const uint64_t pos[] = { ADVFS5_HDR_POS, ADVFS5_HDR_NEAR_POS,
-	    ADVFS_R64(h->far_pos) };
-	advfs5_hdr_t t = *h;
-	uint32_t i;
-
-	for (i = 0; i < (copies ? 3U : 1U); i++) {
-		t.pos = ADVFS_W64(pos[i]);
-		advfs5_hdr_seal(&t);
-		CHECK(pwrite(fd, &t, sizeof(t), (off_t)pos[i]) ==
-		    (ssize_t)sizeof(t));
-	}
 }
 
 /* Damage that is only in the header */
@@ -1729,6 +1818,148 @@ old_disk(void)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* Two volumes                                                        */
+/* ------------------------------------------------------------------ */
+
+/* Give block blk of a new volume to file n of the metadata of volume 2 */
+static void
+to_vol2(uint64_t blk, uint32_t n, const uint8_t uuid[16])
+{
+	uint8_t *p = get(blk);
+	advfs5_blk_t *b = (advfs5_blk_t *)(void *)p - 1;
+
+	memcpy(b->meta_uuid, uuid, 16);
+	b->file = ADVFS_W64(ADVFS5_FIXED_FILE(2, n));
+	put(blk, p);
+}
+
+/* No program can add a volume yet, so make one from what mkfs writes.  Only
+ * its metadata stays. */
+static void
+make_vol2(const advfs5_hdr_t *one)
+{
+	static const uint8_t none[sizeof(advfs5_cell_t)];
+	const uint32_t per = advfs5_cells_per_blk(bs);
+	const uint64_t log = ADVFS_R64(hdr.log_blk);
+	const uint64_t log_cnt = ADVFS_R64(hdr.log_blk_cnt);
+	advfs5_extent_t *e;
+	advfs5_volume_t *r;
+	advfs5_cell_t *c;
+	uint32_t i, k;
+
+	vol = 2;
+	for (i = 0; i < 3U; i++)
+		to_vol2(cells + i, ADVFS5_FIXED_CELLS, one->meta_uuid);
+	to_vol2(summary, ADVFS5_FIXED_SUMMARY, one->meta_uuid);
+	to_vol2(summary + 1U, ADVFS5_FIXED_SUMMARY, one->meta_uuid);
+	to_vol2(bitmap, ADVFS5_FIXED_BITMAP, one->meta_uuid);
+	c = get(cells + 2U);
+	for (i = 0; i < per; i++)
+		memcpy(&c[i], none, sizeof(none));
+	put(cells + 2U, c);
+
+	c = get(cells + 1U);
+	for (i = 0; i < ADVFS5_FIXED_COUNT; i++) {
+		if (i == ADVFS5_FIXED_WORK || i > ADVFS5_FIXED_VOLUME ||
+		    i == ADVFS5_FIXED_FILESETS) {
+			memcpy(&c[i], none, sizeof(none));
+			continue;
+		}
+		c[i].file = ADVFS_W64(ADVFS5_FIXED_FILE(2, i));
+		if (i == ADVFS5_FIXED_VOLUME)
+			continue;
+		e = find(&c[i], ADVFS5_CR_EXTENTS);
+		for (k = 0; k < 4U && (void *)&e[k] < (void *)(c[i].recs +
+		    ADVFS_R16(c[i].used)); k++) {
+			if ((ADVFS_R64(e[k].at) & ADVFS5_EXT_HOLE) == 0 &&
+			    ADVFS_R64(e[k].at) >> 52 == 1U)
+				e[k].at = ADVFS_W64(ADVFS_R64(e[k].at) +
+				    (1ULL << 52));
+		}
+	}
+	r = find(&c[ADVFS5_FIXED_VOLUME], ADVFS5_CR_VOLUME);
+	r->vd_index = ADVFS_W16(2);
+	r->member = ADVFS_W64(2ULL);
+	put_fixed(c);
+
+	set_bits(filesets, 5, false, 0);	/* with the root folder */
+	set_bits(log, (uint32_t)log_cnt, false, 0);
+	memcpy(hdr.meta_uuid, one->meta_uuid, 16);
+	memcpy(hdr.uuid, one->uuid, 16);
+	memcpy(hdr.hash_seed, one->hash_seed, 16);
+	hdr.vd_index = ADVFS_W16(2);
+	hdr.member = ADVFS_W64(2ULL);
+	hdr.log_blk = hdr.log_blk_cnt = 0;
+	put_hdrs(&hdr, true);
+	hdr.pos = ADVFS_W64((uint64_t)ADVFS5_HDR_POS);
+	advfs5_hdr_seal(&hdr);
+}
+
+static void
+two_volumes(uint32_t kib)
+{
+	char two[] = "/tmp/test_mkfs5.XXXXXX", args[256];
+	const int fd1 = fd, fd2 = mkstemp(two);
+	/* So that each bitmap has one block */
+	const uint64_t size = (kib == 4U ? 64U : 128U) * MIB;
+	const uint64_t at = 900;	/* free on both */
+	advfs5_hdr_t one;
+	uint8_t was[8], *p;
+
+	CHECK(fd2 >= 0);
+	volume(kib, size);
+	one = hdr;
+	in_table();
+	snprintf(args, sizeof(args), "cp --sparse=always %s %s", path, two);
+	CHECK(system(args) == 0);
+	/* The second one is made at path as well, and then they change */
+	volume(kib, size);
+	make_vol2(&one);
+	snprintf(args, sizeof(args), "t=$(mktemp) && cp --sparse=always %s $t "
+	    "&& cp --sparse=always %s %s && cp --sparse=always $t %s && "
+	    "rm $t", path, two, path, two);
+	CHECK(system(args) == 0);
+
+	CHECK(run(FSCK_PATH, "-n", "") == 8 &&
+	    strstr(out, "INCOMPLETE") != NULL);
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
+	    "blocks in use\nCLEAN\n");
+	expect(__LINE__, run(ADVFSDB_PATH, "", "verify"), 1, "missing");
+
+	/* A leak on the second one */
+	fd = fd2;
+	set_bits(at, 3, true, 0);
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 0, "volume 2: blocks "
+	    "900-902");
+	expect(__LINE__, run(FSCK_PATH, "-p", two), 1, "Freed 1 areas");
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
+	    "blocks in use\nCLEAN\n");
+
+	/* The bitmap of volume 2 moves to volume 1, and its old block is a
+	 * leak. What the repair writes may not go to block 900 of volume 2. */
+	p = get(bitmap);
+	vol = 1;
+	fd = fd1;
+	put(at, p);
+	set_bits(at, 1, true, 0);
+	vol = 2;
+	fd = fd2;
+	IN_FIXED(ADVFS5_FIXED_BITMAP, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[0].at = ADVFS_W64(advfs5_addr(1, at)));
+	CHECK(pwrite(fd, "precious", 8, (off_t)(at * bs)) == 8);
+	expect(__LINE__, run(FSCK_PATH, "-p", two), 1, "Freed 1 areas");
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
+	    "blocks in use\nCLEAN\n");
+	CHECK(pread(fd, was, 8, (off_t)(at * bs)) == 8 &&
+	    memcmp(was, "precious", 8) == 0);
+
+	vol = 1;
+	fd = fd1;
+	close(fd2);
+	(void)unlink(two);
+}
+
 static void
 sizes(void)
 {
@@ -1809,6 +2040,12 @@ main(void)
 		show();
 		fsck();
 	}
+	for (i = 0; i < 3U; i++)
+		two_volumes(kib[i]);
+	many_leaks(4, 64U * (MIB << 10), 1, false);
+	many_leaks(4, 64U * (MIB << 10), 90, true);
+	many_leaks(16, 6U * (MIB << 20), 7, false);
+	many_leaks(64, 100U * (MIB << 20), 50, false);
 	(void)unlink(path);
 	printf("test_mkfs5: %d failed\n", nfail);
 	return nfail != 0;
