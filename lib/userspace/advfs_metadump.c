@@ -27,9 +27,19 @@
 /* Kinds of blocks.  Of several the highest counts. */
 enum {
 	K_NONE, K_TARGET, K_DIR, K_LOG, K_SBM, K_TAGDIR, K_BMT, K_SUPER,
-	K_MASK = 0x7f,
+	K_MASK = 0x3f,
+	K_BAD = 0x40,		/* does not look like a K_SBM or K_TAGDIR */
 	K_DATA = 0x80		/* also part of a regular file */
 };
+
+/*
+ * Nothing in a page of the storage bitmap says that it is one, so it is
+ * compared with the blocks that are known to be in use.  Lost files make long
+ * runs of wrong bits, but only few words that are neither all 0 nor all 1.
+ */
+#define SBM_WRONG_MAX	16U
+
+#define TARGET_MAX	4096U	/* a symlink and its NUL: PATH_MAX of Linux */
 
 struct md {
 	advfs_dom_t	*dom;
@@ -197,41 +207,78 @@ target_page(const struct md *md, uint8_t *pg)
 }
 
 /* The first record of an extended attribute.  The rest of a long value is in
- * data records. */
+ * data records.  The lengths in it can be damaged, so a name ends at its first
+ * NUL, and only the value of an ACL stays, which has only numbers. */
 static void
 prop_head(const struct md *md, uint8_t *rec, uint32_t len)
 {
-	static const char user[] = "user.", acl[] = "system.posix_acl_",
-	    sec[] = "security.";
+	static const char *const plain[] = { "user.", "security." };
+	static const char *const acl[] = { "system.posix_acl_access",
+	    "system.posix_acl_default" };
 	const uint32_t room = len - (uint32_t)sizeof(advfs_pl_head_t);
 	uint8_t *name = rec + sizeof(advfs_pl_head_t);
 	advfs_pl_head_t h;
-	uint32_t n;
+	uint32_t n, max, val, i;
+	size_t k;
 
 	memcpy(&h, rec, sizeof(h));
-	n = ADVFS_R32(h.namelen);
-	if (n > room)
-		n = room;
-	while (n > 0 && name[n - 1U] == '\0')
-		n--;
-	/* An ACL has only numbers */
-	if (n >= sizeof(acl) - 1U && memcmp(name, acl, sizeof(acl) - 1U) == 0)
+	max = ADVFS_R32(h.namelen);
+	if (max > room)
+		max = room;
+	for (n = 0; n < max && name[n] != '\0'; n++)
+		;
+	for (i = 0; i < 2U; i++) {
+		k = strlen(acl[i]);
+		if (n != k || memcmp(name, acl[i], k) != 0)
+			continue;
+		val = (n + 8U) & ~7U;
+		if (val > room)
+			val = room;
+		memset(name + n, 0, val - n);
+		if (ADVFS_R32(h.valuelen) < room - val) {
+			val += ADVFS_R32(h.valuelen);
+			memset(name + val, 0, room - val);
+		}
 		return;
+	}
 	memset(name + n, 0, room - n);
-	if (n >= sizeof(sec) - 1U && memcmp(name, sec, sizeof(sec) - 1U) == 0)
-		return;
-	if (n >= sizeof(user) - 1U &&
-	    memcmp(name, user, sizeof(user) - 1U) == 0) {
-		name += sizeof(user) - 1U;
-		n -= (uint32_t)sizeof(user) - 1U;
+	for (i = 0; i < sizeof(plain) / sizeof(plain[0]); i++) {
+		k = strlen(plain[i]);
+		if (n >= k && memcmp(name, plain[i], k) == 0) {
+			name += k;
+			n -= (uint32_t)k;
+			break;
+		}
 	}
 	scramble(md, name, n);
+}
+
+/* The size of a record that has only numbers, or 0 */
+static uint32_t
+rec_size(uint32_t type)
+{
+	switch (type) {
+	case ADVFS_BSR_XTNTS:
+		return (uint32_t)sizeof(advfs_extent_rec_t);
+	case ADVFS_BSR_VD_ATTR:
+		return (uint32_t)sizeof(advfs_vol_attr_t);
+	case ADVFS_BSR_DMN_ATTR:
+		return (uint32_t)sizeof(advfs_domain_attr_t);
+	case ADVFS_BSR_XTRA_XTNTS:
+		return (uint32_t)sizeof(advfs_xtra_xt_t);
+	case ADVFS_BSR_DMN_MATTR:
+		return (uint32_t)sizeof(advfs_domain_mattr_t);
+	case ADVFS_BMTR_FS_STAT:
+		return (uint32_t)sizeof(advfs_fs_stat_t);
+	default:
+		return 0;
+	}
 }
 
 static void
 mcell(const struct md *md, advfs_mcell_t *mc)
 {
-	uint32_t off = 0, len;
+	uint32_t off = 0, len, n;
 	advfs_mcell_rec_t hdr;
 	uint8_t *rec;
 
@@ -245,20 +292,13 @@ mcell(const struct md *md, advfs_mcell_t *mc)
 		rec = mc->bsMR0 + off + sizeof(hdr);
 		len = hdr.bCnt - (uint32_t)sizeof(hdr);
 		switch (hdr.type) {
-		case ADVFS_BSR_XTNTS:
-		case ADVFS_BSR_ATTR:
-		case ADVFS_BSR_VD_ATTR:
-		case ADVFS_BSR_DMN_ATTR:
-		case ADVFS_BSR_XTRA_XTNTS:
-		case ADVFS_BSR_DMN_MATTR:
-		case ADVFS_BMTR_FS_STAT:
-			break;
 		case ADVFS_BSR_BFS_ATTR:
 			if (len >= sizeof(advfs_fileset_entry_t)) {
 				rec += offsetof(advfs_fileset_entry_t, setName);
 				for (len = 0; len < ADVFS_BFS_NAME_SZ &&
 				    rec[len] != '\0'; len++)
 					;
+				memset(rec + len, 0, ADVFS_BFS_NAME_SZ - len);
 				if (len != 7U || memcmp(rec, "default", 7) != 0)
 					scramble(md, rec, len);
 				break;
@@ -277,7 +317,11 @@ mcell(const struct md *md, advfs_mcell_t *mc)
 				    len - sizeof(advfs_pl_data_t));
 			break;
 		default:
-			memset(rec, 0, len);
+			/* What is behind the numbers can be anything */
+			n = rec_size(hdr.type);
+			if (n > len)
+				n = 0;
+			memset(rec + n, 0, len - n);
 			break;
 		}
 		len = hdr.bCnt;
@@ -299,8 +343,17 @@ page_ok(uint32_t kind, const uint8_t *pg)
 	const advfs_tdir_pg_t *td = (const void *)pg;
 	uint32_t magic;
 
+	/* These can have pages that were never used */
+	if (((kind & K_MASK) == K_SBM || (kind & K_MASK) == K_TAGDIR ||
+	    (kind & K_MASK) == K_LOG) && memcmp(pg, zero, sizeof(zero)) == 0)
+		return true;
 	if (kind & K_DATA)
 		return false;
+	if (kind & K_BAD) {
+		kind &= K_MASK;
+		if (kind == K_SBM || kind == K_TAGDIR)
+			return false;
+	}
 	switch (kind) {
 	case K_BMT:
 		return advfs_bmt_page_validate((const void *)pg) ==
@@ -314,15 +367,53 @@ page_ok(uint32_t kind, const uint8_t *pg)
 		return dir_ok(pg);
 	case K_LOG:
 		return advfs_log_header_validate((const void *)pg) ==
-		    ADVFS_E_OK || memcmp(pg, zero, sizeof(zero)) == 0;
+		    ADVFS_E_OK;
 	default:
-		return true;		/* nothing to check it by */
+		return true;		/* checked when it was marked */
+	}
+}
+
+/* The superblock without what is between and behind its parts */
+static void
+super_page(uint8_t *pg, uint32_t vd)
+{
+	const uint32_t max = (MSFS_MAGIC_OFFSET - ADVFS_VOL_MEMBER_TBL_OFF) /
+	    (uint32_t)sizeof(advfs_vol_member_t);
+	uint32_t i, off = ADVFS_VOL_MEMBER_TBL_OFF, num;
+
+	/* The first volume has all of them, the others only their own */
+	for (i = 0; i < max; i++, off += (uint32_t)sizeof(advfs_vol_member_t)) {
+		memcpy(&num, pg + off, sizeof(num));
+		if (ADVFS_R32(num) != (i == 0 ? vd : i + 1U))
+			memset(pg + off, 0, sizeof(advfs_vol_member_t));
+	}
+	memset(pg + off, 0, MSFS_MAGIC_OFFSET - off);
+	off = MSFS_MAGIC_OFFSET + 4U;
+	memset(pg + off, 0, ADVFS_PGSZ - off);
+}
+
+/* Slots that are not in use only have a sequence number and the next one */
+static void
+tagdir_page(uint8_t *pg)
+{
+	advfs_tdir_pg_t *td = (void *)pg;
+	uint32_t i;
+
+	td->tpPgHdr._pad = 0;
+	i = ADVFS_R32(td->tpPgHdr.currPage) == 0 ? 1 : 0;	/* the anchor */
+	for (; i < ADVFS_TD_TAGS_PG; i++) {
+		if (ADVFS_R16(td->tMapA[i].u.inuse.seqNo) & ADVFS_TD_IN_USE)
+			continue;
+		td->tMapA[i].u.free_slot._pad = 0;
+		if (ADVFS_R32(td->tMapA[i].u.free_slot.nextFreeMap) >
+		    ADVFS_TD_TAGS_PG)
+			td->tMapA[i].u.free_slot.nextFreeMap = 0;
 	}
 }
 
 /* Take the names out of a page */
 static void
-page_scramble(const struct md *md, uint32_t kind, uint8_t *pg)
+page_scramble(const struct md *md, uint32_t vd, uint32_t kind, uint8_t *pg)
 {
 	advfs_bmt_page_t *bmt = (void *)pg;
 	uint32_t i;
@@ -334,6 +425,10 @@ page_scramble(const struct md *md, uint32_t kind, uint8_t *pg)
 		dir_page(md, pg);
 	} else if (kind == K_TARGET) {
 		target_page(md, pg);
+	} else if (kind == K_TAGDIR) {
+		tagdir_page(pg);
+	} else if (kind == K_SUPER) {
+		super_page(pg, vd);
 	}
 }
 
@@ -350,10 +445,10 @@ mark(struct md *md, uint32_t vd, uint32_t blk, uint32_t cnt, uint32_t kind)
 	if (cnt > v->pgs - blk)
 		cnt = v->pgs - blk;
 	for (k = md->kind[v - md->dom->vol] + blk; cnt > 0; cnt--, k++) {
-		if (kind == K_DATA)
-			*k |= K_DATA;
+		if (kind == K_DATA || kind == K_BAD)
+			*k |= (uint8_t)kind;
 		else if ((*k & K_MASK) < kind)
-			*k = (uint8_t)((*k & K_DATA) | kind);
+			*k = (uint8_t)((*k & ~K_MASK) | kind);
 	}
 }
 
@@ -369,6 +464,106 @@ mark_map(struct md *md, const advfs_map_t *map, uint32_t kind)
 	}
 }
 
+/* The pages of the tag directory, which have their number */
+static void
+mark_tagdir(struct md *md, const advfs_map_t *map)
+{
+	uint8_t page[ADVFS_PGSZ];
+	const advfs_tdir_pg_t *td = (const void *)page;
+	const advfs_run_t *r;
+	uint32_t i, k;
+
+	mark_map(md, map, K_TAGDIR);
+	for (i = 0; i < map->nrun; i++) {
+		r = &map->run[i];
+		for (k = 0; k < r->cnt && r->blk != ADVFS_XTNT_TERM; k++) {
+			if (advfs_dom_read(md->dom, r->vd, r->blk + k, page) ==
+			    ADVFS_E_OK && ADVFS_R32(td->tpPgHdr.currPage) !=
+			    r->page + k)
+				mark(md, r->vd, r->blk + k, 1, K_BAD);
+		}
+	}
+}
+
+/* The words of a bitmap page that are not what the kinds of the blocks say */
+static uint32_t
+sbm_wrong(const uint8_t *kind, uint32_t pgs, uint64_t first,
+    const advfs_sbm_page_t *pg)
+{
+	uint32_t i, k, w, n = 0;
+	uint64_t b;
+
+	for (i = 0; i < ADVFS_SBM_WORDS; i++) {
+		w = ADVFS_R32(pg->map[i]);
+		b = first + (uint64_t)i * 32U;
+		if (w == 0 || w == UINT32_MAX)
+			continue;
+		if (b >= pgs) {
+			n++;
+			continue;
+		}
+		for (k = 0; k < 32U && b + k < pgs; k++) {
+			if ((w >> k & 1U) != (b + k <= MSFS_RESERVED_BLKS ||
+			    (kind[b + k] & (K_MASK | K_DATA)) != 0)) {
+				n++;
+				break;
+			}
+		}
+	}
+	return n;
+}
+
+/* The pages of the storage bitmaps, when all other blocks are marked */
+static void
+mark_sbm(struct md *md)
+{
+	const advfs_volume_t *v;
+	const advfs_run_t *r;
+	advfs_sbm_page_t pg;
+	uint32_t i, j, k;
+	uint64_t first;
+
+	for (i = 0; i < md->dom->nvol; i++) {
+		v = &md->dom->vol[i];
+		for (j = 0; j < v->rsv[ADVFS_RSV_SBM].nrun; j++) {
+			r = &v->rsv[ADVFS_RSV_SBM].run[j];
+			for (k = 0; k < r->cnt && r->blk != ADVFS_XTNT_TERM;
+			    k++) {
+				first = (uint64_t)(r->page + k) *
+				    ADVFS_SBM_BITS;
+				if (first < v->pgs && (advfs_dom_read(md->dom,
+				    r->vd, r->blk + k, &pg) != ADVFS_E_OK ||
+				    sbm_wrong(md->kind[i], v->pgs, first,
+				    &pg) <= SBM_WRONG_MAX))
+					continue;
+				mark(md, r->vd, r->blk + k, 1, K_BAD);
+			}
+		}
+	}
+}
+
+/* Whether a file is a symlink as the module writes it: one page with the
+ * target, and zeros behind it.  The type can be damaged, and a small file looks
+ * the same.  But most have lines. */
+static bool
+target_ok(const struct md *md, const advfs_file_t *f, uint32_t *vd,
+    uint32_t *blk)
+{
+	uint8_t page[ADVFS_PGSZ];
+	uint32_t i, n;
+
+	if (f->attr.size == 0 || f->attr.size >= TARGET_MAX ||
+	    f->map.npages != 1 || !advfs_map_find(&f->map, 0, vd, blk) ||
+	    advfs_dom_read(md->dom, *vd, *blk, page) != ADVFS_E_OK)
+		return false;
+	n = (uint32_t)f->attr.size;
+	for (i = 0; i < ADVFS_PGSZ; i++) {
+		if (i < n ? page[i] < ' ' || page[i] == 127 : page[i] != 0)
+			return false;
+	}
+	return true;
+}
+
 static void
 mark_file(struct md *md, const advfs_cell_ref_t *c)
 {
@@ -382,8 +577,12 @@ mark_file(struct md *md, const advfs_cell_ref_t *c)
 	if (type == S_IFDIR) {
 		mark_map(md, &f.map, K_DIR);
 	} else if (type == S_IFLNK) {
-		if (advfs_map_find(&f.map, 0, &vd, &blk))
+		if (target_ok(md, &f, &vd, &blk)) {
 			mark(md, vd, blk, 1, K_TARGET);
+		} else if (f.map.nblks > 0) {
+			mark_map(md, &f.map, K_DATA);
+			md->nleft++;
+		}
 	} else if (type == 0 && advfs_map_find(&f.map, 0, &vd, &blk) &&
 	    advfs_dom_read(md->dom, vd, blk, page) == ADVFS_E_OK &&
 	    dir_ok(page)) {
@@ -412,7 +611,9 @@ mark_all(struct md *md)
 		mark(md, v->vd, MSFS_FAKE_SB_BLK, 1, K_SUPER);
 		mark(md, v->vd, MSFS_RESERVED_BLKS, 1, K_BMT);
 		for (k = 0; k < ADVFS_NRSV; k++) {
-			if (kinds[k] != K_NONE)
+			if (k == ADVFS_RSV_TAGDIR)
+				mark_tagdir(md, &v->rsv[k]);
+			else if (kinds[k] != K_NONE)
 				mark_map(md, &v->rsv[k], kinds[k]);
 		}
 		c.vd = v->vd;
@@ -431,6 +632,55 @@ mark_all(struct md *md)
 			}
 		}
 	}
+}
+
+/*
+ * The blocks that are marked now, and the bitmap as it will be with the changes
+ * in the journal: a bitmap that is copied together with its journal does not
+ * have them yet.
+ */
+static int
+mark_blocks(struct md *md)
+{
+	advfs_replay_t rr;
+	advfs_jrnl_t j;
+	uint32_t i, k;
+	FILE *null;
+
+	if (!md->scramble) {
+		null = fopen("/dev/null", "w");
+		if (null == NULL) {
+			fprintf(stderr, "/dev/null: %s\n", strerror(errno));
+			return ADVFS_E_IO;
+		}
+		memset(&rr, 0, sizeof(rr));
+		if (advfs_jrnl_load(md->dom, &j, false) == ADVFS_E_OK &&
+		    !j.clean && advfs_jrnl_replay(md->dom, &j, 0, &rr, null) !=
+		    ADVFS_E_OK && !rr.rest)
+			advfs_dom_discard(md->dom);
+		advfs_jrnl_free(&j);
+		fclose(null);
+		advfs_dom_load(md->dom);
+	}
+	mark_all(md);
+	mark_sbm(md);
+	if (md->scramble)
+		return ADVFS_E_OK;
+	/* Which pages of the bitmap are bad is all that stays */
+	for (i = 0; i < md->dom->nvol; i++) {
+		for (k = 0; k < md->dom->vol[i].pgs; k++) {
+			if ((md->kind[i][k] & (K_MASK | K_BAD)) !=
+			    (K_SBM | K_BAD))
+				md->kind[i][k] = 0;
+			else
+				md->kind[i][k] = K_BAD;
+		}
+	}
+	md->nleft = 0;
+	advfs_dom_discard(md->dom);
+	advfs_dom_load(md->dom);
+	mark_all(md);
+	return ADVFS_E_OK;
 }
 
 static int
@@ -483,7 +733,7 @@ write_vol(struct md *md, uint32_t i, const char *out)
 			continue;
 		}
 		if (md->scramble)
-			page_scramble(md, kind, page);
+			page_scramble(md, v->vd, kind & K_MASK, page);
 		if (write_page(fd, blk, page) != 0)
 			goto error;
 		npages++;
@@ -583,7 +833,9 @@ advfs_metadump(advfs_dom_t *dom, char *const out[], bool scrambled, FILE *log)
 		rc = ADVFS_E_NOMEM;
 		goto out;
 	}
-	mark_all(&md);
+	rc = mark_blocks(&md);
+	if (rc != ADVFS_E_OK)
+		goto out;
 	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
 		rc = write_vol(&md, i, out[i]);
 	/* Only the ones made here: the last one has removed its own */
