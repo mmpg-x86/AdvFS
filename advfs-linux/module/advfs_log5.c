@@ -27,8 +27,12 @@
 #ifndef PLACE_BLOCKS			/* the simulator has fewer */
 #define PLACE_BLOCKS	128U		/* written with one hold of the lock */
 #endif
+#ifndef FIRST_BYTE
+#define FIRST_BYTE	ADVFS5_RESERVED	/* that can have metadata */
+#endif
 #define MAX_LIVE	(1U << 15)	/* segments in the ring */
 #define READ_PAGES	32U		/* at a time, for the scan */
+#define LOG_MAX		(1ULL << 30)	/* bytes, mkfs makes none larger */
 
 /* A block that is in the log, or in the open batch. The buffer has a reference
  * and leads here with b_private. */
@@ -105,7 +109,12 @@ static int log5_rw(struct advfs_log5 *l, uint64_t off, void *buf, size_t len,
 
 static int log5_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
-	int err = log5_rw(ctx, off, buf, len, REQ_OP_READ | REQ_META);
+	int err;
+
+	/* The mount reads all of the journal */
+	if (fatal_signal_pending(current))
+		return -EINTR;
+	err = log5_rw(ctx, off, buf, len, REQ_OP_READ | REQ_META);
 
 	/* BLK_STS_MEDIUM. A device with only -EIO for everything does not tell
 	 * enough. */
@@ -710,14 +719,23 @@ static void log5_tail_work(struct work_struct *work)
 
 int advfs_log5_reclaim(struct advfs_log5 *l)
 {
+	uint64_t seq;
 	int err;
 
 	mutex_lock(&l->tail_lock);
 	mutex_lock(&l->lock);
 	err = log5_write_batch(l);
-	mutex_unlock(&l->lock);
-	if (!err)
+	seq = l->run.next_seq - 1;
+	/* A block that others change at the same time can hold the tail. Its
+	 * next change is whole then, so this ends. */
+	while (!err && l->run.tail_seq < seq) {
+		mutex_unlock(&l->lock);
 		err = log5_checkpoint(l, true);
+		mutex_lock(&l->lock);
+		if (!err && l->run.tail_seq < seq)
+			err = log5_write_batch(l);
+	}
+	mutex_unlock(&l->lock);
 	mutex_unlock(&l->tail_lock);
 	return err;
 }
@@ -909,7 +927,8 @@ struct log5_replay_blk {
 struct log5_replay {
 	struct advfs_log5	*log;
 	struct list_head	blks;
-	bool			no_memory;
+	uint64_t		room;		/* for so many blocks */
+	int			err;
 };
 
 static struct advfs5_log_blk *log5_replay_get(void *ctx, uint32_t vd,
@@ -926,9 +945,18 @@ static struct advfs5_log_blk *log5_replay_get(void *ctx, uint32_t vd,
 	if (!vol || !vol->bdev ||
 	    blk >= div_u64(bdev_nr_bytes(vol->bdev), l->blk_size))
 		return NULL;
+	/* Nothing that is in the journal is there */
+	if (blk < FIRST_BYTE / l->blk_size || (vol == l->vol &&
+	    blk >= div_u64(l->start, l->blk_size) &&
+	    blk < DIV_ROUND_UP_ULL(l->end, l->blk_size)))
+		return NULL;
+	if (fatal_signal_pending(current)) {
+		rp->err = -EINTR;
+		return NULL;
+	}
 	bh = __getblk(vol->bdev, blk, l->blk_size);
 	if (!bh) {
-		rp->no_memory = true;
+		rp->err = -ENOMEM;
 		return NULL;
 	}
 	r = bh->b_private;
@@ -936,15 +964,16 @@ static struct advfs5_log_blk *log5_replay_get(void *ctx, uint32_t vd,
 		brelse(bh);
 		return &r->b;
 	}
-	r = kzalloc(sizeof(*r), GFP_KERNEL);
+	r = rp->room ? kzalloc(sizeof(*r), GFP_KERNEL) : NULL;
 	if (r)
 		r->b.data = kmalloc(l->blk_size, GFP_KERNEL);
 	if (!r || !r->b.data) {
-		rp->no_memory = true;
+		rp->err = -ENOMEM;
 		kfree(r);
 		brelse(bh);
 		return NULL;
 	}
+	rp->room--;
 	r->log = l;
 	r->bh = bh;
 	bh->b_private = r;
@@ -1061,7 +1090,9 @@ static unsigned long long log5_page_at(const struct advfs_log5 *l,
 
 static int log5_recover(struct advfs_log5 *l, struct advfs5_log_geo *g)
 {
-	struct log5_replay rp = { .log = l };
+	/* Each block is in memory twice, and takes at most half of it */
+	struct log5_replay rp = { .log = l, .room = div_u64((uint64_t)
+	    totalram_pages() << PAGE_SHIFT, 4 * l->blk_size) };
 	struct advfs5_log_io io = { .read = log5_read, .ctx = l,
 		.buf_pages = READ_PAGES };
 	struct advfs5_log_scan scan;
@@ -1090,8 +1121,11 @@ static int log5_recover(struct advfs_log5 *l, struct advfs5_log_geo *g)
 	if (state != ADVFS5_LOG_OK) {
 		scan.bad_page = io.bad_page;
 		log5_replay_end(l, &rp, false);
-		if (rp.no_memory) {
-			err = -ENOMEM;
+		if (rp.err) {
+			err = rp.err;
+			if (err == -ENOMEM)
+				pr_err("not enough memory for what is in the journal\n",
+				    l->sbi->sb->s_id);
 			goto out;
 		}
 		goto bad;
@@ -1124,6 +1158,10 @@ static int log5_recover(struct advfs_log5 *l, struct advfs5_log_geo *g)
 	goto out;
 
 bad:
+	if (io.error == -EINTR) {
+		err = -EINTR;
+		goto out;
+	}
 	if (io.error) {
 		/* That can be over the next time, so there is nothing to
 		 * repair */
@@ -1233,6 +1271,7 @@ int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
 	l->sbi = sbi;
 	l->vol = vol;
 	l->start = start;
+	l->end = start + len;
 	l->blk_size = blk_size;
 	l->read_only = read_only;
 	mutex_init(&l->lock);
@@ -1252,10 +1291,20 @@ int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
 		    sbi->sb->s_id);
 		return -EUCLEAN;
 	}
+	/* A mount can have all of it in memory */
+	if (len > LOG_MAX) {
+		pr_err("the journal has %llu MiB, and more than %llu are not supported\n",
+		    sbi->sb->s_id, (unsigned long long)len >> 20,
+		    LOG_MAX >> 20);
+		return -EFBIG;
+	}
 	memcpy(g.uuid, uuid, sizeof(g.uuid));
 	len /= ADVFS5_LOG_PGSZ;
-	if (len < 6ULL * g.unit || len > 0x7FFFFFFF)
+	if (len < 6ULL * g.unit) {
+		pr_err("the journal has only %llu pages, run fsck\n",
+		    sbi->sb->s_id, (unsigned long long)len);
 		return -EUCLEAN;
+	}
 	g.ring = (uint32_t)len - 2 * g.unit;
 	if (bdev_logical_block_size(vol->bdev) > ADVFS5_LOG_PGSZ) {
 		pr_err("the journal has pages of %u bytes, but the device has sectors of %u\n",

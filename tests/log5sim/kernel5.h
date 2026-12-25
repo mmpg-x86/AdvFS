@@ -35,6 +35,11 @@ typedef uint32_t blk_opf_t;
 #define max(a, b)		((a) > (b) ? (a) : (b))
 #define clamp(v, l, h)		min(max(v, l), h)
 #define div_u64(a, b)		((uint64_t)(a) / (b))
+#define DIV_ROUND_UP_ULL(a, b)	(((uint64_t)(a) + (b) - 1) / (b))
+#define PAGE_SHIFT		12
+#define totalram_pages()	(1UL << 20)
+#define current			0
+#define fatal_signal_pending(p)	((p) != 0)
 
 static inline uint32_t roundup_pow_of_two(uint32_t v)
 {
