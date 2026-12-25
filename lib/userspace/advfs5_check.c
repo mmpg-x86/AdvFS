@@ -25,6 +25,7 @@
 
 #define MAX_LINES	1000U	/* more errors are only counted */
 #define SEEN		0x80U	/* a file has this cell */
+#define UNREAD		0x40U	/* its block is damaged, or it is */
 
 /* An entry of a folder */
 struct place {
@@ -74,6 +75,13 @@ struct work {
 	uint32_t	 off;
 };
 
+/* A good first cell, and whose it is */
+struct owned {
+	uint64_t	 fileset, file;
+	uint32_t	 reuse;
+	uint64_t	 addr;
+};
+
 struct fileset {
 	uint64_t	 num;
 	struct file	*file;
@@ -95,7 +103,11 @@ struct check {
 							 * that is missing */
 	uint8_t		*used[ADVFS5_MAX_VD + 1];	/* bits */
 	uint8_t		*trees[ADVFS5_MAX_VD + 1];	/* by area */
-	uint8_t		*cell[ADVFS5_MAX_VD + 1];	/* kind and SEEN */
+	uint8_t		*cell[ADVFS5_MAX_VD + 1];	/* kind and SEEN, or
+							 * UNREAD */
+	struct owned	*first;		/* in the order of owned_cmp() */
+	size_t		 nfirst, first_alloc;
+	bool		 unread;	/* there can be more of them */
 	struct work	*work;
 	size_t		 nwork;
 	uint8_t		*buf;		/* one block */
@@ -550,6 +562,63 @@ meta_file(struct check *ck, const advfs5_cell_t *c, uint64_t addr,
 /* Cells                                                              */
 /* ------------------------------------------------------------------ */
 
+static int
+owned_cmp(const void *pa, const void *pb)
+{
+	const struct owned *a = pa, *b = pb;
+
+	if (a->fileset != b->fileset)
+		return a->fileset < b->fileset ? -1 : 1;
+	if (a->file != b->file)
+		return a->file < b->file ? -1 : 1;
+	if (a->reuse != b->reuse)
+		return a->reuse < b->reuse ? -1 : 1;
+	return a->addr < b->addr ? -1 : a->addr > b->addr;
+}
+
+static bool
+add_first(struct check *ck, const advfs5_cell_t *c, uint64_t addr)
+{
+	struct owned *o;
+	size_t n;
+
+	if (ck->nfirst == ck->first_alloc) {
+		n = 2U * ck->first_alloc + 256U;
+		o = realloc(ck->first, n * sizeof(*o));
+		if (o == NULL)
+			return false;
+		ck->first = o;
+		ck->first_alloc = n;
+	}
+	o = &ck->first[ck->nfirst++];
+	o->fileset = ADVFS_R64(c->fileset);
+	o->file = ADVFS_R64(c->file);
+	o->reuse = ADVFS_R32(c->reuse);
+	o->addr = addr;
+	return true;
+}
+
+/* The first cells of a file with this number, *n of them.  The last one has the
+ * highest counter. */
+static const struct owned *
+find_first(const struct check *ck, uint64_t fileset, uint64_t file, size_t *n)
+{
+	const struct owned want = { .fileset = fileset, .file = file };
+	size_t lo = 0, hi = ck->nfirst, mid;
+
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2U;
+		if (owned_cmp(&ck->first[mid], &want) < 0)
+			lo = mid + 1U;
+		else
+			hi = mid;
+	}
+	for (*n = 0; lo + *n < ck->nfirst && ck->first[lo + *n].fileset ==
+	    fileset && ck->first[lo + *n].file == file; )
+		++*n;
+	return &ck->first[lo];
+}
+
 /* All cells of a volume, for themselves */
 static void
 check_cells(struct check *ck, uint32_t vd)
@@ -580,8 +649,13 @@ check_cells(struct check *ck, uint32_t vd)
 		return;
 	}
 	for (pos = 0; pos < map->end; pos++) {
-		if (!group_block(ck, &g, map, &owner, pos, ADVFS5_BLK_CELLS))
+		if (!group_block(ck, &g, map, &owner, pos, ADVFS5_BLK_CELLS)) {
+			if (advfs5_is_map(ck->fs.blk_size, pos))
+				continue;
+			memset(&ck->cell[vd][pos * per], UNREAD, per);
+			ck->unread = true;
 			continue;
+		}
 		full = true;
 		c = (const void *)(ck->buf + sizeof(advfs5_blk_t));
 		for (i = 0; i < per; i++) {
@@ -590,7 +664,14 @@ check_cells(struct check *ck, uint32_t vd)
 			if (state != ADVFS5_CELL_OK)
 				err(ck, "cell %u.%" PRIu64 ".%u: %s", vd, pos,
 				    i, advfs5_cell_strstate(state));
-			ck->cell[vd][pos * per + i] = c[i].kind & ~SEEN;
+			ck->cell[vd][pos * per + i] = state == ADVFS5_CELL_OK ?
+			    c[i].kind : UNREAD;
+			if (state != ADVFS5_CELL_OK)
+				ck->unread = true;
+			if (state == ADVFS5_CELL_OK && c[i].kind ==
+			    ADVFS5_CELL_FIRST && !add_first(ck, &c[i],
+			    advfs5_cell_addr(vd, pos, i)))
+				ck->rc = ADVFS_E_NOMEM;
 			/* The spare fixed ones are not for files */
 			if (c[i].kind == ADVFS5_CELL_FREE &&
 			    (pos != ADVFS5_FIXED_BLK ||
@@ -602,19 +683,55 @@ check_cells(struct check *ck, uint32_t vd)
 	group_free(&g);
 }
 
+/* Whether cell i of the block goes on with a file that does not exist.  It says
+ * itself whose it is. */
+static bool
+of_no_file(struct check *ck, uint32_t vd, uint64_t blk, uint32_t i)
+{
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_CELLS, .pos = blk,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_CELLS),
+	};
+	const advfs5_cell_t *c = (const void *)(ck->buf +
+	    sizeof(advfs5_blk_t));
+	size_t n;
+
+	/* Its first cell can be a damaged one */
+	if (ck->unread || advfs5_fs_block(&ck->fs, &ck->fs.cells[vd], &owner,
+	    ck->buf) != ADVFS_E_OK || c[i].kind != ADVFS5_CELL_MORE ||
+	    c[i].fileset == 0)
+		return false;
+	(void)find_first(ck, ADVFS_R64(c[i].fileset), ADVFS_R64(c[i].file), &n);
+	return n == 0;
+}
+
 /* Cells that no file has.  Only when all files were looked at. */
 static void
 check_lost_cells(struct check *ck, uint32_t vd)
 {
 	const uint32_t per = advfs5_cells_per_blk(ck->fs.blk_size);
 	const uint64_t n = ck->fs.cells[vd].end * per;
-	uint64_t i;
+	uint64_t i, blk;
+	uint32_t k;
 
 	for (i = 0; ck->cell[vd] != NULL && i < n; i++) {
-		if (ck->cell[vd][i] != ADVFS5_CELL_FREE &&
-		    !(ck->cell[vd][i] & SEEN))
+		if (ck->cell[vd][i] == ADVFS5_CELL_FREE ||
+		    (ck->cell[vd][i] & (SEEN | UNREAD)))
+			continue;
+		blk = i / per;
+		k = (uint32_t)(i % per);
+		if (!of_no_file(ck, vd, blk, k)) {
 			err(ck, "cell %u.%" PRIu64 ".%u is in use, but nothing "
-			    "leads to it", vd, i / per, (unsigned)(i % per));
+			    "leads to it", vd, blk, k);
+			continue;
+		}
+		mend(ck, "cell %u.%" PRIu64 ".%u is a part of a file that does "
+		    "not exist", vd, blk, k);
+		patch(ck, blk_addr(&ck->fs.cells[vd], blk), (uint32_t)(
+		    sizeof(advfs5_blk_t) + k * sizeof(advfs5_cell_t)), NULL, 0,
+		    sizeof(advfs5_cell_t));
+		/* It can have led to blocks */
+		ck->is_short = true;
 	}
 }
 
@@ -1908,7 +2025,8 @@ read_directory(struct check *ck, const advfs5_map_t *map,
 			continue;
 		}
 		if (!group_block(ck, &g, map, owner, pos, ADVFS5_BLK_FILES)) {
-			n += per;
+			for (i = 0; i < per; i++)
+				all[n++].spare = UNREAD;
 			continue;
 		}
 		e = (const void *)(ck->buf + sizeof(advfs5_blk_t));
@@ -1916,6 +2034,7 @@ read_directory(struct check *ck, const advfs5_map_t *map,
 		spare = 0;
 		for (i = 0; i < per; i++, n++) {
 			all[n] = e[i];
+			all[n].spare = 0;
 			if (e[i].cell != 0 ||
 			    ADVFS_R32(e[i].reuse) == ADVFS5_MAX_REUSE)
 				continue;
@@ -1931,6 +2050,82 @@ read_directory(struct check *ck, const advfs5_map_t *map,
 	group_free(&g);
 	*nfile = n;
 	return all;
+}
+
+/* Entry i of a file directory leads to cell addr now, or to none */
+static void
+set_entry(struct check *ck, const advfs5_map_t *map, advfs5_filenum_t *e,
+    uint64_t i, uint64_t addr, uint32_t reuse)
+{
+	uint32_t slot;
+	const uint64_t pos = advfs5_filenum_blk(ck->fs.blk_size, i, &slot);
+
+	e[i].cell = ADVFS_W64(addr);
+	e[i].reuse = ADVFS_W32(reuse);
+	patch(ck, blk_addr(map, pos), (uint32_t)(sizeof(advfs5_blk_t) +
+	    slot * sizeof(*e)), &e[i], offsetof(advfs5_filenum_t, spare), 0);
+}
+
+/*
+ * Each entry of a file directory has to lead to the first cell of its file.  The
+ * cell says whose it is, so if the two do not agree, the cell is right.  A file
+ * is only given up if there is no cell of it.  fileset is 0 for the directory of
+ * filesets.
+ */
+static void
+check_entries(struct check *ck, uint64_t fileset, const advfs5_map_t *map,
+    advfs5_filenum_t *e, uint64_t nfile, const char *who)
+{
+	const struct owned *o;
+	struct advfs5_cell_pos pos;
+	uint64_t i, addr;
+	uint32_t reuse;
+	size_t n, k;
+
+	if (ck->res->missing || ck->res->newer)
+		return;
+	for (i = fileset == 0 ? 1U : ADVFS5_FILE_ROOT; i < nfile; i++) {
+		if (e[i].spare == UNREAD)
+			continue;
+		o = find_first(ck, fileset, fileset == 0 ?
+		    ADVFS5_DIRECTORY_FILE(i) : i, &n);
+		addr = ADVFS_R64(e[i].cell);
+		reuse = ADVFS_R32(e[i].reuse);
+		if (addr == 0 && n == 0)
+			continue;
+		for (k = 0; k < n && (o[k].addr != addr || o[k].reuse !=
+		    reuse); k++)
+			continue;
+		if (k < n)
+			continue;
+		/* Only if it is known what is there */
+		if (advfs5_cell_pos(ck->fs.blk_size, addr, &pos) &&
+		    (ck->cell[pos.vd] == NULL ||
+		    (pos.blk < ck->fs.cells[pos.vd].end &&
+		    ck->cell[pos.vd][pos.blk * advfs5_cells_per_blk(
+		    ck->fs.blk_size) + pos.cell] & UNREAD)))
+			continue;
+		if (n > 0) {
+			for (k = 0; k + 1U < n && o[k].reuse != reuse; k++)
+				continue;
+			(void)advfs5_cell_pos(ck->fs.blk_size, o[k].addr, &pos);
+			mend(ck, "%s: file %" PRIu64 " is in cell %u.%" PRIu64
+			    ".%u, but its entry %s", who, i, pos.vd, pos.blk,
+			    pos.cell, addr == 0 ? "is free" : "does not lead "
+			    "there");
+			set_entry(ck, map, e, i, o[k].addr, o[k].reuse);
+			/* The cell can be older than the entry: then blocks
+			 * can be the contents of the newer file */
+			if (o[k].reuse != reuse)
+				ck->is_short = true;
+		} else if (fileset != 0) {
+			mend(ck, "%s: the entry of file %" PRIu64 " does not "
+			    "lead to a cell of that file", who, i);
+			set_entry(ck, map, e, i, 0, reuse);
+			/* Blocks can have been its contents */
+			ck->is_short = true;
+		}
+	}
 }
 
 static void
@@ -2015,6 +2210,7 @@ check_fileset(struct check *ck, uint64_t num, const advfs5_filenum_t *entry)
 	rec = advfs5_cellrec_find(&c, ADVFS5_CR_FILESET);
 	if (rec != NULL)
 		s.flags = ADVFS_R32(rec->flags);
+	check_entries(ck, num, &map, e, s.nfile, who);
 	check_files(ck, &s, e);
 	if (s.off != 0) {
 		flags = ADVFS_W32(s.flags & ~s.off);
@@ -2054,6 +2250,8 @@ check_filesets(struct check *ck, const advfs5_cell_t *fixed)
 	if (!meta_file(ck, &fixed[ADVFS5_FIXED_FILESETS], 0, &map, true, who))
 		return;
 	e = read_directory(ck, &map, &owner, &n, who);
+	if (e != NULL)
+		check_entries(ck, 0, &map, e, n, who);
 	for (i = 0; e != NULL && i < n; i++) {
 		if (e[i].cell == 0)
 			continue;
@@ -2927,6 +3125,8 @@ check_all(struct check *ck, uint8_t *fixed[])
 		    false, who) && sum[vd].end == 0)
 			err(ck, "%s: it is empty", who);
 	}
+	if (ck->nfirst > 0)
+		qsort(ck->first, ck->nfirst, sizeof(*ck->first), owned_cmp);
 	c = (const void *)(fixed[1] + sizeof(advfs5_blk_t));
 	load_work(ck, c);
 	check_filesets(ck, c);
@@ -3122,6 +3322,7 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		free(ck->cell[vd]);
 	}
 	free(ck->work);
+	free(ck->first);
 	free(ck->buf);
 	free(ck->value);
 	advfs5_fs_close(&ck->fs);

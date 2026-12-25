@@ -612,6 +612,74 @@ lost_file(void)
 	put(files + 1U, n);
 }
 
+/* Two entries lead to the cell of the other */
+static void
+swapped(void)
+{
+	advfs5_filenum_t *n = get(files + 1U), old = n[F_TINY];
+
+	n[F_TINY].cell = n[F_FOLDER].cell;
+	n[F_FOLDER].cell = old.cell;
+	put(files + 1U, n);
+}
+
+/* Fileset 1 has no entry */
+static void
+lost_set(void)
+{
+	advfs5_filenum_t *n = get(filesets + 1U);
+
+	n[1].cell = 0;
+	put(filesets + 1U, n);
+}
+
+/* Only the second cell of a file is left */
+static void
+lost_first(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+	advfs5_filenum_t *n;
+
+	memset(&c[C_ATTR], 0, sizeof(*c));
+	put(cells + 2U, c);
+	n = get(files + 1U);
+	n[F_ATTR].cell = 0;
+	put(files + 1U, n);
+}
+
+/* The cell of a file with blocks is gone */
+static void
+lost_blks(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+
+	c[C_TREE] = c[C_TINY];
+	c[C_TREE].file = ADVFS_W64((uint64_t)F_ATTR + 1U);
+	put(cells + 2U, c);
+}
+
+/* Two cells say that they are the first one of a file */
+static void
+cell_twice(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+
+	c[C_LINK] = c[C_TINY];
+	c[C_LINK].reuse = ADVFS_W32(REUSE + 1U);
+	put(cells + 2U, c);
+}
+
+static void
+cell_twice_free(void)
+{
+	advfs5_filenum_t *n;
+
+	cell_twice();
+	n = get(files + 1U);
+	n[F_TINY].cell = 0;
+	put(files + 1U, n);
+}
+
 static void
 two_numbers(void)
 {
@@ -680,6 +748,14 @@ static void
 folder_short(void)
 {
 	folder_size();
+	leaked();
+}
+
+/* The write of the cell was lost, and it is still the one of the file before */
+static void
+reuse_short(void)
+{
+	bad_reuse();
 	leaked();
 }
 
@@ -1549,12 +1625,17 @@ static const struct damage {
 	void		(*make)(void);
 	const char	*text;
 } damages[] = {
-	{ bad_reuse,	"belongs to another file" },
+	{ bad_reuse,	"file 17 is in cell 1.2.3, but its entry does not" },
 	{ no_volume,	"on volume 9, which there is not" },
 	{ new_seq,	"a block has a change from segment 999" },
-	{ lost_file,	"but nothing leads to it" },
-	{ lost_file,	"which does not exist" },
-	{ two_numbers,	"has another owner too" },
+	{ lost_file,	"file 18 is in cell 1.2.4, but its entry is free" },
+	{ swapped,	"file 19 is in cell 1.2.5, but its entry does not" },
+	{ lost_set,	"filesets: file 1 is in cell 1.2.0, but its entry is" },
+	{ lost_first,	"cell 1.2.7 is a part of a file that does not exist" },
+	{ lost_blks,	"the entry of file 16 does not lead to a cell of" },
+	{ cell_twice,	"cell 1.2.4 is in use, but nothing leads to it" },
+	{ cell_twice_free, "file 17 is in cell 1.2.3, but its entry is free" },
+	{ two_numbers,	"the entry of file 21 does not lead to a cell of" },
 	{ files_map,	"block 1 is not full, but its map" },
 	{ cells_map,	"but its map" },
 	{ blks,		"and not 1" },
@@ -3069,6 +3150,16 @@ spoil_files(void)
 	folder_largest();
 }
 
+/* Numbers and cells that do not agree */
+static void
+spoil_cells(void)
+{
+	swapped();
+	lost_first();
+	two_numbers();
+	lost_set();
+}
+
 /* Fixed cells do not fill a large block, and the others there are for all files.
  * Move one there, with a wrong number of links. */
 static void
@@ -3119,6 +3210,8 @@ files_test(void)
 		folder_largest, fileset_files, work_named, work_folder,
 		work_reuse, work_none, work_twice, work_old, open_parent,
 		root_nlink, spoil_files, fixed_nlink,
+		bad_reuse, lost_file, swapped, lost_set, lost_first,
+		two_numbers,
 	};
 	/* A repair would drop contents, and nobody would know */
 	static void (*const lose[])(void) = {
@@ -3127,12 +3220,13 @@ files_test(void)
 		folder_short, file_short, file_short_half, files_short,
 		files_size,
 		folder_reg_fifo, folder_reg_reg,
+		lost_blks, cell_twice, cell_twice_free, reuse_short,
 	};
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
 	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);
 	uint32_t i, k;
 	char cmd[1024];
-	int rc;
+	int rc = 0;
 
 	CHECK(mem != NULL && bad != NULL);
 	if (mem == NULL || bad == NULL)
@@ -3210,29 +3304,40 @@ files_test(void)
 	}
 
 	/* A power cut at each write.  Another run does the rest. */
-	for (k = 1; bs == 4096U && k < 99U; k++) {
-		spoil_files();
+	for (i = 0, k = 1; bs == 4096U && i < 2U && k < 99U; k++) {
+		if (i == 0)
+			spoil_files();
+		else
+			spoil_cells();
 		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
 		    FAULT_PATH, k, FSCK_PATH);
 		rc = run(cmd, "-y", "");
 		CHECK(rc == 99 || rc == 1);
 		CHECK(check() == ADVFS_E_OK && res.nerr == 0 && res.nfix <= 14);
-		if (rc == 1)
-			break;
-		CHECK(run(FSCK_PATH, "-y", "") <= 1);
-		good(__LINE__);
+		if (rc == 1) {
+			CHECK(k > 10U);
+			k = 0;
+			i++;
+		} else {
+			CHECK(run(FSCK_PATH, "-y", "") <= 1);
+			good(__LINE__);
+		}
 		keep(mem, true);
 	}
-	CHECK(bs != 4096U || (k > 10U && k < 99U));
-	keep(mem, true);
+	CHECK(bs != 4096U || i == 2U);
 	/* And lost, half written or destroyed blocks */
-	spoil_files();
-	mended = 14;
-	CHECK(lost_writes(__LINE__, "-y", NULL, "", -1) > 5U);
-	mended = 0;
-	CHECK(memcmp(on_disk(), "hello", 5) == 0);
-	keep(mem, true);
-	good(__LINE__);
+	for (i = 0; i < 2U; i++) {
+		if (i == 0)
+			spoil_files();
+		else
+			spoil_cells();
+		mended = 14;
+		CHECK(lost_writes(__LINE__, "-y", NULL, "", -1) > 5U);
+		mended = 0;
+		CHECK(memcmp(on_disk(), "hello", 5) == 0);
+		keep(mem, true);
+		good(__LINE__);
+	}
 	free(mem);
 	free(bad);
 }
@@ -3862,7 +3967,7 @@ lost_log(void)
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
 	uint8_t *bad = calloc(1, len);
 	advfs5_hdr_t h = hdr;
-	advfs5_filenum_t *num;
+	uint8_t *p;
 	advfs5_cell_t *c;
 	advfs5_file_t *f;
 	char cmd[1024];
@@ -4004,12 +4109,11 @@ lost_log(void)
 	/* Another error: nothing is written */
 	log_tiny("hello");
 	spoil_log(1);
-	two_numbers();
+	p = get(files);
+	half(files);
 	keep(bad, false);
 	refused(__LINE__, "-y", 4, "nothing was written", bad);
-	num = get(files + 1U);
-	memset(&num[F_ATTR + 1U], 0, sizeof(*num));
-	put(files + 1U, num);
+	put(files, p);
 	FSCK("-y", 1, "CLEAN: repaired\n");
 	good(__LINE__);
 	/* A mark for the log that is not known */
