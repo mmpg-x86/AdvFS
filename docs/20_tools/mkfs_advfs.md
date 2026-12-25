@@ -150,7 +150,8 @@ standard error, and the question to `/dev/tty`.
 **EXPERIMENTAL.**  `mkfs_advfs -x v5` makes a volume of [format version
 5](README.md#format-version-5).  The format can still change, and then nothing
 can read such a volume any more.  Use it for development only.  The Linux module
-cannot mount it.
+mounts it read-only, and writes it only with the mount option `experimental`, on
+Linux 6.17 or later.
 
 | Option | Meaning |
 |--------|---------|

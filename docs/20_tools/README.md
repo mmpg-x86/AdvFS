@@ -98,7 +98,8 @@ Format version 5 has its own magic number in the superblock, which it calls the
 header.  The tools can show such a volume, list and read its files, check it and
 replay its log.  They can repair only little in it.  Only `mkfs_advfs -x v5`
 makes such volumes.  It is EXPERIMENTAL: the format can still change.  The
-Linux module cannot mount them.
+Linux module mounts them read-only.  It writes them only with the mount option
+`experimental`, on Linux 6.17 or later.
 
 | Tool | On a volume of version 5 |
 |------|--------------------------|

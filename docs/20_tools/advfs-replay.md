@@ -276,6 +276,10 @@ v5`](mkfs_advfs.md#volumes-of-version-5) makes such volumes, with an empty log.
 The examples are from images made the way `tests/unit/test_jrnl5.c` makes
 them.
 
+A disk that [does not belong to the file system any more, or was being
+added](fsck_advfs.md#volumes-that-are-added-or-removed), is left out, with a
+line that says so.
+
 The volume in front of the command decides which version is meant, in the same
 way as [for `advfsdb`](advfsdb.md#volumes-of-version-5).  Give more volumes with
 `-V`.  The log is on volume 1, which has to be one of them.  `--to-lsn` is not
@@ -326,9 +330,10 @@ log: nothing to replay, log is clean
 
 Every command first prints `<volume>: the header and its copies are not the
 same; advfsdb header shows them` for each volume whose header and copies are not
-all good and of the same generation.  This does not change the exit status, and
+all good and equal.  This does not change the exit status, and
 `replay` does not make the copies equal.  [`fsck_advfs -p`](fsck_advfs.md#format-version-5)
-does, if it finds no error and the header at byte 131072 is good.
+does, if it finds no error, the header at byte 131072 is good and [the places do
+not contradict each other](fsck_advfs.md#the-header-and-its-copies).
 
 If there are blocks to write and the log is marked clean, the tools read them
 from the disk.  The line with their number then ends with one of these:
@@ -371,7 +376,8 @@ Else it refuses in these cases.  It says
 | `cannot be read`, `no valid anchor`, `written by a newer version`, `the oldest segment is damaged`, `a segment in the middle is damaged`, `wrong record`, `a block for a change is missing` | What is wrong with the log. |
 | `no such block, or no memory` | A record is for a block that cannot hold metadata, or there is not enough memory.  A line in front of it says which. |
 | `it changes a volume that is not given` | Give it with `-V`. |
-| `the header of a volume is damaged` | The header at byte 131072 is not the one that is used: only a copy is left. |
+| `the header of a volume is damaged` | The header at byte 131072 is damaged, and a copy is used. |
+| `the copies of a header contradict each other` | [See `fsck_advfs`](fsck_advfs.md#the-header-and-its-copies). |
 | `a volume is larger than its device` | |
 | `the file system has features that are not known here` | The header of volume 1 has an unknown feature: incompatible, read-only or log.  The headers of the other volumes are not looked at for this. |
 | `the drive has larger sectors than the log was made for` | The sectors of the device of volume 1 are larger than the alignment. |

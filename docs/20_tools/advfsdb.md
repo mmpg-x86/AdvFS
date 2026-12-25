@@ -516,6 +516,10 @@ exits with 2.  Before `--rw` opens a volume with a damaged superblock, it can
 [search the whole volume](README.md#the-search-before-a-write).  The command
 `header` reads any volume as one of version 5.
 
+- A disk that [does not belong to the file system any more, or was being
+  added](fsck_advfs.md#volumes-that-are-added-or-removed), is left out, with a
+  line on the error output that says so.  `header`, `block` and `metadump` leave
+  out nothing.
 - The log is always replayed in memory.  `-r` and `--rw` exit with 2.  This is
   so for `header` on any volume.
 - `-V` gives more volumes of the same file system.  `header` takes one volume
@@ -573,9 +577,10 @@ one shows its generation, and can add:
 
 | Text | Meaning |
 |------|---------|
-| `used` | The fields below are from this one. |
-| `old` | Its generation is lower than that of the one used. |
-| `of a change that was interrupted` | Its generation is higher than that of the one used. |
+| `used` | The fields below are from this one.  It is the header at byte 131072, or a copy that is one generation newer.  Without a good header, it is one of the copies. |
+| `used, of a change that was interrupted` | A copy with a higher generation than the good header is used. |
+| `from before the last change` | Its generation is one lower than that of the one used. |
+| `contradicts the one that is used` | It differs in a way that an interrupted change does not leave.  See [`fsck_advfs`](fsck_advfs.md#the-header-and-its-copies). |
 | `its metadata: <what>` | The first block of the metadata that it leads to is damaged or cannot be read.  `its metadata (copy)` says the same of the copy of that block. |
 
 A damaged header that still has the magic number of version 5 and is of the same
@@ -590,7 +595,7 @@ one used.  `log` says `on volume 1` if the volume has no log of its own.
 The exit status is 1 if
 
 - there is no good header,
-- a place is damaged, or has another generation or another file system,
+- a place is damaged, or is not equal to the one that is used,
 - the metadata behind a good header is damaged or cannot be read,
 - or the volume has more blocks than the device.
 
@@ -655,8 +660,15 @@ memory.  The log is on volume 1, so volume 1 has to be given.
 all could be checked.  It exits with 0 only for `OK`.  Leaks alone are still
 `OK`.
 
-A damaged header at byte 131072, for which a copy was used, is an error.  Copies
-that are not equal to the header are named with `[OLD]`, which is not an error.
+A damaged header at byte 131072, for which a copy was used, is an error.  So are
+places of the header that contradict each other: `[ERR]  <volume>: the header
+and its copies contradict each other`.  Places that are not equal otherwise, also
+after an interrupted change, are named with `[OLD]  <volume>: the copies of the
+header are not equal to it`, which is not an error.
+
+`verify` prints the same [lines about volumes that are being added or
+removed](fsck_advfs.md#volumes-that-are-added-or-removed) as `fsck_advfs`.
+`volumes` says `being added` or `being removed` for such a volume.
 The [unknown marks](fsck_advfs.md#what-is-done) in a header make `verify` end
 with `INCOMPLETE`.
 

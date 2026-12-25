@@ -50,8 +50,8 @@ One-letter options can be combined, as in `-fy` or `-nv`.  `-S`, `--repair`,
 
 [Format version 5](README.md#format-version-5) is EXPERIMENTAL.  `fsck_advfs`
 checks such a volume and frees leaks.  It can repair only these errors: a
-damaged header, damaged fixed cells that have a good copy, errors in the bitmap
-and the summary of the free space, wrong use in the quotas, a damaged log, and
+damaged header, copies of the header that contradict each other, damaged fixed
+cells that have a good copy, errors in the bitmap and the summary of the free space, wrong use in the quotas, a damaged log, and
 [some errors in files and folders](#errors-in-files-and-folders).  Some damage
 of these kinds [cannot be repaired](#what-is-done).  The rest of this page is
 about version 4, unless it says otherwise.
@@ -70,11 +70,107 @@ are looked at too.
 |------|---------|
 | `[ERR]` | An error. |
 | `[LEAK]` | Blocks that are marked as used, but nothing uses them. |
-| `[OLD]` | A copy of the header or a sum of the free space summary that is out of date.  It is not an error. |
+| `[OLD]` | A copy of the header or a sum of the free space summary that is out of date, or a change of the header that was interrupted.  It is not an error. |
 
-If the copies are not equal to the header, or the header is damaged, the state
-of its three places is printed, as [`advfsdb header`](advfsdb.md#header) does
-it.  For a damaged header it can show the generation that the header claims.
+#### The header and its copies
+
+The header is in three places: at byte 131072, in the near copy and in the far
+copy.  Each change of it raises its generation by one and writes the far copy
+first, then the near copy, then the header.  So after a power cut a copy can be
+one generation newer than the header.  Then the copy is used.  If the header is
+damaged, a copy is used too.
+
+| Line, after `<volume>:` | When | Repair |
+|-------------------------|------|--------|
+| `[OLD]` `a change of the header was interrupted, and a copy has it already` | A copy that is one generation newer than the header is used. | `-p` and `-y` |
+| `[OLD]` `the copies of the header are not equal to it` | The header is used, and a copy is damaged, missing or one generation older. | `-p` and `-y` |
+| `[ERR]` `the header is damaged, and one of its copies was used` | | `-y` |
+| `[ERR]` `the header and its copies contradict each other` | A good place differs from the one that is used in a way that an interrupted change does not leave. | `-y`, or none |
+
+With each of these lines the state of the three places is printed, as [`advfsdb
+header`](advfsdb.md#header) does it.  For a damaged header it can show the
+generation that the header claims.
+
+Places contradict each other if their generations differ by two or more, if they
+have the same generation and other contents, or if they name another volume or
+member number.  `-y` writes them equal only if the one that is used and at least
+one other place are equal, and no place that contradicts them is newer.  Else no
+run writes anything, and `fsck_advfs` prints `The header cannot be written
+again: the places contradict each other, and nothing tells which one is right.
+A read-only mount still works, to copy the files`.  If the header at byte 131072
+is damaged, too, the text is `the copies contradict each other, and nothing
+tells which one is right`.  In both cases the last line of `-p` and `-y` ends
+with `nothing was written`.
+
+```
+$ fsck_advfs -n int.img
+[OLD]  int.img: a change of the header was interrupted, and a copy has it already
+header    at byte 131072: generation 1, from before the last change
+near copy at byte 196608: generation 1, from before the last change
+far copy  at byte 67043328: generation 2, used, of a change that was interrupted
+0 files, 1 folders, 0 other, 604 of 16384 blocks in use
+CLEAN
+
+$ fsck_advfs -p int.img
+[OLD]  int.img: a change of the header was interrupted, and a copy has it already
+header    at byte 131072: generation 1, from before the last change
+near copy at byte 196608: generation 1, from before the last change
+far copy  at byte 67043328: generation 2, used, of a change that was interrupted
+0 files, 1 folders, 0 other, 604 of 16384 blocks in use
+The copies of the header were written again.
+CLEAN: repaired
+
+$ fsck_advfs -p clear.img
+[ERR]  clear.img: the header and its copies contradict each other
+header    at byte 131072: generation 9, used
+near copy at byte 196608: generation 9
+far copy  at byte 67043328: generation 3, contradicts the one that is used
+0 files, 1 folders, 0 other, 604 of 16384 blocks in use
+NOT CLEAN: 1 errors, 0 leaks; nothing was written; "fsck_advfs -y" writes the header again
+
+$ fsck_advfs -y clear.img
+[ERR]  clear.img: the header and its copies contradict each other
+header    at byte 131072: generation 9, used
+near copy at byte 196608: generation 9
+far copy  at byte 67043328: generation 3, contradicts the one that is used
+0 files, 1 folders, 0 other, 604 of 16384 blocks in use
+The copies of the header were written again.
+CLEAN: repaired
+```
+
+These four commands exit with 0, 1, 4 and 1.
+
+#### Volumes that are added or removed
+
+The table of volumes says of each volume whether it is in use, being added or
+being removed.  A crash can leave each of these, and none is an error.  For the
+last two, `fsck_advfs` prints a line:
+
+- `Volume <n> was being added when that was interrupted.  The next writable
+  mount takes it out of the table; then it can be added again.`  The volume has
+  nothing yet, and need not be given.
+- `Volume <n> is being removed, and that is not finished.  It is still needed.
+  Mount the filesystem, and start the removal again or cancel it.`  The volume
+  must be given.  `-y` takes no blocks on it for `lost+found`, except for more
+  of its own cells.  The kernel module takes both requests as an ioctl.  No tool
+  in this repository sends them.
+
+A disk can also look like a volume of the filesystem and not be one.  The table
+of volume 1 tells this by the member number, which is not used again.  Such a
+disk is left out of the check, and nothing is written to it:
+
+```
+<volume>: it is not used.  As volume <n> with member number <n> it does not belong to the filesystem any more.
+<volume>: it is not used.  As volume <n> with member number <n> it was being added to the filesystem when that was interrupted, and has nothing yet.
+```
+
+If the table has another member with that number, that volume is still missing.
+No disk is left out if volume 1 is not given, or given twice, or its log is
+damaged, or the table cannot be read.
+
+A disk that was removed can have no good header.  Then nothing is checked, the
+exit status is 8, and `fsck_advfs` prints `<volume>: there is no good header of
+version 5.  Leave it out if it was removed from the filesystem.`
 
 The metadata block with the fixed cells of a volume leads to everything else.
 The volume has a copy of it in another place.  If one of the two is damaged, the
@@ -124,6 +220,28 @@ clean.  Both end with `NOT KNOWN: ...` and exit status 8 in all modes, and
 nothing is written.  The same is true for an unknown record in any cell of the
 volume table.
 
+A record in a cell of a file or fileset can have a type or a version that this
+program does not know.  It has a mark that says what such a program may do:
+
+- Do not use the file, or only read it.  For a file, every mode prints `[ERR]
+  file <n> of fileset <m>: it has something that is not known here`, ends with
+  `NOT KNOWN: the volume has something that this program does not know`, exits
+  with 8 and writes nothing.
+- Change the file too, and keep the record.  The file is checked as usual.
+
+With any mark, what looks wrong can be right because of such a record.  So no
+run frees leaks or corrects anything that follows from the records.  The reason
+it prints is `there are records that this program does not know, and what looks
+wrong can be right because of them.  Use a newer fsck_advfs`.
+
+- If there are errors and something could be repaired or freed, the last line is
+  `NOT CLEAN: <n> errors, <n> leaks: this cannot be repaired: <reason>; nothing
+  was written`, and the exit status is 4.
+- If only leaks and old sums are wrong, they are left.  `fsck_advfs` prints `The
+  free space is left as it is: <reason>` and then `CLEAN: <n> leaks`, or `NOT
+  CLEAN: <n> leaks` with `--strict`.  `-p` and `-y` still replay the log and
+  write the copies of the header.
+
 `fsck_advfs` may only read a volume if the drive has larger sectors than the log
 was made for, or if the header has an unknown mark for the log and the log is
 clean.
@@ -161,17 +279,21 @@ None of them is printed for a log that was marked as clean.
 
 `-n` writes nothing.  `-p` and `-y` write only if there is no error that cannot
 be repaired, no volume is missing and nothing on the volume is unknown to
-`fsck_advfs`.  Errors in the fixed cells, the free space and the use in the
+`fsck_advfs`, except for records as described above.  Errors in the fixed cells, the free space and the use in the
 quotas can be repaired by both.  `-p` writes nothing if a line ends with `from
 an earlier time`, or if there is an error in files and folders.  It does not
 free leaks then.  Errors in files and folders, a damaged header that can be
-written again and a damaged log are repaired only by `-y`.  A summary whose
+written again, places of the header that contradict each other and a damaged log
+are repaired only by `-y`.  A summary whose
 header has a newer version is not touched: it is an error that stays.
 
 1. `-y` writes a damaged header at byte 131072 again, from its newest good
-   copy.  The check is made with that copy.
+   copy.  The check is made with that copy.  It also writes places of the header
+   that contradict each other equal, as far as
+   [they can be](#the-header-and-its-copies).
 2. They replay the log to the disk, if it needs it.
-3. They write each copy of the header that is not equal to it again.
+3. They write each place of the header that is not equal to the one that is
+   used again.
 4. They write both blocks of damaged fixed cells again, from the good one.
 5. They repair the bitmap and the summary, free leaks, correct the sums of
    the summary and the use in the quotas.
@@ -513,6 +635,7 @@ writing the names failed; run fsck again` and exits with 8.
 | `CLEAN: <n> leaks` | 0.  `-p` and `-y`, after `The free space is left as it is: <why>`. |
 | `NOT CLEAN: <n> leaks` | 4.  The same with `--strict`. |
 | `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If the log is good and damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`.  If the only errors can be repaired and some are in files and folders, `-n` and `-p` add `"fsck_advfs -y" repairs that`.  Else, if the only errors are ones in the fixed cells, the free space and the use in the quotas, `-n` adds `"fsck_advfs -p" repairs that`, and if a line ends with `from an earlier time`, `-n` and `-p` add `"fsck_advfs -y" goes back to the older cells` instead.  If the log is damaged and `-y` can repair all errors, `-n` and `-p` add `make a copy of the volume first, then "fsck_advfs -y" makes a new log`. |
+| `NOT CLEAN: <n> errors, <n> leaks: this cannot be repaired: there are records that this program does not know, ...; nothing was written` | 4.  In every mode.  See [What is done](#what-is-done). |
 | `NOT CLEAN: there is no space for the names of <n> files; delete something, and run fsck again` | 4 |
 | `NOT CLEAN: run fsck again` | 4.  `-y` after 16 passes. |
 | `NOT CLEAN: the copies of the header cannot be written again: <why>` | 4.  Only with `-n`.  The copies are not equal to the header, `fsck_advfs` may only read the volume, and the check finds no error. |
