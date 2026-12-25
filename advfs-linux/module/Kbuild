@@ -22,6 +22,10 @@ advfs-y += advfs_recovery.o
 advfs-y += advfs_ioctl.o
 advfs-y += advfs_quota.o
 advfs-y += advfs_tru64.o
+advfs-y += advfs_v5_super.o
+advfs-y += advfs_v5_meta.o
+advfs-y += advfs_v5_inode.o
+advfs-y += advfs_v5_dir.o
 
 # KUnit tests, which run when the module is loaded. For a kernel with
 # CONFIG_KUNIT: make ... CONFIG_ADVFS_KUNIT_TEST=y
@@ -43,6 +47,9 @@ advfs-y += ../../lib/advfs/advfs5_crc.o
 advfs-y += ../../lib/advfs/advfs5_folder.o
 advfs-y += ../../lib/advfs/advfs5_log.o
 advfs-y += ../../lib/advfs/advfs5_run.o
+advfs-y += ../../lib/advfs/advfs5_tree.o
+advfs-y += ../../lib/advfs/advfs5_map.o
+advfs-y += ../../lib/advfs/advfs5_space.o
 
 # Include paths:
 #  - project include/ for advfs/ods.h, advfs/advfs_compat.h, etc.

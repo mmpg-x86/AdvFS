@@ -22,17 +22,16 @@ MUTANTS = [
 		 "if ("),
 	]),
 	("blocks to their place too early", [
-		("advfs5_run_may_place(&l->run, b->last))",
-		 "b->last <= l->run.durable_seq)"),
+		("!advfs5_run_may_place(&l->run, b->last))",
+		 "b->last > l->run.durable_seq)"),
 		("upto = all ? l->run.known_seq",
 		 "upto = all ? l->run.durable_seq"),
 		("if (!err && l->run.known_seq < l->run.durable_seq)",
 		 "if (0)"),
 	]),
 	("base stays after placing", [
-		("\tb->placing = true;\n"
-		 "\tb->base = 0;",
-		 "\tb->placing = true;"),
+		("\tb->base = 0;\n\tlist_move_tail(&b->list, &l->placing);",
+		 "\tlist_move_tail(&b->list, &l->placing);"),
 	]),
 	("no flush before tail moves", [
 		("if (log5_failed(l) || log5_flush(l, NULL)) {",
@@ -56,8 +55,8 @@ MUTANTS = [
 		 "if (0) {"),
 	]),
 	("blocks of the open batch are placed", [
-		("if (!b->gone && list_empty(&b->batch) &&",
-		 "if (!b->gone &&"),
+		("if (!list_empty(&b->batch) ||\n",
+		 "if (\n"),
 	]),
 	("second part of a segment is not waited for", [
 		("\t\tatomic_inc(&s->bios);\n"
@@ -87,8 +86,8 @@ MUTANTS = [
 	("error of a placed block is not seen", [
 		("\tif (bio->bi_status)\n"
 		 "\t\tWRITE_ONCE(l->io_error, true);\n"
-		 "\tunlock_buffer",
-		 "\tunlock_buffer"),
+		 "\tunlock_buffer(b->bh)",
+		 "\tunlock_buffer(b->bh)"),
 	]),
 	("no reference on the buffer", [
 		("\tget_bh(bh);\n",
@@ -118,7 +117,7 @@ MUTANTS = [
 		 "s.pages - first, 0, 0);"),
 	]),
 	("every error counts as a page that cannot be read", [
-		("return err == -ENODATA || err == -EILSEQ ? ADVFS5_LOG_MEDIUM : err;",
+		("return err == -ENODATA ? ADVFS5_LOG_MEDIUM : err;",
 		 "return err ? ADVFS5_LOG_MEDIUM : 0;"),
 	]),
 	("the replay works in the buffers", [
@@ -127,6 +126,30 @@ MUTANTS = [
 		("\tkfree(r->b.data);\n\tr->b.data = NULL;",
 		 "\tr->b.data = NULL;"),
 		("\t\tkfree(r->b.data);\n", ""),
+	]),
+	("a failed flush of fsync is forgotten", [
+		("\tif (err)\n\t\tlog5_fail(l);\n\treturn err;\n}",
+		 "\treturn err;\n}"),
+	]),
+	("a ring that is half full starts nothing", [
+		("if (advfs5_run_half_full(&l->run))", "if (0)"),
+	]),
+	("the last blocks are never written to their place", [
+		("\telse\n\t\tqueue_delayed_work(advfs_log_wq, &l->tail_work, "
+		 "PLACE_TIME);\n\treturn 0;",
+		 "\treturn 0;"),
+	]),
+	("fsync waits for the last segment only", [
+		("\t\terr = log5_wait_unlocked(l, seq);\n",
+		 "\t\twait_event(l->wait, log5_seg(l, seq)->done);\n"),
+	]),
+	("a block is forgotten while it goes to its place", [
+		("if (b->pin || b->refs || b->placing ||",
+		 "if (b->pin || b->refs ||"),
+	]),
+	("a block that is freed and used again takes no room", [
+		("if (!b->gone && !b->charged) {",
+		 "if (!b->gone && list_empty(&b->batch)) {"),
 	]),
 ]
 
@@ -156,8 +179,9 @@ def main():
 		found = len(set(re.findall(r"^FAIL seed \d+|.* has crashed$", log,
 		    re.M)))
 		print(f"{n}: {found} of {count}: {what}", flush=True)
-		missed |= not found
-	return missed
+		missed += not found
+	print(f"{len(MUTANTS) - missed} of {len(MUTANTS)} were found")
+	return missed != 0
 
 
 sys.exit(main())

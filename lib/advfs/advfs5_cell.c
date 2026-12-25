@@ -723,6 +723,88 @@ advfs5_cell_access(const advfs5_cell_t *c)
 	return access;
 }
 
+/* ------------------------------------------------------------------ */
+/* Changes                                                            */
+/* ------------------------------------------------------------------ */
+
+void
+advfs5_cell_init(advfs5_cell_t *c, const struct advfs5_cell_owner *owner)
+{
+	memset(c, 0, sizeof(*c));
+	c->file = ADVFS_W64(owner->file);
+	c->fileset = ADVFS_W64(owner->fileset);
+	c->reuse = ADVFS_W32(owner->reuse);
+	c->place = ADVFS_W16((uint16_t)owner->place);
+	c->kind = owner->place ? ADVFS5_CELL_MORE : ADVFS5_CELL_FIRST;
+}
+
+uint32_t
+advfs5_cell_room(const advfs5_cell_t *c)
+{
+	uint32_t room = ADVFS5_CELL_ROOM - ADVFS_R16(c->used);
+
+	return room < HDR ? 0 : room - HDR;
+}
+
+/* Let the bytes behind a record begin at another place */
+static bool
+move_rest(advfs5_cell_t *c, uint32_t from, uint32_t to)
+{
+	uint32_t used = ADVFS_R16(c->used), end = used - from + to;
+
+	if (end > ADVFS5_CELL_ROOM)
+		return false;
+	memmove(c->recs + to, c->recs + from, used - from);
+	if (end < used)
+		memset(c->recs + end, 0, used - end);
+	c->used = ADVFS_W16((uint16_t)end);
+	return true;
+}
+
+void *
+advfs5_cellrec_add(advfs5_cell_t *c, uint32_t type, uint32_t len)
+{
+	uint32_t used = ADVFS_R16(c->used);
+	advfs5_cellrec_t *r = (advfs5_cellrec_t *)(c->recs + used);
+
+	if (len > ADVFS5_CELL_ROOM || round8(HDR + len) > ADVFS5_CELL_ROOM -
+	    used)
+		return NULL;
+	memset(r, 0, round8(HDR + len));
+	r->type = ADVFS_W16((uint16_t)type);
+	r->len = ADVFS_W16((uint16_t)(HDR + len));
+	r->version = ADVFS5_CR_VERSION;
+	c->used = ADVFS_W16((uint16_t)(used + round8(HDR + len)));
+	return r + 1;
+}
+
+bool
+advfs5_cellrec_resize(advfs5_cell_t *c, const advfs5_cellrec_t *r, uint32_t len)
+{
+	uint32_t off = (uint32_t)((const uint8_t *)r - c->recs);
+	uint32_t old = ADVFS_R16(r->len);
+	advfs5_cellrec_t *w = (advfs5_cellrec_t *)(c->recs + off);
+
+	if (len > ADVFS5_CELL_ROOM)
+		return false;
+	len += HDR;
+	if (!move_rest(c, off + round8(old), off + round8(len)))
+		return false;
+	if (len < old)
+		old = len;
+	memset(c->recs + off + old, 0, round8(len) - old);
+	w->len = ADVFS_W16((uint16_t)len);
+	return true;
+}
+
+void
+advfs5_cellrec_remove(advfs5_cell_t *c, const advfs5_cellrec_t *r)
+{
+	uint32_t off = (uint32_t)((const uint8_t *)r - c->recs);
+
+	move_rest(c, off + round8(ADVFS_R16(r->len)), off);
+}
+
 const char *
 advfs5_cell_strstate(enum advfs5_cell_state state)
 {

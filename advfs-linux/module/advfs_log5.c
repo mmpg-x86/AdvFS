@@ -20,9 +20,13 @@
 
 #define GRAIN		8U		/* changes are found in this unit */
 #define BATCH_PAGES	1024U		/* of a batch, 4 MiB */
+#define BATCH_BLOCKS	64U		/* or more, so that these fit */
 #define BATCH_TIME	(HZ / 2)
 #define PLACE_TIME	(30 * HZ)	/* until all blocks are in their place,
 					 * at the latest */
+#ifndef PLACE_BLOCKS			/* the simulator has fewer */
+#define PLACE_BLOCKS	128U		/* written with one hold of the lock */
+#endif
 #define MAX_LIVE	(1U << 15)	/* segments in the ring */
 #define READ_PAGES	32U		/* at a time, for the scan */
 
@@ -43,6 +47,7 @@ struct advfs_log5_blk {
 	uint64_t		place_seq;	/* it is written as of then */
 	bool			whole;	/* in the open batch */
 	bool			gone;	/* freed */
+	bool			charged;	/* in batch_len */
 	bool			placing;
 	unsigned long		changed[];	/* a bit for each GRAIN */
 };
@@ -55,8 +60,7 @@ struct advfs_log5_run {
 
 static void log5_fail(struct advfs_log5 *l)
 {
-	if (!READ_ONCE(l->failed)) {
-		WRITE_ONCE(l->failed, true);
+	if (!xchg(&l->failed, true)) {
 		pr_err("writing the journal or metadata failed, no further changes until the next mount\n",
 		    l->sbi->sb->s_id);
 		advfs_report_error(l->sbi->sb, -EIO);
@@ -103,9 +107,9 @@ static int log5_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	int err = log5_rw(ctx, off, buf, len, REQ_OP_READ | REQ_META);
 
-	/* BLK_STS_MEDIUM and BLK_STS_PROTECTION. A device with only -EIO for
-	 * everything does not tell enough. */
-	return err == -ENODATA || err == -EILSEQ ? ADVFS5_LOG_MEDIUM : err;
+	/* BLK_STS_MEDIUM. A device with only -EIO for everything does not tell
+	 * enough. */
+	return err == -ENODATA ? ADVFS5_LOG_MEDIUM : err;
 }
 
 static int log5_flush(struct advfs_log5 *l, struct advfs_volume *but)
@@ -341,7 +345,11 @@ static int log5_wait_unlocked(struct advfs_log5 *l, uint64_t seq)
 
 static uint32_t log5_batch_pages(const struct advfs_log5 *l)
 {
-	return min(l->run.geo.max_seg, BATCH_PAGES);
+	uint64_t len = sizeof(advfs5_seg_t) + (uint64_t)BATCH_BLOCKS *
+	    advfs5_log_whole_len(l->blk_size);
+
+	return min(l->run.geo.max_seg,
+	    max(advfs5_log_pages(&l->run.geo, len), BATCH_PAGES));
 }
 
 uint32_t advfs_log5_max_blocks(const struct advfs_log5 *l)
@@ -450,7 +458,7 @@ static int log5_write_batch(struct advfs_log5 *l)
 			b->refs++;
 		}
 		b->last = s.seq;
-		b->whole = false;
+		b->whole = b->charged = false;
 		bitmap_zero(b->changed, log5_grains(l));
 		list_del_init(&b->batch);
 	}
@@ -472,7 +480,7 @@ static int log5_write_batch(struct advfs_log5 *l)
 	log5_seg_submit(seg, first, s.pages - first, 0, 0);
 	log5_seg_put(seg);
 
-	if (l->run.used > l->run.geo.ring / 2)
+	if (advfs5_run_half_full(&l->run))
 		mod_delayed_work(advfs_log_wq, &l->tail_work, 0);
 	else
 		queue_delayed_work(advfs_log_wq, &l->tail_work, PLACE_TIME);
@@ -515,6 +523,7 @@ static void log5_place(struct advfs_log5 *l, struct advfs_log5_blk *b)
 	advfs5_blk_seal(bh->b_data, l->blk_size, b->last);
 	b->place_seq = b->last;
 	b->placing = true;
+	l->nr_placed++;
 	b->base = 0;
 	list_move_tail(&b->list, &l->placing);
 
@@ -526,6 +535,45 @@ static void log5_place(struct advfs_log5 *l, struct advfs_log5_blk *b)
 	bio_add_folio_nofail(bio, bh->b_folio, l->blk_size, bh_offset(bh));
 	atomic_inc(&l->nr_placing);
 	submit_bio(bio);
+}
+
+/*
+ * Write some of the blocks that the log needs from upto on or before. True if
+ * there can be more. The caller holds lock, and lets others have it in between:
+ * the I/O can wait for the device.
+ */
+static bool log5_place_some(struct advfs_log5 *l, uint64_t upto)
+{
+	struct advfs_log5_blk *b, *next;
+	struct blk_plug plug;
+	uint32_t n = 0;
+
+	blk_start_plug(&plug);
+	list_for_each_entry_safe(b, next, &l->pinned, list) {
+		if (b->pin > upto || n == PLACE_BLOCKS)
+			break;
+		if (b->gone)
+			continue;
+		if (!list_empty(&b->batch) ||
+		    !advfs5_run_may_place(&l->run, b->last)) {
+			/* A block that changes all the time would hold the
+			 * tail. Its next change is whole, so that the log
+			 * does not need the older segments for it. */
+			b->base = 0;
+			continue;
+		}
+		log5_place(l, b);
+		n++;
+	}
+	blk_finish_plug(&plug);
+	return n == PLACE_BLOCKS && !log5_failed(l);
+}
+
+/* Until the blocks are written. Pairs with log5_io_done(), so that an error of
+ * one of them is seen after that. */
+static void log5_wait_placed(struct advfs_log5 *l)
+{
+	wait_event(l->wait, !atomic_read_acquire(&l->nr_placing));
 }
 
 /* Give blocks back that nothing needs any more. The caller holds lock. */
@@ -580,7 +628,6 @@ static int log5_checkpoint(struct advfs_log5 *l, bool all)
 {
 	struct advfs_log5_blk *b, *next;
 	uint64_t upto, need = 0;
-	struct blk_plug plug;
 	LIST_HEAD(out);
 	int err = 0;
 
@@ -601,18 +648,16 @@ static int log5_checkpoint(struct advfs_log5 *l, bool all)
 	/* Half of the segments, if not all */
 	upto = all ? l->run.known_seq : l->run.tail_seq +
 	    (l->run.known_seq - l->run.tail_seq) / 2;
-	blk_start_plug(&plug);
-	list_for_each_entry_safe(b, next, &l->pinned, list) {
-		if (b->pin > upto)
-			break;
-		if (!b->gone && list_empty(&b->batch) &&
-		    advfs5_run_may_place(&l->run, b->last))
-			log5_place(l, b);
+	/* No others come meanwhile. One that changes stays, and holds the tail
+	 * until the next time. */
+	while (log5_place_some(l, upto)) {
+		mutex_unlock(&l->lock);
+		cond_resched();
+		mutex_lock(&l->lock);
 	}
-	blk_finish_plug(&plug);
 	mutex_unlock(&l->lock);
 
-	wait_event(l->wait, !atomic_read(&l->nr_placing));
+	log5_wait_placed(l);
 	if (log5_failed(l) || log5_flush(l, NULL)) {
 		log5_fail(l);
 		return -EIO;
@@ -620,8 +665,13 @@ static int log5_checkpoint(struct advfs_log5 *l, bool all)
 
 	mutex_lock(&l->lock);
 	log5_poll(l);
+	if (log5_failed(l)) {
+		mutex_unlock(&l->lock);
+		return -EIO;
+	}
 	list_for_each_entry_safe(b, next, &l->placing, list) {
 		b->placing = false;
+		l->nr_placed--;
 		if (b->pin > b->place_seq) {
 			log5_blk_pin(l, b, b->pin);
 			continue;
@@ -650,7 +700,7 @@ static void log5_tail_work(struct work_struct *work)
 
 	mutex_lock(&l->tail_lock);
 	mutex_lock(&l->lock);
-	all = l->run.used <= l->run.geo.ring / 2;
+	all = !advfs5_run_half_full(&l->run);
 	mutex_unlock(&l->lock);
 	/* The rest if no other segment comes */
 	if (!log5_checkpoint(l, all) && !all)
@@ -713,11 +763,15 @@ static int log5_batch_begin(struct advfs_log5 *l, uint32_t nr)
 
 static void log5_batch_add(struct advfs_log5 *l, struct advfs_log5_blk *b)
 {
+	/* The log has nothing of a block that is only freed */
+	if (!b->gone && !b->charged) {
+		b->charged = true;
+		l->batch_len += advfs5_log_whole_len(l->blk_size);
+	}
 	if (!list_empty(&b->batch))
 		return;
 	list_add_tail(&b->batch, &l->batch);
 	l->nr_batch++;
-	l->batch_len += advfs5_log_whole_len(l->blk_size);
 }
 
 static void log5_apply(struct advfs_log5 *l, const struct advfs_log5_change *c)
@@ -748,9 +802,14 @@ static void log5_apply(struct advfs_log5 *l, const struct advfs_log5_change *c)
 static void log5_forget(struct advfs_log5 *l, uint32_t vd, uint64_t blk)
 {
 	struct advfs_volume *vol = advfs_extent_volume(l->sbi, vd);
-	struct buffer_head *bh = __find_get_block(vol->bdev, blk, l->blk_size);
 	struct advfs_log5_blk *b;
+	struct buffer_head *bh;
 
+	if (WARN_ON_ONCE(!vol || !vol->bdev))
+		return;
+	/* The other one does not find a buffer whose page is being moved, and
+	 * then a replay could write old contents over the next file here */
+	bh = __find_get_block_nonatomic(vol->bdev, blk, l->blk_size);
 	if (!bh)
 		return;
 	b = bh->b_private;
@@ -769,17 +828,15 @@ static void log5_forget(struct advfs_log5 *l, uint32_t vd, uint64_t blk)
 int advfs_log5_commit(struct advfs_log5 *l, const struct advfs_log5_change *c,
     uint32_t nr, const struct advfs_log5_free *f, uint32_t nr_free)
 {
-	uint32_t i, meta = 0;
+	uint32_t i;
 	uint64_t j;
 	int err;
 
 	if (l->read_only)
 		return -EROFS;
-	for (i = 0; i < nr_free; i++)
-		meta += f[i].meta ? f[i].count : 0;
-	if (WARN_ON_ONCE(nr + meta > advfs_log5_max_blocks(l)))
+	if (WARN_ON_ONCE(nr > advfs_log5_max_blocks(l)))
 		return -ENOSPC;
-	err = log5_batch_begin(l, nr + meta);
+	err = log5_batch_begin(l, nr);
 	if (err)
 		return err;
 
@@ -802,6 +859,7 @@ int advfs_log5_commit(struct advfs_log5 *l, const struct advfs_log5_change *c,
 
 int advfs_log5_force(struct advfs_log5 *l)
 {
+	uint64_t seq;
 	bool open;
 	int err;
 
@@ -810,8 +868,11 @@ int advfs_log5_force(struct advfs_log5 *l)
 	mutex_lock(&l->lock);
 	open = l->open;
 	err = log5_write_batch(l);
+	seq = l->run.next_seq - 1;
 	if (!err)
-		err = log5_wait_unlocked(l, l->run.next_seq - 1);
+		err = log5_wait_unlocked(l, seq);
+	/* All segments before it count too, not only the last one */
+	WARN_ON_ONCE(!err && l->run.durable_seq < seq);
 	mutex_unlock(&l->lock);
 	/* The segment has done that already */
 	if (!err && !open)
@@ -819,6 +880,12 @@ int advfs_log5_force(struct advfs_log5 *l)
 	if (err)
 		log5_fail(l);
 	return err;
+}
+
+void advfs_log5_shutdown(struct advfs_log5 *l)
+{
+	WRITE_ONCE(l->failed, true);
+	wake_up_all(&l->wait);
 }
 
 /* ------------------------------------------------------------------ */
@@ -931,7 +998,7 @@ static int log5_replay_write(struct advfs_log5 *l, struct log5_replay *rp)
 		submit_bio(bio);
 	}
 	blk_finish_plug(&plug);
-	wait_event(l->wait, !atomic_read(&l->nr_placing));
+	log5_wait_placed(l);
 	return log5_failed(l) || log5_flush(l, NULL) ? -EIO : 0;
 }
 
@@ -1060,11 +1127,11 @@ bad:
 		/* That can be over the next time, so there is nothing to
 		 * repair */
 		if (scan.bad_page != ADVFS5_LOG_NO_PAGE)
-			pr_err("reading page %u of the journal (byte %llu) failed with error %d\n",
+			pr_err("reading page %u of the journal (byte %llu) failed with error %d, run fsck if it stays\n",
 			    l->sbi->sb->s_id, scan.bad_page,
 			    log5_page_at(l, g, scan.bad_page), io.error);
 		else
-			pr_err("reading the journal failed with error %d\n",
+			pr_err("reading the journal failed with error %d, run fsck if it stays\n",
 			    l->sbi->sb->s_id, io.error);
 		err = io.error;
 		goto out;
@@ -1090,7 +1157,7 @@ static void log5_free_all(struct advfs_log5 *l)
 
 	/* Writes that are under way lead here. The last one can still have the
 	 * lock when its count is 0. */
-	wait_event(l->wait, !atomic_read(&l->nr_placing));
+	log5_wait_placed(l);
 	for (i = 0; i < ADVFS5_LOG_MAX_FLIGHT; i++)
 		wait_event(l->wait, !atomic_read(&l->seg[i].bios));
 	spin_lock_irq(&l->wait.lock);
@@ -1098,6 +1165,10 @@ static void log5_free_all(struct advfs_log5 *l)
 
 	/* After an error there can be blocks that are only in a segment, or
 	 * only in the batch */
+	list_for_each_entry(b, &l->placing, list)
+		l->nr_placed--;
+	/* A block that somebody forgot while it was on the way */
+	WARN_ON_ONCE(l->nr_placed);
 	list_splice_init(&l->placing, &l->pinned);
 	for (i = 0; i < ADVFS5_LOG_MAX_FLIGHT; i++) {
 		for (j = 0; j < l->seg[i].nr_blk; j++) {
@@ -1125,6 +1196,31 @@ static void log5_free_all(struct advfs_log5 *l)
 	l->live = NULL;
 }
 
+/* Whether the log can be where the volume header says, and buffers be used */
+static bool log5_check_place(const struct advfs_log5 *l, uint64_t len,
+    uint32_t unit)
+{
+	uint64_t size = bdev_nr_bytes(l->vol->bdev);
+	uint32_t i;
+
+	if ((unit != 4096 && unit != 16384 && unit != 65536) ||
+	    (l->blk_size != 4096 && l->blk_size != 16384 &&
+	    l->blk_size != 65536))
+		return false;
+	if (l->start % unit || len % unit || l->start > size ||
+	    len > size - l->start)
+		return false;
+	for (i = 1; i <= l->sbi->max_vd_index; i++) {
+		struct advfs_volume *vol = advfs_extent_volume(l->sbi, i);
+
+		/* log5_forget() has to find what others have read */
+		if (vol && vol->bdev &&
+		    WARN_ON_ONCE(block_size(vol->bdev) != l->blk_size))
+			return false;
+	}
+	return true;
+}
+
 int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
     const uint8_t uuid[16], struct advfs_volume *vol, uint64_t start,
     uint64_t len, uint32_t unit, uint32_t blk_size, bool read_only)
@@ -1150,11 +1246,22 @@ int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
 	for (i = 0; i < ADVFS5_LOG_MAX_FLIGHT; i++)
 		l->seg[i].log = l;
 
+	if (!log5_check_place(l, len, unit)) {
+		pr_err("the journal has an impossible place or size, run fsck\n",
+		    sbi->sb->s_id);
+		return -EUCLEAN;
+	}
 	memcpy(g.uuid, uuid, sizeof(g.uuid));
 	len /= ADVFS5_LOG_PGSZ;
 	if (len < 6ULL * g.unit || len > 0x7FFFFFFF)
 		return -EUCLEAN;
 	g.ring = (uint32_t)len - 2 * g.unit;
+	if (bdev_logical_block_size(vol->bdev) > ADVFS5_LOG_PGSZ) {
+		pr_err("the journal has pages of %u bytes, but the device has sectors of %u\n",
+		    sbi->sb->s_id, ADVFS5_LOG_PGSZ,
+		    bdev_logical_block_size(vol->bdev));
+		return -EINVAL;
+	}
 	/* A torn write of a segment would damage the one before it */
 	if (!read_only && bdev_physical_block_size(vol->bdev) > unit) {
 		pr_err("the physical sectors have %u bytes, more than the journal is made for, so only a read-only mount is possible\n",

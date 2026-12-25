@@ -23,6 +23,8 @@ typedef uint32_t blk_opf_t;
 #define HZ			100
 
 #define READ_ONCE(x)		(x)
+#define xchg(p, v)							\
+	({ __typeof__(*(p)) old_ = *(p); *(p) = (v); old_; })
 #define WRITE_ONCE(x, v)	((x) = (v))
 #define smp_load_acquire(p)	(*(p))
 #define smp_store_release(p, v)	(*(p) = (v))
@@ -211,6 +213,8 @@ typedef struct {
 } atomic_t;
 #define atomic_set(a, n)	((a)->v = (n))
 #define atomic_read(a)		((a)->v)
+#define atomic_read_acquire(a)	((a)->v)
+#define cond_resched()		((void)0)
 #define atomic_inc(a)		((void)(a)->v++)
 #define atomic_dec_and_test(a)	(CHECK_POS((a)->v), --(a)->v == 0)
 #define CHECK_POS(v)		((v) > 0 ? (void)0 : abort())
@@ -301,7 +305,9 @@ int blkdev_issue_flush(struct block_device *bdev);
 
 struct buffer_head *__getblk(struct block_device *bdev, sector_t blk,
     uint32_t size);
-struct buffer_head *__find_get_block(struct block_device *bdev, sector_t blk,
+#define block_size(b)		((void)(b), BLKSZ)
+#define bdev_logical_block_size(b)	((void)(b), 512U)
+struct buffer_head *__find_get_block_nonatomic(struct block_device *bdev, sector_t blk,
     uint32_t size);
 void brelse(struct buffer_head *bh);
 void lock_buffer(struct buffer_head *bh);

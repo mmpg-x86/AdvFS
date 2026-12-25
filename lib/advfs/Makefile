@@ -6,7 +6,8 @@ CFLAGS ?= -std=c99 -Wall -Wextra -Werror
 override CFLAGS += -I../../include -Iinclude -D_POSIX_C_SOURCE=200809L
 LIB    = libadvfs.a
 OBJS   = advfs_bmt.o advfs_extents.o advfs5_hdr.o advfs5_blk.o advfs5_crc.o \
-          advfs5_log.o advfs5_run.o advfs5_cell.o advfs5_folder.o
+          advfs5_log.o advfs5_run.o advfs5_cell.o advfs5_folder.o \
+          advfs5_tree.o advfs5_map.o advfs5_space.o
 
 .PHONY: all clean
 
@@ -26,6 +27,15 @@ advfs5_cell.o: advfs5_cell.c include/advfs5_cell.h include/advfs5_blk.h \
               include/advfs5_hdr.h ../../include/advfs/ods5.h \
               ../../include/advfs/ods5_file.h
 advfs5_folder.o: advfs5_folder.c include/advfs5_folder.h \
+              ../../include/advfs/ods5.h ../../include/advfs/ods5_file.h
+advfs5_tree.o: advfs5_tree.c include/advfs5_tree.h include/advfs5_blk.h \
+              include/advfs5_cell.h ../../include/advfs/ods5.h \
+              ../../include/advfs/ods5_file.h
+advfs5_space.o: advfs5_space.c include/advfs5_space.h include/advfs5_cell.h \
+              include/advfs5_blk.h ../../include/advfs/ods5.h \
+              ../../include/advfs/ods5_file.h
+advfs5_map.o: advfs5_map.c include/advfs5_map.h include/advfs5_tree.h \
+              include/advfs5_cell.h include/advfs5_blk.h \
               ../../include/advfs/ods5.h ../../include/advfs/ods5_file.h
 advfs5_crc.o: advfs5_crc.c include/advfs5_crc.h
 advfs5_run.o: advfs5_run.c include/advfs5_run.h include/advfs5_log.h \

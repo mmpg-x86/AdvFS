@@ -12,6 +12,9 @@
 #include "cell5_vectors.h"
 #include "log5_vectors.h"
 #include "hdr5_vectors.h"
+#include "tree5_vectors.h"
+#include "map5_vectors.h"
+#include "edit5_vectors.h"
 #include "units_vectors.h"
 
 /* ------------------------------------------------------------------ */
@@ -263,7 +266,7 @@ static void advfs_test_log5(struct kunit *test)
 }
 
 /* ------------------------------------------------------------------ */
-/* Cells and folders of version 5                                     */
+/* Cells, folders and trees of version 5                              */
 /* ------------------------------------------------------------------ */
 
 static void advfs_test_cell5(struct kunit *test)
@@ -297,6 +300,55 @@ static void advfs_test_cell5(struct kunit *test)
 	KUNIT_EXPECT_EQ_MSG(test, cell5_run_places(), 0, "line");
 }
 
+static void advfs_test_tree5(struct kunit *test)
+{
+	uint8_t *blk = kunit_kzalloc(test, 4096, GFP_KERNEL);
+	const char *why;
+	size_t i;
+
+	KUNIT_ASSERT_NOT_NULL(test, blk);
+	for (i = 0; i < ARRAY_SIZE(tree5_vectors); i++) {
+		why = tree5_run(&tree5_vectors[i], blk);
+		KUNIT_EXPECT_NULL_MSG(test, why, "%s: %s",
+		    tree5_vectors[i].name, why);
+	}
+	KUNIT_EXPECT_EQ_MSG(test, tree5_run_finds(blk), 0, "line or case");
+}
+
+/* Random changes of bitmaps, folders and cells, against models of them */
+static void advfs_test_edit5(struct kunit *test)
+{
+	struct edit5_test *t = kvzalloc(sizeof(*t), GFP_KERNEL);
+	u32 seed;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	for (seed = 1; seed <= 10; seed++) {
+		KUNIT_EXPECT_EQ_MSG(test, edit5_bits(t, seed, 20), 0,
+		    "bits, history %u, line of edit5_vectors.h", seed);
+		KUNIT_EXPECT_EQ_MSG(test, edit5_folder(t, seed, 200), 0,
+		    "names, history %u, line of edit5_vectors.h", seed);
+		KUNIT_EXPECT_EQ_MSG(test, edit5_cell(t, seed, 200), 0,
+		    "records, history %u, line of edit5_vectors.h", seed);
+		cond_resched();
+	}
+	kvfree(t);
+}
+
+/* Random changes of a map, against a model of it */
+static void advfs_test_map5(struct kunit *test)
+{
+	struct map5_test *t = kvzalloc(sizeof(*t), GFP_KERNEL);
+	u32 seed;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	for (seed = 1; seed <= 10; seed++) {
+		KUNIT_EXPECT_EQ_MSG(test, map5_run(t, seed, 1000), 0,
+		    "history %u, line of map5_vectors.h", seed);
+		cond_resched();
+	}
+	kvfree(t);
+}
+
 static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_units),
 	KUNIT_CASE(advfs_test_blk_disk),
@@ -306,6 +358,9 @@ static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_blk5),
 	KUNIT_CASE(advfs_test_log5),
 	KUNIT_CASE(advfs_test_cell5),
+	KUNIT_CASE(advfs_test_tree5),
+	KUNIT_CASE(advfs_test_map5),
+	KUNIT_CASE(advfs_test_edit5),
 	{}
 };
 

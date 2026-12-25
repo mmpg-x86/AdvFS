@@ -65,6 +65,10 @@ void advfs5_run_start(struct advfs5_run *r, const struct advfs5_log_geo *g,
  */
 bool advfs5_run_room(const struct advfs5_run *r);
 
+/* So much of the ring, or of the numbers of segments, is in use that the tail
+ * should move, before somebody has to wait for that. */
+bool advfs5_run_half_full(const struct advfs5_run *r);
+
 /* May a segment be written, or are too many under way? */
 bool advfs5_run_may_write(const struct advfs5_run *r);
 

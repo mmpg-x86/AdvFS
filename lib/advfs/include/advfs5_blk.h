@@ -54,6 +54,11 @@ void advfs5_blk_seal(void *blk, uint32_t size, uint64_t seq);
 enum advfs5_blk_state advfs5_blk_check(const void *blk, uint32_t size,
     const uint8_t uuid[16], uint64_t addr, const struct advfs5_blk_owner *owner);
 
+/* Only the part about the owner. For a block that is in memory and was checked
+ * when it was read: the checksum is wrong after a change, until it is sealed. */
+enum advfs5_blk_state advfs5_blk_fits(const void *blk,
+    const struct advfs5_blk_owner *owner);
+
 /* A few words for a message, never NULL */
 const char *advfs5_blk_strstate(enum advfs5_blk_state state);
 

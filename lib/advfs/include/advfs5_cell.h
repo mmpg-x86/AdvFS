@@ -114,6 +114,27 @@ bool advfs5_cellrec_known(const advfs5_cellrec_t *r);
  * fixed cells that are not files: with the filesystem. */
 enum advfs5_access advfs5_cell_access(const advfs5_cell_t *c);
 
+/*
+ * Changes of a cell that is right. Pointers to other records do not stay valid.
+ */
+
+/* Make it the cell at a place in the chain of a file, without records */
+void advfs5_cell_init(advfs5_cell_t *c, const struct advfs5_cell_owner *owner);
+
+/* The bytes that a new record can have, after its first 8 */
+uint32_t advfs5_cell_room(const advfs5_cell_t *c);
+
+/* Add a record with version 1 behind the others. What follows its 8 bytes, all
+ * zero, or NULL if there is no room. */
+void *advfs5_cellrec_add(advfs5_cell_t *c, uint32_t type, uint32_t len);
+
+/* Give a record another length, after its 8 bytes. Its bytes stay, and new ones
+ * are zero. False if there is no room. */
+bool advfs5_cellrec_resize(advfs5_cell_t *c, const advfs5_cellrec_t *r,
+    uint32_t len);
+
+void advfs5_cellrec_remove(advfs5_cell_t *c, const advfs5_cellrec_t *r);
+
 /* A few words for a message, never NULL */
 const char *advfs5_cell_strstate(enum advfs5_cell_state state);
 

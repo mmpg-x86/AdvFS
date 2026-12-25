@@ -2,7 +2,7 @@
 
 | Directory | Contents |
 |---|---|
-| [`module/`](module/) | The Linux kernel module (`advfs.ko`, target kernel 6.12): mount, inodes, directories, file I/O through iomap, block allocation, transactions (ftx), log and recovery, and multi-volume ioctls. |
+| [`module/`](module/) | The Linux kernel module (`advfs.ko`, for Linux 6.18 and newer, tested with 7.1 and mainline): mount, inodes, directories, file I/O through iomap, block allocation, transactions (ftx), log and recovery, and multi-volume ioctls. |
 | [`tests/`](tests/) | Bash test suite that loads the module and mounts images, plus xfstests setup. Run it inside a disposable VM. `results/` holds past gate reports. |
 
 Build against the running kernel:

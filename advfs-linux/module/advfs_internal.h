@@ -1289,4 +1289,12 @@ void advfs_tru64_kill_sb(struct super_block *sb);
 int advfs_tru64_init(void);
 void advfs_tru64_exit(void);
 
+/* advfs_v5_super.c and advfs_v5_inode.c */
+int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc);
+int advfs_v5_select(struct fs_context *fc, const char *name);
+bool advfs_v5_sb(struct super_block *sb);
+void advfs_v5_kill_sb(struct super_block *sb);
+int advfs_v5_inode_init(void);
+void advfs_v5_inode_exit(void);
+
 #endif /* _ADVFS_INTERNAL_H_ */

@@ -10,6 +10,7 @@
 /* It has the same names for something else */
 #undef GRAIN
 #undef MAX_LIVE
+#define PLACE_BLOCKS	3U
 #define log5_poll	module_poll
 #define log5_place	module_place
 #define log5_read	module_read
@@ -108,6 +109,7 @@ static uint32_t io_time;		/* writes need longer with more */
 static int idle;			/* times that nobody could go on */
 static struct delayed_work *works[4];
 static int nr_works;
+static uint64_t tail_work_seq;		/* next one when it began the last time */
 
 static void fsync_thread(struct log5 *l);
 static void bios_poll(void);
@@ -149,6 +151,8 @@ void log5_abandon(void)
 	abort();
 }
 
+static void note_work(const struct delayed_work *work);
+
 static void thread_main(void)
 {
 	struct thread *t = &threads[now];
@@ -156,6 +160,7 @@ static void thread_main(void)
 	__sanitizer_finish_switch_fiber(NULL, &threads[last].bottom,
 	    &threads[last].size);
 	if (t->work) {
+		note_work(t->work);
 		t->work->work.fn(&t->work->work);
 		t->work->running = false;
 	} else {
@@ -467,7 +472,7 @@ int blkdev_issue_flush(struct block_device *bdev)
 	return 0;
 }
 
-struct buffer_head *__find_get_block(struct block_device *bdev, sector_t blk,
+struct buffer_head *__find_get_block_nonatomic(struct block_device *bdev, sector_t blk,
     uint32_t size)
 {
 	struct buffer_head *bh = &bufs[blk - first_blk];
@@ -483,7 +488,7 @@ struct buffer_head *__find_get_block(struct block_device *bdev, sector_t blk,
 struct buffer_head *__getblk(struct block_device *bdev, sector_t blk,
     uint32_t size)
 {
-	struct buffer_head *bh = __find_get_block(bdev, blk, size);
+	struct buffer_head *bh = __find_get_block_nonatomic(bdev, blk, size);
 
 	if (bh || no_memory(GFP_KERNEL))
 		return bh;
@@ -552,6 +557,7 @@ static void reset_all(void)
 	now = 0;
 	is_dead = false;
 	nr_works = 0;
+	tail_work_seq = 0;
 	for (i = 0; i < nr_bios; i++)
 		free(bios[i].copy);
 	nr_bios = 0;
@@ -774,6 +780,27 @@ void advfs_extent_discard_give(struct advfs_volume *vol, advfs_blk_t blk,
 	mounted->blk[b].used = false;
 }
 
+static void note_work(const struct delayed_work *work)
+{
+	if (work == &mounted->k.tail_work)
+		tail_work_seq = mounted->k.run.next_seq;
+}
+
+/* Nobody may have to wait until the ring is full, or until somebody else comes,
+ * for blocks to go to their place */
+static void work_is_queued(struct advfs_log5 *k)
+{
+	const struct delayed_work *w = &k->tail_work;
+
+	if (log5_failed(k) || k->lock.owner || k->tail_lock.owner)
+		return;
+	/* It has seen the newest segment already, or it comes soon */
+	if (advfs5_run_half_full(&k->run) && k->run.next_seq > tail_work_seq)
+		CHECK(w->running || (w->pending && w->delay == 0));
+	if (!k->open && !list_empty(&k->pinned))
+		CHECK(w->running || w->pending);
+}
+
 void log5_end(struct log5 *l)
 {
 	struct advfs_log5_change c[NBLK];
@@ -796,6 +823,7 @@ void log5_end(struct log5 *l)
 		}
 	}
 	CHECK(!advfs_log5_commit(&l->k, c, nr, f, nr_free) || has_failed);
+	work_is_queued(&l->k);
 	for (i = 0; i < nr; i++)
 		brelse(c[i].bh);
 }
@@ -804,8 +832,14 @@ void log5_poll(struct log5 *l)
 {
 	bios_poll();
 	shim_preempt();
+	work_is_queued(&l->k);
 	if (rnd(4) == 0)
 		rewrite(l, rnd(NBLK));
+	if (rnd(5000) == 0) {
+		trace("shutdown\n");
+		has_failed = true;
+		advfs_log5_shutdown(&l->k);
+	}
 }
 
 void log5_commit(struct log5 *l)
@@ -837,7 +871,8 @@ static void fsync_thread(struct log5 *l)
 	for (b = 0; b < NBLK; b++)
 		data[b] = l->blk[b].data_io;
 	if (advfs_log5_force(&l->k)) {
-		CHECK(has_failed);
+		/* Not even the next one may tell that all is well */
+		CHECK(has_failed && log5_has_failed(l));
 	} else {
 		CHECK(l->k.run.durable_txn >= txn);
 		for (b = 0; b < NBLK; b++)

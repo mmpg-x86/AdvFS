@@ -11,6 +11,18 @@
 
 struct advfs_log5_blk;
 
+/*
+ * Commit, force and reclaim sleep, wait for I/O, and take tail_lock, lock and
+ * the lock of a buffer, in this order. So their caller must not hold a buffer
+ * lock, and no lock that is taken under one of these or in the end of a write.
+ * That includes bdev_sem and the locks of the allocator, which gets blocks back
+ * under tail_lock.
+ *
+ * The buffer of a block that is in the log has a checksum that is only right
+ * once the block goes to its place. Whoever checks blocks must do that when they
+ * are read from the disk, and not each time that a buffer is used.
+ */
+
 /* A segment that is under way */
 struct advfs_log5_seg {
 	struct advfs_log5	*log;
@@ -47,6 +59,7 @@ struct advfs_log5 {
 	struct list_head	pinned;		/* blocks that are not in their
 						 * place, by their pin */
 	struct list_head	placing;	/* the same, being written */
+	uint32_t		nr_placed;	/* in that list */
 	struct list_head	freed;		/* advfs_log5_run, by seq */
 
 	/* Only one thread moves the tail. Taken before lock. */
@@ -81,7 +94,8 @@ struct advfs_log5_free {
 /*
  * Find the log, replay it, and begin a new epoch. If the device cannot be
  * written, the blocks stay in the buffer cache until advfs_log5_close().
- * -EUCLEAN if the log is damaged, and -EIO if it cannot be read, with a message.
+ * -EUCLEAN if the log is damaged, and -EIO or the error of the device if it
+ * cannot be read, with a message.
  */
 int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
     const uint8_t uuid[16], struct advfs_volume *vol, uint64_t start,
@@ -98,11 +112,16 @@ int advfs_log5_close(struct advfs_log5 *l);
 int advfs_log5_commit(struct advfs_log5 *l, const struct advfs_log5_change *c,
     uint32_t nr, const struct advfs_log5_free *f, uint32_t nr_free);
 
-/* The most blocks in one transaction */
+/* The most blocks that one transaction can change, at least 64 if the ring has
+ * the size that mkfs gives it. It can free any number. */
 uint32_t advfs_log5_max_blocks(const struct advfs_log5 *l);
 
 /* All commits and all data written before are durable */
 int advfs_log5_force(struct advfs_log5 *l);
+
+/* No new segments. What another thread has begun to write can still arrive, in
+ * the right order, and the next mount replays what is durable. */
+void advfs_log5_shutdown(struct advfs_log5 *l);
 
 /* The allocator found nothing: get blocks back that were freed */
 int advfs_log5_reclaim(struct advfs_log5 *l);
