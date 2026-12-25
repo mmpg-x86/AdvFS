@@ -51,6 +51,8 @@ typedef struct advfs_t64 {
 	advfs_t64_home_t *home;		/* sorted; from all mcells */
 	uint32_t	 nhome, home_alloc;
 	bool		 have_homes;
+	advfs_t64_home_t *shared;	/* files with blocks of others */
+	uint32_t	 nshared;
 	bool		 nomem;
 } advfs_t64_t;
 

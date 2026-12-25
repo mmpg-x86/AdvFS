@@ -344,7 +344,7 @@ map_load(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 	int rc = ADVFS_E_OK;
 
 	memset(map, 0, sizeof(*map));
-	xr = chain_find(t, rsvd, prim, ADVFS_BSR_XTNTS, sizeof(*xr), NULL,
+	xr = chain_find(t, rsvd, prim, ADVFS_BSR_XTNTS, sizeof(*xr), &len,
 	    &mc, &broken);
 	if (xr == NULL || ADVFS_R32(xr->blksPerPage) != ADVFS_T64_PG_BLKS ||
 	    (ADVFS_R32(xr->type) != ADVFS_BSXMT_APPEND &&
@@ -363,7 +363,9 @@ map_load(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 	if (!stripe && (rsvd || t->version >= ADVFS_T64_RBMT_VERSION)) {
 		cur = map;
 		n = ADVFS_R16(xr->firstXtnt.xCnt);
-		if (n > ADVFS_BMT_XTNTS)
+		/* That of the file for the boot blocks has room for more */
+		if (n > (len - offsetof(advfs_t64_xtnts_t, firstXtnt.bsXA)) /
+		    sizeof(*x))
 			rc = map_fail(map, ADVFS_MAP_ORDER,
 			    "has a damaged map");
 		else
@@ -1335,6 +1337,24 @@ t64_props(const advfs_src_t *src, const advfs_file_t *f, advfs_props_t *pr)
 	return rc;
 }
 
+/* The files with blocks that others have too.  A clone has what it does not
+ * have itself from its original. */
+static bool
+t64_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg,
+    uint32_t *nerr)
+{
+	const advfs_t64_set_t *s = src->set;
+	uint32_t i;
+
+	for (i = 0; i < s->t->nshared; i++) {
+		if (s->t->shared[i].set == s->tag ||
+		    (s->orig_tag != 0 && s->t->shared[i].set == s->orig_tag))
+			fn(arg, s->t->shared[i].num);
+	}
+	*nerr = 0;
+	return true;
+}
+
 static const advfs_src_ops_t t64_ops = {
 	.open		= t64_open,
 	.open_cell	= t64_open_cell,
@@ -1347,6 +1367,7 @@ static const advfs_src_ops_t t64_ops = {
 	.tag_page	= t64_tag_page,
 	.bmt		= t64_bmt,
 	.bmt_page	= t64_bmt_page,
+	.gaps		= t64_gaps,
 	.first_slot	= true,
 };
 
@@ -1600,6 +1621,20 @@ set_add(advfs_t64_t *t, uint32_t tag, const advfs_cell_ref_t *c,
 	return ADVFS_E_OK;
 }
 
+/* Not one that is being deleted.  Nobody knows what another state means. */
+static bool
+set_wanted(advfs_t64_t *t, uint32_t tag, const advfs_fileset_entry_t *fe)
+{
+	const uint16_t state = ADVFS_R16(fe->state);
+
+	if (state == ADVFS_BFS_ODS_DELETED)
+		return false;
+	if (state != ADVFS_BFS_ODS_VALID)
+		bad(t, "Fileset %u has the state %u and not that of one in "
+		    "use: its files can be incomplete.", tag, state);
+	return true;
+}
+
 /* The directory of the filesets: the newest entry of a volume tells its tag */
 static bool
 setdir_find(advfs_t64_t *t, advfs_map_t *dir, int *rc)
@@ -1652,7 +1687,7 @@ sets_scan(advfs_t64_t *t)
 			continue;
 		fe = chain_find(t, false, &h->cell, ADVFS_BSR_BFS_ATTR,
 		    sizeof(*fe), NULL, &mc, &broken);
-		if (fe == NULL || ADVFS_R16(fe->state) != ADVFS_BFS_ODS_VALID)
+		if (fe == NULL || !set_wanted(t, h->num, fe))
 			continue;
 		rc = set_add(t, h->num, &h->cell, fe);
 		if (rc != ADVFS_E_OK)
@@ -1712,8 +1747,8 @@ sets_load(advfs_t64_t *t, bool trouble)
 			trouble = true;
 			continue;	/* found below, if it is there */
 		}
-		if (ADVFS_R16(fe->state) != ADVFS_BFS_ODS_VALID)
-			continue;	/* it is being deleted */
+		if (!set_wanted(t, num, fe))
+			continue;
 		rc = set_add(t, num, &c, fe);
 	}
 	advfs_map_free(&dir);
@@ -1791,6 +1826,245 @@ ids_compare(advfs_t64_t *t)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* Blocks                                                             */
+/* ------------------------------------------------------------------ */
+
+/* What is known of the blocks of a volume, a bit for each one of its bitmap */
+struct blocks {
+	uint64_t	 nbits;
+	uint8_t		*used;		/* a map has it */
+	uint8_t		*twice;		/* and another one too */
+	uint8_t		*sbm;		/* it is in use in the bitmap */
+	bool		 have_sbm;	/* all of it could be read */
+};
+
+static bool
+bit(const uint8_t *map, uint64_t i)
+{
+	return map[i / 8U] >> (i % 8U) & 1U;
+}
+
+/* Blocks of 512 bytes for each bit */
+static uint32_t
+bit_blks(const advfs_t64_t *t)
+{
+	return t->version >= ADVFS_T64_RBMT_VERSION ? ADVFS_T64_PG_BLKS : 2U;
+}
+
+static struct blocks *
+blocks_of(const advfs_t64_t *t, struct blocks *b, uint32_t vd)
+{
+	const advfs_volume_t *v = advfs_dom_vol(t->dom, vd);
+
+	return v == NULL ? NULL : &b[v - t->dom->vol];
+}
+
+static void
+blocks_use(const advfs_t64_t *t, struct blocks *b, const advfs_map_t *map)
+{
+	const uint32_t blks = bit_blks(t);
+	const advfs_run_t *r;
+	struct blocks *v;
+	uint32_t i;
+	uint64_t k, to;
+
+	for (i = 0; i < map->nrun; i++) {
+		r = &map->run[i];
+		v = blocks_of(t, b, r->vd);
+		if (!has_blk(r->blk) || v == NULL)
+			continue;
+		to = (r->blk + (uint64_t)r->cnt * ADVFS_T64_PG_BLKS + blks -
+		    1U) / blks;
+		for (k = r->blk / blks; k < to && k < v->nbits; k++) {
+			if (bit(v->used, k))
+				v->twice[k / 8U] |= (uint8_t)(1U << (k % 8U));
+			v->used[k / 8U] |= (uint8_t)(1U << (k % 8U));
+		}
+	}
+}
+
+/* The file has blocks that another one has too */
+static int
+blocks_shared(advfs_t64_t *t, struct blocks *b, const advfs_map_t *map,
+    const advfs_mcell_t *mc)
+{
+	const uint32_t blks = bit_blks(t);
+	const advfs_run_t *r;
+	const struct blocks *v;
+	advfs_t64_home_t *h;
+	bool found = false;
+	uint32_t i;
+	uint64_t k, to;
+
+	for (i = 0; i < map->nrun && !found; i++) {
+		r = &map->run[i];
+		v = blocks_of(t, b, r->vd);
+		if (!has_blk(r->blk) || v == NULL)
+			continue;
+		to = (r->blk + (uint64_t)r->cnt * ADVFS_T64_PG_BLKS + blks -
+		    1U) / blks;
+		for (k = r->blk / blks; k < to && k < v->nbits && !found; k++)
+			found = bit(v->twice, k);
+	}
+	if (!found)
+		return ADVFS_E_OK;
+	h = realloc(t->shared, (t->nshared + 1U) * sizeof(*h));
+	if (h == NULL)
+		return ADVFS_E_NOMEM;
+	t->shared = h;
+	h += t->nshared++;
+	memset(h, 0, sizeof(*h));
+	h->set = ADVFS_R32(mc->bfSetTag.num);
+	h->num = ADVFS_R32(mc->tag.num);
+	return ADVFS_E_OK;
+}
+
+/* All files of the volume, also those that are being deleted.  First take down
+ * their blocks, and then which of them share some. */
+static int
+blocks_files(advfs_t64_t *t, struct blocks *b, const advfs_volume_t *v,
+    bool shared)
+{
+	const advfs_map_t *bmt = &v->rsv[ADVFS_RSV_BMT];
+	advfs_cell_ref_t c = { v->vd, 0, 0 };
+	advfs_bmt_page_t pg;
+	advfs_map_t map;
+	int rc = ADVFS_E_OK;
+
+	for (c.page = 0; c.page < bmt->npages; c.page++) {
+		if (page_read(t, bmt, c.page, &pg) != ADVFS_E_OK)
+			continue;
+		for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
+			if (!is_prim(&pg.bsMCA[c.cell]))
+				continue;
+			rc = map_load(t, false, &c, &map);
+			if (rc == ADVFS_E_OK && shared)
+				rc = blocks_shared(t, b, &map,
+				    &pg.bsMCA[c.cell]);
+			else if (rc == ADVFS_E_OK)
+				blocks_use(t, b, &map);
+			advfs_map_free(&map);
+			if (rc != ADVFS_E_OK)
+				return rc;
+		}
+	}
+	return rc;
+}
+
+/* The blocks of the reserved files, and what the bitmap says */
+static int
+blocks_rsvd(advfs_t64_t *t, struct blocks *b, const advfs_volume_t *v)
+{
+	struct blocks *vb = &b[v - t->dom->vol];
+	const bool v4 = t->version >= ADVFS_T64_RBMT_VERSION;
+	advfs_cell_ref_t c = { v->vd, 0, 0 };
+	advfs_sbm_page_t pg;
+	advfs_map_t map;
+	uint32_t p, i;
+	uint64_t at;
+	int rc;
+
+	for (c.cell = 0; c.cell < ADVFS_T64_RSVD_TAGS; c.cell++) {
+		if (c.cell == ADVFS_T64_CELL_BMT || (c.cell == 0 && !v4))
+			continue;
+		rc = map_load(t, true, &c, &map);
+		if (rc != ADVFS_E_OK)
+			return rc;
+		blocks_use(t, b, &map);
+		if (c.cell != ADVFS_T64_CELL_SBM) {
+			advfs_map_free(&map);
+			continue;
+		}
+		vb->have_sbm = map.err == ADVFS_MAP_OK;
+		for (p = 0; (uint64_t)p * ADVFS_SBM_BITS < vb->nbits; p++) {
+			if (page_read(t, &map, p, &pg) != ADVFS_E_OK) {
+				vb->have_sbm = false;
+				break;
+			}
+			for (i = 0; i < ADVFS_SBM_BITS; i++) {
+				at = (uint64_t)p * ADVFS_SBM_BITS + i;
+				if (at < vb->nbits && (ADVFS_R32(pg.map[i /
+				    32U]) >> (i % 32U) & 1U))
+					vb->sbm[at / 8U] |= (uint8_t)(1U <<
+					    (at % 8U));
+			}
+		}
+		advfs_map_free(&map);
+	}
+	blocks_use(t, b, &v->rsv[ADVFS_RSV_BMT]);
+	return ADVFS_E_OK;
+}
+
+/*
+ * Compare the maps with the storage bitmap.  All else here comes from the maps
+ * of the files, so a map that leads to a wrong place, or that lacks a part and
+ * does not show it, can only be noticed here.
+ */
+static int
+blocks_check(advfs_t64_t *t)
+{
+	uint64_t nfree, nlost, ntwice, k;
+	struct blocks *b;
+	uint32_t i;
+	int rc = ADVFS_E_OK;
+
+	b = calloc(t->dom->nvol, sizeof(*b));
+	if (b == NULL)
+		return ADVFS_E_NOMEM;
+	for (i = 0; i < t->dom->nvol; i++) {
+		b[i].nbits = (t->dom->vol[i].dev_pgs + 1ULL) *
+		    ADVFS_T64_PG_BLKS / bit_blks(t);
+		b[i].used = calloc((size_t)(b[i].nbits / 8U + 1U), 1);
+		b[i].twice = calloc((size_t)(b[i].nbits / 8U + 1U), 1);
+		b[i].sbm = calloc((size_t)(b[i].nbits / 8U + 1U), 1);
+		if (b[i].used == NULL || b[i].twice == NULL ||
+		    b[i].sbm == NULL)
+			rc = ADVFS_E_NOMEM;
+	}
+	for (i = 0; i < t->dom->nvol && rc == ADVFS_E_OK; i++)
+		rc = blocks_rsvd(t, b, &t->dom->vol[i]);
+	for (i = 0; i < t->dom->nvol && rc == ADVFS_E_OK; i++)
+		rc = blocks_files(t, b, &t->dom->vol[i], false);
+	for (i = 0; i < t->dom->nvol && rc == ADVFS_E_OK; i++) {
+		nfree = nlost = ntwice = 0;
+		for (k = 0; k < b[i].nbits; k++) {
+			ntwice += bit(b[i].twice, k);
+			nfree += bit(b[i].used, k) && !bit(b[i].sbm, k);
+			nlost += !bit(b[i].used, k) && bit(b[i].sbm, k);
+		}
+		if (ntwice > 0)
+			bad(t, "Volume %u: %llu KB belong to more than one "
+			    "file.", t->dom->vol[i].vd,
+			    (unsigned long long)ntwice * bit_blks(t) / 2U);
+		if (!b[i].have_sbm) {
+			bad(t, "Volume %u: the storage bitmap cannot be read, "
+			    "so the maps of the files cannot be compared with "
+			    "it.", t->dom->vol[i].vd);
+			continue;
+		}
+		if (nfree > 0)
+			bad(t, "Volume %u: files have %llu KB that are free in "
+			    "the storage bitmap: they can have other data.",
+			    t->dom->vol[i].vd,
+			    (unsigned long long)nfree * bit_blks(t) / 2U);
+		if (nlost > 0)
+			bad(t, "Volume %u: %llu KB are in use, but no file has "
+			    "them: files can lack a part, or be missing.",
+			    t->dom->vol[i].vd,
+			    (unsigned long long)nlost * bit_blks(t) / 2U);
+	}
+	for (i = 0; i < t->dom->nvol && rc == ADVFS_E_OK; i++)
+		rc = blocks_files(t, b, &t->dom->vol[i], true);
+	for (i = 0; i < t->dom->nvol; i++) {
+		free(b[i].used);
+		free(b[i].twice);
+		free(b[i].sbm);
+	}
+	free(b);
+	return rc;
+}
+
 int
 advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 {
@@ -1831,6 +2105,8 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 		if ((t->set[i % t->nset].orig_tag != 0) == (i >= t->nset))
 			rc = set_open(&t->set[i % t->nset]);
 	}
+	if (rc == ADVFS_E_OK)
+		rc = blocks_check(t);
 	if (rc == ADVFS_E_OK && t->nomem)
 		rc = ADVFS_E_NOMEM;
 	if (rc != ADVFS_E_OK) {
@@ -1852,5 +2128,6 @@ advfs_t64_close(advfs_t64_t *t)
 	}
 	free(t->set);
 	free(t->home);
+	free(t->shared);
 	memset(t, 0, sizeof(*t));
 }

@@ -1150,6 +1150,7 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 	advfs_file_t root;
 	struct sv_name *n;
 	uint64_t room = 0;
+	uint32_t nerr = 0;
 	bool have_root;
 	uint32_t i;
 	int rc;
@@ -1183,10 +1184,16 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 	if (room > sum->room)
 		room = sum->room;
 	sv.room = room;
-	if (src->op->gaps != NULL && !src->op->gaps(src, note_gap, &sv)) {
+	if (!src->op->gaps(src, note_gap, &sv, &nerr)) {
 		sv.nbad++;
 		fprintf(log, "The mcells cannot be checked: parts of files "
 		    "can be missing without a message.\n");
+	}
+	if (nerr > 0) {
+		sv.nbad++;
+		fprintf(log, "fsck_advfs finds %u errors in the volume.  Files "
+		    "that have no message here can have wrong contents too.\n",
+		    nerr);
 	}
 
 	rc = open_tag(&sv, ADVFS_TAG_ROOT, &root);
@@ -1326,7 +1333,8 @@ own_bmt_page(const advfs_src_t *src, uint32_t i, uint32_t page)
  * Only a look at all mcells tells that, as fsck does it.
  */
 static bool
-own_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg)
+own_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg,
+    uint32_t *nerr)
 {
 	advfs_check_opt_t opt;
 	advfs_check_res_t res;
@@ -1340,6 +1348,7 @@ own_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg)
 		return false;
 	advfs_check(src->dom, &opt, &res);
 	fclose(opt.out);
+	*nerr = res.nerr;
 	return !res.fatal && res.nio == 0;
 }
 

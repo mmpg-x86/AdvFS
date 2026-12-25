@@ -32,6 +32,7 @@
  */
 #define ADVFS_T64_RSVD_TAGS	6U
 #define ADVFS_T64_CELL_RBMT	0U	/* version 3: the BMT */
+#define ADVFS_T64_CELL_SBM	1U	/* storage bitmap */
 #define ADVFS_T64_CELL_SETDIR	2U	/* tag directory of the filesets */
 #define ADVFS_T64_CELL_BMT	4U	/* only in version 4 */
 
