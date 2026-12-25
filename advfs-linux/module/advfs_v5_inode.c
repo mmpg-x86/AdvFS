@@ -9,6 +9,7 @@
 #include <linux/pagemap.h>
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
+#include <linux/sched/signal.h>
 #include <linux/xattr.h>
 
 #include "advfs_v5.h"
@@ -52,6 +53,8 @@ static int v5_chain_next(struct v5_chain *ch)
 		return -ENODATA;
 	if (ch->owner.place > U16_MAX)
 		return -EUCLEAN;
+	if (fatal_signal_pending(current))
+		return -EINTR;
 	err = advfs_v5_read_cell(ch->sb, ch->next, &ch->owner, &ch->c);
 	if (err)
 		return err;
@@ -352,6 +355,10 @@ static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 		return 0;
 	}
 
+	/* A search for data or holes can look at a billion pieces */
+	cond_resched();
+	if (flags & IOMAP_REPORT && fatal_signal_pending(current))
+		return -EINTR;
 	err = advfs_v5_lookup(sb, &vi->map, pos >> vs->blk_bits, &x);
 	if (err)
 		return err;

@@ -565,9 +565,19 @@ static struct inode *v5_root(struct super_block *sb, const char *name)
 /* The super block can be there already, with another fileset */
 int advfs_v5_select(struct fs_context *fc, const char *name)
 {
-	struct inode *inode = v5_root(fc->root->d_sb, name);
+	const struct v5_sb *vs = V5_SB(fc->root->d_sb);
+	const struct advfs_mount_opts *opts = fc->fs_private;
 	struct dentry *root;
+	struct inode *inode;
 
+	/* It can be mounted already */
+	if (opts->norecovery != vs->norecovery)
+		return invalf(fc, "the volume is mounted already %s norecovery",
+		    vs->norecovery ? "with" : "without");
+	if (opts->volume_paths && (!vs->volume_paths ||
+	    strcmp(opts->volume_paths, vs->volume_paths)))
+		return invalf(fc, "the volume is mounted already with other volumes");
+	inode = v5_root(fc->root->d_sb, name);
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
 	if (inode == d_inode(fc->root)) {
@@ -734,6 +744,11 @@ static void v5_put_buffers(struct v5_sb *vs)
 	}
 	if (vs->log_open)
 		advfs_log5_close(&vs->log);
+	/* After a read-only mount the device has older contents than its cache
+	 * can have */
+	for (vd = 1; vs->log_open && vd <= ADVFS5_MAX_VD; vd++)
+		if (vs->vol[vd])
+			invalidate_bdev(vs->vol[vd]->bdev);
 	vs->log_open = false;
 	advfs_v5_txn_exit(vs);
 }
@@ -749,6 +764,13 @@ static int v5_freeze(struct super_block *sb)
 	return V5_SB(sb)->txn ? advfs_log5_reclaim(&V5_SB(sb)->log) : 0;
 }
 
+/* The device is gone */
+static void v5_shutdown(struct super_block *sb)
+{
+	if (V5_SB(sb)->log_open)
+		advfs_log5_shutdown(&V5_SB(sb)->log);
+}
+
 static void v5_put_super(struct super_block *sb)
 {
 	v5_put_buffers(V5_SB(sb));
@@ -762,6 +784,7 @@ static const struct super_operations v5_sops = {
 	.statfs		= v5_statfs,
 	.sync_fs	= v5_sync_fs,
 	.freeze_fs	= v5_freeze,
+	.shutdown	= v5_shutdown,
 	.show_options	= v5_show_options,
 };
 
@@ -993,7 +1016,10 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 	if (fc->sb_flags & SB_RDONLY)
 		return sb_rdonly(sb) ? 0 : sync_filesystem(sb);
 	/* What a writable mount needs is made ready only at the first one */
-	return V5_SB(sb)->txn && !advfs_v5_shut_down(sb) ? 0 : -EROFS;
+	if (V5_SB(sb)->txn && !advfs_v5_shut_down(sb))
+		return 0;
+	errorf(fc, "to write, unmount it and mount it again");
+	return -EROFS;
 }
 
 void advfs_v5_kill_sb(struct super_block *sb)
