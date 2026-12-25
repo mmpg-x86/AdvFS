@@ -79,6 +79,12 @@ expect(int line, int rc, int want, const char *text)
 	expect(__LINE__, run(MKFS_PATH, args, ""), want, text)
 
 static void
+resize_only(uint64_t size)
+{
+	CHECK(ftruncate(fd, (off_t)size) == 0);
+}
+
+static void
 resize(uint64_t size)
 {
 	CHECK(ftruncate(fd, 0) == 0 && ftruncate(fd, (off_t)size) == 0);
@@ -988,11 +994,31 @@ other_volume(void)
 	    r->size = ADVFS_W64((uint64_t)bs << 40));
 }
 
+/* A piece on a volume that the table does not have, instead of its blocks */
+static void
+no_volume(void)
+{
+	IN_CELL(C_FOLDER, ADVFS5_CR_EXTENTS, advfs5_extent_t, {
+	    set_bits(advfs5_addr_blk(ADVFS_R64(r[0].at)), 1, false, 0);
+	    r[0].at = ADVFS_W64(advfs5_addr(9, 64)); });
+}
+
+static void
+new_seq(void)
+{
+	uint8_t *p = (uint8_t *)get(cells + 2U) - sizeof(advfs5_blk_t);
+
+	advfs5_blk_seal(p, bs, 999);
+	CHECK(pwrite(fd, p, bs, (off_t)((cells + 2U) * bs)) == (ssize_t)bs);
+}
+
 static const struct damage {
 	void		(*make)(void);
 	const char	*text;
 } damages[] = {
 	{ bad_reuse,	"belongs to another file" },
+	{ no_volume,	"on volume 9, which there is not" },
+	{ new_seq,	"a block has a change from segment 999" },
 	{ lost_file,	"but nothing leads to it" },
 	{ lost_file,	"which does not exist" },
 	{ two_numbers,	"has another owner too" },
@@ -1109,6 +1135,166 @@ volume(uint32_t kib, uint64_t size)
 	CHECK(!res.replay && !res.missing && !res.newer);
 }
 
+/* The header and its copies, with one change by the caller */
+static void
+put_hdrs(const advfs5_hdr_t *h, bool copies)
+{
+	const uint64_t pos[] = { ADVFS5_HDR_POS, ADVFS5_HDR_NEAR_POS,
+	    ADVFS_R64(h->far_pos) };
+	advfs5_hdr_t t = *h;
+	uint32_t i;
+
+	for (i = 0; i < (copies ? 3U : 1U); i++) {
+		t.pos = ADVFS_W64(pos[i]);
+		advfs5_hdr_seal(&t);
+		CHECK(pwrite(fd, &t, sizeof(t), (off_t)pos[i]) ==
+		    (ssize_t)sizeof(t));
+	}
+}
+
+/* Damage that is only in the header */
+static void
+headers(void)
+{
+	advfs5_hdr_t h = hdr;
+
+	h.incompat = ADVFS_W64(1ULL << 40);
+	put_hdrs(&h, true);
+	CHECK(check() == ADVFS_E_OK && res.nerr > 0 && res.newer);
+	CHECK(strstr(out, "features that are not known") != NULL);
+	h = hdr;
+	h.blk_cnt = ADVFS_W64(1ULL << 30);
+	put_hdrs(&h, true);
+	CHECK(check() == ADVFS_E_OK && res.nerr > 0);
+	CHECK(strstr(out, "larger than its device") != NULL);
+
+	/* A copy with the same generation, but not the same */
+	h = hdr;
+	h.hash_seed[3] ^= 1;
+	put_hdrs(&h, true);
+	put_hdrs(&hdr, false);
+	CHECK(run(ADVFSDB_PATH, "", "header") == 1 &&
+	    strstr(out, "generation 1, not equal to the one") != NULL);
+	put_hdrs(&hdr, true);
+	CHECK(run(ADVFSDB_PATH, "", "header") == 0);
+	good(__LINE__);
+}
+
+/* The program and the check have headers and helpers in common, so these are
+ * written down and not computed.  The volumes have 128 MiB. */
+static void
+numbers(void)
+{
+	static const struct {
+		uint32_t kib;
+		uint64_t cells, filesets, files, root, summary, bitmap;
+		uint64_t log, meta_copy;
+	} want[] = {
+		{ 4, 64, 67, 69, 71, 72, 74, 80, 32751 },
+		{ 16, 16, 19, 21, 23, 24, 26, 28, 8187 },
+		{ 64, 4, 7, 9, 11, 12, 14, 15, 2046 },
+	};
+	static const uint8_t none[16];
+	/* Magic number, file and position of the first blocks, in the order
+	 * from above */
+	static const struct {
+		char	 magic[5];
+		uint64_t fileset, file, pos;
+	} blk[] = {
+		{ "AV5M", 0, 256, 0 }, { "AV5C", 0, 256, 1 },
+		{ "AV5C", 0, 256, 2 },
+		{ "AV5M", 0, 260, 0 }, { "AV5F", 0, 260, 1 },
+		{ "AV5M", 0, 4294967297ULL, 0 },
+		{ "AV5F", 0, 4294967297ULL, 1 },
+		{ "AV5D", 1, 2, 0 },
+		{ "AV5S", 0, 258, 0 }, { "AV5S", 0, 258, 4294967296ULL },
+		{ "AV5B", 0, 257, 0 },
+	};
+	uint8_t seed[16];
+	const advfs5_blk_t *b;
+	uint32_t i, k;
+
+	for (i = 0; i < 3U; i++) {
+		volume(want[i].kib, 128U * MIB);
+		CHECK(cells == want[i].cells && files == want[i].files);
+		CHECK(filesets == want[i].filesets && root == want[i].root);
+		CHECK(summary == want[i].summary && bitmap == want[i].bitmap);
+		CHECK(ADVFS_R64(hdr.meta_blk) == want[i].cells + 1U);
+		CHECK(ADVFS_R64(hdr.meta_copy) == want[i].meta_copy);
+		CHECK(ADVFS_R64(hdr.log_blk) == want[i].log);
+		CHECK(ADVFS_R64(hdr.log_blk_cnt) == 512U);
+		CHECK(ADVFS_R64(hdr.far_pos) == 134152192U);
+		CHECK(ADVFS_R64(hdr.dev_size) == 134217728U);
+		CHECK(ADVFS_R32(hdr.align_size) == 4096U);
+		CHECK(hdr.incompat == 0 && hdr.ro_compat == 0 &&
+		    hdr.log_incompat == 0 && hdr.flags == 0);
+		CHECK(memcmp(hdr.hash_seed, none, 16) != 0 &&
+		    memcmp(hdr.meta_uuid, none, 16) != 0);
+		CHECK(i == 0 || memcmp(hdr.hash_seed, seed, 16) != 0);
+		memcpy(seed, hdr.hash_seed, sizeof(seed));
+		for (k = 0; k < sizeof(blk) / sizeof(blk[0]); k++) {
+			b = (const advfs5_blk_t *)get(cells + k) - 1;
+			CHECK(memcmp(&b->magic, blk[k].magic, 4) == 0);
+			CHECK(ADVFS_R64(b->fileset) == blk[k].fileset);
+			CHECK(ADVFS_R64(b->file) == blk[k].file);
+			CHECK(ADVFS_R64(b->pos) == blk[k].pos);
+			CHECK(b->seq == 0);
+		}
+	}
+	/* The log of a larger one */
+	volume(4, 8192U * MIB - 1U);
+	CHECK(ADVFS_R64(hdr.log_blk_cnt) == 63U * 256U + 240U);
+	volume(4, 8192U * MIB);
+	CHECK(ADVFS_R64(hdr.log_blk_cnt) == 64U * 256U);
+	volume(4, 200U * 1024U * MIB);
+	CHECK(ADVFS_R64(hdr.log_blk_cnt) == 100U * 256U);
+	volume(4, 6U * (MIB << 20));
+	CHECK(ADVFS_R64(hdr.log_blk_cnt) == 1024U * 256U);
+}
+
+/* What is on a disk before stays there, where nothing is written */
+static void
+old_disk(void)
+{
+	static const uint64_t v4_meta = 262144;
+	static uint8_t old[MIB], now[MIB];
+	uint8_t magic[4], none[4] = { 0 };
+	uint64_t far_pos;
+	char cmd[1024];
+	uint32_t k;
+	int rc;
+
+	/* The far copy of a smaller volume */
+	resize(64U * MIB);
+	MKFS("-x v5 -b 16k -s 40m", 0, "");
+	places();
+	far_pos = ADVFS_R64(hdr.far_pos);
+	resize_only(64U * MIB);
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_BLK=1 %s", FAULT_PATH,
+	    MKFS_PATH);
+	CHECK(run(cmd, "-F -x v5", "") == 0);
+	places();
+	good(__LINE__);
+	CHECK(bs == 4096U && nblk == 64U * 256U);
+	CHECK(pread(fd, magic, 4, (off_t)far_pos) == 4 &&
+	    memcmp(magic, none, 4) == 0);
+
+	/* As long as the old metadata of version 4 is there, all behind it is
+	 * as it was, and later nobody can take it for version 4 */
+	for (k = 30; k < 60U; k++) {
+		resize(64U * MIB);
+		MKFS("", 0, "");
+		CHECK(pread(fd, old, MIB, (off_t)v4_meta) == (ssize_t)MIB);
+		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_BLK=1 "
+		    "FAULT_WRITE=%u %s", FAULT_PATH, k, MKFS_PATH);
+		rc = run(cmd, "-F -x v5", "");
+		CHECK(rc == 99);
+		CHECK(pread(fd, now, MIB, (off_t)v4_meta) == (ssize_t)MIB);
+		CHECK(memcmp(old, now, 8192) != 0 ? k > 33U :
+		    k <= 33U && memcmp(old, now, MIB) == 0);
+	}
+}
+
 static void
 sizes(void)
 {
@@ -1176,6 +1362,8 @@ main(void)
 		return 1;
 	}
 	options();
+	numbers();
+	old_disk();
 	sizes();
 	for (i = 0; i < 3U; i++) {
 		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
@@ -1183,6 +1371,7 @@ main(void)
 		good(__LINE__);
 		CHECK(res.nfolder == 2 && res.nfile == 3 && res.nother == 1);
 		damage();
+		headers();
 	}
 	(void)unlink(path);
 	printf("test_mkfs5: %d failed\n", nfail);

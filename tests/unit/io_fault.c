@@ -7,11 +7,13 @@
  * FAULT_PAGE=n   each pread() of the page n of a volume fails
  * FAULT_ERRNO=n  the error of a failed pread(), EIO without it
  * FAULT_WRITE=n  the program ends in place of the n-th pwrite(), with 99
+ * FAULT_BLK=1    a regular file that is not empty looks like a block device
  *
  * It says "io_fault" on stderr when it did that.
  */
 #define _GNU_SOURCE
 #include <sys/types.h>
+#include <sys/stat.h>
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -92,4 +94,32 @@ ssize_t
 pwrite(int fd, const void *buf, size_t len, off_t off)
 {
 	return pwrite64(fd, buf, len, off);
+}
+
+/* The rest works on a file as well */
+static int
+as_blk(int rc, struct stat64 *st)
+{
+	if (rc == 0 && S_ISREG(st->st_mode) && st->st_size > 0 &&
+	    get("FAULT_BLK") > 0)
+		st->st_mode = (st->st_mode & ~(mode_t)S_IFMT) | S_IFBLK;
+	return rc;
+}
+
+int
+stat64(const char *path, struct stat64 *st)
+{
+	int (*next)(const char *, struct stat64 *);
+
+	*(void **)&next = dlsym(RTLD_NEXT, "stat64");
+	return as_blk(next(path, st), st);
+}
+
+int
+fstat64(int fd, struct stat64 *st)
+{
+	int (*next)(int, struct stat64 *);
+
+	*(void **)&next = dlsym(RTLD_NEXT, "fstat64");
+	return as_blk(next(fd, st), st);
 }
