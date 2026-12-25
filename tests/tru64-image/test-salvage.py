@@ -274,6 +274,47 @@ def short_map(t):
                  log)
 
 
+def blocks(t):
+    """Maps that make sense, but not with those of others or the bitmap"""
+    path = os.path.join(t.tmp, 'x.img')
+    for case, kind in (('v3-extents', 6), ('v4-extents', 5)):
+        with open(t.vols(case)[0], 'rb') as f:
+            good = bytearray(f.read())
+        at = [recs[kind] + (8 if kind == 6 else 4)
+              for _, recs in cells(good) if kind in recs]
+        for name in ('other', 'free'):
+            data = bytearray(good)
+            # The first page in the map of the last file
+            if name == 'other':
+                data[at[-1] + 4:at[-1] + 8] = data[at[0] + 4:at[0] + 8]
+                text = ('KB belong to more than one file', 'KB are in use, '
+                        'but no file has them', 'not complete')
+            else:
+                end = len(data) // 512 - 64
+                data[at[-1] + 4:at[-1] + 8] = end.to_bytes(4, 'little')
+                text = ('KB that are free in the storage bitmap',
+                        'KB are in use, but no file has them')
+            with open(path, 'wb') as f:
+                f.write(data)
+            rc, log = t.salvage(path)
+            if rc != 4 or any(x not in log for x in text):
+                fail(case, 'with a block of', name, 'exit status', rc, log)
+    # A fileset in a state that nobody knows
+    for case in ('v3-basic', 'v4-basic'):
+        with open(t.vols(case)[0], 'rb') as f:
+            data = bytearray(f.read())
+        at = data.index(b'basic\0') - 40
+        assert data[at:at + 2] == b'\1\0'
+        data[at] = 7
+        with open(path, 'wb') as f:
+            f.write(data)
+        rc, log = t.salvage(path)
+        if rc != 4 or 'has the state 7' not in log:
+            fail(case, 'with a state: exit status', rc, log)
+        compare(t, case, 'basic', os.path.join(
+            t.images, case + '.basic.list'))
+
+
 def loop(t):
     """A chain of attributes that goes in a circle"""
     path = os.path.join(t.tmp, 'x.img')
@@ -403,6 +444,7 @@ def main(argv):
         refused(t)
         lost_directory(t)
         short_map(t)
+        blocks(t)
         loop(t)
         two_domains(t)
         damaged(t, [c for c in cases if not c.endswith('volumes')],
