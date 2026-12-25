@@ -37,6 +37,7 @@ struct file {
 	bool		 used;		/* the number */
 	bool		 reached;	/* a folder, from the root */
 	bool		 named;		/* a folder: there is one name */
+	bool		 work;		/* it is in the list to be deleted */
 };
 
 struct fileset {
@@ -934,6 +935,51 @@ has_work(const struct check *ck, uint64_t fileset, uint64_t file,
 	return false;
 }
 
+/* A mount with writes does what the list says, or refuses if it cannot be so.
+ * What was looked at is taken from the list. */
+static void
+check_work(struct check *ck, struct fileset *s)
+{
+	advfs5_work_t *w;
+	struct file *f;
+	uint64_t num;
+	uint32_t kind;
+	size_t i;
+
+	for (i = 0; i < ck->nwork; i++) {
+		w = &ck->work[i];
+		num = ADVFS_R64(w->file);
+		kind = ADVFS_R16(w->kind);
+		if (num == 0 || ADVFS_R64(w->fileset) != s->num)
+			continue;
+		w->file = 0;
+		f = num < s->nfile ? &s->file[num] : NULL;
+		if (f == NULL || !f->used || f->reuse != ADVFS_R32(w->reuse)) {
+			if (!ck->res->missing)
+				err(ck, "%s: file %" PRIu64 " is in the list "
+				    "of unfinished work, but does not exist",
+				    s->who, num);
+			continue;
+		}
+		if (f->type == 0)
+			continue;	/* it was said that it is bad */
+		if (kind == ADVFS5_WORK_DELETE && f->nlink > 0)
+			err(ck, "%s: file %" PRIu64 " is to be deleted, but "
+			    "has %u names", s->who, num, f->nlink);
+		else if (kind == ADVFS5_WORK_TRUNCATE && (f->nlink == 0 ||
+		    f->type != ADVFS5_FT_REG))
+			err(ck, "%s: file %" PRIu64 " is to be truncated, but "
+			    "%s", s->who, num, f->nlink == 0 ? "has no name" :
+			    "is not a regular file");
+		if (kind != ADVFS5_WORK_DELETE)
+			continue;
+		if (f->work)
+			err(ck, "%s: file %" PRIu64 " is to be deleted twice",
+			    s->who, num);
+		f->work = true;
+	}
+}
+
 /* Whether each folder is below the root, and each file has all its names */
 static void
 check_links(struct check *ck, struct fileset *s)
@@ -1087,6 +1133,7 @@ check_files(struct check *ck, struct fileset *s, const advfs5_filenum_t *e)
 	else if (s->file[ADVFS5_FILE_ROOT].parent != ADVFS5_FILE_ROOT)
 		err(ck, "%s: the root folder has a parent", s->who);
 	check_links(ck, s);
+	check_work(ck, s);
 }
 
 static void
@@ -1159,6 +1206,13 @@ check_filesets(struct check *ck, const advfs5_cell_t *fixed)
 			err(ck, "%s: %" PRIu64 " cannot be a fileset", who, i);
 		else
 			check_fileset(ck, i, &e[i]);
+	}
+	for (i = 0; e != NULL && !ck->res->missing && i < ck->nwork; i++) {
+		if (ck->work[i].file != 0)
+			err(ck, "list of unfinished work: file %" PRIu64 " is "
+			    "in fileset %" PRIu64 ", which cannot be used",
+			    ADVFS_R64(ck->work[i].file),
+			    ADVFS_R64(ck->work[i].fileset));
 	}
 	free(e);
 	advfs5_map_free(&map);

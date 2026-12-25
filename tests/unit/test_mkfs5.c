@@ -919,11 +919,10 @@ no_name(void)
 	put(root, h);
 }
 
-/* The folder is deleted, but a program still has it open */
+/* A list of unfinished work with n equal entries */
 static void
-open_folder(void)
+work(uint64_t set, uint64_t num, uint32_t reuse, uint32_t kind, uint32_t n)
 {
-	advfs5_folder_t *h;
 	advfs5_cell_t *c;
 	advfs5_extent_t *e;
 	advfs5_file_t *f;
@@ -931,10 +930,12 @@ open_folder(void)
 
 	w = init(ADVFS5_BLK_WORK, 0, ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_WORK), 0,
 	    0);
-	w->file = ADVFS_W64((uint64_t)F_FOLDER);
-	w->reuse = ADVFS_W32(REUSE);
-	w->kind = ADVFS_W16(ADVFS5_WORK_DELETE);
-	w->fileset = ADVFS_W64(1ULL);
+	while (n-- > 0) {
+		w[n].file = ADVFS_W64(num);
+		w[n].reuse = ADVFS_W32(reuse);
+		w[n].kind = ADVFS_W16((uint16_t)kind);
+		w[n].fileset = ADVFS_W64(set);
+	}
 	put(new + B_FREE, w);
 	set_bits(new + B_FREE, 1, true, 0);
 	c = get(cells + 1U);
@@ -945,7 +946,59 @@ open_folder(void)
 	e[0].at = ADVFS_W64(advfs5_addr(1, new + B_FREE));
 	e[1].off = ADVFS_W64(1ULL);
 	put_fixed(c);
+}
 
+/* The same list with other entries */
+static void
+work_again(uint32_t kind, uint32_t n)
+{
+	advfs5_work_t *w = get(new + B_FREE);
+
+	while (n-- > 0) {
+		w[n] = w[0];
+		w[n].kind = ADVFS_W16((uint16_t)kind);
+	}
+	put(new + B_FREE, w);
+}
+
+/* What the list can say of files that have names */
+static void
+work_named(void)
+{
+	work(1, F_TREE, REUSE, ADVFS5_WORK_DELETE, 1);
+}
+
+static void
+work_folder(void)
+{
+	work(1, F_FOLDER, REUSE, ADVFS5_WORK_TRUNCATE, 1);
+}
+
+static void
+work_reuse(void)
+{
+	work(1, F_TREE, REUSE + 1U, ADVFS5_WORK_TRUNCATE, 1);
+}
+
+static void
+work_none(void)
+{
+	work(1, 1ULL << 40, REUSE, ADVFS5_WORK_DELETE, 1);
+}
+
+static void
+work_set(void)
+{
+	work(7, F_TREE, REUSE, ADVFS5_WORK_TRUNCATE, 1);
+}
+
+/* The folder is deleted, but a program still has it open */
+static void
+open_folder(void)
+{
+	advfs5_folder_t *h;
+
+	work(1, F_FOLDER, REUSE, ADVFS5_WORK_DELETE, 1);
 	h = get(root);
 	advfs5_folder_init((uint8_t *)h - sizeof(advfs5_blk_t), bs, 2, 1);
 	put(root, h);
@@ -963,6 +1016,20 @@ open_folder(void)
 	    r->nlink = ADVFS_W32(1));
 	IN_CELL(C_ROOT, ADVFS5_CR_FILE, advfs5_file_t,
 	    r->nlink = ADVFS_W32(2));
+}
+
+static void
+work_no_name(void)
+{
+	open_folder();
+	work_again(ADVFS5_WORK_TRUNCATE, 1);
+}
+
+static void
+work_twice(void)
+{
+	open_folder();
+	work_again(ADVFS5_WORK_DELETE, 2);
 }
 
 /* Its blocks are free, and then the power failed */
@@ -1352,6 +1419,13 @@ static const struct damage {
 	{ folder_loop,	"folder 19 is not below the root" },
 	{ fileset_files, "it has 6 files with" },
 	{ no_name,	"is not in the list of unfinished work" },
+	{ work_named,	"file 16 is to be deleted, but has 1 names" },
+	{ work_folder,	"truncated, but is not a regular file" },
+	{ work_reuse,	"file 16 is in the list of unfinished work, but does" },
+	{ work_none,	"in the list of unfinished work, but does not exist" },
+	{ work_set,	"is in fileset 7, which cannot be used" },
+	{ work_no_name,	"file 19 is to be truncated, but has no name" },
+	{ work_twice,	"file 19 is to be deleted twice" },
 	{ open_parent,	"\"..\" leads to file 16" },
 	{ no_root,	"file 2 has 2 names, and not 0" },
 	{ open_not_empty, "it has no name, but \"again\" is in it" },
@@ -1524,6 +1598,9 @@ damage(void)
 		dumps(__LINE__, i);
 		keep(mem, true);
 	}
+	work(1, F_TREE, REUSE, ADVFS5_WORK_TRUNCATE, 1);
+	good(__LINE__);
+	keep(mem, true);
 	open_folder();
 	good(__LINE__);
 	CHECK(res.nfolder == 2);
