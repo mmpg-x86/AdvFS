@@ -1,0 +1,64 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs5_hdrs.h -- the header of a volume of version 5 and its copies
+ *
+ * Only reads.  Whether the metadata that a header leads to belongs to it is
+ * not looked at here: that needs the blocks of version 5.
+ */
+
+#ifndef _ADVFS5_HDRS_H_
+#define _ADVFS5_HDRS_H_
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "advfs5_hdr.h"
+
+enum {
+	ADVFS5_COPY_MAIN,
+	ADVFS5_COPY_NEAR,
+	ADVFS5_COPY_FAR,
+	ADVFS5_COPIES
+};
+
+/* One place that can have the header */
+typedef struct advfs5_copy {
+	uint64_t	 pos;		/* in bytes, 0: there is none */
+	int		 err;		/* errno, if it could not be read */
+	enum advfs5_hdr_state state;
+	bool		 other;		/* good, but of another file system */
+	advfs5_hdr_t	 h;		/* only of use if state is OK */
+} advfs5_copy_t;
+
+typedef struct advfs5_hdrs {
+	advfs5_copy_t	 copy[ADVFS5_COPIES];
+	int		 best;		/* the one that counts, or -1 */
+	uint64_t	 size;		/* of the device */
+	bool		 cut;		/* the volume is larger than that */
+} advfs5_hdrs_t;
+
+/*
+ * Read the header and both copies of the open device or image fd, which has
+ * size bytes.  The header counts if it is good, and else the newest copy.  If
+ * the first two places are damaged, the far copy is looked for in the last
+ * whole 64 KiB.  True if there is a good one.
+ */
+bool advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs);
+
+/*
+ * Look at the start of each 64 KiB from byte from on, for a volume whose copies
+ * are all lost.  True: *c is the first good one, and the next search starts
+ * behind it.  Places that cannot be read are added to *nerr.
+ */
+bool advfs5_hdrs_search(int fd, uint64_t size, uint64_t from,
+    advfs5_copy_t *c, uint64_t *nerr);
+
+/* Whether each place that should have a good header of this generation has it */
+bool advfs5_hdrs_same(const advfs5_hdrs_t *hs);
+
+/* One line for each place, and what is wrong with it */
+void advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out);
+
+#endif /* _ADVFS5_HDRS_H_ */

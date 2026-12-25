@@ -1,0 +1,133 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * test_hdrs5 -- which of the copies of a version 5 header is used
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "advfs5_hdrs.h"
+#include "hdr5_vectors.h"
+
+#define FAR_POS		(512ULL * ADVFS5_HDR_UNIT)
+#define SIZE		(FAR_POS + ADVFS5_HDR_UNIT + 5000U)
+
+static int fd, nfail;
+
+#define CHECK(x) do {							\
+	if (!(x)) {							\
+		printf("FAIL: line %d: %s\n", __LINE__, #x);		\
+		nfail++;						\
+	}								\
+} while (0)
+
+static void
+put(uint64_t pos, uint64_t generation, uint8_t uuid)
+{
+	advfs5_hdr_t h;
+
+	hdr5_base(&h);
+	h.blk_cnt = ADVFS_W64((FAR_POS + ADVFS5_HDR_UNIT) / 4096U);
+	h.log_blk = ADVFS_W64(80);
+	h.log_blk_cnt = ADVFS_W64(512);
+	h.far_pos = ADVFS_W64(FAR_POS);
+	h.pos = ADVFS_W64(pos);
+	h.generation = ADVFS_W64(generation);
+	h.meta_uuid[0] = uuid;
+	advfs5_hdr_seal(&h);
+	CHECK(pwrite(fd, &h, sizeof(h), (off_t)pos) == (ssize_t)sizeof(h));
+}
+
+static void
+wipe(uint64_t pos)
+{
+	static const uint8_t zero[4096];
+
+	CHECK(pwrite(fd, zero, sizeof(zero), (off_t)pos) ==
+	    (ssize_t)sizeof(zero));
+}
+
+/* The place that is used, or -1 */
+static int
+best(bool same)
+{
+	advfs5_hdrs_t hs;
+	bool ok = advfs5_hdrs_read(fd, SIZE, &hs);
+
+	advfs5_hdrs_print(&hs, stdout);
+	CHECK(ok == (hs.best >= 0));
+	CHECK(!hs.cut);
+	CHECK(advfs5_hdrs_same(&hs) == same);
+	return hs.best;
+}
+
+int
+main(void)
+{
+	char path[] = "/tmp/test_hdrs5.XXXXXX";
+	advfs5_hdrs_t hs;
+	advfs5_copy_t c;
+	uint64_t nerr = 0;
+
+	fd = mkstemp(path);
+	if (fd < 0 || unlink(path) != 0 || ftruncate(fd, (off_t)SIZE) != 0) {
+		perror(path);
+		return 1;
+	}
+	CHECK(best(false) == -1);
+	CHECK(!advfs5_hdrs_search(fd, SIZE, 0, &c, &nerr));
+
+	put(FAR_POS, 7, 1);
+	put(ADVFS5_HDR_NEAR_POS, 7, 1);
+	put(ADVFS5_HDR_POS, 7, 1);
+	CHECK(best(true) == ADVFS5_COPY_MAIN);
+
+	/* A change that was interrupted: far copy, near copy, header */
+	put(FAR_POS, 8, 1);
+	CHECK(best(false) == ADVFS5_COPY_MAIN);
+	wipe(ADVFS5_HDR_POS);
+	CHECK(best(false) == ADVFS5_COPY_FAR);
+	put(ADVFS5_HDR_POS, 7, 1);
+	put(ADVFS5_HDR_NEAR_POS, 8, 1);
+	CHECK(best(false) == ADVFS5_COPY_MAIN);
+	put(ADVFS5_HDR_POS, 8, 1);
+	CHECK(best(true) == ADVFS5_COPY_MAIN);
+
+	/* One copy after the other is lost, and the last one is found although
+	 * nothing says where it is */
+	wipe(ADVFS5_HDR_POS);
+	CHECK(best(false) == ADVFS5_COPY_NEAR);
+	wipe(ADVFS5_HDR_NEAR_POS);
+	CHECK(best(false) == ADVFS5_COPY_FAR);
+
+	/* What an older file system left there does not count */
+	put(FAR_POS, 99, 2);
+	put(ADVFS5_HDR_POS, 1, 1);
+	CHECK(best(false) == ADVFS5_COPY_MAIN);
+
+	/* An image in a file of the volume is in another place than it says */
+	put(ADVFS5_HDR_POS, 9, 3);
+	CHECK(advfs5_hdrs_read(fd, SIZE, &hs));
+	CHECK(pwrite(fd, &hs.copy[0].h, sizeof(hs.copy[0].h),
+	    20 * (off_t)ADVFS5_HDR_UNIT) == (ssize_t)sizeof(hs.copy[0].h));
+	CHECK(advfs5_hdrs_search(fd, SIZE, 0, &c, &nerr) &&
+	    c.pos == ADVFS5_HDR_POS);
+	CHECK(advfs5_hdrs_search(fd, SIZE, c.pos + 1U, &c, &nerr) &&
+	    c.pos == FAR_POS);
+	CHECK(!advfs5_hdrs_search(fd, SIZE, c.pos + 1U, &c, &nerr));
+	CHECK(nerr == 0);
+
+	/* The volume does not fit on the device */
+	CHECK(advfs5_hdrs_read(fd, FAR_POS, &hs) && hs.cut);
+
+	/* Reading fails */
+	close(fd);
+	CHECK(!advfs5_hdrs_read(fd, SIZE, &hs) && hs.copy[0].err != 0);
+	(void)advfs5_hdrs_search(fd, 1U << 20, 0, &c, &nerr);
+	CHECK(nerr == 16);
+
+	printf("test_hdrs5: %d failed\n", nfail);
+	return nfail != 0;
+}
