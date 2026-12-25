@@ -28,13 +28,30 @@ VOL_NEW  = fuzz_new.img
 VOL_ONE  = fuzz_one.img
 VOL_TWO  = fuzz_two.1.img fuzz_two.2.img
 
-.PHONY: all check check-image clean
+# Runs of hist5 in each of these processes, for 16 and 64 KiB each
+HISTS   ?= 200
+SEEDS   ?= 1 2 3 4 5 6
+DEV5     = -DMKFS_PATH='"$(abspath $(MKFS))"' \
+           -DFSCK_PATH='""' -DADVFSDB_PATH='""' -DREPLAY_PATH='""' \
+           -DFAULT_PATH='""'
+
+.PHONY: all check check-image histories clean
 .DELETE_ON_ERROR:
 
 all: fuzz_fsck
 
 fuzz_fsck: fuzz_fsck.c $(SRCS) $(wildcard ../../lib/*/include/*.h ../../include/advfs/*.h)
 	$(CC) $(CFLAGS) -o $@ fuzz_fsck.c $(SRCS)
+
+# Uses the volume and the helpers of a unit test
+hist5: hist5.c ../unit/test_mkfs5.c $(SRCS) $(wildcard ../../lib/*/include/*.h ../../include/advfs/*.h)
+	$(CC) $(CFLAGS) $(DEV5) -o $@ hist5.c $(SRCS)
+
+# How often fsck_advfs -y cannot repair a volume of version 5 with a damaged log
+histories: hist5 $(MKFS) $(FSCK)
+	for k in 16 64; do for s in $(SEEDS); do \
+	    echo $$k $(HISTS) $$s $(abspath $(FSCK)); done; done | \
+	    xargs -P $(JOBS) -L 1 ./hist5
 
 fuzz_new.img: $(MKFS) $(FILL)
 	$(MKFS) -F -s 64m $@ >/dev/null
@@ -67,5 +84,5 @@ check-image: fuzz_fsck $(IMAGE)
 	    xargs -P $(JOBS) -I N ./fuzz_fsck refs N $(STEP) $(IMAGE)
 
 clean:
-	rm -f fuzz_fsck fuzz_fsck.img fuzz_new.img fuzz_one.img
+	rm -f hist5 fuzz_fsck fuzz_fsck.img fuzz_new.img fuzz_one.img
 	rm -f fuzz_two.1.img fuzz_two.2.img
