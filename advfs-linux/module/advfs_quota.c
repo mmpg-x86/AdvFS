@@ -75,8 +75,8 @@ ssize_t advfs_quota_write(struct super_block *sb, int type, const char *data,
 			break;
 		}
 		/* With zeros in it, as it is read next */
-		err = advfs_extent_fill(inode, pos / ADVFS_PGSZ, 1, NULL,
-		    true);
+		err = advfs_extent_fill(inode,
+		    advfs_to_blks(ADVFS_SB(inode->i_sb), pos), 1, NULL, true);
 		if (err < 0)
 			break;
 		if (pos + n > i_size_read(inode))

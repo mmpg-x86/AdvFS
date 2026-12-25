@@ -1060,11 +1060,11 @@ static long advfs_ioctl_fitrim(struct file *file,
 	if (sbi->norecovery)
 		return -EROFS;
 
-	start = range.start / ADVFS_PGSZ + !!(range.start % ADVFS_PGSZ);
-	if (range.len < ADVFS_PGSZ)
+	start = advfs_to_blks_up(sbi, range.start);
+	if (range.len < 1U << sbi->blk_bits)
 		return -EINVAL;
 	end = range.start + range.len < range.start ? U64_MAX :
-	    (range.start + range.len) / ADVFS_PGSZ;
+	    advfs_to_blks(sbi, range.start + range.len);
 
 	err = mnt_want_write_file(file);
 	if (err)
@@ -1098,7 +1098,7 @@ static long advfs_ioctl_fitrim(struct file *file,
 	mutex_unlock(&sbi->volume_ops_mutex);
 	mnt_drop_write_file(file);
 
-	range.len = trimmed * ADVFS_PGSZ;
+	range.len = advfs_to_bytes(sbi, trimmed);
 	if (!err && copy_to_user(arg, &range, sizeof(range)))
 		err = -EFAULT;
 	return err;
@@ -1171,7 +1171,7 @@ static uint32_t advfs_fsmap_some(struct advfs_sb_info *sbi, uint32_t *dev,
 		if (*dev == hi->fmr_device && *low > hi->fmr_physical)
 			break;
 		end = vol->total_clusters;
-		if (*low / ADVFS_PGSZ >= end) {
+		if (advfs_to_blks(sbi, *low) >= end) {
 			if (*dev == U32_MAX)
 				break;
 			++*dev;
@@ -1181,19 +1181,19 @@ static uint32_t advfs_fsmap_some(struct advfs_sb_info *sbi, uint32_t *dev,
 		if (n == max)
 			return n;
 
-		pos = *low / ADVFS_PGSZ;
+		pos = advfs_to_blks(sbi, *low);
 		if (advfs_free_run_get(vol, pos, &start, &count) &&
 		    start < end) {
 			is_free = start <= pos;
 			end = is_free ? min(start + count, end) : start;
 		}
-		*low = end * ADVFS_PGSZ;
+		*low = advfs_to_bytes(sbi, end);
 		recs[n++] = (struct fsmap) {
 			.fmr_device = *dev,
 			.fmr_flags = FMR_OF_SPECIAL_OWNER,
-			.fmr_physical = pos * ADVFS_PGSZ,
+			.fmr_physical = advfs_to_bytes(sbi, pos),
 			.fmr_owner = is_free ? FMR_OWN_FREE : FMR_OWN_UNKNOWN,
-			.fmr_length = (end - pos) * ADVFS_PGSZ,
+			.fmr_length = advfs_to_bytes(sbi, end - pos),
 		};
 	}
 	*last = true;
@@ -1406,6 +1406,7 @@ static long advfs_ioctl_defrag(struct file *file,
     struct advfs_defrag_info __user *uinfo)
 {
 	struct inode *inode = file_inode(file);
+	const struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
 	struct advfs_defrag_info info;
 	uint64_t end, moved;
 	int err;
@@ -1421,18 +1422,19 @@ static long advfs_ioctl_defrag(struct file *file,
 
 	if (check_add_overflow(info.start, info.len, &end))
 		end = U64_MAX;
-	end = min_t(uint64_t, end / ADVFS_PGSZ + !!(end % ADVFS_PGSZ),
+	end = min_t(uint64_t, advfs_to_blks_up(sbi, end),
 	    ADVFS_FOB_DISK_MAX);
-	if (info.start / ADVFS_PGSZ >= end)
+	if (advfs_to_blks(sbi, info.start) >= end)
 		return -EINVAL;
 
 	err = mnt_want_write_file(file);
 	if (err)
 		return err;
-	err = advfs_defrag(inode, info.start / ADVFS_PGSZ, end, &moved);
+	err = advfs_defrag(inode, advfs_to_blks(sbi, info.start), end,
+	    &moved);
 	mnt_drop_write_file(file);
 
-	info.moved = moved * ADVFS_PGSZ;
+	info.moved = advfs_to_bytes(sbi, moved);
 	if (copy_to_user(uinfo, &info, sizeof(info)))
 		return -EFAULT;
 	return err;
