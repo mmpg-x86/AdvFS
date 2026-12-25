@@ -5,6 +5,7 @@
  *
  * FAULT_READ=n   the n-th pread() fails, and only that one
  * FAULT_PAGE=n   each pread() of the page n of a volume fails
+ * FAULT_ERRNO=n  the error of a failed pread(), EIO without it
  * FAULT_WRITE=n  the program ends in place of the n-th pwrite(), with 99
  *
  * It says "io_fault" on stderr when it did that.
@@ -38,14 +39,16 @@ say(void)
 }
 
 static int
-bad_read(off64_t off)
+bad_read(off64_t off, size_t len)
 {
+	const long page = get("FAULT_PAGE");
 	static long n;
 
-	if (++n != get("FAULT_READ") && off / PGSZ != get("FAULT_PAGE"))
+	if (++n != get("FAULT_READ") && (page < off / PGSZ || len == 0 ||
+	    page > (off + (off64_t)len - 1) / PGSZ))
 		return 0;
 	say();
-	errno = EIO;
+	errno = get("FAULT_ERRNO") > 0 ? (int)get("FAULT_ERRNO") : EIO;
 	return 1;
 }
 
@@ -66,7 +69,7 @@ pread64(int fd, void *buf, size_t len, off64_t off)
 	ssize_t (*next)(int, void *, size_t, off64_t);
 
 	*(void **)&next = dlsym(RTLD_NEXT, "pread64");
-	return bad_read(off) ? -1 : next(fd, buf, len, off);
+	return bad_read(off, len) ? -1 : next(fd, buf, len, off);
 }
 
 ssize_t

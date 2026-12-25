@@ -143,8 +143,9 @@ test_vol5: test_vol5.c hdr5_vectors.h $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -DFSCK_PATH='"$(FSCK_PATH)"' \
 	    -DADVFSDB_PATH='"$(ADVFSDB_PATH)"' -o $@ test_vol5.c $(LIBU) $(LIBA)
 
-test_jrnl5: test_jrnl5.c hdr5_vectors.h $(LIBA) $(LIBU)
-	$(CC) $(CFLAGS) -DADVFSDB_PATH='"$(ADVFSDB_PATH)"' \
+test_jrnl5: test_jrnl5.c hdr5_vectors.h io_fault.so $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -DFAULT_PATH='"$(abspath io_fault.so)"' \
+	    -DADVFSDB_PATH='"$(ADVFSDB_PATH)"' \
 	    -DREPLAY_PATH='"$(REPLAY_PATH)"' -o $@ test_jrnl5.c $(LIBU) $(LIBA)
 
 test_check: test_check.c $(LIBA) $(LIBU)

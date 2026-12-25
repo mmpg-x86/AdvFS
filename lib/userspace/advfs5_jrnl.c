@@ -3,6 +3,7 @@
 /*
  * advfs5_jrnl.c -- the log of a file system of version 5
  */
+#include <errno.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +12,7 @@
 #include "advfs/ods_endian.h"
 
 #include "advfs5_jrnl.h"
-#include "advfs_io_posix.h"
+#include "advfs5_run.h"
 
 #define BUF_PAGES	256U
 #define HASH_SZ		65536U
@@ -32,11 +33,9 @@ static int
 log_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	const advfs5_vol_t *v = ctx;
-	advfs_io_ops_t io;
-	int fd = v->fd;
+	int err = advfs5_vol_pread(v, log_pos(v) + off, buf, len);
 
-	advfs_io_posix_init(&io, &fd);
-	return io.read(io.ctx, log_pos(v) + off, buf, len);
+	return err == ENODATA || err == EILSEQ ? ADVFS5_LOG_MEDIUM : -err;
 }
 
 /* Whether a block can hold metadata: no header, no log */
@@ -152,6 +151,172 @@ advfs5_jrnl_free(advfs5_jrnl_t *j)
 }
 
 /* ------------------------------------------------------------------ */
+/* Writing                                                            */
+/* ------------------------------------------------------------------ */
+
+bool
+advfs5_jrnl_clean(const advfs5_jrnl_t *j)
+{
+	const struct advfs5_log_scan *scan = &j->scan;
+	enum advfs5_blk_state state;
+	const advfs5_jblk_t *b;
+	const advfs5_blk_t *h;
+	uint8_t *buf;
+	bool ok = true;
+	uint32_t i;
+
+	if (j->state != ADVFS5_LOG_OK || j->replay != ADVFS5_LOG_OK ||
+	    !scan->anchor.clean || !scan->same || j->missing)
+		return false;
+	buf = malloc(j->vol[1]->blk_size);
+	if (buf == NULL)
+		return false;
+	h = (const void *)buf;
+	/* The mark can be wrong */
+	for (i = 0; ok && i < HASH_SZ; i++) {
+		for (b = j->hash[i]; ok && b != NULL; b = b->next)
+			ok = advfs5_vol_meta(j->vol[b->vd], b->blk, NULL, buf,
+			    &state) == ADVFS_E_OK && state == ADVFS5_BLK_OK &&
+			    ADVFS_R64(h->seq) >= b->b.last;
+	}
+	free(buf);
+	return ok;
+}
+
+const char *
+advfs5_jrnl_refuse(const advfs5_jrnl_t *j)
+{
+	const advfs5_vol_t *v;
+	uint32_t vd;
+
+	if (j->state != ADVFS5_LOG_OK)
+		return advfs5_log_strstate(j->state);
+	if (j->replay != ADVFS5_LOG_OK)
+		return advfs5_log_strstate(j->replay);
+	if (j->missing)
+		return "it changes a volume that is not given";
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		v = j->vol[vd];
+		if (v == NULL)
+			continue;
+		if (v->hdrs.best != ADVFS5_COPY_MAIN)
+			return "the header of a volume is damaged";
+		if (v->hdrs.cut)
+			return "a volume is larger than its device";
+	}
+	/* The others can have old marks after a power cut */
+	if (advfs5_hdr_access(j->vol[1]->h, true) != ADVFS5_READ_WRITE)
+		return "the file system has features that are not known here";
+	if (j->vol[1]->sector > ADVFS_R32(j->vol[1]->h->align_size))
+		return "the drive has larger sectors than the log was made "
+		    "for";
+	return NULL;
+}
+
+static bool
+put_anchors(const advfs5_jrnl_t *j, const struct advfs5_log_anchor *a,
+    int first)
+{
+	const advfs5_vol_t *v = j->vol[1];
+	/* All of the page: a drive that cannot read it can take a new place */
+	static uint8_t page[ADVFS5_LOG_PGSZ];
+	int i, which;
+
+	/* Never both at a time: a power cut can destroy one */
+	for (i = 0; i < 2; i++) {
+		which = i == 0 ? first : !first;
+		advfs5_log_anchor_fill(page, &j->geo, which, a);
+		if (advfs5_vol_write(v, log_pos(v) + advfs5_log_anchor_off(
+		    &j->geo, which), page, sizeof(page)) != ADVFS_E_OK ||
+		    advfs5_vol_flush(v) != ADVFS_E_OK)
+			return false;
+	}
+	return true;
+}
+
+static bool
+put_blocks(const advfs5_jrnl_t *j)
+{
+	const uint32_t size = j->vol[1]->blk_size;
+	const advfs5_jblk_t *b;
+	uint32_t i;
+
+	for (i = 0; i < HASH_SZ; i++) {
+		for (b = j->hash[i]; b != NULL; b = b->next) {
+			advfs5_blk_seal(b->b.data, size, b->b.last);
+			if (advfs5_vol_write(j->vol[b->vd], b->blk *
+			    (uint64_t)size, b->b.data, size) != ADVFS_E_OK)
+				return false;
+		}
+	}
+	for (i = 1; i <= ADVFS5_MAX_VD; i++) {
+		if (j->vol[i] != NULL &&
+		    advfs5_vol_flush(j->vol[i]) != ADVFS_E_OK)
+			return false;
+	}
+	return true;
+}
+
+/* The first segment of the new epoch, which is empty.  mem has room for it. */
+static bool
+put_segment(const advfs5_jrnl_t *j, struct advfs5_run *r, uint8_t *mem)
+{
+	const advfs5_vol_t *v = j->vol[1];
+	struct advfs5_log_build b;
+	struct advfs5_log_seg s;
+	uint8_t *page[ADVFS5_HDR_UNIT / ADVFS5_LOG_PGSZ];
+	uint32_t i;
+
+	for (i = 0; i < j->geo.unit; i++)
+		page[i] = mem + (size_t)i * ADVFS5_LOG_PGSZ;
+	memset(&s, 0, sizeof(s));
+	s.first_txn = s.last_txn = j->scan.last.last_txn;
+	advfs5_run_next(r, &s);
+	advfs5_log_begin(&b, page, j->geo.unit);
+	/* It is one alignment unit, so it does not wrap */
+	if (!advfs5_log_finish(&b, &j->geo, r->epoch, &s))
+		return false;
+	advfs5_run_add(r, &s);
+	if (advfs5_vol_write(v, log_pos(v) + advfs5_log_ring_off(&j->geo,
+	    s.pos), mem, (size_t)s.pages * ADVFS5_LOG_PGSZ) != ADVFS_E_OK ||
+	    advfs5_vol_flush(v) != ADVFS_E_OK)
+		return false;
+	(void)advfs5_run_done(r, s.seq);
+	return true;
+}
+
+int
+advfs5_jrnl_write(advfs5_jrnl_t *j)
+{
+	struct advfs5_run_seg seg[2U * ADVFS5_LOG_MAX_FLIGHT];
+	struct advfs5_log_anchor a;
+	struct advfs5_run r;
+	uint8_t *mem;
+	int first, rc = ADVFS_E_IO;
+
+	mem = malloc((size_t)j->geo.unit * ADVFS5_LOG_PGSZ);
+	if (mem == NULL)
+		return ADVFS_E_NOMEM;
+	/* What was read can be only in the cache of the drive */
+	if (advfs5_vol_flush(j->vol[1]) != ADVFS_E_OK)
+		goto out;
+	first = advfs5_run_recover(&j->scan, &a);
+	if (!put_anchors(j, &a, first) || !put_blocks(j))
+		goto out;
+	memset(seg, 0, sizeof(seg));
+	advfs5_run_after(&r, &j->geo, &j->scan, &a, seg,
+	    2U * ADVFS5_LOG_MAX_FLIGHT);
+	if (!put_segment(j, &r, mem))
+		goto out;
+	advfs5_run_anchor(&r, 0, true, &a);
+	if (put_anchors(j, &a, 0))
+		rc = ADVFS_E_OK;
+out:
+	free(mem);
+	return rc;
+}
+
+/* ------------------------------------------------------------------ */
 /* Output                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -238,6 +403,7 @@ void
 advfs5_jrnl_result(const advfs5_jrnl_t *j, FILE *out)
 {
 	const struct advfs5_log_scan *scan = &j->scan;
+	const char *why = advfs5_jrnl_refuse(j);
 
 	if (j->state != ADVFS5_LOG_OK)
 		fprintf(out, "log: %s\n", advfs5_log_strstate(j->state));
@@ -245,6 +411,9 @@ advfs5_jrnl_result(const advfs5_jrnl_t *j, FILE *out)
 		fprintf(out, "log: page %" PRIu32 " (byte %" PRIu64 ") cannot "
 		    "be read\n", scan->bad_page, log_pos(j->vol[1]) +
 		    advfs5_log_ring_off(&j->geo, scan->bad_page));
+	if (j->io.error != 0)
+		fprintf(out, "log: %s, which says nothing about the log\n",
+		    strerror(-j->io.error));
 	if (j->state != ADVFS5_LOG_OK) {
 		if (scan->used > 0)
 			fprintf(out, "log: segment %" PRIu64 " is the last one "
@@ -262,9 +431,11 @@ advfs5_jrnl_result(const advfs5_jrnl_t *j, FILE *out)
 	else
 		fprintf(out, "log: %" PRIu64 " segments in use, %" PRIu64
 		    " blocks to write%s\n", scan->last.seq -
-		    scan->anchor.tail_seq + 1U, j->nblk, scan->anchor.clean ?
-		    ", but it was unmounted, so they are in place" : "");
-	if (j->missing)
-		fprintf(out, "log: some of these blocks are on a volume that "
-		    "is not given\n");
+		    scan->anchor.tail_seq + 1U, j->nblk, j->nblk == 0 ? "" :
+		    advfs5_jrnl_clean(j) ? ", which are in place already" :
+		    scan->anchor.clean ? ", although it is marked as clean" :
+		    "");
+	if (j->replay == ADVFS5_LOG_OK && why != NULL)
+		fprintf(out, "log: it cannot be replayed to the disk: %s\n",
+		    why);
 }

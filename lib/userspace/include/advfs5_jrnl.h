@@ -4,7 +4,7 @@
  * advfs5_jrnl.h -- the log of a file system of version 5
  *
  * advfs5_log.h finds and replays it, this gives it the volumes and the memory.
- * Nothing is written.
+ * Only advfs5_jrnl_write() changes something.
  */
 
 #ifndef _ADVFS5_JRNL_H_
@@ -48,6 +48,26 @@ typedef struct advfs5_jrnl {
  */
 int advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_vol_t *vol, uint32_t nvol);
 void advfs5_jrnl_free(advfs5_jrnl_t *j);
+
+/*
+ * Whether all is in place, so that nothing has to be written.  False too if a
+ * block cannot be read.
+ */
+bool advfs5_jrnl_clean(const advfs5_jrnl_t *j);
+
+/*
+ * NULL, or why the log cannot be replayed to the disk, also if the replay in
+ * memory was good.
+ */
+const char *advfs5_jrnl_refuse(const advfs5_jrnl_t *j);
+
+/*
+ * Write the blocks, and leave the log as an unmount does.  Only if the function
+ * above has nothing against it, and with volumes that were opened to write.  If
+ * it is interrupted at any point, another run does the rest.  *j is old then.
+ * Returns ADVFS_E_IO or ADVFS_E_NOMEM if it failed.
+ */
+int advfs5_jrnl_write(advfs5_jrnl_t *j);
 
 /* The anchors, and with segs one line for each segment */
 void advfs5_jrnl_print(advfs5_jrnl_t *j, bool segs, FILE *out);

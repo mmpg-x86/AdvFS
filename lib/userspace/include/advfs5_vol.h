@@ -3,7 +3,7 @@
 /*
  * advfs5_vol.h -- the blocks of a volume of version 5
  *
- * Only reads.  advfs_dom.h is for the versions before it, which share nothing
+ * advfs_dom.h is for the versions before it, which share nothing
  * with this one but the place of the header.
  */
 
@@ -19,6 +19,9 @@
 typedef struct advfs5_vol {
 	const char	*path;
 	int		 fd;
+	bool		 rw;
+	uint32_t	 sector;	/* that the drive writes as a whole, 0 if
+					 * not known */
 	bool		 in_use;	/* mounted: it can change while we read */
 	advfs5_hdrs_t	 hdrs;
 	const advfs5_hdr_t *h;		/* the one that counts, or NULL */
@@ -39,9 +42,21 @@ enum advfs5_kind advfs5_vol_kind(int fd);
  * ADVFS_E_CORRUPT without a good one: only hdrs can be used then, and it has to
  * be closed.  With another error, which is reported, it is not open.  *v cannot
  * be copied, as h leads into it.
+ *
+ * With rw it is locked until it is closed, and one that is in use is refused.
  */
-int advfs5_vol_open(advfs5_vol_t *v, const char *path);
+int advfs5_vol_open(advfs5_vol_t *v, const char *path, bool rw);
 void advfs5_vol_close(advfs5_vol_t *v);
+
+/* len bytes at byte pos, and make all writes durable.  ADVFS_E_IO if not. */
+int advfs5_vol_write(const advfs5_vol_t *v, uint64_t pos, const void *buf,
+    size_t len);
+int advfs5_vol_flush(const advfs5_vol_t *v);
+
+/* Read len bytes at byte pos.  0 or errno, and ENODATA or EILSEQ
+ * only if the drive says that it cannot read them any more. */
+int advfs5_vol_pread(const advfs5_vol_t *v, uint64_t pos, void *buf,
+    size_t len);
 
 /* Read block blk to buf, which has blk_size bytes.  Returns ADVFS_E_IO if that
  * fails, ADVFS_E_SIZE_OVERFLOW if the volume has no such block */

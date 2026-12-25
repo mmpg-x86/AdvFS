@@ -74,7 +74,7 @@ show_v5(const char *path)
 	}
 	if (!is)
 		return;
-	rc = advfs5_vol_open(&v, path);
+	rc = advfs5_vol_open(&v, path, false);
 	if (rc == ADVFS_E_OK || rc == ADVFS_E_CORRUPT) {
 		printf("%s:%s\n", path, v.in_use ? " it is in use, so this can "
 		    "be wrong" : "");

@@ -191,7 +191,7 @@ v5_run(const char *path, uint32_t vd, const char *cmd, int argc, char **argv)
 	advfs5_vol_t v;
 	int rc, ret;
 
-	rc = advfs5_vol_open(&v, path);
+	rc = advfs5_vol_open(&v, path, false);
 	if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT)
 		return EX_USE;
 	if (v.in_use)

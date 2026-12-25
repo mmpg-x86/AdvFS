@@ -84,7 +84,7 @@ blocks(const char *path, uint32_t blk_size)
 	advfs5_vol_t v;
 
 	put(ADVFS5_HDR_POS, blk_size, 0);
-	CHECK(advfs5_vol_open(&v, path) == ADVFS_E_OK);
+	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK);
 	CHECK(v.vd == 1 && v.blk_size == blk_size &&
 	    v.nblk == SIZE / blk_size && !v.in_use);
 	advfs5_blk_init(buf, blk_size, v.h->meta_uuid, advfs5_addr(1, at),
@@ -197,9 +197,10 @@ main(void)
 		perror(path);
 		return 1;
 	}
-	CHECK(advfs5_vol_open(&v, path) == ADVFS_E_CORRUPT && v.h == NULL);
+	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_CORRUPT &&
+	    v.h == NULL);
 	advfs5_vol_close(&v);
-	CHECK(advfs5_vol_open(&v, "/nonexistent") == ADVFS_E_IO);
+	CHECK(advfs5_vol_open(&v, "/nonexistent", false) == ADVFS_E_IO);
 	kinds();
 	blocks(path, 4096);
 	blocks(path, 16384);
@@ -208,7 +209,7 @@ main(void)
 	/* The last block is not there */
 	put(ADVFS5_HDR_POS, 65536, 0);
 	CHECK(ftruncate(fd, (off_t)SIZE - 1) == 0);
-	CHECK(advfs5_vol_open(&v, path) == ADVFS_E_OK && v.hdrs.cut);
+	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK && v.hdrs.cut);
 	CHECK(advfs5_vol_read(&v, v.nblk - 1U, buf) == ADVFS_E_IO);
 	advfs5_vol_close(&v);
 

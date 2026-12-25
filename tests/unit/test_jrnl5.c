@@ -5,6 +5,7 @@
  *
  * test_log5 has the damaged logs, here are the volumes around them.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +23,9 @@
 #define LOG_CNT		256U
 #define META		600U	/* a block that the log changes */
 
-static char path[2][32] = { "/tmp/test_jrnl5.XXXXXX", "/tmp/test_jrnl5.XXXXXX" };
+static char path[2][32] = {
+	"/tmp/test_jrnl5.XXXXXX", "/tmp/test_jrnl5.XXXXXX"
+};
 static int fd[2], nfail;
 static struct advfs5_log_geo geo;
 static uint8_t want[BLK];
@@ -135,7 +138,8 @@ tool(int line, const char *cmd, int rc, const char *text)
 	int st;
 
 	snprintf(buf, sizeof(buf), "one=%s two=%s; db='%s' replay='%s'; "
-	    "exec 2>&1; %s", path[0], path[1], ADVFSDB_PATH, REPLAY_PATH, cmd);
+	    "fault='%s'; exec 2>&1; %s", path[0], path[1], ADVFSDB_PATH,
+	    REPLAY_PATH, FAULT_PATH, cmd);
 	f = popen(buf, "r");
 	CHECK(f != NULL);
 	if (f == NULL)
@@ -163,8 +167,8 @@ library(void)
 	advfs5_jrnl_t j;
 	uint32_t i;
 
-	CHECK(advfs5_vol_open(&v[0], path[1]) == ADVFS_E_OK);
-	CHECK(advfs5_vol_open(&v[1], path[0]) == ADVFS_E_OK);
+	CHECK(advfs5_vol_open(&v[0], path[1], false) == ADVFS_E_OK);
+	CHECK(advfs5_vol_open(&v[1], path[0], false) == ADVFS_E_OK);
 	CHECK(advfs5_jrnl_load(&j, v, 1) == ADVFS_E_NOENT);
 	CHECK(advfs5_jrnl_load(&j, v, 2) == ADVFS_E_OK);
 	CHECK(j.state == ADVFS5_LOG_OK && j.replay == ADVFS5_LOG_OK);
@@ -177,10 +181,99 @@ library(void)
 	advfs5_jrnl_free(&j);
 	advfs5_vol_close(&v[0]);
 	/* The same volume twice */
-	CHECK(advfs5_vol_open(&v[0], path[0]) == ADVFS_E_OK);
+	CHECK(advfs5_vol_open(&v[0], path[0], false) == ADVFS_E_OK);
 	CHECK(advfs5_jrnl_load(&j, v, 2) == ADVFS_E_CORRUPT);
 	advfs5_vol_close(&v[0]);
 	advfs5_vol_close(&v[1]);
+}
+
+/* The block of the log is in its place on volume vd, and the log is clean and
+ * has only segment seq */
+static void
+in_place(uint32_t vd, unsigned int seq)
+{
+	char text[128];
+	const advfs5_blk_t *h;
+	uint8_t buf[BLK];
+
+	CHECK(pread(fd[vd - 1U], buf, BLK, (off_t)META * BLK) == BLK);
+	h = (const void *)buf;
+	CHECK(advfs5_blk_check(buf, BLK, geo.uuid, advfs5_addr(vd, META),
+	    NULL) == ADVFS5_BLK_OK && ADVFS_R64(h->seq) == 3);
+	CHECK(memcmp(buf + sizeof(*h), want + sizeof(*h), BLK - sizeof(*h)) ==
+	    0);
+	snprintf(text, sizeof(text), "epoch %u, tail is segment %u at page %u, "
+	    "durable up to %u, clean\n", seq, seq, seq - 2U, seq);
+	TOOL("$replay -V $two $one scan", 0, text);
+	CHECK(strstr(out, "the same") != NULL &&
+	    strstr(out, "1 segments in use, 0 blocks") != NULL);
+	/* Then nothing is written any more */
+	TOOL("cp $one $one.old; $replay -V $two $one replay && "
+	    "cmp $one $one.old && rm $one.old && echo same", 0,
+	    "log is clean\nsame");
+}
+
+static void
+replays(void)
+{
+	static const uint8_t zero[BLK], bad = 0x5A;
+	uint32_t vd, k, n;
+	char cmd[256];
+	advfs5_hdr_t h;
+
+	for (vd = 1; vd <= 2; vd++) {
+		/* A power cut at each write, and then once more */
+		for (n = 0, k = 1; k < 20; k++) {
+			put_log(vd, META, false);
+			put(fd[vd - 1U], (uint64_t)META * BLK, zero, BLK);
+			snprintf(cmd, sizeof(cmd), "LD_PRELOAD=$fault "
+			    "FAULT_WRITE=%u $replay -V $two $one replay; "
+			    "echo status $?", k);
+			TOOL(cmd, 0, "status ");
+			if (strstr(out, "status 0\n") != NULL)
+				break;
+			CHECK(strstr(out, "status 99\n") != NULL);
+			TOOL("$replay -V $two $one verify", 0, "verify: OK");
+			TOOL("$replay -V $two $one replay", 0, "log is clean");
+			n += strstr(out, "1 blocks written") != NULL;
+			/* The new epoch was there, but only one anchor */
+			in_place(vd, k == 6 ? 5 : 4);
+		}
+		/* Two anchors, a block, a segment, two anchors */
+		CHECK(k == 7);
+		CHECK(n == 5);
+		in_place(vd, 4);
+	}
+
+	put_log(2, META, false);
+	TOOL("$replay $one replay --dry-run", 1, "is not given");
+	TOOL("cp $one $one.old; $replay $one replay", 1, "is not given");
+	TOOL("cmp $one $one.old && echo same", 0, "same");
+	/* A wrong mark: the block is not there */
+	put_log(1, META, true);
+	put(fd[0], (uint64_t)META * BLK, zero, BLK);
+	TOOL("$replay -V $two $one replay", 0, "1 blocks written");
+	in_place(1, 4);
+
+	/* Without its header a volume is only read */
+	put_log(1, META, false);
+	put_hdr(1);
+	CHECK(pread(fd[0], &h, sizeof(h), ADVFS5_HDR_POS) ==
+	    (ssize_t)sizeof(h));
+	h.pos = ADVFS_W64((uint64_t)ADVFS5_HDR_NEAR_POS);
+	advfs5_hdr_seal(&h);
+	put(fd[0], ADVFS5_HDR_NEAR_POS, &h, sizeof(h));
+	put(fd[0], ADVFS5_HDR_POS, &bad, 1);
+	TOOL("cp $one $one.old; $replay $one replay", 1, "header of a volume");
+	h.pos = ADVFS_W64((uint64_t)ADVFS5_HDR_POS);
+	h.log_incompat = ADVFS_W64(1ULL);
+	advfs5_hdr_seal(&h);
+	TOOL("cmp $one $one.old && echo same", 0, "same");
+	put(fd[0], ADVFS5_HDR_POS, &h, sizeof(h));
+	TOOL("cp $one $one.old; $replay $one replay", 1, "features");
+	TOOL("cmp $one $one.old && rm $one.old && echo same", 0, "same");
+	put(fd[0], ADVFS5_HDR_NEAR_POS, zero, sizeof(h));
+	put_hdr(1);
 }
 
 int
@@ -190,6 +283,7 @@ main(void)
 	/* The header, the log, the far copy, and behind the end */
 	static const uint64_t wrong[] = { 32, LOG_BLK, LOG_BLK + LOG_CNT - 1U,
 	    NBLK - 16U, NBLK - 1U, NBLK };
+	char cmd[256];
 	size_t i;
 
 	for (i = 0; i < 2; i++) {
@@ -220,17 +314,32 @@ main(void)
 	TOOL("$replay $one scan", 0, "segment 3: page 1, 1 pages");
 	TOOL("$replay $one dump", 0, "block 600");
 	TOOL("$replay $one replay --dry-run", 0, "block 600");
-	TOOL("$replay $one replay", 1, "nothing was changed");
 	TOOL("$replay $one replay --to-lsn 3", 2, "--to-lsn");
 	TOOL("cmp $one $one.old && rm $one.old && echo same", 0, "same");
 	put_log(1, META, true);
-	TOOL("$db $one log", 0, "in place");
+	TOOL("$db $one log", 0, "although");
 
+	replays();
 	for (i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
 		put_log(1, wrong[i], false);
 		TOOL("$db $one log", 1, "cannot hold metadata");
 		TOOL("$replay $one verify", 1, "verify: FAIL");
+		TOOL("$replay $one replay", 1, "nothing was written");
 	}
+
+	/* Page 1 of the ring, with segment 3, cannot be read.  Only if the drive
+	 * says so the log ends in front of it. */
+	put_log(1, META, false);
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=$fault FAULT_PAGE=%u "
+	    "FAULT_ERRNO=%d $replay $one verify", (LOG_BLK + 2U) / 2U,
+	    ENODATA);
+	TOOL(cmd, 0, "log: 2 segments in use");
+	CHECK(strstr(out, "log: page 1 (byte 1056768) cannot be read") !=
+	    NULL);
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=$fault FAULT_PAGE=%u "
+	    "$replay $one replay", (LOG_BLK + 2U) / 2U);
+	TOOL(cmd, 1, "says nothing about the log");
+	CHECK(strstr(out, "nothing was written") != NULL);
 
 	/* The end is torn, then something that was durable is damaged */
 	put_log(1, META, false);
