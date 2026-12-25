@@ -228,8 +228,8 @@ struct bio {
 #define REQ_OP_WRITE		1
 #define REQ_SYNC		0
 #define REQ_META		0
-#define REQ_PREFLUSH		0
-#define REQ_FUA			0
+#define REQ_PREFLUSH		2
+#define REQ_FUA			4
 #define bio_alloc(b, c, o, f)						\
 	({								\
 		struct bio *_b = calloc(1, sizeof(*_b));		\

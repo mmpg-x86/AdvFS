@@ -244,6 +244,7 @@ static size_t ring_offset(sector_t sector)
 
 int submit_bio_wait(struct bio *bio)
 {
+	const int durable = REQ_PREFLUSH | REQ_FUA;
 	size_t off = ring_offset(bio->bi_iter.bi_sector);
 	uint8_t *data;
 	int i;
@@ -253,6 +254,15 @@ int submit_bio_wait(struct bio *bio)
 			memcpy(bio->v[i], ring + off + i * ADVFS_PGSZ,
 			    ADVFS_PGSZ);
 		return 0;
+	}
+
+	/* Every write is durable below, which is only right with both */
+	if ((bio->op & durable) != durable) {
+		printf("FAIL write to page %zu of the log without%s%s\n",
+		    off / ADVFS_PGSZ,
+		    bio->op & REQ_PREFLUSH ? "" : " REQ_PREFLUSH",
+		    bio->op & REQ_FUA ? "" : " REQ_FUA");
+		exit(1);
 	}
 
 	if (verbose > 1)

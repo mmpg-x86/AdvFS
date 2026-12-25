@@ -84,5 +84,15 @@ There is one thread. The redo records are only a block number and a value, so
 directories, freed blocks and more than one volume are not covered. No
 allocation and no I/O fails.
 
+A write to the log is durable as soon as it is done, and is only torn if the
+crash is in it. So a write without `REQ_PREFLUSH` or `REQ_FUA` stops the
+simulator with an error, but it does not show what such a write could lose.
+Metadata are on the disk after the flush of their volume, also as soon as that
+is done. Only zeroing can stay in the cache of the device.
+
+When the modules take turns, a failure of the old one is only counted, also if
+it was the new one that has written the log. Use `-w new` to see whether an old
+module can read the logs of the new one; `run.sh` does.
+
 If a commit uses something of the kernel that `kernel.h` does not have, the
 build stops with an implicit declaration. Add it there.
