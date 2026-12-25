@@ -178,6 +178,10 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 			j->restart = highest_lsn >= ADVFS_LOG_LSN_LIMIT ||
 			    pg->hdr.firstLogRec.lsn.num !=
 			    ADVFS_LOG_MARK_ZEROED;
+			/* It can also have got to the end of page 0 */
+			for (p = 1; p < ADVFS_PGSZ_IN_BLKS; p++)
+				j->restart |= ((uint32_t *)pg)[p *
+				    ADVFS_BS_BLKSIZE / 4] != 0;
 			for (p = 1; p < min(LOG_BATCH_MAX, j->log_pg_count);
 			    p++) {
 				if (advfs_log_read_raw(sbi, p, pg) ||
