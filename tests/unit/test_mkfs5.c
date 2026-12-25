@@ -1382,7 +1382,7 @@ put_log(uint64_t blk, void *new_blk)
 	for (i = 0; i < 2U; i++) {
 		advfs5_log_begin(&b, page, 48);
 		if (i == 1)
-			CHECK(advfs5_log_add_whole(&b, 1, blk,
+			CHECK(advfs5_log_add_whole(&b, vol, blk,
 			    (uint8_t *)new_blk - sizeof(advfs5_blk_t), bs));
 		CHECK(advfs5_log_finish(&b, &j.geo, a.epoch, &s));
 		for (k = 0; k < s.pages; k++)
@@ -1701,8 +1701,9 @@ leak_areas(uint32_t step, uint32_t max)
 
 /* What fsck has written, in this order.  A flush has no data. */
 static struct written {
-	int64_t		 off, len;
+	int64_t		 fd, off, len;
 	uint8_t		*data, *old;
+	bool		 safe;		/* a flush came after it */
 } wr[MAX_WRITES];
 
 static uint32_t
@@ -1712,9 +1713,10 @@ load_trace(const char *name)
 	uint32_t n = 0;
 
 	CHECK(f != NULL);
-	while (f != NULL && n < MAX_WRITES && fread(&wr[n], 8, 2, f) == 2) {
+	while (f != NULL && n < MAX_WRITES && fread(&wr[n], 8, 3, f) == 3) {
 		wr[n].data = malloc((size_t)wr[n].len + 1U);
 		wr[n].old = malloc((size_t)wr[n].len + 1U);
+		wr[n].safe = false;
 		CHECK(wr[n].data != NULL && wr[n].old != NULL &&
 		    fread(wr[n].data, 1, (size_t)wr[n].len, f) ==
 		    (size_t)wr[n].len);
@@ -1726,73 +1728,130 @@ load_trace(const char *name)
 	return n;
 }
 
-/* Write all of w, or only some of its sectors */
+/* Write all of w to the volume at to, or only some of its sectors */
 static void
-write_some(const struct written *w, bool all)
+write_some(int to, const struct written *w, bool all)
 {
+	uint8_t junk[4096];
 	int64_t i;
 
 	if (!all && rand() % 3 == 0)
 		return;
+	/* The drive was at one page when the power went */
+	if (!all && rand() % 4 == 0) {
+		memset(junk, 0x5a, sizeof(junk));
+		CHECK(w->len >= (int64_t)sizeof(junk) &&
+		    pwrite(to, junk, sizeof(junk), (off_t)w->off) ==
+		    (ssize_t)sizeof(junk));
+		return;
+	}
 	all = all || rand() % 2 == 0;
 	for (i = 0; i < w->len; i += SECTOR) {
 		if (all || rand() % 2 == 0)
-			CHECK(pwrite(fd, w->data + i, SECTOR, (off_t)(w->off +
+			CHECK(pwrite(to, w->data + i, SECTOR, (off_t)(w->off +
 			    i)) == (ssize_t)SECTOR);
 	}
 }
 
+/* The writes before number n that no flush has made durable are lost, or a part
+ * of them.  Then all is as it was before. */
+static void
+power_cut(int line, uint32_t n, const int to[2], int64_t fd1, const char *two,
+    const char *tiny)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		if (!wr[i].safe)
+			CHECK(pread(to[wr[i].fd != fd1], wr[i].old,
+			    (size_t)wr[i].len, (off_t)wr[i].off) ==
+			    (ssize_t)wr[i].len);
+	}
+	for (i = 0; i < n; i++) {
+		if (!wr[i].safe)
+			write_some(to[wr[i].fd != fd1], &wr[i], false);
+	}
+	if (two[0] != '\0' ? run(FSCK_PATH, "-n", two) != 0 :
+	    check() != ADVFS_E_OK || res.nerr + res.ncopy != 0) {
+		printf("FAIL: line %d: blocks of %u, before write %u:\n%s\n",
+		    line, bs, n, out);
+		nfail++;
+	}
+	if (tiny != NULL)
+		CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0 &&
+		    strcmp(out, tiny) == 0);
+	for (i = 0; i < n; i++) {
+		if (!wr[i].safe)
+			CHECK(pwrite(to[wr[i].fd != fd1], wr[i].old,
+			    (size_t)wr[i].len, (off_t)wr[i].off) ==
+			    (ssize_t)wr[i].len);
+	}
+}
+
 /*
- * A power cut can lose each sector that was written after the last flush, and
- * keep a later one.  fsck writes to a copy of the volume, and then the volume
- * gets a part of that.  At no time may there be an error, and the change that
- * was only in the log has to be there.  Returns how many flushes there were.
+ * A power cut can lose each sector that was written after the last flush of the
+ * volume, or destroy it, and keep a later one.  fsck writes to copies of the
+ * volume and of the second one, if two is not empty, which is open as fd2.
+ * Then the volumes get a part of that.  At no time may there be an error, and
+ * the change to /tiny that was only in the log has to be there.  Returns how
+ * many flushes there were.
  */
 static uint32_t
-lost_writes(int line, const char *args, const char *tiny)
+lost_writes(int line, const char *args, const char *tiny, const char *two,
+    int fd2)
 {
-	char cmd[1024], copy[64], file[64];
-	uint32_t from, to, i, k, n, nflush = 0;
+	const int to[2] = { fd, fd2 };
+	char cmd[1024], copy[2][64], file[64];
+	uint32_t i, k, n, nflush = 0;
+	int64_t fd1;
 	int rc;
 
-	snprintf(copy, sizeof(copy), "%s.copy", path);
+	snprintf(copy[0], sizeof(copy[0]), "%s.copy", path);
+	snprintf(copy[1], sizeof(copy[1]), "%s.copy2", path);
 	snprintf(file, sizeof(file), "%s.trace", path);
+	if (two[0] != '\0') {
+		snprintf(cmd, sizeof(cmd), "cp --sparse=always %s %s", two,
+		    copy[1]);
+		CHECK(system(cmd) == 0);
+	}
 	snprintf(cmd, sizeof(cmd), "cp --sparse=always %s %s && : >%s && "
-	    "LD_PRELOAD=%s FAULT_TRACE=%s %s %s %s >/dev/null 2>&1", path, copy,
-	    file, FAULT_PATH, file, FSCK_PATH, args, copy);
+	    "LD_PRELOAD=%s FAULT_TRACE=%s %s %s %s %s >/dev/null 2>&1", path,
+	    copy[0], file, FAULT_PATH, file, FSCK_PATH, args, copy[0],
+	    two[0] != '\0' ? copy[1] : "");
 	rc = system(cmd);
 	CHECK(WIFEXITED(rc) && WEXITSTATUS(rc) == 1);
 	n = load_trace(file);
-	for (from = 0; from < n; from = to + 1U, nflush++) {
-		for (to = from; to < n && wr[to].off >= 0; to++)
-			CHECK(pread(fd, wr[to].old, (size_t)wr[to].len,
-			    (off_t)wr[to].off) == (ssize_t)wr[to].len);
-		for (k = 0; k < 12U && to > from; k++) {
-			for (i = from; i < to; i++)
-				write_some(&wr[i], false);
-			rc = check();
-			if (rc != ADVFS_E_OK || res.nerr != 0) {
-				printf("FAIL: line %d: blocks of %u, writes %u "
-				    "to %u of %u: %d\n%s\n", line, bs, from,
-				    to, n, rc, out);
-				nfail++;
-			}
-			CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0 &&
-			    strcmp(out, tiny) == 0);
-			for (i = to; i-- > from; )
-				CHECK(pwrite(fd, wr[i].old, (size_t)wr[i].len,
-				    (off_t)wr[i].off) == (ssize_t)wr[i].len);
+	/* The first volume was opened first */
+	fd1 = wr[0].fd;
+	for (i = 0; i < n; i++)
+		fd1 = wr[i].fd < fd1 ? wr[i].fd : fd1;
+	for (i = 0; i < n; i++) {
+		if (wr[i].off >= 0)
+			continue;
+		for (k = 0; k < 12U; k++)
+			power_cut(line, i, to, fd1, two, tiny);
+		for (k = 0; k < i; k++) {
+			if (wr[k].safe || wr[k].fd != wr[i].fd)
+				continue;
+			write_some(to[wr[k].fd != fd1], &wr[k], true);
+			wr[k].safe = true;
 		}
-		for (i = from; i < to; i++)
-			write_some(&wr[i], true);
+		wr[i].safe = true;
+		nflush++;
 	}
 	/* Now it is what fsck has made of the copy */
-	good(line);
 	for (i = 0; i < n; i++) {
+		CHECK(wr[i].safe);
 		free(wr[i].data);
 		free(wr[i].old);
 	}
-	(void)unlink(copy);
+	if (two[0] == '\0')
+		good(line);
+	else
+		expect(line, run(FSCK_PATH, "-n", two), 0,
+		    "blocks in use\nCLEAN\n");
+	(void)unlink(copy[0]);
+	(void)unlink(copy[1]);
 	(void)unlink(file);
 	return nflush;
 }
@@ -2100,7 +2159,7 @@ two_volumes(uint32_t kib)
 	const uint64_t size = (kib == 4U ? 64U : 128U) * MIB;
 	const uint64_t at = 900;	/* free on both */
 	uint8_t was[8], before[4096], after[4096], *p;
-	advfs5_hdr_t one, bad;
+	advfs5_hdr_t one, bad, two_hdr;
 
 	CHECK(fd2 >= 0);
 	volume(kib, size);
@@ -2130,6 +2189,19 @@ two_volumes(uint32_t kib)
 	expect(__LINE__, run(FSCK_PATH, "-p", two), 1, "Freed 1 areas");
 	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
 	    "blocks in use\nCLEAN\n");
+
+	/* The log has a block of volume 2 that was only half written, and there
+	 * is another leak on that */
+	set_bits(at, 3, true, 0);
+	p = get(bitmap);
+	two_hdr = hdr;
+	hdr = one;
+	fd = fd1;
+	put_log(bitmap, p);
+	hdr = two_hdr;
+	CHECK(pwrite(fd2, "half", 4, (off_t)(bitmap * bs + 200U)) == 4);
+	CHECK(lost_writes(__LINE__, "-p", NULL, two, fd2) > 8U);
+	fd = fd2;
 
 	/* The bitmap of volume 2 moves to volume 1, and its old block is a
 	 * leak. What the repair writes may not go to block 900 of volume 2. */
@@ -2260,11 +2332,11 @@ main(void)
 		log_tiny("order");
 		leaked();
 		spoil(ADVFS5_HDR_NEAR_POS);
-		CHECK(lost_writes(__LINE__, "-p", "order") > 8U);
+		CHECK(lost_writes(__LINE__, "-p", "order", "", -1) > 8U);
 		log_tiny("ORDER");
 		leaked();
 		spoil(ADVFS5_HDR_POS);
-		CHECK(lost_writes(__LINE__, "-y", "ORDER") > 8U);
+		CHECK(lost_writes(__LINE__, "-y", "ORDER", "", -1) > 8U);
 	}
 	for (i = 0; i < 3U; i++)
 		two_volumes(kib[i]);
