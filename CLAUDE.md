@@ -14,7 +14,7 @@ FreeBSD is explicitly out of scope. Targets are: Linux (current kernel work), Ne
 |-------|------|--------|
 | 0–8   | ODS, tools, tests | done |
 | 9a    | FUSE read-only (NetBSD puffs) | not current work |
-| 9b    | Real Tru64 volumes, read-only mount (Linux) | in review |
+| 9b    | Real Tru64 volumes, read-only mount (Linux) | done, on main |
 | 10    | NetBSD kernel module | goal, planned after Linux is ready for upstream |
 | 11    | Linux kernel module | CURRENT WORK, on main |
 | 12    | Benchmarks vs ext4/XFS | talk payoff |
