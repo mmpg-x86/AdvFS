@@ -666,6 +666,30 @@ folder_size(void)
 	    r->size = ADVFS_W64(2ULL * bs));
 }
 
+static void leaked(void);
+
+/* A larger size can be right, if the blocks behind it were lost */
+static void
+folder_small(void)
+{
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t, r->size = 0);
+}
+
+static void
+folder_short(void)
+{
+	folder_size();
+	leaked();
+}
+
+static void
+file_short(void)
+{
+	IN_CELL(C_TREE, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) + 2U));
+	leaked();
+}
+
 static void
 parent(void)
 {
@@ -831,7 +855,7 @@ name_byte(void)
 	advfs5_folder_t *h = get(root);
 
 	*(uint8_t *)(entry(h, 3) + 1) = 0x9b;
-	entry(h, 3)->type = ADVFS5_FT_LNK;
+	entry(h, 3)->type = ADVFS5_FT_FIFO;
 	put(root, h);
 }
 
@@ -858,8 +882,63 @@ name_type(void)
 {
 	advfs5_folder_t *h = get(root);
 
-	entry(h, 3)->type = ADVFS5_FT_LNK;
+	entry(h, 3)->type = ADVFS5_FT_SOCK;
 	put(root, h);
+}
+
+/* The name of a folder says that it is a file, which its blocks do not */
+static void
+name_no_folder(void)
+{
+	advfs5_folder_t *h = get(root);
+
+	entry(h, 5)->type = ADVFS5_FT_REG;
+	put(root, h);
+}
+
+/* The cell of a folder says that it is something else, or that of a file that
+ * it is a link */
+static void
+mode(uint32_t cell, uint32_t type)
+{
+	IN_CELL(cell, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->mode = ADVFS_W16((uint16_t)(type << ADVFS5_FT_SHIFT)));
+}
+
+static void
+folder_file(void)
+{
+	mode(C_FOLDER, ADVFS5_FT_REG);
+}
+
+static void
+folder_link(void)
+{
+	mode(C_FOLDER, ADVFS5_FT_LNK);
+}
+
+static void
+file_link(void)
+{
+	mode(C_TINY, ADVFS5_FT_LNK);
+}
+
+static void
+file_fifo(void)
+{
+	mode(C_ATTR, ADVFS5_FT_FIFO);
+}
+
+static void
+link_file(void)
+{
+	mode(C_LINK, ADVFS5_FT_REG);
+}
+
+static void
+root_file(void)
+{
+	mode(C_ROOT, ADVFS5_FT_REG);
 }
 
 static void
@@ -1425,6 +1504,9 @@ static const struct damage {
 	{ nlink,	"has 2 names, and not 3" },
 	{ tiny_size,	"it has 5 bytes, and not 6" },
 	{ folder_size,	"a folder with 1 blocks" },
+	{ folder_small,	"a folder with 1 blocks and 0 bytes" },
+	{ folder_short,	"blocks that nothing leads to can be theirs" },
+	{ file_short,	"blocks that nothing leads to can be theirs" },
 	{ parent,	"says that it is in folder 19" },
 	{ attr_value,	"wrong length or checksum" },
 	{ attr_part,	"is not where it should be" },
@@ -1445,6 +1527,13 @@ static const struct damage {
 	{ name_reuse,	"is from another file" },
 	{ name_type,	"\"tiny\" has the wrong type" },
 	{ name_byte,	"\"\\x9biny\" has the wrong type" },
+	{ name_no_folder, "\"folder\" has the wrong type" },
+	{ root_file,	"[ERR]" },
+	{ folder_file,	"is a folder, but file 19 is a regular file" },
+	{ folder_link,	"is a folder, but file 19 is a symbolic link" },
+	{ file_link,	"is a regular file, but file 17 is a symbolic" },
+	{ file_fifo,	"is a regular file, but file 20 is a special" },
+	{ link_file,	"is a symbolic link, but file 18 is a regular" },
 	{ name_folder,	"is another name of folder 19" },
 	{ name_dots,	"\"..\" leads to file 2" },
 	{ folder_largest, "largest" },
@@ -2864,7 +2953,7 @@ spoil_files(void)
 	blks();
 	nlink();
 	tiny_size();
-	folder_size();
+	folder_small();
 	parent();
 	name_type();
 	name_dots();
@@ -2921,10 +3010,18 @@ files_test(void)
 {
 	static void (*const make[])(void) = {
 		files_map, cells_map, blks, nlink, tiny_size, folder_size,
-		parent, name_file, name_reuse, name_type, name_byte, name_dots,
+		folder_small, parent, name_file, name_reuse, name_type,
+		name_byte, name_dots,
+		name_no_folder,
 		folder_largest, fileset_files, work_named, work_folder,
 		work_reuse, work_none, work_twice, work_old, open_parent,
 		root_nlink, spoil_files, fixed_nlink,
+	};
+	/* A repair would drop contents, and nobody would know */
+	static void (*const lose[])(void) = {
+		root_file, folder_file, folder_link, file_link, file_fifo,
+		link_file,
+		folder_short, file_short,
 	};
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
 	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);
@@ -2985,8 +3082,10 @@ files_test(void)
 
 	/* Not together with an error that cannot be repaired.  A file without a
 	 * name needs its entry to be deleted. */
-	for (i = 0; i < 4U; i++) {
-		if (i == 0) {
+	for (i = 0; i < 4U + sizeof(lose) / sizeof(lose[0]); i++) {
+		if (i >= 4U) {
+			lose[i - 4U]();
+		} else if (i == 0) {
 			spoil_files();
 			name_folder();
 		} else if (i == 1U) {

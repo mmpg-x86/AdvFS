@@ -86,6 +86,8 @@ struct check {
 	uint8_t		*buf;		/* one block */
 	uint8_t		*value;		/* of an attribute */
 	uint32_t	 bits;		/* in a block of the bitmap */
+	bool		 is_short;	/* by its record a file should have more
+					 * blocks than it has */
 	advfs5_fix_t	*fix;		/* or NULL */
 };
 
@@ -870,6 +872,8 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		ck->fs.seen->nother++;
 	n += check_chain(ck, &c, &data, who);
 	if (ok && blks != n) {
+		if (blks > n)
+			ck->is_short = true;
 		mend(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
 		    n, blks);
 		patch64(ck, addr, FIELD(blks), n);
@@ -894,6 +898,8 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		    size);
 	} else if (file->type == ADVFS5_FT_DIR && ok &&
 	    size != map.end * ck->fs.blk_size) {
+		if (size > map.end * ck->fs.blk_size)
+			ck->is_short = true;
 		mend(ck, "%s: a folder with %" PRIu64 " blocks and %" PRIu64
 		    " bytes", who, map.end, size);
 		patch64(ck, addr, FIELD(size), map.end * ck->fs.blk_size);
@@ -973,6 +979,14 @@ names_check(struct check *ck, struct names *l, const char *who)
 	free(at);
 }
 
+static const char *
+type_str(uint8_t type)
+{
+	return type == ADVFS5_FT_REG ? "regular file" :
+	    type == ADVFS5_FT_DIR ? "folder" :
+	    type == ADVFS5_FT_LNK ? "symbolic link" : "special file";
+}
+
 /* Entry e of the folder, in the block at addr.  False if it has to go. */
 static bool
 check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
@@ -1021,7 +1035,16 @@ check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
 	f->seen++;
 	if (f->type == 0)
 		return true;	/* it was said that it is bad */
-	if (e->type != f->type) {
+	/* The blocks of a folder show what it is.  Else only one of the two
+	 * says that there is a folder or a link, and the names in it or its
+	 * target would be lost. */
+	if (e->type != f->type && f->type != ADVFS5_FT_DIR &&
+	    (f->type != ADVFS5_FT_REG || e->type == ADVFS5_FT_DIR ||
+	    e->type == ADVFS5_FT_LNK)) {
+		err(ck, "%s: \"%s\" is a %s, but file %" PRIu64 " is a %s",
+		    who, name_str(name, e->name_len), type_str(e->type), num,
+		    type_str(f->type));
+	} else if (e->type != f->type) {
 		mend(ck, "%s: \"%s\" has the wrong type", who,
 		    name_str(name, e->name_len));
 		patch(ck, addr, off + (uint32_t)offsetof(advfs5_dirent_t, type),
@@ -2575,6 +2598,9 @@ check_all(struct check *ck, uint8_t *fixed[])
 			check_space(ck, vd, &bitmap[vd], &sum[vd]);
 		ck->res->nblk += ck->size[vd];
 	}
+	if (ck->is_short && ck->res->nleak > 0)
+		err(ck, "files have fewer blocks than they should have, and "
+		    "blocks that nothing leads to can be theirs");
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		if (ck->fix != NULL && ck->rc == ADVFS_E_OK &&
 		    ck->res->nerr == 0 && !ck->res->missing &&
