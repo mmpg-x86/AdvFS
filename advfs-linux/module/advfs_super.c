@@ -34,6 +34,7 @@ enum {
 	Opt_noquota,
 	Opt_fileset,
 	Opt_format,
+	Opt_experimental,
 };
 
 enum { FORMAT_ANY = 0, FORMAT_LINUX, FORMAT_TRU64 };
@@ -54,6 +55,7 @@ static const struct fs_parameter_spec advfs_fs_parameters[] = {
 	fsparam_flag("noquota", Opt_noquota),
 	fsparam_string("fileset", Opt_fileset),
 	fsparam_enum("format", Opt_format, advfs_param_format),
+	fsparam_flag("experimental", Opt_experimental),
 	{}
 };
 
@@ -74,7 +76,7 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 
 	buf->f_type = MSFS_MAGIC;
 	/* What files are allocated in, see advfs_getattr() */
-	buf->f_bsize = ADVFS_PGSZ;
+	buf->f_bsize = 1U << sbi->blk_bits;
 	buf->f_namelen = ADVFS_DIR_MAX_NAME;
 	/* fanotify needs one that is not 0 */
 	buf->f_fsid = uuid_to_fsid(sb->s_uuid.b);
@@ -97,8 +99,8 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 				continue;
 			have_sbm = true;
 			reserved += advfs_vol_reserve(vol);
-			total_blks += (uint64_t)vol->total_clusters *
-			    vol->stg_cluster / (ADVFS_PGSZ / 512);
+			total_blks += vol->total_clusters * vol->stg_cluster >>
+			    (sbi->blk_bits - SECTOR_SHIFT);
 			{
 				int64_t free_c =
 				    atomic64_read(&vol->free_clusters) +
@@ -108,8 +110,8 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 				 * concurrent atomic_sub is possible. */
 				if (free_c > 0)
 					free_blks += (uint64_t)free_c *
-					    vol->stg_cluster /
-					    (ADVFS_PGSZ / 512);
+					    vol->stg_cluster >>
+					    (sbi->blk_bits - SECTOR_SHIFT);
 			}
 		}
 		if (have_sbm) {
@@ -117,8 +119,8 @@ static int advfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 			buf->f_bfree = free_blks;
 			buf->f_bavail = free_blks - min(free_blks, reserved);
 		} else {
-			buf->f_blocks = bdev_nr_sectors(sb->s_bdev) /
-			    (ADVFS_PGSZ / 512);
+			buf->f_blocks = bdev_nr_sectors(sb->s_bdev) >>
+			    (sbi->blk_bits - SECTOR_SHIFT);
 			buf->f_bfree = buf->f_blocks;
 			buf->f_bavail = buf->f_bfree;
 		}
@@ -551,8 +553,6 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 
 		/* Init SBM for this volume */
 		if (vol->sbm_blk && vol->sbm_pg_count) {
-			uint32_t real_clusters;
-
 			err = advfs_sbm_init(vol);
 			if (err) {
 				advfs_err(sb,
@@ -560,22 +560,10 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 				    path, err);
 				break;
 			}
-
-			real_clusters = min_t(uint64_t, U32_MAX,
-			    bdev_nr_bytes(bdev) / ADVFS_PGSZ);
-			if (vol->total_clusters > real_clusters) {
-				uint32_t used = vol->total_clusters -
-				    atomic64_read(&vol->free_clusters);
-
-				vol->total_clusters = real_clusters;
-				atomic64_set(&vol->free_clusters,
-				    (used < real_clusters) ?
-				    real_clusters - used : 0);
-			}
 		}
 
-		advfs_info(sb, "volume %u (%s): BMT pages=%u SBM=%u "
-		    "clusters=%lld/%u\n",
+		advfs_info(sb, "volume %u (%s): BMT pages=%u SBM=%llu "
+		    "clusters=%lld/%llu\n",
 		    on_disk_vd_index, path, vol->bmt.pages, vol->sbm_blk,
 		    (long long)atomic64_read(&vol->free_clusters),
 		    vol->total_clusters);
@@ -688,6 +676,30 @@ static int advfs_is_tru64_volume(struct super_block *sb, struct fs_context *fc)
 	return invalf(fc, "signatures of Tru64 and of Linux, use format=tru64 or format=linux");
 }
 
+/* A volume of version 5. Nothing can be mounted yet, but the message says why. */
+static int advfs5_check_mount(struct super_block *sb, const advfs5_hdr_t *h)
+{
+	enum advfs5_hdr_state state = advfs5_hdr_check(h, ADVFS5_HDR_POS);
+
+	if (state == ADVFS5_HDR_REV) {
+		advfs_err(sb, "this volume has version 5 of the format with layout revision %u, this module only knows revision %u\n",
+		    ADVFS_R32(h->layout_rev), ADVFS5_LAYOUT_REV);
+		return -EINVAL;
+	}
+	if (state != ADVFS5_HDR_OK) {
+		advfs_err(sb, "this volume has version 5 of the format, but its header is damaged: %s\n",
+		    advfs5_hdr_strstate(state));
+		return -EUCLEAN;
+	}
+	if (advfs5_hdr_access(h, false) == ADVFS5_REFUSE) {
+		advfs_err(sb, "this volume has version 5 of the format with features that this module does not know: 0x%llx\n",
+		    ADVFS_R64(h->incompat) & ~ADVFS5_INCOMPAT_KNOWN);
+		return -EINVAL;
+	}
+	advfs_err(sb, "this volume has version 5 of the format, which this module cannot mount yet\n");
+	return -EINVAL;
+}
+
 static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	struct advfs_mount_opts *mount_opts = fc->fs_private;
@@ -761,10 +773,6 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* iomap tells whose writes it submits */
 	sb->s_iflags |= SB_I_CGROUPWB;
 	sb->s_time_gran = 1000;	/* microseconds (Tru64 struct timeval) */
-	/* Page numbers are 32 bits wide on disk, and an extent map also holds
-	 * the number of the page behind the last one */
-	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
-	    (loff_t)U32_MAX * ADVFS_PGSZ);
 
 	/*
 	 * Read fake superblock page (block MSFS_FAKE_SB_BLK).
@@ -783,8 +791,8 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * This checks magic, ODS version, rbmt_blk, and CRC32C. */
 	dr = (const advfs_domain_root_t *)bh->b_data;
 	if (ADVFS_R32(dr->magic) == ADVFS_MAGIC_V5) {
-		advfs_err(sb, "this volume has version 5 of the format, this module only knows the versions before it\n");
-		err = -EINVAL;
+		err = advfs5_check_mount(sb,
+		    (const advfs5_hdr_t *)bh->b_data);
 		goto err_brelse;
 	}
 	vrc = advfs_domain_root_validate(dr);
@@ -802,10 +810,18 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		goto err_brelse;
 	}
 
+	/* All versions so far have blocks of the size of their metadata pages */
+	sbi->blk_bits = ADVFS_PGSHIFT;
+	sbi->bh_bits = min_t(unsigned int, PAGE_SHIFT, sbi->blk_bits);
+
 	/* For FIGETBSZ and FIBMAP. No sb_bread() from here on: the buffers have
-	 * ADVFS_BH_SIZE. */
-	sb->s_blocksize = ADVFS_PGSZ;
-	sb->s_blocksize_bits = ADVFS_PGSHIFT;
+	 * the size of bh_bits. */
+	sb->s_blocksize = 1UL << sbi->blk_bits;
+	sb->s_blocksize_bits = sbi->blk_bits;
+	/* Page numbers are 32 bits wide on disk, and an extent map also holds
+	 * the number of the page behind the last one */
+	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
+	    advfs_to_bytes(sbi, ADVFS_FOB_DISK_MAX));
 
 	sbi->ods_version = ADVFS_R32(dr->ods_version);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
@@ -851,8 +867,8 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		v1->state = ADVFS_VDS_ACTIVE;
 		v1->bdev_file = NULL;	/* VFS owns control vol bdev */
 		v1->bdev = sb->s_bdev;
-		sbi->atomic_min = ADVFS_BH_SIZE;
-		sbi->atomic_max = ADVFS_PGSZ;
+		sbi->atomic_min = 1U << sbi->bh_bits;
+		sbi->atomic_max = 1U << sbi->blk_bits;
 		advfs_note_dio_align(sbi, sb->s_bdev);
 		advfs_io_kern_init(&v1->io, &v1->kern_ctx, sb, sb->s_bdev);
 		v1->rbmt_blk = MSFS_RESERVED_BLKS;
@@ -937,11 +953,11 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			goto err_close_volumes;
 		}
 		{
-			uint32_t td_blk = 0, bmt_blk = 0;
+			advfs_blk_t td_blk = 0, bmt_blk = 0;
 
 			advfs_meta_blk(&sbi->tagdir, 0, &td_blk);
 			advfs_meta_blk(&advfs_vol1(sbi)->bmt, 0, &bmt_blk);
-			advfs_info(sb, "tag directory: %u pages from block %u, BMT: %u pages from block %u\n",
+			advfs_info(sb, "tag directory: %u pages from block %llu, BMT: %u pages from block %llu\n",
 			    sbi->tagdir.pages, td_blk,
 			    advfs_vol1(sbi)->bmt.pages, bmt_blk);
 		}
@@ -958,7 +974,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				advfs_vol1(sbi)->sbm_pg_count = ADVFS_R32(
 				    xxr->firstXtnt.bsXA[1].bfPage);
 				advfs_info(sb,
-				    "RBMT cell 1: SBM vdBlk=%u, pages=%u\n",
+				    "RBMT cell 1: SBM vdBlk=%llu, pages=%u\n",
 				    advfs_vol1(sbi)->sbm_blk,
 				    advfs_vol1(sbi)->sbm_pg_count);
 			}
@@ -989,35 +1005,13 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		struct advfs_volume *v1 = advfs_vol1(sbi);
 
 		if (v1->sbm_blk && v1->sbm_pg_count) {
-			uint32_t real_clusters;
-
 			err = advfs_sbm_init(v1);
 			if (err) {
 				advfs_err(sb, "SBM init failed: %d\n", err);
 				goto err_close_volumes;
 			}
 
-			/*
-			 * Cap total_clusters to actual volume size
-			 * (review G3/G5). SBM may have more bits than
-			 * real clusters (padding to page boundary).
-			 */
-			real_clusters = min_t(uint64_t, U32_MAX,
-			    bdev_nr_bytes(v1->bdev) / ADVFS_PGSZ);
-			if (v1->total_clusters > real_clusters) {
-				uint32_t used = v1->total_clusters -
-				    atomic64_read(&v1->free_clusters);
-
-				advfs_info(sb,
-				    "SBM has %u clusters, volume has %u"
-				    " — capping\n",
-				    v1->total_clusters, real_clusters);
-				v1->total_clusters = real_clusters;
-				atomic64_set(&v1->free_clusters,
-				    (used < real_clusters) ?
-				    real_clusters - used : 0);
-			}
-			advfs_info(sb, "SBM: %u total, %lld free clusters\n",
+			advfs_info(sb, "SBM: %llu total, %lld free clusters\n",
 			    v1->total_clusters,
 			    (long long)atomic64_read(&v1->free_clusters));
 		}
@@ -1107,7 +1101,7 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			sbi->journal.failed = true;
 			sb->s_flags |= SB_RDONLY;
 		} else if (sbi->journal.active) {
-			advfs_info(sb, "log: %u pages at block %u\n",
+			advfs_info(sb, "log: %u pages at block %llu\n",
 			    sbi->journal.log_pg_count,
 			    sbi->journal.log_blk);
 
@@ -1322,6 +1316,9 @@ static int advfs_parse_param(struct fs_context *fc,
 	case Opt_format:
 		opts->format = result.uint_32;
 		break;
+	case Opt_experimental:
+		opts->experimental = true;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1491,7 +1488,6 @@ static int __init advfs_init(void)
 	int err;
 
 	BUILD_BUG_ON(sizeof(advfs_fs_stat_t) != 96);
-	BUILD_BUG_ON(sizeof(advfs_kern_extent_t) != 12);
 	/* FTX pin_page only handles 2:1 page:block ratio.  If
 	 * PAGE_SIZE != ADVFS_PGSZ/2, the merged buffer logic in
 	 * advfs_ftx_pin_page needs a loop over N sub-blocks. */

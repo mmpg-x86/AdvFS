@@ -18,10 +18,10 @@
  * advfs_bmt_read_page -- read and validate one BMT page.
  */
 int
-advfs_bmt_read_page(advfs_io_ops_t *io, uint32_t blk,
+advfs_bmt_read_page(advfs_io_ops_t *io, uint64_t blk,
     advfs_bmt_page_t *pg_out)
 {
-	uint64_t off = (uint64_t)blk * (uint64_t)ADVFS_PGSZ;
+	uint64_t off = blk * ADVFS_PGSZ;
 	int      rc;
 
 	rc = io->read(io->ctx, off, pg_out, sizeof(*pg_out));

@@ -5,7 +5,8 @@ CFLAGS ?= -std=c99 -Wall -Wextra -Werror
 # Always add lib-local paths (works even when CFLAGS overridden from parent make)
 override CFLAGS += -I../../include -Iinclude -D_POSIX_C_SOURCE=200809L
 LIB    = libadvfs.a
-OBJS   = advfs_bmt.o advfs_extents.o
+OBJS   = advfs_bmt.o advfs_extents.o advfs5_hdr.o advfs5_blk.o advfs5_crc.o \
+          advfs5_log.o advfs5_run.o
 
 .PHONY: all clean
 
@@ -19,6 +20,15 @@ $(LIB): $(OBJS)
 
 advfs_bmt.o: advfs_bmt.c include/advfs_bmt.h
 advfs_extents.o: advfs_extents.c include/advfs_extents.h include/advfs_bmt.h
+advfs5_blk.o: advfs5_blk.c include/advfs5_blk.h include/advfs5_crc.h \
+              ../../include/advfs/ods5.h
+advfs5_crc.o: advfs5_crc.c include/advfs5_crc.h
+advfs5_run.o: advfs5_run.c include/advfs5_run.h include/advfs5_log.h \
+              ../../include/advfs/ods5_log.h
+advfs5_log.o: advfs5_log.c include/advfs5_log.h include/advfs5_crc.h \
+              ../../include/advfs/ods5.h ../../include/advfs/ods5_log.h
+advfs5_hdr.o: advfs5_hdr.c include/advfs5_hdr.h include/advfs5_crc.h \
+              ../../include/advfs/ods5.h
 
 clean:
 	rm -f $(LIB) $(OBJS)

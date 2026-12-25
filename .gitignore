@@ -54,6 +54,10 @@ tests/unit/test_compare
 tests/unit/test_regress_001
 tests/unit/test_salvage
 tests/unit/test_vrestore
+tests/unit/test_units
+tests/unit/test_hdr5
+tests/unit/test_blk5
+tests/unit/test_log5
 
 # Local-only AI reviews, sashiko reports and agent history (never published)
 _localreviews/

@@ -293,7 +293,7 @@ int advfs_xattr_fiemap(struct inode *inode,
 		const struct advfs_cell_ref *ref = &pl.c[i].ref;
 		u64 off = (u64)i * sizeof(advfs_mcell_t);
 		struct advfs_volume *vol;
-		uint32_t blk;
+		advfs_blk_t blk;
 
 		if (off >= start + len)
 			break;
@@ -306,7 +306,7 @@ int advfs_xattr_fiemap(struct inode *inode,
 		if (ret)
 			break;
 		ret = fiemap_fill_next_extent(fieinfo, off,
-		    (u64)blk * ADVFS_PGSZ +
+		    blk * ADVFS_PGSZ +
 		    offsetof(advfs_bmt_page_t, bsMCA) +
 		    ref->id.cell * sizeof(advfs_mcell_t),
 		    sizeof(advfs_mcell_t), FIEMAP_EXTENT_DATA_INLINE |

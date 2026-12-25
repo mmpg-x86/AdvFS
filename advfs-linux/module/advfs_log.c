@@ -819,7 +819,7 @@ static void advfs_log_batch_work(struct work_struct *work)
  * Let the allocator have blocks that a committed transaction has freed, now or
  * once the commit is on disk.
  */
-void advfs_extent_release(struct advfs_volume *vol, uint32_t start,
+void advfs_extent_release(struct advfs_volume *vol, advfs_blk_t start,
     uint32_t count)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(vol->kern_ctx.sb);
@@ -1066,7 +1066,7 @@ int advfs_log_settle_dirs(struct advfs_sb_info *sbi)
  * earlier filesystem, whose pages pass log_pg_is_valid() and would be
  * replayed onto this one.
  */
-static int advfs_log_zero_extent(struct advfs_volume *lv, uint32_t log_blk,
+static int advfs_log_zero_extent(struct advfs_volume *lv, advfs_blk_t log_blk,
     uint32_t log_pgs)
 {
 	const uint32_t secs = ADVFS_PGSZ >> SECTOR_SHIFT;
@@ -1138,7 +1138,7 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 	if (j->log_blk != 0 && j->log_pg_count != 0) {
 		printk(KERN_WARNING
 		    "advfs: log_init: RBMT check failed but log extent "
-		    "already set at blk %u — using existing\n", j->log_blk);
+		    "already set at blk %llu — using existing\n", j->log_blk);
 		goto init_state;
 	}
 
@@ -1154,14 +1154,16 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		advfs_bmt_page_t *rbmt2;
 		advfs_extent_rec_t *xxr2;
 		advfs_mcell_rec_t *xhdr2;
-		uint32_t log_blk = 0, log_pgs;
+		advfs_blk_t log_blk = 0;
+		uint32_t log_pgs;
+		uint64_t pgs;
 
 		/* The device can be larger than the volume. The number has to
 		 * be a multiple of 4. */
-		log_pgs = lv->vd_blk_cnt ?:
-		    min_t(u64, bdev_nr_bytes(lv->bdev) / ADVFS_PGSZ, U32_MAX);
-		log_pgs = rounddown_pow_of_two(clamp_t(uint32_t, log_pgs / 256,
-		    LOG_NEW_SMALL, LOG_NEW_LARGE));
+		pgs = advfs_vol_blks(lv);
+		log_pgs = clamp_t(uint64_t, pgs / 256, LOG_NEW_SMALL,
+		    LOG_NEW_LARGE);
+		log_pgs = rounddown_pow_of_two(log_pgs);
 		while (advfs_extent_alloc(sbi->sb, log_pgs, &log_blk)) {
 			log_pgs /= 2;
 			if (log_pgs < LOG_NEW_MIN)
@@ -1176,7 +1178,8 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		}
 
 		/* Must be on disk before RBMT cell 3 points at the extent */
-		rc = advfs_log_zero_extent(lv, log_blk, log_pgs);
+		rc = advfs_blk_fits(log_blk) ?
+		    advfs_log_zero_extent(lv, log_blk, log_pgs) : -EOVERFLOW;
 		if (rc) {
 			advfs_extent_free(sbi->sb, log_blk, log_pgs);
 			j->active = false;
@@ -1206,7 +1209,8 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 			xxr2 = (advfs_extent_rec_t *)(xhdr2 + 1);
 			xxr2->firstXtnt.xCnt = ADVFS_W16(2);
 			xxr2->firstXtnt.bsXA[0].bfPage = ADVFS_W32(0);
-			xxr2->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(log_blk);
+			xxr2->firstXtnt.bsXA[0].vdBlk =
+			    ADVFS_W32(advfs_blk_to_disk(log_blk));
 			xxr2->firstXtnt.bsXA[1].bfPage = ADVFS_W32(log_pgs);
 			xxr2->firstXtnt.bsXA[1].vdBlk =
 			    ADVFS_W32(ADVFS_XTNT_TERM);
@@ -1232,7 +1236,7 @@ int advfs_log_init(struct advfs_sb_info *sbi)
 		j->log_pg_count = log_pgs;
 
 		printk(KERN_INFO
-		    "advfs: log allocated %u pages at block %u\n",
+		    "advfs: log allocated %u pages at block %llu\n",
 		    log_pgs, log_blk);
 	}
 
@@ -1245,9 +1249,9 @@ init_state:
 	}
 	if (j->log_pg_count < LOG_MIN_PAGES ||
 	    j->log_pg_count > LOG_MAX_PAGES ||
-	    ((u64)j->log_blk + j->log_pg_count) * ADVFS_PGSZ >
+	    (j->log_blk + j->log_pg_count) * ADVFS_PGSZ >
 	    bdev_nr_bytes(lv->bdev)) {
-		pr_err("no valid log: %u pages at block %u\n",
+		pr_err("no valid log: %u pages at block %llu\n",
 		    sbi->sb->s_id, j->log_pg_count, j->log_blk);
 		j->active = false;
 		return -EUCLEAN;

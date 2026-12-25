@@ -6,10 +6,16 @@
 
 LIB=	advfs
 
-SRCS=	advfs_bmt.c advfs_extents.c
+SRCS=	advfs_bmt.c advfs_extents.c advfs5_hdr.c advfs5_blk.c advfs5_crc.c \
+	advfs5_log.c advfs5_run.c
 
 INCS=	include/advfs_bmt.h \
-	include/advfs_extents.h
+	include/advfs_extents.h \
+	include/advfs5_hdr.h \
+	include/advfs5_blk.h \
+	include/advfs5_crc.h \
+	include/advfs5_log.h \
+	include/advfs5_run.h
 
 INCSDIR= /usr/include/advfs
 

@@ -15,7 +15,7 @@
 #include "advfs/advfs_io.h"
 #include "advfs/advfs_errno.h"
 
-int advfs_bmt_read_page(advfs_io_ops_t *io, uint32_t blk,
+int advfs_bmt_read_page(advfs_io_ops_t *io, uint64_t blk,
     advfs_bmt_page_t *pg_out);
 
 const advfs_mcell_rec_t *advfs_mcell_find_rec(const advfs_mcell_t *mc,
