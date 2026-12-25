@@ -1561,6 +1561,7 @@ vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble)
 	va = chain_find(t, true, &c, ADVFS_BSR_VD_ATTR, sizeof(*va), NULL,
 	    &mc, &broken);
 	if (va == NULL) {
+		t->log_used = true;
 		bad(t, "Volume %u: its attributes are lost.", v->vd);
 		return ADVFS_E_OK;
 	}
@@ -1569,6 +1570,10 @@ vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble)
 		bad(t, "Volume %u has %u blocks of 512 bytes, but only %llu "
 		    "are here.", v->vd, v->vd_blk_cnt, (unsigned long long)
 		    v->dev_pgs * ADVFS_T64_PG_BLKS);
+	if (ADVFS_R32(va->state) != ADVFS_VD_VIRGIN &&
+	    (ADVFS_R32(va->state) != ADVFS_VD_DISMOUNTED ||
+	    t->version >= ADVFS_T64_RBMT_VERSION))
+		t->log_used = true;
 	if (ADVFS_R32(va->state) != ADVFS_VD_VIRGIN &&
 	    ADVFS_R32(va->state) != ADVFS_VD_DISMOUNTED)
 		bad(t, "Volume %u was not unmounted, and only Tru64 UNIX can "
