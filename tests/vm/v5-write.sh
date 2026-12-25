@@ -289,6 +289,23 @@ mounts() {	# block size
 	check "$1: empty mount"
 }
 
+# The device can be made read-only after remount,ro, so nothing may come later
+quiet() {	# block size
+	local a
+	mkfs $1
+	mnt rw || { fail "quiet $1: no mount"; return; }
+	mkdir $M/d
+	touch $M/d/{1..200}
+	mount -o remount,ro $M || fail "quiet $1: remount,ro"
+	a=$(sha256sum < $I)
+	sleep 35	# longer than blocks wait for more of the journal
+	[ "$a" = "$(sha256sum < $I)" ] || fail "quiet $1: written while read-only"
+	check "quiet $1"
+	mount -o remount,rw $M && touch $M/d/new || fail "quiet $1: remount,rw"
+	umount $M
+	check "quiet $1, mounted again"
+}
+
 # mkfs <KiB of a block> [MiB]: V is a device with a new filesystem
 mkfs() {
 	[ -z "$V" ] || losetup -d "$V"
@@ -417,6 +434,21 @@ P
 	umount $M
 	check "full $1"
 	mnt rw || { fail "full $1: no mount after it"; return; }
+	# The list of open files without a name needs more than one block
+	python3 - $M <<'P' || fail "full $1: open files cannot be deleted"
+import os, sys
+fds = []
+for d, dirs, names in os.walk(sys.argv[1], topdown=False):
+    if len(fds) < 400 and d != sys.argv[1]:
+        for n in names:
+            fds.append(os.open(os.path.join(d, n), os.O_RDONLY))
+            os.unlink(os.path.join(d, n))
+        if not os.listdir(d):
+            fds.append(os.open(d, os.O_RDONLY))
+            os.rmdir(d)
+print(len(fds), "open files are deleted")
+sys.exit(len(fds) < 400)
+P
 	rm -rf $M/* || fail "full $1: files cannot be deleted"
 	[ -z "$(ls $M)" ] || fail "full $1: not empty"
 	df $M | tail -n 1
@@ -441,6 +473,7 @@ for bs in 4 16 64; do
 	umount $M
 	check "$bs: new"
 	mounts $bs
+	[ $bs != 4 ] || quiet $bs
 	large $bs
 	full $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do

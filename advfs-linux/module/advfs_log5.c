@@ -743,6 +743,15 @@ int advfs_log5_reclaim(struct advfs_log5 *l)
 	return err;
 }
 
+int advfs_log5_quiet(struct advfs_log5 *l)
+{
+	int err = advfs_log5_reclaim(l);
+
+	cancel_delayed_work_sync(&l->batch_work);
+	cancel_delayed_work_sync(&l->tail_work);
+	return err;
+}
+
 /* ------------------------------------------------------------------ */
 /* Transactions                                                       */
 /* ------------------------------------------------------------------ */
