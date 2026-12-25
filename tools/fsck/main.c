@@ -21,6 +21,8 @@
  *
  * The exit status is that of fsck(8): 0 clean, 1 repaired, 4 errors left,
  * 8 operational error, 16 usage.
+ *
+ * Volumes of version 5 have a part of their own, v5.c.
  */
 
 #include <fcntl.h>
@@ -37,13 +39,7 @@
 #include "advfs_jrnl.h"
 #include "advfs_salvage.h"
 
-#define EX_CLEAN	0
-#define EX_FIXED	1
-#define EX_LEFT		4
-#define EX_OPER		8
-#define EX_USAGE_	16
-
-enum mode { M_CHECK, M_PREEN, M_ALL };
+#include "fsck.h"
 
 static int
 usage(void)
@@ -60,19 +56,44 @@ usage(void)
 	return EX_USAGE_;
 }
 
-/* advfs_dom_open() refuses a volume of version 5: show what is known of it */
+static enum advfs5_kind
+kind(const char *path)
+{
+	enum advfs5_kind k = ADVFS5_KIND_NO;
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd >= 0) {
+		k = advfs5_vol_kind(fd);
+		(void)close(fd);
+	}
+	return k;
+}
+
+/* Whether it certainly has version 5, with a header that can be used */
+static bool
+is_v5(const char *path)
+{
+	advfs5_dev_t v;
+	bool good;
+	int rc;
+
+	if (kind(path) != ADVFS5_KIND_YES)
+		return false;
+	rc = advfs5_vol_open(&v, path, false);
+	good = rc == ADVFS_E_OK;
+	advfs5_vol_close(&v);
+	return good;
+}
+
+/* advfs_dom_open() refuses a volume that can have version 5: show what is known
+ * of it */
 static void
 show_v5(const char *path)
 {
-	bool is = false;
 	advfs5_dev_t v;
-	int rc, fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	int rc;
 
-	if (fd >= 0) {
-		is = advfs5_vol_kind(fd) != ADVFS5_KIND_NO;
-		(void)close(fd);
-	}
-	if (!is)
+	if (kind(path) == ADVFS5_KIND_NO)
 		return;
 	rc = advfs5_vol_open(&v, path, false);
 	if (rc == ADVFS_E_OK || rc == ADVFS_E_CORRUPT) {
@@ -487,7 +508,7 @@ main(int argc, char *argv[])
 	bool verbose = false, strict = false, ok = true;
 	const advfs_volume_t *v;
 	advfs_dom_t dom;
-	int i, ret, nmode = 0;
+	int i, k, rc, flags, ret, nmode = 0;
 
 	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
 		const char *a = argv[i];
@@ -518,13 +539,29 @@ main(int argc, char *argv[])
 		return EX_OPER;
 	/* Messages of the library go to stderr: keep the order */
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	if (advfs_dom_open(&dom, &argv[i], argc - i,
-	    mode != M_CHECK ? ADVFS_DOM_RW :
-	    salvage != NULL ? ADVFS_DOM_TRU64 : 0) != ADVFS_E_OK) {
-		for (; i < argc; i++)
-			show_v5(argv[i]);
+	flags = mode != M_CHECK ? ADVFS_DOM_RW :
+	    salvage != NULL ? ADVFS_DOM_TRU64 : 0;
+	rc = advfs_dom_open(&dom, &argv[i], argc - i, flags | ADVFS_DOM_NEWER);
+	if (rc == ADVFS_E_BAD_VERSION && is_v5(argv[i])) {
+		if (salvage == NULL)
+			return v5_run(&argv[i], (uint32_t)(argc - i), mode,
+			    strict);
+		fprintf(stderr, "fsck_advfs: %s has version 5 of the format, "
+		    "and -S does not know it yet\n", argv[i]);
 		return EX_OPER;
 	}
+	if (rc == ADVFS_E_BAD_VERSION) {
+		/* If there was no message this has it, and ends the same */
+		for (k = i; k < argc && kind(argv[k]) != ADVFS5_KIND_YES; k++)
+			;
+		if (k < argc && advfs_dom_open(&dom, &argv[i], argc - i,
+		    flags) == ADVFS_E_OK)
+			advfs_dom_close(&dom);
+		for (; i < argc; i++)
+			show_v5(argv[i]);
+	}
+	if (rc != ADVFS_E_OK)
+		return EX_OPER;
 	if (!dom.tru64 && no_advfs(&dom)) {
 		advfs_dom_close(&dom);
 		return EX_OPER;

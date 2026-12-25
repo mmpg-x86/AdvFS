@@ -1202,7 +1202,7 @@ vol_tru64(advfs_volume_t *v)
  * then nothing is written as long as anything can be left of version 5.
  */
 static bool
-vol_newer(const advfs_dom_t *dom, advfs_volume_t *v)
+vol_newer(const advfs_dom_t *dom, advfs_volume_t *v, bool quiet)
 {
 	static const char *const newer = "this volume has version 5 of the "
 	    "format, or a newer one, which these tools do not know";
@@ -1240,6 +1240,9 @@ vol_newer(const advfs_dom_t *dom, advfs_volume_t *v)
 	case ADVFS5_KIND_NO:
 		return false;
 	case ADVFS5_KIND_YES:
+		/* But not one after that */
+		if (quiet && ADVFS_R32(dr.magic) != MSFS_MAGIC)
+			return true;
 		if (ADVFS_R32(dr.magic) != ADVFS_MAGIC_V5 &&
 		    ADVFS_R32(dr.magic) != MSFS_MAGIC)
 			what = "the superblock is damaged, and there is a copy "
@@ -1262,7 +1265,7 @@ vol_newer(const advfs_dom_t *dom, advfs_volume_t *v)
 }
 
 static int
-vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
+vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path, bool quiet)
 {
 	struct stat st;
 	bool busy = false;
@@ -1325,7 +1328,7 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 	    ADVFS_PERM_HOLE_START : (uint32_t)(sz / ADVFS_PGSZ);
 	v->pgs = v->dev_pgs;
 	advfs_io_posix_init(&v->io, &v->fd);
-	if (vol_newer(dom, v))
+	if (vol_newer(dom, v, quiet))
 		return ADVFS_E_BAD_VERSION;
 	return ADVFS_E_OK;
 }
@@ -1614,7 +1617,8 @@ advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 	}
 	for (i = 0; i < (uint32_t)npaths; i++) {
 		dom->nvol = i + 1U;
-		rc = vol_open(dom, &dom->vol[i], paths[i]);
+		rc = vol_open(dom, &dom->vol[i], paths[i],
+		    flags & ADVFS_DOM_NEWER);
 		if (rc == ADVFS_E_OK)
 			rc = vol_kind(dom, i, flags);
 		if (rc != ADVFS_E_OK) {

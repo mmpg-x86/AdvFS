@@ -152,6 +152,7 @@ test_jrnl5: test_jrnl5.c hdr5_vectors.h io_fault.so $(LIBA) $(LIBU)
 test_mkfs5: test_mkfs5.c io_fault.so $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -DMKFS_PATH='"$(MKFS_PATH)"' \
 	    -DFAULT_PATH='"$(abspath io_fault.so)"' \
+	    -DFSCK_PATH='"$(FSCK_PATH)"' \
 	    -DADVFSDB_PATH='"$(ADVFSDB_PATH)"' \
 	    -DREPLAY_PATH='"$(REPLAY_PATH)"' -o $@ test_mkfs5.c $(LIBU) $(LIBA)
 

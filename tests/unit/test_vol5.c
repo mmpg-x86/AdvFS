@@ -146,8 +146,8 @@ tool(int line, const char *prog, const char *path, const char *cmd, int rc,
 
 #define DB(cmd, rc, want)	\
 	tool(__LINE__, ADVFSDB_PATH, path, cmd, rc, want)
-#define FSCK(opt, want)	\
-	tool(__LINE__, FSCK_PATH, opt, path, 8, want)
+#define FSCK(opt, rc, want)	\
+	tool(__LINE__, FSCK_PATH, opt, path, rc, want)
 
 /* blocks() has left cells in block 4 of 64 KiB, and a copy of them behind */
 static void
@@ -175,10 +175,9 @@ tools(const char *path)
 	snprintf(cmd, sizeof(cmd), "--rw %s", path);
 	tool(__LINE__, ADVFSDB_PATH, cmd, "block 4", 2, "are not for");
 	tool(__LINE__, ADVFSDB_PATH, "-v 0", path, 2, "from 1");
-	FSCK("-n", "near copy at byte 196608: generation 7\n");
-	CHECK(strstr(out, "version 5") != NULL);
-	FSCK("-p", "nothing was changed");
-	FSCK("-y", "nothing was changed");
+	FSCK("-n", 4, "NOT CLEAN: ");
+	FSCK("-p", 4, "nothing was written");
+	FSCK("-y", 4, "nothing was written");
 
 	/* Damaged metadata, a damaged copy, then no good one at all */
 	put_magic(ADVFS5_RESERVED + 100U, 1);
@@ -187,11 +186,11 @@ tools(const char *path)
 	DB("header", 1, "wrong checksum, its metadata (copy): ");
 	put_magic(ADVFS5_HDR_NEAR_POS + 40U, 1);
 	DB("header", 1, "near copy at byte 196608: ");
-	FSCK("-n", "generation 7, used");
+	FSCK("-n", 4, "generation 7, used");
 	put_magic(ADVFS5_HDR_POS + 40U, 1);
 	DB("header", 1, "no good header");
 	DB("block 4", 2, "no good header");
-	FSCK("-y", "nothing was changed");
+	FSCK("-y", 8, "nothing was changed");
 }
 
 int

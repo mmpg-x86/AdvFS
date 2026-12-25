@@ -22,6 +22,7 @@
 #include "advfs5_check.h"
 #include "advfs5_crc.h"
 #include "advfs5_folder.h"
+#include "advfs5_jrnl.h"
 
 #define MIB		(1ULL << 20)
 #define NEW_BLKS	16U	/* for the files that are added */
@@ -984,11 +985,17 @@ other_volume(void)
 {
 	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_VOLS, advfs5_vols_t, {
 	    advfs5_vol_t *v = (void *)(r + 1);
+	    advfs5_cellrec_t *h = (advfs5_cellrec_t *)(void *)r - 1;
+	    h->len = ADVFS_W16((uint16_t)(ADVFS_R16(h->len) + sizeof(*v)));
+	    c_[ADVFS5_FIXED_FS].used = ADVFS_W16((uint16_t)(ADVFS_R16(
+	    c_[ADVFS5_FIXED_FS].used) + sizeof(*v)));
 	    r->count = ADVFS_W16(2);
 	    v[1].vd_index = ADVFS_W16(2);
 	    v[1].state = ADVFS_W16(ADVFS5_VOL_IN_USE);
 	    v[1].blk_cnt = v[0].blk_cnt;
 	    v[1].member = ADVFS_W64(2ULL); });
+	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_FS, advfs5_fs_t,
+	    { r->nr_vols = ADVFS_W16(2); r->next_member = ADVFS_W64(3ULL); });
 	IN_CELL(C_FOLDER, ADVFS5_CR_EXTENTS, advfs5_extent_t, {
 	    r[0].at = ADVFS_W64(advfs5_addr(2, 64));
 	    r[1].off = ADVFS_W64(1ULL << 40); });
@@ -1308,6 +1315,242 @@ show(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* fsck                                                               */
+/* ------------------------------------------------------------------ */
+
+#define FSCK(args, want, text)						\
+	expect(__LINE__, run(FSCK_PATH, args, ""), want, text)
+
+/* Leave this new contents of a block in the log, as before an unmount.  Each
+ * call takes another epoch. */
+static void
+put_log(uint64_t blk, void *new_blk)
+{
+	static uint64_t epoch = 100;
+	struct advfs5_log_anchor a = {
+		.generation = 2U * epoch, .epoch = epoch, .tail_seq = 1,
+		.durable_seq = 1,
+	};
+	struct advfs5_log_seg s = { .seq = 1 };
+	const uint64_t at = ADVFS_R64(hdr.log_blk) * bs;
+	struct advfs5_log_build b;
+	uint8_t sector[512], *page[48];
+	advfs5_jrnl_t j;
+	advfs5_dev_t v;
+	uint32_t i, k;
+
+	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK);
+	CHECK(advfs5_jrnl_load(&j, &v, 1) == ADVFS_E_OK);
+	for (i = 0; i < 48U; i++) {
+		page[i] = calloc(1, ADVFS5_LOG_PGSZ);
+		CHECK(page[i] != NULL);
+	}
+	for (i = 0; i < 2U; i++) {
+		advfs5_log_anchor_fill(sector, &j.geo, (int)i, &a);
+		CHECK(pwrite(fd, sector, 512, (off_t)(at +
+		    advfs5_log_anchor_off(&j.geo, (int)i))) == 512);
+	}
+	/* An empty segment, and one with the block */
+	for (i = 0; i < 2U; i++) {
+		advfs5_log_begin(&b, page, 48);
+		if (i == 1)
+			CHECK(advfs5_log_add_whole(&b, 1, blk,
+			    (uint8_t *)new_blk - sizeof(advfs5_blk_t), bs));
+		CHECK(advfs5_log_finish(&b, &j.geo, epoch, &s));
+		for (k = 0; k < s.pages; k++)
+			CHECK(pwrite(fd, page[k], ADVFS5_LOG_PGSZ, (off_t)(at +
+			    advfs5_log_ring_off(&j.geo, s.pos + k))) ==
+			    ADVFS5_LOG_PGSZ);
+		s = (struct advfs5_log_seg){ .seq = 2, .durable_seq = 1,
+		    .first_txn = 1, .last_txn = 1, .prev_crc = s.crc,
+		    .pos = s.pages };
+	}
+	for (i = 0; i < 48U; i++)
+		free(page[i]);
+	advfs5_jrnl_free(&j);
+	advfs5_vol_close(&v);
+	epoch += 10U;	/* a replay takes the next one */
+}
+
+/* The contents of file "tiny" are other ones in the log */
+static void
+log_tiny(const char *s)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+	advfs5_part_t *p = find(&c[C_TINY], ADVFS5_CR_DATA);
+
+	memcpy(p + 1, s, strlen(s));
+	put_log(cells + 2U, c);
+}
+
+static const uint8_t *
+on_disk(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+
+	return (uint8_t *)find(&c[C_TINY], ADVFS5_CR_DATA) +
+	    sizeof(advfs5_part_t);
+}
+
+static void
+spoil(uint64_t pos)
+{
+	CHECK(pwrite(fd, "x", 1, (off_t)pos + 20) == 1);
+}
+
+/* Only in the header that counts */
+static void
+put_ro_mark(uint64_t marks)
+{
+	advfs5_hdr_t h = hdr;
+
+	h.ro_compat = ADVFS_W64(marks);
+	advfs5_hdr_seal(&h);
+	CHECK(pwrite(fd, &h, sizeof(h), (off_t)ADVFS5_HDR_POS) ==
+	    (ssize_t)sizeof(h));
+}
+
+/* fsck with these arguments writes nothing to what keep() knows */
+static void
+refused(int line, const char *args, int want, const char *text,
+    const uint8_t *mem)
+{
+	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
+	uint8_t *now = calloc(1, len);
+
+	CHECK(now != NULL);
+	if (now == NULL)
+		return;
+	expect(line, run(FSCK_PATH, args, ""), want, text);
+	keep(now, false);
+	CHECK(memcmp(now, mem, len) == 0);
+	free(now);
+}
+
+static void
+fsck(void)
+{
+	const uint64_t far_pos = ADVFS_R64(hdr.far_pos);
+	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
+	uint8_t *mem = calloc(1, len), *bad = calloc(1, len), first;
+	char cmd[1024];
+	uint32_t k;
+	int rc;
+
+	CHECK(mem != NULL && bad != NULL);
+	if (mem == NULL || bad == NULL)
+		return;
+	keep(mem, false);
+	refused(__LINE__, "-n", 0, "CLEAN\n", mem);
+	refused(__LINE__, "-p", 0, "3 files, 2 folders, 1 other, ", mem);
+	refused(__LINE__, "-S /nonexistent", 8, "-S does not know it", mem);
+
+	/* Errors and leaks */
+	blks();
+	keep(bad, false);
+	refused(__LINE__, "-n", 4, "NOT CLEAN: 2 errors, 0 leaks\n", bad);
+	refused(__LINE__, "-p", 4, "nothing was written", bad);
+	refused(__LINE__, "-y", 4, "nothing was written", bad);
+	/* Nor is the log replayed then */
+	log_tiny("HELLO");
+	refused(__LINE__, "-p", 4, "nothing was written", bad);
+	keep(mem, true);
+	log_tiny("hello");
+	leaked();
+	keep(bad, false);
+	FSCK("-p", 0, "the log was replayed.\n");
+	CHECK(strstr(out, "\nCLEAN: 1 leaks\n") != NULL);
+	keep(bad, true);
+	refused(__LINE__, "-n --strict", 4, "NOT CLEAN: 1 leaks\n", bad);
+	newer();
+	keep(bad, false);
+	refused(__LINE__, "-p", 8, "does not know\n", bad);
+	keep(mem, true);
+	other_volume();
+	keep(bad, false);
+	refused(__LINE__, "-y", 8, "INCOMPLETE: give all volumes", bad);
+	keep(mem, true);
+
+	/* The log */
+	log_tiny("HELLO");
+	refused(__LINE__, "-n", 0, "replayed in memory only", mem);
+	CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0 &&
+	    strcmp(out, "HELLO") == 0);
+	CHECK(memcmp(on_disk(), "hello", 5) == 0);
+	FSCK("-p", 0, "the log was replayed.\nCLEAN\n");
+	CHECK(memcmp(on_disk(), "HELLO", 5) == 0);
+	FSCK("-n", 0, "CLEAN\n");
+	CHECK(strstr(out, "replayed") == NULL);
+
+	/* A record of file contents, with a checksum that is right */
+	put_log(new + B_DATA, bad + sizeof(advfs5_blk_t));
+	keep(bad, false);
+	refused(__LINE__, "-n", 4, "log: these blocks in it are damaged\n",
+	    bad);
+	refused(__LINE__, "-p", 4, "nothing was written", bad);
+	log_tiny("HELLO");
+	FSCK("-p", 0, "the log was replayed.\nCLEAN\n");
+
+	/* The copies of the header */
+	spoil(ADVFS5_HDR_NEAR_POS);
+	FSCK("-n", 0, "[OLD]  ");
+	CHECK(strstr(out, "near copy at byte 196608: wrong checksum") != NULL);
+	FSCK("-p", 1, "CLEAN: repaired\n");
+	spoil(ADVFS5_HDR_NEAR_POS);
+	spoil(far_pos);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	FSCK("-n", 0, "CLEAN\n");
+	CHECK(strstr(out, "[OLD]") == NULL);
+
+	/* A mark that says: only read it */
+	put_ro_mark(1ULL << 40);
+	spoil(ADVFS5_HDR_NEAR_POS);
+	FSCK("-n", 0, "[OLD]  ");
+	keep(bad, false);
+	refused(__LINE__, "-p", 4, "features that are not known here; nothing "
+	    "was written", bad);
+	FSCK("-n", 0, "near copy at byte 196608: wrong checksum");
+	put_ro_mark(0);
+	FSCK("-p", 1, "CLEAN: repaired\n");
+
+	/* A power cut at each write */
+	for (k = 1; bs == 4096U && k < 30U; k++) {
+		log_tiny("again");
+		spoil(ADVFS5_HDR_NEAR_POS);
+		spoil(far_pos);
+		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
+		    FAULT_PATH, k, FSCK_PATH);
+		rc = run(cmd, "-p", "");
+		if (rc == 1)
+			break;
+		CHECK(rc == 99);
+		FSCK("-n", 0, "CLEAN\n");
+		FSCK("-p", 1, "CLEAN: repaired\n");
+		CHECK(memcmp(on_disk(), "again", 5) == 0);
+		log_tiny("other");
+		FSCK("-p", 0, "CLEAN\n");
+	}
+	/* Six of the log and two copies */
+	CHECK(bs != 4096U || k == 9U);
+
+	/* Only the copies are left of the header */
+	CHECK(pread(fd, &first, 1, (off_t)ADVFS5_HDR_POS + 20) == 1);
+	spoil(ADVFS5_HDR_POS);
+	keep(bad, false);
+	refused(__LINE__, "-n", 4, "one of its copies was used", bad);
+	refused(__LINE__, "-y", 4, "nothing was written", bad);
+	spoil(ADVFS5_HDR_NEAR_POS);
+	spoil(far_pos);
+	refused(__LINE__, "-y", 8, "nothing was changed", bad);
+	CHECK(pwrite(fd, &first, 1, (off_t)ADVFS5_HDR_POS + 20) == 1);
+	FSCK("-p", 1, "CLEAN: repaired\n");
+	keep(mem, true);
+	good(__LINE__);
+	free(mem);
+	free(bad);
+}
+
+/* ------------------------------------------------------------------ */
 /* Volumes                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -1564,6 +1807,7 @@ main(void)
 		damage();
 		headers();
 		show();
+		fsck();
 	}
 	(void)unlink(path);
 	printf("test_mkfs5: %d failed\n", nfail);

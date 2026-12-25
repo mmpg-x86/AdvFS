@@ -7,6 +7,7 @@ override CFLAGS += -I../../include -I../../lib/advfs/include \
                    -I../../lib/userspace/include \
                    -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64
 PROG   = fsck_advfs
+SRCS   = main.c v5.c
 LIBA   = ../../lib/advfs/libadvfs.a
 LIBU   = ../../lib/userspace/libadvfs_userspace.a
 
@@ -20,8 +21,8 @@ $(LIBA):
 $(LIBU):
 	$(MAKE) -C ../../lib/userspace CC=$(CC)
 
-$(PROG): main.c $(LIBA) $(LIBU)
-	$(CC) $(CFLAGS) -o $@ main.c $(LIBU) $(LIBA)
+$(PROG): $(SRCS) fsck.h $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LIBU) $(LIBA)
 
 clean:
 	rm -f $(PROG) *.o
