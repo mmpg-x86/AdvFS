@@ -164,8 +164,8 @@ if [ ! -f "$PROGRAMS" ]; then
 	PATH=$PATH:/usr/sbin mke2fs -q -t ext4 -O ^has_journal -m 0 -i 8192 \
 	    -d "$tar" "$PROGRAMS.new" "${mb}m" || die "cannot make $PROGRAMS"
 	rm "$tar"
-	# A VM that still has an old one keeps it open
-	find "$DATA_DIR/qemu" -maxdepth 1 -name 'programs-*.img' -delete
+	# Another run can still need its own one, for the VMs it will start
+	find "$DATA_DIR/qemu" -maxdepth 1 -name 'programs-*.img' -mtime +1 -delete
 	mv "$PROGRAMS.new" "$PROGRAMS"
 fi
 flock -u 9
