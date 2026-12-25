@@ -521,7 +521,7 @@ advfs5_map_strstate(enum advfs5_map_state state)
 		[ADVFS5_MAP_OK] = "ok",
 		[ADVFS5_MAP_IO] = "no block",
 		[ADVFS5_MAP_DAMAGED] = "a block does not fit into the tree",
-		[ADVFS5_MAP_RANGE] = "a change of more than one piece",
+		[ADVFS5_MAP_RANGE] = "more than one piece, or an impossible one",
 		[ADVFS5_MAP_FULL] = "too many pieces",
 	};
 
