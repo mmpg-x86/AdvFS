@@ -106,16 +106,21 @@ mounts such a volume only if its copy is valid and has the UUID of volume 1.
 
 A file can still be there although its tag does not lead to it, and the tag
 cannot be repaired as above.  This is an error, not a leak.  `-p` reports it,
-writes no repair and exits with 4.  It does not free the mcells or blocks of
-such a file.  `-y` gives the file its tag back, or a new one if the tag is that
-of another file or of several.  A file without a name then gets one in
-`lost+found`.
+writes no repair and exits with 4, except in the case below the table.  It does
+not free the mcells or blocks of such a file.  `-y` gives the file its tag back,
+or a new one if the tag is that of another file or of several.  A file without a
+name then gets one in `lost+found`.
 
 | Message | What `-y` does |
 |---------|----------------|
-| `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell. |
+| `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too in the case below. |
 | `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file a new tag. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell. |
+
+The exception is a directory that is not damaged and is empty, or has only
+names of the form `#<tag>`, when its tag is free.  A run that ends half way can
+leave a new `lost+found` like that.  `-p` gives it its tag back, and it gets a
+name `#<tag>` in a new `lost+found`.
 
 Nothing is left to keep of a file that was deleted, of an empty one without
 blocks, or of one whose blocks are all in use by others.  Its mcells are leaks.
@@ -138,9 +143,12 @@ mcells behind, they are reported in the same way: `-p` frees nothing, and `-y`
 links them.  Mcells behind the size of the file are what a crash leaves when a
 file grows, and are leaks.
 
+If the map ends with an end entry exactly at the page where the mcell starts,
+and the blocks of the mcell are not allocated, it is a leak, which `-p` frees.
+
 Limit: a crash while something was written into a hole of a file that already
-had a larger size leaves mcells that look the same.  `-p` reports them too
-instead of freeing them.
+had a larger size can leave mcells further on in the hole.  They look like
+those of a lost reference, and `-p` reports them instead of freeing them.
 
 `-y` links the next mcell only if it is sure that none is lost in between, and
 that the blocks can be those of the file.  An extent ends where the next one
@@ -151,6 +159,46 @@ repairs that, the exit status is 4 and nothing of the file is freed; `-S` can
 copy the part in front of the damage.  With such an error `-p` writes no
 repair, and `-y` makes other repairs but does not report or free leaked mcells
 and blocks.
+
+A reference can also lead to a later mcell of the same file.  The map then ends
+without an error, with a hole, and the mcells in between are left out.  The
+message is `tag <n>: its extent map leaves out mcell <p>.<c> on volume <v>,
+which has page <q>`.  `-p` frees nothing and exits with 4.  `-y` puts the mcell
+back into the chain.  If it fits nowhere and the map has nothing for one of its
+pages, no option repairs that, and nothing of the file is freed.  This is
+reported only for an mcell with a page inside the size of the file, whose block
+is allocated and belongs to no file.  Otherwise the mcell is what a crash
+leaves, and a leak.
+
+Limit: a crash can cause this message too.  A large change of an extent map
+takes the module several transactions.  If the system stops between them, the
+blocks can be allocated although the mcell was never linked.  `-y` then links
+blocks into what was a hole, and they can hold old data of deleted files.
+After a small change the blocks are not allocated, and the mcell is a leak.
+
+If the map has other blocks for all these pages, and the mcell fits nowhere,
+the message is `tag <n>: mcell <p>.<c> on volume <v> has other blocks for page
+<q> than its extent map`.  One of the two is an old copy.  The module can leave
+that after a crash while it moved many blocks, for example in a defragment.
+`-p` keeps the mcell and exits with 4.  `-y` frees it, and the file keeps what
+its map says.
+
+An mcell of a file can also hold something else, like extended attributes.  If
+nothing leads to it, the message is `tag <n>: mcell <p>.<c> on volume <v> has
+something of it, like extended attributes, but nothing leads to it`.  `-p`
+keeps it and exits with 4.  **`-y` frees it, and does not link it to the file
+again.**  Only one such mcell of a file is named, but `-y` frees the others too.
+If the attributes matter, make a copy of the volume before you run `-y`.  `-S`
+does not save them, as it copies only what the file still leads to.  An
+attribute that was deleted, or whose name the file has in its list with a newer
+value, is a leak: a crash can leave that.
+
+As long as something else keeps mcells from being freed, such as a `leaves out`
+that has no repair, the last two messages have no repair either, even with
+`-y`.
+
+So `-p` frees an mcell with the tag of a file in use only if it can tell that
+it is left over.
 
 A free list of a BMT page that leads to an mcell with a part of a file is
 damaged.  It is ignored as a whole when `fsck_advfs` looks for files, and is
@@ -197,8 +245,8 @@ rewriting a damaged header, writing a missing domain root, and replacing a copy
 of the domain root that is that of another domain.
 
 `-y` is also needed to get back [a file that nothing leads
-to](#a-file-that-nothing-leads-to), and to link [a broken chain of extent
-mcells](#a-broken-chain-of-extent-mcells).
+to](#a-file-that-nothing-leads-to) (with one exception, told there), and to link
+[a broken chain of extent mcells](#a-broken-chain-of-extent-mcells).
 
 If blocks have several owners, `-y` leaves them to one and gives each of the
 others a copy.  It copies the whole run of blocks if there is free space for it
@@ -253,6 +301,25 @@ Limit: if blocks had several owners, everything is written in one step, because
 the replay alone could write to a block of a file.  If that step is
 interrupted, the journal can still need replay, and the replay then goes over a
 part of the repairs.
+
+Within a step the blocks are written in this order, with a flush after each
+part:
+
+1. the copies of shared blocks,
+2. what is newly allocated in the storage bitmaps, and blocks that were not in
+   use,
+3. the mcells,
+4. the tag directory,
+5. the directories and the other blocks, and the bitmaps as they are to be, so
+   also what was freed,
+6. the journal.
+
+So if a run with `-p` ends half way, another run with `-p` can go on.  This has
+been tested by ending the program at each write while it made `lost+found`, gave
+back leaked blocks and freed a deleted file, with a clean and with a dirty
+journal.  It has not been tested for `-y`.  One state is not like that of a
+crash: a new `lost+found` that has no tag yet.  `-p` [gives it its tag
+back](#a-file-that-nothing-leads-to).
 
 `SIGHUP`, `SIGINT` and `SIGTERM` wait until a step is written.  Other signals,
 a crash or a loss of power do not wait.
