@@ -90,6 +90,7 @@ struct sv {
 	uint32_t	 nacl;		/* files with an ACL of Tru64 */
 	uint64_t	 room;		/* KB that may still be copied */
 	uint32_t	 depth;
+	bool		 leak;		/* some blocks have lost their file */
 	bool		 is_root;	/* may set owners */
 	int		 top;		/* the target directory */
 	struct sv_name	**names;	/* NHASH lists */
@@ -870,7 +871,7 @@ copy_special(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 static int
 copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 {
-	uint64_t kb;
+	uint64_t kb, npages;
 	uint32_t num = f->tag.num, lost, type, dir, was;
 	int fd, rc = ADVFS_E_OK;
 	bool guess;
@@ -959,6 +960,12 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	if (tag_bit(sv, sv->gap, num, false))
 		bad(sv, name, num, "not complete: its extent map leaves out a "
 		    "part, and pages of the copy can be wrong");
+	npages = f->has_attr && f->attr.size > 0 ?
+	    ((uint64_t)f->attr.size + ADVFS_PGSZ - 1U) / ADVFS_PGSZ : 0;
+	if (sv->leak && npages > f->map.npages)
+		bad(sv, name, num, "its extent map ends at page %u of %llu, so "
+		    "it can lack a part", f->map.npages,
+		    (unsigned long long)npages);
 	if (lost > 0)
 		bad(sv, name, num, "%u pages could not be read", lost);
 	note_behind(sv, f, name);
@@ -1327,7 +1334,7 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 	advfs_file_t root;
 	struct sv_name *n;
 	uint64_t room = 0;
-	uint32_t nerr = 0;
+	uint32_t nerr = 0, nlost = 0;
 	bool have_root;
 	uint32_t i;
 	int rc;
@@ -1367,8 +1374,10 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 	if (room > sum->room)
 		room = sum->room;
 	sv.room = room;
-	if (!src->op->gaps(src, note_gap, &sv, &nerr)) {
+	sv.leak = src->leaks;
+	if (!src->op->gaps(src, note_gap, &sv, &nerr, &nlost)) {
 		sv.nbad++;
+		sv.leak = true;
 		fprintf(log, "The mcells cannot be checked: parts of files "
 		    "can be missing without a message.\n");
 	}
@@ -1377,6 +1386,13 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 		fprintf(log, "fsck_advfs finds %u errors in the volume.  Files "
 		    "that have no message here can have wrong contents too.\n",
 		    nerr);
+	}
+	/* A map that ends too early is no error by itself */
+	if (nlost > 0) {
+		sv.nbad++;
+		sv.leak = true;
+		fprintf(log, "%u areas of the volume are allocated, but no "
+		    "file has them: files can lack a part.\n", nlost);
 	}
 
 	rc = open_tag(&sv, ADVFS_TAG_ROOT, &root);
@@ -1530,7 +1546,7 @@ own_bmt_page(const advfs_src_t *src, uint32_t i, uint32_t page)
  */
 static bool
 own_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg,
-    uint32_t *nerr)
+    uint32_t *nerr, uint32_t *nlost)
 {
 	advfs_check_opt_t opt;
 	advfs_check_res_t res;
@@ -1545,7 +1561,8 @@ own_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg,
 	advfs_check(src->dom, &opt, &res);
 	fclose(opt.out);
 	*nerr = res.nerr;
-	return !res.fatal && res.nio == 0;
+	*nlost = res.nlost;
+	return !res.fatal && res.nio == 0 && !res.incomplete;
 }
 
 static const advfs_src_ops_t own_ops = {
