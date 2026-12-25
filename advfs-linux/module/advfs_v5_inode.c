@@ -391,6 +391,7 @@ int advfs_v5_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa)
 	    (f & ADVFS5_FL_DIRSYNC ? FS_DIRSYNC_FL : 0) |
 	    (f & ADVFS5_FL_PROJINHERIT ? FS_PROJINHERIT_FL : 0) |
 	    (f & ADVFS5_FL_NODUMP ? FS_NODUMP_FL : 0));
+	fa->fsx_projid = V5_I(d_inode(dentry))->project;
 	return 0;
 }
 
@@ -545,6 +546,8 @@ static const struct inode_operations v5_fast_symlink_iops = {
 	.getattr	= advfs_v5_getattr,
 	.listxattr	= advfs_v5_listxattr,
 	.get_link	= simple_get_link,
+	.fileattr_get	= advfs_v5_fileattr_get,
+	.fileattr_set	= advfs_v5_fileattr_set,
 };
 
 static const struct inode_operations v5_symlink_iops = {
@@ -552,6 +555,8 @@ static const struct inode_operations v5_symlink_iops = {
 	.getattr	= advfs_v5_getattr,
 	.listxattr	= advfs_v5_listxattr,
 	.get_link	= page_get_link,
+	.fileattr_get	= advfs_v5_fileattr_get,
+	.fileattr_set	= advfs_v5_fileattr_set,
 };
 
 static const struct inode_operations v5_special_iops = {
@@ -560,7 +565,22 @@ static const struct inode_operations v5_special_iops = {
 	.listxattr	= advfs_v5_listxattr,
 	.get_inode_acl	= advfs_v5_get_acl,
 	.set_acl	= advfs_v5_set_acl,
+	.fileattr_get	= advfs_v5_fileattr_get,
+	.fileattr_set	= advfs_v5_fileattr_set,
 };
+
+/* The VFS checks these */
+void advfs_v5_show_flags(struct inode *inode)
+{
+	const uint32_t f = V5_I(inode)->flags;
+
+	inode_set_flags(inode, (f & ADVFS5_FL_APPEND ? S_APPEND : 0) |
+	    (f & ADVFS5_FL_IMMUTABLE ? S_IMMUTABLE : 0) |
+	    (f & ADVFS5_FL_SYNC ? S_SYNC : 0) |
+	    (f & ADVFS5_FL_NOATIME ? S_NOATIME : 0) |
+	    (f & ADVFS5_FL_DIRSYNC ? S_DIRSYNC : 0),
+	    S_APPEND | S_IMMUTABLE | S_SYNC | S_NOATIME | S_DIRSYNC);
+}
 
 bool advfs_v5_fill_file(struct inode *inode, const advfs5_file_t *f)
 {
@@ -568,7 +588,6 @@ bool advfs_v5_fill_file(struct inode *inode, const advfs5_file_t *f)
 	struct v5_sb *vs = V5_SB(inode->i_sb);
 	uint32_t major = ADVFS_R32(f->major), minor = ADVFS_R32(f->minor);
 	uint64_t size = ADVFS_R64(f->size);
-	unsigned int flags = 0;
 
 	inode->i_mode = ADVFS_R16(f->mode);
 	i_uid_write(inode, ADVFS_R32(f->uid));
@@ -585,17 +604,8 @@ bool advfs_v5_fill_file(struct inode *inode, const advfs5_file_t *f)
 	vi->btime.tv_sec = (s64)ADVFS_R64(f->btime);
 	vi->btime.tv_nsec = ADVFS_R32(f->btime_ns);
 	vi->flags = ADVFS_R32(f->flags);
-	if (vi->flags & ADVFS5_FL_APPEND)
-		flags |= S_APPEND;
-	if (vi->flags & ADVFS5_FL_IMMUTABLE)
-		flags |= S_IMMUTABLE;
-	if (vi->flags & ADVFS5_FL_SYNC)
-		flags |= S_SYNC;
-	if (vi->flags & ADVFS5_FL_NOATIME)
-		flags |= S_NOATIME;
-	if (vi->flags & ADVFS5_FL_DIRSYNC)
-		flags |= S_DIRSYNC;
-	inode_set_flags(inode, flags, flags);
+	vi->project = ADVFS_R32(f->project);
+	advfs_v5_show_flags(inode);
 	inode->i_blkbits = min(vs->blk_bits, PAGE_SHIFT);
 	inode->i_mapping->a_ops = &advfs_v5_aops;
 

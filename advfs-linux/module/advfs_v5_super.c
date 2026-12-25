@@ -438,9 +438,7 @@ static struct v5_set *v5_load_set(struct super_block *sb, uint32_t num,
 		flags = ADVFS_R32(f->flags);
 		/* Also a read-only mount can be writable later */
 		set->read_only = advfs5_cell_access(c) != ADVFS5_READ_WRITE ||
-		    flags & (ADVFS5_FSET_READONLY |
-		    ADVFS5_FSET_PRJQUOTA);
-		set->uncounted = flags & ADVFS5_FSET_PRJQUOTA;
+		    flags & ADVFS5_FSET_READONLY;
 		set->cell = cell;
 		set->dir_blks = v5_file_blks(sb, c);
 		err = advfs_v5_map_init(&set->dir, c);
@@ -814,6 +812,8 @@ static int v5_show_options(struct seq_file *m, struct dentry *root)
 		seq_puts(m, ",usrquota");
 	if (vs->sbi.quota & QTYPE_MASK_GRP)
 		seq_puts(m, ",grpquota");
+	if (vs->sbi.quota & QTYPE_MASK_PRJ)
+		seq_puts(m, ",prjquota");
 	if (vs->volume_paths)
 		seq_show_option(m, "volumes", vs->volume_paths);
 	return 0;
@@ -1155,7 +1155,8 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_xattr = advfs_v5_xattr_handlers;
 	sb->s_export_op = &advfs_v5_export_ops;
 	sb->s_qcop = &advfs_v5_quotactl_ops;
-	sb->s_quota_types = QTYPE_MASK_USR | QTYPE_MASK_GRP;
+	sb->s_quota_types = QTYPE_MASK_USR | QTYPE_MASK_GRP |
+	    QTYPE_MASK_PRJ;
 	vs->sbi.quota = opts->quota;
 	if (!sb_rdonly(sb) && !opts->experimental) {
 		advfs_warn(sb, "writing version 5 is not finished, mounting read-only. The mount option experimental lets you try it.\n");

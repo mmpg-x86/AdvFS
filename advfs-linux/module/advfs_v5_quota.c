@@ -27,6 +27,7 @@
 static const uint32_t quota_mark[V5_QUOTAS] = {
 	[USRQUOTA] = ADVFS5_FSET_USRQUOTA,
 	[GRPQUOTA] = ADVFS5_FSET_GRPQUOTA,
+	[PRJQUOTA] = ADVFS5_FSET_PRJQUOTA,
 };
 
 static uint64_t quota_file(int type)
@@ -215,6 +216,7 @@ int advfs_v5_quota_charge(struct v5_txn *t, struct inode *inode,
 	const uint32_t id[V5_QUOTAS] = {
 		[USRQUOTA] = i_uid_read(inode),
 		[GRPQUOTA] = i_gid_read(inode),
+		[PRJQUOTA] = V5_I(inode)->project,
 	};
 	struct v5_inode *vi = V5_I(inode);
 	int type, err;
@@ -231,17 +233,19 @@ int advfs_v5_quota_charge(struct v5_txn *t, struct inode *inode,
 	return 0;
 }
 
-/* A file with these blocks gets another owner */
+/* A file with these blocks gets another owner or project */
 int advfs_v5_quota_move(struct v5_txn *t, struct inode *inode, uint32_t uid,
-    uint32_t gid, uint64_t blks)
+    uint32_t gid, uint32_t project, uint64_t blks)
 {
 	const uint32_t from[V5_QUOTAS] = {
 		[USRQUOTA] = i_uid_read(inode),
 		[GRPQUOTA] = i_gid_read(inode),
+		[PRJQUOTA] = V5_I(inode)->project,
 	};
 	const uint32_t to[V5_QUOTAS] = {
 		[USRQUOTA] = uid,
 		[GRPQUOTA] = gid,
+		[PRJQUOTA] = project,
 	};
 	struct v5_inode *vi = V5_I(inode);
 	int type, err;
@@ -532,7 +536,8 @@ static int count_file(struct v5_txn *t, struct turn_on *a, uint64_t file,
 	for (type = 0; type < V5_QUOTAS && !err; type++)
 		if (a->types & BIT(type))
 			err = charge_id(t, &a->set->quota[type],
-			    ADVFS_R32(type == USRQUOTA ? f->uid : f->gid), 1,
+			    ADVFS_R32(type == USRQUOTA ? f->uid :
+			    type == GRPQUOTA ? f->gid : f->project), 1,
 			    ADVFS_R64(f->blks));
 	return err;
 }
@@ -640,7 +645,9 @@ static unsigned int types_of(unsigned int flags)
 	return (flags & (FS_QUOTA_UDQ_ACCT | FS_QUOTA_UDQ_ENFD) ?
 	    QTYPE_MASK_USR : 0) |
 	    (flags & (FS_QUOTA_GDQ_ACCT | FS_QUOTA_GDQ_ENFD) ?
-	    QTYPE_MASK_GRP : 0);
+	    QTYPE_MASK_GRP : 0) |
+	    (flags & (FS_QUOTA_PDQ_ACCT | FS_QUOTA_PDQ_ENFD) ?
+	    QTYPE_MASK_PRJ : 0);
 }
 
 /* Use is only counted together with its limits */
@@ -650,8 +657,6 @@ static int v5_quota_enable(struct super_block *sb, unsigned int flags)
 	struct turn_on *a;
 	int type, err = 0;
 
-	if (flags & (FS_QUOTA_PDQ_ACCT | FS_QUOTA_PDQ_ENFD))
-		return -EOPNOTSUPP;
 	if (IS_ERR(set))
 		return PTR_ERR(set);
 	if (sb_rdonly(sb) || set->read_only)

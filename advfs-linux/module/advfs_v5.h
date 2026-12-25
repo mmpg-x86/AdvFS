@@ -67,10 +67,10 @@ struct v5_vol {
 	uint64_t		nr_busy;
 };
 
-/* As USRQUOTA and GRPQUOTA. The quotas of projects are missing. */
-#define V5_QUOTAS	2
+/* USRQUOTA, GRPQUOTA and PRJQUOTA */
+#define V5_QUOTAS	3
 
-/* Of users or of groups. Transactions change it. */
+/* Of users, groups or projects. Transactions change it. */
 enum v5_quota_state {
 	V5_QUOTA_OFF,
 	V5_QUOTA_COUNT,		/* files before ->next are counted */
@@ -168,6 +168,7 @@ struct v5_inode {
 	void			*tiny;		/* contents that are in cells */
 	struct timespec64	btime;
 	uint32_t		flags;		/* ADVFS5_FL_ */
+	uint32_t		project;
 	bool			read_only;	/* has records that this module
 						 * does not know */
 	uint64_t		work;		/* without a name: its number
@@ -369,6 +370,9 @@ int advfs_v5_getattr(advfs_idmap_t *idmap, const struct path *path,
 ssize_t advfs_v5_listxattr(struct dentry *dentry, char *buffer, size_t size);
 struct posix_acl *advfs_v5_get_acl(struct inode *inode, int type, bool rcu);
 int advfs_v5_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa);
+void advfs_v5_show_flags(struct inode *inode);
+int advfs_v5_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
+    advfs_fileattr_t *fa);
 struct inode *advfs_v5_alloc_inode(struct super_block *sb);
 void advfs_v5_evict_inode(struct inode *inode);
 void advfs_v5_free_inode(struct inode *inode);
@@ -431,7 +435,7 @@ int advfs_v5_quota_grow(struct super_block *sb, struct v5_quota *q,
 int advfs_v5_quota_charge(struct v5_txn *t, struct inode *inode,
     int64_t files, int64_t blks);
 int advfs_v5_quota_move(struct v5_txn *t, struct inode *inode, uint32_t uid,
-    uint32_t gid, uint64_t blks);
+    uint32_t gid, uint32_t project, uint64_t blks);
 
 /* advfs_v5_attr.c */
 

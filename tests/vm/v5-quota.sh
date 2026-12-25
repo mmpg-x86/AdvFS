@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Use and limits of users and groups in version 5. The use must always be what a
+# Use and limits of users, groups and projects in version 5. The use must always be what a
 # walk over all files finds. After each step the volume is checked by v5check if
 # that is in the guest tools. For scripts/qemu-xfstests.sh, which runs it in a VM:
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/v5-quota.sh
@@ -49,6 +49,20 @@ def used(kind):
         id = v[8] + 1
     return out
 
+INHERIT, IMMUTABLE, APPEND, SYNC, NOATIME, NODUMP = 0x200, 8, 0x10, 0x20, 0x40, 0x80
+
+def attrs(p, xflags=None, project=None):
+    """flags as in struct fsxattr and the project of any file, or new ones"""
+    b = ctypes.create_string_buffer(24)
+    if xflags is not None:
+        b.raw = struct.pack("<QIIII", xflags, 0, 0, project, 0)
+    if libc.syscall(ctypes.c_long(468 if xflags is None else 469), -100,
+                    os.fsencode(p), b, ctypes.c_size_t(24), 0x100):
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e), p)
+    v = struct.unpack("<QIIII", b.raw)
+    return v[0], v[3]
+
 def walk(kind):
     out, seen = {}, set()
     todo = [M]
@@ -58,7 +72,7 @@ def walk(kind):
         if st.st_ino in seen:
             continue
         seen.add(st.st_ino)
-        id = st.st_gid if kind else st.st_uid
+        id = attrs(p)[1] if kind == 2 else st.st_gid if kind else st.st_uid
         s, n = out.get(id, (0, 0))
         out[id] = s + st.st_blocks * 512, n + 1
         if stat.S_ISDIR(st.st_mode):
@@ -66,7 +80,7 @@ def walk(kind):
     return out
 
 def compare(what):
-    for kind in 0, 1:
+    for kind in 0, 1, 2:
         a, b = used(kind), walk(kind)
         bad = [i for i in set(a) | set(b) if a.get(i) != b.get(i)]
         if bad:
@@ -96,6 +110,10 @@ def work(seed, count, stop=None):
         elif x < 0.37:
             os.symlink("x" * r.choice([5, 3000]), p)
             files.append(p)
+        elif x < 0.42:
+            f = r.choice(files + dirs)
+            attrs(f, INHERIT if f in dirs and r.random() < 0.3 else 0,
+                  r.choice(ids[:8]))
         elif x < 0.62:
             os.chown(r.choice(files + dirs), r.choice([-1] + ids),
                      r.choice([-1] + ids), follow_symlinks=False)
@@ -121,7 +139,12 @@ def work(seed, count, stop=None):
         else:
             i, j = r.randrange(len(files)), r.randrange(len(files))
             if i != j:
-                os.rename(files[i], files[j])
+                try:
+                    os.rename(files[i], files[j])
+                except OSError as e:            # a folder with one project
+                    if e.errno != errno.EXDEV:
+                        raise
+                    continue
                 files.pop(i)
 
 def fails(want, fn, *a, **k):
@@ -158,6 +181,69 @@ def as_user(fn, uid=2000):
         os.setresuid(uid, uid, uid)
         fn()
     return child(run)
+
+def project():
+    """Flags of files, and a folder whose files have one project"""
+    bs = os.statvfs(M).f_bsize
+    d, f = M + "/p", M + "/p/f"
+    os.mkdir(d)
+    open(M + "/before", "w").close()
+    attrs(d, INHERIT, 42)
+    os.mkdir(d + "/sub")
+    open(d + "/sub/f", "w").close()
+    os.symlink("x" * 100, d + "/link")
+    os.mkfifo(d + "/fifo")
+    for x in "/sub", "/sub/f", "/link", "/fifo":
+        expect(attrs(d + x), (INHERIT if x == "/sub" else 0, 42))
+    expect(get(2, 42)[1], 5)
+    # Nothing of another project gets in
+    fails(errno.EXDEV, os.link, M + "/before", d + "/l")
+    fails(errno.EXDEV, os.rename, M + "/before", d + "/l")
+    attrs(M + "/before", 0, 42)
+    os.rename(M + "/before", d + "/l")
+    expect(get(2, 42)[1], 6)
+    # Its limits count for everybody but root
+    os.chmod(d, 0o777)
+    limits(2, 42, bh=get(2, 42)[0] + 10 * bs, ih=8)
+    def hard():
+        with open(f, "wb", 0) as h:
+            n = 0
+            try:
+                while n < 100:
+                    n += h.write(bytes(bs)) // bs
+            except OSError as e:
+                expect(e.errno, errno.EDQUOT)
+        expect(n, 10)
+        open(d + "/one", "w").close()
+        fails(errno.EDQUOT, os.open, d + "/two", os.O_CREAT)
+        # One from elsewhere has no room either
+        with open(M + "/mine/f", "wb") as h:
+            h.write(bytes(bs))
+        fails(errno.EDQUOT, attrs, M + "/mine/f", 0, 42)
+        expect(attrs(M + "/mine/f"), (0, 0))
+    os.mkdir(M + "/mine")
+    os.chown(M + "/mine", 2001, 2001)
+    expect(as_user(hard, 2001), 0)
+    # Flags
+    fails(errno.EOPNOTSUPP, attrs, f, 0x8000, 42)      # DAX
+    fails(errno.EOPNOTSUPP, attrs, f, INHERIT, 42)
+    attrs(f, IMMUTABLE | NODUMP, 42)
+    fails(errno.EPERM, os.open, f, os.O_WRONLY)
+    fails(errno.EPERM, os.unlink, f)
+    attrs(f, 0, 42)
+    os.close(os.open(f, os.O_WRONLY))
+    attrs(f, APPEND | SYNC | NOATIME, 42)
+    fails(errno.EPERM, os.open, f, os.O_WRONLY)
+    with open(f, "ab", 0) as h:
+        h.write(b"x")
+
+def flags():
+    """The same after a mount"""
+    expect(attrs(M + "/p/f"), (APPEND | SYNC | NOATIME, 42))
+    fails(errno.EPERM, os.open, M + "/p/f", os.O_WRONLY)
+    expect(attrs(M + "/p/link"), (0, 42))
+    attrs(M + "/p/f", 0, 0)
+    print("projects and flags are right")
 
 def limit():
     bs = os.statvfs(M).f_bsize
@@ -265,10 +351,10 @@ def limit():
     print("limits are right")
 
 if CMD == "on":
-    for kind in 0, 1:
+    for kind in 0, 1, 2:
         call(ON, kind, 4, M.encode())
 elif CMD == "off":
-    for kind in 0, 1:
+    for kind in 0, 1, 2:
         call(OFF, kind)
     fails(errno.ESRCH, get, 0, 0)
 elif CMD == "work":
@@ -277,6 +363,10 @@ elif CMD == "same":
     compare(sys.argv[4])
 elif CMD == "limit":
     limit()
+elif CMD == "project":
+    project()
+elif CMD == "flags":
+    flags()
 elif CMD == "load":
     # Turn quotas off and on while others work
     kids = []
@@ -292,10 +382,10 @@ elif CMD == "load":
             os._exit(0)
     end, n = time.time() + int(sys.argv[5]), 0
     while time.time() < end:
-        for kind in 0, 1:
+        for kind in 0, 1, 2:
             call(OFF, kind)
         time.sleep(0.05)
-        for kind in 0, 1:
+        for kind in 0, 1, 2:
             call(ON, kind, 4, M.encode())
         time.sleep(0.2)
         n += 1
@@ -310,7 +400,7 @@ elif CMD == "down":
 P
 bad=0 V=
 fail() { echo "FAIL: $*"; dmesg | tail -n 8; bad=$((bad + 1)); }
-mnt() { mount -t advfs -o "experimental,usrquota,grpquota,$1" "$V" $M 2>/tmp/err; }
+mnt() { mount -t advfs -o "experimental,usrquota,grpquota,prjquota,$1" "$V" $M 2>/tmp/err; }
 q() { local c=$1; shift; python3 /tmp/v5quota.py "$c" "$V" $M "$@"; }
 check() {
 	command -v v5check >/dev/null || return 0
@@ -334,7 +424,7 @@ for bs in 4 16 64; do
 		fail "$bs: no mount"; break
 	fi
 	echo "== blocks of $bs KiB: files from before"
-	grep "$M" /proc/mounts | grep -q "usrquota,grpquota" || fail "options"
+	grep "$M" /proc/mounts | grep -q "usrquota,grpquota,prjquota" || fail "options"
 	q work 1 1500 || fail "$bs: work"
 	q on || fail "$bs: on"
 	q same "$bs, counted" || fail "$bs: counted"
@@ -372,7 +462,13 @@ for bs in 4 16 64; do
 	echo "== blocks of $bs KiB: limits"
 	q limit || fail "$bs: limits"
 	q same "$bs, limits" || fail "$bs: limits"
+	q project || fail "$bs: projects"
+	q same "$bs, projects" || fail "$bs: projects"
 	umount $M; check "$bs: limits"
+	mnt rw
+	q flags || fail "$bs: flags"
+	q same "$bs, flags" || fail "$bs: flags"
+	umount $M
 done
 
 echo "== a full volume"

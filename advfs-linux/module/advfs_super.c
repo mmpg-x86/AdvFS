@@ -31,6 +31,7 @@ enum {
 	Opt_discard,
 	Opt_usrquota,
 	Opt_grpquota,
+	Opt_prjquota,
 	Opt_noquota,
 	Opt_fileset,
 	Opt_format,
@@ -52,6 +53,7 @@ static const struct fs_parameter_spec advfs_fs_parameters[] = {
 	fsparam_flag("quota", Opt_usrquota),
 	fsparam_flag("usrquota", Opt_usrquota),
 	fsparam_flag("grpquota", Opt_grpquota),
+	fsparam_flag("prjquota", Opt_prjquota),
 	fsparam_flag("noquota", Opt_noquota),
 	fsparam_string("fileset", Opt_fileset),
 	fsparam_enum("format", Opt_format, advfs_param_format),
@@ -697,6 +699,8 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		return advfs_tru64_fill_super(sb, fc);
 	if (err == FORMAT_V5)
 		return advfs_v5_fill_super(sb, fc);
+	if (mount_opts->quota & QTYPE_MASK_PRJ)
+		return invalf(fc, "only version 5 has quotas for projects");
 
 	/* Phase 2: allow RW mount. RO still supported via mount -o ro. */
 
@@ -1275,6 +1279,7 @@ static int advfs_parse_param(struct fs_context *fc,
 	/* These are only for quotacheck and quotaon, which look for them */
 	case Opt_usrquota:
 	case Opt_grpquota:
+	case Opt_prjquota:
 	case Opt_noquota:
 		if (!IS_ENABLED(CONFIG_QUOTA) && opt != Opt_noquota)
 			return invalf(fc, "the kernel has no quota support");
@@ -1283,7 +1288,8 @@ static int advfs_parse_param(struct fs_context *fc,
 			opts->quota = 0;
 		else
 			opts->quota |= opt == Opt_usrquota ? QTYPE_MASK_USR :
-			    QTYPE_MASK_GRP;
+			    opt == Opt_grpquota ? QTYPE_MASK_GRP :
+			    QTYPE_MASK_PRJ;
 		break;
 	case Opt_fileset:
 		kfree(opts->fileset);
@@ -1315,6 +1321,9 @@ static int advfs_reconfigure(struct fs_context *fc)
 	if (advfs_tru64_sb(sb))
 		return (fc->sb_flags_mask & SB_RDONLY) &&
 		    !(fc->sb_flags & SB_RDONLY) ? -EROFS : 0;
+
+	if (opts->quota & QTYPE_MASK_PRJ)
+		return invalf(fc, "only version 5 has quotas for projects");
 
 	if (!sb_rdonly(sb) || (fc->sb_flags & SB_RDONLY)) {
 		if (!sb_rdonly(sb) && (fc->sb_flags & SB_RDONLY)) {

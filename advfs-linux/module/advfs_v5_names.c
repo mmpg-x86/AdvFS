@@ -84,6 +84,7 @@ void advfs_v5_rec_from_inode(advfs5_file_t *f, struct inode *inode)
 	f->ctime = ADVFS_W64(ct.tv_sec);
 	f->ctime_ns = ADVFS_W32(ct.tv_nsec);
 	f->flags = ADVFS_W32(V5_I(inode)->flags);
+	f->project = ADVFS_W32(V5_I(inode)->project);
 	f->change = ADVFS_W64(ADVFS_R64(f->change) + 1);
 }
 
@@ -616,9 +617,6 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 		return ERR_PTR(-EROFS);
 	if (name && name->len > ADVFS5_NAME_MAX)
 		return ERR_PTR(-ENAMETOOLONG);
-	/* Projects come with quotas */
-	if (V5_I(dir)->flags & ADVFS5_FL_PROJINHERIT)
-		return ERR_PTR(-EOPNOTSUPP);
 	if (name && advfs_v5_index_make(dir))
 		return ERR_PTR(-EINTR);
 	if (!S_ISLNK(mode)) {
@@ -642,7 +640,10 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 	vi->flags = V5_I(dir)->flags & (ADVFS5_FL_NOATIME |
 	    ADVFS5_FL_NODUMP | ADVFS5_FL_SYNC);
 	if (S_ISDIR(mode))
-		vi->flags |= V5_I(dir)->flags & ADVFS5_FL_DIRSYNC;
+		vi->flags |= V5_I(dir)->flags & (ADVFS5_FL_DIRSYNC |
+		    ADVFS5_FL_PROJINHERIT);
+	if (V5_I(dir)->flags & ADVFS5_FL_PROJINHERIT)
+		vi->project = V5_I(dir)->project;
 	inode->i_rdev = rdev;
 	a->inode = inode;
 	a->dir = dir;
@@ -823,6 +824,13 @@ static int link_txn(struct v5_txn *t, void *arg)
 	return 0;
 }
 
+/* All that is in a folder with this mark has its project */
+static bool project_fits(struct inode *dir, struct inode *inode)
+{
+	return !(V5_I(dir)->flags & ADVFS5_FL_PROJINHERIT) ||
+	    V5_I(dir)->project == V5_I(inode)->project;
+}
+
 static int v5_link(struct dentry *old, struct inode *dir,
     struct dentry *dentry)
 {
@@ -833,7 +841,7 @@ static int v5_link(struct dentry *old, struct inode *dir,
 	if (advfs_v5_read_only(dir) || advfs_v5_read_only(inode))
 		return -EROFS;
 	/* The VFS does it only between mounts */
-	if (V5_I(dir)->set != V5_I(inode)->set)
+	if (V5_I(dir)->set != V5_I(inode)->set || !project_fits(dir, inode))
 		return -EXDEV;
 	if (advfs_v5_index_make(dir))
 		return -EINTR;
@@ -1014,6 +1022,9 @@ static int v5_rename(advfs_idmap_t *idmap, struct inode *dir,
 	if (advfs_v5_read_only(dir) || advfs_v5_read_only(dir2) ||
 	    advfs_v5_read_only(inode) || (inode2 && advfs_v5_read_only(inode2)))
 		return -EROFS;
+	if (!project_fits(dir2, inode) ||
+	    (flags & RENAME_EXCHANGE && !project_fits(dir, inode2)))
+		return -EXDEV;
 	if (inode2 && S_ISDIR(inode2->i_mode) && !(flags & RENAME_EXCHANGE)) {
 		err = folder_empty(inode2);
 		if (err <= 0)
@@ -1399,7 +1410,7 @@ static int owner_txn(struct v5_txn *t, void *arg)
 	advfs_v5_txn_use_limits(t);
 	advfs_v5_rec_from_inode(f, a->inode);
 	err = advfs_v5_quota_move(t, a->inode, a->uid, a->gid,
-	    ADVFS_R64(f->blks));
+	    V5_I(a->inode)->project, ADVFS_R64(f->blks));
 	if (err)
 		return err;
 	f->uid = ADVFS_W32(a->uid);
@@ -1480,6 +1491,81 @@ int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	return err;
 }
 
+/* What chattr can change here, and those only for folders */
+#define FLAGS_DIR	(FS_DIRSYNC_FL | FS_PROJINHERIT_FL)
+#define FLAGS_ALL	(FLAGS_DIR | FS_APPEND_FL | FS_IMMUTABLE_FL | \
+			 FS_SYNC_FL | FS_NOATIME_FL | FS_NODUMP_FL)
+#define XFLAGS_ALL	(FS_XFLAG_APPEND | FS_XFLAG_IMMUTABLE | \
+			 FS_XFLAG_SYNC | FS_XFLAG_NOATIME | \
+			 FS_XFLAG_NODUMP | FS_XFLAG_PROJINHERIT)
+
+struct flags {
+	struct inode		*inode;
+	uint32_t		flags, project;
+	struct timespec64	now;
+};
+
+static int flags_txn(struct v5_txn *t, void *arg)
+{
+	struct flags *a = arg;
+	advfs5_file_t *f = advfs_v5_txn_file(t, a->inode);
+	int err;
+
+	if (!f)
+		return -EIO;
+	advfs_v5_rec_from_inode(f, a->inode);
+	if (a->project != V5_I(a->inode)->project) {
+		advfs_v5_txn_keep_reserve(t);
+		advfs_v5_txn_use_limits(t);
+		err = advfs_v5_quota_move(t, a->inode, i_uid_read(a->inode),
+		    i_gid_read(a->inode), a->project, ADVFS_R64(f->blks));
+		if (err)
+			return err;
+	}
+	f->flags = ADVFS_W32(a->flags);
+	f->project = ADVFS_W32(a->project);
+	f->ctime = ADVFS_W64(a->now.tv_sec);
+	f->ctime_ns = ADVFS_W32(a->now.tv_nsec);
+	return 0;
+}
+
+static void flags_done(void *arg)
+{
+	struct flags *a = arg;
+
+	V5_I(a->inode)->flags = a->flags;
+	V5_I(a->inode)->project = a->project;
+	inode_set_ctime_to_ts(a->inode, a->now);
+	advfs_v5_show_flags(a->inode);
+}
+
+int advfs_v5_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
+    advfs_fileattr_t *fa)
+{
+	struct inode *inode = d_inode(dentry);
+	const uint32_t f = fa->flags;
+	struct flags a = { .inode = inode, .project = fa->fsx_projid,
+		.flags = (f & FS_APPEND_FL ? ADVFS5_FL_APPEND : 0) |
+		    (f & FS_IMMUTABLE_FL ? ADVFS5_FL_IMMUTABLE : 0) |
+		    (f & FS_SYNC_FL ? ADVFS5_FL_SYNC : 0) |
+		    (f & FS_NOATIME_FL ? ADVFS5_FL_NOATIME : 0) |
+		    (f & FS_DIRSYNC_FL ? ADVFS5_FL_DIRSYNC : 0) |
+		    (f & FS_PROJINHERIT_FL ? ADVFS5_FL_PROJINHERIT : 0) |
+		    (f & FS_NODUMP_FL ? ADVFS5_FL_NODUMP : 0) };
+
+	if (advfs_v5_read_only(inode))
+		return -EROFS;
+	if (f & ~FLAGS_ALL || fa->fsx_xflags & ~XFLAGS_ALL ||
+	    fa->fsx_extsize || fa->fsx_cowextsize ||
+	    (!S_ISDIR(inode->i_mode) && f & FLAGS_DIR))
+		return -EOPNOTSUPP;
+	/* The new project need not have room for them */
+	if (a.project != V5_I(inode)->project)
+		advfs_v5_cut_ahead(inode);
+	a.now = inode_set_ctime_current(inode);
+	return advfs_v5_run(inode->i_sb, flags_txn, flags_done, &a);
+}
+
 const struct inode_operations advfs_v5_dir_iops = {
 	.lookup		= advfs_v5_dir_lookup,
 	.create		= v5_create,
@@ -1497,4 +1583,5 @@ const struct inode_operations advfs_v5_dir_iops = {
 	.get_inode_acl	= advfs_v5_get_acl,
 	.set_acl	= advfs_v5_set_acl,
 	.fileattr_get	= advfs_v5_fileattr_get,
+	.fileattr_set	= advfs_v5_fileattr_set,
 };

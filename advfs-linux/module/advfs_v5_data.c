@@ -904,7 +904,8 @@ void advfs_v5_cut_ahead(struct inode *inode)
 static bool same_owner(struct inode *a, struct inode *b)
 {
 	return V5_I(a)->set == V5_I(b)->set && (uid_eq(a->i_uid, b->i_uid) ||
-	    gid_eq(a->i_gid, b->i_gid));
+	    gid_eq(a->i_gid, b->i_gid) || (V5_I(a)->project &&
+	    V5_I(a)->project == V5_I(b)->project));
 }
 
 /*
@@ -1532,5 +1533,6 @@ const struct inode_operations advfs_v5_file_iops = {
 	.get_inode_acl	= advfs_v5_get_acl,
 	.set_acl	= advfs_v5_set_acl,
 	.fileattr_get	= advfs_v5_fileattr_get,
+	.fileattr_set	= advfs_v5_fileattr_set,
 	.fiemap		= v5_fiemap,
 };
