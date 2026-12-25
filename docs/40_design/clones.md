@@ -1,7 +1,7 @@
 # Fileset clones
 
-Status: design, not implemented. It needs a decision on the format, see
-[Compatibility](#compatibility).
+Status: design, not implemented. Clones need format version 5, which is planned
+and not implemented either, see [Compatibility](#compatibility).
 
 A clone is a read-only image of a fileset at one point in time. It takes little
 space at first and grows as the original changes. Backups are what it is for:
@@ -105,11 +105,12 @@ empty a volume the blocks and mcells of the clone have to move as well.
 
 ## Compatibility
 
-A module that does not know clones mounts such a domain without a complaint and
-overwrites blocks that the clone needs. fsck would find blocks that are in no
-file, or in two. Both have to refuse a domain that has a clone and that they do
-not understand. The version of the format is the only field that they look at, so
-clones should need version 5. Nothing else in the format changes for them.
+A module that does not know clones would mount a domain with a clone without a
+complaint and overwrite blocks that the clone needs. fsck would find blocks that
+are in no file, or in two. So clones need format version 5. Version 5 is planned
+to record which features a volume uses, so that a module or tool that does not
+know clones refuses the volume. Its design is still being written, and details
+may change. See the [roadmap](linux_production_roadmap.md).
 
 ## Order of work
 
