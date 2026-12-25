@@ -140,9 +140,9 @@ static int grow_txn(struct v5_txn *t, void *arg)
 		return err;
 	if (a->keep)
 		advfs_v5_txn_keep_reserve(t);
-	x = (struct advfs5_extent){ .off = a->pos, .vd = 1 };
-	x.len = advfs_v5_alloc(t, 1, 0, 1, &x.blk);
-	if (!x.len || !advfs_v5_init_blk(t, advfs5_addr(1, x.blk), &owner))
+	x = (struct advfs5_extent){ .off = a->pos };
+	x.len = advfs_v5_alloc(t, &x.vd, 0, 1, &x.blk);
+	if (!x.len || !advfs_v5_init_blk(t, advfs5_addr(x.vd, x.blk), &owner))
 		return -EIO;
 	m = advfs_v5_txn_map(t, &a->q->map, a->q->cell, &cell);
 	if (!m || advfs_v5_map_set(m, &x))
@@ -436,7 +436,7 @@ static int make_txn(struct v5_txn *t, void *arg)
 		return -EIO;
 	advfs_v5_txn_keep_reserve(t);
 	owner.reuse = ADVFS_R32(num->reuse) + 1;
-	c = advfs_v5_new_cell(t, 1, &owner, &a->cell);
+	c = advfs_v5_new_cell(t, &owner, &a->cell);
 	if (!c)
 		return -EIO;
 	a->reuse = owner.reuse;

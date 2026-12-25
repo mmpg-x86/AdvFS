@@ -335,7 +335,7 @@ int advfs_v5_cut_cells(struct v5_txn *t, struct inode *inode, bool only_empty,
 
 /* Nothing refers to these blocks before the transaction is in the log, which
  * makes the volumes write what they have first */
-static int write_value(struct super_block *sb, uint64_t blk,
+static int write_value(struct super_block *sb, uint32_t vd, uint64_t blk,
     const uint8_t *data, uint32_t len)
 {
 	struct v5_sb *vs = V5_SB(sb);
@@ -344,7 +344,7 @@ static int write_value(struct super_block *sb, uint64_t blk,
 	int err = 0;
 
 	for (; len; blk++, data += n, len -= n) {
-		bh = __getblk(vs->vol[1]->bdev, blk, vs->blk_size);
+		bh = __getblk(vs->vol[vd]->bdev, blk, vs->blk_size);
 		if (!bh) {
 			err = -ENOMEM;
 			break;
@@ -376,7 +376,7 @@ static int put_blks(struct v5_txn *t, const struct v5_attr *attr,
 {
 	struct super_block *sb = advfs_v5_txn_sb(t);
 	const uint32_t size = V5_SB(sb)->blk_size;
-	uint32_t off = 0, n = 0, len;
+	uint32_t off = 0, n = 0, vd = 0, len;
 	uint64_t blk;
 	int err;
 
@@ -384,12 +384,12 @@ static int put_blks(struct v5_txn *t, const struct v5_attr *attr,
 	while (off < *blks) {
 		if (n == PIECES_MAX)
 			return -ENOSPC;
-		len = advfs_v5_alloc(t, 1, 0, *blks - off, &blk);
+		len = advfs_v5_alloc(t, &vd, 0, *blks - off, &blk);
 		if (!len)
 			return -EIO;
 		list[n].off = ADVFS_W64(off);
-		list[n++].at = ADVFS_W64(advfs5_addr(1, blk));
-		err = write_value(sb, blk, attr->value + off * size,
+		list[n++].at = ADVFS_W64(advfs5_addr(vd, blk));
+		err = write_value(sb, vd, blk, attr->value + off * size,
 		    min(len * size, attr->size - off * size));
 		if (err)
 			return err;
@@ -488,7 +488,7 @@ static advfs5_cell_t *next_cell(struct v5_txn *t, struct inode *inode,
 		return NULL;
 	}
 	owner.place = at->place;
-	next = advfs_v5_new_cell(t, 1, &owner, &at->addr);
+	next = advfs_v5_new_cell(t, &owner, &at->addr);
 	if (next)
 		c->next = ADVFS_W64(at->addr);
 	return next;

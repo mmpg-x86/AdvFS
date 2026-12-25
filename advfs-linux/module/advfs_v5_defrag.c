@@ -29,6 +29,7 @@
 
 /* A part of a file without holes */
 struct run {
+	uint32_t	vd;		/* of the first piece */
 	uint64_t	off, len;	/* blocks */
 	uint32_t	pieces;
 };
@@ -38,6 +39,7 @@ struct move {
 	uint64_t	off, len;	/* blocks of the file */
 	uint64_t	park;		/* where the new ones are first */
 	uint64_t	end;		/* of the run */
+	uint32_t	vd;		/* where the new blocks are */
 	uint64_t	goal;		/* behind the last ones, or 0 */
 	uint64_t	planned;	/* up to there it has a new place */
 	uint64_t	blk;		/* new address */
@@ -79,8 +81,10 @@ static int next_run(struct inode *inode, uint64_t pos, uint64_t end,
 			return 0;
 		if (!fits)
 			continue;
-		if (!run->len)
+		if (!run->len) {
 			run->off = x.off;
+			run->vd = x.vd;
+		}
 		if (!run->len || advfs5_addr(x.vd, x.blk) != next)
 			run->pieces++;
 		run->len = x.off + x.len - run->off;
@@ -123,7 +127,7 @@ static void move_done(void *arg)
 static int is_better(struct move *a, uint32_t found)
 {
 	const uint64_t end = min(a->end, a->off + found);
-	uint64_t pos, next = a->goal ? advfs5_addr(1, a->goal) : 0;
+	uint64_t pos, next = a->goal ? advfs5_addr(a->vd, a->goal) : 0;
 	uint32_t before = 0, after = a->blk != a->goal;
 	struct advfs5_extent x;
 	int err;
@@ -149,14 +153,14 @@ static int is_better(struct move *a, uint32_t found)
 static int park_txn(struct v5_txn *t, void *arg)
 {
 	struct move *a = arg;
-	struct advfs5_extent x = { .off = a->park, .len = a->len, .vd = 1,
+	struct advfs5_extent x = { .off = a->park, .len = a->len, .vd = a->vd,
 		.unwritten = true };
 	struct txn_map *m;
 	uint32_t found;
 	int ret;
 
 	advfs_v5_txn_keep_reserve(t);
-	if (advfs_v5_alloc_run(t, 1, a->goal, a->len, a->end - a->off, &x.blk,
+	if (advfs_v5_alloc_run(t, a->vd, a->goal, a->len, a->end - a->off, &x.blk,
 	    &found) < a->len)
 		return -ENOSPC;
 	a->blk = x.blk;
@@ -196,7 +200,7 @@ static int swap_txn(struct v5_txn *t, void *arg)
 		x.len = min(end, x.off + x.len) - pos;
 		x.off = pos;
 		new = x;
-		new.vd = 1;
+		new.vd = a->vd;
 		new.blk = a->blk + pos - a->off;
 		if (advfs_v5_map_set(m, &new) ||
 		    advfs_v5_free(t, x.vd, x.blk, x.len, false))
@@ -345,7 +349,7 @@ static int copy(struct move *a, void *buf, uint32_t size)
 		    (vs->blk_bits - SECTOR_SHIFT), buf, n << vs->blk_bits,
 		    REQ_OP_READ);
 		if (!err)
-			err = bdev_rw_virt(vs->vol[1]->bdev, to <<
+			err = bdev_rw_virt(vs->vol[a->vd]->bdev, to <<
 			    (vs->blk_bits - SECTOR_SHIFT), buf,
 			    n << vs->blk_bits, REQ_OP_WRITE);
 		if (err)
@@ -391,7 +395,7 @@ static int move(struct move *a, void *buf, uint32_t size)
 	if (err == -ECANCELED && a->useless) {
 		err = advfs_v5_lookup(inode->i_sb, &V5_I(inode)->map,
 		    a->off + a->len - 1, &x);
-		a->goal = x.vd == 1 ? x.blk + a->off + a->len - x.off : 0;
+		a->goal = x.vd == a->vd ? x.blk + a->off + a->len - x.off : 0;
 		a->off += a->len;
 		return err;
 	}
@@ -451,6 +455,7 @@ int advfs_v5_defrag(struct inode *inode, uint64_t pos, uint64_t end,
 			err = next_run(inode, a.off, last, &run);
 			more = run.len;
 			if (!err && more) {
+				a.vd = run.vd;
 				a.off = run.off;
 				a.end = min(run.off + run.len,
 				    park_start(inode));

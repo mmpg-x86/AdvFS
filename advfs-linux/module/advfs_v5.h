@@ -46,8 +46,10 @@ struct v5_vol {
 	struct block_device	*bdev;
 	uint64_t		nblk;
 	uint64_t		member;
+	advfs5_hdr_t		hdr;
 	uint64_t		meta_blk, meta_copy;
 	uint64_t		reserve;	/* blocks */
+	atomic64_t		free;		/* blocks */
 	uint32_t		vd;
 	struct buffer_head	*fixed;		/* the block with the fixed cells
 						 * or its copy */
@@ -60,6 +62,7 @@ struct v5_vol {
 	struct v5_map		bitmap;
 	uint64_t		cell_blks;	/* size of the cell file */
 	uint64_t		next_cell;	/* where to look in it */
+	bool			cells_full;	/* nothing was free */
 	uint64_t		next_blk;	/* where to look for free ones */
 	struct mutex		busy_lock;
 	struct xarray		busy;		/* freed blocks that the log
@@ -112,6 +115,7 @@ struct v5_sb {
 	uint32_t		blk_size;
 	uint32_t		blk_bits;
 	uint32_t		vol_count;
+	atomic64_t		reserve;	/* blocks of all volumes */
 	struct v5_vol		*vol[ADVFS5_MAX_VD + 1];
 	advfs5_hdr_t		hdr;		/* of volume 1 */
 	struct advfs_log5	log;
@@ -291,11 +295,12 @@ void advfs_v5_txn_use_limits(struct v5_txn *t);
 bool advfs_v5_txn_limits(const struct v5_txn *t);
 void advfs_v5_txn_grow_quota(struct v5_txn *t, struct v5_quota *q,
     uint64_t pos);
-uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t vd, uint64_t goal,
+uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t *vd, uint64_t goal,
     uint32_t want, uint64_t *blk);
+uint32_t advfs_v5_data_vol(const struct v5_sb *vs, uint64_t file, uint64_t part);
 uint32_t advfs_v5_alloc_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
     uint32_t want, uint32_t look, uint64_t *blk, uint32_t *found);
-uint32_t advfs_v5_alloc_data(struct v5_txn *t, uint32_t vd, uint64_t goal,
+uint32_t advfs_v5_alloc_data(struct v5_txn *t, uint32_t *vd, uint64_t goal,
     uint32_t want, uint32_t more, uint64_t *blk);
 int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
     bool meta);
@@ -314,7 +319,7 @@ advfs5_cell_t *advfs_v5_txn_cell(struct v5_txn *t, uint64_t addr,
     const struct advfs5_cell_owner *owner);
 int advfs_v5_txn_read_cell(struct v5_txn *t, uint64_t addr,
     const struct advfs5_cell_owner *owner, advfs5_cell_t *c);
-advfs5_cell_t *advfs_v5_new_cell(struct v5_txn *t, uint32_t vd,
+advfs5_cell_t *advfs_v5_new_cell(struct v5_txn *t,
     const struct advfs5_cell_owner *owner, uint64_t *addr);
 int advfs_v5_free_cell(struct v5_txn *t, uint64_t addr,
     const struct advfs5_cell_owner *owner);

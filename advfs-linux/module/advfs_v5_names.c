@@ -172,7 +172,7 @@ static void *folder_grow(struct v5_txn *t, struct v5_rec *dir,
 	struct v5_sb *vs = V5_SB(sb);
 	const struct advfs5_cell_owner cell = advfs_v5_file_owner(dir->inode);
 	struct v5_inode *vi = V5_I(dir->inode);
-	struct advfs5_extent x = { .vd = 1, .len = 1 }, last;
+	struct advfs5_extent x = { .len = 1 }, last;
 	struct advfs5_blk_owner owner;
 	struct txn_map *m;
 	uint64_t goal = 0;
@@ -181,14 +181,17 @@ static void *folder_grow(struct v5_txn *t, struct v5_rec *dir,
 
 	x.off = ADVFS_R64(dir->f->size) >> vs->blk_bits;
 	if (x.off && !advfs_v5_lookup(sb, &vi->map, x.off - 1, &last) &&
-	    last.vd == 1)
+	    last.vd) {
 		goal = last.blk + last.len;
+		x.vd = last.vd;
+	}
 	owner = advfs_v5_folder_owner(dir->inode, x.off);
-	advfs_v5_alloc(t, 1, goal, 1, &x.blk);
+	if (!advfs_v5_alloc(t, &x.vd, goal, 1, &x.blk))
+		return NULL;
 	m = advfs_v5_txn_map(t, &vi->map, vi->cell, &cell);
 	if (!m || advfs_v5_map_set(m, &x))
 		return NULL;
-	data = advfs_v5_init_blk(t, advfs5_addr(1, x.blk), &owner);
+	data = advfs_v5_init_blk(t, advfs5_addr(x.vd, x.blk), &owner);
 	blks = advfs_v5_map_done(m, 1);
 	if (!data || advfs_v5_txn_count(t, dir->inode, 0, blks))
 		return NULL;
@@ -360,7 +363,7 @@ static int work_add(struct v5_txn *t, struct inode *inode, uint32_t kind,
 	    sizeof(advfs5_work_t));
 	struct advfs5_blk_owner owner = {
 		.magic = ADVFS5_BLK_WORK, .file = work_cell.file };
-	struct advfs5_extent x = { .vd = 1, .len = 1 };
+	struct advfs5_extent x = { .len = 1 };
 	advfs5_work_t *w = NULL;
 	struct txn_map *m;
 	uint32_t i = 0;
@@ -390,11 +393,12 @@ static int work_add(struct v5_txn *t, struct inode *inode, uint32_t kind,
 
 		x.off = owner.pos;
 		i = 0;
-		advfs_v5_alloc(t, 1, 0, 1, &x.blk);
+		if (!advfs_v5_alloc(t, &x.vd, 0, 1, &x.blk))
+			return -EIO;
 		m = advfs_v5_txn_map(t, &vs->work, WORK_ADDR, &work_cell);
 		if (!m || advfs_v5_map_set(m, &x))
 			return -EIO;
-		w = work_at(advfs_v5_init_blk(t, advfs5_addr(1, x.blk),
+		w = work_at(advfs_v5_init_blk(t, advfs5_addr(x.vd, x.blk),
 		    &owner), 0);
 		advfs_v5_map_done(m, 1);
 		c = advfs_v5_txn_cell(t, WORK_ADDR, &work_cell);
@@ -483,7 +487,7 @@ static int put_link(struct v5_txn *t, struct create *a, advfs5_cell_t *c)
 		advfs5_cell_t *next;
 
 		owner.place++;
-		next = advfs_v5_new_cell(t, 1, &owner, &addr);
+		next = advfs_v5_new_cell(t, &owner, &addr);
 		if (!next)
 			return -EIO;
 		c->next = ADVFS_W64(addr);
@@ -518,7 +522,7 @@ static int create_txn(struct v5_txn *t, void *arg)
 		.magic = ADVFS5_BLK_TREE, .fileset = vi->set->num,
 		.file = vi->file, .reuse = reuse };
 	owner = advfs_v5_file_owner(inode);
-	c = advfs_v5_new_cell(t, 1, &owner, &vi->cell);
+	c = advfs_v5_new_cell(t, &owner, &vi->cell);
 	if (!c)
 		return -EIO;
 	num->cell = ADVFS_W64(vi->cell);

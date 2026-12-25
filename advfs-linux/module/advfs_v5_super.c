@@ -66,6 +66,13 @@ static int v5_add_volume(struct super_block *sb, struct block_device *bdev,
 		advfs_err(sb, "%s: volume %u is given twice\n", name, vd);
 		return -EINVAL;
 	}
+	/* A page can have blocks of two volumes then, and iomap cannot read it, see
+	 * advfs_iomap_readahead() */
+	if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0) && vd != 1 &&
+	    vs->blk_size < PAGE_SIZE) {
+		advfs_err(sb, "several volumes with blocks smaller than a page need Linux 6.19 or later\n");
+		return -EINVAL;
+	}
 	if (ADVFS_R64(h->blk_cnt) > bdev_nr_bytes(bdev) >> vs->blk_bits) {
 		advfs_err(sb, "%s: volume %u has %llu blocks of %u bytes, but the device is smaller\n",
 		    name, vd, ADVFS_R64(h->blk_cnt), vs->blk_size);
@@ -88,6 +95,7 @@ static int v5_add_volume(struct super_block *sb, struct block_device *bdev,
 	xa_init(&vol->busy);
 	vol->nblk = ADVFS_R64(h->blk_cnt);
 	vol->member = ADVFS_R64(h->member);
+	vol->hdr = *h;
 	vol->meta_blk = ADVFS_R64(h->meta_blk);
 	vol->meta_copy = ADVFS_R64(h->meta_copy);
 	vs->vol[vd] = vol;
@@ -119,8 +127,9 @@ static int v5_add_volumes(struct super_block *sb, const char *paths)
 
 		if (!*path)
 			continue;
-		file = advfs_open_volume(sb, path,
-		    BLK_OPEN_READ | BLK_OPEN_RESTRICT_WRITES);
+		file = advfs_open_volume(sb, path, BLK_OPEN_READ |
+		    BLK_OPEN_RESTRICT_WRITES |
+		    (sb_rdonly(sb) ? 0 : BLK_OPEN_WRITE));
 		if (IS_ERR(file)) {
 			err = PTR_ERR(file);
 			advfs_err(sb, "cannot open volume %s: %d\n", path, err);
@@ -275,6 +284,7 @@ static int v5_load_volume(struct super_block *sb, uint32_t vd,
 		return err;
 	v = advfs5_cellrec_find(c, ADVFS5_CR_VOLUME);
 	vol->reserve = min(ADVFS_R64(v->reserve), vol->nblk);
+	atomic64_add(vol->reserve, &V5_SB(sb)->reserve);
 	if (ADVFS_R64(v->member) != vol->member) {
 		advfs_err(sb, "volume %u: the header is of member %llu, but the metadata of member %llu\n",
 		    vd, vol->member, ADVFS_R64(v->member));
@@ -752,9 +762,15 @@ static int v5_count_all_free(struct super_block *sb)
 	uint32_t vd;
 	int err = 0;
 
-	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++)
-		if (vs->vol[vd])
-			err = v5_count_free(sb, vd, &free);
+	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++) {
+		uint64_t here = 0;
+
+		if (!vs->vol[vd])
+			continue;
+		err = v5_count_free(sb, vd, &here);
+		atomic64_set(&vs->vol[vd]->free, here);
+		free += here;
+	}
 	atomic64_set(&vs->free, err ? 0 : free);
 	return err;
 }
@@ -764,7 +780,7 @@ static int v5_statfs(struct dentry *dentry, struct kstatfs *buf)
 	struct super_block *sb = dentry->d_sb;
 	struct v5_set *set = V5_I(d_inode(dentry))->set;
 	struct v5_sb *vs = V5_SB(sb);
-	uint64_t blks = 0, reserve = 0, bfree;
+	uint64_t blks = 0, reserve = atomic64_read(&vs->reserve), bfree;
 	uint32_t vd;
 	int err = 0;
 
@@ -782,12 +798,9 @@ static int v5_statfs(struct dentry *dentry, struct kstatfs *buf)
 	mutex_unlock(&vs->lock);
 	if (err)
 		return err;
-	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
-		if (vs->vol[vd]) {
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++)
+		if (vs->vol[vd])
 			blks += vs->vol[vd]->nblk;
-			reserve += vs->vol[vd]->reserve;
-		}
-	}
 	buf->f_type = sb->s_magic;
 	buf->f_bsize = vs->blk_size;
 	buf->f_blocks = blks;
@@ -899,13 +912,33 @@ bool advfs_v5_sb(struct super_block *sb)
 	return sb->s_op == &v5_sops;
 }
 
+/* Volume 1 decides what all of them have in common, and is changed first */
+static void v5_common_hdr(const struct v5_sb *vs, struct v5_vol *vol,
+    const advfs5_hdr_t *old)
+{
+	const advfs5_hdr_t *one = &vs->hdr;
+	advfs5_hdr_t *h = &vol->hdr;
+
+	h->layout_rev = one->layout_rev;
+	memcpy(h->uuid, one->uuid, sizeof(h->uuid));
+	h->incompat = one->incompat;
+	h->ro_compat = one->ro_compat;
+	h->log_incompat = one->log_incompat;
+	h->hash_type = one->hash_type;
+	memcpy(h->hash_seed, one->hash_seed, sizeof(h->hash_seed));
+	if (memcmp(h, old, sizeof(*old))) {
+		h->generation = ADVFS_W64(ADVFS_R64(h->generation) + 1);
+		advfs5_hdr_seal(h);	/* v5_same_hdr() needs that */
+	}
+}
+
 /* Write a copy of the header if it is not equal to the header. Without fix, only
  * see if both can be of the same volume. */
 static int v5_equal_hdr(struct super_block *sb, struct v5_vol *vol,
-    const advfs5_hdr_t *hdr, uint64_t pos, bool fix)
+    uint64_t pos, bool fix)
 {
 	struct v5_sb *vs = V5_SB(sb);
-	advfs5_hdr_t *h, want = *hdr;
+	advfs5_hdr_t *h, want = vol->hdr;
 	struct buffer_head *bh;
 	int err = 0;
 
@@ -931,7 +964,7 @@ static int v5_equal_hdr(struct super_block *sb, struct v5_vol *vol,
 			err = -EUCLEAN;
 		}
 	} else if (memcmp(h, &want, sizeof(want))) {
-		advfs_warn(sb, "volume %u: writing the copy of the header at byte %llu again\n",
+		advfs_warn(sb, "volume %u: writing the header at byte %llu again\n",
 		    vol->vd, pos);
 		lock_buffer(bh);
 		*h = want;
@@ -951,14 +984,13 @@ static int v5_equal_hdr(struct super_block *sb, struct v5_vol *vol,
  */
 static int v5_check_places(struct super_block *sb, struct v5_vol *vol)
 {
-	struct v5_sb *vs = V5_SB(sb);
-	const uint64_t far_pos = ADVFS_R64(vs->hdr.far_pos);
+	const uint64_t far_pos = ADVFS_R64(vol->hdr.far_pos);
 	struct advfs5_extent x;
 	int err;
 
-	err = v5_equal_hdr(sb, vol, &vs->hdr, ADVFS5_HDR_NEAR_POS, false);
+	err = v5_equal_hdr(sb, vol, ADVFS5_HDR_NEAR_POS, false);
 	if (!err && far_pos)
-		err = v5_equal_hdr(sb, vol, &vs->hdr, far_pos, false);
+		err = v5_equal_hdr(sb, vol, far_pos, false);
 	if (!err)
 		err = advfs_v5_lookup(sb, &vol->cells, ADVFS5_FIXED_BLK, &x);
 	if (err)
@@ -972,21 +1004,48 @@ static int v5_check_places(struct super_block *sb, struct v5_vol *vol)
 	return 0;
 }
 
+/* The header, the block with the fixed cells, and their copies */
+static int v5_write_copies(struct super_block *sb, struct v5_vol *vol)
+{
+	const uint64_t far_pos = ADVFS_R64(vol->hdr.far_pos);
+	advfs5_hdr_t *old = kmemdup(&vol->hdr, sizeof(vol->hdr), GFP_KERNEL);
+	int err;
+
+	if (!old)
+		return -ENOMEM;
+	v5_common_hdr(V5_SB(sb), vol, old);
+	err = v5_equal_hdr(sb, vol, ADVFS5_HDR_POS, true);
+	/* For v5_same_hdr(), if it is tried again */
+	if (err)
+		vol->hdr = *old;
+	kfree(old);
+	if (!err)
+		err = v5_equal_hdr(sb, vol, ADVFS5_HDR_NEAR_POS, true);
+	if (!err && far_pos)
+		err = v5_equal_hdr(sb, vol, far_pos, true);
+	if (!err)
+		err = v5_equal_fixed(sb, vol);
+	if (err)
+		advfs_err(sb, "volume %u: cannot write the copies of metadata: %d\n",
+		    vol->vd, err);
+	return err;
+}
+
 /* Can there be a writable mount? Before the log is opened. */
 static int v5_may_write(struct super_block *sb)
 {
 	struct v5_sb *vs = V5_SB(sb);
+	uint32_t vd;
 
 	if (!ADVFS_V5_WRITE) {
 		advfs_err(sb, "writing version 5 needs Linux 6.17 or later, mount it read-only\n");
 		return -EROFS;
 	}
-	if (vs->vol_count > 1) {
-		advfs_err(sb, "this module cannot write filesystems with more than one volume yet, mount it read-only\n");
+	if (vs->norecovery)
 		return -EROFS;
-	}
-	if (vs->norecovery || bdev_read_only(vs->vol[1]->bdev))
-		return -EROFS;
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++)
+		if (vs->vol[vd] && bdev_read_only(vs->vol[vd]->bdev))
+			return -EROFS;
 	if (advfs5_hdr_access(&vs->hdr, true) != ADVFS5_READ_WRITE) {
 		advfs_err(sb, "the filesystem has features that this module does not know, so it can only be mounted read-only: 0x%llx\n",
 		    ADVFS_R64(vs->hdr.ro_compat) & ~ADVFS5_RO_COMPAT_KNOWN);
@@ -999,9 +1058,8 @@ static int v5_may_write(struct super_block *sb)
 static int v5_begin_write(struct super_block *sb)
 {
 	struct v5_sb *vs = V5_SB(sb);
-	struct v5_vol *vol = vs->vol[1];
-	uint64_t far_pos = ADVFS_R64(vs->hdr.far_pos);
 	advfs5_cell_t *c;
+	uint32_t vd;
 	int err;
 
 	if (vs->vols_change) {
@@ -1030,19 +1088,14 @@ static int v5_begin_write(struct super_block *sb)
 	mutex_unlock(&vs->lock);
 	if (err)
 		return err;
-	err = v5_check_places(sb, vol);
+	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++)
+		if (vs->vol[vd])
+			err = v5_check_places(sb, vs->vol[vd]);
+	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++)
+		if (vs->vol[vd])
+			err = v5_write_copies(sb, vs->vol[vd]);
 	if (err)
 		return err;
-	err = v5_equal_hdr(sb, vol, &vs->hdr, ADVFS5_HDR_NEAR_POS, true);
-	if (!err && far_pos)
-		err = v5_equal_hdr(sb, vol, &vs->hdr, far_pos, true);
-	if (!err)
-		err = v5_equal_fixed(sb, vol);
-	if (err) {
-		advfs_err(sb, "cannot write the copies of metadata: %d\n",
-		    err);
-		return err;
-	}
 	vs->ioend_wq = alloc_workqueue("advfs-end/%s", WQ_MEM_RECLAIM |
 	    WQ_UNBOUND, 0, sb->s_id);
 	err = vs->ioend_wq ? advfs_v5_txn_init(sb) : -ENOMEM;
@@ -1064,12 +1117,26 @@ static int v5_same_hdr(struct super_block *sb, struct v5_vol *vol)
 		return -ENOMEM;
 	err = bdev_rw_virt(vol->bdev, ADVFS5_HDR_POS >> SECTOR_SHIFT, buf,
 	    HDR_BUF, REQ_OP_READ);
-	if (!err && memcmp(buf, &V5_SB(sb)->hdr, sizeof(advfs5_hdr_t))) {
+	if (!err && memcmp(buf, &vol->hdr, sizeof(vol->hdr))) {
 		advfs_err(sb, "volume %u was changed since the mount, unmount it and mount it again\n",
 		    vol->vd);
 		err = -ESTALE;
 	}
 	kfree(buf);
+	return err;
+}
+
+/* Nothing was written since this mount got read-only, so all headers must be what
+ * they were. What fsck repairs changes them. */
+static int v5_same_hdrs(struct super_block *sb)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	uint32_t vd;
+	int err = 0;
+
+	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++)
+		if (vs->vol[vd])
+			err = v5_same_hdr(sb, vs->vol[vd]);
 	return err;
 }
 
@@ -1081,7 +1148,7 @@ static int v5_get_writable(struct super_block *sb)
 	int err = v5_may_write(sb);
 
 	if (!err)
-		err = v5_same_hdr(sb, vs->vol[1]);
+		err = v5_same_hdrs(sb);
 	if (!err)
 		err = vs->log.read_only ? advfs_log5_make_writable(&vs->log) :
 		    advfs_log5_go_on(&vs->log);
@@ -1302,7 +1369,7 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 		return -EROFS;
 	}
 	if (vs->txn) {
-		err = v5_same_hdr(sb, vs->vol[1]);
+		err = v5_same_hdrs(sb);
 		return err ? err : advfs_v5_go_on(sb);
 	}
 	if (!vs->experimental) {

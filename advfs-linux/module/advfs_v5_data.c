@@ -101,18 +101,20 @@ static struct advfs5_cell_owner file_owner(struct inode *inode)
 #define ACC_PIECE	2
 #define ACC_PART	32	/* blocks that need at most one */
 #define ACC_LEN		2048	/* of one mapping */
+#define PART_BITS	30	/* with a hole before it, 1 GiB of a file can be
+				 * on another volume than the one before */
 
 /* What data in unwritten blocks leaves alone, so that a deletion still works. The
  * rest of the reserve is for the maps. */
 static uint64_t v5_floor(const struct v5_sb *vs)
 {
-	return vs->vol[1]->reserve / 4;
+	return atomic64_read(&vs->reserve) / 4;
 }
 
 /* The blocks that new things have to leave alone */
 uint64_t advfs_v5_reserved(const struct v5_sb *vs)
 {
-	return max(vs->vol[1]->reserve, atomic64_read(&vs->accepted) +
+	return max((uint64_t)atomic64_read(&vs->reserve), atomic64_read(&vs->accepted) +
 	    v5_floor(vs));
 }
 
@@ -398,7 +400,7 @@ static bool v5_flush_accepted(struct super_block *sb, unsigned int *tries)
 	if (mutex_lock_killable(&vs->flush_lock))
 		return false;
 	acc = atomic64_read(&vs->accepted) + v5_floor(vs);
-	if (acc <= vs->vol[1]->reserve &&
+	if (acc <= (uint64_t)atomic64_read(&vs->reserve) &&
 	    acc + most <= (uint64_t)atomic64_read(&vs->free)) {
 		/* Another thread was faster, or it was not this */
 		ret |= *tries == 1;
@@ -455,6 +457,7 @@ static int fill_txn(struct v5_txn *t, void *arg)
 	struct advfs5_extent hole, x;
 	struct txn_map *m;
 	uint64_t goal = 0, want, more, room = room_for_data(V5_SB(sb));
+	uint32_t vd = 0;
 	advfs5_file_t *f;
 	int64_t blks;
 	int err;
@@ -463,7 +466,8 @@ static int fill_txn(struct v5_txn *t, void *arg)
 		err = advfs_v5_lookup(sb, &vi->map, a->off - 1, &x);
 		if (err)
 			return err;
-		if (x.vd == 1)
+		vd = x.vd;
+		if (vd)
 			goal = x.blk + a->off - x.off;
 	}
 	err = advfs_v5_lookup(sb, &vi->map, a->off, &hole);
@@ -478,9 +482,13 @@ static int fill_txn(struct v5_txn *t, void *arg)
 	if (!want)
 		return -ENOSPC;
 	more = min3(a->ahead, hole.len - want, (room - want) / AHEAD_ROOM);
-	x = (struct advfs5_extent){ .off = a->off, .vd = 1, .unwritten = true };
+	if (!vd)
+		vd = advfs_v5_data_vol(V5_SB(sb), vi->file, a->off >>
+		    (PART_BITS - V5_SB(sb)->blk_bits));
+	x = (struct advfs5_extent){ .off = a->off, .vd = vd,
+		.unwritten = true };
 	advfs_v5_txn_use_limits(t);
-	x.len = advfs_v5_alloc_data(t, 1, goal, want, more, &x.blk);
+	x.len = advfs_v5_alloc_data(t, &x.vd, goal, want, more, &x.blk);
 	a->end = x.off + x.len;
 	m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
 	if (!m || advfs_v5_map_set(m, &x))
@@ -811,6 +819,7 @@ static ssize_t v5_writeback_range(struct iomap_writepage_ctx *wpc,
     struct folio *folio, u64 pos, unsigned int len, u64 end)
 {
 	struct inode *inode = wpc->inode;
+	const struct iomap_ioend *io = wpc->wb_ctx;
 	struct iomap *map = &wpc->iomap;
 	int err;
 
@@ -824,6 +833,10 @@ static ssize_t v5_writeback_range(struct iomap_writepage_ctx *wpc,
 		if (err)
 			return err;
 	}
+	/* iomap adds to a bio what has the next sector number, and does not look
+	 * if that is on the same device */
+	if (io && io->io_bio.bi_bdev != map->bdev)
+		map->flags |= IOMAP_F_BOUNDARY;
 	/* A fault makes all of a large folio dirty. What was behind the end then
 	 * can be a hole now with zeros, and iomap goes over it. */
 	return iomap_add_to_ioend(wpc, folio, pos, end, len);
