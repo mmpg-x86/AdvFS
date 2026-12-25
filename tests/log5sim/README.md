@@ -72,8 +72,14 @@ fsync are durable after it, and that nothing is left after an unmount.
 In between, somebody else reads blocks of the device into their buffers, as a
 backup of the device or a search for filesystems does.
 
+The work that moves the tail must be queued as soon as the ring is half full, and
+while any block is not in its place. An fsync that failed must not be followed by
+one that succeeds. Now and then the filesystem is shut down, and the next mount
+has to go on from there.
+
 It does not see what depends on the memory model of the processor, or a missing
-wake-up.
+wake-up. Nor does it see a missing flush of another volume, as there is only one,
+or a record for a block outside the volume, as nothing writes one.
 
 ## Rules that the design did not have
 
@@ -110,6 +116,6 @@ comes from writing the model, and the last three from reviews.
 ## Limits
 
 There is one volume, one open batch, and blocks of 4 KiB. In `sim` there is one
-thread, anchors are written while nothing else begins, and no write fails. Blocks
-are not carried forward, and there is no fast commit. The unit is never smaller
+thread, anchors are written while nothing else begins, no write fails, and blocks
+are not carried forward. There is no fast commit. The unit is never smaller
 than a physical sector of the drive. The module checks that at a mount.
