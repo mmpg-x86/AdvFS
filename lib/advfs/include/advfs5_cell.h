@@ -128,6 +128,11 @@ uint32_t advfs5_cell_room(const advfs5_cell_t *c);
  * zero, or NULL if there is no room. */
 void *advfs5_cellrec_add(advfs5_cell_t *c, uint32_t type, uint32_t len);
 
+/* The same right behind another record. The last one of a cell can go on in the
+ * next cell, and then nothing may be added behind it. */
+void *advfs5_cellrec_add_behind(advfs5_cell_t *c, const advfs5_cellrec_t *r,
+    uint32_t type, uint32_t len);
+
 /* Give a record another length, after its 8 bytes. Its bytes stay, and new ones
  * are zero. False if there is no room. */
 bool advfs5_cellrec_resize(advfs5_cell_t *c, const advfs5_cellrec_t *r,

@@ -1151,7 +1151,10 @@ int64_t advfs_v5_map_done(struct txn_map *m, int64_t blks)
 			p = advfs5_cellrec_resize(c, r, len) ?
 			    (void *)(r + 1) : NULL;
 		} else {
-			p = advfs5_cellrec_add(c, type, len);
+			/* Behind the record of the file, as the last one can go
+			 * on in the next cell */
+			p = advfs5_cellrec_add_behind(c, advfs5_cellrec_next(c,
+			    NULL), type, len);
 		}
 		if (WARN_ON_ONCE(!p))
 			goto bug;
@@ -1241,6 +1244,41 @@ static int txn_copy_fixed(struct v5_txn *t)
 	return 0;
 }
 
+/* What this transaction has changed in cells must be right, or the next one who
+ * reads the file finds it damaged. Others in the block were not its business. */
+static int txn_check_cells(struct v5_txn *t)
+{
+	const uint32_t size = V5_SB(t->sb)->blk_size;
+	const uint32_t n = advfs5_cells_per_blk(size);
+	uint32_t i, k, type;
+
+	for (i = 0; i < t->nr; i++) {
+		const advfs5_blk_t *h = (const void *)t->data[i];
+		const advfs5_cell_t *c = (const void *)(h + 1);
+		const advfs5_cell_t *old = (const void *)(
+		    t->c[i].bh->b_data + sizeof(*h));
+
+		if (ADVFS_R32(h->magic) != ADVFS5_BLK_CELLS)
+			continue;
+		for (k = 0; k < n; k++) {
+			enum advfs5_cell_state state;
+
+			if (!t->c[i].fresh && !memcmp(&c[k], &old[k],
+			    sizeof(*c)))
+				continue;
+			state = advfs5_cell_check(&c[k], size, NULL, &type);
+			if (state == ADVFS5_CELL_OK)
+				continue;
+			WARN_ONCE(1, "a transaction has made a wrong cell");
+			advfs_err(t->sb, "file %llu of fileset %llu is not changed, its cell would be wrong: %s, type of the record: %u\n",
+			    ADVFS_R64(c[k].file), ADVFS_R64(c[k].fileset),
+			    advfs5_cell_strstate(state), type);
+			return advfs_v5_txn_fail(t, -EIO);
+		}
+	}
+	return 0;
+}
+
 static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 {
 	struct v5_sb *vs = V5_SB(t->sb);
@@ -1251,6 +1289,8 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 	for (i = 0; i < t->nr_map && !t->err; i++)
 		if (WARN_ON_ONCE(!t->map[i].done))
 			advfs_v5_txn_fail(t, -EIO);
+	if (!t->err)
+		txn_check_cells(t);
 	if (!t->err)
 		txn_copy_fixed(t);
 	if (!t->err && (t->nr || t->nr_free)) {

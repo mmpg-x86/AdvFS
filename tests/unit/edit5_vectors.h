@@ -301,7 +301,7 @@ static uint32_t
 edit5_cell(struct edit5_test *t, uint32_t seed, uint32_t changes)
 {
 	const struct advfs5_cell_owner owner = { 1, 20, 3, 1 };
-	uint32_t i, k, n, len;
+	uint32_t i, k, n, len, type;
 	uint8_t *data;
 	bool fits;
 
@@ -323,11 +323,21 @@ edit5_cell(struct edit5_test *t, uint32_t seed, uint32_t changes)
 			if (fits)
 				EDIT5_CHECK(t, advfs5_cell_room(&t->cell) >=
 				    len);
-			t->recs[n].type = 100 + edit5_rnd(t, 5);
-			data = advfs5_cellrec_add(&t->cell, t->recs[n].type,
-			    len);
+			type = 100 + edit5_rnd(t, 5);
+			/* Behind the last one, or behind any */
+			k = edit5_rnd(t, n + 1);
+			if (edit5_rnd(t, 2) || k == n) {
+				data = advfs5_cellrec_add(&t->cell, type, len);
+			} else {
+				data = advfs5_cellrec_add_behind(&t->cell,
+				    edit5_rec(t, k), type, len);
+				for (n = k + 1, k = t->nr_recs; data && k > n;
+				    k--)
+					t->recs[k] = t->recs[k - 1];
+			}
 			EDIT5_CHECK(t, (data != NULL) == fits);
 			if (data) {
+				t->recs[n].type = type;
 				memset(t->recs[n].data, 0,
 				    sizeof(t->recs[n].data));
 				t->recs[n].len = len;
