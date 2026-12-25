@@ -169,9 +169,9 @@ tools(const char *path)
 	DB("block 128", 1, "volume 1 has 128 blocks");
 	DB("block 4x", 2, "not a block number");
 	DB("block 4 as bmt", 2, "version 5");
-	DB("ls", 2, "version 5");
+	DB("owner 4", 2, "version 5");
 	snprintf(cmd, sizeof(cmd), "-v 2 %s", path);
-	tool(__LINE__, ADVFSDB_PATH, cmd, "block 4", 2, "is volume 1");
+	tool(__LINE__, ADVFSDB_PATH, cmd, "block 4", 2, "volume 2 is not given");
 	snprintf(cmd, sizeof(cmd), "--rw %s", path);
 	tool(__LINE__, ADVFSDB_PATH, cmd, "block 4", 2, "are not for");
 	tool(__LINE__, ADVFSDB_PATH, "-v 0", path, 2, "from 1");

@@ -169,13 +169,13 @@ cmd_block(const advfs5_dev_t *v, const char *arg)
 }
 
 static int
-cmd_log(const advfs5_dev_t *v)
+cmd_log(const advfs5_dev_t *v, uint32_t nvol)
 {
 	advfs5_jrnl_t j;
 	bool ok;
 	int rc;
 
-	rc = advfs5_jrnl_load(&j, v, 1);
+	rc = advfs5_jrnl_load(&j, v, nvol);
 	if (rc != ADVFS_E_OK)
 		return fail("%s: %s", v->path, rc == ADVFS_E_NOENT ? "the log "
 		    "is on volume 1" : rc == ADVFS_E_NOMEM ? "out of memory" :
@@ -189,39 +189,122 @@ cmd_log(const advfs5_dev_t *v)
 }
 
 int
-v5_run(const char *path, uint32_t vd, const char *cmd, int argc, char **argv)
+v5_no_set(const char *cmd)
 {
-	advfs5_dev_t v;
-	int rc, ret;
+	(void)fail("\"%s\" is not about one fileset", cmd);
+	return EX_USE;
+}
 
-	rc = advfs5_vol_open(&v, path, false);
-	if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT)
+/* The commands for one volume.  -1 if cmd is none of them. */
+static int
+one_volume(const advfs5_dev_t *v, uint32_t nvol, const char *set, uint32_t vd,
+    const char *cmd, int argc, char **argv)
+{
+	const bool block = strcmp(cmd, "block") == 0 && argc == 1;
+	const bool log = strcmp(cmd, "log") == 0 && argc == 0;
+	uint32_t i;
+
+	if (set != NULL && (block || log))
+		return v5_no_set(cmd);
+	for (i = 0; vd != 0 && i < nvol && v[i].vd != vd; i++)
+		;
+	if (i == nvol) {
+		(void)fail("volume %" PRIu32 " is not given", vd);
 		return EX_USE;
-	if (v.in_use)
-		fprintf(stderr, "%s: the volume is in use, what is shown can "
-		    "be wrong\n", path);
-	if (v.newer)
-		fprintf(stderr, "%s: the volume has features that this program "
-		    "does not know, what is shown can be wrong\n", path);
-	if (strcmp(cmd, "header") == 0) {
-		ret = cmd_header(&v);
-	} else if (v.h == NULL) {
-		(void)fail("%s: there is no good header of version 5 (see "
-		    "the command \"header\"), or the volume has version 4 "
-		    "and its change to version 5 was interrupted", path);
-		ret = EX_USE;
-	} else if (vd != 0 && vd != v.vd) {
-		(void)fail("%s is volume %" PRIu32, path, v.vd);
-		ret = EX_USE;
-	} else if (strcmp(cmd, "block") == 0 && argc == 1) {
-		ret = cmd_block(&v, argv[0]);
-	} else if (strcmp(cmd, "log") == 0 && argc == 0) {
-		ret = cmd_log(&v);
-	} else {
-		(void)fail("%s has version 5 of the format: only \"header\", "
-		    "\"block <n>\" and \"log\" know it yet", path);
-		ret = EX_USE;
 	}
-	advfs5_vol_close(&v);
+	if (block)
+		return cmd_block(&v[i], argv[0]);
+	return log ? cmd_log(v, nvol) : -1;
+}
+
+/* Whether they belong to one filesystem, and no volume is there twice */
+static bool
+belong(const advfs5_dev_t *v, uint32_t nvol)
+{
+	uint32_t i, k;
+
+	for (i = 1; i < nvol; i++) {
+		if (memcmp(v[i].h->meta_uuid, v[0].h->meta_uuid,
+		    sizeof(v[0].h->meta_uuid)) != 0 ||
+		    v[i].blk_size != v[0].blk_size) {
+			(void)fail("%s and %s are volumes of different file "
+			    "systems", v[0].path, v[i].path);
+			return false;
+		}
+		for (k = 0; k < i; k++) {
+			if (v[k].vd != v[i].vd)
+				continue;
+			(void)fail("%s and %s are both volume %" PRIu32,
+			    v[k].path, v[i].path, v[i].vd);
+			return false;
+		}
+	}
+	return true;
+}
+
+/* False if there is no use in going on.  *n counts those that are open. */
+static bool
+open_all(advfs5_dev_t *v, uint32_t *n, char **paths, uint32_t npaths,
+    bool header)
+{
+	int rc;
+
+	for (*n = 0; *n < npaths; (*n)++) {
+		rc = advfs5_vol_open(&v[*n], paths[*n], false);
+		if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT)
+			return false;
+		if (v[*n].in_use)
+			fprintf(stderr, "%s: the volume is in use, what is "
+			    "shown can be wrong\n", paths[*n]);
+		if (v[*n].newer)
+			fprintf(stderr, "%s: the volume has features that "
+			    "this program does not know, what is shown can be "
+			    "wrong\n", paths[*n]);
+		if (v[*n].h == NULL && !header) {
+			(void)fail("%s: there is no good header of version 5 "
+			    "(see the command \"header\"), or the volume has "
+			    "version 4 and its change to version 5 was "
+			    "interrupted", paths[*n]);
+			(*n)++;
+			return false;
+		}
+	}
+	return header || belong(v, npaths);
+}
+
+int
+v5_run(char **paths, uint32_t npaths, const char *set, uint32_t vd,
+    const char *cmd, int argc, char **argv)
+{
+	const bool header = strcmp(cmd, "header") == 0;
+	advfs5_dev_t *v = calloc(npaths, sizeof(*v));
+	uint32_t n, i;
+	int ret = EX_USE;
+
+	if (v == NULL)
+		return fail("out of memory");
+	if (header && set != NULL) {
+		free(v);
+		return v5_no_set(cmd);
+	}
+	if (header && npaths > 1) {
+		(void)fail("\"header\" shows one volume");
+		free(v);
+		return EX_USE;
+	}
+	if (open_all(v, &n, paths, npaths, header)) {
+		ret = header ? cmd_header(&v[0]) :
+		    one_volume(v, n, set, vd, cmd, argc, argv);
+		if (ret < 0)
+			ret = v5_files(v, n, set, cmd, argc, argv);
+		if (ret < 0) {
+			(void)fail("%s has version 5 of the format, and "
+			    "\"%s\" does not know it yet", paths[0], cmd);
+			ret = EX_USE;
+		}
+	}
+	for (i = 0; i < n; i++)
+		advfs5_vol_close(&v[i]);
+	free(v);
 	return ret;
 }

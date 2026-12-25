@@ -7,7 +7,7 @@ override CFLAGS += -I../../include -I../../lib/advfs/include \
                    -I../../lib/userspace/include \
                    -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64
 PROG   = advfsdb
-SRCS   = main.c v5.c
+SRCS   = main.c v5.c v5files.c
 LIBA   = ../../lib/advfs/libadvfs.a
 LIBU   = ../../lib/userspace/libadvfs_userspace.a
 

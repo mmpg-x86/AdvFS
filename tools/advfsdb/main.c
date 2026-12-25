@@ -122,7 +122,7 @@ ntags(const struct db *db)
 	return db->dom.td_pages * ADVFS_TD_TAGS_PG;
 }
 
-static char
+char
 type_char(uint32_t mode)
 {
 	switch (mode & S_IFMT) {
@@ -137,7 +137,7 @@ type_char(uint32_t mode)
 	}
 }
 
-static const char *
+const char *
 type_name(uint32_t mode)
 {
 	switch (mode & S_IFMT) {
@@ -161,7 +161,7 @@ is_dir(const advfs_file_t *f)
 	return (f->attr.mode & S_IFMT) == S_IFDIR;
 }
 
-static void
+void
 print_time(const char *what, int64_t sec, int32_t nsec)
 {
 	time_t t = (time_t)sec;
@@ -2127,11 +2127,14 @@ usage(void)
 {
 	size_t i;
 
-	fprintf(stderr, "usage: advfsdb [-r] [-V volume]... [-v index] [--rw] "
-	    "<volume> <command> [args]\n"
+	fprintf(stderr, "usage: advfsdb [-r] [-V volume]... [-v index] "
+	    "[-f fileset] [--rw]\n"
+	    "               <volume> <command> [args]\n"
 	    "  -r         replay the journal in memory first\n"
 	    "  -V volume  another volume of the domain\n"
 	    "  -v index   the volume that block numbers are on (1)\n"
+	    "  -f fileset version 5 only: its name or \"#<number>\" (the "
+	    "first)\n"
 	    "  --rw       allow commands that write\n"
 	    "A file is a path or \"#<tag>\".  Commands:\n");
 	for (i = 0; i < ARRAY_LEN(cmds); i++)
@@ -2161,6 +2164,7 @@ int
 main(int argc, char *argv[])
 {
 	char *paths[ADVFS_MAX_VDI];
+	const char *set = NULL;
 	bool replay = false;
 	struct db db;
 	int npaths = 1, i, ret;
@@ -2182,6 +2186,8 @@ main(int argc, char *argv[])
 				(void)fail("volumes are numbered from 1");
 				return EX_USE;
 			}
+		} else if (strcmp(argv[i], "-f") == 0 && i + 1 < argc) {
+			set = argv[++i];
 		} else {
 			return usage();
 		}
@@ -2212,15 +2218,21 @@ main(int argc, char *argv[])
 	if (!advfs_io_posix_std())
 		return EX_USE;
 	if (strcmp(cmds[c].name, "header") == 0 || is_v5(paths[0])) {
-		if (replay || db.rw || npaths > 1) {
-			(void)fail("-r, -V and --rw are not for volumes of "
-			    "version 5 yet");
+		if (replay || db.rw) {
+			(void)fail("-r and --rw are not for volumes of version "
+			    "5: the log is always replayed in memory, and "
+			    "nothing is written yet");
 			return EX_USE;
 		}
-		ret = v5_run(paths[0], db.vd, cmds[c].name, db.argc, db.argv);
+		ret = v5_run(paths, (uint32_t)npaths, set, db.vd,
+		    cmds[c].name, db.argc, db.argv);
 		if (fflush(stdout) != 0 || ferror(stdout))
 			ret = fail("writing to stdout failed");
 		return ret;
+	}
+	if (set != NULL) {
+		(void)fail("-f is for version 5: here is only one fileset");
+		return EX_USE;
 	}
 	if (db.vd == 0)
 		db.vd = 1;

@@ -55,7 +55,9 @@ run(const char *prog, const char *args, const char *more)
 	FILE *p;
 	int st;
 
-	snprintf(cmd, sizeof(cmd), "%s %s %s %s 2>&1 </dev/null", prog, args, path, more);
+	/* From a terminal mkfs would ask, and wait */
+	snprintf(cmd, sizeof(cmd), "%s </dev/null %s %s %s 2>&1", prog, args,
+	    path, more);
 	p = popen(cmd, "r");
 	if (p == NULL)
 		return -1;
@@ -1012,6 +1014,54 @@ new_seq(void)
 	CHECK(pwrite(fd, p, bs, (off_t)((cells + 2U) * bs)) == (ssize_t)bs);
 }
 
+/* The contents of "tiny" move to the next cell, behind an attribute */
+static void
+tiny_later(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+	advfs5_cell_t *t = &c[C_TINY], *more = &c[C_ATTR2];
+	const uint8_t *data = find(t, ADVFS5_CR_DATA);
+	const uint32_t len = 8U + 16U, at = (uint32_t)(data - 8 - t->recs);
+	uint8_t part[24];
+
+	memcpy(part, t->recs + at, len);
+	memmove(t->recs + at, t->recs + at + len, sizeof(t->recs) - at - len);
+	memset(t->recs + sizeof(t->recs) - len, 0, len);
+	t->used = ADVFS_W16((uint16_t)(ADVFS_R16(t->used) - len));
+	t->next = ADVFS_W64(advfs5_cell_addr(1, 2, C_ATTR2));
+	*more = *t;
+	more->kind = ADVFS5_CELL_MORE;
+	more->place = ADVFS_W16(1);
+	more->next = 0;
+	more->used = ADVFS_W16((uint16_t)len);
+	memset(more->recs, 0, sizeof(more->recs));
+	memcpy(more->recs, part, len);
+	put(cells + 2U, c);
+}
+
+/* A record in a later cell that forbids to use the file */
+static void
+newer_later(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+	advfs5_cellrec_t *r = (void *)c[C_ATTR2].recs;
+
+	r = (void *)(c[C_ATTR2].recs + ADVFS_R16(c[C_ATTR2].used));
+	r->type = ADVFS_W16(77);
+	r->len = ADVFS_W16(8);
+	r->version = 1;
+	c[C_ATTR2].used = ADVFS_W16((uint16_t)(ADVFS_R16(c[C_ATTR2].used) +
+	    8U));
+	put(cells + 2U, c);
+}
+
+static void
+sets_hole(void)
+{
+	IN_FIXED(ADVFS5_FIXED_FILESETS, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[0].at = ADVFS_W64((uint64_t)ADVFS5_EXT_HOLE));
+}
+
 static const struct damage {
 	void		(*make)(void);
 	const char	*text;
@@ -1075,8 +1125,11 @@ static void
 keep(uint8_t *mem, bool restore)
 {
 	const uint64_t copy = ADVFS_R64(hdr.meta_copy);
+	/* The log can be behind the metadata */
+	const uint64_t log = ADVFS_R64(hdr.log_blk);
 	const struct { uint64_t at, n; } part[] = {
-		{ cells, 64U }, { new, NEW_BLKS }, { copy, 1 },
+		{ cells, log > cells && log - cells < 64U ? log - cells :
+		    64U }, { new, NEW_BLKS }, { copy, 1 },
 	};
 	size_t len;
 	uint32_t i;
@@ -1112,6 +1165,144 @@ damage(void)
 		}
 		keep(mem, true);
 	}
+	free(mem);
+	good(__LINE__);
+}
+
+/* ------------------------------------------------------------------ */
+/* advfsdb                                                            */
+/* ------------------------------------------------------------------ */
+
+#define DB(cmd, want, text)						\
+	expect(__LINE__, run(ADVFSDB_PATH, opts, cmd), want, text)
+
+static void
+show(void)
+{
+	const char *opts = "";
+	char twice[64];
+	uint8_t *mem = malloc((size_t)(64U + NEW_BLKS + 1U) * 65536U);
+	uint32_t i;
+
+	CHECK(mem != NULL);
+	if (mem == NULL)
+		return;
+	keep(mem, false);
+
+	DB("verify", 0, "3 files, 2 folders, 1 other, ");
+	DB("verify", 0, "\nverify: OK\n");
+	DB("volumes", 0, "  volume 1: in use, member 1, ");
+	DB("volumes", 0, "  held back ");
+	DB("volumes", 0, "  summary               2 blocks, ");
+	CHECK(strstr(out, "  free ") != NULL);
+	DB("fileset", 0, "Fileset 1 \"");
+	DB("fileset", 0, "  files        6\n");
+	DB("tag /attr", 0, "File 20, reuse ");
+	DB("tag /attr", 0, "Cell 1: volume 1 block 2 cell ");
+	DB("tag /attr", 0, "  record 6 (more of an attribute), version 1, ");
+
+	DB("ls", 0, "  tag=16      tree\n");
+	DB("ls /folder", 0, "  tag=17      again\n");
+	CHECK(strstr(out, "tree") == NULL);
+	DB("ls -l", 0, "-0644     2     0:0                5  tiny\n");
+	CHECK(strstr(out, "l0644     1     0:0                6  link\n") !=
+	    NULL);
+	DB("ls /tiny", 1, "not a directory");
+
+	DB("stat /tiny", 0, "Contents: in the cells\n");
+	DB("stat /tiny", 0, "  user.test = \"short\"\n");
+	DB("stat /link", 0, "Target: folder\n");
+	DB("stat /attr", 0, "  user.test = 0x000102030405");
+	CHECK(strstr(out, "f0f1f2f3\n") != NULL);
+	DB("stat /tree", 0, "  user.test = \"vvvv");
+	DB("stat '#16'", 0, "Extent map: 5 blocks, 5 pieces, 3 blocks of a "
+	    "tree\n  blocks 0-0: volume 1 blocks ");
+	CHECK(strstr(out, "\n  blocks 1-1: hole\n") != NULL);
+
+	DB("cat /folder/again", 0, "hello");
+	CHECK(strcmp(out, "hello") == 0);
+	DB("cat /folder/../tiny", 0, "hello");
+	DB("cat /tree | wc -c", 0, "");
+	CHECK(strtoul(out, NULL, 10) == 5U * bs - 100U);
+
+	DB("cat /tiny/x", 1, "a part of the path is not a folder");
+	DB("cat /nothing", 1, "not found\n");
+	DB("cat '#99'", 1, "there is no file 99");
+	DB("cat '#1x'", 1, "this is not a number");
+	DB("frag", 2, "does not know it yet");
+	opts = "-f '#1'";
+	DB("cat /tiny", 0, "hello");
+	DB("verify", 2, "is not about one fileset");
+	opts = "-f '#2'";
+	DB("ls", 1, "there is no fileset 2");
+	opts = "-f nothing";
+	DB("ls", 1, "there is no fileset nothing");
+	opts = "-r";
+	DB("ls", 2, "not for volumes of version 5");
+	opts = "-f homes";
+	DB("header", 2, "is not about one fileset");
+	opts = "-v 2";
+	DB("block 0", 2, "volume 2 is not given");
+	/* Twice the same one */
+	snprintf(twice, sizeof(twice), "-V %s", path);
+	opts = twice;
+	DB("ls", 2, "are both volume 1");
+	opts = "";
+
+	/* What is damaged is named, and the rest is shown */
+	attr_value();
+	DB("stat /tiny", 1, "  user.test = [ERR]  it has a wrong checksum\n");
+	DB("cat /tiny", 0, "hello");
+	keep(mem, true);
+	tiny_size();
+	DB("cat /tiny 2>&1 | tr -d '\\0'", 0, "1 blocks could not be read");
+	keep(mem, true);
+	attr_part();
+	DB("stat /attr", 1, "it has a part at a wrong place");
+	keep(mem, true);
+	tree_right();
+	DB("stat /tree", 1, "not complete: ");
+	DB("cat /tree 2>&1 | tr -d '\\0'", 0, "blocks could not be read");
+	keep(mem, true);
+	name_reuse();
+	DB("ls -l", 1, "(STALE: another file has the number)");
+	DB("cat /tiny", 1, "which does not exist any more");
+	keep(mem, true);
+	tiny_later();
+	DB("cat /tiny", 0, "hello");
+	CHECK(strcmp(out, "hello") == 0);
+	keep(mem, true);
+	newer_later();
+	DB("stat /attr", 1, "something that is not known");
+	keep(mem, true);
+	folder_size();
+	DB("ls /folder", 1, "  (1 damaged blocks or pieces)\n");
+	DB("cat /folder/nothing", 1, "but the folder is damaged");
+	keep(mem, true);
+	IN_CELL(C_LINK, ADVFS5_CR_FILE, advfs5_file_t, r->size = 0);
+	DB("stat '#18'", 1, "");
+	keep(mem, true);
+	sets_hole();
+	DB("fileset", 1, "it has a hole");
+	keep(mem, true);
+	name_file();
+	DB("ls -l", 1, "? (no file)");
+	keep(mem, true);
+	bad_reuse();
+	DB("cat /tiny", 1, "belongs to another file");
+	keep(mem, true);
+	leaked();
+	DB("verify", 0, "[LEAK]");
+	keep(mem, true);
+	name_twice();
+	DB("verify", 1, "\nverify: FAILED (");
+	keep(mem, true);
+	/* A block of a folder that is no block of a folder */
+	i = 0;
+	CHECK(pwrite(fd, &i, 4, (off_t)((new + B_FOLDER) * bs)) == 4);
+	DB("ls /folder", 1, "  (1 damaged blocks or pieces)\n");
+	DB("cat /folder/again", 1, "not found, but the folder is damaged");
+	keep(mem, true);
 	free(mem);
 	good(__LINE__);
 }
@@ -1372,6 +1563,7 @@ main(void)
 		CHECK(res.nfolder == 2 && res.nfile == 3 && res.nother == 1);
 		damage();
 		headers();
+		show();
 	}
 	(void)unlink(path);
 	printf("test_mkfs5: %d failed\n", nfail);
