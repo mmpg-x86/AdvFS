@@ -6,7 +6,7 @@
 #include "advfs/advfs_compat.h"
 #include "advfs/advfs_units.h"
 #include "advfs/ods_endian.h"
-#include "advfs/ods_validate.h"
+#include "advfs5_crc.h"
 #include "advfs5_hdr.h"
 
 /* Bytes in a file system end here, as file offsets in Linux do */
@@ -40,7 +40,7 @@ is_zero(const uint8_t *p, size_t len)
 void
 advfs5_hdr_seal(advfs5_hdr_t *h)
 {
-	h->crc32c = ADVFS_W32(advfs_crc32c(h, offsetof(advfs5_hdr_t, crc32c)));
+	h->crc32c = ADVFS_W32(advfs5_crc32c(h, offsetof(advfs5_hdr_t, crc32c)));
 }
 
 unsigned int
@@ -66,7 +66,7 @@ advfs5_hdr_check(const advfs5_hdr_t *h, uint64_t pos)
 	if (ADVFS_R32(h->magic) != ADVFS_MAGIC_V5)
 		return ADVFS5_HDR_NONE;
 	if (ADVFS_R32(h->crc32c) !=
-	    advfs_crc32c(h, offsetof(advfs5_hdr_t, crc32c)))
+	    advfs5_crc32c(h, offsetof(advfs5_hdr_t, crc32c)))
 		return ADVFS5_HDR_CRC;
 	if (ADVFS_R32(h->layout_rev) != ADVFS5_LAYOUT_REV)
 		return ADVFS5_HDR_REV;
