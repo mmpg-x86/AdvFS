@@ -53,6 +53,9 @@ charge(struct one *o, bool limits, int64_t more, uint64_t now, uint64_t grace)
 	if (more < 0 && o->use < -(uint64_t)more) {
 		o->use = 0;
 		state = ADVFS5_QUOTA_WRONG;
+	} else if (more > 0 && o->use > ~(uint64_t)0 - (uint64_t)more) {
+		o->use = ~(uint64_t)0;
+		state = ADVFS5_QUOTA_WRONG;
 	} else {
 		o->use += (uint64_t)more;
 	}

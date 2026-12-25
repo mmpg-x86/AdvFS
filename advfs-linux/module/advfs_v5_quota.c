@@ -195,7 +195,7 @@ static int charge_id(struct v5_txn *t, struct v5_quota *q, uint32_t id,
 		break;
 	case ADVFS5_QUOTA_WRONG:
 		/* No reason to keep a file from being deleted */
-		advfs_corrupt(sb, "file %llu of fileset %llu: the use of id %u was too small, turn quotas off and on\n",
+		advfs_corrupt(sb, "file %llu of fileset %llu: the use of id %u was wrong, turn quotas off and on\n",
 		    owner->file, owner->fileset, id);
 		break;
 	}

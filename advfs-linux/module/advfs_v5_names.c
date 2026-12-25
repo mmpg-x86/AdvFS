@@ -1556,6 +1556,8 @@ int advfs_v5_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
 		    (f & FS_DIRSYNC_FL ? ADVFS5_FL_DIRSYNC : 0) |
 		    (f & FS_PROJINHERIT_FL ? ADVFS5_FL_PROJINHERIT : 0) |
 		    (f & FS_NODUMP_FL ? ADVFS5_FL_NODUMP : 0) };
+	struct timespec64 old;
+	int err;
 
 	if (advfs_v5_read_only(inode))
 		return -EROFS;
@@ -1566,8 +1568,12 @@ int advfs_v5_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
 	/* The new project need not have room for them */
 	if (a.project != V5_I(inode)->project)
 		advfs_v5_cut_ahead(inode);
+	old = inode_get_ctime(inode);
 	a.now = inode_set_ctime_current(inode);
-	return advfs_v5_run(inode->i_sb, flags_txn, flags_done, &a);
+	err = advfs_v5_run_flush(inode->i_sb, flags_txn, flags_done, &a);
+	if (err)
+		inode_set_ctime_to_ts(inode, old);
+	return err;
 }
 
 const struct inode_operations advfs_v5_dir_iops = {

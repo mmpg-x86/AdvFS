@@ -16,7 +16,7 @@
 enum advfs5_quota_state {
 	ADVFS5_QUOTA_OK,
 	ADVFS5_QUOTA_OVER,	/* more, and that is over a limit */
-	ADVFS5_QUOTA_WRONG,	/* less than nothing. It is 0 now. */
+	ADVFS5_QUOTA_WRONG,	/* less than nothing, or too much */
 };
 
 /* Grace times in seconds, never 0 */
