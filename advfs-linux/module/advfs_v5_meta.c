@@ -268,11 +268,11 @@ int advfs_v5_lookup(struct super_block *sb, struct v5_map *map, uint64_t blk,
 	return err;
 }
 
-struct buffer_head *advfs_v5_map_bread(struct super_block *sb,
+static struct buffer_head *v5_map_bread(struct super_block *sb,
     struct v5_map *map, const struct advfs5_blk_owner *owner)
 {
 	struct advfs5_extent x;
-	int err = advfs_v5_lookup(sb, map, owner->pos, &x);
+	int err = v5_find_piece(sb, map, owner->pos, &x);
 
 	if (err)
 		return ERR_PTR(err);
@@ -283,6 +283,22 @@ struct buffer_head *advfs_v5_map_bread(struct super_block *sb,
 	}
 	return advfs_v5_bread(sb, advfs5_addr(x.vd, x.blk + owner->pos - x.off),
 	    owner);
+}
+
+struct buffer_head *advfs_v5_map_bread(struct super_block *sb,
+    struct v5_map *map, const struct advfs5_blk_owner *owner)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct buffer_head *bh;
+	int idx = srcu_read_lock(&vs->vol_srcu);
+
+	/* A block of metadata that is in use only gets another place when a volume
+	 * is removed, and then the old one need not have the last contents */
+	down_read(&map->sem);
+	bh = v5_map_bread(sb, map, owner);
+	up_read(&map->sem);
+	srcu_read_unlock(&vs->vol_srcu, idx);
+	return bh;
 }
 
 /* ------------------------------------------------------------------ */

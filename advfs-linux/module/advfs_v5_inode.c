@@ -851,6 +851,7 @@ static struct inode *v5_iget(struct super_block *sb, struct v5_set *set,
     uint64_t file, uint32_t reuse, bool any_reuse, enum v5_from from)
 {
 	struct v5_key key = { .set = set, .file = file };
+	const unsigned int moved = smp_load_acquire(&V5_SB(sb)->moved);
 	struct inode *inode;
 	uint32_t now;
 	int err;
@@ -873,8 +874,10 @@ static struct inode *v5_iget(struct super_block *sb, struct v5_set *set,
 	if (!advfs_inode_is_new(inode))
 		return inode;
 	/* It can have been deleted while this waited for the end of the old
-	 * inode. From here on nobody can do that. */
-	err = from == V5_HANDLE ? v5_look(sb, &key, reuse, false, &now) : 0;
+	 * inode, or its cells have got another place. From here on nobody can do
+	 * that. */
+	err = from == V5_HANDLE || READ_ONCE(V5_SB(sb)->moved) != moved ?
+	    v5_look(sb, &key, reuse, any_reuse, &now) : 0;
 	V5_I(inode)->cell = key.cell;
 	inode->i_generation = now;
 	if (!err)

@@ -542,6 +542,7 @@ struct find {
 	uint32_t	look;		/* a run of that many is a good one */
 	bool		data;		/* at the goal, one block is enough */
 	bool		tree;		/* for blocks of a tree */
+	bool		whole;		/* less than want is of no use */
 	uint32_t	*found;		/* how many there are, or NULL */
 };
 
@@ -583,7 +584,8 @@ static uint32_t find_on(struct v5_txn *t, uint32_t vd, uint64_t goal,
 		first = from;
 	}
 	/* Near the goal, a good run or else the longest one */
-	for (i = 0; !len && !t->err && i < min(areas, FIND_AREAS); i++) {
+	for (i = 0; !len && !t->err && i < (f->whole ? areas :
+	    min(areas, FIND_AREAS)); i++) {
 		uint32_t longest;
 
 		if (i >= FIND_NEAR && best >= max(f->want, f->look))
@@ -619,7 +621,7 @@ static uint32_t find_on(struct v5_txn *t, uint32_t vd, uint64_t goal,
 	if (f->found)
 		*f->found = len;
 	len = min(len, want);
-	if (!len || t->err)
+	if (!len || t->err || (f->whole && len < f->want))
 		return 0;
 	*blk = area * bits + first;
 	x = (struct advfs5_extent){ .vd = vd, .blk = *blk, .len = len };
@@ -710,8 +712,18 @@ uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t *vd, uint64_t goal,
 	return find_run(t, vd, goal, &f, false, blk);
 }
 
-/* The same for the data of a file. The blocks at the goal are the best ones, also if
- * there are only a few. Otherwise a run with room for more is better, as nobody
+/* All of them in one run, on any volume, which *vd becomes */
+int advfs_v5_alloc_whole(struct v5_txn *t, uint32_t *vd, uint32_t want,
+    uint64_t *blk)
+{
+	const struct find f = { .want = want, .look = want, .whole = true };
+
+	*vd = 0;
+	return find_run(t, vd, 0, &f, false, blk) ? 0 : advfs_v5_txn_err(t);
+}
+
+/* Up to want blocks for the data of a file. Those at the goal are the best ones, also
+ * if there are only a few. Otherwise a run with room for more is better, as nobody
  * knows how long the file gets. More blocks than want are only taken if they are in
  * the same run. */
 uint32_t advfs_v5_alloc_data(struct v5_txn *t, uint32_t *vd, uint64_t goal,
@@ -1338,6 +1350,153 @@ struct txn_map *advfs_v5_txn_map(struct v5_txn *t, struct v5_map *map,
 	return m;
 }
 
+/* ------------------------------------------------------------------ */
+/* Another place for blocks of metadata                               */
+/* ------------------------------------------------------------------ */
+
+/* A block to look at it, like advfs_v5_txn_peek() */
+static const void *peek_at(struct v5_txn *t, uint64_t addr,
+    const struct advfs5_blk_owner *owner, struct buffer_head **bh)
+{
+	int i;
+
+	*bh = NULL;
+	if (t->err)
+		return NULL;
+	i = txn_find(t, advfs5_addr_vd(addr), advfs5_addr_blk(addr));
+	if (i >= 0)
+		return txn_found(t, i, addr, owner);
+	*bh = advfs_v5_bread(t->sb, addr, owner);
+	if (IS_ERR(*bh)) {
+		advfs_v5_txn_fail(t, PTR_ERR(*bh));
+		*bh = NULL;
+		return NULL;
+	}
+	return (*bh)->b_data;
+}
+
+/* The contents of a block of metadata go to one that was allocated. The caller
+ * changes what refers to it, and frees the old one. */
+int advfs_v5_txn_move_blk(struct v5_txn *t, uint64_t from, uint64_t to,
+    const struct advfs5_blk_owner *owner)
+{
+	const int i = txn_find(t, advfs5_addr_vd(to), advfs5_addr_blk(to));
+	const size_t head = sizeof(advfs5_blk_t);
+	struct buffer_head *bh;
+	const void *old = peek_at(t, from, owner, &bh);
+	void *new = NULL;
+
+	if (old)
+		new = i < 0 ? advfs_v5_init_blk(t, to, owner) : t->data[i];
+
+	if (new)
+		memcpy(new + head, old + head, V5_SB(t->sb)->blk_size - head);
+	brelse(bh);
+	return t->err;
+}
+
+static advfs5_tree_t *tree_head(void *blk)
+{
+	return blk + sizeof(advfs5_blk_t);
+}
+
+/* Go down one level of a tree. The number of the entry with key, or -1. */
+static int tree_down(struct txn_map *m, uint64_t addr, uint64_t key,
+    struct advfs5_tree_want *want, uint64_t *child)
+{
+	struct buffer_head *bh;
+	const void *blk = peek_at(m->t, addr, &m->map->owner, &bh);
+	int entry = -1;
+
+	if (blk && advfs5_tree_fits(blk, want) != ADVFS5_TREE_OK) {
+		txn_corrupt(m->t, "a block of a tree does not fit",
+		    advfs5_addr_vd(addr), advfs5_addr_blk(addr));
+	} else if (blk && want->level) {
+		entry = advfs5_tree_find(blk, key);
+		*child = advfs5_tree_child(blk, entry, want);
+	}
+	brelse(bh);
+	return entry;
+}
+
+/* The left neighbour of a block of the tree gets another right one */
+static void tree_set_right(struct txn_map *m, uint32_t level, uint64_t first,
+    uint64_t right)
+{
+	struct advfs5_tree_want want = { .level = m->m.height - 1,
+		.end = ~0ULL };
+	uint64_t addr = m->m.root;
+	void *blk;
+
+	while (want.level > level && !m->t->err)
+		tree_down(m, addr, first - 1, &want, &addr);
+	blk = txn_get(m->t, addr, &m->map->owner);
+	if (blk && advfs5_tree_fits(blk, &want) != ADVFS5_TREE_OK)
+		txn_corrupt(m->t, "a block of a tree does not fit",
+		    advfs5_addr_vd(addr), advfs5_addr_blk(addr));
+	else if (blk)
+		tree_head(blk)->right = ADVFS_W64(right);
+}
+
+/*
+ * Blocks of the tree that are on volume vd get another place, as far as they are on the
+ * way to the piece with *pos. Then *pos is where the next leaf begins, or all ones.
+ * moved is set if there was one.
+ */
+int advfs_v5_map_move_tree(struct txn_map *m, uint32_t vd, uint64_t *pos,
+    bool *moved)
+{
+	struct advfs5_tree_want want = { .level = m->m.height - 1,
+		.end = ~0ULL };
+	struct v5_txn *t = m->t;
+	uint64_t addr = m->m.root, parent = 0, new;
+	int entry = 0;
+
+	if (!m->m.height) {
+		*pos = ~0ULL;
+		return t->err;
+	}
+	for (;;) {
+		struct advfs5_tree_want here = want;
+		uint64_t child;
+		int next;
+
+		next = tree_down(m, addr, *pos, &want, &child);
+		if (t->err)
+			return t->err;
+		if (advfs5_addr_vd(addr) == vd) {
+			if (!map_alloc(m, &new))
+				return t->err;
+			if (advfs_v5_txn_move_blk(t, addr, new, &m->map->owner))
+				return t->err;
+			if (parent) {
+				void *up = txn_get(t, parent, &m->map->owner);
+				advfs5_extent_t *e;
+
+				if (!up)
+					return t->err;
+				e = (advfs5_extent_t *)(tree_head(up) + 1);
+				e[entry].at = ADVFS_W64(new);
+			} else {
+				m->m.root = new;
+			}
+			if (here.first)
+				tree_set_right(m, here.level, here.first, new);
+			if (!map_free(m, addr))
+				return t->err;
+			addr = new;
+			*moved = true;
+		}
+		if (!here.level) {
+			*pos = here.end;
+			return t->err;
+		}
+		parent = addr;
+		entry = next;
+		addr = child;
+	}
+}
+
 static int map_state(struct txn_map *m, enum advfs5_map_state state)
 {
 	switch (state) {
@@ -1697,17 +1856,17 @@ void advfs_v5_txn_size(struct v5_txn *t, uint64_t *size, uint64_t new_size)
 /* Growing                                                            */
 /* ------------------------------------------------------------------ */
 
-/* Add blocks without contents to the cell file or to a file directory. The
- * first cell of the file has its size. The blocks are on the volume only, if that is
- * not 0. */
-static int grow_file(struct super_block *sb, struct v5_map *map, uint64_t cell,
+/* Add blocks without contents to the cell file or to a file directory, and end the
+ * transaction. The first cell of the file has its size. The blocks are on the volume
+ * only, if that is not 0. */
+static int grow_file(struct v5_txn *t, struct v5_map *map, uint64_t cell,
     const struct advfs5_cell_owner *owner, uint32_t only, uint32_t magic,
     uint64_t *blks, bool keep)
 {
+	struct super_block *sb = t->sb;
 	struct v5_sb *vs = V5_SB(sb);
 	struct advfs5_blk_owner blk = { .file = owner->file,
 		.reuse = owner->reuse };
-	struct v5_txn *t = txn_begin(sb);
 	struct txn_map *m = advfs_v5_txn_map(t, map, cell, owner);
 	struct find f = {};
 	struct advfs5_extent x = { .vd = only };
@@ -1757,18 +1916,23 @@ static int txn_grow(struct super_block *sb, uint32_t cells, struct v5_set *set,
     bool keep)
 {
 	struct advfs5_cell_owner owner = {};
+	/* What is used below can change until then, if a volume is removed */
+	struct v5_txn *t = txn_begin(sb);
 
 	if (cells) {
-		struct v5_vol *vol = V5_SB(sb)->vol[cells];
+		struct v5_vol *vol = advfs_v5_vol_in_use(V5_SB(sb), cells);
 
+		/* Then somebody looks for a cell again, on another one */
+		if (!vol)
+			return txn_end(t, 0, NULL, NULL);
 		owner.file = ADVFS5_FIXED_FILE(cells, ADVFS5_FIXED_CELLS);
-		return grow_file(sb, &vol->cells, advfs5_cell_addr(cells,
+		return grow_file(t, &vol->cells, advfs5_cell_addr(cells,
 		    ADVFS5_FIXED_BLK, ADVFS5_FIXED_CELLS), &owner, cells,
 		    ADVFS5_BLK_CELLS, &vol->cell_blks, keep);
 	}
 	owner.file = ADVFS5_DIRECTORY_FILE(set->num);
 	owner.reuse = set->reuse;
-	return grow_file(sb, &set->dir, set->cell, &owner, 0, ADVFS5_BLK_FILES,
+	return grow_file(t, &set->dir, set->cell, &owner, 0, ADVFS5_BLK_FILES,
 	    &set->dir_blks, keep);
 }
 

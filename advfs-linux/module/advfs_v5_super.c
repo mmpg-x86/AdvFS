@@ -85,6 +85,11 @@ int advfs_v5_take_volume(struct super_block *sb, struct block_device *bdev,
 	 * buffers of an earlier mount, and the marks that they are checked. */
 	sync_blockdev(bdev);
 	invalidate_bdev(bdev);
+	vol->path = kstrdup(name, GFP_KERNEL);
+	if (!vol->path) {
+		kfree(vol);
+		return -ENOMEM;
+	}
 	vol->bdev = bdev;
 	vol->file = file;
 	vol->vd = vd;
@@ -478,29 +483,31 @@ static struct v5_set *v5_load_set(struct super_block *sb, uint32_t num,
 	return ERR_PTR(err);
 }
 
-/* The next number of a fileset in use, from *num on. -ENOENT if there is
- * none. */
-static int v5_next_set(struct super_block *sb, uint64_t *num, uint64_t *cell,
-    uint32_t *reuse)
+/* The next number in use in a file directory with blks blocks, from *num on and up
+ * to last. -ENOENT if there is none. */
+int advfs_v5_next_num(struct super_block *sb, struct v5_map *dir,
+    uint64_t dir_file, uint32_t dir_reuse, uint64_t blks, uint64_t last,
+    uint64_t *num, uint64_t *cell, uint32_t *reuse)
 {
 	struct v5_sb *vs = V5_SB(sb);
+	const uint64_t begin = *num;
 	const uint32_t per = advfs5_per_blk(vs->blk_size,
 	    sizeof(advfs5_filenum_t));
 
-	for (; *num <= ADVFS5_MAX_FILESET; (*num)++) {
+	for (; *num <= last; (*num)++) {
 		struct advfs5_extent x;
 		uint32_t entry;
 		uint64_t blk;
 		int err;
 
 		blk = advfs5_filenum_blk(vs->blk_size, *num, &entry);
-		if (blk >= vs->set_blks)
+		if (blk >= blks)
 			break;
-		if (!entry || *num == 1) {
+		if (!entry || *num == begin) {
 			cond_resched();
 			if (fatal_signal_pending(current))
 				return -EINTR;
-			err = advfs_v5_lookup(sb, &vs->set_dir, blk, &x);
+			err = advfs_v5_lookup(sb, dir, blk, &x);
 			if (err)
 				return err;
 			if (!x.vd) {
@@ -509,13 +516,22 @@ static int v5_next_set(struct super_block *sb, uint64_t *num, uint64_t *cell,
 				continue;
 			}
 		}
-		err = advfs_v5_file_lookup(sb, &vs->set_dir,
-		    ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_FILESETS), 0, *num, cell,
-		    reuse);
+		err = advfs_v5_file_lookup(sb, dir, dir_file, dir_reuse, *num,
+		    cell, reuse);
 		if (err != -ENOENT)
 			return err;
 	}
 	return -ENOENT;
+}
+
+static int v5_next_set(struct super_block *sb, uint64_t *num, uint64_t *cell,
+    uint32_t *reuse)
+{
+	struct v5_sb *vs = V5_SB(sb);
+
+	return advfs_v5_next_num(sb, &vs->set_dir, ADVFS5_FIXED_FILE(1,
+	    ADVFS5_FIXED_FILESETS), 0, vs->set_blks, ADVFS5_MAX_FILESET, num,
+	    cell, reuse);
 }
 
 /* A fileset that was loaded is kept, or the one that is there already is used in
@@ -1434,6 +1450,8 @@ void advfs_v5_put_volume(struct super_block *sb, struct v5_vol *vol)
 	if (vol->file)
 		advfs_close_volume(sb, vol->file);
 	vol->file = NULL;
+	kfree(vol->path);
+	vol->path = NULL;
 }
 
 void advfs_v5_kill_sb(struct super_block *sb)

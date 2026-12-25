@@ -400,6 +400,116 @@ static int put_blks(struct v5_txn *t, const struct v5_attr *attr,
 	return n;
 }
 
+/* ------------------------------------------------------------------ */
+/* Another place for the values                                       */
+/* ------------------------------------------------------------------ */
+
+/* An entry of a list of blocks, and where it is */
+struct entry {
+	struct at		at;
+	uint32_t		off;	/* in the cell */
+	advfs5_extent_t		e;
+};
+
+/* These blocks of a value go to another volume, in one piece as before, so that the
+ * list stays as long as it is */
+static int move_piece(struct v5_txn *t, struct inode *inode,
+    const struct entry *en, const struct advfs5_extent *x)
+{
+	struct super_block *sb = advfs_v5_txn_sb(t);
+	const uint32_t size = V5_SB(sb)->blk_size;
+	struct buffer_head *bh;
+	advfs5_cell_t *c;
+	uint32_t vd, i;
+	uint64_t blk;
+	int err;
+
+	err = advfs_v5_alloc_whole(t, &vd, x->len, &blk);
+	if (err)
+		return err;
+	for (i = 0; i < x->len; i++) {
+		bh = advfs_v5_bread_raw(sb, x->vd, x->blk + i);
+		if (IS_ERR(bh))
+			return PTR_ERR(bh);
+		err = write_value(sb, vd, blk + i, bh->b_data, size);
+		brelse(bh);
+		if (err)
+			return err;
+	}
+	c = get_cell(t, inode, &en->at);
+	if (!c)
+		return -EIO;
+	((advfs5_extent_t *)((uint8_t *)c + en->off))->at =
+	    ADVFS_W64(advfs5_addr(vd, blk));
+	return advfs_v5_free(t, x->vd, x->blk, x->len, false);
+}
+
+/*
+ * The values of attributes get another place, as far as they are on volume vd. more is
+ * set if another transaction has to go on. The caller has attr_sem.
+ */
+int advfs_v5_move_values(struct v5_txn *t, struct inode *inode, uint32_t vd,
+    bool *more)
+{
+	const uint32_t size = V5_SB(advfs_v5_txn_sb(t))->blk_size;
+	struct at at = { .addr = V5_I(inode)->cell };
+	const advfs5_cellrec_t *r;
+	struct entry last = {};
+	advfs5_cell_t *c;
+	bool open = false;
+	int err = 0;
+
+	*more = false;
+	c = kmalloc(sizeof(*c), GFP_NOFS);
+	if (!c)
+		return -ENOMEM;
+	for (; at.addr && !err; at.addr = ADVFS_R64(c->next), at.place++) {
+		if (read_cell(t, inode, &at, c)) {
+			err = -EIO;
+			break;
+		}
+		for (r = NULL; !err && (r = advfs5_cellrec_next(c, r));) {
+			const advfs5_attr_t *a = (const void *)(r + 1);
+			const advfs5_extent_t *e;
+			uint32_t head, i, n;
+
+			if (rec_type(r) == ADVFS5_CR_ATTR) {
+				open = false;
+				if (!(ADVFS_R16(a->flags) & ADVFS5_ATTR_BLKS))
+					continue;
+				head = sizeof(*a) + ALIGN(a->name_len, 8);
+			} else if (rec_type(r) == ADVFS5_CR_ATTR_MORE && open) {
+				head = sizeof(advfs5_part_t);
+			} else {
+				continue;
+			}
+			e = (const void *)(r + 1) + head;
+			n = (rec_len(r) - head) / sizeof(*e);
+			for (i = 0; i < n && !err; i++, e++) {
+				struct advfs5_extent x = {};
+
+				/* See free_value() */
+				if (open && (!advfs5_extent_get(&last.e,
+				    ADVFS_R64(e->off), size, &x) || !x.vd ||
+				    x.off + x.len > VALUE_BLKS)) {
+					err = -EUCLEAN;
+				} else if (open && x.vd == vd) {
+					*more = advfs_v5_txn_half_full(t);
+					err = *more ? 1 : move_piece(t, inode,
+					    &last, &x);
+				}
+				open = e->at;
+				last = (struct entry){ .at = at, .e = *e,
+					.off = (const uint8_t *)e -
+					    (const uint8_t *)c };
+			}
+		}
+		cond_resched();
+	}
+	kfree(c);
+	return min(err, 0);
+}
+
 /* The room in a cell for an attribute */
 static uint32_t room_in(const advfs5_cell_t *c, uint32_t place)
 {

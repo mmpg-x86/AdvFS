@@ -54,6 +54,7 @@ struct v5_vol {
 	uint32_t		state;		/* ADVFS5_VOL_, changed in a
 						 * transaction */
 	struct list_head	old;		/* see old_vols of v5_sb */
+	char			*path;
 	struct buffer_head	*fixed;		/* the block with the fixed cells
 						 * or its copy */
 	struct v5_map		cells;		/* of the cell file */
@@ -150,6 +151,8 @@ struct v5_sb {
 	bool			unknown;	/* records in fixed cells */
 	bool			vols_adding;	/* the table has volumes that
 						 * were not added after all */
+	unsigned int		moved;		/* cells that have got another
+						 * place because of that */
 	struct srcu_struct	vol_srcu;	/* for looking at a volume without
 						 * a transaction */
 	struct mutex		vols_lock;	/* one change of the volumes at a
@@ -329,6 +332,8 @@ uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t *vd, uint64_t goal,
 uint32_t advfs_v5_data_vol(const struct v5_sb *vs, uint64_t file, uint64_t part);
 uint32_t advfs_v5_alloc_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
     uint32_t want, uint32_t look, uint64_t *blk, uint32_t *found);
+int advfs_v5_alloc_whole(struct v5_txn *t, uint32_t *vd, uint32_t want,
+    uint64_t *blk);
 uint32_t advfs_v5_alloc_data(struct v5_txn *t, uint32_t *vd, uint64_t goal,
     uint32_t want, uint32_t more, uint64_t *blk);
 int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
@@ -367,6 +372,10 @@ int advfs_v5_map_cut(struct txn_map *m, uint64_t end,
     struct advfs5_extent *gone);
 bool advfs_v5_map_last(struct txn_map *m, struct advfs5_extent *x);
 int64_t advfs_v5_map_done(struct txn_map *m, int64_t blks);
+int advfs_v5_map_move_tree(struct txn_map *m, uint32_t vd, uint64_t *pos,
+    bool *moved);
+int advfs_v5_txn_move_blk(struct v5_txn *t, uint64_t from, uint64_t to,
+    const struct advfs5_blk_owner *owner);
 
 /* The record in the first cell of a file, to change it, and what the inode has
  * for it. The file is new or gone, or has more or fewer blocks: this counts for
@@ -405,6 +414,9 @@ void advfs_v5_put_volume(struct super_block *sb, struct v5_vol *vol);
 struct v5_set *advfs_v5_mounted_set(struct super_block *sb, uint32_t num,
     uint32_t reuse);
 struct v5_set *advfs_v5_get_set(struct super_block *sb, uint64_t num);
+int advfs_v5_next_num(struct super_block *sb, struct v5_map *dir,
+    uint64_t dir_file, uint32_t dir_reuse, uint64_t blks, uint64_t last,
+    uint64_t *num, uint64_t *cell, uint32_t *reuse);
 
 /* advfs_v5_volume.c */
 int advfs_v5_finish_volumes(struct super_block *sb);
@@ -528,6 +540,8 @@ int advfs_v5_free_values(struct v5_txn *t, struct v5_values *v,
 /* Free cells from the end of the chain, but never the first one. more is set if
  * another transaction has to go on. */
 int advfs_v5_cut_cells(struct v5_txn *t, struct inode *inode, bool only_empty,
+    bool *more);
+int advfs_v5_move_values(struct v5_txn *t, struct inode *inode, uint32_t vd,
     bool *more);
 /* Put the attributes of a new file into a list */
 int advfs_v5_new_acl(struct v5_attr **list, struct posix_acl *acl, int type);
