@@ -3143,9 +3143,10 @@ discards(void)
 {
 	char name[] = "/tmp/test_mkfs5.XXXXXX", cmd[1024];
 	const int f = mkstemp(name);
-	uint64_t pos[3] = { ADVFS5_HDR_POS, ADVFS5_HDR_NEAR_POS, 0 };
+	/* The last one is where the metadata of version 4 starts */
+	uint64_t pos[4] = { ADVFS5_HDR_POS, ADVFS5_HDR_NEAR_POS, 0, 262144 };
 	uint64_t range[2] = { 0 };
-	uint32_t i, k, n, done = 0, before[3] = { 0 }, after[3] = { 0 };
+	uint32_t i, k, n, done = 0, before[4] = { 0 }, after[4] = { 0 };
 	bool safe = false, zero;
 
 	CHECK(f >= 0);
@@ -3169,7 +3170,7 @@ discards(void)
 		zero = wr[i].len > 0;
 		for (k = 0; zero && k < (uint64_t)wr[i].len; k++)
 			zero = wr[i].data[k] == 0;
-		for (k = 0; k < 3U && zero; k++)
+		for (k = 0; k < 4U && zero; k++)
 			if (wr[i].off == (int64_t)pos[k])
 				(done > 0 ? after : before)[k]++;
 		CHECK(done > 0 || zero || safe);
@@ -3177,7 +3178,7 @@ discards(void)
 		free(wr[i].old);
 	}
 	CHECK(done == 1);
-	for (k = 0; k < 3U; k++)
+	for (k = 0; k < 4U; k++)
 		CHECK(before[k] == 1 && after[k] > 0);
 	(void)close(f);
 	(void)unlink(name);
@@ -3214,7 +3215,7 @@ old_disk(void)
 
 	/* As long as the old metadata of version 4 is there, all behind it is
 	 * as it was, and later nobody can take it for version 4 */
-	for (k = 62; k < 92U; k++) {
+	for (k = 30; k < 92U; k += k == 40U ? 22U : 1U) {
 		resize(64U * MIB);
 		MKFS("", 0, "");
 		CHECK(pread(fd, old, MIB, (off_t)v4_meta) == (ssize_t)MIB);
@@ -3223,8 +3224,8 @@ old_disk(void)
 		rc = run(cmd, "-F -x v5", "");
 		CHECK(rc == 99);
 		CHECK(pread(fd, now, MIB, (off_t)v4_meta) == (ssize_t)MIB);
-		CHECK(memcmp(old, now, 8192) != 0 ? k > 65U :
-		    k <= 65U && memcmp(old, now, MIB) == 0);
+		CHECK(memcmp(old, now, 8192) != 0 ? k > 33U :
+		    k <= 33U && memcmp(old, now, MIB) == 0);
 	}
 }
 

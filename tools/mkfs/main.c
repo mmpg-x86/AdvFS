@@ -1687,9 +1687,12 @@ wipe_signatures(advfs_io_ops_t *io, int fd, uint64_t blk_cnt, bool discard)
 	int err;
 
 	/* A power cut in the middle of it may not leave a header without its
-	 * metadata.  The blocks need not read as zeros after it, so all else is
-	 * the same. */
-	if (discard && wipe_headers(io, old, end) != 0)
+	 * metadata, or the page that fsck makes a superblock of version 4 from.
+	 * The blocks need not read as zeros after it, so all else is the
+	 * same. */
+	if (discard && (wipe_headers(io, old, end) != 0 ||
+	    wipe(io, MSFS_RESERVED_BLKS, MSFS_RESERVED_BLKS + 1U) != 0 ||
+	    flush(io) != 0))
 		return -1;
 	err = discard ? advfs_io_posix_discard(fd, 0, end) : 0;
 	if (err != 0 && err != ENOTSUP)
