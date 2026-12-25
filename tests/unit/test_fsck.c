@@ -1280,7 +1280,8 @@ test_cut_shared(void)
 		CHECK(make_shared("d.img", k));
 		CHECK(sh("cp d.img good.img") == 0);
 		CHECK(sh("rm -rf q0 && mkdir q0") == 0 &&
-		    fsck("-S q0 d.img") == 0);
+		    fsck("-S q0 d.img") == 4);
+		CHECK(strstr(out, "errors in the volume") != NULL);
 		CHECK(fsck("-y good.img") == 1);
 		CHECK(strstr(out, "have another owner") != NULL);
 		CHECK(fsck("--strict good.img") == 0);
@@ -1788,7 +1789,7 @@ test_skip(void)
 	layout = L_FULL;
 	CHECK(make_skip("k.img", S_MOVED, 0, 0));
 	CHECK(sh("rm -rf k0 && mkdir k0") == 0 &&
-	    fsck("-S k0 k.img") == 0);
+	    fsck("-S k0 k.img") == 4);
 	CHECK(sh("cp k.img w.img") == 0);
 	CHECK(fsck("-p k.img") == 4);
 	CHECK(strstr(out, "has other blocks for page 1 than") != NULL);

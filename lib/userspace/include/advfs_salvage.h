@@ -49,10 +49,12 @@ typedef struct advfs_src_ops {
 	/* The first slot of a tag directory page is in use, too, but not that
 	 * of tag 0 */
 	bool	first_slot;
-	/* Calls fn for each file whose map leaves out a part.  False if that
-	 * cannot be checked.  NULL: it is not known how. */
+	/* Calls fn for each file whose map leaves out a part, or has blocks of
+	 * other files.  *nerr: all errors that were found and not reported.
+	 * False if this cannot be checked. */
 	bool	(*gaps)(const advfs_src_t *src,
-		    void (*fn)(void *arg, uint32_t tag), void *arg);
+		    void (*fn)(void *arg, uint32_t tag), void *arg,
+		    uint32_t *nerr);
 } advfs_src_ops_t;
 
 struct advfs_src {
