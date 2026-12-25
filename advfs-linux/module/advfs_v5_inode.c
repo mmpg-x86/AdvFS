@@ -119,7 +119,8 @@ static int v5_attr_blocks(struct super_block *sb, const advfs5_extent_t *e,
 		struct advfs5_extent x;
 
 		if (!advfs5_extent_get(&e[i], ADVFS_R64(e[i + 1].off), size,
-		    &x) || !x.vd || x.unwritten || x.off * size != done)
+		    &x) || !x.vd || x.unwritten || x.off * size != done ||
+		    !advfs_v5_has_blks(V5_SB(sb), &x))
 			return -EUCLEAN;
 		for (; x.len && done < len; x.len--, x.blk++) {
 			struct buffer_head *bh = advfs_v5_bread_raw(sb, x.vd,
@@ -355,7 +356,7 @@ static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	if (err)
 		return err;
 	iomap->offset = x.off << vs->blk_bits;
-	/* The end of the last block that a file can have is not a loff_t */
+	/* s_maxbytes is not in the last block, whose end is not a loff_t */
 	iomap->length = min_t(u64, x.len, (LLONG_MAX >> vs->blk_bits) -
 	    x.off) << vs->blk_bits;
 	if (!x.vd)
