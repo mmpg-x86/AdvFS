@@ -38,6 +38,9 @@
 #define MSFS_FAKE_SB_BLK	16	/* fake superblock at block 16 */
 #define MSFS_MAGIC_OFFSET	1372	/* byte offset of magic in fake sb */
 #define MSFS_MAGIC		0x11081953U	/* AdvFS/MSFS magic number */
+/* Version 5 has its own, so that code which only knows the versions before it
+ * does not take it for one of them. Nothing here can read it yet. */
+#define ADVFS_MAGIC_V5		0x53466441U	/* "AdFS" on disk */
 
 /* ODS version constants (was: bfdVersionT / FIRST/LAST_VALID_FS_VERSION) */
 #define BFD_ODS_LAST_VERSION		4  /* current ODS version (5-bit: max 31) */
