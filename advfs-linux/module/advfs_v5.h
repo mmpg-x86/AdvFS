@@ -105,6 +105,14 @@ struct v5_sb {
 	struct workqueue_struct	*ioend_wq;	/* the same */
 };
 
+/* What is on the disk behind the end of a file, see v5_clean_tail() */
+enum v5_tail {
+	V5_TAIL_UNKNOWN = 0,
+	V5_TAIL_CLEAN,			/* only zeros */
+	V5_TAIL_DIRTY,			/* zeros could not be written, but the
+					 * page cache can have some */
+};
+
 struct v5_inode {
 	struct v5_set		*set;
 	uint64_t		file;		/* number */
@@ -125,6 +133,7 @@ struct v5_inode {
 	uint64_t		disk_size;	/* of a regular file, i_size
 						 * after its data is written.
 						 * Changed by transactions. */
+	enum v5_tail		tail;
 	struct work_struct	ioend_work;	/* after writing */
 	spinlock_t		ioend_lock;
 	struct list_head	ioends;
