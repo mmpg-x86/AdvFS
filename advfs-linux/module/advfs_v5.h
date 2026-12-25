@@ -129,6 +129,11 @@ struct v5_sb {
 	struct mutex		ahead_lock;	/* one thread takes them back */
 	unsigned int		ahead_cuts;	/* how often that was done */
 	struct mutex		flush_lock;	/* one thread writes it */
+	/* The thread that turns quotas on has s_umount for a long time. If others
+	 * need room, it writes the data for them. */
+	bool			counting;
+	bool			want_flush;
+	unsigned int		count_flushes;	/* how often it did that */
 	struct mutex		trim_lock;	/* before txn_lock */
 	unsigned int		trims;		/* odd: some free blocks are
 						 * busy because of that */
@@ -391,6 +396,7 @@ extern const struct file_operations advfs_v5_file_fops;
 extern const struct inode_operations advfs_v5_file_iops;
 uint64_t advfs_v5_reserved(const struct v5_sb *vs);
 void advfs_v5_accept_drop(struct inode *inode);
+void advfs_v5_flush_data(struct super_block *sb);
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg);
 void advfs_v5_forget_ahead(struct inode *inode);

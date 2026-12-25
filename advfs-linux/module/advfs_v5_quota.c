@@ -606,6 +606,30 @@ static void count_done(void *arg)
 	}
 }
 
+#define FLUSH_TRIES	4
+
+/* The caller has s_umount, so that no other thread can write the data if there is no
+ * room for this one, or for them */
+static int run_step(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, struct turn_on *a)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	unsigned int tries = 0;
+	bool again;
+	int err;
+
+	do {
+		err = advfs_v5_run(sb, fn, done, a);
+		again = err == -ENOSPC && tries++ < FLUSH_TRIES;
+		if (again || READ_ONCE(vs->want_flush)) {
+			WRITE_ONCE(vs->want_flush, false);
+			advfs_v5_flush_data(sb);
+			WRITE_ONCE(vs->count_flushes, vs->count_flushes + 1);
+		}
+	} while (again);
+	return err;
+}
+
 /* Until there is nothing more to do */
 static int run_steps(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, struct turn_on *a)
@@ -614,7 +638,7 @@ static int run_steps(struct super_block *sb, advfs_v5_txn_fn fn,
 
 	a->end = false;
 	do {
-		err = advfs_v5_run(sb, fn, done, a);
+		err = run_step(sb, fn, done, a);
 		if (!err && fatal_signal_pending(current))
 			err = a->end ? 0 : -EINTR;
 		cond_resched();
@@ -632,7 +656,7 @@ static int prepare(struct super_block *sb, struct turn_on *a, int type)
 	if (!q->cell) {
 		err = load_file(sb, a->set, type, &a->c);
 		if (err == -ENOENT)
-			err = advfs_v5_run(sb, make_txn, make_done, a);
+			err = run_step(sb, make_txn, make_done, a);
 	}
 	if (err)
 		return err;
@@ -669,12 +693,14 @@ static int v5_quota_enable(struct super_block *sb, unsigned int flags)
 	for (type = 0; type < V5_QUOTAS; type++)
 		if (set->quota[type].state == V5_QUOTA_ON)
 			a->types &= ~BIT(type);
+	WRITE_ONCE(V5_SB(sb)->counting, true);
 	for (type = 0; type < V5_QUOTAS && !err; type++)
 		if (a->types & BIT(type))
 			err = prepare(sb, a, type);
 	a->next = 0;
 	if (!err && a->types)
 		err = run_steps(sb, count_txn, count_done, a);
+	WRITE_ONCE(V5_SB(sb)->counting, false);
 	if (err) {
 		/* The next time counts from the start */
 		mutex_lock(&V5_SB(sb)->txn_lock);

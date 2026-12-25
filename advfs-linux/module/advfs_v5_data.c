@@ -217,17 +217,46 @@ static void v5_write_end(struct inode *inode)
 #define FLUSH_TRIES	4
 #define UMOUNT_TRIES	500U	/* with 10 ms between them */
 
-/* Whoever has it to unmount or freeze can wait for the caller. Others, such as those
- * who turn quotas on, are ready soon. */
-static bool v5_hold_umount(struct super_block *sb)
+/* Write all data, and free the blocks that were set aside for it. The caller has
+ * s_umount. */
+void advfs_v5_flush_data(struct super_block *sb)
 {
-	uint32_t i;
+	struct v5_sb *vs = V5_SB(sb);
+	struct v5_inode *vi, *next;
 
-	for (i = 0; !down_read_trylock(&sb->s_umount); i++) {
-		if (i == UMOUNT_TRIES || fatal_signal_pending(current))
+	sync_inodes_sb(sb);
+	spin_lock(&vs->acc_lock);
+	list_for_each_entry_safe(vi, next, &vs->acc_list, acc_list) {
+		if (!spin_trylock(&vi->acc_lock))
+			continue;	/* the others take them that way */
+		if (v5_settled(vi, 0))
+			v5_give_back(vs, vi);
+		spin_unlock(&vi->acc_lock);
+	}
+	spin_unlock(&vs->acc_lock);
+}
+
+/* The same without s_umount. Whoever has it to unmount or freeze can wait for the
+ * caller, so do not wait long. But who turns quotas on does this for others. */
+static bool v5_try_flush_data(struct super_block *sb)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	unsigned int done = READ_ONCE(vs->count_flushes), i = 0;
+
+	while (!down_read_trylock(&sb->s_umount)) {
+		if (fatal_signal_pending(current))
 			return false;
+		if (READ_ONCE(vs->counting)) {
+			WRITE_ONCE(vs->want_flush, true);
+			if (READ_ONCE(vs->count_flushes) != done)
+				return true;
+		} else if (i++ == UMOUNT_TRIES) {
+			return false;
+		}
 		msleep(10);
 	}
+	advfs_v5_flush_data(sb);
+	up_read(&sb->s_umount);
 	return true;
 }
 
@@ -241,14 +270,14 @@ static bool v5_flush_accepted(struct super_block *sb, unsigned int *tries)
 {
 	struct v5_sb *vs = V5_SB(sb);
 	const uint64_t most = ACC_FILE + ACC_PIECE + ACC_LEN / ACC_PART;
-	struct v5_inode *vi, *next;
 	uint64_t acc;
 	bool ret;
 
 	if (++*tries > FLUSH_TRIES)
 		return false;
 	ret = advfs_v5_cut_all_ahead(sb, NULL, false);
-	mutex_lock(&vs->flush_lock);
+	if (mutex_lock_killable(&vs->flush_lock))
+		return false;
 	acc = atomic64_read(&vs->accepted) + v5_floor(vs);
 	if (acc <= vs->vol[1]->reserve &&
 	    acc + most <= (uint64_t)atomic64_read(&vs->free)) {
@@ -256,20 +285,7 @@ static bool v5_flush_accepted(struct super_block *sb, unsigned int *tries)
 		ret |= *tries == 1;
 		goto out;
 	}
-	if (!v5_hold_umount(sb))
-		goto out;
-	sync_inodes_sb(sb);
-	up_read(&sb->s_umount);
-	spin_lock(&vs->acc_lock);
-	list_for_each_entry_safe(vi, next, &vs->acc_list, acc_list) {
-		if (!spin_trylock(&vi->acc_lock))
-			continue;	/* the others take them that way */
-		if (v5_settled(vi, 0))
-			v5_give_back(vs, vi);
-		spin_unlock(&vi->acc_lock);
-	}
-	spin_unlock(&vs->acc_lock);
-	ret = true;
+	ret |= v5_try_flush_data(sb);
 out:
 	mutex_unlock(&vs->flush_lock);
 	return ret;
