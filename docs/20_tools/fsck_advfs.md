@@ -187,9 +187,17 @@ to](#a-file-that-nothing-leads-to), and to link [a broken chain of extent
 mcells](#a-broken-chain-of-extent-mcells).
 
 If blocks have several owners, `-y` leaves them to one and gives each of the
-others a copy.  If the volume has no contiguous free space for a copy, that
-file gets a hole there instead: `no space for a copy, tag <n> gets a hole
-instead`.
+others a copy.  It copies the whole run of blocks if there is free space for it
+in one piece.  Otherwise it copies only the shared blocks, to wherever there is
+space, and a block that is shared with the metadata becomes a hole.
+
+If there are not enough free blocks for that, the message is `tag <n>: some of
+the blocks <a>-<b> at page <p> have another owner, and there is no space for a
+copy`.  That round then repairs no directory, name or link count, because a
+page of a directory can also be a block of another file.  A later round tries
+again, when leaks may have been freed.  If there is still not enough space in
+the last round, `-y` writes nothing, not even the replayed journal, and exits
+with 4: `Save the files with -S.`
 
 With `-p`, files without a name get the name `#<tag>` in `lost+found`, and
 `lost+found` becomes the directory in their attributes.  If the name is taken,
@@ -222,6 +230,7 @@ Nothing is written, not even the replayed journal, if:
 - the domain cannot be checked,
 - there are read errors,
 - the repairs do not come to an end,
+- `-y` has no space for a copy of shared blocks,
 - a volume is missing,
 - there is not enough memory for the check.  `fsck_advfs` then says
   `Not enough memory.` and exits with 8.
