@@ -209,7 +209,8 @@ file.  With `-t`, a file with missing data is named `inode <n>`.
 | `<path>: not in the backup` | Nothing matches this `-i`. |
 | `<path>: directory not made: <reason>` | What is in it is not copied either. |
 | `<path>: not created: <reason>` | The file or link was not made. |
-| `<path>: <reason>` | Writing the file failed.  Unless the file is too large for the target, the run stops. |
+| `<path>: not complete: <reason>` | Writing the file failed.  What was written stays under its name, and the file is not counted.  Unless the file is too large for the target, the run stops. |
+| `<path>: not complete` | The run stopped while the file was written.  It stays under its name and is not counted. |
 | `<path>: size not set: <reason>` | The file cannot be cut or extended to its size. |
 | `<path>: owner not set: <reason>` | Also `mode`, `times` and `attributes`. |
 | `<path>: <n> extended attributes not set` | The target did not take them. |
@@ -229,7 +230,9 @@ file.  With `-t`, a file with missing data is named `inode <n>`.
 The last line of `-t` and `-x` is `<n> files found, <m> problems` or
 `<n> files copied, <m> problems`.  The number of files counts files, symbolic
 links and hard links, not directories.  Devices and pipes are only counted with
-`-t`.  `, stopped early` is added if writing failed.
+`-t`.  `, stopped early` is added if writing failed, or if memory ran out while
+the backup was read.  It is also added if a part of the input could not be
+read, although the program then goes on with the rest.
 
 ## Examples
 
