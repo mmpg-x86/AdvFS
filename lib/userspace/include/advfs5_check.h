@@ -36,7 +36,15 @@ typedef struct advfs5_check_res {
 	bool		 cut;		/* cut_log of volume 1 was set, and the
 					 * log is damaged: only a part of it was
 					 * replayed.  Not in nerr. */
-	bool		 quota_off;	/* one of nmend turns quotas off */
+	uint32_t	 noff;		/* quotas that nmend turns off, and the
+					 * first ones: fileset and number of the
+					 * file */
+	struct {
+		uint64_t	 fileset, file;
+	}		 off[8];
+	bool		 prj_blks;	/* one of nmend changes the blocks of a
+					 * file, and its fileset has quotas for
+					 * projects */
 	uint64_t	 newest;	/* number of a segment in a block */
 	bool		 missing;	/* not all volumes were given */
 	bool		 newer;		/* has something that is not known here,

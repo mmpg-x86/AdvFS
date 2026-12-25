@@ -3347,7 +3347,11 @@ quotas(void)
 		    "files and no place in the quotas" : "the quotas for groups "
 		    "are on, but file 4 does not exist\n", bad);
 		CHECK(strstr(out, "\"fsck_advfs -y\" repairs that") != NULL);
-		FSCK("-y", 1, "Quotas were turned off.");
+		FSCK("-y", 1, i == 0 ? "The quotas for users of fileset 1 were "
+		    "turned off, so their limits are not enforced.\nTurn them "
+		    "on" : "The quotas for groups of fileset 1 were turned "
+		    "off, so their limits are not enforced.\nTurn them on");
+		CHECK(strstr(out, "projects") == NULL);
 		good(__LINE__);
 		s = find((advfs5_cell_t *)get(cells + 2U) + C_FSET,
 		    ADVFS5_CR_FILESET);
@@ -3358,6 +3362,17 @@ quotas(void)
 
 	/* The use follows what is repaired in the files */
 	IN_CELL(C_ROOT, ADVFS5_CR_FILE, advfs5_file_t, r->blks = 0);
+	FSCK("-y", 1, "1 errors in files and folders were repaired.\nCLEAN");
+	keep(mem, true);
+	/* But not that of projects */
+	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
+	    r->flags |= ADVFS_W32(ADVFS5_FSET_PRJQUOTA));
+	good(__LINE__);
+	IN_CELL(C_ROOT, ADVFS5_CR_FILE, advfs5_file_t, r->blks = 0);
+	FSCK("-y", 1, "The quotas for projects were not corrected: their use "
+	    "can be wrong now.\nCLEAN");
+	/* The blocks of a quota are of nobody */
+	IN_CELL(C_USERS, ADVFS5_CR_FILE, advfs5_file_t, r->blks = 0);
 	FSCK("-y", 1, "1 errors in files and folders were repaired.\nCLEAN");
 	keep(mem, true);
 

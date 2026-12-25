@@ -810,12 +810,18 @@ check_chain(struct check *ck, const advfs5_cell_t *first, uint64_t *data,
 	return n;
 }
 
+/* Quotas are not files of anybody */
+static bool
+is_counted(uint64_t num)
+{
+	return num == ADVFS5_FILE_ROOT || num >= ADVFS5_FILE_FIRST;
+}
+
 static void
 count_file(struct check *ck, struct fileset *s, uint64_t num, uint8_t type,
     uint64_t blks)
 {
-	/* Quotas are not files of anybody */
-	if (num != ADVFS5_FILE_ROOT && num < ADVFS5_FILE_FIRST)
+	if (!is_counted(num))
 		return;
 	s->file[num].counted = true;
 	s->file[num].blks = blks;
@@ -878,6 +884,8 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		    n, blks);
 		patch64(ck, addr, FIELD(blks), n);
 		blks = n;
+		if ((s->flags & ADVFS5_FSET_PRJQUOTA) && is_counted(num))
+			ck->res->prj_blks = true;
 	}
 	if (data > 0 && data != size) {
 		mend(ck, "%s: it has %" PRIu64 " bytes, and not %" PRIu64, who,
@@ -1459,10 +1467,15 @@ compare_uses(struct check *ck, const struct fileset *s, struct uses *l,
 /* A place in the quota that is not there cannot be made here.  Without the mark
  * of the fileset nobody trusts the quota, and turning it on counts again. */
 static void
-quota_off(struct check *ck, struct fileset *s, uint32_t flag)
+quota_off(struct check *ck, struct fileset *s, uint64_t num)
 {
-	s->off |= flag;
-	ck->res->quota_off = true;
+	const uint32_t n = ck->res->noff++;
+
+	s->off |= ADVFS5_FSET_USRQUOTA << (num - ADVFS5_FILE_USRQUOTA);
+	if (n < sizeof(ck->res->off) / sizeof(ck->res->off[0])) {
+		ck->res->off[n].fileset = s->num;
+		ck->res->off[n].file = num;
+	}
 }
 
 /* Blocks with the use of users, groups or projects.  Many can be missing.  What
@@ -1520,7 +1533,7 @@ check_quota(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		mend(ck, "%s: %" PRIu64 " %ss have files and no place in the "
 		    "quotas, the first is %" PRIu64, s->who, missing, l.kind,
 		    first);
-		quota_off(ck, s, flag);
+		quota_off(ck, s, num);
 	}
 	free(l.u);
 }
@@ -1540,7 +1553,7 @@ check_no_quota(struct check *ck, struct fileset *s)
 			mend(ck, "%s: the quotas for %ss are on, but file %"
 			    PRIu64 " does not exist", s->who, num ==
 			    ADVFS5_FILE_USRQUOTA ? "user" : "group", num);
-			quota_off(ck, s, flag);
+			quota_off(ck, s, num);
 		}
 		flag <<= 1;
 	}
