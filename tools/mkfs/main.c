@@ -1654,6 +1654,19 @@ old_far_copy(int fd)
 	return pos < size && size - pos >= ADVFS_PGSZ ? pos : 0;
 }
 
+/* All that is in front of the metadata of version 4, with the header and its
+ * near copy, and the far copy at byte old */
+static int
+wipe_headers(advfs_io_ops_t *io, uint64_t old, uint64_t end)
+{
+	if (wipe(io, 0, MSFS_RESERVED_BLKS) != 0 ||
+	    /* The new volume does not need it if it ends in front of it */
+	    (old != 0 && wipe(io, old / ADVFS_PGSZ, old / ADVFS_PGSZ + 1U) !=
+	    0 && old < end))
+		return -1;
+	return flush(io);
+}
+
 /* ------------------------------------------------------------------ */
 /* wipe_signatures -- zero the pages up to the first one of the RBMT,  */
 /* the far copy of the header of an old volume of version 5, and the   */
@@ -1673,7 +1686,11 @@ wipe_signatures(advfs_io_ops_t *io, int fd, uint64_t blk_cnt, bool discard)
 	uint64_t sz = advfs_io_posix_size(fd);
 	int err;
 
-	/* The blocks need not read as zeros after it, so all else is the same */
+	/* A power cut in the middle of it may not leave a header without its
+	 * metadata.  The blocks need not read as zeros after it, so all else is
+	 * the same. */
+	if (discard && wipe_headers(io, old, end) != 0)
+		return -1;
 	err = discard ? advfs_io_posix_discard(fd, 0, end) : 0;
 	if (err != 0 && err != ENOTSUP)
 		fprintf(stderr, "mkfs_advfs: the device cannot be discarded: "
@@ -1685,10 +1702,7 @@ wipe_signatures(advfs_io_ops_t *io, int fd, uint64_t blk_cnt, bool discard)
 	 * The far copy of a header would lead a search to the old volume.
 	 */
 	memset(page, 0, sizeof(page));
-	if (wipe(io, 0, MSFS_RESERVED_BLKS) != 0 ||
-	    /* The new volume does not need it if it ends in front of it */
-	    (old != 0 && wipe(io, old / ADVFS_PGSZ, old / ADVFS_PGSZ + 1U) !=
-	    0 && old < end) || flush(io) != 0 ||
+	if (wipe_headers(io, old, end) != 0 ||
 	    wipe(io, MSFS_RESERVED_BLKS, MSFS_RESERVED_BLKS + 1U) != 0 ||
 	    wipe(io, pg > MSFS_RESERVED_BLKS ? pg : MSFS_RESERVED_BLKS + 1U,
 	    blk_cnt) != 0 || flush(io) != 0)

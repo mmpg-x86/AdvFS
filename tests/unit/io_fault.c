@@ -10,17 +10,23 @@
  * FAULT_TRACE=f  each pwrite() and fsync() is added to the file f: the file
  *                descriptor, the place and the length, 8 bytes each, and the
  *                data; for a fsync() the place is -1 and the length 0
- * FAULT_BLK=1    a regular file that is not empty looks like a block device
+ * FAULT_BLK=1    a regular file that is not empty looks like a block device,
+ *                and a discard does nothing, but is in the trace: the place is
+ *                -2, and the data are the place and the length of it
  *
  * It says "io_fault" on stderr when it did that.
  */
 #define _GNU_SOURCE
 #include <sys/types.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <linux/fs.h>
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -126,6 +132,23 @@ ssize_t
 pwrite(int fd, const void *buf, size_t len, off_t off)
 {
 	return pwrite64(fd, buf, len, off);
+}
+
+int
+ioctl(int fd, unsigned long cmd, ...)
+{
+	int (*next)(int, unsigned long, ...);
+	va_list ap;
+	void *arg;
+
+	va_start(ap, cmd);
+	arg = va_arg(ap, void *);
+	va_end(ap);
+	*(void **)&next = dlsym(RTLD_NEXT, "ioctl");
+	if (cmd != BLKDISCARD || get("FAULT_BLK") <= 0)
+		return next(fd, cmd, arg);
+	trace(fd, -2, arg, 2U * sizeof(uint64_t));
+	return 0;
 }
 
 /* The rest works on a file as well */

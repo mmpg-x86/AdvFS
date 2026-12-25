@@ -2756,6 +2756,53 @@ numbers(void)
 	CHECK(ADVFS_R64(hdr.log_blk_cnt) == 1024U * 256U);
 }
 
+/* No header and no copy of it is left when the discard starts, and they are
+ * cleared again after it, as the drive can still have the old contents */
+static void
+discards(void)
+{
+	char name[] = "/tmp/test_mkfs5.XXXXXX", cmd[1024];
+	const int f = mkstemp(name);
+	uint64_t pos[3] = { ADVFS5_HDR_POS, ADVFS5_HDR_NEAR_POS, 0 };
+	uint64_t range[2] = { 0 };
+	uint32_t i, k, n, done = 0, before[3] = { 0 }, after[3] = { 0 };
+	bool safe = false, zero;
+
+	CHECK(f >= 0);
+	resize(64U * MIB);
+	MKFS("-x v5 -b 16k -s 40m", 0, "");
+	places();
+	pos[2] = ADVFS_R64(hdr.far_pos);
+	resize_only(64U * MIB);
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_BLK=1 FAULT_TRACE=%s "
+	    "%s", FAULT_PATH, name, MKFS_PATH);
+	CHECK(run(cmd, "-F -x v5", "") == 0);
+	n = load_trace(name);
+	for (i = 0; i < n; i++) {
+		if (wr[i].off == -2) {
+			memcpy(range, wr[i].data, sizeof(range));
+			CHECK(range[0] == 0 && range[1] == 64U * MIB);
+			CHECK(safe);
+			done++;
+		}
+		safe = wr[i].off == -1;
+		zero = wr[i].len > 0;
+		for (k = 0; zero && k < (uint64_t)wr[i].len; k++)
+			zero = wr[i].data[k] == 0;
+		for (k = 0; k < 3U && zero; k++)
+			if (wr[i].off == (int64_t)pos[k])
+				(done > 0 ? after : before)[k]++;
+		CHECK(done > 0 || zero || safe);
+		free(wr[i].data);
+		free(wr[i].old);
+	}
+	CHECK(done == 1);
+	for (k = 0; k < 3U; k++)
+		CHECK(before[k] == 1 && after[k] > 0);
+	(void)close(f);
+	(void)unlink(name);
+}
+
 /* What is on a disk before stays there, where nothing is written */
 static void
 old_disk(void)
@@ -2783,9 +2830,11 @@ old_disk(void)
 	CHECK(pread(fd, magic, 4, (off_t)far_pos) == 4 &&
 	    memcmp(magic, none, 4) == 0);
 
+	discards();
+
 	/* As long as the old metadata of version 4 is there, all behind it is
 	 * as it was, and later nobody can take it for version 4 */
-	for (k = 30; k < 60U; k++) {
+	for (k = 62; k < 92U; k++) {
 		resize(64U * MIB);
 		MKFS("", 0, "");
 		CHECK(pread(fd, old, MIB, (off_t)v4_meta) == (ssize_t)MIB);
@@ -2794,8 +2843,8 @@ old_disk(void)
 		rc = run(cmd, "-F -x v5", "");
 		CHECK(rc == 99);
 		CHECK(pread(fd, now, MIB, (off_t)v4_meta) == (ssize_t)MIB);
-		CHECK(memcmp(old, now, 8192) != 0 ? k > 33U :
-		    k <= 33U && memcmp(old, now, MIB) == 0);
+		CHECK(memcmp(old, now, 8192) != 0 ? k > 65U :
+		    k <= 65U && memcmp(old, now, MIB) == 0);
 	}
 }
 
