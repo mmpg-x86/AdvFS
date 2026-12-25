@@ -40,6 +40,21 @@ enum advfs5_access {
 /* The header, or a copy of it, that was found at byte pos of a volume */
 enum advfs5_hdr_state advfs5_hdr_check(const advfs5_hdr_t *h, uint64_t pos);
 
+/* A copy of the header compared with the header, or with another copy. All parts of a
+ * change get one number higher, and no change begins before the copies of the last one
+ * are written, so a power cut leaves a difference of one. */
+enum advfs5_hdr_order {
+	ADVFS5_HDR_SAME,
+	ADVFS5_HDR_OLDER,	/* the copy, and it can be written again */
+	ADVFS5_HDR_NEWER,	/* the copy is the right one */
+	ADVFS5_HDR_CONFLICT,	/* nobody knows which one is right */
+	ADVFS5_HDR_OTHER	/* the copy is of another filesystem */
+};
+
+/* Both are ok by advfs5_hdr_check() */
+enum advfs5_hdr_order advfs5_hdr_compare(const advfs5_hdr_t *h,
+    const advfs5_hdr_t *copy);
+
 /* A few words for a message, never NULL */
 const char *advfs5_hdr_strstate(enum advfs5_hdr_state state);
 

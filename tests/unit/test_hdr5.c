@@ -14,7 +14,8 @@ main(void)
 	size_t i, n = sizeof(hdr5_vectors) / sizeof(hdr5_vectors[0]);
 	size_t na = sizeof(hdr5_access_vectors) /
 	    sizeof(hdr5_access_vectors[0]);
-	advfs5_hdr_t h;
+	size_t no = sizeof(hdr5_order_vectors) / sizeof(hdr5_order_vectors[0]);
+	advfs5_hdr_t h, copy;
 	int bad = 0;
 
 	for (i = 0; i < n; i++) {
@@ -40,6 +41,14 @@ main(void)
 			bad++;
 		}
 	}
-	printf("%zu headers, %zu marks, %d failures\n", n, na, bad);
+	for (i = 0; i < no; i++) {
+		if (hdr5_order(&hdr5_order_vectors[i], &h, &copy) !=
+		    hdr5_order_vectors[i].want) {
+			printf("FAIL: copies, case %zu\n", i);
+			bad++;
+		}
+	}
+	printf("%zu headers, %zu marks, %zu copies, %d failures\n", n, na, no,
+	    bad);
 	return bad != 0;
 }

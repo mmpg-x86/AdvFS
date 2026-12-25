@@ -134,6 +134,27 @@ advfs5_hdr_check(const advfs5_hdr_t *h, uint64_t pos)
 	return ADVFS5_HDR_OK;
 }
 
+enum advfs5_hdr_order
+advfs5_hdr_compare(const advfs5_hdr_t *h, const advfs5_hdr_t *copy)
+{
+	const uint64_t a = ADVFS_R64(h->generation);
+	const uint64_t b = ADVFS_R64(copy->generation);
+	/* Everything but pos and the checksum */
+	const size_t from = offsetof(advfs5_hdr_t, meta_uuid);
+	const size_t len = offsetof(advfs5_hdr_t, crc32c) - from;
+
+	if (memcmp(h->meta_uuid, copy->meta_uuid, sizeof(h->meta_uuid)) != 0)
+		return ADVFS5_HDR_OTHER;
+	if (h->vd_index != copy->vd_index || h->member != copy->member)
+		return ADVFS5_HDR_CONFLICT;
+	if (a == b)
+		return memcmp((const uint8_t *)h + from,
+		    (const uint8_t *)copy + from, len) == 0 ?
+		    ADVFS5_HDR_SAME : ADVFS5_HDR_CONFLICT;
+	return b - a == 1 ? ADVFS5_HDR_NEWER : a - b == 1 ? ADVFS5_HDR_OLDER :
+	    ADVFS5_HDR_CONFLICT;
+}
+
 const char *
 advfs5_hdr_strstate(enum advfs5_hdr_state state)
 {
