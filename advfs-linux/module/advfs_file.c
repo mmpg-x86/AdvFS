@@ -457,6 +457,11 @@ int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 
 	/* The commit, and the data if there was nothing to commit */
 	err = advfs_log_force(ADVFS_SB(inode->i_sb));
+	ret = ret ? ret : err;
+
+	/* Writeback can have written the inode in between, with an error, and
+	 * it was clean for the call above */
+	err = file_check_and_advance_wb_err(file);
 	return ret ? ret : err;
 }
 
