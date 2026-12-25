@@ -1177,4 +1177,15 @@ typedef struct advfs_fs_stat {
 /* was: statT in fs_dir.h */
 ADVFS_STATIC_ASSERT(sizeof(advfs_fs_stat_t) == 96, advfs_fs_stat_sz);
 
+/* Page of the storage bitmap: two header words, then one bit for each block */
+#define ADVFS_SBM_WORDS		((ADVFS_PGSZ / 4U) - 2U)
+#define ADVFS_SBM_BITS		(ADVFS_SBM_WORDS * 32U)
+typedef struct advfs_sbm_page {
+	uint32_t	lgSqNm;
+	uint32_t	xor_val;	/* the kernel does not keep it current */
+	uint32_t	map[ADVFS_SBM_WORDS];
+} __attribute__((packed)) advfs_sbm_page_t;
+/* was: bsStgBmT in bs_ods.h */
+ADVFS_STATIC_ASSERT(sizeof(advfs_sbm_page_t) == ADVFS_PGSZ, advfs_sbm_page_sz);
+
 #endif /* _ADVFS_ODS_H_ */

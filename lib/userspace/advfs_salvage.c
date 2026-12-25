@@ -1,0 +1,1226 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs_salvage.c -- copy files out of an AdvFS domain.
+ * See advfs_salvage.h.
+ *
+ * The names come from a volume that may be damaged or made up.  Everything
+ * is created with O_EXCL and O_NOFOLLOW below an open directory, and names
+ * with a slash never get here (advfs_dirent_decode), so nothing can end up
+ * outside of the target directory.
+ *
+ * Directories stay closed to others until everything is copied.  Then they
+ * get their owners, modes and attributes, the innermost first.  Until then
+ * nobody can put something else in the way of a link to a file.
+ */
+
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
+
+#include "advfs/ods_validate.h"
+#include "advfs/advfs_errno.h"
+#include "advfs_jrnl.h"
+#include "advfs_props.h"
+#include "advfs_salvage.h"
+
+#define MAX_DEPTH	512U	/* one open directory for each level */
+#define NHASH		65536U
+
+/*
+ * copy_entry() calls itself for each level, and a level must not take more
+ * than some 12 KiB of the stack.  So functions with a page stay on their own.
+ */
+#define NOINLINE	__attribute__((noinline))
+
+/* A directory in the target; the first one is the target itself */
+struct sv_dir {
+	char		*name;
+	uint32_t	 parent;	/* always smaller than its own index */
+	advfs_cell_ref_t cell;		/* volume 0: made by salvage */
+};
+
+/* Where a file with several names went */
+struct sv_name {
+	struct sv_name	*next;
+	uint32_t	 num;		/* tag */
+	uint32_t	 dir;
+	char		 name[];
+};
+
+struct sv {
+	advfs_dom_t	*dom;
+	FILE		*log;
+	uint8_t		*seen;		/* tags that were copied */
+	uint8_t		*told;		/* tags reported as lost */
+	uint8_t		*used;		/* tags in use */
+	uint32_t	 ntags;
+	uint32_t	 nfiles, nbad;
+	uint32_t	 npriv;		/* files that lost set-id bits */
+	bool		 priv;		/* the current one did */
+	uint64_t	 room;		/* blocks that may still be copied */
+	uint32_t	 depth;
+	bool		 is_root;	/* may set owners */
+	int		 top;		/* the target directory */
+	struct sv_name	**names;	/* NHASH lists */
+	struct sv_dir	*dir;
+	uint32_t	 ndir, dir_alloc;
+	uint32_t	 cur;		/* the directory that gets files */
+	char		 lf[24];	/* name of lost+found in top */
+	uint32_t	 lf_dir;
+};
+
+struct ent {
+	int		 dfd;
+	struct sv	*sv;
+};
+
+static int copy_entry(struct sv *sv, const advfs_file_t *f, int dfd,
+    const char *name);
+static bool is_dir(struct sv *sv, const advfs_file_t *f);
+
+static bool
+tag_bit(const struct sv *sv, uint8_t *map, uint32_t num, bool set)
+{
+	bool was;
+
+	if (num >= sv->ntags)
+		return false;
+	was = (map[num / 8U] >> (num % 8U)) & 1U;
+	if (set)
+		map[num / 8U] |= (uint8_t)(1U << (num % 8U));
+	return was;
+}
+
+static bool
+seen(struct sv *sv, uint32_t num, bool set)
+{
+	return tag_bit(sv, sv->seen, num, set);
+}
+
+static void __attribute__((format(printf, 4, 5)))
+bad(struct sv *sv, const char *name, uint32_t tag, const char *fmt, ...)
+{
+	char nm[4U * ADVFS_DIR_MAX_NAME + 8U];
+	int err = errno;	/* the caller can still look at it */
+	va_list ap;
+
+	sv->nbad++;
+	fprintf(sv->log, "\"%s\" (tag %u): ",
+	    advfs_name_str(name, (uint32_t)strlen(name), nm, sizeof(nm)), tag);
+	va_start(ap, fmt);
+	vfprintf(sv->log, fmt, ap);
+	va_end(ap);
+	fputc('\n', sv->log);
+	errno = err;
+}
+
+/* A size or a page that no file can have is the fault of the volume */
+static int
+write_error(void)
+{
+	return errno == EFBIG || errno == EINVAL ? ADVFS_E_CORRUPT :
+	    ADVFS_E_IO;
+}
+
+int NOINLINE
+advfs_file_copy(advfs_dom_t *dom, const advfs_file_t *f, int fd,
+    uint32_t *lost)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	int64_t size, pos;
+	uint32_t r, i;
+	size_t len, off;
+	ssize_t n;
+
+	*lost = 0;
+	size = f->has_attr && f->attr.size >= 0 ? f->attr.size :
+	    (int64_t)f->map.npages * ADVFS_PGSZ;
+	if (ftruncate(fd, 0) != 0)
+		return ADVFS_E_IO;
+	for (r = 0; r < f->map.nrun; r++) {
+		const advfs_run_t *x = &f->map.run[r];
+
+		if (x->blk == ADVFS_XTNT_TERM)
+			continue;
+		for (i = 0; i < x->cnt; i++) {
+			pos = (int64_t)(x->page + i) * ADVFS_PGSZ;
+			if (pos >= size)
+				break;
+			if (advfs_dom_read(dom, x->vd, x->blk + i, buf) !=
+			    ADVFS_E_OK) {
+				(*lost)++;
+				continue;
+			}
+			len = size - pos < ADVFS_PGSZ ? (size_t)(size - pos) :
+			    ADVFS_PGSZ;
+			for (off = 0; off < len; off += (size_t)n) {
+				n = pwrite(fd, buf + off, len - off,
+				    (off_t)(pos + (int64_t)off));
+				if (n < 0 && errno == EINTR)
+					n = 0;
+				else if (n <= 0)
+					return write_error();
+			}
+		}
+	}
+	if (ftruncate(fd, (off_t)size) == 0)
+		return ADVFS_E_OK;
+	return write_error();
+}
+
+/* Open a file.  A tag can lead to another mcell of the file, that has neither
+ * attributes nor the start of its map; the right one is found later. */
+static int
+open_tag(struct sv *sv, uint32_t num, advfs_file_t *f)
+{
+	int rc = advfs_file_open(sv->dom, num, f);
+
+	if (rc == ADVFS_E_OK && !f->has_attr &&
+	    f->map.err == ADVFS_MAP_NOREC) {
+		advfs_file_close(f);
+		rc = ADVFS_E_CORRUPT;
+	}
+	return rc;
+}
+
+static int
+copy_child(const advfs_dirent_t *de, void *arg)
+{
+	struct ent *e = arg;
+	struct sv *sv = e->sv;
+	advfs_file_t f;
+	int rc;
+
+	if (strcmp(de->name, ".") == 0 || strcmp(de->name, "..") == 0)
+		return 0;
+	rc = open_tag(sv, de->tag.num, &f);
+	if (rc == ADVFS_E_OK && f.tag.seq != de->tag.seq) {
+		advfs_file_close(&f);
+		rc = ADVFS_E_CORRUPT;
+	}
+	if (rc != ADVFS_E_OK) {
+		bad(sv, de->name, de->tag.num, "the file is lost");
+		(void)tag_bit(sv, sv->told, de->tag.num, true);
+		return 0;
+	}
+	/* A directory has one name; more would never end */
+	if (!seen(sv, f.tag.num, false) || !is_dir(sv, &f))
+		rc = copy_entry(sv, &f, e->dfd, de->name);
+	else
+		bad(sv, de->name, de->tag.num, "another name of a directory "
+		    "that is copied already");
+	advfs_file_close(&f);
+	return rc == ADVFS_E_IO ? 1 : 0;	/* the target is full */
+}
+
+static bool NOINLINE
+looks_like_dir(struct sv *sv, const advfs_file_t *f)
+{
+	uint8_t page[ADVFS_PGSZ];
+	advfs_dirent_t de;
+
+	return f->map.npages > 0 &&
+	    advfs_file_page(sv->dom, f, 0, page) == ADVFS_E_OK &&
+	    advfs_dirent_decode(page, 0, &de) == 1 &&
+	    strcmp(de.name, ".") == 0 && de.tag.num == f->tag.num;
+}
+
+/*
+ * The type of a file.  Where the mode is lost, or is that of a special file
+ * although there are blocks, the content decides.
+ */
+static uint32_t
+file_type(struct sv *sv, const advfs_file_t *f, bool *guess)
+{
+	uint32_t type = f->has_attr ? f->attr.mode & S_IFMT : 0;
+
+	*guess = false;
+	switch (type) {
+	case S_IFREG:
+	case S_IFDIR:
+	case S_IFLNK:
+		return type;
+	case S_IFIFO:
+	case S_IFCHR:
+	case S_IFBLK:
+	case S_IFSOCK:
+		if (f->map.nblks == 0)
+			return type;
+		break;
+	default:
+		break;
+	}
+	*guess = true;
+	return looks_like_dir(sv, f) ? S_IFDIR : S_IFREG;
+}
+
+static bool
+is_dir(struct sv *sv, const advfs_file_t *f)
+{
+	bool guess;
+
+	return file_type(sv, f, &guess) == S_IFDIR;
+}
+
+/* Take down a new directory in the current one.  0 without memory. */
+static uint32_t
+dir_add(struct sv *sv, const char *name, const advfs_cell_ref_t *cell)
+{
+	struct sv_dir *d;
+	uint32_t want;
+
+	if (sv->ndir >= sv->dir_alloc) {
+		want = sv->dir_alloc ? sv->dir_alloc * 2U : 64U;
+		d = realloc(sv->dir, want * sizeof(*d));
+		if (d == NULL)
+			return 0;
+		sv->dir = d;
+		sv->dir_alloc = want;
+	}
+	d = &sv->dir[sv->ndir];
+	memset(d, 0, sizeof(*d));
+	d->name = strdup(name);
+	if (d->name == NULL)
+		return 0;
+	d->parent = sv->cur;
+	if (cell != NULL)
+		d->cell = *cell;
+	return sv->ndir++;
+}
+
+/* Open a directory again, step by step: a path could be too long */
+static int
+dir_open(struct sv *sv, uint32_t i)
+{
+	uint32_t way[MAX_DEPTH + 2U], n = 0;	/* and lost+found */
+	int fd, next, err;
+
+	for (; i != 0; i = sv->dir[i].parent) {
+		if (n == MAX_DEPTH + 2U) {
+			errno = ELOOP;
+			return -1;
+		}
+		way[n++] = i;
+	}
+	fd = dup(sv->top);
+	while (n > 0 && fd >= 0) {
+		next = openat(fd, sv->dir[way[--n]].name,
+		    O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+		err = errno;
+		close(fd);
+		errno = err;
+		fd = next;
+	}
+	return fd;
+}
+
+static struct sv_name *
+find_name(struct sv *sv, uint32_t num)
+{
+	struct sv_name *n = sv->names[num % NHASH];
+
+	while (n != NULL && n->num != num)
+		n = n->next;
+	return n;
+}
+
+/* Remember where a file went.  It can have more names than links. */
+static void
+keep_name(struct sv *sv, const advfs_file_t *f, const char *name)
+{
+	struct sv_name *n;
+	size_t len = strlen(name);
+
+	/* What is not in the tag directory can have the tag of another */
+	if (f->tag.num >= sv->ntags || find_name(sv, f->tag.num) != NULL)
+		return;
+	n = malloc(sizeof(*n) + len + 1U);
+	if (n == NULL)
+		return;		/* the next name gets a copy */
+	n->num = f->tag.num;
+	n->dir = sv->cur;
+	memcpy(n->name, name, len + 1U);
+	n->next = sv->names[n->num % NHASH];
+	sv->names[n->num % NHASH] = n;
+}
+
+/* Another name of a file that was copied.  Whether it is a link now. */
+static bool
+link_name(struct sv *sv, uint32_t num, uint32_t type, int dfd,
+    const char *name)
+{
+	struct sv_name *n = find_name(sv, num);
+	int fd, rc;
+
+	if (n == NULL) {
+		if (type == S_IFREG && seen(sv, num, false))
+			bad(sv, name, num, "a copy instead of a link");
+		return false;
+	}
+	fd = dir_open(sv, n->dir);
+	rc = fd < 0 ? -1 : linkat(fd, n->name, dfd, name, 0);
+	if (rc != 0 && errno != EEXIST)
+		bad(sv, name, num, "a copy instead of a link: %s",
+		    strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	return rc == 0;
+}
+
+static void
+lost_priv(struct sv *sv)
+{
+	if (!sv->priv)
+		sv->npriv++;
+	sv->priv = true;
+}
+
+/*
+ * Set the attributes of fd, or of name in dfd if fd is -1.  The mode is only
+ * set by descriptor: a name could be a symlink by now.
+ */
+static void
+set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
+    const char *name)
+{
+	struct timespec ts[2];
+	mode_t mode;
+	int rc;
+
+	if (!f->has_attr)
+		return;
+	if (sv->is_root) {
+		/* -1 would leave it with root */
+		errno = EINVAL;
+		rc = -1;
+		if (f->attr.uid != UINT32_MAX && f->attr.gid != UINT32_MAX)
+			rc = fd >= 0 ? fchown(fd, f->attr.uid, f->attr.gid) :
+			    fchownat(dfd, name, f->attr.uid, f->attr.gid,
+			    AT_SYMLINK_NOFOLLOW);
+		if (rc != 0)
+			bad(sv, name, f->tag.num, "owner not set: %s",
+			    strerror(errno));
+	}
+	if ((f->attr.mode & S_IFMT) == S_IFREG && (f->attr.mode & 06000U))
+		lost_priv(sv);
+	/* Set-gid on a directory only passes on its group */
+	mode = f->attr.mode & ((f->attr.mode & S_IFMT) == S_IFDIR ? 03777U :
+	    01777U);
+	rc = fd >= 0 ? fchmod(fd, mode) : 0;
+	/* NetBSD refuses all of it if the group is not one of the caller */
+	if (rc != 0 && errno == EPERM && (mode & S_ISGID) &&
+	    fchmod(fd, mode & ~(mode_t)S_ISGID) == 0)
+		bad(sv, name, f->tag.num, "set-gid bit not set");
+	else if (rc != 0)
+		bad(sv, name, f->tag.num, "mode not set: %s",
+		    strerror(errno));
+	ts[0].tv_sec = (time_t)f->attr.atime;
+	ts[0].tv_nsec = f->attr.uatime >= 0 && f->attr.uatime < 1000000 ?
+	    f->attr.uatime * 1000L : 0;
+	ts[1].tv_sec = (time_t)f->attr.mtime;
+	ts[1].tv_nsec = f->attr.umtime >= 0 && f->attr.umtime < 1000000 ?
+	    f->attr.umtime * 1000L : 0;
+	rc = fd >= 0 ? futimens(fd, ts) :
+	    utimensat(dfd, name, ts, AT_SYMLINK_NOFOLLOW);
+	if (rc != 0)
+		bad(sv, name, f->tag.num, "times not set: %s",
+		    strerror(errno));
+}
+
+/*
+ * Extended attributes and ACLs go to fd.  Without one, as for a symlink, or if
+ * the target does not take them, say how many are left out.
+ */
+static void
+copy_props(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
+{
+	uint32_t i, nfail = 0, nbad = 0;
+	int err = 0;
+	advfs_props_t p;
+
+	if (advfs_props_load(sv->dom, f, &p) != ADVFS_E_OK) {
+		bad(sv, name, f->tag.num, "extended attributes: not enough "
+		    "memory");
+		return;
+	}
+	for (i = 0; i < p.nprop; i++) {
+		const advfs_prop_t *e = &p.prop[i];
+
+		if (e->bad != NULL) {
+			nbad++;
+			continue;
+		}
+#ifdef __linux__
+		/* The same as a set-id bit */
+		if (strcmp(e->name, "security.capability") == 0) {
+			lost_priv(sv);
+			continue;
+		}
+		/* Others are for the system, and some of them give rights or
+		 * change what an overlay mount shows */
+		if ((strncmp(e->name, "user.", 5) != 0 &&
+		    strncmp(e->name, "system.posix_acl_", 17) != 0) ||
+		    strncmp(e->name, "user.overlay.", 13) == 0) {
+			err = EPERM;
+			nfail++;
+			continue;
+		}
+		if (fd >= 0 && fsetxattr(fd, e->name, e->value, e->valuelen,
+		    XATTR_CREATE) == 0)
+			continue;
+		err = fd >= 0 ? errno : EOPNOTSUPP;
+#else
+		(void)fd;
+		err = ENOTSUP;
+#endif
+		nfail++;
+	}
+	if (nfail > 0)
+		bad(sv, name, f->tag.num, "%u of %u extended attributes not "
+		    "copied: %s", nfail, p.nprop, strerror(err));
+	if (p.old)
+		bad(sv, name, f->tag.num, "extended attributes of a version "
+		    "3 volume not copied");
+	if (nbad > 0 || p.why != NULL)
+		bad(sv, name, f->tag.num, "extended attributes are lost");
+	advfs_props_free(&p);
+}
+
+/* What comes after the content */
+static void
+copy_meta(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
+    const char *name)
+{
+	sv->priv = false;
+	copy_props(sv, f, fd, name);
+	set_attr(sv, f, fd, dfd, name);
+}
+
+/* Everything is copied: the attributes of the directories */
+static void
+finish_dirs(struct sv *sv)
+{
+	const struct sv_dir *d;
+	advfs_file_t f;
+	uint32_t i;
+	int fd;
+
+	/* A directory comes after the one that it is in */
+	for (i = sv->ndir - 1U; i > 0; i--) {
+		d = &sv->dir[i];
+		if (d->cell.vd == 0)
+			continue;
+		if (advfs_file_open_cell(sv->dom, &d->cell, &f) != ADVFS_E_OK) {
+			bad(sv, d->name, 0, "attributes not set");
+			continue;
+		}
+		fd = dir_open(sv, i);
+		if (fd < 0) {
+			bad(sv, d->name, f.tag.num, "attributes not set: %s",
+			    strerror(errno));
+		} else {
+			copy_meta(sv, &f, fd, -1, d->name);
+			close(fd);
+		}
+		advfs_file_close(&f);
+	}
+}
+
+/* The names in a directory go to dfd */
+static int
+copy_names(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
+{
+	struct ent e = { dfd, sv };
+	uint32_t nbad;
+	int stop;
+
+	if (f->map.err != ADVFS_MAP_OK)
+		bad(sv, name, f->tag.num, "%s: names can be missing",
+		    f->map.why);
+	stop = advfs_dir_walk(sv->dom, f, copy_child, &e, &nbad);
+	if (nbad > 0)
+		bad(sv, name, f->tag.num, "%u damaged entries", nbad);
+	return stop ? ADVFS_E_IO : ADVFS_E_OK;
+}
+
+static int NOINLINE
+copy_symlink(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
+{
+	char target[ADVFS_PGSZ + 1U];
+	uint32_t num = f->tag.num;
+
+	memset(target, 0, sizeof(target));
+	if (f->map.npages == 0 ||
+	    advfs_file_page(sv->dom, f, 0, target) != ADVFS_E_OK ||
+	    f->attr.size <= 0 || f->attr.size >= ADVFS_PGSZ) {
+		bad(sv, name, num, "the target of the link is lost");
+		(void)seen(sv, num, true);
+		return ADVFS_E_OK;
+	}
+	target[f->attr.size] = '\0';
+	if (symlinkat(target, dfd, name) != 0) {
+		bad(sv, name, num, "%s", strerror(errno));
+		return errno == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+	}
+	(void)seen(sv, num, true);
+	if (strlen(target) != (size_t)f->attr.size)
+		bad(sv, name, num, "the target of the link is cut off");
+	copy_meta(sv, f, -1, dfd, name);
+	keep_name(sv, f, name);
+	sv->nfiles++;
+	return ADVFS_E_OK;
+}
+
+/* Blocks behind the end of a file can be allocated in advance, or the size is
+ * damaged.  Nobody can tell, so this is no problem, but the user can look. */
+static void
+note_behind(struct sv *sv, const advfs_file_t *f, const char *name)
+{
+	uint64_t end, from;
+	char nm[4U * ADVFS_DIR_MAX_NAME + 8U];
+	uint32_t i, n = 0;
+
+	if (!f->has_attr || f->attr.size < 0)
+		return;
+	end = ((uint64_t)f->attr.size + ADVFS_PGSZ - 1U) / ADVFS_PGSZ;
+	for (i = 0; i < f->map.nrun; i++) {
+		const advfs_run_t *r = &f->map.run[i];
+
+		from = r->page > end ? r->page : end;
+		if (r->blk != ADVFS_XTNT_TERM &&
+		    from < (uint64_t)r->page + r->cnt)
+			n += (uint32_t)(r->page + (uint64_t)r->cnt - from);
+	}
+	if (n > 0)
+		fprintf(sv->log, "\"%s\" (tag %u): note: %u pages behind the "
+		    "end of the file are left out\n", advfs_name_str(name,
+		    (uint32_t)strlen(name), nm, sizeof(nm)), f->tag.num, n);
+}
+
+static int
+copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
+{
+	uint32_t num = f->tag.num, lost, type, dir, was;
+	int fd, rc = ADVFS_E_OK;
+	bool guess;
+
+	type = file_type(sv, f, &guess);
+	if (guess)
+		bad(sv, name, num, "the file type is lost, this looks like a "
+		    "%s", type == S_IFDIR ? "directory" : "file");
+	if (type == S_IFDIR) {
+		if (sv->depth >= MAX_DEPTH) {
+			bad(sv, name, num, "too deep");
+			return ADVFS_E_OK;
+		}
+		if (mkdirat(dfd, name, 0700) != 0) {
+			bad(sv, name, num, "%s", strerror(errno));
+			return errno == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+		}
+		fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+		if (fd < 0) {
+			/* Not seen: it gets a place in lost+found */
+			bad(sv, name, num, "%s", strerror(errno));
+			(void)unlinkat(dfd, name, AT_REMOVEDIR);
+			return ADVFS_E_OK;
+		}
+		(void)seen(sv, num, true);
+		dir = dir_add(sv, name, &f->cell);
+		if (dir == 0) {
+			bad(sv, name, num, "not enough memory");
+			close(fd);
+			return ADVFS_E_IO;
+		}
+		was = sv->cur;
+		sv->cur = dir;
+		sv->depth++;
+		rc = copy_names(sv, f, fd, name);
+		sv->depth--;
+		sv->cur = was;
+		close(fd);
+		return rc;
+	}
+
+	if (link_name(sv, num, type, dfd, name))
+		return ADVFS_E_OK;
+	if (type == S_IFLNK)
+		return copy_symlink(sv, f, dfd, name);
+	if (type != S_IFREG) {
+		mode_t mask = umask(0);
+
+		fd = type == S_IFIFO ?
+		    mkfifoat(dfd, name, f->attr.mode & 0777U) : -1;
+		if (fd != 0 && type == S_IFIFO) {
+			rc = errno;
+			(void)umask(mask);
+			bad(sv, name, num, "%s", strerror(rc));
+			return rc == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+		}
+		(void)umask(mask);
+		(void)seen(sv, num, true);
+		if (fd == 0) {
+			copy_meta(sv, f, -1, dfd, name);
+			keep_name(sv, f, name);
+			sv->nfiles++;
+		} else {
+			bad(sv, name, num, "special file left out (mode %o, "
+			    "device %x)", f->attr.mode, f->attr.rdev);
+		}
+		return ADVFS_E_OK;
+	}
+
+	/* Damaged maps can all lead to the same blocks */
+	if (f->map.nblks > sv->room) {
+		(void)seen(sv, num, true);
+		bad(sv, name, num, "left out: the files have far more data "
+		    "than the volumes");
+		return ADVFS_E_OK;
+	}
+	sv->room -= f->map.nblks;
+	fd = openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0) {
+		bad(sv, name, num, "%s", strerror(errno));
+		return errno == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+	}
+	(void)seen(sv, num, true);
+	if (f->has_attr && f->attr.size < 0)
+		bad(sv, name, num, "the size is lost, the copy has all pages");
+	rc = advfs_file_copy(sv->dom, f, fd, &lost);
+	if (rc == ADVFS_E_CORRUPT) {
+		bad(sv, name, num, "not complete: a file with size %lld and "
+		    "%u pages is not possible here", (long long)f->attr.size,
+		    f->map.npages);
+		rc = ADVFS_E_OK;
+	} else if (rc != ADVFS_E_OK)
+		bad(sv, name, num, "writing: %s", strerror(errno));
+	copy_meta(sv, f, fd, dfd, name);
+	/* The disk can be full, or fail, only when the data gets there */
+	if (rc == ADVFS_E_OK && fsync(fd) != 0) {
+		bad(sv, name, num, "writing: %s", strerror(errno));
+		rc = ADVFS_E_IO;
+	}
+	if (close(fd) != 0 && rc == ADVFS_E_OK) {
+		bad(sv, name, num, "writing: %s", strerror(errno));
+		rc = ADVFS_E_IO;
+	}
+	if (f->map.err != ADVFS_MAP_OK)
+		bad(sv, name, num, "not complete: the file %s", f->map.why);
+	if (lost > 0)
+		bad(sv, name, num, "%u pages could not be read", lost);
+	note_behind(sv, f, name);
+	keep_name(sv, f, name);
+	if (rc == ADVFS_E_OK)
+		sv->nfiles++;
+	return rc;
+}
+
+/* Files that no directory names, in lost+found/#<tag> */
+static int
+copy_lost(struct sv *sv, const advfs_file_t *f, int top, int *lf)
+{
+	char name[40];
+	uint32_t i;
+	int rc;
+
+	if (*lf < 0) {
+		/* The volume can have had such a name itself */
+		snprintf(sv->lf, sizeof(sv->lf), "lost+found");
+		for (i = 1; mkdirat(top, sv->lf, 0700) != 0; i++) {
+			if (errno != EEXIST || i >= 1000000U) {
+				bad(sv, sv->lf, f->tag.num, "%s",
+				    strerror(errno));
+				return ADVFS_E_IO;
+			}
+			snprintf(sv->lf, sizeof(sv->lf), "lost+found.%u", i);
+		}
+		*lf = openat(top, sv->lf,
+		    O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+		if (*lf < 0) {
+			bad(sv, sv->lf, f->tag.num, "%s", strerror(errno));
+			return ADVFS_E_IO;
+		}
+		sv->lf_dir = dir_add(sv, sv->lf, NULL);
+		if (sv->lf_dir == 0) {
+			bad(sv, sv->lf, f->tag.num, "not enough memory");
+			return ADVFS_E_IO;
+		}
+	}
+	snprintf(name, sizeof(name), "#%u", f->tag.num);
+	if (faccessat(*lf, name, F_OK, AT_SYMLINK_NOFOLLOW) == 0)
+		snprintf(name, sizeof(name), "#%u.%x.%u.%u", f->tag.num,
+		    f->tag.seq, f->cell.page, f->cell.cell);
+	sv->cur = sv->lf_dir;
+	rc = copy_entry(sv, f, *lf, name);
+	sv->cur = 0;
+	(void)seen(sv, f->tag.num, true);	/* there is no other way */
+	return rc;
+}
+
+/* Whether an mcell without a usable tag is what is left of a file */
+static bool
+is_left(struct sv *sv, const advfs_file_t *f)
+{
+	advfs_tag_record_t rec;
+	uint32_t seq;
+
+	if (f->map.err == ADVFS_MAP_NOREC || (f->has_attr ?
+	    advfs_attr_deleted(&f->attr) : f->map.nblks == 0))
+		return false;
+	if (advfs_tag_read(sv->dom, f->tag.num, &rec) != ADVFS_E_OK)
+		return true;
+	/* The tag of a deleted file is free, but still counts its uses.  The
+	 * file has no links then. */
+	seq = ADVFS_R16(rec.u.inuse.seqNo);
+	return (seq & ADVFS_TD_IN_USE) || seq < (f->tag.seq & 0x7fffU) ||
+	    (seq == (f->tag.seq & 0x7fffU) && f->has_attr &&
+	    f->attr.nlink > 0);
+}
+
+/*
+ * Look for primary mcells on all BMT pages.  With root, only for that of the
+ * root directory, which is then left open.
+ */
+static int
+scan_cells(struct sv *sv, int top, int *lf, advfs_file_t *root)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_cell_ref_t c;
+	advfs_file_t f;
+	uint32_t i, r, k, num;
+	int rc;
+
+	for (i = 0; i < sv->dom->nvol; i++) {
+		const advfs_map_t *map = &sv->dom->vol[i].rsv[ADVFS_RSV_BMT];
+
+		c.vd = sv->dom->vol[i].vd;
+		if (map->err != ADVFS_MAP_OK && root == NULL) {
+			sv->nbad++;
+			fprintf(sv->log, "The BMT of volume %u %s: files can "
+			    "be missing.\n", c.vd, map->why);
+		}
+		for (r = 0; r < map->nrun; r++) {
+			if (map->run[r].blk == ADVFS_XTNT_TERM)
+				continue;
+			for (k = 0; k < map->run[r].cnt; k++) {
+				c.page = map->run[r].page + k;
+				if (advfs_rsv_read(sv->dom, c.vd,
+				    ADVFS_RSV_BMT, c.page, buf) != ADVFS_E_OK ||
+				    advfs_bmt_page_validate((const void *)buf)
+				    != ADVFS_E_OK) {
+					if (root != NULL)
+						continue;
+					sv->nbad++;
+					fprintf(sv->log, "BMT page %u of "
+					    "volume %u cannot be used: files "
+					    "can be missing.\n", c.page, c.vd);
+					continue;
+				}
+				for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS;
+				    c.cell++) {
+					if (advfs_file_open_cell(sv->dom, &c,
+					    &f) != ADVFS_E_OK)
+						continue;
+					num = f.tag.num;
+					rc = ADVFS_E_OK;
+					if (root != NULL &&
+					    num == ADVFS_TAG_ROOT &&
+					    looks_like_dir(sv, &f)) {
+						*root = f;
+						return ADVFS_E_OK;
+					}
+					if (root == NULL &&
+					    num > ADVFS_TAG_ROOT &&
+					    !seen(sv, num, false) &&
+					    is_left(sv, &f))
+						rc = copy_lost(sv, &f, top, lf);
+					advfs_file_close(&f);
+					if (rc != ADVFS_E_OK)
+						return rc;
+				}
+			}
+		}
+	}
+	return root == NULL ? ADVFS_E_OK : ADVFS_E_NOENT;
+}
+
+/*
+ * The outermost directory without a name that has directory num in it, going
+ * by what the attributes say.
+ */
+static uint32_t
+outermost(struct sv *sv, uint32_t num)
+{
+	uint32_t cur = num, up, i;
+	advfs_file_t f;
+	bool ok;
+
+	for (i = 0; i < MAX_DEPTH; i++) {
+		if (open_tag(sv, cur, &f) != ADVFS_E_OK)
+			return num;
+		up = f.has_attr ? f.attr.dir.num : 0;
+		advfs_file_close(&f);
+		if (up <= ADVFS_TAG_ROOT || up >= sv->ntags || up == cur ||
+		    seen(sv, up, false) ||
+		    open_tag(sv, up, &f) != ADVFS_E_OK)
+			return cur;
+		ok = is_dir(sv, &f) &&
+		    !(f.has_attr && advfs_attr_deleted(&f.attr));
+		advfs_file_close(&f);
+		if (!ok)
+			return cur;
+		cur = up;
+	}
+	return num;		/* a circle */
+}
+
+/* Copy a file that has no name by now, unless it was deleted */
+static int
+copy_tag(struct sv *sv, uint32_t num, bool dirs, int top, int *lf)
+{
+	int rc = ADVFS_E_OK;
+	advfs_file_t f;
+
+	if (seen(sv, num, false) ||
+	    open_tag(sv, num, &f) != ADVFS_E_OK)
+		return ADVFS_E_OK;
+	if (!(f.has_attr && advfs_attr_deleted(&f.attr)) &&
+	    (!dirs || is_dir(sv, &f)))
+		rc = copy_lost(sv, &f, top, lf);
+	advfs_file_close(&f);
+	return rc;
+}
+
+/* Tags in use that lead to nothing, and that no name has shown */
+static void
+report_lost(struct sv *sv)
+{
+	advfs_file_t f;
+	char name[16];
+	uint32_t num;
+
+	for (num = ADVFS_TAG_ROOT + 1U; num < sv->ntags; num++) {
+		if (seen(sv, num, false) ||
+		    tag_bit(sv, sv->told, num, false) ||
+		    !tag_bit(sv, sv->used, num, false))
+			continue;
+		if (open_tag(sv, num, &f) == ADVFS_E_OK) {
+			advfs_file_close(&f);	/* deleted */
+			continue;
+		}
+		snprintf(name, sizeof(name), "#%u", num);
+		bad(sv, name, num, "the file is lost, and so is its name");
+	}
+}
+
+static int
+copy_unnamed(struct sv *sv, int top)
+{
+	advfs_tdir_pg_t td;
+	uint32_t num, up, i;
+	int lf = -1, rc = ADVFS_E_OK, pass;
+
+	for (num = 0; num < sv->dom->td_pages; num++) {
+		if (advfs_rsv_read(sv->dom, 1, ADVFS_RSV_TAGDIR, num, &td) !=
+		    ADVFS_E_OK) {
+			sv->nbad++;
+			fprintf(sv->log, "Tag directory page %u cannot be "
+			    "read: files can be missing.\n", num);
+			continue;
+		}
+		if (advfs_tdir_pg_hdr_validate(&td.tpPgHdr) != ADVFS_E_OK) {
+			sv->nbad++;
+			fprintf(sv->log, "Tag directory page %u is damaged: "
+			    "files can be missing.\n", num);
+		}
+		for (i = 1; i < ADVFS_TD_TAGS_PG; i++) {
+			if (ADVFS_R16(td.tMapA[i].u.inuse.seqNo) &
+			    ADVFS_TD_IN_USE)
+				(void)tag_bit(sv, sv->used,
+				    num * ADVFS_TD_TAGS_PG + i, true);
+		}
+	}
+
+	/*
+	 * Directories first, so that the files in them keep their names, and
+	 * for the same reason the outermost ones before those in them.
+	 */
+	for (pass = 0; pass < 2; pass++) {
+		for (num = ADVFS_TAG_ROOT + 1U; num < sv->ntags &&
+		    rc == ADVFS_E_OK; num++) {
+			if (seen(sv, num, false) ||
+			    !tag_bit(sv, sv->used, num, false))
+				continue;
+			up = pass == 0 ? outermost(sv, num) : num;
+			if (up != num)
+				rc = copy_tag(sv, up, true, top, &lf);
+			if (rc == ADVFS_E_OK)
+				rc = copy_tag(sv, num, pass == 0, top, &lf);
+		}
+	}
+
+	/* Then the mcells: the tag directory can be damaged too */
+	if (rc == ADVFS_E_OK)
+		rc = scan_cells(sv, top, &lf, NULL);
+	if (rc == ADVFS_E_OK)
+		report_lost(sv);
+	if (lf >= 0)
+		close(lf);
+	return rc;
+}
+
+/* *made: it was not there.  *mode: what it had. */
+static int
+open_target(const char *dir, mode_t *mode, bool *made)
+{
+	struct dirent *de;
+	struct stat st;
+	bool empty = true;
+	int fd, dup_fd;
+	size_t len = strlen(dir);
+	char *path;
+	DIR *d;
+
+	/* With a slash at the end open() would follow a symlink */
+	while (len > 1 && dir[len - 1U] == '/')
+		len--;
+	path = malloc(len + 1U);
+	if (path == NULL) {
+		fprintf(stderr, "%s: not enough memory\n", dir);
+		return -1;
+	}
+	memcpy(path, dir, len);
+	path[len] = '\0';
+	*made = mkdir(dir, 0700) == 0;
+	if (!*made && errno != EEXIST) {
+		fprintf(stderr, "%s: %s\n", dir, strerror(errno));
+		free(path);
+		return -1;
+	}
+	fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	free(path);
+	if (fd < 0) {
+		fprintf(stderr, "%s: %s\n", dir, errno == ELOOP ||
+		    errno == ENOTDIR ? "not a directory" : strerror(errno));
+		return -1;
+	}
+	/* Its owner could put links in the way of what is copied */
+	if (fstat(fd, &st) != 0 || st.st_uid != geteuid()) {
+		fprintf(stderr, "%s: belongs to another user, give a new "
+		    "directory\n", dir);
+		close(fd);
+		return -1;
+	}
+	*mode = st.st_mode & 07777U;
+	if (fchmod(fd, 0700) != 0 && (*mode & 022U) != 0) {
+		fprintf(stderr, "%s: others can write to it: %s\n", dir,
+		    strerror(errno));
+		close(fd);
+		return -1;
+	}
+	dup_fd = dup(fd);
+	d = dup_fd < 0 ? NULL : fdopendir(dup_fd);
+	if (d == NULL) {
+		fprintf(stderr, "%s: %s\n", dir, strerror(errno));
+		if (dup_fd >= 0)
+			close(dup_fd);
+		(void)fchmod(fd, *mode);
+		close(fd);
+		return -1;
+	}
+	while (errno = 0, (de = readdir(d)) != NULL) {
+		if (strcmp(de->d_name, ".") != 0 &&
+		    strcmp(de->d_name, "..") != 0)
+			empty = false;
+	}
+	if (errno != 0) {
+		fprintf(stderr, "%s: %s\n", dir, strerror(errno));
+		closedir(d);
+		(void)fchmod(fd, *mode);
+		close(fd);
+		return -1;
+	}
+	closedir(d);
+	if (!empty) {
+		fprintf(stderr, "%s: not empty\n", dir);
+		(void)fchmod(fd, *mode);
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static int
+salvage(advfs_dom_t *dom, const char *dir, FILE *log)
+{
+	struct sv sv;
+	advfs_replay_t rr;
+	advfs_jrnl_t j;
+	advfs_file_t root;
+	struct sv_name *n;
+	bool have_root, made;
+	mode_t mode;
+	uint32_t i;
+	int top, rc;
+
+	memset(&sv, 0, sizeof(sv));
+	memset(&rr, 0, sizeof(rr));
+	/* In memory; without a replay the last changes would be missing */
+	rc = advfs_jrnl_load(dom, &j, false);
+	if (rc == ADVFS_E_OK && !j.clean) {
+		rc = advfs_jrnl_replay(dom, &j, 0, &rr, log);
+		if (rc != ADVFS_E_OK && !rr.rest) {
+			advfs_dom_discard(dom);
+			advfs_dom_load(dom);
+		}
+	}
+	if (rc != ADVFS_E_OK || rr.nfail > 0) {
+		sv.nbad++;
+		fprintf(log, "The journal cannot be used%s: the last changes "
+		    "can be missing.\n", rc == ADVFS_E_OK || rr.rest ?
+		    " completely" : "");
+	}
+	if (rc == ADVFS_E_OK && j.empty && j.ntorn > 0) {
+		sv.nbad++;
+		fprintf(log, "Nothing in the journal can be read: the last "
+		    "changes can be missing.\n");
+	}
+	if (j.njunk > 0) {
+		sv.nbad++;
+		fprintf(log, "%u of %u pages of the journal are damaged: the "
+		    "last changes can be missing.\n", j.njunk, j.npages);
+	}
+	advfs_jrnl_free(&j);
+
+	top = open_target(dir, &mode, &made);
+	if (top < 0) {
+		rc = ADVFS_E_IO;
+		goto out;
+	}
+	sv.dom = dom;
+	sv.top = top;
+	sv.log = log;
+	sv.is_root = geteuid() == 0;
+	sv.ntags = dom->td_pages * ADVFS_TD_TAGS_PG;
+	sv.seen = calloc(1, sv.ntags / 8U + 1U);
+	sv.told = calloc(1, sv.ntags / 8U + 1U);
+	sv.used = calloc(1, sv.ntags / 8U + 1U);
+	sv.names = calloc(NHASH, sizeof(*sv.names));
+	if (sv.seen == NULL || sv.told == NULL || sv.used == NULL ||
+	    sv.names == NULL) {
+		(void)fchmod(top, mode);
+		free(sv.seen);
+		free(sv.told);
+		free(sv.used);
+		free(sv.names);
+		close(top);
+		fprintf(stderr, "%s: out of memory\n", dir);
+		rc = ADVFS_E_NOMEM;
+		goto out;
+	}
+	sv.ndir = 1;
+	/* Some files can share blocks by mistake, but not all of them */
+	for (i = 0; i < dom->nvol; i++)
+		sv.room += 2ULL * dom->vol[i].pgs;
+
+	rc = open_tag(&sv, ADVFS_TAG_ROOT, &root);
+	if (rc != ADVFS_E_OK) {
+		bad(&sv, "/", ADVFS_TAG_ROOT, "the tag is damaged");
+		rc = scan_cells(&sv, top, NULL, &root);
+	}
+	have_root = rc == ADVFS_E_OK;
+	if (have_root) {
+		(void)seen(&sv, ADVFS_TAG_ROOT, true);
+		rc = copy_names(&sv, &root, top, "/");
+	} else {
+		bad(&sv, "/", ADVFS_TAG_ROOT, "the root directory is lost");
+		rc = ADVFS_E_OK;
+	}
+	if (rc == ADVFS_E_OK)
+		rc = copy_unnamed(&sv, top);
+	finish_dirs(&sv);
+	/* A directory of the caller stays as it was */
+	if (have_root && made)
+		copy_meta(&sv, &root, top, -1, "/");
+	if (!made || !have_root || !root.has_attr)
+		(void)fchmod(top, mode);
+	if (fsync(top) != 0 && errno != EINVAL && rc == ADVFS_E_OK) {
+		bad(&sv, "/", ADVFS_TAG_ROOT, "writing: %s", strerror(errno));
+		rc = ADVFS_E_IO;
+	}
+	if (have_root)
+		advfs_file_close(&root);
+	close(top);
+	for (i = 1; i < sv.ndir; i++)
+		free(sv.dir[i].name);
+	free(sv.dir);
+	for (i = 0; i < NHASH; i++) {
+		while ((n = sv.names[i]) != NULL) {
+			sv.names[i] = n->next;
+			free(n);
+		}
+	}
+	free(sv.names);
+	free(sv.seen);
+	free(sv.told);
+	free(sv.used);
+	if (sv.npriv > 0)
+		fprintf(log, "Set-id bits or capabilities of %u files were "
+		    "left out.\n", sv.npriv);
+	fprintf(log, "%u files copied, %u problems%s\n", sv.nfiles, sv.nbad,
+	    rc != ADVFS_E_OK ? ", stopped early" : "");
+	if (rc == ADVFS_E_OK && sv.nbad > 0)
+		rc = ADVFS_E_CORRUPT;
+out:
+	advfs_dom_discard(dom);
+	advfs_dom_load(dom);
+	return rc;
+}
+
+int
+advfs_salvage(advfs_dom_t *dom, const char *dir, FILE *log)
+{
+	const rlim_t want = MAX_DEPTH + 64U;
+	struct sigaction ign, was;
+	struct rlimit lim, more;
+	bool raised = false, sig;
+	int rc;
+
+	if (dom->nchanged > 0 || dom->savepoint)
+		return ADVFS_E_IO;
+
+	/* A file that is too large is an error like others, not the end */
+	memset(&ign, 0, sizeof(ign));
+	ign.sa_handler = SIG_IGN;
+	sigemptyset(&ign.sa_mask);
+	sig = sigaction(SIGXFSZ, &ign, &was) == 0;
+	/* One directory is open for each level */
+	if (getrlimit(RLIMIT_NOFILE, &lim) == 0 &&
+	    lim.rlim_cur != RLIM_INFINITY && lim.rlim_cur < want) {
+		more = lim;
+		more.rlim_cur = lim.rlim_max == RLIM_INFINITY ||
+		    lim.rlim_max > want ? want : lim.rlim_max;
+		raised = setrlimit(RLIMIT_NOFILE, &more) == 0;
+	}
+
+	rc = salvage(dom, dir, log);
+
+	if (raised)
+		(void)setrlimit(RLIMIT_NOFILE, &lim);
+	if (sig)
+		(void)sigaction(SIGXFSZ, &was, NULL);
+	return rc;
+}

@@ -1,0 +1,52 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs_check.h -- check the consistency of an AdvFS domain and repair it.
+ *
+ * The journal has to be replayed first (advfs_jrnl_replay).  Repairs go
+ * through advfs_dom_write() and stay in memory until advfs_dom_commit().
+ */
+
+#ifndef _ADVFS_CHECK_H_
+#define _ADVFS_CHECK_H_
+
+#include <stdio.h>
+
+#include "advfs_dom.h"
+
+typedef struct advfs_check_opt {
+	FILE		*out;
+	bool		 fix_safe;	/* repairs that cannot lose anything */
+	bool		 fix_all;	/* the others too */
+	bool		 verbose;	/* no limit for messages of one kind */
+} advfs_check_opt_t;
+
+typedef struct advfs_check_res {
+	uint32_t	nerr;		/* errors that the first pass found */
+	uint32_t	nunsafe;	/* those that need fix_all */
+	uint32_t	nleak;		/* leaks that the first pass found */
+	uint32_t	nfixed;		/* repairs made */
+	uint32_t	nleft;		/* errors the last pass still found */
+	uint32_t	nleak_left;
+	uint32_t	nio;		/* read errors */
+	uint32_t	rounds;
+	bool		fatal;		/* the domain cannot be read */
+	bool		nomem;		/* ... for lack of memory */
+	bool		missing_vol;	/* not all volumes were given */
+	bool		 shared;	/* blocks had several owners */
+	bool		unstable;	/* repairs did not come to an end */
+	/* What there is */
+	uint32_t	nfiles, ndirs, nother;
+	uint64_t	nused, ntotal;	/* blocks */
+} advfs_check_res_t;
+
+/*
+ * Check the domain, and repair it if opt says so.  An error is something
+ * that makes the file system lose or mix up data, or stop.  A leak is space
+ * or a file that nothing refers to: a crash between the transactions of one
+ * system call can leave these behind, and they do no harm.
+ */
+void advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
+    advfs_check_res_t *res);
+
+#endif /* _ADVFS_CHECK_H_ */

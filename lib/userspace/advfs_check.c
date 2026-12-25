@@ -1,0 +1,3060 @@
+/* $NetBSD$ */
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs_check.c -- check the consistency of an AdvFS domain and repair it.
+ * See advfs_check.h.
+ *
+ * A round looks at everything once, from the superblock down to the storage
+ * bitmap, and repairs what it is allowed to as it goes.  Rounds repeat until
+ * one has nothing left to repair, because a repair can uncover other
+ * problems: the names of a file that had to be removed, for example.
+ */
+
+#include <sys/stat.h>
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "advfs/ods_validate.h"
+#include "advfs/advfs_errno.h"
+#include "advfs_check.h"
+#include "advfs_jrnl.h"
+#include "advfs_props.h"
+
+#define MAX_ROUNDS	10U
+#define MAX_MSGS	20U		/* of one kind in a round */
+#define MAX_KINDS	128U
+#define MIN_DATA_BLK	(MSFS_RESERVED_BLKS + 128U)	/* as the module */
+#define LOST_FOUND	"lost+found"
+
+/* What is known about a volume */
+struct volst {
+	uint32_t	 vd;
+	uint32_t	 pgs;
+	uint8_t		*used;		/* blocks something refers to */
+	uint8_t		*rsv;		/* those of the reserved bitfiles */
+	uint8_t		*dup;		/* blocks with several owners */
+	uint8_t		*sbm;		/* the storage bitmap */
+	uint32_t	 ndup;
+	uint32_t	 pad;		/* mkfs has blocks below this one, and */
+	uint32_t	 pad_from;	/* from here to pad_to, allocated */
+	uint32_t	 pad_to;	/* although nothing uses them */
+	uint8_t		*cell;		/* mcells in use, 28 for each page */
+	uint32_t	 bmt_pages;
+};
+
+enum { T_FREE, T_FILE, T_DIR, T_BAD };
+
+/* What is known about a tag */
+struct tagst {
+	uint8_t		 state;
+	bool		 has_attr;
+	bool		 guess;		/* the type is not what is on disk */
+	bool		 empty;		/* nothing is lost with it */
+	bool		 broken;	/* its map or a name has an error left */
+	bool		 no_target;	/* a symlink without its target */
+	bool		 deleted;	/* while it was in use */
+	uint16_t	 seq;
+	uint32_t	 nlink;		/* as stored */
+	uint32_t	 names;		/* directory entries, without . and .. */
+	uint32_t	 subdirs;
+	uint32_t	 children;
+	uint32_t	 parent;	/* of a directory */
+	uint32_t	 dot;		/* what "." is, 0 without one */
+	uint32_t	 dotdot;
+	uint32_t	 npages;
+};
+
+/* An allocation, or with cnt 0 an mcell whose claim changed */
+struct claim {
+	uint32_t	 vd;
+	uint32_t	 blk;
+	uint32_t	 cnt;
+	advfs_cell_ref_t cell;
+	bool		 was;
+};
+
+/* A repair that did not work, known by the text of its message */
+struct failed {
+	char		*msg;
+	uint32_t	 times;
+};
+
+struct ck {
+	advfs_dom_t	*dom;
+	const advfs_check_opt_t *opt;
+	advfs_check_res_t *res;
+	struct volst	*vol;
+	struct tagst	*tag;
+	uint32_t	 ntags;
+	uint32_t	 lost_found;
+	bool		 incomplete;	/* owners of blocks can be missing */
+	bool		 owners;	/* all mcells in use are claimed */
+	bool		 nomem;
+	uint32_t	 round;
+	uint32_t	 rfixed, rerr, rleak;	/* of this round */
+	const char	*kind[MAX_KINDS];
+	uint32_t	 kindcnt[MAX_KINDS];
+	uint32_t	 nkinds;
+	char		 msg[1400];	/* of the last problem */
+	struct claim	*claim;		/* made by the current repair */
+	uint32_t	 nclaim, claim_alloc;
+	struct failed	*failed;
+	uint32_t	 nfailed, failed_alloc;
+};
+
+enum sev {
+	LEAK,			/* harmless, repair is safe */
+	SAFE,			/* error, but the repair loses nothing */
+	RISK,			/* the repair can lose something */
+	NOFIX			/* there is no repair */
+};
+
+/* ------------------------------------------------------------------ */
+/* Reporting                                                          */
+/* ------------------------------------------------------------------ */
+
+static struct failed *
+failed_find(struct ck *ck, const char *msg)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->nfailed; i++) {
+		if (strcmp(ck->failed[i].msg, msg) == 0)
+			return &ck->failed[i];
+	}
+	return NULL;
+}
+
+static void
+failed_add(struct ck *ck, const char *msg)
+{
+	struct failed *f = failed_find(ck, msg);
+
+	if (f == NULL) {
+		if (ck->nfailed == ck->failed_alloc) {
+			uint32_t want = ck->failed_alloc * 2U + 16U;
+
+			f = realloc(ck->failed, want * sizeof(*f));
+			if (f == NULL) {
+				ck->nomem = true;
+				return;
+			}
+			ck->failed = f;
+			ck->failed_alloc = want;
+		}
+		f = &ck->failed[ck->nfailed];
+		f->times = 0;
+		f->msg = strdup(msg);
+		if (f->msg == NULL) {
+			ck->nomem = true;
+			return;
+		}
+		ck->nfailed++;
+	}
+	f->times++;
+}
+
+/*
+ * Report a problem.  True if the caller shall repair it.  Its changes are a
+ * unit: they end with done(), which takes them back if something failed.
+ */
+static bool __attribute__((format(printf, 3, 4)))
+prob(struct ck *ck, enum sev sev, const char *fmt, ...)
+{
+	bool fix = false;
+	uint32_t i;
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(ck->msg, sizeof(ck->msg), fmt, ap);
+	va_end(ap);
+	if (sev == LEAK || sev == SAFE)
+		fix = ck->opt->fix_safe;
+	else if (sev == RISK)
+		fix = ck->opt->fix_all;
+	if (fix) {
+		const struct failed *f = failed_find(ck, ck->msg);
+
+		/* Try again once, there can be more free space by then */
+		if (f != NULL && f->times >= 2U)
+			fix = false;
+		else
+			advfs_dom_save(ck->dom);
+	}
+
+	if (sev == LEAK)
+		ck->rleak++;
+	else
+		ck->rerr++;
+	if (ck->round == 1 && (sev == RISK || sev == NOFIX))
+		ck->res->nunsafe++;
+
+	for (i = 0; i < ck->nkinds && ck->kind[i] != fmt; i++)
+		;
+	if (i == ck->nkinds && i < MAX_KINDS) {
+		ck->kind[i] = fmt;
+		ck->kindcnt[i] = 0;
+		ck->nkinds++;
+	}
+	if (i < MAX_KINDS && ck->kindcnt[i]++ >= MAX_MSGS &&
+	    !ck->opt->verbose) {
+		if (ck->kindcnt[i] == MAX_MSGS + 1U)
+			fprintf(ck->opt->out,
+			    "        (more of this kind are only counted)\n");
+		return fix;
+	}
+	fputs(sev == LEAK ? "[LEAK] " : "[ERR]  ", ck->opt->out);
+	fputs(ck->msg, ck->opt->out);
+	fputs(fix ? ": repairing\n" : "\n", ck->opt->out);
+	return fix;
+}
+
+/* ------------------------------------------------------------------ */
+/* Bitmaps                                                            */
+/* ------------------------------------------------------------------ */
+
+static bool
+bit_get(const uint8_t *map, uint32_t n)
+{
+	return (map[n / 8U] >> (n % 8U)) & 1U;
+}
+
+static void
+bit_set(uint8_t *map, uint32_t n)
+{
+	map[n / 8U] |= (uint8_t)(1U << (n % 8U));
+}
+
+static void
+bit_clear(uint8_t *map, uint32_t n)
+{
+	map[n / 8U] &= (uint8_t)~(1U << (n % 8U));
+}
+
+static struct volst *
+vol_st(struct ck *ck, uint32_t vd)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		if (ck->vol[i].vd == vd)
+			return &ck->vol[i];
+	}
+	return NULL;
+}
+
+static uint8_t *
+cell_map(struct ck *ck, const advfs_cell_ref_t *c, uint32_t *bit)
+{
+	struct volst *v = vol_st(ck, c->vd);
+
+	if (v == NULL || c->page >= v->bmt_pages ||
+	    c->cell >= ADVFS_BSPG_CELLS)
+		return NULL;
+	*bit = c->page * ADVFS_BSPG_CELLS + c->cell;
+	return v->cell;
+}
+
+static bool
+cell_claimed(struct ck *ck, const advfs_cell_ref_t *c)
+{
+	uint32_t bit;
+	uint8_t *m = cell_map(ck, c, &bit);
+
+	return m == NULL || bit_get(m, bit);
+}
+
+/* Remember a claim, for claim_undo() */
+static void
+claim_note(struct ck *ck, uint32_t vd, uint32_t blk, uint32_t cnt,
+    const advfs_cell_ref_t *cell, bool was)
+{
+	struct claim *cl;
+
+	if (ck->nclaim == ck->claim_alloc) {
+		uint32_t want = ck->claim_alloc * 2U + 16U;
+
+		cl = realloc(ck->claim, want * sizeof(*cl));
+		if (cl == NULL) {
+			ck->nomem = true;
+			return;
+		}
+		ck->claim = cl;
+		ck->claim_alloc = want;
+	}
+	cl = &ck->claim[ck->nclaim++];
+	memset(cl, 0, sizeof(*cl));
+	cl->vd = vd;
+	cl->blk = blk;
+	cl->cnt = cnt;
+	if (cell != NULL)
+		cl->cell = *cell;
+	cl->was = was;
+}
+
+static void
+cell_claim(struct ck *ck, const advfs_cell_ref_t *c, bool set)
+{
+	uint32_t bit;
+	uint8_t *m = cell_map(ck, c, &bit);
+
+	if (m == NULL || bit_get(m, bit) == set)
+		return;
+	if (ck->dom->savepoint)
+		claim_note(ck, 0, 0, 0, c, !set);
+	if (set)
+		bit_set(m, bit);
+	else
+		bit_clear(m, bit);
+}
+
+/* Take back what a failed repair has claimed */
+static void
+claim_undo(struct ck *ck, const struct claim *cl)
+{
+	struct volst *v = vol_st(ck, cl->vd);
+	uint32_t i, bit;
+	uint8_t *m;
+
+	if (cl->cnt == 0) {
+		m = cell_map(ck, &cl->cell, &bit);
+		if (m != NULL && cl->was)
+			bit_set(m, bit);
+		else if (m != NULL)
+			bit_clear(m, bit);
+		return;
+	}
+	for (i = cl->blk; v != NULL && i < cl->blk + cl->cnt; i++) {
+		bit_clear(v->used, i);
+		bit_clear(v->sbm, i);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Ending a repair                                                    */
+/* ------------------------------------------------------------------ */
+
+/* The outcome of a repair */
+static void
+done(struct ck *ck, int rc, const char *what)
+{
+	uint32_t i;
+
+	if (rc == ADVFS_E_OK) {
+		advfs_dom_keep(ck->dom);
+		ck->nclaim = 0;
+		ck->rfixed++;
+		return;
+	}
+	advfs_dom_undo(ck->dom);
+	for (i = ck->nclaim; i > 0; i--)
+		claim_undo(ck, &ck->claim[i - 1U]);
+	ck->nclaim = 0;
+	failed_add(ck, ck->msg);
+	if (rc == ADVFS_E_NOMEM)
+		ck->nomem = true;
+	fprintf(ck->opt->out, "[ERR]  %s failed (error %d)\n", what, rc);
+}
+
+static void
+io_error(struct ck *ck, uint32_t vd, const char *what, uint32_t page)
+{
+	ck->res->nio++;
+	ck->incomplete = true;
+	ck->rerr++;
+	fprintf(ck->opt->out, "[ERR]  volume %u: read error, %s %u\n", vd,
+	    what, page);
+}
+
+/* ------------------------------------------------------------------ */
+/* Owners                                                             */
+/* ------------------------------------------------------------------ */
+
+/* Note the owner of blocks.  True if some of them have one already. */
+static bool
+claim_blocks(struct ck *ck, uint32_t vd, uint32_t blk, uint32_t cnt)
+{
+	struct volst *v = vol_st(ck, vd);
+	bool dup = false;
+	uint32_t b;
+
+	if (v == NULL)
+		return false;
+	for (b = blk; b < blk + cnt && b < v->pgs; b++) {
+		if (bit_get(v->used, b)) {
+			if (!bit_get(v->dup, b)) {
+				bit_set(v->dup, b);
+				v->ndup++;
+			}
+			dup = true;
+		} else {
+			bit_set(v->used, b);
+		}
+	}
+	return dup;
+}
+
+/* ------------------------------------------------------------------ */
+/* Changes                                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Whether an mcell is free.  Until all files have claimed theirs, one with a
+ * tag can still belong to a file that was not looked at yet.
+ */
+static bool
+cell_free(struct ck *ck, const advfs_cell_ref_t *c, const advfs_bmt_page_t *pg)
+{
+	return !cell_claimed(ck, c) &&
+	    (ck->owners || pg->bsMCA[c->cell].tag.num == 0);
+}
+
+/* Write the free list of a BMT page */
+static int
+bmt_relink(struct ck *ck, uint32_t vd, uint32_t page)
+{
+	advfs_bmt_page_t pg;
+	advfs_cell_ref_t c = { vd, page, 0 };
+	advfs_mcell_id_t next;
+	uint32_t i, n = 0;
+	int rc;
+
+	rc = advfs_rsv_read(ck->dom, vd, ADVFS_RSV_BMT, page, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	memset(&next, 0, sizeof(next));
+	for (i = ADVFS_BSPG_CELLS; i > 0; i--) {
+		c.cell = i - 1U;
+		if (!cell_free(ck, &c, &pg))
+			continue;
+		memset(&pg.bsMCA[c.cell], 0, sizeof(pg.bsMCA[c.cell]));
+		pg.bsMCA[c.cell].nextMCId = next;
+		next.cell = c.cell & 0x1fU;
+		next.page = page & 0x7ffffffU;
+		n++;
+	}
+	pg.nextfreeMCId = next;
+	pg.freeMcellCnt = ADVFS_W32(n);
+	return advfs_rsv_write(ck->dom, vd, ADVFS_RSV_BMT, page, &pg);
+}
+
+/* Give up an mcell */
+static int
+cell_release(struct ck *ck, const advfs_cell_ref_t *c)
+{
+	advfs_bmt_page_t pg;
+	int rc;
+
+	rc = advfs_rsv_read(ck->dom, c->vd, ADVFS_RSV_BMT, c->page, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	memset(&pg.bsMCA[c->cell], 0, sizeof(pg.bsMCA[c->cell]));
+	rc = advfs_rsv_write(ck->dom, c->vd, ADVFS_RSV_BMT, c->page, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	cell_claim(ck, c, false);
+	return bmt_relink(ck, c->vd, c->page);
+}
+
+/* Take a free mcell on a volume; its content is up to the caller */
+static int
+cell_alloc(struct ck *ck, uint32_t vd, advfs_cell_ref_t *c)
+{
+	struct volst *v = vol_st(ck, vd);
+	advfs_bmt_page_t pg;
+
+	if (v == NULL)
+		return ADVFS_E_NOENT;
+	c->vd = vd;
+	for (c->page = 0; c->page < v->bmt_pages; c->page++) {
+		if (advfs_rsv_read(ck->dom, vd, ADVFS_RSV_BMT, c->page, &pg) !=
+		    ADVFS_E_OK || advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
+			continue;
+		for (c->cell = 0; c->cell < ADVFS_BSPG_CELLS; c->cell++) {
+			/* 0/0 ends a chain, so nothing can refer to it */
+			if (!cell_free(ck, c, &pg) ||
+			    (c->page == 0 && c->cell == 0))
+				continue;
+			cell_claim(ck, c, true);
+			return bmt_relink(ck, vd, c->page);
+		}
+	}
+	return ADVFS_E_NOENT;
+}
+
+/* Find cnt free blocks in a row and allocate them */
+static int
+blocks_alloc(struct ck *ck, uint32_t vd, uint32_t cnt, uint32_t *blk)
+{
+	struct volst *v = vol_st(ck, vd);
+	uint32_t b, run = 0, i;
+
+	if (v == NULL || v->sbm == NULL)
+		return ADVFS_E_IO;	/* not the same as a full volume */
+	for (b = MIN_DATA_BLK; b < v->pgs; b++) {
+		if (bit_get(v->used, b) || bit_get(v->sbm, b)) {
+			run = 0;
+			continue;
+		}
+		if (++run < cnt)
+			continue;
+		*blk = b + 1U - cnt;
+		for (i = *blk; i <= b; i++) {
+			bit_set(v->used, i);
+			bit_set(v->sbm, i);
+		}
+		claim_note(ck, vd, *blk, cnt, NULL, false);
+		return advfs_sbm_modify(ck->dom, vd, *blk, cnt, true);
+	}
+	return ADVFS_E_NOENT;
+}
+
+static bool
+cell_in(const advfs_cell_ref_t *c, const advfs_cell_ref_t *list, uint32_t n)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		if (memcmp(c, &list[i], sizeof(*c)) == 0)
+			return true;
+	}
+	return false;
+}
+
+static int
+cell_read(struct ck *ck, const advfs_cell_ref_t *c, advfs_bmt_page_t *pg)
+{
+	return advfs_rsv_read(ck->dom, c->vd, ADVFS_RSV_BMT, c->page, pg);
+}
+
+static int
+cell_write(struct ck *ck, const advfs_cell_ref_t *c,
+    const advfs_bmt_page_t *pg)
+{
+	return advfs_rsv_write(ck->dom, c->vd, ADVFS_RSV_BMT, c->page, pg);
+}
+
+/* An entry of an extent map that is to be written */
+struct xt {
+	advfs_extent_t	 x;
+	uint32_t	 vd;		/* 0: a hole or the end, on any volume */
+};
+
+/* An mcell that is to be written, with the entries that it gets */
+struct xt_cell {
+	advfs_cell_ref_t ref;		/* the volume is known first */
+	uint32_t	 first, n;
+	bool		 have;		/* ref is complete */
+};
+
+static int
+add_extent(struct xt **x, uint32_t *n, uint32_t *alloc, uint32_t page,
+    uint32_t vd, uint32_t blk)
+{
+	if (*n == *alloc) {
+		uint32_t want = *alloc ? *alloc * 2U : 16U;
+		struct xt *p = realloc(*x, want * sizeof(*p));
+
+		if (p == NULL)
+			return ADVFS_E_NOMEM;
+		*x = p;
+		*alloc = want;
+	}
+	(*x)[*n].x.bfPage = ADVFS_W32(page);
+	(*x)[*n].x.vdBlk = ADVFS_W32(blk);
+	(*x)[*n].vd = vd;
+	(*n)++;
+	return ADVFS_E_OK;
+}
+
+/*
+ * Divide the entries into mcells.  An extent is on the volume of the mcell
+ * that lists it.  c[0] is the primary mcell; there have to be nx + 1.
+ */
+static uint32_t
+map_divide(const struct xt *x, uint32_t nx, struct xt_cell *c, uint32_t vd)
+{
+	uint32_t i, k = 0, max = ADVFS_BMT_XTNTS;
+	bool any = false;		/* c[k] can still go anywhere */
+
+	c[0].ref.vd = vd;
+	for (i = 0; i < nx; i++) {
+		if (c[k].n == max || (x[i].vd != 0 && !any &&
+		    x[i].vd != c[k].ref.vd)) {
+			c[++k].first = i;
+			c[k].ref.vd = vd;
+			max = ADVFS_BMT_XTRA_XTNTS;
+			any = true;
+		}
+		if (x[i].vd != 0 && any) {
+			c[k].ref.vd = x[i].vd;
+			any = false;
+		}
+		c[k].n++;
+	}
+	return k + 1U;
+}
+
+/* Find mcells for a map: those of the old chain first, others become free */
+static int
+map_cells(struct ck *ck, const advfs_file_t *f, struct xt_cell *c, uint32_t n)
+{
+	const advfs_cell_ref_t *old = f->map.cell;
+	uint32_t i, k;
+	int rc;
+
+	for (i = 1; i < f->map.ncell; i++) {
+		/* A chain with a loop has some twice, or the primary one */
+		if (cell_in(&old[i], &f->cell, 1) ||
+		    cell_in(&old[i], old + 1, i - 1U))
+			continue;
+		for (k = 1; k < n; k++) {
+			if (!c[k].have && c[k].ref.vd == old[i].vd)
+				break;
+		}
+		if (k < n) {
+			c[k].ref = old[i];
+			c[k].have = true;
+			continue;
+		}
+		rc = cell_release(ck, &old[i]);
+		if (rc != ADVFS_E_OK)
+			return rc;
+	}
+	for (k = 1; k < n; k++) {
+		if (c[k].have)
+			continue;
+		rc = cell_alloc(ck, c[k].ref.vd, &c[k].ref);
+		if (rc != ADVFS_E_OK)
+			return rc;
+		c[k].have = true;
+	}
+	return ADVFS_E_OK;
+}
+
+/*
+ * Write the extent map of a file from f->map.run: up to two entries go into
+ * the primary mcell, the others into a chain of mcells.
+ */
+static int
+map_store(struct ck *ck, advfs_file_t *f)
+{
+	struct xt *x = NULL;
+	struct xt_cell *c = NULL;
+	advfs_cell_ref_t *list;
+	uint32_t nx = 0, xalloc = 0, n, i, k;
+	uint32_t page = 0, end_vd = 0, end_blk = 0;
+	advfs_mcell_t *mc;
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_mcell_rec_t hdr;
+	advfs_bmt_page_t pg;
+	int rc = ADVFS_E_OK;
+
+	for (i = 0; i < f->map.nrun && rc == ADVFS_E_OK; i++) {
+		const advfs_run_t *r = &f->map.run[i];
+		bool hole = r->blk == ADVFS_XTNT_TERM;
+		uint32_t vd = hole ? 0 : r->vd;
+
+		if (nx == 0 || vd != end_vd || (!hole && end_blk != r->blk))
+			rc = add_extent(&x, &nx, &xalloc, page, vd, r->blk);
+		page += r->cnt;
+		end_vd = vd;
+		end_blk = hole ? 0 : r->blk + r->cnt;
+	}
+	if (rc == ADVFS_E_OK)
+		rc = add_extent(&x, &nx, &xalloc, page, 0, ADVFS_XTNT_TERM);
+	if (rc != ADVFS_E_OK)
+		goto out;
+
+	c = calloc(nx + 1U, sizeof(*c));
+	if (c == NULL) {
+		rc = ADVFS_E_NOMEM;
+		goto out;
+	}
+	n = map_divide(x, nx, c, f->cell.vd);
+	c[0].ref = f->cell;
+	rc = map_cells(ck, f, c, n);
+	if (rc == ADVFS_E_OK)
+		rc = cell_read(ck, &f->cell, &pg);
+	if (rc != ADVFS_E_OK)
+		goto out;
+	mc = &pg.bsMCA[f->cell.cell];
+	xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (xr == NULL) {
+		rc = ADVFS_E_CORRUPT;
+		goto out;
+	}
+	xr->firstXtnt.xCnt = ADVFS_W16((uint16_t)c[0].n);
+	xr->firstXtnt.mcellCnt = ADVFS_W16((uint16_t)n);
+	memset(xr->firstXtnt.bsXA, 0, sizeof(xr->firstXtnt.bsXA));
+	for (i = 0; i < c[0].n; i++)
+		xr->firstXtnt.bsXA[i] = x[i].x;
+	xr->chainVdIndex = 0;
+	memset(&xr->chainMCId, 0, sizeof(xr->chainMCId));
+	if (n > 1) {
+		xr->chainVdIndex = ADVFS_W32(c[1].ref.vd);
+		xr->chainMCId.page = c[1].ref.page & 0x7ffffffU;
+		xr->chainMCId.cell = c[1].ref.cell & 0x1fU;
+	}
+	f->mc = *mc;
+	rc = cell_write(ck, &f->cell, &pg);
+
+	for (k = 1; k < n && rc == ADVFS_E_OK; k++) {
+		rc = cell_read(ck, &c[k].ref, &pg);
+		if (rc != ADVFS_E_OK)
+			break;
+		mc = &pg.bsMCA[c[k].ref.cell];
+		memset(mc, 0, sizeof(*mc));
+		mc->tag = f->mc.tag;
+		mc->bfSetTag = f->mc.bfSetTag;
+		if (k + 1U < n) {
+			mc->nextVdIndex = ADVFS_W16((uint16_t)c[k + 1U].ref.vd);
+			mc->nextMCId.page = c[k + 1U].ref.page & 0x7ffffffU;
+			mc->nextMCId.cell = c[k + 1U].ref.cell & 0x1fU;
+		}
+		memset(&hdr, 0, sizeof(hdr));
+		hdr.bCnt = sizeof(hdr) + sizeof(*xx);
+		hdr.type = ADVFS_BSR_XTRA_XTNTS;
+		memcpy(mc->bsMR0, &hdr, sizeof(hdr));
+		xx = (advfs_xtra_xt_t *)(mc->bsMR0 + sizeof(hdr));
+		xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+		xx->xCnt = ADVFS_W16((uint16_t)c[k].n);
+		for (i = 0; i < c[k].n; i++)
+			xx->bsXA[i] = x[c[k].first + i].x;
+		rc = cell_write(ck, &c[k].ref, &pg);
+	}
+	if (rc == ADVFS_E_OK) {
+		/* So that it can be stored again */
+		list = calloc(n, sizeof(*list));
+		if (list == NULL) {
+			rc = ADVFS_E_NOMEM;
+			goto out;
+		}
+		for (k = 0; k < n; k++)
+			list[k] = c[k].ref;
+		free(f->map.cell);
+		f->map.cell = list;
+		f->map.ncell = f->map.ncell_alloc = n;
+	}
+out:
+	free(x);
+	free(c);
+	return rc;
+}
+
+/* Write mode, size and link count */
+static int
+attr_store(struct ck *ck, const advfs_file_t *f)
+{
+	advfs_bmt_page_t pg;
+	advfs_fs_stat_t *st;
+	int rc;
+
+	rc = cell_read(ck, &f->cell, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	st = advfs_rec_find(&pg.bsMCA[f->cell.cell], ADVFS_BMTR_FS_STAT,
+	    sizeof(*st), NULL);
+	if (st == NULL)
+		return ADVFS_E_CORRUPT;
+	st->advfs_st_mode = ADVFS_W32(f->attr.mode);
+	st->advfs_st_nlink = ADVFS_W32(f->attr.nlink);
+	st->advfs_st_size = (int64_t)ADVFS_W64((uint64_t)f->attr.size);
+	st->dir_tag.num = ADVFS_W32(f->attr.dir.num);
+	st->dir_tag.seq = ADVFS_W32(f->attr.dir.seq);
+	return cell_write(ck, &f->cell, &pg);
+}
+
+/* Free a tag.  The next round finds its mcells and blocks without owner. */
+static int
+tag_free(struct ck *ck, uint32_t num)
+{
+	advfs_tag_record_t rec;
+	uint16_t seq;
+	int rc;
+
+	rc = advfs_tag_read(ck->dom, num, &rec);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	seq = ADVFS_R16(rec.u.inuse.seqNo) & (uint16_t)~ADVFS_TD_IN_USE;
+	memset(&rec, 0, sizeof(rec));
+	rec.u.free_slot.seqNo = ADVFS_W16(seq);
+	rc = advfs_tag_write(ck->dom, num, &rec);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_tag_relink(ck->dom);
+	if (rc == ADVFS_E_OK)
+		ck->tag[num].state = T_FREE;
+	return rc;
+}
+
+/* Append a page to a directory */
+static int
+dir_append(struct ck *ck, advfs_file_t *f, uint8_t page[ADVFS_PGSZ],
+    uint32_t *blk)
+{
+	advfs_dir_block_t tr;
+	advfs_run_t *run;
+	uint16_t v16;
+	int rc;
+
+	rc = blocks_alloc(ck, f->cell.vd, 1, blk);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	run = realloc(f->map.run, (f->map.nrun + 1U) * sizeof(*run));
+	if (run == NULL)
+		return ADVFS_E_NOMEM;
+	f->map.run = run;
+	f->map.nrun_alloc = f->map.nrun + 1U;
+	run += f->map.nrun++;
+	memset(run, 0, sizeof(*run));
+	run->page = f->map.npages++;
+	run->cnt = 1;
+	run->blk = *blk;
+	run->vd = f->cell.vd;
+	rc = map_store(ck, f);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	f->attr.size = (int64_t)f->map.npages * ADVFS_PGSZ;
+	/* The root of an old volume can be without attributes */
+	rc = f->has_attr ? attr_store(ck, f) : ADVFS_E_OK;
+	if (rc != ADVFS_E_OK)
+		return rc;
+
+	memset(page, 0, ADVFS_PGSZ);
+	v16 = ADVFS_W16(ADVFS_DIR_USABLE_SZ);
+	memcpy(page + 4, &v16, 2);
+	memset(&tr, 0, sizeof(tr));
+	tr.largestFreeSpace = ADVFS_W32(ADVFS_DIR_USABLE_SZ);
+	tr.pageType = ADVFS_W32(ADVFS_DIR_PAGE_SEQ);
+	memcpy(page + ADVFS_DIR_BLOCK_OFF, &tr, sizeof(tr));
+	return advfs_dom_write(ck->dom, f->cell.vd, *blk, page);
+}
+
+/* Put a name into the free space of sz bytes at off */
+static void
+put_entry(uint8_t *page, uint32_t off, uint32_t sz, const char *name,
+    uint32_t tag, uint32_t seq)
+{
+	uint32_t nlen = (uint32_t)strlen(name);
+	uint32_t toff = (uint32_t)ADVFS_DIR_ENTRY_TAG_OFF(nlen);
+	uint32_t esz = toff + 8U, v32;
+	uint16_t v16;
+
+	memset(page + off, 0, sz);
+	if (sz - esz >= ADVFS_DIR_ENTRY_MIN) {
+		v16 = ADVFS_W16((uint16_t)(sz - esz));
+		memcpy(page + off + esz + 4U, &v16, 2);
+	} else {
+		esz = sz;
+	}
+	v32 = ADVFS_W32(tag);
+	memcpy(page + off, &v32, 4);
+	memcpy(page + off + toff, &v32, 4);
+	v16 = ADVFS_W16((uint16_t)esz);
+	memcpy(page + off + 4U, &v16, 2);
+	v16 = ADVFS_W16((uint16_t)nlen);
+	memcpy(page + off + 6U, &v16, 2);
+	memcpy(page + off + 8U, name, nlen);
+	v32 = ADVFS_W32(seq);
+	memcpy(page + off + toff + 4U, &v32, 4);
+}
+
+/* Set the trailer from the entries of the page */
+static void
+dir_trailer(uint8_t *page)
+{
+	uint32_t off, last = 0, free_sz = 0, run = 0;
+	advfs_dir_block_t tr;
+	advfs_dirent_t de;
+
+	for (off = 0; off < ADVFS_DIR_USABLE_SZ; off += de.size) {
+		int kind = advfs_dirent_decode(page, off, &de);
+
+		if (kind == -1)
+			break;
+		/* Free entries next to each other can take one name */
+		run = kind == 0 ? run + de.size : 0;
+		if (kind != 0)
+			last = off;
+		if (run > free_sz)
+			free_sz = run;
+	}
+	memset(&tr, 0, sizeof(tr));
+	tr.lastEntry_offset = ADVFS_W32(last);
+	tr.largestFreeSpace = ADVFS_W32(free_sz);
+	tr.pageType = ADVFS_W32(ADVFS_DIR_PAGE_SEQ);
+	memcpy(page + ADVFS_DIR_BLOCK_OFF, &tr, sizeof(tr));
+}
+
+/* Add a name to a directory */
+static int
+dir_add(struct ck *ck, uint32_t dir, const char *name, uint32_t child)
+{
+	uint32_t need = (uint32_t)ADVFS_DIR_ENTRY_TAG_OFF(strlen(name)) + 8U;
+	uint32_t pg, vd, blk, off, start;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_dirent_t de;
+	advfs_file_t f;
+	int rc, kind;
+
+	rc = advfs_file_open(ck->dom, dir, &f);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	for (pg = 0; pg < f.map.npages; pg++) {
+		if (!advfs_map_find(&f.map, pg, &vd, &blk) ||
+		    advfs_dom_read(ck->dom, vd, blk, page) != ADVFS_E_OK)
+			continue;
+		start = UINT32_MAX;
+		for (off = 0; off < ADVFS_DIR_USABLE_SZ; off += de.size) {
+			kind = advfs_dirent_decode(page, off, &de);
+			if (kind == -1)
+				break;
+			if (kind != 0) {
+				start = UINT32_MAX;
+				continue;
+			}
+			if (start == UINT32_MAX)
+				start = off;
+			if (off + de.size - start >= need)
+				goto found;
+		}
+	}
+	rc = dir_append(ck, &f, page, &blk);
+	if (rc != ADVFS_E_OK)
+		goto out;
+	vd = f.cell.vd;
+	start = off = 0;
+	de.size = ADVFS_DIR_USABLE_SZ;
+found:
+	put_entry(page, start, off + de.size - start, name, child,
+	    ck->tag[child].seq);
+	dir_trailer(page);
+	rc = advfs_dom_write(ck->dom, vd, blk, page);
+out:
+	advfs_file_close(&f);
+	return rc;
+}
+
+/*
+ * Change the entries of a directory that have a certain name, or that name a
+ * certain tag: give them another tag, or free them if that is 0.
+ */
+static int
+dir_change(struct ck *ck, uint32_t dir, const char *name, uint32_t child,
+    uint32_t new_tag)
+{
+	uint32_t pg, vd, blk, off, v32, toff;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_dirent_t de;
+	advfs_file_t f;
+	int rc, kind;
+
+	rc = advfs_file_open(ck->dom, dir, &f);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	for (pg = 0; pg < f.map.npages && rc == ADVFS_E_OK; pg++) {
+		bool changed = false;
+
+		if (!advfs_map_find(&f.map, pg, &vd, &blk))
+			continue;
+		rc = advfs_dom_read(ck->dom, vd, blk, page);
+		for (off = 0; rc == ADVFS_E_OK && off < ADVFS_DIR_USABLE_SZ;
+		    off += de.size) {
+			kind = advfs_dirent_decode(page, off, &de);
+			if (kind == -1)
+				break;
+			if (kind != 1)
+				continue;
+			if (name != NULL ? strcmp(de.name, name) != 0 :
+			    de.tag.num != child || strcmp(de.name, ".") == 0 ||
+			    strcmp(de.name, "..") == 0)
+				continue;
+			v32 = ADVFS_W32(new_tag);
+			memcpy(page + off, &v32, 4);
+			if (new_tag != 0) {
+				toff = (uint32_t)
+				    ADVFS_DIR_ENTRY_TAG_OFF(de.namelen);
+				memcpy(page + off + toff, &v32, 4);
+				v32 = ADVFS_W32(ck->tag[new_tag].seq);
+				memcpy(page + off + toff + 4U, &v32, 4);
+			}
+			changed = true;
+		}
+		if (changed && rc == ADVFS_E_OK) {
+			dir_trailer(page);
+			rc = advfs_dom_write(ck->dom, vd, blk, page);
+		}
+	}
+	advfs_file_close(&f);
+	return rc;
+}
+
+/* Count a new directory in the links of the one that it is in */
+static int
+link_add(struct ck *ck, uint32_t dir)
+{
+	advfs_file_t f;
+	int rc;
+
+	if (!ck->tag[dir].has_attr)
+		return ADVFS_E_OK;
+	rc = advfs_file_open(ck->dom, dir, &f);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	if (f.attr.nlink < UINT32_MAX)
+		f.attr.nlink++;
+	rc = attr_store(ck, &f);
+	if (rc == ADVFS_E_OK)
+		ck->tag[dir].nlink = f.attr.nlink;
+	advfs_file_close(&f);
+	return rc;
+}
+
+/* Write into the attributes of a file which directory it is in now */
+static int
+parent_store(struct ck *ck, uint32_t num, uint32_t dir)
+{
+	advfs_file_t f;
+	int rc;
+
+	if (!ck->tag[num].has_attr)
+		return ADVFS_E_OK;
+	rc = advfs_file_open(ck->dom, num, &f);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	f.attr.dir.num = dir;
+	f.attr.dir.seq = ck->tag[dir].seq;
+	rc = attr_store(ck, &f);
+	advfs_file_close(&f);
+	return rc;
+}
+
+/* Make a directory in the root directory.  Returns its tag, 0 on error. */
+static uint32_t
+make_dir(struct ck *ck, const char *name)
+{
+	advfs_mcell_rec_t hdr;
+	advfs_extent_rec_t *xr;
+	advfs_fs_stat_t *st;
+	advfs_tag_record_t rec;
+	advfs_bmt_page_t pg;
+	advfs_cell_ref_t c;
+	advfs_mcell_t *mc;
+	advfs_file_t f;
+	uint8_t page[ADVFS_PGSZ], *p;
+	uint32_t num, blk;
+	uint16_t seq = 0;
+	int64_t now = (int64_t)time(NULL);
+	int rc;
+
+	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags; num++) {
+		if (ck->tag[num].state != T_FREE ||
+		    advfs_tag_read(ck->dom, num, &rec) != ADVFS_E_OK)
+			continue;
+		seq = ADVFS_R16(rec.u.free_slot.seqNo);
+		if (!(seq & ADVFS_TD_IN_USE) && seq + 1U < ADVFS_TD_DEAD_SLOT)
+			break;
+	}
+	if (num >= ck->ntags)
+		return 0;
+	if (cell_alloc(ck, 1, &c) != ADVFS_E_OK ||
+	    cell_read(ck, &c, &pg) != ADVFS_E_OK)
+		return 0;
+
+	seq = (uint16_t)((seq + 1U) | ADVFS_TD_IN_USE);
+	memset(&rec, 0, sizeof(rec));
+	rec.u.inuse.seqNo = ADVFS_W16(seq);
+	rec.u.inuse.vdIndex = ADVFS_W16((uint16_t)c.vd);
+	rec.u.inuse.bfMCId.page = c.page & 0x7ffffffU;
+	rec.u.inuse.bfMCId.cell = c.cell & 0x1fU;
+
+	mc = &pg.bsMCA[c.cell];
+	memset(mc, 0, sizeof(*mc));
+	mc->tag.num = ADVFS_W32(num);
+	mc->tag.seq = ADVFS_W32(seq);
+	mc->bfSetTag.num = ADVFS_W32(ADVFS_TAG_FILESET);
+	mc->bfSetTag.seq = ADVFS_W32(ck->tag[ADVFS_TAG_FILESET].seq);
+	p = mc->bsMR0;
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.bCnt = sizeof(hdr) + sizeof(*xr);
+	hdr.type = ADVFS_BSR_XTNTS;
+	memcpy(p, &hdr, sizeof(hdr));
+	xr = (advfs_extent_rec_t *)(p + sizeof(hdr));
+	xr->type = ADVFS_W32(ADVFS_BSXMT_APPEND);
+	xr->blksPerPage = ADVFS_W32(ADVFS_PGSZ_IN_BLKS);
+	xr->firstXtnt.mcellCnt = ADVFS_W16(1);
+	xr->firstXtnt.xCnt = ADVFS_W16(1);
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	p += (hdr.bCnt + 3U) & ~3U;
+	hdr.bCnt = sizeof(hdr) + sizeof(*st);
+	hdr.type = ADVFS_BMTR_FS_STAT;
+	memcpy(p, &hdr, sizeof(hdr));
+	st = (advfs_fs_stat_t *)(p + sizeof(hdr));
+	st->advfs_st_mode = ADVFS_W32(S_IFDIR | 0700U);
+	st->advfs_st_nlink = ADVFS_W32(2);
+	st->dir_tag.num = ADVFS_W32(ADVFS_TAG_ROOT);
+	st->dir_tag.seq = ADVFS_W32(ck->tag[ADVFS_TAG_ROOT].seq);
+	st->advfs_st_atime = (int64_t)ADVFS_W64((uint64_t)now);
+	st->advfs_st_mtime = st->advfs_st_atime;
+	st->advfs_st_ctime = st->advfs_st_atime;
+
+	rc = cell_write(ck, &c, &pg);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_tag_write(ck->dom, num, &rec);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_tag_relink(ck->dom);
+	if (rc != ADVFS_E_OK)
+		return 0;
+	memset(&ck->tag[num], 0, sizeof(ck->tag[num]));
+	ck->tag[num].state = T_DIR;
+	ck->tag[num].has_attr = true;
+	ck->tag[num].seq = seq;
+	ck->tag[num].nlink = 2;
+
+	rc = advfs_file_open(ck->dom, num, &f);
+	if (rc != ADVFS_E_OK) {
+		memset(&ck->tag[num], 0, sizeof(ck->tag[num]));
+		return 0;
+	}
+	rc = dir_append(ck, &f, page, &blk);
+	if (rc == ADVFS_E_OK) {
+		put_entry(page, 0, ADVFS_DIR_USABLE_SZ, ".", num, seq);
+		put_entry(page, 20, ADVFS_DIR_USABLE_SZ - 20U, "..",
+		    ADVFS_TAG_ROOT, ck->tag[ADVFS_TAG_ROOT].seq);
+		dir_trailer(page);
+		rc = advfs_dom_write(ck->dom, f.cell.vd, blk, page);
+	}
+	advfs_file_close(&f);
+	if (rc == ADVFS_E_OK)
+		rc = dir_add(ck, ADVFS_TAG_ROOT, name, num);
+	if (rc == ADVFS_E_OK)
+		rc = link_add(ck, ADVFS_TAG_ROOT);
+	if (rc != ADVFS_E_OK) {
+		memset(&ck->tag[num], 0, sizeof(ck->tag[num]));
+		return 0;
+	}
+	ck->tag[num].names = 1;
+	ck->tag[num].parent = ck->tag[num].dotdot = ADVFS_TAG_ROOT;
+	ck->tag[num].dot = num;
+	ck->tag[num].npages = 1;
+	ck->tag[ADVFS_TAG_ROOT].subdirs++;
+	return num;
+}
+
+/* ------------------------------------------------------------------ */
+/* Superblock                                                         */
+/* ------------------------------------------------------------------ */
+
+/* Entry i of the volume table; false behind its end */
+static bool
+member_get(const uint8_t *sb, uint32_t i, advfs_vol_member_t *vm)
+{
+	size_t off = ADVFS_VOL_MEMBER_TBL_OFF + i * sizeof(*vm);
+
+	if (off + sizeof(*vm) > MSFS_MAGIC_OFFSET)
+		return false;
+	memcpy(vm, sb + off, sizeof(*vm));
+	return true;
+}
+
+static bool
+member_ok(const advfs_vol_member_t *vm, uint32_t i)
+{
+	return vm->vdIndex != 0 &&
+	    advfs_vol_member_validate(vm, 0) == ADVFS_E_OK &&
+	    ADVFS_R32(vm->vdIndex) == i + 1U;
+}
+
+static void
+member_make(advfs_vol_member_t *vm, const advfs_volume_t *v,
+    const advfs_domain_id_t *id)
+{
+	memset(vm, 0, sizeof(*vm));
+	vm->vdIndex = ADVFS_W32(v->vd);
+	vm->state = ADVFS_W32(ADVFS_VD_MOUNTED);
+	vm->vdBlkCnt = ADVFS_W32(v->vd_blk_cnt != 0 ? v->vd_blk_cnt : v->pgs);
+	vm->stgCluster = ADVFS_W32(ADVFS_PGSZ_IN_BLKS);
+	vm->vdMntId = *id;
+}
+
+/* Index and size in the attributes of the volumes; see vol_identify */
+static void
+check_vol_attr(struct ck *ck)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	const advfs_bmt_page_t *pg = (const void *)buf;
+	advfs_vol_attr_t *va;
+	uint32_t i;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		const advfs_volume_t *v = &ck->dom->vol[i];
+
+		if (advfs_rsv_read(ck->dom, v->vd, ADVFS_RSV_RBMT, 0, buf) !=
+		    ADVFS_E_OK)
+			continue;	/* reported already */
+		va = advfs_rec_find(&pg->bsMCA[ADVFS_RBMT_ATTR_CELL],
+		    ADVFS_BSR_VD_ATTR, sizeof(*va), NULL);
+		if (va == NULL) {
+			(void)prob(ck, NOFIX, "volume %u has no volume "
+			    "attributes", v->vd);
+			continue;
+		}
+		if ((ADVFS_R16(va->vdIndex) == v->vd &&
+		    ADVFS_R32(va->vdBlkCnt) == v->vd_blk_cnt) ||
+		    v->vd_blk_cnt == 0)
+			continue;
+		if (prob(ck, SAFE, "volume %u, %u blocks: its attributes are "
+		    "for volume %u with %u blocks", v->vd, v->vd_blk_cnt,
+		    ADVFS_R16(va->vdIndex), ADVFS_R32(va->vdBlkCnt))) {
+			va->vdIndex = ADVFS_W16((uint16_t)v->vd);
+			va->vdBlkCnt = ADVFS_W32(v->vd_blk_cnt);
+			done(ck, advfs_rsv_write(ck->dom, v->vd,
+			    ADVFS_RSV_RBMT, 0, buf), "writing the RBMT");
+		}
+	}
+}
+
+static void
+check_super(struct ck *ck)
+{
+	uint8_t buf[ADVFS_PGSZ], rbuf[ADVFS_PGSZ];
+	const advfs_bmt_page_t *rbmt = (const void *)rbuf;
+	const advfs_domain_attr_t *da;
+	const advfs_volume_t *v = advfs_dom_vol(ck->dom, 1), *w;
+	advfs_domain_root_t dr;
+	advfs_vol_member_t vm;
+	uint32_t magic, i, members = 0, vds, cnt;
+	bool changed = false, bad = false, kept = false;
+	int rc;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		w = &ck->dom->vol[i];
+		if (w->vd_blk_cnt > w->dev_pgs)
+			(void)prob(ck, NOFIX, "volume %u has %u blocks, but "
+			    "%s only %u", w->vd, w->vd_blk_cnt, w->path,
+			    w->dev_pgs);
+	}
+	if (advfs_dom_read(ck->dom, 1, MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK) {
+		io_error(ck, 1, "superblock at", MSFS_FAKE_SB_BLK);
+		return;
+	}
+	memcpy(&magic, buf + MSFS_MAGIC_OFFSET, 4);
+	if (ADVFS_R32(magic) != MSFS_MAGIC) {
+		if (prob(ck, SAFE, "superblock: the magic number is %08x",
+		    ADVFS_R32(magic))) {
+			magic = ADVFS_W32(MSFS_MAGIC);
+			memcpy(buf + MSFS_MAGIC_OFFSET, &magic, 4);
+			changed = true;
+		}
+	}
+
+	memcpy(&dr, buf, sizeof(dr));
+	rc = advfs_domain_root_validate(&dr);
+	if (rc == ADVFS_E_LEGACY_IMAGE)
+		goto out;	/* a Tru64 volume does not have one */
+	if (rc == ADVFS_E_BAD_CHECKSUM) {
+		if (prob(ck, SAFE, "domain root: wrong checksum"))
+			bad = true;
+	} else if (rc != ADVFS_E_OK) {
+		if (prob(ck, RISK, "domain root is damaged (error %d)", rc)) {
+			dr.magic = ADVFS_W32(MSFS_MAGIC);
+			dr.ods_version = ADVFS_W32(BFD_ODS_LAST_VERSION);
+			dr.rbmt_blk = ADVFS_W32(MSFS_RESERVED_BLKS);
+			bad = true;
+		} else {
+			kept = true;
+		}
+	}
+
+	if (advfs_rsv_read(ck->dom, 1, ADVFS_RSV_RBMT, 0, rbuf) == ADVFS_E_OK) {
+		da = advfs_rec_find(&rbmt->bsMCA[ADVFS_RBMT_ATTR_CELL],
+		    ADVFS_BSR_DMN_ATTR, sizeof(*da), NULL);
+		if (da != NULL && memcmp(&da->bfDomainId, &dr.domain_id,
+		    sizeof(dr.domain_id)) != 0 &&
+		    prob(ck, RISK, "domain root and RBMT have different "
+		    "domain ids")) {
+			dr.domain_id = da->bfDomainId;
+			bad = true;
+		}
+	}
+
+	/* The member table ends at the magic number at the latest */
+	vds = ADVFS_R32(dr.vd_count);
+	for (i = 0; i < ADVFS_MAX_VDI && member_get(buf, i, &vm); i++) {
+		if (!member_ok(&vm, i))
+			continue;
+		members++;
+		if (advfs_dom_vol(ck->dom, i + 1U) == NULL) {
+			fprintf(ck->opt->out, "Volume %u of the domain was "
+			    "not given.\n", i + 1U);
+			ck->res->missing_vol = true;
+			ck->incomplete = true;
+			continue;
+		}
+		cnt = advfs_dom_vol(ck->dom, i + 1U)->vd_blk_cnt;
+		if (cnt != 0 && ADVFS_R32(vm.vdBlkCnt) != cnt &&
+		    prob(ck, SAFE, "volume %u has %u blocks, but %u in the "
+		    "volume table", i + 1U, cnt, ADVFS_R32(vm.vdBlkCnt))) {
+			vm.vdBlkCnt = ADVFS_W32(cnt);
+			memcpy(buf + ADVFS_VOL_MEMBER_TBL_OFF + i * sizeof(vm),
+			    &vm, sizeof(vm));
+			changed = true;
+		}
+	}
+	for (i = 0; i < ADVFS_MAX_VDI && member_get(buf, i, &vm); i++) {
+		w = advfs_dom_vol(ck->dom, i + 1U);
+		if ((vm.vdIndex == 0 && (w == NULL || members == 0)) ||
+		    member_ok(&vm, i))
+			continue;
+		if (w != NULL && w->vd != 1 && (members >= vds ||
+		    !advfs_vol_member(ck->dom, w, &dr.domain_id))) {
+			(void)prob(ck, NOFIX, "volume %u is not in the volume "
+			    "table", i + 1U);
+			continue;
+		}
+		if (w != NULL) {
+			members++;
+			if (prob(ck, SAFE, "entry %u of the volume table is "
+			    "damaged", i + 1U)) {
+				member_make(&vm, w, &dr.domain_id);
+				memcpy(buf + ADVFS_VOL_MEMBER_TBL_OFF +
+				    i * sizeof(vm), &vm, sizeof(vm));
+				changed = true;
+			}
+			continue;
+		}
+		/* With the right number of others there is no such volume */
+		if (members != vds) {
+			(void)prob(ck, NOFIX, "entry %u of the volume table is "
+			    "damaged", i + 1U);
+			if (rc == ADVFS_E_OK && members < vds)
+				ck->res->missing_vol = true;
+			members++;
+		} else if (prob(ck, RISK, "entry %u of the volume table is "
+		    "for no volume", i + 1U)) {
+			memset(buf + ADVFS_VOL_MEMBER_TBL_OFF + i * sizeof(vm),
+			    0, sizeof(vm));
+			changed = true;
+		}
+	}
+	if (members == 0) {
+		if (prob(ck, SAFE, "the volume table is empty")) {
+			member_make(&vm, v, &dr.domain_id);
+			memcpy(buf + ADVFS_VOL_MEMBER_TBL_OFF, &vm,
+			    sizeof(vm));
+			changed = true;
+		}
+	} else if (rc == ADVFS_E_OK && vds > members) {
+		/* The number has a checksum, so the entry must be gone */
+		(void)prob(ck, NOFIX, "the domain has %u volumes, but only %u "
+		    "are in the volume table", vds, members);
+		ck->res->missing_vol = true;
+	} else if (vds != members && !kept &&
+	    prob(ck, SAFE, "domain root: %u volumes, but %u in the table",
+	    vds, members)) {
+		dr.vd_count = ADVFS_W32(members);
+		bad = true;
+	}
+	if (bad) {
+		dr.crc32c = ADVFS_W32(advfs_crc32c(&dr,
+		    offsetof(advfs_domain_root_t, crc32c)));
+		memcpy(buf, &dr, sizeof(dr));
+		changed = true;
+	}
+out:
+	if (changed)
+		done(ck, advfs_dom_write(ck->dom, 1, MSFS_FAKE_SB_BLK, buf),
+		    "writing the superblock");
+}
+
+/* ------------------------------------------------------------------ */
+/* Reserved bitfiles                                                  */
+/* ------------------------------------------------------------------ */
+
+static const char *const rsv_name[ADVFS_NRSV] = {
+	"RBMT", "storage bitmap", "tag directory", "log", "BMT", "misc"
+};
+
+/* False if the domain cannot be checked any further */
+static bool
+check_reserved(struct ck *ck)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	const advfs_bmt_page_t *pg = (const void *)buf;
+	uint32_t i, f, r;
+	bool ok = true;
+
+	if (vol_st(ck, 1) == NULL) {
+		(void)prob(ck, NOFIX, "the first volume of the domain is "
+		    "missing");
+		ck->res->missing_vol = true;
+		return false;
+	}
+	for (i = 0; i < ck->dom->nvol; i++) {
+		advfs_volume_t *v = &ck->dom->vol[i];
+		struct volst *s = &ck->vol[i];
+
+		if (advfs_dom_read(ck->dom, v->vd, MSFS_RESERVED_BLKS, buf) !=
+		    ADVFS_E_OK) {
+			io_error(ck, v->vd, "RBMT at block",
+			    MSFS_RESERVED_BLKS);
+			return false;
+		}
+		if (advfs_bmt_page_validate(pg) != ADVFS_E_OK) {
+			(void)prob(ck, NOFIX, "volume %u: the first page of "
+			    "the RBMT is damaged", v->vd);
+			return false;
+		}
+
+		(void)claim_blocks(ck, v->vd, 0, MSFS_RESERVED_BLKS + 1U);
+		for (f = 0; f < ADVFS_NRSV; f++) {
+			const advfs_map_t *m = &v->rsv[f];
+
+			/* A volume added later only has these two */
+			if (v->vd != 1 && f != ADVFS_RSV_SBM &&
+			    f != ADVFS_RSV_BMT)
+				continue;
+			if (m->err != ADVFS_MAP_OK) {
+				(void)prob(ck, NOFIX, "volume %u: the map of "
+				    "the %s %s", v->vd, rsv_name[f], m->why);
+				if (f != ADVFS_RSV_LOG && f != ADVFS_RSV_MISC)
+					ok = false;
+				/* Its other blocks are not free */
+				ck->incomplete = true;
+				for (r = 0; f == ADVFS_RSV_LOG && r < m->nrun;
+				    r++) {
+					if (m->run[r].blk != ADVFS_XTNT_TERM)
+						(void)claim_blocks(ck,
+						    m->run[r].vd, m->run[r].blk,
+						    m->run[r].cnt);
+				}
+				continue;
+			}
+			if (f == ADVFS_RSV_MISC)
+				continue;	/* the first 32 blocks */
+			for (r = 0; r < m->nrun; r++) {
+				const advfs_run_t *x = &m->run[r];
+
+				if (x->blk == ADVFS_XTNT_TERM) {
+					(void)prob(ck, NOFIX, "volume %u: the "
+					    "%s has a hole", v->vd,
+					    rsv_name[f]);
+					if (f != ADVFS_RSV_LOG &&
+					    f != ADVFS_RSV_TAGDIR)
+						ok = false;
+					continue;
+				}
+				if (f == ADVFS_RSV_RBMT && r == 0 &&
+				    x->blk == MSFS_RESERVED_BLKS) {
+					if (x->cnt > 1)
+						(void)claim_blocks(ck, x->vd,
+						    x->blk + 1U, x->cnt - 1U);
+					continue;
+				}
+				if (!claim_blocks(ck, x->vd, x->blk, x->cnt))
+					continue;
+				/* A repair of one would damage the other */
+				(void)prob(ck, NOFIX, "volume %u: blocks "
+				    "%u-%u of the %s also belong to other "
+				    "metadata", x->vd, x->blk,
+				    x->blk + x->cnt - 1U, rsv_name[f]);
+				ok = false;
+			}
+		}
+		if (v->rsv[ADVFS_RSV_BMT].npages == 0 ||
+		    v->rsv[ADVFS_RSV_SBM].npages <
+		    (v->pgs + ADVFS_SBM_BITS - 1U) / ADVFS_SBM_BITS) {
+			(void)prob(ck, NOFIX, "volume %u: the BMT or the "
+			    "storage bitmap is too short", v->vd);
+			ok = false;
+		}
+		if (v->vd == 1 && ck->dom->td_pages == 0) {
+			(void)prob(ck, NOFIX, "the tag directory cannot be "
+			    "read");
+			ok = false;
+		} else if (v->vd == 1 && ck->dom->td_err == ADVFS_E_IO) {
+			io_error(ck, 1, "tag directory behind page",
+			    ck->dom->td_pages - 1U);
+		}
+		if (!ok)
+			continue;
+
+		/* mkfs sets more space aside for the first pages than they
+		 * use: up to the 16 blocks for the root directory, behind
+		 * the 16 for the tag directory, and around the bitmap */
+		if (v->vd == 1) {
+			s->pad = v->rsv[ADVFS_RSV_TAGDIR].run[0].blk + 32U;
+			s->pad_from = v->rsv[ADVFS_RSV_SBM].run[0].blk;
+			s->pad_to = s->pad_from +
+			    v->rsv[ADVFS_RSV_SBM].npages * 16U;
+		}
+		memcpy(s->rsv, s->used, s->pgs / 8U + 1U);
+	}
+	return ok;
+}
+
+/* Load the storage bitmap */
+static void
+load_sbm(struct ck *ck)
+{
+	advfs_sbm_page_t pg;
+	uint32_t i, p, w, b, n;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		struct volst *s = &ck->vol[i];
+
+		for (p = 0; p * ADVFS_SBM_BITS < s->pgs; p++) {
+			if (advfs_rsv_read(ck->dom, s->vd, ADVFS_RSV_SBM, p,
+			    &pg) != ADVFS_E_OK) {
+				io_error(ck, s->vd, "storage bitmap page", p);
+				free(s->sbm);
+				s->sbm = NULL;
+				break;
+			}
+			for (w = 0; w < ADVFS_SBM_WORDS; w++) {
+				uint32_t v = ADVFS_R32(pg.map[w]);
+
+				for (b = 0; v != 0; b++, v >>= 1) {
+					n = p * ADVFS_SBM_BITS + w * 32U + b;
+					if ((v & 1U) && n < s->pgs)
+						bit_set(s->sbm, n);
+				}
+			}
+		}
+	}
+}
+
+/* Headers of the BMT pages.  The mcells are looked at with their files. */
+static void
+check_bmt_headers(struct ck *ck)
+{
+	advfs_bmt_page_t pg;
+	uint32_t i, p;
+	int rc;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		struct volst *s = &ck->vol[i];
+
+		for (p = 0; p < s->bmt_pages; p++) {
+			rc = advfs_rsv_read(ck->dom, s->vd, ADVFS_RSV_BMT, p,
+			    &pg);
+			if (rc != ADVFS_E_OK) {
+				io_error(ck, s->vd, "BMT page", p);
+				continue;
+			}
+			if (advfs_bmt_page_validate(&pg) == ADVFS_E_OK &&
+			    pg.pageId == p)
+				continue;
+			if (!prob(ck, RISK, "volume %u: the header of BMT "
+			    "page %u is damaged", s->vd, p)) {
+				if (advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
+					ck->incomplete = true;
+				continue;
+			}
+			/* The free list is made anew further down */
+			pg.pageId = p & 0x7ffffffU;
+			pg.freeMcellCnt = 0;
+			/* Property lists are read by the version */
+			if (advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
+				pg.megaVersion = BFD_ODS_LAST_VERSION;
+			memset(&pg.nextfreeMCId, 0, sizeof(pg.nextfreeMCId));
+			done(ck, advfs_rsv_write(ck->dom, s->vd, ADVFS_RSV_BMT,
+			    p, &pg), "writing the BMT page");
+		}
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Files                                                              */
+/* ------------------------------------------------------------------ */
+
+static bool
+type_ok(uint32_t mode)
+{
+	switch (mode & S_IFMT) {
+	case S_IFREG: case S_IFDIR: case S_IFLNK: case S_IFCHR:
+	case S_IFBLK: case S_IFIFO: case S_IFSOCK:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* A directory starts with an entry "." that has its own tag */
+static bool
+looks_like_dir(struct ck *ck, const advfs_file_t *f)
+{
+	uint8_t page[ADVFS_PGSZ];
+	advfs_dirent_t de;
+	uint32_t vd, blk;
+
+	return advfs_map_find(&f->map, 0, &vd, &blk) &&
+	    advfs_dom_read(ck->dom, vd, blk, page) == ADVFS_E_OK &&
+	    advfs_dirent_decode(page, 0, &de) == 1 &&
+	    de.tag.num == f->tag.num && strcmp(de.name, ".") == 0;
+}
+
+static void
+check_attr(struct ck *ck, advfs_file_t *f, struct tagst *t)
+{
+	uint32_t num = f->tag.num, i, mode = f->attr.mode, guess;
+	bool changed = false, wrong = false;
+	int64_t want;
+
+	if (!f->has_attr) {
+		/* Volumes from before there were attributes */
+		t->state = num == ADVFS_TAG_ROOT || looks_like_dir(ck, f) ?
+		    T_DIR : T_FILE;
+		if (t->state == T_FILE)
+			ck->res->nfiles++;
+		else
+			ck->res->ndirs++;
+		return;
+	}
+	if (num == ADVFS_TAG_ROOT ? (f->attr.mode & S_IFMT) != S_IFDIR :
+	    !type_ok(f->attr.mode)) {
+		bool dir = num == ADVFS_TAG_ROOT || looks_like_dir(ck, f);
+
+		/* Go on with what it is most likely.  No links do not tell
+		 * that it was deleted then. */
+		wrong = true;
+		f->attr.mode = dir ? S_IFDIR | 0755U : S_IFREG | 0600U;
+		if (prob(ck, RISK, "tag %u: wrong file type in mode %o", num,
+		    mode)) {
+			mode = f->attr.mode;
+			if (f->attr.nlink == 0)
+				f->attr.nlink = 1;
+			changed = true;
+		} else {
+			t->guess = true;
+		}
+	}
+	t->state = (f->attr.mode & S_IFMT) == S_IFDIR ? T_DIR : T_FILE;
+
+	want = (int64_t)f->map.npages * ADVFS_PGSZ;
+	if (t->state == T_DIR) {
+		ck->res->ndirs++;
+		if (f->attr.size != want && f->map.err == ADVFS_MAP_OK &&
+		    prob(ck, SAFE, "directory %u: size is %lld instead of "
+		    "%lld", num, (long long)f->attr.size, (long long)want)) {
+			f->attr.size = want;
+			changed = true;
+		}
+	} else if ((f->attr.mode & S_IFMT) == S_IFREG) {
+		ck->res->nfiles++;
+		if (f->attr.size < 0 &&
+		    prob(ck, RISK, "tag %u: size is negative", num)) {
+			f->attr.size = want;
+			changed = true;
+		}
+	} else {
+		ck->res->nother++;
+	}
+	if (changed) {
+		/* A guess that nobody allowed stays out of the volume */
+		guess = f->attr.mode;
+		f->attr.mode = mode;
+		done(ck, attr_store(ck, f), "writing the attributes");
+		f->attr.mode = guess;
+	}
+
+	/* Whether something is lost if the file goes */
+	t->empty = f->map.nblks == 0 && (f->attr.mode & S_IFMT) == S_IFREG &&
+	    f->attr.size == 0;
+	for (i = 0; i < f->map.nrun && t->state == T_FILE; i++)
+		if (f->map.run[i].blk != ADVFS_XTNT_TERM)
+			t->empty = false;
+	t->deleted = !wrong && advfs_attr_deleted(&f->attr);
+	if (t->deleted)
+		t->empty = true;
+}
+
+/* A symlink without its target is worth nothing */
+static bool
+symlink_ok(const advfs_file_t *f)
+{
+	uint32_t vd, blk;
+
+	return !f->has_attr || (f->attr.mode & S_IFMT) != S_IFLNK ||
+	    (f->attr.size > 0 && f->attr.size < ADVFS_PGSZ &&
+	    advfs_map_find(&f->map, 0, &vd, &blk));
+}
+
+/* End a chain of mcells behind c */
+static int
+chain_cut(struct ck *ck, const advfs_cell_ref_t *c)
+{
+	advfs_bmt_page_t pg;
+	int rc;
+
+	rc = cell_read(ck, c, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	pg.bsMCA[c->cell].nextVdIndex = 0;
+	memset(&pg.bsMCA[c->cell].nextMCId, 0,
+	    sizeof(pg.bsMCA[c->cell].nextMCId));
+	return cell_write(ck, c, &pg);
+}
+
+/* Mark an entry of a property list as deleted */
+static int
+prop_delete(struct ck *ck, const advfs_props_t *p, const advfs_prop_t *e)
+{
+	const advfs_cell_ref_t *c = &p->cell[e->cell];
+	advfs_bmt_page_t pg;
+	advfs_mcell_rec_t hdr;
+	uint32_t len;
+	uint64_t flags;
+	uint8_t *rec;
+	int rc;
+
+	rc = cell_read(ck, c, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	rec = pg.bsMCA[c->cell].bsMR0 + e->off;
+	memcpy(&hdr, rec, sizeof(hdr));
+	if (hdr.bCnt >= sizeof(hdr) + sizeof(advfs_pl_head_t)) {
+		memcpy(&flags, rec + sizeof(hdr), sizeof(flags));
+		flags |= ADVFS_W64(ADVFS_PL_DELETED);
+		memcpy(rec + sizeof(hdr), &flags, sizeof(flags));
+	} else {
+		/* No room for the flag: move up what is behind the record,
+		 * which can be the extents and attributes of the file */
+		len = (hdr.bCnt + 3U) & ~3U;
+		if (hdr.bCnt < sizeof(hdr) || len > ADVFS_BSC_R_SZ - e->off)
+			return ADVFS_E_CORRUPT;
+		memmove(rec, rec + len, ADVFS_BSC_R_SZ - e->off - len);
+		rec = pg.bsMCA[c->cell].bsMR0 + ADVFS_BSC_R_SZ - len;
+		memset(rec, 0, len);
+		hdr.type = ADVFS_BSR_NIL;
+		hdr.bCnt = sizeof(hdr);
+		memcpy(rec, &hdr, sizeof(hdr));
+	}
+	return cell_write(ck, c, &pg);
+}
+
+/* Extended attributes and ACLs.  Their mcells belong to the file. */
+static void
+check_props(struct ck *ck, uint32_t num, advfs_props_t *p)
+{
+	uint32_t i, n, nfix = 0;
+	int pass, rc;
+
+	for (n = 1; n < p->ncell; n++) {
+		if (cell_claimed(ck, &p->cell[n])) {
+			p->why = "continues in an mcell that is in use";
+			break;
+		}
+		cell_claim(ck, &p->cell[n], true);
+	}
+	if (p->io) {
+		io_error(ck, p->cell[n - 1U].vd, "extended attributes of tag",
+		    num);
+		ck->incomplete = true;
+		return;		/* an entry can go on in what was not read */
+	}
+	if (p->why != NULL) {
+		if (prob(ck, RISK, "tag %u: the list of extended attributes "
+		    "%s", num, p->why))
+			done(ck, chain_cut(ck, &p->cell[n - 1U]),
+			    "writing the mcell");
+		else
+			ck->incomplete = true;
+		return;		/* the next round looks at what is left */
+	}
+	/*
+	 * First those too short for the deleted flag.  Their removal moves the
+	 * records behind them, so go from the end, and leave the others to the
+	 * next round: they can be complete then.
+	 */
+	for (pass = 0; pass < 2 && nfix == 0; pass++) {
+		for (i = p->nprop; i-- > 0;) {
+			if (p->prop[i].bad == NULL ||
+			    p->prop[i].tiny != (pass == 0))
+				continue;
+			if (!prob(ck, RISK, "tag %u: an extended attribute %s",
+			    num, p->prop[i].bad))
+				continue;
+			rc = prop_delete(ck, p, &p->prop[i]);
+			done(ck, rc, "removing the attribute");
+			/* Also after an error: it can work the next time */
+			nfix++;
+		}
+	}
+}
+
+/* Give mcells the sequence number of the tag */
+static int
+cells_set_seq(struct ck *ck, const advfs_cell_ref_t *cell, uint32_t ncell,
+    uint32_t seq)
+{
+	advfs_bmt_page_t pg;
+	uint32_t i;
+	int rc;
+
+	for (i = 0; i < ncell; i++) {
+		rc = cell_read(ck, &cell[i], &pg);
+		if (rc != ADVFS_E_OK)
+			return rc;
+		pg.bsMCA[cell[i].cell].tag.seq = ADVFS_W32(seq);
+		rc = cell_write(ck, &cell[i], &pg);
+		if (rc != ADVFS_E_OK)
+			return rc;
+	}
+	return ADVFS_E_OK;
+}
+
+/*
+ * The sequence number of the mcells that go on with the extent map.  The
+ * kernel does not free them with a wrong one.
+ */
+static void
+check_map_seq(struct ck *ck, const advfs_file_t *f, uint32_t seq)
+{
+	advfs_bmt_page_t pg;
+	uint32_t i, have;
+
+	for (i = 1; i < f->map.ncell; i++) {
+		if (cell_read(ck, &f->map.cell[i], &pg) != ADVFS_E_OK)
+			return;		/* reported with the map */
+		have = ADVFS_R32(pg.bsMCA[f->map.cell[i].cell].tag.seq);
+		if (have == seq)
+			continue;
+		if (prob(ck, RISK, "tag %u: sequence %x, but %x in an mcell "
+		    "of its extent map", f->tag.num, seq, have))
+			done(ck, cells_set_seq(ck, &f->map.cell[1],
+			    f->map.ncell - 1U, seq), "writing the mcells");
+		return;
+	}
+}
+
+static void
+check_file(struct ck *ck, uint32_t num)
+{
+	struct tagst *t = &ck->tag[num];
+	advfs_tag_record_t rec;
+	advfs_props_t props;
+	advfs_file_t f;
+	uint32_t i;
+	int rc;
+
+	rc = advfs_tag_read(ck->dom, num, &rec);
+	if (rc == ADVFS_E_IO && num <= ADVFS_TAG_ROOT) {
+		if (!ck->res->fatal)	/* both tags are on one page */
+			io_error(ck, 1, "tag directory page",
+			    num / ADVFS_TD_TAGS_PG);
+		ck->res->fatal = true;
+		return;
+	}
+	if (rc != ADVFS_E_OK && rc != ADVFS_E_NOENT && num > ADVFS_TAG_ROOT) {
+		/* There can be a file.  Its page is reported elsewhere. */
+		t->state = T_BAD;
+		t->broken = true;
+		ck->incomplete = true;
+		return;
+	}
+	if (rc != ADVFS_E_OK || !(ADVFS_R16(rec.u.inuse.seqNo) &
+	    ADVFS_TD_IN_USE)) {
+		if (num != ADVFS_TAG_FILESET && num != ADVFS_TAG_ROOT)
+			return;
+		(void)prob(ck, NOFIX, "tag %u (%s) is not in use", num,
+		    num == ADVFS_TAG_ROOT ? "root directory" : "fileset");
+		ck->res->fatal = true;
+		return;
+	}
+	t->seq = ADVFS_R16(rec.u.inuse.seqNo);
+	t->state = T_BAD;
+
+	rc = advfs_file_open(ck->dom, num, &f);
+	if (rc == ADVFS_E_IO) {
+		io_error(ck, f.cell.vd, "BMT page", f.cell.page);
+		t->broken = true;
+		return;
+	}
+	if (rc != ADVFS_E_OK) {
+		if (num <= ADVFS_TAG_ROOT) {
+			(void)prob(ck, NOFIX, "tag %u (%s) has no valid mcell",
+			    num, num == ADVFS_TAG_ROOT ? "root directory" :
+			    "fileset");
+			ck->res->fatal = true;
+		} else if (prob(ck, RISK, "tag %u has no valid mcell (%u.%u "
+		    "on volume %u)", num, f.cell.page, f.cell.cell,
+		    f.cell.vd)) {
+			done(ck, tag_free(ck, num), "freeing the tag");
+			if (t->state == T_FREE)
+				return;
+		}
+		t->broken = true;
+		ck->incomplete = true;
+		return;
+	}
+	cell_claim(ck, &f.cell, true);
+
+	if (num == ADVFS_TAG_FILESET) {
+		const advfs_fileset_entry_t *fs;
+
+		fs = advfs_rec_find(&f.mc, ADVFS_BSR_BFS_ATTR, sizeof(*fs),
+		    NULL);
+		if (fs == NULL ||
+		    advfs_fileset_entry_validate(fs) != ADVFS_E_OK)
+			(void)prob(ck, NOFIX, "the attributes of the fileset "
+			    "are damaged");
+		/* No module gives it more, but then it is not free either */
+		for (i = 1; i < f.map.ncell; i++)
+			cell_claim(ck, &f.map.cell[i], true);
+		for (i = 0; i < f.map.nrun; i++) {
+			if (f.map.run[i].blk != ADVFS_XTNT_TERM)
+				(void)claim_blocks(ck, f.map.run[i].vd,
+				    f.map.run[i].blk, f.map.run[i].cnt);
+		}
+		if (advfs_props_load(ck->dom, &f, &props) != ADVFS_E_OK ||
+		    props.why != NULL || (f.map.err != ADVFS_MAP_OK &&
+		    f.map.err != ADVFS_MAP_NOREC))
+			ck->incomplete = true;
+		for (i = 1; i < props.ncell; i++)
+			cell_claim(ck, &props.cell[i], true);
+		advfs_props_free(&props);
+		t->state = T_FILE;
+		advfs_file_close(&f);
+		return;
+	}
+
+	if (advfs_props_load(ck->dom, &f, &props) != ADVFS_E_OK) {
+		(void)prob(ck, NOFIX, "tag %u: not enough memory", num);
+		ck->incomplete = true;
+	}
+	check_map_seq(ck, &f, t->seq);
+	if (ADVFS_R32(f.mc.tag.seq) != t->seq && props.ncell > 0 &&
+	    prob(ck, RISK, "tag %u: sequence %x, but %x in its mcell", num,
+	    t->seq, ADVFS_R32(f.mc.tag.seq))) {
+		done(ck, cells_set_seq(ck, props.cell, props.ncell, t->seq),
+		    "writing the mcell");
+		f.mc.tag.seq = ADVFS_W32(t->seq);
+	}
+
+	for (i = 1; i < f.map.ncell; i++) {
+		if (cell_claimed(ck, &f.map.cell[i]) &&
+		    f.map.err == ADVFS_MAP_OK) {
+			/* A loop, without entries that would show it */
+			f.map.err = ADVFS_MAP_CHAIN;
+			f.map.why = "has a chain of mcells with a loop";
+		}
+		cell_claim(ck, &f.map.cell[i], true);
+	}
+	check_props(ck, num, &props);
+	advfs_props_free(&props);
+
+	if (f.map.err == ADVFS_MAP_IO) {
+		io_error(ck, f.cell.vd, "extent map of tag", num);
+		t->broken = true;
+	} else if (f.map.err == ADVFS_MAP_NOREC) {
+		if (num == ADVFS_TAG_ROOT) {
+			(void)prob(ck, NOFIX, "the root directory %s",
+			    f.map.why);
+			ck->res->fatal = true;
+		} else if (prob(ck, RISK, "tag %u %s", num, f.map.why)) {
+			done(ck, tag_free(ck, num), "freeing the tag");
+			if (t->state == T_FREE) {
+				advfs_file_close(&f);
+				return;
+			}
+		}
+		t->broken = true;
+		ck->incomplete = true;
+	} else if (f.map.err != ADVFS_MAP_OK) {
+		if (prob(ck, RISK, "tag %u %s, behind page %u", num, f.map.why,
+		    f.map.npages)) {
+			rc = map_store(ck, &f);
+			done(ck, rc, "writing the extent map");
+			if (rc == ADVFS_E_OK)
+				f.map.err = ADVFS_MAP_OK;
+		}
+		if (f.map.err != ADVFS_MAP_OK) {
+			t->broken = true;
+			ck->incomplete = true;
+		}
+	}
+
+	check_attr(ck, &f, t);
+	t->no_target = !symlink_ok(&f);
+	t->has_attr = f.has_attr;
+	t->nlink = f.attr.nlink;
+	t->npages = f.map.npages;
+	for (i = 0; i < f.map.nrun; i++) {
+		if (f.map.run[i].blk != ADVFS_XTNT_TERM)
+			(void)claim_blocks(ck, f.map.run[i].vd,
+			    f.map.run[i].blk, f.map.run[i].cnt);
+	}
+	advfs_file_close(&f);
+}
+
+/* The page behind the last one that the size of a file covers */
+static uint32_t
+file_end(const advfs_file_t *f)
+{
+	uint64_t n;
+
+	if (!f->has_attr || f->attr.size < 0)
+		return UINT32_MAX;
+	n = ((uint64_t)f->attr.size + ADVFS_PGSZ - 1U) / ADVFS_PGSZ;
+	return n < UINT32_MAX ? (uint32_t)n : UINT32_MAX;
+}
+
+/*
+ * Make holes where the blocks of a run have another owner.  The runs that the
+ * file had before are still there, for the caller.
+ */
+static int
+dup_cut(advfs_file_t *f, uint32_t r, const struct volst *s,
+    const uint8_t *seen)
+{
+	const advfs_run_t x = f->map.run[r];
+	uint32_t i, n = 0, tail = f->map.nrun - r - 1U;
+	bool clash, prev = false;
+	advfs_run_t *run;
+
+	for (i = 0; i < x.cnt; i++) {
+		clash = bit_get(s->dup, x.blk + i) && bit_get(seen, x.blk + i);
+		if (i == 0 || clash != prev)
+			n++;
+		prev = clash;
+	}
+	run = malloc((r + n + tail) * sizeof(*run));
+	if (run == NULL)
+		return ADVFS_E_NOMEM;
+	memcpy(run, f->map.run, r * sizeof(*run));
+	memcpy(&run[r + n], &f->map.run[r + 1U], tail * sizeof(*run));
+	for (i = 0, n = r; i < x.cnt; i++) {
+		clash = bit_get(s->dup, x.blk + i) && bit_get(seen, x.blk + i);
+		if (i == 0 || clash != prev) {
+			run[n] = x;
+			run[n].page = x.page + i;
+			run[n].blk = clash ? ADVFS_XTNT_TERM : x.blk + i;
+			run[n++].cnt = 0;
+		}
+		run[n - 1U].cnt++;
+		prev = clash;
+	}
+	f->map.run = run;
+	f->map.nrun = f->map.nrun_alloc = n + tail;
+	return ADVFS_E_OK;
+}
+
+/*
+ * Look at the blocks of a run.  If one of them has an owner already, the file
+ * gets a copy of the run, or without space for that, holes in it.  Returns
+ * the number of runs that it is now.
+ */
+static uint32_t
+dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
+{
+	const advfs_run_t x = f->map.run[r];
+	const struct volst *s = vol_st(ck, x.vd);
+	bool clash = false, cut = false;
+	advfs_run_t *old = f->map.run;
+	uint32_t b, to = 0, nrun = f->map.nrun;
+	int rc;
+
+	for (b = x.blk; b < x.blk + x.cnt; b++)
+		clash = clash || (bit_get(s->dup, b) && bit_get(seen, b));
+	/* What was not read of a map would be lost if it was written */
+	if (clash && prob(ck, f->map.err == ADVFS_MAP_OK ? RISK : NOFIX,
+	    "tag %u: some of the blocks %u-%u at page "
+	    "%u have another owner", f->tag.num, x.blk, x.blk + x.cnt - 1U,
+	    x.page)) {
+		rc = blocks_alloc(ck, x.vd, x.cnt, &to);
+		if (rc == ADVFS_E_NOENT) {
+			fprintf(ck->opt->out, "        no space for a copy, "
+			    "tag %u gets a hole instead\n", f->tag.num);
+			cut = true;
+			rc = dup_cut(f, r, s, seen);
+		} else {
+			for (b = 0; b < x.cnt && rc == ADVFS_E_OK; b++)
+				rc = advfs_dom_copy(ck->dom, x.vd, x.blk + b,
+				    to + b);
+			if (rc == ADVFS_E_OK)
+				f->map.run[r].blk = to;
+		}
+		if (rc == ADVFS_E_OK)
+			rc = map_store(ck, f);
+		if (rc != ADVFS_E_OK) {
+			if (f->map.run != old)
+				free(f->map.run);
+			f->map.run = old;
+			f->map.nrun = f->map.nrun_alloc = nrun;
+			f->map.run[r].blk = x.blk;
+		} else if (f->map.run != old) {
+			free(old);
+		}
+		done(ck, rc, "separating the blocks");
+		if (rc == ADVFS_E_OK && !cut)
+			return 1;	/* the old blocks are not its own */
+	}
+	for (b = x.blk; b < x.blk + x.cnt; b++)
+		bit_set(seen, b);
+	return f->map.nrun - nrun + 1U;
+}
+
+/*
+ * Blocks with several owners.  The first one keeps them, metadata before
+ * files, and the others get a copy, as nobody can tell whose data it is.
+ */
+static void
+check_dups(struct ck *ck)
+{
+	uint8_t **seen;
+	uint32_t i, num, r, n;
+	bool any = false;
+
+	for (i = 0; i < ck->dom->nvol; i++)
+		any = any || ck->vol[i].ndup > 0;
+	if (!any)
+		return;
+	if (ck->round == 1)
+		ck->res->shared = true;
+	seen = calloc(ck->dom->nvol, sizeof(*seen));
+	for (i = 0; seen != NULL && i < ck->dom->nvol; i++) {
+		seen[i] = malloc(ck->vol[i].pgs / 8U + 1U);
+		if (seen[i] == NULL) {
+			ck->nomem = true;
+			goto out;
+		}
+		memcpy(seen[i], ck->vol[i].rsv, ck->vol[i].pgs / 8U + 1U);
+	}
+	if (seen == NULL) {
+		ck->nomem = true;
+		return;
+	}
+
+	/*
+	 * Blocks behind the end of a file are less likely to be its own, as
+	 * with a damaged map, so these come last.
+	 */
+	for (num = 0; num < 2U * ck->ntags; num++) {
+		uint32_t tag = num % ck->ntags;
+		advfs_file_t f;
+		uint32_t end;
+
+		if (ck->tag[tag].state != T_FILE &&
+		    ck->tag[tag].state != T_DIR)
+			continue;
+		if (tag < ADVFS_TAG_ROOT ||
+		    advfs_file_open(ck->dom, tag, &f) != ADVFS_E_OK)
+			continue;
+		end = file_end(&f);
+		for (r = 0; r < f.map.nrun; r += n) {
+			const advfs_run_t *x = &f.map.run[r];
+			const struct volst *s = vol_st(ck, x->vd);
+
+			n = 1;
+			if (x->blk != ADVFS_XTNT_TERM && s != NULL &&
+			    (x->page + x->cnt > end) == (num >= ck->ntags))
+				n = dup_run(ck, &f, r, seen[s - ck->vol]);
+		}
+		advfs_file_close(&f);
+	}
+out:
+	for (i = 0; i < ck->dom->nvol; i++)
+		free(seen[i]);
+	free(seen);
+}
+
+/* ------------------------------------------------------------------ */
+/* Directories                                                        */
+/* ------------------------------------------------------------------ */
+
+/* The names of a directory, to find those it has twice */
+struct names {
+	char		**slot;
+	uint32_t	  size;
+	uint32_t	  n;
+};
+
+static uint32_t
+name_hash(const char *s)
+{
+	uint32_t h = 2166136261U;
+
+	for (; *s != '\0'; s++)
+		h = (h ^ (uint8_t)*s) * 16777619U;
+	return h;
+}
+
+/* 1: added, 0: was there, -1: no memory */
+static int
+names_add(struct names *ns, const char *name)
+{
+	uint32_t i, h;
+
+	if ((ns->n + 1U) * 2U > ns->size) {
+		uint32_t nsz = ns->size ? ns->size * 2U : 128U;
+		char **ne = calloc(nsz, sizeof(*ne));
+
+		if (ne == NULL)
+			return -1;
+		for (i = 0; i < ns->size; i++) {
+			if (ns->slot[i] == NULL)
+				continue;
+			h = name_hash(ns->slot[i]) & (nsz - 1U);
+			while (ne[h] != NULL)
+				h = (h + 1U) & (nsz - 1U);
+			ne[h] = ns->slot[i];
+		}
+		free(ns->slot);
+		ns->slot = ne;
+		ns->size = nsz;
+	}
+	h = name_hash(name) & (ns->size - 1U);
+	while (ns->slot[h] != NULL) {
+		if (strcmp(ns->slot[h], name) == 0)
+			return 0;
+		h = (h + 1U) & (ns->size - 1U);
+	}
+	ns->slot[h] = strdup(name);
+	if (ns->slot[h] == NULL)
+		return -1;
+	ns->n++;
+	return 1;
+}
+
+static void
+names_free(struct names *ns)
+{
+	uint32_t i;
+
+	for (i = 0; i < ns->size; i++)
+		free(ns->slot[i]);
+	free(ns->slot);
+}
+
+/* Whether an entry with a problem stays.  What it was the name of has none
+ * that is known then, but must not be freed because of that. */
+static bool
+entry_stays(struct ck *ck, uint32_t dir, bool fixed)
+{
+	if (!fixed)
+		ck->tag[dir].broken = true;
+	return !fixed;
+}
+
+/* Check a name.  False if the entry has to go. */
+static bool
+check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
+    struct names *ns)
+{
+	char nm[4U * ADVFS_DIR_MAX_NAME + 8U];
+	struct tagst *t;
+	uint32_t num = de->tag.num;
+	int rc;
+
+	(void)advfs_name_str(de->name, de->namelen, nm, sizeof(nm));
+	if (kind != 1)
+		return entry_stays(ck, dir, prob(ck, RISK, "directory %u: the "
+		    "entry at offset %u of page %u is damaged", dir, de->off,
+		    de->page));
+	if (strcmp(de->name, ".") == 0) {
+		/* check_tree() makes a wrong one right */
+		if (ck->tag[dir].dot == 0) {
+			ck->tag[dir].dot = num;
+			return true;
+		}
+		return !prob(ck, SAFE, "directory %u has several \".\"", dir);
+	}
+	if (strcmp(de->name, "..") == 0) {
+		if (ck->tag[dir].dotdot == 0) {
+			ck->tag[dir].dotdot = num;
+			return true;
+		}
+		return !prob(ck, SAFE, "directory %u has several \"..\"", dir);
+	}
+	if (num >= ck->ntags || num <= ADVFS_TAG_ROOT ||
+	    ck->tag[num].state == T_FREE)
+		return !prob(ck, RISK, "directory %u: \"%s\" is tag %u, which "
+		    "is not in use", dir, nm, num);
+	t = &ck->tag[num];
+	/* Without its page in the tag directory there is no sequence */
+	if (t->seq != 0 && de->tag.seq != t->seq)
+		return entry_stays(ck, dir, prob(ck, RISK, "directory %u: "
+		    "\"%s\" is an older file with tag %u (sequence %x, now "
+		    "%x)", dir, nm, num, de->tag.seq, t->seq));
+	if (t->state == T_DIR && t->parent != 0)
+		return !prob(ck, RISK, "directory %u: \"%s\" is directory %u, "
+		    "which already has a name in directory %u", dir, nm, num,
+		    t->parent);
+	rc = names_add(ns, de->name);
+	if (rc < 0)
+		ck->nomem = true;
+	if (rc == 0)
+		return entry_stays(ck, dir, prob(ck, RISK, "directory %u has "
+		    "the name \"%s\" twice", dir, nm));
+
+	t->names++;
+	ck->tag[dir].children++;
+	if (t->state == T_DIR) {
+		t->parent = dir;
+		ck->tag[dir].subdirs++;
+	}
+	return true;
+}
+
+static void
+check_dir_page(struct ck *ck, uint32_t dir, uint32_t pg, uint32_t vd,
+    uint32_t blk, struct names *ns)
+{
+	uint8_t page[ADVFS_PGSZ];
+	uint32_t off, prev = UINT32_MAX;
+	advfs_dir_block_t tr;
+	advfs_dirent_t de;
+	bool changed = false;
+	uint16_t v16;
+	int kind;
+
+	if (advfs_dom_read(ck->dom, vd, blk, page) != ADVFS_E_OK) {
+		io_error(ck, vd, "directory page at block", blk);
+		ck->tag[dir].broken = true;
+		return;
+	}
+	for (off = 0; off < ADVFS_DIR_USABLE_SZ; off += de.size) {
+		kind = advfs_dirent_decode(page, off, &de);
+		de.page = pg;
+		if (kind == -1) {
+			if (!prob(ck, RISK, "directory %u: nothing readable "
+			    "from offset %u of page %u on", dir, off, pg)) {
+				ck->tag[dir].broken = true;
+				break;
+			}
+			/* The rest becomes one free entry */
+			memset(page + off, 0, ADVFS_DIR_USABLE_SZ - off);
+			if (ADVFS_DIR_USABLE_SZ - off < ADVFS_DIR_ENTRY_MIN) {
+				v16 = ADVFS_W16((uint16_t)
+				    (ADVFS_DIR_USABLE_SZ - prev));
+				memcpy(page + prev + 4U, &v16, 2);
+			} else {
+				v16 = ADVFS_W16((uint16_t)
+				    (ADVFS_DIR_USABLE_SZ - off));
+				memcpy(page + off + 4U, &v16, 2);
+			}
+			changed = true;
+			break;
+		}
+		prev = off;
+		if (kind == 0 || check_name(ck, dir, &de, kind, ns))
+			continue;
+		memset(page + off, 0, 4);
+		changed = true;
+	}
+	memcpy(&tr, page + ADVFS_DIR_BLOCK_OFF, sizeof(tr));
+	if (advfs_dir_block_validate(&tr) != ADVFS_E_OK &&
+	    prob(ck, SAFE, "directory %u: the trailer of page %u is damaged",
+	    dir, pg))
+		changed = true;
+	if (changed) {
+		dir_trailer(page);
+		done(ck, advfs_dom_write(ck->dom, vd, blk, page),
+		    "writing the directory page");
+	}
+}
+
+static void
+check_dir(struct ck *ck, uint32_t dir)
+{
+	struct names ns = { NULL, 0, 0 };
+	advfs_file_t f;
+	uint32_t r, i, page, holes = 0;
+
+	if (advfs_file_open(ck->dom, dir, &f) != ADVFS_E_OK)
+		return;
+	for (r = 0; r < f.map.nrun; r++) {
+		const advfs_run_t *x = &f.map.run[r];
+
+		if (x->blk == ADVFS_XTNT_TERM) {
+			holes++;
+			continue;
+		}
+		for (i = 0; i < x->cnt; i++)
+			check_dir_page(ck, dir, x->page + i, x->vd,
+			    x->blk + i, &ns);
+	}
+	names_free(&ns);
+
+	/* Close the gaps.  The size is put right in the next round. */
+	if (holes > 0 && f.map.err == ADVFS_MAP_OK &&
+	    prob(ck, SAFE, "directory %u has %u holes", dir, holes)) {
+		for (r = i = page = 0; r < f.map.nrun; r++) {
+			if (f.map.run[r].blk == ADVFS_XTNT_TERM)
+				continue;
+			f.map.run[i] = f.map.run[r];
+			f.map.run[i].page = page;
+			page += f.map.run[i++].cnt;
+		}
+		f.map.nrun = i;
+		f.map.npages = page;
+		done(ck, map_store(ck, &f), "writing the extent map");
+	}
+	advfs_file_close(&f);
+}
+
+/* Whether a directory can be reached from the root */
+static bool
+reachable(struct ck *ck, uint32_t num, uint8_t *ok)
+{
+	uint32_t cur = num, steps = 0;
+
+	while (cur != ADVFS_TAG_ROOT && !bit_get(ok, cur)) {
+		cur = ck->tag[cur].parent;
+		if (cur == 0 || steps++ > ck->ntags)
+			return false;
+	}
+	/* All on the way are, too */
+	for (cur = num; cur != ADVFS_TAG_ROOT && !bit_get(ok, cur);
+	    cur = ck->tag[cur].parent)
+		bit_set(ok, cur);
+	return true;
+}
+
+static uint32_t
+lost_found(struct ck *ck, bool *made)
+{
+	char path[sizeof(LOST_FOUND) + 8U] = "/" LOST_FOUND;
+	uint32_t num, i;
+
+	*made = false;
+	for (i = 1; ck->lost_found == 0 && i < 10U; i++) {
+		if (advfs_path_lookup(ck->dom, path, &num) != ADVFS_E_OK) {
+			ck->lost_found = make_dir(ck, path + 1);
+			*made = ck->lost_found != 0;
+			break;
+		}
+		if (num < ck->ntags && ck->tag[num].state == T_DIR &&
+		    !ck->tag[num].broken)
+			ck->lost_found = num;
+		/* The name can be that of a file */
+		snprintf(path, sizeof(path), "/" LOST_FOUND ".%u", i);
+	}
+	return ck->lost_found;
+}
+
+struct find {
+	const char	*name;
+	bool		 found;
+};
+
+static int
+find_fn(const advfs_dirent_t *de, void *arg)
+{
+	struct find *fi = arg;
+
+	fi->found = strcmp(de->name, fi->name) == 0;
+	return fi->found;
+}
+
+static bool
+dir_has(struct ck *ck, uint32_t dir, const char *name)
+{
+	struct find fi = { name, false };
+	advfs_file_t f;
+
+	if (advfs_file_open(ck->dom, dir, &f) != ADVFS_E_OK)
+		return false;
+	(void)advfs_dir_walk(ck->dom, &f, find_fn, &fi, NULL);
+	advfs_file_close(&f);
+	return fi.found;
+}
+
+/* Give a file or directory without a name one in lost+found */
+static bool
+reconnect(struct ck *ck, uint32_t num)
+{
+	bool made;
+	uint32_t lf = lost_found(ck, &made);
+	char name[32];
+	uint32_t i;
+	int rc = ADVFS_E_NOENT;
+
+	snprintf(name, sizeof(name), "#%u", num);
+	/* Someone can have used that name for another file */
+	for (i = 1; lf != 0 && i < 1000U && dir_has(ck, lf, name); i++)
+		snprintf(name, sizeof(name), "#%u.%u", num, i);
+	if (lf != 0)
+		rc = dir_add(ck, lf, name, num);
+	if (rc == ADVFS_E_OK)
+		rc = parent_store(ck, num, lf);
+	if (rc == ADVFS_E_OK && ck->tag[num].state == T_DIR)
+		rc = link_add(ck, lf);
+	done(ck, rc, "adding a name to " LOST_FOUND);
+	if (rc != ADVFS_E_OK) {
+		if (made) {
+			/* It was made just now, and is gone again */
+			memset(&ck->tag[lf], 0, sizeof(ck->tag[lf]));
+			ck->tag[ADVFS_TAG_ROOT].subdirs--;
+			if (ck->tag[ADVFS_TAG_ROOT].has_attr)
+				ck->tag[ADVFS_TAG_ROOT].nlink--;
+			ck->lost_found = 0;
+		}
+		return false;
+	}
+	ck->tag[num].names++;
+	ck->tag[lf].children++;
+	if (ck->tag[num].state == T_DIR) {
+		ck->tag[num].parent = lf;
+		ck->tag[lf].subdirs++;
+	}
+	return true;
+}
+
+static void
+check_tree(struct ck *ck)
+{
+	uint8_t *ok;
+	uint32_t num;
+	struct tagst *t;
+	bool all = true;
+
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+		if (ck->tag[num].state == T_DIR)
+			check_dir(ck, num);
+	}
+	ok = calloc(1, ck->ntags / 8U + 1U);
+	if (ok == NULL) {
+		ck->nomem = true;
+		return;
+	}
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+		if (ck->tag[num].state == T_BAD ||
+		    (ck->tag[num].state == T_DIR && ck->tag[num].broken))
+			all = false;
+	}
+
+	/* Without all directories there is no telling what has no name */
+	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags && all; num++) {
+		t = &ck->tag[num];
+		if (t->state != T_FILE && t->state != T_DIR)
+			continue;
+		/*
+		 * A symlink gets its target before its name, so without a name
+		 * it is only one that was never finished.
+		 */
+		if (t->no_target && t->names > 0) {
+			if (prob(ck, RISK, "symlink %u has lost its target",
+			    num))
+				done(ck, tag_free(ck, num), "freeing the tag");
+			continue;
+		}
+		if (t->names > 0) {
+			if (t->state != T_DIR || reachable(ck, num, ok))
+				continue;
+			/* Below a directory without a name, or in a circle */
+			{
+				uint32_t up = num, steps = 0;
+
+				while (ck->tag[up].parent != 0 &&
+				    steps++ <= ck->ntags)
+					up = ck->tag[up].parent;
+				if (ck->tag[up].parent == 0)
+					continue;
+			}
+			if (prob(ck, RISK, "directory %u is below itself",
+			    num)) {
+				uint32_t up = t->parent;
+				int rc;
+
+				/* It loses its name only for a new one */
+				rc = dir_change(ck, up, NULL, num, 0);
+				if (rc != ADVFS_E_OK) {
+					done(ck, rc, "removing the name");
+					continue;
+				}
+				if (!reconnect(ck, num))
+					continue;
+				ck->tag[up].children--;
+				ck->tag[up].subdirs--;
+				t->names = 1;
+			}
+			continue;
+		}
+		if (t->deleted && t->children == 0) {
+			/* The next replay by the kernel does the same */
+			if (prob(ck, LEAK, "%s %u was deleted while it was in "
+			    "use", t->state == T_DIR ? "directory" : "file",
+			    num))
+				done(ck, tag_free(ck, num), "freeing the tag");
+			continue;
+		}
+		if (!t->guess && (t->state == T_DIR ? t->children == 0 :
+		    t->empty || t->no_target)) {
+			if (prob(ck, LEAK, "%s %u has no name and is empty",
+			    t->state == T_DIR ? "directory" : "file", num))
+				done(ck, tag_free(ck, num), "freeing the tag");
+			continue;
+		}
+		if (prob(ck, LEAK, "%s %u has no name", t->state == T_DIR ?
+		    "directory" : "file", num))
+			(void)reconnect(ck, num);
+	}
+	free(ok);
+
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+		uint32_t up = num == ADVFS_TAG_ROOT ? num :
+		    ck->tag[num].parent;
+
+		t = &ck->tag[num];
+		if (t->state != T_DIR || t->npages == 0 || t->broken)
+			continue;
+		if (t->dot == 0) {
+			if (prob(ck, SAFE, "directory %u has no \".\"", num))
+				done(ck, dir_add(ck, num, ".", num),
+				    "adding the name");
+		} else if (t->dot != num) {
+			if (prob(ck, SAFE, "directory %u: \".\" is tag %u",
+			    num, t->dot))
+				done(ck, dir_change(ck, num, ".", 0, num),
+				    "changing the name");
+		}
+		if (up == 0 || t->dotdot == up)
+			continue;
+		if (t->dotdot == 0) {
+			if (prob(ck, SAFE, "directory %u has no \"..\"", num))
+				done(ck, dir_add(ck, num, "..", up),
+				    "adding the name");
+		} else if (prob(ck, SAFE, "directory %u: \"..\" is %u instead "
+		    "of %u", num, t->dotdot, up)) {
+			done(ck, dir_change(ck, num, "..", 0, up),
+			    "changing the name");
+		}
+	}
+
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags && all; num++) {
+		uint32_t want;
+		advfs_file_t f;
+		int rc;
+
+		t = &ck->tag[num];
+		if ((t->state != T_FILE && t->state != T_DIR) || !t->has_attr)
+			continue;
+		want = t->state == T_DIR ? 2U + t->subdirs : t->names;
+		if (t->nlink == want || (t->names == 0 &&
+		    num != ADVFS_TAG_ROOT))
+			continue;
+		if (!prob(ck, SAFE, "tag %u: %u links instead of %u", num,
+		    t->nlink, want))
+			continue;
+		rc = advfs_file_open(ck->dom, num, &f);
+		if (rc != ADVFS_E_OK) {
+			done(ck, rc, "reading the attributes");
+			continue;
+		}
+		f.attr.nlink = want;
+		done(ck, attr_store(ck, &f), "writing the attributes");
+		advfs_file_close(&f);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Free space                                                         */
+/* ------------------------------------------------------------------ */
+
+static void
+check_bmt_free(struct ck *ck)
+{
+	advfs_bmt_page_t pg;
+	uint32_t i, p, n, cnt, orphans, listed;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		struct volst *s = &ck->vol[i];
+		advfs_cell_ref_t c = { s->vd, 0, 0 };
+
+		for (p = 0; p < s->bmt_pages; p++) {
+			bool bad = false, used = false;
+
+			if (advfs_rsv_read(ck->dom, s->vd, ADVFS_RSV_BMT, p,
+			    &pg) != ADVFS_E_OK) {
+				if (!ck->incomplete)
+					io_error(ck, s->vd, "BMT page", p);
+				continue;
+			}
+			if (advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
+				continue;	/* reported already */
+			c.page = p;
+			listed = 0;
+			cnt = ADVFS_R32(pg.freeMcellCnt);
+			c.cell = pg.nextfreeMCId.cell;
+			for (n = 0; n < cnt && !bad; n++) {
+				if (c.cell >= ADVFS_BSPG_CELLS ||
+				    (listed & (1U << c.cell)))
+					bad = true;
+				else if (cell_claimed(ck, &c))
+					used = true;
+				if (bad)
+					break;
+				listed |= 1U << c.cell;
+				c.cell = pg.bsMCA[c.cell].nextMCId.cell;
+			}
+			orphans = 0;
+			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
+				if (cell_claimed(ck, &c))
+					continue;
+				if (!(listed & (1U << c.cell)))
+					orphans++;
+			}
+			if (ck->incomplete && !bad && (used || orphans))
+				continue;	/* owners are not known */
+			if (bad || used) {
+				if (!prob(ck, ck->incomplete ? NOFIX : SAFE,
+				    "volume %u: the free list of BMT page %u "
+				    "%s", s->vd, p, used ?
+				    "has mcells that are in use" :
+				    "is damaged"))
+					continue;
+			} else if (orphans > 0) {
+				if (!prob(ck, LEAK, "volume %u: BMT page %u "
+				    "has %u mcells without owner", s->vd, p,
+				    orphans))
+					continue;
+			} else {
+				continue;
+			}
+			done(ck, bmt_relink(ck, s->vd, p),
+			    "writing the free list");
+		}
+	}
+}
+
+/* The RBMT has fixed mcells, the chains of the maps, and free ones */
+static void
+check_rbmt_free(struct ck *ck)
+{
+	const advfs_volume_t *v = advfs_dom_vol(ck->dom, 1);
+	uint32_t used = 1U << ADVFS_RBMT_LAST_CELL, listed = 0, f, i, n, cell;
+	advfs_mcell_id_t next;
+	advfs_bmt_page_t pg;
+	bool bad = false, more;
+
+	if (advfs_rsv_read(ck->dom, 1, ADVFS_RSV_RBMT, 0, &pg) != ADVFS_E_OK)
+		return;
+	for (i = 0; i <= ADVFS_RBMT_ATTR_CELL; i++)
+		used |= 1U << i;
+	for (f = 0; f < ADVFS_NRSV; f++) {
+		/* Its other mcells are unknown, and can still be of use */
+		if (v->rsv[f].err != ADVFS_MAP_OK)
+			return;
+		for (i = 0; i < v->rsv[f].ncell; i++) {
+			if (v->rsv[f].cell[i].page == 0)
+				used |= 1U << v->rsv[f].cell[i].cell;
+		}
+	}
+	/* Tru64 can have put more records behind the fixed mcells */
+	do {
+		more = false;
+		for (i = 0; i < ADVFS_BSPG_CELLS; i++) {
+			next = pg.bsMCA[i].nextMCId;
+			if (!(used & (1U << i)) || next.page != 0 ||
+			    next.cell >= ADVFS_BSPG_CELLS ||
+			    (used & (1U << next.cell)))
+				continue;
+			used |= 1U << next.cell;
+			more = true;
+		}
+	} while (more);
+	cell = pg.nextfreeMCId.cell;
+	for (n = ADVFS_R32(pg.freeMcellCnt); n > 0 && !bad; n--) {
+		if (cell >= ADVFS_BSPG_CELLS ||
+		    ((used | listed) & (1U << cell))) {
+			bad = true;
+		} else {
+			listed |= 1U << cell;
+			cell = pg.bsMCA[cell].nextMCId.cell;
+		}
+	}
+	if (!bad && (used | listed) == (1U << ADVFS_BSPG_CELLS) - 1U)
+		return;
+	if (!prob(ck, bad ? SAFE : LEAK, "the free list of the RBMT %s",
+	    bad ? "is damaged" : "does not have all free mcells"))
+		return;
+	memset(&next, 0, sizeof(next));
+	for (n = 0, i = ADVFS_BSPG_CELLS; i > 0; i--) {
+		if (used & (1U << (i - 1U)))
+			continue;
+		memset(&pg.bsMCA[i - 1U], 0, sizeof(pg.bsMCA[0]));
+		pg.bsMCA[i - 1U].nextMCId = next;
+		next.cell = (i - 1U) & 0x1fU;
+		n++;
+	}
+	pg.nextfreeMCId = next;
+	pg.freeMcellCnt = ADVFS_W32(n);
+	done(ck, advfs_rsv_write(ck->dom, 1, ADVFS_RSV_RBMT, 0, &pg),
+	    "writing the RBMT");
+}
+
+static void
+check_tag_free(struct ck *ck)
+{
+	advfs_tdir_pg_t td;
+	uint8_t seen[ADVFS_TD_TAGS_PG / 8U + 1U];
+	uint32_t p, s, n, nfree, in_use, dead, head;
+	bool relink = false;
+
+	for (p = 0; p < ck->dom->td_pages; p++) {
+		const char *why = NULL;
+		int rc = advfs_rsv_read(ck->dom, 1, ADVFS_RSV_TAGDIR, p, &td);
+
+		if (rc != ADVFS_E_OK) {
+			ck->incomplete = true;
+			if (rc != ADVFS_E_CORRUPT)	/* a hole is known */
+				io_error(ck, 1, "tag directory page", p);
+			continue;
+		}
+		n = ADVFS_R32(td.tMapA[0].u.anchor.unInitPg);
+		if (p == 0 && n > 0 && n < ck->dom->td_pages &&
+		    prob(ck, SAFE, "the tag directory has %u pages, not %u",
+		    ck->dom->td_pages, n)) {
+			td.tMapA[0].u.anchor.unInitPg =
+			    ADVFS_W32(ck->dom->td_pages);
+			done(ck, advfs_rsv_write(ck->dom, 1, ADVFS_RSV_TAGDIR,
+			    0, &td), "writing the tag directory");
+		}
+		nfree = in_use = dead = 0;
+		for (s = 1; s < ADVFS_TD_TAGS_PG; s++) {
+			uint16_t seq = ADVFS_R16(td.tMapA[s].u.free_slot.seqNo);
+
+			if (seq & ADVFS_TD_IN_USE)
+				in_use++;
+			else if (seq == ADVFS_TD_DEAD_SLOT)
+				dead++;
+			else
+				nfree++;
+		}
+		head = p == 0 ? ADVFS_R32(td.tMapA[0].u.anchor.freeListHead) :
+		    ADVFS_R16(td.tpPgHdr.nextFreeMap);
+		if (p == 0 && head != ADVFS_R16(td.tpPgHdr.nextFreeMap))
+			why = "has two different heads";
+		memset(seen, 0, sizeof(seen));
+		for (s = head, n = 0; s != 0 && why == NULL; n++) {
+			if (s >= ADVFS_TD_TAGS_PG || bit_get(seen, s) ||
+			    (ADVFS_R16(td.tMapA[s].u.free_slot.seqNo) &
+			    ADVFS_TD_IN_USE)) {
+				why = "is damaged";
+				break;
+			}
+			bit_set(seen, s);
+			s = ADVFS_R32(td.tMapA[s].u.free_slot.nextFreeMap);
+		}
+		if (why == NULL && n != nfree)
+			why = "does not have all free tags";
+		/* Dead tags count as allocated, but older modules differ */
+		if (why == NULL &&
+		    ADVFS_R16(td.tpPgHdr.numAllocTMaps) != in_use + dead &&
+		    ADVFS_R16(td.tpPgHdr.numAllocTMaps) != in_use)
+			why = "has a wrong count";
+		if (why == NULL && ADVFS_R16(td.tpPgHdr.numDeadTMaps) >
+		    ADVFS_R16(td.tpPgHdr.numAllocTMaps))
+			why = "has a wrong count";
+		if (why != NULL && prob(ck, SAFE, "tag directory page %u: the "
+		    "free list %s", p, why))
+			relink = true;
+	}
+	if (relink)
+		done(ck, advfs_tag_relink(ck->dom), "writing the free lists");
+}
+
+static void
+sbm_run(struct ck *ck, const struct volst *s, uint32_t from, uint32_t to,
+    bool set)
+{
+	if (prob(ck, set ? SAFE : LEAK, set ?
+	    "volume %u: blocks %u-%u are in use, but marked free" :
+	    "volume %u: blocks %u-%u are allocated, but nothing uses them",
+	    s->vd, from, to - 1U))
+		done(ck, advfs_sbm_modify(ck->dom, s->vd, from, to - from,
+		    set), "writing the storage bitmap");
+}
+
+static void
+check_sbm(struct ck *ck)
+{
+	uint32_t i, b, from;
+	int what, prev;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		struct volst *s = &ck->vol[i];
+
+		if (s->sbm == NULL)
+			continue;
+		ck->res->ntotal += s->pgs;
+		for (b = 0, from = 0, prev = 0; b <= s->pgs; b++) {
+			what = 0;
+			if (b < s->pgs) {
+				bool used = bit_get(s->used, b);
+				bool alloc = bit_get(s->sbm, b);
+
+				if (alloc)
+					ck->res->nused++;
+				if (used && !alloc)
+					what = 1;
+				else if (alloc && !used && b >= s->pad &&
+				    (b < s->pad_from || b >= s->pad_to) &&
+				    !ck->incomplete)
+					what = 2;
+			}
+			if (what == prev)
+				continue;
+			if (prev != 0)
+				sbm_run(ck, s, from, b, prev == 1);
+			from = b;
+			prev = what;
+		}
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Rounds                                                             */
+/* ------------------------------------------------------------------ */
+
+static void
+round_free(struct ck *ck)
+{
+	uint32_t i;
+
+	for (i = 0; ck->vol != NULL && i < ck->dom->nvol; i++) {
+		free(ck->vol[i].used);
+		free(ck->vol[i].rsv);
+		free(ck->vol[i].dup);
+		free(ck->vol[i].sbm);
+		free(ck->vol[i].cell);
+	}
+	free(ck->vol);
+	free(ck->tag);
+	ck->vol = NULL;
+	ck->tag = NULL;
+}
+
+static bool
+round_init(struct ck *ck)
+{
+	uint32_t i;
+	size_t n;
+
+	ck->rfixed = ck->rerr = ck->rleak = 0;
+	ck->nkinds = 0;
+	ck->incomplete = ck->owners = false;
+	ck->lost_found = 0;
+	ck->res->fatal = ck->res->missing_vol = false;
+	ck->res->nfiles = ck->res->ndirs = ck->res->nother = 0;
+	ck->res->nused = ck->res->ntotal = 0;
+	ck->res->nio = 0;
+
+	ck->ntags = ck->dom->td_pages * ADVFS_TD_TAGS_PG;
+	ck->tag = calloc(ck->ntags + 1U, sizeof(*ck->tag));
+	ck->vol = calloc(ck->dom->nvol, sizeof(*ck->vol));
+	if (ck->tag == NULL || ck->vol == NULL)
+		return false;
+	for (i = 0; i < ck->dom->nvol; i++) {
+		const advfs_volume_t *v = &ck->dom->vol[i];
+		struct volst *s = &ck->vol[i];
+
+		s->vd = v->vd;
+		s->pgs = v->pgs;
+		s->bmt_pages = v->rsv[ADVFS_RSV_BMT].npages;
+		n = s->pgs / 8U + 1U;
+		s->used = calloc(1, n);
+		s->rsv = calloc(1, n);
+		s->dup = calloc(1, n);
+		s->sbm = calloc(1, n);
+		s->cell = calloc(1, (size_t)s->bmt_pages *
+		    ADVFS_BSPG_CELLS / 8U + 1U);
+		if (s->used == NULL || s->rsv == NULL || s->dup == NULL ||
+		    s->sbm == NULL || s->cell == NULL)
+			return false;
+		/* 0/0 ends a chain, so an added volume does not use it */
+		if (s->vd != 1 && s->bmt_pages != 0)
+			bit_set(s->cell, 0);
+	}
+	return true;
+}
+
+static void
+check_round(struct ck *ck)
+{
+	uint32_t num;
+
+	advfs_dom_load(ck->dom);
+	if (!round_init(ck)) {
+		ck->nomem = true;
+		return;
+	}
+	if (!check_reserved(ck)) {
+		ck->res->fatal = true;
+		return;
+	}
+	check_vol_attr(ck);
+	check_super(ck);
+	if (ck->res->missing_vol) {
+		/* What is on that volume would only be reported as damage */
+		ck->res->fatal = true;
+		return;
+	}
+	load_sbm(ck);
+	check_bmt_headers(ck);
+	for (num = ADVFS_TAG_FILESET; num < ck->ntags; num++)
+		check_file(ck, num);
+	if (ck->res->fatal)
+		return;
+	ck->owners = !ck->incomplete;
+	check_dups(ck);
+	check_tree(ck);
+	check_rbmt_free(ck);
+	check_bmt_free(ck);
+	check_tag_free(ck);
+	check_sbm(ck);
+}
+
+void
+advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
+    advfs_check_res_t *res)
+{
+	advfs_check_opt_t o = *opt;
+	struct ck ck;
+
+	/* Some of the others need the safe ones */
+	o.fix_safe |= o.fix_all;
+	memset(res, 0, sizeof(*res));
+	memset(&ck, 0, sizeof(ck));
+	ck.dom = dom;
+	ck.opt = &o;
+	ck.res = res;
+	for (ck.round = 1; ; ck.round++) {
+		if (ck.round == 2)
+			fprintf(opt->out, "Checking again after the "
+			    "repairs.\n");
+		check_round(&ck);
+		round_free(&ck);
+		if (ck.round == 1) {
+			res->nerr = ck.rerr;
+			res->nleak = ck.rleak;
+		}
+		res->rounds = ck.round;
+		res->nfixed += ck.rfixed;
+		res->nleft = ck.rerr;
+		res->nleak_left = ck.rleak;
+		if (ck.nomem) {
+			fprintf(opt->out, "Not enough memory.\n");
+			res->fatal = res->nomem = true;
+			break;
+		}
+		/* With read errors nothing may be written anyway, and the
+		 * next round could miss them */
+		if (ck.rfixed == 0 || res->fatal || res->nio > 0)
+			break;
+		if (ck.round == MAX_ROUNDS) {
+			res->unstable = true;
+			break;
+		}
+	}
+	while (ck.nfailed > 0)
+		free(ck.failed[--ck.nfailed].msg);
+	free(ck.failed);
+	free(ck.claim);
+}

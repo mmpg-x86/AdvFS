@@ -28,4 +28,10 @@
  */
 void advfs_io_posix_init(advfs_io_ops_t *io, int *fdp);
 
+/* The size of an open device or image in bytes, 0 if it is not known */
+uint64_t advfs_io_posix_size(int fd);
+
+/* The same in whole pages by trying to read them, for devices without size */
+uint64_t advfs_io_posix_probe(int fd);
+
 #endif /* _ADVFS_IO_POSIX_H_ */
