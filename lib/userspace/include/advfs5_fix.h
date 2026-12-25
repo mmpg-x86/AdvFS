@@ -54,10 +54,12 @@ void advfs5_fix_free(advfs5_fix_t *fix);
 /*
  * Write them to the nvol volumes at vol, which were opened to write and whose
  * log is clean.  A power cut can leave a part of them out, but the filesystem
- * is right at every time.  Returns ADVFS_E_IO, ADVFS_E_NOMEM or
+ * is right at every time.  If the log is damaged and cut_log of volume 1 is set,
+ * this makes a new one at the end, and until then no mount accepts the volume.
+ * newest is the one of the check.  Returns ADVFS_E_IO, ADVFS_E_NOMEM or
  * ADVFS_E_CORRUPT.
  */
 int advfs5_fix_write(const advfs5_fix_t *fix, const advfs5_dev_t *vol,
-    uint32_t nvol);
+    uint32_t nvol, uint64_t newest);
 
 #endif /* _ADVFS5_FIX_H_ */

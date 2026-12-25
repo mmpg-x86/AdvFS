@@ -2546,6 +2546,41 @@ write_some(int to, const struct written *w, bool all)
 	}
 }
 
+/* The log is damaged.  As long as a mount refuses it, fsck -y has to be able to
+ * start again, and when none does that any more, all has to be right. */
+static bool log_gone;
+
+static void
+start_again(int line, const char *tiny)
+{
+	char cmd[1024];
+	advfs5_jrnl_t j;
+	advfs5_dev_t v;
+	bool refused;
+	int rc = 0;
+
+	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK);
+	CHECK(advfs5_jrnl_load(&j, &v, 1) == ADVFS_E_OK);
+	refused = j.state != ADVFS5_LOG_OK;
+	advfs5_jrnl_free(&j);
+	advfs5_vol_close(&v);
+	snprintf(cmd, sizeof(cmd), "cp --sparse=always %s %s.cut && { %s -y "
+	    "%s.cut; r=$?; %s -n %s.cut && %s %s.cut cat /tiny | grep -qx %s "
+	    "|| r=9; rm %s.cut; exit $r; } 2>&1", path, path, FSCK_PATH, path,
+	    FSCK_PATH, path, ADVFSDB_PATH, path, tiny, path);
+	if (refused)
+		rc = sh(cmd);
+	else
+		CHECK(check() == ADVFS_E_OK && res.nerr + res.nfix == 0 &&
+		    run(ADVFSDB_PATH, "", "cat /tiny") == 0 &&
+		    strcmp(out, tiny) == 0);
+	if (rc != (refused ? 1 : 0)) {
+		printf("FAIL: line %d: blocks of %u: %d\n%s\n", line, bs, rc,
+		    out);
+		nfail++;
+	}
+}
+
 /* The writes before number n that no flush has made durable are lost, or a part
  * of them.  Then all is as it was before. */
 static void
@@ -2564,13 +2599,15 @@ power_cut(int line, uint32_t n, const int to[2], int64_t fd1, const char *two,
 		if (!wr[i].safe)
 			write_some(to[wr[i].fd != fd1], &wr[i], false);
 	}
-	if (two[0] != '\0' ? run(FSCK_PATH, "-n", two) != 0 :
+	if (log_gone)
+		start_again(line, tiny);
+	else if (two[0] != '\0' ? run(FSCK_PATH, "-n", two) != 0 :
 	    check() != ADVFS_E_OK || res.nerr + res.nfix != 0) {
 		printf("FAIL: line %d: blocks of %u, before write %u:\n%s\n",
 		    line, bs, n, out);
 		nfail++;
 	}
-	if (tiny != NULL)
+	if (tiny != NULL && !log_gone)
 		CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0 &&
 		    strcmp(out, tiny) == 0);
 	for (i = 0; i < n; i++) {
@@ -2621,7 +2658,7 @@ lost_writes(int line, const char *args, const char *tiny, const char *two,
 	for (i = 0; i < n; i++) {
 		if (wr[i].off >= 0)
 			continue;
-		for (k = 0; k < 12U; k++)
+		for (k = 0; k < (log_gone ? 4U : 12U); k++)
 			power_cut(line, i, to, fd1, two, tiny);
 		for (k = 0; k < i; k++) {
 			if (wr[k].safe || wr[k].fd != wr[i].fd)
@@ -2744,6 +2781,173 @@ space(void)
 	IN_FIXED(ADVFS5_FIXED_SUMMARY, ADVFS5_CR_EXTENTS, advfs5_extent_t,
 	    r[0].at ^= ADVFS_W64(ADVFS5_EXT_UNWRITTEN));
 	good(__LINE__);
+}
+
+/* Anchors that say that n more segments than there are were durable.  With
+ * n = 0 there are none. */
+static void
+spoil_log(uint32_t n)
+{
+	const uint64_t at = ADVFS_R64(hdr.log_blk) * bs;
+	struct advfs5_log_anchor a;
+	uint8_t sector[512];
+	advfs5_jrnl_t j;
+	advfs5_dev_t v;
+	int i;
+
+	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK);
+	CHECK(advfs5_jrnl_load(&j, &v, 1) == ADVFS_E_OK);
+	CHECK(j.state == ADVFS5_LOG_OK);
+	a = j.scan.anchor;
+	a.durable_seq = j.scan.last.seq + n;
+	for (i = 0; i < 2; i++) {
+		advfs5_log_anchor_fill(sector, &j.geo, i, &a);
+		if (n == 0)
+			sector[30] ^= 1U;
+		CHECK(pwrite(fd, sector, sizeof(sector), (off_t)(at +
+		    advfs5_log_anchor_off(&j.geo, i))) ==
+		    (ssize_t)sizeof(sector));
+	}
+	advfs5_jrnl_free(&j);
+	advfs5_vol_close(&v);
+}
+
+/* The first page of the ring, where the tail is */
+static off_t
+ring(void)
+{
+	return (off_t)(ADVFS_R64(hdr.log_blk) * bs + ADVFS_R32(hdr.align_size));
+}
+
+static void
+lost_log(void)
+{
+	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
+	uint8_t *bad = calloc(1, len);
+	advfs5_hdr_t h = hdr;
+	advfs5_folder_t *folder;
+	char cmd[1024];
+	uint32_t i;
+	int rc;
+
+	CHECK(bad != NULL);
+	if (bad == NULL)
+		return;
+	/* It was clean: without anchors, or without its only segment */
+	for (i = 0; i < 2U; i++) {
+		log_tiny("hello");
+		FSCK("-p", 0, "CLEAN\n");
+		log_tiny("hello");
+		if (i == 0)
+			spoil_log(0);
+		else
+			CHECK(pwrite(fd, "damaged", 7, ring() + 100) == 7);
+		keep(bad, false);
+		refused(__LINE__, "-n", 4, "\"fsck_advfs -y\" makes a new log\n",
+		    bad);
+		CHECK(strstr(out, "Nothing in it can be replayed.") != NULL);
+		refused(__LINE__, "-p", 4, "nothing was written; ", bad);
+		CHECK(run(ADVFSDB_PATH, "", "verify") == 1);
+		FSCK("-y", 1, "A new log was made.");
+		CHECK(strstr(out, "CLEAN: repaired\n") != NULL);
+		good(__LINE__);
+		CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0 &&
+		    strcmp(out, "hello") == 0);
+	}
+	/* What was readable is replayed, and the rest repaired */
+	log_tiny("HELLO");
+	spoil_log(1);
+	spoil_space(1U | 2U | 8U | 128U);
+	keep(bad, false);
+	refused(__LINE__, "-n", 4, "can be replayed.  Changes after them are "
+	    "lost", bad);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	good(__LINE__);
+	CHECK(memcmp(on_disk(), "HELLO", 5) == 0);
+	/* A block that is newer than all that is left of the log */
+	log_tiny("hello");
+	new_seq();
+	spoil_log(1);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	good(__LINE__);
+	/* Another error: nothing is written */
+	log_tiny("hello");
+	spoil_log(1);
+	name_twice();
+	keep(bad, false);
+	refused(__LINE__, "-y", 4, "nothing was written", bad);
+	folder = get(root);
+	memcpy(entry(folder, 3) + 1, "tiny", 4);
+	put(root, folder);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	good(__LINE__);
+	/* A mark for the log that is not known */
+	log_tiny("hello");
+	spoil_log(1);
+	h.log_incompat = ADVFS_W64(1ULL << 40);
+	put_hdrs(&h, true);
+	keep(bad, false);
+	refused(__LINE__, "-y", 8, "NOT KNOWN: ", bad);
+	put_hdrs(&hdr, true);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	/* The header is lost, too */
+	log_tiny("hello");
+	spoil_log(1);
+	spoil(ADVFS5_HDR_POS);
+	FSCK("-y", 1, "The header was written again from a copy.\nA new log");
+	good(__LINE__);
+
+	/* A page that cannot be read.  It stays like that, as with a drive that
+	 * has to be replaced, and the volume is still refused. */
+	log_tiny("hello");
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_ERRNO=61 FAULT_PAGE=%u "
+	    "%s", FAULT_PATH, (unsigned)(ring() / 8192), FSCK_PATH);
+	expect(__LINE__, run(cmd, "-n", ""), 4, ") cannot be read\n");
+	expect(__LINE__, run(cmd, "-y", ""), 8, "writing the repairs failed");
+	CHECK(check() == ADVFS_E_OK && res.nerr > 0);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	good(__LINE__);
+	/* That says nothing about the log */
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_ERRNO=5 FAULT_PAGE=%u "
+	    "%s", FAULT_PATH, (unsigned)(ring() / 8192), FSCK_PATH);
+	expect(__LINE__, run(cmd, "-y", ""), 8, "NOT KNOWN: ");
+	good(__LINE__);
+
+	/* A power cut at each write */
+	for (i = 1; bs == 4096U && i < 60U; i++) {
+		log_tiny("HELLO");
+		spoil_log(i % 3U);
+		spoil_space(1U | 2U | 8U | 16U | 64U | 128U);
+		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
+		    FAULT_PATH, i, FSCK_PATH);
+		rc = run(cmd, "-y", "");
+		CHECK(rc == 99 || rc == 1);
+		/* One new anchor is enough */
+		if (rc == 99 && run(FSCK_PATH, "-n", "") != 0)
+			FSCK("-n", 4, "makes a new log\n");
+		CHECK(run(FSCK_PATH, "-y", "") <= 1);
+		good(__LINE__);
+		if (rc == 1)
+			break;
+	}
+	CHECK(bs != 4096U || (i > 10U && i < 60U));
+	log_gone = true;
+	for (i = 0; i < 4U; i++) {
+		log_tiny("hello");
+		FSCK("-p", 0, "CLEAN\n");
+		log_tiny(i == 0 ? "hello" : "HELLO");
+		spoil_log(i % 3U);
+		spoil_space(1U | 2U | 8U | 16U | (i < 3U ? 128U : 0));
+		/* The copy of the fixed cells, and not they themselves */
+		if (i == 3U)
+			half(ADVFS_R64(hdr.meta_copy));
+		CHECK(lost_writes(__LINE__, "-y", i % 3U == 0 ? "hello" : "HELLO",
+		    "", -1) > 4U);
+	}
+	log_gone = false;
+	log_tiny("hello");
+	FSCK("-p", 0, "CLEAN\n");
+	free(bad);
 }
 
 /* Is a volume with leaks right, but for them? */
@@ -3329,6 +3533,7 @@ main(void)
 		secrets();
 		spares();
 		space();
+		lost_log();
 		log_tiny("order");
 		leaked();
 		dumps(__LINE__, 0);

@@ -2121,6 +2121,8 @@ check_log(struct check *ck)
 {
 	const advfs5_jrnl_t *j = &ck->fs.jrnl;
 
+	ck->res->cut = j->cut != ADVFS5_LOG_OK;
+	advfs5_jrnl_lost(j, ck->out);
 	if (j->state != ADVFS5_LOG_OK || j->replay != ADVFS5_LOG_OK)
 		err(ck, "log: %s", advfs5_log_strstate(j->state !=
 		    ADVFS5_LOG_OK ? j->state : j->replay));
@@ -2256,11 +2258,15 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 	if (no_log && ck->rc == ADVFS_E_OK)
 		ck->rc = ADVFS_E_IO;
 	/* No block may get to its place before the log has it */
-	if (ck->fs.jrnl.state == ADVFS5_LOG_OK &&
+	res->newest = ck->fs.newest;
+	if (ck->fs.jrnl.state == ADVFS5_LOG_OK && !res->cut &&
 	    ck->fs.newest > ck->fs.jrnl.scan.last.seq)
 		err(ck, "log: it ends with segment %" PRIu64 ", but a block "
 		    "has a change from segment %" PRIu64,
 		    ck->fs.jrnl.scan.last.seq, ck->fs.newest);
+	if (res->cut && res->newest >= ADVFS5_JRNL_MAX)
+		err(ck, "log: a block has a change from segment %" PRIu64
+		    ", so there can be no new log", res->newest);
 	rc = ck->rc;
 	if (fix != NULL && (rc != ADVFS_E_OK || res->nerr > 0))
 		advfs5_fix_free(fix);

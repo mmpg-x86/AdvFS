@@ -157,7 +157,7 @@ commit_list(advfs5_jrnl_t *j, const advfs5_change_t *c, size_t len,
 
 int
 advfs5_fix_write(const advfs5_fix_t *fix, const advfs5_dev_t *vol,
-    uint32_t nvol)
+    uint32_t nvol, uint64_t newest)
 {
 	advfs5_change_t *c;
 	advfs5_jrnl_t j;
@@ -168,6 +168,8 @@ advfs5_fix_write(const advfs5_fix_t *fix, const advfs5_dev_t *vol,
 	rc = advfs5_jrnl_load(&j, vol, nvol);
 	if (rc != ADVFS_E_OK)
 		return rc;
+	if (j.top < newest)
+		j.top = newest;
 	max = advfs5_jrnl_room(&j);
 	c = calloc(max + 1U, sizeof(*c));
 	if (c == NULL)

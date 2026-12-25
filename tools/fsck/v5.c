@@ -9,7 +9,8 @@
  * leaks are freed and the sums of the free space corrected, through the log.
  * That is certain, as the check knows the owner of each block then.  -y also
  * writes a damaged header again, from its newest copy, if the check finds
- * nothing wrong with that one, and fixed cells from a copy that is older.  Other
+ * nothing wrong with that one, and fixed cells from a copy that is older.  In the
+ * same way it makes a new log if a segment that was durable is damaged.  Other
  * repairs of errors are not there yet.
  */
 #include <inttypes.h>
@@ -89,7 +90,7 @@ again(advfs5_dev_t *v, uint32_t n)
 		    advfs5_hdrs_same(&v[i].hdrs);
 	ok = ok && advfs5_check(v, n, null, &r) == ADVFS_E_OK &&
 	    r.nerr + r.nfix + r.nleak + r.nold == 0 && !r.replay &&
-	    !r.missing && !r.newer;
+	    !r.cut && !r.missing && !r.newer;
 	if (null != NULL)
 		fclose(null);
 	if (ok)
@@ -131,14 +132,14 @@ restore(advfs5_dev_t *v, uint32_t n)
 
 /* The headers, the log and the copies of the header, and what is in fix */
 static int
-write_out(advfs5_dev_t *v, uint32_t n, bool log, bool copies,
+write_out(advfs5_dev_t *v, uint32_t n, const advfs5_check_res_t *r, bool copies,
     const advfs5_fix_t *fix)
 {
 	int ret = restore(v, n);
 	uint32_t i;
 
 	if (ret == EX_CLEAN)
-		ret = replay(v, n, log);
+		ret = replay(v, n, r->replay && !r->cut);
 	for (i = 0; i < n && ret == EX_CLEAN && copies; i++) {
 		if (advfs5_vol_copies(&v[i]) == ADVFS_E_OK)
 			continue;
@@ -146,17 +147,36 @@ write_out(advfs5_dev_t *v, uint32_t n, bool log, bool copies,
 		    v[i].path);
 		ret = EX_OPER;
 	}
-	if (ret == EX_CLEAN && fix->ncells + fix->nfirst + fix->narea +
-	    fix->nsum > 0 &&
-	    advfs5_fix_write(fix, v, n) != ADVFS_E_OK) {
+	/* The new log comes at the end of that, also without repairs */
+	if (ret == EX_CLEAN && (r->cut || fix->ncells + fix->nfirst +
+	    fix->narea + fix->nsum > 0) &&
+	    advfs5_fix_write(fix, v, n, r->newest) != ADVFS_E_OK) {
 		printf("[ERR]  writing the repairs failed; run fsck again\n");
 		ret = EX_OPER;
 	}
 	return ret == EX_CLEAN ? again(v, n) : ret;
 }
 
-/* What the check says, with nerr more errors, where nlost are headers that can
- * be written again.  EX_CLEAN if -y can go on.  There can be leaks. */
+/* What the last line says of an error: which run repairs it */
+static const char *
+advice(const advfs5_check_res_t *r, bool only_fix, bool only_lost, bool back,
+    enum mode mode)
+{
+	if (only_fix)
+		return back ? "; \"fsck_advfs -y\" goes back to the older cells" :
+		    "; \"fsck_advfs -p\" repairs that";
+	if (!only_lost)
+		return mode == M_CHECK ? "" :
+		    ", as this repair of version 5 is not there yet";
+	if (r->cut)
+		return "; \"fsck_advfs -y\" makes a new log";
+	return back ? "; \"fsck_advfs -y\" writes the header again, and goes "
+	    "back to the older cells" :
+	    "; \"fsck_advfs -y\" writes the header again";
+}
+
+/* What the check says, with nerr more errors, where nlost are headers or a log
+ * that can be written again.  EX_CLEAN if -y can go on.  There can be leaks. */
 static int
 verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, uint32_t nlost,
     enum mode mode)
@@ -177,7 +197,7 @@ verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, uint32_t nlost,
 		    "not enough memory" : "not everything could be read");
 		return EX_OPER;
 	}
-	if (r->replay && mode == M_CHECK)
+	if (r->replay && !r->cut && mode == M_CHECK)
 		printf("The volume was not unmounted: the log was replayed in "
 		    "memory only.\n");
 	printf("%" PRIu64 " files, %" PRIu64 " folders, %" PRIu64 " other, %"
@@ -192,14 +212,8 @@ verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, uint32_t nlost,
 	    r->nfix > 0 && (mode == M_CHECK || back)) {
 		printf("NOT CLEAN: %" PRIu64 " errors, %" PRIu64 " leaks%s%s\n",
 		    nerr + r->nerr + r->nfix, r->nleak, mode == M_CHECK ? "" :
-		    "; nothing was written", nerr + r->nerr == 0 ? (back ?
-		    "; \"fsck_advfs -y\" goes back to the older cells" :
-		    "; \"fsck_advfs -p\" repairs that") : only_lost ? (back ?
-		    "; \"fsck_advfs -y\" writes the header again, and goes "
-		    "back to the older cells" :
-		    "; \"fsck_advfs -y\" writes the header again") :
-		    mode == M_CHECK ? "" :
-		    ", as this repair of version 5 is not there yet");
+		    "; nothing was written", advice(r, nerr + r->nerr == 0,
+		    only_lost, back, mode));
 		return EX_LEFT;
 	}
 	return EX_CLEAN;
@@ -247,6 +261,16 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 		why = NULL;
 	}
 	any = any || nlost > 0;		/* the copies can differ, too */
+	/* Another error, which the check has printed */
+	if (rc == ADVFS_E_OK && r.cut) {
+		nerr++;
+		why = r.missing || r.newer ? NULL : read_only(v, n);
+		if (why == NULL)
+			nlost++;
+		else
+			printf("There can be no new log: %s\n", why);
+		why = NULL;
+	}
 	ret = verdict(rc, &r, nerr, nlost, mode);
 	/* -p says so, too */
 	if (ret == EX_CLEAN && mode == M_CHECK && any &&
@@ -273,14 +297,17 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 		return ret;
 	}
 	if (r.replay || any || r.nfix + r.nleak + r.nold > 0)
-		ret = write_out(v, n, r.replay, any, &fix);
+		ret = write_out(v, n, &r, any, &fix);
 	cells = fix.ncells / 2U;
 	advfs5_fix_free(&fix);
 	if (ret != EX_CLEAN)
 		return ret;
-	if (nlost > 0)
+	if (nlost > r.cut)
 		printf("The header was written again from a copy.\n");
-	if (r.replay)
+	if (r.cut)
+		printf("A new log was made.  All that could be replayed was "
+		    "replayed before.\n");
+	else if (r.replay)
 		printf("The volume was not unmounted: the log was replayed.\n");
 	if (any)
 		printf("The copies of the header were written again.\n");
@@ -293,7 +320,7 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 		    r.nleak);
 	if (r.nold > 0)
 		printf("The sums of the free space were corrected.\n");
-	any = any || r.nfix + r.nleak + r.nold > 0;
+	any = any || r.cut || r.nfix + r.nleak + r.nold > 0;
 	printf("CLEAN%s\n", any ? ": repaired" : "");
 	return any ? EX_FIXED : EX_CLEAN;
 }
@@ -316,6 +343,7 @@ v5_run(char *const *paths, uint32_t n, enum mode mode, bool strict)
 			    "version 5\n", paths[nopen]);
 		if (rc != ADVFS_E_OK)
 			continue;
+		v[nopen].cut_log = true;
 		if (v[nopen].in_use)
 			printf("%s: the volume is in use: what is reported "
 			    "can be wrong.\n", paths[nopen]);

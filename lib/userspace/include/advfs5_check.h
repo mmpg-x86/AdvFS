@@ -29,6 +29,10 @@ typedef struct advfs5_check_res {
 	uint64_t	 nused, nblk;	/* blocks, on all volumes */
 	bool		 replay;	/* the log has to be replayed: that was
 					 * done in memory */
+	bool		 cut;		/* cut_log of volume 1 was set, and the
+					 * log is damaged: only a part of it was
+					 * replayed.  Not in nerr. */
+	uint64_t	 newest;	/* number of a segment in a block */
 	bool		 missing;	/* not all volumes were given */
 	bool		 newer;		/* has something that is not known here,
 					 * and can own blocks */
