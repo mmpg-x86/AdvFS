@@ -24,6 +24,7 @@ typedef struct advfs_t64_set {
 	uint32_t	 tag;		/* in the directory of the filesets */
 	uint32_t	 orig_tag;	/* of the original, 0: not a clone */
 	struct advfs_t64_set *orig;	/* NULL also if it is lost */
+	uint32_t	 nclone;	/* that it says it has */
 	uint32_t	 frag_tag;	/* 0: no frag file */
 	char		 name[ADVFS_BFS_NAME_SZ + 1];	/* can be empty */
 	advfs_cell_ref_t cell;		/* primary mcell of the tag directory,
@@ -53,6 +54,7 @@ typedef struct advfs_t64 {
 	uint64_t	 max_pgs;	/* no file has more */
 	advfs_t64_set_t	*set;
 	uint32_t	 nset;
+	uint32_t	 ndel;		/* others, which are being deleted */
 	advfs_t64_home_t *home;		/* sorted; from all mcells */
 	uint32_t	 nhome, home_alloc;
 	bool		 have_homes;
