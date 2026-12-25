@@ -38,7 +38,7 @@ def line(path):
         extra = "%d:%d" % (os.major(st.st_rdev), os.minor(st.st_rdev))
     return "|".join((path[len(top):] or "/", kind, "%04o" % stat.S_IMODE(st.st_mode),
                      str(st.st_uid), str(st.st_gid), str(st.st_size), str(st.st_nlink),
-                     "%d.%06d" % (st.st_mtime_ns // 10**9, st.st_mtime_ns % 10**9 // 1000),
+                     "%d.%09d" % (st.st_mtime_ns // 10**9, st.st_mtime_ns % 10**9),
                      extra, md5))
 out = [line(top)]
 for d, dirs, files in os.walk(top, onerror=lambda e: print("ERROR", e)):

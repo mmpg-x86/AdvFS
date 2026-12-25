@@ -797,6 +797,7 @@ out:
 static int t64_tag_lookup(struct super_block *sb, const struct t64_file *dir,
     u32 pages, u32 tag, u32 *seq, u32 *vd, u32 *mcid)
 {
+	struct t64_mcell *mc;
 	struct t64_tagmap tm;
 	int err;
 
@@ -813,7 +814,16 @@ static int t64_tag_lookup(struct super_block *sb, const struct t64_file *dir,
 	*seq = le16_to_cpu(tm.seq);
 	*vd = le16_to_cpu(tm.vd);
 	*mcid = le32_to_cpu(tm.mcid);
-	return 0;
+
+	/* A damaged entry must not lead to another file */
+	mc = kmalloc(sizeof(*mc), GFP_KERNEL);
+	if (!mc)
+		return -ENOMEM;
+	err = t64_read_mcell(sb, false, *vd, *mcid, mc);
+	if (!err && le32_to_cpu(mc->tag.num) != tag)
+		err = -EUCLEAN;
+	kfree(mc);
+	return err;
 }
 
 /* The map of a file of a fileset, with that of the original for a clone */
@@ -1538,12 +1548,13 @@ static int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	if (T64_SB(sb)->version < T64_RBMT_VERSION)
 		nlink &= 0xffff;
 	set_nlink(inode, nlink);
+	/* These are nanoseconds, unlike what the names say */
 	inode_set_atime(inode, (s32)le32_to_cpu(st->atime),
-	    le32_to_cpu(st->uatime) % USEC_PER_SEC * NSEC_PER_USEC);
+	    le32_to_cpu(st->uatime) % NSEC_PER_SEC);
 	inode_set_mtime(inode, (s32)le32_to_cpu(st->mtime),
-	    le32_to_cpu(st->umtime) % USEC_PER_SEC * NSEC_PER_USEC);
+	    le32_to_cpu(st->umtime) % NSEC_PER_SEC);
 	inode_set_ctime(inode, (s32)le32_to_cpu(st->ctime),
-	    le32_to_cpu(st->uctime) % USEC_PER_SEC * NSEC_PER_USEC);
+	    le32_to_cpu(st->uctime) % NSEC_PER_SEC);
 	rdev = le32_to_cpu(st->rdev);
 	ti->vd = vd;
 	ti->mcid = mcid;
@@ -2169,7 +2180,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	sb->s_magic = MSFS_MAGIC;
 	sb->s_flags |= SB_RDONLY;
-	sb->s_time_gran = NSEC_PER_USEC;
+	sb->s_time_gran = 1;
 	sb->s_time_min = S32_MIN;
 	sb->s_time_max = S32_MAX;
 	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,

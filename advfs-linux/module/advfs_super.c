@@ -626,33 +626,47 @@ static int advfs_check_members(struct advfs_sb_info *sbi)
 /* ------------------------------------------------------------------ */
 
 /*
- * A volume written by Tru64 has its fake superblock at block 16 of 512 bytes.
- * One of ours has it at block 16 of 8 KB, and can have the other one left from
- * what was on the disk before.
+ * A volume written by Tru64 has its fake superblock at block 16 of 512 bytes,
+ * one of ours at block 16 of 8 KB. Neither mkfs has always cleared the other
+ * one, so with both it can be either, and a mount as one of ours could write
+ * to a volume of Tru64. Then the user has to say what it is.
+ * Returns 1 for Tru64, 0 for anything else.
  */
-static bool advfs_is_tru64_volume(struct super_block *sb)
+static int advfs_is_tru64_volume(struct super_block *sb, struct fs_context *fc)
 {
 	static const loff_t at[] = {
 		(loff_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ,
 		(loff_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ + MSFS_MAGIC_OFFSET,
 		MSFS_FAKE_SB_BLK * ADVFS_BS_BLKSIZE + MSFS_MAGIC_OFFSET,
 	};
+	const struct advfs_mount_opts *opts = fc->fs_private;
 	bool found[ARRAY_SIZE(at)];
 	int i;
 
 	if (!sb_set_blocksize(sb, ADVFS_BH_SIZE))
-		return false;
+		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(at); i++) {
 		struct buffer_head *bh;
 
 		bh = sb_bread(sb, at[i] >> sb->s_blocksize_bits);
 		if (!bh)
-			return false;
+			return -EIO;
 		found[i] = get_unaligned_le32(bh->b_data +
 		    (at[i] & (sb->s_blocksize - 1))) == MSFS_MAGIC;
 		brelse(bh);
 	}
-	return !found[0] && !found[1] && found[2];
+	if (!found[2]) {
+		if (opts->fileset)
+			return invalf(fc, "fileset= is only for domains of Tru64");
+		return 0;
+	}
+	if ((!found[0] && !found[1]) || opts->fileset)
+		return 1;
+	advfs_err(sb, "this has the signature of Tru64 and also that of a volume made on Linux\n");
+	advfs_err(sb, "if Tru64 made the filesystem last, mount it with fileset=NAME, which never writes\n");
+	advfs_err(sb, "if not, clear the 4 bytes of the old signature at byte %llu of the device\n",
+	    at[2]);
+	return invalf(fc, "signatures of Tru64 and of Linux, see the kernel log");
 }
 
 static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
@@ -666,7 +680,10 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	int err, vrc;
 
 	mount_opts->filled = true;
-	if (advfs_is_tru64_volume(sb))
+	err = advfs_is_tru64_volume(sb, fc);
+	if (err < 0)
+		return err;
+	if (err)
 		return advfs_tru64_fill_super(sb, fc);
 
 	/* Phase 2: allow RW mount. RO still supported via mount -o ro. */
@@ -1288,7 +1305,8 @@ static int advfs_reconfigure(struct fs_context *fc)
 	uint32_t i;
 
 	if (advfs_tru64_sb(sb))
-		return fc->sb_flags & SB_RDONLY ? 0 : -EROFS;
+		return (fc->sb_flags_mask & SB_RDONLY) &&
+		    !(fc->sb_flags & SB_RDONLY) ? -EROFS : 0;
 
 	if (!sb_rdonly(sb) || (fc->sb_flags & SB_RDONLY)) {
 		if (!sb_rdonly(sb) && (fc->sb_flags & SB_RDONLY)) {

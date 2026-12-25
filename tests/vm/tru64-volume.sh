@@ -27,9 +27,20 @@ fresh
 refused "an empty disk" "no AdvFS volume"
 magic $((16 * 512 + 1372))
 refused "a volume of Tru64" "unknown version"
-# What is left of a Tru64 volume does not matter to one of ours
+# With both signatures it can be a volume of Tru64 on a disk that was ours before,
+# so nothing may be written to it. When the user has cleared the one of Tru64, it
+# is ours again.
 /opt/advfs/mkfs_advfs -F -f default $D > /dev/null || exit 1
 magic $((16 * 512 + 1372))
+before=$(dd if=$D bs=1M count=64 iflag=direct status=none | md5sum)
+refused "a volume with both signatures" "signature of Tru64 and also"
+mount -t advfs -o fileset=default $D $M 2>/dev/null &&
+	{ echo "FAIL: ours was mounted as Tru64"; umount $M; bad=$((bad + 1)); }
+[ "$before" = "$(dd if=$D bs=1M count=64 iflag=direct status=none | md5sum)" ] ||
+	{ echo "FAIL: the refused mount has written"; bad=$((bad + 1)); }
+dd if=/dev/zero of=$D bs=1 seek=$((16 * 512 + 1372)) count=4 conv=notrunc,fsync status=none
+mount -t advfs -o fileset=default $D $M 2>/dev/null &&
+	{ echo "FAIL: fileset= with one of ours"; umount $M; bad=$((bad + 1)); }
 if mount -t advfs $D $M; then umount $M; else echo "FAIL: ours"; bad=$((bad + 1)); fi
 dd if=/dev/zero of=$D bs=1 seek=$((16 * 8192)) count=64 conv=notrunc,fsync status=none
 refused "a damaged volume" "domain root validation failed"
