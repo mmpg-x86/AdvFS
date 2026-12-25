@@ -129,27 +129,40 @@ get_entry(advfs5_view_t *fs, const advfs5_map_t *map, uint64_t file,
 	return not_given(rc);
 }
 
-int
-advfs5_set_count(advfs5_view_t *fs, uint64_t *n)
+/* Open the fileset with this entry of the directory */
+static int
+load_set(advfs5_view_t *fs, uint64_t num, const advfs5_filenum_t *e,
+    advfs5_set_t *set)
 {
-	advfs5_map_t map;
-	int rc = sets_map(fs, &map);
+	const struct advfs5_cell_owner owner = {
+		.file = ADVFS5_DIRECTORY_FILE(num),
+		.reuse = ADVFS_R32(e->reuse),
+	};
+	const advfs5_fileset_t *rec;
+	advfs5_cell_t c;
+	int rc;
 
-	*n = rc == ADVFS_E_OK ? numbers(fs, map.end) : 0;
-	advfs5_map_free(&map);
-	return rc;
+	set->num = num;
+	set->reuse = owner.reuse;
+	rc = advfs5_fs_cell(fs, ADVFS_R64(e->cell), &owner, &c);
+	if (rc != ADVFS_E_OK)
+		return not_given(rc);
+	rec = advfs5_cellrec_find(&c, ADVFS5_CR_FILESET);
+	if (rec == NULL || advfs5_cell_access(&c) == ADVFS5_REFUSE)
+		return newer(fs, "fileset", num);
+	set->rec = *rec;
+	rc = advfs5_fs_map(fs, &c, &set->files);
+	if (rc != ADVFS_E_OK)
+		advfs5_map_free(&set->files);
+	set->nfile = numbers(fs, set->files.end);
+	return not_given(rc);
 }
 
 int
 advfs5_set_open(advfs5_view_t *fs, uint64_t num, advfs5_set_t *set)
 {
-	struct advfs5_cell_owner owner = {
-		.file = ADVFS5_DIRECTORY_FILE(num),
-	};
-	const advfs5_fileset_t *rec;
 	advfs5_filenum_t e;
 	advfs5_map_t map;
-	advfs5_cell_t c;
 	int rc;
 
 	memset(set, 0, sizeof(*set));
@@ -166,27 +179,78 @@ advfs5_set_open(advfs5_view_t *fs, uint64_t num, advfs5_set_t *set)
 		    PRIu64, num);
 		return ADVFS_E_NOENT;
 	}
-	owner.reuse = ADVFS_R32(e.reuse);
-	rc = advfs5_fs_cell(fs, ADVFS_R64(e.cell), &owner, &c);
-	if (rc != ADVFS_E_OK)
-		return not_given(rc);
-	rec = advfs5_cellrec_find(&c, ADVFS5_CR_FILESET);
-	if (rec == NULL || advfs5_cell_access(&c) == ADVFS5_REFUSE)
-		return newer(fs, "fileset", num);
-	set->num = num;
-	set->reuse = owner.reuse;
-	set->rec = *rec;
-	rc = advfs5_fs_map(fs, &c, &set->files);
-	if (rc != ADVFS_E_OK)
-		advfs5_map_free(&set->files);
-	set->nfile = numbers(fs, set->files.end);
-	return not_given(rc);
+	return load_set(fs, num, &e, set);
 }
 
 void
 advfs5_set_close(advfs5_set_t *set)
 {
 	advfs5_map_free(&set->files);
+}
+
+int
+advfs5_sets_open(advfs5_view_t *fs, advfs5_sets_t *sets)
+{
+	int rc;
+
+	memset(sets, 0, sizeof(*sets));
+	rc = sets_map(fs, &sets->map);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	sets->num = 1;
+	sets->buf = malloc(fs->blk_size);
+	if (sets->buf != NULL)
+		return ADVFS_E_OK;
+	advfs5_sets_close(sets);
+	return no_memory(fs);
+}
+
+void
+advfs5_sets_close(advfs5_sets_t *sets)
+{
+	advfs5_map_free(&sets->map);
+	free(sets->buf);
+	memset(sets, 0, sizeof(*sets));
+}
+
+int
+advfs5_sets_next(advfs5_view_t *fs, advfs5_sets_t *sets, advfs5_set_t *set)
+{
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_FILES,
+		.file = ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_FILESETS),
+	};
+	const advfs5_filenum_t *e;
+	struct advfs5_extent x;
+	uint64_t num;
+	uint32_t n;
+	int rc;
+
+	memset(set, 0, sizeof(*set));
+	while (sets->num < numbers(fs, sets->map.end)) {
+		num = sets->num++;
+		owner.pos = advfs5_filenum_blk(fs->blk_size, num, &n);
+		/* The first block is a map, so 0 is none of these */
+		if (owner.pos != sets->pos) {
+			sets->pos = 0;
+			rc = advfs5_fs_block(fs, &sets->map, &owner, sets->buf);
+			if (rc != ADVFS_E_OK) {
+				/* Go on behind it, or behind the piece */
+				if (rc != ADVFS_E_NOENT || !advfs5_map_find(
+				    &sets->map, owner.pos, &x)) {
+					x.off = owner.pos;
+					x.len = 1;
+				}
+				sets->num = numbers(fs, x.off + x.len);
+				return not_given(rc);
+			}
+			sets->pos = owner.pos;
+		}
+		e = (const void *)(sets->buf + sizeof(advfs5_blk_t));
+		if (e[n].cell != 0)
+			return load_set(fs, num, &e[n], set);
+	}
+	return ADVFS_E_NOENT;
 }
 
 /* ------------------------------------------------------------------ */

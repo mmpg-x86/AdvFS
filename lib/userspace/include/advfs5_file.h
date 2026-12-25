@@ -21,12 +21,29 @@ typedef struct advfs5_set {
 	uint64_t	 nfile;		/* numbers in it, free ones too */
 } advfs5_set_t;
 
-/* How many numbers for filesets there are, with free ones and 0 */
-int advfs5_set_count(advfs5_view_t *fs, uint64_t *n);
-
 /* ADVFS_E_NOENT if there is no fileset with this number */
 int advfs5_set_open(advfs5_view_t *fs, uint64_t num, advfs5_set_t *set);
 void advfs5_set_close(advfs5_set_t *set);
+
+/* To go through all filesets */
+typedef struct advfs5_sets {
+	advfs5_map_t	 map;		/* of their directory */
+	uint64_t	 num;		/* the next one to look at */
+	uint8_t		*buf;		/* block pos of it */
+	uint64_t	 pos;
+} advfs5_sets_t;
+
+int advfs5_sets_open(advfs5_view_t *fs, advfs5_sets_t *sets);
+void advfs5_sets_close(advfs5_sets_t *sets);
+
+/*
+ * Open the next fileset.  ADVFS_E_NOENT behind the last one.  After another
+ * error the next call goes on behind it.  set->num is 0 then if a block of the
+ * directory is the reason, or a piece of it on a volume that is not given: it
+ * can have any number of filesets, and there is one error for all of it.
+ */
+int advfs5_sets_next(advfs5_view_t *fs, advfs5_sets_t *sets,
+    advfs5_set_t *set);
 
 typedef struct advfs5_fh {
 	uint64_t	 num;

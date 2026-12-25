@@ -1225,6 +1225,23 @@ sets_hole(void)
 	    r[0].at = ADVFS_W64((uint64_t)ADVFS5_EXT_HOLE));
 }
 
+/* The directory of filesets goes on for 2^34 blocks on volume 2 */
+static void
+sets_far(void)
+{
+	in_table();
+	IN_FIXED(ADVFS5_FIXED_FILESETS, ADVFS5_CR_EXTENTS, advfs5_extent_t, {
+	    advfs5_cellrec_t *h = (advfs5_cellrec_t *)(void *)r - 1;
+	    h->len = ADVFS_W16((uint16_t)(ADVFS_R16(h->len) + sizeof(*r)));
+	    c_[ADVFS5_FIXED_FILESETS].used = ADVFS_W16((uint16_t)(ADVFS_R16(
+	    c_[ADVFS5_FIXED_FILESETS].used) + sizeof(*r)));
+	    r[1].at = ADVFS_W64(advfs5_addr(2, 64));
+	    r[2].off = ADVFS_W64(1ULL << 34);
+	    r[2].at = 0; });
+	IN_FIXED(ADVFS5_FIXED_FILESETS, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->extents = ADVFS_W64(2));
+}
+
 static const struct damage {
 	void		(*make)(void);
 	const char	*text;
@@ -1492,7 +1509,7 @@ metadump(void)
 static void
 show(void)
 {
-	const char *opts = "";
+	const char *opts = "", *text;
 	char twice[64];
 	uint8_t *mem = malloc((size_t)(64U + NEW_BLKS + 1U) * 65536U);
 	uint32_t i;
@@ -1597,6 +1614,25 @@ show(void)
 	keep(mem, true);
 	sets_hole();
 	DB("fileset", 1, "it has a hole");
+	keep(mem, true);
+	/* One message for all that is not there, and no wait */
+	sets_far();
+	for (i = 0; i < 2U; i++) {
+		expect(__LINE__, run("timeout 20 " ADVFSDB_PATH, i == 0 ? "" :
+		    "-f nothing", i == 0 ? "fileset" : "ls"), 1,
+		    "directory of filesets: ");
+		text = strstr(out, "volume 2 is missing");
+		CHECK(text != NULL && strstr(text + 9, "volume 2") == NULL);
+		CHECK(strstr(out, i == 0 ? "Fileset 1 \"" :
+		    "there is no fileset nothing") != NULL);
+	}
+	DB("ls", 0, "  tag=16      tree\n");
+	keep(mem, true);
+	/* The only block with entries */
+	CHECK(pwrite(fd, "damaged", 7, (off_t)((filesets + 1U) * bs + 200U)) ==
+	    7);
+	DB("fileset", 1, "directory of filesets: ");
+	DB("ls", 1, "wrong checksum");
 	keep(mem, true);
 	name_file();
 	DB("ls -l", 1, "? (no file)");

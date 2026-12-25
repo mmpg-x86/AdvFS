@@ -304,29 +304,36 @@ print_limit(const char *what, uint64_t used, uint64_t soft, uint64_t hard)
 	putchar('\n');
 }
 
+/* After advfs5_sets_next() */
+static int
+set_failed(const struct db5 *db)
+{
+	if (db->set.num == 0)
+		return fail("directory of filesets: %s", db->fs.why);
+	return fail("fileset %" PRIu64 ": %s", db->set.num, db->fs.why);
+}
+
 static int
 cmd_fileset(struct db5 *db)
 {
 	char nm[SHOWN(sizeof(db->set.rec.name))];
 	const advfs5_fileset_t *r = &db->set.rec;
-	uint64_t i, n;
+	advfs5_sets_t sets;
 	uint32_t flags;
 	int rc, ret = 0;
 
-	if (advfs5_set_count(&db->fs, &n) != ADVFS_E_OK)
+	if (advfs5_sets_open(&db->fs, &sets) != ADVFS_E_OK)
 		return fail("%s", db->fs.why);
-	for (i = 1; i < n; i++) {
-		rc = advfs5_set_open(&db->fs, i, &db->set);
-		if (rc == ADVFS_E_NOENT)
-			continue;
+	while ((rc = advfs5_sets_next(&db->fs, &sets, &db->set)) !=
+	    ADVFS_E_NOENT) {
 		if (rc != ADVFS_E_OK) {
-			ret = fail("fileset %" PRIu64 ": %s", i, db->fs.why);
+			ret = set_failed(db);
 			continue;
 		}
 		flags = ADVFS_R32(r->flags);
-		printf("Fileset %" PRIu64 " \"%s\"\n", i, advfs_name_str(
-		    (const char *)r->name, name_len(r->name, sizeof(r->name)),
-		    nm, sizeof(nm)));
+		printf("Fileset %" PRIu64 " \"%s\"\n", db->set.num,
+		    advfs_name_str((const char *)r->name, name_len(r->name,
+		    sizeof(r->name)), nm, sizeof(nm)));
 		print_limit("files", ADVFS_R64(r->files), r->files_soft,
 		    r->files_hard);
 		print_limit("blocks", ADVFS_R64(r->blks), r->blks_soft,
@@ -340,50 +347,64 @@ cmd_fileset(struct db5 *db)
 			    flags & ADVFS5_FSET_READONLY ? " readonly" : "");
 		advfs5_set_close(&db->set);
 	}
+	advfs5_sets_close(&sets);
 	return ret;
+}
+
+/* Open the first fileset, or the one with this name */
+static bool
+open_named(struct db5 *db, const char *want)
+{
+	const uint8_t *name = db->set.rec.name;
+	const size_t max = sizeof(db->set.rec.name);
+	advfs5_sets_t sets;
+	bool found = false;
+	int rc;
+
+	if (advfs5_sets_open(&db->fs, &sets) != ADVFS_E_OK) {
+		(void)fail("%s", db->fs.why);
+		return false;
+	}
+	while (!found && (rc = advfs5_sets_next(&db->fs, &sets, &db->set)) !=
+	    ADVFS_E_NOENT) {
+		if (rc != ADVFS_E_OK) {
+			(void)set_failed(db);
+			/* Another one is not the first */
+			if (want == NULL)
+				break;
+			continue;
+		}
+		found = want == NULL || (name_len(name, max) ==
+		    strlen(want) && memcmp(name, want, strlen(want)) == 0);
+		if (!found)
+			advfs5_set_close(&db->set);
+	}
+	if (!found && (want != NULL || rc == ADVFS_E_NOENT))
+		(void)fail("there is no fileset%s%s", want != NULL ? " " : "",
+		    want != NULL ? want : "");
+	advfs5_sets_close(&sets);
+	return found;
 }
 
 /* Open the fileset that the user wants, or the first one */
 static bool
 open_set(struct db5 *db, const char *want)
 {
-	uint64_t i, n, num = 0;
-	const uint8_t *name;
-	bool found;
+	uint64_t num;
 	char *end;
-	int rc;
 
-	if (want != NULL && want[0] == '#') {
-		errno = 0;
-		num = strtoull(want + 1, &end, 10);
-		if (want[1] < '1' || want[1] > '9' || *end != '\0' ||
-		    errno != 0) {
-			(void)fail("\"%s\" is not a number of a fileset", want);
-			return false;
-		}
-	}
-	rc = advfs5_set_count(&db->fs, &n);
-	if (rc != ADVFS_E_OK) {
-		(void)fail("%s", db->fs.why);
+	if (want == NULL || want[0] != '#')
+		return open_named(db, want);
+	errno = 0;
+	num = strtoull(want + 1, &end, 10);
+	if (want[1] < '1' || want[1] > '9' || *end != '\0' || errno != 0) {
+		(void)fail("\"%s\" is not a number of a fileset", want);
 		return false;
 	}
-	for (i = num != 0 ? num : 1U; i < n; i++) {
-		rc = advfs5_set_open(&db->fs, i, &db->set);
-		name = db->set.rec.name;
-		found = rc == ADVFS_E_OK && (want == NULL || num != 0 ||
-		    (name_len(name, sizeof(db->set.rec.name)) == strlen(want) &&
-		    memcmp(name, want, strlen(want)) == 0));
-		if (found)
-			return true;
-		advfs5_set_close(&db->set);
-		if (rc != ADVFS_E_OK && (rc != ADVFS_E_NOENT || num != 0))
-			(void)fail("fileset %" PRIu64 ": %s", i, db->fs.why);
-		/* Another one is not the first */
-		if (num != 0 || (want == NULL && rc != ADVFS_E_NOENT))
-			return false;
-	}
-	(void)fail("there is no fileset%s%s", want != NULL ? " " : "",
-	    want != NULL ? want : "");
+	if (advfs5_set_open(&db->fs, num, &db->set) == ADVFS_E_OK)
+		return true;
+	advfs5_set_close(&db->set);
+	(void)fail("fileset %" PRIu64 ": %s", num, db->fs.why);
 	return false;
 }
 
