@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include "advfs5_cell.h"
 #include "advfs5_jrnl.h"
@@ -129,6 +130,22 @@ int advfs5_fs_block(advfs5_view_t *fs, const advfs5_map_t *map,
  */
 int advfs5_fs_cell(advfs5_view_t *fs, uint64_t addr,
     const struct advfs5_cell_owner *owner, advfs5_cell_t *c);
+
+/*
+ * The table of volumes: tab gets the entry of each volume, and zeros where there
+ * is none.  ADVFS_E_CORRUPT also if it is not complete.
+ */
+int advfs5_fs_table(advfs5_view_t *fs, advfs5_vol_t tab[ADVFS5_MAX_VD + 1]);
+
+/*
+ * Leave out the volumes that do not belong to the filesystem: the last step of a
+ * removal deletes their headers, and a power cut can come before that.  One that
+ * is still being added has nothing yet.  Only the table of volume 1 can tell,
+ * by the member number, which is never used again.  *n gets the number of those
+ * that are left; the others are behind them in v, and have to be closed, too.
+ * A line for each goes to out.  Without a good table all are left in.
+ */
+int advfs5_fs_pick(advfs5_dev_t *v, uint32_t *n, FILE *out);
 
 /* The caller has written to the volumes */
 void advfs5_fs_changed(advfs5_view_t *fs);

@@ -23,6 +23,7 @@
 
 #include "advfs/advfs_errno.h"
 #include "advfs5_check.h"
+#include "advfs5_fs.h"
 #include "advfs5_jrnl.h"
 #include "advfs5_lost.h"
 #include "advfs5_vol.h"
@@ -439,7 +440,7 @@ int
 v5_run(char *const *paths, uint32_t n, enum mode mode, bool strict)
 {
 	advfs5_dev_t *v = calloc(n, sizeof(*v));
-	uint32_t i, nopen;
+	uint32_t i, nopen, nused = n;
 	int rc = ADVFS_E_OK, ret = EX_OPER;
 
 	if (v == NULL) {
@@ -463,8 +464,13 @@ v5_run(char *const *paths, uint32_t n, enum mode mode, bool strict)
 			rc = ADVFS_E_BAD_VERSION;
 		}
 	}
+	if (rc == ADVFS_E_OK) {
+		rc = advfs5_fs_pick(v, &nused, stdout);
+		if (rc != ADVFS_E_OK)
+			fprintf(stderr, "fsck_advfs: not enough memory\n");
+	}
 	if (rc == ADVFS_E_OK)
-		ret = run(v, n, mode, strict);
+		ret = run(v, nused, mode, strict);
 	for (i = 0; i < nopen; i++)
 		advfs5_vol_close(&v[i]);
 	free(v);

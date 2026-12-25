@@ -11,6 +11,7 @@
 
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_endian.h"
+#include "advfs5_fs.h"
 #include "advfs5_jrnl.h"
 #include "advfs5_vol.h"
 
@@ -242,10 +243,11 @@ belong(const advfs5_dev_t *v, uint32_t nvol)
 	return true;
 }
 
-/* False if there is no use in going on.  *n counts those that are open. */
+/* False if there is no use in going on.  *n counts those that are open, and *used
+ * those of them that belong to the filesystem.  With raw that is not asked. */
 static bool
-open_all(advfs5_dev_t *v, uint32_t *n, char **paths, uint32_t npaths,
-    bool header)
+open_all(advfs5_dev_t *v, uint32_t *n, uint32_t *used, char **paths,
+    uint32_t npaths, bool header, bool raw)
 {
 	int rc;
 
@@ -269,7 +271,12 @@ open_all(advfs5_dev_t *v, uint32_t *n, char **paths, uint32_t npaths,
 			return false;
 		}
 	}
-	return header || belong(v, npaths);
+	*used = npaths;
+	if (!raw && advfs5_fs_pick(v, used, stderr) != ADVFS_E_OK) {
+		(void)fail("out of memory");
+		return false;
+	}
+	return header || belong(v, *used);
 }
 
 int
@@ -278,7 +285,10 @@ v5_run(char **paths, uint32_t npaths, const char *set, uint32_t vd,
 {
 	const bool header = strcmp(cmd, "header") == 0;
 	advfs5_dev_t *v = calloc(npaths, sizeof(*v));
-	uint32_t n, i;
+	/* These are about the volumes as they were given */
+	const bool raw = header || strcmp(cmd, "block") == 0 ||
+	    strcmp(cmd, "metadump") == 0;
+	uint32_t n, i, used;
 	int ret = EX_USE;
 
 	if (v == NULL)
@@ -292,11 +302,11 @@ v5_run(char **paths, uint32_t npaths, const char *set, uint32_t vd,
 		free(v);
 		return EX_USE;
 	}
-	if (open_all(v, &n, paths, npaths, header)) {
+	if (open_all(v, &n, &used, paths, npaths, header, raw)) {
 		ret = header ? cmd_header(&v[0]) :
-		    one_volume(v, n, set, vd, cmd, argc, argv);
+		    one_volume(v, used, set, vd, cmd, argc, argv);
 		if (ret < 0)
-			ret = v5_files(v, n, set, cmd, argc, argv);
+			ret = v5_files(v, used, set, cmd, argc, argv);
 		if (ret < 0) {
 			(void)fail("%s has version 5 of the format, and "
 			    "\"%s\" does not know it yet", paths[0], cmd);

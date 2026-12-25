@@ -3181,6 +3181,15 @@ check_vol_entry(struct check *ck, const advfs5_vol_t *e)
 	const uint32_t vd = ADVFS_R16(e->vd_index);
 	const advfs5_dev_t *v = ck->fs.vol[vd];
 
+	/* Both are left by a crash, and are no damage */
+	if (ADVFS_R16(e->state) == ADVFS5_VOL_ADDING)
+		fprintf(ck->out, "Volume %u was being added when that was "
+		    "interrupted.  The next writable mount takes it out of the "
+		    "table; then it can be added again.\n", vd);
+	else if (ADVFS_R16(e->state) == ADVFS5_VOL_REMOVING)
+		fprintf(ck->out, "Volume %u is being removed, and that is not "
+		    "finished.  It is still needed.  Mount the filesystem, and "
+		    "start the removal again or cancel it.\n", vd);
 	if (v == NULL) {
 		if (ADVFS_R16(e->state) == ADVFS5_VOL_ADDING)
 			return;

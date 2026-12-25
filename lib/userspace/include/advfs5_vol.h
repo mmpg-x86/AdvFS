@@ -53,6 +53,9 @@ uint32_t advfs5_vol_sector(int fd);
 int advfs5_vol_open(advfs5_dev_t *v, const char *path, bool rw);
 void advfs5_vol_close(advfs5_dev_t *v);
 
+/* Two open volumes change their places */
+void advfs5_vol_swap(advfs5_dev_t *a, advfs5_dev_t *b);
+
 /* len bytes at byte pos, and make all writes durable.  ADVFS_E_IO if not. */
 int advfs5_vol_write(const advfs5_dev_t *v, uint64_t pos, const void *buf,
     size_t len);

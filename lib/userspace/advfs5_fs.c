@@ -763,3 +763,108 @@ advfs5_fs_close(advfs5_view_t *fs)
 	fs->again = NULL;
 	advfs5_jrnl_free(&fs->jrnl);
 }
+
+/* ------------------------------------------------------------------ */
+/* The table of volumes                                               */
+/* ------------------------------------------------------------------ */
+
+int
+advfs5_fs_table(advfs5_view_t *fs, advfs5_vol_t tab[ADVFS5_MAX_VD + 1])
+{
+	struct advfs5_cell_owner owner = {
+		.file = ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_FS),
+	};
+	uint64_t addr = advfs5_cell_addr(1, ADVFS5_FIXED_BLK, ADVFS5_FIXED_FS);
+	const advfs5_vols_t *t;
+	const advfs5_vol_t *e;
+	const advfs5_fs_t *f;
+	advfs5_cell_t c;
+	uint32_t i, n = 0, all = 0;
+	int rc;
+
+	memset(tab, 0, (ADVFS5_MAX_VD + 1U) * sizeof(*tab));
+	for (; addr != 0; addr = ADVFS_R64(c.next), owner.place++) {
+		if (owner.place > ADVFS5_MAX_VD || advfs5_addr_vd(addr) != 1)
+			return bad(fs, "the table of volumes never ends");
+		rc = advfs5_fs_cell(fs, addr, &owner, &c);
+		if (rc != ADVFS_E_OK)
+			return rc;
+		if (advfs5_cell_access(&c) != ADVFS5_READ_WRITE)
+			return bad(fs, "the table of volumes has something "
+			    "that is not known here");
+		f = advfs5_cellrec_find(&c, ADVFS5_CR_FS);
+		if (f != NULL)
+			all = ADVFS_R16(f->nr_vols);
+		t = advfs5_cellrec_find(&c, ADVFS5_CR_VOLS);
+		e = (const void *)(t + 1);
+		/* The check of the cell has seen that the numbers are right */
+		for (i = 0; t != NULL && i < ADVFS_R16(t->count); i++, n++)
+			tab[ADVFS_R16(e[i].vd_index)] = e[i];
+	}
+	return n == all ? ADVFS_E_OK : bad(fs, "the table of volumes has %u "
+	    "volumes, and not %u", n, all);
+}
+
+int
+advfs5_fs_pick(advfs5_dev_t *v, uint32_t *n, FILE *out)
+{
+	advfs5_vol_t tab[ADVFS5_MAX_VD + 1];
+	const advfs5_vol_t *e;
+	advfs5_view_t *fs;
+	uint32_t i, one = *n;
+	bool adding;
+	int rc;
+
+	for (i = 0; i < *n; i++) {
+		if (v[i].h == NULL || v[i].vd != 1)
+			continue;
+		/* Volume 1 is never removed */
+		if (one != *n)
+			return ADVFS_E_OK;
+		one = i;
+	}
+	if (*n < 2 || one == *n)
+		return ADVFS_E_OK;
+	fs = malloc(sizeof(*fs));
+	if (fs == NULL)
+		return ADVFS_E_NOMEM;
+	rc = advfs5_fs_open(fs, &v[one], 1);
+	if (rc == ADVFS_E_OK) {
+		/* What is only in a damaged log is not known */
+		if (fs->jrnl.state != ADVFS5_LOG_OK ||
+		    fs->jrnl.replay != ADVFS5_LOG_OK ||
+		    fs->jrnl.cut != ADVFS5_LOG_OK)
+			rc = ADVFS_E_CORRUPT;
+		else
+			rc = advfs5_fs_table(fs, tab);
+		advfs5_fs_close(fs);
+	}
+	free(fs);
+	if (rc != ADVFS_E_OK)
+		return rc == ADVFS_E_NOMEM ? rc : ADVFS_E_OK;
+	for (i = 0; i < *n;) {
+		if (i == one || v[i].h == NULL || memcmp(v[i].h->meta_uuid,
+		    v[one].h->meta_uuid, sizeof(v[i].h->meta_uuid)) != 0) {
+			i++;
+			continue;
+		}
+		e = &tab[v[i].vd];
+		adding = e->member == v[i].h->member &&
+		    ADVFS_R16(e->state) == ADVFS5_VOL_ADDING;
+		if (e->vd_index != 0 && e->member == v[i].h->member &&
+		    !adding) {
+			i++;
+			continue;
+		}
+		fprintf(out, "%s: it is not used.  As volume %u with member "
+		    "number %" PRIu64 " it %s.\n", v[i].path, v[i].vd,
+		    ADVFS_R64(v[i].h->member), adding ? "was being added to "
+		    "the filesystem when that was interrupted, and has nothing "
+		    "yet" : "does not belong to the filesystem any more");
+		--*n;
+		if (one == *n)
+			one = i;
+		advfs5_vol_swap(&v[i], &v[*n]);
+	}
+	return ADVFS_E_OK;
+}

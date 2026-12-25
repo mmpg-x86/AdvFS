@@ -39,6 +39,7 @@ struct edit {
 	advfs5_view_t	 fs;		/* of the disk, without the log */
 	advfs5_jrnl_t	 j;
 	const advfs5_dev_t *vol[ADVFS5_MAX_VD + 1];	/* by number */
+	bool		 leaves[ADVFS5_MAX_VD + 1];	/* it is being removed */
 	uint32_t	 size;		/* of a block */
 	uint32_t	 max;		/* blocks in a step */
 	uint64_t	 sec;
@@ -396,16 +397,17 @@ take_on(struct edit *e, uint32_t vd, bool tree)
 	return blk == 0 ? 0 : advfs5_addr(vd, blk);
 }
 
-/* Look at volume first before the others.  With only, not at those. */
+/* Look at volume first before the others.  With only, not at those.  One that is
+ * being removed gets nothing new, but for its own cells. */
 static uint64_t
 take(struct edit *e, uint32_t first, bool only, bool tree)
 {
-	uint64_t addr = take_on(e, first, tree);
+	uint64_t addr = only || !e->leaves[first] ? take_on(e, first, tree) : 0;
 	uint32_t vd;
 
 	for (vd = 1; vd <= ADVFS5_MAX_VD && addr == 0 && !only &&
 	    e->rc == ADVFS_E_OK; vd++) {
-		if (vd != first && e->vol[vd] != NULL)
+		if (vd != first && e->vol[vd] != NULL && !e->leaves[vd])
 			addr = take_on(e, vd, tree);
 	}
 	return addr;
@@ -963,7 +965,7 @@ make_folder(struct edit *e, const advfs5_filenum_t *root,
 	/* Only if all cells of all volumes are in use, there are more */
 	for (add = 0; add < 2U; add++) {
 		for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
-			if (e->vol[vd] == NULL)
+			if (e->vol[vd] == NULL || e->leaves[vd])
 				continue;
 			if (make_folder_on(e, vd, add != 0, root, map, name))
 				return true;
@@ -1135,6 +1137,7 @@ advfs5_lost_names(const advfs5_dev_t *vol, uint32_t nvol, uint64_t newest,
     const struct advfs5_fix_lost *l, size_t n, FILE *out, size_t *done)
 {
 	struct edit *e = calloc(1, sizeof(*e));
+	advfs5_vol_t tab[ADVFS5_MAX_VD + 1];
 	struct timespec now;
 	uint32_t i;
 	int rc;
@@ -1152,6 +1155,11 @@ advfs5_lost_names(const advfs5_dev_t *vol, uint32_t nvol, uint64_t newest,
 	e->fs.jrnl.state = ADVFS5_LOG_CALLER;
 	for (i = 0; i < nvol; i++)
 		e->vol[vol[i].vd] = &vol[i];
+	/* The check has read it before */
+	if (advfs5_fs_table(&e->fs, tab) == ADVFS_E_OK)
+		for (i = 1; i <= ADVFS5_MAX_VD; i++)
+			e->leaves[i] = ADVFS_R16(tab[i].state) ==
+			    ADVFS5_VOL_REMOVING;
 	e->size = vol->blk_size;
 	e->tmp = malloc(e->size);
 	(void)clock_gettime(CLOCK_REALTIME, &now);

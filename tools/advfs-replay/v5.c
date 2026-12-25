@@ -8,6 +8,7 @@
 #include <stdlib.h>
 
 #include "advfs/advfs_errno.h"
+#include "advfs5_fs.h"
 #include "advfs5_jrnl.h"
 
 #include "replay.h"
@@ -83,7 +84,9 @@ v5_run(char *const *paths, uint32_t n, enum command what, bool dry)
 			    paths[nopen]);
 	}
 	if (rc == ADVFS_E_OK) {
-		rc = advfs5_jrnl_load(&j, v, n);
+		rc = advfs5_fs_pick(v, &n, stdout);
+		if (rc == ADVFS_E_OK)
+			rc = advfs5_jrnl_load(&j, v, n);
 		if (rc == ADVFS_E_OK) {
 			ret = run(&j, what, dry);
 			advfs5_jrnl_free(&j);

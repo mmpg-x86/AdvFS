@@ -116,6 +116,18 @@ advfs5_vol_close(advfs5_dev_t *v)
 	v->h = NULL;
 }
 
+void
+advfs5_vol_swap(advfs5_dev_t *a, advfs5_dev_t *b)
+{
+	const advfs5_dev_t t = *a;
+
+	*a = *b;
+	*b = t;
+	/* That leads into the volume itself */
+	a->h = a->h != NULL ? &a->hdrs.copy[a->hdrs.best].h : NULL;
+	b->h = b->h != NULL ? &b->hdrs.copy[b->hdrs.best].h : NULL;
+}
+
 /* 0 or errno */
 static int
 read_all(int fd, uint64_t pos, void *buf, size_t len)

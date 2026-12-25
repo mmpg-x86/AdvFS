@@ -5266,6 +5266,41 @@ make_two(const char *two, uint32_t kib, uint64_t size, advfs5_hdr_t *one)
 	CHECK(system(args) == 0);
 }
 
+/* The entry of volume 2 in the table, on volume 1, whose descriptor is fd1.
+ * Without a state it goes out of the table. */
+static void
+set_vol2(int fd1, const advfs5_hdr_t *one, uint32_t state, uint64_t member)
+{
+	const advfs5_hdr_t hdr2 = hdr;
+	const int fd2 = fd;
+	const uint16_t n = state == 0 ? 1 : 2;
+
+	hdr = *one;
+	fd = fd1;
+	vol = 1;
+	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_VOLS, advfs5_vols_t, {
+	    advfs5_vol_t *v = (void *)(r + 1);
+	    advfs5_cellrec_t *h = (advfs5_cellrec_t *)(void *)r - 1;
+	    const uint32_t len = sizeof(*h) + sizeof(*r) + n * sizeof(*v);
+	    c_[ADVFS5_FIXED_FS].used = ADVFS_W16((uint16_t)(ADVFS_R16(
+	    c_[ADVFS5_FIXED_FS].used) + len - ADVFS_R16(h->len)));
+	    h->len = ADVFS_W16((uint16_t)len);
+	    r->count = ADVFS_W16(n);
+	    memset(&v[1], 0, sizeof(v[1]));
+	    if (n == 2) {
+		v[1].vd_index = ADVFS_W16(2);
+		v[1].state = ADVFS_W16((uint16_t)state);
+		v[1].blk_cnt = v[0].blk_cnt;
+		v[1].member = ADVFS_W64(member);
+	    } });
+	IN_FIXED(ADVFS5_FIXED_FS, ADVFS5_CR_FS, advfs5_fs_t,
+	    { r->nr_vols = ADVFS_W16(n);
+	    r->next_member = ADVFS_W64(member + 1U); });
+	hdr = hdr2;
+	fd = fd2;
+	vol = 2;
+}
+
 #define MORE_CELLS	15U	/* blocks */
 
 /* The free cells in block pos of a cell file go to F_TINY.  Each of them has an
@@ -5373,6 +5408,20 @@ part_space(const char *two, int fd1, int fd2, const advfs5_hdr_t *one)
 	    "blocks in use\nCLEAN\n");
 
 	no_name();
+	/* It would only have to move again */
+	for (i = 0; i < 2U; i++) {
+		hdr = hdr2;
+		fd = fd2;
+		vol = 2;
+		set_vol2(fd1, one, i == 0 ? ADVFS5_VOL_REMOVING :
+		    ADVFS5_VOL_IN_USE, 2);
+		hdr = *one;
+		fd = fd1;
+		vol = 1;
+		if (i == 0)
+			expect(__LINE__, run(FSCK_PATH, "-y", two), 4,
+			    "there is no space for the names");
+	}
 	expect(__LINE__, run(FSCK_PATH, "-y", two), 1, "in the folder for lost "
 	    "files now\n");
 	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
@@ -5380,6 +5429,104 @@ part_space(const char *two, int fd1, int fd2, const advfs5_hdr_t *one)
 	hdr = hdr2;
 	fd = fd2;
 	vol = 2;
+}
+
+/* What is left when adding or removing volume 2 was interrupted.  fd is the one
+ * of volume 2, and fd1 that of volume 1. */
+static void
+interrupted(const char *two, int fd1, const advfs5_hdr_t *one)
+{
+	const char *const opt[] = { "-n", "-p", "-y" };
+	const uint64_t pos[] = { ADVFS_R64(hdr.far_pos), ADVFS5_HDR_NEAR_POS };
+	static const uint8_t zero[4096];
+	const advfs5_hdr_t h = hdr;
+	const int fd2 = fd;
+	char args[256], was[1024];
+	uint32_t i, k;
+
+	/* It is still a volume, and nothing is wrong */
+	set_vol2(fd1, one, ADVFS5_VOL_REMOVING, 2);
+	snprintf(args, sizeof(args), "cksum < %s; cksum < %s", path, two);
+	CHECK(sh(args) == 0);
+	snprintf(was, sizeof(was), "%.1000s", out);
+	for (i = 0; i < 3U; i++) {
+		expect(__LINE__, run(FSCK_PATH, opt[i], two), 0,
+		    "blocks in use\nCLEAN\n");
+		CHECK(strstr(out, "Volume 2 is being removed") != NULL);
+		expect(__LINE__, run(FSCK_PATH, opt[i], ""), 8, "INCOMPLETE");
+	}
+	CHECK(sh(args) == 0 && strcmp(was, out) == 0);
+
+	/* It has nothing yet, and is not looked at */
+	set_vol2(fd1, one, ADVFS5_VOL_ADDING, 2);
+	spoil(ADVFS5_HDR_NEAR_POS);
+	CHECK(sh(args) == 0);
+	snprintf(was, sizeof(was), "%.1000s", out);
+	for (i = 0; i < 3U; i++) {
+		expect(__LINE__, run(FSCK_PATH, opt[i], two), 0,
+		    "blocks in use\nCLEAN\n");
+		CHECK(strstr(out, "it was being added") != NULL &&
+		    strstr(out, "[OLD]") == NULL);
+		expect(__LINE__, run(FSCK_PATH, opt[i], ""), 0,
+		    "Volume 2 was being added");
+	}
+	snprintf(args, sizeof(args), "%s -V %s %s verify 2>&1", ADVFSDB_PATH,
+	    two, path);
+	expect(__LINE__, sh(args), 0, "verify: OK");
+	snprintf(args, sizeof(args), "cksum < %s; cksum < %s", path, two);
+	CHECK(sh(args) == 0 && strcmp(was, out) == 0);
+
+	/* The number has another volume now: this one was removed before */
+	set_vol2(fd1, one, ADVFS5_VOL_IN_USE, 7);
+	CHECK(sh(args) == 0);
+	snprintf(was, sizeof(was), "%.1000s", out);
+	for (i = 0; i < 3U; i++) {
+		expect(__LINE__, run(FSCK_PATH, opt[i], two), 8,
+		    "volume 2 is missing: member 7");
+		CHECK(strstr(out, "it does not belong to the filesystem any "
+		    "more") != NULL);
+	}
+	/* In any order */
+	snprintf(args, sizeof(args), "%s -n %s %s 2>&1", FSCK_PATH, two, path);
+	CHECK(sh(args) == 8 && strstr(out, "volume 2 is missing") != NULL);
+	snprintf(args, sizeof(args), "cksum < %s; cksum < %s", path, two);
+	CHECK(sh(args) == 0 && strcmp(was, out) == 0);
+
+	/* The table does not have it, but the power was cut before its headers
+	 * were deleted, or in between.  Nothing gives them back. */
+	set_vol2(fd1, one, 0, 2);
+	for (k = 0; k < 3U; k++) {
+		CHECK(sh(args) == 0);
+		snprintf(was, sizeof(was), "%.1000s", out);
+		for (i = 0; i < 3U; i++) {
+			expect(__LINE__, run(FSCK_PATH, opt[i], two), 0,
+			    "blocks in use\nCLEAN\n");
+			CHECK(strstr(out, "it does not belong to the "
+			    "filesystem any more") != NULL);
+		}
+		CHECK(sh(args) == 0 && strcmp(was, out) == 0);
+		if (k < 2U)
+			CHECK(pwrite(fd, zero, sizeof(zero), (off_t)pos[k]) ==
+			    (ssize_t)sizeof(zero));
+	}
+
+	/* If the end of the log is lost, it can have had the entry */
+	fd = fd1;
+	hdr = *one;
+	spoil_log(0);
+	CHECK(sh(args) == 0);
+	snprintf(was, sizeof(was), "%.1000s", out);
+	expect(__LINE__, run(FSCK_PATH, "-y", two), 4,
+	    "volume 2 is not in the table");
+	CHECK(sh(args) == 0 && strcmp(was, out) == 0);
+	expect(__LINE__, run(FSCK_PATH, "-y", ""), 1, "A new log was made.");
+	hdr = h;
+	fd = fd2;
+
+	set_vol2(fd1, one, ADVFS5_VOL_IN_USE, 2);
+	expect(__LINE__, run(FSCK_PATH, "-p", two), 1, "CLEAN: repaired\n");
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
+	    "blocks in use\nCLEAN\n");
 }
 
 static void
@@ -5402,6 +5549,9 @@ two_volumes(uint32_t kib)
 	    "blocks in use\nCLEAN\n");
 	expect(__LINE__, run(ADVFSDB_PATH, "", "verify"), 1, "missing");
 	dump_two(two);
+	fd = fd2;
+	interrupted(two, fd1, &one);
+	fd = fd1;
 
 	/* A leak on the second one */
 	fd = fd2;
