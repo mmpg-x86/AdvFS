@@ -12,6 +12,7 @@
 #include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/statfs.h>
+#include <linux/unaligned.h>
 
 #include "advfs_v5.h"
 
@@ -1342,6 +1343,13 @@ static int v5_same_hdr(struct super_block *sb, struct v5_vol *vol)
 		advfs_err(sb, "volume %u was changed since the mount, unmount it and mount it again\n",
 		    vol->vd);
 		err = -ESTALE;
+	}
+	/* The upgrade from version 4 clears it in its last step. No other volume of
+	 * version 5 has anything there. */
+	if (!err && get_unaligned_le32(buf + MSFS_MAGIC_OFFSET) == MSFS_MAGIC) {
+		advfs_err(sb, "volume %u: the upgrade from version 4 is not finished, only a read-only mount is possible. Run fsck_advfs -p.\n",
+		    vol->vd);
+		err = -EUCLEAN;
 	}
 	kfree(buf);
 	return err;
