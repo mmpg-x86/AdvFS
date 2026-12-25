@@ -285,6 +285,30 @@ P
 	check "many $1, deleted"
 }
 
+# Two attributes that need several cells each get new values in turn. The gaps that
+# this leaves have to be used again.
+turns() {	# block size
+	mkfs $1
+	mnt rw || { fail "turns $1: no mount"; return; }
+	python3 - $M <<'P' || fail "turns $1"
+import os, sys
+for size in 500, 1000:
+    p = f"{sys.argv[1]}/{size}"
+    open(p, "w").close()
+    before = os.statvfs(sys.argv[1]).f_bfree
+    for i in range(5000):
+        os.setxattr(p, f"user.{i % 2}", bytes([i % 256]) * size)
+    for i in 4998, 4999:
+        assert os.getxattr(p, f"user.{i % 2}") == bytes([i % 256]) * size
+    more = before - os.statvfs(sys.argv[1]).f_bfree
+    print(f"{size} bytes: {more} blocks more")
+    if more > 20:
+        sys.exit("too many blocks")
+P
+	umount $M
+	check "turns $1"
+}
+
 # A new file gets the list of its folder, and the mode that belongs to it
 acls() {	# block size
 	mkfs $1
@@ -343,6 +367,7 @@ for bs in 4 16 64; do
 	umount $M
 	acls $bs
 	many $bs
+	turns $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do
 		for how in end flush crash; do
 			changes $bs $seed ${V5_OPS:-1000} $how

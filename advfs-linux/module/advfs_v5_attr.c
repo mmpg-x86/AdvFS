@@ -417,14 +417,21 @@ static uint32_t room_in(const advfs5_cell_t *c, uint32_t place)
 	return room - min(room, keep);
 }
 
-/* Find the first cell with this much room, and the last one that is not empty.
- * fit->addr is 0 if there is none. */
+/*
+ * Find the first cell with this much room. If there is none, fit->addr is 0, and
+ * used is the cell in front of the first empty ones that are enough together, or
+ * the last one that is not empty.
+ */
 static int find_room(struct v5_txn *t, struct inode *inode, uint32_t need,
     struct at *fit, struct at *used)
 {
-	struct at at = { .addr = V5_I(inode)->cell }, before = {};
+	struct at at = { .addr = V5_I(inode)->cell }, before = {}, run = {};
 	advfs5_cell_t *c = kmalloc(sizeof(*c), GFP_NOFS);
-	uint32_t room = 0;
+	uint32_t room = 0, empty = 0;
+	/* The rest goes on in cells with a little less room */
+	const uint32_t cells = need <= CELL_ALL ? U32_MAX : 1 +
+	    DIV_ROUND_UP(need - CELL_ALL, CELL_ALL -
+	    (uint32_t)sizeof(advfs5_part_t));
 
 	if (!c)
 		return -ENOMEM;
@@ -441,8 +448,17 @@ static int find_room(struct v5_txn *t, struct inode *inode, uint32_t need,
 		}
 		if (!at.addr)
 			break;
-		if (c->used)
+		if (c->used) {
 			*used = at;
+			empty = 0;
+		} else {
+			if (!empty++)
+				run = before;
+			if (empty == cells) {
+				*used = run;
+				break;
+			}
+		}
 		room = room_in(c, at.place);
 		before = at;
 		at.addr = ADVFS_R64(c->next);
