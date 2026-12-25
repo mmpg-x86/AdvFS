@@ -175,6 +175,9 @@ struct advfs_kern_ctx {
 };
 
 /* lib/kernel/advfs_io_kern.c */
+struct advfs_sb_info;
+struct buffer_head *advfs_bread(struct advfs_sb_info *sbi,
+    struct block_device *bdev, sector_t blk);
 void advfs_io_kern_init(advfs_io_ops_t *io, struct advfs_kern_ctx *kc,
     struct super_block *sb, struct block_device *bdev);
 
