@@ -47,6 +47,7 @@ struct db {
 	advfs_dom_t	 dom;
 	bool		 rw;
 	uint32_t	 vd;		/* volume that block numbers are on */
+	bool		 damaged;	/* something is missing or can be wrong */
 	int		 argc;		/* arguments of the command */
 	char		**argv;
 };
@@ -192,6 +193,20 @@ rsv_page(struct db *db, uint32_t vd, enum advfs_rsv file, uint32_t page,
 	(void)fail("volume %u: page %u of the %s cannot be read", vd, page,
 	    rsv_name[file]);
 	return false;
+}
+
+/* Open a file for a list of all.  False without a message only if the tag is
+ * not in use. */
+static bool
+next_file(struct db *db, uint32_t num, advfs_file_t *f)
+{
+	int rc = advfs_file_open(&db->dom, num, f);
+
+	if (rc != ADVFS_E_OK && rc != ADVFS_E_NOENT) {
+		(void)fail("tag %u has no valid mcell", num);
+		db->damaged = true;
+	}
+	return rc == ADVFS_E_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1463,7 +1478,7 @@ cmd_owner(struct db *db)
 	if (hits == NULL)
 		return fail("not enough memory");
 	for (num = ADVFS_TAG_ROOT; num < ntags(db); num++) {
-		if (advfs_file_open(&db->dom, num, &f) != ADVFS_E_OK)
+		if (!next_file(db, num, &f))
 			continue;
 		for (i = 0; i < f.map.nrun; i++) {
 			const advfs_run_t *x = &f.map.run[i];
@@ -1507,7 +1522,7 @@ cmd_frag(struct db *db)
 	advfs_file_t f;
 
 	for (num = ADVFS_TAG_ROOT; num < ntags(db); num++) {
-		if (advfs_file_open(&db->dom, num, &f) != ADVFS_E_OK)
+		if (!next_file(db, num, &f))
 			continue;
 		/* A hole does not make a file fragmented */
 		for (i = runs = 0; i < f.map.nrun; i++)
@@ -1559,8 +1574,7 @@ cmd_orphans(struct db *db)
 	if (!walk_tree(db, &w, NULL, NULL))
 		return EX_BAD;
 	for (num = ADVFS_TAG_ROOT; num < ntags(db); num++) {
-		if (w.names[num] > 0 ||
-		    advfs_file_open(&db->dom, num, &f) != ADVFS_E_OK)
+		if (w.names[num] > 0 || !next_file(db, num, &f))
 			continue;
 		printf("  tag %-8u %-10s nlink %u size %lld blocks %u\n", num,
 		    type_name(f.attr.mode), f.attr.nlink,
@@ -1737,8 +1751,9 @@ static int
 cmd_export(struct db *db)
 {
 	const advfs_fileset_entry_t *fs;
-	uint32_t i, r, num, n = 0, k;
+	uint32_t i, r, num, n = 0, k, bad;
 	advfs_file_t f;
+	bool damaged;
 
 	if (strcmp(db->argv[0], "json") != 0) {
 		(void)fail("export json");
@@ -1780,7 +1795,7 @@ cmd_export(struct db *db)
 	advfs_file_close(&f);
 	printf(",\n  \"files\": [");
 	for (num = ADVFS_TAG_ROOT; num < ntags(db); num++) {
-		if (advfs_file_open(&db->dom, num, &f) != ADVFS_E_OK)
+		if (!next_file(db, num, &f))
 			continue;
 		printf("%s\n    {\"tag\": %u, \"seq\": %u, \"type\": \"%s\", "
 		    "\"mode\": %u, \"uid\": %u, \"gid\": %u, \"nlink\": %u, "
@@ -1801,14 +1816,18 @@ cmd_export(struct db *db)
 				    x->blk, x->cnt);
 		}
 		printf("]");
-		if (!json_props(db, &f) || f.map.err != ADVFS_MAP_OK)
-			printf(", \"damaged\": true");
+		damaged = !json_props(db, &f) || f.map.err != ADVFS_MAP_OK;
 		if (is_dir(&f)) {
 			k = 0;
 			printf(", \"entries\": [");
 			(void)advfs_dir_walk(&db->dom, &f, json_name, &k,
-			    NULL);
+			    &bad);
 			printf("]");
+			damaged = damaged || bad > 0;
+		}
+		if (damaged) {
+			printf(", \"damaged\": true");
+			db->damaged = true;
 		}
 		printf("}");
 		advfs_file_close(&f);
@@ -2150,6 +2169,8 @@ main(int argc, char *argv[])
 	ret = replay ? replay_first(&db) : 0;
 	if (ret == 0)
 		ret = cmds[c].fn(&db);
+	if (ret == 0 && db.damaged)
+		ret = EX_BAD;
 	advfs_dom_close(&db.dom);
 	if (fflush(stdout) != 0 || ferror(stdout))
 		ret = fail("writing to stdout failed");

@@ -262,8 +262,16 @@ main(void)
 	/* A tag that is in use, but does not lead to an mcell, and a free one */
 	db("--rw", "poke 400 108 ffffffff", 0, "");
 	db("", "names 11", 1, "testfile.txt (the file is damaged)\n");
+	db("", "export json", 1, "no valid mcell");
+	db("", "frag", 1, "no valid mcell");
+	db("", "orphans", 1, "no valid mcell");
+	db("", "owner 1000", 1, "no valid mcell");
 	db("--rw", "poke 400 104 0100", 0, "");
 	db("", "names 11", 1, "testfile.txt (the file is gone)\n");
+	/* A name that is damaged */
+	db("", "export json", 0, "");
+	db("--rw", "poke 416 6 ffff", 0, "");
+	db("", "export json", 1, "], \"damaged\": true");
 
 	unlink(img);
 	rmdir(dir);
