@@ -113,6 +113,7 @@ struct ck {
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
 					 * its own, see check_missed() */
+	bool		 mixed;		/* blocks still have several owners */
 	bool		 nomem;
 	uint32_t	 round;
 	uint32_t	 rfixed, rerr, rleak;	/* of this round */
@@ -3346,7 +3347,7 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	/* Only the replay and the repairs of a directory change its pages.  The
 	 * data of a file changes with the metadata that has the same block. */
 	const bool dir = ck->tag[f->tag.num].state == T_DIR;
-	bool clash = false, cut = false;
+	bool clash = false, cut = false, fix = false;
 	advfs_run_t *old = f->map.run;
 	uint32_t b, to = 0, nrun = f->map.nrun, need = 0, pieces = 1;
 	int rc;
@@ -3364,10 +3365,15 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 		clash = false;
 	}
 	/* What was not read of a map would be lost if it was written */
-	if (clash && prob(ck, f->map.err == ADVFS_MAP_OK ? RISK : NOFIX,
-	    "tag %u: some of the blocks %u-%u at page "
-	    "%u have another owner", f->tag.num, x.blk, x.blk + x.cnt - 1U,
-	    x.page)) {
+	if (clash)
+		fix = prob(ck, f->map.err == ADVFS_MAP_OK ? RISK : NOFIX,
+		    "tag %u: some of the blocks %u-%u at page %u have another "
+		    "owner", f->tag.num, x.blk, x.blk + x.cnt - 1U, x.page);
+	/* Then two directories can have the same page, and what is right for
+	 * one is wrong for the other */
+	if (clash && !fix)
+		ck->mixed = true;
+	if (fix) {
 		rc = blocks_alloc(ck, x.vd, x.cnt, &to);
 		if (rc == ADVFS_E_NOENT) {
 			cut = true;
@@ -3576,8 +3582,8 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 	}
 	if (num >= ck->ntags || num <= ADVFS_TAG_ROOT ||
 	    ck->tag[num].state == T_FREE)
-		return !prob(ck, RISK, "directory %u: \"%s\" is tag %u, which "
-		    "is not in use", dir, nm, num);
+		return entry_stays(ck, dir, prob(ck, RISK, "directory %u: "
+		    "\"%s\" is tag %u, which is not in use", dir, nm, num));
 	t = &ck->tag[num];
 	/* Without its page in the tag directory there is no sequence */
 	if (t->seq != 0 && de->tag.seq != t->seq)
@@ -3585,9 +3591,9 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 		    "\"%s\" is an older file with tag %u (sequence %x, now "
 		    "%x)", dir, nm, num, de->tag.seq, t->seq));
 	if (t->state == T_DIR && t->parent != 0)
-		return !prob(ck, RISK, "directory %u: \"%s\" is directory %u, "
-		    "which already has a name in directory %u", dir, nm, num,
-		    t->parent);
+		return entry_stays(ck, dir, prob(ck, RISK, "directory %u: "
+		    "\"%s\" is directory %u, which already has a name in "
+		    "directory %u", dir, nm, num, t->parent));
 	rc = names_add(ns, de->name);
 	if (rc < 0)
 		ck->nomem = true;
@@ -4798,7 +4804,7 @@ round_init(struct ck *ck)
 	ck->rfixed = ck->rerr = ck->rleak = 0;
 	ck->nkinds = 0;
 	ck->incomplete = ck->owners = ck->home_names = ck->maps = false;
-	ck->crowded = ck->doubt = false;
+	ck->crowded = ck->doubt = ck->mixed = false;
 	ck->lost_found = ck->nbehind = 0;
 	ck->res->fatal = ck->res->missing_vol = false;
 	ck->res->nfiles = ck->res->ndirs = ck->res->nother = 0;
@@ -4884,7 +4890,7 @@ check_round(struct ck *ck)
 	ck->hold = ck->doubt;
 	check_dups(ck);
 	/* A repair of a directory could write to a block of another file */
-	ck->hold = ck->doubt || ck->crowded;
+	ck->hold = ck->doubt || ck->crowded || ck->mixed;
 	check_tree(ck);
 	ck->hold = ck->doubt;
 	check_rbmt_free(ck);

@@ -1642,6 +1642,53 @@ test_odd(void)
 	CHECK(strstr(out, "Freed 3 blocks") != NULL);
 }
 
+/* Two directories with the same page: a repair for one of them would be damage
+ * for the other, until it has a page of its own */
+static void
+test_same_page(void)
+{
+	static const char *const names[] = { "d1", "d2" };
+	static const char *const inner[] = { "sub" };
+	static const uint32_t tags[] = { 20, 21 }, itags[] = { 22 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t i;
+	int rc = 0;
+
+	printf("== two directories with the same page\n");
+	CHECK(sh("cp clean.img sp.img") == 0);
+	CHECK(open_dom(&dom, "sp.img") == ADVFS_E_OK);
+	for (i = 0; i < 3; i++) {
+		rc |= add_file(&dom, i, 20U + i, S_IFDIR | 0755U, ADVFS_PGSZ,
+		    "", true);
+		rc |= make_dir(&dom, 20U + i, 20U + i);
+	}
+	rc |= add_names(&dom, names, tags, 2);
+	rc |= add_names_at(&dom, BLK + 20U, inner, itags, 1);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 21U, 1, false);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(sh("cp sp.img w.img") == 0);
+	CHECK(fsck("-p sp.img") == 4);
+	CHECK(strstr(out, "have another owner") != NULL);
+	CHECK(strstr(out, "repairing") == NULL);
+	CHECK(sh("cmp sp.img w.img") == 0);
+	CHECK(fsck("-y sp.img") == 1);
+	CHECK(fsck("--strict sp.img") == 0);
+	CHECK(sh("rm -rf k1 && mkdir k1") == 0 && fsck("-S k1 sp.img") == 0);
+	CHECK(sh("test -d k1/d1/sub && test -d k1/d2") == 0);
+}
+
 /* The free list of a BMT page leads into a file */
 static void
 test_free_list(void)
@@ -2058,6 +2105,7 @@ main(void)
 	test_skip();
 	test_two();
 	test_odd();
+	test_same_page();
 	test_faults();
 	test_cut();
 
