@@ -391,6 +391,7 @@ void advfs_v5_free_attrs(struct v5_attr *list);
 int advfs_v5_xattr_set(const struct xattr_handler *handler,
     advfs_idmap_t *idmap, struct dentry *dentry, struct inode *inode,
     const char *name, const void *value, size_t size, int flags);
+int advfs_v5_acl_chmod(struct inode *inode, umode_t mode);
 int advfs_v5_set_acl(advfs_idmap_t *idmap, struct dentry *dentry,
     struct posix_acl *acl, int type);
 

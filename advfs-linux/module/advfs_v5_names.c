@@ -1340,6 +1340,11 @@ int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	err = setattr_prepare(idmap, dentry, attr);
 	if (err)
 		return err;
+	if (attr->ia_valid & ATTR_MODE) {
+		err = advfs_v5_acl_chmod(inode, attr->ia_mode);
+		if (err)
+			return err;
+	}
 	if (attr->ia_valid & ATTR_SIZE) {
 		/* truncate() leaves these to the filesystem, which knows
 		 * whether the size changes */
@@ -1357,8 +1362,6 @@ int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	err = advfs_v5_write_attrs(inode);
 	if (err)
 		mark_inode_dirty(inode);
-	else if (attr->ia_valid & ATTR_MODE && !S_ISLNK(inode->i_mode))
-		err = posix_acl_chmod(idmap, dentry, inode->i_mode);
 	return err;
 }
 

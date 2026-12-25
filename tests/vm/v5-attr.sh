@@ -309,6 +309,65 @@ P
 	check "turns $1"
 }
 
+# chmod changes the mode and the access list together: after a crash both are old
+# or both are new, and after an error nothing has changed
+modes() {	# block size
+	mkfs $1
+	mnt rw || { fail "modes $1: no mount"; return; }
+	python3 - $M <<'P' || fail "modes $1"
+import errno, os, struct, sys
+m = sys.argv[1]
+def acl(mask):
+    e = [(1, 6, 0xffffffff)] + [(2, 7, 1000 + i) for i in range(300)] + \
+        [(4, 4, 0xffffffff), (16, mask, 0xffffffff), (32, 0, 0xffffffff)]
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *x) for x in e)
+A = "system.posix_acl_access"
+def state(p):
+    a = os.getxattr(p, A)
+    mask = [x for x in struct.iter_unpack("<HHI", a[4:]) if x[0] == 16][0][1]
+    return os.stat(p).st_mode & 0o777, mask
+files = [f"{m}/f{i}" for i in range(200)]
+for p in files:
+    open(p, "w").close()
+    os.setxattr(p, A, acl(7))
+    assert state(p) == (0o670, 7), state(p)
+os.sync()
+# A full volume: some work and some do not
+fd = os.open(f"{m}/big", os.O_CREAT | os.O_RDWR)
+for size in 1 << 20, 4096:
+    try:
+        while True:
+            os.write(fd, bytes(size))
+    except OSError as e:
+        assert e.errno == errno.ENOSPC
+try:
+    i = 0
+    while True:
+        os.mkdir(f"{m}/d{i}")
+        i += 1
+except OSError as e:
+    assert e.errno == errno.ENOSPC
+done = 0
+for p in files:
+    try:
+        os.chmod(p, 0o640)
+        assert state(p) == (0o640, 4), state(p)
+        done += 1
+    except OSError as e:
+        assert e.errno == errno.ENOSPC and state(p) == (0o670, 7), state(p)
+print(f"full: {done} of {len(files)} changed")
+assert done == len(files)
+os.close(fd)
+os.unlink(f"{m}/big")
+os.sync()
+for p in files:
+    os.chmod(p, 0o600)
+    assert state(p) == (0o600, 0), state(p)
+P
+	umount $M
+	check "modes $1"
+}
+
 # A new file gets the list of its folder, and the mode that belongs to it
 acls() {	# block size
 	mkfs $1
@@ -368,6 +427,7 @@ for bs in 4 16 64; do
 	acls $bs
 	many $bs
 	turns $bs
+	modes $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do
 		for how in end flush crash; do
 			changes $bs $seed ${V5_OPS:-1000} $how

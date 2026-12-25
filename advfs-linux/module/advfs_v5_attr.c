@@ -560,6 +560,10 @@ int advfs_v5_add_attr(struct v5_txn *t, struct inode *inode,
 /* Change                                                             */
 /* ------------------------------------------------------------------ */
 
+/* With the XATTR_ marks: the value is as long as the old one. So this works on a
+ * full volume and at a limit, like any chmod. */
+#define SET_SAME_SIZE	0x100
+
 struct set {
 	struct inode	*inode;
 	struct v5_attr	attr;
@@ -577,7 +581,7 @@ static int set_txn(struct v5_txn *t, void *arg)
 	bool more;
 	int ret, err;
 
-	if (a->attr.value)
+	if (a->attr.value && !(a->flags & SET_SAME_SIZE))
 		advfs_v5_txn_keep_reserve(t);
 	if (!advfs_v5_rec_get(t, &a->rec, inode))
 		return -EIO;
@@ -691,6 +695,35 @@ int advfs_v5_set_acl(advfs_idmap_t *idmap, struct dentry *dentry,
 		forget_cached_acl(inode, type);
 	else
 		set_cached_acl(inode, type, acl);
+	return err;
+}
+
+/* A file with an access list gets another mode. The list has a part of it, so both
+ * change in one transaction. */
+int advfs_v5_acl_chmod(struct inode *inode, umode_t mode)
+{
+	struct posix_acl *acl;
+	size_t size;
+	void *value;
+	int err;
+
+	if (!IS_POSIXACL(inode) || S_ISLNK(inode->i_mode))
+		return 0;
+	acl = get_inode_acl(inode, ACL_TYPE_ACCESS);
+	if (IS_ERR_OR_NULL(acl))
+		return PTR_ERR_OR_ZERO(acl);
+	err = __posix_acl_chmod(&acl, GFP_KERNEL, mode);
+	if (err)
+		return err;	/* acl is gone */
+	value = posix_acl_to_xattr(&init_user_ns, acl, &size, GFP_KERNEL);
+	err = value ? set_attr(inode, ADVFS5_ATTR_ACL, "", value, size,
+	    SET_SAME_SIZE, mode) : -ENOMEM;
+	kfree(value);
+	if (err)
+		forget_cached_acl(inode, ACL_TYPE_ACCESS);
+	else
+		set_cached_acl(inode, ACL_TYPE_ACCESS, acl);
+	posix_acl_release(acl);
 	return err;
 }
 
