@@ -1,5 +1,5 @@
 ---
-title: "Creating Files: Same CPU Time as XFS, Twice the Wait"
+title: "Creating Files: Same CPU Time as XFS, Twice as Long"
 date: 2026-12-25
 authors: [mmpg-x86]
 tags: [linux, filesystem, advfs, performance, journaling, xfs, nvme]
@@ -7,7 +7,7 @@ series: advfs-netbsd
 part: 41
 ---
 
-# Creating Files: Same CPU Time as XFS, Twice the Wait
+# Creating Files: Same CPU Time as XFS, Twice as Long
 
 *Post #41 in the AdvFS Research series*
 
