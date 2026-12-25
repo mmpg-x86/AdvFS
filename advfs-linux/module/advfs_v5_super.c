@@ -49,12 +49,12 @@ static int v5_read_hdr(struct super_block *sb, struct block_device *bdev,
 }
 
 /* The volume belongs to the filesystem from here on, with its file */
-static int v5_add_volume(struct super_block *sb, struct block_device *bdev,
-    struct file *file, const char *name, const advfs5_hdr_t *h)
+int advfs_v5_take_volume(struct super_block *sb, struct block_device *bdev,
+    struct file *file, const char *name, const advfs5_hdr_t *h,
+    uint32_t state)
 {
 	struct v5_sb *vs = V5_SB(sb);
 	uint32_t vd = ADVFS_R16(h->vd_index);
-	struct advfs_volume *av = &vs->sbi.vols[vd - 1];
 	struct v5_vol *vol;
 
 	if (memcmp(h->meta_uuid, vs->uuid, sizeof(vs->uuid)) ||
@@ -88,6 +88,7 @@ static int v5_add_volume(struct super_block *sb, struct block_device *bdev,
 	vol->bdev = bdev;
 	vol->file = file;
 	vol->vd = vd;
+	vol->state = state;
 	init_rwsem(&vol->cells.sem);
 	init_rwsem(&vol->summary.sem);
 	init_rwsem(&vol->bitmap.sem);
@@ -98,19 +99,29 @@ static int v5_add_volume(struct super_block *sb, struct block_device *bdev,
 	vol->hdr = *h;
 	vol->meta_blk = ADVFS_R64(h->meta_blk);
 	vol->meta_copy = ADVFS_R64(h->meta_copy);
-	vs->vol[vd] = vol;
-	vs->vol_count++;
+	/* With everything that is set above, for those who have no lock */
+	smp_store_release(&vs->vol[vd], vol);
 	if (vd == 1)
 		vs->hdr = *h;
-
-	/* What the log needs of it */
-	av->vd_index = vd;
-	av->bdev = bdev;
-	av->bdev_file = file;
-	mutex_init(&av->sbm_lock);
-	av->state = ADVFS_VDS_ACTIVE;
-	vs->sbi.max_vd_index = max(vs->sbi.max_vd_index, vd);
+	if (state != ADVFS5_VOL_ADDING)
+		advfs_v5_use_volume(vs, vol);
 	return 0;
+}
+
+/* The volume is one of those that a file can have blocks on */
+void advfs_v5_use_volume(struct v5_sb *vs, struct v5_vol *vol)
+{
+	struct advfs_volume *av = &vs->sbi.vols[vol->vd - 1];
+
+	vs->vol_count++;
+	/* What the log needs of it */
+	av->vd_index = vol->vd;
+	av->bdev = vol->bdev;
+	av->bdev_file = vol->file;
+	mutex_init(&av->sbm_lock);
+	smp_store_release(&av->state, ADVFS_VDS_ACTIVE);
+	if (vol->vd > vs->sbi.max_vd_index)
+		smp_store_release(&vs->sbi.max_vd_index, vol->vd);
 }
 
 static int v5_add_volumes(struct super_block *sb, const char *paths)
@@ -146,8 +157,8 @@ static int v5_add_volumes(struct super_block *sb, const char *paths)
 		if (!err)
 			err = set_blocksize(file, V5_SB(sb)->blk_size);
 		if (!err)
-			err = v5_add_volume(sb, file_bdev(file), file, path,
-			    &h);
+			err = advfs_v5_take_volume(sb, file_bdev(file), file,
+			    path, &h, ADVFS5_VOL_IN_USE);
 		if (err)
 			advfs_close_volume(sb, file);
 	}
@@ -191,7 +202,7 @@ static uint64_t v5_file_blks(struct super_block *sb, const advfs5_cell_t *c)
  * For a writable mount, both blocks with the fixed cells have to be there and
  * equal, as they change together. The first one decides if both are right.
  */
-static int v5_equal_fixed(struct super_block *sb, struct v5_vol *vol)
+int advfs_v5_equal_fixed(struct super_block *sb, struct v5_vol *vol)
 {
 	const struct advfs5_blk_owner owner = {
 		.magic = ADVFS5_BLK_CELLS,
@@ -255,7 +266,7 @@ out:
 	return 0;
 }
 
-static int v5_load_volume(struct super_block *sb, uint32_t vd,
+int advfs_v5_load_volume(struct super_block *sb, uint32_t vd,
     advfs5_cell_t *c)
 {
 	const struct advfs5_blk_owner owner = {
@@ -284,7 +295,8 @@ static int v5_load_volume(struct super_block *sb, uint32_t vd,
 		return err;
 	v = advfs5_cellrec_find(c, ADVFS5_CR_VOLUME);
 	vol->reserve = min(ADVFS_R64(v->reserve), vol->nblk);
-	atomic64_add(vol->reserve, &V5_SB(sb)->reserve);
+	if (vol->state == ADVFS5_VOL_IN_USE)
+		atomic64_add(vol->reserve, &V5_SB(sb)->reserve);
 	if (ADVFS_R64(v->member) != vol->member) {
 		advfs_err(sb, "volume %u: the header is of member %llu, but the metadata of member %llu\n",
 		    vd, vol->member, ADVFS_R64(v->member));
@@ -315,10 +327,10 @@ static int v5_check_member(struct super_block *sb, const advfs5_vol_t *e,
 	struct v5_vol *vol = vs->vol[vd];
 	uint64_t nblk = ADVFS_R64(e->blk_cnt);
 
-	if (ADVFS_R16(e->state) != ADVFS5_VOL_IN_USE)
-		vs->vols_change = true;
-	if (ADVFS_R16(e->state) == ADVFS5_VOL_ADDING)
+	if (ADVFS_R16(e->state) == ADVFS5_VOL_ADDING) {
+		vs->vols_adding = true;
 		return 0;	/* as if it were not there */
+	}
 	__set_bit(vd, seen);
 	if (!vol || vol->member != ADVFS_R64(e->member)) {
 		advfs_err(sb, "volume %u is missing: member %llu, with %llu blocks of %u bytes\n",
@@ -334,6 +346,7 @@ static int v5_check_member(struct super_block *sb, const advfs5_vol_t *e,
 		/* A change of the size was not finished */
 		vol->nblk = nblk;
 	}
+	vol->state = ADVFS_R16(e->state);
 	return 0;
 }
 
@@ -659,8 +672,9 @@ static struct inode *v5_root(struct super_block *sb, const char *name)
 /* The super block can be there already, with another fileset */
 int advfs_v5_select(struct fs_context *fc, const char *name)
 {
-	const struct v5_sb *vs = V5_SB(fc->root->d_sb);
+	struct v5_sb *vs = V5_SB(fc->root->d_sb);
 	const struct advfs_mount_opts *opts = fc->fs_private;
+	bool same;
 	struct dentry *root;
 	struct inode *inode;
 
@@ -668,8 +682,11 @@ int advfs_v5_select(struct fs_context *fc, const char *name)
 	if (opts->norecovery != vs->norecovery)
 		return invalf(fc, "the volume is mounted already %s norecovery",
 		    vs->norecovery ? "with" : "without");
-	if (opts->volume_paths && (!vs->volume_paths ||
-	    strcmp(opts->volume_paths, vs->volume_paths)))
+	mutex_lock(&vs->lock);
+	same = !opts->all_paths || (vs->volume_paths &&
+	    !strcmp(opts->all_paths, vs->volume_paths));
+	mutex_unlock(&vs->lock);
+	if (!same)
 		return invalf(fc, "the volume is mounted already with other volumes");
 	inode = v5_root(fc->root->d_sb, name);
 	if (IS_ERR(inode))
@@ -706,7 +723,7 @@ static uint32_t v5_sum_levels(const struct v5_sb *vs, uint64_t count)
 
 /* The lowest level of the summary has the free blocks of each block of the
  * bitmap. The levels above it can be old after a crash. */
-static int v5_count_free(struct super_block *sb, uint32_t vd, uint64_t *free)
+int advfs_v5_count_free(struct super_block *sb, uint32_t vd, uint64_t *free)
 {
 	struct advfs5_blk_owner owner = {
 		.magic = ADVFS5_BLK_SUMMARY,
@@ -763,13 +780,16 @@ static int v5_count_all_free(struct super_block *sb)
 	int err = 0;
 
 	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++) {
+		struct v5_vol *vol = advfs_v5_vol(vs, vd);
 		uint64_t here = 0;
 
-		if (!vs->vol[vd])
+		if (!vol)
 			continue;
-		err = v5_count_free(sb, vd, &here);
-		atomic64_set(&vs->vol[vd]->free, here);
-		free += here;
+		err = advfs_v5_count_free(sb, vd, &here);
+		atomic64_set(&vol->free, here);
+		/* One that is being removed gets no new blocks */
+		if (vol->state == ADVFS5_VOL_IN_USE)
+			free += here;
 	}
 	atomic64_set(&vs->free, err ? 0 : free);
 	return err;
@@ -798,9 +818,15 @@ static int v5_statfs(struct dentry *dentry, struct kstatfs *buf)
 	mutex_unlock(&vs->lock);
 	if (err)
 		return err;
-	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++)
-		if (vs->vol[vd])
-			blks += vs->vol[vd]->nblk;
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		const struct v5_vol *vol = advfs_v5_vol(vs, vd);
+
+		if (vol)
+			blks += vol->nblk;
+		if (vol && vol->state != ADVFS5_VOL_IN_USE)
+			blks -= min_t(uint64_t, vol->nblk,
+			    atomic64_read(&vol->free));
+	}
 	buf->f_type = sb->s_magic;
 	buf->f_bsize = vs->blk_size;
 	buf->f_blocks = blks;
@@ -817,7 +843,8 @@ static int v5_statfs(struct dentry *dentry, struct kstatfs *buf)
 
 static int v5_show_options(struct seq_file *m, struct dentry *root)
 {
-	const struct v5_sb *vs = V5_SB(root->d_sb);
+	struct v5_sb *vs = V5_SB(root->d_sb);
+	char *path, *end;
 
 	seq_show_option(m, "fileset", V5_I(d_inode(root))->set->name);
 	if (vs->norecovery)
@@ -830,8 +857,17 @@ static int v5_show_options(struct seq_file *m, struct dentry *root)
 		seq_puts(m, ",grpquota");
 	if (vs->sbi.quota & QTYPE_MASK_PRJ)
 		seq_puts(m, ",prjquota");
-	if (vs->volume_paths)
-		seq_show_option(m, "volumes", vs->volume_paths);
+	mutex_lock(&vs->lock);
+	/* One option each, as mount(2) takes no more than 255 bytes for one */
+	for (path = vs->volume_paths; path; path = end) {
+		end = strchr(path, ':');
+		if (end)
+			*end = '\0';
+		seq_show_option(m, "volumes", path);
+		if (end)
+			*end++ = ':';
+	}
+	mutex_unlock(&vs->lock);
 	return 0;
 }
 
@@ -982,7 +1018,7 @@ static int v5_equal_hdr(struct super_block *sb, struct v5_vol *vol,
  * they where they have to be? A header with a wrong address can have the right
  * checksum, and then the contents of a file would be overwritten.
  */
-static int v5_check_places(struct super_block *sb, struct v5_vol *vol)
+int advfs_v5_check_places(struct super_block *sb, struct v5_vol *vol)
 {
 	const uint64_t far_pos = ADVFS_R64(vol->hdr.far_pos);
 	struct advfs5_extent x;
@@ -1024,7 +1060,7 @@ static int v5_write_copies(struct super_block *sb, struct v5_vol *vol)
 	if (!err && far_pos)
 		err = v5_equal_hdr(sb, vol, far_pos, true);
 	if (!err)
-		err = v5_equal_fixed(sb, vol);
+		err = advfs_v5_equal_fixed(sb, vol);
 	if (err)
 		advfs_err(sb, "volume %u: cannot write the copies of metadata: %d\n",
 		    vol->vd, err);
@@ -1062,10 +1098,6 @@ static int v5_begin_write(struct super_block *sb)
 	uint32_t vd;
 	int err;
 
-	if (vs->vols_change) {
-		advfs_err(sb, "a volume was being added or removed, which this module cannot finish yet, mount it read-only\n");
-		return -EROFS;
-	}
 	c = kmalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return -ENOMEM;
@@ -1090,7 +1122,7 @@ static int v5_begin_write(struct super_block *sb)
 		return err;
 	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++)
 		if (vs->vol[vd])
-			err = v5_check_places(sb, vs->vol[vd]);
+			err = advfs_v5_check_places(sb, vs->vol[vd]);
 	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++)
 		if (vs->vol[vd])
 			err = v5_write_copies(sb, vs->vol[vd]);
@@ -1099,11 +1131,12 @@ static int v5_begin_write(struct super_block *sb)
 	vs->ioend_wq = alloc_workqueue("advfs-end/%s", WQ_MEM_RECLAIM |
 	    WQ_UNBOUND, 0, sb->s_id);
 	err = vs->ioend_wq ? advfs_v5_txn_init(sb) : -ENOMEM;
+	if (!err)
+		err = advfs_v5_finish_volumes(sb);
 	return err ? err : advfs_v5_finish_work(sb);
 }
 
-/* Nothing was written since this mount got read-only, so the header must be what it
- * was. What fsck repairs changes it. Not from the cache of the device. */
+/* Not from the cache of the device */
 static int v5_same_hdr(struct super_block *sb, struct v5_vol *vol)
 {
 	void *buf;
@@ -1215,6 +1248,11 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!vs)
 		return -ENOMEM;
 	err = init_srcu_struct(&vs->acc_srcu);
+	if (!err) {
+		err = init_srcu_struct(&vs->vol_srcu);
+		if (err)
+			cleanup_srcu_struct(&vs->acc_srcu);
+	}
 	if (err) {
 		kvfree(vs);
 		return err;
@@ -1228,6 +1266,8 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&vs->txn_lock);
 	mutex_init(&vs->flush_lock);
 	mutex_init(&vs->trim_lock);
+	mutex_init(&vs->vols_lock);
+	INIT_LIST_HEAD(&vs->old_vols);
 	spin_lock_init(&vs->acc_lock);
 	INIT_LIST_HEAD(&vs->acc_list);
 	INIT_LIST_HEAD(&vs->ahead);
@@ -1278,11 +1318,12 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_maxbytes = min_t(u64, MAX_LFS_FILESIZE,
 	    (LLONG_MAX >> vs->blk_bits) << vs->blk_bits);
 
-	err = v5_add_volume(sb, sb->s_bdev, NULL, "the volume", &h);
-	if (!err && opts->volume_paths) {
-		vs->volume_paths = kstrdup(opts->volume_paths, GFP_KERNEL);
+	err = advfs_v5_take_volume(sb, sb->s_bdev, NULL, "the volume", &h,
+	    ADVFS5_VOL_IN_USE);
+	if (!err && opts->all_paths) {
+		vs->volume_paths = kstrdup(opts->all_paths, GFP_KERNEL);
 		err = vs->volume_paths ?
-		    v5_add_volumes(sb, opts->volume_paths) : -ENOMEM;
+		    v5_add_volumes(sb, opts->all_paths) : -ENOMEM;
 	}
 	if (err)
 		return err;
@@ -1307,12 +1348,12 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	c = kmalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return -ENOMEM;
-	err = v5_load_volume(sb, 1, c);
+	err = advfs_v5_load_volume(sb, 1, c);
 	if (!err)
 		err = v5_check_volumes(sb, c);
 	for (vd = 2; vd <= ADVFS5_MAX_VD && !err; vd++)
 		if (vs->vol[vd])
-			err = v5_load_volume(sb, vd, c);
+			err = advfs_v5_load_volume(sb, vd, c);
 	if (!err)
 		err = v5_fixed_cell(sb, 1, ADVFS5_FIXED_FILESETS, c);
 	if (!err) {
@@ -1379,9 +1420,26 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 	return v5_get_writable(sb);
 }
 
+/* All that it has, but not the struct */
+void advfs_v5_put_volume(struct super_block *sb, struct v5_vol *vol)
+{
+	advfs_v5_map_free(&vol->cells);
+	advfs_v5_map_free(&vol->summary);
+	advfs_v5_map_free(&vol->bitmap);
+	advfs_v5_free_busy(vol);
+	brelse(vol->fixed);
+	vol->fixed = NULL;
+	brelse(vol->fixed_copy);
+	vol->fixed_copy = NULL;
+	if (vol->file)
+		advfs_close_volume(sb, vol->file);
+	vol->file = NULL;
+}
+
 void advfs_v5_kill_sb(struct super_block *sb)
 {
 	struct v5_sb *vs = V5_SB(sb);
+	struct v5_vol *old, *next_old;
 	struct v5_set *set, *next;
 	uint32_t vd;
 
@@ -1394,22 +1452,18 @@ void advfs_v5_kill_sb(struct super_block *sb)
 	advfs_v5_map_free(&vs->set_dir);
 	advfs_v5_map_free(&vs->work);
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
-		struct v5_vol *vol = vs->vol[vd];
-
-		if (!vol)
+		if (!vs->vol[vd])
 			continue;
-		advfs_v5_map_free(&vol->cells);
-		advfs_v5_map_free(&vol->summary);
-		advfs_v5_map_free(&vol->bitmap);
-		advfs_v5_free_busy(vol);
-		if (vol->file)
-			advfs_close_volume(sb, vol->file);
-		kfree(vol);
+		advfs_v5_put_volume(sb, vs->vol[vd]);
+		kfree(vs->vol[vd]);
 	}
+	list_for_each_entry_safe(old, next_old, &vs->old_vols, old)
+		kfree(old);
 	kfree(vs->volume_paths);
 	kvfree(vs->sbi.vols);
 	/* Nobody waits any more for what a flush has started */
 	synchronize_srcu(&vs->acc_srcu);
 	cleanup_srcu_struct(&vs->acc_srcu);
+	cleanup_srcu_struct(&vs->vol_srcu);
 	kvfree(vs);
 }

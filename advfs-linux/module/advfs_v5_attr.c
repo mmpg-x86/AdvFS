@@ -488,7 +488,7 @@ static advfs5_cell_t *next_cell(struct v5_txn *t, struct inode *inode,
 		return NULL;
 	}
 	owner.place = at->place;
-	next = advfs_v5_new_cell(t, &owner, &at->addr);
+	next = advfs_v5_new_cell(t, &owner, 0, &at->addr);
 	if (next)
 		c->next = ADVFS_W64(at->addr);
 	return next;

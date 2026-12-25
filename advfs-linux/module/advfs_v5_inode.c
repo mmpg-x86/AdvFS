@@ -361,20 +361,24 @@ int advfs_v5_getattr(advfs_idmap_t *idmap, const struct path *path,
 	    !vi->tiny) {
 		struct v5_sb *vs = V5_SB(inode->i_sb);
 		uint32_t vd;
+		int idx;
 
 		/* What suits all volumes */
 		stat->result_mask |= STATX_DIOALIGN;
+		idx = srcu_read_lock(&vs->vol_srcu);
 		for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+			const struct v5_vol *vol = advfs_v5_vol(vs, vd);
 			struct block_device *bdev;
 
-			if (!vs->vol[vd])
+			if (!vol)
 				continue;
-			bdev = vs->vol[vd]->bdev;
+			bdev = vol->bdev;
 			stat->dio_mem_align = max(stat->dio_mem_align,
 			    bdev_dma_alignment(bdev) + 1);
 			stat->dio_offset_align = max(stat->dio_offset_align,
 			    bdev_logical_block_size(bdev));
 		}
+		srcu_read_unlock(&vs->vol_srcu, idx);
 	}
 	return 0;
 }
@@ -483,7 +487,7 @@ static int v5_ioctl_trim(struct file *file, struct fstrim_range __user *arg)
 	err = advfs_log5_reclaim(&vs->log);
 	mnt_drop_write_file(file);
 	for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++) {
-		struct v5_vol *vol = vs->vol[vd];
+		struct v5_vol *vol = advfs_v5_vol(vs, vd);
 		uint64_t from, to, least;
 
 		if (!vol)
@@ -529,6 +533,30 @@ static int v5_ioctl_trim(struct file *file, struct fstrim_range __user *arg)
 	return err;
 }
 
+static long v5_ioctl_volume(struct file *file, unsigned int cmd,
+    struct advfs_volume_info __user *arg)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	struct v5_sb *vs = V5_SB(sb);
+	struct advfs_volume_info info;
+	int err;
+
+	if (copy_from_user(&info, arg, sizeof(info)))
+		return -EFAULT;
+	if (info.flags || info.vd_index > ADVFS5_MAX_VD)
+		return -EINVAL;
+	info.path[sizeof(info.path) - 1] = '\0';
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+	mutex_lock(&vs->vols_lock);
+	err = vs->txn ? advfs_v5_add_volume(sb, info.path, info.vd_index) :
+	    -EROFS;
+	mutex_unlock(&vs->vols_lock);
+	mnt_drop_write_file(file);
+	return err;
+}
+
 long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	switch (cmd) {
@@ -539,6 +567,11 @@ long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
 		return v5_ioctl_trim(file, (struct fstrim_range __user *)arg);
+	case ADVFS_IOC_ADD_VOLUME:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		return v5_ioctl_volume(file, cmd,
+		    (struct advfs_volume_info __user *)arg);
 	case ADVFS_IOC_GOINGDOWN:
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;

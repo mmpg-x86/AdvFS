@@ -1257,6 +1257,7 @@ static int advfs_parse_param(struct fs_context *fc,
 {
 	struct advfs_mount_opts *opts = fc->fs_private;
 	struct fs_parse_result result;
+	char *all;
 	int opt;
 
 	opt = fs_parse(fc, advfs_fs_parameters, param, &result);
@@ -1269,6 +1270,18 @@ static int advfs_parse_param(struct fs_context *fc,
 		opts->volume_paths = kstrdup(param->string, GFP_KERNEL);
 		if (!opts->volume_paths)
 			return -ENOMEM;
+		/* An option can only have 255 bytes, so version 5 takes the
+		 * volumes of all of them. For the others, the last one counts. */
+		if (opts->all_paths && strlen(opts->all_paths) +
+		    param->size >= ADVFS_ALL_PATHS_MAX)
+			return invalf(fc, "too many bytes in the options volumes=");
+		all = opts->all_paths ? kasprintf(GFP_KERNEL, "%s:%s",
+		    opts->all_paths, param->string) :
+		    kstrdup(param->string, GFP_KERNEL);
+		if (!all)
+			return -ENOMEM;
+		kfree(opts->all_paths);
+		opts->all_paths = all;
 		break;
 	case Opt_norecovery:
 		opts->norecovery = true;
@@ -1363,6 +1376,7 @@ static void advfs_free_fc(struct fs_context *fc)
 
 	if (opts) {
 		kfree(opts->volume_paths);
+		kfree(opts->all_paths);
 		kfree(opts->fileset);
 		kfree(opts);
 	}

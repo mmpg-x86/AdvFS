@@ -372,6 +372,8 @@ struct advfs_volume {
 /* Mount options stored in fs_context */
 struct advfs_mount_opts {
 	char *volume_paths;		/* colon-separated: "/dev/sdb1:/dev/sdc1" */
+	char *all_paths;		/* the same from all options volumes=, */
+#define ADVFS_ALL_PATHS_MAX	SZ_64K	/* with less than so many bytes */
 	char *fileset;			/* of a Tru64 domain */
 	bool norecovery;		/* leave the log alone */
 	int  discard;			/* -1: not given */

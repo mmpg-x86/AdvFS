@@ -436,7 +436,7 @@ static int make_txn(struct v5_txn *t, void *arg)
 		return -EIO;
 	advfs_v5_txn_keep_reserve(t);
 	owner.reuse = ADVFS_R32(num->reuse) + 1;
-	c = advfs_v5_new_cell(t, &owner, &a->cell);
+	c = advfs_v5_new_cell(t, &owner, 0, &a->cell);
 	if (!c)
 		return -EIO;
 	a->reuse = owner.reuse;

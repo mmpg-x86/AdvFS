@@ -319,9 +319,12 @@ static bool any_busy(struct v5_sb *vs)
 {
 	uint32_t vd;
 
-	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++)
-		if (vs->vol[vd] && READ_ONCE(vs->vol[vd]->nr_busy))
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		const struct v5_vol *vol = advfs_v5_vol(vs, vd);
+
+		if (vol && READ_ONCE(vol->nr_busy))
 			return true;
+	}
 	return false;
 }
 
@@ -546,7 +549,7 @@ struct find {
  * volume is only used when nothing else is left on any of them. */
 static int64_t vol_room(const struct v5_txn *t, uint32_t vd, bool reserve)
 {
-	const struct v5_vol *vol = V5_SB(t->sb)->vol[vd];
+	const struct v5_vol *vol = advfs_v5_vol_in_use(V5_SB(t->sb), vd);
 
 	if (!vol)
 		return 0;
@@ -563,6 +566,7 @@ static uint32_t find_on(struct v5_txn *t, uint32_t vd, uint64_t goal,
 	struct v5_vol *vol = vs->vol[vd];
 	uint32_t from, len = 0, first = 0, best = 0, best_from = 0, want, look;
 	uint64_t areas, start, area, i, best_area = 0;
+	struct advfs5_extent x;
 	bool any = !goal || goal >= vol->nblk;
 
 	want = min_t(int64_t, min(f->want + f->more, bits), room);
@@ -618,6 +622,12 @@ static uint32_t find_on(struct v5_txn *t, uint32_t vd, uint64_t goal,
 	if (!len || t->err)
 		return 0;
 	*blk = area * bits + first;
+	x = (struct advfs5_extent){ .vd = vd, .blk = *blk, .len = len };
+	/* A damaged bitmap must not cost the log too */
+	if (!advfs_v5_has_blks(vs, &x)) {
+		txn_corrupt(t, "the bitmap says it is free", vd, *blk);
+		return 0;
+	}
 	if (space_change(t, vd, *blk, len, true, f->tree))
 		return 0;
 	if (any)
@@ -737,27 +747,32 @@ static uint64_t data_room(const struct v5_vol *vol)
  */
 uint32_t advfs_v5_data_vol(const struct v5_sb *vs, uint64_t file, uint64_t part)
 {
+	const struct v5_vol *vol;
 	uint64_t all = 0, n;
 	uint32_t vd;
 
 	if (vs->vol_count == 1)
 		return 1;
-	for (vd = 1; vd <= vs->sbi.max_vd_index; vd++)
-		if (vs->vol[vd])
-			all += data_room(vs->vol[vd]);
+	for (vd = 1; vd <= vs->sbi.max_vd_index; vd++) {
+		vol = advfs_v5_vol_in_use(vs, vd);
+		if (vol)
+			all += data_room(vol);
+	}
 	if (!all)
 		return 1;
 	/* 32 bits of a hash are a part of all */
 	n = mul_u64_u32_shr(all, hash_64(file + part * GOLDEN_RATIO_64, 32),
 	    32);
 	for (vd = 1; vd < vs->sbi.max_vd_index; vd++) {
-		const uint64_t here = vs->vol[vd] ? data_room(vs->vol[vd]) : 0;
+		uint64_t here;
 
+		vol = advfs_v5_vol_in_use(vs, vd);
+		here = vol ? data_room(vol) : 0;
 		if (n < here)
 			break;
 		n -= here;
 	}
-	return vs->vol[vd] ? vd : 1;
+	return advfs_v5_vol_in_use(vs, vd) ? vd : 1;
 }
 
 /* Make a block that was allocated a block of metadata, without contents */
@@ -799,7 +814,9 @@ int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
 		    blk);
 	if (space_change(t, vd, blk, len, false, false))
 		return t->err;
-	t->free += len;
+	/* One that is being removed gets no new blocks */
+	if (vol->state == ADVFS5_VOL_IN_USE)
+		t->free += len;
 	t->vol_free[vd] += len;
 	vol->next_blk = min(vol->next_blk, blk);
 	for (i = 0; meta && i < len; i++) {
@@ -1007,11 +1024,12 @@ static uint32_t cells_grow_on(const struct v5_txn *t)
 	return 1;
 }
 
-/* A new cell without records, on any volume. NULL after an error. */
+/* A new cell without records, on any volume, or on this one. NULL after an error. */
 advfs5_cell_t *advfs_v5_new_cell(struct v5_txn *t,
-    const struct advfs5_cell_owner *owner, uint64_t *addr)
+    const struct advfs5_cell_owner *owner, uint32_t only, uint64_t *addr)
 {
 	struct v5_sb *vs = V5_SB(t->sb);
+	const uint32_t last = only ? only : vs->sbi.max_vd_index;
 	const uint32_t n = advfs5_cells_per_blk(vs->blk_size);
 	struct advfs5_blk_owner cells = {};
 	struct advfs5_cell_pos at;
@@ -1020,16 +1038,17 @@ advfs5_cell_t *advfs_v5_new_cell(struct v5_txn *t,
 	uint32_t i, vd;
 	uint64_t pos;
 
-	for (vd = 1; vd <= vs->sbi.max_vd_index && !t->err; vd++)
-		if (vs->vol[vd] && find_cells(t, vs->vol[vd], &pos))
+	for (vd = only ? only : 1; vd <= last && !t->err; vd++) {
+		vol = advfs_v5_vol_in_use(vs, vd);
+		if (vol && find_cells(t, vol, &pos))
 			break;
-	if (!t->err && vd > vs->sbi.max_vd_index) {
-		t->grow_cells = cells_grow_on(t);
+	}
+	if (!t->err && vd > last) {
+		t->grow_cells = only ? only : cells_grow_on(t);
 		advfs_v5_txn_fail(t, -EAGAIN);
 	}
 	if (t->err)
 		return NULL;
-	vol = vs->vol[vd];
 	cells.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_CELLS);
 	vol->next_cell = pos;
 	first = cell_at(t, advfs5_cell_addr(vd, pos, 0), &at);

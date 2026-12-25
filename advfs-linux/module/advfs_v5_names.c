@@ -487,7 +487,7 @@ static int put_link(struct v5_txn *t, struct create *a, advfs5_cell_t *c)
 		advfs5_cell_t *next;
 
 		owner.place++;
-		next = advfs_v5_new_cell(t, &owner, &addr);
+		next = advfs_v5_new_cell(t, &owner, 0, &addr);
 		if (!next)
 			return -EIO;
 		c->next = ADVFS_W64(addr);
@@ -522,7 +522,7 @@ static int create_txn(struct v5_txn *t, void *arg)
 		.magic = ADVFS5_BLK_TREE, .fileset = vi->set->num,
 		.file = vi->file, .reuse = reuse };
 	owner = advfs_v5_file_owner(inode);
-	c = advfs_v5_new_cell(t, &owner, &vi->cell);
+	c = advfs_v5_new_cell(t, &owner, 0, &vi->cell);
 	if (!c)
 		return -EIO;
 	num->cell = ADVFS_W64(vi->cell);

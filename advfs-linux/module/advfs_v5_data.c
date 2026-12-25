@@ -562,6 +562,18 @@ static int v5_fill_hole(struct inode *inode, loff_t pos, loff_t len, bool grows)
 	return err;
 }
 
+/* NULL if the volume is not there any more. Whoever only looks where the blocks of a
+ * file are has no lock that keeps it. */
+static struct block_device *v5_bdev(struct v5_sb *vs, uint32_t vd)
+{
+	const int idx = srcu_read_lock(&vs->vol_srcu);
+	const struct v5_vol *vol = READ_ONCE(vs->vol[vd]);
+	struct block_device *bdev = vol ? vol->bdev : NULL;
+
+	srcu_read_unlock(&vs->vol_srcu, idx);
+	return bdev;
+}
+
 static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
     unsigned int flags, struct iomap *iomap, struct iomap *srcmap)
 {
@@ -569,6 +581,7 @@ static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	struct v5_inode *vi = V5_I(inode);
 	struct v5_sb *vs = V5_SB(sb);
 	loff_t size = i_size_read(inode);
+	struct block_device *bdev = NULL;
 	struct advfs5_extent x;
 	int err;
 
@@ -609,8 +622,10 @@ static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 			err = v5_fill_hole(inode, pos, length, !(flags &
 			    (IOMAP_DIRECT | IOMAP_FAULT | IOMAP_ZERO)) &&
 			    pos <= size && pos + length > size);
-		else if (!err)
+		else if (!err && (!x.vd || (bdev = v5_bdev(vs, x.vd))))
 			break;
+		/* Or the volume has gone since then, and the piece is on another
+		 * one */
 		if (err)
 			return err;
 	}
@@ -642,7 +657,7 @@ static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	 * only in memory */
 	if (flags & IOMAP_WRITE)
 		iomap->flags |= IOMAP_F_DIRTY;
-	iomap->bdev = vs->vol[x.vd]->bdev;
+	iomap->bdev = bdev;
 	iomap->addr = x.blk << vs->blk_bits;
 	return 0;
 }

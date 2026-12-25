@@ -51,6 +51,9 @@ struct v5_vol {
 	uint64_t		reserve;	/* blocks */
 	atomic64_t		free;		/* blocks */
 	uint32_t		vd;
+	uint32_t		state;		/* ADVFS5_VOL_, changed in a
+						 * transaction */
+	struct list_head	old;		/* see old_vols of v5_sb */
 	struct buffer_head	*fixed;		/* the block with the fixed cells
 						 * or its copy */
 	struct v5_map		cells;		/* of the cell file */
@@ -145,15 +148,22 @@ struct v5_sb {
 	unsigned int		trims;		/* odd: some free blocks are
 						 * busy because of that */
 	bool			unknown;	/* records in fixed cells */
-	bool			vols_change;	/* a volume is being added or
-						 * removed */
-	char			*volume_paths;
+	bool			vols_adding;	/* the table has volumes that
+						 * were not added after all */
+	struct srcu_struct	vol_srcu;	/* for looking at a volume without
+						 * a transaction */
+	struct mutex		vols_lock;	/* one change of the volumes at a
+						 * time */
+	struct list_head	old_vols;	/* Their devices are closed. As there
+						 * is no lock for vol[], somebody
+						 * can still look at them. */
+	char			*volume_paths;	/* with lock */
 	struct v5_map		set_dir;	/* directory of the filesets */
 	uint64_t		set_blks;	/* its size */
 	struct v5_map		work;		/* list of unfinished work */
 	uint64_t		work_blks;	/* its size, for writing */
 
-	struct mutex		lock;		/* for the next two */
+	struct mutex		lock;		/* for the next ones */
 	struct list_head	sets;		/* those that were mounted */
 	bool			free_known;
 	atomic64_t		free;		/* blocks */
@@ -163,6 +173,25 @@ struct v5_sb {
 	bool			stopped;	/* after a remount,ro */
 	struct workqueue_struct	*ioend_wq;	/* the same */
 };
+
+/* A volume that can have blocks of files, or NULL */
+static inline struct v5_vol *advfs_v5_vol(const struct v5_sb *vs, uint32_t vd)
+{
+	struct v5_vol *vol = READ_ONCE(vs->vol[vd]);
+
+	/* What it has was set before */
+	return vol && smp_load_acquire(&vol->state) != ADVFS5_VOL_ADDING ?
+	    vol : NULL;
+}
+
+/* The same if it gets new blocks */
+static inline struct v5_vol *advfs_v5_vol_in_use(const struct v5_sb *vs,
+    uint32_t vd)
+{
+	struct v5_vol *vol = advfs_v5_vol(vs, vd);
+
+	return vol && READ_ONCE(vol->state) == ADVFS5_VOL_IN_USE ? vol : NULL;
+}
 
 /* What is on the disk behind the end of a file, see v5_clean_tail() */
 enum v5_tail {
@@ -320,7 +349,7 @@ advfs5_cell_t *advfs_v5_txn_cell(struct v5_txn *t, uint64_t addr,
 int advfs_v5_txn_read_cell(struct v5_txn *t, uint64_t addr,
     const struct advfs5_cell_owner *owner, advfs5_cell_t *c);
 advfs5_cell_t *advfs_v5_new_cell(struct v5_txn *t,
-    const struct advfs5_cell_owner *owner, uint64_t *addr);
+    const struct advfs5_cell_owner *owner, uint32_t only, uint64_t *addr);
 int advfs_v5_free_cell(struct v5_txn *t, uint64_t addr,
     const struct advfs5_cell_owner *owner);
 int advfs_v5_new_num(struct v5_txn *t, struct v5_set *set, uint64_t *num,
@@ -365,9 +394,21 @@ static inline bool advfs_v5_down(struct super_block *sb)
 }
 
 /* advfs_v5_super.c */
+int advfs_v5_take_volume(struct super_block *sb, struct block_device *bdev,
+    struct file *file, const char *name, const advfs5_hdr_t *h, uint32_t state);
+void advfs_v5_use_volume(struct v5_sb *vs, struct v5_vol *vol);
+int advfs_v5_load_volume(struct super_block *sb, uint32_t vd, advfs5_cell_t *c);
+int advfs_v5_equal_fixed(struct super_block *sb, struct v5_vol *vol);
+int advfs_v5_check_places(struct super_block *sb, struct v5_vol *vol);
+int advfs_v5_count_free(struct super_block *sb, uint32_t vd, uint64_t *free);
+void advfs_v5_put_volume(struct super_block *sb, struct v5_vol *vol);
 struct v5_set *advfs_v5_mounted_set(struct super_block *sb, uint32_t num,
     uint32_t reuse);
 struct v5_set *advfs_v5_get_set(struct super_block *sb, uint64_t num);
+
+/* advfs_v5_volume.c */
+int advfs_v5_finish_volumes(struct super_block *sb);
+int advfs_v5_add_volume(struct super_block *sb, const char *path, uint32_t vd);
 
 /* advfs_v5_inode.c */
 /* Take over the record of a file. False if it cannot be. */
