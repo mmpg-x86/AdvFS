@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""v5-powercut.py [-n cuts] [-s seed] [-t tools] <run directory>...
+"""v5-powercut.py [-n cuts] [-s seed] [-l cuts] [-t tools] <run directory>...
 
 Cut the power at some of the writes that v5-powercut.sh has recorded.  All that
 was complete before the last flush is on the disk then.  Of the writes after it
 each sector is there or not, and a page can be destroyed.  fsck_advfs -n must
 find no error, fsck_advfs -p must leave a clean volume, and the names must be
-those after one of the operations since the last fsync."""
+those after one of the operations since the last fsync.  With -l they are only
+read at each so many cuts before the repair, too: each ls replays the log in
+memory then, which takes long with large blocks."""
 import argparse, gzip, os, pickle, random, stat, struct, subprocess, sys
 import tempfile
 from multiprocessing import Pool
@@ -80,7 +82,7 @@ def model(state):
             for p, (_, m, n, _, uid) in state.items() if p}
 
 def job(a):
-    tools, d, seed, cuts = a
+    tools, d, seed, cuts, each = a
     rnd = random.Random(seed)
     writes = load(d + "/writes")
     states, marks = pickle.load(open(d + "/states", "rb"))
@@ -97,7 +99,7 @@ def job(a):
             f.truncate()
         fd = os.open(base, os.O_RDWR)
         loose, done, nmark = [], 0, 0
-        for n in points:
+        for cut, n in enumerate(points):
             for at, data, flags in writes[done:n]:
                 if flags & MARK:
                     # dm-log-writes has marks of its own
@@ -140,7 +142,16 @@ def job(a):
             nreplay += "replayed in memory" in text
             if rc or "[" in text:
                 fail(f"fsck -n: {rc}\n{text[:1500]}")
+            before = look(db, img) if cut % each == 0 else None
+            rc, text = run(fsck, "-p", img)
+            if rc not in (0, 1):
+                fail(f"fsck -p: {rc}\n{text[:1500]}")
+            rc, text = run(fsck, "-n", img)
+            if rc or "replay" in text or "[" in text:
+                fail(f"after fsck -p: {rc}\n{text[:1500]}")
             names = look(db, img)
+            if before not in (None, names):
+                fail("other names after fsck -p")
             lo = marks[nmark - 1] if nmark else 0
             hi = marks[nmark] if nmark < len(marks) else len(states) - 1
             for k in range(lo, len(states)):
@@ -156,14 +167,6 @@ def job(a):
                 else:
                     diff = sorted(names.items() ^ want.items())[:6]
                     fail(f"names of no state from {lo}: {str(diff)[:900]}")
-            rc, text = run(fsck, "-p", img)
-            if rc not in (0, 1):
-                fail(f"fsck -p: {rc}\n{text[:1500]}")
-            rc, text = run(fsck, "-n", img)
-            if rc or "replay" in text or "[" in text:
-                fail(f"after fsck -p: {rc}\n{text[:1500]}")
-            elif look(db, img) != names:
-                fail("other names after fsck -p")
         os.close(fd)
     return d, seed, len(points), len(writes), nreplay, len(seen), bad
 
@@ -173,6 +176,7 @@ def main():
     p.add_argument("-s", type=int, default=1)
     p.add_argument("-c", type=int, default=1, help="seeds for each run")
     p.add_argument("-j", type=int, default=8)
+    p.add_argument("-l", type=int, default=1)
     p.add_argument("-t", default=os.path.dirname(os.path.realpath(__file__)) +
                    "/../../tools")
     p.add_argument("runs", nargs="+")
@@ -180,7 +184,7 @@ def main():
     nbad = 0
     with Pool(a.j) as pool:
         for d, seed, cuts, nwr, nrep, nseen, bad in pool.imap_unordered(job,
-                [(os.path.realpath(a.t), d, a.s + i, a.n) for d in a.runs
+                [(os.path.realpath(a.t), d, a.s + i, a.n, a.l) for d in a.runs
                  for i in range(a.c)]):
             print(f"{os.path.basename(d)}, seed {seed}: {cuts} cuts in {nwr} "
                   f"writes, {nrep} with a log to replay, {nseen} different "
