@@ -54,6 +54,16 @@ Each case exists as `v3-NAME` and `v4-NAME`.
 | clone     | A file set, its clone, and changes after the clone was made |
 | dirtylog  | Last changes only in the log; the volume is still mounted |
 
+Cases with other names:
+
+| Case | Contents |
+|------|----------|
+| v2-tags, v3-raised | `tags` with BMT pages of version 2, all or only page 0 raised |
+| v2-frags | `frags` with frag groups of version 0 |
+| v3-raised-frags | The same, and new groups of version 1 after the raise |
+| v2-small, v3-raised-small | The same with less in it, small with `xz` |
+| v3-half-raised | `volumes` of version 2, only the first volume raised |
+
 ## Output files
 
 `CASE.img`, or `CASE.1.img` and `CASE.2.img` for `volumes`, are the volumes.
@@ -140,5 +150,6 @@ What was different, and what was done:
 ## Not covered
 
 - Striped files.
-- Version 0 frag groups.
+- How Tru64 itself made frag groups of version 0: only the code that reads and
+  changes them is known.
 - Deleting a file that a clone still shares. `unlink()` asserts against it.
