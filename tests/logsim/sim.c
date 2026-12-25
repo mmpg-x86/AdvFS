@@ -118,13 +118,18 @@ static uint32_t rnd(uint32_t n)
 	return rnd32() % n;
 }
 
-/* For the lost zeroing, so that a seed stays the same history without it */
-static uint64_t zero_rng;
+/*
+ * What the cache of the device loses has its own random numbers, so that a seed
+ * stays the same history. One sequence is for zeroing, which was there first,
+ * and one for all other writes.
+ */
+static uint64_t loss_rng[2];
 
-static bool zero_coin(void)
+static bool loss_coin(int which)
 {
-	zero_rng = zero_rng * 6364136223846793005ULL + 1442695040888963407ULL;
-	return zero_rng >> 63;
+	loss_rng[which] = loss_rng[which] * 6364136223846793005ULL +
+	    1442695040888963407ULL;
+	return loss_rng[which] >> 63;
 }
 
 /* ------------------------------------------------------------------ */
@@ -142,56 +147,86 @@ static bool crash_now(void)
 }
 
 /*
- * Zeroing can stay in the cache of the device until the next flush. These are
- * the ranges since the last one, and what was there before.
+ * What is done stays in the cache of the device until the next flush, unless it
+ * is written with REQ_FUA. These are the writes since the last flush, to the
+ * ring or to the metadata, and what was there before.
  */
-static struct zeroed {
-	size_t off, len;
-	uint8_t *before;
-} zeroed[8];
-static int nr_zeroed;
+static struct cached_write {
+	uint8_t *at, *before;
+	size_t len;
+	int zeroing;
+} *cache;
+static int nr_cached, max_cached, nr_zeroing;
 
-static void zeroing_is_durable(void)
+static void cache_is_flushed(void)
 {
-	while (nr_zeroed)
-		free(zeroed[--nr_zeroed].before);
+	while (nr_cached)
+		free(cache[--nr_cached].before);
+	nr_zeroing = 0;
 }
 
-static void remember_zeroing(size_t off, size_t len)
+/* A durable write to the ring: what was there before cannot come back */
+static void forget(const uint8_t *at, const uint8_t *data, size_t len)
 {
-	struct zeroed *z = &zeroed[nr_zeroed++];
+	int i;
 
-	if (nr_zeroed > (int)(sizeof(zeroed) / sizeof(zeroed[0])))
-		abort();
-	z->off = off;
-	z->len = len;
-	z->before = malloc(len);
-	memcpy(z->before, ring + off, len);
+	for (i = 0; i < nr_cached; i++) {
+		const uint8_t *a = cache[i].at > at ? cache[i].at : at;
+		const uint8_t *e = cache[i].at + cache[i].len < at + len ?
+		    cache[i].at + cache[i].len : at + len;
+
+		if (a < e)
+			memcpy(cache[i].before + (a - cache[i].at),
+			    data + (a - at), e - a);
+	}
+}
+
+static void remember(void *at, size_t len, int zeroing)
+{
+	struct cached_write *w;
+
+	if (nr_cached == max_cached) {
+		max_cached = max_cached * 2 + 16;
+		cache = realloc(cache, max_cached * sizeof(*cache));
+	}
+	w = &cache[nr_cached++];
+	nr_zeroing += zeroing;
+	*w = (struct cached_write){ .at = at, .before = malloc(len),
+		.len = len, .zeroing = zeroing };
+	memcpy(w->before, at, len);
 }
 
 /*
- * A crash before the next flush: every range is lost, or there, or a part of
- * its sectors. Returns whether there was something to lose.
+ * The power is gone before the next flush: every write is lost, or there, or a
+ * part of its sectors.
  */
-static bool lose_zeroing(void)
+static void lose_cached(void)
 {
-	bool any = nr_zeroed;
-	size_t o;
+	size_t o, n;
 	int i;
 
-	for (i = nr_zeroed - 1; i >= 0; i--) {
-		bool some = zero_coin(), lost = zero_coin();
+	for (i = nr_cached - 1; i >= 0; i--) {
+		const struct cached_write *w = &cache[i];
+		int which = !w->zeroing;
+		bool some = loss_coin(which), lost = loss_coin(which);
 
-		for (o = 0; o < zeroed[i].len; o += sector_size) {
-			if (some ? zero_coin() : lost)
-				memcpy(ring + zeroed[i].off + o,
-				    zeroed[i].before + o, sector_size);
+		for (o = 0; o < w->len; o += n) {
+			n = w->len - o < (size_t)sector_size ? w->len - o :
+			    (size_t)sector_size;
+			if (some ? loss_coin(which) : lost)
+				memcpy(w->at + o, w->before + o, n);
 		}
 	}
-	if (any && verbose)
-		printf("      the zeroing before was not flushed\n");
-	zeroing_is_durable();
-	return any;
+	if (nr_cached && verbose)
+		printf("      %d writes before were not flushed, %d of them zeroing\n",
+		    nr_cached, nr_zeroing);
+	cache_is_flushed();
+}
+
+/* Whether a crash in a write that begins with a flush is in that flush */
+static bool crash_in_flush(void)
+{
+	return nr_zeroing ? loss_coin(0) : nr_cached && loss_coin(1);
 }
 
 /* A part of a write, or of zeroing if data is NULL, gets to the ring */
@@ -244,7 +279,6 @@ static size_t ring_offset(sector_t sector)
 
 int submit_bio_wait(struct bio *bio)
 {
-	const int durable = REQ_PREFLUSH | REQ_FUA;
 	size_t off = ring_offset(bio->bi_iter.bi_sector);
 	uint8_t *data;
 	int i;
@@ -256,33 +290,44 @@ int submit_bio_wait(struct bio *bio)
 		return 0;
 	}
 
-	/* Every write is durable below, which is only right with both */
-	if ((bio->op & durable) != durable) {
-		printf("FAIL write to page %zu of the log without%s%s\n",
-		    off / ADVFS_PGSZ,
-		    bio->op & REQ_PREFLUSH ? "" : " REQ_PREFLUSH",
-		    bio->op & REQ_FUA ? "" : " REQ_FUA");
-		exit(1);
-	}
-
 	if (verbose > 1)
 		printf("      write page %zu count %d lsn %x\n",
 		    off / ADVFS_PGSZ, bio->n, *(uint32_t *)bio->v[0]);
 	if (!crash_now()) {
-		for (i = 0; i < bio->n; i++)
+		if (bio->op & REQ_PREFLUSH)
+			cache_is_flushed();
+		if (!(bio->op & REQ_FUA))
+			remember(ring + off, bio->n * ADVFS_PGSZ, 0);
+		for (i = 0; i < bio->n; i++) {
+			if (bio->op & REQ_FUA)
+				forget(ring + off + i * ADVFS_PGSZ, bio->v[i],
+				    ADVFS_PGSZ);
 			memcpy(ring + off + i * ADVFS_PGSZ, bio->v[i],
 			    ADVFS_PGSZ);
-		zeroing_is_durable();
+		}
 		return 0;
 	}
 
 	if (verbose)
 		printf("      CRASH in that write: page %zu count %d lsn %x\n",
 		    off / ADVFS_PGSZ, bio->n, *(uint32_t *)bio->v[0]);
-	/* The flush comes before the write, and the crash can be in it */
-	if (nr_zeroed && zero_coin() && lose_zeroing())
-		longjmp(crashed, 1);
-	zeroing_is_durable();
+	if (bio->op & REQ_PREFLUSH) {
+		bool zeroing = nr_zeroing;
+
+		if (crash_in_flush()) {
+			/* The write has not begun. Take its random numbers. */
+			if (!zeroing) {
+				data = malloc(bio->n * ADVFS_PGSZ);
+				memcpy(data, ring + off, bio->n * ADVFS_PGSZ);
+				write_torn(off, NULL, bio->n * ADVFS_PGSZ);
+				memcpy(ring + off, data, bio->n * ADVFS_PGSZ);
+				free(data);
+			}
+			lose_cached();
+			longjmp(crashed, 1);
+		}
+		cache_is_flushed();
+	}
 	data = malloc(bio->n * ADVFS_PGSZ);
 	for (i = 0; i < bio->n; i++)
 		memcpy(data + i * ADVFS_PGSZ, bio->v[i], ADVFS_PGSZ);
@@ -290,6 +335,7 @@ int submit_bio_wait(struct bio *bio)
 	if (whole_marks && !is_new && is_mark(data))
 		memcpy(ring + off, data, SECTOR);
 	free(data);
+	lose_cached();
 	longjmp(crashed, 1);
 }
 
@@ -307,16 +353,17 @@ int blkdev_issue_zeroout(struct block_device *b, sector_t sector,
 		if (verbose)
 			printf("      CRASH in the zeroing\n");
 		write_torn(off, NULL, count * SECTOR);
-		lose_zeroing();
+		lose_cached();
 		longjmp(crashed, 1);
 	}
-	remember_zeroing(off, count * SECTOR);
+	remember(ring + off, count * SECTOR, 1);
 	memset(ring + off, 0, count * SECTOR);
 	return 0;
 }
 
 static void write_buffer(int i)
 {
+	remember(&disk[i], sizeof(disk[i]), 0);
 	disk[i] = cached[i];
 	bufs[i].dirty = false;
 }
@@ -333,16 +380,16 @@ static int vol_flush(void *ctx)
 	if (crash) {
 		if (verbose)
 			printf("      CRASH while the metadata are written\n");
-		lose_zeroing();
+		lose_cached();
 		longjmp(crashed, 1);
 	}
-	zeroing_is_durable();
+	cache_is_flushed();
 	return 0;
 }
 
 int blkdev_issue_flush(struct block_device *b)
 {
-	zeroing_is_durable();
+	cache_is_flushed();
 	return 0;
 }
 
@@ -426,7 +473,7 @@ static bool try_mount(bool new_module, int *err)
 	*err = do_mount();
 	ok = !*err && state_is_right();
 	CALL(advfs_log_destroy, &sbi);
-	zeroing_is_durable();
+	cache_is_flushed();
 
 	verbose = was_verbose;
 	is_new = was_new;
@@ -623,7 +670,8 @@ static void history(uint64_t seed)
 	rng = seed * 0x9E3779B97F4A7C15ULL + 12345;
 	for (m = 0; m < 5; m++)
 		rnd(1);
-	zero_rng = rng;
+	loss_rng[0] = rng;
+	loss_rng[1] = ~rng;
 	nr_pages = sizes[rnd(6)];
 	sector_size = rnd(3) ? SECTOR : 4096;
 	ring = calloc(nr_pages, ADVFS_PGSZ);
@@ -694,15 +742,15 @@ static void history(uint64_t seed)
 
 		if (work())
 			unmount();
-		else
-			lose_zeroing();
+		/* Also right after an unmount */
+		lose_cached();
 		CALL(advfs_log_destroy, &sbi);
 		if (nr_errors) {
 			failure(seed, m, is_new, first_error);
 			break;
 		}
 	}
-	zeroing_is_durable();
+	cache_is_flushed();
 	free(ring);
 }
 
