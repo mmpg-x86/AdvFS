@@ -71,6 +71,12 @@ advfs5_fix_cells(advfs5_fix_t *fix, const advfs5_change_t c[2], uint32_t size)
 }
 
 bool
+advfs5_fix_first(advfs5_fix_t *fix, const advfs5_change_t *c, uint32_t size)
+{
+	return add(&fix->first, &fix->nfirst, c, size);
+}
+
+bool
 advfs5_fix_sum(advfs5_fix_t *fix, const advfs5_change_t *c, uint32_t size)
 {
 	return add(&fix->sum, &fix->nsum, c, size);
@@ -83,11 +89,14 @@ advfs5_fix_free(advfs5_fix_t *fix)
 
 	for (i = 0; i < fix->ncells; i++)
 		free(fix->cells[i].data);
+	for (i = 0; i < fix->nfirst; i++)
+		free(fix->first[i].data);
 	for (i = 0; i < fix->narea; i++)
 		free(fix->area[i].bits.data);
 	for (i = 0; i < fix->nsum; i++)
 		free(fix->sum[i].data);
 	free(fix->cells);
+	free(fix->first);
 	free(fix->area);
 	free(fix->sum);
 	memset(fix, 0, sizeof(*fix));
@@ -130,13 +139,29 @@ commit_areas(advfs5_jrnl_t *j, const advfs5_fix_t *fix, size_t i,
 	return *rc == ADVFS_E_OK ? n : 0;
 }
 
+/* Blocks that do not depend on each other, max in one commit */
+static int
+commit_list(advfs5_jrnl_t *j, const advfs5_change_t *c, size_t len,
+    uint32_t max)
+{
+	int rc = ADVFS_E_OK;
+	uint32_t n;
+	size_t i;
+
+	for (i = 0; rc == ADVFS_E_OK && i < len; i += n) {
+		n = len - i < max ? (uint32_t)(len - i) : max;
+		rc = advfs5_jrnl_commit(j, &c[i], n);
+	}
+	return rc;
+}
+
 int
 advfs5_fix_write(const advfs5_fix_t *fix, const advfs5_dev_t *vol,
     uint32_t nvol)
 {
 	advfs5_change_t *c;
 	advfs5_jrnl_t j;
-	uint32_t max, n;
+	uint32_t max;
 	size_t i;
 	int rc;
 
@@ -152,14 +177,14 @@ advfs5_fix_write(const advfs5_fix_t *fix, const advfs5_dev_t *vol,
 	else
 		rc = advfs5_jrnl_begin(&j);
 	/* Both of a pair at once: they have to be equal */
-	for (i = 0; rc == ADVFS_E_OK && i + 1U < fix->ncells; i += 2U)
-		rc = advfs5_jrnl_commit(&j, &fix->cells[i], 2);
+	if (rc == ADVFS_E_OK)
+		rc = commit_list(&j, fix->cells, fix->ncells, 2);
+	if (rc == ADVFS_E_OK)
+		rc = commit_list(&j, fix->first, fix->nfirst, max);
 	for (i = 0; rc == ADVFS_E_OK && i < fix->narea; )
 		i += commit_areas(&j, fix, i, c, max, &rc);
-	for (i = 0; rc == ADVFS_E_OK && i < fix->nsum; i += n) {
-		n = fix->nsum - i < max ? (uint32_t)(fix->nsum - i) : max;
-		rc = advfs5_jrnl_commit(&j, &fix->sum[i], n);
-	}
+	if (rc == ADVFS_E_OK)
+		rc = commit_list(&j, fix->sum, fix->nsum, max);
 	if (rc == ADVFS_E_OK)
 		rc = advfs5_jrnl_end(&j);
 	free(c);

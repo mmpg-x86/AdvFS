@@ -93,13 +93,14 @@ err(struct check *ck, const char *fmt, ...)
 	va_end(ap);
 }
 
-/* An error that a copy makes good */
+/* An error that does not matter for the rest of the check, as it is known what
+ * has to be there */
 static void
-copied(struct check *ck, const char *fmt, ...)
+fixable(struct check *ck, const char *fmt, ...)
 {
 	va_list ap;
 
-	ck->res->ncopy++;
+	ck->res->nfix++;
 	va_start(ap, fmt);
 	say(ck, "[ERR]", fmt, ap);
 	va_end(ap);
@@ -1176,14 +1177,14 @@ static void
 wrong_end(struct check *ck, struct wrong *w, uint32_t vd, uint64_t to)
 {
 	if (w->kind == 1)
-		err(ck, "volume %u: blocks %" PRIu64 "-%" PRIu64 " are in use, "
-		    "but marked free", vd, w->from, to - 1U);
+		fixable(ck, "volume %u: blocks %" PRIu64 "-%" PRIu64 " are in "
+		    "use, but marked free", vd, w->from, to - 1U);
 	else if (w->kind == 2 && !ck->res->missing && !ck->res->newer)
 		leak(ck, "volume %u: blocks %" PRIu64 "-%" PRIu64 " are "
 		    "marked as used, but nothing uses them", vd, w->from,
 		    to - 1U);
 	else if (w->kind == 3)
-		err(ck, "volume %u: blocks behind its end are marked free",
+		fixable(ck, "volume %u: blocks behind its end are marked free",
 		    vd);
 	w->kind = 0;
 }
@@ -1215,18 +1216,93 @@ compare_bits(struct check *ck, struct wrong *w, uint32_t vd, uint64_t first,
 	}
 }
 
-/* Block n of a level of the summary, in buf, or false */
+/* The block of a metadata file, for a change.  It can be on any volume, and has
+ * volume 0 if there is none that can be read. */
+static advfs5_change_t
+change(const advfs5_map_t *map, uint64_t pos, uint8_t *data)
+{
+	advfs5_change_t c = { 0, 0, data };
+	struct advfs5_extent x;
+
+	if (advfs5_map_find(map, pos, &x) && !x.unwritten) {
+		c.vd = x.vd;
+		c.blk = x.blk + pos - x.off;
+	}
+	return c;
+}
+
+/* Block n of the bitmap as it should be.  True if it was not. */
 static bool
-sum_block(struct check *ck, const advfs5_map_t *map, uint32_t vd,
-    uint32_t level, uint64_t n, uint8_t *buf, const char *who)
+fix_bits(const struct check *ck, uint32_t vd, uint64_t n, uint8_t *bits)
+{
+	const uint64_t first = n * ck->bits;
+	bool changed = false;
+	uint64_t b;
+	uint32_t i;
+	uint8_t want;
+
+	for (i = 0; i < ck->bits / 8U; i++) {
+		b = first + i * 8ULL;
+		/* Those behind the end are marked as used */
+		want = b < ck->size[vd] ? ck->used[vd][b / 8U] : 0xffU;
+		if (b < ck->size[vd] && ck->size[vd] - b < 8U)
+			want |= (uint8_t)(0xffU << (ck->size[vd] - b));
+		changed = changed || bits[i] != want;
+		bits[i] = want;
+	}
+	return changed;
+}
+
+enum got {
+	GOT_IT,
+	GOT_NEW,	/* it is damaged, and buf has a new one with zeros */
+	GOT_ERROR
+};
+
+/* Block pos of the bitmap or the summary, which is the fixed file n.  What has
+ * to be in them is known at the end, so damage is no error for the rest of the
+ * check.  It is only told with who. */
+static enum got
+space_block(struct check *ck, const advfs5_map_t *map, uint32_t vd, uint32_t n,
+    uint64_t pos, uint8_t *buf, const char *who)
 {
 	const struct advfs5_blk_owner owner = {
-		.magic = ADVFS5_BLK_SUMMARY,
-		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_SUMMARY),
-		.pos = ADVFS5_SUM_BLK(level) + n,
+		.magic = n == ADVFS5_FIXED_BITMAP ? ADVFS5_BLK_BITMAP :
+		    ADVFS5_BLK_SUMMARY,
+		.file = ADVFS5_FIXED_FILE(vd, n),
+		.pos = pos,
 	};
+	const int rc = advfs5_fs_block(&ck->fs, map, &owner, buf);
+	const advfs5_change_t c = change(map, pos, buf);
 
-	return fine(ck, advfs5_fs_block(&ck->fs, map, &owner, buf), who);
+	if (rc == ADVFS_E_OK)
+		return GOT_IT;
+	if (rc != ADVFS_E_CORRUPT || c.vd == 0 || ck->fs.vol[c.vd] == NULL) {
+		(void)fine(ck, rc, who != NULL ? who : "free space");
+		return GOT_ERROR;
+	}
+	if (who != NULL)
+		fixable(ck, "%s: %s", who, ck->fs.why);
+	advfs5_blk_init(buf, ck->fs.blk_size, ck->fs.vol[c.vd]->h->meta_uuid,
+	    advfs5_addr(c.vd, c.blk), &owner);
+	return GOT_NEW;
+}
+
+/* Block i of the bitmap in ck->buf, and its entry for the summary */
+static enum got
+bits_block(struct check *ck, const advfs5_map_t *map, uint32_t vd, uint64_t i,
+    advfs5_area_t *a, const char *who)
+{
+	const enum got got = space_block(ck, map, vd, ADVFS5_FIXED_BITMAP, i,
+	    ck->buf, who);
+
+	if (got == GOT_NEW)
+		(void)fix_bits(ck, vd, i, ck->buf + sizeof(advfs5_blk_t));
+	if (got != GOT_ERROR)
+		area_of(ck->buf + sizeof(advfs5_blk_t), ck->bits, a);
+	if (got != GOT_ERROR && ck->trees[vd][i])
+		a->flags = ADVFS_W32(ADVFS5_AREA_TREES);
+	return got;
 }
 
 static void
@@ -1243,10 +1319,6 @@ static void
 check_bitmap(struct check *ck, uint32_t vd, const advfs5_map_t *map,
     const advfs5_map_t *summary, struct sums *s, const char *who)
 {
-	struct advfs5_blk_owner owner = {
-		.magic = ADVFS5_BLK_BITMAP,
-		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_BITMAP),
-	};
 	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
 	    sizeof(advfs5_area_t));
 	const advfs5_area_t *have = NULL;
@@ -1262,27 +1334,25 @@ check_bitmap(struct check *ck, uint32_t vd, const advfs5_map_t *map,
 	}
 	for (i = 0; i < map->end; i++) {
 		if (summary != NULL && i % per == 0)
-			have = sum_block(ck, summary, vd, 0, i / per, buf,
-			    who) ? (const void *)(buf + sizeof(advfs5_blk_t)) :
-			    NULL;
-		owner.pos = i;
-		if (!fine(ck, advfs5_fs_block(&ck->fs, map, &owner, ck->buf),
-		    who)) {
+			have = space_block(ck, summary, vd,
+			    ADVFS5_FIXED_SUMMARY, ADVFS5_SUM_BLK(0) + i / per,
+			    buf, who) == GOT_IT ? (const void *)(buf +
+			    sizeof(advfs5_blk_t)) : NULL;
+		if (bits_block(ck, map, vd, i, &a, who) == GOT_ERROR) {
 			wrong_end(ck, &w, vd, i * ck->bits);
 			continue;
 		}
 		compare_bits(ck, &w, vd, i * ck->bits, ck->buf +
 		    sizeof(advfs5_blk_t));
-		area_of(ck->buf + sizeof(advfs5_blk_t), ck->bits, &a);
-		flags = have != NULL ? ADVFS_R32(have[i % per].flags) : 0;
+		flags = ADVFS_R32(have != NULL ? have[i % per].flags : a.flags);
 		if (have != NULL && memcmp(&a, &have[i % per],
 		    offsetof(advfs5_area_t, flags)) != 0)
-			err(ck, "%s: the entry for area %" PRIu64 " does not "
-			    "agree with the bitmap", who, i);
+			fixable(ck, "%s: the entry for area %" PRIu64 " does "
+			    "not agree with the bitmap", who, i);
 		if (have != NULL && !(flags & ADVFS5_AREA_TREES) &&
 		    ck->trees[vd][i])
-			err(ck, "%s: area %" PRIu64 " has blocks of trees, but "
-			    "no mark for that", who, i);
+			fixable(ck, "%s: area %" PRIu64 " has blocks of trees, "
+			    "but no mark for that", who, i);
 		add_sum(&s->sum[i / per], ADVFS_R32(a.free),
 		    ADVFS_R32(a.longest), flags);
 	}
@@ -1291,43 +1361,66 @@ check_bitmap(struct check *ck, uint32_t vd, const advfs5_map_t *map,
 	free(buf);
 }
 
+/* The levels with n areas */
+static uint32_t
+nr_levels(const struct check *ck, uint64_t n)
+{
+	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
+	    sizeof(advfs5_areas_t));
+	uint32_t levels = 1;
+
+	n = (n + advfs5_per_blk(ck->fs.blk_size, sizeof(advfs5_area_t)) - 1U) /
+	    advfs5_per_blk(ck->fs.blk_size, sizeof(advfs5_area_t));
+	for (; n > 1U; n = (n + per - 1U) / per)
+		levels++;
+	return levels;
+}
+
+static bool
+right_header(const struct check *ck, const advfs5_summary_t *h, uint64_t areas)
+{
+	return ADVFS_R32(h->version) == ADVFS5_SUM_VERSION &&
+	    h->levels == nr_levels(ck, areas) && ADVFS_R64(h->count) == areas;
+}
+
 /* The levels above level 0.  They are only hints. */
 static void
 check_levels(struct check *ck, uint32_t vd, const advfs5_map_t *map,
     struct sums *s, uint64_t areas, const char *who)
 {
-	const struct advfs5_blk_owner owner = {
-		.magic = ADVFS5_BLK_SUMMARY,
-		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_SUMMARY),
-	};
 	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
 	    sizeof(advfs5_areas_t));
+	const uint32_t levels = nr_levels(ck, areas);
 	const uint8_t *p = ck->buf + sizeof(advfs5_blk_t);
 	const advfs5_areas_t *a = (const void *)p;
 	const advfs5_summary_t *h = (const void *)p;
-	uint32_t levels = 1, l;
 	advfs5_areas_t sum;
 	uint64_t i, k, n;
+	enum got got;
+	uint32_t l;
 
-	for (n = s->n; n > 1U; n = (n + per - 1U) / per)
-		levels++;
-	if (!fine(ck, advfs5_fs_block(&ck->fs, map, &owner, ck->buf), who))
+	got = space_block(ck, map, vd, ADVFS5_FIXED_SUMMARY, 0, ck->buf, who);
+	if (got == GOT_ERROR)
 		return;
-	if (ADVFS_R32(h->version) != ADVFS5_SUM_VERSION ||
-	    h->levels != levels || ADVFS_R64(h->count) != areas) {
-		err(ck, "%s: wrong header: %u levels and %" PRIu64 " areas",
-		    who, h->levels, ADVFS_R64(h->count));
+	if (got == GOT_IT && ADVFS_R32(h->version) > ADVFS5_SUM_VERSION) {
+		err(ck, "%s: version %" PRIu32 " is not known here", who,
+		    ADVFS_R32(h->version));
 		return;
 	}
+	if (got == GOT_IT && !right_header(ck, h, areas))
+		fixable(ck, "%s: wrong header: %u levels and %" PRIu64
+		    " areas", who, h->levels, ADVFS_R64(h->count));
 	for (l = 1; l < levels; l++, s->n = n) {
 		n = (s->n + per - 1U) / per;
 		for (i = 0; i < n; i++) {
 			memset(&sum, 0, sizeof(sum));
-			if (!sum_block(ck, map, vd, l, i, ck->buf, who))
+			got = space_block(ck, map, vd, ADVFS5_FIXED_SUMMARY,
+			    ADVFS5_SUM_BLK(l) + i, ck->buf, who);
+			if (got == GOT_ERROR)
 				return;
 			for (k = 0; k < per && i * per + k < s->n; k++) {
-				if (memcmp(&a[k], &s->sum[i * per + k],
-				    sizeof(*a)) != 0)
+				if (got == GOT_IT && memcmp(&a[k],
+				    &s->sum[i * per + k], sizeof(*a)) != 0)
 					old(ck, "%s: entry %" PRIu64 " of "
 					    "level %u", who, i * per + k, l);
 				add_sum(&sum,
@@ -1369,41 +1462,29 @@ check_space(struct check *ck, uint32_t vd, const advfs5_map_t *bitmap,
 	free(s.sum);
 }
 
-/* The block of a metadata file, for a change.  It can be on any volume. */
-static advfs5_change_t
-change(const advfs5_map_t *map, uint64_t pos, uint8_t *data)
-{
-	advfs5_change_t c = { 0, 0, data };
-	struct advfs5_extent x;
-
-	if (advfs5_map_find(map, pos, &x)) {
-		c.vd = x.vd;
-		c.blk = x.blk + pos - x.off;
-	}
-	return c;
-}
-
-/* Clear the bits of leaks in block n of the bitmap.  True if there were any. */
+/* Block n of level 0 of the summary in buf.  A new one gets what the bitmap has
+ * now, and is written before that changes. */
 static bool
-fix_bits(const struct check *ck, uint32_t vd, uint64_t n, uint8_t *bits)
+fix_level0(struct check *ck, uint32_t vd, const advfs5_map_t *map,
+    const advfs5_map_t *summary, uint64_t n, uint8_t *buf)
 {
-	const uint64_t first = n * ck->bits;
-	bool changed = false;
-	uint64_t b;
-	uint32_t i;
-	uint8_t want;
+	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
+	    sizeof(advfs5_area_t));
+	advfs5_area_t *a = (void *)(buf + sizeof(advfs5_blk_t));
+	const enum got got = space_block(ck, summary, vd, ADVFS5_FIXED_SUMMARY,
+	    ADVFS5_SUM_BLK(0) + n, buf, NULL);
+	advfs5_change_t c;
+	uint32_t k;
 
-	for (i = 0; i < ck->bits / 8U; i++) {
-		b = first + i * 8ULL;
-		if (b >= ck->size[vd])
-			break;
-		want = ck->used[vd][b / 8U];
-		if (ck->size[vd] - b < 8U)
-			want |= (uint8_t)(0xffU << (ck->size[vd] - b));
-		changed = changed || bits[i] != want;
-		bits[i] = want;
+	if (got != GOT_NEW)
+		return got == GOT_IT;
+	for (k = 0; k < per && n * per + k < map->end; k++) {
+		if (bits_block(ck, map, vd, n * per + k, &a[k], NULL) ==
+		    GOT_ERROR)
+			return false;
 	}
-	return changed;
+	c = change(summary, ADVFS5_SUM_BLK(0) + n, buf);
+	return advfs5_fix_first(ck->fix, &c, ck->fs.blk_size);
 }
 
 /* The bitmap with level 0 of the summary, and the sums for the next one */
@@ -1411,10 +1492,6 @@ static bool
 fix_bitmap(struct check *ck, uint32_t vd, const advfs5_map_t *map,
     const advfs5_map_t *summary, struct sums *s)
 {
-	struct advfs5_blk_owner owner = {
-		.magic = ADVFS5_BLK_BITMAP,
-		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_BITMAP),
-	};
 	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
 	    sizeof(advfs5_area_t));
 	uint8_t *buf = malloc(ck->fs.blk_size);
@@ -1422,23 +1499,25 @@ fix_bitmap(struct check *ck, uint32_t vd, const advfs5_map_t *map,
 	struct advfs5_fix_area a;
 	advfs5_change_t c;
 	bool ok = buf != NULL;
+	enum got got;
 	uint64_t i;
 
 	have = (const void *)(buf + (ok ? sizeof(advfs5_blk_t) : 0));
 	for (i = 0; ok && i < map->end; i++) {
 		if (i % per == 0)
-			ok = sum_block(ck, summary, vd, 0, i / per, buf,
-			    "summary");
-		owner.pos = i;
-		ok = ok && fine(ck, advfs5_fs_block(&ck->fs, map, &owner,
-		    ck->buf), "bitmap");
+			ok = fix_level0(ck, vd, map, summary, i / per, buf);
+		got = ok ? bits_block(ck, map, vd, i, &a.sum, NULL) : GOT_ERROR;
+		ok = got != GOT_ERROR;
 		if (!ok)
 			break;
-		a.sum = have[i % per];
-		if (fix_bits(ck, vd, i, ck->buf + sizeof(advfs5_blk_t))) {
-			area_of(ck->buf + sizeof(advfs5_blk_t), ck->bits,
-			    &a.sum);
-			a.sum.flags = have[i % per].flags;
+		if (fix_bits(ck, vd, i, ck->buf + sizeof(advfs5_blk_t)))
+			got = GOT_NEW;
+		area_of(ck->buf + sizeof(advfs5_blk_t), ck->bits, &a.sum);
+		a.sum.flags = have[i % per].flags;
+		if (ck->trees[vd][i])
+			a.sum.flags |= ADVFS_W32(ADVFS5_AREA_TREES);
+		if (got == GOT_NEW || memcmp(&a.sum, &have[i % per],
+		    sizeof(a.sum)) != 0) {
 			a.bits = change(map, i, ck->buf);
 			a.entry = (uint32_t)(i % per);
 			c = change(summary, ADVFS5_SUM_BLK(0) + i / per, NULL);
@@ -1456,24 +1535,39 @@ fix_bitmap(struct check *ck, uint32_t vd, const advfs5_map_t *map,
 
 static bool
 fix_levels(struct check *ck, uint32_t vd, const advfs5_map_t *map,
-    struct sums *s)
+    struct sums *s, uint64_t areas)
 {
 	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
 	    sizeof(advfs5_areas_t));
-	advfs5_areas_t *a = (void *)(ck->buf + sizeof(advfs5_blk_t));
+	advfs5_summary_t *h = (void *)(ck->buf + sizeof(advfs5_blk_t));
+	advfs5_areas_t *a = (void *)h;
 	advfs5_areas_t sum, *new_sum;
 	advfs5_change_t c;
 	uint64_t i, k, n;
 	uint32_t l;
 	bool changed;
+	enum got got;
 
+	got = space_block(ck, map, vd, ADVFS5_FIXED_SUMMARY, 0, ck->buf, NULL);
+	if (got == GOT_ERROR)
+		return false;
+	if (got == GOT_NEW || !right_header(ck, h, areas)) {
+		h->version = ADVFS_W32(ADVFS5_SUM_VERSION);
+		h->levels = (uint8_t)nr_levels(ck, areas);
+		h->count = ADVFS_W64(areas);
+		c = change(map, 0, ck->buf);
+		if (!advfs5_fix_sum(ck->fix, &c, ck->fs.blk_size))
+			return false;
+	}
 	for (l = 1; s->n > 1U; l++, s->n = n) {
 		n = (s->n + per - 1U) / per;
 		for (i = 0; i < n; i++) {
-			if (!sum_block(ck, map, vd, l, i, ck->buf, "summary"))
+			got = space_block(ck, map, vd, ADVFS5_FIXED_SUMMARY,
+			    ADVFS5_SUM_BLK(l) + i, ck->buf, NULL);
+			if (got == GOT_ERROR)
 				return false;
 			memset(&sum, 0, sizeof(sum));
-			changed = false;
+			changed = got == GOT_NEW;
 			for (k = 0; k < per && i * per + k < s->n; k++) {
 				new_sum = &s->sum[i * per + k];
 				changed = changed || memcmp(&a[k], new_sum,
@@ -1501,8 +1595,8 @@ fix_space(struct check *ck, uint32_t vd, const advfs5_map_t *bitmap,
 	struct sums s = { calloc((size_t)bitmap->end, sizeof(*s.sum)), 0 };
 
 	if ((s.sum == NULL || !fix_bitmap(ck, vd, bitmap, summary, &s) ||
-	    !fix_levels(ck, vd, summary, &s)) && ck->rc == ADVFS_E_OK &&
-	    ck->res->nerr == 0)
+	    !fix_levels(ck, vd, summary, &s, bitmap->end)) &&
+	    ck->rc == ADVFS_E_OK && ck->res->nerr == 0)
 		ck->rc = ADVFS_E_NOMEM;
 	free(s.sum);
 }
@@ -1525,7 +1619,7 @@ one_copy(struct check *ck, uint32_t vd, uint64_t blk, const char *why,
 	uint8_t *data;
 	uint32_t i;
 
-	copied(ck, "fixed cells of volume %u: %s, but block %" PRIu64 " has "
+	fixable(ck, "fixed cells of volume %u: %s, but block %" PRIu64 " has "
 	    "them, too", vd, why, at[blk == at[0]]);
 	if (ck->fix == NULL)
 		return;
@@ -1840,8 +1934,8 @@ check_all(struct check *ck, uint8_t *fixed[])
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		if (ck->fix != NULL && ck->rc == ADVFS_E_OK &&
 		    ck->res->nerr == 0 && !ck->res->missing &&
-		    !ck->res->newer && ck->res->nleak + ck->res->nold > 0 &&
-		    fixed[vd] != NULL)
+		    !ck->res->newer && ck->res->nfix + ck->res->nleak +
+		    ck->res->nold > 0 && fixed[vd] != NULL)
 			fix_space(ck, vd, &bitmap[vd], &sum[vd]);
 		advfs5_map_free(&bitmap[vd]);
 		advfs5_map_free(&sum[vd]);

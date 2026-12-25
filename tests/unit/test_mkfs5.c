@@ -129,7 +129,7 @@ good(int line)
 {
 	const int rc = check();
 
-	if (rc == ADVFS_E_OK && out[0] == '\0' && res.nerr + res.ncopy +
+	if (rc == ADVFS_E_OK && out[0] == '\0' && res.nerr + res.nfix +
 	    res.nleak + res.nold == 0)
 		return;
 	printf("FAIL: line %d: blocks of %u: check gives %d:\n%s\n", line, bs,
@@ -1172,7 +1172,7 @@ damage(void)
 	for (i = 0; i < sizeof(damages) / sizeof(damages[0]); i++) {
 		damages[i].make();
 		rc = check();
-		if (rc != ADVFS_E_OK || res.nerr + res.ncopy + res.nleak == 0 ||
+		if (rc != ADVFS_E_OK || res.nerr + res.nfix + res.nleak == 0 ||
 		    strstr(out, damages[i].text) == NULL) {
 			printf("FAIL: blocks of %u, damage %zu, \"%s\" is not "
 			    "found (%d):\n%s\n", bs, i, damages[i].text, rc,
@@ -1563,7 +1563,7 @@ fsck(void)
 		keep(bad, false);
 		refused(__LINE__, "-n", 4, "wrong checksum, but block", bad);
 		CHECK(strstr(out, "NOT CLEAN: 1 errors, 0 leaks; \"fsck_advfs "
-		    "-p\" writes the cells again\n") != NULL);
+		    "-p\" repairs that\n") != NULL);
 		CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0);
 		CHECK(run(ADVFSDB_PATH, "", "verify") == 1);
 		h = hdr;
@@ -1772,7 +1772,7 @@ power_cut(int line, uint32_t n, const int to[2], int64_t fd1, const char *two,
 			write_some(to[wr[i].fd != fd1], &wr[i], false);
 	}
 	if (two[0] != '\0' ? run(FSCK_PATH, "-n", two) != 0 :
-	    check() != ADVFS_E_OK || res.nerr + res.ncopy != 0) {
+	    check() != ADVFS_E_OK || res.nerr + res.nfix != 0) {
 		printf("FAIL: line %d: blocks of %u, before write %u:\n%s\n",
 		    line, bs, n, out);
 		nfail++;
@@ -1856,6 +1856,103 @@ lost_writes(int line, const char *args, const char *tiny, const char *two,
 	return nflush;
 }
 
+/* Destroy a part of block blk */
+static void
+half(uint64_t blk)
+{
+	CHECK(pwrite(fd, "half", 4, (off_t)(blk * bs + 200U)) == 4);
+}
+
+/* Damage of the free space.  Each of them is only known by the others. */
+static void
+spoil_space(uint32_t what)
+{
+	advfs5_summary_t *h;
+	advfs5_area_t *a;
+
+	if (what & 1U)
+		set_bits(new, 2, false, 0);
+	if (what & 2U)
+		set_bits(new + B_FREE, 3, true, 0);
+	if (what & 4U) {
+		a = get(summary + 1U);
+		a->longest = ADVFS_W32(7);
+		a->flags = 0;
+		put(summary + 1U, a);
+	}
+	if (what & 8U)
+		half(bitmap);
+	if (what & 16U)
+		half(summary + 1U);
+	if (what & 32U) {
+		h = get(summary);
+		h->levels = 3;
+		h->count = ADVFS_W64(1000ULL);
+		put(summary, h);
+	}
+	if (what & 64U)
+		half(summary);
+	if (what & 128U)
+		half(ADVFS_R64(hdr.meta_blk));
+}
+
+static void
+space(void)
+{
+	advfs5_summary_t *h;
+	char cmd[1024];
+	uint32_t i, k;
+	int rc;
+
+	/* All but the ones with a leak and nothing else are errors */
+	for (i = 1; i < 256U; i++) {
+		if (i == 2U || (i > 8U && (i * 7U) % 5U != 0))
+			continue;
+		spoil_space(i);
+		CHECK(run(ADVFSDB_PATH, "", "cat /tiny") == 0);
+		FSCK("-n", 4, "\"fsck_advfs -p\" repairs that\n");
+		FSCK("-p", 1, "CLEAN: repaired\n");
+		CHECK((strstr(out, "or its summary was repaired") != NULL) ==
+		    ((i & 125U) != 0));
+		good(__LINE__);
+	}
+	/* A power cut at each write.  Another run does the rest. */
+	for (k = 1; bs == 4096U && k < 60U; k++) {
+		spoil_space(1U | 2U | 8U | 16U | 64U | 128U);
+		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
+		    FAULT_PATH, k, FSCK_PATH);
+		rc = run(cmd, "-p", "");
+		CHECK(rc == 99 || rc == 1);
+		CHECK(check() == ADVFS_E_OK && res.nerr == 0);
+		if (rc == 1)
+			break;
+		CHECK(run(FSCK_PATH, "-p", "") <= 1);
+		good(__LINE__);
+	}
+	CHECK(bs != 4096U || (k > 10U && k < 60U));
+	/* What a newer program has made */
+	h = get(summary);
+	h->version = ADVFS_W32(2);
+	put(summary, h);
+	spoil_space(1);
+	FSCK("-p", 4, "version 2 is not known here");
+	CHECK(strstr(out, "nothing was written") != NULL);
+	h = get(summary);
+	h->version = ADVFS_W32(1);
+	put(summary, h);
+	FSCK("-p", 1, "CLEAN: repaired\n");
+	good(__LINE__);
+	/* New blocks would not be read */
+	IN_FIXED(ADVFS5_FIXED_SUMMARY, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[0].at ^= ADVFS_W64(ADVFS5_EXT_UNWRITTEN));
+	FSCK("-n", 4, "is missing");
+	CHECK(strstr(out, "repairs that") == NULL);
+	FSCK("-p", 4, "nothing was written");
+	IN_FIXED(ADVFS5_FIXED_SUMMARY, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[0].at ^= ADVFS_W64(ADVFS5_EXT_UNWRITTEN));
+	good(__LINE__);
+}
+
 /* Is a volume with leaks right, but for them? */
 static bool
 only_leaks(void)
@@ -1886,6 +1983,19 @@ many_leaks(uint32_t kib, uint64_t size, uint32_t step, bool cut)
 	good(__LINE__);
 	FSCK("-p", 0, "CLEAN\n");
 	CHECK(run(REPLAY_PATH, "", "verify") == 0);
+
+	/* The first block of level 1 is behind those of level 0 */
+	k = (uint32_t)((size / bs + advfs5_group_blks(bs) - 1U) /
+	    advfs5_group_blks(bs));
+	k = (k + advfs5_per_blk(bs, sizeof(advfs5_area_t)) - 1U) /
+	    advfs5_per_blk(bs, sizeof(advfs5_area_t));
+	if (k > 1U) {
+		half(summary + 1U + k);
+		half(summary + k);
+		FSCK("-n", 4, "NOT CLEAN: 2 errors, 0 leaks");
+		FSCK("-p", 1, "The bitmap or its summary was repaired.\n");
+		good(__LINE__);
+	}
 
 	/* A commit of each size */
 	for (k = 1; cut && k < 70U; k++) {
@@ -2329,6 +2439,7 @@ main(void)
 		headers();
 		show();
 		fsck();
+		space();
 		log_tiny("order");
 		leaked();
 		spoil(ADVFS5_HDR_NEAR_POS);

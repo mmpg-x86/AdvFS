@@ -16,8 +16,9 @@
 
 typedef struct advfs5_check_res {
 	uint64_t	 nerr;		/* what is wrong */
-	uint64_t	 ncopy;		/* fixed cells that are damaged in one
-					 * of their two places */
+	uint64_t	 nfix;		/* errors in the fixed cells, bitmap and
+					 * summary that leave no doubt what has
+					 * to be there */
 	uint64_t	 nleak;		/* areas in use that nothing owns */
 	uint64_t	 nold;		/* sums of the free space that are only
 					 * hints, and wrong */
@@ -40,9 +41,10 @@ int advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
     advfs5_check_res_t *res);
 
 /*
- * The same, and what writes damaged fixed cells again, frees all leaks and
- * corrects the sums goes to *fix, which the caller frees.  It stays empty if there is any error, or if something is
- * missing or not known: what looks like a leak can belong to it.
+ * The same, and what repairs those errors, frees all leaks and corrects the
+ * sums goes to *fix, which the caller frees.  It stays empty if there is any
+ * other error, or if something is missing or not known: what looks like a leak
+ * can belong to it.
  */
 int advfs5_check_fix(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
     advfs5_check_res_t *res, advfs5_fix_t *fix);
