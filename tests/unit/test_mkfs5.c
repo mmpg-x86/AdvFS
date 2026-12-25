@@ -3599,19 +3599,20 @@ lost_log(void)
 	FSCK("-y", 1, "CLEAN: repaired\n");
 	good(__LINE__);
 	/* Only one of the two blocks with the fixed cells got to its place */
-	for (i = 0; i < 2U; i++) {
+	for (i = 0; i < 3U; i++) {
 		log_tiny("HELLO");
 		c = get(cells + 1U);
 		f = find(&c[ADVFS5_FIXED_BITMAP], ADVFS5_CR_FILE);
 		f->change = ADVFS_W64(77ULL + i);
 		put_seq(i == 0 ? cells + 1U : ADVFS_R64(hdr.meta_copy), c,
-		    3000U + 1000U * i);
+		    i == 2U ? 1ULL << 40 : 3000U + 1000U * i);
 		spoil_log(1);
-		FSCK("-y", 1, "CLEAN: repaired\n");
+		FSCK("-y", 1, i == 2U ? "1 blocks are newer on the disk, but "
+		    "belong" : "CLEAN: repaired\n");
 		good(__LINE__);
 		c = get(cells + 1U);
 		f = find(&c[ADVFS5_FIXED_BITMAP], ADVFS5_CR_FILE);
-		CHECK(ADVFS_R64(f->change) == 77U + i);
+		CHECK((ADVFS_R64(f->change) == 77U + i) == (i < 2U));
 	}
 	/* Another error: nothing is written */
 	log_tiny("hello");

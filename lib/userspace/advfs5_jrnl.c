@@ -279,23 +279,30 @@ same_owner(const uint8_t *a, const uint8_t *b)
 	    x->file == y->file && x->reuse == y->reuse && x->pos == y->pos;
 }
 
+/*
+ * The highest number that a segment can have.  The newest ones can be missing
+ * in the anchors and in the ring.  But each has at least a page, the pages are
+ * used in turn, and none is used again before an anchor has a tail behind it.
+ * So from the tail on there are at most as many as pages, and at most as many
+ * again if the newer one of the two anchors is lost.  Without an anchor nothing
+ * is replayed, and nothing is known about the numbers.
+ */
+static uint64_t
+max_seq(const advfs5_jrnl_t *j)
+{
+	return j->scan.valid[0] || j->scan.valid[1] ?
+	    j->top + 2U * (uint64_t)j->geo.ring : UINT64_MAX;
+}
+
 /* A block can have been written to its place from a segment behind the damage.
  * The replay would make it older, and it is the only thing that is left of that
  * segment.  If it has another owner, nothing that is left leads to it, and it
- * can be the contents of a file that only look like a block.
- *
- * The same is true if no segment can have its number.  The newest segments can
- * be missing in the anchors and in the ring.  But each has at least a page, the
- * pages are used in turn, and none is used again before an anchor has a tail
- * behind it.  So from the tail on there are at most as many as pages, and at
- * most as many again if the newer one of the two anchors is lost.  Without an
- * anchor nothing is replayed, and nothing is known about the numbers. */
+ * can be the contents of a file that only look like a block.  The same is true
+ * if no segment can have its number. */
 static bool
 keep_newer(advfs5_jrnl_t *j, uint8_t *buf)
 {
-	const bool known = j->scan.valid[0] || j->scan.valid[1];
-	const uint64_t max = known ? j->top + 2U * (uint64_t)j->geo.ring :
-	    UINT64_MAX;
+	const uint64_t max = max_seq(j);
 	advfs5_jblk_t **p, *b;
 	uint64_t seq;
 	uint32_t i;
@@ -324,7 +331,8 @@ keep_newer(advfs5_jrnl_t *j, uint8_t *buf)
 }
 
 /* The block of the fixed cells and its copy change together.  If only one of
- * them got to its place, the other one follows. */
+ * them got to its place, the other one follows, but not one with a number that
+ * no segment can have. */
 static bool
 same_copy(advfs5_jrnl_t *j, uint32_t vd, uint8_t *buf[2])
 {
@@ -350,6 +358,12 @@ same_copy(advfs5_jrnl_t *j, uint32_t vd, uint8_t *buf[2])
 	    !same_owner(buf[0], buf[1]))
 		return true;
 	i = seq[0] > seq[1] ? 0 : 1;
+	if (seq[i] > max_seq(j)) {
+		if (seq[!i] > max_seq(j))
+			return true;
+		j->nother++;
+		i = !i;
+	}
 	to = get_blk(j, vd, blk[!i]);
 	if (to == NULL)
 		return !j->nomem;
