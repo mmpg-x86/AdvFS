@@ -9,6 +9,7 @@
 #ifndef _LOG5_VECTORS_H
 #define _LOG5_VECTORS_H
 
+#include "advfs/ods5.h"
 #include "advfs/ods_endian.h"
 #include "advfs5_crc.h"
 #include "advfs5_log.h"
@@ -32,6 +33,8 @@ struct log5_mem {
 	struct advfs5_log_geo	geo;
 	uint32_t		bad_page;	/* reading it fails, or
 						 * ADVFS5_LOG_NO_PAGE */
+	int			error;		/* with this */
+	uint32_t		nr_read;	/* pages */
 };
 
 /*
@@ -48,6 +51,8 @@ enum log5_change {
 	LOG5_SEG_SEALED,	/* 4 bytes in the first page of segment nr, a
 				 * segment with one page */
 	LOG5_READ,		/* page nr of the log cannot be read */
+	LOG5_READ_ERROR,	/* the same, but not because of the medium */
+	LOG5_CLEAN,		/* anchors of an unmount after segment 12 */
 	LOG5_NO_DURABLE		/* segment 12 does not know that 11 was
 				 * durable, and 11 has another byte */
 };
@@ -67,6 +72,8 @@ struct log5_vector {
 #define S(field)	(64 + offsetof(advfs5_seg_t, field))
 #define R(field)	(128 + offsetof(advfs5_rec_t, field))
 #define P(field)	(152 + offsetof(advfs5_piece_t, field))
+#define F(field)	(ADVFS5_LOG_PGSZ - sizeof(advfs5_foot_t) + \
+			    offsetof(advfs5_foot_t, field))
 #define SCAN(s)		ADVFS5_LOG_##s, 0, ADVFS5_LOG_OK
 #define ENDS(n)		ADVFS5_LOG_OK, n, ADVFS5_LOG_OK
 #define REPLAY(s)	ADVFS5_LOG_OK, 12, ADVFS5_LOG_##s
@@ -119,11 +126,27 @@ static const struct log5_vector log5_vectors[] = {
 	{ "middle not readable", LOG5_READ, 32, 0, 0, SCAN(IO) },
 	{ "a page behind the end not readable", LOG5_READ, 3, 0, 0, ENDS(12) },
 
+	{ "error at anchor A", LOG5_READ_ERROR, 0, 0, 0, SCAN(IO) },
+	{ "error at anchor B", LOG5_READ_ERROR, LOG5_PAGES - 1, 0, 0,
+	    SCAN(IO) },
+	{ "error at the tail", LOG5_READ_ERROR, 30, 0, 0, SCAN(IO) },
+	{ "error at the end", LOG5_READ_ERROR, 2, 0, 0, SCAN(IO) },
+	{ "error behind the end", LOG5_READ_ERROR, 9, 0, 0, SCAN(IO) },
+	{ "after an unmount", LOG5_CLEAN, 0, 0, 0, ENDS(12) },
+
 	{ "of another place", LOG5_SEG_SEALED, 12, S(pos), 7, ENDS(11) },
 	{ "after another one", LOG5_SEG_SEALED, 12, S(prev_crc), 7, ENDS(11) },
 	{ "another number", LOG5_SEG_SEALED, 12, S(seq), 13, ENDS(11) },
 	{ "another count", LOG5_SEG_SEALED, 12, S(pages), 2, ENDS(11) },
 	{ "another checksum of the pages", LOG5_SEG_SEALED, 12, 4096 - 8, 1,
+	    ENDS(11) },
+	{ "another number at the end", LOG5_SEG_SEALED, 12, F(seq), 11,
+	    ENDS(11) },
+	{ "another count at the end", LOG5_SEG_SEALED, 12, F(pages), 2,
+	    ENDS(11) },
+	{ "another length at the end", LOG5_SEG_SEALED, 12, F(stream_len), 8,
+	    ENDS(11) },
+	{ "it knows itself", LOG5_SEG_SEALED, 12, S(durable_seq), 12,
 	    ENDS(11) },
 	{ "fast commit", LOG5_SEG_SEALED, 12, S(type), 64 << 16 | 2,
 	    SCAN(NEWER) },
@@ -157,6 +180,7 @@ static const struct log5_vector log5_vectors[] = {
 #undef S
 #undef R
 #undef P
+#undef F
 #undef SCAN
 #undef ENDS
 #undef REPLAY
@@ -176,7 +200,8 @@ log5_read(void *ctx, uint64_t off, void *buf, size_t len)
 	if (m->bad_page != ADVFS5_LOG_NO_PAGE &&
 	    at <= m->bad_page * ADVFS5_LOG_PGSZ &&
 	    m->bad_page * ADVFS5_LOG_PGSZ < at + len)
-		return -1;
+		return m->error;
+	m->nr_read += (uint32_t)(len / ADVFS5_LOG_PGSZ);
 	memcpy(buf, m->log[0] + at, len);
 	return 0;
 }
@@ -220,6 +245,7 @@ log5_make(struct log5_mem *m)
 
 	memset(m, 0, sizeof(*m));
 	m->bad_page = ADVFS5_LOG_NO_PAGE;
+	m->error = ADVFS5_LOG_MEDIUM;
 	m->geo = (struct advfs5_log_geo){ .ring = LOG5_RING, .unit = 1,
 		.max_seg = 8, .max_flight = 4 };
 	for (i = 0; i < 16; i++)
@@ -246,6 +272,17 @@ log5_make(struct log5_mem *m)
 	log5_next(m, &b, &s, 30);
 	ok &= advfs5_log_add_whole(&b, 1, 0, m->want[0], LOG5_BLK);
 	ok &= advfs5_log_add_whole(&b, 1, 1, m->want[1], LOG5_BLK);
+	/* Such records cannot be */
+	ok &= !advfs5_log_add_whole(&b, 0, 0, m->want[0], LOG5_BLK);
+	ok &= !advfs5_log_add_whole(&b, ADVFS5_MAX_VD + 1, 0, m->want[0],
+	    LOG5_BLK);
+	ok &= !advfs5_log_add_whole(&b, 1, ADVFS5_ADDR_BLK_MASK + 1,
+	    m->want[0], LOG5_BLK);
+	ok &= !advfs5_log_add_piece(&b, 1, 0, 11, 0, m->want[0], 0);
+	ok &= !advfs5_log_add_piece(&b, 1, 0, 11, 0, m->want[0], 12);
+	ok &= !advfs5_log_add_piece(&b, 1, 0, 11, 4, m->want[0], 8);
+	ok &= !advfs5_log_add_piece(&b, 1, 0, 11, 0, m->want[0], 65536);
+	ok &= !advfs5_log_add_piece(&b, 1, 0, 11, 65536, m->want[0], 8);
 	/* There are only three pages */
 	ok &= !advfs5_log_add_whole(&b, 1, 2, m->want[1], LOG5_BLK);
 	ok &= advfs5_log_finish(&b, &m->geo, LOG5_EPOCH, &s);
@@ -326,6 +363,21 @@ log5_change(struct log5_mem *m, const struct log5_vector *v)
 	case LOG5_READ:
 		m->bad_page = v->nr;
 		break;
+	case LOG5_READ_ERROR:
+		m->bad_page = v->nr;
+		m->error = -12;
+		break;
+	case LOG5_CLEAN:
+		for (i = 0; i < 2; i++) {
+			uint8_t *p = m->log[i ? LOG5_PAGES - 1 : 0];
+
+			log5_put32(p + offsetof(advfs5_anchor_t, durable_seq),
+			    12);
+			log5_put32(p + offsetof(advfs5_anchor_t, flags),
+			    ADVFS5_ANCHOR_CLEAN);
+			log5_put32(p + 124, advfs5_crc32c(p, 124));
+		}
+		break;
 	}
 }
 
@@ -345,8 +397,14 @@ log5_run(const struct log5_vector *v, struct log5_mem *m)
 	state = advfs5_log_scan(&io, &m->geo, &m->scan);
 	if (state != v->scan)
 		return advfs5_log_strstate(state);
-	if (state == ADVFS5_LOG_IO && m->scan.bad_page != v->nr - 1)
+	if (io.error != (v->change == LOG5_READ_ERROR ? m->error : 0))
+		return "another error";
+	if (state == ADVFS5_LOG_IO && m->scan.bad_page != v->nr - 1 &&
+	    v->nr != 0 && v->nr != LOG5_PAGES - 1)
 		return "another page cannot be read";
+	/* Two anchors, and three pages at a time up to page 2 */
+	if (v->change == LOG5_CLEAN && m->nr_read > 2 + 6)
+		return "it looks at old segments";
 	if (state != ADVFS5_LOG_OK)
 		return NULL;
 	if (m->scan.last.seq != v->last)
@@ -419,6 +477,9 @@ static const struct log5_rule log5_rules[] = {
 	{ LOG5_ARRIVES, 21,	21, 20, 21, 1,	true, true },
 	{ LOG5_BEGIN, 0,	21, 20, 21, 1,	true, true },
 	{ LOG5_END, 0,		21, 21, 21, 1,	true, true },
+	/* Not one of ours */
+	{ LOG5_ARRIVES, 20,	21, 21, 21, 1,	true, true },
+	{ LOG5_ARRIVES, 22,	21, 21, 21, 1,	true, true },
 	/* Three are the limit, and they arrive in another order */
 	{ LOG5_WRITE, 8,	21, 21, 21, 9,	true, true },
 	{ LOG5_WRITE, 2,	21, 21, 21, 11,	true, true },

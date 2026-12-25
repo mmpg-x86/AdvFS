@@ -44,6 +44,8 @@ struct mem {
 static LIST_HEAD(mems);
 
 static int alloc_fails;			/* after that many, 0: never */
+static int read_fails;			/* two in a row, the same */
+static bool read_failed;
 
 static bool no_memory(int gfp)
 {
@@ -436,8 +438,16 @@ int bdev_rw_virt(struct block_device *bdev, sector_t sector, void *data,
 	int id;
 
 	(void)bdev;
-	if (!(op & REQ_OP_WRITE))
-		return io_read(sector << SECTOR_SHIFT, data, len);
+	if (!(op & REQ_OP_WRITE)) {
+		/* Two in a row, as the module tries it again */
+		if (read_fails && --read_fails < 2) {
+			trace("a read fails\n");
+			has_failed = read_failed = true;
+			return rnd(2) ? -ENOMEM : -EIO;
+		}
+		return io_read(sector << SECTOR_SHIFT, data, len) ? -ENODATA :
+		    0;
+	}
 	shim_preempt();
 	if (write_fails())
 		return -EIO;
@@ -552,7 +562,8 @@ static void reset_all(void)
 	mounted = NULL;
 	idle = 0;
 	io_time = 2 + rnd(rnd(2) ? 4 : 60);
-	io_fails = alloc_fails = 0;
+	io_fails = alloc_fails = read_fails = 0;
+	read_failed = false;
 	has_failed = false;
 }
 
@@ -581,7 +592,7 @@ static int open_log(struct log5 *l, const struct advfs5_log_geo *g,
 	int err = advfs_log5_open(&the_sbi, &l->k, g->uuid, &the_vol, 0,
 	    (2ULL * g->unit + g->ring) * PG, g->unit * PG, BLKSZ, read_only);
 
-	alloc_fails = io_fails = 0;
+	alloc_fails = io_fails = read_fails = 0;
 	if (err)
 		all_is_free();
 	return err;
@@ -604,9 +615,13 @@ int log5_mount(struct log5 *l, const struct advfs5_log_geo *g, bool read_only,
 		/* An error, which is gone the next time */
 		if (rnd(2))
 			alloc_fails = 1 + rnd(20);
+		else if (rnd(2))
+			read_fails = 2 + rnd(20);
 		else if (!read_only)
 			io_fails = 2 + rnd(10);
 		err = open_log(l, g, read_only);
+		/* It never goes on without what it could not read */
+		CHECK(err || !read_failed);
 		if (!err || (err != -ENOMEM && !has_failed))
 			goto out;
 		CHECK(err == -ENOMEM || err == -EIO);

@@ -104,7 +104,8 @@ void advfs5_log_begin(struct advfs5_log_build *b, uint8_t **page, uint32_t max);
 /*
  * Add a record: a whole block of size bytes, or len bytes at off in it. base is
  * the number of the segment with the whole block. len and off are multiples
- * of 8. False if there is no room, then nothing was added.
+ * of 8. False if there is no room, or there cannot be such a record. Then nothing
+ * was added.
  */
 bool advfs5_log_add_whole(struct advfs5_log_build *b, uint32_t vd, uint64_t blk,
     const void *data, uint32_t size);
@@ -128,7 +129,10 @@ bool advfs5_log_finish(struct advfs5_log_build *b,
 
 struct advfs5_log_io {
 	/* len bytes, whole pages, from off, which counts from the start of the
-	 * log. 0 if they are there. */
+	 * log. 0 if they are there, and ADVFS5_LOG_MEDIUM only if the device
+	 * says that it cannot read them any more. That can come from a torn
+	 * write, so the log can end there. Everything else is an error of the
+	 * caller, below 0, which says nothing about the log. */
 	int		(*read)(void *ctx, uint64_t off, void *buf, size_t len);
 	void		*ctx;
 	uint8_t		*buf;
@@ -139,9 +143,14 @@ struct advfs5_log_io {
 	uint32_t	at, n;
 
 	uint32_t	bad_page;	/* the last one of the ring that could
-					 * not be read */
+					 * not be read, set by the scan and the
+					 * replay */
+	int		error;		/* the first one of the caller, or 0.
+					 * With one, both end with
+					 * ADVFS5_LOG_IO. */
 };
 
+#define ADVFS5_LOG_MEDIUM	1
 #define ADVFS5_LOG_NO_PAGE	0xFFFFFFFFU
 
 /*
