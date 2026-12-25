@@ -635,11 +635,20 @@ static int run_step(struct super_block *sb, advfs_v5_txn_fn fn,
 static int run_steps(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, struct turn_on *a)
 {
+	unsigned long flushed = jiffies;
+	bool flush;
 	int err;
 
 	a->end = false;
 	do {
+		/* Writeback skips a superblock whose s_umount is taken, so whoever writes
+		 * waits at the limit for dirty pages until somebody does it */
+		flush = time_after(jiffies, flushed + HZ);
+		if (flush)
+			WRITE_ONCE(V5_SB(sb)->want_flush, true);
 		err = run_step(sb, fn, done, a);
+		if (flush)
+			flushed = jiffies;
 		if (!err && fatal_signal_pending(current))
 			err = a->end ? 0 : -EINTR;
 		cond_resched();

@@ -343,7 +343,7 @@ void advfs_v5_flush_data(struct super_block *sb)
 {
 	struct v5_sb *vs = V5_SB(sb);
 	unsigned long end = jiffies + WRITERS_WAIT;
-	unsigned long writers;
+	unsigned long writers, next = jiffies + HZ / 20;
 	bool old;
 
 	v5_walk_accepted(vs, V5_ACC_MAKE_OLD);
@@ -351,8 +351,14 @@ void advfs_v5_flush_data(struct super_block *sb)
 	 * mmap_lock, which the caller can have, so do not wait for ever. */
 	writers = start_poll_synchronize_srcu(&vs->acc_srcu);
 	while (!(old = poll_state_synchronize_srcu(&vs->acc_srcu, writers)) &&
-	    time_before(jiffies, end) && !fatal_signal_pending(current))
+	    time_before(jiffies, end) && !fatal_signal_pending(current)) {
 		msleep(1);
+		/* Or it waits itself, because there are too many dirty pages */
+		if (time_after(jiffies, next)) {
+			writeback_inodes_sb(sb, WB_REASON_FS_FREE_SPACE);
+			next = jiffies + HZ / 20;
+		}
+	}
 	sync_inodes_sb(sb);
 	v5_walk_accepted(vs, old ? V5_ACC_OLD : V5_ACC_SETTLED);
 }
