@@ -3692,16 +3692,18 @@ full_attr(void)
 	advfs5_folder_t *h = get(root);
 	uint8_t value[200];
 	char name[232];
+	advfs5_dirent_t *e;
 	advfs5_cell_t *c;
 	advfs5_extent_t *x;
 	advfs5_file_t *f;
 	uint32_t n, left;
 
 	/* Its name goes back to the free space */
-	n = ADVFS_R16(entry(h, 6)->len) + ADVFS_R16(entry(h, 7)->len);
-	memset(entry(h, 7), 0, sizeof(*entry(h, 7)));
-	memset(entry(h, 6), 0, 24);
-	entry(h, 6)->len = ADVFS_W16((uint16_t)n);
+	e = entry(h, 6);
+	n = ADVFS_R16(e->len) + ADVFS_R16(entry(h, 7)->len);
+	memset(entry(h, 7), 0, sizeof(*e));
+	memset(e, 0, 24);
+	e->len = ADVFS_W16((uint16_t)n);
 	h->largest = ADVFS_W16((uint16_t)n);
 	put(root, h);
 	add_name(root, "lost+found", F_ATTR, REUSE, ADVFS5_FT_DIR);
