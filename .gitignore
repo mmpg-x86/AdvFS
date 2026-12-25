@@ -54,6 +54,7 @@ tests/unit/test_blk5
 tests/unit/test_log5
 tests/unit/test_cell5
 tests/unit/test_tree5
+tests/unit/test_map5
 
 # Local-only AI reviews, sashiko reports and agent history (never published)
 _localreviews/

@@ -13,6 +13,7 @@
 #include "log5_vectors.h"
 #include "hdr5_vectors.h"
 #include "tree5_vectors.h"
+#include "map5_vectors.h"
 #include "units_vectors.h"
 
 /* ------------------------------------------------------------------ */
@@ -313,6 +314,21 @@ static void advfs_test_tree5(struct kunit *test)
 	KUNIT_EXPECT_EQ_MSG(test, tree5_run_finds(blk), 0, "line or case");
 }
 
+/* Random changes of a map, against a model of it */
+static void advfs_test_map5(struct kunit *test)
+{
+	struct map5_test *t = kvzalloc(sizeof(*t), GFP_KERNEL);
+	u32 seed;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	for (seed = 1; seed <= 10; seed++) {
+		KUNIT_EXPECT_EQ_MSG(test, map5_run(t, seed, 1000), 0,
+		    "history %u, line of map5_vectors.h", seed);
+		cond_resched();
+	}
+	kvfree(t);
+}
+
 static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_units),
 	KUNIT_CASE(advfs_test_blk_disk),
@@ -323,6 +339,7 @@ static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_log5),
 	KUNIT_CASE(advfs_test_cell5),
 	KUNIT_CASE(advfs_test_tree5),
+	KUNIT_CASE(advfs_test_map5),
 	{}
 };
 
