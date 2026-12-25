@@ -90,11 +90,12 @@ bool advfs_copy_prop(const char *name, uint32_t flags);
 /* The device that a copy gets.  False: none. */
 bool advfs_copy_dev(const advfs_src_t *src, uint32_t rdev, dev_t *dev);
 
-/* What was copied: files, problems, and files without their set-id bits.  room
- * is set before the first fileset, UINT64_MAX for no limit but the volumes. */
+/* What was copied: files, problems, files without their set-id bits, and those
+ * with an access control list of Tru64.  room is set before the first fileset,
+ * UINT64_MAX for no limit but the volumes. */
 typedef struct advfs_copy_sum {
 	uint64_t	 room;		/* KB that may still be copied */
-	uint32_t	 nfiles, nbad, npriv;
+	uint32_t	 nfiles, nbad, npriv, nacl;
 } advfs_copy_sum_t;
 
 /*
@@ -135,5 +136,8 @@ int advfs_salvage(advfs_dom_t *dom, const char *dir, uint32_t flags,
  * been reported to stderr.
  */
 int advfs_target_open(const char *dir, mode_t *mode, bool *made);
+
+/* Say what follows from the last one of these */
+void advfs_copy_acl_note(const advfs_copy_sum_t *sum, FILE *log);
 
 #endif /* _ADVFS_SALVAGE_H_ */

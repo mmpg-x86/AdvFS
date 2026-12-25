@@ -186,6 +186,9 @@ def proplists(c, **kw):
         s.setxattr(n, 'attr%d' % i, b'v' * (i * 13))
     n = s.mkdir('/dir')
     s.setxattr(n, 'on-dir', b'value of a directory')
+    # Only the name of the property is known, not what is in it
+    s.setxattr(n, 'DEC_ACL_DEF_DIR', b'?')
+    s.setxattr(n, 'DEC_ACL_ACC', b'?')
     c.dom.finish()
 
 

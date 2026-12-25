@@ -87,6 +87,7 @@ struct sv {
 	uint32_t	 npriv;		/* files that lost set-id bits */
 	bool		 priv;		/* the current one did */
 	bool		 no_acl;	/* it lost its ACL, or maybe */
+	uint32_t	 nacl;		/* files with an ACL of Tru64 */
 	uint64_t	 room;		/* KB that may still be copied */
 	uint32_t	 depth;
 	bool		 is_root;	/* may set owners */
@@ -606,6 +607,7 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 	static const char acl[] = "system.posix_acl_access";
 	uint32_t i, nfail = 0, nbad = 0;
 	bool acl_set = false;
+	bool t64_acl = false;
 	int err = 0;
 	advfs_props_t p;
 
@@ -625,6 +627,8 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 			    strcmp(e->name, acl) == 0;
 			continue;
 		}
+		t64_acl = t64_acl || strncmp(e->name, ADVFS_T64_ACL,
+		    sizeof(ADVFS_T64_ACL) - 1U) == 0;
 #ifdef __linux__
 		/* The same as a set-id bit */
 		if (strcmp(e->name, "security.capability") == 0 &&
@@ -658,6 +662,7 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 	/* It is there, and the damage is somewhere else */
 	if (acl_set)
 		sv->no_acl = false;
+	sv->nacl += t64_acl;
 	if (nfail > 0)
 		bad(sv, name, f->tag.num, "%u of %u extended attributes not "
 		    "copied: %s", nfail, p.nprop, strerror(err));
@@ -1425,12 +1430,23 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 	sum->nfiles += sv.nfiles;
 	sum->nbad += sv.nbad;
 	sum->npriv += sv.npriv;
+	sum->nacl += sv.nacl;
 	return rc;
+}
+
+void
+advfs_copy_acl_note(const advfs_copy_sum_t *sum, FILE *log)
+{
+	if (sum->nacl > 0)
+		fprintf(log, "%u files or directories had an access control "
+		    "list.  It is not in force, look at " ADVFS_T64_ACL
+		    "*.\n", sum->nacl);
 }
 
 static int
 report(const advfs_copy_sum_t *sum, int rc, FILE *log)
 {
+	advfs_copy_acl_note(sum, log);
 	if (sum->npriv > 0)
 		fprintf(log, "Set-id bits or capabilities of %u files were "
 		    "left out.\n", sum->npriv);
@@ -1592,7 +1608,7 @@ advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log)
 static int
 salvage(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 {
-	advfs_copy_sum_t sum = { UINT64_MAX, 0, 0, 0 };
+	advfs_copy_sum_t sum = { UINT64_MAX, 0, 0, 0, 0 };
 	advfs_src_t src;
 	mode_t mode;
 	bool made;
@@ -1646,7 +1662,7 @@ advfs_t64_set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
 static int
 salvage_tru64(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 {
-	advfs_copy_sum_t sum = { UINT64_MAX, 0, 0, 0 };
+	advfs_copy_sum_t sum = { UINT64_MAX, 0, 0, 0, 0 };
 	char name[ADVFS_BFS_NAME_SZ + 32];
 	advfs_t64_t t;
 	mode_t mode;
