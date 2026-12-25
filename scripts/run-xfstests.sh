@@ -45,6 +45,7 @@ $SSH "
   export TEST_DIR=/mnt/test
   export SCRATCH_DEV=\$LOOP_SCRATCH
   export SCRATCH_MNT=/mnt/scratch
+  export MKFS_OPTIONS=-F
   export MOUNT_OPTIONS=\"-o ro\"
   sudo -E ./check $XFSTESTS_ARGS 2>&1 || true
 
