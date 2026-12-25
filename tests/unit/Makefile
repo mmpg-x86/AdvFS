@@ -89,11 +89,11 @@ test_corrupt: test_corrupt.c
 
 test_lib: test_lib.c $(UNITY_SRC) $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) \
-	    -o $@ test_lib.c $(UNITY_SRC) $(LIBA) $(LIBU)
+	    -o $@ test_lib.c $(UNITY_SRC) $(LIBU) $(LIBA)
 
 test_regress_001: test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) \
-	    -o $@ test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
+	    -o $@ test_regress_001.c $(UNITY_SRC) $(LIBU) $(LIBA)
 
 io_fault.so: io_fault.c
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ io_fault.c -ldl

@@ -5,6 +5,7 @@
 PROG=   advfs-migrate
 SRCS=   main.c
 CFLAGS+= -I${NETBSDSRCDIR}/sys/fs/advfs
-LDADD+= -ladvfs_userspace
-DPADD+= ${DESTDIR}/usr/lib/libadvfs_userspace.a
+LDADD+= -ladvfs_userspace -ladvfs
+DPADD+= ${DESTDIR}/usr/lib/libadvfs_userspace.a \
+	${DESTDIR}/usr/lib/libadvfs.a
 .include <bsd.prog.mk>

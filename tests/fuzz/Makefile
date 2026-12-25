@@ -4,10 +4,12 @@
 CC      ?= cc
 CFLAGS   = -std=c99 -Wall -Wextra -Werror -O1 -g \
            -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-           -I../../include -I../../lib/userspace/include \
+           -I../../include -I../../lib/advfs/include \
+           -I../../lib/userspace/include \
            -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64
 LIB      = ../../lib/userspace
-SRCS     = $(addprefix $(LIB)/advfs_,dom.c jrnl.c check.c props.c io_posix.c)
+SRCS     = $(addprefix $(LIB)/advfs_,dom.c jrnl.c check.c props.c io_posix.c) \
+           $(wildcard $(LIB)/advfs5_*.c ../../lib/advfs/advfs5_*.c)
 MKFS    ?= ../../tools/mkfs/mkfs_advfs
 FILL    ?= ../../tools/advfsimg-populate/advfsimg-populate
 FSCK    ?= ../../tools/fsck/fsck_advfs
@@ -30,7 +32,7 @@ VOL_TWO  = fuzz_two.1.img fuzz_two.2.img
 
 all: fuzz_fsck
 
-fuzz_fsck: fuzz_fsck.c $(SRCS) $(wildcard $(LIB)/include/*.h ../../include/advfs/*.h)
+fuzz_fsck: fuzz_fsck.c $(SRCS) $(wildcard ../../lib/*/include/*.h ../../include/advfs/*.h)
 	$(CC) $(CFLAGS) -o $@ fuzz_fsck.c $(SRCS)
 
 fuzz_new.img: $(MKFS) $(FILL)
