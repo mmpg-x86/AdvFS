@@ -53,6 +53,7 @@ typedef struct advfs5_view {
 	uint32_t	 blk_size;
 	advfs5_jrnl_t	 jrnl;		/* bad if its state or replay is */
 	advfs5_map_t	 cells[ADVFS5_MAX_VD + 1];	/* of the cell files */
+	struct advfs5_cell_blks *kept;	/* blocks with cells */
 	uint64_t	 newest;	/* number of a segment in the blocks
 					 * that were read */
 	advfs5_seen_t	*seen;		/* gets what is read, or NULL */
@@ -99,7 +100,11 @@ int advfs5_fs_map(advfs5_view_t *fs, const advfs5_cell_t *c, advfs5_map_t *map);
 int advfs5_fs_block(advfs5_view_t *fs, const advfs5_map_t *map,
     const struct advfs5_blk_owner *owner, void *buf);
 
-/* A cell by its address, which has to belong to owner */
+/*
+ * A cell by its address, which has to belong to owner.  Blocks that were read
+ * and are good are kept for the next cells, so what is written to the volume
+ * later is not seen.
+ */
 int advfs5_fs_cell(advfs5_view_t *fs, uint64_t addr,
     const struct advfs5_cell_owner *owner, advfs5_cell_t *c);
 
