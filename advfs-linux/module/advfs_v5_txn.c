@@ -77,7 +77,7 @@ struct v5_busy {
 	unsigned long		bits[];
 };
 
-static int txn_fail(struct v5_txn *t, int err)
+int advfs_v5_txn_fail(struct v5_txn *t, int err)
 {
 	if (!t->err)
 		t->err = err;
@@ -88,7 +88,7 @@ static int txn_corrupt(struct v5_txn *t, const char *what, uint32_t vd,
     uint64_t blk)
 {
 	advfs_corrupt(t->sb, "volume %u, block %llu: %s\n", vd, blk, what);
-	return txn_fail(t, -EUCLEAN);
+	return advfs_v5_txn_fail(t, -EUCLEAN);
 }
 
 /* ------------------------------------------------------------------ */
@@ -131,7 +131,7 @@ static bool txn_full(struct v5_txn *t)
 		return false;
 	/* The callers divide their work, so this is a bug, but a harmless one */
 	WARN_ONCE(1, "a transaction needs more than %u blocks", TXN_BLKS);
-	txn_fail(t, -EIO);
+	advfs_v5_txn_fail(t, -EIO);
 	return true;
 }
 
@@ -158,7 +158,7 @@ static void *txn_get(struct v5_txn *t, uint64_t addr,
 		return NULL;
 	bh = advfs_v5_bread(t->sb, addr, owner);
 	if (IS_ERR(bh)) {
-		txn_fail(t, PTR_ERR(bh));
+		advfs_v5_txn_fail(t, PTR_ERR(bh));
 		return NULL;
 	}
 	data = txn_add(t, bh, advfs5_addr_vd(addr), false);
@@ -169,7 +169,7 @@ static void *txn_get(struct v5_txn *t, uint64_t addr,
 }
 
 /* The same, to look at it. *bh gets the buffer, or NULL. */
-static const void *txn_peek(struct v5_txn *t, struct v5_map *map,
+const void *advfs_v5_txn_peek(struct v5_txn *t, struct v5_map *map,
     const struct advfs5_blk_owner *owner, struct buffer_head **bh)
 {
 	struct advfs5_extent x;
@@ -180,7 +180,7 @@ static const void *txn_peek(struct v5_txn *t, struct v5_map *map,
 		return NULL;
 	err = advfs_v5_lookup(t->sb, map, owner->pos, &x);
 	if (err) {
-		txn_fail(t, err);
+		advfs_v5_txn_fail(t, err);
 		return NULL;
 	}
 	if (x.vd) {
@@ -190,7 +190,7 @@ static const void *txn_peek(struct v5_txn *t, struct v5_map *map,
 	}
 	*bh = advfs_v5_map_bread(t->sb, map, owner);
 	if (IS_ERR(*bh)) {
-		txn_fail(t, PTR_ERR(*bh));
+		advfs_v5_txn_fail(t, PTR_ERR(*bh));
 		*bh = NULL;
 		return NULL;
 	}
@@ -198,7 +198,7 @@ static const void *txn_peek(struct v5_txn *t, struct v5_map *map,
 }
 
 /* The block of a file whose map does not change in this transaction */
-static void *txn_map_get(struct v5_txn *t, struct v5_map *map,
+void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
     const struct advfs5_blk_owner *owner)
 {
 	struct advfs5_extent x;
@@ -213,7 +213,7 @@ static void *txn_map_get(struct v5_txn *t, struct v5_map *map,
 		err = -EUCLEAN;
 	}
 	if (err) {
-		txn_fail(t, err);
+		advfs_v5_txn_fail(t, err);
 		return NULL;
 	}
 	return txn_get(t, advfs5_addr(x.vd, x.blk + owner->pos - x.off),
@@ -349,7 +349,7 @@ static void sum_levels(struct v5_txn *t, struct v5_vol *vol, uint64_t i,
 		sum.flags = ADVFS_W32(flags);
 		i = div_u64_rem(i, per, &k);
 		owner.pos = ADVFS5_SUM_BLK(level) + i;
-		below = txn_map_get(t, &vol->summary, &owner);
+		below = advfs_v5_txn_map_get(t, &vol->summary, &owner);
 		a = after_hdr((void *)below);
 		if (!a)
 			return;
@@ -385,10 +385,10 @@ static int space_change(struct v5_txn *t, uint32_t vd, uint64_t blk,
 
 		map_owner.pos = div_u64_rem(blk, bits, &first);
 		n = min_t(uint64_t, len, bits - first);
-		map = txn_map_get(t, &vol->bitmap, &map_owner);
+		map = advfs_v5_txn_map_get(t, &vol->bitmap, &map_owner);
 		i = div_u64_rem(map_owner.pos, per, &k);
 		sum_owner.pos = ADVFS5_SUM_BLK(0) + i;
-		sum = txn_map_get(t, &vol->summary, &sum_owner);
+		sum = advfs_v5_txn_map_get(t, &vol->summary, &sum_owner);
 		if (!map || !sum)
 			return t->err;
 		if (!advfs5_bits_change(map, vs->blk_size, first, n, set))
@@ -430,7 +430,7 @@ static uint32_t find_in_area(struct v5_txn *t, struct v5_vol *vol,
 	struct v5_busy *b;
 	uint32_t i, n, len, other;
 
-	map = txn_peek(t, &vol->bitmap, &owner, &bh);
+	map = advfs_v5_txn_peek(t, &vol->bitmap, &owner, &bh);
 	if (!map)
 		return 0;
 	mutex_lock(&vol->busy_lock);
@@ -472,7 +472,7 @@ static uint32_t area_longest(struct v5_txn *t, struct v5_vol *vol,
 
 	owner.pos = ADVFS5_SUM_BLK(0) + div_u64_rem(area,
 	    advfs5_per_blk(vs->blk_size, sizeof(*a)), &k);
-	a = txn_peek(t, &vol->summary, &owner, &bh);
+	a = advfs_v5_txn_peek(t, &vol->summary, &owner, &bh);
 	if (!a)
 		return 0;
 	a = (const void *)a + sizeof(advfs5_blk_t);
@@ -519,7 +519,7 @@ static uint32_t find_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
 		}
 	}
 	if (!len) {
-		txn_fail(t, -ENOSPC);
+		advfs_v5_txn_fail(t, -ENOSPC);
 		return 0;
 	}
 	*blk = area * bits + first;
@@ -554,7 +554,7 @@ void *advfs_v5_init_blk(struct v5_txn *t, uint64_t addr,
 		return NULL;
 	bh = __getblk(vs->vol[vd]->bdev, advfs5_addr_blk(addr), vs->blk_size);
 	if (!bh) {
-		txn_fail(t, -ENOMEM);
+		advfs_v5_txn_fail(t, -ENOMEM);
 		return NULL;
 	}
 	data = txn_add(t, bh, vd, true);
@@ -568,10 +568,17 @@ int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
 {
 	struct v5_vol *vol = V5_SB(t->sb)->vol[vd];
 	struct advfs_log5_free *f;
+	const struct advfs5_extent x = { .vd = vd, .blk = blk, .len = len };
 	uint32_t i;
 	int k;
 
-	if (t->err || space_change(t, vd, blk, len, false, false))
+	if (t->err)
+		return t->err;
+	/* What a file has on the disk can be wrong */
+	if (!advfs_v5_has_blks(V5_SB(t->sb), &x))
+		return txn_corrupt(t, "it cannot be a block of a file", vd,
+		    blk);
+	if (space_change(t, vd, blk, len, false, false))
 		return t->err;
 	t->free += len;
 	vol->next_blk = min(vol->next_blk, blk);
@@ -591,15 +598,15 @@ int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
 	if (f && f->vd == vd && f->meta == meta && f->blk + f->count == blk) {
 		k = busy_add(vol, V5_SB(t->sb)->blk_size, blk, len, true);
 		if (k)
-			return txn_fail(t, k);
+			return advfs_v5_txn_fail(t, k);
 		f->count += len;
 		return 0;
 	}
 	if (WARN_ON_ONCE(t->nr_free == TXN_FREES))
-		return txn_fail(t, -EIO);
+		return advfs_v5_txn_fail(t, -EIO);
 	k = busy_add(vol, V5_SB(t->sb)->blk_size, blk, len, true);
 	if (k)
-		return txn_fail(t, k);
+		return advfs_v5_txn_fail(t, k);
 	t->f[t->nr_free++] = (struct advfs_log5_free){
 		.vd = vd, .meta = meta, .blk = blk, .count = len };
 	return 0;
@@ -628,7 +635,7 @@ static advfs5_cell_t *cell_at(struct v5_txn *t, uint64_t addr,
 	/* The end of the transaction does the same with its copy */
 	c = after_hdr(pos->blk == ADVFS5_FIXED_BLK ? txn_get(t,
 	    advfs5_addr(pos->vd, vs->vol[pos->vd]->meta_blk), &owner) :
-	    txn_map_get(t, &vs->vol[pos->vd]->cells, &owner));
+	    advfs_v5_txn_map_get(t, &vs->vol[pos->vd]->cells, &owner));
 	return c ? c + pos->cell : NULL;
 }
 
@@ -649,7 +656,7 @@ advfs5_cell_t *advfs_v5_txn_cell(struct v5_txn *t, uint64_t addr,
 	advfs_corrupt(t->sb, "file %llu of fileset %llu, cell %u in block %llu on volume %u: %s, type of the record: %u\n",
 	    owner->file, owner->fileset, pos.cell, pos.blk, pos.vd,
 	    advfs5_cell_strstate(state), type);
-	txn_fail(t, -EUCLEAN);
+	advfs_v5_txn_fail(t, -EUCLEAN);
 	return NULL;
 }
 
@@ -670,7 +677,7 @@ static bool find_room(struct v5_txn *t, struct v5_map *map,
 		owner->pos = *pos;
 		div_u64_rem(*pos, bits, &bit);
 		owner->pos -= bit;
-		blk = txn_peek(t, map, owner, &bh);
+		blk = advfs_v5_txn_peek(t, map, owner, &bh);
 		if (!blk)
 			return false;
 		bit = advfs5_bits_next(blk, vs->blk_size, bit, false);
@@ -693,7 +700,7 @@ static void set_full(struct v5_txn *t, struct v5_map *map,
 	div_u64_rem(pos, advfs5_group_blks(vs->blk_size), &bit);
 	owner->magic = ADVFS5_BLK_MAP;
 	owner->pos = pos - bit;
-	blk = txn_map_get(t, map, owner);
+	blk = advfs_v5_txn_map_get(t, map, owner);
 	if (blk)
 		advfs5_bits_change(blk, vs->blk_size, bit, 1, full);
 }
@@ -730,7 +737,7 @@ advfs5_cell_t *advfs_v5_new_cell(struct v5_txn *t, uint32_t vd,
 		if (!t->err && !find_room(t, &vol->cells, &cells,
 		    vol->cell_blks, &pos)) {
 			t->grow_cells = true;
-			txn_fail(t, -EAGAIN);
+			advfs_v5_txn_fail(t, -EAGAIN);
 		}
 		if (t->err)
 			return NULL;
@@ -837,7 +844,7 @@ int advfs_v5_new_num(struct v5_txn *t, struct v5_set *set, uint64_t *num,
 		if (!t->err && !find_room(t, &set->dir, &owner, set->dir_blks,
 		    &pos)) {
 			t->grow_dir = set;
-			txn_fail(t, -EAGAIN);
+			advfs_v5_txn_fail(t, -EAGAIN);
 		}
 		if (t->err)
 			return t->err;
@@ -845,7 +852,7 @@ int advfs_v5_new_num(struct v5_txn *t, struct v5_set *set, uint64_t *num,
 	set->next_blk = pos;
 	owner.magic = ADVFS5_BLK_FILES;
 	owner.pos = pos;
-	e = after_hdr(txn_map_get(t, &set->dir, &owner));
+	e = after_hdr(advfs_v5_txn_map_get(t, &set->dir, &owner));
 	if (!e)
 		return t->err;
 	*num = first_num(vs, pos);
@@ -855,7 +862,7 @@ int advfs_v5_new_num(struct v5_txn *t, struct v5_set *set, uint64_t *num,
 	if (i == n) {
 		advfs_corrupt(t->sb, "fileset %u: no free number in block %llu, but the map says so\n",
 		    set->num, pos);
-		return txn_fail(t, -EUCLEAN);
+		return advfs_v5_txn_fail(t, -EUCLEAN);
 	}
 	*num += i;
 	*reuse = ADVFS_R32(e[i].reuse) + 1;
@@ -881,7 +888,7 @@ int advfs_v5_free_num(struct v5_txn *t, struct v5_set *set, uint64_t num)
 	pos = advfs5_filenum_blk(vs->blk_size, num, &i);
 	owner.magic = ADVFS5_BLK_FILES;
 	owner.pos = pos;
-	e = after_hdr(txn_map_get(t, &set->dir, &owner));
+	e = after_hdr(advfs_v5_txn_map_get(t, &set->dir, &owner));
 	if (!e)
 		return t->err;
 	was_full = nums_full(vs, e, pos);
@@ -951,7 +958,7 @@ struct txn_map *advfs_v5_txn_map(struct v5_txn *t, struct v5_map *map,
 	if (!c)
 		return NULL;
 	if (WARN_ON_ONCE(t->nr_map == TXN_MAPS)) {
-		txn_fail(t, -EIO);
+		advfs_v5_txn_fail(t, -EIO);
 		return NULL;
 	}
 	m = &t->map[t->nr_map];
@@ -987,7 +994,7 @@ struct txn_map *advfs_v5_txn_map(struct v5_txn *t, struct v5_map *map,
 	if (room < sizeof(advfs5_root_t)) {
 		advfs_err(t->sb, "file %llu of fileset %llu has no room for its blocks\n",
 		    owner->file, owner->fileset);
-		txn_fail(t, -ENOSPC);
+		advfs_v5_txn_fail(t, -ENOSPC);
 		return NULL;
 	}
 	m->io.ctx = m;
@@ -1008,14 +1015,14 @@ static int map_state(struct txn_map *m, enum advfs5_map_state state)
 	case ADVFS5_MAP_OK:
 		return m->t->err;
 	case ADVFS5_MAP_IO:
-		return txn_fail(m->t, -EIO);	/* or what it was before */
+		return advfs_v5_txn_fail(m->t, -EIO);	/* or what it was before */
 	case ADVFS5_MAP_FULL:
-		return txn_fail(m->t, -EFBIG);
+		return advfs_v5_txn_fail(m->t, -EFBIG);
 	default:
 		advfs_corrupt(m->t->sb, "file %llu of fileset %llu: %s\n",
 		    m->owner.file, m->owner.fileset,
 		    advfs5_map_strstate(state));
-		return txn_fail(m->t, -EUCLEAN);
+		return advfs_v5_txn_fail(m->t, -EUCLEAN);
 	}
 }
 
@@ -1025,6 +1032,46 @@ int advfs_v5_map_set(struct txn_map *m, const struct advfs5_extent *x)
 	if (m->t->err)
 		return m->t->err;
 	return map_state(m, advfs5_map_set(&m->m, &m->io, x));
+}
+
+/* The last piece, or one with a length of 0. False after an error. */
+bool advfs_v5_map_last(struct txn_map *m, struct advfs5_extent *x)
+{
+	const advfs5_extent_t *e = m->m.list;
+	uint32_t n = m->m.count, blk_size = m->io.blk_size;
+	struct advfs5_tree_want want = { .end = ~0ULL };
+	uint64_t addr = m->m.root, end;
+	const void *blk;
+
+	memset(x, 0, sizeof(*x));
+	if (m->t->err || !m->m.count)
+		return !m->t->err;
+	if (m->m.height) {
+		for (want.level = m->m.height - 1;;) {
+			blk = map_get(m, addr);
+			if (!blk)
+				return false;
+			if (advfs5_tree_fits(blk, &want) != ADVFS5_TREE_OK)
+				goto bad;
+			n = ADVFS_R32(((const advfs5_tree_t *)(blk +
+			    sizeof(advfs5_blk_t)))->count);
+			if (!n)
+				goto bad;
+			if (!want.level)
+				break;
+			addr = advfs5_tree_child(blk, n - 1, &want);
+		}
+		if (!advfs5_tree_piece(blk, blk_size, n - 1, x))
+			goto bad;
+	} else {
+		end = ADVFS_R64(e[n].off);
+		if (!advfs5_extent_get(&e[n - 1], end, blk_size, x))
+			goto bad;
+	}
+	return true;
+bad:
+	map_state(m, ADVFS5_MAP_DAMAGED);
+	return false;
 }
 
 /* See advfs5_map_cut() */
@@ -1063,7 +1110,7 @@ int64_t advfs_v5_map_done(struct txn_map *m, int64_t blks)
 		len = (m->m.count + 1) * sizeof(advfs5_extent_t);
 		m->list = kmemdup(m->m.list, len, GFP_NOFS);
 		if (!m->list) {
-			txn_fail(t, -ENOMEM);
+			advfs_v5_txn_fail(t, -ENOMEM);
 			return 0;
 		}
 	}
@@ -1101,7 +1148,7 @@ int64_t advfs_v5_map_done(struct txn_map *m, int64_t blks)
 	m->done = true;
 	return blks;
 bug:
-	txn_fail(t, -EIO);
+	advfs_v5_txn_fail(t, -EIO);
 	return 0;
 }
 
@@ -1155,7 +1202,7 @@ static int txn_copy_fixed(struct v5_txn *t)
 		if (i < 0)
 			continue;
 		if (WARN_ON_ONCE(t->nr == TXN_BLKS))
-			return txn_fail(t, -EIO);
+			return advfs_v5_txn_fail(t, -EIO);
 		get_bh(vol->fixed_copy);
 		copy = txn_add(t, vol->fixed_copy, vd, false);
 		memcpy(copy, t->data[i], vs->blk_size);
@@ -1164,16 +1211,16 @@ static int txn_copy_fixed(struct v5_txn *t)
 	return 0;
 }
 
-static int txn_end(struct v5_txn *t, int err)
+static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 {
 	struct v5_sb *vs = V5_SB(t->sb);
 	uint32_t i;
 
 	if (err)
-		txn_fail(t, err);
+		advfs_v5_txn_fail(t, err);
 	for (i = 0; i < t->nr_map && !t->err; i++)
 		if (WARN_ON_ONCE(!t->map[i].done))
-			txn_fail(t, -EIO);
+			advfs_v5_txn_fail(t, -EIO);
 	if (!t->err)
 		txn_copy_fixed(t);
 	if (!t->err && (t->nr || t->nr_free)) {
@@ -1191,11 +1238,13 @@ static int txn_end(struct v5_txn *t, int err)
 			up_write(&t->map[i].map->sem);
 		}
 		if (err)
-			txn_fail(t, err);
+			advfs_v5_txn_fail(t, err);
 		else
 			atomic64_add(t->free, &vs->free);
 		if (!err && t->size)
 			*t->size = t->new_size;
+		if (!err && done)
+			done(arg);
 	}
 	err = t->err;
 	for (i = 0; i < t->nr_map; i++)
@@ -1210,6 +1259,26 @@ static int txn_end(struct v5_txn *t, int err)
 	mutex_unlock(&vs->txn_lock);
 	memalloc_nofs_restore(i);
 	return err;
+}
+
+struct super_block *advfs_v5_txn_sb(const struct v5_txn *t)
+{
+	return t->sb;
+}
+
+/* For work that can be divided: the next step belongs in a new transaction */
+bool advfs_v5_txn_half_full(const struct v5_txn *t)
+{
+	return t->nr >= TXN_BLKS / 2 || t->nr_free >= TXN_FREES / 2;
+}
+
+/* The size of a file in memory changes when the transaction has worked, before
+ * the next one starts. Only one can. */
+void advfs_v5_txn_size(struct v5_txn *t, uint64_t *size, uint64_t new_size)
+{
+	WARN_ON_ONCE(t->size);
+	t->size = size;
+	t->new_size = new_size;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1234,7 +1303,7 @@ static int grow_file(struct super_block *sb, struct v5_map *map, uint64_t cell,
 	uint64_t goal = 0;
 
 	if (!m)
-		return txn_end(t, 0);
+		return txn_end(t, 0, NULL, NULL);
 	x.off = *blks;
 	if (x.off && !advfs_v5_lookup(sb, map, x.off - 1, &x) && x.vd == vd)
 		goal = x.blk + x.len;
@@ -1262,9 +1331,8 @@ static int grow_file(struct super_block *sb, struct v5_map *map, uint64_t cell,
 		f->size = ADVFS_W64((x.off + x.len) << vs->blk_bits);
 		f->change = ADVFS_W64(ADVFS_R64(f->change) + 1);
 	}
-	t->size = blks;
-	t->new_size = x.off + x.len;
-	return txn_end(t, 0);
+	advfs_v5_txn_size(t, blks, x.off + x.len);
+	return txn_end(t, 0, NULL, NULL);
 }
 
 static int txn_grow(struct super_block *sb, bool cells, struct v5_set *set)
@@ -1286,9 +1354,12 @@ static int txn_grow(struct super_block *sb, bool cells, struct v5_set *set)
 
 /*
  * Run fn in a transaction, and commit it if fn returns 0 and nothing else has
- * failed. fn can run more than once, each time from the start.
+ * failed. fn can run more than once, each time from the start. done, if it is not
+ * NULL, runs when it has worked and before any other transaction, and changes what
+ * is in memory.
  */
-int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn, void *arg)
+int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg)
 {
 	struct v5_sb *vs = V5_SB(sb);
 	struct v5_set *set;
@@ -1306,7 +1377,7 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn, void *arg)
 		/* Whoever comes next can use it */
 		cells = t->grow_cells;
 		set = t->grow_dir;
-		err = txn_end(t, err);
+		err = txn_end(t, err, done, arg);
 		if (err == -EAGAIN && (cells || set))
 			err = txn_grow(sb, cells, set);
 		else if (err != -ENOSPC)

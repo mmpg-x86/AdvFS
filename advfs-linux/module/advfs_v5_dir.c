@@ -9,19 +9,20 @@
 
 #include "advfs_v5.h"
 
+struct advfs5_blk_owner advfs_v5_folder_owner(struct inode *dir, uint64_t blk)
+{
+	return (struct advfs5_blk_owner){
+		.magic = ADVFS5_BLK_FOLDER, .fileset = V5_I(dir)->set->num,
+		.file = V5_I(dir)->file, .reuse = dir->i_generation,
+		.pos = blk };
+}
+
 /* All entries of the block are right, see advfs_v5_bread() */
 static struct buffer_head *v5_folder_block(struct inode *dir, uint64_t blk)
 {
-	struct v5_inode *vi = V5_I(dir);
-	const struct advfs5_blk_owner owner = {
-		.magic = ADVFS5_BLK_FOLDER,
-		.fileset = vi->set->num,
-		.file = vi->file,
-		.reuse = dir->i_generation,
-		.pos = blk,
-	};
+	const struct advfs5_blk_owner owner = advfs_v5_folder_owner(dir, blk);
 
-	return advfs_v5_map_bread(dir->i_sb, &vi->map, &owner);
+	return advfs_v5_map_bread(dir->i_sb, &V5_I(dir)->map, &owner);
 }
 
 /* The position is the byte of the entry in the folder */
@@ -64,7 +65,7 @@ static int v5_iterate(struct file *file, struct dir_context *ctx)
 	return 0;
 }
 
-static struct dentry *v5_lookup(struct inode *dir, struct dentry *dentry,
+struct dentry *advfs_v5_dir_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags)
 {
 	const struct qstr *name = &dentry->d_name;
@@ -115,14 +116,8 @@ const struct file_operations advfs_v5_dir_fops = {
 	.llseek		= generic_file_llseek,
 	.read		= generic_read_dir,
 	.iterate_shared	= v5_iterate,
+	.fsync		= advfs_v5_fsync,
+	.unlocked_ioctl	= advfs_v5_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
 	.setlease	= generic_setlease,
-};
-
-const struct inode_operations advfs_v5_dir_iops = {
-	.lookup		= v5_lookup,
-	.setattr	= advfs_v5_setattr,
-	.getattr	= advfs_v5_getattr,
-	.listxattr	= advfs_v5_listxattr,
-	.get_inode_acl	= advfs_v5_get_acl,
-	.fileattr_get	= advfs_v5_fileattr_get,
 };

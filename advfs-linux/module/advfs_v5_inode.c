@@ -10,6 +10,7 @@
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/sched/signal.h>
+#include <linux/writeback.h>
 #include <linux/xattr.h>
 
 #include "advfs_v5.h"
@@ -455,13 +456,6 @@ int advfs_v5_getattr(advfs_idmap_t *idmap, const struct path *path,
 	return 0;
 }
 
-/* Not without a transaction */
-int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
-    struct iattr *attr)
-{
-	return -EROFS;
-}
-
 int advfs_v5_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa)
 {
 	uint32_t f = V5_I(d_inode(dentry))->flags;
@@ -477,12 +471,61 @@ int advfs_v5_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa)
 	return 0;
 }
 
+int advfs_v5_fsync(struct file *file, loff_t start, loff_t end, int datasync)
+{
+	struct inode *inode = file->f_mapping->host;
+	int err = file_write_and_wait_range(file, start, end);
+
+	if (!err)
+		err = sync_inode_metadata(inode, 1);
+	if (!err && V5_SB(inode->i_sb)->txn)
+		err = advfs_log5_force(&V5_SB(inode->i_sb)->log);
+	return err;
+}
+
+/* Stop at once, as if the power had failed. For tests. */
+static int v5_going_down(struct super_block *sb, __u32 __user *arg)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	__u32 mode;
+
+	if (get_user(mode, arg))
+		return -EFAULT;
+	if (mode > ADVFS_GOING_NOLOGFLUSH)
+		return -EINVAL;
+	if (!vs->txn)
+		return -EROFS;
+	if (mode != ADVFS_GOING_NOLOGFLUSH) {
+		down_read(&sb->s_umount);
+		sync_inodes_sb(sb);
+		up_read(&sb->s_umount);
+		advfs_log5_force(&vs->log);
+	}
+	advfs_log5_shutdown(&vs->log);
+	return 0;
+}
+
+long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	switch (cmd) {
+	case ADVFS_IOC_GOINGDOWN:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		return v5_going_down(file_inode(file)->i_sb,
+		    (__u32 __user *)arg);
+	}
+	return -ENOTTY;
+}
+
 static const struct file_operations v5_file_fops = {
 	.llseek		= v5_llseek,
 	.read_iter	= generic_file_read_iter,
 	.mmap		= generic_file_readonly_mmap,
 	.splice_read	= filemap_splice_read,
+	.fsync		= advfs_v5_fsync,
 	.setlease	= generic_setlease,
+	.unlocked_ioctl	= advfs_v5_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
 };
 
 static const struct inode_operations v5_file_iops = {
@@ -515,8 +558,7 @@ static const struct inode_operations v5_special_iops = {
 	.get_inode_acl	= advfs_v5_get_acl,
 };
 
-/* Take over the file record. False if it cannot be. */
-static bool v5_fill_file(struct inode *inode, const advfs5_file_t *f)
+bool advfs_v5_fill_file(struct inode *inode, const advfs5_file_t *f)
 {
 	struct v5_inode *vi = V5_I(inode);
 	struct v5_sb *vs = V5_SB(inode->i_sb);
@@ -562,7 +604,8 @@ static bool v5_fill_file(struct inode *inode, const advfs5_file_t *f)
 	case S_IFDIR:
 		inode->i_op = &advfs_v5_dir_iops;
 		inode->i_fop = &advfs_v5_dir_fops;
-		return size && !(size & (vs->blk_size - 1)) &&
+		/* One that is deleted can have lost its blocks */
+		return (size || !f->nlink) && !(size & (vs->blk_size - 1)) &&
 		    size <= inode->i_sb->s_maxbytes;
 	case S_IFLNK:
 		inode->i_op = &v5_symlink_iops;
@@ -634,7 +677,18 @@ static bool v5_look_at_recs(struct inode *inode, const advfs5_cell_t *c,
 		    a->space >= ADVFS5_ATTR_ACL)
 			*acl = true;
 	}
+	if (advfs5_cell_access(c) != ADVFS5_READ_WRITE)
+		vi->read_only = true;
 	return advfs5_cell_access(c) != ADVFS5_REFUSE;
+}
+
+/* The target of a symbolic link that is in memory */
+void advfs_v5_set_link(struct inode *inode)
+{
+	if (S_ISLNK(inode->i_mode) && V5_I(inode)->tiny) {
+		inode->i_link = V5_I(inode)->tiny;
+		inode->i_op = &v5_fast_symlink_iops;
+	}
 }
 
 static int v5_fill_inode(struct inode *inode)
@@ -656,7 +710,7 @@ static int v5_fill_inode(struct inode *inode)
 		}
 		if (ch->c.kind == ADVFS5_CELL_FIRST) {
 			/* It is there, or the access would be another one */
-			if (!v5_fill_file(inode, advfs5_cellrec_find(&ch->c,
+			if (!advfs_v5_fill_file(inode, advfs5_cellrec_find(&ch->c,
 			    ADVFS5_CR_FILE)))
 				err = -EUCLEAN;
 			else
@@ -673,14 +727,10 @@ static int v5_fill_inode(struct inode *inode)
 	/* All of the contents, or none of them for a hole */
 	if (vi->tiny && got != i_size_read(inode))
 		return -EUCLEAN;
-	if (S_ISLNK(inode->i_mode)) {
-		if (vi->tiny) {
-			inode->i_link = vi->tiny;
-			inode->i_op = &v5_fast_symlink_iops;
-		} else if (!vi->map.list && !vi->map.height) {
-			return -EUCLEAN;
-		}
-	}
+	advfs_v5_set_link(inode);
+	if (S_ISLNK(inode->i_mode) && !vi->tiny && !vi->map.list &&
+	    !vi->map.height && inode->i_nlink)
+		return -EUCLEAN;
 	if (!acl)
 		cache_no_acl(inode);
 	return 0;
@@ -704,11 +754,21 @@ static int v5_iget_set(struct inode *inode, void *data)
 	return 0;
 }
 
-/*
- * The file with this number. -ENOENT if there is none, or if it has another
- * reuse counter than the one asked for.
- */
-struct inode *advfs_v5_iget(struct super_block *sb, struct v5_set *set,
+static unsigned long v5_hash(const struct v5_set *set, uint64_t file)
+{
+	return hash_64(file ^ (uint64_t)set->num << 40,
+	    BITS_PER_LONG > 32 ? 63 : 32);
+}
+
+int advfs_v5_insert(struct inode *inode)
+{
+	struct v5_inode *vi = V5_I(inode);
+
+	return insert_inode_locked4(inode, v5_hash(vi->set, vi->file),
+	    v5_iget_test, vi);
+}
+
+static struct inode *v5_iget(struct super_block *sb, struct v5_set *set,
     uint64_t file, uint32_t reuse, bool any_reuse)
 {
 	struct v5_inode key = { .set = set, .file = file };
@@ -722,8 +782,8 @@ struct inode *advfs_v5_iget(struct super_block *sb, struct v5_set *set,
 		err = -ENOENT;
 	if (err)
 		return ERR_PTR(err);
-	inode = iget5_locked(sb, hash_64(file ^ (uint64_t)set->num << 40,
-	    BITS_PER_LONG > 32 ? 63 : 32), v5_iget_test, v5_iget_set, &key);
+	inode = iget5_locked(sb, v5_hash(set, file), v5_iget_test, v5_iget_set,
+	    &key);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
 	if (!advfs_inode_is_new(inode))
@@ -744,6 +804,35 @@ struct inode *advfs_v5_iget(struct super_block *sb, struct v5_set *set,
 	return inode;
 }
 
+/*
+ * The file with this number. -ENOENT if there is none, or if it has another
+ * reuse counter than the one asked for.
+ */
+struct inode *advfs_v5_iget(struct super_block *sb, struct v5_set *set,
+    uint64_t file, uint32_t reuse, bool any_reuse)
+{
+	struct inode *inode = v5_iget(sb, set, file, reuse, any_reuse);
+
+	/* If it was in memory already, it can have lost its name just now */
+	if (!IS_ERR(inode) && !inode->i_nlink) {
+		advfs_corrupt(sb, "file %llu of %s has a name, but no links\n",
+		    file, set->name);
+		/* The end of its use must not delete it */
+		if (!V5_I(inode)->work)
+			V5_I(inode)->read_only = true;
+		iput(inode);
+		return ERR_PTR(-EUCLEAN);
+	}
+	return inode;
+}
+
+/* One in the list of unfinished work */
+struct inode *advfs_v5_iget_deleted(struct super_block *sb, struct v5_set *set,
+    uint64_t file, uint32_t reuse)
+{
+	return v5_iget(sb, set, file, reuse, false);
+}
+
 struct inode *advfs_v5_alloc_inode(struct super_block *sb)
 {
 	struct v5_inode *vi = alloc_inode_sb(sb, v5_inode_cache, GFP_KERNEL);
@@ -757,9 +846,21 @@ struct inode *advfs_v5_alloc_inode(struct super_block *sb)
 
 void advfs_v5_evict_inode(struct inode *inode)
 {
+	struct v5_inode *vi = V5_I(inode);
+
 	truncate_inode_pages_final(&inode->i_data);
+	/* Not a new one that is not on the disk */
+	if (!inode->i_nlink && !is_bad_inode(inode) && !vi->read_only &&
+	    vi->file && V5_SB(inode->i_sb)->txn) {
+		/* Not while the filesystem is frozen. After an emergency
+		 * remount the next mount does it. */
+		sb_start_intwrite(inode->i_sb);
+		if (!sb_rdonly(inode->i_sb))
+			advfs_v5_delete(inode);
+		sb_end_intwrite(inode->i_sb);
+	}
 	clear_inode(inode);
-	advfs_v5_map_free(&V5_I(inode)->map);
+	advfs_v5_map_free(&vi->map);
 }
 
 /* After a grace period, as a path walk can still read the target of a link */

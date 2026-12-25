@@ -6,7 +6,8 @@
  * mount options and the opening of the devices are shared with the versions
  * before. advfs_v5_super.c has the mount, advfs_v5_meta.c reads blocks, maps and
  * cells, advfs_v5_inode.c has files and their attributes, and advfs_v5_dir.c
- * folders.
+ * folders. advfs_v5_txn.c has the transactions, and advfs_v5_names.c what creates,
+ * renames and deletes files.
  *
  * A super block is for the filesystem with all its volumes. Every mount shows a
  * fileset, whose files have a device number of their own.
@@ -90,6 +91,8 @@ struct v5_sb {
 	char			*volume_paths;
 	struct v5_map		set_dir;	/* directory of the filesets */
 	uint64_t		set_blks;	/* its size */
+	struct v5_map		work;		/* list of unfinished work */
+	uint64_t		work_blks;	/* its size, for writing */
 
 	struct mutex		lock;		/* for the next two */
 	struct list_head	sets;		/* those that were mounted */
@@ -108,6 +111,12 @@ struct v5_inode {
 	void			*tiny;		/* contents that are in cells */
 	struct timespec64	btime;
 	uint32_t		flags;		/* ADVFS5_FL_ */
+	bool			read_only;	/* has records that this module
+						 * does not know */
+	uint64_t		work;		/* without a name: its number
+						 * in the list of unfinished
+						 * work */
+	uint64_t		room_blk;	/* a folder has no room before */
 	struct inode		vfs_inode;
 };
 
@@ -159,9 +168,11 @@ struct buffer_head *advfs_v5_bread_raw(struct super_block *sb, uint32_t vd,
 struct v5_txn;
 struct txn_map;
 typedef int (*advfs_v5_txn_fn)(struct v5_txn *t, void *arg);
+typedef void (*advfs_v5_done_fn)(void *arg);
 
-/* Run fn as a transaction. It can run more than once. */
-int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn, void *arg);
+/* Run fn as a transaction, and then done. fn can run more than once. */
+int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg);
 int advfs_v5_txn_init(struct super_block *sb);
 void advfs_v5_txn_exit(struct v5_sb *vs);
 
@@ -174,6 +185,14 @@ uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t vd, uint64_t goal,
     uint32_t want, uint64_t *blk);
 int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
     bool meta);
+int advfs_v5_txn_fail(struct v5_txn *t, int err);
+struct super_block *advfs_v5_txn_sb(const struct v5_txn *t);
+bool advfs_v5_txn_half_full(const struct v5_txn *t);
+void advfs_v5_txn_size(struct v5_txn *t, uint64_t *size, uint64_t new_size);
+void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
+    const struct advfs5_blk_owner *owner);
+const void *advfs_v5_txn_peek(struct v5_txn *t, struct v5_map *map,
+    const struct advfs5_blk_owner *owner, struct buffer_head **bh);
 void *advfs_v5_init_blk(struct v5_txn *t, uint64_t addr,
     const struct advfs5_blk_owner *owner);
 advfs5_cell_t *advfs_v5_txn_cell(struct v5_txn *t, uint64_t addr,
@@ -192,7 +211,15 @@ struct txn_map *advfs_v5_txn_map(struct v5_txn *t, struct v5_map *map,
 int advfs_v5_map_set(struct txn_map *m, const struct advfs5_extent *x);
 int advfs_v5_map_cut(struct txn_map *m, uint64_t end,
     struct advfs5_extent *gone);
+bool advfs_v5_map_last(struct txn_map *m, struct advfs5_extent *x);
 int64_t advfs_v5_map_done(struct txn_map *m, int64_t blks);
+
+/* The record in the first cell of a file, to change it, and what the inode has
+ * for it. More or fewer files and blocks in a fileset. */
+advfs5_file_t *advfs_v5_txn_file(struct v5_txn *t, struct inode *inode);
+void advfs_v5_rec_from_inode(advfs5_file_t *f, struct inode *inode);
+int advfs_v5_txn_count(struct v5_txn *t, struct v5_set *set, int64_t files,
+    int64_t blks);
 
 /* For the log */
 void advfs_v5_give(struct advfs_log5 *l, uint32_t vd, uint64_t blk,
@@ -204,14 +231,24 @@ static inline bool advfs_v5_shut_down(struct super_block *sb)
 	return READ_ONCE(V5_SB(sb)->log.failed);
 }
 
+/* advfs_v5_super.c */
+struct v5_set *advfs_v5_get_set(struct super_block *sb, uint64_t num);
+
 /* advfs_v5_inode.c */
+/* Take over the record of a file. False if it cannot be. */
+bool advfs_v5_fill_file(struct inode *inode, const advfs5_file_t *f);
+void advfs_v5_set_link(struct inode *inode);
+/* A new file is one of those that advfs_v5_iget() finds */
+int advfs_v5_insert(struct inode *inode);
+int advfs_v5_fsync(struct file *file, loff_t start, loff_t end, int datasync);
+long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 struct inode *advfs_v5_iget(struct super_block *sb, struct v5_set *set,
     uint64_t file, uint32_t reuse, bool any_reuse);
+struct inode *advfs_v5_iget_deleted(struct super_block *sb, struct v5_set *set,
+    uint64_t file, uint32_t reuse);
 int advfs_v5_getattr(advfs_idmap_t *idmap, const struct path *path,
     struct kstat *stat, u32 request_mask, unsigned int flags);
 ssize_t advfs_v5_listxattr(struct dentry *dentry, char *buffer, size_t size);
-int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
-    struct iattr *attr);
 struct posix_acl *advfs_v5_get_acl(struct inode *inode, int type, bool rcu);
 int advfs_v5_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa);
 struct inode *advfs_v5_alloc_inode(struct super_block *sb);
@@ -221,6 +258,25 @@ extern const struct xattr_handler * const advfs_v5_xattr_handlers[];
 
 /* advfs_v5_dir.c */
 extern const struct file_operations advfs_v5_dir_fops;
+struct advfs5_blk_owner advfs_v5_folder_owner(struct inode *dir, uint64_t blk);
+struct dentry *advfs_v5_dir_lookup(struct inode *dir, struct dentry *dentry,
+    unsigned int flags);
+
+/* advfs_v5_names.c */
 extern const struct inode_operations advfs_v5_dir_iops;
+void advfs_v5_delete(struct inode *inode);
+/* Free the blocks behind the first ones, in as many transactions as it takes */
+int advfs_v5_cut(struct inode *inode, uint64_t blks);
+int advfs_v5_finish_work(struct super_block *sb);
+int advfs_v5_write_attrs(struct inode *inode);
+int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
+    struct iattr *attr);
+
+/* May this file change, as far as the filesystem has a say in it? */
+static inline bool advfs_v5_read_only(struct inode *inode)
+{
+	return V5_I(inode)->read_only || V5_I(inode)->set->read_only ||
+	    !V5_SB(inode->i_sb)->txn;
+}
 
 #endif /* _ADVFS_V5_H */
