@@ -47,6 +47,13 @@ advfs5_run_room(const struct advfs5_run *r)
 }
 
 bool
+advfs5_run_half_full(const struct advfs5_run *r)
+{
+	return r->used > r->geo.ring / 2 ||
+	    r->next_seq - r->tail_seq > r->max_live / 2;
+}
+
+bool
 advfs5_run_may_write(const struct advfs5_run *r)
 {
 	return r->next_seq - r->durable_seq <= r->geo.max_flight;
