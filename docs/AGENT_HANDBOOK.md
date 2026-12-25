@@ -364,7 +364,7 @@ confirmed correct against reference images.
 ### Stage 3 — fsck and replay (IN PROGRESS)
 
 `replay_stage1_gate` done.  `tools_stage3_gate` blocked on crash-injection
-test.  `fsck --repair` done (branch: `tools/fsck-repair`).
+test.  `fsck --repair` is disabled until the new fsck is in.
 
 Stage 3 gate: `advfs_replay` brings a dirty image to clean state; `fsck
 --verify` exits 0; `fuzz_replay` passes 10 000 iterations.
