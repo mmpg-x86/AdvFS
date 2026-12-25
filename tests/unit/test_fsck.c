@@ -2405,6 +2405,59 @@ main(void)
 	test_cut();
 	test_cut_shared();
 
+	printf("== a volume of version 5\n");
+	for (i = 0; i < 5; i++) {
+		advfs_domain_root_t dr;
+		uint8_t sb[ADVFS_PGSZ];
+		uint32_t magic;
+		FILE *fp;
+		char path[64];
+
+		/* 0: complete.  1: the old second magic number is still there.
+		 * 2: only the copy.  3: only the copy, while the volume still
+		 * has version 4.  4: a version after that. */
+		CHECK(sh("cp clean.img c.img") == 0);
+		snprintf(path, sizeof(path), "%s/c.img", dir);
+		fp = fopen(path, "r+");
+		CHECK(fp != NULL);
+		if (fp == NULL)
+			break;
+		CHECK(fseek(fp, MSFS_FAKE_SB_BLK * ADVFS_PGSZ, SEEK_SET) == 0 &&
+		    fread(sb, sizeof(sb), 1, fp) == 1);
+		memcpy(&dr, sb, sizeof(dr));
+		if (i != 4)
+			dr.magic = ADVFS_W32(ADVFS_MAGIC_V5);
+		dr.ods_version = ADVFS_W32(i == 4 ? 6 : 5);
+		dr.crc32c = ADVFS_W32(advfs_crc32c(&dr,
+		    offsetof(advfs_domain_root_t, crc32c)));
+		memcpy(sb, &dr, sizeof(dr));
+		if (i != 1 && i != 4) {
+			magic = 0;
+			memcpy(sb + MSFS_MAGIC_OFFSET, &magic, sizeof(magic));
+		}
+		if (i == 2 || i == 3) {
+			CHECK(fseek(fp, 24 * ADVFS_PGSZ, SEEK_SET) == 0 &&
+			    fwrite(sb, sizeof(sb), 1, fp) == 1);
+			memset(sb, 0, sizeof(sb));
+		}
+		if (i != 3)
+			CHECK(fseek(fp, MSFS_FAKE_SB_BLK * ADVFS_PGSZ,
+			    SEEK_SET) == 0 &&
+			    fwrite(sb, sizeof(sb), 1, fp) == 1);
+		CHECK(fclose(fp) == 0);
+		CHECK(sh("cp c.img t.img && rm -rf v5 && mkdir v5") == 0);
+		rc = i == 3 ? 0 : 8;
+		CHECK(fsck("c.img") == rc);
+		CHECK((strstr(out, "version 5") != NULL) == (rc != 0));
+		CHECK(fsck("-p c.img") == rc);
+		CHECK(fsck("-y c.img") == rc);
+		CHECK(fsck("-S v5 c.img") == rc);
+		CHECK((replay("c.img replay") == 0) == (rc == 0));
+		CHECK((strstr(out, "version 5") != NULL) == (rc != 0));
+		CHECK(sh("cmp c.img t.img") == 0);
+	}
+	CHECK(sh("cp clean.img c.img") == 0);
+
 	printf("== a volume of Tru64\n");
 	poke(1, 9564 - ADVFS_PGSZ, MSFS_MAGIC, 4);
 	/* What was on the disk before ours does not matter */

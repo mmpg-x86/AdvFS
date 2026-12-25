@@ -656,6 +656,17 @@ test_group7(void)
 	    system("'" MKFS_PATH "' " TEST_IMG " </dev/null 2>&1 | "
 	    "grep -q 'has an AdvFS volume on it'") != 0)
 		check_fail("takes an AdvFS volume for one of Tru64");
+	/* The start of its superblock says that it has version 5 */
+	if (pwrite(fd, "AdFS", 4, 131072) != 4 ||
+	    system("'" MKFS_PATH "' " TEST_IMG " </dev/null 2>&1 | "
+	    "grep -q 'has an AdvFS volume of version 5 on it'") != 0 ||
+	    mkfs_sh("") != 1 || pread(fd, back, 4, 131072) != 4 ||
+	    memcmp(back, "AdFS", 4) != 0)
+		check_fail("replaces an AdvFS volume of version 5");
+	if (pwrite(fd, "AdFS", 4, 24 * ADVFS_PGSZ) != 4 ||
+	    mkfs_sh("-F") != 0 || pread(fd, back, 4, 24 * ADVFS_PGSZ) != 4 ||
+	    memcmp(back, "\0\0\0\0", 4) != 0)
+		check_fail("-F leaves a copy of the superblock of version 5");
 	/* Unknown data does, too, wherever it is */
 	for (i = 0; i < 4; i++) {
 		static const off_t at[] = { 0, 1 << 20, 20 << 20,

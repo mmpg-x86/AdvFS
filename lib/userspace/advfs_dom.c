@@ -972,6 +972,35 @@ vol_tru64(advfs_volume_t *v)
 	    sizeof(advfs_vol_attr_t), NULL) == NULL);
 }
 
+/*
+ * Whether the volume has a newer version of the format.  A volume that is
+ * changed to version 5 gets a copy of the new superblock first.  The old
+ * superblock counts until the new one takes its place, and so does one that
+ * mkfs_advfs has written later.  But if there is none of version 4 any more,
+ * then a copy tells what the volume was.
+ */
+static bool
+vol_newer(advfs_volume_t *v)
+{
+	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
+	advfs_domain_root_t dr;
+	uint32_t our, copy;
+
+	if (vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr, sizeof(dr)) != 0)
+		return false;
+	if (ADVFS_R32(dr.magic) == ADVFS_MAGIC_V5)
+		return true;
+	/* A damaged version number does not fit to the checksum */
+	if (ADVFS_R32(dr.magic) == MSFS_MAGIC)
+		return ADVFS_R32(dr.ods_version) > LAST_VALID_FS_VERSION &&
+		    ADVFS_R32(dr.crc32c) == advfs_crc32c(&dr,
+		    offsetof(advfs_domain_root_t, crc32c));
+	return vol_read_at(v, sb + MSFS_MAGIC_OFFSET, &our, sizeof(our)) == 0 &&
+	    ADVFS_R32(our) != MSFS_MAGIC &&
+	    vol_read_at(v, (uint64_t)ADVFS_V5_COPY_BLK * ADVFS_PGSZ, &copy,
+	    sizeof(copy)) == 0 && ADVFS_R32(copy) == ADVFS_MAGIC_V5;
+}
+
 static int
 vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 {
@@ -1036,6 +1065,12 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 	    ADVFS_PERM_HOLE_START : (uint32_t)(sz / ADVFS_PGSZ);
 	v->pgs = v->dev_pgs;
 	advfs_io_posix_init(&v->io, &v->fd);
+	if (vol_newer(v)) {
+		fprintf(stderr, "%s: this volume has version 5 of the format, "
+		    "or a newer one, which these tools do not know; nothing "
+		    "was changed\n", path);
+		return ADVFS_E_BAD_VERSION;
+	}
 	if (vol_tru64(v)) {
 		fprintf(stderr, "%s: a volume made by Tru64 UNIX, which these "
 		    "tools cannot read yet; nothing was changed\n", path);
