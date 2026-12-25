@@ -264,6 +264,8 @@ void advfs_v5_txn_grow_quota(struct v5_txn *t, struct v5_quota *q,
     uint64_t pos);
 uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t vd, uint64_t goal,
     uint32_t want, uint64_t *blk);
+uint32_t advfs_v5_alloc_data(struct v5_txn *t, uint32_t vd, uint64_t goal,
+    uint32_t want, uint64_t *blk);
 int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
     bool meta);
 int advfs_v5_txn_fail(struct v5_txn *t, int err);

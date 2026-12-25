@@ -31,6 +31,8 @@
 /* Areas to look at for a run that is long enough, before a shorter one is
  * taken */
 #define FIND_AREAS	256U
+#define FIND_NEAR	16U	/* here if there is a run that is long enough */
+#define FIND_LOOK	256U
 
 /* The most blocks that the cell file or a file directory gets at once */
 #define GROW_BLKS	16U
@@ -430,10 +432,10 @@ static uint64_t busy_word(const struct v5_busy *b, uint32_t i)
 #endif
 }
 
-/* Find want free blocks in an area, or as many as there are. from is where to
- * begin. */
-static uint32_t find_in_area(struct v5_txn *t, struct v5_vol *vol,
-    uint64_t area, uint32_t from, uint32_t want, uint32_t *first)
+/* The bitmap of an area, in which blocks that are busy are not free. NULL after an
+ * error, or the caller drops bh. */
+static const void *area_map(struct v5_txn *t, struct v5_vol *vol,
+    uint64_t area, struct buffer_head **bh)
 {
 	struct v5_sb *vs = V5_SB(t->sb);
 	const struct advfs5_blk_owner owner = {
@@ -441,14 +443,13 @@ static uint32_t find_in_area(struct v5_txn *t, struct v5_vol *vol,
 		.file = ADVFS5_FIXED_FILE(vol->vd, ADVFS5_FIXED_BITMAP),
 		.pos = area,
 	};
-	struct buffer_head *bh;
 	const void *map;
 	struct v5_busy *b;
-	uint32_t i, n, len, other;
+	uint32_t i, n;
 
-	map = advfs_v5_txn_peek(t, &vol->bitmap, &owner, &bh);
+	map = advfs_v5_txn_peek(t, &vol->bitmap, &owner, bh);
 	if (!map)
-		return 0;
+		return NULL;
 	mutex_lock(&vol->busy_lock);
 	b = xa_load(&vol->busy, area);
 	if (b) {
@@ -461,16 +462,46 @@ static uint32_t find_in_area(struct v5_txn *t, struct v5_vol *vol,
 		map = t->scratch;
 	}
 	mutex_unlock(&vol->busy_lock);
-	len = advfs5_bits_find(map, vs->blk_size, from, want, first);
+	return map;
+}
+
+/* How many blocks are free from this one on? want is enough. */
+static uint32_t free_at(struct v5_txn *t, struct v5_vol *vol, uint64_t area,
+    uint32_t from, uint32_t want)
+{
+	struct buffer_head *bh;
+	const void *map = area_map(t, vol, area, &bh);
+	uint32_t end;
+
+	if (!map)
+		return 0;
+	end = advfs5_bits_next(map, V5_SB(t->sb)->blk_size, from, true);
+	brelse(bh);
+	return min(end - from, want);
+}
+
+/* Find want free blocks in an area, or as many as there are. from is where to
+ * begin. */
+static uint32_t find_in_area(struct v5_txn *t, struct v5_vol *vol,
+    uint64_t area, uint32_t from, uint32_t want, uint32_t *first)
+{
+	const uint32_t blk_size = V5_SB(t->sb)->blk_size;
+	struct buffer_head *bh;
+	const void *map = area_map(t, vol, area, &bh);
+	uint32_t n, len, other;
+
+	if (!map)
+		return 0;
+	len = advfs5_bits_find(map, blk_size, from, want, first);
 	if (from && len < want) {
-		n = advfs5_bits_find(map, vs->blk_size, 0, want, &other);
+		n = advfs5_bits_find(map, blk_size, 0, want, &other);
 		if (n > len) {
 			len = n;
 			*first = other;
 		}
 	}
 	brelse(bh);
-	return min(len, want);
+	return len;
 }
 
 /* The longest free run of an area, without looking at what is busy */
@@ -497,15 +528,22 @@ static uint32_t area_longest(struct v5_txn *t, struct v5_vol *vol,
 	return longest;
 }
 
-/* See advfs_v5_alloc(). tree is for blocks of a tree. */
+/* What to look for */
+struct find {
+	uint32_t	want;		/* blocks */
+	uint32_t	look;		/* a run of that many is a good one */
+	bool		data;		/* at the goal, one block is enough */
+	bool		tree;		/* for blocks of a tree */
+};
+
 static uint32_t find_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
-    uint32_t want, bool tree, uint64_t *blk)
+    const struct find *f, uint64_t *blk)
 {
 	struct v5_sb *vs = V5_SB(t->sb);
 	const uint32_t bits = advfs5_group_blks(vs->blk_size);
 	struct v5_vol *vol = vs->vol[vd];
-	uint32_t from, len = 0, first = 0, pass;
-	uint64_t areas, start, area, i;
+	uint32_t from, len = 0, first = 0, best = 0, best_from = 0, want, look;
+	uint64_t areas, start, area, i, best_area = 0;
 	bool any = !goal || goal >= vol->nblk;
 	int64_t room;
 
@@ -517,37 +555,60 @@ static uint32_t find_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
 		advfs_v5_txn_fail(t, -ENOSPC);
 		return 0;
 	}
-	want = min_t(int64_t, want, room);
+	want = min_t(int64_t, min(f->want, bits), room);
+	look = clamp(f->look, want, bits);
 	if (any)
 		goal = vol->next_blk < vol->nblk ? vol->next_blk : 0;
 	areas = DIV_ROUND_UP_ULL(vol->nblk, bits);
 	start = div_u64_rem(goal, bits, &from);
-	want = min(want, bits);
-	for (pass = 0; pass < 2 && !len; pass++) {
-		area = start;
-		for (i = 0; i < areas; i++) {
-			uint32_t longest = area_longest(t, vol, area);
-
-			if (t->err || (!pass && i == FIND_AREAS))
-				break;
-			if (longest >= (pass ? 1 : want)) {
-				len = find_in_area(t, vol, area, i ? 0 : from,
-				    want, &first);
-				if (len && (pass || len == want))
-					break;
-				len = 0;
-			}
-			if (++area == areas)
-				area = 0;
-			cond_resched();
-		}
+	area = start;
+	if (!any) {
+		len = free_at(t, vol, area, from, want);
+		if (len < want && !f->data)
+			len = 0;
+		first = from;
 	}
+	/* Near the goal, a good run or else the longest one */
+	for (i = 0; !len && !t->err && i < min(areas, FIND_AREAS); i++) {
+		uint32_t longest;
+
+		if (i >= FIND_NEAR && best >= want)
+			break;
+		area = start + i < areas ? start + i : start + i - areas;
+		longest = area_longest(t, vol, area);
+		if (longest > best && longest >= look) {
+			len = find_in_area(t, vol, area, i ? 0 : from, look,
+			    &first);
+			if (len >= look)
+				break;
+			longest = len;	/* the rest is busy */
+			len = 0;
+		}
+		if (longest > best) {
+			best = longest;
+			best_area = area;
+			best_from = i ? 0 : from;
+		}
+		cond_resched();
+	}
+	if (!len && best) {
+		area = best_area;
+		len = find_in_area(t, vol, area, best_from, look, &first);
+	}
+	/* Anything */
+	for (i = 0; !len && !t->err && i < areas; i++) {
+		area = start + i < areas ? start + i : start + i - areas;
+		if (area_longest(t, vol, area))
+			len = find_in_area(t, vol, area, 0, look, &first);
+		cond_resched();
+	}
+	len = min(len, want);
 	if (!len) {
 		advfs_v5_txn_fail(t, -ENOSPC);
 		return 0;
 	}
 	*blk = area * bits + first;
-	if (space_change(t, vd, *blk, len, true, tree))
+	if (space_change(t, vd, *blk, len, true, f->tree))
 		return 0;
 	if (any)
 		vol->next_blk = *blk + len;
@@ -579,13 +640,27 @@ bool advfs_v5_txn_limits(const struct v5_txn *t)
 }
 
 /*
- * Take up to want blocks in one run, near goal if it is not 0. Returns how many,
- * or 0 with an error in the transaction.
+ * Take up to want blocks in one run, at goal or near it if it is not 0. Returns how
+ * many, or 0 with an error in the transaction.
  */
 uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t vd, uint64_t goal,
     uint32_t want, uint64_t *blk)
 {
-	return find_run(t, vd, goal, want, false, blk);
+	const struct find f = { .want = want, .look = want };
+
+	return find_run(t, vd, goal, &f, blk);
+}
+
+/* The same for the data of a file. The blocks at the goal are the best ones, also if
+ * there are only a few. Otherwise a run with room for more is better, as nobody
+ * knows how long the file gets. */
+uint32_t advfs_v5_alloc_data(struct v5_txn *t, uint32_t vd, uint64_t goal,
+    uint32_t want, uint64_t *blk)
+{
+	const struct find f = { .want = want, .look = FIND_LOOK,
+		.data = true };
+
+	return find_run(t, vd, goal, &f, blk);
 }
 
 /* Make a block that was allocated a block of metadata, without contents */
@@ -1012,10 +1087,11 @@ static void *map_alloc(void *ctx, uint64_t *addr)
 {
 	struct txn_map *m = ctx;
 	uint32_t vd = m->m.root ? advfs5_addr_vd(m->m.root) : 1;
+	const struct find f = { .want = 1, .look = 1, .tree = true };
 	uint64_t blk;
 
-	if (!find_run(m->t, vd, m->m.root ? advfs5_addr_blk(m->m.root) : 0, 1,
-	    true, &blk))
+	if (!find_run(m->t, vd, m->m.root ? advfs5_addr_blk(m->m.root) : 0, &f,
+	    &blk))
 		return NULL;
 	m->tree_blks++;
 	*addr = advfs5_addr(vd, blk);

@@ -329,7 +329,7 @@ static int fill_txn(struct v5_txn *t, void *arg)
 		return -ENOSPC;
 	x = (struct advfs5_extent){ .off = a->off, .vd = 1, .unwritten = true };
 	advfs_v5_txn_use_limits(t);
-	x.len = advfs_v5_alloc(t, 1, goal, want, &x.blk);
+	x.len = advfs_v5_alloc_data(t, 1, goal, want, &x.blk);
 	m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
 	if (!m || advfs_v5_map_set(m, &x))
 		return -EIO;
