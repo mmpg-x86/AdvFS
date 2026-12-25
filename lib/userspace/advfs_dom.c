@@ -615,6 +615,7 @@ map_add_entry(advfs_dom_t *dom, advfs_map_t *map, const advfs_cell_ref_t *c,
 	map->last_cell = *c;
 	map->last_idx = idx;
 	map->nent++;
+	map->open = blk != ADVFS_XTNT_TERM;
 	*last_blk = blk;
 	return ADVFS_E_OK;
 }
@@ -706,7 +707,7 @@ advfs_map_load(advfs_dom_t *dom, enum advfs_rsv file,
 			next.vd = cur.vd;
 		cur = next;
 	}
-	if (map->nent > 0 && blk != ADVFS_XTNT_TERM)
+	if (map->open)
 		return map_fail(map, ADVFS_MAP_END,
 		    "has a last extent without an end");
 	return map->err == ADVFS_MAP_OK ? ADVFS_E_OK : ADVFS_E_CORRUPT;

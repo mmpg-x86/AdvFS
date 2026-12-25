@@ -109,6 +109,8 @@ struct ck {
 	bool		 maps;		/* those of the volumes are set */
 	bool		 crowded;	/* no space to separate shared blocks */
 	bool		 hold;		/* only report */
+	bool		 doubt;		/* a file can have blocks that are not
+					 * its own, see check_missed() */
 	bool		 nomem;
 	uint32_t	 round;
 	uint32_t	 rfixed, rerr, rleak;	/* of this round */
@@ -2239,7 +2241,7 @@ chain_find(struct ck *ck, const advfs_file_t *f, uint32_t seq,
 	for (i = lo; i < ck->nxtra && ck->xtra[i].num == f->tag.num; i++) {
 		x = &ck->xtra[i];
 		if (x->seq != seq || x->page < f->map.npages ||
-		    (x->page == f->map.npages && f->map.nent > 0) ||
+		    (x->page == f->map.npages && f->map.open) ||
 		    cell_claimed(ck, &x->ref) || cell_in(&x->ref, cell, have))
 			continue;
 		if (found != NULL) {
@@ -2402,6 +2404,81 @@ file_end(const advfs_file_t *f)
 	return n < UINT32_MAX ? (uint32_t)n : UINT32_MAX;
 }
 
+/* Whether a map has the block, and for which page */
+static bool
+map_has(const advfs_map_t *map, uint32_t vd, uint32_t blk, uint32_t *page)
+{
+	const advfs_run_t *r;
+	uint32_t i;
+
+	for (i = 0; i < map->nrun; i++) {
+		r = &map->run[i];
+		if (r->blk != ADVFS_XTNT_TERM && r->vd == vd &&
+		    blk >= r->blk && blk - r->blk < r->cnt) {
+			*page = r->page + (blk - r->blk);
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Whether the file has lost pages with the mcell at c: they are not in its map,
+ * but their blocks are allocated, and nobody has them.  hole: whether the map
+ * has nothing at all for one of them.  moved: whether the map has one of the
+ * blocks, but for another page.
+ *
+ * A crash can leave mcells with extents behind that never were in the map, or
+ * are not any more.  The module allocates and frees the blocks of those
+ * together with the reference, but for large changes it takes several
+ * transactions, and then this is true for them as well.
+ */
+static bool
+cell_missed(struct ck *ck, const advfs_file_t *f, const advfs_cell_ref_t *c,
+    bool *hole, bool *moved)
+{
+	const struct volst *s = vol_st(ck, c->vd);
+	uint32_t i, n, len, page, blk, cnt, vd, b;
+	const advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	bool missed = false, mapped;
+
+	*hole = *moved = false;
+	if (s == NULL || s->sbm == NULL ||
+	    cell_read(ck, c, &pg) != ADVFS_E_OK)
+		return false;		/* that is reported elsewhere */
+	xx = advfs_rec_find(&pg.bsMCA[c->cell], ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA), &len);
+	if (xx == NULL)
+		return false;
+	n = (len - (uint32_t)offsetof(advfs_xtra_xt_t, bsXA)) /
+	    (uint32_t)sizeof(advfs_extent_t);
+	if (n > ADVFS_R16(xx->xCnt))
+		n = ADVFS_R16(xx->xCnt);
+	for (i = 0; i < n; i++) {
+		page = ADVFS_R32(xx->bsXA[i].bfPage);
+		blk = ADVFS_R32(xx->bsXA[i].vdBlk);
+		/* Nothing tells how long the last one is */
+		cnt = i + 1U < n ? ADVFS_R32(xx->bsXA[i + 1U].bfPage) : page;
+		cnt = cnt > page ? cnt - page : 1U;
+		for (; cnt > 0 && page < file_end(f) && blk < s->pgs;
+		    cnt--, page++, blk++) {
+			mapped = advfs_map_find(&f->map, page, &vd, &b);
+			if (!bit_get(s->sbm, blk) ||
+			    (mapped && vd == c->vd && b == blk))
+				continue;
+			if (bit_get(s->used, blk)) {
+				*moved = *moved ||
+				    map_has(&f->map, c->vd, blk, &b);
+				continue;
+			}
+			missed = true;
+			*hole = *hole || !mapped;
+		}
+	}
+	return missed;
+}
+
 /*
  * The extent map of a file ends with an error.  If that is because of a wrong
  * reference to the next mcell, the others are still there with their tag, and
@@ -2421,7 +2498,7 @@ chain_repair(struct ck *ck, advfs_file_t *f, uint32_t seq)
 	const advfs_cell_ref_t *at;
 	const struct xtra *x;
 	uint32_t have, pages = 0;
-	bool only, good = false, sure;
+	bool only, good = false, sure, hole, moved;
 	advfs_file_t g;
 	int rc;
 
@@ -2443,6 +2520,11 @@ again:
 	x = chain_find(ck, f, seq, f->map.cell, have, &only);
 	if (x == NULL ||
 	    (f->map.err == ADVFS_MAP_OK && file_end(f) <= x->page))
+		return true;
+	/* It never was a part of the file if the map has an end there */
+	if (f->map.err == ADVFS_MAP_OK && f->map.nent > 0 &&
+	    x->page == f->map.npages &&
+	    !cell_missed(ck, f, &x->ref, &hole, &moved))
 		return true;
 	at = &f->map.cell[have - 1U];
 
@@ -4091,6 +4173,496 @@ check_sbm(struct ck *ck)
 }
 
 /* ------------------------------------------------------------------ */
+/* Mcells that nothing leads to                                       */
+/* ------------------------------------------------------------------ */
+
+/* Blocks in mcells of a file that are not in its map */
+struct piece {
+	uint32_t	 vd, blk, cnt;
+};
+
+/* All pieces that the file of x has lost.  False: not enough memory. */
+static bool
+left_pieces(struct ck *ck, const struct xtra *x, struct piece **piece,
+    uint32_t *npiece)
+{
+	uint32_t i, k, n, len, page, end, alloc = 0;
+	const advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	const struct xtra *y;
+	struct piece *p;
+
+	*piece = NULL;
+	*npiece = 0;
+	for (i = 0; i < ck->nxtra; i++) {
+		y = &ck->xtra[i];
+		if (y->num != x->num || y->seq != x->seq ||
+		    cell_claimed(ck, &y->ref) ||
+		    cell_read(ck, &y->ref, &pg) != ADVFS_E_OK)
+			continue;
+		xx = advfs_rec_find(&pg.bsMCA[y->ref.cell],
+		    ADVFS_BSR_XTRA_XTNTS, offsetof(advfs_xtra_xt_t, bsXA),
+		    &len);
+		if (xx == NULL)
+			continue;
+		n = (len - (uint32_t)offsetof(advfs_xtra_xt_t, bsXA)) /
+		    (uint32_t)sizeof(advfs_extent_t);
+		if (n > ADVFS_R16(xx->xCnt))
+			n = ADVFS_R16(xx->xCnt);
+		for (k = 0; k < n; k++) {
+			if (*npiece == alloc) {
+				alloc = alloc * 2U + 64U;
+				p = realloc(*piece, alloc * sizeof(*p));
+				if (p == NULL) {
+					free(*piece);
+					ck->nomem = true;
+					return false;
+				}
+				*piece = p;
+			}
+			p = &(*piece)[*npiece];
+			page = ADVFS_R32(xx->bsXA[k].bfPage);
+			end = k + 1U < n ?
+			    ADVFS_R32(xx->bsXA[k + 1U].bfPage) : page;
+			p->vd = y->ref.vd;
+			p->blk = ADVFS_R32(xx->bsXA[k].vdBlk);
+			/* Nothing tells how long the last one is */
+			p->cnt = end > page ? end - page : 1U;
+			if (p->blk != ADVFS_XTNT_TERM &&
+			    p->blk != ADVFS_PERM_HOLE_START)
+				(*npiece)++;
+		}
+	}
+	return true;
+}
+
+/*
+ * Whether a block that the map has cannot be one of the file: it is free, or
+ * it is in another file as well, or in an mcell that is left over.
+ */
+static bool
+blk_wrong(struct ck *ck, const struct piece *p, uint32_t np, uint32_t vd,
+    uint32_t blk)
+{
+	const struct volst *s = vol_st(ck, vd);
+	uint32_t i;
+
+	if (s == NULL || s->sbm == NULL || blk >= s->pgs ||
+	    !bit_get(s->sbm, blk) || bit_get(s->dup, blk))
+		return true;
+	for (i = 0; i < np; i++) {
+		if (p[i].vd == vd && blk >= p[i].blk &&
+		    blk - p[i].blk < p[i].cnt)
+			return true;
+	}
+	return false;
+}
+
+/* Whether the map has wrong blocks for a page of the mcell */
+static bool
+pages_wrong(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
+    const struct piece *piece, uint32_t npiece)
+{
+	uint32_t n, len, page, end, vd, blk;
+	const advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+
+	if (cell_read(ck, &x->ref, &pg) != ADVFS_E_OK)
+		return true;
+	xx = advfs_rec_find(&pg.bsMCA[x->ref.cell], ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA), &len);
+	if (xx == NULL)
+		return true;
+	n = (len - (uint32_t)offsetof(advfs_xtra_xt_t, bsXA)) /
+	    (uint32_t)sizeof(advfs_extent_t);
+	if (n > ADVFS_R16(xx->xCnt))
+		n = ADVFS_R16(xx->xCnt);
+	if (n == 0)
+		return false;
+	end = ADVFS_R32(xx->bsXA[n - 1U].bfPage);
+	if (ADVFS_R32(xx->bsXA[n - 1U].vdBlk) != ADVFS_XTNT_TERM &&
+	    end < f->map.npages)
+		end++;
+	if (end > f->map.npages)
+		end = f->map.npages;
+	for (page = x->page; page < end; page++) {
+		if (advfs_map_find(&f->map, page, &vd, &blk) &&
+		    blk_wrong(ck, piece, npiece, vd, blk))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Put an mcell back into the chain that leaves it out, behind the one with the
+ * number at.  This is only right if all others stay in the chain.
+ *
+ * An extent has no length of its own.  If there is no hole in front of the gap,
+ * the last extent there seems to go on up to the next mcell, over blocks that
+ * are not the file's.  So the map can have other blocks for the pages of this
+ * mcell and still be the wrong one.  But if nothing is wrong with those blocks,
+ * then this mcell is an old copy, for example from before the file was moved.
+ */
+static int
+cell_insert(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
+    uint32_t at, const struct piece *piece, uint32_t npiece)
+{
+	uint32_t i, b, vd, blk, blk2, page;
+	bool other = false, wrong = false, had;
+	const struct volst *s;
+	const advfs_run_t *r;
+	advfs_file_t g;
+	int rc;
+
+	rc = chain_link(ck, &f->map.cell[at], at == 0, &x->ref);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	rc = advfs_file_open(ck->dom, f->tag.num, &g);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	if (g.map.err != ADVFS_MAP_OK || g.map.npages < f->map.npages)
+		rc = ADVFS_E_CORRUPT;
+	for (i = 0; i < f->map.ncell && rc == ADVFS_E_OK; i++) {
+		if (!cell_in(&f->map.cell[i], g.map.cell, g.map.ncell))
+			rc = ADVFS_E_CORRUPT;
+	}
+	/* Nor may it take blocks that the others have, or that are free */
+	for (i = 0; i < g.map.nrun && rc == ADVFS_E_OK; i++) {
+		r = &g.map.run[i];
+		s = vol_st(ck, r->vd);
+		for (b = 0; b < r->cnt; b++) {
+			page = r->page + b;
+			had = advfs_map_find(&f->map, page, &vd, &blk);
+			if (r->blk == ADVFS_XTNT_TERM) {
+				other = other || had;
+				wrong = wrong || (had && blk_wrong(ck, piece,
+				    npiece, vd, blk));
+				continue;
+			}
+			if (had && vd == r->vd && blk == r->blk + b)
+				continue;
+			other = other || had;
+			wrong = wrong || (had && blk_wrong(ck, piece, npiece,
+			    vd, blk));
+			blk = r->blk + b;
+			if (s == NULL || s->sbm == NULL ||
+			    !bit_get(s->sbm, blk) || bit_get(s->dup, blk) ||
+			    (bit_get(s->used, blk) &&
+			    /* Only this file has it, and not there any more */
+			    (!map_has(&f->map, r->vd, blk, &page) ||
+			    (advfs_map_find(&g.map, page, &vd, &blk2) &&
+			    vd == r->vd && blk2 == blk)))) {
+				rc = ADVFS_E_CORRUPT;
+				break;
+			}
+		}
+	}
+	if (rc == ADVFS_E_OK && other && !wrong)
+		rc = ADVFS_E_CORRUPT;
+	advfs_file_close(&g);
+	return rc;
+}
+
+/* Where cell_insert() can put an mcell.  False: nowhere */
+static bool
+cell_place(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
+    const struct piece *piece, uint32_t npiece, uint32_t *at)
+{
+	uint32_t i;
+	int rc;
+
+	for (i = f->map.ncell; i-- > 0; ) {
+		advfs_dom_save(ck->dom);
+		rc = cell_insert(ck, f, x, i, piece, npiece);
+		advfs_dom_undo(ck->dom);
+		if (rc == ADVFS_E_NOMEM)
+			ck->nomem = true;
+		if (rc == ADVFS_E_OK || ck->nomem) {
+			*at = i;
+			return !ck->nomem;
+		}
+	}
+	return false;
+}
+
+/* An mcell with the tag of a file that is in use */
+static bool
+cell_of_file(struct ck *ck, uint32_t num, uint32_t seq,
+    const advfs_cell_ref_t *c)
+{
+	const struct tagst *t;
+
+	if (num < ADVFS_TAG_ROOT || num >= ck->ntags || cell_claimed(ck, c) ||
+	    (num < ck->nfreed && bit_get(ck->freed, num)))
+		return false;
+	t = &ck->tag[num];
+	return (t->state == T_FILE || t->state == T_DIR) && !t->deleted &&
+	    seq == t->seq;
+}
+
+/* The next record in an mcell.  NULL at the end, and *type is ADVFS_BSR_NIL if
+ * that is as it should be. */
+static const uint8_t *
+cell_rec(const advfs_mcell_t *mc, uint32_t *off, uint8_t *type, uint32_t *len)
+{
+	advfs_mcell_rec_t hdr;
+	const uint8_t *rec;
+
+	*type = ADVFS_BSR_NIL;
+	if (*off + sizeof(hdr) > ADVFS_BSC_R_SZ)
+		return NULL;
+	rec = mc->bsMR0 + *off;
+	memcpy(&hdr, rec, sizeof(hdr));
+	*type = hdr.type;
+	if (hdr.type == ADVFS_BSR_NIL || hdr.bCnt < sizeof(hdr) ||
+	    hdr.bCnt > ADVFS_BSC_R_SZ - *off)
+		return NULL;
+	*off += (hdr.bCnt + 3U) & ~3U;
+	*len = hdr.bCnt - (uint32_t)sizeof(hdr);
+	return rec + sizeof(hdr);
+}
+
+/*
+ * Whether the attribute with this head has a newer value in p, or was deleted.
+ * The module links a new value and only then frees the mcells of a long old
+ * one, and a crash can come in between.
+ */
+static bool
+prop_replaced(const advfs_props_t *p, const uint8_t *rec, uint32_t len)
+{
+	advfs_pl_head_t h;
+	uint32_t i, n;
+
+	if (len < sizeof(h))
+		return false;
+	memcpy(&h, rec, sizeof(h));
+	if (ADVFS_R64(h.flags) & ADVFS_PL_DELETED)
+		return true;
+	n = ADVFS_R32(h.namelen);
+	if (n < 2U || n > len - sizeof(h))
+		return false;
+	for (i = 0; i < p->nprop; i++) {
+		if (p->prop[i].bad == NULL && p->prop[i].namelen == n - 1U &&
+		    memcmp(p->prop[i].name, rec + sizeof(h), n - 1U) == 0)
+			return true;
+	}
+	return false;
+}
+
+/* Mcells with extended attributes of files, but in no list */
+struct left {
+	advfs_cell_ref_t ref;
+	uint32_t	 num, seq;
+};
+
+/* The numbers of the entries in the mcell are those of attributes that were
+ * replaced: their heads are in the mcells left[] with the same tag */
+static bool
+props_old(struct ck *ck, const struct left *left, uint32_t nleft,
+    const struct left *l, const advfs_props_t *p)
+{
+	advfs_bmt_page_t pg, pg2;
+	uint32_t i, off = 0, off2, len, num, n2;
+	const uint8_t *rec, *head;
+	uint8_t type, type2;
+	bool found;
+
+	if (cell_read(ck, &l->ref, &pg) != ADVFS_E_OK)
+		return false;
+	while ((rec = cell_rec(&pg.bsMCA[l->ref.cell], &off, &type, &len)) !=
+	    NULL) {
+		if (type == ADVFS_BSR_PROPLIST_HEAD) {
+			if (!prop_replaced(p, rec, len))
+				return false;
+			continue;
+		}
+		if (type != ADVFS_BSR_PROPLIST_DATA ||
+		    len < sizeof(advfs_pl_data_t))
+			return false;
+		memcpy(&num, rec, sizeof(num));
+		found = false;
+		for (i = 0; i < nleft && !found; i++) {
+			if (left[i].num != l->num || left[i].seq != l->seq ||
+			    cell_read(ck, &left[i].ref, &pg2) != ADVFS_E_OK)
+				continue;
+			off2 = 0;
+			while (!found && (head = cell_rec(
+			    &pg2.bsMCA[left[i].ref.cell], &off2, &type2,
+			    &len)) != NULL) {
+				if (type2 != ADVFS_BSR_PROPLIST_HEAD ||
+				    len < sizeof(advfs_pl_head_t))
+					continue;
+				memcpy(&n2, head + offsetof(advfs_pl_head_t,
+				    pl_num), sizeof(n2));
+				found = n2 == num &&
+				    prop_replaced(p, head, len);
+			}
+		}
+		if (!found)
+			return false;
+	}
+	return type == ADVFS_BSR_NIL;
+}
+
+/* Which mcells of files have something else than extents */
+static struct left *
+left_find(struct ck *ck, uint32_t *nleft)
+{
+	struct left *left = NULL, *q;
+	uint32_t i, alloc = 0, listed;
+	const advfs_mcell_t *mc;
+	advfs_bmt_page_t pg;
+	advfs_cell_ref_t c;
+
+	*nleft = 0;
+	for (i = 0; i < ck->dom->nvol; i++) {
+		c.vd = ck->vol[i].vd;
+		for (c.page = 0; c.page < ck->vol[i].bmt_pages; c.page++) {
+			if (advfs_rsv_read(ck->dom, c.vd, ADVFS_RSV_BMT,
+			    c.page, &pg) != ADVFS_E_OK ||
+			    advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
+				continue;
+			listed = free_cells(&pg);
+			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
+				mc = &pg.bsMCA[c.cell];
+				if ((listed & (1U << c.cell)) ||
+				    !cell_of_file(ck, ADVFS_R32(mc->tag.num),
+				    ADVFS_R32(mc->tag.seq), &c) ||
+				    advfs_rec_find(mc, ADVFS_BSR_XTNTS,
+				    sizeof(advfs_extent_rec_t), NULL) !=
+				    NULL ||
+				    advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+				    offsetof(advfs_xtra_xt_t, bsXA), NULL) !=
+				    NULL)
+					continue;
+				if (*nleft == alloc) {
+					alloc = alloc * 2U + 16U;
+					q = realloc(left, alloc * sizeof(*q));
+					if (q == NULL) {
+						free(left);
+						ck->nomem = true;
+						return NULL;
+					}
+					left = q;
+				}
+				left[*nleft].ref = c;
+				left[*nleft].num = ADVFS_R32(mc->tag.num);
+				left[(*nleft)++].seq = ADVFS_R32(mc->tag.seq);
+			}
+		}
+	}
+	return left;
+}
+
+/*
+ * Mcells with extents of a file that are not in its map.  First those that can
+ * be put back, or that nothing can be done about.  old: those whose pages the
+ * map has with other blocks, so one of them is an old copy.  True if nothing
+ * may be freed.
+ */
+static bool
+check_missed(struct ck *ck, bool old, bool keep)
+{
+	uint32_t i, last = 0, at = 0, npiece;
+	bool hole, moved, missed, place, wrong;
+	const struct xtra *x;
+	struct piece *piece;
+	advfs_file_t f;
+
+	for (i = 0; i < ck->nxtra && !ck->nomem; i++) {
+		x = &ck->xtra[i];
+		if (x->num == last || !cell_of_file(ck, x->num, x->seq,
+		    &x->ref))
+			continue;
+		if (advfs_file_open(ck->dom, x->num, &f) != ADVFS_E_OK) {
+			keep = true;
+			continue;
+		}
+		missed = cell_missed(ck, &f, &x->ref, &hole, &moved);
+		if ((!missed && !moved) ||
+		    !left_pieces(ck, x, &piece, &npiece)) {
+			advfs_file_close(&f);
+			continue;
+		}
+		place = cell_place(ck, &f, x, piece, npiece, &at);
+		wrong = hole ||
+		    pages_wrong(ck, &f, x, piece, npiece);
+		/* Blocks that the file got again are nothing it has lost */
+		if (!missed && !place && !wrong)
+			;
+		else if (old && !place && !wrong) {
+			if (prob(ck, keep ? NOFIX : RISK, "tag %u: mcell %u.%u "
+			    "on volume %u has other blocks for page %u than "
+			    "its extent map", x->num, x->ref.page, x->ref.cell,
+			    x->ref.vd, x->page))
+				done(ck, ADVFS_E_OK, "");  /* it is freed */
+			else
+				keep = true;
+		} else if (!old && (place || wrong)) {
+			keep = ck->doubt = true;
+			last = x->num;		/* the next round has more */
+			if (prob(ck, place ? RISK : NOFIX, "tag %u: its extent "
+			    "map leaves out mcell %u.%u on volume %u, which "
+			    "has page %u", x->num, x->ref.page, x->ref.cell,
+			    x->ref.vd, x->page))
+				done(ck, cell_insert(ck, &f, x, at, piece,
+				    npiece), "linking the mcell");
+		}
+		free(piece);
+		advfs_file_close(&f);
+	}
+	return keep;
+}
+
+/*
+ * What is about to be freed, but has the tag of a file that is there: one wrong
+ * reference can lead around a part of the file, and all that is left makes
+ * sense.  Only free what a crash can have left behind.
+ */
+static void
+check_left(struct ck *ck)
+{
+	struct left *left;
+	advfs_props_t p;
+	advfs_file_t f;
+	uint32_t i, nleft, last = 0;
+	bool keep;
+	int rc;
+
+	keep = check_missed(ck, false, false);
+	keep = check_missed(ck, true, keep);
+
+	left = left_find(ck, &nleft);
+	for (i = 0; i < nleft && !ck->nomem; i++) {
+		if (left[i].num == last)
+			continue;
+		rc = advfs_file_open(ck->dom, left[i].num, &f);
+		if (rc == ADVFS_E_OK) {
+			rc = advfs_props_load(ck->dom, &f, &p);
+			advfs_file_close(&f);
+		}
+		if (rc != ADVFS_E_OK) {
+			keep = true;
+			continue;
+		}
+		if (!props_old(ck, left, nleft, &left[i], &p)) {
+			last = left[i].num;
+			if (prob(ck, keep ? NOFIX : RISK, "tag %u: mcell %u.%u "
+			    "on volume %u has something of it, like extended "
+			    "attributes, but nothing leads to it", left[i].num,
+			    left[i].ref.page, left[i].ref.cell,
+			    left[i].ref.vd))
+				done(ck, ADVFS_E_OK, "");  /* it is freed */
+			else
+				keep = true;
+		}
+		advfs_props_free(&p);
+	}
+	free(left);
+	ck->incomplete = ck->incomplete || keep;
+}
+
+/* ------------------------------------------------------------------ */
 /* Rounds                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -4125,7 +4697,7 @@ round_init(struct ck *ck)
 	ck->rfixed = ck->rerr = ck->rleak = 0;
 	ck->nkinds = 0;
 	ck->incomplete = ck->owners = ck->home_names = ck->maps = false;
-	ck->crowded = false;
+	ck->crowded = ck->doubt = false;
 	ck->lost_found = ck->nbehind = 0;
 	ck->res->fatal = ck->res->missing_vol = false;
 	ck->res->nfiles = ck->res->ndirs = ck->res->nother = 0;
@@ -4202,16 +4774,23 @@ check_round(struct ck *ck)
 	if (ck->res->fatal)
 		return;
 	check_lost(ck);
+	if (!ck->incomplete)
+		check_left(ck);
 	ck->owners = !ck->incomplete;
+	/* What is wrong with the blocks of a file tells that another mcell is
+	 * right, so this has to stay until that is in its place.  A directory
+	 * that lacks a part, or has another one, cannot be repaired either. */
+	ck->hold = ck->doubt;
 	check_dups(ck);
 	/* A repair of a directory could write to a block of another file */
-	ck->hold = ck->crowded;
+	ck->hold = ck->doubt || ck->crowded;
 	check_tree(ck);
-	ck->hold = false;
+	ck->hold = ck->doubt;
 	check_rbmt_free(ck);
 	check_bmt_free(ck);
 	check_tag_free(ck);
 	check_sbm(ck);
+	ck->hold = false;
 }
 
 /* What is only in the journal looks like damage until it is replayed */

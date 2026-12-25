@@ -85,6 +85,7 @@ typedef struct advfs_map {
 	advfs_cell_ref_t last_cell;
 	uint32_t	 last_idx;
 	uint32_t	 nent;		/* entries read */
+	bool		 open;		/* the last one has a block */
 	enum advfs_map_err err;
 	const char	*why;		/* the error in words */
 } advfs_map_t;

@@ -1074,6 +1074,387 @@ test_hole(void)
 	}
 }
 
+/* What is wrong with the image of make_skip() */
+enum { S_GOOD, S_BIT, S_SKIP, S_FREE, S_END, S_MOVED,
+    S_LOST, S_COPY, S_ATTR, S_OLD_ATTR };
+
+/* How its map is divided: every mcell has an entry for its end, or only the
+ * last one.  Then the extent in front of a gap seems to go on over it, in
+ * L_INSIDE just over the blocks that the lost mcell has. */
+static enum { L_ENDS, L_FULL, L_INSIDE } layout;
+
+/*
+ * A file with five pages in three mcells, and one that nothing leads to, with
+ * an extended attribute or other blocks for two of the pages.  Flips a bit of
+ * the reference in the mcell cell.
+ */
+static bool
+make_skip(const char *image, int what, uint32_t cell, uint32_t bit)
+{
+	static const char *const names[] = { "file" };
+	static const uint32_t tags[] = { 20 };
+	uint8_t page[ADVFS_PGSZ], *id, *vd;
+	uint32_t off, i, nvd, first;
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_pl_head_t *h;
+	advfs_bmt_page_t pg;
+	uint32_t blk[2], k;
+	advfs_mcell_t *mc;
+	advfs_dom_t dom;
+	char cmd[64];
+	int rc;
+
+	snprintf(cmd, sizeof(cmd), "cp clean.img %s", image);
+	if (sh(cmd) != 0 || open_dom(&dom, image) != ADVFS_E_OK)
+		return false;
+	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 5 * ADVFS_PGSZ, "0", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	for (i = 1; i < 4; i++) {
+		mc = &pg.bsMCA[i];
+		memset(mc, 0, sizeof(*mc));
+		mc->tag = pg.bsMCA[0].tag;
+		mc->linkSegment = ADVFS_W16((uint16_t)i);
+		off = 0;
+		if (i == 3 && what != S_COPY) {
+			h = rec_add(mc, &off, ADVFS_BSR_PROPLIST_HEAD,
+			    sizeof(*h) + 16U);
+			memset(h, 0, sizeof(*h) + 16U);
+			h->pl_num = ADVFS_W32(1);
+			h->namelen = ADVFS_W32(7);
+			h->valuelen = ADVFS_W32(5);
+			memcpy(h->buffer, "user.a", 7);
+			memcpy(h->buffer + 8, "value", 5);
+			if (what == S_OLD_ATTR)
+				h->flags = ADVFS_W64(ADVFS_PL_DELETED);
+			break;
+		}
+		xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+		xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+		xx->xCnt = ADVFS_W16(2);
+		first = i == 3 ? 1 : 2U * i - 1U;
+		blk[0] = BLK + 40U * i;
+		blk[1] = blk[0] + 1U;
+		xx->bsXA[1].bfPage = ADVFS_W32(first + 2U);
+		xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		if (i == 1 && layout != L_ENDS) {
+			blk[0] = layout == L_FULL ? BLK + 40U : BLK + 22U;
+			blk[1] = layout == L_FULL ? BLK + 50U : BLK + 21U;
+			xx->bsXA[1].bfPage = ADVFS_W32(first + 1U);
+			xx->bsXA[1].vdBlk = ADVFS_W32(blk[1]);
+		}
+		xx->bsXA[0].bfPage = ADVFS_W32(first);
+		xx->bsXA[0].vdBlk = ADVFS_W32(blk[0]);
+		for (k = 0; k < 2; k++) {
+			rc |= advfs_sbm_modify(&dom, 1, blk[k], 1,
+			    what != S_END && (what != S_FREE || i != 1));
+			memset(page, (int)('0' + 2U * i + k), sizeof(page));
+			rc |= advfs_dom_write(&dom, 1, blk[k], page);
+		}
+	}
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (xr == NULL)
+		return false;
+	xr->chainVdIndex = ADVFS_W32(1);
+	xr->chainMCId.page = PAGE;
+	xr->chainMCId.cell = 1;
+	xr->firstXtnt.mcellCnt = ADVFS_W16(3);
+	if (layout != L_ENDS)
+		xr->firstXtnt.xCnt = ADVFS_W16(1);
+	mc = &pg.bsMCA[1];
+	mc->nextVdIndex = ADVFS_W16(1);
+	mc->nextMCId.page = PAGE;
+	mc->nextMCId.cell = 2;
+	i = 3;
+	if (what == S_MOVED)
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 21U, 2, true);
+	if (what == S_LOST)
+		mc->nextMCId.page = 0x7fffffU;
+	if (what == S_FREE || what == S_SKIP || what == S_MOVED ||
+	    what == S_LOST)
+		xr->chainMCId.cell = 2;
+	if (what == S_END)
+		memset(&xr->chainMCId, 0, sizeof(xr->chainMCId));
+	if (what >= S_COPY)
+		i = 4;
+	if (what == S_BIT) {
+		id = cell == 0 ? (uint8_t *)&xr->chainMCId :
+		    (uint8_t *)&mc->nextMCId;
+		vd = cell == 0 ? (uint8_t *)&xr->chainVdIndex :
+		    (uint8_t *)&mc->nextVdIndex;
+		nvd = cell == 0 ? 32 : 16;
+		if (bit < 32)
+			id[bit / 8U] ^= (uint8_t)(1U << (bit % 8U));
+		else if (bit < 32 + nvd)
+			vd[(bit - 32U) / 8U] ^= (uint8_t)(1U << (bit % 8U));
+	}
+	pg.nextfreeMCId.cell = i & 0x1fU;
+	pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - i);
+	if (i == 3) {
+		memset(&pg.bsMCA[3], 0, sizeof(pg.bsMCA[3]));
+		pg.bsMCA[3].nextMCId.page = PAGE;
+		pg.bsMCA[3].nextMCId.cell = 4;
+	}
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_dom_commit(&dom);
+	advfs_dom_close(&dom);
+	return rc == ADVFS_E_OK;
+}
+
+/* A reference that leads around a part of a file.  All that is left makes
+ * sense, so only the tag in the other mcells tells it. */
+static void
+test_skip(void)
+{
+	uint32_t cell, bit;
+	int rc;
+
+	printf("== a reference that leads around a part of a file\n");
+	for (layout = L_ENDS; layout <= L_INSIDE; layout++) {
+		CHECK(make_skip("s.img", S_GOOD, 0, 0));
+		CHECK(fsck("--strict s.img") == 0);
+		CHECK(sh("rm -rf k0 && mkdir k0") == 0 &&
+		    fsck("-S k0 s.img") == 0);
+
+		for (cell = 0; cell < 2; cell++) {
+			for (bit = 0; bit < (cell == 0 ? 64U : 48U); bit++) {
+				CHECK(make_skip("k.img", S_BIT, cell, bit));
+				CHECK(sh("cp k.img w.img") == 0);
+				rc = fsck("-p k.img");
+				CHECK(rc == 4 || rc == 1 || rc == 0);
+				CHECK(sh("rm -rf k1 && mkdir k1") == 0);
+				if (rc == 4)
+					CHECK(sh("cmp k.img w.img") == 0);
+				else
+					CHECK(fsck("-S k1 k.img") == 0 &&
+					    sh("cmp k0/file k1/file") == 0);
+				CHECK(fsck("-y w.img") <= 1);
+				CHECK(fsck("--strict w.img") == 0);
+				CHECK(sh("rm -rf k1 && mkdir k1") == 0);
+				CHECK(fsck("-S k1 w.img") == 0);
+				CHECK(sh("cmp k0/file k1/file") == 0);
+			}
+		}
+
+		CHECK(make_skip("k.img", S_SKIP, 0, 0));
+		CHECK(sh("cp k.img w.img") == 0);
+		CHECK(fsck("k.img") == 4);
+		CHECK(strstr(out, "tag 20: its extent map leaves out mcell") !=
+		    NULL);
+		CHECK(fsck("-p k.img") == 4);
+		CHECK(sh("cmp k.img w.img") == 0);
+		CHECK(fsck("-y k.img") == 1);
+		CHECK(fsck("--strict k.img") == 0);
+		CHECK(sh("rm -rf k1 && mkdir k1") == 0);
+		CHECK(fsck("-S k1 k.img") == 0);
+		CHECK(sh("cmp k0/file k1/file") == 0);
+
+		/* It cannot be linked because its own reference is wrong, too,
+		 * but nothing may take it */
+		CHECK(make_skip("k.img", S_LOST, 0, 0));
+		CHECK(sh("cp k.img w.img") == 0);
+		CHECK(fsck("-p k.img") == 4);
+		CHECK(strstr(out, "tag 20: its extent map leaves out mcell") !=
+		    NULL);
+		CHECK(sh("cmp k.img w.img") == 0);
+		CHECK(fsck("-y k.img") == 4);
+		CHECK(fsck("k.img") == 4);
+		CHECK(strstr(out, "tag 20: its extent map leaves out mcell") !=
+		    NULL);
+	}
+	layout = L_ENDS;
+	CHECK(make_skip("s.img", S_GOOD, 0, 0));
+	CHECK(sh("rm -rf k0 && mkdir k0") == 0 &&
+	    fsck("-S k0 s.img") == 0);
+
+	/* The blocks were never allocated: this is from a crash */
+	CHECK(make_skip("k.img", S_FREE, 0, 0));
+	CHECK(fsck("-p k.img") == 1);
+	CHECK(fsck("--strict k.img") == 0);
+
+	CHECK(make_skip("k.img", S_END, 0, 0));
+	CHECK(fsck("-p k.img") == 1);
+	CHECK(fsck("--strict k.img") == 0);
+
+	/* An old copy of a part, whose blocks were not freed yet */
+	CHECK(make_skip("k.img", S_COPY, 0, 0));
+	CHECK(sh("cp k.img w.img") == 0);
+	CHECK(fsck("-p k.img") == 4);
+	CHECK(strstr(out, "has other blocks for page 1 than") != NULL);
+	CHECK(sh("cmp k.img w.img") == 0);
+	CHECK(fsck("-y k.img") == 1);
+	CHECK(fsck("--strict k.img") == 0);
+	CHECK(sh("rm -rf k1 && mkdir k1") == 0);
+	CHECK(fsck("-S k1 k.img") == 0 && sh("cmp k0/file k1/file") == 0);
+
+	/* The same without an end behind it: the file was moved */
+	layout = L_FULL;
+	CHECK(make_skip("k.img", S_MOVED, 0, 0));
+	CHECK(sh("rm -rf k0 && mkdir k0") == 0 &&
+	    fsck("-S k0 k.img") == 0);
+	CHECK(sh("cp k.img w.img") == 0);
+	CHECK(fsck("-p k.img") == 4);
+	CHECK(strstr(out, "has other blocks for page 1 than") != NULL);
+	CHECK(sh("cmp k.img w.img") == 0);
+	CHECK(fsck("-y k.img") == 1);
+	CHECK(fsck("--strict k.img") == 0);
+	CHECK(sh("rm -rf k1 && mkdir k1") == 0);
+	CHECK(fsck("-S k1 k.img") == 0 && sh("cmp k0/file k1/file") == 0);
+	layout = L_ENDS;
+	CHECK(make_skip("s.img", S_GOOD, 0, 0));
+	CHECK(sh("rm -rf k0 && mkdir k0") == 0 &&
+	    fsck("-S k0 s.img") == 0);
+
+	/* An attribute that no list has */
+	CHECK(make_skip("k.img", S_ATTR, 0, 0));
+	CHECK(sh("cp k.img w.img") == 0);
+	CHECK(fsck("k.img") == 4);
+	CHECK(strstr(out, "tag 20: mcell") != NULL);
+	CHECK(fsck("-p k.img") == 4);
+	CHECK(sh("cmp k.img w.img") == 0);
+	CHECK(fsck("-y k.img") == 1);
+	CHECK(fsck("--strict k.img") == 0);
+	/* But one that was deleted can be left by a crash */
+	CHECK(make_skip("k.img", S_OLD_ATTR, 0, 0));
+	CHECK(fsck("-p k.img") == 1);
+	CHECK(fsck("--strict k.img") == 0);
+}
+
+/*
+ * Two wrong references in one file.  It has a page in each of the mcells 0 to
+ * 4, and only the last has an entry for the end, so that no hole tells about
+ * the gaps.
+ */
+static void
+test_two(void)
+{
+	static const char *const names[] = { "file" };
+	static const uint32_t tags[] = { 20 };
+	static const char *const inner[] = { "in1", "in2", "in3", "in4" };
+	static const uint32_t itags[] = { 31, 32, 33, 34 };
+	uint8_t page[ADVFS_PGSZ];
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_mcell_t *mc;
+	advfs_dom_t dom;
+	uint32_t i, k, off;
+	int rc;
+
+	printf("== two references that lead around parts of a file\n");
+	/* 0: a good one.  1: two gaps.  2: also a bad reference in what is
+	 * left out.  3: like 1, but another file has the block behind.  4: like
+	 * 3, with a directory that has a name on each page. */
+	for (k = 0; k < 5; k++) {
+		CHECK(sh("cp clean.img t2.img") == 0);
+		CHECK(open_dom(&dom, "t2.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 5 * ADVFS_PGSZ, "0",
+		    true);
+		if (k == 4) {
+			rc |= add_file(&dom, 0, 20, S_IFDIR | 0755U,
+			    5 * ADVFS_PGSZ, "", true);
+			rc |= make_dir(&dom, 20, 20);
+		}
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
+		    sizeof(*xr), NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.xCnt = ADVFS_W16(1);
+		xr->chainVdIndex = ADVFS_W32(1);
+		xr->chainMCId.page = PAGE;
+		xr->chainMCId.cell = k == 0 ? 1 : 2;
+		for (i = 1; i < 5; i++) {
+			mc = &pg.bsMCA[i];
+			memset(mc, 0, sizeof(*mc));
+			mc->tag = pg.bsMCA[0].tag;
+			off = 0;
+			xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS,
+			    sizeof(*xx));
+			xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+			xx->xCnt = ADVFS_W16(i == 4 ? 2 : 1);
+			xx->bsXA[0].bfPage = ADVFS_W32(i);
+			xx->bsXA[0].vdBlk = ADVFS_W32(BLK + 20U + 10U * i);
+			xx->bsXA[1].bfPage = ADVFS_W32(i + 1U);
+			xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+			if (i < 4) {
+				mc->nextVdIndex = ADVFS_W16(1);
+				mc->nextMCId.page = PAGE;
+				mc->nextMCId.cell = (i + 1U) & 0x1fU;
+			}
+			memset(page, k == 4 ? 0 : (int)('0' + i), sizeof(page));
+			rc |= advfs_dom_write(&dom, 1, BLK + 20U + 10U * i,
+			    page);
+			if (k == 4)
+				rc |= add_names_at(&dom, BLK + 20U + 10U * i,
+				    &inner[i - 1U], &itags[i - 1U], 1);
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 20U + 10U * i, 1,
+			    true);
+		}
+		if (k == 1 || k >= 3)
+			pg.bsMCA[2].nextMCId.cell = 4;
+		if (k == 2)
+			pg.bsMCA[1].nextMCId.page = 0x7fffffU;
+		pg.nextfreeMCId.page = PAGE;
+		pg.nextfreeMCId.cell = 5;
+		pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - 5U);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		for (i = 0; k == 4 && i < 4; i++)
+			rc |= add_file(&dom, 6U + i, itags[i], S_IFREG | 0644U,
+			    3, inner[i], true);
+		if (k >= 3) {
+			static const char *const other[] = { "other" };
+			static const uint32_t otags[] = { 41 };
+
+			/* Right behind the block of page 2 */
+			rc |= add_file(&dom, 5, 41, S_IFREG | 0644U, 6,
+			    "other\n", true);
+			rc |= add_names(&dom, other, otags, 1);
+		}
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+
+		CHECK(sh("rm -rf k1 && mkdir k1") == 0);
+		if (k == 0) {
+			CHECK(fsck("--strict t2.img") == 0);
+			CHECK(fsck("-S k1 t2.img") == 0);
+			CHECK(sh("mv k1/file two") == 0);
+			continue;
+		}
+		CHECK(sh("cp t2.img w.img") == 0);
+		CHECK(fsck("-p t2.img") == 4);
+		CHECK(sh("cmp t2.img w.img") == 0);
+		if (k == 2) {
+			/* Nothing may take the lost mcell, however often */
+			for (i = 0; i < 2; i++) {
+				CHECK(fsck("-y t2.img") == 4);
+				CHECK(strstr(out, "leaves out mcell 2.1") !=
+				    NULL);
+				CHECK(strstr(out, "other blocks") == NULL);
+			}
+			continue;
+		}
+		CHECK(fsck("-y t2.img") == 1);
+		CHECK(strstr(out, "Freed") == NULL);
+		CHECK(fsck("--strict t2.img") == 0);
+		CHECK(fsck("-S k1 t2.img") == 0);
+		if (k == 4)
+			CHECK(sh("cd k1/file && cat in1 in2 in3 in4") == 0 &&
+			    strcmp(out, "in1in2in3in4") == 0);
+		else
+			CHECK(sh("cmp two k1/file") == 0);
+		if (k >= 3)
+			CHECK(sh("cat k1/other") == 0 &&
+			    strcmp(out, "other\n") == 0);
+	}
+}
+
 /* The free list of a BMT page leads into a file */
 static void
 test_free_list(void)
@@ -1487,6 +1868,8 @@ main(void)
 	test_maps();
 	test_hole();
 	test_free_list();
+	test_skip();
+	test_two();
 	test_faults();
 
 	printf("== a volume of Tru64\n");
