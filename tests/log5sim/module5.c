@@ -468,7 +468,7 @@ int blkdev_issue_flush(struct block_device *bdev)
 	return 0;
 }
 
-struct buffer_head *__find_get_block(struct block_device *bdev, sector_t blk,
+struct buffer_head *__find_get_block_nonatomic(struct block_device *bdev, sector_t blk,
     uint32_t size)
 {
 	struct buffer_head *bh = &bufs[blk - first_blk];
@@ -484,7 +484,7 @@ struct buffer_head *__find_get_block(struct block_device *bdev, sector_t blk,
 struct buffer_head *__getblk(struct block_device *bdev, sector_t blk,
     uint32_t size)
 {
-	struct buffer_head *bh = __find_get_block(bdev, blk, size);
+	struct buffer_head *bh = __find_get_block_nonatomic(bdev, blk, size);
 
 	if (bh || no_memory(GFP_KERNEL))
 		return bh;

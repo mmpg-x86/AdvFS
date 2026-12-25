@@ -11,6 +11,18 @@
 
 struct advfs_log5_blk;
 
+/*
+ * Commit, force and reclaim sleep, wait for I/O, and take tail_lock, lock and
+ * the lock of a buffer, in this order. So their caller must not hold a buffer
+ * lock, and no lock that is taken under one of these or in the end of a write.
+ * That includes bdev_sem and the locks of the allocator, which gets blocks back
+ * under tail_lock.
+ *
+ * The buffer of a block that is in the log has a checksum that is only right
+ * once the block goes to its place. Whoever checks blocks must do that when they
+ * are read from the disk, and not each time that a buffer is used.
+ */
+
 /* A segment that is under way */
 struct advfs_log5_seg {
 	struct advfs_log5	*log;

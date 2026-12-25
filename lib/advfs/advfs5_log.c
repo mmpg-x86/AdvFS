@@ -479,7 +479,8 @@ advfs5_log_scan(struct advfs5_log_io *io, struct advfs5_log_geo *g,
 		if (io->error)
 			return state;
 		if (state != ADVFS5_LOG_OK || s.seq != seq ||
-		    s.pages > g->ring - scan->used ||
+		    /* One unit is always free, see advfs5_run_room() */
+		    s.pages > g->ring - g->unit - scan->used ||
 		    (scan->used && s.prev_crc != scan->last.crc))
 			break;
 		scan->last = s;
