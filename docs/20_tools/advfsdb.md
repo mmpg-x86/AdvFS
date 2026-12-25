@@ -371,6 +371,11 @@ less than 4096 bytes, no control characters, and zeros behind it.  All other blo
 zeros, so the data of files is not in it.  A damaged volume can be an
 exception, see [below](#a-damaged-volume).
 
+Without `-n`, the blocks are copied as they are after a replay of the
+[journal](#the-journal).  With `-n`, they are copied as they are on the disk,
+except for the storage bitmap: it is copied as it is after the replay of the
+journal that is in the image.
+
 ### Names
 
 Without `-n`:
@@ -404,7 +409,9 @@ from them can still be there.  The journal is copied too, except for pages that
 Without `-n`, the journal is replayed into the copy and then left out, because
 it has names in it.  `fsck_advfs` then says the same of the copy as of the
 volume, without the line about the replay.  With `-n`, the copy needs a replay
-if the volume does.
+if the volume does.  Its storage bitmap already has the changes of the journal,
+and the replay makes them once more.  If the journal cannot be replayed at all,
+the storage bitmap is as on the disk.
 
 If pages of the journal are damaged, `metadump` without `-n` says so and exits
 with 1.  The images are still written:
@@ -435,7 +442,9 @@ are left out with and without `-n`:
 - a BMT page that is not valid,
 - a tag directory page whose header is not valid, or that does not have the
   number of its place,
-- a page of the storage bitmap that does not agree with the blocks in use,
+- a page of the storage bitmap that does not agree with the blocks in use, and
+  with `-n` also a block of the bitmap that was not one of the pages checked
+  after the replay,
 - the target of a symbolic link that is not as described
   [above](#what-is-in-an-image),
 - a superblock without its magic number,
