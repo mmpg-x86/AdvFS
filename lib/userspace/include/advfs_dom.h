@@ -129,7 +129,7 @@ typedef struct advfs_attr {
 	uint32_t	mode, uid, gid, rdev, nlink, flags;
 	int64_t		size;
 	int64_t		atime, mtime, ctime;
-	int32_t		uatime, umtime, uctime;
+	int32_t		atime_ns, mtime_ns, ctime_ns;	/* below 1 s */
 	advfs_tag_t	dir;		/* the directory that it is in */
 } advfs_attr_t;
 

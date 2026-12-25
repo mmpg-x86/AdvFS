@@ -645,6 +645,15 @@ tag_pages(const advfs_t64_t *t, const advfs_map_t *dir)
 	return i;
 }
 
+/* These fields are nanoseconds, unlike what their names say */
+static int32_t
+nsec_of(int32_t field)
+{
+	const uint32_t nsec = ADVFS_R32((uint32_t)field);
+
+	return nsec < 1000000000U ? (int32_t)nsec : 0;
+}
+
 static void
 attr_decode(const advfs_t64_t *t, const advfs_t64_stat_t *st, advfs_attr_t *a)
 {
@@ -661,9 +670,9 @@ attr_decode(const advfs_t64_t *t, const advfs_t64_stat_t *st, advfs_attr_t *a)
 	a->atime = (int32_t)ADVFS_R32((uint32_t)st->atime);
 	a->mtime = (int32_t)ADVFS_R32((uint32_t)st->mtime);
 	a->ctime = (int32_t)ADVFS_R32((uint32_t)st->ctime);
-	a->uatime = (int32_t)ADVFS_R32((uint32_t)st->uatime);
-	a->umtime = (int32_t)ADVFS_R32((uint32_t)st->umtime);
-	a->uctime = (int32_t)ADVFS_R32((uint32_t)st->uctime);
+	a->atime_ns = nsec_of(st->uatime);
+	a->mtime_ns = nsec_of(st->umtime);
+	a->ctime_ns = nsec_of(st->uctime);
 	/* One without links was deleted while it was in use.  Then our module
 	 * clears the directory, too: see advfs_attr_deleted(). */
 	if (a->nlink != 0) {

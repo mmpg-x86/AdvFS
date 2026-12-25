@@ -465,11 +465,9 @@ set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 		bad(sv, name, f->tag.num, "mode not set: %s",
 		    strerror(errno));
 	ts[0].tv_sec = (time_t)f->attr.atime;
-	ts[0].tv_nsec = f->attr.uatime >= 0 && f->attr.uatime < 1000000 ?
-	    f->attr.uatime * 1000L : 0;
+	ts[0].tv_nsec = f->attr.atime_ns;
 	ts[1].tv_sec = (time_t)f->attr.mtime;
-	ts[1].tv_nsec = f->attr.umtime >= 0 && f->attr.umtime < 1000000 ?
-	    f->attr.umtime * 1000L : 0;
+	ts[1].tv_nsec = f->attr.mtime_ns;
 	rc = fd >= 0 ? futimens(fd, ts) :
 	    utimensat(dfd, name, ts, AT_SYMLINK_NOFOLLOW);
 	if (rc != 0)

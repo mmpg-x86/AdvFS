@@ -2737,7 +2737,7 @@ known_rec(const advfs_mcell_rec_t *hdr)
 
 /* Whether the time of day in the attributes is one */
 static bool
-usec_ok(int32_t t)
+nsec_ok(int32_t t)
 {
 	return t >= 0 && t < 1000000000;
 }
@@ -2780,8 +2780,8 @@ attr_likely(struct ck *ck, const advfs_file_t *f, const advfs_fs_stat_t *st,
 	/* Not every module stored the tag here */
 	return a->size >= 0 && a->size / ADVFS_PGSZ < INT32_MAX &&
 	    a->nlink <= UINT16_MAX && a->dir.num < ck->ntags &&
-	    (ino == 0 || ino == f->tag.num) && usec_ok(a->uatime) &&
-	    usec_ok(a->umtime) && usec_ok(a->uctime);
+	    (ino == 0 || ino == f->tag.num) && nsec_ok(a->atime_ns) &&
+	    nsec_ok(a->mtime_ns) && nsec_ok(a->ctime_ns);
 }
 
 /* Whether a file or directory has the pages for a size, and no others */
