@@ -15,7 +15,7 @@
 
 /* Goes up with every change of the layout. Until version 5 is final, only the
  * newest one is accepted. */
-#define ADVFS5_LAYOUT_REV	1U
+#define ADVFS5_LAYOUT_REV	2U
 
 #define ADVFS5_MIN_BLK_BITS	12U	/* 4 KiB */
 #define ADVFS5_MAX_BLK_BITS	16U	/* 64 KiB */
@@ -79,7 +79,12 @@ typedef struct {
 	uint16_t	hash_type;	/* off 144: for names in folders */
 	uint8_t		spare2[6];	/* off 146 */
 	uint8_t		hash_seed[16];	/* off 152 */
-	uint8_t		spare3[340];	/* off 168 */
+	uint64_t	member;		/* off 168: number of this volume that
+					 * is never used again, as in the table
+					 * of volumes */
+	uint64_t	meta_copy;	/* off 176: copy of the block at
+					 * meta_blk */
+	uint8_t		spare3[324];	/* off 184 */
 	uint32_t	crc32c;		/* off 508: of the bytes before it */
 } __attribute__((packed)) advfs5_hdr_t;
 
@@ -91,6 +96,7 @@ ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, incompat) == 80, advfs5_hdr_o80);
 ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, log_blk) == 104, advfs5_hdr_o104);
 ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, dev_size) == 136, advfs5_hdr_o136);
 ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, hash_seed) == 152, advfs5_hdr_o152);
+ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, member) == 168, advfs5_hdr_o168);
 ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, crc32c) == 508, advfs5_hdr_o508);
 
 /*
@@ -110,6 +116,7 @@ ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, crc32c) == 508, advfs5_hdr_o508);
 #define ADVFS5_BLK_SUMMARY	0x53355641U	/* "AV5S": of the bitmap */
 #define ADVFS5_BLK_FOLDER	0x44355641U	/* "AV5D" */
 #define ADVFS5_BLK_WORK		0x57355641U	/* "AV5W": unfinished work */
+#define ADVFS5_BLK_QUOTA	0x51355641U	/* "AV5Q": use and limits */
 
 /* At the start of every block of metadata */
 typedef struct {

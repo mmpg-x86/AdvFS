@@ -27,6 +27,7 @@ is_kind(uint32_t magic)
 	case ADVFS5_BLK_SUMMARY:
 	case ADVFS5_BLK_FOLDER:
 	case ADVFS5_BLK_WORK:
+	case ADVFS5_BLK_QUOTA:
 		return true;
 	}
 	return false;
