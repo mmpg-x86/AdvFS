@@ -677,6 +677,16 @@ out:
 }
 
 /*
+ * After a crash in the first write behind page 0 that has left nothing else:
+ * the log is empty, but not marked clean. All of the old records go before
+ * page 0, which tells that they are old, is written again.
+ */
+int advfs_log_forget(struct advfs_sb_info *sbi)
+{
+	return advfs_log_zero(sbi, 1, sbi->journal.log_pg_count - 1);
+}
+
+/*
  * Take old records out of the log before the LSNs come to their end, or if the
  * log has some that look newer than the next ones. If there is a crash in
  * between, recovery must find nothing to do, and must see that. So
