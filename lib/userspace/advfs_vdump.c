@@ -30,6 +30,7 @@
 #define MAX_XOR		32U		/* data blocks for each spare one */
 #define FRONT		(MAX_BLK + HDR)	/* what unread() can give back */
 #define SECT		512U		/* where to look for lost blocks */
+#define MAX_SYNC	64U		/* tries in a row without a good block */
 #define MAX_PROPS	(16U << 20)	/* attributes of one file */
 #define OUT_SZ		65536U
 #define NSEEN		256U		/* how far back a repeated block is */
@@ -92,6 +93,7 @@ struct advfs_vdump {
 	uint8_t		*in;		/* FRONT bytes, and those of a read */
 	size_t		 in_off, in_len; /* what is not used yet */
 	bool		 hole;		/* something is left out behind it */
+	uint32_t	 nsync;		/* see MAX_SYNC */
 
 	/*
 	 * A group: xor_blocks blocks of data and the spare one, or a single
@@ -361,6 +363,8 @@ again:
 	vd->info.nblocks++;
 	start = ours(vd, b);
 	*good = start && data_valid(vd, b);
+	if (*good)
+		vd->nsync = 0;
 	if (*good && vd->info.xor_blocks > 0)
 		return true;
 	if (!start && hdr_valid(b) && get32(b + 24) != vd->info.id) {
@@ -370,11 +374,14 @@ again:
 		return false;
 	}
 	/* Something could be missing or too much: then find the next one.  A
-	 * block without a checksum looks good if only its end is missing. */
-	for (k = SECT; k + HDR <= vd->bs; k += SECT) {
+	 * block without a checksum looks good if only its end is missing.  But
+	 * a file can have a header in each sector, and each try costs as much
+	 * as a whole block. */
+	for (k = SECT; k + HDR <= vd->bs && vd->nsync < MAX_SYNC; k += SECT) {
 		if (ours(vd, b + k) && (!start ||
 		    get16(b + k + 14) == ((get16(b + 14) + 1U) & 0xffffU))) {
 			unread(vd, b + k, vd->bs - k);
+			vd->nsync++;
 			goto again;
 		}
 	}
