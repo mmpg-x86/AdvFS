@@ -7,9 +7,15 @@
  * a file system of its own: it shares the name, the mount options and the
  * opening of the devices with the rest of the module, and nothing else.
  *
- * On-disk versions 3 (Digital UNIX 3 and 4) and 4 (Tru64 UNIX 5). The layout
- * is that of bs_ods.h, bs_public.h and fs_dir.h of the original sources. All
- * of it is little-endian, and all sizes are those of the Alpha.
+ * On-disk versions 2 (AdvFS 1 and 2), 3 (Digital UNIX 3 and 4) and 4 (Tru64
+ * UNIX 5). Version 2 only has older headers in the frag file, which are not
+ * needed to read files: Tru64 itself takes such a volume for version 3, after
+ * it has changed the number in the first page of each BMT. Version 1 was only
+ * for field tests, and nothing says what it looks like. With the option
+ * "experimental" it is read as if it were version 2, which is a guess.
+ *
+ * The layout is that of bs_ods.h, bs_public.h and fs_dir.h of the original
+ * sources. All of it is little-endian, and all sizes are those of the Alpha.
  *
  * A domain has one or more volumes and one or more filesets. The super block
  * is for the domain. Every mount shows one fileset: its root is the root
@@ -47,7 +53,9 @@
 #define T64_REC_BYTES		268	/* room for records in an mcell */
 #define T64_RSVD_TAGS		6
 #define T64_MAX_VD		256
-#define T64_FIRST_VERSION	3
+#define T64_FIRST_VERSION	1	/* a guess, only if asked for */
+#define T64_KNOWN_VERSION	2
+#define T64_FRAGS_VERSION	3	/* new headers in the frag file */
 #define T64_LAST_VERSION	4
 #define T64_RBMT_VERSION	4	/* reserved files have their own BMT */
 
@@ -336,6 +344,7 @@ struct t64_sb {
 	u64 free;			/* bytes */
 	bool free_known;
 	bool norecovery;
+	bool experimental;
 	bool replayed;
 	u32 version;
 	u32 set_count;
@@ -1819,6 +1828,8 @@ static int t64_show_options(struct seq_file *m, struct dentry *root)
 	seq_show_option(m, "fileset", T64_I(d_inode(root))->set->name);
 	if (ts->norecovery)
 		seq_puts(m, ",norecovery");
+	if (ts->experimental)
+		seq_puts(m, ",experimental");
 	if (ts->volume_paths)
 		seq_show_option(m, "volumes", ts->volume_paths);
 	return 0;
@@ -1835,6 +1846,12 @@ static const struct super_operations t64_sops = {
 bool advfs_tru64_sb(struct super_block *sb)
 {
 	return sb->s_op == &t64_sops;
+}
+
+/* Tru64 raises version 2 to 3, one volume of a domain after the other */
+static u32 t64_raised(u32 version)
+{
+	return version == T64_KNOWN_VERSION ? T64_FRAGS_VERSION : version;
 }
 
 /*
@@ -1871,13 +1888,20 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 	version = le32_to_cpu(hdr.id_version) >> 27;
 	if (le32_to_cpu(magic) != MSFS_MAGIC || version < T64_FIRST_VERSION ||
 	    version > T64_LAST_VERSION ||
-	    (ts->vol_count && version != ts->version)) {
+	    (ts->vol_count && t64_raised(version) != t64_raised(ts->version))) {
 		advfs_err(sb, "%pg: no volume of this domain, or an unknown version (%u)\n",
 		    bdev, version);
 		err = -EINVAL;
 		goto fail;
 	}
-	ts->version = version;
+	if (version < T64_KNOWN_VERSION && !ts->experimental) {
+		advfs_err(sb, "%pg: Tru64 volume of version %u, whose layout is not known. The mount option experimental reads it with the layout of version 2, which is a guess.\n",
+		    bdev, version);
+		err = -EINVAL;
+		goto fail;
+	}
+	/* There can be both 2 and 3 */
+	ts->version = max(ts->version, version);
 
 	/* The first mcell leads to the one with the attributes of the volume,
 	 * and so has the number of the volume */
@@ -3066,6 +3090,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_xattr = t64_xattr_handlers;
 	mutex_init(&ts->free_lock);
 	ts->norecovery = opts->norecovery;
+	ts->experimental = opts->experimental;
 
 	/* Version 3 allocates in units of 1 KB, and so do frags */
 	if (!sb_set_blocksize(sb, 1024)) {
@@ -3131,6 +3156,9 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -ENOMEM;
 	advfs_info(sb, "Tru64 domain, version %u, %u volumes, %u filesets, read-only\n",
 	    ts->version, ts->vol_count, ts->set_count);
+	if (ts->version < T64_KNOWN_VERSION)
+		advfs_warn(sb, "EXPERIMENTAL: the layout of version %u is a guess, check the contents of all files\n",
+		    ts->version);
 	return 0;
 }
 
@@ -3146,6 +3174,12 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 	struct dentry *root;
 	struct inode *inode;
 	u32 i, found = 0;
+
+	/* The domain can be mounted already */
+	if (ts->version < T64_KNOWN_VERSION &&
+	    !((struct advfs_mount_opts *)fc->fs_private)->experimental)
+		return invalf(fc, "a Tru64 domain of version %u needs the option experimental",
+		    ts->version);
 
 	for (i = 0; i < ts->set_count; i++) {
 		if (name ? strcmp(ts->sets[i].name, name) :
