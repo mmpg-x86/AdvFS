@@ -1580,13 +1580,25 @@ size_target(int fd, const char *path, uint32_t blk_cnt, uint64_t img_size,
 			    path);
 			return -1;
 		}
-	} else if (ftruncate(fd, 0) != 0 ||
+	/* First whether the file system can hold it, while the old content is
+	 * still there */
+	} else if (ftruncate(fd, (off_t)img_size) != 0 ||
+	    ftruncate(fd, 0) != 0 ||
 	    ftruncate(fd, (off_t)img_size) != 0) {
 		fprintf(stderr, "mkfs_advfs: ftruncate: %s\n",
 		    strerror(errno));
 		return -1;
 	}
 	return 0;
+}
+
+static int
+flush(advfs_io_ops_t *io)
+{
+	if (io->flush(io->ctx) == 0)
+		return 0;
+	fprintf(stderr, "mkfs_advfs: flush failed\n");
+	return -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1616,32 +1628,26 @@ wipe_signatures(advfs_io_ops_t *io, int fd, uint32_t blk_cnt)
 			return -1;
 		}
 	}
+	/* An old superblock may not come back with the new journal behind it */
+	if (flush(io) != 0)
+		return -1;
 	off = sz > MK_WIPE_TAIL_PGS * ADVFS_PGSZ ?
 	    sz - MK_WIPE_TAIL_PGS * ADVFS_PGSZ : 0;
 	for (off = off > end ? off : end; off < sz; off += sizeof(page)) {
 		if (io->write(io->ctx, off, page, sz - off < sizeof(page) ?
-		    (size_t)(sz - off) : sizeof(page)) != 0) {
-			/* The volume does not need it */
-			fprintf(stderr, "mkfs_advfs: cannot clear the end of "
-			    "the device\n");
+		    (size_t)(sz - off) : sizeof(page)) != 0)
 			break;
-		}
 	}
+	/* The volume does not need it, so a later flush may not fail for it */
+	if (off < sz || io->flush(io->ctx) != 0)
+		fprintf(stderr, "mkfs_advfs: cannot clear the end of the "
+		    "device\n");
 	return 0;
 }
 
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
-static int
-flush(advfs_io_ops_t *io)
-{
-	if (io->flush(io->ctx) == 0)
-		return 0;
-	fprintf(stderr, "mkfs_advfs: flush failed\n");
-	return -1;
-}
-
 static int
 usage(void)
 {
@@ -1678,6 +1684,11 @@ main(int argc, char *argv[])
 	advfs_uuid_t      dom_uuid;
 	struct timeval    tv;
 
+	/* Or the target gets the descriptor of the messages */
+	if (!advfs_io_posix_std()) {
+		perror("mkfs_advfs: /dev/null");
+		return 1;
+	}
 	while ((opt = getopt(argc, argv, "Fs:l:b:d:f:")) != -1) {
 		switch (opt) {
 		case 's':

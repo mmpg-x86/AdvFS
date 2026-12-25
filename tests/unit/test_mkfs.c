@@ -624,6 +624,16 @@ test_group7(void)
 			failures++;
 		}
 	}
+	/* Nor if the file system cannot hold one of that size */
+	if (system("ulimit -f 1000; trap '' XFSZ; '" MKFS_PATH "' -F -s 64m "
+	    TEST_IMG " >/dev/null 2>&1") == 0 ||
+	    system("printf XFSB | cmp -s - " TEST_IMG) != 0)
+		check_fail("an image is lost if the new size is too large");
+	/* The target may not get the descriptor of the messages */
+	if (system("'" MKFS_PATH "' -s 64m " TEST_IMG
+	    " </dev/null >&0 2>&-") == 0 ||
+	    system("printf XFSB | cmp -s - " TEST_IMG) != 0)
+		check_fail("messages are written into the target");
 	unlink(TEST_IMG);
 	if (mkfs_sh("") != 1)
 		check_fail("no size, but accepted");
