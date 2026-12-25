@@ -65,7 +65,7 @@ bool advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs);
 bool advfs5_hdrs_search(int fd, uint64_t size, uint64_t from,
     advfs5_copy_t *c, uint64_t *nerr);
 
-/* Whether each place that should have a good header of this generation has it */
+/* Whether each place that should have the header has a copy equal to it */
 bool advfs5_hdrs_same(const advfs5_hdrs_t *hs);
 
 /* Whether a volume has version 5 */

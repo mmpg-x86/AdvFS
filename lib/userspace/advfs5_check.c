@@ -53,6 +53,8 @@ struct check {
 	int		 rc;		/* the first error that is no damage */
 	uint64_t	 lines;
 	uint64_t	 size[ADVFS5_MAX_VD + 1];	/* by the table */
+	uint64_t	 absent[ADVFS5_MAX_VD + 1];	/* the same, of one
+							 * that is missing */
 	uint8_t		*used[ADVFS5_MAX_VD + 1];	/* bits */
 	uint8_t		*trees[ADVFS5_MAX_VD + 1];	/* by area */
 	uint8_t		*cell[ADVFS5_MAX_VD + 1];	/* kind and SEEN */
@@ -155,8 +157,15 @@ mark(struct check *ck, uint32_t vd, uint64_t blk, uint64_t len,
 	uint8_t *bits = ck->used[vd];
 	uint64_t i, first = 0, twice = 0;
 
-	if (bits == NULL)
+	if (bits == NULL) {
+		if (ck->absent[vd] == 0)
+			err(ck, "%s: it has blocks on volume %u, which there "
+			    "is not", who, vd);
+		else if (blk >= ck->absent[vd] || len > ck->absent[vd] - blk)
+			err(ck, "%s: it has blocks behind the end of volume %u",
+			    who, vd);
 		return;
+	}
 	for (i = blk; i < blk + len; i++) {
 		if (i >= ck->fs.vol[vd]->nblk) {
 			err(ck, "%s: volume %u has no block %" PRIu64, who, vd,
@@ -1420,6 +1429,7 @@ check_vol_entry(struct check *ck, const advfs5_vol_t *e)
 		if (ADVFS_R16(e->state) == ADVFS5_VOL_ADDING)
 			return;
 		ck->res->missing = true;
+		ck->absent[vd] = ADVFS_R64(e->blk_cnt);
 		err(ck, "volume %u is missing: member %" PRIu64 ", %" PRIu64
 		    " blocks", vd, ADVFS_R64(e->member), ADVFS_R64(e->blk_cnt));
 		return;
@@ -1660,6 +1670,13 @@ advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		ck->rc = ADVFS_E_NOMEM;
 	for (i = 0; i < ndev; i++) {
 		vd = dev[i].vd;
+		if (dev[i].newer) {
+			err(ck, "volume %u has features that are not known "
+			    "here", vd);
+			res->newer = true;
+		}
+		if (dev[i].hdrs.cut)
+			err(ck, "volume %u is larger than its device", vd);
 		fixed[vd] = malloc(ck->fs.blk_size);
 		ck->used[vd] = calloc((size_t)(dev[i].nblk / 8U + 1U), 1);
 		ck->trees[vd] = calloc((size_t)(dev[i].nblk / ck->bits + 1U),
@@ -1670,6 +1687,12 @@ advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 	}
 	if (ck->rc == ADVFS_E_OK)
 		check_all(ck, fixed);
+	/* No block may get to its place before the log has it */
+	if (ck->fs.jrnl.state == ADVFS5_LOG_OK &&
+	    ck->fs.newest > ck->fs.jrnl.scan.last.seq)
+		err(ck, "log: it ends with segment %" PRIu64 ", but a block "
+		    "has a change from segment %" PRIu64,
+		    ck->fs.jrnl.scan.last.seq, ck->fs.newest);
 	rc = ck->rc;
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		free(fixed[vd]);

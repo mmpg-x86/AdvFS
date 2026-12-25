@@ -77,6 +77,8 @@ advfs5_fs_meta(advfs5_view_t *fs, uint64_t addr,
 	if (state != ADVFS5_BLK_OK)
 		return bad(fs, "volume %u, block %" PRIu64 ": %s", vd, blk,
 		    advfs5_blk_strstate(state));
+	if (ADVFS_R64(((advfs5_blk_t *)buf)->seq) > fs->newest)
+		fs->newest = ADVFS_R64(((advfs5_blk_t *)buf)->seq);
 	return ADVFS_E_OK;
 }
 

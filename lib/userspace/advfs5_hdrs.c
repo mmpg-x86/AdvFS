@@ -310,6 +310,17 @@ advfs5_hdrs_search(int fd, uint64_t size, uint64_t from, advfs5_copy_t *c,
 	return false;
 }
 
+/* Only the place and the checksum of a copy are its own */
+static bool
+same_hdr(const advfs5_hdr_t *a, const advfs5_hdr_t *b)
+{
+	advfs5_hdr_t t = *a;
+
+	t.pos = b->pos;
+	t.crc32c = b->crc32c;
+	return memcmp(&t, b, sizeof(t)) == 0;
+}
+
 bool
 advfs5_hdrs_same(const advfs5_hdrs_t *hs)
 {
@@ -321,8 +332,8 @@ advfs5_hdrs_same(const advfs5_hdrs_t *hs)
 		/* A volume can have no place for a far copy */
 		if (i == ADVFS5_COPY_FAR && hs->copy[i].pos == 0)
 			continue;
-		if (!good(&hs->copy[i]) || hs->copy[i].h.generation !=
-		    hs->copy[hs->best].h.generation)
+		if (!good(&hs->copy[i]) ||
+		    !same_hdr(&hs->copy[i].h, &hs->copy[hs->best].h))
 			return false;
 	}
 	return true;
@@ -359,7 +370,8 @@ advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out)
 			fprintf(out, "generation %" PRIu64 "%s", gen,
 			    i == hs->best ? ", used" : gen < used ? ", old" :
 			    gen > used ? ", of a change that was interrupted" :
-			    "");
+			    same_hdr(&c->h, &hs->copy[hs->best].h) ? "" :
+			    ", not equal to the one that is used");
 		for (k = 0; good(c) && k < 2; k++) {
 			if (!block_good(c, k))
 				fprintf(out, ", its metadata%s: %s",

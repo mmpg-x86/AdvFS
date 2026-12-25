@@ -31,6 +31,8 @@ typedef struct advfs5_view {
 	uint32_t	 blk_size;
 	advfs5_jrnl_t	 jrnl;		/* bad if its state or replay is */
 	advfs5_map_t	 cells[ADVFS5_MAX_VD + 1];	/* of the cell files */
+	uint64_t	 newest;	/* number of a segment in the blocks
+					 * that were read */
 	char		 why[200];	/* what was wrong, after an error */
 } advfs5_view_t;
 
