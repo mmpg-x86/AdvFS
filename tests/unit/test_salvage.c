@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,10 +148,17 @@ fill(void)
 	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
 }
 
-/* The size of the first file is 0 now, and its ACL cannot be read */
+/*
+ * The size of the first file is 0 now, and its ACL cannot be read.  With keep
+ * the ACL is good (rw-, r--, ---), but what comes behind it is lost.
+ */
 static void
-damage(void)
+damage(bool keep)
 {
+	static const uint8_t val[28] = { 2, 0, 0, 0,
+	    1, 0, 6, 0, 0xff, 0xff, 0xff, 0xff,
+	    4, 0, 4, 0, 0xff, 0xff, 0xff, 0xff,
+	    32, 0, 0, 0, 0xff, 0xff, 0xff, 0xff };
 	static const char name[] = "system.posix_acl_access";
 	advfs_bmt_page_t pg;
 	advfs_pl_head_t *h;
@@ -167,10 +175,15 @@ damage(void)
 	st->advfs_st_size = 0;
 	off = (uint32_t)((uint8_t *)(st + 1) - pg.bsMCA[0].bsMR0);
 	h = rec_add(&pg.bsMCA[0], &off, ADVFS_BSR_PROPLIST_HEAD,
-	    sizeof(*h) + sizeof(name));
+	    sizeof(*h) + sizeof(name) + (keep ? 32U : 0));
 	h->namelen = ADVFS_W32(sizeof(name));
-	h->valuelen = ADVFS_W32(28);		/* and there is no room */
+	h->valuelen = ADVFS_W32(sizeof(val));	/* maybe there is no room */
 	memcpy(h->buffer, name, sizeof(name));
+	if (keep) {
+		memcpy(h->buffer + sizeof(name), val, sizeof(val));
+		pg.bsMCA[0].nextMCId.page = 0x7ffffffU;
+		pg.bsMCA[0].nextVdIndex = ADVFS_W16(1);
+	}
 	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 	    ADVFS_E_OK);
 	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
@@ -257,7 +270,7 @@ main(void)
 	CHECK(mode_of(out) == 0711);
 
 	/* The group bits were the mask of the ACL */
-	damage();
+	damage(false);
 	snprintf(out, sizeof(out), "%s/damaged", dir);
 	log = tmpfile();
 	CHECK(log != NULL &&
@@ -274,6 +287,13 @@ main(void)
 		CHECK(strstr(text, "errors in the volume") != NULL);
 	}
 
+	damage(true);
+	snprintf(out, sizeof(out), "%s/kept", dir);
+	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_CORRUPT);
+	snprintf(path, sizeof(path), "%s/name000", out);
+	CHECK(mode_of(path) == 0640);
+
+	damage(false);
 	make_fifo();
 	snprintf(out, sizeof(out), "%s/fifo", dir);
 	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_CORRUPT);
