@@ -44,9 +44,8 @@ image needs `-o loop` to be mounted.  A device does not.
 The old volume must not be mounted.  The new volume must have room for all the
 files.
 
-Read the exit status.  0 means that the comparison found no difference and
-that nothing was reported as lost.  After any other status, read the messages
-before you use the new volume.
+Read the exit status.  After any status but 0, read the messages before you use
+the new volume.  See [Exit statuses](#exit-statuses).
 
 ## Synopsis
 
@@ -88,10 +87,19 @@ tool.  `mkfs_advfs` decides them.  Today its block size is always 8192.
 
 | Status | Meaning |
 |--------|---------|
-| 0 | The comparison found the same, and nothing was reported as lost.  Also the status of `-l`. |
+| 0 | All of the source is accounted for.  Also the status of `-l`. |
 | 4 | Something is lost or different, or a Tru64 ACL is not in force. |
 | 8 | Nothing was copied, or not all could be. |
 | 16 | Wrong usage. |
+
+The exit status is 0 only if every fileset, name, link, byte and attribute of
+the source is accounted for.  Everything else is named, and the status says so.
+Two things are named and do not change the status, because they are a choice:
+
+- the filesets that `-f` leaves out,
+- clones that are left out.
+
+Change times are not copied and are not counted.
 
 ## Tru64 UNIX: filesets and clones
 
@@ -113,7 +121,24 @@ two ways:
   If the name cannot be used, the directory is `fileset.<tag>`, with a number
   added if that is taken.  Clones are left out.
 
+Every fileset that is left out is named:
+
+```
+Fileset first is left out (-f copies it).
+Fileset clone is a clone, and left out (-f copies it).
+```
+
 A clone does not share blocks with its original in the copy.
+
+The tool checks that the clones are all there.  These are problems, which need
+`-i` to copy:
+
+- A fileset says that it has another number of clones than were found, for
+  example `Fileset "orig" says that it has 2 clones, and there are 1.`  Clones
+  that are being deleted are allowed for.
+- A fileset says that it is a clone, and that it is none.
+- A fileset has a state that is neither that of one in use nor of one being
+  deleted.
 
 `-c` cannot be used with `-d`.  To check one fileset of such a copy again, use
 `-c -f name` with its directory:
@@ -149,8 +174,16 @@ Nothing is copied.  With -i it goes on without what is missing.
 ```
 
 `-i` is needed for every case where something is known to be missing before
-the copy starts.  Other examples are a volume that was not given, and a journal
-that cannot be used.  With `-i` the exit status is at best 4.
+the copy starts.  Other examples are:
+
+- a volume that was not given,
+- a journal that cannot be used,
+- maps of Tru64 files that do not agree with the storage bitmap,
+- a source that is itself a copy which was interrupted.  It has the attribute
+  of [an interrupted run](#an-interrupted-run): `The source is a copy itself,
+  and it was interrupted: not all files are there.`
+
+With `-i` the exit status is at best 4.
 
 `-c` and `-l` copy nothing and take no `-i`.  `-c` prints what is known to be
 missing and compares.  Its exit status is then at best 4.  `-c` with `-i` is
@@ -207,8 +240,13 @@ After the copy the tool says how many files and directories had a list:
 1 files or directories had an access control list.  It is not in force, look at user.tru64.DEC_ACL*.
 ```
 
-The exit status is then 4, also if everything else is the same.  `-c` does not
-say this, and can exit with 0.
+The comparison, with `-c` too, says it in these words:
+
+```
+1 files or directories had an access control list that is not in force
+```
+
+The exit status is then 4, also if everything else is the same.
 
 A symbolic link, FIFO or socket cannot have the attribute on Linux.  That is
 reported.
@@ -221,6 +259,9 @@ After the copy the tool reads both sides and compares:
 - file types, sizes and contents,
 - targets of symbolic links,
 - which names are hard links to the same file,
+- the link count that the old volume has for a file with the number of names
+  that were found,
+- files of the old volume that no directory leads to,
 - owners, groups and modes (not the mode of a symbolic link),
 - access times (not of symbolic links) and modification times, to the
   microsecond,
@@ -240,7 +281,19 @@ The comparison prints one line for each difference, and then a summary:
 ```
 
 "Cannot be compared" is for what is damaged or lost on the old volume.  Both
-numbers give status 4.
+numbers give status 4.  Examples of the second kind:
+
+```
+"quota.user" (tag 4): the volume has 1 names for it, but says 2
+/#12: a file without a name on the volume
+/lost+found: 1 files that have no name on the volume
+```
+
+The copy reports a lost name too: `"quota.user" (tag 4): has 1 names, but
+there were 2`.
+
+For a volume of the Linux module, the check of `fsck_advfs` runs too.  If it
+finds errors, their number is printed, and this counts.
 
 `-c` compares again later:
 
