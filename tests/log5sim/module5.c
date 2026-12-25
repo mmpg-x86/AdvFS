@@ -1,0 +1,869 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * module5.c -- the log of the module for the simulator: the functions of log5.h
+ * with advfs_log5.c, and those of the kernel that it needs, see kernel5.h
+ */
+#include <ucontext.h>
+
+#include "kernel5.h"
+
+/* It has the same names for something else */
+#undef GRAIN
+#undef MAX_LIVE
+#define log5_poll	module_poll
+#define log5_place	module_place
+#define log5_read	module_read
+#include "advfs_log5.c"
+#undef log5_poll
+#undef log5_place
+#undef log5_read
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define __SANITIZE_ADDRESS__ 1
+#endif
+#endif
+#ifdef __SANITIZE_ADDRESS__
+#include <sanitizer/common_interface_defs.h>
+#else
+#define __sanitizer_start_switch_fiber(a, b, c)	((void)(a))
+#define __sanitizer_finish_switch_fiber(a, b, c)	((void)(a))
+#endif
+
+uint32_t max_live;			/* the module does not ask */
+
+/* ------------------------------------------------------------------ */
+/* Memory                                                             */
+/* ------------------------------------------------------------------ */
+
+struct mem {
+	struct list_head list;
+	uint64_t pad[2];
+	uint8_t data[];
+};
+static LIST_HEAD(mems);
+
+static int alloc_fails;			/* after that many, 0: never */
+static int read_fails;			/* two in a row, the same */
+static bool read_failed;
+
+static bool no_memory(int gfp)
+{
+	return (gfp & GFP_KERNEL) && alloc_fails && --alloc_fails == 0;
+}
+
+void *shim_alloc(size_t len, int gfp)
+{
+	struct mem *m;
+
+	CHECK((gfp & GFP_KERNEL) || (gfp & __GFP_NOFAIL));
+	if (no_memory(gfp))
+		return NULL;
+	m = calloc(1, sizeof(*m) + len);
+
+	list_add(&m->list, &mems);
+	return m->data;
+}
+
+void *shim_alloc_dirty(size_t len, int gfp)
+{
+	void *p = shim_alloc(len, gfp);
+
+	return p ? memset(p, 0xAA, len) : NULL;
+}
+
+void shim_free(const void *p)
+{
+	struct mem *m;
+
+	if (!p)
+		return;
+	m = container_of(p, struct mem, data);
+	list_del(&m->list);
+	free(m);
+}
+
+/* ------------------------------------------------------------------ */
+/* Threads                                                            */
+/* ------------------------------------------------------------------ */
+
+/* 0 is the simulator with its transactions, the others are for work and for
+ * programs that wait in fsync */
+#define THREADS		6
+#define STACK		(256 * 1024)
+
+static struct thread {
+	ucontext_t ctx;
+	void *stack;
+	bool used;
+	struct delayed_work *work;	/* NULL: fsync */
+	struct log5 *log;
+	void *fake;			/* for the address sanitizer */
+	const void *bottom;
+	size_t size;
+} threads[THREADS];
+static int now, last;			/* the one that runs, and before */
+static bool is_dead;			/* there was a crash */
+static uint32_t io_time;		/* writes need longer with more */
+static int idle;			/* times that nobody could go on */
+static struct delayed_work *works[4];
+static int nr_works;
+
+static void fsync_thread(struct log5 *l);
+static void bios_poll(void);
+static void reader(void);
+static void reset_all(void);
+
+int shim_thread(void)
+{
+	return now;
+}
+
+static void switch_to(int n)
+{
+	int from = now;
+
+	if (n == from)
+		return;
+	last = from;
+	now = n;
+	__sanitizer_start_switch_fiber(from == 0 || threads[from].used ?
+	    &threads[from].fake : NULL, threads[n].bottom, threads[n].size);
+	swapcontext(&threads[from].ctx, &threads[n].ctx);
+	__sanitizer_finish_switch_fiber(threads[from].fake,
+	    &threads[last].bottom, &threads[last].size);
+	if (is_dead && now == 0) {
+		reset_all();
+		sim_crashed();
+	}
+}
+
+void log5_abandon(void)
+{
+	if (now == 0) {
+		reset_all();
+		return;
+	}
+	is_dead = true;
+	switch_to(0);
+	abort();
+}
+
+static void thread_main(void)
+{
+	struct thread *t = &threads[now];
+
+	__sanitizer_finish_switch_fiber(NULL, &threads[last].bottom,
+	    &threads[last].size);
+	if (t->work) {
+		t->work->work.fn(&t->work->work);
+		t->work->running = false;
+	} else {
+		fsync_thread(t->log);
+	}
+	idle = 0;
+	t->used = false;
+	switch_to(0);
+	abort();
+}
+
+static bool thread_start(struct delayed_work *work, struct log5 *l)
+{
+	struct thread *t;
+	int i;
+
+	for (i = 1; i < THREADS && threads[i].used; i++)
+		;
+	if (i == THREADS)
+		return false;
+	t = &threads[i];
+	if (!t->stack)
+		t->stack = malloc(STACK);
+	t->used = true;
+	t->work = work;
+	t->log = l;
+	t->fake = NULL;
+	t->bottom = t->stack;
+	t->size = STACK;
+	getcontext(&t->ctx);
+	t->ctx.uc_stack.ss_sp = t->stack;
+	t->ctx.uc_stack.ss_size = STACK;
+	t->ctx.uc_link = NULL;
+	makecontext(&t->ctx, thread_main, 0);
+	return true;
+}
+
+/* The timers of the work that is queued */
+static void timers(void)
+{
+	int i;
+
+	for (i = 0; i < nr_works; i++) {
+		struct delayed_work *w = works[i];
+		uint32_t n = w->delay == 0 ? 2 : w->delay < HZ ? 60 : 400;
+
+		if (!w->pending || w->running || rnd(n))
+			continue;
+		if (!thread_start(w, NULL))
+			return;
+		w->pending = false;
+		w->running = true;
+	}
+}
+
+/* Another thread goes on, or this one */
+static void run_other(void)
+{
+	int n[THREADS], i, k = 0;
+
+	timers();
+	for (i = 0; i < THREADS; i++)
+		if (i == 0 || threads[i].used)
+			n[k++] = i;
+	switch_to(n[rnd(k)]);
+}
+
+void shim_preempt(void)
+{
+	idle = 0;
+	if (rnd(io_time) == 0)
+		io_progress();
+	bios_poll();
+	reader();
+	if (rnd(3) == 0)
+		run_other();
+}
+
+void shim_block(void)
+{
+	if (rnd(3) == 0 && io_progress())
+		idle = 0;
+	bios_poll();
+	reader();
+	/* All threads can wait for a while, but not without end */
+	CHECK(++idle < 100000 || !"all threads wait");
+	run_other();
+}
+
+void shim_init_work(struct delayed_work *w, void (*fn)(struct work_struct *))
+{
+	*w = (struct delayed_work){ .work.fn = fn };
+	CHECK(nr_works < 4);
+	works[nr_works++] = w;
+}
+
+void queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *w,
+    long delay)
+{
+	(void)wq;
+	if (!w->pending)
+		w->delay = delay;
+	w->pending = true;
+}
+
+void mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *w,
+    long delay)
+{
+	(void)wq;
+	w->delay = delay;
+	w->pending = true;
+}
+
+void cancel_delayed_work_sync(struct delayed_work *w)
+{
+	w->pending = false;
+	while (w->running)
+		shim_block();
+	w->pending = false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Block layer                                                        */
+/* ------------------------------------------------------------------ */
+
+static struct {
+	struct bio *bio;
+	int id;
+	bool fails;
+	uint8_t *copy;
+} bios[1024];
+static int nr_bios;
+static int io_fails;			/* the write after that many, and some of
+					 * those behind it. 0: none */
+static bool has_failed;			/* one has */
+static struct buffer_head bufs[NBLK];
+static uint8_t buf_mem[NBLK][BLKSZ];
+static struct block_device the_bdev;
+static struct advfs_volume the_vol = { .bdev = &the_bdev };
+static struct super_block the_sb = { .s_id = "sim" };
+static struct advfs_sb_info the_sbi = { .sb = &the_sb, .vol = &the_vol,
+	.max_vd_index = 1 };
+static uint64_t first_blk;		/* of the blocks behind the log */
+static struct log5 *mounted;
+
+struct bio *bio_alloc(struct block_device *bdev, uint32_t max, blk_opf_t op,
+    int gfp)
+{
+	struct bio *bio = shim_alloc(struct_size(bio, v, max), __GFP_NOFAIL);
+
+	(void)bdev;
+	(void)gfp;
+	bio->op = op;
+	bio->max = max;
+	return bio;
+}
+
+void bio_add(struct bio *bio, const void *data, uint32_t len)
+{
+	CHECK(bio->n < bio->max);
+	bio->v[bio->n].data = data;
+	bio->v[bio->n++].len = len;
+}
+
+static uint8_t *bio_copy(const struct bio *bio, size_t *len)
+{
+	uint8_t *p;
+	uint32_t i;
+
+	*len = 0;
+	for (i = 0; i < bio->n; i++)
+		*len += bio->v[i].len;
+	p = malloc(*len);
+	*len = 0;
+	for (i = 0; i < bio->n; i++) {
+		memcpy(p + *len, bio->v[i].data, bio->v[i].len);
+		*len += bio->v[i].len;
+	}
+	return p;
+}
+
+static int io_flags(blk_opf_t op)
+{
+	return (op & REQ_FUA ? IO_FUA : 0) |
+	    (op & REQ_PREFLUSH ? IO_PREFLUSH : 0);
+}
+
+static bool write_fails(void)
+{
+	if (!io_fails || (io_fails > 1 && --io_fails > 1) || rnd(2))
+		return false;
+	trace("a write fails\n");
+	has_failed = true;
+	return true;
+}
+
+void submit_bio(struct bio *bio)
+{
+	size_t len;
+
+	shim_preempt();
+	CHECK((bio->op & REQ_OP_WRITE) && nr_bios < 1024);
+	bios[nr_bios].copy = bio_copy(bio, &len);
+	bios[nr_bios].bio = bio;
+	bios[nr_bios].id = -1;
+	bios[nr_bios].fails = write_fails();
+	nr_bios++;
+	/* It can be on the disk all the same */
+	if (!bios[nr_bios - 1].fails || rnd(2)) {
+		/* A crash can be in there */
+		bios[nr_bios - 1].id = io_write(bio->bi_iter.bi_sector <<
+		    SECTOR_SHIFT, bios[nr_bios - 1].copy, len,
+		    io_flags(bio->op));
+	}
+	/* It can end before the caller goes on */
+	shim_preempt();
+}
+
+/* Somebody else reads the device, and gets blocks that are not in memory yet
+ * into their buffers */
+static struct buffer_head *reading;
+static uint8_t what_is_read[BLKSZ];
+
+static void reader_ends(void)
+{
+	if (!reading)
+		return;
+	CHECK(reading->locked && !reading->uptodate);
+	memcpy(reading->b_data, what_is_read, BLKSZ);
+	reading->uptodate = true;
+	reading->locked = false;
+	reading->count--;
+	reading = NULL;
+}
+
+static void reader(void)
+{
+	struct buffer_head *bh = &bufs[rnd(NBLK)];
+
+	if (reading) {
+		if (rnd(4) == 0)
+			reader_ends();
+		return;
+	}
+	/* Only what the log is working on, file data have no buffers here */
+	if (!bh->b_data || !bh->b_private || bh->uptodate || bh->locked ||
+	    io_read(bh->b_blocknr * BLKSZ, what_is_read, BLKSZ))
+		return;
+	bh->locked = true;
+	bh->count++;
+	reading = bh;
+}
+
+/* The end_io functions of the writes that have arrived, in any order */
+static void bios_poll(void)
+{
+	int i;
+
+	for (i = nr_bios - 1; i >= 0; i--) {
+		struct bio *bio = bios[i].bio;
+		uint8_t *copy = bios[i].copy, *end;
+		size_t len;
+
+		if (!io_done(bios[i].id) || rnd(4) == 0)
+			continue;
+		end = bio_copy(bio, &len);
+		CHECK(!memcmp(end, copy, len) || !"changed during a write");
+		free(end);
+		free(copy);
+		bio->bi_status = bios[i].fails;
+		bios[i] = bios[--nr_bios];
+		idle = 0;
+		bio->bi_end_io(bio);
+	}
+}
+
+int bdev_rw_virt(struct block_device *bdev, sector_t sector, void *data,
+    size_t len, blk_opf_t op)
+{
+	int id;
+
+	(void)bdev;
+	if (!(op & REQ_OP_WRITE)) {
+		/* Two in a row, as the module tries it again */
+		if (read_fails && --read_fails < 2) {
+			trace("a read fails\n");
+			has_failed = read_failed = true;
+			return rnd(2) ? -ENOMEM : -EIO;
+		}
+		return io_read(sector << SECTOR_SHIFT, data, len) ? -ENODATA :
+		    0;
+	}
+	shim_preempt();
+	if (write_fails())
+		return -EIO;
+	id = io_write(sector << SECTOR_SHIFT, data, len, io_flags(op));
+	while (!io_done(id))
+		shim_block();
+	return 0;
+}
+
+int blkdev_issue_flush(struct block_device *bdev)
+{
+	(void)bdev;
+	shim_preempt();
+	if (write_fails())
+		return -EIO;
+	io_flush();
+	return 0;
+}
+
+struct buffer_head *__find_get_block(struct block_device *bdev, sector_t blk,
+    uint32_t size)
+{
+	struct buffer_head *bh = &bufs[blk - first_blk];
+
+	CHECK(blk >= first_blk && blk < first_blk + NBLK && size == BLKSZ);
+	if (!bh->b_data)
+		return NULL;
+	CHECK(bh->b_bdev == bdev);
+	bh->count++;
+	return bh;
+}
+
+struct buffer_head *__getblk(struct block_device *bdev, sector_t blk,
+    uint32_t size)
+{
+	struct buffer_head *bh = __find_get_block(bdev, blk, size);
+
+	if (bh || no_memory(GFP_KERNEL))
+		return bh;
+	bh = &bufs[blk - first_blk];
+	*bh = (struct buffer_head){ .b_data = buf_mem[blk - first_blk],
+		.b_blocknr = blk, .b_bdev = bdev, .count = 1 };
+	bh->b_folio = bh->b_data;
+	memset(bh->b_data, 0xCC, BLKSZ);
+	return bh;
+}
+
+void brelse(struct buffer_head *bh)
+{
+	CHECK(bh->count > 0);
+	/* Without a reference the memory can be needed for something else */
+	if (--bh->count == 0 && rnd(2)) {
+		CHECK(!bh->b_private && !bh->locked);
+		memset(bh->b_data, 0xDD, BLKSZ);
+		bh->b_data = NULL;
+	}
+}
+
+void lock_buffer(struct buffer_head *bh)
+{
+	shim_preempt();
+	while (bh->locked)
+		shim_block();
+	bh->locked = true;
+}
+
+void unlock_buffer(struct buffer_head *bh)
+{
+	CHECK(bh->locked);
+	bh->locked = false;
+}
+
+/* ------------------------------------------------------------------ */
+/* The functions of log5.h                                            */
+/* ------------------------------------------------------------------ */
+
+struct log5 {
+	struct advfs_log5 k;
+	struct {
+		bool used;		/* or not given back yet */
+		bool meta;
+		/* In this transaction */
+		bool changed, fresh, freed;
+		uint8_t data[BLKSZ];
+		int data_io;		/* last write of file data */
+	} blk[NBLK];
+	int syncs;			/* threads in fsync */
+	uint64_t promise;		/* transaction that is durable for one
+					 * of them */
+};
+
+static struct log5 logs[2];
+struct log5 *const log5_main = &logs[0], *const log5_other = &logs[1];
+
+static void reset_all(void)
+{
+	struct mem *m, *next;
+	int i;
+
+	for (i = 0; i < THREADS; i++)
+		threads[i].used = false;
+	now = 0;
+	is_dead = false;
+	nr_works = 0;
+	for (i = 0; i < nr_bios; i++)
+		free(bios[i].copy);
+	nr_bios = 0;
+	list_for_each_entry_safe(m, next, &mems, list)
+		shim_free(m->data);
+	memset(bufs, 0, sizeof(bufs));
+	reading = NULL;
+	mounted = NULL;
+	idle = 0;
+	io_time = 2 + rnd(rnd(2) ? 4 : 60);
+	io_fails = alloc_fails = read_fails = 0;
+	read_failed = false;
+	has_failed = false;
+}
+
+void advfs_report_error(struct super_block *sb, int error)
+{
+	(void)sb;
+	CHECK(has_failed && error == -EIO);
+}
+
+static void all_is_free(void)
+{
+	int b;
+
+	CHECK(list_empty(&mems) && !nr_bios);
+	reader_ends();
+	for (b = 0; b < NBLK; b++)
+		CHECK(!bufs[b].count && !bufs[b].b_private);
+	for (b = 0; b < nr_works; b++)
+		CHECK(!works[b]->pending && !works[b]->running);
+	nr_works = 0;
+}
+
+static int open_log(struct log5 *l, const struct advfs5_log_geo *g,
+    bool read_only)
+{
+	int err = advfs_log5_open(&the_sbi, &l->k, g->uuid, &the_vol, 0,
+	    (2ULL * g->unit + g->ring) * PG, g->unit * PG, BLKSZ, read_only);
+
+	alloc_fails = io_fails = read_fails = 0;
+	if (err)
+		all_is_free();
+	return err;
+}
+
+int log5_mount(struct log5 *l, const struct advfs5_log_geo *g, bool read_only,
+    uint64_t *last_txn)
+{
+	int err;
+
+	reset_all();
+	memset(l, 0, sizeof(*l));
+	/* For the simulator, the module does it again */
+	log5_scan(g, &log5_mounted);
+	first_blk = BLK_OFF(g, 0) / BLKSZ;
+	the_bdev.bytes = BLK_OFF(g, NBLK);
+	the_bdev.physical = PG;
+	mounted = l;
+	if (rnd(8) == 0) {
+		/* An error, which is gone the next time */
+		if (rnd(2))
+			alloc_fails = 1 + rnd(20);
+		else if (rnd(2))
+			read_fails = 2 + rnd(20);
+		else if (!read_only)
+			io_fails = 2 + rnd(10);
+		err = open_log(l, g, read_only);
+		/* It never goes on without what it could not read */
+		CHECK(err || !read_failed);
+		if (!err || (err != -ENOMEM && !has_failed))
+			goto out;
+		CHECK(err == -ENOMEM || err == -EIO);
+		has_failed = false;
+	}
+	err = open_log(l, g, read_only);
+out:
+	if (err) {
+		CHECK(err == -EUCLEAN || err == -EIO);
+		return -EUCLEAN;
+	}
+	/* Not in a trial, where the simulator only looks at the blocks */
+	if (l == log5_main && rnd(8) == 0)
+		io_fails = 2 + rnd(rnd(2) ? 1000 : 50);
+	*last_txn = l->k.next_txn - 1;
+	return 0;
+}
+
+const bool log5_is_module = true;
+
+void log5_read(struct log5 *l, int b, void *buf)
+{
+	(void)l;
+	if (bufs[b].b_data && bufs[b].uptodate)
+		memcpy(buf, bufs[b].b_data, BLKSZ);
+	else
+		CHECK(!io_read(first_blk * BLKSZ + b * BLKSZ, buf, BLKSZ));
+}
+
+bool log5_has_failed(const struct log5 *l)
+{
+	return l->k.failed || l->k.io_error;
+}
+
+void log5_set_block(struct log5 *l, int b, bool used, bool meta)
+{
+	l->blk[b].used = used;
+	l->blk[b].meta = used && meta;
+}
+
+uint64_t log5_next_seq(const struct log5 *l)
+{
+	return l->k.run.next_seq;
+}
+
+uint64_t log5_durable_txn(const struct log5 *l)
+{
+	return max(l->promise, l->k.run.durable_txn);
+}
+
+void log5_begin(struct log5 *l, uint64_t txn, int nblk)
+{
+	CHECK(l->k.next_txn == txn && nblk <= (int)advfs_log5_max_blocks(&l->k));
+}
+
+static void stage(struct log5 *l, int b)
+{
+	struct buffer_head *bh;
+
+	if (l->blk[b].changed)
+		return;
+	bh = __getblk(&the_bdev, first_blk + b, BLKSZ);
+	lock_buffer(bh);
+	if (!bh->uptodate) {
+		CHECK(!bh->b_private);
+		CHECK(!io_read(bh->b_blocknr * BLKSZ, bh->b_data, BLKSZ));
+		bh->uptodate = true;
+	}
+	unlock_buffer(bh);
+	memcpy(l->blk[b].data, bh->b_data, BLKSZ);
+	l->blk[b].changed = true;
+	brelse(bh);
+}
+
+void log5_change(struct log5 *l, int b, unsigned int off, const void *p,
+    unsigned int len)
+{
+	CHECK(l->blk[b].meta && off >= BLK_HDR && off + len <= BLKSZ);
+	stage(l, b);
+	memcpy(l->blk[b].data + off, p, len);
+}
+
+void log5_new(struct log5 *l, int b)
+{
+	const struct advfs5_blk_owner owner = { .magic = ADVFS5_BLK_CELLS };
+
+	CHECK(!l->blk[b].used);
+	advfs5_blk_init(l->blk[b].data, BLKSZ, l->k.run.geo.uuid,
+	    advfs5_addr(1, b), &owner);
+	l->blk[b].used = l->blk[b].meta = true;
+	l->blk[b].changed = l->blk[b].fresh = true;
+}
+
+void log5_free(struct log5 *l, int b)
+{
+	CHECK(l->blk[b].used && !l->blk[b].changed);
+	l->blk[b].freed = true;
+	l->blk[b].data_io = 0;
+}
+
+/* The allocator only has blocks that the log has given back */
+bool log5_free_for_data(const struct log5 *l, int b)
+{
+	return !l->blk[b].used;
+}
+
+bool log5_free_for_meta(const struct log5 *l, int b)
+{
+	return !l->blk[b].used;
+}
+
+static int write_wait(int b, const void *p)
+{
+	int id = io_write(BLK_OFF(&mounted->k.run.geo, b), p, BLKSZ, 0);
+
+	while (!io_done(id))
+		shim_block();
+	return id;
+}
+
+/* File data are written again, without a transaction */
+static void rewrite(struct log5 *l, int b)
+{
+	uint8_t buf[BLKSZ];
+
+	if (!l->blk[b].data_io)
+		return;
+	CHECK(!io_read((first_blk + b) * BLKSZ, buf, BLKSZ));
+	l->blk[b].data_io = write_wait(b, buf);
+}
+
+void log5_data(struct log5 *l, int b, const void *p)
+{
+	CHECK(!l->blk[b].used);
+	l->blk[b].used = true;
+	l->blk[b].data_io = write_wait(b, p);
+}
+
+void advfs_extent_discard_give(struct advfs_volume *vol, advfs_blk_t blk,
+    advfs_blk_t count)
+{
+	static const uint8_t trash[BLKSZ] = { 0xEE };
+	int b = blk - first_blk;
+
+	CHECK(vol == &the_vol && count == 1 && b >= 0 && b < NBLK);
+	CHECK(mounted->blk[b].used && !mounted->blk[b].meta);
+	/* A discard, so nobody may need what was in it */
+	if (rnd(2))
+		write_wait(b, trash);
+	mounted->blk[b].used = false;
+}
+
+void log5_end(struct log5 *l)
+{
+	struct advfs_log5_change c[NBLK];
+	struct advfs_log5_free f[NBLK];
+	uint32_t nr = 0, nr_free = 0, i;
+	int b;
+
+	for (b = 0; b < NBLK; b++) {
+		if (l->blk[b].freed) {
+			f[nr_free++] = (struct advfs_log5_free){ .vd = 1,
+				.meta = l->blk[b].meta, .blk = first_blk + b,
+				.count = 1 };
+			l->blk[b].meta = l->blk[b].freed = false;
+		} else if (l->blk[b].changed) {
+			c[nr++] = (struct advfs_log5_change){ .vd = 1,
+				.bh = __getblk(&the_bdev, first_blk + b, BLKSZ),
+				.data = l->blk[b].data,
+				.fresh = l->blk[b].fresh };
+			l->blk[b].changed = l->blk[b].fresh = false;
+		}
+	}
+	CHECK(!advfs_log5_commit(&l->k, c, nr, f, nr_free) || has_failed);
+	for (i = 0; i < nr; i++)
+		brelse(c[i].bh);
+}
+
+void log5_poll(struct log5 *l)
+{
+	bios_poll();
+	shim_preempt();
+	if (rnd(4) == 0)
+		rewrite(l, rnd(NBLK));
+}
+
+void log5_commit(struct log5 *l)
+{
+	mod_delayed_work(NULL, &l->k.batch_work, 0);
+}
+
+/* Some blocks, and the tail moves a bit. The module does that when the ring is
+ * half full. */
+void log5_place(struct log5 *l, int b)
+{
+	if (b >= 8)
+		return;
+	mutex_lock(&l->k.tail_lock);
+	CHECK(!log5_checkpoint(&l->k, false) || has_failed);
+	mutex_unlock(&l->k.tail_lock);
+}
+
+void log5_move_tail(struct log5 *l)
+{
+	mod_delayed_work(NULL, &l->k.tail_work, 0);
+}
+
+static void fsync_thread(struct log5 *l)
+{
+	uint64_t txn = l->k.next_txn - 1;
+	int data[NBLK], b;
+
+	for (b = 0; b < NBLK; b++)
+		data[b] = l->blk[b].data_io;
+	if (advfs_log5_force(&l->k)) {
+		CHECK(has_failed);
+	} else {
+		CHECK(l->k.run.durable_txn >= txn);
+		for (b = 0; b < NBLK; b++)
+			CHECK(io_durable(data[b]));
+		if (txn > l->promise)
+			l->promise = txn;
+	}
+	l->syncs--;
+}
+
+/* Somebody calls fsync, and the transactions go on */
+void log5_sync(struct log5 *l)
+{
+	if (rnd(8) == 0) {
+		CHECK(!advfs_log5_reclaim(&l->k) || has_failed);
+		return;
+	}
+	l->syncs++;
+	if (rnd(4) == 0 || !thread_start(NULL, l))
+		fsync_thread(l);
+}
+
+void log5_unmount(struct log5 *l)
+{
+	while (l->syncs)
+		shim_block();
+	CHECK(!advfs_log5_close(&l->k) || has_failed);
+	all_is_free();
+}

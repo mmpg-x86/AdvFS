@@ -182,7 +182,8 @@ add_record(struct advfs5_log_build *b, uint16_t type, uint32_t len, uint32_t vd,
 {
 	advfs5_rec_t r = { 0 };
 
-	if (b->len + len + FOOT > (uint64_t)b->max * PAYLOAD)
+	if (vd == 0 || vd > ADVFS5_MAX_VD || blk > ADVFS5_ADDR_BLK_MASK ||
+	    b->len + len + FOOT > (uint64_t)b->max * PAYLOAD)
 		return false;
 	r.type = ADVFS_W16(type);
 	r.len = ADVFS_W32(len);
@@ -210,6 +211,10 @@ advfs5_log_add_piece(struct advfs5_log_build *b, uint32_t vd, uint64_t blk,
 {
 	advfs5_piece_t p = { 0 };
 
+	/* Both have 16 bits */
+	if (len == 0 || len % 8 || off % 8 || len > 0xFFFF ||
+	    off > 0xFFFF)
+		return false;
 	if (!add_record(b, ADVFS5_REC_PIECE, advfs5_log_piece_len(len), vd,
 	    blk))
 		return false;
@@ -295,6 +300,7 @@ static const uint8_t *
 get_page(struct advfs5_log_io *io, const struct advfs5_log_geo *g, uint32_t pos)
 {
 	uint32_t n = g->ring - pos;
+	int err;
 
 	if (pos >= io->at && pos - io->at < io->n)
 		return io->buf + (size_t)(pos - io->at) * PG;
@@ -306,9 +312,12 @@ get_page(struct advfs5_log_io *io, const struct advfs5_log_geo *g, uint32_t pos)
 	    (size_t)n * PG)) {
 		/* Perhaps because of a page that nobody needs */
 		n = 1;
-		if (io->read(io->ctx, advfs5_log_ring_off(g, pos), io->buf,
-		    PG)) {
+		err = io->read(io->ctx, advfs5_log_ring_off(g, pos), io->buf,
+		    PG);
+		if (err) {
 			io->bad_page = pos;
+			if (err != ADVFS5_LOG_MEDIUM && !io->error)
+				io->error = err;
 			return NULL;
 		}
 	}
@@ -385,6 +394,7 @@ advfs5_log_segment(struct advfs5_log_io *io, const struct advfs5_log_geo *g,
 	s->recs = ADVFS_R32(h.recs);
 	s->prev_crc = ADVFS_R32(h.prev_crc);
 	if (ADVFS_R32(h.magic) != ADVFS5_SEG_MAGIC ||
+	    s->durable_seq >= s->seq ||
 	    ADVFS_R64(h.seq) != s->seq || ADVFS_R64(h.pos) != pos ||
 	    ADVFS_R32(h.pages) != s->pages ||
 	    ADVFS_R32(f.magic) != ADVFS5_FOOT_MAGIC ||
@@ -411,10 +421,17 @@ read_anchors(struct advfs5_log_io *io, struct advfs5_log_geo *g,
 	io->n = 0;
 	for (i = 0; i < 2; i++) {
 		enum advfs5_log_state state;
+		int err;
 
 		n[i] = *g;
-		if (io->read(io->ctx, advfs5_log_anchor_off(g, i), io->buf,
-		    PG)) {
+		err = io->read(io->ctx, advfs5_log_anchor_off(g, i), io->buf,
+		    PG);
+		if (err) {
+			if (err != ADVFS5_LOG_MEDIUM) {
+				/* This one can be the newer one */
+				io->error = err;
+				return ADVFS5_LOG_IO;
+			}
 			failed = true;
 			continue;
 		}
@@ -444,7 +461,8 @@ advfs5_log_scan(struct advfs5_log_io *io, struct advfs5_log_geo *g,
 	uint32_t pos, i;
 
 	memset(scan, 0, sizeof(*scan));
-	scan->bad_page = ADVFS5_LOG_NO_PAGE;
+	scan->bad_page = io->bad_page = ADVFS5_LOG_NO_PAGE;
+	io->error = 0;
 	state = read_anchors(io, g, scan);
 	if (state != ADVFS5_LOG_OK)
 		return state;
@@ -458,6 +476,8 @@ advfs5_log_scan(struct advfs5_log_io *io, struct advfs5_log_geo *g,
 			return state;
 		if (state == ADVFS5_LOG_IO)
 			scan->bad_page = io->bad_page;
+		if (io->error)
+			return state;
 		if (state != ADVFS5_LOG_OK || s.seq != seq ||
 		    s.pages > g->ring - scan->used ||
 		    (scan->used && s.prev_crc != scan->last.crc))
@@ -478,9 +498,25 @@ advfs5_log_scan(struct advfs5_log_io *io, struct advfs5_log_geo *g,
 	    scan->used ? ADVFS5_LOG_GAP : ADVFS5_LOG_TAIL;
 	if (scan->anchor.durable_seq >= seq)
 		return damage;
+	/* After an unmount there was no other segment */
+	if (scan->anchor.clean && scan->anchor.durable_seq + 1 == seq)
+		return ADVFS5_LOG_OK;
 	for (i = g->unit; i < g->ring - scan->used; i += g->unit) {
-		state = advfs5_log_segment(io, g, epoch, (pos + i) % g->ring,
-		    &s);
+		const uint32_t at = (pos + i) % g->ring;
+		const uint8_t *pg = get_page(io, g, at);
+
+		if (io->error) {
+			scan->bad_page = io->bad_page;
+			return ADVFS5_LOG_IO;
+		}
+		/* Most segments here are old, and one page tells that */
+		if (!pg || !page_valid(g, epoch, pg, 0, &s) || s.seq <= seq)
+			continue;
+		state = advfs5_log_segment(io, g, epoch, at, &s);
+		if (io->error) {
+			scan->bad_page = io->bad_page;
+			return ADVFS5_LOG_IO;
+		}
 		if (state == ADVFS5_LOG_NEWER)
 			return state;
 		if (state == ADVFS5_LOG_OK && s.seq > seq &&
@@ -623,6 +659,8 @@ advfs5_log_replay(struct advfs5_log_io *io, const struct advfs5_log_geo *g,
 	uint64_t seq = scan->anchor.tail_seq;
 	uint32_t pos = scan->anchor.tail_pos;
 
+	io->bad_page = ADVFS5_LOG_NO_PAGE;
+	io->error = 0;
 	for (; seq <= scan->last.seq; seq++) {
 		struct stream st = { .io = io, .g = g,
 			.epoch = scan->anchor.epoch };

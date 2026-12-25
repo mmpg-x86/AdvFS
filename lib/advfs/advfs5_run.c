@@ -82,6 +82,8 @@ advfs5_run_done(struct advfs5_run *r, uint64_t seq)
 {
 	uint64_t before = r->durable_seq;
 
+	if (seq <= before || seq >= r->next_seq)
+		return false;
 	seg_at(r, seq)->done = true;
 	while (r->durable_seq + 1 < r->next_seq) {
 		const struct advfs5_run_seg *l = seg_at(r, r->durable_seq + 1);
