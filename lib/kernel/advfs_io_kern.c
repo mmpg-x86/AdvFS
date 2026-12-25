@@ -11,11 +11,57 @@
 
 #include "advfs_internal.h"
 
+/* Has the page cache of bdev failed to write something since the mount? */
+static bool advfs_write_lost(struct advfs_sb_info *sbi,
+    struct block_device *bdev)
+{
+	uint32_t i;
+
+	for (i = 0; sbi->vols && i < sbi->max_vd_index; i++) {
+		struct advfs_volume *vol = &sbi->vols[i];
+
+		if (vol->bdev == bdev && vol->io.ctx)
+			return filemap_check_wb_err(bdev->bd_mapping,
+			    vol->kern_ctx.wb_err);
+	}
+	return false;
+}
+
+/*
+ * __bread() for metadata. A buffer that could not be written in the background
+ * is not uptodate any more, or is gone, and __bread() would read what the disk
+ * had before. Changes on top of that would lose the ones in between. So once a
+ * write has failed, only what is still in memory can be used. The next
+ * checkpoint ends the log, and the next mount replays it.
+ */
+struct buffer_head *advfs_bread(struct advfs_sb_info *sbi,
+    struct block_device *bdev, sector_t blk)
+{
+	struct buffer_head *bh = __getblk(bdev, blk, ADVFS_BH_SIZE);
+	bool uptodate;
+
+	if (!bh)
+		return NULL;
+	uptodate = buffer_uptodate(bh);
+	smp_rmb();	/* the error is noted before the flag is cleared */
+	if ((!uptodate || buffer_write_io_error(bh)) &&
+	    advfs_write_lost(sbi, bdev)) {
+		pr_err_ratelimited("block %llu: metadata was not written, and the old one is not used\n",
+		    sbi->sb->s_id, (unsigned long long)blk);
+		brelse(bh);
+		return NULL;
+	}
+	if (uptodate)
+		return bh;
+	brelse(bh);
+	return __bread(bdev, blk, ADVFS_BH_SIZE);
+}
+
 /*
  * kern_read -- read len bytes at byte offset off into buf.
  *
  * Maps byte offset to blocks of ADVFS_BH_SIZE.
- * One sb_bread per block touched.  brelse immediately after memcpy.
+ * One advfs_bread() per block touched.  brelse immediately after memcpy.
  */
 static int
 kern_read(void *ctx, uint64_t off, void *buf, size_t len)
@@ -47,7 +93,7 @@ kern_read(void *ctx, uint64_t off, void *buf, size_t len)
 			return ADVFS_E_IO;
 		}
 
-		bh = __bread(kc->bdev, blk, ADVFS_BH_SIZE);
+		bh = advfs_bread(sbi, kc->bdev, blk);
 		if (!bh) {
 			atomic64_inc(&sbi->stat_io_errors);
 			return ADVFS_E_IO;
@@ -89,7 +135,7 @@ kern_write(void *ctx, uint64_t off, const void *buf, size_t len)
 		if (chunk == ADVFS_BH_SIZE && blk_off == 0)
 			bh = __getblk(kc->bdev, blk, ADVFS_BH_SIZE);
 		else
-			bh = __bread(kc->bdev, blk, ADVFS_BH_SIZE);
+			bh = advfs_bread(sbi, kc->bdev, blk);
 
 		if (!bh) {
 			atomic64_inc(&sbi->stat_io_errors);

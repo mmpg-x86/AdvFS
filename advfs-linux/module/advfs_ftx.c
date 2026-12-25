@@ -445,7 +445,7 @@ struct buffer_head *advfs_ftx_pin_page(
 	{
 		sector_t lin = advfs_blk_to_lin(blk);
 
-		bh = __bread(bdev, lin, bsz);
+		bh = advfs_bread(sbi, bdev, lin);
 		if (!bh)
 			return NULL;
 
@@ -461,7 +461,7 @@ struct buffer_head *advfs_ftx_pin_page(
 				return NULL;
 			}
 
-			bh2 = __bread(bdev, lin + 1, bsz);
+			bh2 = advfs_bread(sbi, bdev, lin + 1);
 			if (!bh2) {
 				brelse(bh);
 				return NULL;

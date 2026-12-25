@@ -2809,13 +2809,21 @@ int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
 	int err = advfs_store_inode(inode);
 
-	/* It is taken for clean now, and memory pressure would drop it. Keep
-	 * it: this can work later. Who syncs the file gets the error. */
-	if (err == -ENOSPC || err == -ENOMEM) {
-		mapping_set_error(inode->i_mapping, err);
+	if (!err || err == -ENODATA)
+		return 0;
+	/* It is taken for clean now, and nobody may have waited for this. Who
+	 * syncs the file next gets the error. This is not mapping_set_error():
+	 * its flag is for the next one who waits for the data, and that is
+	 * advfs_store_inode(), which would not store the inode then. */
+	__filemap_set_wb_err(inode->i_mapping, err);
+	errseq_set(&inode->i_sb->s_wb_err, err);
+	/* Memory pressure would drop it. Keep it if this can work later. That
+	 * is not so after an I/O error: it can be one of the data, whose pages
+	 * are clean now, and the next try would give the file blocks with old
+	 * contents. */
+	if (err == -ENOSPC || err == -ENOMEM)
 		mark_inode_dirty(inode);
-	}
-	return err == -ENODATA ? 0 : err;
+	return err;
 }
 
 /* ------------------------------------------------------------------ */
