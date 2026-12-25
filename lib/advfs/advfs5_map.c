@@ -49,6 +49,10 @@ at_plus(uint64_t at, uint64_t blks)
 static bool
 joins(const struct piece *p, const struct piece *next)
 {
+	/* The address behind the last block of a volume looks like something
+	 * else */
+	if ((next->at ^ p->at) & ADVFS5_EXT_HOLE)
+		return false;
 	return next->at == at_plus(p->at, p->len) &&
 	    (next->at & ADVFS5_EXT_HOLE || advfs5_addr_vd(next->at &
 	    ADVFS5_EXT_ADDR) == advfs5_addr_vd(p->at & ADVFS5_EXT_ADDR));
@@ -375,28 +379,49 @@ set_in_list(struct advfs5_map *m, const struct advfs5_map_io *io,
 }
 
 /* The record of the root says how many pieces there are. That the leaves have
- * more or less is only seen if there is one, or when the last one goes. */
+ * more or less is only seen when there is one leaf. */
 static bool
 count_fits(const struct advfs5_map *m, uint32_t in_leaf)
 {
 	return m->height == 1 ? m->count == in_leaf : m->count > in_leaf;
 }
 
+/* Will a reader take this piece? Then it is in *p. */
+static bool
+piece_valid(const struct advfs5_extent *x, uint32_t blk_size, struct piece *p)
+{
+	struct advfs5_extent y;
+	advfs5_extent_t e;
+
+	if (x->len == 0 || x->off + x->len < x->off ||
+	    x->vd > ADVFS5_MAX_VD || (x->vd == 0 && x->unwritten))
+		return false;
+	p->off = x->off;
+	p->len = x->len;
+	p->at = ADVFS5_EXT_HOLE;
+	if (x->vd)
+		p->at = advfs5_addr(x->vd, x->blk) |
+		    (x->unwritten ? ADVFS5_EXT_UNWRITTEN : 0);
+	e.off = ADVFS_W64(p->off);
+	e.at = ADVFS_W64(p->at);
+	return advfs5_extent_get(&e, x->off + x->len, blk_size, &y) &&
+	    y.vd == x->vd && (!x->vd || y.blk == x->blk);
+}
+
 enum advfs5_map_state
 advfs5_map_set(struct advfs5_map *m, const struct advfs5_map_io *io,
     const struct advfs5_extent *x)
 {
-	struct piece new = { x->off, x->len, ADVFS5_EXT_HOLE };
+	struct piece new;
 	enum advfs5_map_state state;
 	uint32_t n, before;
 	struct path p;
 	uint64_t end;
 
-	if (x->vd)
-		new.at = advfs5_addr(x->vd, x->blk) |
-		    (x->unwritten ? ADVFS5_EXT_UNWRITTEN : 0);
-	if (!x->len || x->off + x->len < x->off || !new.at ||
-	    io->list_max > ADVFS5_LIST_MAX || io->tree_max < io->list_max + 2)
+	if (!piece_valid(x, io->blk_size, &new) ||
+	    io->list_max > ADVFS5_LIST_MAX || io->tree_max < 4 ||
+	    io->tree_max < io->list_max + 2 ||
+	    io->tree_max > advfs5_tree_max(io->blk_size))
 		return ADVFS5_MAP_RANGE;
 	if (m->height == 0) {
 		if (!x->vd && (!m->count ||
@@ -471,6 +496,9 @@ advfs5_map_cut(struct advfs5_map *m, const struct advfs5_map_io *io,
 	head(p.blk[0])->count = ADVFS_W32(n);
 	head(p.blk[0])->end = ADVFS_W64(end);
 	state = trim(m, io, &p);
+	if (state == ADVFS5_MAP_OK && m->height == 1 &&
+	    m->count != count_of(p.blk[0]))
+		return ADVFS5_MAP_DAMAGED;
 	/* Back into the cell, with some room before it is a tree again */
 	if (state == ADVFS5_MAP_OK && m->height == 1 &&
 	    m->count <= io->list_max / 2) {

@@ -55,7 +55,8 @@ enum advfs5_map_state {
 	ADVFS5_MAP_OK = 0,
 	ADVFS5_MAP_IO,		/* the caller did not give a block */
 	ADVFS5_MAP_DAMAGED,	/* a block does not fit to its parent */
-	ADVFS5_MAP_RANGE,	/* the change is not in one piece */
+	ADVFS5_MAP_RANGE,	/* the change is not in one piece, or no
+				 * file can have it */
 	ADVFS5_MAP_FULL,	/* the tree cannot get higher */
 	ADVFS5_MAP_STATES
 };
@@ -66,6 +67,8 @@ enum advfs5_map_state {
  * where a hole comes into being up to x->off. A hole behind the last piece changes
  * nothing. The caller frees the old blocks.
  * Neighbours that go on are joined, if they are in the same block of the tree.
+ * After ADVFS5_MAP_RANGE the map says the same as before, but perhaps with other
+ * blocks: the caller keeps all that was changed, or nothing.
  */
 enum advfs5_map_state advfs5_map_set(struct advfs5_map *m,
     const struct advfs5_map_io *io, const struct advfs5_extent *x);
