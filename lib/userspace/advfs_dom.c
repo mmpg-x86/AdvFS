@@ -38,6 +38,8 @@ struct advfs_ovl {
 	uint32_t	  blk;
 	uint32_t	  src;
 	uint8_t		 *data;		/* NULL: the content of src */
+	bool		  copy;		/* the disk does not have it yet */
+	uint8_t		  step;		/* when it is written, see W_* */
 };
 
 /* What an entry was before a change */
@@ -47,6 +49,7 @@ struct advfs_undo {
 	uint32_t	   blk;
 	uint32_t	   src;
 	uint8_t		  *data;
+	bool		   copy;
 	bool		   absent;
 };
 
@@ -122,6 +125,7 @@ ovl_change(advfs_dom_t *dom, advfs_volume_t *v, uint32_t blk)
 		u->blk = blk;
 		u->src = o->src;
 		u->data = o->data;
+		u->copy = o->copy;
 		u->absent = absent;
 		u->next = dom->undo;
 		dom->undo = u;
@@ -166,6 +170,7 @@ advfs_dom_undo(advfs_dom_t *dom)
 			free(o->data);
 			o->data = u->data;
 			o->src = u->src;
+			o->copy = u->copy;
 			if (u->absent) {
 				*op = o->next;
 				free(o);
@@ -178,10 +183,29 @@ advfs_dom_undo(advfs_dom_t *dom)
 }
 
 static int
+vol_read_at(advfs_volume_t *v, uint64_t off, void *buf, size_t len)
+{
+	int rc = v->io.read(v->io.ctx, off, buf, len);
+
+	if (rc != ADVFS_E_OK && v->nio < UINT32_MAX)
+		v->nio++;
+	return rc;
+}
+
+static int
 vol_read_raw(advfs_volume_t *v, uint32_t blk, void *buf)
 {
-	return v->io.read(v->io.ctx, (uint64_t)blk * ADVFS_PGSZ, buf,
-	    ADVFS_PGSZ);
+	return vol_read_at(v, (uint64_t)blk * ADVFS_PGSZ, buf, ADVFS_PGSZ);
+}
+
+uint32_t
+advfs_dom_nio(const advfs_dom_t *dom)
+{
+	uint32_t i, n = 0;
+
+	for (i = 0; i < dom->nvol; i++)
+		n += dom->vol[i].nio;
+	return n;
 }
 
 /* With the changes that are not written yet */
@@ -230,7 +254,8 @@ advfs_dom_write(advfs_dom_t *dom, uint32_t vd, uint32_t blk, const void *buf)
 }
 
 int
-advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst)
+advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst,
+    bool disk)
 {
 	advfs_volume_t *v = advfs_dom_vol(dom, vd);
 	uint8_t page[ADVFS_PGSZ];
@@ -242,9 +267,15 @@ advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst)
 	from = ovl_find(v, src);
 	if ((from != NULL && (from->data != NULL || from->src != src)) ||
 	    ovl_find(v, dst) != NULL) {
-		rc = advfs_dom_read(dom, vd, src, page);
-		return rc != ADVFS_E_OK ? rc :
-		    advfs_dom_write(dom, vd, dst, page);
+		/* One that is a copy itself is not on the disk */
+		rc = disk && from != NULL && !from->copy ?
+		    vol_read_raw(v, src, page) :
+		    advfs_dom_read(dom, vd, src, page);
+		if (rc == ADVFS_E_OK)
+			rc = advfs_dom_write(dom, vd, dst, page);
+		if (rc == ADVFS_E_OK)
+			ovl_find(v, dst)->copy = true;
+		return rc;
 	}
 	if (from == NULL && ovl_change(dom, v, src) == NULL)
 		return ADVFS_E_NOMEM;
@@ -252,6 +283,7 @@ advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst)
 	if (o == NULL)
 		return ADVFS_E_NOMEM;
 	o->src = src;
+	o->copy = true;
 	return ADVFS_E_OK;
 }
 
@@ -288,68 +320,204 @@ vol_flush(advfs_dom_t *dom)
 	return rc;
 }
 
-/* Whether a block is one of the journal */
+/* Whether a block is one of a reserved file */
 static bool
-in_log(const advfs_volume_t *v, uint32_t blk)
+in_rsv(const advfs_volume_t *v, enum advfs_rsv file, uint32_t blk)
 {
-	const advfs_map_t *m = &v->rsv[ADVFS_RSV_LOG];
+	const advfs_run_t *r = v->rsv[file].run;
 	uint32_t i;
 
-	for (i = 0; v->vd == 1 && i < m->nrun; i++) {
-		if (m->run[i].vd == 1 && m->run[i].blk != ADVFS_XTNT_TERM &&
-		    blk >= m->run[i].blk && blk - m->run[i].blk < m->run[i].cnt)
+	for (i = 0; i < v->rsv[file].nrun; i++, r++) {
+		if (r->vd == v->vd && r->blk != ADVFS_XTNT_TERM &&
+		    blk >= r->blk && blk - r->blk < r->cnt)
 			return true;
 	}
 	return false;
 }
 
+/* The steps of advfs_dom_commit(), with a flush behind each */
+enum {
+	W_COPY,		/* from other blocks, before a write changes those */
+	W_NEW,		/* what is new in the bitmaps, and in blocks that were
+			 * free; also tags that are freed */
+	W_BMT,
+	W_TAGDIR,
+	W_REST,		/* directories, and the bitmaps as they are to be */
+	W_LOG,
+	W_STEPS
+};
+
+/* When a changed block has to be written.  What the bitmap on the disk says
+ * about it counts, so ask before the first write. */
+static int
+write_step(advfs_volume_t *v, const struct advfs_ovl *o, uint8_t *step)
+{
+	uint32_t blk, bit, vd;
+	advfs_sbm_page_t pg;
+
+	if (o->data == NULL)
+		*step = W_COPY;
+	else if (v->vd == 1 && in_rsv(v, ADVFS_RSV_LOG, o->blk))
+		*step = W_LOG;
+	else if (in_rsv(v, ADVFS_RSV_BMT, o->blk) ||
+	    in_rsv(v, ADVFS_RSV_RBMT, o->blk))
+		*step = W_BMT;
+	else if (in_rsv(v, ADVFS_RSV_TAGDIR, o->blk))
+		*step = W_TAGDIR;
+	else
+		*step = W_REST;
+	if (*step != W_REST ||
+	    !advfs_map_find(&v->rsv[ADVFS_RSV_SBM], o->blk / ADVFS_SBM_BITS,
+	    &vd, &blk) || vd != v->vd)
+		return ADVFS_E_OK;
+	if (vol_read_raw(v, blk, &pg) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	bit = o->blk % ADVFS_SBM_BITS;
+	if (!(ADVFS_R32(pg.map[bit / 32U]) & (1U << (bit % 32U))))
+		*step = W_NEW;
+	return ADVFS_E_OK;
+}
+
+/* Write a block and read it back */
+static int
+write_block(advfs_volume_t *v, uint32_t blk, const uint8_t *data)
+{
+	uint8_t back[ADVFS_PGSZ];
+
+	if (v->io.write(v->io.ctx, (uint64_t)blk * ADVFS_PGSZ, data,
+	    ADVFS_PGSZ) != ADVFS_E_OK ||
+	    vol_read_raw(v, blk, back) != ADVFS_E_OK ||
+	    memcmp(data, back, ADVFS_PGSZ) != 0)
+		return ADVFS_E_IO;
+	return ADVFS_E_OK;
+}
+
+/* Allocate in the bitmap on the disk what the new one has more */
+static int
+write_alloc(advfs_volume_t *v, const struct advfs_ovl *o)
+{
+	advfs_sbm_page_t pg, new;
+	bool more = false;
+	uint32_t i;
+
+	if (vol_read_raw(v, o->blk, &pg) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	memcpy(&new, o->data, sizeof(new));
+	new.xor_val = 0;
+	for (i = 0; i < ADVFS_SBM_WORDS; i++) {
+		more = more || (new.map[i] & ~pg.map[i]) != 0;
+		new.map[i] |= pg.map[i];
+		new.xor_val ^= new.map[i];
+	}
+	return more ? write_block(v, o->blk, (const uint8_t *)&new) :
+	    ADVFS_E_OK;
+}
+
 /*
- * Write the changes: first the copies, because a later write can change the
- * page they are made from, then everything else but the journal, and that
- * last.  So a journal is not marked clean before what it was replayed to is
- * on the disk.  After an error the changes stay in memory; what is on the
- * disk is a mix of old and new pages.
+ * Free the tags that the new page has not in use any more.  Their mcells can
+ * be freed only after that, but a new tag comes behind its mcell.  The slots
+ * are missing in the list of free ones until the whole page is written.
+ */
+static int
+write_untag(advfs_volume_t *v, const struct advfs_ovl *o)
+{
+	advfs_tdir_pg_t pg, new;
+	bool less = false;
+	uint32_t i;
+
+	if (vol_read_raw(v, o->blk, &pg) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	memcpy(&new, o->data, sizeof(new));
+	for (i = 1; i < ADVFS_TD_TAGS_PG; i++) {
+		if (!(ADVFS_R16(pg.tMapA[i].u.inuse.seqNo) &
+		    ADVFS_TD_IN_USE) ||
+		    (ADVFS_R16(new.tMapA[i].u.inuse.seqNo) & ADVFS_TD_IN_USE))
+			continue;
+		pg.tMapA[i] = new.tMapA[i];
+		less = true;
+	}
+	return less ? write_block(v, o->blk, (const uint8_t *)&pg) :
+	    ADVFS_E_OK;
+}
+
+/* One step of advfs_dom_commit() for one block */
+static int
+write_ovl(advfs_volume_t *v, const struct advfs_ovl *o, int step)
+{
+	uint8_t page[ADVFS_PGSZ];
+
+	if (step == W_NEW && o->step == W_REST &&
+	    in_rsv(v, ADVFS_RSV_SBM, o->blk))
+		return write_alloc(v, o);
+	if (step == W_NEW && o->step == W_TAGDIR)
+		return write_untag(v, o);
+	if (o->step != step || (step == W_COPY && o->src == o->blk))
+		return ADVFS_E_OK;
+	if (step != W_COPY)
+		return write_block(v, o->blk, o->data);
+	if (vol_read_raw(v, o->src, page) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	return write_block(v, o->blk, page);
+}
+
+/* Whether an image was given to a loop device after it was opened */
+static bool
+now_in_use(const advfs_dom_t *dom)
+{
+	struct stat st;
+	uint32_t i;
+
+	for (i = 0; i < dom->nvol; i++) {
+		if (dom->vol[i].is_blk || fstat(dom->vol[i].fd, &st) != 0 ||
+		    !advfs_image_in_use(&st))
+			continue;
+		fprintf(stderr, "%s: the image is in use by a loop device\n",
+		    dom->vol[i].path);
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Write the changes, in an order that leaves something that can be repaired
+ * if it ends half way.  First the copies, because a later write can change the
+ * page they are made from.  Then what is allocated, then the mcells, the tags
+ * that lead to them, and the names of those.  So nothing leads to something
+ * that is not on the disk yet, or not any more.  The journal is last: it is not
+ * marked clean before what it was replayed to is on the disk.  After an error
+ * the changes stay in memory; what is on the disk is a mix of old and new
+ * pages.
  */
 int
 advfs_dom_commit(advfs_dom_t *dom)
 {
-	uint8_t page[ADVFS_PGSZ], back[ADVFS_PGSZ];
 	struct advfs_ovl *o;
+	advfs_volume_t *v;
 	uint32_t i, b;
 	int step;
 
 	if (dom->nchanged == 0)
 		return ADVFS_E_OK;
-	if (!dom->rw)
+	if (!dom->rw || advfs_dom_nio(dom) > 0 || now_in_use(dom))
 		return ADVFS_E_IO;
 	advfs_dom_keep(dom);		/* there is no way back from here */
 
-	for (step = 0; step < 3; step++) {
+	for (i = 0; i < dom->nvol; i++) {
+		v = &dom->vol[i];
+		for (b = 0; b < OVL_BUCKETS; b++) {
+			for (o = v->ovl[b]; o != NULL; o = o->next) {
+				if (write_step(v, o, &o->step) != ADVFS_E_OK)
+					return ADVFS_E_IO;
+			}
+		}
+	}
+	for (step = W_COPY; step < W_STEPS; step++) {
 		for (i = 0; i < dom->nvol; i++) {
-			advfs_volume_t *v = &dom->vol[i];
-
+			v = &dom->vol[i];
 			for (b = 0; b < OVL_BUCKETS; b++) {
 				for (o = v->ovl[b]; o != NULL; o = o->next) {
-					const uint8_t *data = o->data;
-
-					if ((data == NULL) != (step == 0) ||
-					    (data == NULL && o->src == o->blk))
-						continue;
-					if (step > 0 && in_log(v, o->blk) !=
-					    (step == 2))
-						continue;
-					if (data == NULL) {
-						if (vol_read_raw(v, o->src,
-						    page) != ADVFS_E_OK)
-							return ADVFS_E_IO;
-						data = page;
-					}
-					if (v->io.write(v->io.ctx,
-					    (uint64_t)o->blk * ADVFS_PGSZ,
-					    data, ADVFS_PGSZ) != ADVFS_E_OK ||
-					    vol_read_raw(v, o->blk, back) !=
-					    ADVFS_E_OK ||
-					    memcmp(data, back, ADVFS_PGSZ))
+					if (write_ovl(v, o, step) !=
+					    ADVFS_E_OK)
 						return ADVFS_E_IO;
 				}
 			}
@@ -360,7 +528,7 @@ advfs_dom_commit(advfs_dom_t *dom)
 		 * The copies are on the disk.  If the next step fails half
 		 * way their sources can have changed, so forget those.
 		 */
-		for (i = 0; step == 0 && i < dom->nvol; i++) {
+		for (i = 0; step == W_COPY && i < dom->nvol; i++) {
 			for (b = 0; b < OVL_BUCKETS; b++) {
 				for (o = dom->vol[i].ovl[b]; o != NULL;
 				    o = o->next)
@@ -518,6 +686,15 @@ map_add_entry(advfs_dom_t *dom, advfs_map_t *map, const advfs_cell_ref_t *c,
 		*last_blk = ADVFS_XTNT_TERM;
 		map->last_cell = *c;
 		map->last_idx = idx;
+		if (page > 0)
+			map->odd = "has an extent map that starts behind "
+			    "page 0";
+	} else if (page == map->npages && map->open) {
+		map->odd = "has an extent without pages";
+	} else if (page > map->npages && !map->open &&
+	    blk == ADVFS_XTNT_TERM) {
+		/* The module joins them, and has none at the end */
+		map->odd = "has a hole at the end, or two in a row";
 	}
 	if (page > map->npages) {
 		const advfs_volume_t *v = advfs_dom_vol(dom,
@@ -566,6 +743,7 @@ map_add_entry(advfs_dom_t *dom, advfs_map_t *map, const advfs_cell_ref_t *c,
 	map->last_cell = *c;
 	map->last_idx = idx;
 	map->nent++;
+	map->open = blk != ADVFS_XTNT_TERM;
 	*last_blk = blk;
 	return ADVFS_E_OK;
 }
@@ -640,6 +818,8 @@ advfs_map_load(advfs_dom_t *dom, enum advfs_rsv file,
 				return map_fail(map, ADVFS_MAP_CHAIN,
 				    "continues in a mcell with a wrong count");
 			rc = map_add_cell(map, &cur);
+			if (n == 0)
+				map->odd = "has an mcell without extents";
 			for (i = 0; i < n && rc == ADVFS_E_OK; i++)
 				rc = map_add_entry(dom, map, &cur, i,
 				    &xx->bsXA[i], &blk);
@@ -657,7 +837,13 @@ advfs_map_load(advfs_dom_t *dom, enum advfs_rsv file,
 			next.vd = cur.vd;
 		cur = next;
 	}
-	if (map->nent > 0 && blk != ADVFS_XTNT_TERM)
+	if (map->nent == 0)
+		map->odd = "has an extent map without an entry";
+	else if (map->npages == 0 && (map->last_cell.vd != prim->vd ||
+	    map->last_cell.page != prim->page ||
+	    map->last_cell.cell != prim->cell))
+		map->odd = "has a chain of mcells without a page";
+	if (map->open)
 		return map_fail(map, ADVFS_MAP_END,
 		    "has a last extent without an end");
 	return map->err == ADVFS_MAP_OK ? ADVFS_E_OK : ADVFS_E_CORRUPT;
@@ -741,6 +927,30 @@ advfs_fd_lock(int fd, const char *path)
 	return false;
 }
 
+/* Whether Tru64 UNIX made the volume.  mkfs_advfs clears the place where that
+ * has its magic number, but the module does not when it adds a volume to a
+ * domain.  So it only counts without a superblock of ours, and without the
+ * volume attributes that fsck can repair one from. */
+static bool
+vol_tru64(advfs_volume_t *v)
+{
+	advfs_bmt_page_t pg;
+	uint32_t old, our, dr;
+	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
+
+	return vol_read_at(v, ADVFS_TRU64_MAGIC_OFF, &old,
+	    sizeof(old)) == 0 && ADVFS_R32(old) == MSFS_MAGIC &&
+	    vol_read_at(v, sb + MSFS_MAGIC_OFFSET, &our,
+	    sizeof(our)) == 0 && ADVFS_R32(our) != MSFS_MAGIC &&
+	    vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr,
+	    sizeof(dr)) == 0 && ADVFS_R32(dr) != MSFS_MAGIC &&
+	    vol_read_at(v, (uint64_t)MSFS_RESERVED_BLKS * ADVFS_PGSZ,
+	    &pg, sizeof(pg)) == 0 &&
+	    (advfs_bmt_page_validate(&pg) != ADVFS_E_OK ||
+	    advfs_rec_find(&pg.bsMCA[ADVFS_RBMT_ATTR_CELL], ADVFS_BSR_VD_ATTR,
+	    sizeof(advfs_vol_attr_t), NULL) == NULL);
+}
+
 static int
 vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 {
@@ -800,10 +1010,16 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 		fprintf(stderr, "%s: too small for an AdvFS volume\n", path);
 		return ADVFS_E_IO;
 	}
-	v->dev_pgs = sz / ADVFS_PGSZ >= UINT32_MAX ? UINT32_MAX :
-	    (uint32_t)(sz / ADVFS_PGSZ);
+	/* The last two block numbers have another meaning in extent maps */
+	v->dev_pgs = sz / ADVFS_PGSZ >= ADVFS_PERM_HOLE_START ?
+	    ADVFS_PERM_HOLE_START : (uint32_t)(sz / ADVFS_PGSZ);
 	v->pgs = v->dev_pgs;
 	advfs_io_posix_init(&v->io, &v->fd);
+	if (vol_tru64(v)) {
+		fprintf(stderr, "%s: a volume made by Tru64 UNIX, which these "
+		    "tools cannot read yet; nothing was changed\n", path);
+		return ADVFS_E_LEGACY_IMAGE;
+	}
 	return ADVFS_E_OK;
 }
 
@@ -821,40 +1037,64 @@ sbm_pages(const advfs_bmt_page_t *rbmt)
 	return ADVFS_R32(xr->firstXtnt.bsXA[1].bfPage);
 }
 
+/* What a volume other than the first says about itself.  False if that is
+ * damaged. */
+static bool
+vol_self(advfs_dom_t *dom, const advfs_volume_t *v, advfs_vol_member_t *vm)
+{
+	uint8_t buf[ADVFS_PGSZ];
+
+	if (advfs_dom_read(dom, v->vd, MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
+		return false;
+	memcpy(vm, buf + ADVFS_VOL_MEMBER_TBL_OFF, sizeof(*vm));
+	return advfs_vol_member_validate(vm, 0) == ADVFS_E_OK &&
+	    ADVFS_R32(vm->vdIndex) == v->vd;
+}
+
 bool
 advfs_vol_member(advfs_dom_t *dom, const advfs_volume_t *v,
     const advfs_domain_id_t *id)
 {
-	uint8_t buf[ADVFS_PGSZ];
 	advfs_vol_member_t vm;
 
-	if (v->vd == 1)
-		return true;
-	if (advfs_dom_read(dom, v->vd, MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
-		return false;
-	memcpy(&vm, buf + ADVFS_VOL_MEMBER_TBL_OFF, sizeof(vm));
-	return advfs_vol_member_validate(&vm, 0) == ADVFS_E_OK &&
-	    ADVFS_R32(vm.vdIndex) == v->vd &&
-	    memcmp(&vm.vdMntId, id, sizeof(*id)) == 0;
+	return v->vd == 1 || (vol_self(dom, v, &vm) &&
+	    memcmp(&vm.vdMntId, id, sizeof(*id)) == 0);
 }
 
 const advfs_volume_t *
-advfs_dom_foreign(advfs_dom_t *dom)
+advfs_dom_foreign(advfs_dom_t *dom, bool sure)
 {
 	uint8_t buf[ADVFS_PGSZ];
+	const advfs_bmt_page_t *pg = (const void *)buf;
+	const advfs_domain_attr_t *da;
+	advfs_vol_member_t vm;
 	advfs_domain_root_t dr;
 	uint32_t i;
 	bool ok;
 
-	/* Without the id no volume is known to belong to it */
+	/* Without the id no volume is known to belong to it.  The RBMT has it
+	 * too. */
 	ok = advfs_dom_read(dom, 1, MSFS_FAKE_SB_BLK, buf) == ADVFS_E_OK;
 	if (ok) {
 		memcpy(&dr, buf, sizeof(dr));
 		ok = advfs_domain_root_validate(&dr) == ADVFS_E_OK;
 	}
+	if (!ok && advfs_dom_read(dom, 1, MSFS_RESERVED_BLKS, buf) ==
+	    ADVFS_E_OK && advfs_bmt_page_validate(pg) == ADVFS_E_OK) {
+		da = advfs_rec_find(&pg->bsMCA[ADVFS_RBMT_ATTR_CELL],
+		    ADVFS_BSR_DMN_ATTR, sizeof(*da), NULL);
+		if (da != NULL) {
+			dr.domain_id = da->bfDomainId;
+			ok = true;
+		}
+	}
+	if (sure && !ok)
+		return NULL;
 	for (i = 0; i < dom->nvol; i++) {
-		if (dom->vol[i].vd != 1 && (!ok ||
-		    !advfs_vol_member(dom, &dom->vol[i], &dr.domain_id)))
+		if (dom->vol[i].vd == 1 || (ok &&
+		    advfs_vol_member(dom, &dom->vol[i], &dr.domain_id)))
+			continue;
+		if (!sure || vol_self(dom, &dom->vol[i], &vm))
 			return &dom->vol[i];
 	}
 	return NULL;

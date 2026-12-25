@@ -42,6 +42,9 @@ tools/advfsimg-populate/advfsimg-populate
 tests/unit/test_bmtr_fs_stat
 tests/unit/test_check
 tests/unit/test_dom
+tests/unit/test_fsck
+tests/unit/test_jrnl
+tests/unit/io_fault.so
 tests/unit/test_lib
 tests/unit/test_regress_001
 tests/unit/test_salvage
@@ -49,5 +52,3 @@ tests/unit/test_salvage
 # Local-only AI reviews, sashiko reports and agent history (never published)
 _localreviews/
 tests/integration/test_full_pipeline
-tools/replay/advfs_replay
-tools/replay/replay_advfs

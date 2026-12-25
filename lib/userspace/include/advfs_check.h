@@ -4,7 +4,9 @@
  * advfs_check.h -- check the consistency of an AdvFS domain and repair it.
  *
  * The journal has to be replayed first (advfs_jrnl_replay).  Repairs go
- * through advfs_dom_write() and stay in memory until advfs_dom_commit().
+ * through advfs_dom_write() and stay in memory until advfs_dom_commit().  Do
+ * not commit them if the result has fatal, nomem, missing_vol, unstable or read
+ * errors: they are incomplete then, and advfs_dom_discard() drops them.
  */
 
 #ifndef _ADVFS_CHECK_H_
@@ -19,6 +21,8 @@ typedef struct advfs_check_opt {
 	bool		 fix_safe;	/* repairs that cannot lose anything */
 	bool		 fix_all;	/* the others too */
 	bool		 verbose;	/* no limit for messages of one kind */
+	bool		 no_journal;	/* repair although the journal is not
+					 * clean, and lose what is in it */
 } advfs_check_opt_t;
 
 typedef struct advfs_check_res {
@@ -26,13 +30,14 @@ typedef struct advfs_check_res {
 	uint32_t	nunsafe;	/* those that need fix_all */
 	uint32_t	nleak;		/* leaks that the first pass found */
 	uint32_t	nfixed;		/* repairs made */
+	uint64_t	nfreed;		/* blocks that they freed as leaks */
 	uint32_t	nleft;		/* errors the last pass still found */
 	uint32_t	nleak_left;
 	uint32_t	nio;		/* read errors */
 	uint32_t	rounds;
 	bool		fatal;		/* the domain cannot be read */
 	bool		nomem;		/* ... for lack of memory */
-	bool		missing_vol;	/* not all volumes were given */
+	bool		missing_vol;	/* or one too many */
 	bool		 shared;	/* blocks had several owners */
 	bool		unstable;	/* repairs did not come to an end */
 	/* What there is */

@@ -34,8 +34,13 @@ static int
 mem_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	(void)ctx;
-	if (off + len > sizeof(disk) || count() != ADVFS_E_OK)
+	if (count() != ADVFS_E_OK)
 		return ADVFS_E_IO;
+	if (off + len > sizeof(disk)) {
+		/* A bitmap that has everything allocated */
+		memset(buf, 0xff, len);
+		return ADVFS_E_OK;
+	}
 	memcpy(buf, &disk[0][0] + off, len);
 	return ADVFS_E_OK;
 }
@@ -98,13 +103,13 @@ main(void)
 	dom.vol[0].io.write = mem_write;
 	dom.vol[0].io.flush = mem_flush;
 
-	for (fail_at = 1;; fail_at++) {
+	for (fail_at = 1; fail_at < 1000; fail_at++) {
 		for (i = 0; i < NPAGES; i++)
 			memset(disk[i], (int)i, ADVFS_PGSZ);
 		ncall = -1000;
-		rc = advfs_dom_copy(&dom, 1, 70, 71) != ADVFS_E_OK ||
-		    advfs_dom_copy(&dom, 1, 72, 73) != ADVFS_E_OK ||
-		    advfs_dom_copy(&dom, 1, 71, 74) != ADVFS_E_OK;
+		rc = advfs_dom_copy(&dom, 1, 70, 71, false) != ADVFS_E_OK ||
+		    advfs_dom_copy(&dom, 1, 72, 73, false) != ADVFS_E_OK ||
+		    advfs_dom_copy(&dom, 1, 71, 74, false) != ADVFS_E_OK;
 		memset(page, 0xd0, sizeof(page));
 		rc |= advfs_dom_write(&dom, 1, 70, page) != ADVFS_E_OK;
 		memset(page, 0xd2, sizeof(page));
@@ -123,6 +128,13 @@ main(void)
 			printf("FAIL: wrong after error %d\n", fail_at);
 			nfail++;
 		}
+		/* After a failed read everything can be wrong */
+		if (advfs_dom_nio(&dom) > 0 &&
+		    advfs_dom_commit(&dom) == ADVFS_E_OK) {
+			printf("FAIL: a commit after a read error\n");
+			nfail++;
+		}
+		dom.vol[0].nio = 0;
 		if (advfs_dom_commit(&dom) != ADVFS_E_OK || !right(&dom)) {
 			printf("FAIL: wrong after a retry of %d\n", fail_at);
 			nfail++;
@@ -130,8 +142,24 @@ main(void)
 		advfs_dom_discard(&dom);
 	}
 	ncall = -1000;
-	if (!right(&dom))
+	if (!right(&dom) || fail_at < 10 || fail_at == 1000)
 		nfail++;
+
+	/* A copy of what is on the disk, and one of that copy */
+	for (i = 0; i < NPAGES; i++)
+		memset(disk[i], (int)i, ADVFS_PGSZ);
+	memset(page, 0xd0, sizeof(page));
+	if (advfs_dom_write(&dom, 1, 70, page) != ADVFS_E_OK ||
+	    advfs_dom_copy(&dom, 1, 70, 71, true) != ADVFS_E_OK ||
+	    advfs_dom_copy(&dom, 1, 71, 72, true) != ADVFS_E_OK ||
+	    advfs_dom_copy(&dom, 1, 70, 73, false) != ADVFS_E_OK ||
+	    advfs_dom_read(&dom, 1, 72, page) != ADVFS_E_OK ||
+	    page[0] != 70 || advfs_dom_read(&dom, 1, 73, page) != ADVFS_E_OK ||
+	    page[0] != 0xd0) {
+		printf("FAIL: wrong copy of a changed block\n");
+		nfail++;
+	}
+	advfs_dom_discard(&dom);
 	dom.vol[0].io = saved;
 	advfs_dom_discard(&dom);
 	advfs_dom_close(&dom);

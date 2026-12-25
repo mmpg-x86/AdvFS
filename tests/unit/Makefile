@@ -19,7 +19,7 @@ IMAGES_DIR       ?= $(abspath ../images)
 TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_replay test_layout test_corrupt \
                     test_lib test_regress_001 test_bmtr_fs_stat test_dom \
-                    test_check test_salvage
+                    test_check test_salvage test_fsck test_jrnl
 
 .PHONY: check clean all fixtures
 
@@ -92,6 +92,18 @@ test_regress_001: test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) \
 	    -o $@ test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
 
+io_fault.so: io_fault.c
+	$(CC) $(CFLAGS) -shared -fPIC -o $@ io_fault.c -ldl
+
+test_fsck: test_fsck.c log_image.h io_fault.so $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -DFAULT_PATH='"$(abspath io_fault.so)"' \
+	    -DFSCK_PATH='"$(FSCK_PATH)"' \
+	    -DREPLAY_PATH='"$(REPLAY_PATH)"' -o $@ test_fsck.c \
+	    $(LIBU) $(LIBA)
+
+test_jrnl: test_jrnl.c log_image.h $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -o $@ test_jrnl.c $(LIBU) $(LIBA)
+
 test_check: test_check.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_check.c $(LIBU) $(LIBA)
 
@@ -112,4 +124,4 @@ $(LIBU):
 	$(MAKE) -C ../../lib/userspace CC=$(CC)
 
 clean:
-	rm -f $(TESTS) *.o
+	rm -f $(TESTS) *.o *.so

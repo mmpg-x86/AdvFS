@@ -85,8 +85,12 @@ typedef struct advfs_map {
 	advfs_cell_ref_t last_cell;
 	uint32_t	 last_idx;
 	uint32_t	 nent;		/* entries read */
+	bool		 open;		/* the last one has a block */
 	enum advfs_map_err err;
 	const char	*why;		/* the error in words */
+	/* Something that can be read, but that the module does not write: an
+	 * entry can be damaged, and leave blocks out.  NULL: nothing */
+	const char	*odd;
 } advfs_map_t;
 
 struct advfs_ovl;
@@ -102,6 +106,7 @@ typedef struct advfs_volume {
 	uint32_t	 dev_pgs;	/* pages of the device */
 	uint32_t	 pgs;		/* pages of the volume that exist */
 	uint32_t	 vd_blk_cnt;	/* size that is on the volume, 0: none */
+	uint32_t	 nio;		/* reads that failed */
 	advfs_map_t	 rsv[ADVFS_NRSV];
 	struct advfs_ovl **ovl;		/* changed pages, hashed by block */
 } advfs_volume_t;
@@ -151,12 +156,20 @@ typedef struct advfs_file {
 bool advfs_image_in_use(const struct stat *st);
 bool advfs_fd_lock(int fd, const char *path);
 
+/* Where a volume made by Tru64 UNIX has its magic number: it counts blocks of
+ * 512 bytes, so its superblock is at another place than ours */
+#define ADVFS_TRU64_MAGIC_OFF	\
+	(MSFS_FAKE_SB_BLK * ADVFS_BS_BLKSIZE + MSFS_MAGIC_OFFSET)
+
 /* Open flags */
 #define ADVFS_DOM_RW	1	/* the changes will be written */
 
 /*
  * Open the volumes in paths.  Messages go to stderr.  With ADVFS_DOM_RW a
  * device that is mounted is refused, and on Linux an image that is.
+ *
+ * A volume made by Tru64 UNIX is refused with ADVFS_E_LEGACY_IMAGE: all block
+ * numbers on it would be taken for others.
  *
  * Damaged volumes can be opened too, so what these functions return has only
  * been checked as far as it takes to read it safely.  Finding values that are
@@ -180,8 +193,9 @@ advfs_volume_t *advfs_dom_vol(const advfs_dom_t *dom, uint32_t vd);
 bool advfs_vol_member(advfs_dom_t *dom, const advfs_volume_t *v,
     const advfs_domain_id_t *id);
 /* The first volume that is not of the same domain as volume 1, or NULL.  What
- * writes without a check of the domain has to ask. */
-const advfs_volume_t *advfs_dom_foreign(advfs_dom_t *dom);
+ * writes without a check of the domain has to ask.  With sure only one that
+ * says that it is part of another domain, not one with a damaged superblock. */
+const advfs_volume_t *advfs_dom_foreign(advfs_dom_t *dom, bool sure);
 /* Whether there are as many volumes as the domain has.  True if its superblock
  * does not tell. */
 bool advfs_dom_complete(advfs_dom_t *dom);
@@ -190,9 +204,18 @@ bool advfs_dom_complete(advfs_dom_t *dom);
 int  advfs_dom_read(advfs_dom_t *dom, uint32_t vd, uint32_t blk, void *buf);
 int  advfs_dom_write(advfs_dom_t *dom, uint32_t vd, uint32_t blk,
     const void *buf);
-/* Give block dst the content that src has on the disk */
-int  advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst);
+/* Give block dst the content of src.  With disk that is what src has on the
+ * disk, even if it was changed as a page of something else. */
+int  advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst,
+    bool disk);
+/*
+ * Write the changes.  Nothing is written if a read has failed since the
+ * domain was opened, even if it worked later: what was decided without that
+ * page can be wrong.  Nor if a loop device uses an image by now.
+ */
 int  advfs_dom_commit(advfs_dom_t *dom);
+/* The number of reads that failed */
+uint32_t advfs_dom_nio(const advfs_dom_t *dom);
 void advfs_dom_discard(advfs_dom_t *dom);
 /*
  * Remember the changes from here on, to keep or to undo them together.

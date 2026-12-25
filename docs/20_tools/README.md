@@ -1,0 +1,114 @@
+# AdvFS userspace tools
+
+**Audience:** users of AdvFS volumes and developers of the port.
+**Scope:** which tool to use, how to approach a damaged volume, and how the
+tools are tested.
+
+---
+
+## Which tool
+
+| Task | Tool | Page |
+|------|------|------|
+| Make a new volume | `mkfs_advfs` | |
+| Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
+| Look at what is on disk, change single fields | `advfsdb` | [advfsdb.md](advfsdb.md) |
+| Look at the journal, replay it | `advfs-replay` | [advfs-replay.md](advfs-replay.md) |
+
+Build all of them with `make all` in the top directory.  The programs are
+then in `tools/<name>/`.
+
+## Words used here
+
+- A **domain** is one or more volumes.  A volume is a block device or an
+  image file.
+- A **block** is 8 KiB (8192 bytes).  All block numbers that the tools take
+  and print count blocks of this size from the start of a volume.
+- A **tag** is the number of a file.  The root directory is tag 2.
+- **Extended attributes** of a file are stored in its property list.  POSIX
+  ACLs that the Linux module sets are the attributes `system.posix_acl_access`
+  and `system.posix_acl_default`.
+- The **journal** holds the last metadata changes.  After a crash it has to
+  be **replayed**.  Mounting does that.  So do the tools.
+
+## A damaged volume
+
+1. Unmount it.  Make a copy of the whole volume, and work on the copy:
+
+   ```
+   $ cp --sparse=always volume.img copy.img
+   ```
+
+   For a device, use `dd` to make an image of it.
+
+2. Look.  This writes nothing:
+
+   ```
+   $ fsck_advfs -n copy.img
+   ```
+
+3. Copy the files out before any repair:
+
+   ```
+   $ fsck_advfs -S /some/empty/dir copy.img
+   ```
+
+   Set-user-ID and set-group-ID bits and file capabilities are not restored, and of the extended
+   attributes only `user.*` and the ACLs are.  See
+   [Copying files out](fsck_advfs.md#copying-files-out).
+
+4. Repair.  Start with `-p`, which makes only repairs that cannot lose
+   anything:
+
+   ```
+   $ fsck_advfs -p copy.img
+   ```
+
+   If it stops because more is needed, decide, and then use `-y`.  `-y` can
+   remove damaged files, names and parts of files.  Some files can still be
+   there although nothing leads to them.  `-p` does not free them, and `-y`
+   gets them back.  See
+   [A file that nothing leads to](fsck_advfs.md#a-file-that-nothing-leads-to).
+
+5. Check again with `fsck_advfs -n`.
+
+`-p` can write the replayed journal to the volume even when it then repairs
+nothing else.  See
+[When the volume is written](fsck_advfs.md#when-the-volume-is-written).  This
+is one more reason for the copy.
+
+## Limits
+
+- Domains with several volumes are supported: give all volumes to the tool.
+  `fsck_advfs` takes them as arguments.  `advfs-replay` takes the others with
+  `-V`.  This has been tested with domains of two volumes that the
+  Linux module made, not with more.
+- `mkfs_advfs` makes single volumes only.
+- Only one program at a time can change an image or a device through
+  `fsck_advfs -p` or `-y` or `advfs-replay replay`.  Others are told `another program is changing it`.  On
+  a file system without locks nothing is checked.
+- Extended attributes are only read if the mcells that hold them are on BMT
+  pages of version 4.  For version 3 the tools only say that there are some.
+- The `Makefile.netbsd` builds have not been run.
+- Block devices have only been tested in VMs, as virtio disks.
+- The tools have not been tried on a volume made by Tru64 UNIX.  Block
+  numbers there count 512-byte units.
+- A mounted device is noticed through `O_EXCL`, and an image on a loop
+  device through `/sys/block`.  Both rely on Linux.  Elsewhere images are not
+  checked.  Unmount first.
+
+## Testing the tools
+
+### Unit tests
+
+```
+$ make test
+```
+
+`make test` checks that the headers compile on their own, builds the tools,
+and runs the tests in `tests/unit/`.  No VM is needed.
+
+`test_layout`, `test_corrupt` and `test_fsck` use images in `tests/images/`,
+which are made anew for each run.  `test_fsck` checks the exit status of
+`fsck_advfs` and what `-S` copies.  See
+[tests/images/README.md](../../tests/images/README.md).

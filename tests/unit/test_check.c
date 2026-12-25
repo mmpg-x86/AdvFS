@@ -24,6 +24,7 @@
 
 #define FIRST	10U		/* tag of the damaged file */
 #define NFILES	8U		/* files, with tags from FIRST on */
+#define FAR	(BLK + 100U * NFILES + 100U)	/* free blocks */
 #define CHAIN	NFILES		/* first mcell of the chain of FIRST */
 #define PAGE	2U		/* BMT page of all of them */
 #define ROOT_BLK 416U		/* root directory of a new volume */
@@ -134,13 +135,13 @@ fill(void)
 	pg.nextfreeMCId.cell = CHAIN + 2U;
 	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 	    ADVFS_E_OK);
-	CHECK(advfs_tag_relink(&dom) == ADVFS_E_OK);
+	CHECK(advfs_tag_relink(&dom, false) == ADVFS_E_OK);
 }
 
 static advfs_check_res_t
 check(bool safe, bool all)
 {
-	advfs_check_opt_t opt = { stdout, safe, all, false };
+	advfs_check_opt_t opt = { stdout, safe, all, false, false };
 	advfs_check_res_t res;
 
 	advfs_check(&dom, &opt, &res);
@@ -221,6 +222,30 @@ bad_read(void *ctx, uint64_t off, void *buf, size_t len)
 	(void)buf;
 	(void)len;
 	return ADVFS_E_IO;
+}
+
+/* A journal of 4 pages, which a new volume does not have */
+static void
+make_log(void)
+{
+	advfs_bmt_page_t rbmt;
+	advfs_extent_rec_t *xr;
+
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
+	    ADVFS_E_OK);
+	xr = advfs_rec_find(&rbmt.bsMCA[ADVFS_RSV_LOG], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.xCnt = ADVFS_W16(2);
+	xr->firstXtnt.bsXA[0].bfPage = 0;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(4000);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(4);
+	xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
+	    ADVFS_E_OK);
+	advfs_dom_load(&dom);
 }
 
 /*
@@ -643,7 +668,7 @@ tag_pages(void)
 		memset(&rec, 0, sizeof(rec));
 		CHECK(advfs_tag_write(&dom, FIRST + NFILES - 1U, &rec) ==
 		    ADVFS_E_OK);
-		CHECK(advfs_tag_relink(&dom) == ADVFS_E_OK);
+		CHECK(advfs_tag_relink(&dom, false) == ADVFS_E_OK);
 		root_name("far", FAR_TAG);
 
 		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) ==
@@ -1016,21 +1041,7 @@ replay_errors(void)
 	/* An old page of a clean journal that cannot be read does not matter,
 	 * but it does if the journal is in use */
 	fill();
-	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
-	    ADVFS_E_OK);
-	xr = advfs_rec_find(&rbmt.bsMCA[ADVFS_RSV_LOG], ADVFS_BSR_XTNTS,
-	    sizeof(*xr), NULL);
-	CHECK(xr != NULL);
-	if (xr == NULL)
-		return;
-	xr->firstXtnt.xCnt = ADVFS_W16(2);
-	xr->firstXtnt.bsXA[0].bfPage = 0;
-	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(4000);
-	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(4);
-	xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
-	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rbmt) ==
-	    ADVFS_E_OK);
-	advfs_dom_load(&dom);
+	make_log();
 	memset(&j, 0, sizeof(j));
 	j.highest = 7;
 	CHECK(advfs_jrnl_clear(&dom, &j) == ADVFS_E_OK);
@@ -1260,6 +1271,375 @@ log_map(void)
 	CHECK(memcmp(&pg.bsMCA[cell], &was, sizeof(was)) == 0);
 }
 
+static bool
+allocated(uint32_t blk)
+{
+	advfs_sbm_page_t sbm;
+	uint32_t n = blk % ADVFS_SBM_BITS;
+
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_SBM, blk / ADVFS_SBM_BITS,
+	    &sbm) == ADVFS_E_OK);
+	return (ADVFS_R32(sbm.map[n / 32U]) >> (n % 32U)) & 1U;
+}
+
+/* The second file has three blocks from blk on, of which another has some, and
+ * nfree single blocks are free */
+static void
+share(uint32_t blk, uint32_t nfree)
+{
+	advfs_extent_rec_t *xr;
+	advfs_fs_stat_t *st;
+	advfs_bmt_page_t pg;
+	uint32_t b;
+
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	st = advfs_rec_find(&pg.bsMCA[1], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(xr != NULL && st != NULL);
+	if (xr == NULL || st == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(3);
+	st->advfs_st_size = (int64_t)ADVFS_W64(3 * ADVFS_PGSZ);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	for (b = 0; b < dom.vol[0].pgs; b++) {
+		if (!allocated(b) && (b % 2U == 0 || b < FAR ||
+		    b >= FAR + 2U * nfree))
+			CHECK(advfs_sbm_modify(&dom, 1, b, 1, true) ==
+			    ADVFS_E_OK);
+	}
+}
+
+static void
+shared_blocks(void)
+{
+	advfs_check_res_t res;
+	uint8_t page[ADVFS_PGSZ], now[ADVFS_PGSZ];
+	uint32_t nfree, vd, blk;
+	advfs_fs_stat_t *st;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+
+	for (nfree = 0; nfree < 2; nfree++) {
+		printf("== a shared block, %u blocks are free\n", nfree);
+		share(BLK + 1U, nfree);
+		res = check(true, true);
+		CHECK(res.nerr > 0 && res.nleft == 0 && res.nleak_left == 0);
+		CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+		CHECK(f.map.npages == 3 && f.map.nblks == 3);
+		CHECK(advfs_map_find(&f.map, 1, &vd, &blk) && blk != BLK + 2U);
+		/* In one piece if there is space, or only the shared one */
+		CHECK(advfs_map_find(&f.map, 0, &vd, &blk) &&
+		    (blk == BLK + 1U) == (nfree == 1));
+		advfs_file_close(&f);
+	}
+
+	/* Nothing is freed because the map of the first file is not complete */
+	printf("== a directory shares a block, no space for a copy\n");
+	share(BLK - 1U, 0);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	st = advfs_rec_find(&pg.bsMCA[1], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(st != NULL);
+	if (st != NULL)
+		st->advfs_st_mode = ADVFS_W32(S_IFDIR | 0755U);
+	pg.bsMCA[CHAIN].tag.num = 0;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_dom_read(&dom, 1, BLK, page) == ADVFS_E_OK);
+	res = check(true, true);
+	CHECK(res.nleft > 0 && res.fatal);
+	CHECK(advfs_dom_read(&dom, 1, BLK, now) == ADVFS_E_OK);
+	CHECK(memcmp(page, now, sizeof(page)) == 0);
+
+	printf("== blocks of the metadata, no space for a copy\n");
+	share(MSFS_RESERVED_BLKS, 0);
+	res = check(true, true);
+	CHECK(res.nerr > 0 && res.nleft == 0);
+	CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+	CHECK(f.map.npages == 3 && f.map.nblks < 3);
+	advfs_file_close(&f);
+}
+
+/* Ways to lose a file, of which only the reference to it is damaged */
+enum lose {
+	SLOT_ZERO, SLOTS_ZERO, SLOT_OTHER, SLOT_NOWHERE, CELL_TAG,
+	CELL_TAG_OTHER, CHAIN_END, CHAIN_OTHER, CHAIN_NOWHERE, CHAIN_SECOND,
+	CHAIN_BOTH, LOSE_END
+};
+
+static void
+lose(enum lose how)
+{
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	uint32_t i;
+
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_tag_read(&dom, FIRST, &rec) == ADVFS_E_OK);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	switch (how) {
+	case SLOT_ZERO:
+	case SLOTS_ZERO:
+		memset(&rec, 0, sizeof(rec));
+		for (i = 1; i < NFILES && how == SLOTS_ZERO; i++)
+			CHECK(advfs_tag_write(&dom, FIRST + i, &rec) ==
+			    ADVFS_E_OK);
+		break;
+	case SLOT_OTHER:
+		rec.u.inuse.bfMCId.cell = 1;
+		break;
+	case SLOT_NOWHERE:
+		rec.u.inuse.bfMCId.page = 0x7ffffffU;
+		break;
+	case CELL_TAG:
+		pg.bsMCA[0].tag.num = ADVFS_W32(0x12345678U);
+		break;
+	case CELL_TAG_OTHER:
+		pg.bsMCA[0].tag.num = ADVFS_W32(FIRST + 1U);
+		break;
+	case CHAIN_BOTH:
+		memset(&pg.bsMCA[CHAIN].nextMCId, 0,
+		    sizeof(pg.bsMCA[CHAIN].nextMCId));
+		/* FALLTHROUGH */
+	case CHAIN_END:
+		memset(&xr->chainMCId, 0, sizeof(xr->chainMCId));
+		break;
+	case CHAIN_OTHER:
+		xr->chainMCId.cell = 1;
+		break;
+	case CHAIN_NOWHERE:
+		xr->chainMCId.page = 0x7ffffffU;
+		break;
+	case CHAIN_SECOND:
+		memset(&pg.bsMCA[CHAIN].nextMCId, 0,
+		    sizeof(pg.bsMCA[CHAIN].nextMCId));
+		break;
+	case LOSE_END:
+		break;
+	}
+	CHECK(advfs_tag_write(&dom, FIRST, &rec) == ADVFS_E_OK);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+}
+
+/*
+ * The safe repairs free nothing that can still be a file, and with all repairs
+ * it is a file again.
+ */
+static void
+lost_files(void)
+{
+	advfs_tag_record_t rec;
+	advfs_check_res_t res;
+	advfs_log_pg_t log;
+	advfs_bmt_page_t pg, now;
+	advfs_extent_rec_t *x, *v;
+	advfs_fs_stat_t *st;
+	advfs_file_t f;
+	uint32_t i;
+	int how;
+
+	for (how = 0; how < 2 * LOSE_END; how++) {
+		printf("== lost file, case %d %s a name\n", how / 2,
+		    how % 2 ? "with" : "without");
+		fill();
+		if (how % 2) {
+			/* The names are in lost+found */
+			res = check(true, false);
+			CHECK(res.nleft == 0 && res.nleak_left == 0);
+		}
+		lose((enum lose)(how / 2));
+		res = check(false, false);
+		CHECK(res.nerr > 0);
+		res = check(true, false);
+		CHECK(res.nerr > 0);
+		/* A name, or the same sequence number, tells enough to repair
+		 * the tag */
+		CHECK((how % 2 && how / 2 <= SLOTS_ZERO) ||
+		    how / 2 == SLOT_OTHER || how / 2 == SLOT_NOWHERE ?
+		    res.nunsafe == 0 && res.nleft == 0 :
+		    res.nunsafe > 0 && res.nleft > 0);
+		res = check(true, true);
+		CHECK(res.nleft == 0 && !res.fatal);
+		others(40);
+	}
+
+	/* The first extent in front of a lost mcell has no known end */
+	for (how = 0; how < 7; how++) {
+		printf("== lost mcell in a chain, case %d\n", how);
+		fill();
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		if (how == 0)
+			pg.bsMCA[CHAIN].tag.num = 0;
+		else if (how == 1)
+			pg.bsMCA[CHAIN].tag.num = ADVFS_W32(FIRST + 1U);
+		else if (how == 2)
+			chain_rec(&pg, 0)->xCnt = ADVFS_W16(99);
+		else if (how == 3)
+			memset(pg.bsMCA[CHAIN].bsMR0, 0, ADVFS_BSC_R_SZ);
+		if (how >= 5) {
+			/* All blocks behind the last extent are those of a file
+			 * with a higher tag */
+			x = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
+			    sizeof(*x), NULL);
+			v = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS,
+			    sizeof(*v), NULL);
+			CHECK(x != NULL && v != NULL);
+			if (x == NULL || v == NULL)
+				return;
+			x->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(FAR);
+			v->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(FAR + 1U);
+			v->firstXtnt.bsXA[1].bfPage = ADVFS_W32(33);
+			CHECK(advfs_sbm_modify(&dom, 1, FAR, 34, true) ==
+			    ADVFS_E_OK);
+		}
+		if (how == 5)
+			memset(&pg.bsMCA[CHAIN], 0x5a, sizeof(pg.bsMCA[0]));
+		if (how == 4 || how == 6) {
+			pg.bsMCA[CHAIN].tag.num = 0;
+			CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE,
+			    &pg) == ADVFS_E_OK);
+			lose(CHAIN_END);
+			CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE,
+			    &pg) == ADVFS_E_OK);
+		}
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		res = check(true, true);
+		CHECK(res.nleft > 0 && !res.fatal);
+		CHECK(advfs_file_open(&dom, FIRST, &f) == ADVFS_E_OK);
+		CHECK(f.map.npages < 34U && f.map.err != ADVFS_MAP_OK);
+		advfs_file_close(&f);
+		/* The end of the file is still there */
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &now) ==
+		    ADVFS_E_OK);
+		CHECK(memcmp(&now.bsMCA[CHAIN + 1U], &pg.bsMCA[CHAIN + 1U],
+		    sizeof(advfs_mcell_t)) == 0);
+		for (i = 34; i < 40; i++)
+			CHECK(allocated(BLK + 2U * i));
+	}
+
+	printf("== mcells that a crash left behind a sparse file\n");
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	chain_rec(&pg, 0)->bsXA[ADVFS_BMT_XTRA_XTNTS - 1U].vdBlk =
+	    ADVFS_W32(ADVFS_XTNT_TERM);
+	memset(&pg.bsMCA[CHAIN].nextMCId, 0,
+	    sizeof(pg.bsMCA[CHAIN].nextMCId));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	/* The file has pages there, says its size: so the reference is lost */
+	res = check(true, false);
+	CHECK(res.nleft > 0 && res.nunsafe > 0);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &now) ==
+	    ADVFS_E_OK);
+	CHECK(memcmp(&now.bsMCA[CHAIN + 1U], &pg.bsMCA[CHAIN + 1U],
+	    sizeof(advfs_mcell_t)) == 0);
+	/* They are behind the size */
+	st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(st != NULL);
+	if (st != NULL)
+		st->advfs_st_size = 0;
+	advfs_dom_discard(&dom);
+	fill();
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	res = check(false, false);
+	CHECK(res.nleak > 0 && res.nunsafe == 0);
+
+	printf("== a deleted file is not lost\n");
+	fill();
+	(void)check(true, false);
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(st != NULL);
+	if (st != NULL)
+		st->advfs_st_nlink = 0;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	memset(&rec, 0, sizeof(rec));
+	CHECK(advfs_tag_write(&dom, FIRST, &rec) == ADVFS_E_OK);
+	CHECK(advfs_tag_relink(&dom, true) == ADVFS_E_OK);
+	res = check(true, false);
+	CHECK(res.nerr == 0 && res.nleak > 0 && res.nleak_left == 0);
+
+	printf("== two files with one tag\n");
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	pg.bsMCA[2].tag = pg.bsMCA[1].tag;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_tag_write(&dom, FIRST + 1U, &rec) == ADVFS_E_OK);
+	CHECK(advfs_tag_write(&dom, FIRST + 2U, &rec) == ADVFS_E_OK);
+	CHECK(advfs_tag_relink(&dom, true) == ADVFS_E_OK);
+	res = check(true, false);
+	CHECK(res.nleft >= 2);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	for (i = 1; i <= 2; i++)
+		CHECK(ADVFS_R32(pg.bsMCA[i].tag.num) == FIRST + 1U);
+	res = check(true, true);
+	CHECK(res.nleft == 0 && !res.fatal);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	for (i = 1; i <= 2; i++) {
+		CHECK(advfs_file_open(&dom, ADVFS_R32(pg.bsMCA[i].tag.num),
+		    &f) == ADVFS_E_OK);
+		CHECK(f.cell.page == PAGE && f.cell.cell == i &&
+		    f.map.npages == 1);
+		advfs_file_close(&f);
+	}
+
+	printf("== a tag directory that is too short\n");
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	for (i = 1; i <= 2; i++) {
+		pg.bsMCA[i].tag.num = ADVFS_W32(100000U + i);
+		CHECK(advfs_tag_write(&dom, FIRST + i, &rec) == ADVFS_E_OK);
+	}
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	res = check(true, true);
+	CHECK(res.fatal);
+
+	printf("== a journal that was not replayed\n");
+	fill();
+	make_log();
+	lose(SLOT_ZERO);
+	memset(&log, 0, sizeof(log));
+	log.hdr.thisPageLSN.num = ADVFS_W32(0x7fffff00U);
+	log.hdr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
+	log.hdr.pgSafe = ADVFS_W16(ADVFS_LOG_CLEAN);
+	log.trlr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
+	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++)
+		memcpy((uint8_t *)&log + i * ADVFS_BS_BLKSIZE,
+		    &log.hdr.thisPageLSN.num, 4);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_LOG, 0, &log) == ADVFS_E_OK);
+	i = dom.nchanged;
+	res = check(true, true);
+	CHECK(res.nfixed == 0 && res.nerr > 0 && dom.nchanged == i);
+	CHECK(advfs_file_open(&dom, FIRST, &f) == ADVFS_E_NOENT);
+}
+
 int
 main(void)
 {
@@ -1285,6 +1665,9 @@ main(void)
 	res = check(true, false);
 	CHECK(res.nerr == 0 && res.nleft == 0);
 	others(40);
+
+	lost_files();
+	shared_blocks();
 
 	printf("== an extent map with pages out of order\n");
 	fill();
@@ -1328,7 +1711,7 @@ main(void)
 	    ADVFS_E_OK);
 	res = check(true, true);
 	CHECK(res.nerr > 0 && res.nleft == 0);
-	others(1);
+	others(40);
 
 	printf("== a wrong file type stays without permission to repair it\n");
 	fill();

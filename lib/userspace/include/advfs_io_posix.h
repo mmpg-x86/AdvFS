@@ -16,6 +16,8 @@
 #ifndef _ADVFS_IO_POSIX_H_
 #define _ADVFS_IO_POSIX_H_
 
+#include <stdbool.h>
+
 #include "advfs/advfs_io.h"
 
 /*
@@ -27,6 +29,13 @@
  * Pass a read-only file descriptor if writes should fail at the OS level.
  */
 void advfs_io_posix_init(advfs_io_ops_t *io, int *fdp);
+
+/*
+ * Give /dev/null to those of the descriptors 0 to 2 that are closed.  Else a
+ * volume could get one of them, and every message would be written into it.
+ * A program that writes to a volume calls this first.
+ */
+bool advfs_io_posix_std(void);
 
 /* The size of an open device or image in bytes, 0 if it is not known */
 uint64_t advfs_io_posix_size(int fd);

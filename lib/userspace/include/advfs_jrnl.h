@@ -92,10 +92,10 @@ int  advfs_jrnl_load(advfs_dom_t *dom, advfs_jrnl_t *j, bool all);
 void advfs_jrnl_free(advfs_jrnl_t *j);
 
 /*
- * Replay the journal, names last, and mark it clean.  Stops after the commit record
- * to_lsn if that is not 0; the journal is then left as it is.  Records that
- * cannot be applied are counted and reported to log, if there is one; the
- * caller decides whether to write what the others changed.
+ * Replay the journal, names last.  Stops after the commit record to_lsn if
+ * that is not 0.  The journal is left as it is, see advfs_jrnl_clear().
+ * Records that cannot be applied are counted and reported to log, if there is
+ * one; the caller decides whether to write what the others changed.
  * ADVFS_E_CORRUPT: a transaction that is needed is incomplete, a volume is
  * missing, or the maps of the metadata are damaged.
  * ADVFS_E_IO, ADVFS_E_NOMEM: it stopped there, the journal can be right.
@@ -103,22 +103,36 @@ void advfs_jrnl_free(advfs_jrnl_t *j);
 int  advfs_jrnl_replay(advfs_dom_t *dom, const advfs_jrnl_t *j,
     uint32_t to_lsn, advfs_replay_t *res, FILE *log);
 
-/*
- * After a replay without fsck: the kernel only looks for files that were
- * deleted while in use when it replays a journal.  If there are any, *n says
- * how many, and the journal ends with an empty transaction instead of the
- * clean marker, as after an interrupted mount.
- */
-int  advfs_jrnl_orphans(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t *n);
+/* The number of files that were deleted while in use.  The kernel only looks
+ * for them when it replays a journal. */
+int  advfs_jrnl_orphans(advfs_dom_t *dom, uint32_t *n);
 
-/* Mark the journal clean without replaying it */
+/*
+ * After a replay, or to give up the journal: mark it clean.  Or, if there are
+ * files that were deleted while in use, keep it as one to replay, and add an
+ * empty transaction that says that everything before it is on the disk.
+ */
 int  advfs_jrnl_clear(advfs_dom_t *dom, const advfs_jrnl_t *j);
+int  advfs_jrnl_keep(advfs_dom_t *dom, const advfs_jrnl_t *j);
+
+/*
+ * Zero the old records, after one of these and the commit, or after the commit
+ * of repairs.  Else they stay there, and if a crash damages the first page that
+ * the next mount writes, they are replayed over everything that is newer.
+ *
+ * Writes to the disk at once.  After an error the journal is as good as
+ * before.  checked: advfs_check() has found that no file has blocks of the
+ * journal.  Else the result is ADVFS_E_CORRUPT, and nothing is written, if
+ * there is something else than a journal in one of its pages.
+ */
+int  advfs_jrnl_reset(advfs_dom_t *dom, bool checked);
 
 /* Apply (or undo) a single record */
 int  advfs_jrnl_apply(advfs_dom_t *dom, const advfs_jrec_t *r, bool undo);
 
-/* Link the free tags of all pages and set their counts */
-int  advfs_tag_relink(advfs_dom_t *dom);
+/* Link the free tags of all pages and set their counts.  With holes, leave out
+ * pages that the tag directory does not have; without, they are an error. */
+int  advfs_tag_relink(advfs_dom_t *dom, bool holes);
 
 /* A record in words */
 const char *advfs_jrnl_agent(uint32_t agent);
