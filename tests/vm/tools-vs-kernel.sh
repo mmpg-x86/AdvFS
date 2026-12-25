@@ -326,6 +326,32 @@ PY
 check "the tag directory has more than two pages" grown
 check "advfsdb verify" "$DB" "$OUT/clean.img" verify
 
+# Images without the contents of files. fsck_advfs has to say the same of them,
+# but a copy with other names has an empty journal.
+metadump() { # name of the copy, option or "", volume...
+	local out=$1 opt=$2 i=0 copies=() vols=()
+	shift 2
+	for v in "$@"; do
+		i=$((i + 1))
+		copies+=("$OUT/$out$i.meta")
+		[ $i = 1 ] || vols+=(-V "$v")
+	done
+	"$DB" "${vols[@]}" "$1" metadump ${opt:+"$opt"} "${copies[@]}" &&
+		diff <("$FSCK" "$@" 2>&1 | grep -v "^The volume was not unmounted") \
+			<("$FSCK" "${copies[@]}" 2>&1 | grep -v "^The volume was not unmounted")
+}
+check "metadump" metadump clean "" "$OUT/clean.img"
+check "metadump -n" metadump named -n "$OUT/clean.img"
+check "metadump of the crashed volume" metadump crash "" "$OUT/crash.img"
+check "metadump -n of the crashed volume" metadump crash-n -n "$OUT/crash.img"
+"$DB" "$OUT/named1.meta" export json > "$OUT/named.json"
+check "metadump -n has the names and attributes" \
+	diff "$OUT/list.tools" <(python3 -I "$OUT/list.py" "$OUT/named.json" | LC_ALL=C sort)
+for s in "with space" some/target "a comment"; do
+	check "metadump leaves out \"$s\"" \
+		sh -c "! grep -a -q '$s' '$OUT/clean1.meta' '$OUT/crash1.meta'"
+done
+
 # The crashed volume: by the kernel, by advfs-replay, and by fsck -p
 for v in kernel replay preen; do cp --sparse=always "$OUT/crash.img" "$OUT/$v.img"; done
 check "the crashed volume needs replay" sh -c "'$REPLAY' '$OUT/crash.img' scan | grep -q 'transactions to replay'"
@@ -372,6 +398,9 @@ else
 	python3 -I "$OUT/list.py" "$OUT/two.json" | LC_ALL=C sort > "$OUT/two.tools"
 	tr -d '\0' < "$OUT/two.raw" | LC_ALL=C sort > "$OUT/two.kernel"
 	check "two volumes: names and attributes" diff "$OUT/two.kernel" "$OUT/two.tools"
+	check "two volumes: metadump" metadump two "" "${two[@]}"
+	check "two volumes: metadump after the crash" \
+		metadump ctwo "" "$OUT/ctwo1.img" "$OUT/ctwo2.img"
 	mkdir "$OUT/two.tree"
 	tar -xf "$OUT/two.tar" -C "$OUT/two.tree" 2>> "$OUT/tar.log" || true
 	"$FSCK" -S "$OUT/two.salvage" "${two[@]}" > "$OUT/two-salvage.log" 2>&1 || true
