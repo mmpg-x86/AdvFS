@@ -1010,6 +1010,112 @@ file_link(void)
 	mode(C_TINY, ADVFS5_FT_LNK);
 }
 
+static void half(uint64_t blk);
+
+/* The block above the leaves */
+static void
+tree_half(void)
+{
+	half(new + B_TREE);
+}
+
+/* As it was before there was a second leaf */
+static void
+tree_old(void)
+{
+	advfs5_tree_t *t = get(new + B_TREE);
+
+	t->count = ADVFS_W32(1);
+	memset((advfs5_extent_t *)(void *)(t + 1) + 1, 0,
+	    sizeof(advfs5_extent_t));
+	put(new + B_TREE, t);
+}
+
+static void
+tree_none(void)
+{
+	static const uint8_t none[512];
+
+	CHECK(pwrite(fd, none, sizeof(none), (off_t)((new + B_TREE) * bs)) ==
+	    (ssize_t)sizeof(none));
+}
+
+/* The cell is older or newer than the tree */
+static void
+pieces(uint64_t n)
+{
+	IN_CELL(C_TREE, ADVFS5_CR_ROOT, advfs5_root_t,
+	    r->count = ADVFS_W64(n));
+	IN_CELL(C_TREE, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->extents = ADVFS_W64(n));
+}
+
+static void
+tree_count(void)
+{
+	pieces(7);
+}
+
+static void
+tree_count_low(void)
+{
+	pieces(3);
+}
+
+/* Another first leaf, whose neighbour is the second one */
+static void
+leaf_twice(void)
+{
+	half(new + B_TREE);
+	leaf(B_FREE, 0, 3, advfs5_addr(1, new + B_LEAF2));
+	set_bits(new + B_FREE, 1, true, 0);
+}
+
+/* The tree gets three levels: two blocks above two leaves each */
+#define B_MID		B_FREE
+#define B_MID2		(B_FREE + 1U)
+#define B_LEAF3		(B_FREE + 2U)
+#define B_LEAF4		(B_FREE + 3U)
+
+static void
+mid(uint32_t b, uint32_t level, uint64_t first, uint32_t child, uint64_t second,
+    uint32_t child2, uint64_t end, uint64_t right)
+{
+	advfs5_tree_t *t = init(ADVFS5_BLK_TREE, 1, F_TREE, REUSE, 0);
+	advfs5_extent_t *e = (void *)(t + 1);
+
+	t->type = ADVFS_W16(ADVFS5_TREE_EXTENTS);
+	t->version = ADVFS5_TREE_VERSION;
+	t->level = (uint8_t)level;
+	t->count = ADVFS_W32(2);
+	t->first = ADVFS_W64(first);
+	t->end = ADVFS_W64(end);
+	t->right = ADVFS_W64(right);
+	e[0].off = ADVFS_W64(first);
+	e[0].at = ADVFS_W64(advfs5_addr(1, new + child));
+	e[1].off = ADVFS_W64(second);
+	e[1].at = ADVFS_W64(advfs5_addr(1, new + child2));
+	put(new + b, t);
+}
+
+static void
+three_levels(void)
+{
+	leaf(B_LEAF, 0, 2, advfs5_addr(1, new + B_LEAF3));
+	leaf(B_LEAF3, 2, 1, advfs5_addr(1, new + B_LEAF4));
+	leaf(B_LEAF4, 3, 1, advfs5_addr(1, new + B_LEAF2));
+	leaf(B_LEAF2, 4, 1, 0);
+	mid(B_MID, 1, 0, B_LEAF, 2, B_LEAF3, 3, advfs5_addr(1, new + B_MID2));
+	mid(B_MID2, 1, 3, B_LEAF4, 4, B_LEAF2, UINT64_MAX, 0);
+	mid(B_TREE, 2, 0, B_MID, 3, B_MID2, UINT64_MAX, 0);
+	set_bits(new + B_FREE, 4, true, ADVFS5_AREA_TREES);
+	IN_CELL(C_TREE, ADVFS5_CR_ROOT, advfs5_root_t, r->height = 3);
+	IN_CELL(C_TREE, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) + 4U));
+	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
+	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) + 4U));
+}
+
 /* Both the cell and the name of a folder say that it is something else */
 static void
 folder_both(uint32_t type, uint32_t name)
@@ -1667,7 +1773,6 @@ static const struct damage {
 	{ owner_twice,	"1 blocks have another owner too" },
 	{ behind_end,	"[ERR]" },
 	{ tree_right,	"file 16 of fileset 1: " },
-	{ tree_next,	"file 16 of fileset 1: " },
 	{ tree_order,	"file 16 of fileset 1: " },
 	{ tree_owner,	"file 16 of fileset 1: " },
 	{ tree_mark,	"has blocks of trees" },
@@ -1678,6 +1783,10 @@ static const struct damage {
 	{ name_byte,	"\"\\x9biny\" has the wrong type" },
 	{ name_no_folder, "\"folder\" has the wrong type" },
 	{ root_file,	"[ERR]" },
+	{ tree_half,	"wrong checksum; the blocks below it say what was" },
+	{ tree_old,	"; the blocks below it say what was there" },
+	{ tree_next,	"; the blocks below it say what was there" },
+	{ tree_count,	"its tree has 5 pieces, but should have 7" },
 	{ folder_file,	"19 is a regular file, but has blocks of a folder" },
 	{ folder_link,	"19 is a symbolic link, but has blocks of a folder" },
 	{ folder_reg_fifo, "19 is a regular file, but has blocks of a folder" },
@@ -3603,6 +3712,181 @@ no_numbers(void)
 	no_name();
 }
 
+/* The file of the cells gets a tree with two leaves */
+static void
+cells_tree(void)
+{
+	const uint64_t file = ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_CELLS);
+	advfs5_cell_t c = ((advfs5_cell_t *)get(cells + 1U))[
+	    ADVFS5_FIXED_CELLS], *fixed;
+	const uint8_t *old = find(&c, ADVFS5_CR_EXTENTS);
+	const uint32_t at = (uint32_t)(old - 8 - c.recs);
+	advfs5_file_t *f = find(&c, ADVFS5_CR_FILE);
+	advfs5_extent_t was[2], *e;
+	advfs5_root_t *r;
+	advfs5_tree_t *t;
+	uint32_t i;
+
+	memcpy(was, old, sizeof(was));
+	/* It is the last record */
+	CHECK(at + 8U + sizeof(was) == ADVFS_R16(c.used));
+	memset(c.recs + at, 0, sizeof(c.recs) - at);
+	c.used = ADVFS_W16((uint16_t)at);
+	r = rec(&c, ADVFS5_CR_ROOT, sizeof(*r));
+	r->root = ADVFS_W64(advfs5_addr(1, new + B_FREE + 1U));
+	r->height = 2;
+	r->type = ADVFS5_TREE_EXTENTS;
+	r->count = ADVFS_W64(2ULL);
+	f->extents = ADVFS_W64(2ULL);
+	f->blks = ADVFS_W64(ADVFS_R64(f->blks) + 3U);
+	for (i = 0; i < 3U; i++) {
+		t = init(ADVFS5_BLK_TREE, 0, file, 0, 0);
+		e = (void *)(t + 1);
+		t->type = ADVFS_W16(ADVFS5_TREE_EXTENTS);
+		t->version = ADVFS5_TREE_VERSION;
+		t->level = i == 0;
+		t->count = ADVFS_W32(i == 0 ? 2U : 1U);
+		t->first = ADVFS_W64(i == 2U ? 1ULL : 0);
+		t->end = i == 0 ? UINT64_MAX : i == 1U ? ADVFS_W64(1ULL) :
+		    was[1].off;
+		t->right = i == 1U ? ADVFS_W64(advfs5_addr(1, new + B_FREE +
+		    3U)) : 0;
+		e[0].off = t->first;
+		e[0].at = i == 0 ? ADVFS_W64(advfs5_addr(1, new + B_FREE +
+		    2U)) : ADVFS_W64(ADVFS_R64(was[0].at) + i - 1U);
+		if (i == 0) {
+			e[1].off = ADVFS_W64(1ULL);
+			e[1].at = ADVFS_W64(advfs5_addr(1, new + B_FREE + 3U));
+		}
+		put(new + B_FREE + 1U + i, t);
+	}
+	set_bits(new + B_FREE + 1U, 3, true, ADVFS5_AREA_TREES);
+	fixed = get(cells + 1U);
+	fixed[ADVFS5_FIXED_CELLS] = c;
+	put_fixed(fixed);
+}
+
+/* Trees that are damaged above the leaves, and some that cannot be repaired */
+static void
+trees(void)
+{
+	static const struct {
+		void		(*make)(void);
+		bool		 good;
+	} make[] = {
+		{ tree_half, true }, { tree_old, true }, { tree_none, true },
+		{ tree_next, true },
+		{ tree_count, true }, { tree_count_low, true },
+		{ leaf_twice, false },
+	};
+	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
+	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);
+	uint8_t *was = malloc(bs), *now = malloc(bs);
+	uint32_t i, k;
+	bool good_one;
+
+	CHECK(mem != NULL && bad != NULL && was != NULL && now != NULL);
+	if (mem == NULL || bad == NULL || was == NULL || now == NULL)
+		return;
+	keep(mem, false);
+	memcpy(was, get(new + B_TREE), bs - sizeof(advfs5_blk_t));
+	for (i = 0; i < sizeof(make) / sizeof(make[0]); i++) {
+		make[i].make();
+		keep(bad, false);
+		if (make[i].good) {
+			refused(__LINE__, "-p", 4, "; \"fsck_advfs -y\" "
+			    "repairs that\n", bad);
+			FSCK("-y", 1, "\nCLEAN: repaired\n");
+			good(__LINE__);
+			CHECK(memcmp(was, get(new + B_TREE), bs -
+			    sizeof(advfs5_blk_t)) == 0);
+		} else {
+			refused(__LINE__, "-y", 4, "nothing was written", bad);
+		}
+		keep(mem, true);
+	}
+
+	/* Something is lost, or can be */
+	for (i = 0; i < 5U; i++) {
+		if (i < 2U)
+			half(new + (i == 0 ? B_LEAF : B_LEAF2));
+		if (i == 4U)
+			tree_count();
+		else
+			half(new + B_TREE);
+		if (i == 2U || i == 4U)
+			leaked();
+		if (i == 3U)
+			half(bitmap);
+		keep(bad, false);
+		refused(__LINE__, "-y", 4, i == 2U ? "blocks that nothing "
+		    "leads to can be a part of it" : i == 3U && bs == 4096U ?
+		    "nobody knows all of its blocks" : "nothing was written",
+		    bad);
+		keep(mem, true);
+	}
+
+	/* Nothing else can be read without that */
+	cells_tree();
+	good(__LINE__);
+	memcpy(was, get(new + B_FREE + 1U), bs - sizeof(advfs5_blk_t));
+	half(new + B_FREE + 1U);
+	keep(bad, false);
+	refused(__LINE__, "-n", 4, "; \"fsck_advfs -y\" repairs that\n", bad);
+	FSCK("-y", 1, "[ERR]  cell file of volume 1: volume 1, block ");
+	CHECK(strstr(out, "\nCLEAN: repaired\n") != NULL);
+	good(__LINE__);
+	CHECK(memcmp(was, get(new + B_FREE + 1U), bs - sizeof(advfs5_blk_t)) ==
+	    0);
+	/* A leaf of it */
+	half(new + B_FREE + 2U);
+	keep(bad, false);
+	refused(__LINE__, "-y", 4, "nothing was written", bad);
+	keep(mem, true);
+
+	/* Each of the blocks above the leaves, and more than one of them */
+	three_levels();
+	good(__LINE__);
+	keep(mem, false);
+	for (i = 1; i < 8U; i++) {
+		for (k = 0; k < 3U; k++) {
+			if (i & 1U << k)
+				half(new + (k == 0 ? B_TREE : k == 1U ? B_MID :
+				    B_MID2));
+		}
+		/* The root needs both others */
+		good_one = i == 1U || (i & 1U) == 0;
+		keep(bad, false);
+		if (good_one) {
+			FSCK("-y", 1, "\nCLEAN: repaired\n");
+			good(__LINE__);
+			for (k = 0; k < 3U; k++) {
+				const uint64_t blk = new + (k == 0 ? B_TREE :
+				    k == 1U ? B_MID : B_MID2);
+
+				memcpy(now, get(blk), bs -
+				    sizeof(advfs5_blk_t));
+				keep(bad, false);
+				keep(mem, true);
+				CHECK(memcmp(now, get(blk), bs -
+				    sizeof(advfs5_blk_t)) == 0);
+				keep(bad, true);
+			}
+		} else {
+			refused(__LINE__, "-y", 4, "nothing was written", bad);
+		}
+		keep(mem, true);
+	}
+	/* With a block in the middle that does not lead to all below it */
+	mid(B_MID, 1, 0, B_LEAF, 1, B_LEAF3, 3, advfs5_addr(1, new + B_MID2));
+	FSCK("-y", 1, "\nCLEAN: repaired\n");
+	good(__LINE__);
+	free(mem);
+	free(bad);
+	free(was);
+	free(now);
+}
+
 /* What -y puts into /lost+found, or what else it does with names */
 static const struct {
 	void		(*make)(void);
@@ -5109,6 +5393,9 @@ main(void)
 		leaked();
 		spoil(ADVFS5_HDR_POS);
 		CHECK(lost_writes(__LINE__, "-y", "ORDER", "", -1) > 8U);
+		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
+		make_files();
+		trees();
 		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
 		make_files();
 		lost_names();

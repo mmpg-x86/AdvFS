@@ -21,6 +21,7 @@
 
 #include "advfs5_check.h"
 #include "advfs5_fs.h"
+#include "advfs5_space.h"
 #include "advfs_dom.h"
 
 #define MAX_LINES	1000U	/* more errors are only counted */
@@ -94,6 +95,13 @@ struct fileset {
 	const char	*who;
 };
 
+/* A block of a tree in use that begins with key 0 */
+struct tree_first {
+	uint64_t	 addr;
+	uint64_t	 fileset, file;
+	uint32_t	 reuse;
+};
+
 struct check {
 	advfs5_view_t	 fs;
 	advfs5_check_res_t *res;
@@ -119,6 +127,10 @@ struct check {
 					 * blocks than it has */
 	bool		 no_bits;	/* a part of a bitmap cannot be read, so
 					 * its leaks are not known */
+	bool		 again;		/* a tree was made again */
+	bool		 have_trees;	/* all of these were looked for */
+	struct tree_first *tree;
+	size_t		 ntree, tree_alloc;
 	advfs5_fix_t	*fix;		/* or NULL */
 };
 
@@ -496,6 +508,207 @@ group_full(struct check *ck, struct group *g, uint64_t pos, bool full)
 	group_flip(ck, g, pos - g->first);
 }
 
+/* ------------------------------------------------------------------ */
+/* Trees                                                              */
+/* ------------------------------------------------------------------ */
+
+static bool
+add_tree(struct check *ck, uint64_t addr, const advfs5_blk_t *b)
+{
+	struct tree_first *more;
+
+	if (ck->ntree == ck->tree_alloc) {
+		more = realloc(ck->tree, (2U * ck->ntree + 16U) *
+		    sizeof(*more));
+		if (more == NULL)
+			return false;
+		ck->tree = more;
+		ck->tree_alloc = 2U * ck->ntree + 16U;
+	}
+	more = &ck->tree[ck->ntree++];
+	more->addr = addr;
+	more->fileset = ADVFS_R64(b->fileset);
+	more->file = ADVFS_R64(b->file);
+	more->reuse = ADVFS_R32(b->reuse);
+	return true;
+}
+
+/* The blocks in use of area i of the volume */
+static void
+find_in_area(struct check *ck, uint32_t vd, uint64_t i, const uint8_t *bits,
+    uint8_t *buf)
+{
+	const uint32_t size = ck->fs.blk_size;
+	const advfs5_blk_t *b = (const void *)buf;
+	const advfs5_tree_t *t = (const void *)(b + 1);
+	uint32_t bit = 0;
+	uint64_t blk;
+
+	while ((bit = advfs5_bits_next(bits, size, bit, true)) < ck->bits) {
+		blk = i * ck->bits + bit++;
+		if (blk >= ck->fs.vol[vd]->nblk)
+			return;
+		if (advfs5_fs_raw(&ck->fs, vd, blk, buf) != ADVFS_E_OK ||
+		    ADVFS_R32(b->magic) != ADVFS5_BLK_TREE || t->first != 0 ||
+		    advfs5_blk_check(buf, size, ck->fs.vol[vd]->h->meta_uuid,
+		    advfs5_addr(vd, blk), NULL) != ADVFS5_BLK_OK)
+			continue;
+		if (!add_tree(ck, advfs5_addr(vd, blk), b))
+			ck->rc = ADVFS_E_NOMEM;
+	}
+}
+
+/* The file of the cells can be the damaged one, so do not look there.  buf has
+ * the fixed cells. */
+static void
+fixed_map(struct check *ck, uint32_t vd, uint32_t n, const uint8_t *buf,
+    advfs5_map_t *map)
+{
+	const struct advfs5_cell_owner owner = {
+		.file = ADVFS5_FIXED_FILE(vd, n),
+	};
+	const advfs5_cell_t *c = (const void *)(buf + sizeof(advfs5_blk_t));
+	uint32_t type;
+
+	memset(map, 0, sizeof(*map));
+	if (advfs5_cell_check(&c[n], ck->fs.blk_size, &owner, &type) ==
+	    ADVFS5_CELL_OK)
+		(void)advfs5_fs_map(&ck->fs, &c[n], map);
+}
+
+/* Look for them in all areas with trees.  What cannot be read is left out, so
+ * there can be too few of them. */
+static void
+find_trees(struct check *ck, uint32_t vd)
+{
+	const uint32_t size = ck->fs.blk_size;
+	const uint32_t per = advfs5_per_blk(size, sizeof(advfs5_area_t));
+	uint8_t *bits = malloc(3U * (size_t)size);
+	uint8_t *sum = bits + size;
+	const advfs5_area_t *a = (const void *)(sum + sizeof(advfs5_blk_t));
+	struct advfs5_blk_owner b = {
+		.magic = ADVFS5_BLK_BITMAP,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_BITMAP),
+	}, s = {
+		.magic = ADVFS5_BLK_SUMMARY,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_SUMMARY),
+	};
+	advfs5_map_t bitmap, summary;
+	bool have = false;
+	uint64_t i;
+
+	if (bits == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return;
+	}
+	if (advfs5_fs_fixed(&ck->fs, vd, bits) != ADVFS_E_OK) {
+		free(bits);
+		return;
+	}
+	fixed_map(ck, vd, ADVFS5_FIXED_BITMAP, bits, &bitmap);
+	fixed_map(ck, vd, ADVFS5_FIXED_SUMMARY, bits, &summary);
+	for (i = 0; i < bitmap.end && i <= ck->fs.vol[vd]->nblk / ck->bits;
+	    i++) {
+		b.pos = i;
+		s.pos = ADVFS5_SUM_BLK(0) + i / per;
+		if (i % per == 0)
+			have = advfs5_fs_block(&ck->fs, &summary, &s, sum) ==
+			    ADVFS_E_OK;
+		if (have && !(ADVFS_R32(a[i % per].flags) & ADVFS5_AREA_TREES))
+			continue;
+		if (advfs5_fs_block(&ck->fs, &bitmap, &b, bits) == ADVFS_E_OK)
+			find_in_area(ck, vd, i, bits, sum + size);
+	}
+	advfs5_map_free(&bitmap);
+	advfs5_map_free(&summary);
+	free(bits);
+}
+
+/* The tree of the file is damaged.  Make the blocks above the leaves again if
+ * that is possible.  No other file may have one of these blocks, which is found
+ * out later as always. */
+static bool
+tree_again(struct check *ck, const advfs5_cell_t *c, const char *who)
+{
+	const advfs5_root_t *root = advfs5_cellrec_find(c, ADVFS5_CR_ROOT);
+	const size_t was = ck->fs.nagain;
+	char why[sizeof(ck->fs.why)];
+	uint64_t *first;
+	size_t i, n = 0;
+	uint32_t vd;
+	bool ok;
+
+	if (root == NULL || root->height < 2U)
+		return false;
+	memcpy(why, ck->fs.why, sizeof(why));
+	/* Only for the start of the file they have to be found */
+	ok = advfs5_fs_tree_again(&ck->fs, c, NULL, 0);
+	for (vd = 1; vd <= ADVFS5_MAX_VD && !ok && !ck->have_trees; vd++) {
+		if (ck->fs.vol[vd] != NULL)
+			find_trees(ck, vd);
+	}
+	ck->have_trees = ck->have_trees || !ok;
+	first = malloc((ck->ntree + 1U) * sizeof(*first));
+	if (first == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return false;
+	}
+	for (i = 0; i < ck->ntree; i++) {
+		if (ck->tree[i].fileset == ADVFS_R64(c->fileset) &&
+		    ck->tree[i].file == ADVFS_R64(c->file) &&
+		    ck->tree[i].reuse == ADVFS_R32(c->reuse))
+			first[n++] = ck->tree[i].addr;
+	}
+	ok = ok || advfs5_fs_tree_again(&ck->fs, c, first, n);
+	free(first);
+	memcpy(ck->fs.why, why, sizeof(why));
+	if (!ok)
+		return false;
+	mend(ck, "%s: %s; the blocks below it say what was there", who, why);
+	ck->again = true;
+	for (i = was; i < ck->fs.nagain; i++) {
+		if (ck->fix != NULL && !advfs5_fix_block(ck->fix,
+		    ck->fs.again[i].addr, ck->fs.again[i].data,
+		    ck->fs.blk_size))
+			ck->rc = ADVFS_E_NOMEM;
+	}
+	return true;
+}
+
+/* The same once more, after load_map() */
+static int
+map_of(struct check *ck, const advfs5_cell_t *c, advfs5_map_t *map)
+{
+	const int rc = advfs5_fs_map(&ck->fs, c, map);
+
+	return map->whole ? ADVFS_E_OK : rc;
+}
+
+/* All pieces of a file.  addr is the address of its cell, or 0 for a fixed
+ * one. */
+static bool
+load_map(struct check *ck, const advfs5_cell_t *c, uint64_t addr,
+    advfs5_map_t *map, const char *who)
+{
+	const advfs5_root_t *root = advfs5_cellrec_find(c, ADVFS5_CR_ROOT);
+	int rc = advfs5_fs_map(&ck->fs, c, map);
+
+	if (rc == ADVFS_E_CORRUPT && !map->whole && tree_again(ck, c, who)) {
+		advfs5_map_free(map);
+		rc = advfs5_fs_map(&ck->fs, c, map);
+	}
+	if (rc != ADVFS_E_CORRUPT || !map->whole || addr == 0)
+		return fine(ck, rc, who);
+	/* A cell that is older than the tree, or the other way round */
+	if (map->n < ADVFS_R64(root->count))
+		ck->is_short = true;
+	mend(ck, "%s: %s", who, ck->fs.why);
+	patch64(ck, addr, (size_t)((const uint8_t *)&root->count -
+	    (const uint8_t *)c), map->n);
+	patch64(ck, addr, FIELD(extents), map->n);
+	return true;
+}
+
 /*
  * The first cell of a metadata file of the filesystem, which has no holes with
  * whole.  False if it has no usable map.  addr is the address of the cell, or 0
@@ -518,7 +731,7 @@ meta_file(struct check *ck, const advfs5_cell_t *c, uint64_t addr,
 		ck->res->newer = true;
 		return false;
 	}
-	if (!fine(ck, advfs5_fs_map(&ck->fs, c, map), who)) {
+	if (!load_map(ck, c, addr, map, who)) {
 		advfs5_map_free(map);
 		return false;
 	}
@@ -1012,7 +1225,7 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 	file->id[1] = ADVFS_R32(f->gid);
 	file->id[2] = ADVFS_R32(f->project);
 
-	ok = fine(ck, advfs5_fs_map(&ck->fs, &c, &map), who);
+	ok = load_map(ck, &c, addr, &map, who);
 	n = mark_map(ck, &map, who);
 	/* No module writes a target like this, and nothing can check it */
 	if (file->type == ADVFS5_FT_LNK && map.n > 0 && ck->fs.seen != NULL)
@@ -1187,7 +1400,7 @@ was_folder(struct check *ck, struct fileset *s, uint64_t num)
 	memset(&map, 0, sizeof(map));
 	rc = advfs5_fs_cell(&ck->fs, f->cell, &cell, &c);
 	if (rc == ADVFS_E_OK)
-		rc = advfs5_fs_map(&ck->fs, &c, &map);
+		rc = map_of(ck, &c, &map);
 	for (; rc == ADVFS_E_OK && !f->folder && owner.pos < FOLDER_BLKS;
 	    owner.pos++) {
 		if (!advfs5_map_find(&map, owner.pos, &x))
@@ -1459,7 +1672,7 @@ check_folder(struct check *ck, struct fileset *s, uint64_t num,
 	/* Errors in both were reported with the file */
 	if (advfs5_fs_cell(&ck->fs, at_cell, &cell, &c) != ADVFS_E_OK)
 		return;
-	if (advfs5_fs_map(&ck->fs, &c, &map) != ADVFS_E_OK) {
+	if (map_of(ck, &c, &map) != ADVFS_E_OK) {
 		advfs5_map_free(&map);
 		return;
 	}
@@ -1949,7 +2162,7 @@ check_quota(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		ck->rc = ADVFS_E_NOMEM;
 		return;
 	}
-	all = advfs5_fs_map(&ck->fs, &c, &map) == ADVFS_E_OK;
+	all = map_of(ck, &c, &map) == ADVFS_E_OK;
 	if (all) {
 		for (i = 0; i < map.n; i++) {
 			for (k = 0; map.x[i].vd != 0 && k < map.x[i].len;
@@ -3084,6 +3297,35 @@ load_work(struct check *ck, const advfs5_cell_t *fixed)
 	advfs5_map_free(&map);
 }
 
+/* Without the tree of the file of the cells no other cell can be read, so make
+ * that again before anything else */
+static void
+load_cells(struct check *ck, uint32_t vd)
+{
+	const struct advfs5_cell_owner owner = {
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_CELLS),
+	};
+	advfs5_map_t *map = &ck->fs.cells[vd];
+	advfs5_cell_t c;
+	uint32_t type;
+	char who[48];
+
+	if (map->end > 0 || advfs5_fs_fixed(&ck->fs, vd, ck->buf) != ADVFS_E_OK)
+		return;
+	memcpy(&c, ck->buf + sizeof(advfs5_blk_t), sizeof(c));
+	if (advfs5_cell_check(&c, ck->fs.blk_size, &owner, &type) !=
+	    ADVFS5_CELL_OK)
+		return;
+	snprintf(who, sizeof(who), "cell file of volume %u", vd);
+	if ((advfs5_fs_map(&ck->fs, &c, map) == ADVFS_E_CORRUPT &&
+	    !map->whole && tree_again(ck, &c, who))) {
+		advfs5_map_free(map);
+		if (advfs5_fs_map(&ck->fs, &c, map) == ADVFS_E_OK)
+			return;
+	}
+	advfs5_map_free(map);
+}
+
 static void
 check_all(struct check *ck, uint8_t *fixed[])
 {
@@ -3097,6 +3339,7 @@ check_all(struct check *ck, uint8_t *fixed[])
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		if (ck->fs.vol[vd] == NULL)
 			continue;
+		load_cells(ck, vd);
 		check_cells(ck, vd);
 		if (!check_fixed(ck, vd, fixed[vd])) {
 			free(fixed[vd]);
@@ -3147,6 +3390,13 @@ check_all(struct check *ck, uint8_t *fixed[])
 	else if (ck->is_short && ck->no_bits)
 		err(ck, "files have fewer blocks than they should have, and "
 		    "with a damaged bitmap nobody knows which are theirs");
+	/* Old blocks can say something else than those that are lost */
+	if (ck->again && ck->res->nleak > 0)
+		err(ck, "the tree of a file is damaged, and blocks that "
+		    "nothing leads to can be a part of it");
+	else if (ck->again && ck->no_bits)
+		err(ck, "the tree of a file is damaged, and with a damaged "
+		    "bitmap nobody knows all of its blocks");
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		if (ck->fix != NULL && ck->rc == ADVFS_E_OK &&
 		    ck->res->nerr == 0 && !ck->res->missing &&
@@ -3325,6 +3575,7 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 	}
 	free(ck->work);
 	free(ck->first);
+	free(ck->tree);
 	free(ck->buf);
 	free(ck->value);
 	advfs5_fs_close(&ck->fs);

@@ -11,6 +11,7 @@
 
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_endian.h"
+#include "advfs5_tree.h"
 
 #include "advfs5_fs.h"
 
@@ -40,6 +41,7 @@ int
 advfs5_fs_raw(advfs5_view_t *fs, uint32_t vd, uint64_t blk, void *buf)
 {
 	const advfs5_jblk_t *b;
+	size_t i;
 	int rc;
 
 	if (vd > ADVFS5_MAX_VD || fs->vol[vd] == NULL) {
@@ -48,6 +50,12 @@ advfs5_fs_raw(advfs5_view_t *fs, uint32_t vd, uint64_t blk, void *buf)
 	}
 	if (blk >= fs->vol[vd]->nblk)
 		return bad(fs, "volume %u has no block %" PRIu64, vd, blk);
+	for (i = 0; i < fs->nagain; i++) {
+		if (fs->again[i].addr == advfs5_addr(vd, blk)) {
+			memcpy(buf, fs->again[i].data, fs->blk_size);
+			return ADVFS_E_OK;
+		}
+	}
 	b = advfs5_jrnl_find(&fs->jrnl, vd, blk);
 	if (b != NULL) {
 		memcpy(buf, b->b.data, fs->blk_size);
@@ -298,10 +306,274 @@ advfs5_fs_map(advfs5_view_t *fs, const advfs5_cell_t *c, advfs5_map_t *map)
 		if (walk.right[i] != 0)
 			rc = bad(fs, "its tree goes on behind the last block");
 	}
+	map->whole = rc == ADVFS_E_OK;
 	if (rc == ADVFS_E_OK && map->n != ADVFS_R64(root->count))
 		return bad(fs, "its tree has %zu pieces, but should have %"
 		    PRIu64, map->n, ADVFS_R64(root->count));
 	return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Trees whose upper blocks are damaged                               */
+/* ------------------------------------------------------------------ */
+
+#define MAX_FIRST	16U	/* old and new first blocks of one tree */
+
+struct remake {
+	advfs5_view_t	*fs;
+	struct advfs5_blk_owner owner;
+	uint32_t	 max;		/* entries in a block */
+	uint64_t	 first;		/* of the level below the damage */
+	struct tree_walk walk;
+};
+
+static void
+again_drop(advfs5_view_t *fs, size_t n)
+{
+	while (fs->nagain > n)
+		free(fs->again[--fs->nagain].data);
+}
+
+/* The block is read from data now, which belongs to fs then */
+static bool
+again_add(advfs5_view_t *fs, uint64_t addr, uint8_t *data)
+{
+	struct advfs5_again *a = realloc(fs->again, (fs->nagain + 1U) *
+	    sizeof(*a));
+
+	if (a == NULL) {
+		free(data);
+		return false;
+	}
+	fs->again = a;
+	a[fs->nagain].addr = addr;
+	a[fs->nagain++].data = data;
+	return true;
+}
+
+/* A block of the tree at this level that begins with this key.  A right one has
+ * right entries, but the blocks that they lead to can be wrong. */
+static const advfs5_tree_t *
+remake_read(struct remake *m, uint64_t addr, uint32_t level, uint64_t first,
+    uint8_t *buf)
+{
+	const advfs5_tree_t *t = (const void *)(buf + sizeof(advfs5_blk_t));
+	const advfs5_extent_t *e = (const void *)(t + 1);
+	uint32_t i, n;
+
+	if (!advfs5_addr_valid(addr) || advfs5_fs_meta(m->fs, addr, &m->owner,
+	    buf) != ADVFS_E_OK)
+		return NULL;
+	n = ADVFS_R32(t->count);
+	if (ADVFS_R16(t->type) != ADVFS5_TREE_EXTENTS ||
+	    t->version != ADVFS5_TREE_VERSION || t->level != level || n == 0 ||
+	    n > m->max || ADVFS_R64(t->first) != first ||
+	    ADVFS_R64(e[0].off) != first || ADVFS_R64(t->end) <= first ||
+	    (t->right != 0 && !advfs5_addr_valid(ADVFS_R64(t->right))))
+		return NULL;
+	for (i = 1; i < n; i++) {
+		if (ADVFS_R64(e[i].off) <= ADVFS_R64(e[i - 1U].off) ||
+		    ADVFS_R64(e[i].off) >= ADVFS_R64(t->end))
+			return NULL;
+	}
+	return t;
+}
+
+/* Whether the blocks that the n entries lead to are those of this range.  If
+ * so, *right gets what comes behind them. */
+static bool
+children_fit(struct remake *m, const struct tree_want *w,
+    const advfs5_extent_t *e, uint32_t n, uint8_t *buf, uint64_t *right)
+{
+	const advfs5_tree_t *t;
+	uint64_t next = m->walk.right[w->level - 1U], first = w->first;
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		if (ADVFS_R64(e[i].off) != first ||
+		    (next != ANY && next != ADVFS_R64(e[i].at)))
+			return false;
+		t = remake_read(m, ADVFS_R64(e[i].at), w->level - 1U, first,
+		    buf);
+		if (t == NULL)
+			return false;
+		first = ADVFS_R64(t->end);
+		next = ADVFS_R64(t->right);
+	}
+	*right = next;
+	return next == 0 ? w->end == UINT64_MAX : first == w->end;
+}
+
+/* Make the block at addr again from those below, which lead to each other */
+static bool
+remake_blk(struct remake *m, uint64_t addr, const struct tree_want *w,
+    uint64_t right, uint8_t *buf)
+{
+	uint8_t *data = calloc(1, m->fs->blk_size);
+	advfs5_tree_t *t = (void *)(data + sizeof(advfs5_blk_t));
+	advfs5_extent_t *e = (void *)(t + 1);
+	uint64_t next = m->walk.right[w->level - 1U], first = w->first;
+	const advfs5_tree_t *b;
+	uint32_t n = 0;
+
+	if (data == NULL)
+		return false;
+	advfs5_blk_init(data, m->fs->blk_size, m->fs->vol[advfs5_addr_vd(
+	    addr)]->h->meta_uuid, addr, &m->owner);
+	if (next == ANY)
+		next = m->first;
+	do {
+		b = n == m->max ? NULL : remake_read(m, next, w->level - 1U,
+		    first, buf);
+		if (b == NULL) {
+			free(data);
+			return false;
+		}
+		e[n].off = ADVFS_W64(first);
+		e[n++].at = ADVFS_W64(next);
+		first = ADVFS_R64(b->end);
+		next = ADVFS_R64(b->right);
+	} while (next != 0 && first != w->end);
+	if (next == 0 ? w->end != UINT64_MAX : w->end == UINT64_MAX) {
+		free(data);
+		return false;
+	}
+	t->type = ADVFS_W16(ADVFS5_TREE_EXTENTS);
+	t->version = ADVFS5_TREE_VERSION;
+	t->level = (uint8_t)w->level;
+	t->count = ADVFS_W32(n);
+	t->first = ADVFS_W64(w->first);
+	t->end = ADVFS_W64(w->end);
+	t->right = ADVFS_W64(right);
+	advfs5_blk_seal(data, m->fs->blk_size, 0);
+	return again_add(m->fs, addr, data);
+}
+
+static bool remake_tree(struct remake *m, uint64_t addr,
+    const struct tree_want *w, uint64_t right);
+
+/* The blocks below this one, which is in buf.  There is space for one more
+ * behind it. */
+static bool
+remake_below(struct remake *m, const struct tree_want *w, uint64_t right,
+    uint8_t *buf)
+{
+	const advfs5_tree_t *t = (const void *)(buf + sizeof(advfs5_blk_t));
+	const advfs5_extent_t *e = (const void *)(t + 1);
+	const uint32_t n = ADVFS_R32(t->count);
+	uint8_t *low = buf + m->fs->blk_size;
+	struct tree_want next = *w;
+	uint64_t behind = 0;
+	uint32_t i;
+
+	m->walk.right[w->level] = right;
+	if (w->level == 1U)
+		return children_fit(m, w, e, n, low, &m->walk.right[0]);
+	/* The neighbour of the last one is below the neighbour */
+	if (right != 0) {
+		t = remake_read(m, right, w->level, w->end, low);
+		if (t == NULL)
+			return false;
+		behind = ADVFS_R64(((const advfs5_extent_t *)(const void *)(
+		    t + 1))->at);
+	}
+	next.level--;
+	for (i = 0; i < n; i++) {
+		next.first = ADVFS_R64(e[i].off);
+		next.end = i + 1U < n ? ADVFS_R64(e[i + 1U].off) : w->end;
+		if (!remake_tree(m, ADVFS_R64(e[i].at), &next, i + 1U < n ?
+		    ADVFS_R64(e[i + 1U].at) : behind))
+			return false;
+	}
+	return true;
+}
+
+/* The part of the tree from this block on, whose right neighbour is known.  The
+ * block can be an old one, so it is also made again if it is good, but does not
+ * lead to all below it. */
+static bool
+remake_tree(struct remake *m, uint64_t addr, const struct tree_want *w,
+    uint64_t right)
+{
+	const size_t was = m->fs->nagain;
+	const struct tree_walk walk = m->walk;
+	const advfs5_tree_t *t;
+	uint8_t *buf;
+	bool ok;
+
+	if (!advfs5_addr_valid(addr) || m->fs->vol[advfs5_addr_vd(addr)] ==
+	    NULL)
+		return false;
+	buf = malloc(2U * (size_t)m->fs->blk_size);
+	if (buf == NULL)
+		return false;
+	t = remake_read(m, addr, w->level, w->first, buf);
+	ok = t != NULL && ADVFS_R64(t->end) == w->end &&
+	    ADVFS_R64(t->right) == right && remake_below(m, w, right, buf);
+	if (!ok) {
+		again_drop(m->fs, was);
+		m->walk = walk;
+		ok = remake_blk(m, addr, w, right, buf) && remake_read(m, addr,
+		    w->level, w->first, buf) != NULL &&
+		    remake_below(m, w, right, buf);
+	}
+	free(buf);
+	return ok;
+}
+
+/* The same with only one of the first ones */
+static bool
+remake_with(advfs5_view_t *fs, const advfs5_cell_t *c,
+    const advfs5_root_t *root, uint64_t first)
+{
+	struct tree_want w = { .level = root->height - 1U, .end = UINT64_MAX };
+	struct remake m = { .fs = fs, .first = first };
+	advfs5_map_t map;
+	uint32_t i;
+	bool ok;
+
+	w.owner.magic = ADVFS5_BLK_TREE;
+	w.owner.fileset = ADVFS_R64(c->fileset);
+	w.owner.file = ADVFS_R64(c->file);
+	w.owner.reuse = ADVFS_R32(c->reuse);
+	m.owner = w.owner;
+	m.max = advfs5_tree_max(fs->blk_size);
+	for (i = 0; i < ADVFS5_TREE_MAX_HEIGHT; i++)
+		m.walk.right[i] = ANY;
+	if (!remake_tree(&m, ADVFS_R64(root->root), &w, 0))
+		return false;
+	/* That has another look at everything, and counts the pieces */
+	ok = advfs5_fs_map(fs, c, &map) == ADVFS_E_OK;
+	advfs5_map_free(&map);
+	return ok;
+}
+
+bool
+advfs5_fs_tree_again(advfs5_view_t *fs, const advfs5_cell_t *c,
+    const uint64_t *first, size_t nfirst)
+{
+	const advfs5_root_t *root = advfs5_cellrec_find(c, ADVFS5_CR_ROOT);
+	const size_t was = fs->nagain;
+	uint32_t found = 0;
+	uint64_t good = 0;
+	size_t i;
+
+	if (root == NULL || root->height < 2U ||
+	    root->height > ADVFS5_TREE_MAX_HEIGHT)
+		return false;
+	/* Only at the start of the file nothing else leads there */
+	if (remake_with(fs, c, root, 0))
+		return true;
+	again_drop(fs, was);
+	/* Each of them has a look at the whole tree */
+	for (i = 0; i < nfirst && nfirst <= MAX_FIRST && found < 2U; i++) {
+		if (remake_with(fs, c, root, first[i])) {
+			good = first[i];
+			found++;
+		}
+		again_drop(fs, was);
+	}
+	return found == 1U && remake_with(fs, c, root, good);
 }
 
 /* ------------------------------------------------------------------ */
@@ -486,5 +758,8 @@ advfs5_fs_close(advfs5_view_t *fs)
 	for (i = 0; i <= ADVFS5_MAX_VD; i++)
 		advfs5_map_free(&fs->cells[i]);
 	advfs5_fs_changed(fs);
+	again_drop(fs, 0);
+	free(fs->again);
+	fs->again = NULL;
 	advfs5_jrnl_free(&fs->jrnl);
 }

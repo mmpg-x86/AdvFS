@@ -24,6 +24,8 @@ typedef struct advfs5_pieces {
 	uint64_t	 end;		/* blocks */
 	uint64_t	*tree;		/* addresses of the blocks of its tree */
 	size_t		 ntree, tree_alloc;
+	bool		 whole;		/* nothing is wrong with the pieces, but
+					 * the root can have another number */
 } advfs5_map_t;
 
 /* The last block of a value, with len bytes of it */
@@ -48,12 +50,21 @@ typedef struct advfs5_seen {
 					 * bit in more */
 } advfs5_seen_t;
 
+/* A block of a tree that was made again, and not written */
+struct advfs5_again {
+	uint64_t	 addr;
+	uint8_t		*data;
+};
+
 typedef struct advfs5_view {
 	const advfs5_dev_t *vol[ADVFS5_MAX_VD + 1];	/* by number */
 	uint32_t	 blk_size;
 	advfs5_jrnl_t	 jrnl;		/* bad if its state or replay is */
 	advfs5_map_t	 cells[ADVFS5_MAX_VD + 1];	/* of the cell files */
 	struct advfs5_cell_blks *kept;	/* blocks with cells */
+	struct advfs5_again *again;	/* these are read instead of the ones
+					 * on the disk */
+	size_t		 nagain;
 	uint64_t	 newest;	/* number of a segment in the blocks
 					 * that were read */
 	advfs5_seen_t	*seen;		/* gets what is read, or NULL */
@@ -92,6 +103,17 @@ void advfs5_map_free(advfs5_map_t *map);
 
 /* The pieces of the file whose first cell this is, which was checked */
 int advfs5_fs_map(advfs5_view_t *fs, const advfs5_cell_t *c, advfs5_map_t *map);
+
+/*
+ * After an error of advfs5_fs_map(): blocks above the leaves say nothing that
+ * the ones below do not say as well.  So make them again in fs->again if all
+ * leaves are good.  first has the addresses of the nfirst blocks in use that
+ * can be the first one of a level of this tree.  True if advfs5_fs_map() works
+ * now.  Without that, or if there is more than one way or far too many blocks
+ * in first, fs->again stays as it was.
+ */
+bool advfs5_fs_tree_again(advfs5_view_t *fs, const advfs5_cell_t *c,
+    const uint64_t *first, size_t nfirst);
 
 /*
  * Block owner->pos of a metadata file with this map.  A hole is
