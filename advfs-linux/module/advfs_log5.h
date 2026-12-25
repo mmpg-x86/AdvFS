@@ -152,6 +152,10 @@ void advfs_log5_shutdown(struct advfs_log5 *l);
 
 /* The allocator found nothing: get blocks back that were freed */
 int advfs_log5_reclaim(struct advfs_log5 *l);
+/* The same, and the log has no records any more that are from before this call: a
+ * replay needs nothing but what is committed from now on. The caller has no lock of the
+ * log and no transaction, and the log is writable. */
+int advfs_log5_renew(struct advfs_log5 *l);
 
 /* Everything gets to its place, the log is as after an unmount, and nothing is
  * written any more, also not by advfs_log5_close(). The caller sees to it that

@@ -57,6 +57,7 @@ extern int split;
 
 uint32_t rnd(uint32_t n);
 void sim_crashed(void) __attribute__((noreturn));
+void sim_empty_txn(void);
 
 /* ---- the log on the device, in disk.c ---- */
 

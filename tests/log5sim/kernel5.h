@@ -343,7 +343,12 @@ struct advfs_sb_info {
 	struct super_block *sb;
 	struct advfs_volume vols[2];
 	uint32_t max_vd_index;
+	int bdev_sem;
 };
+
+/* There is only one thread, and no volume goes away */
+#define down_read(sem)		((void)(sem))
+#define up_read(sem)		((void)(sem))
 
 #define advfs_extent_volume(s, i)	\
 	((i) >= 1 && (i) <= 2 ? &(s)->vols[(i) - 1] : NULL)

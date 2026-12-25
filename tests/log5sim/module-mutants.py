@@ -179,6 +179,10 @@ MUTANTS = [
 		("\terr = log5_place_replayed(l);\n",
 		 "\terr = 0;\n"),
 	]),
+	("old records stay in the last segment for a volume that is removed", [
+		("\t\terr = advfs_log5_commit(l, NULL, 0, NULL, 0);\n",
+		 "\t\t;\n"),
+	]),
 	("a number of a block that is on another volume", [
 		("return advfs5_log_add_whole(build, b->vd,",
 		 "return advfs5_log_add_whole(build, 1,"),

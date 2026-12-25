@@ -126,6 +126,9 @@ static int log5_flush(struct advfs_log5 *l, struct advfs_volume *but)
 	uint32_t i;
 	int err = 0;
 
+	/* A volume that is removed has no blocks of the log any more, but its
+	 * device must not go away here */
+	down_read(&l->sbi->bdev_sem);
 	for (i = 1; i <= l->sbi->max_vd_index; i++) {
 		struct advfs_volume *vol = advfs_extent_volume(l->sbi, i);
 
@@ -133,6 +136,7 @@ static int log5_flush(struct advfs_log5 *l, struct advfs_volume *but)
 		    blkdev_issue_flush(vol->bdev))
 			err = -EIO;
 	}
+	up_read(&l->sbi->bdev_sem);
 	return err;
 }
 
@@ -948,6 +952,18 @@ int advfs_log5_commit(struct advfs_log5 *l, const struct advfs_log5_change *c,
 	l->last_txn = l->next_txn++;
 	mutex_unlock(&l->lock);
 	return 0;
+}
+
+/* Everything goes to its place, and then the log has nothing that was committed
+ * before the call. The newest segment always stays in it, so an empty transaction
+ * comes behind what was there. */
+int advfs_log5_renew(struct advfs_log5 *l)
+{
+	int err = advfs_log5_reclaim(l);
+
+	if (!err)
+		err = advfs_log5_commit(l, NULL, 0, NULL, 0);
+	return err ? err : advfs_log5_reclaim(l);
 }
 
 int advfs_log5_force(struct advfs_log5 *l)

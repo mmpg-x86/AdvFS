@@ -979,11 +979,28 @@ static void fsync_thread(struct log5 *l)
 	l->syncs--;
 }
 
+/* A volume that is removed may not be in the log any more */
+static void renew(struct log5 *l)
+{
+	static struct log5_scan s;
+	const uint64_t txn = l->k.next_txn - 1;
+
+	sim_empty_txn();
+	if (advfs_log5_renew(&l->k)) {
+		CHECK(has_failed);
+		return;
+	}
+	CHECK(!log5_scan(&the_geo, &s) && s.seg[0].first_txn > txn);
+}
+
 /* Somebody calls fsync, and the transactions go on */
 void log5_sync(struct log5 *l)
 {
 	if (rnd(8) == 0) {
-		CHECK(!advfs_log5_reclaim(&l->k) || has_failed);
+		if (rnd(2))
+			renew(l);
+		else
+			CHECK(!advfs_log5_reclaim(&l->k) || has_failed);
 		return;
 	}
 	l->syncs++;

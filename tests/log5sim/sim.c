@@ -443,6 +443,12 @@ static void state_at(uint64_t txn, struct state *s)
 static uint64_t next_txn;
 static uint64_t nr_values;	/* transactions can be done again, not these */
 
+/* The log makes one itself, soon */
+void sim_empty_txn(void)
+{
+	next_txn++;
+}
+
 static void do_act(enum what what, int b, uint32_t off, uint32_t len)
 {
 	struct action a = { .txn = next_txn, .what = what, .b = b, .off = off,
