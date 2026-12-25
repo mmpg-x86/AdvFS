@@ -37,7 +37,7 @@ enum {
 	Opt_experimental,
 };
 
-enum { FORMAT_ANY = 0, FORMAT_LINUX, FORMAT_TRU64 };
+enum { FORMAT_ANY = 0, FORMAT_LINUX, FORMAT_TRU64, FORMAT_V5 };
 
 static const struct constant_table advfs_param_format[] = {
 	{ "linux",	FORMAT_LINUX },
@@ -628,9 +628,9 @@ static int advfs_check_members(struct advfs_sb_info *sbi)
  * one of ours at block 16 of 8 KB. Neither mkfs has always cleared the other
  * one, so with both it can be either, and a mount as one of ours could write
  * to a volume of Tru64. Then the user has to say what it is.
- * Returns 1 for Tru64, 0 for anything else.
+ * Returns FORMAT_TRU64, FORMAT_V5, or FORMAT_LINUX for anything else.
  */
-static int advfs_is_tru64_volume(struct super_block *sb, struct fs_context *fc)
+static int advfs_find_format(struct super_block *sb, struct fs_context *fc)
 {
 	static const loff_t at[] = {
 		(loff_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ,
@@ -638,7 +638,7 @@ static int advfs_is_tru64_volume(struct super_block *sb, struct fs_context *fc)
 		MSFS_FAKE_SB_BLK * ADVFS_BS_BLKSIZE + MSFS_MAGIC_OFFSET,
 	};
 	const struct advfs_mount_opts *opts = fc->fs_private;
-	bool found[ARRAY_SIZE(at)];
+	bool found[ARRAY_SIZE(at)], v5 = false;
 	int i;
 
 	if (!sb_set_blocksize(sb, ADVFS_BH_SIZE))
@@ -652,52 +652,31 @@ static int advfs_is_tru64_volume(struct super_block *sb, struct fs_context *fc)
 			return -EIO;
 		magic = get_unaligned_le32(bh->b_data +
 		    (at[i] & (sb->s_blocksize - 1)));
-		found[i] = magic == MSFS_MAGIC ||
-		    (i == 0 && magic == ADVFS_MAGIC_V5);
+		if (i == 0)
+			v5 = magic == ADVFS_MAGIC_V5;
+		found[i] = magic == MSFS_MAGIC || (i == 0 && v5);
 		brelse(bh);
 	}
 	if (!found[2] || (opts->format == FORMAT_LINUX &&
 	    (found[0] || found[1]))) {
-		if (opts->fileset)
-			return invalf(fc, "fileset= is only for domains of Tru64");
 		if (opts->format == FORMAT_TRU64)
 			return invalf(fc, "this is no domain of Tru64");
-		return 0;
+		if (v5)
+			return FORMAT_V5;
+		if (opts->fileset)
+			return invalf(fc, "fileset= is only for domains of Tru64 and for version 5");
+		return FORMAT_LINUX;
 	}
 	if (!found[0] && !found[1]) {
 		if (opts->format == FORMAT_LINUX)
 			return invalf(fc, "this is a domain of Tru64");
-		return 1;
+		return FORMAT_TRU64;
 	}
-	if (opts->fileset || opts->format == FORMAT_TRU64)
-		return 1;
+	if ((opts->fileset && !v5) || opts->format == FORMAT_TRU64)
+		return FORMAT_TRU64;
 	advfs_err(sb, "this has the signature of Tru64 and also that of a volume made on Linux\n");
 	advfs_err(sb, "mount it with format=tru64, which never writes, or with format=linux if mkfs_advfs made the filesystem last\n");
 	return invalf(fc, "signatures of Tru64 and of Linux, use format=tru64 or format=linux");
-}
-
-/* A volume of version 5. Nothing can be mounted yet, but the message says why. */
-static int advfs5_check_mount(struct super_block *sb, const advfs5_hdr_t *h)
-{
-	enum advfs5_hdr_state state = advfs5_hdr_check(h, ADVFS5_HDR_POS);
-
-	if (state == ADVFS5_HDR_REV) {
-		advfs_err(sb, "this volume has version 5 of the format with layout revision %u, this module only knows revision %u\n",
-		    ADVFS_R32(h->layout_rev), ADVFS5_LAYOUT_REV);
-		return -EINVAL;
-	}
-	if (state != ADVFS5_HDR_OK) {
-		advfs_err(sb, "this volume has version 5 of the format, but its header is damaged: %s\n",
-		    advfs5_hdr_strstate(state));
-		return -EUCLEAN;
-	}
-	if (advfs5_hdr_access(h, false) == ADVFS5_REFUSE) {
-		advfs_err(sb, "this volume has version 5 of the format with features that this module does not know: 0x%llx\n",
-		    ADVFS_R64(h->incompat) & ~ADVFS5_INCOMPAT_KNOWN);
-		return -EINVAL;
-	}
-	advfs_err(sb, "this volume has version 5 of the format, which this module cannot mount yet\n");
-	return -EINVAL;
 }
 
 static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
@@ -711,11 +690,13 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	int err, vrc;
 
 	mount_opts->filled = true;
-	err = advfs_is_tru64_volume(sb, fc);
+	err = advfs_find_format(sb, fc);
 	if (err < 0)
 		return err;
-	if (err)
+	if (err == FORMAT_TRU64)
 		return advfs_tru64_fill_super(sb, fc);
+	if (err == FORMAT_V5)
+		return advfs_v5_fill_super(sb, fc);
 
 	/* Phase 2: allow RW mount. RO still supported via mount -o ro. */
 
@@ -790,11 +771,6 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* Validate domain root using the shared validator.
 	 * This checks magic, ODS version, rbmt_blk, and CRC32C. */
 	dr = (const advfs_domain_root_t *)bh->b_data;
-	if (ADVFS_R32(dr->magic) == ADVFS_MAGIC_V5) {
-		err = advfs5_check_mount(sb,
-		    (const advfs5_hdr_t *)bh->b_data);
-		goto err_brelse;
-	}
 	vrc = advfs_domain_root_validate(dr);
 	if (vrc != ADVFS_E_OK && ADVFS_R32(dr->magic) != MSFS_MAGIC &&
 	    get_unaligned_le32(bh->b_data + MSFS_MAGIC_OFFSET) != MSFS_MAGIC) {
@@ -1239,8 +1215,8 @@ static int advfs_get_tree(struct fs_context *fc)
 	int err;
 
 	err = get_tree_bdev(fc, advfs_fill_super);
-	/* A domain of Tru64 is always read-only, also when its next fileset is
-	 * mounted without that option */
+	/* A domain of Tru64 is always read-only, and for now version 5 too,
+	 * also when its next fileset is mounted without that option */
 	if (err == -EBUSY && !fc->root && !opts->filled &&
 	    !(fc->sb_flags & SB_RDONLY)) {
 		retry = true;
@@ -1256,10 +1232,12 @@ static int advfs_get_tree(struct fs_context *fc)
 		err = invalf(fc, "the volume is in use with the other format");
 	else if (advfs_tru64_sb(fc->root->d_sb))
 		err = advfs_tru64_select(fc, opts->fileset);
+	else if (advfs_v5_sb(fc->root->d_sb))
+		err = advfs_v5_select(fc, opts->fileset);
 	else if (retry)
 		err = -EBUSY;
 	else if (opts->fileset)
-		err = invalf(fc, "fileset= is only for domains of Tru64");
+		err = invalf(fc, "fileset= is only for domains of Tru64 and for version 5");
 	if (err) {
 		struct super_block *sb = fc->root->d_sb;
 
@@ -1332,7 +1310,7 @@ static int advfs_reconfigure(struct fs_context *fc)
 	struct advfs_mount_opts *opts = fc->fs_private;
 	uint32_t i;
 
-	if (advfs_tru64_sb(sb))
+	if (advfs_tru64_sb(sb) || advfs_v5_sb(sb))
 		return (fc->sb_flags_mask & SB_RDONLY) &&
 		    !(fc->sb_flags & SB_RDONLY) ? -EROFS : 0;
 
@@ -1418,6 +1396,10 @@ static void advfs_kill_sb(struct super_block *sb)
 		advfs_tru64_kill_sb(sb);
 		return;
 	}
+	if (advfs_v5_sb(sb)) {
+		advfs_v5_kill_sb(sb);
+		return;
+	}
 
 	/* Flush log before releasing block device.
 	 * kill_block_super releases the bdev — must flush first. */
@@ -1469,12 +1451,19 @@ static void advfs_kill_sb(struct super_block *sb)
 /* Filesystem type                                                    */
 /* ------------------------------------------------------------------ */
 
+/* Version 5 can have blocks that are larger than a page */
+#ifdef FS_LBS
+#define ADVFS_LBS	FS_LBS
+#else
+#define ADVFS_LBS	0
+#endif
+
 static struct file_system_type advfs_fs_type = {
 	.owner            = THIS_MODULE,
 	.name             = "advfs",
 	.init_fs_context  = advfs_init_fs_context,
 	.kill_sb          = advfs_kill_sb,
-	.fs_flags         = FS_REQUIRES_DEV | FS_ALLOW_IDMAP,
+	.fs_flags         = FS_REQUIRES_DEV | FS_ALLOW_IDMAP | ADVFS_LBS,
 	.parameters       = advfs_fs_parameters,
 };
 MODULE_ALIAS_FS("advfs");
@@ -1509,8 +1498,11 @@ static int __init advfs_init(void)
 
 	err = advfs_tru64_init();
 	if (!err)
+		err = advfs_v5_inode_init();
+	if (!err)
 		err = register_filesystem(&advfs_fs_type);
 	if (err) {
+		advfs_v5_inode_exit();
 		advfs_tru64_exit();
 		advfs_log_destroy_wq();
 		kmem_cache_destroy(advfs_inode_cache);
@@ -1526,6 +1518,7 @@ static void __exit advfs_exit(void)
 	unregister_filesystem(&advfs_fs_type);
 	advfs_log_destroy_wq();
 	rcu_barrier();
+	advfs_v5_inode_exit();
 	advfs_tru64_exit();
 	kmem_cache_destroy(advfs_inode_cache);
 	printk(KERN_INFO "advfs: module unloaded\n");

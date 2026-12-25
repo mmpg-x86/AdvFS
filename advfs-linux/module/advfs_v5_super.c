@@ -1,0 +1,772 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * advfs_v5_super.c -- mount of filesystems of version 5
+ *
+ * Only read-only for now, and nothing is written: if the log has to be replayed,
+ * the new contents of the blocks stay in memory.
+ */
+
+#include <linux/blkdev.h>
+#include <linux/buffer_head.h>
+#include <linux/fs_context.h>
+#include <linux/sched/signal.h>
+#include <linux/seq_file.h>
+#include <linux/statfs.h>
+
+#include "advfs_v5.h"
+
+/* ------------------------------------------------------------------ */
+/* Volumes                                                            */
+/* ------------------------------------------------------------------ */
+
+static int v5_read_hdr(struct super_block *sb, struct block_device *bdev,
+    const char *name, advfs5_hdr_t *h)
+{
+	enum advfs5_hdr_state state;
+	struct buffer_head *bh;
+
+	bh = __bread(bdev, ADVFS5_HDR_POS / ADVFS_BH_SIZE, ADVFS_BH_SIZE);
+	if (!bh) {
+		advfs_err(sb, "%s: the header cannot be read\n", name);
+		return -EIO;
+	}
+	memcpy(h, bh->b_data, sizeof(*h));
+	brelse(bh);
+	state = advfs5_hdr_check(h, ADVFS5_HDR_POS);
+	if (state == ADVFS5_HDR_REV) {
+		advfs_err(sb, "%s has version 5 of the format with layout revision %u, this module only knows revision %u\n",
+		    name, ADVFS_R32(h->layout_rev), ADVFS5_LAYOUT_REV);
+		return -EINVAL;
+	}
+	if (state != ADVFS5_HDR_OK) {
+		advfs_err(sb, "%s: the header is damaged: %s\n", name,
+		    advfs5_hdr_strstate(state));
+		return -EUCLEAN;
+	}
+	return 0;
+}
+
+/* The volume belongs to the filesystem from here on, with its file */
+static int v5_add_volume(struct super_block *sb, struct block_device *bdev,
+    struct file *file, const char *name, const advfs5_hdr_t *h)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	uint32_t vd = ADVFS_R16(h->vd_index);
+	struct advfs_volume *av = &vs->sbi.vols[vd - 1];
+	struct v5_vol *vol;
+
+	if (memcmp(h->meta_uuid, vs->uuid, sizeof(vs->uuid)) ||
+	    ADVFS_R32(h->blk_size) != vs->blk_size) {
+		advfs_err(sb, "%s is a volume of another filesystem\n", name);
+		return -EINVAL;
+	}
+	if (vs->vol[vd]) {
+		advfs_err(sb, "%s: volume %u is given twice\n", name, vd);
+		return -EINVAL;
+	}
+	if (ADVFS_R64(h->blk_cnt) > bdev_nr_bytes(bdev) >> vs->blk_bits) {
+		advfs_err(sb, "%s: volume %u has %llu blocks of %u bytes, but the device is smaller\n",
+		    name, vd, ADVFS_R64(h->blk_cnt), vs->blk_size);
+		return -EINVAL;
+	}
+	vol = kzalloc(sizeof(*vol), GFP_KERNEL);
+	if (!vol)
+		return -ENOMEM;
+	vol->bdev = bdev;
+	vol->file = file;
+	vol->nblk = ADVFS_R64(h->blk_cnt);
+	vol->member = ADVFS_R64(h->member);
+	vol->meta_blk = ADVFS_R64(h->meta_blk);
+	vol->meta_copy = ADVFS_R64(h->meta_copy);
+	vs->vol[vd] = vol;
+	vs->vol_count++;
+	if (vd == 1)
+		vs->hdr = *h;
+
+	/* What the log needs of it */
+	av->vd_index = vd;
+	av->bdev = bdev;
+	av->bdev_file = file;
+	mutex_init(&av->sbm_lock);
+	av->state = ADVFS_VDS_ACTIVE;
+	vs->sbi.max_vd_index = max(vs->sbi.max_vd_index, vd);
+	return 0;
+}
+
+static int v5_add_volumes(struct super_block *sb, const char *paths)
+{
+	char *buf, *p, *path;
+	advfs5_hdr_t h;
+	int err = 0;
+
+	p = buf = kstrdup(paths, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	while (!err && (path = strsep(&p, ":"))) {
+		struct file *file;
+
+		if (!*path)
+			continue;
+		file = advfs_open_volume(sb, path,
+		    BLK_OPEN_READ | BLK_OPEN_RESTRICT_WRITES);
+		if (IS_ERR(file)) {
+			err = PTR_ERR(file);
+			advfs_err(sb, "cannot open volume %s: %d\n", path, err);
+			break;
+		}
+		if (file_bdev(file) == sb->s_bdev) {
+			advfs_err(sb, "volume %s is given twice\n", path);
+			err = -EINVAL;
+		}
+		if (!err)
+			err = set_blocksize(file, ADVFS_BH_SIZE);
+		if (!err)
+			err = v5_read_hdr(sb, file_bdev(file), path, &h);
+		if (!err)
+			err = set_blocksize(file, V5_SB(sb)->blk_size);
+		if (!err)
+			err = v5_add_volume(sb, file_bdev(file), file, path,
+			    &h);
+		if (err)
+			advfs_close_volume(sb, file);
+	}
+	kfree(buf);
+	return err;
+}
+
+/* ------------------------------------------------------------------ */
+/* The fixed cells                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Fixed cell n of a volume, into c */
+static int v5_fixed_cell(struct super_block *sb, uint32_t vd, uint32_t n,
+    advfs5_cell_t *c)
+{
+	const struct advfs5_cell_owner owner = {
+		.file = ADVFS5_FIXED_FILE(vd, n) };
+	int err;
+
+	err = advfs_v5_read_cell(sb, advfs5_cell_addr(vd, ADVFS5_FIXED_BLK, n),
+	    &owner, c);
+	if (!err && advfs5_cell_access(c) == ADVFS5_REFUSE) {
+		advfs_err(sb, "volume %u has records that this module does not know\n",
+		    vd);
+		err = -EINVAL;
+	}
+	return err;
+}
+
+static int v5_load_volume(struct super_block *sb, uint32_t vd,
+    advfs5_cell_t *c)
+{
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_CELLS,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_CELLS),
+		.pos = ADVFS5_FIXED_BLK,
+	};
+	struct v5_vol *vol = V5_SB(sb)->vol[vd];
+	const advfs5_volume_t *v;
+	struct buffer_head *bh;
+	int err;
+
+	bh = advfs_v5_bread(sb, advfs5_addr(vd, vol->meta_blk), &owner);
+	if (bh == ERR_PTR(-EUCLEAN) || bh == ERR_PTR(-EIO)) {
+		bh = advfs_v5_bread(sb, advfs5_addr(vd, vol->meta_copy),
+		    &owner);
+		if (!IS_ERR(bh))
+			advfs_warn(sb, "volume %u: using the copy of the first block of metadata, run fsck\n",
+			    vd);
+	}
+	if (IS_ERR(bh))
+		return PTR_ERR(bh);
+	vol->fixed = bh;
+
+	err = v5_fixed_cell(sb, vd, ADVFS5_FIXED_VOLUME, c);
+	if (err)
+		return err;
+	v = advfs5_cellrec_find(c, ADVFS5_CR_VOLUME);
+	vol->reserve = ADVFS_R64(v->reserve);
+	if (ADVFS_R64(v->member) != vol->member) {
+		advfs_err(sb, "volume %u: the header is of member %llu, but the metadata of member %llu\n",
+		    vd, vol->member, ADVFS_R64(v->member));
+		return -EUCLEAN;
+	}
+	err = v5_fixed_cell(sb, vd, ADVFS5_FIXED_CELLS, c);
+	if (!err)
+		err = advfs_v5_map_init(&vol->cells, c);
+	if (!err)
+		err = v5_fixed_cell(sb, vd, ADVFS5_FIXED_SUMMARY, c);
+	if (!err)
+		err = advfs_v5_map_init(&vol->summary, c);
+	return err;
+}
+
+/* One entry of the table of volumes */
+static int v5_check_member(struct super_block *sb, const advfs5_vol_t *e,
+    unsigned long *seen)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	uint32_t vd = ADVFS_R16(e->vd_index);
+	struct v5_vol *vol = vs->vol[vd];
+	uint64_t nblk = ADVFS_R64(e->blk_cnt);
+
+	if (ADVFS_R16(e->state) == ADVFS5_VOL_ADDING)
+		return 0;	/* as if it were not there */
+	__set_bit(vd, seen);
+	if (!vol || vol->member != ADVFS_R64(e->member)) {
+		advfs_err(sb, "volume %u is missing: member %llu, with %llu blocks of %u bytes\n",
+		    vd, ADVFS_R64(e->member), nblk, vs->blk_size);
+		return -ENXIO;
+	}
+	if (nblk != vol->nblk) {
+		if (nblk > bdev_nr_bytes(vol->bdev) >> vs->blk_bits) {
+			advfs_err(sb, "volume %u has %llu blocks of %u bytes, but the device is smaller\n",
+			    vd, nblk, vs->blk_size);
+			return -EINVAL;
+		}
+		/* A change of the size was not finished */
+		vol->nblk = nblk;
+	}
+	return 0;
+}
+
+/* Are all volumes there, and no others? Every missing one gets a message. */
+static int v5_check_volumes(struct super_block *sb, advfs5_cell_t *c)
+{
+	struct advfs5_cell_owner owner = {
+		.file = ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_FS) };
+	DECLARE_BITMAP(seen, ADVFS5_MAX_VD + 1) = {};
+	struct v5_sb *vs = V5_SB(sb);
+	const advfs5_fs_t *fs;
+	const advfs5_vols_t *v;
+	uint32_t total, i, n = 0, vd = 0, last = 0;
+	uint64_t next;
+	int err, ret = 0;
+
+	err = v5_fixed_cell(sb, 1, ADVFS5_FIXED_FS, c);
+	if (err)
+		return err;
+	fs = advfs5_cellrec_find(c, ADVFS5_CR_FS);
+	total = ADVFS_R16(fs->nr_vols);
+	for (;;) {
+		const advfs5_vol_t *e;
+
+		if (advfs5_cell_access(c) == ADVFS5_REFUSE)
+			return -EINVAL;
+		v = advfs5_cellrec_find(c, ADVFS5_CR_VOLS);
+		if (!v || ADVFS_R16(v->first) != n)
+			goto bad;
+		e = (const void *)(v + 1);
+		for (i = 0; i < ADVFS_R16(v->count); i++, e++) {
+			vd = ADVFS_R16(e->vd_index);
+			if (vd <= last)
+				goto bad;
+			last = vd;
+			err = v5_check_member(sb, e, seen);
+			if (err)
+				ret = err;
+		}
+		n += ADVFS_R16(v->count);
+		next = ADVFS_R64(c->next);
+		if (!next)
+			break;
+		owner.place++;
+		err = advfs_v5_read_cell(sb, next, &owner, c);
+		if (err)
+			return err;
+	}
+	if (n != total)
+		goto bad;
+	if (ret) {
+		advfs_err(sb, "give all volumes, the others than the first with volumes=\n");
+		return ret;
+	}
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		if (vs->vol[vd] && !test_bit(vd, seen)) {
+			advfs_err(sb, "volume %u does not belong to the filesystem any more, or not yet. Mount without it.\n",
+			    vd);
+			return -EINVAL;
+		}
+	}
+	return 0;
+bad:
+	advfs_err(sb, "the table of the volumes is damaged\n");
+	return -EUCLEAN;
+}
+
+/* ------------------------------------------------------------------ */
+/* Filesets                                                           */
+/* ------------------------------------------------------------------ */
+
+static void v5_free_set(struct v5_set *set)
+{
+	advfs_v5_map_free(&set->dir);
+	if (set->dev)
+		free_anon_bdev(set->dev);
+	kfree(set);
+}
+
+static struct v5_set *v5_load_set(struct super_block *sb, uint32_t num,
+    uint64_t cell, uint32_t reuse)
+{
+	const struct advfs5_cell_owner owner = {
+		.file = ADVFS5_DIRECTORY_FILE(num), .reuse = reuse };
+	struct v5_set *set = kzalloc(sizeof(*set), GFP_KERNEL);
+	advfs5_cell_t *c = kmalloc(sizeof(*c), GFP_KERNEL);
+	const advfs5_fileset_t *f;
+	int err = -ENOMEM;
+
+	if (set && c)
+		err = advfs_v5_read_cell(sb, cell, &owner, c);
+	if (!err && advfs5_cell_access(c) == ADVFS5_REFUSE) {
+		advfs_err(sb, "fileset %u has records that this module does not know\n",
+		    num);
+		err = -EOPNOTSUPP;
+	}
+	if (!err) {
+		f = advfs5_cellrec_find(c, ADVFS5_CR_FILESET);
+		set->num = num;
+		set->reuse = reuse;
+		memcpy(set->name, f->name, sizeof(f->name));
+		set->files = ADVFS_R64(f->files);
+		err = advfs_v5_map_init(&set->dir, c);
+	}
+	kfree(c);
+	if (!err)
+		return set;
+	kfree(set);
+	return ERR_PTR(err);
+}
+
+/* The next number of a fileset in use, from *num on. -ENOENT if there is
+ * none. */
+static int v5_next_set(struct super_block *sb, uint64_t *num, uint64_t *cell,
+    uint32_t *reuse)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const uint32_t per = advfs5_per_blk(vs->blk_size,
+	    sizeof(advfs5_filenum_t));
+
+	for (; *num <= ADVFS5_MAX_FILESET; (*num)++) {
+		struct advfs5_extent x;
+		uint32_t entry;
+		uint64_t blk;
+		int err;
+
+		blk = advfs5_filenum_blk(vs->blk_size, *num, &entry);
+		if (blk >= vs->set_blks)
+			break;
+		if (!entry || *num == 1) {
+			cond_resched();
+			if (fatal_signal_pending(current))
+				return -EINTR;
+			err = advfs_v5_lookup(sb, &vs->set_dir, blk, &x);
+			if (err)
+				return err;
+			if (!x.vd) {
+				/* To the last entry of the block */
+				*num += per - 1 - entry;
+				continue;
+			}
+		}
+		err = advfs_v5_file_lookup(sb, &vs->set_dir,
+		    ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_FILESETS), 0, *num, cell,
+		    reuse);
+		if (err != -ENOENT)
+			return err;
+	}
+	return -ENOENT;
+}
+
+/*
+ * The fileset with this name. Without a name there has to be only one. It is
+ * kept until the filesystem is unmounted.
+ */
+static struct v5_set *v5_get_set(struct super_block *sb, const char *name)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct v5_set *found = NULL, *set;
+	uint32_t reuse, count = 0;
+	uint64_t num, cell;
+	int err;
+
+	mutex_lock(&vs->lock);
+	for (num = 1; !(err = v5_next_set(sb, &num, &cell, &reuse)); num++) {
+		set = v5_load_set(sb, num, cell, reuse);
+		if (IS_ERR(set)) {
+			err = PTR_ERR(set);
+			if (err == -ENOMEM)
+				break;
+			/* It does not keep the others from being used */
+			advfs_err(sb, "fileset %llu cannot be used: %d\n", num,
+			    err);
+			continue;
+		}
+		if (name ? !strcmp(set->name, name) : !count++) {
+			found = set;
+			if (name) {
+				err = 0;
+				break;
+			}
+			continue;
+		}
+		v5_free_set(set);
+	}
+	if (err == -ENOENT)
+		err = 0;
+	if (!err && !name && count > 1) {
+		advfs_err(sb, "there is more than one fileset, choose one with fileset=\n");
+		err = -EINVAL;
+	}
+	if (!err && !found) {
+		advfs_err(sb, "there is no fileset %s\n", name ? name : "");
+		err = -ENOENT;
+	}
+	if (!err) {
+		list_for_each_entry(set, &vs->sets, list) {
+			if (set->num == found->num) {
+				v5_free_set(found);
+				found = set;
+				goto out;
+			}
+		}
+		err = get_anon_bdev(&found->dev);
+		if (!err)
+			list_add_tail(&found->list, &vs->sets);
+	}
+	if (err && found)
+		v5_free_set(found);
+out:
+	mutex_unlock(&vs->lock);
+	return err ? ERR_PTR(err) : found;
+}
+
+static struct inode *v5_root(struct super_block *sb, const char *name)
+{
+	struct v5_set *set = v5_get_set(sb, name);
+
+	/* The check of its cell has seen that it is a folder */
+	return IS_ERR(set) ? ERR_CAST(set) :
+	    advfs_v5_iget(sb, set, ADVFS5_FILE_ROOT, 0, true);
+}
+
+/* The super block can be there already, with another fileset */
+int advfs_v5_select(struct fs_context *fc, const char *name)
+{
+	struct inode *inode = v5_root(fc->root->d_sb, name);
+	struct dentry *root;
+
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+	if (inode == d_inode(fc->root)) {
+		iput(inode);
+		return 0;
+	}
+	root = d_obtain_root(inode);
+	if (IS_ERR(root))
+		return PTR_ERR(root);
+	dput(fc->root);
+	fc->root = root;
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Super block                                                        */
+/* ------------------------------------------------------------------ */
+
+/* The lowest level of the summary has the free blocks of each block of the
+ * bitmap. The levels above it can be old after a crash. */
+static int v5_count_free(struct super_block *sb, uint32_t vd, uint64_t *free)
+{
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_SUMMARY,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_SUMMARY),
+	};
+	struct v5_sb *vs = V5_SB(sb);
+	const uint32_t per = advfs5_per_blk(vs->blk_size,
+	    sizeof(advfs5_area_t));
+	const uint32_t bits = advfs5_group_blks(vs->blk_size);
+	const struct v5_vol *vol = vs->vol[vd];
+	const advfs5_summary_t *s;
+	struct buffer_head *bh;
+	uint64_t i, count;
+
+	bh = advfs_v5_map_bread(sb, &vol->summary, &owner);
+	if (IS_ERR(bh))
+		return PTR_ERR(bh);
+	s = (const void *)(bh->b_data + sizeof(advfs5_blk_t));
+	count = ADVFS_R32(s->version) == ADVFS5_SUM_VERSION ?
+	    ADVFS_R64(s->count) : 0;
+	brelse(bh);
+	if (count != DIV_ROUND_UP_ULL(vol->nblk, bits)) {
+		advfs_corrupt(sb, "volume %u: wrong header of the summary of free space\n",
+		    vd);
+		return -EUCLEAN;
+	}
+	for (i = 0; i < count; i += per) {
+		const advfs5_area_t *a;
+		uint32_t k;
+
+		cond_resched();
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		owner.pos = ADVFS5_SUM_BLK(0) + div_u64(i, per);
+		bh = advfs_v5_map_bread(sb, &vol->summary, &owner);
+		if (IS_ERR(bh))
+			return PTR_ERR(bh);
+		a = (const void *)(bh->b_data + sizeof(advfs5_blk_t));
+		for (k = 0; k < per && k < count - i; k++)
+			*free += min(ADVFS_R32(a[k].free), bits);
+		brelse(bh);
+	}
+	return 0;
+}
+
+static int v5_statfs(struct dentry *dentry, struct kstatfs *buf)
+{
+	struct super_block *sb = dentry->d_sb;
+	struct v5_set *set = V5_I(d_inode(dentry))->set;
+	struct v5_sb *vs = V5_SB(sb);
+	uint64_t blks = 0, reserve = 0, free = 0;
+	uint32_t vd;
+	int err = 0;
+
+	mutex_lock(&vs->lock);
+	if (!vs->free_known) {
+		for (vd = 1; vd <= ADVFS5_MAX_VD && !err; vd++)
+			if (vs->vol[vd])
+				err = v5_count_free(sb, vd, &free);
+		/* Damage there is no reason not to show the rest */
+		if (err != -EINTR && err != -ENOMEM) {
+			vs->free = err ? 0 : free;
+			vs->free_known = true;
+			err = 0;
+		}
+	}
+	mutex_unlock(&vs->lock);
+	if (err)
+		return err;
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		if (vs->vol[vd]) {
+			blks += vs->vol[vd]->nblk;
+			reserve += vs->vol[vd]->reserve;
+		}
+	}
+	buf->f_type = sb->s_magic;
+	buf->f_bsize = vs->blk_size;
+	buf->f_blocks = blks;
+	buf->f_bfree = vs->free;
+	buf->f_bavail = vs->free - min(vs->free, reserve);
+	/* Every free block has room for the cells of new files */
+	buf->f_ffree = buf->f_bavail * advfs5_cells_per_blk(vs->blk_size);
+	buf->f_files = set->files + buf->f_ffree;
+	buf->f_namelen = ADVFS5_NAME_MAX;
+	buf->f_fsid = u64_to_fsid(huge_encode_dev(set->dev));
+	return 0;
+}
+
+static int v5_show_options(struct seq_file *m, struct dentry *root)
+{
+	const struct v5_sb *vs = V5_SB(root->d_sb);
+
+	seq_show_option(m, "fileset", V5_I(d_inode(root))->set->name);
+	if (vs->norecovery)
+		seq_puts(m, ",norecovery");
+	if (vs->volume_paths)
+		seq_show_option(m, "volumes", vs->volume_paths);
+	return 0;
+}
+
+/* Nothing has a buffer after that, so that the devices can be closed */
+static void v5_put_buffers(struct v5_sb *vs)
+{
+	uint32_t vd;
+
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		if (vs->vol[vd]) {
+			brelse(vs->vol[vd]->fixed);
+			vs->vol[vd]->fixed = NULL;
+		}
+	}
+	if (vs->log_open)
+		advfs_log5_close(&vs->log);
+	vs->log_open = false;
+}
+
+static void v5_put_super(struct super_block *sb)
+{
+	v5_put_buffers(V5_SB(sb));
+}
+
+static const struct super_operations v5_sops = {
+	.alloc_inode	= advfs_v5_alloc_inode,
+	.free_inode	= advfs_v5_free_inode,
+	.evict_inode	= advfs_v5_evict_inode,
+	.put_super	= v5_put_super,
+	.statfs		= v5_statfs,
+	.show_options	= v5_show_options,
+};
+
+bool advfs_v5_sb(struct super_block *sb)
+{
+	return sb->s_op == &v5_sops;
+}
+
+static int v5_open_log(struct super_block *sb)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	int err;
+
+	if (vs->norecovery) {
+		advfs_warn(sb, "the journal is not replayed, files can be damaged or missing\n");
+		return 0;
+	}
+	err = advfs_log5_open(&vs->sbi, &vs->log, vs->uuid, vs->vol[1]->bdev ?
+	    &vs->sbi.vols[0] : NULL, ADVFS_R64(vs->hdr.log_blk) << vs->blk_bits,
+	    ADVFS_R64(vs->hdr.log_blk_cnt) << vs->blk_bits,
+	    ADVFS_R32(vs->hdr.align_size), vs->blk_size, true);
+	vs->log_open = !err;
+	if (err)
+		advfs_err(sb, "cannot replay the journal: %d. If the filesystem has more volumes, give all of them with volumes=. Mount with norecovery to read it without its last changes.\n",
+		    err);
+	return err;
+}
+
+int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
+{
+	const struct advfs_mount_opts *opts = fc->fs_private;
+	advfs5_cell_t *c = NULL;
+	struct inode *root;
+	struct v5_sb *vs;
+	advfs5_hdr_t h;
+	uint32_t vd;
+	int err;
+
+	/* With blocks of ADVFS_BH_SIZE, as the caller has set it */
+	err = v5_read_hdr(sb, sb->s_bdev, "the volume", &h);
+	if (err)
+		return err;
+
+	vs = kvzalloc(sizeof(*vs), GFP_KERNEL);
+	if (!vs)
+		return -ENOMEM;
+	/* From here on advfs_v5_kill_sb() frees everything */
+	sb->s_fs_info = &vs->sbi;
+	sb->s_op = &v5_sops;
+	vs->sbi.sb = sb;
+	init_rwsem(&vs->sbi.bdev_sem);
+	mutex_init(&vs->lock);
+	INIT_LIST_HEAD(&vs->sets);
+	memcpy(vs->uuid, h.meta_uuid, sizeof(vs->uuid));
+	vs->blk_bits = advfs5_hdr_blk_bits(&h);
+	vs->blk_size = 1U << vs->blk_bits;
+	vs->norecovery = opts->norecovery;
+	vs->sbi.vols = kvcalloc(ADVFS5_MAX_VD, sizeof(*vs->sbi.vols),
+	    GFP_KERNEL);
+	if (!vs->sbi.vols)
+		return -ENOMEM;
+
+	if (!sb_set_blocksize(sb, vs->blk_size)) {
+		if (vs->blk_size > PAGE_SIZE)
+			advfs_err(sb, "the filesystem has blocks of %u bytes, and this kernel can only use up to %lu\n",
+			    vs->blk_size, PAGE_SIZE);
+		else
+			advfs_err(sb, "the filesystem has blocks of %u bytes, and the device does not support that\n",
+			    vs->blk_size);
+		return -EINVAL;
+	}
+	sb->s_magic = MSFS_MAGIC;
+	sb->s_xattr = advfs_v5_xattr_handlers;
+	if (!sb_rdonly(sb))
+		advfs_warn(sb, "this module cannot write version 5 yet, mounting read-only\n");
+	sb->s_flags |= SB_RDONLY | SB_POSIXACL;
+	sb->s_time_gran = 1;
+	sb->s_time_min = S64_MIN;
+	sb->s_time_max = S64_MAX;
+	sb->s_maxbytes = MAX_LFS_FILESIZE;
+
+	err = v5_add_volume(sb, sb->s_bdev, NULL, "the volume", &h);
+	if (!err && opts->volume_paths) {
+		vs->volume_paths = kstrdup(opts->volume_paths, GFP_KERNEL);
+		err = vs->volume_paths ?
+		    v5_add_volumes(sb, opts->volume_paths) : -ENOMEM;
+	}
+	if (err)
+		return err;
+	/* It decides for all volumes, and has the log and their table */
+	if (!vs->vol[1]) {
+		advfs_err(sb, "volume 1 is missing, give all volumes, the others than the first with volumes=\n");
+		return -EINVAL;
+	}
+	if (advfs5_hdr_access(&vs->hdr, !vs->norecovery) == ADVFS5_REFUSE) {
+		advfs_err(sb, "the filesystem has features that this module does not know: 0x%llx, in the journal: 0x%llx\n",
+		    ADVFS_R64(vs->hdr.incompat) & ~ADVFS5_INCOMPAT_KNOWN,
+		    ADVFS_R64(vs->hdr.log_incompat) &
+		    ~ADVFS5_LOG_INCOMPAT_KNOWN);
+		return -EINVAL;
+	}
+
+	err = v5_open_log(sb);
+	if (err)
+		return err;
+	c = kmalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	err = v5_load_volume(sb, 1, c);
+	if (!err)
+		err = v5_check_volumes(sb, c);
+	for (vd = 2; vd <= ADVFS5_MAX_VD && !err; vd++)
+		if (vs->vol[vd])
+			err = v5_load_volume(sb, vd, c);
+	if (!err)
+		err = v5_fixed_cell(sb, 1, ADVFS5_FIXED_FILESETS, c);
+	if (!err) {
+		const advfs5_file_t *f = advfs5_cellrec_find(c,
+		    ADVFS5_CR_FILE);
+
+		vs->set_blks = ADVFS_R64(f->size) >> vs->blk_bits;
+		err = advfs_v5_map_init(&vs->set_dir, c);
+	}
+	kfree(c);
+	if (err)
+		return err;
+
+	root = v5_root(sb, opts->fileset);
+	if (IS_ERR(root))
+		return PTR_ERR(root);
+	sb->s_root = d_make_root(root);
+	if (!sb->s_root)
+		return -ENOMEM;
+	advfs_info(sb, "version 5, %u volumes, blocks of %u bytes, read-only\n",
+	    vs->vol_count, vs->blk_size);
+	return 0;
+}
+
+void advfs_v5_kill_sb(struct super_block *sb)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct v5_set *set, *next;
+	uint32_t vd;
+
+	/* Else v5_put_super() does it, after the last inode */
+	if (!sb->s_root)
+		v5_put_buffers(vs);
+	kill_block_super(sb);
+	list_for_each_entry_safe(set, next, &vs->sets, list)
+		v5_free_set(set);
+	advfs_v5_map_free(&vs->set_dir);
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		struct v5_vol *vol = vs->vol[vd];
+
+		if (!vol)
+			continue;
+		advfs_v5_map_free(&vol->cells);
+		advfs_v5_map_free(&vol->summary);
+		if (vol->file)
+			advfs_close_volume(sb, vol->file);
+		kfree(vol);
+	}
+	kfree(vs->volume_paths);
+	kvfree(vs->sbi.vols);
+	kvfree(vs);
+}
