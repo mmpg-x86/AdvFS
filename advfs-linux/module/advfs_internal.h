@@ -363,6 +363,7 @@ struct advfs_mount_opts {
 	bool quota_set;
 	bool filled;			/* advfs_fill_super() was called */
 	int	format;			/* what the user says it is, 0: nothing */
+	bool experimental;		/* Tru64 volumes of version 1 */
 };
 
 struct advfs_sb_info {
