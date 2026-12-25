@@ -7,7 +7,8 @@
 LIB=	advfs
 
 SRCS=	advfs_bmt.c advfs_extents.c advfs5_hdr.c advfs5_blk.c advfs5_crc.c \
-	advfs5_log.c advfs5_run.c advfs5_cell.c advfs5_folder.c advfs5_tree.c
+	advfs5_log.c advfs5_run.c advfs5_cell.c advfs5_folder.c advfs5_tree.c \
+	advfs5_map.c
 
 INCS=	include/advfs_bmt.h \
 	include/advfs_extents.h \
@@ -18,7 +19,7 @@ INCS=	include/advfs_bmt.h \
 	include/advfs5_run.h \
 	include/advfs5_cell.h \
 	include/advfs5_folder.h \
-	include/advfs5_tree.h
+	include/advfs5_tree.h include/advfs5_map.h
 
 INCSDIR= /usr/include/advfs
 
