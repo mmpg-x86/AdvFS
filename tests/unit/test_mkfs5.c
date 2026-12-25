@@ -2128,8 +2128,56 @@ show(void)
 /* fsck                                                               */
 /* ------------------------------------------------------------------ */
 
+/* A volume that is mounted read-only can be repaired, and then become writable.
+ * The kernel notices it only by these: the header, the generation and the epoch
+ * of the anchor, and the last segment of the log. */
+struct mark {
+	uint8_t		 hdr[4096];
+	uint64_t	 generation, epoch, last;
+};
+
+static void
+get_mark(struct mark *m)
+{
+	advfs5_jrnl_t j;
+	advfs5_dev_t v;
+
+	memset(m, 0, sizeof(*m));
+	CHECK(pread(fd, m->hdr, sizeof(m->hdr), (off_t)ADVFS5_HDR_POS) ==
+	    (ssize_t)sizeof(m->hdr));
+	if (advfs5_vol_open(&v, path, false) == ADVFS_E_OK && v.h != NULL &&
+	    advfs5_jrnl_load(&j, &v, 1) == ADVFS_E_OK) {
+		m->generation = j.scan.anchor.generation;
+		m->epoch = j.scan.anchor.epoch;
+		m->last = j.scan.last.seq;
+		advfs5_jrnl_free(&j);
+	}
+	advfs5_vol_close(&v);
+}
+
+/* A run that repairs something has to leave another mark, unless only the copies
+ * of the header were written, which the kernel does not use */
+static void
+fsck_as(int line, const char *args, int want, const char *text, bool copies)
+{
+	struct mark old, now;
+	int rc;
+
+	get_mark(&old);
+	rc = run(FSCK_PATH, args, "");
+	expect(line, rc, want, text);
+	get_mark(&now);
+	if (rc != 1 || (memcmp(&old, &now, sizeof(old)) != 0) == !copies)
+		return;
+	printf("FAIL: line %d: the header and the log are %s\n", line,
+	    copies ? "not as before" : "as before the repair");
+	nfail++;
+}
+
 #define FSCK(args, want, text)						\
-	expect(__LINE__, run(FSCK_PATH, args, ""), want, text)
+	fsck_as(__LINE__, args, want, text, false)
+#define COPIES(args, want, text)					\
+	fsck_as(__LINE__, args, want, text, true)
 
 /* Leave this new contents of a block in the log, as before an unmount.  It
  * is the next epoch, and the numbers go on. */
@@ -2483,10 +2531,10 @@ fsck(void)
 	spoil(ADVFS5_HDR_NEAR_POS);
 	FSCK("-n", 0, "[OLD]  ");
 	CHECK(strstr(out, "near copy at byte 196608: wrong checksum") != NULL);
-	FSCK("-p", 1, "CLEAN: repaired\n");
+	COPIES("-p", 1, "CLEAN: repaired\n");
 	spoil(ADVFS5_HDR_NEAR_POS);
 	spoil(far_pos);
-	FSCK("-y", 1, "CLEAN: repaired\n");
+	COPIES("-y", 1, "CLEAN: repaired\n");
 	FSCK("-n", 0, "CLEAN\n");
 	CHECK(strstr(out, "[OLD]") == NULL);
 
@@ -2630,7 +2678,9 @@ fsck(void)
 			break;
 		CHECK(rc == 99);
 		FSCK("-n", 0, "CLEAN\n");
-		FSCK("-p", 1, "CLEAN: repaired\n");
+		/* Only the copies, or also the log */
+		expect(__LINE__, run(FSCK_PATH, "-p", ""), 1,
+		    "CLEAN: repaired\n");
 		CHECK(memcmp(on_disk(), "again", 5) == 0);
 		log_tiny("other");
 		FSCK("-p", 0, "CLEAN\n");
@@ -2723,7 +2773,7 @@ fsck(void)
 	keep(bad, false);
 	refused(__LINE__, "-y", 8, "nothing was changed", bad);
 	CHECK(pwrite(fd, &first, 1, (off_t)ADVFS5_HDR_POS + 20) == 1);
-	FSCK("-p", 1, "CLEAN: repaired\n");
+	COPIES("-p", 1, "CLEAN: repaired\n");
 	keep(mem, true);
 	good(__LINE__);
 	free(mem);
@@ -2886,6 +2936,42 @@ power_cut(int line, uint32_t n, const int to[2], int64_t fd1, const char *two,
 	}
 }
 
+/* An anchor with a new generation, or the header, has to be on the drive before
+ * fsck writes anything else but the log and the copies of the header.  Else the
+ * kernel could take a volume with a part of the repairs for the one it knows. */
+static void
+marked_first(int line, uint32_t n, int64_t fd1, uint64_t generation)
+{
+	const int64_t log = (int64_t)(ADVFS_R64(hdr.log_blk) * bs);
+	const int64_t end = log + (int64_t)(ADVFS_R64(hdr.log_blk_cnt) * bs);
+	const uint32_t anchor = ADVFS_W32(ADVFS5_ANCHOR_MAGIC);
+	const uint32_t copy = ADVFS_W32(ADVFS_MAGIC_V5);
+	bool any = false, safe = false, late = false;
+	const struct written *w;
+	const advfs5_anchor_t *a;
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		w = &wr[i];
+		a = (const void *)w->data;
+		if (w->off < 0) {
+			safe = safe || (any && w->fd == fd1);
+		} else if (w->fd == fd1 && (w->off == (int64_t)ADVFS5_HDR_POS ||
+		    (w->off >= log && w->off < end &&
+		    memcmp(w->data, &anchor, sizeof(anchor)) == 0 &&
+		    ADVFS_R64(a->generation) > generation))) {
+			any = true;
+		} else if ((w->fd != fd1 || w->off < log || w->off >= end) &&
+		    memcmp(w->data, &copy, sizeof(copy)) != 0) {
+			late = late || !safe;
+		}
+	}
+	if (!late && safe)
+		return;
+	printf("FAIL: line %d: a block was written before the anchor\n", line);
+	nfail++;
+}
+
 /*
  * A power cut can lose each sector that was written after the last flush of the
  * volume, or destroy it, and keep a later one.  fsck writes to copies of the
@@ -2900,10 +2986,12 @@ lost_writes(int line, const char *args, const char *tiny, const char *two,
 {
 	const int to[2] = { fd, fd2 };
 	char cmd[1024], copy[2][64], file[64];
+	struct mark old;
 	uint32_t i, k, n, nflush = 0;
 	int64_t fd1;
 	int rc;
 
+	get_mark(&old);
 	snprintf(copy[0], sizeof(copy[0]), "%s.copy", path);
 	snprintf(copy[1], sizeof(copy[1]), "%s.copy2", path);
 	snprintf(file, sizeof(file), "%s.trace", path);
@@ -2923,6 +3011,9 @@ lost_writes(int line, const char *args, const char *tiny, const char *two,
 	fd1 = wr[0].fd;
 	for (i = 0; i < n; i++)
 		fd1 = wr[i].fd < fd1 ? wr[i].fd : fd1;
+	/* No mount is made writable with a damaged log */
+	if (!log_gone)
+		marked_first(line, n, fd1, old.generation);
 	for (i = 0; i < n; i++) {
 		if (wr[i].off >= 0)
 			continue;
@@ -4006,6 +4097,13 @@ quotas(void)
 	}
 	CHECK(k > 5U && k < 200U);
 	good(__LINE__);
+	if (bs == 4096U) {
+		spoil_quotas();
+		mended = 6;
+		CHECK(lost_writes(__LINE__, "-p", NULL, "", -1) > 4U);
+		mended = 0;
+		keep(mem, true);
+	}
 	free(mem);
 	free(bad);
 }
@@ -4848,7 +4946,9 @@ two_volumes(uint32_t kib)
 	snprintf(args, sizeof(args), "%s.one", path);
 	CHECK(unlink(args) == 0);
 	CHECK(pwrite(fd2, "half", 4, (off_t)(bitmap * bs + 200U)) == 4);
+	hdr = one;
 	CHECK(lost_writes(__LINE__, "-p", NULL, two, fd2) > 8U);
+	hdr = two_hdr;
 	fd = fd2;
 
 	/* The bitmap of volume 2 moves to volume 1, and its old block is a
