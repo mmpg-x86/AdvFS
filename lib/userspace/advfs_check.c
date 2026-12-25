@@ -1558,6 +1558,14 @@ check_super(struct ck *ck)
 		}
 	}
 
+	/* A damaged root and volume table say nothing about other volumes */
+	if (rc != ADVFS_E_OK && volume_missing(ck) != 0) {
+		(void)prob(ck, NOFIX, "the domain root is damaged, and a volume "
+		    "of the domain was not given");
+		ck->res->missing_vol = true;
+		return;
+	}
+
 	/* The member table ends at the magic number at the latest */
 	vds = ADVFS_R32(dr.vd_count);
 	for (i = 0; i < ADVFS_MAX_VDI && member_get(buf, i, &vm); i++) {
@@ -1624,14 +1632,14 @@ check_super(struct ck *ck)
 			    sizeof(vm));
 			changed = true;
 		}
-	} else if (rc == ADVFS_E_OK && vds > members) {
+	} else if (vds > members && rc == ADVFS_E_OK) {
 		/* The number has a checksum, so the entry must be gone */
 		(void)prob(ck, NOFIX, "the domain has %u volumes, but only %u "
 		    "are in the volume table", vds, members);
 		ck->res->missing_vol = true;
 	} else if (vds != members && !kept &&
-	    prob(ck, SAFE, "domain root: %u volumes, but %u in the table",
-	    vds, members)) {
+	    prob(ck, vds > members ? RISK : SAFE, "domain root: %u volumes, "
+	    "but %u in the table", vds, members)) {
 		dr.vd_count = ADVFS_W32(members);
 		bad = true;
 	}

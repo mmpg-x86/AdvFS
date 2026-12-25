@@ -532,7 +532,7 @@ test_no_root(void)
 	advfs_extent_rec_t *xr;
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
-	char cmd[160];
+	char cmd[400];
 	uint32_t i;
 
 	printf("== without the domain root\n");
@@ -627,6 +627,26 @@ test_no_root(void)
 	CHECK(fsck("-y u.img") == 8);
 	CHECK(strstr(out, "the domain has 2 volumes, but only 1") != NULL);
 	CHECK(sh("cmp u.img w.img") == 0);
+
+	/* The same with a wrong checksum: the number of volumes is not made
+	 * smaller, and one that is too small is not taken for right */
+	snprintf(cmd + strlen(cmd), sizeof(cmd) - strlen(cmd), " && "
+	    "printf X | dd of=u.img bs=1 seek=%zu conv=notrunc",
+	    MSFS_FAKE_SB_BLK * (size_t)ADVFS_PGSZ +
+	    offsetof(advfs_domain_root_t, domain_uuid));
+	for (i = 0; i < 2U; i++) {
+		CHECK(sh("cp v.img u.img") == 0 && sh(cmd) == 0);
+		CHECK(sh("cp u.img w.img") == 0);
+		CHECK(fsck("-y u.img") == 8);
+		CHECK(strstr(out, "wrong checksum") != NULL);
+		CHECK(strstr(out, "a volume of the domain was not given") !=
+		    NULL);
+		CHECK(sh("cmp u.img w.img") == 0);
+		snprintf(cmd + strlen(cmd), sizeof(cmd) - strlen(cmd), " && "
+		    "printf '\\001' | dd of=u.img bs=1 seek=%zu conv=notrunc",
+		    MSFS_FAKE_SB_BLK * (size_t)ADVFS_PGSZ +
+		    offsetof(advfs_domain_root_t, vd_count));
+	}
 
 	/* No tag tells of it, only the map of a file that also has attributes
 	 * here, on a page with a damaged header */
