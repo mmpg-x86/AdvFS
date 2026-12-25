@@ -99,6 +99,16 @@ best(bool same)
 	return hs.best;
 }
 
+/* Whether they contradict each other, and which one is right is clear */
+static bool
+agree(bool conflict, bool clear)
+{
+	advfs5_hdrs_t hs;
+
+	return advfs5_hdrs_read(fd, SIZE, &hs) && hs.conflict == conflict &&
+	    (!conflict || advfs5_hdrs_clear(&hs) == clear);
+}
+
 int
 main(void)
 {
@@ -123,13 +133,50 @@ main(void)
 
 	/* A change that was interrupted: far copy, near copy, header */
 	put(FAR_POS, 8, 1);
-	CHECK(best(false) == ADVFS5_COPY_MAIN);
+	CHECK(best(false) == ADVFS5_COPY_FAR);
+	CHECK(agree(false, false));
 	wipe(ADVFS5_HDR_POS);
 	CHECK(best(false) == ADVFS5_COPY_FAR);
 	put(ADVFS5_HDR_POS, 7, 1);
 	put(ADVFS5_HDR_NEAR_POS, 8, 1);
-	CHECK(best(false) == ADVFS5_COPY_MAIN);
+	CHECK(best(false) == ADVFS5_COPY_NEAR);
+	CHECK(agree(false, false));
 	put(ADVFS5_HDR_POS, 8, 1);
+	CHECK(best(true) == ADVFS5_COPY_MAIN);
+	/* A copy from before the change */
+	put(FAR_POS, 7, 1);
+	CHECK(best(false) == ADVFS5_COPY_MAIN);
+	CHECK(agree(false, false));
+
+	/* No power cut leaves these.  Two against one is clear, but not against
+	 * a newer one. */
+	put(FAR_POS, 6, 1);
+	CHECK(best(false) == ADVFS5_COPY_MAIN);
+	CHECK(agree(true, true));
+	put(FAR_POS, 10, 1);
+	CHECK(best(false) == ADVFS5_COPY_MAIN);
+	CHECK(agree(true, false));
+	put(FAR_POS, 8, 1);
+	put(ADVFS5_HDR_NEAR_POS, 6, 1);
+	CHECK(agree(true, true));
+	put(ADVFS5_HDR_POS, 6, 1);
+	put(ADVFS5_HDR_NEAR_POS, 8, 1);
+	CHECK(best(false) == ADVFS5_COPY_MAIN);
+	CHECK(agree(true, false));
+	/* The same generation with something else in it */
+	put(ADVFS5_HDR_POS, 8, 1);
+	put_far(ADVFS5_HDR_NEAR_POS, 8, 1, 0);
+	CHECK(best(false) == ADVFS5_COPY_MAIN);
+	CHECK(agree(true, true));
+	put(FAR_POS, 7, 1);
+	CHECK(agree(true, false));
+	/* Each is newer by one than the one before it */
+	put(ADVFS5_HDR_NEAR_POS, 9, 1);
+	put(FAR_POS, 10, 1);
+	CHECK(best(false) == ADVFS5_COPY_FAR);
+	CHECK(agree(true, false));
+	put(FAR_POS, 8, 1);
+	put(ADVFS5_HDR_NEAR_POS, 8, 1);
 	CHECK(best(true) == ADVFS5_COPY_MAIN);
 
 	/* One copy after the other is lost, and the last one is found although

@@ -72,9 +72,13 @@ cmd_verify(const advfs5_dev_t *v, uint32_t nvol)
 	int rc;
 
 	for (i = 0; i < nvol; i++) {
-		if (v[i].hdrs.best != ADVFS5_COPY_MAIN) {
+		if (v[i].hdrs.lost) {
 			printf("[ERR]  %s: the header is damaged, and one of "
 			    "its copies was used\n", v[i].path);
+			nerr++;
+		} else if (v[i].hdrs.conflict) {
+			printf("[ERR]  %s: the header and its copies "
+			    "contradict each other\n", v[i].path);
 			nerr++;
 		} else if (!advfs5_hdrs_same(&v[i].hdrs)) {
 			printf("[OLD]  %s: the copies of the header are not "

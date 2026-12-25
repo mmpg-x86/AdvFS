@@ -553,9 +553,11 @@ refuse(const advfs5_jrnl_t *j, bool lost)
 		v = j->vol[vd];
 		if (v == NULL)
 			continue;
-		if (v->hdrs.best != ADVFS5_COPY_MAIN &&
+		if ((v->hdrs.lost || v->hdrs.conflict) &&
 		    !(lost && advfs5_vol_lost(v)))
-			return "the header of a volume is damaged";
+			return v->hdrs.lost ? "the header of a volume is "
+			    "damaged" : "the copies of a header contradict "
+			    "each other";
 		if (v->hdrs.cut)
 			return "a volume is larger than its device";
 	}

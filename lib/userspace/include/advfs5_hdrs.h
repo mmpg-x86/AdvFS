@@ -29,6 +29,8 @@ typedef struct advfs5_copy {
 	int		 err;		/* errno, if it could not be read */
 	enum advfs5_hdr_state state;
 	bool		 other;		/* good, but of another file system */
+	bool		 conflict;	/* good, and contradicts the one that
+					 * counts: no power cut leaves that */
 	/* The first block of the metadata that it leads to, and the copy of
 	 * that block, if state is OK */
 	struct {
@@ -41,6 +43,9 @@ typedef struct advfs5_copy {
 typedef struct advfs5_hdrs {
 	advfs5_copy_t	 copy[ADVFS5_COPIES];
 	int		 best;		/* the one that counts, or -1 */
+	bool		 lost;		/* the main one is not good, so that is
+					 * a copy */
+	bool		 conflict;	/* one of them contradicts it */
 	bool		 unsure;	/* that is a copy, and its metadata is
 					 * damaged or not its own: good enough
 					 * to look at, but not for a repair */
@@ -50,10 +55,11 @@ typedef struct advfs5_hdrs {
 
 /*
  * Read the header and both copies of the open device or image fd, which has
- * size bytes.  The header counts if it is good, and else the newest copy that
- * leads to metadata of its own: the first block of it or the copy of that one.
- * If the first two places are damaged, the far copy is looked for in the last
- * whole 64 KiB.  True if there is a good one.
+ * size bytes.  If the header is good it counts, or a copy that is newer by one
+ * generation: then a change of it was interrupted.  Else it is the newest copy
+ * that leads to metadata of its own: the first block of it or the copy of that
+ * one.  If the first two places are damaged, the far copy is looked for in the
+ * last whole 64 KiB.  True if there is a good one.
  */
 bool advfs5_hdrs_read(int fd, uint64_t size, advfs5_hdrs_t *hs);
 
@@ -70,6 +76,12 @@ bool advfs5_hdrs_equal(const advfs5_hdrs_t *hs, int n);
 
 /* Whether each place that should have the header has a copy equal to it */
 bool advfs5_hdrs_same(const advfs5_hdrs_t *hs);
+
+/*
+ * Whether a conflict has a clear answer: two places are equal, and the third
+ * one is not newer.  A drive that lost some writes can leave that.
+ */
+bool advfs5_hdrs_clear(const advfs5_hdrs_t *hs);
 
 /* Whether a volume has version 5 */
 enum advfs5_kind {

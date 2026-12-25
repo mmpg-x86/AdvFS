@@ -38,11 +38,16 @@ headers(const advfs5_dev_t *v, bool *differ)
 	const char *why = NULL;
 	uint32_t nerr = 0;
 
-	if (v->hdrs.best != ADVFS5_COPY_MAIN) {
-		printf("[ERR]  %s: the header is damaged, and one of its "
-		    "copies was used\n", v->path);
+	if (v->hdrs.lost || v->hdrs.conflict) {
+		printf("[ERR]  %s: %s\n", v->path, v->hdrs.lost ?
+		    "the header is damaged, and one of its copies was used" :
+		    "the header and its copies contradict each other");
 		why = advfs5_vol_no_restore(v);
 		nerr++;
+	} else if (v->hdrs.best != ADVFS5_COPY_MAIN) {
+		printf("[OLD]  %s: a change of the header was interrupted, and "
+		    "a copy has it already\n", v->path);
+		*differ = true;
 	} else if (!advfs5_hdrs_same(&v->hdrs)) {
 		printf("[OLD]  %s: the copies of the header are not equal to "
 		    "it\n", v->path);
@@ -308,7 +313,7 @@ static int
 pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
     bool *more)
 {
-	bool differ, any = false, names;
+	bool differ, any = false, lost = false, names;
 	uint64_t cells;
 	advfs5_check_res_t r;
 	advfs5_fix_t fix;
@@ -321,6 +326,7 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 		nerr += headers(&v[i], &differ);
 		any = any || differ;
 		nlost += advfs5_vol_lost(&v[i]);
+		lost = lost || v[i].hdrs.lost;
 	}
 	rc = advfs5_check_fix(v, n, stdout, &r, mode != M_CHECK ? &fix : NULL);
 	/* No header is written if the filesystem as a whole forbids it */
@@ -380,7 +386,7 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 	advfs5_fix_free(&fix);
 	if (ret != EX_CLEAN)
 		return ret;
-	if (nlost > r.cut)
+	if (lost)
 		printf("The header was written again from a copy.\n");
 	if (r.cut)
 		printf("A new log was made.  All that could be replayed was "

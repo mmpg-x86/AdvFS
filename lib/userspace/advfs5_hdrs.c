@@ -92,8 +92,7 @@ copy_read(int fd, uint64_t pos, advfs5_copy_t *c)
 static bool
 good(const advfs5_copy_t *c)
 {
-	return c->pos != 0 && c->err == 0 && c->state == ADVFS5_HDR_OK &&
-	    !c->other;
+	return c->pos != 0 && c->err == 0 && c->state == ADVFS5_HDR_OK;
 }
 
 static bool
@@ -116,41 +115,58 @@ same_fs(const advfs5_hdr_t *a, const advfs5_hdr_t *b)
 	    a->vd_index == b->vd_index;
 }
 
+/* Which copy counts without the header: the newest one that leads to metadata of
+ * its own.  An older file system can have left its far copy near the end of the
+ * device.  If nothing else tells which one is right, that is the one nearer to
+ * the start. */
+static bool
+better_copy(const advfs5_copy_t *c, const advfs5_copy_t *b)
+{
+	if (meta_good(c) != meta_good(b))
+		return meta_good(c);
+	return same_fs(&c->h, &b->h) && ADVFS_R64(c->h.generation) >
+	    ADVFS_R64(b->h.generation);
+}
+
 /*
- * A good header decides, also if a copy is newer: then a change was interrupted
- * before it got there.  Without it the newest copy counts that leads to
- * metadata of its own.  An older file system can have left its far copy near
- * the end of the device.  If nothing else tells which one is right, that is the
- * one nearer to the start.
+ * A good header decides, but for a copy that is newer by one generation: then
+ * a change was interrupted before it got to the header.  The kernel module does
+ * the same, in the same order.
  */
 static void
 choose(advfs5_hdrs_t *hs)
 {
 	const advfs5_copy_t *b;
 	advfs5_copy_t *c;
+	enum advfs5_hdr_order order;
 	int i;
 
 	hs->best = -1;
+	hs->lost = !good(&hs->copy[ADVFS5_COPY_MAIN]);
+	hs->conflict = false;
 	for (i = 0; i < ADVFS5_COPIES; i++) {
 		c = &hs->copy[i];
-		c->other = false;
 		if (!good(c))
 			continue;
 		b = hs->best < 0 ? NULL : &hs->copy[hs->best];
-		if (b == NULL || (hs->best != ADVFS5_COPY_MAIN &&
-		    (meta_good(c) != meta_good(b) ? meta_good(c) :
-		    same_fs(&c->h, &b->h) && ADVFS_R64(c->h.generation) >
-		    ADVFS_R64(b->h.generation))))
+		if (b == NULL || (hs->lost ? better_copy(c, b) :
+		    advfs5_hdr_compare(&b->h, &c->h) == ADVFS5_HDR_NEWER))
 			hs->best = i;
 	}
 	if (hs->best < 0)
 		return;
 	b = &hs->copy[hs->best];
-	hs->unsure = hs->best != ADVFS5_COPY_MAIN && !meta_good(b);
+	hs->unsure = hs->lost && !meta_good(b);
 	for (i = 0; i < ADVFS5_COPIES; i++) {
 		c = &hs->copy[i];
-		if (good(c))
-			c->other = !same_fs(&c->h, &b->h);
+		c->other = c->conflict = false;
+		if (!good(c) || i == hs->best)
+			continue;
+		order = advfs5_hdr_compare(&b->h, &c->h);
+		c->other = order == ADVFS5_HDR_OTHER;
+		c->conflict = order == ADVFS5_HDR_CONFLICT ||
+		    order == ADVFS5_HDR_NEWER;
+		hs->conflict = hs->conflict || c->conflict;
 	}
 }
 
@@ -325,7 +341,7 @@ same_hdr(const advfs5_hdr_t *a, const advfs5_hdr_t *b)
 bool
 advfs5_hdrs_equal(const advfs5_hdrs_t *hs, int n)
 {
-	return hs->best >= 0 && good(&hs->copy[n]) &&
+	return hs->best >= 0 && good(&hs->copy[n]) && !hs->copy[n].other &&
 	    same_hdr(&hs->copy[n].h, &hs->copy[hs->best].h);
 }
 
@@ -342,6 +358,24 @@ advfs5_hdrs_same(const advfs5_hdrs_t *hs)
 			return false;
 	}
 	return true;
+}
+
+bool
+advfs5_hdrs_clear(const advfs5_hdrs_t *hs)
+{
+	uint64_t gen;
+	int i, nsame = 0;
+
+	if (hs->best < 0)
+		return false;
+	gen = ADVFS_R64(hs->copy[hs->best].h.generation);
+	for (i = 0; i < ADVFS5_COPIES; i++) {
+		nsame += advfs5_hdrs_equal(hs, i);
+		if (hs->copy[i].conflict &&
+		    ADVFS_R64(hs->copy[i].h.generation) > gen)
+			return false;
+	}
+	return nsame >= 2;
 }
 
 /* What a damaged header still says about its age, if it looks like ours */
@@ -365,11 +399,13 @@ advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out)
 		"header", "near copy", "far copy"
 	};
 	const advfs5_copy_t *c;
-	uint64_t gen, used = 0;
+	uint64_t gen, used = 0, first = UINT64_MAX;
 	int i, k;
 
 	if (hs->best >= 0)
 		used = ADVFS_R64(hs->copy[hs->best].h.generation);
+	if (!hs->lost)
+		first = ADVFS_R64(hs->copy[ADVFS5_COPY_MAIN].h.generation);
 	for (i = 0; i < ADVFS5_COPIES; i++) {
 		c = &hs->copy[i];
 		gen = ADVFS_R64(c->h.generation);
@@ -390,11 +426,11 @@ advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out)
 			fprintf(out, "of another file system\n");
 		else
 			fprintf(out, "generation %" PRIu64 "%s", gen,
-			    i == hs->best ? ", used" : gen < used ? ", old" :
-			    gen > used ? ", of a change that was interrupted" :
-			    same_hdr(&c->h, &hs->copy[hs->best].h) ? "" :
-			    ", not equal to the one that is used");
-		for (k = 0; good(c) && k < 2; k++) {
+			    i == hs->best ? gen > first ? ", used, of a change "
+			    "that was interrupted" : ", used" : c->conflict ?
+			    ", contradicts the one that is used" : gen < used ?
+			    ", from before the last change" : "");
+		for (k = 0; good(c) && !c->other && k < 2; k++) {
 			if (!block_good(c, k))
 				fprintf(out, ", its metadata%s: %s",
 				    k == 0 ? "" : " (copy)",
@@ -402,7 +438,7 @@ advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out)
 				    strerror(c->meta[k].err) :
 				    advfs5_blk_strstate(c->meta[k].state));
 		}
-		if (good(c))
+		if (good(c) && !c->other)
 			fprintf(out, "\n");
 	}
 }

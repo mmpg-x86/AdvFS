@@ -58,20 +58,22 @@ int advfs5_vol_write(const advfs5_dev_t *v, uint64_t pos, const void *buf,
     size_t len);
 int advfs5_vol_flush(const advfs5_dev_t *v);
 
-/* Whether the header is lost, but a copy is certain enough to write it again */
+/* Whether the header is lost, or a copy contradicts it, and the others are
+ * certain enough to write it again */
 bool advfs5_vol_lost(const advfs5_dev_t *v);
 
-/* Why the lost header cannot be written again, or NULL */
+/* Why such a header cannot be written again, or NULL */
 const char *advfs5_vol_no_restore(const advfs5_dev_t *v);
 
 /*
- * Write the lost header again.  *v then uses it.  The check of the filesystem
+ * Write such a header again.  *v then uses it.  The check of the filesystem
  * must have passed with the copy, as the module trusts the header more.
  */
 int advfs5_vol_restore(advfs5_dev_t *v);
 
-/* Make the copies of the header equal to it.  Only if that is a good one, and
- * after a replay of the log. */
+/* Make the header and its copies equal, also after a change that was
+ * interrupted.  Only if the header is a good one, and after a replay of the
+ * log. */
 int advfs5_vol_copies(const advfs5_dev_t *v);
 
 /* Read the header and its copies again */

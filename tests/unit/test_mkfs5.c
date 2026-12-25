@@ -2623,6 +2623,140 @@ refused(int line, const char *args, int want, const char *text,
 	refused_by(line, FSCK_PATH, args, want, text, mem);
 }
 
+/* A change of the header that a power cut interrupted, at each step.  It is no
+ * damage, and the change is there after it. */
+static void
+hdr_change(const advfs5_hdr_t *old)
+{
+	const uint64_t far_pos = ADVFS_R64(old->far_pos);
+	const uint64_t pos[] = { far_pos, ADVFS5_HDR_NEAR_POS,
+	    ADVFS5_HDR_POS };
+	const advfs5_hdr_t was = hdr;
+	advfs5_hdr_t new = *old, h;
+	uint32_t i, k;
+
+	put_hdrs(old, false);
+	put_hdr_at(old, ADVFS5_HDR_NEAR_POS);
+	if (far_pos != 0)
+		put_hdr_at(old, far_pos);
+	new.generation = ADVFS_W64(ADVFS_R64(old->generation) + 1U);
+	memset(new.uuid, 7, sizeof(new.uuid));
+	/* Each set of places can have it */
+	for (k = 1; k < 7U; k++) {
+		if (far_pos == 0 && ((k & 1U) != 0 || k == 6U))
+			continue;
+		for (i = 0; i < 3U; i++) {
+			if (pos[i] != 0)
+				put_hdr_at(k >> i & 1U ? &new : old, pos[i]);
+		}
+		expect(__LINE__, run(FSCK_PATH, "-n", ""), 0, "[OLD]");
+		CHECK(strstr(out, "blocks in use\nCLEAN\n") != NULL);
+		CHECK((strstr(out, "a change of the header was interrupted") !=
+		    NULL) == (k < 4U));
+		expect(__LINE__, run(ADVFSDB_PATH, "", "verify"), 0,
+		    "verify: OK");
+		expect(__LINE__, run(FSCK_PATH, "-p", ""), 1,
+		    "The copies of the header were written again.\n");
+		for (i = 0; i < 3U; i++) {
+			if (pos[i] == 0)
+				continue;
+			CHECK(pread(fd, &h, sizeof(h), (off_t)pos[i]) ==
+			    (ssize_t)sizeof(h));
+			hdr = new;
+			hdr.pos = ADVFS_W64(pos[i]);
+			advfs5_hdr_seal(&hdr);
+			CHECK(memcmp(&h, &hdr, sizeof(h)) == 0);
+		}
+		hdr = was;
+		expect(__LINE__, run(FSCK_PATH, "-n", ""), 0,
+		    "blocks in use\nCLEAN\n");
+		CHECK(strstr(out, "[OLD]") == NULL);
+	}
+	put_hdrs(&was, false);
+	put_hdr_at(&was, ADVFS5_HDR_NEAR_POS);
+	if (ADVFS_R64(was.far_pos) != 0)
+		put_hdr_at(&was, ADVFS_R64(was.far_pos));
+}
+
+/* No power cut leaves these */
+static void
+hdr_conflict(uint8_t *mem)
+{
+	const uint64_t far_pos = ADVFS_R64(hdr.far_pos);
+	advfs5_hdr_t h = hdr;
+	uint32_t i;
+
+	/* Two against one that is older, or as old */
+	for (i = 0; i < 2U; i++) {
+		h = hdr;
+		h.generation = ADVFS_W64(9ULL);
+		put_hdrs(&h, true);
+		h.generation = ADVFS_W64(i == 0 ? 3ULL : 9ULL);
+		h.uuid[2] ^= 1;
+		put_hdr_at(&h, i == 0 ? far_pos : ADVFS5_HDR_NEAR_POS);
+		keep(mem, false);
+		refused(__LINE__, "-n", 4, "contradict each other", mem);
+		refused(__LINE__, "-p", 4, "nothing was written", mem);
+		expect(__LINE__, run(FSCK_PATH, "-y", ""), 1,
+		    "CLEAN: repaired\n");
+		FSCK("-n", 0, "CLEAN\n");
+		CHECK(strstr(out, "[OLD]") == NULL);
+	}
+	/* The odd one is newer, or all are different */
+	for (i = 0; i < 2U; i++) {
+		put_hdrs(&hdr, true);
+		h = hdr;
+		h.generation = ADVFS_W64(9ULL);
+		put_hdr_at(&h, far_pos);
+		h.generation = ADVFS_W64(5ULL);
+		if (i == 1U)
+			put_hdr_at(&h, ADVFS5_HDR_NEAR_POS);
+		keep(mem, false);
+		refused(__LINE__, "-n", 4, "contradict each other", mem);
+		refused(__LINE__, "-y", 4, "nothing tells which one", mem);
+		CHECK(pread(fd, &h, sizeof(h), (off_t)far_pos) ==
+		    (ssize_t)sizeof(h) && ADVFS_R64(h.generation) == 9U);
+		same_header();
+	}
+	/* Without the header there is no mount at all */
+	spoil(ADVFS5_HDR_POS);
+	refused(__LINE__, "-y", 4, "the copies contradict each other", mem);
+	CHECK(strstr(out, "read-only mount") == NULL);
+	put_hdrs(&hdr, true);
+}
+
+/* All of that, also without a place for the far copy, as after an upgrade */
+static void
+hdr_copies(void)
+{
+	const uint64_t far_pos = ADVFS_R64(hdr.far_pos);
+	uint8_t *mem = calloc(1, (size_t)(64U + NEW_BLKS + 1U) * bs);
+	advfs5_hdr_t h = hdr;
+	advfs5_dev_t v;
+
+	CHECK(mem != NULL && far_pos != 0);
+	if (mem == NULL)
+		return;
+	hdr_change(&hdr);
+	hdr_conflict(mem);
+	free(mem);
+
+	h.far_pos = 0;
+	put_hdrs(&h, false);
+	put_hdr_at(&h, ADVFS5_HDR_NEAR_POS);
+	/* The old far copy is no header any more, and its blocks are free */
+	FSCK("-p", 1, "Freed 1 areas");
+	hdr_change(&h);
+	put_hdrs(&h, false);
+	put_hdr_at(&h, ADVFS5_HDR_NEAR_POS);
+	spoil(ADVFS5_HDR_POS);
+	FSCK("-n", 4, "\"fsck_advfs -y\" writes the header again");
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK &&
+	    v.h->far_pos == 0 && !v.hdrs.lost && advfs5_hdrs_same(&v.hdrs));
+	advfs5_vol_close(&v);
+}
+
 static void
 fsck(void)
 {
@@ -4825,7 +4959,7 @@ headers(void)
 	put_hdrs(&h, true);
 	put_hdrs(&hdr, false);
 	CHECK(run(ADVFSDB_PATH, "", "header") == 1 &&
-	    strstr(out, "generation 1, not equal to the one") != NULL);
+	    strstr(out, "generation 1, contradicts the one") != NULL);
 	put_hdrs(&hdr, true);
 	CHECK(run(ADVFSDB_PATH, "", "header") == 0);
 	good(__LINE__);
@@ -5449,6 +5583,8 @@ main(void)
 		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
 		make_files();
 		trees();
+		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
+		hdr_copies();
 		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
 		make_files();
 		lost_names();

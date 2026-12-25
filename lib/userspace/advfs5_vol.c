@@ -241,6 +241,12 @@ advfs5_vol_no_restore(const advfs5_dev_t *v)
 		if (c->pos != 0 && c->state == ADVFS5_HDR_UNFINISHED)
 			return "an upgrade to version 5 has not finished";
 	}
+	if (v->hdrs.conflict && !advfs5_hdrs_clear(&v->hdrs))
+		return v->hdrs.lost ? "the copies contradict each other, and "
+		    "nothing tells which one is right" :
+		    "the places contradict each other, and nothing tells "
+		    "which one is right.  A read-only mount still works, to "
+		    "copy the files";
 	if (v->hdrs.unsure)
 		return "the metadata that the copy leads to is damaged";
 	if (v->hdrs.cut)
@@ -256,7 +262,7 @@ advfs5_vol_no_restore(const advfs5_dev_t *v)
 bool
 advfs5_vol_lost(const advfs5_dev_t *v)
 {
-	return v->h != NULL && v->hdrs.best != ADVFS5_COPY_MAIN &&
+	return v->h != NULL && (v->hdrs.lost || v->hdrs.conflict) &&
 	    advfs5_vol_no_restore(v) == NULL;
 }
 
@@ -267,32 +273,43 @@ advfs5_vol_restore(advfs5_dev_t *v)
 
 	if (!advfs5_vol_lost(v))
 		return ADVFS_E_CORRUPT;
-	rc = put_hdr(v, v->h, ADVFS5_HDR_POS);
-	if (rc == ADVFS_E_OK)
-		rc = advfs5_vol_reread(v);
+	if (v->hdrs.lost) {
+		rc = put_hdr(v, v->h, ADVFS5_HDR_POS);
+		if (rc == ADVFS_E_OK)
+			rc = advfs5_vol_reread(v);
+	} else {
+		rc = advfs5_vol_copies(v);
+		if (rc == ADVFS_E_OK)
+			rc = advfs5_vol_reread(v);
+	}
 	/* The drive did not keep it */
-	return rc == ADVFS_E_OK && v->hdrs.best != ADVFS5_COPY_MAIN ?
+	return rc == ADVFS_E_OK && (v->hdrs.lost || v->hdrs.conflict) ?
 	    ADVFS_E_IO : rc;
 }
 
 int
 advfs5_vol_copies(const advfs5_dev_t *v)
 {
-	/* Never both at a time, and none that is good already */
-	static const int order[2] = { ADVFS5_COPY_FAR, ADVFS5_COPY_NEAR };
+	/* One after the other, and none that is good already.  The header is the
+	 * last one: until then a copy can be newer than it. */
+	static const int order[ADVFS5_COPIES] = {
+		ADVFS5_COPY_FAR, ADVFS5_COPY_NEAR, ADVFS5_COPY_MAIN
+	};
 	uint64_t pos;
 	uint32_t i;
 	int rc;
 
-	if (v->h == NULL || v->hdrs.best != ADVFS5_COPY_MAIN || v->hdrs.cut)
+	if (v->h == NULL || v->hdrs.lost || v->hdrs.cut ||
+	    (v->hdrs.conflict && !advfs5_hdrs_clear(&v->hdrs)))
 		return ADVFS_E_CORRUPT;
 	/* One that was read as good can be only in the cache of the drive */
 	rc = advfs5_vol_flush(v);
 	if (rc != ADVFS_E_OK)
 		return rc;
-	for (i = 0; i < 2U; i++) {
+	for (i = 0; i < ADVFS5_COPIES; i++) {
 		pos = order[i] == ADVFS5_COPY_FAR ? ADVFS_R64(v->h->far_pos) :
-		    ADVFS5_HDR_NEAR_POS;
+		    order[i] == ADVFS5_COPY_NEAR ? ADVFS5_HDR_NEAR_POS :
+		    ADVFS5_HDR_POS;
 		/* There can be no place for the far one */
 		if (pos == 0 || advfs5_hdrs_equal(&v->hdrs, order[i]))
 			continue;
