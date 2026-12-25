@@ -22,11 +22,13 @@ Options come before the volume.
 |--------|---------|
 | `-r` | Replay the journal in memory first, as a mount would.  Without it, the commands show the disk as it is.  Not together with `--rw`. |
 | `-V volume` | Another volume of the domain.  Can be given several times. |
-| `-v index` | The volume that block numbers are on.  Default: 1. |
+| `-v index` | The volume that block numbers are on, from 1.  Default: 1.  `-v 0` is wrong usage. |
 | `--rw` | Allow commands that write. |
 
 A file is named by its path or by `#<tag>`.  Block numbers count blocks of
-8 KiB.  Numbers are decimal, or hex with `0x`.
+8 KiB.  Numbers are decimal, or hex with `0x`.  A volume of
+[format version 5](#volumes-of-version-5) has its own block size and only two
+commands.
 
 ## Commands
 
@@ -53,6 +55,7 @@ A file is named by its path or by `#<tag>`.  Block numbers count blocks of
 | `salvage <dir>` | Copy all files to a new or empty directory, as [`fsck_advfs -S`](fsck_advfs.md#copying-files-out) does. |
 | `repair tag <n> <field> <value>` | Set one attribute of a file.  Needs `--rw`. |
 | `poke <n> <offset> <hex>` | Write bytes into a block.  Needs `--rw`. |
+| `header` | [Version 5](#header): the header and its copies. |
 
 ## Examples
 
@@ -480,6 +483,102 @@ For this example the archive has 10 KiB, for an image of 64 MiB.  `tar -xzf`
 unpacks it as a sparse file again.  Say which tools made the image and whether
 `-n` was used.
 
+## Volumes of version 5
+
+[Format version 5](README.md#format-version-5) is shown by `header` and
+`block <n>`.  Nothing makes such volumes yet.  The examples are from an image
+made the way `tests/unit/test_vol5.c` makes one, with a far copy added.
+
+`advfsdb` treats a volume as one of version 5 if its first magic number at byte
+131072 is that of version 5.  It does the same if that number is neither this
+one nor the old one, and byte 196608 has a copy of a version 5 header that is
+not [a good one with the mark of an unfinished
+change](README.md#an-unfinished-change).  The command `header` reads any volume
+as one of version 5.
+
+- Every other command exits with 2.
+- `-r`, `-V` and `--rw` exit with 2.  This is so for `header` on any volume.
+- With `block`, a `-v` other than the number of the volume exits with 2.
+- If there is no good header, `block` exits with 2 and names `header`.
+- The volume is only read.  If it is in use, a warning says that what is shown
+  can be wrong.
+
+### header
+
+```
+$ advfsdb v5.img header
+header    at byte 131072: generation 7, used
+near copy at byte 196608: generation 7
+far copy  at byte 8323072: generation 7
+
+  layout         1
+  generation     7
+  uuid           b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf
+  metadata uuid  a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf
+  volume         1
+  block size     4096 bytes
+  blocks         2048
+  alignment      4096 bytes
+  device size    8388608 bytes
+  log            256 blocks at block 256
+  metadata at    64
+  features       0x0 incompatible, 0x0 read-only, 0x0 log
+  name hash      1 (SipHash-2-4)
+```
+
+The first three lines are the three places of the header.  The far copy is at a
+place that the header names.  If neither of the first two places is good, it is
+looked for in the last whole 64 KiB.  `far copy  none` means that there is no
+place for it.
+
+A line says what is wrong with its place, for example `wrong checksum`,
+`not a header of version 5` or `of an upgrade that has not finished`.  A good
+one shows its generation, and can add:
+
+| Text | Meaning |
+|------|---------|
+| `used` | The fields below are from this one. |
+| `old` | Its generation is lower than that of the one used. |
+| `of a change that was interrupted` | Its generation is higher than that of the one used. |
+| `its metadata: <what>` | The first block of the metadata that it leads to is damaged or cannot be read. |
+
+`of another file system` stands for a good header that does not belong to the
+one used.  `log` says `on volume 1` if the volume has no log of its own.
+`blocks` says `more than the device has` if the device is too small.
+
+The exit status is 1 if
+
+- there is no good header,
+- a place is damaged, or has another generation or another file system,
+- or the volume has more blocks than the device.
+
+Else it is 0.  A damaged metadata block behind the header at byte 131072 does not
+change it.
+
+### block
+
+Block numbers are in the block size of the volume.  `as <type>` is not known.
+
+```
+$ advfsdb v5.img block 64
+Block 64 (byte offset 0x40000) of volume 1: metadata
+  kind           cells
+  address        0x10000000000040 (volume 1, block 64)
+  fileset        0
+  file           256
+  reuse          0
+  position       1
+  log segment    5
+  0000  41 56 35 43 60 73 4F 43  A0 A1 A2 A3 A4 A5 A6 A7  |AV5C`sOC........|
+...
+```
+
+The first line says what the block is.  For a block of metadata, also a damaged
+one, the fields that it has of itself follow.  Then come its bytes.  A block that is not metadata is shown as
+`not a block of metadata`, without fields, and the exit status is 0.  A damaged
+one shows what is wrong in the first line, and the exit status is 1.  So is it
+for a block behind the end of the volume, or one that cannot be read.
+
 ## Changing a volume
 
 Work on a copy.
@@ -525,7 +624,7 @@ block 3248 offset 633 was 00
 |------|---------|
 | 0 | Done. |
 | 1 | Something is wrong with the volume or was not found, or the command failed. |
-| 2 | Wrong usage, a write command without `--rw`, or a volume that cannot be opened. |
+| 2 | Wrong usage, a write command without `--rw`, a volume that cannot be opened, or something that is [not known on version 5](#volumes-of-version-5). |
 
 `verify` exits with 0 if there are only leaks.
 

@@ -38,15 +38,34 @@ One-letter options can be combined, as in `-fy` or `-nv`.  `-S`, `--repair`
 and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
 `-y` are refused, together or apart.  `-p` and `-a` are the same.
 
+## Format version 5
+
 A volume of [format version 5](README.md#format-version-5) or newer is refused
 in every mode, also with `-n` and `-S`, and nothing is changed.  So is a damaged
 one that can be of version 5.  The exit status is 8.
 
-This also hits a volume of version 4 that still has a copy of a version 5
-superblock in block 24, if the first sector of its superblock is damaged.
-`fsck_advfs` cannot tell which of the two is right.  It refuses the volume until
-that copy is cleared.  Clear it only if you know that the volume is of version
-4.
+For a volume of version 5, and for a damaged one that can be of version 5,
+`fsck_advfs` first prints one line for each place of the header: at byte 131072,
+the near copy at byte 196608, and the far copy at a place that the header names.
+The lines are those of
+[`advfsdb header`](advfsdb.md#header).  A volume that has a good old magic
+number and a version above 4 gets the message only.
+
+```
+$ fsck_advfs -n v5.img
+v5.img:
+header    at byte 131072: generation 7, used
+near copy at byte 196608: generation 7
+far copy  at byte 8323072: generation 7
+v5.img: this volume has version 5 of the format, or a newer one, which these tools do not know; nothing was changed
+```
+
+A volume of version 4 whose change to version 5 was cut off can have a damaged
+superblock.  It is still accepted if the copy at byte 196608 is good and has the
+[mark of an unfinished change](README.md#an-unfinished-change).  It is refused
+if that copy is damaged, or has no mark.  `fsck_advfs` then cannot tell which
+version the volume has.  It refuses it until that copy is cleared.  Clear it
+only if you know that the volume is of version 4.
 
 ## What is checked
 
