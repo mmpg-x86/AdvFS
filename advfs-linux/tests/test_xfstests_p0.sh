@@ -57,7 +57,7 @@ export TEST_DEV=$TEST_LOOP
 export TEST_DIR=/mnt/advfs-test
 export SCRATCH_DEV=$SCRATCH_LOOP
 export SCRATCH_MNT=/mnt/advfs-scratch
-export MKFS_OPTIONS=""
+export MKFS_OPTIONS="-F"
 export MOUNT_OPTIONS=""
 export FSCK_OPTIONS=""
 EOF

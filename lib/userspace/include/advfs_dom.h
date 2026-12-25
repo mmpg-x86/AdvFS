@@ -152,7 +152,7 @@ typedef struct advfs_file {
 	advfs_map_t	 map;
 } advfs_file_t;
 
-/* Whether a loop device uses an image, so that it can be mounted */
+/* Whether a loop device uses an image or a device, so that it can be mounted */
 bool advfs_image_in_use(const struct stat *st);
 bool advfs_fd_lock(int fd, const char *path);
 

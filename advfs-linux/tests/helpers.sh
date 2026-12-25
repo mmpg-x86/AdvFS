@@ -125,7 +125,7 @@ create_test_image() {
 		return 1
 	fi
 
-	"$MKFS" -s "$size" -d testdom -f default "$img" \
+	"$MKFS" -F -s "$size" -d testdom -f default "$img" \
 		|| { echo "FAIL: mkfs_advfs failed"; return 1; }
 }
 

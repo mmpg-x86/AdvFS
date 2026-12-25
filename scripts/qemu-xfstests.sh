@@ -185,7 +185,9 @@ dev=${@: -1}
 size=$(blockdev --getsize64 "$dev" 2>/dev/null || stat -c %s "$dev")
 # -l comes from _advfs_log_config
 [ "$1" != -l ] || set -- -f "${@:2}"
-exec /opt/advfs/mkfs_advfs -s "$((size / 1048576))m" -d xfstests -f default "$@" </dev/null
+# It does not replace a volume without -F, which older ones do not have
+/opt/advfs/mkfs_advfs 2>&1 | grep -q '^ *-F ' && force=-F
+exec /opt/advfs/mkfs_advfs $force -s "$((size / 1048576))m" -d xfstests -f default "$@" </dev/null
 MKFS
 # fsck(8) and xfstests pass options that fsck_advfs does not have
 cat > "$I/opt/advfs/fsck.advfs" <<'FSCK'

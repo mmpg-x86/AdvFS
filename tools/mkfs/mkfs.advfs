@@ -1,46 +1,35 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# mkfs.advfs -- xfstests-compatible wrapper for mkfs_advfs
+# mkfs.advfs -- wrapper for mkfs_advfs, as xfstests and mkfs(8) call it
 #
-# xfstests calls: mkfs.advfs <device>
-# This wrapper calls mkfs_advfs with proper arguments.
+# Usage: mkfs.advfs [option]... <device|file>
+#        mkfs.advfs <device|file> [option]...
 #
-# Install: sudo install -m755 mkfs.advfs /usr/local/sbin/mkfs.advfs
-#          sudo ln -sf $(pwd)/mkfs_advfs /usr/local/sbin/mkfs_advfs
+# All options of mkfs_advfs can be used.  It takes the size from the device or
+# file, and replaces nothing without -F.
+#
+# Install: sudo install -m755 mkfs.advfs /usr/local/bin/mkfs.advfs
+#          sudo ln -sf $(pwd)/mkfs_advfs /usr/local/bin/mkfs_advfs
 
-set -e
-
-MKFS_DIR="$(cd "$(dirname "$0")" && pwd)"
-MKFS="$MKFS_DIR/mkfs_advfs"
+MKFS="$(cd "$(dirname "$0")" && pwd)/mkfs_advfs"
 
 if [ ! -x "$MKFS" ]; then
 	echo "mkfs.advfs: mkfs_advfs not found at $MKFS" >&2
 	exit 1
 fi
 
-if [ $# -lt 1 ]; then
-	echo "usage: mkfs.advfs <device|file>" >&2
+case ${1-} in
+"")
+	echo "usage: mkfs.advfs [option]... <device|file>" >&2
 	exit 1
-fi
-
-DEVICE="$1"
-shift
+	;;
+-*)
+	exec "$MKFS" "$@"
+	;;
+esac
 
 # mkfs_advfs opens block devices exclusively, so it refuses mounted ones. Pass
 # the device itself, never a loop backing file, or that check is bypassed.
-if [ -b "$DEVICE" ]; then
-	SIZE_BYTES=$(/sbin/blockdev --getsize64 "$DEVICE")
-	exec "$MKFS" -s "$((SIZE_BYTES / 1048576))m" -d default -f default "$DEVICE"
-fi
-
-# For existing files, detect size
-if [ -f "$DEVICE" ]; then
-	SIZE_BYTES=$(stat -c %s "$DEVICE" 2>/dev/null || echo "0")
-	if [ "$SIZE_BYTES" -gt 0 ]; then
-		SIZE_MB=$((SIZE_BYTES / 1048576))
-		[ "$SIZE_MB" -lt 2 ] && SIZE_MB=2
-		exec "$MKFS" -s "${SIZE_MB}m" -d default -f default "$DEVICE"
-	fi
-fi
-
-exec "$MKFS" -d default -f default "$@" "$DEVICE"
+DEVICE=$1
+shift
+exec "$MKFS" "$@" "$DEVICE"

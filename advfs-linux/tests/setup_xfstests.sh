@@ -74,25 +74,10 @@ echo "  advfsdb: OK"
 echo "[4/7] Installing filesystem wrappers..."
 
 # mkfs.advfs — xfstests calls: mkfs.advfs [options] <device>
-sudo tee /usr/local/bin/mkfs.advfs > /dev/null << MKFS_WRAPPER
-#!/bin/bash
-# mkfs.advfs wrapper for xfstests
-# Translates xfstests mkfs invocation to mkfs_advfs
-DEVICE="\${@: -1}"
-if [ ! -b "\$DEVICE" ] && [ ! -f "\$DEVICE" ]; then
-    echo "mkfs.advfs: \$DEVICE: not a block device or file" >&2
-    exit 1
-fi
-if [ -b "\$DEVICE" ]; then
-    SIZE_BYTES=\$(/sbin/blockdev --getsize64 "\$DEVICE") || exit 1
-else
-    SIZE_BYTES=\$(stat -c '%s' "\$DEVICE") || exit 1
-fi
-SIZE_MB=\$((SIZE_BYTES / 1048576))
-# Pass the device itself: mkfs_advfs refuses one that is mounted or in use.
-exec $TOOLS_DIR/mkfs/mkfs_advfs -s \${SIZE_MB}m -d xfstests -f default "\$DEVICE"
-MKFS_WRAPPER
-sudo chmod +x /usr/local/bin/mkfs.advfs
+# The same wrapper that people use: it replaces nothing without -F, which only
+# the configuration of xfstests has.
+sudo install -m755 "$TOOLS_DIR/mkfs/mkfs.advfs" /usr/local/bin/mkfs.advfs
+sudo ln -sfn "$TOOLS_DIR/mkfs/mkfs_advfs" /usr/local/bin/mkfs_advfs
 
 # fsck.advfs — xfstests expects fsck.FSTYP for post-test checks
 sudo tee /usr/local/bin/fsck.advfs > /dev/null << FSCK_WRAPPER
@@ -156,6 +141,8 @@ sudo tee "$XFSTESTS_DIR/local.config" > /dev/null << XFSTESTS_CONFIG
 export FSTYP=advfs
 export TEST_DIR=/mnt/advfs-test
 export SCRATCH_MNT=/mnt/advfs-scratch
+# The test devices are formatted again and again
+export MKFS_OPTIONS="-F"
 # TEST_DEV and SCRATCH_DEV are set by the test runner
 # (loop devices created from $IMAGES_DIR/*.img)
 XFSTESTS_CONFIG

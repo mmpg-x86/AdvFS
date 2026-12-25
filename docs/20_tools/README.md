@@ -10,7 +10,7 @@ tools are tested.
 
 | Task | Tool | Page |
 |------|------|------|
-| Make a new volume | `mkfs_advfs` | |
+| Make a new volume | `mkfs_advfs` | [mkfs_advfs.md](mkfs_advfs.md) |
 | Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
 | Look at what is on disk, change single fields | `advfsdb` | [advfsdb.md](advfsdb.md) |
 | Look at the journal, replay it | `advfs-replay` | [advfs-replay.md](advfs-replay.md) |

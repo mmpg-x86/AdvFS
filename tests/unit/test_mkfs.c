@@ -14,6 +14,8 @@
  *   4. Volume attributes record in RBMT
  *   5. Tag directory page (navigate via RBMT cell 2 extent)
  *   6. Default fileset entry (navigate via tagdir slot 1)
+ *   7. Arguments
+ *   8. A journal from mkfs
  *
  * Exits 0 (pass) or 1 (fail).
  */
@@ -26,6 +28,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -567,6 +570,250 @@ test_group6(int fd, const advfs_bmt_page_t *rbmt, uint32_t tag_blk)
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/* Test group 7: what mkfs refuses, and what it takes over            */
+/* ------------------------------------------------------------------ */
+
+/* Run mkfs_advfs without a terminal.  Its exit status. */
+static int
+mkfs_sh(const char *fmt)
+{
+	char cmd[4096];
+	int st;
+
+	snprintf(cmd, sizeof(cmd), "'%s' %s %s </dev/null >/dev/null 2>&1",
+	    MKFS_PATH, fmt, TEST_IMG);
+	st = system(cmd);
+	return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
+}
+
+static void
+test_group7(void)
+{
+	static const char *const bad[] = {
+		"-s 64mfoo", "-s -1", "-s ' 64m'", "-s +64m", "-s 0",
+		"-s 99999999999999999999", "-s 17179869184g",
+		"-s 35184372080640", "-s 1m",
+		"-s 64m -b 4096", "-s 64m -b 8192x", "-s 64m -f ''",
+		"-s 64m extra more",
+		"-s 64m -l 264k", "-s 64m -l 1025k", "-s 64m -l 1g",
+		"-s 64m -l x", "-s 64m -l 48m",
+		("-s 64m -f 012345678901234567890123456789"
+		    "012345678901234567890123456789")
+	};
+	char big[8], back[16], uuid[16], cmd[256];
+	uint8_t page[ADVFS_PGSZ];
+	struct stat st;
+	size_t i;
+	int fd;
+
+	fprintf(stderr, "Group 7: arguments\n");
+	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		unlink(TEST_IMG);
+		if (mkfs_sh(bad[i]) != 1 || access(TEST_IMG, F_OK) == 0) {
+			fprintf(stderr, "  FAIL: accepts %s\n", bad[i]);
+			failures++;
+		}
+		/* An image that is there stays as it is */
+		snprintf(cmd, sizeof(cmd), "-F %s", bad[i]);
+		if (system("printf XFSB >" TEST_IMG) != 0 ||
+		    mkfs_sh(cmd) != 1 ||
+		    system("printf XFSB | cmp -s - " TEST_IMG) != 0) {
+			fprintf(stderr, "  FAIL: changes an image with %s\n",
+			    bad[i]);
+			failures++;
+		}
+	}
+	/* Nor if the file system cannot hold one of that size */
+	if (system("ulimit -f 1000; trap '' XFSZ; '" MKFS_PATH "' -F -s 64m "
+	    TEST_IMG " >/dev/null 2>&1") == 0 ||
+	    system("printf XFSB | cmp -s - " TEST_IMG) != 0)
+		check_fail("an image is lost if the new size is too large");
+	/* The target may not get the descriptor of the messages */
+	if (system("'" MKFS_PATH "' -s 64m " TEST_IMG
+	    " </dev/null >&0 2>&-") == 0 ||
+	    system("printf XFSB | cmp -s - " TEST_IMG) != 0)
+		check_fail("messages are written into the target");
+	unlink(TEST_IMG);
+	if (mkfs_sh("") != 1)
+		check_fail("no size, but accepted");
+
+	/* The size of an image that is there */
+	fd = open(TEST_IMG, O_RDWR | O_CREAT, 0600);
+	if (fd < 0 || ftruncate(fd, 32 << 20) != 0 || mkfs_sh("") != 0 ||
+	    fstat(fd, &st) != 0 || st.st_size != 32 << 20)
+		check_fail("the size of the image was not taken");
+
+	/* A file system needs -F, also an old AdvFS volume.  UUIDs differ. */
+	if (pread(fd, uuid, 16, 131072 + 16) != 16 || mkfs_sh("") != 1 ||
+	    pread(fd, back, 16, 131072 + 16) != 16 ||
+	    memcmp(uuid, back, 16) != 0)
+		check_fail("replaces an AdvFS volume");
+	if (mkfs_sh("-F") != 0 || pread(fd, back, 16, 131072 + 16) != 16 ||
+	    memcmp(uuid, back, 16) == 0)
+		check_fail("-F does not replace an AdvFS volume");
+	if (pwrite(fd, "\x53\x19\x08\x11", 4, 9564) != 4 ||
+	    system("'" MKFS_PATH "' " TEST_IMG " </dev/null 2>&1 | "
+	    "grep -q 'has an AdvFS volume on it'") != 0)
+		check_fail("takes an AdvFS volume for one of Tru64");
+	/* Unknown data does, too, wherever it is */
+	for (i = 0; i < 4; i++) {
+		static const off_t at[] = { 0, 1 << 20, 20 << 20,
+		    (32 << 20) - 4 };
+
+		if (ftruncate(fd, 0) != 0 || ftruncate(fd, 32 << 20) != 0 ||
+		    pwrite(fd, "data", 4, at[i]) != 4 || mkfs_sh("") != 1 ||
+		    pread(fd, big, 4, at[i]) != 4 ||
+		    memcmp(big, "data", 4) != 0) {
+			fprintf(stderr, "  FAIL: replaces data %zu\n", i);
+			failures++;
+		}
+	}
+	/* Written zeros are none */
+	memset(page, 0, sizeof(page));
+	if (ftruncate(fd, 0) != 0 || ftruncate(fd, 32 << 20) != 0 ||
+	    pwrite(fd, page, sizeof(page), 20 << 20) != sizeof(page) ||
+	    mkfs_sh("") != 0)
+		check_fail("refuses an image of zeros");
+	if (pwrite(fd, "XFSB", 4, 0) != 4 || mkfs_sh("") != 1 ||
+	    pread(fd, big, 4, 0) != 4 || memcmp(big, "XFSB", 4) != 0)
+		check_fail("replaces another file system");
+	if (mkfs_sh("-F") != 0 || pread(fd, big, 4, 0) != 4 ||
+	    memcmp(big, "XFSB", 4) == 0)
+		check_fail("-F does not replace another file system");
+
+	/* RAID signs at the end, and ZFS and swap space further in */
+	for (i = 0; i < 12; i++) {
+		static const struct {
+			off_t		off;
+			const char	*magic;
+			size_t		len;
+		} sig[] = {
+			{ 1024, "LABELONE", 8 },
+			{ (32 << 20) - 65536, "\xfc\x4e\x2b\xa9", 4 },
+			{ (32 << 20) - 8192, "\xfc\x4e\x2b\xa9", 4 },
+			{ 131072 + 5 * 1024, "\x0c\xb1\xba\x00", 4 },
+			{ 65526, "SWAPSPACE2", 10 },
+			{ 4086, "S1SUSPEND", 9 },
+			{ 16374, "ULSUSPEND", 9 },
+			{ 4096, "EFI PART", 8 },
+			{ (32 << 20) - 4096, "EFI PART", 8 },
+			{ 64, "\x57\x45\x56\x82", 4 },
+			{ 512, "\x57\x45\x56\x82", 4 },
+			{ 9564, "\x53\x19\x08\x11", 4 },	/* Tru64, for -F */
+		};
+
+		if (ftruncate(fd, 0) != 0 || ftruncate(fd, 32 << 20) != 0 ||
+		    pwrite(fd, sig[i].magic, sig[i].len, sig[i].off) !=
+		    (ssize_t)sig[i].len || mkfs_sh("") != 1 ||
+		    pread(fd, back, sig[i].len, sig[i].off) !=
+		    (ssize_t)sig[i].len ||
+		    memcmp(back, sig[i].magic, sig[i].len) != 0) {
+			fprintf(stderr, "  FAIL: replaces signature %zu\n", i);
+			failures++;
+		}
+	}
+	if (mkfs_sh("-F") != 0)
+		check_fail("-F does not replace a volume of Tru64");
+	/* Nothing may take it for one of Tru64 */
+	if (pread(fd, back, 4, 9564) != 4 ||
+	    memcmp(back, "\x53\x19\x08\x11", 4) == 0)
+		check_fail("the signature of Tru64 is still in the image");
+
+	/* Nor what another program is changing */
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0 || mkfs_sh("-F") == 0 ||
+	    fstat(fd, &st) != 0 || st.st_size != 32 << 20)
+		check_fail("replaces what another program is changing");
+	if (fd >= 0)
+		close(fd);
+}
+
+/* ------------------------------------------------------------------ */
+/* Test group 8: a journal from mkfs                                  */
+/* ------------------------------------------------------------------ */
+
+/* mkfs checks the volume itself; look at the map, the pages and the end */
+static void
+test_group8(void)
+{
+	static const struct {
+		const char	*args;
+		uint32_t	 pgs;
+	} t[] = {
+		{ "-F -s 64m -l 272k", 34 },
+		{ "-F -s 64m -l 8m", 1024 },
+		/* Its bits take more than one page of the bitmap */
+		{ "-F -s 1g -l 128m", 16384 },
+	};
+	uint8_t page[ADVFS_PGSZ];
+	advfs_bmt_page_t rbmt;
+	advfs_extent_rec_t xr;
+	uint32_t blk, k, n, sbm_blk, bit;
+	advfs_sbm_page_t sbm;
+	struct stat st;
+	size_t i;
+	int fd;
+
+	fprintf(stderr, "Group 8: the journal\n");
+	for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		fd = open(TEST_IMG, O_RDWR | O_CREAT, 0600);
+		if (fd < 0 || mkfs_sh(t[i].args) != 0) {
+			fprintf(stderr, "  FAIL: %s\n", t[i].args);
+			failures++;
+			if (fd >= 0)
+				close(fd);
+			continue;
+		}
+		if (pread(fd, &rbmt, sizeof(rbmt), (off_t)MSFS_RESERVED_BLKS *
+		    ADVFS_PGSZ) != (ssize_t)sizeof(rbmt) ||
+		    fstat(fd, &st) != 0) {
+			check_fail("cannot read the RBMT");
+			close(fd);
+			continue;
+		}
+		memcpy(&xr, rbmt.bsMCA[3].bsMR0 + sizeof(advfs_mcell_rec_t),
+		    sizeof(xr));
+		blk = ADVFS_R32(xr.firstXtnt.bsXA[0].vdBlk);
+		n = ADVFS_R32(xr.firstXtnt.bsXA[1].bfPage);
+		if (ADVFS_R16(xr.firstXtnt.xCnt) != 2 || n != t[i].pgs ||
+		    ((off_t)blk + n) * ADVFS_PGSZ > st.st_size)
+			check_fail("wrong map of the journal");
+		for (k = 0; k < n; k++) {
+			if (pread(fd, page, sizeof(page), ((off_t)blk + k) *
+			    ADVFS_PGSZ) != (ssize_t)sizeof(page) ||
+			    page[0] != 0 ||
+			    memcmp(page, page + 1, sizeof(page) - 1U) != 0) {
+				check_fail("the journal is not empty");
+				break;
+			}
+		}
+		/* All its blocks are allocated, and the one behind is not */
+		memcpy(&xr, rbmt.bsMCA[1].bsMR0 + sizeof(advfs_mcell_rec_t),
+		    sizeof(xr));
+		sbm_blk = ADVFS_R32(xr.firstXtnt.bsXA[0].vdBlk);
+		for (k = blk; k <= blk + n; k++) {
+			if ((k == blk || k % ADVFS_SBM_BITS == 0) &&
+			    pread(fd, &sbm, sizeof(sbm), ((off_t)sbm_blk +
+			    k / ADVFS_SBM_BITS) * ADVFS_PGSZ) !=
+			    (ssize_t)sizeof(sbm)) {
+				check_fail("cannot read the storage bitmap");
+				break;
+			}
+			bit = k % ADVFS_SBM_BITS;
+			if (((ADVFS_R32(sbm.map[bit / 32U]) >>
+			    (bit % 32U)) & 1U) != (k < blk + n)) {
+				check_fail("wrong bits for the journal");
+				break;
+			}
+		}
+		if (i == 2 && blk / ADVFS_SBM_BITS ==
+		    (blk + n - 1U) / ADVFS_SBM_BITS)
+			check_fail("the bits are all on one page");
+		close(fd);
+	}
+	unlink(TEST_IMG);
+}
+
 int
 main(void)
 {
@@ -606,6 +853,8 @@ main(void)
 done:
 	if (fd >= 0)
 		close(fd);
+	test_group7();
+	test_group8();
 	unlink(TEST_IMG);
 
 	if (failures == 0) {

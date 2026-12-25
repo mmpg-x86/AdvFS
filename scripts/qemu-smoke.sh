@@ -234,7 +234,9 @@ mount -t advfs /dev/vdb /mnt/vdb || fail "mount of small volume failed"
 dd if=/dev/zero of=/mnt/vdb/fill bs=4096 count=4096 2>/dev/null && fail "16M fit on an 8M volume"
 sync
 umount /mnt/vdb || fail "umount of small volume failed"
-[ "$(dd if=/dev/vdb bs=8192 skip=1024 2>/dev/null | tr -d 'Z' | wc -c)" = 0 ] || fail "wrote past the end of the volume"
+[ "$(dd if=/dev/vdb bs=8192 skip=1024 count=7040 2>/dev/null | tr -d 'Z' | wc -c)" = 0 ] || fail "wrote past the end of the volume"
+# But signatures of other file systems and of RAID in the last 1 MiB are cleared
+[ "$(dd if=/dev/vdb bs=8192 skip=8064 2>/dev/null | tr -d '\000' | wc -c)" = 0 ] || fail "the end of the device was not cleared"
 
 # More files than the BMT and the tag directory have room for at first
 mkfs_advfs $FORCE -s 64m -d smokedom -f default /dev/vdb || fail "format for many files failed"

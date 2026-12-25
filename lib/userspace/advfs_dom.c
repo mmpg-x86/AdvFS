@@ -460,7 +460,7 @@ write_ovl(advfs_volume_t *v, const struct advfs_ovl *o, int step)
 	return write_block(v, o->blk, page);
 }
 
-/* Whether an image was given to a loop device after it was opened */
+/* Whether one was given to a loop device after it was opened */
 static bool
 now_in_use(const advfs_dom_t *dom)
 {
@@ -468,10 +468,10 @@ now_in_use(const advfs_dom_t *dom)
 	uint32_t i;
 
 	for (i = 0; i < dom->nvol; i++) {
-		if (dom->vol[i].is_blk || fstat(dom->vol[i].fd, &st) != 0 ||
+		if (fstat(dom->vol[i].fd, &st) != 0 ||
 		    !advfs_image_in_use(&st))
 			continue;
-		fprintf(stderr, "%s: the image is in use by a loop device\n",
+		fprintf(stderr, "%s: it is in use by a loop device\n",
 		    dom->vol[i].path);
 		return true;
 	}
@@ -854,8 +854,8 @@ advfs_map_load(advfs_dom_t *dom, enum advfs_rsv file,
 /* ------------------------------------------------------------------ */
 
 #ifdef __linux__
-/* An image that a loop device uses can be mounted without any sign of it on
- * the file itself */
+/* What a loop device uses can be mounted without any sign of it on the image
+ * or device itself */
 bool
 advfs_image_in_use(const struct stat *st)
 {
@@ -881,9 +881,14 @@ advfs_image_in_use(const struct stat *st)
 		if (fgets(target, sizeof(target), fp) != NULL) {
 			n = strcspn(target, "\n");
 			target[n] = '\0';
-			found = stat(target, &bst) == 0 &&
-			    bst.st_dev == st->st_dev &&
-			    bst.st_ino == st->st_ino;
+			if (stat(target, &bst) != 0)
+				;	/* the file was removed */
+			else if (S_ISBLK(st->st_mode))
+				found = S_ISBLK(bst.st_mode) &&
+				    bst.st_rdev == st->st_rdev;
+			else
+				found = bst.st_dev == st->st_dev &&
+				    bst.st_ino == st->st_ino;
 		}
 		fclose(fp);
 	}
@@ -994,10 +999,10 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 	if (dom->rw && !advfs_fd_lock(fd, path))
 		return ADVFS_E_IO;
 	v->is_blk = S_ISBLK(st.st_mode);
-	if (!v->is_blk && advfs_image_in_use(&st)) {
+	if (advfs_image_in_use(&st)) {
 		busy = true;
 		if (dom->rw) {
-			fprintf(stderr, "%s: the image is in use by a loop "
+			fprintf(stderr, "%s: it is in use by a loop "
 			    "device\n", path);
 			return ADVFS_E_IO;
 		}

@@ -19,6 +19,7 @@ TEST_DEV="${TEST_DEV:-/dev/disk/by-partlabel/advfs-xfs-test}"
 SCRATCH_DEV="${SCRATCH_DEV:-/dev/disk/by-partlabel/advfs-xfs-scratch}"
 TEST_DIR="${TEST_DIR:-/mnt/advfs-test}"
 SCRATCH_MNT="${SCRATCH_MNT:-/mnt/advfs-scratch}"
+DRIVES="${ADVFS_TEST_DRIVES:-$DATA_DIR/test-drives}"
 EXCLUDE_FILE="$ROOT/advfs-linux/tests/xfstests-exclude.txt"
 KREL=$(uname -r)
 KDIR="${KDIR:-/lib/modules/$KREL/build}"
@@ -40,6 +41,34 @@ for d in "$TEST_DEV" "$SCRATCH_DEV"; do
 		die "SAFETY ABORT: $d ($real) is on the OS root disk ($ROOT_PK)!"
 	fi
 done
+
+# The disks below a file system or a partition, by kernel name
+disks_of() {
+	lsblk -snro NAME,TYPE "$1" | awk '$2 == "disk" { print $1 }'
+}
+
+# Format a partition of a test drive.  -F replaces whatever is there, so look
+# at the drive again right before: its serial number has to be in DRIVES, and
+# neither / nor the data directory may be on it.
+format() {
+	local real disk serial fs other
+	real=$(readlink -f "$1")
+	disk=$(disks_of "$real")
+	[ -n "$disk" ] && [ "$(wc -w <<<"$disk")" = 1 ] ||
+		die "SAFETY ABORT: cannot tell which drive $1 is on"
+	serial=$(lsblk -dnro SERIAL "/dev/$disk")
+	[ -n "$serial" ] && grep -qxF -- "$serial" "$DRIVES" ||
+		die "SAFETY ABORT: drive $disk (serial '$serial') of $1 is not in $DRIVES"
+	for fs in / "$DATA_DIR"; do
+		other=$(disks_of "$(findmnt -nvo SOURCE -T "$fs")")
+		[ -n "$other" ] || die "SAFETY ABORT: cannot tell which drive holds $fs"
+		if grep -qxF -- "$disk" <<<"$other"; then
+			die "SAFETY ABORT: $1 is on the drive that holds $fs"
+		fi
+	done
+	sudo /usr/local/bin/mkfs.advfs -F "$real"
+}
+[ -r "$DRIVES" ] || die "list the serial numbers of the test drives in $DRIVES, one on each line"
 
 # Auto-detect whether running kernel was built with LLVM/Clang
 MAKE_EXTRA=()
@@ -66,8 +95,8 @@ sudo insmod "$ROOT/advfs-linux/module/advfs.ko"
 sudo mkdir -p "$TEST_DIR" "$SCRATCH_MNT"
 
 echo "=== Formatting Samsung NVMe TEST_DEV and SCRATCH_DEV ==="
-sudo /usr/local/bin/mkfs.advfs "$TEST_DEV"
-sudo /usr/local/bin/mkfs.advfs "$SCRATCH_DEV"
+format "$TEST_DEV"
+format "$SCRATCH_DEV"
 
 EXCLUDE_ARGS=()
 if [ -f "$EXCLUDE_FILE" ]; then
