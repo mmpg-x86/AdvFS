@@ -252,7 +252,7 @@ int advfs_v5_finish_volumes(struct super_block *sb)
 		struct v5_vol *vol = advfs_v5_vol(vs, vd);
 
 		if (vol && vol->state == ADVFS5_VOL_REMOVING)
-			advfs_warn(sb, "volume %u is being removed, and gets nothing new until somebody goes on with that\n",
+			advfs_warn(sb, "volume %u is being removed, and gets nothing new until somebody goes on with that or cancels it\n",
 			    vd);
 	}
 	if (!vs->vols_adding)
@@ -731,6 +731,34 @@ static void detach(struct super_block *sb, struct v5_vol *vol)
 	av->bdev_file = NULL;
 	up_write(&vs->sbi.bdev_sem);
 	forget(sb, vol);
+}
+
+/* The volume gets new blocks again, and keeps what is still on it. For a removal that
+ * was interrupted by the end of the mount. One that runs has vols_lock, and goes back
+ * by itself when it is stopped. */
+int advfs_v5_cancel_removal(struct super_block *sb, uint32_t vd)
+{
+	struct v5_vol *vol = advfs_v5_vol(V5_SB(sb), vd);
+	struct table *tab;
+	int err;
+
+	if (!vol)
+		return -ENODEV;
+	if (vol->state != ADVFS5_VOL_REMOVING)
+		return -EINVAL;
+	tab = kvzalloc(sizeof(*tab), GFP_KERNEL);
+	if (!tab)
+		return -ENOMEM;
+	tab->vd = vd;
+	tab->blk_cnt = vol->nblk;
+	tab->member = vol->member;
+	tab->vol = vol;
+	tab->state = ADVFS5_VOL_IN_USE;
+	err = table_change(sb, tab);
+	kvfree(tab);
+	if (!err)
+		advfs_info(sb, "volume %u is not removed after all\n", vd);
+	return err;
 }
 
 /* The caller has vols_lock, and the filesystem stays writable */

@@ -539,11 +539,14 @@ static long v5_ioctl_volume(struct file *file, unsigned int cmd,
 	struct super_block *sb = file_inode(file)->i_sb;
 	struct v5_sb *vs = V5_SB(sb);
 	struct advfs_volume_info info;
+	bool cancel;
 	int err;
 
 	if (copy_from_user(&info, arg, sizeof(info)))
 		return -EFAULT;
-	if (info.flags || info.vd_index > ADVFS5_MAX_VD)
+	cancel = cmd == ADVFS_IOC_REMOVE_VOLUME &&
+	    info.flags == ADVFS_VOLUME_CANCEL;
+	if ((info.flags && !cancel) || info.vd_index > ADVFS5_MAX_VD)
 		return -EINVAL;
 	info.path[sizeof(info.path) - 1] = '\0';
 	/* In the same order as fstrim, which lets a freeze in between */
@@ -556,6 +559,8 @@ static long v5_ioctl_volume(struct file *file, unsigned int cmd,
 			err = -EROFS;
 		else if (cmd == ADVFS_IOC_ADD_VOLUME)
 			err = advfs_v5_add_volume(sb, info.path, info.vd_index);
+		else if (cancel)
+			err = advfs_v5_cancel_removal(sb, info.vd_index);
 		else
 			err = advfs_v5_remove_volume(sb, info.vd_index);
 		mnt_drop_write_file(file);

@@ -67,8 +67,11 @@ typedef struct fileattr advfs_fileattr_t;
 struct advfs_volume_info {
 	char		path[256];	/* device path for add */
 	uint32_t	vd_index;	/* volume index (0 = auto for add) */
-	uint32_t	flags;		/* reserved, must be 0 */
+	uint32_t	flags;		/* ADVFS_VOLUME_ */
 };
+
+/* To remove a volume: do not go on with an earlier removal, keep it. Version 5 only. */
+#define ADVFS_VOLUME_CANCEL	1U
 
 struct advfs_balance_info {
 	uint32_t	flags;		/* reserved, must be 0 */
