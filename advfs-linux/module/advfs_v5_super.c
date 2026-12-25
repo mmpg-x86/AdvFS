@@ -397,7 +397,7 @@ bad:
 static void v5_free_set(struct v5_set *set)
 {
 	advfs_v5_map_free(&set->dir);
-	if (set->dev)
+	if (set->dev && !MAJOR(set->dev))
 		free_anon_bdev(set->dev);
 	kfree(set);
 }
@@ -590,13 +590,36 @@ struct v5_set *advfs_v5_get_set(struct super_block *sb, uint64_t num)
 	return set;
 }
 
+/* The first fileset that is mounted has the number of the block device, as there
+ * are programs that look for a mount with it. Nobody has seen another number
+ * before. */
+static void v5_mounted(struct super_block *sb, struct v5_set *set)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const struct v5_set *other;
+	bool first = true;
+
+	mutex_lock(&vs->lock);
+	list_for_each_entry(other, &vs->sets, list)
+		if (other->mounted)
+			first = false;
+	set->mounted = true;
+	if (first) {
+		free_anon_bdev(set->dev);
+		set->dev = sb->s_dev;
+	}
+	mutex_unlock(&vs->lock);
+}
+
 static struct inode *v5_root(struct super_block *sb, const char *name)
 {
 	struct v5_set *set = v5_get_set(sb, name);
 
+	if (IS_ERR(set))
+		return ERR_CAST(set);
+	v5_mounted(sb, set);
 	/* The check of its cell has seen that it is a folder */
-	return IS_ERR(set) ? ERR_CAST(set) :
-	    advfs_v5_iget(sb, set, ADVFS5_FILE_ROOT, 0, true);
+	return advfs_v5_iget(sb, set, ADVFS5_FILE_ROOT, 0, true);
 }
 
 /* The super block can be there already, with another fileset */

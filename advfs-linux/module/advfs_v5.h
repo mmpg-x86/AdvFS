@@ -11,7 +11,8 @@
  * advfs_v5_attr.c what changes attributes.
  *
  * A super block is for the filesystem with all its volumes. Every mount shows a
- * fileset, whose files have a device number of their own.
+ * fileset, whose files have a device number of their own. The first one that is
+ * mounted has that of the super block.
  */
 #ifndef _ADVFS_V5_H
 #define _ADVFS_V5_H
@@ -70,6 +71,7 @@ struct v5_set {
 	uint32_t		reuse;
 	char			name[65];
 	bool			read_only;
+	bool			mounted;	/* its root was */
 	dev_t			dev;
 	uint64_t		files;
 	uint64_t		cell;		/* of the directory */
