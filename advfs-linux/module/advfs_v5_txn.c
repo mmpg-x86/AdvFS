@@ -503,8 +503,8 @@ static uint32_t find_run(struct v5_txn *t, uint32_t vd, uint64_t goal,
 
 	if (t->err)
 		return 0;
-	room = atomic64_read(&vs->free) + t->free - (t->keep ? vol->reserve :
-	    0);
+	room = atomic64_read(&vs->free) + t->free - (t->keep ?
+	    advfs_v5_reserved(vs) : 0);
 	if (room <= 0) {
 		advfs_v5_txn_fail(t, -ENOSPC);
 		return 0;

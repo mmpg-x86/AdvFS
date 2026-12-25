@@ -73,13 +73,211 @@ static struct advfs5_cell_owner file_owner(struct inode *inode)
 		.reuse = inode->i_generation };
 }
 
+/*
+ * When data is on the disk, its blocks are not unwritten any more. That can divide
+ * a piece of the map, which then can need blocks for its tree. write() has worked
+ * long before, so there must be room for that, whatever else the filesystem is used
+ * for. So writes to unwritten blocks say how many blocks they can need at most, and
+ * others leave these alone until all data of the file is on the disk.
+ *
+ * Each write is a piece of its own, and can divide a leaf that is full, unless it
+ * goes on where the last one ended. A long one can come to the disk page by page.
+ */
+#define ACC_FILE	2	/* a tree where was only a list, or a higher one */
+#define ACC_PIECE	2
+#define ACC_PART	32	/* blocks that need at most one */
+#define ACC_LEN		2048	/* of one mapping */
+
+/* What data in unwritten blocks leaves alone, so that a deletion still works. The
+ * rest of the reserve is for the maps. */
+static uint64_t v5_floor(const struct v5_sb *vs)
+{
+	return vs->vol[1]->reserve / 4;
+}
+
+/* The blocks that new things have to leave alone */
+uint64_t advfs_v5_reserved(const struct v5_sb *vs)
+{
+	return max(vs->vol[1]->reserve, atomic64_read(&vs->accepted) +
+	    v5_floor(vs));
+}
+
+/* May data go to these unwritten blocks? */
+static bool v5_accept(struct inode *inode, uint64_t off, uint64_t len)
+{
+	struct v5_sb *vs = V5_SB(inode->i_sb);
+	struct v5_inode *vi = V5_I(inode);
+	uint64_t from = off, end = off + len, need;
+	bool ret = true;
+
+	spin_lock(&vi->acc_lock);
+	WARN_ON_ONCE(!vi->acc_users);
+	if (vi->acc && off >= vi->acc_from && off <= vi->acc_end) {
+		from = vi->acc_from;
+		end = max(end, vi->acc_end);
+		need = (end - from) / ACC_PART - (vi->acc_end - from) /
+		    ACC_PART;
+	} else {
+		need = (vi->acc ? 0 : ACC_FILE) + ACC_PIECE + len / ACC_PART;
+	}
+	if (need && atomic64_add_return(need, &vs->accepted) + v5_floor(vs) >
+	    (uint64_t)atomic64_read(&vs->free)) {
+		atomic64_sub(need, &vs->accepted);
+		ret = false;
+	} else {
+		if (!vi->acc) {
+			spin_lock(&vs->acc_lock);
+			list_add_tail(&vi->acc_list, &vs->acc_list);
+			spin_unlock(&vs->acc_lock);
+		}
+		vi->acc += need;
+		vi->acc_from = from;
+		vi->acc_end = end;
+	}
+	spin_unlock(&vi->acc_lock);
+	return ret;
+}
+
+/* The caller has both locks */
+static void v5_give_back(struct v5_sb *vs, struct v5_inode *vi)
+{
+	atomic64_sub(vi->acc, &vs->accepted);
+	vi->acc = 0;
+	list_del_init(&vi->acc_list);
+}
+
+/* Is all data of the file on the disk, and its map changed? dio is 1 for the end of
+ * a direct write, which still counts itself. */
+static bool v5_settled(struct v5_inode *vi, int dio)
+{
+	struct inode *inode = &vi->vfs_inode;
+
+	return vi->acc && !vi->acc_users &&
+	    atomic_read(&inode->i_dio_count) <= dio &&
+	    !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) &&
+	    !mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK);
+}
+
+/* Data has come to the disk, or a write ends */
+static void v5_settle(struct inode *inode, int dio)
+{
+	struct v5_sb *vs = V5_SB(inode->i_sb);
+	struct v5_inode *vi = V5_I(inode);
+
+	spin_lock(&vi->acc_lock);
+	if (v5_settled(vi, dio)) {
+		spin_lock(&vs->acc_lock);
+		v5_give_back(vs, vi);
+		spin_unlock(&vs->acc_lock);
+	}
+	spin_unlock(&vi->acc_lock);
+}
+
+/* No data is left */
+void advfs_v5_accept_drop(struct inode *inode)
+{
+	struct v5_sb *vs = V5_SB(inode->i_sb);
+	struct v5_inode *vi = V5_I(inode);
+
+	spin_lock(&vi->acc_lock);
+	if (vi->acc) {
+		spin_lock(&vs->acc_lock);
+		v5_give_back(vs, vi);
+		spin_unlock(&vs->acc_lock);
+	}
+	spin_unlock(&vi->acc_lock);
+}
+
+#if ADVFS_V5_WRITE
+/* Between these two, data that was accepted need not be in the page cache yet */
+static void v5_write_begin(struct inode *inode)
+{
+	spin_lock(&V5_I(inode)->acc_lock);
+	V5_I(inode)->acc_users++;
+	spin_unlock(&V5_I(inode)->acc_lock);
+}
+
+static void v5_write_end(struct inode *inode)
+{
+	spin_lock(&V5_I(inode)->acc_lock);
+	V5_I(inode)->acc_users--;
+	spin_unlock(&V5_I(inode)->acc_lock);
+	v5_settle(inode, 0);
+}
+
+#define FLUSH_TRIES	4
+
+/*
+ * There was no room. If blocks for the maps of accepted data are the reason, write
+ * all data of the filesystem, as then most of them are free again. False if another
+ * try is of no use. tries begins with 0. The caller has no folio lock.
+ */
+static bool v5_flush_accepted(struct super_block *sb, unsigned int *tries)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const uint64_t most = ACC_FILE + ACC_PIECE + ACC_LEN / ACC_PART;
+	struct v5_inode *vi, *next;
+	uint64_t acc;
+	bool ret = false;
+
+	if (++*tries > FLUSH_TRIES)
+		return false;
+	mutex_lock(&vs->flush_lock);
+	acc = atomic64_read(&vs->accepted) + v5_floor(vs);
+	if (acc <= vs->vol[1]->reserve &&
+	    acc + most <= (uint64_t)atomic64_read(&vs->free)) {
+		/* Another thread was faster, or it was not this */
+		ret = *tries == 1;
+		goto out;
+	}
+	/* Whoever has it to unmount or freeze can wait for the caller */
+	if (!down_read_trylock(&sb->s_umount))
+		goto out;
+	sync_inodes_sb(sb);
+	up_read(&sb->s_umount);
+	spin_lock(&vs->acc_lock);
+	list_for_each_entry_safe(vi, next, &vs->acc_list, acc_list) {
+		if (!spin_trylock(&vi->acc_lock))
+			continue;	/* the others take them that way */
+		if (v5_settled(vi, 0))
+			v5_give_back(vs, vi);
+		spin_unlock(&vi->acc_lock);
+	}
+	spin_unlock(&vs->acc_lock);
+	ret = true;
+out:
+	mutex_unlock(&vs->flush_lock);
+	return ret;
+}
+
+/* A transaction that leaves the reserve alone. So data that is on its way to the
+ * device can be all that is missing. The caller has no folio lock. */
+int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg)
+{
+	unsigned int tries = 0;
+	int err;
+
+	do {
+		err = advfs_v5_run(sb, fn, done, arg);
+	} while (err == -ENOSPC && v5_flush_accepted(sb, &tries));
+	return err;
+}
+#else
+int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg)
+{
+	return -EROFS;
+}
+#endif
+
 /* How many blocks can data take? The reserve is for what frees blocks and for
  * the maps of files. */
 static uint64_t room_for_data(struct v5_sb *vs)
 {
 	uint64_t free = atomic64_read(&vs->free);
 
-	return free - min(free, vs->vol[1]->reserve);
+	return free - min(free, advfs_v5_reserved(vs));
 }
 
 /* Unwritten blocks for a hole, or for the first part of it */
@@ -199,6 +397,15 @@ static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 			break;
 		if (err)
 			return err;
+	}
+	if (flags & IOMAP_WRITE && x.unwritten) {
+		uint64_t blk = pos >> vs->blk_bits, n;
+
+		x.len = min(x.len, blk - x.off + ACC_LEN);
+		n = min_t(uint64_t, x.off + x.len, ((pos + length - 1) >>
+		    vs->blk_bits) + 1) - blk;
+		if (!v5_accept(inode, blk, n))
+			return -ENOSPC;
 	}
 	iomap->offset = x.off << vs->blk_bits;
 	/* s_maxbytes is not in the last block, whose end is not a loff_t */
@@ -351,7 +558,8 @@ void advfs_v5_ioend_work(struct work_struct *work)
 	list_splice_init(&vi->ioends, &list);
 	spin_unlock_irq(&vi->ioend_lock);
 
-	/* After the last one of them the inode can be gone */
+	/* After the last one of them the inode can be on its way out, which waits
+	 * for the end of this */
 	iomap_sort_ioends(&list);
 	while ((io = next_ioend(&list))) {
 		int err;
@@ -368,6 +576,7 @@ void advfs_v5_ioend_work(struct work_struct *work)
 		iomap_finish_ioends(io, err);
 		cond_resched();
 	}
+	v5_settle(inode, 0);
 }
 
 static void v5_end_bio(struct bio *bio)
@@ -533,6 +742,8 @@ static int punch_txn(struct v5_txn *t, void *arg)
 	int err, n = 0;
 
 	a->blks = inode->i_blocks >> (V5_SB(sb)->blk_bits - SECTOR_SHIFT);
+	if (a->keep)	/* this frees nothing */
+		advfs_v5_txn_keep_reserve(t);
 	for (; pos < a->end && n < PUNCH_PIECES && !advfs_v5_txn_half_full(t);
 	    pos = x.off + x.len, n++) {
 		if (fatal_signal_pending(current))
@@ -669,13 +880,17 @@ static int v5_dio_written(struct kiocb *iocb, ssize_t size, int error,
 	loff_t end = iocb->ki_pos + size;
 
 	if (error || size <= 0)
-		return error;
+		goto out;
 	if (flags & IOMAP_DIO_UNWRITTEN ||
 	    end > READ_ONCE(V5_I(inode)->disk_size))
 		error = v5_written(inode, iocb->ki_pos, size, true);
 	/* Only with the inode lock, which the writer still has then */
 	if (!error && end > i_size_read(inode))
 		i_size_write(inode, end);
+out:
+	/* Others have nothing to give back, and can end in an interrupt */
+	if (flags & IOMAP_DIO_UNWRITTEN)
+		v5_settle(inode, 1);
 	return error;
 }
 
@@ -721,17 +936,22 @@ out:
 	return ret;
 }
 
-static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
+/* wait is for the rest of a write, as there can be only one end of it. synced is
+ * set if the device has everything that O_DSYNC needs. */
+static ssize_t v5_write_once(struct kiocb *iocb, struct iov_iter *from,
+    bool wait, bool *synced)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
-	bool synced = false;
 	loff_t size;
 	ssize_t ret;
 
-	if (iocb->ki_flags & IOCB_DIRECT) {
+	*synced = false;
+	if (iocb->ki_flags & IOCB_DIRECT && !wait) {
+		*synced = true;
 		ret = v5_dio_shared(iocb, from);
 		if (ret != -EAGAIN)
 			return ret;
+		*synced = false;
 	}
 
 	inode_lock(inode);
@@ -756,7 +976,7 @@ static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (iocb->ki_flags & IOCB_DIRECT) {
 		ret = iomap_dio_rw(iocb, from, V5_IOMAP, &v5_dio_ops,
 		    IOMAP_DIO_FORCE_WAIT, NULL, 0);
-		synced = ret != -ENOTBLK;
+		*synced = ret != -ENOTBLK;
 	}
 	/* Also if the pages could not be dropped for a direct write */
 	if (ret == -ENOTBLK)
@@ -764,7 +984,42 @@ static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		    &v5_write_ops, NULL);
 out:
 	inode_unlock(inode);
-	return ret > 0 && !synced ? generic_write_sync(iocb, ret) : ret;
+	return ret;
+}
+
+static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	unsigned int tries = 0;
+	ssize_t ret, done = 0;
+	bool synced, sync = false;
+
+	for (;;) {
+		struct iov_iter rest = *from;
+		const loff_t pos = iocb->ki_pos;
+
+		v5_write_begin(inode);
+		ret = v5_write_once(iocb, from, done || tries, &synced);
+		v5_write_end(inode);
+		if (ret > 0) {
+			done += ret;
+			sync |= !synced;
+			tries = 0;
+			/* The rest would go behind what others append */
+			if (iocb->ki_flags & IOCB_APPEND)
+				break;
+		} else if (ret == -ENOSPC && iocb->ki_pos == pos) {
+			*from = rest;
+		} else {
+			break;
+		}
+		if (!iov_iter_count(from) ||
+		    !v5_flush_accepted(inode->i_sb, &tries))
+			break;
+	}
+	if (!done)
+		return ret;
+	return sync ? generic_write_sync(iocb, done) : done;
 }
 
 int advfs_v5_set_size(struct inode *inode, loff_t size)
@@ -875,7 +1130,8 @@ static int v5_fill_range(struct inode *inode, loff_t pos, loff_t end)
 	return 0;
 }
 
-static long v5_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
+static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
+    loff_t len)
 {
 	struct inode *inode = file_inode(file);
 	struct address_space *mapping = inode->i_mapping;
@@ -906,6 +1162,19 @@ static long v5_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
 		err = advfs_v5_set_size(inode, end);
 out:
 	inode_unlock(inode);
+	return err;
+}
+
+static long v5_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
+{
+	struct inode *inode = file_inode(file);
+	unsigned int tries = 0;
+	int err;
+
+	/* What was done already is no work the second time */
+	do {
+		err = v5_fallocate_once(file, mode, pos, len);
+	} while (err == -ENOSPC && v5_flush_accepted(inode->i_sb, &tries));
 	if (!err && (file->f_flags & O_DSYNC || IS_SYNC(inode)))
 		err = vfs_fsync(file, 0);
 	return err;
@@ -915,15 +1184,20 @@ static vm_fault_t v5_page_mkwrite(struct vm_fault *vmf)
 {
 	struct file *file = vmf->vma->vm_file;
 	struct super_block *sb = file_inode(file)->i_sb;
+	unsigned int tries = 0;
 	vm_fault_t ret;
 
 	if (advfs_v5_shut_down(sb))
 		return VM_FAULT_SIGBUS;
 	sb_start_pagefault(sb);
 	file_update_time(file);
-	filemap_invalidate_lock_shared(file->f_mapping);
-	ret = iomap_page_mkwrite(vmf, V5_IOMAP, NULL);
-	filemap_invalidate_unlock_shared(file->f_mapping);
+	do {
+		v5_write_begin(file_inode(file));
+		filemap_invalidate_lock_shared(file->f_mapping);
+		ret = iomap_page_mkwrite(vmf, V5_IOMAP, NULL);
+		filemap_invalidate_unlock_shared(file->f_mapping);
+		v5_write_end(file_inode(file));
+	} while (ret == VM_FAULT_SIGBUS && v5_flush_accepted(sb, &tries));
 	sb_end_pagefault(sb);
 	return ret;
 }

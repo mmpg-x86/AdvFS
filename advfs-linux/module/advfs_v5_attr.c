@@ -624,7 +624,7 @@ static int set_attr(struct inode *inode, uint8_t space, const char *name,
 	a->mode = mode;
 	a->now = current_time(inode);
 	down_write(&vi->attr_sem);
-	err = advfs_v5_run(inode->i_sb, set_txn, set_done, a);
+	err = advfs_v5_run_flush(inode->i_sb, set_txn, set_done, a);
 	up_write(&vi->attr_sem);
 	kfree(a);
 	if (!err && (IS_SYNC(inode) || (S_ISDIR(mode) && IS_DIRSYNC(inode))))

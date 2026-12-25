@@ -640,7 +640,7 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 	if (!err)
 		err = first_attrs(a, def, acl);
 	if (!err)
-		err = advfs_v5_run(sb, create_txn, create_done, a);
+		err = advfs_v5_run_flush(sb, create_txn, create_done, a);
 	advfs_v5_free_attrs(a->attrs);
 	if (err) {
 		/* There is nothing of it on the disk */
@@ -828,7 +828,7 @@ static int v5_link(struct dentry *old, struct inode *dir,
 	err = V5_I(inode)->uncut ? advfs_v5_truncate(inode,
 	    V5_I(inode)->disk_size, false) : 0;
 	if (!err)
-		err = advfs_v5_run(dir->i_sb, link_txn, names_done, a);
+		err = advfs_v5_run_flush(dir->i_sb, link_txn, names_done, a);
 	if (!err) {
 		ihold(inode);
 		d_instantiate(dentry, inode);
@@ -1001,7 +1001,7 @@ static int v5_rename(advfs_idmap_t *idmap, struct inode *dir,
 	a->name2 = &dentry2->d_name;
 	a->exchange = flags & RENAME_EXCHANGE;
 	a->now = current_time(dir);
-	err = advfs_v5_run(dir->i_sb, rename_txn, names_done, a);
+	err = advfs_v5_run_flush(dir->i_sb, rename_txn, names_done, a);
 	if (!err)
 		err = force_if_sync(dir, dir2);
 	kfree(a);

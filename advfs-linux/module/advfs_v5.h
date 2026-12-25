@@ -91,6 +91,12 @@ struct v5_sb {
 	bool			log_open;
 	bool			down;		/* no reads any more */
 	bool			norecovery;
+	/* How many blocks can the maps of files need for data that is in the
+	 * page cache, or on its way to the device? At most that. */
+	atomic64_t		accepted;
+	spinlock_t		acc_lock;
+	struct list_head	acc_list;	/* the files with this data */
+	struct mutex		flush_lock;	/* one thread writes it */
 	bool			vols_change;	/* a volume is being added or
 						 * removed */
 	char			*volume_paths;
@@ -144,6 +150,12 @@ struct v5_inode {
 	struct work_struct	ioend_work;	/* after writing */
 	spinlock_t		ioend_lock;
 	struct list_head	ioends;
+	spinlock_t		acc_lock;	/* for the next ones. Taken
+						 * before that of v5_sb. */
+	unsigned int		acc_users;	/* writes under way */
+	uint64_t		acc;		/* its part of accepted */
+	uint64_t		acc_from, acc_end;	/* the last blocks */
+	struct list_head	acc_list;	/* if acc is not 0 */
 	uint64_t		room_blk;	/* a folder has no room before */
 	struct mutex		index_lock;	/* for making the index */
 	unsigned long		index_wait;	/* jiffies, or 0. None before
@@ -312,6 +324,10 @@ extern const struct xattr_handler * const advfs_v5_xattr_handlers[];
 extern const struct address_space_operations advfs_v5_aops;
 extern const struct file_operations advfs_v5_file_fops;
 extern const struct inode_operations advfs_v5_file_iops;
+uint64_t advfs_v5_reserved(const struct v5_sb *vs);
+void advfs_v5_accept_drop(struct inode *inode);
+int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg);
 void advfs_v5_init_data(struct inode *inode);
 void advfs_v5_ioend_work(struct work_struct *work);
 int advfs_v5_set_size(struct inode *inode, loff_t size);

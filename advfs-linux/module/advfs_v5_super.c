@@ -966,6 +966,9 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	init_rwsem(&vs->sbi.bdev_sem);
 	mutex_init(&vs->lock);
 	mutex_init(&vs->txn_lock);
+	mutex_init(&vs->flush_lock);
+	spin_lock_init(&vs->acc_lock);
+	INIT_LIST_HEAD(&vs->acc_list);
 	init_rwsem(&vs->set_dir.sem);
 	init_rwsem(&vs->work.sem);
 	INIT_LIST_HEAD(&vs->sets);

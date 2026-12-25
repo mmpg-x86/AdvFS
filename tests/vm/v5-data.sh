@@ -298,6 +298,90 @@ P
 }
 
 # The programs of xfstests
+# Data in every other block of what fallocate() got, on a volume where nothing
+# else can be made any more. The maps need blocks for the pieces, from the
+# reserve, and write() has already worked.
+pieces() {	# block size
+	mkfs $1 $(($1 > 16 ? 300 : 100))
+	mnt rw || { fail "pieces $1: no mount"; return; }
+	python3 - $M $(($1 * 1024)) <<'P' || fail "pieces $1"
+import errno, os, sys
+mnt, bs = sys.argv[1], int(sys.argv[2])
+def until_full(f):
+    n = 0
+    try:
+        while True:
+            f(n)
+            n += 1
+    except OSError as e:
+        if e.errno != errno.ENOSPC:
+            raise
+    return n
+files = []
+def big(n):
+    fd = os.open(f"{mnt}/big{n}", os.O_RDWR | os.O_CREAT)
+    files.append(fd)
+    os.posix_fallocate(fd, 0, 300 * bs)
+until_full(big)
+# As many pieces as there can be, in the smallest files too
+until_full(lambda n: os.posix_fallocate(files[0], (300 + n) * bs, bs))
+until_full(lambda n: os.close(os.open(f"{mnt}/f{n}", os.O_CREAT | os.O_EXCL)))
+st = os.statvfs(mnt)
+print(f"{len(files)} files, {st.f_bfree} of {st.f_blocks} free")
+want = []
+for i, fd in enumerate(files):
+    for k in range(0, os.fstat(fd).st_size // bs, 2):
+        data = b"%7d%9d" % (i, k) * (bs // 16)
+        assert os.pwrite(fd, data, k * bs) == bs
+        want.append((fd, k, data))
+for fd in files:
+    os.fsync(fd)
+st = os.statvfs(mnt)
+print(f"{len(want)} blocks written, {st.f_bfree} of {st.f_blocks} free")
+open("/proc/sys/vm/drop_caches", "w").write("3")
+for fd, k, data in want:
+    if os.pread(fd, bs, k * bs) != data:
+        sys.exit(f"block {k} is different")
+    if os.pread(fd, bs, (k + 1) * bs).strip(bytes(1)):
+        sys.exit(f"block {k + 1} is not empty")
+P
+	umount $M
+	check "pieces $1"
+	mnt rw && rm -rf $M/* || fail "pieces $1: not deleted"
+	umount $M
+	check "pieces $1, deleted"
+}
+
+# Many small files at once: the blocks that their maps could need are more than there
+# are, but none of them is needed
+small() {	# block size
+	mkfs $1 $(($1 > 16 ? 300 : 40))
+	mnt rw || { fail "small $1: no mount"; return; }
+	python3 - $M $(($1 * 1024)) <<'P' || fail "small $1"
+import errno, os, sys
+mnt, bs = sys.argv[1], int(sys.argv[2])
+os.mkdir(f"{mnt}/d")
+free, n = os.statvfs(mnt).f_bfree, 0
+try:
+    while True:
+        with open(f"{mnt}/d/{n}", "w") as f:
+            f.write(f"file {n}")
+        n += 1
+except OSError as e:
+    if e.errno != errno.ENOSPC:
+        raise
+print(f"{n} small files in {free} blocks")
+if n < free * 3 // 4:
+    sys.exit("too few")
+os.sync()
+for i in range(n):
+    if open(f"{mnt}/d/{i}").read() != f"file {i}":
+        sys.exit(f"other contents: {i}")
+P
+	umount $M
+	check "small $1"
+}
+
 stress() {	# block size, seed
 	local d=/xfstests/ltp ops i
 	[ -x $d/fsx ] && [ -x $d/fsstress ] || return 0
@@ -363,6 +447,8 @@ for bs in ${V5_BLOCKS:-4 16 64}; do
 	fi
 	umount $M
 	full $bs
+	pieces $bs
+	small $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do
 		for how in end flush crash; do
 			data $bs $seed ${V5_OPS:-1500} $how

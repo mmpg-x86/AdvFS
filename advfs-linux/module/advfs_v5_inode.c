@@ -760,6 +760,8 @@ struct inode *advfs_v5_alloc_inode(struct super_block *sb)
 	INIT_WORK(&vi->ioend_work, advfs_v5_ioend_work);
 	INIT_LIST_HEAD(&vi->ioends);
 	spin_lock_init(&vi->ioend_lock);
+	spin_lock_init(&vi->acc_lock);
+	INIT_LIST_HEAD(&vi->acc_list);
 	mutex_init(&vi->index_lock);
 	return &vi->vfs_inode;
 }
@@ -785,6 +787,8 @@ void advfs_v5_evict_inode(struct inode *inode)
 	struct v5_inode *vi = V5_I(inode);
 
 	truncate_inode_pages_final(&inode->i_data);
+	flush_work(&vi->ioend_work);
+	advfs_v5_accept_drop(inode);
 	/* Not a new one that is not on the disk */
 	if ((!inode->i_nlink || vi->uncut) && !is_bad_inode(inode) &&
 	    !vi->read_only && vi->file && V5_SB(inode->i_sb)->txn) {
