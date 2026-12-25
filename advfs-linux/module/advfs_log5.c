@@ -107,9 +107,9 @@ static int log5_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	int err = log5_rw(ctx, off, buf, len, REQ_OP_READ | REQ_META);
 
-	/* BLK_STS_MEDIUM and BLK_STS_PROTECTION. A device with only -EIO for
-	 * everything does not tell enough. */
-	return err == -ENODATA || err == -EILSEQ ? ADVFS5_LOG_MEDIUM : err;
+	/* BLK_STS_MEDIUM. A device with only -EIO for everything does not tell
+	 * enough. */
+	return err == -ENODATA ? ADVFS5_LOG_MEDIUM : err;
 }
 
 static int log5_flush(struct advfs_log5 *l, struct advfs_volume *but)
@@ -799,9 +799,14 @@ static void log5_apply(struct advfs_log5 *l, const struct advfs_log5_change *c)
 static void log5_forget(struct advfs_log5 *l, uint32_t vd, uint64_t blk)
 {
 	struct advfs_volume *vol = advfs_extent_volume(l->sbi, vd);
-	struct buffer_head *bh = __find_get_block(vol->bdev, blk, l->blk_size);
 	struct advfs_log5_blk *b;
+	struct buffer_head *bh;
 
+	if (WARN_ON_ONCE(!vol || !vol->bdev))
+		return;
+	/* The other one does not find a buffer whose page is being moved, and
+	 * then a replay could write old contents over the next file here */
+	bh = __find_get_block_nonatomic(vol->bdev, blk, l->blk_size);
 	if (!bh)
 		return;
 	b = bh->b_private;
@@ -1109,11 +1114,11 @@ bad:
 		/* That can be over the next time, so there is nothing to
 		 * repair */
 		if (scan.bad_page != ADVFS5_LOG_NO_PAGE)
-			pr_err("reading page %u of the journal (byte %llu) failed with error %d\n",
+			pr_err("reading page %u of the journal (byte %llu) failed with error %d, run fsck if it stays\n",
 			    l->sbi->sb->s_id, scan.bad_page,
 			    log5_page_at(l, g, scan.bad_page), io.error);
 		else
-			pr_err("reading the journal failed with error %d\n",
+			pr_err("reading the journal failed with error %d, run fsck if it stays\n",
 			    l->sbi->sb->s_id, io.error);
 		err = io.error;
 		goto out;
@@ -1174,6 +1179,31 @@ static void log5_free_all(struct advfs_log5 *l)
 	l->live = NULL;
 }
 
+/* Whether the log can be where the volume header says, and buffers be used */
+static bool log5_check_place(const struct advfs_log5 *l, uint64_t len,
+    uint32_t unit)
+{
+	uint64_t size = bdev_nr_bytes(l->vol->bdev);
+	uint32_t i;
+
+	if ((unit != 4096 && unit != 16384 && unit != 65536) ||
+	    (l->blk_size != 4096 && l->blk_size != 16384 &&
+	    l->blk_size != 65536))
+		return false;
+	if (l->start % unit || len % unit || l->start > size ||
+	    len > size - l->start)
+		return false;
+	for (i = 1; i <= l->sbi->max_vd_index; i++) {
+		struct advfs_volume *vol = advfs_extent_volume(l->sbi, i);
+
+		/* log5_forget() has to find what others have read */
+		if (vol && vol->bdev &&
+		    WARN_ON_ONCE(block_size(vol->bdev) != l->blk_size))
+			return false;
+	}
+	return true;
+}
+
 int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
     const uint8_t uuid[16], struct advfs_volume *vol, uint64_t start,
     uint64_t len, uint32_t unit, uint32_t blk_size, bool read_only)
@@ -1199,11 +1229,22 @@ int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
 	for (i = 0; i < ADVFS5_LOG_MAX_FLIGHT; i++)
 		l->seg[i].log = l;
 
+	if (!log5_check_place(l, len, unit)) {
+		pr_err("the journal has an impossible place or size, run fsck\n",
+		    sbi->sb->s_id);
+		return -EUCLEAN;
+	}
 	memcpy(g.uuid, uuid, sizeof(g.uuid));
 	len /= ADVFS5_LOG_PGSZ;
 	if (len < 6ULL * g.unit || len > 0x7FFFFFFF)
 		return -EUCLEAN;
 	g.ring = (uint32_t)len - 2 * g.unit;
+	if (bdev_logical_block_size(vol->bdev) > ADVFS5_LOG_PGSZ) {
+		pr_err("the journal has pages of %u bytes, but the device has sectors of %u\n",
+		    sbi->sb->s_id, ADVFS5_LOG_PGSZ,
+		    bdev_logical_block_size(vol->bdev));
+		return -EINVAL;
+	}
 	/* A torn write of a segment would damage the one before it */
 	if (!read_only && bdev_physical_block_size(vol->bdev) > unit) {
 		pr_err("the physical sectors have %u bytes, more than the journal is made for, so only a read-only mount is possible\n",

@@ -305,7 +305,9 @@ int blkdev_issue_flush(struct block_device *bdev);
 
 struct buffer_head *__getblk(struct block_device *bdev, sector_t blk,
     uint32_t size);
-struct buffer_head *__find_get_block(struct block_device *bdev, sector_t blk,
+#define block_size(b)		((void)(b), BLKSZ)
+#define bdev_logical_block_size(b)	((void)(b), 512U)
+struct buffer_head *__find_get_block_nonatomic(struct block_device *bdev, sector_t blk,
     uint32_t size);
 void brelse(struct buffer_head *bh);
 void lock_buffer(struct buffer_head *bh);
