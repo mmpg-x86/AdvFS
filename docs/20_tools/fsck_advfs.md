@@ -556,6 +556,10 @@ the check.  This finds the files whose extent map
 [leaves out an mcell](#a-broken-chain-of-extent-mcells), although the map can
 be read.  They are named, and count as problems.  If damage keeps the check
 from finding the owners of all blocks, it can name files that lack nothing.
+If the check finds errors, `-S` prints their number and exits with 4:
+`fsck_advfs finds <n> errors in the volume.  Files that have no message here
+can have wrong contents too.`  This is for volumes that are not of Tru64 UNIX.
+For those see [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 - A journal that needs replay is replayed in memory.
 - If the tag of the root directory is damaged, the root directory is looked
@@ -589,6 +593,10 @@ from finding the owners of all blocks, it can name files that lack nothing.
   `system.posix_acl_*` are copied, but not `user.overlay.*`.  All others, such
   as `trusted.*` and the rest of `security.*`, are never restored, also for
   root.  They are counted as attributes that were not copied.
+- With a POSIX ACL the group bits of the mode are its mask, the most that
+  anybody in the ACL can get, and not the rights of the group.  If the ACL is
+  lost, or the target does not take it, the group gets no rights, and this is
+  reported.
 - Hard links are kept, going by the link count of the file.  If a link cannot
   be made, a copy is made and reported.  The same is so for a second name of a
   regular file whose link count is wrong.
@@ -631,10 +639,11 @@ Some messages about single files:
 | `the file is lost, and so is its name` | A tag in use leads to no file, and no name of it was found. |
 | `another name of a directory that is copied already` | The directory is copied once. |
 | `not complete: the file <why>` | The map of the file is damaged. |
-| `not complete: its extent map leaves out a part, and pages of the copy can be wrong` | A file lacks an mcell. |
+| `not complete: its extent map leaves out a part, and pages of the copy can be wrong` | A file lacks an mcell, or, on Tru64 UNIX, has blocks that another file has too. |
 | `its extent map leaves out a part: names can be missing` | The same for a directory. |
 | `<n> pages could not be read` | They are holes in the copy. |
 | `extended attributes are lost` | The attributes are damaged. |
+| `<n> pages behind the end of the file are left out, and they have data: the size can be wrong` | This counts as a problem.  Without data in these pages it is only a note. |
 
 If set-id bits or capabilities were left out, a line says for how many files.
 This does not count as a problem.  The last line is
@@ -690,6 +699,15 @@ differences:
 - All filesets of a domain together copy at most four times the size of the
   volumes, and each one at most twice the size.  A file beyond that is reported
   as `left out: the files have far more data than the volumes`.
+- Before the copy, the maps of the files are compared with the storage bitmap.
+  Reported are blocks that belong to more than one file, blocks of files that
+  are free in the bitmap, and blocks in use that no file has.  Files that share
+  blocks are named, and so is a fileset whose frag file shares blocks.  A
+  device can be larger than its volume.
+- A fileset whose state is neither that of one in use nor of one being deleted
+  is copied, and this is reported.  Only filesets being deleted are left out.
+- If the attributes of the root directory of a fileset are lost, its directory
+  keeps mode 0700.
 - The log is not replayed.  After a crash the last changes can be missing or
   incomplete.  This is reported if the attributes of the volume can be read.
 - Property lists become `user.*` attributes.  Those whose name is too long for
@@ -708,6 +726,12 @@ Messages for these volumes include:
 | `The directory of the filesets is damaged.` | The filesets are searched for in the metadata. |
 | `Fileset <n>: its name and its tag directory are lost.` | Its files are searched for in the metadata. |
 | `Fileset "<name>" is a clone, and its original is lost: ...` | Only what the clone has itself is copied. |
+| `Fileset <n> has the state <s> and not that of one in use: ...` | Its files can be incomplete. |
+| `Volume <n>: <k> KB belong to more than one file.` | See above. |
+| `Volume <n>: files have <k> KB that are free in the storage bitmap: ...` | These files can have other data. |
+| `Volume <n>: <k> KB are in use, but no file has them: ...` | Files can lack a part, or be missing. |
+| `Volume <n>: the storage bitmap cannot be read, ...` | The maps cannot be compared with it. |
+| `Fileset "<name>": the frag file has blocks of other files: ...` | Small files and the ends of others can have wrong contents. |
 
 Each of these counts as a problem.  If no
 fileset is found, `-S` says `there is no fileset in the domain` and exits with
