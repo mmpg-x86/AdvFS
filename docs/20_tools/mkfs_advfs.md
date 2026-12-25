@@ -161,8 +161,9 @@ cannot mount it.
 | `-s size` | As for version 4. |
 | `-F` | As for version 4. |
 
-Without `-l` the log is 1/128 of a volume below 8 GiB and 1/2048 of a larger
-one, at least the minimum above and at most 1 GiB.
+Without `-l` the log is 1/128 of a volume below 8 GiB, but at least the minimum
+above.  From 8 GiB on it is 1/2048 of the volume, at least 64 MiB and at most
+1 GiB.
 
 ```
 $ mkfs_advfs -x v5 -s 64m v.img

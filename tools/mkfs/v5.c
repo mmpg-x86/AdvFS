@@ -76,12 +76,16 @@ log_bytes(const struct v5 *m)
 	const uint64_t min = log_min(m->blk_size);
 	uint64_t len = m->log_size;
 
-	if (len == 0) {
-		len = m->size < 8U * GIB ? m->size / 128U : m->size / 2048U;
-		if (len > GIB)
-			len = GIB;
+	if (len == 0 && m->size < 8U * GIB) {
+		len = m->size / 128U;
 		if (len < min)
 			len = min;
+	} else if (len == 0) {
+		len = m->size / 2048U;
+		if (len < 64U * MIB)
+			len = 64U * MIB;
+		if (len > GIB)
+			len = GIB;
 	} else if (len < min || len > GIB) {
 		fprintf(stderr, "mkfs_advfs: with blocks of %u bytes a log has "
 		    "%u to 1024 MiB\n", m->blk_size, (unsigned)(min / MIB));
@@ -674,12 +678,17 @@ v5_make(const struct v5 *m, int fd)
 		fprintf(stderr, "mkfs_advfs: not enough memory\n");
 		goto out;
 	}
-	if (!make_header(&mk) || !write_all(&mk, area))
+	if (!make_header(&mk)) {
+		fprintf(stderr, "mkfs_advfs: %s: cannot make a header\n",
+		    m->path);
 		goto out;
-	/* Read all of it as the other tools do, which share no code with this
-	 * file */
+	}
+	if (!write_all(&mk, area))
+		goto out;
+	/* Read all of it as the other tools do.  They share the headers of the
+	 * format and a few helpers with this file, but not the layout. */
 	if (advfs5_check(&mk.v, 1, stderr, &res) != ADVFS_E_OK ||
-	    res.nerr > 0 || res.nleak > 0 || res.nold > 0) {
+	    res.nerr > 0 || res.nleak > 0 || res.nold > 0 || res.replay) {
 		fprintf(stderr, "mkfs_advfs: the new volume has errors\n");
 		goto out;
 	}

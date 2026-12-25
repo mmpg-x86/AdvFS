@@ -138,6 +138,11 @@ It is also in doubt if there is such a header, but the first magic number is the
 old one, with a wrong checksum.  Without any of these, the volume is taken as
 one of version 4.  The second magic number does not count here.
 
+Before a repair writes to a volume without a good superblock, the start of each
+64 KiB of the device is read, to find a lost header of version 5.  That takes
+hours on a very large device.  A place that cannot be read there is a doubt,
+too, so the repair is refused.
+
 The other tools refuse a volume of version 5 or newer, and change nothing.  The
 message is `<volume>: this volume has version 5 of the format, or a newer one, which
 these tools do not know; nothing was changed`.  If the first magic number is
