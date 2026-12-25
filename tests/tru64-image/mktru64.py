@@ -62,8 +62,7 @@ def basic(c, **kw):
     c.dom.finish()
 
 
-def frags(c, **kw):
-    """Every frag size, enough of them to cross pages and groups."""
+def fill_frags(c, **kw):
     s = FileSet(c.domain(**kw), 'frags')
     for k in range(1, 8):
         s.mkdir('/%dk' % k)
@@ -77,6 +76,12 @@ def frags(c, **kw):
     s.unlink('/7k/f000')
     s.file('/1k/again', 1000)
     s.file('/7k/again', 7000)
+    return s
+
+
+def frags(c, **kw):
+    """Every frag size, enough of them to cross pages and groups."""
+    fill_frags(c, **kw)
     c.dom.finish()
 
 
@@ -307,6 +312,58 @@ def raised(c, first=3, **kw):
         v.set_page_versions(first, [0])
 
 
+def old_frags(c, **kw):
+    """The frags of version 2 in all sizes, some of them freed again."""
+    frags(c, **kw)
+    for v in c.dom.vols:
+        v.set_page_versions(2)
+
+
+def raised_frags(c, **kw):
+    """Old frag groups, and new ones that were made after the raise to 3."""
+    s = fill_frags(c, **kw)
+    s.frag_version = 1
+    for i in range(150):
+        s.file('/2k/new%03d' % i, 2000 - i)
+    s.unlink('/3k/f001')
+    s.file('/3k/new', 3000)
+    c.dom.finish()
+    for v in c.dom.vols:
+        v.set_page_versions(2)
+        v.set_page_versions(3, [0])
+
+
+def small_frags(c, new=False, **kw):
+    """The same with less in it, for tests/old-volumes."""
+    s = FileSet(c.domain(**kw), 'frags')
+    s.text = True
+    for k in range(1, 8):
+        s.mkdir('/%dk' % k)
+        for i in range(140 if k == 1 else 25):
+            s.file('/%dk/f%03d' % (k, i), k * 1024 - i % 1000)
+        s.file('/%dk/behind-pages' % k, 3 * PG + k * 1024 - 5)
+        for i in range(0, 25, 4):
+            s.unlink('/%dk/f%03d' % (k, i))
+    s.file('/1k/again', 1000)
+    s.file('/7k/again', 7000)
+    if new:
+        s.frag_version = 1
+        for i in range(140):
+            s.file('/2k/new%03d' % i, 2000 - i)
+    c.dom.finish()
+    for v in c.dom.vols:
+        v.set_page_versions(2)
+        v.set_page_versions(3 if new else 2, [0])
+
+
+def half_raised(c, **kw):
+    """Two volumes, of which only one was raised"""
+    volumes(c, **kw)
+    for v in c.dom.vols:
+        v.set_page_versions(2)
+    c.dom.vols[0].set_page_versions(3, [0])
+
+
 CASES = {}
 for f in (basic, frags, sparse, extents, dirs, special, proplists, sets,
           tags, volumes, clone, dirtylog):
@@ -314,6 +371,12 @@ for f in (basic, frags, sparse, extents, dirs, special, proplists, sets,
     CASES['v3-' + f.__name__] = (f, {'version': 3})
 CASES['v3-raised'] = (raised, {'version': 3})
 CASES['v2-tags'] = (raised, {'version': 3, 'first': 2})
+CASES['v2-small'] = (small_frags, {'version': 3, 'frag_version': 0})
+CASES['v3-raised-small'] = (small_frags, {'version': 3, 'frag_version': 0,
+                                          'new': True})
+CASES['v3-half-raised'] = (half_raised, {'version': 3, 'frag_version': 0})
+CASES['v2-frags'] = (old_frags, {'version': 3, 'frag_version': 0})
+CASES['v3-raised-frags'] = (raised_frags, {'version': 3, 'frag_version': 0})
 
 
 def main():
