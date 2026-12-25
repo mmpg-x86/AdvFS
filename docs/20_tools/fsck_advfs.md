@@ -45,9 +45,9 @@ and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
 
 [Format version 5](README.md#format-version-5) is EXPERIMENTAL.  `fsck_advfs`
 checks such a volume and frees leaks.  It can repair only these errors: a damaged
-header, damaged fixed cells that have a good copy, and errors in the bitmap and
-the summary of the free space.  Some damage of these kinds [cannot be
-repaired](#what-is-done).  The rest of this page is about version 4, unless
+header, damaged fixed cells that have a good copy, errors in the bitmap and the
+summary of the free space, and a damaged log.  Some damage of these kinds [cannot
+be repaired](#what-is-done).  The rest of this page is about version 4, unless
 it says otherwise.
 
 `fsck_advfs` does this if the first volume that is given certainly [has version
@@ -108,11 +108,20 @@ volume table.
 was made for, or if the header has an unknown mark for the log and the log is
 clean.
 
+A mount refuses a volume if its log is damaged: a segment that was durable is
+missing, the first segment is damaged, no anchor is valid, or a page cannot be
+read.  `fsck_advfs` then checks what there is if the good part of the log is
+replayed.  It prints `[ERR]  log: <why>`, the pages that cannot be read and what
+is lost.  Only `-y` makes a new log, because changes can be lost that a program
+has synced.  A log of a newer version, a record that makes no sense and read
+errors that say nothing about the log are not repaired.
+
 `-n` writes nothing.  `-p` and `-y` write only if there is no error other than
 those in the fixed cells and the free space that can be repaired, no volume is
 missing and nothing on the volume is unknown to `fsck_advfs`.  `-p` also writes
 nothing if a line ends with `from an earlier time`.  `-y` also writes
-if the other errors are only damaged headers that it can write again.  A summary
+if the other errors are only damaged headers that it can write again, and a
+damaged log.  A summary
 whose header has a newer version is not touched: it is an error that stays.
 
 1. `-y` writes a damaged header at byte 131072 again, from its newest good
@@ -127,6 +136,14 @@ whose header has a newer version is not touched: it is an error that stays.
 Steps 4 and 5 go through the log of the volume.  After a power cut in step 5 the
 volume can still have errors in the bitmap and the summary, but no others, and
 the next run repairs them.
+
+With a damaged log, `-y` does not do step 2.  After step 3 it writes the good
+part of the log to its place, does steps 4 and 5 without the log, and makes a
+new log as the last step.  Until then every mount refuses the volume, so after a
+power cut the next run starts again.  Pages of the log that cannot be read are
+written with zeros first and read back.  If that fails, `fsck_advfs` says
+`writing the repairs failed`, the exit status is 8 and the volume stays refused.
+Replace the drive then.
 
 With any other error they write nothing, not even the replay.
 
@@ -232,17 +249,34 @@ The bitmap or its summary was repaired.
 CLEAN: repaired
 ```
 
+A damaged log needs `-y`:
+
+```
+$ fsck_advfs -p x.img
+[ERR]  log: the oldest segment is damaged
+       It was marked as clean, so nothing should be lost.
+0 files, 1 folders, 0 other, 604 of 16384 blocks in use
+NOT CLEAN: 1 errors, 0 leaks; nothing was written; "fsck_advfs -y" makes a new log
+
+$ fsck_advfs -y x.img
+[ERR]  log: the oldest segment is damaged
+       It was marked as clean, so nothing should be lost.
+0 files, 1 folders, 0 other, 604 of 16384 blocks in use
+A new log was made.  All that could be replayed was replayed before.
+CLEAN: repaired
+```
+
 ### The last lines and the exit status
 
 | Output | Exit status |
 |--------|-------------|
 | `CLEAN` | 0.  Also after a replay of the log: `The volume was not unmounted: the log was replayed.` |
-| `CLEAN: repaired` | 1.  Something other than the log was written.  The lines before say what: `The header was written again from a copy.`, `The copies of the header were written again.`, `The fixed cells were written again from their copy.`, `The bitmap or its summary was repaired.` (also if only the summary was wrong), `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
+| `CLEAN: repaired` | 1.  Something was written that was not only a replay of the log.  The lines before say what: `A new log was made.  All that could be replayed was replayed before.`, `The header was written again from a copy.`, `The copies of the header were written again.`, `The fixed cells were written again from their copy.`, `The bitmap or its summary was repaired.` (also if only the summary was wrong), `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
 | `CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 0.  Only with `-n`. |
 | `NOT CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 4.  Only with `-n --strict`. |
 | `CLEAN: <n> leaks` | 0.  `-p` and `-y`, after `The free space is left as it is: <why>`. |
 | `NOT CLEAN: <n> leaks` | 4.  The same with `--strict`. |
-| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`.  With `-n`, if the only errors are ones in the fixed cells and the free space that `-p` repairs, it adds `"fsck_advfs -p" repairs that`.  If the only errors can be repaired and a line ends with `from an earlier time`, `-n` and `-p` add `"fsck_advfs -y" goes back to the older cells` instead. |
+| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If the log is good and damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`.  With `-n`, if the only errors are ones in the fixed cells and the free space that `-p` repairs, it adds `"fsck_advfs -p" repairs that`.  If the only errors can be repaired and a line ends with `from an earlier time`, `-n` and `-p` add `"fsck_advfs -y" goes back to the older cells` instead.  If the log is damaged and `-y` can repair all errors, `-n` and `-p` add `"fsck_advfs -y" makes a new log`. |
 | `NOT CLEAN: the copies of the header cannot be written again: <why>` | 4.  Only with `-n`.  The copies are not equal to the header, `fsck_advfs` may only read the volume, and the check finds no error. |
 | `NOT CLEAN: the log cannot be replayed: <why>; nothing was written` | 4 |
 | `NOT CLEAN: this cannot be repaired: <why>; nothing was written` | 4.  `fsck_advfs` may only read the volume, and the copies of the header are not equal to it or there are errors in the fixed cells or the free space that could be repaired. |
