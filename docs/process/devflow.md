@@ -100,6 +100,20 @@ drives, one serial number on each line: `$ADVFS_DATA_DIR/test-drives`, or the
 file that `ADVFS_TEST_DRIVES` names.  It never formats a drive that holds `/` or
 the data directory.  Otherwise it stops with exit status 2.
 
+### KUnit tests
+
+`advfs-linux/module/advfs_kunit.c` tests functions of the module that need no
+disk. They are not in a normal build. For a kernel with `CONFIG_KUNIT=y`:
+
+```sh
+make -C <kernel build> M=$PWD/advfs-linux/module CONFIG_ADVFS_KUNIT_TEST=y modules
+scripts/qemu-xfstests.sh <bzImage> advfs-linux/module/advfs.ko tests/vm/kunit.sh
+```
+
+The tests run when the module is loaded, and `tests/vm/kunit.sh` looks at the
+results. Numbers that the tools can be tested with as well are in headers in
+`tests/unit`, such as `units_vectors.h`.
+
 ### Test machines
 
 - Both QEMU scripts use KVM if the user can read and write `/dev/kvm`, and fall
