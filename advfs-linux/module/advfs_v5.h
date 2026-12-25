@@ -327,6 +327,8 @@ static inline bool advfs_v5_down(struct super_block *sb)
 }
 
 /* advfs_v5_super.c */
+struct v5_set *advfs_v5_mounted_set(struct super_block *sb, uint32_t num,
+    uint32_t reuse);
 struct v5_set *advfs_v5_get_set(struct super_block *sb, uint64_t num);
 
 /* advfs_v5_inode.c */
@@ -339,6 +341,8 @@ int advfs_v5_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 struct inode *advfs_v5_iget(struct super_block *sb, struct v5_set *set,
     uint64_t file, uint32_t reuse, bool any_reuse);
+struct inode *advfs_v5_iget_handle(struct super_block *sb, struct v5_set *set,
+    uint64_t file, uint32_t reuse);
 struct inode *advfs_v5_iget_deleted(struct super_block *sb, struct v5_set *set,
     uint64_t file, uint32_t reuse);
 int advfs_v5_getattr(advfs_idmap_t *idmap, const struct path *path,
@@ -372,6 +376,7 @@ int advfs_v5_set_size(struct inode *inode, loff_t size);
 
 /* advfs_v5_dir.c */
 extern const struct file_operations advfs_v5_dir_fops;
+extern const struct export_operations advfs_v5_export_ops;
 struct advfs5_blk_owner advfs_v5_folder_owner(struct inode *dir, uint64_t blk);
 struct dentry *advfs_v5_dir_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags);

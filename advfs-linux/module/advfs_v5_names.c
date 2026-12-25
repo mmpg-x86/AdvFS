@@ -444,7 +444,7 @@ static int rename_whiteout(struct v5_txn *t, struct names *a,
 static void names_done(void *arg);
 
 struct create {
-	struct inode		*inode;		/* not hashed before the end */
+	struct inode		*inode;		/* hashed by create_done() */
 	struct inode		*dir;
 	const struct qstr	*name;		/* NULL for one without */
 	struct names		*rename;	/* it gets the old name */
@@ -454,6 +454,7 @@ struct create {
 	uint64_t		work;
 	struct v5_attr		*attrs;
 	bool			evm;
+	bool			inserted;
 };
 
 static bool put_data(advfs5_cell_t *c, const char *data, uint32_t off,
@@ -573,6 +574,8 @@ static void create_done(void *arg)
 	else
 		advfs_v5_rec_done(&a->dir_rec);
 	V5_I(a->inode)->set->files++;
+	/* Before a file handle can find the number on the disk */
+	a->inserted = !advfs_v5_insert(a->inode);
 }
 
 static int force_if_sync(struct inode *a, struct inode *b)
@@ -667,8 +670,9 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 		kfree(a);
 		goto out_acl;
 	}
-	if (!advfs_v5_fill_file(inode, &a->rec.after)) {
-		WARN_ON_ONCE(1);
+	/* Its number was free a moment ago */
+	if (WARN_ON_ONCE(!a->inserted ||
+	    !advfs_v5_fill_file(inode, &a->rec.after))) {
 		err = -EIO;
 	} else {
 		advfs_v5_set_link(inode);
@@ -678,16 +682,13 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 			set_cached_acl(inode, ACL_TYPE_DEFAULT, def);
 		if (acl)
 			set_cached_acl(inode, ACL_TYPE_ACCESS, acl);
-		if (advfs_v5_insert(inode)) {
-			/* Its number was free a moment ago */
-			WARN_ON_ONCE(1);
-			err = -EIO;
-		}
 	}
 	if (!err && a->evm && advfs_v5_new_evm(inode, dir, name))
 		advfs_err(sb, "file %llu of %s has no checksum for EVM\n",
 		    vi->file, vi->set->name);
-	if (err) {
+	if (err && a->inserted) {
+		iget_failed(inode);
+	} else if (err) {
 		make_bad_inode(inode);
 		iput(inode);
 	}

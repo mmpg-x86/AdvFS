@@ -4,6 +4,7 @@
  */
 
 #include <linux/buffer_head.h>
+#include <linux/exportfs.h>
 #include <linux/filelock.h>
 #include <linux/sched/signal.h>
 
@@ -122,4 +123,124 @@ const struct file_operations advfs_v5_dir_fops = {
 	.unlocked_ioctl	= advfs_v5_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,
 	.setlease	= generic_setlease,
+};
+
+/* ------------------------------------------------------------------ */
+/* File handles, for NFS and open_by_handle_at()                      */
+/* ------------------------------------------------------------------ */
+
+/* The kernel has no type for these. No other filesystem reads them. */
+#define V5_FID		0xa5
+#define V5_FID_PARENT	0xa6
+
+struct v5_fid {
+	uint64_t	file;
+	uint32_t	reuse;
+	uint32_t	set, set_reuse;
+	uint32_t	parent_reuse;	/* from here on only V5_FID_PARENT */
+	uint64_t	parent;
+} __packed __aligned(4);
+
+#define V5_FID_LEN	(offsetof(struct v5_fid, parent_reuse) / 4)
+#define V5_FID_PARENT_LEN (sizeof(struct v5_fid) / 4)
+
+static int v5_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
+    struct inode *parent)
+{
+	const int len = parent ? V5_FID_PARENT_LEN : V5_FID_LEN;
+	struct v5_fid *fid = (struct v5_fid *)fh;
+	const struct v5_inode *vi = V5_I(inode);
+
+	if (*max_len < len) {
+		*max_len = len;
+		return FILEID_INVALID;
+	}
+	*max_len = len;
+	fid->file = vi->file;
+	fid->reuse = inode->i_generation;
+	fid->set = vi->set->num;
+	fid->set_reuse = vi->set->reuse;
+	if (!parent)
+		return V5_FID;
+	fid->parent = V5_I(parent)->file;
+	fid->parent_reuse = parent->i_generation;
+	return V5_FID_PARENT;
+}
+
+static struct dentry *v5_fh_to_dentry(struct super_block *sb, struct fid *fh,
+    int len, int type)
+{
+	const struct v5_fid *fid = (const struct v5_fid *)fh;
+	struct v5_set *set;
+
+	if ((type != V5_FID || len < V5_FID_LEN) &&
+	    (type != V5_FID_PARENT || len < V5_FID_PARENT_LEN))
+		return NULL;
+	set = advfs_v5_mounted_set(sb, fid->set, fid->set_reuse);
+	if (!set)
+		return ERR_PTR(-ESTALE);
+	return d_obtain_alias(advfs_v5_iget_handle(sb, set, fid->file,
+	    fid->reuse));
+}
+
+static struct dentry *v5_fh_to_parent(struct super_block *sb, struct fid *fh,
+    int len, int type)
+{
+	const struct v5_fid *fid = (const struct v5_fid *)fh;
+	struct v5_set *set;
+
+	if (type != V5_FID_PARENT || len < V5_FID_PARENT_LEN)
+		return NULL;
+	set = advfs_v5_mounted_set(sb, fid->set, fid->set_reuse);
+	if (!set)
+		return ERR_PTR(-ESTALE);
+	return d_obtain_alias(advfs_v5_iget_handle(sb, set, fid->parent,
+	    fid->parent_reuse));
+}
+
+static struct dentry *v5_get_parent(struct dentry *child)
+{
+	struct inode *dir = d_inode(child);
+	const advfs5_dirent_t *e;
+	struct buffer_head *bh;
+	uint64_t file = 0;
+	uint32_t reuse = 0;
+
+	/* A handle can say anything about its parent */
+	if (!S_ISDIR(dir->i_mode))
+		return ERR_PTR(-ENOTDIR);
+	bh = v5_folder_block(dir, 0);
+	if (IS_ERR(bh))
+		return ERR_CAST(bh);
+	/* It has "." and "..", see advfs5_folder_check(). A rename can change
+	 * the second one. */
+	e = advfs5_dirent_next(bh->b_data, V5_SB(dir->i_sb)->blk_size, NULL);
+	e = advfs5_dirent_next(bh->b_data, V5_SB(dir->i_sb)->blk_size, e);
+	if (e) {
+		lock_buffer(bh);
+		file = ADVFS_R64(e->file);
+		reuse = ADVFS_R32(e->reuse);
+		unlock_buffer(bh);
+	}
+	brelse(bh);
+	return d_obtain_alias(advfs_v5_iget_handle(dir->i_sb, V5_I(dir)->set,
+	    file, reuse));
+}
+
+/* What nfsd has told a client must survive a crash */
+static int v5_commit_metadata(struct inode *inode)
+{
+	int err = sync_inode_metadata(inode, 1);
+	int ret = V5_SB(inode->i_sb)->txn ?
+	    advfs_log5_force(&V5_SB(inode->i_sb)->log) : 0;
+
+	return err ? err : ret;
+}
+
+const struct export_operations advfs_v5_export_ops = {
+	.encode_fh	= v5_encode_fh,
+	.fh_to_dentry	= v5_fh_to_dentry,
+	.fh_to_parent	= v5_fh_to_parent,
+	.get_parent	= v5_get_parent,
+	.commit_metadata = v5_commit_metadata,
 };

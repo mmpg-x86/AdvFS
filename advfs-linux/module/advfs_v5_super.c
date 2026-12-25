@@ -597,6 +597,22 @@ struct v5_set *advfs_v5_get_set(struct super_block *sb, uint64_t num)
 	return set;
 }
 
+/* One that was mounted before, as a file handle comes from one of these. NULL if
+ * there is none. */
+struct v5_set *advfs_v5_mounted_set(struct super_block *sb, uint32_t num,
+    uint32_t reuse)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct v5_set *set, *found = NULL;
+
+	mutex_lock(&vs->lock);
+	list_for_each_entry(set, &vs->sets, list)
+		if (set->num == num && set->reuse == reuse && set->mounted)
+			found = set;
+	mutex_unlock(&vs->lock);
+	return found;
+}
+
 /* The first fileset that is mounted has the number of the block device, as there
  * are programs that look for a mount with it. Nobody has seen another number
  * before. */
@@ -1134,6 +1150,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	sb->s_magic = MSFS_MAGIC;
 	sb->s_xattr = advfs_v5_xattr_handlers;
+	sb->s_export_op = &advfs_v5_export_ops;
 	sb->s_qcop = &advfs_v5_quotactl_ops;
 	sb->s_quota_types = QTYPE_MASK_USR | QTYPE_MASK_GRP;
 	vs->sbi.quota = opts->quota;

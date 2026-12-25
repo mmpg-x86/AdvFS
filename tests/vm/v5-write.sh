@@ -370,6 +370,86 @@ P
 	dmesg -C
 }
 
+# File handles: also guessed ones, for files that are just being created or deleted
+handles() {	# block size
+	mkfs $1
+	mnt rw || { fail "handles $1: no mount"; return; }
+	dmesg -C
+	python3 - $M $V <<'P' || fail "handles $1"
+import ctypes, errno, os, struct, subprocess, sys, time
+M, I = sys.argv[1:]
+libc = ctypes.CDLL(None, use_errno=True)
+
+def handle(path):
+    buf = ctypes.create_string_buffer(struct.pack("Ii", 128, 0) + bytes(128))
+    mnt = ctypes.c_int()
+    if libc.name_to_handle_at(-100, path.encode(), buf, ctypes.byref(mnt), 0):
+        sys.exit(f"{path}: no handle, {os.strerror(ctypes.get_errno())}")
+    n, kind = struct.unpack_from("Ii", buf.raw)
+    return kind, buf.raw[8:8 + n]
+
+def open_handle(root, kind, data):
+    fd = libc.open_by_handle_at(root, struct.pack("Ii", len(data), kind) + data, os.O_RDONLY)
+    return fd if fd >= 0 else -ctypes.get_errno()
+
+root = os.open(M, os.O_RDONLY)
+os.mkdir(f"{M}/d")
+for i in range(8):
+    with open(f"{M}/d/{i}", "w") as f:
+        f.write(f"file {i}")
+known = [handle(f"{M}/d/{i}") for i in range(8)]
+end, kids = time.time() + 20, []
+for k in range(8):
+    kids.append(os.fork())
+    if kids[-1]:
+        continue
+    n = opened = 0
+    while time.time() < end:
+        n += 1
+        if k < 4:       # new files get the numbers of the old ones
+            for j in range(4):
+                with open(f"{M}/d/new{k}{j}", "w") as f:
+                    f.write("x" * 5000)
+            for j in range(4):
+                os.unlink(f"{M}/d/new{k}{j}")
+            continue
+        if n % 50 == 1:
+            try:
+                kind, data = handle(f"{M}/d/new{n % 4}0") if os.path.exists(f"{M}/d/new{n % 4}0") \
+                    else known[7]
+            except SystemExit:
+                kind, data = known[7]
+            num, reuse = struct.unpack_from("<QI", data)
+        fd = open_handle(root, kind, struct.pack("<QI", num + n % 5, reuse + n % 7) + data[12:])
+        if fd >= 0:
+            opened += 1
+            os.close(fd)
+        elif -fd not in (errno.ESTALE, errno.ENOMEM):
+            print(f"guessed handle: {os.strerror(-fd)}")
+            os._exit(1)
+    if k >= 4 and not opened:
+        print("no guessed handle was right")
+    os._exit(0)
+if any([os.waitpid(k, 0)[1] for k in kids]):
+    sys.exit("a process failed")
+os.unlink(f"{M}/d/3")
+os.close(root)
+subprocess.run(["umount", M], check=True)
+subprocess.run(["mount", "-t", "advfs", "-o", "experimental", I, M], check=True)
+root = os.open(M, os.O_RDONLY)
+for i, (kind, data) in enumerate(known):
+    fd = open_handle(root, kind, data)
+    if i == 3:
+        if fd != -errno.ESTALE:
+            sys.exit(f"handle of a deleted file: {fd}")
+    elif fd < 0 or os.read(fd, 100) != f"file {i}".encode():
+        sys.exit(f"handle {i} after a mount: {fd}")
+P
+	dmesg | grep -E "damaged|corrupt|WARNING" && fail "handles $1: messages"
+	umount $M
+	check "handles $1"
+}
+
 # rename() that leaves a device 0:0 with the old name, as overlayfs needs it
 whiteouts() {	# block size
 	mkfs $1
@@ -635,6 +715,7 @@ for bs in 4 16 64; do
 	moved $bs 1
 	moved $bs 3
 	whiteouts $bs
+	handles $bs
 	large $bs
 	full $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do

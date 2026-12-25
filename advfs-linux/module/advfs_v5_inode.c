@@ -683,28 +683,59 @@ int advfs_v5_insert(struct inode *inode)
 	    v5_iget_test, &key);
 }
 
+/* Where the number of a file comes from. A name cannot go away meanwhile, as its
+ * folder is locked, and the list of unfinished work is only read by a mount. */
+enum v5_from { V5_NAME, V5_WORK, V5_HANDLE };
+
+/* Is there still a file with this number? */
+static int v5_look(struct super_block *sb, struct v5_key *key, uint32_t reuse,
+    bool any_reuse, uint32_t *now)
+{
+	int err = advfs_v5_file_lookup(sb, &key->set->dir,
+	    ADVFS5_DIRECTORY_FILE(key->set->num), key->set->reuse, key->file,
+	    &key->cell, now);
+
+	return !err && !any_reuse && *now != reuse ? -ENOENT : err;
+}
+
 static struct inode *v5_iget(struct super_block *sb, struct v5_set *set,
-    uint64_t file, uint32_t reuse, bool any_reuse)
+    uint64_t file, uint32_t reuse, bool any_reuse, enum v5_from from)
 {
 	struct v5_key key = { .set = set, .file = file };
 	struct inode *inode;
 	uint32_t now;
 	int err;
 
-	err = advfs_v5_file_lookup(sb, &set->dir,
-	    ADVFS5_DIRECTORY_FILE(set->num), set->reuse, file, &key.cell, &now);
-	if (!err && !any_reuse && now != reuse)
-		err = -ENOENT;
+	err = v5_look(sb, &key, reuse, any_reuse, &now);
 	if (err)
 		return ERR_PTR(err);
+	if (from == V5_HANDLE) {
+		inode = ilookup5(sb, v5_hash(set, file), v5_iget_test, &key);
+		if (inode)
+			return inode;
+		/* A new file is in the cache before its transaction ends */
+		mutex_lock(&V5_SB(sb)->txn_lock);
+		mutex_unlock(&V5_SB(sb)->txn_lock);
+	}
 	inode = iget5_locked(sb, v5_hash(set, file), v5_iget_test, v5_iget_set,
 	    &key);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
 	if (!advfs_inode_is_new(inode))
 		return inode;
+	/* It can have been deleted while this waited for the end of the old
+	 * inode. From here on nobody can do that. */
+	err = from == V5_HANDLE ? v5_look(sb, &key, reuse, false, &now) : 0;
+	V5_I(inode)->cell = key.cell;
 	inode->i_generation = now;
-	err = v5_fill_inode(inode);
+	if (!err)
+		err = v5_fill_inode(inode);
+	if (!err && !inode->i_nlink && from != V5_WORK) {
+		/* Its deletion belongs to the next mount, not to the end of
+		 * this use */
+		V5_I(inode)->read_only = true;
+		err = from == V5_HANDLE ? -ENOENT : -EUCLEAN;
+	}
 	if (err) {
 		if (err == -EUCLEAN)
 			advfs_corrupt(sb, "file %llu of %s is damaged\n", file,
@@ -726,15 +757,12 @@ static struct inode *v5_iget(struct super_block *sb, struct v5_set *set,
 struct inode *advfs_v5_iget(struct super_block *sb, struct v5_set *set,
     uint64_t file, uint32_t reuse, bool any_reuse)
 {
-	struct inode *inode = v5_iget(sb, set, file, reuse, any_reuse);
+	struct inode *inode = v5_iget(sb, set, file, reuse, any_reuse, V5_NAME);
 
-	/* If it was in memory already, it can have lost its name just now */
+	/* One that was in memory already */
 	if (!IS_ERR(inode) && !inode->i_nlink) {
 		advfs_corrupt(sb, "file %llu of %s has a name, but no links\n",
 		    file, set->name);
-		/* The end of its use must not delete it */
-		if (!V5_I(inode)->work)
-			V5_I(inode)->read_only = true;
 		iput(inode);
 		return ERR_PTR(-EUCLEAN);
 	}
@@ -745,7 +773,27 @@ struct inode *advfs_v5_iget(struct super_block *sb, struct v5_set *set,
 struct inode *advfs_v5_iget_deleted(struct super_block *sb, struct v5_set *set,
     uint64_t file, uint32_t reuse)
 {
-	return v5_iget(sb, set, file, reuse, false);
+	return v5_iget(sb, set, file, reuse, false, V5_WORK);
+}
+
+/* One from a file handle, which can be gone. A file without a name is one that
+ * somebody has open. */
+struct inode *advfs_v5_iget_handle(struct super_block *sb, struct v5_set *set,
+    uint64_t file, uint32_t reuse)
+{
+	struct inode *inode;
+
+	if (file < ADVFS5_FILE_FIRST && file != ADVFS5_FILE_ROOT)
+		return ERR_PTR(-ESTALE);
+	inode = v5_iget(sb, set, file, reuse, false, V5_HANDLE);
+	if (inode == ERR_PTR(-ENOENT))
+		return ERR_PTR(-ESTALE);
+	/* Another file can have the number since the look at the directory */
+	if (!IS_ERR(inode) && inode->i_generation != reuse) {
+		iput(inode);
+		return ERR_PTR(-ESTALE);
+	}
+	return inode;
 }
 
 struct inode *advfs_v5_alloc_inode(struct super_block *sb)
