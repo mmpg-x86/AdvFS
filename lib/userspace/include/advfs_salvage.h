@@ -90,6 +90,24 @@ bool advfs_copy_prop(const char *name, uint32_t flags);
 /* The device that a copy gets.  False: none. */
 bool advfs_copy_dev(const advfs_src_t *src, uint32_t rdev, dev_t *dev);
 
+/* What was copied: files, problems, and files without their set-id bits.  room
+ * is set before the first fileset, UINT64_MAX for no limit but the volumes. */
+typedef struct advfs_copy_sum {
+	uint64_t	 room;		/* KB that may still be copied */
+	uint32_t	 nfiles, nbad, npriv;
+} advfs_copy_sum_t;
+
+/*
+ * Copy one fileset to an open, empty directory, which gets the attributes of
+ * the root directory.  The counts are added to sum.  Only an error that stops
+ * the copy is returned; the other problems are in sum, and reported to log.
+ * top must belong to the caller and be closed to others (mode 0700), and what
+ * advfs_salvage() says about the process is true here too.  For a fileset of
+ * Tru64 look at nomem of its advfs_t64_t behind each call.
+ */
+int advfs_copy_fileset(const advfs_src_t *src, int top, uint32_t flags,
+    FILE *log, advfs_copy_sum_t *sum);
+
 /*
  * Copy everything that can be read to a new directory, or an empty one of the
  * caller.  Files without a name, or with one in a directory that is lost, go

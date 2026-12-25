@@ -65,4 +65,9 @@ typedef struct advfs_t64 {
 int  advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log);
 void advfs_t64_close(advfs_t64_t *t);
 
+/* Make a directory for a fileset in the open directory top, and open it.  name
+ * gets its name: that of the fileset, if it can be one.  -1: errno */
+int  advfs_t64_set_dir(const advfs_t64_set_t *set, int top, char *name,
+    size_t size);
+
 #endif /* _ADVFS_T64_H_ */

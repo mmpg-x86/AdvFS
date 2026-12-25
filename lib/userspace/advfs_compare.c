@@ -986,22 +986,23 @@ compare_root(struct cm *cm, int top)
 }
 
 int
-advfs_compare(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
+advfs_compare_fileset(const advfs_src_t *src, int top, uint32_t flags,
+    FILE *log, advfs_compare_sum_t *sum)
 {
 	struct cm_file *p;
 	struct statvfs vfs;
 	struct stat st;
-	advfs_src_t src;
 	struct rlimit lim;
 	struct cm *cm;
 	uint32_t h;
 	bool raised;
-	int top, rc = ADVFS_E_OK;
+	int rc = ADVFS_E_OK;
 
-	if (dom->nchanged > 0 || dom->savepoint)
+	if (fstat(top, &st) != 0 || fstatvfs(top, &vfs) != 0) {
+		fprintf(stderr, "the copy cannot be read: %s\n",
+		    strerror(errno));
 		return ADVFS_E_IO;
-	if (dom->tru64)
-		return ADVFS_E_LEGACY_IMAGE;
+	}
 	cm = calloc(1, sizeof(*cm));
 	if (cm != NULL)
 		cm->files = calloc(NHASH, sizeof(*cm->files));
@@ -1010,20 +1011,13 @@ advfs_compare(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 		fprintf(stderr, "not enough memory\n");
 		return ADVFS_E_NOMEM;
 	}
-	top = open_quiet(AT_FDCWD, dir, O_DIRECTORY);
-	if (top < 0 || fstat(top, &st) != 0 || fstatvfs(top, &vfs) != 0) {
-		fprintf(stderr, "%s: %s\n", dir, strerror(errno));
-		rc = ADVFS_E_IO;
-		goto out;
-	}
 	cm->dev = st.st_dev;
 	/* Holes are not smaller than that, whatever blocks the volume has */
 	cm->bsize = vfs.f_bsize > 0 ? vfs.f_bsize : ADVFS_PGSZ;
 	cm->flags = flags;
 	cm->log = log;
-	cm->src = &src;
-	cm->nbad = advfs_src_init(&src, dom, log);
-	cm->ntags = src.td_pages * ADVFS_TD_TAGS_PG;
+	cm->src = src;
+	cm->ntags = src->td_pages * ADVFS_TD_TAGS_PG;
 	cm->named = calloc(1, cm->ntags / 8U + 1U);
 	raised = advfs_raise_nofile(&lim);
 	if (cm->named == NULL)
@@ -1032,23 +1026,14 @@ advfs_compare(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 		compare_root(cm, top);
 	if (raised)
 		(void)setrlimit(RLIMIT_NOFILE, &lim);
-	advfs_dom_discard(dom);
-	advfs_dom_load(dom);
 	if (cm->nomem) {
 		fprintf(stderr, "not enough memory\n");
 		rc = ADVFS_E_NOMEM;
-		goto out;
 	}
-	if (cm->nfilled > 0)
-		fprintf(log, "note: %u files have fewer holes than on the "
-		    "volume, and take more space\n", cm->nfilled);
-	fprintf(log, "%u files compared, %u differences, %u things that cannot "
-	    "be compared\n", cm->nfiles, cm->ndiff, cm->nbad);
-	if (cm->ndiff + cm->nbad > 0)
-		rc = ADVFS_E_CORRUPT;
-out:
-	if (top >= 0)
-		close(top);
+	sum->nfiles += cm->nfiles;
+	sum->ndiff += cm->ndiff;
+	sum->nbad += cm->nbad;
+	sum->nfilled += cm->nfilled;
 	for (h = 0; h < NHASH; h++) {
 		while ((p = cm->files[h]) != NULL) {
 			cm->files[h] = p->next;
@@ -1060,4 +1045,45 @@ out:
 	free(cm->named);
 	free(cm);
 	return rc;
+}
+
+int
+advfs_compare_report(const advfs_compare_sum_t *sum, FILE *log)
+{
+	if (sum->nfilled > 0)
+		fprintf(log, "note: %u files have fewer holes than on the "
+		    "volume, and take more space\n", sum->nfilled);
+	fprintf(log, "%u files compared, %u differences, %u things that cannot "
+	    "be compared\n", sum->nfiles, sum->ndiff, sum->nbad);
+	return sum->ndiff + sum->nbad > 0 ? ADVFS_E_CORRUPT : ADVFS_E_OK;
+}
+
+int
+advfs_compare_open(const char *dir)
+{
+	return open_quiet(AT_FDCWD, dir, O_DIRECTORY);
+}
+
+int
+advfs_compare(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
+{
+	advfs_compare_sum_t sum = { 0, 0, 0, 0 };
+	advfs_src_t src;
+	int top, rc;
+
+	if (dom->nchanged > 0 || dom->savepoint)
+		return ADVFS_E_IO;
+	if (dom->tru64)
+		return ADVFS_E_LEGACY_IMAGE;
+	top = advfs_compare_open(dir);
+	if (top < 0) {
+		fprintf(stderr, "%s: %s\n", dir, strerror(errno));
+		return ADVFS_E_IO;
+	}
+	sum.nbad = advfs_src_init(&src, dom, log);
+	rc = advfs_compare_fileset(&src, top, flags, log, &sum);
+	advfs_dom_discard(dom);
+	advfs_dom_load(dom);
+	close(top);
+	return rc == ADVFS_E_OK ? advfs_compare_report(&sum, log) : rc;
 }
