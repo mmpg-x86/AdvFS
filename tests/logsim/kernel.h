@@ -25,7 +25,7 @@
 
 typedef uint16_t u16;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long long u64;
 typedef uint64_t sector_t;
 
 #ifndef EUCLEAN
@@ -278,6 +278,11 @@ struct buffer_head {
 #define ADVFS_W32(x)		(x)
 
 /* build.sh takes the limits of the journal from the commit */
+typedef u64 advfs_blk_t;	/* the old module has 32 bits */
+#define advfs_blk_fits(b)	((b) <= U32_MAX)
+#define advfs_blk_to_disk(b)	((uint32_t)(b))
+#define advfs_vol_blks(v)	(bdev_nr_bytes((v)->bdev) / ADVFS_PGSZ)
+
 #define ADVFS_VDS_ACTIVE	1
 
 struct super_block {
@@ -318,11 +323,13 @@ struct advfs_volume {
 struct advfs_run {
 	struct list_head list;
 	struct advfs_volume *vol;
-	uint32_t start, count;
+	advfs_blk_t start;
+	uint32_t count;
 };
 
 struct advfs_journal {
-	uint32_t log_blk, log_pg_count, next_lsn, tail_pg, used_pgs;
+	advfs_blk_t log_blk;
+	uint32_t log_pg_count, next_lsn, tail_pg, used_pgs;
 	uint32_t commit_lsn, stable_lsn, disk_stable_lsn, dir_lsn;
 	struct mutex log_lock;
 	advfs_log_pg_t **batch;
