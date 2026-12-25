@@ -16,7 +16,17 @@
 #define log5_place	module_place
 #define log5_read	module_read
 #define log5_begin	module_begin
+/* A new epoch forgets the segments before it, so what a replay has written must be
+ * durable on each volume. The flush in front of the first segment would hide that. */
+#include "advfs5_run.h"
+#define advfs5_run_after(...)	\
+	do {							\
+		CHECK(io_all_placed() ||			\
+		    !"blocks of a replay are not durable");	\
+		advfs5_run_after(__VA_ARGS__);			\
+	} while (0)
 #include "advfs_log5.c"
+#undef advfs5_run_after
 #undef log5_poll
 #undef log5_place
 #undef log5_read

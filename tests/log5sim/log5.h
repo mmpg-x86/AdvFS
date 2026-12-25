@@ -45,6 +45,7 @@ int io_write(uint64_t off, const void *buf, size_t len, int flags);
 int io_write_count(void);
 bool io_done(int id);
 bool io_durable(int id);
+bool io_all_placed(void);		/* no block is only in a cache */
 void io_wait(int id);
 void io_flush(int vd);		/* the cache of one volume */
 bool io_progress(void);		/* a write arrives, false if there is none */

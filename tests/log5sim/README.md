@@ -75,6 +75,11 @@ fsync are durable after it, and that nothing is left after an unmount.
 In between, somebody else reads blocks of the device into their buffers, as a
 backup of the device or a search for filesystems does.
 
+When a mount begins a new epoch, all blocks that its replay has written must be durable
+on every volume. The first segment of the epoch is written after a flush of all
+volumes too, so without this check nobody would notice if one of the two flushes was
+missing.
+
 The work that moves the tail must be queued as soon as the ring is half full, and
 while any block is not in its place. An fsync that failed must not be followed by
 one that succeeds. Now and then the filesystem is shut down, and the next mount

@@ -283,6 +283,16 @@ bool io_durable(int id)
 	return find(id) < 0;
 }
 
+bool io_all_placed(void)
+{
+	int i;
+
+	for (i = 0; i < nr_ops; i++)
+		if (ops[i].off >= BLK_OFF(&geo, 0))
+			return false;
+	return true;
+}
+
 void io_wait(int id)
 {
 	/* Others can be faster */
