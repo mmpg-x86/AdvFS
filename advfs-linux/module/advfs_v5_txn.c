@@ -1167,6 +1167,8 @@ static void map_install(struct txn_map *m)
 	m->map->nr = m->m.height ? 0 : m->m.count;
 	m->map->height = m->m.height;
 	m->map->root = m->m.root;
+	/* See map_gen() */
+	smp_store_release(&m->map->gen, m->map->gen + 1);
 	m->list = NULL;
 }
 

@@ -370,8 +370,12 @@ static int work_add(struct v5_txn *t, struct inode *inode, uint32_t kind,
 	advfs5_work_t *w = NULL;
 	struct txn_map *m;
 	uint32_t i = 0;
+	/* A deletion takes over the entry of a truncate */
+	const bool mine = V5_I(inode)->uncut && inode->i_nlink;
 
-	for (; owner.pos < vs->work_blks; owner.pos++) {
+	if (mine)
+		owner.pos = div_u64_rem(V5_I(inode)->work, per, &i);
+	for (; !mine && owner.pos < vs->work_blks; owner.pos++) {
 		struct buffer_head *bh;
 		void *p;
 
@@ -801,7 +805,11 @@ static int v5_link(struct dentry *old, struct inode *dir,
 	a->inode = inode;
 	a->name = &dentry->d_name;
 	a->now = current_time(inode);
-	err = advfs_v5_run(dir->i_sb, link_txn, names_done, a);
+	/* Without a name it was not in the list for that */
+	err = V5_I(inode)->uncut ? advfs_v5_truncate(inode,
+	    V5_I(inode)->disk_size) : 0;
+	if (!err)
+		err = advfs_v5_run(dir->i_sb, link_txn, names_done, a);
 	if (!err) {
 		ihold(inode);
 		d_instantiate(dentry, inode);
@@ -985,9 +993,29 @@ static int v5_rename(advfs_idmap_t *idmap, struct inode *dir,
 struct cut {
 	struct inode	*inode;
 	uint64_t	end;		/* blocks that stay */
+	bool		sized;		/* the file gets a new size */
+	uint64_t	size;
 	bool		more;
+	bool		worked;
+	uint64_t	work;
 	struct v5_rec	rec;
 };
+
+/* After a crash, the blocks behind the new end of a file have to go before it
+ * can grow. A file without a name is in the list already, for all its blocks. */
+static int cut_work(struct v5_txn *t, struct cut *a)
+{
+	struct v5_inode *vi = V5_I(a->inode);
+
+	if (!a->inode->i_nlink)
+		return 0;
+	if (vi->uncut)
+		return a->more ? 0 : work_remove(t, a->inode, vi->work);
+	if (!a->more || !a->sized)
+		return 0;
+	a->worked = true;
+	return work_add(t, a->inode, ADVFS5_WORK_TRUNCATE, a->size, &a->work);
+}
 
 /* Free blocks from the end, as many as fit in a transaction */
 static int cut_txn(struct v5_txn *t, void *arg)
@@ -1003,9 +1031,17 @@ static int cut_txn(struct v5_txn *t, void *arg)
 	uint64_t len = 0;
 	int64_t blks;
 
-	a->more = true;
+	a->more = a->worked = false;
 	if (!rec_get(t, &a->rec, inode))
 		return -EIO;
+	if (a->sized)
+		a->rec.f->size = ADVFS_W64(a->size);
+	/* A cell that is full of other things has no room for a map */
+	if (!vi->map.list && !vi->map.height) {
+		a->rec.after = *a->rec.f;
+		return cut_work(t, a);
+	}
+	a->more = true;
 	m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
 	while (m && !advfs_v5_txn_half_full(t)) {
 		uint64_t stop = a->end;
@@ -1038,34 +1074,58 @@ static int cut_txn(struct v5_txn *t, void *arg)
 	if (S_ISDIR(inode->i_mode))
 		a->rec.f->size = ADVFS_W64((x.off + x.len) << vs->blk_bits);
 	a->rec.after = *a->rec.f;
+	if (cut_work(t, a))
+		return -EIO;
 	return advfs_v5_txn_count(t, vi->set, 0, blks);
 }
 
 static void cut_done(void *arg)
 {
-	rec_done(&((struct cut *)arg)->rec);
+	struct cut *a = arg;
+	struct v5_inode *vi = V5_I(a->inode);
+
+	rec_done(&a->rec);
+	if (a->worked)
+		vi->work = a->work;
+	if (a->sized || vi->uncut)
+		vi->uncut = a->more;
+	if (a->sized)
+		vi->disk_size = a->size;
+	a->sized = false;
 }
 
-int advfs_v5_cut(struct inode *inode, uint64_t blks)
+static int cut(struct inode *inode, uint64_t blks, bool sized, uint64_t size)
 {
 	struct v5_map *map = &V5_I(inode)->map;
 	struct cut *a;
 	int err;
 
-	/* A cell that is full of other things has no room for a map */
-	if (!map->list && !map->height)
+	if (!map->list && !map->height && !sized)
 		return 0;
 	a = kzalloc(sizeof(*a), GFP_NOFS);
 	if (!a)
 		return -ENOMEM;
 	a->inode = inode;
 	a->end = blks;
+	a->sized = sized;
+	a->size = size;
 	do {
 		err = advfs_v5_run(inode->i_sb, cut_txn, cut_done, a);
 		cond_resched();
 	} while (!err && a->more);
 	kfree(a);
 	return err;
+}
+
+int advfs_v5_cut(struct inode *inode, uint64_t blks)
+{
+	return cut(inode, blks, false, 0);
+}
+
+int advfs_v5_truncate(struct inode *inode, uint64_t size)
+{
+	return cut(inode, DIV_ROUND_UP_ULL(size, V5_SB(inode->i_sb)->blk_size),
+	    true, size);
 }
 
 /* The blocks of the value of an attribute. Its list can go on in the next
@@ -1191,6 +1251,7 @@ int advfs_v5_finish_work(struct super_block *sb)
 	struct advfs5_blk_owner owner = {
 		.magic = ADVFS5_BLK_WORK, .file = work_cell.file };
 	uint32_t i, n = 0;
+	int err = 0;
 
 	for (; owner.pos < vs->work_blks; owner.pos++) {
 		for (i = 0; i < per; i++) {
@@ -1198,6 +1259,7 @@ int advfs_v5_finish_work(struct super_block *sb)
 			struct v5_set *set;
 			struct inode *inode;
 			advfs5_work_t w;
+			bool cut;
 
 			bh = advfs_v5_map_bread(sb, &vs->work, &owner);
 			if (IS_ERR(bh))
@@ -1206,7 +1268,8 @@ int advfs_v5_finish_work(struct super_block *sb)
 			brelse(bh);
 			if (!w.file)
 				continue;
-			if (ADVFS_R16(w.kind) != ADVFS5_WORK_DELETE) {
+			cut = ADVFS_R16(w.kind) == ADVFS5_WORK_TRUNCATE;
+			if (!cut && ADVFS_R16(w.kind) != ADVFS5_WORK_DELETE) {
 				advfs_err(sb, "the list of unfinished work has something that this module does not know, so the filesystem can only be mounted read-only\n");
 				return -EROFS;
 			}
@@ -1223,19 +1286,36 @@ int advfs_v5_finish_work(struct super_block *sb)
 				return PTR_ERR(inode);
 			}
 			V5_I(inode)->work = owner.pos * per + i;
-			if (inode->i_nlink) {
-				advfs_corrupt(sb, "file %llu of %s is to be deleted, but has a name\n",
-				    ADVFS_R64(w.file), set->name);
+			if (cut != !!inode->i_nlink ||
+			    (cut && !S_ISREG(inode->i_mode))) {
+				advfs_corrupt(sb, "file %llu of %s with mode %o and %u names is to be %s\n",
+				    ADVFS_R64(w.file), set->name,
+				    inode->i_mode, inode->i_nlink, cut ?
+				    "truncated" : "deleted");
+				V5_I(inode)->read_only = true;
 				iput(inode);
 				return -EUCLEAN;
 			}
+			if (cut && V5_I(inode)->read_only) {
+				advfs_err(sb, "a truncate of file %llu of %s needs a newer module, so the filesystem can only be mounted read-only\n",
+				    ADVFS_R64(w.file), set->name);
+				iput(inode);
+				return -EROFS;
+			}
+			if (cut) {
+				V5_I(inode)->uncut = true;
+				err = advfs_v5_cut(inode, DIV_ROUND_UP_ULL(
+				    V5_I(inode)->disk_size, vs->blk_size));
+			}
 			iput(inode);	/* this deletes it */
+			if (err)
+				return err;
 			n++;
 			cond_resched();
 		}
 	}
 	if (n)
-		advfs_info(sb, "deleted %u files that had no name any more\n",
+		advfs_info(sb, "finished deleting or truncating %u files\n",
 		    n);
 	return 0;
 }
@@ -1275,8 +1355,6 @@ int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	err = setattr_prepare(idmap, dentry, attr);
 	if (err)
 		return err;
-	if (attr->ia_valid & ATTR_SIZE)
-		return -EOPNOTSUPP;
 	if (attr->ia_valid & ATTR_MODE && !S_ISLNK(inode->i_mode)) {
 		/* It would have to change too */
 		acl = get_inode_acl(inode, ACL_TYPE_ACCESS);
@@ -1285,6 +1363,19 @@ int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 		posix_acl_release(acl);
 		if (acl)
 			return -EOPNOTSUPP;
+	}
+	if (attr->ia_valid & ATTR_SIZE) {
+		/* truncate() leaves these to the filesystem, which knows
+		 * whether the size changes */
+		if (attr->ia_size != i_size_read(inode) &&
+		    !(attr->ia_valid & (ATTR_CTIME | ATTR_MTIME))) {
+			attr->ia_ctime = current_time(inode);
+			attr->ia_mtime = attr->ia_ctime;
+			attr->ia_valid |= ATTR_CTIME | ATTR_MTIME;
+		}
+		err = advfs_v5_set_size(inode, attr->ia_size);
+		if (err)
+			return err;
 	}
 	setattr_copy(idmap, inode, attr);
 	err = advfs_v5_write_attrs(inode);

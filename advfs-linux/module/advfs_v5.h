@@ -5,9 +5,9 @@
  * As those of Tru64, they are a file system of their own: only the name, the
  * mount options and the opening of the devices are shared with the versions
  * before. advfs_v5_super.c has the mount, advfs_v5_meta.c reads blocks, maps and
- * cells, advfs_v5_inode.c has files and their attributes, and advfs_v5_dir.c
- * folders. advfs_v5_txn.c has the transactions, and advfs_v5_names.c what creates,
- * renames and deletes files.
+ * cells, advfs_v5_inode.c has files and their attributes, advfs_v5_data.c the
+ * contents of files, and advfs_v5_dir.c folders. advfs_v5_txn.c has the
+ * transactions, and advfs_v5_names.c what creates, renames and deletes files.
  *
  * A super block is for the filesystem with all its volumes. Every mount shows a
  * fileset, whose files have a device number of their own.
@@ -34,6 +34,7 @@ struct v5_map {
 	uint32_t		nr;		/* pieces in it */
 	uint32_t		height;		/* of the tree, or 0 */
 	uint64_t		root;
+	unsigned int		gen;		/* another one after a change */
 };
 
 struct v5_vol {
@@ -101,6 +102,7 @@ struct v5_sb {
 
 	struct mutex		txn_lock;	/* one transaction at a time */
 	struct v5_txn		*txn;		/* NULL if it is read-only */
+	struct workqueue_struct	*ioend_wq;	/* the same */
 };
 
 struct v5_inode {
@@ -115,7 +117,17 @@ struct v5_inode {
 						 * does not know */
 	uint64_t		work;		/* without a name: its number
 						 * in the list of unfinished
-						 * work */
+						 * work. Also if uncut is
+						 * set. */
+	bool			uncut;		/* has old blocks behind its
+						 * end, which must go before
+						 * it can grow */
+	uint64_t		disk_size;	/* of a regular file, i_size
+						 * after its data is written.
+						 * Changed by transactions. */
+	struct work_struct	ioend_work;	/* after writing */
+	spinlock_t		ioend_lock;
+	struct list_head	ioends;
 	uint64_t		room_blk;	/* a folder has no room before */
 	struct mutex		index_lock;	/* for making the index */
 	unsigned long		index_wait;	/* jiffies, or 0. None before
@@ -260,6 +272,21 @@ void advfs_v5_evict_inode(struct inode *inode);
 void advfs_v5_free_inode(struct inode *inode);
 extern const struct xattr_handler * const advfs_v5_xattr_handlers[];
 
+/* advfs_v5_data.c */
+/* Files can be written only with an iomap that notices when the blocks of a file
+ * have changed while it copies the data */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+#define ADVFS_V5_WRITE	1
+#else
+#define ADVFS_V5_WRITE	0
+#endif
+extern const struct address_space_operations advfs_v5_aops;
+extern const struct file_operations advfs_v5_file_fops;
+extern const struct inode_operations advfs_v5_file_iops;
+void advfs_v5_init_data(struct inode *inode);
+void advfs_v5_ioend_work(struct work_struct *work);
+int advfs_v5_set_size(struct inode *inode, loff_t size);
+
 /* advfs_v5_dir.c */
 extern const struct file_operations advfs_v5_dir_fops;
 struct advfs5_blk_owner advfs_v5_folder_owner(struct inode *dir, uint64_t blk);
@@ -282,6 +309,8 @@ extern const struct inode_operations advfs_v5_dir_iops;
 void advfs_v5_delete(struct inode *inode);
 /* Free the blocks behind the first ones, in as many transactions as it takes */
 int advfs_v5_cut(struct inode *inode, uint64_t blks);
+/* The same behind a new size, which the file has after the first of them */
+int advfs_v5_truncate(struct inode *inode, uint64_t size);
 int advfs_v5_finish_work(struct super_block *sb);
 int advfs_v5_write_attrs(struct inode *inode);
 int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,

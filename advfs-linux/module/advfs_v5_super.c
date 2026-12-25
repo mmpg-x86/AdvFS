@@ -777,6 +777,10 @@ static void v5_put_buffers(struct v5_sb *vs)
 			vs->vol[vd]->fixed_copy = NULL;
 		}
 	}
+	/* All inodes are gone, but a thread can still be at its end */
+	if (vs->ioend_wq)
+		destroy_workqueue(vs->ioend_wq);
+	vs->ioend_wq = NULL;
 	if (vs->log_open)
 		advfs_log5_close(&vs->log);
 	/* After a read-only mount the device has older contents than its cache
@@ -868,6 +872,10 @@ static int v5_may_write(struct super_block *sb)
 {
 	struct v5_sb *vs = V5_SB(sb);
 
+	if (!ADVFS_V5_WRITE) {
+		advfs_err(sb, "writing version 5 needs Linux 6.17 or later, mount it read-only\n");
+		return -EROFS;
+	}
 	if (vs->vol_count > 1) {
 		advfs_err(sb, "this module cannot write filesystems with more than one volume yet, mount it read-only\n");
 		return -EROFS;
@@ -904,7 +912,9 @@ static int v5_begin_write(struct super_block *sb)
 		    err);
 		return err;
 	}
-	return advfs_v5_txn_init(sb);
+	vs->ioend_wq = alloc_workqueue("advfs-end/%s", WQ_MEM_RECLAIM |
+	    WQ_UNBOUND, 0, sb->s_id);
+	return vs->ioend_wq ? advfs_v5_txn_init(sb) : -ENOMEM;
 }
 
 static int v5_open_log(struct super_block *sb)

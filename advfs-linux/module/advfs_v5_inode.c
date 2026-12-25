@@ -4,8 +4,6 @@
  */
 
 #include <linux/buffer_head.h>
-#include <linux/filelock.h>
-#include <linux/iomap.h>
 #include <linux/pagemap.h>
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
@@ -319,116 +317,6 @@ struct posix_acl *advfs_v5_get_acl(struct inode *inode, int type, bool rcu)
 }
 
 /* ------------------------------------------------------------------ */
-/* Contents                                                           */
-/* ------------------------------------------------------------------ */
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-DECLARE_IOMAP_ITER_NEXT(v5_iomap_next);
-#define V5_IOMAP	v5_iomap_next
-#else
-static const struct iomap_ops v5_iomap_ops;
-#define V5_IOMAP	(&v5_iomap_ops)
-#endif
-
-static int v5_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
-    unsigned int flags, struct iomap *iomap, struct iomap *srcmap)
-{
-	struct super_block *sb = inode->i_sb;
-	struct v5_inode *vi = V5_I(inode);
-	struct v5_sb *vs = V5_SB(sb);
-	loff_t size = i_size_read(inode);
-	struct advfs5_extent x;
-	int err;
-
-	iomap->bdev = sb->s_bdev;
-	iomap->type = IOMAP_HOLE;
-	iomap->addr = IOMAP_NULL_ADDR;
-	if (vi->tiny) {
-		iomap->offset = 0;
-		iomap->length = size;
-		if (pos < size) {
-			iomap->type = IOMAP_INLINE;
-			iomap->inline_data = vi->tiny;
-		} else {
-			iomap->offset = size;
-			iomap->length = sb->s_maxbytes - size;
-		}
-		return 0;
-	}
-
-	/* A search for data or holes can look at a billion pieces */
-	cond_resched();
-	if (flags & IOMAP_REPORT && fatal_signal_pending(current))
-		return -EINTR;
-	err = advfs_v5_lookup(sb, &vi->map, pos >> vs->blk_bits, &x);
-	if (err)
-		return err;
-	iomap->offset = x.off << vs->blk_bits;
-	/* s_maxbytes is not in the last block, whose end is not a loff_t */
-	iomap->length = min_t(u64, x.len, (LLONG_MAX >> vs->blk_bits) -
-	    x.off) << vs->blk_bits;
-	if (!x.vd)
-		return 0;
-	iomap->type = x.unwritten ? IOMAP_UNWRITTEN : IOMAP_MAPPED;
-	iomap->bdev = vs->vol[x.vd]->bdev;
-	iomap->addr = x.blk << vs->blk_bits;
-	return 0;
-}
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-DEFINE_IOMAP_ITER_NEXT(v5_iomap_next, v5_iomap_begin);
-#else
-static const struct iomap_ops v5_iomap_ops = {
-	.iomap_begin = v5_iomap_begin,
-};
-#endif
-
-static int v5_read_folio(struct file *file, struct folio *folio)
-{
-	return advfs_iomap_read_folio(folio, V5_IOMAP);
-}
-
-static void v5_readahead(struct readahead_control *rac)
-{
-	advfs_iomap_readahead(rac, V5_IOMAP,
-	    V5_SB(rac->mapping->host->i_sb)->vol_count > 1);
-}
-
-static const struct address_space_operations v5_aops = {
-	.read_folio	= v5_read_folio,
-	.readahead	= v5_readahead,
-	.release_folio	= iomap_release_folio,
-	.invalidate_folio = iomap_invalidate_folio,
-	.migrate_folio	= filemap_migrate_folio,
-	.is_partially_uptodate = iomap_is_partially_uptodate,
-};
-
-static loff_t v5_llseek(struct file *file, loff_t offset, int whence)
-{
-	struct inode *inode = file->f_mapping->host;
-
-	switch (whence) {
-	case SEEK_HOLE:
-		offset = iomap_seek_hole(inode, offset, V5_IOMAP);
-		break;
-	case SEEK_DATA:
-		offset = iomap_seek_data(inode, offset, V5_IOMAP);
-		break;
-	default:
-		return generic_file_llseek(file, offset, whence);
-	}
-	if (offset < 0)
-		return offset;
-	return vfs_setpos(file, offset, inode->i_sb->s_maxbytes);
-}
-
-static int v5_fiemap(struct inode *inode, struct fiemap_extent_info *info,
-    u64 start, u64 len)
-{
-	return iomap_fiemap(inode, info, start, len, V5_IOMAP);
-}
-
-/* ------------------------------------------------------------------ */
 /* Files                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -517,26 +405,6 @@ long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	return -ENOTTY;
 }
 
-static const struct file_operations v5_file_fops = {
-	.llseek		= v5_llseek,
-	.read_iter	= generic_file_read_iter,
-	.mmap		= generic_file_readonly_mmap,
-	.splice_read	= filemap_splice_read,
-	.fsync		= advfs_v5_fsync,
-	.setlease	= generic_setlease,
-	.unlocked_ioctl	= advfs_v5_ioctl,
-	.compat_ioctl	= compat_ptr_ioctl,
-};
-
-static const struct inode_operations v5_file_iops = {
-	.setattr	= advfs_v5_setattr,
-	.getattr	= advfs_v5_getattr,
-	.listxattr	= advfs_v5_listxattr,
-	.get_inode_acl	= advfs_v5_get_acl,
-	.fileattr_get	= advfs_v5_fileattr_get,
-	.fiemap		= v5_fiemap,
-};
-
 static const struct inode_operations v5_fast_symlink_iops = {
 	.setattr	= advfs_v5_setattr,
 	.getattr	= advfs_v5_getattr,
@@ -592,14 +460,15 @@ bool advfs_v5_fill_file(struct inode *inode, const advfs5_file_t *f)
 	if (vi->flags & ADVFS5_FL_DIRSYNC)
 		flags |= S_DIRSYNC;
 	inode_set_flags(inode, flags, flags);
-	/* iomap needs blocks that are not larger than a page */
 	inode->i_blkbits = min(vs->blk_bits, PAGE_SHIFT);
-	inode->i_mapping->a_ops = &v5_aops;
+	inode->i_mapping->a_ops = &advfs_v5_aops;
 
 	switch (inode->i_mode & S_IFMT) {
 	case S_IFREG:
-		inode->i_op = &v5_file_iops;
-		inode->i_fop = &v5_file_fops;
+		inode->i_op = &advfs_v5_file_iops;
+		inode->i_fop = &advfs_v5_file_fops;
+		vi->disk_size = size;
+		advfs_v5_init_data(inode);
 		return size <= inode->i_sb->s_maxbytes;
 	case S_IFDIR:
 		inode->i_op = &advfs_v5_dir_iops;
@@ -736,16 +605,23 @@ static int v5_fill_inode(struct inode *inode)
 	return 0;
 }
 
+/* What identifies an inode in the cache of the VFS. */
+struct v5_key {
+	struct v5_set	*set;
+	uint64_t	file;
+	uint64_t	cell;	/* not compared, for a new inode */
+};
+
 static int v5_iget_test(struct inode *inode, void *data)
 {
-	const struct v5_inode *key = data;
+	const struct v5_key *key = data;
 
 	return V5_I(inode)->file == key->file && V5_I(inode)->set == key->set;
 }
 
 static int v5_iget_set(struct inode *inode, void *data)
 {
-	const struct v5_inode *key = data;
+	const struct v5_key *key = data;
 
 	V5_I(inode)->file = key->file;
 	V5_I(inode)->set = key->set;
@@ -763,15 +639,16 @@ static unsigned long v5_hash(const struct v5_set *set, uint64_t file)
 int advfs_v5_insert(struct inode *inode)
 {
 	struct v5_inode *vi = V5_I(inode);
+	struct v5_key key = { .set = vi->set, .file = vi->file };
 
 	return insert_inode_locked4(inode, v5_hash(vi->set, vi->file),
-	    v5_iget_test, vi);
+	    v5_iget_test, &key);
 }
 
 static struct inode *v5_iget(struct super_block *sb, struct v5_set *set,
     uint64_t file, uint32_t reuse, bool any_reuse)
 {
-	struct v5_inode key = { .set = set, .file = file };
+	struct v5_key key = { .set = set, .file = file };
 	struct inode *inode;
 	uint32_t now;
 	int err;
@@ -841,8 +718,27 @@ struct inode *advfs_v5_alloc_inode(struct super_block *sb)
 		return NULL;
 	memset(vi, 0, offsetof(struct v5_inode, vfs_inode));
 	init_rwsem(&vi->map.sem);
+	INIT_WORK(&vi->ioend_work, advfs_v5_ioend_work);
+	INIT_LIST_HEAD(&vi->ioends);
+	spin_lock_init(&vi->ioend_lock);
 	mutex_init(&vi->index_lock);
 	return &vi->vfs_inode;
+}
+
+/* A truncate has failed in the middle. If it cannot be finished now, nobody knows
+ * about the old blocks behind the end when the file is used again. So nothing is
+ * written any more, and the next mount finds it in the list of unfinished work. */
+static void evict_uncut(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	int err = sb_rdonly(sb) ? -EROFS :
+	    advfs_v5_truncate(inode, V5_I(inode)->disk_size);
+
+	if (!err || advfs_v5_shut_down(sb))
+		return;
+	advfs_err(sb, "file %llu of %s cannot be truncated, error %d. Nothing is written any more, the next mount tries it again.\n",
+	    V5_I(inode)->file, V5_I(inode)->set->name, err);
+	advfs_log5_shutdown(&V5_SB(sb)->log);
 }
 
 void advfs_v5_evict_inode(struct inode *inode)
@@ -851,12 +747,14 @@ void advfs_v5_evict_inode(struct inode *inode)
 
 	truncate_inode_pages_final(&inode->i_data);
 	/* Not a new one that is not on the disk */
-	if (!inode->i_nlink && !is_bad_inode(inode) && !vi->read_only &&
-	    vi->file && V5_SB(inode->i_sb)->txn) {
+	if ((!inode->i_nlink || vi->uncut) && !is_bad_inode(inode) &&
+	    !vi->read_only && vi->file && V5_SB(inode->i_sb)->txn) {
 		/* Not while the filesystem is frozen. After an emergency
 		 * remount the next mount does it. */
 		sb_start_intwrite(inode->i_sb);
-		if (!sb_rdonly(inode->i_sb))
+		if (inode->i_nlink)
+			evict_uncut(inode);
+		else if (!sb_rdonly(inode->i_sb))
 			advfs_v5_delete(inode);
 		sb_end_intwrite(inode->i_sb);
 	}
