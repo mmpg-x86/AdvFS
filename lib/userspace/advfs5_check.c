@@ -1640,6 +1640,25 @@ check_all(struct check *ck, uint8_t *fixed[])
 	}
 }
 
+static void
+check_log(struct check *ck)
+{
+	const advfs5_jrnl_t *j = &ck->fs.jrnl;
+
+	if (j->state != ADVFS5_LOG_OK || j->replay != ADVFS5_LOG_OK)
+		err(ck, "log: %s", advfs5_log_strstate(j->state !=
+		    ADVFS5_LOG_OK ? j->state : j->replay));
+	else if (!advfs5_jrnl_blocks(j, false, ck->out))
+		err(ck, "log: these blocks in it are damaged");
+	else
+		ck->res->replay = !advfs5_jrnl_clean(j);
+	/* That says nothing about the log */
+	if (j->nomem)
+		ck->rc = ADVFS_E_NOMEM;
+	else if (j->io.error != 0)
+		ck->rc = ADVFS_E_IO;
+}
+
 int
 advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
     advfs5_check_res_t *res)
@@ -1659,12 +1678,7 @@ advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		free(ck);
 		return rc;
 	}
-	if (ck->fs.jrnl.state != ADVFS5_LOG_OK ||
-	    ck->fs.jrnl.replay != ADVFS5_LOG_OK)
-		err(ck, "log: %s", advfs5_log_strstate(ck->fs.jrnl.state !=
-		    ADVFS5_LOG_OK ? ck->fs.jrnl.state : ck->fs.jrnl.replay));
-	else
-		res->replay = !advfs5_jrnl_clean(&ck->fs.jrnl);
+	check_log(ck);
 	ck->bits = advfs5_group_blks(ck->fs.blk_size);
 	ck->buf = malloc(ck->fs.blk_size);
 	ck->value = malloc(ADVFS5_ATTR_MAX_VALUE + ck->fs.blk_size);
