@@ -1618,8 +1618,8 @@ set_add(advfs_t64_t *t, uint32_t tag, const advfs_cell_ref_t *c,
 		s->cell = *c;
 	if (fe != NULL) {
 		s->frag_tag = ADVFS_R32(fe->fragBfTag.num);
-		if (fe->cloneId != 0)
-			s->orig_tag = ADVFS_R32(fe->origSetTag.num);
+		s->orig_tag = ADVFS_R32(fe->origSetTag.num);
+		s->nclone = ADVFS_R32(fe->numClones);
 		memcpy(s->name, fe->setName, sizeof(fe->setName));
 	} else {
 		s->frag_tag = ADVFS_TAG_FILESET;
@@ -1633,8 +1633,13 @@ set_wanted(advfs_t64_t *t, uint32_t tag, const advfs_fileset_entry_t *fe)
 {
 	const uint16_t state = ADVFS_R16(fe->state);
 
-	if (state == ADVFS_BFS_ODS_DELETED)
+	if (state == ADVFS_BFS_ODS_DELETED) {
+		t->ndel++;
 		return false;
+	}
+	if ((fe->cloneId != 0) != (fe->origSetTag.num != 0))
+		bad(t, "Fileset %u says that it is a clone, and that it is "
+		    "none: its files can be incomplete.", tag);
 	if (state != ADVFS_BFS_ODS_VALID)
 		bad(t, "Fileset %u has the state %u and not that of one in "
 		    "use: its files can be incomplete.", tag, state);
@@ -1761,6 +1766,31 @@ sets_load(advfs_t64_t *t, bool trouble)
 	if (rc == ADVFS_E_OK && (trouble || t->nset == 0))
 		rc = sets_scan(t);
 	return rc;
+}
+
+/* Every fileset knows how many clones it has */
+static void
+clones_count(advfs_t64_t *t)
+{
+	const advfs_t64_set_t *s;
+	char nm[4U * ADVFS_BFS_NAME_SZ + 8U];
+	uint32_t i, k, n;
+
+	for (i = 0; i < t->nset; i++) {
+		s = &t->set[i];
+		/* The attributes are lost, which was reported */
+		if (s->cell.vd == 0)
+			continue;
+		n = 0;
+		for (k = 0; k < t->nset; k++)
+			n += t->set[k].orig == s;
+		if (n == s->nclone || (n < s->nclone &&
+		    s->nclone - n <= t->ndel))
+			continue;
+		bad(t, "Fileset \"%s\" says that it has %u clones, and there "
+		    "are %u.", advfs_name_str(s->name,
+		    (uint32_t)strlen(s->name), nm, sizeof(nm)), s->nclone, n);
+	}
 }
 
 static int
@@ -2145,6 +2175,8 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 		s->src.dom = dom;
 		s->src.set = s;
 	}
+	if (rc == ADVFS_E_OK)
+		clones_count(t);
 	/* The tags of the originals have to be there for the clones */
 	for (i = 0; i < 2U * t->nset && rc == ADVFS_E_OK; i++) {
 		if ((t->set[i % t->nset].orig_tag != 0) == (i >= t->nset))
