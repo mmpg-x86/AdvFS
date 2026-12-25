@@ -97,29 +97,71 @@ advfs5_bits_change(void *blk, uint32_t blk_size, uint32_t first, uint32_t len,
 	return true;
 }
 
+static uint32_t
+ones(uint64_t w)
+{
+	w -= w >> 1 & 0x5555555555555555ULL;
+	w = (w & 0x3333333333333333ULL) + (w >> 2 & 0x3333333333333333ULL);
+	w = (w + (w >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+	return (uint32_t)(w * 0x0101010101010101ULL >> 56);
+}
+
+/* Are there so many ones side by side? len is from 1 to 64. */
+static bool
+has_run(uint64_t w, uint32_t len)
+{
+	uint32_t part;
+
+	for (; w && len > 1; len -= part) {
+		part = len / 2;
+		w &= w >> part;
+	}
+	return w != 0;
+}
+
+/* Every change of the bitmap comes here, and the free blocks can be in thousands
+ * of runs. So this does not go from one run to the next. */
 void
 advfs5_area_count(const void *blk, uint32_t blk_size, advfs5_area_t *a)
 {
-	uint32_t n = advfs5_group_blks(blk_size), at, end;
-	uint32_t free = 0, longest = 0, head = 0, tail = 0, runs = 0;
+	uint32_t n = advfs5_group_blks(blk_size), i, at;
+	uint32_t free = 0, longest = 0, runs = 0;
+	uint32_t run = 0;	/* free blocks before this word */
+	uint64_t w, before = 0;
 
-	for (at = 0;; at = end) {
-		at = advfs5_bits_next(blk, blk_size, at, false);
-		if (at == n)
-			break;
-		end = advfs5_bits_next(blk, blk_size, at, true);
-		free += end - at;
-		if (end - at > longest)
-			longest = end - at;
-		if (at == 0)
-			head = end;
-		if (end == n)
-			tail = end - at;
-		runs++;
+	for (i = 0; i < n / WORD; i++) {
+		w = ~word(blk, i);
+		if (!w) {
+			if (run > longest)
+				longest = run;
+			run = 0;
+			before = 0;
+			continue;
+		}
+		runs += ones(w & ~(w << 1 | before >> (WORD - 1)));
+		before = w;
+		free += ones(w);
+		if (!~w) {
+			run += WORD;
+			continue;
+		}
+		run += lowest(~w);
+		if (run > longest)
+			longest = run;
+		/* This grows no more than 64 times */
+		while (longest < WORD && has_run(w, longest + 1))
+			longest++;
+		/* Those at the end can go on in the next word */
+		for (run = 0, at = WORD / 2; at; at /= 2) {
+			if (!~(w | ~0ULL >> at)) {
+				run += at;
+				w <<= at;
+			}
+		}
 	}
 	a->free = ADVFS_W32(free);
-	a->longest = ADVFS_W32(longest);
-	a->head = ADVFS_W32(head);
-	a->tail = ADVFS_W32(tail);
+	a->longest = ADVFS_W32(run > longest ? run : longest);
+	a->head = ADVFS_W32(advfs5_bits_next(blk, blk_size, 0, true));
+	a->tail = ADVFS_W32(run);
 	a->runs = ADVFS_W32(runs);
 }
