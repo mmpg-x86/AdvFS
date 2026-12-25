@@ -359,6 +359,8 @@ enum {
 	W_BMT,
 	W_TAGDIR,
 	W_REST,		/* directories, and the bitmaps as they are to be */
+	W_LOG_FILL,	/* pages without a record, before one that old pages
+			 * could seem to continue */
 	W_LOG,
 	W_STEPS
 };
@@ -370,12 +372,15 @@ write_step(advfs_volume_t *v, const struct advfs_ovl *o, uint8_t *step)
 {
 	uint32_t blk, bit, vd;
 	advfs_sbm_page_t pg;
+	advfs_log_header_t lh;
 
 	if (o->data == NULL)
 		*step = W_COPY;
-	else if (v->vd == 1 && in_rsv(v, ADVFS_RSV_LOG, o->blk))
-		*step = W_LOG;
-	else if (in_rsv(v, ADVFS_RSV_BMT, o->blk) ||
+	else if (v->vd == 1 && in_rsv(v, ADVFS_RSV_LOG, o->blk)) {
+		memcpy(&lh, o->data, sizeof(lh));
+		*step = ADVFS_R16(lh.pgSafe) == ADVFS_LOG_DIRTY &&
+		    lh.curLastRec == 0 ? W_LOG_FILL : W_LOG;
+	} else if (in_rsv(v, ADVFS_RSV_BMT, o->blk) ||
 	    in_rsv(v, ADVFS_RSV_RBMT, o->blk))
 		*step = W_BMT;
 	else if (in_rsv(v, ADVFS_RSV_TAGDIR, o->blk))

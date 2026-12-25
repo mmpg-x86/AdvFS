@@ -60,6 +60,19 @@ incomplete(const advfs_jrnl_t *j)
 	return n;
 }
 
+/* Say why the records do not count.  Whether that is an error. */
+static bool
+no_records(const advfs_jrnl_t *j)
+{
+	if (j->stale)
+		printf("All records are from before the last mount or unmount, "
+		    "and none is needed.\n");
+	if (j->lost)
+		printf("log: a page that is needed is missing, so it cannot "
+		    "be replayed\n");
+	return j->lost;
+}
+
 static int
 cmd_scan(advfs_dom_t *dom, const advfs_jrnl_t *j)
 {
@@ -82,22 +95,24 @@ cmd_scan(advfs_dom_t *dom, const advfs_jrnl_t *j)
 			printf("  page %-5u cannot be read\n", p);
 			continue;
 		}
-		if (j->lsn[p] == 0)
+		if (j->lsn[p] == 0) {
+			if (safe)
+				printf("  page %-5u lsn %-10u old\n", p,
+				    ADVFS_R32(pg.hdr.thisPageLSN.num));
 			continue;
+		}
 		if (j->lsn[p] < prev)
 			wraps++;
-		printf("  page %-5u lsn %-10u%s%s\n", p, j->lsn[p],
+		printf("  page %-5u lsn %-10u%s%s\n", p,
+		    j->lsn[p] - j->bias,
 		    j->lsn[p] < prev ? " wrap" : "",
 		    p == j->head ? " head" : "");
 		prev = j->lsn[p];
 	}
 	printf("scan: %u pages, %u with records, %u written in part, "
 	    "wraps=%u\n", j->npages, j->nvalid, j->ntorn, wraps);
-	if (j->lost) {
-		printf("log: a page that is needed is missing, so it cannot "
-		    "be replayed\n");
+	if (no_records(j))
 		return 1;
-	}
 	if (incomplete(j) > 0) {
 		printf("log: a transaction is not complete, so it cannot be "
 		    "replayed\n");
@@ -232,11 +247,13 @@ cmd_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn, bool dry)
 		    "these pages.\n");
 		return 1;
 	}
-	if (to_lsn != 0 && !is_end(j, to_lsn)) {
+	if (to_lsn != 0 && !is_end(j, to_lsn + j->bias)) {
 		printf("No transaction that has to be replayed ends at lsn "
 		    "%u.\n", to_lsn);
 		return 1;
 	}
+	if (to_lsn != 0)
+		to_lsn += j->bias;
 	if (dry)
 		advfs_jrnl_print(j, stdout);
 	rc = advfs_jrnl_replay(dom, j, to_lsn, &rr, stdout);
@@ -342,6 +359,7 @@ main(int argc, char *argv[])
 		advfs_jrnl_print(&j, stdout);
 		printf("dump: %u records in %u transactions\n", j.nrec,
 		    j.ntxn);
+		rc = no_records(&j);
 	} else if (what == VERIFY) {
 		rc = cmd_verify(&dom, &j);
 	} else {

@@ -2747,7 +2747,8 @@ main(void)
 	CHECK(advfs_jrnl_reset(&dom, true) == ADVFS_E_OK);
 	CHECK(advfs_jrnl_load(&dom, &j, false) == ADVFS_E_OK);
 	CHECK(!j.clean && !j.lost && j.ntxn == 1 && j.nrec == 0 &&
-	    j.txn[0].committed && j.txn[0].commit_lsn == 1003);
+	    j.txn[0].committed &&
+	    j.txn[0].commit_lsn - j.bias == 1003);
 	advfs_jrnl_free(&j);
 	advfs_dom_close(&dom);
 	CHECK(fsck("-S s4 b.img") == 0);
