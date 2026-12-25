@@ -86,6 +86,8 @@ struct check {
 	uint8_t		*buf;		/* one block */
 	uint8_t		*value;		/* of an attribute */
 	uint32_t	 bits;		/* in a block of the bitmap */
+	bool		 is_short;	/* by its record a file should have more
+					 * blocks than it has */
 	advfs5_fix_t	*fix;		/* or NULL */
 };
 
@@ -808,12 +810,18 @@ check_chain(struct check *ck, const advfs5_cell_t *first, uint64_t *data,
 	return n;
 }
 
+/* Quotas are not files of anybody */
+static bool
+is_counted(uint64_t num)
+{
+	return num == ADVFS5_FILE_ROOT || num >= ADVFS5_FILE_FIRST;
+}
+
 static void
 count_file(struct check *ck, struct fileset *s, uint64_t num, uint8_t type,
     uint64_t blks)
 {
-	/* Quotas are not files of anybody */
-	if (num != ADVFS5_FILE_ROOT && num < ADVFS5_FILE_FIRST)
+	if (!is_counted(num))
 		return;
 	s->file[num].counted = true;
 	s->file[num].blks = blks;
@@ -870,10 +878,14 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		ck->fs.seen->nother++;
 	n += check_chain(ck, &c, &data, who);
 	if (ok && blks != n) {
+		if (blks > n)
+			ck->is_short = true;
 		mend(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
 		    n, blks);
 		patch64(ck, addr, FIELD(blks), n);
 		blks = n;
+		if ((s->flags & ADVFS5_FSET_PRJQUOTA) && is_counted(num))
+			ck->res->prj_blks = true;
 	}
 	if (data > 0 && data != size) {
 		mend(ck, "%s: it has %" PRIu64 " bytes, and not %" PRIu64, who,
@@ -894,6 +906,8 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		    size);
 	} else if (file->type == ADVFS5_FT_DIR && ok &&
 	    size != map.end * ck->fs.blk_size) {
+		if (size > map.end * ck->fs.blk_size)
+			ck->is_short = true;
 		mend(ck, "%s: a folder with %" PRIu64 " blocks and %" PRIu64
 		    " bytes", who, map.end, size);
 		patch64(ck, addr, FIELD(size), map.end * ck->fs.blk_size);
@@ -973,6 +987,14 @@ names_check(struct check *ck, struct names *l, const char *who)
 	free(at);
 }
 
+static const char *
+type_str(uint8_t type)
+{
+	return type == ADVFS5_FT_REG ? "regular file" :
+	    type == ADVFS5_FT_DIR ? "folder" :
+	    type == ADVFS5_FT_LNK ? "symbolic link" : "special file";
+}
+
 /* Entry e of the folder, in the block at addr.  False if it has to go. */
 static bool
 check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
@@ -1021,7 +1043,16 @@ check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
 	f->seen++;
 	if (f->type == 0)
 		return true;	/* it was said that it is bad */
-	if (e->type != f->type) {
+	/* The blocks of a folder show what it is.  Else only one of the two
+	 * says that there is a folder or a link, and the names in it or its
+	 * target would be lost. */
+	if (e->type != f->type && f->type != ADVFS5_FT_DIR &&
+	    (f->type != ADVFS5_FT_REG || e->type == ADVFS5_FT_DIR ||
+	    e->type == ADVFS5_FT_LNK)) {
+		err(ck, "%s: \"%s\" is a %s, but file %" PRIu64 " is a %s",
+		    who, name_str(name, e->name_len), type_str(e->type), num,
+		    type_str(f->type));
+	} else if (e->type != f->type) {
 		mend(ck, "%s: \"%s\" has the wrong type", who,
 		    name_str(name, e->name_len));
 		patch(ck, addr, off + (uint32_t)offsetof(advfs5_dirent_t, type),
@@ -1436,10 +1467,15 @@ compare_uses(struct check *ck, const struct fileset *s, struct uses *l,
 /* A place in the quota that is not there cannot be made here.  Without the mark
  * of the fileset nobody trusts the quota, and turning it on counts again. */
 static void
-quota_off(struct check *ck, struct fileset *s, uint32_t flag)
+quota_off(struct check *ck, struct fileset *s, uint64_t num)
 {
-	s->off |= flag;
-	ck->res->quota_off = true;
+	const uint32_t n = ck->res->noff++;
+
+	s->off |= ADVFS5_FSET_USRQUOTA << (num - ADVFS5_FILE_USRQUOTA);
+	if (n < sizeof(ck->res->off) / sizeof(ck->res->off[0])) {
+		ck->res->off[n].fileset = s->num;
+		ck->res->off[n].file = num;
+	}
 }
 
 /* Blocks with the use of users, groups or projects.  Many can be missing.  What
@@ -1497,7 +1533,7 @@ check_quota(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		mend(ck, "%s: %" PRIu64 " %ss have files and no place in the "
 		    "quotas, the first is %" PRIu64, s->who, missing, l.kind,
 		    first);
-		quota_off(ck, s, flag);
+		quota_off(ck, s, num);
 	}
 	free(l.u);
 }
@@ -1517,7 +1553,7 @@ check_no_quota(struct check *ck, struct fileset *s)
 			mend(ck, "%s: the quotas for %ss are on, but file %"
 			    PRIu64 " does not exist", s->who, num ==
 			    ADVFS5_FILE_USRQUOTA ? "user" : "group", num);
-			quota_off(ck, s, flag);
+			quota_off(ck, s, num);
 		}
 		flag <<= 1;
 	}
@@ -2575,6 +2611,9 @@ check_all(struct check *ck, uint8_t *fixed[])
 			check_space(ck, vd, &bitmap[vd], &sum[vd]);
 		ck->res->nblk += ck->size[vd];
 	}
+	if (ck->is_short && ck->res->nleak > 0)
+		err(ck, "files have fewer blocks than they should have, and "
+		    "blocks that nothing leads to can be theirs");
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		if (ck->fix != NULL && ck->rc == ADVFS_E_OK &&
 		    ck->res->nerr == 0 && !ck->res->missing &&

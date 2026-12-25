@@ -126,9 +126,9 @@ int advfs5_jrnl_write(advfs5_jrnl_t *j);
  * number and the checksum in their headers.  It returns when they are in their
  * place.  After the end the log is as an unmount leaves it.
  *
- * If the log was cut, a block that is newer on the disk than the replay makes it
- * is not one of the replay: it was written from a segment that is lost, and is
- * the best that there is.  The start puts the others in their place, and a commit
+ * If the log was cut, a block that is newer on the disk than the replay makes it,
+ * and has the same owner and kind, is not one of the replay: it was written from
+ * a segment that is lost, and is the best that there is.  The start puts the others in their place, and a commit
  * does it without the log.  Until the end has made a new log, no mount accepts
  * the old one, so an interrupted repair starts again.  Before the end the caller
  * raises top to the newest number in any block of metadata, as the ring does not

@@ -326,15 +326,77 @@ advfs5_fs_block(advfs5_view_t *fs, const advfs5_map_t *map,
 	return advfs5_fs_meta(fs, advfs5_addr(x.vd, blk), owner, buf);
 }
 
+/* Good blocks with cells.  Each has one place where it can be. */
+struct advfs5_cell_blks {
+	uint32_t	 n;
+	struct {
+		uint32_t	 vd;	/* 0 if there is none */
+		uint64_t	 pos;	/* in the cell file */
+	}		*at;
+	uint8_t		*data;
+};
+
+#define KEPT_BYTES	(8U << 20)
+
+static struct advfs5_cell_blks *
+kept_new(uint32_t blk_size)
+{
+	struct advfs5_cell_blks *k = calloc(1, sizeof(*k));
+
+	if (k == NULL)
+		return NULL;
+	k->n = KEPT_BYTES / blk_size;
+	k->at = calloc(k->n, sizeof(*k->at));
+	k->data = malloc(KEPT_BYTES);
+	if (k->at != NULL && k->data != NULL)
+		return k;
+	free(k->at);
+	free(k->data);
+	free(k);
+	return NULL;
+}
+
+/* A block of the cell file of volume vd.  Many cells are in it, and its checksum
+ * is not cheap. */
+static int
+cell_blk(advfs5_view_t *fs, uint32_t vd, uint64_t pos, const uint8_t **blk)
+{
+	const struct advfs5_blk_owner cells = {
+		.magic = ADVFS5_BLK_CELLS,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_CELLS),
+		.pos = pos,
+	};
+	struct advfs5_cell_blks *k = fs->kept;
+	uint8_t *data;
+	uint32_t i;
+	int rc;
+
+	if (k == NULL) {
+		k = fs->kept = kept_new(fs->blk_size);
+		if (k == NULL)
+			return no_memory(fs);
+	}
+	i = (uint32_t)((pos + vd * 7ULL) % k->n);
+	*blk = data = k->data + (size_t)i * fs->blk_size;
+	if (k->at[i].vd == vd && k->at[i].pos == pos)
+		return ADVFS_E_OK;
+	k->at[i].vd = 0;
+	rc = advfs5_fs_block(fs, &fs->cells[vd], &cells, data);
+	if (rc == ADVFS_E_OK) {
+		k->at[i].vd = vd;
+		k->at[i].pos = pos;
+	}
+	return rc;
+}
+
 int
 advfs5_fs_cell(advfs5_view_t *fs, uint64_t addr,
     const struct advfs5_cell_owner *owner, advfs5_cell_t *c)
 {
-	struct advfs5_blk_owner cells = { .magic = ADVFS5_BLK_CELLS };
 	enum advfs5_cell_state state;
 	struct advfs5_cell_pos pos;
+	const uint8_t *blk;
 	uint32_t type;
-	uint8_t *buf;
 	int rc;
 
 	if (!advfs5_cell_pos(fs->blk_size, addr, &pos))
@@ -345,18 +407,11 @@ advfs5_fs_cell(advfs5_view_t *fs, uint64_t addr,
 		    pos.vd);
 		return ADVFS_E_NOENT;
 	}
-	buf = malloc(fs->blk_size);
-	if (buf == NULL)
-		return no_memory(fs);
-	cells.file = ADVFS5_FIXED_FILE(pos.vd, ADVFS5_FIXED_CELLS);
-	cells.pos = pos.blk;
-	rc = advfs5_fs_block(fs, &fs->cells[pos.vd], &cells, buf);
-	if (rc == ADVFS_E_OK)
-		memcpy(c, buf + sizeof(advfs5_blk_t) + (size_t)pos.cell *
-		    sizeof(*c), sizeof(*c));
-	free(buf);
+	rc = cell_blk(fs, pos.vd, pos.blk, &blk);
 	if (rc != ADVFS_E_OK)
 		return rc;
+	memcpy(c, blk + sizeof(advfs5_blk_t) + (size_t)pos.cell * sizeof(*c),
+	    sizeof(*c));
 	state = advfs5_cell_check(c, fs->blk_size, owner, &type);
 	if (state != ADVFS5_CELL_OK)
 		return bad(fs, "cell %u.%" PRIu64 ".%u: %s", pos.vd, pos.blk,
@@ -418,5 +473,11 @@ advfs5_fs_close(advfs5_view_t *fs)
 
 	for (i = 0; i <= ADVFS5_MAX_VD; i++)
 		advfs5_map_free(&fs->cells[i]);
+	if (fs->kept != NULL) {
+		free(fs->kept->at);
+		free(fs->kept->data);
+		free(fs->kept);
+		fs->kept = NULL;
+	}
 	advfs5_jrnl_free(&fs->jrnl);
 }

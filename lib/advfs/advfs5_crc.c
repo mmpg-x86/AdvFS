@@ -17,10 +17,13 @@
 #endif
 
 #define crc_add(crc, p, len)	crc32c(crc, p, len)
-#elif defined(__SSE4_2__) && defined(__x86_64__)
-/* For programs that are built for such a CPU */
+#else
+#if defined(__x86_64__) && defined(__GNUC__)
+/* The instruction of SSE4.2.  Whether the CPU has it is known at run time. */
+#define CRC_SSE
+__attribute__((target("sse4.2")))
 static uint32_t
-crc_add(uint32_t crc, const void *buf, size_t len)
+crc_sse(uint32_t crc, const void *buf, size_t len)
 {
 	const uint8_t *p = buf;
 	uint64_t c = crc, v;
@@ -33,10 +36,11 @@ crc_add(uint32_t crc, const void *buf, size_t len)
 		c = __builtin_ia32_crc32qi((uint32_t)c, *p++);
 	return (uint32_t)c;
 }
-#else
+#endif
+
 /* Two steps of 4 bits for each byte */
 static uint32_t
-crc_add(uint32_t crc, const void *buf, size_t len)
+crc_table(uint32_t crc, const void *buf, size_t len)
 {
 	static const uint32_t t[16] = {
 		0x00000000U, 0x105EC76FU, 0x20BD8EDEU, 0x30E349B1U,
@@ -52,6 +56,16 @@ crc_add(uint32_t crc, const void *buf, size_t len)
 		crc = crc >> 4 ^ t[crc & 15];
 	}
 	return crc;
+}
+
+static uint32_t
+crc_add(uint32_t crc, const void *buf, size_t len)
+{
+#ifdef CRC_SSE
+	if (__builtin_cpu_supports("sse4.2"))
+		return crc_sse(crc, buf, len);
+#endif
+	return crc_table(crc, buf, len);
 }
 #endif
 

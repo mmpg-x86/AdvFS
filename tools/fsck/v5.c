@@ -228,6 +228,30 @@ verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, uint32_t nlost,
 	return EX_CLEAN;
 }
 
+/* What a repair means for the quotas */
+static void
+quotas(const advfs5_check_res_t *r)
+{
+	const uint32_t max = sizeof(r->off) / sizeof(r->off[0]);
+	uint32_t i;
+
+	for (i = 0; i < r->noff && i < max; i++)
+		printf("The quotas for %s of fileset %" PRIu64 " were turned "
+		    "off, so their limits are not enforced.\n",
+		    r->off[i].file == ADVFS5_FILE_USRQUOTA ? "users" : "groups",
+		    r->off[i].fileset);
+	if (r->noff > max)
+		printf("The same for %u more quotas.\n", r->noff - max);
+	if (r->noff > 0)
+		printf("Turn them on again: that counts the files.\n");
+	if (r->prj_blks)
+		printf("The quotas for projects were not corrected: their use "
+		    "can be wrong now.\n");
+	if (r->nuse > 0)
+		printf("The use of %" PRIu64 " users and groups was corrected "
+		    "in the quotas.\n", r->nuse);
+}
+
 /* The last line if nothing is written */
 static int
 leaks(const advfs5_check_res_t *r, bool strict, const char *why)
@@ -325,12 +349,7 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 	if (r.nmend > 0)
 		printf("%" PRIu64 " errors in files and folders were "
 		    "repaired.\n", r.nmend);
-	if (r.quota_off)
-		printf("Quotas were turned off.  Turn them on again: that "
-		    "counts the files.\n");
-	if (r.nuse > 0)
-		printf("The use of %" PRIu64 " users and groups was corrected "
-		    "in the quotas.\n", r.nuse);
+	quotas(&r);
 	if (r.nfix - r.nmend - r.nuse > cells)
 		printf("The bitmap or its summary was repaired.\n");
 	if (r.nleak > 0)
