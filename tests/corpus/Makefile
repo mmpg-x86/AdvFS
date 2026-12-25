@@ -22,13 +22,11 @@ JOBS    ?= $(shell nproc 2>/dev/null || echo 4)
 
 all: $(TOOLS) volumes
 
-san/fsck_advfs: ../../tools/fsck/main.c
-san/advfsdb: ../../tools/advfsdb/main.c ../../tools/advfsdb/v5.c \
-             ../../tools/advfsdb/advfsdb.h
-san/advfs-replay: ../../tools/advfs-replay/main.c \
-                  ../../tools/advfs-replay/v5.c ../../tools/advfs-replay/replay.h
-san/advfs-migrate: ../../tools/advfs-migrate/main.c
-san/advfs-vrestore: ../../tools/advfs-vrestore/main.c
+san/fsck_advfs: $(wildcard ../../tools/fsck/*.[ch])
+san/advfsdb: $(wildcard ../../tools/advfsdb/*.[ch])
+san/advfs-replay: $(wildcard ../../tools/advfs-replay/*.[ch])
+san/advfs-migrate: $(wildcard ../../tools/advfs-migrate/*.[ch])
+san/advfs-vrestore: $(wildcard ../../tools/advfs-vrestore/*.[ch])
 $(TOOLS): $(SRCS) $(HDRS)
 	mkdir -p san
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)

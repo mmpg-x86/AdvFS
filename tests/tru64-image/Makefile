@@ -20,11 +20,11 @@ all: fsck_san migrate_san $(IMAGES)/done
 
 HDRS     = $(wildcard $(LIBU)/include/*.h ../../include/advfs/*.h)
 
-fsck_san: ../../tools/fsck/main.c $(SRCS) $(HDRS)
-	$(CC) $(CFLAGS) -o $@ $< $(SRCS)
+fsck_san: $(wildcard ../../tools/fsck/*.[ch]) $(SRCS) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
-migrate_san: ../../tools/advfs-migrate/main.c $(SRCS) $(HDRS)
-	$(CC) $(CFLAGS) -o $@ $< $(SRCS)
+migrate_san: $(wildcard ../../tools/advfs-migrate/*.[ch]) $(SRCS) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
 $(IMAGES)/done: mktru64.py tru64fs.py
 	PYTHONDONTWRITEBYTECODE=1 python3 mktru64.py $(IMAGES)
