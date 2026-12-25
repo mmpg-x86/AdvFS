@@ -57,7 +57,8 @@ advfs5_dirent_t *advfs5_folder_find(void *blk, uint32_t size, const void *name,
     uint32_t name_len);
 
 /* Add an entry in the first free place that is large enough, NULL if there is
- * none. Whether the name is there already is not checked. */
+ * none. Whether the name is there already, and whether the name, the number and
+ * the type can be, is up to the caller: 1 to 255 bytes without '/' and 0. */
 advfs5_dirent_t *advfs5_folder_add(void *blk, uint32_t size, const void *name,
     uint32_t name_len, uint64_t file, uint32_t reuse, uint32_t type);
 
