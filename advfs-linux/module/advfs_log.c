@@ -643,15 +643,16 @@ static int advfs_log_write_end(struct advfs_sb_info *sbi, uint32_t *last)
 /*
  * Before the log goes on at tail_pg after a crash: pages of the write that has
  * not ended can be there in part, with the LSNs that come next. If the next
- * write is torn as well, the two together could look like a whole page. So
- * these get a page without a record. It is not all zero, as that would be a
- * log that was never used if it is page 0.
+ * write is torn as well, the two together could look like a whole page. Older
+ * modules also have left whole pages from before the last mount, which could
+ * continue the next record. So all pages that the next write can get to and
+ * that are not of this round get one without a record.
  *
- * If the LSNs have wrapped around, recovery cannot tell that whole pages behind
- * the end are of that write, see log_map_wrapped(). They would continue the
- * next record, so they go as well.
+ * It has the LSN in every sector that a record in its place would have. Page 0
+ * needs that: it tells what is new, also if the next record there is torn, see
+ * log_map_read(). So it always gets that if it has none or another one.
  */
-int advfs_log_clear_torn(struct advfs_sb_info *sbi, bool wrapped)
+int advfs_log_clear_torn(struct advfs_sb_info *sbi)
 {
 	struct advfs_journal *j = &sbi->journal;
 	advfs_log_pg_t *pg, *empty;
@@ -663,22 +664,21 @@ int advfs_log_clear_torn(struct advfs_sb_info *sbi, bool wrapped)
 	if (!pg || !empty)
 		goto out;
 	empty->hdr.pgType = ADVFS_PGT_FTXLOG;
-	empty->hdr.pgSafe = ADVFS_LOG_DIRTY;
 	empty->trlr.pgType = ADVFS_PGT_FTXLOG;
 
 	err = 0;
-	for (i = 0; !err && i < min(LOG_BATCH_MAX, j->log_pg_count); i++) {
+	for (i = 0; !err && i < j->log_pg_count; i++) {
 		p = (j->tail_pg + i) % j->log_pg_count;
-		/* In a log that has wrapped around it can still tell what is
-		 * new, see log_map_read(). Such a log starts again soon. */
-		if (p == 0 && j->restart)
-			continue;
 		lsn = j->next_lsn + i - j->log_pg_count;
-		if (!advfs_log_read_raw(sbi, p, pg) &&
-		    (log_pg_is_valid(pg) ?
-		     !wrapped || pg->hdr.thisPageLSN.num == lsn :
-		     !memchr_inv(pg, 0, sizeof(*pg))))
+		if (p ? i >= LOG_BATCH_MAX : !lsn)
 			continue;
+		if (!advfs_log_read_raw(sbi, p, pg) &&
+		    (log_pg_is_valid(pg) ? pg->hdr.thisPageLSN.num == lsn :
+		     p && !memchr_inv(pg, 0, sizeof(*pg))))
+			continue;
+		empty->hdr.thisPageLSN.num = lsn;
+		advfs_log_make_pg_safe(empty);
+		empty->hdr.pgSafe = ADVFS_LOG_DIRTY;	/* no record */
 		err = advfs_log_io(sbi, p, &empty, 1, true);
 	}
 out:
