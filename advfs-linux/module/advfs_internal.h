@@ -26,6 +26,7 @@
 #include <linux/mutex.h>
 #include <linux/atomic.h>
 #include <linux/rbtree.h>
+#include <linux/posix_acl_xattr.h>
 #include <linux/quotaops.h>
 
 /* ADVFS_KERNEL is set via Kbuild ccflags-y */
@@ -1283,6 +1284,28 @@ static inline bool advfs_inode_is_new(struct inode *inode)
 	return inode_state_read_once(inode) & I_NEW;
 #else
 	return inode->i_state & I_NEW;
+#endif
+}
+
+/* The value of the attribute for an ACL, to be freed with kfree() */
+static inline void *advfs_acl_to_xattr(const struct posix_acl *acl, size_t *size)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	return posix_acl_to_xattr(&init_user_ns, acl, size, GFP_KERNEL);
+#else
+	void *value;
+	int err;
+
+	*size = posix_acl_xattr_size(acl->a_count);
+	value = kmalloc(*size, GFP_KERNEL);
+	if (!value)
+		return NULL;
+	err = posix_acl_to_xattr(&init_user_ns, acl, value, *size);
+	if (err < 0) {
+		kfree(value);
+		return NULL;
+	}
+	return value;
 #endif
 }
 
