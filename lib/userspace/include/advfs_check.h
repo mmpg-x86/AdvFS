@@ -4,7 +4,9 @@
  * advfs_check.h -- check the consistency of an AdvFS domain and repair it.
  *
  * The journal has to be replayed first (advfs_jrnl_replay).  Repairs go
- * through advfs_dom_write() and stay in memory until advfs_dom_commit().
+ * through advfs_dom_write() and stay in memory until advfs_dom_commit().  Do
+ * not commit them if the result has fatal, nomem, missing_vol, unstable or read
+ * errors: they are incomplete then, and advfs_dom_discard() drops them.
  */
 
 #ifndef _ADVFS_CHECK_H_

@@ -1260,6 +1260,151 @@ log_map(void)
 	CHECK(memcmp(&pg.bsMCA[cell], &was, sizeof(was)) == 0);
 }
 
+/* Ways to lose a file, of which only the reference to it is damaged */
+enum lose {
+	SLOT_ZERO, SLOTS_ZERO, SLOT_OTHER, SLOT_NOWHERE, CELL_TAG,
+	CELL_TAG_OTHER, LOSE_END
+};
+
+static void
+lose(enum lose how)
+{
+	advfs_tag_record_t rec;
+	advfs_bmt_page_t pg;
+	uint32_t i;
+
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_tag_read(&dom, FIRST, &rec) == ADVFS_E_OK);
+	switch (how) {
+	case SLOT_ZERO:
+	case SLOTS_ZERO:
+		memset(&rec, 0, sizeof(rec));
+		for (i = 1; i < NFILES && how == SLOTS_ZERO; i++)
+			CHECK(advfs_tag_write(&dom, FIRST + i, &rec) ==
+			    ADVFS_E_OK);
+		break;
+	case SLOT_OTHER:
+		rec.u.inuse.bfMCId.cell = 1;
+		break;
+	case SLOT_NOWHERE:
+		rec.u.inuse.bfMCId.page = 0x7ffffffU;
+		break;
+	case CELL_TAG:
+		pg.bsMCA[0].tag.num = ADVFS_W32(0x12345678U);
+		break;
+	case CELL_TAG_OTHER:
+		pg.bsMCA[0].tag.num = ADVFS_W32(FIRST + 1U);
+		break;
+	case LOSE_END:
+		break;
+	}
+	CHECK(advfs_tag_write(&dom, FIRST, &rec) == ADVFS_E_OK);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+}
+
+/*
+ * The safe repairs free nothing that can still be a file, and with all repairs
+ * it is a file again.
+ */
+static void
+lost_files(void)
+{
+	advfs_tag_record_t rec;
+	advfs_check_res_t res;
+	advfs_bmt_page_t pg;
+	advfs_fs_stat_t *st;
+	advfs_file_t f;
+	uint32_t i;
+	int how;
+
+	for (how = 0; how < 2 * LOSE_END; how++) {
+		printf("== lost file, case %d %s a name\n", how / 2,
+		    how % 2 ? "with" : "without");
+		fill();
+		if (how % 2) {
+			/* The names are in lost+found */
+			res = check(true, false);
+			CHECK(res.nleft == 0 && res.nleak_left == 0);
+		}
+		lose((enum lose)(how / 2));
+		res = check(false, false);
+		CHECK(res.nerr > 0);
+		res = check(true, false);
+		CHECK(res.nerr > 0);
+		/* A name, or the same sequence number, tells enough to repair
+		 * the tag */
+		CHECK((how % 2 && how / 2 <= SLOTS_ZERO) ||
+		    how / 2 == SLOT_OTHER || how / 2 == SLOT_NOWHERE ?
+		    res.nunsafe == 0 && res.nleft == 0 :
+		    res.nunsafe > 0 && res.nleft > 0);
+		res = check(true, true);
+		CHECK(res.nleft == 0 && !res.fatal);
+		others(40);
+	}
+
+	printf("== a deleted file is not lost\n");
+	fill();
+	(void)check(true, false);
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(st != NULL);
+	if (st != NULL)
+		st->advfs_st_nlink = 0;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	memset(&rec, 0, sizeof(rec));
+	CHECK(advfs_tag_write(&dom, FIRST, &rec) == ADVFS_E_OK);
+	CHECK(advfs_tag_relink(&dom, true) == ADVFS_E_OK);
+	res = check(true, false);
+	CHECK(res.nerr == 0 && res.nleak > 0 && res.nleak_left == 0);
+
+	printf("== two files with one tag\n");
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	pg.bsMCA[2].tag = pg.bsMCA[1].tag;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_tag_write(&dom, FIRST + 1U, &rec) == ADVFS_E_OK);
+	CHECK(advfs_tag_write(&dom, FIRST + 2U, &rec) == ADVFS_E_OK);
+	CHECK(advfs_tag_relink(&dom, true) == ADVFS_E_OK);
+	res = check(true, false);
+	CHECK(res.nleft >= 2);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	for (i = 1; i <= 2; i++)
+		CHECK(ADVFS_R32(pg.bsMCA[i].tag.num) == FIRST + 1U);
+	res = check(true, true);
+	CHECK(res.nleft == 0 && !res.fatal);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	for (i = 1; i <= 2; i++) {
+		CHECK(advfs_file_open(&dom, ADVFS_R32(pg.bsMCA[i].tag.num),
+		    &f) == ADVFS_E_OK);
+		CHECK(f.cell.page == PAGE && f.cell.cell == i &&
+		    f.map.npages == 1);
+		advfs_file_close(&f);
+	}
+
+	printf("== a tag directory that is too short\n");
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	for (i = 1; i <= 2; i++) {
+		pg.bsMCA[i].tag.num = ADVFS_W32(100000U + i);
+		CHECK(advfs_tag_write(&dom, FIRST + i, &rec) == ADVFS_E_OK);
+	}
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	res = check(true, true);
+	CHECK(res.fatal);
+}
+
 int
 main(void)
 {
@@ -1285,6 +1430,8 @@ main(void)
 	res = check(true, false);
 	CHECK(res.nerr == 0 && res.nleft == 0);
 	others(40);
+
+	lost_files();
 
 	printf("== an extent map with pages out of order\n");
 	fill();

@@ -721,14 +721,34 @@ test_tags(void)
 		advfs_dom_close(&dom);
 	}
 
+	/* Neither a name nor the tag lead to a file: nobody can tell why, so
+	 * only -y does something, and that saves it */
+	CHECK(sh("cp t.img u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 2, 22, S_IFREG | 0644U, 5, "lost\n", false);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp u.img w.img") == 0);
+	CHECK(fsck("-p u.img") == 4);
+	CHECK(strstr(out, "tag 22 does not lead to its file") != NULL);
+	CHECK(sh("cmp u.img w.img") == 0);
+	CHECK(fsck("-y u.img") == 1);
+	CHECK(fsck("--strict u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(advfs_path_lookup(&dom, "/lost+found/#22", &i) == ADVFS_E_OK &&
+	    i == 22);
+	advfs_dom_close(&dom);
+
 	/* A mcell of a file that was deleted does not bring it back */
 	CHECK(sh("cp t.img u.img") == 0);
 	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	nlink = 0;
 	rc = add_file(&dom, 2, 22, S_IFREG | 0644U, 5, "gone\n", false);
+	nlink = 1;
 	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
 	(void)fsck("-y u.img");
-	CHECK(strstr(out, "tag 22 is damaged") == NULL);
+	CHECK(strstr(out, "tag 22") == NULL);
 	CHECK(fsck("--strict u.img") == 0);
 	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
 	CHECK(advfs_file_open(&dom, 22, &f) != ADVFS_E_OK);
@@ -1467,7 +1487,7 @@ main(void)
 	/* The second one has a name, even if the entry is not repaired */
 	CHECK(fsck("-n a.img") == 4);
 	CHECK(strstr(out, "\"twice\" twice") != NULL);
-	CHECK(strstr(out, "has no name") == NULL);
+	CHECK(strstr(out, "has no name\n") == NULL);
 	CHECK(fsck("-S s1 a.img") == 4);
 	CHECK(strstr(out, "Set-id bits") != NULL);
 	CHECK(strstr(out, "cut off") != NULL);
