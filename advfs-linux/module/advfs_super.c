@@ -553,26 +553,12 @@ advfs_discover_volumes(struct super_block *sb, struct advfs_sb_info *sbi,
 
 		/* Init SBM for this volume */
 		if (vol->sbm_blk && vol->sbm_pg_count) {
-			uint64_t real_clusters;
-
 			err = advfs_sbm_init(vol);
 			if (err) {
 				advfs_err(sb,
 				    "SBM init failed on %s: %d\n",
 				    path, err);
 				break;
-			}
-
-			real_clusters = (uint64_t)bdev_nr_bytes(bdev) /
-			    ADVFS_PGSZ;
-			if (vol->total_clusters > real_clusters) {
-				uint64_t used = vol->total_clusters -
-				    atomic64_read(&vol->free_clusters);
-
-				vol->total_clusters = real_clusters;
-				atomic64_set(&vol->free_clusters,
-				    (used < real_clusters) ?
-				    real_clusters - used : 0);
 			}
 		}
 
@@ -991,34 +977,12 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		struct advfs_volume *v1 = advfs_vol1(sbi);
 
 		if (v1->sbm_blk && v1->sbm_pg_count) {
-			uint64_t real_clusters;
-
 			err = advfs_sbm_init(v1);
 			if (err) {
 				advfs_err(sb, "SBM init failed: %d\n", err);
 				goto err_close_volumes;
 			}
 
-			/*
-			 * Cap total_clusters to actual volume size
-			 * (review G3/G5). SBM may have more bits than
-			 * real clusters (padding to page boundary).
-			 */
-			real_clusters = (uint64_t)bdev_nr_bytes(v1->bdev) /
-			    ADVFS_PGSZ;
-			if (v1->total_clusters > real_clusters) {
-				uint64_t used = v1->total_clusters -
-				    atomic64_read(&v1->free_clusters);
-
-				advfs_info(sb,
-				    "SBM has %llu clusters, volume has %llu"
-				    " — capping\n",
-				    v1->total_clusters, real_clusters);
-				v1->total_clusters = real_clusters;
-				atomic64_set(&v1->free_clusters,
-				    (used < real_clusters) ?
-				    real_clusters - used : 0);
-			}
 			advfs_info(sb, "SBM: %llu total, %lld free clusters\n",
 			    v1->total_clusters,
 			    (long long)atomic64_read(&v1->free_clusters));
