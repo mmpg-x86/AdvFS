@@ -157,6 +157,114 @@ advfs5_folder_init(void *blk, uint32_t size, uint64_t parent,
 	f->largest = e->len;
 }
 
+/* ------------------------------------------------------------------ */
+/* Changes                                                            */
+/* ------------------------------------------------------------------ */
+
+static void
+set_largest(void *blk, uint32_t size)
+{
+	advfs5_folder_t *f = (advfs5_folder_t *)((uint8_t *)blk +
+	    sizeof(advfs5_blk_t));
+	const advfs5_dirent_t *e = NULL;
+	uint16_t largest = 0;
+
+	while ((e = advfs5_dirent_next(blk, size, e)) != NULL)
+		if (!e->file && ADVFS_R16(e->len) > largest)
+			largest = ADVFS_R16(e->len);
+	f->largest = ADVFS_W16(largest);
+}
+
+advfs5_dirent_t *
+advfs5_folder_find(void *blk, uint32_t size, const void *name,
+    uint32_t name_len)
+{
+	const advfs5_dirent_t *e = NULL;
+
+	while ((e = advfs5_dirent_next(blk, size, e)) != NULL)
+		if (e->file && e->name_len == name_len &&
+		    memcmp(e + 1, name, name_len) == 0)
+			return (advfs5_dirent_t *)((uint8_t *)blk +
+			    ((const uint8_t *)e - (const uint8_t *)blk));
+	return NULL;
+}
+
+void
+advfs5_folder_replace(advfs5_dirent_t *e, uint64_t file, uint32_t reuse,
+    uint32_t type)
+{
+	e->file = ADVFS_W64(file);
+	e->reuse = ADVFS_W32(reuse);
+	e->type = (uint8_t)type;
+}
+
+advfs5_dirent_t *
+advfs5_folder_add(void *blk, uint32_t size, const void *name,
+    uint32_t name_len, uint64_t file, uint32_t reuse, uint32_t type)
+{
+	uint32_t need = advfs5_dirent_len(name_len), off = START, len;
+	advfs5_dirent_t *e, *rest;
+
+	for (;; off += len) {
+		if (off >= size)
+			return NULL;
+		e = (advfs5_dirent_t *)((uint8_t *)blk + off);
+		len = ADVFS_R16(e->len);
+		if (!e->file && len >= need)
+			break;
+	}
+	/* What is too short for an entry stays with this one */
+	if (len - need >= ENTRY) {
+		rest = (advfs5_dirent_t *)((uint8_t *)e + need);
+		memset(rest, 0, sizeof(*rest));
+		rest->len = ADVFS_W16((uint16_t)(len - need));
+		e->len = ADVFS_W16((uint16_t)need);
+	} else {
+		need = len;
+	}
+	e->name_len = (uint8_t)name_len;
+	advfs5_folder_replace(e, file, reuse, type);
+	memset(e + 1, 0, need - ENTRY);
+	memcpy(e + 1, name, name_len);
+	set_largest(blk, size);
+	return e;
+}
+
+void
+advfs5_folder_remove(void *blk, uint32_t size, advfs5_dirent_t *e)
+{
+	uint32_t off = START, at = (uint32_t)((uint8_t *)e - (uint8_t *)blk);
+	uint32_t end = at + ADVFS_R16(e->len), start = at;
+	const advfs5_dirent_t *p;
+
+	/* Is the one before it free? */
+	for (; off < at; off += ADVFS_R16(p->len)) {
+		p = entry_at(blk, off);
+		if (!p->file && off + ADVFS_R16(p->len) == at)
+			start = off;
+	}
+	if (end < size) {
+		p = entry_at(blk, end);
+		if (!p->file)
+			end += ADVFS_R16(p->len);
+	}
+	memset((uint8_t *)blk + start, 0, end - start);
+	e = (advfs5_dirent_t *)((uint8_t *)blk + start);
+	e->len = ADVFS_W16((uint16_t)(end - start));
+	set_largest(blk, size);
+}
+
+bool
+advfs5_folder_empty(const void *blk, uint32_t size)
+{
+	const advfs5_dirent_t *e = NULL;
+
+	while ((e = advfs5_dirent_next(blk, size, e)) != NULL)
+		if (e->file && !dots(e))
+			return false;
+	return true;
+}
+
 const char *
 advfs5_folder_strstate(enum advfs5_folder_state state)
 {

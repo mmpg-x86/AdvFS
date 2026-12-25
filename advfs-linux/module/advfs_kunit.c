@@ -14,6 +14,7 @@
 #include "hdr5_vectors.h"
 #include "tree5_vectors.h"
 #include "map5_vectors.h"
+#include "edit5_vectors.h"
 #include "units_vectors.h"
 
 /* ------------------------------------------------------------------ */
@@ -314,6 +315,25 @@ static void advfs_test_tree5(struct kunit *test)
 	KUNIT_EXPECT_EQ_MSG(test, tree5_run_finds(blk), 0, "line or case");
 }
 
+/* Random changes of bitmaps, folders and cells, against models of them */
+static void advfs_test_edit5(struct kunit *test)
+{
+	struct edit5_test *t = kvzalloc(sizeof(*t), GFP_KERNEL);
+	u32 seed;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	for (seed = 1; seed <= 10; seed++) {
+		KUNIT_EXPECT_EQ_MSG(test, edit5_bits(t, seed, 20), 0,
+		    "bits, history %u, line of edit5_vectors.h", seed);
+		KUNIT_EXPECT_EQ_MSG(test, edit5_folder(t, seed, 200), 0,
+		    "names, history %u, line of edit5_vectors.h", seed);
+		KUNIT_EXPECT_EQ_MSG(test, edit5_cell(t, seed, 200), 0,
+		    "records, history %u, line of edit5_vectors.h", seed);
+		cond_resched();
+	}
+	kvfree(t);
+}
+
 /* Random changes of a map, against a model of it */
 static void advfs_test_map5(struct kunit *test)
 {
@@ -340,6 +360,7 @@ static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_cell5),
 	KUNIT_CASE(advfs_test_tree5),
 	KUNIT_CASE(advfs_test_map5),
+	KUNIT_CASE(advfs_test_edit5),
 	{}
 };
 
