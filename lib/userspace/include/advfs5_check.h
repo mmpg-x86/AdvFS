@@ -20,6 +20,8 @@ typedef struct advfs5_check_res {
 	uint64_t	 nfix;		/* errors in the fixed cells, bitmap and
 					 * summary that leave no doubt what has
 					 * to be there */
+	uint64_t	 nback;		/* those of nfix where the repair goes
+					 * back to an older state */
 	uint64_t	 nleak;		/* areas in use that nothing owns */
 	uint64_t	 nold;		/* sums of the free space that are only
 					 * hints, and wrong */

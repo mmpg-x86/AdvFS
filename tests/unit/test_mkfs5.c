@@ -2026,6 +2026,32 @@ fsck(void)
 		CHECK((k == 1U) == (strstr(out, "Freed 1 areas") != NULL));
 		good(__LINE__);
 	}
+	/* The damaged one was the newer one */
+	for (k = 0; k < 2U; k++) {
+		advfs5_cell_t *c = get(cells + 1U);
+		uint8_t *b = (uint8_t *)c - sizeof(advfs5_blk_t);
+
+		at = ADVFS_R64(k == 0 ? hdr.meta_blk : hdr.meta_copy);
+		((advfs5_blk_t *)(void *)b)->addr = ADVFS_W64(advfs5_addr(1,
+		    at));
+		advfs5_blk_seal(b, bs, ADVFS_R64(((advfs5_blk_t *)(void *)
+		    b)->seq) + 1U);
+		b[200] ^= 1U;
+		b[1] ^= 1U;		/* of the magic number */
+		CHECK(pwrite(fd, b, bs, (off_t)(at * bs)) == (ssize_t)bs);
+		keep(bad, false);
+		refused(__LINE__, "-n", 4, "has them, too, from an earlier "
+		    "time\n", bad);
+		CHECK(strstr(out, "\"fsck_advfs -y\" goes back") != NULL);
+		refused(__LINE__, "-p", 4, "nothing was written; \"fsck_advfs "
+		    "-y\" goes back", bad);
+		spoil(ADVFS5_HDR_POS);
+		refused(__LINE__, "-n", 4, "writes the header again, and goes "
+		    "back to the older cells", bad);
+		put_hdrs(&hdr, false);
+		FSCK("-y", 1, "The fixed cells were written again");
+		good(__LINE__);
+	}
 	/* The header says that they are in a block of a file, and that is no
 	 * reason to write them there */
 	h = hdr;

@@ -1651,11 +1651,23 @@ fix_space(struct check *ck, uint32_t vd, const advfs5_map_t *bitmap,
 /* Volumes                                                            */
 /* ------------------------------------------------------------------ */
 
+/* Whether the damaged block bad was written after the good one buf.  Any part of
+ * its header can be damaged, but one that is right shows that it is ours. */
+static bool
+was_newer(const uint8_t *bad, const uint8_t *buf)
+{
+	const advfs5_blk_t *a = (const void *)bad, *b = (const void *)buf;
+
+	return (a->magic == b->magic || a->file == b->file ||
+	    memcmp(a->meta_uuid, b->meta_uuid, sizeof(a->meta_uuid)) == 0) &&
+	    ADVFS_R64(a->seq) > ADVFS_R64(b->seq);
+}
+
 /* One of the two blocks with the fixed cells is damaged, and the other one is
  * in buf.  What makes both right goes to ck->fix. */
 static void
 one_copy(struct check *ck, uint32_t vd, uint64_t blk, const char *why,
-    const uint8_t *buf)
+    const uint8_t *buf, bool newer)
 {
 	const advfs5_hdr_t *h = ck->fs.vol[vd]->h;
 	const uint32_t size = ck->fs.blk_size;
@@ -1666,7 +1678,10 @@ one_copy(struct check *ck, uint32_t vd, uint64_t blk, const char *why,
 	uint32_t i;
 
 	fixable(ck, "fixed cells of volume %u: %s, but block %" PRIu64 " has "
-	    "them, too", vd, why, at[blk == at[0]]);
+	    "them, too%s", vd, why, at[blk == at[0]], newer ?
+	    ", from an earlier time" : "");
+	if (newer)
+		ck->res->nback++;
 	if (ck->fix == NULL)
 		return;
 	data = malloc(2U * (size_t)size);
@@ -1704,7 +1719,7 @@ check_fixed(struct check *ck, uint32_t vd, uint8_t *buf)
 	const advfs5_blk_t *a = (const void *)buf;
 	uint32_t i, type, n;
 	char who[48], why[sizeof(ck->fs.why)];
-	bool ok, ok2;
+	bool ok, ok2, newer;
 	int rc, rc2;
 
 	snprintf(who, sizeof(who), "fixed cells of volume %u", vd);
@@ -1714,11 +1729,13 @@ check_fixed(struct check *ck, uint32_t vd, uint8_t *buf)
 	rc2 = advfs5_fs_meta(&ck->fs, advfs5_addr(vd,
 	    ADVFS_R64(h->meta_copy)), &owner, ck->buf);
 	if (rc == ADVFS_E_CORRUPT && rc2 == ADVFS_E_OK) {
+		newer = was_newer(buf, ck->buf);
 		memcpy(buf, ck->buf, ck->fs.blk_size);
-		one_copy(ck, vd, ADVFS_R64(h->meta_blk), why, buf);
+		one_copy(ck, vd, ADVFS_R64(h->meta_blk), why, buf, newer);
 		ok = ok2 = true;
 	} else if (rc == ADVFS_E_OK && rc2 == ADVFS_E_CORRUPT) {
-		one_copy(ck, vd, ADVFS_R64(h->meta_copy), ck->fs.why, buf);
+		one_copy(ck, vd, ADVFS_R64(h->meta_copy), ck->fs.why, buf,
+		    was_newer(ck->buf, buf));
 		ok = ok2 = true;
 	} else {
 		ok2 = fine(ck, rc2, who);

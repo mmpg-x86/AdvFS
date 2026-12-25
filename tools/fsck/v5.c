@@ -9,7 +9,8 @@
  * leaks are freed and the sums of the free space corrected, through the log.
  * That is certain, as the check knows the owner of each block then.  -y also
  * writes a damaged header again, from its newest copy, if the check finds
- * nothing wrong with that one.  Other repairs of errors are not there yet.
+ * nothing wrong with that one, and fixed cells from a copy that is older.  Other
+ * repairs of errors are not there yet.
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -157,6 +158,7 @@ verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, uint32_t nlost,
     enum mode mode)
 {
 	const bool only_lost = nerr == nlost && r->nerr == 0;
+	const bool back = r->nback > 0 && mode != M_ALL;
 
 	if (rc == ADVFS_E_NOENT || r->missing) {
 		printf("INCOMPLETE: give all volumes of the filesystem\n");
@@ -183,12 +185,15 @@ verdict(int rc, const advfs5_check_res_t *r, uint32_t nerr, uint32_t nlost,
 		return EX_OPER;
 	}
 	if (nerr + r->nerr > 0 ? mode != M_ALL || !only_lost :
-	    r->nfix > 0 && mode == M_CHECK) {
+	    r->nfix > 0 && (mode == M_CHECK || back)) {
 		printf("NOT CLEAN: %" PRIu64 " errors, %" PRIu64 " leaks%s%s\n",
 		    nerr + r->nerr + r->nfix, r->nleak, mode == M_CHECK ? "" :
-		    "; nothing was written", nerr + r->nerr == 0 ?
-		    "; \"fsck_advfs -p\" repairs that" : only_lost ?
-		    "; \"fsck_advfs -y\" writes the header again" :
+		    "; nothing was written", nerr + r->nerr == 0 ? (back ?
+		    "; \"fsck_advfs -y\" goes back to the older cells" :
+		    "; \"fsck_advfs -p\" repairs that") : only_lost ? (back ?
+		    "; \"fsck_advfs -y\" writes the header again, and goes "
+		    "back to the older cells" :
+		    "; \"fsck_advfs -y\" writes the header again") :
 		    mode == M_CHECK ? "" :
 		    ", as this repair of version 5 is not there yet");
 		return EX_LEFT;
