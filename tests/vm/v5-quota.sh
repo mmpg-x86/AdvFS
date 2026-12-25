@@ -400,6 +400,32 @@ elif CMD == "load":
         expect(os.waitpid(k, 0)[1], 0)
     os.unlink("/tmp/stop")
     print(f"counted {n} times")
+elif CMD == "stall":
+    # Whoever writes must not wait until all files are counted
+    r, w = os.pipe()
+    kid = os.fork()
+    if not kid:
+        fd, worst, n = os.open(M + "/w", os.O_RDWR | os.O_CREAT), 0, 0
+        while not os.path.exists("/tmp/stop"):
+            t = time.time()
+            os.pwrite(fd, b"x" * (1 << 20), (n % 64) << 20)
+            worst, n = max(worst, time.time() - t), n + 1
+        os.write(w, f"{worst} {n}".encode())
+        os._exit(0)
+    time.sleep(1)
+    t = time.time()
+    call(ON, 0, 4, M.encode())
+    t = time.time() - t
+    open("/tmp/stop", "w").close()
+    expect(os.waitpid(kid, 0)[1], 0)
+    os.unlink("/tmp/stop")
+    worst, n = os.read(r, 100).decode().split()
+    print(f"counted in {t:.1f} s, {n} MiB written, one of them took "
+        f"{float(worst):.1f} s")
+    if t < 3:
+        print("that was too fast to see a stall")
+    elif float(worst) > 1 + t / 2:
+        sys.exit("a write waited for the count")
 elif CMD == "down":
     fd = os.open(M, os.O_RDONLY)
     fcntl.ioctl(fd, 0x8004587D, struct.pack("I", int(sys.argv[4])))
@@ -476,6 +502,25 @@ for bs in 4 16 64; do
 	q same "$bs, flags" || fail "$bs: flags"
 	umount $M
 done
+
+echo "== write while many files are counted"
+mkfs 4; mnt rw
+python3 -c '
+import os, sys
+for d in range(250):
+    os.mkdir(f"{sys.argv[1]}/d{d}")
+    for i in range(1000):
+        os.close(os.open(f"{sys.argv[1]}/d{d}/{i}", os.O_CREAT | os.O_WRONLY))
+' $M || fail "many files"
+old=$(cat /proc/sys/vm/dirty_ratio /proc/sys/vm/dirty_background_ratio)
+echo 4194304 > /proc/sys/vm/dirty_background_bytes
+echo 8388608 > /proc/sys/vm/dirty_bytes
+q stall || fail stall
+set -- $old
+echo $1 > /proc/sys/vm/dirty_ratio
+echo $2 > /proc/sys/vm/dirty_background_ratio
+q off; q on; q same stall || fail "count after stall"
+umount $M; check stall
 
 echo "== a full volume"
 { mkfs 4 40m && mnt rw && q on; } || fail "small volume"
