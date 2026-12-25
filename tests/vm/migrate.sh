@@ -108,6 +108,9 @@ kill -9 $!
 wait $! 2>/dev/null
 expect 8 "an earlier run was interrupted" /dev/vda $B
 expect 8 "an earlier run was interrupted" -c /dev/vda $B
+# Nor is it a good source
+umount $B
+expect 8 "a copy itself, and it was interrupted" /dev/vdb $B
 new
 expect 0 " 0 differences, 0 things" /dev/vda $B
 umount $B
@@ -160,7 +163,8 @@ P
 		advfs-migrate -i -f "$set" "${vols[@]}" $B > /tmp/log 2>&1
 		rc=$?
 		# What the tool says is lost, and nothing else
-		lost=$(grep -c "special file left out\|extended attributes" /tmp/log)
+		lost=$(grep -c "special file left out\|extended attributes\|has a size but no blocks" \
+			/tmp/log)
 		if [ $rc != 0 ] && { [ $rc != 4 ] || [ "$lost" = 0 ]; } &&
 		    ! grep -q "log" /tmp/log; then
 			fail "$case $set: exit status $rc"
