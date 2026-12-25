@@ -59,6 +59,7 @@ struct advfs_log5 {
 	struct list_head	pinned;		/* blocks that are not in their
 						 * place, by their pin */
 	struct list_head	placing;	/* the same, being written */
+	uint32_t		nr_placed;	/* in that list */
 	struct list_head	freed;		/* advfs_log5_run, by seq */
 
 	/* Only one thread moves the tail. Taken before lock. */
@@ -93,7 +94,8 @@ struct advfs_log5_free {
 /*
  * Find the log, replay it, and begin a new epoch. If the device cannot be
  * written, the blocks stay in the buffer cache until advfs_log5_close().
- * -EUCLEAN if the log is damaged, and -EIO if it cannot be read, with a message.
+ * -EUCLEAN if the log is damaged, and -EIO or the error of the device if it
+ * cannot be read, with a message.
  */
 int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
     const uint8_t uuid[16], struct advfs_volume *vol, uint64_t start,
@@ -117,7 +119,8 @@ uint32_t advfs_log5_max_blocks(const struct advfs_log5 *l);
 /* All commits and all data written before are durable */
 int advfs_log5_force(struct advfs_log5 *l);
 
-/* Nothing more is written, and the next mount replays what is durable */
+/* No new segments. What another thread has begun to write can still arrive, in
+ * the right order, and the next mount replays what is durable. */
 void advfs_log5_shutdown(struct advfs_log5 *l);
 
 /* The allocator found nothing: get blocks back that were freed */

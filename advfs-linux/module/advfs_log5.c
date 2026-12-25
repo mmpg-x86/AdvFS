@@ -523,6 +523,7 @@ static void log5_place(struct advfs_log5 *l, struct advfs_log5_blk *b)
 	advfs5_blk_seal(bh->b_data, l->blk_size, b->last);
 	b->place_seq = b->last;
 	b->placing = true;
+	l->nr_placed++;
 	b->base = 0;
 	list_move_tail(&b->list, &l->placing);
 
@@ -647,7 +648,8 @@ static int log5_checkpoint(struct advfs_log5 *l, bool all)
 	/* Half of the segments, if not all */
 	upto = all ? l->run.known_seq : l->run.tail_seq +
 	    (l->run.known_seq - l->run.tail_seq) / 2;
-	/* Whatever changes meanwhile gets a pin behind upto */
+	/* No others come meanwhile. One that changes stays, and holds the tail
+	 * until the next time. */
 	while (log5_place_some(l, upto)) {
 		mutex_unlock(&l->lock);
 		cond_resched();
@@ -669,6 +671,7 @@ static int log5_checkpoint(struct advfs_log5 *l, bool all)
 	}
 	list_for_each_entry_safe(b, next, &l->placing, list) {
 		b->placing = false;
+		l->nr_placed--;
 		if (b->pin > b->place_seq) {
 			log5_blk_pin(l, b, b->pin);
 			continue;
@@ -856,6 +859,7 @@ int advfs_log5_commit(struct advfs_log5 *l, const struct advfs_log5_change *c,
 
 int advfs_log5_force(struct advfs_log5 *l)
 {
+	uint64_t seq;
 	bool open;
 	int err;
 
@@ -864,8 +868,11 @@ int advfs_log5_force(struct advfs_log5 *l)
 	mutex_lock(&l->lock);
 	open = l->open;
 	err = log5_write_batch(l);
+	seq = l->run.next_seq - 1;
 	if (!err)
-		err = log5_wait_unlocked(l, l->run.next_seq - 1);
+		err = log5_wait_unlocked(l, seq);
+	/* All segments before it count too, not only the last one */
+	WARN_ON_ONCE(!err && l->run.durable_seq < seq);
 	mutex_unlock(&l->lock);
 	/* The segment has done that already */
 	if (!err && !open)
@@ -1158,6 +1165,10 @@ static void log5_free_all(struct advfs_log5 *l)
 
 	/* After an error there can be blocks that are only in a segment, or
 	 * only in the batch */
+	list_for_each_entry(b, &l->placing, list)
+		l->nr_placed--;
+	/* A block that somebody forgot while it was on the way */
+	WARN_ON_ONCE(l->nr_placed);
 	list_splice_init(&l->placing, &l->pinned);
 	for (i = 0; i < ADVFS5_LOG_MAX_FLIGHT; i++) {
 		for (j = 0; j < l->seg[i].nr_blk; j++) {

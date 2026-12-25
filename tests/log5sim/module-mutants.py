@@ -22,17 +22,16 @@ MUTANTS = [
 		 "if ("),
 	]),
 	("blocks to their place too early", [
-		("advfs5_run_may_place(&l->run, b->last))",
-		 "b->last <= l->run.durable_seq)"),
+		("!advfs5_run_may_place(&l->run, b->last))",
+		 "b->last > l->run.durable_seq)"),
 		("upto = all ? l->run.known_seq",
 		 "upto = all ? l->run.durable_seq"),
 		("if (!err && l->run.known_seq < l->run.durable_seq)",
 		 "if (0)"),
 	]),
 	("base stays after placing", [
-		("\tb->placing = true;\n"
-		 "\tb->base = 0;",
-		 "\tb->placing = true;"),
+		("\tb->base = 0;\n\tlist_move_tail(&b->list, &l->placing);",
+		 "\tlist_move_tail(&b->list, &l->placing);"),
 	]),
 	("no flush before tail moves", [
 		("if (log5_failed(l) || log5_flush(l, NULL)) {",
@@ -139,6 +138,14 @@ MUTANTS = [
 		("\telse\n\t\tqueue_delayed_work(advfs_log_wq, &l->tail_work, "
 		 "PLACE_TIME);\n\treturn 0;",
 		 "\treturn 0;"),
+	]),
+	("fsync waits for the last segment only", [
+		("\t\terr = log5_wait_unlocked(l, seq);\n",
+		 "\t\twait_event(l->wait, log5_seg(l, seq)->done);\n"),
+	]),
+	("a block is forgotten while it goes to its place", [
+		("if (b->pin || b->refs || b->placing ||",
+		 "if (b->pin || b->refs ||"),
 	]),
 	("a block that is freed and used again takes no room", [
 		("if (!b->gone && !b->charged) {",
