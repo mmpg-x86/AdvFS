@@ -806,6 +806,7 @@ static int v5_freeze(struct super_block *sb)
 /* The device is gone */
 static void v5_shutdown(struct super_block *sb)
 {
+	WRITE_ONCE(V5_SB(sb)->down, true);
 	if (V5_SB(sb)->log_open)
 		advfs_log5_shutdown(&V5_SB(sb)->log);
 }
@@ -992,6 +993,8 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	/* A file without security attributes keeps S_NOSEC until it gets one */
 	sb->s_flags |= SB_POSIXACL | SB_NOSEC;
+	/* iomap tells whose writes it submits */
+	sb->s_iflags |= SB_I_CGROUPWB;
 	sb->s_time_gran = 1;
 	sb->s_max_links = U32_MAX - 1;
 	sb->s_time_min = S64_MIN;

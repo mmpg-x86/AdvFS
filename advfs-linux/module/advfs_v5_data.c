@@ -938,6 +938,8 @@ static int v5_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct inode *inode = file_inode(file);
 
+	if (advfs_v5_down(inode->i_sb))
+		return -EIO;
 	if (advfs_v5_read_only(inode) || V5_I(inode)->tiny)
 		return generic_file_readonly_mmap(file, vma);
 	file_accessed(file);
@@ -962,6 +964,8 @@ static ssize_t v5_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	ssize_t ret = 0;
 	loff_t size;
 
+	if (advfs_v5_down(inode->i_sb))
+		return -EIO;
 	if (!(iocb->ki_flags & IOCB_DIRECT))
 		return generic_file_read_iter(iocb, to);
 	/* So that nobody takes the blocks away */
@@ -988,8 +992,18 @@ static ssize_t v5_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	return ret;
 }
 
+static ssize_t v5_splice_read(struct file *in, loff_t *pos,
+    struct pipe_inode_info *pipe, size_t len, unsigned int flags)
+{
+	if (advfs_v5_down(file_inode(in)->i_sb))
+		return -EIO;
+	return filemap_splice_read(in, pos, pipe, len, flags);
+}
+
 static int v5_open(struct inode *inode, struct file *file)
 {
+	if (advfs_v5_down(inode->i_sb))
+		return -EIO;
 	file->f_mode |= FMODE_CAN_ODIRECT;
 	return generic_file_open(inode, file);
 }
@@ -1031,7 +1045,7 @@ const struct file_operations advfs_v5_file_fops = {
 #else
 	.mmap		= generic_file_readonly_mmap,
 #endif
-	.splice_read	= filemap_splice_read,
+	.splice_read	= v5_splice_read,
 	.fsync		= advfs_v5_fsync,
 	.setlease	= generic_setlease,
 	.unlocked_ioctl	= advfs_v5_ioctl,

@@ -88,6 +88,7 @@ struct v5_sb {
 	advfs5_hdr_t		hdr;		/* of volume 1 */
 	struct advfs_log5	log;
 	bool			log_open;
+	bool			down;		/* no reads any more */
 	bool			norecovery;
 	char			*volume_paths;
 	struct v5_map		set_dir;	/* directory of the filesets */
@@ -255,6 +256,13 @@ void advfs_v5_free_busy(struct v5_vol *vol);
 static inline bool advfs_v5_shut_down(struct super_block *sb)
 {
 	return READ_ONCE(V5_SB(sb)->log.failed);
+}
+
+/* The device is gone, or somebody wants the files not to be used any more. After
+ * an error of the journal they can still be read. */
+static inline bool advfs_v5_down(struct super_block *sb)
+{
+	return READ_ONCE(V5_SB(sb)->down);
 }
 
 /* advfs_v5_super.c */
