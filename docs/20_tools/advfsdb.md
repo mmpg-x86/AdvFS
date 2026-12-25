@@ -489,12 +489,10 @@ unpacks it as a sparse file again.  Say which tools made the image and whether
 `block <n>`.  Nothing makes such volumes yet.  The examples are from an image
 made the way `tests/unit/test_vol5.c` makes one, with a far copy added.
 
-`advfsdb` treats a volume as one of version 5 if its first magic number at byte
-131072 is that of version 5.  It does the same if that number is neither this
-one nor the old one, and byte 196608 has a copy of a version 5 header that is
-not [a good one with the mark of an unfinished
-change](README.md#an-unfinished-change).  The command `header` reads any volume
-as one of version 5.
+`advfsdb` uses these commands on a volume that [has version
+5](README.md#which-version-a-volume-has).  A volume [in
+doubt](README.md#a-volume-in-doubt) is read as one of version 4, and `--rw`
+exits with 2.  The command `header` reads any volume as one of version 5.
 
 - Every other command exits with 2.
 - `-r`, `-V` and `--rw` exit with 2.  This is so for `header` on any volume.
@@ -550,10 +548,10 @@ The exit status is 1 if
 
 - there is no good header,
 - a place is damaged, or has another generation or another file system,
+- the metadata behind a good header is damaged or cannot be read,
 - or the volume has more blocks than the device.
 
-Else it is 0.  A damaged metadata block behind the header at byte 131072 does not
-change it.
+Else it is 0.
 
 ### block
 

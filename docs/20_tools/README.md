@@ -102,49 +102,73 @@ version 5 yet.
 | Tool | On a volume of version 5 |
 |------|--------------------------|
 | `advfsdb` | [`header` and `block <n>`](advfsdb.md#volumes-of-version-5) show it.  Every other command exits with 2. |
-| `fsck_advfs` | [Prints the state of the header and its copies](fsck_advfs.md#format-version-5), then refuses, in every mode.  Exit status 8. |
+| `fsck_advfs` | Refuses in every mode, then [prints the state of the header and its copies](fsck_advfs.md#format-version-5).  Exit status 8. |
 | `advfs-replay` | Refuses every command.  Exit status 1. |
 
 Nothing on the volume is changed.
 
-`fsck_advfs` and `advfs-replay` refuse a volume if one of these is true.  The
-superblock has a magic number at its start, at byte 131072, and a second old
-one further on.
+### Which version a volume has
 
-- The first magic number is that of version 5.
-- It is the old one, the version is above 4 and the checksum is right.
-- It is neither of the two, and byte 196608 (block 24) has a copy of a header
-  of version 5 that is not [a good one with the mark](#an-unfinished-change) of
-  an unfinished change.  The second magic number does not matter here.
+The superblock at byte 131072 has a magic number at its start, and a second old
+one further on.  The first one and the checksum of the superblock decide:
 
-In the first two cases the message is
-`<volume>: this volume has version 5 of the format, or a newer one, which these
-tools do not know; nothing was changed`.  In the last one it is
-`<volume>: the superblock is damaged, and there is a copy of one of version 5:
-the volume has version 5 of the format, which these tools do not know, or
-version 4 and its change to version 5 was interrupted; nothing was changed`.
+- The first magic number is that of version 5: the volume has version 5.
+- It is the old one and the checksum is right: the volume has version 4, or, if
+  the version there is above 4, a newer one.  No copy of a header is looked at.
 
-`advfsdb` treats a volume of the first and the last case as one of version 5.
-In the second case it exits with 2 and the first message, except for `header`.
+Else the tools look for a trace of version 5 in three places: at byte 196608
+(block 24), where the near copy of the header is; at the place that this copy
+names for the far copy, if the copy is good or has the mark of an unfinished
+change; and in the last whole 64 KiB of the device.  The volume has version 5 if
+there is
+
+- a good header in one of these places,
+- or a damaged one at byte 196608.
+
+It is [in doubt](#a-volume-in-doubt) if there is no such header, but
+
+- one of these places or the one at byte 131072 cannot be read,
+- or one has a header with the mark of an unfinished change,
+- or one of the two far places has a damaged header,
+- or at byte 131072 only the magic number of a version 5 header is damaged.
+
+It is also in doubt if there is such a header, but the first magic number is the
+old one, with a wrong checksum.  Without any of these, the volume is taken as
+one of version 4.  The second magic number does not count here.
+
+A volume of version 5 or newer is refused, and nothing is changed.  The message
+is `<volume>: this volume has version 5 of the format, or a newer one, which
+these tools do not know; nothing was changed`.  If the first magic number is
+neither of the two, it is `<volume>: the superblock is damaged, and there is a
+copy of one of version 5: the volume has version 5 of the format, which these
+tools do not know, or version 4 and its change to version 5 was interrupted;
+nothing was changed`.
+
+`advfsdb` shows a volume of version 5 with its own commands.  A newer version
+with the old magic number is refused with the first message, and exit status 2,
+except for `header`.
 
 [`mkfs_advfs`](mkfs_advfs.md#what-happens-to-old-data) replaces a volume of
-version 5 only with `-F` or after a yes.  `advfsimg-populate` refuses it with
-the same messages as `fsck_advfs`.
+version 5 only with `-F` or after a yes.
 
-### An unfinished change
+### A volume in doubt
 
-A change to version 5 first writes the copy at byte 196608, with a mark that
-stays until the change is done.  Until the new header is written, the volume is
-one of version 4 and is accepted.
+A change to version 5 writes copies of the new header first, with a mark that
+says it is not finished.  The mark is no proof that the volume still has version
+4.  So a volume in doubt can be read, but nothing is written to it.
 
-If the first magic number of the old superblock is damaged and the copy is good
-and has the mark, the volume is also treated as version 4.  The tools print
-`<volume>: the change of this volume to version 5 of the format was
-interrupted, it still has version 4` and go on.  `fsck_advfs -n` then reports
-`domain root: the magic number is missing`, and `-y` repairs it.
+| Command | On a volume in doubt |
+|---------|----------------------|
+| `fsck_advfs -n` and `-S`, `advfs-migrate`, `advfsdb` without `--rw`, `advfs-replay` with `scan`, `dump`, `verify` or `replay --dry-run` | Read it as one of version 4, with a message. |
+| `fsck_advfs -p` and `-y` | Refuse, exit status 8. |
+| `advfs-replay ... replay` | Refuses, exit status 1. |
+| `advfsdb --rw` | Refuses, exit status 2. |
+| `advfsimg-populate` | Refuses. |
 
-A copy that is damaged itself does not count as one with the mark.  The volume
-is refused.
+The message is `<volume>: the superblock is damaged, and there is a header of
+version 5 or a place for one that cannot be read: the volume can have version 5
+of the format, or version 4`.  It ends with `.  It is read as one of version 4,
+and must not be repaired`, or with `; nothing was changed`.
 
 ## Limits
 

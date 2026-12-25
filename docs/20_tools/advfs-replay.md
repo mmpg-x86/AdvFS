@@ -264,8 +264,12 @@ log: 0 pages without a record, log is clean
 ```
 
 A volume of [format version 5](README.md#format-version-5) or newer is refused
-by every command, and nothing is changed.  So is a damaged one that can be of
-version 5.  The exit status is 1.
+by every command, and nothing is changed.  The exit status is 1.
+
+A volume with a damaged superblock can be [in
+doubt](README.md#a-volume-in-doubt).  `scan`, `dump`, `verify` and
+`replay --dry-run` read it as one of version 4 and say so.  `replay` refuses it
+and exits with 1.
 
 ## Exit codes
 

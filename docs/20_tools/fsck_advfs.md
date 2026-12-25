@@ -41,31 +41,27 @@ and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
 ## Format version 5
 
 A volume of [format version 5](README.md#format-version-5) or newer is refused
-in every mode, also with `-n` and `-S`, and nothing is changed.  So is a damaged
-one that can be of version 5.  The exit status is 8.
+in every mode, also with `-n` and `-S`, and nothing is changed.  The exit status
+is 8.
 
-For a volume of version 5, and for a damaged one that can be of version 5,
-`fsck_advfs` first prints one line for each place of the header: at byte 131072,
-the near copy at byte 196608, and the far copy at a place that the header names.
-The lines are those of
-[`advfsdb header`](advfsdb.md#header).  A volume that has a good old magic
-number and a version above 4 gets the message only.
+For a volume of version 5, `fsck_advfs` prints the refusal and then one line for
+each place of the header: at byte 131072, the near copy at byte 196608, and the
+far copy.  The lines are those of [`advfsdb header`](advfsdb.md#header).  A
+volume that has a good superblock with a version above 4 gets the message only.
 
 ```
 $ fsck_advfs -n v5.img
+v5.img: this volume has version 5 of the format, or a newer one, which these tools do not know; nothing was changed
 v5.img:
 header    at byte 131072: generation 7, used
 near copy at byte 196608: generation 7
 far copy  at byte 8323072: generation 7
-v5.img: this volume has version 5 of the format, or a newer one, which these tools do not know; nothing was changed
 ```
 
-A volume of version 4 whose change to version 5 was cut off can have a damaged
-superblock.  It is still accepted if the copy at byte 196608 is good and has the
-[mark of an unfinished change](README.md#an-unfinished-change).  It is refused
-if that copy is damaged, or has no mark.  `fsck_advfs` then cannot tell which
-version the volume has.  It refuses it until that copy is cleared.  Clear it
-only if you know that the volume is of version 4.
+A volume with a damaged superblock can be [in
+doubt](README.md#a-volume-in-doubt), for example after a change to version 5 was
+cut off.  `-n` and `-S` read it as one of version 4 and say so.  `-p` and `-y`
+refuse it with exit status 8, print the same lines and change nothing.
 
 ## What is checked
 
@@ -933,7 +929,7 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 | 0 | Clean.  Also: only leaks, without `--strict`. |
 | 1 | Errors or leaks were repaired. |
 | 4 | Errors are left.  With `--strict`, also: leaks are left. |
-| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, a volume of the domain is missing, or not enough memory. |
+| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, with `-p` and `-y` a volume that [can have version 5](README.md#a-volume-in-doubt), a volume of the domain is missing, or not enough memory. |
 | 16 | Wrong usage. |
 
 `-p` or `-y` exit with 0 if the journal replay was all there was to do, even
