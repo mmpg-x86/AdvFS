@@ -42,12 +42,17 @@
 #define IO_PREFLUSH	2
 
 int io_write(uint64_t off, const void *buf, size_t len, int flags);
+int io_write_count(void);
 bool io_done(int id);
 bool io_durable(int id);
 void io_wait(int id);
-void io_flush(void);
+void io_flush(int vd);		/* the cache of one volume */
 bool io_progress(void);		/* a write arrives, false if there is none */
 int io_read(uint64_t off, void *buf, size_t len);	/* or -EIO */
+
+/* The blocks from this one on are on volume 2. NBLK: there is only volume 1. */
+extern int split;
+#define BLK_VD(b)	((b) < split ? 1 : 2)
 
 uint32_t rnd(uint32_t n);
 void sim_crashed(void) __attribute__((noreturn));

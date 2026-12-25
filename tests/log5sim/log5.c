@@ -207,7 +207,7 @@ int log5_mount(struct log5 *l, const struct advfs5_log_geo *g, bool read_only,
 
 	/* What was read can be only in the cache of the device */
 	if (BUG != 20)
-		io_flush();
+		io_flush(1);
 	first = advfs5_run_recover(&log5_mounted.scan, &a);
 	if (BUG == 18)
 		first = !first;
@@ -218,7 +218,7 @@ int log5_mount(struct log5 *l, const struct advfs5_log_geo *g, bool read_only,
 
 	place_all(g);
 	if (BUG != 5)
-		io_flush();
+		io_flush(1);
 
 	memset(l, 0, sizeof(*l));
 	advfs5_run_after(&l->r, g, &log5_mounted.scan, &a, l->seg, max_live);
@@ -322,7 +322,7 @@ void log5_move_tail(struct log5 *l)
 	for (b = 0; b < NBLK; b++)
 		flushed[b] = l->blk[b].placing == 2;
 	if (BUG != 10)
-		io_flush();
+		io_flush(1);
 	if (BUG == 21) {
 		log5_poll(l);
 		for (b = 0; b < NBLK; b++)

@@ -15,10 +15,12 @@
 #define log5_poll	module_poll
 #define log5_place	module_place
 #define log5_read	module_read
+#define log5_begin	module_begin
 #include "advfs_log5.c"
 #undef log5_poll
 #undef log5_place
 #undef log5_read
+#undef log5_begin
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
@@ -301,21 +303,40 @@ static int io_fails;			/* the write after that many, and some of
 static bool has_failed;			/* one has */
 static struct buffer_head bufs[NBLK];
 static uint8_t buf_mem[NBLK][BLKSZ];
-static struct block_device the_bdev;
-static struct advfs_volume the_vol = { .bdev = &the_bdev };
+static struct block_device bdevs[2] = { { .vd = 1 }, { .vd = 2 } };
 static struct super_block the_sb = { .s_id = "sim" };
-static struct advfs_sb_info the_sbi = { .sb = &the_sb, .vol = &the_vol,
-	.max_vd_index = 1 };
-static uint64_t first_blk;		/* of the blocks behind the log */
+static struct advfs_sb_info the_sbi = { .sb = &the_sb,
+	.vols = { { .bdev = &bdevs[0] }, { .bdev = &bdevs[1] } } };
 static struct log5 *mounted;
+static struct advfs5_log_geo the_geo;	/* of the last mount */
+
+static struct block_device *blk_bdev(int b)
+{
+	return &bdevs[BLK_VD(b) - 1];
+}
+
+/* The number of a block on its volume, and back */
+static uint64_t blk_nr(int b)
+{
+	return (BLK_OFF(&the_geo, b) - blk_bdev(b)->base) / BLKSZ;
+}
+
+static int blk_index(const struct block_device *bdev, uint64_t blk)
+{
+	const uint64_t at = bdev->base + blk * BLKSZ;
+	const uint64_t first = BLK_OFF(&the_geo, 0);
+
+	CHECK(at >= first && blk < bdev->bytes / BLKSZ);
+	return (at - first) / BLKSZ;
+}
 
 struct bio *bio_alloc(struct block_device *bdev, uint32_t max, blk_opf_t op,
     int gfp)
 {
 	struct bio *bio = shim_alloc(struct_size(bio, v, max), __GFP_NOFAIL);
 
-	(void)bdev;
 	(void)gfp;
+	bio->bi_bdev = bdev;
 	bio->op = op;
 	bio->max = max;
 	return bio;
@@ -374,8 +395,8 @@ void submit_bio(struct bio *bio)
 	/* It can be on the disk all the same */
 	if (!bios[nr_bios - 1].fails || rnd(2)) {
 		/* A crash can be in there */
-		bios[nr_bios - 1].id = io_write(bio->bi_iter.bi_sector <<
-		    SECTOR_SHIFT, bios[nr_bios - 1].copy, len,
+		bios[nr_bios - 1].id = io_write(bio->bi_bdev->base +
+		    (bio->bi_iter.bi_sector << SECTOR_SHIFT), bios[nr_bios - 1].copy, len,
 		    io_flags(bio->op));
 	}
 	/* It can end before the caller goes on */
@@ -410,7 +431,7 @@ static void reader(void)
 	}
 	/* Only what the log is working on, file data have no buffers here */
 	if (!bh->b_data || !bh->b_private || bh->uptodate || bh->locked ||
-	    io_read(bh->b_blocknr * BLKSZ, what_is_read, BLKSZ))
+	    io_read(BLK_OFF(&the_geo, bh - bufs), what_is_read, BLKSZ))
 		return;
 	bh->locked = true;
 	bh->count++;
@@ -443,9 +464,9 @@ static void bios_poll(void)
 int bdev_rw_virt(struct block_device *bdev, sector_t sector, void *data,
     size_t len, blk_opf_t op)
 {
+	const uint64_t off = bdev->base + (sector << SECTOR_SHIFT);
 	int id;
 
-	(void)bdev;
 	if (!(op & REQ_OP_WRITE)) {
 		/* Two in a row, as the module tries it again */
 		if (read_fails && --read_fails < 2) {
@@ -453,13 +474,12 @@ int bdev_rw_virt(struct block_device *bdev, sector_t sector, void *data,
 			has_failed = read_failed = true;
 			return rnd(2) ? -ENOMEM : -EIO;
 		}
-		return io_read(sector << SECTOR_SHIFT, data, len) ? -ENODATA :
-		    0;
+		return io_read(off, data, len) ? -ENODATA : 0;
 	}
 	shim_preempt();
 	if (write_fails())
 		return -EIO;
-	id = io_write(sector << SECTOR_SHIFT, data, len, io_flags(op));
+	id = io_write(off, data, len, io_flags(op));
 	while (!io_done(id))
 		shim_block();
 	return 0;
@@ -467,20 +487,19 @@ int bdev_rw_virt(struct block_device *bdev, sector_t sector, void *data,
 
 int blkdev_issue_flush(struct block_device *bdev)
 {
-	(void)bdev;
 	shim_preempt();
 	if (write_fails())
 		return -EIO;
-	io_flush();
+	io_flush(bdev->vd);
 	return 0;
 }
 
 struct buffer_head *__find_get_block_nonatomic(struct block_device *bdev, sector_t blk,
     uint32_t size)
 {
-	struct buffer_head *bh = &bufs[blk - first_blk];
+	struct buffer_head *bh = &bufs[blk_index(bdev, blk)];
 
-	CHECK(blk >= first_blk && blk < first_blk + NBLK && size == BLKSZ);
+	CHECK(size == BLKSZ);
 	if (!bh->b_data)
 		return NULL;
 	CHECK(bh->b_bdev == bdev);
@@ -495,8 +514,8 @@ struct buffer_head *__getblk(struct block_device *bdev, sector_t blk,
 
 	if (bh || no_memory(GFP_KERNEL))
 		return bh;
-	bh = &bufs[blk - first_blk];
-	*bh = (struct buffer_head){ .b_data = buf_mem[blk - first_blk],
+	bh = &bufs[blk_index(bdev, blk)];
+	*bh = (struct buffer_head){ .b_data = buf_mem[bh - bufs],
 		.b_blocknr = blk, .b_bdev = bdev, .count = 1 };
 	bh->b_folio = bh->b_data;
 	memset(bh->b_data, 0xCC, BLKSZ);
@@ -598,7 +617,7 @@ static void all_is_free(void)
 static int open_log(struct log5 *l, const struct advfs5_log_geo *g,
     bool read_only)
 {
-	int err = advfs_log5_open(&the_sbi, &l->k, g->uuid, &the_vol, 0,
+	int err = advfs_log5_open(&the_sbi, &l->k, g->uuid, &the_sbi.vols[0], 0,
 	    (2ULL * g->unit + g->ring) * PG, g->unit * PG, BLKSZ, read_only);
 
 	alloc_fails = io_fails = read_fails = 0;
@@ -606,6 +625,49 @@ static int open_log(struct log5 *l, const struct advfs5_log_geo *g,
 		all_is_free();
 	l->k.give = give;
 	return err;
+}
+
+/* An error, which is gone the next time */
+static void next_fails(bool writes)
+{
+	if (rnd(2))
+		alloc_fails = 1 + rnd(20);
+	else if (rnd(2))
+		read_fails = 2 + rnd(20);
+	else if (writes)
+		io_fails = 2 + rnd(10);
+}
+
+/* A read-only mount that gets writable, as with mount -o remount,rw */
+static int open_in_two_steps(struct log5 *l, const struct advfs5_log_geo *g)
+{
+	int id, err = open_log(l, g, true);
+
+	if (err)
+		return err;
+	if (rnd(4) == 0)
+		next_fails(true);
+	err = advfs_log5_make_writable(&l->k);
+	/* Without a write that has failed, it can be tried again */
+	if (err && !log5_failed(&l->k)) {
+		CHECK(err == -ENOMEM || has_failed);
+		alloc_fails = io_fails = read_fails = 0;
+		has_failed = read_failed = false;
+		err = advfs_log5_make_writable(&l->k);
+	}
+	CHECK(err || !read_failed);
+	alloc_fails = io_fails = read_fails = 0;
+	if (!err)
+		return 0;
+	CHECK(has_failed && log5_failed(&l->k));
+	/* Then nothing more is written */
+	id = io_write_count();
+	advfs_log5_close(&l->k);
+	CHECK(io_write_count() == id);
+	all_is_free();
+	has_failed = read_failed = false;
+	memset(&l->k, 0, sizeof(l->k));
+	return open_log(l, g, false);
 }
 
 int log5_mount(struct log5 *l, const struct advfs5_log_geo *g, bool read_only,
@@ -617,27 +679,25 @@ int log5_mount(struct log5 *l, const struct advfs5_log_geo *g, bool read_only,
 	memset(l, 0, sizeof(*l));
 	/* For the simulator, the module does it again */
 	log5_scan(g, &log5_mounted);
-	first_blk = BLK_OFF(g, 0) / BLKSZ;
-	the_bdev.bytes = BLK_OFF(g, NBLK);
-	the_bdev.physical = PG;
+	the_geo = *g;
+	bdevs[0].bytes = BLK_OFF(g, split);
+	bdevs[1].base = BLK_OFF(g, split);
+	bdevs[1].bytes = BLK_OFF(g, NBLK) - bdevs[1].base;
+	bdevs[0].physical = bdevs[1].physical = PG;
+	the_sbi.max_vd_index = split < NBLK ? 2 : 1;
 	mounted = l;
 	if (rnd(8) == 0) {
-		/* An error, which is gone the next time */
-		if (rnd(2))
-			alloc_fails = 1 + rnd(20);
-		else if (rnd(2))
-			read_fails = 2 + rnd(20);
-		else if (!read_only)
-			io_fails = 2 + rnd(10);
+		next_fails(!read_only);
 		err = open_log(l, g, read_only);
 		/* It never goes on without what it could not read */
 		CHECK(err || !read_failed);
 		if (!err || (err != -ENOMEM && !has_failed))
 			goto out;
 		CHECK(err == -ENOMEM || err == -EIO);
-		has_failed = false;
+		has_failed = read_failed = false;
 	}
-	err = open_log(l, g, read_only);
+	err = !read_only && rnd(4) == 0 ? open_in_two_steps(l, g) :
+	    open_log(l, g, read_only);
 out:
 	if (err) {
 		CHECK(err == -EUCLEAN || err == -EIO);
@@ -658,7 +718,7 @@ void log5_read(struct log5 *l, int b, void *buf)
 	if (bufs[b].b_data && bufs[b].uptodate)
 		memcpy(buf, bufs[b].b_data, BLKSZ);
 	else
-		CHECK(!io_read(first_blk * BLKSZ + b * BLKSZ, buf, BLKSZ));
+		CHECK(!io_read(BLK_OFF(&the_geo, b), buf, BLKSZ));
 }
 
 bool log5_has_failed(const struct log5 *l)
@@ -693,11 +753,11 @@ static void stage(struct log5 *l, int b)
 
 	if (l->blk[b].changed)
 		return;
-	bh = __getblk(&the_bdev, first_blk + b, BLKSZ);
+	bh = __getblk(blk_bdev(b), blk_nr(b), BLKSZ);
 	lock_buffer(bh);
 	if (!bh->uptodate) {
 		CHECK(!bh->b_private);
-		CHECK(!io_read(bh->b_blocknr * BLKSZ, bh->b_data, BLKSZ));
+		CHECK(!io_read(BLK_OFF(&the_geo, b), bh->b_data, BLKSZ));
 		bh->uptodate = true;
 	}
 	unlock_buffer(bh);
@@ -745,7 +805,7 @@ bool log5_free_for_meta(const struct log5 *l, int b)
 
 static int write_wait(int b, const void *p)
 {
-	int id = io_write(BLK_OFF(&mounted->k.run.geo, b), p, BLKSZ, 0);
+	int id = io_write(BLK_OFF(&the_geo, b), p, BLKSZ, 0);
 
 	while (!io_done(id))
 		shim_block();
@@ -759,7 +819,7 @@ static void rewrite(struct log5 *l, int b)
 
 	if (!l->blk[b].data_io)
 		return;
-	CHECK(!io_read((first_blk + b) * BLKSZ, buf, BLKSZ));
+	CHECK(!io_read(BLK_OFF(&the_geo, b), buf, BLKSZ));
 	l->blk[b].data_io = write_wait(b, buf);
 }
 
@@ -774,9 +834,11 @@ static void give(struct advfs_log5 *k, uint32_t vd, uint64_t blk,
     uint32_t count)
 {
 	static const uint8_t trash[BLKSZ] = { 0xEE };
-	int b = blk - first_blk;
+	int b;
 
-	CHECK(k == &mounted->k && vd == 1 && count == 1 && b >= 0 && b < NBLK);
+	CHECK(k == &mounted->k && vd >= 1 && vd <= the_sbi.max_vd_index &&
+	    count == 1);
+	b = blk_index(&bdevs[vd - 1], blk);
 	CHECK(mounted->blk[b].used && !mounted->blk[b].meta);
 	/* A discard, so nobody may need what was in it */
 	if (rnd(2))
@@ -814,13 +876,15 @@ void log5_end(struct log5 *l)
 
 	for (b = 0; b < NBLK; b++) {
 		if (l->blk[b].freed) {
-			f[nr_free++] = (struct advfs_log5_free){ .vd = 1,
-				.meta = l->blk[b].meta, .blk = first_blk + b,
+			f[nr_free++] = (struct advfs_log5_free){
+				.vd = BLK_VD(b),
+				.meta = l->blk[b].meta, .blk = blk_nr(b),
 				.count = 1 };
 			l->blk[b].meta = l->blk[b].freed = false;
 		} else if (l->blk[b].changed) {
-			c[nr++] = (struct advfs_log5_change){ .vd = 1,
-				.bh = __getblk(&the_bdev, first_blk + b, BLKSZ),
+			c[nr++] = (struct advfs_log5_change){
+				.vd = BLK_VD(b),
+				.bh = __getblk(blk_bdev(b), blk_nr(b), BLKSZ),
 				.data = l->blk[b].data,
 				.fresh = l->blk[b].fresh };
 			l->blk[b].changed = l->blk[b].fresh = false;

@@ -66,6 +66,7 @@ static uint32_t sector, physical;	/* bytes */
 static bool garbage;			/* a torn sector has any contents */
 static struct advfs5_log_geo geo;
 static uint64_t dev_len;
+int split = NBLK;
 static uint64_t bad_at = -1;		/* a physical sector of the log that
 					 * cannot be read, -1: none */
 static long steps, crash_at;		/* 0: never */
@@ -232,13 +233,18 @@ static int find(int id)
 	return -1;
 }
 
+static int io_vd(uint64_t off)
+{
+	return off < BLK_OFF(&geo, split) ? 1 : 2;
+}
+
 int io_write(uint64_t off, const void *buf, size_t len, int flags)
 {
 	struct op *o;
 	int i;
 
 	if (flags & IO_PREFLUSH)
-		io_flush();
+		io_flush(io_vd(off));
 	if (off + len > dev_len || off % 512 || len % 512 || nr_ops == MAX_OPS) {
 		printf("seed %llu: impossible write\n",
 		    (unsigned long long)seed);
@@ -258,6 +264,11 @@ int io_write(uint64_t off, const void *buf, size_t len, int flags)
 	i = o->id;
 	step();
 	return i;
+}
+
+int io_write_count(void)
+{
+	return next_id;
 }
 
 bool io_done(int id)
@@ -311,13 +322,13 @@ static void io_some(int n)
 			arrive(i);
 }
 
-void io_flush(void)
+void io_flush(int vd)
 {
 	int i;
 
 	step();
 	for (i = 0; i < nr_ops; i++)
-		ops[i].flushing = ops[i].arrived;
+		ops[i].flushing = ops[i].arrived && io_vd(ops[i].off) == vd;
 	/* What arrives now is not a part of it */
 	io_some(2);
 	for (i = 0; i < nr_ops; i++)
@@ -703,11 +714,14 @@ static int history(void)
 	max_blk = 1 + rnd(5);
 	few = log5_is_module && rnd(2);
 	hot = !few || rnd(2);
+	split = NBLK;
+	if (log5_is_module && rnd(2))
+		split = 1 + rnd(few ? 11 : NBLK - 1);
 	eager = tight ? 1000 : 1 + rnd(20);
 	busy = 1 + rnd(4);
 	trace("ring %u, unit %u, largest segment %u, %u at a time, sectors %u "
-	    "of %u%s\n", geo.ring, geo.unit, geo.max_seg, geo.max_flight,
-	    sector, physical, garbage ? " with garbage" : "");
+	    "of %u%s, volume 2 from block %d\n", geo.ring, geo.unit, geo.max_seg, geo.max_flight,
+	    sector, physical, garbage ? " with garbage" : "", split);
 	crash_at = 0;
 	bad_at = -1;
 	log5_format(&geo);

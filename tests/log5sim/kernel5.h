@@ -247,6 +247,8 @@ void cancel_delayed_work_sync(struct delayed_work *w);
 /* ---- block layer ---- */
 
 struct block_device {
+	uint32_t vd;
+	uint64_t base;			/* on the disk of the simulator */
 	uint64_t bytes;
 	uint32_t physical;
 };
@@ -267,6 +269,7 @@ struct bio {
 	} bi_iter;
 	void (*bi_end_io)(struct bio *bio);
 	void *bi_private;
+	struct block_device *bi_bdev;
 	int bi_status;
 	blk_opf_t op;
 	uint32_t n, max;
@@ -338,11 +341,12 @@ struct advfs_volume {
 };
 struct advfs_sb_info {
 	struct super_block *sb;
-	struct advfs_volume *vol;
+	struct advfs_volume vols[2];
 	uint32_t max_vd_index;
 };
 
-#define advfs_extent_volume(s, i)	((i) == 1 ? (s)->vol : NULL)
+#define advfs_extent_volume(s, i)	\
+	((i) >= 1 && (i) <= 2 ? &(s)->vols[(i) - 1] : NULL)
 void advfs_report_error(struct super_block *sb, int error);
 
 #endif

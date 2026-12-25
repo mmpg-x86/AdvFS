@@ -18,8 +18,9 @@ CODE = HERE + "/../../advfs-linux/module/advfs_log5.c"
 # What is wrong, and the text to replace
 MUTANTS = [
 	("no flush before recovery writes", [
-		("if (blkdev_issue_flush(l->vol->bdev) ||\n",
-		 "if ("),
+		("if (blkdev_issue_flush(l->vol->bdev) ||\n"
+		 "\t\t    log5_write_anchors(l, g,",
+		 "if (log5_write_anchors(l, g,"),
 	]),
 	("blocks to their place too early", [
 		("!advfs5_run_may_place(&l->run, b->last))",
@@ -71,9 +72,9 @@ MUTANTS = [
 		 "\t\t    log5_write_anchors(l, g, &a, first))"),
 	]),
 	("work goes on after a failed open", [
-		("\tif (err) {\n"
-		 "\t\tcancel_delayed_work_sync(&l->tail_work);",
-		 "\tif (err) {"),
+		("\t\tcancel_delayed_work_sync(&l->tail_work);\n"
+		 "\t\tlog5_free_all(l);",
+		 "\t\tlog5_free_all(l);"),
 	]),
 	("fsync does not flush without a batch", [
 		("if (!err && !open)",
@@ -150,6 +151,37 @@ MUTANTS = [
 	("a block that is freed and used again takes no room", [
 		("if (!b->gone && !b->charged) {",
 		 "if (!b->gone && list_empty(&b->batch)) {"),
+	]),
+	("no flush of the other volumes before a segment", [
+		("if (log5_failed(l) || log5_flush(l, l->vol)) {",
+		 "if (log5_failed(l)) {"),
+	]),
+	("only the volume of the log is flushed before the tail moves", [
+		("if (log5_failed(l) || log5_flush(l, NULL)) {",
+		 "if (log5_failed(l) || blkdev_issue_flush(l->vol->bdev)) {"),
+	]),
+	("only the volume of the log is flushed after a replay", [
+		("\tlog5_wait_placed(l);\n"
+		 "\treturn log5_failed(l) || log5_flush(l, NULL) ?",
+		 "\tlog5_wait_placed(l);\n"
+		 "\treturn log5_failed(l) || blkdev_issue_flush(l->vol->bdev) ?"),
+	]),
+	("no flush before a read-only mount gets writable", [
+		("if (blkdev_issue_flush(l->vol->bdev) ||\n"
+		 "\t    log5_write_anchors(l, &l->geo,",
+		 "if (log5_write_anchors(l, &l->geo,"),
+	]),
+	("old anchors when a read-only mount gets writable", [
+		("\t    log5_write_anchors(l, &l->geo, &a, first))",
+		 "\t    0)"),
+	]),
+	("what a read-only mount has replayed is not written", [
+		("\terr = log5_place_replayed(l);\n",
+		 "\terr = 0;\n"),
+	]),
+	("a number of a block that is on another volume", [
+		("return advfs5_log_add_whole(build, b->vd,",
+		 "return advfs5_log_add_whole(build, 1,"),
 	]),
 ]
 
