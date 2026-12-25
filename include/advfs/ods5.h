@@ -97,6 +97,7 @@ ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, log_blk) == 104, advfs5_hdr_o104);
 ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, dev_size) == 136, advfs5_hdr_o136);
 ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, hash_seed) == 152, advfs5_hdr_o152);
 ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, member) == 168, advfs5_hdr_o168);
+ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, meta_copy) == 176, advfs5_hdr_o176);
 ADVFS_STATIC_ASSERT(offsetof(advfs5_hdr_t, crc32c) == 508, advfs5_hdr_o508);
 
 /*

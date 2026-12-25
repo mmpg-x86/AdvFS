@@ -55,7 +55,7 @@ struct advfs5_extent {
 };
 
 /* A piece that ends at end. False if it cannot be, but whether the volume has
- * these blocks is up to the caller. */
+ * these blocks, and whether they are in its log, is up to the caller. */
 bool advfs5_extent_get(const advfs5_extent_t *e, uint64_t end,
     uint32_t blk_size, struct advfs5_extent *x);
 
@@ -103,8 +103,12 @@ const advfs5_cellrec_t *advfs5_cellrec_next(const advfs5_cell_t *c,
 /* The first record of this type and with a known version, or NULL. What follows
  * its 8 bytes has the right length if the cell is right. Only the reader of the
  * whole chain can check what goes on in the next cell: whether the parts of an
- * attribute or of contents, or the entries of a list, fit together. */
+ * attribute or of contents, the entries of a list, or the parts of the volume
+ * table fit together. */
 const void *advfs5_cellrec_find(const advfs5_cell_t *c, uint32_t type);
+
+/* Does this code know the type and the version? Others have to be reported. */
+bool advfs5_cellrec_known(const advfs5_cellrec_t *r);
 
 /* What may be done with the file, because of unknown records and marks. For the
  * fixed cells that are not files: with the filesystem. */

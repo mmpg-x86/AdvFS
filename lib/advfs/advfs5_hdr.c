@@ -146,7 +146,7 @@ advfs5_hdr_strstate(enum advfs5_hdr_state state)
 		[ADVFS5_HDR_UNFINISHED] = "of an upgrade that has not finished",
 		[ADVFS5_HDR_FLAGS] = "unknown marks",
 		[ADVFS5_HDR_BLK_SIZE] = "impossible block size",
-		[ADVFS5_HDR_VOLUME] = "impossible volume number or UUID",
+		[ADVFS5_HDR_VOLUME] = "impossible volume number, member number or UUID",
 		[ADVFS5_HDR_SIZE] = "impossible volume size",
 		[ADVFS5_HDR_LOG] = "impossible place of the log",
 		[ADVFS5_HDR_META] = "impossible place of the metadata",

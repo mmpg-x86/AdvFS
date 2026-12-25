@@ -77,9 +77,30 @@ advfs5_cell_pos(uint32_t blk_size, uint64_t addr, struct advfs5_cell_pos *pos)
 	    !advfs5_is_map(blk_size, pos->blk);
 }
 
+/* Can the chain of a file go on in the cell at this address? The cells with a
+ * fixed use are always the first one of something. */
+static bool
+next_valid(uint32_t blk_size, uint64_t addr, bool only_first_volume)
+{
+	struct advfs5_cell_pos pos;
+
+	return advfs5_cell_pos(blk_size, addr, &pos) &&
+	    (pos.blk != ADVFS5_FIXED_BLK || pos.cell >= ADVFS5_FIXED_COUNT) &&
+	    (pos.vd == 1 || !only_first_volume);
+}
+
 /* ------------------------------------------------------------------ */
 /* Pieces                                                             */
 /* ------------------------------------------------------------------ */
+
+/* Not in the part with the headers of the volume. How large it is, and where the
+ * log is, only the caller knows. */
+static bool
+blk_valid(uint32_t blk_size, uint64_t addr)
+{
+	return advfs5_addr_valid(addr) &&
+	    advfs5_addr_blk(addr) >= ADVFS5_RESERVED / blk_size;
+}
 
 bool
 advfs5_extent_get(const advfs5_extent_t *e, uint64_t end, uint32_t blk_size,
@@ -98,7 +119,7 @@ advfs5_extent_get(const advfs5_extent_t *e, uint64_t end, uint32_t blk_size,
 	if (at & ADVFS5_EXT_HOLE)
 		return at == ADVFS5_EXT_HOLE;
 	return (at & ~(ADVFS5_EXT_ADDR | ADVFS5_EXT_UNWRITTEN)) == 0 &&
-	    advfs5_addr_valid(addr) &&
+	    blk_valid(blk_size, addr) &&
 	    x->blk + x->len <= ADVFS5_ADDR_BLK_MASK + 1;
 }
 
@@ -122,7 +143,8 @@ role_of(uint64_t fileset, uint64_t file)
 	uint64_t vd = file >> 8;
 
 	if (fileset) {
-		if (fileset > ADVFS5_MAX_FILESET || file < ADVFS5_FILE_ROOT)
+		if (fileset > ADVFS5_MAX_FILESET || file < ADVFS5_FILE_ROOT ||
+		    (file > ADVFS5_FILE_PRJQUOTA && file < ADVFS5_FILE_FIRST))
 			return ROLE_NONE;
 		return ROLE_FILE;
 	}
@@ -231,8 +253,8 @@ advfs5_cellrec_next(const advfs5_cell_t *c, const advfs5_cellrec_t *prev)
 	return rec_at(c, off);
 }
 
-static bool
-is_known(const advfs5_cellrec_t *r)
+bool
+advfs5_cellrec_known(const advfs5_cellrec_t *r)
 {
 	uint32_t type = ADVFS_R16(r->type);
 
@@ -246,7 +268,7 @@ advfs5_cellrec_find(const advfs5_cell_t *c, uint32_t type)
 	const advfs5_cellrec_t *r = NULL;
 
 	while ((r = advfs5_cellrec_next(c, r)) != NULL)
-		if (ADVFS_R16(r->type) == type && is_known(r))
+		if (ADVFS_R16(r->type) == type && advfs5_cellrec_known(r))
 			return r + 1;
 	return NULL;
 }
@@ -303,9 +325,9 @@ list_valid(const advfs5_extent_t *e, uint32_t n, uint32_t blk_size)
 }
 
 static bool
-root_valid(const advfs5_root_t *t)
+root_valid(const advfs5_root_t *t, uint32_t blk_size)
 {
-	return advfs5_addr_valid(ADVFS_R64(t->root)) && t->height != 0 &&
+	return blk_valid(blk_size, ADVFS_R64(t->root)) && t->height != 0 &&
 	    t->height <= ADVFS5_TREE_MAX_HEIGHT &&
 	    t->type == ADVFS5_TREE_EXTENTS && t->count != 0;
 }
@@ -366,6 +388,9 @@ attr_check(const advfs5_attr_t *a, uint32_t len, uint32_t blk_size,
 	if (ADVFS_R16(a->flags) & ADVFS5_ATTR_BLKS)
 		return attr_list_check((const advfs5_extent_t *)(const void *)
 		    (name + n), len, value, blk_size, goes_on);
+	/* Longer ones have blocks */
+	if (value > ADVFS5_DATA_MAX || value > blk_size / 4)
+		return ADVFS5_CELL_REC_VALUE;
 	return len > value || (len < value && !goes_on) ?
 	    ADVFS5_CELL_REC_LEN : ADVFS5_CELL_OK;
 }
@@ -384,12 +409,17 @@ vols_check(const advfs5_vols_t *v, uint32_t len, bool first)
 		return ADVFS5_CELL_REC_LEN;
 	for (i = 0; i < n; i++, e++) {
 		uint32_t vd = ADVFS_R16(e->vd_index);
-		uint32_t state = ADVFS_R16(e->state);
+		uint32_t j, state = ADVFS_R16(e->state);
 
 		if (vd <= last || vd > ADVFS5_MAX_VD ||
 		    state < ADVFS5_VOL_IN_USE || state > ADVFS5_VOL_REMOVING ||
-		    !e->blk_cnt || !e->member)
+		    (vd == 1 && state != ADVFS5_VOL_IN_USE) || !e->blk_cnt ||
+		    ADVFS_R64(e->blk_cnt) > ADVFS5_ADDR_BLK_MASK + 1 ||
+		    !e->member)
 			return ADVFS5_CELL_REC_VALUE;
+		for (j = 1; j <= i; j++)
+			if (e[-(int)j].member == e->member)
+				return ADVFS5_CELL_REC_VALUE;
 		last = vd;
 	}
 	/* Volume 1 is always there, and comes first, in the first cell. Entry n
@@ -435,7 +465,7 @@ rec_check(const advfs5_cell_t *c, const advfs5_cellrec_t *r, uint32_t blk_size,
 		ok = list_valid(p, len / ext - 1, blk_size);
 		break;
 	case ADVFS5_CR_ROOT:
-		ok = root_valid(p);
+		ok = root_valid(p, blk_size);
 		break;
 	case ADVFS5_CR_DATA:
 	case ADVFS5_CR_ATTR_MORE:
@@ -479,22 +509,35 @@ rec_check(const advfs5_cell_t *c, const advfs5_cellrec_t *r, uint32_t blk_size,
 /* Cells                                                              */
 /* ------------------------------------------------------------------ */
 
-/* Is this part of the contents inside of a file of this size, which is tiny? */
+/* The table is there with as many volumes as the filesystem has, if all of it is
+ * in this cell, and with no member number that is still to come */
 static bool
-data_fits(const advfs5_part_t *p, uint64_t size)
+vols_agree(const advfs5_cell_t *c, uint32_t *type)
 {
-	const advfs5_cellrec_t *r = (const advfs5_cellrec_t *)
-	    (const void *)p - 1;
-	uint32_t len = ADVFS_R16(r->len) - HDR - (uint32_t)sizeof(*p);
+	const advfs5_fs_t *fs = advfs5_cellrec_find(c, ADVFS5_CR_FS);
+	const advfs5_vols_t *v = advfs5_cellrec_find(c, ADVFS5_CR_VOLS);
+	const advfs5_vol_t *e;
+	uint32_t i, n, all;
 
-	/* The sum is checked before, see rec_check() */
-	return size <= ADVFS5_DATA_MAX && ADVFS_R32(p->off) + len <= size;
+	/* It has a newer version */
+	if (!fs || !v)
+		return true;
+	e = (const advfs5_vol_t *)(v + 1);
+	*type = ADVFS5_CR_VOLS;
+	n = ADVFS_R16(v->count);
+	all = ADVFS_R16(fs->nr_vols);
+	if (c->next ? n >= all : n != all)
+		return false;
+	for (i = 0; i < n; i++)
+		if (ADVFS_R64(e[i].member) >= ADVFS_R64(fs->next_member))
+			return false;
+	return true;
 }
 
 /* The records of a first cell agree with each other. False if not, or if type
- * is missing. */
+ * is missing. The contents in this cell end at data_end. */
 static bool
-forms_agree(const advfs5_cell_t *c, uint32_t *type)
+forms_agree(const advfs5_cell_t *c, uint32_t data_end, uint32_t *type)
 {
 	const advfs5_file_t *f = advfs5_cellrec_find(c, ADVFS5_CR_FILE);
 	const advfs5_root_t *root = advfs5_cellrec_find(c, ADVFS5_CR_ROOT);
@@ -508,6 +551,10 @@ forms_agree(const advfs5_cell_t *c, uint32_t *type)
 	if (!f)
 		return true;
 	ft = ADVFS_R16(f->mode) >> ADVFS5_FT_SHIFT;
+	*type = ADVFS5_CR_FILE;
+	if (c->fileset && ADVFS_R64(c->file) == ADVFS5_FILE_ROOT &&
+	    ft != ADVFS5_FT_DIR)
+		return false;
 	if (list) {
 		const advfs5_cellrec_t *r = (const advfs5_cellrec_t *)
 		    (const void *)list - 1;
@@ -526,7 +573,8 @@ forms_agree(const advfs5_cell_t *c, uint32_t *type)
 		*type = ADVFS5_CR_DATA;
 		return false;
 	}
-	if (data && !data_fits(data, ADVFS_R64(f->size))) {
+	if (data && (ADVFS_R64(f->size) > ADVFS5_DATA_MAX ||
+	    data_end > ADVFS_R64(f->size))) {
 		*type = ADVFS5_CR_DATA;
 		return false;
 	}
@@ -542,9 +590,9 @@ advfs5_cell_check(const advfs5_cell_t *c, uint32_t blk_size,
 {
 	uint64_t file = ADVFS_R64(c->file), fileset = ADVFS_R64(c->fileset);
 	uint32_t used = ADVFS_R16(c->used), off, seen = 0, place, here;
+	uint32_t data_end = 0;
 	bool first = c->kind == ADVFS5_CELL_FIRST;
 	const advfs5_cellrec_t *r;
-	struct advfs5_cell_pos pos;
 	enum role role;
 
 	*type = 0;
@@ -560,7 +608,8 @@ advfs5_cell_check(const advfs5_cell_t *c, uint32_t blk_size,
 	place = ADVFS_R16(c->place);
 	if (first != (place == 0) || (owner && place != owner->place))
 		return ADVFS5_CELL_PLACE;
-	if (c->next && !advfs5_cell_pos(blk_size, ADVFS_R64(c->next), &pos))
+	if (c->next && !next_valid(blk_size, ADVFS_R64(c->next),
+	    role == ROLE_FS))
 		return ADVFS5_CELL_NEXT;
 
 	if (used > ADVFS5_CELL_ROOM || used % 8)
@@ -584,12 +633,22 @@ advfs5_cell_check(const advfs5_cell_t *c, uint32_t blk_size,
 		    ((t == ADVFS5_CR_FILE || t == ADVFS5_CR_ATTR_MORE) && off))
 			return ADVFS5_CELL_REC_PLACE;
 		seen |= BIT_OF(t);
-		if (!is_known(r))
+		if (!advfs5_cellrec_known(r))
 			continue;
 		state = rec_check(c, r, blk_size, c->next && off +
 		    round8(ADVFS_R16(r->len)) == used);
 		if (state != ADVFS5_CELL_OK)
 			return state;
+		if (t == ADVFS5_CR_DATA) {
+			/* In order, and nothing twice */
+			const advfs5_part_t *p = (const advfs5_part_t *)
+			    (const void *)(r + 1);
+
+			if (ADVFS_R32(p->off) < data_end)
+				return ADVFS5_CELL_REC_VALUE;
+			data_end = ADVFS_R32(p->off) + ADVFS_R16(r->len) -
+			    HDR - (uint32_t)sizeof(*p);
+		}
 	}
 	if (first) {
 		uint32_t missing = needed(role) & ~seen;
@@ -597,7 +656,8 @@ advfs5_cell_check(const advfs5_cell_t *c, uint32_t blk_size,
 		for (*type = 0; missing; missing >>= 1, (*type)++)
 			if (missing & 1)
 				return ADVFS5_CELL_REC_PLACE;
-		if (!forms_agree(c, type))
+		if (!forms_agree(c, data_end, type) || (role == ROLE_FS &&
+		    !vols_agree(c, type)))
 			return ADVFS5_CELL_REC_VALUE;
 	}
 	*type = 0;
@@ -615,21 +675,39 @@ is_vital(const advfs5_cellrec_t *r)
 	    type != ADVFS5_CR_ATTR && type != ADVFS5_CR_ATTR_MORE;
 }
 
+/* Are all marks of a file or fileset known? */
+static bool
+marks_known(const advfs5_cellrec_t *r)
+{
+	const void *p = r + 1;
+	uint32_t len = ADVFS_R16(r->len) - HDR;
+
+	switch (ADVFS_R16(r->type)) {
+	case ADVFS5_CR_FILE:
+		return len == sizeof(advfs5_file_t) &&
+		    !(ADVFS_R32(((const advfs5_file_t *)p)->flags) &
+		    ~ADVFS5_FL_KNOWN);
+	case ADVFS5_CR_FILESET:
+		return len == sizeof(advfs5_fileset_t) &&
+		    !(ADVFS_R32(((const advfs5_fileset_t *)p)->flags) &
+		    ~ADVFS5_FSET_KNOWN);
+	}
+	return true;
+}
+
 enum advfs5_access
 advfs5_cell_access(const advfs5_cell_t *c)
 {
 	enum role role = role_of(ADVFS_R64(c->fileset), ADVFS_R64(c->file));
 	enum advfs5_access access = ADVFS5_READ_WRITE;
 	const advfs5_cellrec_t *r = NULL;
-	const advfs5_file_t *f = advfs5_cellrec_find(c, ADVFS5_CR_FILE);
-	const advfs5_fileset_t *s = advfs5_cellrec_find(c, ADVFS5_CR_FILESET);
 
-	if ((f && (ADVFS_R32(f->flags) & ~ADVFS5_FL_KNOWN)) ||
-	    (s && (ADVFS_R32(s->flags) & ~ADVFS5_FSET_KNOWN)))
-		access = ADVFS5_READ_ONLY;
 	while ((r = advfs5_cellrec_next(c, r)) != NULL) {
-		if (is_known(r))
+		if (advfs5_cellrec_known(r)) {
+			if (!marks_known(r))
+				access = ADVFS5_READ_ONLY;
 			continue;
+		}
 		if (role == ROLE_VOLUME || role == ROLE_FS || is_vital(r))
 			return ADVFS5_REFUSE;
 		switch (r->unknown) {
