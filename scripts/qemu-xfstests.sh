@@ -188,13 +188,35 @@ dev=${@: -1}
 size=$(blockdev --getsize64 "$dev" 2>/dev/null || stat -c %s "$dev")
 # -l comes from _advfs_log_config
 [ "$1" != -l ] || set -- -f "${@:2}"
-# It does not replace a volume without -F, which older ones do not have
-/opt/advfs/mkfs_advfs 2>&1 | grep -q '^ *-F ' && force=-F
-exec /opt/advfs/mkfs_advfs $force -s "$((size / 1048576))m" -d xfstests -f default "$@" </dev/null
+size=$((size / 1048576))
+# The journal that the module makes at the first mount, up to 1 GiB. Tests with
+# a small snapshot of the volume have no room for it to be written then.
+log=
+[ "$size" -lt 64 ] || [ "$size" -gt 1024 ] || [[ " $* " == *" -"[ls]" "* ]] || log="-l 4m"
+# The version of the format, from ADVFS_FORMAT
+format=$(cat /opt/advfs/format 2>/dev/null)
+[ -z "$format" ] || log=
+mkfs() { /opt/advfs/mkfs_advfs $format "$@" $log -s "${size}m" -d xfstests -f default "${args[@]}" </dev/null; }
+args=("$@")
+mkfs > /tmp/mkfs.out 2>&1
+rc=$?
+# Tests make new volumes over old ones and over patterns without asking, but other
+# filesystems have to stay
+if [ $rc != 0 ] && grep -Eq 'has (an AdvFS volume.*|data) on it' /tmp/mkfs.out; then
+	mkfs -F > /tmp/mkfs.out 2>&1
+	rc=$?
+fi
+cat /tmp/mkfs.out
+exit $rc
 MKFS
 # fsck(8) and xfstests pass options that fsck_advfs does not have
 cat > "$I/opt/advfs/fsck.advfs" <<'FSCK'
 #!/bin/bash
+if [ -f /opt/advfs/format ]; then
+	mode=-n
+	for a in "$@"; do case $a in -[npy]) mode=$a ;; esac; done
+	exec /opt/advfs/fsck_advfs $mode "${@: -1}"
+fi
 exec /opt/advfs/fsck_advfs "${@: -1}"
 FSCK
 # The xfs_io of the host can be too old for some tests
@@ -290,6 +312,27 @@ export LOGWRITES_DEV=/dev/vdc
 export SCRATCH_MNT=/mnt/scratch
 export RESULT_BASE=/tmp/results
 CONFIG
+# Options of mkfs_advfs for another version of the format, as "-x v5 -b 16k"
+if [ -n "${ADVFS_FORMAT:-}" ]; then
+	echo "$ADVFS_FORMAT" > "$I/opt/advfs/format"
+	# Writing version 5 needs an option. Some tests mount without those of xfstests,
+	# so mount(8) gets a helper that adds it. /init puts it in /sbin.
+	mkdir "$I/opt/sbin"
+	cat > "$I/opt/sbin/mount.advfs" <<'MOUNT'
+#!/bin/bash
+dev=$1 dir=$2 o=experimental args=()
+shift 2
+while getopts sfnvN:o:t: a; do
+	case $a in
+	o) o=$o,$OPTARG ;;
+	t) ;;
+	*) args+=("-$a" $OPTARG) ;;
+	esac
+done
+exec /usr/bin/mount -i -t advfs "${args[@]}" -o "$o" "$dev" "$dir"
+MOUNT
+	chmod +x "$I/opt/sbin/mount.advfs"
+fi
 
 cat > "$I/init" <<'INIT'
 #!/opt/busybox sh
@@ -315,6 +358,8 @@ done
 $B mount -t ext4 -o ro,noload $PROGRAMS /mnt/programs || $B poweroff -f
 $B mount -o bind /mnt/programs/usr /usr
 $B insmod /opt/overlay.ko
+[ ! -d /opt/sbin ] || $B mount -t overlay -o lowerdir=/opt/sbin:/mnt/programs/usr/sbin \
+    overlay /usr/sbin || $B poweroff -f
 $B mkdir -p /tmp/ovl/upper /tmp/ovl/work
 $B mount -t overlay -o lowerdir=/mnt/programs/xfstests,upperdir=/tmp/ovl/upper,workdir=/tmp/ovl/work \
     overlay /xfstests || $B poweroff -f
