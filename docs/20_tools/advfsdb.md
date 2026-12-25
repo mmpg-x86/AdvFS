@@ -650,6 +650,11 @@ memory.  The log is on volume 1, so volume 1 has to be given.
 all could be checked.  It exits with 0 only for `OK`.  Leaks alone are still
 `OK`.
 
+A damaged header at byte 131072, for which a copy was used, is an error.  Copies
+that are not equal to the header are named with `[OLD]`, which is not an error.
+The [unknown marks](fsck_advfs.md#what-is-done) in a header make `verify` end
+with `INCOMPLETE`.
+
 A volume has a copy of the metadata block with its fixed cells.  If one of the
 two is damaged, all commands read from the good one.  `verify` still counts it
 as an error.  [`fsck_advfs -p`](fsck_advfs.md#format-version-5) writes both
@@ -686,6 +691,13 @@ For `cell file`, `bitmap` and `summary` the number is how many blocks the file
 has, without holes.  The ranges behind it are blocks of the volume.
 `held back` is what is reserved for metadata.  `numbers` is how many file
 numbers the file directory has room for.
+
+A damaged block of the directory of filesets, or a whole piece of it on a volume
+that is not given, gives one message, `directory of filesets: <why>`.
+`fileset` still shows the other filesets and exits with 1.  `-f <name>` looks
+on behind it, and the message alone does not change the exit status.  Without
+`-f`, the [file commands](#files-on-version-5) stop if the first fileset cannot
+be read.
 
 ### metadump on version 5
 

@@ -79,6 +79,16 @@ blocks.  If the rest of the check finds no error, the owner of each block is
 known.  So these can be repaired: damaged blocks of both, blocks that are in use
 but marked free, and wrong entries.
 
+A header can have marks for features.  An unknown read-only mark on any volume
+is `volume <n> has features that are not known here`.  An unknown mark for the
+log is `log: it has features that are not known here`, but only if the log is not
+clean.  Both end with `NOT KNOWN: ...` and exit status 8 in all modes, and
+nothing is written.
+
+`fsck_advfs` may only read a volume if the drive has larger sectors than the log
+was made for, or if the header has an unknown mark for the log and the log is
+clean.
+
 `-n` writes nothing.  `-p` and `-y` write only if there is no error other than
 those in the fixed cells and the free space that are named above, no volume is
 missing and nothing on the volume is unknown to `fsck_advfs`.  `-y` also writes
@@ -88,7 +98,7 @@ whose header has a newer version is not touched: it is an error that stays.
 1. `-y` writes a damaged header at byte 131072 again, from its newest good
    copy.  The check is made with that copy.
 2. They replay the log to the disk, if it needs it.
-3. They write the two copies of the header again, if these were not equal to it.
+3. They write each copy of the header that is not equal to it again.
 4. They write both blocks of damaged fixed cells again, from the good one.
 5. They repair the bitmap and the summary, free leaks and correct the sums of
    the summary.
@@ -100,10 +110,10 @@ the next run repairs them.
 
 With any other error they write nothing, not even the replay.  A header is not
 written again if both blocks of the fixed cells that its copy leads to are
-damaged, if the volume is larger than its device, or if `fsck_advfs` may only
-read the volume: it has unknown features, or the drive has larger sectors than
-the log was made for.  In the last case it can print `The header cannot be
-written again: <why>`.
+damaged, if the volume is larger than its device, if the header has an unknown
+mark for the log, or if the drive has larger sectors than the log was made for.
+In the last case `fsck_advfs` can print `The header cannot be written again:
+<why>`.
 
 If `fsck_advfs` may only read the volume and only leaks or old sums are wrong,
 `-p` and `-y` leave them.  They print `The free space is left as it is: <why>`.
@@ -209,7 +219,7 @@ CLEAN: repaired
 | `NOT CLEAN: this cannot be repaired: <why>; nothing was written` | 4.  `fsck_advfs` may only read the volume, and the copies of the header are not equal to it or there are errors in the fixed cells or the free space that could be repaired. |
 | `INCOMPLETE: give all volumes of the filesystem` | 8 |
 | `These volumes are not of one filesystem.` | 8 |
-| `NOT KNOWN: <why>` | 8.  Not all could be checked. |
+| `NOT KNOWN: <why>` | 8.  Not all could be checked, or there is something that is not known here. |
 | `<volume>: the volume has features that this program does not know` | 8.  Nothing is checked. |
 
 It is also 8 if a volume cannot be opened, has no good header of version 5 or
