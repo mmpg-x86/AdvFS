@@ -67,6 +67,11 @@ no_records(const advfs_jrnl_t *j)
 	if (j->stale)
 		printf("All records are from before the last mount or unmount, "
 		    "and none is needed.\n");
+	if (j->lost && j->clean) {
+		printf("The log is clean, but not all of its old records can "
+		    "be shown.\n");
+		return false;
+	}
 	if (j->lost)
 		printf("log: a page that is needed is missing, so it cannot "
 		    "be replayed\n");
