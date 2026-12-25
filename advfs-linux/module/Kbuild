@@ -17,6 +17,7 @@ advfs-y += advfs_alloc.o
 advfs-y += advfs_meta.o
 advfs-y += advfs_ftx.o
 advfs-y += advfs_log.o
+advfs-y += advfs_log5.o
 advfs-y += advfs_recovery.o
 advfs-y += advfs_ioctl.o
 advfs-y += advfs_quota.o

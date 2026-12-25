@@ -1,0 +1,110 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs_log5.h -- the log of version 5 in the kernel, see advfs_log5.c
+ */
+#ifndef _ADVFS_LOG5_H
+#define _ADVFS_LOG5_H
+
+#include "advfs5_blk.h"
+#include "advfs5_log.h"
+#include "advfs5_run.h"
+
+struct advfs_log5_blk;
+
+/* A segment that is under way */
+struct advfs_log5_seg {
+	struct advfs_log5	*log;
+	atomic_t		bios;		/* and one while they are sent */
+	bool			done;
+	uint8_t			**page;
+	uint32_t		pages;
+	struct advfs_log5_blk	**blk;		/* whole ones and freed ones */
+	uint32_t		nr_blk;
+};
+
+struct advfs_log5 {
+	struct advfs_sb_info	*sbi;
+	uint32_t		blk_size;
+	struct advfs_volume	*vol;		/* that has it */
+	uint64_t		start;		/* there, in bytes */
+
+	/* For everything below. Can be held during a wait for a write, but
+	 * end_io functions do not take it. */
+	struct mutex		lock;
+	struct advfs5_run	run;
+	struct advfs5_run_seg	*live;
+	struct advfs_log5_seg	seg[ADVFS5_LOG_MAX_FLIGHT];
+
+	/* The open batch */
+	bool			open;
+	uint64_t		first_txn, last_txn;
+	uint64_t		next_txn;
+	uint64_t		batch_len;	/* most that it can have */
+	uint32_t		nr_batch;
+	struct list_head	batch;		/* blocks */
+	struct delayed_work	batch_work;
+
+	struct list_head	pinned;		/* blocks that are not in their
+						 * place, by their pin */
+	struct list_head	placing;	/* the same, being written */
+	struct list_head	freed;		/* advfs_log5_run, by seq */
+
+	/* Only one thread moves the tail. Taken before lock. */
+	struct mutex		tail_lock;
+	struct delayed_work	tail_work;
+	atomic_t		nr_placing;
+
+	wait_queue_head_t	wait;		/* for writes */
+	bool			io_error;	/* a write has failed */
+	bool			failed;		/* nothing more is written */
+	bool			read_only;	/* the blocks of the log are
+						 * only in memory */
+};
+
+/* A block that a transaction has changed */
+struct advfs_log5_change {
+	struct buffer_head	*bh;		/* with the size of a block */
+	uint32_t		vd;
+	const void		*data;		/* new contents */
+	bool			fresh;		/* it was not metadata before,
+						 * or of another owner */
+};
+
+/* Blocks that a transaction has freed */
+struct advfs_log5_free {
+	uint32_t		vd;
+	bool			meta;
+	uint64_t		blk;
+	uint32_t		count;
+};
+
+/*
+ * Find the log, replay it, and begin a new epoch. If the device cannot be
+ * written, the blocks stay in the buffer cache until advfs_log5_close().
+ * -EUCLEAN if the log is damaged, and -EIO if it cannot be read, with a message.
+ */
+int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
+    const uint8_t uuid[16], struct advfs_volume *vol, uint64_t start,
+    uint64_t len, uint32_t unit, uint32_t blk_size, bool read_only);
+
+/* Everything goes to its place, and the log is marked clean */
+int advfs_log5_close(struct advfs_log5 *l);
+
+/*
+ * Commit a transaction, in memory. The buffers get the new contents. On an
+ * error nothing has changed. The caller sees to it that no two transactions
+ * change a block at the same time.
+ */
+int advfs_log5_commit(struct advfs_log5 *l, const struct advfs_log5_change *c,
+    uint32_t nr, const struct advfs_log5_free *f, uint32_t nr_free);
+
+/* The most blocks in one transaction */
+uint32_t advfs_log5_max_blocks(const struct advfs_log5 *l);
+
+/* All commits and all data written before are durable */
+int advfs_log5_force(struct advfs_log5 *l);
+
+/* The allocator found nothing: get blocks back that were freed */
+int advfs_log5_reclaim(struct advfs_log5 *l);
+
+#endif /* _ADVFS_LOG5_H */
