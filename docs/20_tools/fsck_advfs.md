@@ -38,6 +38,12 @@ A volume of [format version 5](README.md#format-version-5) or newer is refused
 in every mode, also with `-n` and `-S`, and nothing is changed.  So is a damaged
 one that can be of version 5.  The exit status is 8.
 
+This also hits a volume of version 4 that still has a copy of a version 5
+superblock in block 24, if the first sector of its superblock is damaged.
+`fsck_advfs` cannot tell which of the two is right.  It refuses the volume until
+that copy is cleared.  Clear it only if you know that the volume is of version
+4.
+
 ## What is checked
 
 The superblock, the metadata files, the mcells and extent maps, blocks with
@@ -206,6 +212,16 @@ Limit: if the data differs by then, the mcell is kept and reported as
 `leaves out`.  This can happen for a directory that the interrupted run also
 repaired.
 
+The repair of a damaged extent map leaves out what is behind the damage.  If it
+is interrupted, an old mcell with the damage can be left.  The message is
+`tag <n>: mcell <p>.<c> on volume <v> is damaged, and its extent map has all
+that can be read of it`.  `-p` keeps the mcell and exits with 4.  `-y` frees it.
+`-S` names the file as one whose map leaves out a part.
+
+Limit: the damage can be a wrong page number at the start of an mcell.  If its
+repair is interrupted and the mcells in front of it are already gone, the mcell
+alone looks valid.  Then an error stays, and the exit status is 4.
+
 An mcell of a file can also hold something else, like extended attributes.  If
 nothing leads to it, the message is `tag <n>: mcell <p>.<c> on volume <v> has
 something of it, like extended attributes, but nothing leads to it`.  `-p`
@@ -289,7 +305,9 @@ or `..` in a directory, and wrong link counts.  The messages for `.` are
 
 Repairs that can lose something are, for example, removing a name that points
 to no file, freeing a tag without a valid mcell, cutting a damaged extent map,
-rewriting a damaged header, writing a missing domain root, and replacing a copy
+rewriting a damaged header, writing a missing domain root, freeing [a damaged
+mcell](#a-broken-chain-of-extent-mcells) that an extent map does not need, and
+replacing a copy
 of the domain root that is that of another domain.
 
 `-y` is also needed to get back [a file that nothing leads
@@ -363,17 +381,20 @@ part:
    use, and tags that are freed,
 3. new mcells, in places that were free on the disk,
 4. the other changes of mcells, which lead to the new ones.  Mcells that are to
-   be freed stay,
+   be freed stay, if another BMT page can lead to them or they hold other things
+   than further extents.  The rest are freed in this write,
 5. the tag directory,
-6. the mcells that are freed,
+6. the mcells that stayed and are freed,
 7. the directories and the other blocks, and the bitmaps as they are to be, so
    also what was freed,
 8. the journal.
 
 A new extent map is written to mcells that were free on the disk.  Of the old
 mcells behind the first one, only those on its page are used again, as they
-change in the same write.  So a file has its old map or its new one if the run
-ends half way.
+change in the same write.  But if all of them are on one BMT page, and the first
+mcell already leads to them and keeps its extents, they are all used again.
+Then one write changes the chain.  So a file has its old map or its new one if
+the run ends half way.
 
 Limit: a run does not use mcells again that it has freed, leaked ones too.  If
 the BMT has no other free mcell, the repair that needs one fails and is taken
@@ -384,8 +405,9 @@ been tested by ending the program at each write while it made `lost+found`, gave
 back leaked blocks and freed a deleted file, with a clean and with a dirty
 journal.  It has also been tested while `-p` closed the hole of a directory
 whose map goes through several BMT pages.  For `-y` it has been tested for the
-separation of the shared blocks of files, also of files with such maps, not of
-directories, and not for other repairs.  One state is not like that of a
+separation of the shared blocks of files, also of files with such maps, and for
+the repair of a damaged extent map of a file.  It has not been tested for the
+blocks of directories or for other repairs.  One state is not like that of a
 crash: a new `lost+found` that has no tag yet.  `-p` [gives it its tag
 back](#a-file-that-nothing-leads-to).
 
