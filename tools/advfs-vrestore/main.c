@@ -44,7 +44,7 @@
 #include "advfs_vdump.h"
 
 #define MAX_DEPTH	512U
-#define NHASH		65536U
+#define NHASH		65536U		/* all that hash() can give */
 #define NONE		UINT32_MAX
 #define TOP		0U		/* the directory that was backed up */
 #define LOST		1U		/* for what has no place */
@@ -85,6 +85,7 @@ static struct {
 	uint32_t	 ndir, dir_alloc;
 	uint32_t	*made;		/* in this order */
 	uint32_t	 nmade;
+	uint32_t	 seed;		/* odd */
 	uint32_t	*hash;		/* inode number to directory */
 	struct first	**first;
 	bool		 have_top;
@@ -156,6 +157,13 @@ bad(const char *path, const char *fmt, ...)
 	errno = err;
 }
 
+/* A backup with numbers that are chosen to be slow does not know the seed */
+static uint32_t
+hash(uint32_t ino)
+{
+	return (ino * g.seed) >> 16;
+}
+
 /* ---- Directories ------------------------------------------------------- */
 
 static uint32_t
@@ -163,7 +171,7 @@ find_dir(uint32_t ino)
 {
 	uint32_t i;
 
-	for (i = g.hash[ino % NHASH]; i != NONE; i = g.dir[i].chain) {
+	for (i = g.hash[hash(ino)]; i != NONE; i = g.dir[i].chain) {
 		if (g.dir[i].ino == ino)
 			return i;
 	}
@@ -196,7 +204,7 @@ add_dir(uint32_t ino, uint32_t parent, const char *name)
 static void
 hash_dir(uint32_t i)
 {
-	uint32_t *h = &g.hash[g.dir[i].ino % NHASH];
+	uint32_t *h = &g.hash[hash(g.dir[i].ino)];
 
 	g.dir[i].chain = *h;
 	*h = i;
@@ -654,7 +662,7 @@ first_of(uint32_t ino)
 {
 	struct first **f;
 
-	for (f = &g.first[ino % NHASH]; *f != NULL; f = &(*f)->next) {
+	for (f = &g.first[hash(ino)]; *f != NULL; f = &(*f)->next) {
 		if ((*f)->ino == ino)
 			break;
 	}
@@ -1006,6 +1014,7 @@ main(int argc, char **argv)
 {
 	const char *dir = NULL;
 	struct sigaction ign;
+	struct timespec now = { 0, 0 };
 	advfs_vdump_t *vd;
 	mode_t mode = 0;
 	int c, cmd = 0, rc;
@@ -1053,6 +1062,9 @@ main(int argc, char **argv)
 	g.extract = cmd == 'x';
 	g.is_root = geteuid() == 0;
 	g.fd = g.out = g.top = -1;
+	(void)clock_gettime(CLOCK_REALTIME, &now);
+	g.seed = ((uint32_t)now.tv_nsec ^ (uint32_t)now.tv_sec << 12 ^
+	    (uint32_t)getpid() << 20) * 0x9e3779b1U | 1U;
 	g.first = need(calloc(NHASH, sizeof(*g.first)));
 	g.hash = need(malloc(NHASH * sizeof(*g.hash)));
 	for (i = 0; i < NHASH; i++)
