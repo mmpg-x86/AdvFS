@@ -601,7 +601,8 @@ test_group7(void)
 		("-s 64m -f 012345678901234567890123456789"
 		    "012345678901234567890123456789")
 	};
-	char big[8], back[16], uuid[16];
+	char big[8], back[16], uuid[16], cmd[256];
+	uint8_t page[ADVFS_PGSZ];
 	struct stat st;
 	size_t i;
 	int fd;
@@ -609,12 +610,22 @@ test_group7(void)
 	fprintf(stderr, "Group 7: arguments\n");
 	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
 		unlink(TEST_IMG);
-		if (mkfs_sh(bad[i]) == 0 || access(TEST_IMG, F_OK) == 0) {
+		if (mkfs_sh(bad[i]) != 1 || access(TEST_IMG, F_OK) == 0) {
 			fprintf(stderr, "  FAIL: accepts %s\n", bad[i]);
 			failures++;
 		}
+		/* An image that is there stays as it is */
+		snprintf(cmd, sizeof(cmd), "-F %s", bad[i]);
+		if (system("printf XFSB >" TEST_IMG) != 0 ||
+		    mkfs_sh(cmd) != 1 ||
+		    system("printf XFSB | cmp -s - " TEST_IMG) != 0) {
+			fprintf(stderr, "  FAIL: changes an image with %s\n",
+			    bad[i]);
+			failures++;
+		}
 	}
-	if (mkfs_sh("") == 0)
+	unlink(TEST_IMG);
+	if (mkfs_sh("") != 1)
 		check_fail("no size, but accepted");
 
 	/* The size of an image that is there */
@@ -635,11 +646,26 @@ test_group7(void)
 	    system("'" MKFS_PATH "' " TEST_IMG " </dev/null 2>&1 | "
 	    "grep -q 'has an AdvFS volume on it'") != 0)
 		check_fail("takes an AdvFS volume for one of Tru64");
-	/* Unknown data does not */
+	/* Unknown data does, too, wherever it is */
+	for (i = 0; i < 4; i++) {
+		static const off_t at[] = { 0, 1 << 20, 20 << 20,
+		    (32 << 20) - 4 };
+
+		if (ftruncate(fd, 0) != 0 || ftruncate(fd, 32 << 20) != 0 ||
+		    pwrite(fd, "data", 4, at[i]) != 4 || mkfs_sh("") != 1 ||
+		    pread(fd, big, 4, at[i]) != 4 ||
+		    memcmp(big, "data", 4) != 0) {
+			fprintf(stderr, "  FAIL: replaces data %zu\n", i);
+			failures++;
+		}
+	}
+	/* Written zeros are none */
+	memset(page, 0, sizeof(page));
 	if (ftruncate(fd, 0) != 0 || ftruncate(fd, 32 << 20) != 0 ||
-	    pwrite(fd, "data", 4, 0) != 4 || mkfs_sh("") != 0)
-		check_fail("refuses to replace unknown data");
-	if (pwrite(fd, "XFSB", 4, 0) != 4 || mkfs_sh("") == 0 ||
+	    pwrite(fd, page, sizeof(page), 20 << 20) != sizeof(page) ||
+	    mkfs_sh("") != 0)
+		check_fail("refuses an image of zeros");
+	if (pwrite(fd, "XFSB", 4, 0) != 4 || mkfs_sh("") != 1 ||
 	    pread(fd, big, 4, 0) != 4 || memcmp(big, "XFSB", 4) != 0)
 		check_fail("replaces another file system");
 	if (mkfs_sh("-F") != 0 || pread(fd, big, 4, 0) != 4 ||
@@ -647,7 +673,7 @@ test_group7(void)
 		check_fail("-F does not replace another file system");
 
 	/* RAID signs at the end, and ZFS and swap space further in */
-	for (i = 0; i < 6; i++) {
+	for (i = 0; i < 12; i++) {
 		static const struct {
 			off_t		off;
 			const char	*magic;
@@ -658,6 +684,12 @@ test_group7(void)
 			{ (32 << 20) - 8192, "\xfc\x4e\x2b\xa9", 4 },
 			{ 131072 + 5 * 1024, "\x0c\xb1\xba\x00", 4 },
 			{ 65526, "SWAPSPACE2", 10 },
+			{ 4086, "S1SUSPEND", 9 },
+			{ 16374, "ULSUSPEND", 9 },
+			{ 4096, "EFI PART", 8 },
+			{ (32 << 20) - 4096, "EFI PART", 8 },
+			{ 64, "\x57\x45\x56\x82", 4 },
+			{ 512, "\x57\x45\x56\x82", 4 },
 			{ 9564, "\x53\x19\x08\x11", 4 },	/* Tru64, for -F */
 		};
 

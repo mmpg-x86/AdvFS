@@ -22,6 +22,9 @@
  *   - No malloc for page buffers -- fixed-size stack buffers
  */
 
+#ifdef __linux__
+#define _GNU_SOURCE	/* SEEK_DATA */
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -1165,6 +1168,10 @@ static const struct {
 	{ 54,     3, "FAT",			"FAT" },
 	{ 82,     5, "FAT32",			"FAT" },
 	{ 512,    8, "EFI PART",		"a GPT partition table" },
+	{ 4096,   8, "EFI PART",		"a GPT partition table" },
+	/* Disks of Tru64 UNIX have one, too */
+	{ 64,     4, "\x57\x45\x56\x82",	"a BSD disklabel" },
+	{ 512,    4, "\x57\x45\x56\x82",	"a BSD disklabel" },
 	{ 0,      8, "LABELONE",		"LVM" },
 	{ 512,    8, "LABELONE",		"LVM" },
 	{ 1024,   8, "LABELONE",		"LVM" },
@@ -1181,15 +1188,9 @@ static const struct {
 	{ 1040,   2, "\x78\x24",		"MINIX" },
 	{ 1048,   2, "\x5a\x4d",		"MINIX" },
 	{ 1080,   2, "\x53\xef",		"ext2, ext3 or ext4" },
-	{ 4086,  10, "SWAPSPACE2",		"swap space" },
 	{ 4096,   4, "\xfc\x4e\x2b\xa9",	"a RAID member" },
 	{ 4120,   8, "\xc6\x85\x73\xf6\x4e\x1a\x45\xca", "bcache" },
 	{ 4120,   8, "\xc6\x85\x73\xf6\x66\xce\x90\xa9", "bcachefs" },
-	/* The same swap space with larger pages */
-	{ 8182,  10, "SWAPSPACE2",		"swap space" },
-	{ 16374, 10, "SWAPSPACE2",		"swap space" },
-	{ 32758, 10, "SWAPSPACE2",		"swap space" },
-	{ 65526, 10, "SWAPSPACE2",		"swap space" },
 	{ 9564,   4, "\x19\x01\x54\x19",	"UFS2" },
 	{ 9564,   4, "\x54\x19\x01\x00",	"UFS" },
 	/* MSFS_MAGIC, for blocks of 512 bytes */
@@ -1204,13 +1205,33 @@ static const struct {
 	{ 66908,  4, "\x19\x01\x54\x19",	"UFS2" },
 };
 
+/* Swap space signs at the end of a page, of any size.  With the image of a
+ * hibernated system it has another signature. */
+static bool
+is_swap(const uint8_t *buf, size_t len)
+{
+	static const char *const magic[] = { "SWAPSPACE2", "SWAP-SPACE",
+	    "S1SUSPEND", "S2SUSPEND", "ULSUSPEND",
+	    "\xed\xc3\x02\xe9\x98\x56\xe5\x0c" };
+	size_t pg, i;
+
+	for (pg = 4096; pg <= 65536U && pg <= len; pg *= 2U) {
+		for (i = 0; i < sizeof(magic) / sizeof(magic[0]); i++) {
+			if (memcmp(buf + pg - 10U, magic[i],
+			    strlen(magic[i])) == 0)
+				return true;
+		}
+	}
+	return false;
+}
+
 /* What signs at the end: RAID with metadata 0.90 or 1.0, and GPT.  Sets where
  * it is.  An end that cannot be read can have any of them. */
 static const char *
 tail_signature(int fd, uint64_t *off)
 {
 	static const char raid[] = "\xfc\x4e\x2b\xa9";
-	uint64_t sz = advfs_io_posix_size(fd), at[3];
+	uint64_t sz = advfs_io_posix_size(fd), at[4];
 	uint8_t buf[8];
 	ssize_t n;
 	int i;
@@ -1220,7 +1241,8 @@ tail_signature(int fd, uint64_t *off)
 	at[0] = (sz & ~(uint64_t)65535U) - 65536U;
 	at[1] = ((sz / 512U - 16U) & ~(uint64_t)7U) * 512U;
 	at[2] = (sz / 512U - 1U) * 512U;
-	for (i = 0; i < 3; i++) {
+	at[3] = (sz / 4096U - 1U) * 4096U;	/* sectors of 4 KiB */
+	for (i = 0; i < 4; i++) {
 		*off = at[i];
 		do {
 			n = pread(fd, buf, sizeof(buf), (off_t)at[i]);
@@ -1235,19 +1257,80 @@ tail_signature(int fd, uint64_t *off)
 	return NULL;
 }
 
+/* Whether len bytes from off on are zeros.  Those behind the end are. */
+static bool
+only_zeros(int fd, uint64_t off, uint64_t len)
+{
+	static uint8_t buf[8U * ADVFS_PGSZ];
+	size_t want;
+	ssize_t n;
+
+	for (; len > 0; off += (uint64_t)n, len -= (uint64_t)n) {
+		want = len < sizeof(buf) ? (size_t)len : sizeof(buf);
+		do {
+			n = pread(fd, buf, want, (off_t)off);
+		} while (n < 0 && errno == EINTR);
+		if (n < 0)
+			return false;	/* not known */
+		if (n == 0)
+			break;
+		if (buf[0] != 0 ||
+		    memcmp(buf, buf + 1, (size_t)n - 1U) != 0)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Whether there is nothing behind the start of the target.  All of an image is
+ * read, but its holes.  On a device that would take hours: look where the
+ * first partition of a disk begins, and at some other places.
+ */
+static bool
+rest_empty(int fd, bool is_blk)
+{
+	const uint64_t mb = 1024U * 1024U;
+	uint64_t sz = advfs_io_posix_size(fd), at;
+	off_t from = 0, to;
+
+	if (is_blk) {
+		for (at = mb; at < sz; at *= 2U) {
+			if (!only_zeros(fd, at, mb / 4U))
+				return false;
+		}
+		return sz < mb || only_zeros(fd, sz - mb, mb);
+	}
+#ifdef SEEK_DATA
+	while ((from = lseek(fd, from, SEEK_DATA)) >= 0) {
+		to = lseek(fd, from, SEEK_HOLE);
+		if (to <= from)
+			break;
+		if (!only_zeros(fd, (uint64_t)from, (uint64_t)(to - from)))
+			return false;
+		from = to;
+	}
+	if (from < 0 && errno == ENXIO)
+		return true;		/* no more data */
+	from = 0;
+#endif
+	to = (off_t)sz;
+	return only_zeros(fd, (uint64_t)from, (uint64_t)to);
+}
+
 /* ------------------------------------------------------------------ */
 /* may_overwrite -- keep data from being lost by mistake.              */
-/* Asks if there is somebody to ask.  A script may replace unknown     */
-/* data, but needs -F to replace a file system, also one of AdvFS.     */
+/* Asks if there is somebody to ask.  A script needs -F to replace     */
+/* anything, also what is not known, or a volume of AdvFS.             */
 /* ------------------------------------------------------------------ */
 static bool
-may_overwrite(int fd, const char *path)
+may_overwrite(int fd, const char *path, bool is_blk)
 {
 	/* All common file systems have something in the first 256 KiB */
 	static uint8_t buf[(MSFS_RESERVED_BLKS + 1) * ADVFS_PGSZ];
 	const char *what = NULL, *tail;
-	bool known = false, ours;
 	uint64_t off;
+	FILE *tty;
+	bool ours;
 	size_t i, len = 0;
 	uint32_t magic;
 	ssize_t n;
@@ -1286,38 +1369,37 @@ may_overwrite(int fd, const char *path)
 		    memcmp(buf + signatures[i].off, signatures[i].magic,
 		    signatures[i].len) == 0) {
 			what = signatures[i].name;
-			known = true;
 			break;
 		}
 	}
+	if (what == NULL && is_swap(buf, len))
+		what = "swap space";
 	/* ZFS has 128 uberblocks, one for each KiB, and uses some of them */
 	for (i = 131072; what == NULL && i + 4U <= len; i += 1024U) {
-		if (memcmp(buf + i, "\x0c\xb1\xba\x00", 4) == 0) {
+		if (memcmp(buf + i, "\x0c\xb1\xba\x00", 4) == 0)
 			what = "ZFS";
-			known = true;
-		}
 	}
-	if (what == NULL && tail != NULL) {
+	if (what == NULL)
 		what = tail;
-		known = true;
-	}
-	if (what == NULL && ours) {
+	if (what == NULL && ours)
 		what = "an AdvFS volume";
-		known = true;
-	}
 	for (i = 0; i < len && what == NULL; i++) {
 		if (buf[i] != 0)
 			what = "data";
 	}
+	if (what == NULL && !rest_empty(fd, is_blk))
+		what = "data";
 	if (what == NULL)
 		return true;
-	if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
-		if (known)
-			fprintf(stderr, "mkfs_advfs: %s has %s on it, use -F "
-			    "to overwrite it\n", path, what);
-		return !known;
+	/* The messages can go to a file */
+	tty = isatty(STDIN_FILENO) ? fopen("/dev/tty", "w") : NULL;
+	if (tty == NULL) {
+		fprintf(stderr, "mkfs_advfs: %s has %s on it, use -F to "
+		    "overwrite it\n", path, what);
+		return false;
 	}
-	fprintf(stderr, "%s has %s on it.  Overwrite it? (y/N) ", path, what);
+	fprintf(tty, "%s has %s on it.  Overwrite it? (y/N) ", path, what);
+	fclose(tty);
 	first = c = getchar();
 	while (c != '\n' && c != EOF)
 		c = getchar();
@@ -1415,6 +1497,19 @@ check_volume(int fd, const char *path, const uint8_t sb[ADVFS_PGSZ])
 	return 0;
 }
 
+/* Whether a loop device uses the target */
+static bool
+in_loop(int fd, const char *path)
+{
+	struct stat st;
+
+	if (fstat(fd, &st) == 0 && !advfs_image_in_use(&st))
+		return false;
+	fprintf(stderr, "mkfs_advfs: %s: a loop device uses it (mounted?)\n",
+	    path);
+	return true;
+}
+
 /* ------------------------------------------------------------------ */
 /* open_target -- open an image file or block device for formatting    */
 /*                                                                    */
@@ -1459,11 +1554,8 @@ open_target(const char *path, bool may_create, bool *is_blk, bool *created)
 
 	if (!advfs_fd_lock(fd, path))
 		goto fail;
-	if (!*is_blk && advfs_image_in_use(&st)) {
-		fprintf(stderr, "mkfs_advfs: %s: a loop device uses this "
-		    "image (mounted?)\n", path);
+	if (in_loop(fd, path))
 		goto fail;
-	}
 	return fd;
 
 fail:
@@ -1499,18 +1591,18 @@ size_target(int fd, const char *path, uint32_t blk_cnt, uint64_t img_size,
 
 /* ------------------------------------------------------------------ */
 /* wipe_signatures -- zero the pages in front of the RBMT and the      */
-/* last 1 MiB, where other filesystems, ZFS and MD RAID keep the       */
-/* signatures that blkid looks for.  Must run before any metadata is   */
-/* written, because the ranges can overlap it on a small device.       */
-/* Behind a volume that is smaller than the device only the signatures */
-/* themselves go, or the next mkfs would find them.                    */
+/* last 1 MiB of the device, and of a volume that is smaller, where    */
+/* other filesystems, ZFS and RAID keep the signatures that blkid      */
+/* looks for.  Must run before any metadata is written, because the    */
+/* ranges can overlap it on a small device.                            */
 /* ------------------------------------------------------------------ */
 static int
 wipe_signatures(advfs_io_ops_t *io, int fd, uint32_t blk_cnt)
 {
 	uint8_t page[ADVFS_PGSZ];
-	uint32_t pg, n;
-	uint64_t off;
+	uint32_t pg;
+	uint64_t off, end = (uint64_t)blk_cnt * ADVFS_PGSZ;
+	uint64_t sz = advfs_io_posix_size(fd);
 
 	memset(page, 0, sizeof(page));
 	for (pg = 0; pg < blk_cnt; pg++) {
@@ -1524,8 +1616,11 @@ wipe_signatures(advfs_io_ops_t *io, int fd, uint32_t blk_cnt)
 			return -1;
 		}
 	}
-	for (n = 0; n < 3 && tail_signature(fd, &off) != NULL; n++) {
-		if (io->write(io->ctx, off, page, 8) != 0) {
+	off = sz > MK_WIPE_TAIL_PGS * ADVFS_PGSZ ?
+	    sz - MK_WIPE_TAIL_PGS * ADVFS_PGSZ : 0;
+	for (off = off > end ? off : end; off < sz; off += sizeof(page)) {
+		if (io->write(io->ctx, off, page, sz - off < sizeof(page) ?
+		    (size_t)(sz - off) : sizeof(page)) != 0) {
 			/* The volume does not need it */
 			fprintf(stderr, "mkfs_advfs: cannot clear the end of "
 			    "the device\n");
@@ -1673,11 +1768,12 @@ main(int argc, char *argv[])
 		goto refused;
 	}
 
-	if (!force && !may_overwrite(fd, img_path)) {
+	if (!force && !may_overwrite(fd, img_path, is_blk)) {
 		fprintf(stderr, "mkfs_advfs: nothing written\n");
 		goto refused;
 	}
-	if (!make_uuid(&dom_uuid) ||
+	/* The question can have waited for hours */
+	if (in_loop(fd, img_path) || !make_uuid(&dom_uuid) ||
 	    size_target(fd, img_path, vd_blk_cnt, img_size, is_blk) != 0)
 		goto refused;
 
