@@ -132,9 +132,13 @@ has synced.  A log of a newer version, a record that makes no sense and read
 errors that say nothing about the log are not repaired.
 
 A block can be newer on the disk than what the good part of the log makes of it.
-It was written from a segment that is lost now, and it stays as it is.  If only
-one of the two blocks with the fixed cells is that new, the other one gets the
-same contents.
+It was written from a segment that is lost now.  It stays as it is if it has the
+same owner and its segment number can be right.  That number is at most twice
+the number of pages of the log ring higher than that of the last known segment.
+Else the block is replaced.  A wrong number inside that range is still kept.
+Without a valid anchor nothing is replayed, and no block is replaced by this
+rule.  If only one of the two blocks with the fixed cells is that new, the other
+one gets the same contents.
 
 These lines can also follow `[ERR]  log: <why>`:
 
@@ -145,6 +149,7 @@ These lines can also follow `[ERR]  log: <why>`:
 | `<n> segments are there, at least in part, but not all that comes before them.` | There are segments behind the damage. |
 | `<n> segments are there, at least in part, but without an anchor nobody knows where to start.` | The same, but no anchor is valid and nothing can be replayed. |
 | `<n> blocks are newer on the disk, and stay as they are.` | There are such blocks. |
+| `<n> blocks are newer on the disk, but belong to something else or to no segment that can be, and are replaced.` | There are newer blocks with another owner, or with a number that is too high. |
 | `Files can have old contents, or some of other files.` | The log was not marked as clean. |
 
 None of them is printed for a log that was marked as clean.
@@ -313,13 +318,13 @@ repair.
 
 | Error | Repair |
 |-------|--------|
-| `file <n> has <n> names, and not <n>`, for a file that has a name | The number of links is set. |
+| `file <n> has <n> names, and not <n>`, for a file that has a name and no blocks of a folder (see below) | The number of links is set. |
 | `it has <n> blocks, and not <n>` | The number of blocks is set, but see below for blocks that nothing leads to. |
 | `it has <n> bytes, and not <n>`: the contents of a tiny file are shorter or longer | The size is set to the length of the contents. |
 | `a folder with <n> blocks and <n> bytes` | The size is set, but see below for blocks that nothing leads to. |
 | `"<name>" says that it is in folder <n>`, `the root folder has a parent` | The parent in the record of the folder is set. |
 | `".." leads to file <n>` | `..` is set to the parent. |
-| `"<name>" has the wrong type`: the file record says folder, or it says regular file and the entry says special file (fifo, socket or device) | The entry gets the type of the file record. |
+| `"<name>" has the wrong type`: the file record says folder, or it says regular file and the entry says special file (fifo, socket or device) and the file has no blocks of a folder (see below) | The entry gets the type of the file record. |
 | `"<name>" leads to file <n>, which does not exist`, `"<name>" is from another file with the number <n>` | The name is removed. |
 | `wrong size of the largest free entry` | The size in the folder block is set. |
 | `it has <n> files with <n> blocks, and not <n> with <n>` | The sums of the fileset are set. |
@@ -349,15 +354,28 @@ of a link would be lost.
 A file can have fewer blocks than its record says, and a folder can be larger
 than its blocks.  If there are also blocks that nothing leads to, these can be
 theirs.  Then `files have fewer blocks than they should have, and blocks that
-nothing leads to can be theirs` is an error that is not repaired.
+nothing leads to can be theirs` is an error that is not repaired.  A damaged
+bitmap does not say which blocks nothing leads to.  Then the error is `files
+have fewer blocks than they should have, and with a damaged bitmap nobody knows
+which are theirs`.  The file directory of a fileset with too few blocks counts,
+too.
+
+If the type in an entry differs from the file record, or the number of names of a
+file is wrong, the first 16 blocks of the file are looked at first.  This is
+done for a file whose record does not say folder.  If one of the blocks is a
+folder block of that file, the error is `fileset <n>: file <n> is a <kind>, but
+has blocks of a folder`.  It is not repaired.  An image of `advfsdb metadump`
+has no contents of files, so it does not show this error.
 
 These are not repaired: a file without a name that is not in the list of files
 to be deleted, a folder without a name whose record has an impossible parent, a
 damaged folder block, a damaged block of a quota, a damaged or lost cell, a
 block with two owners, a name that is twice in a folder, an entry with a wrong
 type that is not named in the table, fewer blocks than the records say together
-with blocks that nothing leads to, a second name of a folder, and wrong numbers
-of the metadata files in the fixed cells.
+with blocks that nothing leads to, a second name of a folder, a file with
+blocks of a folder whose record does not say folder, if its type or number of
+names is wrong, fewer blocks than the records say with a damaged bitmap, and
+wrong numbers of the metadata files in the fixed cells.
 
 ```
 $ fsck_advfs -p a.img
