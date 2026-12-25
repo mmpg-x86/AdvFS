@@ -681,6 +681,15 @@ differences:
 - Files without a name go to `lost+found` in the directory of their fileset.
 - If the tag directory of a fileset is lost, its files are found by their
   mcells.  Each file is still copied once, and hard links stay hard links.
+- A file whose extent map lost its end is reported as
+  `not complete: the file has lost a part of its map`.  The exit status is then
+  4.
+- On version 3 a file or directory that has a size but no blocks is reported
+  too, with `has a size but no blocks: its map is lost, or it is one large
+  hole`.  The disk does not show which of the two it is.
+- All filesets of a domain together copy at most four times the size of the
+  volumes, and each one at most twice the size.  A file beyond that is reported
+  as `left out: the files have far more data than the volumes`.
 - The log is not replayed.  After a crash the last changes can be missing or
   incomplete.  This is reported if the attributes of the volume can be read.
 - Property lists become `user.*` attributes.  Those whose name is too long for
