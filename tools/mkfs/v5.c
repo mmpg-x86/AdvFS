@@ -608,9 +608,9 @@ write_headers(struct make *mk)
 	    ADVFS5_HDR_POS };
 	uint32_t i;
 
-	/* The whole block, which has nothing else */
-	memset(mk->buf, 0, mk->m->blk_size);
 	for (i = 0; i < 3U; i++) {
+		/* The whole block, which has nothing else */
+		memset(mk->buf, 0, mk->m->blk_size);
 		mk->h.pos = ADVFS_W64(pos[i]);
 		advfs5_hdr_seal(&mk->h);
 		memcpy(mk->buf, &mk->h, sizeof(mk->h));
@@ -618,6 +618,14 @@ write_headers(struct make *mk)
 		    mk->m->blk_size) != ADVFS_E_OK ||
 		    advfs5_vol_flush(&mk->v) != ADVFS_E_OK)
 			return false;
+		if (advfs5_vol_read(&mk->v, pos[i] / mk->m->blk_size,
+		    mk->buf) != 0 ||
+		    memcmp(mk->buf, &mk->h, sizeof(mk->h)) != 0 ||
+		    advfs5_hdr_check(&mk->h, pos[i]) != ADVFS5_HDR_OK) {
+			fprintf(stderr, "mkfs_advfs: the header at byte %"
+			    PRIu64 " is not as it was written\n", pos[i]);
+			return false;
+		}
 	}
 	return true;
 }

@@ -55,7 +55,7 @@ run(const char *prog, const char *args, const char *more)
 	FILE *p;
 	int st;
 
-	snprintf(cmd, sizeof(cmd), "%s %s %s %s 2>&1", prog, args, path, more);
+	snprintf(cmd, sizeof(cmd), "%s %s %s %s 2>&1 </dev/null", prog, args, path, more);
 	p = popen(cmd, "r");
 	if (p == NULL)
 		return -1;
