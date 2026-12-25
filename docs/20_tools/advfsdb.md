@@ -366,8 +366,8 @@ Here tag 3 is `/hello.txt` on `x.img`, and tag 7 is a symbolic link to it.
 
 An image has the superblock, the metadata files (RBMT, BMT, tag directory and
 storage bitmap), the directories and the targets of symbolic links.  A target
-is copied only if it is as the Linux module writes it: one page, with less than
-4096 bytes, no control characters, and zeros behind it.  All other blocks are
+is copied only if it is as the Linux module writes it: mode 0777, one page, with
+less than 4096 bytes, no control characters, and zeros behind it.  All other blocks are
 zeros, so the data of files is not in it.  A damaged volume can be an
 exception, see [below](#a-damaged-volume).
 
@@ -448,17 +448,25 @@ A block that cannot be read is left out too, and is reported as
 
 Nothing in a page of the storage bitmap says that it is one.  So it is
 compared with the blocks that are in use, as they are after a replay of the
-journal.  The page is left out if more than 16 of its words of 32 bits differ.
-Words that are all 0 or all 1 are not counted.
+journal.  Words of 32 bits that differ are changed to what the blocks in use
+say, if there are at most 16 in a page.  With more the page is left out.  Words
+that are all 0 or all 1 stay as they are and are not counted.  In the header of
+each page the sequence number is set to 0 and the xor is computed again.  So the image can have less of small
+leaks than the volume.
 
-Limits, in which data of a file can be in an image and the exit status can be
-0:
+If words were changed, the exit status is 1, and `metadump` says:
 
-- A damaged map of the storage bitmap leads to the data of a file that nothing
-  else leads to any more, and that data passes this comparison.
-- The type of a small file without control characters was damaged to that of a
-  symbolic link.  The two cannot be told apart.  With `-n` the content of the
-  file is in the image.  Without `-n` it is scrambled like a link target.
+```
+3 words of the storage bitmap do not agree with the blocks in use, and are changed.
+```
+
+If a map of the storage bitmap is wrong and leads to the data of a file, only
+words of it that are all 0 or all 1 can be in the image as they were.
+
+Limit: the type of a small file without control characters and with mode 0777
+was damaged to that of a symbolic link.  The two cannot be told apart.  With
+`-n` the content of the file is in the image.  Without `-n` it is scrambled like
+a link target.  The exit status can be 0.
 
 ### Sending it
 
