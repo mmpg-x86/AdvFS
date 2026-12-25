@@ -186,6 +186,13 @@ which nothing else is wrong, because this takes space.
 Steps 4 to 6 go through the log of the volume.  A power cut in step 5 or 6 can
 leave some of the errors that the step repairs.  The next run repairs them.
 
+A kernel that has the volume mounted read-only can notice a repair at the
+anchors of the log.  Before a run replays the log or writes a repair through it,
+it writes both anchors with a higher generation.  Writing the header and its
+copies does not change the anchors.  With a damaged log, the replayed blocks and
+the repairs of steps 4 and 5 are written first, and the anchors of the new log
+after them.
+
 With a damaged log, `-y` does not do step 2.  After step 3 it writes the good
 part of the log to its place, does steps 4 and 5 without the log, and makes a
 new log.  Until then every mount refuses the volume, so after a power cut the
@@ -331,6 +338,8 @@ repair.
 | `file <n> has <n> names, and not <n>`, for a file that has a name and no blocks of a folder (see below) | The number of links is set. |
 | `it has <n> blocks, and not <n>` | The number of blocks is set, but see below for blocks that nothing leads to. |
 | `it has <n> bytes, and not <n>`: the contents of a tiny file are shorter or longer | The size is set to the length of the contents. |
+| `<why>; the blocks below it say what was there` | Damaged blocks of an [extent tree](#extent-trees) are made again. |
+| `its tree has <n> pieces, but should have <n>` | The number of pieces in the first cell of the file is set, and in its record. |
 | `a folder with <n> blocks and <n> bytes` | The size is set, but see below for blocks that nothing leads to. |
 | `folder <n> is in folder <n>, but says that it is in folder <n>`, `the root folder has a parent` | The parent in the record of the folder is set. |
 | `".." leads to file <n>` | `..` is set to the parent. |
@@ -362,6 +371,27 @@ that is not repaired, so nothing is written then.  It could be what is missing.
 If two cells say that they are the first one of a file, the entry leads to one of
 them.  The other one is `cell <v>.<p>.<c> is in use, but nothing leads to it`,
 which is not repaired.
+
+#### Extent trees
+
+The blocks of an extent tree above its leaves say nothing that the leaves do not
+say as well.  If such blocks are damaged, all leaves are good and exactly one
+tree is possible, `-y` makes them again in their places.  That is also so for the
+tree of the file that has all cells.
+
+A damaged leaf, or more than one possible tree, is not repaired.  The line then
+says only what is wrong with the tree, and nothing is written.  Old blocks could
+say something else than lost ones.  So nothing is written either if there are
+blocks that nothing leads to, `the tree of a file is damaged, and blocks that
+nothing leads to can be a part of it`, or if a damaged bitmap hides whether
+there are any, `the tree of a file is damaged, and with a damaged bitmap nobody
+knows all of its blocks`.
+
+A wrong number of pieces is corrected only if nothing else is wrong with the
+tree.  If there are fewer pieces than the number says, the rule for too few
+blocks applies, see below.
+
+#### Other damage
 
 A damaged folder block keeps no names if its header does not say that it is this
 block of this folder.
@@ -401,10 +431,13 @@ owners, a folder with 0 blocks that has a name, a symbolic link without a right
 target, a folder or a symbolic link that has no name and no contents and is not
 in the list of unfinished work, an entry with a wrong type that is not named in
 the table, fewer blocks than the records say together with blocks that nothing
-leads to or with a damaged bitmap, a file with blocks of a folder whose record
-does not say folder, if its type or number of names is wrong or it has no name,
-a folder without a name that was deleted while open and whose record has an
-impossible parent, and wrong numbers of the metadata files in the fixed cells.
+leads to or with a damaged bitmap, a damaged leaf of an extent tree, a damaged
+extent tree of which more than one can be made, or which comes with blocks that
+nothing leads to or with a damaged bitmap, a file with blocks of a folder whose
+record does not say folder, if its type or number of names is wrong or it has no
+name, a folder without a name that was deleted while open and whose record has
+an impossible parent, and wrong numbers of the metadata files in the fixed
+cells.
 
 ```
 $ fsck_advfs -p a.img
