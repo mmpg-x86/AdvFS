@@ -23,6 +23,9 @@
 #define BATCH_TIME	(HZ / 2)
 #define PLACE_TIME	(30 * HZ)	/* until all blocks are in their place,
 					 * at the latest */
+#ifndef PLACE_BLOCKS			/* the simulator has fewer */
+#define PLACE_BLOCKS	128U		/* written with one hold of the lock */
+#endif
 #define MAX_LIVE	(1U << 15)	/* segments in the ring */
 #define READ_PAGES	32U		/* at a time, for the scan */
 
@@ -55,8 +58,7 @@ struct advfs_log5_run {
 
 static void log5_fail(struct advfs_log5 *l)
 {
-	if (!READ_ONCE(l->failed)) {
-		WRITE_ONCE(l->failed, true);
+	if (!xchg(&l->failed, true)) {
 		pr_err("writing the journal or metadata failed, no further changes until the next mount\n",
 		    l->sbi->sb->s_id);
 		advfs_report_error(l->sbi->sb, -EIO);
@@ -528,6 +530,38 @@ static void log5_place(struct advfs_log5 *l, struct advfs_log5_blk *b)
 	submit_bio(bio);
 }
 
+/*
+ * Write some of the blocks that the log needs from upto on or before. True if
+ * there can be more. The caller holds lock, and lets others have it in between:
+ * the I/O can wait for the device.
+ */
+static bool log5_place_some(struct advfs_log5 *l, uint64_t upto)
+{
+	struct advfs_log5_blk *b, *next;
+	struct blk_plug plug;
+	uint32_t n = 0;
+
+	blk_start_plug(&plug);
+	list_for_each_entry_safe(b, next, &l->pinned, list) {
+		if (b->pin > upto || n == PLACE_BLOCKS)
+			break;
+		if (!b->gone && list_empty(&b->batch) &&
+		    advfs5_run_may_place(&l->run, b->last)) {
+			log5_place(l, b);
+			n++;
+		}
+	}
+	blk_finish_plug(&plug);
+	return n == PLACE_BLOCKS && !log5_failed(l);
+}
+
+/* Until the blocks are written. Pairs with log5_io_done(), so that an error of
+ * one of them is seen after that. */
+static void log5_wait_placed(struct advfs_log5 *l)
+{
+	wait_event(l->wait, !atomic_read_acquire(&l->nr_placing));
+}
+
 /* Give blocks back that nothing needs any more. The caller holds lock. */
 static void log5_release(struct advfs_log5 *l, struct list_head *out)
 {
@@ -580,7 +614,6 @@ static int log5_checkpoint(struct advfs_log5 *l, bool all)
 {
 	struct advfs_log5_blk *b, *next;
 	uint64_t upto, need = 0;
-	struct blk_plug plug;
 	LIST_HEAD(out);
 	int err = 0;
 
@@ -601,18 +634,15 @@ static int log5_checkpoint(struct advfs_log5 *l, bool all)
 	/* Half of the segments, if not all */
 	upto = all ? l->run.known_seq : l->run.tail_seq +
 	    (l->run.known_seq - l->run.tail_seq) / 2;
-	blk_start_plug(&plug);
-	list_for_each_entry_safe(b, next, &l->pinned, list) {
-		if (b->pin > upto)
-			break;
-		if (!b->gone && list_empty(&b->batch) &&
-		    advfs5_run_may_place(&l->run, b->last))
-			log5_place(l, b);
+	/* Whatever changes meanwhile gets a pin behind upto */
+	while (log5_place_some(l, upto)) {
+		mutex_unlock(&l->lock);
+		cond_resched();
+		mutex_lock(&l->lock);
 	}
-	blk_finish_plug(&plug);
 	mutex_unlock(&l->lock);
 
-	wait_event(l->wait, !atomic_read(&l->nr_placing));
+	log5_wait_placed(l);
 	if (log5_failed(l) || log5_flush(l, NULL)) {
 		log5_fail(l);
 		return -EIO;
@@ -620,6 +650,10 @@ static int log5_checkpoint(struct advfs_log5 *l, bool all)
 
 	mutex_lock(&l->lock);
 	log5_poll(l);
+	if (log5_failed(l)) {
+		mutex_unlock(&l->lock);
+		return -EIO;
+	}
 	list_for_each_entry_safe(b, next, &l->placing, list) {
 		b->placing = false;
 		if (b->pin > b->place_seq) {
@@ -931,7 +965,7 @@ static int log5_replay_write(struct advfs_log5 *l, struct log5_replay *rp)
 		submit_bio(bio);
 	}
 	blk_finish_plug(&plug);
-	wait_event(l->wait, !atomic_read(&l->nr_placing));
+	log5_wait_placed(l);
 	return log5_failed(l) || log5_flush(l, NULL) ? -EIO : 0;
 }
 
@@ -1090,7 +1124,7 @@ static void log5_free_all(struct advfs_log5 *l)
 
 	/* Writes that are under way lead here. The last one can still have the
 	 * lock when its count is 0. */
-	wait_event(l->wait, !atomic_read(&l->nr_placing));
+	log5_wait_placed(l);
 	for (i = 0; i < ADVFS5_LOG_MAX_FLIGHT; i++)
 		wait_event(l->wait, !atomic_read(&l->seg[i].bios));
 	spin_lock_irq(&l->wait.lock);

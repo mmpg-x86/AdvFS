@@ -10,6 +10,7 @@
 /* It has the same names for something else */
 #undef GRAIN
 #undef MAX_LIVE
+#define PLACE_BLOCKS	3U
 #define log5_poll	module_poll
 #define log5_place	module_place
 #define log5_read	module_read
