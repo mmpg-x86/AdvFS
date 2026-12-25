@@ -35,6 +35,7 @@ MODULE_PARM_DESC(log5_test, "Block device for the KUnit test of the log, which i
 
 #define THREADS		8
 #define OPS		3000		/* transactions of a thread */
+#define LAST_OPS	32		/* and then of one alone */
 #define ROUNDS		2
 #define MAX_CHANGES	8		/* blocks in a transaction */
 
@@ -72,6 +73,8 @@ struct worker {
 	uint32_t		nr_own;
 	uint8_t			*buf[MAX_CHANGES];
 	const char		*error;
+	uint32_t		ops;		/* that it has done */
+	struct completion	end;
 };
 
 static struct file *log5_file;		/* log5_test, or NULL */
@@ -292,8 +295,10 @@ static int worker(void *arg)
 		/* Now and then nothing comes for longer than a batch waits */
 		if (!rnd(w, 1024))
 			msleep(700);
+		w->ops++;
 		cond_resched();
 	}
+	complete(&w->end);
 	return 0;
 }
 
@@ -310,6 +315,7 @@ static bool run_threads(struct log5_test *t)
 	}
 	for (i = 0; i < THREADS; i++) {
 		w[i].t = t;
+		init_completion(&w[i].end);
 		prandom_seed_state(&w[i].rnd, t->seed++);
 		w[i].own = kvcalloc(t->nr, sizeof(*w->own), GFP_KERNEL);
 		ok = ok && w[i].own;
@@ -337,11 +343,20 @@ static bool run_threads(struct log5_test *t)
 	if (!ok)
 		KUNIT_FAIL(t->test, "the threads cannot start");
 	for (i = 0; i < THREADS; i++) {
-		if (w[i].task) {
-			/* It does not look at that, so this waits for its end */
-			kthread_stop(w[i].task);
-			put_task_struct(w[i].task);
-		}
+		if (!w[i].task)
+			continue;
+		/* A thread that is stopped before its first step never takes
+		 * one */
+		wait_for_completion(&w[i].end);
+		kthread_stop(w[i].task);
+		put_task_struct(w[i].task);
+		if (w[i].ops != OPS && !w[i].error)
+			w[i].error = "it has not done everything";
+	}
+	/* So that some blocks are not in their place after the last thread */
+	for (i = 0; ok && i < LAST_OPS && !w[0].error; i++)
+		transaction(&w[0]);
+	for (i = 0; i < THREADS; i++) {
 		if (w[i].error) {
 			KUNIT_FAIL(t->test, "thread %u: %s", i, w[i].error);
 			ok = false;
@@ -418,37 +433,72 @@ static int copy_disk(struct log5_test *t, enum req_op op)
 	return err;
 }
 
-/* Do all blocks have the contents of the last commit, on the disk or in the
- * buffers? */
+/* Is the disk as it was when it was copied? */
+static bool same_disk(struct log5_test *t)
+{
+	uint32_t at;
+
+	for (at = LOG_START; at < DATA_END; at += CHUNK) {
+		if (test_rw(t, at, t->buf, CHUNK, REQ_OP_READ) ||
+		    memcmp(t->buf, t->copy + (at - LOG_START), CHUNK))
+			return false;
+		cond_resched();
+	}
+	return true;
+}
+
+/* NULL if a block has the contents of the last commit, on the disk or in its
+ * buffer */
+static const char *block_wrong(struct log5_test *t, uint32_t blk, bool buffer)
+{
+	struct buffer_head *bh = NULL;
+	const uint8_t *data = t->buf;
+	const char *why = NULL;
+
+	if (buffer) {
+		bh = __bread(t->vol->bdev, blk, t->size);
+		if (!bh)
+			return "cannot be read";
+		data = bh->b_data;
+	} else if (test_rw(t, (uint64_t)blk * t->size, t->buf, t->size,
+	    REQ_OP_READ)) {
+		return "cannot be read";
+	}
+	if (test_blk(t, blk)->kind == BLK_META)
+		why = meta_wrong(t, blk, data, true);
+	else if (memcmp(data, want_of(t, blk), t->size))
+		why = "contents of a file are overwritten";
+	brelse(bh);
+	return why;
+}
+
+/* How many blocks of metadata are old on the disk? */
+static uint32_t count_old(struct log5_test *t)
+{
+	uint32_t i, old = 0;
+
+	for (i = 0; i < t->nr; i++) {
+		if (t->blk[i].kind == BLK_META &&
+		    block_wrong(t, t->first + i, false))
+			old++;
+		cond_resched();
+	}
+	return old;
+}
+
 static bool check_blocks(struct log5_test *t, bool buffers, const char *when)
 {
 	uint32_t i, bad = 0;
 
 	for (i = 0; i < t->nr; i++) {
-		uint32_t blk = t->first + i;
-		struct buffer_head *bh = NULL;
-		const uint8_t *data = t->buf;
-		const char *why = NULL;
+		const char *why;
 
 		if (t->blk[i].kind == BLK_UNUSED)
 			continue;
-		if (buffers) {
-			bh = __bread(t->vol->bdev, blk, t->size);
-			if (bh)
-				data = bh->b_data;
-			else
-				why = "cannot be read";
-		} else if (test_rw(t, (uint64_t)blk * t->size, t->buf, t->size,
-		    REQ_OP_READ)) {
-			why = "cannot be read";
-		}
-		if (!why && t->blk[i].kind == BLK_META)
-			why = meta_wrong(t, blk, data, true);
-		else if (!why && memcmp(data, want_of(t, blk), t->size))
-			why = "contents of a file are overwritten";
+		why = block_wrong(t, t->first + i, buffers);
 		if (why && !bad++)
-			KUNIT_FAIL(t->test, "%s, block %u: %s", when, blk, why);
-		brelse(bh);
+			KUNIT_FAIL(t->test, "%s, block %u: %s", when,
+			    t->first + i, why);
 		cond_resched();
 	}
 	if (bad)
@@ -497,7 +547,7 @@ static bool one_round(struct log5_test *t)
 {
 	struct block_device *bdev = t->vol->bdev;
 	uint64_t written, flushes, in_use = 0, commits;
-	uint32_t i;
+	uint32_t i, old;
 	int err;
 
 	atomic_set(&t->commits, 0);
@@ -520,7 +570,14 @@ static bool one_round(struct log5_test *t)
 	}
 	written = part_stat_read(bdev, sectors[STAT_WRITE]) - written;
 	flushes = part_stat_read(bdev, ios[STAT_FLUSH]) - flushes;
-	commits = max(atomic_read(&t->commits), 1);
+	/* Without any work everything below is right too */
+	commits = atomic_read(&t->commits);
+	if (commits < THREADS * OPS / 2 || !atomic_read(&t->forces) ||
+	    !atomic_read(&t->data)) {
+		KUNIT_FAIL(t->test, "the threads have not done enough: %llu commits, %d times fsync, %d blocks of files",
+		    commits, atomic_read(&t->forces), atomic_read(&t->data));
+		return false;
+	}
 	written = (written << SECTOR_SHIFT) -
 	    (uint64_t)atomic_read(&t->data) * t->size;
 	kunit_info(t->test, "%llu commits, %d times fsync: %llu bytes for a commit, and %llu flushes\n",
@@ -534,6 +591,7 @@ static bool one_round(struct log5_test *t)
 		in_use += t->blk[i].kind != BLK_UNUSED;
 	KUNIT_EXPECT_EQ_MSG(t->test, atomic64_read(&t->vol->free_clusters),
 	    t->nr - in_use, "blocks are lost");
+	KUNIT_EXPECT_GT_MSG(t->test, in_use, 0ULL, "no block is in use");
 
 	err = copy_disk(t, REQ_OP_WRITE);
 	if (err) {
@@ -543,10 +601,21 @@ static bool one_round(struct log5_test *t)
 	}
 	/* What the cache has is of a later time */
 	truncate_inode_pages(bdev->bd_mapping, 0);
+	old = count_old(t);
+	if (!old) {
+		KUNIT_FAIL(t->test, "the disk needs no replay after a crash");
+		return false;
+	}
+	kunit_info(t->test, "%u of %llu blocks need the replay\n", old, in_use);
 	if (!open_log(t, true, "read-only after a crash") ||
 	    !check_blocks(t, true, "read-only after a crash") ||
-	    !close_log(t, "read-only after a crash") ||
-	    !open_log(t, false, "after a crash") ||
+	    !close_log(t, "read-only after a crash"))
+		return false;
+	if (!same_disk(t)) {
+		KUNIT_FAIL(t->test, "a read-only open has changed the disk");
+		return false;
+	}
+	if (!open_log(t, false, "after a crash") ||
 	    !check_blocks(t, false, "after a crash") ||
 	    !check_blocks(t, true, "after a crash"))
 		return false;
