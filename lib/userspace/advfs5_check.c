@@ -102,6 +102,14 @@ struct tree_first {
 	uint32_t	 reuse;
 };
 
+/* Blocks with more than one owner */
+struct shared {
+	uint32_t	 vd;
+	uint64_t	 blk, len;
+};
+
+#define MAX_SHARED	64U	/* of these the owners are printed */
+
 struct check {
 	advfs5_view_t	 fs;
 	advfs5_check_res_t *res;
@@ -127,6 +135,9 @@ struct check {
 					 * blocks than it has */
 	bool		 no_bits;	/* a part of a bitmap cannot be read, so
 					 * its leaks are not known */
+	struct shared	 shared[MAX_SHARED];
+	uint32_t	 nshared;
+	bool		 more_shared;	/* than have a place there */
 	bool		 again;		/* a tree was made again */
 	bool		 have_trees;	/* all of these were looked for */
 	struct tree_first *tree;
@@ -158,6 +169,17 @@ err(struct check *ck, const char *fmt, ...)
 	ck->res->nerr++;
 	va_start(ap, fmt);
 	say(ck, "[ERR]", fmt, ap);
+	va_end(ap);
+}
+
+/* More about an error before it */
+static void
+note(struct check *ck, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	say(ck, "", fmt, ap);
 	va_end(ap);
 }
 
@@ -303,6 +325,28 @@ is_set(const uint8_t *bits, uint64_t n)
 }
 
 static void
+add_shared(struct check *ck, uint32_t vd, uint64_t blk)
+{
+	struct shared *h = &ck->shared[ck->nshared];
+	uint32_t i;
+
+	/* A third owner */
+	for (i = 0; i < ck->nshared; i++) {
+		if (ck->shared[i].vd == vd && blk >= ck->shared[i].blk &&
+		    blk - ck->shared[i].blk < ck->shared[i].len)
+			return;
+	}
+	if (ck->nshared > 0 && h[-1].vd == vd && h[-1].blk + h[-1].len == blk) {
+		h[-1].len++;
+	} else if (ck->nshared < MAX_SHARED) {
+		*h = (struct shared){ .vd = vd, .blk = blk, .len = 1 };
+		ck->nshared++;
+	} else {
+		ck->more_shared = true;
+	}
+}
+
+static void
 mark(struct check *ck, uint32_t vd, uint64_t blk, uint64_t len,
     const char *who)
 {
@@ -325,8 +369,11 @@ mark(struct check *ck, uint32_t vd, uint64_t blk, uint64_t len,
 			    i);
 			return;
 		}
-		if (is_set(bits, i) && twice++ == 0)
-			first = i;
+		if (is_set(bits, i)) {
+			if (twice++ == 0)
+				first = i;
+			add_shared(ck, vd, i);
+		}
 		bits[i / 8U] |= (uint8_t)(1U << i % 8U);
 	}
 	if (twice > 0)
@@ -3297,6 +3344,106 @@ load_work(struct check *ck, const advfs5_cell_t *fixed)
 	advfs5_map_free(&map);
 }
 
+static void
+share(struct check *ck, uint32_t vd, uint64_t blk, uint64_t len,
+    const char *who)
+{
+	const struct shared *h;
+	uint64_t from, to;
+	uint32_t i;
+
+	for (i = 0; i < ck->nshared; i++) {
+		h = &ck->shared[i];
+		from = blk > h->blk ? blk : h->blk;
+		to = blk + len < h->blk + h->len ? blk + len : h->blk + h->len;
+		if (h->vd == vd && from < to)
+			note(ck, "%s has blocks %" PRIu64 "-%" PRIu64 " of "
+			    "volume %u", who, from, to - 1U, vd);
+	}
+}
+
+/* Whose the first cell is */
+static void
+owner_name(const struct owned *o, char *who, size_t len)
+{
+	static const char *const what[] = {
+		"cell file", "bitmap", "summary", "list of unfinished work",
+		"directory of filesets",
+	};
+	const uint32_t cell = (uint32_t)(o->file % ADVFS5_FIXED_FILE(1, 0));
+
+	if (o->fileset != 0)
+		snprintf(who, len, "file %" PRIu64 " of fileset %" PRIu64,
+		    o->file, o->fileset);
+	else if (o->file >= ADVFS5_DIRECTORY_FILE(0))
+		snprintf(who, len, "file directory of fileset %" PRIu64,
+		    (uint64_t)(o->file - ADVFS5_DIRECTORY_FILE(0)));
+	else
+		snprintf(who, len, "%s of volume %" PRIu64, cell < sizeof(what)
+		    / sizeof(what[0]) ? what[cell] : "a fixed cell",
+		    o->file / ADVFS5_FIXED_FILE(1, 0));
+}
+
+/* Each error with a second owner names only that.  Nobody can say here which
+ * one is right, so name all files that have such blocks. */
+static void
+name_owners(struct check *ck)
+{
+	const advfs5_hdr_t *h;
+	const struct owned *o;
+	advfs5_cell_t c;
+	advfs5_map_t map;
+	char who[64];
+	uint32_t vd;
+	size_t i, k;
+
+	if (ck->nshared == 0)
+		return;
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		if (ck->fs.vol[vd] == NULL)
+			continue;
+		h = ck->fs.vol[vd]->h;
+		snprintf(who, sizeof(who), "header of volume %u", vd);
+		share(ck, vd, 0, ADVFS5_RESERVED / ck->fs.blk_size, who);
+		if (h->far_pos != 0)
+			share(ck, vd, ADVFS_R64(h->far_pos) / ck->fs.blk_size,
+			    ADVFS5_HDR_UNIT / ck->fs.blk_size, who);
+		snprintf(who, sizeof(who), "log of volume %u", vd);
+		share(ck, vd, ADVFS_R64(h->log_blk), ADVFS_R64(h->log_blk_cnt),
+		    who);
+		snprintf(who, sizeof(who), "copy of the fixed cells of volume "
+		    "%u", vd);
+		share(ck, vd, ADVFS_R64(h->meta_copy), 1, who);
+	}
+	/* These have the fixed cells, too */
+	for (i = 0; i < ck->nfirst; i++) {
+		const struct advfs5_cell_owner owner = {
+			.fileset = ck->first[i].fileset,
+			.file = ck->first[i].file,
+			.reuse = ck->first[i].reuse,
+		};
+
+		o = &ck->first[i];
+		if (advfs5_fs_cell(&ck->fs, o->addr, &owner, &c) != ADVFS_E_OK)
+			continue;
+		owner_name(o, who, sizeof(who));
+		/* A part of it can be good, and was looked at, too */
+		if (map_of(ck, &c, &map) == ADVFS_E_NOMEM)
+			ck->rc = ADVFS_E_NOMEM;
+		for (k = 0; k < map.n; k++) {
+			if (map.x[k].vd != 0)
+				share(ck, map.x[k].vd, map.x[k].blk,
+				    map.x[k].len, who);
+		}
+		for (k = 0; k < map.ntree; k++)
+			share(ck, advfs5_addr_vd(map.tree[k]),
+			    advfs5_addr_blk(map.tree[k]), 1, who);
+		advfs5_map_free(&map);
+	}
+	if (ck->more_shared)
+		note(ck, "and there are more blocks with two owners");
+}
+
 /* Without the tree of the file of the cells no other cell can be read, so make
  * that again before anything else */
 static void
@@ -3384,6 +3531,7 @@ check_all(struct check *ck, uint8_t *fixed[])
 			check_space(ck, vd, &bitmap[vd], &sum[vd]);
 		ck->res->nblk += ck->size[vd];
 	}
+	name_owners(ck);
 	if (ck->is_short && ck->res->nleak > 0)
 		err(ck, "files have fewer blocks than they should have, and "
 		    "blocks that nothing leads to can be theirs");

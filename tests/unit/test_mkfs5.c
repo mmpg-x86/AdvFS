@@ -1967,6 +1967,7 @@ dumps(int line, size_t n)
 static void
 damage(void)
 {
+	const char *text;
 	uint8_t *mem = malloc((size_t)(64U + NEW_BLKS + 1U) * 65536U);
 	size_t i;
 	int rc;
@@ -1989,6 +1990,42 @@ damage(void)
 		dumps(__LINE__, i);
 		keep(mem, true);
 	}
+	/* All owners have a name */
+	owner_twice();
+	CHECK(check() == ADVFS_E_OK && strstr(out, "       file 16 of fileset "
+	    "1 has blocks ") != NULL && strstr(out, "       file 19 of fileset "
+	    "1 has blocks ") != NULL);
+	keep(mem, true);
+	IN_CELL(C_FOLDER, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[0].at = ADVFS_W64(advfs5_addr(1, ADVFS_R64(hdr.log_blk) + 3U)));
+	CHECK(check() == ADVFS_E_OK && strstr(out, "       log of volume 1 has "
+	    "blocks ") != NULL && strstr(out, "       file 19 of fileset 1 has "
+	    "blocks ") != NULL);
+	keep(mem, true);
+	/* Only a part of the tree is good */
+	owner_twice();
+	half(new + B_LEAF2);
+	CHECK(check() == ADVFS_E_OK && strstr(out, "       file 16 of fileset "
+	    "1 has blocks ") != NULL);
+	keep(mem, true);
+	/* The bitmap and the directory of files */
+	IN_FIXED(ADVFS5_FIXED_BITMAP, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[0].at = ADVFS_W64(advfs5_addr(1, files)));
+	CHECK(check() == ADVFS_E_OK && strstr(out, "       bitmap of volume 1 "
+	    "has blocks ") != NULL && strstr(out, "       file directory of "
+	    "fileset 1 has blocks ") != NULL);
+	/* Each only once */
+	text = strstr(out, "bitmap of volume 1 has blocks ");
+	CHECK(text != NULL && strstr(text + 1, "bitmap of volume 1 has ") ==
+	    NULL);
+	text = strstr(out, "file directory of ");
+	CHECK(text != NULL && strstr(text + 1, "file directory of ") == NULL);
+	keep(mem, true);
+	IN_FIXED(ADVFS5_FIXED_BITMAP, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[0].at = ADVFS_W64(advfs5_addr(1, filesets)));
+	CHECK(check() == ADVFS_E_OK && strstr(out, "       directory of "
+	    "filesets of volume 1 has blocks ") != NULL);
+	keep(mem, true);
 	work(1, F_TREE, REUSE, ADVFS5_WORK_TRUNCATE, 1);
 	good(__LINE__);
 	keep(mem, true);
