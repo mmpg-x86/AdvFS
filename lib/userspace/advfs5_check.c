@@ -684,11 +684,12 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 	if (data > 0 && data != size)
 		err(ck, "%s: it has %" PRIu64 " bytes, and not %" PRIu64, who,
 		    data, size);
-	if (file->type == ADVFS5_FT_LNK && (size == 0 ||
+	/* Its blocks can be gone already if it is being deleted */
+	if (file->type == ADVFS5_FT_LNK && file->nlink > 0 && (size == 0 ||
 	    size > ADVFS5_DATA_MAX || (ok && data == 0 && map.n == 0)))
 		err(ck, "%s: a symbolic link without a right target", who);
-	if (file->type == ADVFS5_FT_DIR && ok && (size == 0 ||
-	    size != map.end * ck->fs.blk_size))
+	if (file->type == ADVFS5_FT_DIR && ok && ((size == 0 &&
+	    file->nlink > 0) || size != map.end * ck->fs.blk_size))
 		err(ck, "%s: a folder with %" PRIu64 " blocks and %" PRIu64
 		    " bytes", who, map.end, size);
 	count_file(ck, s, num, file->type, blks);
@@ -781,6 +782,17 @@ check_name(struct check *ck, struct fileset *s, uint64_t folder,
 	const struct file *here = &s->file[folder];
 	struct file *f = num < s->nfile ? &s->file[num] : NULL;
 
+	/* It was deleted while a program had it open.  The folder that it was
+	 * in can be gone, too, and its number can have another file. */
+	if (here->nlink == 0 && (self || up) && folder != ADVFS5_FILE_ROOT) {
+		if (up && (num != here->parent ||
+		    ADVFS_R32(e->reuse) != here->parent_reuse))
+			err(ck, "%s: \"..\" leads to file %" PRIu64, who, num);
+		return;
+	}
+	if (here->nlink == 0)
+		err(ck, "%s: it has no name, but \"%s\" is in it", who,
+		    name_str(name, e->name_len));
 	if (f == NULL || !f->used) {
 		err(ck, "%s: \"%s\" leads to file %" PRIu64 ", which does not "
 		    "exist", who, name_str(name, e->name_len), num);

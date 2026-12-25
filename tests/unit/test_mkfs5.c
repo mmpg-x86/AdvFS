@@ -854,6 +854,99 @@ no_name(void)
 	put(root, h);
 }
 
+/* The folder is deleted, but a program still has it open */
+static void
+open_folder(void)
+{
+	advfs5_folder_t *h;
+	advfs5_cell_t *c;
+	advfs5_extent_t *e;
+	advfs5_file_t *f;
+	advfs5_work_t *w;
+
+	w = init(ADVFS5_BLK_WORK, 0, ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_WORK), 0,
+	    0);
+	w->file = ADVFS_W64((uint64_t)F_FOLDER);
+	w->reuse = ADVFS_W32(REUSE);
+	w->kind = ADVFS_W16(ADVFS5_WORK_DELETE);
+	w->fileset = ADVFS_W64(1ULL);
+	put(new + B_FREE, w);
+	set_bits(new + B_FREE, 1, true, 0);
+	c = get(cells + 1U);
+	f = find(&c[ADVFS5_FIXED_WORK], ADVFS5_CR_FILE);
+	f->extents = f->blks = ADVFS_W64(1ULL);
+	f->size = ADVFS_W64((uint64_t)bs);
+	e = rec(&c[ADVFS5_FIXED_WORK], ADVFS5_CR_EXTENTS, 2U * sizeof(*e));
+	e[0].at = ADVFS_W64(advfs5_addr(1, new + B_FREE));
+	e[1].off = ADVFS_W64(1ULL);
+	put_fixed(c);
+
+	h = get(root);
+	advfs5_folder_init((uint8_t *)h - sizeof(advfs5_blk_t), bs, 2, 1);
+	put(root, h);
+	add_name(root, "tree", F_TREE, REUSE, ADVFS5_FT_REG);
+	add_name(root, "tiny", F_TINY, REUSE, ADVFS5_FT_REG);
+	add_name(root, "link", F_LINK, REUSE, ADVFS5_FT_LNK);
+	add_name(root, "attr", F_ATTR, REUSE, ADVFS5_FT_REG);
+	h = get(new + B_FOLDER);
+	/* It was in another one, which is gone and has given its number away */
+	advfs5_folder_init((uint8_t *)h - sizeof(advfs5_blk_t), bs, F_TREE, 1);
+	put(new + B_FOLDER, h);
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t, {
+	    r->nlink = 0; r->parent = ADVFS_W64((uint64_t)F_TREE); });
+	IN_CELL(C_TINY, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->nlink = ADVFS_W32(1));
+	IN_CELL(C_ROOT, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->nlink = ADVFS_W32(2));
+}
+
+/* Its blocks are free, and then the power failed */
+static void
+no_blocks(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+	advfs5_file_t *f = find(&c[C_FOLDER], ADVFS5_CR_FILE);
+
+	f->extents = f->blks = f->size = 0;
+	c[C_FOLDER].used = ADVFS_W16((uint16_t)(sizeof(*f) + 8U));
+	memset(c[C_FOLDER].recs + sizeof(*f) + 8U, 0,
+	    sizeof(c[C_FOLDER].recs) - sizeof(*f) - 8U);
+	put(cells + 2U, c);
+	set_bits(new + B_FOLDER, 1, false, 0);
+	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
+	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) - 1U));
+}
+
+static void
+open_parent(void)
+{
+	open_folder();
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->parent = ADVFS_W64((uint64_t)F_LINK));
+}
+
+/* The root can never be deleted */
+static void
+no_root(void)
+{
+	advfs5_folder_t *h;
+
+	open_folder();
+	IN_CELL(C_ROOT, ADVFS5_CR_FILE, advfs5_file_t, r->nlink = 0);
+	h = get(root);
+	advfs5_folder_init((uint8_t *)h - sizeof(advfs5_blk_t), bs, 2, 1);
+	put(root, h);
+}
+
+static void
+open_not_empty(void)
+{
+	open_folder();
+	add_name(new + B_FOLDER, "again", F_TINY, REUSE, ADVFS5_FT_REG);
+	IN_CELL(C_TINY, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->nlink = ADVFS_W32(2));
+}
+
 static void
 newer(void)
 {
@@ -1118,6 +1211,9 @@ static const struct damage {
 	{ folder_loop,	"folder 19 is not below the root" },
 	{ fileset_files, "it has 6 files with" },
 	{ no_name,	"is not in the list of unfinished work" },
+	{ open_parent,	"\"..\" leads to file 16" },
+	{ no_root,	"file 2 has 2 names, and not 0" },
+	{ open_not_empty, "it has no name, but \"again\" is in it" },
 	{ newer,	"it has a newer version" },
 	{ marked_free,	"are in use, but marked free" },
 	{ leaked,	"[LEAK]" },
@@ -1181,6 +1277,17 @@ damage(void)
 		}
 		keep(mem, true);
 	}
+	open_folder();
+	good(__LINE__);
+	CHECK(res.nfolder == 2);
+	no_blocks();
+	good(__LINE__);
+	CHECK(res.nfolder == 2);
+	keep(mem, true);
+	no_blocks();
+	CHECK(check() == ADVFS_E_OK &&
+	    strstr(out, "a folder with 0 blocks and 0 bytes") != NULL);
+	keep(mem, true);
 	free(mem);
 	good(__LINE__);
 }
