@@ -62,7 +62,8 @@ for d in new old; do
 		awk -v d=$d '{ print $3, d "_" $3 }' > "$OUT/$d/names"
 	for v in fast san; do
 		[ $v = san ] && opt=$SAN || opt=-O2
-		$CC $CFLAGS $opt -I"$OUT/$d" -I"$HERE" -I"$OUT/include" \
+		# The old module prints a block number as 32 bits
+		$CC $CFLAGS -Wno-format $opt -I"$OUT/$d" -I"$HERE" -I"$OUT/include" \
 			-c "$HERE/module.c" -o "$OUT/$d/$v.o"
 		objcopy --redefine-syms="$OUT/$d/names" "$OUT/$d/$v.o"
 	done
