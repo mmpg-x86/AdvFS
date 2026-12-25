@@ -162,9 +162,6 @@ bool advfs_fd_lock(int fd, const char *path);
 #define ADVFS_TRU64_MAGIC_OFF	\
 	(MSFS_FAKE_SB_BLK * ADVFS_BS_BLKSIZE + MSFS_MAGIC_OFFSET)
 
-/* Where a volume of version 5 has a copy of its superblock */
-#define ADVFS_V5_COPY_BLK	24U
-
 /* Open flags */
 #define ADVFS_DOM_RW	1	/* the changes will be written */
 #define ADVFS_DOM_TRU64	2	/* take a domain made by Tru64 UNIX, too */

@@ -22,6 +22,7 @@
 #include "advfs/ods_validate.h"
 #include "advfs_dom.h"
 #include "advfs_jrnl.h"
+#include "hdr5_vectors.h"
 #include "log_image.h"
 
 #ifndef IMAGES_DIR
@@ -2794,8 +2795,9 @@ main(void)
 	test_cut_dir();
 
 	printf("== a volume of version 5\n");
-	for (i = 0; i < 6; i++) {
+	for (i = 0; i < 7; i++) {
 		advfs_domain_root_t dr;
+		advfs5_hdr_t h5;
 		uint8_t sb[ADVFS_PGSZ];
 		uint32_t magic;
 		FILE *fp;
@@ -2804,7 +2806,8 @@ main(void)
 		/* 0: complete.  1: the old second magic number is still there.
 		 * 2: only the copy.  3: only the copy, while the volume still
 		 * has version 4.  4: a version after that.  5: as 3, but the
-		 * first sector is damaged. */
+		 * first sector is damaged.  6: as 5, but the copy is a good
+		 * one with the mark of a change that was not finished. */
 		CHECK(sh("cp clean.img c.img") == 0);
 		snprintf(path, sizeof(path), "%s/c.img", dir);
 		fp = fopen(path, "r+");
@@ -2824,7 +2827,14 @@ main(void)
 			magic = 0;
 			memcpy(sb + MSFS_MAGIC_OFFSET, &magic, sizeof(magic));
 		}
-		if (i == 2 || i == 3 || i == 5) {
+		if (i == 6) {
+			hdr5_base(&h5);
+			h5.pos = ADVFS_W64(ADVFS5_HDR_NEAR_POS);
+			h5.flags = ADVFS_W32(ADVFS5_HDR_UPGRADING);
+			advfs5_hdr_seal(&h5);
+			memcpy(sb, &h5, sizeof(h5));
+		}
+		if (i == 2 || i == 3 || i >= 5) {
 			CHECK(fseek(fp, 24 * ADVFS_PGSZ, SEEK_SET) == 0 &&
 			    fwrite(sb, sizeof(sb), 1, fp) == 1);
 			memset(sb, 0, sizeof(sb));
@@ -2832,8 +2842,17 @@ main(void)
 		if (i != 3)
 			CHECK(fseek(fp, MSFS_FAKE_SB_BLK * ADVFS_PGSZ,
 			    SEEK_SET) == 0 &&
-			    fwrite(sb, i == 5 ? 512 : sizeof(sb), 1, fp) == 1);
+			    fwrite(sb, i >= 5 ? 512 : sizeof(sb), 1, fp) == 1);
 		CHECK(fclose(fp) == 0);
+		if (i == 6) {
+			/* Repaired as one of version 4 */
+			CHECK(fsck("c.img") == 4);
+			CHECK(strstr(out, "still has version 4") != NULL);
+			CHECK(fsck("-y c.img") == 1);
+			CHECK(fsck("c.img") == 0);
+			CHECK(strstr(out, "version 5") == NULL);
+			break;
+		}
 		CHECK(sh("cp c.img t.img && rm -rf v5 && mkdir v5") == 0);
 		rc = i == 3 ? 0 : 8;
 		CHECK(fsck("c.img") == rc);

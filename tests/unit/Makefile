@@ -98,7 +98,7 @@ test_regress_001: test_regress_001.c $(UNITY_SRC) $(LIBA) $(LIBU)
 io_fault.so: io_fault.c
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ io_fault.c -ldl
 
-test_fsck: test_fsck.c log_image.h io_fault.so $(LIBA) $(LIBU)
+test_fsck: test_fsck.c log_image.h hdr5_vectors.h io_fault.so $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -DFAULT_PATH='"$(abspath io_fault.so)"' \
 	    -DFSCK_PATH='"$(FSCK_PATH)"' \
 	    -DADVFSDB_PATH='"$(ADVFSDB_PATH)"' \

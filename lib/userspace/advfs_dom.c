@@ -25,6 +25,7 @@
 #include "advfs/ods_tru64.h"
 #include "advfs/advfs_errno.h"
 
+#include "advfs5_vol.h"
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
 
@@ -1197,7 +1198,8 @@ vol_tru64(advfs_volume_t *v)
  * changed to version 5 gets a copy of the new superblock first.  The old
  * superblock counts until the new one takes its place, and so does one that
  * mkfs_advfs has written later.  But if its first magic number is damaged,
- * then a copy tells that the volume can be one of version 5.
+ * then a copy tells that the volume can be one of version 5, unless it is
+ * good and has the mark of a change that was not finished.
  */
 static bool
 vol_newer(advfs_volume_t *v)
@@ -1207,7 +1209,7 @@ vol_newer(advfs_volume_t *v)
 	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
 	advfs_domain_root_t dr;
 	const char *what = newer;
-	uint32_t copy;
+	bool unfinished;
 
 	if (vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr, sizeof(dr)) != 0)
 		return false;
@@ -1218,10 +1220,14 @@ vol_newer(advfs_volume_t *v)
 		    offsetof(advfs_domain_root_t, crc32c)))
 			return false;
 	} else if (ADVFS_R32(dr.magic) != ADVFS_MAGIC_V5) {
-		if (vol_read_at(v, (uint64_t)ADVFS_V5_COPY_BLK * ADVFS_PGSZ,
-		    &copy, sizeof(copy)) != 0 ||
-		    ADVFS_R32(copy) != ADVFS_MAGIC_V5)
+		if (!advfs5_vol_is(v->fd, &unfinished)) {
+			if (unfinished)
+				fprintf(stderr, "%s: the change of this volume "
+				    "to version 5 of the format was "
+				    "interrupted, it still has version 4\n",
+				    v->path);
 			return false;
+		}
 		what = "the superblock is damaged, and there is a copy of one "
 		    "of version 5: the volume has version 5 of the format, "
 		    "which these tools do not know, or version 4 and its "
