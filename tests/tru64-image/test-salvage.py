@@ -11,6 +11,7 @@ import os
 import random
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -154,7 +155,13 @@ def good(t, cases, xattrs):
     left = {'special': 4, 'proplists': 4, 'dirtylog': 4}
     for case in cases:
         rc, log = t.salvage(*t.vols(case))
-        if rc != left.get(case[3:], 0):
+        if case == 'v3-sparse':
+            # One file is a hole and nothing else.  Version 3 has no mcell for
+            # its map, so it looks like one that lost it.
+            ok = rc == 4 and log.count('has a size but no blocks') == 1
+        else:
+            ok = rc == left.get(case[3:], 0)
+        if not ok:
             fail(case, 'exit status', rc, log)
         for path in sorted(glob.glob(os.path.join(t.images, case + '.*'))):
             fset, *kind = os.path.basename(path)[len(case) + 1:].split('.')
@@ -219,6 +226,82 @@ def lost_directory(t):
             continue
         compare(t, case, fsets[0], os.path.join(
             t.images, case + '.basic.list'))
+
+
+def cells(data):
+    """Offset of each mcell of a file, and of its records by their type"""
+    for page in range(2 * PG, len(data), PG):
+        for off in range(page + 16, page + 16 + 28 * 292, 292):
+            tag, settag = struct.unpack_from('<I4xI', data, off + 8)
+            recs, o = {}, off + 24
+            while o + 4 <= off + 292:
+                size, kind = struct.unpack_from('<HB', data, o)
+                if kind == 0 or size < 4 or o + size > off + 292:
+                    break
+                recs[kind] = o + 4
+                o += (size + 3) & ~3
+            if tag != 0 and settag != 0 and recs:
+                yield off, recs
+
+
+def cut(data, kind, at_cell):
+    """End the map of the last file at a record: at the mcell that has it, or
+    with False at the start of the chain.  What is left looks complete."""
+    ends = [off if at_cell else recs[kind] + 4 for off, recs in cells(data)
+            if kind in recs]
+    at = [o for o in ends if data[o:o + 4] != bytes(4)][-1]
+    size = 6 if at_cell else 8
+    data[at:at + size] = bytes(size)
+
+
+def short_map(t):
+    """A file that lost a part of its map must not look complete"""
+    path = os.path.join(t.tmp, 'x.img')
+    for case, kind, at_cell, message in (
+            ('v3-extents', 1, False, 'has a size but no blocks'),
+            ('v4-extents', 1, False, 'has lost a part of its map'),
+            ('v3-extents', 6, True, 'has lost a part of its map'),
+            ('v3-extents', 5, True, 'has lost a part of its map'),
+            ('v4-extents', 5, True, 'has lost a part of its map')):
+        with open(t.vols(case)[0], 'rb') as f:
+            data = bytearray(f.read())
+        cut(data, kind, at_cell)
+        with open(path, 'wb') as f:
+            f.write(data)
+        rc, log = t.salvage(path)
+        if rc != 4 or message not in log:
+            fail(case, 'with a cut map (record %d): exit status' % kind, rc,
+                 log)
+
+
+def loop(t):
+    """A chain of attributes that goes in a circle"""
+    path = os.path.join(t.tmp, 'x.img')
+    for case in ('v3-proplists', 'v4-proplists'):
+        with open(t.vols(case)[0], 'rb') as f:
+            data = bytearray(f.read())
+        last = [off for off, recs in cells(data)
+                if 20 in recs and data[off:off + 6] != bytes(6)]
+        # What leads to the next mcell leads from there to itself
+        done = False
+        for off in last:
+            mc, _ = struct.unpack_from('<IH', data, off)
+            for o, _ in cells(data):
+                if (o % PG - 16) // 292 == mc % 32 and struct.unpack_from(
+                        '<I', data, o - o % PG + 12)[0] & 0x7ffffff == (
+                        mc >> 5) and data[o + 8:o + 24] == (
+                        data[off + 8:off + 24]):
+                    data[o:o + 6] = data[off:off + 6]
+                    done = True
+                    break
+            if done:
+                break
+        assert done
+        with open(path, 'wb') as f:
+            f.write(data)
+        rc, log = t.salvage(path)
+        if rc != 4 or 'extended attributes are lost' not in log:
+            fail(case, 'with a circle: exit status', rc, log)
 
 
 def two_domains(t):
@@ -319,6 +402,8 @@ def main(argv):
         good(t, cases, xattrs)
         refused(t)
         lost_directory(t)
+        short_map(t)
+        loop(t)
         two_domains(t)
         damaged(t, [c for c in cases if not c.endswith('volumes')],
                 seed, runs)

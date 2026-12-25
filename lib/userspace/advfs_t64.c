@@ -79,7 +79,11 @@ page_read(const advfs_t64_t *t, const advfs_map_t *map, uint32_t page,
 	    ADVFS_T64_PG_BLKS) * ADVFS_BS_BLKSIZE, buf, ADVFS_PGSZ);
 }
 
-/* An mcell of a file, or with rsvd one of a reserved bitfile */
+/*
+ * An mcell of a file, or with rsvd one of a reserved bitfile.  The header of
+ * its page is not looked at: with a damaged one the mcells can still be good,
+ * and each has the tag that it must have.
+ */
 static int
 cell_read(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *c,
     advfs_mcell_t *mc)
@@ -115,6 +119,26 @@ cell_next(const advfs_mcell_t *mc, advfs_cell_ref_t *c)
 	return c->vd != 0;
 }
 
+/* An mcell from before, to find out that a chain goes in a circle */
+struct loop {
+	advfs_cell_ref_t at;
+	uint32_t	 n, next;
+};
+
+/* True if the chain has come to c before, or is far too long */
+static bool
+in_loop(struct loop *l, const advfs_cell_ref_t *c)
+{
+	if (l->n > 0 && c->vd == l->at.vd && c->page == l->at.page &&
+	    c->cell == l->at.cell)
+		return true;
+	if (l->n == l->next) {
+		l->at = *c;
+		l->next = l->next * 2U + 1U;
+	}
+	return ++l->n > MAX_CHAIN;
+}
+
 /*
  * Look for a record in the chain of a primary mcell, and leave the mcell that
  * has it in *mc.  NULL if there is none, or if the chain is damaged in front
@@ -124,12 +148,13 @@ static const void *
 chain_find(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
     uint32_t type, size_t min, uint32_t *len, advfs_mcell_t *mc, bool *broken)
 {
+	struct loop loop = { { 0, 0, 0 }, 0, 0 };
 	advfs_cell_ref_t c = *prim;
 	uint32_t n, tag = 0;
 	const void *rec;
 
 	*broken = false;
-	for (n = 0; n < MAX_CHAIN; n++) {
+	for (n = 0; !in_loop(&loop, &c); n++) {
 		if (cell_read(t, rsvd, &c, mc) != ADVFS_E_OK)
 			break;
 		if (n == 0)
@@ -283,6 +308,18 @@ sort:
 }
 
 /*
+ * Every record ends with an entry for its end, so a map that lacks its last
+ * mcells looks complete.  But the first record has the number of mcells.
+ */
+static void
+map_short(advfs_map_t *map)
+{
+	if (map->err == ADVFS_MAP_OK)
+		(void)map_fail(map, ADVFS_MAP_CHAIN, "has lost a part of its "
+		    "map");
+}
+
+/*
  * Load the extent map of the file with this primary mcell.  The runs up to an
  * error are kept.  Only fails without memory; see map->err for the rest.
  *
@@ -300,7 +337,9 @@ map_load(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 	advfs_map_t *st = NULL, *cur = NULL, *p;
 	advfs_cell_ref_t c;
 	advfs_mcell_t mc;
-	uint32_t i, n, len, seg, tag, nst = 0;
+	struct loop loop = { { 0, 0, 0 }, 0, 0 };
+	uint32_t n, len, seg, tag, nst = 0, i;
+	uint32_t want = 0, have = 0;	/* mcells of the map, or the stripe */
 	bool stripe, broken;
 	int rc = ADVFS_E_OK;
 
@@ -330,12 +369,14 @@ map_load(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 		else
 			rc = extents_add(t, map, prim->vd, xr->firstXtnt.bsXA,
 			    n);
+		want = rsvd ? 0 : ADVFS_R16(xr->firstXtnt.mcellCnt);
+		have = 1;
 	}
 	c.vd = ADVFS_R32(xr->chainVdIndex);
 	c.page = xr->chainMCId.page;
 	c.cell = xr->chainMCId.cell;
-	for (i = 0; rc == ADVFS_E_OK && c.vd != 0; i++) {
-		if (i == MAX_CHAIN || cell_read(t, rsvd, &c, &mc) !=
+	while (rc == ADVFS_E_OK && c.vd != 0) {
+		if (in_loop(&loop, &c) || cell_read(t, rsvd, &c, &mc) !=
 		    ADVFS_E_OK || mc.tag.num != tag) {
 			rc = map_fail(map, ADVFS_MAP_CHAIN,
 			    "has lost a part of its map");
@@ -347,6 +388,10 @@ map_load(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 			x = sr->bsXA;
 			n = ADVFS_R16(sr->xCnt);
 			len -= (uint32_t)offsetof(advfs_t64_shadow_t, bsXA);
+			if (cur != NULL && have < want)
+				map_short(cur);
+			want = ADVFS_R16(sr->mcellCnt);
+			have = 1;
 			cur = map;
 			if (stripe) {
 				if (nst == ADVFS_MAX_VDI) {
@@ -371,6 +416,7 @@ map_load(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 				    "has lost a part of its map");
 				break;
 			}
+			have++;
 			x = er->bsXA;
 			n = ADVFS_R16(er->xCnt);
 			len -= (uint32_t)offsetof(advfs_xtra_xt_t, bsXA);
@@ -385,6 +431,8 @@ map_load(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 			rc = ADVFS_E_OK;
 		(void)cell_next(&mc, &c);
 	}
+	if (rc == ADVFS_E_OK && cur != NULL && have < want)
+		map_short(cur);
 	if (stripe && map->err == ADVFS_MAP_OK && rc == ADVFS_E_OK)
 		rc = stripes_join(t, map, st, nst, seg);
 	else if (stripe && map->err != ADVFS_MAP_OK)
@@ -807,6 +855,14 @@ file_load(advfs_t64_set_t *s, advfs_file_t *f)
 		rc = map_merge(&f->map, NULL, 0);
 	if (rc == ADVFS_E_OK && f->has_attr)
 		rc = frag_add(&f->map, &st);
+	/* Version 3 has the number of mcells only in the first one of the map,
+	 * and here not even that is found */
+	if (rc == ADVFS_E_OK && t->version < ADVFS_T64_RBMT_VERSION &&
+	    f->map.err == ADVFS_MAP_OK && f->map.npages == 0 && f->has_attr &&
+	    f->attr.size > 0 && ((f->attr.mode & S_IFMT) == S_IFREG ||
+	    (f->attr.mode & S_IFMT) == S_IFDIR))
+		(void)map_fail(&f->map, ADVFS_MAP_CHAIN, "has a size but no "
+		    "blocks: its map is lost, or it is one large hole");
 	if (rc != ADVFS_E_OK)
 		advfs_map_free(&f->map);
 	return rc;
@@ -1087,7 +1143,8 @@ struct pl {
 	const advfs_t64_t *t;
 	advfs_cell_ref_t c;
 	advfs_mcell_t	 mc;
-	uint32_t	 tag, ncell;
+	uint32_t	 tag;
+	struct loop	 loop;
 	uint32_t	 off;		/* of the next record in mc */
 	const char	*why;		/* the chain is damaged */
 	const uint8_t	*data;		/* what is left of the entry in mc */
@@ -1125,7 +1182,7 @@ pl_rec(struct pl *p)
 		}
 		if (!cell_next(&p->mc, &p->c))
 			return NULL;
-		if (++p->ncell == MAX_CHAIN || cell_read(p->t, false, &p->c,
+		if (in_loop(&p->loop, &p->c) || cell_read(p->t, false, &p->c,
 		    &p->mc) != ADVFS_E_OK || p->mc.tag.num != p->tag) {
 			p->why = "the chain of mcells is damaged";
 			memset(&p->mc, 0, sizeof(p->mc));
@@ -1218,8 +1275,13 @@ pl_entry(struct pl *p, const uint8_t *rec, advfs_prop_t *e)
 	e->value = malloc(vlen + 1U);
 	if (e->value == NULL)
 		return ADVFS_E_NOMEM;
-	if (!pl_copy(p, num, e->value, vlen))
+	if (!pl_copy(p, num, e->value, vlen)) {
 		e->bad = "has lost a part of its value";
+		/* The next ones can have the same wrong length */
+		free(e->value);
+		e->value = NULL;
+		e->valuelen = 0;
+	}
 	return ADVFS_E_OK;
 }
 
