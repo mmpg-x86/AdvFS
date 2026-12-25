@@ -123,6 +123,13 @@ main(void)
 			printf("FAIL: wrong after error %d\n", fail_at);
 			nfail++;
 		}
+		/* After a failed read everything can be wrong */
+		if (advfs_dom_nio(&dom) > 0 &&
+		    advfs_dom_commit(&dom) == ADVFS_E_OK) {
+			printf("FAIL: a commit after a read error\n");
+			nfail++;
+		}
+		dom.vol[0].nio = 0;
 		if (advfs_dom_commit(&dom) != ADVFS_E_OK || !right(&dom)) {
 			printf("FAIL: wrong after a retry of %d\n", fail_at);
 			nfail++;

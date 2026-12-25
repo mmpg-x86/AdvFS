@@ -102,6 +102,7 @@ typedef struct advfs_volume {
 	uint32_t	 dev_pgs;	/* pages of the device */
 	uint32_t	 pgs;		/* pages of the volume that exist */
 	uint32_t	 vd_blk_cnt;	/* size that is on the volume, 0: none */
+	uint32_t	 nio;		/* reads that failed */
 	advfs_map_t	 rsv[ADVFS_NRSV];
 	struct advfs_ovl **ovl;		/* changed pages, hashed by block */
 } advfs_volume_t;
@@ -203,7 +204,14 @@ int  advfs_dom_write(advfs_dom_t *dom, uint32_t vd, uint32_t blk,
  * disk, even if it was changed as a page of something else. */
 int  advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst,
     bool disk);
+/*
+ * Write the changes.  Nothing is written if a read has failed since the
+ * domain was opened, even if it worked later: what was decided without that
+ * page can be wrong.  Nor if a loop device uses an image by now.
+ */
 int  advfs_dom_commit(advfs_dom_t *dom);
+/* The number of reads that failed */
+uint32_t advfs_dom_nio(const advfs_dom_t *dom);
 void advfs_dom_discard(advfs_dom_t *dom);
 /*
  * Remember the changes from here on, to keep or to undo them together.

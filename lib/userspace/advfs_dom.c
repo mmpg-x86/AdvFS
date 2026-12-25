@@ -182,10 +182,29 @@ advfs_dom_undo(advfs_dom_t *dom)
 }
 
 static int
+vol_read_at(advfs_volume_t *v, uint64_t off, void *buf, size_t len)
+{
+	int rc = v->io.read(v->io.ctx, off, buf, len);
+
+	if (rc != ADVFS_E_OK && v->nio < UINT32_MAX)
+		v->nio++;
+	return rc;
+}
+
+static int
 vol_read_raw(advfs_volume_t *v, uint32_t blk, void *buf)
 {
-	return v->io.read(v->io.ctx, (uint64_t)blk * ADVFS_PGSZ, buf,
-	    ADVFS_PGSZ);
+	return vol_read_at(v, (uint64_t)blk * ADVFS_PGSZ, buf, ADVFS_PGSZ);
+}
+
+uint32_t
+advfs_dom_nio(const advfs_dom_t *dom)
+{
+	uint32_t i, n = 0;
+
+	for (i = 0; i < dom->nvol; i++)
+		n += dom->vol[i].nio;
+	return n;
 }
 
 /* With the changes that are not written yet */
@@ -315,6 +334,24 @@ in_log(const advfs_volume_t *v, uint32_t blk)
 	return false;
 }
 
+/* Whether an image was given to a loop device after it was opened */
+static bool
+now_in_use(const advfs_dom_t *dom)
+{
+	struct stat st;
+	uint32_t i;
+
+	for (i = 0; i < dom->nvol; i++) {
+		if (dom->vol[i].is_blk || fstat(dom->vol[i].fd, &st) != 0 ||
+		    !advfs_image_in_use(&st))
+			continue;
+		fprintf(stderr, "%s: the image is in use by a loop device\n",
+		    dom->vol[i].path);
+		return true;
+	}
+	return false;
+}
+
 /*
  * Write the changes: first the copies, because a later write can change the
  * page they are made from, then everything else but the journal, and that
@@ -332,7 +369,7 @@ advfs_dom_commit(advfs_dom_t *dom)
 
 	if (dom->nchanged == 0)
 		return ADVFS_E_OK;
-	if (!dom->rw)
+	if (!dom->rw || advfs_dom_nio(dom) > 0 || now_in_use(dom))
 		return ADVFS_E_IO;
 	advfs_dom_keep(dom);		/* there is no way back from here */
 
@@ -758,19 +795,19 @@ advfs_fd_lock(int fd, const char *path)
  * domain.  So it only counts without a superblock of ours, and without the
  * volume attributes that fsck can repair one from. */
 static bool
-vol_tru64(const advfs_volume_t *v)
+vol_tru64(advfs_volume_t *v)
 {
 	advfs_bmt_page_t pg;
 	uint32_t old, our, dr;
 	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
 
-	return v->io.read(v->io.ctx, ADVFS_TRU64_MAGIC_OFF, &old,
+	return vol_read_at(v, ADVFS_TRU64_MAGIC_OFF, &old,
 	    sizeof(old)) == 0 && ADVFS_R32(old) == MSFS_MAGIC &&
-	    v->io.read(v->io.ctx, sb + MSFS_MAGIC_OFFSET, &our,
+	    vol_read_at(v, sb + MSFS_MAGIC_OFFSET, &our,
 	    sizeof(our)) == 0 && ADVFS_R32(our) != MSFS_MAGIC &&
-	    v->io.read(v->io.ctx, sb + ADVFS_DOMAIN_ROOT_OFF, &dr,
+	    vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr,
 	    sizeof(dr)) == 0 && ADVFS_R32(dr) != MSFS_MAGIC &&
-	    v->io.read(v->io.ctx, (uint64_t)MSFS_RESERVED_BLKS * ADVFS_PGSZ,
+	    vol_read_at(v, (uint64_t)MSFS_RESERVED_BLKS * ADVFS_PGSZ,
 	    &pg, sizeof(pg)) == 0 &&
 	    (advfs_bmt_page_validate(&pg) != ADVFS_E_OK ||
 	    advfs_rec_find(&pg.bsMCA[ADVFS_RBMT_ATTR_CELL], ADVFS_BSR_VD_ATTR,
