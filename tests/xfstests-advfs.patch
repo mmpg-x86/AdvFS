@@ -1,15 +1,15 @@
 --- a/common/defrag
 +++ b/common/defrag
-@@ -35,6 +35,9 @@
+@@ -34,6 +34,9 @@
+ 	;;
      btrfs)
  	DEFRAG_PROG="$BTRFS_UTIL_PROG filesystem defragment"
- 	;;
++	;;
 +    advfs)
 +	DEFRAG_PROG=/opt/advfs/defrag_advfs
-+	;;
+ 	;;
      *)
          _notrun "defragmentation not supported for fstype \"$FSTYP\""
- 	;;
 --- a/common/log
 +++ b/common/log
 @@ -265,6 +265,11 @@
@@ -24,15 +24,15 @@
      *)
          ;;
      esac
-@@ -536,6 +541,8 @@
+@@ -535,6 +540,8 @@
+ 	if [ -z "$DUMPE2FS_PROG" ]; then
  		_notrun "This test requires dumpe2fs utility."
  	fi
- 	;;
-+    advfs)
 +	;;
++    advfs)
+ 	;;
      *)
          _notrun "$FSTYP does not support log state probing."
-         ;;
 @@ -590,6 +597,24 @@
      echo "  /dev/null     data=ordered,journal_checksum"
  }
@@ -58,16 +58,16 @@
  _get_log_configs()
  {
      case "$FSTYP" in
-@@ -602,6 +627,9 @@
+@@ -601,6 +626,9 @@
+         ;;
      ext4)
          _ext4_log_config
-         ;;
++        ;;
 +    advfs)
 +        _advfs_log_config
-+        ;;
+         ;;
      *)
          _notrun "$FSTYP does not support log configs."
-         ;;
 --- a/common/quota
 +++ b/common/quota
 @@ -12,7 +12,7 @@
@@ -96,15 +96,31 @@
  		OPTS=`echo $OPTS | sed -e 's/prjquota//g'`
  	fi
  	# Ensure we have the given quota option - duplicates are fine
-@@ -335,7 +336,7 @@
+@@ -335,6 +336,12 @@
  
  	VFS_QUOTA=0
  	case $FSTYP in
--	ext2|ext3|ext4|gfs2|bcachefs)
-+	ext2|ext3|ext4|gfs2|bcachefs|advfs)
++	advfs)
++		VFS_QUOTA=1
++		# Version 5 has no use without quotas, and counts by itself
++		grep -q v5 /opt/advfs/format 2>/dev/null && VFS_QUOTA=5 ||
++			quotaon -f -u -g $SCRATCH_MNT 2>/dev/null
++		;;
+ 	ext2|ext3|ext4|gfs2|bcachefs)
  		VFS_QUOTA=1
  		quotaon -f -u -g $SCRATCH_MNT 2>/dev/null
- 		;;
+@@ -359,7 +366,10 @@
+ 		sort >$tmp.user.orig
+ 	repquota -g -n $SCRATCH_MNT  | grep -v "^#0" | _filter_scratch |
+ 		sort >$tmp.group.orig
+-	if [ $VFS_QUOTA -eq 1 ]; then
++	if [ $VFS_QUOTA -eq 5 ]; then
++		quotaoff -u -g $SCRATCH_MNT
++		quotaon -u -g $SCRATCH_MNT
++	elif [ $VFS_QUOTA -eq 1 ]; then
+ 		quotacheck -u -g $SCRATCH_MNT 2>/dev/null
+ 	else
+ 		# use XFS method to force quotacheck
 --- a/common/rc
 +++ b/common/rc
 @@ -1425,6 +1425,9 @@
@@ -159,16 +175,16 @@
  	_notrun "Requires support for > 1000 xattrs"
 --- a/tests/generic/746
 +++ b/tests/generic/746
-@@ -31,6 +31,9 @@
+@@ -30,6 +30,9 @@
+ 	_require_dumpe2fs
  	;;
  xfs)
- 	;;
++	;;
 +advfs)
 +	_require_xfs_io_command "fsmap"
-+	;;
+ 	;;
  *)
  	_notrun "Requires fs-specific way to check discard ranges"
- esac
 @@ -85,6 +88,10 @@
  		 $AWK_PROG -v spb=$sectors_per_block -v agsize=$agsize \
  		'{ print spb * ($1 * agsize + $2), spb * ($1 * agsize + $2 + $3) - 1 }'
@@ -194,13 +210,55 @@
      *)
          _notrun "$FSTYP does not support atomic writes"
          ;;
-@@ -53,6 +58,9 @@
+@@ -52,6 +57,9 @@
+         ;;
      "ext4")
          mkfs_opts="-b $bsize"
-         ;;
++        ;;
 +    "advfs")
 +        mkfs_opts=
-+        ;;
+         ;;
      *)
          _notrun "$FSTYP does not support atomic writes"
-         ;;
+--- a/tests/generic/050
++++ b/tests/generic/050
+@@ -45,6 +45,9 @@
+ 	#
+ 	# So for this test case, btrfs will not get any dirty log tree thus
+ 	# it can be treated as "nojournal".
++	features="nojournal"
++elif [ "$FSTYP" = "advfs" ] && grep -q v5 /opt/advfs/format 2>/dev/null; then
++	# Version 5 has what it replays only in memory while it is read-only
+ 	features="nojournal"
+ elif [ "$FSTYP" = "f2fs" ]; then
+ 	# F2FS uses a checkpoint mechanism for metadata consistency rather than a
+--- a/tests/generic/791
++++ b/tests/generic/791
+@@ -151,11 +151,11 @@
+ 
+ # See if directio writes pick it up
+ echo "Try directio write"
+-$XFS_IO_PROG -d -c "pwrite -S 0x58 0 $((4 * file_blksz))" -c fsync $victim >> $seqres.full
++$XFS_IO_PROG -d -c "pwrite -b $((4 * file_blksz)) -S 0x58 0 $((4 * file_blksz))" -c fsync $victim >> $seqres.full
+ 
+ # See if buffered writes pick it up
+ echo "Try buffered write"
+-$XFS_IO_PROG -c "pwrite -S 0x58 0 $((4 * file_blksz))" -c fsync $victim >> $seqres.full
++$XFS_IO_PROG -c "pwrite -b $((4 * file_blksz)) -S 0x58 0 $((4 * file_blksz))" -c fsync $victim >> $seqres.full
+ 
+ # Now mark the bad range good so that unmount won't fail due to IO errors.
+ echo "Fix device"
+@@ -197,11 +197,11 @@
+ 
+ # See if directio writes pick it up
+ echo "Try directio write again"
+-$XFS_IO_PROG -d -c "pwrite -S 0x58 0 $((4 * file_blksz))" -c fsync $victim >> $seqres.full
++$XFS_IO_PROG -d -c "pwrite -b $((4 * file_blksz)) -S 0x58 0 $((4 * file_blksz))" -c fsync $victim >> $seqres.full
+ 
+ # See if buffered writes pick it up
+ echo "Try buffered write again"
+-$XFS_IO_PROG -c "pwrite -S 0x58 0 $((4 * file_blksz))" -c fsync $victim >> $seqres.full
++$XFS_IO_PROG -c "pwrite -b $((4 * file_blksz)) -S 0x58 0 $((4 * file_blksz))" -c fsync $victim >> $seqres.full
+ 
+ # Unmount fs and kill fsnotify, then wait for it to finish
+ echo "Kill fsnotify again"
