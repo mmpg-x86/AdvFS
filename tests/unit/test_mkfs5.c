@@ -1979,6 +1979,75 @@ plain(int line)
 	return rc;
 }
 
+/* Text with a right checksum in a place of block blk that is not used, at byte
+ * off behind its header.  A copy with other names does not have it. */
+static void
+spare_text(int line, uint64_t blk, uint32_t off)
+{
+	char copy[64], args[80];
+	uint8_t *p = get(blk);
+
+	/* Not more than the smallest field has */
+	memcpy(p + off, "S3cr", 4);
+	put(blk, p);
+	if (blk == cells + 1U)
+		put(ADVFS_R64(hdr.meta_copy), p);
+	snprintf(copy, sizeof(copy), "%s.dump", path);
+	snprintf(args, sizeof(args), "metadump %s", copy);
+	(void)run(ADVFSDB_PATH, "", args);
+	if (has(copy, "S3cr", 4)) {
+		printf("FAIL: line %d: blocks of %u: the copy has text of "
+		    "block %" PRIu64 "\n", line, bs, blk);
+		nfail++;
+	}
+	CHECK(check_at(copy) == ADVFS_E_OK);
+	(void)unlink(copy);
+}
+
+static void
+spares(void)
+{
+	const uint32_t cell = 2U * (uint32_t)sizeof(advfs5_cell_t);
+	const uint32_t end = bs - (uint32_t)sizeof(advfs5_blk_t) - 8U;
+	uint8_t *mem = calloc(1, (size_t)(64U + NEW_BLKS + 1U) * bs);
+	const struct { uint64_t blk; uint32_t off; } at[] = {
+		{ new + B_TREE, 36 },		/* in its header */
+		{ new + B_TREE, end },
+		{ new + B_LEAF, end },
+		{ files + 1U, 20U * 16U + 12U },
+		{ files + 1U, 12 },
+		{ root, 4 },
+		{ summary, 5 },
+		{ summary, end },
+		{ summary + 1U, end },
+		{ bitmap + nblk / advfs5_group_blks(bs), end },
+		{ cells + 2U, 33 },
+		{ cells + 2U, cell + 34U },
+		{ cells + 2U, cell + 40U + 8U + 130U },	/* of the file */
+		{ cells + 1U, ADVFS5_FIXED_VOLUME * 496U + 40U + 8U + 30U },
+		{ cells + 1U, ADVFS5_FIXED_FS * 496U + 40U + 8U + 90U },
+		{ cells + 1U, 7U * 496U + 100U },
+	};
+	advfs5_hdr_t h = hdr;
+	uint32_t i;
+
+	CHECK(mem != NULL);
+	if (mem == NULL)
+		return;
+	keep(mem, false);
+	for (i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+		spare_text(__LINE__, at[i].blk, at[i].off);
+		keep(mem, true);
+	}
+	memcpy(h.spare3 + 8, "S3cr", 4);
+	put_hdrs(&h, true);
+	spare_text(__LINE__, root, 4);
+	put_hdrs(&hdr, true);
+	keep(mem, true);
+	good(__LINE__);
+	free(mem);
+}
+
 static void
 secrets(void)
 {
@@ -3258,6 +3327,7 @@ main(void)
 		show();
 		fsck();
 		secrets();
+		spares();
 		space();
 		log_tiny("order");
 		leaked();

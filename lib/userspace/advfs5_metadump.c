@@ -87,6 +87,60 @@ attribute(const struct md5 *md, uint8_t *p, uint32_t len)
 	a->crc32c = ADVFS_W32(crc_of_zeros(ADVFS_R32(a->value_len)));
 }
 
+/* Fields that nobody reads yet, in a record with the length that its type has */
+static void
+spares(uint32_t type, uint8_t *p, uint32_t len)
+{
+	advfs5_file_t *f = (void *)p;
+	advfs5_volume_t *v = (void *)p;
+	advfs5_fs_t *fs = (void *)p;
+	advfs5_vol_t *e;
+	uint32_t i;
+
+	switch (type) {
+	case ADVFS5_CR_FILE:
+		f->spare1 = 0;
+		memset(f->spare2, 0, sizeof(f->spare2));
+		break;
+	case ADVFS5_CR_ROOT:
+		memset(((advfs5_root_t *)(void *)p)->spare, 0,
+		    sizeof(((advfs5_root_t *)NULL)->spare));
+		break;
+	case ADVFS5_CR_DATA:
+	case ADVFS5_CR_ATTR_MORE:
+		((advfs5_part_t *)(void *)p)->spare = 0;
+		break;
+	case ADVFS5_CR_ATTR:
+		((advfs5_attr_t *)(void *)p)->spare = 0;
+		break;
+	case ADVFS5_CR_FILESET:
+		((advfs5_fileset_t *)(void *)p)->spare = 0;
+		break;
+	case ADVFS5_CR_VOLUME:
+		v->spare1 = 0;
+		memset(v->spare2, 0, sizeof(v->spare2));
+		break;
+	case ADVFS5_CR_FS:
+		fs->spare1 = 0;
+		memset(fs->spare2, 0, sizeof(fs->spare2));
+		break;
+	case ADVFS5_CR_VOLS:
+		((advfs5_vols_t *)(void *)p)->spare = 0;
+		e = (void *)(p + sizeof(advfs5_vols_t));
+		for (i = 0; i < (len - sizeof(advfs5_vols_t)) / sizeof(*e);
+		    i++) {
+			e[i].spare1 = 0;
+			memset(e[i].spare2, 0, sizeof(e[i].spare2));
+		}
+		break;
+	case ADVFS5_CR_RESERVED:
+		memset(p, 0, len);
+		break;
+	default:
+		break;
+	}
+}
+
 /* more: a list of blocks goes on here.  False if something in the cell is not
  * known, as that can be a name. */
 static bool
@@ -96,12 +150,19 @@ cell(const struct md5 *md, advfs5_cell_t *c, bool more)
 	uint32_t len, end = 0;
 	uint8_t *p;
 
-	while (c->kind != ADVFS5_CELL_FREE &&
-	    (r = advfs5_cellrec_next(c, r)) != NULL) {
+	if (c->kind == ADVFS5_CELL_FREE) {
+		memset(c, 0, sizeof(*c));
+		return true;
+	}
+	memset(c->spare, 0, sizeof(c->spare));
+	while ((r = advfs5_cellrec_next(c, r)) != NULL) {
 		if (!advfs5_cellrec_known(r))
 			return false;
 		p = c->recs + ((const uint8_t *)(r + 1) - c->recs);
+		memset(((advfs5_cellrec_t *)(void *)p - 1)->spare, 0,
+		    sizeof(r->spare));
 		len = ADVFS_R16(r->len) - (uint32_t)sizeof(*r);
+		spares(ADVFS_R16(r->type), p, len);
 		end = (uint32_t)(p - c->recs) + len;
 		memset(p + len, 0, ((end + 7U) & ~7U) - end);
 		end = (end + 7U) & ~7U;
@@ -168,10 +229,12 @@ folder(const struct md5 *md)
 	const enum advfs5_folder_state state = advfs5_folder_check(md->buf,
 	    size, &(uint32_t){ 0 });
 	const advfs5_dirent_t *e = NULL;
+	advfs5_folder_t *h = (void *)(md->buf + sizeof(advfs5_blk_t));
 	uint8_t *p;
 
 	if (state != ADVFS5_FOLDER_OK && state != ADVFS5_FOLDER_LARGEST)
 		return false;
+	memset(h->spare, 0, sizeof(h->spare));
 	while ((e = advfs5_dirent_next(md->buf, size, e)) != NULL) {
 		p = md->buf + ((const uint8_t *)(e + 1) - md->buf);
 		advfs_scramble(md->key, p, e->name_len);
@@ -181,12 +244,115 @@ folder(const struct md5 *md)
 	return true;
 }
 
+/* n entries, of size bytes each, are used in the block at the byte from */
+static void
+clear_from(struct md5 *md, uint64_t from, uint64_t n, uint32_t size)
+{
+	const uint32_t max = md->fs.blk_size;
+
+	if (from < max && n < (max - from) / size)
+		memset(md->buf + from + n * size, 0, max - from - n * size);
+}
+
+/* What is behind the last block of the volume counts as used */
+static void
+bitmap(struct md5 *md, uint64_t pos)
+{
+	const uint32_t vd = (uint32_t)(ADVFS_R64(((const advfs5_blk_t *)
+	    (const void *)md->buf)->file) / 256U);
+	const uint32_t bits = advfs5_group_blks(md->fs.blk_size);
+	uint8_t *p = md->buf + sizeof(advfs5_blk_t);
+	uint64_t nblk, i;
+
+	if (vd > ADVFS5_MAX_VD || md->fs.vol[vd] == NULL)
+		return;
+	nblk = md->fs.vol[vd]->nblk;
+	for (i = pos > nblk / bits ? 0 : pos < nblk / bits ? bits :
+	    nblk % bits; i < bits; i++)
+		p[i / 8U] |= (uint8_t)(1U << i % 8U);
+}
+
+static void
+summary(struct md5 *md, uint64_t pos)
+{
+	const uint32_t size = md->fs.blk_size;
+	const uint32_t vd = (uint32_t)(ADVFS_R64(((const advfs5_blk_t *)
+	    (const void *)md->buf)->file) / 256U);
+	advfs5_summary_t *h = (void *)(md->buf + sizeof(advfs5_blk_t));
+	const uint32_t bits = advfs5_group_blks(size);
+	uint32_t l = 0, len = sizeof(advfs5_area_t), per;
+	uint64_t n;
+
+	if (pos < ADVFS5_SUM_BLK(0)) {
+		memset(h->spare, 0, sizeof(h->spare));
+		clear_from(md, sizeof(advfs5_blk_t), 1, sizeof(*h));
+		return;
+	}
+	if (vd > ADVFS5_MAX_VD || md->fs.vol[vd] == NULL)
+		return;
+	/* The entries of the level, and then those before this block */
+	n = (md->fs.vol[vd]->nblk + bits - 1U) / bits;
+	for (; l < (pos >> 32) - 1U && n > 1U; l++) {
+		per = advfs5_per_blk(size, len);
+		n = (n + per - 1U) / per;
+		len = sizeof(advfs5_areas_t);
+	}
+	per = advfs5_per_blk(size, len);
+	pos = (pos & UINT32_MAX) * per;
+	clear_from(md, sizeof(advfs5_blk_t), n > pos ? n - pos : 0, len);
+}
+
+/* Blocks with numbers only: their spare fields, and what follows them */
+static void
+numbers(struct md5 *md)
+{
+	const uint32_t size = md->fs.blk_size;
+	advfs5_blk_t *b = (void *)md->buf;
+	uint8_t *p = md->buf + sizeof(*b);
+	const uint64_t pos = ADVFS_R64(b->pos);
+	advfs5_tree_t *t = (void *)p;
+	advfs5_filenum_t *f = (void *)p;
+	advfs5_work_t *w = (void *)p;
+	uint32_t i, n;
+
+	switch (ADVFS_R32(b->magic)) {
+	case ADVFS5_BLK_TREE:
+		memset(t->spare, 0, sizeof(t->spare));
+		clear_from(md, sizeof(*b) + sizeof(*t), ADVFS_R32(t->count),
+		    sizeof(advfs5_extent_t));
+		break;
+	case ADVFS5_BLK_FILES:
+		n = advfs5_per_blk(size, sizeof(*f));
+		for (i = 0; i < n; i++)
+			f[i].spare = 0;
+		clear_from(md, sizeof(*b), n, sizeof(*f));
+		break;
+	case ADVFS5_BLK_WORK:
+		n = advfs5_per_blk(size, sizeof(*w));
+		for (i = 0; i < n; i++) {
+			w[i].spare = 0;
+			if (w[i].file == 0)
+				memset(&w[i], 0, sizeof(w[i]));
+		}
+		clear_from(md, sizeof(*b), n, sizeof(*w));
+		break;
+	case ADVFS5_BLK_BITMAP:
+		bitmap(md, pos);
+		break;
+	case ADVFS5_BLK_SUMMARY:
+		summary(md, pos);
+		break;
+	default:
+		break;			/* bits, or quotas */
+	}
+}
+
 /* The block in md->buf.  False if it has to be left out. */
 static bool
 scramble_blk(struct md5 *md, uint32_t vd, uint64_t blk)
 {
 	const uint32_t size = md->fs.blk_size;
-	const advfs5_blk_t *b = (const void *)md->buf;
+	advfs5_blk_t *b = (void *)md->buf;
 	bool ok = true;
 
 	if (advfs5_blk_check(md->buf, size, md->fs.vol[vd]->h->meta_uuid,
@@ -206,11 +372,14 @@ scramble_blk(struct md5 *md, uint32_t vd, uint64_t blk)
 	case ADVFS5_BLK_SUMMARY:
 	case ADVFS5_BLK_WORK:
 	case ADVFS5_BLK_QUOTA:
-		break;			/* only numbers */
+		numbers(md);
+		break;
 	default:
 		ok = false;
 	}
 	/* The log starts again, so no block may name a segment of the old */
+	b->spare1 = 0;
+	memset(b->spare2, 0, sizeof(b->spare2));
 	if (ok)
 		advfs5_blk_seal(md->buf, size, 0);
 	return ok;
@@ -254,6 +423,7 @@ static bool
 put_headers(struct md5 *md, const advfs5_dev_t *v, int fd)
 {
 	const advfs5_copy_t *c;
+	advfs5_hdr_t h;
 	uint32_t i;
 
 	for (i = 0; i < ADVFS5_COPIES; i++) {
@@ -275,7 +445,14 @@ put_headers(struct md5 *md, const advfs5_dev_t *v, int fd)
 			continue;
 		}
 		/* What follows it can be anything */
-		if (!put(fd, c->pos, &c->h, sizeof(c->h)))
+		h = c->h;
+		if (md->scramble) {
+			h.spare1 = 0;
+			memset(h.spare2, 0, sizeof(h.spare2));
+			memset(h.spare3, 0, sizeof(h.spare3));
+			advfs5_hdr_seal(&h);
+		}
+		if (!put(fd, c->pos, &h, sizeof(h)))
 			return false;
 	}
 	return true;
