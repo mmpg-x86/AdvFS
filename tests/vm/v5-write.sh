@@ -370,6 +370,46 @@ P
 	dmesg -C
 }
 
+# rename() that leaves a device 0:0 with the old name, as overlayfs needs it
+whiteouts() {	# block size
+	mkfs $1
+	mnt rw || { fail "whiteouts $1: no mount"; return; }
+	python3 - $M <<'P' || fail "whiteouts $1"
+import ctypes, os, stat, sys
+libc = ctypes.CDLL(None, use_errno=True)
+m = sys.argv[1]
+def whiteout(a, b):
+    if libc.renameat2(-100, a.encode(), -100, b.encode(), 4):
+        sys.exit(f"{a}: {os.strerror(ctypes.get_errno())}")
+    st = os.lstat(a)
+    assert stat.S_ISCHR(st.st_mode) and not st.st_rdev and st.st_nlink == 1
+os.mkdir(f"{m}/d"); os.mkdir(f"{m}/e")
+for i in range(300):
+    with open(f"{m}/d/{i}", "w") as f:
+        f.write(f"{i}")
+for i in range(300):
+    to = [f"{m}/d/new{i}", f"{m}/e/new{i}", f"{m}/d/{i + 1}"][i % 3]
+    ino = os.stat(f"{m}/d/{i}").st_ino
+    if i % 3 != 2 or i == 299:
+        to = to if i != 299 else f"{m}/e/last"
+    whiteout(f"{m}/d/{i}", to)
+    assert os.stat(to).st_ino == ino
+    if i % 3 == 2 and i != 299:     # a file is there again for the next one
+        assert open(to).read() == f"{i}"
+os.mkdir(f"{m}/d/sub")
+whiteout(f"{m}/d/sub", f"{m}/e/sub")
+assert os.stat(f"{m}/d").st_nlink == 2 and os.stat(f"{m}/e").st_nlink == 3
+P
+	a=$(ls -lR --time-style=+ $M | sha256sum)
+	umount $M
+	check "whiteouts $1"
+	mnt rw && [ "$a" = "$(ls -lR --time-style=+ $M | sha256sum)" ] ||
+	    fail "whiteouts $1: other files"
+	rm -rf $M/d $M/e || fail "whiteouts $1: not deleted"
+	umount $M
+	check "whiteouts $1, deleted"
+}
+
 # A read-only mount gets writable for the first time, after a crash, while others
 # read what was only in the journal
 later() {	# block size
@@ -594,6 +634,7 @@ for bs in 4 16 64; do
 	later $bs
 	moved $bs 1
 	moved $bs 3
+	whiteouts $bs
 	large $bs
 	full $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do

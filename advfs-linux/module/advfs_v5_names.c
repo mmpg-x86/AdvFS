@@ -438,10 +438,16 @@ static int work_remove(struct v5_txn *t, struct inode *inode, uint64_t index)
 /* Create                                                             */
 /* ------------------------------------------------------------------ */
 
+struct names;
+static int rename_whiteout(struct v5_txn *t, struct names *a,
+    struct inode *whiteout);
+static void names_done(void *arg);
+
 struct create {
 	struct inode		*inode;		/* not hashed before the end */
 	struct inode		*dir;
 	const struct qstr	*name;		/* NULL for one without */
+	struct names		*rename;	/* it gets the old name */
 	const char		*link;		/* target */
 	uint32_t		link_len;
 	struct v5_rec		dir_rec, rec;
@@ -540,7 +546,10 @@ static int create_txn(struct v5_txn *t, void *arg)
 		return -EIO;
 	if (advfs_v5_txn_count(t, inode, 1, 0))
 		return -EIO;
-	if (a->name) {
+	if (a->rename) {
+		if (rename_whiteout(t, a->rename, inode))
+			return -EIO;
+	} else if (a->name) {
 		if (!advfs_v5_rec_get(t, &a->dir_rec, dir) ||
 		    name_add(t, &a->dir_rec, a->name, inode))
 			return -EIO;
@@ -559,7 +568,10 @@ static void create_done(void *arg)
 {
 	struct create *a = arg;
 
-	advfs_v5_rec_done(&a->dir_rec);
+	if (a->rename)
+		names_done(a->rename);
+	else
+		advfs_v5_rec_done(&a->dir_rec);
 	V5_I(a->inode)->set->files++;
 }
 
@@ -587,7 +599,8 @@ static int first_attrs(struct create *a, struct posix_acl *def,
 }
 
 static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
-    const struct qstr *name, umode_t mode, dev_t rdev, const char *link)
+    const struct qstr *name, umode_t mode, dev_t rdev, const char *link,
+    struct names *rename)
 {
 	struct create *a;
 	struct super_block *sb = dir->i_sb;
@@ -631,6 +644,7 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 	a->inode = inode;
 	a->dir = dir;
 	a->name = name;
+	a->rename = rename;
 	if (link) {
 		a->link = link;
 		a->link_len = strlen(link);
@@ -688,7 +702,7 @@ static int create_named(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode, dev_t rdev, const char *link)
 {
 	struct inode *inode = create(idmap, dir, &dentry->d_name, mode, rdev,
-	    link);
+	    link, NULL);
 
 	if (IS_ERR(inode))
 		return PTR_ERR(inode);
@@ -739,7 +753,8 @@ static int v5_mkdir(advfs_idmap_t *idmap, struct inode *dir,
 static int v5_tmpfile(advfs_idmap_t *idmap, struct inode *dir,
     struct file *file, umode_t mode)
 {
-	struct inode *inode = create(idmap, dir, NULL, mode, 0, NULL);
+	struct inode *inode = create(idmap, dir, NULL, mode, 0, NULL,
+	    NULL);
 
 	if (IS_ERR(inode))
 		return finish_open_simple(file, PTR_ERR(inode));
@@ -760,6 +775,7 @@ struct names {
 							 * of the new name, or
 							 * NULL */
 	const struct qstr	*name, *name2;
+	struct inode		*whiteout;	/* gets the old name, or NULL */
 	bool			exchange;
 	struct timespec64	now;
 	struct v5_rec		r_dir, r_dir2, r_inode, r_inode2;
@@ -950,7 +966,8 @@ static int rename_txn(struct v5_txn *t, void *arg)
 	if (a->inode2 ? name_replace(t, dir2, a->name2, a->inode) :
 	    name_add(t, r_dir2, a->name2, a->inode))
 		return -EIO;
-	if (a->exchange ? name_replace(t, dir, a->name, a->inode2) :
+	if (a->exchange || a->whiteout ? name_replace(t, dir, a->name,
+	    a->whiteout ? a->whiteout : a->inode2) :
 	    name_remove(t, dir, a->name))
 		return -EIO;
 	if (move && (set_parent(t, &a->r_inode, dir, dir2) || (a->exchange &&
@@ -973,6 +990,14 @@ static int rename_txn(struct v5_txn *t, void *arg)
 	return 0;
 }
 
+/* In the transaction that creates the whiteout */
+static int rename_whiteout(struct v5_txn *t, struct names *a,
+    struct inode *whiteout)
+{
+	a->whiteout = whiteout;
+	return rename_txn(t, a);
+}
+
 static int v5_rename(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, struct inode *dir2, struct dentry *dentry2,
     unsigned int flags)
@@ -981,7 +1006,7 @@ static int v5_rename(advfs_idmap_t *idmap, struct inode *dir,
 	struct names *a;
 	int err;
 
-	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
 		return -EINVAL;
 	if (dentry2->d_name.len > ADVFS5_NAME_MAX)
 		return -ENAMETOOLONG;
@@ -1006,7 +1031,18 @@ static int v5_rename(advfs_idmap_t *idmap, struct inode *dir,
 	a->name2 = &dentry2->d_name;
 	a->exchange = flags & RENAME_EXCHANGE;
 	a->now = current_time(dir);
-	err = advfs_v5_run_flush(dir->i_sb, rename_txn, names_done, a);
+	if (flags & RENAME_WHITEOUT) {
+		inode = create(idmap, dir, a->name, S_IFCHR | WHITEOUT_MODE,
+		    WHITEOUT_DEV, NULL, a);
+		err = PTR_ERR_OR_ZERO(inode);
+		if (!err) {
+			unlock_new_inode(inode);
+			iput(inode);
+		}
+	} else {
+		err = advfs_v5_run_flush(dir->i_sb, rename_txn,
+		    names_done, a);
+	}
 	if (!err)
 		err = force_if_sync(dir, dir2);
 	kfree(a);
