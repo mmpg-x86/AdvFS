@@ -48,6 +48,29 @@ uint32_t advfs5_dirent_len(uint32_t name_len);
 void advfs5_folder_init(void *blk, uint32_t size, uint64_t parent,
     uint32_t parent_reuse);
 
+/*
+ * Changes of a block that is right. Entries in use never move.
+ */
+
+/* The entry with this name, or NULL */
+advfs5_dirent_t *advfs5_folder_find(void *blk, uint32_t size, const void *name,
+    uint32_t name_len);
+
+/* Add an entry in the first free place that is large enough, NULL if there is
+ * none. Whether the name is there already is not checked. */
+advfs5_dirent_t *advfs5_folder_add(void *blk, uint32_t size, const void *name,
+    uint32_t name_len, uint64_t file, uint32_t reuse, uint32_t type);
+
+/* Remove an entry. It joins the free ones next to it. */
+void advfs5_folder_remove(void *blk, uint32_t size, advfs5_dirent_t *e);
+
+/* Let a name be that of another file */
+void advfs5_folder_replace(advfs5_dirent_t *e, uint64_t file, uint32_t reuse,
+    uint32_t type);
+
+/* Is there nothing but free entries, "." and ".."? */
+bool advfs5_folder_empty(const void *blk, uint32_t size);
+
 /* A few words for a message, never NULL */
 const char *advfs5_folder_strstate(enum advfs5_folder_state state);
 
