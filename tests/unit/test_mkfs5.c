@@ -923,6 +923,29 @@ file_link(void)
 	mode(C_TINY, ADVFS5_FT_LNK);
 }
 
+/* Both the cell and the name of a folder say that it is something else */
+static void
+folder_both(uint32_t type, uint32_t name)
+{
+	advfs5_folder_t *h = get(root);
+
+	mode(C_FOLDER, type);
+	entry(h, 5)->type = (uint8_t)name;
+	put(root, h);
+}
+
+static void
+folder_reg_fifo(void)
+{
+	folder_both(ADVFS5_FT_REG, ADVFS5_FT_FIFO);
+}
+
+static void
+folder_reg_reg(void)
+{
+	folder_both(ADVFS5_FT_REG, ADVFS5_FT_REG);
+}
+
 static void
 file_fifo(void)
 {
@@ -1529,8 +1552,10 @@ static const struct damage {
 	{ name_byte,	"\"\\x9biny\" has the wrong type" },
 	{ name_no_folder, "\"folder\" has the wrong type" },
 	{ root_file,	"[ERR]" },
-	{ folder_file,	"is a folder, but file 19 is a regular file" },
-	{ folder_link,	"is a folder, but file 19 is a symbolic link" },
+	{ folder_file,	"19 is a regular file, but has blocks of a folder" },
+	{ folder_link,	"19 is a symbolic link, but has blocks of a folder" },
+	{ folder_reg_fifo, "19 is a regular file, but has blocks of a folder" },
+	{ folder_reg_reg, "19 is a regular file, but has blocks of a folder" },
 	{ file_link,	"is a regular file, but file 17 is a symbolic" },
 	{ file_fifo,	"is a regular file, but file 20 is a special" },
 	{ link_file,	"is a symbolic link, but file 18 is a regular" },
@@ -1658,10 +1683,13 @@ dumps(int line, size_t n)
 	advfs5_check_res_t was;
 	struct stat a, b;
 	int rc, left;
+	bool hidden;
 
 	rc = check();
 	was = res;
 	strcpy(want, out);
+	/* Not in the copy, which has no contents of files */
+	hidden = strstr(want, "has blocks of a folder") != NULL;
 	snprintf(copy, sizeof(copy), "%s.dump", path);
 	snprintf(args, sizeof(args), "metadump -n %s", copy);
 	left = run(ADVFSDB_PATH, "", args);
@@ -1670,8 +1698,8 @@ dumps(int line, size_t n)
 		CHECK(was.nerr + was.nfix > 0);
 		CHECK(check_at(copy) != ADVFS_E_OK || res.nerr + res.nfix > 0);
 	} else if (left != (rc != ADVFS_E_OK || was.nerr > 0 || was.missing) ||
-	    check_at(copy) != rc || strcmp(want, out) != 0 ||
-	    memcmp(&was, &res, sizeof(was)) != 0) {
+	    check_at(copy) != rc || (!hidden && (strcmp(want, out) != 0 ||
+	    memcmp(&was, &res, sizeof(was)) != 0))) {
 		printf("FAIL: line %d: blocks of %u, damage %zu: the copy "
 		    "gives\n%s\nand not\n%s\n", line, bs, n, out, want);
 		nfail++;
@@ -3053,6 +3081,7 @@ files_test(void)
 		root_file, folder_file, folder_link, file_link, file_fifo,
 		link_file,
 		folder_short, file_short, file_short_half, files_short,
+		folder_reg_fifo, folder_reg_reg,
 	};
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
 	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);

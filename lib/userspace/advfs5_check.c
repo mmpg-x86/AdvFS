@@ -38,6 +38,7 @@ struct file {
 	bool		 reached;	/* a folder, from the root */
 	bool		 named;		/* a folder: there is one name */
 	bool		 work;		/* it is in the list to be deleted */
+	bool		 told;		/* that it has blocks of a folder */
 	uint64_t	 cell;		/* address of the first one */
 	/* Whose it is, for the quotas */
 	bool		 counted;
@@ -999,6 +1000,64 @@ type_str(uint8_t type)
 	    type == ADVFS5_FT_LNK ? "symbolic link" : "special file";
 }
 
+#define FOLDER_BLKS	16U	/* to look at */
+
+/* Whether a file that does not say that it is a folder has a block of its own
+ * folder.  Only for files with another error: its owner can write that, too. */
+static bool
+was_folder(struct check *ck, const struct fileset *s, uint64_t num)
+{
+	const struct file *f = &s->file[num];
+	const struct advfs5_cell_owner cell = {
+		.fileset = s->num, .file = num, .reuse = f->reuse,
+	};
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_FOLDER, .fileset = s->num, .file = num,
+		.reuse = f->reuse,
+	};
+	struct advfs5_extent x;
+	advfs5_map_t map;
+	advfs5_cell_t c;
+	bool found = false;
+	uint64_t addr;
+	uint8_t *buf;
+
+	if (f->type == ADVFS5_FT_DIR ||
+	    advfs5_fs_cell(&ck->fs, f->cell, &cell, &c) != ADVFS_E_OK)
+		return false;
+	buf = malloc(ck->fs.blk_size);
+	if (buf == NULL) {
+		ck->rc = ADVFS_E_NOMEM;
+		return false;
+	}
+	if (advfs5_fs_map(&ck->fs, &c, &map) == ADVFS_E_OK) {
+		for (; !found && owner.pos < FOLDER_BLKS; owner.pos++) {
+			if (!advfs5_map_find(&map, owner.pos, &x))
+				break;
+			addr = blk_addr(&map, owner.pos);
+			/* The number of the change does not count */
+			found = addr != 0 && !x.unwritten &&
+			    advfs5_fs_raw(&ck->fs, x.vd, advfs5_addr_blk(addr),
+			    buf) == ADVFS_E_OK && advfs5_blk_check(buf,
+			    ck->fs.blk_size, ck->fs.vol[x.vd]->h->meta_uuid,
+			    addr, &owner) == ADVFS5_BLK_OK;
+		}
+	}
+	advfs5_map_free(&map);
+	free(buf);
+	return found;
+}
+
+static void
+said_folder(struct check *ck, struct fileset *s, uint64_t num)
+{
+	if (s->file[num].told)
+		return;
+	s->file[num].told = true;
+	err(ck, "%s: file %" PRIu64 " is a %s, but has blocks of a folder",
+	    s->who, num, type_str(s->file[num].type));
+}
+
 /* Entry e of the folder, in the block at addr.  False if it has to go. */
 static bool
 check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
@@ -1050,7 +1109,9 @@ check_name(struct check *ck, struct fileset *s, uint64_t folder, uint64_t addr,
 	/* The blocks of a folder show what it is.  Else only one of the two
 	 * says that there is a folder or a link, and the names in it or its
 	 * target would be lost. */
-	if (e->type != f->type && f->type != ADVFS5_FT_DIR &&
+	if (e->type != f->type && was_folder(ck, s, num)) {
+		said_folder(ck, s, num);
+	} else if (e->type != f->type && f->type != ADVFS5_FT_DIR &&
 	    (f->type != ADVFS5_FT_REG || e->type == ADVFS5_FT_DIR ||
 	    e->type == ADVFS5_FT_LNK)) {
 		err(ck, "%s: \"%s\" is a %s, but file %" PRIu64 " is a %s",
@@ -1294,7 +1355,10 @@ check_links(struct check *ck, struct fileset *s)
 		if (f->type == 0 || (i > ADVFS5_FILE_ROOT &&
 		    i < ADVFS5_FILE_FIRST))
 			continue;
-		if (f->nlink != f->seen && has_name(s, i)) {
+		if (f->nlink != f->seen && has_name(s, i) &&
+		    was_folder(ck, s, i)) {
+			said_folder(ck, s, i);
+		} else if (f->nlink != f->seen && has_name(s, i)) {
 			mend(ck, "%s: file %" PRIu64 " has %u names, and not %u",
 			    s->who, i, f->seen, f->nlink);
 			patch32(ck, f->cell, FIELD(nlink), f->seen);
