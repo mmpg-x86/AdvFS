@@ -1824,6 +1824,7 @@ cmd_export(struct db *db)
 static int
 may_write(struct db *db)
 {
+	const advfs_volume_t *v;
 	advfs_jrnl_t j;
 	bool clean;
 	int rc;
@@ -1832,6 +1833,10 @@ may_write(struct db *db)
 		(void)fail("this needs --rw");
 		return EX_USE;
 	}
+	v = advfs_dom_foreign(&db->dom, false);
+	if (v != NULL)
+		return fail("%s is not a volume of the same domain, or its "
+		    "superblock is damaged", v->path);
 	rc = advfs_jrnl_load(&db->dom, &j, false);
 	/* With a damaged map there is no journal that could be replayed */
 	clean = rc == ADVFS_E_CORRUPT || (rc == ADVFS_E_OK && j.clean);
