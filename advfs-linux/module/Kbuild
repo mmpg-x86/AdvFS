@@ -9,13 +9,17 @@ obj-m += advfs.o
 advfs-y += advfs_super.o
 advfs-y += advfs_inode.o
 advfs-y += advfs_dir.o
+advfs-y += advfs_dindex.o
 advfs-y += advfs_file.o
+advfs-y += advfs_xattr.o
 advfs-y += advfs_iomap.o
 advfs-y += advfs_alloc.o
+advfs-y += advfs_meta.o
 advfs-y += advfs_ftx.o
 advfs-y += advfs_log.o
 advfs-y += advfs_recovery.o
 advfs-y += advfs_ioctl.o
+advfs-y += advfs_quota.o
 
 # Kernel I/O backend
 advfs-y += ../../lib/kernel/advfs_io_kern.o

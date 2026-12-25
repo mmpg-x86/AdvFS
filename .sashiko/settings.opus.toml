@@ -1,0 +1,11 @@
+# Claude Opus as reviewer, for what Codex refused twice. Not the session that wrote it.
+# Uses your Claude Code sign-in; no API key is stored here.
+
+[ai]
+provider = "claude-cli"
+model = "claude-opus-5-6"
+max_input_tokens = 300000
+max_interactions = 45
+
+[review]
+concurrency = 2

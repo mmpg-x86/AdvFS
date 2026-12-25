@@ -63,6 +63,8 @@
 #define ADVFS_BSR_XTRA_XTNTS	5   /* extra extent records */
 #define ADVFS_BSR_BFS_ATTR	8   /* fileset attributes (advfs_fileset_entry_t) */
 #define ADVFS_BSR_DMN_MATTR	15  /* domain mutable attributes */
+#define ADVFS_BSR_PROPLIST_HEAD	19  /* property list entry (advfs_pl_head_t) */
+#define ADVFS_BSR_PROPLIST_DATA	20  /* more of an entry (advfs_pl_data_t) */
 #define ADVFS_BSR_MAX		23  /* highest defined record type */
 
 /* BMT page / mcell geometry */
@@ -173,6 +175,45 @@ typedef struct advfs_mcell {
 } __attribute__((packed)) advfs_mcell_t;
 /* was: bsMCT / bsMC */
 ADVFS_STATIC_ASSERT(sizeof(advfs_mcell_t) == 292, advfs_mcell_sz);
+
+/* ------------------------------------------------------------------ */
+/* Property lists, the extended attributes of AdvFS                    */
+/*    was: bsPropListHeadT, bsPropListPageT in bs_ods.h                */
+/* ------------------------------------------------------------------ */
+/*
+ * An entry is its name, with the NUL, and its value, each padded with zeros to
+ * a multiple of 8 bytes. One of up to ADVFS_PL_SMALL bytes is in a head record
+ * of just that size. For a longer one the head record has the size
+ * ADVFS_PL_REC, and data records of the same size follow it in the next mcells
+ * of the chain that starts with nextMCId of the primary mcell. The sizes are
+ * without the advfs_mcell_rec_t.
+ */
+#define ADVFS_PL_REC		(ADVFS_BSC_R_SZ - 2 * 4)
+#define ADVFS_PL_SMALL		(ADVFS_PL_REC / 2)
+#define ADVFS_PL_NAME_MAX	255		/* with the NUL */
+#define ADVFS_PL_ENTRY_MAX	(256 + 1292)	/* padded name and value */
+
+/* flags */
+#define ADVFS_PL_LARGE		0x0100000000000000ULL	/* has data records */
+#define ADVFS_PL_DELETED	0x0200000000000000ULL
+#define ADVFS_PL_PAGE		0x0400000000000000ULL	/* never written */
+
+typedef struct advfs_pl_head {
+	uint64_t flags;		/* off  0: ADVFS_PL_* */
+	uint32_t pl_num;	/* off  8: number of the entry in the file */
+	uint32_t spare;		/* off 12 */
+	uint32_t namelen;	/* off 16: with the NUL */
+	uint32_t valuelen;	/* off 20 */
+	uint8_t  buffer[];	/* off 24 */
+} __attribute__((packed)) advfs_pl_head_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_pl_head_t) == 24, advfs_pl_head_sz);
+
+typedef struct advfs_pl_data {
+	uint32_t pl_num;	/* off 0: as in the head */
+	uint32_t pl_seg;	/* off 4: 0 for the first data record */
+	uint8_t  buffer[];	/* off 8 */
+} __attribute__((packed)) advfs_pl_data_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_pl_data_t) == 8, advfs_pl_data_sz);
 
 /* ------------------------------------------------------------------ */
 /* 3. advfs_bmt_page_t -- one 8192-byte BMT page                      */
@@ -380,6 +421,24 @@ typedef struct advfs_extent_rec {
 } __attribute__((packed)) advfs_extent_rec_t;
 /* was: bsXtntRT */
 ADVFS_STATIC_ASSERT(sizeof(advfs_extent_rec_t) == 74, advfs_extent_rec_sz);
+
+/* ------------------------------------------------------------------ */
+/* advfs_xtra_xt_t -- extent entries in a chained mcell               */
+/*    was: bsXtraXtntRT in bs_ods.h                                   */
+/* ------------------------------------------------------------------ */
+/*
+ * Stored as record type ADVFS_BSR_XTRA_XTNTS.  chainVdIndex/chainMCId of
+ * the advfs_extent_rec_t name the first mcell with one, nextVdIndex and
+ * nextMCId of each mcell the next.
+ */
+#define ADVFS_BMT_XTRA_XTNTS	32	/* extent entries per overflow mcell */
+
+typedef struct advfs_xtra_xt {
+	uint16_t       blksPerPage;		/* off 0: 512-byte blocks/page */
+	uint16_t       xCnt;			/* off 2: valid entries in bsXA */
+	advfs_extent_t bsXA[ADVFS_BMT_XTRA_XTNTS]; /* off 4: extents */
+} __attribute__((packed)) advfs_xtra_xt_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_xtra_xt_t) == 260, advfs_xtra_xt_sz);
 
 /* ================================================================== */
 /* spec_002: Domain root anchor and UUID                               */
@@ -1106,6 +1165,14 @@ typedef struct advfs_fs_stat {
 	uint32_t    frag_offset;	/* off 88: fragment page offset */
 	uint32_t    _reserved;		/* off 92: reserved, must be zero */
 } __attribute__((packed)) advfs_fs_stat_t;
+/* advfs_st_flags has the values of BSD chflags(2). The UF_ flags are for the
+ * owner to change, the SF_ flags for root. */
+#define ADVFS_UF_NODUMP		0x00000001U
+#define ADVFS_UF_IMMUTABLE	0x00000002U
+#define ADVFS_UF_APPEND		0x00000004U
+#define ADVFS_SF_IMMUTABLE	0x00020000U
+#define ADVFS_SF_APPEND		0x00040000U
+
 /* was: statT in fs_dir.h */
 ADVFS_STATIC_ASSERT(sizeof(advfs_fs_stat_t) == 96, advfs_fs_stat_sz);
 

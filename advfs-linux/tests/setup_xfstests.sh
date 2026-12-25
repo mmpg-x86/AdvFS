@@ -83,19 +83,13 @@ if [ ! -b "\$DEVICE" ] && [ ! -f "\$DEVICE" ]; then
     echo "mkfs.advfs: \$DEVICE: not a block device or file" >&2
     exit 1
 fi
-SIZE_BYTES=\$(/sbin/blockdev --getsize64 "\$DEVICE" 2>/dev/null || stat -c '%s' "\$DEVICE" 2>/dev/null || echo "67108864")
-SIZE_MB=\$((SIZE_BYTES / 1048576))
-[ \$SIZE_MB -lt 4 ] && SIZE_MB=4
-# mkfs_advfs uses ftruncate which fails on block devices.
-# Format a temp file and dd onto the device.
 if [ -b "\$DEVICE" ]; then
-    TMPIMG=\$(mktemp /tmp/advfs-mkfs-XXXXXX.img)
-    trap "rm -f \$TMPIMG" EXIT
-    $TOOLS_DIR/mkfs/mkfs_advfs -s \${SIZE_MB}m -d xfstests -f default "\$TMPIMG" >/dev/null 2>&1
-    dd if="\$TMPIMG" of="\$DEVICE" bs=1M 2>/dev/null
-    rm -f "\$TMPIMG"
-    exit 0
+    SIZE_BYTES=\$(/sbin/blockdev --getsize64 "\$DEVICE") || exit 1
+else
+    SIZE_BYTES=\$(stat -c '%s' "\$DEVICE") || exit 1
 fi
+SIZE_MB=\$((SIZE_BYTES / 1048576))
+# Pass the device itself: mkfs_advfs refuses one that is mounted or in use.
 exec $TOOLS_DIR/mkfs/mkfs_advfs -s \${SIZE_MB}m -d xfstests -f default "\$DEVICE"
 MKFS_WRAPPER
 sudo chmod +x /usr/local/bin/mkfs.advfs
@@ -183,13 +177,13 @@ READY=true
 SMOKE_IMG=$(mktemp /tmp/advfs-smoke-XXXXXX.img)
 dd if=/dev/zero of="$SMOKE_IMG" bs=1M count=16 status=none
 SMOKE_LOOP=$(sudo losetup --find --show "$SMOKE_IMG")
-if mkfs.advfs "$SMOKE_LOOP" 2>/dev/null; then
+if sudo mkfs.advfs "$SMOKE_LOOP" 2>/dev/null; then
     echo "  mkfs.advfs wrapper: OK"
 else
     echo "  mkfs.advfs wrapper: FAILED"
     READY=false
 fi
-if fsck.advfs "$SMOKE_LOOP" 2>/dev/null; then
+if sudo fsck.advfs "$SMOKE_LOOP" 2>/dev/null; then
     echo "  fsck.advfs wrapper: OK"
 else
     echo "  fsck.advfs wrapper: FAILED (may be OK if verify not supported on raw device)"

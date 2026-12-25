@@ -23,6 +23,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <errno.h>
@@ -46,6 +47,9 @@
 #define MK_INIT_RBMT_PGS	1U
 #define MK_INIT_BMT_PGS		20U
 #define MK_INIT_TAGDIR_PGS	1U
+
+/* Pages zeroed at the end of a block device (1 MiB) */
+#define MK_WIPE_TAIL_PGS	(1024U * 1024U / ADVFS_PGSZ)
 
 /* Percent into volume where SBM is placed (metaPhysLocPct) */
 #define MK_META_PCT		40U
@@ -1087,6 +1091,92 @@ parse_size(const char *s)
 }
 
 /* ------------------------------------------------------------------ */
+/* open_target -- open an image file or block device for formatting    */
+/*                                                                    */
+/* A block device is opened O_EXCL, which Linux refuses with EBUSY     */
+/* while the device is mounted or otherwise claimed.  Nothing has been */
+/* written to a block device when this fails.                          */
+/* ------------------------------------------------------------------ */
+static int
+open_target(const char *path, uint32_t blk_cnt, uint64_t img_size,
+    bool *is_blk)
+{
+	uint8_t page[ADVFS_PGSZ];
+	struct stat st;
+	int fd;
+
+	*is_blk = stat(path, &st) == 0 && S_ISBLK(st.st_mode);
+	fd = *is_blk ? open(path, O_RDWR | O_EXCL) :
+	    open(path, O_RDWR | O_CREAT, 0644);
+	if (fd < 0) {
+		fprintf(stderr, "mkfs_advfs: open %s: %s%s\n", path,
+		    strerror(errno), errno == EBUSY ?
+		    " (mounted or in use?)" : "");
+		return -1;
+	}
+
+	/* Decide from the opened object; the path may have changed. */
+	if (fstat(fd, &st) != 0) {
+		fprintf(stderr, "mkfs_advfs: fstat %s: %s\n", path,
+		    strerror(errno));
+		goto fail;
+	}
+	if (*is_blk ? !S_ISBLK(st.st_mode) : !S_ISREG(st.st_mode)) {
+		fprintf(stderr, "mkfs_advfs: %s: not a regular file or "
+		    "block device\n", path);
+		goto fail;
+	}
+
+	if (*is_blk) {
+		/* The last page must exist, or the volume cannot mount. */
+		if (pread(fd, page, sizeof(page),
+		    (off_t)(blk_cnt - 1U) * (off_t)ADVFS_PGSZ) !=
+		    (ssize_t)sizeof(page)) {
+			fprintf(stderr, "mkfs_advfs: %s: cannot read the last "
+			    "page of the requested size (device too small?)\n",
+			    path);
+			goto fail;
+		}
+	} else if (ftruncate(fd, 0) != 0 ||
+	    ftruncate(fd, (off_t)img_size) != 0) {
+		fprintf(stderr, "mkfs_advfs: ftruncate: %s\n",
+		    strerror(errno));
+		goto fail;
+	}
+	return fd;
+
+fail:
+	close(fd);
+	return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* wipe_signatures -- zero the pages before the fake superblock and    */
+/* the last 1 MiB, where other filesystems, ZFS and MD RAID keep the   */
+/* signatures that blkid looks for.  Must run before any metadata is   */
+/* written, because the ranges can overlap it on a small device.       */
+/* ------------------------------------------------------------------ */
+static int
+wipe_signatures(advfs_io_ops_t *io, uint32_t blk_cnt)
+{
+	uint8_t page[ADVFS_PGSZ];
+	uint32_t pg;
+
+	memset(page, 0, sizeof(page));
+	for (pg = 0; pg < blk_cnt; pg++) {
+		if (pg == MSFS_FAKE_SB_BLK && blk_cnt - pg > MK_WIPE_TAIL_PGS)
+			pg = blk_cnt - MK_WIPE_TAIL_PGS;
+		if (io->write(io->ctx, (uint64_t)pg * ADVFS_PGSZ, page,
+		    sizeof(page)) != 0) {
+			fprintf(stderr, "mkfs_advfs: wipe page %u failed\n",
+			    pg);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 int
@@ -1100,6 +1190,7 @@ main(int argc, char *argv[])
 	int         fd = -1;
 	int         opt;
 	int         rc = 0;
+	bool        is_blk;
 	advfs_io_ops_t  io;
 	mk_layout_t     layout;
 	advfs_domain_id_t dom_id;
@@ -1142,24 +1233,21 @@ main(int argc, char *argv[])
 		return 1;
 	}
 
+	if (img_size / ADVFS_PGSZ > UINT32_MAX) {
+		fprintf(stderr, "mkfs_advfs: size too large\n");
+		return 1;
+	}
 	vd_blk_cnt = (uint32_t)(img_size / ADVFS_PGSZ);
-	if (vd_blk_cnt < 256U) {
-		fprintf(stderr, "mkfs_advfs: image too small (min 256 blocks)\n");
+	mk_compute_layout(vd_blk_cnt, &layout);
+	if (vd_blk_cnt < layout.sbm_first + layout.sbm_pgs) {
+		fprintf(stderr, "mkfs_advfs: size too small for the metadata "
+		    "(min %u pages)\n", layout.sbm_first + layout.sbm_pgs);
 		return 1;
 	}
 
-	fd = open(img_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0) {
-		fprintf(stderr, "mkfs_advfs: open %s: %s\n",
-		    img_path, strerror(errno));
+	fd = open_target(img_path, vd_blk_cnt, img_size, &is_blk);
+	if (fd < 0)
 		return 1;
-	}
-
-	if (ftruncate(fd, (off_t)img_size) != 0) {
-		fprintf(stderr, "mkfs_advfs: ftruncate: %s\n", strerror(errno));
-		close(fd);
-		return 1;
-	}
 
 	advfs_io_posix_init(&io, &fd);
 
@@ -1177,8 +1265,8 @@ main(int argc, char *argv[])
 	dom_uuid.bytes[6] = 0x40;
 	dom_uuid.bytes[8] = 0x80;
 
-	mk_compute_layout(vd_blk_cnt, &layout);
-
+	if (is_blk && wipe_signatures(&io, vd_blk_cnt) != 0)
+		{ rc = 1; goto done; }
 	if (write_fake_sb(&io, &layout, &dom_id, &dom_uuid) != 0)
 		{ rc = 1; goto done; }
 	if (write_rbmt(&io, &layout, &dom_id) != 0)

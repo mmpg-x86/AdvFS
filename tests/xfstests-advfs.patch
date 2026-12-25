@@ -1,0 +1,206 @@
+--- a/common/defrag
++++ b/common/defrag
+@@ -35,6 +35,9 @@
+     btrfs)
+ 	DEFRAG_PROG="$BTRFS_UTIL_PROG filesystem defragment"
+ 	;;
++    advfs)
++	DEFRAG_PROG=/opt/advfs/defrag_advfs
++	;;
+     *)
+         _notrun "defragmentation not supported for fstype \"$FSTYP\""
+ 	;;
+--- a/common/log
++++ b/common/log
+@@ -265,6 +265,11 @@
+     ext4)
+         dirty=$(_scratch_ext4_logstate)
+         ;;
++    advfs)
++        /opt/advfs/fsck_advfs -n $SCRATCH_DEV | tee -a $seqres.full | \
++            grep -q "was not unmounted"
++        dirty=$((1 - $?))
++        ;;
+     *)
+         ;;
+     esac
+@@ -536,6 +541,8 @@
+ 		_notrun "This test requires dumpe2fs utility."
+ 	fi
+ 	;;
++    advfs)
++	;;
+     *)
+         _notrun "$FSTYP does not support log state probing."
+         ;;
+@@ -590,6 +597,24 @@
+     echo "  /dev/null     data=ordered,journal_checksum"
+ }
+ 
++# mkfs_advfs has no options for the log. mkfs.advfs of the guest takes the
++# first column as the name of the fileset.
++_advfs_log_config()
++{
++    echo "# mkfs-opt             mount-opt"
++    echo "# ------------------------------"
++    echo "  test1     relatime"
++    echo "  test2     discard"
++    echo "  test3     dirsync"
++    echo "  test4     sync"
++    echo "  test5     usrquota,grpquota"
++    echo "  test6     nodiscard,relatime"
++    echo "  test7     discard,dirsync"
++    echo "  test8     discard,sync"
++    echo "  test9     discard,usrquota,grpquota"
++    echo "  test10    dirsync,usrquota,grpquota"
++}
++
+ _get_log_configs()
+ {
+     case "$FSTYP" in
+@@ -602,6 +627,9 @@
+     ext4)
+         _ext4_log_config
+         ;;
++    advfs)
++        _advfs_log_config
++        ;;
+     *)
+         _notrun "$FSTYP does not support log configs."
+         ;;
+--- a/common/quota
++++ b/common/quota
+@@ -12,7 +12,7 @@
+     [ -n "$QUOTA_PROG" ] || _notrun "Quota user tools not installed"
+ 
+     case $FSTYP in
+-    ext2|ext3|ext4|f2fs)
++    ext2|ext3|ext4|f2fs|advfs)
+ 	if [ ! -d /proc/sys/fs/quota ]; then
+ 	    _notrun "Installed kernel does not support quotas"
+ 	fi
+@@ -129,6 +129,7 @@
+ _require_prjquota()
+ {
+     [ -n "$1" ] && _dev="$1" || _dev="$TEST_DEV"
++    [ "$FSTYP" != advfs ] || _notrun "$FSTYP has no project ids"
+     if [[ "$FSTYP" == ext[234] ]]; then
+ 	dumpe2fs -h $_dev 2>&1 | grep -qw project || \
+ 		_notrun "Project quota not available on this $FSTYP"
+@@ -314,7 +315,7 @@
+ 		| sed	-e 's/\bpquota/quota/g'	\
+ 			-e 's/prjquota/quota/g'`
+ 	# ocfs2 doesn't support "-o projquota"
+-	elif [[ "$FSTYP" == ocfs2 ]]; then
++	elif [[ "$FSTYP" == ocfs2 || "$FSTYP" == advfs ]]; then
+ 		OPTS=`echo $OPTS | sed -e 's/prjquota//g'`
+ 	fi
+ 	# Ensure we have the given quota option - duplicates are fine
+@@ -335,7 +336,7 @@
+ 
+ 	VFS_QUOTA=0
+ 	case $FSTYP in
+-	ext2|ext3|ext4|gfs2|bcachefs)
++	ext2|ext3|ext4|gfs2|bcachefs|advfs)
+ 		VFS_QUOTA=1
+ 		quotaon -f -u -g $SCRATCH_MNT 2>/dev/null
+ 		;;
+--- a/common/rc
++++ b/common/rc
+@@ -1425,6 +1425,9 @@
+ 	bcachefs)
+ 		$MKFS_BCACHEFS_PROG $MKFS_OPTIONS --fs_size=$fssize $blocksize_opt "$@" $SCRATCH_DEV
+ 		;;
++	advfs)
++		$MKFS_PROG -t advfs -- -s "$fssize" "$@" $SCRATCH_DEV
++		;;
+ 	*)
+ 		_notrun "Filesystem $FSTYP not supported in _scratch_mkfs_sized"
+ 		;;
+@@ -2826,7 +2829,7 @@
+ 	xfs)
+ 		_xfs_timestamp_range "$device"
+ 		;;
+-	btrfs)
++	btrfs|advfs)
+ 		echo "$s64min $s64max"
+ 		;;
+ 	overlay)
+@@ -5975,7 +5978,7 @@
+ # fs labels, and extended attribute names) as raw byte sequences.
+ _require_names_are_bytes() {
+         case "$FSTYP" in
+-        ext2|ext3|ext4|f2fs|xfs|btrfs)
++        ext2|ext3|ext4|f2fs|xfs|btrfs|advfs)
+ 		# do nothing
+ 	        ;;
+ 	*)
+@@ -6380,6 +6383,10 @@
+ 			return 0
+ 		fi
+ 		;;
++	advfs)
++		# The kernel has it since 7.0
++		[ -n "$(grep -w fserror_report /proc/kallsyms)" ] && return 0
++		;;
+ 	esac
+ 
+ 	_notrun "$FSTYP does not support fanotify ioerrors"
+--- a/tests/generic/745
++++ b/tests/generic/745
+@@ -36,7 +36,7 @@
+ # as ext3/4 and f2fs for example, fail with ENOSPC even if we attempt to add
+ # less than 1000 xattrs with very small values.
+ case "$FSTYP" in
+-btrfs|xfs)
++btrfs|xfs|advfs)
+ 	;;
+ *)
+ 	_notrun "Requires support for > 1000 xattrs"
+--- a/tests/generic/746
++++ b/tests/generic/746
+@@ -31,6 +31,9 @@
+ 	;;
+ xfs)
+ 	;;
++advfs)
++	_require_xfs_io_command "fsmap"
++	;;
+ *)
+ 	_notrun "Requires fs-specific way to check discard ranges"
+ esac
+@@ -85,6 +88,10 @@
+ 		 $AWK_PROG -v spb=$sectors_per_block -v agsize=$agsize \
+ 		'{ print spb * ($1 * agsize + $2), spb * ($1 * agsize + $2 + $3) - 1 }'
+ 	;;
++	advfs)
++	$XFS_IO_PROG -c "fsmap" $loop_mnt | \
++		$SED_PROG -n 's/.*\[\(.*\)\.\.\(.*\)\]: free space.*/\1 \2/p'
++	;;
+ 	btrfs)
+ 		local device_size=$($BTRFS_UTIL_PROG filesystem show --raw $loop_mnt 2>&1 \
+ 			| sed -n "s/^.*size \([0-9]*\).*$/\1/p")
+--- a/tests/generic/765
++++ b/tests/generic/765
+@@ -32,6 +32,11 @@
+         min_bsize=1024
+         max_bsize=$(_get_page_size)
+         ;;
++    "advfs")
++        # That of the VFS. Writes of 8192 bytes are also possible.
++        min_bsize=4096
++        max_bsize=4096
++        ;;
+     *)
+         _notrun "$FSTYP does not support atomic writes"
+         ;;
+@@ -53,6 +58,9 @@
+     "ext4")
+         mkfs_opts="-b $bsize"
+         ;;
++    "advfs")
++        mkfs_opts=
++        ;;
+     *)
+         _notrun "$FSTYP does not support atomic writes"
+         ;;

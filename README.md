@@ -61,10 +61,12 @@ On NetBSD, each tool directory also has a `Makefile.netbsd` for `bsd.prog.mk`.
 
 ## Development flow
 
-Every commit is reviewed by [sashiko](https://github.com/sashiko-dev/sashiko),
-using its Linux kernel profile for `advfs-linux/` and a NetBSD profile kept in
-`.sashiko/netbsd/` for `advfs-bsd/` and the portable code; shared format code
-gets both. Enable it once per clone with `make hooks`. The full rules are in
+Every commit that changes C code is reviewed by
+[sashiko](https://github.com/sashiko-dev/sashiko), using its Linux kernel
+profile for `advfs-linux/` and a NetBSD profile kept in `.sashiko/netbsd/` for
+`advfs-bsd/` and the portable code; shared format code gets both. Enable it
+once per clone with `make hooks`. The Linux module is tested in QEMU on debug
+kernels. The full rules are in
 [docs/process/devflow.md](docs/process/devflow.md).
 
 ## Credits

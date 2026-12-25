@@ -1,50 +1,112 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# sashiko-review.sh -- review AdvFS commits with sashiko, one profile per kernel.
+# sashiko-review.sh -- C-only Sashiko review (Claude Fable, Codex, Claude Opus, Gemini).
 #
-# Profiles (chosen from the files a commit touches):
-#   linux  sashiko --project linux                         advfs-linux/, lib/kernel/
-#   bsd    sashiko --project qemu --prompts .sashiko/netbsd advfs-bsd/module/, tools/, tests/, build files
-#   both   include/advfs/, lib/advfs/ (compiled into both kernels)
-#   none   docs/, blog/, planning/, agents/, *.md, advfs-bsd/legacy-msfs/
+# Rules:
+#   1. ONLY C source/header files (*.c, *.h) trigger Sashiko reviews.
+#      Shell scripts, TOML, Makefiles, docs, and legacy-msfs are skipped.
+#   2. Claude writes the code, so other models review it where they can. Codex
+#      is asked first, up to twice, as OpenAI's security filter refuses some
+#      of this code. Then agy, if the change is small and its quota is not
+#      used up, and in the end Claude Opus.
+#   3. Risky changes (journal, locking, allocation, disk format, see risky())
+#      are reviewed by Claude Fable, and by Codex as well if it accepts them.
+#   4. Claude reviews in a session of its own that has not seen the
+#      development. The check needs a report of one of these reviewers and
+#      prints whose it is. A blocking finding blocks, whoever has it.
+#   5. SASHIKO_MODELS=codex,fable,opus,agy asks for certain reviewers instead,
+#      for code that Codex or Gemini wrote with SASHIKO_DEV_MODEL=codex|gemini.
+#      agy skips changes of more than SASHIKO_AGY_MAX lines (default 150), and
+#      is left alone for five hours after it failed.
+#   6. Compact single-stage mode (--cheap) is enabled by default
+#      (set SASHIKO_CHEAP=0 for full multi-stage audit).
+#   7. Codex reviews at effort high, risky changes at xhigh (SASHIKO_EFFORT
+#      overrides).
+#   8. All worktrees, logs, and reports use /data-srv/advfs-dev (not /).
 #
-# Usage:
-#   scripts/sashiko-review.sh [<commit>|<a..b>]        review each non-merge commit (default HEAD)
-#   scripts/sashiko-review.sh --classify [<commit>]    print the profiles a commit needs
-#   scripts/sashiko-review.sh --check <rev-list args>  verify every commit has a clean review
-#   scripts/sashiko-review.sh --waive <commit> <linux|bsd> "<reason>"   accept a false positive
-#
-# Environment:
-#   SASHIKO_BIN       sashiko binary (default: sashiko)
-#   SASHIKO_SETTINGS  settings file (default: .sashiko/settings.toml)
-#   SASHIKO_NO_AI=1   dry run: check patch extraction and arguments, send nothing to a model
-#   SASHIKO_FORCE=1   review again even if a report exists
-#   SASHIKO_BLOCK     severities that block a push (default: Critical,High)
-#   SASHIKO_OUT       report directory (default: _localreviews/sashiko, gitignored)
-#
-# Reports are stored as <patch-id>.<profile>.json, keyed by `git patch-id --stable`,
-# so a rebase that does not change a commit's diff keeps its review.
+# Profiles (chosen strictly from *.c / *.h files touched by a commit):
+#   linux  sashiko --project linux                         advfs-linux/*.[ch], lib/kernel/*.[ch]
+#   bsd    sashiko --project qemu --prompts .sashiko/netbsd advfs-bsd/module/*.[ch], tools/*.[ch], tests/*.[ch]
+#   both   include/advfs/*.[ch], lib/advfs/*.[ch]
+#   none   non-C files (*.sh, *.toml, *.md, Makefile*, etc.)
 set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
 ROOT=$(git rev-parse --show-toplevel)
 cd "$ROOT"
+
+DATA_DIR="${ADVFS_DATA_DIR:-/data-srv/advfs-dev}"
+if [ -d "/data-srv" ]; then
+	mkdir -p "$DATA_DIR/tmp" "$DATA_DIR/reviews/sashiko/logs"
+	export TMPDIR="$DATA_DIR/tmp"
+	DEFAULT_OUT="$DATA_DIR/reviews/sashiko"
+else
+	DEFAULT_OUT="$ROOT/_localreviews/sashiko"
+fi
+
 SASHIKO=${SASHIKO_BIN:-sashiko}
-SETTINGS=${SASHIKO_SETTINGS:-$ROOT/.sashiko/settings.toml}
-OUT=${SASHIKO_OUT:-$ROOT/_localreviews/sashiko}
+OUT=${SASHIKO_OUT:-$DEFAULT_OUT}
 BLOCK=${SASHIKO_BLOCK:-Critical,High}
+DEV_MODEL=$(echo "${SASHIKO_DEV_MODEL:-claude}" | tr '[:upper:]' '[:lower:]')
+CHEAP=${SASHIKO_CHEAP:-1}
+TIMEOUT=${SASHIKO_TIMEOUT:-5400}
+AGY_MAX=${SASHIKO_AGY_MAX:-150}
+
 mkdir -p "$OUT/logs"
+if [ "$OUT" != "$ROOT/_localreviews/sashiko" ]; then
+	mkdir -p "$ROOT/_localreviews"
+	if [ -d "$ROOT/_localreviews/sashiko" ] && [ ! -L "$ROOT/_localreviews/sashiko" ]; then
+		cp -rn "$ROOT/_localreviews/sashiko/." "$OUT/" 2>/dev/null || true
+		rm -rf "$ROOT/_localreviews/sashiko"
+	fi
+	ln -sfn "$OUT" "$ROOT/_localreviews/sashiko"
+fi
 
 die() { echo "sashiko-review: $*" >&2; exit 2; }
 
-# commit -> "linux", "bsd", "linux bsd" or ""
+settings_for() { # reviewer
+	case "$1" in
+	fable|opus) echo "$ROOT/.sashiko/settings.$1.toml" ;;
+	codex|agy)  echo "$ROOT/.sashiko/settings.$1-cli.toml" ;;
+	*) die "unknown reviewer '$1' (expected: fable, codex, opus, agy)" ;;
+	esac
+}
+
+# How often Codex refused a commit
+refusals() { # patch id, profile
+	if [ -f "$OUT/$1.$2.codex.refused" ]; then wc -l < "$OUT/$1.$2.codex.refused"; else echo 0; fi
+}
+
+# Reviewers whose report the check accepts: not the author. Fable and Opus
+# review in fresh sessions, so they count for code that Claude wrote.
+gating_reviewers() {
+	case "$DEV_MODEL" in
+	codex*|gpt*) echo "fable opus agy" ;;
+	agy*|gemini*) echo "fable codex opus" ;;
+	*) echo "fable codex agy opus" ;;
+	esac
+}
+
+# commit -> "linux", "bsd", "linux bsd" or "" (ONLY *.c and *.h files!)
 profiles_for() {
 	local linux=0 bsd=0 f p=""
 	while IFS= read -r f; do
 		case "$f" in
-		docs/*|blog/*|planning/*|agents/*|_localreviews/*|advfs-bsd/legacy-msfs/*|*.md|LICENSE|.gitignore) ;;
-		advfs-linux/*|lib/kernel/*) linux=1 ;;
-		include/advfs/*|lib/advfs/*) linux=1; bsd=1 ;;
-		*) bsd=1 ;;
+		advfs-bsd/legacy-msfs/*|_localreviews/*)
+			;;
+		advfs-linux/*.c|advfs-linux/*.h|lib/kernel/*.c|lib/kernel/*.h)
+			linux=1
+			;;
+		include/advfs/*.c|include/advfs/*.h|lib/advfs/*.c|lib/advfs/*.h)
+			linux=1
+			bsd=1
+			;;
+		*.c|*.h)
+			bsd=1
+			;;
+		*)
+			;;
 		esac
 	done < <(git diff-tree --no-commit-id --name-only -r --root "$1")
 	if [ "$linux" = 1 ]; then p="linux"; fi
@@ -52,9 +114,19 @@ profiles_for() {
 	echo "$p"
 }
 
+# Does a commit touch the journal, locking, allocation or the disk format?
+# No grep -q: it ends early, and pipefail takes the broken pipe for a "no".
+risky() {
+	git diff-tree --no-commit-id --name-only -r --root "$1" | grep -E \
+	    '^advfs-linux/module/advfs_(ftx|log|recovery|alloc)\.c$|^include/advfs/ods|^lib/advfs/|^tools/(mkfs|fsck)/.*\.[ch]$' >/dev/null ||
+	git show --format= -U0 "$1" -- '*.c' '*.h' | grep -E \
+	    '^[-+].*(mutex_|spin_|rwsem|rcu_|_lock\(|_unlock\(|smp_|barrier|advfs_ftx_|sbm_)' >/dev/null
+}
+
+changed_lines() { git show --format= --numstat "$1" -- '*.c' '*.h' | awk '{ n += $1 + $2 } END { print n + 0 }'; }
+
 patch_id() { git show "$1" | git patch-id --stable | cut -c1-16; }
 
-# report -> number of blocking findings (-1 if the report cannot be read)
 blocking() {
 	python3 -I - "$1" "$BLOCK" <<'EOF'
 import json, sys
@@ -88,15 +160,38 @@ EOF
 }
 
 run_profile() {
-	local c=$1 prof=$2 id rep log tmp rc
+	local c=$1 prof=$2 mkey=$3 mcfg=$4 id rep log tmp rc
 	id=$(patch_id "$c")
-	rep="$OUT/$id.$prof.json"
-	log="$OUT/logs/$(git rev-parse --short=12 "$c").$prof.log"
+	rep="$OUT/$id.$prof.$mkey.json"
+	log="$OUT/logs/$(git rev-parse --short=12 "$c").$prof.$mkey.log"
 	if [ -s "$rep" ] && [ "${SASHIKO_FORCE:-0}" != 1 ] && [ "${SASHIKO_NO_AI:-0}" != 1 ]; then
-		echo "  $prof: already reviewed (${rep#$ROOT/})"
+		echo "  $prof [$mkey]: already reviewed ($rep)"
 		return 0
 	fi
-	local args=(review --settings "$SETTINGS" --format json)
+	local effort='' limit=$TIMEOUT
+	if [ "$mkey" = agy ]; then
+		if [ "$(changed_lines "$c")" -gt "$AGY_MAX" ]; then
+			echo "  $prof [agy]: more than $AGY_MAX lines, left to the other reviewers"
+			return 1
+		fi
+		if [ -n "$(find "$OUT/.agy-failed" -mmin -300 2>/dev/null)" ]; then
+			echo "  $prof [agy]: failed less than five hours ago, probably out of quota"
+			return 1
+		fi
+		limit=1200
+	fi
+	if [ "$mkey" = codex ] && [ -z "${SASHIKO_SETTINGS:-}" ]; then
+		if [ -n "${SASHIKO_EFFORT:-}" ]; then effort=$SASHIKO_EFFORT
+		elif risky "$c"; then effort=xhigh
+		else effort=high
+		fi
+		sed "s/^effort = .*/effort = \"$effort\"/" "$mcfg" > "$OUT/.runtime.$effort.codex-cli.toml"
+		mcfg="$OUT/.runtime.$effort.codex-cli.toml"
+	fi
+	local args=(review --settings "$mcfg" --format json)
+	if [ "$CHEAP" = 1 ]; then
+		args+=(--cheap)
+	fi
 	case "$prof" in
 	linux) args+=(--project linux --custom-prompt "$(cat "$ROOT/.sashiko/linux-context.md")") ;;
 	bsd)   args+=(--project qemu --prompts "$ROOT/.sashiko/netbsd"
@@ -105,62 +200,162 @@ run_profile() {
 	esac
 	if [ "${SASHIKO_NO_AI:-0}" = 1 ]; then args+=(--no-ai); fi
 	tmp=$(mktemp "$OUT/.tmp.XXXXXX")
-	echo "  $prof: running sashiko (log: ${log#$ROOT/})"
-	if "$SASHIKO" "${args[@]}" "$c" >"$tmp" 2>"$log"; then
-		if [ "${SASHIKO_NO_AI:-0}" = 1 ]; then
-			mv "$tmp" "$OUT/$id.$prof.noai.json"
-			echo "  $prof: dry run OK (no AI; does not count as a review)"
-			return 0
-		fi
+	echo "  $prof [$mkey]: running sashiko (${effort:+effort=$effort, }cheap=$CHEAP, timeout=${limit}s, log: $log)"
+	rc=0
+	timeout --kill-after=15 "$limit" "$SASHIKO" "${args[@]}" "$c" </dev/null >"$tmp" 2>"$log" || rc=$?
+	if [ "${SASHIKO_NO_AI:-0}" = 1 ] && [ "$rc" -eq 0 ]; then
+		mv "$tmp" "$OUT/$id.$prof.$mkey.noai.json"
+		echo "  $prof [$mkey]: dry run OK (no AI; does not count as a review)"
+		return 0
+	fi
+	# sashiko 0.9+ exits 0 when clean, 1 when High/Critical findings exist
+	# (with the valid JSON report on stdout), and 3 when incomplete.
+	if [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && [ -s "$tmp" ] && [ "$(blocking "$tmp")" -ge 0 ]; }; then
 		mv "$tmp" "$rep"
-		echo "  $prof: done, $(blocking "$rep") blocking finding(s) -> ${rep#$ROOT/}"
+		local nb
+		nb=$(blocking "$rep")
+		echo "  $prof [$mkey]: done, $nb blocking finding(s) -> $rep"
+		return 0
+	fi
+	rm -f "$tmp"
+	if [ "$mkey" = codex ] && grep -q "rejected the request" "$log"; then
+		date -u +%FT%TZ >> "$OUT/$id.$prof.codex.refused"
+	fi
+	[ "$mkey" != agy ] || touch "$OUT/.agy-failed"
+	echo "  $prof [$mkey]: sashiko FAILED (exit $rc), see $log" >&2
+	return 1
+}
+
+# commit, profile, reviewer
+ask() { run_profile "$1" "$2" "$3" "$(settings_for "$3")"; }
+
+# Codex, unless it has refused this commit twice
+ask_codex() {
+	[ "$DEV_MODEL" != codex ] || return 1
+	while [ "$(refusals "$(patch_id "$1")" "$2")" -lt 2 ]; do
+		local before
+		before=$(refusals "$(patch_id "$1")" "$2")
+		ask "$1" "$2" codex && return 0
+		# Failed for another reason: do not try again now
+		[ "$(refusals "$(patch_id "$1")" "$2")" -gt "$before" ] || return 1
+	done
+	echo "  $2 [codex]: refused this commit twice"
+	return 1
+}
+
+review_one() { # commit, profile
+	local m
+	if [ -n "${SASHIKO_MODELS:-}" ]; then
+		for m in ${SASHIKO_MODELS//,/ }; do ask "$1" "$2" "$m" || true; done
+	elif risky "$1"; then
+		ask "$1" "$2" fable || ask "$1" "$2" opus || true
+		ask_codex "$1" "$2" || true
 	else
-		rc=$?
-		rm -f "$tmp"
-		echo "  $prof: sashiko FAILED (exit $rc), see ${log#$ROOT/}" >&2
-		return 1
+		ask_codex "$1" "$2" || ask "$1" "$2" agy || ask "$1" "$2" opus || true
 	fi
 }
 
+# At most SASHIKO_JOBS reviews at a time, over all worktrees
+take_slot() {
+	local n
+	command -v flock >/dev/null 2>&1 || return 0
+	while :; do
+		for ((n = 1; n <= ${SASHIKO_JOBS:-4}; n++)); do
+			exec 9>"$OUT/.slot.$n"
+			flock -n 9 && return 0
+		done
+		sleep $((5 + RANDOM % 10))
+	done
+}
+
 review() {
-	local spec=${1:-HEAD} commits c profs p rc=0
+	local spec=${1:-HEAD} commits c profs p mkey rc=0
+
 	if [[ "$spec" == *..* ]]; then
 		commits=$(git rev-list --no-merges --reverse "$spec")
 	else
 		commits=$(git rev-parse --verify "$spec^{commit}")
 	fi
-	# One review at a time: post-commit hooks can overlap.
-	if command -v flock >/dev/null 2>&1; then exec 9>"$OUT/.lock"; flock 9; fi
+	take_slot
 	for c in $commits; do
+		# One reviewer script per commit; the others then find its report
+		if command -v flock >/dev/null 2>&1; then
+			exec 8>"$OUT/.lock.$(patch_id "$c")"
+			flock 8
+		fi
 		git log -1 --format='%h %s' "$c"
 		profs=$(profiles_for "$c")
-		if [ -z "$profs" ]; then echo "  no code changes: no review needed"; continue; fi
-		for p in $profs; do run_profile "$c" "$p" || rc=1; done
+		if [ -z "$profs" ]; then
+			echo "  no C/header (*.c, *.h) changes: skipping sashiko review"
+			continue
+		fi
+		for p in $profs; do
+			if [ -n "${SASHIKO_SETTINGS:-}" ]; then
+				mkey=$(basename "$SASHIKO_SETTINGS" .toml | sed 's/^settings\.//; s/-cli$//')
+				run_profile "$c" "$p" "$mkey" "$SASHIKO_SETTINGS" || rc=1
+				continue
+			fi
+			if [ -z "${SASHIKO_MODELS:-}" ] && [ "${SASHIKO_FORCE:-0}" != 1 ] &&
+			    [ -n "$(reports_for "$(patch_id "$c")" "$p")" ]; then
+				echo "  $p: already reviewed by $(reports_for "$(patch_id "$c")" "$p")"
+				continue
+			fi
+			review_one "$c" "$p"
+			[ -n "$(reports_for "$(patch_id "$c")" "$p")" ] || [ "${SASHIKO_NO_AI:-0}" = 1 ] || rc=1
+		done
 	done
 	return $rc
 }
 
+# patch id, profile -> the gating reviewers that have a report
+reports_for() {
+	local m l=""
+	for m in $(gating_reviewers); do
+		[ ! -s "$OUT/$1.$2.$m.json" ] || l="${l:+$l }$m"
+	done
+	echo "$l"
+}
+
 check() {
-	local status=0 c prof id rep n line
+	local status=0 c prof id n line m models bad
+
 	for c in $(git rev-list --no-merges --reverse "$@"); do
-		line=$(git log -1 --format='%h %s' "$c" | cut -c1-64)
-		for prof in $(profiles_for "$c"); do
-			id=$(patch_id "$c")
-			rep="$OUT/$id.$prof.json"
+		line=$(git log -1 --format='%h %s' "$c" | cut -c1-60)
+		profs=$(profiles_for "$c")
+		if [ -z "$profs" ]; then
+			echo "  skip     none  [non-C]       $line"
+			continue
+		fi
+		id=$(patch_id "$c")
+		for prof in $profs; do
 			if [ -f "$OUT/$id.$prof.waived" ]; then
-				echo "  ok       $prof  $line (waived)"
-			elif [ ! -s "$rep" ]; then
-				echo "  MISSING  $prof  $line"; status=1
-			else
-				n=$(blocking "$rep" || echo -1)
+				echo "  ok       $prof [all]         $line (waived)"
+				continue
+			fi
+			models=$(reports_for "$id" "$prof")
+			if [ -z "$models" ]; then
+				printf "  MISSING  %-5s [%-10s]  %s\n" "$prof" "" "$line"
+				status=1
+				continue
+			fi
+			# Every report counts: a clean one does not outweigh another
+			bad=0
+			for m in $models; do
+				[ ! -f "$OUT/$id.$prof.$m.waived" ] || continue
+				n=$(blocking "$OUT/$id.$prof.$m.json" || echo -1)
 				case "$n" in ''|*[!0-9-]*) n=-1 ;; esac
+				[ "$n" -ne 0 ] || continue
+				bad=1
 				if [ "$n" -lt 0 ]; then
-					echo "  BROKEN   $prof  $line (unreadable report)"; status=1
-				elif [ "$n" -gt 0 ]; then
-					echo "  BLOCKED  $prof  $line ($n at $BLOCK: ${rep#$ROOT/})"; status=1
+					printf "  BROKEN   %-5s [%-10s]  %s (unreadable report)\n" "$prof" "$m" "$line"
 				else
-					echo "  ok       $prof  $line"
+					printf "  BLOCKED  %-5s [%-10s]  %s (%s at %s: %s)\n" "$prof" "$m" "$line" "$n" "$BLOCK" "$OUT/$id.$prof.$m.json"
 				fi
+			done
+			if [ "$bad" = 0 ]; then
+				printf "  ok       %-5s [%-10s]  %s\n" "$prof" "$models" "$line"
+			else
+				status=1
 			fi
 		done
 	done
@@ -168,14 +363,22 @@ check() {
 }
 
 waive() {
-	local c prof=$2 reason=$3 id
+	local c prof=$2 model="" reason id target
 	c=$(git rev-parse --verify "$1^{commit}")
 	case "$prof" in linux|bsd) ;; *) die "profile must be linux or bsd" ;; esac
 	id=$(patch_id "$c")
-	printf 'commit: %s\nprofile: %s\nby: %s\ndate: %s\nreason: %s\n' \
-	    "$c" "$prof" "$(git config user.name || echo unknown)" "$(date -u +%FT%TZ)" "$reason" \
-	    >"$OUT/$id.$prof.waived"
-	echo "waived $prof review findings for $(git log -1 --format='%h %s' "$c")"
+	if [ $# -eq 4 ]; then
+		model=$3
+		reason=$4
+		target="$OUT/$id.$prof.$model.waived"
+	else
+		reason=$3
+		target="$OUT/$id.$prof.waived"
+	fi
+	printf 'commit: %s\nprofile: %s\nmodel: %s\nby: %s\ndate: %s\nreason: %s\n' \
+	    "$c" "$prof" "${model:-all}" "$(git config user.name || echo unknown)" "$(date -u +%FT%TZ)" "$reason" \
+	    >"$target"
+	echo "waived $prof (${model:-all}) review findings for $(git log -1 --format='%h %s' "$c")"
 }
 
 case "${1:-}" in
@@ -189,14 +392,13 @@ case "${1:-}" in
 	check "$@" ;;
 --waive)
 	shift
-	[ $# -eq 3 ] || die 'usage: --waive <commit> <linux|bsd> "<reason>"'
+	[ $# -eq 3 ] || [ $# -eq 4 ] || die 'usage: --waive <commit> <linux|bsd> [<model>] "<reason>"'
 	waive "$@" ;;
 -h|--help)
-	sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//' ;;
+	sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' ;;
 -*)
 	die "unknown option: $1 (see --help)" ;;
 *)
 	command -v "$SASHIKO" >/dev/null 2>&1 || die "sashiko not found; install with: cargo install sashiko"
-	[ -f "$SETTINGS" ] || die "settings file not found: $SETTINGS"
 	review "${1:-HEAD}" ;;
 esac

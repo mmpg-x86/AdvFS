@@ -37,38 +37,102 @@ struct advfs_sbm_pg {
 };
 
 /* ------------------------------------------------------------------ */
-/* Free-run rb-tree: sorted by (count DESC, start ASC) for best-fit  */
+/* Runs of free blocks, in one tree by size, the largest first, and   */
+/* in one by address, which finds the neighbours of a new run         */
 /* ------------------------------------------------------------------ */
 
 struct advfs_free_run {
 	struct rb_node	node;
+	struct rb_node	addr_node;
 	uint32_t	start;
 	uint32_t	count;
 };
 
-static void
-insert_free_run(struct rb_root *root, struct advfs_free_run *new)
+static bool run_larger(struct rb_node *a, const struct rb_node *b)
 {
-	struct rb_node **link = &root->rb_node;
-	struct rb_node *parent = NULL;
+	const struct advfs_free_run *x =
+	    rb_entry(a, struct advfs_free_run, node);
+	const struct advfs_free_run *y =
+	    rb_entry(b, struct advfs_free_run, node);
 
-	while (*link) {
-		struct advfs_free_run *e =
-		    rb_entry(*link, struct advfs_free_run, node);
+	return x->count != y->count ? x->count > y->count :
+	    x->start < y->start;
+}
 
-		parent = *link;
-		if (new->count > e->count)
-			link = &(*link)->rb_left;
-		else if (new->count < e->count)
-			link = &(*link)->rb_right;
-		else if (new->start < e->start)
-			link = &(*link)->rb_left;
-		else
-			link = &(*link)->rb_right;
+static bool run_before(struct rb_node *a, const struct rb_node *b)
+{
+	return rb_entry(a, struct advfs_free_run, addr_node)->start <
+	    rb_entry(b, struct advfs_free_run, addr_node)->start;
+}
+
+/* Callers hold sbm_lock, or nobody else has the volume yet */
+static void free_run_erase(struct advfs_volume *vol, struct advfs_free_run *fr)
+{
+	rb_erase(&fr->node, &vol->sbm_tree);
+	rb_erase(&fr->addr_node, &vol->sbm_addr_tree);
+}
+
+/* Add a run, as one with the runs that it touches */
+static void free_run_insert(struct advfs_volume *vol, struct advfs_free_run *fr)
+{
+	struct rb_node *n;
+
+	rb_add(&fr->addr_node, &vol->sbm_addr_tree, run_before);
+
+	n = rb_prev(&fr->addr_node);
+	if (n) {
+		struct advfs_free_run *prev =
+		    rb_entry(n, struct advfs_free_run, addr_node);
+
+		WARN_ON_ONCE(prev->start + prev->count > fr->start);
+		if (prev->start + prev->count == fr->start) {
+			fr->start = prev->start;
+			fr->count += prev->count;
+			free_run_erase(vol, prev);
+			kfree(prev);
+		}
 	}
+	n = rb_next(&fr->addr_node);
+	if (n) {
+		struct advfs_free_run *next =
+		    rb_entry(n, struct advfs_free_run, addr_node);
 
-	rb_link_node(&new->node, parent, link);
-	rb_insert_color(&new->node, root);
+		WARN_ON_ONCE(fr->start + fr->count > next->start);
+		if (fr->start + fr->count == next->start) {
+			fr->count += next->count;
+			free_run_erase(vol, next);
+			kfree(next);
+		}
+	}
+	rb_add(&fr->node, &vol->sbm_tree, run_larger);
+}
+
+static struct advfs_free_run *free_run_after(struct advfs_free_run *fr)
+{
+	struct rb_node *n = rb_next(&fr->addr_node);
+
+	return n ? rb_entry(n, struct advfs_free_run, addr_node) : NULL;
+}
+
+/* The first run by address that ends behind pos */
+static struct advfs_free_run *free_run_from(struct advfs_volume *vol,
+    uint32_t pos)
+{
+	struct rb_node *n = vol->sbm_addr_tree.rb_node;
+	struct advfs_free_run *found = NULL;
+
+	while (n) {
+		struct advfs_free_run *fr =
+		    rb_entry(n, struct advfs_free_run, addr_node);
+
+		if ((uint64_t)fr->start + fr->count > pos) {
+			found = fr;
+			n = n->rb_left;
+		} else {
+			n = n->rb_right;
+		}
+	}
+	return found;
 }
 
 /* Find smallest run >= need (best-fit) */
@@ -136,6 +200,23 @@ sbm_write_page(struct advfs_volume *vol, uint32_t pg_idx,
 	return vol->io.write(vol->io.ctx, off, pg, sizeof(*pg));
 }
 
+/* Whether all of the bits are set, or all of them clear. Same arguments as
+ * sbm_modify_bits_pinned(). */
+static bool
+sbm_bits_are(const void *data, uint32_t bit_in_pg, uint32_t count, int set)
+{
+	const struct advfs_sbm_pg *pg = data;
+	uint32_t cur;
+
+	for (cur = bit_in_pg; cur < bit_in_pg + count; cur++) {
+		uint32_t word = ADVFS_R32(pg->mapInt[cur / 32]);
+
+		if (((word >> (cur % 32)) & 1) != (set ? 1 : 0))
+			return false;
+	}
+	return true;
+}
+
 /* Modify bits in a pinned (buffer_head) SBM page — single page only.
  * data: pointer to the full 8K AdvFS page (from advfs_ftx_pin_buf).
  * bit_in_pg: starting bit offset within this SBM page.
@@ -171,12 +252,12 @@ sbm_modify_bits_pinned(void *data, uint32_t bit_in_pg,
 /* ------------------------------------------------------------------ */
 
 /*
- * SBM recovery helper: set or clear bits in an SBM page via io.read/io.write.
+ * SBM recovery helper: set or clear bits of one SBM page via io.read/io.write.
  * Used by redo/undo callbacks at mount-time recovery (FTX not available).
  * Phase 4.2: operates on the specified volume, not hardcoded vol1.
  */
 static int
-sbm_recovery_modify_vol(struct advfs_volume *vol, uint32_t start_cluster,
+sbm_recovery_modify_page(struct advfs_volume *vol, uint32_t start_cluster,
     uint32_t count, int set)
 {
 	struct advfs_sbm_pg *pg;
@@ -184,11 +265,6 @@ sbm_recovery_modify_vol(struct advfs_volume *vol, uint32_t start_cluster,
 	uint32_t bit_in_pg = start_cluster % SBM_BITS_PG;
 	uint32_t cur, end;
 	int rc;
-
-	/* Guard: single-page recovery only — reject cross-page spans.
-	 * Multi-page allocations would need a loop over SBM pages. */
-	if (bit_in_pg + count > SBM_BITS_PG)
-		return -EUCLEAN;
 
 	pg = kmalloc(sizeof(*pg), GFP_KERNEL);
 	if (!pg)
@@ -224,6 +300,26 @@ sbm_recovery_modify_vol(struct advfs_volume *vol, uint32_t start_cluster,
 	return rc == ADVFS_E_OK ? 0 : -EIO;
 }
 
+static int
+sbm_recovery_modify_vol(struct advfs_volume *vol, uint32_t start_cluster,
+    uint32_t count, int set)
+{
+	uint32_t n;
+	int err;
+
+	if ((uint64_t)start_cluster + count >
+	    (uint64_t)vol->sbm_pg_count * SBM_BITS_PG)
+		return -EUCLEAN;
+
+	for (; count; start_cluster += n, count -= n) {
+		n = min(count, SBM_BITS_PG - start_cluster % SBM_BITS_PG);
+		err = sbm_recovery_modify_page(vol, start_cluster, n, set);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
 /*
  * Phase 4.2: SBM recovery callbacks route to the correct volume
  * using r->vd_index from the FTX log record.
@@ -233,15 +329,16 @@ int fta_sbm_alloc_redo(struct super_block *sb, const void *rec, uint32_t len)
 	const struct ftx_sbm_rec *r = rec;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_volume *vol;
+	int err;
 
 	if (len < sizeof(*r))
 		return -EUCLEAN;
 	if (r->version != 1)
 		return -EOPNOTSUPP;
 
-	vol = advfs_extent_volume(sbi, r->vd_index);
+	vol = advfs_redo_volume(sbi, r->vd_index, &err);
 	if (!vol)
-		return -EUCLEAN;
+		return err;
 
 	return sbm_recovery_modify_vol(vol, r->start_cluster, r->count, 1);
 }
@@ -251,15 +348,16 @@ int fta_sbm_alloc_undo(struct super_block *sb, const void *rec, uint32_t len)
 	const struct ftx_sbm_rec *r = rec;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_volume *vol;
+	int err;
 
 	if (len < sizeof(*r))
 		return -EUCLEAN;
 	if (r->version != 1)
 		return -EOPNOTSUPP;
 
-	vol = advfs_extent_volume(sbi, r->vd_index);
+	vol = advfs_redo_volume(sbi, r->vd_index, &err);
 	if (!vol)
-		return -EUCLEAN;
+		return err;
 
 	return sbm_recovery_modify_vol(vol, r->start_cluster, r->count, 0);
 }
@@ -269,15 +367,16 @@ int fta_sbm_free_redo(struct super_block *sb, const void *rec, uint32_t len)
 	const struct ftx_sbm_rec *r = rec;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_volume *vol;
+	int err;
 
 	if (len < sizeof(*r))
 		return -EUCLEAN;
 	if (r->version != 1)
 		return -EOPNOTSUPP;
 
-	vol = advfs_extent_volume(sbi, r->vd_index);
+	vol = advfs_redo_volume(sbi, r->vd_index, &err);
 	if (!vol)
-		return -EUCLEAN;
+		return err;
 
 	return sbm_recovery_modify_vol(vol, r->start_cluster, r->count, 0);
 }
@@ -287,15 +386,16 @@ int fta_sbm_free_undo(struct super_block *sb, const void *rec, uint32_t len)
 	const struct ftx_sbm_rec *r = rec;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_volume *vol;
+	int err;
 
 	if (len < sizeof(*r))
 		return -EUCLEAN;
 	if (r->version != 1)
 		return -EOPNOTSUPP;
 
-	vol = advfs_extent_volume(sbi, r->vd_index);
+	vol = advfs_redo_volume(sbi, r->vd_index, &err);
 	if (!vol)
-		return -EUCLEAN;
+		return err;
 
 	return sbm_recovery_modify_vol(vol, r->start_cluster, r->count, 1);
 }
@@ -304,181 +404,149 @@ int fta_sbm_free_undo(struct super_block *sb, const void *rec, uint32_t len)
 /* Mount-time SBM scan → build rb-tree                                */
 /* ------------------------------------------------------------------ */
 
+/* The blocks from start to end - 1 are free. Those in front of the first
+ * data block are never given out. */
+static int sbm_scan_add(struct advfs_volume *vol, uint32_t start, uint32_t end)
+{
+	struct advfs_free_run *fr;
+
+	start = max_t(uint32_t, start, ADVFS_MIN_DATA_BLK);
+	if (start >= end)
+		return 0;
+	fr = kmalloc(sizeof(*fr), GFP_KERNEL);
+	if (!fr)
+		return -ENOMEM;
+	fr->start = start;
+	fr->count = end - start;
+	atomic64_add(fr->count, &vol->free_clusters);
+	free_run_insert(vol, fr);
+	return 0;
+}
+
 int advfs_sbm_init(struct advfs_volume *vol)
 {
+	uint32_t total, cluster = 0, run_start = 0;
 	struct advfs_sbm_pg *pg;
-	uint32_t p, w, b, cluster = 0;
-	uint32_t run_start = 0;
-	uint32_t max_clusters;
-	int in_run = 0;
-	int rc;
+	bool in_run = false;
+	uint32_t p, bit;
+	int err = 0;
+
+	vol->sbm_tree = RB_ROOT;
+	vol->sbm_addr_tree = RB_ROOT;
+	vol->total_clusters = 0;
+	atomic64_set(&vol->free_clusters, 0);
+
+	/* The bitmap has bits for more blocks than there are. A volume can
+	 * also be formatted smaller than its device. The last two numbers are
+	 * holes in an extent map. */
+	total = min3((uint64_t)bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ,
+	    (uint64_t)vol->sbm_pg_count * SBM_BITS_PG,
+	    (uint64_t)ADVFS_PERM_HOLE_START);
+	if (vol->vd_blk_cnt)
+		total = min(total, vol->vd_blk_cnt);
 
 	pg = kmalloc(sizeof(*pg), GFP_KERNEL);
 	if (!pg)
 		return -ENOMEM;
 
-	vol->total_clusters = 0;
-	atomic_set(&vol->free_clusters, 0);
-
-	/*
-	 * Bound the scan to actual volume capacity.  SBM pages have
-	 * 65472 bits each but the volume may have fewer clusters than
-	 * that.  Scanning past the real cluster count would create
-	 * phantom free runs that can never be allocated on disk.
-	 */
-	max_clusters = (uint32_t)(bdev_nr_bytes(vol->bdev) / ADVFS_PGSZ);
-
-	for (p = 0; p < vol->sbm_pg_count; p++) {
-		rc = sbm_read_page(vol, p, pg);
-		if (rc != ADVFS_E_OK) {
-			kfree(pg);
-			return -EIO;
+	for (p = 0; cluster < total && !err; p++) {
+		if (sbm_read_page(vol, p, pg) != ADVFS_E_OK) {
+			err = -EIO;
+			break;
 		}
+		for (bit = 0; bit < SBM_BITS_PG && cluster < total && !err;
+		    bit++, cluster++) {
+			uint32_t word = ADVFS_R32(pg->mapInt[bit / 32]);
+			bool free = !((word >> (bit % 32)) & 1);
 
-		for (w = 0; w < SBM_LONGS_PG; w++) {
-			uint32_t word = ADVFS_R32(pg->mapInt[w]);
-
-			for (b = 0; b < 32; b++, cluster++) {
-				int allocated;
-
-				/* Stop scanning beyond volume capacity */
-				if (cluster >= max_clusters)
-					goto done_scan;
-
-				allocated = (word >> b) & 1;
-
-				if (!allocated) {
-					if (!in_run) {
-						run_start = cluster;
-						in_run = 1;
-					}
-				} else {
-					if (in_run) {
-						struct advfs_free_run *fr;
-
-						fr = kmalloc(sizeof(*fr),
-						    GFP_KERNEL);
-						if (!fr) {
-							kfree(pg);
-							return -ENOMEM;
-						}
-						fr->start = run_start;
-						fr->count =
-						    cluster - run_start;
-						/* Clamp: exclude reserved
-						 * metadata blocks */
-						if (fr->start <
-						    ADVFS_MIN_DATA_BLK) {
-							uint32_t skip =
-							    ADVFS_MIN_DATA_BLK -
-							    fr->start;
-							if (skip >= fr->count) {
-								kfree(fr);
-								in_run = 0;
-								continue;
-							}
-							fr->start += skip;
-							fr->count -= skip;
-						}
-						insert_free_run(
-						    &vol->sbm_tree, fr);
-						atomic_add(fr->count,
-						    &vol->free_clusters);
-						in_run = 0;
-					}
-				}
-			}
+			if (free && !in_run)
+				run_start = cluster;
+			else if (!free && in_run)
+				err = sbm_scan_add(vol, run_start, cluster);
+			in_run = free;
 		}
 	}
-
-done_scan:
-	/* Flush trailing free run (must execute even when the inner loop
-	 * hits max_clusters and gotos here — otherwise the last run is
-	 * silently lost, causing free space undercount). */
-	if (in_run) {
-		struct advfs_free_run *fr;
-
-		fr = kmalloc(sizeof(*fr), GFP_KERNEL);
-		if (!fr) {
-			printk(KERN_WARNING "advfs: SBM init: kmalloc "
-			    "failed for trailing free run at cluster %u,"
-			    " %u free pages will be invisible until next"
-			    " mount\n",
-			    run_start, cluster - run_start);
-			goto out;
-		}
-		fr->start = run_start;
-		fr->count = cluster - run_start;
-		/* Clamp reserved blocks */
-		if (fr->start < ADVFS_MIN_DATA_BLK) {
-			uint32_t skip = ADVFS_MIN_DATA_BLK - fr->start;
-
-			if (skip >= fr->count) {
-				kfree(fr);
-				goto out;
-			}
-			fr->start += skip;
-			fr->count -= skip;
-		}
-		insert_free_run(&vol->sbm_tree, fr);
-		atomic_add(fr->count, &vol->free_clusters);
-	}
-out:
-
-	vol->total_clusters = cluster;
+	if (!err && in_run)
+		err = sbm_scan_add(vol, run_start, total);
 	kfree(pg);
+	if (err) {
+		advfs_sbm_destroy_vol(vol);
+		return err;
+	}
+	vol->total_clusters = total;
 	return 0;
 }
 
 void advfs_sbm_destroy_vol(struct advfs_volume *vol)
 {
-	struct rb_node *n;
+	struct advfs_free_run *fr, *next;
 
-	while ((n = rb_first(&vol->sbm_tree)) != NULL) {
-		struct advfs_free_run *fr =
-		    rb_entry(n, struct advfs_free_run, node);
-		rb_erase(n, &vol->sbm_tree);
+	rbtree_postorder_for_each_entry_safe(fr, next, &vol->sbm_tree, node)
 		kfree(fr);
-	}
+	vol->sbm_tree = RB_ROOT;
+	vol->sbm_addr_tree = RB_ROOT;
 }
 
 /* ------------------------------------------------------------------ */
 /* Volume selection policy (DP-4.0 §5)                                */
 /* ------------------------------------------------------------------ */
 
+/* Free pages that data leaves on volumes other than the first, for the mcells
+ * of the extents that are there */
+#define ADVFS_VOL_RESERVE	32
+
 /*
- * advfs_alloc_pick_volume -- select volume with most free space.
- *
- * Phase 4.2: scans all ACTIVE volumes, returns the one with the
- * highest atomic_read(&vol->free_clusters). Lockless reads —
- * no sbm_lock acquisition (DP-4.0-R6).
- *
- * Returns ERR_PTR(-ENOSPC) if no ACTIVE volume has free space.
- *
- * TODO(Phase 4.3): add locality hints — prefer the volume that
- * holds the file's primary mcell (affinity) to reduce cross-volume
- * I/O. For now, most-free-space is sufficient.
+ * Free pages that data and new files leave for the BMT to grow. A file gets its
+ * blocks when it is written to, but the mcells for its extent map only when the
+ * inode goes to disk, and by then it is too late to fail: the write has
+ * succeeded. All volumes keep the pages for all of these mcells, as it is not
+ * known which files have pieces where.
  */
-struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi)
+int advfs_vol_reserve(const struct advfs_volume *vol)
 {
-	struct advfs_volume *best = NULL;
-	int best_free = 0;	/* signed: negative atomic_read ⇒ skip */
+	int base = vol->vd_index == 1 ?
+	    clamp_t(int, vol->total_clusters / 1024, 4, 64) :
+	    ADVFS_VOL_RESERVE;
+
+	return base + DIV_ROUND_UP(max(atomic_read(
+	    &ADVFS_SB(vol->kern_ctx.sb)->map_need), 0), ADVFS_BSPG_CELLS);
+}
+
+/* Free space for data, without waiting for locks */
+static int64_t vol_data_room(const struct advfs_volume *vol)
+{
+	if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
+		return 0;
+	return atomic64_read(&vol->free_clusters) -
+	    advfs_vol_reserve(vol);
+}
+
+/*
+ * The volume for new blocks of a file: number near, where its blocks before
+ * them are, as long as it has count pages, otherwise the one with the most
+ * free space. An extent map that goes back and forth takes a mcell for every
+ * change of the volume. ERR_PTR(-ENOSPC) if all of them are full.
+ */
+struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi,
+    uint32_t near, uint32_t count)
+{
+	struct advfs_volume *best = near ? advfs_extent_volume(sbi, near) :
+	    NULL;
+	int64_t best_free = 0;
 	uint32_t i;
 
+	if (best && vol_data_room(best) >= count)
+		return best;
+	best = NULL;
+
 	for (i = 0; i < sbi->max_vd_index; i++) {
-		struct advfs_volume *vol = &sbi->vols[i];
-		int free_cnt;
+		int64_t room = vol_data_room(&sbi->vols[i]);
 
-		if (READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
-			continue;
-
-		free_cnt = atomic_read(&vol->free_clusters);
-		if (free_cnt > best_free) {
-			best_free = free_cnt;
-			best = vol;
+		if (room > best_free) {
+			best_free = room;
+			best = &sbi->vols[i];
 		}
 	}
-
 	return best ? best : ERR_PTR(-ENOSPC);
 }
 
@@ -486,236 +554,409 @@ struct advfs_volume *advfs_alloc_pick_volume(struct advfs_sb_info *sbi)
 /* Per-volume allocation / free API (Phase 4.2)                       */
 /* ------------------------------------------------------------------ */
 
+/* Clusters from start on that are in the same SBM page, at most count */
+uint32_t advfs_sbm_chunk(uint32_t start, uint32_t count)
+{
+	return min_t(uint32_t, count, SBM_BITS_PG - start % SBM_BITS_PG);
+}
+
+/* Last part of a run that is on one SBM page */
+uint32_t advfs_sbm_last_chunk(uint32_t start, uint32_t count)
+{
+	return min_t(uint32_t, count, (start + count - 1) % SBM_BITS_PG + 1);
+}
+
+/* Count one more run in b, or return false if there is no room for it */
+bool advfs_bits_add(struct advfs_bits *b, const struct advfs_volume *vol,
+    uint32_t start)
+{
+	uint32_t page = start / SBM_BITS_PG;
+	bool other = !b->runs || b->vol != vol || b->page != page;
+
+	if (b->runs >= b->max_runs || (other && b->pages >= b->max_pages))
+		return false;
+	b->runs++;
+	b->pages += other;
+	b->vol = vol;
+	b->page = page;
+	return true;
+}
+
+/*
+ * Set or clear the bits of clusters that share a SBM page and log it, as a
+ * child of parent. Every record is about one page: that is all that replay
+ * can do with it. Bits that already are what they should become mean that the
+ * bitmap and the caller disagree about whose blocks these are, and nothing is
+ * changed.
+ */
+static int sbm_change_bits(struct advfs_sb_info *sbi,
+    struct advfs_volume *vol, struct advfs_ftx_handle *parent,
+    uint32_t start, uint32_t count, int set)
+{
+	struct advfs_ftx_handle handle;
+	struct ftx_sbm_rec rec = { 0 };
+	struct buffer_head *bh;
+	void *buf;
+	int err;
+
+	bh = advfs_ftx_pin_page(sbi, parent, vol->bdev,
+	    vol->sbm_blk + start / SBM_BITS_PG);
+	if (!bh)
+		return -EIO;
+	buf = advfs_ftx_pin_buf(parent, bh);
+	if (!buf)
+		return -EIO;
+
+	if (!sbm_bits_are(buf, start % SBM_BITS_PG, count, !set)) {
+		advfs_corrupt(sbi->sb,
+		    "volume %u: blocks %u+%u to be %s are not all %s\n",
+		    vol->vd_index, start, count,
+		    set ? "allocated" : "freed", set ? "free" : "in use");
+		return -EUCLEAN;
+	}
+	sbm_modify_bits_pinned(buf, start % SBM_BITS_PG, count, set);
+	advfs_ftx_mark_dirty(parent, bh);
+
+	rec.version = 1;
+	rec.vd_index = vol->vd_index;
+	rec.start_cluster = start;
+	rec.count = count;
+
+	err = advfs_ftx_start(sbi, parent, &handle);
+	if (err)
+		return err;
+	return advfs_ftx_done(sbi, &handle, set ? FTA_BS_SBM_ALLOC_BITS_V1 :
+	    FTA_BS_SBM_FREE_BITS_V1, &rec, sizeof(rec), &rec, sizeof(rec));
+}
+
+/* Mark a run from advfs_extent_take() as in use, as children of parent */
+int advfs_extent_set_bits(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *parent, struct advfs_volume *vol,
+    uint32_t start, uint32_t count)
+{
+	uint32_t done, n;
+	int err = 0;
+
+	for (done = 0; done < count && !err; done += n) {
+		n = advfs_sbm_chunk(start + done, count - done);
+		err = sbm_change_bits(sbi, vol, parent, start + done, n, 1);
+	}
+	return err;
+}
+
+/* Let the allocator have a run */
+static void sbm_tree_add(struct advfs_volume *vol, struct advfs_free_run *fr,
+    uint32_t start, uint32_t count)
+{
+	fr->start = start;
+	fr->count = count;
+
+	mutex_lock(&vol->sbm_lock);
+	if (READ_ONCE(vol->state) == ADVFS_VDS_UNUSED) {
+		/* Taken out of the domain after the file was deleted */
+		kfree(fr);
+	} else {
+		free_run_insert(vol, fr);
+		atomic64_add(count, &vol->free_clusters);
+	}
+	mutex_unlock(&vol->sbm_lock);
+}
+
+/*
+ * Take a run of free blocks, in memory only. Until the caller has set their
+ * bits with advfs_extent_set_runs(), a crash frees them again, so nothing on
+ * disk may refer to them. meta is for the BMT when it has to grow: it can have
+ * what others must leave, see advfs_vol_reserve().
+ */
+int advfs_extent_take(struct advfs_volume *vol, uint32_t count,
+    bool meta, uint32_t *vdblk_out)
+{
+	struct advfs_free_run *fr;
+	enum advfs_vd_state st;
+
+	if (!vol)
+		return -ENOSPC;
+
+again:
+	mutex_lock(&vol->sbm_lock);
+
+	/* It changes under the lock: no file gets blocks from a volume once
+	 * it is being emptied. Its BMT can still have to grow, for extent
+	 * mcells of files that are not through. */
+	st = READ_ONCE(vol->state);
+	if (st != ADVFS_VDS_ACTIVE && !(meta && st == ADVFS_VDS_DRAINING)) {
+		mutex_unlock(&vol->sbm_lock);
+		return -ENOSPC;
+	}
+	if (!meta && atomic64_read(&vol->free_clusters) - count <
+	    advfs_vol_reserve(vol)) {
+		mutex_unlock(&vol->sbm_lock);
+		return -ENOSPC;
+	}
+
+	fr = find_best_fit(&vol->sbm_tree, count);
+	if (!fr && vol->trimming >= count) {
+		unsigned int seq = vol->trim_seq;
+
+		/* Not full: advfs_trim_volume() has a piece, for as long as
+		 * the device needs to discard it */
+		mutex_unlock(&vol->sbm_lock);
+		wait_event(vol->trim_wait, READ_ONCE(vol->trim_seq) != seq);
+		goto again;
+	}
+	if (!fr || fr->start < ADVFS_MIN_DATA_BLK ||
+	    (uint64_t)fr->start + count > vol->total_clusters ||
+	    (fr->start % SBM_BITS_PG + (uint64_t)count - 1) / SBM_BITS_PG >=
+	    FTX_MAX_PINS) {
+		mutex_unlock(&vol->sbm_lock);
+		return -ENOSPC;
+	}
+
+	*vdblk_out = fr->start;
+	free_run_erase(vol, fr);
+	if (fr->count == count) {
+		kfree(fr);
+	} else {
+		fr->start += count;
+		fr->count -= count;
+		free_run_insert(vol, fr);
+	}
+	WARN_ON_ONCE(atomic64_sub_return(count, &vol->free_clusters) < 0);
+
+	mutex_unlock(&vol->sbm_lock);
+	return 0;
+}
+
+/* Give back blocks whose bits are not set */
+void advfs_extent_give(struct advfs_volume *vol, uint32_t vdblk,
+    uint32_t count)
+{
+	sbm_tree_add(vol, kmalloc(sizeof(struct advfs_free_run),
+	    GFP_NOFS | __GFP_NOFAIL), vdblk, count);
+}
+
+/* Set or clear the bits of up to ADVFS_RUN_BATCH runs in one transaction */
+static int sbm_change_runs(struct advfs_sb_info *sbi,
+    const struct advfs_run *const *runs, uint32_t n, int set)
+{
+	struct advfs_ftx_handle handle;
+	uint32_t i;
+	int err;
+
+	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
+	if (err)
+		return err;
+	for (i = 0; i < n && !err; i++)
+		err = sbm_change_bits(sbi, runs[i]->vol, &handle,
+		    runs[i]->start, runs[i]->count, set);
+	if (err) {
+		advfs_ftx_fail(sbi, &handle);
+		return err;
+	}
+	return advfs_ftx_done(sbi, &handle, 0, NULL, 0, NULL, 0);
+}
+
+/* Mark blocks from advfs_extent_take() as in use. All of them or none. */
+int advfs_extent_set_runs(struct super_block *sb,
+    const struct advfs_run *runs, uint32_t n)
+{
+	const struct advfs_run *p[ADVFS_RUN_BATCH];
+	uint32_t i;
+
+	if (WARN_ON_ONCE(n > ADVFS_RUN_BATCH))
+		return -EINVAL;
+	for (i = 0; i < n; i++)
+		p[i] = &runs[i];
+	return sbm_change_runs(ADVFS_SB(sb), p, n, 1);
+}
+
+/*
+ * Let the allocator have blocks whose release is on disk, for
+ * advfs_extent_release(). With the discard option the device gets to know
+ * first, while nobody can have the blocks yet. It is only a hint, so errors do
+ * not matter. Not without a log, as a crash can bring the file back then.
+ */
+void advfs_extent_discard_give(struct advfs_volume *vol, uint32_t start,
+    uint32_t count)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(vol->kern_ctx.sb);
+
+	if (READ_ONCE(sbi->discard)) {
+		enum advfs_vd_state st;
+
+		/* Keeps the device open if the volume is being removed */
+		down_read(&sbi->bdev_sem);
+		st = READ_ONCE(vol->state);
+		if (sbi->journal.active && !sbi->journal.failed &&
+		    (st == ADVFS_VDS_ACTIVE || st == ADVFS_VDS_DRAINING) &&
+		    bdev_max_discard_sectors(vol->bdev))
+			blkdev_issue_discard(vol->bdev,
+			    (sector_t)start * (ADVFS_PGSZ >> SECTOR_SHIFT),
+			    (sector_t)count * (ADVFS_PGSZ >> SECTOR_SHIFT),
+			    GFP_NOFS);
+		up_read(&sbi->bdev_sem);
+	}
+	advfs_extent_give(vol, start, count);
+}
+
+/* Clear the bits of all runs on the list, as children of parent. The caller
+ * lets the allocator have the blocks once the root has committed. */
+int advfs_extent_clear_runs(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *parent, struct list_head *runs)
+{
+	struct advfs_run *r;
+	int err = 0;
+
+	list_for_each_entry(r, runs, list) {
+		err = r->start < ADVFS_MIN_DATA_BLK ||
+		    (uint64_t)r->start + r->count > r->vol->total_clusters ?
+		    -EUCLEAN :
+		    sbm_change_bits(sbi, r->vol, parent, r->start, r->count,
+		    0);
+		if (err)
+			break;
+	}
+	return err;
+}
+
+/*
+ * Free the blocks of all runs on the list, many to a transaction, and empty
+ * the list. As in advfs_extent_free_vol(), the allocator gets blocks only
+ * after the commit. Goes on after an error and returns the first one.
+ */
+int advfs_extent_free_runs(struct super_block *sb, struct list_head *runs)
+{
+	struct advfs_run *r, *batch[ADVFS_RUN_BATCH];
+	int ret = 0;
+
+	while (!list_empty(runs)) {
+		uint32_t n = 0, i;
+		int err;
+
+		while (n < ADVFS_RUN_BATCH &&
+		    (r = list_first_entry_or_null(runs, struct advfs_run,
+		    list))) {
+			list_del(&r->list);
+			if (r->start < ADVFS_MIN_DATA_BLK ||
+			    (uint64_t)r->start + r->count >
+			    r->vol->total_clusters) {
+				ret = ret ? ret : -EUCLEAN;
+				kfree(r);
+				continue;
+			}
+			batch[n++] = r;
+		}
+		if (!n)
+			break;
+
+		err = sbm_change_runs(ADVFS_SB(sb),
+		    (const struct advfs_run *const *)batch, n, 0);
+		/* One bad run must not keep the others */
+		for (i = 0; i < n; i++) {
+			r = batch[i];
+			if (!err)
+				advfs_extent_release(r->vol, r->start,
+				    r->count);
+			else if (err == -EUCLEAN && n > 1)
+				advfs_extent_free_vol(sb, r->vol, r->start,
+				    r->count);
+			kfree(r);
+		}
+		ret = ret ? ret : err;
+	}
+	return ret;
+}
+
 /*
  * advfs_extent_alloc_vol -- allocate `count` contiguous clusters on `vol`.
  *
- * Two-phase pattern for lock ordering (DP-2.L):
- *   Phase 1 (under vol->sbm_lock): rb-tree update + decrement free_clusters
- *   Phase 2 (sbm_lock released): FTX pin_page → set SBM bits → ftx_done
+ * The run is taken out of the rb-tree first, then its bits are set in a
+ * transaction of its own. sbm_lock is not held while the transaction runs,
+ * and callers must not be in a transaction: only once the root has committed
+ * is it known whether the blocks are allocated.
  *
- * Lock ordering: never hold two sbm_locks simultaneously.
- * sbm_lock is level 5a — below ftx_lock(2) and log_lock(3).
- * Callers must NOT hold any sbm_lock on entry.
- *
- * Returns 0 on success, -ENOSPC / -EIO on failure.
+ * Returns 0 on success, -ENOSPC / -EIO / -EUCLEAN on failure.
  */
 int advfs_extent_alloc_vol(struct super_block *sb, struct advfs_volume *vol,
-    struct advfs_ftx_handle *parent,
     uint32_t count, uint32_t *vdblk_out)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	struct advfs_free_run *fr;
 	struct advfs_ftx_handle handle;
-	struct buffer_head *bh;
-	struct ftx_sbm_rec redo, undo;
-	uint32_t start, pg_idx, bit_in_pg;
+	uint32_t start;
 	int err;
 
-	if (!vol || READ_ONCE(vol->state) != ADVFS_VDS_ACTIVE)
-		return -ENOSPC;
-
-	/* ---- Phase 1: rb-tree update under sbm_lock ---- */
-	mutex_lock(&vol->sbm_lock);
-
-	fr = find_best_fit(&vol->sbm_tree, count);
-	if (!fr) {
-		mutex_unlock(&vol->sbm_lock);
-		return -ENOSPC;
-	}
-
-	if (fr->start + count > vol->total_clusters) {
-		mutex_unlock(&vol->sbm_lock);
-		return -ENOSPC;
-	}
-
-	if (fr->start < ADVFS_MIN_DATA_BLK) {
-		mutex_unlock(&vol->sbm_lock);
-		return -ENOSPC;
-	}
-
-	start = fr->start;
-	*vdblk_out = start;
-
-	/* Update rb-tree: mark blocks as used (in-memory only) */
-	if (fr->count == count) {
-		rb_erase(&fr->node, &vol->sbm_tree);
-		kfree(fr);
-	} else {
-		rb_erase(&fr->node, &vol->sbm_tree);
-		fr->start += count;
-		fr->count -= count;
-		insert_free_run(&vol->sbm_tree, fr);
-	}
-	WARN_ON_ONCE(atomic_sub_return(count, &vol->free_clusters) < 0);
-
-	mutex_unlock(&vol->sbm_lock);
-	/* ---- sbm_lock released ---- */
-
-	/* ---- Phase 2: SBM on-disk write under FTX ---- */
-	pg_idx = start / SBM_BITS_PG;
-	bit_in_pg = start % SBM_BITS_PG;
-
-	err = advfs_ftx_start(sbi, parent ? parent : FTX_NILH, &handle);
+	err = advfs_extent_take(vol, count, false, &start);
 	if (err)
-		goto restore_tree;
+		return err;
 
-	bh = advfs_ftx_pin_page(sbi, &handle, vol->bdev,
-	    vol->sbm_blk + pg_idx);
-	if (!bh) {
+	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
+	if (err)
+		goto restore;
+
+	err = advfs_extent_set_bits(sbi, &handle, vol, start, count);
+	if (err)
 		advfs_ftx_fail(sbi, &handle);
-		err = -EIO;
-		goto restore_tree;
-	}
-
-	{
-		void *sbm_buf = advfs_ftx_pin_buf(&handle, bh);
-
-		if (WARN_ON_ONCE(!sbm_buf)) {
-			advfs_ftx_fail(sbi, &handle);
-			err = -EIO;
-			goto restore_tree;
-		}
-		sbm_modify_bits_pinned(sbm_buf, bit_in_pg, count, 1);
-	}
-	advfs_ftx_mark_dirty(&handle, bh);
-
-	memset(&redo, 0, sizeof(redo));
-	redo.version = 1;
-	redo.vd_index = vol->vd_index;
-	redo.start_cluster = start;
-	redo.count = count;
-	undo = redo;
-
-	err = advfs_ftx_done(sbi, &handle, FTA_BS_SBM_ALLOC_BITS_V1,
-	    &redo, sizeof(redo), &undo, sizeof(undo));
+	else
+		err = advfs_ftx_done(sbi, &handle, 0, NULL, 0, NULL, 0);
 	if (err)
-		goto restore_tree;
+		goto restore;
 
+	*vdblk_out = start;
 	return 0;
 
-restore_tree:
-	/* FTX failed: restore rb-tree to mark blocks as free.
-	 * M1 (review): if kmalloc fails here, blocks are leaked from the
-	 * in-memory tree until next mount (SBM scan rebuilds rb-tree). */
-	mutex_lock(&vol->sbm_lock);
-	{
-		struct advfs_free_run *new_fr;
-
-		new_fr = kmalloc(sizeof(*new_fr), GFP_NOFS);
-		if (new_fr) {
-			new_fr->start = start;
-			new_fr->count = count;
-			insert_free_run(&vol->sbm_tree, new_fr);
-			atomic_add(count, &vol->free_clusters);
-		}
-	}
-	mutex_unlock(&vol->sbm_lock);
+restore:
+	/* What the bitmap has in use must not be handed out again */
+	if (err != -EUCLEAN)
+		advfs_extent_give(vol, start, count);
 	return err;
 }
 
 /*
  * advfs_extent_free_vol -- free `count` contiguous clusters on `vol`.
  *
- * Two-phase pattern (same lock ordering as extent_alloc_vol).
- * Callers must NOT hold any sbm_lock on entry.
+ * The allocator gets the blocks after the transaction that frees them has
+ * committed. Before that, another file could take them, and a crash or an
+ * error would leave them with two owners. For the same reason callers must
+ * not be in a transaction. On error, blocks up to some SBM page boundary can
+ * have been freed; the rest stays allocated.
  */
 int advfs_extent_free_vol(struct super_block *sb, struct advfs_volume *vol,
-    struct advfs_ftx_handle *parent,
     uint32_t vdblk, uint32_t count)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	struct advfs_free_run *fr;
 	struct advfs_ftx_handle handle;
-	struct buffer_head *bh;
-	struct ftx_sbm_rec redo, undo;
-	uint32_t pg_idx, bit_in_pg;
-	int err;
+	enum advfs_vd_state st;
+	uint32_t done, n;
+	int err = 0;
 
-	{
-		enum advfs_vd_state st;
+	if (!vol)
+		return -EINVAL;
+	st = READ_ONCE(vol->state);
+	if (st != ADVFS_VDS_ACTIVE && st != ADVFS_VDS_DRAINING)
+		return -EINVAL;
 
-		if (!vol)
-			return -EINVAL;
-		st = READ_ONCE(vol->state);
-		if (st != ADVFS_VDS_ACTIVE && st != ADVFS_VDS_DRAINING)
-			return -EINVAL;
-	}
-
-	if (vdblk < ADVFS_MIN_DATA_BLK)
+	if (vdblk < ADVFS_MIN_DATA_BLK ||
+	    (uint64_t)vdblk + count > vol->total_clusters)
 		return -EUCLEAN;
 
-	/* ---- Phase 1: rb-tree update under sbm_lock ---- */
-	fr = kmalloc(sizeof(*fr), GFP_NOFS);
-	if (!fr)
-		return -ENOMEM;
+	for (done = 0; done < count; done += n) {
+		n = advfs_sbm_chunk(vdblk + done, count - done);
 
-	mutex_lock(&vol->sbm_lock);
-	fr->start = vdblk;
-	fr->count = count;
-	insert_free_run(&vol->sbm_tree, fr);
-	atomic_add(count, &vol->free_clusters);
-	mutex_unlock(&vol->sbm_lock);
-
-	/* ---- Phase 2: SBM on-disk write under FTX ---- */
-	pg_idx = vdblk / SBM_BITS_PG;
-	bit_in_pg = vdblk % SBM_BITS_PG;
-
-	err = advfs_ftx_start(sbi, parent ? parent : FTX_NILH, &handle);
-	if (err)
-		goto restore_tree;
-
-	bh = advfs_ftx_pin_page(sbi, &handle, vol->bdev,
-	    vol->sbm_blk + pg_idx);
-	if (!bh) {
-		advfs_ftx_fail(sbi, &handle);
-		err = -EIO;
-		goto restore_tree;
-	}
-
-	{
-		void *sbm_buf = advfs_ftx_pin_buf(&handle, bh);
-
-		if (WARN_ON_ONCE(!sbm_buf)) {
+		err = advfs_ftx_start(sbi, FTX_NILH, &handle);
+		if (err)
+			break;
+		err = sbm_change_bits(sbi, vol, &handle, vdblk + done, n, 0);
+		if (err) {
 			advfs_ftx_fail(sbi, &handle);
-			err = -EIO;
-			goto restore_tree;
+			break;
 		}
-		sbm_modify_bits_pinned(sbm_buf, bit_in_pg, count, 0);
+		err = advfs_ftx_done(sbi, &handle, 0, NULL, 0, NULL, 0);
+		if (err)
+			break;
 	}
-	advfs_ftx_mark_dirty(&handle, bh);
 
-	memset(&redo, 0, sizeof(redo));
-	redo.version = 1;
-	redo.vd_index = vol->vd_index;
-	redo.start_cluster = vdblk;
-	redo.count = count;
-	undo = redo;
-
-	err = advfs_ftx_done(sbi, &handle, FTA_BS_SBM_FREE_BITS_V1,
-	    &redo, sizeof(redo), &undo, sizeof(undo));
-	if (err)
-		goto restore_tree;
-
-	return 0;
-
-restore_tree:
-	/* FTX failed: remove the free run we just inserted */
-	mutex_lock(&vol->sbm_lock);
-	{
-		struct rb_node *n;
-		struct advfs_free_run *f;
-
-		for (n = rb_first(&vol->sbm_tree); n; n = rb_next(n)) {
-			f = rb_entry(n, struct advfs_free_run, node);
-			if (f->start == vdblk && f->count == count) {
-				rb_erase(n, &vol->sbm_tree);
-				kfree(f);
-				atomic_sub(count, &vol->free_clusters);
-				break;
-			}
-		}
-	}
-	mutex_unlock(&vol->sbm_lock);
+	if (done)
+		advfs_extent_release(vol, vdblk, done);
 	return err;
 }
 
@@ -732,13 +973,11 @@ restore_tree:
  * Volume-aware callers use advfs_alloc_pick_volume + alloc_vol.
  */
 int advfs_extent_alloc(struct super_block *sb,
-    struct advfs_ftx_handle *parent,
     uint32_t count, uint32_t *vdblk_out)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 
-	return advfs_extent_alloc_vol(sb, advfs_vol1(sbi), parent,
-	    count, vdblk_out);
+	return advfs_extent_alloc_vol(sb, advfs_vol1(sbi), count, vdblk_out);
 }
 
 /*
@@ -748,11 +987,115 @@ int advfs_extent_alloc(struct super_block *sb,
  * Volume-aware callers use advfs_extent_free_vol directly.
  */
 int advfs_extent_free(struct super_block *sb,
-    struct advfs_ftx_handle *parent,
     uint32_t vdblk, uint32_t count)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 
-	return advfs_extent_free_vol(sb, advfs_vol1(sbi), parent,
-	    vdblk, count);
+	return advfs_extent_free_vol(sb, advfs_vol1(sbi), vdblk, count);
+}
+
+/*
+ * The next run of free blocks that ends behind pos, or false. Blocks count as
+ * used while a transaction that frees them is not on disk, and while they are
+ * discarded.
+ */
+bool advfs_free_run_get(struct advfs_volume *vol, uint32_t pos,
+    uint32_t *start, uint32_t *count)
+{
+	const struct advfs_free_run *fr;
+
+	mutex_lock(&vol->sbm_lock);
+	fr = free_run_from(vol, pos);
+	if (fr) {
+		*start = fr->start;
+		*count = fr->count;
+	}
+	mutex_unlock(&vol->sbm_lock);
+	return fr;
+}
+
+/*
+ * Discard the free space between two pages of a volume, in pieces of at least
+ * minlen bytes. A piece is taken out of the tree while the device works on
+ * it, so that nobody gets it. It still counts as free, and an allocation that
+ * finds nothing else waits for it. It can only be in the tree if the
+ * transaction that freed it is on disk. One caller at a time per volume.
+ */
+int advfs_trim_volume(struct advfs_volume *vol, uint32_t from, uint32_t to,
+    uint64_t minlen, uint64_t *trimmed)
+{
+	uint32_t min_pages = max_t(uint64_t, 1,
+	    min_t(uint64_t, DIV_ROUND_UP_ULL(minlen, ADVFS_PGSZ), UINT_MAX));
+	uint32_t pos = from;
+
+	while (pos < to) {
+		struct advfs_free_run *best;
+		uint32_t start = 0, count = 0;
+		int err;
+
+		/* The next piece by address */
+		mutex_lock(&vol->sbm_lock);
+		for (best = free_run_from(vol, pos); best;
+		    best = free_run_after(best)) {
+			uint32_t end = min_t(uint64_t, to,
+			    (uint64_t)best->start + best->count);
+
+			if (best->start >= to) {
+				best = NULL;
+				break;
+			}
+			start = max(best->start, pos);
+			if (end - start >= min_pages) {
+				count = end - start;
+				break;
+			}
+		}
+		if (best) {
+			uint32_t head = start - best->start;
+			uint32_t tail;
+
+			count = min_t(uint32_t, count, ADVFS_TRIM_MAX);
+			tail = best->count - head - count;
+			vol->trimming = best->count;
+			free_run_erase(vol, best);
+			if (head) {
+				best->count = head;
+				free_run_insert(vol, best);
+				best = tail ? kmalloc(sizeof(*best),
+				    GFP_NOFS | __GFP_NOFAIL) : NULL;
+			}
+			if (best && tail) {
+				best->start = start + count;
+				best->count = tail;
+				free_run_insert(vol, best);
+			} else {
+				kfree(best);
+			}
+		}
+		mutex_unlock(&vol->sbm_lock);
+		if (!count)
+			break;
+
+		err = blkdev_issue_discard(vol->bdev,
+		    (sector_t)start * (ADVFS_PGSZ >> SECTOR_SHIFT),
+		    (sector_t)count * (ADVFS_PGSZ >> SECTOR_SHIFT), GFP_NOFS);
+
+		best = kmalloc(sizeof(*best), GFP_NOFS | __GFP_NOFAIL);
+		best->start = start;
+		best->count = count;
+		mutex_lock(&vol->sbm_lock);
+		free_run_insert(vol, best);
+		vol->trimming = 0;
+		WRITE_ONCE(vol->trim_seq, vol->trim_seq + 1);
+		mutex_unlock(&vol->sbm_lock);
+		wake_up_all(&vol->trim_wait);
+		if (err)
+			return err;
+		*trimmed += count;
+		pos = start + count;
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		cond_resched();
+	}
+	return 0;
 }

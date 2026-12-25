@@ -1,0 +1,11 @@
+# Claude Fable as reviewer, for risky changes. Not the session that wrote them.
+# Uses your Claude Code sign-in; no API key is stored here.
+
+[ai]
+provider = "claude-cli"
+model = "claude-fable-5-2"
+max_input_tokens = 300000
+max_interactions = 45
+
+[review]
+concurrency = 2

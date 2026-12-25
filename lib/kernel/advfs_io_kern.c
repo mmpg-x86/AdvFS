@@ -14,7 +14,7 @@
 /*
  * kern_read -- read len bytes at byte offset off into buf.
  *
- * Maps byte offset to sb->s_blocksize blocks.
+ * Maps byte offset to blocks of ADVFS_BH_SIZE.
  * One sb_bread per block touched.  brelse immediately after memcpy.
  */
 static int
@@ -33,21 +33,21 @@ kern_read(void *ctx, uint64_t off, void *buf, size_t len)
 
 	while (len > 0) {
 		struct buffer_head *bh;
-		sector_t blk = off / sb->s_blocksize;
-		size_t blk_off = off % sb->s_blocksize;
-		size_t chunk = sb->s_blocksize - blk_off;
+		sector_t blk = off / ADVFS_BH_SIZE;
+		size_t blk_off = off % ADVFS_BH_SIZE;
+		size_t chunk = ADVFS_BH_SIZE - blk_off;
 
 		if (chunk > len)
 			chunk = len;
 
 		/* Bounds check: reject reads beyond device */
 		if (blk >= (sector_t)(bdev_nr_sectors(kc->bdev) /
-		    (sb->s_blocksize / 512))) {
+		    (ADVFS_BH_SIZE / 512))) {
 			atomic64_inc(&sbi->stat_io_errors);
 			return ADVFS_E_IO;
 		}
 
-		bh = __bread(kc->bdev, blk, sb->s_blocksize);
+		bh = __bread(kc->bdev, blk, ADVFS_BH_SIZE);
 		if (!bh) {
 			atomic64_inc(&sbi->stat_io_errors);
 			return ADVFS_E_IO;
@@ -79,17 +79,17 @@ kern_write(void *ctx, uint64_t off, const void *buf, size_t len)
 
 	while (len > 0) {
 		struct buffer_head *bh;
-		sector_t blk = off / sb->s_blocksize;
-		size_t blk_off = off % sb->s_blocksize;
-		size_t chunk = sb->s_blocksize - blk_off;
+		sector_t blk = off / ADVFS_BH_SIZE;
+		size_t blk_off = off % ADVFS_BH_SIZE;
+		size_t chunk = ADVFS_BH_SIZE - blk_off;
 
 		if (chunk > len)
 			chunk = len;
 
-		if (chunk == sb->s_blocksize && blk_off == 0)
-			bh = __getblk(kc->bdev, blk, sb->s_blocksize);
+		if (chunk == ADVFS_BH_SIZE && blk_off == 0)
+			bh = __getblk(kc->bdev, blk, ADVFS_BH_SIZE);
 		else
-			bh = __bread(kc->bdev, blk, sb->s_blocksize);
+			bh = __bread(kc->bdev, blk, ADVFS_BH_SIZE);
 
 		if (!bh) {
 			atomic64_inc(&sbi->stat_io_errors);
@@ -115,7 +115,15 @@ kern_flush(void *ctx)
 {
 	struct advfs_kern_ctx *kc = ctx;
 
-	return sync_blockdev(kc->bdev) ? ADVFS_E_IO : ADVFS_E_OK;
+	/* sync_blockdev() only waits for the writes to complete. They can
+	 * still sit in a volatile device cache, so flush that as well. */
+	if (sync_blockdev(kc->bdev) || blkdev_issue_flush(kc->bdev))
+		return ADVFS_E_IO;
+	/* The error of a write that nobody waited for goes to who syncs the
+	 * device first, and that can have been another program */
+	if (filemap_check_wb_err(kc->bdev->bd_mapping, kc->wb_err))
+		return ADVFS_E_IO;
+	return ADVFS_E_OK;
 }
 
 void
@@ -124,8 +132,13 @@ advfs_io_kern_init(advfs_io_ops_t *io, struct advfs_kern_ctx *kc,
 {
 	kc->sb = sb;
 	kc->bdev = bdev;
+	/* Older errors are not ours */
+	kc->wb_err = 0;
+	errseq_check_and_advance(&bdev->bd_mapping->wb_err, &kc->wb_err);
 	io->read  = kern_read;
-	if (sb->s_flags & SB_RDONLY) {
+	/* A read-only mount still replays the log, and can become writable
+	 * later, unless the device cannot be written to */
+	if (bdev_read_only(bdev)) {
 		io->write = NULL;
 		io->flush = NULL;
 	} else {

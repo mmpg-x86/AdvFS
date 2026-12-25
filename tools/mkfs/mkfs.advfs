@@ -26,26 +26,11 @@ fi
 DEVICE="$1"
 shift
 
-# mkfs_advfs uses ftruncate() internally, which fails on block devices.
-# For loop devices: format the backing file directly.
-# For real block devices: format a temp file and dd onto the device.
+# mkfs_advfs opens block devices exclusively, so it refuses mounted ones. Pass
+# the device itself, never a loop backing file, or that check is bypassed.
 if [ -b "$DEVICE" ]; then
-	SIZE_BYTES=$(/sbin/blockdev --getsize64 "$DEVICE" 2>/dev/null || echo "0")
-	SIZE_MB=$((SIZE_BYTES / 1048576))
-	[ "$SIZE_MB" -lt 2 ] && SIZE_MB=2
-
-	# Check if it's a loop device with a backing file
-	BACKING=$(/sbin/losetup -n -O BACK-FILE "$DEVICE" 2>/dev/null | tr -d '[:space:]')
-	if [ -n "$BACKING" ] && [ -f "$BACKING" ]; then
-		exec "$MKFS" -s "${SIZE_MB}m" -d default -f default "$BACKING"
-	fi
-
-	# Real block device: format temp file, dd onto device
-	TMPIMG=$(mktemp /tmp/advfs-mkfs-XXXXXX.img)
-	trap "rm -f $TMPIMG" EXIT
-	"$MKFS" -s "${SIZE_MB}m" -d default -f default "$TMPIMG"
-	dd if="$TMPIMG" of="$DEVICE" bs=1M 2>/dev/null
-	exit $?
+	SIZE_BYTES=$(/sbin/blockdev --getsize64 "$DEVICE")
+	exec "$MKFS" -s "$((SIZE_BYTES / 1048576))m" -d default -f default "$DEVICE"
 fi
 
 # For existing files, detect size

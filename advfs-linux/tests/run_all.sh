@@ -28,7 +28,12 @@ done
 [ "$RUN_PHASE1" -eq 0 ] && [ "$RUN_PHASE2" -eq 0 ] && RUN_PHASE1=1
 
 PASSED=0; FAILED=0; SKIPPED=0; TOTAL=0; FAILURES=""
-RESULTS_DIR="/tmp/advfs-test-results-$$"
+if [ -d "/data-srv" ] && [ -w "/data-srv" ]; then
+	mkdir -p "/data-srv/advfs-dev/results"
+	RESULTS_DIR="/data-srv/advfs-dev/results/test-results-$$"
+else
+	RESULTS_DIR="/tmp/advfs-test-results-$$"
+fi
 mkdir -p "$RESULTS_DIR"
 
 run_test() {

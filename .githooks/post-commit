@@ -4,6 +4,7 @@
 # Reports go to _localreviews/sashiko/ (gitignored). Enable with: make hooks
 # Skip once: SASHIKO_SKIP=1 git commit ...   (git push will still require a review)
 [ "${SASHIKO_SKIP:-0}" = 1 ] && exit 0
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
 root=$(git rev-parse --show-toplevel)
 gitdir=$(git rev-parse --git-dir)
