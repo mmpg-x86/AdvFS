@@ -116,6 +116,24 @@ is lost.  Only `-y` makes a new log, because changes can be lost that a program
 has synced.  A log of a newer version, a record that makes no sense and read
 errors that say nothing about the log are not repaired.
 
+A block can be newer on the disk than what the good part of the log makes of it.
+It was written from a segment that is lost now, and it stays as it is.  If only
+one of the two blocks with the fixed cells is that new, the other one gets the
+same contents.
+
+These lines can also follow `[ERR]  log: <why>`:
+
+| Line | When |
+|------|------|
+| `The anchors are at byte <a> and <b>` | Neither anchor is valid. |
+| `The last segment that is known is <n>.` | A segment is known that is later than the last one that can be replayed. |
+| `<n> segments are there, at least in part, but not all that comes before them.` | There are segments behind the damage. |
+| `<n> segments are there, at least in part, but without an anchor nobody knows where to start.` | The same, but no anchor is valid and nothing can be replayed. |
+| `<n> blocks are newer on the disk, and stay as they are.` | There are such blocks. |
+| `Files can have old contents, or some of other files.` | The log was not marked as clean. |
+
+None of them is printed for a log that was marked as clean.
+
 `-n` writes nothing.  `-p` and `-y` write only if there is no error other than
 those in the fixed cells and the free space that can be repaired, no volume is
 missing and nothing on the volume is unknown to `fsck_advfs`.  `-p` also writes
@@ -142,8 +160,8 @@ part of the log to its place, does steps 4 and 5 without the log, and makes a
 new log as the last step.  Until then every mount refuses the volume, so after a
 power cut the next run starts again.  Pages of the log that cannot be read are
 written with zeros first and read back.  If that fails, `fsck_advfs` says
-`writing the repairs failed`, the exit status is 8 and the volume stays refused.
-Replace the drive then.
+`writing the repairs failed; run fsck again, and replace the drive if that does
+not help`, the exit status is 8 and the volume stays refused.
 
 With any other error they write nothing, not even the replay.
 
@@ -249,14 +267,16 @@ The bitmap or its summary was repaired.
 CLEAN: repaired
 ```
 
-A damaged log needs `-y`:
+A damaged log needs `-y`.  Make a copy of the volume first.  The repair throws
+away what the log still has.  A boot that runs `fsck` with `-y` does this without
+a question.
 
 ```
 $ fsck_advfs -p x.img
 [ERR]  log: the oldest segment is damaged
        It was marked as clean, so nothing should be lost.
 0 files, 1 folders, 0 other, 604 of 16384 blocks in use
-NOT CLEAN: 1 errors, 0 leaks; nothing was written; "fsck_advfs -y" makes a new log
+NOT CLEAN: 1 errors, 0 leaks; nothing was written; make a copy of the volume first, then "fsck_advfs -y" makes a new log
 
 $ fsck_advfs -y x.img
 [ERR]  log: the oldest segment is damaged
@@ -276,7 +296,7 @@ CLEAN: repaired
 | `NOT CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 4.  Only with `-n --strict`. |
 | `CLEAN: <n> leaks` | 0.  `-p` and `-y`, after `The free space is left as it is: <why>`. |
 | `NOT CLEAN: <n> leaks` | 4.  The same with `--strict`. |
-| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If the log is good and damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`.  With `-n`, if the only errors are ones in the fixed cells and the free space that `-p` repairs, it adds `"fsck_advfs -p" repairs that`.  If the only errors can be repaired and a line ends with `from an earlier time`, `-n` and `-p` add `"fsck_advfs -y" goes back to the older cells` instead.  If the log is damaged and `-y` can repair all errors, `-n` and `-p` add `"fsck_advfs -y" makes a new log`. |
+| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If the log is good and damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`.  With `-n`, if the only errors are ones in the fixed cells and the free space that `-p` repairs, it adds `"fsck_advfs -p" repairs that`.  If the only errors can be repaired and a line ends with `from an earlier time`, `-n` and `-p` add `"fsck_advfs -y" goes back to the older cells` instead.  If the log is damaged and `-y` can repair all errors, `-n` and `-p` add `make a copy of the volume first, then "fsck_advfs -y" makes a new log`. |
 | `NOT CLEAN: the copies of the header cannot be written again: <why>` | 4.  Only with `-n`.  The copies are not equal to the header, `fsck_advfs` may only read the volume, and the check finds no error. |
 | `NOT CLEAN: the log cannot be replayed: <why>; nothing was written` | 4 |
 | `NOT CLEAN: this cannot be repaired: <why>; nothing was written` | 4.  `fsck_advfs` may only read the volume, and the copies of the header are not equal to it or there are errors in the fixed cells or the free space that could be repaired. |

@@ -192,10 +192,13 @@ What is said above about [old data](#what-happens-to-old-data) holds here too.
 On a block device `mkfs_advfs` also discards the range of the new volume, unless
 `-K` is given.  This happens after all checks and questions.  Before the discard,
 `mkfs_advfs` clears the start of the device, with the superblock, the header and
-its near copy, and the far copy of an old volume of version 5.  It flushes the
+its near copy, and the far copy of an old volume of version 5.  It also clears
+page 32 (byte 262144), where the metadata of version 4 starts.  `fsck_advfs` can
+make a lost superblock again from that page.  Then `mkfs_advfs` flushes the
 device.  So a power cut in the discard does not leave an old header without its
-metadata.  After the discard it clears the same places again, with the rest
-that it always clears.  With `-K` they are cleared once.
+metadata, or that page of an old volume.  After the discard it clears the same
+places again, with the rest that it always clears.  With `-K` they are cleared
+once.
 
 Nothing behind the end of the volume is discarded.  A device that has no discard
 is no error.  If a discard fails, `mkfs_advfs` says `the device cannot be
