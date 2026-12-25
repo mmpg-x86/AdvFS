@@ -1248,7 +1248,11 @@ static int advfs_get_tree(struct fs_context *fc)
 	if (err)
 		return err;
 
-	if (advfs_tru64_sb(fc->root->d_sb))
+	/* It can be mounted already */
+	if (opts->format != FORMAT_ANY &&
+	    (opts->format == FORMAT_TRU64) != advfs_tru64_sb(fc->root->d_sb))
+		err = invalf(fc, "the volume is in use with the other format");
+	else if (advfs_tru64_sb(fc->root->d_sb))
 		err = advfs_tru64_select(fc, opts->fileset);
 	else if (retry)
 		err = -EBUSY;
