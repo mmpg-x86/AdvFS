@@ -188,9 +188,23 @@ dev=${@: -1}
 size=$(blockdev --getsize64 "$dev" 2>/dev/null || stat -c %s "$dev")
 # -l comes from _advfs_log_config
 [ "$1" != -l ] || set -- -f "${@:2}"
-# It does not replace a volume without -F, which older ones do not have
-/opt/advfs/mkfs_advfs 2>&1 | grep -q '^ *-F ' && force=-F
-exec /opt/advfs/mkfs_advfs $force -s "$((size / 1048576))m" -d xfstests -f default "$@" </dev/null
+size=$((size / 1048576))
+# The journal that the module makes at the first mount, up to 1 GiB. Tests with
+# a small snapshot of the volume have no room for it to be written then.
+log=
+[ "$size" -lt 64 ] || [ "$size" -gt 1024 ] || [[ " $* " == *" -"[ls]" "* ]] || log="-l 4m"
+mkfs() { /opt/advfs/mkfs_advfs "$@" $log -s "${size}m" -d xfstests -f default "${args[@]}" </dev/null; }
+args=("$@")
+mkfs > /tmp/mkfs.out 2>&1
+rc=$?
+# Tests make new volumes over old ones and over patterns without asking, but other
+# filesystems have to stay
+if [ $rc != 0 ] && grep -Eq 'has (an AdvFS volume|data) on it' /tmp/mkfs.out; then
+	mkfs -F > /tmp/mkfs.out 2>&1
+	rc=$?
+fi
+cat /tmp/mkfs.out
+exit $rc
 MKFS
 # fsck(8) and xfstests pass options that fsck_advfs does not have
 cat > "$I/opt/advfs/fsck.advfs" <<'FSCK'
