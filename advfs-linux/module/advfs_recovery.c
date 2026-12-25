@@ -197,6 +197,7 @@ struct advfs_log_map {
 	uint32_t  nr;		/* pages in the ring */
 	uint32_t  head;		/* page with the highest LSN */
 	uint32_t  highest;
+	bool	  old;		/* there are records of earlier mounts */
 	bool	  stale;	/* see log_map_read() */
 };
 
@@ -216,94 +217,133 @@ log_map_has(const struct advfs_log_map *map, uint32_t lsn, uint32_t *pg_idx)
 	return map->lsns[*pg_idx] == lsn;
 }
 
-/*
- * An older module can have let the LSNs wrap around, so that the high ones are
- * the old ones. Such a log can also have records from before the last mount
- * with any LSN. But every clean mount starts in page 0, and from there on each
- * page has the next LSN. If page 0 has LSN s, then page p has s + p up to the
- * newest record, and s + p - nr behind it, where the round before has got to.
- * Forget all others. *newest is the page with the newest record.
- *
- * If page 0 is torn, torn is the LSN it was to get. Without that all must be of
- * one mount, as nothing tells which was the last one.
- */
-static int
-log_map_wrapped(struct advfs_log_map *map, unsigned long *valid,
-    uint32_t torn, uint32_t *newest)
-{
-	const uint32_t nr = map->nr;
-	uint32_t start = 0, diff;
-	unsigned int p;
-	bool found = false;
+/* The LSN of page 0 can be this far from the others: a mount and an unmount
+ * without a write between them take one. If it is not, the page is damaged and
+ * that is not an LSN. */
+#define RECOVERY_LSN_NEAR	(1U << 17)
 
-	if (test_bit(0, valid)) {
-		start = map->lsns[0];
-	} else if (torn) {
-		/* Of the new round if that has got anywhere else */
-		start = torn - nr;
-		for_each_set_bit(p, valid, nr) {
-			if (map->lsns[p] - p == torn)
-				start = torn;
-		}
-	} else {
-		for_each_set_bit(p, valid, nr) {
-			diff = map->lsns[p] - p;
-			if (!found || diff == start + nr)
-				start = diff;
-			else if (diff != start && diff != start - nr)
-				return -EUCLEAN;
-			found = true;
-		}
-	}
-	for_each_set_bit(p, valid, nr) {
-		if (map->lsns[p] - p == start)
-			*newest = p;
-	}
-	for_each_set_bit(p, valid, nr) {
-		if (map->lsns[p] - p != start - (p > *newest ? nr : 0)) {
-			map->lsns[p] = 0;
-			__clear_bit(p, valid);
-		}
-	}
-	return 0;
+static bool
+log_lsn_near(uint32_t a, uint32_t b)
+{
+	return a - b + RECOVERY_LSN_NEAR <= 2 * RECOVERY_LSN_NEAR;
 }
 
 /*
- * The LSN of the write that has torn page 0, or 0 if that is not what happened
- * to it. Its sectors are from at most two writes, and the later one has the
- * higher LSN. The mark of a clean log only has one in its first sector.
+ * The LSN of a page 0 that has no whole record, or 0 if there is no telling.
+ * It is torn, or advfs_log_clear_torn() has left it. Its sectors can be from
+ * several writes, and the last one has the highest LSN. The mark of a clean log
+ * only has one in its first sector.
  */
 static uint32_t
 log_torn_lsn(const advfs_log_pg_t *pg)
 {
 	const uint32_t *words = (const uint32_t *)pg;
-	uint32_t i, lsn, a = 0, b = 0;
+	uint32_t i, l, lsn = 0;
 
-	if (pg->hdr.pgType != ADVFS_PGT_FTXLOG ||
-	    pg->hdr.pgSafe != ADVFS_LOG_CLEAN)
+	if (pg->hdr.pgType != ADVFS_PGT_FTXLOG)
 		return 0;
 	for (i = 0; i < ADVFS_PGSZ_IN_BLKS; i++) {
-		lsn = words[i * (ADVFS_BS_BLKSIZE / 4)];
-		if (!lsn || lsn == a || lsn == b)
+		l = words[i * (ADVFS_BS_BLKSIZE / 4)];
+		if (!l)
 			continue;
-		if (a && b)
+		if (lsn && !log_lsn_near(l, lsn))
 			return 0;
-		if (a)
-			b = lsn;
-		else
-			a = lsn;
+		if (!lsn || (int32_t)(l - lsn) > 0)
+			lsn = l;
 	}
-	return b && (int32_t)(b - a) > 0 ? b : a;
+	return lsn;
 }
 
-/* The LSN of a torn page 0 can be this far from the others: a mount and an
- * unmount without a write between them take one. If it is not, the page is
- * damaged and that is not an LSN. */
-#define RECOVERY_LSN_NEAR	(1U << 17)
+/*
+ * Every module that leaves records from before the last mount in the log starts
+ * each mount in page 0, and from there on each page has the next LSN. So a page
+ * whose LSN does not fit to the one of page 0, whatever the round, is not of
+ * the last mount. It can have any LSN, also a higher one if a write was torn or
+ * the LSNs have wrapped around. Forget it. page0 is the LSN of page 0.
+ *
+ * *newest is the page with the newest record of the others. That can be some
+ * rounds ahead: after a crash the log goes on behind a page 0 that the last
+ * write has not got to. But if the LSNs have wrapped around, small ones are more
+ * likely very old. False if there are no others.
+ *
+ * Old records can fit by chance. If page 0 is torn and nothing behind it is
+ * there, the record in front of it must be. Else do not trust them, and take
+ * the newest of all. If the mount has only begun, that is of the one before,
+ * and all its changes are in their place, so it does no harm to replay them.
+ */
+static bool
+log_map_last_mount(struct advfs_log_map *map, unsigned long *valid,
+    uint32_t page0, bool wrapped, uint32_t *newest)
+{
+	const int32_t nr = map->nr;
+	int32_t diff, age, top = INT_MIN, top_all = INT_MIN;
+	uint32_t newest_all = 0;
+	unsigned int p;
+
+	for_each_set_bit(p, valid, map->nr) {
+		age = map->lsns[p] - page0;
+		diff = age - (int32_t)p;
+		if (!log_lsn_near(map->lsns[p], page0))
+			continue;
+		if (age > top_all) {
+			top_all = age;
+			newest_all = p;
+		}
+		if (diff % nr == 0 && age > top && (!wrapped || diff <= 0)) {
+			top = age;
+			*newest = p;
+		}
+	}
+	if (top == INT_MIN)
+		return false;
+	if (top < -1) {
+		*newest = newest_all;
+		map->old = true;
+		return true;
+	}
+	for_each_set_bit(p, valid, map->nr) {
+		diff = map->lsns[p] - p - page0;
+		if (diff % nr || !log_lsn_near(map->lsns[p], page0) ||
+		    (wrapped && diff > 0)) {
+			map->lsns[p] = 0;
+			__clear_bit(p, valid);
+			map->old = true;
+		}
+	}
+	return true;
+}
 
 /*
- * Read which pages have a record. If the LSNs have wrapped around since the
- * oldest of them, all get bias added to them, so that newer ones are higher.
+ * The same for LSNs that have wrapped around, without page 0. Then all must be
+ * of one mount, as nothing tells which was the last one.
+ */
+static bool
+log_map_one_mount(const struct advfs_log_map *map, const unsigned long *valid,
+    uint32_t *newest)
+{
+	uint32_t start = 0, diff;
+	bool found = false;
+	unsigned int p;
+
+	for_each_set_bit(p, valid, map->nr) {
+		diff = map->lsns[p] - p;
+		if (!found || diff == start + map->nr)
+			start = diff;
+		else if (diff != start && diff != start - map->nr)
+			return false;
+		found = true;
+	}
+	for_each_set_bit(p, valid, map->nr) {
+		if (map->lsns[p] - p == start)
+			*newest = p;
+	}
+	return true;
+}
+
+/*
+ * Read which pages have a record of the last mount. If the LSNs have wrapped
+ * around since the oldest of them, all get bias added to them, so that newer
+ * ones are higher.
  *
  * Older modules start in page 0 after an unmount and after a replay, but leave
  * the old records in the other pages. If that first write is torn and no other
@@ -315,9 +355,9 @@ log_map_read(struct advfs_sb_info *sbi, struct advfs_log_map *map,
     advfs_log_pg_t *pg)
 {
 	const uint32_t high = ADVFS_LOG_LSN_WRAPPED, low = -high;
-	bool has_high = false, has_low = false;
+	bool has_high = false, has_low = false, known, wrapped;
 	unsigned long *valid;
-	uint32_t newest = 0, torn = 0;
+	uint32_t newest = 0, page0;
 	unsigned int p;
 	int err = 0;
 
@@ -333,47 +373,53 @@ log_map_read(struct advfs_sb_info *sbi, struct advfs_log_map *map,
 		has_low |= map->lsns[p] < low;
 	}
 
-	if (!test_bit(0, valid) && !advfs_log_read_raw(sbi, 0, pg))
-		torn = log_torn_lsn(pg);
-	for_each_set_bit(p, valid, map->nr) {
-		if (torn - map->lsns[p] + RECOVERY_LSN_NEAR <=
-		    2 * RECOVERY_LSN_NEAR)
-			break;
-	}
-	if (p >= map->nr && !bitmap_empty(valid, map->nr))
-		torn = 0;
-	if (torn) {
-		map->stale = true;
-		for_each_set_bit(p, valid, map->nr) {
-			uint32_t diff = map->lsns[p] - p;
-
-			if (diff == torn || diff == torn - map->nr)
-				map->stale = false;
-		}
-		if (map->stale) {
-			map->highest = torn;
+	wrapped = has_low && has_high;
+	known = test_bit(0, valid);
+	page0 = map->lsns[0];
+	if (!known) {
+		if (advfs_log_read_raw(sbi, 0, pg))
+			memset(pg, 0, sizeof(*pg));
+		page0 = log_torn_lsn(pg);
+		if (bitmap_empty(valid, map->nr)) {
+			/* Not a log that was never used */
+			map->stale = memchr_inv(pg, 0, sizeof(*pg));
+			map->highest = page0;
 			goto out;
 		}
+		for_each_set_bit(p, valid, map->nr) {
+			known |= page0 && log_lsn_near(page0, map->lsns[p]);
+		}
 	}
 
-	if (has_low && has_high) {
-		err = log_map_wrapped(map, valid, torn, &newest);
-		if (err) {
+	if (known) {
+		if (!log_map_last_mount(map, valid, page0, wrapped,
+		    &newest)) {
+			map->stale = true;
+			map->highest = page0;
+			goto out;
+		}
+	} else if (wrapped) {
+		if (!log_map_one_mount(map, valid, &newest)) {
 			pr_err("the numbers of the log have wrapped around and its first page is missing\n",
 			    sbi->sb->s_id);
+			err = -EUCLEAN;
 			goto out;
 		}
-		if (map->lsns[newest] < low)
-			map->bias = 1U << 31;
-		sbi->journal.restart = true;
-	}
-	for_each_set_bit(p, valid, map->nr) {
-		map->lsns[p] += map->bias;
-		if (map->lsns[p] > map->highest) {
-			map->highest = map->lsns[p];
-			map->head = p;
+	} else {
+		for_each_set_bit(p, valid, map->nr) {
+			if (map->lsns[p] > map->lsns[newest])
+				newest = p;
 		}
 	}
+
+	if (map->lsns[newest] < low || (known && page0 < low))
+		map->bias = 1U << 31;
+	for_each_set_bit(p, valid, map->nr)
+		map->lsns[p] += map->bias;
+	map->head = newest;
+	map->highest = map->lsns[newest];
+	if (map->old || wrapped)
+		sbi->journal.restart = true;
 out:
 	bitmap_free(valid);
 	return err;
@@ -515,7 +561,7 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 	}
 
 	err = log_map_read(sbi, &map, pg);
-	if (err || map.highest == 0)
+	if (err || (map.highest == 0 && !map.stale))
 		goto out;
 	scan->highest_lsn = map.highest - map.bias;
 	scan->highest_pg = map.head;
@@ -874,7 +920,6 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi,
     const struct advfs_log_scan *scan)
 {
 	struct advfs_journal *j = &sbi->journal;
-	const bool wrapped = j->restart;	/* see log_map_read() */
 	uint32_t skip;
 	int err;
 
@@ -892,8 +937,7 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi,
 	j->tail_pg = (scan->highest_pg + 1) % j->log_pg_count;
 	/* Nor may the LSNs come to their end before the log can start again.
 	 * Leave out the last ones and 0, which is none for older modules, and
-	 * their pages as well. But page 0 must tell what is new, also if it is
-	 * torn. */
+	 * their pages as well, so that page 0 still tells what is new. */
 	skip = 1 - j->next_lsn;
 	if (skip <= RECOVERY_LSN_SPARE)
 		j->restart = true;
@@ -901,7 +945,7 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi,
 		err = advfs_log_forget(sbi);
 		j->tail_pg = 0;
 	} else {
-		err = advfs_log_clear_torn(sbi, wrapped);
+		err = advfs_log_clear_torn(sbi);
 	}
 	if (err)
 		return err;
@@ -911,6 +955,13 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi,
 			j->tail_pg += skip;
 		else
 			j->tail_pg = 0;
+	}
+	/* Without a record in page 0 its LSN must not be 0, that tells
+	 * nothing. The next write comes after all changes are in their place,
+	 * so it can as well go to page 0. */
+	if (j->tail_pg == j->next_lsn) {
+		j->restart = true;
+		j->tail_pg = 0;
 	}
 	j->commit_lsn = j->next_lsn - 1;
 	sbi->orphans = true;

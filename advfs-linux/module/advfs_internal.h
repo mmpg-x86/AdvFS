@@ -745,7 +745,7 @@ static inline bool advfs_cell_set(const struct advfs_cell_ref *c)
 
 int advfs_log_init(struct advfs_sb_info *sbi);
 int advfs_log_shutdown(struct advfs_sb_info *sbi);
-int advfs_log_clear_torn(struct advfs_sb_info *sbi, bool wrapped);
+int advfs_log_clear_torn(struct advfs_sb_info *sbi);
 int advfs_log_forget(struct advfs_sb_info *sbi);
 int advfs_log_sync(struct advfs_sb_info *sbi);
 int advfs_log_sync_now(struct advfs_sb_info *sbi);

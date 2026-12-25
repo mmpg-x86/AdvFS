@@ -8,7 +8,7 @@
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/log-numbers.sh
 set -u
 exec python3 - <<'P'
-import fcntl, os, struct, subprocess, sys
+import fcntl, itertools, os, struct, subprocess, sys
 
 DEV, LOG, M, PG = '/dev/vda', '/dev/vdb', '/mnt/test', 8192
 REPLAY = '/xfstests/src/log-writes/replay-log'
@@ -106,8 +106,11 @@ def files():
     for d, dirs, names in os.walk(M):
         for n in names:
             path = os.path.join(d, n)
-            with open(path, 'rb') as f:
-                out[path[len(M):]] = f.read()
+            try:
+                with open(path, 'rb') as f:
+                    out[path[len(M):]] = f.read()
+            except OSError as e:
+                out[path[len(M):]] = str(e)
         for n in dirs:
             out[os.path.join(d, n)[len(M):]] = None
     return out
@@ -140,6 +143,21 @@ def crash():
     os.close(fd)
     run('umount', M)
     return want
+
+def small(tag, count):
+    """Synced files, too few for a checkpoint"""
+    for i in range(count):
+        fd = os.open('%s/d/%s%d' % (M, tag, i), os.O_CREAT | os.O_RDWR)
+        os.write(fd, b'%d ' % i * 1500)
+        os.fsync(fd)
+        os.close(fd)
+
+def only_log(img, before):
+    """Unmount has written the metadata to its place. Now only the journal has
+    it: what is in front of it is as in the image before, and so is the bitmap."""
+    first, bitmap = ring(img)[0] * PG, ring(img, 1)[0] * PG
+    img[:first] = before[:first]
+    img[bitmap:bitmap + PG] = before[bitmap:bitmap + PG]
 
 force = ['-F'] if '-F' in run('/opt/advfs/mkfs_advfs', ok=False).stderr else []
 run('/opt/advfs/mkfs_advfs', *force, '-s', '%dm' % MB, '-d', 'num', '-f', 'default', DEV)
@@ -191,7 +209,7 @@ for state, img, want in (('clean', clean, clean_want), ('dirty', dirty, dirty_wa
         left = sorted({n for _, n, _ in pages(image())})
         print('ok  ' if not bad else '-   ', what, ' numbers now %#x to %#x' % (left[0], left[-1]), flush=True)
 
-print('== the numbers have wrapped around in each of the last two mounts')
+print('== older modules: records of the mount before with other numbers')
 first, nr = (x * PG for x in ring(dirty))
 def part(img, p):
     return img[first + p * PG:first + p * PG + PG]
@@ -203,7 +221,10 @@ def renumber(img, p, new):
 start = u32(dirty, first)
 last = newest(dirty) - start
 older = {(off - first) // PG for off, _, _ in pages(full)}
-for a, b in ((-300, -75), (-300, -1), (-300, -20), (-500, -last - 30), (-100, -400), (-600, -90)):
+# The numbers have wrapped around in one mount or in both, or before them. An
+# older module that has got to the end twice can also have used higher ones.
+for a, b in ((-300, -75), (-300, -1), (-300, -20), (-500, -last - 30), (-100, -400), (-600, -90),
+             (900, 1), (3000, 20), (5000, 4000)):
     what = 'mount at %d, then at %d' % (a, b)
     img = shift(dirty, (b - start) & 0xffffffff)
     for p in range(last + 1, nr // PG):
@@ -221,7 +242,7 @@ for a, b in ((-300, -75), (-300, -1), (-300, -20), (-500, -last - 30), (-100, -4
         fsck(what)
 
 print('== the same, and the first write of the last mount is torn')
-for a, b in ((-300, -75), (-300, -20), (-300, 600), (-600, -80)):
+for a, b in ((-300, -75), (-300, -20), (-300, 600), (-600, -80), (900, 1), (5000, 4000)):
     what = 'mount at %d, first write at %d' % (a, b)
     img = bytearray(clean)
     for p in older - {0}:
@@ -356,15 +377,34 @@ for end in (-1, 0, 1, 2, 40, 90):
         run('umount', M)
         fsck(what)
 
+print('== the last write has not got to the first page, and no numbers are left')
+top = newest(around)
+for end in (-20, -12, -7, -5, -4):
+    what = 'around the end, first page lost, end%+d' % end
+    img = shift(around, (end - top) & 0xffffffff)
+    rotate(img, -lost)
+    restore(img)
+    if not mount(what):
+        continue
+    same(what, around_want)
+    work('two', 5)
+    os.sync()
+    before = image()
+    small('s', 30)
+    now = crash()
+    img = image()
+    only_log(img, before)
+    restore(img)
+    if mount(what + ', crash'):
+        same(what + ', crash', now)
+        run('umount', M)
+        fsck(what)
+
 print('== a sector of the first page is damaged')
 # More than one write can have, and no checkpoint: nothing is deleted
 restore(clean)
 mount('needed')
-for i in range(42):
-    fd = os.open('%s/d/n%d' % (M, i), os.O_CREAT | os.O_RDWR)
-    os.write(fd, b'%d ' % i * 1500)
-    os.fsync(fd)
-    os.close(fd)
+small('n', 42)
 needed_want = crash()
 needed = image()
 last = newest(needed)
@@ -373,16 +413,49 @@ for off, n, _ in pages(needed):
         stable = u32(needed, off + 32 + 48 + 16)
 if stable != u32(needed, first) - 1 or last - stable < 240:
     sys.exit('not the journal for this: %d to %d, stable %d' % (u32(needed, first), last, stable))
-# Unmount has written the metadata to its place. Only the journal has it now:
-# what is in front of it is as before, and so is the bitmap.
-bitmap = ring(clean, 1)[0] * PG
-needed[:first] = clean[:first]
-needed[bitmap:bitmap + PG] = clean[bitmap:bitmap + PG]
+only_log(needed, clean)
 restore(needed)
 if mount('not damaged'):
     same('not damaged', needed_want)
     run('umount', M)
     fsck('not damaged')
+# The oldest modules did not wait for the last page before they wrote the first
+# In its place is nothing, or what an earlier mount had there
+for keep, lost, earlier in itertools.product((1, 16), (1, 3), (0, 5000)):
+    what = '%d last pages lost, %d sectors of the first one written, earlier %d' % (
+        lost, keep, earlier)
+    img = needed[:]
+    head = [(off - first) // PG for off, n, _ in pages(img) if n == last][0]
+    rotate(img, nr // PG - 1 - lost - head)
+    for p in range(nr // PG - lost, nr // PG):
+        img[first + p * PG:first + p * PG + PG] = (
+            renumber(img, nr // PG - 10, last - earlier - 3 * p) if earlier else bytes(PG))
+    n = last + lost + 1
+    # The mount has begun in the first page, so all others are from it
+    have = {(off - first) // PG: num for off, num, _ in pages(img)}
+    for p in range(1, nr // PG - lost):
+        if have.get(p) != n - nr // PG + p:
+            img[first + p * PG:first + p * PG + PG] = renumber(
+                img, nr // PG - 10, n - nr // PG + p)
+    one = renumber(img, nr // PG - 10, n)
+    img[first:first + PG] = renumber(img, nr // PG - 10, n - nr // PG)
+    img[first:first + keep * 512] = one[:keep * 512]
+    restore(img)
+    if mount(what):
+        same(what, needed_want)
+        run('umount', M)
+        fsck(what)
+# Zeros in a torn first page are no mark if its last record had the number 0
+what = 'first page torn, number 0 below'
+img = shift(needed, (nr // PG - 1 - last) & 0xffffffff)
+rotate(img, nr // PG - 1 - [(off - first) // PG for off, n, _ in pages(needed) if n == last][0])
+img[first:first + 512] = renumber(img, nr // PG - 10, nr // PG)[:512]
+img[first + 512:first + PG] = renumber(img, nr // PG - 10, 0)[512:]
+restore(img)
+if mount(what):
+    same(what, needed_want)
+    run('umount', M)
+    fsck(what)
 for fill in (0x99, 0x66, 0x22):
     what = 'filled with %#x' % fill
     img = needed[:]
