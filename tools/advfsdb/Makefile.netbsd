@@ -3,7 +3,7 @@
 # For use under src/sbin/advfsdb_advfs/ or src/usr.sbin/advfsdb/
 # Requires: bsd.prog.mk from NetBSD src tree
 PROG=   advfsdb_advfs
-SRCS=   main.c
+SRCS=   main.c v5.c
 CFLAGS+= -I${NETBSDSRCDIR}/sys/fs/advfs
 LDADD+= -ladvfs_userspace -ladvfs
 DPADD+= ${DESTDIR}/usr/lib/libadvfs_userspace.a \

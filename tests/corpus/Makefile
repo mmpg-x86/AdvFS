@@ -23,13 +23,14 @@ JOBS    ?= $(shell nproc 2>/dev/null || echo 4)
 all: $(TOOLS) volumes
 
 san/fsck_advfs: ../../tools/fsck/main.c
-san/advfsdb: ../../tools/advfsdb/main.c
+san/advfsdb: ../../tools/advfsdb/main.c ../../tools/advfsdb/v5.c \
+             ../../tools/advfsdb/advfsdb.h
 san/advfs-replay: ../../tools/advfs-replay/main.c
 san/advfs-migrate: ../../tools/advfs-migrate/main.c
 san/advfs-vrestore: ../../tools/advfs-vrestore/main.c
 $(TOOLS): $(SRCS) $(HDRS)
 	mkdir -p san
-	$(CC) $(CFLAGS) -o $@ $(filter %/main.c,$^) $(SRCS)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
 volumes: make.py
 	rm -rf volumes volumes.new

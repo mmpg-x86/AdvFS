@@ -23,12 +23,15 @@
  * 8 operational error, 16 usage.
  */
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_validate.h"
+#include "advfs5_vol.h"
 #include "advfs_check.h"
 #include "advfs_io_posix.h"
 #include "advfs_jrnl.h"
@@ -55,6 +58,29 @@ usage(void)
 	    "  --strict  space or files without owner count as errors\n"
 	    "  -S dir    copy all files that can be read to dir\n");
 	return EX_USAGE_;
+}
+
+/* advfs_dom_open() refuses a volume of version 5: show what is known of it */
+static void
+show_v5(const char *path)
+{
+	bool unfinished, is = false;
+	advfs5_vol_t v;
+	int rc, fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd >= 0) {
+		is = advfs5_vol_is(fd, &unfinished);
+		(void)close(fd);
+	}
+	if (!is)
+		return;
+	rc = advfs5_vol_open(&v, path);
+	if (rc == ADVFS_E_OK || rc == ADVFS_E_CORRUPT) {
+		printf("%s:%s\n", path, v.in_use ? " it is in use, so this can "
+		    "be wrong" : "");
+		advfs5_hdrs_print(&v.hdrs, stdout);
+	}
+	advfs5_vol_close(&v);
 }
 
 /* Neither a superblock nor the first page of the RBMT */
@@ -494,8 +520,11 @@ main(int argc, char *argv[])
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (advfs_dom_open(&dom, &argv[i], argc - i,
 	    mode != M_CHECK ? ADVFS_DOM_RW :
-	    salvage != NULL ? ADVFS_DOM_TRU64 : 0) != ADVFS_E_OK)
+	    salvage != NULL ? ADVFS_DOM_TRU64 : 0) != ADVFS_E_OK) {
+		for (; i < argc; i++)
+			show_v5(argv[i]);
 		return EX_OPER;
+	}
 	if (!dom.tru64 && no_advfs(&dom)) {
 		advfs_dom_close(&dom);
 		return EX_OPER;

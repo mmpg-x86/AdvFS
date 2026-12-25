@@ -15,6 +15,8 @@
  * A file is named by its path or by "#<tag>".  Block numbers are in units of
  * ADVFS_PGSZ (8192 bytes).
  *
+ * Volumes of version 5 have their own commands in v5.c.
+ *
  * The exit status is 0, 1 if something is wrong with the volume or not found,
  * and 2 for a usage error or a volume that cannot be opened.
  */
@@ -22,6 +24,7 @@
 #include <sys/stat.h>
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +34,7 @@
 
 #include "advfs/ods_validate.h"
 #include "advfs/advfs_errno.h"
+#include "advfs5_vol.h"
 #include "advfs_check.h"
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
@@ -39,8 +43,8 @@
 #include "advfs_props.h"
 #include "advfs_salvage.h"
 
-#define EX_BAD		1
-#define EX_USE		2
+#include "advfsdb.h"
+
 #define NAME_BUF	(4U * ADVFS_DIR_MAX_NAME + 8U)
 #define ARRAY_LEN(a)	(sizeof(a) / sizeof((a)[0]))
 
@@ -61,7 +65,7 @@ static const char *const rsv_name[ADVFS_NRSV] = {
 /* Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-static int __attribute__((format(printf, 1, 2)))
+int
 fail(const char *fmt, ...)
 {
 	va_list ap;
@@ -1149,15 +1153,15 @@ cmd_names(struct db *db)
 /* block                                                              */
 /* ------------------------------------------------------------------ */
 
-static void
-hex_dump(const uint8_t *page)
+void
+hex_dump(const uint8_t *buf, uint32_t len)
 {
 	uint32_t i, j;
 	bool same = false;
 
-	for (i = 0; i < ADVFS_PGSZ; i += 16U) {
-		if (i > 0 && i + 16U < ADVFS_PGSZ &&
-		    memcmp(page + i, page + i - 16U, 16) == 0) {
+	for (i = 0; i < len; i += 16U) {
+		if (i > 0 && i + 16U < len &&
+		    memcmp(buf + i, buf + i - 16U, 16) == 0) {
 			if (!same)
 				printf("  *\n");
 			same = true;
@@ -1166,11 +1170,11 @@ hex_dump(const uint8_t *page)
 		same = false;
 		printf("  %04X  ", i);
 		for (j = 0; j < 16U; j++)
-			printf("%s%02X ", j == 8U ? " " : "", page[i + j]);
+			printf("%s%02X ", j == 8U ? " " : "", buf[i + j]);
 		printf(" |");
 		for (j = 0; j < 16U; j++)
-			putchar(page[i + j] >= 0x20 && page[i + j] < 0x7f ?
-			    page[i + j] : '.');
+			putchar(buf[i + j] >= 0x20 && buf[i + j] < 0x7f ?
+			    buf[i + j] : '.');
 		printf("|\n");
 	}
 }
@@ -1417,7 +1421,7 @@ cmd_block(struct db *db)
 	    db->argc == 3 ? db->argv[2] : "");
 	if (db->argc == 3)
 		return views[i].fn(db, blk, page);
-	hex_dump(page);
+	hex_dump(page, sizeof(page));
 	return 0;
 }
 
@@ -2061,6 +2065,14 @@ cmd_salvage(struct db *db)
 /* main                                                               */
 /* ------------------------------------------------------------------ */
 
+static int
+cmd_header(struct db *db)
+{
+	/* main() has sent all of these to v5_run() */
+	(void)db;
+	return EX_USE;
+}
+
 static const struct {
 	const char	*name;
 	int		 min, max;	/* number of arguments */
@@ -2093,7 +2105,22 @@ static const struct {
 	    "set an attribute (--rw)" },
 	{ "poke", 3, 3, cmd_poke, "<n> <offset> <hex>",
 	    "write bytes to a block (--rw)" },
+	{ "header", 0, 0, cmd_header, "",
+	    "version 5 only: the header and its copies" },
 };
+
+static bool
+is_v5(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	bool unfinished, ret;
+
+	if (fd < 0)
+		return false;	/* advfs_dom_open() says why */
+	ret = advfs5_vol_is(fd, &unfinished);
+	(void)close(fd);
+	return ret;
+}
 
 static int
 usage(void)
@@ -2140,7 +2167,6 @@ main(int argc, char *argv[])
 	size_t c;
 
 	memset(&db, 0, sizeof(db));
-	db.vd = 1;
 	for (i = 1; i < argc && argv[i][0] == '-'; i++) {
 		if (strcmp(argv[i], "--rw") == 0) {
 			db.rw = true;
@@ -2152,6 +2178,10 @@ main(int argc, char *argv[])
 		} else if (strcmp(argv[i], "-v") == 0 && i + 1 < argc) {
 			if (!num_arg(argv[++i], "volume index", &db.vd))
 				return EX_USE;
+			if (db.vd == 0) {
+				(void)fail("volumes are numbered from 1");
+				return EX_USE;
+			}
 		} else {
 			return usage();
 		}
@@ -2181,6 +2211,19 @@ main(int argc, char *argv[])
 	/* No message may go into the volume */
 	if (!advfs_io_posix_std())
 		return EX_USE;
+	if (strcmp(cmds[c].name, "header") == 0 || is_v5(paths[0])) {
+		if (replay || db.rw || npaths > 1) {
+			(void)fail("-r, -V and --rw are not for volumes of "
+			    "version 5 yet");
+			return EX_USE;
+		}
+		ret = v5_run(paths[0], db.vd, cmds[c].name, db.argc, db.argv);
+		if (fflush(stdout) != 0 || ferror(stdout))
+			ret = fail("writing to stdout failed");
+		return ret;
+	}
+	if (db.vd == 0)
+		db.vd = 1;
 	if (advfs_dom_open(&db.dom, paths, npaths,
 	    db.rw ? ADVFS_DOM_RW : 0) != ADVFS_E_OK)
 		return EX_USE;

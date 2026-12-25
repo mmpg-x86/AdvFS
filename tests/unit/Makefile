@@ -139,7 +139,8 @@ test_hdrs5: test_hdrs5.c hdr5_vectors.h $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_hdrs5.c $(LIBU) $(LIBA)
 
 test_vol5: test_vol5.c hdr5_vectors.h $(LIBA) $(LIBU)
-	$(CC) $(CFLAGS) -o $@ test_vol5.c $(LIBU) $(LIBA)
+	$(CC) $(CFLAGS) -DFSCK_PATH='"$(FSCK_PATH)"' \
+	    -DADVFSDB_PATH='"$(ADVFSDB_PATH)"' -o $@ test_vol5.c $(LIBU) $(LIBA)
 
 test_check: test_check.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_check.c $(LIBU) $(LIBA)
