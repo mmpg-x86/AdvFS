@@ -295,6 +295,21 @@ there were 2`.
 For a volume of the Linux module, the check of `fsck_advfs` runs too.  If it
 finds errors, their number is printed, and this counts.
 
+The check can also find areas that are allocated although no file has them:
+
+```
+<n> areas of the volume are allocated, but no file has them: files can lack a part.
+```
+
+This counts too.  The exit status is 4, after a copy and with `-c`.  The copy
+then names each file whose extent map ends before its size:
+`its extent map ends at page <p> of <n>, so it can lack a part`.  A file with a
+hole at its end can be named too.  `-c` prints only the number of areas.
+
+A crash while a file was being deleted can leave such areas too.  Then nothing
+is missing, and `fsck_advfs -p` frees them.  Look at the named files before you
+run `fsck_advfs -p` on the old volume: it ends the evidence.
+
 `-c` compares again later:
 
 ```
