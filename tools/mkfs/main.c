@@ -1330,9 +1330,9 @@ may_overwrite(int fd, const char *path, bool is_blk)
 	const char *what = NULL, *tail;
 	uint64_t off;
 	FILE *tty;
-	bool ours;
+	bool ours, newer;
 	size_t i, len = 0;
-	uint32_t magic;
+	uint32_t magic, old;
 	ssize_t n;
 	int c, first;
 
@@ -1355,6 +1355,11 @@ may_overwrite(int fd, const char *path, bool is_blk)
 	if (i + sizeof(magic) <= len)
 		memcpy(&magic, buf + i, sizeof(magic));
 	ours = ADVFS_R32(magic) == MSFS_MAGIC;
+	i = (size_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ + ADVFS_DOMAIN_ROOT_OFF;
+	if (i + sizeof(magic) <= len)
+		memcpy(&magic, buf + i, sizeof(magic));
+	newer = ADVFS_R32(magic) == ADVFS_MAGIC_V5;
+	old = ADVFS_W32(MSFS_MAGIC);
 
 	/*
 	 * Others first: they may leave the AdvFS magic behind, while
@@ -1362,8 +1367,9 @@ may_overwrite(int fd, const char *path, bool is_blk)
 	 */
 	for (i = 0; i < sizeof(signatures) / sizeof(signatures[0]); i++) {
 		/* Left from before the module added the disk to a domain */
-		if (ours && signatures[i].off == ADVFS_TRU64_MAGIC_OFF &&
-		    memcmp(signatures[i].magic, &magic, 4) == 0)
+		if ((ours || newer) &&
+		    signatures[i].off == ADVFS_TRU64_MAGIC_OFF &&
+		    memcmp(signatures[i].magic, &old, 4) == 0)
 			continue;
 		if (signatures[i].off + signatures[i].len <= len &&
 		    memcmp(buf + signatures[i].off, signatures[i].magic,
@@ -1381,6 +1387,8 @@ may_overwrite(int fd, const char *path, bool is_blk)
 	}
 	if (what == NULL)
 		what = tail;
+	if (what == NULL && newer)
+		what = "an AdvFS volume of version 5";
 	if (what == NULL && ours)
 		what = "an AdvFS volume";
 	for (i = 0; i < len && what == NULL; i++) {

@@ -42,6 +42,10 @@ advfsdb [--rw] <image> [command [args...]]
 | `--rw`  | Open image read-write.  Required for `repair` and `salvage`.       |
 | `--vol <n>` | Restrict all commands to volume index n (1-based).  Useful for multi-volume domains where each volume is a separate file. |
 
+`advfsdb` does not refuse a volume of
+[format version 5](README.md#format-version-5).  It reads it as one of
+version 4, so what it shows can be wrong.
+
 When no command is given, `advfsdb` opens an interactive REPL:
 
 ```

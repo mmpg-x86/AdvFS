@@ -161,6 +161,9 @@ bool advfs_fd_lock(int fd, const char *path);
 #define ADVFS_TRU64_MAGIC_OFF	\
 	(MSFS_FAKE_SB_BLK * ADVFS_BS_BLKSIZE + MSFS_MAGIC_OFFSET)
 
+/* Where a volume of version 5 has a copy of its superblock */
+#define ADVFS_V5_COPY_BLK	24U
+
 /* Open flags */
 #define ADVFS_DOM_RW	1	/* the changes will be written */
 
@@ -169,7 +172,9 @@ bool advfs_fd_lock(int fd, const char *path);
  * device that is mounted is refused, and on Linux an image that is.
  *
  * A volume made by Tru64 UNIX is refused with ADVFS_E_LEGACY_IMAGE: all block
- * numbers on it would be taken for others.
+ * numbers on it would be taken for others.  One of a version that is newer than
+ * these tools is refused with ADVFS_E_BAD_VERSION, whatever else is damaged: a
+ * repair would make it one of an old version, and lose what it has.
  *
  * Damaged volumes can be opened too, so what these functions return has only
  * been checked as far as it takes to read it safely.  Finding values that are

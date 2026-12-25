@@ -941,6 +941,8 @@ main(int argc, char *argv[])
 	const char  *imgpath;
 	int          fd;
 	uint32_t     bmt_blk, tagdir_blk;
+	uint8_t      sb[ADVFS_PGSZ];
+	advfs_domain_root_t dr;
 	uint32_t     i;
 
 	/*
@@ -981,6 +983,16 @@ main(int argc, char *argv[])
 	if (fd < 0) {
 		perror(imgpath);
 		return 1;
+	}
+
+	/* What is not of a version that this program knows stays as it is */
+	if (read_blk(fd, MSFS_FAKE_SB_BLK, sb, sizeof(sb)) != 0)
+		goto fail;
+	memcpy(&dr, sb + ADVFS_DOMAIN_ROOT_OFF, sizeof(dr));
+	if (advfs_domain_root_validate(&dr) != ADVFS_E_OK) {
+		fprintf(stderr, "populate: %s: not a volume made by "
+		    "mkfs_advfs, or its version is not known\n", imgpath);
+		goto fail;
 	}
 
 	/* Navigate to BMT and tagdir blocks via RBMT */

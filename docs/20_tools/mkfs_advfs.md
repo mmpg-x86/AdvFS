@@ -70,6 +70,10 @@ swap space (also with a hibernated system).  Else it says `data`.  It says `an
 end that cannot be read` if it cannot read where a RAID or GPT signature can
 be.
 
+A [volume of format version 5](README.md#format-version-5) is called
+`an AdvFS volume of version 5`, if its superblock has the magic number of that
+version.  As other data, it is replaced only with `-F` or after a yes.
+
 `mkfs_advfs` asks on `/dev/tty`, so the question is seen also if the messages
 go to a file.  It asks only if standard input is a terminal.
 
