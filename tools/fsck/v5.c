@@ -151,7 +151,9 @@ write_out(advfs5_dev_t *v, uint32_t n, const advfs5_check_res_t *r, bool copies,
 	if (ret == EX_CLEAN && (r->cut || fix->ncells + fix->nfirst +
 	    fix->narea + fix->nsum > 0) &&
 	    advfs5_fix_write(fix, v, n, r->newest) != ADVFS_E_OK) {
-		printf("[ERR]  writing the repairs failed; run fsck again\n");
+		printf("[ERR]  writing the repairs failed; run fsck again%s\n",
+		    r->cut ? ", and replace the drive if that does not help" :
+		    "");
 		ret = EX_OPER;
 	}
 	return ret == EX_CLEAN ? again(v, n) : ret;
@@ -169,7 +171,8 @@ advice(const advfs5_check_res_t *r, bool only_fix, bool only_lost, bool back,
 		return mode == M_CHECK ? "" :
 		    ", as this repair of version 5 is not there yet";
 	if (r->cut)
-		return "; \"fsck_advfs -y\" makes a new log";
+		return "; make a copy of the volume first, then \"fsck_advfs "
+		    "-y\" makes a new log";
 	return back ? "; \"fsck_advfs -y\" writes the header again, and goes "
 	    "back to the older cells" :
 	    "; \"fsck_advfs -y\" writes the header again";

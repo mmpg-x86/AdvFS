@@ -51,6 +51,10 @@ typedef struct advfs5_jrnl {
 	uint32_t	*bad;		/* pages of the ring that cannot be
 					 * read */
 	uint32_t	 nbad;
+	uint32_t	 behind;	/* segments of the newest epoch of which
+					 * the first page is good, and that are
+					 * not replayed */
+	uint64_t	 nkept;		/* blocks that are newer on the disk */
 	/* Only between advfs5_jrnl_begin() and advfs5_jrnl_end() */
 	struct advfs5_run run;
 	struct advfs5_run_seg seg[2U * ADVFS5_LOG_MAX_FLIGHT];
@@ -87,6 +91,10 @@ void advfs5_jrnl_each(const advfs5_jrnl_t *j, void (*fn)(uint32_t vd,
  */
 bool advfs5_jrnl_clean(const advfs5_jrnl_t *j);
 
+/* The newest number that one of the blocks of the replay has on the disk now.
+ * No block may get there before the log has the segment. */
+uint64_t advfs5_jrnl_newest(const advfs5_jrnl_t *j);
+
 /*
  * NULL, or why the log cannot be replayed to the disk, also if the replay in
  * memory was good.
@@ -115,7 +123,9 @@ int advfs5_jrnl_write(advfs5_jrnl_t *j);
  * number and the checksum in their headers.  It returns when they are in their
  * place.  After the end the log is as an unmount leaves it.
  *
- * If the log was cut, the start puts its blocks in their place, and a commit
+ * If the log was cut, a block that is newer on the disk than the replay makes it
+ * is not one of the replay: it was written from a segment that is lost, and is
+ * the best that there is.  The start puts the others in their place, and a commit
  * does it without the log.  Until the end has made a new log, no mount accepts
  * the old one, so an interrupted repair starts again.  Before the end the caller
  * raises top to the newest number in any block of metadata, as the ring does not

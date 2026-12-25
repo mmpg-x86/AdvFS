@@ -33,13 +33,20 @@ log_len(const advfs5_dev_t *v)
 	return ADVFS_R64(v->h->log_blk_cnt) << v->blk_bits;
 }
 
+/* The drive says that it cannot read this any more */
+static bool
+is_medium(int err)
+{
+	return err == ENODATA || err == EILSEQ;
+}
+
 static int
 log_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	const advfs5_dev_t *v = ctx;
 	int err = advfs5_vol_pread(v, log_pos(v) + off, buf, len);
 
-	return err == ENODATA || err == EILSEQ ? ADVFS5_LOG_MEDIUM : -err;
+	return is_medium(err) ? ADVFS5_LOG_MEDIUM : -err;
 }
 
 /* Whether a block can hold metadata: no header, no log */
@@ -151,8 +158,14 @@ see_page(advfs5_jrnl_t *j, const uint8_t *pg)
 		return;
 	if (ADVFS_R64(p->seq) > j->top)
 		j->top = ADVFS_R64(p->seq);
-	if (ADVFS_R64(p->epoch) > j->top_epoch)
+	if (ADVFS_R64(p->epoch) > j->top_epoch) {
 		j->top_epoch = ADVFS_R64(p->epoch);
+		j->behind = 0;
+	}
+	if (p->index == 0 && ADVFS_R64(p->epoch) == j->top_epoch &&
+	    ADVFS_R64(p->seq) >= j->scan.anchor.tail_seq &&
+	    (j->scan.used == 0 || ADVFS_R64(p->seq) > j->scan.last.seq))
+		j->behind++;
 }
 
 /* Read the whole ring, for the highest numbers and the pages that cannot be
@@ -225,6 +238,125 @@ cut_log(advfs5_jrnl_t *j)
 	j->state = ADVFS5_LOG_OK;
 }
 
+static void
+free_blk(advfs5_jblk_t *b)
+{
+	free(b->b.data);
+	free(b);
+}
+
+#define NO_SEQ		UINT64_MAX
+
+/* Read block blk as it is on the disk.  *seq is NO_SEQ if it is no good one, and
+ * 0 if it is from mkfs.  Returns false if that is not known. */
+static bool
+seq_on_disk(advfs5_jrnl_t *j, uint32_t vd, uint64_t blk, uint8_t *buf,
+    uint64_t *seq)
+{
+	const advfs5_dev_t *v = j->vol[vd];
+	const int err = advfs5_vol_pread(v, blk * v->blk_size, buf,
+	    v->blk_size);
+
+	*seq = NO_SEQ;
+	if (err != 0 && !is_medium(err)) {
+		j->io.error = -err;
+		return false;
+	}
+	if (err == 0 && advfs5_blk_check(buf, v->blk_size, j->geo.uuid,
+	    advfs5_addr(vd, blk), NULL) == ADVFS5_BLK_OK)
+		*seq = ADVFS_R64(((const advfs5_blk_t *)(const void *)buf)->
+		    seq);
+	return true;
+}
+
+/* A block can have been written to its place from a segment behind the damage.
+ * The replay would make it older, and it is the only thing that is left of that
+ * segment. */
+static bool
+keep_newer(advfs5_jrnl_t *j, uint8_t *buf)
+{
+	advfs5_jblk_t **p, *b;
+	uint64_t seq;
+	uint32_t i;
+
+	for (i = 0; i < HASH_SZ; i++) {
+		for (p = &j->hash[i]; (b = *p) != NULL; ) {
+			if (j->vol[b->vd] == NULL) {
+				p = &b->next;
+				continue;
+			}
+			if (!seq_on_disk(j, b->vd, b->blk, buf, &seq))
+				return false;
+			if (seq == NO_SEQ || seq <= b->b.last) {
+				p = &b->next;
+				continue;
+			}
+			*p = b->next;
+			free_blk(b);
+			j->nblk--;
+			j->nkept++;
+		}
+	}
+	return true;
+}
+
+/* The block of the fixed cells and its copy change together.  If only one of
+ * them got to its place, the other one follows. */
+static bool
+same_copy(advfs5_jrnl_t *j, uint32_t vd, uint8_t *buf[2])
+{
+	const uint32_t size = j->vol[vd]->blk_size;
+	const uint64_t blk[2] = { ADVFS_R64(j->vol[vd]->h->meta_blk),
+	    ADVFS_R64(j->vol[vd]->h->meta_copy) };
+	struct advfs5_log_blk *to;
+	const advfs5_jblk_t *b;
+	uint64_t seq[2];
+	uint32_t i;
+
+	for (i = 0; i < 2U; i++) {
+		b = advfs5_jrnl_find(j, vd, blk[i]);
+		if (b != NULL) {
+			seq[i] = b->b.last;
+			memcpy(buf[i], b->b.data, size);
+		} else if (!seq_on_disk(j, vd, blk[i], buf[i], &seq[i])) {
+			return false;
+		}
+	}
+	/* The check knows what to do if one is damaged */
+	if (seq[0] == seq[1] || seq[0] == NO_SEQ || seq[1] == NO_SEQ)
+		return true;
+	i = seq[0] > seq[1] ? 0 : 1;
+	to = get_blk(j, vd, blk[!i]);
+	if (to == NULL)
+		return !j->nomem;
+	memcpy(to->data, buf[i], size);
+	((advfs5_blk_t *)(void *)to->data)->addr = ADVFS_W64(advfs5_addr(vd,
+	    blk[!i]));
+	to->base = to->last = seq[i];
+	return true;
+}
+
+/* What is on the disk behind the good part of a log that was cut */
+static bool
+see_disk(advfs5_jrnl_t *j)
+{
+	const uint32_t size = j->vol[1]->blk_size;
+	uint8_t *mem = malloc(2U * (size_t)size);
+	uint8_t *buf[2] = { mem, mem + size };
+	uint32_t vd;
+	bool ok;
+
+	if (mem == NULL) {
+		j->nomem = true;
+		return false;
+	}
+	ok = keep_newer(j, mem);
+	for (vd = 1; ok && vd <= ADVFS5_MAX_VD; vd++)
+		ok = j->vol[vd] == NULL || same_copy(j, vd, buf);
+	free(mem);
+	return ok;
+}
+
 int
 advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_dev_t *vol, uint32_t nvol)
 {
@@ -262,6 +394,19 @@ advfs5_jrnl_load(advfs5_jrnl_t *j, const advfs5_dev_t *vol, uint32_t nvol)
 	if (j->state == ADVFS5_LOG_OK && j->scan.used > 0)
 		j->replay = advfs5_log_replay(&j->io, &j->geo, &j->scan,
 		    v->blk_size, get_blk, j);
+	if (j->cut == ADVFS5_LOG_OK || j->replay != ADVFS5_LOG_OK)
+		return ADVFS_E_OK;
+	if (!see_disk(j)) {
+		if (j->nomem) {
+			advfs5_jrnl_free(j);
+			return ADVFS_E_NOMEM;
+		}
+		j->state = j->cut;
+		j->cut = ADVFS5_LOG_OK;
+	/* No repair fits into the segments of this log */
+	} else if (advfs5_jrnl_room(j) < 2U) {
+		new_geo(&j->geo);
+	}
 	return ADVFS_E_OK;
 }
 
@@ -274,8 +419,7 @@ advfs5_jrnl_free(advfs5_jrnl_t *j)
 	for (i = 0; j->hash != NULL && i < HASH_SZ; i++) {
 		while ((b = j->hash[i]) != NULL) {
 			j->hash[i] = b->next;
-			free(b->b.data);
-			free(b);
+			free_blk(b);
 		}
 	}
 	free(j->hash);
@@ -331,6 +475,27 @@ advfs5_jrnl_clean(const advfs5_jrnl_t *j)
 	}
 	free(buf);
 	return ok;
+}
+
+uint64_t
+advfs5_jrnl_newest(const advfs5_jrnl_t *j)
+{
+	const advfs5_jblk_t *b;
+	advfs5_jrnl_t tmp = *j;		/* takes an error, which is not one here */
+	uint8_t *buf = malloc(j->vol[1]->blk_size);
+	uint64_t seq, newest = 0;
+	uint32_t i;
+
+	for (i = 0; buf != NULL && i < HASH_SZ; i++) {
+		for (b = j->hash[i]; b != NULL; b = b->next) {
+			if (j->vol[b->vd] != NULL && seq_on_disk(&tmp, b->vd,
+			    b->blk, buf, &seq) && seq != NO_SEQ &&
+			    seq > newest)
+				newest = seq;
+		}
+	}
+	free(buf);
+	return newest;
 }
 
 /* With lost, a header that can be written again is no reason */
@@ -877,6 +1042,11 @@ advfs5_jrnl_lost(const advfs5_jrnl_t *j, FILE *out)
 	if (j->nbad > i)
 		fprintf(out, "       and %" PRIu32 " more pages\n", j->nbad -
 		    i);
+	if (!scan->valid[0] && !scan->valid[1])
+		fprintf(out, "       The anchors are at byte %" PRIu64 " and %"
+		    PRIu64 "\n", log_pos(j->vol[1]) + advfs5_log_anchor_off(
+		    &j->geo, 0), log_pos(j->vol[1]) + advfs5_log_anchor_off(
+		    &j->geo, 1));
 	if (scan->used > 0)
 		fprintf(out, "       Segments %" PRIu64 " to %" PRIu64 " can be "
 		    "replayed.  Changes after them are lost, also some that "
@@ -887,6 +1057,21 @@ advfs5_jrnl_lost(const advfs5_jrnl_t *j, FILE *out)
 	else
 		fprintf(out, "       Nothing in it can be replayed.  The last "
 		    "changes can be lost, also some that were synced.\n");
+	if (scan->anchor.clean)
+		return;
+	if (j->top > scan->last.seq)
+		fprintf(out, "       The last segment that is known is %" PRIu64
+		    ".\n", j->top);
+	if (j->behind > 0)
+		fprintf(out, "       %" PRIu32 " segments are there, at least "
+		    "in part, but %s.\n", j->behind, scan->valid[0] ||
+		    scan->valid[1] ? "not all that comes before them" :
+		    "without an anchor nobody knows where to start");
+	if (j->nkept > 0)
+		fprintf(out, "       %" PRIu64 " blocks are newer on the disk, "
+		    "and stay as they are.\n", j->nkept);
+	fprintf(out, "       Files can have old contents, or some of other "
+	    "files.\n");
 }
 
 void

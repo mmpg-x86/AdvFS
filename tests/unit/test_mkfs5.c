@@ -1313,6 +1313,17 @@ new_seq(void)
 	CHECK(pwrite(fd, p, bs, (off_t)((cells + 2U) * bs)) == (ssize_t)bs);
 }
 
+/* A block that was written to its place from segment seq */
+static void
+put_seq(uint64_t blk, void *p, uint64_t seq)
+{
+	uint8_t *b = (uint8_t *)p - sizeof(advfs5_blk_t);
+
+	((advfs5_blk_t *)(void *)b)->addr = ADVFS_W64(advfs5_addr(vol, blk));
+	advfs5_blk_seal(b, bs, seq);
+	CHECK(pwrite(fd, b, bs, (off_t)(blk * bs)) == (ssize_t)bs);
+}
+
 /* The contents of "tiny" move to the next cell, behind an attribute */
 static void
 tiny_later(void)
@@ -2783,6 +2794,8 @@ space(void)
 	good(__LINE__);
 }
 
+static uint32_t max_seg;	/* for spoil_log(), in units, or 0 */
+
 /* Anchors that say that n more segments than there are were durable.  With
  * n = 0 there are none. */
 static void
@@ -2800,6 +2813,8 @@ spoil_log(uint32_t n)
 	CHECK(j.state == ADVFS5_LOG_OK);
 	a = j.scan.anchor;
 	a.durable_seq = j.scan.last.seq + n;
+	if (max_seg != 0)
+		j.geo.max_seg = max_seg * j.geo.unit;
 	for (i = 0; i < 2; i++) {
 		advfs5_log_anchor_fill(sector, &j.geo, i, &a);
 		if (n == 0)
@@ -2826,6 +2841,8 @@ lost_log(void)
 	uint8_t *bad = calloc(1, len);
 	advfs5_hdr_t h = hdr;
 	advfs5_folder_t *folder;
+	advfs5_cell_t *c;
+	advfs5_file_t *f;
 	char cmd[1024];
 	uint32_t i;
 	int rc;
@@ -2870,6 +2887,67 @@ lost_log(void)
 	spoil_log(1);
 	FSCK("-y", 1, "CLEAN: repaired\n");
 	good(__LINE__);
+	/* That can have newer contents, too, which are all that is left */
+	log_tiny("hello");
+	c = get(cells + 2U);
+	memcpy((advfs5_part_t *)find(&c[C_TINY], ADVFS5_CR_DATA) + 1, "newer",
+	    5);
+	put_seq(cells + 2U, c, 2000);
+	spoil_log(1);
+	keep(bad, false);
+	refused(__LINE__, "-n", 4, "1 blocks are newer on the disk, and stay",
+	    bad);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	good(__LINE__);
+	CHECK(memcmp(on_disk(), "newer", 5) == 0);
+	/* That is no question if the block cannot be read any more */
+	log_tiny("HELLO");
+	spoil_log(1);
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_ERRNO=61 FAULT_PAGE=%u "
+	    "%s", FAULT_PATH, (unsigned)((cells + 2U) * bs / 8192U), FSCK_PATH);
+	/* There, the page has another block, too */
+	if (bs != 4096U)
+		expect(__LINE__, run(cmd, "-n", ""), 4, "-y\" makes a new "
+		    "log\n");
+	/* Another error says nothing about it */
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_ERRNO=5 FAULT_PAGE=%u "
+	    "%s", FAULT_PATH, (unsigned)((cells + 2U) * bs / 8192U), FSCK_PATH);
+	expect(__LINE__, run(cmd, "-y", ""), 8, "NOT KNOWN: ");
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	good(__LINE__);
+	CHECK(memcmp(on_disk(), "HELLO", 5) == 0);
+	/* With a good log no block can be newer.  Nothing is written then. */
+	log_tiny("hello");
+	c = get(cells + 2U);
+	put_seq(cells + 2U, c, 2500);
+	keep(bad, false);
+	refused(__LINE__, "-y", 4, "but a block has a change from segment 2500",
+	    bad);
+	spoil_log(1);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	/* Segments that have no room for a repair */
+	log_tiny("hello");
+	max_seg = 1;
+	spoil_log(1);
+	max_seg = 0;
+	spoil_space(1U | 2U | 8U | 128U);
+	FSCK("-y", 1, "CLEAN: repaired\n");
+	good(__LINE__);
+	/* Only one of the two blocks with the fixed cells got to its place */
+	for (i = 0; i < 2U; i++) {
+		log_tiny("HELLO");
+		c = get(cells + 1U);
+		f = find(&c[ADVFS5_FIXED_BITMAP], ADVFS5_CR_FILE);
+		f->change = ADVFS_W64(77ULL + i);
+		put_seq(i == 0 ? cells + 1U : ADVFS_R64(hdr.meta_copy), c,
+		    3000U + 1000U * i);
+		spoil_log(1);
+		FSCK("-y", 1, "CLEAN: repaired\n");
+		good(__LINE__);
+		c = get(cells + 1U);
+		f = find(&c[ADVFS5_FIXED_BITMAP], ADVFS5_CR_FILE);
+		CHECK(ADVFS_R64(f->change) == 77U + i);
+	}
 	/* Another error: nothing is written */
 	log_tiny("hello");
 	spoil_log(1);
@@ -2916,6 +2994,12 @@ lost_log(void)
 	/* A power cut at each write */
 	for (i = 1; bs == 4096U && i < 60U; i++) {
 		log_tiny("HELLO");
+		if (i % 2U != 0) {
+			c = get(cells + 2U);
+			memcpy((advfs5_part_t *)find(&c[C_TINY],
+			    ADVFS5_CR_DATA) + 1, "newer", 5);
+			put_seq(cells + 2U, c, 100000U * i);
+		}
 		spoil_log(i % 3U);
 		spoil_space(1U | 2U | 8U | 16U | 64U | 128U);
 		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
@@ -2927,6 +3011,7 @@ lost_log(void)
 			FSCK("-n", 4, "makes a new log\n");
 		CHECK(run(FSCK_PATH, "-y", "") <= 1);
 		good(__LINE__);
+		CHECK(i % 2U == 0 || memcmp(on_disk(), "newer", 5) == 0);
 		if (rc == 1)
 			break;
 	}

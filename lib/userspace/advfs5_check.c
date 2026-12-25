@@ -2258,12 +2258,14 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 	if (no_log && ck->rc == ADVFS_E_OK)
 		ck->rc = ADVFS_E_IO;
 	/* No block may get to its place before the log has it */
-	res->newest = ck->fs.newest;
+	res->newest = advfs5_jrnl_newest(&ck->fs.jrnl);
+	if (res->newest < ck->fs.newest)
+		res->newest = ck->fs.newest;
 	if (ck->fs.jrnl.state == ADVFS5_LOG_OK && !res->cut &&
-	    ck->fs.newest > ck->fs.jrnl.scan.last.seq)
+	    res->newest > ck->fs.jrnl.scan.last.seq)
 		err(ck, "log: it ends with segment %" PRIu64 ", but a block "
 		    "has a change from segment %" PRIu64,
-		    ck->fs.jrnl.scan.last.seq, ck->fs.newest);
+		    ck->fs.jrnl.scan.last.seq, res->newest);
 	if (res->cut && res->newest >= ADVFS5_JRNL_MAX)
 		err(ck, "log: a block has a change from segment %" PRIu64
 		    ", so there can be no new log", res->newest);
