@@ -274,6 +274,25 @@ replays(void)
 	TOOL("cmp $one $one.old && rm $one.old && echo same", 0, "same");
 	put(fd[0], ADVFS5_HDR_NEAR_POS, zero, sizeof(h));
 	put_hdr(1);
+
+	/* It says so if a copy of the header is missing or older */
+	TOOL("$replay $one scan", 0, "copies are not the same");
+	CHECK(pread(fd[0], &h, sizeof(h), ADVFS5_HDR_POS) ==
+	    (ssize_t)sizeof(h));
+	h.pos = ADVFS_W64((uint64_t)ADVFS5_HDR_NEAR_POS);
+	advfs5_hdr_seal(&h);
+	put(fd[0], ADVFS5_HDR_NEAR_POS, &h, sizeof(h));
+	h.pos = h.far_pos;
+	advfs5_hdr_seal(&h);
+	put(fd[0], ADVFS_R64(h.far_pos), &h, sizeof(h));
+	TOOL("$replay $one scan", 0, "");
+	CHECK(strstr(out, "copies") == NULL);
+	h.generation = ADVFS_W64(ADVFS_R64(h.generation) - 1U);
+	advfs5_hdr_seal(&h);
+	put(fd[0], ADVFS_R64(h.far_pos), &h, sizeof(h));
+	TOOL("$replay $one scan", 0, "copies are not the same");
+	put(fd[0], ADVFS5_HDR_NEAR_POS, zero, sizeof(h));
+	put(fd[0], ADVFS_R64(h.far_pos), zero, sizeof(h));
 }
 
 int

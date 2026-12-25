@@ -77,6 +77,10 @@ v5_run(char *const *paths, uint32_t n, enum command what, bool dry)
 		else if (rc == ADVFS_E_OK && v[nopen].in_use)
 			printf("%s: the volume is in use: what is reported "
 			    "can be wrong.\n", paths[nopen]);
+		if (rc == ADVFS_E_OK && !advfs5_hdrs_same(&v[nopen].hdrs))
+			printf("%s: the header and its copies are not the "
+			    "same; advfsdb header shows them\n",
+			    paths[nopen]);
 	}
 	if (rc == ADVFS_E_OK) {
 		rc = advfs5_jrnl_load(&j, v, n);
