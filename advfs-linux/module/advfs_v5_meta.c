@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * advfs_v5_meta.c -- blocks, maps and cells of version 5
+ */
+
+#include <linux/buffer_head.h>
+
+#include "advfs_v5.h"
+
+/* The buffer was checked after it was read. A block that the log has changed in
+ * memory has a wrong checksum until it is written, so that is only looked at
+ * once. */
+#define BH_advfs_checked	(BH_PrivateStart + 1)
+BUFFER_FNS(advfs_checked, advfs_checked)
+
+/* The last block that a file can have, and one more */
+#define V5_MAX_BLKS(vs)		((1ULL << 63) >> (vs)->blk_bits)
+
+/* ------------------------------------------------------------------ */
+/* Blocks                                                             */
+/* ------------------------------------------------------------------ */
+
+static struct buffer_head *v5_read(struct super_block *sb, uint32_t vd,
+    uint64_t blk, bool *cached)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct v5_vol *vol = vd <= ADVFS5_MAX_VD ? vs->vol[vd] : NULL;
+	struct buffer_head *bh;
+	int ret;
+
+	if (!vol || blk >= vol->nblk) {
+		advfs_corrupt(sb, "there is no block %llu on volume %u\n", blk,
+		    vd);
+		return ERR_PTR(-EUCLEAN);
+	}
+	bh = __getblk(vol->bdev, blk, vs->blk_size);
+	if (!bh)
+		return ERR_PTR(-ENOMEM);
+	ret = bh_read(bh, REQ_META);
+	if (ret < 0) {
+		pr_err_ratelimited("volume %u, block %llu: cannot be read\n",
+		    sb->s_id, vd, blk);
+		advfs_report_error(sb, -EIO);
+		brelse(bh);
+		return ERR_PTR(-EIO);
+	}
+	/* 0 if it was not in memory */
+	*cached = ret;
+	return bh;
+}
+
+/* What is wrong with a block, or NULL */
+static const char *v5_check(const struct v5_sb *vs, const void *blk,
+    uint64_t addr)
+{
+	enum advfs5_folder_state folder;
+	enum advfs5_blk_state state;
+	enum advfs5_tree_state tree;
+	uint32_t at;
+
+	state = advfs5_blk_check(blk, vs->blk_size, vs->uuid, addr, NULL);
+	if (state != ADVFS5_BLK_OK)
+		return advfs5_blk_strstate(state);
+	switch (ADVFS_R32(((const advfs5_blk_t *)blk)->magic)) {
+	case ADVFS5_BLK_TREE:
+		tree = advfs5_tree_check(blk, vs->blk_size, &at);
+		return tree == ADVFS5_TREE_OK ? NULL :
+		    advfs5_tree_strstate(tree);
+	case ADVFS5_BLK_FOLDER:
+		folder = advfs5_folder_check(blk, vs->blk_size, &at);
+		/* The last one is only a hint for new names */
+		return folder == ADVFS5_FOLDER_OK ||
+		    folder == ADVFS5_FOLDER_LARGEST ? NULL :
+		    advfs5_folder_strstate(folder);
+	}
+	return NULL;
+}
+
+struct buffer_head *advfs_v5_bread(struct super_block *sb, uint64_t addr,
+    const struct advfs5_blk_owner *owner)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const char *why = NULL;
+	struct buffer_head *bh;
+	bool cached;
+
+	bh = v5_read(sb, advfs5_addr_vd(addr), advfs5_addr_blk(addr), &cached);
+	if (IS_ERR(bh))
+		return bh;
+	if (!cached || !buffer_advfs_checked(bh)) {
+		lock_buffer(bh);
+		why = v5_check(vs, bh->b_data, addr);
+		if (why)
+			clear_buffer_advfs_checked(bh);
+		else
+			set_buffer_advfs_checked(bh);
+		unlock_buffer(bh);
+	}
+	if (!why) {
+		enum advfs5_blk_state state = advfs5_blk_fits(bh->b_data,
+		    owner);
+
+		if (state == ADVFS5_BLK_OK)
+			return bh;
+		why = advfs5_blk_strstate(state);
+	}
+	advfs_corrupt(sb, "volume %u, block %llu, for file %llu of fileset %llu: %s\n",
+	    advfs5_addr_vd(addr), advfs5_addr_blk(addr), owner->file,
+	    owner->fileset, why);
+	brelse(bh);
+	return ERR_PTR(-EUCLEAN);
+}
+
+struct buffer_head *advfs_v5_bread_raw(struct super_block *sb, uint32_t vd,
+    uint64_t blk)
+{
+	bool cached;
+
+	return v5_read(sb, vd, blk, &cached);
+}
+
+/* ------------------------------------------------------------------ */
+/* Maps                                                               */
+/* ------------------------------------------------------------------ */
+
+int advfs_v5_map_init(struct v5_map *map, const advfs5_cell_t *c)
+{
+	const advfs5_extent_t *list = advfs5_cellrec_find(c,
+	    ADVFS5_CR_EXTENTS);
+	const advfs5_root_t *root = advfs5_cellrec_find(c, ADVFS5_CR_ROOT);
+
+	memset(map, 0, sizeof(*map));
+	map->owner.magic = ADVFS5_BLK_TREE;
+	map->owner.fileset = ADVFS_R64(c->fileset);
+	map->owner.file = ADVFS_R64(c->file);
+	map->owner.reuse = ADVFS_R32(c->reuse);
+	if (list) {
+		const advfs5_cellrec_t *r = (const void *)list;
+		size_t len = ADVFS_R16(r[-1].len) - sizeof(*r);
+
+		map->list = kmemdup(list, len, GFP_KERNEL_ACCOUNT);
+		if (!map->list)
+			return -ENOMEM;
+		map->nr = len / sizeof(*list) - 1;
+	} else if (root) {
+		map->root = ADVFS_R64(root->root);
+		map->height = root->height;
+	}
+	return 0;
+}
+
+void advfs_v5_map_free(struct v5_map *map)
+{
+	kfree(map->list);
+	map->list = NULL;
+	map->nr = map->height = 0;
+}
+
+/* The last piece in a tree that does not start behind blk */
+static int v5_tree_lookup(struct super_block *sb, const struct v5_map *map,
+    uint64_t blk, struct advfs5_extent *x)
+{
+	struct advfs5_tree_want want = { .level = map->height - 1,
+		.end = ~0ULL };
+	uint64_t addr = map->root;
+	struct buffer_head *bh;
+	uint32_t entry;
+	bool leaf;
+
+	do {
+		bh = advfs_v5_bread(sb, addr, &map->owner);
+		if (IS_ERR(bh))
+			return PTR_ERR(bh);
+		if (advfs5_tree_fits(bh->b_data, &want) != ADVFS5_TREE_OK) {
+			brelse(bh);
+			goto bad;
+		}
+		entry = advfs5_tree_find(bh->b_data, blk);
+		leaf = !want.level;
+		if (!leaf)
+			addr = advfs5_tree_child(bh->b_data, entry, &want);
+		else if (!advfs5_tree_piece(bh->b_data, V5_SB(sb)->blk_size,
+		    entry, x))
+			x = NULL;
+		brelse(bh);
+	} while (!leaf);
+	if (x)
+		return 0;
+bad:
+	advfs_corrupt(sb, "file %llu of fileset %llu: block %llu of volume %u does not fit into the tree\n",
+	    map->owner.file, map->owner.fileset, advfs5_addr_blk(addr),
+	    advfs5_addr_vd(addr));
+	return -EUCLEAN;
+}
+
+/* Has the volume these blocks for files? */
+static bool v5_has_blks(const struct v5_sb *vs, const struct advfs5_extent *x)
+{
+	const struct v5_vol *vol = vs->vol[x->vd];
+	uint64_t log = ADVFS_R64(vs->hdr.log_blk);
+
+	if (!vol || x->blk >= vol->nblk || x->len > vol->nblk - x->blk)
+		return false;
+	return x->vd != 1 || x->blk + x->len <= log ||
+	    x->blk >= log + ADVFS_R64(vs->hdr.log_blk_cnt);
+}
+
+int advfs_v5_lookup(struct super_block *sb, const struct v5_map *map,
+    uint64_t blk, struct advfs5_extent *x)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	int err;
+
+	memset(x, 0, sizeof(*x));
+	if (map->list) {
+		uint32_t i = map->nr - 1;
+
+		/* The first one has offset 0 */
+		while (i && ADVFS_R64(map->list[i].off) > blk)
+			i--;
+		if (!advfs5_extent_get(&map->list[i],
+		    ADVFS_R64(map->list[i + 1].off), vs->blk_size, x))
+			return -EUCLEAN;
+	} else if (map->height) {
+		err = v5_tree_lookup(sb, map, blk, x);
+		if (err)
+			return err;
+	}
+	if (blk >= x->off + x->len) {
+		x->off += x->len;
+		x->len = max(V5_MAX_BLKS(vs), blk + 1) - x->off;
+		x->vd = 0;
+		x->unwritten = false;
+	} else if (x->vd && !v5_has_blks(vs, x)) {
+		advfs_corrupt(sb, "file %llu of fileset %llu cannot have the blocks %llu to %llu of volume %u\n",
+		    map->owner.file, map->owner.fileset, x->blk,
+		    x->blk + x->len - 1, x->vd);
+		return -EUCLEAN;
+	}
+	return 0;
+}
+
+struct buffer_head *advfs_v5_map_bread(struct super_block *sb,
+    const struct v5_map *map, const struct advfs5_blk_owner *owner)
+{
+	struct advfs5_extent x;
+	int err = advfs_v5_lookup(sb, map, owner->pos, &x);
+
+	if (err)
+		return ERR_PTR(err);
+	if (!x.vd || x.unwritten) {
+		advfs_corrupt(sb, "file %llu of fileset %llu: block %llu is missing\n",
+		    owner->file, owner->fileset, owner->pos);
+		return ERR_PTR(-EUCLEAN);
+	}
+	return advfs_v5_bread(sb, advfs5_addr(x.vd, x.blk + owner->pos - x.off),
+	    owner);
+}
+
+/* ------------------------------------------------------------------ */
+/* Cells                                                              */
+/* ------------------------------------------------------------------ */
+
+int advfs_v5_read_cell(struct super_block *sb, uint64_t addr,
+    const struct advfs5_cell_owner *owner, advfs5_cell_t *c)
+{
+	struct advfs5_blk_owner cells = { .magic = ADVFS5_BLK_CELLS };
+	struct v5_sb *vs = V5_SB(sb);
+	enum advfs5_cell_state state;
+	struct advfs5_cell_pos pos;
+	struct buffer_head *bh;
+	uint32_t type;
+
+	if (!advfs5_cell_pos(vs->blk_size, addr, &pos) || !vs->vol[pos.vd]) {
+		advfs_corrupt(sb, "file %llu of fileset %llu: there is no cell 0x%llx\n",
+		    owner->file, owner->fileset, addr);
+		return -EUCLEAN;
+	}
+	if (pos.blk == ADVFS5_FIXED_BLK) {
+		bh = vs->vol[pos.vd]->fixed;
+		get_bh(bh);
+	} else {
+		cells.file = ADVFS5_FIXED_FILE(pos.vd, ADVFS5_FIXED_CELLS);
+		cells.pos = pos.blk;
+		bh = advfs_v5_map_bread(sb, &vs->vol[pos.vd]->cells, &cells);
+		if (IS_ERR(bh))
+			return PTR_ERR(bh);
+	}
+	memcpy(c, bh->b_data + sizeof(advfs5_blk_t) + pos.cell * sizeof(*c),
+	    sizeof(*c));
+	brelse(bh);
+	state = advfs5_cell_check(c, vs->blk_size, owner, &type);
+	if (state == ADVFS5_CELL_OK)
+		return 0;
+	advfs_corrupt(sb, "file %llu of fileset %llu, cell %u in block %llu on volume %u: %s, type of the record: %u\n",
+	    owner->file, owner->fileset, pos.cell, pos.blk, pos.vd,
+	    advfs5_cell_strstate(state), type);
+	return -EUCLEAN;
+}
+
+int advfs_v5_file_lookup(struct super_block *sb, const struct v5_map *dir,
+    uint64_t dir_file, uint32_t dir_reuse, uint64_t file, uint64_t *cell,
+    uint32_t *reuse)
+{
+	struct advfs5_blk_owner owner = { .magic = ADVFS5_BLK_FILES,
+		.file = dir_file, .reuse = dir_reuse };
+	const advfs5_filenum_t *e;
+	struct advfs5_extent x;
+	struct buffer_head *bh;
+	uint32_t entry;
+	int err;
+
+	owner.pos = advfs5_filenum_blk(V5_SB(sb)->blk_size, file, &entry);
+	/* A number that was never used needs no block */
+	err = advfs_v5_lookup(sb, dir, owner.pos, &x);
+	if (err)
+		return err;
+	if (!x.vd)
+		return -ENOENT;
+	bh = advfs_v5_map_bread(sb, dir, &owner);
+	if (IS_ERR(bh))
+		return PTR_ERR(bh);
+	e = (const void *)(bh->b_data + sizeof(advfs5_blk_t));
+	*cell = ADVFS_R64(e[entry].cell);
+	*reuse = ADVFS_R32(e[entry].reuse);
+	brelse(bh);
+	return *cell ? 0 : -ENOENT;
+}
