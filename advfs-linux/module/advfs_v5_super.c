@@ -304,6 +304,8 @@ static int v5_check_member(struct super_block *sb, const advfs5_vol_t *e,
 	struct v5_vol *vol = vs->vol[vd];
 	uint64_t nblk = ADVFS_R64(e->blk_cnt);
 
+	if (ADVFS_R16(e->state) != ADVFS5_VOL_IN_USE)
+		vs->vols_change = true;
 	if (ADVFS_R16(e->state) == ADVFS5_VOL_ADDING)
 		return 0;	/* as if it were not there */
 	__set_bit(vd, seen);
@@ -1037,6 +1039,10 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	for (vd = 2; vd <= ADVFS5_MAX_VD && !err; vd++)
 		if (vs->vol[vd])
 			err = v5_load_volume(sb, vd, c);
+	if (!err && !sb_rdonly(sb) && vs->vols_change) {
+		advfs_err(sb, "a volume was being added or removed, which this module cannot finish yet, mount it read-only\n");
+		err = -EROFS;
+	}
 	if (!err && !sb_rdonly(sb)) {
 		err = v5_fixed_cell(sb, 1, ADVFS5_FIXED_WORK, c);
 		if (!err) {
@@ -1076,14 +1082,22 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 int advfs_v5_reconfigure(struct fs_context *fc)
 {
 	struct super_block *sb = fc->root->d_sb;
+	int err;
 
 	if (!(fc->sb_flags_mask & SB_RDONLY))
 		return 0;
-	if (fc->sb_flags & SB_RDONLY)
-		return sb_rdonly(sb) ? 0 : sync_filesystem(sb);
+	if (fc->sb_flags & SB_RDONLY) {
+		if (sb_rdonly(sb))
+			return 0;
+		/* After an error of the journal nothing can be written */
+		err = advfs_v5_shut_down(sb) ? 0 : sync_filesystem(sb);
+		return err ? err : advfs_v5_stop(sb);
+	}
 	/* What a writable mount needs is made ready only at the first one */
-	if (V5_SB(sb)->txn && !advfs_v5_shut_down(sb))
+	if (V5_SB(sb)->txn && !advfs_v5_shut_down(sb)) {
+		advfs_v5_go_on(sb);
 		return 0;
+	}
 	errorf(fc, "to write, unmount it and mount it again");
 	return -EROFS;
 }

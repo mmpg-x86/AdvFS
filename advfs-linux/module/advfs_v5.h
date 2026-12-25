@@ -90,6 +90,8 @@ struct v5_sb {
 	bool			log_open;
 	bool			down;		/* no reads any more */
 	bool			norecovery;
+	bool			vols_change;	/* a volume is being added or
+						 * removed */
 	char			*volume_paths;
 	struct v5_map		set_dir;	/* directory of the filesets */
 	uint64_t		set_blks;	/* its size */
@@ -103,6 +105,7 @@ struct v5_sb {
 
 	struct mutex		txn_lock;	/* one transaction at a time */
 	struct v5_txn		*txn;		/* NULL if it is read-only */
+	bool			stopped;	/* after a remount,ro */
 	struct workqueue_struct	*ioend_wq;	/* the same */
 };
 
@@ -200,6 +203,9 @@ typedef void (*advfs_v5_done_fn)(void *arg);
 int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg);
 int advfs_v5_txn_init(struct super_block *sb);
+/* Everything gets to its place, and transactions fail until advfs_v5_go_on() */
+int advfs_v5_stop(struct super_block *sb);
+void advfs_v5_go_on(struct super_block *sb);
 void advfs_v5_txn_exit(struct v5_sb *vs);
 
 /*

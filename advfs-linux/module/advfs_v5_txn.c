@@ -1215,6 +1215,9 @@ static struct v5_txn *txn_begin(struct super_block *sb)
 	t->grow_cells = false;
 	t->grow_dir = NULL;
 	t->size = NULL;
+	/* Somebody can still have a file open after a forced remount */
+	if (V5_SB(sb)->stopped)
+		t->err = -EROFS;
 	return t;
 }
 
@@ -1439,6 +1442,8 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 	bool cells, keep, waited = false;
 	int err;
 
+	if (!vs->txn)
+		return -EROFS;
 	for (;;) {
 		if (advfs_v5_shut_down(sb))
 			return -EIO;
@@ -1462,6 +1467,28 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 		if (err)
 			return err;
 	}
+}
+
+/* The device can be made read-only after this, so nothing may be left for later */
+int advfs_v5_stop(struct super_block *sb)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	int err;
+
+	mutex_lock(&vs->txn_lock);
+	err = advfs_log5_quiet(&vs->log);
+	if (advfs_v5_shut_down(sb))
+		err = 0;
+	vs->stopped = !err;
+	mutex_unlock(&vs->txn_lock);
+	return err;
+}
+
+void advfs_v5_go_on(struct super_block *sb)
+{
+	mutex_lock(&V5_SB(sb)->txn_lock);
+	V5_SB(sb)->stopped = false;
+	mutex_unlock(&V5_SB(sb)->txn_lock);
 }
 
 int advfs_v5_txn_init(struct super_block *sb)
