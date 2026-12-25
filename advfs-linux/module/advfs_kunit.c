@@ -12,6 +12,7 @@
 #include "cell5_vectors.h"
 #include "log5_vectors.h"
 #include "hdr5_vectors.h"
+#include "tree5_vectors.h"
 #include "units_vectors.h"
 
 /* ------------------------------------------------------------------ */
@@ -263,7 +264,7 @@ static void advfs_test_log5(struct kunit *test)
 }
 
 /* ------------------------------------------------------------------ */
-/* Cells and folders of version 5                                     */
+/* Cells, folders and trees of version 5                              */
 /* ------------------------------------------------------------------ */
 
 static void advfs_test_cell5(struct kunit *test)
@@ -297,6 +298,21 @@ static void advfs_test_cell5(struct kunit *test)
 	KUNIT_EXPECT_EQ_MSG(test, cell5_run_places(), 0, "line");
 }
 
+static void advfs_test_tree5(struct kunit *test)
+{
+	uint8_t *blk = kunit_kzalloc(test, 4096, GFP_KERNEL);
+	const char *why;
+	size_t i;
+
+	KUNIT_ASSERT_NOT_NULL(test, blk);
+	for (i = 0; i < ARRAY_SIZE(tree5_vectors); i++) {
+		why = tree5_run(&tree5_vectors[i], blk);
+		KUNIT_EXPECT_NULL_MSG(test, why, "%s: %s",
+		    tree5_vectors[i].name, why);
+	}
+	KUNIT_EXPECT_EQ_MSG(test, tree5_run_finds(blk), 0, "line or case");
+}
+
 static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_units),
 	KUNIT_CASE(advfs_test_blk_disk),
@@ -306,6 +322,7 @@ static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_blk5),
 	KUNIT_CASE(advfs_test_log5),
 	KUNIT_CASE(advfs_test_cell5),
+	KUNIT_CASE(advfs_test_tree5),
 	{}
 };
 

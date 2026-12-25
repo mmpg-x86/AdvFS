@@ -43,6 +43,7 @@ advfs-y += ../../lib/advfs/advfs5_crc.o
 advfs-y += ../../lib/advfs/advfs5_folder.o
 advfs-y += ../../lib/advfs/advfs5_log.o
 advfs-y += ../../lib/advfs/advfs5_run.o
+advfs-y += ../../lib/advfs/advfs5_tree.o
 
 # Include paths:
 #  - project include/ for advfs/ods.h, advfs/advfs_compat.h, etc.
