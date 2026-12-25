@@ -418,6 +418,13 @@ link_name(struct sv *sv, uint32_t num, uint32_t type, int dfd,
 	return rc == 0;
 }
 
+/* Whether no other file can be made either */
+static bool
+no_target(int err)
+{
+	return err == ENOSPC || err == EDQUOT || err == EROFS || err == EIO;
+}
+
 static void
 lost_priv(struct sv *sv)
 {
@@ -457,6 +464,13 @@ set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 	/* Set-gid on a directory only passes on its group */
 	mode = f->attr.mode & ((f->attr.mode & S_IFMT) == S_IFDIR ? 03777U :
 	    01777U);
+	/* With an ACL these are the most that anybody in it can have, and not
+	 * the rights of the group */
+	if (sv->no_acl && fd >= 0 && (mode & 070U)) {
+		mode &= ~(mode_t)070U;
+		bad(sv, name, f->tag.num, "the ACL is lost, so the group gets "
+		    "no rights");
+	}
 	rc = fd >= 0 ? fchmod(fd, mode) : 0;
 	/* NetBSD refuses all of it if the group is not one of the caller */
 	if (rc != 0 && errno == EPERM && (mode & S_ISGID) &&
@@ -483,11 +497,14 @@ set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 static void
 copy_props(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
 {
+	static const char acl[] = "system.posix_acl_access";
 	uint32_t i, nfail = 0, nbad = 0;
 	int err = 0;
 	advfs_props_t p;
 
+	sv->no_acl = false;
 	if (sv->src->op->props(sv->src, f, &p) != ADVFS_E_OK) {
+		sv->no_acl = true;
 		bad(sv, name, f->tag.num, "extended attributes: not enough "
 		    "memory");
 		return;
@@ -497,6 +514,8 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
 
 		if (e->bad != NULL) {
 			nbad++;
+			sv->no_acl = sv->no_acl || e->name[0] == '\0' ||
+			    strcmp(e->name, acl) == 0;
 			continue;
 		}
 #ifdef __linux__
@@ -522,8 +541,14 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
 		(void)fd;
 		err = ENOTSUP;
 #endif
+		sv->no_acl = sv->no_acl || strcmp(e->name, acl) == 0;
 		nfail++;
 	}
+	/* Tru64 has other ones, which do not change the mode */
+	if (sv->src->any_tag)
+		sv->no_acl = false;
+	else if (p.why != NULL)
+		sv->no_acl = true;
 	if (nfail > 0)
 		bad(sv, name, f->tag.num, "%u of %u extended attributes not "
 		    "copied: %s", nfail, p.nprop, strerror(err));
@@ -612,7 +637,7 @@ copy_symlink(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	target[f->attr.size] = '\0';
 	if (symlinkat(target, dfd, name) != 0) {
 		bad(sv, name, num, "%s", strerror(errno));
-		return errno == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+		return no_target(errno) ? ADVFS_E_IO : ADVFS_E_OK;
 	}
 	(void)seen(sv, num, true);
 	if (strlen(target) != (size_t)f->attr.size)
@@ -624,11 +649,14 @@ copy_symlink(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 }
 
 /* Blocks behind the end of a file can be allocated in advance, or the size is
- * damaged.  Nobody can tell, so this is no problem, but the user can look. */
-static void
+ * damaged.  Without data in them it does not matter which. */
+static void NOINLINE
 note_behind(struct sv *sv, const advfs_file_t *f, const char *name)
 {
+	static const uint8_t zero[ADVFS_PGSZ];
+	uint8_t page[ADVFS_PGSZ];
 	uint64_t end, from;
+	bool data = false;
 	char nm[4U * ADVFS_DIR_MAX_NAME + 8U];
 	uint32_t i, n = 0;
 
@@ -639,11 +667,20 @@ note_behind(struct sv *sv, const advfs_file_t *f, const char *name)
 		const advfs_run_t *r = &f->map.run[i];
 
 		from = r->page > end ? r->page : end;
-		if (r->blk != ADVFS_XTNT_TERM &&
-		    from < (uint64_t)r->page + r->cnt)
-			n += (uint32_t)(r->page + (uint64_t)r->cnt - from);
+		if (r->blk == ADVFS_XTNT_TERM)
+			continue;
+		for (; from < (uint64_t)r->page + r->cnt; from++) {
+			n++;
+			data = data || sv->src->op->read(sv->src, r,
+			    (uint32_t)(from - r->page), page) != ADVFS_E_OK ||
+			    memcmp(page, zero, sizeof(page)) != 0;
+		}
 	}
-	if (n > 0)
+	if (data)
+		bad(sv, name, f->tag.num, "%u pages behind the end of the "
+		    "file are left out, and they have data: the size can be "
+		    "wrong", n);
+	else if (n > 0)
 		fprintf(sv->log, "\"%s\" (tag %u): note: %u pages behind the "
 		    "end of the file are left out\n", advfs_name_str(name,
 		    (uint32_t)strlen(name), nm, sizeof(nm)), f->tag.num, n);
@@ -682,7 +719,7 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 		}
 		if (mkdirat(dfd, name, 0700) != 0) {
 			bad(sv, name, num, "%s", strerror(errno));
-			return errno == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+			return no_target(errno) ? ADVFS_E_IO : ADVFS_E_OK;
 		}
 		fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
 		if (fd < 0) {
@@ -721,7 +758,7 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 			rc = errno;
 			(void)umask(mask);
 			bad(sv, name, num, "%s", strerror(rc));
-			return rc == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+			return no_target(rc) ? ADVFS_E_IO : ADVFS_E_OK;
 		}
 		(void)umask(mask);
 		(void)seen(sv, num, true);
@@ -748,7 +785,7 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	fd = openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
 	if (fd < 0) {
 		bad(sv, name, num, "%s", strerror(errno));
-		return errno == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+		return no_target(errno) ? ADVFS_E_IO : ADVFS_E_OK;
 	}
 	(void)seen(sv, num, true);
 	if (f->has_attr && f->attr.size < 0)
@@ -1487,7 +1524,7 @@ salvage_tru64(advfs_dom_t *dom, const char *dir, FILE *log)
 			break;
 		}
 		fprintf(log, "Fileset %u, to %s:\n", t.set[i].tag, name);
-		rc = copy_fileset(&t.set[i].src, fd, 0755, true, log,
+		rc = copy_fileset(&t.set[i].src, fd, 0700, true, log,
 		    &sum);
 		close(fd);
 		if (rc == ADVFS_E_OK && t.nomem) {
