@@ -204,6 +204,14 @@ map5_choose(struct map5_test *t, struct advfs5_extent *x)
 		if (b != (a & ADVFS5_EXT_HOLE ? a : a + 1))
 			break;
 	}
+	if (i < end && !(t->model[i] & ADVFS5_EXT_HOLE) &&
+	    map5_rnd(t, 4) == 0) {
+		/* The same blocks, after they were written, or the reverse */
+		x->vd = advfs5_addr_vd(t->model[i] & ADVFS5_EXT_ADDR);
+		x->blk = advfs5_addr_blk(t->model[i] & ADVFS5_EXT_ADDR);
+		x->unwritten = !(t->model[i] & ADVFS5_EXT_UNWRITTEN);
+		return;
+	}
 	x->vd = map5_rnd(t, 5) ? 1 + map5_rnd(t, 2) : 0;
 	x->unwritten = x->vd && map5_rnd(t, 4) == 0;
 	x->blk = 0;
@@ -216,7 +224,8 @@ map5_choose(struct map5_test *t, struct advfs5_extent *x)
 
 			x->vd = advfs5_addr_vd(a & ADVFS5_EXT_ADDR);
 			x->blk = advfs5_addr_blk(a & ADVFS5_EXT_ADDR) + 1;
-			x->unwritten = !!(a & ADVFS5_EXT_UNWRITTEN);
+			x->unwritten = !!(a & ADVFS5_EXT_UNWRITTEN) ^
+			    (map5_rnd(t, 4) == 0);
 		}
 	}
 }
@@ -291,6 +300,31 @@ map5_shorten(struct map5_test *t, struct advfs5_map *m,
 	MAP5_CHECK(t, last <= end);
 }
 
+/* Pieces that no file can have change nothing. *m is not empty. */
+static void
+map5_impossible(struct map5_test *t, struct advfs5_map *m,
+    const struct advfs5_map_io *io)
+{
+	static const struct advfs5_extent no[] = {
+		{ .off = 0, .len = 1, .vd = 256, .blk = 5000 },
+		{ .off = 0, .len = 1, .vd = 257, .blk = 5000 },
+		{ .off = 0, .len = 1, .vd = 1, .blk = 0 },
+		{ .off = 0, .len = 1, .vd = 1, .blk = 63 },
+		{ .off = 0, .len = 1, .vd = 1, .blk = 1ULL << 52 },
+		{ .off = 0, .len = 4, .vd = 1, .blk = (1ULL << 52) - 2 },
+		{ .off = 0, .len = 1, .unwritten = true },
+		{ .off = 0, .len = 0, .vd = 1, .blk = 5000 },
+		{ .off = 0, .len = ~0ULL, .vd = 1, .blk = 5000 },
+		{ .off = 1ULL << 51, .len = 4, .vd = 1, .blk = 5000 },
+		{ .off = ~0ULL, .len = 2, .vd = 1, .blk = 5000 },
+	};
+	uint32_t i;
+
+	for (i = 0; i < sizeof(no) / sizeof(no[0]); i++)
+		MAP5_CHECK(t, advfs5_map_set(m, io, &no[i]) ==
+		    ADVFS5_MAP_RANGE);
+}
+
 /* Run a history. The line of the first failure, or 0. */
 static uint32_t
 map5_run(struct map5_test *t, uint32_t seed, uint32_t changes)
@@ -324,19 +358,33 @@ map5_run(struct map5_test *t, uint32_t seed, uint32_t changes)
 		if (i % (changes / MAP5_WALKS + 1) == 0 || i + 1 == changes)
 			map5_compare(t, &m, io.tree_max);
 	}
+	map5_impossible(t, &m, &io);
+	map5_compare(t, &m, io.tree_max);
 	/* The record of a root with a wrong number of pieces */
 	if (m.height && !t->line) {
 		uint64_t count = m.count;
 		struct advfs5_extent x;
 
-		if (seed % 3 == 0) {
+		if (seed % 3 == 0)
 			m.count += 1000;
-		} else {
-			m.count = seed % 3 - 1;
+		else if (seed % 3 == 1)
+			m.count = 0;
+		else
+			m.count = map5_rnd(t, (uint32_t)count);
+		/* It is seen before a wrong piece is given back */
+		while (advfs5_map_cut(&m, &io, 0, &x) == ADVFS5_MAP_OK) {
+			uint64_t off = x.off;
+
+			MAP5_CHECK(t, x.len && count);
+			if (t->line)
+				break;
+			count--;
+			map5_piece(t, &x, &off);
+			while (off-- > x.off)
+				t->model[off] = 0;
+			MAP5_CHECK(t, x.off + x.len == MAP5_FILE ||
+			    !t->model[x.off + x.len]);
 		}
-		while (advfs5_map_cut(&m, &io, 0, &x) == ADVFS5_MAP_OK)
-			MAP5_CHECK(t, x.len && count--);
-		/* It is seen before a piece is lost */
 		return t->line;
 	}
 	map5_shorten(t, &m, &io, 0);

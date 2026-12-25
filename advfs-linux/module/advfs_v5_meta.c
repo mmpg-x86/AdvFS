@@ -7,12 +7,6 @@
 
 #include "advfs_v5.h"
 
-/* The buffer was checked after it was read. A block that the log has changed in
- * memory has a wrong checksum until it is written, so that is only looked at
- * once. */
-#define BH_advfs_checked	(BH_PrivateStart + 1)
-BUFFER_FNS(advfs_checked, advfs_checked)
-
 /* The last block that a file can have, and one more */
 #define V5_MAX_BLKS(vs)		((1ULL << 63) >> (vs)->blk_bits)
 
@@ -20,11 +14,12 @@ BUFFER_FNS(advfs_checked, advfs_checked)
 /* Blocks                                                             */
 /* ------------------------------------------------------------------ */
 
-static struct buffer_head *v5_read(struct super_block *sb, uint32_t vd,
+static struct buffer_head *v5_read_blk(struct super_block *sb, uint32_t vd,
     uint64_t blk, bool *cached)
 {
 	struct v5_sb *vs = V5_SB(sb);
-	struct v5_vol *vol = vd <= ADVFS5_MAX_VD ? vs->vol[vd] : NULL;
+	struct v5_vol *vol = vd <= ADVFS5_MAX_VD ? READ_ONCE(vs->vol[vd]) :
+	    NULL;
 	struct buffer_head *bh;
 	int ret;
 
@@ -53,6 +48,18 @@ static struct buffer_head *v5_read(struct super_block *sb, uint32_t vd,
 	}
 	/* 0 if it was not in memory */
 	*cached = ret;
+	return bh;
+}
+
+/* The device of a volume that goes away is only closed after that */
+static struct buffer_head *v5_read(struct super_block *sb, uint32_t vd,
+    uint64_t blk, bool *cached)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const int idx = srcu_read_lock(&vs->vol_srcu);
+	struct buffer_head *bh = v5_read_blk(sb, vd, blk, cached);
+
+	srcu_read_unlock(&vs->vol_srcu, idx);
 	return bh;
 }
 
@@ -96,10 +103,11 @@ struct buffer_head *advfs_v5_bread(struct super_block *sb, uint64_t addr,
 		return bh;
 	if (!cached || !buffer_advfs_checked(bh)) {
 		lock_buffer(bh);
-		why = v5_check(vs, bh->b_data, addr);
-		if (why)
-			clear_buffer_advfs_checked(bh);
-		else
+		/* Another reader can have checked it, and then a transaction
+		 * has changed it, so that its checksum is wrong now */
+		if (!buffer_advfs_checked(bh))
+			why = v5_check(vs, bh->b_data, addr);
+		if (!why)
 			set_buffer_advfs_checked(bh);
 		unlock_buffer(bh);
 	}
@@ -130,13 +138,15 @@ struct buffer_head *advfs_v5_bread_raw(struct super_block *sb, uint32_t vd,
 /* Maps                                                               */
 /* ------------------------------------------------------------------ */
 
+/* What was in it is gone. Its lock is ready since it was allocated. */
 int advfs_v5_map_init(struct v5_map *map, const advfs5_cell_t *c)
 {
 	const advfs5_extent_t *list = advfs5_cellrec_find(c,
 	    ADVFS5_CR_EXTENTS);
 	const advfs5_root_t *root = advfs5_cellrec_find(c, ADVFS5_CR_ROOT);
 
-	memset(map, 0, sizeof(*map));
+	map->nr = map->height = 0;
+	map->root = 0;
 	map->owner.magic = ADVFS5_BLK_TREE;
 	map->owner.fileset = ADVFS_R64(c->fileset);
 	map->owner.file = ADVFS_R64(c->file);
@@ -203,7 +213,7 @@ bad:
 /* Has the volume these blocks for files? */
 bool advfs_v5_has_blks(const struct v5_sb *vs, const struct advfs5_extent *x)
 {
-	const struct v5_vol *vol = vs->vol[x->vd];
+	const struct v5_vol *vol = READ_ONCE(vs->vol[x->vd]);
 	uint64_t log = ADVFS_R64(vs->hdr.log_blk);
 
 	if (!vol || x->blk >= vol->nblk || x->len > vol->nblk - x->blk)
@@ -212,7 +222,7 @@ bool advfs_v5_has_blks(const struct v5_sb *vs, const struct advfs5_extent *x)
 	    x->blk >= log + ADVFS_R64(vs->hdr.log_blk_cnt);
 }
 
-int advfs_v5_lookup(struct super_block *sb, const struct v5_map *map,
+static int v5_find_piece(struct super_block *sb, const struct v5_map *map,
     uint64_t blk, struct advfs5_extent *x)
 {
 	struct v5_sb *vs = V5_SB(sb);
@@ -247,11 +257,22 @@ int advfs_v5_lookup(struct super_block *sb, const struct v5_map *map,
 	return 0;
 }
 
-struct buffer_head *advfs_v5_map_bread(struct super_block *sb,
-    const struct v5_map *map, const struct advfs5_blk_owner *owner)
+int advfs_v5_lookup(struct super_block *sb, struct v5_map *map, uint64_t blk,
+    struct advfs5_extent *x)
+{
+	int err;
+
+	down_read(&map->sem);
+	err = v5_find_piece(sb, map, blk, x);
+	up_read(&map->sem);
+	return err;
+}
+
+static struct buffer_head *v5_map_bread(struct super_block *sb,
+    struct v5_map *map, const struct advfs5_blk_owner *owner)
 {
 	struct advfs5_extent x;
-	int err = advfs_v5_lookup(sb, map, owner->pos, &x);
+	int err = v5_find_piece(sb, map, owner->pos, &x);
 
 	if (err)
 		return ERR_PTR(err);
@@ -264,37 +285,59 @@ struct buffer_head *advfs_v5_map_bread(struct super_block *sb,
 	    owner);
 }
 
+struct buffer_head *advfs_v5_map_bread(struct super_block *sb,
+    struct v5_map *map, const struct advfs5_blk_owner *owner)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct buffer_head *bh;
+	int idx = srcu_read_lock(&vs->vol_srcu);
+
+	/* A block of metadata that is in use only gets another place when a volume
+	 * is removed, and then the old one need not have the last contents */
+	down_read(&map->sem);
+	bh = v5_map_bread(sb, map, owner);
+	up_read(&map->sem);
+	srcu_read_unlock(&vs->vol_srcu, idx);
+	return bh;
+}
+
 /* ------------------------------------------------------------------ */
 /* Cells                                                              */
 /* ------------------------------------------------------------------ */
 
-int advfs_v5_read_cell(struct super_block *sb, uint64_t addr,
+static int v5_read_cell(struct super_block *sb, uint64_t addr,
     const struct advfs5_cell_owner *owner, advfs5_cell_t *c)
 {
 	struct advfs5_blk_owner cells = { .magic = ADVFS5_BLK_CELLS };
 	struct v5_sb *vs = V5_SB(sb);
+	struct v5_vol *vol;
 	enum advfs5_cell_state state;
 	struct advfs5_cell_pos pos;
 	struct buffer_head *bh;
 	uint32_t type;
 
-	if (!advfs5_cell_pos(vs->blk_size, addr, &pos) || !vs->vol[pos.vd]) {
-		advfs_corrupt(sb, "file %llu of fileset %llu: there is no cell 0x%llx\n",
-		    owner->file, owner->fileset, addr);
-		return -EUCLEAN;
-	}
+	if (!advfs5_cell_pos(vs->blk_size, addr, &pos))
+		goto bad;
+	vol = READ_ONCE(vs->vol[pos.vd]);
+	if (!vol)
+		goto bad;
 	if (pos.blk == ADVFS5_FIXED_BLK) {
-		bh = vs->vol[pos.vd]->fixed;
+		bh = READ_ONCE(vol->fixed);
+		if (!bh)	/* it is only being added */
+			goto bad;
 		get_bh(bh);
 	} else {
 		cells.file = ADVFS5_FIXED_FILE(pos.vd, ADVFS5_FIXED_CELLS);
 		cells.pos = pos.blk;
-		bh = advfs_v5_map_bread(sb, &vs->vol[pos.vd]->cells, &cells);
+		bh = advfs_v5_map_bread(sb, &vol->cells, &cells);
 		if (IS_ERR(bh))
 			return PTR_ERR(bh);
 	}
+	/* The end of a transaction changes the buffer with this lock */
+	lock_buffer(bh);
 	memcpy(c, bh->b_data + sizeof(advfs5_blk_t) + pos.cell * sizeof(*c),
 	    sizeof(*c));
+	unlock_buffer(bh);
 	brelse(bh);
 	state = advfs5_cell_check(c, vs->blk_size, owner, &type);
 	if (state == ADVFS5_CELL_OK)
@@ -303,9 +346,24 @@ int advfs_v5_read_cell(struct super_block *sb, uint64_t addr,
 	    owner->file, owner->fileset, pos.cell, pos.blk, pos.vd,
 	    advfs5_cell_strstate(state), type);
 	return -EUCLEAN;
+bad:
+	advfs_corrupt(sb, "file %llu of fileset %llu: there is no cell 0x%llx\n",
+	    owner->file, owner->fileset, addr);
+	return -EUCLEAN;
 }
 
-int advfs_v5_file_lookup(struct super_block *sb, const struct v5_map *dir,
+int advfs_v5_read_cell(struct super_block *sb, uint64_t addr,
+    const struct advfs5_cell_owner *owner, advfs5_cell_t *c)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const int idx = srcu_read_lock(&vs->vol_srcu);
+	const int err = v5_read_cell(sb, addr, owner, c);
+
+	srcu_read_unlock(&vs->vol_srcu, idx);
+	return err;
+}
+
+int advfs_v5_file_lookup(struct super_block *sb, struct v5_map *dir,
     uint64_t dir_file, uint32_t dir_reuse, uint64_t file, uint64_t *cell,
     uint32_t *reuse)
 {
@@ -328,8 +386,10 @@ int advfs_v5_file_lookup(struct super_block *sb, const struct v5_map *dir,
 	if (IS_ERR(bh))
 		return PTR_ERR(bh);
 	e = (const void *)(bh->b_data + sizeof(advfs5_blk_t));
+	lock_buffer(bh);
 	*cell = ADVFS_R64(e[entry].cell);
 	*reuse = ADVFS_R32(e[entry].reuse);
+	unlock_buffer(bh);
 	brelse(bh);
 	return *cell ? 0 : -ENOENT;
 }

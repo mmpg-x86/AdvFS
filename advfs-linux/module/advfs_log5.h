@@ -5,6 +5,8 @@
 #ifndef _ADVFS_LOG5_H
 #define _ADVFS_LOG5_H
 
+#include <linux/buffer_head.h>
+
 #include "advfs5_blk.h"
 #include "advfs5_log.h"
 #include "advfs5_run.h"
@@ -23,6 +25,11 @@ struct advfs_log5_blk;
  * are read from the disk, and not each time that a buffer is used.
  */
 
+/* The contents of the buffer were checked. The log sets it for what it puts there
+ * itself, which has no right checksum yet. */
+#define BH_advfs_checked	(BH_PrivateStart + 1)
+BUFFER_FNS(advfs_checked, advfs_checked)
+
 /* A segment that is under way */
 struct advfs_log5_seg {
 	struct advfs_log5	*log;
@@ -34,11 +41,21 @@ struct advfs_log5_seg {
 	uint32_t		nr_blk;
 };
 
+/* What the log on the device was when this mount has seen or written it last. Kept
+ * while nothing is written. */
+struct advfs_log5_mark {
+	uint64_t	generation, epoch;	/* of the anchors */
+	uint64_t	tried;			/* to write this generation */
+	uint64_t	seq, txn;		/* of the last segment */
+	uint32_t	crc;
+};
+
 struct advfs_log5 {
 	struct advfs_sb_info	*sbi;
 	uint32_t		blk_size;
 	struct advfs_volume	*vol;		/* that has it */
-	uint64_t		start;		/* there, in bytes */
+	uint64_t		start, end;	/* there, in bytes */
+	struct advfs5_log_geo	geo;
 
 	/* For everything below. Can be held during a wait for a write, but
 	 * end_io functions do not take it. */
@@ -46,6 +63,10 @@ struct advfs_log5 {
 	struct advfs5_run	run;
 	struct advfs5_run_seg	*live;
 	struct advfs_log5_seg	seg[ADVFS5_LOG_MAX_FLIGHT];
+
+	/* Freed blocks can be used again. Under tail_lock. */
+	void			(*give)(struct advfs_log5 *l, uint32_t vd,
+				    uint64_t blk, uint32_t count);
 
 	/* The open batch */
 	bool			open;
@@ -72,6 +93,8 @@ struct advfs_log5 {
 	bool			failed;		/* nothing more is written */
 	bool			read_only;	/* the blocks of the log are
 						 * only in memory */
+	bool			quiet;		/* see advfs_log5_quiet() */
+	struct advfs_log5_mark	mark;		/* with one of these two */
 };
 
 /* A block that a transaction has changed */
@@ -101,6 +124,10 @@ int advfs_log5_open(struct advfs_sb_info *sbi, struct advfs_log5 *l,
     const uint8_t uuid[16], struct advfs_volume *vol, uint64_t start,
     uint64_t len, uint32_t unit, uint32_t blk_size, bool read_only);
 
+/* After it was opened read-only: write what was in it, and begin a new epoch.
+ * Others can read the blocks meanwhile. After an error it is still read-only. */
+int advfs_log5_make_writable(struct advfs_log5 *l);
+
 /* Everything goes to its place, and the log is marked clean */
 int advfs_log5_close(struct advfs_log5 *l);
 
@@ -125,5 +152,17 @@ void advfs_log5_shutdown(struct advfs_log5 *l);
 
 /* The allocator found nothing: get blocks back that were freed */
 int advfs_log5_reclaim(struct advfs_log5 *l);
+/* The same, and the log has no records any more that are from before this call: a
+ * replay needs nothing but what is committed from now on. The caller has no lock of the
+ * log and no transaction, and the log is writable. */
+int advfs_log5_renew(struct advfs_log5 *l);
+
+/* Has the log contents of blocks on this volume that are not in their place? */
+bool advfs_log5_has_volume(struct advfs_log5 *l, const struct block_device *bdev);
+/* Everything gets to its place, the log is as after an unmount, and nothing is
+ * written any more, also not by advfs_log5_close(). The caller sees to it that
+ * there is no commit before advfs_log5_go_on(). */
+int advfs_log5_quiet(struct advfs_log5 *l);
+int advfs_log5_go_on(struct advfs_log5 *l);
 
 #endif /* _ADVFS_LOG5_H */

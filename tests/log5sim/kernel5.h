@@ -35,6 +35,11 @@ typedef uint32_t blk_opf_t;
 #define max(a, b)		((a) > (b) ? (a) : (b))
 #define clamp(v, l, h)		min(max(v, l), h)
 #define div_u64(a, b)		((uint64_t)(a) / (b))
+#define DIV_ROUND_UP_ULL(a, b)	(((uint64_t)(a) + (b) - 1) / (b))
+#define PAGE_SHIFT		12
+#define totalram_pages()	(1UL << 20)
+#define current			0
+#define fatal_signal_pending(p)	((p) != 0)
 
 static inline uint32_t roundup_pow_of_two(uint32_t v)
 {
@@ -242,6 +247,8 @@ void cancel_delayed_work_sync(struct delayed_work *w);
 /* ---- block layer ---- */
 
 struct block_device {
+	uint32_t vd;
+	uint64_t base;			/* on the disk of the simulator */
 	uint64_t bytes;
 	uint32_t physical;
 };
@@ -262,6 +269,7 @@ struct bio {
 	} bi_iter;
 	void (*bi_end_io)(struct bio *bio);
 	void *bi_private;
+	struct block_device *bi_bdev;
 	int bi_status;
 	blk_opf_t op;
 	uint32_t n, max;
@@ -314,6 +322,11 @@ void lock_buffer(struct buffer_head *bh);
 void unlock_buffer(struct buffer_head *bh);
 #define get_bh(b)		((void)(b)->count++)
 #define set_buffer_uptodate(b)	((void)((b)->uptodate = true))
+#define BUFFER_FNS(bit, name)						\
+	static inline void set_buffer_##name(struct buffer_head *bh)	\
+	{								\
+		(void)bh;						\
+	}
 #define clear_buffer_uptodate(b)	((void)((b)->uptodate = false))
 
 /* ---- the module ---- */
@@ -328,13 +341,17 @@ struct advfs_volume {
 };
 struct advfs_sb_info {
 	struct super_block *sb;
-	struct advfs_volume *vol;
+	struct advfs_volume vols[2];
 	uint32_t max_vd_index;
+	int bdev_sem;
 };
 
-#define advfs_extent_volume(s, i)	((i) == 1 ? (s)->vol : NULL)
+/* There is only one thread, and no volume goes away */
+#define down_read(sem)		((void)(sem))
+#define up_read(sem)		((void)(sem))
+
+#define advfs_extent_volume(s, i)	\
+	((i) >= 1 && (i) <= 2 ? &(s)->vols[(i) - 1] : NULL)
 void advfs_report_error(struct super_block *sb, int error);
-void advfs_extent_discard_give(struct advfs_volume *vol, advfs_blk_t blk,
-    advfs_blk_t count);
 
 #endif

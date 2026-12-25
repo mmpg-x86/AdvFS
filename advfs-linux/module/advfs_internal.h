@@ -67,8 +67,11 @@ typedef struct fileattr advfs_fileattr_t;
 struct advfs_volume_info {
 	char		path[256];	/* device path for add */
 	uint32_t	vd_index;	/* volume index (0 = auto for add) */
-	uint32_t	flags;		/* reserved, must be 0 */
+	uint32_t	flags;		/* ADVFS_VOLUME_ */
 };
+
+/* To remove a volume: do not go on with an earlier removal, keep it. Version 5 only. */
+#define ADVFS_VOLUME_CANCEL	1U
 
 struct advfs_balance_info {
 	uint32_t	flags;		/* reserved, must be 0 */
@@ -372,6 +375,8 @@ struct advfs_volume {
 /* Mount options stored in fs_context */
 struct advfs_mount_opts {
 	char *volume_paths;		/* colon-separated: "/dev/sdb1:/dev/sdc1" */
+	char *all_paths;		/* the same from all options volumes=, */
+#define ADVFS_ALL_PATHS_MAX	SZ_64K	/* with less than so many bytes */
 	char *fileset;			/* of a Tru64 domain */
 	bool norecovery;		/* leave the log alone */
 	int  discard;			/* -1: not given */
@@ -1294,6 +1299,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc);
 int advfs_v5_select(struct fs_context *fc, const char *name);
 bool advfs_v5_sb(struct super_block *sb);
 void advfs_v5_kill_sb(struct super_block *sb);
+int advfs_v5_reconfigure(struct fs_context *fc);
 int advfs_v5_inode_init(void);
 void advfs_v5_inode_exit(void);
 

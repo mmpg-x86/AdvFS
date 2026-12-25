@@ -223,6 +223,46 @@ static const struct hdr5_access_vector hdr5_access_vectors[] = {
 	{ 1ULL << 63, 1ULL << 63, 0, ADVFS5_REFUSE, ADVFS5_REFUSE },
 };
 
+/* A copy that has the generation 7 + newer and this change */
+struct hdr5_order_vector {
+	int			newer;
+	enum advfs5_hdr_order	want;
+	struct hdr5_change	change;
+};
+
+static const struct hdr5_order_vector hdr5_order_vectors[] = {
+	{ 0, ADVFS5_HDR_SAME, { 0, 0, 0 } },
+	{ 0, ADVFS5_HDR_SAME, { F(pos), ADVFS5_HDR_NEAR_POS } },
+	{ 1, ADVFS5_HDR_NEWER, { 0, 0, 0 } },
+	{ 1, ADVFS5_HDR_NEWER, { F(far_pos), 0 } },
+	{ -1, ADVFS5_HDR_OLDER, { F(blk_cnt), 1ULL << 27 } },
+	{ 2, ADVFS5_HDR_CONFLICT, { 0, 0, 0 } },
+	{ -2, ADVFS5_HDR_CONFLICT, { 0, 0, 0 } },
+	{ 0, ADVFS5_HDR_CONFLICT, { F(blk_cnt), 1ULL << 27 } },
+	{ 0, ADVFS5_HDR_CONFLICT, { F(incompat), 1 } },
+	{ 0, ADVFS5_HDR_CONFLICT, { offsetof(advfs5_hdr_t, spare3) + 323, 1, 1 } },
+	{ 1, ADVFS5_HDR_CONFLICT, { F(vd_index), 2 } },
+	{ 1, ADVFS5_HDR_CONFLICT, { F(member), 2 } },
+	{ 1, ADVFS5_HDR_OTHER, { F(meta_uuid[3]), 1 } },
+};
+
+static inline enum advfs5_hdr_order
+hdr5_order(const struct hdr5_order_vector *v, advfs5_hdr_t *h,
+    advfs5_hdr_t *copy)
+{
+	unsigned int i;
+
+	hdr5_base(h);
+	hdr5_base(copy);
+	copy->generation = ADVFS_W64((uint64_t)(7 + v->newer));
+	for (i = 0; i < v->change.size; i++)
+		((uint8_t *)copy)[v->change.off + i] =
+		    (uint8_t)(v->change.value >> (8 * i));
+	advfs5_hdr_seal(h);
+	advfs5_hdr_seal(copy);
+	return advfs5_hdr_compare(h, copy);
+}
+
 #undef F
 
 #endif /* _HDR5_VECTORS_H */

@@ -15,6 +15,8 @@
 #include "tree5_vectors.h"
 #include "map5_vectors.h"
 #include "edit5_vectors.h"
+#include "newvol5_vectors.h"
+#include "quota5_vectors.h"
 #include "units_vectors.h"
 
 /* ------------------------------------------------------------------ */
@@ -183,10 +185,13 @@ static void advfs_test_lookup(struct kunit *test)
 
 static void advfs_test_hdr5(struct kunit *test)
 {
-	advfs5_hdr_t *h = kunit_kzalloc(test, sizeof(*h), GFP_KERNEL);
+	advfs5_hdr_t *h = kunit_kcalloc(test, 2, sizeof(*h), GFP_KERNEL);
 	size_t i;
 
 	KUNIT_ASSERT_NOT_NULL(test, h);
+	for (i = 0; i < ARRAY_SIZE(hdr5_order_vectors); i++)
+		KUNIT_EXPECT_EQ_MSG(test, hdr5_order(&hdr5_order_vectors[i], h,
+		    h + 1), hdr5_order_vectors[i].want, "case %zu", i);
 	for (i = 0; i < ARRAY_SIZE(hdr5_vectors); i++)
 		KUNIT_EXPECT_EQ_MSG(test, hdr5_run(&hdr5_vectors[i], h),
 		    hdr5_vectors[i].want, "%s", hdr5_vectors[i].name);
@@ -349,6 +354,32 @@ static void advfs_test_map5(struct kunit *test)
 	kvfree(t);
 }
 
+/* The use of a user or group, and its limits */
+static void advfs_test_quota5(struct kunit *test)
+{
+	size_t i;
+
+	for (i = 0; i < QUOTA5_VECTORS; i++)
+		KUNIT_EXPECT_EQ_MSG(test, quota5_run(&quota5_vectors[i]), 0,
+		    "%s, line of quota5_vectors.h", quota5_vectors[i].what);
+}
+
+/* The metadata of a volume that is added */
+static void advfs_test_newvol5(struct kunit *test)
+{
+	struct newvol5_test *t = kvzalloc(sizeof(*t), GFP_KERNEL);
+	size_t i;
+
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	for (i = 0; i < NEWVOL5_VECTORS; i++) {
+		KUNIT_EXPECT_EQ_MSG(test, newvol5_run(t, &newvol5_vectors[i]),
+		    0, "%s, line of newvol5_vectors.h",
+		    newvol5_vectors[i].what);
+		cond_resched();
+	}
+	kvfree(t);
+}
+
 static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_units),
 	KUNIT_CASE(advfs_test_blk_disk),
@@ -361,6 +392,8 @@ static struct kunit_case advfs_test_cases[] = {
 	KUNIT_CASE(advfs_test_tree5),
 	KUNIT_CASE(advfs_test_map5),
 	KUNIT_CASE(advfs_test_edit5),
+	KUNIT_CASE(advfs_test_newvol5),
+	KUNIT_CASE(advfs_test_quota5),
 	{}
 };
 

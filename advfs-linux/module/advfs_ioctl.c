@@ -797,6 +797,9 @@ static long advfs_ioctl_remove_volume(struct super_block *sb,
 	if (copy_from_user(&info, uinfo, sizeof(info)))
 		return -EFAULT;
 
+	/* Not the opposite of what is asked for */
+	if (info.flags & ADVFS_VOLUME_CANCEL)
+		return -EINVAL;
 	if (info.vd_index == 0 || info.vd_index > sbi->max_vd_index)
 		return -EINVAL;
 
