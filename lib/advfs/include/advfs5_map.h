@@ -74,6 +74,26 @@ enum advfs5_map_state advfs5_map_set(struct advfs5_map *m,
     const struct advfs5_map_io *io, const struct advfs5_extent *x);
 
 /*
+ * The piece with the block off, as the map is with all changes. Behind the last one
+ * there is a hole that goes on up to the largest number.
+ */
+enum advfs5_map_state advfs5_map_get(struct advfs5_map *m,
+    const struct advfs5_map_io *io, uint64_t off, struct advfs5_extent *x);
+
+/*
+ * The piece *x, or a part of one, gets the place "to" in the file, and leaves a hole.
+ * Only holes may be where it goes, but it may overlap with its old place. Often this
+ * moves only the part that is nearest to the new place, so that there is a limit for
+ * the blocks that change: *x is then what was moved, as it was before.
+ * It is one change with advfs5_map_set() for the hole, and one for each hole that the
+ * new place has in the map, which are one or two, or a few if they are at the ends of
+ * blocks of the tree. After ADVFS5_MAP_RANGE nothing has changed. After another error
+ * all changes have to be thrown away.
+ */
+enum advfs5_map_state advfs5_map_move(struct advfs5_map *m,
+    const struct advfs5_map_io *io, struct advfs5_extent *x, uint64_t to);
+
+/*
  * Shorten the map to end blocks, but only the last piece goes, or a part of it.
  * It is in *gone, with a length of 0 if there is nothing left to do. The caller
  * frees its blocks and calls this again.

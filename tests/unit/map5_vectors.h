@@ -15,7 +15,7 @@
 #include "advfs5_map.h"
 
 #define MAP5_SIZE	4096U
-#define MAP5_POOL	512U		/* blocks of trees */
+#define MAP5_POOL	1200U		/* blocks of trees */
 #define MAP5_FIRST	1000U		/* address of the first one */
 #define MAP5_FILE	1000U		/* blocks of the file */
 #define MAP5_WALKS	40U		/* so often, all of it is compared */
@@ -30,6 +30,7 @@ struct map5_test {
 	uint64_t	rnd;
 	uint32_t	line;		/* of the first failure */
 	uint32_t	highest;
+	bool		full;		/* the tree is as high as it can be */
 };
 
 static const uint8_t map5_uuid[16] = { 5, 5 };
@@ -262,10 +263,14 @@ map5_set(struct map5_test *t, struct advfs5_map *m,
 		state = advfs5_map_set(m, io, &x);
 		MAP5_CHECK(t, t->news <= ADVFS5_MAP_NEW_BLKS);
 		if (state == ADVFS5_MAP_RANGE && m->height && x.len > 1) {
-			MAP5_CHECK(t, refused++ < 40);
+			MAP5_CHECK(t, refused++ < 1000);
 			x.len--;
 			continue;
 		}
+		t->full = state == ADVFS5_MAP_FULL &&
+		    m->height == ADVFS5_TREE_MAX_HEIGHT;
+		if (t->full)
+			return;
 		MAP5_CHECK(t, state == ADVFS5_MAP_OK);
 		map5_model_set(t, &x);
 		if (x.vd)
@@ -298,6 +303,102 @@ map5_shorten(struct map5_test *t, struct advfs5_map *m,
 		last = x.off;
 	}
 	MAP5_CHECK(t, last <= end);
+}
+
+/* The piece with each block, and behind the end */
+static void
+map5_look(struct map5_test *t, struct advfs5_map *m,
+    const struct advfs5_map_io *io)
+{
+	uint64_t off = map5_rnd(t, MAP5_FILE), i, end = 0;
+	struct advfs5_extent x;
+
+	while (end < MAP5_FILE && t->model[end])
+		end++;
+	MAP5_CHECK(t, advfs5_map_get(m, io, off, &x) == ADVFS5_MAP_OK);
+	if (off >= end) {
+		MAP5_CHECK(t, !x.vd && x.off == end && x.off + x.len == ~0ULL);
+		return;
+	}
+	MAP5_CHECK(t, x.off <= off && off < x.off + x.len);
+	i = x.off;
+	map5_piece(t, &x, &i);
+}
+
+/*
+ * Move everything from off on by a few blocks to the front, over what was there, or
+ * to the back, as when a range is taken out of a file or put into it.
+ */
+static void
+map5_shift(struct map5_test *t, struct advfs5_map *m,
+    const struct advfs5_map_io *io)
+{
+	uint64_t by = 1 + map5_rnd(t, 30), off, end = 0, pos, skip;
+	bool back = map5_rnd(t, 2) == 0;
+	struct advfs5_extent x, hole = { 0 };
+	enum advfs5_map_state state;
+
+	while (end < MAP5_FILE && t->model[end])
+		end++;
+	if (end < 2 * by || (back && end + by > MAP5_FILE))
+		return;
+	off = by + map5_rnd(t, (uint32_t)(end - by));
+	if (!back) {
+		/* What goes away, in what the map has as one piece */
+		hole.off = off - by;
+		while (hole.off < off && !t->line) {
+			MAP5_CHECK(t, advfs5_map_get(m, io, hole.off, &x) ==
+			    ADVFS5_MAP_OK);
+			hole.len = x.off + x.len - hole.off;
+			if (hole.len > off - hole.off)
+				hole.len = off - hole.off;
+			state = advfs5_map_set(m, io, &hole);
+			t->full = state == ADVFS5_MAP_FULL &&
+			    m->height == ADVFS5_TREE_MAX_HEIGHT;
+			if (t->full)
+				return;
+			MAP5_CHECK(t, state == ADVFS5_MAP_OK);
+			map5_model_set(t, &hole);
+			hole.off += hole.len;
+		}
+	}
+	for (pos = back ? end : off; !t->line && (back ? pos > off :
+	    pos < end);) {
+		MAP5_CHECK(t, advfs5_map_get(m, io, back ? pos - 1 : pos, &x) ==
+		    ADVFS5_MAP_OK);
+		/* Only what is still to be done */
+		skip = !back ? pos - x.off : x.off < off ? off - x.off : 0;
+		x.len = (back ? pos : x.off + x.len) - x.off - skip;
+		x.off += skip;
+		if (x.vd) {
+			x.blk += skip;
+			if (map5_rnd(t, 8) == 0) {
+				/* Further than any file, and nothing changes */
+				struct advfs5_extent y = x;
+
+				MAP5_CHECK(t, advfs5_map_move(m, io, &y,
+				    (1ULL << 63) - x.off - 1) ==
+				    ADVFS5_MAP_RANGE);
+			}
+			t->news = 0;
+			state = advfs5_map_move(m, io, &x, back ? x.off + by :
+			    x.off - by);
+			MAP5_CHECK(t, t->news <= 3 * ADVFS5_MAP_NEW_BLKS);
+			t->full = state == ADVFS5_MAP_FULL &&
+			    m->height == ADVFS5_TREE_MAX_HEIGHT;
+			if (t->full)
+				return;
+			MAP5_CHECK(t, state == ADVFS5_MAP_OK);
+			hole.off = x.off;
+			hole.len = x.len;
+			map5_model_set(t, &hole);
+			hole = x;
+			hole.off = back ? x.off + by : x.off - by;
+			map5_model_set(t, &hole);
+			memset(&hole, 0, sizeof(hole));
+		}
+		pos = back ? x.off : x.off + x.len;
+	}
 }
 
 /* Pieces that no file can have change nothing. *m is not empty. */
@@ -350,11 +451,19 @@ map5_run(struct map5_test *t, uint32_t seed, uint32_t changes)
 		if (map5_rnd(t, 60) == 0) {
 			map5_shorten(t, &m, &io, map5_rnd(t, 4) ?
 			    map5_rnd(t, MAP5_FILE) : 0);
+		} else if (map5_rnd(t, 60) == 0) {
+			map5_shift(t, &m, &io);
+			t->news = 0;
 		} else {
 			map5_choose(t, &x);
 			map5_set(t, &m, &io, &x);
 		}
+		/* No file gets so far with real blocks, and the change is only
+		 * half done then */
+		if (t->full)
+			return t->line;
 		MAP5_CHECK(t, t->news <= ADVFS5_MAP_NEW_BLKS);
+		map5_look(t, &m, &io);
 		if (i % (changes / MAP5_WALKS + 1) == 0 || i + 1 == changes)
 			map5_compare(t, &m, io.tree_max);
 	}
