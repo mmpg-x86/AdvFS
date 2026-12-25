@@ -291,7 +291,7 @@ static uint64_t advfs_drop_blocks(struct inode *inode,
 		advfs_blk_t blk;
 		uint32_t n;
 
-		if (!advfs_vdblk_mapped(e->vdBlk) || end <= start)
+		if (!advfs_blk_mapped(e->vdBlk) || end <= start)
 			continue;
 		pages += end - start;
 
@@ -385,7 +385,7 @@ static uint32_t advfs_cut_from(struct advfs_inode_info *ii, uint32_t first,
 
 		if (e[1].bfPage <= first)
 			break;
-		while (advfs_vdblk_mapped(e->vdBlk) && from < to) {
+		while (advfs_blk_mapped(e->vdBlk) && from < to) {
 			uint32_t n = advfs_sbm_last_chunk(e->vdBlk +
 			    (from - e->bfPage), to - from);
 
@@ -565,23 +565,23 @@ void advfs_evict_inode(struct inode *inode)
 /* Add a run at the end of a map that is being built. A run that continues
  * the one before it needs no entry. */
 static void advfs_xt_emit(struct advfs_xt_map *map, uint32_t *n,
-    uint32_t start, uint32_t vdblk, uint32_t vd_index)
+    uint32_t start, advfs_blk_t vdblk, uint32_t vd_index)
 {
 	if (*n) {
 		const advfs_kern_extent_t *p = &map->e[*n - 1];
 
-		if (!advfs_vdblk_mapped(vdblk)) {
+		if (!advfs_blk_mapped(vdblk)) {
 			if (p->vdBlk == vdblk)
 				return;
-		} else if (advfs_vdblk_mapped(p->vdBlk) &&
+		} else if (advfs_blk_mapped(p->vdBlk) &&
 		    p->vdIndex == vd_index &&
-		    (uint64_t)p->vdBlk + (start - p->bfPage) == vdblk) {
+		    p->vdBlk + (start - p->bfPage) == vdblk) {
 			return;
 		}
 	}
 	map->e[*n].bfPage = start;
 	map->e[*n].vdBlk = vdblk;
-	map->e[*n].vdIndex = advfs_vdblk_mapped(vdblk) ? vd_index : 0;
+	map->e[*n].vdIndex = advfs_blk_mapped(vdblk) ? vd_index : 0;
 	(*n)++;
 }
 
@@ -632,11 +632,11 @@ static bool advfs_map_is_odd(const struct advfs_xt_map *map)
 			return true;
 		if (i + 2 >= map->count)
 			break;
-		if (!advfs_vdblk_mapped(e[1].vdBlk) ?
+		if (!advfs_blk_mapped(e[1].vdBlk) ?
 		    e[1].vdBlk == e->vdBlk :
-		    advfs_vdblk_mapped(e->vdBlk) &&
+		    advfs_blk_mapped(e->vdBlk) &&
 		    e[1].vdIndex == e->vdIndex &&
-		    (uint64_t)e->vdBlk + (e[1].bfPage - e->bfPage) ==
+		    e->vdBlk + (e[1].bfPage - e->bfPage) ==
 		    e[1].vdBlk)
 			return true;
 	}
@@ -683,7 +683,7 @@ static void advfs_map_saved(struct advfs_inode_info *ii)
  * that are not this file's.
  */
 static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
-    uint32_t pages, uint32_t vdblk, uint32_t vd_index)
+    uint32_t pages, advfs_blk_t vdblk, uint32_t vd_index)
 {
 	struct advfs_xt_map *old = advfs_xt_locked(ii);
 	uint32_t count = old ? old->count : 0;
@@ -697,9 +697,9 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 		advfs_kern_extent_t *term = &old->e[count - 1];
 
 		if (fob == term->bfPage && fob > last->bfPage &&
-		    advfs_vdblk_mapped(last->vdBlk) &&
+		    advfs_blk_mapped(last->vdBlk) &&
 		    last->vdIndex == vd_index &&
-		    (uint64_t)last->vdBlk + (fob - last->bfPage) == vdblk) {
+		    last->vdBlk + (fob - last->bfPage) == vdblk) {
 			WRITE_ONCE(term->bfPage, fob + pages);
 			if (ii->map_same > count - 2)
 				advfs_map_changed(ii, last->bfPage);
@@ -717,14 +717,14 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 		end = old->e[0].bfPage;
 		if (fob < end) {
 			if (fob)
-				advfs_xt_emit(map, &n, 0, ADVFS_XTNT_TERM, 0);
+				advfs_xt_emit(map, &n, 0, ADVFS_BLK_NONE, 0);
 			advfs_xt_emit(map, &n, fob, vdblk, vd_index);
 			if (fob + pages < end)
 				advfs_xt_emit(map, &n, fob + pages,
-				    ADVFS_XTNT_TERM, 0);
+				    ADVFS_BLK_NONE, 0);
 			done = true;
 		} else {
-			advfs_xt_emit(map, &n, 0, ADVFS_XTNT_TERM, 0);
+			advfs_xt_emit(map, &n, 0, ADVFS_BLK_NONE, 0);
 		}
 	}
 
@@ -759,7 +759,7 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 			advfs_xt_emit(map, &n, start, e->vdBlk, e->vdIndex);
 			continue;
 		}
-		if (done || advfs_vdblk_mapped(e->vdBlk) || pages > end - fob)
+		if (done || advfs_blk_mapped(e->vdBlk) || pages > end - fob)
 			goto corrupt;
 		if (fob > start)
 			advfs_xt_emit(map, &n, start, e->vdBlk, 0);
@@ -772,13 +772,13 @@ static int advfs_extent_insert(struct advfs_inode_info *ii, uint32_t fob,
 
 	if (!done) {
 		if (fob > end)
-			advfs_xt_emit(map, &n, end, ADVFS_XTNT_TERM, 0);
+			advfs_xt_emit(map, &n, end, ADVFS_BLK_NONE, 0);
 		advfs_xt_emit(map, &n, fob, vdblk, vd_index);
 		end = fob + pages;
 	}
 
 	map->e[n].bfPage = end;
-	map->e[n].vdBlk = ADVFS_XTNT_TERM;
+	map->e[n].vdBlk = ADVFS_BLK_NONE;
 	map->e[n].vdIndex = 0;
 	map->count = n + 1;
 	if (map->count > ADVFS_MAX_XTNTS) {
@@ -828,21 +828,21 @@ static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
 	map->count = old->count + 3;
 
 	if (old->e[0].bfPage && first)
-		advfs_xt_emit(map, &n, 0, ADVFS_XTNT_TERM, 0);
+		advfs_xt_emit(map, &n, 0, ADVFS_BLK_NONE, 0);
 	for (i = 0; i + 1 < old->count && old->e[i].bfPage < first; i++)
 		if (old->e[i + 1].bfPage > old->e[i].bfPage)
 			advfs_xt_emit(map, &n, old->e[i].bfPage,
 			    old->e[i].vdBlk, old->e[i].vdIndex);
 	if (hole)
-		advfs_xt_emit(map, &n, first, ADVFS_XTNT_TERM, 0);
+		advfs_xt_emit(map, &n, first, ADVFS_BLK_NONE, 0);
 	for (i = 0; i + 1 < old->count; i++) {
 		const advfs_kern_extent_t *e = &old->e[i];
 		uint32_t start = max(e->bfPage, end);
-		uint32_t vdblk = e->vdBlk;
+		advfs_blk_t vdblk = e->vdBlk;
 
 		if (e[1].bfPage <= start)
 			continue;
-		if (advfs_vdblk_mapped(vdblk))
+		if (advfs_blk_mapped(vdblk))
 			vdblk += start - e->bfPage;
 		advfs_xt_emit(map, &n, first + hole + (start - end), vdblk,
 		    e->vdIndex);
@@ -850,11 +850,11 @@ static int advfs_extent_replace(struct advfs_inode_info *ii, uint32_t first,
 
 	end = first + hole + (old_end > end ? old_end - end : 0);
 	/* No hole at the end */
-	if (n && !advfs_vdblk_mapped(map->e[n - 1].vdBlk))
+	if (n && !advfs_blk_mapped(map->e[n - 1].vdBlk))
 		end = map->e[--n].bfPage;
 
 	map->e[n].bfPage = n ? end : 0;
-	map->e[n].vdBlk = ADVFS_XTNT_TERM;
+	map->e[n].vdBlk = ADVFS_BLK_NONE;
 	map->e[n].vdIndex = 0;
 	map->count = n + 1;
 	if (map->count > ADVFS_MAX_XTNTS) {
@@ -984,7 +984,7 @@ int advfs_shrink(struct inode *inode, loff_t size)
  * vdblk on volume vd_index. *old is the map from before, for the caller to
  * free. */
 static int advfs_extent_remap(struct advfs_inode_info *ii, uint32_t fob,
-    uint32_t pages, uint32_t vdblk, uint32_t vd_index,
+    uint32_t pages, advfs_blk_t vdblk, uint32_t vd_index,
     struct advfs_xt_map **was)
 {
 	struct advfs_xt_map *old = advfs_xt_locked(ii);
@@ -1087,7 +1087,7 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 	int err;
 
 	for (i = 0; map && i + 1 < map->count; i++)
-		if (advfs_vdblk_mapped(map->e[i].vdBlk) &&
+		if (advfs_blk_mapped(map->e[i].vdBlk) &&
 		    map->e[i].vdIndex == src->vd_index)
 			break;
 	if (!map || i + 1 >= map->count)
@@ -1102,7 +1102,7 @@ static int advfs_move_piece(struct inode *inode, struct advfs_volume *src,
 
 	/* If possible next to what is in front of it */
 	do {
-		dst = advfs_alloc_pick_volume(sbi, i && advfs_vdblk_mapped(
+		dst = advfs_alloc_pick_volume(sbi, i && advfs_blk_mapped(
 		    map->e[i - 1].vdBlk) ? map->e[i - 1].vdIndex : 0,
 		    count);
 	} while (IS_ERR(dst) && advfs_log_get_freed(sbi, NULL, &waits));
@@ -1158,7 +1158,7 @@ int advfs_move_blocks(struct inode *inode, struct advfs_volume *src,
 	mutex_lock(&ii->xt_lock);
 	map = advfs_xt_locked(ii);
 	for (i = 0; map && i + 1 < map->count && !data; i++)
-		data = advfs_vdblk_mapped(map->e[i].vdBlk) &&
+		data = advfs_blk_mapped(map->e[i].vdBlk) &&
 		    map->e[i].vdIndex == src->vd_index;
 	/* Only the first mcell is known here */
 	drain = drain && ii->xtra_vd;
@@ -1258,7 +1258,7 @@ static uint32_t advfs_defrag_find(const struct advfs_xt_map *map, uint32_t *at,
 		if (start >= last)
 			break;
 		for (j = i; j + 1 < map->count && map->e[j].bfPage < last &&
-		    advfs_vdblk_mapped(map->e[j].vdBlk) &&
+		    advfs_blk_mapped(map->e[j].vdBlk) &&
 		    map->e[j + 1].bfPage - start <= ADVFS_DEFRAG_MAX; j++)
 			;
 		if (j < i + 2)
@@ -1421,7 +1421,7 @@ int advfs_defrag(struct inode *inode, uint32_t first, uint32_t last,
 
 /* Where page fob of the file is. -ENOENT for a hole. */
 int advfs_map_page(struct inode *inode, uint32_t fob,
-    struct advfs_volume **vol_out, uint32_t *vdblk_out)
+    struct advfs_volume **vol_out, advfs_blk_t *vdblk_out)
 {
 	const advfs_kern_extent_t *kxt;
 	uint32_t vd_index = 0;
@@ -1510,10 +1510,10 @@ int advfs_extent_fill(struct inode *inode, uint32_t fob, uint32_t count,
 	count = clamp_t(uint32_t, count, 1, ADVFS_FILL_MAX);
 	i = map ? advfs_xt_behind(map, fob) : 0;
 	for (n = i; n > 0 && !near; n--)
-		if (advfs_vdblk_mapped(map->e[n - 1].vdBlk))
+		if (advfs_blk_mapped(map->e[n - 1].vdBlk))
 			near = map->e[n - 1].vdIndex;
 	for (; map && i + 1 < map->count; i++) {
-		if (advfs_vdblk_mapped(map->e[i].vdBlk)) {
+		if (advfs_blk_mapped(map->e[i].vdBlk)) {
 			count = min(count, map->e[i].bfPage - fob);
 			break;
 		}
@@ -1933,7 +1933,7 @@ static bool advfs_xtnt_scan(const advfs_extent_t *x, uint32_t n, uint32_t vd,
 		if (ADVFS_R32(x[i].bfPage) > page)
 			return true;
 		hit->bfPage = ADVFS_R32(x[i].bfPage);
-		hit->vdBlk = ADVFS_R32(x[i].vdBlk);
+		hit->vdBlk = advfs_blk_from_disk(ADVFS_R32(x[i].vdBlk));
 		hit->vdIndex = vd;
 	}
 	return false;
@@ -1945,9 +1945,9 @@ static bool advfs_xtnt_scan(const advfs_extent_t *x, uint32_t n, uint32_t vd,
  */
 int advfs_mcell_map_page(struct advfs_sb_info *sbi, const advfs_mcell_t *mc,
     uint32_t vd, uint32_t page, struct advfs_volume **vol_out,
-    uint32_t *vdblk_out)
+    advfs_blk_t *vdblk_out)
 {
-	advfs_kern_extent_t hit = { .vdBlk = ADVFS_XTNT_TERM };
+	advfs_kern_extent_t hit = { .vdBlk = ADVFS_BLK_NONE };
 	uint32_t tag_num = mc->tag.num;
 	const advfs_mcell_rec_t *xhdr;
 	const advfs_extent_rec_t *xr;
@@ -1998,7 +1998,7 @@ int advfs_mcell_map_page(struct advfs_sb_info *sbi, const advfs_mcell_t *mc,
 	if (err)
 		return err;
 
-	if (!advfs_vdblk_mapped(hit.vdBlk))
+	if (!advfs_blk_mapped(hit.vdBlk))
 		return -EUCLEAN;
 	*vol_out = advfs_extent_volume(sbi, hit.vdIndex);
 	*vdblk_out = hit.vdBlk + (page - hit.bfPage);
@@ -2026,7 +2026,8 @@ void advfs_xtra_fill(advfs_mcell_t *mc, const advfs_kern_extent_t *xt,
 	xtra->xCnt = ADVFS_W16(n);
 	for (i = 0; i < n; i++) {
 		xtra->bsXA[i].bfPage = ADVFS_W32(xt[i].bfPage);
-		xtra->bsXA[i].vdBlk = ADVFS_W32(xt[i].vdBlk);
+		xtra->bsXA[i].vdBlk =
+		    ADVFS_W32(advfs_blk_to_disk(xt[i].vdBlk));
 	}
 }
 
@@ -2120,7 +2121,7 @@ static uint32_t advfs_xt_fit(const advfs_kern_extent_t *xt, uint32_t count,
 	uint32_t n;
 
 	for (n = 0; n < min(count, max); n++)
-		if (advfs_vdblk_mapped(xt[n].vdBlk) && xt[n].vdIndex != vd)
+		if (advfs_blk_mapped(xt[n].vdBlk) && xt[n].vdIndex != vd)
 			break;
 	return n;
 }
@@ -2131,7 +2132,7 @@ static bool advfs_xt_mapped(const advfs_kern_extent_t *xt, uint32_t count)
 	uint32_t i;
 
 	for (i = 0; i < count; i++)
-		if (advfs_vdblk_mapped(xt[i].vdBlk))
+		if (advfs_blk_mapped(xt[i].vdBlk))
 			return true;
 	return false;
 }
@@ -2142,7 +2143,7 @@ static uint32_t advfs_xt_vd(const advfs_kern_extent_t *xt, uint32_t count)
 	uint32_t i;
 
 	for (i = 0; i < min_t(uint32_t, count, ADVFS_BMT_XTRA_XTNTS); i++)
-		if (advfs_vdblk_mapped(xt[i].vdBlk))
+		if (advfs_blk_mapped(xt[i].vdBlk))
 			return xt[i].vdIndex;
 	return 1;
 }
@@ -2208,7 +2209,7 @@ static int advfs_primary_fill(struct inode *inode, advfs_mcell_t *mc,
 			xr->firstXtnt.bsXA[xi].bfPage =
 			    ADVFS_W32(map->e[xi].bfPage);
 			xr->firstXtnt.bsXA[xi].vdBlk =
-			    ADVFS_W32(map->e[xi].vdBlk);
+			    ADVFS_W32(advfs_blk_to_disk(map->e[xi].vdBlk));
 		}
 		if (chain) {
 			xr->chainVdIndex = ADVFS_W32(chain->vd);
@@ -2289,7 +2290,7 @@ static int advfs_xtra_plan(struct inode *inode, const advfs_kern_extent_t *xt,
 			if (ADVFS_R32(xtra->bsXA[i].bfPage) !=
 			    xt[plan->pos + i].bfPage ||
 			    ADVFS_R32(xtra->bsXA[i].vdBlk) !=
-			    xt[plan->pos + i].vdBlk)
+			    advfs_blk_to_disk(xt[plan->pos + i].vdBlk))
 				break;
 		}
 
@@ -2877,12 +2878,12 @@ static int advfs_xt_check(struct advfs_sb_info *sbi,
 
 		if (e[1].bfPage < e->bfPage)
 			return -EUCLEAN;
-		if (!advfs_vdblk_mapped(e->vdBlk) || e[1].bfPage == e->bfPage)
+		if (!advfs_blk_mapped(e->vdBlk) || e[1].bfPage == e->bfPage)
 			continue;
 		/* The RBMT is right after the reserved blocks */
 		vol = advfs_extent_volume(sbi, e->vdIndex);
 		if (!vol || e->vdBlk <= MSFS_RESERVED_BLKS ||
-		    (uint64_t)e->vdBlk + (e[1].bfPage - e->bfPage) >
+		    e->vdBlk + (e[1].bfPage - e->bfPage) >
 		    (vol->total_clusters ?: advfs_vol_blks(vol)))
 			return -EUCLEAN;
 	}
@@ -3020,7 +3021,8 @@ static int advfs_fill_inode(struct inode *inode)
 			map->e[xi].bfPage =
 			    ADVFS_R32(xr->firstXtnt.bsXA[xi].bfPage);
 			map->e[xi].vdBlk =
-			    ADVFS_R32(xr->firstXtnt.bsXA[xi].vdBlk);
+			    advfs_blk_from_disk(ADVFS_R32(
+			    xr->firstXtnt.bsXA[xi].vdBlk));
 			map->e[xi].vdIndex = ii->primary_vd;
 		}
 		/* From here on evict frees it */
@@ -3124,7 +3126,8 @@ static int advfs_fill_inode(struct inode *inode)
 				advfs_kern_extent_t *e = &map->e[start + xi];
 
 				e->bfPage = ADVFS_R32(xtra->bsXA[xi].bfPage);
-				e->vdBlk = ADVFS_R32(xtra->bsXA[xi].vdBlk);
+				e->vdBlk = advfs_blk_from_disk(
+				    ADVFS_R32(xtra->bsXA[xi].vdBlk));
 				e->vdIndex = chain_vd;
 			}
 
@@ -3203,7 +3206,7 @@ static int advfs_fill_inode(struct inode *inode)
 	total_pages = map->count >= 2 ? map->e[map->count - 1].bfPage : 0;
 	mapped_pages = 0;
 	for (i = 0; i + 1 < map->count; i++) {
-		if (advfs_vdblk_mapped(map->e[i].vdBlk))
+		if (advfs_blk_mapped(map->e[i].vdBlk))
 			mapped_pages += map->e[i + 1].bfPage -
 			    map->e[i].bfPage;
 	}

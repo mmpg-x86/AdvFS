@@ -34,7 +34,8 @@
 /* Extent maps                                                        */
 /* ------------------------------------------------------------------ */
 
-int advfs_meta_blk(struct advfs_meta_file *mf, uint32_t page, uint32_t *blk)
+int advfs_meta_blk(struct advfs_meta_file *mf, uint32_t page,
+    advfs_blk_t *blk)
 {
 	const advfs_kern_extent_t *e;
 
@@ -74,14 +75,15 @@ static struct advfs_xt_map *meta_map_alloc(uint32_t count)
 
 /* A file that is one run */
 int advfs_meta_init_run(struct advfs_meta_file *mf, uint32_t vd_index,
-    uint32_t blk, uint32_t pages)
+    advfs_blk_t blk, uint32_t pages)
 {
 	struct advfs_xt_map *map = meta_map_alloc(2);
 
 	if (!map)
 		return -ENOMEM;
-	map->e[0] = (advfs_kern_extent_t){ 0, blk, vd_index };
-	map->e[1] = (advfs_kern_extent_t){ pages, ADVFS_XTNT_TERM, vd_index };
+	map->e[0] = (advfs_kern_extent_t){ .vdBlk = blk, .vdIndex = vd_index };
+	map->e[1] = (advfs_kern_extent_t){ .bfPage = pages,
+	    .vdBlk = ADVFS_BLK_NONE, .vdIndex = vd_index };
 	meta_publish(mf, map);
 	mf->scanned = mf->hint = mf->nfree = 0;
 	mf->partial = false;
@@ -164,7 +166,8 @@ static int meta_load(struct advfs_volume *vol, advfs_bmt_page_t *rbmt,
 		}
 		for (i = 0; i < mx.n; i++) {
 			map->e[n].bfPage = ADVFS_R32(mx.x[i].bfPage);
-			map->e[n].vdBlk = ADVFS_R32(mx.x[i].vdBlk);
+			map->e[n].vdBlk =
+			    advfs_blk_from_disk(ADVFS_R32(mx.x[i].vdBlk));
 			map->e[n].vdIndex = vol->vd_index;
 			n++;
 		}
@@ -180,16 +183,16 @@ static int meta_load(struct advfs_volume *vol, advfs_bmt_page_t *rbmt,
 		uint32_t end = map->e[i + 1].bfPage;
 
 		if (end <= start || end > META_MAX_PAGES ||
-		    !advfs_vdblk_mapped(map->e[i].vdBlk) ||
-		    (uint64_t)map->e[i].vdBlk + (end - start) > limit)
+		    !advfs_blk_mapped(map->e[i].vdBlk) ||
+		    map->e[i].vdBlk + (end - start) > limit)
 			break;
 	}
 	/* i is now the entry that has to be the end */
-	if (i + 1 < n || map->e[i].vdBlk != ADVFS_XTNT_TERM)
+	if (i + 1 < n || map->e[i].vdBlk != ADVFS_BLK_NONE)
 		partial = true;
 	if (!i)
 		goto bad;
-	map->e[i].vdBlk = ADVFS_XTNT_TERM;
+	map->e[i].vdBlk = ADVFS_BLK_NONE;
 	map->count = i + 1;
 	meta_publish(mf, map);
 	mf->scanned = mf->hint = mf->nfree = 0;
@@ -239,14 +242,14 @@ int advfs_meta_check_maps(struct advfs_sb_info *sbi)
 static int meta_write(struct advfs_volume *vol, struct advfs_meta_file *mf,
     uint32_t page, const void *buf)
 {
-	uint32_t blk;
+	advfs_blk_t blk;
 	int err = advfs_meta_blk(mf, page, &blk);
 
 	if (err)
 		return err;
 	if (!vol->io.write)
 		return -EROFS;
-	return vol->io.write(vol->io.ctx, (uint64_t)blk * ADVFS_PGSZ, buf,
+	return vol->io.write(vol->io.ctx, blk * ADVFS_PGSZ, buf,
 	    ADVFS_PGSZ) == ADVFS_E_OK ? 0 : -EIO;
 }
 
@@ -254,7 +257,7 @@ static int meta_write(struct advfs_volume *vol, struct advfs_meta_file *mf,
 int advfs_bmt_get(struct advfs_volume *vol, uint32_t page,
     advfs_bmt_page_t *bmt)
 {
-	uint32_t blk;
+	advfs_blk_t blk;
 	int err = advfs_meta_blk(&vol->bmt, page, &blk);
 
 	if (err)
@@ -276,12 +279,12 @@ int advfs_tagdir_get(struct advfs_sb_info *sbi, uint32_t page,
     advfs_tdir_pg_t *tdir)
 {
 	struct advfs_volume *vol = advfs_tagdir_vol(sbi);
-	uint32_t blk;
+	advfs_blk_t blk;
 	int err = advfs_meta_blk(&sbi->tagdir, page, &blk);
 
 	if (err)
 		return err;
-	if (vol->io.read(vol->io.ctx, (uint64_t)blk * ADVFS_PGSZ, tdir,
+	if (vol->io.read(vol->io.ctx, blk * ADVFS_PGSZ, tdir,
 	    sizeof(*tdir)) != ADVFS_E_OK)
 		return -EIO;
 	return advfs_tdir_pg_hdr_validate(&tdir->tpPgHdr) == ADVFS_E_OK ?
@@ -310,7 +313,7 @@ advfs_bmt_page_t *advfs_bmt_pin(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *handle, struct advfs_volume *vol, uint32_t page,
     struct buffer_head **bh)
 {
-	uint32_t blk;
+	advfs_blk_t blk;
 	int err = advfs_meta_blk(&vol->bmt, page, &blk);
 
 	return err ? ERR_PTR(err) : meta_pin_blk(sbi, handle, vol, blk, bh);
@@ -319,7 +322,7 @@ advfs_bmt_page_t *advfs_bmt_pin(struct advfs_sb_info *sbi,
 advfs_tdir_pg_t *advfs_tagdir_pin(struct advfs_sb_info *sbi,
     struct advfs_ftx_handle *handle, uint32_t page, struct buffer_head **bh)
 {
-	uint32_t blk;
+	advfs_blk_t blk;
 	int err = advfs_meta_blk(&sbi->tagdir, page, &blk);
 
 	return err ? ERR_PTR(err) : meta_pin_blk(sbi, handle,
@@ -591,7 +594,8 @@ static int meta_map_add(struct advfs_sb_info *sbi,
     uint32_t primary, uint32_t page, advfs_blk_t blk, uint32_t count,
     bool join)
 {
-	advfs_kern_extent_t end = { page + count, ADVFS_XTNT_TERM, 0 };
+	advfs_kern_extent_t end = { .bfPage = page + count,
+	    .vdBlk = ADVFS_BLK_NONE };
 	uint32_t cell = primary, depth = 0, new_cell;
 	struct buffer_head *bh;
 	advfs_bmt_page_t *rbmt;
@@ -624,7 +628,7 @@ static int meta_map_add(struct advfs_sb_info *sbi,
 		mx.x[mx.n - 1].vdBlk =
 		    ADVFS_W32(advfs_blk_to_disk(blk));
 		mx.x[mx.n].bfPage = ADVFS_W32(end.bfPage);
-		mx.x[mx.n].vdBlk = ADVFS_W32(end.vdBlk);
+		mx.x[mx.n].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
 		if (depth) {
 			uint32_t n;
 			advfs_xtra_xt_t *xtra =
@@ -706,8 +710,9 @@ static struct advfs_xt_map *meta_map_grown(const struct advfs_xt_map *old,
 	if (!join) {
 		map->e[end].vdBlk = blk;
 		map->e[end].vdIndex = vd_index;
-		map->e[end + 1] = (advfs_kern_extent_t){ map->e[end].bfPage,
-		    ADVFS_XTNT_TERM, vd_index };
+		map->e[end + 1] = (advfs_kern_extent_t){
+		    .bfPage = map->e[end].bfPage,
+		    .vdBlk = ADVFS_BLK_NONE, .vdIndex = vd_index };
 	}
 	map->e[map->count - 1].bfPage += count;
 	return map;

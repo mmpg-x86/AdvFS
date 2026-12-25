@@ -29,7 +29,7 @@ int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	const struct advfs_xt_map *map;
 	struct advfs_volume *vol;
 	loff_t start, end;
-	uint32_t vdblk = 0;
+	advfs_blk_t vdblk = 0;
 	uint32_t vd_index = ii->primary_vd;	/* a hole needs some volume */
 	bool boundary = false;
 	int new = 0;			/* pages that were a hole */
@@ -62,7 +62,7 @@ again:
 		 * be reported as a whole: fiemap asks for all offsets a file
 		 * can have, and a page at a time that never ends. */
 		for (i = advfs_xt_behind(map, fob); i + 1 < map->count; i++) {
-			if (!advfs_vdblk_mapped(map->e[i].vdBlk))
+			if (!advfs_blk_mapped(map->e[i].vdBlk))
 				continue;
 			end = min(end, (loff_t)map->e[i].bfPage * ADVFS_PGSZ);
 			break;
@@ -147,7 +147,7 @@ again:
 	iomap->type = IOMAP_MAPPED;
 	iomap->offset = start;
 	iomap->length = end - start;
-	iomap->addr = (u64)vdblk * ADVFS_PGSZ;
+	iomap->addr = vdblk * ADVFS_PGSZ;
 	return 0;
 }
 

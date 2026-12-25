@@ -315,7 +315,7 @@ static bool advfs_range_mapped(struct inode *inode, loff_t pos, size_t count)
 	map = rcu_dereference(ADVFS_I(inode)->xt);
 	i = map ? advfs_xt_behind(map, fob) : 0;
 	while (i && i < map->count && fob <= last &&
-	    advfs_vdblk_mapped(map->e[i - 1].vdBlk))
+	    advfs_blk_mapped(map->e[i - 1].vdBlk))
 		fob = READ_ONCE(map->e[i++].bfPage);
 	rcu_read_unlock();
 	return fob > last;

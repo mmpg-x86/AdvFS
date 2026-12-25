@@ -937,11 +937,11 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			goto err_close_volumes;
 		}
 		{
-			uint32_t td_blk = 0, bmt_blk = 0;
+			advfs_blk_t td_blk = 0, bmt_blk = 0;
 
 			advfs_meta_blk(&sbi->tagdir, 0, &td_blk);
 			advfs_meta_blk(&advfs_vol1(sbi)->bmt, 0, &bmt_blk);
-			advfs_info(sb, "tag directory: %u pages from block %u, BMT: %u pages from block %u\n",
+			advfs_info(sb, "tag directory: %u pages from block %llu, BMT: %u pages from block %llu\n",
 			    sbi->tagdir.pages, td_blk,
 			    advfs_vol1(sbi)->bmt.pages, bmt_blk);
 		}
@@ -1491,7 +1491,7 @@ static int __init advfs_init(void)
 	int err;
 
 	BUILD_BUG_ON(sizeof(advfs_fs_stat_t) != 96);
-	BUILD_BUG_ON(sizeof(advfs_kern_extent_t) != 12);
+	BUILD_BUG_ON(sizeof(advfs_kern_extent_t) != 16);
 	/* FTX pin_page only handles 2:1 page:block ratio.  If
 	 * PAGE_SIZE != ADVFS_PGSZ/2, the merged buffer logic in
 	 * advfs_ftx_pin_page needs a loop over N sub-blocks. */

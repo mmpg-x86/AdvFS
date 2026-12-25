@@ -26,7 +26,7 @@ int advfs_read_dir_page(struct inode *dir, uint32_t page_idx,
     void *buf)
 {
 	struct advfs_volume *vol;
-	uint32_t vdblk;
+	advfs_blk_t vdblk;
 	int err;
 
 	if (advfs_is_shutdown(dir->i_sb))
@@ -35,7 +35,7 @@ int advfs_read_dir_page(struct inode *dir, uint32_t page_idx,
 	if (err)
 		return err == -ENOENT ? -EIO : err;
 
-	if (vol->io.read(vol->io.ctx, (uint64_t)vdblk * ADVFS_PGSZ, buf,
+	if (vol->io.read(vol->io.ctx, vdblk * ADVFS_PGSZ, buf,
 	    ADVFS_PGSZ) != ADVFS_E_OK)
 		return -EIO;
 
@@ -723,7 +723,7 @@ int fta_bmt_put_rec_redo(struct super_block *sb,
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_volume *vol;
 	advfs_bmt_page_t *bmt;
-	uint32_t blk;
+	advfs_blk_t blk;
 	int err;
 
 	if (len < sizeof(*r))
@@ -1173,14 +1173,14 @@ int advfs_mcell_free(struct super_block *sb,
  */
 static int
 dir_recovery_map(struct advfs_sb_info *sbi, uint32_t dir_tag,
-    uint32_t page_idx, uint32_t *vdblk_out)
+    uint32_t page_idx, advfs_blk_t *vdblk_out)
 {
 	advfs_tdir_pg_t *tdir;
 	advfs_bmt_page_t *bmt;
 	advfs_tag_record_t trec;
 	advfs_mcell_id_t mcid;
 	struct advfs_volume *vol;
-	uint32_t vdblk;
+	advfs_blk_t vdblk;
 	int rc;
 
 	/* Step 1: tag dir → mcell location */
@@ -1233,7 +1233,7 @@ static int
 dir_recovery_read_page(struct advfs_sb_info *sbi, uint32_t dir_tag,
     uint32_t page_idx, void *buf)
 {
-	uint32_t vdblk;
+	advfs_blk_t vdblk;
 	int rc;
 
 	rc = dir_recovery_map(sbi, dir_tag, page_idx, &vdblk);
@@ -1242,7 +1242,7 @@ dir_recovery_read_page(struct advfs_sb_info *sbi, uint32_t dir_tag,
 
 	/* Step 3: read the dir page */
 	rc = advfs_vol1(sbi)->io.read(advfs_vol1(sbi)->io.ctx,
-	    (uint64_t)vdblk * ADVFS_PGSZ, buf, ADVFS_PGSZ);
+	    vdblk * ADVFS_PGSZ, buf, ADVFS_PGSZ);
 	return rc == ADVFS_E_OK ? 0 : -EIO;
 }
 
@@ -1250,7 +1250,7 @@ static int
 dir_recovery_write_page(struct advfs_sb_info *sbi, uint32_t dir_tag,
     uint32_t page_idx, const void *buf)
 {
-	uint32_t vdblk;
+	advfs_blk_t vdblk;
 	int rc;
 
 	rc = dir_recovery_map(sbi, dir_tag, page_idx, &vdblk);
@@ -1263,7 +1263,7 @@ dir_recovery_write_page(struct advfs_sb_info *sbi, uint32_t dir_tag,
 	if (!advfs_vol1(sbi)->io.write)
 		return -EROFS;
 	rc = advfs_vol1(sbi)->io.write(advfs_vol1(sbi)->io.ctx,
-	    (uint64_t)vdblk * ADVFS_PGSZ, buf, ADVFS_PGSZ);
+	    vdblk * ADVFS_PGSZ, buf, ADVFS_PGSZ);
 	return rc == ADVFS_E_OK ? 0 : -EIO;
 }
 
@@ -1570,7 +1570,7 @@ static int advfs_dir_add_page(struct inode *dir, struct advfs_dir_slot *slot)
 	/* Journal replay of directory entries only knows volume 1 */
 	struct advfs_volume *vol = advfs_vol1(ADVFS_SB(dir->i_sb));
 	uint32_t pg = advfs_dir_page_count(ADVFS_I(dir));
-	uint32_t vdblk;
+	advfs_blk_t vdblk;
 	uint8_t *page;
 	int err;
 
@@ -1644,7 +1644,7 @@ static int advfs_dir_add_entry(struct inode *dir,
 	uint32_t found_pg = slot->pg, found_off = slot->off;
 	uint32_t found_sz = slot->sz;
 	uint32_t pad, entry_sz, tag_off;
-	uint32_t found_vdblk;
+	advfs_blk_t found_vdblk;
 	int err;
 
 	pad = 4U - ((uint32_t)namelen % 4U);
@@ -1773,7 +1773,7 @@ int advfs_dir_remove_entry(struct inode *dir,
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(dir->i_sb);
 	struct advfs_dir_pos pos;
-	uint32_t found_vdblk;
+	advfs_blk_t found_vdblk;
 	int err;
 
 	err = advfs_dir_find(dir, name, namelen, &pos, false);
@@ -2229,7 +2229,8 @@ static int advfs_dir_init_page(struct inode *inode, struct inode *parent)
 	/* Journal replay of directory entries only knows volume 1, where
 	 * the mcell lives too. */
 	struct advfs_volume *vol = advfs_vol1(ADVFS_SB(sb));
-	uint32_t vdblk, off, last;
+	advfs_blk_t vdblk;
+	uint32_t off, last;
 	uint8_t *page;
 	int err;
 
@@ -2369,7 +2370,7 @@ static int advfs_dir_set_tag(struct inode *dir,
 	struct ftx_dir_rec redo;
 	struct buffer_head *bh;
 	uint16_t size_le;
-	uint32_t vdblk;
+	advfs_blk_t vdblk;
 	uint8_t *page;
 	int err;
 
@@ -2697,7 +2698,7 @@ static int advfs_symlink_fill(struct inode *inode, const char *symname,
     uint32_t len)
 {
 	struct advfs_volume *vol;
-	uint32_t vdblk;
+	advfs_blk_t vdblk;
 	void *buf;
 	int err;
 
