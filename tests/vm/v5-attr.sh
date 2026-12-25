@@ -404,6 +404,14 @@ look()
 os.setxattr(m + "/d/f", A, acl((1, 7, no), (4, 1, no), (32, 1, no)))
 if os.listxattr(m + "/d/f") or stat.S_IMODE(os.stat(m + "/d/f").st_mode) != 0o711:
     sys.exit("the short list is still there")
+# A new owner takes setuid away, and the list stays
+os.setxattr(m + "/d/f", A, acl((1, 6, no), (2, 6, 1234), (4, 5, no), (16, 5, no), (32, 0, no)))
+os.chmod(m + "/d/f", 0o6650)
+os.chown(m + "/d/f", 5, 6)
+if os.getxattr(m + "/d/f", A) != acl((1, 6, no), (2, 6, 1234), (4, 5, no), (16, 5, no), (32, 0, no)):
+    sys.exit("wrong list after chown")
+if stat.S_IMODE(os.stat(m + "/d/f").st_mode) != 0o650:
+    sys.exit("wrong mode after chown")
 P
 	umount $M
 	check "acls $1"

@@ -1434,9 +1434,13 @@ static int v5_chown(advfs_idmap_t *idmap, struct inode *inode,
     const struct iattr *attr)
 {
 	struct owner a = { .inode = inode, .kuid = inode->i_uid,
-		.kgid = inode->i_gid,
-		.new_mode = attr->ia_valid & ATTR_MODE,
-		.mode = attr->ia_mode };
+		.kgid = inode->i_gid, .mode = inode->i_mode };
+
+	/* The new owner must never have a setuid file of the old one. The rest of
+	 * the mode changes together with the ACL. */
+	if (attr->ia_valid & ATTR_MODE)
+		a.mode &= attr->ia_mode | ~(S_ISUID | S_ISGID);
+	a.new_mode = a.mode != inode->i_mode;
 
 	if (attr->ia_valid & ATTR_UID)
 		a.kuid = from_vfsuid(idmap, i_user_ns(inode),
@@ -1450,7 +1454,7 @@ static int v5_chown(advfs_idmap_t *idmap, struct inode *inode,
 	advfs_v5_cut_ahead(inode);
 	a.uid = from_kuid(i_user_ns(inode), a.kuid);
 	a.gid = from_kgid(i_user_ns(inode), a.kgid);
-	return advfs_v5_run(inode->i_sb, owner_txn, owner_done, &a);
+	return advfs_v5_run_flush(inode->i_sb, owner_txn, owner_done, &a);
 }
 
 int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
