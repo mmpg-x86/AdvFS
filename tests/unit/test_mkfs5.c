@@ -886,6 +886,16 @@ tree_right(void)
 	put(new + B_LEAF, t);
 }
 
+/* That is no address, and not the one of its neighbour */
+static void
+tree_next(void)
+{
+	advfs5_tree_t *t = get(new + B_TREE);
+
+	t->right = UINT64_MAX;
+	put(new + B_TREE, t);
+}
+
 static void
 tree_order(void)
 {
@@ -1657,6 +1667,7 @@ static const struct damage {
 	{ owner_twice,	"1 blocks have another owner too" },
 	{ behind_end,	"[ERR]" },
 	{ tree_right,	"file 16 of fileset 1: " },
+	{ tree_next,	"file 16 of fileset 1: " },
 	{ tree_order,	"file 16 of fileset 1: " },
 	{ tree_owner,	"file 16 of fileset 1: " },
 	{ tree_mark,	"has blocks of trees" },

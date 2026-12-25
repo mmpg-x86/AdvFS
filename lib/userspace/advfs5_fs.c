@@ -234,6 +234,7 @@ tree_load(advfs5_view_t *fs, advfs5_map_t *map, uint64_t addr,
 	    t->version != ADVFS5_TREE_VERSION || t->level != w->level ||
 	    n == 0 || n > max || ADVFS_R64(t->first) != w->first ||
 	    ADVFS_R64(e[0].off) != w->first ||
+	    (t->right != 0 && !advfs5_addr_valid(ADVFS_R64(t->right))) ||
 	    (walk->right[w->level] != ANY && walk->right[w->level] != addr))
 		goto out;
 	walk->right[w->level] = ADVFS_R64(t->right);
