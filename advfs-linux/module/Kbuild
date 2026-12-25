@@ -24,6 +24,7 @@ advfs-y += advfs_quota.o
 advfs-y += advfs_tru64.o
 advfs-y += advfs_v5_super.o
 advfs-y += advfs_v5_meta.o
+advfs-y += advfs_v5_txn.o
 advfs-y += advfs_v5_inode.o
 advfs-y += advfs_v5_dir.o
 

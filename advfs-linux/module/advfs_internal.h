@@ -1294,6 +1294,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc);
 int advfs_v5_select(struct fs_context *fc, const char *name);
 bool advfs_v5_sb(struct super_block *sb);
 void advfs_v5_kill_sb(struct super_block *sb);
+int advfs_v5_reconfigure(struct fs_context *fc);
 int advfs_v5_inode_init(void);
 void advfs_v5_inode_exit(void);
 
