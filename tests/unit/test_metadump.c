@@ -57,7 +57,100 @@ enum damage {
 	SBM_MAP,	/* the storage bitmap is where /hello.txt is */
 	TWO_VOLUMES,	/* the domain has another volume */
 	LOG_PAGE,	/* one page of the journal has other data */
+	SBM_FREE,	/* the storage bitmap is where a deleted file was */
+	TAGS_FREE,	/* and so is the tag directory */
+	LINK_TYPE,	/* /hello.txt has the type of a symlink */
+	RECORDS,	/* records in its mcell have wrong lengths */
 };
+
+#define SECRET	"what is in a file"
+
+/* A map of the first page of a reserved file leads to old data */
+static int
+old_data(advfs_dom_t *dom, uint32_t cell)
+{
+	const uint32_t blk = dom->vol[0].pgs - 2U;
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_bmt_page_t *pg = (void *)buf;
+	advfs_extent_rec_t *xr;
+	int rc;
+
+	memset(buf, 0, sizeof(buf));
+	/* The header of a tag directory page has nothing against this */
+	memcpy(buf, "abcdefgh", 8);
+	memcpy(buf + 1000, SECRET, sizeof(SECRET));
+	/* The first bits of a bitmap page */
+	if (cell == ADVFS_RSV_SBM)
+		memset(buf + 8, 0xff, 64);
+	for (rc = 2000; rc < 8000; rc += 100)
+		buf[rc] = 'x';
+	rc = advfs_dom_write(dom, 1, blk, buf);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_rsv_read(dom, 1, ADVFS_RSV_RBMT, 0, buf);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	xr = advfs_rec_find(&pg->bsMCA[cell], ADVFS_BSR_XTNTS, sizeof(*xr),
+	    NULL);
+	if (xr == NULL)
+		return ADVFS_E_CORRUPT;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk);
+	return advfs_rsv_write(dom, 1, ADVFS_RSV_RBMT, 0, buf);
+}
+
+/* Change the primary mcell of /hello.txt */
+static int
+change_file(advfs_dom_t *dom, enum damage what)
+{
+	advfs_mcell_rec_t hdr;
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_bmt_page_t *pg = (void *)buf;
+	advfs_pl_head_t h;
+	advfs_mcell_t *mc;
+	advfs_fs_stat_t *st;
+	advfs_file_t f;
+	uint8_t *p;
+	int rc;
+
+	rc = advfs_file_open(dom, 3, &f);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, f.cell.page, buf);
+	mc = &pg->bsMCA[f.cell.cell];
+	st = rc != ADVFS_E_OK ? NULL : advfs_rec_find(mc, ADVFS_BMTR_FS_STAT,
+	    sizeof(*st), NULL);
+	advfs_file_close(&f);
+	if (st == NULL)
+		return ADVFS_E_CORRUPT;
+	if (what == LINK_TYPE) {
+		st->advfs_st_mode = ADVFS_W32(S_IFLNK | 0777U);
+		return advfs_rsv_write(dom, 1, ADVFS_RSV_BMT, f.cell.page,
+		    buf);
+	}
+	/* The stat data is the last record.  8 bytes more, then an attribute
+	 * whose name seems to go on to the end of the value. */
+	p = (uint8_t *)st - sizeof(hdr);
+	memcpy(&hdr, p, sizeof(hdr));
+	hdr.bCnt += 8U;
+	memcpy(p, &hdr, sizeof(hdr));
+	p = (uint8_t *)(st + 1);
+	memcpy(p, "rec-tail", 8);
+	p += 8;
+	if (p + sizeof(hdr) + sizeof(h) + 40U > mc->bsMR0 + ADVFS_BSC_R_SZ -
+	    sizeof(hdr))
+		return ADVFS_E_CORRUPT;
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.type = ADVFS_BSR_PROPLIST_HEAD;
+	hdr.bCnt = sizeof(hdr) + sizeof(h) + 40U;
+	memset(&h, 0, sizeof(h));
+	h.namelen = ADVFS_W32(40);
+	memcpy(p, &hdr, sizeof(hdr));
+	memcpy(p + sizeof(hdr), &h, sizeof(h));
+	p += sizeof(hdr) + sizeof(h);
+	memset(p, 0, 44);
+	memcpy(p, "security.selfmade", 17);
+	memcpy(p + 24, "xattr-value", 11);
+	return advfs_rsv_write(dom, 1, ADVFS_RSV_BMT, f.cell.page, buf);
+}
 
 static int
 make_damage(advfs_dom_t *dom, enum damage what)
@@ -71,6 +164,12 @@ make_damage(advfs_dom_t *dom, enum damage what)
 	bool found;
 	int rc;
 
+	if (what == SBM_FREE)
+		return old_data(dom, ADVFS_RSV_SBM);
+	if (what == TAGS_FREE)
+		return old_data(dom, ADVFS_RSV_TAGDIR);
+	if (what == LINK_TYPE || what == RECORDS)
+		return change_file(dom, what);
 	if (what == LOG_PAGE) {
 		memset(buf, 'x', sizeof(buf));
 		return advfs_rsv_write(dom, 1, ADVFS_RSV_LOG, 3, buf);
@@ -191,6 +290,28 @@ main(void)
 	CHECK(sh(DB "b metadump -n g") == 1 &&
 	    strstr(out, "left out") != NULL);
 	CHECK(sh("grep -a 'Hello, AdvFS' f g") == 1);
+
+	/* Maps that lead to what is left of files that are gone */
+	CHECK(sh("cp a b") == 0 && damage(SBM_FREE) == ADVFS_E_OK);
+	CHECK(sh(DB "b metadump f1") == 1 && strstr(out, "left out") != NULL);
+	CHECK(sh(DB "b metadump -n g1") == 1 &&
+	    strstr(out, "left out") != NULL);
+	CHECK(sh("cp a b") == 0 && damage(TAGS_FREE) == ADVFS_E_OK);
+	CHECK(sh(DB "b metadump f2") == 1 && strstr(out, "left out") != NULL);
+	CHECK(sh(DB "b metadump -n g2") == 1 &&
+	    strstr(out, "left out") != NULL);
+	CHECK(sh("grep -a '" SECRET "' f1 g1 f2 g2") == 1);
+	CHECK(sh("grep -a -q '" SECRET "' b") == 0);
+	/* A type and lengths that are wrong */
+	CHECK(sh("cp a b") == 0 && damage(LINK_TYPE) == ADVFS_E_OK);
+	CHECK(sh(DB "b metadump f3") == 1 && strstr(out, "left out") != NULL);
+	CHECK(sh(DB "b metadump -n g3") == 1 &&
+	    strstr(out, "left out") != NULL);
+	CHECK(sh("grep -a 'Hello, AdvFS' f3 g3") == 1);
+	CHECK(sh("cp a b") == 0 && damage(RECORDS) == ADVFS_E_OK);
+	CHECK(sh(DB "b metadump f4; grep -a -q 'security[.]' f4") == 0);
+	CHECK(sh("grep -a 'rec-tail\\|xattr-value\\|selfmade' f4") == 1);
+	CHECK(sh("grep -a -q 'rec-tail' b && grep -a -q xattr-value b") == 0);
 	CHECK(sh("cp a b") == 0 && damage(TWO_VOLUMES) == ADVFS_E_OK);
 	CHECK(sh(DB "b metadump h") == 1 && strstr(out, "missing") != NULL);
 	CHECK(sh("test -s h") == 0);
