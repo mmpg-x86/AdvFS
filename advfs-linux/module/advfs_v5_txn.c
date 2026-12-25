@@ -135,6 +135,17 @@ static bool txn_full(struct v5_txn *t)
 	return true;
 }
 
+/* Block i of the transaction, which must be what the caller looks for */
+static void *txn_found(struct v5_txn *t, int i, uint64_t addr,
+    const struct advfs5_blk_owner *owner)
+{
+	if (advfs5_blk_fits(t->data[i], owner) == ADVFS5_BLK_OK)
+		return t->data[i];
+	txn_corrupt(t, "it is used twice", advfs5_addr_vd(addr),
+	    advfs5_addr_blk(addr));
+	return NULL;
+}
+
 /* The copy of a block with a header, to change it. NULL after an error, which
  * the transaction keeps. */
 static void *txn_get(struct v5_txn *t, uint64_t addr,
@@ -147,13 +158,8 @@ static void *txn_get(struct v5_txn *t, uint64_t addr,
 	if (t->err)
 		return NULL;
 	i = txn_find(t, advfs5_addr_vd(addr), advfs5_addr_blk(addr));
-	if (i >= 0) {
-		if (advfs5_blk_fits(t->data[i], owner) == ADVFS5_BLK_OK)
-			return t->data[i];
-		txn_corrupt(t, "it is used twice", advfs5_addr_vd(addr),
-		    advfs5_addr_blk(addr));
-		return NULL;
-	}
+	if (i >= 0)
+		return txn_found(t, i, addr, owner);
 	if (txn_full(t))
 		return NULL;
 	bh = advfs_v5_bread(t->sb, addr, owner);
@@ -184,9 +190,10 @@ const void *advfs_v5_txn_peek(struct v5_txn *t, struct v5_map *map,
 		return NULL;
 	}
 	if (x.vd) {
-		i = txn_find(t, x.vd, x.blk + owner->pos - x.off);
+		x.blk += owner->pos - x.off;
+		i = txn_find(t, x.vd, x.blk);
 		if (i >= 0)
-			return t->data[i];
+			return txn_found(t, i, advfs5_addr(x.vd, x.blk), owner);
 	}
 	*bh = advfs_v5_map_bread(t->sb, map, owner);
 	if (IS_ERR(*bh)) {
