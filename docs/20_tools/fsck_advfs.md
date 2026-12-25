@@ -7,7 +7,10 @@
 [`lib/userspace/advfs5_fix.c`](../../lib/userspace/advfs5_fix.c) (version 5),
 [`lib/userspace/advfs_check.c`](../../lib/userspace/advfs_check.c),
 [`lib/userspace/advfs_salvage.c`](../../lib/userspace/advfs_salvage.c),
-[`lib/userspace/advfs_t64.c`](../../lib/userspace/advfs_t64.c).
+[`lib/userspace/advfs_t64.c`](../../lib/userspace/advfs_t64.c),
+[`lib/userspace/advfs_upgrade.c`](../../lib/userspace/advfs_upgrade.c) and
+[`lib/userspace/advfs_vfsquota.c`](../../lib/userspace/advfs_vfsquota.c)
+(`--upgrade`).
 
 ---
 
@@ -18,6 +21,7 @@ Read [A damaged volume](README.md#a-damaged-volume) before a repair.
 ```
 fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...
 fsck_advfs -S directory volume ...
+fsck_advfs -n --upgrade volume
 ```
 
 Give all volumes of the domain.  See [Several volumes](#several-volumes).
@@ -33,12 +37,13 @@ See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 | `-p`, `-a` | Make the repairs that cannot lose anything. |
 | `-y`, `--repair` | Make all repairs. |
 | `-S dir` | [Copy all files](#copying-files-out) that can be read to `dir`.  The volume is not changed.  Not together with `-p` or `-y`.  `-v` and `--strict` have no effect. |
+| `--upgrade` | [Tell whether the volume can be upgraded](#whether-a-volume-can-be-upgraded) to version 5.  Only together with `-n`.  Nothing is written. |
 | `-v` | Print every message.  Without it, at most 20 messages of one kind are printed in a round. |
 | `--strict` | Leaks make the volume not clean.  With `-p` and `-y`, these are the leaks that are left after the repairs. |
 | `-f` | Accepted and ignored. |
 
-One-letter options can be combined, as in `-fy` or `-nv`.  `-S`, `--repair`
-and `--strict` are given on their own.  Two different ones of `-n`, `-p` and
+One-letter options can be combined, as in `-fy` or `-nv`.  `-S`, `--repair`,
+`--strict` and `--upgrade` are given on their own.  Two different ones of `-n`, `-p` and
 `-y` are refused, together or apart.  `-p` and `-a` are the same.
 
 ## Format version 5
@@ -1030,6 +1035,132 @@ For one attribute, it is one of:
 A read error in the list is reported as a read error, and then nothing is
 repaired.  Names and values themselves are not checked.
 
+## Whether a volume can be upgraded
+
+`fsck_advfs -n --upgrade volume` tells whether a volume of version 4, as
+`mkfs_advfs` makes it, has something that forbids an upgrade to [version
+5](#format-version-5).  It writes nothing.  The upgrade itself does not exist
+yet.
+
+```
+$ fsck_advfs -n --upgrade a.img
+1 file or directory
+Nothing on this volume forbids the upgrade to version 5.  Whether the free space is enough was not checked.
+```
+
+Free space is not checked yet.
+
+### What is needed first
+
+- The filesystem has one volume.
+- The volume was unmounted.  If it is in use, `fsck_advfs` only warns that what
+  is reported can be wrong.
+- The check finds no errors and no leaks.
+
+If one of these is not so, `fsck_advfs` says so and does not look further:
+
+| Message | What to do |
+|---------|------------|
+| `A filesystem with several volumes cannot be upgraded.` | It stays version 4, or copy the files to a new volume with [`advfs-migrate`](advfs-migrate.md). |
+| `The volume was not unmounted, or its journal is damaged.  Run fsck_advfs -p first.` | Run `fsck_advfs -p`.  If that leaves errors, see [The three modes](#the-three-modes). |
+| `The volume has errors or leaks.  Repair it with fsck_advfs first.` | [Repair it](README.md#a-damaged-volume).  The errors and leaks are printed before this line. |
+
+A drive with sectors of more than 4 KiB is refused, too: `The drive has sectors
+of more than 4 KiB, where a power cut could destroy both versions.  A new
+volume has to be on another drive.`  Only block
+devices are looked at for this.  After this message, only the two checks above
+for the journal and for errors are still made.  The way out is a new volume, see
+below.
+
+### What is refused
+
+Each reason is printed.  The last line is `This volume cannot be upgraded as it
+is.`  Before it, a line that starts with `Way out:` says what to do, if the
+reasons are not only about quota files:
+
+| Reasons | `Way out:` line |
+|---------|-----------------|
+| Only about files other than the root directory | `mount the volume, find the files with "find -inum", and replace each with a copy.  "cp" without options leaves out the attributes, which can be what is wrong.  Or make a new volume, and copy all files to it with advfs-migrate.` |
+| One or more about the root directory, the volume, the fileset or the drive | `make a new volume, and copy the files to it with advfs-migrate.` |
+
+A file is named by its number, which is its inode number.  On the mounted
+volume, `find <mount point> -xdev -inum <n>` finds its names.
+
+The reasons about a file are:
+
+| Message, after `file <n>:` | Meaning |
+|----------------------------|---------|
+| `the attribute "<name>" has a name that version 5 has no place for` | Version 5 takes `user.`, `trusted.`, `security.` and the two POSIX access lists. |
+| `the attribute "<name>" is not a right access list` | |
+| `the attribute "<name>" is only for directories` | A default access list on something else. |
+| `the attribute "<name>" is too large`, `is there twice`, `is too short`, `has a wrong length`, `is cut off`, `has lost a part of its value` | |
+| `its attributes are of an old kind`, `its attributes cannot be read` | |
+| `it has flags that are not known here` | |
+| `it has a fragment, or something else that is not known here` | |
+| `the target of this symbolic link is empty or too long`, `the target of this symbolic link has a zero in it` | |
+| `it cannot be read` | |
+| `a record that is not known in this place: type <n>, version <n>, <n> bytes`, `a record with a wrong length`, `an extent map of a kind that is not known here`, `pages of another size` | |
+
+The reasons about the volume or the fileset are:
+
+- `This is not version 4 of the format.`
+- `The superblock has something that is not known here.`
+- `A fileset is being deleted, or a recovery has failed.`
+- `The fileset has clones, or is one.`
+- `The fileset has no attributes.`, `The fileset is not in a valid state.`,
+  `The name of the fileset has no end.`, `The fileset has something that is not
+  known here.`, `The fileset has more than one cell.`
+- A record as in the last line of the table above, after `metadata of the
+  volume, cell <p>.<c>:` or `fileset:`.
+
+The quota files say themselves what to do:
+
+| Message | Meaning |
+|---------|---------|
+| `/aquota.user: the limits cannot be read: <why>.  Remove or rename the file to go on without them.` (or `/aquota.group`) | The limits in the file are not used then.  The formats `vfsv0` and `vfsv1` are read. |
+| `/quota.user: this can have limits in the oldest format, which is not known here.  Convert it with convertquota(8), or rename it to go on without them.` (or `/quota.group`) | A file of this name in the root directory is refused, whatever is in it. |
+
+A volume made by Tru64 UNIX is refused when it is opened: `<volume>: a volume
+made by Tru64 UNIX; only "advfs-migrate", ...`.
+
+[`advfs-migrate`](advfs-migrate.md) copies to a volume that is mounted for
+writing, so the new volume is not one of version 5.  It does not copy the
+extended attributes of a version 3 volume.
+
+### Notes
+
+These do not forbid the upgrade.  The quota lines are printed for each of
+`/aquota.user` and `/aquota.group` that is in the root directory and can be
+read.
+
+| Message | Meaning |
+|---------|---------|
+| `<n> files and directories` | How many there are. |
+| `<n> of them will get another number, as version 5 uses those below 16 itself` | The root directory keeps its number. |
+| `file <n>: its owner made it immutable or append-only.  In version 5 only root can end that.` | The file has one of the two flags of its owner. |
+| `<n> of them have a time with a wrong part of a second, which is 0 for the kernel and will be 0` | |
+| `/aquota.user: <n> users have limits, quotas will be on for users` (or `group`, `groups`) | |
+| `/aquota.user: no limits, quotas will be off for users` (or `group`, `groups`) | |
+| `/aquota.user: the limits of id 0 are left out, it has none in version 5` (or `group`) | |
+
+With `-v`, the check prints every message, and each id with limits is listed:
+
+```
+/aquota.user: id <n>: KiB <n> soft, <n> hard, until <n>; files <n> soft, <n> hard, until <n>
+/aquota.user: grace for KiB <n> seconds, for files <n>
+```
+
+A limit of 0 is no limit.  `until` is the time, in seconds since 1970, at which
+a soft limit that is exceeded counts as a hard one.  0 is no time.
+
+### Exit status
+
+| Code | Meaning |
+|------|---------|
+| 0 | Nothing on the volume forbids the upgrade. |
+| 8 | It cannot be upgraded as it is, or has version 5 already (`<volume> has version 5 already.`), or cannot be opened.  Also `Not known: not everything could be read.  The device may be failing, copy it first.` and `Not known: there is not enough memory.  Try it on a larger machine.` |
+| 16 | `--upgrade` without `-n`, or together with `-p`, `-y`, `-S` or `--strict`. |
+
 ## Copying files out
 
 `-S` copies what can be read to a new directory, or to an empty one that
@@ -1415,6 +1546,8 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 
 `-p` or `-y` exit with 0 if the journal replay was all there was to do, even
 though the volume was written.
+
+`--upgrade` has [codes of its own](#whether-a-volume-can-be-upgraded).
 
 With `-S`, the codes are:
 
