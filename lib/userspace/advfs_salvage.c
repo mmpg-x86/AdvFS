@@ -68,6 +68,8 @@ struct sv_name {
 	struct sv_name	*next;
 	uint32_t	 num;		/* tag */
 	uint32_t	 dir;
+	uint32_t	 names;		/* that were found */
+	uint32_t	 nlink;		/* that the file says it has */
 	char		 name[];
 };
 
@@ -409,6 +411,8 @@ keep_name(struct sv *sv, const advfs_file_t *f, const char *name)
 		return;		/* the next name gets a copy */
 	n->num = f->tag.num;
 	n->dir = sv->cur;
+	n->names = 1;
+	n->nlink = f->has_attr ? f->attr.nlink : 0;
 	memcpy(n->name, name, len + 1U);
 	n->next = sv->names[n->num % NHASH];
 	sv->names[n->num % NHASH] = n;
@@ -427,6 +431,7 @@ link_name(struct sv *sv, uint32_t num, uint32_t type, int dfd,
 			bad(sv, name, num, "a copy instead of a link");
 		return false;
 	}
+	n->names++;
 	fd = dir_open(sv, n->dir);
 	rc = fd < 0 ? -1 : linkat(fd, n->name, dfd, name, 0);
 	if (rc != 0 && errno != EEXIST)
@@ -435,6 +440,23 @@ link_name(struct sv *sv, uint32_t num, uint32_t type, int dfd,
 	if (fd >= 0)
 		close(fd);
 	return rc == 0;
+}
+
+/* A directory entry that is gone leaves no other trace than the number of links
+ * of a file that has more names */
+static void
+check_names(struct sv *sv)
+{
+	const struct sv_name *n;
+	uint32_t i;
+
+	for (i = 0; i < NHASH; i++) {
+		for (n = sv->names[i]; n != NULL; n = n->next) {
+			if (n->names < n->nlink)
+				bad(sv, n->name, n->num, "has %u names, but "
+				    "there were %u", n->names, n->nlink);
+		}
+	}
 }
 
 /* Whether no other file can be made either */
@@ -820,6 +842,15 @@ copy_special(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	}
 	(void)seen(sv, num, true);
 	copy_meta(sv, f, -1, dfd, name);
+	if (sv->no_acl && (mode & 070U)) {
+		if (fchmodat(dfd, name, mode & ~(mode_t)070U,
+		    AT_SYMLINK_NOFOLLOW) != 0)
+			bad(sv, name, num, "the ACL is lost, and the group "
+			    "has too many rights: %s", strerror(errno));
+		else
+			bad(sv, name, num, "the ACL is lost, so the group "
+			    "gets no rights");
+	}
 	keep_name(sv, f, name);
 	sv->nfiles++;
 	return ADVFS_E_OK;
@@ -1358,6 +1389,8 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 	}
 	if (rc == ADVFS_E_OK)
 		rc = copy_unnamed(&sv, top);
+	if (rc == ADVFS_E_OK)
+		check_names(&sv);
 	finish_dirs(&sv);
 	/* A directory of the caller stays as it was */
 	if (have_root && made)
