@@ -40,6 +40,7 @@ struct advfs_ovl {
 	uint8_t		 *data;		/* NULL: the content of src */
 	bool		  copy;		/* the disk does not have it yet */
 	uint8_t		  step;		/* when it is written, see W_* */
+	uint32_t	  led;		/* BMT: other pages lead to these */
 };
 
 /* What an entry was before a change */
@@ -356,8 +357,10 @@ enum {
 	W_COPY,		/* from other blocks, before a write changes those */
 	W_NEW,		/* what is new in the bitmaps, and in blocks that were
 			 * free; also tags that are freed */
-	W_BMT,
+	W_CELLS,	/* new mcells, in places that were free */
+	W_BMT,		/* what leads to those; the ones to free stay */
 	W_TAGDIR,
+	W_CELLS_FREE,
 	W_REST,		/* directories, and the bitmaps as they are to be */
 	W_LOG,
 	W_STEPS
@@ -456,6 +459,171 @@ write_untag(advfs_volume_t *v, const struct advfs_ovl *o)
 	    ADVFS_E_OK;
 }
 
+/* The volume of the mcell that vd, id in an mcell of volume from leads to, or
+ * 0.  Older volumes leave the volume out. */
+static uint32_t
+ref_vd(uint32_t from, uint32_t vd, advfs_mcell_id_t id)
+{
+	if (vd != 0 || (id.page == 0 && id.cell == 0))
+		return vd;
+	return from;
+}
+
+/* The mcell at *c leads to vd, id: note it if that is on another page */
+static void
+note_ref(advfs_dom_t *dom, const advfs_cell_ref_t *c, uint32_t vd,
+    advfs_mcell_id_t id)
+{
+	uint32_t blk, bvd;
+	advfs_volume_t *v;
+	struct advfs_ovl *o;
+
+	vd = ref_vd(c->vd, vd, id);
+	v = advfs_dom_vol(dom, vd);
+	if (vd == 0 || v == NULL || id.cell >= ADVFS_BSPG_CELLS ||
+	    (vd == c->vd && id.page == c->page) ||
+	    !advfs_map_find(&v->rsv[ADVFS_RSV_BMT], id.page, &bvd, &blk) ||
+	    bvd != vd)
+		return;
+	o = ovl_find(v, blk);
+	if (o != NULL)
+		o->led |= 1U << id.cell;
+}
+
+/* Find what leads from one BMT page to another on the disk */
+static int
+find_refs(advfs_dom_t *dom)
+{
+	const advfs_extent_rec_t *xr;
+	const advfs_mcell_t *mc;
+	advfs_bmt_page_t pg;
+	advfs_cell_ref_t c;
+	uint32_t i, vd, blk;
+
+	for (i = 0; i < dom->nvol; i++) {
+		c.vd = dom->vol[i].vd;
+		for (c.page = 0; c.page < dom->vol[i].rsv[ADVFS_RSV_BMT].npages;
+		    c.page++) {
+			if (!advfs_map_find(&dom->vol[i].rsv[ADVFS_RSV_BMT],
+			    c.page, &vd, &blk) || vd != c.vd)
+				continue;
+			if (vol_read_raw(&dom->vol[i], blk, &pg) !=
+			    ADVFS_E_OK)
+				return ADVFS_E_IO;
+			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
+				mc = &pg.bsMCA[c.cell];
+				if (mc->tag.num == 0)
+					continue;
+				note_ref(dom, &c, ADVFS_R16(mc->nextVdIndex),
+				    mc->nextMCId);
+				xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS,
+				    sizeof(*xr), NULL);
+				if (xr != NULL)
+					note_ref(dom, &c,
+					    ADVFS_R32(xr->chainVdIndex),
+					    xr->chainMCId);
+			}
+		}
+	}
+	return ADVFS_E_OK;
+}
+
+/* The bit of the mcell that vd, id leads to, if that is on the same page */
+static uint32_t
+bit_here(const advfs_volume_t *v, const advfs_bmt_page_t *pg, uint32_t vd,
+    advfs_mcell_id_t id)
+{
+	return ref_vd(v->vd, vd, id) == v->vd && id.page == pg->pageId &&
+	    id.cell < ADVFS_BSPG_CELLS ? 1U << id.cell : 0;
+}
+
+/*
+ * Which mcells of the page on the disk have to stay when what leads to the new
+ * ones is written: those that another page can still lead to, and what these
+ * lead to, if the new page has nothing else in their place.  Only extents: the
+ * tag directory leads to the others.
+ */
+static uint32_t
+cells_led(const advfs_volume_t *v, const struct advfs_ovl *o,
+    const advfs_bmt_page_t *pg, const advfs_bmt_page_t *new)
+{
+	uint32_t i, led = o->led, before;
+	const advfs_extent_rec_t *xr;
+	const advfs_mcell_t *mc;
+
+	for (i = 0; i < ADVFS_BSPG_CELLS; i++) {
+		if (advfs_rec_find(&pg->bsMCA[i], ADVFS_BSR_XTRA_XTNTS,
+		    offsetof(advfs_xtra_xt_t, bsXA), NULL) == NULL)
+			led |= 1U << i;
+	}
+	do {
+		before = led;
+		for (i = 0; i < ADVFS_BSPG_CELLS; i++) {
+			mc = &pg->bsMCA[i];
+			if (!(led & (1U << i)) || mc->tag.num == 0 ||
+			    new->bsMCA[i].tag.num != 0)
+				continue;
+			led |= bit_here(v, pg, ADVFS_R16(mc->nextVdIndex),
+			    mc->nextMCId);
+			xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr),
+			    NULL);
+			if (xr != NULL)
+				led |= bit_here(v, pg,
+				    ADVFS_R32(xr->chainVdIndex),
+				    xr->chainMCId);
+		}
+	} while (led != before);
+	return led;
+}
+
+/*
+ * Write a BMT page in three steps.  The chain of a file can go through several
+ * pages, so an mcell must be there before another page leads to it, and stay
+ * as long as one can still lead to it.  This works if a repair puts new mcells
+ * only in places that are free on the disk, or if it changes a chain that is
+ * on one page.
+ */
+static int
+write_bmt(advfs_volume_t *v, const struct advfs_ovl *o, int step)
+{
+	advfs_bmt_page_t pg, new;
+	advfs_mcell_id_t next;
+	bool kept = false;
+	uint32_t i, led, n = 0;
+
+	if (vol_read_raw(v, o->blk, &pg) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	memcpy(&new, o->data, sizeof(new));
+	led = cells_led(v, o, &pg, &new);
+	/* A page that makes no sense has no mcells to keep */
+	for (i = 0; step != W_CELLS_FREE && i < ADVFS_BSPG_CELLS &&
+	    advfs_bmt_page_validate(&pg) == ADVFS_E_OK; i++) {
+		if (pg.bsMCA[i].tag.num == 0 ||
+		    (step == W_BMT && (new.bsMCA[i].tag.num != 0 ||
+		    !(led & (1U << i)))))
+			continue;
+		new.bsMCA[i] = pg.bsMCA[i];
+		kept = true;
+	}
+	if (kept) {
+		memset(&next, 0, sizeof(next));
+		for (i = ADVFS_BSPG_CELLS; i-- > 0;) {
+			/* 0/0 ends the list, so it is never in it */
+			if (new.bsMCA[i].tag.num != 0 ||
+			    (new.pageId == 0 && i == 0))
+				continue;
+			new.bsMCA[i].nextMCId = next;
+			next.cell = i & 0x1fU;
+			next.page = new.pageId;
+			n++;
+		}
+		new.nextfreeMCId = next;
+		new.freeMcellCnt = ADVFS_W32(n);
+	}
+	return memcmp(&pg, &new, sizeof(pg)) == 0 ? ADVFS_E_OK :
+	    write_block(v, o->blk, (const uint8_t *)&new);
+}
+
 /* One step of advfs_dom_commit() for one block */
 static int
 write_ovl(advfs_volume_t *v, const struct advfs_ovl *o, int step)
@@ -467,6 +635,9 @@ write_ovl(advfs_volume_t *v, const struct advfs_ovl *o, int step)
 		return write_alloc(v, o);
 	if (step == W_NEW && o->step == W_TAGDIR)
 		return write_untag(v, o);
+	if ((step == W_CELLS || step == W_BMT || step == W_CELLS_FREE) &&
+	    o->step == W_BMT && in_rsv(v, ADVFS_RSV_BMT, o->blk))
+		return write_bmt(v, o, step);
 	if (o->step != step || (step == W_COPY && o->src == o->blk))
 		return ADVFS_E_OK;
 	if (step != W_COPY)
@@ -497,8 +668,9 @@ now_in_use(const advfs_dom_t *dom)
 /*
  * Write the changes, in an order that leaves something that can be repaired
  * if it ends half way.  First the copies, because a later write can change the
- * page they are made from.  Then what is allocated, then the mcells, the tags
- * that lead to them, and the names of those.  So nothing leads to something
+ * page they are made from.  Then what is allocated, then the new mcells, those
+ * that lead to them, the tags, and the names of those.  Mcells are freed behind
+ * the tags, if another page can lead to them.  So nothing leads to something
  * that is not on the disk yet, or not any more.  The journal is last: it is not
  * marked clean before what it was replayed to is on the disk.  After an error
  * the changes stay in memory; what is on the disk is a mix of old and new
@@ -524,9 +696,12 @@ advfs_dom_commit(advfs_dom_t *dom)
 			for (o = v->ovl[b]; o != NULL; o = o->next) {
 				if (write_step(v, o, &o->step) != ADVFS_E_OK)
 					return ADVFS_E_IO;
+				o->led = 0;
 			}
 		}
 	}
+	if (find_refs(dom) != ADVFS_E_OK)
+		return ADVFS_E_IO;
 	for (step = W_COPY; step < W_STEPS; step++) {
 		for (i = 0; i < dom->nvol; i++) {
 			v = &dom->vol[i];
@@ -573,6 +748,20 @@ advfs_rsv_read(advfs_dom_t *dom, uint32_t vd, enum advfs_rsv file,
 	if (v == NULL || !advfs_map_find(&v->rsv[file], page, &bvd, &blk))
 		return ADVFS_E_CORRUPT;
 	return advfs_dom_read(dom, bvd, blk, buf);
+}
+
+int
+advfs_rsv_read_disk(advfs_dom_t *dom, uint32_t vd, enum advfs_rsv file,
+    uint32_t page, void *buf)
+{
+	advfs_volume_t *v = advfs_dom_vol(dom, vd);
+	uint32_t blk, bvd;
+
+	if (v == NULL || !advfs_map_find(&v->rsv[file], page, &bvd, &blk))
+		return ADVFS_E_CORRUPT;
+	v = advfs_dom_vol(dom, bvd);
+	return v == NULL || blk >= v->pgs ? ADVFS_E_CORRUPT :
+	    vol_read_raw(v, blk, buf);
 }
 
 int
@@ -976,29 +1165,39 @@ vol_tru64(advfs_volume_t *v)
  * Whether the volume has a newer version of the format.  A volume that is
  * changed to version 5 gets a copy of the new superblock first.  The old
  * superblock counts until the new one takes its place, and so does one that
- * mkfs_advfs has written later.  But if there is none of version 4 any more,
- * then a copy tells what the volume was.
+ * mkfs_advfs has written later.  But if its first magic number is damaged,
+ * then a copy tells that the volume can be one of version 5.
  */
 static bool
 vol_newer(advfs_volume_t *v)
 {
+	static const char *const newer = "this volume has version 5 of the "
+	    "format, or a newer one, which these tools do not know";
 	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
 	advfs_domain_root_t dr;
-	uint32_t our, copy;
+	const char *what = newer;
+	uint32_t copy;
 
 	if (vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr, sizeof(dr)) != 0)
 		return false;
-	if (ADVFS_R32(dr.magic) == ADVFS_MAGIC_V5)
-		return true;
-	/* A damaged version number does not fit to the checksum */
-	if (ADVFS_R32(dr.magic) == MSFS_MAGIC)
-		return ADVFS_R32(dr.ods_version) > LAST_VALID_FS_VERSION &&
-		    ADVFS_R32(dr.crc32c) == advfs_crc32c(&dr,
-		    offsetof(advfs_domain_root_t, crc32c));
-	return vol_read_at(v, sb + MSFS_MAGIC_OFFSET, &our, sizeof(our)) == 0 &&
-	    ADVFS_R32(our) != MSFS_MAGIC &&
-	    vol_read_at(v, (uint64_t)ADVFS_V5_COPY_BLK * ADVFS_PGSZ, &copy,
-	    sizeof(copy)) == 0 && ADVFS_R32(copy) == ADVFS_MAGIC_V5;
+	if (ADVFS_R32(dr.magic) == MSFS_MAGIC) {
+		/* A damaged version number does not fit to the checksum */
+		if (ADVFS_R32(dr.ods_version) <= LAST_VALID_FS_VERSION ||
+		    ADVFS_R32(dr.crc32c) != advfs_crc32c(&dr,
+		    offsetof(advfs_domain_root_t, crc32c)))
+			return false;
+	} else if (ADVFS_R32(dr.magic) != ADVFS_MAGIC_V5) {
+		if (vol_read_at(v, (uint64_t)ADVFS_V5_COPY_BLK * ADVFS_PGSZ,
+		    &copy, sizeof(copy)) != 0 ||
+		    ADVFS_R32(copy) != ADVFS_MAGIC_V5)
+			return false;
+		what = "the superblock is damaged, and there is a copy of one "
+		    "of version 5: the volume has version 5 of the format, "
+		    "which these tools do not know, or version 4 and its "
+		    "change to version 5 was interrupted";
+	}
+	fprintf(stderr, "%s: %s; nothing was changed\n", v->path, what);
+	return true;
 }
 
 static int
@@ -1065,12 +1264,8 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 	    ADVFS_PERM_HOLE_START : (uint32_t)(sz / ADVFS_PGSZ);
 	v->pgs = v->dev_pgs;
 	advfs_io_posix_init(&v->io, &v->fd);
-	if (vol_newer(v)) {
-		fprintf(stderr, "%s: this volume has version 5 of the format, "
-		    "or a newer one, which these tools do not know; nothing "
-		    "was changed\n", path);
+	if (vol_newer(v))
 		return ADVFS_E_BAD_VERSION;
-	}
 	if (vol_tru64(v)) {
 		fprintf(stderr, "%s: a volume made by Tru64 UNIX, which these "
 		    "tools cannot read yet; nothing was changed\n", path);

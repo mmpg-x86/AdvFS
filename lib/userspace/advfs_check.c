@@ -491,7 +491,19 @@ cell_release(struct ck *ck, const advfs_cell_ref_t *c)
 	return bmt_relink(ck, c->vd, c->page);
 }
 
-/* Take a free mcell on a volume; its content is up to the caller */
+/* Whether an mcell was free before the repairs.  Only such a place can be
+ * written without harm while another page still leads to the old mcells. */
+static bool
+cell_unused(struct ck *ck, const advfs_cell_ref_t *c)
+{
+	advfs_bmt_page_t pg;
+
+	return advfs_rsv_read_disk(ck->dom, c->vd, ADVFS_RSV_BMT, c->page,
+	    &pg) == ADVFS_E_OK && pg.bsMCA[c->cell].tag.num == 0;
+}
+
+/* Take a free mcell on a volume; its content is up to the caller.  One that
+ * was freed in this run can be taken in the next one. */
 static int
 cell_alloc(struct ck *ck, uint32_t vd, advfs_cell_ref_t *c)
 {
@@ -508,7 +520,8 @@ cell_alloc(struct ck *ck, uint32_t vd, advfs_cell_ref_t *c)
 		for (c->cell = 0; c->cell < ADVFS_BSPG_CELLS; c->cell++) {
 			/* 0/0 ends a chain, so nothing can refer to it */
 			if (!cell_free(ck, c, &pg) ||
-			    (c->page == 0 && c->cell == 0))
+			    (c->page == 0 && c->cell == 0) ||
+			    !cell_unused(ck, c))
 				continue;
 			cell_claim(ck, c, true);
 			return bmt_relink(ck, vd, c->page);
@@ -630,10 +643,59 @@ map_divide(const struct xt *x, uint32_t nx, struct xt_cell *c, uint32_t vd)
 	return k + 1U;
 }
 
-/* Find mcells for a map: those of the old chain first, others become free */
-static int
-map_cells(struct ck *ck, const advfs_file_t *f, struct xt_cell *c, uint32_t n)
+/*
+ * Whether the new chain can take the place of the old one with one write: all
+ * mcells of the old one are on one page, and the primary mcell, which is on
+ * another, still leads to the first of them and has the same extents.
+ */
+static bool
+chain_in_place(struct ck *ck, const advfs_file_t *f, const struct xt *x,
+    const struct xt_cell *c, uint32_t n)
 {
+	const advfs_cell_ref_t *old = f->map.cell, *at = NULL;
+	const advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	uint32_t i;
+
+	if (n < 2U || f->map.ncell < 2U || c[1].ref.vd != old[1].vd ||
+	    advfs_rsv_read_disk(ck->dom, f->cell.vd, ADVFS_RSV_BMT,
+	    f->cell.page, &pg) != ADVFS_E_OK)
+		return false;
+	xr = advfs_rec_find(&pg.bsMCA[f->cell.cell], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	if (xr == NULL || ADVFS_R16(xr->firstXtnt.xCnt) != c[0].n ||
+	    ADVFS_R32(xr->chainVdIndex) != old[1].vd ||
+	    xr->chainMCId.page != old[1].page ||
+	    xr->chainMCId.cell != old[1].cell)
+		return false;
+	for (i = 0; i < c[0].n; i++) {
+		if (memcmp(&xr->firstXtnt.bsXA[i], &x[i].x,
+		    sizeof(x[i].x)) != 0)
+			return false;
+	}
+	for (i = 1; i < f->map.ncell; i++) {
+		if (cell_unused(ck, &old[i]))
+			continue;
+		if (at == NULL)
+			at = &old[i];
+		if (old[i].vd != at->vd || old[i].page != at->page)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Find mcells for a map.  Those of the old chain are taken again only if they
+ * change in the same write as the first one, if all others change in one write,
+ * or if this run has added them.
+ * The others become free, and new ones take their place, so that the file has
+ * either the old chain or the new one if the run ends half way.
+ */
+static int
+map_cells(struct ck *ck, const advfs_file_t *f, const struct xt *x,
+    struct xt_cell *c, uint32_t n)
+{
+	const bool place = chain_in_place(ck, f, x, c, n);
 	const advfs_cell_ref_t *old = f->map.cell;
 	uint32_t i, k;
 	int rc;
@@ -647,6 +709,10 @@ map_cells(struct ck *ck, const advfs_file_t *f, struct xt_cell *c, uint32_t n)
 			if (!c[k].have && c[k].ref.vd == old[i].vd)
 				break;
 		}
+		if (!place &&
+		    (old[i].vd != f->cell.vd || old[i].page != f->cell.page) &&
+		    !cell_unused(ck, &old[i]))
+			k = n;
 		if (k < n) {
 			c[k].ref = old[i];
 			c[k].have = true;
@@ -715,7 +781,7 @@ map_store(struct ck *ck, advfs_file_t *f)
 	}
 	n = map_divide(x, nx, c, f->cell.vd);
 	c[0].ref = f->cell;
-	rc = map_cells(ck, f, c, n);
+	rc = map_cells(ck, f, x, c, n);
 	if (rc == ADVFS_E_OK)
 		rc = cell_read(ck, &f->cell, &pg);
 	if (rc != ADVFS_E_OK)
@@ -4417,21 +4483,96 @@ pages_wrong(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
 }
 
 /*
+ * Whether block blk2 has a copy of the metadata in blk from before a repair.  A
+ * file can have such blocks in a damaged map, and gets a copy of all of them.
+ * Then the repair goes on and changes a BMT page or a bitmap.
+ */
+static bool
+meta_copy(struct ck *ck, uint32_t vd, uint32_t blk, uint32_t vd2, uint32_t blk2)
+{
+	const struct volst *s = vol_st(ck, vd);
+	uint32_t w[ADVFS_PGSZ / 4U], w2[ADVFS_PGSZ / 4U];
+	uint32_t i, same = 0, other = 0;
+	advfs_bmt_page_t pg, pg2;
+
+	if (s == NULL || blk >= s->pgs || !bit_get(s->rsv, blk) ||
+	    advfs_dom_read(ck->dom, vd, blk, &pg) != ADVFS_E_OK ||
+	    advfs_dom_read(ck->dom, vd2, blk2, &pg2) != ADVFS_E_OK)
+		return false;
+	if (advfs_bmt_page_validate(&pg) == ADVFS_E_OK &&
+	    advfs_bmt_page_validate(&pg2) == ADVFS_E_OK &&
+	    pg.pageId == pg2.pageId && pg.megaVersion == pg2.megaVersion)
+		return true;
+	/* The others do not say what they are.  Data that has nothing to do
+	 * with the metadata has none of its numbers at the same place. */
+	memcpy(w, &pg, sizeof(w));
+	memcpy(w2, &pg2, sizeof(w2));
+	for (i = 0; i < ADVFS_PGSZ / 4U; i++) {
+		if (w[i] != w2[i])
+			other++;
+		else if (w[i] != 0)
+			same++;
+	}
+	return same >= 16U && same / 4U > other;
+}
+
+/* Whether the map has the same data as these n extents of an mcell, which end
+ * at page end */
+static bool
+extents_same(struct ck *ck, const advfs_file_t *f, uint32_t vd,
+    const advfs_extent_t *x, uint32_t n, uint32_t end)
+{
+	const bool dir = ck->tag[f->tag.num].state == T_DIR;
+	uint32_t i, page, next, vd2, blk, b;
+	const struct volst *s;
+	bool hole;
+
+	for (i = 0; i < n; i++) {
+		page = ADVFS_R32(x[i].bfPage);
+		b = ADVFS_R32(x[i].vdBlk);
+		hole = b == ADVFS_XTNT_TERM || b == ADVFS_PERM_HOLE_START;
+		next = i + 1U < n ? ADVFS_R32(x[i + 1U].bfPage) : end;
+		if (next < page || next > end)
+			return false;
+		for (; page < next; page++, b += !hole) {
+			if (!advfs_map_find(&f->map, page, &vd2, &blk)) {
+				if (!hole)
+					return false;
+				if (page >= f->map.npages)
+					break;
+				continue;
+			}
+			s = vol_st(ck, vd2);
+			if (hole ? s == NULL || blk >= s->pgs ||
+			    !bit_get(s->rsv, blk) :
+			    !advfs_dom_same(ck->dom, vd2, blk, vd, b, !dir) &&
+			    !meta_copy(ck, vd2, blk, vd, b))
+				return false;
+		}
+	}
+	return true;
+}
+
+/*
  * Whether the map has the same data for all pages of the mcell, only in other
  * blocks.  An interrupted separation of shared blocks leaves such an mcell: it
  * leads to the copies, but nothing leads to it yet.  The file loses nothing
  * without it.  A page of the metadata is no data of the file, so the copy has
  * a hole instead.
+ *
+ * The separation can also end while it frees the old mcells.  Then the next one
+ * can be free or have another use, and does not tell where the last extent ends
+ * (known is false).  But the first block of it that is lost would be one that is
+ * allocated and that nobody has.
  */
 static bool
-pages_same(struct ck *ck, const advfs_file_t *f, const struct xtra *x)
+pages_same(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
+    bool known)
 {
-	const bool dir = ck->tag[f->tag.num].state == T_DIR;
-	uint32_t i, n, len, page, end, next, vd, blk, b;
+	uint32_t n, len, end, b;
 	const advfs_xtra_xt_t *xx;
 	const struct volst *s;
 	advfs_bmt_page_t pg;
-	bool hole;
 
 	if (cell_read(ck, &x->ref, &pg) != ADVFS_E_OK)
 		return false;
@@ -4443,29 +4584,140 @@ pages_same(struct ck *ck, const advfs_file_t *f, const struct xtra *x)
 	    (uint32_t)sizeof(advfs_extent_t);
 	if (n > ADVFS_R16(xx->xCnt))
 		n = ADVFS_R16(xx->xCnt);
-	if (n == 0 || !cell_end(ck, x, &pg.bsMCA[x->ref.cell], xx, n, &end) ||
-	    end > f->map.npages)
+	if (n == 0)
+		return false;
+	end = ADVFS_R32(xx->bsXA[n - 1U].bfPage);
+	b = ADVFS_R32(xx->bsXA[n - 1U].vdBlk);
+	s = vol_st(ck, x->ref.vd);
+	if (known) {
+		if (!cell_end(ck, x, &pg.bsMCA[x->ref.cell], xx, n, &end))
+			return false;
+	} else if (b != ADVFS_XTNT_TERM && b != ADVFS_PERM_HOLE_START) {
+		if (s == NULL || s->sbm == NULL)
+			return false;
+		for (end++, b++; b < s->pgs && bit_get(s->sbm, b) &&
+		    !bit_get(s->used, b); b++)
+			end++;
+	}
+	return end <= f->map.npages &&
+	    extents_same(ck, f, x->ref.vd, xx->bsXA, n, end);
+}
+
+/*
+ * Whether the mcell is damaged, and the map has all that can be read of it.
+ * The repair of such a map leaves out what is behind the damage, and if it is
+ * interrupted, then the old mcell still is there.  It cannot be put back: the
+ * map would only be damaged again.
+ */
+static bool
+cell_damaged(struct ck *ck, const advfs_file_t *f, const struct xtra *x)
+{
+	const struct volst *s = vol_st(ck, x->ref.vd);
+	bool hole, wrong, bad = false, some = false;
+	uint32_t i, n, len, page, end, blk;
+	const advfs_xtra_xt_t *xx;
+	const advfs_mcell_t *mc;
+	advfs_bmt_page_t pg;
+
+	if (s == NULL || cell_read(ck, &x->ref, &pg) != ADVFS_E_OK)
+		return false;
+	mc = &pg.bsMCA[x->ref.cell];
+	xx = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA), &len);
+	if (xx == NULL)
+		return false;
+	n = (len - (uint32_t)offsetof(advfs_xtra_xt_t, bsXA)) /
+	    (uint32_t)sizeof(advfs_extent_t);
+	if (n > ADVFS_R16(xx->xCnt))
+		n = ADVFS_R16(xx->xCnt);
+	for (i = 0; i < n; i++) {
+		page = ADVFS_R32(xx->bsXA[i].bfPage);
+		blk = ADVFS_R32(xx->bsXA[i].vdBlk);
+		hole = blk == ADVFS_XTNT_TERM || blk == ADVFS_PERM_HOLE_START;
+		wrong = !hole && blk >= s->pgs;
+		end = page + 1U;
+		if (i + 1U < n) {
+			end = ADVFS_R32(xx->bsXA[i + 1U].bfPage);
+			/* Nothing behind that is in the map.  It can be this
+			 * page that is damaged, or the next one, so the extent
+			 * has no known end. */
+			if (end <= page)
+				break;
+			/* If only the block is wrong, the map goes on */
+			wrong = wrong || (!hole && end - page > s->pgs - blk);
+			if (!hole && !wrong && i + 2U < n &&
+			    ADVFS_R32(xx->bsXA[i + 2U].bfPage) <= end)
+				end = page + 1U;
+		} else if (!hole && ADVFS_R16(mc->nextVdIndex) == 0 &&
+		    mc->nextMCId.page == 0 && mc->nextMCId.cell == 0) {
+			break;
+		}
+		bad = bad || wrong;
+		if (hole || wrong)
+			continue;
+		if (!extents_same(ck, f, x->ref.vd, &xx->bsXA[i], 1, end))
+			return false;
+		some = true;
+	}
+	/* If nothing can be read, the map has to end there */
+	return (bad || i < n) && (some || f->map.npages ==
+	    ADVFS_R32(xx->bsXA[0].bfPage));
+}
+
+/*
+ * Whether the map of a directory has all blocks of the mcell, for any page.  An
+ * interrupted repair that closed holes leaves mcells of the other map, with
+ * other pages for the same blocks.  A directory has lost nothing then, as the
+ * names in a block do not depend on its page.  Nothing tells for sure how long
+ * the last extent is, as the next mcell can be free or have another use now.
+ * But the first block of it that is lost would be one that nobody has.
+ */
+static bool
+dir_whole(struct ck *ck, const advfs_file_t *f, const struct xtra *x)
+{
+	const advfs_xtra_xt_t *xx;
+	const struct volst *s = vol_st(ck, x->ref.vd);
+	uint32_t i, n, len, page, next, blk, at;
+	advfs_bmt_page_t pg;
+
+	if (ck->tag[f->tag.num].state != T_DIR || s == NULL ||
+	    cell_read(ck, &x->ref, &pg) != ADVFS_E_OK)
+		return false;
+	xx = advfs_rec_find(&pg.bsMCA[x->ref.cell], ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA), &len);
+	if (xx == NULL)
+		return false;
+	n = (len - (uint32_t)offsetof(advfs_xtra_xt_t, bsXA)) /
+	    (uint32_t)sizeof(advfs_extent_t);
+	if (n > ADVFS_R16(xx->xCnt))
+		n = ADVFS_R16(xx->xCnt);
+	if (n == 0 || s->sbm == NULL)
 		return false;
 	for (i = 0; i < n; i++) {
 		page = ADVFS_R32(xx->bsXA[i].bfPage);
-		b = ADVFS_R32(xx->bsXA[i].vdBlk);
-		hole = b == ADVFS_XTNT_TERM || b == ADVFS_PERM_HOLE_START;
-		next = i + 1U < n ? ADVFS_R32(xx->bsXA[i + 1U].bfPage) : end;
-		if (next < page || next > end)
+		blk = ADVFS_R32(xx->bsXA[i].vdBlk);
+		next = i + 1U < n ? ADVFS_R32(xx->bsXA[i + 1U].bfPage) :
+		    page + 1U;
+		if (next <= page)
 			return false;
-		for (; page < next; page++, b += !hole) {
-			if (!advfs_map_find(&f->map, page, &vd, &blk)) {
-				if (!hole)
-					return false;
-				continue;
-			}
-			s = vol_st(ck, vd);
-			if (hole ? s == NULL || blk >= s->pgs ||
-			    !bit_get(s->rsv, blk) :
-			    !advfs_dom_same(ck->dom, vd, blk, x->ref.vd, b,
-			    !dir))
+		if (blk == ADVFS_XTNT_TERM || blk == ADVFS_PERM_HOLE_START) {
+			/* The extent in front of it can seem to go on here */
+			if (map_bad(ck, &f->map, page, next - page))
+				return false;
+			continue;
+		}
+		for (; page < next; page++, blk++) {
+			if (blk >= s->pgs ||
+			    !map_has(&f->map, x->ref.vd, blk, &at))
 				return false;
 		}
+		if (i + 1U < n)
+			continue;
+		while (blk < s->pgs && map_has(&f->map, x->ref.vd, blk, &at))
+			blk++;
+		if (blk < s->pgs && bit_get(s->sbm, blk) &&
+		    !bit_get(s->used, blk))
+			return false;
 	}
 	return true;
 }
@@ -4756,7 +5008,20 @@ check_missed(struct ck *ck, bool old, bool keep)
 			continue;
 		}
 		missed = cell_missed(ck, &f, &x->ref, &hole, &moved);
-		if ((!missed && !moved) ||
+		if ((missed || moved) && cell_damaged(ck, &f, x)) {
+			if (!old && ck->opt->left_out != NULL)
+				ck->opt->left_out(ck->opt->arg, x->num);
+			if (old && prob(ck, keep ? NOFIX : RISK, "tag %u: "
+			    "mcell %u.%u on volume %u is damaged, and its "
+			    "extent map has all that can be read of it",
+			    x->num, x->ref.page, x->ref.cell, x->ref.vd))
+				done(ck, ADVFS_E_OK, "");  /* it is freed */
+			else
+				keep = keep || old;
+			advfs_file_close(&f);
+			continue;
+		}
+		if ((!missed && !moved) || dir_whole(ck, &f, x) ||
 		    !left_pieces(ck, x, &piece, &npiece)) {
 			advfs_file_close(&f);
 			continue;
@@ -4764,7 +5029,8 @@ check_missed(struct ck *ck, bool old, bool keep)
 		place = cell_place(ck, &f, x, piece, npiece, &at);
 		wrong = hole ||
 		    (pages_wrong(ck, &f, x, piece, npiece) &&
-		    !pages_same(ck, &f, x));
+		    !pages_same(ck, &f, x, true) &&
+		    !pages_same(ck, &f, x, false));
 		/* Blocks that the file got again are nothing it has lost */
 		if (!missed && !place && !wrong)
 			;
