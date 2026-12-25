@@ -41,13 +41,22 @@ enum {
 
 #define TARGET_MAX	4096U	/* a symlink and its NUL: PATH_MAX of Linux */
 
+/* A word of a storage bitmap page, and what it should be */
+struct fix {
+	uint32_t	 vol, blk;	/* the page is block blk of dom->vol[] */
+	uint32_t	 word, val;
+};
+
 struct md {
 	advfs_dom_t	*dom;
 	FILE		*log;
 	bool		 scramble;
 	uint8_t		 key[16];
 	uint8_t		**kind;		/* of each block of each volume */
+	struct fix	*fix;		/* what is wrong in the bitmaps */
+	size_t		 nfix, fix_alloc;
 	uint32_t	 nleft;		/* pages that were left out */
+	uint32_t	 nword;		/* words of a bitmap that were changed */
 	uint32_t	 nbad;
 };
 
@@ -485,61 +494,136 @@ mark_tagdir(struct md *md, const advfs_map_t *map)
 	}
 }
 
-/* The words of a bitmap page that are not what the kinds of the blocks say */
-static uint32_t
-sbm_wrong(const uint8_t *kind, uint32_t pgs, uint64_t first,
-    const advfs_sbm_page_t *pg)
+/* Whether mkfs could set block b of a volume aside, although nothing uses it.
+ * advfs_check() takes the same ones for allocated. */
+static bool
+set_aside(const advfs_volume_t *v, uint64_t b)
 {
-	uint32_t i, k, w, n = 0;
-	uint64_t b;
+	const advfs_map_t *td = &v->rsv[ADVFS_RSV_TAGDIR];
+	const advfs_map_t *sbm = &v->rsv[ADVFS_RSV_SBM];
 
-	for (i = 0; i < ADVFS_SBM_WORDS; i++) {
-		w = ADVFS_R32(pg->map[i]);
-		b = first + (uint64_t)i * 32U;
-		if (w == 0 || w == UINT32_MAX)
-			continue;
-		if (b >= pgs) {
-			n++;
-			continue;
-		}
-		for (k = 0; k < 32U && b + k < pgs; k++) {
-			if ((w >> k & 1U) != (b + k <= MSFS_RESERVED_BLKS ||
-			    (kind[b + k] & (K_MASK | K_DATA)) != 0)) {
-				n++;
-				break;
-			}
-		}
+	return v->vd == 1 &&
+	    ((td->nrun > 0 && b < (uint64_t)td->run[0].blk + 32U) ||
+	    (b >= sbm->run[0].blk &&
+	    b < sbm->run[0].blk + (uint64_t)sbm->npages * 16U));
+}
+
+/*
+ * Whether word w of a bitmap, for the 32 blocks from b, can be right by the
+ * kinds of the blocks.  *val is what it should be.  Words that are all 0 or all
+ * 1 tell nothing of the content of a file, and are kept as damage.
+ */
+static bool
+sbm_word(const advfs_volume_t *v, const uint8_t *kind, uint64_t b, uint32_t w,
+    uint32_t *val)
+{
+	uint32_t k, used = 0, aside = 0, behind = 0;
+	bool ok;
+
+	for (k = 0; k < 32U; k++) {
+		if (b + k >= v->pgs)
+			behind |= 1U << k;
+		else if (b + k <= MSFS_RESERVED_BLKS ||
+		    (kind[b + k] & (K_MASK | K_DATA)) != 0)
+			used |= 1U << k;
+		else if (set_aside(v, b + k))
+			aside |= 1U << k;
 	}
-	return n;
+	ok = (w & ~(aside | behind)) == used &&
+	    ((w & aside) == 0 || (w & aside) == aside) &&
+	    ((w & behind) == 0 || (w & behind) == behind);
+	*val = used | aside;
+	return ok || w == 0 || w == UINT32_MAX;
+}
+
+/* Look at page idx of the bitmap of dom->vol[i], in block blk of dom->vol[at].
+ * Whether it can be one.  What is wrong in it goes to md->fix. */
+static int
+sbm_check(struct md *md, uint32_t i, uint32_t idx, uint32_t at, uint32_t blk,
+    const advfs_sbm_page_t *pg, bool *ok)
+{
+	const advfs_volume_t *v = &md->dom->vol[i];
+	const uint64_t first = (uint64_t)idx * ADVFS_SBM_BITS;
+	uint32_t w, val, n = 0;
+	struct fix *fix;
+
+	for (w = 0; w < ADVFS_SBM_WORDS; w++) {
+		if (sbm_word(v, md->kind[i], first + (uint64_t)w * 32U,
+		    ADVFS_R32(pg->map[w]), &val))
+			continue;
+		if (++n > SBM_WRONG_MAX)
+			break;
+		if (md->nfix == md->fix_alloc) {
+			fix = realloc(md->fix, (md->fix_alloc + 64U) *
+			    sizeof(*fix));
+			if (fix == NULL) {
+				fprintf(stderr, "not enough memory\n");
+				return ADVFS_E_NOMEM;
+			}
+			md->fix = fix;
+			md->fix_alloc += 64U;
+		}
+		fix = &md->fix[md->nfix++];
+		fix->vol = at;
+		fix->blk = blk;
+		fix->word = w;
+		fix->val = val;
+	}
+	*ok = n <= SBM_WRONG_MAX;
+	return ADVFS_E_OK;
+}
+
+/* Put the words right that can be anything, and the header */
+static void
+sbm_page(struct md *md, uint32_t vol, uint32_t blk, advfs_sbm_page_t *pg)
+{
+	uint32_t i, xor_val = 0;
+	size_t k;
+
+	for (k = 0; k < md->nfix; k++) {
+		if (md->fix[k].vol != vol || md->fix[k].blk != blk)
+			continue;
+		pg->map[md->fix[k].word] = ADVFS_W32(md->fix[k].val);
+		md->nword++;
+	}
+	for (i = 0; i < ADVFS_SBM_WORDS; i++)
+		xor_val ^= pg->map[i];
+	pg->lgSqNm = 0;
+	pg->xor_val = xor_val;
 }
 
 /* The pages of the storage bitmaps, when all other blocks are marked */
-static void
+static int
 mark_sbm(struct md *md)
 {
-	const advfs_volume_t *v;
+	const advfs_volume_t *v, *at;
 	const advfs_run_t *r;
 	advfs_sbm_page_t pg;
 	uint32_t i, j, k;
-	uint64_t first;
+	bool ok;
+	int rc;
 
 	for (i = 0; i < md->dom->nvol; i++) {
 		v = &md->dom->vol[i];
 		for (j = 0; j < v->rsv[ADVFS_RSV_SBM].nrun; j++) {
 			r = &v->rsv[ADVFS_RSV_SBM].run[j];
-			for (k = 0; k < r->cnt && r->blk != ADVFS_XTNT_TERM;
-			    k++) {
-				first = (uint64_t)(r->page + k) *
-				    ADVFS_SBM_BITS;
-				if (first < v->pgs && (advfs_dom_read(md->dom,
-				    r->vd, r->blk + k, &pg) != ADVFS_E_OK ||
-				    sbm_wrong(md->kind[i], v->pgs, first,
-				    &pg) <= SBM_WRONG_MAX))
-					continue;
-				mark(md, r->vd, r->blk + k, 1, K_BAD);
+			at = advfs_dom_vol(md->dom, r->vd);
+			for (k = 0; k < r->cnt && r->blk != ADVFS_XTNT_TERM &&
+			    at != NULL; k++) {
+				if (advfs_dom_read(md->dom, r->vd, r->blk + k,
+				    &pg) != ADVFS_E_OK)
+					continue;	/* reported later */
+				rc = sbm_check(md, i, r->page + k,
+				    (uint32_t)(at - md->dom->vol), r->blk + k,
+				    &pg, &ok);
+				if (rc != ADVFS_E_OK)
+					return rc;
+				if (!ok)
+					mark(md, r->vd, r->blk + k, 1, K_BAD);
 			}
 		}
 	}
+	return ADVFS_E_OK;
 }
 
 /* Whether a file is a symlink as the module writes it: one page with the
@@ -552,7 +636,8 @@ target_ok(const struct md *md, const advfs_file_t *f, uint32_t *vd,
 	uint8_t page[ADVFS_PGSZ];
 	uint32_t i, n;
 
-	if (f->attr.size == 0 || f->attr.size >= TARGET_MAX ||
+	if ((f->attr.mode & 07777U) != 0777U ||
+	    f->attr.size == 0 || f->attr.size >= TARGET_MAX ||
 	    f->map.npages != 1 || !advfs_map_find(&f->map, 0, vd, blk) ||
 	    advfs_dom_read(md->dom, *vd, *blk, page) != ADVFS_E_OK)
 		return false;
@@ -646,6 +731,7 @@ mark_blocks(struct md *md)
 	advfs_jrnl_t j;
 	uint32_t i, k;
 	FILE *null;
+	int rc;
 
 	if (!md->scramble) {
 		null = fopen("/dev/null", "w");
@@ -663,9 +749,9 @@ mark_blocks(struct md *md)
 		advfs_dom_load(md->dom);
 	}
 	mark_all(md);
-	mark_sbm(md);
-	if (md->scramble)
-		return ADVFS_E_OK;
+	rc = mark_sbm(md);
+	if (rc != ADVFS_E_OK || md->scramble)
+		return rc;
 	/* Which pages of the bitmap are bad is all that stays */
 	for (i = 0; i < md->dom->nvol; i++) {
 		for (k = 0; k < md->dom->vol[i].pgs; k++) {
@@ -732,6 +818,8 @@ write_vol(struct md *md, uint32_t i, const char *out)
 			md->nleft++;
 			continue;
 		}
+		if ((kind & K_MASK) == K_SBM)
+			sbm_page(md, i, blk, (void *)page);
 		if (md->scramble)
 			page_scramble(md, v->vd, kind & K_MASK, page);
 		if (write_page(fd, blk, page) != 0)
@@ -844,12 +932,16 @@ advfs_metadump(advfs_dom_t *dom, char *const out[], bool scrambled, FILE *log)
 	if (md.nleft > 0)
 		fprintf(log, "%u blocks of metadata do not look like that, "
 		    "and are left out.\n", md.nleft);
-	if (rc == ADVFS_E_OK && md.nleft + md.nbad > 0)
+	if (md.nword > 0)
+		fprintf(log, "%u words of the storage bitmap do not agree with "
+		    "the blocks in use, and are changed.\n", md.nword);
+	if (rc == ADVFS_E_OK && md.nleft + md.nword + md.nbad > 0)
 		rc = ADVFS_E_CORRUPT;
 out:
 	for (i = 0; md.kind != NULL && i < dom->nvol; i++)
 		free(md.kind[i]);
 	free(md.kind);
+	free(md.fix);
 	advfs_dom_discard(dom);
 	advfs_dom_load(dom);
 	return rc;

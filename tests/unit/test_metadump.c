@@ -58,6 +58,7 @@ enum damage {
 	TWO_VOLUMES,	/* the domain has another volume */
 	LOG_PAGE,	/* one page of the journal has other data */
 	SBM_FREE,	/* the storage bitmap is where a deleted file was */
+	SBM_TEXT,	/* the same, and that has only a few words */
 	TAGS_FREE,	/* and so is the tag directory */
 	LINK_TYPE,	/* /hello.txt has the type of a symlink */
 	RECORDS,	/* records in its mcell have wrong lengths */
@@ -67,7 +68,7 @@ enum damage {
 
 /* A map of the first page of a reserved file leads to old data */
 static int
-old_data(advfs_dom_t *dom, uint32_t cell)
+old_data(advfs_dom_t *dom, uint32_t cell, bool few)
 {
 	const uint32_t blk = dom->vol[0].pgs - 2U;
 	uint8_t buf[ADVFS_PGSZ];
@@ -84,6 +85,10 @@ old_data(advfs_dom_t *dom, uint32_t cell)
 		memset(buf + 8, 0xff, 64);
 	for (rc = 2000; rc < 8000; rc += 100)
 		buf[rc] = 'x';
+	if (few) {
+		memset(buf, 0, sizeof(buf));
+		memcpy(buf, SECRET, sizeof(SECRET));
+	}
 	rc = advfs_dom_write(dom, 1, blk, buf);
 	if (rc == ADVFS_E_OK)
 		rc = advfs_rsv_read(dom, 1, ADVFS_RSV_RBMT, 0, buf);
@@ -165,9 +170,11 @@ make_damage(advfs_dom_t *dom, enum damage what)
 	int rc;
 
 	if (what == SBM_FREE)
-		return old_data(dom, ADVFS_RSV_SBM);
+		return old_data(dom, ADVFS_RSV_SBM, false);
+	if (what == SBM_TEXT)
+		return old_data(dom, ADVFS_RSV_SBM, true);
 	if (what == TAGS_FREE)
-		return old_data(dom, ADVFS_RSV_TAGDIR);
+		return old_data(dom, ADVFS_RSV_TAGDIR, false);
 	if (what == LINK_TYPE || what == RECORDS)
 		return change_file(dom, what);
 	if (what == LOG_PAGE) {
@@ -296,6 +303,13 @@ main(void)
 	CHECK(sh(DB "b metadump f1") == 1 && strstr(out, "left out") != NULL);
 	CHECK(sh(DB "b metadump -n g1") == 1 &&
 	    strstr(out, "left out") != NULL);
+	CHECK(sh("cp a b") == 0 && damage(SBM_TEXT) == ADVFS_E_OK);
+	CHECK(sh(DB "b metadump f5") == 1 && strstr(out, "changed") != NULL);
+	CHECK(sh(DB "b metadump -n g5") == 1 &&
+	    strstr(out, "changed") != NULL);
+	/* No four bytes of it */
+	CHECK(sh("grep -a 'what\\|t is\\| in \\|file' f5") == 1);
+	CHECK(sh("grep -a 'what\\| in a\\|a file' g5") == 1);
 	CHECK(sh("cp a b") == 0 && damage(TAGS_FREE) == ADVFS_E_OK);
 	CHECK(sh(DB "b metadump f2") == 1 && strstr(out, "left out") != NULL);
 	CHECK(sh(DB "b metadump -n g2") == 1 &&
