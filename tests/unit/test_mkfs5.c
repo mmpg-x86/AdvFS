@@ -3029,6 +3029,273 @@ files_test(void)
 	free(bad);
 }
 
+/* ------------------------------------------------------------------ */
+/* Quotas                                                             */
+/* ------------------------------------------------------------------ */
+
+/* Blocks from new on */
+#define B_USERS		0U	/* three */
+#define B_GROUPS	3U
+/* Cells in block 2 of the cell file */
+#define C_USERS		2U
+#define C_GROUPS	3U
+#define C_OWNED		4U	/* three files without contents */
+
+static uint32_t person;		/* has two files */
+#define LAST_ID		(UINT32_MAX - 1U)	/* has one */
+
+static void
+quota_block(uint32_t b, uint64_t num, uint64_t id, uint64_t nfile,
+    uint64_t nblks)
+{
+	const uint32_t per = advfs5_per_blk(bs, sizeof(advfs5_quota_t));
+	advfs5_quota_t *q = init(ADVFS5_BLK_QUOTA, 1, num, REUSE, id / per);
+
+	q += id % per;
+	q->files = ADVFS_W64(nfile);
+	q->blks = ADVFS_W64(nblks);
+	if (id == 0) {
+		q->files_until = ADVFS_W64(1111ULL);
+		q->blks_until = ADVFS_W64(2222ULL);
+	} else {
+		q->files_soft = q->blks_soft = ADVFS_W64(1ULL);
+		q->files_hard = q->blks_hard = ADVFS_W64(9ULL);
+		q->files_until = nfile > 1U ? ADVFS_W64(3333ULL) : 0;
+	}
+	put(new + b, q - id % per);
+}
+
+/* The files with the use of users and groups, and some files that they own */
+static void
+make_quotas(void)
+{
+	static const char *const name[3] = { "a", "b", "c" };
+	const uint32_t per = advfs5_per_blk(bs, sizeof(advfs5_quota_t));
+	const uint64_t last = LAST_ID / per;
+	advfs5_cell_t *c;
+	advfs5_filenum_t *n;
+	advfs5_fileset_t *s;
+	advfs5_extent_t *e;
+	advfs5_file_t *f;
+	uint32_t i;
+
+	person = 2U * per + 5U;
+	quota_block(B_USERS, ADVFS5_FILE_USRQUOTA, 0, 1, 1);
+	quota_block(B_USERS + 1U, ADVFS5_FILE_USRQUOTA, person, 2, 0);
+	quota_block(B_USERS + 2U, ADVFS5_FILE_USRQUOTA, LAST_ID, 1, 0);
+	quota_block(B_GROUPS, ADVFS5_FILE_GRPQUOTA, 0, 4, 1);
+	set_bits(new, 4, true, 0);
+
+	c = get(cells + 2U);
+	f = file(&c[C_USERS], ADVFS5_FILE_USRQUOTA, ADVFS5_FT_REG,
+	    (last + 1U) * bs);
+	f->extents = ADVFS_W64(5ULL);
+	f->blks = ADVFS_W64(3ULL);
+	e = rec(&c[C_USERS], ADVFS5_CR_EXTENTS, 6U * sizeof(*e));
+	e[0].at = ADVFS_W64(advfs5_addr(1, new + B_USERS));
+	e[1].off = ADVFS_W64(1ULL);
+	e[1].at = ADVFS_W64((uint64_t)ADVFS5_EXT_HOLE);
+	e[2].off = ADVFS_W64(2ULL);
+	e[2].at = ADVFS_W64(advfs5_addr(1, new + B_USERS + 1U));
+	e[3].off = ADVFS_W64(3ULL);
+	e[3].at = ADVFS_W64((uint64_t)ADVFS5_EXT_HOLE);
+	e[4].off = ADVFS_W64(last);
+	e[4].at = ADVFS_W64(advfs5_addr(1, new + B_USERS + 2U));
+	e[5].off = ADVFS_W64(last + 1U);
+	f = file(&c[C_GROUPS], ADVFS5_FILE_GRPQUOTA, ADVFS5_FT_REG, bs);
+	f->extents = f->blks = ADVFS_W64(1ULL);
+	e = rec(&c[C_GROUPS], ADVFS5_CR_EXTENTS, 2U * sizeof(*e));
+	e[0].at = ADVFS_W64(advfs5_addr(1, new + B_GROUPS));
+	e[1].off = ADVFS_W64(1ULL);
+	for (i = 0; i < 3U; i++) {
+		f = file(&c[C_OWNED + i], ADVFS5_FILE_FIRST + i, ADVFS5_FT_REG,
+		    0);
+		f->uid = ADVFS_W32(i < 2U ? person : LAST_ID);
+	}
+	s = find(&c[C_FSET], ADVFS5_CR_FILESET);
+	s->files = ADVFS_W64(4ULL);
+	s->flags = ADVFS_W32(ADVFS5_FSET_USRQUOTA | ADVFS5_FSET_GRPQUOTA);
+	put(cells + 2U, c);
+
+	n = get(files + 1U);
+	for (i = 0; i < 5U; i++) {
+		const uint32_t num = i < 2U ? ADVFS5_FILE_USRQUOTA + i :
+		    ADVFS5_FILE_FIRST + i - 2U;
+
+		n[num].cell = ADVFS_W64(advfs5_cell_addr(1, 2, C_USERS + i));
+		n[num].reuse = ADVFS_W32(REUSE);
+	}
+	put(files + 1U, n);
+	for (i = 0; i < 3U; i++)
+		add_name(root, name[i], ADVFS5_FILE_FIRST + i, REUSE,
+		    ADVFS5_FT_REG);
+}
+
+/* The entry of an id, and in *p what put() needs */
+static advfs5_quota_t *
+quota_of(uint32_t b, uint32_t id, advfs5_quota_t **p)
+{
+	*p = get(new + b);
+	return *p + id % advfs5_per_blk(bs, sizeof(**p));
+}
+
+static void
+spoil_quotas(void)
+{
+	advfs5_quota_t *p, *q = quota_of(B_USERS, 0, &p);
+
+	q[0].blks = ADVFS_W64(7ULL);
+	q[1].files = ADVFS_W64(1ULL);	/* has nothing */
+	q[1].files_until = ADVFS_W64(4444ULL);
+	put(new + B_USERS, p);
+	q = quota_of(B_USERS + 1U, person, &p);
+	q->files = 0;
+	put(new + B_USERS + 1U, p);
+	q = quota_of(B_USERS + 2U, LAST_ID, &p);
+	q->files = ADVFS_W64(5ULL);
+	q->files_until = ADVFS_W64(4444ULL);
+	put(new + B_USERS + 2U, p);
+	q = quota_of(B_GROUPS, 0, &p);
+	q->files = ADVFS_W64(3ULL);
+	put(new + B_GROUPS, p);
+}
+
+/* A user without a place in the quota */
+static void
+no_entry(void)
+{
+	IN_CELL(C_OWNED, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->uid = ADVFS_W32(person + advfs5_per_blk(bs,
+	    sizeof(advfs5_quota_t))));
+}
+
+static void
+no_quota_file(void)
+{
+	advfs5_filenum_t *n = get(files + 1U);
+	advfs5_cell_t *c;
+
+	n[ADVFS5_FILE_GRPQUOTA].cell = 0;
+	put(files + 1U, n);
+	c = get(cells + 2U);
+	memset(&c[C_GROUPS], 0, sizeof(*c));
+	put(cells + 2U, c);
+	set_bits(new + B_GROUPS, 1, false, 0);
+}
+
+static void
+quotas(void)
+{
+	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
+	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);
+	const advfs5_fileset_t *s;
+	advfs5_quota_t *p, *q;
+	char cmd[1024], text[128];
+	uint32_t i, k;
+	int rc;
+
+	CHECK(mem != NULL && bad != NULL);
+	if (mem == NULL || bad == NULL)
+		return;
+	make_quotas();
+	good(__LINE__);
+	keep(mem, false);
+
+	spoil_quotas();
+	keep(bad, false);
+	refused(__LINE__, "-n", 4, "NOT CLEAN: 5 errors, 0 leaks; \"fsck_advfs "
+	    "-p\" repairs that\n", bad);
+	snprintf(text, sizeof(text), "fileset 1: user %u has 2 files with 0 "
+	    "blocks, and not 0 with 0 as in the quotas\n", person);
+	CHECK(strstr(out, text) != NULL);
+	CHECK(strstr(out, "group 0 has 4 files with 1 blocks, and not 3 with 1 "
+	    "as") != NULL);
+	CHECK(strstr(out, "user 1 has 0 files with 0 blocks, and not 1 with 0 "
+	    "as") != NULL);
+	CHECK(run(ADVFSDB_PATH, "", "verify") == 1);
+	FSCK("-p", 1, "The use of 5 users and groups was corrected in the "
+	    "quotas.\nCLEAN: repaired\n");
+	CHECK(strstr(out, "files and folders") == NULL &&
+	    strstr(out, "bitmap") == NULL);
+	good(__LINE__);
+	/* Limits and grace times are as they were, or ended */
+	q = quota_of(B_USERS, 0, &p);
+	CHECK(ADVFS_R64(q->files_until) == 1111U &&
+	    ADVFS_R64(q->blks_until) == 2222U && q[1].files_until == 0);
+	q = quota_of(B_USERS + 1U, person, &p);
+	CHECK(ADVFS_R64(q->files) == 2U && ADVFS_R64(q->files_until) == 3333U &&
+	    ADVFS_R64(q->files_soft) == 1U && ADVFS_R64(q->blks_hard) == 9U);
+	q = quota_of(B_USERS + 2U, LAST_ID, &p);
+	CHECK(q->files_until == 0 && ADVFS_R64(q->files_hard) == 9U);
+	keep(mem, true);
+
+	/* What quotas say that are off does not matter */
+	spoil_quotas();
+	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t, r->flags = 0);
+	good(__LINE__);
+	no_quota_file();
+	good(__LINE__);
+	keep(mem, true);
+
+	/* With nothing to correct, only the mark goes */
+	for (i = 0; i < 2U; i++) {
+		if (i == 0)
+			no_entry();
+		else
+			no_quota_file();
+		keep(bad, false);
+		refused(__LINE__, "-p", 4, i == 0 ? "fileset 1: 1 users have "
+		    "files and no place in the quotas" : "the quotas for groups "
+		    "are on, but file 4 does not exist\n", bad);
+		CHECK(strstr(out, "\"fsck_advfs -y\" repairs that") != NULL);
+		FSCK("-y", 1, "Quotas were turned off.");
+		good(__LINE__);
+		s = find((advfs5_cell_t *)get(cells + 2U) + C_FSET,
+		    ADVFS5_CR_FILESET);
+		CHECK(ADVFS_R32(s->flags) == (i == 0 ? ADVFS5_FSET_GRPQUOTA :
+		    ADVFS5_FSET_USRQUOTA));
+		keep(mem, true);
+	}
+
+	/* The use follows what is repaired in the files */
+	IN_CELL(C_ROOT, ADVFS5_CR_FILE, advfs5_file_t, r->blks = 0);
+	FSCK("-y", 1, "1 errors in files and folders were repaired.\nCLEAN");
+	keep(mem, true);
+
+	/* A damaged block: nothing is said about its entries */
+	spoil_quotas();
+	CHECK(pwrite(fd, "x", 1, (off_t)((new + B_USERS) * bs + bs / 2U)) == 1);
+	keep(bad, false);
+	refused(__LINE__, "-y", 4, "NOT CLEAN: 4 errors", bad);
+	CHECK(strstr(out, "no place") == NULL);
+	keep(mem, true);
+
+	IN_CELL(C_GROUPS, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->mode = ADVFS_W16((uint16_t)(ADVFS5_FT_DIR << ADVFS5_FT_SHIFT)));
+	FSCK("-n", 4, "a quota that is not a regular file");
+	keep(mem, true);
+
+	/* A power cut at each write */
+	for (k = 1; k < 200U; k++) {
+		spoil_quotas();
+		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
+		    FAULT_PATH, k, FSCK_PATH);
+		rc = run(cmd, "-p", "");
+		CHECK(rc == 99 || rc == 1);
+		CHECK(check() == ADVFS_E_OK && res.nerr == 0 &&
+		    res.nfix == res.nuse && res.nfix <= 5U);
+		if (rc == 1)
+			break;
+		CHECK(run(FSCK_PATH, "-p", "") <= 1);
+		good(__LINE__);
+		keep(mem, true);
+	}
+	CHECK(k > 5U && k < 200U);
+	good(__LINE__);
+	free(mem);
+	free(bad);
+}
+
 static void
 lost_log(void)
 {
@@ -3825,6 +4092,10 @@ main(void)
 		leaked();
 		spoil(ADVFS5_HDR_POS);
 		CHECK(lost_writes(__LINE__, "-y", "ORDER", "", -1) > 8U);
+	}
+	for (i = 0; i < 3U; i++) {
+		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
+		quotas();
 	}
 	for (i = 0; i < 3U; i++)
 		two_volumes(kib[i]);

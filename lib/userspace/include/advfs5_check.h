@@ -24,6 +24,8 @@ typedef struct advfs5_check_res {
 	uint64_t	 nmend;		/* those of nfix in files and folders,
 					 * and not in the fixed cells, bitmap or
 					 * summary */
+	uint64_t	 nuse;		/* those of nfix in the use of a user or
+					 * group in the quotas */
 	uint64_t	 nleak;		/* areas in use that nothing owns */
 	uint64_t	 nold;		/* sums of the free space that are only
 					 * hints, and wrong */
@@ -34,6 +36,7 @@ typedef struct advfs5_check_res {
 	bool		 cut;		/* cut_log of volume 1 was set, and the
 					 * log is damaged: only a part of it was
 					 * replayed.  Not in nerr. */
+	bool		 quota_off;	/* one of nmend turns quotas off */
 	uint64_t	 newest;	/* number of a segment in a block */
 	bool		 missing;	/* not all volumes were given */
 	bool		 newer;		/* has something that is not known here,
@@ -43,8 +46,8 @@ typedef struct advfs5_check_res {
 /*
  * Check the ndev volumes at dev, which were opened.  Only reads.  Each error is
  * a line in out, which starts with [ERR], [LEAK] or [OLD].  Without another
- * result than ADVFS_E_OK all has been looked at.  The contents of quota files
- * are not compared with the use.
+ * result than ADVFS_E_OK all has been looked at, but for
+ * the use in the quotas of projects.
  */
 int advfs5_check(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
     advfs5_check_res_t *res);

@@ -6,7 +6,8 @@
  * The check is made on what the log says after its replay in memory.  Only if
  * nothing is wrong with that, the log is replayed to the disk, and the copies
  * of the header are made equal to it.  A writable mount does both, too.  Then
- * leaks are freed and the sums of the free space corrected, through the log.
+ * leaks are freed and the sums of the free space and the use in the quotas
+ * corrected, through the log.
  * That is certain, as the check knows the owner of each block then.  -y also
  * writes a damaged header again, from its newest copy, if the check finds
  * nothing wrong with that one, and fixed cells from a copy that is older.  In the
@@ -324,7 +325,13 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 	if (r.nmend > 0)
 		printf("%" PRIu64 " errors in files and folders were "
 		    "repaired.\n", r.nmend);
-	if (r.nfix - r.nmend > cells)
+	if (r.quota_off)
+		printf("Quotas were turned off.  Turn them on again: that "
+		    "counts the files.\n");
+	if (r.nuse > 0)
+		printf("The use of %" PRIu64 " users and groups was corrected "
+		    "in the quotas.\n", r.nuse);
+	if (r.nfix - r.nmend - r.nuse > cells)
 		printf("The bitmap or its summary was repaired.\n");
 	if (r.nleak > 0)
 		printf("Freed %" PRIu64 " areas that nothing used.\n",

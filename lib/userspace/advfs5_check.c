@@ -39,6 +39,10 @@ struct file {
 	bool		 named;		/* a folder: there is one name */
 	bool		 work;		/* it is in the list to be deleted */
 	uint64_t	 cell;		/* address of the first one */
+	/* Whose it is, for the quotas */
+	bool		 counted;
+	uint32_t	 uid, gid;
+	uint64_t	 blks;
 	/* For a folder */
 	uint64_t	 up;		/* what ".." says, or 0 */
 	uint32_t	 up_reuse;
@@ -60,6 +64,8 @@ struct fileset {
 	struct file	*file;
 	uint64_t	 nfile;
 	uint64_t	 blks, count;
+	uint32_t	 flags;		/* ADVFS5_FSET_ */
+	uint32_t	 off;		/* quotas to turn off */
 	const char	*who;
 };
 
@@ -809,6 +815,8 @@ count_file(struct check *ck, struct fileset *s, uint64_t num, uint8_t type,
 	/* Quotas are not files of anybody */
 	if (num != ADVFS5_FILE_ROOT && num < ADVFS5_FILE_FIRST)
 		return;
+	s->file[num].counted = true;
+	s->file[num].blks = blks;
 	s->count++;
 	s->blks += blks;
 	if (type == ADVFS5_FT_REG)
@@ -852,6 +860,8 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 	file->nlink = ADVFS_R32(f->nlink);
 	file->parent = ADVFS_R64(f->parent);
 	file->parent_reuse = ADVFS_R32(f->parent_reuse);
+	file->uid = ADVFS_R32(f->uid);
+	file->gid = ADVFS_R32(f->gid);
 
 	ok = fine(ck, advfs5_fs_map(&ck->fs, &c, &map), who);
 	n = mark_map(ck, &map, who);
@@ -871,6 +881,9 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 		patch64(ck, addr, FIELD(size), data);
 		size = data;
 	}
+	if (num >= ADVFS5_FILE_USRQUOTA && num <= ADVFS5_FILE_PRJQUOTA &&
+	    file->type != ADVFS5_FT_REG)
+		err(ck, "%s: a quota that is not a regular file", who);
 	/* Its blocks can be gone already if it is being deleted */
 	if (file->type == ADVFS5_FT_LNK && file->nlink > 0 && (size == 0 ||
 	    size > ADVFS5_DATA_MAX || (ok && data == 0 && map.n == 0)))
@@ -1283,11 +1296,164 @@ check_links(struct check *ck, struct fileset *s)
 	}
 }
 
-/* Blocks with the use of users, groups or projects.  Many can be missing. */
-static void
-check_quota(struct check *ck, const struct fileset *s, uint64_t num,
-    uint64_t addr)
+/* ------------------------------------------------------------------ */
+/* Quotas                                                             */
+/* ------------------------------------------------------------------ */
+
+/* What the files of a user or group add up to */
+struct use {
+	uint32_t	 id;
+	bool		 seen;		/* the quota has a place for it */
+	uint64_t	 files, blks;
+};
+
+struct uses {
+	struct use	*u;		/* sorted */
+	size_t		 n;
+	const char	*kind;
+};
+
+static int
+use_cmp(const void *pa, const void *pb)
 {
+	const struct use *a = pa, *b = pb;
+
+	return a->id < b->id ? -1 : a->id > b->id;
+}
+
+/* The same files are counted for the sums of the fileset */
+static bool
+count_uses(const struct fileset *s, bool group, struct uses *l)
+{
+	const struct file *f;
+	size_t n = 0, k = 0;
+	uint64_t i;
+
+	l->kind = group ? "group" : "user";
+	l->n = 0;
+	l->u = calloc((size_t)s->count + 1U, sizeof(*l->u));
+	if (l->u == NULL)
+		return false;
+	for (i = 0; i < s->nfile; i++) {
+		f = &s->file[i];
+		if (!f->counted)
+			continue;
+		l->u[n].id = group ? f->gid : f->uid;
+		l->u[n].files = 1;
+		l->u[n++].blks = f->blks;
+	}
+	if (n == 0)
+		return true;
+	qsort(l->u, n, sizeof(*l->u), use_cmp);
+	for (i = 1; i < n; i++) {
+		if (l->u[i].id != l->u[k].id) {
+			l->u[++k] = l->u[i];
+			continue;
+		}
+		l->u[k].files++;
+		l->u[k].blks += l->u[i].blks;
+	}
+	l->n = k + 1U;
+	return true;
+}
+
+/* The first one that is not below id */
+static struct use *
+find_use(const struct uses *l, uint64_t id)
+{
+	size_t lo = 0, hi = l->n, mid;
+
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2U;
+		if (l->u[mid].id < id)
+			lo = mid + 1U;
+		else
+			hi = mid;
+	}
+	return l->u + lo;
+}
+
+/* Set the use.  The limits stay, but the grace time ends if there is no more
+ * than the soft limit.  If it has to start, the next change does that. */
+static void
+patch_use(struct check *ck, uint64_t addr, uint32_t off,
+    const advfs5_quota_t *q, const struct use *u)
+{
+	const uint64_t blks = ADVFS_W64(u->blks), files = ADVFS_W64(u->files);
+	const uint64_t never = 0;
+
+	patch(ck, addr, off + (uint32_t)offsetof(advfs5_quota_t, blks), &blks,
+	    sizeof(blks), 0);
+	patch(ck, addr, off + (uint32_t)offsetof(advfs5_quota_t, files), &files,
+	    sizeof(files), 0);
+	if (u->id == 0)		/* these are not ends, but lengths */
+		return;
+	if (u->blks <= ADVFS_R64(q->blks_soft))
+		patch(ck, addr, off + (uint32_t)offsetof(advfs5_quota_t,
+		    blks_until), &never, sizeof(never), 0);
+	if (u->files <= ADVFS_R64(q->files_soft))
+		patch(ck, addr, off + (uint32_t)offsetof(advfs5_quota_t,
+		    files_until), &never, sizeof(never), 0);
+}
+
+/* Block pos of a quota is in ck->buf, if it is good */
+static void
+compare_uses(struct check *ck, const struct fileset *s, struct uses *l,
+    uint64_t pos, uint64_t addr, bool good)
+{
+	const uint32_t per = advfs5_per_blk(ck->fs.blk_size,
+	    sizeof(advfs5_quota_t));
+	const advfs5_quota_t *q = (const void *)(ck->buf +
+	    sizeof(advfs5_blk_t));
+	struct use none, *u;
+	uint64_t id;
+	uint32_t i;
+
+	if (pos > UINT32_MAX / per)
+		return;
+	u = find_use(l, pos * per);
+	for (i = 0; i < per && pos * per + i <= UINT32_MAX; i++) {
+		id = pos * per + i;
+		memset(&none, 0, sizeof(none));
+		none.id = (uint32_t)id;
+		if (u < l->u + l->n && u->id == id) {
+			none = *u;
+			u++->seen = true;
+		}
+		if (!good || (ADVFS_R64(q[i].blks) == none.blks &&
+		    ADVFS_R64(q[i].files) == none.files))
+			continue;
+		fixable(ck, "%s: %s %" PRIu64 " has %" PRIu64 " files with %"
+		    PRIu64 " blocks, and not %" PRIu64 " with %" PRIu64
+		    " as in the quotas", s->who, l->kind, id, none.files,
+		    none.blks, ADVFS_R64(q[i].files), ADVFS_R64(q[i].blks));
+		ck->res->nuse++;
+		patch_use(ck, addr, (uint32_t)(sizeof(advfs5_blk_t) + i *
+		    sizeof(*q)), &q[i], &none);
+	}
+}
+
+/* A place in the quota that is not there cannot be made here.  Without the mark
+ * of the fileset nobody trusts the quota, and turning it on counts again. */
+static void
+quota_off(struct check *ck, struct fileset *s, uint32_t flag)
+{
+	s->off |= flag;
+	ck->res->quota_off = true;
+}
+
+/* Blocks with the use of users, groups or projects.  Many can be missing.  What
+ * they say only counts with the mark of the fileset. */
+static void
+check_quota(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
+{
+	const uint32_t flag = ADVFS5_FSET_USRQUOTA << (num -
+	    ADVFS5_FILE_USRQUOTA);
+	const bool compare = (s->flags & flag) && !ck->res->missing &&
+	    !ck->res->newer && num != ADVFS5_FILE_PRJQUOTA;
+	struct uses l = { .u = NULL };
+	uint64_t missing = 0, first = 0;
+	bool good, all;
 	struct advfs5_blk_owner owner = {
 		.magic = ADVFS5_BLK_QUOTA, .fileset = s->num, .file = num,
 		.reuse = s->file[num].reuse,
@@ -1302,19 +1468,59 @@ check_quota(struct check *ck, const struct fileset *s, uint64_t num,
 
 	if (advfs5_fs_cell(&ck->fs, addr, &cell, &c) != ADVFS_E_OK)
 		return;
-	if (advfs5_fs_map(&ck->fs, &c, &map) == ADVFS_E_OK) {
+	if (compare && !count_uses(s, num == ADVFS5_FILE_GRPQUOTA, &l)) {
+		ck->rc = ADVFS_E_NOMEM;
+		return;
+	}
+	all = advfs5_fs_map(&ck->fs, &c, &map) == ADVFS_E_OK;
+	if (all) {
 		for (i = 0; i < map.n; i++) {
 			for (k = 0; map.x[i].vd != 0 && k < map.x[i].len;
 			    k++) {
 				owner.pos = map.x[i].off + k;
-				if (!fine(ck, advfs5_fs_block(&ck->fs, &map,
-				    &owner, ck->buf), "quotas") &&
-				    ck->fs.vol[map.x[i].vd] == NULL)
+				good = fine(ck, advfs5_fs_block(&ck->fs, &map,
+				    &owner, ck->buf), "quotas");
+				if (!good && ck->fs.vol[map.x[i].vd] == NULL)
 					break;
+				if (compare)
+					compare_uses(ck, s, &l, owner.pos,
+					    blk_addr(&map, owner.pos), good);
 			}
 		}
 	}
 	advfs5_map_free(&map);
+	for (i = 0; all && i < l.n; i++) {
+		if (!l.u[i].seen && missing++ == 0)
+			first = l.u[i].id;
+	}
+	if (missing > 0) {
+		mend(ck, "%s: %" PRIu64 " %ss have files and no place in the "
+		    "quotas, the first is %" PRIu64, s->who, missing, l.kind,
+		    first);
+		quota_off(ck, s, flag);
+	}
+	free(l.u);
+}
+
+/* Quotas that are on, but have no file */
+static void
+check_no_quota(struct check *ck, struct fileset *s)
+{
+	uint64_t num;
+	uint32_t flag = ADVFS5_FSET_USRQUOTA;
+
+	if (ck->res->missing)
+		return;
+	for (num = ADVFS5_FILE_USRQUOTA; num <= ADVFS5_FILE_GRPQUOTA; num++) {
+		if ((s->flags & flag) && (num >= s->nfile ||
+		    !s->file[num].used)) {
+			mend(ck, "%s: the quotas for %ss are on, but file %"
+			    PRIu64 " does not exist", s->who, num ==
+			    ADVFS5_FILE_USRQUOTA ? "user" : "group", num);
+			quota_off(ck, s, flag);
+		}
+		flag <<= 1;
+	}
 }
 
 /* Read all entries of a file directory.  Gives the addresses and counters. */
@@ -1401,6 +1607,7 @@ check_files(struct check *ck, struct fileset *s, const advfs5_filenum_t *e)
 		    i <= ADVFS5_FILE_PRJQUOTA)
 			check_quota(ck, s, i, ADVFS_R64(e[i].cell));
 	}
+	check_no_quota(ck, s);
 	if (s->nfile <= ADVFS5_FILE_ROOT || root->type != ADVFS5_FT_DIR)
 		err(ck, "%s: there is no root folder", s->who);
 	check_dots(ck, s);
@@ -1420,6 +1627,7 @@ check_fileset(struct check *ck, uint64_t num, const advfs5_filenum_t *entry)
 	};
 	const advfs5_fileset_t *rec;
 	uint64_t sums[2], i;
+	uint32_t flags;
 	advfs5_filenum_t *e;
 	struct fileset s;
 	advfs5_map_t map;
@@ -1444,8 +1652,15 @@ check_fileset(struct check *ck, uint64_t num, const advfs5_filenum_t *entry)
 		ck->rc = ADVFS_E_NOMEM;
 		goto out;
 	}
-	check_files(ck, &s, e);
 	rec = advfs5_cellrec_find(&c, ADVFS5_CR_FILESET);
+	if (rec != NULL)
+		s.flags = ADVFS_R32(rec->flags);
+	check_files(ck, &s, e);
+	if (s.off != 0) {
+		flags = ADVFS_W32(s.flags & ~s.off);
+		patch_cell(ck, ADVFS_R64(entry->cell), (size_t)((const uint8_t *)
+		    &rec->flags - (const uint8_t *)&c), &flags, sizeof(flags));
+	}
 	if (rec != NULL && !ck->res->missing && !ck->res->newer &&
 	    (ADVFS_R64(rec->files) != s.count ||
 	    ADVFS_R64(rec->blks) != s.blks)) {
@@ -2363,7 +2578,8 @@ check_all(struct check *ck, uint8_t *fixed[])
 	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
 		if (ck->fix != NULL && ck->rc == ADVFS_E_OK &&
 		    ck->res->nerr == 0 && !ck->res->missing &&
-		    !ck->res->newer && ck->res->nfix - ck->res->nmend +
+		    !ck->res->newer && ck->res->nfix - ck->res->nmend -
+		    ck->res->nuse +
 		    ck->res->nleak + ck->res->nold > 0 && fixed[vd] != NULL)
 			fix_space(ck, vd, &bitmap[vd], &sum[vd]);
 		advfs5_map_free(&bitmap[vd]);
