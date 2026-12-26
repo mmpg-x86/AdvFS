@@ -1161,13 +1161,15 @@ static int v5_punch_blks(struct punch *a)
 		a->off = a->next;
 		cond_resched();
 	}
-	while (!err && !a->keep && last_is_hole(a->inode)) {
-		if (!a->always && fatal_signal_pending(current))
-			return -EINTR;
-		err = advfs_v5_run(a->inode->i_sb, last_holes_txn, punch_done, a);
+	if (err || a->keep)
+		return err;
+	/* The holes are there already. The tree only gets smaller, and if that does not
+	 * work now, a later one does it. */
+	while (last_is_hole(a->inode) && (a->always ||
+	    !fatal_signal_pending(current)) &&
+	    !advfs_v5_run(a->inode->i_sb, last_holes_txn, punch_done, a))
 		cond_resched();
-	}
-	return err;
+	return 0;
 }
 
 /* The blocks stay */
