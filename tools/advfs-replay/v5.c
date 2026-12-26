@@ -78,7 +78,14 @@ v5_run(char *const *paths, uint32_t n, enum command what, bool dry)
 		else if (rc == ADVFS_E_OK && v[nopen].in_use)
 			printf("%s: the volume is in use: what is reported "
 			    "can be wrong.\n", paths[nopen]);
-		if (rc == ADVFS_E_OK && !advfs5_hdrs_same(&v[nopen].hdrs))
+		if (rc == ADVFS_E_OK && v[nopen].hdrs.lost)
+			printf("%s: the header is damaged, and the volume "
+			    "cannot be mounted%s\n", paths[nopen],
+			    advfs5_vol_lost(&v[nopen]) ? "; if nothing "
+			    "else is wrong, \"fsck_advfs -y\" writes it again" :
+			    "");
+		else if (rc == ADVFS_E_OK &&
+		    !advfs5_hdrs_same(&v[nopen].hdrs))
 			printf("%s: the header and its copies are not the "
 			    "same; advfsdb header shows them\n",
 			    paths[nopen]);

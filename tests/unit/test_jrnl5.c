@@ -291,6 +291,15 @@ replays(void)
 	put(fd[0], ADVFS_R64(h.far_pos), &h, sizeof(h));
 	TOOL("$replay $one scan", 0, "");
 	CHECK(strstr(out, "copies") == NULL);
+	/* A clean log does not mean that all is well */
+	TOOL("$replay $one replay", 0, "log is clean");
+	put(fd[0], ADVFS5_HDR_POS, zero, 512);
+	TOOL("$replay $one replay", 0, "the header is damaged, and the volume "
+	    "cannot be mounted");
+	CHECK(strstr(out, "log is clean") != NULL);
+	/* The metadata that the copy leads to is not there */
+	CHECK(strstr(out, "fsck_advfs -y") == NULL);
+	put_hdr(1);
 	h.generation = ADVFS_W64(ADVFS_R64(h.generation) - 1U);
 	advfs5_hdr_seal(&h);
 	put(fd[0], ADVFS_R64(h.far_pos), &h, sizeof(h));

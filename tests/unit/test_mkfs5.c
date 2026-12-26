@@ -2870,6 +2870,8 @@ hdr_copies(void)
 	put_hdr_at(&h, ADVFS5_HDR_NEAR_POS);
 	spoil(ADVFS5_HDR_POS);
 	FSCK("-n", 4, "\"fsck_advfs -y\" writes the header again");
+	CHECK(run(REPLAY_PATH, "", "replay") == 0);
+	CHECK(strstr(out, "\"fsck_advfs -y\" writes it again") != NULL);
 	FSCK("-y", 1, "CLEAN: repaired\n");
 	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK &&
 	    v.h->far_pos == 0 && !v.hdrs.lost && advfs5_hdrs_same(&v.hdrs));
