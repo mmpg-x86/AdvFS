@@ -969,6 +969,25 @@ advfs5_jrnl_size(uint64_t bytes, uint32_t blk_size)
 }
 
 int
+advfs5_jrnl_fill(const advfs5_dev_t *v)
+{
+	const uint64_t start = log_pos(v);
+	const uint64_t len = ADVFS_R64(v->h->log_blk_cnt) * v->blk_size;
+	const size_t part = 1U << 20;
+	uint8_t *mem = calloc(1, part);
+	uint64_t at;
+	int rc = ADVFS_E_OK;
+
+	if (mem == NULL)
+		return ADVFS_E_NOMEM;
+	for (at = 0; at < len && rc == ADVFS_E_OK; at += part)
+		rc = advfs5_vol_write(v, start + at, mem,
+		    len - at < part ? (size_t)(len - at) : part);
+	free(mem);
+	return rc;
+}
+
+int
 advfs5_jrnl_format(const advfs5_dev_t *v)
 {
 	struct advfs5_run_seg seg[2U * ADVFS5_LOG_MAX_FLIGHT];

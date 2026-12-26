@@ -20,6 +20,7 @@ struct v5 {
 	uint32_t	 blk_size;
 	uint32_t	 sector;	/* of the device, 0: not known */
 	bool		 keep;		/* do not discard the device */
+	bool		 sparse;	/* do not write the whole log */
 	/* From v5_plan(), in blocks */
 	uint64_t	 nblk;
 	uint32_t	 align;		/* bytes */

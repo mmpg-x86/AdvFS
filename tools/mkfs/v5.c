@@ -627,6 +627,7 @@ write_all(struct make *mk, uint8_t *area)
 	    !write_dir(mk, mk->m->files, ADVFS5_DIRECTORY_FILE(FSET), REUSE,
 	    ADVFS5_FILE_ROOT, CELL_ROOT) || !write_root(mk) ||
 	    !write_bitmap(mk, area) || !write_summary(mk) ||
+	    (!mk->m->sparse && advfs5_jrnl_fill(&mk->v) != ADVFS_E_OK) ||
 	    advfs5_jrnl_format(&mk->v) != ADVFS_E_OK ||
 	    advfs5_vol_flush(&mk->v) != ADVFS_E_OK) {
 		fprintf(stderr, "mkfs_advfs: %s: writing failed\n",

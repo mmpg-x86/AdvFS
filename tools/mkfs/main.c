@@ -1478,7 +1478,9 @@ usage(void)
 	    "     -b  block size, 4k (the default), 16k or 64k\n"
 	    "     -l  size of the log, up to 256m and a quarter of the volume\n"
 	    "     -d  name of the file system\n"
-	    "     -K  do not discard the device first\n");
+	    "     -K  do not discard the device first\n"
+	    "     -S  do not write the whole log.  For images that stay "
+	    "small\n");
 	return 1;
 }
 
@@ -1552,7 +1554,7 @@ main(int argc, char *argv[])
 	int         opt;
 	int         rc = 0;
 	bool        is_blk, created, force = false;
-	bool        v5 = false, keep = false;
+	bool        v5 = false, keep = false, sparse = false;
 	struct v5   m;
 	uint8_t     sb[ADVFS_PGSZ];
 	advfs_io_ops_t  io;
@@ -1566,7 +1568,7 @@ main(int argc, char *argv[])
 		perror("mkfs_advfs: /dev/null");
 		return 1;
 	}
-	while ((opt = getopt(argc, argv, "FKs:l:b:d:f:x:")) != -1) {
+	while ((opt = getopt(argc, argv, "FKSs:l:b:d:f:x:")) != -1) {
 		switch (opt) {
 		case 's':
 			img_size = parse_size(optarg);
@@ -1584,6 +1586,9 @@ main(int argc, char *argv[])
 			break;
 		case 'K':
 			keep = true;
+			break;
+		case 'S':
+			sparse = true;
 			break;
 		case 'b':
 			blk_arg = optarg;
@@ -1632,6 +1637,7 @@ main(int argc, char *argv[])
 		m.size = img_size;
 		m.log_size = log_size;
 		m.keep = keep;
+		m.sparse = sparse;
 		blk_size = blk_arg == NULL ? 4096U : parse_size(blk_arg);
 		if (blk_size != 4096U && blk_size != 16384U &&
 		    blk_size != 65536U) {
@@ -1653,9 +1659,8 @@ main(int argc, char *argv[])
 		fd = open_target(img_path, img_size != 0, &is_blk, &created);
 		return fd < 0 ? 1 : main_v5(&m, fd, is_blk, created, force);
 	}
-	if (keep) {
-		fprintf(stderr, "mkfs_advfs: -K is for version 5: version 4 "
-		    "discards nothing\n");
+	if (keep || sparse) {
+		fprintf(stderr, "mkfs_advfs: -K and -S are for version 5\n");
 		return 1;
 	}
 	if (blk_arg != NULL && parse_size(blk_arg) != ADVFS_PGSZ) {

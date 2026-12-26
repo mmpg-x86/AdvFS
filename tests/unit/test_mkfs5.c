@@ -5622,7 +5622,8 @@ volume(uint32_t kib, uint64_t size)
 	char args[128];
 
 	resize(size);
-	snprintf(args, sizeof(args), "-x v5 -b %uk", kib);
+	snprintf(args, sizeof(args), "-x v5 -b %uk%s", kib,
+	    size > 8U * 1024U * MIB ? " -S" : "");
 	MKFS(args, 0, "EXPERIMENTAL");
 	places();
 	CHECK(bs == kib * 1024U && nblk == size / bs);
@@ -6374,6 +6375,7 @@ static void
 options(void)
 {
 	uint8_t zero[512] = { 0 }, first[512];
+	off_t log;
 
 	resize(256U * MIB);
 	MKFS("-x v6", 1, "usage");
@@ -6385,7 +6387,8 @@ options(void)
 	MKFS("-x v5 -l 2g", 1, "a log has");
 	MKFS("-x v5 -s 1m", 1, "");
 	MKFS("-b 4k", 1, "");
-	MKFS("-K", 1, "-K is for version 5");
+	MKFS("-K", 1, "-K and -S are for version 5");
+	MKFS("-S", 1, "-K and -S are for version 5");
 	/* None of them has written anything */
 	CHECK(pread(fd, first, 512, (off_t)ADVFS5_HDR_POS) == 512 &&
 	    memcmp(first, zero, 512) == 0);
@@ -6395,6 +6398,14 @@ options(void)
 	good(__LINE__);
 	CHECK(ADVFS_R64(hdr.log_blk_cnt) == 64U * MIB / 4096U);
 	CHECK(run("grep -c homes", "", "") == 0);
+	/* The whole log has its space, unless that was not wanted */
+	log = (off_t)(ADVFS_R64(hdr.log_blk) * 4096U);
+	CHECK(lseek(fd, log, SEEK_HOLE) >= log + (off_t)(64U * MIB));
+	MKFS("-x v5 -F -S -l 64m", 0, "log of 64 MiB");
+	places();
+	good(__LINE__);
+	log = (off_t)(ADVFS_R64(hdr.log_blk) * 4096U);
+	CHECK(lseek(fd, log, SEEK_HOLE) < log + (off_t)MIB);
 	/* Another one is only made over it with -F */
 	MKFS("-x v5", 1, "-F");
 	MKFS("-x v5 -F -b 16k", 0, "16384 bytes");

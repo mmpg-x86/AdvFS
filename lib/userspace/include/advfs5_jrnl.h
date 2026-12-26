@@ -153,6 +153,10 @@ int advfs5_jrnl_end(advfs5_jrnl_t *j);
 uint64_t advfs5_jrnl_min(uint32_t blk_size);
 uint64_t advfs5_jrnl_size(uint64_t bytes, uint32_t blk_size);
 
+/* Write zeros to the whole place of the log.  On storage that allocates space with
+ * the first write, a log that is full of holes could find none later. */
+int advfs5_jrnl_fill(const advfs5_dev_t *v);
+
 /*
  * Make an empty log where v->h says, which needs not be on the disk yet.  What
  * is in the place does not matter if the UUID of the metadata is a new one.
