@@ -22,8 +22,8 @@ Both use the same code for segments, anchors, the scan and the replay,
     sh tests/log5sim/mutants.sh /tmp/log5m            # does it find bugs?
     tests/log5sim/module-mutants.py /tmp/log5k        # and in the module?
 
-Mutants 19 and 20 of the module are rare: about 30 of 1,000,000 histories find
-them.
+Mutants 19, 20 and 29 of the module are rare: about 30 of 1,000,000 histories find
+19 and 20, and only about one finds 29.
 
 ## What a history is
 
