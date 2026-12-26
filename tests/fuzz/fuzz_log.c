@@ -1128,12 +1128,12 @@ late_replay(struct state *s, const struct advfs5_log_geo *g,
 	return ADVFS5_LOG_OK;
 }
 
-/* Something goes wrong after the scan. Returns what the page was before, NULL if only
- * reading fails. */
+/* Something goes wrong after the scan. Returns what the page and the next one were
+ * before, NULL if only reading fails. */
 static uint8_t *
 late_begin(struct state *s, uint8_t what, uint32_t page)
 {
-	uint8_t *p = ring_page(s, page), *was;
+	uint8_t *p = ring_page(s, page), *next = ring_page(s, page + 1), *was;
 	const uint8_t how = what >> 3;
 
 	switch (what & 7) {
@@ -1147,13 +1147,14 @@ late_begin(struct state *s, uint8_t what, uint32_t page)
 		s->late_read = 1U + (s->each ? page : page % 32);
 		return NULL;
 	}
-	was = malloc(PG);
+	was = malloc(2 * PG);
 	FUZZ_CHECK(was != NULL);
 	memcpy(was, p, PG);
+	memcpy(was + PG, next, PG);
 	switch (what & 7) {
 	case 2:
 		/* The next page, or a new segment */
-		memmove(p, ring_page(s, page + 1), PG);
+		memmove(p, next, PG);
 		break;
 	case 3:
 		((advfs5_logpg_t *)p)->used = ADVFS_W32((uint32_t)how * 130U);
@@ -1174,7 +1175,21 @@ late_begin(struct state *s, uint8_t what, uint32_t page)
 		(void)seal_page(p);
 		break;
 	default:
-		p[what * 131U % PG] ^= what;
+		if (how < 16) {
+			p[what * 131U % PG] ^= what;
+			break;
+		}
+		/* An empty page in the middle: all is in the next one. The
+		 * first page has the header, and the replay does not look
+		 * whether only that one is empty: the scan did. */
+		if (((advfs5_logpg_t *)p)->index == 0)
+			break;
+		memcpy(next + sizeof(advfs5_logpg_t),
+		    p + sizeof(advfs5_logpg_t), PAYLOAD);
+		((advfs5_logpg_t *)next)->used = ((advfs5_logpg_t *)p)->used;
+		((advfs5_logpg_t *)p)->used = 0;
+		(void)seal_page(p);
+		(void)seal_page(next);
 	}
 	return was;
 }
@@ -1229,8 +1244,10 @@ late(struct state *s, struct advfs5_log_io *io, const struct advfs5_log_geo *g,
 			k = EACH;
 		s->bad_err[2] = 0;
 		s->late_read = 0;
-		if (was != NULL)
+		if (was != NULL) {
 			memcpy(ring_page(s, page), was, PG);
+			memcpy(ring_page(s, page + 1), was + PG, PG);
+		}
 		free(was);
 	}
 	io->n = 0;

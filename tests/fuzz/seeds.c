@@ -839,6 +839,57 @@ late_logs(void)
 	}
 }
 
+/* Small logs for one check each, that others hardly reach */
+static void
+small_logs(void)
+{
+	/* Rings of 16 pages, in units of 4, and the tail at page 0. The first bytes
+	 * after the size of the ring: buffer, segments - 1, epoch, generation,
+	 * tail (3). Then for each segment its records, and whether all is durable. */
+	static const uint8_t last_unit[] = {
+		0xD0, 0, 0, 3, 0, 0, 0, 0, 0,
+		0, 0,			/* old segments */
+		0, 0, 0, 0, 0, 0, 0,	/* four without records */
+		3, 0,			/* just the first is durable */
+		0x85, 0x05,		/* one damage, one page is bad */
+		0x21, 8, 0, 0, 100, 0,	/* a byte of the third segment */
+		17, 0			/* the second one of the last unit */
+	};
+	/* After 8 late changes of (how, page): two segments of one page */
+	static const uint8_t neighbour[] = {
+		0x00, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+	};
+	/* One segment, with a record that goes on in the second page */
+	static const uint8_t two_pages[] = {
+		0x10, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x40, 0, 0, 0, 0, 0, 0, 0
+	};
+	static const struct {
+		const char	*name;
+		uint8_t		how, page;
+		const uint8_t	*log;
+		size_t		len;
+	} l[] = {
+		/* The next segment in place of the first one */
+		{ "late-neighbour", 2, 0, neighbour, sizeof(neighbour) },
+		/* Not even a header in the first page */
+		{ "late-no-header", 3, 0, neighbour, sizeof(neighbour) },
+		/* The second page is empty, and the third has its contents */
+		{ "late-hole", 0x87, 1, two_pages, sizeof(two_pages) },
+	};
+	uint8_t data[64];
+	size_t i;
+
+	save("log", "last-unit", last_unit, 0, last_unit, sizeof(last_unit));
+	for (i = 0; i < sizeof(l) / sizeof(l[0]); i++) {
+		memset(data, 0, sizeof(data));
+		data[0] = 0xF0;
+		data[1] = l[i].how;
+		data[2] = l[i].page;
+		memcpy(data + 1 + 8 * 3, l[i].log, l[i].len);
+		save("log", l[i].name, data, 0, data, 25 + l[i].len);
+	}
+}
+
 /* A root of an index that loses one of its two leaves, and three wrong ones */
 static void
 one_child(void)
@@ -882,6 +933,7 @@ main(int argc, char **argv)
 	limits();
 	odd_logs();
 	late_logs();
+	small_logs();
 	numbers("newvol", 24, 4);
 	save("newvol", "two-in-level-1", two, sizeof(two), two, 0);
 	save("newvol", "most", most, sizeof(most), most, 0);
