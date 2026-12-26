@@ -358,15 +358,29 @@ static int write_hdrs(struct vol_writer *w, uint64_t far_pos, advfs5_hdr_t *h)
 	return 0;
 }
 
+/* Partition tables and RAID have a copy of their data at the end of a device. Before
+ * anything else is written, as the last blocks of the volume can be there. */
+static int clear_end(struct block_device *bdev)
+{
+	const sector_t end = bdev_nr_sectors(bdev);
+	const sector_t len = min_t(sector_t, end, SZ_1M >> SECTOR_SHIFT);
+	int err = blkdev_issue_zeroout(bdev, end - len, len, GFP_KERNEL, 0);
+
+	/* Buffers of other programs that read it */
+	invalidate_bdev(bdev);
+	return err;
+}
+
 static int write_volume(struct vol_writer *w, const struct advfs5_newvol *v,
     advfs5_hdr_t *h)
 {
 	const uint32_t unit = ADVFS5_HDR_UNIT / w->blk_size;
 	void *buf;
 	uint64_t i;
-	int err = 0;
+	int err;
 
 	/* What was there before is gone first, also for other programs */
+	err = clear_end(w->vol->bdev);
 	for (i = 0; i < ADVFS5_RESERVED / w->blk_size && !err; i++)
 		err = writer_put(w, i, NULL, 0);
 	for (i = 0; i < unit && !err; i++)
