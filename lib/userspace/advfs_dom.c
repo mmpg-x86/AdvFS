@@ -1265,7 +1265,7 @@ vol_newer(const advfs_dom_t *dom, advfs_volume_t *v, bool quiet)
 }
 
 static int
-vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path, bool quiet)
+vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path, int flags)
 {
 	struct stat st;
 	bool busy = false;
@@ -1328,7 +1328,8 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path, bool quiet)
 	    ADVFS_PERM_HOLE_START : (uint32_t)(sz / ADVFS_PGSZ);
 	v->pgs = v->dev_pgs;
 	advfs_io_posix_init(&v->io, &v->fd);
-	if (vol_newer(dom, v, quiet))
+	if ((flags & ADVFS_DOM_OVER) == 0 &&
+	    vol_newer(dom, v, (flags & ADVFS_DOM_NEWER) != 0))
 		return ADVFS_E_BAD_VERSION;
 	return ADVFS_E_OK;
 }
@@ -1604,6 +1605,12 @@ advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 	int rc;
 
 	memset(dom, 0, sizeof(*dom));
+	if ((flags & ADVFS_DOM_OVER) != 0 &&
+	    (npaths != 1 || (flags & ADVFS_DOM_RW) != 0)) {
+		fprintf(stderr, "this works for one volume, and only to read "
+		    "it\n");
+		return ADVFS_E_CORRUPT;
+	}
 	if (npaths < 1 || npaths > ADVFS_MAX_VDI) {
 		fprintf(stderr, "a domain has 1 to %u volumes, not %d\n",
 		    (unsigned int)ADVFS_MAX_VDI, npaths);
@@ -1617,15 +1624,15 @@ advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 	}
 	for (i = 0; i < (uint32_t)npaths; i++) {
 		dom->nvol = i + 1U;
-		rc = vol_open(dom, &dom->vol[i], paths[i],
-		    flags & ADVFS_DOM_NEWER);
-		if (rc == ADVFS_E_OK)
+		rc = vol_open(dom, &dom->vol[i], paths[i], flags);
+		if (rc == ADVFS_E_OK && (flags & ADVFS_DOM_OVER) == 0)
 			rc = vol_kind(dom, i, flags);
 		if (rc != ADVFS_E_OK) {
 			advfs_dom_close(dom);
 			return rc;
 		}
-		if (dom->tru64)
+		dom->vol[i].vd = i + 1U;
+		if (dom->tru64 || (flags & ADVFS_DOM_OVER) != 0)
 			continue;
 		vol_identify(&dom->vol[i], i);
 		for (j = 0; j < i; j++) {
@@ -1638,7 +1645,7 @@ advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 			}
 		}
 	}
-	if (!dom->tru64)
+	if (!dom->tru64 && (flags & ADVFS_DOM_OVER) == 0)
 		advfs_dom_load(dom);
 	return ADVFS_E_OK;
 }

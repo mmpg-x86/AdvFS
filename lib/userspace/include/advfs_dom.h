@@ -167,6 +167,11 @@ bool advfs_fd_lock(int fd, const char *path);
 #define ADVFS_DOM_TRU64	2	/* take a domain made by Tru64 UNIX, too */
 #define ADVFS_DOM_NEWER	4	/* no message if a volume has version 5: the
 				 * caller has something for it */
+#define ADVFS_DOM_OVER	8	/* only to read one volume, whatever is on it.
+				 * Nothing is loaded: the caller first writes
+				 * pages of version 4 over it in memory, then
+				 * calls advfs_dom_identify() and
+				 * advfs_dom_load(). */
 
 /*
  * Open the volumes in paths.  Messages go to stderr.  With ADVFS_DOM_RW a
