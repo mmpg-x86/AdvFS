@@ -4,16 +4,18 @@
  *
  * Takes the volumes of ADVFS_FUZZ_IMAGES, a directory: ours up to version 4, and
  * those with the format of Tru64. Nothing is ever written to these files. All writes
- * stay in memory, and are an error if a volume is only read.
+ * stay in memory, and are an error if a volume is only read. In our own volumes each
+ * page of data is made different first.
  *
  * With libFuzzer the input says which volume, what to do with it, then damage. Each
  * piece of damage changes something in one of the pages that the tools read, but not
  * in the contents of files: a number, mostly, or a sector, an mcell, the blocks of a
- * file, a name, or where a symbolic link leads to.
+ * file, a name, or where a symbolic link leads to. Or it changes two places that belong
+ * together, so that one hides the other.
  *
  * Built with -DSWEEP it is a program that has a list of all such damage: a few wrong
  * values for each number, and more, in a mixed but fixed order. It uses count inputs
- * from it, one piece of damage each:
+ * from it, one piece of damage each, or a pair:
  *
  *	sweep_old <volume, from 0> <first> <step> <count>
  *
@@ -23,6 +25,9 @@
  * - A file or directory that can be read on the damaged volume as it was before the
  *   damage has the same number after a repair, and the same contents, mode, owner and
  *   time. That is so without a name too. A name that is good stays.
+ * - A repair gives no file the contents of another one, and makes no file with a set-id
+ *   bit and no device.
+ * - After a complete repair no block has two files.
  * - After a repair that says it is complete, a check finds nothing, and a second
  *   repair writes nothing. If something is left, it is of a kind that no repair can
  *   put right, and a second repair changes nothing for a user.
@@ -77,7 +82,8 @@ static int say = 2;	/* the real stderr */
 struct vol {
 	char		path[256];
 	ino_t		ino;
-	const uint8_t	*base;		/* the file, never changed */
+	uint8_t		*base;		/* the file, only changed by
+					 * mark_data() */
 	uint32_t	pages;
 	uint8_t		**now;		/* pages that are not as in the file */
 	uint64_t	*sum;		/* of pages in the file, 0: not known */
@@ -85,6 +91,14 @@ struct vol {
 	uint8_t		*log;		/* pages of the journal */
 	uint32_t	*list;		/* those that have damage or changes */
 	uint32_t	nlist;
+};
+
+/* Where the metadata of a file is */
+struct place {
+	uint32_t	tag;
+	uint32_t	vslot, slot, at;	/* its entry in the tag directory */
+	uint32_t	vcell, cell, cat;	/* its first mcell */
+	uint32_t	ext;			/* one in image.ext, or ~0 */
 };
 
 struct image {
@@ -106,6 +120,11 @@ struct image {
 		bool		entry;	/* of a directory */
 	}		str[MAX_STR];	/* names, and targets of links */
 	uint32_t	nstr;
+	struct place	*place;		/* of files */
+	uint32_t	nplace, ndata;	/* and how many of them have ext */
+	uint32_t	*owner;		/* pairs: the sum of a page of data that
+					 * only one file has, and its tag */
+	uint32_t	nowner;
 	struct snap	*good;
 };
 
@@ -275,7 +294,7 @@ advfs_io_posix_discard(int fd, uint64_t off, uint64_t len)
 struct one {
 	char		*path;
 	uint32_t	sum;		/* contents and attributes */
-	uint32_t	tag;
+	uint32_t	tag, seq;
 	bool		ok;		/* could be read */
 	bool		dir;
 	char		*target;	/* of a link, only while learning */
@@ -285,7 +304,14 @@ struct one {
 	bool		open, has_attr;
 	bool		moved;		/* its directory is lost */
 	advfs_attr_t	attr;
+	uint32_t	shares;		/* the tag of one with the same block */
+	uint32_t	*page;		/* sums of the first pages with data */
+	uint32_t	npage;
 };
+
+#define MAX_BLOCK	65536U
+#define MAX_DATA	64U		/* pages of a file */
+static uint32_t data_page[MAX_DATA], ndata;
 
 struct snap {
 	struct one	*f;
@@ -341,6 +367,7 @@ file_sum(struct snap *s, const advfs_file_t *f, bool *ok)
 		sum = mix(sum, (uint32_t)f->attr.size,
 		    (uint32_t)((uint64_t)f->attr.size >> 32));
 	}
+	ndata = 0;
 	*ok = f->has_attr && f->map.err == ADVFS_MAP_OK && (want_data ||
 	    f->map.odd == NULL);
 	for (i = 0; i < f->map.nrun && !dir; i++) {
@@ -363,6 +390,8 @@ file_sum(struct snap *s, const advfs_file_t *f, bool *ok)
 				*known = one;
 			if ((uint32_t)one)
 				sum = mix(sum, r->page + k, (uint32_t)one);
+			if ((uint32_t)one && ndata < MAX_DATA)
+				data_page[ndata++] = (uint32_t)one;
 		}
 	}
 	return sum;
@@ -408,6 +437,35 @@ data_sum(struct snap *s, const advfs_file_t *f)
 
 static void snap_dir(struct snap *s, const advfs_file_t *dir);
 
+#ifdef COPY
+#define shares(f) 0
+#else
+static uint32_t user[MAX_VOL][MAX_BLOCK];	/* the tag of the file that has a block */
+
+/* The tag of another file with a block of this one, or 0.  Volumes can be in another
+ * order here, but always in the same one. */
+static uint32_t
+shares(const advfs_file_t *f)
+{
+	uint32_t i, k, other = 0;
+
+	for (i = 0; i < f->map.nrun; i++) {
+		const advfs_run_t *r = &f->map.run[i];
+		uint32_t *u;
+
+		if (r->blk == ADVFS_XTNT_TERM || r->vd == 0 || r->vd > MAX_VOL)
+			continue;
+		u = user[r->vd - 1];
+		for (k = r->blk; k - r->blk < r->cnt && k < MAX_BLOCK; k++) {
+			if (u[k] != 0 && u[k] != f->tag.num)
+				other = u[k];
+			u[k] = f->tag.num;
+		}
+	}
+	return other;
+}
+#endif
+
 static int
 snap_name(const advfs_dirent_t *de, void *arg)
 {
@@ -434,6 +492,7 @@ snap_name(const advfs_dirent_t *de, void *arg)
 	memset(o, 0, sizeof(*o));
 	o->path = strdup(s->path);
 	o->tag = de->tag.num;
+	o->seq = de->tag.seq;
 	o->set = s->nset;
 	o->moved = s->moved;
 	if (s->src->op->open(s->src, de->tag.num, &f) == ADVFS_E_OK) {
@@ -442,6 +501,14 @@ snap_name(const advfs_dirent_t *de, void *arg)
 		learn = was && !S_ISREG(f.attr.mode);
 		o->dir = S_ISDIR(f.attr.mode);
 		o->sum = file_sum(s, &f, &o->ok);
+		if (!cur->tru64 && !want_data)
+			o->shares = shares(&f);
+		if (ndata) {
+			o->page = malloc(ndata * sizeof(*o->page));
+			CHECK(o->page != NULL);
+			memcpy(o->page, data_page, ndata * sizeof(*o->page));
+			o->npage = ndata;
+		}
 		o->open = f.tag.seq == de->tag.seq;
 		o->has_attr = f.has_attr;
 		o->attr = f.attr;
@@ -578,6 +645,7 @@ snap_free(struct snap *s)
 	for (i = 0; i < s->n; i++) {
 		free(s->f[i].path);
 		free(s->f[i].target);
+		free(s->f[i].page);
 	}
 	for (i = 0; i < s->nset; i++)
 		free(s->set[i]);
@@ -645,6 +713,9 @@ snap_take(FILE *null)
 	} else {
 		advfs_src_t src;
 
+#ifndef COPY
+		memset(user, 0, sizeof(user));
+#endif
 		if (learn)
 			find_journal(&dom);
 		(void)advfs_src_init(&src, &dom, null);
@@ -727,7 +798,7 @@ find_extents(void)
 		if (advfs_bmt_page_validate(pg) != ADVFS_E_OK)
 			continue;
 		for (c = 0; c < ADVFS_BSPG_CELLS; c++)
-			for (k = 0; k + 8 <= ADVFS_BSC_R_SZ; k += 4) {
+			for (k = 0; k + 8 <= ADVFS_BSC_R_SZ; k += 2) {
 				uint32_t blk;
 
 				memcpy(&blk, pg->bsMCA[c].bsMR0 + k, 4);
@@ -752,6 +823,94 @@ find_extents(void)
 			}
 	}
 }
+
+#ifndef COPY
+/* Where the tags, mcells and extents of files are */
+static void
+find_places(void)
+{
+	uint32_t i, h, c, k;
+
+	cur->place = calloc(cur->good->n + 1, sizeof(*cur->place));
+	CHECK(cur->place != NULL);
+	for (i = 0; i < cur->good->n; i++) {
+		const struct one *o = &cur->good->f[i];
+		struct place *p = &cur->place[cur->nplace];
+		bool slot = false, cell = false;
+
+		for (k = 0; k < cur->nplace && cur->place[k].tag != o->tag; k++)
+			;
+		if (k < cur->nplace || o->dir)
+			continue;
+		p->tag = o->tag;
+		p->ext = ~0U;
+		for (h = 0; h < cur->nhit; h++) {
+			const uint8_t *b = cur->vol[cur->hit[h].v].base +
+			    (size_t)cur->hit[h].page * PG;
+			const advfs_bmt_page_t *pg = (const void *)b;
+			const advfs_tdir_pg_t *td = (const void *)b;
+			const advfs_tag_record_t *t =
+			    &td->tMapA[o->tag % ADVFS_TD_TAGS_PG];
+
+			if (advfs_bmt_page_validate(pg) == ADVFS_E_OK) {
+				for (c = 0; c < ADVFS_BSPG_CELLS; c++) {
+					const advfs_mcell_t *m = &pg->bsMCA[c];
+
+					if (ADVFS_R32(m->tag.num) != o->tag ||
+					    ADVFS_R32(m->bfSetTag.num) != 1 ||
+					    ADVFS_R16(m->linkSegment) != 0)
+						continue;
+					/* The first of a file has extents */
+					if (m->bsMR0[2] != ADVFS_BSR_XTNTS)
+						continue;
+					p->vcell = cur->hit[h].v;
+					p->cell = cur->hit[h].page;
+					p->cat = (uint32_t)((const uint8_t *)m -
+					    b);
+					cell = true;
+				}
+			} else if (ADVFS_R16(t->u.inuse.seqNo) == o->seq &&
+			    ADVFS_R32(td->tpPgHdr.currPage) ==
+			    o->tag / ADVFS_TD_TAGS_PG && !slot) {
+				p->vslot = cur->hit[h].v;
+				p->slot = cur->hit[h].page;
+				p->at = (uint32_t)((const uint8_t *)t - b);
+				slot = true;
+			}
+		}
+		for (k = 0; k < cur->next && p->ext == ~0U; k++) {
+			const uint32_t in = (cur->ext[k].at - 16) %
+			    sizeof(advfs_mcell_t);
+			const advfs_mcell_t *m = (const void *)
+			    (cur->vol[cur->ext[k].v].base +
+			    (size_t)cur->ext[k].page * PG + cur->ext[k].at -
+			    in);
+
+			/* The record of extents is the first one, and what is
+			 * behind it can only look like a block number */
+			if (ADVFS_R32(m->tag.num) == o->tag &&
+			    (m->bsMR0[2] == ADVFS_BSR_XTNTS ||
+			    m->bsMR0[2] == ADVFS_BSR_XTRA_XTNTS) &&
+			    in < offsetof(advfs_mcell_t, bsMR0) +
+			    (m->bsMR0[0] | (uint32_t)m->bsMR0[1] << 8))
+				p->ext = k;
+		}
+		if (!slot || !cell)
+			continue;
+		cur->nplace++;
+		if (p->ext != ~0U) {
+			const struct place x = cur->place[cur->ndata];
+
+			cur->place[cur->ndata++] = *p;
+			*p = x;
+		}
+	}
+	if (getenv("SHOW") != NULL)
+		dprintf(say, "%s: %u places of files, %u with data\n",
+		    cur->name, cur->nplace, cur->ndata);
+}
+
+#endif /* COPY */
 
 static void
 add_string(uint32_t hit, size_t at, size_t len, bool entry)
@@ -823,6 +982,86 @@ find_strings(void)
 }
 
 /* Which pages do the tools read? That is where damage goes. */
+#ifndef COPY
+/* Many files have the same contents. Now each page tells which file it is from. The
+ * contents have no checksum. */
+static void
+mark_data(void)
+{
+	char *path[MAX_VOL];
+	advfs_dom_t dom;
+	uint32_t i, n, k, v;
+
+	for (i = 0; i < cur->nvol; i++)
+		path[i] = cur->vol[i].path;
+	CHECK(advfs_dom_open(&dom, path, (int)cur->nvol, 0) == ADVFS_E_OK);
+	for (i = 0; i < cur->good->n; i++) {
+		const struct one *o = &cur->good->f[i];
+		advfs_file_t f;
+
+		if (!S_ISREG(o->attr.mode) ||
+		    advfs_file_open(&dom, o->tag, &f) != ADVFS_E_OK)
+			continue;
+		for (n = 0; n < f.map.nrun; n++) {
+			const advfs_run_t *r = &f.map.run[n];
+
+			for (v = 0; v < dom.nvol && dom.vol[v].vd != r->vd; v++)
+				;
+			for (k = 0; k < r->cnt && v < dom.nvol &&
+			    r->blk != ADVFS_XTNT_TERM; k++) {
+				const uint32_t mark[2] = { o->tag,
+				    r->page + k };
+				const int64_t left = f.attr.size -
+				    (int64_t)(r->page + k) * PG;
+
+				if (left <= 0 || r->blk + k >=
+				    cur->vol[v].pages ||
+				    cur->vol[v].meta[r->blk + k])
+					continue;
+				memcpy(cur->vol[v].base +
+				    (size_t)(r->blk + k) * PG, mark,
+				    left < 8 ? (size_t)left : 8);
+				cur->vol[v].sum[r->blk + k] = 0;
+			}
+		}
+		advfs_file_close(&f);
+	}
+	advfs_dom_discard(&dom);
+	advfs_dom_close(&dom);
+}
+
+static int
+owner_cmp(const void *a, const void *b)
+{
+	const uint32_t *x = a, *y = b;
+
+	if (x[0] != y[0])
+		return x[0] < y[0] ? -1 : 1;
+	return x[1] < y[1] ? -1 : x[1] > y[1];
+}
+
+static void
+find_owners(void)
+{
+	uint32_t i, k, n = 0;
+
+	cur->owner = calloc((size_t)cur->good->n * MAX_DATA + 1, 8);
+	CHECK(cur->owner != NULL);
+	for (i = 0; i < cur->good->n; i++)
+		for (k = 0; k < cur->good->f[i].npage; k++, n++) {
+			cur->owner[2 * n] = cur->good->f[i].page[k];
+			cur->owner[2 * n + 1] = cur->good->f[i].tag;
+		}
+	qsort(cur->owner, n, 8, owner_cmp);
+	/* Tag 0 if there is more than one */
+	for (i = 1; i < n; i++)
+		if (cur->owner[2 * i] == cur->owner[2 * i - 2] &&
+		    cur->owner[2 * i + 1] != cur->owner[2 * i - 1])
+			cur->owner[2 * i + 1] = cur->owner[2 * i - 1] = 0;
+	cur->nowner = n;
+}
+#endif
+
 static void
 get_ready(void)
 {
@@ -851,9 +1090,23 @@ get_ready(void)
 			cur->hit[cur->nhit].v = i;
 			cur->hit[cur->nhit++].page = p;
 		}
+#ifndef COPY
+	if (!cur->tru64)
+		mark_data();
+#endif
 	if (!cur->tru64)
 		find_extents();
 	find_strings();
+#ifndef COPY
+	if (!cur->tru64) {
+		find_places();
+		snap_free(cur->good);
+		cur->good = NULL;
+		cur->good = snap_take(null);
+		CHECK(cur->good != NULL);
+		find_owners();
+	}
+#endif
 	cur->ready = true;
 	no_damage();
 	if (getenv("SHOW") != NULL) {
@@ -965,6 +1218,135 @@ damage_extent(struct in *in)
 	memcpy(p, &x, 4);
 }
 
+/* What damage_pair() did. With no other damage a repair can give kept its tag
+ * again. The map of got is wrong, but only a repair makes the file readable. */
+static uint32_t kept, got;
+
+/* One file gets the blocks of another one, which loses something that a repair needs
+ * to see that. Alone the second damage is harmless, or can be repaired. */
+#define NPAIR	18U
+
+/* The record with the attributes of a file, or NULL */
+static advfs_fs_stat_t *
+stat_of(uint8_t *cell)
+{
+	return advfs_rec_find((advfs_mcell_t *)(void *)cell,
+	    ADVFS_BMTR_FS_STAT, sizeof(advfs_fs_stat_t), NULL);
+}
+
+static void
+damage_pair(struct in *in)
+{
+	const uint32_t what = get(in, 1) % NPAIR;
+	/* The ones with data are first */
+	const bool map = what < 10 || what == 14 || what == 15;
+	const uint32_t n = map && cur->ndata > 1 ? cur->ndata : cur->nplace;
+	const struct place *a = &cur->place[get(in, 1) % n];
+	const struct place *b = &cur->place[get(in, 1) % n];
+	uint8_t *slot = page_change(&cur->vol[a->vslot], a->slot) + a->at;
+	uint8_t *cell = page_change(&cur->vol[a->vcell], a->cell) + a->cat;
+	const uint8_t *q;
+	advfs_fs_stat_t *st;
+	uint8_t was[8];
+
+	if (a == b)
+		return;
+	if (map && a->ext != ~0U && b->ext != ~0U) {
+		q = page_now(&cur->vol[cur->ext[a->ext].v],
+		    cur->ext[a->ext].page) + cur->ext[a->ext].at;
+		memcpy(was, q, 4);
+		memcpy(page_change(&cur->vol[cur->ext[b->ext].v],
+		    cur->ext[b->ext].page) + cur->ext[b->ext].at, was, 4);
+		if (what == 9)
+			got = b->tag;
+	}
+	/* The rest hurts only its entry in the tag directory */
+	if (what < 5 || (what >= 9 && what < 12) || what == 15)
+		kept = a->tag;
+	q = page_now(&cur->vol[b->vslot], b->slot) + b->at;
+	memcpy(was, q, 8);
+	switch (what) {
+	case 0:
+	case 10:
+		/* No entry */
+		memset(slot, 0, 8);
+		break;
+	case 1:
+	case 11:
+		/* That of the other file */
+		memcpy(slot, was, 8);
+		break;
+	case 2:
+		/* A free one */
+		slot[1] &= 0x7F;
+		break;
+	case 3:
+		/* Another sequence number */
+		slot[0] ^= 4;
+		break;
+	case 4:
+		/* An mcell far behind the end */
+		slot[7] ^= 0x40;
+		break;
+	case 5:
+		/* The mcell has the tag of the other file */
+		memcpy(cell + offsetof(advfs_mcell_t, tag),
+		    page_now(&cur->vol[b->vcell], b->cell) + b->cat +
+		    offsetof(advfs_mcell_t, tag), 8);
+		break;
+	case 6:
+		/* The first record, mostly the extents, has another type */
+		cell[offsetof(advfs_mcell_t, bsMR0) + 2] ^= 8;
+		break;
+	case 7:
+		/* No mcell, but the entry is right */
+		memset(cell, 0, sizeof(advfs_mcell_t));
+		break;
+	case 8:
+		/* No attributes: they are behind the first record */
+		q = cell + offsetof(advfs_mcell_t, bsMR0);
+		cell[offsetof(advfs_mcell_t, bsMR0) + ((q[0] + 3U) & ~3U) %
+		    256 + 2] ^= 1;
+		break;
+	case 12:
+		/* That of the other file, and no mcell */
+		memcpy(slot, was, 8);
+		memset(cell, 0, sizeof(advfs_mcell_t));
+		break;
+	case 13:
+	case 14:
+		/* No type, so that a repair has to choose one */
+		st = stat_of(cell);
+		if (st != NULL)
+			st->advfs_st_mode &= ADVFS_W32(07777U);
+		break;
+	case 15:
+		/* No entry, and the header of the other map is wrong too */
+		memset(slot, 0, 8);
+		page_change(&cur->vol[b->vcell], b->cell)[b->cat +
+		    offsetof(advfs_mcell_t, bsMR0) + 2] ^= 8;
+		break;
+	case 16:
+	case 17:
+		/* The attributes have a wrong header, and what is behind it is
+		 * wrong too: garbage, or a device that anybody can use */
+		st = stat_of(cell);
+		if (st == NULL)
+			break;
+		if (what == 16)
+			memset(st, 0xA5, sizeof(*st));
+		else
+			st->advfs_st_mode = ADVFS_W32(S_IFCHR | 0666U);
+		((uint8_t *)st)[-2] ^= 1;
+		break;
+	default:
+		/* The two change their places in the tag directory */
+		memcpy(page_change(&cur->vol[b->vslot], b->slot) + b->at, slot,
+		    8);
+		memcpy(slot, was, 8);
+	}
+}
+
 /* Names that would lead out of a directory, two files with one name, or links to
  * somewhere else */
 static void
@@ -1035,6 +1417,10 @@ damage(struct in *in)
 		damage_string(in, how);
 		return;
 	}
+	if (how >= 0xD0 && how < 0xE0 && cur->nplace > 1) {
+		damage_pair(in);
+		return;
+	}
 	if (how >= 0xF0 && cur->next) {
 		damage_extent(in);
 		return;
@@ -1043,6 +1429,8 @@ damage(struct in *in)
 }
 
 #ifndef COPY
+static uint32_t ndamage;		/* in this input */
+
 /* A file or a directory by its number, with what it had, and with this name if path
  * is not NULL */
 static const struct one *
@@ -1076,6 +1464,116 @@ nameless(const struct one *o)
 	return strncmp(o->path, "/#", 2) == 0;
 }
 
+static const struct one *
+by_tag(const struct snap *s, uint32_t tag)
+{
+	uint32_t i;
+
+	for (i = 0; i < s->n; i++)
+		if (s->f[i].tag == tag)
+			return &s->f[i];
+	return NULL;
+}
+
+static bool
+has_page(const struct one *o, uint32_t sum)
+{
+	uint32_t i;
+
+	for (i = 0; o != NULL && i < o->npage; i++)
+		if (o->page[i] == sum)
+			return true;
+	return false;
+}
+
+/* Whether a file has all that a file of the good volume had, so that it is this one */
+static bool
+is_same(const struct one *o, const struct one *g)
+{
+	return o->attr.mode == g->attr.mode && o->attr.uid == g->attr.uid &&
+	    o->attr.gid == g->attr.gid && o->attr.size == g->attr.size &&
+	    o->attr.mtime == g->attr.mtime && o->attr.rdev == g->attr.rdev;
+}
+
+/* After a full repair no block has two files */
+static void
+one_owner(const struct snap *after)
+{
+	uint32_t i;
+
+	for (i = 0; i < after->n; i++) {
+		if (after->f[i].shares == 0)
+			continue;
+		dprintf(say, "%s: %s (tag %u) has a block of tag %u\n",
+		    cur->name, after->f[i].path, after->f[i].tag,
+		    after->f[i].shares);
+		CHECK(!"a block has two files after a repair");
+	}
+}
+
+/* A repair may not give a file the contents of another one, and not make a file that
+ * gives somebody rights. It can give a file that is lost another number. */
+static void
+rights(const struct snap *before, const struct snap *after, int rc)
+{
+	uint32_t i, k, lo, hi;
+
+	for (i = 0; i < after->n; i++) {
+		const struct one *o = &after->f[i], *was = by_tag(before, o->tag);
+		const struct one *g;
+		const uint32_t type = o->attr.mode & S_IFMT;
+
+		if (!o->has_attr)
+			continue;
+		for (k = 0; k < o->npage; k++) {
+			for (lo = 0, hi = cur->nowner; lo < hi;) {
+				const uint32_t mid = (lo + hi) / 2;
+
+				if (cur->owner[2 * mid] < o->page[k])
+					lo = mid + 1;
+				else
+					hi = mid;
+			}
+			if (lo == cur->nowner || cur->owner[2 * lo] !=
+			    o->page[k] || cur->owner[2 * lo + 1] == 0 ||
+			    cur->owner[2 * lo + 1] == o->tag ||
+			    has_page(was, o->page[k]) || got == o->tag)
+				continue;
+			g = by_tag(cur->good, cur->owner[2 * lo + 1]);
+			if (is_same(o, g) && !has_page(by_tag(after, g->tag),
+			    o->page[k]))
+				continue;
+			dprintf(say, "%s: %s (tag %u) has contents of %s "
+			    "(tag %u) now, exit %d\n", cur->name, o->path,
+			    o->tag, g->path, g->tag, rc);
+			CHECK(!"a repair gives contents to another file");
+		}
+		if (type != S_IFCHR && type != S_IFBLK &&
+		    (type != S_IFREG || !(o->attr.mode & 06000)))
+			continue;
+		if (was != NULL && was->has_attr && was->attr.mode ==
+		    o->attr.mode && was->attr.uid == o->attr.uid &&
+		    was->attr.gid == o->attr.gid && was->attr.rdev ==
+		    o->attr.rdev)
+			continue;
+		for (k = 0; k < cur->good->n; k++) {
+			g = &cur->good->f[k];
+			if (is_same(o, g) && (o->tag == g->tag ||
+			    (o->npage == g->npage && (o->npage == 0 ||
+			    memcmp(o->page, g->page, o->npage *
+			    sizeof(*o->page)) == 0))))
+				break;
+		}
+		if (k == cur->good->n) {
+			dprintf(say, "%s: %s (tag %u) has mode %o, owner %u, "
+			    "size %lld, exit %d\n", cur->name, o->path,
+			    o->tag, o->attr.mode, o->attr.uid,
+			    (long long)o->attr.size, rc);
+			CHECK(!"a repair makes a file that gives rights");
+		}
+	}
+}
+
 static bool
 twice(const struct snap *s, const char *path)
 {
@@ -1105,6 +1603,11 @@ lost(const struct snap *before, const struct snap *after, bool same_name,
 			/* The damage has hurt only its name */
 			was = has(before, o, NULL);
 			name = false;
+		}
+		if (was == NULL && ndamage == 1 && kept == o->tag &&
+		    !same_name && rc <= 1) {
+			/* The volume still has all of it */
+			was = o;
 		}
 		if (was == NULL)
 			continue;
@@ -1156,6 +1659,7 @@ no_cure(const char *line)
 		"there is no usable journal",
 		": the map of the ",	/* and more about the volume itself */
 		"the attributes of the fileset are damaged",
+		"it is not known which file it belongs to",
 	};
 	uint32_t i;
 
@@ -1315,8 +1819,8 @@ LLVMFuzzerInitialize(int *argc, char ***argv)
 		CHECK(fd >= 0 && fstat(fd, &st) == 0);
 		v->ino = st.st_ino;
 		v->pages = (uint32_t)(st.st_size / PG);
-		v->base = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED,
-		    fd, 0);
+		v->base = mmap(NULL, (size_t)st.st_size, PROT_READ |
+		    PROT_WRITE, MAP_PRIVATE, fd, 0);
 		CHECK(v->base != MAP_FAILED);
 		/* Ours have their header at another place */
 		memcpy(&magic, v->base + (size_t)MSFS_FAKE_SB_BLK * PG, sizeof(magic));
@@ -1356,7 +1860,8 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	if (!cur->ready)
 		get_ready();
 	what = get(&in, 1);
-	for (i = 0; i < 12 && in.n; i++)
+	kept = got = 0;
+	for (ndamage = 0; ndamage < 12 && in.n; ndamage++)
 		damage(&in);
 
 	if (cur->tru64) {
@@ -1382,11 +1887,15 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	CHECK(after != NULL || rc > 1);
 	if (nwrite == 0)
 		CHECK(before == NULL || (after != NULL && same(before, after)));
-	else if (before != NULL && after != NULL)
+	else if (before != NULL && after != NULL) {
 		lost(before, after, !all, rc);
+		rights(before, after, rc);
+	}
 	else
 		CHECK(before == NULL);
 	if (rc <= 1) {
+		if (after != NULL)
+			one_owner(after);
 		rc = fsck("-n", false);
 		if (rc != 0)
 			dprintf(say, "%s: -n says %d after a repair\n",
@@ -1428,11 +1937,11 @@ out:
 #define NTEXT	88U		/* 64 bytes, 8 texts, 8 others, 8 names */
 #define LEAST	50U		/* inputs, or it is no test */
 
-/* What a sweep consists of, and how many of 16 inputs in a row are of each kind.
+/* What a sweep consists of, and how many of 20 inputs in a row are of each kind.
  * On most volumes most of the numbers are in old pages of the journal, and most
  * words are zero. */
-enum kind { NUMBER, JOURNAL, ZERO, PAGE, EXTENT, TEXT, KINDS };
-static const uint8_t share[KINDS] = { 7, 2, 1, 2, 2, 2 };
+enum kind { NUMBER, JOURNAL, ZERO, PAGE, EXTENT, TEXT, PAIR, KINDS };
+static const uint8_t share[KINDS] = { 7, 2, 1, 2, 2, 2, 4 };
 
 struct item {
 	uint8_t		kind, val;
@@ -1500,6 +2009,11 @@ make_list(void)
 	for (i = 0; i < cur->nstr; i++)
 		for (val = 0; val < NTEXT; val++)
 			item_add(TEXT, i, 0, val);
+	/* Two files of the first 256 */
+	for (i = 0; i < cur->nplace && i < 256; i++)
+		for (at = 1; at <= 16; at++)
+			for (val = 0; val < 2 * NPAIR; val++)
+				item_add(PAIR, i, at, val);
 	for (k = 0; k < KINDS; k++) {
 		n += nitem[k];
 		for (i = nitem[k]; i > 1; i--) {
@@ -1543,6 +2057,15 @@ sweep_input(uint32_t image, const struct item *d, uint8_t *b)
 		b[3] = (uint8_t)hit;
 		b[4] = (uint8_t)val;
 		return 5;
+	case PAIR:
+		b[1] = (uint8_t)((b[1] & 2) | (val & 1));
+		b[2] = 0xD0;
+		b[3] = (uint8_t)(val / 2);
+		b[4] = (uint8_t)hit;
+		/* The next ones, and others */
+		b[5] = (uint8_t)((hit + (at < 4 ? at : at * at * 5)) %
+		    (cur->nplace < 256 ? cur->nplace : 256));
+		return 6;
 	case EXTENT:
 		/* The blocks of another one, or some next to them */
 		b[2] = 0xF0;

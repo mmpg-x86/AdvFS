@@ -335,10 +335,14 @@ neither.  Relative paths in `IMAGE` are taken from `tests/fuzz/`.
 
 **Old formats** (`make -C tests/fuzz check-old`), on all volumes of
 tests/old-volumes and some more with the layout of Tru64 UNIX, which needs
-python3.  One piece of damage at a time goes into the metadata, in memory.  A
-repair must keep every file and folder that the damage did not hurt, with its
-name, and nothing may write to a volume of Tru64 UNIX.  For each volume
-`OLD_COUNT` pieces of damage are used (300, in about 40 seconds), or 2000 with
+python3.  One piece of damage at a time goes into the metadata, in memory, or
+two that belong together.  For example, one file gets the blocks of another
+one, which loses its tag.  A repair must keep every file and folder that the
+damage did not hurt, with its name, and nothing may write to a volume of Tru64
+UNIX.  A repair must also not give the contents of a file to another one, and
+not make a new device or a new file with a set-user-ID or set-group-ID bit.
+After a full repair no block has two files.  For each volume `OLD_COUNT` pieces
+or pairs of damage are used (300, in about 40 seconds), or 2000 with
 `check-old-long`, in about five minutes, from number `OLD_FIRST` (0) of a fixed
 list.
 

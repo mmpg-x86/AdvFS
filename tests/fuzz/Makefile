@@ -36,8 +36,9 @@ DEV5     = -DMKFS_PATH='"$(abspath $(MKFS))"' \
            -DFAULT_PATH='""'
 
 # The volumes of all old formats, with one piece of damage in their metadata at a
-# time.  These are always the same OLD_COUNT for each volume, OLD_LONG in a run of
-# about five minutes, or others with another OLD_FIRST.
+# time, or two that belong together.  These are always the same OLD_COUNT for each
+# volume, OLD_LONG in a run of about five minutes, or others with another
+# OLD_FIRST.
 OLD_DIR   = old
 OLD_COUNT ?= 300
 OLD_LONG  ?= 2000
@@ -131,7 +132,7 @@ sweep_old: $(OLD_DEPS)
 check-old: sweep_old $(OLD_DIR)/ready
 	seq 0 $$(($(OLD_N) - 1)) | ADVFS_FUZZ_IMAGES=$(OLD_DIR) xargs -P $(JOBS) \
 	    -I N ./sweep_old N $(OLD_FIRST) 1 $(OLD_COUNT) 2>&1 | \
-	    grep -a 'failures\|is lost\|: wrong\|status\|Sanitizer\|runtime\|says\|left:\|cannot repair [0-9]\|no test' | \
+	    grep -a 'failures\|is lost\|: wrong\|status\|Sanitizer\|runtime\|says\|left:\|contents of\|has a block\|has mode\|cannot repair [0-9]\|no test' | \
 	    tee old.log
 	test $$(grep -ac ', 0 failures' old.log) -eq $(OLD_N)
 	test $(OLD_N) -ge $(OLD_LEAST)
