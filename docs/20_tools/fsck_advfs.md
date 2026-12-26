@@ -125,12 +125,26 @@ name then gets one in `lost+found`.
 |---------|----------------|
 | `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too in the case below. |
 | `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file a new tag. |
-| `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell. |
+| `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`. |
+| `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>, and it is not known which file it belongs to` | Nothing.  See below. |
 
 The exception is a directory that is not damaged and is empty, or has only
 names of the form `#<tag>`, when its tag is free.  A run that ends half way can
 leave a new `lost+found` like that.  `-p` gives it its tag back, and it gets a
 name `#<tag>` in a new `lost+found`.
+
+The mcell can also be a copy of that of file `<m>`, which has overwritten it.
+Then file `<n>` is lost.  `-y` frees its tag, with `tag <n> has no valid mcell`,
+and removes its name.  File `<m>` does not change, and no copy of it is made.
+
+It is not known which file the mcell belongs to if the attributes name a third
+file, if the next mcell of the map has another tag, if something else has the
+same blocks, or if the owners of all blocks cannot be found out.  The same is
+so if file `<m>` cannot be checked: its mcell cannot be read or has another
+tag, or its tag is free but a name still leads to it.  No option repairs this.
+The exit status is 4, and nothing of the file is freed or changed.  A wrong
+guess could make a file that only its owner may read readable under another
+name.
 
 Nothing is left to keep of a file that was deleted, of one without blocks and
 attributes, or of one whose blocks are all in use by others.  Its mcells are
