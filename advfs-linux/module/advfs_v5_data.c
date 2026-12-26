@@ -1597,6 +1597,37 @@ static void shift_done(void *arg)
 	set_blks(a->inode, a->blks);
 }
 
+/* Can the tree of the file grow as much as it could while all pieces move? What the
+ * reserve is for would have too little otherwise, as data that write() has taken
+ * already. Leaves that become empty stay in the tree, so new ones can come for all
+ * that there are, and these can be half full. */
+static int shift_room(struct inode *inode)
+{
+	const struct advfs5_cell_owner owner = file_owner(inode);
+	struct super_block *sb = inode->i_sb;
+	struct v5_inode *vi = V5_I(inode);
+	const advfs5_file_t *f;
+	advfs5_cell_t *c;
+	uint64_t leaves;
+	int err;
+
+	if (!vi->map.height)
+		return 0;
+	c = kmalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	err = advfs_v5_read_cell(sb, vi->cell, &owner, c);
+	f = err ? NULL : advfs5_cellrec_find(c, ADVFS5_CR_FILE);
+	if (f) {
+		leaves = div_u64(ADVFS_R64(f->extents),
+		    advfs5_tree_max(V5_SB(sb)->blk_size) / 2) + 1;
+		if (room_for_data(V5_SB(sb)) / 3 < leaves)
+			err = -ENOSPC;
+	}
+	kfree(c);
+	return err;
+}
+
 /*
  * Take the range out of a file, or put a hole there, and move everything behind it.
  * The caller has the inode lock and invalidate_lock. If the file has more pieces than
@@ -1624,6 +1655,8 @@ static int v5_shift(struct inode *inode, loff_t pos, loff_t len, bool insert,
 	/* The page cache has nothing at the old places then. This comes before the
 	 * first change, as it can fail because there is no room. */
 	err = filemap_write_and_wait_range(mapping, from, LLONG_MAX);
+	if (!err)
+		err = shift_room(inode);
 	/* What is behind the end in the last block gets into the file, until the size is
 	 * right. To insert, the new size does this. */
 	if (!err && !insert)

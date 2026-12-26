@@ -372,6 +372,72 @@ P
 	check "pieces $1, deleted"
 }
 
+# Ranges are put into a file with many pieces and taken out, without room for the blocks
+# that its map can need for that
+shift_full() {	# block size
+	mkfs $1 $(($1 > 16 ? 300 : 100))
+	mnt rw || { fail "shift_full $1: no mount"; return; }
+	python3 - $M $(($1 * 1024)) <<'P' || fail "shift_full $1"
+import ctypes, errno, os, sys
+mnt, bs = sys.argv[1], int(sys.argv[2])
+libc = ctypes.CDLL(None, use_errno=True)
+N = 1500 if bs > 16384 else 6000
+def shift(mode):
+    # At the start, so that everything moves
+    if libc.fallocate(fd, mode, ctypes.c_long(bs), ctypes.c_long(bs)) == 0:
+        return True
+    if ctypes.get_errno() != errno.ENOSPC:
+        sys.exit(os.strerror(ctypes.get_errno()))
+def block(k):
+    return b"%16d" % k * (bs // 16)
+def check(more):
+    for k in range(N):
+        at = 2 * k + (more if k else 0)
+        if os.pread(fd, bs, at * bs) != block(k):
+            sys.exit(f"block {k} is different, {more} more")
+fd = os.open(f"{mnt}/f", os.O_RDWR | os.O_CREAT)
+for k in range(N):
+    os.pwrite(fd, block(k), 2 * k * bs)
+os.fsync(fd)
+big = os.open(f"{mnt}/big", os.O_RDWR | os.O_CREAT)
+size, step = 0, 1 << 20
+while step >= bs:
+    try:
+        os.posix_fallocate(big, size, step)
+        size += step
+    except OSError as e:
+        if e.errno != errno.ENOSPC:
+            raise
+        step //= 2
+end = os.fstat(fd).st_size
+large = bs <= 16384		# else the pieces are all in the cell or one leaf
+if (shift(32) or shift(8)) and large:
+    sys.exit("moved without room")
+if large and os.fstat(fd).st_size != end:
+    sys.exit("another size after ENOSPC")
+if large:
+    check(0)
+    os.ftruncate(big, size - 1200 * bs)
+    n = 0
+    while n < 2000 and shift(32):
+        n += 1
+    st = os.statvfs(mnt)
+    print(f"{n} blocks put in, {st.f_bavail} of {st.f_blocks} free")
+    if not n:
+        sys.exit("nothing was put in")
+    if n < 2000 and st.f_bavail < 10:
+        sys.exit("it took all that was free")
+    check(n)
+    os.ftruncate(big, 0)
+    for i in range(n):
+        if not shift(8):
+            sys.exit(f"not taken out: {i}")
+    check(0)
+P
+	umount $M
+	check "shift_full $1"
+}
+
 # Many small files at once: the blocks that their maps could need are more than there
 # are, but none of them is needed
 small() {	# block size
@@ -1067,6 +1133,7 @@ for bs in ${V5_BLOCKS:-4 16 64}; do
 	umount $M
 	full $bs
 	pieces $bs
+	shift_full $bs
 	small $bs
 	ahead $bs
 	together $bs
