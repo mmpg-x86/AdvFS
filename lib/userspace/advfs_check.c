@@ -3368,6 +3368,68 @@ map_owners(struct ck *ck)
 	return true;
 }
 
+/* Whether some block of the domain is in use without an owner.  It can be one
+ * of any file: the mcells of a file, and its blocks, can be on several volumes.
+ * Needs map_owners(). */
+static bool
+any_leaks(const struct ck *ck)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		if (ck->vol[i].leaks)
+			return true;
+	}
+	return false;
+}
+
+/* Whether another mcell has a block of those in the ones behind c, which are
+ * not damaged, or the volume itself uses it */
+static bool
+chain_shared(struct ck *ck, const advfs_cell_ref_t *c)
+{
+	const advfs_extent_t *x;
+	const struct volst *s;
+	advfs_cell_ref_t at = *c, next;
+	advfs_bmt_page_t pg;
+	uint32_t i, k, b, n, blk, cnt, tag = 0;
+	uint64_t left = 0;
+	bool raw;
+
+	/* A damaged chain can go around in a circle.  No file has more blocks
+	 * than there are. */
+	for (i = 0; i < ck->dom->nvol; i++)
+		left += ck->vol[i].pgs;
+	for (k = 0; k < ADVFS_MAX_CHAIN; k++, at = next) {
+		s = vol_st(ck, at.vd);
+		if (s == NULL || at.cell >= ADVFS_BSPG_CELLS ||
+		    cell_read(ck, &at, &pg) != ADVFS_E_OK)
+			return false;
+		/* The map ends in front of an mcell of another file */
+		if (k == 0)
+			tag = pg.bsMCA[at.cell].tag.num;
+		if (pg.bsMCA[at.cell].tag.num != tag)
+			return false;
+		n = cell_extents(&pg.bsMCA[at.cell], &x, &next, &raw);
+		if (next.vd == 0 && (next.page != 0 || next.cell != 0))
+			next.vd = at.vd;
+		for (i = 0; i < n && !raw; i++) {
+			if (!cell_run(ck, s, x, i, n, &next, &blk, &cnt))
+				continue;
+			if (cnt > left)
+				return false;
+			left -= cnt;
+			for (b = blk; b - blk < cnt; b++) {
+				if (bit_get(s->twice, b) || bit_get(s->rsv, b))
+					return true;
+			}
+		}
+		if (next.vd == 0)
+			return false;
+	}
+	return false;
+}
+
 /*
  * Whether another mcell has a block of those in c, which has a damaged header,
  * or the volume itself uses it.  *same: the other one has a damaged header as
@@ -3416,7 +3478,7 @@ map_sure(struct ck *ck, const advfs_file_t *f, const advfs_extent_rec_t *xr,
 	const uint32_t blk = ADVFS_R32(x[0].vdBlk), pgs = ADVFS_R32(x[1].bfPage);
 	uint32_t b;
 
-	if (s == NULL || s->sbm == NULL || s->leaks ||
+	if (s == NULL || s->sbm == NULL || any_leaks(ck) ||
 	    ADVFS_R32(xr->chainVdIndex) != 0 || ADVFS_R32(x[0].bfPage) != 0)
 		return false;
 	if (cnt == 1)
@@ -3505,6 +3567,14 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		    "same blocks", num);
 		return true;
 	}
+	/* The rest can be most of the file, and good.  But a copy of the block
+	 * would show the other file to the owner of this one. */
+	if (chain_shared(ck, &f->cell)) {
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header, and something else has some of its "
+		    "blocks", num);
+		return true;
+	}
 
 	advfs_dom_save(ck->dom);
 	rc = map_rec_write(ck, f, &g);
@@ -3515,7 +3585,7 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 	advfs_dom_undo(ck->dom);
 	/* If the map is wrong, its right blocks are some of those that nobody
 	 * has, and the ones that it leads to can be from a deleted file */
-	unsure = !sure && vol_st(ck, f->cell.vd)->leaks;
+	unsure = !sure && any_leaks(ck);
 	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its extent "
 	    "map has a damaged header%s", num, unsure ? ", and it is not sure "
 	    "that the blocks are its own: only the owner can use it then" : ""))
@@ -3612,7 +3682,7 @@ cell_whose(struct ck *ck, uint32_t num, uint32_t seq, const advfs_cell_ref_t *c,
 	const advfs_fs_stat_t *st;
 	advfs_cell_ref_t next;
 	advfs_bmt_page_t pg;
-	uint32_t ino, mode, i;
+	uint32_t ino, mode;
 	bool any, plain;
 
 	xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
@@ -3655,10 +3725,8 @@ cell_whose(struct ck *ck, uint32_t num, uint32_t seq, const advfs_cell_ref_t *c,
 	if ((!any && !plain) || ADVFS_R32(mc->tag.seq) != seq ||
 	    (next.vd == 0 && has_more(ck, num, seq)))
 		return CELL_DOUBT;
-	for (i = 0; i < ck->dom->nvol; i++) {
-		if (ck->vol[i].leaks)
-			return CELL_DOUBT;
-	}
+	if (any_leaks(ck))
+		return CELL_DOUBT;
 	return any ? CELL_OURS : CELL_EMPTY;
 }
 
