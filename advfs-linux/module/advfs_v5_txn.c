@@ -26,7 +26,7 @@
  * the fixed cells. */
 #define TXN_BLKS	64U
 #define TXN_FREES	64U
-#define TXN_MAPS	6U
+#define TXN_MAPS	8U
 
 /* Areas to look at for a run that is long enough, before a shorter one is
  * taken */
@@ -46,7 +46,10 @@ struct txn_map {
 	struct advfs5_map	m;
 	int64_t			tree_blks;	/* more than before */
 	bool			done;		/* its record is written */
+	bool			here;		/* of an index, see v5_map */
+	uint8_t			state;
 	struct advfs5_map_io	io;
+	struct buffer_head	*looked;	/* of the last map_look() */
 	advfs5_extent_t		*list;		/* for the readers */
 };
 
@@ -65,6 +68,7 @@ struct v5_txn {
 	int64_t			free;		/* more free blocks */
 	int64_t			vol_free[ADVFS5_MAX_VD + 1];
 	bool			keep;		/* the reserve */
+	bool			again;		/* after -EUCLEAN */
 	bool			limits;		/* of quotas matter */
 	uint8_t			*scratch;
 
@@ -1274,13 +1278,26 @@ static bool map_free(void *ctx, uint64_t addr)
 	    advfs5_addr_blk(addr), 1, true);
 }
 
-static const advfs5_cellrec_t *map_rec(const advfs5_cell_t *c)
+static const advfs5_cellrec_t *map_rec(const advfs5_cell_t *c, bool names)
 {
-	const void *p = advfs5_cellrec_find(c, ADVFS5_CR_EXTENTS);
+	const void *p = advfs5_cellrec_find(c, names ? ADVFS5_CR_INDEX :
+	    ADVFS5_CR_EXTENTS);
 
-	if (!p)
+	if (!p && !names)
 		p = advfs5_cellrec_find(c, ADVFS5_CR_ROOT);
 	return p ? p - sizeof(advfs5_cellrec_t) : NULL;
+}
+
+static const void *peek_at(struct v5_txn *t, uint64_t addr,
+    const struct advfs5_blk_owner *owner, struct buffer_head **bh);
+
+/* A block of an index that does not change, until the next one */
+static const void *map_look(void *ctx, uint64_t addr)
+{
+	struct txn_map *m = ctx;
+
+	brelse(m->looked);
+	return peek_at(m->t, addr, &m->map->owner, &m->looked);
 }
 
 /* The map of a file, to change it. cell is the first one of the file. */
@@ -1308,12 +1325,14 @@ struct txn_map *advfs_v5_txn_map(struct v5_txn *t, struct v5_map *map,
 	m->map = map;
 	m->cell = cell;
 	m->owner = *owner;
-	r = map_rec(c);
+	r = map_rec(c, map->names);
 	if (r) {
 		len = ADVFS_R16(r->len) - sizeof(*r);
-		if (ADVFS_R16(r->type) == ADVFS5_CR_ROOT) {
+		if (ADVFS_R16(r->type) != ADVFS5_CR_EXTENTS) {
 			const advfs5_root_t *root = (const void *)(r + 1);
 
+			m->here = map->names;
+			m->state = root->state;
 			m->m.count = ADVFS_R64(root->count);
 			m->m.root = ADVFS_R64(root->root);
 			m->m.height = root->height;
@@ -1331,8 +1350,9 @@ struct txn_map *advfs_v5_txn_map(struct v5_txn *t, struct v5_map *map,
 	} else {
 		room = advfs5_cell_room(c);
 	}
-	/* Whoever adds something to the cell leaves room for a root */
-	if (room < sizeof(advfs5_root_t)) {
+	/* Whoever adds something to the cell leaves room for a root. A folder needs
+	 * no index. */
+	if (room < sizeof(advfs5_root_t) && !map->names) {
 		advfs_err(t->sb, "file %llu of fileset %llu has no room for its blocks\n",
 		    owner->file, owner->fileset);
 		advfs_v5_txn_fail(t, -ENOSPC);
@@ -1340,12 +1360,14 @@ struct txn_map *advfs_v5_txn_map(struct v5_txn *t, struct v5_map *map,
 	}
 	m->io.ctx = m;
 	m->io.blk_size = blk_size;
-	room /= sizeof(advfs5_extent_t);
-	m->io.list_max = min(room - 1, ADVFS5_LIST_MAX);
+	if (!map->names)
+		m->io.list_max = min(room / (uint32_t)sizeof(advfs5_extent_t) -
+		    1, ADVFS5_LIST_MAX);
 	m->io.tree_max = advfs5_tree_max(blk_size);
 	m->io.get = map_get;
 	m->io.alloc = map_alloc;
 	m->io.free = map_free;
+	m->io.look = map_look;
 	t->nr_map++;
 	return m;
 }
@@ -1408,7 +1430,15 @@ static int tree_down(struct txn_map *m, uint64_t addr, uint64_t key,
 	const void *blk = peek_at(m->t, addr, &m->map->owner, &bh);
 	int entry = -1;
 
-	if (blk && advfs5_tree_fits(blk, want) != ADVFS5_TREE_OK) {
+	if (blk && m->map->names) {
+		const uint32_t level = want->level;
+
+		if (!advfs5_index_step(blk, key, want, child))
+			txn_corrupt(m->t, "a block of an index does not fit",
+			    advfs5_addr_vd(addr), advfs5_addr_blk(addr));
+		else if (level)
+			entry = advfs5_tree_find(blk, key);
+	} else if (blk && advfs5_tree_fits(blk, want) != ADVFS5_TREE_OK) {
 		txn_corrupt(m->t, "a block of a tree does not fit",
 		    advfs5_addr_vd(addr), advfs5_addr_blk(addr));
 	} else if (blk && want->level) {
@@ -1480,7 +1510,8 @@ int advfs_v5_map_move_tree(struct txn_map *m, uint32_t vd, uint64_t *pos,
 			} else {
 				m->m.root = new;
 			}
-			if (here.first)
+			/* Blocks of an index do not know their neighbours */
+			if (here.first && !m->map->names)
 				tree_set_right(m, here.level, here.first, new);
 			if (!map_free(m, addr))
 				return t->err;
@@ -1505,7 +1536,7 @@ static int map_state(struct txn_map *m, enum advfs5_map_state state)
 	case ADVFS5_MAP_IO:
 		return advfs_v5_txn_fail(m->t, -EIO);	/* or what it was before */
 	case ADVFS5_MAP_FULL:
-		return advfs_v5_txn_fail(m->t, -EFBIG);
+		return advfs_v5_txn_fail(m->t, m->map->names ? -ENOSPC : -EFBIG);
 	default:
 		advfs_corrupt(m->t->sb, "file %llu of fileset %llu: %s\n",
 		    m->owner.file, m->owner.fileset,
@@ -1579,6 +1610,119 @@ int advfs_v5_map_cut(struct txn_map *m, uint64_t end,
 	return map_state(m, advfs5_map_cut(&m->m, &m->io, end, gone));
 }
 
+/* What the library changes of an index is also in the map */
+static struct advfs5_index index_of(const struct txn_map *m)
+{
+	return (struct advfs5_index){ .count = m->m.count, .root = m->m.root,
+		.height = m->m.height };
+}
+
+static int index_changed(struct txn_map *m, const struct advfs5_index *ix,
+    enum advfs5_map_state state)
+{
+	m->m.count = ix->count;
+	m->m.root = ix->root;
+	m->m.height = ix->height;
+	brelse(m->looked);
+	m->looked = NULL;
+	return map_state(m, state);
+}
+
+/* See advfs5_index_add() */
+int advfs_v5_names_add(struct txn_map *m, uint64_t hash, uint64_t blk)
+{
+	struct advfs5_index ix = index_of(m);
+
+	if (m->t->err)
+		return m->t->err;
+	m->here = true;
+	return index_changed(m, &ix, advfs5_index_add(&ix, &m->io, hash, blk));
+}
+
+/* See advfs5_index_remove() */
+int advfs_v5_names_remove(struct txn_map *m, uint64_t hash, uint64_t blk)
+{
+	struct advfs5_index ix = index_of(m);
+
+	if (m->t->err)
+		return m->t->err;
+	return index_changed(m, &ix, advfs5_index_remove(&ix, &m->io, hash,
+	    blk));
+}
+
+/* Free blocks of the index, as many as fit in a transaction */
+int advfs_v5_names_cut(struct txn_map *m, bool *more)
+{
+	struct advfs5_index ix = index_of(m);
+	enum advfs5_map_state state = ADVFS5_MAP_OK;
+
+	while (ix.height && state == ADVFS5_MAP_OK && !m->t->err &&
+	    !advfs_v5_txn_half_full(m->t))
+		state = advfs5_index_cut(&ix, &m->io);
+	*more = ix.height;
+	return index_changed(m, &ix, state);
+}
+
+void advfs_v5_names_old(struct txn_map *m)
+{
+	m->state = ADVFS5_INDEX_OLD;
+}
+
+bool advfs_v5_names_room(struct txn_map *m)
+{
+	const advfs5_cell_t *c = advfs_v5_txn_cell(m->t, m->cell, &m->owner);
+
+	return c && advfs5_cell_room(c) >= sizeof(advfs5_root_t);
+}
+
+/* Has this transaction made the index? */
+bool advfs_v5_names_made(const struct v5_txn *t, const struct v5_map *map)
+{
+	uint32_t i;
+
+	for (i = 0; i < t->nr_map; i++)
+		if (t->map[i].map == map)
+			return t->map[i].here && !map->here;
+	return false;
+}
+
+/* After an error of an index that will not be used next time */
+void advfs_v5_txn_again(struct v5_txn *t)
+{
+	t->again = true;
+}
+
+/* Nothing has changed, and nothing will. Only for the newest map. */
+int advfs_v5_txn_map_forget(struct txn_map *m)
+{
+	WARN_ON_ONCE(m != &m->t->map[m->t->nr_map - 1]);
+	m->t->nr_map--;
+	return m->t->err;
+}
+
+/* The record of an index stays, also when it has no names any more */
+static bool names_write(struct txn_map *m, advfs5_cell_t *c)
+{
+	advfs5_root_t *root = (advfs5_root_t *)advfs5_cellrec_find(c,
+	    ADVFS5_CR_INDEX);
+
+	if (!root) {
+		root = advfs5_cellrec_add_behind(c, advfs5_cellrec_next(c, NULL),
+		    ADVFS5_CR_INDEX, sizeof(*root));
+		if (!root)
+			return false;
+		((advfs5_cellrec_t *)root - 1)->unknown = ADVFS5_UNKNOWN_READ;
+		memset(root, 0, sizeof(*root));
+		root->type = ADVFS5_TREE_NAMES;
+		root->hash = ADVFS5_HASH_SIPHASH_2_4;
+	}
+	root->root = ADVFS_W64(m->m.root);
+	root->height = m->m.height;
+	root->count = ADVFS_W64(m->m.count);
+	root->state = m->state;
+	return true;
+}
+
 /*
  * The last call for a map: write its record into the cell, and the numbers into
  * the record of the file. blks is how many more blocks the file has that are not
@@ -1596,6 +1740,11 @@ int64_t advfs_v5_map_done(struct txn_map *m, int64_t blks)
 
 	if (!c)
 		return 0;
+	if (m->map->names) {
+		if (WARN_ON_ONCE(!names_write(m, c)))
+			goto bug;
+		goto count;
+	}
 	if (WARN_ON_ONCE(m->done))
 		goto bug;
 	if (m->m.height) {
@@ -1610,7 +1759,7 @@ int64_t advfs_v5_map_done(struct txn_map *m, int64_t blks)
 			return 0;
 		}
 	}
-	r = map_rec(c);
+	r = map_rec(c, false);
 	if (r && (!len || ADVFS_R16(r->type) != type)) {
 		advfs5_cellrec_remove(c, r);
 		r = NULL;
@@ -1640,9 +1789,12 @@ int64_t advfs_v5_map_done(struct txn_map *m, int64_t blks)
 				((advfs5_extent_t *)p)[i] = m->m.list[i];
 		}
 	}
+count:
 	f = (advfs5_file_t *)advfs5_cellrec_find(c, ADVFS5_CR_FILE);
-	f->extents = ADVFS_W64(m->m.count);
+	if (!m->map->names)
+		f->extents = ADVFS_W64(m->m.count);
 	blks += m->tree_blks;
+	m->tree_blks = 0;
 	f->blks = ADVFS_W64(ADVFS_R64(f->blks) + blks);
 	m->done = true;
 	return blks;
@@ -1659,6 +1811,9 @@ static void map_install(struct txn_map *m)
 	m->map->nr = m->m.height ? 0 : m->m.count;
 	m->map->height = m->m.height;
 	m->map->root = m->m.root;
+	m->map->count = m->m.count;
+	m->map->here = m->here;
+	m->map->state = m->state;
 	/* See map_gen() */
 	smp_store_release(&m->map->gen, m->map->gen + 1);
 	m->list = NULL;
@@ -1681,6 +1836,7 @@ static struct v5_txn *txn_begin(struct super_block *sb)
 	t->nr = t->nr_free = t->nr_map = 0;
 	t->free = 0;
 	t->keep = false;
+	t->again = false;
 	t->limits = false;
 	t->grow_cells = 0;
 	memset(t->vol_free, 0, (V5_SB(sb)->sbi.max_vd_index + 1) *
@@ -2029,7 +2185,7 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 	struct v5_set *set;
 	struct v5_quota *quota;
 	struct v5_txn *t;
-	bool keep, waited = false, held = false;
+	bool keep, again, waited = false, held = false;
 	unsigned int trims;
 	uint32_t cells;
 	uint64_t pos;
@@ -2053,8 +2209,11 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 		quota = t->grow_quota;
 		pos = t->quota_pos;
 		keep = t->keep;
+		again = t->err == -EUCLEAN && t->again;
 		err = txn_end(t, err, done, arg);
-		if (err == -EAGAIN && (cells || set))
+		if (again)
+			err = 0;
+		else if (err == -EAGAIN && (cells || set))
 			err = txn_grow(sb, cells, set, keep);
 		else if (err == -EAGAIN && quota)
 			err = advfs_v5_quota_grow(sb, quota, pos, keep);

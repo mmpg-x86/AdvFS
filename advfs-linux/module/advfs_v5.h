@@ -27,8 +27,10 @@
 #include "advfs5_map.h"
 #include "advfs5_quota.h"
 #include "advfs5_tree.h"
+#include "advfs5_index.h"
 
-/* Where the blocks of a file are: a list, a tree, or nowhere */
+/* Where the blocks of a file are: a list, a tree, or nowhere. Or the tree with the
+ * index of a folder. */
 struct v5_map {
 	/* Held for a lookup, and while a transaction changes the blocks of the
 	 * tree and what is here */
@@ -39,6 +41,23 @@ struct v5_map {
 	uint32_t		height;		/* of the tree, or 0 */
 	uint64_t		root;
 	unsigned int		gen;		/* another one after a change */
+	bool			names;		/* this is an index */
+	bool			here;		/* and the folder has it */
+	uint8_t			state;		/* ADVFS5_INDEX_ */
+	uint64_t		count;		/* names in it */
+};
+
+/* The index of a folder on the disk, or room for one. Others than map and wrong are
+ * only used with the inode lock, for new names. */
+#define V5_NAMES_ROOM	4U
+struct v5_names {
+	struct v5_map		map;
+	bool			wrong;		/* not to be used */
+	unsigned int		next;		/* in room */
+	uint64_t		room[V5_NAMES_ROOM];	/* blocks that have lost a
+							 * name */
+	uint64_t		cur;		/* the one with the last new name */
+	uint64_t		scan;		/* the last look was here */
 };
 
 struct v5_vol {
@@ -252,13 +271,21 @@ struct v5_inode {
 	struct mutex		index_lock;	/* for making the index */
 	unsigned long		index_wait;	/* jiffies, or 0. None before
 						 * that. */
-	struct v5_index		*index;		/* of a large folder */
+	struct v5_index		*index;		/* of a large folder, in memory */
+	struct v5_names		*names;		/* the same on the disk. Stays until
+						 * the inode goes. */
 	struct inode		vfs_inode;
 };
 
 static inline struct v5_sb *V5_SB(struct super_block *sb)
 {
 	return container_of(ADVFS_SB(sb), struct v5_sb, sbi);
+}
+
+/* Can folders have an index on the disk? */
+static inline bool advfs_v5_has_index(const struct v5_sb *vs)
+{
+	return ADVFS_R64(vs->hdr.ro_compat) & ADVFS5_RO_COMPAT_INDEX;
 }
 
 static inline struct v5_inode *V5_I(struct inode *inode)
@@ -285,6 +312,14 @@ int advfs_v5_lookup(struct super_block *sb, struct v5_map *map, uint64_t blk,
 /* The map of a file from its first cell */
 int advfs_v5_map_init(struct v5_map *map, const advfs5_cell_t *c);
 void advfs_v5_map_free(struct v5_map *map);
+
+/* The index of a folder from its first cell, if it has one */
+struct v5_names *advfs_v5_names_new(const struct advfs5_cell_owner *owner);
+int advfs_v5_names_init(struct v5_inode *vi, const advfs5_cell_t *c);
+
+/* The block of the folder that the index has for a key, or all ones */
+int advfs_v5_names_find(struct super_block *sb, struct v5_map *map, uint64_t key,
+    uint64_t *blk);
 
 /* Copy a cell. All checks were done if this succeeds. */
 int advfs_v5_read_cell(struct super_block *sb, uint64_t addr,
@@ -374,6 +409,20 @@ int advfs_v5_map_cut(struct txn_map *m, uint64_t end,
     struct advfs5_extent *gone);
 bool advfs_v5_map_last(struct txn_map *m, struct advfs5_extent *x);
 int64_t advfs_v5_map_done(struct txn_map *m, int64_t blks);
+
+/* For the index of a folder. advfs_v5_map_done() is called after each change, and there
+ * can be more changes after it. */
+int advfs_v5_names_add(struct txn_map *m, uint64_t hash, uint64_t blk);
+int advfs_v5_names_remove(struct txn_map *m, uint64_t hash, uint64_t blk);
+int advfs_v5_names_cut(struct txn_map *m, bool *more);
+/* It is not kept up any more */
+void advfs_v5_names_old(struct txn_map *m);
+/* Has the cell of the folder room for its record? */
+bool advfs_v5_names_room(struct txn_map *m);
+bool advfs_v5_names_made(const struct v5_txn *t, const struct v5_map *map);
+int advfs_v5_txn_map_forget(struct txn_map *m);
+/* If it ends with -EUCLEAN, advfs_v5_run() tries once more */
+void advfs_v5_txn_again(struct v5_txn *t);
 int advfs_v5_map_move_tree(struct txn_map *m, uint32_t vd, uint64_t *pos,
     bool *moved);
 int advfs_v5_txn_move_blk(struct v5_txn *t, uint64_t from, uint64_t to,

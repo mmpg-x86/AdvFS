@@ -173,6 +173,86 @@ void advfs_v5_map_free(struct v5_map *map)
 	map->nr = map->height = 0;
 }
 
+struct v5_names *advfs_v5_names_new(const struct advfs5_cell_owner *owner)
+{
+	struct v5_names *n = kzalloc(sizeof(*n), GFP_NOFS | __GFP_ACCOUNT);
+	unsigned int i;
+
+	if (!n)
+		return NULL;
+	init_rwsem(&n->map.sem);
+	n->map.names = true;
+	n->map.owner = (struct advfs5_blk_owner){ .magic = ADVFS5_BLK_TREE,
+		.fileset = owner->fileset, .file = owner->file,
+		.reuse = owner->reuse };
+	for (i = 0; i < V5_NAMES_ROOM; i++)
+		n->room[i] = ~0ULL;
+	n->cur = ~0ULL;
+	return n;
+}
+
+int advfs_v5_names_init(struct v5_inode *vi, const advfs5_cell_t *c)
+{
+	const advfs5_root_t *root = advfs5_cellrec_find(c, ADVFS5_CR_INDEX);
+	const struct advfs5_cell_owner owner = {
+		.fileset = ADVFS_R64(c->fileset), .file = ADVFS_R64(c->file),
+		.reuse = ADVFS_R32(c->reuse) };
+	struct v5_names *n;
+
+	if (!root)
+		return 0;
+	n = advfs_v5_names_new(&owner);
+	if (!n)
+		return -ENOMEM;
+	n->map.root = ADVFS_R64(root->root);
+	n->map.height = root->height;
+	n->map.count = ADVFS_R64(root->count);
+	n->map.state = root->state;
+	n->map.here = true;
+	/* One with another hash than ours is still a tree that has its blocks */
+	n->wrong = root->hash != ADVFS5_HASH_SIPHASH_2_4 ||
+	    !advfs_v5_has_index(V5_SB(vi->vfs_inode.i_sb));
+	vi->names = n;
+	return 0;
+}
+
+int advfs_v5_names_find(struct super_block *sb, struct v5_map *map, uint64_t key,
+    uint64_t *blk)
+{
+	const int idx = srcu_read_lock(&V5_SB(sb)->vol_srcu);
+	struct advfs5_tree_want want = { .end = ~0ULL };
+	struct buffer_head *bh;
+	bool ok = true, leaf;
+	uint64_t addr;
+	int err = 0;
+
+	/* See advfs_v5_map_bread() */
+	down_read(&map->sem);
+	*blk = map->root;
+	want.level = map->height - 1;
+	leaf = !map->height;
+	if (leaf)
+		*blk = ~0ULL;
+	while (!leaf && ok) {
+		bh = advfs_v5_bread(sb, *blk, &map->owner);
+		if (IS_ERR(bh)) {
+			err = PTR_ERR(bh);
+			break;
+		}
+		leaf = !want.level;
+		addr = *blk;
+		ok = advfs5_index_step(bh->b_data, key, &want, blk);
+		if (!ok)
+			advfs_corrupt(sb, "file %llu of fileset %llu: block %llu of volume %u does not fit into the index\n",
+			    map->owner.file, map->owner.fileset,
+			    advfs5_addr_blk(addr), advfs5_addr_vd(addr));
+		brelse(bh);
+	}
+	up_read(&map->sem);
+	srcu_read_unlock(&V5_SB(sb)->vol_srcu, idx);
+	return ok ? err : -EUCLEAN;
+}
+
 /* The last piece in a tree that does not start behind blk */
 static int v5_tree_lookup(struct super_block *sb, const struct v5_map *map,
     uint64_t blk, struct advfs5_extent *x)
