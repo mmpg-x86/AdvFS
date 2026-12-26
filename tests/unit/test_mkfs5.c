@@ -3645,6 +3645,14 @@ files_size(void)
 	leaked();
 }
 
+/* The directory of a fileset seems to have almost all of the volume */
+static void
+files_long(void)
+{
+	IN_CELL(C_FSET, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[1].off = ADVFS_W64(60000ULL));
+}
+
 /* Errors in files and folders that can be there together */
 static void
 spoil_files(void)
@@ -3747,6 +3755,14 @@ files_test(void)
 	if (mem == NULL || bad == NULL)
 		return;
 	keep(mem, false);
+	/* For its entries there is less memory than for those of the volume */
+	files_long();
+	keep(bad, false);
+	refused(__LINE__, "-y", 4, "blocks have another owner too", bad);
+	snprintf(cmd, sizeof(cmd), "ulimit -v 400000; %s", FSCK_PATH);
+	expect(__LINE__, run(cmd, "-n", ""), 4, "it has 60000 blocks");
+	CHECK(strstr(out, "3 files, 2 folders, 1 other, ") != NULL);
+	keep(mem, true);
 	for (i = 0; i < sizeof(make) / sizeof(make[0]); i++) {
 		if (make[i] == fixed_nlink && advfs5_cells_per_blk(bs) <=
 		    ADVFS5_FIXED_COUNT)

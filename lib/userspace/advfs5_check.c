@@ -2516,7 +2516,26 @@ check_no_quota(struct check *ck, struct fileset *s)
 	}
 }
 
-/* Read all entries of a file directory.  Gives the addresses and counters. */
+/* Make room for n entries, of max at most.  *all has *alloc of them. */
+static bool
+more_entries(advfs5_filenum_t **all, uint64_t *alloc, uint64_t n, uint64_t max)
+{
+	advfs5_filenum_t *more;
+
+	if (n <= *alloc)
+		return true;
+	n = n > max / 2U ? max : 2U * n;
+	more = realloc(*all, (size_t)n * sizeof(**all));
+	if (more == NULL)
+		return false;
+	*all = more;
+	*alloc = n;
+	return true;
+}
+
+/* Read all entries of a file directory.  Gives the addresses and counters, up to
+ * the last block that is good: its size can be damaged, and then it seems to
+ * have most of the volume. */
 static advfs5_filenum_t *
 read_directory(struct check *ck, const advfs5_map_t *map,
     struct advfs5_blk_owner *owner, uint64_t *nfile, const char *who)
@@ -2526,11 +2545,11 @@ read_directory(struct check *ck, const advfs5_map_t *map,
 	const advfs5_filenum_t *e;
 	advfs5_filenum_t *all;
 	struct group g;
-	uint64_t pos, n = 0;
+	uint64_t pos, n = 0, good = 0, alloc = per;
 	uint32_t i, spare;
 	bool full;
 
-	all = calloc((size_t)map->end + 1U, per * sizeof(*all));
+	all = malloc(per * sizeof(*all));
 	if (all == NULL) {
 		ck->rc = ADVFS_E_NOMEM;
 		return NULL;
@@ -2543,10 +2562,16 @@ read_directory(struct check *ck, const advfs5_map_t *map,
 			continue;
 		}
 		if (!group_block(ck, &g, map, owner, pos, ADVFS5_BLK_FILES)) {
-			for (i = 0; i < per; i++)
-				all[n++].spare = UNREAD;
+			n += per;
 			continue;
 		}
+		if (!more_entries(&all, &alloc, n + per, map->end * per)) {
+			ck->rc = ADVFS_E_NOMEM;
+			break;
+		}
+		for (; good < n; good++)
+			all[good] = (advfs5_filenum_t){ .spare = UNREAD };
+		good += per;
 		e = (const void *)(ck->buf + sizeof(advfs5_blk_t));
 		full = true;
 		spare = 0;
@@ -2566,7 +2591,7 @@ read_directory(struct check *ck, const advfs5_map_t *map,
 			group_full(ck, &g, pos, full);
 	}
 	group_free(&g);
-	*nfile = n;
+	*nfile = good;
 	return all;
 }
 
@@ -2720,7 +2745,8 @@ check_fileset(struct check *ck, uint64_t num, const advfs5_filenum_t *entry)
 	if (!meta_file(ck, &c, ADVFS_R64(entry->cell), &map, true, who))
 		return;
 	e = read_directory(ck, &map, &blk, &s.nfile, who);
-	s.file = e == NULL ? NULL : calloc((size_t)s.nfile + 1U,
+	/* Also without any file there is a place for the root folder */
+	s.file = e == NULL ? NULL : calloc((size_t)s.nfile + ADVFS5_FILE_FIRST,
 	    sizeof(*s.file));
 	if (s.file == NULL) {
 		ck->rc = ADVFS_E_NOMEM;
