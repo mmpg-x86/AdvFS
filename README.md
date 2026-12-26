@@ -40,7 +40,8 @@ them build on a single, validated description of the on-disk format.
 ```
 include/advfs/   on-disk format: the one definition of every structure (ods.h)
 lib/             shared library code (BMT walk, extents) and I/O backends
-tools/           mkfs_advfs, fsck_advfs, advfsdb, advfs-replay (docs/20_tools)
+tools/           mkfs_advfs, fsck_advfs, advfsdb, advfs-replay, advfs-vrestore
+                 (docs/20_tools)
 tests/           unit, integration and fuzz tests for the shared code and tools
 advfs-linux/     Linux kernel module (module/) and its test suite (tests/)
 advfs-bsd/       NetBSD kernel module (module/) and the 2019 port (legacy-msfs/)
@@ -65,7 +66,9 @@ On NetBSD, each tool directory also has a `Makefile.netbsd` for `bsd.prog.mk`.
 These builds have not been run.
 
 The userspace tools and their tests are described in
-[docs/20_tools/](docs/20_tools/README.md).
+[docs/20_tools/](docs/20_tools/README.md).  One of them,
+[`advfs-vrestore`](docs/20_tools/advfs-vrestore.md), copies files out of
+backups made by `vdump` of Tru64 UNIX.
 
 ## Development flow
 
