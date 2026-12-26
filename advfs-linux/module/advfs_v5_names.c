@@ -522,7 +522,7 @@ static int work_add(struct v5_txn *t, struct inode *inode, uint32_t kind,
 
 	if (mine)
 		owner.pos = div_u64_rem(V5_I(inode)->work, per, &i);
-	for (; !mine && owner.pos < vs->work_blks; owner.pos++) {
+	for (; !mine && !w && owner.pos < vs->work_blks; owner.pos++) {
 		struct buffer_head *bh;
 		void *p;
 
@@ -532,15 +532,38 @@ static int work_add(struct v5_txn *t, struct inode *inode, uint32_t kind,
 		for (i = 0; i < per && work_at(p, i)->file; i++)
 			;
 		brelse(bh);
-		if (i < per)
+		if (i == per)
+			continue;
+		p = advfs_v5_txn_map_get(t, &vs->work, &owner);
+		if (!p)
+			return -EIO;
+		/* The first ones can belong to other transactions */
+		for (; i < per && !w; i++) {
+			if (work_at(p, i)->file || !advfs_v5_txn_own_free(t,
+			    work_at(p, i), sizeof(*w)))
+				continue;
+			if (!work_at(p, i)->file)
+				w = work_at(p, i);
+			else
+				advfs_v5_txn_not_free(t);
+		}
+		if (advfs_v5_txn_err(t))
+			return -EIO;
+		if (w) {
+			i--;
 			break;
+		}
 	}
-	if (owner.pos < vs->work_blks) {
+	if (mine) {
 		w = work_at(advfs_v5_txn_map_get(t, &vs->work, &owner), i);
-	} else {
+		if (w && !advfs_v5_txn_own_rest(t, w, sizeof(*w)))
+			return -EIO;
+	} else if (!w) {
 		advfs5_cell_t *c;
 		advfs5_file_t *f;
 
+		if (!advfs_v5_txn_alone(t))
+			return -EIO;
 		x.off = owner.pos;
 		i = 0;
 		if (!advfs_v5_alloc(t, &x.vd, 0, 1, &x.blk))
@@ -581,7 +604,7 @@ static int work_remove(struct v5_txn *t, struct inode *inode, uint64_t index)
 	owner.pos = div_u64_rem(index, advfs5_per_blk(vs->blk_size,
 	    sizeof(*w)), &i);
 	w = work_at(advfs_v5_txn_map_get(t, &vs->work, &owner), i);
-	if (!w)
+	if (!w || !advfs_v5_txn_own_rest(t, w, sizeof(*w)))
 		return -EIO;
 	if (WARN_ON_ONCE(ADVFS_R64(w->file) != V5_I(inode)->file))
 		return -EIO;

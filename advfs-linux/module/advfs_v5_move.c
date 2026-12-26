@@ -59,6 +59,7 @@ static advfs5_filenum_t *num_entry(struct v5_txn *t, const struct part *p)
 	struct v5_sb *vs = V5_SB(p->sb);
 	struct advfs5_blk_owner owner = { .magic = ADVFS5_BLK_FILES,
 		.file = ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_FILESETS) };
+	advfs5_filenum_t *e;
 	uint32_t i;
 	void *blk;
 
@@ -66,8 +67,10 @@ static advfs5_filenum_t *num_entry(struct v5_txn *t, const struct part *p)
 		return advfs_v5_txn_num(t, p->set, p->owner.file);
 	owner.pos = advfs5_filenum_blk(vs->blk_size, p->set->num, &i);
 	blk = advfs_v5_txn_map_get(t, &vs->set_dir, &owner);
-	return blk ? (advfs5_filenum_t *)(blk + sizeof(advfs5_blk_t)) + i :
-	    NULL;
+	if (!blk)
+		return NULL;
+	e = (advfs5_filenum_t *)(blk + sizeof(advfs5_blk_t)) + i;
+	return advfs_v5_txn_own_rest(t, e, sizeof(*e)) ? e : NULL;
 }
 
 static int cells_txn(struct v5_txn *t, void *arg)

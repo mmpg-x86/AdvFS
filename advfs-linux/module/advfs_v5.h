@@ -401,6 +401,10 @@ bool advfs_v5_txn_half_full(const struct v5_txn *t);
 void advfs_v5_txn_size(struct v5_txn *t, uint64_t *size, uint64_t new_size);
 void advfs_v5_txn_share(struct v5_txn *t, struct v5_map *map,
     const struct advfs5_blk_owner *owner);
+bool advfs_v5_txn_own_free(struct v5_txn *t, void *p, uint32_t len);
+void advfs_v5_txn_not_free(struct v5_txn *t);
+bool advfs_v5_txn_own_rest(struct v5_txn *t, void *p, uint32_t len);
+bool advfs_v5_txn_alone(struct v5_txn *t);
 struct v5_wish *advfs_v5_txn_wish(struct v5_txn *t, struct v5_quota *q,
     uint32_t id);
 void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
