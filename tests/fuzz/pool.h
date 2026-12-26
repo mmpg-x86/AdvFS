@@ -306,6 +306,7 @@ pool_damage(struct pool *p, struct fuzz_in *in)
 	struct pool_blk *b = &p->blk[fuzz_u8(in) % 16];
 	uint8_t where = fuzz_u8(in) % p->max, how = fuzz_u8(in);
 	uint64_t x = fuzz_num(in);
+	const struct pool_blk *other = &p->blk[x % 16];
 	advfs5_extent_t *e;
 	advfs5_tree_t *t;
 	uint32_t at;
@@ -315,7 +316,22 @@ pool_damage(struct pool *p, struct fuzz_in *in)
 	memcpy(b->old, b->data, POOL_SIZE);
 	t = (advfs5_tree_t *)(b->data + sizeof(advfs5_blk_t));
 	e = (advfs5_extent_t *)(t + 1);
-	switch (how % 8) {
+	/* The first key of another block is just where this one can begin or end */
+	if (how & 0x20 && other->data != NULL)
+		x = ADVFS_R64(((const advfs5_extent_t *)(other->data +
+		    sizeof(advfs5_blk_t) + sizeof(*t)))->off) + (how >> 6) - 1;
+	switch (how % 16) {
+	case 8:
+		/* The same block in the other kind of tree */
+		if (ADVFS_R16(t->type) == ADVFS5_TREE_NAMES) {
+			t->type = ADVFS_W16(ADVFS5_TREE_EXTENTS);
+			t->first = e[0].off;
+			t->end = ADVFS_W64(~0ULL);
+		} else {
+			t->type = ADVFS_W16(ADVFS5_TREE_NAMES);
+			t->first = t->end = t->right = 0;
+		}
+		break;
 	case 0:
 		t->level = (uint8_t)x;
 		break;
@@ -333,15 +349,18 @@ pool_damage(struct pool *p, struct fuzz_in *in)
 		    POOL_FIRST + x % 16));
 		break;
 	case 5:
+	case 13:
 		e[where].off = ADVFS_W64(x);
 		if (where == 0)
 			t->first = e[0].off;
 		break;
 	case 6:
+	case 14:
 		/* Another block of the tree, also the block itself */
 		e[where].at = ADVFS_W64(advfs5_addr(1, POOL_FIRST + x % 16));
 		break;
 	case 7:
+	case 15:
 		e[where].at = ADVFS_W64(x);
 		break;
 	}
