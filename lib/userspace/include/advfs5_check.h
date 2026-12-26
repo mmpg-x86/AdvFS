@@ -62,6 +62,15 @@ typedef struct advfs5_check_res {
 					 * and there is no repair for it */
 } advfs5_check_res_t;
 
+/* Whether the check has nothing at all to say, as for a new volume */
+static inline bool
+advfs5_check_nothing(const advfs5_check_res_t *r)
+{
+	return r->nerr + r->nfix + r->nleak + r->nold + r->nstale +
+	    r->nempty == 0 && !r->replay && !r->cut && !r->missing &&
+	    !r->newer && !r->unknown;
+}
+
 /*
  * Check the ndev volumes at dev, which were opened.  Only reads.  Each error is
  * a line in out, which starts with [ERR], [LEAK] or [OLD].  Without another
