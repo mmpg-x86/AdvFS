@@ -3,6 +3,8 @@
 #
 #   make          with libFuzzer, needs clang and its runtime
 #   make check    run the inputs in corpus/ and small changes of them, any compiler
+#   make seeds IMAGES="a.img b.img"
+#                 make corpus/ again, from new volumes of mkfs_advfs
 
 OUT      ?= build
 FUZZERS   = hdr cell folder tree map index log newvol space
@@ -24,7 +26,7 @@ endif
 LIB  = $(wildcard ../../lib/advfs/advfs5_*.c)
 HDRS = $(wildcard *.h ../../lib/advfs/include/advfs5_*.h ../../include/advfs/*.h)
 
-.PHONY: all check clean
+.PHONY: all check seeds clean
 
 all: $(FUZZERS:%=$(OUT)/fuzz_%)
 
@@ -42,6 +44,12 @@ check: $(FUZZERS:%=$(OUT)/run_%)
 		$(OUT)/run_$$f -r $(CHANGES) corpus/$$f/* || exit 1; \
 	done
 
+$(OUT)/seeds: seeds.c $(LIB) $(HDRS)
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -o $@ $< $(LIB)
+
+seeds: $(OUT)/seeds
+	$(OUT)/seeds corpus $(IMAGES)
 
 clean:
 	rm -rf $(OUT)
