@@ -83,20 +83,33 @@
  _require_prjquota()
  {
      [ -n "$1" ] && _dev="$1" || _dev="$TEST_DEV"
-+    [ "$FSTYP" != advfs ] || _notrun "$FSTYP has no project ids"
++    [ "$FSTYP" != advfs ] || grep -q v5 /opt/advfs/format 2>/dev/null || _notrun "$FSTYP has no project ids before version 5"
      if [[ "$FSTYP" == ext[234] ]]; then
  	dumpe2fs -h $_dev 2>&1 | grep -qw project || \
  		_notrun "Project quota not available on this $FSTYP"
-@@ -314,7 +315,7 @@
+@@ -272,6 +273,12 @@
+         if quotaon --help 2>&1 | grep -q -- '--project'; then
+             quotaon --project $SCRATCH_MNT >>$seqres.full 2>&1
+         fi
++        # It does nothing for projects on filesystems that it does not know
++        # Q_XQUOTAON, to count and to have limits
++        [ "$FSTYP" != advfs ] || python3 -c 'import ctypes, sys
++l = ctypes.CDLL(None, use_errno=True)
++print(l.quotactl(0x580102, sys.argv[1].encode(), 0, ctypes.byref(ctypes.c_uint(0x30))),
++    ctypes.get_errno())' $SCRATCH_DEV >>$seqres.full 2>&1
+     fi
+     chmod ugo+rwx $SCRATCH_MNT
+ }
+@@ -314,7 +321,7 @@
  		| sed	-e 's/\bpquota/quota/g'	\
  			-e 's/prjquota/quota/g'`
  	# ocfs2 doesn't support "-o projquota"
 -	elif [[ "$FSTYP" == ocfs2 ]]; then
-+	elif [[ "$FSTYP" == ocfs2 || "$FSTYP" == advfs ]]; then
++	elif [[ "$FSTYP" == ocfs2 ]] || { [ "$FSTYP" = advfs ] && ! grep -q v5 /opt/advfs/format 2>/dev/null; }; then
  		OPTS=`echo $OPTS | sed -e 's/prjquota//g'`
  	fi
  	# Ensure we have the given quota option - duplicates are fine
-@@ -335,6 +336,12 @@
+@@ -335,6 +342,12 @@
  
  	VFS_QUOTA=0
  	case $FSTYP in
@@ -109,7 +122,7 @@
  	ext2|ext3|ext4|gfs2|bcachefs)
  		VFS_QUOTA=1
  		quotaon -f -u -g $SCRATCH_MNT 2>/dev/null
-@@ -359,7 +366,10 @@
+@@ -359,7 +372,10 @@
  		sort >$tmp.user.orig
  	repquota -g -n $SCRATCH_MNT  | grep -v "^#0" | _filter_scratch |
  		sort >$tmp.group.orig
