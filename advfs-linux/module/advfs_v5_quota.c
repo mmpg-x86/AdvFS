@@ -171,36 +171,80 @@ int advfs_v5_quota_grow(struct super_block *sb, struct v5_quota *q,
 /* Counting in transactions                                           */
 /* ------------------------------------------------------------------ */
 
+/* Change the use of an id. It has an entry if it gets more. */
+static void change_use(struct v5_txn *t, struct v5_quota *q, uint32_t id,
+    int64_t files, int64_t blks)
+{
+	const struct advfs5_blk_owner *owner = &q->map.owner;
+	advfs5_quota_t *e = txn_entry(t, q, id, files > 0 || blks > 0);
+
+	/* It is tried again with the entry, or has failed */
+	if (advfs_v5_txn_err(t))
+		return;
+	if (!e)
+		advfs_corrupt(advfs_v5_txn_sb(t), "file %llu of fileset %llu: the use of id %u is missing, turn quotas off and on\n",
+		    owner->file, owner->fileset, id);
+	/* A wrong use is no reason to keep a file from being deleted */
+	else if (advfs5_quota_charge(e, id, blks, files,
+	    ktime_get_real_seconds(), &q->grace) == ADVFS5_QUOTA_WRONG)
+		advfs_corrupt(advfs_v5_txn_sb(t), "file %llu of fileset %llu: the use of id %u was wrong, turn quotas off and on\n",
+		    owner->file, owner->fileset, id);
+}
+
+/* The end of a transaction */
+void advfs_v5_quota_book(struct v5_txn *t, const struct v5_wish *w)
+{
+	change_use(t, w->q, w->id, w->files, w->blks);
+}
+
+/* Would it be over a limit with these too? */
+static bool over_limit(struct v5_txn *t, const struct v5_wish *w, int64_t files,
+    int64_t blks)
+{
+	const uint64_t now = ktime_get_real_seconds();
+	advfs5_quota_t e;
+	int err;
+
+	err = read_entry(advfs_v5_txn_sb(t), w->q, w->id, &e);
+	if (err) {
+		advfs_v5_txn_fail(t, err);
+		return false;
+	}
+	advfs5_quota_charge(&e, w->id, w->blks, w->files, now, &w->q->grace);
+	return advfs5_quota_charge(&e, w->id, blks, files, now,
+	    &w->q->grace) == ADVFS5_QUOTA_OVER;
+}
+
+/* The end of the transaction changes the use of an id */
 static int charge_id(struct v5_txn *t, struct v5_quota *q, uint32_t id,
     int64_t files, int64_t blks)
 {
 	struct super_block *sb = advfs_v5_txn_sb(t);
-	advfs5_quota_t *e = txn_entry(t, q, id, files > 0 || blks > 0);
-	const struct advfs5_blk_owner *owner = &q->map.owner;
+	struct advfs5_blk_owner owner;
+	struct advfs5_extent x;
+	struct v5_wish *w;
+	uint32_t i;
+	int err;
 
-	if (!e) {
-		/* It is tried again with the entry, or has failed */
-		if (advfs_v5_txn_err(t))
-			return -EIO;
-		advfs_corrupt(sb, "file %llu of fileset %llu: the use of id %u is missing, turn quotas off and on\n",
-		    owner->file, owner->fileset, id);
-		return 0;
+	owner = quota_owner(q, div_u64_rem(id, quota_per_blk(sb), &i));
+	err = advfs_v5_lookup(sb, &q->map, owner.pos, &x);
+	if (err)
+		return advfs_v5_txn_fail(t, err);
+	if (x.vd) {
+		advfs_v5_txn_share(t, &q->map, &owner);
+	} else if (files > 0 || blks > 0) {
+		advfs_v5_txn_grow_quota(t, q, owner.pos);
+		return -EAGAIN;
 	}
-	switch (advfs5_quota_charge(e, id, blks, files,
-	    ktime_get_real_seconds(), &q->grace)) {
-	case ADVFS5_QUOTA_OK:
-		break;
-	case ADVFS5_QUOTA_OVER:
-		if (advfs_v5_txn_limits(t) && !capable(CAP_SYS_RESOURCE))
-			return advfs_v5_txn_fail(t, -EDQUOT);
-		break;
-	case ADVFS5_QUOTA_WRONG:
-		/* No reason to keep a file from being deleted */
-		advfs_corrupt(sb, "file %llu of fileset %llu: the use of id %u was wrong, turn quotas off and on\n",
-		    owner->file, owner->fileset, id);
-		break;
-	}
-	return 0;
+	w = advfs_v5_txn_wish(t, q, id);
+	if (!w)
+		return -EIO;
+	if (advfs_v5_txn_limits(t) && over_limit(t, w, files, blks) &&
+	    !capable(CAP_SYS_RESOURCE))
+		return advfs_v5_txn_fail(t, -EDQUOT);
+	w->files += files;
+	w->blks += blks;
+	return advfs_v5_txn_err(t);
 }
 
 /* Is the use of this file in the quota? */
@@ -534,12 +578,16 @@ static int count_file(struct v5_txn *t, struct turn_on *a, uint64_t file,
 	f = advfs5_cellrec_find(&a->c, ADVFS5_CR_FILE);
 	if (!f)
 		return -EOPNOTSUPP;	/* of a newer version */
-	for (type = 0; type < V5_QUOTAS && !err; type++)
-		if (a->types & BIT(type))
-			err = charge_id(t, &a->set->quota[type],
-			    ADVFS_R32(type == USRQUOTA ? f->uid :
-			    type == GRPQUOTA ? f->gid : f->project), 1,
-			    ADVFS_R64(f->blks));
+	/* These are the ids of many files, and nobody else has a transaction now */
+	for (type = 0; type < V5_QUOTAS && !err; type++) {
+		if (!(a->types & BIT(type)))
+			continue;
+		change_use(t, &a->set->quota[type],
+		    ADVFS_R32(type == USRQUOTA ? f->uid :
+		    type == GRPQUOTA ? f->gid : f->project), 1,
+		    ADVFS_R64(f->blks));
+		err = advfs_v5_txn_err(t);
+	}
 	return err;
 }
 

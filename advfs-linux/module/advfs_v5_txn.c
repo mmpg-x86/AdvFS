@@ -33,6 +33,7 @@
 #define TXN_BLKS	64U
 #define TXN_FREES	64U
 #define TXN_TAKES	64U
+#define TXN_WISHES	32U	/* 5 files with 3 quotas, and one more owner */
 #define TXN_MAPS	8U
 
 /* Transactions at a time. Large blocks need more memory for each. */
@@ -91,6 +92,10 @@ struct v5_txn {
 	struct txn_shared	shared[TXN_BLKS];
 	uint32_t		nr_take;
 	struct txn_take		take[TXN_TAKES];
+	uint32_t		nr_wish;
+	struct v5_wish		wish[TXN_WISHES];
+	struct v5_set		*set;		/* gets these files and blocks */
+	int64_t			set_files, set_blks;
 	uint32_t		nr_free;
 	struct advfs_log5_free	f[TXN_FREES];
 	uint32_t		nr_map;
@@ -299,7 +304,7 @@ void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
 }
 
 /* The end of the transaction changes this block */
-static void txn_share(struct v5_txn *t, struct v5_map *map,
+void advfs_v5_txn_share(struct v5_txn *t, struct v5_map *map,
     const struct advfs5_blk_owner *owner)
 {
 	struct buffer_head *bh;
@@ -338,6 +343,11 @@ static void txn_copy_shared(struct v5_txn *t)
 	for (i = 0; i < t->nr_shared; i++) {
 		struct buffer_head *bh = t->shared[i].bh;
 
+		/* It can have changed another cell of the block */
+		if (txn_find(t, t->shared[i].vd, bh->b_blocknr) >= 0) {
+			brelse(bh);
+			continue;
+		}
 		memcpy(txn_add(t, bh, t->shared[i].vd, false), bh->b_data,
 		    V5_SB(t->sb)->blk_size);
 	}
@@ -503,7 +513,7 @@ static int space_share(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len
 		owner.magic = ADVFS5_BLK_BITMAP;
 		owner.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_BITMAP);
 		owner.pos = area;
-		txn_share(t, &vol->bitmap, &owner);
+		advfs_v5_txn_share(t, &vol->bitmap, &owner);
 		owner.magic = ADVFS5_BLK_SUMMARY;
 		owner.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_SUMMARY);
 		i = area;
@@ -511,7 +521,7 @@ static int space_share(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len
 			i = div_u64(i, advfs5_per_blk(vs->blk_size, level ?
 			    sizeof(advfs5_areas_t) : sizeof(advfs5_area_t)));
 			owner.pos = ADVFS5_SUM_BLK(level) + i;
-			txn_share(t, &vol->summary, &owner);
+			advfs_v5_txn_share(t, &vol->summary, &owner);
 		}
 	}
 	return t->err;
@@ -1134,6 +1144,21 @@ advfs5_cell_t *advfs_v5_txn_cell(struct v5_txn *t, uint64_t addr,
 	return NULL;
 }
 
+/* Nearly all transactions change the counts in the record of a fileset */
+static void share_cell(struct v5_txn *t, uint64_t addr)
+{
+	struct advfs5_blk_owner owner = { .magic = ADVFS5_BLK_CELLS };
+	struct v5_sb *vs = V5_SB(t->sb);
+	struct advfs5_cell_pos pos;
+
+	/* The end of the transaction finds the wrong address */
+	if (!advfs5_cell_pos(vs->blk_size, addr, &pos) || !vs->vol[pos.vd])
+		return;
+	owner.file = ADVFS5_FIXED_FILE(pos.vd, ADVFS5_FIXED_CELLS);
+	owner.pos = pos.blk;
+	advfs_v5_txn_share(t, &vs->vol[pos.vd]->cells, &owner);
+}
+
 /* The same, to look at it: a copy of the cell, with what this transaction has
  * changed in it */
 int advfs_v5_txn_read_cell(struct v5_txn *t, uint64_t addr,
@@ -1330,6 +1355,73 @@ int advfs_v5_free_cell(struct v5_txn *t, uint64_t addr,
 	vol->next_cell = min(vol->next_cell, pos.blk);
 	vol->cells_full = false;
 	return t->err;
+}
+
+/* ------------------------------------------------------------------ */
+/* What files use                                                     */
+/* ------------------------------------------------------------------ */
+
+/* A file is new or gone, or has more or fewer blocks */
+int advfs_v5_txn_count(struct v5_txn *t, struct inode *inode, int64_t files,
+    int64_t blks)
+{
+	struct v5_set *set = V5_I(inode)->set;
+
+	if (!files && !blks)
+		return t->err;
+	if (WARN_ON_ONCE(t->set && t->set != set))
+		return advfs_v5_txn_fail(t, -EIO);
+	if (!t->set) {
+		t->set = set;
+		t->set_files = t->set_blks = 0;
+		share_cell(t, set->cell);
+	}
+	t->set_files += files;
+	t->set_blks += blks;
+	return advfs_v5_quota_charge(t, inode, files, blks);
+}
+
+/* What this transaction adds to the use of an id. NULL after an error. */
+struct v5_wish *advfs_v5_txn_wish(struct v5_txn *t, struct v5_quota *q,
+    uint32_t id)
+{
+	uint32_t i;
+
+	for (i = 0; i < t->nr_wish; i++)
+		if (t->wish[i].q == q && t->wish[i].id == id)
+			return &t->wish[i];
+	if (WARN_ON_ONCE(i == TXN_WISHES)) {
+		advfs_v5_txn_fail(t, -EIO);
+		return NULL;
+	}
+	t->wish[i] = (struct v5_wish){ .q = q, .id = id };
+	t->nr_wish++;
+	return &t->wish[i];
+}
+
+static void txn_book_use(struct v5_txn *t)
+{
+	const struct v5_set *set = t->set;
+	advfs5_fileset_t *f;
+	advfs5_cell_t *c;
+	uint32_t i;
+
+	if (set && (t->set_files || t->set_blks)) {
+		const struct advfs5_cell_owner owner = {
+			.file = ADVFS5_DIRECTORY_FILE(set->num),
+			.reuse = set->reuse };
+
+		c = advfs_v5_txn_cell(t, set->cell, &owner);
+		if (!c)
+			return;
+		f = (advfs5_fileset_t *)advfs5_cellrec_find(c,
+		    ADVFS5_CR_FILESET);
+		f->files = ADVFS_W64(ADVFS_R64(f->files) + t->set_files);
+		f->blks = ADVFS_W64(ADVFS_R64(f->blks) + t->set_blks);
+	}
+	for (i = 0; i < t->nr_wish && !t->err; i++)
+		if (t->wish[i].files || t->wish[i].blks)
+			advfs_v5_quota_book(t, &t->wish[i]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2098,6 +2190,8 @@ static struct v5_txn *txn_begin(struct super_block *sb)
 	t->scratch = s->scratch;
 	t->err = 0;
 	t->nr = t->nr_free = t->nr_map = t->nr_shared = t->nr_take = 0;
+	t->nr_wish = 0;
+	t->set = NULL;
 	t->free = 0;
 	t->keep = false;
 	t->again = false;
@@ -2241,6 +2335,7 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 	if (!t->err) {
 		txn_copy_shared(t);
 		txn_book_space(t);
+		txn_book_use(t);
 	}
 	if (!t->err)
 		txn_check_cells(t);

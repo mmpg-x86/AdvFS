@@ -53,27 +53,6 @@ advfs5_file_t *advfs_v5_txn_file(struct v5_txn *t, struct inode *inode)
 	    NULL;
 }
 
-/* A file is new or gone, or has more or fewer blocks */
-int advfs_v5_txn_count(struct v5_txn *t, struct inode *inode, int64_t files,
-    int64_t blks)
-{
-	const struct v5_set *set = V5_I(inode)->set;
-	const struct advfs5_cell_owner owner = {
-		.file = ADVFS5_DIRECTORY_FILE(set->num), .reuse = set->reuse };
-	advfs5_fileset_t *f;
-	advfs5_cell_t *c;
-
-	if (!files && !blks)
-		return 0;
-	c = advfs_v5_txn_cell(t, set->cell, &owner);
-	if (!c)
-		return -EIO;
-	f = (advfs5_fileset_t *)advfs5_cellrec_find(c, ADVFS5_CR_FILESET);
-	f->files = ADVFS_W64(ADVFS_R64(f->files) + files);
-	f->blks = ADVFS_W64(ADVFS_R64(f->blks) + blks);
-	return advfs_v5_quota_charge(t, inode, files, blks);
-}
-
 /* What the inode has and other code changes without a transaction */
 void advfs_v5_rec_from_inode(advfs5_file_t *f, struct inode *inode)
 {

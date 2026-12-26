@@ -116,6 +116,13 @@ struct v5_quota {
 	struct advfs5_quota_grace grace;
 };
 
+/* What a transaction adds to the use of an id */
+struct v5_wish {
+	struct v5_quota		*q;
+	int64_t			files, blks;
+	uint32_t		id;
+};
+
 struct v5_set {
 	struct list_head	list;
 	uint32_t		num;
@@ -392,6 +399,10 @@ int advfs_v5_txn_err(const struct v5_txn *t);
 struct super_block *advfs_v5_txn_sb(const struct v5_txn *t);
 bool advfs_v5_txn_half_full(const struct v5_txn *t);
 void advfs_v5_txn_size(struct v5_txn *t, uint64_t *size, uint64_t new_size);
+void advfs_v5_txn_share(struct v5_txn *t, struct v5_map *map,
+    const struct advfs5_blk_owner *owner);
+struct v5_wish *advfs_v5_txn_wish(struct v5_txn *t, struct v5_quota *q,
+    uint32_t id);
 void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
     const struct advfs5_blk_owner *owner);
 const void *advfs_v5_txn_peek(struct v5_txn *t, struct v5_map *map,
@@ -609,6 +620,7 @@ void advfs_v5_quota_free(struct v5_set *set);
 void advfs_v5_quota_statfs(struct inode *inode, struct kstatfs *buf);
 int advfs_v5_quota_grow(struct super_block *sb, struct v5_quota *q,
     uint64_t pos, bool keep);
+void advfs_v5_quota_book(struct v5_txn *t, const struct v5_wish *w);
 int advfs_v5_quota_charge(struct v5_txn *t, struct inode *inode,
     int64_t files, int64_t blks);
 int advfs_v5_quota_move(struct v5_txn *t, struct inode *inode, uint32_t uid,
