@@ -499,6 +499,11 @@ leftover() {	# KiB of a block
 	done
 	[ "$n" = "$(sha256sum < $W/1.img)" ] || fail "$bs: written although a volume is missing"
 	[ "$sum" = "$(sha256sum < $W/2.img)" ] || fail "$bs: written to the old disk"
+	# Volume 1 can be the other one, but then this one cannot go
+	mount -t advfs -o "experimental,volumes=${V[1]}" "${V[3]}" $M ||
+	    fail "$bs: no mount by volume 2"
+	py remove 2 EBUSY || fail "$bs: remove the volume that was mounted"
+	umount $M
 	mnt 3 || { fail "$bs: no mount in the end"; return; }
 	py check a b1 b2 c || fail "$bs: check in the end"
 	umount $M

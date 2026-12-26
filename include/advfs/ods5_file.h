@@ -53,9 +53,23 @@ typedef struct {
 
 ADVFS_STATIC_ASSERT(sizeof(advfs5_tree_t) == 64, advfs5_tree_sz);
 
-#define ADVFS5_TREE_EXTENTS	1U	/* 2 to 6 are kept for later ones */
+#define ADVFS5_TREE_EXTENTS	1U	/* 3 to 6 are kept for later ones */
+#define ADVFS5_TREE_NAMES	2U	/* the index of a folder */
 #define ADVFS5_TREE_VERSION	1U
 #define ADVFS5_TREE_MAX_HEIGHT	8U
+
+/*
+ * The index of a folder. The entries of a leaf are the key of a name and the number
+ * of the block in the folder that has it. The key is the lowest 48 bits of the hash
+ * of the name, and the position of the name among those with the same hash, from 0
+ * without a gap. Above the leaves the first entry has the key 0, and stands for all
+ * from where the block begins. Only the parent knows where that is: first, end and
+ * right are 0. No block is without entries.
+ */
+#define ADVFS5_INDEX_MAX_HEIGHT	6U
+#define ADVFS5_INDEX_POS_BITS	16U
+#define ADVFS5_INDEX_MAX_SAME	0xFFFFU	/* names with the same hash */
+#define ADVFS5_INDEX_MAX_BLK	((1ULL << 51) - 1)
 
 /* ------------------------------------------------------------------ */
 /* Cells                                                              */
@@ -119,8 +133,9 @@ ADVFS_STATIC_ASSERT(sizeof(advfs5_cellrec_t) == 8, advfs5_cellrec_sz);
 #define ADVFS5_CR_FS		9U	/* in fixed cell 6 of volume 1 */
 #define ADVFS5_CR_VOLS		10U	/* there and in its chain */
 #define ADVFS5_CR_RESERVED	11U	/* in fixed cell 5 */
+#define ADVFS5_CR_INDEX		12U	/* the root of the index of a folder,
+					 * with ADVFS5_UNKNOWN_READ */
 #define ADVFS5_CR_VERSION	1U
-/* 12 is kept for the root of the index of a folder */
 
 /* What code may do that does not know a record. All other values are as 0. */
 #define ADVFS5_UNKNOWN_REFUSE	0U	/* not use the file. Always so for a
@@ -196,9 +211,16 @@ typedef struct {
 	uint64_t	root;		/* off 0: address of a block */
 	uint8_t		height;		/* off 8: 1 if the root is a leaf */
 	uint8_t		type;		/* off 9: ADVFS5_TREE_ */
-	uint8_t		spare[6];	/* off 10 */
-	uint64_t	count;		/* off 16: entries in all leaves */
+	uint8_t		hash;		/* off 10: of an index, ADVFS5_HASH_ */
+	uint8_t		state;		/* off 11: of an index, ADVFS5_INDEX_ */
+	uint8_t		spare[4];	/* off 12 */
+	uint64_t	count;		/* off 16: entries in all leaves. An
+					 * index without any has no root. */
 } __attribute__((packed)) advfs5_root_t;
+
+#define ADVFS5_INDEX_GOOD	0U
+#define ADVFS5_INDEX_OLD	1U	/* it is not kept up any more, and only
+					 * tells which blocks it has */
 
 ADVFS_STATIC_ASSERT(sizeof(advfs5_root_t) == 24, advfs5_root_sz);
 

@@ -182,7 +182,8 @@ allowed(enum role role, bool first)
 
 	switch (role) {
 	case ROLE_FILE:
-		return first ? file | any : any | BIT_OF(ADVFS5_CR_ATTR_MORE);
+		return any | (first ? file | BIT_OF(ADVFS5_CR_INDEX) :
+		    BIT_OF(ADVFS5_CR_ATTR_MORE));
 	case ROLE_FIXED:
 		return first ? file : 0;
 	case ROLE_DIRECTORY:
@@ -258,7 +259,7 @@ advfs5_cellrec_known(const advfs5_cellrec_t *r)
 {
 	uint32_t type = ADVFS_R16(r->type);
 
-	return type >= ADVFS5_CR_FILE && type <= ADVFS5_CR_RESERVED &&
+	return type >= ADVFS5_CR_FILE && type <= ADVFS5_CR_INDEX &&
 	    r->version == ADVFS5_CR_VERSION;
 }
 
@@ -330,6 +331,19 @@ root_valid(const advfs5_root_t *t, uint32_t blk_size)
 	return blk_valid(blk_size, ADVFS_R64(t->root)) && t->height != 0 &&
 	    t->height <= ADVFS5_TREE_MAX_HEIGHT &&
 	    t->type == ADVFS5_TREE_EXTENTS && t->count != 0;
+}
+
+static bool
+index_valid(const advfs5_root_t *t, uint32_t blk_size)
+{
+	if (t->type != ADVFS5_TREE_NAMES || t->hash == 0 ||
+	    t->state > ADVFS5_INDEX_OLD || t->spare[0] || t->spare[1] ||
+	    t->spare[2] || t->spare[3])
+		return false;
+	if (t->count == 0)
+		return t->root == 0 && t->height == 0;
+	return blk_valid(blk_size, ADVFS_R64(t->root)) && t->height != 0 &&
+	    t->height <= ADVFS5_INDEX_MAX_HEIGHT;
 }
 
 /* The list of the blocks of a value, or as much of it as is in this cell. There
@@ -445,6 +459,7 @@ rec_check(const advfs5_cell_t *c, const advfs5_cellrec_t *r, uint32_t blk_size,
 		[ADVFS5_CR_VOLUME] = sizeof(advfs5_volume_t),
 		[ADVFS5_CR_FS] = sizeof(advfs5_fs_t),
 		[ADVFS5_CR_RESERVED] = sizeof(advfs5_reserved_t),
+		[ADVFS5_CR_INDEX] = sizeof(advfs5_root_t),
 	};
 	const uint32_t ext = (uint32_t)sizeof(advfs5_extent_t);
 	const void *p = r + 1;
@@ -466,6 +481,9 @@ rec_check(const advfs5_cell_t *c, const advfs5_cellrec_t *r, uint32_t blk_size,
 		break;
 	case ADVFS5_CR_ROOT:
 		ok = root_valid(p, blk_size);
+		break;
+	case ADVFS5_CR_INDEX:
+		ok = index_valid(p, blk_size);
 		break;
 	case ADVFS5_CR_DATA:
 	case ADVFS5_CR_ATTR_MORE:
@@ -555,6 +573,10 @@ forms_agree(const advfs5_cell_t *c, uint32_t data_end, uint32_t *type)
 	if (c->fileset && ADVFS_R64(c->file) == ADVFS5_FILE_ROOT &&
 	    ft != ADVFS5_FT_DIR)
 		return false;
+	if (ft != ADVFS5_FT_DIR && advfs5_cellrec_find(c, ADVFS5_CR_INDEX)) {
+		*type = ADVFS5_CR_INDEX;
+		return false;
+	}
 	if (list) {
 		const advfs5_cellrec_t *r = (const advfs5_cellrec_t *)
 		    (const void *)list - 1;
@@ -624,7 +646,7 @@ advfs5_cell_check(const advfs5_cell_t *c, uint32_t blk_size,
 		if (!r)
 			return ADVFS5_CELL_USED;
 		t = ADVFS_R16(r->type);
-		if (t < ADVFS5_CR_FILE || t > ADVFS5_CR_RESERVED)
+		if (t < ADVFS5_CR_FILE || t > ADVFS5_CR_INDEX)
 			continue;
 		*type = t;
 		/* There can be more than one of these two */
@@ -671,13 +693,14 @@ is_vital(const advfs5_cellrec_t *r)
 {
 	uint32_t type = ADVFS_R16(r->type);
 
-	return type >= ADVFS5_CR_FILE && type <= ADVFS5_CR_RESERVED &&
-	    type != ADVFS5_CR_ATTR && type != ADVFS5_CR_ATTR_MORE;
+	return type >= ADVFS5_CR_FILE && type <= ADVFS5_CR_INDEX &&
+	    type != ADVFS5_CR_ATTR && type != ADVFS5_CR_ATTR_MORE &&
+	    type != ADVFS5_CR_INDEX;
 }
 
-/* Are all marks of a file or fileset known? */
+/* Is all of this record kept right when the file changes? */
 static bool
-marks_known(const advfs5_cellrec_t *r)
+can_write(const advfs5_cellrec_t *r)
 {
 	const void *p = r + 1;
 	uint32_t len = ADVFS_R16(r->len) - HDR;
@@ -691,6 +714,9 @@ marks_known(const advfs5_cellrec_t *r)
 		return len == sizeof(advfs5_fileset_t) &&
 		    !(ADVFS_R32(((const advfs5_fileset_t *)p)->flags) &
 		    ~ADVFS5_FSET_KNOWN);
+	case ADVFS5_CR_INDEX:
+		/* Nothing keeps an index up yet */
+		return false;
 	}
 	return true;
 }
@@ -704,7 +730,7 @@ advfs5_cell_access(const advfs5_cell_t *c)
 
 	while ((r = advfs5_cellrec_next(c, r)) != NULL) {
 		if (advfs5_cellrec_known(r)) {
-			if (!marks_known(r))
+			if (!can_write(r))
 				access = ADVFS5_READ_ONLY;
 			continue;
 		}

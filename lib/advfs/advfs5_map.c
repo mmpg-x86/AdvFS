@@ -456,6 +456,104 @@ advfs5_map_set(struct advfs5_map *m, const struct advfs5_map_io *io,
 }
 
 enum advfs5_map_state
+advfs5_map_get(struct advfs5_map *m, const struct advfs5_map_io *io,
+    uint64_t off, struct advfs5_extent *x)
+{
+	const advfs5_extent_t *e = m->list;
+	enum advfs5_map_state state;
+	uint32_t n = (uint32_t)m->count, i;
+	uint64_t end = 0;
+	struct path p;
+
+	memset(x, 0, sizeof(*x));
+	if (m->height) {
+		state = walk(m, io, off, false, &p);
+		if (state != ADVFS5_MAP_OK)
+			return state;
+		e = entries(p.blk[0]);
+		n = count_of(p.blk[0]);
+		if (n == 0 || !count_fits(m, n))
+			return ADVFS5_MAP_DAMAGED;
+		end = ADVFS_R64(head(p.blk[0])->end);
+	} else if (n) {
+		end = ADVFS_R64(e[n].off);
+	}
+	if (off >= end) {
+		x->off = end;
+		x->len = NO_END - end;
+		return ADVFS5_MAP_OK;
+	}
+	for (i = 0; end_of(e, i, n, end) <= off; i++)
+		;
+	return advfs5_extent_get(&e[i], end_of(e, i, n, end), io->blk_size, x) ?
+	    ADVFS5_MAP_OK : ADVFS5_MAP_DAMAGED;
+}
+
+/* Pieces of a hole that can be where a piece goes: what was a hole before, on both
+ * sides of the end of a block, the old place, and what is behind the end */
+#define MOVE_PIECES	8
+
+enum advfs5_map_state
+advfs5_map_move(struct advfs5_map *m, const struct advfs5_map_io *io,
+    struct advfs5_extent *x, uint64_t to)
+{
+	const uint64_t x_end = x->off + x->len, to_end = to + x->len;
+	const bool back = to > x->off;
+	enum advfs5_map_state state;
+	struct advfs5_extent hole, y = *x;
+	struct piece p;
+	uint64_t n;
+	int i;
+
+	y.off = to;
+	if (x->vd == 0 || !piece_valid(x, io->blk_size, &p) ||
+	    !piece_valid(&y, io->blk_size, &p) || to == x->off)
+		return ADVFS5_MAP_RANGE;
+	/* Not further than the hole goes that is at the far end */
+	state = advfs5_map_get(m, io, back ? to_end - 1 : to, &hole);
+	if (state != ADVFS5_MAP_OK)
+		return state;
+	if (hole.vd != 0)
+		return ADVFS5_MAP_RANGE;
+	if (back && hole.off > x_end && hole.off > to) {
+		n = hole.off - to;
+		x->off += n;
+		x->blk += n;
+		x->len -= n;
+		to += n;
+	} else if (!back && hole.off + hole.len < x->off &&
+	    hole.off + hole.len < to_end) {
+		x->len = hole.off + hole.len - to;
+	}
+
+	hole.off = x->off;
+	hole.len = x->len;
+	hole.blk = 0;
+	hole.unwritten = false;
+	state = advfs5_map_set(m, io, &hole);
+	y = *x;
+	y.off = to;
+	for (i = 0; state == ADVFS5_MAP_OK && y.off < to + x->len; i++) {
+		if (i == MOVE_PIECES)
+			return ADVFS5_MAP_DAMAGED;
+		state = advfs5_map_get(m, io, y.off, &hole);
+		if (state != ADVFS5_MAP_OK)
+			return state;
+		if (hole.vd != 0)
+			return ADVFS5_MAP_RANGE;
+		y.len = to + x->len - y.off;
+		n = hole.off + hole.len - y.off;
+		/* Behind the end it is the first piece of the hole */
+		if (y.off >= hole.off && n < y.len)
+			y.len = n;
+		state = advfs5_map_set(m, io, &y);
+		y.off += y.len;
+		y.blk += y.len;
+	}
+	return state;
+}
+
+enum advfs5_map_state
 advfs5_map_cut(struct advfs5_map *m, const struct advfs5_map_io *io,
     uint64_t new_end, struct advfs5_extent *gone)
 {

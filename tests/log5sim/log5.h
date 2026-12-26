@@ -50,6 +50,8 @@ void io_wait(int id);
 void io_flush(int vd);		/* the cache of one volume */
 bool io_progress(void);		/* a write arrives, false if there is none */
 int io_read(uint64_t off, void *buf, size_t len);	/* or -EIO */
+/* Until the next call, reads find this there. NULL: what was written. */
+void io_overlay(uint64_t off, const void *buf, size_t len);
 
 /* The blocks from this one on are on volume 2. NBLK: there is only volume 1. */
 extern int split;
@@ -80,6 +82,8 @@ void trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 struct advfs5_log_io *log_io(void);
 void log5_format(const struct advfs5_log_geo *g);
 int log5_scan(const struct advfs5_log_geo *g, struct log5_scan *s);
+/* Reads find a log that somebody else has written since, until io_overlay(0, NULL, 0) */
+void log5_alter(const struct advfs5_log_geo *g);
 bool log5_is_known(const struct advfs5_log_geo *g, uint64_t epoch, uint64_t seq);
 
 /* ---- what runs, in log5.c or module5.c ---- */

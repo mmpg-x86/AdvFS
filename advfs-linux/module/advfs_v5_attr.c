@@ -795,8 +795,7 @@ int advfs_v5_set_acl(advfs_idmap_t *idmap, struct dentry *dentry,
 		return acl ? -EACCES : 0;
 	}
 	if (acl) {
-		value = posix_acl_to_xattr(&init_user_ns, acl, &size,
-		    GFP_KERNEL);
+		value = advfs_acl_to_xattr(acl, &size);
 		if (!value)
 			return -ENOMEM;
 	}
@@ -827,7 +826,7 @@ int advfs_v5_acl_chmod(struct inode *inode, umode_t mode)
 	err = __posix_acl_chmod(&acl, GFP_KERNEL, mode);
 	if (err)
 		return err;	/* acl is gone */
-	value = posix_acl_to_xattr(&init_user_ns, acl, &size, GFP_KERNEL);
+	value = advfs_acl_to_xattr(acl, &size);
 	err = value ? set_attr(inode, ADVFS5_ATTR_ACL, "", value, size,
 	    SET_SAME_SIZE, mode) : -ENOMEM;
 	kfree(value);
@@ -869,8 +868,7 @@ static int list_add_attr(struct v5_attr **list, uint8_t space,
 int advfs_v5_new_acl(struct v5_attr **list, struct posix_acl *acl, int type)
 {
 	size_t size;
-	void *value = posix_acl_to_xattr(&init_user_ns, acl, &size,
-	    GFP_KERNEL);
+	void *value = advfs_acl_to_xattr(acl, &size);
 	int err;
 
 	if (!value)

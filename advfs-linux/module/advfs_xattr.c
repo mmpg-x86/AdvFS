@@ -920,8 +920,7 @@ static int advfs_store_acl(struct inode *inode, struct posix_acl *acl,
 	int err;
 
 	if (acl) {
-		value = posix_acl_to_xattr(&init_user_ns, acl, &size,
-		    GFP_KERNEL);
+		value = advfs_acl_to_xattr(acl, &size);
 		if (!value)
 			return -ENOMEM;
 	}

@@ -369,6 +369,7 @@ advfs5_filenum_t *advfs_v5_txn_num(struct v5_txn *t, struct v5_set *set,
 struct txn_map *advfs_v5_txn_map(struct v5_txn *t, struct v5_map *map,
     uint64_t cell, const struct advfs5_cell_owner *owner);
 int advfs_v5_map_set(struct txn_map *m, const struct advfs5_extent *x);
+int advfs_v5_map_move(struct txn_map *m, struct advfs5_extent *x, uint64_t to);
 int advfs_v5_map_cut(struct txn_map *m, uint64_t end,
     struct advfs5_extent *gone);
 bool advfs_v5_map_last(struct txn_map *m, struct advfs5_extent *x);

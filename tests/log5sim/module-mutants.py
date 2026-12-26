@@ -187,6 +187,14 @@ MUTANTS = [
 		("return advfs5_log_add_whole(build, b->vd,",
 		 "return advfs5_log_add_whole(build, 1,"),
 	]),
+	("a log with other contents is taken after a remount", [
+		(" && scan->last.crc == m->crc)", ")"),
+	]),
+	("a mount in between is not noticed after a remount", [
+		("(scan->anchor.generation == m->generation ||\n"
+		 "\t    scan->anchor.generation == m->tried)",
+		 "true"),
+	]),
 ]
 
 

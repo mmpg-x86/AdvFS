@@ -84,3 +84,47 @@ int log5_scan(const struct advfs5_log_geo *g, struct log5_scan *s)
 	} while (s->seg[s->nseg++].seq != s->scan.last.seq);
 	return 0;
 }
+
+/* What a mount of the device somewhere else, or an older copy of it, can leave */
+void log5_alter(const struct advfs5_log_geo *g)
+{
+	static uint8_t mem[MAX_RING][PG];
+	static uint8_t *page[MAX_RING];
+	struct advfs5_log_geo n = *g;
+	struct advfs5_log_scan scan;
+	struct advfs5_log_build b;
+	struct advfs5_log_seg s;
+	uint32_t i;
+
+	n.max_seg = n.max_flight = 0;
+	CHECK(advfs5_log_scan(log_io(), &n, &scan) == ADVFS5_LOG_OK);
+	s = scan.last;
+	switch (rnd(5)) {
+	case 0:		/* it was mounted, and nothing was changed */
+		scan.anchor.generation += 5;
+		advfs5_log_anchor_fill(mem[0], g, 0, &scan.anchor);
+		io_overlay(advfs5_log_anchor_off(g, 0), mem[0], 512);
+		return;
+	case 1:		/* the newest segment is not there yet */
+		memset(mem[0], 0, PG);
+		io_overlay(advfs5_log_ring_off(g, s.pos), mem[0], PG);
+		return;
+	case 2:		/* one more */
+		s.pos = (s.pos + s.pages) % g->ring;
+		s.prev_crc = s.crc;
+		s.durable_seq = s.seq++;
+		s.first_txn = ++s.last_txn;
+		break;
+	case 3:		/* the same number of a segment, but another transaction */
+		s.last_txn++;
+		break;
+	case 4:		/* only the contents are not the same */
+		s.durable_seq -= s.durable_seq > 0;
+		break;
+	}
+	for (i = 0; i < g->max_seg; i++)
+		page[i] = mem[i];
+	advfs5_log_begin(&b, page, g->max_seg);
+	CHECK(advfs5_log_finish(&b, g, scan.anchor.epoch, &s));
+	io_overlay(advfs5_log_ring_off(g, s.pos), mem, s.pages * PG);
+}

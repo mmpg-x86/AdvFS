@@ -59,6 +59,26 @@ elif CMD == "mark":
     struct.pack_into("<I", h, 76, 1)
     struct.pack_into("<I", h, CRC, crc32c(h[:CRC]))
     put(at, h)
+elif CMD == "old":
+    # The identifier of version 4, or nothing
+    put(MAIN + 1372, struct.pack("<I", int(ARGS[0], 0)))
+elif CMD == "nofar":
+    # There is no far copy, and something else is there: an old marked copy
+    put(0, b"boot" * 1024)
+    h = bytearray(get(PLACE["far"], 512))
+    struct.pack_into("<I", h, 76, 1)
+    struct.pack_into("<I", h, CRC, crc32c(h[:CRC]))
+    put(PLACE["far"], h)
+    for at in MAIN, NEAR:
+        h = bytearray(get(at, 512))
+        struct.pack_into("<Q", h, 128, 0)
+        struct.pack_into("<I", h, CRC, crc32c(h[:CRC]))
+        put(at, h)
+elif CMD == "sum":
+    import hashlib
+    print(hashlib.sha256(get(int(ARGS[0]), 65536)).hexdigest())
+elif CMD == "far":
+    print(PLACE["far"])
 elif CMD == "spoil":
     at = PLACE[ARGS[0]] + 300
     put(at, bytes([get(at, 1)[0] ^ 1]))
@@ -157,7 +177,7 @@ copies() {	# image, what, result, h set ...
 }
 
 headers() {	# KiB of a block
-	local g1 g2 i old
+	local g1 g2 i old far
 	truncate -s 200m $W/1.img; truncate -s 100m $W/2.img
 	attach 1 2
 	/opt/advfs/mkfs_advfs -F -x v5 -b "$1"k "${V[1]}" > /tmp/err 2>&1 ||
@@ -218,6 +238,49 @@ fcntl.ioctl(os.open(sys.argv[1], os.O_RDONLY), 1 << 30 | 264 << 16 | ord("A") <<
 		[ "$(h show 1)$(h show 2)" = "$g1 A$g2 A" ] ||
 		    fail "$1: a marked copy, $i, is still there"
 	done
+	# The last step of an upgrade from version 4 is missing, on one of the volumes
+	for i in 1 2; do
+		cp $W/1.good $W/1.img; cp $W/2.good $W/2.img
+		h old $i 0x11081953
+		old=$(sum)
+		attach 1 2
+		mnt ro || fail "$1: volume $i, identifier of version 4, read-only"
+		[ "$(cat $M/file)" = contents ] || fail "$1: volume $i: contents"
+		mount -i -o remount,rw,experimental $M 2>/dev/null &&
+		    fail "$1: volume $i, identifier of version 4: writable after ro"
+		dmesg | tail -n 3 | grep -q "is not finished" || fail "$1: volume $i: no message"
+		umount $M
+		mnt rw 2>/dev/null &&
+		    { fail "$1: volume $i, identifier of version 4: writable"; umount $M; }
+		detach
+		[ "$old" = "$(sum)" ] || fail "$1: volume $i, identifier of version 4: written"
+		h old $i 0
+		attach 1 2
+		mnt rw || fail "$1: volume $i: not writable after the upgrade"
+		umount $M; detach
+	done
+	# Without a far copy, its place can belong to a file
+	cp $W/1.good $W/1.img; cp $W/2.good $W/2.img
+	far=($(h far 1) $(h far 2))
+	h nofar 1; h nofar 2
+	old=$(h sum 1 ${far[0]})$(h sum 2 ${far[1]})$(h sum 2 0)
+	attach 1 2
+	mnt rw || fail "$1: no far copy: $(cat /tmp/err)"
+	umount $M
+	mnt rw || fail "$1: no far copy, again: $(cat /tmp/err)"
+	# The bitmap still has the blocks of the copy, and so somebody uses them
+	python3 -c 'import errno, fcntl, os, struct, sys
+try:
+    fcntl.ioctl(os.open(sys.argv[1], os.O_RDONLY), 1 << 30 | 264 << 16 | ord("A") << 8 | 2,
+                struct.pack("256sII", b"", 2, 0))
+except OSError as e:
+    sys.exit(e.errno != errno.EBUSY)
+sys.exit(1)' $M || fail "$1: no far copy: remove"
+	dmesg | tail -n 5 | grep -q "still has $((64 / $1)) blocks" ||
+	    fail "$1: no far copy: other blocks"
+	umount $M; detach
+	[ "$old" = "$(h sum 1 ${far[0]})$(h sum 2 ${far[1]})$(h sum 2 0)" ] ||
+	    fail "$1: written where a far copy could be"
 	rm $W/*.img $W/*.good
 }
 

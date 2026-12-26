@@ -46,7 +46,8 @@ uint32_t advfs5_tree_max(uint32_t blk_size);
 enum advfs5_tree_state advfs5_tree_check(const void *blk, uint32_t size,
     uint32_t *at);
 
-/* Does a block that is right belong here? ADVFS5_TREE_OK or _BAD_PARENT. */
+/* Does a block of the map of a file, that is right, belong here? ADVFS5_TREE_OK or
+ * _BAD_PARENT. See advfs5_index.h for the index of a folder. */
 enum advfs5_tree_state advfs5_tree_fits(const void *blk,
     const struct advfs5_tree_want *want);
 

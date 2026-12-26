@@ -19,7 +19,7 @@ v5data.py check <mountpoint> <state>
 After a crash each word of a file must be what it was at some time since the last
 fsync. Words have the numbers of the file and of the operation, so data from a
 block that belonged to somebody else is found."""
-import ctypes, fcntl, mmap, os, pickle, random, struct, sys
+import ctypes, errno, fcntl, mmap, os, pickle, random, struct, sys
 
 libc = ctypes.CDLL(None, use_errno=True)
 FILES, MAX = 12, 1 << 20
@@ -67,7 +67,8 @@ class Test:
         what = r.choice(["write"] * 6 + ["append"] * 3 + ["read"] * 3 +
                         ["cut"] * 3 + ["map"] * 2 + ["part"] * 3 +
                         ["fsync", "fsync", "drop", "again", "sync", "vec"] +
-                        ["direct"] * 4 + ["punch", "zero", "alloc", "alloc"])
+                        ["direct"] * 4 + ["punch", "zero", "alloc", "alloc"] +
+                        ["collapse", "insert"])
         fd = os.open(self.path(f), os.O_RDWR | os.O_CREAT, 0o644)
         size, pos = len(f.data), self.place(f)
         n = r.choice([r.randrange(1, 200), r.randrange(1, 9000), 4096,
@@ -111,6 +112,25 @@ class Test:
                     self.put(f, pos, bytes(k - pos))
             if not mode & 1 and pos + n > size:
                 self.cut(f, pos + n)
+        elif what in ("collapse", "insert"):
+            bs = os.fstatvfs(fd).f_bsize
+            pos, n = pos // bs * bs, (n // bs + 1) * bs
+            took = what == "collapse" and pos + n < size or \
+                what == "insert" and pos < size
+            ret = libc.fallocate(fd, 8 if what == "collapse" else 32,
+                                 ctypes.c_long(pos), ctypes.c_long(n))
+            if ret != (0 if took else -1) or \
+                    ret and ctypes.get_errno() != errno.EINVAL:
+                sys.exit(f"{what} {n} at {pos} of {size}: {ret}, "
+                         f"{os.strerror(ctypes.get_errno())}")
+            # A crash can be between two of these steps
+            if took and what == "collapse":
+                self.put(f, pos, bytes(n))
+                f.old.append(f.data[:pos] + f.data[pos + n:] + bytes(n))
+                self.cut(f, size - n)
+            elif took:
+                self.cut(f, size + n)
+                f.old.append(f.data[:pos] + bytes(n) + f.data[pos:size])
         elif what == "read":
             self.compare(f, pos, os.pread(fd, n, pos), f.data[pos:pos + n])
         elif what == "cut":
@@ -889,6 +909,147 @@ fcntl.ioctl(os.open('$M', 0), 0x8004587D, b'\2\0\0\0')"
 	check "stress $*: $(wc -l < /tmp/sums) files"
 }
 
+# Take ranges out of a file with many pieces, and put some in. Then the same with the
+# filesystem going down at some time: a part can have moved, but no block is lost, there
+# twice, or in another order.
+shifts() {	# block size
+	local i how
+	mkfs $1
+	mnt rw || { fail "shifts $1: no mount"; return; }
+	cat > /tmp/v5shift.py <<'P'
+import ctypes, errno, fcntl, os, struct, sys, threading, time
+how, path = sys.argv[1:3]
+libc = ctypes.CDLL(None, use_errno=True)
+fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+bs = os.fstatvfs(fd).f_bsize
+N = 40000 * 4096 // bs          # pieces, with a hole behind each one
+OUT = 200                       # blocks
+def block(i):
+    return struct.pack("<Q", i + 1) * (bs // 8)
+def move(mode, at, n, want=0):
+    ret = libc.fallocate(fd, mode, ctypes.c_long(at), ctypes.c_long(n))
+    err = ctypes.get_errno() if ret else 0
+    if err != want:
+        sys.exit(f"mode {mode}, {n} at {at}: error {err}, not {want}")
+def numbers():
+    """What is in each block, 0 for a hole"""
+    got = []
+    os.lseek(fd, 0, 0)
+    while True:
+        d = os.read(fd, bs * 256)
+        if not d:
+            return got
+        for i in range(0, len(d), bs):
+            n = struct.unpack_from("<Q", d, i)[0]
+            if d[i:i + bs] != struct.pack("<Q", n) * (len(d[i:i + bs]) // 8):
+                sys.exit(f"block {len(got)} is damaged")
+            got.append(n)
+def fill(n):
+    os.ftruncate(fd, 0)
+    for i in range(n):
+        os.pwrite(fd, block(2 * i), 2 * i * bs)
+    # And something behind the end
+    if libc.fallocate(fd, 1, ctypes.c_long(2 * n * bs), ctypes.c_long(50 * bs)):
+        sys.exit("fallocate")
+    return [i + 1 if i % 2 == 0 else 0 for i in range(2 * n - 1)]
+if how == "same":
+    want = fill(3000)
+    end = len(want) * bs
+    # What cannot be
+    move(8, 1, bs, errno.EINVAL)
+    move(8, 0, bs + 1, errno.EINVAL)
+    move(8, 0, end, errno.EINVAL)
+    move(8, end - bs, bs, errno.EINVAL)
+    move(32, end, bs, errno.EINVAL)
+    move(32, bs + 1, bs, errno.EINVAL)
+    move(32, 0, (1 << 63) - (1 << 16), errno.EFBIG)
+    for mode, at, n in ((8, 0, 1), (32, 0, 1), (8, 1001, 3), (32, 501, 700),
+                        (32, 500, 1), (8, 300, 900), (8, 2000, 2),
+                        (32, -1, 5), (32, 77, 40000)):
+        at %= len(want)
+        move(mode, at * bs, n * bs)
+        if mode == 8:
+            del want[at:at + n]
+        else:
+            want[at:at] = [0] * n
+        if numbers() != want:
+            sys.exit(f"mode {mode}, {n} at {at}: other contents")
+    # In the middle of one piece, which has two halves then
+    os.ftruncate(fd, 0)
+    os.posix_fallocate(fd, 0, 100 * bs)
+    os.pwrite(fd, b"".join(block(i) for i in range(100)), 0)
+    os.fsync(fd)
+    move(32, 50 * bs, 7 * bs)
+    move(8, 20 * bs, 10 * bs)
+    want = [i + 1 for i in range(100)]
+    want[50:50] = [0] * 7
+    del want[20:30]
+    if numbers() != want:
+        sys.exit("one piece: other contents")
+elif how == "holes":
+    # More holes in a row than one transaction looks at: they stay divided at the ends of
+    # the blocks of the tree. And holes in the map up to the largest offset.
+    PART = 20000
+    end = 16 * PART * 2 + 10
+    for i in range(16):
+        for n in range(i * PART, (i + 1) * PART):
+            if libc.fallocate(fd, 0, ctypes.c_long(2 * n * bs), ctypes.c_long(bs)):
+                sys.exit("fallocate")
+        if libc.fallocate(fd, 3, ctypes.c_long(2 * i * PART * bs),
+                          ctypes.c_long(2 * PART * bs)):
+            sys.exit("punch")
+    for top in range((1 << 63) - (1 << 20) & -bs, (1 << 63) - (1 << 21), -2 * bs):
+        libc.fallocate(fd, 1, ctypes.c_long(top), ctypes.c_long(bs))
+    libc.fallocate(fd, 3, ctypes.c_long((1 << 63) - (1 << 22)), ctypes.c_long(1 << 21))
+    os.pwrite(fd, block(1), 0)
+    os.pwrite(fd, block(2), end * bs)
+    for mode, at, n, size, second in ((32, 1, 5, end + 6, end + 5),
+                                      (8, 1, 7, end - 1, end - 2)):
+        move(mode, at * bs, n * bs)
+        if os.fstat(fd).st_size != size * bs or \
+                os.pread(fd, bs, second * bs) != block(2) or \
+                os.pread(fd, bs, 0) != block(1) or \
+                os.lseek(fd, bs, os.SEEK_DATA) != second * bs:
+            sys.exit(f"mode {mode}: the second block is not where it has to be")
+elif how in ("out", "in"):
+    fill(N)
+    os.fsync(fd)
+    top = os.open(os.path.dirname(path), os.O_RDONLY)
+    def down():
+        time.sleep(float(sys.argv[3]))
+        fcntl.ioctl(top, 0x8004587D, struct.pack("I", 1))
+    t = threading.Thread(target=down)
+    t.start()
+    ret = libc.fallocate(fd, 8 if how == "out" else 32,
+                         ctypes.c_long(1000 * bs), ctypes.c_long(OUT * bs))
+    print(f"{how}: {'done' if not ret else 'an error'} before it went down")
+    t.join()
+else:
+    got = [n for n in numbers() if n]
+    all = [i + 1 for i in range(0, 2 * N - 1, 2)]
+    without = [n for n in all if how == "check-in" or
+               not 1000 <= n - 1 < 1000 + OUT]
+    if got != all and got != without:
+        sys.exit(f"{len(got)} blocks with data, not {len(all)} or {len(without)}")
+P
+	python3 /tmp/v5shift.py same $M/a || fail "shifts $1"
+	[ "$1" != 4 ] || timeout 600 python3 /tmp/v5shift.py holes $M/b || fail "shifts $1, holes"
+	umount $M
+	check "shifts $1"
+	for how in out in; do
+		for i in 0.02 0.1 0.3 0.6 1 2; do
+			mkfs $1
+			mnt rw || { fail "shifts $1: no mount"; return; }
+			python3 /tmp/v5shift.py $how $M/a $i || fail "shifts $1: $how"
+			umount $M
+			mnt rw || { fail "shifts $1: no mount after it"; return; }
+			python3 /tmp/v5shift.py check-$how $M/a || fail "shifts $1: $how, $i s"
+			umount $M
+			check "shifts $1: $how, $i s"
+		done
+	done
+}
+
 for bs in ${V5_BLOCKS:-4 16 64}; do
 	if ! mkfs $bs; then
 		cat /tmp/err; echo "mkfs does not know version 5"; exit 77
@@ -910,6 +1071,7 @@ for bs in ${V5_BLOCKS:-4 16 64}; do
 	ahead $bs
 	together $bs
 	trim $bs
+	shifts $bs
 	for seed in $(seq "${V5_SEED:-1}" $((${V5_SEED:-1} + ${V5_COUNT:-3} - 1))); do
 		for how in end flush crash; do
 			data $bs $seed ${V5_OPS:-1500} $how

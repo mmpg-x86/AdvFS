@@ -920,6 +920,13 @@ void log5_poll(struct log5 *l)
 		CHECK(!err || has_failed);
 		CHECK(err || (l->k.quiet && !l->k.nr_placed &&
 		    list_empty(&l->k.pinned)));
+		/* Somebody else has written the device in between */
+		if (!err && rnd(4) == 0) {
+			log5_alter(&l->k.geo);
+			CHECK(advfs_log5_go_on(&l->k) == -ESTALE);
+			CHECK(l->k.quiet && io_write_count() == id);
+			io_overlay(0, NULL, 0);
+		}
 		if (rnd(4) == 0)
 			alloc_fails = 1;
 		if (!err)
