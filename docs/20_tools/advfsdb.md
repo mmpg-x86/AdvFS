@@ -49,6 +49,7 @@ A file is named by its path or by `#<tag>`.  Block numbers count blocks of
 | `log` | Print the journal. |
 | `log replay [--dry-run]` | Replay the journal, then empty it.  Without `--dry-run` it needs `--rw`.  With it nothing is written. |
 | `export json` | All metadata as JSON. |
+| `metadump [-n] <image>...` | [Copy the metadata](#a-copy-of-the-metadata) into images that can be sent to others. |
 | `salvage <dir>` | Copy all files to a new or empty directory, as [`fsck_advfs -S`](fsck_advfs.md#copying-files-out) does. |
 | `repair tag <n> <field> <value>` | Set one attribute of a file.  Needs `--rw`. |
 | `poke <n> <offset> <hex>` | Write bytes into a block.  Needs `--rw`. |
@@ -322,6 +323,162 @@ journal has to be replayed and a volume given with `-V` does not say in its
 superblock that it is in the same domain as volume 1.  The same is so if fewer
 volumes are given than the domain has: `advfsdb: give all volumes of the
 domain`.
+
+## A copy of the metadata
+
+`metadump` makes an image of a volume that has its metadata and not the
+contents of its files.  Others can look into it with the same tools when
+something is wrong with the volume.
+
+```
+$ advfsdb x.img metadump x.meta
+x.meta: volume 1, 29 of 8192 blocks
+Names are scrambled, but their lengths, dots, sizes, times and owners are as they were.
+
+$ fsck_advfs x.meta
+115 files, 4 directories, 1 other, 448 of 8192 blocks allocated
+CLEAN
+
+$ advfsdb x.meta names 3
+/CcbhK.tID
+
+$ advfsdb x.meta stat '#7'
+...
+Target: CcbhK.tID
+```
+
+Here tag 3 is `/hello.txt` on `x.img`, and tag 7 is a symbolic link to it.
+
+### The images
+
+- Give one image for each volume: first the one for the volume in front of
+  `metadump`, then those for the `-V` volumes in their order.
+- Give all volumes of the domain.  If one is missing, `metadump` says
+  `A volume of the domain is missing.`, copies the others and exits with 1.
+- An image must not exist.  Else `metadump` says `<image>: File exists` and
+  exits with 1.  The existing file is not changed.
+- If an image cannot be written, the images that this run made are removed.
+- An image has the size of the volume and is sparse.  Its mode is 0600.  The
+  blocks are at the same numbers as on the volume.
+- The volume is not changed.
+
+### What is in an image
+
+An image has the superblock, the metadata files (RBMT, BMT, tag directory and
+storage bitmap), the directories and the targets of symbolic links.  A target
+is copied only if it is as the Linux module writes it: mode 0777, one page, with
+less than 4096 bytes, no control characters, and zeros behind it.  All other blocks are
+zeros, so the data of files is not in it.  A damaged volume can be an
+exception, see [below](#a-damaged-volume).
+
+### Names
+
+Without `-n`:
+
+- Each character of a file name, of a part of a link target and of the name of
+  an extended attribute is changed, as a rule.  A name is changed in the same
+  way everywhere in the images of one run, and differently in the next run.
+- Dots stay, and so does the length in bytes.  Letters, digits, `-` and `_`
+  stay in this group, but change among each other.  The same is so for other
+  punctuation, and for bytes that are not ASCII.
+- `lost+found`, a fileset name `default`, the prefixes `user.` and `security.`
+  and the names `system.posix_acl_access` and `system.posix_acl_default` stay.
+  What is behind a prefix is changed.
+- The values of extended attributes become zeros of the same length.  The
+  values of these two ACLs stay, with the user and group numbers in them.
+- Unused parts of directories and mcells are zeros, so deleted names are not
+  in the image.  The same is so for the unused parts of the superblock, of the
+  tag directory and of fileset names, and for what is behind the numbers in a
+  record.
+
+Sizes, times, owners, modes, the tree of directories and the ids of the domain
+are as they were.
+
+With `-n`, names, link targets and extended attributes, with their values, are
+as they are on the volume.  The pages are copied whole, so what was deleted
+from them can still be there.  The journal is copied too, except for pages that
+[do not look like a page of it](#a-damaged-volume).
+
+### The journal
+
+Without `-n`, the journal is replayed into the copy and then left out, because
+it has names in it.  `fsck_advfs` then says the same of the copy as of the
+volume, without the line about the replay.  With `-n`, the copy needs a replay
+if the volume does.
+
+If pages of the journal are damaged, `metadump` without `-n` says so and exits
+with 1.  The images are still written:
+
+```
+1 of 512 pages of the journal are damaged.
+```
+
+### A damaged volume
+
+Damage in what is copied is in the image too.  But `metadump` leaves out a
+block that does not look like what it should be, or that is also part of a
+regular file: it can be the data of a file.  The image then has less of what is
+wrong than the volume.
+
+```
+journal: the mcell-write record at LSN 9618 cannot be replayed (error 7)
+The journal cannot be used completely, and it is left out.
+j.meta: volume 1, 115 of 32768 blocks
+1 blocks of metadata do not look like that, and are left out.
+Names are scrambled, but their lengths, dots, sizes, times and owners are as they were.
+```
+
+The exit status is then 1, and the images are still written.  The same blocks
+are left out with and without `-n`:
+
+- a block that is also part of a regular file,
+- a BMT page that is not valid,
+- a tag directory page whose header is not valid, or that does not have the
+  number of its place,
+- a page of the storage bitmap that does not agree with the blocks in use,
+- the target of a symbolic link that is not as described
+  [above](#what-is-in-an-image),
+- a superblock without its magic number,
+- a page of a directory that does not look like one,
+- with `-n`, a page of the journal that has no valid header and is not all
+  zeros.
+
+A block that cannot be read is left out too, and is reported as
+`Volume <v>, block <n> cannot be read.`
+
+Nothing in a page of the storage bitmap says that it is one.  So it is
+compared with the blocks that are in use, as they are after a replay of the
+journal.  Words of 32 bits that differ are changed to what the blocks in use
+say, if there are at most 16 in a page.  With more the page is left out.  Words
+that are all 0 or all 1 stay as they are and are not counted.  In the header of
+each page the sequence number is set to 0 and the xor is computed again.  So the image can have less of small
+leaks than the volume.
+
+If words were changed, the exit status is 1, and `metadump` says:
+
+```
+3 words of the storage bitmap do not agree with the blocks in use, and are changed.
+```
+
+If a map of the storage bitmap is wrong and leads to the data of a file, only
+words of it that are all 0 or all 1 can be in the image as they were.
+
+Limit: the type of a small file without control characters and with mode 0777
+was damaged to that of a symbolic link.  The two cannot be told apart.  With
+`-n` the content of the file is in the image.  Without `-n` it is scrambled like
+a link target.  The exit status can be 0.
+
+### Sending it
+
+Pack the images so that they stay sparse, for example with GNU tar:
+
+```
+$ tar -cSzf x.tar.gz x.meta
+```
+
+For this example the archive has 10 KiB, for an image of 64 MiB.  `tar -xzf`
+unpacks it as a sparse file again.  Say which tools made the image and whether
+`-n` was used.
 
 ## Changing a volume
 
