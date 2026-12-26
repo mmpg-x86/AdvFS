@@ -101,6 +101,10 @@ Two things are named and do not change the status, because they are a choice:
 
 Change times are not copied and are not counted.
 
+The last line of the copy is `<n> files copied, <m> problems`.  `<m>` also
+counts the problems that were reported before the copy started.
+`, stopped early` is added if the copy did not finish.
+
 ## Tru64 UNIX: filesets and clones
 
 A domain of Tru64 can have several filesets.  List them first:

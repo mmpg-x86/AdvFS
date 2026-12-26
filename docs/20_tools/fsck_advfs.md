@@ -798,8 +798,11 @@ differences:
   is copied, and this is reported.  Only filesets being deleted are left out.
 - If the attributes of the root directory of a fileset are lost, its directory
   keeps mode 0700.
-- The log is not replayed.  After a crash the last changes can be missing or
-  incomplete.  This is reported if the attributes of the volume can be read.
+- The log is not replayed, so the last changes can be missing or incomplete.
+  On version 4 this can be so also after a clean unmount.  It is reported for
+  every volume of version 4 that was ever mounted, and for a volume of version
+  2 or 3 that was not unmounted.  It is also reported if the attributes of a
+  volume are lost.
 - Properties become `user.tru64.<name>` attributes.  Those whose name is too
   long for Linux (more than 244 bytes) are lost and reported as
   `extended attributes are lost`.
@@ -818,6 +821,7 @@ Messages for these volumes include:
 | Message | Meaning |
 |---------|---------|
 | `Volume <n> was not unmounted, and only Tru64 UNIX can replay its log: ...` | The last changes can be missing or incomplete. |
+| `The last changes can be in the log of Tru64 UNIX only, also after a clean unmount.  This tool cannot replay it.` | As above.  On version 4 also a clean unmount does not rule it out. |
 | `The domain has <n> volumes, but only <m> were given.` | Give all volumes. |
 | `Volumes <a> and <b> have the ids of different domains. ...` | The copy goes on.  If the volumes are not of the same domain, the files are wrong: save those of each domain alone. |
 | `The directory of the filesets is damaged.` | The filesets are searched for in the metadata. |
