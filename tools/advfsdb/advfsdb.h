@@ -17,6 +17,9 @@
 /* Print a message, returns EX_BAD */
 int fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+/* Whether none of these files exists.  Prints the first one that does. */
+bool names_free(char *const names[], uint32_t n);
+
 /* len is a multiple of 16 */
 void hex_dump(const uint8_t *buf, uint32_t len);
 

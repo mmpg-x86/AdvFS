@@ -319,6 +319,9 @@ main(void)
 	/* A type and lengths that are wrong */
 	CHECK(sh("cp a b") == 0 && damage(LINK_TYPE) == ADVFS_E_OK);
 	CHECK(sh(DB "b metadump f3") == 1 && strstr(out, "left out") != NULL);
+	/* This is seen before the volume is read */
+	CHECK(sh(DB "b metadump f3") == 1 && strstr(out, "exists") != NULL &&
+	    strstr(out, "left out") == NULL);
 	CHECK(sh(DB "b metadump -n g3") == 1 &&
 	    strstr(out, "left out") != NULL);
 	CHECK(sh("grep -a 'Hello, AdvFS' f3 g3") == 1);

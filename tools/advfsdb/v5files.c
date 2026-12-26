@@ -39,6 +39,8 @@ cmd_metadump(const advfs5_dev_t *v, uint32_t nvol, int argc, char **argv)
 		(void)fail("give an image for each volume, in the same order");
 		return EX_USE;
 	}
+	if (!names_free(&argv[first], nvol))
+		return EX_BAD;
 	rc = advfs5_metadump(v, nvol, &argv[first], !plain, stdout);
 	if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT)
 		return EX_BAD;

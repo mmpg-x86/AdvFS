@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -2034,6 +2035,24 @@ cmd_poke(struct db *db)
 	return 0;
 }
 
+/* Whether no file has one of these names.  On a large volume it takes long until
+ * the first of them is made. */
+bool
+names_free(char *const names[], uint32_t n)
+{
+	struct stat st;
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		if (lstat(names[i], &st) == 0) {
+			fprintf(stderr, "%s: %s\n", names[i],
+			    strerror(EEXIST));
+			return false;
+		}
+	}
+	return true;
+}
+
 /* Images to send to others.  The files' data is not in them. */
 static int
 cmd_metadump(struct db *db)
@@ -2045,6 +2064,8 @@ cmd_metadump(struct db *db)
 	if (db->argc - first != (int)db->dom.nvol)
 		return fail("give an image for each volume, in the same "
 		    "order");
+	if (!names_free(&db->argv[first], db->dom.nvol))
+		return EX_BAD;
 	rc = advfs_metadump(&db->dom, &db->argv[first], !plain, stdout);
 	if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT)
 		return EX_BAD;
