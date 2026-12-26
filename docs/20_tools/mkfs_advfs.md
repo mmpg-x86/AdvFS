@@ -195,6 +195,10 @@ The smallest volume is 8 MiB with blocks of 4 KiB, 32 MiB with 16 KiB and
 128 MiB with 64 KiB.  A smaller one is refused because of the log, for example
 `a log of 2 MiB needs a volume of 8 MiB`.
 
+With blocks of 64 KiB the system should have at least 4 GiB of memory.  Even
+with more, a write can fail with "no memory" when memory is fragmented, as on
+XFS with blocks of that size.  Blocks of 4 KiB do not have this problem.
+
 On a drive with sectors larger than the block size it warns, because a power cut
 can destroy more than one block: `<device> has sectors of <n> bytes: ...
 better use -b <size>`.  Sectors larger than 64 KiB are refused.
