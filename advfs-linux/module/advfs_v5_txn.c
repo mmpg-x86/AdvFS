@@ -2,9 +2,14 @@
 /*
  * advfs_v5_txn.c -- transactions of version 5, and what they allocate
  *
- * There is one transaction at a time. It changes copies of blocks, so nothing
- * has to be undone after an error: the copies are thrown away. At its end they
- * go to the log, which puts them into the buffers.
+ * A transaction changes copies of blocks, so nothing has to be undone after an
+ * error: the copies are thrown away. At its end they go to the log, which puts them
+ * into the buffers.
+ *
+ * What a transaction needs in memory is in a slot. Who finds none waits, before it
+ * has any lock of transactions. Then txn_sem is taken: for writing by a transaction
+ * that has to be alone, which all are for now. A thread never starts a transaction
+ * while it has another one, or it would wait for itself.
  *
  * Readers take no lock of the transaction. They hold the lock of a map while
  * they look something up in it, and the lock of the buffer while they copy a cell
@@ -18,6 +23,7 @@
 
 #include <linux/buffer_head.h>
 #include <linux/sched/mm.h>
+#include <linux/semaphore.h>
 
 #include "advfs_v5.h"
 #include "advfs5_space.h"
@@ -27,6 +33,10 @@
 #define TXN_BLKS	64U
 #define TXN_FREES	64U
 #define TXN_MAPS	8U
+
+/* Transactions at a time. Large blocks need more memory for each. */
+#define TXN_SLOTS	32U
+#define TXN_SLOTS_64K	16U
 
 /* Areas to look at for a run that is long enough, before a shorter one is
  * taken */
@@ -55,12 +65,12 @@ struct txn_map {
 
 struct v5_txn {
 	struct super_block	*sb;
+	uint32_t		slot;		/* its number */
 	unsigned int		nofs;
 	int			err;		/* the first one */
 	uint32_t		nr;
 	struct advfs_log5_change c[TXN_BLKS];
-	uint8_t			*data[TXN_BLKS];	/* of c, and spare
-							 * ones */
+	uint8_t			**data;		/* of c, and spare ones */
 	uint32_t		nr_free;
 	struct advfs_log5_free	f[TXN_FREES];
 	uint32_t		nr_map;
@@ -83,6 +93,17 @@ struct v5_txn {
 	struct v5_set		*grow_dir;
 	struct v5_quota		*grow_quota;
 	uint64_t		quota_pos;
+};
+
+struct v5_slots {
+	struct semaphore	unused;		/* how many of them */
+	unsigned long		used[BITS_TO_LONGS(TXN_SLOTS)];
+	uint32_t		nr;
+	/* For the one that is alone. They are always there, so it needs no memory
+	 * where an error would lose data. */
+	uint8_t			*data[TXN_BLKS];
+	uint8_t			*scratch;
+	struct v5_txn		txn[] __counted_by(nr);
 };
 
 /* Blocks of an area that were freed, but are still needed by the log */
@@ -1850,15 +1871,43 @@ static void map_install(struct txn_map *m)
 /* Begin and end                                                      */
 /* ------------------------------------------------------------------ */
 
+static struct v5_txn *slot_get(struct v5_slots *s)
+{
+	uint32_t i;
+
+	down(&s->unused);
+	/* There is one, but others look for it too */
+	do {
+		i = find_first_zero_bit(s->used, s->nr);
+	} while (i >= s->nr || test_and_set_bit_lock(i, s->used));
+	return &s->txn[i];
+}
+
+static void slot_put(struct v5_txn *t)
+{
+	struct v5_slots *s = container_of(t - t->slot, struct v5_slots, txn[0]);
+
+	clear_bit_unlock(t->slot, s->used);
+	up(&s->unused);
+}
+
+/* NULL if the filesystem is read-only */
 static struct v5_txn *txn_begin(struct super_block *sb)
 {
-	struct v5_txn *t = V5_SB(sb)->txn;
+	struct v5_slots *s = READ_ONCE(V5_SB(sb)->slots);
+	struct v5_txn *t;
 	unsigned int nofs;
+
+	if (!s)
+		return NULL;
 
 	/* Freeing memory can need a transaction to delete a file */
 	nofs = memalloc_nofs_save();
-	mutex_lock(&V5_SB(sb)->txn_lock);
+	t = slot_get(s);
+	down_write(&V5_SB(sb)->txn_sem);
 	t->nofs = nofs;
+	t->data = s->data;
+	t->scratch = s->scratch;
 	t->err = 0;
 	t->nr = t->nr_free = t->nr_map = 0;
 	t->free = 0;
@@ -1873,8 +1922,9 @@ static struct v5_txn *txn_begin(struct super_block *sb)
 	t->grow_dir = NULL;
 	t->grow_quota = NULL;
 	t->size = NULL;
-	/* Somebody can still have a file open after a forced remount */
-	if (V5_SB(sb)->stopped)
+	/* Somebody can still have a file open after a forced remount, or can have
+	 * waited while a remount failed */
+	if (V5_SB(sb)->stopped || V5_SB(sb)->slots != s)
 		t->err = -EROFS;
 	return t;
 }
@@ -2011,7 +2061,8 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 	while (t->nr)
 		txn_drop(t, t->nr - 1);
 	i = t->nofs;
-	mutex_unlock(&vs->txn_lock);
+	up_write(&vs->txn_sem);
+	slot_put(t);
 	memalloc_nofs_restore(i);
 	return err;
 }
@@ -2112,6 +2163,8 @@ static int txn_grow(struct super_block *sb, uint32_t cells, struct v5_set *set,
 	/* What is used below can change until then, if a volume is removed */
 	struct v5_txn *t = txn_begin(sb);
 
+	if (!t)
+		return -EROFS;
 	if (cells) {
 		struct v5_vol *vol = advfs_v5_vol_in_use(V5_SB(sb), cells);
 
@@ -2151,6 +2204,10 @@ int advfs_v5_trim_area(struct super_block *sb, struct v5_vol *vol, uint64_t area
 	/* Whoever finds no free blocks because of this waits for it */
 	mutex_lock(&vs->trim_lock);
 	t = txn_begin(sb);
+	if (!t) {
+		mutex_unlock(&vs->trim_lock);
+		return -EROFS;
+	}
 	map = t->err ? NULL : area_map(t, vol, area, &bh);
 	while (map && first < end && nr < TRIM_RUNS) {
 		run[nr].from = advfs5_bits_next(map, vs->blk_size, first,
@@ -2221,8 +2278,6 @@ int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
 	int err;
 
 	*dir = NULL;
-	if (!vs->txn)
-		return -EROFS;
 	for (;;) {
 		if (advfs_v5_shut_down(sb)) {
 			err = -EIO;
@@ -2230,6 +2285,10 @@ int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
 		}
 		trims = READ_ONCE(vs->trims);
 		t = txn_begin(sb);
+		if (!t) {
+			err = -EROFS;
+			break;
+		}
 		err = fn(t, arg);
 		if (!err)
 			err = t->err;
@@ -2282,12 +2341,12 @@ int advfs_v5_stop(struct super_block *sb)
 	struct v5_sb *vs = V5_SB(sb);
 	int err;
 
-	mutex_lock(&vs->txn_lock);
+	down_write(&vs->txn_sem);
 	err = advfs_log5_quiet(&vs->log);
 	if (advfs_v5_shut_down(sb))
 		err = 0;
 	vs->stopped = !err;
-	mutex_unlock(&vs->txn_lock);
+	up_write(&vs->txn_sem);
 	return err;
 }
 
@@ -2298,51 +2357,81 @@ int advfs_v5_go_on(struct super_block *sb)
 	int err;
 
 	nofs = memalloc_nofs_save();
-	mutex_lock(&vs->txn_lock);
+	down_write(&vs->txn_sem);
 	err = advfs_log5_go_on(&vs->log);
 	if (!err)
 		vs->stopped = false;
-	mutex_unlock(&vs->txn_lock);
+	up_write(&vs->txn_sem);
 	memalloc_nofs_restore(nofs);
 	return err;
+}
+
+static void slots_free(struct v5_slots *s)
+{
+	uint32_t i;
+
+	if (!s)
+		return;
+	for (i = 0; i < TXN_BLKS; i++)
+		kvfree(s->data[i]);
+	kvfree(s->scratch);
+	kvfree(s);
 }
 
 int advfs_v5_txn_init(struct super_block *sb)
 {
 	struct v5_sb *vs = V5_SB(sb);
-	struct v5_txn *t;
-	uint32_t i;
+	struct v5_slots *s;
+	uint32_t i, nr;
 
+	if (vs->old_slots) {
+		vs->slots = vs->old_slots;
+		vs->old_slots = NULL;
+		return 0;
+	}
 	/* No mkfs makes such a log */
 	if (advfs_log5_max_blocks(&vs->log) < TXN_BLKS) {
 		advfs_err(sb, "the journal is too small to write\n");
 		return -EROFS;
 	}
-	t = kvzalloc(sizeof(*t), GFP_KERNEL);
-	if (!t)
+	nr = min(vs->blk_size > SZ_16K ? TXN_SLOTS_64K : TXN_SLOTS,
+	    2 * num_possible_cpus());
+	s = kvzalloc(struct_size(s, txn, nr), GFP_KERNEL);
+	if (!s)
 		return -ENOMEM;
-	vs->txn = t;
-	t->sb = sb;
-	t->scratch = kvmalloc(vs->blk_size, GFP_KERNEL);
-	if (!t->scratch)
-		return -ENOMEM;
-	for (i = 0; i < TXN_BLKS; i++) {
-		t->data[i] = kvmalloc(vs->blk_size, GFP_KERNEL);
-		if (!t->data[i])
-			return -ENOMEM;
+	s->nr = nr;
+	sema_init(&s->unused, nr);
+	for (i = 0; i < nr; i++) {
+		s->txn[i].sb = sb;
+		s->txn[i].slot = i;
 	}
+	s->scratch = kvmalloc(vs->blk_size, GFP_KERNEL);
+	for (i = 0; i < TXN_BLKS && s->scratch; i++) {
+		s->data[i] = kvmalloc(vs->blk_size, GFP_KERNEL);
+		if (!s->data[i])
+			break;
+	}
+	if (i < TXN_BLKS) {
+		slots_free(s);
+		return -ENOMEM;
+	}
+	vs->slots = s;
 	return 0;
+}
+
+/* The filesystem did not get writable after all. Somebody who has a handle of a file
+ * can wait for a slot now, so they stay for the next try. */
+void advfs_v5_txn_retire(struct v5_sb *vs)
+{
+	down_write(&vs->txn_sem);
+	vs->old_slots = vs->slots;
+	WRITE_ONCE(vs->slots, NULL);
+	up_write(&vs->txn_sem);
 }
 
 void advfs_v5_txn_exit(struct v5_sb *vs)
 {
-	uint32_t i;
-
-	if (!vs->txn)
-		return;
-	for (i = 0; i < TXN_BLKS; i++)
-		kvfree(vs->txn->data[i]);
-	kvfree(vs->txn->scratch);
-	kvfree(vs->txn);
-	vs->txn = NULL;
+	slots_free(vs->slots);
+	slots_free(vs->old_slots);
+	vs->slots = vs->old_slots = NULL;
 }

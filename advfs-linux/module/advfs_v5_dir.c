@@ -238,7 +238,7 @@ static struct dentry *v5_get_parent(struct dentry *child)
 static int v5_commit_metadata(struct inode *inode)
 {
 	int err = sync_inode_metadata(inode, 1);
-	int ret = V5_SB(inode->i_sb)->txn ?
+	int ret = V5_SB(inode->i_sb)->slots ?
 	    advfs_log5_force(&V5_SB(inode->i_sb)->log) : 0;
 
 	return err ? err : ret;

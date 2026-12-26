@@ -166,7 +166,7 @@ struct v5_sb {
 	bool			counting;
 	bool			want_flush;
 	unsigned int		count_flushes;	/* how often it did that */
-	struct mutex		trim_lock;	/* before txn_lock */
+	struct mutex		trim_lock;	/* before txn_sem */
 	unsigned int		trims;		/* odd: some free blocks are
 						 * busy because of that */
 	bool			unknown;	/* records in fixed cells */
@@ -192,8 +192,13 @@ struct v5_sb {
 	bool			free_known;
 	atomic64_t		free;		/* blocks */
 
-	struct mutex		txn_lock;	/* one transaction at a time */
-	struct v5_txn		*txn;		/* NULL if it is read-only */
+	struct rw_semaphore	txn_sem;	/* For writing: nobody else has a
+						 * transaction. All do that for
+						 * now. */
+	struct v5_slots		*slots;		/* of transactions, NULL if it is
+						 * read-only */
+	struct v5_slots		*old_slots;	/* the same after a try to get
+						 * writable that failed */
 	bool			stopped;	/* after a remount,ro */
 	struct workqueue_struct	*ioend_wq;	/* the same */
 };
@@ -356,6 +361,7 @@ int advfs_v5_txn_init(struct super_block *sb);
 /* Everything gets to its place, and transactions fail until advfs_v5_go_on() */
 int advfs_v5_stop(struct super_block *sb);
 int advfs_v5_go_on(struct super_block *sb);
+void advfs_v5_txn_retire(struct v5_sb *vs);
 void advfs_v5_txn_exit(struct v5_sb *vs);
 
 /*
@@ -684,7 +690,7 @@ int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 static inline bool advfs_v5_read_only(struct inode *inode)
 {
 	return V5_I(inode)->read_only || V5_I(inode)->set->read_only ||
-	    !V5_SB(inode->i_sb)->txn;
+	    !V5_SB(inode->i_sb)->slots;
 }
 
 #endif /* _ADVFS_V5_H */

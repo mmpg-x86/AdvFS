@@ -713,12 +713,12 @@ static int v5_quota_enable(struct super_block *sb, unsigned int flags)
 	WRITE_ONCE(V5_SB(sb)->counting, false);
 	if (err) {
 		/* The next time counts from the start */
-		mutex_lock(&V5_SB(sb)->txn_lock);
+		down_write(&V5_SB(sb)->txn_sem);
 		for (type = 0; type < V5_QUOTAS; type++)
 			if (a->types & BIT(type))
 				WRITE_ONCE(set->quota[type].state,
 				    V5_QUOTA_OFF);
-		mutex_unlock(&V5_SB(sb)->txn_lock);
+		up_write(&V5_SB(sb)->txn_sem);
 	}
 	kfree(a);
 	advfs_v5_quota_show(sb, set);
@@ -773,7 +773,7 @@ static int v5_quota_disable(struct super_block *sb, unsigned int flags)
 
 static int v5_quota_sync(struct super_block *sb, int type)
 {
-	return V5_SB(sb)->txn ? advfs_log5_force(&V5_SB(sb)->log) : 0;
+	return V5_SB(sb)->slots ? advfs_log5_force(&V5_SB(sb)->log) : 0;
 }
 
 static int v5_get_state(struct super_block *sb, struct qc_state *state)

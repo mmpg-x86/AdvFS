@@ -492,9 +492,9 @@ static void forget(struct super_block *sb, struct v5_vol *vol)
 {
 	struct v5_sb *vs = V5_SB(sb);
 
-	mutex_lock(&vs->txn_lock);
+	down_write(&vs->txn_sem);
 	WRITE_ONCE(vs->vol[vol->vd], NULL);
-	mutex_unlock(&vs->txn_lock);
+	up_write(&vs->txn_sem);
 	synchronize_srcu(&vs->vol_srcu);
 	advfs_v5_put_volume(sb, vol);
 	list_add(&vol->old, &vs->old_vols);
@@ -796,9 +796,9 @@ static void detach(struct super_block *sb, struct v5_vol *vol)
 	struct v5_sb *vs = V5_SB(sb);
 	struct advfs_volume *av = &vs->sbi.vols[vol->vd - 1];
 
-	mutex_lock(&vs->txn_lock);
+	down_write(&vs->txn_sem);
 	vs->vol_count--;
-	mutex_unlock(&vs->txn_lock);
+	up_write(&vs->txn_sem);
 	down_write(&vs->sbi.bdev_sem);
 	WRITE_ONCE(av->state, ADVFS_VDS_UNUSED);
 	av->bdev = NULL;

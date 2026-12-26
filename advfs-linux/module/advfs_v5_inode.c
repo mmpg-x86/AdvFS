@@ -557,7 +557,7 @@ int advfs_v5_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 
 	if (!err)
 		err = sync_inode_metadata(inode, 1);
-	if (!err && V5_SB(inode->i_sb)->txn)
+	if (!err && V5_SB(inode->i_sb)->slots)
 		err = advfs_log5_force(&V5_SB(inode->i_sb)->log);
 	return err;
 }
@@ -572,7 +572,7 @@ static int v5_going_down(struct super_block *sb, __u32 __user *arg)
 		return -EFAULT;
 	if (mode > ADVFS_GOING_NOLOGFLUSH)
 		return -EINVAL;
-	if (!vs->txn)
+	if (!vs->slots)
 		return -EROFS;
 	if (mode != ADVFS_GOING_NOLOGFLUSH) {
 		down_read(&sb->s_umount);
@@ -622,7 +622,7 @@ static int v5_ioctl_trim(struct file *file, struct fstrim_range __user *arg)
 
 	if (copy_from_user(&range, arg, sizeof(range)))
 		return -EFAULT;
-	if (!vs->txn)
+	if (!vs->slots)
 		return -EROFS;
 	if (range.len < vs->blk_size)
 		return -EINVAL;
@@ -706,7 +706,7 @@ static long v5_ioctl_volume(struct file *file, unsigned int cmd,
 		return err;
 	err = mnt_want_write_file(file);
 	if (!err) {
-		if (!vs->txn)
+		if (!vs->slots)
 			err = -EROFS;
 		else if (cmd == ADVFS_IOC_ADD_VOLUME)
 			err = advfs_v5_add_volume(sb, info.path, info.vd_index);
@@ -1128,8 +1128,8 @@ static struct inode *v5_iget(struct super_block *sb, struct v5_set *set,
 		if (inode)
 			return inode;
 		/* A new file is in the cache before its transaction ends */
-		mutex_lock(&V5_SB(sb)->txn_lock);
-		mutex_unlock(&V5_SB(sb)->txn_lock);
+		down_write(&V5_SB(sb)->txn_sem);
+		up_write(&V5_SB(sb)->txn_sem);
 	}
 	inode = iget5_locked(sb, v5_hash(set, file), v5_iget_test, v5_iget_set,
 	    &key);
@@ -1257,7 +1257,7 @@ void advfs_v5_evict_inode(struct inode *inode)
 	advfs_v5_accept_drop(inode);
 	/* Not a new one that is not on the disk */
 	if ((!inode->i_nlink || vi->uncut) && !is_bad_inode(inode) &&
-	    !vi->read_only && vi->file && V5_SB(inode->i_sb)->txn) {
+	    !vi->read_only && vi->file && V5_SB(inode->i_sb)->slots) {
 		/* Not while the filesystem is frozen. After an emergency
 		 * remount the next mount does it. */
 		sb_start_intwrite(inode->i_sb);

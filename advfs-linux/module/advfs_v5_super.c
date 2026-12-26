@@ -1072,13 +1072,13 @@ static void v5_put_buffers(struct v5_sb *vs)
 
 static int v5_sync_fs(struct super_block *sb, int wait)
 {
-	return wait && V5_SB(sb)->txn ? advfs_log5_force(&V5_SB(sb)->log) : 0;
+	return wait && V5_SB(sb)->slots ? advfs_log5_force(&V5_SB(sb)->log) : 0;
 }
 
 /* The volumes get everything that is in the log */
 static int v5_freeze(struct super_block *sb)
 {
-	return V5_SB(sb)->txn ? advfs_log5_reclaim(&V5_SB(sb)->log) : 0;
+	return V5_SB(sb)->slots ? advfs_log5_reclaim(&V5_SB(sb)->log) : 0;
 }
 
 /* The device is gone */
@@ -1412,11 +1412,11 @@ static int v5_get_writable(struct super_block *sb)
 		return 0;
 	sb->s_flags |= SB_RDONLY;
 	/* Nothing may be written later */
-	if (vs->txn)
+	if (vs->slots)
 		advfs_v5_stop(sb);
 	else
 		advfs_log5_quiet(&vs->log);
-	advfs_v5_txn_exit(vs);
+	advfs_v5_txn_retire(vs);
 	if (vs->ioend_wq)
 		destroy_workqueue(vs->ioend_wq);
 	vs->ioend_wq = NULL;
@@ -1484,7 +1484,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	vs->sbi.sb = sb;
 	init_rwsem(&vs->sbi.bdev_sem);
 	mutex_init(&vs->lock);
-	mutex_init(&vs->txn_lock);
+	init_rwsem(&vs->txn_sem);
 	mutex_init(&vs->flush_lock);
 	mutex_init(&vs->trim_lock);
 	mutex_init(&vs->vols_lock);
@@ -1639,7 +1639,7 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 		errorf(fc, "the journal has failed, unmount it and mount it again");
 		return -EROFS;
 	}
-	if (vs->txn) {
+	if (vs->slots) {
 		err = v5_same_hdrs(sb);
 		return err ? err : advfs_v5_go_on(sb);
 	}
