@@ -7,7 +7,8 @@
  * the checksums of its page can be repaired, or those of all segments with the numbers
  * that lead from one to the next, so that only the contents are wrong. Much of the
  * damage hits a field of a record. Some segments are not from the library, and are
- * filled in ways that no writer uses. Pages can fail or change after the search too.
+ * filled in ways that no writer uses. Pages can fail or change after the search too,
+ * and each read of the search and of the replay can fail in turn.
  *
  * What has to hold:
  * - Damage without right checksums, as from a drive, gives a refusal, or just the
@@ -31,6 +32,8 @@
 #define MAX_SEGS	40U
 #define MAX_RING	256U
 #define MAX_RECS	512U
+#define LATES		8U
+#define EACH		256U
 #define ANCHOR		sizeof(advfs5_anchor_t)
 
 struct blk {
@@ -62,11 +65,15 @@ struct state {
 	}			rec[MAX_RECS];
 	uint32_t		recs;
 	bool			sealed;	/* the damage has right checksums */
-	uint8_t			late;	/* what goes wrong between scan and
+	struct {
+		uint8_t		how;	/* what goes wrong between scan and
 					 * replay */
-	uint32_t		late_page;
+		uint16_t	page;
+	}			late[LATES];
+	uint32_t		lates;
+	bool			each;	/* instead every read fails in turn */
 	uint32_t		late_read;	/* this one fails, from 1 */
-	bool			late_all;	/* and all after it */
+	uint32_t		late_reads;	/* and so many in all */
 	bool			odd;	/* some segments are not from the
 					 * library */
 	int			failed;	/* the first error that is not about
@@ -121,8 +128,8 @@ log_read(void *ctx, uint64_t off, void *buf, size_t len)
 	FUZZ_CHECK(off % PG == 0 && len % PG == 0 && len != 0);
 	FUZZ_CHECK(off + len <= log_size(s));
 	s->reads++;
-	if (s->late_read && (s->reads == s->late_read ||
-	    (s->late_all && s->reads > s->late_read)))
+	if (s->late_read && s->reads >= s->late_read &&
+	    s->reads - s->late_read < s->late_reads)
 		err = -5;
 	for (i = 0; i < 3 && !err; i++)
 		if (s->bad_err[i] && s->bad[i] >= off / PG &&
@@ -966,6 +973,66 @@ slow_scan(struct state *s, const struct advfs5_log_scan *scan, uint8_t *stream)
 	return ADVFS5_LOG_OK;
 }
 
+/* The records of a segment, whose bytes are in memory. If there are too few of them the
+ * answer is few. */
+static enum advfs5_log_state
+slow_records(struct state *s, const uint8_t *stream, uint32_t len, uint64_t seq,
+    uint64_t tail, enum advfs5_log_state few)
+{
+	uint32_t recs, at = sizeof(advfs5_seg_t);
+
+	if (len < at)
+		return few;
+	recs = ADVFS_R32(((const advfs5_seg_t *)stream)->recs);
+	for (; recs; recs--) {
+		const advfs5_rec_t *r = (const advfs5_rec_t *)(stream + at);
+		const uint32_t left = len - at;
+		const advfs5_piece_t *p = (const advfs5_piece_t *)(r + 1);
+		const uint8_t *data = (const uint8_t *)p;
+		uint32_t off = 0, n = s->blk_size, head = sizeof(*r), type;
+		uint64_t base = seq, i;
+
+		if (left < sizeof(*r))
+			return few;
+		i = ADVFS_R64(r->blk);
+		type = ADVFS_R16(r->type);
+		if (ADVFS_R16(r->vd) < 1 || ADVFS_R16(r->vd) > 255 || i >> 52)
+			return ADVFS5_LOG_RECORD;
+		if (r->flags || (type != ADVFS5_REC_WHOLE &&
+		    type != ADVFS5_REC_PIECE))
+			return ADVFS5_LOG_NEWER;
+		if (type == ADVFS5_REC_PIECE) {
+			head += sizeof(*p);
+			if (left < head)
+				return few;
+			base = ADVFS_R64(p->base_seq);
+			off = ADVFS_R16(p->off);
+			n = ADVFS_R16(p->len);
+			data += sizeof(*p);
+		}
+		if (n == 0 || off % 8 || n % 8 || off + n > s->blk_size ||
+		    ADVFS_R32(r->len) != head + n)
+			return ADVFS5_LOG_RECORD;
+		i = blk_find(ADVFS_R16(r->vd), i);
+		/* A piece for a block that is in its place already */
+		if (base >= tail) {
+			if (i >= BLKS)
+				return ADVFS5_LOG_CALLER;
+			if (type == ADVFS5_REC_WHOLE)
+				s->slow[i].b.base = seq;
+			else if (s->slow[i].b.base != base)
+				return ADVFS5_LOG_BASE;
+			s->slow[i].b.last = seq;
+		}
+		if (left - head < n)
+			return few;
+		if (base >= tail)
+			memcpy(s->slow[i].b.data + off, data, n);
+		at += head + n;
+	}
+	return at == len ? ADVFS5_LOG_OK : ADVFS5_LOG_RECORD;
+}
+
 /* Replay the segments that were taken into slow[], with all of a segment in memory */
 static enum advfs5_log_state
 slow_replay(struct state *s, const struct advfs5_log_geo *g,
@@ -973,68 +1040,90 @@ slow_replay(struct state *s, const struct advfs5_log_geo *g,
 {
 	const uint64_t tail = scan->anchor.tail_seq;
 	uint32_t pos = scan->anchor.tail_pos;
+	enum advfs5_log_state state;
 	struct slow_seg seg;
 	uint64_t seq;
 
 	blks_clear(s, s->slow);
 	for (seq = tail; seq <= scan->last.seq; seq++) {
-		uint32_t recs, at = sizeof(advfs5_seg_t);
-
 		FUZZ_CHECK(slow_segment(s, g, scan->anchor.epoch, pos, &seg,
 		    stream) == ADVFS5_LOG_OK && seg.seq == seq);
 		pos = (pos + seg.pages) % g->ring;
-		recs = ADVFS_R32(((advfs5_seg_t *)stream)->recs);
-		for (; recs; recs--) {
-			const advfs5_rec_t *r = (advfs5_rec_t *)(stream + at);
-			const uint32_t left = seg.len - at;
-			const advfs5_piece_t *p =
-			    (const advfs5_piece_t *)(r + 1);
-			const uint8_t *data = (const uint8_t *)p;
-			uint32_t off = 0, n = s->blk_size, head = sizeof(*r);
-			uint32_t type;
-			uint64_t base = seq, i;
+		state = slow_records(s, stream, seg.len, seq, tail,
+		    ADVFS5_LOG_RECORD);
+		if (state != ADVFS5_LOG_OK)
+			return state;
+	}
+	return ADVFS5_LOG_OK;
+}
 
-			if (left < sizeof(*r))
-				return ADVFS5_LOG_RECORD;
-			i = ADVFS_R64(r->blk);
-			type = ADVFS_R16(r->type);
-			if (ADVFS_R16(r->vd) < 1 || ADVFS_R16(r->vd) > 255 ||
-			    i >> 52)
-				return ADVFS5_LOG_RECORD;
-			if (r->flags || (type != ADVFS5_REC_WHOLE &&
-			    type != ADVFS5_REC_PIECE))
-				return ADVFS5_LOG_NEWER;
-			if (type == ADVFS5_REC_PIECE) {
-				head += sizeof(*p);
-				if (left < head)
-					return ADVFS5_LOG_RECORD;
-				base = ADVFS_R64(p->base_seq);
-				off = ADVFS_R16(p->off);
-				n = ADVFS_R16(p->len);
-				data += sizeof(*p);
-			}
-			if (n == 0 || off % 8 || n % 8 || off + n > s->blk_size ||
-			    ADVFS_R32(r->len) != head + n)
-				return ADVFS5_LOG_RECORD;
-			i = blk_find(ADVFS_R16(r->vd), i);
-			/* A piece for a block that is in its place already */
-			if (base >= tail) {
-				if (i >= BLKS)
-					return ADVFS5_LOG_CALLER;
-				if (type == ADVFS5_REC_WHOLE)
-					s->slow[i].b.base = seq;
-				else if (s->slow[i].b.base != base)
-					return ADVFS5_LOG_BASE;
-				s->slow[i].b.last = seq;
-			}
-			if (left - head < n)
-				return ADVFS5_LOG_RECORD;
-			if (base >= tail)
-				memcpy(s->slow[i].b.data + off, data, n);
-			at += head + n;
+/* Can this page be read, and is it page i of segment seq, that has so many pages? */
+static bool
+late_good(struct state *s, const struct advfs5_log_scan *scan, uint32_t pos,
+    uint32_t i, uint64_t seq, uint32_t pages)
+{
+	const advfs5_logpg_t *p = (const advfs5_logpg_t *)ring_page(s, pos + i);
+
+	return !(s->bad_err[2] &&
+	    s->bad[2] == s->g.unit + (pos + i) % s->g.ring) &&
+	    ADVFS_R32(p->magic) == ADVFS5_LOGPG_MAGIC &&
+	    memcmp(p->meta_uuid, s->g.uuid, 16) == 0 &&
+	    ADVFS_R64(p->epoch) == scan->anchor.epoch &&
+	    ADVFS_R64(p->seq) == seq && ADVFS_R32(p->index) == i &&
+	    ADVFS_R32(p->pages) == pages && ADVFS_R32(p->used) <= PAYLOAD -
+	    (i == pages - 1 ? sizeof(advfs5_foot_t) : 0) &&
+	    ADVFS_R32(p->crc32c) == advfs5_crc32c_hole(p, PG,
+	    offsetof(advfs5_logpg_t, crc32c));
+}
+
+/*
+ * The same for a ring that has changed since the scan. The replay looks at each page
+ * again, but not at the end of a segment or how one leads to the next. So a page with
+ * a right checksum in place of another can be taken; only something that writes to
+ * the log during a mount can make one.
+ */
+static enum advfs5_log_state
+late_replay(struct state *s, const struct advfs5_log_geo *g,
+    const struct advfs5_log_scan *scan, uint8_t *stream)
+{
+	uint32_t pos = scan->anchor.tail_pos;
+	uint64_t seq;
+
+	blks_clear(s, s->slow);
+	for (seq = scan->anchor.tail_seq; seq <= scan->last.seq; seq++) {
+		const uint32_t pages = ADVFS_R32(
+		    ((const advfs5_logpg_t *)ring_page(s, pos))->pages);
+		uint32_t i, len = 0;
+		enum advfs5_log_state state;
+		bool good = true;
+
+		if (pages == 0 || pages > g->max_seg || pages % g->unit)
+			return ADVFS5_LOG_IO;
+		/* All bytes up to a page that is empty or not good */
+		for (i = 0; i < pages; i++) {
+			const advfs5_logpg_t *p =
+			    (const advfs5_logpg_t *)ring_page(s, pos + i);
+
+			good = late_good(s, scan, pos, i, seq, pages);
+			if (!good || p->used == 0)
+				break;
+			memcpy(stream + len, p + 1, ADVFS_R32(p->used));
+			len += ADVFS_R32(p->used);
 		}
-		if (at != seg.len)
-			return ADVFS5_LOG_RECORD;
+		if (i == 0 && !good)
+			return ADVFS5_LOG_IO;
+		state = slow_records(s, stream, len, seq, scan->anchor.tail_seq,
+		    good ? ADVFS5_LOG_RECORD : ADVFS5_LOG_IO);
+		if (state != ADVFS5_LOG_OK)
+			return state;
+		/* Nothing may follow */
+		for (; i < pages; i++) {
+			if (!late_good(s, scan, pos, i, seq, pages))
+				return ADVFS5_LOG_IO;
+			if (((const advfs5_logpg_t *)ring_page(s, pos + i))->used)
+				return ADVFS5_LOG_RECORD;
+		}
+		pos = (pos + pages) % g->ring;
 	}
 	return ADVFS5_LOG_OK;
 }
@@ -1042,28 +1131,29 @@ slow_replay(struct state *s, const struct advfs5_log_geo *g,
 /* Something goes wrong after the scan. Returns what the page was before, NULL if only
  * reading fails. */
 static uint8_t *
-late_begin(struct state *s)
+late_begin(struct state *s, uint8_t what, uint32_t page)
 {
-	uint8_t *p = ring_page(s, s->late_page), *was;
-	const uint8_t how = s->late >> 3;
+	uint8_t *p = ring_page(s, page), *was;
+	const uint8_t how = what >> 3;
 
-	switch (s->late & 7) {
+	switch (what & 7) {
 	case 0:
-		s->bad[2] = s->g.unit + s->late_page % s->g.ring;
+		s->bad[2] = s->g.unit + page % s->g.ring;
 		s->bad_err[2] = how & 1 ? -5 : ADVFS5_LOG_MEDIUM;
 		return NULL;
 	case 1:
-		s->late_all = how & 1;
-		s->late_read = 1U + s->late_page % 32;
+		/* Once, which the next try hides, or twice, or from then on */
+		s->late_reads = how & 1 ? 2 : how & 2 ? ~0U : 1;
+		s->late_read = 1U + (s->each ? page : page % 32);
 		return NULL;
 	}
 	was = malloc(PG);
 	FUZZ_CHECK(was != NULL);
 	memcpy(was, p, PG);
-	switch (s->late & 7) {
+	switch (what & 7) {
 	case 2:
 		/* The next page, or a new segment */
-		memmove(p, ring_page(s, s->late_page + 1), PG);
+		memmove(p, ring_page(s, page + 1), PG);
 		break;
 	case 3:
 		((advfs5_logpg_t *)p)->used = ADVFS_W32((uint32_t)how * 130U);
@@ -1084,19 +1174,103 @@ late_begin(struct state *s)
 		(void)seal_page(p);
 		break;
 	default:
-		p[s->late * 131U % PG] ^= s->late;
+		p[what * 131U % PG] ^= what;
 	}
 	return was;
 }
 
+/* The replay of a log that the scan has taken, with all that goes wrong late */
 static void
-late_end(struct state *s, uint8_t *was)
+late(struct state *s, struct advfs5_log_io *io, const struct advfs5_log_geo *g,
+    const struct advfs5_log_scan *scan, uint8_t *stream)
 {
-	s->bad_err[2] = 0;
-	s->late_read = 0;
-	if (was != NULL)
-		memcpy(ring_page(s, s->late_page), was, PG);
-	free(was);
+	const uint64_t all = 4U + 8U * (uint64_t)s->g.ring;
+	uint32_t i, k;
+
+	for (k = 0; k < (s->each ? EACH : s->lates); k++) {
+		/* A read and the next try */
+		const uint8_t what = s->each ? 1 << 3 | 1 : s->late[k].how;
+		const uint16_t raw = s->each ? k : s->late[k].page;
+		uint32_t page = raw;
+		enum advfs5_log_state state, want;
+		uint8_t *was;
+
+		/* Mostly one that is needed, or where a record goes on */
+		if (!s->each && raw & 0x300)
+			page = s->seg[raw % 256 % s->segs].pos + (raw >> 10) % 8;
+		for (i = raw % 64; !s->each && raw & 0x8000 && i < s->recs; i++) {
+			const uint32_t at = s->rec[i].at / (uint32_t)PAYLOAD + 1;
+
+			if ((s->rec[i].at + 39) / PAYLOAD == at) {
+				page = s->seg[s->rec[i].seg].pos + at;
+				break;
+			}
+		}
+		was = late_begin(s, what, page);
+		want = late_replay(s, g, scan, stream);
+		/* What the scan has read last would still be there */
+		io->n = 0;
+		blks_clear(s, s->got);
+		s->reads = s->again = 0;
+		s->failed = 0;
+		state = advfs5_log_replay(io, g, scan, s->blk_size, find_blk, s);
+		FUZZ_CHECK(s->reads <= all);
+		FUZZ_CHECK(io->error == s->failed);
+		if (s->late_read && s->late_reads > 1 && s->reads >= s->late_read)
+			FUZZ_CHECK(state == ADVFS5_LOG_IO && s->failed == -5);
+		else
+			FUZZ_CHECK(state == want);
+		for (i = 0; i < BLKS && state == ADVFS5_LOG_OK; i++)
+			FUZZ_CHECK(s->got[i].b.base == s->slow[i].b.base &&
+			    s->got[i].b.last == s->slow[i].b.last &&
+			    memcmp(s->got[i].b.data, s->slow[i].b.data,
+			    s->blk_size) == 0);
+		if (s->each && s->reads < s->late_read)
+			k = EACH;
+		s->bad_err[2] = 0;
+		s->late_read = 0;
+		if (was != NULL)
+			memcpy(ring_page(s, page), was, PG);
+		free(was);
+	}
+	io->n = 0;
+	s->failed = 0;
+}
+
+/* The same scan again, but one read fails, in any place. Once is hidden by the next
+ * try, but not for an anchor. */
+static void
+late_scan(struct state *s, struct advfs5_log_io *io, enum advfs5_log_state want)
+{
+	const uint64_t reads = s->reads;
+	struct advfs5_log_scan scan;
+	struct advfs5_log_geo g;
+	enum advfs5_log_state state;
+	uint32_t k;
+
+	for (k = 0; k < (s->each ? EACH : s->lates) && k <= reads; k++) {
+		const uint8_t how = s->each ? 1 : s->late[k].how;
+
+		g = s->g;
+		s->late_reads = how & 1 ? 2 : how & 2 ? ~0U : 1;
+		s->late_read = 1U + (s->each ? k :
+		    (uint32_t)(s->late[k].page % (reads + 2)));
+		io->n = 0;
+		s->reads = s->again = 0;
+		s->failed = 0;
+		state = advfs5_log_scan(io, &g, &scan);
+		FUZZ_CHECK(io->error == s->failed);
+		if (s->reads < s->late_read) {
+			FUZZ_CHECK(state == want && !s->failed);
+		} else if (s->late_reads > 1) {
+			FUZZ_CHECK(state == ADVFS5_LOG_IO && s->failed == -5);
+		} else {
+			FUZZ_CHECK(state == (s->failed ? ADVFS5_LOG_IO : want));
+		}
+		s->late_read = 0;
+	}
+	io->n = 0;
+	s->failed = 0;
 }
 
 static enum advfs5_log_state
@@ -1109,7 +1283,6 @@ mount(struct state *s, uint8_t *buf, uint32_t buf_pages,
 	const bool errors = s->bad_err[0] || s->bad_err[1];
 	uint8_t *stream = malloc((size_t)s->g.ring * PAYLOAD);
 	enum advfs5_log_state state, want;
-	uint8_t *was = NULL;
 	uint32_t i;
 
 	FUZZ_CHECK(stream != NULL);
@@ -1131,6 +1304,8 @@ mount(struct state *s, uint8_t *buf, uint32_t buf_pages,
 	}
 	if (!errors)
 		FUZZ_CHECK(state == slow_scan(s, scan, stream));
+	if (!errors)
+		late_scan(s, &io, state);
 	if (state != ADVFS5_LOG_OK) {
 		free(stream);
 		return state;
@@ -1141,25 +1316,18 @@ mount(struct state *s, uint8_t *buf, uint32_t buf_pages,
 	    scan->last.seq >= scan->anchor.durable_seq);
 	FUZZ_CHECK((scan->last.pos + scan->last.pages) % g->ring ==
 	    (scan->anchor.tail_pos + scan->used) % g->ring);
+	late(s, &io, g, scan, stream);
 	want = slow_replay(s, g, scan, stream);
 	free(stream);
-	if (s->late)
-		was = late_begin(s);
+	blks_clear(s, s->got);
 	s->reads = s->again = 0;
 	state = advfs5_log_replay(&io, g, scan, s->blk_size, find_blk, s);
 	FUZZ_CHECK(advfs5_log_strstate(state)[0] != '\0');
 	FUZZ_CHECK(s->reads <= all);
 	FUZZ_CHECK(io.error == s->failed);
-	late_end(s, was);
 	/* It may refuse what it cannot read, but not take anything else */
-	if ((errors || s->late) && state == ADVFS5_LOG_IO)
+	if (errors && state == ADVFS5_LOG_IO)
 		return state;
-	/* No drive makes a page with a right checksum. Nothing but this is asked
-	 * then: it comes to an end, and stays inside of its buffers. */
-	if ((s->late & 7) >= 3 && (s->late & 7) <= 6) {
-		s->sealed = true;
-		return state == ADVFS5_LOG_OK ? ADVFS5_LOG_IO : state;
-	}
 	FUZZ_CHECK(!s->failed && state == want);
 	for (i = 0; i < BLKS && state == ADVFS5_LOG_OK; i++)
 		FUZZ_CHECK(s->got[i].b.base == s->slow[i].b.base &&
@@ -1229,7 +1397,7 @@ judge(struct state *s, enum advfs5_log_state state,
     const struct advfs5_log_scan *scan)
 {
 	const bool good[2] = { anchor_good(s, 0), anchor_good(s, 1) };
-	const bool may_refuse = s->late || s->bad_err[0] < 0 ||
+	const bool may_refuse = s->bad_err[0] < 0 ||
 	    s->bad_err[1] < 0;
 	const bool errors = s->bad_err[0] || s->bad_err[1];
 	bool ends_here = true;
@@ -1257,7 +1425,7 @@ judge(struct state *s, enum advfs5_log_state state,
 			FUZZ_CHECK(may_refuse && state == ADVFS5_LOG_IO);
 		else if (seg_unreadable(s, n))
 			FUZZ_CHECK(state == ADVFS5_LOG_IO);
-		else if (!errors && !s->late)
+		else if (!errors)
 			FUZZ_CHECK(state == (n ? ADVFS5_LOG_GAP :
 			    ADVFS5_LOG_TAIL));
 		else
@@ -1468,7 +1636,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	struct state *s = calloc(1, sizeof(*s));
 	uint8_t kind = fuzz_u8(&in), *page[MAX_RING / 4], *buf, *work;
 	uint32_t i, buf_pages, damages, errors, max_seg;
-	bool honest;
+	bool honest, gaps = false;
 	struct advfs5_log_scan scan;
 	enum advfs5_log_state state;
 	struct advfs5_log_geo g;
@@ -1478,6 +1646,17 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 		limits(&in);
 		free(s);
 		return 0;
+	}
+	/* A log, mostly without other damage, where reading fails later, or the replay
+	 * sees something else than the scan */
+	if (kind >= 0xF0) {
+		gaps = kind >= 0xF8;
+		for (s->lates = 0; s->lates < LATES; s->lates++) {
+			s->late[s->lates].how = fuzz_u8(&in);
+			s->late[s->lates].page = (uint16_t)fuzz_u16(&in);
+		}
+		s->each = (kind & 7) == 7;
+		kind = fuzz_u8(&in);
 	}
 	s->blk_size = fuzz_blk_size(kind);
 	s->g.unit = units[kind >> 3 & 3];
@@ -1506,24 +1685,10 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	honest = damages & 0x80;
 	damages %= 12;
 	errors = fuzz_u8(&in);
-	/* Rarely, as it is only for the first mount */
-	if (errors >= 0xE0) {
-		s->late = fuzz_u8(&in);
-		s->late_page = fuzz_u16(&in);
-		/* Mostly one that is needed */
-		if (s->late_page & 0x300)
-			s->late_page = s->seg[s->late_page % 256 %
-			    s->segs].pos + (s->late_page >> 10) % 8;
-		/* Or one where a record goes on */
-		for (i = 0; s->late & 0x80 && i < s->recs; i++) {
-			const uint32_t at = s->rec[i].at / (uint32_t)PAYLOAD + 1;
-
-			if ((s->rec[i].at + 39) / PAYLOAD == at) {
-				s->late_page = s->seg[s->rec[i].seg].pos + at;
-				break;
-			}
-		}
-	}
+	if (s->lates)
+		errors = 0;
+	if (s->lates && !gaps)
+		damages = 0;
 	for (i = 0; i < damages; i++)
 		damage(s, &in, honest);
 	for (i = 0; i < 2; i++) {
@@ -1542,7 +1707,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	if (!s->sealed)
 		judge(s, state, &scan);
 	s->bad_err[0] = s->bad_err[1] = 0;
-	if (state == ADVFS5_LOG_OK && !(errors & 3) && !s->late)
+	if (state == ADVFS5_LOG_OK && !(errors & 3))
 		go_on(s, buf, buf_pages, page, &g, &scan);
 	anchors(s, &in);
 

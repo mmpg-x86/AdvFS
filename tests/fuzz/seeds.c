@@ -817,6 +817,28 @@ odd_logs(void)
 	}
 }
 
+/* What the replay reads is not what the scan has seen */
+static void
+late_logs(void)
+{
+	uint8_t data[1024];
+	uint64_t rnd = 3;
+	char name[24];
+	uint32_t i, k;
+
+	for (k = 0; k < 14; k++) {
+		for (i = 0; i < sizeof(data); i++) {
+			rnd = rnd * 0x5DEECE66DULL + 11;
+			data[i] = (uint8_t)(rnd >> 32);
+		}
+		data[0] = k >= 10 ? (k & 1 ? 0xFF : 0xF7) :
+		    k % 5 < 3 ? 0xF0 : 0xF8;
+		data[1 + 8 * 3] = (uint8_t)(k << 3);
+		(void)snprintf(name, sizeof(name), "late-%u", k);
+		save("log", name, data, 0, data, sizeof(data));
+	}
+}
+
 /* A root of an index that loses one of its two leaves, and three wrong ones */
 static void
 one_child(void)
@@ -859,6 +881,7 @@ main(int argc, char **argv)
 	numbers("log", 512, 16);
 	limits();
 	odd_logs();
+	late_logs();
 	numbers("newvol", 24, 4);
 	save("newvol", "two-in-level-1", two, sizeof(two), two, 0);
 	save("newvol", "most", most, sizeof(most), most, 0);
