@@ -351,13 +351,45 @@ static void check_cover(const struct v5_txn *t,
 	WARN_ONCE(1, "a transaction does not own the file whose blocks it uses");
 }
 
+/* Blocks of these kinds have parts of many files */
+static bool has_parts(const void *blk)
+{
+	switch (ADVFS_R32(((const advfs5_blk_t *)blk)->magic)) {
+	case ADVFS5_BLK_CELLS:
+	case ADVFS5_BLK_FILES:
+	case ADVFS5_BLK_WORK:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Another block of the transaction. NULL after an error. */
+static void *txn_copy(struct v5_txn *t, struct buffer_head *bh, uint32_t vd)
+{
+	advfs5_blk_t *data = txn_add(t, bh, vd, false);
+
+	if (!data)
+		return NULL;
+	if (t->ending && t->owns && has_parts(bh->b_data)) {
+		/* It gets the parts that it needs, see txn_own() */
+		t->c[t->nr - 1].part = t->part;
+		data_race(memcpy(data, bh->b_data, sizeof(*data)));
+		return data;
+	}
+	/* Only the end of a transaction changes the buffer. If that can be another one
+	 * now, it does not change what this one owns. What the log does to the header
+	 * does not matter. */
+	data_race(memcpy(data, bh->b_data, V5_SB(t->sb)->blk_size));
+	return data;
+}
+
 /* The copy of a block with a header, to change it. NULL after an error, which
  * the transaction keeps. */
 static void *txn_get(struct v5_txn *t, uint64_t addr,
     const struct advfs5_blk_owner *owner)
 {
 	struct buffer_head *bh;
-	void *data;
 	int i;
 
 	if (t->err)
@@ -373,13 +405,7 @@ static void *txn_get(struct v5_txn *t, uint64_t addr,
 		advfs_v5_txn_fail(t, PTR_ERR(bh));
 		return NULL;
 	}
-	data = txn_add(t, bh, advfs5_addr_vd(addr), false);
-	/* Only the end of a transaction changes the buffer. If that can be another one
-	 * now, it does not change what this one owns. What the log does to the header
-	 * does not matter. */
-	if (data)
-		data_race(memcpy(data, bh->b_data, V5_SB(t->sb)->blk_size));
-	return data;
+	return txn_copy(t, bh, advfs5_addr_vd(addr));
 }
 
 /* The buffer with a block of a file whose map does not change in this transaction, with
@@ -468,7 +494,6 @@ void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
 	struct buffer_head *bh;
 	uint64_t blk;
 	uint32_t vd;
-	void *data;
 	int i;
 
 	bh = txn_see(t, map, owner, false, &vd);
@@ -481,11 +506,7 @@ void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
 		return i < 0 ? NULL : txn_found(t, i, advfs5_addr(vd, blk),
 		    owner);
 	}
-	data = txn_add(t, bh, vd, false);
-	/* See txn_get() */
-	if (data)
-		data_race(memcpy(data, bh->b_data, V5_SB(t->sb)->blk_size));
-	return data;
+	return txn_copy(t, bh, vd);
 }
 
 /* The end of the transaction can change this block */
@@ -505,19 +526,6 @@ static void *after_hdr(void *blk)
 /* ------------------------------------------------------------------ */
 /* Parts of blocks                                                    */
 /* ------------------------------------------------------------------ */
-
-/* Blocks of these kinds have parts of many files */
-static bool has_parts(const void *blk)
-{
-	switch (ADVFS_R32(((const advfs5_blk_t *)blk)->magic)) {
-	case ADVFS5_BLK_CELLS:
-	case ADVFS5_BLK_FILES:
-	case ADVFS5_BLK_WORK:
-		return true;
-	default:
-		return false;
-	}
-}
 
 /* Other transactions change other parts of the buffer meanwhile. What does not belong
  * to this one is only a hint, and is looked at again when it does. */
@@ -670,6 +678,52 @@ static void txn_join_parts(struct v5_txn *t)
 	}
 	t->parts_only = false;
 	t->ending = true;
+}
+
+/* A block that is for all files, to change it at the end. txn_changed() says what of it
+ * is new, so the log need not look at the rest. */
+static void *txn_shared_get(struct v5_txn *t, struct v5_map *map,
+    const struct advfs5_blk_owner *owner)
+{
+	const uint32_t nr = t->nr;
+	void *data = advfs_v5_txn_map_get(t, map, owner);
+
+	if (data && t->nr > nr && t->owns)
+		t->c[nr].part = t->part;
+	return data;
+}
+
+static void txn_changed(struct v5_txn *t, const void *p, uint32_t len)
+{
+	const uint32_t blk = txn_index(t, p);
+	const struct buffer_head *bh = t->c[blk].bh;
+	uint32_t from, to, i;
+
+	if (!t->c[blk].part)
+		return;
+	from = (const uint8_t *)p - t->data[blk];
+	to = round_up(from + len, 8);
+	from = round_down(from, 8);
+	for (i = 0; i < t->nr_part; i++)
+		if (t->part[i].bh == bh && from >= t->part[i].off &&
+		    to <= t->part[i].off + t->part[i].len)
+			return;
+	/* The one that is alone has no limit */
+	if (t->nr_part == TXN_PARTS)
+		advfs_v5_txn_fail(t, -EAGAIN);
+	else
+		t->part[t->nr_part++] = (struct advfs_log5_part){ .bh = bh,
+			.off = from, .len = to - from };
+}
+
+/* Bits of a bitmap */
+static void txn_bits_changed(struct v5_txn *t, const void *blk, uint32_t first,
+    uint32_t n)
+{
+	const uint32_t byte = round_down(first, 64) / 8;
+
+	txn_changed(t, blk + sizeof(advfs5_blk_t) + byte,
+	    round_up(first + n, 64) / 8 - byte);
 }
 
 /* ------------------------------------------------------------------ */
@@ -832,11 +886,12 @@ static void sum_levels(struct v5_txn *t, struct v5_vol *vol, uint64_t i,
 		sum.flags = ADVFS_W32(flags);
 		i = div_u64_rem(i, per, &k);
 		owner.pos = ADVFS5_SUM_BLK(level) + i;
-		below = advfs_v5_txn_map_get(t, &vol->summary, &owner);
+		below = txn_shared_get(t, &vol->summary, &owner);
 		a = after_hdr((void *)below);
 		if (!a)
 			return;
 		a[k] = sum;
+		txn_changed(t, &a[k], sizeof(*a));
 	}
 }
 
@@ -897,10 +952,10 @@ static int space_change(struct v5_txn *t, uint32_t vd, uint64_t blk,
 
 		map_owner.pos = div_u64_rem(blk, bits, &first);
 		n = min_t(uint64_t, len, bits - first);
-		map = advfs_v5_txn_map_get(t, &vol->bitmap, &map_owner);
+		map = txn_shared_get(t, &vol->bitmap, &map_owner);
 		i = div_u64_rem(map_owner.pos, per, &k);
 		sum_owner.pos = ADVFS5_SUM_BLK(0) + i;
-		sum = advfs_v5_txn_map_get(t, &vol->summary, &sum_owner);
+		sum = txn_shared_get(t, &vol->summary, &sum_owner);
 		if (!map || !sum)
 			return t->err;
 		if (!advfs5_bits_change(map, vs->blk_size, first, n, set))
@@ -910,6 +965,8 @@ static int space_change(struct v5_txn *t, uint32_t vd, uint64_t blk,
 		advfs5_area_count(map, vs->blk_size, a);
 		if (tree)
 			a->flags |= ADVFS_W32(ADVFS5_AREA_TREES);
+		txn_bits_changed(t, map, first, n);
+		txn_changed(t, a, sizeof(*a));
 		sum_levels(t, vol, i, sum);
 		blk += n;
 		len -= n;
@@ -1996,13 +2053,18 @@ static bool room_full(const struct v5_txn *t, uint32_t blk,
 	const struct advfs_log5_change *c = &t->c[blk];
 	const void *own = after_hdr(t->data[blk]);
 	const void *all = c->part ? after_hdr(c->bh->b_data) : own;
-	uint32_t i, k;
+	uint32_t i, j, k, first = 0;
 
-	for (k = 0; c->part && k < t->nr_part; k++)
-		if (t->part[k].bh == c->bh && room_free(owner, own, num,
-		    (t->part[k].off - sizeof(advfs5_blk_t)) / size))
+	for (k = 0; c->part && k < t->nr_part; k++) {
+		if (t->part[k].bh != c->bh)
+			continue;
+		first = (t->part[k].off - sizeof(advfs5_blk_t)) / size;
+		if (room_free(owner, own, num, first))
 			return false;
-	for (i = 0; i < n; i++) {
+	}
+	/* The next one is free most of the time */
+	for (j = 0; j < n; j++) {
+		i = (first + j) % n;
 		if (!room_free(owner, all, num, i))
 			continue;
 		/* Those of this transaction are not free, see above */
@@ -2042,9 +2104,11 @@ static void txn_book_room(struct v5_txn *t)
 			return;
 		was = advfs5_bits_next(p, vs->blk_size, bit, true) == bit;
 		brelse(bh);
-		blk = was == full ? NULL : advfs_v5_txn_map_get(t, map, &owner);
-		if (blk)
-			advfs5_bits_change(blk, vs->blk_size, bit, 1, full);
+		blk = was == full ? NULL : txn_shared_get(t, map, &owner);
+		if (!blk)
+			continue;
+		advfs5_bits_change(blk, vs->blk_size, bit, 1, full);
+		txn_bits_changed(t, blk, bit, 1);
 	}
 }
 
@@ -2832,6 +2896,31 @@ static void txn_book_space(struct v5_txn *t)
 		    false);
 }
 
+/* For tests: has a block that is for all files other changes than txn_changed() says? */
+static void txn_check_parts(struct v5_txn *t)
+{
+	const uint32_t size = V5_SB(t->sb)->blk_size;
+	uint8_t *all = t->data[TXN_BLKS];
+	uint32_t i, k;
+
+	for (i = 0; i < t->nr; i++) {
+		const struct advfs_log5_change *c = &t->c[i];
+
+		if (!c->part || has_parts(t->data[i]))
+			continue;
+		data_race(memcpy(all, c->bh->b_data, size));
+		for (k = 0; k < t->nr_part; k++)
+			if (t->part[k].bh == c->bh)
+				memcpy(all + t->part[k].off, t->data[i] +
+				    t->part[k].off, t->part[k].len);
+		if (memcmp(all + sizeof(advfs5_blk_t), t->data[i] +
+		    sizeof(advfs5_blk_t), size - sizeof(advfs5_blk_t))) {
+			WARN_ONCE(1, "a change of a block does not get into the log");
+			advfs_v5_txn_fail(t, -EIO);
+		}
+	}
+}
+
 /* The bitmap has them, or they are free again */
 static void txn_end_takes(struct v5_txn *t)
 {
@@ -2893,6 +2982,8 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 		txn_check_cells(t);
 	if (!t->err)
 		txn_copy_fixed(t);
+	if (!t->err && READ_ONCE(txn_test))
+		txn_check_parts(t);
 	if (!t->err && (t->nr || t->nr_free)) {
 		for (i = 0; i < t->nr; i++) {
 			t->c[i].data = t->data[i];
