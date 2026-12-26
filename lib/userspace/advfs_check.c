@@ -56,7 +56,7 @@ struct tagst {
 	uint8_t		 state;
 	bool		 has_attr;
 	bool		 guess;		/* the type is not what is on disk */
-	bool		 empty;		/* nothing is lost with it */
+	bool		 junk;		/* wrong type, and nothing in it */
 	bool		 broken;	/* its map or a name has an error left */
 	bool		 no_target;	/* a symlink without its target */
 	bool		 deleted;	/* while it was in use */
@@ -2841,15 +2841,14 @@ check_attr(struct ck *ck, advfs_file_t *f, struct tagst *t)
 		f->attr.mode = guess;
 	}
 
-	/* Whether something is lost if the file goes */
-	t->empty = f->map.nblks == 0 && (f->attr.mode & S_IFMT) == S_IFREG &&
-	    f->attr.size == 0;
+	/* An empty file still has its owner, mode, times and attributes, but
+	 * with a wrong type there is no trusting those */
+	t->junk = wrong && f->map.nblks == 0 &&
+	    (f->attr.mode & S_IFMT) == S_IFREG && f->attr.size == 0;
 	for (i = 0; i < f->map.nrun && t->state == T_FILE; i++)
 		if (f->map.run[i].blk != ADVFS_XTNT_TERM)
-			t->empty = false;
+			t->junk = false;
 	t->deleted = !wrong && advfs_attr_deleted(&f->attr);
-	if (t->deleted)
-		t->empty = true;
 }
 
 /* A symlink without its target is worth nothing */
@@ -3322,8 +3321,7 @@ file_gone(struct ck *ck, const advfs_file_t *f)
 	if (f->map.err != ADVFS_MAP_OK)
 		return false;
 	if (f->map.nblks == 0)
-		return !f->has_attr || ((f->attr.mode & S_IFMT) == S_IFREG &&
-		    f->attr.size == 0);
+		return !f->has_attr;
 	/* Its blocks can be those of other files now */
 	for (i = 0; i < f->map.nrun; i++) {
 		r = &f->map.run[i];
@@ -4178,8 +4176,10 @@ check_tree(struct ck *ck)
 				done(ck, tag_free(ck, num), "freeing the tag");
 			continue;
 		}
-		if (!t->guess && (t->state == T_DIR ? t->children == 0 :
-		    t->empty || t->no_target)) {
+		/* What was never finished counts as deleted: a file gets its
+		 * links together with its name */
+		if (!t->guess && (t->state == T_DIR ? t->npages == 0 &&
+		    t->children == 0 : t->junk || t->no_target)) {
 			if (prob(ck, LEAK, "%s %u has no name and is empty",
 			    t->state == T_DIR ? "directory" : "file", num))
 				done(ck, tag_free(ck, num), "freeing the tag");
