@@ -876,36 +876,45 @@ log_flush(void *ctx)
 	return ADVFS_E_OK;
 }
 
-static int
-make_log(struct plan *p)
+int
+advfs_upgrade_log(const advfs5_hdr_t *h, int (*put)(void *ctx, uint64_t blk,
+    const void *data), void *ctx)
 {
 	struct log_pages *l = calloc(1, sizeof(*l));
 	const struct advfs5_sink sink = {
 		.write = log_write, .flush = log_flush, .ctx = l,
 	};
 	const advfs5_dev_t v = {
-		.path = "", .fd = -1, .rw = true, .h = &p->b.h, .vd = 1,
+		.path = "", .fd = -1, .rw = true, .h = h, .vd = 1,
 		.blk_size = ADVFS_UPGRADE_BLK, .blk_bits = 12,
-		.nblk = p->b.nblk, .sink = &sink,
+		.nblk = ADVFS_R64(h->blk_cnt), .sink = &sink,
 	};
-	const uint64_t first = ADVFS_R64(p->b.h.log_blk);
-	const uint64_t last = first + ADVFS_R64(p->b.h.log_blk_cnt) - 1U;
 	uint32_t i;
 	int rc;
 
 	if (l == NULL)
 		return ADVFS_E_NOMEM;
 	rc = advfs5_jrnl_format(&v);
-	/* The units of the log are blocks here, so these are the anchors */
-	for (i = 0; i < l->n && rc == ADVFS_E_OK && p->sum != NULL; i++)
-		if (l->blk[i] == first || l->blk[i] == last)
-			memcpy(p->sum->anchor[l->blk[i] == last], l->data[i],
-			    sizeof(p->sum->anchor[0]));
 	for (i = 0; i < l->n && rc == ADVFS_E_OK; i++)
-		rc = p->want != NULL ? put_planned(p, l->blk[i], l->data[i]) :
-		    put_sum(p, l->blk[i], l->data[i]);
+		rc = put(ctx, l->blk[i], l->data[i]);
 	free(l);
 	return rc;
+}
+
+static int
+put_log(void *ctx, uint64_t blk, const void *data)
+{
+	struct plan *p = ctx;
+	const uint64_t first = ADVFS_R64(p->b.h.log_blk);
+	const uint64_t last = first + ADVFS_R64(p->b.h.log_blk_cnt) - 1U;
+
+	if (p->want != NULL)
+		return put_planned(p, blk, data);
+	/* The units of the log are blocks here, so these are the anchors */
+	if (blk == first || blk == last)
+		memcpy(p->sum->anchor[blk == last], data,
+		    sizeof(p->sum->anchor[0]));
+	return put_sum(p, blk, data);
 }
 
 static int
@@ -937,7 +946,7 @@ run(struct plan *p, const struct advfs5_build_opt *opt, uint64_t *nfree)
 		rc = advfs5_build_finish(&p->b, p->entry, p->nentry,
 		    &p->fset);
 	if (rc == ADVFS_E_OK && (p->want != NULL || p->sum != NULL))
-		rc = make_log(p);
+		rc = advfs_upgrade_log(&p->b.h, put_log, p);
 	if (rc == ADVFS_E_OK && advfs_dom_nio(p->dom) > 0)
 		rc = ADVFS_E_IO;
 	return rc == ADVFS_E_OK && !old_blk_free(&p->b) ? ADVFS_E_CORRUPT : rc;

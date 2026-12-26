@@ -96,4 +96,9 @@ int advfs_upgrade_build(advfs_dom_t *dom, const advfs_upgrade_plan_t *plan,
 int advfs_upgrade_compare(advfs_dom_t *dom, advfs5_view_t *fs, FILE *out,
     uint64_t *ndiff);
 
+/* The blocks of the empty log that the upgrade writes for this header.  They
+ * depend on nothing else, so they show whether the log was ever used. */
+int advfs_upgrade_log(const advfs5_hdr_t *h, int (*put)(void *ctx, uint64_t blk,
+    const void *data), void *ctx);
+
 #endif /* _ADVFS_UPGRADE_H_ */
