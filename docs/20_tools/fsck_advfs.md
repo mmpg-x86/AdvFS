@@ -127,7 +127,7 @@ These are measurements of one machine, with volumes on one NVMe drive.  The
 volumes were sparse, and little more than their metadata was in use.
 
 - `fsck_advfs -n` of a volume of 64 TiB with 10 million files, one file with 50
-  million names and one with 20 million pieces needed 6.6 GiB and took 77 to 94
+  million names and one with 20 million pieces needed 6.6 GiB and took 50 to 60
   seconds, with each block size.
 - A repair of a full volume of 256 TiB with blocks of 4 KiB, with a file with 1
   million names, needed 8.1 GiB.

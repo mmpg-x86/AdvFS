@@ -4,6 +4,9 @@
 # Requires: bsd.prog.mk from NetBSD src tree
 PROG=   fsck_advfs
 SRCS=   main.c v5.c
+# The code looks at blocks of a disk as structs
+COPTS+=	-fno-strict-aliasing
+
 CFLAGS+= -I${NETBSDSRCDIR}/sys/fs/advfs
 LDADD+= -ladvfs_userspace -ladvfs
 DPADD+= ${DESTDIR}/usr/lib/libadvfs_userspace.a \

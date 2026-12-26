@@ -24,6 +24,9 @@ INCS=	include/advfs_io_posix.h include/advfs_dom.h include/advfs_jrnl.h include/
 
 INCSDIR= /usr/include/advfs
 
+# The code looks at blocks of a disk as structs
+COPTS+=	-fno-strict-aliasing
+
 CPPFLAGS+= -I${.CURDIR}/../../include \
 	    -I${.CURDIR}/../../lib/advfs/include -I${.CURDIR}/include
 

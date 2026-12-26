@@ -26,6 +26,9 @@ INCS=	include/advfs_bmt.h \
 
 INCSDIR= /usr/include/advfs
 
+# The code looks at blocks of a disk as structs
+COPTS+=	-fno-strict-aliasing
+
 CPPFLAGS+= -I${.CURDIR}/../../include -I${.CURDIR}/include
 
 .include <bsd.lib.mk>

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 CC               ?= cc
-CFLAGS           ?= -std=c99 -Wall -Wextra -Werror
+CFLAGS           ?= -O2 -g -fno-strict-aliasing -std=c99 -Wall -Wextra -Werror
 override CFLAGS  += -I../../include \
                     -I../../lib/advfs/include \
                     -I../../lib/userspace/include \

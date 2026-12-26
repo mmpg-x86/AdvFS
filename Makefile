@@ -19,7 +19,9 @@
 
 ROOT    := $(abspath .)
 CC      ?= cc
-CFLAGS  = -std=c99 -Wall -Wextra -Werror -pedantic -I$(ROOT)/include
+# The code looks at blocks of a disk as structs, and that breaks strict aliasing
+OPT     = -O2 -g -fno-strict-aliasing
+CFLAGS  = $(OPT) -std=c99 -Wall -Wextra -Werror -pedantic -I$(ROOT)/include
 SSH_VM  = ssh -p 2222 -i ~/.ssh/netbsd_vm -o StrictHostKeyChecking=no root@localhost
 SHARED  = $(HOME)/research/advfs/shared
 
@@ -46,10 +48,10 @@ all:
 	@for d in $(SUBDIRS); do $(MAKE) -C $$d CC=$(CC) CFLAGS="$(CFLAGS)" || exit 1; done
 
 all-gcc:
-	$(MAKE) CC=gcc CFLAGS="$(WARN_FLAGS) $(BASE_FLAGS)" all
+	$(MAKE) CC=gcc CFLAGS="$(OPT) $(WARN_FLAGS) $(BASE_FLAGS)" all
 
 all-clang:
-	$(MAKE) CC=clang CFLAGS="$(WARN_FLAGS) $(BASE_FLAGS)" all
+	$(MAKE) CC=clang CFLAGS="$(OPT) $(WARN_FLAGS) $(BASE_FLAGS)" all
 
 san-asan:
 	$(MAKE) CC=clang CFLAGS="$(WARN_FLAGS) $(SAN_FLAGS_ASAN) $(BASE_FLAGS)" all
