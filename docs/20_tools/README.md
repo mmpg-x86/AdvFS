@@ -195,6 +195,19 @@ version 5 or a place for one that cannot be read: the volume can have version 5
 of the format, or version 4`.  It ends with `.  It is read as one of version 4,
 and must not be repaired`, or with `; nothing was changed`.
 
+`fsck_advfs` also prints what is known of the headers of version 5, with `-n`
+and `-S`, too.  If a copy has the mark of an unfinished change, it names the way
+back to version 4: `-R` with the undo file, or without it the 96 bytes that the
+upgrade has printed.  If the upgrade had begun to clear version 4, it names
+`--finish-upgrade` instead of the 96 bytes, which leads on to version 5.  See
+[After a power cut](fsck_advfs.md#after-a-power-cut).
+
+A header at byte 131072 that starts with the magic number of version 5 is not
+this case, even if the rest of it is damaged: the volume has version 5.  If no
+copy of the header is good either, as after a change that was cut off,
+`fsck_advfs -n` does not read it as version 4.  It refuses, with exit status 8,
+and prints the same help.
+
 ## Limits
 
 - Domains with several volumes are supported: give all volumes to the tool.

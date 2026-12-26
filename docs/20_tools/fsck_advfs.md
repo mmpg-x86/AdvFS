@@ -778,7 +778,14 @@ places of the header can follow.
 A volume with a damaged superblock can be [in
 doubt](README.md#a-volume-in-doubt), for example after a change to version 5 was
 cut off.  `-n` and `-S` read it as one of version 4 and say so.  `-p` and `-y`
-refuse it with exit status 8, print the same lines and change nothing.
+refuse it with exit status 8, print the same lines and change nothing.  All of
+them also print what is known of the headers of version 5.  If a copy has the
+mark of an unfinished change, they name the ways back or on, as under [After a
+power cut](#after-a-power-cut).
+
+A header at byte 131072 that starts with the magic number of version 5 does not
+make a volume in doubt.  If it is damaged and no copy of it is good, `-n`
+refuses the volume, too, with exit status 8.
 
 Before `-p` and `-y` write to a volume with a damaged superblock, they can
 [search every 64 KiB of the device](README.md#the-search-before-a-write) for a
@@ -1621,6 +1628,8 @@ The volume has version 4 already, and its files were left as they are
 The volume has version 4.
 ```
 
+The exit status is then 1 if something was cleared, and 0 if nothing was.
+
 After a power cut during `-R`, or after `Not everything could be written.  Do
 the same again; the undo file is still needed.`, run the same command again.
 `-R` does not remove the undo file.
@@ -1687,6 +1696,7 @@ has version 5, but the upgrade has not finished.  Run "fsck_advfs -p".`  After
 
 | Code | Meaning |
 |------|---------|
+| 0 | `-R`: the volume had version 4 already, and nothing was cleared. |
 | 1 | `-U`: the volume has version 5 now.  `-R`: the volume has version 4. |
 | 8 | `-U`: the upgrade was refused, stopped or has not finished, or the check of the new volume did not end well.  Also if the volume has version 5 already.  `-R`: there is no way back, a read or write failed, or the check of the volume did not end well. |
 | 16 | Wrong usage. |
