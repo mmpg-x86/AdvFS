@@ -371,6 +371,7 @@ static void
 test_taken(struct cut *c, const char *undo)
 {
 	uint8_t was[ADVFS_PGSZ], is[ADVFS_PGSZ];
+	static const uint8_t zero[ADVFS_UPGRADE_BLK];
 	char path[64], *paths[] = { path };
 	enum advfs_back_state state;
 	advfs_dom_t dom;
@@ -379,8 +380,11 @@ test_taken(struct cut *c, const char *undo)
 	int fd;
 
 	name = "a block that a file has taken";
-	for (i = 1; i < 4U; i++) {
-		pos = place[i] / ADVFS_PGSZ * ADVFS_PGSZ;
+	for (i = 1; i < 5U; i++) {
+		pos = place[i % 4U] / ADVFS_PGSZ * ADVFS_PGSZ;
+		/* Next to the far copy, which is cleared then */
+		if (i == 4U)
+			pos = place[1] / ADVFS_PGSZ * ADVFS_PGSZ + ADVFS_PGSZ;
 		upgrade_state(c, c->at, M_ALL);
 		copy_of(c->path, path, sizeof(path));
 		fd = open(path, O_RDONLY);
@@ -395,6 +399,10 @@ test_taken(struct cut *c, const char *undo)
 		CHECK(pread(fd, is, sizeof(is), (off_t)pos) ==
 		    (ssize_t)sizeof(is));
 		CHECK(memcmp(was, is, sizeof(is)) == 0);
+		if (i == 4U)
+			CHECK(pread(fd, is, sizeof(zero), (off_t)place[1]) ==
+			    (ssize_t)sizeof(zero) &&
+			    memcmp(is, zero, sizeof(zero)) == 0);
 		CHECK(advfs_dom_open(&dom, paths, 1, 0) == ADVFS_E_OK);
 		CHECK(clean4(&dom, c->log));
 		advfs_dom_close(&dom);

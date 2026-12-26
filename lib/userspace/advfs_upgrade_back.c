@@ -34,7 +34,6 @@
 /* Only a write of all of it makes a sector good that cannot be read, and the
  * page cache has pages of 4 KiB */
 #define BLIND_LEN	(ADVFS_PGSZ / 2U)
-#define COPY_BLKS	(ADVFS5_HDR_UNIT / ADVFS_UPGRADE_BLK)
 
 /* What the sector of the header is */
 enum sector {
@@ -400,7 +399,7 @@ clear_rest(struct back *b, bool *any)
 	if (rc == ADVFS_E_OK && unused(&plan, last, 1))
 		rc = clear_ours(b, last * ADVFS_UPGRADE_BLK, anchor, any);
 	if (rc == ADVFS_E_OK && far != 0 &&
-	    unused(&plan, far / ADVFS_UPGRADE_BLK, COPY_BLKS))
+	    unused(&plan, far / ADVFS_UPGRADE_BLK, 1))
 		rc = clear_ours(b, far, hdr, any);
 	if (rc == ADVFS_E_OK)
 		rc = clear_ours(b, ADVFS5_HDR_NEAR_POS, hdr, any);
