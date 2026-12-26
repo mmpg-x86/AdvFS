@@ -17,6 +17,38 @@ Test images made on Tru64 5.1B are public in
 installation is needed to use them. This project uses them for local tests only,
 and nothing from them may be committed to this repository.
 
+## What was tested
+
+`fsck_advfs -S` copies the files of domains that Tru64 UNIX made, of the
+on-disk versions 2, 3 and 4.  See
+[Volumes of Tru64 UNIX](../20_tools/fsck_advfs.md#volumes-of-tru64-unix).  All
+other tools and modes refuse such volumes.  Support is limited to what is
+listed here.  No Tru64 system was available.
+
+**Generated images** (`make tru64`).  26 domains, versions 2, 3 and 4, made by
+`tests/tru64-image/mktru64.py` from the layout in the HP sources.  All files
+that `-S` copies are compared with listings: names, types, contents, modes,
+modification times, link counts, link targets and `user.*` attributes.  Owners
+are not compared, nor are sticky bits and the set-id bits of files.  Device
+nodes and sockets must be left out.  For the images with changes that are only
+in the log, the listing without recovery is used.
+The single-volume images are also damaged at random and read again, with
+`fsck_advfs` built with the address and undefined behaviour sanitizers.  These
+images are not real Tru64 volumes.  See
+[NOTES.md](../../tests/tru64-image/NOTES.md).
+
+**Real volumes**, by hand, not part of the tests.  Six domains (8 images) that
+Tru64 UNIX 5.1B made for the tests of
+<https://github.com/aspann/advfs-fuse>: versions 3 and 4, with a single
+volume, a fileset with a clone, and a domain of two volumes.  `-S` could read
+all files without a reported problem.  Nothing of these volumes is in this
+repository.
+
+**Not tested on a real volume:** property lists, symbolic links, device nodes,
+index files, striped files, logs that need recovery, and damage.  Striped
+files are not in the generated images either, so the code for them is
+untested.
+
 ---
 
 ## 1. Internet Archive Sources
@@ -300,9 +332,9 @@ BMT first page     byte  48 * 512  =  24 576     byte  48 * 8192 = 393 216
 Tag directory      byte  96 * 512  =  49 152     byte 400 * 8192 = 3 276 800
 ```
 
-**Consequence:** `advfsdb verify` on a real Tru64 image will report errors
-or fail to find structures, because it reads at the wrong byte offsets.  To
-examine a real image you must either:
+**Consequence:** our layout cannot be used to read a real Tru64 image.
+`advfsdb` refuses such a volume, and `fsck_advfs -S` can copy its files out.
+To examine the structures you must either:
 
 1. Use the Python one-liner in §3 to manually locate structures, or
 2. Add a `--512` flag to `advfsdb` that uses 512-byte block units.
@@ -327,7 +359,8 @@ placement differs.
 
 ### `advfsdb verify` on a real V4 image
 
-This has not been tried.  `verify` prints a `[OK]` line for the journal and the
+`advfsdb` refuses a Tru64 volume, so `verify` does not run on it.  On other
+volumes `verify` prints a `[OK]` line for the journal and the
 tag directory, an `[ERR]` or `[LEAK]` line for each problem, a summary, and
 `verify: OK` or `verify: FAILED`.  See
 [advfsdb.md](../20_tools/advfsdb.md).
@@ -504,7 +537,8 @@ diff /tmp/fsck_mkfs.txt /tmp/fsck_real.txt
 
 `fsck_advfs` exits 0 for a clean volume, 4 if errors are left and 8 if it
 cannot work on the file (see [fsck_advfs.md](../20_tools/fsck_advfs.md)).
-What it reports for a Tru64 volume is not known.
+These commands are for the padded copy of step 4, and what they report for it
+is not known.  On the image itself `fsck_advfs` only takes `-S`.
 
 ### Step 6 — Record reference values
 

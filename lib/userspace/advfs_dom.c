@@ -22,7 +22,9 @@
 #include <unistd.h>
 
 #include "advfs/ods_validate.h"
+#include "advfs/ods_tru64.h"
 #include "advfs/advfs_errno.h"
+
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
 
@@ -1142,6 +1144,29 @@ advfs_fd_lock(int fd, const char *path)
 	return false;
 }
 
+/* The first page of metadata of Tru64, which is there even if the superblock is
+ * lost: the reserved files in it have their volume in their tags */
+static bool
+page_tru64(advfs_volume_t *v)
+{
+	const uint64_t at = (uint64_t)MSFS_RESERVED_BLKS * ADVFS_BS_BLKSIZE;
+	advfs_bmt_page_t pg;
+	uint32_t i, tag, vd = 0;
+
+	if (vol_read_at(v, at, &pg, sizeof(pg)) != 0 ||
+	    pg.pageId != 0 || pg.megaVersion < ADVFS_T64_OLD_VERSION ||
+	    pg.megaVersion > LAST_VALID_FS_VERSION)
+		return false;
+	for (i = 0; i < ADVFS_T64_RSVD_TAGS - 2U; i++) {
+		tag = 0U - ADVFS_R32(pg.bsMCA[i].tag.num);
+		if (i == 0)
+			vd = tag / ADVFS_T64_RSVD_TAGS;
+		if (tag != vd * ADVFS_T64_RSVD_TAGS + i)
+			return false;
+	}
+	return vd > 0 && vd <= ADVFS_MAX_VDI;
+}
+
 /* Whether Tru64 UNIX made the volume.  mkfs_advfs clears the place where that
  * has its magic number, but the module does not when it adds a volume to a
  * domain.  So it only counts without a superblock of ours, and without the
@@ -1153,8 +1178,9 @@ vol_tru64(advfs_volume_t *v)
 	uint32_t old, our, dr;
 	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
 
-	return vol_read_at(v, ADVFS_TRU64_MAGIC_OFF, &old,
-	    sizeof(old)) == 0 && ADVFS_R32(old) == MSFS_MAGIC &&
+	return ((vol_read_at(v, ADVFS_TRU64_MAGIC_OFF, &old,
+	    sizeof(old)) == 0 && ADVFS_R32(old) == MSFS_MAGIC) ||
+	    page_tru64(v)) &&
 	    vol_read_at(v, sb + MSFS_MAGIC_OFFSET, &our,
 	    sizeof(our)) == 0 && ADVFS_R32(our) != MSFS_MAGIC &&
 	    vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr,
@@ -1271,11 +1297,6 @@ vol_open(advfs_dom_t *dom, advfs_volume_t *v, const char *path)
 	advfs_io_posix_init(&v->io, &v->fd);
 	if (vol_newer(v))
 		return ADVFS_E_BAD_VERSION;
-	if (vol_tru64(v)) {
-		fprintf(stderr, "%s: a volume made by Tru64 UNIX, which these "
-		    "tools cannot read yet; nothing was changed\n", path);
-		return ADVFS_E_LEGACY_IMAGE;
-	}
 	return ADVFS_E_OK;
 }
 
@@ -1520,6 +1541,28 @@ advfs_dom_load(advfs_dom_t *dom)
 		dom->td_pages = UINT32_MAX / ADVFS_TD_TAGS_PG - 1U;
 }
 
+/* All volumes have to be from the same system */
+static int
+vol_kind(advfs_dom_t *dom, uint32_t i, int flags)
+{
+	advfs_volume_t *v = &dom->vol[i];
+	bool tru64 = vol_tru64(v);
+
+	if (tru64 && !((flags & ADVFS_DOM_TRU64) && !dom->rw)) {
+		fprintf(stderr, "%s: a volume made by Tru64 UNIX; only "
+		    "\"fsck_advfs -S\" can read it, to save its files.  "
+		    "Nothing was changed\n", v->path);
+		return ADVFS_E_LEGACY_IMAGE;
+	}
+	if (i > 0 && tru64 != dom->tru64) {
+		fprintf(stderr, "%s and %s: only one of them was made by Tru64 "
+		    "UNIX\n", dom->vol[0].path, v->path);
+		return ADVFS_E_CORRUPT;
+	}
+	dom->tru64 = tru64;
+	return ADVFS_E_OK;
+}
+
 int
 advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 {
@@ -1541,10 +1584,14 @@ advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 	for (i = 0; i < (uint32_t)npaths; i++) {
 		dom->nvol = i + 1U;
 		rc = vol_open(dom, &dom->vol[i], paths[i]);
+		if (rc == ADVFS_E_OK)
+			rc = vol_kind(dom, i, flags);
 		if (rc != ADVFS_E_OK) {
 			advfs_dom_close(dom);
 			return rc;
 		}
+		if (dom->tru64)
+			continue;
 		vol_identify(&dom->vol[i], i);
 		for (j = 0; j < i; j++) {
 			if (dom->vol[j].vd == dom->vol[i].vd) {
@@ -1556,7 +1603,8 @@ advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 			}
 		}
 	}
-	advfs_dom_load(dom);
+	if (!dom->tru64)
+		advfs_dom_load(dom);
 	return ADVFS_E_OK;
 }
 
@@ -1621,6 +1669,15 @@ advfs_tag_write(advfs_dom_t *dom, uint32_t num, const advfs_tag_record_t *rec)
 	return advfs_rsv_write(dom, 1, ADVFS_RSV_TAGDIR, page, buf);
 }
 
+/* Nanoseconds of the microseconds in a time; 0 if they are damaged */
+static int32_t
+nsec_of(int32_t field)
+{
+	const uint32_t usec = ADVFS_R32((uint32_t)field);
+
+	return usec < 1000000U ? (int32_t)(usec * 1000U) : 0;
+}
+
 void
 advfs_attr_decode(const advfs_fs_stat_t *st, advfs_attr_t *a)
 {
@@ -1634,9 +1691,9 @@ advfs_attr_decode(const advfs_fs_stat_t *st, advfs_attr_t *a)
 	a->atime = (int64_t)ADVFS_R64((uint64_t)st->advfs_st_atime);
 	a->mtime = (int64_t)ADVFS_R64((uint64_t)st->advfs_st_mtime);
 	a->ctime = (int64_t)ADVFS_R64((uint64_t)st->advfs_st_ctime);
-	a->uatime = (int32_t)ADVFS_R32((uint32_t)st->advfs_st_uatime);
-	a->umtime = (int32_t)ADVFS_R32((uint32_t)st->advfs_st_umtime);
-	a->uctime = (int32_t)ADVFS_R32((uint32_t)st->advfs_st_uctime);
+	a->atime_ns = nsec_of(st->advfs_st_uatime);
+	a->mtime_ns = nsec_of(st->advfs_st_umtime);
+	a->ctime_ns = nsec_of(st->advfs_st_uctime);
 	a->dir.num = ADVFS_R32(st->dir_tag.num);
 	a->dir.seq = ADVFS_R32(st->dir_tag.seq);
 }

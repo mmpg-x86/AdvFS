@@ -3,7 +3,8 @@
 **Audience:** users of AdvFS volumes and developers of the port.
 **Source:** [`tools/fsck/main.c`](../../tools/fsck/main.c),
 [`lib/userspace/advfs_check.c`](../../lib/userspace/advfs_check.c),
-[`lib/userspace/advfs_salvage.c`](../../lib/userspace/advfs_salvage.c).
+[`lib/userspace/advfs_salvage.c`](../../lib/userspace/advfs_salvage.c),
+[`lib/userspace/advfs_t64.c`](../../lib/userspace/advfs_t64.c).
 
 ---
 
@@ -17,6 +18,9 @@ fsck_advfs -S directory volume ...
 ```
 
 Give all volumes of the domain.  See [Several volumes](#several-volumes).
+
+Of a volume made by Tru64 UNIX only the files can be copied out, with `-S`.
+See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 ## Options
 
@@ -638,10 +642,11 @@ Directories are created with mode 0700.  They get their owner, mode, times,
 extended attributes and ACLs after everything is copied.  If the copy is
 killed, they stay at 0700.
 
-The target directory itself is set to mode 0700 while files are copied.  At the
-end it gets the owner, mode, times and attributes of the root directory of the
-volume.  If the root directory or its attributes are lost, it gets its old mode
-back.
+The target directory itself is set to mode 0700 while files are copied.  If
+`-S` made it, it gets the owner, mode, times and attributes of the root
+directory of the volume at the end.  A target that was there before gets its
+old mode back, and nothing from the root directory.  The old mode also comes
+back if the root directory or its attributes are lost.
 
 ### What is found
 
@@ -650,6 +655,10 @@ the check.  This finds the files whose extent map
 [leaves out an mcell](#a-broken-chain-of-extent-mcells), although the map can
 be read.  They are named, and count as problems.  If damage keeps the check
 from finding the owners of all blocks, it can name files that lack nothing.
+If the check finds errors, `-S` prints their number and exits with 4:
+`fsck_advfs finds <n> errors in the volume.  Files that have no message here
+can have wrong contents too.`  This is for volumes that are not of Tru64 UNIX.
+For those see [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 - A journal that needs replay is replayed in memory.
 - If the tag of the root directory is damaged, the root directory is looked
@@ -683,6 +692,10 @@ from finding the owners of all blocks, it can name files that lack nothing.
   `system.posix_acl_*` are copied, but not `user.overlay.*`.  All others, such
   as `trusted.*` and the rest of `security.*`, are never restored, also for
   root.  They are counted as attributes that were not copied.
+- With a POSIX ACL the group bits of the mode are its mask, the most that
+  anybody in the ACL can get, and not the rights of the group.  If the ACL is
+  lost, or the target does not take it, the group gets no rights, and this is
+  reported.
 - Hard links are kept, going by the link count of the file.  If a link cannot
   be made, a copy is made and reported.  The same is so for a second name of a
   regular file whose link count is wrong.
@@ -725,15 +738,103 @@ Some messages about single files:
 | `the file is lost, and so is its name` | A tag in use leads to no file, and no name of it was found. |
 | `another name of a directory that is copied already` | The directory is copied once. |
 | `not complete: the file <why>` | The map of the file is damaged. |
-| `not complete: its extent map leaves out a part, and pages of the copy can be wrong` | A file lacks an mcell. |
+| `not complete: its extent map leaves out a part, and pages of the copy can be wrong` | A file lacks an mcell, or, on Tru64 UNIX, has blocks that another file has too. |
 | `its extent map leaves out a part: names can be missing` | The same for a directory. |
 | `<n> pages could not be read` | They are holes in the copy. |
 | `extended attributes are lost` | The attributes are damaged. |
+| `<n> pages behind the end of the file are left out, and they have data: the size can be wrong` | This counts as a problem.  Without data in these pages it is only a note. |
 
 If set-id bits or capabilities were left out, a line says for how many files.
 This does not count as a problem.  The last line is
 `<n> files copied, <m> problems`.  `, stopped early` is added if the copy
 could not be finished, for example because the target is full.
+
+## Volumes of Tru64 UNIX
+
+`-S` also copies the files of a domain that Tru64 UNIX made, of the on-disk
+versions 2, 3 and 4:
+
+```
+$ fsck_advfs -S saved vol1.img vol2.img
+```
+
+Support is limited to what was tested.  See
+[What was tested](../50_validation/tru64_images.md#what-was-tested).  No
+Tru64 system was available.  Do not rely on the copy as the only one: keep the
+volumes.
+
+Only `-S` reads such volumes.  `-n`, `-p` and `-y` refuse them and exit with
+8, and so do the other tools that open volumes, each with its own exit status:
+
+```
+x.img: a volume made by Tru64 UNIX; only "fsck_advfs -S" can read it, to save its files.  Nothing was changed
+```
+
+Nothing is written to the volumes.  Give all volumes of the domain.  Volumes
+of Tru64 UNIX and others cannot be given together.  A volume whose superblock
+is lost is still taken for one of Tru64 UNIX if the first page of its metadata
+is there.
+
+What is said under [Copying files out](#copying-files-out) holds, with these
+differences:
+
+- Each fileset, clones too, is copied to a directory of its own in the target.
+  The directory has the name of the fileset.  If the name cannot be used, is
+  taken already, or the target cannot have a file with it, the directory is
+  called `fileset.<tag>`.  If that is taken too, a number is added.
+- The directory of a fileset gets the owner, mode, times and attributes of the
+  root directory of the fileset.  The target keeps its own mode.
+- A clone is copied in full.  What it shares with its original needs the space
+  a second time.
+- Files without a name go to `lost+found` in the directory of their fileset.
+- If the tag directory of a fileset is lost, its files are found by their
+  mcells.  Each file is still copied once, and hard links stay hard links.
+- A file whose extent map lost its end is reported as
+  `not complete: the file has lost a part of its map`.  The exit status is then
+  4.
+- On version 3 a file or directory that has a size but no blocks is reported
+  too, with `has a size but no blocks: its map is lost, or it is one large
+  hole`.  The disk does not show which of the two it is.
+- All filesets of a domain together copy at most four times the size of the
+  volumes, and each one at most twice the size.  A file beyond that is reported
+  as `left out: the files have far more data than the volumes`.
+- Before the copy, the maps of the files are compared with the storage bitmap.
+  Reported are blocks that belong to more than one file, blocks of files that
+  are free in the bitmap, and blocks in use that no file has.  Files that share
+  blocks are named, and so is a fileset whose frag file shares blocks.  A
+  device can be larger than its volume.
+- A fileset whose state is neither that of one in use nor of one being deleted
+  is copied, and this is reported.  Only filesets being deleted are left out.
+- If the attributes of the root directory of a fileset are lost, its directory
+  keeps mode 0700.
+- The log is not replayed.  After a crash the last changes can be missing or
+  incomplete.  This is reported if the attributes of the volume can be read.
+- Property lists become `user.*` attributes.  Those whose name is too long for
+  Linux (more than 250 bytes) are lost and reported as
+  `extended attributes are lost`.
+- As for other volumes, device nodes and sockets are left out, and so are
+  set-user-ID and set-group-ID bits.
+
+Messages for these volumes include:
+
+| Message | Meaning |
+|---------|---------|
+| `Volume <n> was not unmounted, and only Tru64 UNIX can replay its log: ...` | The last changes can be missing or incomplete. |
+| `The domain has <n> volumes, but only <m> were given.` | Give all volumes. |
+| `Volumes <a> and <b> have the ids of different domains. ...` | The copy goes on.  If the volumes are not of the same domain, the files are wrong: save those of each domain alone. |
+| `The directory of the filesets is damaged.` | The filesets are searched for in the metadata. |
+| `Fileset <n>: its name and its tag directory are lost.` | Its files are searched for in the metadata. |
+| `Fileset "<name>" is a clone, and its original is lost: ...` | Only what the clone has itself is copied. |
+| `Fileset <n> has the state <s> and not that of one in use: ...` | Its files can be incomplete. |
+| `Volume <n>: <k> KB belong to more than one file.` | See above. |
+| `Volume <n>: files have <k> KB that are free in the storage bitmap: ...` | These files can have other data. |
+| `Volume <n>: <k> KB are in use, but no file has them: ...` | Files can lack a part, or be missing. |
+| `Volume <n>: the storage bitmap cannot be read, ...` | The maps cannot be compared with it. |
+| `Fileset "<name>": the frag file has blocks of other files: ...` | Small files and the ends of others can have wrong contents. |
+
+Each of these counts as a problem.  If no
+fileset is found, `-S` says `there is no fileset in the domain` and exits with
+8.
 
 ## Examples
 
@@ -897,7 +998,7 @@ With `-S`, the codes are:
 |------|---------|
 | 0 | No problems.  Set-id bits and capabilities that were left out do not count. |
 | 4 | Something is missing or incomplete, was not restored, or could not be checked. |
-| 8 | The copy could not start or was stopped: the volume cannot be opened, the target cannot be used or is not empty, the target is full or cannot be written, or not enough memory. |
+| 8 | The copy could not start or was stopped: the volume cannot be opened, the target cannot be used or is not empty, the target is full or cannot be written, no fileset is found in a domain of Tru64 UNIX, or not enough memory. |
 | 16 | Wrong usage. |
 
 ## Limits

@@ -37,9 +37,12 @@
 #include "advfs_jrnl.h"
 #include "advfs_props.h"
 #include "advfs_salvage.h"
+#include "advfs_t64.h"
 
 #define MAX_DEPTH	512U	/* one open directory for each level */
 #define NHASH		65536U
+#define TAG_PART	65536U
+#define TAG_MAPS	(UINT32_MAX / (8U * TAG_PART) + 1U)
 
 /*
  * copy_entry() calls itself for each level, and a level must not take more
@@ -63,17 +66,19 @@ struct sv_name {
 };
 
 struct sv {
-	advfs_dom_t	*dom;
+	const advfs_src_t *src;
 	FILE		*log;
-	uint8_t		*seen;		/* tags that were copied */
-	uint8_t		*told;		/* tags reported as lost */
-	uint8_t		*used;		/* tags in use */
-	uint8_t		*gap;		/* tags whose maps lack a part */
-	uint32_t	 ntags;
+	uint8_t		**seen;		/* tags that were copied */
+	uint8_t		**told;		/* tags reported as lost */
+	uint8_t		**used;		/* tags in use */
+	uint8_t		**gap;		/* tags whose maps lack a part */
+	uint32_t	 ntags;		/* in the tag directory */
+	bool		 nomem;		/* for the four above */
 	uint32_t	 nfiles, nbad;
 	uint32_t	 npriv;		/* files that lost set-id bits */
 	bool		 priv;		/* the current one did */
-	uint64_t	 room;		/* blocks that may still be copied */
+	bool		 no_acl;	/* it lost its ACL, or maybe */
+	uint64_t	 room;		/* KB that may still be copied */
 	uint32_t	 depth;
 	bool		 is_root;	/* may set owners */
 	int		 top;		/* the target directory */
@@ -94,17 +99,43 @@ static int copy_entry(struct sv *sv, const advfs_file_t *f, int dfd,
     const char *name);
 static bool is_dir(struct sv *sv, const advfs_file_t *f);
 
+/* Whether num belongs to one file.  With our layout an mcell whose tag is not
+ * in the tag directory can have the tag of another. */
 static bool
-tag_bit(const struct sv *sv, uint8_t *map, uint32_t num, bool set)
+one_tag(const struct sv *sv, uint32_t num)
 {
+	return sv->src->any_tag || num < sv->ntags;
+}
+
+/* A map has TAG_MAPS parts of TAG_PART bytes, made when they are needed */
+static bool
+tag_bit(struct sv *sv, uint8_t **map, uint32_t num, bool set)
+{
+	uint8_t **part = &map[num / (8U * TAG_PART)];
+	const uint32_t at = num / 8U % TAG_PART;
+	const uint8_t bit = (uint8_t)(1U << (num % 8U));
 	bool was;
 
-	if (num >= sv->ntags)
+	if (!one_tag(sv, num) || (*part == NULL && !set))
 		return false;
-	was = (map[num / 8U] >> (num % 8U)) & 1U;
+	if (*part == NULL && (*part = calloc(1, TAG_PART)) == NULL) {
+		sv->nomem = true;
+		return false;
+	}
+	was = (*part)[at] & bit;
 	if (set)
-		map[num / 8U] |= (uint8_t)(1U << (num % 8U));
+		(*part)[at] |= bit;
 	return was;
+}
+
+static void
+tag_map_free(uint8_t **map)
+{
+	uint32_t i;
+
+	for (i = 0; map != NULL && i < TAG_MAPS; i++)
+		free(map[i]);
+	free(map);
 }
 
 static bool
@@ -138,9 +169,13 @@ write_error(void)
 	    ADVFS_E_IO;
 }
 
-int NOINLINE
-advfs_file_copy(advfs_dom_t *dom, const advfs_file_t *f, int fd,
-    uint32_t *lost)
+/*
+ * Copy the data of a file to fd, in place of what is there.  *lost gets the
+ * pages that could not be read; they are left as holes.  ADVFS_E_CORRUPT: the
+ * size in the attributes is not possible, the file ends behind its last block.
+ */
+static int NOINLINE
+file_copy(struct sv *sv, const advfs_file_t *f, int fd, uint32_t *lost)
 {
 	uint8_t buf[ADVFS_PGSZ];
 	int64_t size, pos;
@@ -162,7 +197,7 @@ advfs_file_copy(advfs_dom_t *dom, const advfs_file_t *f, int fd,
 			pos = (int64_t)(x->page + i) * ADVFS_PGSZ;
 			if (pos >= size)
 				break;
-			if (advfs_dom_read(dom, x->vd, x->blk + i, buf) !=
+			if (sv->src->op->read(sv->src, x, i, buf) !=
 			    ADVFS_E_OK) {
 				(*lost)++;
 				continue;
@@ -189,7 +224,7 @@ advfs_file_copy(advfs_dom_t *dom, const advfs_file_t *f, int fd,
 static int
 open_tag(struct sv *sv, uint32_t num, advfs_file_t *f)
 {
-	int rc = advfs_file_open(sv->dom, num, f);
+	int rc = sv->src->op->open(sv->src, num, f);
 
 	if (rc == ADVFS_E_OK && !f->has_attr &&
 	    f->map.err == ADVFS_MAP_NOREC) {
@@ -232,11 +267,12 @@ copy_child(const advfs_dirent_t *de, void *arg)
 static bool NOINLINE
 looks_like_dir(struct sv *sv, const advfs_file_t *f)
 {
+	const advfs_run_t *r = advfs_map_run(&f->map, 0);
 	uint8_t page[ADVFS_PGSZ];
 	advfs_dirent_t de;
 
-	return f->map.npages > 0 &&
-	    advfs_file_page(sv->dom, f, 0, page) == ADVFS_E_OK &&
+	return r != NULL && r->blk != ADVFS_XTNT_TERM &&
+	    sv->src->op->read(sv->src, r, 0, page) == ADVFS_E_OK &&
 	    advfs_dirent_decode(page, 0, &de) == 1 &&
 	    strcmp(de.name, ".") == 0 && de.tag.num == f->tag.num;
 }
@@ -347,8 +383,7 @@ keep_name(struct sv *sv, const advfs_file_t *f, const char *name)
 	struct sv_name *n;
 	size_t len = strlen(name);
 
-	/* What is not in the tag directory can have the tag of another */
-	if (f->tag.num >= sv->ntags || find_name(sv, f->tag.num) != NULL)
+	if (!one_tag(sv, f->tag.num) || find_name(sv, f->tag.num) != NULL)
 		return;
 	n = malloc(sizeof(*n) + len + 1U);
 	if (n == NULL)
@@ -381,6 +416,13 @@ link_name(struct sv *sv, uint32_t num, uint32_t type, int dfd,
 	if (fd >= 0)
 		close(fd);
 	return rc == 0;
+}
+
+/* Whether no other file can be made either */
+static bool
+no_target(int err)
+{
+	return err == ENOSPC || err == EDQUOT || err == EROFS || err == EIO;
 }
 
 static void
@@ -422,6 +464,13 @@ set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 	/* Set-gid on a directory only passes on its group */
 	mode = f->attr.mode & ((f->attr.mode & S_IFMT) == S_IFDIR ? 03777U :
 	    01777U);
+	/* With an ACL these are the most that anybody in it can have, and not
+	 * the rights of the group */
+	if (sv->no_acl && fd >= 0 && (mode & 070U)) {
+		mode &= ~(mode_t)070U;
+		bad(sv, name, f->tag.num, "the ACL is lost, so the group gets "
+		    "no rights");
+	}
 	rc = fd >= 0 ? fchmod(fd, mode) : 0;
 	/* NetBSD refuses all of it if the group is not one of the caller */
 	if (rc != 0 && errno == EPERM && (mode & S_ISGID) &&
@@ -431,11 +480,9 @@ set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 		bad(sv, name, f->tag.num, "mode not set: %s",
 		    strerror(errno));
 	ts[0].tv_sec = (time_t)f->attr.atime;
-	ts[0].tv_nsec = f->attr.uatime >= 0 && f->attr.uatime < 1000000 ?
-	    f->attr.uatime * 1000L : 0;
+	ts[0].tv_nsec = f->attr.atime_ns;
 	ts[1].tv_sec = (time_t)f->attr.mtime;
-	ts[1].tv_nsec = f->attr.umtime >= 0 && f->attr.umtime < 1000000 ?
-	    f->attr.umtime * 1000L : 0;
+	ts[1].tv_nsec = f->attr.mtime_ns;
 	rc = fd >= 0 ? futimens(fd, ts) :
 	    utimensat(dfd, name, ts, AT_SYMLINK_NOFOLLOW);
 	if (rc != 0)
@@ -450,11 +497,14 @@ set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 static void
 copy_props(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
 {
+	static const char acl[] = "system.posix_acl_access";
 	uint32_t i, nfail = 0, nbad = 0;
 	int err = 0;
 	advfs_props_t p;
 
-	if (advfs_props_load(sv->dom, f, &p) != ADVFS_E_OK) {
+	sv->no_acl = false;
+	if (sv->src->op->props(sv->src, f, &p) != ADVFS_E_OK) {
+		sv->no_acl = true;
 		bad(sv, name, f->tag.num, "extended attributes: not enough "
 		    "memory");
 		return;
@@ -464,6 +514,8 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
 
 		if (e->bad != NULL) {
 			nbad++;
+			sv->no_acl = sv->no_acl || e->name[0] == '\0' ||
+			    strcmp(e->name, acl) == 0;
 			continue;
 		}
 #ifdef __linux__
@@ -489,8 +541,14 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
 		(void)fd;
 		err = ENOTSUP;
 #endif
+		sv->no_acl = sv->no_acl || strcmp(e->name, acl) == 0;
 		nfail++;
 	}
+	/* Tru64 has other ones, which do not change the mode */
+	if (sv->src->any_tag)
+		sv->no_acl = false;
+	else if (p.why != NULL)
+		sv->no_acl = true;
 	if (nfail > 0)
 		bad(sv, name, f->tag.num, "%u of %u extended attributes not "
 		    "copied: %s", nfail, p.nprop, strerror(err));
@@ -526,7 +584,8 @@ finish_dirs(struct sv *sv)
 		d = &sv->dir[i];
 		if (d->cell.vd == 0)
 			continue;
-		if (advfs_file_open_cell(sv->dom, &d->cell, &f) != ADVFS_E_OK) {
+		if (sv->src->op->open_cell(sv->src, &d->cell, &f) !=
+		    ADVFS_E_OK) {
 			bad(sv, d->name, 0, "attributes not set");
 			continue;
 		}
@@ -556,7 +615,7 @@ copy_names(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	if (tag_bit(sv, sv->gap, f->tag.num, false))
 		bad(sv, name, f->tag.num, "its extent map leaves out a part: "
 		    "names can be missing");
-	stop = advfs_dir_walk(sv->dom, f, copy_child, &e, &nbad);
+	stop = sv->src->op->walk(sv->src, f, copy_child, &e, &nbad);
 	if (nbad > 0)
 		bad(sv, name, f->tag.num, "%u damaged entries", nbad);
 	return stop ? ADVFS_E_IO : ADVFS_E_OK;
@@ -569,8 +628,7 @@ copy_symlink(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	uint32_t num = f->tag.num;
 
 	memset(target, 0, sizeof(target));
-	if (f->map.npages == 0 ||
-	    advfs_file_page(sv->dom, f, 0, target) != ADVFS_E_OK ||
+	if (sv->src->op->symlink(sv->src, f, target) != ADVFS_E_OK ||
 	    f->attr.size <= 0 || f->attr.size >= ADVFS_PGSZ) {
 		bad(sv, name, num, "the target of the link is lost");
 		(void)seen(sv, num, true);
@@ -579,7 +637,7 @@ copy_symlink(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	target[f->attr.size] = '\0';
 	if (symlinkat(target, dfd, name) != 0) {
 		bad(sv, name, num, "%s", strerror(errno));
-		return errno == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+		return no_target(errno) ? ADVFS_E_IO : ADVFS_E_OK;
 	}
 	(void)seen(sv, num, true);
 	if (strlen(target) != (size_t)f->attr.size)
@@ -591,11 +649,14 @@ copy_symlink(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 }
 
 /* Blocks behind the end of a file can be allocated in advance, or the size is
- * damaged.  Nobody can tell, so this is no problem, but the user can look. */
-static void
+ * damaged.  Without data in them it does not matter which. */
+static void NOINLINE
 note_behind(struct sv *sv, const advfs_file_t *f, const char *name)
 {
+	static const uint8_t zero[ADVFS_PGSZ];
+	uint8_t page[ADVFS_PGSZ];
 	uint64_t end, from;
+	bool data = false;
 	char nm[4U * ADVFS_DIR_MAX_NAME + 8U];
 	uint32_t i, n = 0;
 
@@ -606,19 +667,43 @@ note_behind(struct sv *sv, const advfs_file_t *f, const char *name)
 		const advfs_run_t *r = &f->map.run[i];
 
 		from = r->page > end ? r->page : end;
-		if (r->blk != ADVFS_XTNT_TERM &&
-		    from < (uint64_t)r->page + r->cnt)
-			n += (uint32_t)(r->page + (uint64_t)r->cnt - from);
+		if (r->blk == ADVFS_XTNT_TERM)
+			continue;
+		for (; from < (uint64_t)r->page + r->cnt; from++) {
+			n++;
+			data = data || sv->src->op->read(sv->src, r,
+			    (uint32_t)(from - r->page), page) != ADVFS_E_OK ||
+			    memcmp(page, zero, sizeof(page)) != 0;
+		}
 	}
-	if (n > 0)
+	if (data)
+		bad(sv, name, f->tag.num, "%u pages behind the end of the "
+		    "file are left out, and they have data: the size can be "
+		    "wrong", n);
+	else if (n > 0)
 		fprintf(sv->log, "\"%s\" (tag %u): note: %u pages behind the "
 		    "end of the file are left out\n", advfs_name_str(name,
 		    (uint32_t)strlen(name), nm, sizeof(nm)), f->tag.num, n);
 }
 
+/* The frags of Tru64 are smaller than a page */
+static uint64_t
+data_kb(const advfs_map_t *map)
+{
+	uint64_t kb = (uint64_t)map->nblks * (ADVFS_PGSZ / 1024U);
+	uint32_t i;
+
+	for (i = 0; i < map->nrun; i++) {
+		if (map->run[i].vd == 0 && map->run[i].blk != ADVFS_XTNT_TERM)
+			kb -= ADVFS_PGSZ / 1024U - map->run[i].idx;
+	}
+	return kb;
+}
+
 static int
 copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 {
+	uint64_t kb;
 	uint32_t num = f->tag.num, lost, type, dir, was;
 	int fd, rc = ADVFS_E_OK;
 	bool guess;
@@ -634,7 +719,7 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 		}
 		if (mkdirat(dfd, name, 0700) != 0) {
 			bad(sv, name, num, "%s", strerror(errno));
-			return errno == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+			return no_target(errno) ? ADVFS_E_IO : ADVFS_E_OK;
 		}
 		fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
 		if (fd < 0) {
@@ -673,7 +758,7 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 			rc = errno;
 			(void)umask(mask);
 			bad(sv, name, num, "%s", strerror(rc));
-			return rc == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+			return no_target(rc) ? ADVFS_E_IO : ADVFS_E_OK;
 		}
 		(void)umask(mask);
 		(void)seen(sv, num, true);
@@ -689,22 +774,23 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	}
 
 	/* Damaged maps can all lead to the same blocks */
-	if (f->map.nblks > sv->room) {
+	kb = data_kb(&f->map);
+	if (kb > sv->room) {
 		(void)seen(sv, num, true);
 		bad(sv, name, num, "left out: the files have far more data "
 		    "than the volumes");
 		return ADVFS_E_OK;
 	}
-	sv->room -= f->map.nblks;
+	sv->room -= kb;
 	fd = openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
 	if (fd < 0) {
 		bad(sv, name, num, "%s", strerror(errno));
-		return errno == ENOSPC ? ADVFS_E_IO : ADVFS_E_OK;
+		return no_target(errno) ? ADVFS_E_IO : ADVFS_E_OK;
 	}
 	(void)seen(sv, num, true);
 	if (f->has_attr && f->attr.size < 0)
 		bad(sv, name, num, "the size is lost, the copy has all pages");
-	rc = advfs_file_copy(sv->dom, f, fd, &lost);
+	rc = file_copy(sv, f, fd, &lost);
 	if (rc == ADVFS_E_CORRUPT) {
 		bad(sv, name, num, "not complete: a file with size %lld and "
 		    "%u pages is not possible here", (long long)f->attr.size,
@@ -788,7 +874,7 @@ is_left(struct sv *sv, const advfs_file_t *f)
 	if (f->map.err == ADVFS_MAP_NOREC || (f->has_attr ?
 	    advfs_attr_deleted(&f->attr) : f->map.nblks == 0))
 		return false;
-	if (advfs_tag_read(sv->dom, f->tag.num, &rec) != ADVFS_E_OK)
+	if (sv->src->op->tag(sv->src, f->tag.num, &rec) != ADVFS_E_OK)
 		return true;
 	/* The tag of a deleted file is free, but still counts its uses.  The
 	 * file has no links then. */
@@ -805,16 +891,16 @@ is_left(struct sv *sv, const advfs_file_t *f)
 static int
 scan_cells(struct sv *sv, int top, int *lf, advfs_file_t *root)
 {
-	uint8_t buf[ADVFS_PGSZ];
+	const advfs_src_t *src = sv->src;
+	const advfs_map_t *map;
 	advfs_cell_ref_t c;
 	advfs_file_t f;
 	uint32_t i, r, k, num;
 	int rc;
 
-	for (i = 0; i < sv->dom->nvol; i++) {
-		const advfs_map_t *map = &sv->dom->vol[i].rsv[ADVFS_RSV_BMT];
-
-		c.vd = sv->dom->vol[i].vd;
+	for (i = 0; i < src->dom->nvol; i++) {
+		map = src->op->bmt(src, i);
+		c.vd = src->dom->vol[i].vd;
 		if (map->err != ADVFS_MAP_OK && root == NULL) {
 			sv->nbad++;
 			fprintf(sv->log, "The BMT of volume %u %s: files can "
@@ -825,23 +911,27 @@ scan_cells(struct sv *sv, int top, int *lf, advfs_file_t *root)
 				continue;
 			for (k = 0; k < map->run[r].cnt; k++) {
 				c.page = map->run[r].page + k;
-				if (advfs_rsv_read(sv->dom, c.vd,
-				    ADVFS_RSV_BMT, c.page, buf) != ADVFS_E_OK ||
-				    advfs_bmt_page_validate((const void *)buf)
-				    != ADVFS_E_OK) {
-					if (root != NULL)
-						continue;
+				rc = src->op->bmt_page(src, i, c.page);
+				if (rc != ADVFS_E_OK && root == NULL) {
 					sv->nbad++;
 					fprintf(sv->log, "BMT page %u of "
-					    "volume %u cannot be used: files "
-					    "can be missing.\n", c.page, c.vd);
-					continue;
+					    "volume %u %s: files can be "
+					    "missing.\n", c.page, c.vd,
+					    rc == ADVFS_E_CORRUPT ?
+					    "is damaged" : "cannot be used");
 				}
+				if (rc == ADVFS_E_IO)
+					continue;
 				for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS;
 				    c.cell++) {
-					if (advfs_file_open_cell(sv->dom, &c,
-					    &f) != ADVFS_E_OK)
+					if (src->op->open_cell(src, &c, &f) !=
+					    ADVFS_E_OK)
 						continue;
+					if (src->op->own != NULL &&
+					    !src->op->own(src, &f)) {
+						advfs_file_close(&f);
+						continue;
+					}
 					num = f.tag.num;
 					rc = ADVFS_E_OK;
 					if (root != NULL &&
@@ -919,16 +1009,18 @@ report_lost(struct sv *sv)
 	advfs_file_t f;
 	char name[16];
 	uint32_t num;
+	int rc;
 
 	for (num = ADVFS_TAG_ROOT + 1U; num < sv->ntags; num++) {
 		if (seen(sv, num, false) ||
 		    tag_bit(sv, sv->told, num, false) ||
 		    !tag_bit(sv, sv->used, num, false))
 			continue;
-		if (open_tag(sv, num, &f) == ADVFS_E_OK) {
+		rc = open_tag(sv, num, &f);
+		if (rc == ADVFS_E_OK)
 			advfs_file_close(&f);	/* deleted */
+		if (rc == ADVFS_E_OK || rc == ADVFS_E_NOENT)
 			continue;
-		}
 		snprintf(name, sizeof(name), "#%u", num);
 		bad(sv, name, num, "the file is lost, and so is its name");
 	}
@@ -941,9 +1033,8 @@ copy_unnamed(struct sv *sv, int top)
 	uint32_t num, up, i;
 	int lf = -1, rc = ADVFS_E_OK, pass;
 
-	for (num = 0; num < sv->dom->td_pages; num++) {
-		if (advfs_rsv_read(sv->dom, 1, ADVFS_RSV_TAGDIR, num, &td) !=
-		    ADVFS_E_OK) {
+	for (num = 0; num < sv->src->td_pages; num++) {
+		if (sv->src->op->tag_page(sv->src, num, &td) != ADVFS_E_OK) {
 			sv->nbad++;
 			fprintf(sv->log, "Tag directory page %u cannot be "
 			    "read: files can be missing.\n", num);
@@ -954,7 +1045,8 @@ copy_unnamed(struct sv *sv, int top)
 			fprintf(sv->log, "Tag directory page %u is damaged: "
 			    "files can be missing.\n", num);
 		}
-		for (i = 1; i < ADVFS_TD_TAGS_PG; i++) {
+		for (i = num > 0 && sv->src->op->first_slot ? 0U : 1U;
+		    i < ADVFS_TD_TAGS_PG; i++) {
 			if (ADVFS_R16(td.tMapA[i].u.inuse.seqNo) &
 			    ADVFS_TD_IN_USE)
 				(void)tag_bit(sv, sv->used,
@@ -1079,107 +1171,67 @@ note_gap(void *arg, uint32_t tag)
 	(void)tag_bit(sv, sv->gap, tag, true);
 }
 
-/*
- * Which files lack an mcell, although what is left of their maps makes sense.
- * Only a look at all mcells tells that, as fsck does it.
- */
-static void
-find_gaps(struct sv *sv)
-{
-	advfs_check_opt_t opt;
-	advfs_check_res_t res;
+/* What was copied in all */
+struct sum {
+	uint64_t	 room;		/* KB that may still be copied */
+	uint32_t	 nfiles, nbad, npriv;
+};
 
-	memset(&opt, 0, sizeof(opt));
-	memset(&res, 0, sizeof(res));
-	opt.left_out = note_gap;
-	opt.arg = sv;
-	opt.out = fopen("/dev/null", "w");
-	if (opt.out != NULL) {
-		advfs_check(sv->dom, &opt, &res);
-		fclose(opt.out);
-	}
-	if (opt.out == NULL || res.fatal || res.nio > 0) {
-		sv->nbad++;
-		fprintf(sv->log, "The mcells cannot be checked: parts of "
-		    "files can be missing without a message.\n");
-	}
-}
-
+/* Copy a fileset to the directory top.  If that was made for it, it gets the
+ * attributes of the root directory of the fileset, else or without one mode. */
 static int
-salvage(advfs_dom_t *dom, const char *dir, FILE *log)
+copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
+    FILE *log, struct sum *sum)
 {
 	struct sv sv;
-	advfs_replay_t rr;
-	advfs_jrnl_t j;
 	advfs_file_t root;
 	struct sv_name *n;
-	bool have_root, made;
-	mode_t mode;
+	uint64_t room = 0;
+	uint32_t nerr = 0;
+	bool have_root;
 	uint32_t i;
-	int top, rc;
+	int rc;
 
 	memset(&sv, 0, sizeof(sv));
-	memset(&rr, 0, sizeof(rr));
-	/* In memory; without a replay the last changes would be missing */
-	rc = advfs_jrnl_load(dom, &j, false);
-	if (rc == ADVFS_E_OK && !j.clean) {
-		rc = advfs_jrnl_replay(dom, &j, 0, &rr, log);
-		if (rc != ADVFS_E_OK && !rr.rest) {
-			advfs_dom_discard(dom);
-			advfs_dom_load(dom);
-		}
-	}
-	if (rc != ADVFS_E_OK || rr.nfail > 0) {
-		sv.nbad++;
-		fprintf(log, "The journal cannot be used%s: the last changes "
-		    "can be missing.\n", rc == ADVFS_E_OK || rr.rest ?
-		    " completely" : "");
-	}
-	if (rc == ADVFS_E_OK && j.empty && j.ntorn > 0) {
-		sv.nbad++;
-		fprintf(log, "Nothing in the journal can be read: the last "
-		    "changes can be missing.\n");
-	}
-	if (j.njunk > 0) {
-		sv.nbad++;
-		fprintf(log, "%u of %u pages of the journal are damaged: the "
-		    "last changes can be missing.\n", j.njunk, j.npages);
-	}
-	advfs_jrnl_free(&j);
-
-	top = advfs_target_open(dir, &mode, &made);
-	if (top < 0) {
-		rc = ADVFS_E_IO;
-		goto out;
-	}
-	sv.dom = dom;
+	sv.src = src;
 	sv.top = top;
 	sv.log = log;
 	sv.is_root = geteuid() == 0;
-	sv.ntags = dom->td_pages * ADVFS_TD_TAGS_PG;
-	sv.seen = calloc(1, sv.ntags / 8U + 1U);
-	sv.told = calloc(1, sv.ntags / 8U + 1U);
-	sv.used = calloc(1, sv.ntags / 8U + 1U);
-	sv.gap = calloc(1, sv.ntags / 8U + 1U);
+	sv.ntags = src->td_pages * ADVFS_TD_TAGS_PG;
+	sv.seen = calloc(TAG_MAPS, sizeof(*sv.seen));
+	sv.told = calloc(TAG_MAPS, sizeof(*sv.told));
+	sv.used = calloc(TAG_MAPS, sizeof(*sv.used));
+	sv.gap = calloc(TAG_MAPS, sizeof(*sv.gap));
 	sv.names = calloc(NHASH, sizeof(*sv.names));
 	if (sv.seen == NULL || sv.told == NULL || sv.used == NULL ||
 	    sv.gap == NULL || sv.names == NULL) {
 		(void)fchmod(top, mode);
-		free(sv.seen);
-		free(sv.told);
-		free(sv.used);
-		free(sv.gap);
+		tag_map_free(sv.seen);
+		tag_map_free(sv.told);
+		tag_map_free(sv.used);
+		tag_map_free(sv.gap);
 		free(sv.names);
-		close(top);
-		fprintf(stderr, "%s: out of memory\n", dir);
-		rc = ADVFS_E_NOMEM;
-		goto out;
+		fprintf(stderr, "not enough memory\n");
+		return ADVFS_E_NOMEM;
 	}
 	sv.ndir = 1;
 	/* Some files can share blocks by mistake, but not all of them */
-	for (i = 0; i < dom->nvol; i++)
-		sv.room += 2ULL * dom->vol[i].pgs;
-	find_gaps(&sv);
+	for (i = 0; i < src->dom->nvol; i++)
+		room += 2ULL * (ADVFS_PGSZ / 1024U) * src->dom->vol[i].pgs;
+	if (room > sum->room)
+		room = sum->room;
+	sv.room = room;
+	if (!src->op->gaps(src, note_gap, &sv, &nerr)) {
+		sv.nbad++;
+		fprintf(log, "The mcells cannot be checked: parts of files "
+		    "can be missing without a message.\n");
+	}
+	if (nerr > 0) {
+		sv.nbad++;
+		fprintf(log, "fsck_advfs finds %u errors in the volume.  Files "
+		    "that have no message here can have wrong contents too.\n",
+		    nerr);
+	}
 
 	rc = open_tag(&sv, ADVFS_TAG_ROOT, &root);
 	if (rc != ADVFS_E_OK) {
@@ -1208,7 +1260,6 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	}
 	if (have_root)
 		advfs_file_close(&root);
-	close(top);
 	for (i = 1; i < sv.ndir; i++)
 		free(sv.dir[i].name);
 	free(sv.dir);
@@ -1219,20 +1270,278 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 		}
 	}
 	free(sv.names);
-	free(sv.seen);
-	free(sv.told);
-	free(sv.used);
-	free(sv.gap);
-	if (sv.npriv > 0)
+	tag_map_free(sv.seen);
+	tag_map_free(sv.told);
+	tag_map_free(sv.used);
+	tag_map_free(sv.gap);
+	if (sv.nomem) {
+		fprintf(stderr, "not enough memory\n");
+		rc = ADVFS_E_NOMEM;
+	}
+	sum->room -= room - sv.room;
+	sum->nfiles += sv.nfiles;
+	sum->nbad += sv.nbad;
+	sum->npriv += sv.npriv;
+	return rc;
+}
+
+static int
+report(const struct sum *sum, int rc, FILE *log)
+{
+	if (sum->npriv > 0)
 		fprintf(log, "Set-id bits or capabilities of %u files were "
-		    "left out.\n", sv.npriv);
-	fprintf(log, "%u files copied, %u problems%s\n", sv.nfiles, sv.nbad,
-	    rc != ADVFS_E_OK ? ", stopped early" : "");
-	if (rc == ADVFS_E_OK && sv.nbad > 0)
-		rc = ADVFS_E_CORRUPT;
+		    "left out.\n", sum->npriv);
+	fprintf(log, "%u files copied, %u problems%s\n", sum->nfiles,
+	    sum->nbad, rc != ADVFS_E_OK ? ", stopped early" : "");
+	return rc == ADVFS_E_OK && sum->nbad > 0 ? ADVFS_E_CORRUPT : rc;
+}
+
+static int
+own_open(const advfs_src_t *src, uint32_t num, advfs_file_t *f)
+{
+	return advfs_file_open(src->dom, num, f);
+}
+
+static int
+own_open_cell(const advfs_src_t *src, const advfs_cell_ref_t *c,
+    advfs_file_t *f)
+{
+	return advfs_file_open_cell(src->dom, c, f);
+}
+
+static int
+own_read(const advfs_src_t *src, const advfs_run_t *r, uint32_t i, void *buf)
+{
+	return advfs_dom_read(src->dom, r->vd, r->blk + i, buf);
+}
+
+static int
+own_walk(const advfs_src_t *src, const advfs_file_t *dir,
+    int (*fn)(const advfs_dirent_t *de, void *arg), void *arg, uint32_t *bad)
+{
+	return advfs_dir_walk(src->dom, dir, fn, arg, bad);
+}
+
+static int
+own_props(const advfs_src_t *src, const advfs_file_t *f, advfs_props_t *p)
+{
+	return advfs_props_load(src->dom, f, p);
+}
+
+static int
+own_symlink(const advfs_src_t *src, const advfs_file_t *f, char *target)
+{
+	if (f->map.npages == 0)
+		return ADVFS_E_CORRUPT;
+	return advfs_file_page(src->dom, f, 0, target);
+}
+
+static int
+own_tag(const advfs_src_t *src, uint32_t num, advfs_tag_record_t *rec)
+{
+	return advfs_tag_read(src->dom, num, rec);
+}
+
+static int
+own_tag_page(const advfs_src_t *src, uint32_t page, advfs_tdir_pg_t *td)
+{
+	return advfs_rsv_read(src->dom, 1, ADVFS_RSV_TAGDIR, page, td);
+}
+
+static const advfs_map_t *
+own_bmt(const advfs_src_t *src, uint32_t i)
+{
+	return &src->dom->vol[i].rsv[ADVFS_RSV_BMT];
+}
+
+static int
+own_bmt_page(const advfs_src_t *src, uint32_t i, uint32_t page)
+{
+	advfs_bmt_page_t pg;
+
+	if (advfs_rsv_read(src->dom, src->dom->vol[i].vd, ADVFS_RSV_BMT, page,
+	    &pg) != ADVFS_E_OK || advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	return ADVFS_E_OK;
+}
+
+/*
+ * Which files lack an mcell, although what is left of their maps makes sense.
+ * Only a look at all mcells tells that, as fsck does it.
+ */
+static bool
+own_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg,
+    uint32_t *nerr)
+{
+	advfs_check_opt_t opt;
+	advfs_check_res_t res;
+
+	memset(&opt, 0, sizeof(opt));
+	memset(&res, 0, sizeof(res));
+	opt.left_out = fn;
+	opt.arg = arg;
+	opt.out = fopen("/dev/null", "w");
+	if (opt.out == NULL)
+		return false;
+	advfs_check(src->dom, &opt, &res);
+	fclose(opt.out);
+	*nerr = res.nerr;
+	return !res.fatal && res.nio == 0;
+}
+
+static const advfs_src_ops_t own_ops = {
+	.open		= own_open,
+	.open_cell	= own_open_cell,
+	.read		= own_read,
+	.walk		= own_walk,
+	.props		= own_props,
+	.symlink	= own_symlink,
+	.tag		= own_tag,
+	.tag_page	= own_tag_page,
+	.bmt		= own_bmt,
+	.bmt_page	= own_bmt_page,
+	.gaps		= own_gaps,
+};
+
+static int
+salvage(advfs_dom_t *dom, const char *dir, FILE *log)
+{
+	struct sum sum = { UINT64_MAX, 0, 0, 0 };
+	advfs_src_t src;
+	advfs_replay_t rr;
+	advfs_jrnl_t j;
+	mode_t mode;
+	bool made;
+	int top, rc;
+
+	memset(&rr, 0, sizeof(rr));
+	/* In memory; without a replay the last changes would be missing */
+	rc = advfs_jrnl_load(dom, &j, false);
+	if (rc == ADVFS_E_OK && !j.clean) {
+		rc = advfs_jrnl_replay(dom, &j, 0, &rr, log);
+		if (rc != ADVFS_E_OK && !rr.rest) {
+			advfs_dom_discard(dom);
+			advfs_dom_load(dom);
+		}
+	}
+	if (rc != ADVFS_E_OK || rr.nfail > 0) {
+		sum.nbad++;
+		fprintf(log, "The journal cannot be used%s: the last changes "
+		    "can be missing.\n", rc == ADVFS_E_OK || rr.rest ?
+		    " completely" : "");
+	}
+	if (rc == ADVFS_E_OK && j.empty && j.ntorn > 0) {
+		sum.nbad++;
+		fprintf(log, "Nothing in the journal can be read: the last "
+		    "changes can be missing.\n");
+	}
+	if (j.njunk > 0) {
+		sum.nbad++;
+		fprintf(log, "%u of %u pages of the journal are damaged: the "
+		    "last changes can be missing.\n", j.njunk, j.npages);
+	}
+	advfs_jrnl_free(&j);
+
+	top = advfs_target_open(dir, &mode, &made);
+	if (top < 0) {
+		rc = ADVFS_E_IO;
+		goto out;
+	}
+	src.op = &own_ops;
+	src.dom = dom;
+	src.set = NULL;
+	src.td_pages = dom->td_pages;
+	src.any_tag = false;
+	rc = copy_fileset(&src, top, mode, made, log, &sum);
+	close(top);
+	if (rc != ADVFS_E_NOMEM)
+		rc = report(&sum, rc, log);
 out:
 	advfs_dom_discard(dom);
 	advfs_dom_load(dom);
+	return rc;
+}
+
+/* Make the directory for a fileset; its name can be anything.  -1: errno */
+static int
+set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
+{
+	const char *p;
+	bool good;
+	uint32_t i;
+	int rc = -1;
+
+	snprintf(name, size, "%s", set->name);
+	good = name[0] != '\0' && strcmp(name, ".") != 0 &&
+	    strcmp(name, "..") != 0;
+	for (p = name; *p != '\0'; p++)
+		good = good && *p != '/' && (uint8_t)*p >= 0x20U &&
+		    (uint8_t)*p != 0x7fU;
+	if (good)
+		rc = mkdirat(top, name, 0700);
+	/* Also if two filesets have the same name, or if the file system does
+	 * not take the bytes in it */
+	for (i = 0; i < 100U && rc != 0 && (i < 2U || errno == EEXIST); i++) {
+		snprintf(name, size, i == 0 ? "fileset.%u" : "fileset.%u.%u",
+		    set->tag, i);
+		rc = mkdirat(top, name, 0700);
+	}
+	return rc != 0 ? -1 : openat(top, name, O_RDONLY | O_DIRECTORY |
+	    O_NOFOLLOW | O_CLOEXEC);
+}
+
+/* All filesets of a domain made by Tru64, each to a directory of its own */
+static int
+salvage_tru64(advfs_dom_t *dom, const char *dir, FILE *log)
+{
+	struct sum sum = { UINT64_MAX, 0, 0, 0 };
+	char name[ADVFS_BFS_NAME_SZ + 32];
+	advfs_t64_t t;
+	mode_t mode;
+	bool made;
+	uint32_t i;
+	int top, fd, rc;
+
+	rc = advfs_t64_open(&t, dom, log);
+	if (rc != ADVFS_E_OK)	/* ADVFS_E_CORRUPT would be a copy with gaps */
+		return rc == ADVFS_E_CORRUPT ? ADVFS_E_IO : rc;
+	top = advfs_target_open(dir, &mode, &made);
+	if (top < 0) {
+		advfs_t64_close(&t);
+		return ADVFS_E_IO;
+	}
+	/* A clone shares the blocks of its fileset, but the many filesets of a
+	 * damaged domain must not each fill the target again */
+	sum.room = 0;
+	for (i = 0; i < dom->nvol; i++)
+		sum.room += 4ULL * (ADVFS_PGSZ / 1024U) * dom->vol[i].pgs;
+	for (i = 0; i < t.nset && rc == ADVFS_E_OK; i++) {
+		fd = set_dir(&t.set[i], top, name, sizeof(name));
+		if (fd < 0) {
+			fprintf(stderr, "%s/%s: %s\n", dir, name,
+			    strerror(errno));
+			rc = ADVFS_E_IO;
+			break;
+		}
+		fprintf(log, "Fileset %u, to %s:\n", t.set[i].tag, name);
+		rc = copy_fileset(&t.set[i].src, fd, 0700, true, log,
+		    &sum);
+		close(fd);
+		if (rc == ADVFS_E_OK && t.nomem) {
+			fprintf(stderr, "not enough memory\n");
+			rc = ADVFS_E_NOMEM;
+		}
+	}
+	(void)fchmod(top, mode);
+	if (fsync(top) != 0 && errno != EINVAL && rc == ADVFS_E_OK) {
+		fprintf(stderr, "%s: %s\n", dir, strerror(errno));
+		rc = ADVFS_E_IO;
+	}
+	close(top);
+	sum.nbad += t.nbad;
+	if (rc != ADVFS_E_NOMEM)
+		rc = report(&sum, rc, log);
+	advfs_t64_close(&t);
 	return rc;
 }
 
@@ -1262,7 +1571,8 @@ advfs_salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 		raised = setrlimit(RLIMIT_NOFILE, &more) == 0;
 	}
 
-	rc = salvage(dom, dir, log);
+	rc = dom->tru64 ? salvage_tru64(dom, dir, log) :
+	    salvage(dom, dir, log);
 
 	if (raised)
 		(void)setrlimit(RLIMIT_NOFILE, &lim);

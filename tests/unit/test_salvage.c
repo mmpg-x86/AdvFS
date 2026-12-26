@@ -147,6 +147,35 @@ fill(void)
 	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
 }
 
+/* The size of the first file is 0 now, and its ACL cannot be read */
+static void
+damage(void)
+{
+	static const char name[] = "system.posix_acl_access";
+	advfs_bmt_page_t pg;
+	advfs_pl_head_t *h;
+	advfs_fs_stat_t *st;
+	uint32_t off;
+
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(st != NULL);
+	if (st == NULL)
+		return;
+	st->advfs_st_size = 0;
+	off = (uint32_t)((uint8_t *)(st + 1) - pg.bsMCA[0].bsMR0);
+	h = rec_add(&pg.bsMCA[0], &off, ADVFS_BSR_PROPLIST_HEAD,
+	    sizeof(*h) + sizeof(name));
+	h->namelen = ADVFS_W32(sizeof(name));
+	h->valuelen = ADVFS_W32(28);		/* and there is no room */
+	memcpy(h->buffer, name, sizeof(name));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
+}
+
 static mode_t
 mode_of(const char *path)
 {
@@ -160,8 +189,10 @@ main(void)
 {
 	char img[64], out[64], path[96], cmd[256];
 	char *const paths[] = { img };
+	static char text[65536];
 	struct stat st;
 	uint32_t i, n = 0;
+	FILE *log;
 
 	if (mkdtemp(dir) == NULL) {
 		perror(dir);
@@ -200,6 +231,24 @@ main(void)
 	CHECK(mkdir(out, 0700) == 0 && chmod(out, 0711) == 0);
 	CHECK(advfs_salvage(&dom, out, stdout) == ADVFS_E_CORRUPT);
 	CHECK(mode_of(out) == 0711);
+
+	/* The group bits were the mask of the ACL */
+	damage();
+	snprintf(out, sizeof(out), "%s/damaged", dir);
+	log = tmpfile();
+	CHECK(log != NULL &&
+	    advfs_salvage(&dom, out, log) == ADVFS_E_CORRUPT);
+	snprintf(path, sizeof(path), "%s/name000", out);
+	CHECK(stat(path, &st) == 0 && st.st_size == 0 &&
+	    (st.st_mode & 07777U) == 0600);
+	if (log != NULL) {
+		rewind(log);
+		text[fread(text, 1, sizeof(text) - 1U, log)] = '\0';
+		fclose(log);
+		CHECK(strstr(text, "the ACL is lost") != NULL);
+		CHECK(strstr(text, "1 pages behind the end") != NULL);
+		CHECK(strstr(text, "errors in the volume") != NULL);
+	}
 
 	/* The disk is full, and that is known late */
 	snprintf(out, sizeof(out), "%s/full", dir);
