@@ -3051,7 +3051,8 @@ test_lost_tags(void)
 /* What a file can lose, one thing at a time */
 enum loss { L_NONE, L_LINK_CUT, L_LINK_GONE, L_TYPE_FILE, L_TYPE_DIR, L_ENTRY,
     L_DIR_MAP, L_FILE_MAP, L_FILE_GONE, L_BOTH_GONE, L_NAME, L_PROP, L_ACL,
-    L_SIZE, L_SPECIAL, L_SET_ID, L_LINKS, L_FLAGS, NLOSS };
+    L_SIZE, L_SPECIAL, L_SET_ID, L_LINKS, L_FLAGS, L_SPECIAL_LOST,
+    L_LINK_LOST, NLOSS };
 
 static int
 lose(advfs_dom_t *dom, enum loss what)
@@ -3065,15 +3066,15 @@ lose(advfs_dom_t *dom, enum loss what)
 	advfs_pl_head_t *h;
 	advfs_dirent_t de;
 	advfs_mcell_t *mc;
-	uint32_t cell = 0, off, k;
+	uint32_t cell = 0, off, k, tag = 10;
 	int rc;
 
 	/* Cells 0 to 4: a file, a link, a directory with a file, a FIFO */
-	if (what == L_LINK_CUT || what == L_LINK_GONE)
+	if (what == L_LINK_CUT || what == L_LINK_GONE || what == L_LINK_LOST)
 		cell = 1;
 	else if (what == L_TYPE_DIR || what == L_DIR_MAP)
 		cell = 2;
-	else if (what == L_SPECIAL)
+	else if (what == L_SPECIAL || what == L_SPECIAL_LOST)
 		cell = 4;
 	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	mc = &pg.bsMCA[cell];
@@ -3085,6 +3086,9 @@ lose(advfs_dom_t *dom, enum loss what)
 	case L_LINK_CUT:
 		st->advfs_st_size = (int64_t)ADVFS_W64(9);
 		break;
+	case L_LINK_LOST:
+		tag = 11;
+		/* FALLTHROUGH */
 	case L_LINK_GONE:
 		st->advfs_st_size = 0;
 		break;
@@ -3101,6 +3105,9 @@ lose(advfs_dom_t *dom, enum loss what)
 	case L_SIZE:
 		st->advfs_st_size = -1;
 		break;
+	case L_SPECIAL_LOST:
+		tag = 14;
+		/* FALLTHROUGH */
 	case L_SPECIAL:
 		st->advfs_st_mode = ADVFS_W32(S_IFCHR | 0600U);
 		break;
@@ -3135,12 +3142,13 @@ lose(advfs_dom_t *dom, enum loss what)
 		rec.u.inuse.bfMCId.cell = 20;
 		rc |= advfs_tag_write(dom, 10, &rec);
 	}
-	if (what != L_ENTRY && what != L_BOTH_GONE && what != L_NAME)
+	if (what != L_ENTRY && what != L_BOTH_GONE && what != L_NAME &&
+	    what != L_SPECIAL_LOST && what != L_LINK_LOST)
 		return rc;
 	/* The entry of the file in the root directory */
 	rc |= advfs_dom_read(dom, 1, ROOT, page);
 	for (off = 0; advfs_dirent_decode(page, off, &de) == 1 &&
-	    de.tag.num != 10; off += de.size)
+	    de.tag.num != tag; off += de.size)
 		;
 	if (what == L_ENTRY) {
 		/* The length of the name does not fit the entry */
@@ -3201,6 +3209,11 @@ test_losses(void)
 		/* Only advfs-migrate copies them, or says so */
 		[L_FLAGS] = { "\"file\" (tag 10): flags 20000 (chflags) not "
 		    "set", NULL },
+		/* These have no copy */
+		[L_SPECIAL_LOST] = { "\"#14\" (tag 14): its name is lost",
+		    "(tag 14): special file left out" },
+		[L_LINK_LOST] = { "\"#11\" (tag 11): its name is lost",
+		    "(tag 11): the target of the link is lost" },
 	};
 	advfs_dom_t dom;
 	advfs_bmt_page_t pg;
@@ -3258,7 +3271,9 @@ test_losses(void)
 		/* What is left out on purpose is only a note */
 		if (st != (i == L_NONE || i == L_SET_ID ? 0 : 4) ||
 		    (msg[i][0] != NULL && strstr(out, msg[i][0]) == NULL) ||
-		    (msg[i][1] != NULL && strstr(out, msg[i][1]) == NULL)) {
+		    (msg[i][1] != NULL && strstr(out, msg[i][1]) == NULL) ||
+		    (i >= L_SPECIAL_LOST &&
+		    strstr(out, "the copy is in") != NULL)) {
 			printf("FAIL: loss %u: exit code %d\n%s\n", i, st,
 			    out);
 			nfail++;
