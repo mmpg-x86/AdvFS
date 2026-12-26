@@ -1379,35 +1379,66 @@ void *advfs_v5_init_blk(struct v5_txn *t, uint64_t addr,
 	return data;
 }
 
-/* A block that a damaged file has too, and that was freed with the other one, can have
- * a mark of the log. That must not get lost. */
-static int space_in_use(struct v5_txn *t, struct v5_vol *vol, uint64_t blk,
+/* The bitmap does not have these blocks yet */
+static bool space_taken(const struct v5_txn *t, uint32_t vd, uint64_t blk)
+{
+	uint32_t i;
+
+	for (i = 0; i < t->nr_take; i++)
+		if (t->take[i].vd == vd && blk >= t->take[i].blk &&
+		    blk < t->take[i].blk + t->take[i].count)
+			return true;
+	return false;
+}
+
+/* Blocks that get free need a mark until the log says so. A block that a damaged file
+ * has too, and that was freed with the other one, can have one already, which must not
+ * get lost. If that transaction has not ended yet, only the marks show it. */
+static int space_mark_free(struct v5_txn *t, struct v5_vol *vol, uint64_t blk,
     uint32_t len)
 {
 	const uint32_t size = V5_SB(t->sb)->blk_size;
 	const uint32_t bits = advfs5_group_blks(size);
 	struct advfs5_blk_owner owner = { .magic = ADVFS5_BLK_BITMAP,
 		.file = ADVFS5_FIXED_FILE(vol->vd, ADVFS5_FIXED_BITMAP) };
-	uint32_t i, first, n;
+	uint32_t first, n, done;
+	bool twice = false;
 
-	/* The bitmap does not have those of this transaction yet */
-	for (i = 0; i < t->nr_take; i++)
-		if (t->take[i].vd == vol->vd && blk >= t->take[i].blk &&
-		    blk < t->take[i].blk + t->take[i].count)
-			return t->err;
-	for (; len && !t->err; blk += n, len -= n) {
+	if (space_taken(t, vol->vd, blk)) {
+		busy_add(vol, size, blk, len, true);
+		return t->err;
+	}
+	for (done = 0; done < len && !t->err; done += n) {
 		struct buffer_head *bh;
 		const void *map;
 
-		owner.pos = div_u64_rem(blk, bits, &first);
-		n = min(len, bits - first);
+		owner.pos = div_u64_rem(blk + done, bits, &first);
+		n = min(len - done, bits - first);
 		map = advfs_v5_txn_peek(t, &vol->bitmap, &owner, &bh);
 		if (map && advfs5_bits_next(map, size, first, false) <
 		    first + n)
-			txn_corrupt(t, "it is free already", vol->vd, blk);
+			txn_corrupt(t, "it is free already", vol->vd,
+			    blk + done);
 		brelse(bh);
 	}
-	return t->err;
+	if (t->err)
+		return t->err;
+	mutex_lock(&vol->busy_lock);
+	for (done = 0; done < len && !twice; done += n) {
+		const struct v5_busy *b = xa_load(&vol->busy,
+		    div_u64_rem(blk + done, bits, &first));
+
+		n = min(len - done, bits - first);
+		twice = b && find_next_bit(b->bits, first + n, first) <
+		    first + n;
+	}
+	if (!twice)
+		busy_change(vol, size, blk, len, true);
+	mutex_unlock(&vol->busy_lock);
+	/* When it is alone, the bitmap says what has become of the other one */
+	if (twice && t->beside)
+		return advfs_v5_txn_fail(t, -EAGAIN);
+	return twice ? txn_corrupt(t, "it is freed twice", vol->vd, blk) : 0;
 }
 
 /* Free blocks. The caller sees to it that they are in few areas. */
@@ -1442,23 +1473,22 @@ int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
 			return advfs_v5_txn_fail(t, -EIO);
 		return 0;
 	}
-	if (space_share(t, vd, blk, len) || space_in_use(t, vol, blk, len))
+	f = t->nr_free ? &t->f[t->nr_free - 1] : NULL;
+	if (f && (f->vd != vd || f->meta != meta || f->blk + f->count != blk))
+		f = NULL;
+	if (!f && WARN_ON_ONCE(t->nr_free == TXN_FREES))
+		return advfs_v5_txn_fail(t, -EIO);
+	if (space_share(t, vd, blk, len) || space_mark_free(t, vol, blk, len))
 		return t->err;
 	/* One that is being removed gets no new blocks */
 	if (vol->state == ADVFS5_VOL_IN_USE)
 		t->free += len;
 	t->vol_free[vd] += len;
-	f = t->nr_free ? &t->f[t->nr_free - 1] : NULL;
-	if (f && f->vd == vd && f->meta == meta && f->blk + f->count == blk) {
-		busy_add(vol, V5_SB(t->sb)->blk_size, blk, len, true);
+	if (f)
 		f->count += len;
-		return 0;
-	}
-	if (WARN_ON_ONCE(t->nr_free == TXN_FREES))
-		return advfs_v5_txn_fail(t, -EIO);
-	busy_add(vol, V5_SB(t->sb)->blk_size, blk, len, true);
-	t->f[t->nr_free++] = (struct advfs_log5_free){
-		.vd = vd, .meta = meta, .blk = blk, .count = len };
+	else
+		t->f[t->nr_free++] = (struct advfs_log5_free){
+			.vd = vd, .meta = meta, .blk = blk, .count = len };
 	return 0;
 }
 

@@ -138,7 +138,7 @@ struct v5_set {
 						 * count that */
 	bool			mounted;	/* its root was */
 	dev_t			dev;
-	uint64_t		files;
+	atomic64_t		files;
 	uint64_t		cell;		/* of the directory */
 	struct v5_map		dir;		/* file directory */
 	uint64_t		dir_blks;	/* its size */
@@ -568,7 +568,7 @@ void advfs_v5_flush_data(struct super_block *sb);
 int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg, bool beside, struct inode **dir);
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
-    advfs_v5_done_fn done, void *arg);
+    advfs_v5_done_fn done, void *arg, bool beside);
 void advfs_v5_forget_ahead(struct inode *inode);
 void advfs_v5_cut_ahead(struct inode *inode);
 bool advfs_v5_cut_all_ahead(struct super_block *sb, struct inode *like,

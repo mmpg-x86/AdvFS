@@ -430,14 +430,14 @@ out:
 /* A transaction that leaves the reserve alone. So data that is on its way to the
  * device can be all that is missing. The caller has no folio lock. */
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
-    advfs_v5_done_fn done, void *arg)
+    advfs_v5_done_fn done, void *arg, bool beside)
 {
 	struct inode *dir;
 	unsigned int tries = 0;
 	int err;
 
 	do {
-		err = advfs_v5_run_dir(sb, fn, done, arg, false, &dir);
+		err = advfs_v5_run_dir(sb, fn, done, arg, beside, &dir);
 	} while (err == -ENOSPC && v5_flush_accepted(sb, &tries));
 	if (!dir || (err != -ENOSPC && err != -EDQUOT))
 		return err;
@@ -454,7 +454,7 @@ void advfs_v5_flush_data(struct super_block *sb)
 }
 
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
-    advfs_v5_done_fn done, void *arg)
+    advfs_v5_done_fn done, void *arg, bool beside)
 {
 	return -EROFS;
 }

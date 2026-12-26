@@ -585,7 +585,7 @@ static struct v5_set *v5_load_set(struct super_block *sb, uint32_t num,
 		set->num = num;
 		set->reuse = reuse;
 		memcpy(set->name, f->name, sizeof(f->name));
-		set->files = ADVFS_R64(f->files);
+		atomic64_set(&set->files, ADVFS_R64(f->files));
 		flags = ADVFS_R32(f->flags);
 		/* Also a read-only mount can be writable later */
 		set->read_only = advfs5_cell_access(c) != ADVFS5_READ_WRITE ||
@@ -1005,7 +1005,7 @@ static int v5_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_bavail = bfree - min(bfree, reserve);
 	/* Every free block has room for the cells of new files */
 	buf->f_ffree = buf->f_bavail * advfs5_cells_per_blk(vs->blk_size);
-	buf->f_files = set->files + buf->f_ffree;
+	buf->f_files = atomic64_read(&set->files) + buf->f_ffree;
 	buf->f_namelen = ADVFS5_NAME_MAX;
 	buf->f_fsid = u64_to_fsid(huge_encode_dev(set->dev));
 	advfs_v5_quota_statfs(d_inode(dentry), buf);

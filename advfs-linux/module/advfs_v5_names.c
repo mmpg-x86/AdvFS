@@ -751,7 +751,7 @@ static void create_done(void *arg)
 		names_done(a->rename);
 	else
 		advfs_v5_rec_done(&a->dir_rec);
-	V5_I(a->inode)->set->files++;
+	atomic64_inc(&V5_I(a->inode)->set->files);
 	/* Before a file handle can find the number on the disk */
 	a->inserted = !advfs_v5_insert(a->inode);
 }
@@ -837,7 +837,7 @@ static struct inode *create(advfs_idmap_t *idmap, struct inode *dir,
 	if (!err)
 		err = first_attrs(a, def, acl);
 	if (!err)
-		err = advfs_v5_run_flush(sb, create_txn, create_done, a);
+		err = advfs_v5_run_flush(sb, create_txn, create_done, a, true);
 	advfs_v5_free_attrs(a->attrs);
 	if (err) {
 		/* There is nothing of it on the disk */
@@ -1033,7 +1033,8 @@ static int v5_link(struct dentry *old, struct inode *dir,
 	err = V5_I(inode)->uncut ? advfs_v5_truncate(inode,
 	    V5_I(inode)->disk_size, false) : 0;
 	if (!err)
-		err = advfs_v5_run_flush(dir->i_sb, link_txn, names_done, a);
+		err = advfs_v5_run_flush(dir->i_sb, link_txn, names_done, a,
+		    true);
 	if (!err) {
 		ihold(inode);
 		d_instantiate(dentry, inode);
@@ -1093,7 +1094,7 @@ static int v5_unlink(struct inode *dir, struct dentry *dentry)
 	a->inode = inode;
 	a->name = &dentry->d_name;
 	a->now = current_time(dir);
-	err = advfs_v5_run(dir->i_sb, unlink_txn, names_done, a);
+	err = advfs_v5_run_beside(dir->i_sb, unlink_txn, names_done, a);
 	if (!err)
 		err = force_if_sync(dir, NULL);
 	kfree(a);
@@ -1230,7 +1231,7 @@ static int v5_rename(advfs_idmap_t *idmap, struct inode *dir,
 		}
 	} else {
 		err = advfs_v5_run_flush(dir->i_sb, rename_txn,
-		    names_done, a);
+		    names_done, a, true);
 	}
 	if (!err)
 		err = force_if_sync(dir, dir2);
@@ -1362,7 +1363,7 @@ static int cut(struct inode *inode, uint64_t blks, bool sized, uint64_t size)
 	a->sized = sized;
 	a->size = size;
 	do {
-		err = advfs_v5_run(inode->i_sb, cut_txn, cut_done, a);
+		err = advfs_v5_run_beside(inode->i_sb, cut_txn, cut_done, a);
 		cond_resched();
 	} while (!err && a->more);
 	kfree(a);
@@ -1400,6 +1401,8 @@ static int delete_txn(struct v5_txn *t, void *arg)
 
 	/* Many attributes take more than one transaction */
 	a->more = false;
+	if (!advfs_v5_txn_file(t, inode))
+		return -EIO;
 	err = advfs_v5_cut_cells(t, inode, false, &a->more);
 	if (err)
 		return err;
@@ -1438,7 +1441,7 @@ static void delete_done(void *arg)
 	struct delete *a = arg;
 
 	if (!a->more)
-		V5_I(a->inode)->set->files--;
+		atomic64_dec(&V5_I(a->inode)->set->files);
 }
 
 /* The blocks of the index of a folder */
@@ -1464,7 +1467,8 @@ void advfs_v5_delete(struct inode *inode)
 
 	a.more = n && n->map.height;
 	while (!err && a.more) {
-		err = advfs_v5_run(inode->i_sb, cut_index_txn, NULL, &a);
+		err = advfs_v5_run_beside(inode->i_sb, cut_index_txn, NULL,
+		    &a);
 		cond_resched();
 	}
 	/* The folder can go without its index */
@@ -1476,7 +1480,7 @@ void advfs_v5_delete(struct inode *inode)
 	}
 	do {
 		if (!err)
-			err = advfs_v5_run(inode->i_sb, delete_txn,
+			err = advfs_v5_run_beside(inode->i_sb, delete_txn,
 			    delete_done, &a);
 		cond_resched();
 	} while (!err && a.more);
@@ -1669,7 +1673,8 @@ static int v5_chown(advfs_idmap_t *idmap, struct inode *inode,
 	advfs_v5_cut_ahead(inode);
 	a.uid = from_kuid(i_user_ns(inode), a.kuid);
 	a.gid = from_kgid(i_user_ns(inode), a.kgid);
-	return advfs_v5_run_flush(inode->i_sb, owner_txn, owner_done, &a);
+	return advfs_v5_run_flush(inode->i_sb, owner_txn, owner_done, &a,
+	    false);
 }
 
 int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
@@ -1785,7 +1790,8 @@ int advfs_v5_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
 		advfs_v5_cut_ahead(inode);
 	old = inode_get_ctime(inode);
 	a.now = inode_set_ctime_current(inode);
-	err = advfs_v5_run_flush(inode->i_sb, flags_txn, flags_done, &a);
+	err = advfs_v5_run_flush(inode->i_sb, flags_txn, flags_done, &a,
+	    false);
 	if (err)
 		inode_set_ctime_to_ts(inode, old);
 	return err;
