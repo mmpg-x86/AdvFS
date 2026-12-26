@@ -827,6 +827,7 @@ test_cell_of_other(void)
 		{ "all of a deleted file, but the rest of the map is there",
 		    DOUBT },
 		{ "no tag, and both of two maps are damaged", DOUBT },
+		{ "all of a deleted empty file, and this one is empty", BACK },
 	};
 	advfs_extent_rec_t *xr[2];
 	advfs_xtra_xt_t *xx;
@@ -863,10 +864,10 @@ test_cell_of_other(void)
 				return;
 		}
 		for (i = 0; i < 2 && (k == 6 || k == 7 || k == 11 ||
-		    ((k == 18 || k == 19) && i == 0)); i++) {
+		    ((k == 18 || k == 19 || k == 25) && i == 0)); i++) {
 			st[i]->advfs_st_size = 0;
 			st[i]->advfs_st_mode = ADVFS_W32(k == 6 || k == 19 ?
-			    S_IFCHR | 0666U : k == 7 || k == 18 ?
+			    S_IFCHR | 0666U : k == 7 || k == 18 || k == 25 ?
 			    S_IFREG | 0644U :
 			    S_IFREG | 04755U);
 			xr[i]->firstXtnt.xCnt = ADVFS_W16(1);
@@ -891,7 +892,8 @@ test_cell_of_other(void)
 		if (k != 9 && k != 13)
 			mc[0].tag.num = k == 5 ||
 			    k == 12 || k == 15 || k == 16 || k == 24 ? 0 : mc[1].tag.num;
-		if (k == 14 || (k >= 17 && k <= 20) || k == 22 || k == 23)
+		if (k == 14 || (k >= 17 && k <= 20) || k == 22 || k == 23 ||
+		    k == 25)
 			mc[0].tag.num = ADVFS_W32(22);
 		/* The blocks of a deleted file are free */
 		if (k == 17)
@@ -995,12 +997,22 @@ test_cell_of_other(void)
 		if (t[k].then == DOUBT)
 			CHECK(memcmp(&pg.bsMCA[0], &was, sizeof(was)) == 0);
 		CHECK(pg.bsMCA[3].tag.num == 0);
+		if (k == 7 || k == 25) {
+			/* The mode can be that of the deleted one */
+			CHECK(strstr(out, "only the owner in it") != NULL);
+			st[0] = advfs_rec_find(&pg.bsMCA[0],
+			    ADVFS_BMTR_FS_STAT, sizeof(*st[0]), NULL);
+			CHECK(st[0] != NULL && st[0]->advfs_st_mode ==
+			    ADVFS_W32(S_IFREG | 0600U));
+		} else {
+			CHECK(strstr(out, "only the owner in it") == NULL);
+		}
 		advfs_dom_close(&dom);
 		CHECK(sh("rm -rf so && mkdir so") == 0);
 		rc = fsck("-S so o.img");
 		CHECK(rc == (t[k].then == DOUBT || k == 6 ? 4 : 0));
 		CHECK((sh("test -e so/open") == 0) == (t[k].then == BACK));
-		if (k == 6 || k == 7 || k == 11)
+		if (k == 6 || k == 7 || k == 11 || k == 25)
 			continue;
 		CHECK(sh("cat so/secret") == 0 && strcmp(out, "secret\n") == 0);
 		CHECK(sh("grep -rl secret so") == 0 &&

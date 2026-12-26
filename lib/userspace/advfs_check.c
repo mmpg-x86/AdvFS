@@ -3561,7 +3561,8 @@ has_more(const struct ck *ck, uint32_t num, uint32_t seq)
 	return false;
 }
 
-enum whose { CELL_OURS, CELL_COPY, CELL_DOUBT };
+/* CELL_EMPTY: that of an empty file, probably of ours */
+enum whose { CELL_OURS, CELL_EMPTY, CELL_COPY, CELL_DOUBT };
 
 /*
  * The tag num leads to the mcell mc at c, which has the tag of another file.
@@ -3569,7 +3570,8 @@ enum whose { CELL_OURS, CELL_COPY, CELL_DOUBT };
  * other file, at other: then its contents, owner and mode are those of the
  * other file, and this one is lost.  other is NULL if there is no such file.
  * Then the mcell can still be that of a file that was deleted since, if a write
- * was lost.  The blocks of the right one would have no owner in that case.
+ * was lost.  The blocks of the right one would have no owner in that case, but
+ * if both files are empty, nothing tells them apart.
  */
 static enum whose
 cell_whose(struct ck *ck, uint32_t num, uint32_t seq, const advfs_cell_ref_t *c,
@@ -3627,7 +3629,7 @@ cell_whose(struct ck *ck, uint32_t num, uint32_t seq, const advfs_cell_ref_t *c,
 		if (ck->vol[i].leaks)
 			return CELL_DOUBT;
 	}
-	return CELL_OURS;
+	return any ? CELL_OURS : CELL_EMPTY;
 }
 
 /* Whether a tag that is not in use belongs to a file nevertheless: there is a
@@ -3658,6 +3660,7 @@ cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 	const advfs_cell_ref_t *other = NULL;
 	advfs_tag_record_t orec;
 	advfs_bmt_page_t pg;
+	advfs_fs_stat_t *st;
 	advfs_mcell_t *mc;
 	enum whose whose;
 	bool missed = false;
@@ -3673,9 +3676,8 @@ cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 		return false;
 	mc = &pg.bsMCA[c.cell];
 	has = ADVFS_R32(mc->tag.num);
-	if (mc->linkSegment != 0 ||
-	    advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(advfs_fs_stat_t),
-	    NULL) == NULL ||
+	st = advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(*st), NULL);
+	if (mc->linkSegment != 0 || st == NULL ||
 	    advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(advfs_extent_rec_t),
 	    NULL) == NULL)
 		return false;
@@ -3707,8 +3709,13 @@ cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 		return false;
 	}
 	if (!prob(ck, RISK, "tag %u: its mcell %u.%u on volume %u has the tag "
-	    "%u", num, c.page, c.cell, c.vd, has))
+	    "%u%s", num, c.page, c.cell, c.vd, has, whose == CELL_EMPTY ?
+	    ", and can be the one of a deleted empty file: only the owner in "
+	    "it can use the file then" : ""))
 		return false;
+	if (whose == CELL_EMPTY)
+		st->advfs_st_mode = ADVFS_W32(ADVFS_R32(st->advfs_st_mode) &
+		    (S_IFMT | 0700U));
 	mc->tag.num = ADVFS_W32(num);
 	mc->tag.seq = ADVFS_W32(ADVFS_R16(rec->u.inuse.seqNo));
 	rc = cell_write(ck, &c, &pg);
