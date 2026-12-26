@@ -287,10 +287,29 @@ static void txn_drop(struct v5_txn *t, uint32_t i)
 	swap(t->data[i], t->data[t->nr]);
 }
 
+/* For a block that is only wanted if something in it is free: its copy goes away again
+ * if it came after the mark, and nothing in it was changed */
+uint32_t advfs_v5_txn_mark(const struct v5_txn *t)
+{
+	return t->nr;
+}
+
+void advfs_v5_txn_unused(struct v5_txn *t, uint32_t mark)
+{
+	if (t->nr > mark && !has_part_of(t, mark))
+		txn_drop(t, mark);
+}
+
 static bool txn_full(struct v5_txn *t)
 {
 	if (t->nr + (t->ending ? 0 : t->nr_shared) < TXN_BLKS - 1)
 		return false;
+	/* The count can have blocks that others were faster to use. One that is alone
+	 * has only its own. */
+	if (t->owns) {
+		advfs_v5_txn_fail(t, -EAGAIN);
+		return true;
+	}
 	if (t->indexed) {
 		/* Splits up to the root on a volume whose last free blocks are far
 		 * from each other. Without the index there is room for all else. */
@@ -1741,7 +1760,7 @@ static advfs5_cell_t *take_cell(struct v5_txn *t, struct v5_vol *vol,
 			end = from;
 			continue;
 		}
-		nr = t->nr;
+		nr = advfs_v5_txn_mark(t);
 		first = cell_at(t, advfs5_cell_addr(vol->vd, pos, 0), &at);
 		if (!first)
 			return NULL;
@@ -1767,8 +1786,7 @@ static advfs5_cell_t *take_cell(struct v5_txn *t, struct v5_vol *vol,
 		}
 		/* All were taken by this transaction and others, or the map is not
 		 * right */
-		if (t->nr > nr && !has_part_of(t, nr))
-			txn_drop(t, nr);
+		advfs_v5_txn_unused(t, nr);
 		cells.magic = ADVFS5_BLK_CELLS;
 		cells.pos = pos;
 		room_wrong(t, &vol->cells, &cells);
@@ -1964,7 +1982,7 @@ int advfs_v5_new_num(struct v5_txn *t, struct v5_set *set, uint64_t *num,
 		}
 		owner.magic = ADVFS5_BLK_FILES;
 		owner.pos = pos;
-		nr = t->nr;
+		nr = advfs_v5_txn_mark(t);
 		e = after_hdr(advfs_v5_txn_map_get(t, &set->dir, &owner));
 		if (!e)
 			return t->err;
@@ -1983,8 +2001,7 @@ int advfs_v5_new_num(struct v5_txn *t, struct v5_set *set, uint64_t *num,
 		if (i < n)
 			break;
 		/* See take_cell() */
-		if (t->nr > nr && !has_part_of(t, nr))
-			txn_drop(t, nr);
+		advfs_v5_txn_unused(t, nr);
 		room_wrong(t, &set->dir, &owner);
 		pos++;
 	}

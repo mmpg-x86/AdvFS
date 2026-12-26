@@ -517,7 +517,7 @@ static int work_add(struct v5_txn *t, struct inode *inode, uint32_t kind,
 	struct advfs5_extent x = { .len = 1 };
 	advfs5_work_t *w = NULL;
 	struct txn_map *m;
-	uint32_t i = 0;
+	uint32_t i = 0, nr;
 	/* A deletion takes over the entry of a truncate */
 	const bool mine = V5_I(inode)->uncut && inode->i_nlink;
 
@@ -536,6 +536,7 @@ static int work_add(struct v5_txn *t, struct inode *inode, uint32_t kind,
 		brelse(bh);
 		if (i == per)
 			continue;
+		nr = advfs_v5_txn_mark(t);
 		p = advfs_v5_txn_map_get(t, &vs->work, &owner);
 		if (!p)
 			return -EIO;
@@ -555,6 +556,7 @@ static int work_add(struct v5_txn *t, struct inode *inode, uint32_t kind,
 			i--;
 			break;
 		}
+		advfs_v5_txn_unused(t, nr);
 	}
 	if (mine) {
 		w = work_at(advfs_v5_txn_map_get(t, &vs->work, &owner), i);
