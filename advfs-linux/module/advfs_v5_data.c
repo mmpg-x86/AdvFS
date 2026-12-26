@@ -819,7 +819,9 @@ void advfs_v5_ioend_work(struct work_struct *work)
 		list_del_init(&io->io_list);
 		iomap_ioend_try_merge(io, &list);
 		err = blk_status_to_errno(io->io_bio.bi_status);
-		if (!err)
+		/* Others are only here for their pages */
+		if (!err && (io->io_flags & IOMAP_IOEND_UNWRITTEN ||
+		    io->io_offset + io->io_size > READ_ONCE(vi->disk_size)))
 			err = v5_written(inode, io->io_offset, io->io_size,
 			    false);
 		if (err && !advfs_v5_shut_down(sb))
@@ -875,10 +877,15 @@ static ssize_t v5_writeback_range(struct iomap_writepage_ctx *wpc,
 static int v5_writeback_submit(struct iomap_writepage_ctx *wpc, int error)
 {
 	struct iomap_ioend *io = wpc->wb_ctx;
+	uint16_t slow = IOMAP_IOEND_UNWRITTEN;
 
+#ifdef IOMAP_IOEND_DONTCACHE
+	/* Only a thread can drop pages from the cache. Later kernels do that. */
+	slow |= IOMAP_IOEND_DONTCACHE;
+#endif
 	/* What needs a transaction is ended by a thread */
-	if (io->io_flags & IOMAP_IOEND_UNWRITTEN || io->io_offset +
-	    io->io_size > READ_ONCE(V5_I(io->io_inode)->disk_size)) {
+	if (io->io_flags & slow || io->io_offset + io->io_size >
+	    READ_ONCE(V5_I(io->io_inode)->disk_size)) {
 		io->io_bio.bi_end_io = v5_end_bio;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
 		/* And not by one more */
@@ -2086,6 +2093,7 @@ const struct file_operations advfs_v5_file_fops = {
 	.setlease	= generic_setlease,
 	.unlocked_ioctl	= advfs_v5_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,
+	.fop_flags	= FOP_DONTCACHE,
 };
 
 const struct inode_operations advfs_v5_file_iops = {
