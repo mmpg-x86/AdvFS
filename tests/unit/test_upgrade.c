@@ -1,8 +1,8 @@
 /* $NetBSD$ */
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * test_upgrade -- what forbids the upgrade of a volume to version 5, and the
- * limits in quota files.
+ * test_upgrade -- what forbids the upgrade of a volume to version 5, the limits
+ * in quota files, and the new side of small volumes.
  *
  * All changes are made in memory, on a copy of clean_64m.img.
  */
@@ -54,6 +54,8 @@ static int nfail;
 		nfail++;						\
 	}								\
 } while (0)
+
+#include "upgrade_build.h"
 
 /* ------------------------------------------------------------------ */
 /* Quota files                                                        */
@@ -177,7 +179,7 @@ end_of(const advfs_mcell_t *mc)
 }
 
 static void
-set_names(const char *const names[NFILES])
+set_nnames(const char *const names[NFILES], uint32_t n)
 {
 	uint8_t page[ADVFS_PGSZ];
 	advfs_dirent_t de;
@@ -189,7 +191,7 @@ set_names(const char *const names[NFILES])
 		CHECK(advfs_dirent_decode(page, off, &de) == 1);
 		off += de.size;
 	}
-	for (i = 0; i < NFILES; i++) {
+	for (i = 0; i < n; i++) {
 		nlen = (uint32_t)strlen(names[i]);
 		toff = (uint32_t)ADVFS_DIR_ENTRY_TAG_OFF(nlen);
 		esz = toff + 8U;
@@ -208,6 +210,12 @@ set_names(const char *const names[NFILES])
 	v16 = ADVFS_W16((uint16_t)(ADVFS_DIR_USABLE_SZ - off));
 	memcpy(page + off + 4, &v16, 2);
 	CHECK(advfs_dom_write(&dom, 1, ROOT, page) == ADVFS_E_OK);
+}
+
+static void
+set_names(const char *const names[NFILES])
+{
+	set_nnames(names, NFILES);
 }
 
 static const char *const good_names[NFILES] = { "aquota.user",
@@ -736,6 +744,256 @@ test_volume(void)
 	dom.tru64 = false;
 }
 
+/* ------------------------------------------------------------------ */
+/* The new side                                                       */
+/* ------------------------------------------------------------------ */
+
+/* All of the files is in the copy, whatever the volume has */
+static void
+test_build(void)
+{
+	static const uint16_t mask[] = { 1, 2, 4, 16, 32 };
+	uint8_t v[64];
+	uint32_t i;
+
+	CHECK(check(false) == ADVFS_E_OK);
+	build_it(image, stdout);
+	/* Ends in each half of a page, and with a page behind the end */
+	for (i = 0; i <= 2U * ADVFS_PGSZ; i += ADVFS_UPGRADE_BLK / 2U) {
+		long_map();
+		IN_STAT(2, r->advfs_st_size = (int64_t)ADVFS_W64((uint64_t)i));
+		CHECK(check(false) == ADVFS_E_OK);
+		build_it(image, stdout);
+		fill();
+	}
+	IN_STAT(2, r->advfs_st_flags = ADVFS_W32(ADVFS_UF_IMMUTABLE |
+	    ADVFS_SF_APPEND | ADVFS_UF_NODUMP));
+	IN_STAT(3, r->advfs_st_umtime = (int32_t)ADVFS_W32(1000000U));
+	IN_STAT(0, r->advfs_st_mtime = (int32_t)ADVFS_W32(0x80000000U));
+	add_attr(2, "user.a", "value", 5);
+	add_attr(2, "trusted.empty", "", 0);
+	take_cell(2, false);
+	add_attr(CHAIN, "system.posix_acl_access", v, acl(v, mask, 5));
+	CHECK(check(false) == ADVFS_E_OK);
+	build_it(image, stdout);
+	fill();
+}
+
+/* Change something in version 4 when the copy is made: the comparison finds it */
+#define FOUND(text) do {						\
+	FILE *fp = tmpfile();						\
+	b.log = fp;							\
+	CHECK(built_compare(&b) == ADVFS_E_OK);				\
+	CHECK(b.ndiff > 0);						\
+	rewind(fp);							\
+	out[fread(out, 1, sizeof(out) - 1U, fp)] = '\0';		\
+	fclose(fp);							\
+	CHECK(strstr(out, text) != NULL);				\
+	fill_again();							\
+} while (0)
+
+static void
+fill_again(void)
+{
+	fill();
+	long_map();
+	IN_STAT(2, r->advfs_st_size = (int64_t)ADVFS_W64(2ULL * ADVFS_PGSZ));
+	add_attr(2, "user.a", "value", 5);
+}
+
+static void
+test_compare(void)
+{
+	static const char *const swapped[NFILES] = { "aquota.user",
+	    "aquota.group", "link", "file" };
+	static const char *const other[NFILES] = { "aquota.user",
+	    "aquota.group", "file", "lint" };
+	uint8_t page[ADVFS_PGSZ];
+	struct built b;
+
+	fill_again();
+	built_open(&b, image, stdout);
+	CHECK(built_good(&b));
+
+	IN_STAT(2, r->advfs_st_mode = ADVFS_W32(S_IFREG | 0601U));
+	FOUND("File 20 of version 4: the mode is 33152, not 33153");
+	IN_STAT(2, r->advfs_st_uid = ADVFS_W32(1));
+	FOUND("the owner is 0, not 1");
+	IN_STAT(2, r->advfs_st_gid = ADVFS_W32(1));
+	FOUND("the group is 0, not 1");
+	IN_STAT(2, r->advfs_st_nlink = ADVFS_W32(2));
+	FOUND("the number of links is 1, not 2");
+	IN_STAT(2, r->advfs_st_size = (int64_t)ADVFS_W64(16383ULL));
+	FOUND("the size is 16384, not 16383");
+	IN_STAT(2, r->advfs_st_atime = (int32_t)ADVFS_W32(1));
+	FOUND("the time of the last access is");
+	IN_STAT(2, r->advfs_st_mtime = (int32_t)ADVFS_W32(1));
+	FOUND("the time of the last change is");
+	IN_STAT(2, r->advfs_st_ctime = (int32_t)ADVFS_W32(1));
+	FOUND("the time of the last change of its record is");
+	IN_STAT(2, r->advfs_st_uatime = (int32_t)ADVFS_W32(1));
+	FOUND("the ns of the last access is 0, not 1000");
+	IN_STAT(2, r->advfs_st_umtime = (int32_t)ADVFS_W32(1));
+	FOUND("the ns of the last change is 0, not 1000");
+	IN_STAT(2, r->advfs_st_uctime = (int32_t)ADVFS_W32(1));
+	FOUND("the ns of the last change of its record is 0, not 1000");
+	IN_STAT(2, r->advfs_st_flags = ADVFS_W32(ADVFS_SF_IMMUTABLE));
+	FOUND("the flags are 0");
+
+	/* Contents */
+	IN_REC(2, advfs_extent_rec_t, ADVFS_BSR_XTNTS,
+	    r->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 50U));
+	FOUND("block 0 is at another place");
+	IN_REC(2, advfs_extent_rec_t, ADVFS_BSR_XTNTS,
+	    r->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM));
+	FOUND("it had 2 blocks, and 2 of 4 are at the same place");
+	IN_CELL(ADVFS_RSV_BMT, PAGE, CHAIN, {
+		advfs_xtra_xt_t *r = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+		    sizeof(*r), NULL);
+		r->bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	});
+	FOUND("0 of 2 blocks behind its end are at the same place, not 0");
+	memset(page, 0, sizeof(page));
+	memcpy(page, "fine", 4);
+	CHECK(advfs_dom_write(&dom, 1, BLK + T_LINK, page) == ADVFS_E_OK);
+	FOUND("File 21 of version 4: it links to another name");
+
+	/* Names */
+	set_names(other);
+	FOUND("\"lint\" is missing");
+	set_names(other);
+	FOUND("\"link\" is new");
+	set_names(other);
+	FOUND("File 21 of version 4: it has no name");
+	set_names(swapped);
+	FOUND("File 20 of version 4: the mode is");
+
+	/* Attributes */
+	fill();
+	long_map();
+	IN_STAT(2, r->advfs_st_size = (int64_t)ADVFS_W64(2ULL * ADVFS_PGSZ));
+	FOUND("a new attribute has no old one");
+	fill();
+	add_attr(2, "user.a", "valuf", 5);
+	FOUND("attribute user.a has another value");
+	fill();
+	add_attr(2, "user.a", "valu", 4);
+	FOUND("attribute user.a has another value");
+	add_attr(2, "user.b", "value", 5);
+	FOUND("1 attributes, not 2");
+
+	/* Quotas */
+	put_entry(qentry(quota[0], 1, 1), 1, 2000, 200);
+	CHECK(advfs_dom_write(&dom, 1, BLK + T_USER, quota[0]) == ADVFS_E_OK);
+	FOUND("File 10 of version 4: the limits of 2000 are other ones");
+	put32(quota[0] + Q_2000 * QBLK + 4U * (2000U & 255U), 0);
+	CHECK(advfs_dom_write(&dom, 1, BLK + T_USER, quota[0]) == ADVFS_E_OK);
+	FOUND("the limits of 2000 are other ones");
+
+	b.ndiff = 0;
+	b.log = stdout;
+	CHECK(built_compare(&b) == ADVFS_E_OK && b.ndiff == 0);
+	built_close(&b);
+	fill();
+}
+
+/* A file that was deleted while it was open has no name.  Neither the check nor
+ * the plan lets it through, so it cannot get lost without a word. */
+static void
+test_no_name(void)
+{
+	static const char *const other[NFILES] = { "aquota.user",
+	    "aquota.group", "link", "file" };
+	advfs_upgrade_plan_t plan;
+	uint32_t i;
+
+	for (i = 0; i < 2U; i++) {
+		/* Without the last name, and with a record that says so or not */
+		set_nnames(other, NFILES - 1U);
+		if (i == 0)
+			IN_STAT(2, r->advfs_st_nlink = 0);
+		CHECK(check(false) == ADVFS_E_CORRUPT);
+		CHECK(strstr(out, "The volume has errors or leaks.") != NULL);
+		CHECK(advfs_upgrade_plan(&dom, 0, false, &plan, stdout) ==
+		    ADVFS_E_CORRUPT);
+		advfs_upgrade_plan_free(&plan);
+		fill();
+	}
+}
+
+static int
+count_put(void *ctx, uint64_t blk, const void *buf)
+{
+	(void)blk;
+	(void)buf;
+	++*(uint64_t *)ctx;
+	return ADVFS_E_OK;
+}
+
+static int
+no_put(void *ctx, uint64_t blk, const void *buf)
+{
+	(void)ctx;
+	(void)blk;
+	(void)buf;
+	return ADVFS_E_IO;
+}
+
+/* Nothing is written if the volume or the plan is not as it was */
+static void
+test_plan(void)
+{
+	advfs_upgrade_plan_t plan;
+	uint64_t n = 0, all, blk;
+
+	CHECK(advfs_upgrade_plan(&dom, 0, false, &plan, stdout) == ADVFS_E_OK);
+	CHECK(plan.enough);
+	CHECK(advfs_upgrade_build(&dom, &plan, count_put, &n) == ADVFS_E_OK);
+	CHECK(n > 0);
+	all = n;
+	CHECK(advfs_upgrade_build(&dom, &plan, no_put, NULL) == ADVFS_E_IO);
+	/* Each block of the plan is needed */
+	for (blk = 0, n = 0; blk < plan.nblk; blk++) {
+		if ((plan.blk[blk / 8U] >> blk % 8U & 1U) == 0)
+			continue;
+		plan.blk[blk / 8U] ^= (uint8_t)(1U << blk % 8U);
+		n = 0;
+		CHECK(advfs_upgrade_build(&dom, &plan, count_put, &n) ==
+		    ADVFS_E_CORRUPT);
+		CHECK(n <= all);
+		plan.blk[blk / 8U] ^= (uint8_t)(1U << blk % 8U);
+	}
+	/* One too many */
+	plan.blk[0] ^= 1U;
+	CHECK(advfs_upgrade_build(&dom, &plan, count_put, &n) ==
+	    ADVFS_E_CORRUPT);
+	plan.blk[0] ^= 1U;
+	plan.h.log_blk ^= ADVFS_W64(64ULL);
+	CHECK(advfs_upgrade_build(&dom, &plan, count_put, &n) ==
+	    ADVFS_E_CORRUPT);
+	plan.h.log_blk ^= ADVFS_W64(64ULL);
+	/* A file has got something since then, or has lost it */
+	add_attr(2, "user.a", "value", 5);
+	CHECK(advfs_upgrade_build(&dom, &plan, count_put, &n) ==
+	    ADVFS_E_CORRUPT);
+	fill();
+	IN_STAT(2, r->advfs_st_uid = ADVFS_W32(1));
+	CHECK(advfs_upgrade_build(&dom, &plan, count_put, &n) ==
+	    ADVFS_E_CORRUPT);
+	fill();
+	plan.nsum++;
+	CHECK(advfs_upgrade_build(&dom, &plan, count_put, &n) ==
+	    ADVFS_E_CORRUPT);
+	plan.nsum -= 2U;
+	CHECK(advfs_upgrade_build(&dom, &plan, count_put, &n) ==
+	    ADVFS_E_CORRUPT);
+	plan.nsum++;
+	plan.enough = false;
+	CHECK(advfs_upgrade_build(&dom, &plan, count_put, &n) ==
+	    ADVFS_E_SIZE_OVERFLOW);
+	advfs_upgrade_plan_free(&plan);
+}
+
 static int
 fsck(const char *args)
 {
@@ -796,6 +1054,10 @@ main(void)
 	test_attrs();
 	test_records();
 	test_volume();
+	test_build();
+	test_compare();
+	test_no_name();
+	test_plan();
 	advfs_dom_close(&dom);
 
 	(void)unlink(image);
