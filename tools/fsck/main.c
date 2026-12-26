@@ -48,6 +48,7 @@
 #include "advfs_salvage.h"
 #include "advfs_upgrade.h"
 #include "advfs_upgrade_back.h"
+#include "advfs_upgrade_restore.h"
 #include "advfs_upgrade_run.h"
 #include "advfs_upgrade_undo.h"
 
@@ -62,6 +63,7 @@ usage(void)
 	    "       fsck_advfs -n --upgrade [-l size] volume\n"
 	    "       fsck_advfs -U undo-file [-l size] volume\n"
 	    "       fsck_advfs -R undo-file volume\n"
+	    "       fsck_advfs [-n] --finish-upgrade volume\n"
 	    "  -n        check only (default)\n"
 	    "  -p, -a    make the repairs that cannot lose anything\n"
 	    "  -y        make all repairs (also --repair)\n"
@@ -75,7 +77,11 @@ usage(void)
 	    "            another volume; \"none\" does without one\n"
 	    "  -R file   make it version 4 again, if nothing has written to it "
 	    "since\n"
-	    "  -l size   size of the new log, such as 16m\n");
+	    "  -l size   size of the new log, such as 16m\n"
+	    "  --finish-upgrade  write the header again that a power cut has "
+	    "damaged in an\n"
+	    "            upgrade, if there is no undo file; -n only tells "
+	    "whether it can be\n");
 	return EX_USAGE_;
 }
 
@@ -145,10 +151,9 @@ show_v5(const char *path)
 		    "undo-file %s\" makes the volume one of\nversion 4 again, "
 		    "if nothing has written to it since.  ", path);
 		if (first_cleared(&v))
-			printf("Without that file,\nmake a copy of the volume "
-			    "and change nothing: it had version 5 already, and "
-			    "a part of\nversion 4 is cleared, but this "
-			    "program cannot repair the header yet.\n");
+			printf("Without that file,\n\"fsck_advfs -n "
+			    "--finish-upgrade %s\" tells whether the\nheader "
+			    "of version 5 can be written again.\n", path);
 		else
 			printf("Without that file, write the\n96 bytes that "
 			    "the upgrade has printed, and 416 zeros, to byte "
@@ -668,6 +673,70 @@ go_back(char *path, const char *undo)
 	return EX_OPER;
 }
 
+/* The header is damaged, and the undo file is lost */
+static int
+finish_upgrade(const char *path, bool write)
+{
+	const struct advfs_restore_how how = { .write = write };
+	enum advfs_restore_state state;
+	const int rc = advfs_upgrade_restore(path, &how, stdout, &state);
+
+	if (rc == ADVFS_E_OK && !write) {
+		printf("The volume had version 5, without errors, and its "
+		    "header can be written again.\nWith the undo file, "
+		    "\"fsck_advfs -R\" is the better way: it goes back to "
+		    "version 4.\nIf the volume was in use with version 4 "
+		    "after an upgrade that was given up, this\nbrings back the "
+		    "day of that upgrade, and all changes since then are "
+		    "lost.  Then copy\nthe volume first, and try "
+		    "\"fsck_advfs -S\".\n");
+		return EX_CLEAN;
+	}
+	if (rc == ADVFS_E_OK) {
+		printf("The volume has version 5, and its upgrade is "
+		    "finished.\n");
+		return EX_FIXED;
+	}
+	if (state == ADVFS_RESTORE_NOTHING)
+		printf("The volume was not changed%s.\n",
+		    rc == ADVFS_E_CORRUPT ? "" : rc == ADVFS_E_NOMEM ?
+		    ": there is not enough memory" :
+		    ": not everything could be opened and read");
+	else if (state == ADVFS_RESTORE_UNSURE)
+		printf("The header could not be written.  Do the same "
+		    "again.\n");
+	else
+		printf("The volume has version 5, but the upgrade has not "
+		    "finished.  Run \"fsck_advfs -p\".\n");
+	return EX_OPER;
+}
+
+/* A copy of the header of an upgrade that was given up.  Nobody may take it for
+ * the header later. */
+static int
+forget_upgrade(advfs_dom_t *dom, int ret)
+{
+	bool any = false;
+	uint32_t i;
+	int rc;
+
+	for (i = 0; i < dom->nvol; i++) {
+		rc = advfs_upgrade_forget(dom->vol[i].fd, dom->vol[i].path,
+		    &any);
+		if (rc != ADVFS_E_OK) {
+			printf("%s: what is left of an upgrade to version 5 "
+			    "could not be cleared\n", dom->vol[i].path);
+			return EX_OPER;
+		}
+		if (any) {
+			printf("%s: what was left of an upgrade to version 5 "
+			    "was cleared\n", dom->vol[i].path);
+			ret = EX_FIXED;
+		}
+	}
+	return ret;
+}
+
 /* Only a trial: nothing is written */
 static int
 try_upgrade(advfs_dom_t *dom, uint64_t log_size, bool verbose)
@@ -703,6 +772,7 @@ main(int argc, char *argv[])
 	const char **file;
 	uint64_t log_size = 0;
 	bool verbose = false, strict = false, up = false, ok = true;
+	bool end = false;
 	const advfs_volume_t *v;
 	advfs_dom_t dom;
 	int i, k, rc, flags, ret, nmode = 0;
@@ -720,6 +790,8 @@ main(int argc, char *argv[])
 			strict = true;
 		} else if (strcmp(a, "--upgrade") == 0) {
 			up = true;
+		} else if (strcmp(a, "--finish-upgrade") == 0) {
+			end = true;
 		} else if (strcmp(a, "-S") == 0 || strcmp(a, "-U") == 0 ||
 		    strcmp(a, "-R") == 0 || strcmp(a, "-l") == 0) {
 			file = a[1] == 'S' ? &salvage : a[1] == 'U' ? &undo :
@@ -737,6 +809,9 @@ main(int argc, char *argv[])
 	if (i >= argc || (salvage != NULL && mode != M_CHECK))
 		return usage();
 	if (up && (salvage != NULL || strict || mode != M_CHECK))
+		return usage();
+	if (end && (up || strict || undo != NULL || back != NULL ||
+	    salvage != NULL || mode != M_CHECK || argc - i != 1))
 		return usage();
 	if (up && nmode == 0) {
 		fprintf(stderr, "fsck_advfs: --upgrade is only a trial, "
@@ -764,6 +839,8 @@ main(int argc, char *argv[])
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (back != NULL)
 		return go_back(argv[i], back);
+	if (end)
+		return finish_upgrade(argv[i], nmode == 0);
 	flags = mode != M_CHECK || undo != NULL ? ADVFS_DOM_RW :
 	    salvage != NULL ? ADVFS_DOM_TRU64 : 0;
 	rc = advfs_dom_open(&dom, &argv[i], argc - i, flags | ADVFS_DOM_NEWER);
@@ -813,6 +890,8 @@ main(int argc, char *argv[])
 		ret = upgrade(&dom, undo, log_size, verbose);
 	} else {
 		ret = run(&dom, mode, verbose, strict);
+		if (mode != M_CHECK && (ret == EX_CLEAN || ret == EX_FIXED))
+			ret = forget_upgrade(&dom, ret);
 	}
 	advfs_dom_close(&dom);
 	return ret;
