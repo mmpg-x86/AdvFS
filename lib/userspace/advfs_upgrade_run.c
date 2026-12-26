@@ -374,6 +374,7 @@ finish(struct run *r)
 	static const uint8_t zero[ADVFS_PGSZ];
 	const uint64_t at = MSFS_MAGIC_OFFSET / SECTOR * SECTOR;
 	uint8_t sector[SECTOR];
+	uint32_t id;
 	int rc;
 
 	rc = put_only(r, (uint64_t)ADVFS_UPGRADE_FIRST * ADVFS_PGSZ, zero,
@@ -385,7 +386,14 @@ finish(struct run *r)
 	/* While this is there, the upgrade is not finished: so it goes last */
 	memcpy(sector, r->undo.head.sb + at, sizeof(sector));
 	memset(sector + MSFS_MAGIC_OFFSET - at, 0, sizeof(uint32_t));
-	return put_only(r, ADVFS5_HDR_POS + at, sector, sizeof(sector));
+	rc = put_only(r, ADVFS5_HDR_POS + at, sector, sizeof(sector));
+	if (rc == ADVFS_E_OK)
+		rc = advfs_upgrade_disk_read(&r->disk, ADVFS5_HDR_POS,
+		    ADVFS_UPGRADE_BLK);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	memcpy(&id, r->disk.mem + MSFS_MAGIC_OFFSET, sizeof(id));
+	return id == 0 ? ADVFS_E_OK : ADVFS_E_IO;
 }
 
 /* The volume as everybody finds it now */
