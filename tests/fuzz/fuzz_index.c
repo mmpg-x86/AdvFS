@@ -302,6 +302,61 @@ tall(struct state *s, uint32_t height)
 	}
 }
 
+/* A root with two leaves loses one of them, and the other one becomes the root. Only
+ * then somebody looks at that one, and it can be wrong. */
+static void
+one_child(struct state *s, uint8_t how)
+{
+	const uint64_t key = 7ULL << ADVFS5_INDEX_POS_BITS;
+	uint8_t *blk[3];
+	uint64_t addr[3];
+	uint32_t i, k;
+
+	pool_begin(&s->pool);
+	for (i = 0; i < 3; i++) {
+		advfs5_tree_t *t;
+		advfs5_extent_t *e;
+
+		blk[i] = pool_alloc(&s->pool, &addr[i]);
+		t = (advfs5_tree_t *)(blk[i] + sizeof(advfs5_blk_t));
+		e = (advfs5_extent_t *)(t + 1);
+		t->type = ADVFS_W16(ADVFS5_TREE_NAMES);
+		t->version = ADVFS5_TREE_VERSION;
+		t->count = ADVFS_W32(i == 2 ? 2 : 1);
+		t->level = i == 2;
+		for (k = 0; k < (i == 2 ? 2U : 1U); k++) {
+			e[k].off = ADVFS_W64((i == 2 ? k : i + 1) * key);
+			e[k].at = ADVFS_W64(i == 2 ? addr[k] : 5);
+		}
+		if (i == 1 && how == 1) {
+			/* Not a leaf */
+			t->level = 1;
+			e[0].off = 0;
+			e[0].at = ADVFS_W64(addr[0]);
+		} else if (i == 1 && how == 2) {
+			/* A piece of a file */
+			t->type = ADVFS_W16(ADVFS5_TREE_EXTENTS);
+			t->first = e[0].off;
+			t->end = ADVFS_W64(2 * key + 1);
+			e[0].at = ADVFS_W64(advfs5_addr(1, 5000));
+		} else if (i == 2 && how == 3) {
+			/* The one that goes away */
+			e[1].at = e[0].at;
+		}
+	}
+	((advfs5_extent_t *)(blk[2] + sizeof(advfs5_blk_t) +
+	    sizeof(advfs5_tree_t)))[1].off = ADVFS_W64(2 * key);
+	s->ix.root = addr[2];
+	s->ix.height = 2;
+	s->ix.count = 2;
+	pool_end(&s->pool, true);
+	pool_begin(&s->pool);
+	FUZZ_CHECK(advfs5_index_remove(&s->ix, &s->io, 7, 5) ==
+	    (how ? ADVFS5_MAP_DAMAGED : ADVFS5_MAP_OK));
+	FUZZ_CHECK(how || (s->ix.root == addr[1] && s->ix.height == 1 &&
+	    s->ix.count == 1 && pool_used(&s->pool) == 1));
+}
+
 int
 LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
@@ -319,6 +374,12 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	s->io.alloc = pool_alloc;
 	s->io.free = pool_free;
 	s->io.look = pool_look;
+	if (max >= 0xEC && max < 0xF0) {
+		one_child(s, max & 3);
+		pool_done(&s->pool);
+		free(s);
+		return 0;
+	}
 	if (max >= 0xF0)
 		tall(s, ADVFS5_INDEX_MAX_HEIGHT - max % 3);
 	pool_begin(&s->pool);

@@ -796,6 +796,21 @@ limits(void)
 	}
 }
 
+/* A root of an index that loses one of its two leaves, and three wrong ones */
+static void
+one_child(void)
+{
+	uint8_t data[1];
+	char name[32];
+	uint32_t k;
+
+	for (k = 0; k < 4; k++) {
+		data[0] = (uint8_t)(0xEC + k);
+		(void)snprintf(name, sizeof(name), "one-child-%u", k);
+		save("index", name, data, 1, data, 0);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -819,6 +834,7 @@ main(int argc, char **argv)
 	trees();
 	numbers("map", 1024, 4);
 	numbers("index", 1024, 4);
+	one_child();
 	numbers("log", 512, 16);
 	limits();
 	numbers("newvol", 24, 4);

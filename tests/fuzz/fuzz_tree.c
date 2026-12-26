@@ -305,7 +305,7 @@ names(const uint8_t *blk, const advfs5_tree_t *t, uint64_t key)
 	struct advfs5_tree_want want = { t->level, 0, ~0ULL };
 	const advfs5_extent_t *e = (const advfs5_extent_t *)(t + 1);
 	uint32_t i = slow_find(e, ADVFS_R32(t->count), key);
-	uint64_t at = 0;
+	uint64_t at = 0, first, last;
 
 	FUZZ_CHECK(t->first == 0 && t->end == 0 && t->right == 0);
 	/* Never a block of a file */
@@ -321,6 +321,27 @@ names(const uint8_t *blk, const advfs5_tree_t *t, uint64_t key)
 	} else {
 		FUZZ_CHECK(at == (ADVFS_R64(e[i].off) == key ?
 		    ADVFS_R64(e[i].at) : ~0ULL));
+	}
+
+	/* The range that the parent gives, just at the first and the last key. The
+	 * first one of an inner block is always 0, and says nothing. */
+	i = ADVFS_R32(t->count);
+	if (t->level && i == 1)
+		return;
+	first = ADVFS_R64(e[t->level ? 1 : 0].off);
+	last = ADVFS_R64(e[i - 1].off);
+	for (i = first ? 0 : 1; i < 3; i++) {
+		want.level = t->level;
+		want.first = first + i - 1;
+		want.end = ~0ULL;
+		FUZZ_CHECK(advfs5_index_step(blk, key, &want, &at) ==
+		    (t->level ? i < 1 : i < 2));
+	}
+	for (i = last ? 0 : 1; i < 3; i++) {
+		want.level = t->level;
+		want.first = 0;
+		want.end = last + i - 1;
+		FUZZ_CHECK(advfs5_index_step(blk, key, &want, &at) == (i > 1));
 	}
 }
 
