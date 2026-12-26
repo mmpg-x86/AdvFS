@@ -1094,6 +1094,56 @@ static void punch_done(void *arg)
 	set_blks(a->inode, a->blks);
 }
 
+/*
+ * What a map has at its end can be nothing but holes, and what is behind the end is
+ * a hole too. So take them away. Without this a tree would stay as large as it
+ * was, also when the file has no block with data any more.
+ */
+static int last_holes_txn(struct v5_txn *t, void *arg)
+{
+	struct punch *a = arg;
+	struct inode *inode = a->inode;
+	struct v5_inode *vi = V5_I(inode);
+	const struct advfs5_cell_owner owner = file_owner(inode);
+	struct txn_map *m;
+	struct advfs5_extent x;
+	advfs5_file_t *f;
+	int64_t blks;
+
+	a->blks = inode->i_blocks >> (V5_SB(inode->i_sb)->blk_bits -
+	    SECTOR_SHIFT);
+	if (!vi->map.height)
+		return 0;
+	m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
+	if (!m || !advfs_v5_map_last(m, &x))
+		return -EIO;
+	if (!x.len || x.vd)
+		return advfs_v5_txn_map_forget(m);
+	do {
+		if (advfs_v5_map_cut(m, x.off, &x) ||
+		    !advfs_v5_map_last(m, &x))
+			return -EIO;
+	} while (x.len && !x.vd && !advfs_v5_txn_half_full(t));
+	blks = advfs_v5_map_done(m, 0);
+	f = advfs_v5_txn_file(t, inode);
+	if (!f)
+		return -EIO;
+	a->blks = ADVFS_R64(f->blks);
+	return advfs_v5_txn_count(t, inode, 0, blks);
+}
+
+/* Is there anything to do for it? This needs no transaction. */
+static bool last_is_hole(struct inode *inode)
+{
+	struct v5_map *map = &V5_I(inode)->map;
+	struct advfs5_extent x;
+
+	/* Behind the end is one hole */
+	return READ_ONCE(map->height) &&
+	    !advfs_v5_lookup(inode->i_sb, map, ~0ULL - 1, &x) && x.off &&
+	    !advfs_v5_lookup(inode->i_sb, map, x.off - 1, &x) && !x.vd;
+}
+
 static int v5_punch_blks(struct punch *a)
 {
 	int err = 0;
@@ -1101,6 +1151,12 @@ static int v5_punch_blks(struct punch *a)
 	while (!err && a->off < a->end) {
 		err = advfs_v5_run(a->inode->i_sb, punch_txn, punch_done, a);
 		a->off = a->next;
+		cond_resched();
+	}
+	while (!err && !a->keep && last_is_hole(a->inode)) {
+		if (!a->always && fatal_signal_pending(current))
+			return -EINTR;
+		err = advfs_v5_run(a->inode->i_sb, last_holes_txn, punch_done, a);
 		cond_resched();
 	}
 	return err;
