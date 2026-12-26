@@ -21,6 +21,7 @@
 
 #include "advfs/advfs_errno.h"
 #include "advfs/ods5_file.h"
+#include "advfs/ods5_log.h"
 #include "advfs/ods_endian.h"
 #include "advfs5_blk.h"
 #include "advfs5_cell.h"
@@ -1078,6 +1079,15 @@ leaf_twice(void)
 	half(new + B_TREE);
 	leaf(B_FREE, 0, 3, advfs5_addr(1, new + B_LEAF2));
 	set_bits(new + B_FREE, 1, true, 0);
+}
+
+/* The same, but nobody uses it any more */
+static void
+leaf_freed(void)
+{
+	half(new + B_TREE);
+	leaf(B_FREE, 0, 3, advfs5_addr(1, new + B_LEAF2));
+	set_bits(new + B_LEAF, 1, true, ADVFS5_AREA_TREES);
 }
 
 /* The tree gets three levels: two blocks above two leaves each */
@@ -4033,7 +4043,7 @@ trees(void)
 		{ tree_half, true }, { tree_old, true }, { tree_none, true },
 		{ tree_next, true },
 		{ tree_count, true }, { tree_count_low, true },
-		{ leaf_twice, false },
+		{ leaf_freed, true }, { leaf_twice, false },
 	};
 	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
 	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);
@@ -5153,6 +5163,52 @@ quotas(void)
 	free(bad);
 }
 
+/* The epoch of the log, in *seq the number of its newest segment, and in *end
+ * the page behind that */
+static uint64_t
+ring_numbers(uint64_t *seq, uint32_t *end)
+{
+	uint64_t epoch;
+	advfs5_jrnl_t j;
+	advfs5_dev_t v;
+
+	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK);
+	CHECK(advfs5_jrnl_load(&j, &v, 1) == ADVFS_E_OK);
+	CHECK(j.state == ADVFS5_LOG_OK);
+	epoch = j.scan.anchor.epoch;
+	*seq = j.scan.last.seq;
+	*end = j.scan.last.pos + j.scan.last.pages;
+	advfs5_jrnl_free(&j);
+	advfs5_vol_close(&v);
+	return epoch;
+}
+
+/* A good page at page pos of the ring with these numbers.  It is of this
+ * filesystem, or of another one. */
+static void
+old_page(uint32_t pos, uint64_t epoch, uint64_t seq, bool ours)
+{
+	const uint64_t pages = (ADVFS_R64(hdr.log_blk_cnt) * bs -
+	    2U * ADVFS_R32(hdr.align_size)) / ADVFS5_LOG_PGSZ;
+	union {
+		advfs5_logpg_t	 p;
+		uint8_t		 b[ADVFS5_LOG_PGSZ];
+	} pg;
+
+	memset(&pg, 0, sizeof(pg));
+	pg.p.magic = ADVFS_W32(ADVFS5_LOGPG_MAGIC);
+	memcpy(pg.p.meta_uuid, hdr.meta_uuid, sizeof(pg.p.meta_uuid));
+	pg.p.meta_uuid[3] ^= ours ? 0 : 1U;
+	pg.p.epoch = ADVFS_W64(epoch);
+	pg.p.seq = ADVFS_W64(seq);
+	pg.p.index = ADVFS_W32(1);
+	pg.p.pages = ADVFS_W32(2);
+	pg.p.crc32c = ADVFS_W32(advfs5_crc32c_hole(&pg, sizeof(pg),
+	    offsetof(advfs5_logpg_t, crc32c)));
+	CHECK(pwrite(fd, &pg, sizeof(pg), ring() + (off_t)(pos % pages *
+	    sizeof(pg))) == (ssize_t)sizeof(pg));
+}
+
 static void
 lost_log(void)
 {
@@ -5163,8 +5219,8 @@ lost_log(void)
 	advfs5_cell_t *c;
 	advfs5_file_t *f;
 	char cmd[1024];
-	uint64_t far;
-	uint32_t i;
+	uint64_t far, top, epoch;
+	uint32_t i, end;
 	int rc;
 
 	CHECK(bad != NULL);
@@ -5411,6 +5467,25 @@ lost_log(void)
 	CHECK(memcmp(on_disk(), "newer", 5) == 0);
 	log_tiny("hello");
 	FSCK("-p", 0, "CLEAN\n");
+	/* Old pages, anywhere on the ring.  What the new log writes later comes
+	 * to them, so all of its numbers are higher.  A page of another
+	 * filesystem does not count. */
+	for (i = 0; i < 4U; i++) {
+		log_tiny("HELLO");
+		epoch = ring_numbers(&top, &end) + 1000U;
+		/* Not in the next segment, which could be a part of the log */
+		old_page(end + (i % 2U != 0 ? 300U : 70U), epoch, top + 5000U,
+		    true);
+		old_page(end + 80U, epoch + 100000U, top + 100000U, false);
+		spoil_log(i / 2U);
+		FSCK("-y", 1, "A new log was made.");
+		good(__LINE__);
+		CHECK(ring_numbers(&far, &end) == epoch + 1U && far > top + 5000U &&
+		    far < top + 100000U);
+		CHECK(memcmp(on_disk(), i < 2U ? "hello" : "HELLO", 5) == 0);
+		log_tiny("hello");
+		FSCK("-p", 0, "CLEAN\n");
+	}
 	free(bad);
 }
 
