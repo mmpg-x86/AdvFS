@@ -91,6 +91,9 @@ typedef struct advfs_map {
 	/* Something that can be read, but that the module does not write: an
 	 * entry can be damaged, and leave blocks out.  NULL: nothing */
 	const char	*odd;
+	/* The header of the record was damaged, and this is what is behind it:
+	 * the blocks can be those of another file */
+	bool		 guess;
 } advfs_map_t;
 
 struct advfs_ovl;
@@ -289,6 +292,15 @@ int  advfs_file_open(advfs_dom_t *dom, uint32_t num, advfs_file_t *f);
 /* The same without the tag directory, from the primary mcell */
 int  advfs_file_open_cell(advfs_dom_t *dom, const advfs_cell_ref_t *c,
     advfs_file_t *f);
+/* Whether an mcell without a usable extent map record has a map behind the
+ * damaged header of one */
+bool advfs_map_behind(const advfs_mcell_t *mc);
+/*
+ * Read an open file again if it has ADVFS_MAP_NOREC, as if that header was right.
+ * If that makes sense, f has the attributes and the map, with map.guess set.
+ * Else f stays as it is.  Nothing is changed in dom.
+ */
+void advfs_file_guess(advfs_dom_t *dom, advfs_file_t *f);
 void advfs_file_close(advfs_file_t *f);
 /* Read a page of a file, zeros for a hole */
 int  advfs_file_page(advfs_dom_t *dom, const advfs_file_t *f, uint32_t page,

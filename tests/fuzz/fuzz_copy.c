@@ -20,6 +20,7 @@
  *   the messages.
  * - A damaged volume never gives rights: no set-id bits from -S, and from
  *   advfs-migrate only with the owner that the file had.
+ * - A file whose map can be that of another file belongs to who makes the copy.
  * - advfs-migrate finds a wrong byte in its copy, and a volume that was not given.
  * - Everything is made in the target directory, through directories that are open.
  *   So all calls that make or change something by name go through this program
@@ -640,8 +641,9 @@ want_file(uint32_t set, const char *path, const advfs_src_t *src,
 	} else if (f->has_attr && f->attr.nlink > 1) {
 		want_add(NAMES, set, tag, f->attr.nlink, path);
 	}
-	/* Those of the target belong to who has made it */
-	if (path[0] != '\0' &&
+	/* Those of the target belong to who has made it, and a file that can
+	 * have the contents of another one gets none */
+	if (path[0] != '\0' && !(f->map.guess && S_ISREG(f->attr.mode)) &&
 	    src->op->props(src, f, &p) == ADVFS_E_OK) {
 		for (i = n = 0; i < p.nprop; i++)
 			n += p.prop[i].bad != NULL;
@@ -874,6 +876,9 @@ compare(const struct snap *s, int rc, bool migrate)
 		c = copy_find(path);
 		if (c != NULL)
 			c->used = true;
+		if (c != NULL && o->guess && (rc == 0 ||
+		    c->st.st_uid != geteuid() || (c->st.st_mode & 07077) != 0))
+			WRONG(o, "others can read it");
 		/* It was said that something is wrong with this one */
 		if (rc != 0 && o->tag / 8 < sizeof(told) &&
 		    told[o->tag / 8] >> o->tag % 8 & 1)

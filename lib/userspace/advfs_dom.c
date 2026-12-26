@@ -1810,6 +1810,72 @@ advfs_file_close(advfs_file_t *f)
 	advfs_map_free(&f->map);
 }
 
+bool
+advfs_map_behind(const advfs_mcell_t *mc)
+{
+	advfs_mcell_rec_t map;
+	advfs_extent_rec_t xr;
+	uint32_t n;
+
+	memcpy(&map, mc->bsMR0, sizeof(map));
+	memcpy(&xr, mc->bsMR0 + sizeof(map), sizeof(xr));
+	n = ADVFS_R16(xr.firstXtnt.xCnt);
+	return (map.type != ADVFS_BSR_XTNTS ||
+	    map.bCnt != sizeof(map) + sizeof(xr)) &&
+	    ADVFS_R32(xr.blksPerPage) == ADVFS_PGSZ_IN_BLKS &&
+	    n > 0 && n <= ADVFS_BMT_XTNTS;
+}
+
+/* Whether the first page is that of this directory, and not of another one */
+static bool
+is_own_dir(advfs_dom_t *dom, const advfs_file_t *f)
+{
+	uint8_t page[ADVFS_PGSZ];
+	advfs_dirent_t de;
+
+	return advfs_file_page(dom, f, 0, page) == ADVFS_E_OK &&
+	    advfs_dirent_decode(page, 0, &de) == 1 &&
+	    strcmp(de.name, ".") == 0 && de.tag.num == f->tag.num &&
+	    de.tag.seq == f->tag.seq;
+}
+
+void
+advfs_file_guess(advfs_dom_t *dom, advfs_file_t *f)
+{
+	advfs_mcell_rec_t map;
+	advfs_bmt_page_t pg;
+	advfs_file_t g;
+	uint32_t type;
+
+	if (f->map.err != ADVFS_MAP_NOREC || !advfs_map_behind(&f->mc) ||
+	    dom->savepoint || advfs_rsv_read(dom, f->cell.vd, ADVFS_RSV_BMT,
+	    f->cell.page, &pg) != ADVFS_E_OK)
+		return;
+	memset(&map, 0, sizeof(map));
+	map.type = ADVFS_BSR_XTNTS;
+	map.bCnt = sizeof(map) + sizeof(advfs_extent_rec_t);
+	memcpy(pg.bsMCA[f->cell.cell].bsMR0, &map, sizeof(map));
+
+	memset(&g, 0, sizeof(g));
+	g.tag = f->tag;
+	g.cell = f->cell;
+	advfs_dom_save(dom);
+	if (advfs_rsv_write(dom, f->cell.vd, ADVFS_RSV_BMT, f->cell.page,
+	    &pg) == ADVFS_E_OK && file_load(dom, &g) == ADVFS_E_OK &&
+	    g.has_attr && g.map.err != ADVFS_MAP_NOREC) {
+		type = g.attr.mode & S_IFMT;
+		g.map.guess = type == S_IFREG ||
+		    (type == S_IFDIR && is_own_dir(dom, &g));
+	}
+	advfs_dom_undo(dom);
+	if (g.map.guess) {
+		advfs_file_close(f);
+		*f = g;
+	} else {
+		advfs_file_close(&g);
+	}
+}
+
 int
 advfs_file_page(advfs_dom_t *dom, const advfs_file_t *f, uint32_t page,
     void *buf)

@@ -527,6 +527,25 @@ copy_mode(struct sv *sv, const advfs_file_t *f, int fd, const char *name)
 	return mode & keep;
 }
 
+/* The times of fd, or of name in dfd if fd is -1 */
+static void
+set_times(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
+    const char *name)
+{
+	struct timespec ts[2];
+	int rc;
+
+	ts[0].tv_sec = (time_t)f->attr.atime;
+	ts[0].tv_nsec = f->attr.atime_ns;
+	ts[1].tv_sec = (time_t)f->attr.mtime;
+	ts[1].tv_nsec = f->attr.mtime_ns;
+	rc = fd >= 0 ? futimens(fd, ts) :
+	    utimensat(dfd, name, ts, AT_SYMLINK_NOFOLLOW);
+	if (rc != 0)
+		bad(sv, name, f->tag.num, "times not set: %s",
+		    strerror(errno));
+}
+
 /*
  * Set the mode and the times of fd, or the times of name in dfd if fd is -1.
  * The mode is only set by descriptor: a name could be a symlink by now.
@@ -535,7 +554,6 @@ static void
 set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
     const char *name)
 {
-	struct timespec ts[2];
 	mode_t mode = 0;
 	int rc = 0;
 
@@ -552,15 +570,7 @@ set_attr(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 	else if (rc != 0)
 		bad(sv, name, f->tag.num, "mode not set: %s",
 		    strerror(errno));
-	ts[0].tv_sec = (time_t)f->attr.atime;
-	ts[0].tv_nsec = f->attr.atime_ns;
-	ts[1].tv_sec = (time_t)f->attr.mtime;
-	ts[1].tv_nsec = f->attr.mtime_ns;
-	rc = fd >= 0 ? futimens(fd, ts) :
-	    utimensat(dfd, name, ts, AT_SYMLINK_NOFOLLOW);
-	if (rc != 0)
-		bad(sv, name, f->tag.num, "times not set: %s",
-		    strerror(errno));
+	set_times(sv, f, fd, dfd, name);
 }
 
 bool
@@ -680,6 +690,18 @@ static void
 copy_meta(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
     const char *name)
 {
+	/* If these are the contents of another file, nobody but the one who
+	 * makes the copy may see them.  A directory is known by its ".". */
+	if (f->map.guess && (f->attr.mode & S_IFMT) == S_IFREG) {
+		bad(sv, name, f->tag.num, "the header of its extent map is "
+		    "damaged, so it can have the contents of another file: "
+		    "only you can read the copy, and it has no extended "
+		    "attributes and flags (it had mode %o, owner %u and "
+		    "group %u)", f->attr.mode & 07777U, f->attr.uid,
+		    f->attr.gid);
+		set_times(sv, f, fd, dfd, name);
+		return;
+	}
 	sv->priv = false;
 	/* First: this takes away file capabilities and set-id bits */
 	set_owner(sv, f, fd, dfd, name);
@@ -710,6 +732,8 @@ finish_dirs(struct sv *sv)
 			bad(sv, d->name, 0, "attributes not set");
 			continue;
 		}
+		if (!f.has_attr && f.map.err == ADVFS_MAP_NOREC)
+			bad(sv, d->name, f.tag.num, "attributes not set");
 		fd = dir_open(sv, i);
 		if (fd < 0) {
 			bad(sv, d->name, f.tag.num, "attributes not set: %s",
@@ -733,6 +757,9 @@ copy_names(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	if (f->map.err != ADVFS_MAP_OK)
 		bad(sv, name, f->tag.num, "%s: names can be missing",
 		    f->map.why);
+	if (f->map.guess)
+		bad(sv, name, f->tag.num, "the header of its extent map is "
+		    "damaged: names can be missing");
 	if (tag_bit(sv, sv->gap, f->tag.num, false))
 		bad(sv, name, f->tag.num, "its extent map leaves out a part: "
 		    "names can be missing");
@@ -1481,14 +1508,23 @@ report(const advfs_copy_sum_t *sum, int rc, FILE *log)
 static int
 own_open(const advfs_src_t *src, uint32_t num, advfs_file_t *f)
 {
-	return advfs_file_open(src->dom, num, f);
+	int rc = advfs_file_open(src->dom, num, f);
+
+	/* Without a map there would be nothing to copy */
+	if (rc == ADVFS_E_OK)
+		advfs_file_guess(src->dom, f);
+	return rc;
 }
 
 static int
 own_open_cell(const advfs_src_t *src, const advfs_cell_ref_t *c,
     advfs_file_t *f)
 {
-	return advfs_file_open_cell(src->dom, c, f);
+	int rc = advfs_file_open_cell(src->dom, c, f);
+
+	if (rc == ADVFS_E_OK)
+		advfs_file_guess(src->dom, f);
+	return rc;
 }
 
 static int

@@ -725,6 +725,9 @@ check_map(struct cm *cm, const advfs_file_t *f, const char *name)
 {
 	if (f->map.err != ADVFS_MAP_OK)
 		unknown(cm, name, "the file %s on the volume", f->map.why);
+	if (f->map.guess)
+		unknown(cm, name, "the header of its extent map is damaged on "
+		    "the volume");
 	if (cm->ngap > 0 && bsearch(&f->tag.num, cm->gap, cm->ngap,
 	    sizeof(*cm->gap), tag_cmp) != NULL)
 		unknown(cm, name, "its extent map on the volume leaves out a "
@@ -762,8 +765,11 @@ compare_file(struct cm *cm, const advfs_file_t *f, int dfd,
 	if (type != S_IFDIR && same_file(cm, f, st, name))
 		return;
 	cm->nfiles += type != S_IFDIR;
-	compare_attr(cm, &f->attr, st, name);
-	compare_props(cm, f, dfd, name);
+	/* The copy did not get them then */
+	if (!f->map.guess || type == S_IFDIR) {
+		compare_attr(cm, &f->attr, st, name);
+		compare_props(cm, f, dfd, name);
+	}
 	check_map(cm, f, name);
 	if (type == S_IFREG) {
 		compare_regular(cm, f, dfd, st, name);

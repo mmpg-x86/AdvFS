@@ -3449,23 +3449,14 @@ static bool
 check_map_rec(struct ck *ck, advfs_file_t *f)
 {
 	const uint32_t num = f->tag.num;
-	advfs_mcell_rec_t map;
 	advfs_extent_rec_t xr;
 	advfs_file_t g;
 	bool sure = false, same, unsure;
-	uint32_t n;
 	int rc;
 
-	if (f->map.err != ADVFS_MAP_NOREC)
+	if (f->map.err != ADVFS_MAP_NOREC || !advfs_map_behind(&f->mc))
 		return false;
-	memcpy(&map, f->mc.bsMR0, sizeof(map));
-	memcpy(&xr, f->mc.bsMR0 + sizeof(map), sizeof(xr));
-	n = ADVFS_R16(xr.firstXtnt.xCnt);
-	if ((map.type == ADVFS_BSR_XTNTS &&
-	    map.bCnt == sizeof(map) + sizeof(xr)) ||
-	    ADVFS_R32(xr.blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
-	    n == 0 || n > ADVFS_BMT_XTNTS)
-		return false;
+	memcpy(&xr, f->mc.bsMR0 + sizeof(advfs_mcell_rec_t), sizeof(xr));
 	if (!map_owners(ck)) {
 		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
 		    "has a damaged header, and it is not known whether other "

@@ -3052,7 +3052,7 @@ test_lost_tags(void)
 enum loss { L_NONE, L_LINK_CUT, L_LINK_GONE, L_TYPE_FILE, L_TYPE_DIR, L_ENTRY,
     L_DIR_MAP, L_FILE_MAP, L_FILE_GONE, L_BOTH_GONE, L_NAME, L_PROP, L_ACL,
     L_SIZE, L_SPECIAL, L_SET_ID, L_LINKS, L_FLAGS, L_SPECIAL_LOST,
-    L_LINK_LOST, NLOSS };
+    L_LINK_LOST, L_FILE_HDR, L_DIR_HDR, NLOSS };
 
 static int
 lose(advfs_dom_t *dom, enum loss what)
@@ -3072,7 +3072,8 @@ lose(advfs_dom_t *dom, enum loss what)
 	/* Cells 0 to 4: a file, a link, a directory with a file, a FIFO */
 	if (what == L_LINK_CUT || what == L_LINK_GONE || what == L_LINK_LOST)
 		cell = 1;
-	else if (what == L_TYPE_DIR || what == L_DIR_MAP)
+	else if (what == L_TYPE_DIR || what == L_DIR_MAP ||
+	    what == L_DIR_HDR)
 		cell = 2;
 	else if (what == L_SPECIAL || what == L_SPECIAL_LOST)
 		cell = 4;
@@ -3101,6 +3102,10 @@ lose(advfs_dom_t *dom, enum loss what)
 		/* It goes on in an mcell that is not there */
 		xr->chainVdIndex = ADVFS_W32(1);
 		xr->chainMCId.page = 0x7ffffffU;
+		break;
+	case L_FILE_HDR:
+	case L_DIR_HDR:
+		memset(mc->bsMR0, 0xa5, sizeof(advfs_mcell_rec_t));
 		break;
 	case L_SIZE:
 		st->advfs_st_size = -1;
@@ -3214,6 +3219,12 @@ test_losses(void)
 		    "(tag 14): special file left out" },
 		[L_LINK_LOST] = { "\"#11\" (tag 11): its name is lost",
 		    "(tag 11): the target of the link is lost" },
+		/* The contents can be read, but not by others */
+		[L_FILE_HDR] = { "\"file\" (tag 10): the header of its extent "
+		    "map is damaged, so it can have the contents of another "
+		    "file: only you", "mode 640" },
+		[L_DIR_HDR] = { "\"dir\" (tag 12): the header of its extent "
+		    "map is damaged: names can be missing", NULL },
 	};
 	advfs_dom_t dom;
 	advfs_bmt_page_t pg;
@@ -3272,12 +3283,27 @@ test_losses(void)
 		if (st != (i == L_NONE || i == L_SET_ID ? 0 : 4) ||
 		    (msg[i][0] != NULL && strstr(out, msg[i][0]) == NULL) ||
 		    (msg[i][1] != NULL && strstr(out, msg[i][1]) == NULL) ||
-		    (i >= L_SPECIAL_LOST &&
+		    ((i == L_SPECIAL_LOST || i == L_LINK_LOST) &&
 		    strstr(out, "the copy is in") != NULL)) {
 			printf("FAIL: loss %u: exit code %d\n%s\n", i, st,
 			    out);
 			nfail++;
 		}
+		if (i != L_FILE_HDR && i != L_DIR_HDR)
+			continue;
+		snprintf(cmd, sizeof(cmd), "cd loss%u && test \"$(cat file "
+		    "dir/inner)\" = \"$(printf 'file\\ninner')\" && "
+		    "ls -l file | grep -q '^-rw%s'", i,
+		    i == L_FILE_HDR ? "-------" : "-r-----");
+		CHECK(sh(cmd) == 0);
+		/* advfs-migrate does the same, and its comparison says so */
+		snprintf(cmd, sizeof(cmd), "mkdir two%u && "
+		    "$(dirname %s)/../advfs-migrate/advfs-migrate "
+		    "-a m.img two%u", i, FSCK_PATH, i);
+		CHECK(sh(cmd) == 4);
+		CHECK(strstr(out, "map is damaged on the volume") != NULL &&
+		    strstr(out, "/file: mode") == NULL &&
+		    strstr(out, "/dir: mode") == NULL);
 	}
 }
 

@@ -327,6 +327,7 @@ struct one {
 	uint32_t	data, props;	/* only size and contents, and only
 					 * extended attributes */
 	bool		open, has_attr;
+	bool		guess;		/* the map can be that of another file */
 	bool		moved;		/* its directory is lost */
 	advfs_attr_t	attr;
 	uint32_t	shares;		/* the tag of one with the same block */
@@ -525,6 +526,13 @@ snap_name(const advfs_dirent_t *de, void *arg)
 	if (s->src->op->open(s->src, de->tag.num, &f) == ADVFS_E_OK) {
 		advfs_props_t p;
 
+		/* Only a copy uses these */
+		if (f.map.guess && !want_data) {
+			advfs_file_close(&f);
+			CHECK(advfs_file_open(s->src->dom, de->tag.num, &f) ==
+			    ADVFS_E_OK);
+		}
+		o->guess = f.map.guess && S_ISREG(f.attr.mode);
 		learn = was && !S_ISREG(f.attr.mode);
 		o->dir = S_ISDIR(f.attr.mode);
 		o->sum = file_sum(s, &f, &o->ok);
