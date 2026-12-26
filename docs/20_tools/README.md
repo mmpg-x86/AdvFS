@@ -237,6 +237,11 @@ which are made anew for each run.  `test_fsck` checks the exit status of
 `fsck_advfs` and what `-S` copies.  See
 [tests/images/README.md](../../tests/images/README.md).
 
+`test_upgrade` and `test_upgrade_plan` test what forbids an upgrade to version 5
+and the plan of the new metadata.  `test_upgrade_plan` also uses volumes that
+the module has filled.  See
+[tests/upgrade/README.md](../../tests/upgrade/README.md).
+
 ### Volumes in the Tru64 layout
 
 ```

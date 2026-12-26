@@ -1255,16 +1255,15 @@ repaired.  Names and values themselves are not checked.
 
 `fsck_advfs -n --upgrade volume` tells whether a volume of version 4, as
 `mkfs_advfs` makes it, has something that forbids an upgrade to [version
-5](#format-version-5).  It writes nothing.  The upgrade itself does not exist
-yet.
+5](#format-version-5), and whether the [free space](#free-space) is enough.  It
+writes nothing.  The upgrade itself does not exist yet.
 
 ```
 $ fsck_advfs -n --upgrade a.img
 1 file or directory
-Nothing on this volume forbids the upgrade to version 5.  Whether the free space is enough was not checked.
+The upgrade needs 2160 KiB of free space, and 61952 KiB are free
+Nothing on this volume forbids the upgrade to version 5.
 ```
-
-Free space is not checked yet.
 
 ### What is needed first
 
@@ -1343,6 +1342,41 @@ made by Tru64 UNIX; only "advfs-migrate", ...`.
 writing, so the new volume is not one of version 5.  It does not copy the
 extended attributes of a version 3 volume.
 
+### Free space
+
+If nothing else forbids the upgrade, `fsck_advfs` makes the whole plan of the
+new metadata, with the code that will write it.  So the space that is needed is
+not an estimate.  It is used for:
+
+- the log,
+- the records of the files, the folders, the table of files and the extent
+  trees,
+- the quota files,
+- the bitmap of the free space and its summary,
+- copies of the header and of the fixed cells.
+
+The contents of files stay where they are.  All new metadata goes into blocks
+that are free now.  The blocks of the old metadata do not count as free.
+
+The log has the size that [`mkfs_advfs -x v5`](mkfs_advfs.md#volumes-of-version-5)
+gives a volume of this size by default.  It needs a free area in one piece.
+
+`The upgrade needs <n> KiB of free space, and <n> KiB are free` is printed for
+every plan.
+
+If the space is not enough, one of these lines follows.  Then comes `This volume
+cannot be upgraded as it is.`, and the exit status is 8.
+
+| Message | What to do |
+|---------|------------|
+| `There is not enough free space: <n> KiB more are needed` | Delete files, or move them to another place.  Then check again. |
+| `The log needs <n> KiB in one piece, and the largest free area has <n> KiB` | The same.  This does not always leave a free area that is large enough. |
+| `There is not enough free space` | The same. |
+
+A device that is smaller than its volume is refused, too.  The check reports it
+first, as `volume 1 has <n> blocks, but <volume> only <n>`.  The plan has the
+message `The device is smaller than its volume` for it.
+
 ### Notes
 
 These do not forbid the upgrade.  The quota lines are printed for each of
@@ -1352,6 +1386,7 @@ read.
 | Message | Meaning |
 |---------|---------|
 | `<n> files and directories` | How many there are. |
+| `user <id> will have <n> KiB in <n> files, which is more than a limit` (or `group`) | With the blocks of version 5, this user or group is above a soft or hard limit.  To avoid it, delete or move files, or raise the limit, before the upgrade. |
 | `<n> of them will get another number, as version 5 uses those below 16 itself` | The root directory keeps its number. |
 | `file <n>: its owner made it immutable or append-only.  In version 5 only root can end that.` | The file has one of the two flags of its owner. |
 | `<n> of them have a time with a wrong part of a second, which is 0 for the kernel and will be 0` | |
@@ -1374,7 +1409,7 @@ a soft limit that is exceeded counts as a hard one.  0 is no time.
 | Code | Meaning |
 |------|---------|
 | 0 | Nothing on the volume forbids the upgrade. |
-| 8 | It cannot be upgraded as it is, or has version 5 already (`<volume> has version 5 already.`), or cannot be opened.  Also `Not known: not everything could be read.  The device may be failing, copy it first.` and `Not known: there is not enough memory.  Try it on a larger machine.` |
+| 8 | It cannot be upgraded as it is, also for lack of free space, or has version 5 already (`<volume> has version 5 already.`), or cannot be opened.  Also `Not known: not everything could be read.  The device may be failing, copy it first.` and `Not known: there is not enough memory.  Try it on a larger machine.` |
 | 16 | `--upgrade` without `-n`, or together with `-p`, `-y`, `-S` or `--strict`. |
 
 ## Copying files out
