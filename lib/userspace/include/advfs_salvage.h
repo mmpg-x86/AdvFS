@@ -7,6 +7,7 @@
 #ifndef _ADVFS_SALVAGE_H_
 #define _ADVFS_SALVAGE_H_
 
+#include <sys/resource.h>
 #include <sys/types.h>
 
 #include <stdio.h>
@@ -66,14 +67,39 @@ struct advfs_src {
 };
 
 /*
+ * Get src ready for a domain that is not from Tru64.  The journal is replayed
+ * in memory: the caller has to drop that with advfs_dom_discard() and
+ * advfs_dom_load().  Returns how many problems it has reported to log.
+ */
+uint32_t advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log);
+
+/*
+ * The copy is to replace the volume, and that can be trusted.  It also gets
+ * set-id bits, file capabilities, all other extended attributes, sockets and
+ * devices, and a directory of the caller gets the attributes of the root
+ * directory.  Most of this needs root; what is not possible is reported.
+ * Devices of Tru64 are never copied, as their numbers mean others here.
+ */
+#define ADVFS_COPY_ALL		0x1U
+
+/* Allow as many open files as a walk with one open directory for each level
+ * needs.  True: it has changed, and *was is the limit to set again. */
+bool advfs_raise_nofile(struct rlimit *was);
+/* Whether an extended attribute is copied with these flags */
+bool advfs_copy_prop(const char *name, uint32_t flags);
+/* The device that a copy gets.  False: none. */
+bool advfs_copy_dev(const advfs_src_t *src, uint32_t rdev, dev_t *dev);
+
+/*
  * Copy everything that can be read to a new directory, or an empty one of the
  * caller.  Files without a name, or with one in a directory that is lost, go
  * to lost+found there.
  *
  * Files and directories get the mode, times, ACLs and extended attributes that
  * they have on the volume, and for root also the owner; a directory of the
- * caller keeps its own.  Set-id bits and file capabilities are left out, as
- * the volume does not have to be from a system that is trusted here.
+ * caller keeps its own.  Without ADVFS_COPY_ALL in flags, set-id bits and file
+ * capabilities are left out, as the volume does not have to be from a system
+ * that is trusted here.
  *
  * The journal is replayed in memory for this, and all changes in memory are
  * dropped at the end; so there must be none before, and no savepoint.  The
@@ -81,7 +107,8 @@ struct advfs_src {
  * have other threads that depend on them.  ADVFS_E_CORRUPT:
  * something is missing or not complete, and has been reported to log.
  */
-int advfs_salvage(advfs_dom_t *dom, const char *dir, FILE *log);
+int advfs_salvage(advfs_dom_t *dom, const char *dir, uint32_t flags,
+    FILE *log);
 
 /*
  * Open the directory that files are copied to: a new one, or an empty one of

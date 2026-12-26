@@ -49,6 +49,7 @@ tests/unit/test_jrnl
 tests/unit/io_fault.so
 tests/unit/test_lib
 tests/unit/test_metadump
+tests/unit/test_compare
 tests/unit/test_regress_001
 tests/unit/test_salvage
 tests/unit/test_vrestore

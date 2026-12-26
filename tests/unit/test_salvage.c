@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,10 +148,17 @@ fill(void)
 	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
 }
 
-/* The size of the first file is 0 now, and its ACL cannot be read */
+/*
+ * The size of the first file is 0 now, and its ACL cannot be read.  With keep
+ * the ACL is good (rw-, r--, ---), but what comes behind it is lost.
+ */
 static void
-damage(void)
+damage(bool keep)
 {
+	static const uint8_t val[28] = { 2, 0, 0, 0,
+	    1, 0, 6, 0, 0xff, 0xff, 0xff, 0xff,
+	    4, 0, 4, 0, 0xff, 0xff, 0xff, 0xff,
+	    32, 0, 0, 0, 0xff, 0xff, 0xff, 0xff };
 	static const char name[] = "system.posix_acl_access";
 	advfs_bmt_page_t pg;
 	advfs_pl_head_t *h;
@@ -167,10 +175,39 @@ damage(void)
 	st->advfs_st_size = 0;
 	off = (uint32_t)((uint8_t *)(st + 1) - pg.bsMCA[0].bsMR0);
 	h = rec_add(&pg.bsMCA[0], &off, ADVFS_BSR_PROPLIST_HEAD,
-	    sizeof(*h) + sizeof(name));
+	    sizeof(*h) + sizeof(name) + (keep ? 32U : 0));
 	h->namelen = ADVFS_W32(sizeof(name));
-	h->valuelen = ADVFS_W32(28);		/* and there is no room */
+	h->valuelen = ADVFS_W32(sizeof(val));	/* maybe there is no room */
 	memcpy(h->buffer, name, sizeof(name));
+	if (keep) {
+		memcpy(h->buffer + sizeof(name), val, sizeof(val));
+		pg.bsMCA[0].nextMCId.page = 0x7ffffffU;
+		pg.bsMCA[0].nextVdIndex = ADVFS_W16(1);
+	}
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
+}
+
+/* A FIFO has rights, too */
+static void
+make_fifo(void)
+{
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_fs_stat_t *st;
+
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(st != NULL && xr != NULL);
+	if (st == NULL || xr == NULL)
+		return;
+	xr->firstXtnt.xCnt = ADVFS_W16(1);
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	st->advfs_st_mode = ADVFS_W32(S_IFIFO | 0664U);
 	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 	    ADVFS_E_OK);
 	CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
@@ -211,7 +248,7 @@ main(void)
 	/* All names of the first file are one file here, and as the others
 	 * share their blocks, only some of them fit twice into the volume */
 	snprintf(out, sizeof(out), "%s/new", dir);
-	CHECK(advfs_salvage(&dom, out, stdout) == ADVFS_E_CORRUPT);
+	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_CORRUPT);
 	CHECK(mode_of(out) == 0755);
 	snprintf(path, sizeof(path), "%s/name000", out);
 	CHECK(stat(path, &st) == 0 && st.st_nlink == NNAMES &&
@@ -229,15 +266,15 @@ main(void)
 	/* A directory of the caller stays as it is */
 	snprintf(out, sizeof(out), "%s/old", dir);
 	CHECK(mkdir(out, 0700) == 0 && chmod(out, 0711) == 0);
-	CHECK(advfs_salvage(&dom, out, stdout) == ADVFS_E_CORRUPT);
+	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_CORRUPT);
 	CHECK(mode_of(out) == 0711);
 
 	/* The group bits were the mask of the ACL */
-	damage();
+	damage(false);
 	snprintf(out, sizeof(out), "%s/damaged", dir);
 	log = tmpfile();
 	CHECK(log != NULL &&
-	    advfs_salvage(&dom, out, log) == ADVFS_E_CORRUPT);
+	    advfs_salvage(&dom, out, 0, log) == ADVFS_E_CORRUPT);
 	snprintf(path, sizeof(path), "%s/name000", out);
 	CHECK(stat(path, &st) == 0 && st.st_size == 0 &&
 	    (st.st_mode & 07777U) == 0600);
@@ -250,10 +287,24 @@ main(void)
 		CHECK(strstr(text, "errors in the volume") != NULL);
 	}
 
+	damage(true);
+	snprintf(out, sizeof(out), "%s/kept", dir);
+	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_CORRUPT);
+	snprintf(path, sizeof(path), "%s/name000", out);
+	CHECK(mode_of(path) == 0640);
+
+	damage(false);
+	make_fifo();
+	snprintf(out, sizeof(out), "%s/fifo", dir);
+	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_CORRUPT);
+	snprintf(path, sizeof(path), "%s/name000", out);
+	CHECK(stat(path, &st) == 0 && S_ISFIFO(st.st_mode) &&
+	    (st.st_mode & 07777U) == 0604);
+
 	/* The disk is full, and that is known late */
 	snprintf(out, sizeof(out), "%s/full", dir);
 	sync_err = ENOSPC;
-	CHECK(advfs_salvage(&dom, out, stdout) == ADVFS_E_IO);
+	CHECK(advfs_salvage(&dom, out, 0, stdout) == ADVFS_E_IO);
 
 	advfs_dom_close(&dom);
 	snprintf(cmd, sizeof(cmd), "rm -r %s", dir);
