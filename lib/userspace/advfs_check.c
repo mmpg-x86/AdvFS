@@ -49,6 +49,7 @@ struct volst {
 	uint8_t		*cell;		/* mcells in use, 28 for each page */
 	uint32_t	 bmt_pages;
 	uint8_t		*own;		/* see map_owners() */
+	uint8_t		*twice;		/* blocks that several mcells have */
 	uint64_t	 nown;		/* blocks counted for it, some twice */
 	bool		 leaks;		/* it has blocks without an owner */
 };
@@ -84,6 +85,7 @@ struct tagst {
 	uint16_t	 home_seq;
 	bool		 home_named;	/* a directory has it */
 	bool		 lost;		/* in use, but leads to no file */
+	bool		 doubt;		/* home can be that of another tag */
 	const char	*odd;		/* why its map can be damaged */
 };
 
@@ -450,15 +452,29 @@ claim_blocks(struct ck *ck, uint32_t vd, uint32_t blk, uint32_t cnt)
 /* Changes                                                            */
 /* ------------------------------------------------------------------ */
 
+/* Whether an mcell has the attributes of a file.  The module clears those that
+ * it frees. */
+static bool
+has_attrs(const advfs_mcell_t *mc)
+{
+	return advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(advfs_fs_stat_t),
+	    NULL) != NULL;
+}
+
 /*
  * Whether an mcell is free.  Until all files have claimed theirs, one with a
- * tag can still belong to a file that was not looked at yet.
+ * tag can still belong to a file that was not looked at yet, and so can one
+ * with the attributes of a file, if its tag was lost.
  */
 static bool
 cell_free(struct ck *ck, const advfs_cell_ref_t *c, const advfs_bmt_page_t *pg)
 {
-	return !cell_claimed(ck, c) &&
-	    (ck->owners || pg->bsMCA[c->cell].tag.num == 0);
+	const advfs_mcell_t *mc;
+
+	if (cell_claimed(ck, c))
+		return false;
+	mc = &pg->bsMCA[c->cell];
+	return ck->owners || (mc->tag.num == 0 && !has_attrs(mc));
 }
 
 /* Write the free list of a BMT page */
@@ -2254,52 +2270,6 @@ tag_damaged(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 	return true;
 }
 
-/*
- * The tag num leads to an mcell that has the tag of another file, although
- * that one is somewhere else: so the tag in the mcell is damaged.  True if it
- * was repaired.
- */
-static bool
-cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec)
-{
-	advfs_cell_ref_t c = { ADVFS_R16(rec->u.inuse.vdIndex),
-	    rec->u.inuse.bfMCId.page, rec->u.inuse.bfMCId.cell };
-	advfs_tag_record_t other;
-	advfs_bmt_page_t pg;
-	advfs_mcell_t *mc;
-	uint32_t has;
-	int rc;
-
-	/* The file is where another mcell has the right tag */
-	if (ck->tag[num].home_seq != 0 || cell_claimed(ck, &c) ||
-	    cell_read(ck, &c, &pg) != ADVFS_E_OK ||
-	    advfs_bmt_page_validate(&pg) != ADVFS_E_OK ||
-	    (free_cells(&pg) & (1U << c.cell)))
-		return false;
-	mc = &pg.bsMCA[c.cell];
-	has = ADVFS_R32(mc->tag.num);
-	if (mc->linkSegment != 0 ||
-	    advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(advfs_fs_stat_t),
-	    NULL) == NULL ||
-	    advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(advfs_extent_rec_t),
-	    NULL) == NULL)
-		return false;
-	if (has != 0 && has < ck->ntags) {
-		if (advfs_tag_read(ck->dom, has, &other) != ADVFS_E_OK ||
-		    memcmp(&other.u.inuse.bfMCId, &rec->u.inuse.bfMCId,
-		    sizeof(other.u.inuse.bfMCId)) == 0)
-			return false;
-	}
-	if (!prob(ck, RISK, "tag %u: its mcell %u.%u on volume %u has the tag "
-	    "%u", num, c.page, c.cell, c.vd, has))
-		return false;
-	mc->tag.num = ADVFS_W32(num);
-	mc->tag.seq = ADVFS_W32(ADVFS_R16(rec->u.inuse.seqNo));
-	rc = cell_write(ck, &c, &pg);
-	done(ck, rc, "writing the mcell");
-	return rc == ADVFS_E_OK;
-}
-
 /* ------------------------------------------------------------------ */
 /* Broken chains of mcells                                            */
 /* ------------------------------------------------------------------ */
@@ -3226,45 +3196,63 @@ raw_add(struct ck *ck, const advfs_cell_ref_t *c, uint32_t blk, uint32_t cnt)
 	return true;
 }
 
+/* The blocks of extent i of the n in an mcell.  False if it has none. */
+static bool
+cell_run(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
+    uint32_t i, uint32_t n, const advfs_cell_ref_t *next, uint32_t *blk,
+    uint32_t *cnt)
+{
+	const uint32_t page = ADVFS_R32(x[i].bfPage);
+	const advfs_extent_t *y;
+	advfs_cell_ref_t last;
+	advfs_bmt_page_t pg;
+	uint32_t end = page;
+	bool raw;
+
+	*blk = ADVFS_R32(x[i].vdBlk);
+	if (*blk == ADVFS_XTNT_TERM || *blk == ADVFS_PERM_HOLE_START ||
+	    *blk >= s->pgs)
+		return false;
+	if (i + 1U < n)
+		end = ADVFS_R32(x[i + 1U].bfPage);
+	else if (next->vd != 0 && next->cell < ADVFS_BSPG_CELLS &&
+	    cell_read(ck, next, &pg) == ADVFS_E_OK &&
+	    cell_extents(&pg.bsMCA[next->cell], &y, &last, &raw) > 0)
+		end = ADVFS_R32(y[0].bfPage);
+	*cnt = end > page ? end - page : 1U;
+	if (*cnt > s->pgs - *blk)
+		*cnt = s->pgs - *blk;
+	return true;
+}
+
 /* Note the blocks of an mcell.  False if there is no end of them: mcells with
  * random numbers can have the same blocks again and again. */
 static bool
 cell_owns(struct ck *ck, struct volst *s, const advfs_mcell_t *mc,
     const advfs_cell_ref_t *c)
 {
-	const advfs_extent_t *x, *y;
-	advfs_cell_ref_t next, last;
-	advfs_bmt_page_t pg;
-	uint32_t i, b, n, page, end, blk, cnt;
-	bool raw, r2;
+	const advfs_extent_t *x;
+	advfs_cell_ref_t next;
+	uint32_t i, b, n, blk, cnt;
+	bool raw;
 
 	n = cell_extents(mc, &x, &next, &raw);
 	/* Old modules did not store the volume */
 	if (next.vd == 0 && (next.page != 0 || next.cell != 0))
 		next.vd = c->vd;
 	for (i = 0; i < n; i++) {
-		page = ADVFS_R32(x[i].bfPage);
-		blk = ADVFS_R32(x[i].vdBlk);
-		if (blk == ADVFS_XTNT_TERM || blk == ADVFS_PERM_HOLE_START ||
-		    blk >= s->pgs)
+		if (!cell_run(ck, s, x, i, n, &next, &blk, &cnt))
 			continue;
-		end = page;
-		if (i + 1U < n)
-			end = ADVFS_R32(x[i + 1U].bfPage);
-		else if (next.vd != 0 && next.cell < ADVFS_BSPG_CELLS &&
-		    cell_read(ck, &next, &pg) == ADVFS_E_OK &&
-		    cell_extents(&pg.bsMCA[next.cell], &y, &last, &r2) > 0)
-			end = ADVFS_R32(y[0].bfPage);
-		cnt = end > page ? end - page : 1U;
-		if (cnt > s->pgs - blk)
-			cnt = s->pgs - blk;
 		s->nown += cnt;
 		if (s->nown > 4ULL * s->pgs)
 			return false;
 		if (raw && !raw_add(ck, c, blk, cnt))
 			return false;
-		for (b = 0; !raw && b < cnt; b++)
+		for (b = 0; !raw && b < cnt; b++) {
+			if (bit_get(s->own, blk + b))
+				bit_set(s->twice, blk + b);
 			bit_set(s->own, blk + b);
+		}
 	}
 	return true;
 }
@@ -3310,7 +3298,8 @@ map_owners(struct ck *ck)
 	for (i = 0; i < ck->dom->nvol; i++) {
 		s = &ck->vol[i];
 		s->own = calloc(1, s->pgs / 8U + 1U);
-		if (s->own == NULL) {
+		s->twice = calloc(1, s->pgs / 8U + 1U);
+		if (s->own == NULL || s->twice == NULL) {
 			ck->nomem = true;
 			return false;
 		}
@@ -3321,7 +3310,8 @@ map_owners(struct ck *ck)
 			    advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
 				return false;
 			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
-				if (pg.bsMCA[c.cell].tag.num != 0 &&
+				if ((pg.bsMCA[c.cell].tag.num != 0 ||
+				    has_attrs(&pg.bsMCA[c.cell])) &&
 				    !cell_owns(ck, s, &pg.bsMCA[c.cell], &c))
 					return false;
 			}
@@ -3498,6 +3488,215 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 	return false;
 }
 
+/* Whether all blocks of the first mcell of a file are in use, and nothing else
+ * has them.  *any: there are some. */
+static bool
+cell_alone(struct ck *ck, const advfs_cell_ref_t *c, const advfs_mcell_t *mc,
+    bool *any)
+{
+	const struct volst *s = vol_st(ck, c->vd);
+	const advfs_extent_t *x;
+	advfs_cell_ref_t next;
+	uint32_t i, b, k, n, blk, cnt;
+	bool raw;
+
+	*any = false;
+	if (s->sbm == NULL)
+		return false;
+	n = cell_extents(mc, &x, &next, &raw);
+	/* Its extents are damaged as well */
+	if (raw)
+		return false;
+	if (next.vd == 0 && (next.page != 0 || next.cell != 0))
+		next.vd = c->vd;
+	for (i = 0; i < n; i++) {
+		if (!cell_run(ck, s, x, i, n, &next, &blk, &cnt))
+			continue;
+		*any = true;
+		for (b = blk; b - blk < cnt; b++) {
+			if (bit_get(s->twice, b) || bit_get(s->rsv, b) ||
+			    !bit_get(s->sbm, b))
+				return false;
+		}
+		for (k = 0; k < ck->nraw; k++) {
+			if (!cell_in(&ck->raw[k].ref, c, 1) &&
+			    ck->raw[k].ref.vd == c->vd &&
+			    ck->raw[k].blk < blk + cnt &&
+			    blk < ck->raw[k].blk + ck->raw[k].cnt)
+				return false;
+		}
+	}
+	return true;
+}
+
+/* Whether a file has mcells with more extents than its first one leads to */
+static bool
+has_more(const struct ck *ck, uint32_t num, uint32_t seq)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->nxtra; i++) {
+		if (ck->xtra[i].num == num && ck->xtra[i].seq == seq)
+			return true;
+	}
+	return false;
+}
+
+enum whose { CELL_OURS, CELL_COPY, CELL_DOUBT };
+
+/*
+ * The tag num leads to the mcell mc at c, which has the tag of another file.
+ * Either that tag is damaged, or the mcell was overwritten with the one of the
+ * other file, at other: then its contents, owner and mode are those of the
+ * other file, and this one is lost.  other is NULL if there is no such file.
+ * Then the mcell can still be that of a file that was deleted since, if a write
+ * was lost.  The blocks of the right one would have no owner in that case.
+ */
+static enum whose
+cell_whose(struct ck *ck, uint32_t num, uint32_t seq, const advfs_cell_ref_t *c,
+    const advfs_mcell_t *mc, const advfs_cell_ref_t *other)
+{
+	const uint32_t has = ADVFS_R32(mc->tag.num);
+	const advfs_extent_rec_t *xr;
+	const advfs_fs_stat_t *st;
+	advfs_cell_ref_t next;
+	advfs_bmt_page_t pg;
+	uint32_t ino, mode, i;
+	bool any, plain;
+
+	xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	st = advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(*st), NULL);
+	ino = ADVFS_R32(st->advfs_st_ino.num);
+	mode = ADVFS_R32(st->advfs_st_mode);
+	next.vd = ADVFS_R32(xr->chainVdIndex);
+	next.page = xr->chainMCId.page;
+	next.cell = xr->chainMCId.cell;
+	if (next.vd == 0 && (next.page != 0 || next.cell != 0))
+		next.vd = c->vd;
+	/* An empty file, which gives nobody anything */
+	plain = next.vd == 0 && st->advfs_st_size == 0 &&
+	    (mode & (S_IFMT | 06000U)) == S_IFREG;
+	if (other != NULL) {
+		/* This can be the right mcell of the other file */
+		if (other->cell >= ADVFS_BSPG_CELLS ||
+		    cell_read(ck, other, &pg) != ADVFS_E_OK ||
+		    advfs_bmt_page_validate(&pg) != ADVFS_E_OK ||
+		    ADVFS_R32(pg.bsMCA[other->cell].tag.num) != has)
+			return CELL_DOUBT;
+		if (ino == has)
+			return CELL_COPY;
+		/* Empty files that were made together can be the same */
+		if (memcmp(pg.bsMCA[other->cell].bsMR0, mc->bsMR0,
+		    sizeof(mc->bsMR0)) == 0 && !plain)
+			return CELL_COPY;
+	}
+	/* Not every module stored the tag here */
+	if (ino != 0 && ino != num)
+		return CELL_DOUBT;
+	if (next.vd != 0 && next.cell < ADVFS_BSPG_CELLS &&
+	    cell_read(ck, &next, &pg) == ADVFS_E_OK &&
+	    ADVFS_R32(pg.bsMCA[next.cell].tag.num) != num)
+		return CELL_DOUBT;
+	if (!map_owners(ck) || !cell_alone(ck, c, mc, &any))
+		return CELL_DOUBT;
+	if (ino == num)
+		return CELL_OURS;
+	if ((!any && !plain) || ADVFS_R32(mc->tag.seq) != seq ||
+	    (next.vd == 0 && has_more(ck, num, seq)))
+		return CELL_DOUBT;
+	for (i = 0; i < ck->dom->nvol; i++) {
+		if (ck->vol[i].leaks)
+			return CELL_DOUBT;
+	}
+	return CELL_OURS;
+}
+
+/* Whether a tag that is not in use belongs to a file nevertheless: there is a
+ * name for the one in the mcell mc, or this program has freed the tag */
+static bool
+tag_missed(struct ck *ck, uint32_t num, const advfs_mcell_t *mc)
+{
+	if (num < ck->nfreed && bit_get(ck->freed, num))
+		return true;
+	if (ck->tag[num].home_seq != ADVFS_R32(mc->tag.seq))
+		return false;
+	if (!ck->home_names)
+		find_home_names(ck);
+	return ck->tag[num].home_named;
+}
+
+/*
+ * The tag num leads to an mcell that has the tag of another file, although
+ * that one is somewhere else: so the tag in the mcell can be damaged.  True if
+ * it was repaired.  *told: it was reported, and nothing may be repaired.
+ */
+static bool
+cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
+    bool *told)
+{
+	advfs_cell_ref_t c = { ADVFS_R16(rec->u.inuse.vdIndex),
+	    rec->u.inuse.bfMCId.page, rec->u.inuse.bfMCId.cell }, at;
+	const advfs_cell_ref_t *other = NULL;
+	advfs_tag_record_t orec;
+	advfs_bmt_page_t pg;
+	advfs_mcell_t *mc;
+	enum whose whose;
+	bool missed = false;
+	uint32_t has;
+	int rc;
+
+	*told = false;
+	/* The file is where another mcell has the right tag */
+	if (ck->tag[num].home_seq != 0 || cell_claimed(ck, &c) ||
+	    cell_read(ck, &c, &pg) != ADVFS_E_OK ||
+	    advfs_bmt_page_validate(&pg) != ADVFS_E_OK ||
+	    (free_cells(&pg) & (1U << c.cell)))
+		return false;
+	mc = &pg.bsMCA[c.cell];
+	has = ADVFS_R32(mc->tag.num);
+	if (mc->linkSegment != 0 ||
+	    advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(advfs_fs_stat_t),
+	    NULL) == NULL ||
+	    advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(advfs_extent_rec_t),
+	    NULL) == NULL)
+		return false;
+	if (has != 0 && has < ck->ntags) {
+		if (advfs_tag_read(ck->dom, has, &orec) != ADVFS_E_OK ||
+		    memcmp(&orec.u.inuse.bfMCId, &rec->u.inuse.bfMCId,
+		    sizeof(orec.u.inuse.bfMCId)) == 0)
+			return false;
+		at.vd = ADVFS_R16(orec.u.inuse.vdIndex);
+		at.page = orec.u.inuse.bfMCId.page;
+		at.cell = orec.u.inuse.bfMCId.cell;
+		if (ADVFS_R16(orec.u.inuse.seqNo) & ADVFS_TD_IN_USE)
+			other = &at;
+		else
+			missed = tag_missed(ck, has, mc);
+	}
+	whose = missed ? CELL_DOUBT : cell_whose(ck, num,
+	    ADVFS_R16(rec->u.inuse.seqNo), &c, mc, other);
+	if (whose == CELL_COPY)
+		return false;
+	if (whose == CELL_DOUBT) {
+		(void)prob(ck, NOFIX, "tag %u: its mcell %u.%u on volume %u "
+		    "has the tag %u, and it is not known which file it "
+		    "belongs to", num, c.page, c.cell, c.vd, has);
+		/* So the tag in it does not get this mcell either */
+		if (has < ck->ntags)
+			ck->tag[has].doubt = true;
+		*told = true;
+		return false;
+	}
+	if (!prob(ck, RISK, "tag %u: its mcell %u.%u on volume %u has the tag "
+	    "%u", num, c.page, c.cell, c.vd, has))
+		return false;
+	mc->tag.num = ADVFS_W32(num);
+	mc->tag.seq = ADVFS_W32(ADVFS_R16(rec->u.inuse.seqNo));
+	rc = cell_write(ck, &c, &pg);
+	done(ck, rc, "writing the mcell");
+	return rc == ADVFS_E_OK;
+}
+
 static void
 check_file(struct ck *ck, uint32_t num)
 {
@@ -3550,9 +3749,15 @@ check_file(struct ck *ck, uint32_t num)
 		t->seq = t->home_seq;
 		rc = advfs_file_open(ck->dom, num, &f);
 	}
-	if (rc == ADVFS_E_CORRUPT && num > ADVFS_TAG_ROOT &&
-	    cell_tag_fix(ck, num, &rec))
-		rc = advfs_file_open(ck->dom, num, &f);
+	if (rc == ADVFS_E_CORRUPT && num > ADVFS_TAG_ROOT) {
+		if (cell_tag_fix(ck, num, &rec, &told))
+			rc = advfs_file_open(ck->dom, num, &f);
+		else if (told) {
+			t->broken = true;
+			ck->incomplete = true;
+			return;
+		}
+	}
 	if (rc == ADVFS_E_IO) {
 		io_error(ck, f.cell.vd, "BMT page", f.cell.page);
 		t->broken = true;
@@ -3882,6 +4087,8 @@ check_lost(struct ck *ck)
 
 	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags; num++) {
 		t = &ck->tag[num];
+		if (t->doubt)
+			continue;	/* reported */
 		if (t->lost || (t->state == T_FREE && t->home.vd != 0 &&
 		    !cell_claimed(ck, &t->home)))
 			check_lost_file(ck, num);
@@ -5761,6 +5968,7 @@ round_free(struct ck *ck)
 		free(ck->vol[i].sbm);
 		free(ck->vol[i].maps);
 		free(ck->vol[i].own);
+		free(ck->vol[i].twice);
 		free(ck->vol[i].cell);
 	}
 	free(ck->vol);
