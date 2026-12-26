@@ -1033,6 +1033,10 @@ check_lost_cells(struct check *ck, uint32_t vd)
 	uint64_t i, blk;
 	uint32_t k;
 
+	/* They can be of a file or fileset that this program does not
+	 * understand.  That was said, and it has not looked at its cells. */
+	if (ck->res->newer)
+		return;
 	for (i = 0; ck->cell[vd] != NULL && i < n; i++) {
 		if (ck->cell[vd][i] == ADVFS5_CELL_FREE ||
 		    (ck->cell[vd][i] & (SEEN | UNREAD)))

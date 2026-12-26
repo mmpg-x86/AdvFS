@@ -1456,6 +1456,14 @@ newer(void)
 	put(cells + 2U, c);
 }
 
+/* A later kind of fileset: even the list of its files can mean something else */
+static void
+set_mark(void)
+{
+	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
+	    r->flags |= ADVFS_W32(0x40000000U));
+}
+
 static void
 marked_free(void)
 {
@@ -1832,6 +1840,7 @@ static const struct damage {
 	{ no_root,	"file 2 has 2 names, and not 0" },
 	{ open_not_empty, "has no name, but \"again\" is in it" },
 	{ newer,	"it has a newer version" },
+	{ set_mark,	"fileset 1: it has something that is not known here" },
 	{ marked_free,	"are in use, but marked free" },
 	{ leaked,	"[LEAK]" },
 	{ end_free,	"blocks behind its end are marked free" },
@@ -2927,6 +2936,17 @@ fsck(void)
 	newer();
 	keep(bad, false);
 	refused(__LINE__, "-p", 8, "does not know\n", bad);
+	keep(mem, true);
+	/* It names the fileset, and says nothing about what is in it */
+	set_mark();
+	leaked();
+	keep(bad, false);
+	refused(__LINE__, "-n", 8, "[ERR]  fileset 1: it has something that is "
+	    "not known here\n", bad);
+	CHECK(strstr(out, "nothing leads to it") == NULL &&
+	    strstr(out, "[LEAK]") == NULL);
+	refused(__LINE__, "-p", 8, "does not know\n", bad);
+	refused(__LINE__, "-y", 8, "does not know\n", bad);
 	keep(mem, true);
 	other_volume();
 	keep(bad, false);
