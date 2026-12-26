@@ -836,6 +836,7 @@ Nothing is repaired and the exit status is 4.  Save the files with `-S`.
 | `volume <v>: its copy of the domain root is damaged, so it cannot be mounted` | `-p` and `-y` write a copy of the domain root of volume 1. |
 | `volume <v>: its copy of the domain root is that of another domain, so it cannot be mounted` | `-y` writes a copy of the domain root of volume 1.  `-p` does not. |
 | `domain root: the magic number is missing` | `-p` and `-y` write the number.  All else in the domain root is good. |
+| `domain root: the UUID is not that of the other volumes` | `-p` and `-y` take the UUID from the good copy on another volume.  It comes with a wrong checksum or a damaged domain root.  A damaged domain root needs `-y`. |
 
 A tag is damaged if its entry in the tag directory is not in use, or leads to
 no valid mcell, but the first mcell of its file is still there.  This holds
@@ -857,6 +858,9 @@ zeros there.  The new one is made from the attributes of the domain.  Its UUID
 is taken from the copy on another volume.  A UUID is only made from the domain
 id for a domain of one volume.  If these attributes cannot be read, there is no
 repair.
+
+If the domain root has a wrong checksum or is damaged, its UUID can be wrong
+too.  The one of a good copy on another volume of the domain is then used.
 
 The other volumes of a domain have a copy of the domain root.  The Linux module
 mounts such a volume only if its copy is valid and has the UUID of volume 1.
@@ -1086,11 +1090,12 @@ deleted: its link count is wrong.  It is reported as `[LEAK] file <tag> has no n
 | Repairs that can lose something | no | no | yes |
 
 Repairs that lose nothing are, for example, the storage bitmap, free lists,
-the checksum of the domain root, a damaged copy of it on another volume, a
-damaged entry of the tag directory whose file is found, a missing or wrong `.`
-or `..` in a directory, wrong link counts, and some damaged headers of the
-attributes and of extent maps (see below).  The messages for `.` are
-`directory <n>: "." is tag <m>` and `directory <n> has no "."`.
+the checksum of the domain root, its UUID if another volume has the right one,
+a damaged copy of it on another volume, a damaged entry of the tag directory
+whose file is found, a missing or wrong `.` or `..` in a directory, wrong link
+counts, and some damaged headers of the attributes and of extent maps (see
+below).  The messages for `.` are `directory <n>: "." is tag <m>` and
+`directory <n> has no "."`.
 
 Repairs that can lose something are, for example, removing a name that points
 to no file, freeing a tag without a valid mcell, cutting a damaged extent map,
