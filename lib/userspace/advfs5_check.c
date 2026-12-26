@@ -387,6 +387,13 @@ mark(struct check *ck, uint32_t vd, uint64_t blk, uint64_t len,
 			    i);
 			return;
 		}
+		/* A large file has very many of them */
+		if (i % 8U == 0 && blk + len - i >= 8U &&
+		    ck->size[vd] - i >= 8U && bits[i / 8U] == 0) {
+			bits[i / 8U] = 0xff;
+			i += 7U;
+			continue;
+		}
 		if (is_set(bits, i)) {
 			if (twice++ == 0)
 				first = i;

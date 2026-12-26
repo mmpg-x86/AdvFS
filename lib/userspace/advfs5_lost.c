@@ -42,6 +42,8 @@ struct edit {
 	advfs5_jrnl_t	 j;
 	const advfs5_dev_t *vol[ADVFS5_MAX_VD + 1];	/* by number */
 	bool		 leaves[ADVFS5_MAX_VD + 1];	/* it is being removed */
+	uint64_t	 area[ADVFS5_MAX_VD + 1];	/* of the bitmap, where
+					 * the last block was free */
 	uint32_t	 size;		/* of a block */
 	uint32_t	 max;		/* blocks in a step */
 	uint64_t	 sec;
@@ -367,7 +369,7 @@ take_on(struct edit *e, uint32_t vd, bool tree)
 	};
 	advfs5_map_t bitmap, sum;
 	const advfs5_area_t *a;
-	uint64_t i, addr, blk = 0;
+	uint64_t n, i, addr = 0, blk = 0;
 	uint8_t *data;
 
 	if (!fixed_map(e, vd, ADVFS5_FIXED_BITMAP, &bitmap))
@@ -377,10 +379,15 @@ take_on(struct edit *e, uint32_t vd, bool tree)
 		return 0;
 	}
 	a = NULL;
-	for (i = 0; i < bitmap.end; i++) {
-		owner.pos = ADVFS5_SUM_BLK(0) + i / per;
-		addr = map_addr(&sum, owner.pos);
-		if (i % per == 0) {
+	/* All of them, but from the last place on: a large volume can have
+	 * many full ones in front of that */
+	i = e->area[vd];
+	for (n = 0; n < bitmap.end; n++, i++) {
+		if (i >= bitmap.end)
+			i = 0;
+		if (a == NULL || i % per == 0) {
+			owner.pos = ADVFS5_SUM_BLK(0) + i / per;
+			addr = map_addr(&sum, owner.pos);
 			data = look(e, addr, &owner);
 			if (data == NULL)
 				break;
@@ -392,6 +399,7 @@ take_on(struct edit *e, uint32_t vd, bool tree)
 		if (data != NULL)
 			blk = take_bit(e, vd, &bitmap, i, (advfs5_area_t *)
 			    ENTRIES(data) + i % per, tree);
+		e->area[vd] = i;
 		break;
 	}
 	advfs5_map_free(&bitmap);
