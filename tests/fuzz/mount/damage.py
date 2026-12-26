@@ -359,7 +359,7 @@ def run(*cmd, limit=60):
 class Guest:
     def __init__(self, out, seed, seconds, kib):
         self.out, self.seed, self.kib = out, seed, kib
-        self.end = time.time() + seconds
+        self.seconds = seconds
         self.image = "/mnt/v5/now.img"
         self.log = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)
         os.lseek(self.log, 0, os.SEEK_END)
@@ -513,8 +513,9 @@ class Guest:
         print("fsck_advfs is", "used" if self.fsck else "not used: it refuses clean.img",
               flush=True)
         n = mounts = goods = 0
-        last = time.time() + 100000
-        while time.time() < min(self.end, last):
+        # Filling the volume can take minutes, and does not count
+        start = time.time()
+        while time.time() < start + self.seconds:
             name = "dirty" if n % 3 else "clean"
             try:
                 mounted, good = self.round(n, name, vols[name])
@@ -525,7 +526,7 @@ class Guest:
             goods += good
             n += 1
             with open(f"{self.out}/rounds.txt", "w") as f:
-                f.write(f"{n} {mounts} {goods}\n")
+                f.write(f"{n} {mounts} {goods} {time.time() - start:.0f}\n")
             with open("/proc/lockdep_stats") as f:
                 if re.search(r"debug_locks: *0", f.read()):
                     print("lockdep is off now, so this VM ends")

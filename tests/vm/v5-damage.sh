@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Damaged volumes of version 5: whatever is in them, a mount must not harm the kernel.
 # The checksums are right, so the damage gets behind the first check. For
-# scripts/qemu-xfstests.sh, which runs it in a VM for two minutes:
-#   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/v5-damage.sh
+# scripts/qemu-xfstests.sh, which runs it in a VM. It fills a volume, which can take
+# minutes with KASAN, and then mounts damaged ones for two minutes:
+#   scripts/qemu-xfstests.sh -t 900 <bzImage> <advfs.ko> tests/vm/v5-damage.sh
 # scripts/fuzz-mounts.sh runs it for longer and keeps the images that harm the kernel.
 # kernel parameters: kasan_multi_shot
 # test images: tests/fuzz/mount

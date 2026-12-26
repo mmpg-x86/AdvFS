@@ -21,6 +21,9 @@
 #     report        KASAN, lockdep, a WARN or another report of the kernel
 #     hang, crash   the mount or a program does not end, or the VM is dead
 #     differs       fsck_advfs and the module do not agree
+# The minutes are those in which damaged volumes are mounted. Each VM first fills a
+# volume, which takes some minutes more with KASAN.
+#
 # The images are sparse files. After the first 100 only the patches are kept, from
 # which tests/fuzz/mount/damage.py makes them.
 #
@@ -47,7 +50,6 @@ KERNEL=$(realpath "$1") KO=$(realpath "$2")
 OUT=$(realpath "$3")/fuzz-mounts-$(date +%Y%m%d-%H%M%S)
 mkdir "$OUT" "$OUT/found"
 DAMAGE=$ROOT/tests/fuzz/mount/damage.py
-END=$(($(date +%s) + MINUTES * 60))
 cd "$ROOT"
 
 # So that the VMs that start together do not build them at the same time
@@ -68,17 +70,18 @@ keep() {	# directory of a VM, its name, patch, what
 }
 
 lane() {	# KiB of a block
-	local n=0 left vm dir in res rc f
-	while left=$((END - $(date +%s))); [ $left -gt 30 ]; do
-		[ $left -le 600 ] || left=600
+	local n=0 left all=$((MINUTES * 60)) used vm dir in res rc f
+	while left=$all; [ "$left" -gt 30 ]; do
+		[ "$left" -le 1200 ] || left=1200
 		vm=${1}k-$n
 		in=$OUT/$vm/settings
 		mkdir -p "$in"
 		cp "$DAMAGE" "$in/"
 		echo "SEED=$((SEED + n)) SECONDS_LEFT=$left KIB=$1" > "$in/settings"
-		# Time for a slow start and for the check of leaks at the end
+		# Time for a slow start, to fill the volume, and for the check of leaks
+		# at the end
 		ADVFS_TEST_IMAGES="$in" scripts/qemu-xfstests.sh -j 1 \
-		    -t $((left + 420)) -o "$OUT/$vm" "$KERNEL" "$KO" \
+		    -t $((left + 1500)) -o "$OUT/$vm" "$KERNEL" "$KO" \
 		    tests/vm/v5-damage.sh > "$OUT/$vm/run.log" 2>&1 || true
 		dir=$OUT/$vm/tests-vm-v5-damage.sh
 		res=$(awk '{ print $1; exit }' "$OUT/$vm/summary.txt" 2>/dev/null || echo error)
@@ -111,7 +114,10 @@ lane() {	# KiB of a block
 		echo "$vm: $res: $(cat "$dir/rounds.txt" 2>/dev/null || echo 0 0 0)" |
 			awk -v f="$f" '{ print $1, $2, $3 " volumes, " $4 " mounted, " $5 \
 			    " without an error for fsck, " f }'
-		n=$((n + 1))
+		# A VM that dies at once counts too, so this ends
+		used=$(awk '{ print $4 }' "$dir/rounds.txt" 2>/dev/null || true)
+		[ "${used:-0}" -ge 60 ] || used=60
+		all=$((all - used)) n=$((n + 1))
 	done
 }
 
