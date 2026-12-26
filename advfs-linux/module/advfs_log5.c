@@ -883,31 +883,44 @@ static void log5_batch_add(struct advfs_log5 *l, struct advfs_log5_blk *b)
 	l->nr_batch++;
 }
 
+/* The header only changes with a new owner. What log5_place() does to it is not a
+ * change. Most of a large block is as before. */
+static void log5_apply_part(struct advfs_log5_blk *b, uint64_t *old,
+    const uint64_t *new, uint32_t from, uint32_t to)
+{
+	uint32_t i, k, n;
+
+	for (i = from; i < to; i += n) {
+		n = min(CHUNK, to - i);
+		if (advfs_log5_same(new + i, old + i, n * GRAIN))
+			continue;
+		for (k = i; k < i + n; k++)
+			if (new[k] != old[k] &&
+			    k >= sizeof(advfs5_blk_t) / GRAIN)
+				__set_bit(k, b->changed);
+		memcpy(old + i, new + i, n * GRAIN);
+	}
+}
+
 static void log5_apply(struct advfs_log5 *l, const struct advfs_log5_change *c)
 {
 	struct advfs_log5_blk *b = c->bh->b_private;
-	const uint64_t *new = c->data;
-	uint64_t *old;
-	uint32_t i, k, n = log5_grains(l);
+	uint32_t i;
 
 	if (!b)
 		b = log5_blk_new(l, c->bh, c->vd);
 	/* If it is on the way to its place, that has to end */
 	lock_buffer(c->bh);
-	old = (uint64_t *)c->bh->b_data;
 	b->whole |= c->fresh || !b->base;
 	b->gone = false;
-	/* The header only changes with a new owner. What log5_place() does to
-	 * it is not a change. Most of a large block is as before. */
-	for (i = 0; i < n; i += CHUNK) {
-		if (advfs_log5_same(new + i, old + i, CHUNK * GRAIN))
-			continue;
-		for (k = i; k < i + CHUNK; k++)
-			if (new[k] != old[k] &&
-			    k >= sizeof(advfs5_blk_t) / GRAIN)
-				__set_bit(k, b->changed);
-		memcpy(old + i, new + i, CHUNK * GRAIN);
-	}
+	if (!c->part)
+		log5_apply_part(b, (uint64_t *)c->bh->b_data, c->data, 0,
+		    log5_grains(l));
+	for (i = 0; c->part && i < c->nr_part; i++)
+		if (c->part[i].bh == c->bh)
+			log5_apply_part(b, (uint64_t *)c->bh->b_data, c->data,
+			    c->part[i].off / GRAIN,
+			    (c->part[i].off + c->part[i].len) / GRAIN);
 	set_buffer_uptodate(c->bh);
 	set_buffer_advfs_checked(c->bh);
 	unlock_buffer(c->bh);

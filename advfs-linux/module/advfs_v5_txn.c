@@ -109,12 +109,6 @@ struct txn_take {
 	bool			tree;
 };
 
-/* A cell, or an entry of a file directory or of the list of unfinished work */
-struct txn_part {
-	const struct buffer_head *bh;
-	uint32_t		off, len;
-};
-
 /* A block of cells or numbers in which one was taken or given back. At the end the
  * map of the blocks that are full gets right. */
 struct txn_room {
@@ -135,8 +129,10 @@ struct v5_txn {
 	uint32_t		nr_held;
 	struct ww_mutex		*held[TXN_PARTS + 1];	/* and wait */
 	struct ww_mutex		*wait;		/* get this one first next time */
+	/* Cells, and entries of file directories and of the list of unfinished work */
 	uint32_t		nr_part;
-	struct txn_part		part[TXN_PARTS];
+	uint32_t		nr_checked;	/* of these */
+	struct advfs_log5_part	part[TXN_PARTS];
 	uint32_t		nr_room;
 	struct txn_room		room[TXN_BLKS];
 	unsigned int		nofs;
@@ -256,7 +252,21 @@ static void *txn_add(struct v5_txn *t, struct buffer_head *bh, uint32_t vd,
 	c->bh = bh;
 	c->vd = vd;
 	c->fresh = fresh;
+	c->part = NULL;
 	return t->data[t->nr++];
+}
+
+/* Which block of the transaction has p in its copy? t->nr if none has. */
+static uint32_t txn_index(const struct v5_txn *t, const void *p)
+{
+	const uint32_t size = V5_SB(t->sb)->blk_size;
+	uint32_t i;
+
+	for (i = 0; i < t->nr; i++)
+		if ((const uint8_t *)p >= t->data[i] &&
+		    (const uint8_t *)p < t->data[i] + size)
+			break;
+	return i;
 }
 
 static bool has_part_of(const struct v5_txn *t, uint32_t i)
@@ -329,7 +339,7 @@ static void check_cover(const struct v5_txn *t,
 	    owner->magic == ADVFS5_BLK_QUOTA)
 		return;
 	for (i = 0; i < t->nr_part; i++) {
-		const struct txn_part *p = &t->part[i];
+		const struct advfs_log5_part *p = &t->part[i];
 		const advfs5_cell_t *c = (const void *)(p->bh->b_data + p->off);
 
 		if (p->len == sizeof(*c) &&
@@ -530,28 +540,27 @@ enum own {
  * transaction and must be free.
  *
  * A lock is for all parts with the same hash. That is no problem, but a wait or
- * another choice too many.
+ * another choice too many. At the end of a transaction no other one can change a buffer,
+ * so it needs none.
  */
 static bool txn_own(struct v5_txn *t, void *p, uint32_t len, enum own how)
 {
 	const bool slow = how == OWN_FREE && READ_ONCE(txn_test) == 4;
 	struct v5_slots *s = V5_SB(t->sb)->slots;
-	const uint32_t size = V5_SB(t->sb)->blk_size;
 	const struct buffer_head *bh;
 	struct ww_mutex *lock;
 	uint32_t i, off;
 	int err;
 
-	if (!t->parts_only || t->err)
+	if (t->err || (!t->parts_only && !t->ending))
 		return !t->err;
-	for (i = 0; i < t->nr; i++)
-		if ((uint8_t *)p >= t->data[i] &&
-		    (uint8_t *)p < t->data[i] + size)
-			break;
+	i = txn_index(t, p);
 	if (WARN_ON_ONCE(i == t->nr)) {
 		advfs_v5_txn_fail(t, -EIO);
 		return false;
 	}
+	if (t->ending && !t->c[i].part)
+		return true;
 	bh = t->c[i].bh;
 	off = (uint8_t *)p - t->data[i];
 	for (i = 0; i < t->nr_part; i++)
@@ -562,6 +571,8 @@ static bool txn_own(struct v5_txn *t, void *p, uint32_t len, enum own how)
 		advfs_v5_txn_fail(t, -EAGAIN);
 		return false;
 	}
+	if (t->ending)
+		goto have;
 	lock = &s->own[hash_64((bh->b_blocknr << 20 | off) ^
 	    (uint64_t)bh->b_bdev->bd_dev << 40, OWN_BITS)];
 	for (i = 0; i < t->nr_held; i++)
@@ -586,8 +597,9 @@ static bool txn_own(struct v5_txn *t, void *p, uint32_t len, enum own how)
 		}
 		t->held[t->nr_held++] = lock;
 	}
+have:
 	copy_part(p, bh, off, len);
-	t->part[t->nr_part++] = (struct txn_part){ .bh = bh, .off = off,
+	t->part[t->nr_part++] = (struct advfs_log5_part){ .bh = bh, .off = off,
 		.len = len };
 	if (slow)
 		fsleep(get_random_u32_below(2000));
@@ -625,34 +637,39 @@ bool advfs_v5_txn_alone(struct v5_txn *t)
 	return !t->err;
 }
 
-/* What the transaction has of blocks with parts goes into new copies, which have the
- * parts of all others that have ended. No other one ends now, so from here on this one
- * has whole blocks. */
+/*
+ * From here on no other transaction ends, so what is shared can be changed. Of blocks
+ * with parts, only the parts of this one count: the rest of its copy can be old. It
+ * can get more parts now, without a lock.
+ */
 static void txn_join_parts(struct v5_txn *t)
 {
 	const uint32_t size = V5_SB(t->sb)->blk_size;
 	const size_t head = sizeof(advfs5_blk_t);
+	uint8_t *all = t->data[TXN_BLKS];
 	uint32_t i, k;
 
 	for (i = 0; t->parts_only && i < t->nr; i++) {
 		const struct buffer_head *bh = t->c[i].bh;
-		uint8_t *scratch = t->data[TXN_BLKS];
 
 		if (t->c[i].fresh || !has_parts(t->data[i]))
 			continue;
-		copy_part(scratch, bh, 0, size);
+		t->c[i].part = t->part;
+		if (t->beside)
+			continue;
+		/* Only for tests. As it is alone, all the rest is as before. */
+		copy_part(all, bh, 0, size);
 		for (k = 0; k < t->nr_part; k++)
 			if (t->part[k].bh == bh)
-				memcpy(scratch + t->part[k].off, t->data[i] +
+				memcpy(all + t->part[k].off, t->data[i] +
 				    t->part[k].off, t->part[k].len);
-		if (!t->beside && memcmp(scratch + head, t->data[i] + head,
-		    size - head)) {
+		if (memcmp(all + head, t->data[i] + head, size - head)) {
 			WARN_ONCE(1, "a transaction has changed what it does not own");
 			advfs_v5_txn_fail(t, -EIO);
 		}
-		swap(t->data[TXN_BLKS], t->data[i]);
 	}
 	t->parts_only = false;
+	t->ending = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1641,17 +1658,6 @@ static void room_wrong(struct v5_txn *t, struct v5_map *map,
 		room_changed(t, map, blk);
 }
 
-static bool cells_full(const struct v5_sb *vs, const advfs5_cell_t *c,
-    uint64_t pos)
-{
-	uint32_t i, n = advfs5_cells_per_blk(vs->blk_size);
-
-	for (i = pos == ADVFS5_FIXED_BLK ? ADVFS5_FIXED_COUNT : 0; i < n; i++)
-		if (c[i].kind == ADVFS5_CELL_FREE)
-			return false;
-	return true;
-}
-
 /* Take a free cell of a volume. NULL if there is none, or after an error. */
 static advfs5_cell_t *take_cell(struct v5_txn *t, struct v5_vol *vol,
     uint64_t *addr)
@@ -1873,18 +1879,6 @@ static bool num_free(const advfs5_filenum_t *e, uint64_t num)
 	    ADVFS_R32(e->reuse) != ADVFS5_MAX_REUSE;
 }
 
-static bool nums_full(const struct v5_sb *vs, const advfs5_filenum_t *e,
-    uint64_t pos)
-{
-	uint32_t i, n = advfs5_per_blk(vs->blk_size, sizeof(*e));
-	uint64_t num = first_num(vs, pos);
-
-	for (i = 0; i < n; i++)
-		if (num_free(&e[i], num + i))
-			return false;
-	return true;
-}
-
 /* A new number of a file, whose first cell is at an address */
 int advfs_v5_new_num(struct v5_txn *t, struct v5_set *set, uint64_t *num,
     uint32_t *reuse, advfs5_filenum_t **entry)
@@ -1979,6 +1973,49 @@ int advfs_v5_free_num(struct v5_txn *t, struct v5_set *set, uint64_t num)
 	return t->err;
 }
 
+static bool room_free(const struct advfs5_blk_owner *owner, const void *blk,
+    uint64_t num, uint32_t i)
+{
+	if (owner->magic == ADVFS5_BLK_FILES)
+		return num_free((const advfs5_filenum_t *)blk + i, num + i);
+	return ((const advfs5_cell_t *)blk)[i].kind == ADVFS5_CELL_FREE &&
+	    (owner->pos != ADVFS5_FIXED_BLK || i >= ADVFS5_FIXED_COUNT);
+}
+
+/* Has this block of the transaction no free cell or number any more? */
+static bool room_full(const struct v5_txn *t, uint32_t blk,
+    const struct advfs5_blk_owner *owner)
+{
+	const struct v5_sb *vs = V5_SB(t->sb);
+	const bool cells = owner->magic == ADVFS5_BLK_CELLS;
+	const size_t size = cells ? sizeof(advfs5_cell_t) :
+	    sizeof(advfs5_filenum_t);
+	const uint32_t n = cells ? advfs5_cells_per_blk(vs->blk_size) :
+	    advfs5_per_blk(vs->blk_size, size);
+	const uint64_t num = cells ? 0 : first_num(vs, owner->pos);
+	const struct advfs_log5_change *c = &t->c[blk];
+	const void *own = after_hdr(t->data[blk]);
+	const void *all = c->part ? after_hdr(c->bh->b_data) : own;
+	uint32_t i, k;
+
+	for (k = 0; c->part && k < t->nr_part; k++)
+		if (t->part[k].bh == c->bh && room_free(owner, own, num,
+		    (t->part[k].off - sizeof(advfs5_blk_t)) / size))
+			return false;
+	for (i = 0; i < n; i++) {
+		if (!room_free(owner, all, num, i))
+			continue;
+		/* Those of this transaction are not free, see above */
+		for (k = 0; c->part && k < t->nr_part; k++)
+			if (t->part[k].bh == c->bh && t->part[k].off ==
+			    sizeof(advfs5_blk_t) + i * size)
+				break;
+		if (!c->part || k == t->nr_part)
+			return false;
+	}
+	return true;
+}
+
 /* The bits of blocks that got full, or are not any more */
 static void txn_book_room(struct v5_txn *t)
 {
@@ -1993,12 +2030,10 @@ static void txn_book_room(struct v5_txn *t)
 		bool full, was;
 		void *blk;
 
-		blk = after_hdr(advfs_v5_txn_map_get(t, map, &owner));
+		blk = advfs_v5_txn_map_get(t, map, &owner);
 		if (!blk)
 			return;
-		full = owner.magic == ADVFS5_BLK_CELLS ?
-		    cells_full(vs, blk, owner.pos) :
-		    nums_full(vs, blk, owner.pos);
+		full = room_full(t, txn_index(t, blk), &owner);
 		div_u64_rem(owner.pos, advfs5_group_blks(vs->blk_size), &bit);
 		owner.magic = ADVFS5_BLK_MAP;
 		owner.pos -= bit;
@@ -2670,6 +2705,7 @@ static struct v5_txn *txn_begin(struct super_block *sb, enum txn_how how,
 		t->err = -ENOMEM;
 	t->nr = t->nr_free = t->nr_map = t->nr_shared = t->nr_take = 0;
 	t->nr_wish = t->nr_part = t->nr_room = t->nr_seen = 0;
+	t->nr_checked = 0;
 	t->parts_only = t->owns = how != TXN_ALONE;
 	t->ending = false;
 	t->nr_held = 0;
@@ -2708,63 +2744,79 @@ static struct v5_txn *txn_begin(struct super_block *sb, enum txn_how how,
 static int txn_copy_fixed(struct v5_txn *t)
 {
 	struct v5_sb *vs = V5_SB(t->sb);
-	uint32_t vd;
+	const uint32_t nr = t->nr, nr_part = t->nr_part;
+	uint32_t i, k;
 
-	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
-		struct v5_vol *vol = vs->vol[vd];
+	for (i = 0; i < nr; i++) {
+		const struct advfs_log5_change *c = &t->c[i];
+		struct v5_vol *vol = vs->vol[c->vd];
 		advfs5_blk_t *copy;
-		int i;
 
-		if (!vol)
-			continue;
-		i = txn_find(t, vd, vol->meta_blk);
-		if (i < 0)
+		if (c->bh->b_blocknr != vol->meta_blk)
 			continue;
 		if (WARN_ON_ONCE(t->nr == TXN_BLKS))
 			return advfs_v5_txn_fail(t, -EIO);
 		get_bh(vol->fixed_copy);
-		copy = txn_add(t, vol->fixed_copy, vd, false);
+		copy = txn_add(t, vol->fixed_copy, c->vd, false);
 		if (!copy)
 			return t->err;
 		memcpy(copy, t->data[i], vs->blk_size);
-		copy->addr = ADVFS_W64(advfs5_addr(vd, vol->meta_copy));
+		copy->addr = ADVFS_W64(advfs5_addr(c->vd, vol->meta_copy));
+		t->c[t->nr - 1].part = c->part;
+		for (k = 0; c->part && k < nr_part; k++) {
+			if (t->part[k].bh != c->bh)
+				continue;
+			/* The one that is alone has no parts */
+			if (t->nr_part == TXN_PARTS)
+				return advfs_v5_txn_fail(t, -EAGAIN);
+			t->part[t->nr_part] = t->part[k];
+			t->part[t->nr_part++].bh = vol->fixed_copy;
+		}
 	}
 	return 0;
 }
 
+static int txn_check_cell(struct v5_txn *t, uint32_t blk, uint32_t off)
+{
+	const advfs5_cell_t *c = (const void *)(t->data[blk] + off);
+	enum advfs5_cell_state state;
+	uint32_t type;
+
+	if (!t->c[blk].fresh && advfs_log5_same(c, t->c[blk].bh->b_data + off,
+	    sizeof(*c)))
+		return 0;
+	state = advfs5_cell_check(c, V5_SB(t->sb)->blk_size, NULL, &type);
+	if (state == ADVFS5_CELL_OK)
+		return 0;
+	WARN_ONCE(1, "a transaction has made a wrong cell");
+	advfs_err(t->sb, "file %llu of fileset %llu is not changed, its cell would be wrong: %s, type of the record: %u\n",
+	    ADVFS_R64(c->file), ADVFS_R64(c->fileset),
+	    advfs5_cell_strstate(state), type);
+	return advfs_v5_txn_fail(t, -EIO);
+}
+
 /* What this transaction has changed in cells must be right, or the next one who
- * reads the file finds it damaged. Others in the block were not its business. */
+ * reads the file finds it damaged. Others in the block were not its business. What it
+ * owns is checked before the end, and there only what it has got since. */
 static int txn_check_cells(struct v5_txn *t)
 {
-	const uint32_t size = V5_SB(t->sb)->blk_size;
-	const uint32_t n = advfs5_cells_per_blk(size);
-	uint32_t i, k, type;
+	const uint32_t n = advfs5_cells_per_blk(V5_SB(t->sb)->blk_size);
+	uint32_t i, k;
 
-	for (i = 0; i < t->nr; i++) {
-		const advfs5_blk_t *h = (const void *)t->data[i];
-		const advfs5_cell_t *c = (const void *)(h + 1);
-		const advfs5_cell_t *old = (const void *)(
-		    t->c[i].bh->b_data + sizeof(*h));
-
-		if (ADVFS_R32(h->magic) != ADVFS5_BLK_CELLS)
+	for (i = 0; i < t->nr && !t->err; i++) {
+		if (ADVFS_R32(((const advfs5_blk_t *)t->data[i])->magic) !=
+		    ADVFS5_BLK_CELLS)
 			continue;
-		for (k = 0; k < n; k++) {
-			enum advfs5_cell_state state;
-
-			if (!t->c[i].fresh && advfs_log5_same(&c[k], &old[k],
-			    sizeof(*c)))
-				continue;
-			state = advfs5_cell_check(&c[k], size, NULL, &type);
-			if (state == ADVFS5_CELL_OK)
-				continue;
-			WARN_ONCE(1, "a transaction has made a wrong cell");
-			advfs_err(t->sb, "file %llu of fileset %llu is not changed, its cell would be wrong: %s, type of the record: %u\n",
-			    ADVFS_R64(c[k].file), ADVFS_R64(c[k].fileset),
-			    advfs5_cell_strstate(state), type);
-			return advfs_v5_txn_fail(t, -EIO);
-		}
+		for (k = t->nr_checked; k < t->nr_part && !t->err; k++)
+			if (t->part[k].bh == t->c[i].bh)
+				txn_check_cell(t, i, t->part[k].off);
+		for (k = 0; k < n && !t->parts_only && !t->c[i].part &&
+		    !t->err; k++)
+			txn_check_cell(t, i, sizeof(advfs5_blk_t) +
+			    k * sizeof(advfs5_cell_t));
 	}
-	return 0;
+	t->nr_checked = t->nr_part;
+	return t->err;
 }
 
 /* Bitmap and summary get what the transaction has allocated and freed */
@@ -2827,11 +2879,12 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 	for (i = 0; i < t->nr_map && !t->err; i++)
 		if (WARN_ON_ONCE(!t->map[i].done))
 			advfs_v5_txn_fail(t, -EIO);
+	if (t->parts_only && !t->err)
+		txn_check_cells(t);
 	/* From here on one after the other */
 	mutex_lock(&vs->commit_lock);
 	if (!t->err) {
 		txn_join_parts(t);
-		t->ending = true;
 		txn_book_space(t);
 		txn_book_use(t);
 		txn_book_room(t);
@@ -2841,8 +2894,10 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 	if (!t->err)
 		txn_copy_fixed(t);
 	if (!t->err && (t->nr || t->nr_free)) {
-		for (i = 0; i < t->nr; i++)
+		for (i = 0; i < t->nr; i++) {
 			t->c[i].data = t->data[i];
+			t->c[i].nr_part = t->nr_part;
+		}
 		/* Readers of these maps wait until the blocks are changed. No
 		 * thread has more than one of them but this. */
 		for (i = 0; i < t->nr_map; i++)

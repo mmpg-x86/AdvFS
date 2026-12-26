@@ -169,6 +169,24 @@ static void scribble(struct worker *w, uint8_t *data)
 	}
 }
 
+/* Only two parts of the change count, and all others are garbage */
+static void only_parts(struct worker *w, struct advfs_log5_change *c,
+    struct advfs_log5_part *part, uint8_t *data)
+{
+	const uint32_t n = (w->t->size - sizeof(advfs5_blk_t)) / 8;
+	uint8_t *want = want_of(w->t, c->bh->b_blocknr);
+	uint32_t i;
+
+	for (i = 0; i < 2; i++) {
+		uint32_t len = 1 + rnd(w, 64), at = rnd(w, n - len);
+
+		part[i] = (struct advfs_log5_part){ .bh = c->bh, .len = len * 8,
+			.off = sizeof(advfs5_blk_t) + at * 8 };
+		prandom_bytes_state(&w->rnd, data + part[i].off, len * 8);
+		memcpy(want + part[i].off, data + part[i].off, len * 8);
+	}
+}
+
 static bool is_changed(const struct advfs_log5_change *c, uint32_t nr,
     uint32_t blk)
 {
@@ -217,6 +235,7 @@ static void transaction(struct worker *w)
 {
 	struct log5_test *t = w->t;
 	struct advfs_log5_change c[MAX_CHANGES];
+	struct advfs_log5_part part[2 * MAX_CHANGES] = {};
 	struct advfs_log5_free f[2];
 	uint32_t nr = 0, nr_free = 0, n, i, blk;
 
@@ -228,8 +247,13 @@ static void transaction(struct worker *w)
 		if (!rnd(w, 8))
 			check_buffer(w, blk);
 		memcpy(w->buf[nr], want_of(t, blk), t->size);
-		c[nr++] = (struct advfs_log5_change){
-			.bh = __getblk(t->vol->bdev, blk, t->size) };
+		c[nr] = (struct advfs_log5_change){
+			.bh = __bread(t->vol->bdev, blk, t->size) };
+		if (!c[nr].bh) {
+			w->error = "a block cannot be read";
+			break;
+		}
+		nr++;
 	}
 	for (n = rnd(w, 3); n && nr < MAX_CHANGES && !w->error; n--) {
 		struct advfs5_blk_owner owner;
@@ -264,6 +288,12 @@ static void transaction(struct worker *w)
 		c[i].vd = 1;
 		c[i].data = w->buf[i];
 		scribble(w, w->buf[i]);
+		if (!c[i].fresh && rnd(w, 2)) {
+			only_parts(w, &c[i], &part[2 * i], w->buf[i]);
+			c[i].part = part;
+			c[i].nr_part = ARRAY_SIZE(part);
+			continue;
+		}
 		memcpy(want_of(t, c[i].bh->b_blocknr), w->buf[i], t->size);
 	}
 	if (nr + nr_free) {

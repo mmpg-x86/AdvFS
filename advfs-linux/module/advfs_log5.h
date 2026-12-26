@@ -116,6 +116,12 @@ struct advfs_log5 {
 	struct advfs_log5_mark	mark;		/* with one of these two */
 };
 
+/* A part of a block, in whole numbers of 64 bits */
+struct advfs_log5_part {
+	const struct buffer_head *bh;
+	uint32_t		off, len;
+};
+
 /* A block that a transaction has changed */
 struct advfs_log5_change {
 	struct buffer_head	*bh;		/* with the size of a block */
@@ -123,6 +129,10 @@ struct advfs_log5_change {
 	const void		*data;		/* new contents */
 	bool			fresh;		/* it was not metadata before,
 						 * or of another owner */
+	/* If this is not NULL, only the parts for bh in this list are the new
+	 * contents. The rest of data does not matter. */
+	const struct advfs_log5_part *part;
+	uint32_t		nr_part;
 };
 
 /* Blocks that a transaction has freed */
