@@ -34,6 +34,7 @@ advfs-y += advfs_v5_inode.o
 advfs-y += advfs_v5_data.o
 advfs-y += advfs_v5_defrag.o
 advfs-y += advfs_v5_dir.o
+advfs-y += advfs_v5_fsmap.o
 advfs-y += advfs_v5_index.o
 
 # KUnit tests, which run when the module is loaded. For a kernel with

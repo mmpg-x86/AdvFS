@@ -5,6 +5,7 @@
 
 #include <linux/buffer_head.h>
 #include <linux/fiemap.h>
+#include <linux/fsmap.h>
 #include <linux/pagemap.h>
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
@@ -801,6 +802,16 @@ long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
 		return v5_ioctl_set_label(file, (const char __user *)arg);
+	case FS_IOC_GETFSMAP:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		err = mutex_lock_killable(vols_lock);
+		if (err)
+			return err;
+		err = advfs_v5_getfsmap(file_inode(file)->i_sb,
+		    (struct fsmap_head __user *)arg);
+		mutex_unlock(vols_lock);
+		return err;
 	case ADVFS_IOC_DEFRAG:
 		return v5_ioctl_defrag(file,
 		    (struct advfs_defrag_info __user *)arg);

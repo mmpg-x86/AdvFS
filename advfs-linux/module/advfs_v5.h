@@ -545,6 +545,10 @@ int advfs_v5_may_change(struct inode *inode);
 int advfs_v5_defrag(struct inode *inode, uint64_t pos, uint64_t end,
     uint64_t *moved);
 
+/* advfs_v5_fsmap.c */
+struct fsmap_head;
+int advfs_v5_getfsmap(struct super_block *sb, struct fsmap_head __user *to);
+
 /* advfs_v5_dir.c */
 extern const struct file_operations advfs_v5_dir_fops;
 extern const struct export_operations advfs_v5_export_ops;
