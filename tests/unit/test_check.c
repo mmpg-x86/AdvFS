@@ -1368,6 +1368,20 @@ attr_body(void)
 		CHECK(check(false, false).nerr == 0);
 	}
 
+	/* The new ones say in which directory the file is */
+	fill();
+	root_name("name", FIRST + 1U);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
+	memset(pg.bsMCA[1].bsMR0 + off, 0xa5, sizeof(hdr) + sizeof(st));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(check(true, true).nleft == 0);
+	CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+	CHECK(f.has_attr && f.attr.mode == (S_IFREG | 0600U));
+	CHECK(f.attr.dir.num == ADVFS_TAG_ROOT && f.attr.dir.seq != 0);
+	advfs_file_close(&f);
+	CHECK(check(false, false).nerr == 0);
+
 	/* A type that other records have does not hide them */
 	fill();
 	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
@@ -1497,6 +1511,9 @@ map_over(void)
 		if (advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK) {
 			/* Not even a copy of its contents */
 			CHECK((f.map.err == ADVFS_MAP_OK) == (i == LEAKED));
+			/* Whose contents these were is not known */
+			CHECK(f.attr.mode == (S_IFREG |
+			    (i == LEAKED ? 0600U : 0644U)));
 			advfs_file_close(&f);
 		}
 		if (i == LEAKED || i == OWN_CHAIN_HDR || i == NO_VOLUME)
