@@ -27,13 +27,7 @@
 
 #include "mkfs.h"
 
-#define KIB		1024ULL
-#define MIB		(1024ULL * KIB)
-#define GIB		(1024ULL * MIB)
-/* The format allows 1 GiB, but a mount after a crash needs up to 8 times as much
- * memory as the log has */
-#define LOG_MAX		(256U * MIB)
-
+#define MIB		(1024ULL * 1024U)
 #define FSET		1U	/* number of the only fileset */
 #define REUSE		1U	/* of it and of its root folder */
 #define CELL_BLKS	3U	/* a map, the fixed cells, and one more */
@@ -65,34 +59,19 @@ div_up(uint64_t a, uint64_t b)
 	return a / b + (a % b != 0);
 }
 
-static uint64_t
-log_min(uint32_t blk_size)
-{
-	return blk_size == 65536U ? 32U * MIB : blk_size == 16384U ?
-	    8U * MIB : 2U * MIB;
-}
-
 /* The size of the log in bytes, or 0 */
 static uint64_t
 log_bytes(const struct v5 *m)
 {
-	const uint64_t min = log_min(m->blk_size);
+	const uint64_t min = advfs5_jrnl_min(m->blk_size);
 	uint64_t len = m->log_size;
 
-	if (len == 0 && m->size < 8U * GIB) {
-		len = m->size / 128U;
-		if (len < min)
-			len = min;
-	} else if (len == 0) {
-		len = m->size / 2048U;
-		if (len < 64U * MIB)
-			len = 64U * MIB;
-		if (len > LOG_MAX)
-			len = LOG_MAX;
-	} else if (len < min || len > LOG_MAX) {
+	if (len == 0) {
+		len = advfs5_jrnl_size(m->size, m->blk_size);
+	} else if (len < min || len > ADVFS5_JRNL_NEW_MAX) {
 		fprintf(stderr, "mkfs_advfs: with blocks of %u bytes a log has "
 		    "%u to %u MiB\n", m->blk_size, (unsigned)(min / MIB),
-		    (unsigned)(LOG_MAX / MIB));
+		    (unsigned)(ADVFS5_JRNL_NEW_MAX / MIB));
 		return 0;
 	}
 	len -= len % ADVFS5_HDR_UNIT;

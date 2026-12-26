@@ -943,6 +943,31 @@ advfs5_jrnl_end(advfs5_jrnl_t *j)
 	return rc;
 }
 
+uint64_t
+advfs5_jrnl_min(uint32_t blk_size)
+{
+	return blk_size == 65536U ? 32U << 20 : blk_size == 16384U ? 8U << 20 :
+	    2U << 20;
+}
+
+uint64_t
+advfs5_jrnl_size(uint64_t bytes, uint32_t blk_size)
+{
+	const uint64_t min = advfs5_jrnl_min(blk_size);
+	uint64_t len;
+
+	if (bytes < 8ULL << 30) {
+		len = bytes / 128U;
+		len = len < min ? min : len;
+	} else {
+		len = bytes / 2048U;
+		len = len < 64U << 20 ? 64U << 20 : len;
+		len = len > ADVFS5_JRNL_NEW_MAX ? ADVFS5_JRNL_NEW_MAX :
+		    len;
+	}
+	return len - len % ADVFS5_HDR_UNIT;
+}
+
 int
 advfs5_jrnl_format(const advfs5_dev_t *v)
 {

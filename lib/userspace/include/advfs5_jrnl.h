@@ -144,6 +144,15 @@ uint32_t advfs5_jrnl_room(const advfs5_jrnl_t *j);
 int advfs5_jrnl_commit(advfs5_jrnl_t *j, const advfs5_change_t *c, uint32_t n);
 int advfs5_jrnl_end(advfs5_jrnl_t *j);
 
+/* The format allows 1 GiB, but a mount after a crash needs up to 8 times as much
+ * memory as the log has */
+#define ADVFS5_JRNL_NEW_MAX	(256U << 20)
+
+/* The smallest log that mkfs_advfs makes with blocks of this size, and the usual one
+ * for a volume of so many bytes */
+uint64_t advfs5_jrnl_min(uint32_t blk_size);
+uint64_t advfs5_jrnl_size(uint64_t bytes, uint32_t blk_size);
+
 /*
  * Make an empty log where v->h says, which needs not be on the disk yet.  What
  * is in the place does not matter if the UUID of the metadata is a new one.
