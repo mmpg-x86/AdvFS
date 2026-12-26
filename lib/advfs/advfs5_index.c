@@ -287,11 +287,6 @@ walk(struct advfs5_index *ix, const struct advfs5_map_io *io, uint64_t key,
 		p->at[level] = child(blk, key, &want);
 		addr = value(blk, p->at[level]);
 	}
-	/* That the leaves have more or less entries than the record says is only
-	 * seen when there is one leaf */
-	if (ix->height == 1 ? ix->count != count_of(p->blk[0]) :
-	    ix->count < 2)
-		return ADVFS5_MAP_DAMAGED;
 	return ADVFS5_MAP_OK;
 }
 
@@ -310,7 +305,7 @@ take_out(struct advfs5_index *ix, const struct advfs5_map_io *io,
 		if (++level == ix->height) {
 			ix->height = 0;
 			ix->root = 0;
-			return ix->count ? ADVFS5_MAP_DAMAGED : ADVFS5_MAP_OK;
+			return ADVFS5_MAP_OK;
 		}
 	}
 	e = entries(p->blk[level]);
@@ -325,7 +320,7 @@ take_out(struct advfs5_index *ix, const struct advfs5_map_io *io,
 	while (ix->height > 1) {
 		const struct advfs5_tree_want want = { ix->height - 2, 0,
 			NO_END };
-		const void *blk = io->get(io->ctx, ix->root);
+		const void *blk = io->look(io->ctx, ix->root);
 		uint64_t addr;
 
 		if (blk == NULL)
@@ -336,7 +331,7 @@ take_out(struct advfs5_index *ix, const struct advfs5_map_io *io,
 		/* The one that was freed above */
 		if (want.level < level && addr == p->addr[want.level])
 			return ADVFS5_MAP_DAMAGED;
-		blk = io->get(io->ctx, addr);
+		blk = io->look(io->ctx, addr);
 		if (blk == NULL)
 			return ADVFS5_MAP_IO;
 		if (!fits(blk, &want))
@@ -353,30 +348,44 @@ take_out(struct advfs5_index *ix, const struct advfs5_map_io *io,
 /* Changes                                                            */
 /* ------------------------------------------------------------------ */
 
-/* The leaf with a key, and the entry there in p->at[0] */
+/* The block of the folder for a key. This only reads. */
 static enum advfs5_map_state
 lookup(const struct advfs5_index *ix, const struct advfs5_map_io *io,
-    uint64_t key, struct path *p, uint64_t *blk)
+    uint64_t key, uint64_t *to)
 {
-	struct advfs5_index same = *ix;		/* nothing changes it */
-	enum advfs5_map_state state;
+	struct advfs5_tree_want want = { ix->height - 1, 0, NO_END };
+	uint64_t addr = ix->root;
 
-	*blk = NONE;
+	*to = NONE;
 	if (ix->height == 0)
 		return ix->count ? ADVFS5_MAP_DAMAGED : ADVFS5_MAP_OK;
-	state = walk(&same, io, key, false, p);
-	if (state == ADVFS5_MAP_OK && key_of(p->blk[0], p->at[0]) == key)
-		*blk = value(p->blk[0], p->at[0]);
-	return state;
+	if (ix->height > ADVFS5_INDEX_MAX_HEIGHT)
+		return ADVFS5_MAP_DAMAGED;
+	for (;;) {
+		const void *blk = io->look(io->ctx, addr);
+		bool leaf = want.level == 0;
+
+		if (blk == NULL)
+			return ADVFS5_MAP_IO;
+		if (!advfs5_index_step(blk, key, &want, &addr))
+			return ADVFS5_MAP_DAMAGED;
+		if (!leaf)
+			continue;
+		/* That the leaves have more or less entries than the record says is
+		 * only seen when there is one leaf */
+		if (ix->height == 1 ? ix->count != count_of(blk) :
+		    ix->count < 2)
+			return ADVFS5_MAP_DAMAGED;
+		*to = addr;
+		return ADVFS5_MAP_OK;
+	}
 }
 
 enum advfs5_map_state
 advfs5_index_find(const struct advfs5_index *ix, const struct advfs5_map_io *io,
     uint64_t hash, uint32_t pos, uint64_t *blk)
 {
-	struct path p;
-
-	return lookup(ix, io, advfs5_index_key(hash, pos), &p, blk);
+	return lookup(ix, io, advfs5_index_key(hash, pos), blk);
 }
 
 enum advfs5_map_state
@@ -396,7 +405,7 @@ advfs5_index_add(struct advfs5_index *ix, const struct advfs5_map_io *io,
 		if (pos == ADVFS5_INDEX_MAX_SAME)
 			return ADVFS5_MAP_FULL;
 		key = advfs5_index_key(hash, pos);
-		state = lookup(ix, io, key, &p, &old);
+		state = lookup(ix, io, key, &old);
 		if (state != ADVFS5_MAP_OK)
 			return state;
 		if (old == NONE)
@@ -436,7 +445,7 @@ advfs5_index_remove(struct advfs5_index *ix, const struct advfs5_map_io *io,
 	struct path p;
 
 	for (pos = 0; pos < ADVFS5_INDEX_MAX_SAME; pos++) {
-		state = lookup(ix, io, advfs5_index_key(hash, pos), &p, &old);
+		state = lookup(ix, io, advfs5_index_key(hash, pos), &old);
 		if (state != ADVFS5_MAP_OK)
 			return state;
 		if (old == NONE)
@@ -450,16 +459,19 @@ advfs5_index_remove(struct advfs5_index *ix, const struct advfs5_map_io *io,
 	/* The last one gets the position */
 	pos--;
 	if (found != pos) {
-		state = lookup(ix, io, advfs5_index_key(hash, found), &p, &old);
+		state = walk(ix, io, advfs5_index_key(hash, found), false, &p);
 		if (state != ADVFS5_MAP_OK)
 			return state;
 		entries(p.blk[0])[p.at[0]].at = ADVFS_W64(last);
 	}
-	state = lookup(ix, io, advfs5_index_key(hash, pos), &p, &old);
+	state = walk(ix, io, advfs5_index_key(hash, pos), false, &p);
 	if (state != ADVFS5_MAP_OK)
 		return state;
 	ix->count--;
-	return take_out(ix, io, &p);
+	state = take_out(ix, io, &p);
+	if (state == ADVFS5_MAP_OK && ix->height == 0 && ix->count)
+		return ADVFS5_MAP_DAMAGED;
+	return state;
 }
 
 enum advfs5_map_state
@@ -469,17 +481,24 @@ advfs5_index_cut(struct advfs5_index *ix, const struct advfs5_map_io *io)
 	struct path p;
 	uint32_t n;
 
-	if (ix->height == 0)
-		return ix->count ? ADVFS5_MAP_DAMAGED : ADVFS5_MAP_OK;
+	if (ix->height == 0) {
+		ix->count = 0;
+		return ADVFS5_MAP_OK;
+	}
 	state = walk(ix, io, NO_END, false, &p);
 	if (state != ADVFS5_MAP_OK)
 		return state;
 	/* As if it had one entry, which goes away */
 	n = count_of(p.blk[0]);
-	if (ix->count < n)
-		return ADVFS5_MAP_DAMAGED;
 	memset(&entries(p.blk[0])[1], 0, (n - 1) * sizeof(advfs5_extent_t));
 	head(p.blk[0])->count = ADVFS_W32(1);
-	ix->count -= n;
-	return take_out(ix, io, &p);
+	state = take_out(ix, io, &p);
+	if (state != ADVFS5_MAP_OK)
+		return state;
+	/* The record has a root as long as it has a count */
+	if (ix->height == 0)
+		ix->count = 0;
+	else
+		ix->count = ix->count > n ? ix->count - n : 1;
+	return ADVFS5_MAP_OK;
 }

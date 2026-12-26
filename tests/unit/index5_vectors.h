@@ -26,8 +26,9 @@ struct index5_name {
 
 struct index5_test {
 	uint8_t		blk[INDEX5_POOL][INDEX5_SIZE];
+	uint8_t		copy[INDEX5_SIZE];	/* of the last one to read */
 	bool		used[INDEX5_POOL];
-	bool		seen[INDEX5_POOL];	/* asked for in this change */
+	bool		seen[INDEX5_POOL];	/* written in this change */
 	uint32_t	nr_used, nr_seen, news;
 	struct index5_name name[INDEX5_NAMES];
 	uint32_t	names;
@@ -101,6 +102,21 @@ index5_get(void *ctx, uint64_t addr)
 		t->nr_seen++;
 	}
 	return t->blk[i];
+}
+
+/* Nothing may be written to it, and it is gone with the next one */
+static const void *
+index5_read(void *ctx, uint64_t addr)
+{
+	struct index5_test *t = ctx;
+	uint64_t i = advfs5_addr_blk(addr) - INDEX5_FIRST;
+
+	if (advfs5_addr_vd(addr) != 1 || i >= INDEX5_POOL || !t->used[i]) {
+		INDEX5_CHECK(t, false);
+		return NULL;
+	}
+	memcpy(t->copy, t->blk[i], INDEX5_SIZE);
+	return t->copy;
 }
 
 static void *
@@ -287,6 +303,7 @@ index5_damaged(struct index5_test *t, enum index5_damage kind)
 	struct advfs5_map_io io = {
 		.ctx = t, .blk_size = INDEX5_SIZE, .tree_max = 4,
 		.get = index5_get, .alloc = index5_alloc, .free = index5_free,
+		.look = index5_read,
 	};
 	const uint32_t height = kind == INDEX5_LEAF ? 3 : 2;
 	enum advfs5_map_state state = ADVFS5_MAP_OK;
@@ -346,6 +363,7 @@ index5_run(struct index5_test *t, uint32_t seed, uint32_t changes)
 	struct advfs5_map_io io = {
 		.ctx = t, .blk_size = INDEX5_SIZE,
 		.get = index5_get, .alloc = index5_alloc, .free = index5_free,
+		.look = index5_read,
 	};
 	struct advfs5_index ix = { 0 };
 	uint32_t i, k, kinds, up = 0;
@@ -373,9 +391,7 @@ index5_run(struct index5_test *t, uint32_t seed, uint32_t changes)
 				return t->line;
 			INDEX5_CHECK(t, state == ADVFS5_MAP_OK);
 			INDEX5_CHECK(t, t->news <= ADVFS5_INDEX_NEW_BLKS);
-			INDEX5_CHECK(t, seed % 3 == 0 || n.hash == ~0ULL ||
-			    n.hash >> 48 << 48 == n.hash ||
-			    t->nr_seen <= ADVFS5_INDEX_MAX_HEIGHT);
+			INDEX5_CHECK(t, t->nr_seen <= ADVFS5_INDEX_MAX_HEIGHT);
 			t->name[t->names++] = n;
 		} else if (t->names) {
 			k = index5_rnd(t, t->names);
@@ -388,31 +404,29 @@ index5_run(struct index5_test *t, uint32_t seed, uint32_t changes)
 			INDEX5_CHECK(t, advfs5_index_remove(&ix, &io, n.hash,
 			    n.blk) == ADVFS5_MAP_OK);
 			INDEX5_CHECK(t, t->news == 0);
-			INDEX5_CHECK(t, seed % 3 == 0 || n.hash == ~0ULL ||
-			    n.hash >> 48 << 48 == n.hash ||
-			    t->nr_seen <= ADVFS5_INDEX_OLD_BLKS);
+			INDEX5_CHECK(t, t->nr_seen <= ADVFS5_INDEX_OLD_BLKS);
 			t->name[k] = t->name[--t->names];
 		} else {
 			continue;
 		}
+		index5_begin(t);
 		index5_look(t, &ix, &io, n.hash);
 		index5_look(t, &ix, &io, index5_new_hash(t, kinds));
+		INDEX5_CHECK(t, !t->nr_seen);
 		if (i % (changes / INDEX5_WALKS + 1) == 0 || i + 1 == changes)
 			index5_compare(t, &ix, io.tree_max);
 	}
 	index5_compare(t, &ix, io.tree_max);
 	INDEX5_CHECK(t, advfs5_index_add(&ix, &io, 1,
 	    ADVFS5_INDEX_MAX_BLK + 1) == ADVFS5_MAP_RANGE);
-	if (ix.height == 1 && seed % 2) {
-		ix.count++;
-		INDEX5_CHECK(t, advfs5_index_cut(&ix, &io) ==
-		    ADVFS5_MAP_DAMAGED);
-		return t->line;
-	}
+	/* This also has to work when the count is wrong */
+	if (seed % 2)
+		ix.count = index5_rnd(t, 2 * INDEX5_NAMES);
 	for (i = 0; ix.height && !t->line; i++) {
 		index5_begin(t);
 		INDEX5_CHECK(t, advfs5_index_cut(&ix, &io) == ADVFS5_MAP_OK &&
-		    !t->news && i < INDEX5_POOL);
+		    !t->news && i < INDEX5_POOL && !ix.count == !ix.height &&
+		    t->nr_seen <= ADVFS5_INDEX_OLD_BLKS);
 	}
 	INDEX5_CHECK(t, !ix.count && !ix.root && !t->nr_used);
 	return t->line;

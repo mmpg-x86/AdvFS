@@ -28,7 +28,7 @@ struct advfs5_index {
  * the way to a leaf. */
 #define ADVFS5_INDEX_NEW_BLKS	(ADVFS5_INDEX_MAX_HEIGHT + 1U)
 /* The most blocks that one name less changes or frees: the way to a leaf, and if the
- * root goes, the way to another one. Names with the same hash can be in more. */
+ * root goes, the way to another one. */
 #define ADVFS5_INDEX_OLD_BLKS	(2U * ADVFS5_INDEX_MAX_HEIGHT - 1U)
 
 /* SipHash-2-4 of the bytes of a name, of which the index has the lowest 48 bits */
@@ -51,7 +51,8 @@ bool advfs5_index_step(const void *blk, uint64_t key,
     struct advfs5_tree_want *want, uint64_t *at);
 
 /*
- * The changes. io is as for a map, without list_max, and tree_max is 4 or more.
+ * The changes. io is as for a map, with look and without list_max, and tree_max is 4
+ * or more. Blocks that are only read come from look, and not from get.
  * After an error the caller throws all changes away. ADVFS5_MAP_FULL if the index
  * cannot have this name.
  */
@@ -71,7 +72,7 @@ enum advfs5_map_state advfs5_index_remove(struct advfs5_index *ix,
     const struct advfs5_map_io *io, uint64_t hash, uint64_t blk);
 
 /* Free the last leaf, and what is empty then. The whole index is gone after enough
- * of these. */
+ * of these. The count can be wrong, as nothing else of the index is used then. */
 enum advfs5_map_state advfs5_index_cut(struct advfs5_index *ix,
     const struct advfs5_map_io *io);
 

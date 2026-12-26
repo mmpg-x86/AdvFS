@@ -45,6 +45,9 @@ struct advfs5_map_io {
 	/* A new one, with a header and zeros after that */
 	void		*(*alloc)(void *ctx, uint64_t *addr);
 	bool		(*free)(void *ctx, uint64_t addr);
+	/* Only for an index: a block to read, as the change has left it so far. It
+	 * is there until the next call of this one. */
+	const void	*(*look)(void *ctx, uint64_t addr);
 };
 
 /* The most blocks that one change can take from the caller, and change */
