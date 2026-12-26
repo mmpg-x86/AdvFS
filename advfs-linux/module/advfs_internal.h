@@ -94,6 +94,26 @@ struct advfs_defrag_info {
 
 #define ADVFS_IOC_DEFRAG	_IOWR(ADVFS_IOC_MAGIC, 4, struct advfs_defrag_info)
 
+/* To list the volumes: the first one with this number or a higher one. ENOENT if
+ * there is none. While a volume is removed, its free space gets larger until all of it
+ * is free, and then it is not in the list any more. Version 5 only. */
+struct advfs_volume_stat {
+	uint32_t	vd_index;	/* 0 for the first volume, returned */
+	uint32_t	state;		/* the rest is returned: ADVFS_VOLUME_ */
+	uint64_t	size;		/* bytes */
+	uint64_t	free;		/* bytes */
+	uint64_t	member;		/* as in the table of volumes */
+	uint64_t	spare[4];	/* 0 */
+	char		path[256];	/* empty for the one that was mounted */
+};
+
+#define ADVFS_VOLUME_IN_USE	1U
+#define ADVFS_VOLUME_ADDING	2U
+#define ADVFS_VOLUME_REMOVING	3U	/* also after a removal that was
+					 * interrupted by the end of the mount */
+
+#define ADVFS_IOC_VOLUME_STAT	_IOWR(ADVFS_IOC_MAGIC, 5, struct advfs_volume_stat)
+
 /* The number and the modes are those of XFS_IOC_GOINGDOWN */
 #define ADVFS_IOC_GOINGDOWN	_IOR('X', 125, __u32)
 #define ADVFS_GOING_DEFAULT	0	/* write everything first */
