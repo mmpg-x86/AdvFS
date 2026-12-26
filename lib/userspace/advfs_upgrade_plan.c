@@ -973,6 +973,10 @@ say_space(const advfs_upgrade_plan_t *plan, FILE *out)
 		    plan->log_cnt * KIB_BLK, (plan->longest - 1U) * KIB_BLK);
 	else if (!plan->enough)
 		fprintf(out, "There is not enough free space\n");
+	if (!plan->enough)
+		fprintf(out, "Way out: remove files, or move them to another "
+		    "volume, until there is enough.  Or\nmake a new volume, and "
+		    "copy the files to it with advfs-migrate.\n");
 }
 
 static bool

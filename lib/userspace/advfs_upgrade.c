@@ -685,7 +685,9 @@ advfs_upgrade_check(advfs_dom_t *dom, bool verbose, FILE *out)
 		way_out(&u);
 		return ADVFS_E_CORRUPT;
 	}
-	if (dom->nvol != 1U || !advfs_dom_complete(dom)) {
+	/* Any of them can have been given alone */
+	if (dom->nvol != 1U || dom->vol[0].vd != 1U ||
+	    !advfs_dom_complete(dom)) {
 		bad_format(&u, "A filesystem with several volumes cannot be "
 		    "upgraded.");
 		way_out(&u);
