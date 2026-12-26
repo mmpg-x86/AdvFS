@@ -35,6 +35,9 @@ struct log5_mem {
 						 * ADVFS5_LOG_NO_PAGE */
 	int			error;		/* with this */
 	uint32_t		nr_read;	/* pages */
+	uint32_t		fail_at;	/* all reads from this one
+						 * on fail, or 0 */
+	uint32_t		calls;
 };
 
 /*
@@ -200,6 +203,8 @@ log5_read(void *ctx, uint64_t off, void *buf, size_t len)
 
 	if (off + len > sizeof(m->log))
 		return -1;
+	if (++m->calls >= m->fail_at && m->fail_at)
+		return -12;
 	if (m->bad_page != ADVFS5_LOG_NO_PAGE &&
 	    at <= m->bad_page * ADVFS5_LOG_PGSZ &&
 	    m->bad_page * ADVFS5_LOG_PGSZ < at + len)
@@ -435,6 +440,68 @@ log5_run(const struct log5_vector *v, struct log5_mem *m)
 	if (memcmp(m->data, m->want, sizeof(m->data)))
 		return "wrong contents";
 	return NULL;
+}
+
+/* The log of the test of errors, false if it cannot be made */
+static inline bool
+log5_make_errors(struct log5_mem *m, uint32_t kind)
+{
+	static const struct log5_vector clean = { .change = LOG5_CLEAN };
+	/* In front of the tail, so nothing is probed after it */
+	uint8_t *p = m->log[1 + 28];
+
+	if (!log5_make(m))
+		return false;
+	if (kind == 1)
+		log5_change(m, &clean);
+	if (kind == 2) {
+		/* It starts like a segment with three pages */
+		memcpy(p, m->log[1 + 30], ADVFS5_LOG_PGSZ);
+		log5_put32(p + offsetof(advfs5_logpg_t, seq), 14);
+		log5_seal_page(p);
+	}
+	return true;
+}
+
+/*
+ * Let the reads fail from each one of the scan and of the replay on. None of
+ * these errors may look like the end of the log. 0, or the first read whose
+ * error is not noticed, with 1000 more for each kind of log.
+ */
+static inline uint32_t
+log5_run_errors(struct log5_mem *m)
+{
+	uint32_t i, kind, at;
+
+	for (kind = 0; kind < 3; kind++) {
+		for (at = 1; ; at++) {
+			struct advfs5_log_io io = { .read = log5_read,
+				.ctx = m, .buf = m->buf,
+				/* So that each page needs its own read */
+				.buf_pages = 1 };
+			enum advfs5_log_state state;
+
+			if (at == 1000 || !log5_make_errors(m, kind))
+				return 1000 * kind + at;
+			m->fail_at = at;
+			state = advfs5_log_scan(&io, &m->geo, &m->scan);
+			if (state == ADVFS5_LOG_OK && !io.error) {
+				for (i = 0; i < LOG5_NBLK; i++)
+					m->blk[i].data = m->data[i];
+				state = advfs5_log_replay(&io, &m->geo,
+				    &m->scan, LOG5_BLK, log5_get, m);
+			}
+			if (m->calls < at) {
+				/* No read is left that can fail */
+				if (state != ADVFS5_LOG_OK || at < 8)
+					return 1000 * kind + at;
+				break;
+			}
+			if (state != ADVFS5_LOG_IO || io.error != -12)
+				return 1000 * kind + at;
+		}
+	}
+	return 0;
 }
 
 struct log5_geo_vector {

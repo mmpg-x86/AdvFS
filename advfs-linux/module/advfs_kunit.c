@@ -261,6 +261,8 @@ static void advfs_test_log5(struct kunit *test)
 		KUNIT_EXPECT_NULL_MSG(test, why, "%s: %s",
 		    log5_vectors[i].name, why);
 	}
+	KUNIT_EXPECT_EQ_MSG(test, log5_run_errors(mem), 0,
+	    "this read can fail without notice");
 	kvfree(mem);
 
 	for (i = 0; i < ARRAY_SIZE(log5_geo_vectors); i++)

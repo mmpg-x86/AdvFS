@@ -1277,7 +1277,8 @@ static int log5_recover(struct advfs_log5 *l)
 		return -ENOMEM;
 
 	state = advfs5_log_scan(&io, g, &scan);
-	if (state != ADVFS5_LOG_OK)
+	/* An error must never look like the end of the log */
+	if (state != ADVFS5_LOG_OK || io.error)
 		goto bad;
 	if (scan.bad_page != ADVFS5_LOG_NO_PAGE)
 		pr_warn("page %u of the journal (byte %llu) cannot be read, and the journal ends in front of it\n",
@@ -1287,7 +1288,7 @@ static int log5_recover(struct advfs_log5 *l)
 	/* All in memory first. This finds the damage that the scan did not. */
 	state = advfs5_log_replay(&io, g, &scan, l->blk_size, log5_replay_get,
 	    &rp);
-	if (state != ADVFS5_LOG_OK) {
+	if (state != ADVFS5_LOG_OK || io.error) {
 		scan.bad_page = io.bad_page;
 		log5_replay_end(l, &rp, false);
 		if (rp.err) {
