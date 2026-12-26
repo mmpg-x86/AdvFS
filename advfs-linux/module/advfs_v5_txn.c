@@ -1379,21 +1379,10 @@ void *advfs_v5_init_blk(struct v5_txn *t, uint64_t addr,
 	return data;
 }
 
-/* The bitmap does not have these blocks yet */
-static bool space_taken(const struct v5_txn *t, uint32_t vd, uint64_t blk)
-{
-	uint32_t i;
-
-	for (i = 0; i < t->nr_take; i++)
-		if (t->take[i].vd == vd && blk >= t->take[i].blk &&
-		    blk < t->take[i].blk + t->take[i].count)
-			return true;
-	return false;
-}
-
 /* Blocks that get free need a mark until the log says so. A block that a damaged file
  * has too, and that was freed with the other one, can have one already, which must not
- * get lost. If that transaction has not ended yet, only the marks show it. */
+ * get lost. If that transaction has not ended yet, only the marks show it. One that this
+ * transaction has taken is free in the bitmap until the end, and no good file has it. */
 static int space_mark_free(struct v5_txn *t, struct v5_vol *vol, uint64_t blk,
     uint32_t len)
 {
@@ -1404,10 +1393,6 @@ static int space_mark_free(struct v5_txn *t, struct v5_vol *vol, uint64_t blk,
 	uint32_t first, n, done;
 	bool twice = false;
 
-	if (space_taken(t, vol->vd, blk)) {
-		busy_add(vol, size, blk, len, true);
-		return t->err;
-	}
 	for (done = 0; done < len && !t->err; done += n) {
 		struct buffer_head *bh;
 		const void *map;
