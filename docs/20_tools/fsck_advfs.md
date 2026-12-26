@@ -13,10 +13,11 @@
 (`--upgrade`),
 [`lib/userspace/advfs_upgrade_run.c`](../../lib/userspace/advfs_upgrade_run.c),
 [`lib/userspace/advfs_upgrade_end.c`](../../lib/userspace/advfs_upgrade_end.c),
-[`lib/userspace/advfs_upgrade_back.c`](../../lib/userspace/advfs_upgrade_back.c)
+[`lib/userspace/advfs_upgrade_back.c`](../../lib/userspace/advfs_upgrade_back.c),
+[`lib/userspace/advfs_upgrade_restore.c`](../../lib/userspace/advfs_upgrade_restore.c)
 and
 [`lib/userspace/advfs_upgrade_undo.c`](../../lib/userspace/advfs_upgrade_undo.c)
-(`-U`, `-R`).
+(`-U`, `-R`, `--finish-upgrade`).
 
 ---
 
@@ -30,6 +31,7 @@ fsck_advfs -S directory volume ...
 fsck_advfs -n --upgrade [-l size] volume
 fsck_advfs -U undo-file [-l size] volume
 fsck_advfs -R undo-file volume
+fsck_advfs [-n] --finish-upgrade volume
 ```
 
 Give all volumes of the domain.  See [Several volumes](#several-volumes).
@@ -48,6 +50,7 @@ See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 | `--upgrade` | [Tell whether the volume can be upgraded](#whether-a-volume-can-be-upgraded) to version 5.  Only together with `-n`.  Nothing is written. |
 | `-U file` | [Upgrade the volume](#upgrading-a-volume-to-version-5) to version 5, and save in `file` what leads back.  `-U none` saves nothing. |
 | `-R file` | [Go back](#going-back-to-version-4) to version 4 with the undo file of the upgrade. |
+| `--finish-upgrade` | [Write the header again](#writing-the-header-again) that a power cut during an upgrade has damaged, and finish the upgrade.  With `-n`, only tell whether that can be done. |
 | `-l size` | [Size of the log](#size-of-the-log) of version 5.  Only with `--upgrade` or `-U`. |
 | `-v` | Print every message.  Without it, at most 20 messages of one kind are printed in a round. |
 | `--strict` | Leaks make the volume not clean.  With `-p` and `-y`, these are the leaks that are left after the repairs. |
@@ -60,6 +63,9 @@ One-letter options can be combined, as in `-fy` or `-nv`.  `-S`, `--repair`,
 `-R` takes exactly one volume, and `-U` works only on [a filesystem with one
 volume](#what-it-needs).  They cannot be used with each other or with `-n`,
 `-p`, `-y`, `-S`, `--strict` or `--upgrade`.
+
+`--finish-upgrade` takes exactly one volume.  The only other option that goes
+with it is `-n`.
 
 ## Format version 5
 
@@ -1482,8 +1488,9 @@ applies.  Nothing is written to a volume that is refused.
 The file must not exist yet.  `-U` never writes over a file.  Keep it on another
 volume.  Without it, or the bytes that `-U none` prints, there is no way back.
 
-If the upgrade stops before the copies of the new header are written, `-U`
-removes the file again.
+If the upgrade stops and the volume still has version 4, `-U` clears the copies
+of the new header and removes the file again.  The file stays if the copies
+could not be cleared.
 
 With `-U none` there is no undo file, and `-R` cannot be used.  Before the
 change, `fsck_advfs` prints 96 bytes:
@@ -1506,6 +1513,9 @@ checked, and compared with the old files.  Only then one write of one sector, th
 header at byte 131072, makes the volume version 5.  What is left of version 4 is
 cleared after that.  The contents of files are not moved.
 
+From the first copy of the new header until the end, the signals of Ctrl-C,
+`Ctrl-\`, a closed terminal, a broken pipe and `kill` wait.  `kill -9` does not.
+
 If the upgrade stops, a line `The upgrade stopped at <step>: <why>` is printed,
 and then what the volume is now:
 
@@ -1525,7 +1535,10 @@ any `-p` or `-y`.
 
 The volume is in one of these states.  Keep the undo file.
 
-**Still version 4.**  `fsck_advfs -n --upgrade` checks it again.  On a volume of
+**Still version 4.**  `fsck_advfs -n --upgrade` checks it again.  A copy of the
+new header can be left.  `fsck_advfs -p` or `-y` on a volume without errors
+clears it, prints `<volume>: what was left of an upgrade to version 5 was
+cleared` and exits with 1.  `-n` never clears it.  On a volume of
 version 5 it says `<volume> has version 5 already.` instead.  Start the
 upgrade again with a new name for the undo file.  Or delete the old file first,
 after it is certain that it is not needed.
@@ -1545,9 +1558,10 @@ write a sector as a whole.  `fsck_advfs -n`, `-p` and `-y` can then refuse the
 volume, with exit status 8 and nothing written:
 `<volume>: this volume has version 5 of the format, or a newer one, which these
 tools do not know; nothing was changed`.  They then name the ways back.  Use
-`-R`.  Without the undo file, follow what the program prints, and write the 96
-bytes and 416 zeros to byte 131072 only if it says so.  If it says that a part
-of version 4 is cleared, make a copy of the volume and change nothing.
+`-R`.  Without the undo file, do what the program says.  Write the 96 bytes and
+416 zeros to byte 131072 only if it says so.  If the upgrade had begun to clear
+version 4, it names [`fsck_advfs -n
+--finish-upgrade`](#writing-the-header-again) instead.
 
 ### Size of the log
 
@@ -1603,6 +1617,61 @@ the same again; the undo file is still needed.`, run the same command again.
 
 After `The volume has version 4, but its check did not end well: "fsck_advfs -n"
 checks it again.`, run `fsck_advfs -n`.  The exit status is 8.
+
+### Writing the header again
+
+`fsck_advfs --finish-upgrade volume` is for a volume whose header at byte 131072
+is damaged, after the upgrade had begun to clear version 4, when the undo file
+is lost.  With the undo file, `-R` is better.  `-p` and `-y` never do this.
+
+It takes the header from the copy at byte 196608, writes it as the upgrade did,
+and finishes the upgrade.  The header is the same, byte for byte, so `-R` still
+works if the undo file is found later.
+
+Run it with `-n` first.  That writes nothing:
+
+```
+$ fsck_advfs -n --finish-upgrade a.img
+The volume had version 5, without errors, and its header can be written again.
+With the undo file, "fsck_advfs -R" is the better way: it goes back to version 4.
+If the volume was in use with version 4 after an upgrade that was given up, this
+brings back the day of that upgrade, and all changes since then are lost.  Then copy
+the volume first, and try "fsck_advfs -S".
+$ fsck_advfs --finish-upgrade a.img
+The volume has version 5, and its upgrade is finished.
+```
+
+Everything is proved before the first write.  If something does not fit, it
+prints `The header cannot be written again: <why>` and `The volume was not
+changed.`
+
+| `<why>` | Meaning |
+|---------|---------|
+| `it is not damaged, so "fsck_advfs -p" can finish the upgrade` | |
+| `the volume has version 4` | |
+| `the copy near it is not one of an upgrade that was not finished`, `the copy near it has something that an upgrade does not write`, `the copy near it is not as an upgrade writes it`, `its two copies are not equal` | The copies of the header cannot be used. |
+| `the volume is larger than its device` | |
+| `the first page of the metadata of version 4 is still there, so the volume may never have had version 5` | |
+| `the identifier of version 4 behind it is not there` | |
+| `the log is not the empty one that an upgrade writes` | |
+| `the volume has errors with it` | The check of the volume with this header finds something. |
+
+One case cannot be told apart.  An upgrade stopped early, the volume stayed in
+use with version 4, and later lost both its superblock and its first page of
+metadata.  If all that version 5 looks at is as it was, `--finish-upgrade`
+brings back the day of that upgrade.
+
+After a power cut during `--finish-upgrade`, run it again.  If it then says that
+the header is not damaged, run `fsck_advfs -p`.  Do the same after `The volume
+has version 5, but the upgrade has not finished.  Run "fsck_advfs -p".`  After
+`The header could not be written.  Do the same again.`, run the same command.
+
+| Code | Meaning |
+|------|---------|
+| 0 | With `-n`: the header can be written again. |
+| 1 | The volume has version 5, and the upgrade is finished. |
+| 8 | It cannot be done, or a read or write failed, or the upgrade has not finished. |
+| 16 | Wrong usage. |
 
 ### Exit status of -U and -R
 
@@ -1999,7 +2068,8 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 though the volume was written.
 
 `--upgrade` has [codes of its own](#whether-a-volume-can-be-upgraded), and so
-have [`-U` and `-R`](#exit-status-of--u-and--r).
+have [`-U` and `-R`](#exit-status-of--u-and--r) and
+[`--finish-upgrade`](#writing-the-header-again).
 
 With `-S`, the codes are:
 
