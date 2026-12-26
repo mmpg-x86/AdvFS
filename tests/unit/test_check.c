@@ -1396,6 +1396,25 @@ attr_body(void)
 	CHECK(f.has_attr && f.attr.mode == (S_IFDIR | 0700U));
 	advfs_file_close(&f);
 	CHECK(check(false, false).nerr == 0);
+
+	/* A directory with a damaged "." is still one */
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
+	memcpy(pg.bsMCA[1].bsMR0 + off, &hdr, sizeof(hdr));
+	memcpy(&st, pg.bsMCA[1].bsMR0 + off + sizeof(hdr), sizeof(st));
+	st.advfs_st_mode = ADVFS_W32(S_IFDIR | 0750U);
+	memcpy(pg.bsMCA[1].bsMR0 + off + sizeof(hdr), &st, sizeof(st));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	page[8] = '!';
+	page[0] ^= 1U;
+	CHECK(advfs_dom_write(&dom, 1, BLK + 100U, page) == ADVFS_E_OK);
+	CHECK(check(true, false).nleft > 0);
+	CHECK(check(true, true).nleft == 0);
+	CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+	CHECK(f.has_attr && f.attr.mode == (S_IFDIR | 0750U));
+	advfs_file_close(&f);
+	CHECK(check(false, false).nerr == 0);
 }
 
 /*
@@ -1406,7 +1425,7 @@ static void
 map_over(void)
 {
 	enum { NAMED, NO_TAG, NO_HEADER, IN_CHAIN, OWN_CHAIN_HDR, LEAKED,
-	    NOVER };
+	    XTRA_TYPE, NO_VOLUME, OTHER_SIZE, NOVER };
 	uint8_t want[ADVFS_PGSZ], page[ADVFS_PGSZ];
 	advfs_extent_rec_t *xr;
 	advfs_mcell_rec_t hdr;
@@ -1419,9 +1438,10 @@ map_over(void)
 	for (i = 0; i < NOVER; i++) {
 		fill();
 		/* A block of file FIRST + 2, or the last one of FIRST */
-		other = i == IN_CHAIN || i == OWN_CHAIN_HDR ? 0 : 2;
-		over = i == LEAKED ? BLK + 101U : other == 0 ? BLK + 78U :
-		    BLK + 200U;
+		other = i == IN_CHAIN || i == OWN_CHAIN_HDR ||
+		    i == NO_VOLUME ? 0 : 2;
+		over = i == LEAKED ? BLK + 101U : i == NO_VOLUME ? BLK + 81U :
+		    other == 0 ? BLK + 78U : BLK + 200U;
 		CHECK(advfs_dom_write(&dom, 1, over, want) == ADVFS_E_OK);
 		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 		    ADVFS_E_OK);
@@ -1433,8 +1453,21 @@ map_over(void)
 		}
 		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(over);
 		memcpy(&hdr, pg.bsMCA[1].bsMR0, sizeof(hdr));
-		hdr.type = 9;
+		hdr.type = i == XTRA_TYPE ? ADVFS_BSR_XTRA_XTNTS : 9;
 		memcpy(pg.bsMCA[1].bsMR0, &hdr, sizeof(hdr));
+		if (i == NO_VOLUME) {
+			/* The last extent of the first chained mcell has two
+			 * pages now, and nothing says which volume is next */
+			chain_rec(&pg, 0)->xCnt = ADVFS_W16(31);
+			chain_rec(&pg, 0)->bsXA[30].vdBlk =
+			    ADVFS_W32(BLK + 80U);
+			pg.bsMCA[CHAIN].nextVdIndex = 0;
+			CHECK(advfs_sbm_modify(&dom, 1, BLK + 80U, 2, true) ==
+			    ADVFS_E_OK);
+		}
+		if (i == OTHER_SIZE)	/* the module does not look at it */
+			((advfs_extent_rec_t *)(void *)(pg.bsMCA[2].bsMR0 +
+			    sizeof(hdr)))->blksPerPage = ADVFS_W32(17);
 		if (i == NO_HEADER)
 			memcpy(pg.bsMCA[2].bsMR0, &hdr, sizeof(hdr));
 		if (i == OWN_CHAIN_HDR) {
@@ -1462,17 +1495,23 @@ map_over(void)
 
 		/* The first one does not have the block of the other one */
 		if (advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK) {
-			CHECK((advfs_map_find(&f.map, 0, &vd, &blk) &&
-			    blk == over) == (i == LEAKED));
+			/* Not even a copy of its contents */
+			CHECK((f.map.err == ADVFS_MAP_OK) == (i == LEAKED));
 			advfs_file_close(&f);
 		}
-		if (i == LEAKED || i == NO_HEADER || i == OWN_CHAIN_HDR)
+		if (i == LEAKED || i == OWN_CHAIN_HDR || i == NO_VOLUME)
 			continue;
 		if (advfs_file_open(&dom, FIRST + other, &f) != ADVFS_E_OK) {
 			CHECK(!"the other file is gone");
 			continue;
 		}
 		CHECK(f.attr.mode == (S_IFREG | 0644U));
+		if (i == NO_HEADER) {
+			/* Either can be right, so both stay as they are */
+			CHECK(f.map.err == ADVFS_MAP_NOREC);
+			advfs_file_close(&f);
+			continue;
+		}
 		CHECK(f.map.npages == (other == 0 ? 40U : 1U));
 		CHECK(advfs_map_find(&f.map, f.map.npages - 1U, &vd, &blk) &&
 		    blk == over &&
