@@ -370,6 +370,56 @@ check_unread(const char *name, const char *name2)
 	CHECK(strstr(out, "volume 2: read error, superblock") != NULL);
 }
 
+/*
+ * The header of an extent map is damaged, and volume 2 has a block that no file
+ * has.  It can be the right one of this file, whose mcells and blocks can be on
+ * any volume.  So the map is no proof, and what it leads to is only for the
+ * owner.
+ */
+static void
+leak_on_other(const char *name, const char *name2)
+{
+	char path[2][64], cmd[128];
+	char *const paths[] = { path[0], path[1] };
+	static const char *const names[] = { "map" };
+	static const uint32_t tags[] = { 20 };
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	advfs_file_t f;
+	uint32_t i;
+	int rc;
+
+	snprintf(path[0], sizeof(path[0]), "%s/%s", dir, name);
+	snprintf(path[1], sizeof(path[1]), "%s/%s", dir, name2);
+	for (i = 0; i < 2U; i++) {
+		CHECK(advfs_dom_open(&dom, paths, 2, ADVFS_DOM_RW) ==
+		    ADVFS_E_OK);
+		if (i == 0)
+			rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "map\n",
+			    true) | add_names(&dom, names, tags, 1);
+		else
+			rc = advfs_sbm_modify(&dom, 2, BLK + 70U, 1, true);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		pg.bsMCA[0].bsMR0[2] ^= 8U;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+
+		snprintf(cmd, sizeof(cmd), "-p %s %s", name, name2);
+		CHECK(fsck(cmd) == (i == 0 ? 1 : 4));
+		snprintf(cmd, sizeof(cmd), "-y %s %s", name, name2);
+		CHECK(fsck(cmd) == (i == 0 ? 0 : 1));
+		CHECK((strstr(out, "only the owner can use it") != NULL) ==
+		    (i != 0));
+		CHECK(advfs_dom_open(&dom, paths, 2, 0) == ADVFS_E_OK);
+		CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
+		CHECK(f.map.err == ADVFS_MAP_OK && f.attr.mode ==
+		    (S_IFREG | (i == 0 ? 0644U : 0600U)));
+		advfs_file_close(&f);
+		advfs_dom_close(&dom);
+	}
+}
+
 /* Make name, a copy of the volume from, volume 2 of the same domain or of
  * another one */
 static int
@@ -634,6 +684,7 @@ test_no_root(void)
 	CHECK(memcmp(&dr, &old, sizeof(dr)) == 0);
 	advfs_dom_close(&dom);
 	check_unread("u.img", "w2.img");
+	leak_on_other("u.img", "w2.img");
 
 	/* Only the magic number and the entry of volume 2 are lost.  The number
 	 * of volumes in the root is still right. */

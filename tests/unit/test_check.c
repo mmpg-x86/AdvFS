@@ -1548,6 +1548,35 @@ map_over(void)
 	}
 }
 
+/*
+ * The header of an extent map is damaged, and a block of a chained mcell is
+ * that of another file.  The rest can be good, so the file is not freed, but it
+ * gets no copy of the block either.
+ */
+static void
+chain_over(void)
+{
+	advfs_mcell_rec_t hdr;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
+	memcpy(&hdr, pg.bsMCA[0].bsMR0, sizeof(hdr));
+	hdr.type = 9;
+	memcpy(pg.bsMCA[0].bsMR0, &hdr, sizeof(hdr));
+	chain_rec(&pg, 0)->bsXA[3].vdBlk = ADVFS_W32(BLK + 200U);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(check(true, true).nleft == 1);
+	CHECK(advfs_file_open(&dom, FIRST, &f) == ADVFS_E_OK);
+	CHECK(f.map.err == ADVFS_MAP_NOREC && f.attr.mode == (S_IFREG | 0644U));
+	advfs_file_close(&f);
+	CHECK(advfs_file_open(&dom, FIRST + 2U, &f) == ADVFS_E_OK);
+	CHECK(f.map.err == ADVFS_MAP_OK && f.map.npages == 1);
+	advfs_file_close(&f);
+}
+
 /* Entries that all lead to the same blocks do not add up without an end */
 static void
 endless_map(void)
@@ -2212,6 +2241,7 @@ main(void)
 
 	printf("== a damaged map with blocks of another file\n");
 	map_over();
+	chain_over();
 
 	printf("== a map larger than the domain\n");
 	endless_map();

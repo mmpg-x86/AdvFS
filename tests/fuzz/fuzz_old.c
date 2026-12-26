@@ -1774,6 +1774,7 @@ no_cure(const char *line)
 		": the map of the ",	/* and more about the volume itself */
 		"the attributes of the fileset are damaged",
 		"it is not known which file it belongs to",
+		"has a damaged header, and something else has some of its",
 	};
 	uint32_t i;
 
