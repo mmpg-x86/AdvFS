@@ -265,6 +265,12 @@ static int index_change(struct v5_txn *t, struct v5_rec *dir,
 		/* It works without one too */
 		if (!advfs_v5_names_room(m))
 			return advfs_v5_txn_map_forget(m);
+		if (n->no_room) {
+			/* The last time there was no space for both */
+			advfs_v5_names_old(m);
+			goto done;
+		}
+		advfs_v5_txn_new_index(t, dir->inode);
 		for (i = 0; i < blk; i++) {
 			const void *p;
 			int err;
@@ -297,6 +303,7 @@ static int index_change(struct v5_txn *t, struct v5_rec *dir,
 			return -EIO;
 		}
 	}
+done:
 	blks = advfs_v5_map_done(m, 0);
 	if (advfs_v5_txn_count(t, dir->inode, 0, blks))
 		return -EIO;

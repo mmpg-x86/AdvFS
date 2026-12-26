@@ -432,12 +432,20 @@ out:
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg)
 {
+	struct inode *dir;
 	unsigned int tries = 0;
 	int err;
 
 	do {
-		err = advfs_v5_run(sb, fn, done, arg);
+		err = advfs_v5_run_dir(sb, fn, done, arg, &dir);
 	} while (err == -ENOSPC && v5_flush_accepted(sb, &tries));
+	if (!dir || (err != -ENOSPC && err != -EDQUOT))
+		return err;
+	/* The name is more important than an index. The caller has the lock of the
+	 * folder. */
+	V5_I(dir)->names->no_room = true;
+	err = advfs_v5_run(sb, fn, done, arg);
+	V5_I(dir)->names->no_room = false;
 	return err;
 }
 #else

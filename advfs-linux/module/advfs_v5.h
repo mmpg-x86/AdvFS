@@ -53,6 +53,7 @@ struct v5_map {
 struct v5_names {
 	struct v5_map		map;
 	bool			wrong;		/* not to be used */
+	bool			no_room;	/* do not make it now */
 	unsigned int		next;		/* in room */
 	uint64_t		room[V5_NAMES_ROOM];	/* blocks that have lost a
 							 * name */
@@ -428,6 +429,7 @@ int advfs_v5_txn_map_forget(struct txn_map *m);
 /* If it ends with -EUCLEAN, advfs_v5_run() tries once more */
 void advfs_v5_txn_again(struct v5_txn *t);
 void advfs_v5_txn_indexed(struct v5_txn *t, struct inode *dir);
+void advfs_v5_txn_new_index(struct v5_txn *t, struct inode *dir);
 int advfs_v5_map_move_tree(struct txn_map *m, uint32_t vd, uint64_t *pos,
     bool *moved);
 int advfs_v5_txn_move_blk(struct v5_txn *t, uint64_t from, uint64_t to,
@@ -530,6 +532,10 @@ extern const struct inode_operations advfs_v5_file_iops;
 uint64_t advfs_v5_reserved(const struct v5_sb *vs);
 void advfs_v5_accept_drop(struct inode *inode);
 void advfs_v5_flush_data(struct super_block *sb);
+/* The same. After no space or a limit, *dir is the folder whose new index was the
+ * reason, or NULL. */
+int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg, struct inode **dir);
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg);
 void advfs_v5_forget_ahead(struct inode *inode);
