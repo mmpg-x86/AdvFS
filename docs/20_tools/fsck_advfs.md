@@ -133,7 +133,8 @@ leave a new `lost+found` like that.  `-p` gives it its tag back, and it gets a
 name `#<tag>` in a new `lost+found`.
 
 Nothing is left to keep of a file that was deleted, of one without blocks and
-attributes, or of one whose blocks are all in use by others.  Its mcells are leaks.
+attributes, or of one whose blocks are all in use by others.  Its mcells are
+leaks.
 If its tag is still in use, that is an error which needs `-y`:
 `tag <n> leads to no file, and nothing is left of the one that it had`.  A file
 with a damaged extent map is kept, unless it was deleted.
@@ -301,8 +302,9 @@ deleted: its link count is wrong.  It is reported as `[LEAK] file <tag> has no n
 Repairs that lose nothing are, for example, the storage bitmap, free lists,
 the checksum of the domain root, a damaged copy of it on another volume, a
 damaged entry of the tag directory whose file is found, a missing or wrong `.`
-or `..` in a directory, and wrong link counts.  The messages for `.` are
-`directory <n>: "." is tag <m>` and `directory <n> has no "."`.
+or `..` in a directory, wrong link counts, and some damaged headers of the
+attributes (see below).  The messages for `.` are `directory <n>: "." is tag
+<m>` and `directory <n> has no "."`.
 
 Repairs that can lose something are, for example, removing a name that points
 to no file, freeing a tag without a valid mcell, cutting a damaged extent map,
@@ -351,6 +353,24 @@ writes no repair, and does not remove the file even if it has no name.  `-y`
 takes it for a file or a directory, going by its content.  If it has no name,
 is taken for a file and is empty, `-y` frees it.  This is only for a wrong type:
 an empty file with a good type is kept.
+
+With `tag <n>: the record with its attributes has a damaged header`, the type
+or the size of this record is damaged, or the size of the extent map in front
+of it.  The Linux module can then take a directory for a regular file, and the
+names in it are out of reach.  `-p` writes the header again if the contents of
+the record make sense and its type or its size is still right.  Else only `-y`
+does, and the check of the attributes that follows can find a wrong file type.
+A file with nothing at that place, or with a valid record of another kind, is
+from an old volume without attributes.  Nothing is reported for it.
+
+With `tag <n>: the record with its extent map has a damaged header`, only the
+type or the size of that record is damaged, and the map and the record with the
+attributes make sense.  `-p` repairs it only if the map is right beyond doubt:
+it is at most one run of blocks, in the first mcell, it starts at page 0, it
+has the number of pages that fits the file size, and all its blocks are marked
+in use in the storage bitmap.  Else only `-y` does, as `-p` must not free
+blocks of a file.  `tag <n> has no valid extent record` stands for a map or
+attributes that make no sense, and `-y` frees such a file.
 
 If the first pass of `-p` finds anything that needs `-y`, or that has no
 repair, `-p` repairs nothing.  The same is so if the journal cannot be read or
