@@ -128,8 +128,10 @@ links(advfs_dom_t *dom, uint32_t val)
 
 /* Records before the next ones that may not be on the disk */
 static uint32_t unflushed;
-/* Words that a later version could add to a commit record */
-static uint32_t more_words;
+/* Words behind the fifth one of a commit record.  The first is the LSN where the
+ * write began, that of the record in front of it if write_lsn is 0.  A later
+ * version could add the others. */
+static uint32_t more_words, write_lsn;
 
 /* A record that sets the link count, and the commit record behind it */
 static int
@@ -137,7 +139,7 @@ log_links(advfs_dom_t *dom, uint32_t page, uint32_t lsn, uint32_t val)
 {
 	uint32_t w[2U + sizeof(struct ftx_stat_rec) / 4U];
 	uint32_t c[10] = { 0, 1, ADVFS_W32(7), 0xffffffffU, 0, 0, 0,
-	    0x12345678U, 0xffffffffU, 1 };
+	    0, 0xffffffffU, 1 };
 	struct ftx_stat_rec s;
 	int rc;
 
@@ -153,6 +155,7 @@ log_links(advfs_dom_t *dom, uint32_t page, uint32_t lsn, uint32_t val)
 	memcpy(&w[2], &s, sizeof(s));
 	c[4] = ADVFS_W32(lsn - 1U - unflushed);
 	c[5] = ADVFS_W32(lsn);
+	c[7] = ADVFS_W32(write_lsn != 0 ? write_lsn : lsn);
 	rc = log_page(dom, page, lsn, w, sizeof(w) / 4U);
 	return rc | log_page(dom, (page + 1U) % NLOG, lsn + 1U, c,
 	    more_words > 0 ? 7U + more_words : 6U);
@@ -597,6 +600,76 @@ other_data(advfs_dom_t *dom)
 	CHECK(memcmp(stable, disk, sizeof(disk)) == 0);
 }
 
+/*
+ * A page in the middle is damaged, and nothing was flushed since the record in
+ * front of it.  If all is from one write, this can be a crash, and the log ends
+ * there.  If the page was on disk before the last write began, it cannot.
+ */
+static void
+lost_page(advfs_dom_t *dom, uint32_t first)
+{
+	static const uint8_t zero[ADVFS_PGSZ];
+	enum { OLDER, ONE_WRITE, LAST_BEHIND, NEXT_TO_LAST, NCASE };
+	advfs_replay_t rr;
+	advfs_jrnl_t j;
+	uint32_t i, page;
+
+	printf("== a page of the log is lost after it was written\n");
+	for (i = 0; i < NCASE; i++) {
+		for (page = 3; page <= 6; page++) {
+			unflushed = NLOG - 3U;
+			more_words = i != OLDER;
+			write_lsn = i == ONE_WRITE ? first :
+			    i == NEXT_TO_LAST ? first + page - 1U : 0;
+			fill(dom, first);
+			CHECK(advfs_dom_write(dom, 1, LOG + page, zero) ==
+			    ADVFS_E_OK && advfs_dom_commit(dom) == ADVFS_E_OK);
+			reopen(dom);
+			CHECK(advfs_jrnl_load(dom, &j, false) == ADVFS_E_OK);
+			CHECK(!j.clean);
+			CHECK(j.lost == (i == LAST_BEHIND));
+			if (j.lost)
+				CHECK(advfs_jrnl_replay(dom, &j, 0, &rr,
+				    NULL) != ADVFS_E_OK && dom->nchanged == 0);
+			advfs_jrnl_free(&j);
+		}
+	}
+	unflushed = more_words = write_lsn = 0;
+}
+
+/*
+ * The marker of a clean journal takes the place of a page that was on disk
+ * before the last write began.  That page is not lost.
+ */
+static void
+cleared(advfs_dom_t *dom)
+{
+	advfs_jrnl_t j;
+	uint32_t i;
+	int rc = 0;
+
+	printf("== the marker is in the middle of the records\n");
+	memcpy(disk, start, sizeof(disk));
+	reopen(dom);
+	more_words = 1;
+	for (i = 0; i < NLOG; i += 2) {
+		unflushed = i;		/* nothing since the first record */
+		rc |= log_links(dom, (5U + i) % NLOG, 1000U + i, NEW);
+	}
+	unflushed = more_words = 0;
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(dom) == ADVFS_E_OK);
+	reopen(dom);
+	CHECK(advfs_jrnl_load(dom, &j, false) == ADVFS_E_OK);
+	CHECK(!j.clean && !j.lost);
+	CHECK(advfs_jrnl_clear(dom, &j) == ADVFS_E_OK);
+	CHECK(advfs_dom_commit(dom) == ADVFS_E_OK);
+	advfs_jrnl_free(&j);
+	reopen(dom);
+	CHECK(advfs_jrnl_load(dom, &j, true) == ADVFS_E_OK);
+	CHECK(j.clean && !j.lost && j.ntxn > 0);
+	advfs_jrnl_free(&j);
+}
+
 int
 main(void)
 {
@@ -647,6 +720,10 @@ main(void)
 	printf("== commit records with more words\n");
 	for (more_words = 3; more_words > 0; more_words--)
 		repair(&dom, 1000, more_words == 2);
+	lost_page(&dom, 1000);
+	lost_page(&dom, 0xDFFFFFFAU);
+	lost_page(&dom, 0xFFFFFFF8U);
+	cleared(&dom);
 	rest_low(&dom);
 	no_order(&dom);
 	old_marker(&dom, false);
