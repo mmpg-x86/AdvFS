@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * advfs_v5_index.c -- where the names of a large folder are, in memory
+ * advfs_v5_index.c -- where the names of a large folder are
  *
- * On disk a folder is a row of blocks with names in no order. The first look
- * for a name in a folder with more than a few blocks makes an index of it: a
- * hash table from names to blocks, and for each block a limit to the longest
- * free entry in it.
+ * On disk a folder is a row of blocks with names in no order. It gets an index on the
+ * disk with its fourth block, see advfs5_index.h, which each transaction changes that
+ * changes the names. If the filesystem or the folder does not have that, or something
+ * is wrong with it, then the first look for a name in a folder with more than a few
+ * blocks makes one in memory: a hash table from names to blocks, and for each block a
+ * limit to the longest free entry in it.
  *
- * The index is only a hint, and its users look into the block themselves. It has
+ * The one in memory is only a hint, and its users look into the block themselves. It has
  * every name of the folder, but also those that are gone, as a transaction that
  * removes a name can fail. With too many of these it is made again. A block can
  * have less room than the index says, never more.
@@ -145,8 +147,53 @@ static uint64_t folder_blks(struct inode *dir)
 	return i_size_read(dir) >> V5_SB(dir->i_sb)->blk_bits;
 }
 
-/* Make the index if there should be one. Not in a transaction. The only error is
- * -EINTR, if the process is to end. */
+/* ------------------------------------------------------------------ */
+/* On the disk                                                        */
+/* ------------------------------------------------------------------ */
+
+/* Is there an index on the disk that can be used? */
+bool advfs_v5_index_good(struct inode *dir)
+{
+	const struct v5_names *n = smp_load_acquire(&V5_I(dir)->names);
+
+	return n && n->map.here && n->map.state == ADVFS5_INDEX_GOOD &&
+	    !READ_ONCE(n->wrong);
+}
+
+/* From now on there is one in memory. The next change of the folder makes a mark in
+ * the one on the disk, as it is not kept up any more. */
+void advfs_v5_index_wrong(struct inode *dir, const char *why)
+{
+	struct v5_names *n = V5_I(dir)->names;
+
+	if (!n || xchg(&n->wrong, true))
+		return;
+	advfs_err(dir->i_sb, "folder %llu of %s: %s. Its index is not used any more, fsck makes a new one.\n",
+	    V5_I(dir)->file, V5_I(dir)->set->name, why);
+}
+
+uint64_t advfs_v5_index_hash(struct inode *dir, const struct qstr *name)
+{
+	return advfs5_name_hash(V5_SB(dir->i_sb)->hdr.hash_seed, name->name,
+	    name->len);
+}
+
+/* Does the inode still need its part of the index, as the folder can get one? */
+static bool names_missing(struct inode *dir)
+{
+	const struct v5_inode *vi = V5_I(dir);
+
+	return !smp_load_acquire(&vi->names) &&
+	    advfs_v5_has_index(V5_SB(dir->i_sb)) && !vi->read_only &&
+	    !sb_rdonly(dir->i_sb);
+}
+
+/* ------------------------------------------------------------------ */
+/* Look for names                                                     */
+/* ------------------------------------------------------------------ */
+
+/* Make the index in memory if there should be one. Not in a transaction. The only
+ * error is -EINTR, if the process is to end. */
 int advfs_v5_index_make(struct inode *dir)
 {
 	struct v5_inode *vi = V5_I(dir);
@@ -154,12 +201,18 @@ int advfs_v5_index_make(struct inode *dir)
 	struct v5_index *ix;
 	int err = 0;
 
-	if (smp_load_acquire(&vi->index) || blks < INDEX_MIN_BLKS ||
-	    blks > INDEX_MAX_BLKS)
+	if (blks < INDEX_MIN_BLKS || advfs_v5_index_good(dir) ||
+	    (!names_missing(dir) && (blks > INDEX_MAX_BLKS ||
+	    smp_load_acquire(&vi->index))))
 		return 0;
 	if (mutex_lock_killable(&vi->index_lock))
 		return -EINTR;
-	if (!vi->index && (!vi->index_wait ||
+	if (names_missing(dir)) {
+		const struct advfs5_cell_owner owner = advfs_v5_file_owner(dir);
+
+		smp_store_release(&vi->names, advfs_v5_names_new(&owner));
+	}
+	if (!vi->index && blks <= INDEX_MAX_BLKS && (!vi->index_wait ||
 	    time_after(jiffies, vi->index_wait))) {
 		ix = index_make(dir, blks);
 		if (!IS_ERR(ix)) {
@@ -176,7 +229,7 @@ int advfs_v5_index_make(struct inode *dir)
 
 /* The next block, from *blk on, that can have the name. False if there is
  * none. */
-bool advfs_v5_index_find(struct inode *dir, const struct qstr *name,
+static bool index_find(struct inode *dir, const struct qstr *name,
     uint64_t *blk)
 {
 	const struct v5_index *ix = smp_load_acquire(&V5_I(dir)->index);
@@ -192,6 +245,66 @@ bool advfs_v5_index_find(struct inode *dir, const struct qstr *name,
 	*blk = found;
 	/* A block that a transaction could not add has names in the index */
 	return found < folder_blks(dir);
+}
+
+/* Look for a name in the blocks that can have it, one after the other */
+void advfs_v5_find_begin(struct inode *dir, const struct qstr *name,
+    struct v5_find *f)
+{
+	f->name = name;
+	f->blk = ~0ULL;
+	f->pos = 0;
+	/* "." and ".." are not in it, but in the first block */
+	f->disk = advfs_v5_index_good(dir) && !advfs_v5_is_dots(name);
+	if (f->disk)
+		f->hash = advfs_v5_index_hash(dir, name);
+}
+
+/* False if there is no other. If advfs_v5_index_good() has changed until then, the
+ * answer is not worth anything. */
+bool advfs_v5_find_next(struct inode *dir, struct v5_find *f)
+{
+	int err;
+
+	if (!f->disk) {
+		f->blk++;
+		return index_find(dir, f->name, &f->blk);
+	}
+	if (f->pos == ADVFS5_INDEX_MAX_SAME)
+		return false;
+	err = advfs_v5_names_find(dir->i_sb, &V5_I(dir)->names->map,
+	    advfs5_index_key(f->hash, f->pos++), &f->blk);
+	if (err) {
+		advfs_v5_index_wrong(dir, "a block of the index cannot be used");
+		return false;
+	}
+	if (f->blk == ~0ULL)
+		return false;
+	if (f->blk >= folder_blks(dir)) {
+		advfs_v5_index_wrong(dir, "an entry of the index is behind the end");
+		return false;
+	}
+	return true;
+}
+
+/* The name is not in this block. Then another one with the same hash has to be. */
+void advfs_v5_find_miss(struct inode *dir, struct v5_find *f, const void *data)
+{
+	const uint32_t size = V5_SB(dir->i_sb)->blk_size;
+	const uint64_t key = advfs5_index_key(f->hash, 0);
+	const advfs5_dirent_t *e = NULL;
+
+	if (!f->disk)
+		return;
+	while ((e = advfs5_dirent_next(data, size, e))) {
+		const struct qstr name = QSTR_INIT((const char *)(e + 1),
+		    e->name_len);
+
+		if (e->file && advfs5_index_key(advfs_v5_index_hash(dir, &name),
+		    0) == key)
+			return;
+	}
+	advfs_v5_index_wrong(dir, "an entry of the index has the wrong block");
 }
 
 /* The next block, from *blk on, that can have a free entry of len bytes */

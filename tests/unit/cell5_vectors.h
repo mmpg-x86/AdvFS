@@ -654,8 +654,8 @@ static const struct cell5_access_vector cell5_access_vectors[] = {
 	{ CELL5_FILE, ADVFS5_READ_ONLY, { { F(flags), 0x80 } } },
 	{ CELL5_DIRECTORY, ADVFS5_READ_ONLY,
 	    { { IN(FSET, advfs5_fileset_t, flags), 16 } } },
-	/* An index has to be kept up */
-	{ CELL5_FOLDER, ADVFS5_READ_ONLY, { ANY } },
+	/* Only an index with a known hash can be kept up */
+	{ CELL5_FOLDER, ADVFS5_READ_WRITE, { ANY } },
 	{ CELL5_FOLDER, ADVFS5_READ_ONLY, { { X(hash), 2 } } },
 	/* In fixed cells that is never harmless */
 	{ CELL5_FS, ADVFS5_REFUSE, { { REC(VOLS, version), 2 },

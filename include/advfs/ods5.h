@@ -38,7 +38,7 @@
  */
 #define ADVFS5_INCOMPAT_KNOWN		0ULL
 #define ADVFS5_RO_COMPAT_INDEX		1ULL	/* folders can have an index */
-#define ADVFS5_RO_COMPAT_KNOWN		0ULL
+#define ADVFS5_RO_COMPAT_KNOWN		ADVFS5_RO_COMPAT_INDEX
 #define ADVFS5_LOG_INCOMPAT_KNOWN	0ULL
 
 /* Marks in flags */

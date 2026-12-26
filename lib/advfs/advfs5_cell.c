@@ -728,8 +728,8 @@ can_write(const advfs5_cellrec_t *r)
 		    !(ADVFS_R32(((const advfs5_fileset_t *)p)->flags) &
 		    ~ADVFS5_FSET_KNOWN);
 	case ADVFS5_CR_INDEX:
-		/* Nothing keeps an index up yet */
-		return false;
+		return ((const advfs5_root_t *)p)->hash ==
+		    ADVFS5_HASH_SIPHASH_2_4;
 	}
 	return true;
 }

@@ -409,6 +409,7 @@ static int move_contents(struct part *p)
 static int move_inode(struct part *p, struct inode *inode)
 {
 	struct v5_inode *vi = V5_I(inode);
+	struct v5_names *names;
 	struct advfs5_extent x;
 	int err;
 
@@ -439,7 +440,14 @@ static int move_inode(struct part *p, struct inode *inode)
 	p->to = advfs_v5_data_vol(V5_SB(p->sb), vi->file, 0);
 	if (!err)
 		err = move_contents(p);
-	return err ? err : move_tree(p);
+	if (!err)
+		err = move_tree(p);
+	/* An index that comes later has no block here */
+	names = smp_load_acquire(&vi->names);
+	if (err || !names)
+		return err;
+	p->map = &names->map;
+	return move_tree(p);
 }
 
 /* The file of a quota. Nobody turns quotas on or off meanwhile. */

@@ -18,7 +18,14 @@
 #include "advfs_v5.h"
 
 /* The shortest entry. A block with less room is full. */
-#define SHORTEST	24U
+#define SHORTEST	24
+
+/* The block of a folder that comes with the index. All names before it have to fit
+ * into one transaction. */
+#define INDEX_AT	3U
+
+/* So many blocks are looked at for room before a large folder grows */
+#define ROOM_LOOKS	16U
 
 /* A cell has room for so much of the target of a symbolic link */
 #define DATA_FIRST	(ADVFS5_CELL_ROOM - sizeof(advfs5_file_t) - 8 - 8 - \
@@ -205,39 +212,177 @@ static void *folder_grow(struct v5_txn *t, struct v5_rec *dir,
 	return data;
 }
 
+/* The index gets all names of a block */
+static int index_block(struct v5_txn *t, struct inode *dir, struct txn_map *m,
+    const void *data, uint64_t blk)
+{
+	const uint32_t size = V5_SB(dir->i_sb)->blk_size;
+	const advfs5_dirent_t *e = NULL;
+
+	while ((e = advfs5_dirent_next(data, size, e))) {
+		const struct qstr name = QSTR_INIT((const char *)(e + 1),
+		    e->name_len);
+
+		/* "." and ".." have a place of their own */
+		if (!e->file || advfs_v5_is_dots(&name))
+			continue;
+		if (advfs_v5_names_add(m, advfs_v5_index_hash(dir, &name), blk))
+			return -EIO;
+	}
+	return advfs_v5_txn_err(t);
+}
+
+/*
+ * A block of the folder has got a name, or has lost it. The index on the disk is
+ * changed with it, or does not count any more. A folder gets one when it gets the
+ * block INDEX_AT, which is data then and has all names already.
+ */
+static int index_change(struct v5_txn *t, struct v5_rec *dir,
+    const struct qstr *name, uint64_t blk, bool add, const void *data)
+{
+	const struct advfs5_cell_owner cell = advfs_v5_file_owner(dir->inode);
+	struct v5_inode *vi = V5_I(dir->inode);
+	struct v5_names *n = vi->names;
+	const bool good = advfs_v5_index_good(dir->inode);
+	struct txn_map *m;
+	int64_t blks;
+	bool made;
+
+	if (!n)
+		return 0;
+	/* By a new name in the same transaction, when a file gets another one */
+	made = advfs_v5_names_made(t, &n->map);
+	if (n->map.here ? n->map.state != ADVFS5_INDEX_GOOD : !data && !made)
+		return 0;
+	m = advfs_v5_txn_map(t, &n->map, vi->cell, &cell);
+	if (!m)
+		return -EIO;
+	if (!n->map.here && !made) {
+		struct advfs5_blk_owner owner;
+		struct buffer_head *bh;
+		uint64_t i;
+
+		/* It works without one too */
+		if (!advfs_v5_names_room(m))
+			return advfs_v5_txn_map_forget(m);
+		for (i = 0; i < blk; i++) {
+			const void *p;
+			int err;
+
+			owner = advfs_v5_folder_owner(dir->inode, i);
+			p = advfs_v5_txn_peek(t, &vi->map, &owner, &bh);
+			if (!p)
+				return -EIO;
+			err = index_block(t, dir->inode, m, p, i);
+			brelse(bh);
+			if (err)
+				return -EIO;
+		}
+		if (index_block(t, dir->inode, m, data, blk))
+			return -EIO;
+	} else if (!good && !made) {
+		advfs_v5_names_old(m);
+	} else {
+		uint64_t hash = advfs_v5_index_hash(dir->inode, name);
+
+		if (add ? advfs_v5_names_add(m, hash, blk) :
+		    advfs_v5_names_remove(m, hash, blk)) {
+			if (advfs_v5_txn_err(t) == -EUCLEAN) {
+				advfs_v5_index_wrong(dir->inode,
+				    "a block of the index cannot be used");
+				advfs_v5_txn_again(t);
+			}
+			return -EIO;
+		}
+	}
+	blks = advfs_v5_map_done(m, 0);
+	if (advfs_v5_txn_count(t, dir->inode, 0, blks))
+		return -EIO;
+	/* The record can have moved */
+	dir->f = advfs_v5_txn_file(t, dir->inode);
+	return dir->f ? 0 : -EIO;
+}
+
+/* The longest free entry of a block, or -1 after an error */
+static int block_room(struct v5_txn *t, struct inode *dir, uint64_t blk)
+{
+	const struct advfs5_blk_owner owner = advfs_v5_folder_owner(dir, blk);
+	struct buffer_head *bh;
+	const void *p = advfs_v5_txn_peek(t, &V5_I(dir)->map, &owner, &bh);
+	int room = p ? largest_free(p) : -1;
+
+	brelse(bh);
+	return room;
+}
+
+/* Is there room for a name in this block, which can be a wrong number? */
+static bool try_block(struct v5_txn *t, struct inode *dir, uint64_t blk,
+    uint32_t need)
+{
+	return !advfs_v5_txn_err(t) && blk < i_size_read(dir) >>
+	    V5_SB(dir->i_sb)->blk_bits && block_room(t, dir, blk) >= (int)need;
+}
+
+/*
+ * A block with room for a name, in a folder with an index on the disk, or all ones if
+ * it gets another block. Not all blocks are looked at: the one that got the last name,
+ * those that have lost one, and if they are full some more, each time others.
+ */
+static uint64_t find_room(struct v5_txn *t, struct inode *dir, uint32_t need)
+{
+	const uint64_t blks = i_size_read(dir) >> V5_SB(dir->i_sb)->blk_bits;
+	struct v5_names *n = V5_I(dir)->names;
+	unsigned int i;
+
+	if (try_block(t, dir, n->cur, need))
+		return n->cur;
+	for (i = 0; i < V5_NAMES_ROOM; i++) {
+		if (try_block(t, dir, n->room[i], need))
+			return n->room[i];
+		n->room[i] = ~0ULL;
+	}
+	if (blks && try_block(t, dir, blks - 1, need))
+		return blks - 1;
+	for (i = 0; i < min_t(uint64_t, blks, ROOM_LOOKS) &&
+	    !advfs_v5_txn_err(t); i++) {
+		n->scan = n->scan + 1 < blks ? n->scan + 1 : 0;
+		if (try_block(t, dir, n->scan, need))
+			return n->scan;
+	}
+	return ~0ULL;
+}
+
 static int name_add(struct v5_txn *t, struct v5_rec *dir,
     const struct qstr *name, struct inode *inode)
 {
 	struct v5_sb *vs = V5_SB(inode->i_sb);
 	struct v5_inode *vi = V5_I(dir->inode);
-	uint64_t blk;
+	const uint64_t blks = ADVFS_R64(dir->f->size) >> vs->blk_bits;
 	const uint32_t need = advfs5_dirent_len(name->len);
+	const bool disk = advfs_v5_index_good(dir->inode);
+	uint64_t blk = disk ? find_room(t, dir->inode, need) : vi->room_blk;
 	struct advfs5_blk_owner owner;
 	void *data = NULL;
 
-	for (blk = vi->room_blk; advfs_v5_index_room(dir->inode, need, &blk);
-	    blk++) {
-		struct buffer_head *bh;
-		const void *p;
-		uint32_t room;
+	for (; !disk && advfs_v5_index_room(dir->inode, need, &blk); blk++) {
+		int room = block_room(t, dir->inode, blk);
 
-		owner = advfs_v5_folder_owner(dir->inode, blk);
-		p = advfs_v5_txn_peek(t, &vi->map, &owner, &bh);
-		if (!p)
+		if (room < 0)
 			return -EIO;
-		room = largest_free(p);
-		brelse(bh);
 		if (room < SHORTEST && blk == vi->room_blk)
 			vi->room_blk++;
 		advfs_v5_index_set_room(dir->inode, blk, room);
-		if (room >= need) {
-			data = advfs_v5_txn_map_get(t, &vi->map, &owner);
+		if (room >= need)
 			break;
-		}
 		cond_resched();
 	}
-	if (!data)
+	if (blk < blks) {
+		owner = advfs_v5_folder_owner(dir->inode, blk);
+		data = advfs_v5_txn_map_get(t, &vi->map, &owner);
+	} else if (!advfs_v5_txn_err(t)) {
+		blk = blks;
 		data = folder_grow(t, dir, NULL);
+	}
 	if (!data)
 		return -EIO;
 	/* The largest free entry can be wrong on the disk */
@@ -248,9 +393,16 @@ static int name_add(struct v5_txn *t, struct v5_rec *dir,
 		    vi->file, vi->set->name);
 		return -EUCLEAN;
 	}
-	/* Also if the transaction fails: then it has a name too many */
-	advfs_v5_index_add(dir->inode, name, blk);
-	return 0;
+	if (disk) {
+		vi->names->cur = blk;
+		/* It was for the time before */
+		advfs_v5_index_drop(dir->inode);
+	} else {
+		/* Also if the transaction fails: then it has a name too many */
+		advfs_v5_index_add(dir->inode, name, blk);
+	}
+	return index_change(t, dir, name, blk, true, blks == INDEX_AT &&
+	    blk == blks ? data : NULL);
 }
 
 /* The entry with a name in the copy of its block. It has to be there. */
@@ -260,14 +412,15 @@ static advfs5_dirent_t *name_find(struct v5_txn *t, struct inode *dir,
 	struct v5_sb *vs = V5_SB(dir->i_sb);
 	struct v5_inode *vi = V5_I(dir);
 	struct advfs5_blk_owner owner;
-	uint64_t blk;
+	struct v5_find f;
 
-	for (blk = 0; advfs_v5_index_find(dir, name, &blk); blk++) {
+	advfs_v5_find_begin(dir, name, &f);
+	while (advfs_v5_find_next(dir, &f)) {
 		struct buffer_head *bh;
 		const void *p;
 		bool here;
 
-		owner = advfs_v5_folder_owner(dir, blk);
+		owner = advfs_v5_folder_owner(dir, f.blk);
 		p = advfs_v5_txn_peek(t, &vi->map, &owner, &bh);
 		if (!p)
 			return NULL;
@@ -276,19 +429,26 @@ static advfs5_dirent_t *name_find(struct v5_txn *t, struct inode *dir,
 		brelse(bh);
 		if (here) {
 			*data = advfs_v5_txn_map_get(t, &vi->map, &owner);
-			*where = blk;
+			*where = f.blk;
 			return *data ? advfs5_folder_find(*data, vs->blk_size,
 			    name->name, name->len) : NULL;
 		}
 		cond_resched();
 	}
-	advfs_v5_txn_fail(t, -ENOENT);
+	if (f.disk) {
+		/* The VFS has found it before */
+		advfs_v5_index_wrong(dir, "a name is missing in the index");
+		advfs_v5_txn_again(t);
+	}
+	advfs_v5_txn_fail(t, f.disk ? -EUCLEAN : -ENOENT);
 	return NULL;
 }
 
-static int name_remove(struct v5_txn *t, struct inode *dir,
+static int name_remove(struct v5_txn *t, struct v5_rec *r_dir,
     const struct qstr *name)
 {
+	struct inode *dir = r_dir->inode;
+	struct v5_names *n = V5_I(dir)->names;
 	advfs5_dirent_t *e;
 	uint64_t blk;
 	void *data;
@@ -298,8 +458,10 @@ static int name_remove(struct v5_txn *t, struct inode *dir,
 		return -EIO;
 	advfs5_folder_remove(data, V5_SB(dir->i_sb)->blk_size, e);
 	V5_I(dir)->room_blk = min(V5_I(dir)->room_blk, blk);
+	if (n && n->room[n->next % V5_NAMES_ROOM] != blk)
+		n->room[++n->next % V5_NAMES_ROOM] = blk;
 	advfs_v5_index_remove(dir, blk);
-	return 0;
+	return index_change(t, r_dir, name, blk, false, NULL);
 }
 
 static int name_replace(struct v5_txn *t, struct inode *dir,
@@ -894,7 +1056,7 @@ static int unlink_txn(struct v5_txn *t, void *arg)
 	a->worked = false;
 	if (!advfs_v5_rec_get(t, &a->r_dir, a->dir) ||
 	    !advfs_v5_rec_get(t, &a->r_inode, a->inode) ||
-	    name_remove(t, a->dir, a->name))
+	    name_remove(t, &a->r_dir, a->name))
 		return -EIO;
 	if (S_ISDIR(a->inode->i_mode) && folder_nlink(t, &a->r_dir, -1))
 		return -EIO;
@@ -981,7 +1143,7 @@ static int rename_txn(struct v5_txn *t, void *arg)
 		return -EIO;
 	if (a->exchange || a->whiteout ? name_replace(t, dir, a->name,
 	    a->whiteout ? a->whiteout : a->inode2) :
-	    name_remove(t, dir, a->name))
+	    name_remove(t, &a->r_dir, a->name))
 		return -EIO;
 	if (move && (set_parent(t, &a->r_inode, dir, dir2) || (a->exchange &&
 	    set_parent(t, &a->r_inode2, dir2, dir))))
@@ -1268,12 +1430,32 @@ static void delete_done(void *arg)
 		V5_I(a->inode)->set->files--;
 }
 
+/* The blocks of the index of a folder */
+static int cut_index_txn(struct v5_txn *t, void *arg)
+{
+	struct delete *a = arg;
+	struct v5_inode *vi = V5_I(a->inode);
+	const struct advfs5_cell_owner owner = advfs_v5_file_owner(a->inode);
+	struct txn_map *m = advfs_v5_txn_map(t, &vi->names->map, vi->cell,
+	    &owner);
+
+	if (!m || advfs_v5_names_cut(m, &a->more))
+		return -EIO;
+	return advfs_v5_txn_count(t, a->inode, 0, advfs_v5_map_done(m, 0));
+}
+
 /* The last user of a file without a name is gone */
 void advfs_v5_delete(struct inode *inode)
 {
 	struct delete a = { .inode = inode };
+	const struct v5_names *n = V5_I(inode)->names;
 	int err = advfs_v5_cut(inode, 0);
 
+	a.more = n && n->map.height;
+	while (!err && a.more) {
+		err = advfs_v5_run(inode->i_sb, cut_index_txn, NULL, &a);
+		cond_resched();
+	}
 	do {
 		if (!err)
 			err = advfs_v5_run(inode->i_sb, delete_txn,

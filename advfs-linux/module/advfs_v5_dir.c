@@ -72,20 +72,22 @@ struct dentry *advfs_v5_dir_lookup(struct inode *dir, struct dentry *dentry,
 	const struct qstr *name = &dentry->d_name;
 	struct v5_sb *vs = V5_SB(dir->i_sb);
 	struct inode *inode = NULL;
-	uint64_t blk;
+	struct v5_find f;
 	uint8_t type = 0;
 
 	if (name->len > ADVFS5_NAME_MAX)
 		return ERR_PTR(-ENAMETOOLONG);
+again:
 	if (advfs_v5_index_make(dir))
 		return ERR_PTR(-EINTR);
-	for (blk = 0; !inode && advfs_v5_index_find(dir, name, &blk); blk++) {
+	advfs_v5_find_begin(dir, name, &f);
+	while (!inode && advfs_v5_find_next(dir, &f)) {
 		const advfs5_dirent_t *e = NULL;
 		struct buffer_head *bh;
 
 		if (fatal_signal_pending(current))
 			return ERR_PTR(-EINTR);
-		bh = v5_folder_block(dir, blk);
+		bh = v5_folder_block(dir, f.blk);
 		if (IS_ERR(bh))
 			return ERR_CAST(bh);
 		while ((e = advfs5_dirent_next(bh->b_data, vs->blk_size, e))) {
@@ -97,9 +99,14 @@ struct dentry *advfs_v5_dir_lookup(struct inode *dir, struct dentry *dentry,
 			    ADVFS_R64(e->file), ADVFS_R32(e->reuse), false);
 			break;
 		}
+		if (!inode)
+			advfs_v5_find_miss(dir, &f, bh->b_data);
 		brelse(bh);
 		cond_resched();
 	}
+	/* The index was wrong, and then a name can be there that was not found */
+	if (!inode && f.disk && !advfs_v5_index_good(dir))
+		goto again;
 	if (inode == ERR_PTR(-ENOENT)) {
 		advfs_corrupt(dir->i_sb, "folder %llu of %s: %pd does not exist\n",
 		    V5_I(dir)->file, V5_I(dir)->set->name, dentry);

@@ -835,6 +835,8 @@ static int v5_fill_inode(struct inode *inode)
 				err = -EUCLEAN;
 			else
 				err = advfs_v5_map_init(&vi->map, &ch->c);
+			if (!err)
+				err = advfs_v5_names_init(vi, &ch->c);
 		}
 		if (!err)
 			err = v5_add_tiny(inode, &ch->c, &got);
@@ -1081,6 +1083,8 @@ void advfs_v5_evict_inode(struct inode *inode)
 	clear_inode(inode);
 	advfs_v5_index_drop(inode);
 	advfs_v5_map_free(&vi->map);
+	kfree(vi->names);
+	vi->names = NULL;
 }
 
 /* After a grace period, as a path walk can still read the target of a link */

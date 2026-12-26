@@ -544,9 +544,28 @@ struct dentry *advfs_v5_dir_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags);
 
 /* advfs_v5_index.c */
+static inline bool advfs_v5_is_dots(const struct qstr *name)
+{
+	return name->len <= 2 && name->name[0] == '.' &&
+	    name->name[name->len - 1] == '.';
+}
+
+struct v5_find {
+	const struct qstr	*name;
+	uint64_t		blk;		/* the answer */
+	uint64_t		hash;
+	uint32_t		pos;		/* of the next one with this hash */
+	bool			disk;		/* the index on the disk is used */
+};
+
 int advfs_v5_index_make(struct inode *dir);
-bool advfs_v5_index_find(struct inode *dir, const struct qstr *name,
-    uint64_t *blk);
+bool advfs_v5_index_good(struct inode *dir);
+uint64_t advfs_v5_index_hash(struct inode *dir, const struct qstr *name);
+void advfs_v5_find_begin(struct inode *dir, const struct qstr *name,
+    struct v5_find *f);
+bool advfs_v5_find_next(struct inode *dir, struct v5_find *f);
+void advfs_v5_find_miss(struct inode *dir, struct v5_find *f, const void *data);
+void advfs_v5_index_wrong(struct inode *dir, const char *why);
 bool advfs_v5_index_room(struct inode *dir, uint32_t len, uint64_t *blk);
 void advfs_v5_index_set_room(struct inode *dir, uint64_t blk, uint32_t len);
 void advfs_v5_index_add(struct inode *dir, const struct qstr *name,
