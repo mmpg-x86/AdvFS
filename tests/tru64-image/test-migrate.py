@@ -115,6 +115,9 @@ def refused(t):
 
 def copied(t):
     v3 = t.img('v3-basic')
+    # What is known before the copy counts as well, and so do the owners
+    t.expect(4, ' %d problems' % (1 if os.getuid() == 0 else 2), '-ai', t.img('v4-basic'), t.new)
+    t.empty()
     rc, _ = t.expect(DONE, 'Comparing the copy', '-a', v3, t.new)
     if not os.path.exists(os.path.join(t.new, 'dir/sub/large')):
         fail('v3-basic: a file is missing')

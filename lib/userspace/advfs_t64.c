@@ -2167,6 +2167,10 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 	rc = vols_identify(t);
 	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
 		rc = vol_load(t, &dom->vol[i], &trouble);
+	if (rc == ADVFS_E_OK && t->log_used)
+		bad(t, "The last changes can be in the log of Tru64 UNIX "
+		    "only, also after a clean unmount.  This tool cannot "
+		    "replay it.");
 	if (rc == ADVFS_E_OK) {
 		ids_compare(t);
 		rc = sets_load(t, trouble);

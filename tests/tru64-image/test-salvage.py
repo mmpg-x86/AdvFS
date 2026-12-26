@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 PG = 8192
+IN_LOG = 'The last changes can be in the log of Tru64 UNIX only'
 SET_ID = 0o6000
 STICKY = 0o1000
 nfail = 0
@@ -160,10 +161,13 @@ def good(t, cases, xattrs):
             # its map, so it looks like one that lost it.
             ok = rc == 4 and log.count('has a size but no blocks') == 1
         else:
-            # Version 1 is read by a guess
+            # Version 1 is read by a guess, and the last changes to a volume
+            # of version 4 can be in the log
             guess = 'EXPERIMENTAL' in log
             ok = guess == case.startswith('v1') and rc == (
-                4 if guess else left.get(case[3:], 0))
+                4 if guess or case[:2] == 'v4' else left.get(case[3:], 0))
+        if (case[:2] == 'v4' or case.endswith('dirtylog')) != (IN_LOG in log):
+            fail(case, 'what it says about the log:', log)
         if not ok:
             fail(case, 'exit status', rc, log)
         for path in sorted(glob.glob(os.path.join(t.images, case + '.*'))):
@@ -193,7 +197,7 @@ def refused(t):
                 if rc != 8 or 'Tru64' not in log:
                     fail(case, mode, 'exit status', rc, log)
             rc, log = t.salvage(path)
-            if rc != 0:
+            if rc != (4 if case == 'v4-basic' else 0):
                 fail(case, 'without a superblock', rc, log)
             compare(t, case, 'basic', os.path.join(
                 t.images, case + '.basic.list'))

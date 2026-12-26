@@ -268,12 +268,6 @@ source_open(char **vols, int nvol)
 		if (advfs_t64_open(&g.t, &g.dom, stdout) != ADVFS_E_OK)
 			return false;
 		g.nbad = g.t.nbad;
-		if (g.t.log_used) {
-			printf("The last changes can be in the log of Tru64 "
-			    "UNIX only, also after a clean unmount.  This "
-			    "tool cannot replay it.\n");
-			g.nbad++;
-		}
 		return true;
 	}
 	if (advfs_dom_foreign(&g.dom, false) != NULL) {
@@ -506,8 +500,8 @@ migrate(const advfs_src_t *src)
 	if (src == NULL)
 		(void)fchmod(top, mode);
 	advfs_copy_acl_note(&sum, stdout);
-	printf("%u files copied, %u problems%s\n", sum.nfiles, sum.nbad,
-	    rc != ADVFS_E_OK ? ", stopped early" : "");
+	printf("%u files copied, %u problems%s\n", sum.nfiles,
+	    g.nbad + sum.nbad, rc != ADVFS_E_OK ? ", stopped early" : "");
 	if (rc != ADVFS_E_OK)
 		goto out;
 	/* The files are on the disk already, but not all names */
