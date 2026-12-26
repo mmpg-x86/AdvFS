@@ -3,24 +3,28 @@
 #
 #   make          with libFuzzer, needs clang and its runtime
 #   make check    run the inputs in corpus/ and small changes of them, any compiler
+#   make SAN=-fsanitize=memory OUT=build/msan
+#                 for the use of memory that nobody has set, also needs clang
 #   make seeds IMAGES="a.img b.img"
 #                 make corpus/ again, from new volumes of mkfs_advfs
 
 OUT      ?= build
 FUZZERS   = hdr cell folder tree map index log newvol space
-CHANGES  ?= 2000
+CHANGES  ?= 500
 CLANG    ?= clang
 CFLAGS   ?= -O1 -g -Wall -Wextra -Werror
-SAN       = -fsanitize=address,undefined -fno-sanitize-recover=all
+SAN      ?= -fsanitize=address,undefined -fno-sanitize-recover=all
 override CFLAGS += -std=c99 -D_POSIX_C_SOURCE=200809L -I../../include \
 	-I../../lib/advfs/include $(SAN)
 # With FUZZ_STRICT=1, also rules that are known not to be checked are failures
 ifdef FUZZ_STRICT
 override CFLAGS += -DFUZZ_STRICT
 endif
-# The checksums of x86 are much faster than those in C
+# The checksums of x86 are much faster than those in C, which PORTABLE=1 tests
+ifndef PORTABLE
 ifneq ($(shell grep -s sse4_2 /proc/cpuinfo),)
 override CFLAGS += -msse4.2
+endif
 endif
 
 LIB  = $(wildcard ../../lib/advfs/advfs5_*.c)

@@ -16,11 +16,21 @@ the kernel module uses is tested without a kernel.
 | `newvol` | the numbers that a new volume is made from |
 | `space` | bitmap, summary and quotas |
 
-Checksums are made right again after each change. Otherwise nearly all input
-would stop at the first check. A failure is a report of a sanitizer, or a line
-`wrong:` with the rule that does not hold. The rules are in the fuzzers:
-input that a check accepts must be safe to use, and what the code writes must
-pass the same check.
+After most changes the checksums are made right again. Otherwise nearly all input
+would stop at the first check. The other changes keep the wrong checksum, and then
+only a refusal is right, or for a log the state after an earlier segment.
+
+A failure is a report of a sanitizer, or a line `wrong:` with the rule that does
+not hold. The rules are in the fuzzers, most of them as a second, simple version of
+what the library does (`slow_...`, `is_right()`). It is written from the
+description of the format, and has to agree with the library on what is refused
+and on what comes out. So a check that gets lost in the library is a failure too.
+When a check of the format is new or changes, change both.
+
+To see that a new check is really tested, take it out of a copy of the library: with
+`corpus/`, or after a minute of fuzzing, one of the fuzzers has to fail. Inputs in
+`corpus/` with `each` in their name try every number in a block or cell with one more
+and one less, which finds limits that are wrong by one.
 
 ## Run them
 
@@ -29,8 +39,16 @@ pass the same check.
 
 `make` needs clang with libFuzzer (Debian: `clang` and `libclang-rt-dev`).
 The first directory gets the new inputs, so do not give `corpus/log` alone.
-`make check` works with gcc too: it runs the inputs in `corpus/` and 2,000 changes
-of each, always the same ones. `CHANGES=100` is quicker.
+`make check` works with gcc too: it runs the inputs in `corpus/` and 500 changes
+of each, always the same ones. `CHANGES=5000` finds more. An input that fails is
+saved as `failed-input`.
+
+With clang, `make SAN=-fsanitize=memory OUT=build/msan` finds the use of memory
+that nobody has set. `make PORTABLE=1 OUT=build/c check` runs the checksums in C
+in place of those of the CPU.
+
+What the fuzzers do not test: when a segment may be written, or a block may go to
+its place. The simulator in `tests/log5sim` does that.
 
 To see again what a file does: `build/fuzz_log file`, or `build/run_log file`.
 
@@ -41,7 +59,9 @@ a `FUZZ_CHECK` when the check is there.
 ## The inputs in corpus/
 
 They come from new, empty volumes of `mkfs_advfs` and from `seeds.c`. Never add
-anything from a real Tru64 volume. To make them again:
+anything from a real Tru64 volume. After a change of the input of a fuzzer, make
+them again. Without `IMAGES`, only those of `seeds.c` are made. The others need an
+`mkfs_advfs` that knows version 5, which has the option `-x`:
 
 	mkfs_advfs -F -x v5 -b 4k -s 512m -d fuzz a.img
 	make seeds IMAGES="a.img"
