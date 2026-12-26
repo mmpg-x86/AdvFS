@@ -93,6 +93,8 @@ struct v5_vol {
 	struct xarray		busy;		/* freed blocks that the log
 						 * needs, by area */
 	uint64_t		nr_busy;
+	uint64_t		idle;		/* an area that can be in busy with
+						 * none */
 };
 
 /* USRQUOTA, GRPQUOTA and PRJQUOTA */
