@@ -262,6 +262,53 @@ mkfs() {
 	V=$(losetup -f --show $I)
 }
 
+# A tree with a record for each second block. When the last block is gone, the tree
+# must be gone too.
+holes() {	# block size
+	mkfs $1 $(($1 > 16 ? 600 : 100))
+	mnt rw || { fail "holes $1: no mount"; return; }
+	python3 - $M $(($1 * 1024)) <<'P' || fail "holes $1"
+import ctypes, os, random, sys
+mnt, bs = sys.argv[1], int(sys.argv[2])
+libc = ctypes.CDLL(None, use_errno=True)
+def punch(fd, blk, n):
+    if libc.fallocate(fd, 3, ctypes.c_long(blk * bs), ctypes.c_long(n * bs)):
+        sys.exit(f"punch: {os.strerror(ctypes.get_errno())}")
+def used(fd):
+    return os.fstat(fd).st_blocks * 512 // bs
+rnd = random.Random(1)
+N = 8000 if bs < 65536 else 3000
+for how in "single", "backwards", "all", "but one":
+    fd = os.open(f"{mnt}/{how}", os.O_RDWR | os.O_CREAT)
+    for k in range(0, N, 2):
+        os.posix_fallocate(fd, k * bs, bs)
+    os.ftruncate(fd, N * bs)
+    trees = used(fd) - N // 2
+    if trees < 1:
+        sys.exit("there is no tree")
+    if how == "all":
+        punch(fd, 0, N)
+    elif how == "but one":
+        punch(fd, 4, N - 4)
+        punch(fd, 0, 2)
+    else:
+        l = list(range(0, N, 2))
+        rnd.shuffle(l) if how == "single" else l.reverse()
+        for k in l:
+            punch(fd, k, 1)
+    n = used(fd) - (how == "but one")
+    print(f"{how}: {trees} blocks of the tree, then {n}")
+    if n > (3 if how == "but one" else 0):
+        sys.exit(f"{how}: {n} blocks of the tree are left")
+    if os.fstat(fd).st_size != N * bs:
+        sys.exit(f"{how}: the size has changed")
+    os.pwrite(fd, b"x" * bs, (N - 1) * bs)
+    os.fsync(fd)
+P
+	umount $M
+	check "holes $1"
+}
+
 data() {	# block size, seed, operations, how
 	mkfs $1
 	mnt rw || { fail "$*: no mount"; return; }
@@ -1133,6 +1180,7 @@ for bs in ${V5_BLOCKS:-4 16 64}; do
 	umount $M
 	full $bs
 	pieces $bs
+	holes $bs
 	shift_full $bs
 	small $bs
 	ahead $bs

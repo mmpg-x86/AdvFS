@@ -25,6 +25,10 @@ struct advfs5_newvol {
 	uint64_t	sec;		/* the time */
 	uint32_t	nsec;
 	const uint8_t	*uuid;		/* meta_uuid of the filesystem */
+	uint64_t	seq;		/* newest segment of the log. None has
+					 * these blocks, but a lost log can only
+					 * be made again behind all numbers that
+					 * are in use. */
 
 	uint64_t	cells;		/* three blocks: the map of the cell
 					 * file, the fixed cells, free ones */

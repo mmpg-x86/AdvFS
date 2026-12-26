@@ -72,7 +72,7 @@ else:
 P
 cat > /tmp/v5names.py <<'P'
 """v5names.py <command> <folder> ..."""
-import ctypes, os, pickle, random, subprocess, sys
+import ctypes, errno, os, pickle, random, struct, subprocess, sys
 CMD, D, ARGS = sys.argv[1], sys.argv[2], sys.argv[3:]
 
 def name(rnd, most):
@@ -183,6 +183,33 @@ elif CMD == "swap":
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.renameat2(-100, D.encode(), -100, ARGS[0].encode(), 2):
         sys.exit(f"exchange: {os.strerror(ctypes.get_errno())}")
+elif CMD == "limit":
+    # The limit of a user is so that the folder can have its fourth block or an index
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.quotactl(ctypes.c_uint(0x800002 << 8), ARGS[0].encode(), 5, None)
+    def quota(blks):
+        b = struct.pack("<8QII", blks * int(ARGS[1]), 0, 0, 0, 0, 0, 0, 0, 1, 0)
+        if libc.quotactl(ctypes.c_uint(0x800008 << 8), ARGS[0].encode(), 1000, b):
+            sys.exit(f"no limit: {os.strerror(ctypes.get_errno())}")
+    quota(4)
+    os.mkdir(D)
+    os.chown(D, 1000, 1000)
+    os.close(os.open(D + ".file", os.O_CREAT))
+    os.chmod(D + ".file", 0o666)
+    os.setegid(1000)
+    os.seteuid(1000)
+    n = 0
+    try:
+        while True:
+            os.link(D + ".file", f"{D}/{n:0250}")
+            n += 1
+    except OSError as e:
+        if e.errno != errno.EDQUOT:
+            raise
+    size = os.stat(D).st_size // 1024 // int(ARGS[1])
+    print(f"{n} names, {size} blocks")
+    if size != 4 or len(os.listdir(D)) != n:
+        sys.exit(f"the folder has {size} blocks")
 elif CMD == "known":
     # Remove, rename and add names that the kernel still knows, while the index on the
     # disk gets a damage
@@ -339,6 +366,13 @@ damage() {	# KiB of a block, how
 	py check $M/d /tmp/state || fail "damage $*: names after it"
 	# There is a mark in the folder now
 	trusted || fail "damage $*: no mark"
+	# The folder goes, and what cannot be read of its index stays in use
+	rm -rf $M/d || fail "damage $*: delete"
+	umount $M
+	mnt || { fail "damage $*: no mount after the deletion"; return; }
+	dmesg | grep "cannot be deleted" && fail "damage $*: the folder stays"
+	[ "$2" != crc ] || dmesg | grep -q "index of file .* is damaged, and" ||
+	    fail "damage $*: nothing was given up"
 	umount $M
 }
 
@@ -399,6 +433,14 @@ known() {	# KiB of a block, how
 	dmesg -C
 }
 
+limit() {	# KiB of a block
+	mkfs "$1"
+	mnt || { fail "limit $1: no mount"; return; }
+	py limit $M/d "${V[1]}" "$1" || fail "limit $1"
+	umount $M
+	check "limit $1"
+}
+
 old() {		# KiB of a block
 	mkfs "$1" old
 	mnt || { fail "old $1: no mount"; return; }
@@ -426,6 +468,7 @@ for bs in ${V5_BLOCKS:-4 16 64}; do
 	crash "$bs"
 	volumes "$bs"
 	moves "$bs"
+	limit "$bs"
 	old "$bs"
 	for how in crc block end; do damage "$bs" $how; known "$bs" $how; done
 done

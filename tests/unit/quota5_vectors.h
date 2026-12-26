@@ -61,7 +61,7 @@ static const struct quota5_vector quota5_vectors[] = {
 	    ADVFS5_QUOTA_WRONG, { ~(uint64_t)0, 5 }, { 0, 0 } },
 	{ "too many blocks with a limit", 7,
 	    { ~(uint64_t)0 - 1, 9, 0, 4, 0, 0, 0, 0 }, 2, 1, 1000,
-	    ADVFS5_QUOTA_OVER, { ~(uint64_t)0, 5 }, { 0, 0 } },
+	    ADVFS5_QUOTA_WRONG, { ~(uint64_t)0, 5 }, { 0, 0 } },
 	{ "root has grace times and no limits", 0,
 	    { 6, 1, 1, 4, 1, 1, 100, 50 }, 10, 1, 1000,
 	    ADVFS5_QUOTA_OK, { 16, 5 }, { 100, 50 } },

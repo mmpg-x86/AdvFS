@@ -26,6 +26,7 @@
 #include <linux/backing-dev.h>
 #include <linux/delay.h>
 #include <linux/falloc.h>
+#include <linux/fiemap.h>
 #include <linux/filelock.h>
 #include <linux/iomap.h>
 #include <linux/mm.h>
@@ -221,6 +222,15 @@ struct v5_dio_begin {
 	struct v5_dio		*dio;	/* until all of it is on its way */
 };
 
+static bool v5_accept_blks(struct v5_sb *vs, uint64_t need)
+{
+	if (atomic64_add_return(need, &vs->accepted) + v5_floor(vs) <=
+	    (uint64_t)atomic64_read(&vs->free))
+		return true;
+	atomic64_sub(need, &vs->accepted);
+	return false;
+}
+
 static int v5_accept_dio(struct inode *inode, struct v5_dio_begin *b, uint64_t len)
 {
 	struct v5_sb *vs = V5_SB(inode->i_sb);
@@ -235,9 +245,7 @@ static int v5_accept_dio(struct inode *inode, struct v5_dio_begin *b, uint64_t l
 		d->iocb = b->iocb;
 		d->acc = 0;
 	}
-	if (atomic64_add_return(need, &vs->accepted) + v5_floor(vs) >
-	    (uint64_t)atomic64_read(&vs->free)) {
-		atomic64_sub(need, &vs->accepted);
+	if (!v5_accept_blks(vs, need)) {
 		if (!b->dio)
 			kfree(d);
 		return -ENOSPC;
@@ -424,12 +432,20 @@ out:
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg)
 {
+	struct inode *dir;
 	unsigned int tries = 0;
 	int err;
 
 	do {
-		err = advfs_v5_run(sb, fn, done, arg);
+		err = advfs_v5_run_dir(sb, fn, done, arg, &dir);
 	} while (err == -ENOSPC && v5_flush_accepted(sb, &tries));
+	if (!dir || (err != -ENOSPC && err != -EDQUOT))
+		return err;
+	/* The name is more important than an index. The caller has the lock of the
+	 * folder. */
+	V5_I(dir)->names->no_room = true;
+	err = advfs_v5_run(sb, fn, done, arg);
+	V5_I(dir)->names->no_room = false;
 	return err;
 }
 #else
@@ -811,7 +827,9 @@ void advfs_v5_ioend_work(struct work_struct *work)
 		list_del_init(&io->io_list);
 		iomap_ioend_try_merge(io, &list);
 		err = blk_status_to_errno(io->io_bio.bi_status);
-		if (!err)
+		/* Others are only here for their pages */
+		if (!err && (io->io_flags & IOMAP_IOEND_UNWRITTEN ||
+		    io->io_offset + io->io_size > READ_ONCE(vi->disk_size)))
 			err = v5_written(inode, io->io_offset, io->io_size,
 			    false);
 		if (err && !advfs_v5_shut_down(sb))
@@ -867,10 +885,15 @@ static ssize_t v5_writeback_range(struct iomap_writepage_ctx *wpc,
 static int v5_writeback_submit(struct iomap_writepage_ctx *wpc, int error)
 {
 	struct iomap_ioend *io = wpc->wb_ctx;
+	uint16_t slow = IOMAP_IOEND_UNWRITTEN;
 
+#ifdef IOMAP_IOEND_DONTCACHE
+	/* Only a thread can drop pages from the cache. Later kernels do that. */
+	slow |= IOMAP_IOEND_DONTCACHE;
+#endif
 	/* What needs a transaction is ended by a thread */
-	if (io->io_flags & IOMAP_IOEND_UNWRITTEN || io->io_offset +
-	    io->io_size > READ_ONCE(V5_I(io->io_inode)->disk_size)) {
+	if (io->io_flags & slow || io->io_offset + io->io_size >
+	    READ_ONCE(V5_I(io->io_inode)->disk_size)) {
 		io->io_bio.bi_end_io = v5_end_bio;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
 		/* And not by one more */
@@ -1079,6 +1102,56 @@ static void punch_done(void *arg)
 	set_blks(a->inode, a->blks);
 }
 
+/*
+ * What a map has at its end can be nothing but holes, and what is behind the end is
+ * a hole too. So take them away. Without this a tree would stay as large as it
+ * was, also when the file has no block with data any more.
+ */
+static int last_holes_txn(struct v5_txn *t, void *arg)
+{
+	struct punch *a = arg;
+	struct inode *inode = a->inode;
+	struct v5_inode *vi = V5_I(inode);
+	const struct advfs5_cell_owner owner = file_owner(inode);
+	struct txn_map *m;
+	struct advfs5_extent x;
+	advfs5_file_t *f;
+	int64_t blks;
+
+	a->blks = inode->i_blocks >> (V5_SB(inode->i_sb)->blk_bits -
+	    SECTOR_SHIFT);
+	if (!vi->map.height)
+		return 0;
+	m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
+	if (!m || !advfs_v5_map_last(m, &x))
+		return -EIO;
+	if (!x.len || x.vd)
+		return advfs_v5_txn_map_forget(m);
+	do {
+		if (advfs_v5_map_cut(m, x.off, &x) ||
+		    !advfs_v5_map_last(m, &x))
+			return -EIO;
+	} while (x.len && !x.vd && !advfs_v5_txn_half_full(t));
+	blks = advfs_v5_map_done(m, 0);
+	f = advfs_v5_txn_file(t, inode);
+	if (!f)
+		return -EIO;
+	a->blks = ADVFS_R64(f->blks);
+	return advfs_v5_txn_count(t, inode, 0, blks);
+}
+
+/* Is there anything to do for it? This needs no transaction. */
+static bool last_is_hole(struct inode *inode)
+{
+	struct v5_map *map = &V5_I(inode)->map;
+	struct advfs5_extent x;
+
+	/* Behind the end is one hole */
+	return READ_ONCE(map->height) &&
+	    !advfs_v5_lookup(inode->i_sb, map, ~0ULL - 1, &x) && x.off &&
+	    !advfs_v5_lookup(inode->i_sb, map, x.off - 1, &x) && !x.vd;
+}
+
 static int v5_punch_blks(struct punch *a)
 {
 	int err = 0;
@@ -1086,6 +1159,12 @@ static int v5_punch_blks(struct punch *a)
 	while (!err && a->off < a->end) {
 		err = advfs_v5_run(a->inode->i_sb, punch_txn, punch_done, a);
 		a->off = a->next;
+		cond_resched();
+	}
+	while (!err && !a->keep && last_is_hole(a->inode)) {
+		if (!a->always && fatal_signal_pending(current))
+			return -EINTR;
+		err = advfs_v5_run(a->inode->i_sb, last_holes_txn, punch_done, a);
 		cond_resched();
 	}
 	return err;
@@ -1734,6 +1813,64 @@ static int v5_fill_range(struct inode *inode, loff_t pos, loff_t end)
 	return 0;
 }
 
+/* Can all volumes make zeros without writing them? */
+static bool v5_fast_zeros(struct v5_sb *vs)
+{
+	const int idx = srcu_read_lock(&vs->vol_srcu);
+	bool all = true;
+	uint32_t vd;
+
+	for (vd = 1; vd <= ADVFS5_MAX_VD && all; vd++) {
+		const struct v5_vol *vol = READ_ONCE(vs->vol[vd]);
+
+		all = !vol || bdev_write_zeroes_unmap_sectors(vol->bdev);
+	}
+	srcu_read_unlock(&vs->vol_srcu, idx);
+	return all;
+}
+
+/* Unwritten blocks of the range get zeros on the disk, and are written ones then. All of
+ * it has blocks. With the inode lock and invalidate_lock, which the caller has since
+ * v5_punch(), nobody has other data for them, and they stay where they are. */
+static int v5_write_zeros(struct inode *inode, loff_t pos, loff_t end)
+{
+	struct v5_sb *vs = V5_SB(inode->i_sb);
+	const uint32_t bits = vs->blk_bits;
+	uint64_t off = pos >> bits, last = (uint64_t)(end - 1) >> bits;
+	struct block_device *bdev;
+	struct advfs5_extent x;
+	/* To take the mark away can divide pieces, see ACC_FILE. Each time it is one change
+	 * of the map, however long the piece is. */
+	const uint64_t need = ACC_FILE + ACC_PIECE;
+	int err = 0;
+
+	for (; !err && off <= last; off = x.off + x.len) {
+		err = advfs_v5_lookup(inode->i_sb, &V5_I(inode)->map, off, &x);
+		if (err)
+			break;
+		if (WARN_ON_ONCE(!x.vd))
+			return -EIO;
+		x.blk += off - x.off;
+		x.len = min(x.off + x.len, last + 1) - off;
+		x.off = off;
+		if (!x.unwritten)
+			continue;
+		bdev = v5_bdev(vs, x.vd);
+		if (!bdev)
+			return -EIO;
+		if (!v5_accept_blks(vs, need))
+			return -ENOSPC;
+		err = blkdev_issue_zeroout(bdev, x.blk << (bits - SECTOR_SHIFT),
+		    x.len << (bits - SECTOR_SHIFT), GFP_NOFS,
+		    BLKDEV_ZERO_KILLABLE);
+		if (!err)
+			err = v5_written(inode, x.off << bits, x.len << bits,
+			    false);
+		atomic64_sub(need, &vs->accepted);
+	}
+	return err;
+}
+
 /* Can the range be taken out of the file, or put into it? */
 static int v5_may_shift(struct inode *inode, int mode, loff_t pos, loff_t len)
 {
@@ -1755,6 +1892,7 @@ static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
 {
 	const int shift = mode & (FALLOC_FL_COLLAPSE_RANGE |
 	    FALLOC_FL_INSERT_RANGE);
+	const bool zeros = mode & FALLOC_FL_WRITE_ZEROES;
 	struct inode *inode = file_inode(file);
 	struct address_space *mapping = inode->i_mapping;
 	const loff_t end = pos + len;
@@ -1762,7 +1900,10 @@ static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
 
 	if (!S_ISREG(inode->i_mode) || mode & ~(FALLOC_FL_KEEP_SIZE |
 	    FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE |
-	    FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE))
+	    FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE |
+	    FALLOC_FL_WRITE_ZEROES))
+		return -EOPNOTSUPP;
+	if (zeros && !v5_fast_zeros(V5_SB(inode->i_sb)))
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
@@ -1792,6 +1933,20 @@ static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
 		filemap_invalidate_lock(mapping);
 		err = v5_punch(inode, pos, end, mode & FALLOC_FL_ZERO_RANGE);
 		filemap_invalidate_unlock(mapping);
+	}
+	if (zeros) {
+		filemap_invalidate_lock(mapping);
+		err = v5_punch(inode, pos, end, true);
+		/* The file gets longer while the blocks are unwritten, so nothing has to
+		 * be cleared for that */
+		if (!err)
+			err = v5_fill_range(inode, pos, end);
+		if (!err && end > i_size_read(inode))
+			err = v5_set_size(inode, end);
+		if (!err)
+			err = v5_write_zeros(inode, pos, end);
+		filemap_invalidate_unlock(mapping);
+		goto out;
 	}
 	if (!err && !(mode & FALLOC_FL_PUNCH_HOLE))
 		err = v5_fill_range(inode, pos, end);
@@ -1979,6 +2134,8 @@ static loff_t v5_llseek(struct file *file, loff_t offset, int whence)
 static int v5_fiemap(struct inode *inode, struct fiemap_extent_info *info,
     u64 start, u64 len)
 {
+	if (info->fi_flags & FIEMAP_FLAG_XATTR)
+		return advfs_v5_attr_fiemap(inode, info, start, len);
 	return iomap_fiemap(inode, info, start, len, V5_IOMAP);
 }
 
@@ -2000,6 +2157,7 @@ const struct file_operations advfs_v5_file_fops = {
 	.setlease	= generic_setlease,
 	.unlocked_ioctl	= advfs_v5_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,
+	.fop_flags	= FOP_DONTCACHE,
 };
 
 const struct inode_operations advfs_v5_file_iops = {

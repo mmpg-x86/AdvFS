@@ -985,6 +985,16 @@ int advfs_log5_renew(struct advfs_log5 *l)
 	return err ? err : advfs_log5_reclaim(l);
 }
 
+uint64_t advfs_log5_newest(struct advfs_log5 *l)
+{
+	uint64_t seq;
+
+	mutex_lock(&l->lock);
+	seq = l->run.next_seq - 1;
+	mutex_unlock(&l->lock);
+	return seq;
+}
+
 int advfs_log5_force(struct advfs_log5 *l)
 {
 	uint64_t seq;

@@ -631,7 +631,7 @@ replay_record(struct stream *st, uint64_t tail_seq, uint32_t blk_size,
 		base = ADVFS_R64(p.base_seq);
 		off = ADVFS_R16(p.off);
 		n = ADVFS_R16(p.len);
-		if (n % 8 || off % 8 || off + n > blk_size ||
+		if (n == 0 || n % 8 || off % 8 || off + n > blk_size ||
 		    len != advfs5_log_piece_len(n))
 			return ADVFS5_LOG_RECORD;
 		if (base < tail_seq) {

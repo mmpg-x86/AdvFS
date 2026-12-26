@@ -182,7 +182,8 @@ index5_compare(struct index5_test *t, const struct advfs5_index *ix,
 		INDEX5_CHECK(t, !ix->count && !ix->root && !t->nr_used);
 		return;
 	}
-	want[--level] = (struct advfs5_tree_want){ level, 0, ~0ULL };
+	level--;
+	want[level] = (struct advfs5_tree_want){ level, 0, ~0ULL };
 	while (!t->line) {
 		const advfs5_extent_t *e;
 		const advfs5_tree_t *h;

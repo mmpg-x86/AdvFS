@@ -53,6 +53,7 @@ struct v5_map {
 struct v5_names {
 	struct v5_map		map;
 	bool			wrong;		/* not to be used */
+	bool			no_room;	/* do not make it now */
 	unsigned int		next;		/* in room */
 	uint64_t		room[V5_NAMES_ROOM];	/* blocks that have lost a
 							 * name */
@@ -325,6 +326,10 @@ int advfs_v5_names_find(struct super_block *sb, struct v5_map *map, uint64_t key
 int advfs_v5_read_cell(struct super_block *sb, uint64_t addr,
     const struct advfs5_cell_owner *owner, advfs5_cell_t *c);
 
+/* Where the cell of a file is on its volume, in bytes */
+int advfs_v5_cell_place(struct super_block *sb, uint64_t addr,
+    uint32_t *vd, uint64_t *at);
+
 /* Which first cell and reuse counter does a number have in a file directory?
  * -ENOENT if there is no such file. */
 int advfs_v5_file_lookup(struct super_block *sb, struct v5_map *dir,
@@ -423,6 +428,8 @@ bool advfs_v5_names_made(const struct v5_txn *t, const struct v5_map *map);
 int advfs_v5_txn_map_forget(struct txn_map *m);
 /* If it ends with -EUCLEAN, advfs_v5_run() tries once more */
 void advfs_v5_txn_again(struct v5_txn *t);
+void advfs_v5_txn_indexed(struct v5_txn *t, struct inode *dir);
+void advfs_v5_txn_new_index(struct v5_txn *t, struct inode *dir);
 int advfs_v5_map_move_tree(struct txn_map *m, uint32_t vd, uint64_t *pos,
     bool *moved);
 int advfs_v5_txn_move_blk(struct v5_txn *t, uint64_t from, uint64_t to,
@@ -475,6 +482,8 @@ int advfs_v5_finish_volumes(struct super_block *sb);
 int advfs_v5_add_volume(struct super_block *sb, const char *path, uint32_t vd);
 int advfs_v5_remove_volume(struct super_block *sb, uint32_t vd);
 int advfs_v5_cancel_removal(struct super_block *sb, uint32_t vd);
+int advfs_v5_get_label(struct super_block *sb, char *name, size_t size);
+int advfs_v5_set_label(struct super_block *sb, const char *name);
 
 /* advfs_v5_move.c */
 /* Everything that files and filesets have on this volume gets another place */
@@ -497,6 +506,8 @@ struct inode *advfs_v5_iget_deleted(struct super_block *sb, struct v5_set *set,
 int advfs_v5_getattr(advfs_idmap_t *idmap, const struct path *path,
     struct kstat *stat, u32 request_mask, unsigned int flags);
 ssize_t advfs_v5_listxattr(struct dentry *dentry, char *buffer, size_t size);
+int advfs_v5_attr_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+    u64 start, u64 len);
 struct posix_acl *advfs_v5_get_acl(struct inode *inode, int type, bool rcu);
 int advfs_v5_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa);
 void advfs_v5_show_flags(struct inode *inode);
@@ -521,6 +532,10 @@ extern const struct inode_operations advfs_v5_file_iops;
 uint64_t advfs_v5_reserved(const struct v5_sb *vs);
 void advfs_v5_accept_drop(struct inode *inode);
 void advfs_v5_flush_data(struct super_block *sb);
+/* The same. After no space or a limit, *dir is the folder whose new index was the
+ * reason, or NULL. */
+int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg, struct inode **dir);
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg);
 void advfs_v5_forget_ahead(struct inode *inode);
@@ -535,6 +550,10 @@ int advfs_v5_may_change(struct inode *inode);
 /* advfs_v5_defrag.c */
 int advfs_v5_defrag(struct inode *inode, uint64_t pos, uint64_t end,
     uint64_t *moved);
+
+/* advfs_v5_fsmap.c */
+struct fsmap_head;
+int advfs_v5_getfsmap(struct super_block *sb, struct fsmap_head __user *to);
 
 /* advfs_v5_dir.c */
 extern const struct file_operations advfs_v5_dir_fops;

@@ -179,6 +179,62 @@ static int table_txn(struct v5_txn *t, void *arg)
 	return table_write(t, tab, c);
 }
 
+struct label {
+	uint8_t		name[sizeof_field(advfs5_fs_t, name)];
+};
+
+static int label_txn(struct v5_txn *t, void *arg)
+{
+	const struct advfs5_cell_owner owner = table_owner(0);
+	advfs5_cell_t *c = advfs_v5_txn_cell(t, advfs5_cell_addr(1,
+	    ADVFS5_FIXED_BLK, ADVFS5_FIXED_FS), &owner);
+	advfs5_fs_t *fs;
+
+	if (!c)
+		return -EIO;
+	fs = (advfs5_fs_t *)advfs5_cellrec_find(c, ADVFS5_CR_FS);
+	memcpy(fs->name, ((const struct label *)arg)->name, sizeof(fs->name));
+	return 0;
+}
+
+/* The name of the filesystem, that is of all its filesets */
+int advfs_v5_get_label(struct super_block *sb, char *name, size_t size)
+{
+	const struct advfs5_cell_owner owner = table_owner(0);
+	const advfs5_fs_t *fs;
+	advfs5_cell_t *c;
+	int err;
+
+	if (WARN_ON_ONCE(size <= sizeof(fs->name)))
+		return -EINVAL;
+	c = kmalloc(sizeof(*c), GFP_KERNEL);
+	if (!c)
+		return -ENOMEM;
+	err = advfs_v5_read_cell(sb, advfs5_cell_addr(1, ADVFS5_FIXED_BLK,
+	    ADVFS5_FIXED_FS), &owner, c);
+	if (!err) {
+		fs = advfs5_cellrec_find(c, ADVFS5_CR_FS);
+		memset(name, 0, size);
+		memcpy(name, fs->name, sizeof(fs->name));
+	}
+	kfree(c);
+	return err;
+}
+
+/* On the disk when it returns, as other programs read it from there. Only if somebody
+ * changes the same block just now, it can still be only in the log. */
+int advfs_v5_set_label(struct super_block *sb, const char *name)
+{
+	struct label l = {};
+	int err;
+
+	if (strlen(name) >= sizeof(l.name))
+		return -EINVAL;
+	memcpy(l.name, name, strlen(name));
+	err = advfs_v5_run(sb, label_txn, NULL, &l);
+	return err ? err : advfs_log5_reclaim(&V5_SB(sb)->log);
+}
+
 /* Before the next transaction */
 static void table_done(void *arg)
 {
@@ -541,6 +597,7 @@ int advfs_v5_add_volume(struct super_block *sb, const char *path, uint32_t vd)
 	if (err)
 		goto out;
 	v.member = tab->next;
+	v.seq = advfs_log5_newest(&vs->log);
 	advfs5_newvol_hdr(&v, &vs->hdr, bdev_nr_bytes(file_bdev(file)), h);
 	err = advfs_v5_take_volume(sb, file_bdev(file), file, path, h,
 	    ADVFS5_VOL_ADDING);
@@ -825,6 +882,10 @@ int advfs_v5_remove_volume(struct super_block *sb, uint32_t vd)
 		tab->vol = NULL;
 		err = table_change(sb, tab);
 	}
+	/* The table without it is in its place before the header goes. If it were only
+	 * in the log, a log that is lost later would bring the volume back. */
+	if (!err)
+		err = advfs_log5_renew(&vs->log);
 	if (err) {
 		advfs_warn(sb, "volume %u is not removed: %d\n", vd, err);
 		/* Also if an earlier removal has not got to its end. After an

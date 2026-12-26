@@ -265,6 +265,12 @@ static int index_change(struct v5_txn *t, struct v5_rec *dir,
 		/* It works without one too */
 		if (!advfs_v5_names_room(m))
 			return advfs_v5_txn_map_forget(m);
+		if (n->no_room) {
+			/* The last time there was no space for both */
+			advfs_v5_names_old(m);
+			goto done;
+		}
+		advfs_v5_txn_new_index(t, dir->inode);
 		for (i = 0; i < blk; i++) {
 			const void *p;
 			int err;
@@ -285,6 +291,8 @@ static int index_change(struct v5_txn *t, struct v5_rec *dir,
 	} else {
 		uint64_t hash = advfs_v5_index_hash(dir->inode, name);
 
+		if (!made)
+			advfs_v5_txn_indexed(t, dir->inode);
 		if (add ? advfs_v5_names_add(m, hash, blk) :
 		    advfs_v5_names_remove(m, hash, blk)) {
 			if (advfs_v5_txn_err(t) == -EUCLEAN) {
@@ -295,6 +303,7 @@ static int index_change(struct v5_txn *t, struct v5_rec *dir,
 			return -EIO;
 		}
 	}
+done:
 	blks = advfs_v5_map_done(m, 0);
 	if (advfs_v5_txn_count(t, dir->inode, 0, blks))
 		return -EIO;
@@ -1455,6 +1464,13 @@ void advfs_v5_delete(struct inode *inode)
 	while (!err && a.more) {
 		err = advfs_v5_run(inode->i_sb, cut_index_txn, NULL, &a);
 		cond_resched();
+	}
+	/* The folder can go without its index */
+	if (a.more && (err == -EUCLEAN || err == -EIO) &&
+	    !advfs_v5_shut_down(inode->i_sb)) {
+		advfs_warn(inode->i_sb, "the index of file %llu of %s is damaged, and some of its blocks stay in use until fsck\n",
+		    V5_I(inode)->file, V5_I(inode)->set->name);
+		err = 0;
 	}
 	do {
 		if (!err)

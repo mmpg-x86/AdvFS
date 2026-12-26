@@ -379,11 +379,13 @@ set_in_list(struct advfs5_map *m, const struct advfs5_map_io *io,
 }
 
 /* The record of the root says how many pieces there are. That the leaves have
- * more or less is only seen when there is one leaf. */
+ * more or less is only seen when there is one leaf. One change adds two at
+ * most. */
 static bool
 count_fits(const struct advfs5_map *m, uint32_t in_leaf)
 {
-	return m->height == 1 ? m->count == in_leaf : m->count > in_leaf;
+	return m->height == 1 ? m->count == in_leaf : m->count > in_leaf &&
+	    m->count <= ADVFS5_TREE_MAX_COUNT - 2;
 }
 
 /* Will a reader take this piece? Then it is in *p. */

@@ -218,6 +218,10 @@ typedef struct {
 					 * index without any has no root. */
 } __attribute__((packed)) advfs5_root_t;
 
+/* No tree has as many entries: a file ends before 2^63, a piece of it has at least
+ * 4 KiB, and a name in a folder more than 8 bytes */
+#define ADVFS5_TREE_MAX_COUNT	(1ULL << 60)
+
 #define ADVFS5_INDEX_GOOD	0U
 #define ADVFS5_INDEX_OLD	1U	/* it is not kept up any more, and only
 					 * tells which blocks it has */

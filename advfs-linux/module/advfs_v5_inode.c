@@ -4,6 +4,8 @@
  */
 
 #include <linux/buffer_head.h>
+#include <linux/fiemap.h>
+#include <linux/fsmap.h>
 #include <linux/pagemap.h>
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
@@ -141,19 +143,15 @@ static int v5_attr_blocks(struct super_block *sb, const advfs5_extent_t *e,
 	return done < len ? -EUCLEAN : 0;
 }
 
-/* Copy the value of the attribute. After that at is somewhere behind it. */
-static int v5_attr_value(struct v5_attrs *at, uint8_t *value)
+/* Copy what is stored for the attribute, a list of pieces or the value. After that at is
+ * somewhere behind it. */
+static int v5_attr_stored(struct v5_attrs *at, bool blks, void *to,
+    uint32_t room, uint32_t *size)
 {
-	advfs5_extent_t list[V5_ATTR_LIST];
-	uint32_t want = ADVFS_R32(at->a->value_len);
-	uint32_t crc = ADVFS_R32(at->a->crc32c);
 	uint32_t name = ALIGN(at->a->name_len, 8), got = 0;
 	uint32_t len = ADVFS_R16(at->r->len) - sizeof(*at->r) -
 	    sizeof(*at->a) - name;
 	const uint8_t *data = (const uint8_t *)(at->a + 1) + name;
-	bool blks = ADVFS_R16(at->a->flags) & ADVFS5_ATTR_BLKS;
-	uint8_t *to = blks ? (uint8_t *)list : value;
-	uint32_t room = blks ? sizeof(list) : want;
 	const advfs5_part_t *part;
 	int err;
 
@@ -162,7 +160,7 @@ static int v5_attr_value(struct v5_attrs *at, uint8_t *value)
 			return -EUCLEAN;
 		memcpy(to + got, data, len);
 		got += len;
-		if (blks ? v5_list_ends(list, got) : got == want)
+		if (blks ? v5_list_ends(to, got) : got == room)
 			break;
 		err = v5_chain_next(at->ch);
 		if (err)
@@ -177,12 +175,28 @@ static int v5_attr_value(struct v5_attrs *at, uint8_t *value)
 		data = (const uint8_t *)(part + 1);
 		len = ADVFS_R16(at->r->len) - sizeof(*at->r) - sizeof(*part);
 	}
-	if (blks) {
-		err = v5_attr_blocks(at->ch->sb, list,
-		    got / sizeof(*list) - 1, value, want);
-		if (err)
-			return err;
+	*size = got;
+	return 0;
+}
+
+/* Copy the value of the attribute. After that at is somewhere behind it. */
+static int v5_attr_value(struct v5_attrs *at, uint8_t *value)
+{
+	advfs5_extent_t list[V5_ATTR_LIST];
+	uint32_t want = ADVFS_R32(at->a->value_len);
+	uint32_t crc = ADVFS_R32(at->a->crc32c), got;
+	int err;
+
+	if (ADVFS_R16(at->a->flags) & ADVFS5_ATTR_BLKS) {
+		err = v5_attr_stored(at, true, list, sizeof(list), &got);
+		if (!err)
+			err = v5_attr_blocks(at->ch->sb, list,
+			    got / sizeof(*list) - 1, value, want);
+	} else {
+		err = v5_attr_stored(at, false, value, want, &got);
 	}
+	if (err)
+		return err;
 	return advfs5_crc32c(value, want) == crc ? 0 : -EUCLEAN;
 }
 
@@ -296,6 +310,143 @@ ssize_t advfs_v5_listxattr(struct dentry *dentry, char *buffer, size_t size)
 	up_read(&V5_I(inode)->attr_sem);
 	kfree(at.ch);
 	return err == -ENODATA ? used : err;
+}
+
+/* Where attributes are, one after the other */
+struct v5_places {
+	struct v5_place {
+		u64	at, len;	/* bytes */
+		u32	flags;
+		u32	vd;		/* bytes of different volumes are not
+					 * neighbours */
+	} *p;
+	u32 nr, room;
+};
+
+static int v5_add_place(struct v5_places *pl, u32 vd, u64 at, u64 len, u32 flags)
+{
+	struct v5_place *p = pl->nr ? &pl->p[pl->nr - 1] : NULL;
+
+	if (p && p->vd == vd && p->at + p->len == at && p->flags == flags) {
+		p->len += len;
+		return 0;
+	}
+	if (pl->nr == pl->room) {
+		pl->room = max(2 * pl->room, 16U);
+		p = kvrealloc(pl->p, array_size(pl->room, sizeof(*p)), GFP_KERNEL);
+		if (!p)
+			return -ENOMEM;
+		pl->p = p;
+	}
+	pl->p[pl->nr++] = (struct v5_place){ .at = at, .len = len,
+		.flags = flags, .vd = vd };
+	return 0;
+}
+
+/* The cells that have something of an attribute */
+static int v5_attr_cells(struct inode *inode, struct v5_places *pl)
+{
+	struct v5_inode *vi = V5_I(inode);
+	struct v5_chain *ch = v5_chain_open(inode->i_sb, vi->set, vi->file,
+	    inode->i_generation, vi->cell);
+	uint64_t addr, at;
+	uint32_t vd;
+	int err;
+
+	if (!ch)
+		return -ENOMEM;
+	for (;;) {
+		addr = ch->next;
+		err = v5_chain_next(ch);
+		if (err)
+			break;
+		if (!advfs5_cellrec_find(&ch->c, ADVFS5_CR_ATTR) &&
+		    !advfs5_cellrec_find(&ch->c, ADVFS5_CR_ATTR_MORE))
+			continue;
+		err = advfs_v5_cell_place(inode->i_sb, addr, &vd, &at);
+		if (!err)
+			err = v5_add_place(pl, vd, at, sizeof(ch->c),
+			    FIEMAP_EXTENT_DATA_INLINE);
+		if (err)
+			break;
+	}
+	kfree(ch);
+	return err == -ENODATA ? 0 : err;
+}
+
+/* The blocks of values that are not in cells */
+static int v5_attr_places(struct inode *inode, struct v5_places *pl)
+{
+	const uint8_t bits = inode->i_blkbits;
+	advfs5_extent_t *list;
+	struct advfs5_extent x;
+	struct v5_attrs at;
+	uint64_t done;
+	uint32_t got, i;
+	int err;
+
+	list = kmalloc_array(V5_ATTR_LIST, sizeof(*list), GFP_KERNEL);
+	if (!list)
+		return -ENOMEM;
+	err = v5_attrs_open(inode, &at);
+	while (!err) {
+		err = v5_attrs_next(&at);
+		if (err || !(ADVFS_R16(at.a->flags) & ADVFS5_ATTR_BLKS))
+			continue;
+		err = v5_attr_stored(&at, true, list,
+		    V5_ATTR_LIST * sizeof(*list), &got);
+		for (i = 0, done = 0; !err && i + 1 < got / sizeof(*list); i++) {
+			if (!advfs5_extent_get(&list[i],
+			    ADVFS_R64(list[i + 1].off), 1U << bits, &x) || !x.vd ||
+			    x.unwritten || x.off != done ||
+			    !advfs_v5_has_blks(V5_SB(inode->i_sb), &x))
+				err = -EUCLEAN;
+			else
+				err = v5_add_place(pl, x.vd, x.blk << bits,
+				    x.len << bits, 0);
+			done += x.len;
+		}
+	}
+	kfree(at.ch);
+	kfree(list);
+	return err == -ENODATA ? 0 : err;
+}
+
+/* FIEMAP_FLAG_XATTR. The offset of a piece is what comes before it. */
+int advfs_v5_attr_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+    u64 start, u64 len)
+{
+	struct v5_places pl = {};
+	u64 off = 0;
+	u32 i;
+	int err;
+
+	if (advfs_v5_down(inode->i_sb))
+		return -EIO;
+	info->fi_flags &= ~FIEMAP_FLAG_XATTR;
+	err = fiemap_prep(inode, info, start, &len, 0);
+	if (err)
+		return err;
+	/* The memory of the caller can be a file of ours, so nothing is
+	 * written there with the lock */
+	down_read(&V5_I(inode)->attr_sem);
+	err = v5_attr_cells(inode, &pl);
+	if (!err)
+		err = v5_attr_places(inode, &pl);
+	up_read(&V5_I(inode)->attr_sem);
+	for (i = 0; !err && i < pl.nr && off < start + len; i++) {
+		if (off + pl.p[i].len > start)
+			err = fiemap_fill_next_extent(info, off, pl.p[i].at,
+			    pl.p[i].len, pl.p[i].flags |
+			    (i + 1 == pl.nr ? FIEMAP_EXTENT_LAST : 0));
+		off += pl.p[i].len;
+	}
+	kvfree(pl.p);
+	if (err == -EUCLEAN)
+		advfs_corrupt(inode->i_sb, "file %llu of %s has damaged attributes\n",
+		    V5_I(inode)->file, V5_I(inode)->set->name);
+	/* 1 is the end of the caller's array */
+	return min(err, 0);
 }
 
 struct posix_acl *advfs_v5_get_acl(struct inode *inode, int type, bool rcu)
@@ -609,12 +760,58 @@ static long v5_ioctl_volume_stat(struct super_block *sb,
 	return err;
 }
 
+static long v5_ioctl_get_label(struct super_block *sb, char __user *arg)
+{
+	char label[FSLABEL_MAX];
+	int err;
+
+	if (advfs_v5_shut_down(sb))
+		return -EIO;
+	err = advfs_v5_get_label(sb, label, sizeof(label));
+	if (!err && copy_to_user(arg, label, sizeof(label)))
+		err = -EFAULT;
+	return err;
+}
+
+static long v5_ioctl_set_label(struct file *file, const char __user *arg)
+{
+	/* One more than there is room for, to see that it is too long */
+	char label[sizeof_field(advfs5_fs_t, name) + 1] = {};
+	int err;
+
+	if (copy_from_user(label, arg, sizeof(label) - 1))
+		return -EFAULT;
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+	err = advfs_v5_set_label(file_inode(file)->i_sb, label);
+	mnt_drop_write_file(file);
+	return err;
+}
+
 long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct mutex *vols_lock = &V5_SB(file_inode(file)->i_sb)->vols_lock;
 	int err;
 
 	switch (cmd) {
+	case FS_IOC_GETFSLABEL:
+		return v5_ioctl_get_label(file_inode(file)->i_sb,
+		    (char __user *)arg);
+	case FS_IOC_SETFSLABEL:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		return v5_ioctl_set_label(file, (const char __user *)arg);
+	case FS_IOC_GETFSMAP:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		err = mutex_lock_killable(vols_lock);
+		if (err)
+			return err;
+		err = advfs_v5_getfsmap(file_inode(file)->i_sb,
+		    (struct fsmap_head __user *)arg);
+		mutex_unlock(vols_lock);
+		return err;
 	case ADVFS_IOC_DEFRAG:
 		return v5_ioctl_defrag(file,
 		    (struct advfs_defrag_info __user *)arg);

@@ -69,6 +69,9 @@ struct v5_txn {
 	int64_t			vol_free[ADVFS5_MAX_VD + 1];
 	bool			keep;		/* the reserve */
 	bool			again;		/* after -EUCLEAN */
+	struct inode		*indexed;	/* this folder can do without
+						 * its index */
+	struct inode		*new_index;	/* this folder gets one */
 	bool			limits;		/* of quotas matter */
 	uint8_t			*scratch;
 
@@ -145,6 +148,15 @@ static bool txn_full(struct v5_txn *t)
 {
 	if (t->nr < TXN_BLKS - 1)
 		return false;
+	if (t->indexed) {
+		/* Splits up to the root on a volume whose last free blocks are far
+		 * from each other. Without the index there is room for all else. */
+		advfs_v5_index_wrong(t->indexed,
+		    "a change of the index needs too many blocks");
+		advfs_v5_txn_again(t);
+		advfs_v5_txn_fail(t, -EUCLEAN);
+		return true;
+	}
 	/* The callers divide their work, so this is a bug, but a harmless one */
 	WARN_ONCE(1, "a transaction needs more than %u blocks", TXN_BLKS);
 	advfs_v5_txn_fail(t, -EIO);
@@ -1665,6 +1677,7 @@ int advfs_v5_names_cut(struct txn_map *m, bool *more)
 
 void advfs_v5_names_old(struct txn_map *m)
 {
+	m->here = true;
 	m->state = ADVFS5_INDEX_OLD;
 }
 
@@ -1675,15 +1688,29 @@ bool advfs_v5_names_room(struct txn_map *m)
 	return c && advfs5_cell_room(c) >= sizeof(advfs5_root_t);
 }
 
-/* Has this transaction made the index? */
+/* Has this transaction made the index, and not only the mark that there is none? */
 bool advfs_v5_names_made(const struct v5_txn *t, const struct v5_map *map)
 {
 	uint32_t i;
 
 	for (i = 0; i < t->nr_map; i++)
 		if (t->map[i].map == map)
-			return t->map[i].here && !map->here;
+			return t->map[i].here && !map->here &&
+			    t->map[i].state == ADVFS5_INDEX_GOOD;
 	return false;
+}
+
+/* The index of this folder on the disk changes, and it can be given up if that needs
+ * too much */
+void advfs_v5_txn_indexed(struct v5_txn *t, struct inode *dir)
+{
+	t->indexed = dir;
+}
+
+/* This folder gets an index, if there is space for it */
+void advfs_v5_txn_new_index(struct v5_txn *t, struct inode *dir)
+{
+	t->new_index = dir;
 }
 
 /* After an error of an index that will not be used next time */
@@ -1841,6 +1868,8 @@ static struct v5_txn *txn_begin(struct super_block *sb)
 	t->grow_cells = 0;
 	memset(t->vol_free, 0, (V5_SB(sb)->sbi.max_vd_index + 1) *
 	    sizeof(t->vol_free[0]));
+	t->indexed = NULL;
+	t->new_index = NULL;
 	t->grow_dir = NULL;
 	t->grow_quota = NULL;
 	t->size = NULL;
@@ -2178,8 +2207,8 @@ int advfs_v5_trim_area(struct super_block *sb, struct v5_vol *vol, uint64_t area
  * NULL, runs when it has worked and before any other transaction, and changes what
  * is in memory.
  */
-int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
-    advfs_v5_done_fn done, void *arg)
+int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg, struct inode **dir)
 {
 	struct v5_sb *vs = V5_SB(sb);
 	struct v5_set *set;
@@ -2191,6 +2220,7 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 	uint64_t pos;
 	int err;
 
+	*dir = NULL;
 	if (!vs->txn)
 		return -EROFS;
 	for (;;) {
@@ -2210,6 +2240,7 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 		pos = t->quota_pos;
 		keep = t->keep;
 		again = t->err == -EUCLEAN && t->again;
+		*dir = t->new_index;
 		err = txn_end(t, err, done, arg);
 		if (again)
 			err = 0;
@@ -2235,6 +2266,14 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 	if (held)
 		mutex_unlock(&vs->trim_lock);
 	return err;
+}
+
+int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg)
+{
+	struct inode *dir;
+
+	return advfs_v5_run_dir(sb, fn, done, arg, &dir);
 }
 
 /* The device can be made read-only after this, so nothing may be left for later */

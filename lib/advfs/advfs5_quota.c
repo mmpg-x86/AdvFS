@@ -62,7 +62,9 @@ charge(struct one *o, bool limits, int64_t more, uint64_t now, uint64_t grace)
 	if (!limits)
 		return state;
 	o->until = until(o, now, grace);
-	if (more > 0 && ((o->hard != 0 && o->use > o->hard) ||
+	/* Damage is told, and no reason to refuse something */
+	if (state == ADVFS5_QUOTA_OK && more > 0 &&
+	    ((o->hard != 0 && o->use > o->hard) ||
 	    (o->until != 0 && now >= o->until)))
 		state = ADVFS5_QUOTA_OVER;
 	return state;

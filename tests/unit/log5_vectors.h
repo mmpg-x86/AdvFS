@@ -53,6 +53,8 @@ enum log5_change {
 	LOG5_READ,		/* page nr of the log cannot be read */
 	LOG5_READ_ERROR,	/* the same, but not because of the medium */
 	LOG5_CLEAN,		/* anchors of an unmount after segment 12 */
+	LOG5_EMPTY_PIECE,	/* the first one in segment 12, and its base is
+				 * another one */
 	LOG5_NO_DURABLE		/* segment 12 does not know that 11 was
 				 * durable, and 11 has another byte */
 };
@@ -174,6 +176,7 @@ static const struct log5_vector log5_vectors[] = {
 	    8 << 16 | 4096, REPLAY(RECORD) },
 	{ "a piece at an odd place", LOG5_SEG_SEALED, 12, P(off),
 	    8 << 16 | 1001, REPLAY(RECORD) },
+	{ "a piece of nothing", LOG5_EMPTY_PIECE, 12, 0, 0, REPLAY(RECORD) },
 };
 
 #undef A
@@ -346,6 +349,13 @@ log5_change(struct log5_mem *m, const struct log5_vector *v)
 			log5_put32(p + v->off, v->value);
 			log5_put32(p + 124, advfs5_crc32c(p, 124));
 		}
+		break;
+	case LOG5_EMPTY_PIECE:
+		log5_put32(seg + 128 + offsetof(advfs5_rec_t, len),
+		    advfs5_log_piece_len(0));
+		log5_put32(seg + 152 + offsetof(advfs5_piece_t, base_seq), 10);
+		log5_put32(seg + 152 + offsetof(advfs5_piece_t, off), 1000);
+		log5_seal_page(seg);
 		break;
 	case LOG5_NO_DURABLE:
 		log5_put32(m->log[2] + 64 + offsetof(advfs5_seg_t, durable_seq),

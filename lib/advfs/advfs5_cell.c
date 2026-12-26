@@ -290,7 +290,7 @@ name_valid(const uint8_t *name, uint32_t size, bool can_be_empty)
 }
 
 static bool
-file_valid(const advfs5_file_t *f)
+file_valid(const advfs5_file_t *f, uint32_t blk_size)
 {
 	switch (ADVFS_R16(f->mode) >> ADVFS5_FT_SHIFT) {
 	case ADVFS5_FT_FIFO:
@@ -304,7 +304,8 @@ file_valid(const advfs5_file_t *f)
 	default:
 		return false;
 	}
-	return ADVFS_R64(f->size) <= MAX_SIZE &&
+	/* No file goes into the last block, as its end is no loff_t */
+	return ADVFS_R64(f->size) <= (MAX_SIZE & ~(uint64_t)(blk_size - 1)) &&
 	    ADVFS_R32(f->atime_ns) < NSEC && ADVFS_R32(f->mtime_ns) < NSEC &&
 	    ADVFS_R32(f->ctime_ns) < NSEC && ADVFS_R32(f->btime_ns) < NSEC;
 }
@@ -330,20 +331,21 @@ root_valid(const advfs5_root_t *t, uint32_t blk_size)
 {
 	return blk_valid(blk_size, ADVFS_R64(t->root)) && t->height != 0 &&
 	    t->height <= ADVFS5_TREE_MAX_HEIGHT &&
-	    t->type == ADVFS5_TREE_EXTENTS && t->count != 0;
+	    t->type == ADVFS5_TREE_EXTENTS && t->count != 0 &&
+	    ADVFS_R64(t->count) <= ADVFS5_TREE_MAX_COUNT;
 }
 
 static bool
 index_valid(const advfs5_root_t *t, uint32_t blk_size)
 {
 	if (t->type != ADVFS5_TREE_NAMES || t->hash == 0 ||
-	    t->state > ADVFS5_INDEX_OLD || t->spare[0] || t->spare[1] ||
-	    t->spare[2] || t->spare[3])
+	    t->state > ADVFS5_INDEX_OLD)
 		return false;
 	if (t->count == 0)
 		return t->root == 0 && t->height == 0;
 	return blk_valid(blk_size, ADVFS_R64(t->root)) && t->height != 0 &&
-	    t->height <= ADVFS5_INDEX_MAX_HEIGHT;
+	    t->height <= ADVFS5_INDEX_MAX_HEIGHT &&
+	    ADVFS_R64(t->count) <= ADVFS5_TREE_MAX_COUNT;
 }
 
 /* The list of the blocks of a value, or as much of it as is in this cell. There
@@ -472,7 +474,7 @@ rec_check(const advfs5_cell_t *c, const advfs5_cellrec_t *r, uint32_t blk_size,
 
 	switch (type) {
 	case ADVFS5_CR_FILE:
-		ok = file_valid(p);
+		ok = file_valid(p, blk_size);
 		break;
 	case ADVFS5_CR_EXTENTS:
 		if (len % ext || len < 2 * ext)
