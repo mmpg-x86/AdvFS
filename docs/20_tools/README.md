@@ -11,6 +11,7 @@ tools are tested.
 | Task | Tool | Page |
 |------|------|------|
 | Make a new volume | `mkfs_advfs` | [mkfs_advfs.md](mkfs_advfs.md) |
+| List, add and remove the volumes of a mounted filesystem | `advfs-volume` | [advfs-volume.md](advfs-volume.md) |
 | Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
 | Copy files off a volume made by Tru64 UNIX | `fsck_advfs -S` | [fsck_advfs.md](fsck_advfs.md#volumes-of-tru64-unix) |
 | Move an old volume, also one of Tru64 UNIX, to a new one | `advfs-migrate` | [advfs-migrate.md](advfs-migrate.md) |
