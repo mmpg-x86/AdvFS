@@ -104,6 +104,8 @@ advfs5_folder_check(const void *blk, uint32_t size, uint32_t *at)
 			largest = len;
 	}
 	*at = 0;
+	if (h->pos == 0 && n < 2)
+		return ADVFS5_FOLDER_DOTS;
 	return ADVFS_R16(f->largest) == largest ? ADVFS5_FOLDER_OK :
 	    ADVFS5_FOLDER_LARGEST;
 }

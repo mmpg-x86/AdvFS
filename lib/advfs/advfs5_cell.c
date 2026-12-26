@@ -331,7 +331,8 @@ root_valid(const advfs5_root_t *t, uint32_t blk_size)
 {
 	return blk_valid(blk_size, ADVFS_R64(t->root)) && t->height != 0 &&
 	    t->height <= ADVFS5_TREE_MAX_HEIGHT &&
-	    t->type == ADVFS5_TREE_EXTENTS && t->count != 0;
+	    t->type == ADVFS5_TREE_EXTENTS && t->count != 0 &&
+	    ADVFS_R64(t->count) <= ADVFS5_TREE_MAX_COUNT;
 }
 
 static bool
@@ -343,7 +344,8 @@ index_valid(const advfs5_root_t *t, uint32_t blk_size)
 	if (t->count == 0)
 		return t->root == 0 && t->height == 0;
 	return blk_valid(blk_size, ADVFS_R64(t->root)) && t->height != 0 &&
-	    t->height <= ADVFS5_INDEX_MAX_HEIGHT;
+	    t->height <= ADVFS5_INDEX_MAX_HEIGHT &&
+	    ADVFS_R64(t->count) <= ADVFS5_TREE_MAX_COUNT;
 }
 
 /* The list of the blocks of a value, or as much of it as is in this cell. There

@@ -374,7 +374,7 @@ lookup(const struct advfs5_index *ix, const struct advfs5_map_io *io,
 		/* That the leaves have more or less entries than the record says is
 		 * only seen when there is one leaf */
 		if (ix->height == 1 ? ix->count != count_of(blk) :
-		    ix->count < 2)
+		    ix->count < 2 || ix->count >= ADVFS5_TREE_MAX_COUNT)
 			return ADVFS5_MAP_DAMAGED;
 		*to = addr;
 		return ADVFS5_MAP_OK;
