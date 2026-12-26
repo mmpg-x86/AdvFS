@@ -214,6 +214,13 @@ struct v5_sb {
 						 * writable that failed */
 	bool			stopped;	/* after a remount,ro */
 	struct workqueue_struct	*ioend_wq;	/* the same */
+
+	/* Files whose truncate or deletion a crash has interrupted. Only finish_work
+	 * uses the list, or who has stopped that. */
+	struct list_head	unfinished;
+	struct work_struct	finish_work;
+	bool			finish_stop;
+	uint32_t		finished;
 };
 
 /* A volume that can have blocks of files, or NULL */
@@ -264,6 +271,10 @@ struct v5_inode {
 	uint64_t		disk_size;	/* of a regular file, i_size
 						 * after its data is written.
 						 * Changed by transactions. */
+	bool			unfinished;	/* is in the list for that */
+	bool			gone;		/* a crash has interrupted its
+						 * deletion, so nobody can open
+						 * it */
 	enum v5_tail		tail;
 	struct rw_semaphore	attr_sem;	/* its cells after the first
 						 * one, and all attributes */
@@ -702,12 +713,18 @@ void advfs_v5_rec_time(struct v5_rec *r, struct timespec64 now, bool contents);
 void advfs_v5_rec_done(struct v5_rec *r);
 extern const struct inode_operations advfs_v5_dir_iops;
 void advfs_v5_delete(struct inode *inode);
-/* Free the blocks behind the first ones, in as many transactions as it takes */
-int advfs_v5_cut(struct inode *inode, uint64_t blks);
-/* The same behind a new size, which the file has after the first of them. With
- * keep, the blocks behind it stay. */
+/* Free the blocks behind a new size, in as many transactions as it takes. The file
+ * has the size after the first of them. With keep, the blocks behind it stay. */
 int advfs_v5_truncate(struct inode *inode, uint64_t size, bool keep);
+/* The truncates and deletions that a crash has interrupted. What takes longer goes on
+ * in the background. */
 int advfs_v5_finish_work(struct super_block *sb);
+void advfs_v5_finish_init(struct v5_sb *vs);
+void advfs_v5_finish_pause(struct v5_sb *vs);
+void advfs_v5_finish_resume(struct v5_sb *vs);
+void advfs_v5_finish_lost(struct inode *inode);
+/* Nothing uses the files any more. The next mount does the rest. */
+void advfs_v5_finish_drop(struct super_block *sb);
 int advfs_v5_write_attrs(struct inode *inode);
 int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *attr);

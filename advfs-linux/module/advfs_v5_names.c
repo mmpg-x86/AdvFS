@@ -12,6 +12,7 @@
  */
 
 #include <linux/buffer_head.h>
+#include <linux/delay.h>
 #include <linux/namei.h>
 #include <linux/posix_acl.h>
 
@@ -1098,6 +1099,7 @@ static int v5_unlink(struct inode *dir, struct dentry *dentry)
 	if (!err)
 		err = force_if_sync(dir, NULL);
 	kfree(a);
+	advfs_v5_finish_lost(inode);
 	return err;
 }
 
@@ -1236,12 +1238,18 @@ static int v5_rename(advfs_idmap_t *idmap, struct inode *dir,
 	if (!err)
 		err = force_if_sync(dir, dir2);
 	kfree(a);
+	if (inode2)
+		advfs_v5_finish_lost(inode2);
 	return err;
 }
 
 /* ------------------------------------------------------------------ */
 /* Delete                                                             */
 /* ------------------------------------------------------------------ */
+
+static unsigned int finish_test;
+module_param(finish_test, uint, 0644);
+MODULE_PARM_DESC(finish_test, "Version 5, for tests: truncates and deletions that a crash has interrupted are finished after the mount, with so many ms before each transaction");
 
 struct cut {
 	struct inode	*inode;
@@ -1347,7 +1355,21 @@ static void cut_done(void *arg)
 	a->sized = false;
 }
 
-static int cut(struct inode *inode, uint64_t blks, bool sized, uint64_t size)
+/* Does the end of an interrupted deletion have to wait for the next mount? */
+static bool finish_stopped(struct inode *inode)
+{
+	const unsigned int ms = READ_ONCE(finish_test);
+
+	if (!V5_I(inode)->unfinished)
+		return false;
+	if (ms)
+		msleep(ms);
+	return READ_ONCE(V5_SB(inode->i_sb)->finish_stop);
+}
+
+/* With gone, the file has no name and no user */
+static int cut(struct inode *inode, uint64_t blks, bool sized, uint64_t size,
+    bool gone)
 {
 	struct v5_map *map = &V5_I(inode)->map;
 	struct cut *a;
@@ -1363,16 +1385,12 @@ static int cut(struct inode *inode, uint64_t blks, bool sized, uint64_t size)
 	a->sized = sized;
 	a->size = size;
 	do {
-		err = advfs_v5_run_beside(inode->i_sb, cut_txn, cut_done, a);
+		err = gone && finish_stopped(inode) ? -EINTR :
+		    advfs_v5_run_beside(inode->i_sb, cut_txn, cut_done, a);
 		cond_resched();
 	} while (!err && a->more);
 	kfree(a);
 	return err;
-}
-
-int advfs_v5_cut(struct inode *inode, uint64_t blks)
-{
-	return cut(inode, blks, false, 0);
 }
 
 int advfs_v5_truncate(struct inode *inode, uint64_t size, bool keep)
@@ -1380,7 +1398,7 @@ int advfs_v5_truncate(struct inode *inode, uint64_t size, bool keep)
 	const uint32_t blk_size = V5_SB(inode->i_sb)->blk_size;
 
 	return cut(inode, DIV_ROUND_UP_ULL(keep ? MAX_LFS_FILESIZE : size,
-	    blk_size), true, size);
+	    blk_size), true, size, false);
 }
 
 struct delete {
@@ -1463,12 +1481,12 @@ void advfs_v5_delete(struct inode *inode)
 {
 	struct delete a = { .inode = inode };
 	const struct v5_names *n = V5_I(inode)->names;
-	int err = advfs_v5_cut(inode, 0);
+	int err = cut(inode, 0, false, 0, true);
 
 	a.more = n && n->map.height;
 	while (!err && a.more) {
-		err = advfs_v5_run_beside(inode->i_sb, cut_index_txn, NULL,
-		    &a);
+		err = finish_stopped(inode) ? -EINTR :
+		    advfs_v5_run_beside(inode->i_sb, cut_index_txn, NULL, &a);
 		cond_resched();
 	}
 	/* The folder can go without its index */
@@ -1480,13 +1498,236 @@ void advfs_v5_delete(struct inode *inode)
 	}
 	do {
 		if (!err)
-			err = advfs_v5_run_beside(inode->i_sb, delete_txn,
+			err = finish_stopped(inode) ? -EINTR :
+			    advfs_v5_run_beside(inode->i_sb, delete_txn,
 			    delete_done, &a);
 		cond_resched();
 	} while (!err && a.more);
-	if (err && !advfs_v5_shut_down(inode->i_sb))
+	if (err && err != -EINTR && !advfs_v5_shut_down(inode->i_sb))
 		advfs_err(inode->i_sb, "file %llu of %s cannot be deleted, error %d. The next mount tries it again.\n",
 		    V5_I(inode)->file, V5_I(inode)->set->name, err);
+}
+
+/*
+ * Interrupted truncates and deletions. A mount spends a second on them at most, and
+ * the rest is done in the background. All these files are in memory from the mount on:
+ * what is known to be behind the end of a file (uncut) keeps others from writing to it
+ * before it is gone, they do the rest of the truncate themselves then. A file without a
+ * name has no other user.
+ */
+#define FINISH_TIME	HZ
+
+struct unfinished {
+	struct list_head	list;
+	struct inode		*inode;
+	bool			gone;		/* had no name from the start */
+	bool			failed;
+};
+
+/* One transaction. For a file with a name the caller has the inode lock, if others can
+ * know the file already. */
+static int finish_step(struct inode *inode, bool *more)
+{
+	struct cut *a = kzalloc(sizeof(*a), GFP_NOFS);
+	int err;
+
+	if (!a)
+		return -ENOMEM;
+	a->inode = inode;
+	if (inode->i_nlink)
+		a->end = DIV_ROUND_UP_ULL(V5_I(inode)->disk_size,
+		    V5_SB(inode->i_sb)->blk_size);
+	err = advfs_v5_run_beside(inode->i_sb, cut_txn, cut_done, a);
+	*more = a->more;
+	kfree(a);
+	return err;
+}
+
+/* The blocks of one file, but not when it had a name and has lost that: then it can
+ * have users, and the last one deletes it. */
+static int finish_blks(struct inode *inode, bool gone)
+{
+	struct super_block *sb = inode->i_sb;
+	bool more = true, frozen;
+	int err = 0;
+
+	while (!err && more) {
+		if (finish_stopped(inode))
+			return -EINTR;
+		inode_lock(inode);
+		/* A freeze waits for this, and others wait for the lock */
+		frozen = !sb_start_intwrite_trylock(sb);
+		if (!frozen) {
+			/* A writer can have done the rest */
+			if (gone || (V5_I(inode)->uncut && inode->i_nlink))
+				err = finish_step(inode, &more);
+			else
+				more = false;
+			sb_end_intwrite(sb);
+		}
+		inode_unlock(inode);
+		if (frozen) {
+			sb_start_intwrite(sb);
+			sb_end_intwrite(sb);
+		}
+		cond_resched();
+	}
+	return err;
+}
+
+static void finish_done(struct super_block *sb)
+{
+	advfs_info(sb, "finished deleting or truncating %u files\n",
+	    V5_SB(sb)->finished);
+}
+
+/* It stays in memory, so that nobody can make the file longer without another try */
+static void finish_failed(struct unfinished *u, int err)
+{
+	struct v5_inode *vi = V5_I(u->inode);
+
+	advfs_err(u->inode->i_sb, "file %llu of %s cannot be truncated, error %d. The next mount tries it again, or run fsck.\n",
+	    vi->file, vi->set->name, err);
+	u->failed = true;
+}
+
+static void finish_work(struct work_struct *work)
+{
+	struct v5_sb *vs = container_of(work, struct v5_sb, finish_work);
+	struct super_block *sb = vs->sbi.sb;
+	struct unfinished *u, *next;
+	bool all = true, any = false;
+	int err;
+
+	list_for_each_entry_safe(u, next, &vs->unfinished, list) {
+		struct v5_inode *vi = V5_I(u->inode);
+
+		if (READ_ONCE(vs->finish_stop) || advfs_v5_shut_down(sb))
+			return;
+		/* If it has lost its name since then, it can go */
+		if (u->failed && u->inode->i_nlink) {
+			all = false;
+			continue;
+		}
+		err = u->failed ? 0 : finish_blks(u->inode, u->gone);
+		if (err == -EINTR || advfs_v5_shut_down(sb))
+			return;
+		/* The deletion says itself what is wrong */
+		if (err && !u->gone) {
+			finish_failed(u, err);
+			/* Perhaps nobody has seen that when the name went */
+			if (u->inode->i_nlink) {
+				all = false;
+				continue;
+			}
+		}
+		list_del(&u->list);
+		if (u->inode->i_nlink)
+			vi->unfinished = false;
+		iput(u->inode);		/* this deletes it */
+		kfree(u);
+		vs->finished++;
+		any = true;
+	}
+	if (all && any && !READ_ONCE(vs->finish_stop))
+		finish_done(sb);
+}
+
+void advfs_v5_finish_init(struct v5_sb *vs)
+{
+	INIT_LIST_HEAD(&vs->unfinished);
+	INIT_WORK(&vs->finish_work, finish_work);
+}
+
+void advfs_v5_finish_pause(struct v5_sb *vs)
+{
+	WRITE_ONCE(vs->finish_stop, true);
+	cancel_work_sync(&vs->finish_work);
+}
+
+void advfs_v5_finish_resume(struct v5_sb *vs)
+{
+	WRITE_ONCE(vs->finish_stop, false);
+	if (!list_empty(&vs->unfinished))
+		queue_work(system_dfl_wq, &vs->finish_work);
+}
+
+/* A file whose truncate has failed can go when its last name does */
+void advfs_v5_finish_lost(struct inode *inode)
+{
+	if (!inode->i_nlink && V5_I(inode)->unfinished)
+		queue_work(system_dfl_wq, &V5_SB(inode->i_sb)->finish_work);
+}
+
+/* Nobody can change the files that are not finished any more, or read what is behind
+ * their end. The next try to get writable finds unfinished set. */
+static void finish_forget(struct inode *inode)
+{
+	V5_I(inode)->unfinished = true;
+	V5_I(inode)->read_only = true;
+	iput(inode);
+}
+
+void advfs_v5_finish_drop(struct super_block *sb)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct unfinished *u, *next;
+
+	advfs_v5_finish_pause(vs);
+	if (list_empty(&vs->unfinished))
+		return;
+	/* What was written to them with mmap needs them as they are */
+	if (sb->s_root && !advfs_v5_shut_down(sb))
+		sync_filesystem(sb);
+	list_for_each_entry_safe(u, next, &vs->unfinished, list) {
+		list_del(&u->list);
+		/* The end of the inode does not do it either */
+		if (V5_I(u->inode)->uncut || !u->inode->i_nlink) {
+			finish_forget(u->inode);
+		} else {
+			V5_I(u->inode)->unfinished = false;
+			iput(u->inode);
+		}
+		kfree(u);
+	}
+}
+
+/* Before anybody else can use the file. It is in the list after that if the time is
+ * over, or if a truncate has failed, else it is finished. */
+static int finish_now(struct inode *inode, unsigned long end)
+{
+	struct v5_sb *vs = V5_SB(inode->i_sb);
+	struct unfinished *u;
+	bool more = true;
+	int err = 0;
+
+	while (!err && more && !READ_ONCE(finish_test) &&
+	    time_before(jiffies, end)) {
+		err = finish_step(inode, &more);
+		cond_resched();
+	}
+	if (advfs_v5_shut_down(inode->i_sb)) {
+		finish_forget(inode);
+		return -EIO;
+	}
+	/* The deletion tries it again, and says what is wrong */
+	if (err ? !inode->i_nlink : !more) {
+		V5_I(inode)->unfinished = !inode->i_nlink;
+		iput(inode);
+		vs->finished += !err;
+		return 0;
+	}
+	u = kmalloc(sizeof(*u), GFP_KERNEL);
+	if (!u) {
+		finish_forget(inode);
+		return -ENOMEM;
+	}
+	*u = (struct unfinished){ .inode = inode, .gone = !inode->i_nlink };
+	V5_I(inode)->unfinished = true;
+	list_add_tail(&u->list, &vs->unfinished);
+	if (err)
+		finish_failed(u, err);
+	return 0;
 }
 
 /* Go on with what was not finished. For a mount that can write. */
@@ -1497,9 +1738,12 @@ int advfs_v5_finish_work(struct super_block *sb)
 	    sizeof(advfs5_work_t));
 	struct advfs5_blk_owner owner = {
 		.magic = ADVFS5_BLK_WORK, .file = work_cell.file };
-	uint32_t i, n = 0;
-	int err = 0;
+	const unsigned long end = jiffies + FINISH_TIME;
+	uint32_t i;
+	int err;
 
+	vs->finished = 0;
+	WRITE_ONCE(vs->finish_stop, false);
 	for (; owner.pos < vs->work_blks; owner.pos++) {
 		for (i = 0; i < per; i++) {
 			struct buffer_head *bh;
@@ -1538,6 +1782,11 @@ int advfs_v5_finish_work(struct super_block *sb)
 				return PTR_ERR(inode);
 			}
 			V5_I(inode)->work = owner.pos * per + i;
+			/* From a try before, see finish_forget() */
+			if (V5_I(inode)->unfinished) {
+				V5_I(inode)->unfinished = false;
+				V5_I(inode)->read_only = false;
+			}
 			if (cut != !!inode->i_nlink ||
 			    (cut && !S_ISREG(inode->i_mode))) {
 				advfs_corrupt(sb, "file %llu of %s with mode %o and %u names is to be %s\n",
@@ -1554,21 +1803,23 @@ int advfs_v5_finish_work(struct super_block *sb)
 				iput(inode);
 				return -EROFS;
 			}
-			if (cut) {
-				V5_I(inode)->uncut = true;
-				err = advfs_v5_cut(inode, DIV_ROUND_UP_ULL(
-				    V5_I(inode)->disk_size, vs->blk_size));
+			/* It has something that only a newer module can delete */
+			if (V5_I(inode)->read_only) {
+				iput(inode);
+				continue;
 			}
-			iput(inode);	/* this deletes it */
+			V5_I(inode)->uncut = cut;
+			err = finish_now(inode, end);
 			if (err)
 				return err;
-			n++;
 			cond_resched();
 		}
 	}
-	if (n)
-		advfs_info(sb, "finished deleting or truncating %u files\n",
-		    n);
+	if (!list_empty(&vs->unfinished))
+		advfs_info(sb, "a crash has interrupted the truncate or the deletion of files, this goes on in the background\n");
+	else if (vs->finished)
+		finish_done(sb);
+	advfs_v5_finish_resume(vs);
 	return 0;
 }
 

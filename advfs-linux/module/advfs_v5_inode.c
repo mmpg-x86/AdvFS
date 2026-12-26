@@ -1162,6 +1162,7 @@ static struct inode *v5_iget(struct super_block *sb, struct v5_set *set,
 		iget_failed(inode);
 		return ERR_PTR(err);
 	}
+	V5_I(inode)->gone = !inode->i_nlink;
 	unlock_new_inode(inode);
 	return inode;
 }
@@ -1204,8 +1205,10 @@ struct inode *advfs_v5_iget_handle(struct super_block *sb, struct v5_set *set,
 	inode = v5_iget(sb, set, file, reuse, false, V5_HANDLE);
 	if (inode == ERR_PTR(-ENOENT))
 		return ERR_PTR(-ESTALE);
-	/* Another file can have the number since the look at the directory */
-	if (!IS_ERR(inode) && inode->i_generation != reuse) {
+	/* Another file can have the number since the look at the directory. The blocks
+	 * of one that is gone are freed while it is in memory. */
+	if (!IS_ERR(inode) && (inode->i_generation != reuse ||
+	    V5_I(inode)->gone)) {
 		iput(inode);
 		return ERR_PTR(-ESTALE);
 	}
@@ -1263,7 +1266,9 @@ void advfs_v5_evict_inode(struct inode *inode)
 		sb_start_intwrite(inode->i_sb);
 		if (inode->i_nlink)
 			evict_uncut(inode);
-		else if (!sb_rdonly(inode->i_sb))
+		/* A remount,rw goes on with the unfinished ones before the VFS
+		 * has changed the flag */
+		else if (!sb_rdonly(inode->i_sb) || vi->unfinished)
 			advfs_v5_delete(inode);
 		sb_end_intwrite(inode->i_sb);
 	}

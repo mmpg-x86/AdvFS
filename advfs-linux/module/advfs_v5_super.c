@@ -1410,6 +1410,7 @@ static int v5_get_writable(struct super_block *sb)
 	err = v5_begin_write(sb);
 	if (!err)
 		return 0;
+	advfs_v5_finish_drop(sb);
 	sb->s_flags |= SB_RDONLY;
 	/* Nothing may be written later */
 	if (vs->slots)
@@ -1490,6 +1491,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&vs->trim_lock);
 	mutex_init(&vs->vols_lock);
 	INIT_LIST_HEAD(&vs->old_vols);
+	advfs_v5_finish_init(vs);
 	spin_lock_init(&vs->acc_lock);
 	INIT_LIST_HEAD(&vs->acc_list);
 	INIT_LIST_HEAD(&vs->ahead);
@@ -1629,10 +1631,15 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 	if (fc->sb_flags & SB_RDONLY) {
 		if (sb_rdonly(sb))
 			return 0;
+		advfs_v5_finish_pause(vs);
 		advfs_v5_cut_all_ahead(sb, NULL, true);
 		/* After an error of the journal nothing can be written */
 		err = advfs_v5_shut_down(sb) ? 0 : sync_filesystem(sb);
-		return err ? err : advfs_v5_stop(sb);
+		if (!err)
+			err = advfs_v5_stop(sb);
+		if (err)
+			advfs_v5_finish_resume(vs);
+		return err;
 	}
 	if (!sb_rdonly(sb))
 		return 0;
@@ -1642,7 +1649,11 @@ int advfs_v5_reconfigure(struct fs_context *fc)
 	}
 	if (vs->slots) {
 		err = v5_same_hdrs(sb);
-		return err ? err : advfs_v5_go_on(sb);
+		if (!err)
+			err = advfs_v5_go_on(sb);
+		if (!err)
+			advfs_v5_finish_resume(vs);
+		return err;
 	}
 	if (!vs->experimental) {
 		errorf(fc, "writing version 5 is not finished, the mount option experimental lets you try it");
@@ -1676,6 +1687,7 @@ void advfs_v5_kill_sb(struct super_block *sb)
 	struct v5_set *set, *next;
 	uint32_t vd;
 
+	advfs_v5_finish_drop(sb);
 	/* Else v5_put_super() does it, after the last inode */
 	if (!sb->s_root)
 		v5_put_buffers(vs);
