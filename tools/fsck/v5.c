@@ -3,6 +3,9 @@
 /*
  * v5.c -- fsck_advfs for volumes of version 5
  *
+ * If the volume was changed from version 4 and that was interrupted, it is
+ * finished first.
+ *
  * The check is made on what the log says after its replay in memory.  Only if
  * nothing is wrong with that, the log is replayed to the disk, and the copies
  * of the header are made equal to it.  A writable mount does both, too.  Then
@@ -29,6 +32,7 @@
 #include "advfs5_jrnl.h"
 #include "advfs5_lost.h"
 #include "advfs5_vol.h"
+#include "advfs_upgrade_end.h"
 
 #include "fsck.h"
 
@@ -336,6 +340,44 @@ leaks(const advfs5_check_res_t *r, bool strict, const char *why)
 	return strict ? EX_LEFT : EX_CLEAN;
 }
 
+/* Whether a volume was changed from version 4, but not to the end */
+static bool
+unfinished(const advfs5_dev_t *v, uint32_t n)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++)
+		if (advfs_upgrade_left(&v[i]))
+			return true;
+	return false;
+}
+
+/* Finish that.  *done is set if something was written. */
+static int
+finish(advfs5_dev_t *v, uint32_t n, bool *done)
+{
+	uint32_t i;
+	int rc;
+
+	if (!unfinished(v, n) || read_only(v, n) != NULL)
+		return EX_CLEAN;
+	for (i = 0; i < n; i++) {
+		if (!advfs_upgrade_left(&v[i]))
+			continue;
+		rc = advfs_upgrade_end(v, n, i);
+		if (rc == ADVFS_E_OK) {
+			printf("%s: the upgrade to version 5 was finished.\n",
+			    v[i].path);
+			*done = true;
+		} else if (rc != ADVFS_E_CORRUPT) {
+			printf("[ERR]  %s: finishing the upgrade to version 5 "
+			    "failed; run fsck again\n", v[i].path);
+			return EX_OPER;
+		}
+	}
+	return EX_CLEAN;
+}
+
 /* One check, and then the repairs.  *more is set if there has to be another one
  * after that, and *full if there is no space for an index. */
 static int
@@ -402,6 +444,18 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 	    (why = read_only(v, n)) != NULL) {
 		printf("NOT CLEAN: the copies of the header cannot be written "
 		    "again: %s\n", why);
+		return EX_LEFT;
+	}
+	if (ret == EX_CLEAN && mode == M_CHECK && unfinished(v, n) &&
+	    (why = read_only(v, n)) != NULL) {
+		printf("NOT CLEAN: the upgrade to version 5 has not finished, "
+		    "and cannot be finished: %s\n", why);
+		return EX_LEFT;
+	}
+	if (ret == EX_CLEAN && mode == M_CHECK && unfinished(v, n)) {
+		printf("NOT CLEAN: the upgrade to version 5 has not finished.  "
+		    "Nothing is damaged, but the volume can only be mounted "
+		    "read-only; \"fsck_advfs -p\" finishes it\n");
 		return EX_LEFT;
 	}
 	/* Leaks do no harm */
@@ -484,9 +538,17 @@ static int
 run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 {
 	bool more = false, any = false, full = false;
+	const char *why;
 	uint32_t i;
-	int ret = pass(v, n, mode, strict, true, &full, &more);
+	int ret;
 
+	/* This comes before all other writes */
+	if (mode != M_CHECK) {
+		ret = finish(v, n, &any);
+		if (ret != EX_CLEAN)
+			return ret;
+	}
+	ret = pass(v, n, mode, strict, !any, &full, &more);
 	for (i = 1; more && ret == EX_FIXED && i < MAX_PASS; i++) {
 		printf("There is more to repair now:\n");
 		more = false;
@@ -496,6 +558,18 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 	if (more && ret == EX_FIXED) {
 		printf("NOT CLEAN: run fsck again\n");
 		return EX_LEFT;
+	}
+	/* With a repair it can be possible now */
+	if (mode != M_CHECK && (ret == EX_CLEAN || ret == EX_FIXED)) {
+		if (finish(v, n, &any) != EX_CLEAN)
+			return EX_OPER;
+		if (unfinished(v, n)) {
+			why = read_only(v, n);
+			printf("NOT CLEAN: the upgrade to version 5 cannot be "
+			    "finished%s%s\n", why != NULL ? ": " : "",
+			    why != NULL ? why : "");
+			return EX_LEFT;
+		}
 	}
 	return any && ret == EX_CLEAN ? EX_FIXED : ret;
 }
