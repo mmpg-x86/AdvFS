@@ -226,7 +226,7 @@ design, and the layout passed its review on 2026-12-25.
 
 Settled values: cells of 496 bytes, tiny files up to half a block and at most
 4 KiB, at most 64 different blocks per transaction, a journal of 1/2048 of the
-volume between 64 MiB and 1 GiB (smaller on volumes under 8 GiB), and one
+volume between 64 MiB and 256 MiB (smaller on volumes under 8 GiB), and one
 journal per file system on its first volume.
 
 In work since 2026-12-25: 4.1 and 4.2, the 64-bit block numbers and the block

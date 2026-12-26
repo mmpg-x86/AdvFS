@@ -71,6 +71,66 @@ are looked at too.
 | `[ERR]` | An error. |
 | `[LEAK]` | Blocks that are marked as used, but nothing uses them. |
 | `[OLD]` | A copy of the header or a sum of the free space summary that is out of date, a change of the header that was interrupted, or an [index of a folder](#indexes-of-large-folders) that is not kept up any more.  It is not an error. |
+| `[NOTE]` | [Spare fields](#spare-fields) that are not zero, or [too little memory](#memory) for the check.  It is not an error. |
+
+A `[NOTE]` line does not change the exit status.
+
+The cell file, the bitmap and the summary of a volume must be on that volume.
+If one of them has blocks on another one, that is an error, for example `bitmap
+of volume 2: it has blocks on volume 1`.  It is never repaired.
+
+#### Spare fields
+
+Spare fields of version 5 are written as zeros.  A newer program can use them,
+and the module does not look at them.  `fsck_advfs` looks at those in the blocks
+of metadata that it reads, in the headers and in the anchors of the log.  It
+does not look at those in the pages and records of the log.
+
+| Line, after `[NOTE]` | |
+|----------------------|-|
+| `volume <n>: spare fields of the header are not zero` | |
+| `log: spare fields of anchor <A or B> are not zero` | |
+| `volume <n>, block <n>: spare fields are not zero` | At most 8 blocks are listed.  The eighth line ends with `, and there can be more like it`. |
+
+After these lines it says `That is no damage: a newer program can have written
+them.`  No repair is made for them.  A repair keeps them in the blocks that it
+changes, but what it makes anew has zeros.  This is so for the anchors, too:
+each time they are written, their spare fields get zeros.
+
+#### Memory
+
+The memory that the check needs grows with what is on the volumes.
+
+| What | Memory |
+|------|--------|
+| Blocks in use | 1 bit each: for each TiB in use 32 MiB with blocks of 4 KiB, 8 MiB with 16 KiB, 2 MiB with 64 KiB |
+| A file with its name | about 330 bytes |
+| Each further name of a file (hard link) | about 100 bytes |
+| Each piece of a file | about 32 bytes |
+
+To estimate the need, multiply each number by how many the file system has, and
+add the results.  Large volumes that were measured needed less than that.
+
+Before the check, `fsck_advfs` estimates the need from the blocks in use and the
+size of the cell files.  If that is more than the memory of the computer, it
+prints `[NOTE]  the check can need <n> MiB of memory, and there are <n> MiB`.
+The estimate leaves out further names of hard links, files with very many
+pieces, and the memory that other programs use.  The check goes on, as there can
+be swap space.
+
+If memory runs out during the check, the result is `NOT KNOWN: not enough
+memory`, the exit status is 8, and that pass has written nothing.  On Linux the
+kernel can kill the program instead, as it gives out more memory than it has.
+The check of each pass only reads.  The repairs are written after it.
+
+These are measurements of one machine, with volumes on one NVMe drive.  The
+volumes were sparse, and little more than their metadata was in use.
+
+- `fsck_advfs -n` of a volume of 64 TiB with 10 million files, one file with 50
+  million names and one with 20 million pieces needed 6.6 GiB and took 77 to 94
+  seconds, with each block size.
+- A repair of a full volume of 256 TiB with blocks of 4 KiB, with a file with 1
+  million names, needed 8.1 GiB.
 
 #### The header and its copies
 
@@ -676,7 +736,7 @@ writing the names failed; run fsck again` and exits with 8.
 | `NOT CLEAN: this cannot be repaired: <why>; nothing was written` | 4.  `fsck_advfs` may only read the volume, and the copies of the header are not equal to it or there are errors in the fixed cells, the free space, the quotas or files and folders that could be repaired. |
 | `INCOMPLETE: give all volumes of the filesystem` | 8 |
 | `These volumes are not of one filesystem.` | 8 |
-| `NOT KNOWN: <why>` | 8.  Not all could be checked, or there is something that is not known here. |
+| `NOT KNOWN: <why>` | 8.  Not all could be checked, for example with `not enough memory`, or there is something that is not known here. |
 | `<volume>: the volume has features that this program does not know` | 8.  Nothing is checked. |
 
 It is also 8 if a volume cannot be opened, has no good header of version 5 or
