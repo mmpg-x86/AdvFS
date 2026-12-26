@@ -1624,6 +1624,10 @@ static int v5_shift(struct inode *inode, loff_t pos, loff_t len, bool insert,
 	/* The page cache has nothing at the old places then. This comes before the
 	 * first change, as it can fail because there is no room. */
 	err = filemap_write_and_wait_range(mapping, from, LLONG_MAX);
+	/* What is behind the end in the last block gets into the file, until the size is
+	 * right. To insert, the new size does this. */
+	if (!err && !insert)
+		err = v5_clean_tail(inode);
 	if (err)
 		return err;
 	if (insert) {
