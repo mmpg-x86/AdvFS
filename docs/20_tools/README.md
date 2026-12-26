@@ -333,6 +333,15 @@ extents, and files with extended attributes in more than one mcell.  Without
 them the second part fails.  A volume that `advfsimg-populate` filled has
 neither.  Relative paths in `IMAGE` are taken from `tests/fuzz/`.
 
+**Old formats** (`make -C tests/fuzz check-old`), on all volumes of
+tests/old-volumes and some more with the layout of Tru64 UNIX, which needs
+python3.  One piece of damage at a time goes into the metadata, in memory.  A
+repair must keep every file and folder that the damage did not hurt, with its
+name, and nothing may write to a volume of Tru64 UNIX.  For each volume
+`OLD_COUNT` pieces of damage are used (300, in about 40 seconds), or 2000 with
+`check-old-long`, in about five minutes, from number `OLD_FIRST` (0) of a fixed
+list.
+
 With `RUNS=1` the messages of the checker are printed.  The random part ends
 with lines like these:
 

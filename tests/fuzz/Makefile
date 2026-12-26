@@ -35,7 +35,28 @@ DEV5     = -DMKFS_PATH='"$(abspath $(MKFS))"' \
            -DFSCK_PATH='""' -DADVFSDB_PATH='""' -DREPLAY_PATH='""' \
            -DFAULT_PATH='""'
 
-.PHONY: all check check-image histories clean
+# The volumes of all old formats, with one piece of damage in their metadata at a
+# time.  These are always the same OLD_COUNT for each volume, OLD_LONG in a run of
+# about five minutes, or others with another OLD_FIRST.
+OLD_DIR   = old
+OLD_COUNT ?= 300
+OLD_LONG  ?= 2000
+OLD_FIRST ?= 0
+OLD_N     = $$(ls $(OLD_DIR)/*.img | grep -vc '[.]2[.]img')
+# All that tests/old-volumes has
+OLD_LEAST = $$(ls ../old-volumes/*.img.xz | grep -vc '[.]2[.]img')
+# More of Tru64 than tests/old-volumes has
+OLD_MADE  = v4-clone v4-proplists v4-volumes v4-dirtylog v3-half-raised
+OLD_SRCS  = $(filter-out %/advfs_io_posix.c %/advfs_vdump.c, \
+               $(wildcard $(LIB)/*.c)) \
+            $(wildcard ../../lib/advfs/*.c) ../../tools/fsck/v5.c
+OLD_FLAGS = $(filter-out -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE,$(CFLAGS)) \
+           -D_POSIX_C_SOURCE=200809L -I../../tools/fsck
+OLD_DEPS = fuzz_old.c $(OLD_SRCS) ../../tools/fsck/main.c \
+           $(wildcard ../../lib/*/include/*.h ../../include/advfs/*.h)
+CLANG    ?= clang
+
+.PHONY: all check check-image check-old check-old-long histories clean
 .DELETE_ON_ERROR:
 
 all: fuzz_fsck
@@ -83,6 +104,38 @@ check-image: fuzz_fsck $(IMAGE)
 	seq 0 $$(($(JOBS) - 1)) | \
 	    xargs -P $(JOBS) -I N ./fuzz_fsck refs N $(STEP) $(IMAGE)
 
+$(OLD_DIR)/ready: $(wildcard ../old-volumes/*.img.xz ../tru64-image/*tru64*.py)
+	mkdir -p $(OLD_DIR)
+	PYTHONDONTWRITEBYTECODE=1 python3 ../tru64-image/mktru64.py $(OLD_DIR) \
+	    $(OLD_MADE) >/dev/null
+	for f in ../old-volumes/*.img.xz; do \
+		xz -dc $$f | dd conv=sparse bs=64k status=none \
+		    of=$(OLD_DIR)/$$(basename $$f .xz) || exit 1; \
+	done
+	touch $@
+
+sweep_old: $(OLD_DEPS)
+	$(CC) $(OLD_FLAGS) -DSWEEP -o $@ fuzz_old.c $(OLD_SRCS)
+
+# One line for each volume, or more if something is wrong
+check-old: sweep_old $(OLD_DIR)/ready
+	seq 0 $$(($(OLD_N) - 1)) | ADVFS_FUZZ_IMAGES=$(OLD_DIR) xargs -P $(JOBS) \
+	    -I N ./sweep_old N $(OLD_FIRST) 1 $(OLD_COUNT) 2>&1 | \
+	    grep -a 'failures\|is lost\|: wrong\|status\|Sanitizer\|runtime\|says\|left:\|cannot repair [0-9]\|no test' | \
+	    tee old.log
+	test $$(grep -ac ', 0 failures' old.log) -eq $(OLD_N)
+	test $(OLD_N) -ge $(OLD_LEAST)
+
+check-old-long:
+	$(MAKE) check-old OLD_COUNT=$(OLD_LONG)
+
+# With libFuzzer: ADVFS_FUZZ_IMAGES=old ./fuzz_old -close_fd_mask=2 -max_len=160 DIR
+fuzz_old: $(OLD_DEPS)
+	$(CLANG) $(filter-out -Werror,$(OLD_FLAGS)) -fsanitize=fuzzer \
+	    -o $@ fuzz_old.c $(OLD_SRCS)
+
+# The unpacked volumes in $(OLD_DIR) stay
 clean:
 	rm -f hist5 fuzz_fsck fuzz_fsck.img fuzz_new.img fuzz_one.img
 	rm -f fuzz_two.1.img fuzz_two.2.img
+	rm -f fuzz_old sweep_old old.log

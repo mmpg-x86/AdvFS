@@ -79,6 +79,10 @@ tests/unit/test_index5
 _localreviews/
 tests/fuzz/fuzz_fsck
 tests/fuzz/hist5
+tests/fuzz/fuzz_old
+tests/fuzz/sweep_old
+tests/fuzz/old/
+tests/fuzz/old.log
 tests/integration/test_full_pipeline
 tests/tru64-image/fsck_san
 tests/tru64-image/migrate_san
