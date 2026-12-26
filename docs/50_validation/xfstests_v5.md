@@ -25,7 +25,7 @@ ADVFS_ANY_KERNEL=1 ADVFS_FORMAT="-x v5 -b 4k" XFSTESTS_DIR=<built xfstests> \
 
 `ADVFS_ANY_KERNEL=1` is for a kernel without debug options. `QEMU_MEM=8192` gives a VM
 more memory. `<results>/summary.txt` has a line for each test. With 20 VMs it takes about
-ten minutes without debug options, and some hours with KASAN.
+ten minutes without debug options, and some hours with KASAN, where 558 needs `-t 7200`.
 
 ## Tests that fail
 
@@ -35,7 +35,7 @@ ten minutes without debug options, and some hours with KASAN.
 | generic/500 | 64 KiB | A thin pool is full. The part of the log that was never written needs new space in it, so the log cannot go on. |
 | generic/563 | 64 KiB | As 042, with a filesystem of 64 MiB. |
 | generic/751 | 64 KiB | Passes with 8 GiB of memory. Large blocks need 16 pages in a row, and a VM with 3 GiB runs out of these. |
-| generic/558 | 4 KiB, KASAN | Not finished after an hour. It fills a folder with files and removes them, which takes two and a half minutes without debug options. |
+| generic/558 | 4 KiB, KASAN | Passes with a longer limit, after 70 minutes (`m/v5-memory` 26eef226). It makes 1.8 million files in one folder and removes them, which takes two and a half minutes without debug options. The kernel says that processes waited for more than a minute. |
 
 With blocks of 64 KiB a computer should have at least 4 GiB of memory; XFS with blocks of that size has the same limit.
 
