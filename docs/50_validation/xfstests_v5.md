@@ -8,8 +8,8 @@ State of 2026-12-26: Linux 7.4 development kernel, the group `auto` of `generic`
 |---|---|---|---|---|---|
 | 4 KiB | without debug options | `m/v5-memory` 26eef226 | 508 | 0 | 293 |
 | 4 KiB | KASAN, lockdep, kmemleak | `m/v5-txn-rest` abc3f487 | 507 | 0, and 1 over its time | 293 |
-| 16 KiB | without debug options | `m/v5-txn-rest` abc3f487 | 496 | 1 | 304 |
-| 64 KiB | without debug options | `m/v5-txn-rest` abc3f487 | 490 | 4 | 307 |
+| 16 KiB | without debug options | `m/v5-memory` 26eef226 | 496 | 1 | 304 |
+| 64 KiB | without debug options, 8 GiB of memory | `m/v5-memory` 26eef226 | 491 | 3 | 307 |
 
 ## How to repeat it
 
@@ -34,7 +34,7 @@ ten minutes without debug options, and some hours with KASAN, where 558 needs `-
 | generic/042 | 16, 64 KiB | It makes a filesystem of 25 MiB. The smallest log is 8 or 32 MiB with these blocks, and mkfs wants a volume of four times that, 32 or 128 MiB. |
 | generic/500 | 64 KiB | A thin pool is full. The part of the log that was never written needs new space in it, so the log cannot go on. |
 | generic/563 | 64 KiB | As 042, with a filesystem of 64 MiB. |
-| generic/751 | 64 KiB | Passes with 8 GiB of memory. Large blocks need 16 pages in a row, and a VM with 3 GiB runs out of these. |
+| generic/751 | 64 KiB | Fails with 3 GiB of memory and passes with 8 GiB. A block needs 16 pages in a row in memory. If the kernel finds none, the write fails with ENOMEM, and the kernel log has "page allocation failure". That still happens with 8 GiB, but the test does not look at it. XFS with blocks of 64 KiB does the same under this load. |
 | generic/558 | 4 KiB, KASAN | Passes with a longer limit, after 70 minutes (`m/v5-memory` 26eef226). It makes 1.8 million files in one folder and removes them, which takes two and a half minutes without debug options. The kernel says that processes waited for more than a minute. |
 
 With blocks of 64 KiB a computer should have at least 4 GiB of memory; XFS with blocks of that size has the same limit.
