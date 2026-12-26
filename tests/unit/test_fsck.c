@@ -782,6 +782,184 @@ test_tags(void)
 }
 
 /*
+ * A tag leads to an mcell with the tag of another file.  Only if that is all,
+ * the file gets it back.  An mcell that was overwritten with the one of a file
+ * that only its owner can read must not make that readable with another name.
+ */
+static void
+test_cell_of_other(void)
+{
+	static const char *const names[] = { "open", "secret" };
+	static const uint32_t tags[] = { 20, 21 };
+	/* What happens to the file "open" */
+	enum { BACK, GONE, DOUBT };
+	static const struct {
+		const char *what;
+		int then;
+	} t[] = {
+		{ "only the tag", BACK },
+		{ "all of it", GONE },
+		{ "all of it, and the mode is another one now", DOUBT },
+		{ "the tag, and the attributes name that file too", GONE },
+		{ "the tag, and the attributes name a third file", DOUBT },
+		{ "no tag, but the blocks of the other file", DOUBT },
+		{ "all of a device", GONE },
+		{ "the tag, and both files are empty and the same", BACK },
+		{ "the tag, and there are extents of another file", DOUBT },
+		{ "the right mcell of the other file", GONE },
+		{ "the tag, and the attributes name this file", BACK },
+		{ "all of an empty set-user-ID file", GONE },
+		{ "no tag", BACK },
+		{ "the right mcell of the other file, which has no tag", GONE },
+		{ "a tag that is free, and the attributes name a third file",
+		    DOUBT },
+		{ "no tag, but shared blocks, and an mcell is freed later",
+		    DOUBT },
+		{ "no tag, but shared blocks, and an mcell is freed before",
+		    DOUBT },
+	};
+	advfs_extent_rec_t *xr[2];
+	advfs_xtra_xt_t *xx;
+	advfs_fs_stat_t *st[2];
+	advfs_tag_record_t rec;
+	advfs_bmt_page_t pg;
+	advfs_mcell_t *mc, was;
+	advfs_dom_t dom;
+	uint32_t i, k, off;
+	int rc;
+
+	for (k = 0; k < sizeof(t) / sizeof(t[0]); k++) {
+		printf("== an mcell has something of another file: %s\n",
+		    t[k].what);
+		CHECK(sh("cp clean.img o.img") == 0);
+		CHECK(open_dom(&dom, "o.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 5, "open\n", true);
+		rc |= add_file(&dom, 1, 21, S_IFREG | 0600U, 7, "secret\n",
+		    true);
+		rc |= add_names(&dom, names, tags, 2);
+		if (k == 15 || k == 16)
+			rc |= add_file(&dom, 2, k == 15 ? 25 : 15, S_IFREG |
+			    0600U, 5, "last\n", true);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		mc = pg.bsMCA;
+		off = 0;
+		for (i = 0; i < 2; i++) {
+			xr[i] = advfs_rec_find(&mc[i], ADVFS_BSR_XTNTS,
+			    sizeof(*xr[i]), NULL);
+			st[i] = advfs_rec_find(&mc[i], ADVFS_BMTR_FS_STAT,
+			    sizeof(*st[i]), NULL);
+			CHECK(xr[i] != NULL && st[i] != NULL);
+			if (xr[i] == NULL || st[i] == NULL)
+				return;
+		}
+		for (i = 0; i < 2 && (k == 6 || k == 7 || k == 11); i++) {
+			st[i]->advfs_st_size = 0;
+			st[i]->advfs_st_mode = ADVFS_W32(k == 6 ?
+			    S_IFCHR | 0666U : k == 7 ? S_IFREG | 0644U :
+			    S_IFREG | 04755U);
+			xr[i]->firstXtnt.xCnt = ADVFS_W16(1);
+			xr[i]->firstXtnt.bsXA[0].vdBlk =
+			    ADVFS_W32(ADVFS_XTNT_TERM);
+			memset(&xr[i]->firstXtnt.bsXA[1], 0,
+			    sizeof(xr[i]->firstXtnt.bsXA[1]));
+			rc |= advfs_sbm_modify(&dom, 1, BLK + tags[i], 1,
+			    false);
+		}
+		if (k == 1 || k == 2 || k == 6 || k == 11)
+			mc[0] = mc[1];
+		if (k == 2)
+			st[0]->advfs_st_mode = ADVFS_W32(S_IFREG | 0644U);
+		if (k == 3 || k == 4 || k == 10 || k == 14)
+			st[0]->advfs_st_ino.num = ADVFS_W32(k == 3 ? 21 :
+			    k == 10 ? 20 : 23);
+		if (k == 5 || k == 15 || k == 16)
+			xr[0]->firstXtnt.bsXA[0] = xr[1]->firstXtnt.bsXA[0];
+		if (k != 9 && k != 13)
+			mc[0].tag.num = k == 5 ||
+			    k == 12 || k > 14 ? 0 : mc[1].tag.num;
+		if (k == 14)
+			mc[0].tag.num = ADVFS_W32(22);
+		if (k == 9 || k == 13)
+			memset(&mc[0], 0, sizeof(mc[0]));
+		if (k == 8) {
+			mc[2] = mc[0];
+			mc[2].tag.num = ADVFS_W32(22);
+			mc[2].linkSegment = ADVFS_W16(1);
+			xr[0]->chainVdIndex = ADVFS_W32(1);
+			xr[0]->chainMCId.page = PAGE;
+			xr[0]->chainMCId.cell = 2;
+			xr[0]->firstXtnt.mcellCnt = ADVFS_W16(2);
+			pg.nextfreeMCId.cell = 3;
+			pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - 3U);
+		}
+		if (k > 14) {
+			/* The map of the third file goes on with page 0 */
+			mc[3] = mc[2];
+			mc[3].linkSegment = ADVFS_W16(1);
+			memset(mc[3].bsMR0, 0, sizeof(mc[3].bsMR0));
+			xx = rec_add(&mc[3], &off, ADVFS_BSR_XTRA_XTNTS,
+			    sizeof(*xx));
+			xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+			xx->xCnt = ADVFS_W16(1);
+			xx->bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+			xr[0] = advfs_rec_find(&mc[2], ADVFS_BSR_XTNTS,
+			    sizeof(*xr[0]), NULL);
+			CHECK(xr[0] != NULL);
+			if (xr[0] == NULL)
+				return;
+			xr[0]->chainVdIndex = ADVFS_W32(1);
+			xr[0]->chainMCId.page = PAGE;
+			xr[0]->chainMCId.cell = 3;
+			xr[0]->firstXtnt.mcellCnt = ADVFS_W16(2);
+			pg.nextfreeMCId.cell = 4;
+			pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - 4U);
+		}
+		was = mc[0];
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		for (i = 0; i < 2 && (k == 9 || k == 13); i++) {
+			/* The one of the other file leads to a free mcell */
+			rc |= advfs_tag_read(&dom, tags[i], &rec);
+			rec.u.inuse.bfMCId.cell = i == 0 ? 1 : 9;
+			if (i == 1 && k == 13)
+				memset(&rec, 0, sizeof(rec));
+			rc |= advfs_tag_write(&dom, tags[i], &rec);
+		}
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+
+		CHECK(sh("cp o.img w.img") == 0);
+		CHECK(fsck("-p o.img") == 4);
+		if (k != 9 && k != 13)
+			CHECK(sh("cmp o.img w.img") == 0);
+		CHECK(fsck("-y o.img") == (t[k].then == DOUBT ? 4 : 1));
+		CHECK((strstr(out, "not known which file") != NULL) ==
+		    (t[k].then == DOUBT || k == 9 || k == 13));
+		CHECK(open_dom(&dom, "o.img") == ADVFS_E_OK);
+		CHECK(advfs_tag_read(&dom, 20, &rec) == ADVFS_E_OK);
+		CHECK(((ADVFS_R16(rec.u.inuse.seqNo) & ADVFS_TD_IN_USE) != 0) ==
+		    (t[k].then != GONE));
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		if (t[k].then == DOUBT)
+			CHECK(memcmp(&pg.bsMCA[0], &was, sizeof(was)) == 0);
+		CHECK(pg.bsMCA[3].tag.num == 0);
+		advfs_dom_close(&dom);
+		CHECK(sh("rm -rf so && mkdir so") == 0);
+		rc = fsck("-S so o.img");
+		CHECK(rc == (t[k].then == DOUBT || k == 6 ? 4 : 0));
+		CHECK((sh("test -e so/open") == 0) == (t[k].then == BACK));
+		if (k == 6 || k == 7 || k == 11)
+			continue;
+		CHECK(sh("cat so/secret") == 0 && strcmp(out, "secret\n") == 0);
+		CHECK(sh("grep -rl secret so") == 0 &&
+		    strcmp(out, "so/secret\n") == 0);
+		if (t[k].then == BACK)
+			CHECK(sh("cat so/open") == 0 &&
+			    strcmp(out, "open\n") == 0);
+	}
+}
+
+/*
  * A damaged record of a map: neither the file that the map of the storage
  * bitmap leads to nor the mcells behind a damaged primary mcell may be written
  * to without -y, and with it no other file may change.
@@ -2905,6 +3083,7 @@ main(void)
 	test_no_root();
 	test_tags();
 	test_maps();
+	test_cell_of_other();
 	test_hole();
 	test_free_list();
 	test_skip();
