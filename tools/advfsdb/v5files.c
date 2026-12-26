@@ -551,6 +551,25 @@ print_rec(const advfs5_fh_t *f)
 		    (int32_t)ADVFS_R32(r->btime_ns));
 }
 
+/* False if it is damaged */
+static bool
+print_index(struct db5 *db, const advfs5_fh_t *f)
+{
+	const advfs5_root_t *r = f->ncell == 0 ? NULL :
+	    advfs5_cellrec_find(&f->cell[0], ADVFS5_CR_INDEX);
+	advfs5_names_t ix;
+	int rc;
+
+	if (r == NULL)
+		return true;
+	rc = advfs5_fs_index(&db->fs, &f->cell[0], r, &ix);
+	printf("Index: %" PRIu64 " names, %u levels, %zu blocks%s\n",
+	    ADVFS_R64(r->count), r->height, ix.ntree,
+	    r->state == ADVFS5_INDEX_GOOD ? "" : ", not kept up any more");
+	advfs5_names_free(&ix);
+	return rc == ADVFS_E_OK || fail("%s", db->fs.why) == 0;
+}
+
 static int
 cmd_stat(struct db5 *db)
 {
@@ -587,6 +606,8 @@ cmd_stat(struct db5 *db)
 	if (advfs5_file_attrs(&db->fs, &f, print_attr, &ok) != ADVFS_E_OK)
 		ok = fail("%s", db->fs.why) == 0;
 	print_map(&f);
+	if (!print_index(db, &f))
+		ok = false;
 	if (report_cut(&f) != 0)
 		ok = false;
 	advfs5_file_close(&f);
@@ -608,6 +629,7 @@ rec_name(uint32_t type)
 		[ADVFS5_CR_FS] = "filesystem",
 		[ADVFS5_CR_VOLS] = "table of volumes",
 		[ADVFS5_CR_RESERVED] = "reserved",
+		[ADVFS5_CR_INDEX] = "index of a folder",
 	};
 
 	return type < sizeof(name) / sizeof(name[0]) && name[type] != NULL ?

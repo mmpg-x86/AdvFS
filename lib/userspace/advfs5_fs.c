@@ -14,6 +14,7 @@
 #include "advfs5_tree.h"
 
 #include "advfs5_fs.h"
+#include "advfs5_index.h"
 
 static int
 bad(advfs5_view_t *fs, const char *fmt, ...)
@@ -311,6 +312,183 @@ advfs5_fs_map(advfs5_view_t *fs, const advfs5_cell_t *c, advfs5_map_t *map)
 		return bad(fs, "its tree has %zu pieces, but should have %"
 		    PRIu64, map->n, ADVFS_R64(root->count));
 	return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* The index of a folder                                              */
+/* ------------------------------------------------------------------ */
+
+void
+advfs5_names_free(advfs5_names_t *ix)
+{
+	free(ix->e);
+	free(ix->tree);
+	memset(ix, 0, sizeof(*ix));
+}
+
+static bool
+names_room(advfs5_names_t *ix, size_t n)
+{
+	size_t alloc;
+	void *more;
+
+	if (ix->ntree == ix->tree_alloc) {
+		alloc = 2U * ix->tree_alloc + 16U;
+		more = realloc(ix->tree, alloc * sizeof(*ix->tree));
+		if (more == NULL)
+			return false;
+		ix->tree = more;
+		ix->tree_alloc = alloc;
+	}
+	if (ix->alloc - ix->n < n) {
+		alloc = 2U * ix->alloc + n;
+		more = realloc(ix->e, alloc * sizeof(*ix->e));
+		if (more == NULL)
+			return false;
+		ix->e = more;
+		ix->alloc = alloc;
+	}
+	return true;
+}
+
+/* The part of the tree from this block on */
+static int
+names_load(advfs5_view_t *fs, advfs5_names_t *ix, uint64_t addr,
+    const struct advfs5_blk_owner *owner, const struct advfs5_tree_want *w)
+{
+	uint8_t *buf = malloc(fs->blk_size);
+	const advfs5_tree_t *t = (const void *)(buf + sizeof(advfs5_blk_t));
+	const advfs5_extent_t *e = (const void *)(t + 1);
+	struct advfs5_tree_want next = *w;
+	enum advfs5_tree_state state;
+	uint32_t i, n, at;
+	uint64_t key;
+	int rc;
+
+	if (buf == NULL)
+		return no_memory(fs);
+	rc = advfs5_fs_meta(fs, addr, owner, buf);
+	if (rc != ADVFS_E_OK)
+		goto out;
+	state = ADVFS_R16(t->type) != ADVFS5_TREE_NAMES ? ADVFS5_TREE_BAD_TYPE :
+	    advfs5_tree_check(buf, fs->blk_size, &at);
+	n = ADVFS_R32(t->count);
+	/* A block above the leaves begins where its parent says */
+	for (i = t->level != 0; state == ADVFS5_TREE_OK && i < n; i++) {
+		key = ADVFS_R64(e[i].off);
+		if (key < w->first || (key == w->first && t->level != 0) ||
+		    key >= w->end)
+			state = ADVFS5_TREE_BAD_PARENT;
+	}
+	if (state == ADVFS5_TREE_OK && t->level != w->level)
+		state = ADVFS5_TREE_BAD_PARENT;
+	if (state != ADVFS5_TREE_OK) {
+		rc = bad(fs, "volume %u, block %" PRIu64 ": %s",
+		    advfs5_addr_vd(addr), advfs5_addr_blk(addr),
+		    advfs5_tree_strstate(state));
+		goto out;
+	}
+	if (!names_room(ix, w->level == 0 ? n : 0)) {
+		rc = no_memory(fs);
+		goto out;
+	}
+	ix->tree[ix->ntree++] = addr;
+	for (i = 0; i < n && w->level == 0; i++) {
+		ix->e[ix->n].key = ADVFS_R64(e[i].off);
+		ix->e[ix->n++].blk = ADVFS_R64(e[i].at);
+	}
+	next.level--;
+	for (i = 0; i < n && w->level > 0 && rc == ADVFS_E_OK; i++) {
+		next.first = i == 0 ? w->first : ADVFS_R64(e[i].off);
+		next.end = i + 1U < n ? ADVFS_R64(e[i + 1U].off) : w->end;
+		rc = names_load(fs, ix, ADVFS_R64(e[i].at), owner, &next);
+	}
+out:
+	free(buf);
+	return rc;
+}
+
+int
+advfs5_fs_index(advfs5_view_t *fs, const advfs5_cell_t *c,
+    const advfs5_root_t *root, advfs5_names_t *ix)
+{
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_TREE, .fileset = ADVFS_R64(c->fileset),
+		.file = ADVFS_R64(c->file), .reuse = ADVFS_R32(c->reuse),
+	};
+	const struct advfs5_tree_want w = {
+		.level = root->height - 1U, .end = UINT64_MAX,
+	};
+
+	memset(ix, 0, sizeof(*ix));
+	return root->height == 0 ? ADVFS_E_OK : names_load(fs, ix,
+	    ADVFS_R64(root->root), &owner, &w);
+}
+
+bool
+advfs5_names_add(advfs5_names_t *l, const uint8_t seed[16],
+    const advfs5_dirent_t *e, uint64_t blk)
+{
+	const uint8_t *name = (const uint8_t *)(e + 1);
+	struct advfs5_name_at *more;
+
+	if (name[0] == '.' && (e->name_len == 1 || (e->name_len == 2 &&
+	    name[1] == '.')))
+		return true;
+	if (l->n == l->alloc) {
+		more = realloc(l->e, (2U * l->n + 64U) * sizeof(*more));
+		if (more == NULL)
+			return false;
+		l->e = more;
+		l->alloc = 2U * l->n + 64U;
+	}
+	l->e[l->n].key = advfs5_index_key(advfs5_name_hash(seed, name,
+	    e->name_len), 0);
+	l->e[l->n++].blk = blk;
+	return true;
+}
+
+static int
+name_at_cmp(const void *pa, const void *pb)
+{
+	const struct advfs5_name_at *a = pa, *b = pb;
+
+	if (a->key != b->key)
+		return a->key < b->key ? -1 : 1;
+	return a->blk < b->blk ? -1 : a->blk > b->blk;
+}
+
+void
+advfs5_names_sort(advfs5_names_t *l)
+{
+	if (l->n > 0)
+		qsort(l->e, l->n, sizeof(*l->e), name_at_cmp);
+}
+
+const char *
+advfs5_names_differ(advfs5_names_t *ix, advfs5_names_t *l)
+{
+	const uint64_t mask = ADVFS5_INDEX_MAX_SAME;
+	uint64_t pos = 0, last = 0;
+	size_t i;
+
+	for (i = 0; i < ix->n; i++) {
+		pos = i > 0 && ix->e[i].key - (ix->e[i].key & mask) == last ?
+		    pos + 1U : 0;
+		if ((ix->e[i].key & mask) != pos)
+			return "names with the same hash have a gap";
+		ix->e[i].key -= pos;
+		last = ix->e[i].key;
+	}
+	if (ix->n != l->n)
+		return "it does not have as many names as the folder";
+	advfs5_names_sort(ix);
+	advfs5_names_sort(l);
+	for (i = 0; i < ix->n; i++) {
+		if (ix->e[i].key != l->e[i].key || ix->e[i].blk != l->e[i].blk)
+			return "it does not lead to all names";
+	}
+	return NULL;
 }
 
 /* ------------------------------------------------------------------ */

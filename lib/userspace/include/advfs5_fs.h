@@ -29,11 +29,29 @@ typedef struct advfs5_pieces {
 					 * the root can have another number */
 } advfs5_map_t;
 
+/* The index of a folder */
+typedef struct advfs5_names {
+	struct advfs5_name_at {
+		uint64_t	 key;
+		uint64_t	 blk;	/* of the folder */
+	}		*e;		/* in the order of the keys */
+	size_t		 n, alloc;
+	uint64_t	*tree;		/* addresses of its blocks */
+	size_t		 ntree, tree_alloc;
+} advfs5_names_t;
+
 /* The last block of a value, with len bytes of it */
 typedef struct advfs5_tail {
 	uint32_t	 vd, len;
 	uint64_t	 blk;
 } advfs5_tail_t;
+
+/* A folder, for a list of those with an index */
+struct advfs5_folder_at {
+	uint64_t	 fileset, file;
+	uint64_t	 cell;		/* address of the first one */
+	uint32_t	 reuse;
+};
 
 /* A bit for each block of a volume, or for each cell */
 typedef struct advfs5_seen {
@@ -104,6 +122,24 @@ void advfs5_map_free(advfs5_map_t *map);
 
 /* The pieces of the file whose first cell this is, which was checked */
 int advfs5_fs_map(advfs5_view_t *fs, const advfs5_cell_t *c, advfs5_map_t *map);
+
+/*
+ * The index with this record, of the folder whose first cell this is.  After an
+ * error *ix has what was found before.
+ */
+int advfs5_fs_index(advfs5_view_t *fs, const advfs5_cell_t *c,
+    const advfs5_root_t *root, advfs5_names_t *ix);
+void advfs5_names_free(advfs5_names_t *ix);
+
+/* The name of an entry in block blk of the folder, unless it is "." or "..".
+ * Its key has position 0.  False without memory. */
+bool advfs5_names_add(advfs5_names_t *l, const uint8_t seed[16],
+    const advfs5_dirent_t *e, uint64_t blk);
+/* By the key, and then by the block */
+void advfs5_names_sort(advfs5_names_t *l);
+/* What is wrong if the index does not have these names and no others, or NULL.
+ * Afterwards both are sorted, and the keys have no positions any more. */
+const char *advfs5_names_differ(advfs5_names_t *ix, advfs5_names_t *l);
 
 /*
  * After an error of advfs5_fs_map(): blocks above the leaves say nothing that
