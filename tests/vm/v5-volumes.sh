@@ -563,7 +563,15 @@ crash_remove() {	# KiB of a block
 			start=$(date +%s%N)
 			py remove "$n" OK || { fail "crash $1: remove"; break; }
 			took=$((($(date +%s%N) - start) / 1000000))
+			# Nothing of it is only in the log when its header is gone
+			py down 2 "$DOWN"
 			umount $M; both=1
+			if mount -t advfs -o ro,norecovery "${V[1]}" $M; then
+				py check "y$i" > /dev/null || fail "crash $1: check without the log"
+				umount $M
+			else
+				fail "crash $1: without the log it needs the volume that was removed"
+			fi
 			continue
 		fi
 		py remove "$n" OK 2>/dev/null & kid=$!

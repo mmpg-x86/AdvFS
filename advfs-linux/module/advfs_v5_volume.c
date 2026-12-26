@@ -825,6 +825,10 @@ int advfs_v5_remove_volume(struct super_block *sb, uint32_t vd)
 		tab->vol = NULL;
 		err = table_change(sb, tab);
 	}
+	/* The table without it is in its place before the header goes. If it were only
+	 * in the log, a log that is lost later would bring the volume back. */
+	if (!err)
+		err = advfs_log5_renew(&vs->log);
 	if (err) {
 		advfs_warn(sb, "volume %u is not removed: %d\n", vd, err);
 		/* Also if an earlier removal has not got to its end. After an
