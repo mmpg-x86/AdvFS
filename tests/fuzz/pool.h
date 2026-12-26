@@ -31,8 +31,22 @@ struct pool {
 	struct pool_blk	blk[POOL_BLKS];
 	uint8_t		*look;		/* what look() gave out last */
 	uint32_t	news, changed, calls;
+	uint32_t	max;		/* entries in a block, as the user has
+					 * told the library */
 	bool		is_free;	/* get() for a block without an owner */
+	bool		full;		/* alloc() had none, or something failed */
+	bool		damaged;	/* a block of it */
+	uint32_t	fail;		/* the call with this number fails */
 };
+
+static bool
+pool_fails(struct pool *p)
+{
+	if (p->fail == 0 || --p->fail)
+		return false;
+	p->full = true;
+	return true;
+}
 
 static struct pool_blk *
 pool_at(struct pool *p, uint64_t addr)
@@ -61,7 +75,7 @@ pool_get(void *ctx, uint64_t addr)
 	struct pool_blk *b = pool_at(p, addr);
 
 	/* It is still there after it was freed, as on a disk */
-	if (b == NULL)
+	if (b == NULL || pool_fails(p))
 		return NULL;
 	if (!b->used)
 		p->is_free = true;
@@ -76,7 +90,7 @@ pool_look(void *ctx, uint64_t addr)
 	struct pool *p = ctx;
 	struct pool_blk *b = pool_at(p, addr);
 
-	if (b == NULL)
+	if (b == NULL || pool_fails(p))
 		return NULL;
 	if (!b->used)
 		p->is_free = true;
@@ -95,11 +109,15 @@ pool_alloc(void *ctx, uint64_t *addr)
 	struct pool *p = ctx;
 	uint32_t i;
 
+	if (pool_fails(p))
+		return NULL;
 	/* A block is not used again in the change that has freed it */
 	for (i = 0; i < POOL_BLKS && (p->blk[i].used || p->blk[i].changed); i++)
 		;
-	if (i == POOL_BLKS)
+	if (i == POOL_BLKS) {
+		p->full = true;
 		return NULL;
+	}
 	if (p->blk[i].data == NULL) {
 		p->blk[i].data = fuzz_alloc(POOL_SIZE);
 		p->blk[i].old = fuzz_alloc(POOL_SIZE);
@@ -120,7 +138,7 @@ pool_free(void *ctx, uint64_t addr)
 	struct pool *p = ctx;
 	struct pool_blk *b = pool_at(p, addr);
 
-	if (b == NULL || !b->used)
+	if (b == NULL || !b->used || pool_fails(p))
 		return false;
 	pool_save(p, b);
 	b->used = false;
@@ -133,31 +151,67 @@ pool_begin(struct pool *p)
 	uint32_t i;
 
 	p->news = p->changed = p->calls = 0;
-	p->is_free = false;
+	p->is_free = p->full = false;
 	for (i = 0; i < POOL_BLKS; i++) {
 		p->blk[i].was_used = p->blk[i].used;
 		p->blk[i].changed = false;
 	}
 }
 
-/* Keep the changes, and then each block has to be right, or throw them away */
+/* Each block that was changed is right, and has no more entries than it may */
 static void
-pool_end(struct pool *p, bool keep)
+pool_check(struct pool *p)
 {
+	const advfs5_tree_t *t;
 	uint32_t i, at;
 
 	for (i = 0; i < POOL_BLKS; i++) {
+		const struct pool_blk *b = &p->blk[i];
+
+		if (!b->changed || !b->used)
+			continue;
+		FUZZ_CHECK(advfs5_tree_check(b->data, POOL_SIZE, &at) ==
+		    ADVFS5_TREE_OK);
+		t = (const advfs5_tree_t *)(b->data + sizeof(advfs5_blk_t));
+		FUZZ_CHECK(ADVFS_R32(t->count) <= p->max);
+		/* Nothing old is left behind the entries */
+		at = sizeof(advfs5_blk_t) + sizeof(*t) + ADVFS_R32(t->count) *
+		    (uint32_t)sizeof(advfs5_extent_t);
+		for (; at < POOL_SIZE && !p->damaged; at++)
+			FUZZ_CHECK(!b->data[at]);
+	}
+}
+
+/* Keep the changes, and then all has to be right, or throw them away */
+static void
+pool_end(struct pool *p, bool keep)
+{
+	uint32_t i;
+
+	if (keep) {
+		pool_check(p);
+		return;
+	}
+	for (i = 0; i < POOL_BLKS; i++) {
 		struct pool_blk *b = &p->blk[i];
 
-		if (!keep) {
-			b->used = b->was_used;
-			if (b->changed)
-				memcpy(b->data, b->old, POOL_SIZE);
-		} else if (b->changed && b->used) {
-			FUZZ_CHECK(advfs5_tree_check(b->data, POOL_SIZE,
-			    &at) == ADVFS5_TREE_OK);
-		}
+		b->used = b->was_used;
+		if (b->changed)
+			memcpy(b->data, b->old, POOL_SIZE);
 	}
+}
+
+/* Is all as it was before this change? */
+static inline bool
+pool_same(const struct pool *p)
+{
+	uint32_t i;
+
+	for (i = 0; i < POOL_BLKS; i++)
+		if (p->blk[i].used != p->blk[i].was_used || (p->blk[i].changed &&
+		    memcmp(p->blk[i].old, p->blk[i].data, POOL_SIZE) != 0))
+			return false;
+	return true;
 }
 
 static uint32_t
@@ -170,15 +224,87 @@ pool_used(const struct pool *p)
 	return n;
 }
 
+/* Blocks of a tree without damage, from the root on. Adds the entries of the leaves. */
+static uint32_t
+pool_count(struct pool *p, uint64_t addr, uint32_t height, uint64_t *entries)
+{
+	const struct pool_blk *b = pool_at(p, addr);
+	const advfs5_tree_t *t;
+	const advfs5_extent_t *e;
+	uint32_t i, n = 1;
+
+	FUZZ_CHECK(b != NULL && b->used);
+	t = (const advfs5_tree_t *)(b->data + sizeof(advfs5_blk_t));
+	e = (const advfs5_extent_t *)(t + 1);
+	FUZZ_CHECK(t->level == height - 1);
+	if (t->level == 0) {
+		*entries += ADVFS_R32(t->count);
+		return 1;
+	}
+	for (i = 0; i < ADVFS_R32(t->count); i++)
+		n += pool_count(p, ADVFS_R64(e[i].at), height - 1, entries);
+	return n;
+}
+
+/*
+ * A tree that is as high as it can be with few blocks: only those on the way to its
+ * first entry have four entries, and all others have one. It is made from its end on,
+ * and *key is where the last block has begun. The pieces have 8 blocks each.
+ */
+static uint64_t
+pool_tall(struct pool *p, uint16_t type, uint32_t level, bool first,
+    uint64_t right[ADVFS5_TREE_MAX_HEIGHT], uint64_t *key)
+{
+	const uint32_t n = first ? 4 : 1;
+	const bool names = type == ADVFS5_TREE_NAMES;
+	uint64_t addr = 0, end = *key;
+	uint8_t *blk = pool_alloc(p, &addr);
+	advfs5_tree_t *t = (advfs5_tree_t *)(blk + sizeof(advfs5_blk_t));
+	advfs5_extent_t *e = (advfs5_extent_t *)(t + 1);
+	uint32_t i;
+
+	FUZZ_CHECK(blk != NULL);
+	t->type = ADVFS_W16(type);
+	t->version = ADVFS5_TREE_VERSION;
+	t->level = (uint8_t)level;
+	t->count = ADVFS_W32(n);
+	for (i = n; i--;) {
+		if (level) {
+			e[i].at = ADVFS_W64(pool_tall(p, type, level - 1,
+			    first && i == 0, right, key));
+		} else {
+			*key -= names ? 1ULL << ADVFS5_INDEX_POS_BITS : 8;
+			e[i].at = ADVFS_W64(names ?
+			    *key >> ADVFS5_INDEX_POS_BITS :
+			    advfs5_addr(1, 5000 + *key * 3));
+		}
+		e[i].off = ADVFS_W64(names && level && i == 0 ? 0 : *key);
+	}
+	if (!names) {
+		t->first = e[0].off;
+		t->right = ADVFS_W64(right[level]);
+		t->end = ADVFS_W64(level && !right[level] ? ~0ULL : end);
+		right[level] = addr;
+	}
+	return addr;
+}
+
+/* The entries of all leaves of such a tree */
+static uint32_t
+pool_tall_count(uint32_t height)
+{
+	return 4 + 3 * (height - 1);
+}
+
 /*
  * Damage a block, but only so that it is right by itself: every other one is refused
  * when it is read. True if there is something else in it now.
  */
 static bool
-pool_damage(struct pool *p, struct fuzz_in *in, uint32_t tree_max)
+pool_damage(struct pool *p, struct fuzz_in *in)
 {
 	struct pool_blk *b = &p->blk[fuzz_u8(in) % 16];
-	uint8_t where = fuzz_u8(in) % tree_max, how = fuzz_u8(in);
+	uint8_t where = fuzz_u8(in) % p->max, how = fuzz_u8(in);
 	uint64_t x = fuzz_num(in);
 	advfs5_extent_t *e;
 	advfs5_tree_t *t;
@@ -220,8 +346,10 @@ pool_damage(struct pool *p, struct fuzz_in *in, uint32_t tree_max)
 		break;
 	}
 	if (advfs5_tree_check(b->data, POOL_SIZE, &at) == ADVFS5_TREE_OK &&
-	    ADVFS_R32(t->count) <= tree_max)
+	    ADVFS_R32(t->count) <= p->max) {
+		p->damaged |= memcmp(b->old, b->data, POOL_SIZE) != 0;
 		return memcmp(b->old, b->data, POOL_SIZE) != 0;
+	}
 	memcpy(b->data, b->old, POOL_SIZE);
 	return false;
 }
