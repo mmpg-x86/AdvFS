@@ -33,6 +33,8 @@
 # Programs that some tests need and that the host does not have can be in
 # $ADVFS_DATA_DIR/guest-tools (or $GUEST_TOOLS_DIR): bin, lib and etc.
 #
+# $ADVFS_MODULE_ARGS are parameters of the module, for example "txn_test=2".
+#
 # The guest sees the directory $ADVFS_TEST_IMAGES as /images. If that is not set,
 # a test in tests/vm gets the one in its line "# test images: ...".
 #
@@ -175,6 +177,7 @@ mkdir -p "$I"/{dev,proc,sys,run,tmp,usr,etc,root,home/fsgqa,mnt/test,mnt/scratch
 for d in bin sbin lib lib64; do ln -s "usr/$d" "$I/$d"; done
 cp "$(command -v busybox)" "$I/opt/busybox"
 cp "$KO" "$I/opt/advfs.ko"
+echo "${ADVFS_MODULE_ARGS:-}" > "$I/opt/advfs/module-args"
 cp "$TOOLS/mkfs/mkfs_advfs" "$I/opt/advfs/mkfs_advfs"
 cp "$TOOLS/fsck/fsck_advfs" "$I/opt/advfs/fsck_advfs"
 cp "$TOOLS/advfs-replay/advfs-replay" "$I/opt/advfs/advfs-replay"
@@ -349,7 +352,7 @@ fi
 [ "$(cat /out/test)" != generic/795 ] ||
 	sed -i 's,/dev/vdb,/dev/vdc,; /LOGWRITES/d' /etc/xfstests.config
 . /etc/xfstests.config
-insmod /opt/advfs.ko && mkfs.advfs $TEST_DEV >/tmp/mkfs.log 2>&1 &&
+insmod /opt/advfs.ko $(cat /opt/advfs/module-args) && mkfs.advfs $TEST_DEV >/tmp/mkfs.log 2>&1 &&
     mount -t advfs $TEST_DEV /mnt/test && umount /mnt/test ||
     { cat /tmp/mkfs.log; echo "XFSTESTS_SETUP_FAILED"; sync; $B poweroff -f; }
 # For overlayfs, xfstests only empties the file systems
