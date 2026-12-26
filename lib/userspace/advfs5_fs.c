@@ -513,8 +513,8 @@ again_drop(advfs5_view_t *fs, size_t n)
 }
 
 /* The block is read from data now, which belongs to fs then */
-static bool
-again_add(advfs5_view_t *fs, uint64_t addr, uint8_t *data)
+bool
+advfs5_fs_again(advfs5_view_t *fs, uint64_t addr, uint8_t *data)
 {
 	struct advfs5_again *a = realloc(fs->again, (fs->nagain + 1U) *
 	    sizeof(*a));
@@ -624,7 +624,7 @@ remake_blk(struct remake *m, uint64_t addr, const struct tree_want *w,
 	t->end = ADVFS_W64(w->end);
 	t->right = ADVFS_W64(right);
 	advfs5_blk_seal(data, m->fs->blk_size, 0);
-	return again_add(m->fs, addr, data);
+	return advfs5_fs_again(m->fs, addr, data);
 }
 
 static bool remake_tree(struct remake *m, uint64_t addr,

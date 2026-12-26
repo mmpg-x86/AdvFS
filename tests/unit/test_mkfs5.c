@@ -4643,6 +4643,34 @@ large_index(void)
 	CHECK(lost_writes(__LINE__, "-p", NULL, "", -1) > 8U);
 }
 
+/* A copy with other names has no key of the names as they are */
+static void
+index_secret(uint32_t what)
+{
+	const advfs5_cell_t *c = get(cells + 2U);
+	const advfs5_root_t *r = advfs5_cellrec_find(&c[C_FOLDER],
+	    ADVFS5_CR_INDEX);
+	const uint64_t blk = advfs5_addr_blk(ADVFS_R64(r->root));
+	char copy[64], args[80];
+	const advfs5_tree_t *t;
+	const advfs5_extent_t *e;
+	uint32_t i;
+
+	/* The keys in the root are also in a leaf */
+	t = get(blk);
+	e = (const void *)(t + 1);
+	snprintf(copy, sizeof(copy), "%s.dump", path);
+	snprintf(args, sizeof(args), "metadump %s", copy);
+	(void)run(ADVFSDB_PATH, "", args);
+	for (i = 1; i < ADVFS_R32(t->count); i++) {
+		if (!has(copy, &e[i].off, sizeof(e[i].off)))
+			continue;
+		printf("FAIL: index %u: a key is in the copy\n", what);
+		nfail++;
+	}
+	(void)unlink(copy);
+}
+
 /* Each write is the last one, and then they are lost in part */
 static void
 index_power(void (*make)(void), const uint8_t *mem, int64_t names)
@@ -4710,11 +4738,15 @@ folder_index(void)
 	expect(__LINE__, run(ADVFSDB_PATH, "", "stat /folder"), 0, text);
 	expect(__LINE__, run(ADVFSDB_PATH, "", "tag /folder"), 0,
 	    "  record 12 (index of a folder), version 1, ");
+	dumps(__LINE__, 0);
+	index_secret(0);
 
 	for (i = 0; i < sizeof(indexes) / sizeof(indexes[0]); i++) {
 		keep(mem, true);
 		FSCK("-p", 1, "made again");
 		indexes[i].make();
+		dumps(__LINE__, i);
+		index_secret(i);
 		keep(bad, false);
 		refused(__LINE__, "-n", indexes[i].rc, indexes[i].text, bad);
 		FSCK(indexes[i].args, 1, "The indexes of 1 folders were made "

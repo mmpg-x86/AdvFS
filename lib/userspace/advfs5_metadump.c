@@ -23,6 +23,8 @@
 #include "advfs5_folder.h"
 #include "advfs5_fs.h"
 #include "advfs5_metadump.h"
+#include "advfs5_index.h"
+#include "advfs5_tree.h"
 #include "advfs_io_posix.h"
 #include "advfs_scramble.h"
 
@@ -103,6 +105,7 @@ spares(uint32_t type, uint8_t *p, uint32_t len)
 		memset(f->spare2, 0, sizeof(f->spare2));
 		break;
 	case ADVFS5_CR_ROOT:
+	case ADVFS5_CR_INDEX:
 		memset(((advfs5_root_t *)(void *)p)->spare, 0,
 		    sizeof(((advfs5_root_t *)NULL)->spare));
 		break;
@@ -347,6 +350,146 @@ numbers(struct md5 *md)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* The index of a folder, for the other names                         */
+/* ------------------------------------------------------------------ */
+
+static bool
+is_again(const advfs5_view_t *fs, uint64_t addr)
+{
+	size_t i;
+
+	for (i = 0; i < fs->nagain; i++) {
+		if (fs->again[i].addr == addr)
+			return true;
+	}
+	return false;
+}
+
+/* The names in the folder, as they are and as they will be.  Errors as for
+ * advfs5_fs_block(). */
+static int
+both_names(struct md5 *md, const struct advfs5_folder_at *x,
+    const advfs5_cell_t *c, advfs5_names_t *is, advfs5_names_t *will)
+{
+	const uint8_t *seed = md->fs.vol[1]->h->hash_seed;
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_FOLDER, .fileset = x->fileset,
+		.file = x->file, .reuse = x->reuse,
+	};
+	const advfs5_dirent_t *e;
+	advfs5_map_t map;
+	uint32_t at;
+	int rc, twice;
+
+	memset(&map, 0, sizeof(map));
+	rc = advfs5_fs_map(&md->fs, c, &map);
+	for (; rc == ADVFS_E_OK && owner.pos < map.end; owner.pos++) {
+		rc = advfs5_fs_block(&md->fs, &map, &owner, md->buf);
+		if (rc == ADVFS_E_OK && advfs5_folder_check(md->buf,
+		    md->fs.blk_size, &at) != ADVFS5_FOLDER_OK)
+			rc = ADVFS_E_CORRUPT;
+		for (twice = 0; rc == ADVFS_E_OK && twice < 2; twice++) {
+			for (e = NULL; (e = advfs5_dirent_next(md->buf,
+			    md->fs.blk_size, e)) != NULL; ) {
+				if (e->file != 0 && !advfs5_names_add(twice ?
+				    will : is, seed, e, owner.pos))
+					rc = ADVFS_E_NOMEM;
+			}
+			if (twice == 0)
+				(void)folder(md);
+		}
+	}
+	advfs5_map_free(&map);
+	return rc;
+}
+
+/* The blocks of the tree from addr on get the keys and blocks in l, from number
+ * *next on.  *first gets the first key. */
+static int
+new_keys(struct md5 *md, uint64_t addr, const advfs5_names_t *l, size_t *next,
+    uint64_t *first)
+{
+	const uint32_t size = md->fs.blk_size;
+	uint8_t *data = malloc(size);
+	advfs5_tree_t *t = (void *)(data + sizeof(advfs5_blk_t));
+	advfs5_extent_t *e = (void *)(t + 1);
+	uint64_t key;
+	uint32_t i;
+	int rc;
+
+	if (data == NULL)
+		return ADVFS_E_NOMEM;
+	rc = advfs5_fs_raw(&md->fs, advfs5_addr_vd(addr), advfs5_addr_blk(addr),
+	    data);
+	/* advfs5_fs_index() has seen that the blocks are right, and l has as
+	 * many names */
+	for (i = 0; rc == ADVFS_E_OK && i < ADVFS_R32(t->count); i++) {
+		if (t->level == 0) {
+			key = l->e[*next].key;
+			e[i].off = ADVFS_W64(key);
+			e[i].at = ADVFS_W64(l->e[(*next)++].blk);
+		} else {
+			rc = new_keys(md, ADVFS_R64(e[i].at), l, next, &key);
+			if (i > 0)
+				e[i].off = ADVFS_W64(key);
+		}
+		if (i == 0)
+			*first = key;
+	}
+	if (rc != ADVFS_E_OK) {
+		free(data);
+		return rc;
+	}
+	advfs5_blk_seal(data, size, 0);
+	return advfs5_fs_again(&md->fs, addr, data) ? rc : ADVFS_E_NOMEM;
+}
+
+/*
+ * The index of this folder for the names that the copy has.  One that is wrong
+ * gets none, and then its blocks are left out.  ADVFS_E_OK or ADVFS_E_NOMEM.
+ */
+static int
+other_index(struct md5 *md, const struct advfs5_folder_at *x)
+{
+	const struct advfs5_cell_owner owner = {
+		.fileset = x->fileset, .file = x->file, .reuse = x->reuse,
+	};
+	advfs5_names_t ix, is, will;
+	const advfs5_root_t *r;
+	uint64_t first;
+	advfs5_cell_t c;
+	size_t i = 0;
+	int rc;
+
+	memset(&ix, 0, sizeof(ix));
+	memset(&is, 0, sizeof(is));
+	memset(&will, 0, sizeof(will));
+	rc = advfs5_fs_cell(&md->fs, x->cell, &owner, &c);
+	r = rc == ADVFS_E_OK ? advfs5_cellrec_find(&c, ADVFS5_CR_INDEX) : NULL;
+	if (r != NULL && r->height > 0 && r->hash == ADVFS5_HASH_SIPHASH_2_4) {
+		rc = advfs5_fs_index(&md->fs, &c, r, &ix);
+		if (rc == ADVFS_E_OK)
+			rc = both_names(md, x, &c, &is, &will);
+		if (rc == ADVFS_E_OK && advfs5_names_differ(&ix, &is) == NULL) {
+			/* Names with the same hash get their positions */
+			advfs5_names_sort(&will);
+			for (i = 1; i < will.n; i++) {
+				if (will.e[i].key == (will.e[i - 1U].key &
+				    ~(uint64_t)ADVFS5_INDEX_MAX_SAME))
+					will.e[i].key = will.e[i - 1U].key + 1U;
+			}
+			i = 0;
+			rc = new_keys(md, ADVFS_R64(r->root), &will, &i,
+			    &first);
+		}
+	}
+	advfs5_names_free(&ix);
+	advfs5_names_free(&is);
+	advfs5_names_free(&will);
+	return rc == ADVFS_E_NOMEM ? rc : ADVFS_E_OK;
+}
+
 /* The block in md->buf.  False if it has to be left out. */
 static bool
 scramble_blk(struct md5 *md, uint32_t vd, uint64_t blk)
@@ -354,6 +497,7 @@ scramble_blk(struct md5 *md, uint32_t vd, uint64_t blk)
 	const uint32_t size = md->fs.blk_size;
 	advfs5_blk_t *b = (void *)md->buf;
 	bool ok = true;
+	uint32_t at;
 
 	if (advfs5_blk_check(md->buf, size, md->fs.vol[vd]->h->meta_uuid,
 	    advfs5_addr(vd, blk), NULL) != ADVFS5_BLK_OK)
@@ -365,9 +509,17 @@ scramble_blk(struct md5 *md, uint32_t vd, uint64_t blk)
 	case ADVFS5_BLK_FOLDER:
 		ok = folder(md);
 		break;
+	case ADVFS5_BLK_TREE:
+		/* The hash of a name can tell what it was.  A damaged block can
+		 * have some, too, whatever it says of itself. */
+		ok = advfs5_tree_check(md->buf, size, &at) == ADVFS5_TREE_OK &&
+		    (ADVFS_R16(((const advfs5_tree_t *)(const void *)(b +
+		    1))->type) != ADVFS5_TREE_NAMES ||
+		    is_again(&md->fs, advfs5_addr(vd, blk)));
+		numbers(md);
+		break;
 	case ADVFS5_BLK_MAP:
 	case ADVFS5_BLK_FILES:
-	case ADVFS5_BLK_TREE:
 	case ADVFS5_BLK_BITMAP:
 	case ADVFS5_BLK_SUMMARY:
 	case ADVFS5_BLK_WORK:
@@ -685,6 +837,7 @@ dump(struct md5 *md, const advfs5_dev_t *vol, uint32_t nvol, char *const out[])
 {
 	const advfs5_jrnl_t *j = &md->fs.jrnl;
 	uint32_t i, done;
+	size_t n;
 	int rc = ADVFS_E_OK;
 
 	if (!md->scramble) {
@@ -697,6 +850,13 @@ dump(struct md5 *md, const advfs5_dev_t *vol, uint32_t nvol, char *const out[])
 		fprintf(md->log, "The log cannot be used, and it is left "
 		    "out.\n");
 		md->bad = true;
+	}
+	for (n = 0; rc == ADVFS_E_OK && md->scramble && n < md->seen.nindex;
+	    n++)
+		rc = other_index(md, &md->seen.index[n]);
+	if (rc != ADVFS_E_OK) {
+		fprintf(stderr, "not enough memory\n");
+		return rc;
 	}
 	for (done = 0; done < nvol && rc == ADVFS_E_OK; done++)
 		rc = put_vol(md, &vol[done], out[done]);

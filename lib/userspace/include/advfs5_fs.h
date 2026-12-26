@@ -67,6 +67,8 @@ typedef struct advfs5_seen {
 					 * of the blocks of a value goes on */
 	uint64_t	 nmore[ADVFS5_MAX_VD + 1];	/* cells that have a
 					 * bit in more */
+	struct advfs5_folder_at *index;	/* folders that have one */
+	size_t		 nindex, index_alloc;
 } advfs5_seen_t;
 
 /* A block of a tree that was made again, and not written */
@@ -151,6 +153,10 @@ const char *advfs5_names_differ(advfs5_names_t *ix, advfs5_names_t *l);
  */
 bool advfs5_fs_tree_again(advfs5_view_t *fs, const advfs5_cell_t *c,
     const uint64_t *first, size_t nfirst);
+
+/* From now on the block at addr is this one, which is freed with fs.  False
+ * without memory, and then data is freed, too. */
+bool advfs5_fs_again(advfs5_view_t *fs, uint64_t addr, uint8_t *data);
 
 /*
  * Block owner->pos of a metadata file with this map.  A hole is

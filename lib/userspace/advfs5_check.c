@@ -1311,6 +1311,23 @@ drop_index(struct check *ck, struct fileset *s, struct file *file,
 	s->gone += gone;
 }
 
+static bool
+index_seen(advfs5_seen_t *seen, const struct advfs5_folder_at *x)
+{
+	struct advfs5_folder_at *more;
+
+	if (seen->nindex == seen->index_alloc) {
+		more = realloc(seen->index, (2U * seen->nindex + 16U) *
+		    sizeof(*more));
+		if (more == NULL)
+			return false;
+		seen->index = more;
+		seen->index_alloc = 2U * seen->nindex + 16U;
+	}
+	seen->index[seen->nindex++] = *x;
+	return true;
+}
+
 /*
  * The blocks of the index, and what can be wrong with it without a look at the
  * names.  n blocks of the folder are known before, and *blks says how many it
@@ -1336,6 +1353,8 @@ see_index(struct check *ck, struct fileset *s, struct file *file,
 
 	if (root == NULL)
 		return 0;
+	if (ck->fs.seen != NULL && !index_seen(ck->fs.seen, &x))
+		ck->rc = ADVFS_E_NOMEM;
 	rc = advfs5_fs_index(&ck->fs, c, root, &ix);
 	for (i = 0; i < ix.ntree; i++) {
 		vd = advfs5_addr_vd(ix.tree[i]);
@@ -3864,6 +3883,7 @@ advfs5_seen_free(advfs5_seen_t *seen)
 		free(seen->more[vd]);
 	}
 	free(seen->tail);
+	free(seen->index);
 	memset(seen, 0, sizeof(*seen));
 }
 
