@@ -42,6 +42,27 @@ if CMD in ("add", "remove", "cancel"):
         got = ioctl(2, "", int(ARGS[0]), 1 if CMD == "cancel" else 0)
     if got != ARGS[1]:
         sys.exit(f"{CMD} {ARGS[0]}: {got}, not {ARGS[1]}")
+elif CMD == "list":
+    # What is returned: number, state and path of each one, or "-" for the mounted one
+    fd = os.open(M, os.O_RDONLY)
+    got, vd = [], 0
+    while True:
+        buf = bytearray(struct.pack("II312x", vd, 9))
+        try:
+            fcntl.ioctl(fd, 3 << 30 | 320 << 16 | ord("A") << 8 | 5, buf)
+        except OSError as e:
+            if e.errno != errno.ENOENT:
+                raise
+            break
+        vd, state, size, free, member, a, b, c, d, path = \
+            struct.unpack("IIQQQ4Q256s", buf)
+        path = path.rstrip(b"\0").decode() or "-"
+        if not free < size or not member or a or b or c or d:
+            sys.exit(f"volume {vd}: {free} of {size} bytes are free, {a} {b} {c} {d}")
+        got.append(f"{vd},{state},{path}")
+        vd += 1
+    if got != ARGS:
+        sys.exit(f"volumes {got}, not {ARGS}")
 elif CMD == "down":
     fd = os.open(M, os.O_RDONLY)
     fcntl.ioctl(fd, int(ARGS[1], 0), struct.pack("I", int(ARGS[0])))
@@ -96,8 +117,8 @@ elif CMD == "join":
             # The volume that is behind the other one gives away some blocks
             n, vd = (a + 1 - b, w) if b < a + 1 else (b - a - 1, v)
             if v != w and n:
-                os.posix_fallocate(f, vols.index(vd) * PART + (i + 2) * (4 << 20),
-                                   min(n * SIZE, 3 << 20))
+                os.posix_fallocate(f, vols.index(vd) * PART + (i + 2) * (16 << 20),
+                                   min(n * SIZE, 12 << 20))
             libc.fallocate(f, 3, ctypes.c_long(pos), ctypes.c_long(2 * SIZE))
     os.close(f)
     os.unlink(f"{M}/joined")
@@ -277,9 +298,10 @@ has() { grep " $M " /proc/mounts | grep -q "volumes=[^,]*$1"; }
 size() { stat -f -c '%b * %S / 1048576' $M | xargs expr; }
 
 adding() {	# KiB of a block
-	local bs=$1 i before
+	local bs=$1 i before end=$((300 * 1048576 + 2048))
 	echo "== blocks of $bs KiB: add volumes"
-	device 1 200m; device 2 300m; device 3 512k
+	# The end of the second one is behind its last block
+	device 1 200m; device 2 $end; device 3 512k
 	/opt/advfs/mkfs_advfs -F -x v5 -b "$bs"k "${V[1]}" > /tmp/err 2>&1 ||
 	    { fail "mkfs $bs: $(cat /tmp/err)"; return 1; }
 	if ! mnt; then
@@ -295,10 +317,13 @@ adding() {	# KiB of a block
 	py add "${V[3]}" EINVAL || fail "$bs: too small"
 	py add "${V[3]}:x" EINVAL || fail "$bs: a colon"
 	# Something else was on it
-	yes old | head -c 300m > "${V[2]}"
+	yes old | head -c $end > "${V[2]}"
 	py add "${V[2]}" OK || { fail "$bs: add"; return 0; }
 	[ "$(size)" -gt $((before + 280)) ] || fail "$bs: $before MiB, then $(size)"
 	grep -q "volumes=${V[2]}" /proc/mounts || fail "$bs: /proc/mounts"
+	py list 1,1,- "2,1,${V[2]}" || fail "$bs: list"
+	[ "$(tail -c 2048 "${V[2]}" | tr -d '\0' | wc -c)" = 0 ] ||
+	    fail "$bs: something is left at the end of the device"
 	py join $W/1.img $W/2.img || fail "$bs: join"
 	py write b 1000 || fail "$bs: write b"
 	[ "$(du -sm $M | cut -f1)" -gt 400 ] || fail "$bs: only $(du -sm $M) MiB"
@@ -319,6 +344,8 @@ adding() {	# KiB of a block
 	done
 	py write c 1000 || fail "$bs: write c"
 	py check b c || fail "$bs: check with many"
+	py list 1,1,- "2,1,${V[2]}" $(for i in $(seq 4 30); do
+	    echo "$((i * 3)),1,${V[$i]}"; done) || fail "$bs: list of many"
 	[ "$(grep " $M " /proc/mounts | grep -o "volumes=" | wc -l)" = 28 ] ||
 	    fail "$bs: /proc/mounts with many"
 	df -h $M | tail -n 1
@@ -401,12 +428,15 @@ removing() {	# KiB of a block
 	while [ ! -e /tmp/stop.ready ] && kill -0 "${kids[2]}"; do sleep 0.1; done
 	py remove 2 OK & i=$!
 	sleep 0.3
+	# It does not wait for the end of the removal
+	py list 1,1,- "2,3,${V[2]}" "3,1,${V[3]}" || fail "$bs: list while it is removed"
 	py freeze $i || fail "$bs: freeze"
 	wait $i || fail "$bs: remove 2"
 	grep -q "${V[2]}" /proc/mounts && fail "$bs: still in /proc/mounts"
 	touch /tmp/stop
 	for i in "${kids[@]}"; do wait "$i" || fail "$bs: while it was removed"; done
 	py remove 2 ENODEV || fail "$bs: remove 2 again"
+	py list 1,1,- "3,1,${V[3]}" || fail "$bs: list without 2"
 	# Nothing uses the device now
 	losetup -d "${V[2]}" && [ -z "$(losetup -j $W/2.img)" ] ||
 	    fail "$bs: the device is busy"
