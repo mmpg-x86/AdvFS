@@ -375,7 +375,7 @@ P
 # Ranges are put into a file with many pieces and taken out, without room for the blocks
 # that its map can need for that
 shift_full() {	# block size
-	mkfs $1 $(($1 > 16 ? 300 : 100))
+	mkfs $1 $(($1 > 4 ? 300 : 100))
 	mnt rw || { fail "shift_full $1: no mount"; return; }
 	python3 - $M $(($1 * 1024)) <<'P' || fail "shift_full $1"
 import ctypes, errno, os, sys
