@@ -48,3 +48,14 @@ anything from a real Tru64 volume. To make them again:
 
 A small input that has found an error belongs here too, with a name that says
 what it was.
+
+## Damaged volumes in the kernel
+
+`scripts/fuzz-mounts.sh` mounts damaged volumes in VMs, reads and changes them, and
+keeps each one that causes a report of the kernel, a hang or a crash:
+
+	scripts/fuzz-mounts.sh -m 20 <bzImage> <advfs.ko> <folder>
+
+The volumes are made in the VM by the module itself, and damaged by
+`mount/damage.py`, again with checksums that are right. The last line of the
+output, and of `result.txt` in the folder, starts with `PASS` or `FAIL`.
