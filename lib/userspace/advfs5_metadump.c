@@ -354,18 +354,6 @@ numbers(struct md5 *md)
 /* The index of a folder, for the other names                         */
 /* ------------------------------------------------------------------ */
 
-static bool
-is_again(const advfs5_view_t *fs, uint64_t addr)
-{
-	size_t i;
-
-	for (i = 0; i < fs->nagain; i++) {
-		if (fs->again[i].addr == addr)
-			return true;
-	}
-	return false;
-}
-
 /* The names in the folder, as they are and as they will be.  Errors as for
  * advfs5_fs_block(). */
 static int
@@ -515,7 +503,8 @@ scramble_blk(struct md5 *md, uint32_t vd, uint64_t blk)
 		ok = advfs5_tree_check(md->buf, size, &at) == ADVFS5_TREE_OK &&
 		    (ADVFS_R16(((const advfs5_tree_t *)(const void *)(b +
 		    1))->type) != ADVFS5_TREE_NAMES ||
-		    is_again(&md->fs, advfs5_addr(vd, blk)));
+		    advfs5_fs_find_again(&md->fs, advfs5_addr(vd, blk)) !=
+		    NULL);
 		numbers(md);
 		break;
 	case ADVFS5_BLK_MAP:

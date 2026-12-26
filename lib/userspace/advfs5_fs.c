@@ -38,11 +38,34 @@ no_memory(advfs5_view_t *fs)
 /* Blocks                                                             */
 /* ------------------------------------------------------------------ */
 
+static size_t *
+again_chain(const advfs5_view_t *fs, uint64_t addr)
+{
+	return &fs->again_hash[addr * 0x9E3779B97F4A7C15ULL >>
+	    (64U - fs->again_bits)];
+}
+
+const uint8_t *
+advfs5_fs_find_again(const advfs5_view_t *fs, uint64_t addr)
+{
+	const uint8_t *data = NULL;
+	size_t i;
+
+	if (fs->nagain == 0)
+		return NULL;
+	/* If there are two, the first one that was made counts */
+	for (i = *again_chain(fs, addr); i != 0; i = fs->again[i - 1U].next) {
+		if (fs->again[i - 1U].addr == addr)
+			data = fs->again[i - 1U].data;
+	}
+	return data;
+}
+
 int
 advfs5_fs_raw(advfs5_view_t *fs, uint32_t vd, uint64_t blk, void *buf)
 {
 	const advfs5_jblk_t *b;
-	size_t i;
+	const uint8_t *again;
 	int rc;
 
 	if (vd > ADVFS5_MAX_VD || fs->vol[vd] == NULL) {
@@ -51,11 +74,10 @@ advfs5_fs_raw(advfs5_view_t *fs, uint32_t vd, uint64_t blk, void *buf)
 	}
 	if (blk >= fs->vol[vd]->nblk)
 		return bad(fs, "volume %u has no block %" PRIu64, vd, blk);
-	for (i = 0; i < fs->nagain; i++) {
-		if (fs->again[i].addr == advfs5_addr(vd, blk)) {
-			memcpy(buf, fs->again[i].data, fs->blk_size);
-			return ADVFS_E_OK;
-		}
+	again = advfs5_fs_find_again(fs, advfs5_addr(vd, blk));
+	if (again != NULL) {
+		memcpy(buf, again, fs->blk_size);
+		return ADVFS_E_OK;
 	}
 	b = advfs5_jrnl_find(&fs->jrnl, vd, blk);
 	if (b != NULL) {
@@ -508,24 +530,59 @@ struct remake {
 static void
 again_drop(advfs5_view_t *fs, size_t n)
 {
-	while (fs->nagain > n)
-		free(fs->again[--fs->nagain].data);
+	const struct advfs5_again *a;
+
+	while (fs->nagain > n) {
+		a = &fs->again[--fs->nagain];
+		/* The newest one is the first of its chain */
+		*again_chain(fs, a->addr) = a->next;
+		free(a->data);
+	}
+}
+
+/* Twice as much room for these blocks, and as many chains */
+static bool
+again_grow(advfs5_view_t *fs)
+{
+	const uint32_t bits = fs->again_bits == 0 ? 6U : fs->again_bits + 1U;
+	struct advfs5_again *a = realloc(fs->again, sizeof(*a) << bits);
+	size_t *hash, *chain, i;
+
+	if (a == NULL)
+		return false;
+	fs->again = a;
+	hash = calloc((size_t)1 << bits, sizeof(*hash));
+	if (hash == NULL)
+		return false;
+	free(fs->again_hash);
+	fs->again_hash = hash;
+	fs->again_bits = bits;
+	for (i = 0; i < fs->nagain; i++) {
+		chain = again_chain(fs, a[i].addr);
+		a[i].next = *chain;
+		*chain = i + 1U;
+	}
+	return true;
 }
 
 /* The block is read from data now, which belongs to fs then */
 bool
 advfs5_fs_again(advfs5_view_t *fs, uint64_t addr, uint8_t *data)
 {
-	struct advfs5_again *a = realloc(fs->again, (fs->nagain + 1U) *
-	    sizeof(*a));
+	struct advfs5_again *a;
+	size_t *chain;
 
-	if (a == NULL) {
+	if ((fs->again_bits == 0 || fs->nagain >> fs->again_bits != 0) &&
+	    !again_grow(fs)) {
 		free(data);
 		return false;
 	}
-	fs->again = a;
-	a[fs->nagain].addr = addr;
-	a[fs->nagain++].data = data;
+	chain = again_chain(fs, addr);
+	a = &fs->again[fs->nagain++];
+	a->addr = addr;
+	a->data = data;
+	a->next = *chain;
+	*chain = fs->nagain;
 	return true;
 }
 
@@ -939,6 +996,9 @@ advfs5_fs_close(advfs5_view_t *fs)
 	again_drop(fs, 0);
 	free(fs->again);
 	fs->again = NULL;
+	free(fs->again_hash);
+	fs->again_hash = NULL;
+	fs->again_bits = 0;
 	advfs5_jrnl_free(&fs->jrnl);
 }
 

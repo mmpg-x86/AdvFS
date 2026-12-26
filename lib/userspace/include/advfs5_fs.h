@@ -75,6 +75,7 @@ typedef struct advfs5_seen {
 struct advfs5_again {
 	uint64_t	 addr;
 	uint8_t		*data;
+	size_t		 next;		/* in the same chain, + 1, or 0 */
 };
 
 typedef struct advfs5_view {
@@ -86,6 +87,8 @@ typedef struct advfs5_view {
 	struct advfs5_again *again;	/* these are read instead of the ones
 					 * on the disk */
 	size_t		 nagain;
+	size_t		*again_hash;	/* chains, the newest first, + 1 */
+	uint32_t	 again_bits;	/* 1 << this many of them */
 	uint64_t	 newest;	/* number of a segment in the blocks
 					 * that were read */
 	advfs5_seen_t	*seen;		/* gets what is read, or NULL */
@@ -157,6 +160,9 @@ bool advfs5_fs_tree_again(advfs5_view_t *fs, const advfs5_cell_t *c,
 /* From now on the block at addr is this one, which is freed with fs.  False
  * without memory, and then data is freed, too. */
 bool advfs5_fs_again(advfs5_view_t *fs, uint64_t addr, uint8_t *data);
+
+/* That data, or NULL if the block is as it is on the disk or in the log */
+const uint8_t *advfs5_fs_find_again(const advfs5_view_t *fs, uint64_t addr);
 
 /*
  * Block owner->pos of a metadata file with this map.  A hole is
