@@ -4,7 +4,7 @@
 # stays in use, large files, and fsstress. Nothing may fail or hang, and what was
 # written has to be there after another mount.
 # For scripts/qemu-xfstests.sh, which runs it in a VM:
-#   QEMU_MEM=512 scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
+#   QEMU_MEM=512 scripts/qemu-xfstests.sh -s 10G <bzImage> <advfs.ko> \
 #       tests/vm/v5-small-machine.sh [KiB of a block] [thousands of files]
 # With blocks larger than a page the kernel needs that much memory in one piece for each
 # part of a file. With 2 GiB and less it does not always find that for blocks of 64 KiB,
@@ -13,6 +13,9 @@ set -u
 DEV=/dev/vda M=/mnt/test FILES=${2:-200} failed=0
 umount $M 2>/dev/null
 mkdir -p $M
+
+[ "$(blockdev --getsize64 $DEV)" -ge 10000000000 ] || {
+	echo "Not run: needs a disk of 10 GB, see -s"; exit 77; }
 
 fail() { echo "FAIL: $*"; failed=$((failed + 1)); }
 memory() {
