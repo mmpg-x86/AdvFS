@@ -83,7 +83,19 @@ def shift(img, by):
         if u32(img, d) == 0 and u32(img, d + 12) == 0xffffffff:
             add(d + 16)
             add(d + 20)
+            if u32(img, rec + 36) > 7:  # where the write began
+                add(d + 28)
     return img
+
+def five_words(img):
+    """Commit records as older modules make them, without the sixth word. The
+    pages put together below come from several writes, and that word says so."""
+    for p, _, safe in list(pages(img)):
+        rec = p + 32
+        d = rec + 48
+        if safe and u32(img, d) == 0 and u32(img, d + 12) == 0xffffffff and u32(img, rec + 36) == 8:
+            struct.pack_into('<II', img, rec + 32, u32(img, rec + 32) - 1, 7)
+            struct.pack_into('<I', img, d + 28, 0)
 
 def mount(what, dev=DEV):
     r = run('mount', '-t', 'advfs', '-w', dev, M, ok=False)
@@ -211,6 +223,7 @@ for state, img, want in (('clean', clean, clean_want), ('dirty', dirty, dirty_wa
 
 print('== older modules: records of the mount before with other numbers')
 first, nr = (x * PG for x in ring(dirty))
+five_words(dirty)
 def part(img, p):
     return img[first + p * PG:first + p * PG + PG]
 def renumber(img, p, new):
@@ -341,6 +354,7 @@ if len(new) < 4 or sorted(new.values()) != list(range(top + 1, top + 1 + len(new
 lost = [p for p in new if new[p] == top + 1][0]
 for p in set(new) - {lost}:
     around[first + p * PG:first + p * PG + PG] = part(later, p)
+five_words(around)
 for end in (1, 2, 100, 400):
     img = shift(around, (end - top - 1) & 0xffffffff)
     rotate(img, -lost)
