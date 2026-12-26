@@ -10,7 +10,8 @@
 #   QEMU_CPUS=8 QEMU_MEM=10000 scripts/qemu-xfstests.sh -t <seconds> <bzImage> <advfs.ko> \
 #       tests/vm/v5-long.sh
 # It ends 10 minutes before that time, or at the first problem, and then the volumes are in
-# the directory of the results.
+# the directory of the results. With lockdep, the kernel needs CONFIG_LOCKDEP_CHAINS_BITS=20
+# for more than an hour.
 # kernel modules: null_blk
 set -u
 umount /mnt/test 2>/dev/null
@@ -369,6 +370,15 @@ def kernel():
     if hits:
         raise Bad("kernel: " + "\n".join(hits[:10]))
 
+def kernel_use():
+    """What must not grow from round to round"""
+    mem = dict(l.split(":") for l in open("/proc/meminfo"))
+    use = [f"{k} {int(mem[k].split()[0]) // 1024} MiB" for k in ("SUnreclaim", "Percpu", "VmallocUsed")]
+    if os.path.exists("/proc/lockdep_stats"):
+        use += [" ".join(l.split()) for l in open("/proc/lockdep_stats")
+                if re.match(r" *(lock-classes|dependency chains|dependency chain hlocks used)", l)]
+    out("kernel:", ", ".join(use))
+
 def verify():
     return sum(Writer(i).verify() for i in range(WRITERS))
 
@@ -485,6 +495,8 @@ try:
         if n % 25 == 0:
             if n:
                 umount()
+            put("/proc/sys/vm/drop_caches", 3)
+            kernel_use()
             fresh(n)
         n += 1
         round(n)
