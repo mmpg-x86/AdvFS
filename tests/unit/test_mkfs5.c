@@ -5636,6 +5636,7 @@ static void
 headers(void)
 {
 	advfs5_hdr_t h = hdr;
+	char cmd[1024];
 
 	h.incompat = ADVFS_W64(1ULL << 40);
 	put_hdrs(&h, true);
@@ -5646,6 +5647,14 @@ headers(void)
 	put_hdrs(&h, true);
 	CHECK(check() == ADVFS_E_OK && res.nerr > 0);
 	CHECK(strstr(out, "larger than its device") != NULL);
+	/* A bit for each of these blocks takes too much memory */
+	h.blk_cnt = ADVFS_W64((1ULL << 63) / bs - 1U);
+	put_hdrs(&h, true);
+	snprintf(cmd, sizeof(cmd), "ulimit -v 400000; %s", FSCK_PATH);
+	expect(__LINE__, run(cmd, "-n", ""), 4, "nothing else can be checked "
+	    "with that size\n");
+	CHECK(strstr(out, "larger than its device") != NULL);
+	expect(__LINE__, run(cmd, "-y", ""), 4, "nothing was written");
 
 	/* A copy with the same generation, but not the same */
 	h = hdr;

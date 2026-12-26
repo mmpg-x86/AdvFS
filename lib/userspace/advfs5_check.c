@@ -4072,7 +4072,7 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 	uint8_t *fixed[ADVFS5_MAX_VD + 1] = { NULL };
 	struct check *ck = calloc(1, sizeof(*ck));
 	uint32_t i, vd;
-	bool no_log;
+	bool no_log, too_large = false;
 	int rc;
 
 	memset(res, 0, sizeof(*res));
@@ -4115,16 +4115,23 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		    1);
 		if (seen != NULL && !seen_new(seen, &ck->fs, vd))
 			ck->rc = ADVFS_E_NOMEM;
-		if (fixed[vd] == NULL || ck->used[vd] == NULL ||
-		    ck->trees[vd] == NULL)
+		if (fixed[vd] != NULL && ck->used[vd] != NULL &&
+		    ck->trees[vd] != NULL)
+			continue;
+		/* A damaged size can be anything, and that was said */
+		if (dev[i].hdrs.cut && seen == NULL)
+			too_large = true;
+		else
 			ck->rc = ADVFS_E_NOMEM;
 	}
+	if (too_large && ck->rc == ADVFS_E_OK)
+		err(ck, "nothing else can be checked with that size");
 	for (i = 0; seen != NULL && ck->rc == ADVFS_E_OK && i < ndev; i++)
 		see_trees(seen, &ck->fs, dev[i].vd);
 	ck->fs.seen = seen;
-	if (ck->rc == ADVFS_E_OK)
+	if (ck->rc == ADVFS_E_OK && !too_large)
 		check_memory(ck);
-	if (ck->rc == ADVFS_E_OK)
+	if (ck->rc == ADVFS_E_OK && !too_large)
 		check_all(ck, fixed);
 	check_spares(ck, dev, ndev);
 	if (no_log && ck->rc == ADVFS_E_OK)
