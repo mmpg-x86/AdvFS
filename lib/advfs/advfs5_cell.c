@@ -290,7 +290,7 @@ name_valid(const uint8_t *name, uint32_t size, bool can_be_empty)
 }
 
 static bool
-file_valid(const advfs5_file_t *f)
+file_valid(const advfs5_file_t *f, uint32_t blk_size)
 {
 	switch (ADVFS_R16(f->mode) >> ADVFS5_FT_SHIFT) {
 	case ADVFS5_FT_FIFO:
@@ -304,7 +304,8 @@ file_valid(const advfs5_file_t *f)
 	default:
 		return false;
 	}
-	return ADVFS_R64(f->size) <= MAX_SIZE &&
+	/* No file goes into the last block, as its end is no loff_t */
+	return ADVFS_R64(f->size) <= (MAX_SIZE & ~(uint64_t)(blk_size - 1)) &&
 	    ADVFS_R32(f->atime_ns) < NSEC && ADVFS_R32(f->mtime_ns) < NSEC &&
 	    ADVFS_R32(f->ctime_ns) < NSEC && ADVFS_R32(f->btime_ns) < NSEC;
 }
@@ -471,7 +472,7 @@ rec_check(const advfs5_cell_t *c, const advfs5_cellrec_t *r, uint32_t blk_size,
 
 	switch (type) {
 	case ADVFS5_CR_FILE:
-		ok = file_valid(p);
+		ok = file_valid(p, blk_size);
 		break;
 	case ADVFS5_CR_EXTENTS:
 		if (len % ext || len < 2 * ext)
