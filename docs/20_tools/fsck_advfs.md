@@ -129,7 +129,7 @@ name then gets one in `lost+found`.
 |---------|----------------|
 | `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too in the case below. |
 | `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file a new tag. |
-| `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`. |
+| `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`.  For an empty file see below. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>, and it is not known which file it belongs to` | Nothing.  See below. |
 
 The exception is a directory that is not damaged and is empty, or has only
@@ -164,6 +164,14 @@ lost.  So unless the attributes name file `<n>`, it is also not known if
 No option repairs this.  The exit status is 4, and nothing of the file is freed
 or changed.  A wrong guess could make a file that only its owner may read
 readable under another name.
+
+An empty regular file has no blocks that could show whose mcell it is.  So the
+owner and the mode in it can be those of an empty file that was deleted.  If
+the mcell has no blocks and the attributes do not name file `<n>`, the message
+ends with `, and can be the one of a deleted empty file: only the owner in it
+can use the file then`.  `-y` still writes `<n>` into the mcell, but takes away
+all rights of the group and of others.  Check the owner and the mode of the
+file afterwards, and set them with `chown` and `chmod` if they are wrong.
 
 Nothing is left to keep of a file that was deleted, of one without blocks and
 attributes, or of one whose blocks are all in use by others.  Its mcells are
