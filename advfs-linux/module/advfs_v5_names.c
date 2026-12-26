@@ -1456,6 +1456,13 @@ void advfs_v5_delete(struct inode *inode)
 		err = advfs_v5_run(inode->i_sb, cut_index_txn, NULL, &a);
 		cond_resched();
 	}
+	/* The folder can go without its index */
+	if (a.more && (err == -EUCLEAN || err == -EIO) &&
+	    !advfs_v5_shut_down(inode->i_sb)) {
+		advfs_warn(inode->i_sb, "the index of file %llu of %s is damaged, and some of its blocks stay in use until fsck\n",
+		    V5_I(inode)->file, V5_I(inode)->set->name);
+		err = 0;
+	}
 	do {
 		if (!err)
 			err = advfs_v5_run(inode->i_sb, delete_txn,

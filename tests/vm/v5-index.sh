@@ -339,6 +339,13 @@ damage() {	# KiB of a block, how
 	py check $M/d /tmp/state || fail "damage $*: names after it"
 	# There is a mark in the folder now
 	trusted || fail "damage $*: no mark"
+	# The folder goes, and what cannot be read of its index stays in use
+	rm -rf $M/d || fail "damage $*: delete"
+	umount $M
+	mnt || { fail "damage $*: no mount after the deletion"; return; }
+	dmesg | grep "cannot be deleted" && fail "damage $*: the folder stays"
+	[ "$2" != crc ] || dmesg | grep -q "index of file .* is damaged, and" ||
+	    fail "damage $*: nothing was given up"
 	umount $M
 }
 
