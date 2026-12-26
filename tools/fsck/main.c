@@ -510,11 +510,18 @@ letter(char c, enum mode *mode, int *nmode, bool *verbose)
 static int
 upgrade(advfs_dom_t *dom, bool verbose)
 {
+	advfs_upgrade_plan_t plan;
 	int rc = advfs_upgrade_check(dom, verbose, stdout);
 
 	if (rc == ADVFS_E_OK) {
+		rc = advfs_upgrade_plan(dom, 0, false, &plan, stdout);
+		if (rc == ADVFS_E_OK && !plan.enough)
+			rc = ADVFS_E_CORRUPT;
+		advfs_upgrade_plan_free(&plan);
+	}
+	if (rc == ADVFS_E_OK) {
 		printf("Nothing on this volume forbids the upgrade to version "
-		    "5.  Whether the free space is enough was not checked.\n");
+		    "5.\n");
 		return EX_CLEAN;
 	}
 	printf("%s\n", rc == ADVFS_E_CORRUPT ?
