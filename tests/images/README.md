@@ -12,7 +12,7 @@ Without the images the two tests are skipped and shown as `SKIP`.
 
 `make fixtures` also unpacks `upgrade_old.img`, `upgrade_kinds.img`, `upgrade_names.img` and
 `upgrade_pieces.img` from `tests/old-volumes` and [`tests/upgrade`](../upgrade/README.md).
-`test_upgrade_plan` uses them.
+`test_upgrade_plan`, `test_upgrade_run` and `test_upgrade_back` use them.
 
 ## Images
 

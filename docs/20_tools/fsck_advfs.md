@@ -10,7 +10,13 @@
 [`lib/userspace/advfs_t64.c`](../../lib/userspace/advfs_t64.c),
 [`lib/userspace/advfs_upgrade.c`](../../lib/userspace/advfs_upgrade.c) and
 [`lib/userspace/advfs_vfsquota.c`](../../lib/userspace/advfs_vfsquota.c)
-(`--upgrade`).
+(`--upgrade`),
+[`lib/userspace/advfs_upgrade_run.c`](../../lib/userspace/advfs_upgrade_run.c),
+[`lib/userspace/advfs_upgrade_end.c`](../../lib/userspace/advfs_upgrade_end.c),
+[`lib/userspace/advfs_upgrade_back.c`](../../lib/userspace/advfs_upgrade_back.c)
+and
+[`lib/userspace/advfs_upgrade_undo.c`](../../lib/userspace/advfs_upgrade_undo.c)
+(`-U`, `-R`).
 
 ---
 
@@ -21,7 +27,9 @@ Read [A damaged volume](README.md#a-damaged-volume) before a repair.
 ```
 fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...
 fsck_advfs -S directory volume ...
-fsck_advfs -n --upgrade volume
+fsck_advfs -n --upgrade [-l size] volume
+fsck_advfs -U undo-file [-l size] volume
+fsck_advfs -R undo-file volume
 ```
 
 Give all volumes of the domain.  See [Several volumes](#several-volumes).
@@ -38,6 +46,9 @@ See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 | `-y`, `--repair` | Make all repairs. |
 | `-S dir` | [Copy all files](#copying-files-out) that can be read to `dir`.  The volume is not changed.  Not together with `-p` or `-y`.  `-v` and `--strict` have no effect. |
 | `--upgrade` | [Tell whether the volume can be upgraded](#whether-a-volume-can-be-upgraded) to version 5.  Only together with `-n`.  Nothing is written. |
+| `-U file` | [Upgrade the volume](#upgrading-a-volume-to-version-5) to version 5, and save in `file` what leads back.  `-U none` saves nothing. |
+| `-R file` | [Go back](#going-back-to-version-4) to version 4 with the undo file of the upgrade. |
+| `-l size` | [Size of the log](#size-of-the-log) of version 5.  Only with `--upgrade` or `-U`. |
 | `-v` | Print every message.  Without it, at most 20 messages of one kind are printed in a round. |
 | `--strict` | Leaks make the volume not clean.  With `-p` and `-y`, these are the leaks that are left after the repairs. |
 | `-f` | Accepted and ignored. |
@@ -45,6 +56,10 @@ See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 One-letter options can be combined, as in `-fy` or `-nv`.  `-S`, `--repair`,
 `--strict` and `--upgrade` are given on their own.  Two different ones of `-n`, `-p` and
 `-y` are refused, together or apart.  `-p` and `-a` are the same.
+
+`-R` takes exactly one volume, and `-U` works only on [a filesystem with one
+volume](#what-it-needs).  They cannot be used with each other or with `-n`,
+`-p`, `-y`, `-S`, `--strict` or `--upgrade`.
 
 ## Format version 5
 
@@ -1256,7 +1271,7 @@ repaired.  Names and values themselves are not checked.
 `fsck_advfs -n --upgrade volume` tells whether a volume of version 4, as
 `mkfs_advfs` makes it, has something that forbids an upgrade to [version
 5](#format-version-5), and whether the [free space](#free-space) is enough.  It
-writes nothing.  The upgrade itself does not exist yet.
+writes nothing.  [`-U`](#upgrading-a-volume-to-version-5) does the upgrade.
 
 ```
 $ fsck_advfs -n --upgrade a.img
@@ -1359,18 +1374,22 @@ The contents of files stay where they are.  All new metadata goes into blocks
 that are free now.  The blocks of the old metadata do not count as free.
 
 The log has the size that [`mkfs_advfs -x v5`](mkfs_advfs.md#volumes-of-version-5)
-gives a volume of this size by default.  It needs a free area in one piece.
+gives a volume of this size by default, or the [size given with
+`-l`](#size-of-the-log).  It needs a free area in one piece.
 
 `The upgrade needs <n> KiB of free space, and <n> KiB are free` is printed for
 every plan.
 
 If the space is not enough, one of these lines follows.  Then comes `This volume
-cannot be upgraded as it is.`, and the exit status is 8.
+cannot be upgraded as it is.`, and the exit status is 8.  Before that line, `-U`
+and `--upgrade` print: `Way out: remove files, or move them to another volume,
+until there is enough.  Or make a new volume, and copy the files to it with
+advfs-migrate.`
 
 | Message | What to do |
 |---------|------------|
 | `There is not enough free space: <n> KiB more are needed` | Delete files, or move them to another place.  Then check again. |
-| `The log needs <n> KiB in one piece, and the largest free area has <n> KiB` | The same.  This does not always leave a free area that is large enough. |
+| `The log needs <n> KiB in one piece, and the largest free area has <n> KiB` | Use [`-l`](#size-of-the-log).  A second line names the largest log that would fit, if there is one.  Or free space, which does not always leave an area that is large enough. |
 | `There is not enough free space` | The same. |
 
 A device that is smaller than its volume is refused, too.  The check reports it
@@ -1410,7 +1429,188 @@ a soft limit that is exceeded counts as a hard one.  0 is no time.
 |------|---------|
 | 0 | Nothing on the volume forbids the upgrade. |
 | 8 | It cannot be upgraded as it is, also for lack of free space, or has version 5 already (`<volume> has version 5 already.`), or cannot be opened.  Also `Not known: not everything could be read.  The device may be failing, copy it first.` and `Not known: there is not enough memory.  Try it on a larger machine.` |
-| 16 | `--upgrade` without `-n`, or together with `-p`, `-y`, `-S` or `--strict`. |
+| 16 | `--upgrade` without `-n`, or together with `-p`, `-y`, `-S` or `--strict`, or a wrong `-l`. |
+
+## Upgrading a volume to version 5
+
+`fsck_advfs -U undo-file volume` changes a volume of version 4 to version 5 in
+place.  Version 5 is experimental.  Have a backup of the volume.
+
+```
+$ fsck_advfs -U /other/a.undo a.img
+145 files, 3 directories, 4 other, 1415 of 4096 blocks allocated
+CLEAN
+152 files and directories
+13 of them will get another number, as version 5 uses those below 16 itself
+The upgrade needs 2260 KiB of free space, and 21448 KiB are free
+The header has copies at byte 196608 and at byte 33488896
+The volume has version 5 now.
+Mount it read-only first, and look at the files.  Until something writes to it,
+"fsck_advfs -R /other/a.undo" makes it version 4 again.  After that only a backup does.
+```
+
+Then mount the volume read-only and look at the files.  Mount it for writing
+only after that.
+
+### What it needs
+
+The filesystem must have one volume.  If it has several, `-U` refuses, whether
+one of them or all are given, with exit status 8:
+
+```
+A filesystem with several volumes cannot be upgraded.
+Way out: make a new volume, and copy the files to it with advfs-migrate.
+The volume was not changed.
+```
+
+The volume must be clean and not mounted.  A mounted block device, and an image
+that a loop device uses, are refused.  `-U` first checks the volume as
+`-n --strict` does, so leaks refuse it, too.  It repairs nothing:
+
+```
+The volume was not changed: only one that is clean and unmounted can be upgraded.  Run "fsck_advfs -p" first.
+```
+
+`Run "fsck_advfs -p" first.` is printed only if the check found something to
+repair, not after read errors or a lack of memory.
+
+Then everything that [`--upgrade`](#whether-a-volume-can-be-upgraded) tells
+applies.  Nothing is written to a volume that is refused.
+
+### The undo file
+
+The file must not exist yet.  `-U` never writes over a file.  Keep it on another
+volume.  Without it, or the bytes that `-U none` prints, there is no way back.
+
+If the upgrade stops before the copies of the new header are written, `-U`
+removes the file again.
+
+With `-U none` there is no undo file, and `-R` cannot be used.  Before the
+change, `fsck_advfs` prints 96 bytes:
+
+```
+There is no undo file.  Keep these 96 bytes.  If the power fails in the moment
+of the change and the header is damaged, then they and 416 zeros, written to
+byte 131072, make it a volume of version 4 again:
+```
+
+Keep them on another volume until the upgrade has finished.  They help only if
+the header at byte 131072 is damaged by a power cut during the change.
+`-U none` is refused if the superblock holds more than these bytes: `This volume
+cannot be upgraded without an undo file: its superblock has more than usual`.
+
+### How it writes
+
+The new metadata goes into blocks that version 4 does not use.  It is read back,
+checked, and compared with the old files.  Only then one write of one sector, the
+header at byte 131072, makes the volume version 5.  What is left of version 4 is
+cleared after that.  The contents of files are not moved.
+
+If the upgrade stops, a line `The upgrade stopped at <step>: <why>` is printed,
+and then what the volume is now:
+
+| Message | What to do |
+|---------|------------|
+| `The volume still has version 4, with all its files.` | Remove the cause, then start again. |
+| `The volume has version 5, but the upgrade has not finished.  Run "fsck_advfs -p".` | Run `fsck_advfs -p`. |
+| `It is not known whether the volume has version 4 or 5 now: "fsck_advfs -n" tells it.` | Run `fsck_advfs -n`. |
+| `The volume has version 5, but its check did not end well.  Do not mount or repair it yet: "fsck_advfs -n" checks it again.` | Run `fsck_advfs -n`.  See below. |
+
+After the last of these, with an undo file, `fsck_advfs` goes on: `Until
+something writes to it, and a repair does, too, "fsck_advfs -R <file>" makes it
+version 4 again.`  Run `-n` first.  If it finds errors, go back with `-R` before
+any `-p` or `-y`.
+
+### After a power cut
+
+The volume is in one of these states.  Keep the undo file.
+
+**Still version 4.**  `fsck_advfs -n --upgrade` checks it again.  On a volume of
+version 5 it says `<volume> has version 5 already.` instead.  Start the
+upgrade again with a new name for the undo file.  Or delete the old file first,
+after it is certain that it is not needed.
+
+**Version 5, the upgrade not finished.**  It can only be mounted read-only.
+`fsck_advfs -n` says so and exits with 4:
+
+```
+NOT CLEAN: the upgrade to version 5 has not finished.  Nothing is damaged, but the volume can only be mounted read-only; "fsck_advfs -p" finishes it
+```
+
+`fsck_advfs -p` or `-y` finishes it and prints `<volume>: the upgrade to version
+5 was finished.`  The exit status is then 1.  `-R` goes back instead.
+
+**The header at byte 131072 is damaged.**  This takes a drive that does not
+write a sector as a whole.  `fsck_advfs -n`, `-p` and `-y` can then refuse the
+volume, with exit status 8 and nothing written:
+`<volume>: this volume has version 5 of the format, or a newer one, which these
+tools do not know; nothing was changed`.  They then name the ways back.  Use
+`-R`.  Without the undo file, follow what the program prints, and write the 96
+bytes and 416 zeros to byte 131072 only if it says so.  If it says that a part
+of version 4 is cleared, make a copy of the volume and change nothing.
+
+### Size of the log
+
+`-l size` sets the size of the log of version 5.  `size` is in bytes, or in KiB
+with `k` or MiB with `m`, as in `-l 16m`.  It is at least 2 MiB, at most
+256 MiB, and a multiple of 64 KiB.
+
+It is needed if the free space is enough but no free area is large enough for
+the log of the usual size.  A smaller log makes many small changes slower.
+`fsck_advfs` never takes a smaller one by itself.  Try `-l` with `--upgrade`
+first.
+
+### Going back to version 4
+
+`fsck_advfs -R undo-file volume` makes the volume version 4 again.
+
+```
+$ fsck_advfs -R /other/a.undo a.img
+The volume has version 4.
+```
+
+It works until something writes to the volume of version 5: a writable mount, or
+a repair.  A read-only mount does not count.  `fsck_advfs -p` that only finishes
+the upgrade does not count either.  `-R` also works after an upgrade that has not
+finished, and after a damaged header at byte 131072.  It works, too, if the
+sector of this header cannot be read, and can then be repeated after a power
+cut.
+
+Everything is compared with the undo file before the first write.  If something
+does not fit, `-R` prints `There is no way back: <why>` and `The volume was not
+changed.`
+
+| `<why>` | Meaning |
+|---------|---------|
+| `the volume was mounted to write, or repaired, after the upgrade.  Only a backup leads back` | |
+| `something has written to the volume after the upgrade` | A page of the metadata of version 4 has changed. |
+| `the superblock is not as the upgrade has left it`, `the first page of the metadata of version 4 is not as the upgrade has left it`, `the old metadata has errors` | |
+| `the undo file is not of this volume, or its header has changed since the upgrade`, `the undo file is for a volume of another size` | |
+| `this is no good undo file` | |
+| `the drive has sectors of more than 4 KiB` | |
+
+On a volume that has version 4 already, `-R` leaves the files as they are and
+only clears what was left of the upgrade:
+
+```
+The volume has version 4 already, and its files were left as they are
+The volume has version 4.
+```
+
+After a power cut during `-R`, or after `Not everything could be written.  Do
+the same again; the undo file is still needed.`, run the same command again.
+`-R` does not remove the undo file.
+
+After `The volume has version 4, but its check did not end well: "fsck_advfs -n"
+checks it again.`, run `fsck_advfs -n`.  The exit status is 8.
+
+### Exit status of -U and -R
+
+| Code | Meaning |
+|------|---------|
+| 1 | `-U`: the volume has version 5 now.  `-R`: the volume has version 4. |
+| 8 | `-U`: the upgrade was refused, stopped or has not finished, or the check of the new volume did not end well.  Also if the volume has version 5 already.  `-R`: there is no way back, a read or write failed, or the check of the volume did not end well. |
+| 16 | Wrong usage. |
 
 ## Copying files out
 
@@ -1798,7 +1998,8 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 `-p` or `-y` exit with 0 if the journal replay was all there was to do, even
 though the volume was written.
 
-`--upgrade` has [codes of its own](#whether-a-volume-can-be-upgraded).
+`--upgrade` has [codes of its own](#whether-a-volume-can-be-upgraded), and so
+have [`-U` and `-R`](#exit-status-of--u-and--r).
 
 With `-S`, the codes are:
 

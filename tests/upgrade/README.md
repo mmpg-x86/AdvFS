@@ -2,7 +2,7 @@
 
 Volumes of version 4 that the module has filled. `tests/unit/test_upgrade_plan`
 makes the metadata of version 5 for them in a copy, checks it, and compares all
-files.
+files. `tests/unit/test_upgrade_run` upgrades `names` and simulates power cuts.
 
 - `kinds` has files of all kinds: sizes around the ends of blocks, holes, blocks
   behind the end, link targets, devices, attributes, access lists, flags and
