@@ -45,7 +45,7 @@ class Model:
         self.mnt, self.rnd = mnt, rnd
         self.names = {"": 0}            # path -> key
         self.files = {0: [stat.S_IFDIR | 0o755, 2, 0, 0]}
-        self.next, self.open = 1, []
+        self.next, self.open, self.between = 1, [], None
     def state(self):
         return {p: (k, *self.files[k]) for p, k in self.names.items()}
     def dirs(self):
@@ -140,6 +140,7 @@ class Model:
                 f = self.files[self.names[old]]
                 os.chown(full(old), r.randrange(3), -1, follow_symlinks=False)
                 f[3] = os.lstat(full(old)).st_uid
+                self.between = self.state()     # there can be a crash here
                 if not stat.S_ISLNK(f[0]):
                     os.chmod(full(old), 0o600 | r.randrange(64))
                     f[0] = os.lstat(full(old)).st_mode
@@ -210,8 +211,11 @@ def main(mnt, seed, count, how, file):
     states = [m.state()]
     fd = os.open(mnt, os.O_RDONLY)
     for i in range(int(count)):
+        m.between = None
         m.step()
         if how == "crash":
+            if m.between:
+                states.append(m.between)
             if rnd.random() < 0.01:
                 os.fsync(fd)
                 states = []
@@ -231,7 +235,12 @@ if sys.argv[1] == "check":
     states = pickle.load(open(sys.argv[3], "rb"))
     err = [same(got, s) for s in states]
     if all(err):
-        sys.exit(f"none of {len(states)} states: {err[-1]}")
+        # What is different from the one that is most like it
+        far = lambda s: sum(s.get(p, (0,))[1:] != got.get(p, (0,))[1:]
+                            for p in s.keys() | got.keys())
+        n = min(range(len(states)), key=lambda i: far(states[i]))
+        sys.exit(f"none of {len(states)} states, {far(states[n])} files are not as in "
+                 f"state {n + 1}: {err[n]}")
     print(f"state {err.index(False) + 1} of {len(states)}, {len(got)} names")
 else:
     main(*sys.argv[1:])
