@@ -664,7 +664,9 @@ A damaged header at byte 131072, for which a copy was used, is an error.  So are
 places of the header that contradict each other: `[ERR]  <volume>: the header
 and its copies contradict each other`.  Places that are not equal otherwise, also
 after an interrupted change, are named with `[OLD]  <volume>: the copies of the
-header are not equal to it`, which is not an error.
+header are not equal to it`, which is not an error.  A wrong [index of a
+folder](fsck_advfs.md#indexes-of-large-folders) is an error.  One that is not
+kept up any more is not.
 
 `verify` prints the same [lines about volumes that are being added or
 removed](fsck_advfs.md#volumes-that-are-added-or-removed) as `fsck_advfs`.
@@ -750,6 +752,10 @@ Without `-n`:
 - Bits of the bitmap behind the end of the volume are set.
 - A block or cell that does not look like metadata is left out.
 - A damaged copy of the header is left out.
+- [Indexes of folders](fsck_advfs.md#indexes-of-large-folders) are written for
+  the new names, because the hashes could tell the old ones.  The blocks of an
+  index that is wrong, or has a kind of hash that `advfsdb` does not know, are
+  left out.
 
 `fsck_advfs` says about the same of the images as of the volumes, but not for
 what is left out.
@@ -835,6 +841,11 @@ Extent map: 5 blocks, 5 pieces, 3 blocks of a tree
   blocks 3-3: hole
   blocks 4-4: volume 1 blocks 32773-32773
 ```
+
+For a folder with an [index](fsck_advfs.md#indexes-of-large-folders), `stat`
+also prints a line like `Index: 601 names, 2 levels, 5 blocks`.  It ends with
+`, not kept up any more` if that is so.  `tag` names the record of the index
+`index of a folder`.
 
 `stat` also shows the target of a symbolic link.  `cat` writes the contents to
 standard output.

@@ -70,7 +70,7 @@ are looked at too.
 |------|---------|
 | `[ERR]` | An error. |
 | `[LEAK]` | Blocks that are marked as used, but nothing uses them. |
-| `[OLD]` | A copy of the header or a sum of the free space summary that is out of date, or a change of the header that was interrupted.  It is not an error. |
+| `[OLD]` | A copy of the header or a sum of the free space summary that is out of date, a change of the header that was interrupted, or an [index of a folder](#indexes-of-large-folders) that is not kept up any more.  It is not an error. |
 
 #### The header and its copies
 
@@ -284,7 +284,8 @@ quotas can be repaired by both.  `-p` writes nothing if a line ends with `from
 an earlier time`, or if there is an error in files and folders.  It does not
 free leaks then.  Errors in files and folders, a damaged header that can be
 written again, places of the header that contradict each other and a damaged log
-are repaired only by `-y`.  A summary whose
+are repaired only by `-y`.  [Indexes of
+folders](#indexes-of-large-folders) are repaired by both.  A summary whose
 header has a newer version is not touched: it is an error that stays.
 
 1. `-y` writes a damaged header at byte 131072 again, from its newest good
@@ -308,7 +309,8 @@ that cannot be repaired, the last line says `nothing more was written` in place
 of `nothing was written`.
 
 [Files without a name](#files-without-a-name) get their names last, in a pass in
-which nothing else is wrong, because this takes space.
+which nothing else is wrong, because this takes space.  [Indexes of
+folders](#indexes-of-large-folders) are made again in such a pass, too.
 
 Steps 4 to 6 go through the log of the volume.  A power cut in step 5 or 6 can
 leave some of the errors that the step repairs.  The next run repairs them.
@@ -591,6 +593,37 @@ CLEAN: repaired
 
 The first command exits with 4, the second one with 1.
 
+### Indexes of large folders
+
+A large folder can have an index, a tree from the hash of each name to the block
+of the folder with that name.  The names in the folder always count, so an index
+can always be made again.  A large folder without an index is not an error.
+
+| Line | When |
+|------|------|
+| `[ERR]` `file <n> of fileset <m>: its index: <why>` | The tree of the index is damaged. |
+| `[ERR]` `file <n> of fileset <m>: its index has <n> names, and not <n>` | The count of the index does not fit its tree. |
+| `[ERR]` `folder <n> of fileset <m>: its index: <why>` | The index does not fit the folder.  `<why>` is `names with the same hash have a gap`, `it does not have as many names as the folder` or `it does not lead to all names`. |
+| `[ERR]` `file <n> of fileset <m>: it has an index, but the header says that no folder has one` | |
+| `[OLD]` `file <n> of fileset <m>: its index is not kept up any more` | No error.  With only this, `-n` exits with 0. |
+
+`-p` and `-y` repair all of these, as no name can be lost.  They make the index
+empty, free its blocks and make it again, in several passes of one run.  Until it
+is complete, it is marked as not kept up, so a power cut leaves nothing wrong.
+If the header has no mark for indexes, the index is only removed.  They print
+`<n> wrong indexes of folders were dropped.` and `The indexes of <n> folders were
+made again.`
+
+Without space for an index, they print `There is no space for the indexes of all
+large folders.  They work without one, but looking for a name takes longer.`
+This is not an error: if nothing was written, the exit status is 0.
+
+When `-y` repairs names in a folder, or puts a file into `lost+found`, the index
+of that folder is made again in the same run.
+
+If the index has a kind of hash that `fsck_advfs` does not know, only its tree
+and its blocks are checked.
+
 ### Files without a name
 
 `-y` puts each file and folder that has no name into the folder `lost+found` of
@@ -629,12 +662,12 @@ writing the names failed; run fsck again` and exits with 8.
 | Output | Exit status |
 |--------|-------------|
 | `CLEAN` | 0.  Also after a replay of the log: `The volume was not unmounted: the log was replayed.` |
-| `CLEAN: repaired` | 1.  Something was written that was not only a replay of the log.  The lines before say what: `A new log was made.  All that could be replayed was replayed before.`, `The header was written again from a copy.`, `The copies of the header were written again.`, `The fixed cells were written again from their copy.`, `<n> errors in files and folders were repaired.` (files that got a name are not counted here), `fileset <n>: made the folder /lost+found`, `fileset <n>: file <n> is "#<n>" in the folder for lost files now`, `The quotas for users of fileset <n> were turned off, so their limits are not enforced.`, `The same for <n> more quotas.`, `Turn them on again: that counts the files.`, `The use of <n> users, groups and projects was corrected in the quotas.`, `The bitmap or its summary was repaired.` (also if only the summary was wrong), `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
+| `CLEAN: repaired` | 1.  Something was written that was not only a replay of the log.  The lines before say what: `A new log was made.  All that could be replayed was replayed before.`, `The header was written again from a copy.`, `The copies of the header were written again.`, `The fixed cells were written again from their copy.`, `<n> errors in files and folders were repaired.` (files that got a name are not counted here), `fileset <n>: made the folder /lost+found`, `fileset <n>: file <n> is "#<n>" in the folder for lost files now`, `The quotas for users of fileset <n> were turned off, so their limits are not enforced.`, `The same for <n> more quotas.`, `Turn them on again: that counts the files.`, `The use of <n> users, groups and projects was corrected in the quotas.`, `The indexes of <n> folders were made again.`, `<n> wrong indexes of folders were dropped.`, `The bitmap or its summary was repaired.` (also if only the summary was wrong), `Freed <n> areas that nothing used.` or `The sums of the free space were corrected.` |
 | `CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 0.  Only with `-n`. |
 | `NOT CLEAN: <n> leaks, "fsck_advfs -p" frees the space` | 4.  Only with `-n --strict`. |
-| `CLEAN: <n> leaks` | 0.  `-p` and `-y`, after `The free space is left as it is: <why>`. |
+| `CLEAN: <n> leaks` | 0.  `-p` and `-y`, after `The free space is left as it is: <why>`.  If only indexes of folders are not kept up, the line says `The index of a folder is left as it is: <why>`. |
 | `NOT CLEAN: <n> leaks` | 4.  The same with `--strict`. |
-| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If the log is good and damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`.  If the only errors can be repaired and some are in files and folders, `-n` and `-p` add `"fsck_advfs -y" repairs that`.  Else, if the only errors are ones in the fixed cells, the free space and the use in the quotas, `-n` adds `"fsck_advfs -p" repairs that`, and if a line ends with `from an earlier time`, `-n` and `-p` add `"fsck_advfs -y" goes back to the older cells` instead.  If the log is damaged and `-y` can repair all errors, `-n` and `-p` add `make a copy of the volume first, then "fsck_advfs -y" makes a new log`. |
+| `NOT CLEAN: <n> errors, <n> leaks` | 4.  `-p` and `-y` add that nothing was written.  If the log is good and damaged headers that `-y` can write again are the only errors, `-n` and `-p` add `"fsck_advfs -y" writes the header again`.  If the only errors can be repaired and some are in files and folders, `-n` and `-p` add `"fsck_advfs -y" repairs that`.  Else, if the only errors are ones in the fixed cells, the free space, the use in the quotas and the indexes of folders, `-n` adds `"fsck_advfs -p" repairs that`, and if a line ends with `from an earlier time`, `-n` and `-p` add `"fsck_advfs -y" goes back to the older cells` instead.  If the log is damaged and `-y` can repair all errors, `-n` and `-p` add `make a copy of the volume first, then "fsck_advfs -y" makes a new log`. |
 | `NOT CLEAN: <n> errors, <n> leaks: this cannot be repaired: there are records that this program does not know, ...; nothing was written` | 4.  In every mode.  See [What is done](#what-is-done). |
 | `NOT CLEAN: there is no space for the names of <n> files; delete something, and run fsck again` | 4 |
 | `NOT CLEAN: run fsck again` | 4.  `-y` after 16 passes. |
