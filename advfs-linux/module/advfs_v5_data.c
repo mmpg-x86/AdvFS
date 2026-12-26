@@ -26,6 +26,7 @@
 #include <linux/backing-dev.h>
 #include <linux/delay.h>
 #include <linux/falloc.h>
+#include <linux/fiemap.h>
 #include <linux/filelock.h>
 #include <linux/iomap.h>
 #include <linux/mm.h>
@@ -1979,6 +1980,8 @@ static loff_t v5_llseek(struct file *file, loff_t offset, int whence)
 static int v5_fiemap(struct inode *inode, struct fiemap_extent_info *info,
     u64 start, u64 len)
 {
+	if (info->fi_flags & FIEMAP_FLAG_XATTR)
+		return advfs_v5_attr_fiemap(inode, info, start, len);
 	return iomap_fiemap(inode, info, start, len, V5_IOMAP);
 }
 

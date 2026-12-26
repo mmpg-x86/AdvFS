@@ -443,6 +443,38 @@ int advfs_v5_read_cell(struct super_block *sb, uint64_t addr,
 	return err;
 }
 
+int advfs_v5_cell_place(struct super_block *sb, uint64_t addr, uint32_t *vd,
+    uint64_t *at)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	const int idx = srcu_read_lock(&vs->vol_srcu);
+	struct advfs5_cell_pos pos;
+	struct advfs5_extent x;
+	struct buffer_head *bh;
+	struct v5_vol *vol = NULL;
+	int err = -EUCLEAN;
+
+	if (advfs5_cell_pos(vs->blk_size, addr, &pos))
+		vol = READ_ONCE(vs->vol[pos.vd]);
+	if (vol)
+		err = advfs_v5_lookup(sb, &vol->cells, pos.blk, &x);
+	if (!err && (!x.vd || x.unwritten))
+		err = -EUCLEAN;
+	if (!err) {
+		*vd = x.vd;
+		*at = (x.blk + pos.blk - x.off) << vs->blk_bits;
+		/* This one is read from there, whatever the map says */
+		if (pos.blk == ADVFS5_FIXED_BLK) {
+			bh = READ_ONCE(vol->fixed);
+			*vd = pos.vd;
+			*at = bh ? (uint64_t)bh->b_blocknr * bh->b_size : 0;
+		}
+		*at += sizeof(advfs5_blk_t) + pos.cell * sizeof(advfs5_cell_t);
+	}
+	srcu_read_unlock(&vs->vol_srcu, idx);
+	return err;
+}
+
 int advfs_v5_file_lookup(struct super_block *sb, struct v5_map *dir,
     uint64_t dir_file, uint32_t dir_reuse, uint64_t file, uint64_t *cell,
     uint32_t *reuse)

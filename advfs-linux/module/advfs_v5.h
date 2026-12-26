@@ -325,6 +325,10 @@ int advfs_v5_names_find(struct super_block *sb, struct v5_map *map, uint64_t key
 int advfs_v5_read_cell(struct super_block *sb, uint64_t addr,
     const struct advfs5_cell_owner *owner, advfs5_cell_t *c);
 
+/* Where the cell of a file is on its volume, in bytes */
+int advfs_v5_cell_place(struct super_block *sb, uint64_t addr,
+    uint32_t *vd, uint64_t *at);
+
 /* Which first cell and reuse counter does a number have in a file directory?
  * -ENOENT if there is no such file. */
 int advfs_v5_file_lookup(struct super_block *sb, struct v5_map *dir,
@@ -500,6 +504,8 @@ struct inode *advfs_v5_iget_deleted(struct super_block *sb, struct v5_set *set,
 int advfs_v5_getattr(advfs_idmap_t *idmap, const struct path *path,
     struct kstat *stat, u32 request_mask, unsigned int flags);
 ssize_t advfs_v5_listxattr(struct dentry *dentry, char *buffer, size_t size);
+int advfs_v5_attr_fiemap(struct inode *inode, struct fiemap_extent_info *info,
+    u64 start, u64 len);
 struct posix_acl *advfs_v5_get_acl(struct inode *inode, int type, bool rcu);
 int advfs_v5_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa);
 void advfs_v5_show_flags(struct inode *inode);
