@@ -73,6 +73,9 @@ struct tagst {
 	bool		 broken;	/* its map or a name has an error left */
 	bool		 no_target;	/* a symlink without its target */
 	bool		 deleted;	/* while it was in use */
+	bool		 fresh;		/* its attributes are new */
+	bool		 unsure;	/* it can have blocks of another file */
+	uint32_t	 in;		/* a directory that has a name of it */
 	uint16_t	 seq;
 	uint32_t	 nlink;		/* as stored */
 	uint32_t	 names;		/* directory entries, without . and .. */
@@ -2883,6 +2886,9 @@ check_attr_rec(struct ck *ck, advfs_file_t *f)
 		st.advfs_st_mode = ADVFS_W32(a.mode &
 		    ~(uint32_t)(S_ISUID | S_ISGID));
 	}
+	if (ck->tag[f->tag.num].unsure && type == S_IFREG)
+		st.advfs_st_mode = ADVFS_W32(ADVFS_R32(st.advfs_st_mode) &
+		    (S_IFMT | 0700U));
 	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its "
 	    "attributes has a damaged header%s", f->tag.num, how)) {
 		/* What it is, and what is in it, is not known */
@@ -2905,6 +2911,7 @@ check_attr_rec(struct ck *ck, advfs_file_t *f)
 		f->mc = pg.bsMCA[f->cell.cell];
 		advfs_attr_decode(&st, &f->attr);
 		f->has_attr = true;
+		ck->tag[f->tag.num].fresh = true;
 	}
 	done(ck, rc, "writing the attributes");
 }
@@ -3455,7 +3462,7 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 	advfs_mcell_rec_t map;
 	advfs_extent_rec_t xr;
 	advfs_file_t g;
-	bool sure = false, same;
+	bool sure = false, same, unsure;
 	uint32_t n;
 	int rc;
 
@@ -3491,11 +3498,23 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		advfs_file_close(&g);
 	}
 	advfs_dom_undo(ck->dom);
+	/* If the map is wrong, its right blocks are some of those that nobody
+	 * has, and the ones that it leads to can be from a deleted file */
+	unsure = !sure && vol_st(ck, f->cell.vd)->leaks;
 	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its extent "
-	    "map has a damaged header", num))
+	    "map has a damaged header%s", num, unsure ? ", and it is not sure "
+	    "that the blocks are its own: only the owner can use it then" : ""))
 		return true;
 	rc = map_rec_write(ck, f, &g);
+	if (rc == ADVFS_E_OK && unsure && g.has_attr &&
+	    (g.attr.mode & S_IFMT) == S_IFREG) {
+		g.attr.mode &= S_IFMT | 0700U;
+		rc = attr_store(ck, &g);
+		if (rc != ADVFS_E_OK)
+			advfs_file_close(&g);
+	}
 	if (rc == ADVFS_E_OK) {
+		ck->tag[num].unsure = unsure;
 		advfs_file_close(f);
 		*f = g;
 	}
@@ -4296,6 +4315,7 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 		    "the name \"%s\" twice", dir, nm));
 
 	t->names++;
+	t->in = dir;
 	ck->tag[dir].children++;
 	if (t->state == T_DIR) {
 		t->parent = dir;
@@ -4728,6 +4748,12 @@ check_tree(struct ck *ck)
 		t = &ck->tag[num];
 		if ((t->state != T_FILE && t->state != T_DIR) || !t->has_attr)
 			continue;
+		/* What the damage has left does not tell where it is */
+		if (t->fresh && t->in != 0 && !ck->hold) {
+			advfs_dom_save(ck->dom);
+			done(ck, parent_store(ck, num, t->in),
+			    "writing the attributes");
+		}
 		want = t->state == T_DIR ? 2U + t->subdirs : t->names;
 		if (t->nlink == want || (t->names == 0 &&
 		    num != ADVFS_TAG_ROOT))
