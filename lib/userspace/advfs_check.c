@@ -28,6 +28,9 @@
 #define MAX_KINDS	128U
 #define MIN_DATA_BLK	(MSFS_RESERVED_BLKS + 128U)	/* as the module */
 #define LOST_FOUND	"lost+found"
+/* Where the attributes of a file are in its mcell, behind its extent map */
+#define ATTR_OFF	((sizeof(advfs_mcell_rec_t) + \
+			    sizeof(advfs_extent_rec_t) + 3U) & ~(size_t)3)
 
 /* What is known about a volume */
 struct volst {
@@ -2709,6 +2712,70 @@ again:
 	goto again;
 }
 
+/* Whether a record is one that can be behind the extent map of a file */
+static bool
+known_rec(const advfs_mcell_rec_t *hdr)
+{
+	return hdr->type > ADVFS_BSR_NIL && hdr->type <= ADVFS_BSR_MAX &&
+	    hdr->type != ADVFS_BSR_XTNTS && hdr->bCnt > sizeof(*hdr) &&
+	    hdr->bCnt <= ADVFS_BSC_R_SZ - ATTR_OFF;
+}
+
+/*
+ * A file without attributes can be from before there were any, and then there
+ * is nothing where they belong, or another record.  If there is something else,
+ * its type or size is damaged, or the size of the extent map in front of it.
+ * Without them a directory would be taken for a file.
+ */
+static void
+check_attr_rec(struct ck *ck, advfs_file_t *f)
+{
+	static const uint8_t none[sizeof(advfs_mcell_rec_t) +
+	    sizeof(advfs_fs_stat_t)];
+	advfs_mcell_rec_t map, hdr;
+	advfs_fs_stat_t st;
+	advfs_bmt_page_t pg;
+	advfs_attr_t a;
+	uint8_t *p;
+	bool sure;
+	int rc;
+
+	if (f->has_attr)
+		return;
+	memcpy(&map, f->mc.bsMR0, sizeof(map));
+	memcpy(&hdr, f->mc.bsMR0 + ATTR_OFF, sizeof(hdr));
+	memcpy(&st, f->mc.bsMR0 + ATTR_OFF + sizeof(hdr), sizeof(st));
+	if (map.type != ADVFS_BSR_XTNTS ||
+	    memcmp(f->mc.bsMR0 + ATTR_OFF, none, sizeof(none)) == 0 ||
+	    known_rec(&hdr))
+		return;
+
+	memset(&a, 0, sizeof(a));
+	advfs_attr_decode(&st, &a);
+	sure = type_ok(a.mode) && a.size >= 0 &&
+	    (hdr.type == ADVFS_BMTR_FS_STAT || hdr.bCnt == sizeof(none));
+	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its "
+	    "attributes has a damaged header", f->tag.num))
+		return;
+	rc = cell_read(ck, &f->cell, &pg);
+	if (rc == ADVFS_E_OK) {
+		p = pg.bsMCA[f->cell.cell].bsMR0;
+		map.bCnt = sizeof(map) + sizeof(advfs_extent_rec_t);
+		memcpy(p, &map, sizeof(map));
+		hdr.type = ADVFS_BMTR_FS_STAT;
+		hdr.bCnt = sizeof(none);
+		hdr.version = 0;
+		memcpy(p + ATTR_OFF, &hdr, sizeof(hdr));
+		rc = cell_write(ck, &f->cell, &pg);
+	}
+	if (rc == ADVFS_E_OK) {
+		f->mc = pg.bsMCA[f->cell.cell];
+		f->attr = a;
+		f->has_attr = true;
+	}
+	done(ck, rc, "writing the attributes");
+}
+
 static void
 check_attr(struct ck *ck, advfs_file_t *f, struct tagst *t)
 {
@@ -3116,6 +3183,7 @@ check_file(struct ck *ck, uint32_t num)
 		}
 	}
 
+	check_attr_rec(ck, &f);
 	check_attr(ck, &f, t);
 	t->no_target = !symlink_ok(&f);
 	t->has_attr = f.has_attr;
