@@ -222,6 +222,15 @@ struct v5_dio_begin {
 	struct v5_dio		*dio;	/* until all of it is on its way */
 };
 
+static bool v5_accept_blks(struct v5_sb *vs, uint64_t need)
+{
+	if (atomic64_add_return(need, &vs->accepted) + v5_floor(vs) <=
+	    (uint64_t)atomic64_read(&vs->free))
+		return true;
+	atomic64_sub(need, &vs->accepted);
+	return false;
+}
+
 static int v5_accept_dio(struct inode *inode, struct v5_dio_begin *b, uint64_t len)
 {
 	struct v5_sb *vs = V5_SB(inode->i_sb);
@@ -236,9 +245,7 @@ static int v5_accept_dio(struct inode *inode, struct v5_dio_begin *b, uint64_t l
 		d->iocb = b->iocb;
 		d->acc = 0;
 	}
-	if (atomic64_add_return(need, &vs->accepted) + v5_floor(vs) >
-	    (uint64_t)atomic64_read(&vs->free)) {
-		atomic64_sub(need, &vs->accepted);
+	if (!v5_accept_blks(vs, need)) {
 		if (!b->dio)
 			kfree(d);
 		return -ENOSPC;
@@ -1735,6 +1742,64 @@ static int v5_fill_range(struct inode *inode, loff_t pos, loff_t end)
 	return 0;
 }
 
+/* Can all volumes make zeros without writing them? */
+static bool v5_fast_zeros(struct v5_sb *vs)
+{
+	const int idx = srcu_read_lock(&vs->vol_srcu);
+	bool all = true;
+	uint32_t vd;
+
+	for (vd = 1; vd <= ADVFS5_MAX_VD && all; vd++) {
+		const struct v5_vol *vol = READ_ONCE(vs->vol[vd]);
+
+		all = !vol || bdev_write_zeroes_unmap_sectors(vol->bdev);
+	}
+	srcu_read_unlock(&vs->vol_srcu, idx);
+	return all;
+}
+
+/* Unwritten blocks of the range get zeros on the disk, and are written ones then. All of
+ * it has blocks. With the inode lock and invalidate_lock, which the caller has since
+ * v5_punch(), nobody has other data for them, and they stay where they are. */
+static int v5_write_zeros(struct inode *inode, loff_t pos, loff_t end)
+{
+	struct v5_sb *vs = V5_SB(inode->i_sb);
+	const uint32_t bits = vs->blk_bits;
+	uint64_t off = pos >> bits, last = (uint64_t)(end - 1) >> bits;
+	struct block_device *bdev;
+	struct advfs5_extent x;
+	/* To take the mark away can divide pieces, see ACC_FILE. Each time it is one change
+	 * of the map, however long the piece is. */
+	const uint64_t need = ACC_FILE + ACC_PIECE;
+	int err = 0;
+
+	for (; !err && off <= last; off = x.off + x.len) {
+		err = advfs_v5_lookup(inode->i_sb, &V5_I(inode)->map, off, &x);
+		if (err)
+			break;
+		if (WARN_ON_ONCE(!x.vd))
+			return -EIO;
+		x.blk += off - x.off;
+		x.len = min(x.off + x.len, last + 1) - off;
+		x.off = off;
+		if (!x.unwritten)
+			continue;
+		bdev = v5_bdev(vs, x.vd);
+		if (!bdev)
+			return -EIO;
+		if (!v5_accept_blks(vs, need))
+			return -ENOSPC;
+		err = blkdev_issue_zeroout(bdev, x.blk << (bits - SECTOR_SHIFT),
+		    x.len << (bits - SECTOR_SHIFT), GFP_NOFS,
+		    BLKDEV_ZERO_KILLABLE);
+		if (!err)
+			err = v5_written(inode, x.off << bits, x.len << bits,
+			    false);
+		atomic64_sub(need, &vs->accepted);
+	}
+	return err;
+}
+
 /* Can the range be taken out of the file, or put into it? */
 static int v5_may_shift(struct inode *inode, int mode, loff_t pos, loff_t len)
 {
@@ -1756,6 +1821,7 @@ static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
 {
 	const int shift = mode & (FALLOC_FL_COLLAPSE_RANGE |
 	    FALLOC_FL_INSERT_RANGE);
+	const bool zeros = mode & FALLOC_FL_WRITE_ZEROES;
 	struct inode *inode = file_inode(file);
 	struct address_space *mapping = inode->i_mapping;
 	const loff_t end = pos + len;
@@ -1763,7 +1829,10 @@ static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
 
 	if (!S_ISREG(inode->i_mode) || mode & ~(FALLOC_FL_KEEP_SIZE |
 	    FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE |
-	    FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE))
+	    FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE |
+	    FALLOC_FL_WRITE_ZEROES))
+		return -EOPNOTSUPP;
+	if (zeros && !v5_fast_zeros(V5_SB(inode->i_sb)))
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
@@ -1793,6 +1862,20 @@ static int v5_fallocate_once(struct file *file, int mode, loff_t pos,
 		filemap_invalidate_lock(mapping);
 		err = v5_punch(inode, pos, end, mode & FALLOC_FL_ZERO_RANGE);
 		filemap_invalidate_unlock(mapping);
+	}
+	if (zeros) {
+		filemap_invalidate_lock(mapping);
+		err = v5_punch(inode, pos, end, true);
+		/* The file gets longer while the blocks are unwritten, so nothing has to
+		 * be cleared for that */
+		if (!err)
+			err = v5_fill_range(inode, pos, end);
+		if (!err && end > i_size_read(inode))
+			err = v5_set_size(inode, end);
+		if (!err)
+			err = v5_write_zeros(inode, pos, end);
+		filemap_invalidate_unlock(mapping);
+		goto out;
 	}
 	if (!err && !(mode & FALLOC_FL_PUNCH_HOLE))
 		err = v5_fill_range(inode, pos, end);
