@@ -7,9 +7,14 @@
  * into the buffers.
  *
  * What a transaction needs in memory is in a slot. Who finds none waits, before it
- * has any lock of transactions. Then txn_sem is taken: for writing by a transaction
- * that has to be alone, which all are for now. A thread never starts a transaction
- * while it has another one, or it would wait for itself.
+ * has any lock of transactions. Then txn_sem is taken: for reading by transactions
+ * that can run side by side, and for writing by one that has to be alone. A thread
+ * never starts a transaction while it has another one, or it would wait for itself.
+ *
+ * Side by side, a transaction owns the parts of blocks that it changes, see txn_own().
+ * What nearly all of them change is nobody's: space, quotas and counts are booked at
+ * the end, one transaction after the other with commit_lock. If one fails for any
+ * reason, it is made again alone, so nobody gets an error because of a neighbour.
  *
  * Readers take no lock of the transaction. They hold the lock of a map while
  * they look something up in it, and the lock of the buffer while they copy a cell
@@ -45,6 +50,13 @@
 
 /* A transaction corrects so many bits for blocks that it has not changed */
 #define MAX_WRONG	8U
+
+/* A slot keeps so many copies of blocks */
+#define KEEP_BLKS	8U
+
+/* Side by side only while so many blocks are free for each slot, without the
+ * reserve */
+#define BESIDE_ROOM	64U
 
 /* After so many deadlocks a transaction runs alone */
 #define MAX_TRIES	4
@@ -117,6 +129,7 @@ struct v5_txn {
 						 * so of blocks that have parts of
 						 * them only its own parts count */
 	bool			owns;		/* has parts_only at its beginning */
+	bool			beside;		/* others have transactions too */
 	bool			ending;		/* what is shared is changed now */
 	struct ww_acquire_ctx	ctx;
 	uint32_t		nr_held;
@@ -132,6 +145,7 @@ struct v5_txn {
 	struct advfs_log5_change c[TXN_BLKS];
 	uint8_t			**data;		/* of c, and spare ones. The last one
 						 * is for something else. */
+	uint8_t			*own[TXN_BLKS + 1];	/* data, if it is not alone */
 	uint32_t		nr_shared;	/* They have a place in c at the
 						 * end, so they count now */
 	uint32_t		nr_seen;
@@ -183,7 +197,7 @@ static DEFINE_WW_CLASS(v5_own_class);
 
 static unsigned int txn_test;
 module_param(txn_test, uint, 0644);
-MODULE_PARM_DESC(txn_test, "Version 5, for tests: transactions change only what they own (1), and often start again (2), or wait where others can change what looks free (4)");
+MODULE_PARM_DESC(txn_test, "Version 5, for tests: all transactions change only what they own (1), and often start again (2), or all run alone (3), or they wait where others can change what looks free (4)");
 
 /* Blocks of an area that were freed, but are still needed by the log */
 struct v5_busy {
@@ -224,12 +238,21 @@ static int txn_find(const struct v5_txn *t, uint32_t vd, uint64_t blk)
 	return -1;
 }
 
-/* Takes over the reference */
+/* Takes over the reference. NULL without memory. */
 static void *txn_add(struct v5_txn *t, struct buffer_head *bh, uint32_t vd,
     bool fresh)
 {
 	struct advfs_log5_change *c = &t->c[t->nr];
 
+	/* Then it runs alone, for which there always is memory */
+	if (!t->data[t->nr])
+		t->data[t->nr] = kvmalloc(V5_SB(t->sb)->blk_size, GFP_NOFS |
+		    __GFP_NORETRY | __GFP_NOWARN);
+	if (!t->data[t->nr]) {
+		brelse(bh);
+		advfs_v5_txn_fail(t, -ENOMEM);
+		return NULL;
+	}
 	c->bh = bh;
 	c->vd = vd;
 	c->fresh = fresh;
@@ -271,6 +294,16 @@ static bool txn_full(struct v5_txn *t)
 	WARN_ONCE(1, "a transaction needs more than %u blocks", TXN_BLKS);
 	advfs_v5_txn_fail(t, -EIO);
 	return true;
+}
+
+/* There is nothing to change after all, so nothing gets into the log */
+int advfs_v5_txn_nothing(struct v5_txn *t)
+{
+	WARN_ON_ONCE(t->nr_map || t->nr_take || t->nr_free || t->set);
+	t->nr_part = 0;
+	while (t->nr)
+		txn_drop(t, t->nr - 1);
+	return t->err;
 }
 
 /* Block i of the transaction, which must be what the caller looks for */
@@ -331,9 +364,11 @@ static void *txn_get(struct v5_txn *t, uint64_t addr,
 		return NULL;
 	}
 	data = txn_add(t, bh, advfs5_addr_vd(addr), false);
-	/* Only the end of a transaction changes the buffer, and what the log
-	 * does to the header does not matter */
-	memcpy(data, bh->b_data, V5_SB(t->sb)->blk_size);
+	/* Only the end of a transaction changes the buffer. If that can be another one
+	 * now, it does not change what this one owns. What the log does to the header
+	 * does not matter. */
+	if (data)
+		data_race(memcpy(data, bh->b_data, V5_SB(t->sb)->blk_size));
 	return data;
 }
 
@@ -438,7 +473,8 @@ void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
 	}
 	data = txn_add(t, bh, vd, false);
 	/* See txn_get() */
-	memcpy(data, bh->b_data, V5_SB(t->sb)->blk_size);
+	if (data)
+		data_race(memcpy(data, bh->b_data, V5_SB(t->sb)->blk_size));
 	return data;
 }
 
@@ -538,7 +574,7 @@ static bool txn_own(struct v5_txn *t, void *p, uint32_t len, enum own how)
 			if (!ww_mutex_trylock(lock, &t->ctx))
 				return false;
 		} else {
-			err = READ_ONCE(txn_test) > 1 &&
+			err = READ_ONCE(txn_test) == 2 &&
 			    !get_random_u32_below(8) ? -EDEADLK :
 			    ww_mutex_lock(lock, &t->ctx);
 			if (err) {
@@ -609,8 +645,8 @@ static void txn_join_parts(struct v5_txn *t)
 			if (t->part[k].bh == bh)
 				memcpy(scratch + t->part[k].off, t->data[i] +
 				    t->part[k].off, t->part[k].len);
-		/* This is only for tests now, and all have been alone */
-		if (memcmp(scratch + head, t->data[i] + head, size - head)) {
+		if (!t->beside && memcmp(scratch + head, t->data[i] + head,
+		    size - head)) {
 			WARN_ONCE(1, "a transaction has changed what it does not own");
 			advfs_v5_txn_fail(t, -EIO);
 		}
@@ -638,12 +674,12 @@ static void busy_idle(struct v5_vol *vol, uint64_t area)
 
 /* Blocks that are free on the disk, but not before the log says so, or not any more
  * when a transaction ends */
-static void busy_add(struct v5_vol *vol, uint32_t blk_size, uint64_t blk,
+static void busy_change(struct v5_vol *vol, uint32_t blk_size, uint64_t blk,
     uint32_t count, bool add)
 {
 	const uint32_t bits = advfs5_group_blks(blk_size);
 
-	mutex_lock(&vol->busy_lock);
+	lockdep_assert_held(&vol->busy_lock);
 	while (count) {
 		struct v5_busy *b;
 		uint32_t first, n;
@@ -672,7 +708,36 @@ static void busy_add(struct v5_vol *vol, uint32_t blk_size, uint64_t blk,
 		blk += n;
 		count -= n;
 	}
+}
+
+static void busy_add(struct v5_vol *vol, uint32_t blk_size, uint64_t blk,
+    uint32_t count, bool add)
+{
+	mutex_lock(&vol->busy_lock);
+	busy_change(vol, blk_size, blk, count, add);
 	mutex_unlock(&vol->busy_lock);
+}
+
+/* The same for blocks of one area that somebody has found with this bitmap. Meanwhile
+ * they can have got busy, or in use: that is in the bitmap before the marks go away.
+ * False if they are not free any more. */
+static bool busy_take(struct v5_vol *vol, uint32_t blk_size, uint64_t blk,
+    uint32_t count, const void *map)
+{
+	const struct v5_busy *b;
+	uint32_t first;
+	bool ok;
+
+	mutex_lock(&vol->busy_lock);
+	b = xa_load(&vol->busy, div_u64_rem(blk, advfs5_group_blks(blk_size),
+	    &first));
+	ok = data_race(advfs5_bits_next(map, blk_size, first, true)) >=
+	    first + count && (!b || find_next_bit(b->bits, first + count,
+	    first) >= first + count);
+	if (ok)
+		busy_change(vol, blk_size, blk, count, true);
+	mutex_unlock(&vol->busy_lock);
+	return ok;
 }
 
 /* The log does not need these blocks any more */
@@ -864,12 +929,13 @@ static const void *area_map(struct v5_txn *t, struct v5_vol *vol,
 		return NULL;
 	mutex_lock(&vol->busy_lock);
 	b = xa_load(&vol->busy, area);
-	if (b && b->nr) {
+	/* Others can change the bitmap */
+	if ((b && b->nr) || t->beside) {
 		void *scratch = t->data[TXN_BLKS];
 		uint64_t *w = after_hdr(scratch);
 
-		memcpy(scratch, map, vs->blk_size);
-		n = advfs5_group_blks(vs->blk_size) / 64;
+		data_race(memcpy(scratch, map, vs->blk_size));
+		n = b ? advfs5_group_blks(vs->blk_size) / 64 : 0;
 		for (i = 0; i < n; i++)
 			w[i] |= ADVFS_W64(busy_word(b, i));
 		map = scratch;
@@ -936,7 +1002,7 @@ static uint32_t area_longest(struct v5_txn *t, struct v5_vol *vol,
 	if (!a)
 		return 0;
 	a = (const void *)a + sizeof(advfs5_blk_t);
-	longest = ADVFS_R32(a[k].longest);
+	longest = data_race(ADVFS_R32(a[k].longest));
 	brelse(bh);
 	return longest;
 }
@@ -973,12 +1039,21 @@ static void count_free(struct v5_sb *vs, struct v5_vol *vol, int64_t n)
 	atomic64_add(n, &vol->free);
 }
 
-/* From now on nobody else can have these blocks. False after an error. */
+/* From now on nobody else can have these blocks. False after an error, or without one if
+ * somebody was faster. */
 static bool space_take(struct v5_txn *t, struct v5_vol *vol, uint64_t blk,
     uint32_t len, bool tree)
 {
 	struct v5_sb *vs = V5_SB(t->sb);
 	struct txn_take *last = t->nr_take ? &t->take[t->nr_take - 1] : NULL;
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_BITMAP,
+		.file = ADVFS5_FIXED_FILE(vol->vd, ADVFS5_FIXED_BITMAP),
+		.pos = div_u64(blk, advfs5_group_blks(vs->blk_size)),
+	};
+	struct buffer_head *bh;
+	const void *map;
+	bool ok;
 
 	if (last && (last->vd != vol->vd || last->tree != tree ||
 	    last->blk + last->count != blk))
@@ -989,13 +1064,27 @@ static bool space_take(struct v5_txn *t, struct v5_vol *vol, uint64_t blk,
 	}
 	if (space_share(t, vol->vd, blk, len))
 		return false;
-	busy_add(vol, vs->blk_size, blk, len, true);
+	map = advfs_v5_txn_peek(t, &vol->bitmap, &owner, &bh);
+	if (!map)
+		return false;
+	ok = busy_take(vol, vs->blk_size, blk, len, map);
+	brelse(bh);
+	if (!ok)
+		return false;
 	count_free(vs, vol, -(int64_t)len);
 	if (last)
 		last->count += len;
 	else
 		t->take[t->nr_take++] = (struct txn_take){ .vd = vol->vd,
 			.blk = blk, .count = len, .tree = tree };
+	/* Together with others this must not use what only the one that is alone may
+	 * have, see vol_room() */
+	if (t->beside && ((uint64_t)atomic64_read(&vs->free) <
+	    advfs_v5_reserved(vs) || (uint64_t)atomic64_read(&vol->free) <
+	    vol->reserve)) {
+		advfs_v5_txn_fail(t, -ENOSPC);
+		return false;
+	}
 	return true;
 }
 
@@ -1027,9 +1116,10 @@ static bool space_untake(struct v5_txn *t, struct v5_vol *vol, uint64_t blk)
 	return true;
 }
 
-/* One run on this volume. 0 without an error if there is none. */
+/* One run on this volume. 0 without an error if there is none. lost is set if others
+ * have got it. */
 static uint32_t find_on(struct v5_txn *t, uint32_t vd, uint64_t goal,
-    const struct find *f, int64_t room, uint64_t *blk)
+    const struct find *f, int64_t room, uint64_t *blk, bool *lost)
 {
 	struct v5_sb *vs = V5_SB(t->sb);
 	const uint32_t bits = advfs5_group_blks(vs->blk_size);
@@ -1042,7 +1132,9 @@ static uint32_t find_on(struct v5_txn *t, uint32_t vd, uint64_t goal,
 	want = min_t(int64_t, min(f->want + f->more, bits), room);
 	look = clamp(f->look, want, bits);
 	if (any)
-		goal = vol->next_blk < vol->nblk ? vol->next_blk : 0;
+		goal = READ_ONCE(vol->next_blk);
+	if (goal >= vol->nblk)
+		goal = 0;
 	areas = DIV_ROUND_UP_ULL(vol->nblk, bits);
 	start = div_u64_rem(goal, bits, &from);
 	area = start;
@@ -1099,10 +1191,12 @@ static uint32_t find_on(struct v5_txn *t, uint32_t vd, uint64_t goal,
 		txn_corrupt(t, "the bitmap says it is free", vd, *blk);
 		return 0;
 	}
-	if (!space_take(t, vol, *blk, len, f->tree))
+	if (!space_take(t, vol, *blk, len, f->tree)) {
+		*lost = !t->err;
 		return 0;
+	}
 	if (any)
-		vol->next_blk = *blk + len;
+		WRITE_ONCE(vol->next_blk, *blk + len);
 	return len;
 }
 
@@ -1118,6 +1212,7 @@ static uint32_t find_run(struct v5_txn *t, uint32_t *vd, uint64_t goal,
 	const uint32_t first = *vd ? *vd : 1;
 	uint32_t pass, i, len;
 	int64_t room;
+	bool lost;
 
 	if (t->err)
 		return 0;
@@ -1131,8 +1226,11 @@ static uint32_t find_run(struct v5_txn *t, uint32_t *vd, uint64_t goal,
 
 			if (here <= 0)
 				continue;
-			len = find_on(t, v, i ? 0 : goal, f, min(room, here),
-			    blk);
+			do {
+				lost = false;
+				len = find_on(t, v, i ? 0 : goal, f, min(room,
+				    here), blk, &lost);
+			} while (lost);
 			if (len)
 				*vd = v;
 			if (len || t->err)
@@ -1159,6 +1257,11 @@ void advfs_v5_txn_keep_reserve(struct v5_txn *t)
 void advfs_v5_txn_use_limits(struct v5_txn *t)
 {
 	t->limits = true;
+}
+
+bool advfs_v5_txn_beside(const struct v5_txn *t)
+{
+	return t->beside;
 }
 
 bool advfs_v5_txn_limits(const struct v5_txn *t)
@@ -1271,7 +1374,8 @@ void *advfs_v5_init_blk(struct v5_txn *t, uint64_t addr,
 		return NULL;
 	}
 	data = txn_add(t, bh, vd, true);
-	advfs5_blk_init(data, vs->blk_size, vs->uuid, addr, owner);
+	if (data)
+		advfs5_blk_init(data, vs->blk_size, vs->uuid, addr, owner);
 	return data;
 }
 
@@ -1323,7 +1427,8 @@ int advfs_v5_free(struct v5_txn *t, uint32_t vd, uint64_t blk, uint32_t len,
 	if (!advfs_v5_has_blks(V5_SB(t->sb), &x))
 		return txn_corrupt(t, "it cannot be a block of a file", vd,
 		    blk);
-	vol->next_blk = min(vol->next_blk, blk);
+	if (blk < READ_ONCE(vol->next_blk))
+		WRITE_ONCE(vol->next_blk, blk);
 	for (i = 0; meta && i < len; i++) {
 		k = txn_find(t, vd, blk + i);
 		if (k < 0)
@@ -1480,7 +1585,8 @@ static bool find_room(struct v5_txn *t, struct v5_map *map,
 		blk = advfs_v5_txn_peek(t, map, owner, &bh);
 		if (!blk)
 			return false;
-		bit = advfs5_bits_next(blk, vs->blk_size, bit, false);
+		bit = data_race(advfs5_bits_next(blk, vs->blk_size, bit,
+		    false));
 		brelse(bh);
 		*pos = owner->pos + bit;
 		if (bit < bits)
@@ -2512,9 +2618,15 @@ static void slot_put(struct v5_txn *t)
 	up(&s->unused);
 }
 
-/* NULL if the filesystem is read-only. With parts, the transaction works as if others
- * could have one too, and waits for a lock that it did not get the last time. */
-static struct v5_txn *txn_begin(struct super_block *sb, bool parts,
+enum txn_how {
+	TXN_ALONE,
+	TXN_SPLIT,	/* alone, but as if others could have a transaction too */
+	TXN_BESIDE,
+};
+
+/* NULL if the filesystem is read-only. If it owns parts, it first waits for a lock that
+ * it did not get the last time. */
+static struct v5_txn *txn_begin(struct super_block *sb, enum txn_how how,
     struct ww_mutex *wait)
 {
 	struct v5_slots *s = READ_ONCE(V5_SB(sb)->slots);
@@ -2527,13 +2639,22 @@ static struct v5_txn *txn_begin(struct super_block *sb, bool parts,
 	/* Freeing memory can need a transaction to delete a file */
 	nofs = memalloc_nofs_save();
 	t = slot_get(s);
-	down_write(&V5_SB(sb)->txn_sem);
+	t->beside = how == TXN_BESIDE;
+	if (t->beside)
+		down_read(&V5_SB(sb)->txn_sem);
+	else
+		down_write(&V5_SB(sb)->txn_sem);
 	t->nofs = nofs;
-	t->data = s->data;
 	t->err = 0;
+	t->data = t->beside ? t->own : s->data;
+	if (!t->data[TXN_BLKS])
+		t->data[TXN_BLKS] = kvmalloc(V5_SB(sb)->blk_size, GFP_NOFS |
+		    __GFP_NORETRY | __GFP_NOWARN);
+	if (!t->data[TXN_BLKS])
+		t->err = -ENOMEM;
 	t->nr = t->nr_free = t->nr_map = t->nr_shared = t->nr_take = 0;
 	t->nr_wish = t->nr_part = t->nr_room = t->nr_seen = 0;
-	t->parts_only = t->owns = parts;
+	t->parts_only = t->owns = how != TXN_ALONE;
 	t->ending = false;
 	t->nr_held = 0;
 	t->wait = NULL;
@@ -2554,7 +2675,7 @@ static struct v5_txn *txn_begin(struct super_block *sb, bool parts,
 	 * waited while a remount failed */
 	if (V5_SB(sb)->stopped || V5_SB(sb)->slots != s)
 		t->err = -EROFS;
-	if (parts)
+	if (t->owns)
 		ww_acquire_init(&t->ctx, &v5_own_class);
 	if (wait && !t->err) {
 		if (ww_mutex_lock(wait, &t->ctx)) {
@@ -2587,6 +2708,8 @@ static int txn_copy_fixed(struct v5_txn *t)
 			return advfs_v5_txn_fail(t, -EIO);
 		get_bh(vol->fixed_copy);
 		copy = txn_add(t, vol->fixed_copy, vd, false);
+		if (!copy)
+			return t->err;
 		memcpy(copy, t->data[i], vs->blk_size);
 		copy->addr = ADVFS_W64(advfs5_addr(vd, vol->meta_copy));
 	}
@@ -2688,6 +2811,8 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 	for (i = 0; i < t->nr_map && !t->err; i++)
 		if (WARN_ON_ONCE(!t->map[i].done))
 			advfs_v5_txn_fail(t, -EIO);
+	/* From here on one after the other */
+	mutex_lock(&vs->commit_lock);
 	if (!t->err) {
 		txn_join_parts(t);
 		t->ending = true;
@@ -2713,6 +2838,7 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 				map_install(&t->map[i]);
 			up_write(&t->map[i].map->sem);
 		}
+		mutex_unlock(&vs->commit_lock);
 		if (err)
 			advfs_v5_txn_fail(t, err);
 		else
@@ -2721,8 +2847,14 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 			*t->size = t->new_size;
 		if (!err && done)
 			done(arg);
+	} else {
+		mutex_unlock(&vs->commit_lock);
 	}
 	err = t->err;
+	for (i = 0; t->beside && i < t->nr_wish; i++) {
+		atomic64_sub(t->wish[i].told_files, &t->wish[i].q->wish_files);
+		atomic64_sub(t->wish[i].told_blks, &t->wish[i].q->wish_blks);
+	}
 	if (err)
 		txn_undo_cells(t);
 	txn_end_takes(t);
@@ -2740,8 +2872,15 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 		ww_mutex_unlock(t->held[--t->nr_held]);
 	if (t->owns)
 		ww_acquire_fini(&t->ctx);
+	for (i = KEEP_BLKS; i < TXN_BLKS && t->own[i]; i++) {
+		kvfree(t->own[i]);
+		t->own[i] = NULL;
+	}
 	i = t->nofs;
-	up_write(&vs->txn_sem);
+	if (t->beside)
+		up_read(&vs->txn_sem);
+	else
+		up_write(&vs->txn_sem);
 	slot_put(t);
 	memalloc_nofs_restore(i);
 	return err;
@@ -2842,7 +2981,7 @@ static int txn_grow(struct super_block *sb, uint32_t cells, struct v5_set *set,
 {
 	struct advfs5_cell_owner owner = {};
 	/* What is used below can change until then, if a volume is removed */
-	struct v5_txn *t = txn_begin(sb, false, NULL);
+	struct v5_txn *t = txn_begin(sb, TXN_ALONE, NULL);
 
 	if (!t)
 		return -EROFS;
@@ -2884,7 +3023,7 @@ int advfs_v5_trim_area(struct super_block *sb, struct v5_vol *vol, uint64_t area
 
 	/* Whoever finds no free blocks because of this waits for it */
 	mutex_lock(&vs->trim_lock);
-	t = txn_begin(sb, false, NULL);
+	t = txn_begin(sb, TXN_ALONE, NULL);
 	if (!t) {
 		mutex_unlock(&vs->trim_lock);
 		return -EROFS;
@@ -2937,21 +3076,37 @@ int advfs_v5_trim_area(struct super_block *sb, struct v5_vol *vol, uint64_t area
 	return err;
 }
 
+static enum txn_how begin_how(const struct v5_sb *vs, bool beside)
+{
+	const struct v5_slots *s = READ_ONCE(vs->slots);
+	const unsigned int test = READ_ONCE(txn_test);
+
+	if (test == 3 || !s)
+		return TXN_ALONE;
+	/* Near the reserve it has to be exact how much there is */
+	if (beside && (uint64_t)atomic64_read(&vs->free) >
+	    advfs_v5_reserved(vs) + (uint64_t)s->nr * BESIDE_ROOM)
+		return TXN_BESIDE;
+	return test ? TXN_SPLIT : TXN_ALONE;
+}
+
 /*
  * Run fn in a transaction, and commit it if fn returns 0 and nothing else has
  * failed. fn can run more than once, each time from the start. done, if it is not
- * NULL, runs when it has worked and before any other transaction, and changes what
- * is in memory.
+ * NULL, runs when it has worked and before any other transaction can have what this
+ * one owns, and changes what is in memory. With beside, others can have transactions
+ * meanwhile. Then fn first gets the cells of all files that it works with, and only
+ * looks at what belongs to them.
  */
 int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
-    advfs_v5_done_fn done, void *arg, struct inode **dir)
+    advfs_v5_done_fn done, void *arg, bool beside, struct inode **dir)
 {
 	struct v5_sb *vs = V5_SB(sb);
 	struct v5_set *set;
 	struct v5_quota *quota;
 	struct v5_txn *t;
 	bool keep, again, waited = false, held = false;
-	bool parts = READ_ONCE(txn_test);
+	enum txn_how how = begin_how(vs, beside);
 	struct ww_mutex *wait = NULL;
 	unsigned int tries = 0;
 	unsigned int trims;
@@ -2966,7 +3121,7 @@ int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
 			break;
 		}
 		trims = READ_ONCE(vs->trims);
-		t = txn_begin(sb, parts, wait);
+		t = txn_begin(sb, how, wait);
 		if (!t) {
 			err = -EROFS;
 			break;
@@ -2986,9 +3141,9 @@ int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
 		err = txn_end(t, err, done, arg);
 		/* What it needs can belong to others, or be too much. So only one that
 		 * is alone fails. */
-		if (err && parts) {
+		if (err && how != TXN_ALONE) {
 			if (err != -EDEADLK || ++tries > MAX_TRIES) {
-				parts = false;
+				how = TXN_ALONE;
 				wait = NULL;
 			}
 			continue;
@@ -3024,7 +3179,15 @@ int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
 {
 	struct inode *dir;
 
-	return advfs_v5_run_dir(sb, fn, done, arg, &dir);
+	return advfs_v5_run_dir(sb, fn, done, arg, false, &dir);
+}
+
+int advfs_v5_run_beside(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg)
+{
+	struct inode *dir;
+
+	return advfs_v5_run_dir(sb, fn, done, arg, true, &dir);
 }
 
 /* The device can be made read-only after this, so nothing may be left for later */
@@ -3060,12 +3223,15 @@ int advfs_v5_go_on(struct super_block *sb)
 
 static void slots_free(struct v5_slots *s)
 {
-	uint32_t i;
+	uint32_t i, k;
 
 	if (!s)
 		return;
 	for (i = 0; i <= TXN_BLKS; i++)
 		kvfree(s->data[i]);
+	for (i = 0; i < s->nr; i++)
+		for (k = 0; k <= TXN_BLKS; k++)
+			kvfree(s->txn[i].own[k]);
 	for (i = 0; s->own && i < 1U << OWN_BITS; i++)
 		ww_mutex_destroy(&s->own[i]);
 	kvfree(s->own);

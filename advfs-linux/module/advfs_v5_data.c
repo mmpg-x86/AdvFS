@@ -437,7 +437,7 @@ int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
 	int err;
 
 	do {
-		err = advfs_v5_run_dir(sb, fn, done, arg, &dir);
+		err = advfs_v5_run_dir(sb, fn, done, arg, false, &dir);
 	} while (err == -ENOSPC && v5_flush_accepted(sb, &tries));
 	if (!dir || (err != -ENOSPC && err != -EDQUOT))
 		return err;
@@ -485,6 +485,9 @@ static int fill_txn(struct v5_txn *t, void *arg)
 	int64_t blks;
 	int err;
 
+	/* From now on the map is not changed by others */
+	if (!advfs_v5_txn_file(t, inode))
+		return -EIO;
 	if (a->off) {
 		err = advfs_v5_lookup(sb, &vi->map, a->off - 1, &x);
 		if (err)
@@ -499,7 +502,7 @@ static int fill_txn(struct v5_txn *t, void *arg)
 	a->blks = inode->i_blocks >> (V5_SB(sb)->blk_bits - SECTOR_SHIFT);
 	a->end = 0;
 	if (hole.vd)
-		return 0;	/* somebody was faster */
+		return advfs_v5_txn_nothing(t);	/* somebody was faster */
 	hole.len -= a->off - hole.off;
 	want = min3(a->len, hole.len, room);
 	if (!want)
@@ -571,7 +574,7 @@ static int v5_fill_hole(struct inode *inode, loff_t pos, loff_t len, bool grows)
 	    size >> bits >= vi->ahead_end))
 		a.ahead = min_t(loff_t, size, AHEAD_MOST) >> bits;
 	for (;;) {
-		err = advfs_v5_run(inode->i_sb, fill_txn, fill_done, &a);
+		err = advfs_v5_run_beside(inode->i_sb, fill_txn, fill_done, &a);
 		/* As much as the limits of its user and group allow */
 		if (err != -EDQUOT || (!a.ahead && a.len == 1))
 			break;
@@ -734,6 +737,8 @@ static int written_txn(struct v5_txn *t, void *arg)
 	advfs5_file_t *f;
 	int err;
 
+	if (!advfs_v5_txn_file(t, inode))
+		return -EIO;
 	for (; pos < a->end && !advfs_v5_txn_half_full(t); pos = x.off +
 	    x.len) {
 		/* What the file had before this transaction: the pieces that it
@@ -762,7 +767,7 @@ static int written_txn(struct v5_txn *t, void *arg)
 	if (pos >= a->end && size > a->disk_size)
 		a->disk_size = size;
 	else if (!m)
-		return 0;
+		return advfs_v5_txn_nothing(t);
 	if (m)
 		blks = advfs_v5_map_done(m, 0);
 	f = advfs_v5_txn_file(t, inode);
@@ -794,7 +799,8 @@ static int v5_written(struct inode *inode, loff_t pos, uint64_t len,
 	if (!len)
 		return 0;
 	do {
-		err = advfs_v5_run(inode->i_sb, written_txn, written_done, &a);
+		err = advfs_v5_run_beside(inode->i_sb, written_txn,
+		    written_done, &a);
 		a.off = a.next;
 		cond_resched();
 	} while (!err && a.off < a.end);

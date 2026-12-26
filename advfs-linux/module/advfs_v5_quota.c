@@ -197,7 +197,19 @@ void advfs_v5_quota_book(struct v5_txn *t, const struct v5_wish *w)
 	change_use(t, w->q, w->id, w->files, w->blks);
 }
 
-/* Would it be over a limit with these too? */
+/* Tell the others what this transaction adds */
+static void tell_wish(struct v5_wish *w)
+{
+	const int64_t files = max(w->files, 0), blks = max(w->blks, 0);
+
+	atomic64_add(files - w->told_files, &w->q->wish_files);
+	atomic64_add(blks - w->told_blks, &w->q->wish_blks);
+	w->told_files = files;
+	w->told_blks = blks;
+}
+
+/* Do these, which are in w already, go over a limit? What others add meanwhile can be
+ * for this id, and what they free does not count yet. */
 static bool over_limit(struct v5_txn *t, const struct v5_wish *w, int64_t files,
     int64_t blks)
 {
@@ -205,12 +217,19 @@ static bool over_limit(struct v5_txn *t, const struct v5_wish *w, int64_t files,
 	advfs5_quota_t e;
 	int err;
 
+	int64_t f = w->files - files, b = w->blks - blks;
+
+	if (advfs_v5_txn_beside(t)) {
+		f += atomic64_read(&w->q->wish_files) - w->told_files;
+		b += atomic64_read(&w->q->wish_blks) - w->told_blks;
+	}
+
 	err = read_entry(advfs_v5_txn_sb(t), w->q, w->id, &e);
 	if (err) {
 		advfs_v5_txn_fail(t, err);
 		return false;
 	}
-	advfs5_quota_charge(&e, w->id, w->blks, w->files, now, &w->q->grace);
+	advfs5_quota_charge(&e, w->id, b, f, now, &w->q->grace);
 	return advfs5_quota_charge(&e, w->id, blks, files, now,
 	    &w->q->grace) == ADVFS5_QUOTA_OVER;
 }
@@ -239,11 +258,13 @@ static int charge_id(struct v5_txn *t, struct v5_quota *q, uint32_t id,
 	w = advfs_v5_txn_wish(t, q, id);
 	if (!w)
 		return -EIO;
+	w->files += files;
+	w->blks += blks;
+	if (advfs_v5_txn_beside(t))
+		tell_wish(w);
 	if (advfs_v5_txn_limits(t) && over_limit(t, w, files, blks) &&
 	    !capable(CAP_SYS_RESOURCE))
 		return advfs_v5_txn_fail(t, -EDQUOT);
-	w->files += files;
-	w->blks += blks;
 	return advfs_v5_txn_err(t);
 }
 

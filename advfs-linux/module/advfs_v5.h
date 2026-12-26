@@ -114,12 +114,16 @@ struct v5_quota {
 	uint32_t		reuse;
 	struct v5_map		map;
 	struct advfs5_quota_grace grace;
+	/* What transactions that run now add, for all ids together */
+	atomic64_t		wish_files, wish_blks;
 };
 
 /* What a transaction adds to the use of an id */
 struct v5_wish {
 	struct v5_quota		*q;
 	int64_t			files, blks;
+	int64_t			told_files, told_blks;	/* to the others, see
+							 * v5_quota */
 	uint32_t		id;
 };
 
@@ -202,8 +206,8 @@ struct v5_sb {
 	atomic64_t		free;		/* blocks */
 
 	struct rw_semaphore	txn_sem;	/* For writing: nobody else has a
-						 * transaction. All do that for
-						 * now. */
+						 * transaction */
+	struct mutex		commit_lock;	/* one transaction at a time ends */
 	struct v5_slots		*slots;		/* of transactions, NULL if it is
 						 * read-only */
 	struct v5_slots		*old_slots;	/* the same after a try to get
@@ -366,6 +370,8 @@ int advfs_v5_trim_area(struct super_block *sb, struct v5_vol *vol, uint64_t area
     uint64_t *done);
 int advfs_v5_run(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg);
+int advfs_v5_run_beside(struct super_block *sb, advfs_v5_txn_fn fn,
+    advfs_v5_done_fn done, void *arg);
 int advfs_v5_txn_init(struct super_block *sb);
 /* Everything gets to its place, and transactions fail until advfs_v5_go_on() */
 int advfs_v5_stop(struct super_block *sb);
@@ -381,6 +387,7 @@ void advfs_v5_txn_exit(struct v5_sb *vs);
 void advfs_v5_txn_keep_reserve(struct v5_txn *t);
 void advfs_v5_txn_use_limits(struct v5_txn *t);
 bool advfs_v5_txn_limits(const struct v5_txn *t);
+bool advfs_v5_txn_beside(const struct v5_txn *t);
 void advfs_v5_txn_grow_quota(struct v5_txn *t, struct v5_quota *q,
     uint64_t pos);
 uint32_t advfs_v5_alloc(struct v5_txn *t, uint32_t *vd, uint64_t goal,
@@ -405,6 +412,7 @@ bool advfs_v5_txn_own_free(struct v5_txn *t, void *p, uint32_t len);
 void advfs_v5_txn_not_free(struct v5_txn *t);
 bool advfs_v5_txn_own_rest(struct v5_txn *t, void *p, uint32_t len);
 bool advfs_v5_txn_alone(struct v5_txn *t);
+int advfs_v5_txn_nothing(struct v5_txn *t);
 struct v5_wish *advfs_v5_txn_wish(struct v5_txn *t, struct v5_quota *q,
     uint32_t id);
 void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
@@ -558,7 +566,7 @@ void advfs_v5_flush_data(struct super_block *sb);
 /* The same. After no space or a limit, *dir is the folder whose new index was the
  * reason, or NULL. */
 int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
-    advfs_v5_done_fn done, void *arg, struct inode **dir);
+    advfs_v5_done_fn done, void *arg, bool beside, struct inode **dir);
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg);
 void advfs_v5_forget_ahead(struct inode *inode);
