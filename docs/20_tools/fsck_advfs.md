@@ -310,6 +310,15 @@ program does not know.  It has a mark that says what such a program may do:
   with 8 and writes nothing.
 - Change the file too, and keep the record.  The file is checked as usual.
 
+A fileset can also have a mark that this program does not know.  Then every mode
+prints `[ERR]  fileset <n>: it has something that is not known here`, ends with
+the same `NOT KNOWN` line, exits with 8 and writes nothing to the volume.  The
+files of the fileset are not looked at, because even the list of files can mean
+something else.  Other filesets are still checked.
+
+If a file or a fileset is not understood in this way, cells that nothing seems
+to lead to are not reported.  They can belong to that file or fileset.
+
 With any mark, what looks wrong can be right because of such a record.  So no
 run frees leaks or corrects anything that follows from the records.  The reason
 it prints is `there are records that this program does not know, and what looks
