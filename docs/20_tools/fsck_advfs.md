@@ -1185,8 +1185,9 @@ there is no repair.
 
 The message can also end with `, and so has another one with the same blocks`.
 Either of the two files can have the right map, so neither is written, and
-`fsck_advfs` exits with 4, also with `-y`.  Save the files with `-S`.  It cannot
-copy the contents of these two.
+`fsck_advfs` exits with 4, also with `-y`.  Save the files with `-S`.  It
+[copies both](#a-damaged-header-of-an-extent-map), but the contents of a copy
+can be wrong.
 
 `-p` repairs an extent map only if also all of this is true:
 
@@ -1858,6 +1859,28 @@ For those see [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 - A file with a size that is not possible is reported.  The other files are
   still copied.
 
+### A damaged header of an extent map
+
+This is for volumes up to version 4 that are not of Tru64 UNIX.  If the header
+of the extent map record of a file or directory is damaged, but the map behind
+it makes sense, `-S` copies what the map leads to.  Nothing is changed on the
+volume.
+
+Nothing proves that the blocks of a regular file are not those of another file.
+So the file is reported, which gives exit status 4:
+
+```
+"<name>" (tag <n>): the header of its extent map is damaged, so it can have the contents of another file: only you can read the copy, and it has no extended attributes and flags (it had mode <mode>, owner <uid> and group <gid>)
+```
+
+The copy belongs to the user who runs `-S` and has mode 0600.  It does not get
+the extended attributes, ACLs and flags of the original.  Look at the contents,
+then set mode, owner and group by hand.
+
+A directory is copied only if its `.` names itself.  It gets its attributes as
+usual, and is reported with `the header of its extent map is damaged: names can
+be missing`.
+
 ### Areas that no file has
 
 For a volume that is not of Tru64 UNIX, the check can find areas that are
@@ -1935,6 +1958,8 @@ Some messages about single files:
 | `the file is lost, and so is its name` | A tag in use leads to no file, and no name of it was found. |
 | `another name of a directory that is copied already` | The directory is copied once. |
 | `not complete: the file <why>` | The map of the file is damaged. |
+| `the header of its extent map is damaged, so it can have the contents of another file: ...` | See [above](#a-damaged-header-of-an-extent-map). |
+| `the header of its extent map is damaged: names can be missing` | The same for a directory. |
 | `not complete: its extent map leaves out a part, and pages of the copy can be wrong` | A file lacks an mcell, or, on Tru64 UNIX, has blocks that another file has too. |
 | `its extent map leaves out a part: names can be missing` | The same for a directory. |
 | `<n> pages could not be read` | They are holes in the copy. |

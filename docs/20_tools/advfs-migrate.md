@@ -223,6 +223,14 @@ wrong usage.
   `"#<tag>" (tag <n>): its name is lost, the copy is in lost+found`.  What is
   in such a folder keeps its name and has no message of its own.
 
+On a volume of the Linux module, the header of the extent map record of a file
+can be damaged while the map behind it makes sense.  Then the file is copied,
+but it can have the contents of another file.  The copy of a regular file
+belongs to the user who runs the tool and has mode 0600, without the extended
+attributes and flags of the original.  The message shows the old mode, owner
+and group, and the status is 4.  A directory is copied as usual, and can lack
+names.  See [fsck_advfs](fsck_advfs.md#a-damaged-header-of-an-extent-map).
+
 Run the tool as root.  Without root, owners are not set, and what needs their
 rights is left out.  This is counted as a problem, so the status is not 0.
 
@@ -286,6 +294,10 @@ After the copy the tool reads both sides and compares:
 - device numbers,
 - extended attributes, both ways.  `security.` attributes other than
   `security.capability` that only the copy has are ignored.
+
+For a file whose extent map has a damaged header, it says `the header of its
+extent map is damaged on the volume`.  This counts as a thing that cannot be
+compared.  The attributes of such a regular file are not compared.
 
 It does not compare change times or file flags.  A part that is a hole on one
 side must read as zeros on the other.  If the copy has fewer holes, that is a
