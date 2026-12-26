@@ -1498,6 +1498,31 @@ volume_missing(struct ck *ck)
 	return 0;
 }
 
+/* The uuid of the domain from a good domain root on a volume other than 1.  All
+ * volumes have the same, or they are not mounted together. */
+static bool
+other_uuid(struct ck *ck, const advfs_domain_id_t *id, advfs_uuid_t *uuid)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_domain_root_t dr;
+	const advfs_volume_t *v;
+	uint32_t i;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		v = &ck->dom->vol[i];
+		if (v->vd == 1 || advfs_dom_read(ck->dom, v->vd,
+		    MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
+			continue;
+		memcpy(&dr, buf, sizeof(dr));
+		if (advfs_domain_root_validate(&dr) != ADVFS_E_OK ||
+		    memcmp(&dr.domain_id, id, sizeof(*id)) != 0)
+			continue;
+		memcpy(uuid, &dr.domain_uuid, sizeof(*uuid));
+		return true;
+	}
+	return false;
+}
+
 /*
  * The first volumes of the port did not have a domain root, and no kernel
  * module mounts them without one.  All that it needs is in other places.
@@ -1507,15 +1532,14 @@ volume_missing(struct ck *ck)
 static bool
 root_make(struct ck *ck, uint8_t *buf, advfs_domain_root_t *dr)
 {
-	uint8_t other[ADVFS_PGSZ];
 	advfs_bmt_page_t pg;
 	advfs_vol_member_t vm;
 	const advfs_domain_attr_t *da = NULL;
 	const advfs_volume_t *w;
 	advfs_domain_id_t id;
-	advfs_domain_root_t dr2;
+	advfs_uuid_t uuid;
 	uint32_t crc, i, n = 0;
-	bool uuid = false;
+	bool known;
 
 	if (advfs_rsv_read(ck->dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK)
 		da = advfs_rec_find(&pg.bsMCA[ADVFS_RBMT_ATTR_CELL],
@@ -1546,17 +1570,8 @@ root_make(struct ck *ck, uint8_t *buf, advfs_domain_root_t *dr)
 			return false;
 		}
 	}
-	/* All volumes have the same uuid, or they are not mounted together */
-	for (i = 0; da != NULL && i < ck->dom->nvol && !uuid; i++) {
-		w = &ck->dom->vol[i];
-		if (w->vd == 1 || advfs_dom_read(ck->dom, w->vd,
-		    MSFS_FAKE_SB_BLK, other) != ADVFS_E_OK)
-			continue;
-		memcpy(&dr2, other, sizeof(dr2));
-		uuid = advfs_domain_root_validate(&dr2) == ADVFS_E_OK &&
-		    memcmp(&dr2.domain_id, &id, sizeof(id)) == 0;
-	}
-	if (da != NULL && !uuid && ck->dom->nvol > 1) {
+	known = da != NULL && other_uuid(ck, &id, &uuid);
+	if (da != NULL && !known && ck->dom->nvol > 1) {
 		(void)prob(ck, NOFIX, "the domain root is missing, and no "
 		    "other volume has a good one");
 		ck->res->fatal = true;
@@ -1585,9 +1600,8 @@ root_make(struct ck *ck, uint8_t *buf, advfs_domain_root_t *dr)
 	dr->rbmt_blk = ADVFS_W32(MSFS_RESERVED_BLKS);
 
 	/* Without others any uuid will do, but not another one each time */
-	if (uuid) {
-		memcpy(&dr->domain_uuid, &dr2.domain_uuid,
-		    sizeof(dr->domain_uuid));
+	if (known) {
+		memcpy(&dr->domain_uuid, &uuid, sizeof(uuid));
 	} else {
 		crc = ADVFS_W32(advfs_crc32c(&id, sizeof(id)));
 		memcpy(&dr->domain_uuid, &id, sizeof(id));
@@ -1607,6 +1621,7 @@ check_super(struct ck *ck)
 	const advfs_volume_t *v = advfs_dom_vol(ck->dom, 1), *w;
 	advfs_domain_root_t dr;
 	advfs_vol_member_t vm;
+	advfs_uuid_t uuid;
 	uint32_t magic, i, members = 0, vds, cnt;
 	bool changed = false, bad = false, kept = false, agree = false;
 	int rc;
@@ -1704,6 +1719,16 @@ check_super(struct ck *ck)
 		    "of the domain was not given");
 		ck->res->missing_vol = true;
 		return;
+	}
+
+	/* Of a damaged root any part can be wrong, and that of another volume
+	 * is good */
+	if (rc != ADVFS_E_OK && other_uuid(ck, &dr.domain_id, &uuid) &&
+	    memcmp(&uuid, &dr.domain_uuid, sizeof(uuid)) != 0 &&
+	    prob(ck, SAFE, "domain root: the UUID is not that of the other "
+	    "volumes")) {
+		memcpy(&dr.domain_uuid, &uuid, sizeof(uuid));
+		bad = true;
 	}
 
 	/* The member table ends at the magic number at the latest */
@@ -1813,9 +1838,14 @@ check_roots(struct ck *ck)
 		return;
 	for (i = 0; i < ck->dom->nvol; i++) {
 		v = &ck->dom->vol[i];
-		if (v->vd == 1 || !advfs_vol_member(ck->dom, v,
-		    &dr.domain_id) || advfs_dom_read(ck->dom, v->vd,
-		    MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
+		if (v->vd == 1)
+			continue;
+		if (advfs_dom_read(ck->dom, v->vd, MSFS_FAKE_SB_BLK, buf) !=
+		    ADVFS_E_OK) {
+			io_error(ck, v->vd, "superblock at", MSFS_FAKE_SB_BLK);
+			continue;
+		}
+		if (!advfs_vol_member(ck->dom, v, &dr.domain_id))
 			continue;
 		memcpy(&dr2, buf, sizeof(dr2));
 		valid = advfs_domain_root_validate(&dr2) == ADVFS_E_OK;

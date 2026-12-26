@@ -20,6 +20,7 @@
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_log.h"
 #include "advfs/ods_validate.h"
+#include "advfs_check.h"
 #include "advfs_dom.h"
 #include "advfs_jrnl.h"
 #include "advfs_props.h"
@@ -323,6 +324,51 @@ open_dom(advfs_dom_t *dom, const char *name)
 	return advfs_dom_open(dom, paths, 1, ADVFS_DOM_RW);
 }
 
+static advfs_io_ops_t good_io;
+
+/* A disk whose superblock cannot be read */
+static int
+no_super(void *ctx, uint64_t off, void *buf, size_t len)
+{
+	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
+
+	if (off < sb + ADVFS_PGSZ && sb < off + len)
+		return ADVFS_E_IO;
+	return good_io.read(ctx, off, buf, len);
+}
+
+/* The superblock of the second volume cannot be read any more */
+static void
+check_unread(const char *name, const char *name2)
+{
+	char path[2][64];
+	char *const paths[] = { path[0], path[1] };
+	advfs_check_opt_t opt;
+	advfs_check_res_t res;
+	advfs_dom_t dom;
+	FILE *f = tmpfile();
+	size_t n;
+
+	snprintf(path[0], sizeof(path[0]), "%s/%s", dir, name);
+	snprintf(path[1], sizeof(path[1]), "%s/%s", dir, name2);
+	CHECK(f != NULL);
+	if (f == NULL)
+		return;
+	CHECK(advfs_dom_open(&dom, paths, 2, 0) == ADVFS_E_OK);
+	good_io = dom.vol[1].io;
+	dom.vol[1].io.read = no_super;
+	memset(&opt, 0, sizeof(opt));
+	opt.out = f;
+	advfs_check(&dom, &opt, &res);
+	advfs_dom_close(&dom);
+	rewind(f);
+	n = fread(out, 1, sizeof(out) - 1U, f);
+	out[n] = 0;
+	fclose(f);
+	CHECK(res.nio > 0);
+	CHECK(strstr(out, "volume 2: read error, superblock") != NULL);
+}
+
 /* Make name, a copy of the volume from, volume 2 of the same domain or of
  * another one */
 static int
@@ -566,6 +612,27 @@ test_no_root(void)
 			CHECK(sh("cmp u.img w.img && cmp w2.img w3.img") == 0);
 		}
 	}
+
+	/* The uuid of volume 1 is damaged.  The good one of volume 2 stays. */
+	CHECK(sh("cp v.img u.img && cp u2.img w2.img") == 0);
+	/* This byte of a random UUID is never an X */
+	snprintf(cmd, sizeof(cmd), "printf X | dd of=u.img bs=1 seek=%zu "
+	    "conv=notrunc", MSFS_FAKE_SB_BLK * (size_t)ADVFS_PGSZ +
+	    offsetof(advfs_domain_root_t, domain_uuid) + 6U);
+	CHECK(sh(cmd) == 0);
+	CHECK(fsck("-n u.img w2.img") == 4);
+	CHECK(strstr(out, "the UUID is not that of the other volumes") !=
+	    NULL);
+	CHECK(fsck("-y u.img w2.img") == 1);
+	CHECK(fsck("-n u.img w2.img") == 0);
+	/* The superblock is at block 16 */
+	CHECK(sh("cmp -i 131072 -n 8192 u2.img w2.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(dom.vol[0].io.read(dom.vol[0].io.ctx,
+	    (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ, &dr, sizeof(dr)) == 0);
+	CHECK(memcmp(&dr, &old, sizeof(dr)) == 0);
+	advfs_dom_close(&dom);
+	check_unread("u.img", "w2.img");
 
 	/* Only the magic number and the entry of volume 2 are lost.  The number
 	 * of volumes in the root is still right. */
