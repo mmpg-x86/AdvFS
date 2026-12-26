@@ -91,6 +91,10 @@ typedef struct advfs5_view {
 	uint32_t	 again_bits;	/* 1 << this many of them */
 	uint64_t	 newest;	/* number of a segment in the blocks
 					 * that were read */
+	uint64_t	 spare[8];	/* addresses of the first blocks that
+					 * were read with a spare field that is
+					 * not zero */
+	uint32_t	 nspare;
 	advfs5_seen_t	*seen;		/* gets what is read, or NULL */
 	char		 why[200];	/* what was wrong, after an error */
 } advfs5_view_t;

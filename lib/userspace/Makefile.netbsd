@@ -10,7 +10,7 @@ SRCS=	advfs_io_posix.c advfs_dom.c advfs_jrnl.c advfs_check.c advfs_salvage.c ad
 	advfs5_hdrs.c advfs5_vol.c advfs5_jrnl.c \
 	advfs5_fs.c advfs5_check.c advfs5_file.c advfs5_fix.c \
 	advfs5_lost.c \
-	advfs5_metadump.c
+	advfs5_metadump.c advfs5_spare.c
 
 INCS=	include/advfs_io_posix.h include/advfs_dom.h include/advfs_jrnl.h include/advfs_check.h include/advfs_salvage.h include/advfs_props.h \
 	include/advfs_vdump.h include/advfs_t64.h \
@@ -20,7 +20,7 @@ INCS=	include/advfs_io_posix.h include/advfs_dom.h include/advfs_jrnl.h include/
 	include/advfs5_jrnl.h include/advfs5_fs.h include/advfs5_check.h \
 	include/advfs5_file.h include/advfs5_fix.h \
 	include/advfs5_lost.h \
-	include/advfs5_metadump.h
+	include/advfs5_metadump.h include/advfs5_spare.h
 
 INCSDIR= /usr/include/advfs
 

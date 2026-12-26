@@ -23,6 +23,7 @@
 #include "advfs5_check.h"
 #include "advfs5_fs.h"
 #include "advfs5_space.h"
+#include "advfs5_spare.h"
 #include "advfs_dom.h"
 
 #define MAX_LINES	1000U	/* more errors are only counted */
@@ -186,6 +187,17 @@ note(struct check *ck, const char *fmt, ...)
 
 	va_start(ap, fmt);
 	say(ck, "", fmt, ap);
+	va_end(ap);
+}
+
+/* Not an error */
+static void
+remark(struct check *ck, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	say(ck, "[NOTE]", fmt, ap);
 	va_end(ap);
 }
 
@@ -3865,6 +3877,50 @@ check_log(struct check *ck)
 		ck->rc = ADVFS_E_IO;
 }
 
+/* Fields that nobody uses yet, which a newer program can have used.  The module
+ * does not look at them. */
+static void
+check_spares(struct check *ck, const advfs5_dev_t *dev, uint32_t ndev)
+{
+	const uint32_t max = sizeof(ck->fs.spare) / sizeof(ck->fs.spare[0]);
+	struct advfs5_log_geo geo = ck->fs.jrnl.geo;
+	struct advfs5_log_anchor a;
+	uint8_t sector[512];
+	bool any = ck->fs.nspare > 0;
+	advfs5_hdr_t h;
+	uint32_t i;
+	int n;
+
+	for (i = 0; i < ndev; i++) {
+		h = *dev[i].h;
+		if (advfs5_hdr_spares(&h, false)) {
+			remark(ck, "volume %u: spare fields of the header are "
+			    "not zero", dev[i].vd);
+			any = true;
+		}
+	}
+	for (n = 0; n < 2 && ck->fs.jrnl.state == ADVFS5_LOG_OK; n++) {
+		if (advfs5_vol_pread(ck->fs.vol[1], (ADVFS_R64(
+		    ck->fs.vol[1]->h->log_blk) << ck->fs.vol[1]->blk_bits) +
+		    advfs5_log_anchor_off(&geo, n), sector, sizeof(sector)) !=
+		    0 || advfs5_log_anchor_check(sector, &geo, n, &a) !=
+		    ADVFS5_LOG_OK || !advfs5_anchor_spares((void *)sector,
+		    false))
+			continue;
+		remark(ck, "log: spare fields of anchor %c are not zero",
+		    "AB"[n]);
+		any = true;
+	}
+	for (i = 0; i < ck->fs.nspare; i++)
+		remark(ck, "volume %u, block %" PRIu64 ": spare fields are not "
+		    "zero%s", advfs5_addr_vd(ck->fs.spare[i]),
+		    advfs5_addr_blk(ck->fs.spare[i]), i + 1U == max ?
+		    ", and there can be more like it" : "");
+	if (any)
+		note(ck, "That is no damage: a newer program can have written "
+		    "them.");
+}
+
 static bool
 seen_new(advfs5_seen_t *seen, const advfs5_view_t *fs, uint32_t vd)
 {
@@ -3974,6 +4030,7 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 	ck->fs.seen = seen;
 	if (ck->rc == ADVFS_E_OK)
 		check_all(ck, fixed);
+	check_spares(ck, dev, ndev);
 	if (no_log && ck->rc == ADVFS_E_OK)
 		ck->rc = ADVFS_E_IO;
 	/* No block may get to its place before the log has it */

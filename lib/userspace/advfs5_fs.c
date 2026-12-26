@@ -15,6 +15,7 @@
 
 #include "advfs5_fs.h"
 #include "advfs5_index.h"
+#include "advfs5_spare.h"
 
 static int
 bad(advfs5_view_t *fs, const char *fmt, ...)
@@ -92,6 +93,21 @@ advfs5_fs_raw(advfs5_view_t *fs, uint32_t vd, uint64_t blk, void *buf)
 	return rc;
 }
 
+/* This good block was read, and it can be not for the first time */
+static void
+see_spares(advfs5_view_t *fs, uint64_t addr, void *buf)
+{
+	uint32_t i;
+
+	if (fs->nspare == sizeof(fs->spare) / sizeof(fs->spare[0]) ||
+	    !advfs5_blk_spares(buf, fs->blk_size, false))
+		return;
+	for (i = 0; i < fs->nspare; i++)
+		if (fs->spare[i] == addr)
+			return;
+	fs->spare[fs->nspare++] = addr;
+}
+
 int
 advfs5_fs_meta(advfs5_view_t *fs, uint64_t addr,
     const struct advfs5_blk_owner *owner, void *buf)
@@ -113,6 +129,7 @@ advfs5_fs_meta(advfs5_view_t *fs, uint64_t addr,
 		    advfs5_blk_strstate(state));
 	if (ADVFS_R64(((advfs5_blk_t *)buf)->seq) > fs->newest)
 		fs->newest = ADVFS_R64(((advfs5_blk_t *)buf)->seq);
+	see_spares(fs, addr, buf);
 	return ADVFS_E_OK;
 }
 

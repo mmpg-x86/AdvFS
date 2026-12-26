@@ -2499,25 +2499,30 @@ spares(void)
 	const uint32_t cell = 2U * (uint32_t)sizeof(advfs5_cell_t);
 	const uint32_t end = bs - (uint32_t)sizeof(advfs5_blk_t) - 8U;
 	uint8_t *mem = calloc(1, (size_t)(64U + NEW_BLKS + 1U) * bs);
-	const struct { uint64_t blk; uint32_t off; } at[] = {
-		{ new + B_TREE, 36 },		/* in its header */
-		{ new + B_TREE, end },
-		{ new + B_LEAF, end },
-		{ files + 1U, 20U * 16U + 12U },
-		{ files + 1U, 12 },
-		{ root, 4 },
-		{ summary, 5 },
-		{ summary, end },
-		{ summary + 1U, end },
-		{ bitmap + nblk / advfs5_group_blks(bs), end },
-		{ cells + 2U, 33 },
-		{ cells + 2U, cell + 34U },
-		{ cells + 2U, cell + 40U + 8U + 130U },	/* of the file */
-		{ cells + 1U, ADVFS5_FIXED_VOLUME * 496U + 40U + 8U + 30U },
-		{ cells + 1U, ADVFS5_FIXED_FS * 496U + 40U + 8U + 90U },
-		{ cells + 1U, 7U * 496U + 100U },
+	/* Some are fields, and fsck tells of them */
+	const struct { uint64_t blk; uint32_t off; bool field; } at[] = {
+		{ new + B_TREE, 36, true },	/* in its header */
+		{ new + B_TREE, end, false },
+		{ new + B_LEAF, end, false },
+		{ files + 1U, 20U * 16U + 12U, true },
+		{ files + 1U, 12, true },
+		{ root, 4, true },
+		{ summary, 5, true },
+		{ summary, end, false },
+		{ summary + 1U, end, false },
+		{ bitmap + nblk / advfs5_group_blks(bs), end, false },
+		{ cells + 2U, 33, true },
+		{ cells + 2U, cell + 34U, true },
+		{ cells + 2U, cell + 40U + 8U + 130U, true },	/* the file */
+		{ cells + 1U, ADVFS5_FIXED_VOLUME * 496U + 40U + 8U + 30U,
+		    true },
+		{ cells + 1U, ADVFS5_FIXED_FS * 496U + 40U + 8U + 90U, true },
+		{ cells + 1U, 7U * 496U + 100U, false },
 	};
+	const off_t log = (off_t)(ADVFS_R64(hdr.log_blk) * bs);
+	char text[80];
 	advfs5_hdr_t h = hdr;
+	advfs5_anchor_t a;
 	uint32_t i;
 
 	CHECK(mem != NULL);
@@ -2526,10 +2531,36 @@ spares(void)
 	keep(mem, false);
 	for (i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
 		spare_text(__LINE__, at[i].blk, at[i].off);
+		(void)run(FSCK_PATH, "-n", "");
+		snprintf(text, sizeof(text), "[NOTE] volume 1, block %" PRIu64
+		    ": spare fields", at[i].blk);
+		CHECK((strstr(out, text) != NULL) == at[i].field);
+		CHECK((strstr(out, "[NOTE]") != NULL) == at[i].field);
+		CHECK((strstr(out, "That is no damage") != NULL) ==
+		    at[i].field);
+		/* That is nothing to repair.  In the summary the text is longer
+		 * than the field. */
+		if (at[i].field && at[i].blk != summary) {
+			FSCK("-n", 0, "\nCLEAN\n");
+			FSCK("-y", 0, "\nCLEAN\n");
+			CHECK(has(path, "S3cr", 4));
+		}
 		keep(mem, true);
 	}
+	CHECK(pread(fd, &a, sizeof(a), log) == (ssize_t)sizeof(a));
+	a.spare2[5] = 1;
+	a.crc32c = ADVFS_W32(advfs5_crc32c(&a, offsetof(advfs5_anchor_t,
+	    crc32c)));
+	CHECK(pwrite(fd, &a, sizeof(a), log) == (ssize_t)sizeof(a));
+	FSCK("-n", 0, "[NOTE] log: spare fields of anchor A are not zero\n");
+	a.spare2[5] = 0;
+	a.crc32c = ADVFS_W32(advfs5_crc32c(&a, offsetof(advfs5_anchor_t,
+	    crc32c)));
+	CHECK(pwrite(fd, &a, sizeof(a), log) == (ssize_t)sizeof(a));
 	memcpy(h.spare3 + 8, "S3cr", 4);
 	put_hdrs(&h, true);
+	FSCK("-n", 0, "[NOTE] volume 1: spare fields of the header are not "
+	    "zero\n");
 	spare_text(__LINE__, root, 4);
 	put_hdrs(&hdr, true);
 	keep(mem, true);
