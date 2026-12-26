@@ -2807,6 +2807,83 @@ make_empty(advfs_dom_t *dom, uint32_t cell, uint32_t tag, uint32_t mtime)
 	return rc | advfs_sbm_modify(dom, 1, BLK + tag, 1, false);
 }
 
+/* Entries in the root directory get another sequence number */
+static int
+make_older(advfs_dom_t *dom, const char *const names[], uint32_t n)
+{
+	const uint32_t seq = ADVFS_W32(ADVFS_TD_IN_USE | 2U);
+	uint8_t page[ADVFS_PGSZ];
+	advfs_dirent_t de;
+	uint32_t off, i;
+	int rc;
+
+	rc = advfs_dom_read(dom, 1, ROOT, page);
+	for (off = 0; advfs_dirent_decode(page, off, &de) == 1;
+	    off += de.size) {
+		for (i = 0; i < n; i++) {
+			if (strcmp(de.name, names[i]) == 0)
+				memcpy(page + off + ADVFS_DIR_ENTRY_TAG_OFF(
+				    de.namelen) + 4U, &seq, sizeof(seq));
+		}
+	}
+	return rc | advfs_dom_write(dom, 1, ROOT, page);
+}
+
+/*
+ * Entries of older files.  Only one that can be nothing else than the name of
+ * the file of today is damaged.
+ */
+static void
+test_older(void)
+{
+	static const char *const names[] = { "older", "twolinks", "elsewhere",
+	    "moved", "damaged", "right", "sub" };
+	static const uint32_t tags[] = { 10, 11, 12, 13, 14, 10, 16 };
+	static const char *const inner[] = { "here" };
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== names of older files\n");
+	CHECK(sh("cp clean.img f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 3, "10\n", true);
+	nlink = 2;
+	rc |= add_file(&dom, 1, 11, S_IFREG | 0644U, 3, "11\n", true);
+	nlink = 1;
+	in_dir = 16;
+	rc |= add_file(&dom, 2, 12, S_IFREG | 0644U, 3, "12\n", true);
+	in_dir = ADVFS_TAG_ROOT;
+	/* Its name is in a directory that comes later */
+	rc |= add_file(&dom, 3, 13, S_IFREG | 0644U, 3, "13\n", true);
+	rc |= add_file(&dom, 4, 14, S_IFREG | 0644U, 3, "14\n", true);
+	nlink = 2;
+	rc |= add_file(&dom, 5, 16, S_IFDIR | 0755U, ADVFS_PGSZ, "", true);
+	rc |= make_dir(&dom, 16, 16);
+	nlink = 1;
+	in_dir = 0;
+	rc |= add_names_at(&dom, BLK + 16U, inner, &tags[3], 1);
+	rc |= add_names(&dom, names, tags, 7);
+	rc |= make_older(&dom, names, 5);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	/* The directory gets its trailer first: without that not all is known */
+	CHECK(fsck("-n f.img") == 4);
+	CHECK(fsck("-y f.img") == 1);
+	CHECK(strstr(out, "\"older\" is an older file") != NULL);
+	CHECK(strstr(out, "\"twolinks\" is an older file") != NULL);
+	CHECK(strstr(out, "\"elsewhere\" is an older file") != NULL);
+	CHECK(strstr(out, "\"moved\" is an older file") != NULL);
+	CHECK(strstr(out, "\"damaged\" has a wrong sequence number") != NULL);
+	CHECK(fsck("--strict f.img") == 0);
+	CHECK(fsck("-S s9 f.img") == 0);
+	CHECK(sh("cd s9 && cat right damaged sub/here lost+found/*") == 0);
+	CHECK(strcmp(out, "10\n14\n13\n11\n12\n") == 0);
+	CHECK(sh("ls s9") == 0);
+	CHECK(strcmp(out, "damaged\nlost+found\nright\nsub\n") == 0);
+}
+
 /*
  * Empty files and directories without a name.  A crash does not leave one with
  * links, so its name was lost, and it still has its owner, mode, times and
@@ -2817,12 +2894,10 @@ test_empty(void)
 {
 	static const char *const names[] = { "empty" };
 	static const uint32_t tags[] = { 10 };
-	uint8_t page[ADVFS_PGSZ];
 	advfs_props_t props;
-	advfs_dirent_t de;
 	advfs_dom_t dom;
 	advfs_file_t f;
-	uint32_t off, seq = ADVFS_W32(ADVFS_TD_IN_USE | 2U), i;
+	uint32_t i;
 	int rc;
 
 	printf("== empty files whose name is damaged\n");
@@ -2849,19 +2924,17 @@ test_empty(void)
 	rc |= make_empty(&dom, 5, 15, 1239);
 	rc |= add_names(&dom, names, tags, 1);
 	/* The sequence number in the entry of the first one */
-	rc |= advfs_dom_read(&dom, 1, ROOT, page);
-	for (off = 0; advfs_dirent_decode(page, off, &de) == 1; off += de.size)
-		if (de.tag.num == 10)
-			memcpy(page + off + ADVFS_DIR_ENTRY_TAG_OFF(5) + 4,
-			    &seq, sizeof(seq));
-	rc |= advfs_dom_write(&dom, 1, ROOT, page);
+	rc |= make_older(&dom, names, 1);
 	rc |= advfs_tag_relink(&dom, true);
 	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
 
 	CHECK(fsck("-n f.img") == 4);
 	CHECK(fsck("-y f.img") == 1);
-	CHECK(strstr(out, "file 10 has no name:") != NULL);
+	/* This is the only name of file 10, so it stays */
+	CHECK(strstr(out, "\"empty\" has a wrong sequence number for tag 10 "
+	    "(8002, the file has 8001): repairing") != NULL);
+	CHECK(strstr(out, "file 10 has no name") == NULL);
 	CHECK(strstr(out, "file 11 has no name:") != NULL);
 	CHECK(strstr(out, "directory 13 has no name:") != NULL);
 	CHECK(strstr(out, "file 14 was deleted while") != NULL);
@@ -2874,7 +2947,7 @@ test_empty(void)
 		if (rc != ADVFS_E_OK)
 			continue;
 		CHECK(f.attr.nlink == (i == 13 ? 2U : 1U));
-		CHECK(f.attr.dir.num > ADVFS_TAG_ROOT);
+		CHECK((f.attr.dir.num == ADVFS_TAG_ROOT) == (i == 10));
 		CHECK(f.attr.mode == (i == 10 ? S_IFREG | 0640U : i == 11 ?
 		    S_IFREG | 0604U : i == 15 ? S_IFREG | 0444U :
 		    S_IFDIR | 0710U));
@@ -3337,6 +3410,7 @@ main(void)
 		CHECK(sh("cmp c.img t.img") == 0);
 	}
 	test_empty();
+	test_older();
 	CHECK(sh("cp clean.img c.img") == 0);
 
 	printf("== a volume of Tru64\n");
