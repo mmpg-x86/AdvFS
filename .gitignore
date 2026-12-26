@@ -83,6 +83,9 @@ tests/fuzz/fuzz_old
 tests/fuzz/sweep_old
 tests/fuzz/old/
 tests/fuzz/old.log
+tests/fuzz/fuzz_copy
+tests/fuzz/sweep_copy
+tests/fuzz/copy.log
 tests/integration/test_full_pipeline
 tests/tru64-image/fsck_san
 tests/tru64-image/migrate_san

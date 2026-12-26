@@ -55,8 +55,18 @@ OLD_FLAGS = $(filter-out -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE,$(CFLAGS)) \
 OLD_DEPS = fuzz_old.c $(OLD_SRCS) ../../tools/fsck/main.c \
            $(wildcard ../../lib/*/include/*.h ../../include/advfs/*.h)
 CLANG    ?= clang
+# All calls that make or change something by name go through fuzz_copy.c
+COPY_COUNT ?= 60
+COPY_SRCS = migrate_main.c $(OLD_SRCS)
+COMMA     = ,
+COPY_WRAP = $(addprefix -Wl$(COMMA)--wrap=,openat openat64 open open64 mkdir \
+               mkdirat symlinkat linkat mkfifoat mknodat unlinkat fchownat \
+               fchmodat utimensat lsetxattr)
+COPY_DEPS = fuzz_copy.c migrate_main.c ../../tools/advfs-migrate/main.c \
+            $(OLD_DEPS)
 
-.PHONY: all check check-image check-old check-old-long histories clean
+.PHONY: all check check-image check-old check-old-long check-copy histories \
+	clean
 .DELETE_ON_ERROR:
 
 all: fuzz_fsck
@@ -134,8 +144,23 @@ fuzz_old: $(OLD_DEPS)
 	$(CLANG) $(filter-out -Werror,$(OLD_FLAGS)) -fsanitize=fuzzer \
 	    -o $@ fuzz_old.c $(OLD_SRCS)
 
+sweep_copy: $(COPY_DEPS)
+	$(CC) $(OLD_FLAGS) -DSWEEP -o $@ fuzz_copy.c $(COPY_SRCS) $(COPY_WRAP)
+
+# The same damage, but the files are copied to a directory in /dev/shm
+check-copy: sweep_copy $(OLD_DIR)/ready
+	seq 0 $$(($(OLD_N) - 1)) | ADVFS_FUZZ_IMAGES=$(OLD_DIR) xargs -P $(JOBS) \
+	    -I N ./sweep_copy N $(OLD_FIRST) 1 $(COPY_COUNT) 2>&1 | \
+	    grep -a 'failures\|, exit\|: wrong\|status\|Sanitizer\|runtime\|no test' | \
+	    tee copy.log
+	test $$(grep -ac ', 0 failures' copy.log) -eq $(OLD_N)
+
+fuzz_copy: $(COPY_DEPS)
+	$(CLANG) $(filter-out -Werror,$(OLD_FLAGS)) -fsanitize=fuzzer \
+	    -o $@ fuzz_copy.c $(COPY_SRCS) $(COPY_WRAP)
+
 # The unpacked volumes in $(OLD_DIR) stay
 clean:
 	rm -f hist5 fuzz_fsck fuzz_fsck.img fuzz_new.img fuzz_one.img
 	rm -f fuzz_two.1.img fuzz_two.2.img
-	rm -f fuzz_old sweep_old old.log
+	rm -f fuzz_old sweep_old old.log fuzz_copy sweep_copy copy.log

@@ -65,6 +65,7 @@ test: check-headers all
 fuzz: all
 	$(MAKE) -C tests/fuzz check
 	$(MAKE) -C tests/fuzz check-old-long
+	$(MAKE) -C tests/fuzz check-copy
 
 # Images in the layout of Tru64 UNIX, needs python3
 tru64:

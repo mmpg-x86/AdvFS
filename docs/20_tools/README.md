@@ -342,6 +342,13 @@ name, and nothing may write to a volume of Tru64 UNIX.  For each volume
 `check-old-long`, in about five minutes, from number `OLD_FIRST` (0) of a fixed
 list.
 
+**Copies** (`make -C tests/fuzz check-copy`), of the same volumes with the same
+damage, `COPY_COUNT` pieces (60).  `fsck_advfs -S` and `advfs-migrate` take
+turns to copy the files to a new folder in `/dev/shm`, or in `ADVFS_FUZZ_TMP`.
+The copy has to be the same as what can be read on the damaged volume, or the
+program has to say which files are not.  Nothing may be made outside of the
+folder.
+
 With `RUNS=1` the messages of the checker are printed.  The random part ends
 with lines like these:
 
