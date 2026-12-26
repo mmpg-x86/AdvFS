@@ -1,4 +1,4 @@
-# CLAUDE.md — ToolsAgent (tools/advfsdb/, tools/fsck/, tools/replay/)
+# CLAUDE.md — ToolsAgent (tools/advfsdb/, tools/fsck/, tools/advfs-replay/)
 
 ## Your Job
 Implement three tools:
@@ -65,7 +65,7 @@ Fuzz test: tests/fuzz/fuzz_replay — mutates journal records, verifies no crash
 ## Build
   make -C tools/advfsdb
   make -C tools/fsck
-  make -C tools/replay
+  make -C tools/advfs-replay
 All three must build on Debian host (standalone) AND on NetBSD VM.
 
 ## Do Not

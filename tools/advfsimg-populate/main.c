@@ -17,19 +17,17 @@
  *
  * Usage: advfsimg-populate <image>
  *
- * The image must have been created by mkfs_advfs.  It is opened read-write
- * and modified in-place.
+ * The image must be as mkfs_advfs has made it: one with files or errors is
+ * refused.  It is modified in-place.
  *
  * Layout (64m+ image):
  *   BMT pages 0-4 at blocks 48-52 (5 pages, 140 cells)
  *   Tagdir page 0 (1022 slots, plenty for ~120 tags)
- *   Root directory: 1 page at block 112 (~120 entries)
+ *   Root directory: 1 page, where mkfs put it (~120 entries)
  *   Data blocks at 128+ for file content
  *
- * For multi-page BMT, we update RBMT cell 4 to extend the BMT extent
- * from 1 page to TOTAL_BMT_PAGES pages.  The kernel reads BMT pages at
- * (bmt_blk + page_number), so pages 1-4 at blocks 49-52 are valid
- * since the mkfs-allocated BMT space (blocks 48-63) has room.
+ * mkfs gives the BMT more pages than that.  The blocks behind it are
+ * allocated but have no owner, so there is no need to change the bitmap.
  */
 
 #include <stdint.h>
@@ -46,6 +44,10 @@
 #include "advfs/ods_validate.h"
 #include "advfs/ods_endian.h"
 #include "advfs/advfs_errno.h"
+#include "advfs_check.h"
+#include "advfs_dom.h"
+#include "advfs_io_posix.h"
+#include "advfs_jrnl.h"
 
 /* Block number to byte offset (all blocks are in ADVFS page units) */
 #define BLK_OFF(blk)	((off_t)(blk) * (off_t)ADVFS_PGSZ)
@@ -72,16 +74,15 @@
 #define TOTAL_NEW_TAGS		(TAG_BULK_LAST - TAG_HELLO + 1U)
 
 /*
- * BMT geometry.  mkfs creates 1 BMT page at block 48 with 28 cells.
- * Cells 0 (fileset) and 1 (root dir) are used.  We need ~120 cells,
- * so we extend BMT to 5 pages (5 * 28 = 140 cells).
+ * BMT geometry.  mkfs creates 20 BMT pages from block 48 on, with 28 cells
+ * each.  Cells 0 (fileset) and 1 (root dir) are used.  We need ~120 cells,
+ * the first 5 pages (5 * 28 = 140 cells).
  */
 #define TOTAL_BMT_PAGES		5U
 #define BMT_BASE_BLK		48U	/* from mkfs layout */
 
-/* Data block assignments (all in the free area past block 128) */
+/* Data block assignments: behind the BMT, allocated but without owner */
 #define DATA_FIRST_BLK		128U
-#define DATA_BLK_ROOTDIR	112U	/* root dir page (from mkfs) */
 #define DATA_BLK_HELLO		(DATA_FIRST_BLK + 0U)
 #define DATA_BLK_README		(DATA_FIRST_BLK + 1U)
 #define DATA_BLK_NUMBERS	(DATA_FIRST_BLK + 2U)
@@ -96,6 +97,7 @@
 #define DATA_BLK_NESTED_FILE	(DATA_FIRST_BLK + 10U)
 /* Bulk files: 110 data blocks starting here */
 #define DATA_BLK_BULK_FIRST	(DATA_FIRST_BLK + 11U)
+#define DATA_END_BLK		(DATA_BLK_BULK_FIRST + TAG_BULK_COUNT)
 
 /* bfSetTag for files in the default fileset (tag 1, seqNo=0x8001) */
 #define FS_SET_TAG_NUM		1U
@@ -238,85 +240,95 @@ init_nil(advfs_mcell_t *mc)
 }
 
 /* ------------------------------------------------------------------ */
-/* Navigation: find BMT and tagdir blocks from RBMT                   */
+/* Navigation: where mkfs put the BMT and the directories              */
 /* ------------------------------------------------------------------ */
 
+/* The first extent of the file whose primary mcell is cell of BMT page blk */
 static int
-get_bmt_blk(int fd, uint32_t *out_blk)
+get_run(int fd, uint32_t blk, uint32_t cell, const char *what,
+    uint32_t *out_blk, uint32_t *out_pages)
 {
-	advfs_bmt_page_t         rbmt;
+	advfs_bmt_page_t          pg;
 	const advfs_extent_rec_t *xr;
 
-	if (read_blk(fd, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0)
+	if (read_blk(fd, blk, &pg, sizeof(pg)) != 0)
 		return -1;
+	if (advfs_bmt_page_validate(&pg) != ADVFS_E_OK) {
+		fprintf(stderr, "populate: block %u is not a valid BMT page\n",
+		    blk);
+		return -1;
+	}
 	xr = (const advfs_extent_rec_t *)(const void *)
-	    find_record(&rbmt.bsMCA[4], ADVFS_BSR_XTNTS);
-	if (xr == NULL || xr->firstXtnt.xCnt < 1U) {
-		fprintf(stderr,
-		    "populate: no BSR_XTNTS in RBMT cell 4 (BMT)\n");
+	    find_record(&pg.bsMCA[cell], ADVFS_BSR_XTNTS);
+	if (xr == NULL || xr->firstXtnt.xCnt != 2U ||
+	    xr->firstXtnt.bsXA[0].bfPage != 0 ||
+	    xr->firstXtnt.bsXA[0].vdBlk == ADVFS_XTNT_TERM ||
+	    xr->firstXtnt.bsXA[1].bfPage == 0) {
+		fprintf(stderr, "populate: %s has no extent\n", what);
 		return -1;
 	}
 	*out_blk = xr->firstXtnt.bsXA[0].vdBlk;
+	*out_pages = xr->firstXtnt.bsXA[1].bfPage;
 	return 0;
 }
 
-static int
-get_tagdir_blk(int fd, uint32_t *out_blk)
+/*
+ * Whether the volume is without errors and without files: names and mcells
+ * that are there would be overwritten.  The check also finds a root directory
+ * that has blocks of something else.
+ */
+static bool
+is_new(advfs_dom_t *dom)
 {
-	advfs_bmt_page_t         rbmt;
-	const advfs_extent_rec_t *xr;
+	advfs_check_opt_t opt = { stderr, false, false, false, false,
+	    NULL, NULL };
+	advfs_check_res_t res;
+	advfs_jrnl_t j;
+	bool clean;
+	int rc;
 
-	if (read_blk(fd, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0)
-		return -1;
-	xr = (const advfs_extent_rec_t *)(const void *)
-	    find_record(&rbmt.bsMCA[2], ADVFS_BSR_XTNTS);
-	if (xr == NULL || xr->firstXtnt.xCnt < 1U) {
-		fprintf(stderr,
-		    "populate: no BSR_XTNTS in RBMT cell 2 (tagdir)\n");
-		return -1;
-	}
-	*out_blk = xr->firstXtnt.bsXA[0].vdBlk;
-	return 0;
+	rc = advfs_jrnl_load(dom, &j, false);
+	/* Without a journal yet there is nothing to replay */
+	clean = rc == ADVFS_E_CORRUPT || (rc == ADVFS_E_OK && j.clean);
+	advfs_jrnl_free(&j);
+	advfs_check(dom, &opt, &res);
+	if (clean && !res.fatal && res.nerr == 0 && res.nleak == 0 &&
+	    res.nfiles == 0 && res.ndirs == 1 && res.nother == 0)
+		return true;
+	fprintf(stderr, "populate: this is not a new volume, nothing "
+	    "written\n");
+	return false;
 }
 
-/* ------------------------------------------------------------------ */
-/* Extend RBMT cell 4 to cover multiple BMT pages                     */
-/* ------------------------------------------------------------------ */
-
+/* Nothing is written if the layout is not that of a new volume */
 static int
-extend_bmt_extent(int fd, uint32_t total_pages)
+get_layout(int fd, uint32_t *bmt, uint32_t *tagdir, uint32_t *rootdir)
 {
-	advfs_bmt_page_t  rbmt;
-	advfs_extent_rec_t *xr;
+	uint32_t nbmt, ntag, nroot, npgs;
+	off_t    sz = lseek(fd, 0, SEEK_END);
 
-	if (read_blk(fd, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0)
+	if (get_run(fd, MSFS_RESERVED_BLKS, 4, "the BMT", bmt, &nbmt) != 0 ||
+	    get_run(fd, MSFS_RESERVED_BLKS, 2, "the tag directory", tagdir,
+	    &ntag) != 0)
 		return -1;
-
-	xr = (advfs_extent_rec_t *)(void *)
-	    find_record(&rbmt.bsMCA[4], ADVFS_BSR_XTNTS);
-	if (xr == NULL) {
-		fprintf(stderr,
-		    "populate: RBMT cell 4 BSR_XTNTS not found\n");
-		return -1;
-	}
-
-	/* Extend: bfPage terminator from 1 to total_pages */
-	xr->firstXtnt.bsXA[1].bfPage = total_pages;
-
-	if (write_blk(fd, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0)
-		return -1;
-
-	/* Read-back validate */
-	if (read_blk(fd, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0)
-		return -1;
-	if (advfs_bmt_page_validate(&rbmt) != ADVFS_E_OK) {
-		fprintf(stderr,
-		    "populate: RBMT validate failed after BMT extend\n");
+	if (*bmt != BMT_BASE_BLK || nbmt <= TOTAL_BMT_PAGES ||
+	    nbmt > DATA_FIRST_BLK - BMT_BASE_BLK) {
+		fprintf(stderr, "populate: the BMT is not where mkfs puts "
+		    "it\n");
 		return -1;
 	}
-	fprintf(stderr,
-	    "populate: RBMT updated — BMT extent now %u pages\n",
-	    total_pages);
+	if (get_run(fd, *bmt, 1, "the root directory", rootdir, &nroot) != 0)
+		return -1;
+	npgs = sz < 0 || sz / ADVFS_PGSZ > (off_t)UINT32_MAX ? 0 :
+	    (uint32_t)(sz / ADVFS_PGSZ);
+	if (*tagdir < DATA_END_BLK || *tagdir >= npgs ||
+	    ntag > npgs - *tagdir || *rootdir < DATA_END_BLK ||
+	    *rootdir >= npgs ||
+	    (*rootdir >= *tagdir && *rootdir - *tagdir < ntag)) {
+		fprintf(stderr, "populate: the directories are not where mkfs "
+		    "puts them\n");
+		return -1;
+	}
 	return 0;
 }
 
@@ -332,7 +344,7 @@ init_bmt_page(advfs_bmt_page_t *page, uint32_t page_id)
 	memset(page, 0, sizeof(*page));
 	page->megaVersion  = BFD_ODS_LAST_VERSION;
 	page->pageId       = page_id;
-	page->nextFreePg   = (uint32_t)-1;
+	page->nextFreePg   = page_id + 1U;	/* mkfs makes more pages */
 	page->freeMcellCnt = ADVFS_BSPG_CELLS;
 	page->nextfreeMCId.cell = 0;
 	page->nextfreeMCId.page = page_id;
@@ -509,6 +521,13 @@ write_dir_page(int fd, uint32_t blk,
 		sz = put_dir_entry(&page[off], entries[i].tag,
 		    entries[i].name);
 		off += sz;
+	}
+
+	/* A free entry covers the rest, or the kernel finds no space */
+	if (off < (uint32_t)ADVFS_DIR_USABLE_SZ) {
+		uint16_t fsz = ADVFS_W16((uint16_t)(ADVFS_DIR_USABLE_SZ - off));
+
+		memcpy(&page[off + 4], &fsz, sizeof(fsz));
 	}
 
 	/* Trailer */
@@ -938,11 +957,10 @@ update_tagdir(int fd, uint32_t tagdir_blk)
 int
 main(int argc, char *argv[])
 {
-	const char  *imgpath;
+	char        *imgpath;
+	advfs_dom_t  dom;
 	int          fd;
-	uint32_t     bmt_blk, tagdir_blk;
-	uint8_t      sb[ADVFS_PGSZ];
-	advfs_domain_root_t dr;
+	uint32_t     bmt_blk, tagdir_blk, rootdir_blk;
 	uint32_t     i;
 
 	/*
@@ -979,35 +997,22 @@ main(int argc, char *argv[])
 	}
 	imgpath = argv[1];
 
-	fd = open(imgpath, O_RDWR);
-	if (fd < 0) {
-		perror(imgpath);
+	/* No message may go into the volume */
+	if (!advfs_io_posix_std())
 		return 1;
-	}
+	/* This also keeps other programs out */
+	if (advfs_dom_open(&dom, &imgpath, 1, ADVFS_DOM_RW) != ADVFS_E_OK)
+		return 1;
+	fd = dom.vol[0].fd;
 
-	/* What is not of a version that this program knows stays as it is */
-	if (read_blk(fd, MSFS_FAKE_SB_BLK, sb, sizeof(sb)) != 0)
-		goto fail;
-	memcpy(&dr, sb + ADVFS_DOMAIN_ROOT_OFF, sizeof(dr));
-	if (advfs_domain_root_validate(&dr) != ADVFS_E_OK) {
-		fprintf(stderr, "populate: %s: not a volume made by "
-		    "mkfs_advfs, or its version is not known\n", imgpath);
-		goto fail;
-	}
-
-	/* Navigate to BMT and tagdir blocks via RBMT */
-	if (get_bmt_blk(fd, &bmt_blk) != 0)
-		goto fail;
-	if (get_tagdir_blk(fd, &tagdir_blk) != 0)
+	/* 0. Is there room, and where are the directories? */
+	if (!is_new(&dom) ||
+	    get_layout(fd, &bmt_blk, &tagdir_blk, &rootdir_blk) != 0)
 		goto fail;
 
 	fprintf(stderr,
 	    "populate: image %s (bmt_blk=%u tagdir_blk=%u)\n",
 	    imgpath, bmt_blk, tagdir_blk);
-
-	/* 0. Extend BMT from 1 page to TOTAL_BMT_PAGES */
-	if (extend_bmt_extent(fd, TOTAL_BMT_PAGES) != 0)
-		goto fail;
 
 	/* 1. Create/update all BMT pages with mcells */
 	if (update_bmt_pages(fd, bmt_blk) != 0)
@@ -1049,39 +1054,31 @@ main(int argc, char *argv[])
 	rootdir_entries[rootdir_count] =
 	    (dir_entry_spec_t){ 0, NULL };
 
-	/* 4. Write root directory page */
-	if (write_dir_page(fd, DATA_BLK_ROOTDIR, rootdir_entries,
-	    rootdir_count) != 0)
-		goto fail;
-	fprintf(stderr,
-	    "populate: root directory written (block %u, %u entries)\n",
-	    DATA_BLK_ROOTDIR, rootdir_count);
-
-	/* 5. Write hello.txt */
+	/* 4. Write hello.txt */
 	if (write_text_file(fd, DATA_BLK_HELLO,
 	    "Hello, AdvFS!\n") != 0)
 		goto fail;
 
-	/* 6. Write readme.txt */
+	/* 5. Write readme.txt */
 	if (write_text_file(fd, DATA_BLK_README,
 	    "This is readme.txt on AdvFS.\n") != 0)
 		goto fail;
 
-	/* 7. Write numbers.dat */
+	/* 6. Write numbers.dat */
 	if (write_numbers_file(fd, DATA_BLK_NUMBERS) != 0)
 		goto fail;
 
-	/* 8. Write subdir directory page */
+	/* 7. Write subdir directory page */
 	if (write_dir_page(fd, DATA_BLK_SUBDIR, subdir_entries,
 	    3) != 0)
 		goto fail;
 
-	/* 9. Write symlink data (target path as inline content) */
+	/* 8. Write symlink data (target path as inline content) */
 	if (write_text_file(fd, DATA_BLK_SYMLINK,
 	    "hello.txt") != 0)
 		goto fail;
 
-	/* 10. Write bigfile.dat (3 pages) */
+	/* 9. Write bigfile.dat (3 pages) */
 	if (write_bigfile(fd, DATA_BLK_BIGFILE, BIGFILE_PAGES) != 0)
 		goto fail;
 	fprintf(stderr,
@@ -1089,18 +1086,18 @@ main(int argc, char *argv[])
 	    DATA_BLK_BIGFILE, DATA_BLK_BIGFILE + BIGFILE_PAGES - 1,
 	    BIGFILE_PAGES * ADVFS_PGSZ);
 
-	/* 11. Write nested dir pages */
+	/* 10. Write nested dir pages */
 	if (write_dir_page(fd, DATA_BLK_NESTED, nested_entries, 4) != 0)
 		goto fail;
 	if (write_dir_page(fd, DATA_BLK_DEEP, deep_entries, 2) != 0)
 		goto fail;
 
-	/* 12. Write testfile.txt in nested dir */
+	/* 11. Write testfile.txt in nested dir */
 	if (write_text_file(fd, DATA_BLK_NESTED_FILE,
 	    "nested test file here\n") != 0)
 		goto fail;
 
-	/* 13. Write 110 bulk files */
+	/* 12. Write 110 bulk files */
 	for (i = 0; i < TAG_BULK_COUNT; i++) {
 		if (write_bulk_file(fd, DATA_BLK_BULK_FIRST + i, i) != 0)
 			goto fail;
@@ -1110,12 +1107,23 @@ main(int argc, char *argv[])
 	    TAG_BULK_COUNT, DATA_BLK_BULK_FIRST,
 	    DATA_BLK_BULK_FIRST + TAG_BULK_COUNT - 1);
 
+	/* The names come last, when everything that they lead to is there */
+	if (fsync(fd) != 0) {
+		perror("fsync");
+		goto fail;
+	}
+	if (write_dir_page(fd, rootdir_blk, rootdir_entries,
+	    rootdir_count) != 0)
+		goto fail;
+	fprintf(stderr,
+	    "populate: root directory written (block %u, %u entries)\n",
+	    rootdir_blk, rootdir_count);
 	if (fsync(fd) != 0) {
 		perror("fsync");
 		goto fail;
 	}
 
-	close(fd);
+	advfs_dom_close(&dom);
 	fprintf(stderr,
 	    "populate: done — %u files/dirs added to %s\n"
 	    "  (original: hello.txt, readme.txt, numbers.dat, subdir/)\n"
@@ -1124,6 +1132,6 @@ main(int argc, char *argv[])
 	return 0;
 
 fail:
-	close(fd);
+	advfs_dom_close(&dom);
 	return 1;
 }
