@@ -1400,8 +1400,9 @@ static int space_mark_free(struct v5_txn *t, struct v5_vol *vol, uint64_t blk,
 		owner.pos = div_u64_rem(blk + done, bits, &first);
 		n = min(len - done, bits - first);
 		map = advfs_v5_txn_peek(t, &vol->bitmap, &owner, &bh);
-		if (map && advfs5_bits_next(map, size, first, false) <
-		    first + n)
+		/* Others change only bits of other blocks */
+		if (map && data_race(advfs5_bits_next(map, size, first,
+		    false)) < first + n)
 			txn_corrupt(t, "it is free already", vol->vd,
 			    blk + done);
 		brelse(bh);
@@ -1665,7 +1666,7 @@ static advfs5_cell_t *take_cell(struct v5_txn *t, struct v5_vol *vol,
 	advfs5_cell_t *first;
 	uint32_t i, nr;
 
-	if (vol->cells_full)
+	if (READ_ONCE(vol->cells_full))
 		return NULL;
 	for (;;) {
 		if (!find_room(t, &vol->cells, &cells, end, &pos)) {
@@ -1711,7 +1712,7 @@ static advfs5_cell_t *take_cell(struct v5_txn *t, struct v5_vol *vol,
 		pos++;
 	}
 	if (!t->parts_only)
-		vol->cells_full = true;
+		WRITE_ONCE(vol->cells_full, true);
 	return NULL;
 }
 
@@ -2813,7 +2814,7 @@ static void txn_undo_cells(struct v5_txn *t)
 
 	for (vd = 1; vd <= vs->sbi.max_vd_index; vd++)
 		if (vs->vol[vd])
-			vs->vol[vd]->cells_full = false;
+			WRITE_ONCE(vs->vol[vd]->cells_full, false);
 }
 
 static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
@@ -2866,6 +2867,10 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 		mutex_unlock(&vs->commit_lock);
 	}
 	err = t->err;
+	/* What is in the quotas now is seen before it is no wish any more, see
+	 * over_limit() */
+	if (t->beside && t->nr_wish)
+		smp_mb__before_atomic();
 	for (i = 0; t->beside && i < t->nr_wish; i++) {
 		atomic64_sub(t->wish[i].told_files, &t->wish[i].q->wish_files);
 		atomic64_sub(t->wish[i].told_blks, &t->wish[i].q->wish_blks);

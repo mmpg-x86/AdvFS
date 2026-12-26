@@ -214,14 +214,16 @@ static bool over_limit(struct v5_txn *t, const struct v5_wish *w, int64_t files,
     int64_t blks)
 {
 	const uint64_t now = ktime_get_real_seconds();
+	int64_t f = w->files - files, b = w->blks - blks;
 	advfs5_quota_t e;
 	int err;
-
-	int64_t f = w->files - files, b = w->blks - blks;
 
 	if (advfs_v5_txn_beside(t)) {
 		f += atomic64_read(&w->q->wish_files) - w->told_files;
 		b += atomic64_read(&w->q->wish_blks) - w->told_blks;
+		/* Those that have ended meanwhile count twice, but never not at
+		 * all, see txn_end() */
+		smp_rmb();
 	}
 
 	err = read_entry(advfs_v5_txn_sb(t), w->q, w->id, &e);
