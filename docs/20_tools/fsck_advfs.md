@@ -1064,6 +1064,16 @@ of the domain root that is that of another domain.
 to](#a-file-that-nothing-leads-to) (with one exception, told there), and to link
 [a broken chain of extent mcells](#a-broken-chain-of-extent-mcells).
 
+The entry of a name has the sequence number of the file's tag.  If it does not
+fit, either the entry is the name of an older file, or its number is
+damaged.  The number is taken as damaged if the file has one link or is a
+directory, its attributes name this directory, and it has no other name
+anywhere.  `-y` then corrects the number and keeps the name.  The message is
+`directory <n>: "<name>" has a wrong sequence number for tag <m> (<a>, the file
+has <b>)`.  Else, or if not all directories can be read, `-y` removes the name:
+`directory <n>: "<name>" is an older file with tag <m> (sequence <a>, now
+<b>)`.  `<a>` and `<b>` are in hexadecimal.
+
 If blocks have several owners, `-y` leaves them to one and gives each of the
 others a copy.  It copies the whole run of blocks if there is free space for it
 in one piece.  Otherwise it copies only the shared blocks, to wherever there is
