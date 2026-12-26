@@ -1101,6 +1101,427 @@ attr_lost(void)
 	}
 }
 
+/* The header of the attributes is damaged, or that of the map in front of it */
+static void
+attr_header(void)
+{
+	static const struct {
+		uint32_t type, size, map;
+		bool sure;
+	} d[] = {
+		{ 247, 100, 78, true },		/* a type that nothing has */
+		{ ADVFS_BSR_NIL, 100, 78, true },
+		{ ADVFS_BMTR_FS_STAT, 99, 78, true },
+		{ ADVFS_BMTR_FS_STAT, 0xff64, 78, true },
+		{ ADVFS_BMTR_FS_STAT, 100, 82, true },
+		{ 247, 99, 78, false },
+	};
+	const uint32_t off = 80;
+	advfs_check_res_t res;
+	advfs_mcell_rec_t hdr;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+	advfs_attr_t was;
+	uint32_t i, all;
+	uint8_t *p;
+
+	for (i = 0; i < 2 * sizeof(d) / sizeof(d[0]); i++) {
+		all = i % 2;
+		fill();
+		CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+		was = f.attr;
+		advfs_file_close(&f);
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		p = pg.bsMCA[1].bsMR0;
+		memcpy(&hdr, p + off, sizeof(hdr));
+		CHECK(hdr.type == ADVFS_BMTR_FS_STAT && hdr.bCnt == 100);
+		hdr.type = d[i / 2].type;
+		hdr.bCnt = d[i / 2].size & 0xffffU;
+		memcpy(p + off, &hdr, sizeof(hdr));
+		memcpy(&hdr, p, sizeof(hdr));
+		CHECK(hdr.bCnt == 78);
+		hdr.bCnt = d[i / 2].map & 0xffffU;
+		memcpy(p, &hdr, sizeof(hdr));
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		CHECK(check(false, false).nleft > 0);
+		res = check(true, all == 1);
+		CHECK((res.nleft == 0) == (all == 1 || d[i / 2].sure));
+		CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+		CHECK(f.has_attr == (all == 1 || d[i / 2].sure));
+		/* It gets a name in lost+found, so its directory changes */
+		f.attr.dir = was.dir;
+		CHECK(!f.has_attr || memcmp(&was, &f.attr, sizeof(was)) == 0);
+		advfs_file_close(&f);
+		if (res.nleft == 0)
+			CHECK(check(false, false).nerr == 0);
+	}
+
+	/* Nothing there, or a record of another kind: from an old volume */
+	for (i = 0; i < 2; i++) {
+		fill();
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		p = pg.bsMCA[1].bsMR0;
+		memset(p + off, 0, 100);
+		if (i == 1) {
+			memset(&hdr, 0, sizeof(hdr));
+			hdr.type = ADVFS_BSR_ATTR;
+			hdr.bCnt = 60;
+			memcpy(p + off, &hdr, sizeof(hdr));
+		}
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		CHECK(check(false, false).nerr == 0);
+	}
+}
+
+/* The header of an extent map is damaged, also of one with more mcells */
+static void
+map_header(void)
+{
+	static const struct {
+		uint32_t type, size;
+	} d[] = { { 9, 78 }, { ADVFS_BSR_NIL, 78 }, { ADVFS_BSR_XTNTS, 70 },
+	    { ADVFS_BSR_XTNTS, 0xff4e }, { 0, 0 } };
+	advfs_extent_rec_t *xr;
+	advfs_mcell_rec_t hdr;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+	uint32_t i, k;
+
+	for (i = 0; i < 2 * sizeof(d) / sizeof(d[0]); i++) {
+		k = i % 2;		/* the one with 40 pages, or with one */
+		fill();
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		memcpy(&hdr, pg.bsMCA[k].bsMR0, sizeof(hdr));
+		CHECK(hdr.type == ADVFS_BSR_XTNTS && hdr.bCnt == 78);
+		hdr.type = d[i / 2].type & 0xffU;
+		hdr.bCnt = d[i / 2].size & 0xffffU;
+		memcpy(pg.bsMCA[k].bsMR0, &hdr, sizeof(hdr));
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		/* Once, and that nothing is repaired leaves it as it is */
+		CHECK(check(false, false).nerr == 1);
+		/* Only -y repairs one with more mcells */
+		CHECK((check(true, false).nleft == 0) == (k == 1));
+		CHECK(check(true, true).nleft == 0);
+		CHECK(advfs_file_open(&dom, FIRST + k, &f) == ADVFS_E_OK);
+		CHECK(f.map.err == ADVFS_MAP_OK && f.has_attr);
+		CHECK(f.map.nblks == (k == 0 ? 40U : 1U));
+		advfs_file_close(&f);
+		CHECK(check(false, false).nerr == 0);
+	}
+
+	/* Both headers of one file */
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
+	memcpy(&hdr, pg.bsMCA[1].bsMR0, sizeof(hdr));
+	hdr.type = 200;
+	memcpy(pg.bsMCA[1].bsMR0, &hdr, sizeof(hdr));
+	memcpy(&hdr, pg.bsMCA[1].bsMR0 + 80, sizeof(hdr));
+	hdr.type = 201;
+	memcpy(pg.bsMCA[1].bsMR0 + 80, &hdr, sizeof(hdr));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(check(true, false).nleft > 0);
+	CHECK(check(true, true).nleft == 0);
+	others(40);
+
+	/* The safe repairs do not trust a map with a block that is not in use,
+	 * or with too few or too many pages */
+	for (i = 0; i < 3; i++) {
+		fill();
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		if (i == 0)
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_R32(
+			    xr->firstXtnt.bsXA[0].vdBlk) + 1U);
+		else
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(i == 1 ? 0 :
+			    2);
+		memcpy(&hdr, pg.bsMCA[1].bsMR0, sizeof(hdr));
+		hdr.type = 9;
+		memcpy(pg.bsMCA[1].bsMR0, &hdr, sizeof(hdr));
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		CHECK(check(true, false).nleft > 0);
+		CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+		CHECK(f.map.err == ADVFS_MAP_NOREC);
+		advfs_file_close(&f);
+	}
+}
+
+/* A page of a directory that has nothing but "." and ".." */
+static void
+make_dir_page(uint8_t page[ADVFS_PGSZ], uint32_t tag)
+{
+	const uint32_t seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+	uint32_t i, off = 0, toff, v32;
+	uint16_t v16;
+
+	memset(page, 0, ADVFS_PGSZ);
+	for (i = 1; i <= 2; i++) {
+		toff = (uint32_t)ADVFS_DIR_ENTRY_TAG_OFF(i);
+		v32 = ADVFS_W32(i == 1 ? tag : ADVFS_TAG_ROOT);
+		memcpy(page + off, &v32, 4);
+		memcpy(page + off + toff, &v32, 4);
+		memcpy(page + off + toff + 4, &seq, 4);
+		v16 = ADVFS_W16((uint16_t)(toff + 8U));
+		memcpy(page + off + 4, &v16, 2);
+		v16 = ADVFS_W16((uint16_t)i);
+		memcpy(page + off + 6, &v16, 2);
+		memset(page + off + 8, '.', i);
+		off += toff + 8U;
+	}
+	v16 = ADVFS_W16((uint16_t)(ADVFS_DIR_USABLE_SZ - off));
+	memcpy(page + off + 4, &v16, 2);
+}
+
+/* What can be behind a damaged header of the attributes of file FIRST + 1, and
+ * what may come of it: the safe repairs leave all of these alone */
+static void
+attr_body(void)
+{
+	enum { GARB, SUID, SGID, CHR, HUGE_SIZE, SHORT, DIRTYPE, FIFO, HIGH,
+	    INO, NOLINK, NBODY };
+	const uint32_t off = 80;
+	uint8_t want[ADVFS_PGSZ], page[ADVFS_PGSZ];
+	advfs_fs_stat_t st;
+	advfs_mcell_rec_t hdr;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+	uint32_t i, mode, vd, blk;
+	uint8_t *p;
+	bool keep;
+
+	memset(want, 'w', sizeof(want));
+	for (i = 0; i < NBODY; i++) {
+		fill();
+		CHECK(advfs_dom_write(&dom, 1, BLK + 100U, want) ==
+		    ADVFS_E_OK);
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		p = pg.bsMCA[1].bsMR0 + off;
+		memcpy(&hdr, p, sizeof(hdr));
+		CHECK(hdr.type == ADVFS_BMTR_FS_STAT);
+		hdr.type = 247;
+		memcpy(p, &hdr, sizeof(hdr));
+		memcpy(&st, p + sizeof(hdr), sizeof(st));
+		mode = S_IFREG | 0644U;
+		st.advfs_st_uid = st.advfs_st_gid = ADVFS_W32(1000);
+		switch (i) {
+		case GARB: memset(&st, 0xa5, sizeof(st)); break;
+		case SUID: mode |= S_ISUID; break;
+		case SGID: mode |= S_ISGID; break;
+		case CHR: mode = S_IFCHR | 0666U; break;
+		case HUGE_SIZE:
+			st.advfs_st_size = (int64_t)ADVFS_W64(1ULL << 62);
+			break;
+		case SHORT: st.advfs_st_size = 0; break;
+		case DIRTYPE: mode = S_IFDIR | 0755U; break;
+		case FIFO: mode = S_IFIFO | 0666U; break;
+		case HIGH: mode |= 0x10000U; break;
+		case INO: st.advfs_st_ino.num = ADVFS_W32(FIRST); break;
+		case NOLINK: st.advfs_st_nlink = 0; break;
+		}
+		if (i != GARB)
+			st.advfs_st_mode = ADVFS_W32(mode);
+		memcpy(p + sizeof(hdr), &st, sizeof(st));
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+
+		CHECK(check(true, false).nleft > 0);
+		CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+		CHECK(!f.has_attr);
+		advfs_file_close(&f);
+		if (i == NOLINK) {
+			/* No name, no links: it was deleted, or not.  In
+			 * lost+found it has one again. */
+			CHECK(check(true, true).nleft == 0);
+			continue;
+		}
+
+		CHECK(check(true, true).nleft == 0);
+		if (advfs_file_open(&dom, FIRST + 1U, &f) != ADVFS_E_OK) {
+			CHECK(!"file is gone");
+			continue;
+		}
+		keep = i == SUID || i == SGID || i == SHORT;
+		CHECK(f.has_attr && f.attr.mode == (S_IFREG |
+		    (keep ? 0644U : 0600U)));
+		CHECK(f.attr.uid == (keep ? 1000U : 0) &&
+		    f.attr.gid == (keep ? 1000U : 0));
+		CHECK(f.attr.size == (i == SHORT ? 0 : ADVFS_PGSZ));
+		CHECK(advfs_map_find(&f.map, 0, &vd, &blk) &&
+		    blk == BLK + 100U &&
+		    advfs_dom_read(&dom, vd, blk, page) == ADVFS_E_OK &&
+		    memcmp(page, want, sizeof(page)) == 0);
+		advfs_file_close(&f);
+		CHECK(check(false, false).nerr == 0);
+	}
+
+	/* A type that other records have does not hide them */
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
+	memcpy(&hdr, pg.bsMCA[1].bsMR0 + off, sizeof(hdr));
+	hdr.type = ADVFS_BSR_ATTR;
+	memcpy(pg.bsMCA[1].bsMR0 + off, &hdr, sizeof(hdr));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(check(false, false).nerr > 0);
+	CHECK(check(true, false).nleft == 0);
+	others(40);
+
+	/* A directory whose attributes say that it is a file */
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
+	memcpy(&hdr, pg.bsMCA[1].bsMR0 + off, sizeof(hdr));
+	hdr.type = 247;
+	memcpy(pg.bsMCA[1].bsMR0 + off, &hdr, sizeof(hdr));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	make_dir_page(page, FIRST + 1U);
+	CHECK(advfs_dom_write(&dom, 1, BLK + 100U, page) == ADVFS_E_OK);
+	CHECK(check(true, false).nleft > 0);
+	CHECK(check(true, true).nleft == 0);
+	CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+	CHECK(f.has_attr && f.attr.mode == (S_IFDIR | 0700U));
+	advfs_file_close(&f);
+	CHECK(check(false, false).nerr == 0);
+
+	/* A directory with a damaged "." is still one */
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
+	memcpy(pg.bsMCA[1].bsMR0 + off, &hdr, sizeof(hdr));
+	memcpy(&st, pg.bsMCA[1].bsMR0 + off + sizeof(hdr), sizeof(st));
+	st.advfs_st_mode = ADVFS_W32(S_IFDIR | 0750U);
+	memcpy(pg.bsMCA[1].bsMR0 + off + sizeof(hdr), &st, sizeof(st));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	page[8] = '!';
+	page[0] ^= 1U;
+	CHECK(advfs_dom_write(&dom, 1, BLK + 100U, page) == ADVFS_E_OK);
+	CHECK(check(true, false).nleft > 0);
+	CHECK(check(true, true).nleft == 0);
+	CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+	CHECK(f.has_attr && f.attr.mode == (S_IFDIR | 0750U));
+	advfs_file_close(&f);
+	CHECK(check(false, false).nerr == 0);
+}
+
+/*
+ * The header of the extent map of file FIRST + 1 is damaged, and its block is
+ * one that another file has, or nothing.  Nobody may lose a block to it.
+ */
+static void
+map_over(void)
+{
+	enum { NAMED, NO_TAG, NO_HEADER, IN_CHAIN, OWN_CHAIN_HDR, LEAKED,
+	    XTRA_TYPE, NO_VOLUME, OTHER_SIZE, NOVER };
+	uint8_t want[ADVFS_PGSZ], page[ADVFS_PGSZ];
+	advfs_extent_rec_t *xr;
+	advfs_mcell_rec_t hdr;
+	advfs_tag_record_t rec;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+	uint32_t i, vd, blk, other, over;
+
+	memset(want, 'o', sizeof(want));
+	for (i = 0; i < NOVER; i++) {
+		fill();
+		/* A block of file FIRST + 2, or the last one of FIRST */
+		other = i == IN_CHAIN || i == OWN_CHAIN_HDR ||
+		    i == NO_VOLUME ? 0 : 2;
+		over = i == LEAKED ? BLK + 101U : i == NO_VOLUME ? BLK + 81U :
+		    other == 0 ? BLK + 78U : BLK + 200U;
+		CHECK(advfs_dom_write(&dom, 1, over, want) == ADVFS_E_OK);
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		if (xr == NULL) {
+			CHECK(!"no extents");
+			return;
+		}
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(over);
+		memcpy(&hdr, pg.bsMCA[1].bsMR0, sizeof(hdr));
+		hdr.type = i == XTRA_TYPE ? ADVFS_BSR_XTRA_XTNTS : 9;
+		memcpy(pg.bsMCA[1].bsMR0, &hdr, sizeof(hdr));
+		if (i == NO_VOLUME) {
+			/* The last extent of the first chained mcell has two
+			 * pages now, and nothing says which volume is next */
+			chain_rec(&pg, 0)->xCnt = ADVFS_W16(31);
+			chain_rec(&pg, 0)->bsXA[30].vdBlk =
+			    ADVFS_W32(BLK + 80U);
+			pg.bsMCA[CHAIN].nextVdIndex = 0;
+			CHECK(advfs_sbm_modify(&dom, 1, BLK + 80U, 2, true) ==
+			    ADVFS_E_OK);
+		}
+		if (i == OTHER_SIZE)	/* the module does not look at it */
+			((advfs_extent_rec_t *)(void *)(pg.bsMCA[2].bsMR0 +
+			    sizeof(hdr)))->blksPerPage = ADVFS_W32(17);
+		if (i == NO_HEADER)
+			memcpy(pg.bsMCA[2].bsMR0, &hdr, sizeof(hdr));
+		if (i == OWN_CHAIN_HDR) {
+			memcpy(&hdr, pg.bsMCA[CHAIN + 1U].bsMR0, sizeof(hdr));
+			hdr.type = 200;
+			memcpy(pg.bsMCA[CHAIN + 1U].bsMR0, &hdr, sizeof(hdr));
+		}
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		if (i == NO_TAG) {
+			memset(&rec, 0, sizeof(rec));
+			CHECK(advfs_tag_write(&dom, FIRST + 2U, &rec) ==
+			    ADVFS_E_OK);
+			CHECK(advfs_tag_relink(&dom, true) == ADVFS_E_OK);
+		}
+		if (i == LEAKED)
+			CHECK(advfs_sbm_modify(&dom, 1, over, 1, true) ==
+			    ADVFS_E_OK);
+
+		CHECK(check(true, false).nleft > 0);
+		CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+		CHECK(f.map.err == ADVFS_MAP_NOREC);
+		advfs_file_close(&f);
+		(void)check(true, true);
+
+		/* The first one does not have the block of the other one */
+		if (advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK) {
+			/* Not even a copy of its contents */
+			CHECK((f.map.err == ADVFS_MAP_OK) == (i == LEAKED));
+			advfs_file_close(&f);
+		}
+		if (i == LEAKED || i == OWN_CHAIN_HDR || i == NO_VOLUME)
+			continue;
+		if (advfs_file_open(&dom, FIRST + other, &f) != ADVFS_E_OK) {
+			CHECK(!"the other file is gone");
+			continue;
+		}
+		CHECK(f.attr.mode == (S_IFREG | 0644U));
+		if (i == NO_HEADER) {
+			/* Either can be right, so both stay as they are */
+			CHECK(f.map.err == ADVFS_MAP_NOREC);
+			advfs_file_close(&f);
+			continue;
+		}
+		CHECK(f.map.npages == (other == 0 ? 40U : 1U));
+		CHECK(advfs_map_find(&f.map, f.map.npages - 1U, &vd, &blk) &&
+		    blk == over &&
+		    advfs_dom_read(&dom, vd, blk, page) == ADVFS_E_OK &&
+		    memcmp(page, want, sizeof(page)) == 0);
+		advfs_file_close(&f);
+		CHECK(check(false, false).nerr == 0);
+	}
+}
+
 /* Entries that all lead to the same blocks do not add up without an end */
 static void
 endless_map(void)
@@ -1753,6 +2174,18 @@ main(void)
 
 	printf("== a file without its attributes\n");
 	attr_lost();
+
+	printf("== a damaged header of the attributes\n");
+	attr_header();
+
+	printf("== a damaged header of the extent map\n");
+	map_header();
+
+	printf("== wrong attributes behind a damaged header\n");
+	attr_body();
+
+	printf("== a damaged map with blocks of another file\n");
+	map_over();
 
 	printf("== a map larger than the domain\n");
 	endless_map();
