@@ -10,6 +10,7 @@
  * state has to be a good volume of version 4 with all it had, or one of
  * version 5.  With many writes, only a part of those to new blocks is tried.
  */
+#include "advfs/ods_validate.h"
 #include "upgrade_rec.h"
 
 /* ------------------------------------------------------------------ */
@@ -245,6 +246,90 @@ check_program(const char *path, bool clears)
 	CHECK(prog(FSCK_PATH " -p", path) == 0);
 }
 
+/* There and back with the options */
+static void
+test_options(const char *image)
+{
+	static const char *const wrong[] = {
+		"-n -U", "-p -U", "-U u -R", "--upgrade -n -U", "--strict -R",
+		"-S d -U", "-l 2m", "-l 2m -R", "-l 2 -U", "-l 100k -U",
+		"-l 257m -U", "-l -2m -U", "-l 2mm -U",
+	};
+	char path[64], undo[80], cmd[256];
+	size_t i;
+
+	copy_of(image, path, sizeof(path));
+	undo_name(undo, sizeof(undo));
+	for (i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+		snprintf(cmd, sizeof(cmd), "%s %s %s", FSCK_PATH, wrong[i],
+		    undo);
+		CHECK(prog(cmd, path) == 16);
+	}
+	CHECK(access(undo, F_OK) != 0);
+
+	snprintf(cmd, sizeof(cmd), "%s -U %s -l 4096k", FSCK_PATH, undo);
+	CHECK(prog(cmd, path) == 1);
+	CHECK(strstr(out, "has version 5 now") != NULL);
+	CHECK(prog(cmd, path) == 8);
+	CHECK(strstr(out, "has version 5 already") != NULL);
+	CHECK(prog(FSCK_PATH " -n --strict", path) == 0);
+	snprintf(cmd, sizeof(cmd), "%s -R %s", FSCK_PATH, undo);
+	CHECK(prog(cmd, path) == 1);
+	CHECK(prog(FSCK_PATH " -n --strict", path) == 0);
+	CHECK(strstr(out, "directories") != NULL);	/* version 4 */
+
+	/* The old file is in the way */
+	snprintf(cmd, sizeof(cmd), "%s -U %s", FSCK_PATH, undo);
+	CHECK(prog(cmd, path) == 8);
+	CHECK(strstr(out, "still has version 4") != NULL);
+	CHECK(prog(FSCK_PATH " -U none", path) == 1);
+	CHECK(strstr(out, "Keep these 96 bytes") != NULL);
+	snprintf(cmd, sizeof(cmd), "%s -R %s", FSCK_PATH, undo);
+	CHECK(prog(cmd, path) == 8);
+	CHECK(strstr(out, "The volume was not changed") != NULL);
+	(void)unlink(undo);
+	(void)unlink(path);
+}
+
+/* A healthy volume that cannot be upgraded: what its owner can do */
+static void
+test_way_out(const char *image)
+{
+	uint8_t a[2][ADVFS_PGSZ], b[2][ADVFS_PGSZ];
+	advfs_domain_root_t dr;
+	char path[64];
+	int fd;
+
+	copy_of("/dev/null", path, sizeof(path));
+	CHECK(truncate(path, 4 << 20) == 0);
+	CHECK(prog(MKFS_PATH " -F", path) == 0);
+	get_pages(path, a);
+	CHECK(prog(FSCK_PATH " -U none", path) == 8);
+	CHECK(strstr(out, "KiB more are needed") != NULL);
+	CHECK(strstr(out, "Way out: remove files") != NULL);
+	get_pages(path, b);
+	CHECK(memcmp(a, b, sizeof(a)) == 0);
+	(void)unlink(path);
+
+	/* One of two volumes */
+	copy_of(image, path, sizeof(path));
+	fd = open(path, O_RDWR);
+	CHECK(pread(fd, &dr, sizeof(dr), ADVFS5_HDR_POS) ==
+	    (ssize_t)sizeof(dr));
+	dr.vd_count = ADVFS_W32(2);
+	dr.crc32c = ADVFS_W32(advfs_crc32c(&dr,
+	    offsetof(advfs_domain_root_t, crc32c)));
+	put(fd, ADVFS5_HDR_POS, &dr, sizeof(dr));
+	close(fd);
+	get_pages(path, a);
+	CHECK(prog(FSCK_PATH " -U none", path) == 8);
+	CHECK(strstr(out, "several volumes cannot be upgraded") != NULL);
+	CHECK(strstr(out, "Way out: make a new volume") != NULL);
+	get_pages(path, b);
+	CHECK(memcmp(a, b, sizeof(a)) == 0);
+	(void)unlink(path);
+}
+
 static void
 test_program(const char *image, FILE *log)
 {
@@ -283,6 +368,7 @@ test_program(const char *image, FILE *log)
 	flip(fd, ADVFS5_HDR_POS + 40U);
 	get_pages(path, a);
 	CHECK(prog(FSCK_PATH " -p", path) >= 4);
+	CHECK(strstr(out, "fsck_advfs -R undo-file") != NULL);
 	CHECK(prog(FSCK_PATH " -y", path) >= 4);
 	get_pages(path, b);
 	CHECK(memcmp(a, b, sizeof(a)) == 0);
@@ -589,6 +675,8 @@ main(int argc, char **argv)
 		test_twice(usual[0], log);
 		test_program(usual[0], log);
 		test_doubt(usual[0], log);
+		test_options(usual[0]);
+		test_way_out(usual[0]);
 	}
 	printf("test_upgrade_run: %d failed\n", nfail);
 	return nfail != 0;

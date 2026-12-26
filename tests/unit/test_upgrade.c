@@ -1019,7 +1019,7 @@ test_program(void)
 	CHECK(strstr(out, "Nothing on this volume forbids the upgrade") !=
 	    NULL);
 	CHECK(fsck("--upgrade") == 16);
-	CHECK(strstr(out, "can only be tried yet") != NULL);
+	CHECK(strstr(out, "is only a trial") != NULL);
 	CHECK(fsck("-p --upgrade") == 16);
 	CHECK(fsck("-y --upgrade") == 16);
 	CHECK(fsck("-n --upgrade --strict") == 16);

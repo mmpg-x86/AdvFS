@@ -957,6 +957,23 @@ done(struct plan *p)
 	advfs5_build_close(&p->b);
 }
 
+/* The largest log that would fit.  A smaller one is never taken without being
+ * asked for. */
+static void
+say_log(const advfs_upgrade_plan_t *plan, FILE *out)
+{
+	const uint64_t len = (plan->longest - 1U) * ADVFS_UPGRADE_BLK /
+	    ADVFS5_HDR_UNIT * ADVFS5_HDR_UNIT;
+
+	fprintf(out, "The log needs %" PRIu64 " KiB in one piece, and the "
+	    "largest free area has %" PRIu64 " KiB\n", plan->log_cnt *
+	    KIB_BLK, (plan->longest - 1U) * KIB_BLK);
+	if (len >= advfs5_jrnl_min(ADVFS_UPGRADE_BLK))
+		fprintf(out, "A log of \"-l %" PRIu64 "k\" would fit there.  "
+		    "A smaller log makes many small changes slower\n",
+		    len / 1024U);
+}
+
 static void
 say_space(const advfs_upgrade_plan_t *plan, FILE *out)
 {
@@ -968,9 +985,7 @@ say_space(const advfs_upgrade_plan_t *plan, FILE *out)
 		    " KiB more are needed\n", (plan->need - plan->nfree) *
 		    KIB_BLK);
 	else if (plan->longest != 0)
-		fprintf(out, "The log needs %" PRIu64 " KiB in one piece, and "
-		    "the largest free area has %" PRIu64 " KiB\n",
-		    plan->log_cnt * KIB_BLK, (plan->longest - 1U) * KIB_BLK);
+		say_log(plan, out);
 	else if (!plan->enough)
 		fprintf(out, "There is not enough free space\n");
 	if (!plan->enough)
