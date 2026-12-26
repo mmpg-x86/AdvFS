@@ -18,12 +18,15 @@
  * changes. A folder without one works too, but all its blocks are looked at.
  *
  * Whoever looks for a name has the inode lock at least shared, and whoever
- * changes the folder and its index has it for himself.
+ * changes the folder and its index has it for himself. So whoever gets that lock can
+ * also free the index: the kernel asks for this when memory is short, see
+ * index_scan(), as a folder can be in use for a long time.
  */
 
 #include <linux/buffer_head.h>
 #include <linux/hash.h>
 #include <linux/sched/signal.h>
+#include <linux/shrinker.h>
 #include <linux/stringhash.h>
 
 #include "advfs_v5.h"
@@ -49,6 +52,9 @@ struct v5_index {
 	uint32_t		gone;	/* so many were removed */
 	uint32_t		blks, max_blks;	/* used, and room, in free */
 	uint16_t		*free;
+	struct inode		*dir;
+	struct list_head	lru;	/* in v5_sb, with index_lock */
+	bool			used;	/* since index_scan() has seen it */
 };
 
 static uint32_t name_hash(const struct qstr *name)
@@ -66,6 +72,8 @@ static bool index_add(struct v5_index *ix, uint32_t hash, uint32_t blk)
 	n->blk = blk;
 	hlist_add_head(&n->node, &ix->table[hash_32(hash, ix->bits)]);
 	ix->names++;
+	if (ix->dir)
+		atomic_long_inc(&V5_SB(ix->dir->i_sb)->index_names);
 	return true;
 }
 
@@ -142,6 +150,105 @@ fail:
 	return ERR_PTR(err);
 }
 
+/* From here on others can find it, and the shrinker too */
+static void index_set(struct inode *dir, struct v5_index *ix)
+{
+	struct v5_sb *vs = V5_SB(dir->i_sb);
+
+	ix->dir = dir;
+	ix->used = true;
+	atomic_long_add(ix->names, &vs->index_names);
+	smp_store_release(&V5_I(dir)->index, ix);
+	spin_lock(&vs->index_lock);
+	list_add_tail(&ix->lru, &vs->indexes);
+	vs->index_count++;
+	spin_unlock(&vs->index_lock);
+}
+
+/* The caller has index_lock, and nobody uses the index */
+static struct v5_index *index_take(struct inode *dir)
+{
+	struct v5_sb *vs = V5_SB(dir->i_sb);
+	struct v5_index *ix = V5_I(dir)->index;
+
+	lockdep_assert_held(&vs->index_lock);
+	if (!ix)
+		return NULL;
+	V5_I(dir)->index = NULL;
+	list_del(&ix->lru);
+	vs->index_count--;
+	atomic_long_sub(ix->names, &vs->index_names);
+	return ix;
+}
+
+static unsigned long index_count(struct shrinker *s, struct shrink_control *sc)
+{
+	const struct v5_sb *vs = s->private_data;
+
+	return atomic_long_read(&vs->index_names) ?: SHRINK_EMPTY;
+}
+
+/*
+ * Free the indexes that were not used for the longest time. This can be in a
+ * transaction, and with any lock, also that of a folder, so it does not wait for
+ * one. An inode stays while its index is in the list, as it takes it out first.
+ */
+static unsigned long index_scan(struct shrinker *s, struct shrink_control *sc)
+{
+	struct v5_sb *vs = s->private_data;
+	unsigned long names = 0;
+	uint32_t left;
+
+	spin_lock(&vs->index_lock);
+	for (left = vs->index_count; left && names < sc->nr_to_scan; left--) {
+		struct v5_index *ix;
+		struct inode *dir;
+
+		if (list_empty(&vs->indexes))
+			break;
+		ix = list_first_entry(&vs->indexes, struct v5_index, lru);
+		dir = ix->dir;
+		if (READ_ONCE(ix->used) || !inode_trylock(dir)) {
+			WRITE_ONCE(ix->used, false);
+			list_move_tail(&ix->lru, &vs->indexes);
+			cond_resched_lock(&vs->index_lock);
+			continue;
+		}
+		index_take(dir);
+		inode_unlock(dir);
+		spin_unlock(&vs->index_lock);
+		names += ix->names;
+		index_free(ix);
+		spin_lock(&vs->index_lock);
+	}
+	spin_unlock(&vs->index_lock);
+	if (!names)
+		return SHRINK_STOP;
+	/* It frees whole ones, which can be more than it was asked for */
+	sc->nr_scanned = max(sc->nr_scanned, names);
+	return names;
+}
+
+int advfs_v5_index_init(struct super_block *sb)
+{
+	struct v5_sb *vs = V5_SB(sb);
+
+	vs->index_shrinker = shrinker_alloc(0, "advfs-v5-index:%s", sb->s_id);
+	if (!vs->index_shrinker)
+		return -ENOMEM;
+	vs->index_shrinker->count_objects = index_count;
+	vs->index_shrinker->scan_objects = index_scan;
+	vs->index_shrinker->private_data = vs;
+	shrinker_register(vs->index_shrinker);
+	return 0;
+}
+
+void advfs_v5_index_exit(struct super_block *sb)
+{
+	shrinker_free(V5_SB(sb)->index_shrinker);
+	V5_SB(sb)->index_shrinker = NULL;
+}
+
 static uint64_t folder_blks(struct inode *dir)
 {
 	return i_size_read(dir) >> V5_SB(dir->i_sb)->blk_bits;
@@ -216,7 +323,7 @@ int advfs_v5_index_make(struct inode *dir)
 	    time_after(jiffies, vi->index_wait))) {
 		ix = index_make(dir, blks);
 		if (!IS_ERR(ix)) {
-			smp_store_release(&vi->index, ix);
+			index_set(dir, ix);
 		} else if (ix == ERR_PTR(-EINTR)) {
 			err = -EINTR;
 		} else {
@@ -232,13 +339,15 @@ int advfs_v5_index_make(struct inode *dir)
 static bool index_find(struct inode *dir, const struct qstr *name,
     uint64_t *blk)
 {
-	const struct v5_index *ix = smp_load_acquire(&V5_I(dir)->index);
+	struct v5_index *ix = smp_load_acquire(&V5_I(dir)->index);
 	uint32_t hash = name_hash(name);
 	const struct index_name *n;
 	uint64_t found = U64_MAX;
 
 	if (!ix)
 		return *blk < folder_blks(dir);
+	if (!READ_ONCE(ix->used))
+		WRITE_ONCE(ix->used, true);
 	hlist_for_each_entry(n, &ix->table[hash_32(hash, ix->bits)], node)
 		if (n->hash == hash && n->blk >= *blk)
 			found = min_t(uint64_t, found, n->blk);
@@ -333,8 +442,31 @@ void advfs_v5_index_set_room(struct inode *dir, uint64_t blk, uint32_t len)
 
 void advfs_v5_index_drop(struct inode *dir)
 {
-	index_free(V5_I(dir)->index);
-	V5_I(dir)->index = NULL;
+	struct v5_sb *vs = V5_SB(dir->i_sb);
+	struct v5_index *ix;
+
+	if (!V5_I(dir)->index)
+		return;
+	spin_lock(&vs->index_lock);
+	ix = index_take(dir);
+	spin_unlock(&vs->index_lock);
+	index_free(ix);
+}
+
+/* The inode goes away. Nobody has locked it, except perhaps the shrinker: that can just
+ * have taken the index, and has the lock of the inode until it gives index_lock back. So
+ * this also waits for index_lock if there is no index. */
+void advfs_v5_index_evict(struct inode *inode)
+{
+	struct v5_sb *vs = V5_SB(inode->i_sb);
+	struct v5_index *ix;
+
+	if (!S_ISDIR(inode->i_mode))
+		return;
+	spin_lock(&vs->index_lock);
+	ix = index_take(inode);
+	spin_unlock(&vs->index_lock);
+	index_free(ix);
 }
 
 /* The block gets the name, and is perhaps a new one */

@@ -173,6 +173,11 @@ struct v5_sb {
 	struct mutex		ahead_lock;	/* one thread at a time tries to take
 						 * them back */
 	unsigned int		ahead_cuts;	/* how often that was done */
+	spinlock_t		index_lock;	/* for the next ones */
+	struct list_head	indexes;	/* of folders, in memory */
+	uint32_t		index_count;	/* so many */
+	atomic_long_t		index_names;	/* and the names in them */
+	struct shrinker		*index_shrinker;
 	struct mutex		flush_lock;	/* one thread writes it */
 	/* The thread that turns quotas on has s_umount for a long time. If others
 	 * need room, it writes the data for them. */
@@ -640,6 +645,9 @@ void advfs_v5_index_add(struct inode *dir, const struct qstr *name,
     uint64_t blk);
 void advfs_v5_index_remove(struct inode *dir, uint64_t blk);
 void advfs_v5_index_drop(struct inode *dir);
+void advfs_v5_index_evict(struct inode *inode);
+int advfs_v5_index_init(struct super_block *sb);
+void advfs_v5_index_exit(struct super_block *sb);
 
 /* advfs_v5_quota.c */
 extern const struct quotactl_ops advfs_v5_quotactl_ops;

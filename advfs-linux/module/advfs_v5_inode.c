@@ -1282,7 +1282,7 @@ void advfs_v5_evict_inode(struct inode *inode)
 	if (vi->ahead_end)
 		advfs_v5_forget_ahead(inode);
 	clear_inode(inode);
-	advfs_v5_index_drop(inode);
+	advfs_v5_index_evict(inode);
 	advfs_v5_map_free(&vi->map);
 	kfree(vi->names);
 	vi->names = NULL;

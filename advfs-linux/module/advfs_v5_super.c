@@ -1495,6 +1495,8 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	spin_lock_init(&vs->acc_lock);
 	INIT_LIST_HEAD(&vs->acc_list);
 	INIT_LIST_HEAD(&vs->ahead);
+	spin_lock_init(&vs->index_lock);
+	INIT_LIST_HEAD(&vs->indexes);
 	mutex_init(&vs->ahead_lock);
 	init_rwsem(&vs->set_dir.sem);
 	init_rwsem(&vs->work.sem);
@@ -1506,7 +1508,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 	vs->experimental = opts->experimental;
 	vs->sbi.vols = kvcalloc(ADVFS5_MAX_VD, sizeof(*vs->sbi.vols),
 	    GFP_KERNEL);
-	if (!vs->sbi.vols)
+	if (!vs->sbi.vols || advfs_v5_index_init(sb))
 		return -ENOMEM;
 
 	if (!sb_set_blocksize(sb, vs->blk_size)) {
@@ -1691,6 +1693,7 @@ void advfs_v5_kill_sb(struct super_block *sb)
 	/* Else v5_put_super() does it, after the last inode */
 	if (!sb->s_root)
 		v5_put_buffers(vs);
+	advfs_v5_index_exit(sb);
 	kill_block_super(sb);
 	list_for_each_entry_safe(set, next, &vs->sets, list)
 		v5_free_set(set);
