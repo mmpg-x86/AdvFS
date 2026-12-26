@@ -337,7 +337,8 @@ static bool
 index_valid(const advfs5_root_t *t, uint32_t blk_size)
 {
 	if (t->type != ADVFS5_TREE_NAMES || t->hash == 0 ||
-	    t->state > ADVFS5_INDEX_OLD)
+	    t->state > ADVFS5_INDEX_OLD || t->spare[0] || t->spare[1] ||
+	    t->spare[2] || t->spare[3])
 		return false;
 	if (t->count == 0)
 		return t->root == 0 && t->height == 0;
@@ -697,9 +698,9 @@ is_vital(const advfs5_cellrec_t *r)
 	    type != ADVFS5_CR_INDEX;
 }
 
-/* Are all marks of a file or fileset known? */
+/* Is all of this record kept right when the file changes? */
 static bool
-marks_known(const advfs5_cellrec_t *r)
+can_write(const advfs5_cellrec_t *r)
 {
 	const void *p = r + 1;
 	uint32_t len = ADVFS_R16(r->len) - HDR;
@@ -713,6 +714,9 @@ marks_known(const advfs5_cellrec_t *r)
 		return len == sizeof(advfs5_fileset_t) &&
 		    !(ADVFS_R32(((const advfs5_fileset_t *)p)->flags) &
 		    ~ADVFS5_FSET_KNOWN);
+	case ADVFS5_CR_INDEX:
+		/* Nothing keeps an index up yet */
+		return false;
 	}
 	return true;
 }
@@ -726,7 +730,7 @@ advfs5_cell_access(const advfs5_cell_t *c)
 
 	while ((r = advfs5_cellrec_next(c, r)) != NULL) {
 		if (advfs5_cellrec_known(r)) {
-			if (!marks_known(r))
+			if (!can_write(r))
 				access = ADVFS5_READ_ONLY;
 			continue;
 		}

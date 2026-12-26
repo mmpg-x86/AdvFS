@@ -465,6 +465,11 @@ static const struct cell5_vector cell5_vectors[] = {
 	    { { X(hash), 0 } } },
 	{ "unknown state of an index", BADREC(FOLDER, VALUE, INDEX),
 	    { { X(state), 2 } } },
+	{ "index with something in the spare bytes", BADREC(FOLDER, VALUE, INDEX),
+	    { { IN(INDEX, advfs5_root_t, spare[0]), 1 } } },
+	{ "index with something in the last spare byte",
+	    BADREC(FOLDER, VALUE, INDEX),
+	    { { IN(INDEX, advfs5_root_t, spare[3]), 1 } } },
 	{ "index with 7 levels", BADREC(FOLDER, VALUE, INDEX),
 	    { { X(height), 7 } } },
 	{ "index without a height", BADREC(FOLDER, VALUE, INDEX),
@@ -645,6 +650,9 @@ static const struct cell5_access_vector cell5_access_vectors[] = {
 	{ CELL5_FILE, ADVFS5_READ_ONLY, { { F(flags), 0x80 } } },
 	{ CELL5_DIRECTORY, ADVFS5_READ_ONLY,
 	    { { IN(FSET, advfs5_fileset_t, flags), 16 } } },
+	/* An index has to be kept up */
+	{ CELL5_FOLDER, ADVFS5_READ_ONLY, { ANY } },
+	{ CELL5_FOLDER, ADVFS5_READ_ONLY, { { X(hash), 2 } } },
 	/* In fixed cells that is never harmless */
 	{ CELL5_FS, ADVFS5_REFUSE, { { REC(VOLS, version), 2 },
 	    { REC(VOLS, unknown), 2 } } },

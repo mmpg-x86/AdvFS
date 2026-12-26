@@ -110,8 +110,9 @@ const void *advfs5_cellrec_find(const advfs5_cell_t *c, uint32_t type);
 /* Does this code know the type and the version? Others have to be reported. */
 bool advfs5_cellrec_known(const advfs5_cellrec_t *r);
 
-/* What may be done with the file, because of unknown records and marks. For the
- * fixed cells that are not files: with the filesystem. */
+/* What may be done with the file, because of unknown records and marks, and of an
+ * index that nothing would keep up. For the fixed cells that are not files: with the
+ * filesystem. */
 enum advfs5_access advfs5_cell_access(const advfs5_cell_t *c);
 
 /*
