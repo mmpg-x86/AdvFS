@@ -178,6 +178,7 @@ cp "$(command -v busybox)" "$I/opt/busybox"
 cp "$KO" "$I/opt/advfs.ko"
 cp "$TOOLS/mkfs/mkfs_advfs" "$I/opt/advfs/mkfs_advfs"
 cp "$TOOLS/fsck/fsck_advfs" "$I/opt/advfs/fsck_advfs"
+[ ! -x "$TOOLS/advfsdb/advfsdb" ] || cp "$TOOLS/advfsdb/advfsdb" "$I/opt/advfs/"
 cp "$TOOLS/advfs-replay/advfs-replay" "$I/opt/advfs/advfs-replay"
 cp "$ROOT/tools/defrag/defrag_advfs" "$I/opt/advfs/"
 [ ! -d "$TOOLS/advfs-volume" ] || cp "$TOOLS/advfs-volume/advfs-volume" "$I/opt/advfs/"
@@ -221,6 +222,19 @@ if [ -f /opt/advfs/format ]; then
 fi
 exec /opt/advfs/fsck_advfs "${@: -1}"
 FSCK
+# blkid(8) does not know AdvFS yet
+cat > "$I/opt/advfs/blkid" <<'BLKID'
+#!/bin/bash
+export PATH=/usr/sbin:/usr/bin
+blkid "$@" && exit
+rc=$? dev=${*: -1}
+[ -f /opt/advfs/format ] && [[ " $* " = *" -s LABEL "* ]] || exit $rc
+name=$(/opt/advfs/advfsdb "$dev" volumes 2>/dev/null |
+    sed -n 's/^Filesystem "\(.*\)", .* volume(s)$/\1/p')
+[ -n "$name" ] || exit $rc
+echo "$dev: LABEL=\"$name\""
+BLKID
+chmod +x "$I/opt/advfs/blkid"
 # The xfs_io of the host can be too old for some tests
 if [ -x "$XFSPROGS_DIR/io/xfs_io" ]; then
 	cp "$XFSPROGS_DIR/io/xfs_io" "$I/opt/advfs/"
@@ -391,6 +405,12 @@ if grep -q advfs_atomic /proc/cmdline; then
 	modprobe scsi_debug add_host=2 per_host_store=1 dev_size_mb=512 atomic_wr=1
 	while ! [ -b /dev/sda -a -b /dev/sdb ]; do sleep 0.1; done
 	sed -i 's,/dev/vda,/dev/sda,; s,/dev/vdb,/dev/sdb,' /etc/xfstests.config
+fi
+# This one needs a disk that makes zeros without writing them
+if [ "$(cat /out/test)" = generic/801 ]; then
+	modprobe scsi_debug dev_size_mb=512 lbpws=1 lbprz=1
+	while ! [ -b /dev/sda ]; do sleep 0.1; done
+	sed -i 's,/dev/vda,/dev/sda,' /etc/xfstests.config
 fi
 # This one writes as much as it can for 20 s, and must not fill the file system
 [ "$(cat /out/test)" != generic/795 ] ||

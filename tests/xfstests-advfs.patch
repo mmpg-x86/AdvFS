@@ -155,7 +155,18 @@
  		echo "$s64min $s64max"
  		;;
  	overlay)
-@@ -5975,7 +5978,7 @@
+@@ -5734,6 +5737,10 @@
+ 	ext2|ext3|ext4)
+ 		echo 16
+ 		;;
++	advfs)
++		grep -q v5 /opt/advfs/format 2>/dev/null || _notrun "$FSTYP has no ioctl for the label before version 5"
++		echo 63
++		;;
+ 	*)
+ 		_notrun "$FSTYP does not define maximum label length"
+ 		;;
+@@ -5975,7 +5982,7 @@
  # fs labels, and extended attribute names) as raw byte sequences.
  _require_names_are_bytes() {
          case "$FSTYP" in
@@ -164,7 +175,7 @@
  		# do nothing
  	        ;;
  	*)
-@@ -6380,6 +6383,10 @@
+@@ -6380,6 +6387,10 @@
  			return 0
  		fi
  		;;
