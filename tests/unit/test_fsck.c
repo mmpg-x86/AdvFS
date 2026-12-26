@@ -2966,6 +2966,67 @@ test_empty(void)
 	advfs_dom_close(&dom);
 }
 
+/* The entries of files in the tag directory are damaged, and nothing else.  The
+ * files have to come back, also those without a name. */
+static void
+test_lost_tags(void)
+{
+	static const char *const names[] = { "cleared", "wrong" };
+	static const uint32_t tags[] = { 10, 11 };
+	advfs_tag_record_t rec;
+	advfs_dom_t dom;
+	advfs_file_t f;
+	uint32_t i;
+	int rc;
+
+	printf("== entries of the tag directory are damaged\n");
+	CHECK(sh("cp clean.img f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 10, S_IFREG | 0640U, 6, "first\n", false);
+	rc |= add_file(&dom, 1, 11, S_IFREG | 0604U, 7, "second\n", true);
+	rc |= add_file(&dom, 2, 12, S_IFREG | 0444U, 6, "third\n", false);
+	rc |= add_file(&dom, 3, 13, S_IFREG | 0400U, 7, "fourth\n", true);
+	rc |= add_names(&dom, names, tags, 2);
+	/* An mcell that is free */
+	memset(&rec, 0, sizeof(rec));
+	rec.u.inuse.seqNo = ADVFS_W16(ADVFS_TD_IN_USE | 1U);
+	rec.u.inuse.vdIndex = ADVFS_W16(1);
+	rec.u.inuse.bfMCId.page = PAGE;
+	rec.u.inuse.bfMCId.cell = 20;
+	rc |= advfs_tag_write(&dom, 11, &rec);
+	rc |= advfs_tag_write(&dom, 13, &rec);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(sh("cp f.img c.img") == 0);
+	CHECK(fsck("-n f.img") == 4);
+	/* The safe repairs may leave them, but not free them */
+	rc = fsck("-p f.img");
+	CHECK(rc == 1 || rc == 4);
+	for (i = 0; i < 2; i++) {
+		/* -p can have done it all with the first one */
+		rc = fsck(i == 0 ? "-y f.img" : "-y c.img");
+		CHECK(rc == 1 || (i == 0 && rc == 0));
+		CHECK(fsck(i == 0 ? "--strict f.img" : "--strict c.img") == 0);
+		CHECK(fsck(i == 0 ? "-S sa f.img" : "-S sb c.img") == 0);
+		CHECK(sh(i == 0 ? "cd sa && cat cleared wrong lost+found/*" :
+		    "cd sb && cat cleared wrong lost+found/*") == 0);
+		CHECK(strcmp(out, "first\nsecond\nthird\nfourth\n") == 0);
+	}
+	CHECK(open_dom(&dom, "c.img") == ADVFS_E_OK);
+	for (i = 10; i < 14; i++) {
+		CHECK(advfs_file_open(&dom, i, &f) == ADVFS_E_OK);
+		CHECK(f.attr.mode == (i == 10 ? S_IFREG | 0640U : i == 11 ?
+		    S_IFREG | 0604U : i == 12 ? S_IFREG | 0444U :
+		    S_IFREG | 0400U));
+		advfs_file_close(&f);
+	}
+	advfs_dom_close(&dom);
+	in_dir = 0;
+}
+
 int
 main(void)
 {
@@ -3411,6 +3472,7 @@ main(void)
 	}
 	test_empty();
 	test_older();
+	test_lost_tags();
 	CHECK(sh("cp clean.img c.img") == 0);
 
 	printf("== a volume of Tru64\n");
