@@ -266,8 +266,8 @@ class Image:
             pieces = self.directory((1 << 32) + num, reuse, s["entries"])
             recs = [whole_file(pieces),
                     self.map_recs(0, 0, 0, pieces, 0)[0],
-                    self.rec(7, struct.pack("<64sQQ48xqQQII", s["name"].encode(),
-                        len(s["entries"]), s["blks"], 0, 0, 0, 0, 0))]
+                    self.rec(7, struct.pack("<64sQQ32xI12xqQQII", s["name"].encode(),
+                        len(s["entries"]), s["blks"], s["flags"], 0, 0, 0, 0, 0))]
             entries[num] = self.chain(0, (1 << 32) + num, reuse, [recs],
                                       self.new_cell(1)), reuse
         fixed(1, 4, self.directory(260, 0, entries))
@@ -653,10 +653,13 @@ def make(out, bs, nvols, *more):
     t = Set(im, 5, "home")
     t.add("other", REG, tiny=b"another fileset")
     t.add("blocks", REG, size=5 * bs, layout=[(5, "d")])
+    all_sets = [(s, 0), (t, 0)]
+    if "unknown" in more:
+        all_sets.append((Set(im, 7, "newer"), 16))
     sets, result = {}, {}
-    for x in (s, t):
+    for x, flags in all_sets:
         result[x.name] = x.done()
-        sets[x.num] = dict(name=x.name, entries=x.entries, blks=x.blks)
+        sets[x.num] = dict(name=x.name, entries=x.entries, blks=x.blks, flags=flags)
     im.finish(sets)
     free = sum(im.nblk[v] - len(im.used[v]) for v in im.f)
     json.dump(dict(sets=result, bs=bs, free=free, blocks=sum(im.nblk.values()),
@@ -869,6 +872,10 @@ case_() {	# block size, volumes, more
 		fail "$name: no mount of home: $(cat /tmp/err)"; umount $M
 	fi
 	mnt "$O" && { fail "$name: mounted without the name of a fileset"; umount $M; }
+	case $name in *unknown*)
+		mnt ",fileset=newer$O" && { fail "$name: mounted a fileset with an unknown mark"; umount $M; }
+		dmesg | grep -q 'fileset 7 has records or marks' || fail "$name: nothing says why" ;;
+	esac
 	mnt ",fileset=no$O" && { fail "$name: mounted a fileset that is not there"; umount $M; }
 	if [ -n "$O" ]; then
 		mnt ",fileset=root" && { fail "$name: mounted without its volumes"; umount $M; }

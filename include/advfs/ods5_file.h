@@ -286,6 +286,7 @@ ADVFS_STATIC_ASSERT(offsetof(advfs5_fileset_t, flags) == 112,
 ADVFS_STATIC_ASSERT(offsetof(advfs5_fileset_t, blks_until) == 136,
     advfs5_fileset_o136);
 
+/* Code that does not know one of the marks does not use the fileset */
 #define ADVFS5_FSET_USRQUOTA	0x1U
 #define ADVFS5_FSET_GRPQUOTA	0x2U
 #define ADVFS5_FSET_PRJQUOTA	0x4U

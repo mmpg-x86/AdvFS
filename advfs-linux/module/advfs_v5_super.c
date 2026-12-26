@@ -571,7 +571,7 @@ static struct v5_set *v5_load_set(struct super_block *sb, uint32_t num,
 	if (set && c)
 		err = advfs_v5_read_cell(sb, cell, &owner, c);
 	if (!err && advfs5_cell_access(c) == ADVFS5_REFUSE) {
-		advfs_err(sb, "fileset %u has records that this module does not know\n",
+		advfs_err(sb, "fileset %u has records or marks that this module does not know\n",
 		    num);
 		err = -EOPNOTSUPP;
 	}

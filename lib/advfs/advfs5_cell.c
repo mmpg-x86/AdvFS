@@ -724,14 +724,23 @@ can_write(const advfs5_cellrec_t *r)
 		    !(ADVFS_R32(((const advfs5_file_t *)p)->flags) &
 		    ~ADVFS5_FL_KNOWN);
 	case ADVFS5_CR_FILESET:
-		return len == sizeof(advfs5_fileset_t) &&
-		    !(ADVFS_R32(((const advfs5_fileset_t *)p)->flags) &
-		    ~ADVFS5_FSET_KNOWN);
+		return len == sizeof(advfs5_fileset_t);
 	case ADVFS5_CR_INDEX:
 		return ((const advfs5_root_t *)p)->hash ==
 		    ADVFS5_HASH_SIPHASH_2_4;
 	}
 	return true;
+}
+
+/* With such a mark even the list of its files can mean something else */
+static bool
+fileset_unknown(const advfs5_cellrec_t *r)
+{
+	const advfs5_fileset_t *f = (const void *)(r + 1);
+
+	return ADVFS_R16(r->type) == ADVFS5_CR_FILESET &&
+	    ADVFS_R16(r->len) == HDR + sizeof(*f) &&
+	    (ADVFS_R32(f->flags) & ~ADVFS5_FSET_KNOWN);
 }
 
 enum advfs5_access
@@ -743,6 +752,8 @@ advfs5_cell_access(const advfs5_cell_t *c)
 
 	while ((r = advfs5_cellrec_next(c, r)) != NULL) {
 		if (advfs5_cellrec_known(r)) {
+			if (fileset_unknown(r))
+				return ADVFS5_REFUSE;
 			if (!can_write(r))
 				access = ADVFS5_READ_ONLY;
 			continue;
