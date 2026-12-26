@@ -102,4 +102,56 @@ fuzz_alloc(size_t size)
 	return p;
 }
 
+/* A field of a structure on the disk, for damage that hits just it */
+struct fuzz_field {
+	size_t	off, len;
+};
+
+#define FUZZ_FIELD(type, name)						\
+	{ offsetof(type, name), sizeof(((type *)0)->name) }
+#define FUZZ_PICK(table, n)						\
+	(&(table)[(n) % (sizeof(table) / sizeof(*(table)))])
+
+/* Another number for the len bytes at at[]: next to the old one, one other bit, or
+ * any */
+static inline void
+fuzz_change(struct fuzz_in *in, uint8_t **at, size_t len)
+{
+	uint8_t how = fuzz_u8(in);
+	uint64_t x = 0;
+	size_t i;
+
+	if (len > 8)
+		len = 8;
+	for (i = 0; i < len; i++)
+		x |= (uint64_t)*at[i] << 8 * i;
+	switch (how & 3) {
+	case 0:
+		x += (uint64_t)(int64_t)((how >> 2) - 32);
+		break;
+	case 1:
+		x += (uint64_t)(int64_t)((how >> 2) - 32) * 8;
+		break;
+	case 2:
+		x ^= 1ULL << (how >> 2) % (8 * len);
+		break;
+	case 3:
+		x = fuzz_num(in);
+		break;
+	}
+	for (i = 0; i < len; i++)
+		*at[i] = (uint8_t)(x >> 8 * i);
+}
+
+static inline void
+fuzz_hit(struct fuzz_in *in, void *start, const struct fuzz_field *f)
+{
+	uint8_t *at[8];
+	size_t i;
+
+	for (i = 0; i < 8 && i < f->len; i++)
+		at[i] = (uint8_t *)start + f->off + i;
+	fuzz_change(in, at, f->len);
+}
+
 #endif /* _ADVFS_FUZZ_H */
