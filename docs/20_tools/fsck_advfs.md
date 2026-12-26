@@ -1188,13 +1188,14 @@ another kind, unless everything else says that it holds the attributes.
 With `tag <n>: the record with its extent map has a damaged header`, the type
 or the size of that record is damaged.  Before it repairs this, `fsck_advfs`
 looks at the extents of all mcells, also of files that no tag leads to.  If
-another mcell or the volume itself has one of the blocks, the map never comes
-back.  The message is then `tag <n> has no valid extent record`, and `-y` frees
-the file.  The other owner keeps its blocks.  The same message is used if the
-record behind the header makes no sense.  If a page of the metadata cannot be
-read, or mcells name the same blocks too often to count them all, the message
-ends with `, and it is not known whether other files have its blocks`, and
-there is no repair.
+another mcell or the volume itself has one of the blocks of the first mcell of
+the map, the map never comes back.  The message is then
+`tag <n> has no valid extent record`, and `-y` frees the file.  The other owner
+keeps its blocks.  The same message is used if the record behind the header
+makes no sense.  If a page of the metadata cannot be read, or mcells name the
+same blocks too often to count them all, the message ends with
+`, and it is not known whether other files have its blocks`, and there is no
+repair.
 
 The message can also end with `, and so has another one with the same blocks`.
 Either of the two files can have the right map, so neither is written, and
@@ -1202,24 +1203,32 @@ Either of the two files can have the right map, so neither is written, and
 [copies both](#a-damaged-header-of-an-extent-map), but the contents of a copy
 can be wrong.
 
+The message can also end with `, and something else has some of its blocks`.
+Then the shared blocks are in the mcells behind the first one.  Nothing is
+written to the file, also with `-y`, and `fsck_advfs` exits with 4.  The rest of
+the file can be good, but a copy of a shared block could show the contents of
+another file to the owner of this one.  Save the file with `-S`.  It
+[copies the file](#a-damaged-header-of-an-extent-map), but the contents of the
+copy can be wrong.
+
 `-p` repairs an extent map only if also all of this is true:
 
 - the map is at most one run of blocks, in the first mcell, from page 0,
 - the number of pages fits the file size,
 - the blocks are marked in use in the storage bitmap,
 - the type of the file agrees with its contents,
-- no block on the volume is allocated without an owner.
+- no block on any volume of the domain is allocated without an owner.
 
 If the map were wrong, the right blocks would be without an owner.  So after a
 crash that left such blocks, `-y` is needed.  It is also needed if both headers
 are damaged.  It repairs both.  `-n` then shows only the message for the
 extent map.
 
-If the volume has blocks without an owner, the map is never sure.  The message
-then ends with `, and it is not sure that the blocks are its own: only the
-owner can use it then`.  With `-y` a regular file keeps only the permission
-bits of its owner.  The group and all others lose their rights, and set-id bits
-are removed.
+If any volume of the domain has blocks without an owner, the map is never
+sure.  The message then ends with `, and it is not sure that the blocks are its
+own: only the owner can use it then`.  With `-y` a regular file keeps only the
+permission bits of its owner.  The group and all others lose their rights, and
+set-id bits are removed.
 
 If the first pass of `-p` finds anything that needs `-y`, or that has no
 repair, `-p` repairs nothing.  The same is so if the journal cannot be read or
