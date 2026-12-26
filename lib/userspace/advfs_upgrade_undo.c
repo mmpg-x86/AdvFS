@@ -341,7 +341,9 @@ advfs_undo_write(advfs_undo_data_t *u, const advfs_upgrade_plan_t *plan,
 	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		free(e);
-		return failed(path, strerror(errno));
+		return failed(path, errno == EEXIST ? "there is a file with "
+		    "this name already, which can be the only way back from "
+		    "another upgrade" : strerror(errno));
 	}
 	if (fstat(fd, &st) != 0 || fstat(vol_fd, &vst) != 0)
 		rc = failed(path, strerror(errno));

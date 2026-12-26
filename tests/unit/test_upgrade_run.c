@@ -296,6 +296,8 @@ test_options(const char *image)
 	snprintf(cmd, sizeof(cmd), "%s -U %s", FSCK_PATH, undo);
 	CHECK(prog(cmd, path) == 8);
 	CHECK(strstr(out, "still has version 4") != NULL);
+	CHECK(strstr(out, "there is a file with this name already") != NULL);
+	CHECK(strstr(out, "the undo file could not be written") != NULL);
 	CHECK(prog(FSCK_PATH " -U none", path) == 1);
 	CHECK(strstr(out, "Keep these 96 bytes") != NULL);
 	snprintf(cmd, sizeof(cmd), "%s -R %s", FSCK_PATH, undo);

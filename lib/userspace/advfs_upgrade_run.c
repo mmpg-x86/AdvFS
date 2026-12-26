@@ -44,6 +44,7 @@ struct run {
 	bool		 may_plan;	/* those can be */
 	const char	*step;		/* for a message */
 	bool		 saved;		/* the undo file is written */
+	bool		 unsaved;	/* it cannot be written */
 	bool		 copies;	/* those of the header can be there */
 	bool		 held;		/* signals wait, and mask was before */
 	sigset_t	 mask;
@@ -391,6 +392,7 @@ prepare(struct run *r)
 		return print_sb(r);
 	rc = advfs_undo_write(&r->undo, &r->plan, vol->fd, r->how->undo);
 	r->saved = rc == ADVFS_E_OK;
+	r->unsaved = rc == ADVFS_E_IO;
 	return rc;
 }
 
@@ -537,6 +539,7 @@ advfs_upgrade_run(advfs_dom_t *dom, const struct advfs_upgrade_how *how,
 	rc = steps(&r, state);
 	if (rc != ADVFS_E_OK)
 		fprintf(out, "The upgrade stopped at %s: %s\n", r.step,
+		    r.unsaved ? "the undo file could not be written" :
 		    rc == ADVFS_E_IO ? "a read or write failed" :
 		    rc == ADVFS_E_NOMEM ? "there is not enough memory" :
 		    rc == ADVFS_E_SIZE_OVERFLOW ? "there is not enough space" :
