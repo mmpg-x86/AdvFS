@@ -16,6 +16,14 @@
 #include "advfs5_blk.h"
 #include "advfs5_hdrs.h"
 
+/* Gets what would be written, in place of the device.  Both return ADVFS_E_. */
+struct advfs5_sink {
+	int		(*write)(void *ctx, uint64_t pos, const void *buf,
+			    size_t len);
+	int		(*flush)(void *ctx);
+	void		*ctx;
+};
+
 typedef struct advfs5_dev {
 	const char	*path;
 	int		 fd;
@@ -32,6 +40,7 @@ typedef struct advfs5_dev {
 	uint64_t	 nblk;
 	bool		 newer;		/* has something incompatible that is not
 					 * known here: only to look at */
+	const struct advfs5_sink *sink;	/* set by the caller, or NULL */
 	bool		 cut_log;	/* set by the caller: a log that is
 					 * damaged ends in front of that */
 } advfs5_dev_t;

@@ -197,6 +197,8 @@ advfs5_vol_write(const advfs5_dev_t *v, uint64_t pos, const void *buf,
 	advfs_io_ops_t io;
 	int fd = v->fd;
 
+	if (v->sink != NULL)
+		return v->sink->write(v->sink->ctx, pos, buf, len);
 	advfs_io_posix_init(&io, &fd);
 	return io.write(io.ctx, pos, buf, len) == 0 ? ADVFS_E_OK : ADVFS_E_IO;
 }
@@ -207,6 +209,8 @@ advfs5_vol_flush(const advfs5_dev_t *v)
 	advfs_io_ops_t io;
 	int fd = v->fd;
 
+	if (v->sink != NULL)
+		return v->sink->flush(v->sink->ctx);
 	advfs_io_posix_init(&io, &fd);
 	return io.flush(io.ctx) == 0 ? ADVFS_E_OK : ADVFS_E_IO;
 }
