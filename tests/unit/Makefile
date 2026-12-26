@@ -14,12 +14,14 @@ MKFS_PATH        ?= $(abspath ../../tools/mkfs/mkfs_advfs)
 FSCK_PATH        ?= $(abspath ../../tools/fsck/fsck_advfs)
 ADVFSDB_PATH     ?= $(abspath ../../tools/advfsdb/advfsdb)
 POPULATE_PATH    ?= $(abspath ../../tools/advfsimg-populate/advfsimg-populate)
+VRESTORE_PATH    ?= $(abspath ../../tools/advfs-vrestore/advfs-vrestore)
 REPLAY_PATH      ?= $(abspath ../../tools/advfs-replay/advfs-replay)
 IMAGES_DIR       ?= $(abspath ../images)
 TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_replay test_layout test_corrupt \
                     test_lib test_regress_001 test_bmtr_fs_stat test_dom \
-                    test_check test_salvage test_fsck test_jrnl
+                    test_check test_salvage test_fsck test_jrnl \
+                    test_vrestore
 
 .PHONY: check clean all fixtures
 
@@ -104,6 +106,13 @@ test_fsck: test_fsck.c log_image.h io_fault.so $(LIBA) $(LIBU)
 
 test_jrnl: test_jrnl.c log_image.h $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_jrnl.c $(LIBU) $(LIBA)
+
+test_vrestore: test_vrestore.c eio_preload.so
+	$(CC) $(CFLAGS) -D_XOPEN_SOURCE=700 -DVRESTORE_PATH='"$(VRESTORE_PATH)"' \
+	    -DPRELOAD_PATH='"$(abspath eio_preload.so)"' -o $@ test_vrestore.c
+
+eio_preload.so: eio_preload.c
+	$(CC) -std=c99 -Wall -Wextra -Werror -shared -fPIC -o $@ eio_preload.c
 
 test_check: test_check.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_check.c $(LIBU) $(LIBA)

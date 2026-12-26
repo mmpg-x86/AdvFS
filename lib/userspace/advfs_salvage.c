@@ -991,8 +991,8 @@ copy_unnamed(struct sv *sv, int top)
 }
 
 /* *made: it was not there.  *mode: what it had. */
-static int
-open_target(const char *dir, mode_t *mode, bool *made)
+int
+advfs_target_open(const char *dir, mode_t *mode, bool *made)
 {
 	struct dirent *de;
 	struct stat st;
@@ -1147,7 +1147,7 @@ salvage(advfs_dom_t *dom, const char *dir, FILE *log)
 	}
 	advfs_jrnl_free(&j);
 
-	top = open_target(dir, &mode, &made);
+	top = advfs_target_open(dir, &mode, &made);
 	if (top < 0) {
 		rc = ADVFS_E_IO;
 		goto out;
