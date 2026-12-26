@@ -337,8 +337,7 @@ static bool
 index_valid(const advfs5_root_t *t, uint32_t blk_size)
 {
 	if (t->type != ADVFS5_TREE_NAMES || t->hash == 0 ||
-	    t->state > ADVFS5_INDEX_OLD || t->spare[0] || t->spare[1] ||
-	    t->spare[2] || t->spare[3])
+	    t->state > ADVFS5_INDEX_OLD)
 		return false;
 	if (t->count == 0)
 		return t->root == 0 && t->height == 0;
