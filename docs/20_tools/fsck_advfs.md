@@ -368,8 +368,9 @@ the file:
 - it has links, and its times, file number and directory make sense,
 - it has no set-id bit, if the header of the record itself is damaged.
 
-Else only `-y` does.  If the header of the record itself is damaged, the
-message can have one of these endings:
+Else only `-y` does.  With `-y`, a directory whose `.` is damaged but whose
+`..` is right still counts as a directory.  If the header of the record itself
+is damaged, the message can have one of these endings:
 
 | Ending | What `-y` does |
 |--------|----------------|
@@ -392,6 +393,11 @@ the file.  The other owner keeps its blocks.  The same message is used if the
 record behind the header makes no sense.  If a page of the metadata cannot be
 read, the message ends with `, and it is not known whether other files have its
 blocks`, and there is no repair.
+
+The message can also end with `, and so has another one with the same blocks`.
+Either of the two files can have the right map, so neither is written, and
+`fsck_advfs` exits with 4, also with `-y`.  Save the files with `-S`.  It cannot
+copy the contents of these two.
 
 `-p` repairs an extent map only if also all of this is true:
 
