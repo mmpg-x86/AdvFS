@@ -1834,6 +1834,10 @@ versions 2, 3 and 4:
 $ fsck_advfs -S saved vol1.img vol2.img
 ```
 
+Volumes of version 1 are read, too.  This is EXPERIMENTAL.  Their layout is not
+known, so they are read like version 2, which is a guess.  Look at the contents
+of all files.  The exit status is 4.
+
 Support is limited to what was tested.  See
 [What was tested](../50_validation/tru64_images.md#what-was-tested).  No
 Tru64 system was available.  Do not rely on the copy as the only one: keep the
@@ -1904,6 +1908,7 @@ Messages for these volumes include:
 
 | Message | Meaning |
 |---------|---------|
+| `<volume>: EXPERIMENTAL: a volume of version 1, whose layout is not known.  It is read like version 2, which is a guess: look at the contents of all files.` | Printed for each volume of version 1.  See above. |
 | `Volume <n> was not unmounted, and only Tru64 UNIX can replay its log: ...` | The last changes can be missing or incomplete. |
 | `The domain has <n> volumes, but only <m> were given.` | Give all volumes. |
 | `Volumes <a> and <b> have the ids of different domains. ...` | The copy goes on.  If the volumes are not of the same domain, the files are wrong: save those of each domain alone. |

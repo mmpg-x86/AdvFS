@@ -13,8 +13,8 @@ directory.  The directory is on a new volume, which is mounted.  Then it
 compares the copy with the old volume.
 
 The old volume can be one of the Linux module or one of Tru64 UNIX (on-disk
-versions 2 to 4).  Support for Tru64 is limited to
-[what was tested](../50_validation/tru64_images.md#what-was-tested).
+versions 2 to 4, and version 1 as an experiment).  Support for Tru64 is limited
+to [what was tested](../50_validation/tru64_images.md#what-was-tested).
 
 **Warning:** ACLs of Tru64 UNIX are not in force on the new volume.  Files can
 be readable for more users than before.  Check the permissions of the new files
@@ -156,6 +156,7 @@ The tool cannot replay the log of Tru64 UNIX.
 
 | Tru64 volume | What happens without `-i` |
 |--------------|---------------------------|
+| version 1 (EXPERIMENTAL) | nothing is copied |
 | version 2 or 3, unmounted | copied |
 | version 2 or 3, not unmounted | nothing is copied |
 | version 4 | nothing is copied, also if it was unmounted |
@@ -166,6 +167,16 @@ unmount.  Whenever the log can be needed, the tool says:
 ```
 The last changes can be in the log of Tru64 UNIX only, also after a clean unmount.  This tool cannot replay it.
 ```
+
+The layout of version 1 is not known.  Such a volume is read like version 2,
+which is a guess.  The tool says so for each volume:
+
+```
+<volume>: EXPERIMENTAL: a volume of version 1, whose layout is not known.  It is read like version 2, which is a guess: look at the contents of all files.
+```
+
+With `-i` it is copied.  Look at the contents of all files.  The comparison
+reads the old volume in the same way, so it does not show a wrong guess.
 
 Without `-i` it then stops:
 

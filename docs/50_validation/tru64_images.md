@@ -25,8 +25,9 @@ on-disk versions 2, 3 and 4.  See
 other tools and modes refuse such volumes.  Support is limited to what is
 listed here.  No Tru64 system was available.
 
-**Generated images** (`make tru64`).  26 domains, versions 2, 3 and 4, made by
-`tests/tru64-image/mktru64.py` from the layout in the HP sources.  All files
+**Generated images** (`make tru64`).  32 domains, versions 2, 3 and 4 and one
+with the number of version 1, made by `tests/tru64-image/mktru64.py` from the
+layout in the HP sources.  All files
 that `-S` copies are compared with listings: names, types, contents, modes,
 modification times, link counts, link targets and `user.*` attributes.  Owners
 are not compared, nor are sticky bits and the set-id bits of files.  Device
@@ -36,6 +37,10 @@ The single-volume images are also damaged at random and read again, with
 `fsck_advfs` built with the address and undefined behaviour sanitizers.  These
 images are not real Tru64 volumes.  See
 [NOTES.md](../../tests/tru64-image/NOTES.md).
+
+**Version 1** is EXPERIMENTAL.  Its layout is not known, and it is read like
+version 2, which is a guess.  The one image of version 1 shows only that the
+number is accepted.
 
 **Real volumes**, by hand, not part of the tests.  Six domains (8 images) that
 Tru64 UNIX 5.1B made for the tests of

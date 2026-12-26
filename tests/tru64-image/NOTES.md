@@ -66,6 +66,7 @@ Cases with other names:
 | Case | Contents |
 |------|----------|
 | v2-tags, v3-raised | `tags` with BMT pages of version 2, all or only page 0 raised |
+| v1-tags | Like v2-tags, with the version number 1 in all pages.  It shows only that the number is accepted, not that the layout is right |
 | v2-frags | `frags` with frag groups of version 0 |
 | v3-raised-frags | The same, and new groups of version 1 after the raise |
 | v2-small, v3-raised-small | The same with less in it, small with `xz` |
