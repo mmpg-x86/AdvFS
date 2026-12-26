@@ -839,6 +839,68 @@ old_blk_free(const advfs5_build_t *b)
 	    blk % 8U & 3U) == 0;
 }
 
+/* The few pages of an empty log that something is written to, one of them twice */
+struct log_pages {
+	uint64_t	 blk[8];
+	uint8_t		 data[8][ADVFS5_LOG_PGSZ];
+	uint32_t	 n;
+};
+
+static int
+log_write(void *ctx, uint64_t pos, const void *buf, size_t len)
+{
+	struct log_pages *l = ctx;
+	uint64_t blk = pos / ADVFS_UPGRADE_BLK;
+	size_t off;
+	uint32_t i;
+
+	if (pos % ADVFS5_LOG_PGSZ != 0 || len % ADVFS5_LOG_PGSZ != 0)
+		return ADVFS_E_CORRUPT;
+	for (off = 0; off < len; off += ADVFS5_LOG_PGSZ, blk++) {
+		for (i = 0; i < l->n && l->blk[i] != blk; i++)
+			;
+		if (i == sizeof(l->blk) / sizeof(l->blk[0]))
+			return ADVFS_E_CORRUPT;
+		l->n += i == l->n;
+		l->blk[i] = blk;
+		memcpy(l->data[i], (const uint8_t *)buf + off,
+		    ADVFS5_LOG_PGSZ);
+	}
+	return ADVFS_E_OK;
+}
+
+static int
+log_flush(void *ctx)
+{
+	(void)ctx;
+	return ADVFS_E_OK;
+}
+
+static int
+make_log(struct plan *p)
+{
+	struct log_pages *l = calloc(1, sizeof(*l));
+	const struct advfs5_sink sink = {
+		.write = log_write, .flush = log_flush, .ctx = l,
+	};
+	const advfs5_dev_t v = {
+		.path = "", .fd = -1, .rw = true, .h = &p->b.h, .vd = 1,
+		.blk_size = ADVFS_UPGRADE_BLK, .blk_bits = 12,
+		.nblk = p->b.nblk, .sink = &sink,
+	};
+	uint32_t i;
+	int rc;
+
+	if (l == NULL)
+		return ADVFS_E_NOMEM;
+	rc = advfs5_jrnl_format(&v);
+	for (i = 0; i < l->n && rc == ADVFS_E_OK; i++)
+		rc = p->want != NULL ? put_planned(p, l->blk[i], l->data[i]) :
+		    put_sum(p, l->blk[i], l->data[i]);
+	free(l);
+	return rc;
+}
+
 static int
 run(struct plan *p, const struct advfs5_build_opt *opt, uint64_t *nfree)
 {
@@ -867,6 +929,8 @@ run(struct plan *p, const struct advfs5_build_opt *opt, uint64_t *nfree)
 	if (rc == ADVFS_E_OK)
 		rc = advfs5_build_finish(&p->b, p->entry, p->nentry,
 		    &p->fset);
+	if (rc == ADVFS_E_OK && (p->want != NULL || p->sum != NULL))
+		rc = make_log(p);
 	if (rc == ADVFS_E_OK && advfs_dom_nio(p->dom) > 0)
 		rc = ADVFS_E_IO;
 	return rc == ADVFS_E_OK && !old_blk_free(&p->b) ? ADVFS_E_CORRUPT : rc;
@@ -974,8 +1038,8 @@ strike(uint8_t *bits, uint64_t at, uint64_t cnt)
 
 /*
  * Make all blocks once more, to keep their checksums.  A block of the plan has to
- * be one of them, or of the log or the unit with the copy of the header, and none
- * can be there twice.
+ * be one of them, or of the unit with the copy of the header, or be a part of the
+ * log that nothing is written to.  None can be there twice.
  */
 static int
 sum_up(advfs_dom_t *dom, advfs_upgrade_plan_t *plan)
@@ -992,12 +1056,12 @@ sum_up(advfs_dom_t *dom, advfs_upgrade_plan_t *plan)
 		return ADVFS_E_NOMEM;
 	memcpy(left, plan->blk, size);
 	rc = run(&p, &plan->opt, NULL);
-	ok = rc == ADVFS_E_OK && same_plan(&p, plan) && strike(left,
-	    ADVFS_R64(plan->h.log_blk), plan->log_cnt) && (far == 0 ||
+	ok = rc == ADVFS_E_OK && same_plan(&p, plan) && (far == 0 ||
 	    strike(left, far, ADVFS5_HDR_UNIT / ADVFS_UPGRADE_BLK));
 	for (i = 0; i < plan->nsum && ok; i++)
 		ok = plan->sum[i].blk < plan->nblk &&
 		    strike(left, plan->sum[i].blk, 1);
+	(void)strike(left, ADVFS_R64(plan->h.log_blk), plan->log_cnt);
 	for (i = 0; i < size && ok; i++)
 		ok = left[i] == 0;
 	free(left);

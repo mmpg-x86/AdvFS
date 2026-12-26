@@ -54,8 +54,9 @@ typedef struct advfs_upgrade_plan {
 	uint8_t		*blk;		/* a bit for each block with something
 					 * new, also those of the log and of
 					 * the copy of the header */
-	advfs_upgrade_sum_t *sum;	/* the others, in the order in which
-					 * they are made */
+	advfs_upgrade_sum_t *sum;	/* all that get contents, but not the
+					 * header, in the order in which they
+					 * are made */
 	uint64_t	 nsum;
 } advfs_upgrade_plan_t;
 
@@ -72,8 +73,8 @@ int advfs_upgrade_plan(advfs_dom_t *dom, uint64_t log_size, bool index,
 void advfs_upgrade_plan_free(advfs_upgrade_plan_t *plan);
 
 /*
- * Give all blocks of the plan to put, but not the header, its copies and the log,
- * for which advfs5_jrnl_format() is.  Blocks come in any order, each of them once.
+ * Give all blocks of the plan to put, but not the header and its copies.  They
+ * come in any order, each of them once.
  * One that is not in the plan, or has other contents there, is never given out:
  * this stops then with ADVFS_E_CORRUPT.  So it does at the end if one is missing.
  */

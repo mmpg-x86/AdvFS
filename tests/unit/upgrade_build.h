@@ -87,8 +87,6 @@ built_open(struct built *b, const char *image, FILE *log)
 	b->v.blk_bits = 12;
 	b->rc = advfs_upgrade_build(&dom, &b->plan, built_put, b);
 	if (b->rc == ADVFS_E_OK)
-		b->rc = advfs5_jrnl_format(&b->v);
-	if (b->rc == ADVFS_E_OK)
 		b->rc = advfs5_check(&b->v, 1, log, &b->res);
 	if (b->rc == ADVFS_E_OK)
 		b->rc = advfs5_fs_open(&b->fs, &b->v, 1);
