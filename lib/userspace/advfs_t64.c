@@ -1009,11 +1009,13 @@ t64_bmt(const advfs_src_t *src, uint32_t i)
 	return &src->dom->vol[i].rsv[ADVFS_RSV_BMT];
 }
 
-/* The version of the volume that a page is from, if it is not damaged */
+/* The version of the volume that a page is from, if it is not damaged.  The
+ * older ones have the same structures as version 3. */
 static uint32_t
 version_of(const advfs_bmt_page_t *pg)
 {
-	return pg->megaVersion == ADVFS_T64_OLD_VERSION ?
+	return pg->megaVersion >= ADVFS_T64_GUESS_VERSION &&
+	    pg->megaVersion <= ADVFS_T64_OLD_VERSION ?
 	    ADVFS_T64_OLD_VERSION + 1U : pg->megaVersion;
 }
 
@@ -1024,6 +1026,9 @@ bmt_page_ok(const advfs_t64_t *t, const advfs_bmt_page_t *pg,
 {
 	uint32_t i;
 
+	/* Elsewhere this number is damage */
+	if (pg->megaVersion == ADVFS_T64_GUESS_VERSION && !t->guess)
+		return false;
 	if (version_of(pg) != t->version || pg->freeMcellCnt >
 	    ADVFS_BSPG_CELLS || pg->nextfreeMCId.cell >= ADVFS_BSPG_CELLS ||
 	    (page != NULL && pg->pageId != *page))
@@ -1418,6 +1423,13 @@ vols_identify(advfs_t64_t *t)
 		if (version_of(&pg) >= FIRST_VALID_FS_VERSION &&
 		    version_of(&pg) <= LAST_VALID_FS_VERSION)
 			cnt[version_of(&pg)]++;
+		if (pg.megaVersion == ADVFS_T64_GUESS_VERSION) {
+			t->guess = true;
+			bad(t, "%s: EXPERIMENTAL: a volume of version 1, whose "
+			    "layout is not known.  It is read like version 2, "
+			    "which is a guess: look at the contents of all "
+			    "files.", v->path);
+		}
 		idx[i] = vol_index(&pg);
 		for (k = 0; k < i && idx[i] != 0; k++) {
 			if (idx[k] != idx[i])

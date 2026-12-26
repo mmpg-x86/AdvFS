@@ -3,7 +3,8 @@
 /*
  * advfs_t64.h -- read the files of a domain made by Tru64 UNIX.
  *
- * For volumes of the on-disk versions 3 and 4 that can be damaged.  Nothing
+ * For volumes of the on-disk versions 2 to 4 that can be damaged, and as an
+ * experiment those of version 1, which are read like version 2.  Nothing
  * is ever written to them.  The log is not replayed, as only Tru64 can do
  * that; what was in it and not yet in its place is missing.
  */
@@ -50,6 +51,7 @@ typedef struct advfs_t64 {
 	advfs_dom_t	*dom;
 	FILE		*log;
 	uint32_t	 version;
+	bool		 guess;		/* a volume has version 1 */
 	uint32_t	 nbad;		/* problems reported to log */
 	uint64_t	 max_pgs;	/* no file has more */
 	advfs_t64_set_t	*set;

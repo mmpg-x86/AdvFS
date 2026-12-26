@@ -133,6 +133,10 @@ typedef struct advfs_attr {
 	advfs_tag_t	dir;		/* the directory that it is in */
 } advfs_attr_t;
 
+/* The first on-disk version of Tru64.  Its layout is not known, so it is read
+ * like version 2 (ADVFS_T64_OLD_VERSION), which is a guess. */
+#define ADVFS_T64_GUESS_VERSION	1U
+
 /*
  * Whether a file was deleted while it was in use.  The kernel then clears the
  * directory together with the links; no links alone are damage.

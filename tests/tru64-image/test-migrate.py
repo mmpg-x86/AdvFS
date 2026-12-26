@@ -92,6 +92,7 @@ def refused(t):
         fail('it made the directory')
     t.refuse(8, 'With -i it goes on', '-a', t.img('v4-basic'), t.new)
     t.refuse(8, 'With -i it goes on', '-a', t.img('v3-dirtylog'), t.new)
+    t.refuse(8, 'EXPERIMENTAL', '-a', t.img('v1-tags'), t.new)
     t.refuse(8, 'With -i it goes on', '-a', '-f', 'volumes',
              t.img('v3-volumes.1'), t.new)
     t.refuse(8, 'no fileset with the name "none"', '-a', '-f', 'none', v3,

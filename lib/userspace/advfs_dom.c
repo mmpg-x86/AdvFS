@@ -1156,7 +1156,7 @@ page_tru64(advfs_volume_t *v)
 	uint32_t i, tag, vd = 0;
 
 	if (vol_read_at(v, at, &pg, sizeof(pg)) != 0 ||
-	    pg.pageId != 0 || pg.megaVersion < ADVFS_T64_OLD_VERSION ||
+	    pg.pageId != 0 || pg.megaVersion < ADVFS_T64_GUESS_VERSION ||
 	    pg.megaVersion > LAST_VALID_FS_VERSION)
 		return false;
 	for (i = 0; i < ADVFS_T64_RSVD_TAGS - 2U; i++) {

@@ -308,10 +308,11 @@ def dirtylog(c, **kw):
 
 def raised(c, first=3, **kw):
     """Raised from version 2 to 3: only page 0 of each BMT has the new number.
-    With first=2 the volume was never raised."""
+    With first=2 the volume was never raised, and with first=1 it is one of
+    version 1, if that is like version 2."""
     tags(c, **kw)
     for v in c.dom.vols:
-        v.set_page_versions(2)
+        v.set_page_versions(min(first, 2))
         v.set_page_versions(first, [0])
 
 
@@ -374,6 +375,7 @@ for f in (basic, frags, sparse, extents, dirs, special, proplists, sets,
     CASES['v3-' + f.__name__] = (f, {'version': 3})
 CASES['v3-raised'] = (raised, {'version': 3})
 CASES['v2-tags'] = (raised, {'version': 3, 'first': 2})
+CASES['v1-tags'] = (raised, {'version': 3, 'first': 1})
 CASES['v2-small'] = (small_frags, {'version': 3, 'frag_version': 0})
 CASES['v3-raised-small'] = (small_frags, {'version': 3, 'frag_version': 0,
                                           'new': True})

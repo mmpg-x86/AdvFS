@@ -160,7 +160,10 @@ def good(t, cases, xattrs):
             # its map, so it looks like one that lost it.
             ok = rc == 4 and log.count('has a size but no blocks') == 1
         else:
-            ok = rc == left.get(case[3:], 0)
+            # Version 1 is read by a guess
+            guess = 'EXPERIMENTAL' in log
+            ok = guess == case.startswith('v1') and rc == (
+                4 if guess else left.get(case[3:], 0))
         if not ok:
             fail(case, 'exit status', rc, log)
         for path in sorted(glob.glob(os.path.join(t.images, case + '.*'))):
@@ -454,8 +457,8 @@ def main(argv):
         cases = sorted(os.path.basename(p)[:-len('.img')].split('.')[0]
                        for p in glob.glob(os.path.join(argv[2], '*.img')))
         cases = sorted(set(cases))
-        if len(cases) != 31:
-            fail('there are', len(cases), 'images and not 31')
+        if len(cases) != 32:
+            fail('there are', len(cases), 'images and not 32')
         try:
             os.setxattr(t.tmp, 'user.x', b'y')
             xattrs = True
