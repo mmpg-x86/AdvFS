@@ -3,7 +3,8 @@
 # Truncates and deletions on version 5 that a power cut has interrupted. A mount goes on
 # with them in the background: it must not take long, the files are as after the
 # truncate at once, and an unmount, a remount, a freeze or another power cut in the
-# middle does no harm. For scripts/qemu-xfstests.sh, which runs it in a VM:
+# middle does no harm, nor does the removal of a volume. For scripts/qemu-xfstests.sh,
+# which runs it in a VM:
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/v5-unfinished.sh
 set -u
 M=/mnt/test W=/mnt/v5 I=/mnt/v5/vol.img V=
@@ -12,7 +13,7 @@ umount $M 2>/dev/null
 mkdir -p $M $W
 mount -t tmpfs -o size=3g none $W || exit 1
 cat > /tmp/files.py <<'P'
-"""files.py make|cut|check|grow <mountpoint>: t0 and t1 are cut to a tenth, gone is
+"""files.py make|cut|check|grow|... <mountpoint>: t0 and t1 are cut to a tenth, gone is
 deleted. They have a piece for each block, so that this takes many transactions."""
 import ctypes, errno, fcntl, os, sys, time
 what, m = sys.argv[1:3]
@@ -71,6 +72,18 @@ elif what == "cut":
         break
     time.sleep(float(sys.argv[3]))
     fcntl.ioctl(root, 0x8004587D, b"\1\0\0\0")
+elif what == "short":       # t0 and t1 without a power cut
+    for k in (0, 1):
+        os.truncate(f"{m}/t{k}", keep)
+elif what == "delete":      # gone, and the power goes when it has no name
+    root = os.open(m, 0)
+    if os.fork() == 0:
+        os.unlink(f"{m}/gone")
+        os._exit(0)
+    while os.path.exists(f"{m}/gone"):
+        pass
+    fcntl.ioctl(root, 0x8004587D, b"\1\0\0\0")
+    os.wait()
 elif what == "one":         # only t1
     check(os.open(f"{m}/t1", os.O_RDONLY), 1, keep)
 elif what == "check":
@@ -106,6 +119,14 @@ with open(sys.argv[1], "r+b") as f:
             n += 1
 print(n)
 sys.exit(not n)
+P
+cat > /tmp/volume.py <<'P'
+"""volume.py <mountpoint> add <device> | remove <number>"""
+import fcntl, os, struct, sys
+m, what, vol = sys.argv[1:]
+add = what == "add"
+fcntl.ioctl(os.open(m, 0), 1 << 30 | 264 << 16 | ord("A") << 8 | (1 if add else 2),
+            struct.pack("256sII", vol.encode() if add else b"", 0 if add else int(vol), 0))
 P
 
 bad=0
@@ -261,8 +282,48 @@ damaged() {	# block size, files
 		umount $M
 	done
 }
+# Remove a volume that has blocks of a file whose deletion goes on
+removed() {	# block size
+	local J=$W/two.img U i
+	mkfs "$1" 1000 || { fail "$1: mkfs"; return; }
+	truncate -s 1000m $J
+	U=$(losetup -f --show $J)
+	slow 0
+	mnt && python3 /tmp/volume.py $M add "$U" || { fail "$1: no second volume"; return; }
+	python3 /tmp/files.py make $M && python3 /tmp/files.py short $M || fail "$1: make for two"
+	umount $M
+	losetup -d "$U"
+	cp --sparse=always $I $W/full.img; cp --sparse=always $J $W/full2.img
+	for ((i = 0; i < 10; i++)); do
+		# Sometimes all of it is deleted before the cut
+		restore full.img
+		cp --sparse=always $W/full2.img $J; U=$(losetup -f --show $J)
+		slow 0
+		mnt "volumes=$U" || { fail "$1: no mount with two"; return; }
+		python3 /tmp/files.py delete $M
+		umount $M
+		slow 1000; dmesg -C
+		mnt "volumes=$U" || { fail "$1: no mount with two after a cut"; return; }
+		[ "$(state 'in the background')" = 0 ] || break
+		umount $M; losetup -d "$U"
+	done
+	[ $i -lt 10 ] || { fail "$1: nothing is left for two volumes"; return; }
+	python3 /tmp/volume.py $M remove 2 || fail "$1: a volume cannot be removed"
+	[ "$(state 'finished deleting')" = 0 ] || fail "$1: it was too late for the test"
+	python3 /tmp/files.py check $M || fail "$1: without the volume"
+	losetup -d "$U"; rm -f $J
+	slow 0
+	finished || fail "$1: not finished without the volume"
+	python3 /tmp/files.py check $M || fail "$1: finished without the volume"
+	umount $M
+	check "$1: without the volume"
+	mnt || fail "$1: no mount without the volume"
+	umount $M
+	rm -f $W/full.img $W/full2.img
+}
 for b in ${V5_BLOCKS:-4 16 64}; do
 	all "$b"
+	removed "$b"
 	echo "blocks of $b KiB: done"
 done
 dmesg | grep -E "WARNING|BUG|KASAN" && bad=$((bad + 1))

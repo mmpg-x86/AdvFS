@@ -1193,8 +1193,9 @@ struct inode *advfs_v5_iget_deleted(struct super_block *sb, struct v5_set *set,
 	return v5_iget(sb, set, file, reuse, false, V5_WORK);
 }
 
-/* One from a file handle, which can be gone. A file without a name is one that
- * somebody has open. */
+/* One from a file handle or a look at the directory of files, which can be gone. A file
+ * without a name is one that somebody has open, or whose deletion goes on after a crash,
+ * see v5_inode.gone. */
 struct inode *advfs_v5_iget_handle(struct super_block *sb, struct v5_set *set,
     uint64_t file, uint32_t reuse)
 {
@@ -1205,10 +1206,8 @@ struct inode *advfs_v5_iget_handle(struct super_block *sb, struct v5_set *set,
 	inode = v5_iget(sb, set, file, reuse, false, V5_HANDLE);
 	if (inode == ERR_PTR(-ENOENT))
 		return ERR_PTR(-ESTALE);
-	/* Another file can have the number since the look at the directory. The blocks
-	 * of one that is gone are freed while it is in memory. */
-	if (!IS_ERR(inode) && (inode->i_generation != reuse ||
-	    V5_I(inode)->gone)) {
+	/* Another file can have the number since the look at the directory */
+	if (!IS_ERR(inode) && inode->i_generation != reuse) {
 		iput(inode);
 		return ERR_PTR(-ESTALE);
 	}

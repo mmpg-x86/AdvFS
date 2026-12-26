@@ -174,6 +174,17 @@ static int v5_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
 	return V5_FID_PARENT;
 }
 
+/* Nobody can open a file whose deletion goes on after a crash: its blocks are freed while
+ * it is in memory. Takes over the reference. */
+static struct dentry *v5_obtain(struct inode *inode)
+{
+	if (!IS_ERR(inode) && V5_I(inode)->gone) {
+		iput(inode);
+		return ERR_PTR(-ESTALE);
+	}
+	return d_obtain_alias(inode);
+}
+
 static struct dentry *v5_fh_to_dentry(struct super_block *sb, struct fid *fh,
     int len, int type)
 {
@@ -186,7 +197,7 @@ static struct dentry *v5_fh_to_dentry(struct super_block *sb, struct fid *fh,
 	set = advfs_v5_mounted_set(sb, fid->set, fid->set_reuse);
 	if (!set)
 		return ERR_PTR(-ESTALE);
-	return d_obtain_alias(advfs_v5_iget_handle(sb, set, fid->file,
+	return v5_obtain(advfs_v5_iget_handle(sb, set, fid->file,
 	    fid->reuse));
 }
 
@@ -201,7 +212,7 @@ static struct dentry *v5_fh_to_parent(struct super_block *sb, struct fid *fh,
 	set = advfs_v5_mounted_set(sb, fid->set, fid->set_reuse);
 	if (!set)
 		return ERR_PTR(-ESTALE);
-	return d_obtain_alias(advfs_v5_iget_handle(sb, set, fid->parent,
+	return v5_obtain(advfs_v5_iget_handle(sb, set, fid->parent,
 	    fid->parent_reuse));
 }
 
@@ -230,7 +241,7 @@ static struct dentry *v5_get_parent(struct dentry *child)
 		unlock_buffer(bh);
 	}
 	brelse(bh);
-	return d_obtain_alias(advfs_v5_iget_handle(dir->i_sb, V5_I(dir)->set,
+	return v5_obtain(advfs_v5_iget_handle(dir->i_sb, V5_I(dir)->set,
 	    file, reuse));
 }
 

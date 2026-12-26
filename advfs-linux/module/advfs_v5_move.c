@@ -504,7 +504,8 @@ static int move_files(struct part *p, struct v5_set *set)
 				return err;
 			continue;
 		}
-		/* Also one without a name that is still open */
+		/* Also one without a name that is still open, or whose deletion goes on
+		 * after a crash */
 		inode = advfs_v5_iget_handle(p->sb, set, num, reuse);
 		if (inode == ERR_PTR(-ESTALE))
 			continue;
