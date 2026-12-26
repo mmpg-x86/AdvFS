@@ -10,8 +10,8 @@
 
 ```
 mkfs_advfs [-F] [-s size[kmgt]] [-l size[kmgt]] [-f fileset] <device|image>
-mkfs_advfs -x v5 [-F] [-K] [-b 4k|16k|64k] [-s size] [-l size] [-d name]
-           [-f fileset] <device|image>
+mkfs_advfs -x v5 [-F] [-K] [-S] [-b 4k|16k|64k] [-s size] [-l size]
+           [-d name] [-f fileset] <device|image>
 ```
 
 `mkfs_advfs` makes a domain with one volume and one fileset.  The volume is a
@@ -162,10 +162,20 @@ Linux 6.17 or later.
 | `-s size` | As for version 4. |
 | `-F` | As for version 4. |
 | `-K` | Do not discard the device first. |
+| `-S` | Do not write the whole log.  For image files that have to stay small. |
 
 Without `-l` the log is 1/128 of a volume below 8 GiB, but at least the minimum
 above.  From 8 GiB on it is 1/2048 of the volume, at least 64 MiB and at most
 256 MiB.
+
+`mkfs_advfs` writes zeros over the whole log, so that the log owns its space on
+a thin pool or in a sparse image.  Else a write to a new part of the log can
+fail when the pool is full, and the volume loses its log.  These are plain
+writes, after the discard.  If they fail, `mkfs_advfs` fails and the volume is
+not valid.  With `-S` only the two ends of the log are written.  The upgrade
+with [`fsck_advfs -U`](fsck_advfs.md#upgrading-a-volume-to-version-5) always
+writes the whole log.  `-K` and `-S` without `-x v5` are refused with
+`mkfs_advfs: -K and -S are for version 5`.
 
 ```
 $ mkfs_advfs -x v5 -s 64m v.img
