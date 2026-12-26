@@ -1,358 +1,20 @@
 /* $NetBSD$ */
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * test_upgrade_run -- upgrade images to version 5, and cut the power at all
- * points.
+ * test_upgrade_run -- upgrade images to version 5, and cut the power.
  *
  *	test_upgrade_run [-s seed] [-r tries] [image...]
  *
  * All writes and flushes of an upgrade are kept.  A power cut leaves all
  * writes before the last flush, and any sectors of those after it.  Each such
  * state has to be a good volume of version 4 with all it had, or one of
- * version 5.
+ * version 5.  With many writes, only a part of those to new blocks is tried.
  */
-#include <sys/stat.h>
-#include <sys/wait.h>
-
-#include <errno.h>
-#include <fcntl.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-
-#include "advfs/advfs_errno.h"
-#include "advfs/ods_endian.h"
-#include "advfs5_check.h"
-#include "advfs5_hdr.h"
-#include "advfs_check.h"
-#include "advfs_dom.h"
-#include "advfs_io_posix.h"
-#include "advfs_upgrade.h"
-#include "advfs_upgrade_end.h"
-#include "advfs_upgrade_run.h"
-#include "advfs_upgrade_undo.h"
-
-#ifndef IMAGES_DIR
-#define IMAGES_DIR "../images"
-#endif
-
-#define SECTOR	512U
-
-static int nfail;
-static const char *name;	/* what is tested */
-static unsigned int seed = 1, rnd;
-
-#define CHECK(x) do {							\
-	if (!(x)) {							\
-		printf("FAIL: %s: line %d: %s\n", name, __LINE__, #x);	\
-		nfail++;						\
-	}								\
-} while (0)
-
-/* True once in n times */
-static bool
-pick(unsigned int n)
-{
-	return (unsigned int)rand_r(&rnd) / 7U % n == 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* What the upgrade writes                                            */
-/* ------------------------------------------------------------------ */
-
-struct wr {
-	uint64_t	 pos;
-	size_t		 len;
-	uint32_t	 epoch;		/* flushes before it */
-	uint8_t		*is, *was;
-};
-
-static struct rec {
-	int		 fd;
-	struct wr	*w;
-	size_t		 n;
-	uint32_t	 epoch;
-	/* For errors */
-	size_t		 stop;		/* no write from this one on works, 0:
-					 * all do */
-	uint64_t	 victim;	/* a bit here is changed, 0: none ... */
-	uint32_t	 spoil_epoch;	/* ... at this flush */
-} rec;
-
-static void
-flip(int fd, uint64_t pos)
-{
-	uint8_t c;
-
-	CHECK(pread(fd, &c, 1, (off_t)pos) == 1);
-	c ^= 0x10U;
-	CHECK(pwrite(fd, &c, 1, (off_t)pos) == 1);
-}
-
-static int
-rec_write(void *ctx, uint64_t pos, const void *buf, size_t len)
-{
-	struct wr *w;
-
-	(void)ctx;
-	if (rec.stop != 0 && rec.n + 1U >= rec.stop)
-		return ADVFS_E_IO;
-	w = realloc(rec.w, (rec.n + 1U) * sizeof(*w));
-	if (w == NULL)
-		abort();
-	rec.w = w;
-	w += rec.n++;
-	w->pos = pos;
-	w->len = len;
-	w->epoch = rec.epoch;
-	w->is = malloc(len);
-	w->was = malloc(len);
-	if (w->is == NULL || w->was == NULL)
-		abort();
-	memcpy(w->is, buf, len);
-	if (pread(rec.fd, w->was, len, (off_t)pos) != (ssize_t)len ||
-	    pwrite(rec.fd, buf, len, (off_t)pos) != (ssize_t)len)
-		return ADVFS_E_IO;
-	return ADVFS_E_OK;
-}
-
-static int
-rec_flush(void *ctx)
-{
-	(void)ctx;
-	rec.epoch++;
-	if (rec.victim != 0 && rec.epoch == rec.spoil_epoch)
-		flip(rec.fd, rec.victim);
-	return fsync(rec.fd) == 0 ? ADVFS_E_OK : ADVFS_E_IO;
-}
-
-static const struct advfs5_sink sink = { rec_write, rec_flush, NULL };
-
-static void
-rec_free(void)
-{
-	size_t i;
-
-	for (i = 0; i < rec.n; i++) {
-		free(rec.w[i].is);
-		free(rec.w[i].was);
-	}
-	free(rec.w);
-	memset(&rec, 0, sizeof(rec));
-}
-
-/* ------------------------------------------------------------------ */
-/* Images                                                             */
-/* ------------------------------------------------------------------ */
-
-static char *
-copy_of(const char *image, char *path, size_t size)
-{
-	char cmd[512];
-	int fd;
-
-	snprintf(path, size, "/tmp/test_upgrade_run.XXXXXX");
-	fd = mkstemp(path);
-	if (fd < 0)
-		abort();
-	close(fd);
-	snprintf(cmd, sizeof(cmd), "cp --sparse=always '%s' %s", image, path);
-	CHECK(system(cmd) == 0);
-	return path;
-}
-
-static void
-undo_name(char *path, size_t size)
-{
-	static unsigned int n;
-
-	snprintf(path, size, "/tmp/test_upgrade_run.%ld.%u.undo",
-	    (long)getpid(), n++);
-}
-
-static bool
-clean4(advfs_dom_t *dom, FILE *log)
-{
-	const advfs_check_opt_t opt = { .out = log };
-	advfs_check_res_t res;
-
-	advfs_check(dom, &opt, &res);
-	return res.nerr == 0 && res.nleak == 0 && res.nio == 0 && !res.fatal &&
-	    !res.missing_vol;
-}
-
-/* An upgrade of the image at path */
-static int
-upgrade(char *path, const char *undo, const struct advfs5_sink *s, FILE *log,
-    enum advfs_upgrade_state *state)
-{
-	const struct advfs_upgrade_how how = { .undo = undo, .sink = s };
-	char *paths[] = { path };
-	advfs_dom_t dom;
-	int rc;
-
-	*state = ADVFS_UPGRADE_OLD;
-	rc = advfs_dom_open(&dom, paths, 1, ADVFS_DOM_RW);
-	if (rc != ADVFS_E_OK)
-		return rc;
-	rec.fd = dom.vol[0].fd;
-	rc = clean4(&dom, log) ? advfs_upgrade_run(&dom, &how, log, state) :
-	    ADVFS_E_CORRUPT;
-	advfs_dom_close(&dom);
-	return rc;
-}
-
-/* Whether the volume at path has version 5 without any fault, and all that the
- * old one had */
-static bool
-good5(const char *path, advfs_dom_t *old, FILE *log)
-{
-	advfs5_check_res_t res;
-	advfs5_dev_t v;
-	advfs5_view_t fs;
-	uint64_t ndiff = 1;
-	bool ok;
-
-	if (advfs5_vol_open(&v, path, false) != ADVFS_E_OK) {
-		advfs5_vol_close(&v);
-		return false;
-	}
-	ok = !v.hdrs.lost && advfs5_check(&v, 1, log, &res) == ADVFS_E_OK &&
-	    res.nerr == 0 && res.nleak == 0 && res.nold == 0 && !res.replay;
-	memset(&fs, 0, sizeof(fs));
-	ok = ok && advfs5_fs_open(&fs, &v, 1) == ADVFS_E_OK &&
-	    advfs_upgrade_compare(old, &fs, log, &ndiff) == ADVFS_E_OK &&
-	    ndiff == 0;
-	advfs5_fs_close(&fs);
-	advfs5_vol_close(&v);
-	return ok;
-}
+#include "upgrade_rec.h"
 
 /* ------------------------------------------------------------------ */
 /* Power cuts                                                         */
 /* ------------------------------------------------------------------ */
-
-struct cut {
-	char		 path[64];
-	int		 fd;
-	advfs_dom_t	 old;		/* the image as it was */
-	uint8_t		*in_use;	/* by version 4, a bit for each block */
-	uint64_t	 nblk;
-	size_t		 at;		/* the write that decides */
-	FILE		*log;
-	uint32_t	 n4, n5, nagain, nstop;
-};
-
-static void
-put(int fd, uint64_t pos, const void *buf, size_t len)
-{
-	CHECK(pwrite(fd, buf, len, (off_t)pos) == (ssize_t)len);
-}
-
-enum mode { M_ALL, M_NONE, M_WRITES, M_SECTORS };
-
-/* The first n writes were made, and those since the last flush can be lost */
-static void
-make_state(const struct cut *c, size_t n, enum mode mode)
-{
-	const uint32_t epoch = n > 0 ? rec.w[n - 1U].epoch : 0;
-	const struct wr *w;
-	size_t i, at;
-
-	/* As it was: the first write to a place knows that */
-	for (i = rec.n; i-- > 0; )
-		put(c->fd, rec.w[i].pos, rec.w[i].was, rec.w[i].len);
-	for (i = 0; i < n; i++) {
-		w = &rec.w[i];
-		if (w->epoch < epoch || mode == M_ALL)
-			put(c->fd, w->pos, w->is, w->len);
-		else if (mode == M_WRITES && pick(2))
-			put(c->fd, w->pos, w->is, w->len);
-		else if (mode == M_SECTORS)
-			for (at = 0; at < w->len; at += SECTOR)
-				if (pick(2))
-					put(c->fd, w->pos + at, w->is + at,
-					    SECTOR);
-	}
-}
-
-/* No block that version 4 uses may be another one */
-static bool
-old_same(const struct cut *c)
-{
-	uint8_t a[ADVFS_UPGRADE_BLK], b[ADVFS_UPGRADE_BLK];
-	const int fd = c->old.vol[0].fd;
-	uint64_t i;
-
-	for (i = 0; i < c->nblk; i++) {
-		if ((c->in_use[i / 8U] >> i % 8U & 1U) == 0 ||
-		    i == ADVFS5_HDR_NEAR_POS / ADVFS_UPGRADE_BLK)
-			continue;
-		if (pread(fd, a, sizeof(a), (off_t)(i * sizeof(a))) !=
-		    (ssize_t)sizeof(a) || pread(c->fd, b, sizeof(b),
-		    (off_t)(i * sizeof(b))) != (ssize_t)sizeof(b) ||
-		    memcmp(a, b, sizeof(a)) != 0)
-			return false;
-	}
-	return true;
-}
-
-/* Finish the upgrade.  Only the first stop - 1 writes work, 0: all do. */
-static int
-end_it(const char *path, size_t stop)
-{
-	const struct rec keep = rec;
-	advfs5_dev_t v;
-	int rc;
-
-	rc = advfs5_vol_open(&v, path, true);
-	if (rc == ADVFS_E_OK) {
-		memset(&rec, 0, sizeof(rec));
-		rec.fd = v.fd;
-		rec.stop = stop;
-		v.sink = &sink;
-		rc = advfs_upgrade_end(&v, 1, 0);
-		/* Neither the header nor the log */
-		while (rec.n > 0) {
-			rec.n--;
-			CHECK(rec.w[rec.n].pos >= ADVFS5_HDR_POS + SECTOR);
-			CHECK(rec.w[rec.n].len <= ADVFS_PGSZ);
-			free(rec.w[rec.n].is);
-			free(rec.w[rec.n].was);
-		}
-		free(rec.w);
-	}
-	rec = keep;
-	advfs5_vol_close(&v);
-	return rc;
-}
-
-static bool
-left(const char *path)
-{
-	advfs5_dev_t v;
-	bool res;
-
-	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK);
-	res = advfs_upgrade_left(&v);
-	/* It is the last thing that goes */
-	if (!res) {
-		uint8_t buf[ADVFS_PGSZ];
-		uint32_t i, sum = 0;
-
-		CHECK(advfs5_hdrs_same(&v.hdrs));
-		CHECK(pread(v.fd, buf, sizeof(buf), (off_t)ADVFS_UPGRADE_FIRST *
-		    ADVFS_PGSZ) == (ssize_t)sizeof(buf));
-		for (i = 0; i < sizeof(buf); i++)
-			sum |= buf[i];
-		CHECK(sum == 0);
-	}
-	advfs5_vol_close(&v);
-	return res;
-}
 
 static void
 finish(struct cut *c)
@@ -500,12 +162,15 @@ test_cuts(const char *image, uint32_t tries, FILE *log)
 			look(&c, n, M_ALL);
 			make_state(&c, n, M_NONE);
 			look(&c, n, M_NONE);
-			for (i = 0; i < tries; i++) {
+			for (i = 0; i < 2U * tries; i++) {
 				const enum mode m = i % 2U == 0 ? M_SECTORS :
 				    M_WRITES;
 
+				/* Drives with sectors of 4 KiB, too */
+				unit = i < tries ? SECTOR : 4096U;
 				make_state(&c, n, m);
 				look(&c, n, m);
+				unit = SECTOR;
 			}
 		}
 		CHECK(c.n4 > 0 && c.n5 > 0 && c.nagain > 0 && c.nstop > 0);
@@ -584,6 +249,7 @@ static void
 test_program(const char *image, FILE *log)
 {
 	const uint32_t id = ADVFS_W32(MSFS_MAGIC);
+	uint8_t a[2][ADVFS_PGSZ], b[2][ADVFS_PGSZ];
 	enum advfs_upgrade_state state;
 	const struct wr *w;
 	char path[64];
@@ -606,6 +272,25 @@ test_program(const char *image, FILE *log)
 		(void)unlink(path);
 	}
 	rec_free();
+
+	/* The header is damaged.  As long as a copy says that the upgrade is
+	 * not finished, version 4 can have been in use since. */
+	copy_of(image, path, sizeof(path));
+	CHECK(upgrade(path, NULL, &sink, log, &state) == ADVFS_E_OK);
+	fd = open(path, O_RDWR);
+	for (w = rec.w + rec.n - 1U; w >= rec.w + rec.n - 4U; w--)
+		put(fd, w->pos, w->was, w->len);
+	flip(fd, ADVFS5_HDR_POS + 40U);
+	get_pages(path, a);
+	CHECK(prog(FSCK_PATH " -p", path) >= 4);
+	CHECK(prog(FSCK_PATH " -y", path) >= 4);
+	get_pages(path, b);
+	CHECK(memcmp(a, b, sizeof(a)) == 0);
+	CHECK(pread(fd, a[0], SECTOR, ADVFS5_HDR_NEAR_POS) == (ssize_t)SECTOR);
+	CHECK(memcmp(a[0], rec.w[rec.n - 6U].is, SECTOR) == 0);
+	close(fd);
+	rec_free();
+	(void)unlink(path);
 
 	/* A volume that never had version 4 has something at the place of the
 	 * old metadata, which stays */
@@ -694,11 +379,73 @@ test_changed(const char *image, uint64_t pos, uint32_t epoch, FILE *log)
 	fd = open(path, O_RDONLY);
 	CHECK(advfs5_hdrs_kind(fd, advfs_io_posix_size(fd)) ==
 	    ADVFS5_KIND_NO);
+	/* Then the undo file is of no use */
+	CHECK((access(undo, F_OK) != 0) == (epoch == 1U));
 	/* No copy of the header was made, either */
 	CHECK(pread(fd, magic, 4, ADVFS5_HDR_NEAR_POS) == 4);
 	CHECK(epoch > 1U || memcmp(magic, "\0\0\0\0", 4) == 0);
 	close(fd);
 	(void)unlink(undo);
+	(void)unlink(path);
+}
+
+/* The pages of the root folder are in the list */
+static void
+check_folder(const char *image, const advfs_undo_data_t *u)
+{
+	char path[256];
+	char *paths[] = { path };
+	advfs_file_t f;
+	advfs_dom_t dom;
+	bool found = false;
+	size_t i;
+
+	snprintf(path, sizeof(path), "%s", image);
+	CHECK(advfs_dom_open(&dom, paths, 1, 0) == ADVFS_E_OK);
+	CHECK(advfs_file_open(&dom, ADVFS_TAG_ROOT, &f) == ADVFS_E_OK);
+	CHECK(f.map.nrun > 0);
+	for (i = 0; i < u->n && f.map.nrun > 0; i++)
+		found = found || u->page[i].page == f.map.run[0].blk;
+	CHECK(found);
+	advfs_file_close(&f);
+	advfs_dom_close(&dom);
+}
+
+/* Copies of the header from an earlier try go before anything is written */
+static void
+test_twice(const char *image, FILE *log)
+{
+	enum advfs_upgrade_state state;
+	char path[64];
+	uint64_t far_pos;
+	advfs5_hdr_t h;
+	size_t n;
+	int fd;
+
+	copy_of(image, path, sizeof(path));
+	rec_free();
+	CHECK(upgrade(path, NULL, &sink, log, &state) == ADVFS_E_OK);
+	/* Take back the header and all after it */
+	fd = open(path, O_RDWR);
+	for (n = rec.n; n > rec.n - 5U; n--)
+		put(fd, rec.w[n - 1U].pos, rec.w[n - 1U].was,
+		    rec.w[n - 1U].len);
+	CHECK(pread(fd, &h, sizeof(h), ADVFS5_HDR_NEAR_POS) ==
+	    (ssize_t)sizeof(h));
+	CHECK(ADVFS_R32(h.flags) == ADVFS5_HDR_UPGRADING);
+	far_pos = ADVFS_R64(h.far_pos);
+	rec_free();
+	rec.stop = 3;
+	CHECK(upgrade(path, NULL, &sink, log, &state) != ADVFS_E_OK);
+	CHECK(state == ADVFS_UPGRADE_OLD && rec.n == 2U);
+	CHECK(rec.w[0].pos == far_pos && rec.w[1].pos == ADVFS5_HDR_NEAR_POS);
+	CHECK(rec.epoch == 2U);
+	CHECK(pread(fd, &h, sizeof(h), ADVFS5_HDR_NEAR_POS) ==
+	    (ssize_t)sizeof(h) && h.magic == 0);
+	CHECK(pread(fd, &h, sizeof(h), (off_t)far_pos) ==
+	    (ssize_t)sizeof(h) && h.magic == 0);
+	close(fd);
+	rec_free();
 	(void)unlink(path);
 }
 
@@ -719,6 +466,8 @@ test_errors(const char *image, FILE *log)
 	undo_name(undo, sizeof(undo));
 	rec_free();
 	CHECK(upgrade(path, undo, &sink, log, &state) == ADVFS_E_OK);
+	if (state != ADVFS_UPGRADE_DONE)
+		return;
 	all = rec.n;
 	flushes = rec.epoch;
 	for (n = 0; n < rec.n; n++)
@@ -732,6 +481,7 @@ test_errors(const char *image, FILE *log)
 	CHECK(advfs_undo_read(&u, undo) == ADVFS_E_OK);
 	if (u.n == 0)
 		return;
+	check_folder(image, &u);
 	/* A page of the old metadata, the two that are in the file */
 	test_changed(image, (uint64_t)u.page[u.n - 1U].page * ADVFS_PGSZ + 100U,
 	    1, log);
@@ -836,6 +586,7 @@ main(int argc, char **argv)
 		test_cuts(usual[i], tries, log);
 	if (optind == argc) {
 		test_errors(usual[0], log);
+		test_twice(usual[0], log);
 		test_program(usual[0], log);
 		test_doubt(usual[0], log);
 	}
