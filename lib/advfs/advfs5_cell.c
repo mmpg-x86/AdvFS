@@ -552,6 +552,31 @@ vols_agree(const advfs5_cell_t *c, uint32_t *type)
 	return true;
 }
 
+/* A newer record of a type that the file cannot be used without, whatever it
+ * says itself */
+static bool
+is_vital(const advfs5_cellrec_t *r)
+{
+	uint32_t type = ADVFS_R16(r->type);
+
+	return type >= ADVFS5_CR_FILE && type <= ADVFS5_CR_INDEX &&
+	    type != ADVFS5_CR_ATTR && type != ADVFS5_CR_ATTR_MORE &&
+	    type != ADVFS5_CR_INDEX;
+}
+
+/* Can there be pieces that this code does not know how to read? */
+static bool
+newer_pieces(const advfs5_cell_t *c)
+{
+	const advfs5_cellrec_t *r = NULL;
+
+	while ((r = advfs5_cellrec_next(c, r)) != NULL)
+		if (!advfs5_cellrec_known(r) && (is_vital(r) ||
+		    r->unknown != ADVFS5_UNKNOWN_KEEP))
+			return true;
+	return false;
+}
+
 /* The records of a first cell agree with each other. False if not, or if type
  * is missing. The contents in this cell end at data_end. */
 static bool
@@ -603,7 +628,7 @@ forms_agree(const advfs5_cell_t *c, uint32_t data_end, uint32_t *type)
 	/* A newer version of one of them can have pieces too */
 	*type = ADVFS5_CR_FILE;
 	return count == ADVFS_R64(f->extents) ||
-	    (!list && !root && advfs5_cell_access(c) != ADVFS5_READ_WRITE);
+	    (!list && !root && newer_pieces(c));
 }
 
 enum advfs5_cell_state
@@ -684,18 +709,6 @@ advfs5_cell_check(const advfs5_cell_t *c, uint32_t blk_size,
 	}
 	*type = 0;
 	return ADVFS5_CELL_OK;
-}
-
-/* A newer record of a type that the file cannot be used without, whatever it
- * says itself */
-static bool
-is_vital(const advfs5_cellrec_t *r)
-{
-	uint32_t type = ADVFS_R16(r->type);
-
-	return type >= ADVFS5_CR_FILE && type <= ADVFS5_CR_INDEX &&
-	    type != ADVFS5_CR_ATTR && type != ADVFS5_CR_ATTR_MORE &&
-	    type != ADVFS5_CR_INDEX;
 }
 
 /* Is all of this record kept right when the file changes? */
