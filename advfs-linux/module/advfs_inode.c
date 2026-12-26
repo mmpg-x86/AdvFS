@@ -2880,6 +2880,24 @@ static int advfs_inode_set(struct inode *inode, void *data)
 	return 0;
 }
 
+/* Do the records of a mcell end with one that cannot be right? Those behind it
+ * are lost then, see advfs_mcell_find_rec(). */
+static bool advfs_recs_cut_off(const advfs_mcell_t *mc)
+{
+	const advfs_mcell_rec_t *hdr;
+	size_t at = 0;
+
+	while (at + sizeof(*hdr) <= ADVFS_BSC_R_SZ) {
+		hdr = (const void *)(mc->bsMR0 + at);
+		if (hdr->bCnt == 0 || hdr->type == ADVFS_BSR_NIL)
+			return false;
+		if (hdr->bCnt < sizeof(*hdr) || at + hdr->bCnt > ADVFS_BSC_R_SZ)
+			return true;
+		at += round_up((size_t)hdr->bCnt, 4);
+	}
+	return false;
+}
+
 /* ------------------------------------------------------------------ */
 /* advfs_fill_inode -- populate inode from on-disk structures          */
 /* ------------------------------------------------------------------ */
@@ -2924,6 +2942,7 @@ static int advfs_fill_inode(struct inode *inode)
 	uint64_t total_pages, mapped_pages;
 	uint32_t i;
 	int have_fst = 0;
+	bool bad_fst = false;
 	int err;
 
 	td_page = ii->tag.num / ADVFS_TD_TAGS_PG;
@@ -3210,6 +3229,8 @@ static int advfs_fill_inode(struct inode *inode)
 			fst_p = (const advfs_fs_stat_t *)(stat_hdr + 1);
 			memcpy(&fst, fst_p, sizeof(fst));
 			have_fst = 1;
+		} else {
+			bad_fst = stat_hdr || advfs_recs_cut_off(mc);
 		}
 	}
 
@@ -3230,7 +3251,14 @@ static int advfs_fill_inode(struct inode *inode)
 			    map->e[i].bfPage;
 	}
 
-	if (have_fst && advfs_fs_stat_validate(&fst) == ADVFS_E_OK) {
+	/* With the defaults, a folder would look like a file, and nobody could
+	 * reach the names in it */
+	if (bad_fst || (have_fst && advfs_fs_stat_validate(&fst) != ADVFS_E_OK)) {
+		advfs_corrupt(sb, "tag %u: damaged BMTR_FS_STAT, run fsck\n",
+		    ii->tag.num);
+		return -EUCLEAN;
+	}
+	if (have_fst) {
 		/* Real attributes from BMTR_FS_STAT */
 		struct timespec64 ts;
 
@@ -3274,11 +3302,10 @@ static int advfs_fill_inode(struct inode *inode)
 		/* Fallback: no BMTR_FS_STAT (legacy image) */
 		struct timespec64 ts;
 
-		if (!have_fst)
-			/* pr_fmt prepends "advfs (%s): " — sb->s_id fills
-			 * that %s; ii->tag.num fills the format's %u. */
-			pr_warn_once("tag %u has no BMTR_FS_STAT, using defaults\n",
-			    sb->s_id, ii->tag.num);
+		/* pr_fmt prepends "advfs (%s): " — sb->s_id fills
+		 * that %s; ii->tag.num fills the format's %u. */
+		pr_warn_once("tag %u has no BMTR_FS_STAT, using defaults\n",
+		    sb->s_id, ii->tag.num);
 
 		inode->i_mode = S_IFREG | 0444;
 		set_nlink(inode, 1);

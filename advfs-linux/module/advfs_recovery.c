@@ -446,6 +446,8 @@ log_commit_words(const struct advfs_log_map *map, advfs_log_pg_t *pg,
 		payload[2 + 2] += map->bias;
 	if (*nr_words > 3)
 		payload[2 + 3] += map->bias;
+	if (*nr_words > ADVFS_LOG_COMMIT_WRITE)
+		payload[2 + ADVFS_LOG_COMMIT_WRITE] += map->bias;
 	return &payload[2];
 }
 
@@ -496,6 +498,30 @@ log_has_no_gap(const struct advfs_log_map *map, uint32_t lsn,
 }
 
 /*
+ * The first page that is missing although it was on disk before the write
+ * began that this commit record is from, or 0. That is no write that did not
+ * end: the page was damaged later, or cannot be read.
+ */
+static uint32_t
+log_lost_page(const struct advfs_log_map *map, const uint32_t *words,
+    uint32_t nr_words)
+{
+	uint32_t l, pg_idx;
+
+	if (nr_words <= ADVFS_LOG_COMMIT_WRITE)
+		return 0;
+	l = words[2] + 1;
+	/* Whatever is in the record, not more than the log has */
+	if (map->highest >= map->nr)
+		l = max(l, map->highest - map->nr + 1);
+	for (; l < words[ADVFS_LOG_COMMIT_WRITE] && l < map->highest; l++) {
+		if (!log_map_has(map, l, &pg_idx))
+			return l;
+	}
+	return 0;
+}
+
+/*
  * advfs_log_scan_all -- read all valid log pages and group records by txn.
  *
  * Phase 3.1 format: each log page contains one record with layout:
@@ -538,6 +564,7 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 	struct advfs_log_map map = { .nr = j->log_pg_count };
 	advfs_log_pg_t *pg;
 	uint32_t p, lsn, lo, top, end = 0, inside = 0, gap = 0;
+	bool newest = true;
 	/* Pending records not yet assigned to a txn */
 	struct advfs_rec_entry *pending = NULL;
 	uint32_t nr_pending = 0, alloc_pending = 0;
@@ -584,7 +611,15 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 		    advfs_log_read_page(sbi, p, pg) != 0)
 			continue;
 		words = log_commit_words(&map, pg, &nr_words);
-		if (!words || !log_commit_complete(&map, lsn, words, nr_words))
+		if (!words)
+			continue;
+		if (newest) {
+			newest = false;
+			gap = log_lost_page(&map, words, nr_words);
+			if (gap)
+				goto lost;
+		}
+		if (!log_commit_complete(&map, lsn, words, nr_words))
 			continue;
 		if (log_has_no_gap(&map, lsn, words, nr_words, &gap)) {
 			if (nr_words > ADVFS_LOG_COMMIT_MORE &&
@@ -598,12 +633,8 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 		/* A write that did not end is not that long: a page that was
 		 * on disk has been lost */
 		if (map.highest - gap > ADVFS_LOG_GROUP_PAGES +
-		    RECOVERY_TXN_PAGES) {
-			pr_err("the log has lost record %u, which it needs\n",
-			    sbi->sb->s_id, gap);
-			err = -EUCLEAN;
-			goto out;
-		}
+		    RECOVERY_TXN_PAGES)
+			goto lost;
 	}
 
 	/* No write ends inside a group, so this should not be. Better to lose
@@ -769,7 +800,12 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 		}
 		nr_pending = 0;
 	}
+	goto out;
 
+lost:
+	pr_err("the log has lost record %u, which it needs\n", sbi->sb->s_id,
+	    gap - map.bias);
+	err = -EUCLEAN;
 out:
 	/* Free any remaining pending records on error */
 	for (i = 0; i < nr_pending; i++)

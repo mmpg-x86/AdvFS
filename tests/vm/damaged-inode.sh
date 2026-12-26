@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Attributes of files that are wrong on disk: a symlink without an end, and a
 # directory with a link count that is too low, as the first version of the
-# module has left them. For scripts/qemu-xfstests.sh, which runs it in a VM:
+# module has left them. And attributes that cannot be read: only that file gives an
+# error, and one that never had any gets the defaults. For scripts/qemu-xfstests.sh, which runs it in a VM:
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/damaged-inode.sh
 set -u
 D=/dev/vda M=/mnt/test
@@ -14,6 +15,7 @@ umount $M 2>/dev/null
 /opt/advfs/mkfs_advfs ${F:-} -s 64m -d damage -f default $D > /dev/null || exit 1
 
 # inode.py <uid> size|nlink <value>: the inodes are found by their owner
+#   or mode, or record for the length of the record with its header
 # inode.py <text> fill: the block that starts with it gets no zero byte
 cat > /tmp/inode.py <<'P'
 import struct, sys
@@ -26,12 +28,14 @@ with open("/dev/vda", "r+b") as f:
         f.seek(at)
         f.write(b"x" * 8192)
         sys.exit()
-    # advfs_fs_stat_t: uid, gid at 12, size at 24, nlink at 84
+    # advfs_fs_stat_t: mode at 8, uid, gid at 12, size at 24, nlink at 84.
+    # Its header is in front of it.
     want, at, n = struct.pack("<II", int(key), int(key)), -1, 0
     while (at := data.find(want, at + 1)) >= 0:
-        off = at - 12 + {"size": 24, "nlink": 84}[what]
+        off = at - 12 + {"record": -4, "mode": 8, "size": 24, "nlink": 84}[what]
         f.seek(off)
-        f.write(struct.pack("<q" if what == "size" else "<I", int(sys.argv[3])))
+        f.write(struct.pack({"size": "<q", "record": "<H"}.get(what, "<I"),
+                            int(sys.argv[3])))
         n += 1
     print(what, "changed in", n, "places")
     sys.exit(n == 0)
@@ -71,6 +75,30 @@ echo 3 > /proc/sys/vm/drop_caches
 umount $M
 mount -t advfs $D $M || exit 1
 [ "$(cat $M/dir/file)" = kept ] || fail "file is gone after a mount"
+
+# What cannot be the attributes of a file, and none at all
+u=3456780
+for i in mode long short none; do
+	mkdir $M/$i; echo $i > $M/$i/name; chown $u:$u $M/$i
+	u=$((u + 1))
+done
+umount $M
+python3 /tmp/inode.py 3456780 mode 493 || exit 1	# without a type
+python3 /tmp/inode.py 3456781 record 500 || exit 1	# more than there is room for
+python3 /tmp/inode.py 3456782 record 20 || exit 1
+python3 /tmp/inode.py 3456783 record 0 || exit 1
+dmesg -C
+mount -t advfs $D $M || { fail "no mount with damaged files"; exit 1; }
+for i in mode long short; do
+	stat $M/$i > /tmp/out 2>&1 && fail "$i: $(cat /tmp/out)"
+	grep -q "clean" /tmp/out || fail "$i: other error: $(cat /tmp/out)"
+done
+[ "$(dmesg | grep -c "damaged BMTR_FS_STAT")" = 3 ] ||
+	{ fail "messages"; dmesg | grep advfs; }
+[ "$(stat -c "%F %a" $M/none)" = "regular file 444" ] || fail "none: $(stat $M/none)"
+[ "$(cat $M/dir/file)" = kept ] || fail "file is gone with damaged ones"
+ls $M > /dev/null || fail "ls"
+echo new > $M/new && [ "$(cat $M/new)" = new ] || fail "a new file"
 umount $M
 echo "$bad failures"
 [ $bad = 0 ]

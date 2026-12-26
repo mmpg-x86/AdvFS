@@ -399,7 +399,7 @@ static int advfs_log_add_txn(struct advfs_sb_info *sbi, uint32_t txn_id,
 {
 	struct advfs_journal *j = &sbi->journal;
 	advfs_log_pg_t **pgs = j->batch + j->batch_pages, *pg;
-	uint32_t commit_data[ADVFS_LOG_COMMIT_MORE + 1];
+	uint32_t commit_data[ADVFS_LOG_COMMIT_WRITE + 1];
 	uint32_t i, n = 0;
 
 	lockdep_assert_held(&j->log_lock);
@@ -421,6 +421,8 @@ static int advfs_log_add_txn(struct advfs_sb_info *sbi, uint32_t txn_id,
 	commit_data[2] = j->stable_lsn;
 	commit_data[3] = j->next_lsn;
 	commit_data[ADVFS_LOG_COMMIT_MORE] = j->groups != 0;
+	commit_data[ADVFS_LOG_COMMIT_WRITE] = j->batch_pages ?
+	    j->batch[0]->hdr.thisPageLSN.num : j->next_lsn;
 	pg = advfs_log_page(j->next_lsn + n, 0, commit_data,
 	    sizeof(commit_data));
 	if (IS_ERR(pg))

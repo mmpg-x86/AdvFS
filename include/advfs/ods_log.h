@@ -194,9 +194,14 @@ advfs_log_iter_next(advfs_log_iter_t *it)
  * There can be a fifth word. If it is not 0, the transactions behind this one
  * belong to it: without them blocks are in use that no file has. Recovery does
  * not end the log here unless it has to.
+ *
+ * There can be a sixth word, the LSN of the first page of the log that was
+ * written together with this record. What is in front of it was on disk before
+ * that write began. If it is missing now, it was lost later.
  */
 #define ADVFS_LOG_COMMIT_WORDS	4
 #define ADVFS_LOG_COMMIT_MORE	4	/* index of the fifth word */
+#define ADVFS_LOG_COMMIT_WRITE	5	/* index of the sixth word */
 
 /* FTA_FS_UPDATE_V1 agent (Phase 3.1c) */
 #define FTA_FS_UPDATE_V1	44
