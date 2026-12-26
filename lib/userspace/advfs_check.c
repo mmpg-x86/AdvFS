@@ -28,6 +28,7 @@
 #define MAX_KINDS	128U
 #define MIN_DATA_BLK	(MSFS_RESERVED_BLKS + 128U)	/* as the module */
 #define LOST_FOUND	"lost+found"
+#define MAX_RAW		65536U		/* extents behind damaged headers */
 /* Where the attributes of a file are in its mcell, behind its extent map */
 #define ATTR_OFF	((sizeof(advfs_mcell_rec_t) + \
 			    sizeof(advfs_extent_rec_t) + 3U) & ~(size_t)3)
@@ -48,6 +49,7 @@ struct volst {
 	uint8_t		*cell;		/* mcells in use, 28 for each page */
 	uint32_t	 bmt_pages;
 	uint8_t		*own;		/* see map_owners() */
+	uint64_t	 nown;		/* blocks counted for it, some twice */
 	bool		 leaks;		/* it has blocks without an owner */
 };
 
@@ -2740,6 +2742,24 @@ usec_ok(int32_t t)
 	return t >= 0 && t < 1000000000;
 }
 
+/* The same, but one of the first two entries can be damaged */
+static bool
+can_be_dir(struct ck *ck, const advfs_file_t *f)
+{
+	const uint32_t second = (uint32_t)ADVFS_DIR_ENTRY_TAG_OFF(1) + 8U;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_dirent_t de;
+	uint32_t vd, blk;
+
+	if (!advfs_map_find(&f->map, 0, &vd, &blk) ||
+	    advfs_dom_read(ck->dom, vd, blk, page) != ADVFS_E_OK)
+		return false;
+	return (advfs_dirent_decode(page, 0, &de) == 1 &&
+	    strcmp(de.name, ".") == 0) ||
+	    (advfs_dirent_decode(page, second, &de) == 1 &&
+	    strcmp(de.name, "..") == 0);
+}
+
 /*
  * Whether what is behind a damaged header can be the attributes of a file.  All
  * of it has to make sense, and the type has to be what the contents say.
@@ -2752,7 +2772,7 @@ attr_likely(struct ck *ck, const advfs_file_t *f, const advfs_fs_stat_t *st,
 	const uint32_t ino = ADVFS_R32(st->advfs_st_ino.num);
 
 	if (a->mode > 0177777U || !type_ok(a->mode) ||
-	    (type == S_IFDIR) != looks_like_dir(ck, f))
+	    (type == S_IFDIR ? !can_be_dir(ck, f) : looks_like_dir(ck, f)))
 		return false;
 	if (type != S_IFREG && type != S_IFDIR && type != S_IFLNK &&
 	    (f->map.npages != 0 || a->size != 0))
@@ -2836,7 +2856,7 @@ check_attr_rec(struct ck *ck, advfs_file_t *f)
 	whole = hdr.type == ADVFS_BMTR_FS_STAT && hdr.bCnt == sizeof(none);
 	likely = attr_likely(ck, f, &st, &a);
 	sure = likely && f->map.err == ADVFS_MAP_OK && a.nlink > 0 &&
-	    (type == S_IFREG || type == S_IFDIR) &&
+	    (type == S_IFREG || looks_like_dir(ck, f)) &&
 	    size_fits(a.size, f->map.npages) &&
 	    (hdr.type == ADVFS_BMTR_FS_STAT || hdr.bCnt == sizeof(none));
 	/* Another record, unless there is no doubt */
@@ -2859,8 +2879,11 @@ check_attr_rec(struct ck *ck, advfs_file_t *f)
 		    ~(uint32_t)(S_ISUID | S_ISGID));
 	}
 	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its "
-	    "attributes has a damaged header%s", f->tag.num, how))
+	    "attributes has a damaged header%s", f->tag.num, how)) {
+		/* What it is, and what is in it, is not known */
+		ck->tag[f->tag.num].broken = true;
 		return;
+	}
 	rc = cell_read(ck, &f->cell, &pg);
 	if (rc == ADVFS_E_OK) {
 		p = pg.bsMCA[f->cell.cell].bsMR0;
@@ -3122,16 +3145,23 @@ static uint32_t
 cell_extents(const advfs_mcell_t *mc, const advfs_extent_t **x,
     advfs_cell_ref_t *next, bool *raw)
 {
-	const advfs_extent_rec_t *xr;
-	const advfs_xtra_xt_t *xx = NULL;
+	const advfs_extent_rec_t *xr, *xr0;
+	const advfs_xtra_xt_t *xx = NULL, *xx0 = NULL;
 	advfs_mcell_rec_t hdr;
-	uint32_t n, len = 0;
+	uint32_t n, len = 0, len0;
 
 	*raw = false;
-	xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
-	if (xr == NULL)
-		xx = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+	/* One kind of extents can have the header of the other one.  If it has
+	 * not, a wrong blksPerPage is no reason to leave out a file. */
+	xr = xr0 = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (xr != NULL && ADVFS_R32(xr->blksPerPage) != ADVFS_PGSZ_IN_BLKS)
+		xr = NULL;
+	if (xr0 == NULL)
+		xx = xx0 = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
 		    offsetof(advfs_xtra_xt_t, bsXA), &len);
+	len0 = len;
+	if (xx != NULL && ADVFS_R16(xx->blksPerPage) != ADVFS_PGSZ_IN_BLKS)
+		xx = NULL;
 	if (xr == NULL && xx == NULL) {
 		*raw = true;
 		memcpy(&hdr, mc->bsMR0, sizeof(hdr));
@@ -3141,8 +3171,14 @@ cell_extents(const advfs_mcell_t *mc, const advfs_extent_t **x,
 		if (ADVFS_R32(xr->blksPerPage) != ADVFS_PGSZ_IN_BLKS)
 			xr = NULL;
 		if (ADVFS_R16(xx->blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
-		    known_rec(&hdr))
+		    (known_rec(&hdr) && hdr.type != ADVFS_BSR_XTRA_XTNTS))
 			xx = NULL;
+		if (xr == NULL && xx == NULL) {
+			*raw = false;
+			xr = xr0;
+			xx = xx0;
+			len = len0;
+		}
 	}
 	memset(next, 0, sizeof(*next));
 	if (xr != NULL) {
@@ -3171,11 +3207,15 @@ raw_add(struct ck *ck, const advfs_cell_ref_t *c, uint32_t blk, uint32_t cnt)
 	struct raw *r;
 	uint32_t want;
 
+	if (ck->nraw == MAX_RAW)
+		return false;
 	if (ck->nraw == ck->raw_alloc) {
 		want = ck->raw_alloc * 2U + 64U;
 		r = realloc(ck->raw, want * sizeof(*r));
-		if (r == NULL)
+		if (r == NULL) {
+			ck->nomem = true;
 			return false;
+		}
 		ck->raw = r;
 		ck->raw_alloc = want;
 	}
@@ -3186,7 +3226,8 @@ raw_add(struct ck *ck, const advfs_cell_ref_t *c, uint32_t blk, uint32_t cnt)
 	return true;
 }
 
-/* Note the blocks of an mcell */
+/* Note the blocks of an mcell.  False if there is no end of them: mcells with
+ * random numbers can have the same blocks again and again. */
 static bool
 cell_owns(struct ck *ck, struct volst *s, const advfs_mcell_t *mc,
     const advfs_cell_ref_t *c)
@@ -3198,6 +3239,9 @@ cell_owns(struct ck *ck, struct volst *s, const advfs_mcell_t *mc,
 	bool raw, r2;
 
 	n = cell_extents(mc, &x, &next, &raw);
+	/* Old modules did not store the volume */
+	if (next.vd == 0 && (next.page != 0 || next.cell != 0))
+		next.vd = c->vd;
 	for (i = 0; i < n; i++) {
 		page = ADVFS_R32(x[i].bfPage);
 		blk = ADVFS_R32(x[i].vdBlk);
@@ -3214,6 +3258,9 @@ cell_owns(struct ck *ck, struct volst *s, const advfs_mcell_t *mc,
 		cnt = end > page ? end - page : 1U;
 		if (cnt > s->pgs - blk)
 			cnt = s->pgs - blk;
+		s->nown += cnt;
+		if (s->nown > 4ULL * s->pgs)
+			return false;
 		if (raw && !raw_add(ck, c, blk, cnt))
 			return false;
 		for (b = 0; !raw && b < cnt; b++)
@@ -3275,10 +3322,8 @@ map_owners(struct ck *ck)
 				return false;
 			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
 				if (pg.bsMCA[c.cell].tag.num != 0 &&
-				    !cell_owns(ck, s, &pg.bsMCA[c.cell], &c)) {
-					ck->nomem = true;
+				    !cell_owns(ck, s, &pg.bsMCA[c.cell], &c))
 					return false;
-				}
 			}
 		}
 	}
@@ -3296,32 +3341,37 @@ map_owners(struct ck *ck)
 	return true;
 }
 
-/* Whether another mcell has a block of those in c, which has a damaged header,
- * or the volume itself uses it */
+/*
+ * Whether another mcell has a block of those in c, which has a damaged header,
+ * or the volume itself uses it.  *same: the other one has a damaged header as
+ * well, so either of them can be right.
+ */
 static bool
-map_shared(struct ck *ck, const advfs_cell_ref_t *c)
+map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same)
 {
 	const struct volst *s = vol_st(ck, c->vd);
 	const struct raw *r, *o;
 	uint32_t i, k, b;
 
+	*same = false;
 	for (i = 0; i < ck->nraw; i++) {
 		r = &ck->raw[i];
 		if (!cell_in(&r->ref, c, 1))
 			continue;
 		for (b = r->blk; b - r->blk < r->cnt; b++) {
-			if (bit_get(s->own, b) || bit_get(s->rsv, b))
+			if (bit_get(s->own, b) || bit_get(s->rsv, b)) {
+				*same = false;
 				return true;
+			}
 		}
-		for (k = 0; k < ck->nraw; k++) {
+		for (k = 0; k < ck->nraw && !*same; k++) {
 			o = &ck->raw[k];
-			if (!cell_in(&o->ref, c, 1) && o->ref.vd == c->vd &&
+			*same = !cell_in(&o->ref, c, 1) && o->ref.vd == c->vd &&
 			    o->blk < r->blk + r->cnt &&
-			    r->blk < o->blk + o->cnt)
-				return true;
+			    r->blk < o->blk + o->cnt;
 		}
 	}
-	return false;
+	return *same;
 }
 
 /*
@@ -3400,7 +3450,7 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 	advfs_mcell_rec_t map;
 	advfs_extent_rec_t xr;
 	advfs_file_t g;
-	bool sure = false;
+	bool sure = false, same;
 	uint32_t n;
 	int rc;
 
@@ -3420,8 +3470,14 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		    "files have its blocks", num);
 		return true;
 	}
-	if (map_shared(ck, &f->cell))
-		return false;
+	if (map_shared(ck, &f->cell, &same)) {
+		if (!same)
+			return false;
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header, and so has another one with the "
+		    "same blocks", num);
+		return true;
+	}
 
 	advfs_dom_save(ck->dom);
 	rc = map_rec_write(ck, f, &g);
