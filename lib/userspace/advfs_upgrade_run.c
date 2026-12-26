@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -44,6 +45,8 @@ struct run {
 	const char	*step;		/* for a message */
 	bool		 saved;		/* the undo file is written */
 	bool		 copies;	/* those of the header can be there */
+	bool		 held;		/* signals wait, and mask was before */
+	sigset_t	 mask;
 };
 
 /* ------------------------------------------------------------------ */
@@ -128,6 +131,25 @@ put_copies(struct run *r, bool mark)
 		}
 	}
 	return rc;
+}
+
+/*
+ * The upgrade stops, and the volume stays one of version 4.  A copy that is left
+ * could be taken for its header much later, when that is damaged.  With an
+ * error here the undo file still leads to them.
+ */
+static int
+drop_copies(struct run *r)
+{
+	static const uint8_t zero[ADVFS_UPGRADE_BLK];
+	const uint64_t far = ADVFS_R64(r->plan.h.far_pos);
+	int rc = ADVFS_E_OK, err;
+
+	/* Try both: the near one is where a later repair looks */
+	if (far != 0)
+		rc = put_only(r, far, zero, sizeof(zero));
+	err = put_only(r, ADVFS5_HDR_NEAR_POS, zero, sizeof(zero));
+	return rc == ADVFS_E_OK ? err : rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -353,6 +375,21 @@ prepare(struct run *r)
 /* The steps                                                          */
 /* ------------------------------------------------------------------ */
 
+/* From the first copy on, nobody who gets impatient may stop it halfway: that
+ * would leave the copies.  A signal waits until the end. */
+static void
+hold_signals(sigset_t *old)
+{
+	static const int sig[] = { SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM };
+	sigset_t set;
+	size_t i;
+
+	(void)sigemptyset(&set);
+	for (i = 0; i < sizeof(sig) / sizeof(sig[0]); i++)
+		(void)sigaddset(&set, sig[i]);
+	(void)sigprocmask(SIG_BLOCK, &set, old);
+}
+
 /* The volume has version 5, and still has something of version 4 */
 static int
 finish(struct run *r)
@@ -439,7 +476,8 @@ steps(struct run *r, enum advfs_upgrade_state *state)
 	}
 	if (rc == ADVFS_E_OK) {
 		r->step = "writing the copies of the header";
-		r->copies = true;
+		hold_signals(&r->mask);
+		r->copies = r->held = true;
 		rc = put_copies(r, true);
 	}
 	if (rc != ADVFS_E_OK)
@@ -482,11 +520,16 @@ advfs_upgrade_run(advfs_dom_t *dom, const struct advfs_upgrade_how *how,
 		    "something is not as it should be");
 	/* Nothing has to lead back from an upgrade that has not taken place.
 	 * But with this file the copies of the header can be cleared. */
+	if (*state == ADVFS_UPGRADE_OLD && r.copies &&
+	    drop_copies(&r) == ADVFS_E_OK)
+		r.copies = false;
 	if (*state == ADVFS_UPGRADE_OLD && r.saved && !r.copies)
 		(void)unlink(how->undo);
 	if (r.disk.mem != NULL)
 		advfs_upgrade_disk_close(&r.disk);
 	advfs_undo_free(&r.undo);
 	advfs_upgrade_plan_free(&r.plan);
+	if (r.held)
+		(void)sigprocmask(SIG_SETMASK, &r.mask, NULL);
 	return rc;
 }

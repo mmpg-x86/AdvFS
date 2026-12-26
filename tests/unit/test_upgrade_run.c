@@ -466,10 +466,10 @@ test_changed(const char *image, uint64_t pos, uint32_t epoch, FILE *log)
 	CHECK(advfs5_hdrs_kind(fd, advfs_io_posix_size(fd)) ==
 	    ADVFS5_KIND_NO);
 	/* Then the undo file is of no use */
-	CHECK((access(undo, F_OK) != 0) == (epoch == 1U));
-	/* No copy of the header was made, either */
+	CHECK(access(undo, F_OK) != 0);
+	/* No copy of the header is there, either */
 	CHECK(pread(fd, magic, 4, ADVFS5_HDR_NEAR_POS) == 4);
-	CHECK(epoch > 1U || memcmp(magic, "\0\0\0\0", 4) == 0);
+	CHECK(memcmp(magic, "\0\0\0\0", 4) == 0);
 	close(fd);
 	(void)unlink(undo);
 	(void)unlink(path);
