@@ -28,7 +28,6 @@ struct part {
 	uint32_t		vd;	/* the volume */
 	uint64_t		kept;	/* files that cannot be changed */
 	void			*buf;
-	uint32_t		size;	/* of buf */
 	advfs5_cell_t		*c;	/* room for one */
 
 	struct advfs5_cell_owner owner;
@@ -233,10 +232,10 @@ static int copy(struct v5_txn *t, struct part *p, const struct advfs5_extent *x,
 		    new->off - x->off + i), advfs5_addr(new->vd, new->blk + i));
 	if (p->meta || x->unwritten)
 		return err;
-	err = bdev_rw_virt(vs->vol[x->vd]->bdev, (x->blk + new->off - x->off) <<
+	err = advfs_v5_copy_io(vs->vol[x->vd]->bdev, (x->blk + new->off - x->off) <<
 	    shift, p->buf, len, REQ_OP_READ);
-	return err ? err : bdev_rw_virt(vs->vol[new->vd]->bdev, new->blk << shift,
-	    p->buf, len, REQ_OP_WRITE);
+	return err ? err : advfs_v5_copy_io(vs->vol[new->vd]->bdev,
+	    new->blk << shift, p->buf, len, REQ_OP_WRITE);
 }
 
 /* The next pieces on the volume, from p->pos on */
@@ -244,7 +243,7 @@ static int pieces_txn(struct v5_txn *t, void *arg)
 {
 	struct part *p = arg;
 	struct txn_map *m = advfs_v5_txn_map(t, p->map, *p->cell, &p->owner);
-	uint32_t left = p->size >> V5_SB(p->sb)->blk_bits;
+	uint32_t left = COPY_MOST >> V5_SB(p->sb)->blk_bits;
 	uint64_t pos = p->pos, goal = p->goal;
 	struct advfs5_extent x, new;
 	uint32_t to = p->to;
@@ -394,7 +393,7 @@ static int move_contents(struct part *p)
 		inode_dio_wait(inode);
 		filemap_invalidate_lock(inode->i_mapping);
 		from = p->pos << bits;
-		to = from + p->size - 1;
+		to = from + COPY_MOST - 1;
 		err = p->meta ? 0 : wait_for_pages(inode, from, to);
 		if (!err)
 			err = move_piece(p);
@@ -587,13 +586,10 @@ int advfs_v5_move_all(struct super_block *sb, uint32_t vd, uint64_t *kept)
 	p->sb = sb;
 	p->vd = vd;
 	p->c = kmalloc(sizeof(*p->c), GFP_KERNEL);
-	p->size = COPY_MOST;
-	while (!(p->buf = kmalloc(p->size, GFP_KERNEL | __GFP_NOWARN)) &&
-	    p->size > V5_SB(sb)->blk_size)
-		p->size /= 2;
+	p->buf = kvmalloc(COPY_MOST, GFP_KERNEL);
 	err = p->buf && p->c ? move_all(p) : -ENOMEM;
 	*kept = p->kept;
-	kfree(p->buf);
+	kvfree(p->buf);
 	kfree(p->c);
 	kfree(p);
 	return err;

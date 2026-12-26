@@ -327,7 +327,7 @@ static int move_len(struct move *a)
 }
 
 /* Unwritten blocks have nothing to copy */
-static int copy(struct move *a, void *buf, uint32_t size)
+static int copy(struct move *a, void *buf)
 {
 	struct v5_sb *vs = V5_SB(a->inode->i_sb);
 	const uint64_t end = a->off + a->len;
@@ -345,13 +345,13 @@ static int copy(struct move *a, void *buf, uint32_t size)
 		n = min(end, x.off + x.len) - pos;
 		if (x.unwritten)
 			continue;
-		n = min_t(uint64_t, n, size >> vs->blk_bits);
+		n = min_t(uint64_t, n, COPY_SIZE >> vs->blk_bits);
 		x.blk += pos - x.off;
-		err = bdev_rw_virt(vs->vol[x.vd]->bdev, x.blk <<
+		err = advfs_v5_copy_io(vs->vol[x.vd]->bdev, x.blk <<
 		    (vs->blk_bits - SECTOR_SHIFT), buf, n << vs->blk_bits,
 		    REQ_OP_READ);
 		if (!err)
-			err = bdev_rw_virt(vs->vol[a->vd]->bdev, to <<
+			err = advfs_v5_copy_io(vs->vol[a->vd]->bdev, to <<
 			    (vs->blk_bits - SECTOR_SHIFT), buf,
 			    n << vs->blk_bits, REQ_OP_WRITE);
 		if (err)
@@ -363,7 +363,7 @@ static int copy(struct move *a, void *buf, uint32_t size)
 }
 
 /* The next part of a run. The caller has the inode lock and invalidate_lock. */
-static int move(struct move *a, void *buf, uint32_t size)
+static int move(struct move *a, void *buf)
 {
 	struct inode *inode = a->inode;
 	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
@@ -408,7 +408,7 @@ static int move(struct move *a, void *buf, uint32_t size)
 	}
 	if (err)
 		return err;
-	err = copy(a, buf, size);
+	err = copy(a, buf);
 	if (!err)
 		err = advfs_v5_run_beside(inode->i_sb, swap_txn, move_done, a);
 	if (err) {
@@ -426,18 +426,15 @@ int advfs_v5_defrag(struct inode *inode, uint64_t pos, uint64_t end,
 {
 	const uint32_t bits = V5_SB(inode->i_sb)->blk_bits;
 	struct move a = { .inode = inode, .off = pos >> bits };
-	uint32_t size = COPY_SIZE;
 	bool more = true;
 	struct run run;
 	void *buf;
 	int err;
 
 	*moved = 0;
-	while (!(buf = kmalloc(size, GFP_KERNEL | __GFP_NOWARN))) {
-		size /= 2;
-		if (size >> bits == 0)
-			return -ENOMEM;
-	}
+	buf = kvmalloc(COPY_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
 	do {
 		uint64_t last;
 
@@ -466,14 +463,14 @@ int advfs_v5_defrag(struct inode *inode, uint64_t pos, uint64_t end,
 			}
 		}
 		if (!err && more)
-			err = move(&a, buf, size);
+			err = move(&a, buf);
 		filemap_invalidate_unlock(inode->i_mapping);
 		inode_unlock(inode);
 		cond_resched();
 		if (!err && fatal_signal_pending(current))
 			err = -EINTR;
 	} while (!err && more);
-	kfree(buf);
+	kvfree(buf);
 	*moved = a.copied << bits;
 	return err;
 }

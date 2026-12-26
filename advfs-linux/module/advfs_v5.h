@@ -325,6 +325,9 @@ static inline struct v5_inode *V5_I(struct inode *inode)
 
 /* advfs_v5_meta.c */
 
+/* Read or write a buffer from kvmalloc(), of at most 1 MiB */
+int advfs_v5_copy_io(struct block_device *bdev, sector_t sector, void *buf,
+    size_t len, enum req_op op);
 /* A block of metadata. All checks were done when this returns it. */
 struct buffer_head *advfs_v5_bread(struct super_block *sb, uint64_t addr,
     const struct advfs5_blk_owner *owner);

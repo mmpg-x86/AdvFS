@@ -3,6 +3,7 @@
  * advfs_v5_meta.c -- blocks, maps and cells of version 5
  */
 
+#include <linux/bio.h>
 #include <linux/buffer_head.h>
 
 #include "advfs_v5.h"
@@ -49,6 +50,24 @@ static struct buffer_head *v5_read_blk(struct super_block *sb, uint32_t vd,
 	/* 0 if it was not in memory */
 	*cached = ret;
 	return bh;
+}
+
+int advfs_v5_copy_io(struct block_device *bdev, sector_t sector, void *buf,
+    size_t len, enum req_op op)
+{
+	struct bio *bio;
+	int err = -EIO;
+
+	if (!is_vmalloc_addr(buf))
+		return bdev_rw_virt(bdev, sector, buf, len, op);
+	bio = bio_alloc(bdev, DIV_ROUND_UP(len, PAGE_SIZE), op, GFP_NOFS);
+	bio->bi_iter.bi_sector = sector;
+	if (!WARN_ON_ONCE(!bio_add_vmalloc(bio, buf, len)))
+		err = submit_bio_wait(bio);
+	if (op == REQ_OP_READ)
+		invalidate_kernel_vmap_range(buf, len);
+	bio_put(bio);
+	return err;
 }
 
 /* The device of a volume that goes away is only closed after that */
