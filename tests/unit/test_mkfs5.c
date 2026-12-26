@@ -75,7 +75,7 @@ sh(const char *cmd)
 static int
 run(const char *prog, const char *args, const char *more)
 {
-	char cmd[1024];
+	char cmd[2048];
 
 	/* From a terminal mkfs would ask, and wait */
 	snprintf(cmd, sizeof(cmd), "%s </dev/null %s %s %s 2>&1", prog, args,

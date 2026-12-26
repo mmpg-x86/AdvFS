@@ -846,6 +846,7 @@ file_load(advfs_t64_set_t *s, advfs_file_t *f)
 	sr = chain_find(t, false, &f->cell, ADVFS_BMTR_FS_STAT, sizeof(*sr),
 	    NULL, &mc, &broken);
 	f->has_attr = sr != NULL;
+	memset(&st, 0, sizeof(st));
 	if (sr != NULL) {
 		st = *sr;
 		attr_decode(t, &st, &f->attr);
