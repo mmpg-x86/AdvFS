@@ -424,6 +424,8 @@ void advfs_v5_txn_share(struct v5_txn *t, struct v5_map *map,
     const struct advfs5_blk_owner *owner);
 bool advfs_v5_txn_own_free(struct v5_txn *t, void *p, uint32_t len);
 void advfs_v5_txn_not_free(struct v5_txn *t);
+int advfs_v5_txn_lookup(struct v5_txn *t, struct v5_map *map, uint64_t blk,
+    struct advfs5_extent *x);
 uint32_t advfs_v5_txn_mark(const struct v5_txn *t);
 void advfs_v5_txn_unused(struct v5_txn *t, uint32_t mark);
 bool advfs_v5_txn_own_rest(struct v5_txn *t, void *p, uint32_t len);

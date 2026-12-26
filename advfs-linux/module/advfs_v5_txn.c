@@ -346,28 +346,52 @@ static void *txn_found(struct v5_txn *t, int i, uint64_t addr,
 	return NULL;
 }
 
+static bool is_first_cell(const void *p, const struct advfs5_blk_owner *owner)
+{
+	const advfs5_cell_t *c = p;
+
+	return c->kind != ADVFS5_CELL_FREE && !c->place &&
+	    ADVFS_R64(c->file) == owner->file &&
+	    ADVFS_R64(c->fileset) == owner->fileset &&
+	    ADVFS_R32(c->reuse) == owner->reuse;
+}
+
 /* Whoever looks at blocks of a file or changes them has its first cell. So nobody
- * else works with them. */
+ * else works with them. Only tests and debug kernels look whether that is so. */
 static void check_cover(const struct v5_txn *t,
     const struct advfs5_blk_owner *owner)
 {
-	uint32_t i;
+	uint32_t i, k;
 
 	/* Files of quotas are changed at the end, or by one that is alone */
-	if (!t->parts_only || !owner->fileset || !READ_ONCE(txn_test) ||
-	    owner->magic == ADVFS5_BLK_QUOTA)
+	if (!t->parts_only || t->err || !owner->fileset ||
+	    owner->magic == ADVFS5_BLK_QUOTA ||
+	    (!IS_ENABLED(CONFIG_PROVE_LOCKING) && !READ_ONCE(txn_test)))
 		return;
 	for (i = 0; i < t->nr_part; i++) {
 		const struct advfs_log5_part *p = &t->part[i];
-		const advfs5_cell_t *c = (const void *)(p->bh->b_data + p->off);
 
-		if (p->len == sizeof(*c) &&
-		    ((ADVFS_R64(c->file) == owner->file &&
-		    ADVFS_R64(c->fileset) == owner->fileset) ||
-		    c->kind == ADVFS5_CELL_FREE))
+		if (p->len != sizeof(advfs5_cell_t))
+			continue;
+		/* The cell of a file that is deleted can be free already in the copy,
+		 * and that of a new one is only there */
+		if (is_first_cell(p->bh->b_data + p->off, owner))
 			return;
+		for (k = 0; k < t->nr; k++)
+			if (t->c[k].bh == p->bh &&
+			    is_first_cell(t->data[k] + p->off, owner))
+				return;
 	}
-	WARN_ONCE(1, "a transaction does not own the file whose blocks it uses");
+	WARN_ONCE(1, "a transaction does not own file %llu, whose blocks it uses",
+	    owner->file);
+}
+
+/* advfs_v5_lookup() for what the map of a file was before this transaction */
+int advfs_v5_txn_lookup(struct v5_txn *t, struct v5_map *map, uint64_t blk,
+    struct advfs5_extent *x)
+{
+	check_cover(t, &map->owner);
+	return advfs_v5_lookup(t->sb, map, blk, x);
 }
 
 /* Blocks of these kinds have parts of many files */
@@ -547,7 +571,9 @@ static void *after_hdr(void *blk)
 /* ------------------------------------------------------------------ */
 
 /* Other transactions change other parts of the buffer meanwhile. What does not belong
- * to this one is only a hint, and is looked at again when it does. */
+ * to this one is only a hint, and is looked at again when it does. Even then a part that
+ * was free can be from the middle of the change that has freed it, so whoever takes one
+ * writes all of it. */
 static void copy_part(void *to, const struct buffer_head *bh, uint32_t off,
     uint32_t len)
 {
@@ -1459,6 +1485,7 @@ void *advfs_v5_init_blk(struct v5_txn *t, uint64_t addr,
 	struct buffer_head *bh;
 	void *data;
 
+	check_cover(t, owner);
 	if (t->err || txn_full(t))
 		return NULL;
 	bh = __getblk(vs->vol[vd]->bdev, advfs5_addr_blk(addr), vs->blk_size);
@@ -2277,6 +2304,7 @@ static const void *peek_at(struct v5_txn *t, uint64_t addr,
 	*bh = NULL;
 	if (t->err)
 		return NULL;
+	check_cover(t, owner);
 	i = txn_find(t, advfs5_addr_vd(addr), advfs5_addr_blk(addr));
 	if (i >= 0)
 		return txn_found(t, i, addr, owner);

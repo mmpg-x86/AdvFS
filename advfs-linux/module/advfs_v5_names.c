@@ -167,7 +167,7 @@ static void *folder_grow(struct v5_txn *t, struct v5_rec *dir,
 	void *data;
 
 	x.off = ADVFS_R64(dir->f->size) >> vs->blk_bits;
-	if (x.off && !advfs_v5_lookup(sb, &vi->map, x.off - 1, &last) &&
+	if (x.off && !advfs_v5_txn_lookup(t, &vi->map, x.off - 1, &last) &&
 	    last.vd) {
 		goal = last.blk + last.len;
 		x.vd = last.vd;

@@ -124,7 +124,7 @@ static void move_done(void *arg)
 
 /* Has the file fewer pieces when found blocks from a->off on go to a->blk? The end of
  * what goes there can divide a piece. */
-static int is_better(struct move *a, uint32_t found)
+static int is_better(struct v5_txn *t, struct move *a, uint32_t found)
 {
 	const uint64_t end = min(a->end, a->off + found);
 	uint64_t pos, next = a->goal ? advfs5_addr(a->vd, a->goal) : 0;
@@ -135,8 +135,7 @@ static int is_better(struct move *a, uint32_t found)
 	if (a->blk == a->goal && a->off + a->len <= a->planned)
 		return 1;
 	for (pos = a->off; pos < end; pos = x.off + x.len) {
-		err = advfs_v5_lookup(a->inode->i_sb, &V5_I(a->inode)->map,
-		    pos, &x);
+		err = advfs_v5_txn_lookup(t, &V5_I(a->inode)->map, pos, &x);
 		if (err)
 			return err;
 		before += !x.vd || advfs5_addr(x.vd, x.blk + pos - x.off) !=
@@ -167,7 +166,7 @@ static int park_txn(struct v5_txn *t, void *arg)
 	    &found) < a->len)
 		return -ENOSPC;
 	a->blk = x.blk;
-	ret = is_better(a, found);
+	ret = is_better(t, a, found);
 	a->useless = !ret;
 	if (ret <= 0)
 		return ret ? ret : -ECANCELED;
@@ -192,8 +191,7 @@ static int swap_txn(struct v5_txn *t, void *arg)
 		return -EIO;
 	for (pos = a->off; pos < end; pos += x.len) {
 		/* The map from before this transaction */
-		err = advfs_v5_lookup(a->inode->i_sb, &V5_I(a->inode)->map,
-		    pos, &x);
+		err = advfs_v5_txn_lookup(t, &V5_I(a->inode)->map, pos, &x);
 		if (err)
 			return err;
 		if (WARN_ON_ONCE(!x.vd))
@@ -237,8 +235,7 @@ static int unpark_txn(struct v5_txn *t, void *arg)
 		return -EIO;
 	for (pos = park_start(a->inode); pos < end; pos = x.off + x.len) {
 		/* The map from before this transaction */
-		err = advfs_v5_lookup(a->inode->i_sb, &V5_I(a->inode)->map,
-		    pos, &x);
+		err = advfs_v5_txn_lookup(t, &V5_I(a->inode)->map, pos, &x);
 		if (err)
 			return err;
 		x.blk += pos - x.off;

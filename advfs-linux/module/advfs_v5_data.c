@@ -489,14 +489,14 @@ static int fill_txn(struct v5_txn *t, void *arg)
 	if (!advfs_v5_txn_file(t, inode))
 		return -EIO;
 	if (a->off) {
-		err = advfs_v5_lookup(sb, &vi->map, a->off - 1, &x);
+		err = advfs_v5_txn_lookup(t, &vi->map, a->off - 1, &x);
 		if (err)
 			return err;
 		vd = x.vd;
 		if (vd)
 			goal = x.blk + a->off - x.off;
 	}
-	err = advfs_v5_lookup(sb, &vi->map, a->off, &hole);
+	err = advfs_v5_txn_lookup(t, &vi->map, a->off, &hole);
 	if (err)
 		return err;
 	a->blks = inode->i_blocks >> (V5_SB(sb)->blk_bits - SECTOR_SHIFT);
@@ -727,7 +727,6 @@ static int written_txn(struct v5_txn *t, void *arg)
 {
 	struct written *a = arg;
 	struct inode *inode = a->inode;
-	struct super_block *sb = inode->i_sb;
 	struct v5_inode *vi = V5_I(inode);
 	const struct advfs5_cell_owner owner = file_owner(inode);
 	uint64_t pos = a->off, size;
@@ -743,7 +742,7 @@ static int written_txn(struct v5_txn *t, void *arg)
 	    x.len) {
 		/* What the file had before this transaction: the pieces that it
 		 * has changed are in front of pos */
-		err = advfs_v5_lookup(sb, &vi->map, pos, &x);
+		err = advfs_v5_txn_lookup(t, &vi->map, pos, &x);
 		if (err)
 			return err;
 		if (WARN_ON_ONCE(!x.vd))
@@ -1069,7 +1068,7 @@ static int punch_txn(struct v5_txn *t, void *arg)
 		if (!a->always && fatal_signal_pending(current))
 			return -EINTR;
 		/* The map from before this transaction, see written_txn() */
-		err = advfs_v5_lookup(sb, &vi->map, pos, &x);
+		err = advfs_v5_txn_lookup(t, &vi->map, pos, &x);
 		if (err)
 			return err;
 		x.blk += pos - x.off;
@@ -1645,8 +1644,8 @@ static int shift_txn(struct v5_txn *t, void *arg)
 	    n++) {
 		/* The map from before this transaction. What that has changed is
 		 * on the other side of pos. */
-		err = advfs_v5_lookup(sb, &vi->map, a->back ? pos - 1 : pos,
-		    &x);
+		err = advfs_v5_txn_lookup(t, &vi->map, a->back ? pos - 1 :
+		    pos, &x);
 		if (err)
 			return err;
 		if (a->back) {
