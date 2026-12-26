@@ -270,6 +270,75 @@ index5_new_hash(struct index5_test *t, uint32_t kinds)
 	}
 }
 
+/* What the second child of the root is after the damage */
+enum index5_damage {
+	INDEX5_ROOT,		/* the root itself */
+	INDEX5_FREED,		/* the first child */
+	INDEX5_MAP,		/* a block of the folder's own map */
+	INDEX5_LEAF,		/* a leaf, but the tree has three levels */
+	INDEX5_DAMAGES
+};
+
+/* The first child of the root goes away, name by name. The other one is not on the way
+ * to these names, but it would be the new root. */
+static uint32_t
+index5_damaged(struct index5_test *t, enum index5_damage kind)
+{
+	struct advfs5_map_io io = {
+		.ctx = t, .blk_size = INDEX5_SIZE, .tree_max = 4,
+		.get = index5_get, .alloc = index5_alloc, .free = index5_free,
+	};
+	const uint32_t height = kind == INDEX5_LEAF ? 3 : 2;
+	enum advfs5_map_state state = ADVFS5_MAP_OK;
+	struct advfs5_index ix = { 0 };
+	uint32_t i, used, names = 0;
+	advfs5_extent_t *e;
+	uint64_t at = 0, root;
+	void *blk;
+
+	memset(t, 0, sizeof(*t));
+	while (ix.height < height && !t->line)
+		INDEX5_CHECK(t, advfs5_index_add(&ix, &io, ++names, 0) ==
+		    ADVFS5_MAP_OK);
+	root = ix.root;
+	blk = t->blk[advfs5_addr_blk(root) - INDEX5_FIRST];
+	e = (advfs5_extent_t *)((uint8_t *)blk + sizeof(advfs5_blk_t) +
+	    sizeof(advfs5_tree_t));
+	switch (kind) {
+	case INDEX5_ROOT:
+		at = root;
+		break;
+	case INDEX5_FREED:
+		at = ADVFS_R64(e[0].at);
+		break;
+	case INDEX5_MAP:
+		blk = index5_alloc(t, &at);
+		memcpy(blk, t->blk[advfs5_addr_blk(ADVFS_R64(e[1].at)) -
+		    INDEX5_FIRST], INDEX5_SIZE);
+		((advfs5_tree_t *)((uint8_t *)blk + sizeof(advfs5_blk_t)))->type =
+		    ADVFS_W16(ADVFS5_TREE_EXTENTS);
+		break;
+	default:
+		/* The first of its children */
+		blk = t->blk[advfs5_addr_blk(ADVFS_R64(e[1].at)) -
+		    INDEX5_FIRST];
+		at = ADVFS_R64(((advfs5_extent_t *)((uint8_t *)blk +
+		    sizeof(advfs5_blk_t) + sizeof(advfs5_tree_t)))->at);
+		break;
+	}
+	e[1].at = ADVFS_W64(at);
+	used = t->nr_used;
+	for (i = 1; i < names && state == ADVFS5_MAP_OK && !t->line; i++)
+		state = advfs5_index_remove(&ix, &io, i, 0);
+	INDEX5_CHECK(t, state == ADVFS5_MAP_DAMAGED);
+	/* Only what was empty is gone, and not the root or what it leads to */
+	INDEX5_CHECK(t, t->nr_used < used && ix.root == root &&
+	    t->used[advfs5_addr_blk(root) - INDEX5_FIRST]);
+	INDEX5_CHECK(t, kind == INDEX5_FREED || t->used[advfs5_addr_blk(at) -
+	    INDEX5_FIRST]);
+	return t->line;
+}
+
 /* Run a history. The line of the first failure, or 0. */
 static uint32_t
 index5_run(struct index5_test *t, uint32_t seed, uint32_t changes)

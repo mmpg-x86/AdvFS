@@ -22,6 +22,12 @@ main(int argc, char **argv)
 			printf("FAIL: hash %u: index5_vectors.h:%u\n", seed,
 			    line);
 	}
+	for (seed = 0; seed < INDEX5_DAMAGES; seed++) {
+		line = index5_damaged(&t, (enum index5_damage)seed);
+		if (line != 0 && ++bad)
+			printf("FAIL: damage %u: index5_vectors.h:%u\n", seed,
+			    line);
+	}
 	for (seed = 1; seed <= n; seed++) {
 		line = index5_run(&t, seed, 2000);
 		if (line != 0 && bad++ < 10)

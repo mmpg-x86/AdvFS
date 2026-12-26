@@ -320,8 +320,11 @@ take_out(struct advfs5_index *ix, const struct advfs5_map_io *io,
 	head(p->blk[level])->count = ADVFS_W32(n - 1);
 	if (level)
 		e[0].off = 0;
-	/* A root with one child is not needed */
+	/* A root with one child is not needed. If the child is not on the path, nobody
+	 * has looked at it. */
 	while (ix->height > 1) {
+		const struct advfs5_tree_want want = { ix->height - 2, 0,
+			NO_END };
 		const void *blk = io->get(io->ctx, ix->root);
 		uint64_t addr;
 
@@ -330,6 +333,14 @@ take_out(struct advfs5_index *ix, const struct advfs5_map_io *io,
 		if (count_of(blk) > 1)
 			break;
 		addr = value(blk, 0);
+		/* The one that was freed above */
+		if (want.level < level && addr == p->addr[want.level])
+			return ADVFS5_MAP_DAMAGED;
+		blk = io->get(io->ctx, addr);
+		if (blk == NULL)
+			return ADVFS5_MAP_IO;
+		if (!fits(blk, &want))
+			return ADVFS5_MAP_DAMAGED;
 		if (!io->free(io->ctx, ix->root))
 			return ADVFS5_MAP_IO;
 		ix->root = addr;

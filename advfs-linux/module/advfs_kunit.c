@@ -365,6 +365,9 @@ static void advfs_test_index5(struct kunit *test)
 	for (seed = 0; seed < INDEX5_HASHES; seed++)
 		KUNIT_EXPECT_EQ_MSG(test, index5_hash_run(&index5_hashes[seed]),
 		    0, "hash %u, line of index5_vectors.h", seed);
+	for (seed = 0; seed < INDEX5_DAMAGES; seed++)
+		KUNIT_EXPECT_EQ_MSG(test, index5_damaged(t, seed), 0,
+		    "damage %u, line of index5_vectors.h", seed);
 	for (seed = 1; seed <= 10; seed++) {
 		KUNIT_EXPECT_EQ_MSG(test, index5_run(t, seed, 1000), 0,
 		    "history %u, line of index5_vectors.h", seed);
