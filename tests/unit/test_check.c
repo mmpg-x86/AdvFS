@@ -1101,6 +1101,82 @@ attr_lost(void)
 	}
 }
 
+/* The header of the attributes is damaged, or that of the map in front of it */
+static void
+attr_header(void)
+{
+	static const struct {
+		uint32_t type, size, map;
+		bool sure;
+	} d[] = {
+		{ 247, 100, 78, true },		/* a type that nothing has */
+		{ ADVFS_BSR_NIL, 100, 78, true },
+		{ ADVFS_BMTR_FS_STAT, 99, 78, true },
+		{ ADVFS_BMTR_FS_STAT, 0xff64, 78, true },
+		{ ADVFS_BMTR_FS_STAT, 100, 82, true },
+		{ 247, 99, 78, false },
+	};
+	const uint32_t off = 80;
+	advfs_check_res_t res;
+	advfs_mcell_rec_t hdr;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+	advfs_attr_t was;
+	uint32_t i, all;
+	uint8_t *p;
+
+	for (i = 0; i < 2 * sizeof(d) / sizeof(d[0]); i++) {
+		all = i % 2;
+		fill();
+		CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+		was = f.attr;
+		advfs_file_close(&f);
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		p = pg.bsMCA[1].bsMR0;
+		memcpy(&hdr, p + off, sizeof(hdr));
+		CHECK(hdr.type == ADVFS_BMTR_FS_STAT && hdr.bCnt == 100);
+		hdr.type = d[i / 2].type;
+		hdr.bCnt = d[i / 2].size & 0xffffU;
+		memcpy(p + off, &hdr, sizeof(hdr));
+		memcpy(&hdr, p, sizeof(hdr));
+		CHECK(hdr.bCnt == 78);
+		hdr.bCnt = d[i / 2].map & 0xffffU;
+		memcpy(p, &hdr, sizeof(hdr));
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		CHECK(check(false, false).nleft > 0);
+		res = check(true, all == 1);
+		CHECK((res.nleft == 0) == (all == 1 || d[i / 2].sure));
+		CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+		CHECK(f.has_attr == (all == 1 || d[i / 2].sure));
+		/* It gets a name in lost+found, so its directory changes */
+		f.attr.dir = was.dir;
+		CHECK(!f.has_attr || memcmp(&was, &f.attr, sizeof(was)) == 0);
+		advfs_file_close(&f);
+		if (res.nleft == 0)
+			CHECK(check(false, false).nerr == 0);
+	}
+
+	/* Nothing there, or a record of another kind: from an old volume */
+	for (i = 0; i < 2; i++) {
+		fill();
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		p = pg.bsMCA[1].bsMR0;
+		memset(p + off, 0, 100);
+		if (i == 1) {
+			memset(&hdr, 0, sizeof(hdr));
+			hdr.type = ADVFS_BSR_ATTR;
+			hdr.bCnt = 60;
+			memcpy(p + off, &hdr, sizeof(hdr));
+		}
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		CHECK(check(false, false).nerr == 0);
+	}
+}
+
 /* Entries that all lead to the same blocks do not add up without an end */
 static void
 endless_map(void)
@@ -1753,6 +1829,9 @@ main(void)
 
 	printf("== a file without its attributes\n");
 	attr_lost();
+
+	printf("== a damaged header of the attributes\n");
+	attr_header();
 
 	printf("== a map larger than the domain\n");
 	endless_map();
