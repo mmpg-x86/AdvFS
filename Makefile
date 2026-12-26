@@ -26,7 +26,7 @@ SHARED  = $(HOME)/research/advfs/shared
 SUBDIRS = lib/advfs lib/userspace tools/mkfs tools/advfsdb tools/fsck tools/advfs-replay \
 	tools/advfsimg-populate tools/advfs-vrestore tools/advfs-migrate
 ifeq ($(shell uname -s),Linux)
-SUBDIRS += tools/defrag
+SUBDIRS += tools/defrag tools/advfs-volume
 endif
 
 WARN_FLAGS = -std=c99 -Wall -Wextra -Werror -Wshadow \

@@ -9,6 +9,7 @@ tools/defrag/defrag_advfs
 tools/advfs-replay/advfs-replay
 tools/advfs-vrestore/advfs-vrestore
 tools/advfs-migrate/advfs-migrate
+tools/advfs-volume/advfs-volume
 tests/unit/test_ods
 tests/unit/test_mkfs
 tests/unit/test_advfsdb_nav
