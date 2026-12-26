@@ -918,7 +918,8 @@ find_first(const struct check *ck, uint64_t fileset, uint64_t file, size_t *n)
 	for (*n = 0; lo + *n < ck->nfirst && ck->first[lo + *n].fileset ==
 	    fileset && ck->first[lo + *n].file == file; )
 		++*n;
-	return &ck->first[lo];
+	/* Without any there is no list */
+	return *n > 0 ? &ck->first[lo] : NULL;
 }
 
 /* All cells of a volume, for themselves */
@@ -3540,7 +3541,7 @@ check_table(struct check *ck, const advfs5_cell_t *first)
 		t = advfs5_cellrec_find(&c, ADVFS5_CR_VOLS);
 		if (t != NULL && ADVFS_R16(t->first) != n)
 			err(ck, "%s: a part of it is missing", who);
-		e = (const void *)(t + 1);
+		e = t != NULL ? (const void *)(t + 1) : NULL;
 		for (i = 0; t != NULL && i < ADVFS_R16(t->count); i++, n++) {
 			if (ADVFS_R16(e[i].vd_index) <= last)
 				err(ck, "%s: it is not in order", who);
