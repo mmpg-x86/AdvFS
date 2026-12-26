@@ -796,6 +796,27 @@ limits(void)
 	}
 }
 
+/* Segments of a log that are not from the library */
+static void
+odd_logs(void)
+{
+	uint8_t data[512];
+	uint64_t rnd = 2;
+	char name[24];
+	uint32_t i, k;
+
+	for (k = 0; k < 8; k++) {
+		for (i = 0; i < sizeof(data); i++) {
+			rnd = rnd * 0x5DEECE66DULL + 11;
+			data[i] = (uint8_t)(rnd >> 32);
+		}
+		data[0] = (uint8_t)(k << 3);
+		data[2] |= 0xE0;
+		(void)snprintf(name, sizeof(name), "odd-%u", k);
+		save("log", name, data, 0, data, sizeof(data));
+	}
+}
+
 /* A root of an index that loses one of its two leaves, and three wrong ones */
 static void
 one_child(void)
@@ -837,6 +858,7 @@ main(int argc, char **argv)
 	one_child();
 	numbers("log", 512, 16);
 	limits();
+	odd_logs();
 	numbers("newvol", 24, 4);
 	save("newvol", "two-in-level-1", two, sizeof(two), two, 0);
 	save("newvol", "most", most, sizeof(most), most, 0);

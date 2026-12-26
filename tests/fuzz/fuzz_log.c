@@ -6,7 +6,8 @@
  * of an older epoch, and more than one turn of the ring. After each damage
  * the checksums of its page can be repaired, or those of all segments with the numbers
  * that lead from one to the next, so that only the contents are wrong. Much of the
- * damage hits a field of a record.
+ * damage hits a field of a record. Some segments are not from the library, and are
+ * filled in ways that no writer uses. Pages can fail or change after the search too.
  *
  * What has to hold:
  * - Damage without right checksums, as from a drive, gives a refusal, or just the
@@ -43,8 +44,9 @@ struct state {
 	struct advfs5_log_anchor a;	/* of the good one */
 	uint32_t		blk_size;
 	uint64_t		epoch, reads;
+	uint64_t		again;	/* where the last read failed, or 0 */
 	uint32_t		bad[3];	/* pages that cannot be read, [2] is from
-					 * late_damage() */
+					 * late_begin() */
 	int			bad_err[3];
 	struct {
 		uint32_t	pos, pages;
@@ -60,7 +62,13 @@ struct state {
 	}			rec[MAX_RECS];
 	uint32_t		recs;
 	bool			sealed;	/* the damage has right checksums */
-	uint8_t			late;	/* damage between scan and replay */
+	uint8_t			late;	/* what goes wrong between scan and
+					 * replay */
+	uint32_t		late_page;
+	uint32_t		late_read;	/* this one fails, from 1 */
+	bool			late_all;	/* and all after it */
+	bool			odd;	/* some segments are not from the
+					 * library */
 	int			failed;	/* the first error that is not about
 					 * the page */
 	struct blk		got[BLKS], model[BLKS], slow[BLKS];
@@ -70,6 +78,31 @@ static uint8_t *
 ring_page(struct state *s, uint32_t pos)
 {
 	return s->disk + advfs5_log_ring_off(&s->g, pos % s->g.ring);
+}
+
+/* Two of the blocks are the last ones that there can be */
+static uint32_t
+blk_vd(uint32_t i)
+{
+	return i == 6 ? 255 : 1;
+}
+
+static uint64_t
+blk_nr(uint32_t i)
+{
+	return i == 7 ? (1ULL << 52) - 1 : FIRST_BLK + i;
+}
+
+/* Returns BLKS if there is no such block */
+static uint32_t
+blk_find(uint32_t vd, uint64_t blk)
+{
+	uint32_t i;
+
+	for (i = 0; i < BLKS; i++)
+		if (blk_vd(i) == vd && blk_nr(i) == blk)
+			break;
+	return i;
 }
 
 static uint64_t
@@ -82,19 +115,29 @@ static int
 log_read(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	struct state *s = ctx;
+	int err = 0;
 	uint32_t i;
 
 	FUZZ_CHECK(off % PG == 0 && len % PG == 0 && len != 0);
 	FUZZ_CHECK(off + len <= log_size(s));
 	s->reads++;
-	for (i = 0; i < 3; i++)
+	if (s->late_read && (s->reads == s->late_read ||
+	    (s->late_all && s->reads > s->late_read)))
+		err = -5;
+	for (i = 0; i < 3 && !err; i++)
 		if (s->bad_err[i] && s->bad[i] >= off / PG &&
-		    s->bad[i] < (off + len) / PG) {
-			/* More than one page is tried again */
-			if (len == PG && s->bad_err[i] < 0 && !s->failed)
-				s->failed = s->bad_err[i];
-			return s->bad_err[i];
-		}
+		    s->bad[i] < (off + len) / PG)
+			err = s->bad_err[i];
+	if (err) {
+		/* What is in the ring is tried again, just one page */
+		if (len == PG && err < 0 && !s->failed && (off == 0 ||
+		    off == log_size(s) - s->g.unit * PG ||
+		    s->again == off))
+			s->failed = err;
+		s->again = off;
+		return err;
+	}
+	s->again = 0;
 	memcpy(buf, s->disk + off, len);
 	return 0;
 }
@@ -116,31 +159,45 @@ add_records(struct state *s, struct fuzz_in *in, struct advfs5_log_build *b,
 		uint32_t off = fuzz_u8(in) * (s->blk_size / 256U);
 		uint32_t len = 8U * (1U + fuzz_u8(in));
 		uint64_t base = m->b.base;
+		const bool whole = what & 0x40 || (base == 0 &&
+		    !(what & 0x20));
+		bool full;
 
+		/* Up to the largest piece that there can be, 65528 bytes */
+		if (what & 0x10)
+			len = len * 32U > 65528U ? 65528U : len * 32U;
+		off %= s->blk_size;
+		if (len > s->blk_size - off)
+			len = s->blk_size - off;
+
+		/* The only reason why something is not taken */
+		full = b->len + 24 + 32 + (whole ? s->blk_size : 16U + len) >
+		    (uint64_t)b->max * PAYLOAD;
 		s->rec[s->recs].seg = s->segs;
 		s->rec[s->recs].at = (uint32_t)b->len;
 		for (i = 0; i < 16; i++)
 			work[i] = (uint8_t)(what + i * 7U + seq);
-		if (what & 0x40 || (base == 0 && !(what & 0x20))) {
+		if (whole) {
 			memset(work + 16, what, s->blk_size - 16);
-			if (!advfs5_log_add_whole(b, 1, FIRST_BLK + what % BLKS,
-			    work, s->blk_size))
+			if (!advfs5_log_add_whole(b, blk_vd(what % BLKS),
+			    blk_nr(what % BLKS), work, s->blk_size)) {
+				FUZZ_CHECK(full);
 				continue;
+			}
 			s->recs++;
 			memcpy(m->b.data, work, s->blk_size);
 			m->b.base = m->b.last = seq;
 			continue;
 		}
-		off %= s->blk_size;
-		if (len > s->blk_size - off)
-			len = s->blk_size - off;
 		memset(work + 16, what, len > 16 ? len - 16 : 0);
 		/* This one is in its place already */
 		if (base == 0)
 			base = tail - 1;
-		if (!advfs5_log_add_piece(b, 1, FIRST_BLK + what % BLKS, base,
-		    off, work, len))
+		if (!advfs5_log_add_piece(b, blk_vd(what % BLKS),
+		    blk_nr(what % BLKS), base, off, work, len)) {
+			FUZZ_CHECK(full);
 			continue;
+		}
 		s->recs++;
 		if (base >= tail) {
 			memcpy(m->b.data + off, work, len);
@@ -189,6 +246,155 @@ remember(struct state *s, const struct advfs5_log_seg *seg)
 		    s->seg[k - 1].blk[i].crc :
 		    advfs5_crc32c(b->data, s->blk_size);
 	}
+}
+
+static uint32_t
+seal_page(uint8_t *pg)
+{
+	advfs5_logpg_t *p = (advfs5_logpg_t *)pg;
+
+	p->crc32c = ADVFS_W32(advfs5_crc32c_hole(pg, PG,
+	    offsetof(advfs5_logpg_t, crc32c)));
+	return ADVFS_R32(p->crc32c);
+}
+
+/* Bytes that are right in a record, and mostly some that are not. Returns the length. */
+static uint32_t
+odd_record(struct state *s, struct fuzz_in *in, uint8_t *to, uint64_t seq)
+{
+	static const uint16_t lens[] = { 0, 1, 4, 7, 8, 9, 12, 16 };
+	const uint8_t what = fuzz_u8(in), how = fuzz_u8(in);
+	const uint32_t i = what % BLKS;
+	advfs5_rec_t *r = (advfs5_rec_t *)to;
+	advfs5_piece_t p = { 0 };
+	uint32_t n, len;
+
+	memset(r, 0, sizeof(*r));
+	r->vd = ADVFS_W16((uint16_t)blk_vd(i));
+	r->blk = ADVFS_W64(blk_nr(i));
+	if (how >= 0xF8)
+		r->vd = ADVFS_W16((uint16_t)(how & 1 ? 256 : 0));
+	else if (how >= 0xF0)
+		r->blk = ADVFS_W64(how & 1 ? 1ULL << 52 : ~0ULL);
+	if (what & 0x40) {
+		/* Whole ones are as they have to be, up to 8 bytes */
+		len = sizeof(*r) + s->blk_size;
+		if (how & 0x40)
+			len += how % 17 - 8U;
+		r->type = ADVFS_W16(ADVFS5_REC_WHOLE);
+		r->len = ADVFS_W32(len);
+		memset(r + 1, what, len - sizeof(*r));
+		s->model[i].b.base = seq;
+		return len;
+	}
+	n = how & 0x20 ? lens[how % 8] : 8U * (1U + how % 32);
+	/* From before the tail, or for the last whole one of this block */
+	p.base_seq = ADVFS_W64(what & 0x80 ? 1 : s->model[i].b.base);
+	p.off = ADVFS_W16((uint16_t)(what & 0x20 ? s->blk_size - n :
+	    8U * (what >> 3 & 3)));
+	p.len = ADVFS_W16((uint16_t)n);
+	len = (uint32_t)(sizeof(*r) + sizeof(p)) + n;
+	r->type = ADVFS_W16(ADVFS5_REC_PIECE);
+	r->len = ADVFS_W32(how & 0x80 && how & 0x10 ? len + 8 : len);
+	memcpy(r + 1, &p, sizeof(p));
+	memset(to + sizeof(*r) + sizeof(p), what, n);
+	return len;
+}
+
+/* A segment with right checksums as no writer makes it: pages with room in the middle,
+ * empty ones, lengths that are not a multiple of anything */
+static void
+odd_segment(struct state *s, struct fuzz_in *in, uint64_t epoch,
+    struct advfs5_log_seg *seg)
+{
+	uint8_t *stream = calloc(1, s->g.max_seg * PAYLOAD + 2 * 65536);
+	const uint8_t shape = fuzz_u8(in);
+	uint32_t n = fuzz_u8(in) % 12, len = sizeof(advfs5_seg_t), at, i, k;
+	uint32_t pages, crcs = 0, used[MAX_RING / 4];
+	advfs5_seg_t *h = (advfs5_seg_t *)stream;
+
+	FUZZ_CHECK(stream != NULL);
+	for (i = 0; i < n && len < s->g.max_seg * PAYLOAD; i++) {
+		/* The bytes of a record can start anywhere after an odd one */
+		uint8_t *rec = calloc(1, 2 * 65536);
+
+		FUZZ_CHECK(rec != NULL);
+		k = odd_record(s, in, rec, seg->seq);
+		if (len + k + sizeof(advfs5_foot_t) <=
+		    s->g.max_seg * PAYLOAD) {
+			memcpy(stream + len, rec, k);
+			len += k;
+		} else {
+			n = i;
+		}
+		free(rec);
+	}
+	/* How much is in each page */
+	at = 0;
+	for (i = 0; i < s->g.max_seg; i++) {
+		uint32_t room = PAYLOAD;
+
+		if (at == len && i % s->g.unit == 0 && !(shape & 1 && i < 8))
+			break;
+		if (shape & 2 && i + 1 == shape >> 4)
+			room -= 8 * (1U + shape / 4 % 4);
+		else if (shape & 4 && i + 1 == shape >> 4)
+			room = 0;
+		used[i] = len - at < room ? len - at : room;
+		at += used[i];
+	}
+	/* The end needs a page of its own if the last one is full */
+	if (i < s->g.max_seg && used[i - 1] > PAYLOAD - sizeof(advfs5_foot_t))
+		for (k = 0; k < s->g.unit; k++)
+			used[i++] = 0;
+	pages = i;
+	if (shape & 8 && pages > 1 && used[pages - 1] == 0)
+		pages--;
+	if (used[pages - 1] > PAYLOAD - sizeof(advfs5_foot_t)) {
+		len -= used[pages - 1] - (PAYLOAD - sizeof(advfs5_foot_t));
+		used[pages - 1] = PAYLOAD - sizeof(advfs5_foot_t);
+	}
+
+	h->magic = ADVFS_W32(ADVFS5_SEG_MAGIC);
+	h->type = ADVFS_W16(ADVFS5_SEG_MERGED);
+	h->hdr_len = ADVFS_W16(sizeof(*h));
+	h->seq = ADVFS_W64(seg->seq);
+	h->pos = ADVFS_W64((uint64_t)seg->pos);
+	h->pages = ADVFS_W32(pages);
+	h->prev_crc = ADVFS_W32(seg->prev_crc);
+	h->durable_seq = ADVFS_W64(seg->durable_seq);
+	h->recs = ADVFS_W32(shape == 0xFF ? n + 1 : shape == 0xFE && n ?
+	    n - 1 : n);
+	for (i = at = 0; i < pages; i++) {
+		uint8_t *pg = ring_page(s, seg->pos + i);
+		advfs5_logpg_t *p = (advfs5_logpg_t *)pg;
+
+		memset(pg, 0, PG);
+		p->magic = ADVFS_W32(ADVFS5_LOGPG_MAGIC);
+		memcpy(p->meta_uuid, s->g.uuid, 16);
+		p->epoch = ADVFS_W64(epoch);
+		p->seq = ADVFS_W64(seg->seq);
+		p->index = ADVFS_W32(i);
+		p->pages = ADVFS_W32(pages);
+		p->used = ADVFS_W32(used[i]);
+		memcpy(p + 1, stream + at, used[i]);
+		at += used[i];
+		if (i == pages - 1) {
+			advfs5_foot_t *f = (advfs5_foot_t *)(pg + PG -
+			    sizeof(*f));
+
+			f->magic = ADVFS_W32(ADVFS5_FOOT_MAGIC);
+			f->pages = ADVFS_W32(pages);
+			f->seq = ADVFS_W64(seg->seq);
+			f->stream_len = ADVFS_W64((uint64_t)at);
+			f->crc_crc = ADVFS_W32(crcs);
+		}
+		seg->crc = seal_page(pg);
+		crcs = advfs5_crc32c_more(crcs, &p->crc32c, 4);
+	}
+	free(stream);
+	seg->pages = pages;
+	s->sealed = true;
 }
 
 /* Segments of the epoch before, which look like those that are needed */
@@ -242,9 +448,13 @@ make_log(struct state *s, struct fuzz_in *in, uint8_t **page, uint8_t *work,
 				break;
 			s->sealed = true;
 		}
-		advfs5_log_begin(&b, page, s->g.max_seg);
-		add_records(s, in, &b, seg.seq, a.tail_seq, work);
-		FUZZ_CHECK(write_segment(s, &b, page, s->epoch, &seg));
+		if (s->odd && fuzz_u8(in) & 1) {
+			odd_segment(s, in, s->epoch, &seg);
+		} else {
+			advfs5_log_begin(&b, page, s->g.max_seg);
+			add_records(s, in, &b, seg.seq, a.tail_seq, work);
+			FUZZ_CHECK(write_segment(s, &b, page, s->epoch, &seg));
+		}
 		remember(s, &seg);
 		used += seg.pages;
 		seg.prev_crc = seg.crc;
@@ -257,7 +467,9 @@ make_log(struct state *s, struct fuzz_in *in, uint8_t **page, uint8_t *work,
 	a.durable_seq = seg.seq - 1 - fuzz_u8(in) % (seg.seq - a.tail_seq);
 	n = fuzz_u8(in);
 	/* An unmount sets the mark, and all is durable then */
-	a.clean = n & 2 && a.durable_seq == seg.seq - 1;
+	a.clean = n & 2 && (s->odd || a.durable_seq == seg.seq - 1);
+	if (a.clean && a.durable_seq != seg.seq - 1)
+		s->sealed = true;
 	write_anchor(s, 0, &a);
 	a.generation -= n & 1;
 	write_anchor(s, 1, &a);
@@ -267,16 +479,6 @@ make_log(struct state *s, struct fuzz_in *in, uint8_t **page, uint8_t *work,
 /* ------------------------------------------------------------------ */
 /* Damage                                                             */
 /* ------------------------------------------------------------------ */
-
-static uint32_t
-seal_page(uint8_t *pg)
-{
-	advfs5_logpg_t *p = (advfs5_logpg_t *)pg;
-
-	p->crc32c = ADVFS_W32(advfs5_crc32c_hole(pg, PG,
-	    offsetof(advfs5_logpg_t, crc32c)));
-	return ADVFS_R32(p->crc32c);
-}
 
 /* As if the segments had been written with these contents */
 static void
@@ -587,9 +789,8 @@ find_blk(void *ctx, uint32_t vd, uint64_t blk)
 {
 	struct state *s = ctx;
 
-	if (vd != 1 || blk < FIRST_BLK || blk >= FIRST_BLK + BLKS)
-		return NULL;
-	return &s->got[blk - FIRST_BLK].b;
+	FUZZ_CHECK(vd >= 1 && vd <= 255 && blk < 1ULL << 52);
+	return blk_find(vd, blk) < BLKS ? &s->got[blk_find(vd, blk)].b : NULL;
 }
 
 static void
@@ -815,10 +1016,10 @@ slow_replay(struct state *s, const struct advfs5_log_geo *g,
 			if (n == 0 || off % 8 || n % 8 || off + n > s->blk_size ||
 			    ADVFS_R32(r->len) != head + n)
 				return ADVFS5_LOG_RECORD;
-			i -= FIRST_BLK;
+			i = blk_find(ADVFS_R16(r->vd), i);
 			/* A piece for a block that is in its place already */
 			if (base >= tail) {
-				if (ADVFS_R16(r->vd) != 1 || i >= BLKS)
+				if (i >= BLKS)
 					return ADVFS5_LOG_CALLER;
 				if (type == ADVFS5_REC_WHOLE)
 					s->slow[i].b.base = seq;
@@ -838,21 +1039,64 @@ slow_replay(struct state *s, const struct advfs5_log_geo *g,
 	return ADVFS5_LOG_OK;
 }
 
-/* Something goes wrong after the scan: a page changes, or cannot be read again. Twice
- * is as before. */
-static void
-late_damage(struct state *s, bool begin)
+/* Something goes wrong after the scan. Returns what the page was before, NULL if only
+ * reading fails. */
+static uint8_t *
+late_begin(struct state *s)
 {
-	const uint32_t page = (uint32_t)(s->late * 7919U) % s->g.ring;
+	uint8_t *p = ring_page(s, s->late_page), *was;
+	const uint8_t how = s->late >> 3;
 
-	if (s->late & 0x80) {
-		ring_page(s, page)[s->late * 31U % PG] ^= s->late;
-	} else if (begin) {
-		s->bad[2] = s->g.unit + page;
-		s->bad_err[2] = s->late & 0x40 ? -5 : ADVFS5_LOG_MEDIUM;
-	} else {
-		s->bad_err[2] = 0;
+	switch (s->late & 7) {
+	case 0:
+		s->bad[2] = s->g.unit + s->late_page % s->g.ring;
+		s->bad_err[2] = how & 1 ? -5 : ADVFS5_LOG_MEDIUM;
+		return NULL;
+	case 1:
+		s->late_all = how & 1;
+		s->late_read = 1U + s->late_page % 32;
+		return NULL;
 	}
+	was = malloc(PG);
+	FUZZ_CHECK(was != NULL);
+	memcpy(was, p, PG);
+	switch (s->late & 7) {
+	case 2:
+		/* The next page, or a new segment */
+		memmove(p, ring_page(s, s->late_page + 1), PG);
+		break;
+	case 3:
+		((advfs5_logpg_t *)p)->used = ADVFS_W32((uint32_t)how * 130U);
+		(void)seal_page(p);
+		break;
+	case 4:
+		((advfs5_logpg_t *)p)->pages = ADVFS_W32((uint32_t)how);
+		(void)seal_page(p);
+		break;
+	case 5:
+		((advfs5_seg_t *)(p + sizeof(advfs5_logpg_t)))->recs ^=
+		    ADVFS_W32(1U << how);
+		(void)seal_page(p);
+		break;
+	case 6:
+		/* The length in the first record, if this is a first page */
+		p[sizeof(advfs5_logpg_t) + sizeof(advfs5_seg_t) + how] ^= 8;
+		(void)seal_page(p);
+		break;
+	default:
+		p[s->late * 131U % PG] ^= s->late;
+	}
+	return was;
+}
+
+static void
+late_end(struct state *s, uint8_t *was)
+{
+	s->bad_err[2] = 0;
+	s->late_read = 0;
+	if (was != NULL)
+		memcpy(ring_page(s, s->late_page), was, PG);
+	free(was);
 }
 
 static enum advfs5_log_state
@@ -865,12 +1109,13 @@ mount(struct state *s, uint8_t *buf, uint32_t buf_pages,
 	const bool errors = s->bad_err[0] || s->bad_err[1];
 	uint8_t *stream = malloc((size_t)s->g.ring * PAYLOAD);
 	enum advfs5_log_state state, want;
+	uint8_t *was = NULL;
 	uint32_t i;
 
 	FUZZ_CHECK(stream != NULL);
 	*g = s->g;
 	blks_clear(s, s->got);
-	s->reads = 0;
+	s->reads = s->again = 0;
 	s->failed = 0;
 	state = advfs5_log_scan(&io, g, scan);
 	FUZZ_CHECK(advfs5_log_strstate(state)[0] != '\0');
@@ -899,17 +1144,22 @@ mount(struct state *s, uint8_t *buf, uint32_t buf_pages,
 	want = slow_replay(s, g, scan, stream);
 	free(stream);
 	if (s->late)
-		late_damage(s, true);
-	s->reads = 0;
+		was = late_begin(s);
+	s->reads = s->again = 0;
 	state = advfs5_log_replay(&io, g, scan, s->blk_size, find_blk, s);
 	FUZZ_CHECK(advfs5_log_strstate(state)[0] != '\0');
 	FUZZ_CHECK(s->reads <= all);
 	FUZZ_CHECK(io.error == s->failed);
-	if (s->late)
-		late_damage(s, false);
+	late_end(s, was);
 	/* It may refuse what it cannot read, but not take anything else */
 	if ((errors || s->late) && state == ADVFS5_LOG_IO)
 		return state;
+	/* No drive makes a page with a right checksum. Nothing but this is asked
+	 * then: it comes to an end, and stays inside of its buffers. */
+	if ((s->late & 7) >= 3 && (s->late & 7) <= 6) {
+		s->sealed = true;
+		return state == ADVFS5_LOG_OK ? ADVFS5_LOG_IO : state;
+	}
 	FUZZ_CHECK(!s->failed && state == want);
 	for (i = 0; i < BLKS && state == ADVFS5_LOG_OK; i++)
 		FUZZ_CHECK(s->got[i].b.base == s->slow[i].b.base &&
@@ -1141,6 +1391,26 @@ limits(struct fuzz_in *in)
 	    g.max_seg * 4 <= g.ring && g.max_flight >= 1 && g.max_flight <= 4;
 	FUZZ_CHECK(advfs5_log_geo_valid(&g) == right);
 
+	/* Just at the largest log and segment. The last page is far behind 2^32. */
+	for (i = 0; i < 3 * 5 * 5; i++) {
+		static const uint32_t unit[] = { 1, 4, 16 };
+
+		g.unit = unit[i % 3];
+		g.ring = ((1U << 31) - 2 * g.unit) + i / 3 % 5 * g.unit;
+		g.max_seg = 16384 - 2 * g.unit + i / 15 * g.unit;
+		g.max_flight = 4;
+		FUZZ_CHECK(advfs5_log_geo_valid(&g) == (g.ring < 1U << 31 &&
+		    g.max_seg <= 16384));
+		bytes = 16384 * PAYLOAD - 34 + i % 5;
+		FUZZ_CHECK(advfs5_log_pages(&g, bytes) ==
+		    (bytes + 32 > 16384 * PAYLOAD ? 16384 + g.unit : 16384));
+		bytes = 16384 * PAYLOAD - 2 + i % 5;
+		FUZZ_CHECK((advfs5_log_pages(&g, bytes) == ~0U) ==
+		    (bytes > 16384 * PAYLOAD));
+		FUZZ_CHECK(advfs5_log_anchor_off(&g, 1) ==
+		    ((uint64_t)g.unit + g.ring) * PG);
+	}
+	g.max_flight = 1;
 	g.unit = 1;
 	bytes = fuzz_num(in);
 	i = advfs5_log_pages(&g, bytes);
@@ -1224,7 +1494,9 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	for (i = 0; i < max_seg; i++)
 		page[i] = fuzz_alloc(PG);
 	work = fuzz_alloc(65536);
-	buf_pages = 1 + fuzz_u8(&in) % 20;
+	buf_pages = fuzz_u8(&in);
+	s->odd = buf_pages >= 0xE0;
+	buf_pages = 1 + buf_pages % 20;
 	buf = fuzz_alloc((size_t)buf_pages * PG);
 	blks_clear(s, s->model);
 
@@ -1235,7 +1507,23 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	damages %= 12;
 	errors = fuzz_u8(&in);
 	/* Rarely, as it is only for the first mount */
-	s->late = errors >= 0xF0 ? fuzz_u8(&in) : 0;
+	if (errors >= 0xE0) {
+		s->late = fuzz_u8(&in);
+		s->late_page = fuzz_u16(&in);
+		/* Mostly one that is needed */
+		if (s->late_page & 0x300)
+			s->late_page = s->seg[s->late_page % 256 %
+			    s->segs].pos + (s->late_page >> 10) % 8;
+		/* Or one where a record goes on */
+		for (i = 0; s->late & 0x80 && i < s->recs; i++) {
+			const uint32_t at = s->rec[i].at / (uint32_t)PAYLOAD + 1;
+
+			if ((s->rec[i].at + 39) / PAYLOAD == at) {
+				s->late_page = s->seg[s->rec[i].seg].pos + at;
+				break;
+			}
+		}
+	}
 	for (i = 0; i < damages; i++)
 		damage(s, &in, honest);
 	for (i = 0; i < 2; i++) {
