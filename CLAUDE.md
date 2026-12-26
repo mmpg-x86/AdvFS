@@ -131,7 +131,7 @@ include/advfs/ods.h           <- SpecAgent, Stage 0
          |
     tools/advfsdb             <- ToolsAgent, Stage 2 (BLOCKED until mkfs gate passes)
          |
-    tools/fsck + tools/replay <- ToolsAgent, Stage 3 (BLOCKED until advfsdb gate passes)
+    tools/fsck + tools/advfs-replay <- ToolsAgent, Stage 3 (BLOCKED until advfsdb gate passes)
          |
     advfs-bsd/module                 <- KernelAgent, Stage 4 (BLOCKED until Stage 3 gate passes)
 ```
@@ -156,7 +156,7 @@ tests/unit and tests/advfs-tests run in parallel from Stage 1 onward.
 | tools/mkfs/            | src/sbin/newfs_advfs/             |
 | tools/advfsdb/         | src/usr.sbin/advfsdb/             |
 | tools/fsck/            | src/sbin/fsck_advfs/              |
-| tools/replay/          | src/sbin/advfs_replay/            |
+| tools/advfs-replay/    | src/sbin/advfs_replay/            |
 | tests/advfs-tests/     | src/tests/fs/advfs/               |
 
 Each tool directory has:

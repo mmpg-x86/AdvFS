@@ -40,7 +40,7 @@ them build on a single, validated description of the on-disk format.
 ```
 include/advfs/   on-disk format: the one definition of every structure (ods.h)
 lib/             shared library code (BMT walk, extents) and I/O backends
-tools/           mkfs, fsck, advfsdb, replay: build on NetBSD and Linux
+tools/           mkfs_advfs, fsck_advfs, advfsdb, advfs-replay (docs/20_tools)
 tests/           unit, integration and fuzz tests for the shared code and tools
 advfs-linux/     Linux kernel module (module/) and its test suite (tests/)
 advfs-bsd/       NetBSD kernel module (module/) and the 2019 port (legacy-msfs/)
@@ -55,12 +55,17 @@ planning/        implementation plans for the kernel work
 ```sh
 make all            # userspace tools and libraries
 make test           # header checks and unit tests (no VM needed)
+make fuzz           # damage volumes at random and repair them
 make -C advfs-linux/module KDIR=/lib/modules/$(uname -r)/build   # Linux module
 ```
 
 The Linux test suite in `advfs-linux/tests/` loads the module and mounts
 images, so it runs inside a disposable VM (see `docs/60_environment/`).
 On NetBSD, each tool directory also has a `Makefile.netbsd` for `bsd.prog.mk`.
+These builds have not been run.
+
+The userspace tools and their tests are described in
+[docs/20_tools/](docs/20_tools/README.md).
 
 ## Development flow
 

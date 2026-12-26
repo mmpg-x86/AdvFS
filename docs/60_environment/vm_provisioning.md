@@ -342,11 +342,11 @@ df -h /mnt/advfs-images
 ```bash
 cd ~/fs_research
 
-# Create a 64MB test image (64 × 1MB blocks)
-./tools/mkfs/mkfs_advfs /mnt/advfs-images/test.img 64
+# Create a 64 MiB test image
+./tools/mkfs/mkfs_advfs -s 64m /mnt/advfs-images/test.img
 
 # Verify the image is structurally sound
-./tools/advfsdb/advfsdb verify /mnt/advfs-images/test.img
+./tools/advfsdb/advfsdb /mnt/advfs-images/test.img verify
 # Must exit 0 — this is the image used for mount testing with advfs.ko
 ```
 

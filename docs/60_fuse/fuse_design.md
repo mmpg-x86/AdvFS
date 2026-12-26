@@ -58,8 +58,8 @@ code that already exists and is tested:
 - `include/advfs/ods_extent.h` — extent arithmetic
 - `include/advfs/ods_dir.h` — directory entry walking
 - `include/advfs/ods_log.h` — log page iteration
-- `tools/advfsdb/` — RBMT/BMT navigation, tagdir lookup, readdir, extent
-  resolution — all of this code is reused directly
+- `lib/userspace/advfs_dom.c` — RBMT/BMT navigation, tagdir lookup, readdir,
+  extent resolution — all of this code is reused directly
 
 The `advfs_io_ops_t` abstraction (`include/advfs/advfs_io.h`) was designed
 for exactly this: a `pread()`-backed userspace backend and a
@@ -156,7 +156,8 @@ the root node.
 ### 2.5 Extent Resolution
 
 File reads resolve logical page number to disk block via the same
-`collect_extents()` helper used by `advfsdb`.  For Phase 1, multi-mcell
+extent code that `advfsdb` uses
+(`advfs_map_load()` in `lib/userspace/advfs_dom.c`).  For Phase 1, multi-mcell
 extent chains (`BSR_XTRA_XTNTS`) are walked in full on first access.
 Caching is deliberately deferred — correctness first.
 
@@ -254,7 +255,7 @@ before kernel code is written.
 ```
 Stage 1   tools/mkfs          DONE  ← creates valid AdvFS images
 Stage 2   tools/advfsdb       DONE  ← navigates: verify, ls, domain
-Stage 3   tools/advfs-replay  DONE  ← log scan/dump/verify
+Stage 3   tools/advfs-replay  DONE  ← log scan/dump/verify/replay
 Stage 4   tools/fsck          DONE  ← structural verification + repair
 Stage 5   tests/unit          DONE  ← test_mkfs, test_layout, test_corrupt
 Stage 6   tests/integration   in progress
@@ -379,7 +380,7 @@ The FUSE mount (Stage 9a) complements but does not replace this tool.
 | puffs API | `puffs(4)`, `puffs(3)` — NetBSD base system man pages |
 | AdvFS ODS structs | `include/advfs/ods.h` (ground truth for all on-disk layouts) |
 | I/O abstraction | `include/advfs/advfs_io.h` — `advfs_io_ops_t` |
-| Existing navigation | `tools/advfsdb/main.c` — RBMT/BMT/tagdir/dir walking |
+| Existing navigation | `lib/userspace/advfs_dom.c` — RBMT/BMT/tagdir/dir walking |
 | Log layout | `docs/40_design/ftx_transactions.md` §4 |
 | Filesystem design | `docs/40_design/filesystem_design.md` |
 | NetBSD port design | `docs/30_netbsd_port/port_design.md` |

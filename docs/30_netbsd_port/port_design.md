@@ -451,7 +451,7 @@ indentation.  CI enforces zero lint errors before any PR can merge.
   ordering (as in FFS) would reduce log traffic for metadata-heavy workloads.
 
 - **xfstests P1 suite.**  Stage 4b target: all P0 and P1 xfstests pass plus
-  60 seconds of `fsstress` with `advfsdb --verify` clean.
+  60 seconds of `fsstress` with `advfsdb <image> verify` clean.
 
 - **Upstream submission.**  Target: `src/sys/external/gpl2/msfs/` in the
   NetBSD source tree, after Stage 4a gate passes.  A separate `newfs_advfs(8)`

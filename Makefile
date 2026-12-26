@@ -9,6 +9,7 @@
 #   make san-asan   -- clang + ASan + UBSan  (sanitizer build A)
 #   make san-lsan   -- clang + LSan only     (sanitizer build B)
 #   make test       -- run unit tests (no VM needed)
+#   make fuzz       -- damage volumes at random and repair them (SEED= RUNS= IMAGE=)
 #   make lint       -- check KNF style
 #   make clean      -- remove build artifacts
 #   make vm-build   -- copy to shared dir and build on NetBSD VM
@@ -39,7 +40,7 @@ SAN_FLAGS_ASAN = -fsanitize=address,undefined -fno-sanitize-recover=all -g -O1
 # Build B: LSan only — catches memory/fd leaks (incompatible with ASan)
 SAN_FLAGS_LSAN = -fsanitize=leak -fno-sanitize-recover=all -g -O1
 
-.PHONY: all all-gcc all-clang san-asan san-lsan test lint clean vm-build vm-test check-headers qa dashboard hooks sashiko
+.PHONY: all all-gcc all-clang san-asan san-lsan test fuzz lint clean vm-build vm-test check-headers qa dashboard hooks sashiko
 
 all:
 	@for d in $(SUBDIRS); do $(MAKE) -C $$d CC=$(CC) CFLAGS="$(CFLAGS)" || exit 1; done
@@ -58,6 +59,9 @@ san-lsan:
 
 test: check-headers all
 	$(MAKE) -C tests/unit check
+
+fuzz: all
+	$(MAKE) -C tests/fuzz check
 
 check-headers:
 	@echo "Checking headers compile standalone..."
@@ -108,4 +112,4 @@ sashiko:
 	scripts/sashiko-review.sh $(REV)
 
 help:
-	@echo "Targets: all all-gcc all-clang san-asan san-lsan test lint clean vm-build vm-test check-headers qa hooks sashiko"
+	@echo "Targets: all all-gcc all-clang san-asan san-lsan test fuzz lint clean vm-build vm-test check-headers qa hooks sashiko"

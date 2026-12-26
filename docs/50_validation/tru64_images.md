@@ -297,7 +297,7 @@ Fake superblock    byte  16 * 512  =   8 192     byte  16 * 8192 = 131 072
 MSFS_MAGIC at +1372 byte 8192 + 1372 = 9 564     byte 131072 + 1372 = 132 444
 RBMT page 0        byte  32 * 512  =  16 384     byte  32 * 8192 = 262 144
 BMT first page     byte  48 * 512  =  24 576     byte  48 * 8192 = 393 216
-Tag directory      byte  96 * 512  =  49 152     byte  96 * 8192 = 786 432
+Tag directory      byte  96 * 512  =  49 152     byte 400 * 8192 = 3 276 800
 ```
 
 **Consequence:** `advfsdb verify` on a real Tru64 image will report errors
@@ -318,36 +318,24 @@ placement differs.
 | `MSFS_MAGIC` | `0x11081953` | `0x11081953` |
 | `dmnVersion` | `4` | `4` |
 | `domain_root.magic` | `0x00000000` (legacy — not written by Tru64) | `0x11081953` (our extension) |
-| `BSR_VD_ATTR.state` | `DISMOUNTED (2)` after clean unmount | `VIRGIN (0)` — mkfs doesn't set MOUNTED |
+| `BSR_VD_ATTR.state` | `DISMOUNTED (2)` after clean unmount | `MOUNTED (1)` as written by mkfs |
 | `BSR_VD_ATTR.stgCluster` | typically `128` (64 KB clusters) | `16` (8 KB = 1 page per cluster) |
 | `BSR_DMN_ATTR.bfDomainId` | real `{tv_sec, tv_usec}` from creation time | synthetic value from mkfs |
 | `domain_root` at fakesb+0 | all-zeros (`ADVFS_E_LEGACY_IMAGE`) | valid with CRC32C |
-| Tag directory | populated with real files | 6 reserved system tags only |
+| Tag directory | populated with real files | fileset and root directory only |
 | `BSR_VD_ATTR.vdBlkCnt` | disk-size dependent | image-size / `ADVFS_PGSZ` |
 
-### Expected `advfsdb verify` output on a real V4 image
+### `advfsdb verify` on a real V4 image
 
-After adjusting for the 512-byte block unit (or once `--512` support is added):
+This has not been tried.  `verify` prints a `[OK]` line for the journal and the
+tag directory, an `[ERR]` or `[LEAK]` line for each problem, a summary, and
+`verify: OK` or `verify: FAILED`.  See
+[advfsdb.md](../20_tools/advfsdb.md).
 
-```
-[OK]  fake_sb: MSFS_MAGIC at +1372
-[OK]  domain_root: legacy image (zero at +0), using BMT discovery
-[OK]  vol_member[0]: vdIndex=1 state=DISMOUNTED(2) vdBlkCnt=N stgCluster=128
-[OK]  RBMT block 32: megaVersion=4 freeMcellCnt=...
-[OK]  BSR_VD_ATTR (cell 6): vdIndex=1 state=DISMOUNTED(2) vdBlkCnt=N
-[OK]  BSR_DMN_ATTR (cell 6): bfDomainId={tv_sec=..., tv_usec=...} maxVds=...
-[OK]  BSR_DMN_MATTR (cell 6): seqNum=... vdCnt=1 recoveryFailed=0 (clean)
-[OK]  tagdir page 0 ...: nextFreeMap=... numAllocTMaps=...
-[OK]  BSR_BFS_ATTR: state=... name="..." cloneId=0
-verify: OK
-```
-
-Differences from our mkfs output:
-- `domain_root: legacy image` (not a structural error — expected)
-- `state=DISMOUNTED(2)` (not `VIRGIN(0)`)
-- `stgCluster=128` (not `16`) — affects SBM bit-to-block mapping in `fsck_advfs`
-- `recoveryFailed=0 (clean)` same; `seqNum` will be higher (tracks mutations)
-- `numAllocTMaps` will be larger (real files and directories)
+Expected differences from a volume made by `mkfs_advfs`:
+- no domain root at byte 0 of the fake superblock
+- `state=DISMOUNTED` (not `MOUNTED`)
+- `stgCluster=128` (not `16`), which affects how the storage bitmap is read
 
 ### V3 image differences (Digital UNIX 4.x)
 
@@ -492,9 +480,9 @@ print(f'Written {dst}')
 print('Run: ./tools/advfsdb/advfsdb', dst, 'verify')
 EOF
 
-./tools/advfsdb/advfsdb_advfs /tmp/tru64_aligned.img verify
-./tools/advfsdb/advfsdb_advfs /tmp/tru64_aligned.img domain
-./tools/advfsdb/advfsdb_advfs /tmp/tru64_aligned.img block 32 as bmt
+./tools/advfsdb/advfsdb /tmp/tru64_aligned.img verify
+./tools/advfsdb/advfsdb /tmp/tru64_aligned.img domain
+./tools/advfsdb/advfsdb /tmp/tru64_aligned.img block 32 as bmt
 ```
 
 Note: this padding trick works for inspection-only because it preserves the
@@ -514,15 +502,9 @@ in `block` commands — those require the full `--512` mode.
 diff /tmp/fsck_mkfs.txt /tmp/fsck_real.txt
 ```
 
-Expected differences:
-- `domain_root: legacy image` instead of `domain_root: magic=... crc32c=ok`
-- `state=DISMOUNTED(2)` instead of `state=VIRGIN(0)`
-- `stgCluster=128` instead of `stgCluster=16` (SBM check uses different bit stride)
-- `numAllocTMaps=N` (N > 6 on a real system)
-- `tags: N in-use tag(s) validated` (N > 6)
-
-`fsck_advfs` should exit 0 (CLEAN) on a cleanly unmounted Tru64 5.1B volume.
-Any structural errors detected on a reference image are bugs in our parsing.
+`fsck_advfs` exits 0 for a clean volume, 4 if errors are left and 8 if it
+cannot work on the file (see [fsck_advfs.md](../20_tools/fsck_advfs.md)).
+What it reports for a Tru64 volume is not known.
 
 ### Step 6 — Record reference values
 

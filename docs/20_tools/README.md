@@ -18,6 +18,17 @@ tools are tested.
 Build all of them with `make all` in the top directory.  The programs are
 then in `tools/<name>/`.
 
+`tools/advfsimg-populate` is a helper for tests.  It puts a fixed set of
+files and directories on a new volume.  It refuses a volume that has files,
+errors, leaks or a journal to replay:
+
+```
+$ tools/mkfs/mkfs_advfs -s 64m x.img
+$ tools/advfsimg-populate/advfsimg-populate x.img
+```
+
+Most examples in these pages use such a volume.
+
 ## Words used here
 
 - A **domain** is one or more volumes.  A volume is a block device or an
@@ -120,8 +131,8 @@ one of version 4.
   Linux module made, not with more.
 - `mkfs_advfs` makes single volumes only.
 - Only one program at a time can change an image or a device through
-  `mkfs_advfs`, `fsck_advfs -p` or `-y`, `advfsdb --rw` or
-  `advfs-replay replay`.  Others are told `another program is changing it`.  On
+  `mkfs_advfs`, `fsck_advfs -p` or `-y`, `advfsdb --rw`, `advfs-replay replay`
+  or `advfsimg-populate`.  Others are told `another program is changing it`.  On
   a file system without locks nothing is checked.
 - Extended attributes are only read if the mcells that hold them are on BMT
   pages of version 4.  For version 3 the tools only say that there are some.
@@ -148,3 +159,110 @@ and runs the tests in `tests/unit/`.  No VM is needed.
 which are made anew for each run.  `test_fsck` checks the exit status of
 `fsck_advfs` and what `-S` copies.  See
 [tests/images/README.md](../../tests/images/README.md).
+
+### Random damage
+
+```
+$ make fuzz
+$ make fuzz SEED=5 RUNS=1
+$ make fuzz IMAGE=/absolute/path/to/volume.img RUNS=100
+$ make fuzz IMAGE="/absolute/path/to/vol1.img /absolute/path/to/vol2.img"
+```
+
+`make fuzz` uses three volumes: a new one of 64 MiB, and two of
+[tests/old-volumes](../../tests/old-volumes/README.md) that the kernel module
+wrote, one of them with two devices.  `tests/fuzz/fuzz_fsck` is built with the
+address and undefined behaviour sanitizers.  It has two parts.
+
+**Random damage**, on all three volumes.  Each run damages a few places of the
+metadata in memory, repairs them, and checks again.
+
+**References**, on the two volumes of the kernel module.  Every reference
+between mcells is damaged in turn, and each time the safe repairs and then all
+repairs are run.  `JOBS` processes share the files.
+
+It fails if
+
+- a repair that says it is complete leaves something behind,
+- the journal is not clean after a repair,
+- repairs do not come to an end, or the checker crashes,
+- a wrong reference changes a file and no repair reports it,
+- with one wrong reference, all repairs give up, or end well and a file is not
+  what it was.  Extended attributes that they give up after a report are
+  allowed.
+
+Some damage has no repair.  It also fails if this is too frequent.  Each limit
+is 3 plus a part of the number of runs:
+
+| Runs | Limit |
+|------|-------|
+| random, with errors left | 3 + 10 % |
+| random, beyond repair | 3 + 8 % |
+| random, in which all repairs lost files that the damage did not touch | 3 + 1 % |
+| wrong references that all repairs did not put right | 3 + 3 % |
+
+`make fuzz` also fails if a volume is not clean at the start, or if no run
+could be checked.
+
+| Variable | Meaning | Default |
+|----------|---------|---------|
+| `SEED` | seed of the first run with random damage | 1 |
+| `RUNS` | number of runs with random damage, for each volume | 1000 |
+| `JOBS` | number of processes for the references | the number of CPUs |
+| `STEP` | process `N` takes the files `N`, `N` + `STEP`, and so on | `JOBS`, so that all files are taken |
+| `IMAGE` | all volumes of a clean domain to start from, in place of the three; they are not changed | not set |
+
+Both parts run on `IMAGE`.  It needs files with more than two mcells of
+extents, and files with extended attributes in more than one mcell.  Without
+them the second part fails.  A volume that `advfsimg-populate` filled has
+neither.  Relative paths in `IMAGE` are taken from `tests/fuzz/`.
+
+With `RUNS=1` the messages of the checker are printed.  The random part ends
+with lines like these:
+
+```
+20 runs: 19 repaired (1 in more than one round), 1 with errors left, 0 beyond repair, 0 FAILED
+0 files with undamaged mcells were lost by all repairs
+0 files had a damaged extent map that makes sense, and lost blocks by the safe repairs
+```
+
+Each process of the second part prints:
+
+```
+165 files, 3 with a long extent map, 1 with attributes in other mcells
+520 wrong references: 0 lost something without a word, 6 were not put right by all repairs, 330 made them give up extended attributes
+```
+
+### The tools against the kernel module
+
+```
+$ tests/vm/tools-vs-kernel.sh <bzImage> <advfs.ko> [timeout_sec]
+```
+
+The script boots a VM with QEMU.  The kernel module fills one volume and
+unmounts it, and crashes while it uses a second one.  Then the script checks
+that:
+
+- `advfsdb` shows the names and attributes that the kernel had, including
+  extended attributes and ACLs,
+- `fsck_advfs -S` copies out the same contents, keeps hard links and copies an
+  extended attribute,
+- `advfs-replay` leaves the crashed volume as a mount does,
+- the kernel mounts what `advfs-replay` and `fsck_advfs -p` wrote.
+
+If the module can add a volume, the script does the same with domains of two
+volumes: one that was unmounted and one that crashed.  It adds the second
+volume, balances the domain and writes files that are on both.  It checks
+names, attributes and contents, that a missing second volume is noticed, the
+journal replay, and the repair of extent maps that are spread over both
+volumes.  The kernel then mounts the results and writes to them.  If the module
+cannot add a volume, the script prints a `skip` line.
+
+It needs no root.  The tools must be built.  It uses `qemu-system-x86_64`,
+a static `busybox`, `python3` and `cpio`.  It sets extended attributes with
+`setfattr` and `setfacl` if the host has them.  The checks of extended
+attributes need `getfattr` too.  They are skipped if the volume ends up with no
+attributes to compare.  It prints one line for each check and then
+`PASS` or `FAIL`.  Images and logs stay in `$ADVFS_LOG_DIR`.  The default is a
+new directory below `$ADVFS_DATA_DIR/results/tools/`, and `ADVFS_DATA_DIR` is
+`/data-srv/advfs-dev` if it is not set.
