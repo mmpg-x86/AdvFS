@@ -401,6 +401,8 @@ advfs5_index_add(struct advfs5_index *ix, const struct advfs5_map_io *io,
 	if (blk > ADVFS5_INDEX_MAX_BLK || io->tree_max < 4 ||
 	    io->tree_max > advfs5_tree_max(io->blk_size))
 		return ADVFS5_MAP_RANGE;
+	if (ix->count >= ADVFS5_TREE_MAX_COUNT - 1)
+		return ADVFS5_MAP_FULL;
 	for (pos = 0;; pos++) {
 		if (pos == ADVFS5_INDEX_MAX_SAME)
 			return ADVFS5_MAP_FULL;

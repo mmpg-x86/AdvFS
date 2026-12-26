@@ -385,7 +385,7 @@ static bool
 count_fits(const struct advfs5_map *m, uint32_t in_leaf)
 {
 	return m->height == 1 ? m->count == in_leaf : m->count > in_leaf &&
-	    m->count <= ADVFS5_TREE_MAX_COUNT - 2;
+	    m->count < ADVFS5_TREE_MAX_COUNT - 2;
 }
 
 /* Will a reader take this piece? Then it is in *p. */
