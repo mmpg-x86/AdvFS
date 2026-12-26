@@ -1476,7 +1476,7 @@ usage(void)
 	    "still\n     change, and then nothing can read it any more.  "
 	    "With it:\n"
 	    "     -b  block size, 4k (the default), 16k or 64k\n"
-	    "     -l  size of the log, up to 1g and a quarter of the volume\n"
+	    "     -l  size of the log, up to 256m and a quarter of the volume\n"
 	    "     -d  name of the file system\n"
 	    "     -K  do not discard the device first\n");
 	return 1;

@@ -30,6 +30,9 @@
 #define KIB		1024ULL
 #define MIB		(1024ULL * KIB)
 #define GIB		(1024ULL * MIB)
+/* The format allows 1 GiB, but a mount after a crash needs up to 8 times as much
+ * memory as the log has */
+#define LOG_MAX		(256U * MIB)
 
 #define FSET		1U	/* number of the only fileset */
 #define REUSE		1U	/* of it and of its root folder */
@@ -84,11 +87,12 @@ log_bytes(const struct v5 *m)
 		len = m->size / 2048U;
 		if (len < 64U * MIB)
 			len = 64U * MIB;
-		if (len > GIB)
-			len = GIB;
-	} else if (len < min || len > GIB) {
+		if (len > LOG_MAX)
+			len = LOG_MAX;
+	} else if (len < min || len > LOG_MAX) {
 		fprintf(stderr, "mkfs_advfs: with blocks of %u bytes a log has "
-		    "%u to 1024 MiB\n", m->blk_size, (unsigned)(min / MIB));
+		    "%u to %u MiB\n", m->blk_size, (unsigned)(min / MIB),
+		    (unsigned)(LOG_MAX / MIB));
 		return 0;
 	}
 	len -= len % ADVFS5_HDR_UNIT;

@@ -156,7 +156,7 @@ Linux 6.17 or later.
 | Option | Meaning |
 |--------|---------|
 | `-b size` | Block size: `4k` (default), `16k` or `64k`. |
-| `-l size` | Size of the log.  At least 2 MiB, with 16k blocks 8 MiB, with 64k blocks 32 MiB.  At most 1 GiB and a quarter of the volume.  It is rounded down to 64 KiB. |
+| `-l size` | Size of the log.  At least 2 MiB, with 16k blocks 8 MiB, with 64k blocks 32 MiB.  At most 256 MiB and a quarter of the volume.  It is rounded down to 64 KiB. |
 | `-d name` | Name of the file system, up to 63 bytes.  Default: empty. |
 | `-f name` | Name of the fileset, 1 to 31 bytes.  Default: `default`. |
 | `-s size` | As for version 4. |
@@ -165,7 +165,7 @@ Linux 6.17 or later.
 
 Without `-l` the log is 1/128 of a volume below 8 GiB, but at least the minimum
 above.  From 8 GiB on it is 1/2048 of the volume, at least 64 MiB and at most
-1 GiB.
+256 MiB.
 
 ```
 $ mkfs_advfs -x v5 -s 64m v.img

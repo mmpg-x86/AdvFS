@@ -5597,7 +5597,7 @@ numbers(void)
 	volume(4, 200U * 1024U * MIB);
 	CHECK(ADVFS_R64(hdr.log_blk_cnt) == 100U * 256U);
 	volume(4, 6U * (MIB << 20));
-	CHECK(ADVFS_R64(hdr.log_blk_cnt) == 1024U * 256U);
+	CHECK(ADVFS_R64(hdr.log_blk_cnt) == 256U * 256U);
 }
 
 /* No header and no copy of it is left when the discard starts, and they are
@@ -6229,8 +6229,9 @@ options(void)
 	resize(256U * MIB);
 	MKFS("-x v6", 1, "usage");
 	MKFS("-x v5 -b 8k", 1, "");
-	MKFS("-x v5 -l 1m", 1, "a log has 2 to 1024 MiB");
-	MKFS("-x v5 -b 64k -l 16m", 1, "a log has 32 to 1024 MiB");
+	MKFS("-x v5 -l 1m", 1, "a log has 2 to 256 MiB");
+	MKFS("-x v5 -l 257m", 1, "a log has 2 to 256 MiB");
+	MKFS("-x v5 -b 64k -l 16m", 1, "a log has 32 to 256 MiB");
 	MKFS("-x v5 -l 65m", 1, "needs a volume of 260 MiB");
 	MKFS("-x v5 -l 2g", 1, "a log has");
 	MKFS("-x v5 -s 1m", 1, "");
