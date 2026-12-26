@@ -41,7 +41,7 @@
 #endif
 
 #define FIXTURE		IMAGES_DIR "/clean_64m.img"
-#define TMPFILE		"/tmp/test_corrupt_advfs.img"
+static char image[] = "/tmp/test_corrupt.XXXXXX";
 
 /* Byte offset for block number (ADVFS_PGSZ units) */
 #define BLK_OFF(blk)	((off_t)(blk) * (off_t)ADVFS_PGSZ)
@@ -66,7 +66,7 @@ check_pass(const char *name, const char *detail)
 }
 
 /*
- * copy_fixture -- copy FIXTURE to TMPFILE for one isolated test.
+ * copy_fixture -- copy FIXTURE to image for one isolated test.
  * Returns 0 on success, -1 on error.
  */
 static int
@@ -81,7 +81,7 @@ copy_fixture(void)
 		perror("open fixture");
 		return -1;
 	}
-	dst = open(TMPFILE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	dst = open(image, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	if (dst < 0) {
 		perror("open tmpfile");
 		close(src);
@@ -174,14 +174,14 @@ test_corrupt_magic(void)
 	}
 
 	/* Overwrite magic (first 4 bytes of domain_root at offset 0 in fake-sb) */
-	if (pwrite_bytes(TMPFILE,
+	if (pwrite_bytes(image,
 	    BLK_OFF(MSFS_FAKE_SB_BLK) + ADVFS_DOMAIN_ROOT_OFF,
 	    &bad_magic, sizeof(bad_magic)) != 0) {
 		check_fail("corrupt_magic", "pwrite_bytes failed");
 		goto done;
 	}
 
-	if (pread_blk(TMPFILE, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
+	if (pread_blk(image, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
 		check_fail("corrupt_magic", "pread_blk failed");
 		goto done;
 	}
@@ -197,7 +197,7 @@ test_corrupt_magic(void)
 	}
 
 done:
-	unlink(TMPFILE);
+	unlink(image);
 }
 
 /* ------------------------------------------------------------------ */
@@ -216,7 +216,7 @@ test_corrupt_version(void)
 	}
 
 	/* Read, modify ods_version, re-write (must also fix CRC or break it) */
-	if (pread_blk(TMPFILE, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
+	if (pread_blk(image, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
 		check_fail("corrupt_version", "pread_blk failed");
 		goto done;
 	}
@@ -226,14 +226,14 @@ test_corrupt_version(void)
 	root_copy.ods_version = 99U;
 	/* Leave CRC unchanged so we reach the version check before checksum */
 
-	if (pwrite_bytes(TMPFILE,
+	if (pwrite_bytes(image,
 	    BLK_OFF(MSFS_FAKE_SB_BLK) + ADVFS_DOMAIN_ROOT_OFF,
 	    &root_copy, sizeof(root_copy)) != 0) {
 		check_fail("corrupt_version", "pwrite_bytes failed");
 		goto done;
 	}
 
-	if (pread_blk(TMPFILE, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
+	if (pread_blk(image, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
 		check_fail("corrupt_version", "pread_blk2 failed");
 		goto done;
 	}
@@ -251,7 +251,7 @@ test_corrupt_version(void)
 	}
 
 done:
-	unlink(TMPFILE);
+	unlink(image);
 }
 
 /* ------------------------------------------------------------------ */
@@ -269,7 +269,7 @@ test_corrupt_crc(void)
 		return;
 	}
 
-	if (pread_blk(TMPFILE, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
+	if (pread_blk(image, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
 		check_fail("corrupt_crc", "pread_blk failed");
 		goto done;
 	}
@@ -278,14 +278,14 @@ test_corrupt_crc(void)
 	/* Flip one bit in the stored CRC. */
 	root_copy.crc32c ^= 0x00000001U;
 
-	if (pwrite_bytes(TMPFILE,
+	if (pwrite_bytes(image,
 	    BLK_OFF(MSFS_FAKE_SB_BLK) + ADVFS_DOMAIN_ROOT_OFF,
 	    &root_copy, sizeof(root_copy)) != 0) {
 		check_fail("corrupt_crc", "pwrite_bytes failed");
 		goto done;
 	}
 
-	if (pread_blk(TMPFILE, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
+	if (pread_blk(image, MSFS_FAKE_SB_BLK, page, ADVFS_PGSZ) != 0) {
 		check_fail("corrupt_crc", "pread_blk2 failed");
 		goto done;
 	}
@@ -303,7 +303,7 @@ test_corrupt_crc(void)
 	}
 
 done:
-	unlink(TMPFILE);
+	unlink(image);
 }
 
 /* ------------------------------------------------------------------ */
@@ -320,7 +320,7 @@ test_corrupt_rbmt_version(void)
 		return;
 	}
 
-	if (pread_blk(TMPFILE, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
+	if (pread_blk(image, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
 		check_fail("corrupt_rbmt_version", "pread_blk failed");
 		goto done;
 	}
@@ -328,14 +328,14 @@ test_corrupt_rbmt_version(void)
 	/* Set megaVersion to 31 — beyond LAST_VALID_FS_VERSION (4) */
 	rbmt.megaVersion = 31U;
 
-	if (pwrite_bytes(TMPFILE,
+	if (pwrite_bytes(image,
 	    BLK_OFF(MSFS_RESERVED_BLKS),
 	    &rbmt, sizeof(rbmt)) != 0) {
 		check_fail("corrupt_rbmt_version", "pwrite_bytes failed");
 		goto done;
 	}
 
-	if (pread_blk(TMPFILE, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
+	if (pread_blk(image, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
 		check_fail("corrupt_rbmt_version", "pread_blk2 failed");
 		goto done;
 	}
@@ -351,7 +351,7 @@ test_corrupt_rbmt_version(void)
 	}
 
 done:
-	unlink(TMPFILE);
+	unlink(image);
 }
 
 /* ------------------------------------------------------------------ */
@@ -389,7 +389,7 @@ test_corrupt_chain_oob(void)
 		return;
 	}
 
-	if (pread_blk(TMPFILE, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
+	if (pread_blk(image, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
 		check_fail("corrupt_chain_oob", "pread_blk failed");
 		goto done;
 	}
@@ -425,7 +425,7 @@ test_corrupt_chain_oob(void)
 		goto done;
 	}
 
-	if (pwrite_bytes(TMPFILE,
+	if (pwrite_bytes(image,
 	    BLK_OFF(MSFS_RESERVED_BLKS),
 	    &rbmt, sizeof(rbmt)) != 0) {
 		check_fail("corrupt_chain_oob", "pwrite_bytes failed");
@@ -433,7 +433,7 @@ test_corrupt_chain_oob(void)
 	}
 
 	/* Re-read and validate */
-	if (pread_blk(TMPFILE, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
+	if (pread_blk(image, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
 		check_fail("corrupt_chain_oob", "pread_blk2 failed");
 		goto done;
 	}
@@ -464,7 +464,7 @@ test_corrupt_chain_oob(void)
 	}
 
 done:
-	unlink(TMPFILE);
+	unlink(image);
 }
 
 /* ------------------------------------------------------------------ */
@@ -485,7 +485,7 @@ test_corrupt_tag_inuse(void)
 	}
 
 	/* Navigate to tagdir via RBMT cell 2 (BFM_BFSDIR) BSR_XTNTS */
-	if (pread_blk(TMPFILE, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
+	if (pread_blk(image, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
 		check_fail("corrupt_tag_inuse", "pread RBMT failed");
 		goto done;
 	}
@@ -498,7 +498,7 @@ test_corrupt_tag_inuse(void)
 	}
 	tag_blk = xr->firstXtnt.bsXA[0].vdBlk;
 
-	if (pread_blk(TMPFILE, tag_blk, &tdir, sizeof(tdir)) != 0) {
+	if (pread_blk(image, tag_blk, &tdir, sizeof(tdir)) != 0) {
 		check_fail("corrupt_tag_inuse", "pread tagdir failed");
 		goto done;
 	}
@@ -509,13 +509,13 @@ test_corrupt_tag_inuse(void)
 	 */
 	tdir.tMapA[1].u.inuse.seqNo &= (uint16_t)~ADVFS_TD_IN_USE;
 
-	if (pwrite_bytes(TMPFILE, BLK_OFF(tag_blk), &tdir, sizeof(tdir)) != 0) {
+	if (pwrite_bytes(image, BLK_OFF(tag_blk), &tdir, sizeof(tdir)) != 0) {
 		check_fail("corrupt_tag_inuse", "pwrite tagdir failed");
 		goto done;
 	}
 
 	/* Re-read slot 1 and validate as in-use */
-	if (pread_blk(TMPFILE, tag_blk, &tdir, sizeof(tdir)) != 0) {
+	if (pread_blk(image, tag_blk, &tdir, sizeof(tdir)) != 0) {
 		check_fail("corrupt_tag_inuse", "pread2 tagdir failed");
 		goto done;
 	}
@@ -532,7 +532,7 @@ test_corrupt_tag_inuse(void)
 	}
 
 done:
-	unlink(TMPFILE);
+	unlink(image);
 }
 
 /* ------------------------------------------------------------------ */
@@ -558,7 +558,7 @@ test_corrupt_fileset_state(void)
 	}
 
 	/* Navigate: RBMT cell 2 -> tagdir */
-	if (pread_blk(TMPFILE, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
+	if (pread_blk(image, MSFS_RESERVED_BLKS, &rbmt, sizeof(rbmt)) != 0) {
 		check_fail("corrupt_fileset_state", "pread RBMT failed");
 		goto done;
 	}
@@ -571,7 +571,7 @@ test_corrupt_fileset_state(void)
 	}
 	tag_blk = xr->firstXtnt.bsXA[0].vdBlk;
 
-	if (pread_blk(TMPFILE, tag_blk, &tdir, sizeof(tdir)) != 0) {
+	if (pread_blk(image, tag_blk, &tdir, sizeof(tdir)) != 0) {
 		check_fail("corrupt_fileset_state", "pread tagdir failed");
 		goto done;
 	}
@@ -592,7 +592,7 @@ test_corrupt_fileset_state(void)
 	}
 	bmt_blk = xr->firstXtnt.bsXA[0].vdBlk;
 
-	if (pread_blk(TMPFILE, bmt_blk + mcid.page, &bmt_pg,
+	if (pread_blk(image, bmt_blk + mcid.page, &bmt_pg,
 	    sizeof(bmt_pg)) != 0) {
 		check_fail("corrupt_fileset_state", "pread BMT page failed");
 		goto done;
@@ -625,7 +625,7 @@ test_corrupt_fileset_state(void)
 		goto done;
 	}
 
-	if (pwrite_bytes(TMPFILE,
+	if (pwrite_bytes(image,
 	    BLK_OFF(bmt_blk + mcid.page),
 	    &bmt_pg, sizeof(bmt_pg)) != 0) {
 		check_fail("corrupt_fileset_state", "pwrite BMT page failed");
@@ -633,7 +633,7 @@ test_corrupt_fileset_state(void)
 	}
 
 	/* Re-read and validate */
-	if (pread_blk(TMPFILE, bmt_blk + mcid.page, &bmt_pg,
+	if (pread_blk(image, bmt_blk + mcid.page, &bmt_pg,
 	    sizeof(bmt_pg)) != 0) {
 		check_fail("corrupt_fileset_state", "pread2 BMT page failed");
 		goto done;
@@ -663,20 +663,28 @@ test_corrupt_fileset_state(void)
 	}
 
 done:
-	unlink(TMPFILE);
+	unlink(image);
 }
 
 /* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
+static void
+remove_image(void)
+{
+	(void)unlink(image);
+}
+
 int
 main(void)
 {
+	int fd;
+
 	fprintf(stderr, "test_corrupt: checking fixture %s\n", FIXTURE);
 
 	/* Verify fixture exists before running tests */
 	{
-		int fd = open(FIXTURE, O_RDONLY);
+		fd = open(FIXTURE, O_RDONLY);
 		if (fd < 0) {
 			perror("test_corrupt: open fixture");
 			fprintf(stderr,
@@ -686,6 +694,15 @@ main(void)
 		}
 		close(fd);
 	}
+
+	/* Two of these tests can run at the same time */
+	fd = mkstemp(image);
+	if (fd < 0) {
+		perror("test_corrupt: mkstemp");
+		return 1;
+	}
+	close(fd);
+	(void)atexit(remove_image);
 
 	fprintf(stderr, "Test 1: corrupt domain_root.magic\n");
 	test_corrupt_magic();

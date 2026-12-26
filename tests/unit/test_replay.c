@@ -29,7 +29,7 @@
 #define REPLAY_PATH	"../../tools/advfs-replay/advfs-replay"
 #endif
 
-#define TEST_IMG	"/tmp/test_replay_advfs.img"
+static char image[] = "/tmp/test_replay.XXXXXX";
 
 static int failures = 0;
 
@@ -50,14 +50,14 @@ run_mkfs(void)
 	pid_t   pid;
 	int     status;
 
-	unlink(TEST_IMG);
+	unlink(image);
 	pid = fork();
 	if (pid < 0) { perror("fork"); return -1; }
 	if (pid == 0) {
 		execl(MKFS_PATH, "mkfs_advfs",
 		    "-s", "64m", "-b", "8192",
 		    "-d", "replaydom", "-f", "default",
-		    TEST_IMG, (char *)NULL);
+		    image, (char *)NULL);
 		perror("execl " MKFS_PATH);
 		_exit(127);
 	}
@@ -125,11 +125,26 @@ run_replay_exit(const char *img, const char *cmd)
 	return run_replay_capture(img, cmd, buf, sizeof(buf));
 }
 
+static void
+remove_image(void)
+{
+	(void)unlink(image);
+}
+
 int
 main(void)
 {
 	char    out[4096];
-	int     rc;
+	int     rc, fd;
+
+	/* Two of these tests can run at the same time */
+	fd = mkstemp(image);
+	if (fd < 0) {
+		perror("test_replay: mkstemp");
+		return 1;
+	}
+	close(fd);
+	(void)atexit(remove_image);
 
 	/* ---- Test 0: create fresh mkfs image ---- */
 	fprintf(stderr, "test_replay: creating fresh image via mkfs...\n");
@@ -137,10 +152,10 @@ main(void)
 		fprintf(stderr, "  FAIL: mkfs failed — cannot continue\n");
 		return 1;
 	}
-	fprintf(stderr, "  ok: image created at " TEST_IMG "\n");
+	fprintf(stderr, "  ok: image created at %s\n", image);
 
 	/* ---- Test 1: scan exits 0 and prints "log is clean" ---- */
-	rc = run_replay_capture(TEST_IMG, "scan", out, sizeof(out));
+	rc = run_replay_capture(image, "scan", out, sizeof(out));
 	if (rc != 0) {
 		fprintf(stderr, "  FAIL: advfs-replay scan exited %d\n", rc);
 		fprintf(stderr, "  output: %s\n", out);
@@ -154,7 +169,7 @@ main(void)
 	}
 
 	/* ---- Test 2: dump exits 0 ---- */
-	rc = run_replay_exit(TEST_IMG, "dump");
+	rc = run_replay_exit(image, "dump");
 	if (rc != 0) {
 		fprintf(stderr, "  FAIL: advfs-replay dump exited %d\n", rc);
 		fail("dump non-zero exit on clean image");
@@ -163,7 +178,7 @@ main(void)
 	}
 
 	/* ---- Test 3: verify exits 0 ---- */
-	rc = run_replay_exit(TEST_IMG, "verify");
+	rc = run_replay_exit(image, "verify");
 	if (rc != 0) {
 		fprintf(stderr, "  FAIL: advfs-replay verify exited %d\n", rc);
 		fail("verify non-zero exit on clean image");
@@ -172,14 +187,14 @@ main(void)
 	}
 
 	/* ---- Test 4: bad command exits non-zero ---- */
-	rc = run_replay_exit(TEST_IMG, "bogus_command");
+	rc = run_replay_exit(image, "bogus_command");
 	if (rc == 0) {
 		fail("bad command incorrectly exited 0");
 	} else {
 		fprintf(stderr, "  ok: bad command exited %d (non-zero)\n", rc);
 	}
 
-	unlink(TEST_IMG);
+	unlink(image);
 
 	if (failures == 0) {
 		fprintf(stderr, "test_replay: all tests passed (4/4)\n");

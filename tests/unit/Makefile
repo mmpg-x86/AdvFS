@@ -47,14 +47,14 @@ check: all fixtures
 	@echo "=== Running unit tests ==="
 	@for t in $(TESTS); do \
 		printf "  %-30s" "$$t:"; \
-		if ./$$t > /tmp/$$t.log 2>&1; then \
+		if ./$$t > $$t.log 2>&1; then \
 			echo "PASS"; \
 		else \
 			rc=$$?; \
 			if [ "$$rc" = "77" ]; then \
 				echo "SKIP"; \
 			else \
-				echo "FAIL"; cat /tmp/$$t.log; exit 1; \
+				echo "FAIL"; cat $$t.log; exit 1; \
 			fi; \
 		fi; \
 	done
@@ -227,4 +227,4 @@ $(LIBU):
 	$(MAKE) -C ../../lib/userspace CC=$(CC)
 
 clean:
-	rm -f $(TESTS) *.o *.so
+	rm -f $(TESTS) *.o *.so *.log

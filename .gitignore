@@ -64,6 +64,7 @@ tests/unit/test_hdr5
 tests/unit/test_blk5
 tests/unit/test_crc5
 tests/unit/test_log5
+tests/unit/*.log
 tests/unit/test_hdrs5
 tests/unit/test_vol5
 tests/unit/test_jrnl5

@@ -3,7 +3,7 @@
  * test_mkfs -- Stage 1 gate unit test
  *
  * Creates a 64 MiB AdvFS image using mkfs_advfs, then validates the
- * on-disk structures directly by pread()ing /tmp/test_mkfs_advfs.img.
+ * on-disk structures directly by pread()ing the image.
  * All block numbers are in ADVFS_PGSZ (8192-byte) units, so the byte
  * offset for block N is N * ADVFS_PGSZ.
  *
@@ -40,7 +40,7 @@
 #define MKFS_PATH "../../tools/mkfs/mkfs_advfs"
 #endif
 
-#define TEST_IMG	"/tmp/test_mkfs_advfs.img"
+static char image[] = "/tmp/test_mkfs.XXXXXX";	/* $IMG for system() */
 #define TEST_SIZE_BYTES	(64ULL * 1024ULL * 1024ULL)
 
 /* Byte offset for an ADVFS block number (block numbers are PGSZ units) */
@@ -71,7 +71,7 @@ run_mkfs(void)
 		execl(MKFS_PATH, "mkfs_advfs",
 		    "-s", "64m", "-b", "8192",
 		    "-d", "testdom", "-f", "default",
-		    TEST_IMG, (char *)NULL);
+		    image, (char *)NULL);
 		perror("execl " MKFS_PATH);
 		_exit(127);
 	}
@@ -582,7 +582,7 @@ mkfs_sh(const char *fmt)
 	int st;
 
 	snprintf(cmd, sizeof(cmd), "'%s' %s %s </dev/null >/dev/null 2>&1",
-	    MKFS_PATH, fmt, TEST_IMG);
+	    MKFS_PATH, fmt, image);
 	st = system(cmd);
 	return WIFEXITED(st) ? WEXITSTATUS(st) : 128;
 }
@@ -609,16 +609,16 @@ test_group7(void)
 
 	fprintf(stderr, "Group 7: arguments\n");
 	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-		unlink(TEST_IMG);
-		if (mkfs_sh(bad[i]) != 1 || access(TEST_IMG, F_OK) == 0) {
+		unlink(image);
+		if (mkfs_sh(bad[i]) != 1 || access(image, F_OK) == 0) {
 			fprintf(stderr, "  FAIL: accepts %s\n", bad[i]);
 			failures++;
 		}
 		/* An image that is there stays as it is */
 		snprintf(cmd, sizeof(cmd), "-F %s", bad[i]);
-		if (system("printf XFSB >" TEST_IMG) != 0 ||
+		if (system("printf XFSB >$IMG") != 0 ||
 		    mkfs_sh(cmd) != 1 ||
-		    system("printf XFSB | cmp -s - " TEST_IMG) != 0) {
+		    system("printf XFSB | cmp -s - $IMG") != 0) {
 			fprintf(stderr, "  FAIL: changes an image with %s\n",
 			    bad[i]);
 			failures++;
@@ -626,20 +626,20 @@ test_group7(void)
 	}
 	/* Nor if the file system cannot hold one of that size */
 	if (system("ulimit -f 1000; trap '' XFSZ; '" MKFS_PATH "' -F -s 64m "
-	    TEST_IMG " >/dev/null 2>&1") == 0 ||
-	    system("printf XFSB | cmp -s - " TEST_IMG) != 0)
+	    "$IMG >/dev/null 2>&1") == 0 ||
+	    system("printf XFSB | cmp -s - $IMG") != 0)
 		check_fail("an image is lost if the new size is too large");
 	/* The target may not get the descriptor of the messages */
-	if (system("'" MKFS_PATH "' -s 64m " TEST_IMG
+	if (system("'" MKFS_PATH "' -s 64m $IMG"
 	    " </dev/null >&0 2>&-") == 0 ||
-	    system("printf XFSB | cmp -s - " TEST_IMG) != 0)
+	    system("printf XFSB | cmp -s - $IMG") != 0)
 		check_fail("messages are written into the target");
-	unlink(TEST_IMG);
+	unlink(image);
 	if (mkfs_sh("") != 1)
 		check_fail("no size, but accepted");
 
 	/* The size of an image that is there */
-	fd = open(TEST_IMG, O_RDWR | O_CREAT, 0600);
+	fd = open(image, O_RDWR | O_CREAT, 0600);
 	if (fd < 0 || ftruncate(fd, 32 << 20) != 0 || mkfs_sh("") != 0 ||
 	    fstat(fd, &st) != 0 || st.st_size != 32 << 20)
 		check_fail("the size of the image was not taken");
@@ -653,12 +653,12 @@ test_group7(void)
 	    memcmp(uuid, back, 16) == 0)
 		check_fail("-F does not replace an AdvFS volume");
 	if (pwrite(fd, "\x53\x19\x08\x11", 4, 9564) != 4 ||
-	    system("'" MKFS_PATH "' " TEST_IMG " </dev/null 2>&1 | "
+	    system("'" MKFS_PATH "' $IMG </dev/null 2>&1 | "
 	    "grep -q 'has an AdvFS volume on it'") != 0)
 		check_fail("takes an AdvFS volume for one of Tru64");
 	/* The start of its superblock says that it has version 5 */
 	if (pwrite(fd, "AdFS", 4, 131072) != 4 ||
-	    system("'" MKFS_PATH "' " TEST_IMG " </dev/null 2>&1 | "
+	    system("'" MKFS_PATH "' $IMG </dev/null 2>&1 | "
 	    "grep -q 'has an AdvFS volume of version 5 on it'") != 0 ||
 	    mkfs_sh("") != 1 || pread(fd, back, 4, 131072) != 4 ||
 	    memcmp(back, "AdFS", 4) != 0)
@@ -767,7 +767,7 @@ test_group8(void)
 
 	fprintf(stderr, "Group 8: the journal\n");
 	for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
-		fd = open(TEST_IMG, O_RDWR | O_CREAT, 0600);
+		fd = open(image, O_RDWR | O_CREAT, 0600);
 		if (fd < 0 || mkfs_sh(t[i].args) != 0) {
 			fprintf(stderr, "  FAIL: %s\n", t[i].args);
 			failures++;
@@ -822,7 +822,13 @@ test_group8(void)
 			check_fail("the bits are all on one page");
 		close(fd);
 	}
-	unlink(TEST_IMG);
+	unlink(image);
+}
+
+static void
+remove_image(void)
+{
+	(void)unlink(image);
 }
 
 int
@@ -834,15 +840,26 @@ main(void)
 	advfs_bmt_page_t rbmt;
 	uint32_t tag_blk = 0;
 
+	/* Two of these tests can run at the same time */
+	fd = mkstemp(image);
+	if (fd < 0) {
+		perror("test_mkfs: mkstemp");
+		return 1;
+	}
+	close(fd);
+	(void)atexit(remove_image);
+	(void)setenv("IMG", image, 1);
+	unlink(image);
+
 	fprintf(stderr, "test_mkfs: running mkfs_advfs ...\n");
 	if (run_mkfs() != 0) {
 		fprintf(stderr, "test_mkfs: FAIL (mkfs_advfs failed)\n");
 		return 1;
 	}
 
-	fd = open(TEST_IMG, O_RDONLY);
+	fd = open(image, O_RDONLY);
 	if (fd < 0) {
-		perror("test_mkfs: open " TEST_IMG);
+		perror("test_mkfs: open");
 		return 1;
 	}
 
@@ -866,7 +883,7 @@ done:
 		close(fd);
 	test_group7();
 	test_group8();
-	unlink(TEST_IMG);
+	unlink(image);
 
 	if (failures == 0) {
 		fprintf(stderr, "test_mkfs: PASS\n");
