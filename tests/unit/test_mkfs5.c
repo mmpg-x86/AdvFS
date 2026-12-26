@@ -6221,8 +6221,8 @@ two_volumes(uint32_t kib)
 	hdr = two_hdr;
 	fd = fd2;
 
-	/* The bitmap of volume 2 moves to volume 1, and its old block is a
-	 * leak. What the repair writes may not go to block 900 of volume 2. */
+	/* The bitmap of volume 2 moves to volume 1.  Nobody may do that, as it
+	 * has to go with its volume. */
 	p = get(bitmap);
 	vol = 1;
 	fd = fd1;
@@ -6233,11 +6233,20 @@ two_volumes(uint32_t kib)
 	IN_FIXED(ADVFS5_FIXED_BITMAP, ADVFS5_CR_EXTENTS, advfs5_extent_t,
 	    r[0].at = ADVFS_W64(advfs5_addr(1, at)));
 	CHECK(pwrite(fd, "precious", 8, (off_t)(at * bs)) == 8);
-	expect(__LINE__, run(FSCK_PATH, "-p", two), 1, "Freed 1 areas");
-	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
-	    "blocks in use\nCLEAN\n");
+	expect(__LINE__, run(FSCK_PATH, "-y", two), 4,
+	    "bitmap of volume 2: it has blocks on volume 1\n");
 	CHECK(pread(fd, was, 8, (off_t)(at * bs)) == 8 &&
 	    memcmp(was, "precious", 8) == 0);
+	IN_FIXED(ADVFS5_FIXED_BITMAP, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[0].at = ADVFS_W64(advfs5_addr(2, bitmap)));
+	/* The old block of the bitmap was in use all the time */
+	vol = 1;
+	fd = fd1;
+	set_bits(at, 1, false, 0);
+	vol = 2;
+	fd = fd2;
+	expect(__LINE__, run(FSCK_PATH, "-n", two), 0,
+	    "blocks in use\nCLEAN\n");
 
 	/* The header of volume 2 is lost, and volume 1 may not be written */
 	spoil(ADVFS5_HDR_POS);

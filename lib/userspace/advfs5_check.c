@@ -3421,6 +3421,24 @@ check_first(struct check *ck, uint32_t vd, const advfs5_map_t *map,
 		    blk, x.vd, want);
 }
 
+/* What only this volume needs is on it, with the blocks of its tree, so that all
+ * of it goes when the volume is removed */
+static void
+check_home(struct check *ck, uint32_t vd, const advfs5_map_t *map,
+    const char *who)
+{
+	uint32_t other = vd;
+	size_t i;
+
+	for (i = 0; i < map->n && other == vd; i++)
+		if (map->x[i].vd != 0)
+			other = map->x[i].vd;
+	for (i = 0; i < map->ntree && other == vd; i++)
+		other = advfs5_addr_vd(map->tree[i]);
+	if (other != vd)
+		err(ck, "%s: it has blocks on volume %u", who, other);
+}
+
 static void
 check_vol_entry(struct check *ck, const advfs5_vol_t *e)
 {
@@ -3761,16 +3779,19 @@ check_all(struct check *ck, uint8_t *fixed[])
 		if (meta_file(ck, &c[ADVFS5_FIXED_CELLS], 0, &map, true,
 		    who)) {
 			check_first(ck, vd, &map, who);
+			check_home(ck, vd, &map, who);
 			advfs5_map_free(&map);
 		}
 		snprintf(who, sizeof(who), "bitmap of volume %u", vd);
 		if (meta_file(ck, &c[ADVFS5_FIXED_BITMAP], 0, &bitmap[vd],
 		    true, who) && bitmap[vd].end == 0)
 			err(ck, "%s: it is empty", who);
+		check_home(ck, vd, &bitmap[vd], who);
 		snprintf(who, sizeof(who), "summary of volume %u", vd);
 		if (meta_file(ck, &c[ADVFS5_FIXED_SUMMARY], 0, &sum[vd],
 		    false, who) && sum[vd].end == 0)
 			err(ck, "%s: it is empty", who);
+		check_home(ck, vd, &sum[vd], who);
 	}
 	if (ck->nfirst > 0)
 		qsort(ck->first, ck->nfirst, sizeof(*ck->first), owned_cmp);
