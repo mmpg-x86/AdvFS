@@ -213,8 +213,9 @@ props_sum(int fd)
 	for (p = list; p < list + n; p += strlen(p) + 1) {
 		len = fgetxattr(fd, p, value, sizeof(value));
 		CHECK(len >= 0);
-		/* -S leaves these out and says so */
-		if (strcmp(p, "security.capability") != 0)
+		/* -S leaves out capabilities and says so, and others are the
+		 * labels of the system that this runs on */
+		if (strncmp(p, "security.", 9) != 0)
 			all += mix(advfs_crc32c(p, (uint32_t)strlen(p)), 0,
 			    advfs_crc32c(value, (uint32_t)len));
 	}
@@ -261,6 +262,8 @@ copy_list(int dfd, char *path, size_t len, bool drop)
 			CHECK(fd >= 0);
 			data = copy_sum(fd, &st);
 			props = props_sum(fd);
+			/* It can have more names */
+			CHECK(fchmod(fd, st.st_mode & 07777) == 0);
 			close(fd);
 		} else if (S_ISLNK(st.st_mode) && !drop) {
 			n = readlinkat(dfd, de->d_name, link, sizeof(link) - 1);
