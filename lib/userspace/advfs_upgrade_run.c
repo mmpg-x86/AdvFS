@@ -203,6 +203,27 @@ clear_old(struct run *r)
 	    sizeof(zero)) : rc;
 }
 
+/* All of the log, so that it owns its space, see advfs5_jrnl_fill() */
+static int
+fill_log(struct run *r)
+{
+	const uint64_t start = ADVFS_R64(r->plan.h.log_blk) * ADVFS_UPGRADE_BLK;
+	const uint64_t len = ADVFS_R64(r->plan.h.log_blk_cnt) *
+	    ADVFS_UPGRADE_BLK;
+	const size_t part = 1U << 20;
+	uint8_t *zero = calloc(1, part);
+	uint64_t at;
+	int rc = ADVFS_E_OK;
+
+	if (zero == NULL)
+		return ADVFS_E_NOMEM;
+	for (at = 0; at < len && rc == ADVFS_E_OK; at += part)
+		rc = put(r, start + at, zero, len - at < part ?
+		    (size_t)(len - at) : part);
+	free(zero);
+	return rc;
+}
+
 static int
 put_new(struct run *r)
 {
@@ -213,6 +234,8 @@ put_new(struct run *r)
 	r->may_plan = true;
 	if (rc == ADVFS_E_OK && far != 0)
 		rc = put(r, far, zero, sizeof(zero));
+	if (rc == ADVFS_E_OK)
+		rc = fill_log(r);
 	if (rc == ADVFS_E_OK)
 		rc = advfs_upgrade_build(r->dom, &r->plan, put_blk, r);
 	r->may_plan = false;

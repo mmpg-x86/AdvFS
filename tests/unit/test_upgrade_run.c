@@ -10,6 +10,7 @@
  * state has to be a good volume of version 4 with all it had, or one of
  * version 5.  With many writes, only a part of those to new blocks is tried.
  */
+#define _GNU_SOURCE		/* SEEK_HOLE */
 #include "advfs/ods_validate.h"
 #include "upgrade_rec.h"
 
@@ -106,6 +107,17 @@ check_order(uint64_t far_pos)
 	CHECK(rec.epoch == w[cnt - 1U].epoch + 1U);
 }
 
+/* The file has no hole there */
+static void
+all_there(const char *file, uint64_t pos, uint64_t len)
+{
+	int fd = open(file, O_RDONLY);
+
+	CHECK(fd >= 0 && len > 0);
+	CHECK(lseek(fd, (off_t)pos, SEEK_HOLE) >= (off_t)(pos + len));
+	(void)close(fd);
+}
+
 static void
 test_cuts(const char *image, uint32_t tries, FILE *log)
 {
@@ -138,6 +150,8 @@ test_cuts(const char *image, uint32_t tries, FILE *log)
 	CHECK(advfs_undo_read(&u, undo) == ADVFS_E_OK);
 	CHECK(u.n > 0);
 	memcpy(&h, u.head.hdr, sizeof(h));
+	all_there(c.path, ADVFS_R64(h.log_blk) * ADVFS_UPGRADE_BLK,
+	    ADVFS_R64(h.log_blk_cnt) * ADVFS_UPGRADE_BLK);
 	CHECK(ADVFS_R64(h.far_pos) != 0);
 	check_order(ADVFS_R64(h.far_pos));
 	advfs_undo_free(&u);
