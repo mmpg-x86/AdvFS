@@ -133,8 +133,9 @@ ADVFS_STATIC_ASSERT(sizeof(advfs5_cellrec_t) == 8, advfs5_cellrec_sz);
 #define ADVFS5_CR_FS		9U	/* in fixed cell 6 of volume 1 */
 #define ADVFS5_CR_VOLS		10U	/* there and in its chain */
 #define ADVFS5_CR_RESERVED	11U	/* in fixed cell 5 */
+#define ADVFS5_CR_INDEX		12U	/* the root of the index of a folder,
+					 * with ADVFS5_UNKNOWN_READ */
 #define ADVFS5_CR_VERSION	1U
-/* 12 is kept for the root of the index of a folder */
 
 /* What code may do that does not know a record. All other values are as 0. */
 #define ADVFS5_UNKNOWN_REFUSE	0U	/* not use the file. Always so for a
@@ -210,9 +211,16 @@ typedef struct {
 	uint64_t	root;		/* off 0: address of a block */
 	uint8_t		height;		/* off 8: 1 if the root is a leaf */
 	uint8_t		type;		/* off 9: ADVFS5_TREE_ */
-	uint8_t		spare[6];	/* off 10 */
-	uint64_t	count;		/* off 16: entries in all leaves */
+	uint8_t		hash;		/* off 10: of an index, ADVFS5_HASH_ */
+	uint8_t		state;		/* off 11: of an index, ADVFS5_INDEX_ */
+	uint8_t		spare[4];	/* off 12 */
+	uint64_t	count;		/* off 16: entries in all leaves. An
+					 * index without any has no root. */
 } __attribute__((packed)) advfs5_root_t;
+
+#define ADVFS5_INDEX_GOOD	0U
+#define ADVFS5_INDEX_OLD	1U	/* it is not kept up any more, and only
+					 * tells which blocks it has */
 
 ADVFS_STATIC_ASSERT(sizeof(advfs5_root_t) == 24, advfs5_root_sz);
 

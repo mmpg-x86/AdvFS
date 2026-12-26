@@ -46,6 +46,7 @@ enum cell5_base {
 	CELL5_DIRECTORY,	/* of fileset 7 */
 	CELL5_VOLUME,		/* fixed cell 5 of volume 2 */
 	CELL5_FS,		/* fixed cell 6 */
+	CELL5_FOLDER,		/* with an index */
 	CELL5_NONE		/* free */
 };
 
@@ -204,6 +205,20 @@ cell5_make(advfs5_cell_t *c, enum cell5_base base)
 		vol[1].member = ADVFS_W64(4);
 		break;
 	}
+	case CELL5_FOLDER: {
+		advfs5_root_t *t;
+
+		cell5_add_file(c, 0040755, 1000 * 4096, 1000);
+		cell5_add_root(c);
+		t = cell5_add(c, ADVFS5_CR_INDEX, sizeof(*t));
+		((advfs5_cellrec_t *)t - 1)->unknown = ADVFS5_UNKNOWN_READ;
+		t->root = ADVFS_W64(advfs5_addr(1, 888));
+		t->height = 3;
+		t->type = ADVFS5_TREE_NAMES;
+		t->hash = ADVFS5_HASH_SIPHASH_2_4;
+		t->count = ADVFS_W64(100000);
+		break;
+	}
 	case CELL5_NONE:
 		break;
 	}
@@ -235,6 +250,8 @@ struct cell5_vector {
 #define FATTR		(R2 + 72)	/* attribute in CELL5_FILE */
 #define TATTR		(R2 + 32)	/* in CELL5_TINY */
 #define FSET		(R2 + 32)
+#define INDEX		(R2 + 32)	/* in CELL5_FOLDER */
+#define X(field)	IN(INDEX, advfs5_root_t, field)
 #define VOLS		(R1 + 136)
 #define V(n, field)	IN(VOLS + 8 + 40 * (n), advfs5_vol_t, field)
 #define L(n, field)	IN(R2 + 24 + 16 * (n), advfs5_extent_t, field)
@@ -295,6 +312,14 @@ static const struct cell5_vector cell5_vectors[] = {
 	    { C(next), 1ULL << 52 | 9 << 7 } } },
 	{ "volume that is being added", OK(FS), { { V(1, state), 2 } } },
 	{ "newer table of volumes", OK(FS), { { REC(VOLS, version), 2 } } },
+	{ "folder with an index", OK(FOLDER), { ANY } },
+	{ "index that is not kept up", OK(FOLDER), { { X(state), 1 } } },
+	{ "index without names", OK(FOLDER), { { X(root), 0 },
+	    { X(height), 0 }, { X(count), 0 } } },
+	{ "index with 6 levels", OK(FOLDER), { { X(height), 6 } } },
+	{ "index with another hash", OK(FOLDER), { { X(hash), 2 } } },
+	{ "newer index", OK(FOLDER), { { REC(INDEX, version), 2 },
+	    { X(state), 9 } } },
 
 	/* Wrong */
 	{ "unknown kind", BAD(FILE, BAD_KIND), { { C(kind), 3 } } },
@@ -426,6 +451,30 @@ static const struct cell5_vector cell5_vectors[] = {
 	{ "tree on no volume", BADREC(TREE, VALUE, ROOT),
 	    { { T(root), 777 } } },
 	{ "short root", BADREC(TREE, LEN, ROOT), { { REC(R2, len), 31 } } },
+	{ "index of a file", BADREC(FOLDER, VALUE, INDEX),
+	    { { F(mode), 0100644 } } },
+	{ "index in the next cell", BADREC(NEXT, PLACE, INDEX),
+	    { { REC(R1, type), 12 } } },
+	{ "two indexes", BADREC(FOLDER, PLACE, INDEX),
+	    { { REC(R2, type), 12 }, { T(type), 2 }, { T(hash), 1 } } },
+	{ "short index", BADREC(FOLDER, LEN, INDEX),
+	    { { REC(INDEX, len), 31 } } },
+	{ "index that is a map", BADREC(FOLDER, VALUE, INDEX),
+	    { { X(type), 1 } } },
+	{ "index without a hash", BADREC(FOLDER, VALUE, INDEX),
+	    { { X(hash), 0 } } },
+	{ "unknown state of an index", BADREC(FOLDER, VALUE, INDEX),
+	    { { X(state), 2 } } },
+	{ "index with 7 levels", BADREC(FOLDER, VALUE, INDEX),
+	    { { X(height), 7 } } },
+	{ "index without a height", BADREC(FOLDER, VALUE, INDEX),
+	    { { X(height), 0 } } },
+	{ "index with names, but no root", BADREC(FOLDER, VALUE, INDEX),
+	    { { X(root), 0 } } },
+	{ "index with a root, but no names", BADREC(FOLDER, VALUE, INDEX),
+	    { { X(count), 0 } } },
+	{ "index on no volume", BADREC(FOLDER, VALUE, INDEX),
+	    { { X(root), 888 } } },
 	{ "no contents", BADREC(TINY, LEN, DATA), { { REC(R2, len), 16 },
 	    { C(used), 184 } } },
 	{ "contents behind 4 KiB", BADREC(TINY, VALUE, DATA),
@@ -623,6 +672,8 @@ static const struct cell5_access_vector cell5_access_vectors[] = {
 #undef FATTR
 #undef TATTR
 #undef FSET
+#undef INDEX
+#undef X
 #undef VOLS
 #undef REC
 #undef IN
