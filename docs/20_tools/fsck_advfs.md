@@ -303,8 +303,8 @@ Repairs that lose nothing are, for example, the storage bitmap, free lists,
 the checksum of the domain root, a damaged copy of it on another volume, a
 damaged entry of the tag directory whose file is found, a missing or wrong `.`
 or `..` in a directory, wrong link counts, and some damaged headers of the
-attributes (see below).  The messages for `.` are `directory <n>: "." is tag
-<m>` and `directory <n> has no "."`.
+attributes and of extent maps (see below).  The messages for `.` are
+`directory <n>: "." is tag <m>` and `directory <n> has no "."`.
 
 Repairs that can lose something are, for example, removing a name that points
 to no file, freeing a tag without a valid mcell, cutting a damaged extent map,
@@ -357,20 +357,54 @@ an empty file with a good type is kept.
 With `tag <n>: the record with its attributes has a damaged header`, the type
 or the size of this record is damaged, or the size of the extent map in front
 of it.  The Linux module can then take a directory for a regular file, and the
-names in it are out of reach.  `-p` writes the header again if the contents of
-the record make sense and its type or its size is still right.  Else only `-y`
-does, and the check of the attributes that follows can find a wrong file type.
-A file with nothing at that place, or with a valid record of another kind, is
-from an old volume without attributes.  Nothing is reported for it.
+names in it are out of reach.  `-p` writes the header again only if the type or
+the size of the record is still right and the attributes agree with the rest of
+the file:
 
-With `tag <n>: the record with its extent map has a damaged header`, only the
-type or the size of that record is damaged, and the map and the record with the
-attributes make sense.  `-p` repairs it only if the map is right beyond doubt:
-it is at most one run of blocks, in the first mcell, it starts at page 0, it
-has the number of pages that fits the file size, and all its blocks are marked
-in use in the storage bitmap.  Else only `-y` does, as `-p` must not free
-blocks of a file.  `tag <n> has no valid extent record` stands for a map or
-attributes that make no sense, and `-y` frees such a file.
+- the mode has a valid type and no other bits,
+- it is a regular file or a directory, and it is a directory exactly if its
+  first page says so,
+- the size fits its pages exactly,
+- it has links, and its times, file number and directory make sense,
+- it has no set-id bit, if the header of the record itself is damaged.
+
+Else only `-y` does.  If the header of the record itself is damaged, the
+message can have one of these endings:
+
+| Ending | What `-y` does |
+|--------|----------------|
+| `, and wrong contents: it becomes a file that only root can use` | The owner and group become 0, the mode 0600, for a directory 0700, for the root directory 0755.  The times become 0.  The data is kept.  The size of a file is kept if it fits the pages, else it is that of all pages. |
+| `, and says that it is a device: it becomes an empty file` | The file gets mode 0600 and owner and group 0. |
+| `, and set-id bits, which are taken away` | Only the set-id bits are removed. |
+
+Check the owner and the mode of these files afterwards.
+
+A file with nothing at the place of the record is from an old volume without
+attributes, and nothing is reported.  The same is so for a valid record of
+another kind, unless everything else says that it holds the attributes.
+
+With `tag <n>: the record with its extent map has a damaged header`, the type
+or the size of that record is damaged.  Before it repairs this, `fsck_advfs`
+looks at the extents of all mcells, also of files that no tag leads to.  If
+another mcell or the volume itself has one of the blocks, the map never comes
+back.  The message is then `tag <n> has no valid extent record`, and `-y` frees
+the file.  The other owner keeps its blocks.  The same message is used if the
+record behind the header makes no sense.  If a page of the metadata cannot be
+read, the message ends with `, and it is not known whether other files have its
+blocks`, and there is no repair.
+
+`-p` repairs an extent map only if also all of this is true:
+
+- the map is at most one run of blocks, in the first mcell, from page 0,
+- the number of pages fits the file size,
+- the blocks are marked in use in the storage bitmap,
+- the type of the file agrees with its contents,
+- no block on the volume is allocated without an owner.
+
+If the map were wrong, the right blocks would be without an owner.  So after a
+crash that left such blocks, `-y` is needed.  It is also needed if both headers
+are damaged.  It repairs both.  `-n` then shows only the message for the
+extent map.
 
 If the first pass of `-p` finds anything that needs `-y`, or that has no
 repair, `-p` repairs nothing.  The same is so if the journal cannot be read or
