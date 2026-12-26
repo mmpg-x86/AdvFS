@@ -214,7 +214,10 @@ wrong usage.
   This includes POSIX ACLs and file capabilities.
 - Properties of Tru64 files, as `user.tru64.<name>` attributes.  This includes
   the ACLs, which are [not in force](#tru64-acls).
-- Files that have no name go to `lost+found/#<tag>`.
+- Files that have no name go to `lost+found/#<tag>`.  Each file or folder that
+  no directory names is reported, and the exit status is then 4:
+  `"#<tag>" (tag <n>): its name is lost, the copy is in lost+found`.  What is
+  in such a folder keeps its name and has no message of its own.
 
 Run the tool as root.  Without root, owners are not set, and what needs their
 rights is left out.  This is counted as a problem, so the status is not 0.

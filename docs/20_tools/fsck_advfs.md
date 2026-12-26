@@ -1809,6 +1809,10 @@ For those see [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
   - files that have lost their attributes but still have blocks,
   - a file or directory whose name exists already in its directory,
   - directories more than 512 levels deep.
+- Each file or folder that no directory names is reported:
+  `"#<tag>" (tag <n>): its name is lost, the copy is in lost+found`.  This
+  counts as a problem, so the exit status is 4.  What is in such a folder keeps
+  its name and has no message of its own.
 - If the target already has a `lost+found` from the volume, the name is
   `lost+found.1`, `lost+found.2` and so on.
 - A file in `lost+found` is named `#<tag>`.  If that name is taken, numbers
@@ -1890,6 +1894,7 @@ Some messages about single files:
 | `the target of the link is cut off` | The symbolic link was made with a shorter target. |
 | `not complete: a file with size <n> and <m> pages is not possible here` | The target refused the size or a position in the file. |
 | `the size is lost, the copy has all pages` | The stored size is negative. |
+| `its name is lost, the copy is in lost+found` | No directory names the file or folder. |
 | `the file is lost` | A name leads to a file that cannot be read. |
 | `the file is lost, and so is its name` | A tag in use leads to no file, and no name of it was found. |
 | `another name of a directory that is copied already` | The directory is copied once. |
@@ -1948,7 +1953,8 @@ differences:
   root directory of the fileset.  The target keeps its own mode.
 - A clone is copied in full.  What it shares with its original needs the space
   a second time.
-- Files without a name go to `lost+found` in the directory of their fileset.
+- Files without a name go to `lost+found` in the directory of their fileset,
+  and are reported in the same way.
 - If the tag directory of a fileset is lost, its files are found by their
   mcells.  Each file is still copied once, and hard links stay hard links.
 - A file whose extent map lost its end is reported as
