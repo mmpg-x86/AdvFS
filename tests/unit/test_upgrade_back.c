@@ -501,6 +501,249 @@ test_errors(struct cut *c, const char *undo)
 	fclose(null);
 }
 
+/* ------------------------------------------------------------------ */
+/* Without the undo file                                              */
+/* ------------------------------------------------------------------ */
+
+/* Write the header again, with the writes kept */
+static int
+restore(char *path, bool write, enum advfs_restore_state *state)
+{
+	const struct advfs_restore_how how = {
+		.write = write, .sink = &sink, .blind = blind,
+	};
+	const size_t stop = rec.stop;
+	FILE *out;
+	int rc;
+
+	free(text);
+	text = NULL;
+	out = open_memstream(&text, &text_len);
+	if (out == NULL)
+		abort();
+	rec_free();
+	rec.stop = stop;
+	rec.fd = open(path, O_RDWR);
+	rc = advfs_upgrade_restore(path, &how, out, state);
+	close(rec.fd);
+	fclose(out);
+	return rc;
+}
+
+/* The upgrade got to clearing the first page of the metadata, and not to the
+ * copy near the header */
+static size_t
+cleared(const struct cut *c)
+{
+	return c->at + 2U;
+}
+
+/* It works, and the header is the one of the upgrade: so -R works, too */
+static void
+restores(struct cut *c, const char *undo)
+{
+	enum advfs_restore_state state;
+	uint8_t hdr[SECTOR];
+
+	CHECK(restore(c->path, false, &state) == ADVFS_E_OK);
+	CHECK(state == ADVFS_RESTORE_NOTHING && rec.n == 0);
+	CHECK(restore(c->path, true, &state) == ADVFS_E_OK);
+	CHECK(state == ADVFS_RESTORE_DONE);
+	CHECK(pread(c->fd, hdr, SECTOR, ADVFS5_HDR_POS) == (ssize_t)SECTOR);
+	CHECK(memcmp(hdr, up.w[c->at].is, SECTOR) == 0);
+	CHECK(good5(c->path, &c->old, c->log));
+	CHECK(!left(c->path));
+	blind = false;
+	goes_back(c, undo);
+}
+
+/* No header is written */
+static void
+stays(struct cut *c, const char *why)
+{
+	enum advfs_restore_state state;
+
+	CHECK(restore(c->path, true, &state) == ADVFS_E_CORRUPT);
+	CHECK(state == ADVFS_RESTORE_NOTHING && rec.n == 0);
+	CHECK(strstr(text, why) != NULL);
+	if (strstr(text, why) == NULL)
+		printf("  not \"%s\" but: %s", why, text);
+}
+
+/* The header is damaged after each write of the upgrade */
+static void
+test_restore(struct cut *c, const char *undo)
+{
+	enum advfs_restore_state state;
+	uint32_t yes = 0, not = 0;
+	size_t n;
+	int m;
+
+	name = "a damaged header without the undo file";
+	for (n = c->at - 2U; n <= up.n; n++) {
+		for (m = 0; m < 12; m++) {
+			upgrade_state(c, n, m < 2 ? M_ALL : M_SECTORS);
+			blind = m % 2 == 1;
+			spoil(c, ADVFS5_HDR_POS, SECTOR);
+			if (restore(c->path, false, &state) == ADVFS_E_OK) {
+				CHECK(n >= cleared(c) && n < up.n);
+				restores(c, undo);
+				yes++;
+			} else {
+				CHECK(m > 1 || n < cleared(c) ||
+				    n > cleared(c) + 1U);
+				CHECK(restore(c->path, true, &state) ==
+				    ADVFS_E_CORRUPT);
+				CHECK(state == ADVFS_RESTORE_NOTHING &&
+				    rec.n == 0);
+				not++;
+			}
+			blind = false;
+		}
+	}
+	CHECK(yes > 0 && not > 0);
+
+	/* Version 4, and version 5 with a good header */
+	upgrade_state(c, c->at, M_ALL);
+	stays(c, "the volume has version 4");
+	upgrade_state(c, cleared(c), M_ALL);
+	stays(c, "it is not damaged");
+}
+
+/* Each condition */
+static void
+test_proof(struct cut *c)
+{
+	static const uint8_t zero[4];
+	const uint64_t first = (uint64_t)ADVFS_UPGRADE_FIRST * ADVFS_PGSZ;
+	const struct {
+		uint64_t	 pos;
+		const char	*why;
+	} t[] = {
+		{ first + 8191U, "is still there" },
+		{ ADVFS5_HDR_NEAR_POS + 60U, "is not one of an upgrade" },
+		{ ADVFS5_HDR_NEAR_POS + 4095U, "is not as an upgrade" },
+		{ place[1] + 60U, "are not equal" },
+		{ place[1] + 4095U, "are not equal" },
+		{ ADVFS5_HDR_POS + MSFS_MAGIC_OFFSET, "the identifier of" },
+		{ place[2] + 20U, "the log is not the empty one" },
+		{ place[3] + 4095U, "the log is not the empty one" },
+		{ 0, "the volume has errors with it" },
+	};
+	uint64_t cells = 0;
+	advfs5_hdr_t h;
+	size_t i;
+
+	name = "the proof before the header is written";
+	for (i = 0; i < up.n && cells == 0; i++)
+		if (up.w[i].len == ADVFS_UPGRADE_BLK && up.w[i].is[0] != 0)
+			cells = up.w[i].pos;
+	for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		upgrade_state(c, cleared(c), M_ALL);
+		spoil(c, ADVFS5_HDR_POS, SECTOR);
+		spoil(c, t[i].pos != 0 ? t[i].pos : cells + 100U, 1);
+		stays(c, t[i].why);
+	}
+	/* A feature that is not known here */
+	upgrade_state(c, cleared(c), M_ALL);
+	spoil(c, ADVFS5_HDR_POS, SECTOR);
+	memcpy(&h, up.w[c->at - 1U].is, sizeof(h));
+	h.ro_compat |= ADVFS_W64(1ULL << 63);
+	advfs5_hdr_seal(&h);
+	put(c->fd, ADVFS5_HDR_NEAR_POS, &h, sizeof(h));
+	stays(c, "does not write");
+	/* The identifier was cleared, so the upgrade was finished */
+	upgrade_state(c, cleared(c), M_ALL);
+	spoil(c, ADVFS5_HDR_POS, SECTOR);
+	put(c->fd, ADVFS5_HDR_POS + MSFS_MAGIC_OFFSET, zero, sizeof(zero));
+	stays(c, "the identifier of");
+}
+
+/* The power fails again, or a write */
+static void
+test_restore_cuts(struct cut *c, const char *undo)
+{
+	enum advfs_restore_state state;
+	struct rec down;
+	size_t n;
+	int m, b;
+
+	name = "a cut while the header is written again";
+	for (b = 0; b < 2; b++) {
+		upgrade_state(c, cleared(c), M_ALL);
+		spoil(c, ADVFS5_HDR_POS, SECTOR);
+		blind = b == 1;
+		CHECK(restore(c->path, true, &state) == ADVFS_E_OK);
+		down = rec;
+		memset(&rec, 0, sizeof(rec));
+		CHECK(down.n > 3U && down.w[0].pos == ADVFS5_HDR_POS &&
+		    down.w[1].epoch == 1U);
+		CHECK(down.w[0].len == (blind ? 4096U : SECTOR));
+		for (n = 0; n <= down.n; n++) {
+			for (m = 0; m < 4; m++) {
+				upgrade_state(c, cleared(c), M_ALL);
+				use(&down);
+				make_state(c, n, m == 0 ? M_ALL : M_SECTORS);
+				down = rec;
+				memset(&rec, 0, sizeof(rec));
+				if (n == 0 || (n == 1U && m > 0 &&
+				    advfs5_hdrs_kind(c->fd,
+				    advfs_io_posix_size(c->fd)) !=
+				    ADVFS5_KIND_YES)) {
+					blind = b == 1;
+					restores(c, undo);
+					continue;
+				}
+				blind = false;
+				CHECK(good5(c->path, &c->old, c->log));
+				if (left(c->path))
+					CHECK(end_it(c->path, 0) ==
+					    ADVFS_E_OK);
+				CHECK(good5(c->path, &c->old, c->log));
+				goes_back(c, undo);
+			}
+		}
+		for (n = 1; n <= down.n; n++) {
+			upgrade_state(c, cleared(c), M_ALL);
+			spoil(c, ADVFS5_HDR_POS, SECTOR);
+			rec.stop = n;
+			blind = b == 1;
+			CHECK(restore(c->path, true, &state) != ADVFS_E_OK);
+			CHECK(state == (n == 1U ? ADVFS_RESTORE_UNSURE :
+			    ADVFS_RESTORE_NEW));
+		}
+		blind = false;
+		rec_free();
+		use(&down);
+		rec_free();
+	}
+}
+
+/* Version 4 went on after an upgrade that was cut: a repair clears the copy */
+static void
+test_forget(struct cut *c)
+{
+	uint8_t is[ADVFS_UPGRADE_BLK];
+	char cmd[160];
+	int i;
+
+	name = "a copy that was left behind";
+	upgrade_state(c, c->at, M_ALL);
+	for (i = 0; i < 4; i++) {
+		snprintf(cmd, sizeof(cmd), "%s %s %s > /dev/null", FSCK_PATH,
+		    i == 0 ? "-n" : i == 1 ? "-p" : i == 2 ? "-p" : "-n",
+		    c->path);
+		CHECK(system(cmd) == (i == 1 ? 1 << 8 : 0));
+		CHECK(pread(c->fd, is, sizeof(is), ADVFS5_HDR_NEAR_POS) ==
+		    (ssize_t)sizeof(is));
+		CHECK((advfs5_hdr_check((void *)is, ADVFS5_HDR_NEAR_POS) ==
+		    ADVFS5_HDR_UNFINISHED) == (i == 0));
+		CHECK(i == 0 || (is[0] == 0 && memcmp(is, is + 1,
+		    sizeof(is) - 1U) == 0));
+		CHECK(old_same(c));
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -561,6 +804,10 @@ main(int argc, char **argv)
 		test_refused(&c, image, undo);
 		test_errors(&c, undo);
 		test_taken(&c, undo);
+		test_restore(&c, undo);
+		test_proof(&c);
+		test_restore_cuts(&c, undo);
+		test_forget(&c);
 	}
 	drop(&up);
 	rec_free();

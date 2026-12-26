@@ -28,6 +28,7 @@
 #include "advfs_upgrade.h"
 #include "advfs_upgrade_back.h"
 #include "advfs_upgrade_end.h"
+#include "advfs_upgrade_restore.h"
 #include "advfs_upgrade_run.h"
 #include "advfs_upgrade_undo.h"
 
