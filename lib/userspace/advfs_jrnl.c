@@ -36,10 +36,8 @@
 /* With so many LSNs left, a new record gets LSN 1 */
 #define JRNL_LSN_SPARE		16U
 
-/* Commit records can have a word more than ADVFS_LOG_COMMIT_WORDS.  If it is
- * not 0, the transactions behind this one belong to it. */
-#define JRNL_COMMIT_MORE	ADVFS_LOG_COMMIT_WORDS
-#define JRNL_COMMIT_MAX		(JRNL_COMMIT_MORE + 1U)
+/* The most words of a commit record that count */
+#define JRNL_COMMIT_MAX		(ADVFS_LOG_COMMIT_WRITE + 1U)
 
 /* ------------------------------------------------------------------ */
 /* Pages                                                              */
@@ -187,6 +185,8 @@ page_commit(const advfs_jrnl_t *j, const advfs_log_pg_t *pg,
 		words[i] = i < *nwords ? word_at(p, i + 2U) : 0;
 	for (i = 2; i < ADVFS_LOG_COMMIT_WORDS && i < *nwords; i++)
 		words[i] += j->bias;
+	if (*nwords > ADVFS_LOG_COMMIT_WRITE)
+		words[ADVFS_LOG_COMMIT_WRITE] += j->bias;
 	return true;
 }
 
@@ -227,6 +227,28 @@ no_gap(const advfs_jrnl_t *j, uint32_t lsn, const uint32_t *words,
 			(*gap)--;
 	}
 	return *gap <= words[2];
+}
+
+/*
+ * Whether a page is missing that was on disk before the write began that this
+ * commit record is from.  No crash does that: the page was damaged later.
+ */
+static bool
+page_lost(const advfs_jrnl_t *j, const uint32_t *words, uint32_t nwords)
+{
+	uint32_t l, page;
+
+	if (nwords <= ADVFS_LOG_COMMIT_WRITE)
+		return false;		/* older records do not say */
+	l = words[2] + 1U;
+	/* Whatever is in the record, not more than the log has */
+	if (j->highest >= j->npages && l <= j->highest - j->npages)
+		l = j->highest - j->npages + 1U;
+	for (; l < words[ADVFS_LOG_COMMIT_WRITE] && l < j->highest; l++) {
+		if (!jrnl_has(j, l, &page))
+			return true;
+	}
+	return false;
 }
 
 static void *
@@ -293,7 +315,8 @@ add_txn(advfs_jrnl_t *j)
  * log.  What is behind it has not touched anything but the log and is dropped.
  * A commit record that says that more belongs to it only ends the log if there
  * is no other: a volume with blocks in use that no file has is better than one
- * without the transactions.
+ * without the transactions.  The newest one of all can tell that a page was lost
+ * after it was written.
  */
 static int
 jrnl_collect(advfs_dom_t *dom, advfs_jrnl_t *j)
@@ -303,7 +326,7 @@ jrnl_collect(advfs_dom_t *dom, advfs_jrnl_t *j)
 	const uint8_t *p;
 	advfs_log_pg_t pg;
 	advfs_jtxn_t *t;
-	bool safe;
+	bool safe, newest = true;
 	int rc;
 
 	for (lsn = j->highest; lsn > 0 &&
@@ -314,8 +337,15 @@ jrnl_collect(advfs_dom_t *dom, advfs_jrnl_t *j)
 		rc = advfs_jrnl_page(dom, page, &pg, &safe);
 		if (rc != ADVFS_E_OK)
 			return rc;
-		if (!page_commit(j, &pg, words, &nwords) ||
-		    !commit_complete(j, lsn, words, nwords))
+		if (!page_commit(j, &pg, words, &nwords))
+			continue;
+		/* The marker of a clean journal takes the place of a page */
+		if (newest && !j->clean && page_lost(j, words, nwords)) {
+			j->lost = true;
+			break;
+		}
+		newest = false;
+		if (!commit_complete(j, lsn, words, nwords))
 			continue;
 		if (!no_gap(j, lsn, words, nwords, &gap)) {
 			/* What was written that long ago was flushed: a page
@@ -327,7 +357,7 @@ jrnl_collect(advfs_dom_t *dom, advfs_jrnl_t *j)
 			}
 			continue;
 		}
-		if (words[JRNL_COMMIT_MORE] == 0) {
+		if (words[ADVFS_LOG_COMMIT_MORE] == 0) {
 			end = lsn;
 			break;
 		}
