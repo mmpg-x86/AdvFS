@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 #include "advfs5_build.h"
+#include "advfs5_fs.h"
 #include "advfs_dom.h"
 
 /*
@@ -78,5 +79,16 @@ void advfs_upgrade_plan_free(advfs_upgrade_plan_t *plan);
  */
 int advfs_upgrade_build(advfs_dom_t *dom, const advfs_upgrade_plan_t *plan,
     advfs5_put_t put, void *ctx);
+
+/*
+ * Compare all files with what an upgrade has made of them, by their names from
+ * the root folder on: records, attributes, targets of links, the places of the
+ * contents, and quotas.  *ndiff is the number of differences, which are said in
+ * out.  That the new metadata makes sense in itself is up to advfs5_check().
+ *
+ * ADVFS_E_CORRUPT: the volume of version 4 is not in order.
+ */
+int advfs_upgrade_compare(advfs_dom_t *dom, advfs5_view_t *fs, FILE *out,
+    uint64_t *ndiff);
 
 #endif /* _ADVFS_UPGRADE_H_ */
