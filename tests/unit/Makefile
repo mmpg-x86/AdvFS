@@ -24,7 +24,8 @@ TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_vrestore test_metadump test_compare test_units \
                     test_hdr5 test_crc5 test_blk5 test_log5 test_cell5 test_hdrs5 \
                     test_vol5 test_jrnl5 test_mkfs5 test_tree5 test_map5 \
-                    test_edit5 test_upgrade test_upgrade_plan test_newvol5 test_quota5 test_index5
+                    test_edit5 test_upgrade test_upgrade_plan test_upgrade_run \
+                    test_newvol5 test_quota5 test_index5
 
 .PHONY: check clean all fixtures
 
@@ -193,6 +194,9 @@ test_upgrade: test_upgrade.c upgrade_build.h $(LIBA) $(LIBU)
 
 test_upgrade_plan: test_upgrade_plan.c upgrade_build.h $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_upgrade_plan.c $(LIBU) $(LIBA)
+
+test_upgrade_run: test_upgrade_run.c $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -o $@ test_upgrade_run.c $(LIBU) $(LIBA)
 
 test_salvage: test_salvage.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -DMKFS_PATH='"$(MKFS_PATH)"' -o $@ test_salvage.c \
