@@ -22,6 +22,7 @@
 #include "advfs/ods_validate.h"
 #include "advfs_dom.h"
 #include "advfs_jrnl.h"
+#include "advfs_props.h"
 #include "log_image.h"
 
 #ifndef IMAGES_DIR
@@ -865,7 +866,8 @@ test_maps(void)
 	CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
 	CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 2);
 	advfs_file_close(&f);
-	/* The size of the record is damaged now */
+	/* The size of the record is damaged now, and what is behind it */
+	xr->blksPerPage = 0;
 	memcpy(&hdr, pg.bsMCA[0].bsMR0, sizeof(hdr));
 	hdr.bCnt = 8;
 	memcpy(pg.bsMCA[0].bsMR0, &hdr, sizeof(hdr));
@@ -1882,11 +1884,12 @@ test_given_up(void)
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
 	memset(&pg.bsMCA[4], 0, sizeof(pg.bsMCA[4]));
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
-	/* The other one has no extents any more */
+	/* The other one has no extents any more, only wrong bytes */
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[1].bsMR0;
 	CHECK(hdr->type == ADVFS_BSR_XTNTS);
 	hdr->type = 200;
+	memset(hdr + 1, 0xff, sizeof(advfs_extent_rec_t));
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	rc |= advfs_tag_relink(&dom, true);
 	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
@@ -2404,6 +2407,131 @@ test_free_list(void)
 	CHECK(sh("cat sl/file") == 0 && strcmp(out, "file\n") == 0);
 }
 
+/* Take the page of a file from add_file() away, and give it an attribute */
+static int
+make_empty(advfs_dom_t *dom, uint32_t cell, uint32_t tag, uint32_t mtime)
+{
+	advfs_bmt_page_t pg;
+	advfs_extent_rec_t *xr;
+	advfs_fs_stat_t *st;
+	advfs_pl_head_t *h;
+	advfs_mcell_t *mc = &pg.bsMCA[cell];
+	advfs_mcell_rec_t hdr;
+	uint32_t off = 0;
+	int rc;
+
+	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	st = advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(*st), NULL);
+	if (rc != ADVFS_E_OK || xr == NULL || st == NULL)
+		return -1;
+	xr->firstXtnt.xCnt = ADVFS_W16(1);
+	memset(xr->firstXtnt.bsXA, 0, sizeof(xr->firstXtnt.bsXA));
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	st->advfs_st_mtime = (int64_t)ADVFS_W64(mtime);
+	for (;;) {
+		memcpy(&hdr, mc->bsMR0 + off, sizeof(hdr));
+		if (hdr.type == 0)
+			break;
+		off += (hdr.bCnt + 3U) & ~3U;
+	}
+	h = rec_add(mc, &off, ADVFS_BSR_PROPLIST_HEAD, sizeof(*h) + 16U);
+	memset(h, 0, sizeof(*h) + 16U);
+	h->pl_num = ADVFS_W32(1);
+	h->namelen = ADVFS_W32(7);
+	h->valuelen = ADVFS_W32(5);
+	memcpy(h->buffer, "user.a", 7);
+	memcpy(h->buffer + 8, "value", 5);
+	rc = advfs_rsv_write(dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	return rc | advfs_sbm_modify(dom, 1, BLK + tag, 1, false);
+}
+
+/*
+ * Empty files and directories without a name.  A crash does not leave one with
+ * links, so its name was lost, and it still has its owner, mode, times and
+ * attributes.
+ */
+static void
+test_empty(void)
+{
+	static const char *const names[] = { "empty" };
+	static const uint32_t tags[] = { 10 };
+	uint8_t page[ADVFS_PGSZ];
+	advfs_props_t props;
+	advfs_dirent_t de;
+	advfs_dom_t dom;
+	advfs_file_t f;
+	uint32_t off, seq = ADVFS_W32(ADVFS_TD_IN_USE | 2U), i;
+	int rc;
+
+	printf("== empty files whose name is damaged\n");
+	CHECK(sh("cp clean.img f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 10, S_IFREG | 0640U, 0, "", true);
+	rc |= make_empty(&dom, 0, 10, 1234);
+	rc |= add_file(&dom, 1, 11, S_IFREG | 0604U, 0, "", true);
+	rc |= make_empty(&dom, 1, 11, 1235);
+	/* A wrong type */
+	rc |= add_file(&dom, 2, 12, 0600U, 0, "", true);
+	rc |= make_empty(&dom, 2, 12, 1236);
+	nlink = 2;
+	rc |= add_file(&dom, 3, 13, S_IFDIR | 0710U, ADVFS_PGSZ, "", true);
+	rc |= make_dir(&dom, 13, 13);
+	/* Deleted, or never finished */
+	in_dir = nlink = 0;
+	rc |= add_file(&dom, 4, 14, S_IFREG | 0600U, 0, "", true);
+	rc |= make_empty(&dom, 4, 14, 1237);
+	nlink = 1;
+	/* Its tag is lost, too */
+	rc |= add_file(&dom, 5, 15, S_IFREG | 0444U, 0, "", false);
+	rc |= make_empty(&dom, 5, 15, 1239);
+	rc |= add_names(&dom, names, tags, 1);
+	/* The sequence number in the entry of the first one */
+	rc |= advfs_dom_read(&dom, 1, ROOT, page);
+	for (off = 0; advfs_dirent_decode(page, off, &de) == 1; off += de.size)
+		if (de.tag.num == 10)
+			memcpy(page + off + ADVFS_DIR_ENTRY_TAG_OFF(5) + 4,
+			    &seq, sizeof(seq));
+	rc |= advfs_dom_write(&dom, 1, ROOT, page);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-n f.img") == 4);
+	CHECK(fsck("-y f.img") == 1);
+	CHECK(strstr(out, "file 10 has no name:") != NULL);
+	CHECK(strstr(out, "file 11 has no name:") != NULL);
+	CHECK(strstr(out, "directory 13 has no name:") != NULL);
+	CHECK(strstr(out, "file 14 was deleted while") != NULL);
+	CHECK(strstr(out, "file 12 has no name and is empty") != NULL);
+	CHECK(fsck("--strict f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	for (i = 10; i < 16; i++) {
+		rc = advfs_file_open(&dom, i, &f);
+		CHECK((rc == ADVFS_E_OK) == (i != 12 && i != 14));
+		if (rc != ADVFS_E_OK)
+			continue;
+		CHECK(f.attr.nlink == (i == 13 ? 2U : 1U));
+		CHECK(f.attr.dir.num > ADVFS_TAG_ROOT);
+		CHECK(f.attr.mode == (i == 10 ? S_IFREG | 0640U : i == 11 ?
+		    S_IFREG | 0604U : i == 15 ? S_IFREG | 0444U :
+		    S_IFDIR | 0710U));
+		if (i != 13) {
+			CHECK(f.attr.mtime == (int64_t)i + 1224);
+			CHECK(advfs_props_load(&dom, &f, &props) ==
+			    ADVFS_E_OK);
+			CHECK(props.nprop == 1 && props.prop[0].bad == NULL &&
+			    strcmp(props.prop[0].name, "user.a") == 0 &&
+			    props.prop[0].valuelen == 5 &&
+			    memcmp(props.prop[0].value, "value", 5) == 0);
+			advfs_props_free(&props);
+		}
+		advfs_file_close(&f);
+	}
+	advfs_dom_close(&dom);
+}
+
 int
 main(void)
 {
@@ -2846,6 +2974,7 @@ main(void)
 		CHECK((strstr(out, "version 5") != NULL) == (rc != 0));
 		CHECK(sh("cmp c.img t.img") == 0);
 	}
+	test_empty();
 	CHECK(sh("cp clean.img c.img") == 0);
 
 	printf("== a volume of Tru64\n");
