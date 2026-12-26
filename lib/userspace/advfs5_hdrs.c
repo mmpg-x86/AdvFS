@@ -442,3 +442,13 @@ advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out)
 			fprintf(out, "\n");
 	}
 }
+
+enum advfs5_access
+advfs5_hdrs_access(const advfs5_hdr_t *h, bool replay)
+{
+	const enum advfs5_access a = advfs5_hdr_access(h, replay);
+
+	return a == ADVFS5_READ_ONLY && (ADVFS_R64(h->ro_compat) &
+	    ~(ADVFS5_RO_COMPAT_KNOWN | ADVFS5_RO_COMPAT_INDEX)) == 0 ?
+	    ADVFS5_READ_WRITE : a;
+}

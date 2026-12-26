@@ -15,7 +15,9 @@
  * corrects errors in files and folders if the check knows what is right.  All
  * that is only written if no other error is left: lost cells and damaged blocks
  * of cells are not repaired yet.  Files without a name get one in the folder
- * lost+found when nothing else is wrong any more.
+ * lost+found when nothing else is wrong any more.  An index of a folder that is
+ * wrong, or not kept up, is made empty first, then its blocks are freed, and
+ * then it is made again: -p does that, too, as the names in the folder always count.
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -92,7 +94,7 @@ replay(advfs5_dev_t *v, uint32_t n, bool need)
 /* Everything on the disk has to be right now.  With more there can be errors that
  * the next pass repairs, and *more says whether there are. */
 static int
-again(advfs5_dev_t *v, uint32_t n, bool *more)
+again(advfs5_dev_t *v, uint32_t n, bool full, bool *more)
 {
 	FILE *null = fopen("/dev/null", "w");
 	advfs5_check_res_t r;
@@ -105,7 +107,8 @@ again(advfs5_dev_t *v, uint32_t n, bool *more)
 	ok = ok && advfs5_check(v, n, null, &r) == ADVFS_E_OK &&
 	    !r.replay && !r.cut && !r.missing && !r.newer;
 	/* With records that are not known these are left as they are */
-	if (ok && r.nerr + r.nfix + (r.unknown ? 0 : r.nleak + r.nold) > 0) {
+	if (ok && r.nerr + r.nfix + (r.unknown ? 0 : r.nleak + r.nold +
+	    r.nstale + (full ? 0 : r.nempty)) > 0) {
 		ok = more != NULL;
 		if (ok)
 			*more = true;
@@ -152,7 +155,7 @@ restore(advfs5_dev_t *v, uint32_t n)
 /* The headers, the log and the copies of the header, and what is in fix */
 static int
 write_out(advfs5_dev_t *v, uint32_t n, const advfs5_check_res_t *r, bool copies,
-    const advfs5_fix_t *fix, bool *more)
+    const advfs5_fix_t *fix, bool full, bool *more)
 {
 	int ret = restore(v, n);
 	uint32_t i;
@@ -175,7 +178,7 @@ write_out(advfs5_dev_t *v, uint32_t n, const advfs5_check_res_t *r, bool copies,
 		    "");
 		ret = EX_OPER;
 	}
-	return ret == EX_CLEAN ? again(v, n, more) : ret;
+	return ret == EX_CLEAN ? again(v, n, full, more) : ret;
 }
 
 /* Files without a name are all that is wrong */
@@ -188,7 +191,7 @@ lost_names(advfs5_dev_t *v, uint32_t n, const advfs5_check_res_t *r,
 	    stdout, &done);
 
 	if (rc == ADVFS_E_OK)
-		return again(v, n, more);
+		return again(v, n, false, more);
 	if (rc == ADVFS_E_SIZE_OVERFLOW)
 		printf("NOT CLEAN: there is no space for the names of %zu "
 		    "files; delete something, and run fsck again\n",
@@ -196,6 +199,28 @@ lost_names(advfs5_dev_t *v, uint32_t n, const advfs5_check_res_t *r,
 	else
 		printf("[ERR]  writing the names failed; run fsck again\n");
 	return rc == ADVFS_E_SIZE_OVERFLOW ? EX_LEFT : EX_OPER;
+}
+
+/* Folders whose index can be made again are all that is left.  *done of them
+ * get one.  Without space for the others, *full is set. */
+static int
+indexes(advfs5_dev_t *v, uint32_t n, const advfs5_check_res_t *r,
+    const advfs5_fix_t *fix, size_t *done, bool *full, bool *more)
+{
+	int rc = advfs5_make_indexes(v, n, r->newest, fix->index, fix->nindex,
+	    done);
+
+	if (rc == ADVFS_E_SIZE_OVERFLOW) {
+		printf("There is no space for the indexes of all large "
+		    "folders.  They work without one, but looking for a name "
+		    "takes longer.\n");
+		*full = true;
+	} else if (rc != ADVFS_E_OK) {
+		printf("[ERR]  writing the index of a folder failed; run fsck "
+		    "again\n");
+		return EX_OPER;
+	}
+	return again(v, n, *full, more);
 }
 
 /* What the last line says of an error: which run repairs it */
@@ -298,7 +323,9 @@ static int
 leaks(const advfs5_check_res_t *r, bool strict, const char *why)
 {
 	if (why != NULL)
-		printf("The free space is left as it is: %s\n", why);
+		printf("%s left as it is: %s\n", r->nleak + r->nold > 0 ||
+		    r->nstale + r->nempty == 0 ? "The free space is" :
+		    "The index of a folder is", why);
 	if (r->nleak == 0) {
 		printf("CLEAN\n");
 		return EX_CLEAN;
@@ -310,15 +337,16 @@ leaks(const advfs5_check_res_t *r, bool strict, const char *why)
 }
 
 /* One check, and then the repairs.  *more is set if there has to be another one
- * after that. */
+ * after that, and *full if there is no space for an index. */
 static int
 pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
-    bool *more)
+    bool *full, bool *more)
 {
-	bool differ, any = false, lost = false, names;
+	bool differ, any = false, lost = false, names, build;
 	uint64_t cells;
 	advfs5_check_res_t r, left;
 	advfs5_fix_t fix;
+	size_t done = 0;
 	uint32_t i, nerr = 0, nlost = 0;
 	const char *why = NULL, *keep = NULL;
 	int rc, ret;
@@ -349,6 +377,8 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 			printf("There can be no new log: %s\n", why);
 		why = NULL;
 	}
+	if (*full)
+		r.nempty = 0;
 	left = r;
 	if (rc == ADVFS_E_OK && r.unknown && !r.missing && !r.newer &&
 	    r.nfix + r.nleak + r.nold > 0) {
@@ -364,7 +394,7 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 			return EX_LEFT;
 		}
 		/* The log and the headers have nothing to do with that */
-		r.nleak = r.nold = 0;
+		r.nleak = r.nold = r.nstale = r.nempty = 0;
 	}
 	ret = verdict(rc, &r, nerr, nlost, mode, first);
 	/* -p says so, too */
@@ -376,7 +406,7 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 	}
 	/* Leaks do no harm */
 	if (ret == EX_CLEAN && mode != M_CHECK && !r.replay && !any &&
-	    r.nfix + r.nleak + r.nold > 0)
+	    r.nfix + r.nleak + r.nold + r.nstale + r.nempty > 0)
 		why = read_only(v, n);
 	if (why != NULL && r.nfix > 0) {
 		printf("NOT CLEAN: this cannot be repaired: %s; %s\n", why,
@@ -396,11 +426,17 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 	 * not see it there when it has a name. */
 	names = r.nlost > 0 && !r.replay && !any && fix.npatch == 0 &&
 	    r.nfix + r.nleak + r.nold == r.nlost;
-	more = mode == M_ALL ? more : NULL;
+	/* The same is true for an index */
+	build = r.nempty > 0 && !r.replay && !any && r.nfix + r.nleak +
+	    r.nold + r.nstale == 0;
+	more = mode == M_ALL || r.nindex + r.nstale + r.nempty > 0 ? more :
+	    NULL;
 	if (names)
 		ret = lost_names(v, n, &r, &fix, more);
-	else if (r.replay || any || r.nfix + r.nleak + r.nold > 0)
-		ret = write_out(v, n, &r, any, &fix, more);
+	else if (build)
+		ret = indexes(v, n, &r, &fix, &done, full, more);
+	else if (r.replay || any || r.nfix + r.nleak + r.nold + r.nstale > 0)
+		ret = write_out(v, n, &r, any, &fix, *full, more);
 	cells = fix.ncells / 2U;
 	advfs5_fix_free(&fix);
 	if (ret != EX_CLEAN)
@@ -420,14 +456,20 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 		printf("%" PRIu64 " errors in files and folders were "
 		    "repaired.\n", r.nmend - r.nlost);
 	quotas(&r);
-	if (r.nfix - r.nmend - r.nuse > cells)
+	if (done > 0)
+		printf("The indexes of %zu folders were made again.\n", done);
+	if (r.nindex > 0)
+		printf("%" PRIu64 " wrong indexes of folders were dropped.\n",
+		    r.nindex);
+	if (r.nfix - r.nmend - r.nuse - r.nindex > cells)
 		printf("The bitmap or its summary was repaired.\n");
 	if (r.nleak > 0)
 		printf("Freed %" PRIu64 " areas that nothing used.\n",
 		    r.nleak);
 	if (r.nold > 0)
 		printf("The sums of the free space were corrected.\n");
-	any = any || r.cut || r.nfix + r.nleak + r.nold > 0;
+	any = any || r.cut || r.nfix + r.nleak + r.nold + r.nstale +
+	    done > 0 || (more != NULL && *more);
 	if (keep != NULL) {
 		ret = leaks(&left, strict, keep);
 		return ret == EX_CLEAN && any ? EX_FIXED : ret;
@@ -441,15 +483,15 @@ pass(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict, bool first,
 static int
 run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 {
-	bool more = false, any = false;
+	bool more = false, any = false, full = false;
 	uint32_t i;
-	int ret = pass(v, n, mode, strict, true, &more);
+	int ret = pass(v, n, mode, strict, true, &full, &more);
 
 	for (i = 1; more && ret == EX_FIXED && i < MAX_PASS; i++) {
 		printf("There is more to repair now:\n");
 		more = false;
 		any = true;
-		ret = pass(v, n, mode, strict, false, &more);
+		ret = pass(v, n, mode, strict, false, &full, &more);
 	}
 	if (more && ret == EX_FIXED) {
 		printf("NOT CLEAN: run fsck again\n");

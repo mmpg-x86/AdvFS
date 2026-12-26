@@ -1,7 +1,8 @@
 /* $NetBSD$ */
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * advfs5_lost.c -- names for files of version 5 that have lost theirs
+ * advfs5_lost.c -- names for files of version 5 that have lost theirs, and new
+ * indexes for folders
  *
  * Each step is one commit of the log, so that it is there completely or not at
  * all.  The blocks of a step are changed in memory first.
@@ -17,6 +18,7 @@
 #include "advfs5_blk.h"
 #include "advfs5_cell.h"
 #include "advfs5_folder.h"
+#include "advfs5_index.h"
 #include "advfs5_map.h"
 #include "advfs5_space.h"
 #include "advfs5_tree.h"
@@ -849,6 +851,7 @@ add_name(struct edit *e, struct at_cell at, const advfs5_map_t *map,
 	const advfs5_folder_t *f;
 	uint64_t blks = 0;
 	uint8_t *blk = NULL;
+	advfs5_root_t *ix;
 
 	for (owner.pos = *from; owner.pos < map->end; owner.pos++) {
 		blk = look(e, map_addr(map, owner.pos), &owner);
@@ -871,6 +874,11 @@ add_name(struct edit *e, struct at_cell at, const advfs5_map_t *map,
 	if (blk == NULL || e->rc != ADVFS_E_OK)
 		return false;
 	touch(e, rec(at.c, ADVFS5_CR_FILE), true);
+	/* The index does not have the name, so nobody may use it from now on.
+	 * The next pass of fsck makes it again. */
+	ix = rec(at.c, ADVFS5_CR_INDEX);
+	if (ix != NULL)
+		ix->state = ADVFS5_INDEX_OLD;
 	if (advfs5_folder_add(blk, e->size, name, len, num, reuse, type) ==
 	    NULL)
 		fail(e, ADVFS_E_CORRUPT);
@@ -1008,24 +1016,20 @@ load_maps(struct edit *e)
 	return read_map(e, &owner, e->dir_cell, &e->dir);
 }
 
-/* Find or make the folder for the names of this fileset */
+/* Go on with this fileset */
 static bool
-open_folder(struct edit *e, uint64_t fileset, FILE *out)
+open_fileset(struct edit *e, uint64_t fileset)
 {
 	struct advfs5_blk_owner owner = {
 		.magic = ADVFS5_BLK_FILES,
 		.file = ADVFS5_FIXED_FILE(1, ADVFS5_FIXED_FILESETS),
 	};
-	const advfs5_dirent_t *d = NULL;
-	advfs5_filenum_t root, f;
+	advfs5_filenum_t f;
 	advfs5_map_t map;
-	char name[32];
 	uint32_t i;
 	uint8_t *blk;
 
 	e->fileset = fileset;
-	e->num = 0;
-	e->room = 0;
 	if (!fixed_map(e, 1, ADVFS5_FIXED_FILESETS, &map))
 		return false;
 	owner.pos = advfs5_filenum_blk(e->size, fileset, &i);
@@ -1036,7 +1040,24 @@ open_folder(struct edit *e, uint64_t fileset, FILE *out)
 	f = ((const advfs5_filenum_t *)ENTRIES(blk))[i];
 	e->dir_cell = ADVFS_R64(f.cell);
 	e->dir_reuse = ADVFS_R32(f.reuse);
-	if (!load_maps(e) || !find_file(e, ADVFS5_FILE_ROOT, &root) ||
+	return load_maps(e);
+}
+
+/* Find or make the folder for the names of this fileset */
+static bool
+open_folder(struct edit *e, uint64_t fileset, FILE *out)
+{
+	const advfs5_dirent_t *d = NULL;
+	advfs5_filenum_t root, f;
+	advfs5_map_t map;
+	char name[32];
+	uint32_t i;
+
+	memset(&map, 0, sizeof(map));
+	e->num = 0;
+	e->room = 0;
+	if (!open_fileset(e, fileset) ||
+	    !find_file(e, ADVFS5_FILE_ROOT, &root) ||
 	    !read_folder(e, ADVFS5_FILE_ROOT, ADVFS_R32(root.reuse),
 	    ADVFS_R64(root.cell), &map)) {
 		advfs5_map_free(&map);
@@ -1132,23 +1153,141 @@ name_file(struct edit *e, const struct advfs5_fix_lost *l, FILE *out)
 	    e->reuse, e->cell, &e->map));
 }
 
-int
-advfs5_lost_names(const advfs5_dev_t *vol, uint32_t nvol, uint64_t newest,
-    const struct advfs5_fix_lost *l, size_t n, FILE *out, size_t *done)
+/* ------------------------------------------------------------------ */
+/* The index of a large folder                                        */
+/* ------------------------------------------------------------------ */
+
+static const void *
+tree_look(void *ctx, uint64_t addr)
+{
+	struct grow *g = ctx;
+
+	return look(g->e, addr, &g->tree);
+}
+
+/* The most blocks that one more name can change, with the bitmap and its
+ * summary for each new block, and the cells of the folder and the fileset */
+#define INDEX_BLKS	(ADVFS5_INDEX_MAX_HEIGHT +		\
+			3U * ADVFS5_INDEX_NEW_BLKS + 4U)
+
+/* All names of the folder, but not "." and "..", in the order of the index */
+static bool
+read_names(struct edit *e, const struct advfs5_folder_at *x,
+    const advfs5_map_t *map, advfs5_names_t *l)
+{
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_FOLDER, .fileset = x->fileset,
+		.file = x->file, .reuse = x->reuse,
+	};
+	const advfs5_dirent_t *d;
+	const uint8_t *blk;
+
+	for (; owner.pos < map->end; owner.pos++) {
+		blk = look(e, map_addr(map, owner.pos), &owner);
+		if (blk == NULL)
+			return false;
+		for (d = NULL; (d = advfs5_dirent_next(blk, e->size, d)) !=
+		    NULL; ) {
+			if (d->file != 0 && !advfs5_names_add(l,
+			    e->vol[1]->h->hash_seed, d, owner.pos))
+				return fail(e, ADVFS_E_NOMEM) != NULL;
+		}
+	}
+	advfs5_names_sort(l);
+	return true;
+}
+
+/* What the record of the folder says after a step with nblk new blocks */
+static bool
+save_index(struct edit *e, const struct advfs5_folder_at *x,
+    const struct advfs5_index *ix, uint64_t nblk, bool last)
+{
+	struct at_cell at = get_file(e, x->file, x->reuse, x->cell);
+	advfs5_root_t *root;
+	advfs5_file_t *f;
+
+	if (at.c == NULL)
+		return false;
+	root = rec(at.c, ADVFS5_CR_INDEX);
+	if (root == NULL)
+		return fail(e, ADVFS_E_CORRUPT) != NULL;
+	root->root = ADVFS_W64(ix->root);
+	root->height = (uint8_t)ix->height;
+	root->count = ADVFS_W64(ix->count);
+	/* Nobody believes a part of an index */
+	root->state = last ? ADVFS5_INDEX_GOOD : ADVFS5_INDEX_OLD;
+	f = rec(at.c, ADVFS5_CR_FILE);
+	f->blks = ADVFS_W64(ADVFS_R64(f->blks) + nblk);
+	count(e, 0, nblk);
+	return e->rc == ADVFS_E_OK && commit(e);
+}
+
+static bool
+make_index(struct edit *e, const struct advfs5_folder_at *x)
+{
+	struct grow g = {
+		.e = e, .tree = {
+			.magic = ADVFS5_BLK_TREE, .fileset = x->fileset,
+			.file = x->file, .reuse = x->reuse,
+		}, .vd = 1,
+	};
+	const struct advfs5_map_io io = {
+		.ctx = &g, .blk_size = e->size,
+		.tree_max = advfs5_tree_max(e->size), .get = tree_get,
+		.alloc = tree_alloc, .free = tree_free, .look = tree_look,
+	};
+	struct advfs5_index ix = { 0, 0, 0 };
+	struct advfs5_cell_pos pos;
+	advfs5_map_t map;
+	advfs5_names_t l;
+	size_t i;
+	bool ok;
+
+	memset(&map, 0, sizeof(map));
+	memset(&l, 0, sizeof(l));
+	if (!read_folder(e, x->file, x->reuse, x->cell, &map)) {
+		advfs5_map_free(&map);
+		return false;
+	}
+	if (advfs5_cell_pos(e->size, x->cell, &pos))
+		g.vd = pos.vd;
+	(void)read_names(e, x, &map, &l);
+	advfs5_map_free(&map);
+	for (i = 0; e->rc == ADVFS_E_OK && i < l.n; i++) {
+		if (advfs5_index_add(&ix, &io, l.e[i].key >>
+		    ADVFS5_INDEX_POS_BITS, l.e[i].blk) != ADVFS5_MAP_OK) {
+			fail(e, ADVFS_E_CORRUPT);
+			break;
+		}
+		if (i + 1U == l.n || e->nblk + INDEX_BLKS <= e->max)
+			continue;
+		if (!save_index(e, x, &ix, g.n, false))
+			break;
+		g.n = 0;
+	}
+	advfs5_names_free(&l);
+	ok = e->rc == ADVFS_E_OK && save_index(e, x, &ix, g.n, true);
+	forget(e);
+	return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* All of them                                                        */
+/* ------------------------------------------------------------------ */
+
+/* Get ready to write.  NULL after an error, which is in *rc. */
+static struct edit *
+edit_open(const advfs5_dev_t *vol, uint32_t nvol, uint64_t newest, int *rc)
 {
 	struct edit *e = calloc(1, sizeof(*e));
 	advfs5_vol_t tab[ADVFS5_MAX_VD + 1];
 	struct timespec now;
 	uint32_t i;
-	int rc;
 
-	*done = 0;
-	if (e == NULL)
-		return ADVFS_E_NOMEM;
-	rc = advfs5_fs_open(&e->fs, vol, nvol);
-	if (rc != ADVFS_E_OK) {
+	*rc = e == NULL ? ADVFS_E_NOMEM : advfs5_fs_open(&e->fs, vol, nvol);
+	if (*rc != ADVFS_E_OK) {
 		free(e);
-		return rc;
+		return NULL;
 	}
 	/* What the steps write is not in this copy of the log */
 	advfs5_jrnl_free(&e->fs.jrnl);
@@ -1165,34 +1304,79 @@ advfs5_lost_names(const advfs5_dev_t *vol, uint32_t nvol, uint64_t newest,
 	(void)clock_gettime(CLOCK_REALTIME, &now);
 	e->sec = (uint64_t)now.tv_sec;
 	e->nsec = (uint32_t)now.tv_nsec;
-	rc = advfs5_jrnl_load(&e->j, vol, nvol);
-	if (rc == ADVFS_E_OK) {
-		if (e->j.top < newest)
-			e->j.top = newest;
-		e->max = advfs5_jrnl_room(&e->j);
-		e->max = e->max < MAX_BLKS ? e->max : MAX_BLKS;
-		e->rc = e->tmp == NULL ? ADVFS_E_NOMEM : e->j.cut !=
-		    ADVFS5_LOG_OK ? ADVFS_E_CORRUPT : advfs5_jrnl_begin(&e->j);
-		for (; e->rc == ADVFS_E_OK && *done < n; l++) {
-			if ((e->fileset != l->fileset &&
-			    !open_folder(e, l->fileset, out)) ||
-			    !name_file(e, l, out))
-				break;
-			++*done;
-		}
-		forget(e);
-		rc = e->rc;
-		/* Nothing was written of a step that failed before that */
-		if (rc == ADVFS_E_OK || rc == ADVFS_E_SIZE_OVERFLOW) {
-			i = (uint32_t)advfs5_jrnl_end(&e->j);
-			rc = i != ADVFS_E_OK ? (int)i : rc;
-		}
-		advfs5_jrnl_free(&e->j);
+	*rc = advfs5_jrnl_load(&e->j, vol, nvol);
+	if (*rc != ADVFS_E_OK) {
+		advfs5_fs_close(&e->fs);
+		free(e->tmp);
+		free(e);
+		return NULL;
 	}
+	if (e->j.top < newest)
+		e->j.top = newest;
+	e->max = advfs5_jrnl_room(&e->j);
+	e->max = e->max < MAX_BLKS ? e->max : MAX_BLKS;
+	e->rc = e->tmp == NULL ? ADVFS_E_NOMEM : e->j.cut != ADVFS5_LOG_OK ?
+	    ADVFS_E_CORRUPT : advfs5_jrnl_begin(&e->j);
+	return e;
+}
+
+/* Returns the first error */
+static int
+edit_close(struct edit *e)
+{
+	int rc = e->rc, end;
+
+	forget(e);
+	/* Nothing was written of a step that failed before that */
+	if (rc == ADVFS_E_OK || rc == ADVFS_E_SIZE_OVERFLOW) {
+		end = advfs5_jrnl_end(&e->j);
+		rc = end != ADVFS_E_OK ? end : rc;
+	}
+	advfs5_jrnl_free(&e->j);
 	advfs5_map_free(&e->dir);
 	advfs5_map_free(&e->map);
 	advfs5_fs_close(&e->fs);
 	free(e->tmp);
 	free(e);
 	return rc;
+}
+
+int
+advfs5_lost_names(const advfs5_dev_t *vol, uint32_t nvol, uint64_t newest,
+    const struct advfs5_fix_lost *l, size_t n, FILE *out, size_t *done)
+{
+	struct edit *e;
+	int rc;
+
+	*done = 0;
+	e = edit_open(vol, nvol, newest, &rc);
+	if (e == NULL)
+		return rc;
+	for (; e->rc == ADVFS_E_OK && *done < n; l++) {
+		if ((e->fileset != l->fileset &&
+		    !open_folder(e, l->fileset, out)) || !name_file(e, l, out))
+			break;
+		++*done;
+	}
+	return edit_close(e);
+}
+
+int
+advfs5_make_indexes(const advfs5_dev_t *vol, uint32_t nvol, uint64_t newest,
+    const struct advfs5_folder_at *x, size_t n, size_t *done)
+{
+	struct edit *e;
+	int rc;
+
+	*done = 0;
+	e = edit_open(vol, nvol, newest, &rc);
+	if (e == NULL)
+		return rc;
+	for (; e->rc == ADVFS_E_OK && *done < n; x++) {
+		if ((e->fileset != x->fileset &&
+		    !open_fileset(e, x->fileset)) || !make_index(e, x))
+			break;
+		++*done;
+	}
+	return edit_close(e);
 }

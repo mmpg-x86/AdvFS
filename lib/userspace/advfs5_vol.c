@@ -69,7 +69,7 @@ advfs5_vol_reread(advfs5_dev_t *v)
 	v->blk_size = ADVFS_R32(v->h->blk_size);
 	v->blk_bits = advfs5_hdr_blk_bits(v->h);
 	v->nblk = ADVFS_R64(v->h->blk_cnt);
-	v->newer = advfs5_hdr_access(v->h, false) == ADVFS5_REFUSE;
+	v->newer = advfs5_hdrs_access(v->h, false) == ADVFS5_REFUSE;
 	return ADVFS_E_OK;
 }
 
@@ -266,7 +266,7 @@ advfs5_vol_no_restore(const advfs5_dev_t *v)
 	if (v->sector > ADVFS_R32(v->h->align_size))
 		return "the drive has larger sectors than the volume was made "
 		    "for";
-	if (advfs5_hdr_access(v->h, true) != ADVFS5_READ_WRITE)
+	if (advfs5_hdrs_access(v->h, true) != ADVFS5_READ_WRITE)
 		return "the volume has features that are not known here";
 	return NULL;
 }

@@ -18,6 +18,7 @@
 #include "advfs5_cell.h"
 #include "advfs5_crc.h"
 #include "advfs5_folder.h"
+#include "advfs5_index.h"
 
 #include "advfs5_check.h"
 #include "advfs5_fs.h"
@@ -67,8 +68,11 @@ struct file {
 	uint32_t	 up_reuse;
 	uint32_t	 up_off;	/* that entry, in block up_blk */
 	uint64_t	 up_blk;	/* address */
+	uint64_t	 index;		/* blocks of its index */
+	uint64_t	 gone;		/* the same, if a repair drops it */
 	char		*inside;	/* one of its names, if the record says
 					 * that it has none itself */
+	bool		 compare;	/* the index with the names */
 };
 
 /* An entry in the list of unfinished work */
@@ -90,6 +94,8 @@ struct fileset {
 	struct file	*file;
 	uint64_t	 nfile;
 	uint64_t	 blks, count;
+	uint64_t	 gone;		/* of blks, in indexes that are dropped
+					 * by a repair */
 	uint32_t	 flags;		/* ADVFS5_FSET_ */
 	uint32_t	 off;		/* quotas to turn off */
 	const char	*who;
@@ -206,6 +212,18 @@ mend(struct check *ck, const char *fmt, ...)
 	ck->res->nmend++;
 	va_start(ap, fmt);
 	say(ck, "[ERR]", fmt, ap);
+	va_end(ap);
+}
+
+/* Something else than the free space that a repair makes better, and no
+ * error */
+static void
+stale(struct check *ck, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	say(ck, "[OLD]", fmt, ap);
 	va_end(ap);
 }
 
@@ -597,6 +615,7 @@ find_in_area(struct check *ck, uint32_t vd, uint64_t i, const uint8_t *bits,
 			return;
 		if (advfs5_fs_raw(&ck->fs, vd, blk, buf) != ADVFS_E_OK ||
 		    ADVFS_R32(b->magic) != ADVFS5_BLK_TREE || t->first != 0 ||
+		    ADVFS_R16(t->type) == ADVFS5_TREE_NAMES ||
 		    advfs5_blk_check(buf, size, ck->fs.vol[vd]->h->meta_uuid,
 		    advfs5_addr(vd, blk), NULL) != ADVFS5_BLK_OK)
 			continue;
@@ -1186,6 +1205,20 @@ check_data(struct check *ck, const advfs5_cell_t *c, uint64_t *got,
 	}
 }
 
+/* What may be done with the file of this cell.  fsck makes an index again after
+ * a change of the folder, so that does not count. */
+static enum advfs5_access
+access_of(const advfs5_cell_t *cell)
+{
+	advfs5_cell_t c = *cell;
+	const advfs5_cellrec_t *r = advfs5_cellrec_find(&c, ADVFS5_CR_INDEX);
+
+	/* The contents of the record are behind its head */
+	if (r != NULL && advfs5_cellrec_known(r - 1))
+		advfs5_cellrec_remove(&c, r - 1);
+	return advfs5_cell_access(&c);
+}
+
 /* The chain of cells behind the first one.  Returns blocks of attributes. */
 static uint64_t
 check_chain(struct check *ck, const advfs5_cell_t *first, uint64_t *data,
@@ -1202,7 +1235,7 @@ check_chain(struct check *ck, const advfs5_cell_t *first, uint64_t *data,
 
 	memset(&a, 0, sizeof(a));
 	for (;;) {
-		if (advfs5_cell_access(&c) != ADVFS5_READ_WRITE &&
+		if (access_of(&c) != ADVFS5_READ_WRITE &&
 		    !ck->res->newer) {
 			ck->res->newer = true;
 			err(ck, "%s: it has something that is not known here",
@@ -1224,6 +1257,155 @@ check_chain(struct check *ck, const advfs5_cell_t *first, uint64_t *data,
 	if (a.open)
 		err(ck, "%s: the end of an attribute is missing", who);
 	return n;
+}
+
+/* ------------------------------------------------------------------ */
+/* The index of a folder                                              */
+/* ------------------------------------------------------------------ */
+
+/* The first cell of the folder without the record, which means nothing there */
+static void
+remove_index(struct check *ck, const advfs5_cell_t *was, uint64_t addr,
+    const advfs5_root_t *root)
+{
+	const uint8_t *from = (const uint8_t *)was;
+	advfs5_cell_t c = *was;
+	const size_t at = (size_t)((const uint8_t *)root - from) -
+	    sizeof(advfs5_cellrec_t);
+	const uint8_t *to = (const uint8_t *)&c;
+	size_t i, n;
+
+	advfs5_cellrec_remove(&c, (const void *)(to + at));
+	for (i = 0; i < sizeof(c); i += n) {
+		n = sizeof(c) - i < 16U ? sizeof(c) - i : 16U;
+		if (memcmp(to + i, from + i, n) != 0)
+			patch_cell(ck, addr, i, to + i, (uint32_t)n);
+	}
+}
+
+/*
+ * The index gets empty, and is marked as not kept up, so that the next pass can
+ * free its blocks and then make it again.  They still count as those of the
+ * folder now.  Without the mark in the header there must be no index at all.
+ */
+static void
+drop_index(struct check *ck, struct fileset *s, struct file *file,
+    const advfs5_cell_t *c, const advfs5_root_t *root, uint64_t blks,
+    uint64_t gone)
+{
+	const size_t at = (size_t)((const uint8_t *)root - (const uint8_t *)c);
+	const advfs5_root_t new = {
+		.type = ADVFS5_TREE_NAMES, .hash = ADVFS5_HASH_SIPHASH_2_4,
+		.state = ADVFS5_INDEX_OLD,
+	};
+
+	if (ADVFS_R64(ck->fs.vol[1]->h->ro_compat) & ADVFS5_RO_COMPAT_INDEX) {
+		patch_cell(ck, file->cell, at, &new, 16);
+		patch_cell(ck, file->cell, at + 16U, (const uint8_t *)&new +
+		    16U, sizeof(new) - 16U);
+	} else {
+		remove_index(ck, c, file->cell, root);
+	}
+	patch64(ck, file->cell, FIELD(blks), blks - gone);
+	file->gone = gone;
+	s->gone += gone;
+}
+
+/*
+ * The blocks of the index, and what can be wrong with it without a look at the
+ * names.  n blocks of the folder are known before, and *blks says how many it
+ * should have.  Returns how many the index has.  If its tree is damaged, that
+ * is the rest of *blks.
+ */
+static uint64_t
+see_index(struct check *ck, struct fileset *s, struct file *file,
+    const advfs5_cell_t *c, uint64_t n, uint64_t blks, const char *who)
+{
+	const advfs5_root_t *root = advfs5_cellrec_find(c, ADVFS5_CR_INDEX);
+	const bool may = ADVFS_R64(ck->fs.vol[1]->h->ro_compat) &
+	    ADVFS5_RO_COMPAT_INDEX;
+	const struct advfs5_folder_at x = {
+		.fileset = s->num, .file = ADVFS_R64(c->file),
+		.cell = file->cell, .reuse = ADVFS_R32(c->reuse),
+	};
+	advfs5_names_t ix;
+	uint64_t nblk;
+	uint32_t vd;
+	size_t i;
+	int rc;
+
+	if (root == NULL)
+		return 0;
+	rc = advfs5_fs_index(&ck->fs, c, root, &ix);
+	for (i = 0; i < ix.ntree; i++) {
+		vd = advfs5_addr_vd(ix.tree[i]);
+		mark(ck, vd, advfs5_addr_blk(ix.tree[i]), 1, who);
+		if (ck->trees[vd] != NULL && advfs5_addr_blk(ix.tree[i]) <
+		    ck->fs.vol[vd]->nblk)
+			ck->trees[vd][advfs5_addr_blk(ix.tree[i]) / ck->bits] =
+			    1;
+	}
+	nblk = ix.ntree;
+	if (rc == ADVFS_E_CORRUPT && blks > n + nblk)
+		nblk = blks - n;
+	if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT) {
+		(void)fine(ck, rc, who);
+	} else if (!may) {
+		fixable(ck, "%s: it has an index, but the header says that no "
+		    "folder has one", who);
+		ck->res->nindex++;
+		drop_index(ck, s, file, c, root, n + nblk, nblk);
+	} else if (rc == ADVFS_E_CORRUPT) {
+		fixable(ck, "%s: its index: %s", who, ck->fs.why);
+		ck->res->nindex++;
+		drop_index(ck, s, file, c, root, n + nblk, nblk);
+	} else if (root->state != ADVFS5_INDEX_GOOD) {
+		stale(ck, "%s: its index is not kept up any more", who);
+		if (nblk > 0) {
+			ck->res->nstale++;
+			drop_index(ck, s, file, c, root, n + nblk, nblk);
+		} else {
+			ck->res->nempty++;
+			if (ck->fix != NULL && !advfs5_fix_index(ck->fix, &x))
+				ck->rc = ADVFS_E_NOMEM;
+		}
+	} else if (ix.n != ADVFS_R64(root->count)) {
+		fixable(ck, "%s: its index has %zu names, and not %" PRIu64,
+		    who, ix.n, ADVFS_R64(root->count));
+		ck->res->nindex++;
+		drop_index(ck, s, file, c, root, n + nblk, nblk);
+	} else {
+		file->compare = file->nlink > 0;
+		file->index = nblk;
+	}
+	advfs5_names_free(&ix);
+	return nblk;
+}
+
+/* Does the index have the names in l, and no others? */
+static void
+compare_index(struct check *ck, struct fileset *s, struct file *file,
+    const advfs5_cell_t *c, advfs5_names_t *l, const char *who)
+{
+	const advfs5_root_t *root = advfs5_cellrec_find(c, ADVFS5_CR_INDEX);
+	const char *why;
+	advfs5_names_t ix;
+
+	/* Another kind of hash is for a later program */
+	if (root->hash != ADVFS5_HASH_SIPHASH_2_4)
+		return;
+	if (advfs5_fs_index(&ck->fs, c, root, &ix) != ADVFS_E_OK) {
+		(void)fine(ck, ADVFS_E_IO, who);	/* it was good before */
+		advfs5_names_free(&ix);
+		return;
+	}
+	why = advfs5_names_differ(&ix, l);
+	advfs5_names_free(&ix);
+	if (why == NULL)
+		return;
+	fixable(ck, "%s: its index: %s", who, why);
+	ck->res->nindex++;
+	drop_index(ck, s, file, c, root, file->blks, file->index);
 }
 
 /* Quotas are not files of anybody */
@@ -1294,12 +1476,13 @@ check_file(struct check *ck, struct fileset *s, uint64_t num, uint64_t addr)
 	if (file->type == ADVFS5_FT_LNK && map.n > 0 && ck->fs.seen != NULL)
 		ck->fs.seen->nother++;
 	n += check_chain(ck, &c, &data, who);
+	n += see_index(ck, s, file, &c, n, blks, who);
 	if (ok && blks != n) {
 		if (blks > n)
 			ck->is_short = true;
 		mend(ck, "%s: it has %" PRIu64 " blocks, and not %" PRIu64, who,
 		    n, blks);
-		patch64(ck, addr, FIELD(blks), n);
+		patch64(ck, addr, FIELD(blks), n - file->gone);
 		blks = n;
 	}
 	if (data > 0 && data != size) {
@@ -1721,7 +1904,9 @@ check_folder(struct check *ck, struct fileset *s, uint64_t num,
 	const advfs5_dirent_t *e;
 	enum advfs5_folder_state state;
 	struct advfs5_extent x;
+	const uint64_t nmend = ck->res->nmend, nerr = ck->res->nerr;
 	struct names l;
+	advfs5_names_t in;
 	struct place p;
 	advfs5_map_t map;
 	advfs5_cell_t c;
@@ -1732,6 +1917,7 @@ check_folder(struct check *ck, struct fileset *s, uint64_t num,
 	snprintf(who, sizeof(who), "folder %" PRIu64 " of fileset %" PRIu64,
 	    num, s->num);
 	memset(&l, 0, sizeof(l));
+	memset(&in, 0, sizeof(in));
 	/* Errors in both were reported with the file */
 	if (advfs5_fs_cell(&ck->fs, at_cell, &cell, &c) != ADVFS_E_OK)
 		return;
@@ -1772,14 +1958,28 @@ check_folder(struct check *ck, struct fileset *s, uint64_t num,
 			p.len = ADVFS_R16(e->len);
 			if (e->file == 0 || !check_name(ck, s, num, &p, e, who))
 				continue;
-			if (!name_add(&l, e, &p)) {
+			if (!name_add(&l, e, &p) || (s->file[num].compare &&
+			    !advfs5_names_add(&in, ck->fs.vol[1]->h->hash_seed,
+			    e, owner.pos))) {
 				ck->rc = ADVFS_E_NOMEM;
 				goto out;
 			}
 		}
 	}
 	names_check(ck, s, &l, who);
+	if (!s->file[num].compare || ck->res->nerr != nerr)
+		;
+	else if (ck->res->nmend == nmend)
+		compare_index(ck, s, &s->file[num], &c, &in, who);
+	else
+		/* No reader may use it with the repaired names.  The next pass
+		 * makes it again. */
+		patch_cell(ck, at_cell, (size_t)((const uint8_t *)
+		    advfs5_cellrec_find(&c, ADVFS5_CR_INDEX) -
+		    (const uint8_t *)&c) + offsetof(advfs5_root_t, state),
+		    &(uint8_t){ ADVFS5_INDEX_OLD }, 1);
 out:
+	advfs5_names_free(&in);
 	free(l.mem);
 	free(l.name);
 	advfs5_map_free(&map);
@@ -2466,6 +2666,7 @@ check_fileset(struct check *ck, uint64_t num, const advfs5_filenum_t *entry)
 	advfs5_map_t map;
 	advfs5_cell_t c;
 	char who[48];
+	bool wrong;
 
 	snprintf(who, sizeof(who), "fileset %" PRIu64, num);
 	memset(&s, 0, sizeof(s));
@@ -2495,14 +2696,17 @@ check_fileset(struct check *ck, uint64_t num, const advfs5_filenum_t *entry)
 		patch_cell(ck, ADVFS_R64(entry->cell), (size_t)((const uint8_t *)
 		    &rec->flags - (const uint8_t *)&c), &flags, sizeof(flags));
 	}
+	wrong = rec != NULL && (ADVFS_R64(rec->files) != s.count ||
+	    ADVFS_R64(rec->blks) != s.blks);
 	if (rec != NULL && !ck->res->missing && !ck->res->newer &&
-	    (ADVFS_R64(rec->files) != s.count ||
-	    ADVFS_R64(rec->blks) != s.blks)) {
-		mend(ck, "%s: it has %" PRIu64 " files with %" PRIu64
-		    " blocks, and not %" PRIu64 " with %" PRIu64, who, s.count,
-		    s.blks, ADVFS_R64(rec->files), ADVFS_R64(rec->blks));
+	    (wrong || s.gone > 0)) {
+		if (wrong)
+			mend(ck, "%s: it has %" PRIu64 " files with %" PRIu64
+			    " blocks, and not %" PRIu64 " with %" PRIu64, who,
+			    s.count, s.blks, ADVFS_R64(rec->files),
+			    ADVFS_R64(rec->blks));
 		sums[0] = ADVFS_W64(s.count);
-		sums[1] = ADVFS_W64(s.blks);
+		sums[1] = ADVFS_W64(s.blks - s.gone);
 		patch_cell(ck, ADVFS_R64(entry->cell), (size_t)((const uint8_t *)
 		    &rec->files - (const uint8_t *)&c), sums, sizeof(sums));
 	}
@@ -3574,7 +3778,7 @@ check_all(struct check *ck, uint8_t *fixed[])
 		if (ck->fix != NULL && ck->rc == ADVFS_E_OK &&
 		    ck->res->nerr == 0 && !ck->res->missing &&
 		    !ck->res->newer && ck->res->nfix - ck->res->nmend -
-		    ck->res->nuse +
+		    ck->res->nuse - ck->res->nindex +
 		    ck->res->nleak + ck->res->nold > 0 && fixed[vd] != NULL)
 			fix_space(ck, vd, &bitmap[vd], &sum[vd]);
 		advfs5_map_free(&bitmap[vd]);
@@ -3600,8 +3804,9 @@ check_log(struct check *ck)
 		ck->res->newer = true;
 	/* That is about the records, and a clean log has none */
 	if ((j->state != ADVFS5_LOG_OK || j->replay != ADVFS5_LOG_OK ||
-	    !advfs5_jrnl_clean(j)) && advfs5_hdr_access(ck->fs.vol[1]->h, true) ==
-	    ADVFS5_REFUSE && advfs5_hdr_access(ck->fs.vol[1]->h, false) !=
+	    !advfs5_jrnl_clean(j)) &&
+	    advfs5_hdrs_access(ck->fs.vol[1]->h, true) == ADVFS5_REFUSE &&
+	    advfs5_hdrs_access(ck->fs.vol[1]->h, false) !=
 	    ADVFS5_REFUSE) {
 		err(ck, "log: it has features that are not known here");
 		ck->res->newer = true;
@@ -3699,7 +3904,7 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 		vd = dev[i].vd;
 		/* Nothing that it can mean is checked here, so the volume is
 		 * not known to be clean, also if it could still be read */
-		if (advfs5_hdr_access(dev[i].h, false) != ADVFS5_READ_WRITE) {
+		if (advfs5_hdrs_access(dev[i].h, false) != ADVFS5_READ_WRITE) {
 			err(ck, "volume %u has features that are not known "
 			    "here", vd);
 			res->newer = true;

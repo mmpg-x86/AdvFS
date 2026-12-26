@@ -64,6 +64,8 @@ typedef struct advfs5_fix {
 	size_t		 npatch;
 	struct advfs5_fix_lost *lost;	/* not for advfs5_fix_write() */
 	size_t		 nlost;
+	struct advfs5_folder_at *index;	/* this neither */
+	size_t		 nindex;
 } advfs5_fix_t;
 
 /* Add one, whose block of size bytes is copied.  False if there is no memory. */
@@ -77,6 +79,7 @@ bool advfs5_fix_sum(advfs5_fix_t *fix, const advfs5_change_t *c, uint32_t size);
 bool advfs5_fix_block(advfs5_fix_t *fix, uint64_t addr, uint8_t *data,
     uint32_t size);
 bool advfs5_fix_lost(advfs5_fix_t *fix, const struct advfs5_fix_lost *l);
+bool advfs5_fix_index(advfs5_fix_t *fix, const struct advfs5_folder_at *x);
 
 /* Add one with up to 16 bytes at data.  In a block of a folder the size of the
  * largest free entry is made right, too, so all can be 0 there. */

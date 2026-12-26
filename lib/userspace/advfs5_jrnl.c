@@ -562,7 +562,7 @@ refuse(const advfs5_jrnl_t *j, bool lost)
 			return "a volume is larger than its device";
 	}
 	/* The others can have old marks after a power cut */
-	if (advfs5_hdr_access(j->vol[1]->h, true) != ADVFS5_READ_WRITE)
+	if (advfs5_hdrs_access(j->vol[1]->h, true) != ADVFS5_READ_WRITE)
 		return "the file system has features that are not known here";
 	if (j->vol[1]->sector > ADVFS_R32(j->vol[1]->h->align_size))
 		return "the drive has larger sectors than the log was made "

@@ -112,4 +112,10 @@ bool advfs5_hdrs_any(int fd, uint64_t size, advfs5_copy_t *c);
 /* One line for each place, and what is wrong with it */
 void advfs5_hdrs_print(const advfs5_hdrs_t *hs, FILE *out);
 
+/*
+ * What these tools can do with the volume, see advfs5_hdr_access().  They know
+ * the index of folders, which the module does not keep up yet.
+ */
+enum advfs5_access advfs5_hdrs_access(const advfs5_hdr_t *h, bool replay);
+
 #endif /* _ADVFS5_HDRS_H_ */

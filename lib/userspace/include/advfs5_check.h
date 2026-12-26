@@ -28,6 +28,14 @@ typedef struct advfs5_check_res {
 					 * a name */
 	uint64_t	 nuse;		/* those of nfix in the use of a user,
 					 * group or project in the quotas */
+	uint64_t	 nindex;	/* those of nfix in the indexes of
+					 * folders */
+	uint64_t	 nstale;	/* indexes that are not kept up any more
+					 * and have blocks, which is no error.
+					 * The first repair makes them empty,
+					 * so that their blocks are leaks. */
+	uint64_t	 nempty;	/* the same without blocks: they can be
+					 * made again */
 	uint64_t	 nleak;		/* areas in use that nothing owns */
 	uint64_t	 nold;		/* sums of the free space that are only
 					 * hints, and wrong */

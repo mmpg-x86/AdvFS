@@ -11,6 +11,7 @@
 #include "advfs5_folder.h"
 
 #include "advfs5_fix.h"
+#include "advfs5_fs.h"
 
 #define PATCHED	16U		/* blocks with patches in one commit */
 
@@ -112,6 +113,19 @@ advfs5_fix_lost(advfs5_fix_t *fix, const struct advfs5_fix_lost *l)
 }
 
 bool
+advfs5_fix_index(advfs5_fix_t *fix, const struct advfs5_folder_at *x)
+{
+	struct advfs5_folder_at *list = grow(fix->index, fix->nindex,
+	    sizeof(*list));
+
+	if (list == NULL)
+		return false;
+	fix->index = list;
+	list[fix->nindex++] = *x;
+	return true;
+}
+
+bool
 advfs5_fix_patch(advfs5_fix_t *fix, uint64_t addr, uint32_t off,
     const void *data, uint32_t len, uint32_t clear)
 {
@@ -149,6 +163,7 @@ advfs5_fix_free(advfs5_fix_t *fix)
 		free(fix->block[i].data);
 	free(fix->block);
 	free(fix->lost);
+	free(fix->index);
 	free(fix->cells);
 	free(fix->first);
 	free(fix->area);

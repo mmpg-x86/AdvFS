@@ -4168,10 +4168,14 @@ static const struct {
 	{ root_len,	1, "cat /folder/again", "hello" },
 };
 
-/* One file has all blocks that were free, so there is no place for the folder */
+/* One file has all blocks that were free but these, so there is no place for
+ * the folder */
+static uint32_t left;
+
 static void
 no_space(void)
 {
+	uint32_t keep_free = left;
 	const uint32_t bits = advfs5_group_blks(bs);
 	advfs5_cell_t *c, old;
 	advfs5_file_t *f;
@@ -4193,6 +4197,11 @@ no_space(void)
 		CHECK(i < 11U);
 		if (i == 11U)
 			return;
+		if (run > keep_free) {
+			run -= keep_free;
+			blk += keep_free;
+			keep_free = 0;
+		}
 		list[i].at = ADVFS_W64(advfs5_addr(1, blk));
 		n += run;
 		list[i + 1U].off = ADVFS_W64(n);
@@ -4317,6 +4326,459 @@ lost_names(void)
 		keep(mem, true);
 		good(__LINE__);
 	}
+	free(mem);
+	free(bad);
+}
+
+/* ------------------------------------------------------------------ */
+/* The index of a folder                                              */
+/* ------------------------------------------------------------------ */
+
+#define INDEX_FOLDER	4U	/* blocks of the folder, from B_FOLDER on */
+
+/* With enough names for an index with more than one leaf */
+static uint32_t
+many_names(void)
+{
+	const uint32_t n = 150U * (bs / 4096U);
+	char name[16];
+	uint32_t i;
+	uint8_t *p;
+
+	for (i = 1; i < INDEX_FOLDER; i++) {
+		p = init(ADVFS5_BLK_FOLDER, 1, F_FOLDER, REUSE, i);
+		advfs5_folder_init(p - sizeof(advfs5_blk_t), bs, 0, 0);
+		put(new + B_FOLDER + i, p);
+	}
+	set_bits(new + B_FOLDER + 1U, INDEX_FOLDER - 1U, true, 0);
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->size = ADVFS_W64((uint64_t)INDEX_FOLDER * bs);
+	    r->blks = ADVFS_W64((uint64_t)INDEX_FOLDER));
+	IN_CELL(C_FOLDER, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[1].off = ADVFS_W64((uint64_t)INDEX_FOLDER));
+	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
+	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) + INDEX_FOLDER - 1U));
+	for (i = 0; i < INDEX_FOLDER * n; i++) {
+		snprintf(name, sizeof(name), "n%05u", i);
+		add_name(new + B_FOLDER + i / n, name, F_TINY, REUSE,
+		    ADVFS5_FT_REG);
+	}
+	more_links(INDEX_FOLDER * n);
+	return INDEX_FOLDER * n + 1U;
+}
+
+/* A cell gets the record of an index that has to be made */
+static void
+no_index_yet(uint32_t n)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+	advfs5_root_t *r = rec(&c[n], ADVFS5_CR_INDEX, sizeof(*r));
+
+	((advfs5_cellrec_t *)(void *)r - 1)->unknown = ADVFS5_UNKNOWN_READ;
+	r->type = ADVFS5_TREE_NAMES;
+	r->hash = ADVFS5_HASH_SIPHASH_2_4;
+	r->state = ADVFS5_INDEX_OLD;
+	put(cells + 2U, c);
+}
+
+/* The names in the index of this cell, or -1 if there is none that counts */
+static int64_t
+in_index(uint32_t n)
+{
+	const advfs5_cell_t *c = get(cells + 2U);
+	const advfs5_root_t *r = advfs5_cellrec_find(&c[n], ADVFS5_CR_INDEX);
+
+	return r == NULL || r->state != ADVFS5_INDEX_GOOD ? -1 :
+	    (int64_t)ADVFS_R64(r->count);
+}
+
+/* The root, or its leaf number n - 1 */
+static uint64_t
+index_blk(uint32_t n)
+{
+	const advfs5_cell_t *c = get(cells + 2U);
+	const advfs5_root_t *r = advfs5_cellrec_find(&c[C_FOLDER],
+	    ADVFS5_CR_INDEX);
+	const uint64_t blk = advfs5_addr_blk(ADVFS_R64(r->root));
+	const advfs5_tree_t *t = get(blk);
+	const advfs5_extent_t *e = (const void *)(t + 1);
+
+	CHECK(r->height == 2 && ADVFS_R32(t->count) > 1U);
+	return n == 0 ? blk : advfs5_addr_blk(ADVFS_R64(e[n - 1U].at));
+}
+
+#define IN_ROOT(stmt)							\
+	IN_CELL(C_FOLDER, ADVFS5_CR_INDEX, advfs5_root_t, stmt)
+
+/* Change a block of the index: the head t and the entries e, of which there are
+ * n */
+#define IN_INDEX(b, stmt) do {						\
+	const uint64_t at_ = index_blk(b);				\
+	advfs5_tree_t *t = get(at_);					\
+	advfs5_extent_t *e = (void *)(t + 1);				\
+	const uint32_t n = ADVFS_R32(t->count);				\
+	CHECK(e != NULL && n > 1U);					\
+	stmt;								\
+	put(at_, t);							\
+} while (0)
+
+static void
+index_blk_no(void)
+{
+	IN_INDEX(1, e[n / 2U].at = ADVFS_W64((ADVFS_R64(e[n / 2U].at) + 1U) %
+	    INDEX_FOLDER));
+}
+
+static void
+index_far(void)
+{
+	IN_INDEX(1, e[0].at = ADVFS_W64(1000ULL));
+}
+
+static void
+index_gap(void)
+{
+	IN_INDEX(2, e[n - 1U].off |= ADVFS_W64(1ULL));
+}
+
+static void
+index_hash(void)
+{
+	IN_INDEX(1, e[n - 1U].off = ADVFS_W64(ADVFS_R64(e[n - 1U].off) +
+	    0x10000U));
+}
+
+static void
+index_less(void)
+{
+	IN_INDEX(1, memset(&e[n - 1U], 0, sizeof(*e));
+	    t->count = ADVFS_W32(n - 1U));
+	IN_ROOT(r->count = ADVFS_W64(ADVFS_R64(r->count) - 1U));
+}
+
+/* The leaves are not full, as each was made by a split */
+static void
+index_more(void)
+{
+	IN_INDEX(1, e[n].off = ADVFS_W64(ADVFS_R64(e[n - 1U].off) + 1U);
+	    e[n].at = e[n - 1U].at; t->count = ADVFS_W32(n + 1U));
+	IN_ROOT(r->count = ADVFS_W64(ADVFS_R64(r->count) + 1U));
+}
+
+static void
+index_order(void)
+{
+	IN_INDEX(1, e[1].off = e[0].off);
+}
+
+static void
+index_count(void)
+{
+	IN_ROOT(r->count = ADVFS_W64(ADVFS_R64(r->count) + 1U));
+}
+
+/* The leaves are the wrong way round */
+static void
+index_parent(void)
+{
+	IN_INDEX(0, const uint64_t a = e[0].at; e[0].at = e[1].at;
+	    e[1].at = a);
+}
+
+static void
+index_level(void)
+{
+	IN_ROOT(r->height = 1);
+}
+
+static void
+index_type(void)
+{
+	IN_INDEX(2, t->type = ADVFS_W16(ADVFS5_TREE_EXTENTS));
+}
+
+static void
+index_owner(void)
+{
+	advfs5_tree_t *t = get(index_blk(1));
+
+	((advfs5_blk_t *)(void *)t - 1)->file = ADVFS_W64((uint64_t)F_TREE);
+	put(index_blk(1), t);
+}
+
+static void
+index_root_bad(void)
+{
+	spoil(index_blk(0) * bs);
+}
+
+static void
+index_leaf_bad(void)
+{
+	spoil(index_blk(2) * bs);
+}
+
+/* Its blocks are free in the bitmap, too */
+static void
+index_free(void)
+{
+	set_bits(index_blk(1), 1, false, 0);
+	spoil(index_blk(0) * bs);
+}
+
+static void
+index_state(void)
+{
+	IN_ROOT(r->state = ADVFS5_INDEX_OLD);
+}
+
+static void
+name_gone(void)
+{
+	advfs5_folder_t *h = get(new + B_FOLDER);
+
+	entry(h, 4)->file = ADVFS_W64(99ULL);
+	put(new + B_FOLDER, h);
+}
+
+static const struct {
+	void		(*make)(void);
+	int		 rc;		/* of -n */
+	const char	*args;		/* what repairs it */
+	const char	*text;
+} indexes[] = {
+	{ index_blk_no, 4, "-p", "it does not lead to all names" },
+	{ index_far, 4, "-p", "it does not lead to all names" },
+	{ index_gap, 4, "-p", "names with the same hash have a gap" },
+	{ index_hash, 4, "-p", "it does not lead to all names" },
+	{ index_less, 4, "-p", "as many names as the folder" },
+	{ index_more, 4, "-p", "as many names as the folder" },
+	{ index_order, 4, "-p", "its index: volume 1, block " },
+	{ index_count, 4, "-p", " names, and not " },
+	{ index_parent, 4, "-p", "its index: volume 1, block " },
+	{ index_level, 4, "-p", "its index: volume 1, block " },
+	{ index_type, 4, "-p", "its index: volume 1, block " },
+	{ index_owner, 4, "-p", "its index: volume 1, block " },
+	{ index_root_bad, 4, "-p", "its index: volume 1, block " },
+	{ index_leaf_bad, 4, "-p", "its index: volume 1, block " },
+	{ index_free, 4, "-p", "its index: volume 1, block " },
+	{ index_state, 0, "-p", "its index is not kept up any more" },
+	{ name_gone, 4, "-y", "folder 19 of fileset 1: " },
+};
+
+/* The file that no_space() made is empty again */
+static void
+fill_gone(void)
+{
+	advfs5_cell_t *c = get(cells + 2U);
+	const advfs5_file_t *f = find(&c[C_ATTR], ADVFS5_CR_FILE);
+	const advfs5_extent_t *e = find(&c[C_ATTR], ADVFS5_CR_EXTENTS);
+	const uint64_t n = ADVFS_R64(f->blks);
+	uint32_t i;
+
+	for (i = 0; e[i].at != 0; i++)
+		set_bits(advfs5_addr_blk(ADVFS_R64(e[i].at)), (uint32_t)(
+		    ADVFS_R64(e[i + 1U].off) - ADVFS_R64(e[i].off)), false, 0);
+	c = get(cells + 2U);
+	memset(&c[C_ATTR], 0, sizeof(*c));
+	(void)file(&c[C_ATTR], F_ATTR, ADVFS5_FT_REG, 0);
+	put(cells + 2U, c);
+	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
+	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) - n));
+}
+
+/* The folder has so many names that its index needs more than one commit */
+static void
+large_index(void)
+{
+	const uint64_t at = new + 1000U;
+	const uint32_t blks = 100, n = 150;
+	char name[16];
+	uint32_t i;
+	uint8_t *p;
+
+	hdr.ro_compat = ADVFS_W64(ADVFS5_RO_COMPAT_INDEX);
+	put_hdrs(&hdr, true);
+	for (i = 1; i < blks; i++) {
+		p = init(ADVFS5_BLK_FOLDER, 1, F_FOLDER, REUSE, i);
+		advfs5_folder_init(p - sizeof(advfs5_blk_t), bs, 0, 0);
+		put(at + i, p);
+	}
+	put(at, get(new + B_FOLDER));
+	set_bits(new + B_FOLDER, 1, false, 0);
+	set_bits(at, blks, true, 0);
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t,
+	    r->size = ADVFS_W64((uint64_t)blks * bs);
+	    r->blks = ADVFS_W64((uint64_t)blks));
+	IN_CELL(C_FOLDER, ADVFS5_CR_EXTENTS, advfs5_extent_t,
+	    r[0].at = ADVFS_W64(advfs5_addr(1, at));
+	    r[1].off = ADVFS_W64((uint64_t)blks));
+	IN_CELL(C_FSET, ADVFS5_CR_FILESET, advfs5_fileset_t,
+	    r->blks = ADVFS_W64(ADVFS_R64(r->blks) + blks - 1U));
+	for (i = 0; i < blks * n; i++) {
+		snprintf(name, sizeof(name), "n%05u", i);
+		add_name(at + i / n, name, F_TINY, REUSE, ADVFS5_FT_REG);
+	}
+	more_links(blks * n);
+	no_index_yet(C_FOLDER);
+	left = 70;
+	no_space();
+	left = 0;
+	/* It has a part of the names first, whose blocks are free again then */
+	FSCK("-p", 1, "There is no space for the indexes of all large folders");
+	CHECK(strstr(out, "Freed ") != NULL && strstr(out, "made again") ==
+	    NULL);
+	CHECK(check() == ADVFS_E_OK && res.nerr + res.nfix + res.nleak +
+	    res.nold + res.nstale == 0 && res.nempty == 1U);
+	/* The large file goes */
+	fill_gone();
+	FSCK("-p", 1, "The indexes of 1 folders were made again.\n");
+	good(__LINE__);
+	CHECK(in_index(C_FOLDER) == (int64_t)blks * n + 1);
+	index_state();
+	FSCK("-p", 1, "The indexes of 1 folders were made again.\n");
+	good(__LINE__);
+	index_state();
+	mended = 0;
+	CHECK(lost_writes(__LINE__, "-p", NULL, "", -1) > 8U);
+}
+
+/* Each write is the last one, and then they are lost in part */
+static void
+index_power(void (*make)(void), const uint8_t *mem, int64_t names)
+{
+	char cmd[1024];
+	uint32_t k;
+	int rc;
+
+	for (k = 1; bs == 4096U && k < 400U; k++) {
+		keep((uint8_t *)(uintptr_t)mem, true);
+		if (make != NULL) {
+			FSCK("-p", 1, "made again");
+			make();
+		}
+		snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_WRITE=%u %s",
+		    FAULT_PATH, k, FSCK_PATH);
+		rc = run(cmd, "-p", "");
+		CHECK(rc == 99 || rc == 1);
+		CHECK(check() == ADVFS_E_OK && res.nerr == 0 &&
+		    res.nfix <= (make != NULL));
+		if (rc == 1)
+			break;
+		CHECK(run(FSCK_PATH, "-p", "") <= 1);
+		good(__LINE__);
+		CHECK(in_index(C_FOLDER) == names);
+	}
+	CHECK(bs != 4096U || (k > 10U && k < 400U));
+	keep((uint8_t *)(uintptr_t)mem, true);
+	if (make != NULL) {
+		FSCK("-p", 1, "made again");
+		make();
+	}
+	mended = make != NULL;
+	CHECK(lost_writes(__LINE__, "-p", NULL, "", -1) > 5U);
+	mended = 0;
+}
+
+static void
+folder_index(void)
+{
+	uint8_t *mem = calloc(1, (size_t)(64U + NEW_BLKS + 1U) * bs);
+	uint8_t *bad = calloc(1, (size_t)(64U + NEW_BLKS + 1U) * bs);
+	char text[64];
+	int64_t names;
+	uint32_t i;
+
+	CHECK(mem != NULL && bad != NULL);
+	if (mem == NULL || bad == NULL)
+		return;
+	hdr.ro_compat = ADVFS_W64(ADVFS5_RO_COMPAT_INDEX);
+	put_hdrs(&hdr, true);
+	names = many_names();
+	/* A large folder can be without one */
+	good(__LINE__);
+	no_index_yet(C_FOLDER);
+	keep(mem, false);
+	refused(__LINE__, "-n", 0, "[OLD]  file 19 of fileset 1: its index is "
+	    "not kept up any more", mem);
+	FSCK("-p", 1, "The indexes of 1 folders were made again.\n");
+	good(__LINE__);
+	CHECK(in_index(C_FOLDER) == names);
+	FSCK("-p", 0, "blocks in use\nCLEAN\n");
+	snprintf(text, sizeof(text), "\nIndex: %" PRId64 " names, 2 levels, ",
+	    names);
+	expect(__LINE__, run(ADVFSDB_PATH, "", "stat /folder"), 0, text);
+	expect(__LINE__, run(ADVFSDB_PATH, "", "tag /folder"), 0,
+	    "  record 12 (index of a folder), version 1, ");
+
+	for (i = 0; i < sizeof(indexes) / sizeof(indexes[0]); i++) {
+		keep(mem, true);
+		FSCK("-p", 1, "made again");
+		indexes[i].make();
+		keep(bad, false);
+		refused(__LINE__, "-n", indexes[i].rc, indexes[i].text, bad);
+		FSCK(indexes[i].args, 1, "The indexes of 1 folders were made "
+		    "again.\n");
+		CHECK(strstr(out, "CLEAN: repaired\n") != NULL);
+		good(__LINE__);
+		if (in_index(C_FOLDER) != names - (indexes[i].args[1] == 'y')) {
+			printf("FAIL: index %u: %" PRId64 " names\n", i,
+			    in_index(C_FOLDER));
+			nfail++;
+		}
+	}
+
+	/* The mark in the header is not there: no folder may have one */
+	for (i = 0; i < 2U; i++) {
+		keep(mem, true);
+		if (i == 1U)
+			FSCK("-p", 1, "made again");
+		hdr.ro_compat = 0;
+		put_hdrs(&hdr, true);
+		keep(bad, false);
+		refused(__LINE__, "-n", 4, "the header says that no folder has "
+		    "one", bad);
+		FSCK("-p", 1, "1 wrong indexes of folders were dropped.\n");
+		CHECK(strstr(out, "made again") == NULL);
+		good(__LINE__);
+		CHECK(advfs5_cellrec_find((const advfs5_cell_t *)get(cells +
+		    2U) + C_FOLDER, ADVFS5_CR_INDEX) == NULL);
+		hdr.ro_compat = ADVFS_W64(ADVFS5_RO_COMPAT_INDEX);
+		put_hdrs(&hdr, true);
+		good(__LINE__);
+	}
+
+	/* Another way to make the keys, which a later program knows */
+	keep(mem, true);
+	FSCK("-p", 1, "made again");
+	index_hash();
+	IN_ROOT(r->hash = 9);
+	keep(bad, false);
+	refused(__LINE__, "-p", 0, "blocks in use\nCLEAN\n", bad);
+
+	/* No space for it: the folder is without one */
+	keep(mem, true);
+	no_space();
+	keep(bad, false);
+	for (i = 0; i < 2U; i++) {
+		refused(__LINE__, "-p", 0, "There is no space for the indexes",
+		    bad);
+		CHECK(strstr(out, "\nCLEAN\n") != NULL);
+	}
+
+	/* The root folder gets a name in the same run */
+	keep(mem, true);
+	no_index_yet(C_ROOT);
+	FSCK("-p", 1, "The indexes of 2 folders were made again.\n");
+	good(__LINE__);
+	CHECK(in_index(C_ROOT) == 5);
+	no_way_in();
+	FSCK("-y", 1, "\nCLEAN: repaired\n");
+	good(__LINE__);
+	CHECK(in_index(C_ROOT) == 5 && in_index(C_FOLDER) == names);
+
+	index_power(NULL, mem, names);
+	index_power(index_leaf_bad, mem, names);
 	free(mem);
 	free(bad);
 }
@@ -5809,6 +6271,14 @@ main(void)
 		make_files();
 		lost_names();
 	}
+	for (i = 0; i < 3U; i++) {
+		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
+		make_files();
+		folder_index();
+	}
+	volume(4, 256U * MIB);
+	make_files();
+	large_index();
 	for (i = 0; i < 3U; i++) {
 		volume(kib[i], (uint64_t)kib[i] * 64U * MIB);
 		quotas();
