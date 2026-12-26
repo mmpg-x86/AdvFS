@@ -1,0 +1,505 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Version 5 for hours: in each round fsstress runs beside programs that know what they
+# wrote, with quotas, while volumes are added and removed, the filesystem is frozen
+# and memory is taken away. Then the power fails, or the filesystem is shut down or
+# unmounted. After that everything has to be there that was written before an fsync, and
+# fsck_advfs and v5check must find nothing. The disks are in memory and have a write
+# cache, which is lost when the power fails. The same volumes are used for many rounds.
+# For scripts/qemu-xfstests.sh, which runs it in a VM:
+#   QEMU_CPUS=8 QEMU_MEM=10000 scripts/qemu-xfstests.sh -t <seconds> <bzImage> <advfs.ko> \
+#       tests/vm/v5-long.sh
+# It ends 10 minutes before that time, or at the first problem, and then the volumes are in
+# the directory of the results.
+# kernel modules: null_blk
+set -u
+umount /mnt/test 2>/dev/null
+mkdir -p /mnt/test
+mount | grep -q /sys/kernel/config || mount -t configfs none /sys/kernel/config || {
+	modprobe configfs; mount -t configfs none /sys/kernel/config; }
+modprobe null_blk nr_devices=0 || exit 1
+cat > /tmp/long.py <<'P'
+import errno, fcntl, functools, os, random, re, shutil, signal, struct, subprocess, sys, time, traceback
+SECS, SEED = int(sys.argv[1]), int(sys.argv[2])
+M, CFG, LED = "/mnt/test", "/sys/kernel/config/nullb", "/tmp/ledger"
+FSSTRESS = "/xfstests/ltp/fsstress"
+NVOL, WRITERS = 4, 4
+rnd = random.Random(SEED)
+count = {}
+
+def out(*a):
+    print(f"[{time.monotonic():.0f}]", *a, flush=True)
+
+def tally(what):
+    count[what] = count.get(what, 0) + 1
+
+class Bad(Exception):
+    pass
+
+def run(*cmd, ok=(0,), quiet=True):
+    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if p.returncode not in ok:
+        raise Bad(f"{' '.join(cmd)}: exit {p.returncode}\n" +
+                  "\n".join((p.stdout + p.stderr).splitlines()[:40]))
+    return p.stdout
+
+# ---- disks with a write cache that is lost
+
+def put(path, v):
+    with open(path, "w") as f:
+        f.write(str(v))
+
+def power(i, on):
+    put(f"{CFG}/nullb{i}/power", int(on))
+
+def new_disk(i, mib):
+    d = f"{CFG}/nullb{i}"
+    if os.path.isdir(d):
+        power(i, 0)
+        os.rmdir(d)
+    os.mkdir(d)
+    for k, v in (("size", mib), ("blocksize", 4096), ("memory_backed", 1),
+                 ("cache_size", rnd.choice((8, 32, 128))), ("discard", 1),
+                 ("irqmode", 1), ("submit_queues", 4)):
+        put(f"{d}/{k}", v)
+    power(i, 1)
+
+DEV = {i: f"/dev/nullb{i}" for i in range(NVOL)}
+
+# ---- the filesystem
+
+QUOTA = "usrquota,grpquota,prjquota"
+
+def mount():
+    """All disks are given. Those that are no volume are not used."""
+    opts = f"experimental,{QUOTA},volumes=" + ":".join(DEV[i] for i in range(1, NVOL))
+    run("mount", "-t", "advfs", "-o", opts, DEV[0], M)
+
+def members():
+    line = next(l for l in open("/proc/mounts") if f" {M} " in l)
+    m = re.search(r"volumes=([^ ,]*)", line)
+    vols = [DEV[0]]
+    for m in re.finditer(r"volumes=([^ ,]*)", line):
+        vols += [d for d in m.group(1).replace("\\072", ":").split(":") if d]
+    return vols
+
+def umount():
+    for i in range(100):
+        p = subprocess.run(["umount", M], capture_output=True, text=True)
+        if p.returncode == 0:
+            return
+        time.sleep(0.2)
+    raise Bad("umount: " + p.stderr)
+
+def vol_ioctl(nr, path, vd):
+    fd = os.open(M, os.O_RDONLY)
+    try:
+        fcntl.ioctl(fd, 1 << 30 | 264 << 16 | ord("A") << 8 | nr,
+                    struct.pack("256sII", path.encode(), vd, 0))
+        return 0
+    except OSError as e:
+        return e.errno
+    finally:
+        os.close(fd)
+
+def check(vols, when):
+    run("/opt/advfs/fsck_advfs", "-n", "--strict", *vols)
+    if shutil.which("v5check"):
+        run("v5check", *vols)
+    tally("checks")
+
+# ---- programs that know what they wrote
+
+def pattern(me, name, ver, size):
+    head = f"{me}/{name}/{ver}/{size}|".encode()
+    return (head * (size // len(head) + 1))[:size]
+
+STOP = (errno.EIO, errno.EROFS, errno.ENODEV, errno.ENXIO, errno.ESHUTDOWN, errno.EUCLEAN)
+
+class Writer:
+    """Files are replaced, get longer, are changed in place, and go. For each there is a
+    line in the ledger before (A) and after (D) it is safe. Kind, name, version, size."""
+    def __init__(self, me):
+        self.me, self.top = me, f"{M}/w{me}"
+        self.log = f"{LED}/{me}"
+
+    def load(self):
+        done, tried = {}, {}
+        if os.path.exists(self.log):
+            for l in open(self.log):
+                if not l.endswith("\n"):
+                    break
+                what, name, ver, size = l.split()
+                e = (int(ver), int(size))
+                if what == "D":
+                    done[name] = e
+                    tried[name] = []
+                else:
+                    tried.setdefault(name, []).append(e)
+        return done, tried
+
+    def verify(self):
+        """version 0: there is no file"""
+        done, tried = self.load()
+        new = {}
+        for name in set(done) | set(tried):
+            allowed = [done.get(name, (0, 0))] + tried.get(name, [])
+            path = f"{self.top}/{name}"
+            try:
+                with open(path, "rb") as f:
+                    got = f.read()
+            except FileNotFoundError:
+                got = None
+            if name[0] == "b":
+                now = self.blocks(name, got, allowed)
+            elif name[0] == "a":
+                now = self.longer(name, got, allowed)
+            else:
+                now = next((a for a in allowed if (got is None if a[0] == 0 else
+                            got == pattern(self.me, name, *a))), None)
+            if now is None:
+                raise Bad(f"writer {self.me}: {name}: " +
+                          (f"{len(got)} bytes, {got[:60]}" if got is not None else "no file")
+                          + f", but it has to be one of {allowed}")
+            new[name] = now
+        there = set(os.listdir(self.top)) if os.path.isdir(self.top) else set()
+        for name in there - set(new):
+            if not name.endswith(".new"):
+                raise Bad(f"writer {self.me}: {name} was never written")
+            os.unlink(f"{self.top}/{name}")
+        with open(self.log, "w") as f:
+            for name, (ver, size) in sorted(new.items()):
+                f.write(f"D {name} {ver} {size}\n")
+        return len(new)
+
+    def longer(self, name, got, allowed):
+        """The file has a longer and longer piece of one pattern"""
+        if got is None:
+            return allowed[0] if allowed[0][0] == 0 else None
+        if len(got) < allowed[0][1] or got != self.stream(name, 0, len(got)):
+            return None
+        return (max(a[0] for a in allowed), len(got))
+
+    def stream(self, name, start, end):
+        unit = f"{self.me}/{name}/%012d|"
+        n = len(unit % 0)
+        first = start // n
+        b = "".join(unit % i for i in range(first, end // n + 1)).encode()
+        return b[start - first * n:end - first * n]
+
+    def blocks(self, name, got, allowed):
+        """Each 4 KiB have a version that was safe, or a later one"""
+        if got is None:
+            return allowed[0] if allowed[0][0] == 0 else None
+        if len(got) < allowed[0][1]:
+            return None
+        top = max(a[0] for a in allowed)
+        safe = self.safe(name, allowed[0][0])
+        for i in range(0, len(got), 4096):
+            v = int.from_bytes(got[i:i + 8], "little")
+            if v > top or got[i:i + 4096] != self.block(name, i, v) or (
+                    v < safe.get(i // 4096, min(1, allowed[0][0]))):
+                raise Bad(f"writer {self.me}: {name}: block at {i} has version {v}, "
+                          f"allowed are {allowed}")
+        if top > allowed[0][0]:
+            # Finish what was interrupted, so that it is safe from here on
+            fd = os.open(f"{self.top}/{name}", os.O_WRONLY)
+            for i in self.places(name, top):
+                os.pwrite(fd, self.block(name, i * 4096, top), i * 4096)
+            os.fsync(fd)
+            os.close(fd)
+        return (top, len(got))
+
+    def block(self, name, at, ver):
+        return ver.to_bytes(8, "little") + pattern(self.me, f"{name}@{at}", ver, 4088)
+
+    def safe(self, name, ver):
+        """The last versions up to ver that have written each block. The first has
+        written all."""
+        last = {}
+        for v in range(2, ver + 1):
+            last |= dict.fromkeys(self.places(name, v), v)
+        return last
+
+    @staticmethod
+    @functools.lru_cache(200000)
+    def places(name, ver):
+        r = random.Random(f"{name}{ver}")
+        return {r.randrange(256) for _ in range(r.randrange(1, 9))}
+
+    def work(self, end):
+        """Until end, or until the filesystem is gone"""
+        os.makedirs(self.top, exist_ok=True)
+        d = os.open(self.top, os.O_RDONLY)
+        os.fsync(d)
+        top = os.open(M, os.O_RDONLY)
+        os.fsync(top)
+        os.close(top)
+        done, _ = self.load()
+        r = random.Random(time.time_ns() ^ self.me)
+        log = open(self.log, "a", buffering=1)
+        steps = 0
+        while time.time() < end:
+            name = r.choice("rrrab") + str(r.randrange(15))
+            path = f"{self.top}/{name}"
+            ver, size = done.get(name, (0, 0))
+            new = (ver + 1, size)
+            serial = int(time.time_ns() // 1000)
+            if name[0] == "r" and ver and r.random() < 0.2:
+                log.write(f"A {name} 0 0\n")
+                os.unlink(path)
+                os.fsync(d)
+                new = (0, 0)
+            elif name[0] == "r":
+                new = (serial, r.choice((0, 100, 5000, 70000, 1000000)))
+                data = pattern(self.me, name, *new)
+                log.write(f"A {name} {new[0]} {new[1]}\n")
+                fd = os.open(path + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+                put_all(fd, data)
+                os.fsync(fd)
+                os.close(fd)
+                os.rename(path + ".new", path)
+                os.fsync(d)
+            elif name[0] == "a":
+                if size > 2 << 20:
+                    continue
+                new = (serial, size + r.randrange(1, 200000))
+                log.write(f"A {name} {new[0]} {new[1]}\n")
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+                put_all(fd, self.stream(name, size, new[1]))
+                os.fsync(fd) if r.random() < 0.5 else os.fdatasync(fd)
+                os.close(fd)
+                if not ver:
+                    os.fsync(d)
+            else:
+                new = (ver + 1, 1 << 20)
+                log.write(f"A {name} {new[0]} {new[1] if ver else 0}\n")
+                fd = os.open(path if ver else path + ".new", os.O_RDWR | os.O_CREAT)
+                for i in range(256) if not ver else self.places(name, new[0]):
+                    os.pwrite(fd, self.block(name, i * 4096, new[0]), i * 4096)
+                os.fdatasync(fd) if ver else os.fsync(fd)
+                os.close(fd)
+                if not ver:
+                    os.rename(path + ".new", path)
+                    os.fsync(d)
+            log.write(f"D {name} {new[0]} {new[1]}\n")
+            done[name] = new
+            steps += 1
+        return steps
+
+def put_all(fd, data):
+    data = memoryview(data)
+    while data:
+        data = data[os.write(fd, data[:262144]):]
+
+def child(f, *a):
+    pid = os.fork()
+    if pid:
+        return pid
+    code = 9
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        f(*a)
+        code = 0
+    except OSError as e:
+        # A full disk ends it for this round only
+        code = 0 if e.errno in STOP + (errno.ENOSPC, errno.EDQUOT) else 9
+        if code:
+            out(f"{f.__name__}: {e}")
+    except BaseException as e:
+        out(f"{f.__name__}: {type(e).__name__}: {e}")
+    os._exit(code)
+
+def writer(me, end):
+    Writer(me).work(end)
+
+def freezer(end, seed):
+    r = random.Random(seed)
+    while time.time() < end:
+        time.sleep(r.random() * 6)
+        if subprocess.run(["fsfreeze", "-f", M], capture_output=True).returncode == 0:
+            time.sleep(r.random() * 1.5)
+            subprocess.run(["fsfreeze", "-u", M], capture_output=True)
+
+def volumes(end, seed):
+    r = random.Random(seed)
+    here = {}
+    fine = (0, errno.ENOSPC, errno.EBUSY, errno.EINTR, errno.EINVAL,
+            errno.ENOENT) + STOP
+    while time.time() < end:
+        time.sleep(r.random() * 5)
+        try:
+            now = members()
+        except StopIteration:
+            return
+        spare = [d for d in DEV.values() if d not in now]
+        if spare and r.random() < 0.6:
+            got, what = vol_ioctl(1, r.choice(spare), 0), "add"
+        else:
+            got, what = vol_ioctl(2, "", r.randrange(2, 9)), "remove"
+        with open("/tmp/vols", "a") as f:
+            f.write(f"{what} {errno.errorcode.get(got, 'OK')}\n")
+        if got not in fine:
+            raise Bad(f"{what} a volume: {os.strerror(got)}")
+
+def others(end, seed):
+    r = random.Random(seed)
+    while time.time() < end:
+        time.sleep(r.random() * 2)
+        what = r.randrange(5)
+        if what == 0:
+            subprocess.run(["fstrim", M], capture_output=True)
+        elif what == 1:
+            subprocess.run(["sync", "-f", M], capture_output=True)
+        elif what == 2:
+            put("/proc/sys/vm/drop_caches", r.choice((1, 2, 3)))
+        elif what == 3:
+            subprocess.run(["repquota", "-ugP", M], capture_output=True)
+        else:
+            os.statvfs(M)
+
+# ---- one round
+
+BUGS = re.compile(r"BUG:|WARNING:|KASAN|UBSAN|possible circular|blocked for more|Oops|"
+                  r"general protection|does not own|run fsck|damaged")
+
+def kernel():
+    log = run("dmesg", "-c")
+    hits = [l for l in log.splitlines() if BUGS.search(l) and "or is not there" not in l]
+    if hits:
+        raise Bad("kernel: " + "\n".join(hits[:10]))
+
+def verify():
+    return sum(Writer(i).verify() for i in range(WRITERS))
+
+def fresh(n):
+    for i in range(NVOL):
+        new_disk(i, 2048 if i == 0 else 1024)
+    bs = rnd.choice((4, 4, 16, 64))
+    shutil.rmtree(LED, ignore_errors=True)
+    os.makedirs(LED)
+    run("/opt/advfs/mkfs_advfs", "-F", "-x", "v5", "-b", f"{bs}k", DEV[0])
+    out(f"round {n}: new filesystem, blocks of {bs} KiB")
+    mount()
+
+def round(n):
+    if used() > 0.4:
+        subprocess.run(["rm", "-rf", f"{M}/s"])
+        tally("full")
+    os.makedirs(f"{M}/s", exist_ok=True)
+    secs = rnd.uniform(3, 45)
+    end = time.time() + secs + 1
+    began = time.monotonic()
+    stress = subprocess.Popen([FSSTRESS, "-d", f"{M}/s", "-p", str(rnd.choice((2, 8, 24))),
+                               "-n", "10000000", "-s", str(rnd.randrange(1 << 30))],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+    kids = [child(writer, i, end) for i in range(WRITERS)]
+    kids += [child(f, end, rnd.random()) for f in (freezer, volumes, others)
+             if rnd.random() < 0.7]
+    fill, cut = rnd.choice((0.5, 0.5, 0.7, 1)), time.time() + secs
+    while time.time() < cut:
+        time.sleep(min(0.3, max(0, cut - time.time())))
+        if used() > fill:
+            os.killpg(stress.pid, signal.SIGSTOP)
+    how = rnd.choice(("power",) * 7 + ("down 0", "down 1", "down 2") + ("umount",) * 2)
+    if how == "power":
+        for i in range(NVOL):       # volume 1 has the log, and goes first
+            power(i, 0)
+    elif how != "umount":
+        fd = os.open(M, os.O_RDONLY)
+        try:
+            fcntl.ioctl(fd, 0x8004587D, struct.pack("I", int(how[-1])))
+        except OSError as e:
+            out(f"{how}: {e}")
+        os.close(fd)
+    tally(how)
+    # Nobody may be stuck in a freeze
+    bad = []
+    thaw = time.time()
+    try:
+        os.killpg(stress.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    left = set(kids)
+    while left or stress.poll() is None:
+        for k in list(left):
+            pid, st = os.waitpid(k, os.WNOHANG)
+            if pid:
+                left.discard(k)
+                if st:
+                    bad.append(f"a program ended with {st:#x}")
+        subprocess.run(["fsfreeze", "-u", M], capture_output=True)
+        if time.time() - thaw > 400:
+            raise Bad(f"stuck after {how}: {len(left)} programs, fsstress {stress.poll()}")
+        time.sleep(0.1)
+    subprocess.run(["pkill", "-9", "-x", "fsstress"])
+    while subprocess.run(["pgrep", "-x", "fsstress"], capture_output=True).returncode == 0:
+        time.sleep(0.1)
+        if time.time() - thaw > 500:
+            raise Bad(f"stuck after {how}: fsstress")
+    if bad:
+        raise Bad("; ".join(bad))
+    t = [time.monotonic()]
+    umount()
+    if how == "power":
+        for i in range(NVOL):
+            power(i, 1)
+    mount()
+    t.append(time.monotonic())
+    files = verify()
+    t.append(time.monotonic())
+    vols = members()
+    umount()
+    check(vols, how)
+    t.append(time.monotonic())
+    kernel()
+    mount()
+    out(f"round {n}: {secs:.0f} s, {how}, {len(vols)} volumes, {files} files are right, "
+        f"{t[0] - began:.0f} s until all had ended, then mount, read, check: " +
+        ", ".join(f"{b - a:.1f}" for a, b in zip(t, t[1:])))
+
+def used():
+    s = os.statvfs(M)
+    return 1 - s.f_bavail / s.f_blocks
+
+def save(why):
+    out("FAIL:", why)
+    log = subprocess.run(["dmesg"], capture_output=True, text=True, errors="replace").stdout
+    open("/out/long-dmesg.txt", "w").write(log)
+    subprocess.run(f"cp -r {LED} /out/long-ledger", shell=True)
+    subprocess.run(["umount", M], capture_output=True)
+    for i in range(NVOL):
+        try:
+            power(i, 1)
+        except OSError:
+            pass
+        subprocess.run(f"dd if={DEV[i]} bs=1M iflag=direct status=none | "
+                       f"xz -T4 -1 > /out/long-{i}.img.xz", shell=True)
+
+n = 0
+try:
+    subprocess.run(["dmesg", "-c"], capture_output=True)
+    stop = time.time() + SECS
+    while time.time() < stop:
+        if n % 25 == 0:
+            if n:
+                umount()
+            fresh(n)
+        n += 1
+        round(n)
+except Exception as e:
+    if not isinstance(e, Bad):
+        traceback.print_exc()
+    save(e)
+    sys.exit(1)
+finally:
+    if os.path.exists("/tmp/vols"):
+        for l in open("/tmp/vols"):
+            tally(l.strip())
+    out(f"{n} rounds:", ", ".join(f"{k} {v}" for k, v in sorted(count.items())))
+P
+SEED=$RANDOM
+echo "seed $SEED"
+python3 /tmp/long.py $(($(cat /out/limit) - 600)) $SEED | tee /out/long.txt
+[ "${PIPESTATUS[0]}" = 0 ]
