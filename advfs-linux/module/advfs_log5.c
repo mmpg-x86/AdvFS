@@ -353,6 +353,15 @@ static int log5_wait_unlocked(struct advfs_log5 *l, uint64_t seq)
 	return log5_failed(l) ? -EIO : 0;
 }
 
+/* Until another segment may be written. The open batch can be another one then. */
+static int log5_wait_flight(struct advfs_log5 *l)
+{
+	log5_poll(l);
+	while (!advfs5_run_may_write(&l->run) && !log5_failed(l))
+		log5_wait_unlocked(l, l->run.durable_seq + 1);
+	return log5_failed(l) ? -EIO : 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* The batch                                                          */
 /* ------------------------------------------------------------------ */
@@ -507,7 +516,8 @@ static void log5_batch_work(struct work_struct *work)
 	    struct advfs_log5, batch_work);
 
 	mutex_lock(&l->lock);
-	log5_write_batch(l);
+	if (!log5_wait_flight(l))
+		log5_write_batch(l);
 	mutex_unlock(&l->lock);
 }
 
@@ -851,7 +861,10 @@ static int log5_batch_begin(struct advfs_log5 *l, uint32_t nr)
 			if (advfs5_log_pages(&l->run.geo, sizeof(advfs5_seg_t) +
 			    l->batch_len + len) <= log5_batch_pages(l))
 				return 0;
-			log5_write_batch(l);
+			if (advfs5_run_may_write(&l->run))
+				log5_write_batch(l);
+			else
+				log5_wait_flight(l);
 			continue;
 		}
 		if (advfs5_run_room(&l->run))
@@ -1012,14 +1025,21 @@ int advfs_log5_force(struct advfs_log5 *l)
 {
 	uint64_t seq;
 	bool open;
-	int err;
+	int err = 0;
 
 	if (l->read_only)
 		return 0;
 	mutex_lock(&l->lock);
 	open = l->open;
-	err = log5_write_batch(l);
-	seq = l->run.next_seq - 1;
+	/* The segment of the open batch, or the last one. While it waits for its
+	 * turn others can still add to the batch, and share the segment. One of
+	 * them can also write it. */
+	seq = open ? l->run.next_seq : l->run.next_seq - 1;
+	while (!err && l->run.next_seq <= seq) {
+		err = log5_wait_flight(l);
+		if (!err && l->run.next_seq <= seq)
+			err = log5_write_batch(l);
+	}
 	if (!err)
 		err = log5_wait_unlocked(l, seq);
 	/* All segments before it count too, not only the last one */
