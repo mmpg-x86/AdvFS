@@ -285,6 +285,8 @@ static int index_change(struct v5_txn *t, struct v5_rec *dir,
 	} else {
 		uint64_t hash = advfs_v5_index_hash(dir->inode, name);
 
+		if (!made)
+			advfs_v5_txn_indexed(t, dir->inode);
 		if (add ? advfs_v5_names_add(m, hash, blk) :
 		    advfs_v5_names_remove(m, hash, blk)) {
 			if (advfs_v5_txn_err(t) == -EUCLEAN) {

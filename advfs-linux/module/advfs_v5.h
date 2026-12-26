@@ -423,6 +423,7 @@ bool advfs_v5_names_made(const struct v5_txn *t, const struct v5_map *map);
 int advfs_v5_txn_map_forget(struct txn_map *m);
 /* If it ends with -EUCLEAN, advfs_v5_run() tries once more */
 void advfs_v5_txn_again(struct v5_txn *t);
+void advfs_v5_txn_indexed(struct v5_txn *t, struct inode *dir);
 int advfs_v5_map_move_tree(struct txn_map *m, uint32_t vd, uint64_t *pos,
     bool *moved);
 int advfs_v5_txn_move_blk(struct v5_txn *t, uint64_t from, uint64_t to,

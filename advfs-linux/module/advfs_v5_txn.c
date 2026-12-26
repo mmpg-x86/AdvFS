@@ -69,6 +69,8 @@ struct v5_txn {
 	int64_t			vol_free[ADVFS5_MAX_VD + 1];
 	bool			keep;		/* the reserve */
 	bool			again;		/* after -EUCLEAN */
+	struct inode		*indexed;	/* this folder can do without
+						 * its index */
 	bool			limits;		/* of quotas matter */
 	uint8_t			*scratch;
 
@@ -145,6 +147,15 @@ static bool txn_full(struct v5_txn *t)
 {
 	if (t->nr < TXN_BLKS - 1)
 		return false;
+	if (t->indexed) {
+		/* Splits up to the root on a volume whose last free blocks are far
+		 * from each other. Without the index there is room for all else. */
+		advfs_v5_index_wrong(t->indexed,
+		    "a change of the index needs too many blocks");
+		advfs_v5_txn_again(t);
+		advfs_v5_txn_fail(t, -EUCLEAN);
+		return true;
+	}
 	/* The callers divide their work, so this is a bug, but a harmless one */
 	WARN_ONCE(1, "a transaction needs more than %u blocks", TXN_BLKS);
 	advfs_v5_txn_fail(t, -EIO);
@@ -1686,6 +1697,13 @@ bool advfs_v5_names_made(const struct v5_txn *t, const struct v5_map *map)
 	return false;
 }
 
+/* The index of this folder on the disk changes, and it can be given up if that needs
+ * too much */
+void advfs_v5_txn_indexed(struct v5_txn *t, struct inode *dir)
+{
+	t->indexed = dir;
+}
+
 /* After an error of an index that will not be used next time */
 void advfs_v5_txn_again(struct v5_txn *t)
 {
@@ -1841,6 +1859,7 @@ static struct v5_txn *txn_begin(struct super_block *sb)
 	t->grow_cells = 0;
 	memset(t->vol_free, 0, (V5_SB(sb)->sbi.max_vd_index + 1) *
 	    sizeof(t->vol_free[0]));
+	t->indexed = NULL;
 	t->grow_dir = NULL;
 	t->grow_quota = NULL;
 	t->size = NULL;
