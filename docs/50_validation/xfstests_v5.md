@@ -37,7 +37,9 @@ ten minutes without debug options, and some hours with KASAN, where 558 needs `-
 | generic/751 | 64 KiB | Fails with 3 GiB of memory and passes with 8 GiB. A block needs 16 pages in a row in memory. If the kernel finds none, the write fails with ENOMEM, and the kernel log has "page allocation failure". That still happens with 8 GiB, but the test does not look at it. XFS with blocks of 64 KiB does the same under this load. |
 | generic/558 | 4 KiB, KASAN | Passes with a longer limit, after 70 minutes (`m/v5-memory` 26eef226). It makes 1.8 million files in one folder and removes them, which takes two and a half minutes without debug options. The kernel says that processes waited for more than a minute. |
 
-With blocks of 64 KiB a computer should have at least 4 GiB of memory; XFS with blocks of that size has the same limit.
+With blocks of 64 KiB, use at least 4 GiB of memory. Even with more, a write can fail with
+"no memory" when memory is fragmented, as on XFS with blocks of that size. Blocks of 4 KiB
+do not have this problem.
 
 ## Tests that are not run
 
