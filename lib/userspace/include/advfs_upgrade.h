@@ -58,6 +58,10 @@ typedef struct advfs_upgrade_plan {
 					 * header, in the order in which they
 					 * are made */
 	uint64_t	 nsum;
+	uint8_t		*old;		/* a bit for each block that version 4
+					 * uses */
+	uint8_t		 anchor[2][ADVFS_UPGRADE_BLK];	/* of the log: its
+					 * first and its last block */
 } advfs_upgrade_plan_t;
 
 /*

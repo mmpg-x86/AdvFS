@@ -888,12 +888,19 @@ make_log(struct plan *p)
 		.blk_size = ADVFS_UPGRADE_BLK, .blk_bits = 12,
 		.nblk = p->b.nblk, .sink = &sink,
 	};
+	const uint64_t first = ADVFS_R64(p->b.h.log_blk);
+	const uint64_t last = first + ADVFS_R64(p->b.h.log_blk_cnt) - 1U;
 	uint32_t i;
 	int rc;
 
 	if (l == NULL)
 		return ADVFS_E_NOMEM;
 	rc = advfs5_jrnl_format(&v);
+	/* The units of the log are blocks here, so these are the anchors */
+	for (i = 0; i < l->n && rc == ADVFS_E_OK && p->sum != NULL; i++)
+		if (l->blk[i] == first || l->blk[i] == last)
+			memcpy(p->sum->anchor[l->blk[i] == last], l->data[i],
+			    sizeof(p->sum->anchor[0]));
 	for (i = 0; i < l->n && rc == ADVFS_E_OK; i++)
 		rc = p->want != NULL ? put_planned(p, l->blk[i], l->data[i]) :
 		    put_sum(p, l->blk[i], l->data[i]);
@@ -1101,6 +1108,8 @@ advfs_upgrade_plan(advfs_dom_t *dom, uint64_t log_size, bool index,
 		plan->enough = p.b.over == 0 && plan->longest == 0;
 		plan->blk = p.b.made;
 		p.b.made = NULL;
+		plan->old = p.b.taken;
+		p.b.taken = NULL;
 		say_space(plan, out);
 		if (plan->enough && advfs5_hdr_check(&plan->h,
 		    ADVFS5_HDR_POS) != ADVFS5_HDR_OK)
@@ -1131,6 +1140,7 @@ void
 advfs_upgrade_plan_free(advfs_upgrade_plan_t *plan)
 {
 	free(plan->blk);
+	free(plan->old);
 	free(plan->sum);
 	memset(plan, 0, sizeof(*plan));
 }
