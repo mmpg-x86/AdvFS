@@ -569,6 +569,46 @@ static long v5_ioctl_volume(struct file *file, unsigned int cmd,
 	return err;
 }
 
+/* Does not wait for a volume that is added or removed meanwhile */
+static long v5_ioctl_volume_stat(struct super_block *sb,
+    struct advfs_volume_stat __user *arg)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct advfs_volume_stat *s;
+	const struct v5_vol *vol = NULL;
+	uint32_t vd;
+	int idx, err = 0;
+
+	BUILD_BUG_ON(ADVFS_VOLUME_IN_USE != ADVFS5_VOL_IN_USE ||
+	    ADVFS_VOLUME_ADDING != ADVFS5_VOL_ADDING ||
+	    ADVFS_VOLUME_REMOVING != ADVFS5_VOL_REMOVING);
+	if (get_user(vd, &arg->vd_index))
+		return -EFAULT;
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	idx = srcu_read_lock(&vs->vol_srcu);
+	for (vd = max(vd, 1U); vd <= ADVFS5_MAX_VD && !vol; vd++)
+		vol = advfs_v5_vol(vs, vd);
+	if (vol) {
+		s->vd_index = vol->vd;
+		s->state = READ_ONCE(vol->state);
+		s->size = vol->nblk << vs->blk_bits;
+		s->free = (uint64_t)max(atomic64_read(&vol->free), 0) <<
+		    vs->blk_bits;
+		s->member = vol->member;
+		if (vol->file)
+			strscpy(s->path, vol->path);
+	}
+	srcu_read_unlock(&vs->vol_srcu, idx);
+	if (!vol)
+		err = -ENOENT;
+	else if (copy_to_user(arg, s, sizeof(*s)))
+		err = -EFAULT;
+	kfree(s);
+	return err;
+}
+
 long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct mutex *vols_lock = &V5_SB(file_inode(file)->i_sb)->vols_lock;
@@ -594,6 +634,9 @@ long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EPERM;
 		return v5_ioctl_volume(file, cmd,
 		    (struct advfs_volume_info __user *)arg);
+	case ADVFS_IOC_VOLUME_STAT:
+		return v5_ioctl_volume_stat(file_inode(file)->i_sb,
+		    (struct advfs_volume_stat __user *)arg);
 	case ADVFS_IOC_GOINGDOWN:
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
