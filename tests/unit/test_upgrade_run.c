@@ -12,6 +12,7 @@
  * version 5.
  */
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -30,6 +31,7 @@
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
 #include "advfs_upgrade.h"
+#include "advfs_upgrade_end.h"
 #include "advfs_upgrade_run.h"
 #include "advfs_upgrade_undo.h"
 
@@ -241,7 +243,7 @@ struct cut {
 	uint64_t	 nblk;
 	size_t		 at;		/* the write that decides */
 	FILE		*log;
-	uint32_t	 n4, n5, nagain;
+	uint32_t	 n4, n5, nagain, nstop;
 };
 
 static void
@@ -298,6 +300,80 @@ old_same(const struct cut *c)
 	return true;
 }
 
+/* Finish the upgrade.  Only the first stop - 1 writes work, 0: all do. */
+static int
+end_it(const char *path, size_t stop)
+{
+	const struct rec keep = rec;
+	advfs5_dev_t v;
+	int rc;
+
+	rc = advfs5_vol_open(&v, path, true);
+	if (rc == ADVFS_E_OK) {
+		memset(&rec, 0, sizeof(rec));
+		rec.fd = v.fd;
+		rec.stop = stop;
+		v.sink = &sink;
+		rc = advfs_upgrade_end(&v, 1, 0);
+		/* Neither the header nor the log */
+		while (rec.n > 0) {
+			rec.n--;
+			CHECK(rec.w[rec.n].pos >= ADVFS5_HDR_POS + SECTOR);
+			CHECK(rec.w[rec.n].len <= ADVFS_PGSZ);
+			free(rec.w[rec.n].is);
+			free(rec.w[rec.n].was);
+		}
+		free(rec.w);
+	}
+	rec = keep;
+	advfs5_vol_close(&v);
+	return rc;
+}
+
+static bool
+left(const char *path)
+{
+	advfs5_dev_t v;
+	bool res;
+
+	CHECK(advfs5_vol_open(&v, path, false) == ADVFS_E_OK);
+	res = advfs_upgrade_left(&v);
+	/* It is the last thing that goes */
+	if (!res) {
+		uint8_t buf[ADVFS_PGSZ];
+		uint32_t i, sum = 0;
+
+		CHECK(advfs5_hdrs_same(&v.hdrs));
+		CHECK(pread(v.fd, buf, sizeof(buf), (off_t)ADVFS_UPGRADE_FIRST *
+		    ADVFS_PGSZ) == (ssize_t)sizeof(buf));
+		for (i = 0; i < sizeof(buf); i++)
+			sum |= buf[i];
+		CHECK(sum == 0);
+	}
+	advfs5_vol_close(&v);
+	return res;
+}
+
+static void
+finish(struct cut *c)
+{
+	size_t i;
+
+	if (!left(c->path))
+		return;
+	for (i = 1; i < 5U; i++)
+		if (left(c->path) && pick(2)) {
+			CHECK(end_it(c->path, i) != ADVFS_E_OK ||
+			    !left(c->path));
+			CHECK(good5(c->path, &c->old, c->log));
+			c->nstop++;
+		}
+	if (left(c->path))
+		CHECK(end_it(c->path, 0) == ADVFS_E_OK);
+	CHECK(!left(c->path));
+	CHECK(good5(c->path, &c->old, c->log));
+}
+
 static void
 look(struct cut *c, size_t n, enum mode mode)
 {
@@ -313,6 +389,7 @@ look(struct cut *c, size_t n, enum mode mode)
 		c->n5++;
 		CHECK(n > c->at);
 		CHECK(good5(c->path, &c->old, c->log));
+		finish(c);
 	} else {
 		c->n4++;
 		CHECK(kind == ADVFS5_KIND_NO);
@@ -394,6 +471,7 @@ test_cuts(const char *image, uint32_t tries, FILE *log)
 	CHECK(upgrade(c.path, undo, &sink, log, &state) == ADVFS_E_OK);
 	CHECK(state == ADVFS_UPGRADE_DONE);
 	CHECK(good5(c.path, &c.old, log));
+	CHECK(!left(c.path));
 	CHECK(advfs_undo_read(&u, undo) == ADVFS_E_OK);
 	CHECK(u.n > 0);
 	memcpy(&h, u.head.hdr, sizeof(h));
@@ -430,7 +508,7 @@ test_cuts(const char *image, uint32_t tries, FILE *log)
 				look(&c, n, m);
 			}
 		}
-		CHECK(c.n4 > 0 && c.n5 > 0 && c.nagain > 0);
+		CHECK(c.n4 > 0 && c.n5 > 0 && c.nagain > 0 && c.nstop > 0);
 	}
 	printf("%s: %zu writes, %u states of version 4 and %u of version 5, "
 	    "%u upgraded again\n", image, rec.n, c.n4, c.n5, c.nagain);
@@ -439,6 +517,157 @@ test_cuts(const char *image, uint32_t tries, FILE *log)
 	(void)unlink(c.path);
 	advfs_dom_close(&c.old);
 	advfs_upgrade_plan_free(&plan);
+}
+
+/* ------------------------------------------------------------------ */
+/* The program                                                        */
+/* ------------------------------------------------------------------ */
+
+static char out[8192];
+
+static int
+prog(const char *cmdline, const char *path)
+{
+	char cmd[512];
+	size_t n;
+	FILE *fp;
+	int st;
+
+	snprintf(cmd, sizeof(cmd), "%s %s 2>&1", cmdline, path);
+	fp = popen(cmd, "r");
+	if (fp == NULL)
+		return -1;
+	n = fread(out, 1, sizeof(out) - 1U, fp);
+	out[n] = '\0';
+	st = pclose(fp);
+	return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* The block of the header, and the first one of the metadata of version 4 */
+static void
+get_pages(const char *path, uint8_t page[2][ADVFS_PGSZ])
+{
+	const int fd = open(path, O_RDONLY);
+
+	CHECK(pread(fd, page[0], ADVFS_PGSZ, ADVFS5_HDR_POS) == ADVFS_PGSZ);
+	CHECK(pread(fd, page[1], ADVFS_PGSZ, (off_t)ADVFS_UPGRADE_FIRST *
+	    ADVFS_PGSZ) == ADVFS_PGSZ);
+	close(fd);
+}
+
+/* What fsck_advfs says if the upgrade is not finished, and does */
+static void
+check_program(const char *path, bool clears)
+{
+	uint8_t a[2][ADVFS_PGSZ], b[2][ADVFS_PGSZ];
+
+	get_pages(path, a);
+	CHECK(prog(FSCK_PATH " -n", path) == 4);
+	CHECK(strstr(out, "NOT CLEAN: the upgrade to version 5 has not") !=
+	    NULL);
+	get_pages(path, b);
+	CHECK(memcmp(a, b, sizeof(a)) == 0);
+	CHECK(prog(FSCK_PATH " -p", path) == 1);
+	CHECK(strstr(out, "the upgrade to version 5 was finished") != NULL);
+	get_pages(path, b);
+	/* Only the identifier goes */
+	memset(a[0] + MSFS_MAGIC_OFFSET, 0, 4);
+	if (clears)
+		memset(a[1], 0, ADVFS_PGSZ);
+	CHECK(memcmp(a, b, sizeof(a)) == 0);
+	CHECK(prog(FSCK_PATH " -n", path) == 0);
+	CHECK(strstr(out, "upgrade") == NULL);
+	CHECK(prog(FSCK_PATH " -p", path) == 0);
+}
+
+static void
+test_program(const char *image, FILE *log)
+{
+	const uint32_t id = ADVFS_W32(MSFS_MAGIC);
+	enum advfs_upgrade_state state;
+	const struct wr *w;
+	char path[64];
+	uint32_t k;
+	int fd;
+
+	name = "fsck_advfs";
+	/* k writes after that of the header are lost */
+	for (k = 4; k > 0; k--) {
+		copy_of(image, path, sizeof(path));
+		rec_free();
+		CHECK(upgrade(path, NULL, &sink, log, &state) == ADVFS_E_OK);
+		if (state != ADVFS_UPGRADE_DONE)
+			return;
+		fd = open(path, O_RDWR);
+		for (w = rec.w + rec.n - 1U; w >= rec.w + rec.n - k; w--)
+			put(fd, w->pos, w->was, w->len);
+		close(fd);
+		check_program(path, true);
+		(void)unlink(path);
+	}
+	rec_free();
+
+	/* A volume that never had version 4 has something at the place of the
+	 * old metadata, which stays */
+	copy_of("/dev/null", path, sizeof(path));
+	CHECK(truncate(path, 64 << 20) == 0);
+	CHECK(prog(MKFS_PATH " -F -x v5", path) == 0);
+	fd = open(path, O_RDWR);
+	put(fd, ADVFS5_HDR_POS + MSFS_MAGIC_OFFSET, &id, sizeof(id));
+	close(fd);
+	check_program(path, false);
+	(void)unlink(path);
+}
+
+/* An upgrade that must not be finished, or not all of it */
+static void
+test_doubt(const char *image, FILE *log)
+{
+	uint8_t a[2][ADVFS_PGSZ], b[2][ADVFS_PGSZ];
+	enum advfs_upgrade_state state;
+	advfs5_hdr_t h;
+	const struct wr *w;
+	char path[64];
+	uint32_t i;
+	int fd;
+
+	name = "an upgrade in doubt";
+	for (i = 0; i < 3U; i++) {
+		copy_of(image, path, sizeof(path));
+		rec_free();
+		CHECK(upgrade(path, NULL, &sink, log, &state) == ADVFS_E_OK);
+		if (state != ADVFS_UPGRADE_DONE)
+			return;
+		fd = open(path, O_RDWR);
+		for (w = rec.w + rec.n - 1U; w >= rec.w + rec.n - 4U; w--)
+			put(fd, w->pos, w->was, w->len);
+		if (i < 2U) {
+			/* A feature that is not known here: nothing at all */
+			memcpy(&h, rec.w[rec.n - 5U].is, sizeof(h));
+			if (i == 0)
+				h.ro_compat |= ADVFS_W64(1ULL << 63);
+			else
+				h.incompat |= ADVFS_W64(1ULL << 63);
+			advfs5_hdr_seal(&h);
+			put(fd, ADVFS5_HDR_POS, &h, sizeof(h));
+		} else {
+			/* An error: what is left of version 4 stays, as the
+			 * bitmap can be wrong */
+			for (w = rec.w; w->len != ADVFS_UPGRADE_BLK ||
+			    w->is[0] == 0; w++)
+				;
+			flip(fd, w->pos + 100U);
+		}
+		close(fd);
+		get_pages(path, a);
+		CHECK((end_it(path, 0) == ADVFS_E_OK) == (i == 2U));
+		get_pages(path, b);
+		if (i == 2U)
+			memset(a[0] + MSFS_MAGIC_OFFSET, 0, 4);
+		CHECK(memcmp(a, b, sizeof(a)) == 0);
+		(void)unlink(path);
+	}
+	rec_free();
 }
 
 /* ------------------------------------------------------------------ */
@@ -605,8 +834,11 @@ main(int argc, char **argv)
 		test_cuts(argv[i], tries, log);
 	for (i = 0; i < 2 && optind == argc; i++)
 		test_cuts(usual[i], tries, log);
-	if (optind == argc)
+	if (optind == argc) {
 		test_errors(usual[0], log);
+		test_program(usual[0], log);
+		test_doubt(usual[0], log);
+	}
 	printf("test_upgrade_run: %d failed\n", nfail);
 	return nfail != 0;
 }

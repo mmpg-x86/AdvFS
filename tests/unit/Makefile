@@ -196,7 +196,9 @@ test_upgrade_plan: test_upgrade_plan.c upgrade_build.h $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_upgrade_plan.c $(LIBU) $(LIBA)
 
 test_upgrade_run: test_upgrade_run.c $(LIBA) $(LIBU)
-	$(CC) $(CFLAGS) -o $@ test_upgrade_run.c $(LIBU) $(LIBA)
+	$(CC) $(CFLAGS) -DFSCK_PATH='"$(FSCK_PATH)"' \
+	    -DMKFS_PATH='"$(MKFS_PATH)"' -o $@ test_upgrade_run.c \
+	    $(LIBU) $(LIBA)
 
 test_salvage: test_salvage.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -DMKFS_PATH='"$(MKFS_PATH)"' -o $@ test_salvage.c \
