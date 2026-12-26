@@ -22,6 +22,13 @@ advfs-y += advfs_ioctl.o
 advfs-y += advfs_quota.o
 advfs-y += advfs_tru64.o
 
+# KUnit tests, which run when the module is loaded. For a kernel with
+# CONFIG_KUNIT: make ... CONFIG_ADVFS_KUNIT_TEST=y
+ifneq ($(CONFIG_KUNIT),)
+advfs-$(CONFIG_ADVFS_KUNIT_TEST) += advfs_kunit.o
+CFLAGS_advfs_kunit.o += -I$(src)/../../tests/unit
+endif
+
 # Kernel I/O backend
 advfs-y += ../../lib/kernel/advfs_io_kern.o
 
