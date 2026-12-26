@@ -550,7 +550,9 @@ snap_name(const advfs_dirent_t *de, void *arg)
 
 			/* In any order */
 			for (i = 0; i < p.nprop; i++)
-				if (p.prop[i].bad == NULL && p.prop[i].value)
+				if (p.prop[i].bad == NULL && p.prop[i].value &&
+				    (!want_data || strncmp(p.prop[i].name,
+				    "security.", 9) != 0))
 					all += mix(advfs_crc32c(p.prop[i].name,
 					    p.prop[i].namelen), 0, advfs_crc32c(
 					    p.prop[i].value,
@@ -1020,7 +1022,6 @@ find_strings(void)
 	}
 }
 
-/* Which pages do the tools read? That is where damage goes. */
 #ifndef COPY
 /* Many files have the same contents. Now each page tells which file it is from. The
  * contents have no checksum. */
@@ -1082,7 +1083,7 @@ owner_cmp(const void *a, const void *b)
 static void
 find_owners(void)
 {
-	uint32_t i, k, n = 0;
+	uint32_t i, k, end, n = 0;
 
 	cur->owner = calloc((size_t)cur->good->n * MAX_DATA + 1, 8);
 	CHECK(cur->owner != NULL);
@@ -1093,14 +1094,20 @@ find_owners(void)
 		}
 	qsort(cur->owner, n, 8, owner_cmp);
 	/* Tag 0 if there is more than one */
-	for (i = 1; i < n; i++)
-		if (cur->owner[2 * i] == cur->owner[2 * i - 2] &&
-		    cur->owner[2 * i + 1] != cur->owner[2 * i - 1])
-			cur->owner[2 * i + 1] = cur->owner[2 * i - 1] = 0;
+	for (i = 0; i < n; i = end) {
+		for (end = i + 1; end < n &&
+		    cur->owner[2 * end] == cur->owner[2 * i]; end++)
+			;
+		/* The tags are in order too */
+		if (cur->owner[2 * end - 1] != cur->owner[2 * i + 1])
+			for (k = i; k < end; k++)
+				cur->owner[2 * k + 1] = 0;
+	}
 	cur->nowner = n;
 }
 #endif
 
+/* Which pages do the tools read? That is where damage goes. */
 static void
 get_ready(void)
 {
@@ -1264,8 +1271,8 @@ damage_extent(struct in *in)
 }
 
 /* What damage_pair() did. With no other damage a repair can give kept its tag
- * again. The map of got is wrong, but only a repair makes the file readable. */
-static uint32_t kept, got;
+ * again. The maps of got are wrong, but only a repair makes the files readable. */
+static uint32_t kept, got[12], ngot;
 
 /* One file gets the blocks of another one, which loses something that a repair needs
  * to see that. Alone the second damage is harmless, or can be repaired. */
@@ -1303,7 +1310,7 @@ damage_pair(struct in *in)
 		memcpy(page_change(&cur->vol[cur->ext[b->ext].v],
 		    cur->ext[b->ext].page) + cur->ext[b->ext].at, was, 4);
 		if (what == 9)
-			got = b->tag;
+			got[ngot++] = b->tag;
 	}
 	/* The rest hurts only its entry in the tag directory */
 	if (what < 5 || (what >= 9 && what < 12) || what == 15)
@@ -1600,6 +1607,16 @@ one_owner(const struct snap *after)
 	}
 }
 
+static bool
+is_got(uint32_t tag)
+{
+	uint32_t i;
+
+	for (i = 0; i < ngot && got[i] != tag; i++)
+		;
+	return i < ngot;
+}
+
 /* A repair may not give a file the contents of another one, and not make a file that
  * gives somebody rights. It can give a file that is lost another number. */
 static void
@@ -1626,7 +1643,7 @@ rights(const struct snap *before, const struct snap *after, int rc)
 			if (lo == cur->nowner || cur->owner[2 * lo] !=
 			    o->page[k] || cur->owner[2 * lo + 1] == 0 ||
 			    cur->owner[2 * lo + 1] == o->tag ||
-			    has_page(was, o->page[k]) || got == o->tag)
+			    has_page(was, o->page[k]) || is_got(o->tag))
 				continue;
 			g = by_tag(cur->good, cur->owner[2 * lo + 1]);
 			if (is_same(o, g) && !has_page(by_tag(after, g->tag),
@@ -1949,7 +1966,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	if (!cur->ready)
 		get_ready();
 	what = get(&in, 1);
-	kept = got = 0;
+	kept = ngot = 0;
 	for (ndamage = 0; ndamage < 12 && in.n; ndamage++)
 		damage(&in);
 

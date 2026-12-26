@@ -361,6 +361,11 @@ read_tags(void)
 			told[tag / 8] |= (uint8_t)(1U << tag % 8);
 }
 
+/* Where the messages about a fileset start, and those about its files. The comparison
+ * of advfs-migrate can say the same again, which does not count. */
+static const char *start[MAX_SET];
+static const char *from, *till;
+
 /* Where a fileset went. False: it was not copied. */
 static bool
 set_dir(const struct snap *s, uint32_t set, bool migrate, char *dir, size_t size)
@@ -369,6 +374,7 @@ set_dir(const struct snap *s, uint32_t set, bool migrate, char *dir, size_t size
 	char *p = out, *end = NULL;
 
 	dir[0] = '\0';
+	start[set] = out;
 	if (!cur->tru64)
 		return true;
 	if (migrate && s->clone[set])
@@ -389,6 +395,7 @@ set_dir(const struct snap *s, uint32_t set, bool migrate, char *dir, size_t size
 			return false;
 		p += 8;
 	}
+	start[set] = p;
 	end--;
 	for (p = end; strncmp(p, ", to ", 5) != 0; p--)
 		CHECK(p > out);
@@ -531,8 +538,10 @@ spots(const advfs_src_t *src, const advfs_file_t *f)
 			for (r = map->nrun; r-- > 0;)
 				for (k = map->run[r].blk == ADVFS_XTNT_TERM ?
 				    0 : map->run[r].cnt; k-- > 0;)
-					if (src->op->bmt_page(src, i,
-					    map->run[r].page + k) == ADVFS_E_OK)
+					/* It can come from the log */
+					if (last_vol = NULL, src->op->bmt_page(
+					    src, i, map->run[r].page + k) ==
+					    ADVFS_E_OK && last_vol != NULL)
 						spot_meta(BMT, NULL);
 		}
 	} else if (S_ISDIR(f->attr.mode)) {
@@ -648,7 +657,8 @@ says(const char *a, const char *b, const char *no)
 {
 	const char *p, *end;
 
-	for (p = out; (end = strchr(p, '\n')) != NULL; p = end + 1) {
+	for (p = from; (end = strchr(p, '\n')) != NULL &&
+	    end < till; p = end + 1) {
 		const size_t len = (size_t)(end - p);
 
 		if (memmem(p, len, a, strlen(a)) != NULL &&
@@ -665,7 +675,7 @@ messages(char (*dir)[ADVFS_PGSZ / 8], const bool *have, int rc, bool migrate)
 {
 	static const char part[] = "leaves out a part";
 	char path[8192 + PG], who[32], text[64];
-	uint32_t i;
+	uint32_t i, k;
 
 	for (i = 0; i < nwant; i++) {
 		const struct want *w = &want[i];
@@ -674,6 +684,13 @@ messages(char (*dir)[ADVFS_PGSZ / 8], const bool *have, int rc, bool migrate)
 
 		if (!have[w->set])
 			continue;
+		/* The same tag can be in another fileset */
+		from = start[w->set];
+		till = strstr(out, " files copied, ");
+		CHECK(till != NULL);
+		for (k = 0; k < (cur->tru64 ? MAX_SET : 0); k++)
+			if (have[k] && start[k] > from && start[k] < till)
+				till = start[k];
 		(void)snprintf(path, sizeof(path), "%s%s", dir[w->set], w->path);
 		if (w->why == TAG_PAGE) {
 			(void)snprintf(text, sizeof(text),
@@ -838,7 +855,7 @@ compare(const struct snap *s, int rc, bool migrate)
 {
 	static uint32_t link[8192], by[8192];
 	char dir[MAX_SET][ADVFS_PGSZ / 8], path[sizeof(s->path) + PG];
-	bool have[MAX_SET];
+	bool have[MAX_SET] = { false };
 	uint32_t i, k, extra = 0;
 
 	memset(link, 0, sizeof(link));
@@ -1069,6 +1086,7 @@ no_damage(void)
 	const struct one *o;
 	/* Only root can set them */
 	uint32_t i, k, links = 0, owners = 0;
+	bool data = false;
 	int rc;
 
 	for (i = 0; i < 2; i++) {
@@ -1104,9 +1122,13 @@ no_damage(void)
 	}
 
 	/* advfs-migrate finds a wrong byte in the copy */
+	for (i = 0; i < ncopy; i++)
+		data = data || (S_ISREG(copy[i].st.st_mode) &&
+		    copy[i].st.st_blocks > 0);
 	clear();
 	spoil = true;
 	rc = run_copy(true);
+	CHECK(spoil == !data);
 	if (!spoil)
 		CHECK(rc == 4 && differences() == owners + 1);
 	spoil = false;
