@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# fuzz-mounts.sh -- Mount damaged volumes of version 5 in VMs, and keep those that
-# harm the kernel
+# fuzz-mounts.sh -- Mount damaged volumes in VMs, and keep those that harm the kernel
 #
 # Usage: scripts/fuzz-mounts.sh [-m minutes] [-s seed] [-b "4 16 64"] \
 #            <bzImage> <advfs.ko> <folder>
 #
 # One VM at a time runs for each size of blocks, in KiB, so three with the default.
+# These are volumes of version 5. With "old" instead of a size it takes the volumes in
+# tests/old-volumes, ours of version 4 and those with the format of Tru64, which must
+# not change by a single byte.
 # The kernel should have KASAN and lockdep. When a VM has crashed or hangs, another
 # one goes on. Needs no root, and what scripts/qemu-xfstests.sh needs, which runs
 # the VMs. ADVFS_TOOLS_DIR names the tools of another tree: with an fsck_advfs that
@@ -14,13 +16,15 @@
 #
 # In a new directory in the folder:
 #   result.txt      what was done and found. The last line starts with PASS or FAIL.
-#   <KiB>k-<n>/     for each VM its settings, the console log and what else
+#   <KiB>k-<n>/, old-<n>/
+#                   for each VM its settings, the console log and what else
 #                   qemu-xfstests.sh writes
 #   found/          for each volume that harmed the kernel the image, and a text with
 #                   the changes in it and the reason:
 #     report        KASAN, lockdep, a WARN or another report of the kernel
 #     hang, crash   the mount or a program does not end, or the VM is dead
-#     differs       fsck_advfs and the module do not agree
+#     differs       fsck_advfs and the module do not agree, or a mount has written
+#                   where it must not
 # The minutes are those in which damaged volumes are mounted. Each VM first fills a
 # volume, which takes some minutes more with KASAN.
 #
@@ -69,14 +73,16 @@ keep() {	# directory of a VM, its name, patch, what
 	fi
 }
 
-lane() {	# KiB of a block
-	local n=0 left all=$((MINUTES * 60)) used vm dir in res rc f
+lane() {	# KiB of a block, or old
+	local name=${1}k n=0 left all=$((MINUTES * 60)) used vm dir in res rc f
+	[ "$1" != old ] || name=old
 	while left=$all; [ "$left" -gt 30 ]; do
 		[ "$left" -le 1200 ] || left=1200
-		vm=${1}k-$n
+		vm=$name-$n
 		in=$OUT/$vm/settings
 		mkdir -p "$in"
 		cp "$DAMAGE" "$in/"
+		[ "$1" != old ] || cp tests/old-volumes/*.img.xz "$in/"
 		echo "SEED=$((SEED + n)) SECONDS_LEFT=$left KIB=$1" > "$in/settings"
 		# Time for a slow start, to fill the volume, and for the check of leaks
 		# at the end
@@ -124,7 +130,7 @@ lane() {	# KiB of a block
 {
 	echo "commit $(git describe --always --dirty --abbrev=12), kernel $KERNEL"
 	echo "module $KO $(sha256sum < "$KO" | cut -c1-16), tools $TOOLS"
-	echo "$MINUTES minutes, first seed $SEED, blocks of $SIZES KiB"
+	echo "$MINUTES minutes, first seed $SEED, blocks of (KiB): $SIZES"
 } | tee "$OUT/result.txt"
 for bs in $SIZES; do lane "$bs" | tee -a "$OUT/result.txt" & done
 wait

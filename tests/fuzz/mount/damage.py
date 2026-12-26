@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""damage.py -- mount damaged volumes of version 5, and keep those that harm the kernel
+"""damage.py -- mount damaged volumes, and keep those that harm the kernel
 
 damage.py guest <folder> <seed> <seconds> <KiB of a block>
     Runs in a VM, from tests/vm/v5-damage.sh. Fills a new volume, and saves it in
@@ -9,11 +9,18 @@ damage.py guest <folder> <seed> <seconds> <KiB of a block>
     checksums right again and uses the volume. What a round changes is in now.patch
     in the folder before the mount, so it is still there after a crash. It
     gets the name <what>-<round>.patch if something went wrong.
+damage.py old <folder> <seed> <seconds> <volumes>
+    The same with the volumes of the old formats in another folder, tests/old-volumes.
+    One with two disks is one image, the second disk behind the first one. No mount may
+    change a volume of Tru64, and only a writable one may change more than the journal
+    of ours.
 damage.py apply <base image> <patch> <new image>
     Make the image of a round.
 damage.py make <base image> <patch> <seed>
     Write only the patch of a round, to try this program without a VM.
 """
+import glob
+import lzma
 import os
 import random
 import re
@@ -34,6 +41,7 @@ BUGS = re.compile(r"BUG:|WARNING:|KASAN:|UBSAN:|Oops:|possible circular locking|
                   r"suspicious RCU usage|general protection|unable to handle|"
                   r"null-ptr-deref|blocked for more than|soft lockup|Kernel panic")
 MNT = "/mnt/test"
+OLD_PG = 8192                   # of the old formats
 
 TABLE = []
 for _i in range(256):
@@ -155,6 +163,112 @@ class Volume:
             last_seq = seq
 
 
+class OldVolume:
+    """The same for a volume of an old format, of one or two disks"""
+    CELL = 292
+
+    def __init__(self, path):
+        self.img = img = Image(path)
+        text = os.path.basename(path)
+        self.tru64 = text.startswith("tru64")
+        self.unit = 512 if self.tru64 else OLD_PG   # of the numbers of blocks
+        # Where the second disk starts, or the end
+        self.second = int((re.findall(r"-second-at-(\d+)", text) or [img.size])[0])
+        self.starts = [0] + [self.second] * (self.second < img.size)
+        self.pages = {"header": [at + (OLD_PG if self.tru64 else HDR_POS)
+                                 for at in self.starts]}
+        dirs, runs = set(), []
+        for start, data in img.parts:
+            for i in range(-start % OLD_PG, len(data) - OLD_PG + 1, OLD_PG):
+                page = data[i:i + OLD_PG]
+                if self.is_bmt(page):
+                    self.pages.setdefault("mcells", []).append(start + i)
+                    self.cells(page, start + i >= self.second, dirs, runs)
+        # The journal, the other files of the system, which have the tags, and the
+        # folders
+        seen = set(self.pages["mcells"]) | set(self.pages["header"])
+        for tag, fileset, at, end in runs:
+            if fileset == -2:
+                kind = "journal" if tag == "journal" else "system"
+            elif (tag, fileset) in dirs:
+                kind = "names"
+            else:
+                continue
+            for at in range(at, min(end, img.size), OLD_PG):
+                if at not in seen and any(img.get(at, OLD_PG)):
+                    seen.add(at)
+                    self.pages.setdefault(kind, []).append(at)
+        self.log = [(at, end) for tag, _, at, end in runs if tag == "journal"]
+        self.start = self.early()
+        # For another place of a file
+        self.places = sorted({at for _, _, at, _ in runs})
+
+    def early(self):
+        """Lets the recovery of a journal of Tru64 start with the oldest page, and not
+        only do the last changes. Returns where, and the bytes."""
+        found = []
+        for start, end in self.log if self.tru64 else ():
+            for at in range(start, min(end, self.img.size), OLD_PG):
+                b = self.img.get(at, OLD_PG)
+                lsn, kind = struct.unpack_from("<II", b)
+                if kind == 3 and lsn and b[4:16] == b[-12:]:
+                    found.append((lsn, at, b))
+        if not found:
+            return None
+        found.sort()
+        _, page, b = found[-1]
+        at = 32
+        while at + 92 <= 32 + 2022 * 4:
+            words, = struct.unpack_from("<I", b, at + 32)
+            if not struct.unpack_from("<I", b, at + 4)[0]:
+                return page, at + 68, struct.pack("<HHI", 0, 0, found[0][0])
+            if words <= 12:
+                break
+            at += words * 4
+        return None
+
+    def is_bmt(self, page):
+        """Whether these are mcells. All have the version of the format on them."""
+        free, number = struct.unpack_from("<II", page, 8)
+        if number >> 27 not in (2, 3, 4) or free > 28 or number & (1 << 27) - 1 > 1 << 20:
+            return False
+        tags = [struct.unpack_from("<i", page, 16 + i * self.CELL + 8)[0] for i in range(28)]
+        # Tru64 has the start of a list in the first one of a page
+        used = sum(t != 0 for t in tags)
+        return used > 0 and 28 - free - used in (0, 1)
+
+    def cells(self, page, second, dirs, runs):
+        first = struct.unpack_from("<I", page, 12)[0] << 5 & 0xFFFFFFFF == 0
+        for i in range(28):
+            cell = page[16 + i * self.CELL:16 + (i + 1) * self.CELL]
+            tag, _, fileset = struct.unpack_from("<iIi", cell, 8)
+            if first and i == 3 and fileset == -2:
+                tag = "journal"
+            at = 24
+            while tag and at + 4 <= self.CELL:
+                size, kind = struct.unpack_from("<HB", cell, at)
+                if kind == 0 or size < 4 or at + size > self.CELL:
+                    break
+                body = cell[at + 4:at + size]
+                if kind == 255 and len(body) >= 24 and \
+                        struct.unpack_from("<I", body, 8)[0] & 0o170000 == 0o040000:
+                    dirs.add((tag, fileset))
+                self.extents(kind, body, second, tag, fileset, runs)
+                at += size + 3 & ~3
+
+    def extents(self, kind, body, second, tag, fileset, runs):
+        if kind not in (1, 5):
+            return
+        first = 4 if kind == 5 else 60 if len(body) > 74 else 58
+        start = self.second if second else 0
+        end = self.img.size if second else self.second
+        xs = [struct.unpack_from("<II", body, at) for at in range(first, len(body) - 7, 8)]
+        for (page, blk), (after, _) in zip(xs, xs[1:]):
+            if blk < 1 << 31 and page < after and start + blk * self.unit < end:
+                at = start + blk * self.unit
+                runs.append((tag, fileset, at, at + (after - page) * OLD_PG))
+
+
 def number(rnd, old):
     return rnd.choice((
         0, 1, old + 1, old - 1, old * 2, old ^ 1 << rnd.randrange(64),
@@ -175,9 +289,57 @@ def change(rnd, b, first, end):
     return at
 
 
+def damage_old(vol, rnd):
+    """The same as damage() for an old format. Only the header has a checksum."""
+    patch, text = {}, []
+    if vol.start and rnd.random() < 0.4:
+        at, n, b = vol.start
+        patch[at] = vol.img.get(at, OLD_PG)
+        patch[at][n:n + len(b)] = b
+        text.append(f"recovery from the oldest page on, by journal at {at}: +{n}")
+    for _ in range(rnd.choice((1, 1, 1, 2, 3, 8))):
+        kind = rnd.choice([k for k in sorted(vol.pages) for _ in
+                           range({"mcells": 6, "header": 1}.get(k, 3))])
+        at = rnd.choice(vol.pages[kind])
+        b = patch.setdefault(at, vol.img.get(at, OLD_PG))
+        what = rnd.random()
+        if kind == "header":
+            # Tru64 has a number for its kind near the end of this
+            text.append(f"header at {at}: +"
+                        f"{change(rnd, b, *((1372, 1384) if vol.tru64 else (0, 64)))}")
+            if not vol.tru64 and rnd.random() < 0.9:
+                struct.pack_into("<I", b, 60, crc32c(b[:60]))
+        elif what < 0.05:
+            other = rnd.choice(vol.pages[kind])
+            b[:] = vol.img.get(other, OLD_PG)
+            text.append(f"{kind} at {at}: contents of {other}")
+        elif what < 0.1:
+            n = rnd.randrange(16) * 512
+            b[n:n + 512] = bytes(512)
+            text.append(f"{kind} at {at}: +{n} no sector")
+        elif what < 0.15 and kind == "mcells":
+            n, m = (16 + rnd.randrange(28) * vol.CELL for _ in range(2))
+            b[n:n + vol.CELL] = b[m:m + vol.CELL]
+            text.append(f"mcells at {at}: +{n} is that of +{m}")
+        elif what < 0.25 and kind == "mcells" and vol.places:
+            # Blocks of something else
+            places = {p // vol.unit for p in vol.places if p < vol.second}
+            n = [n for n in range(16, OLD_PG - 3, 2)
+                 if struct.unpack_from("<I", b, n)[0] in places]
+            if n:
+                n = rnd.choice(n)
+                struct.pack_into("<I", b, n, rnd.choice(sorted(places)))
+                text.append(f"mcells at {at}: +{n} other blocks")
+        else:
+            text.append(f"{kind} at {at}: +{change(rnd, b, 0, OLD_PG)}")
+    return patch, "\n".join(text) or "nothing"
+
+
 def damage(vol, rnd):
     """What to change in the image, and a text that tells it"""
     patch, text = {}, []
+    if isinstance(vol, OldVolume):
+        return damage_old(vol, rnd)
     many = rnd.choice((1, 1, 1, 2, 3, 8))
     what = rnd.random()
     if vol.segs and what < 0.25:
@@ -264,6 +426,10 @@ def fill():
 def stir(rnd, many):
     """Change something, whatever errors come. It goes on where fill() has ended."""
     folders = [f"{MNT}/{d}" for d in ("", "a", "a/b/c/d", "many", "few")]
+    if not os.path.isdir(f"{MNT}/many"):
+        # Not from fill()
+        folders = [MNT] + [f"{MNT}/{d}" for d in quiet(os.listdir, MNT) or ()
+                           if os.path.isdir(f"{MNT}/{d}")][:9]
     for n in range(many):
         d = rnd.choice(folders)
         names = quiet(os.listdir, d) or ["none"]
@@ -469,6 +635,9 @@ class Guest:
                                "but does after it")
         return True
 
+    def pick(self, n, vols):
+        return "dirty" if n % 3 else "clean"
+
     def round(self, n, name, vol):
         rnd = random.Random(self.seed * 1000003 + n)
         patch, text = damage(vol, rnd)
@@ -494,14 +663,11 @@ class Guest:
             self.keep(n, "differs", why)
         return mounted, good
 
-    def main(self):
+    def bases(self):
+        """The volumes to damage, by name. None if the kernel cannot mount them."""
         if not self.base():
             print("this kernel cannot mount this size of blocks")
-            return 77
-        bugs = self.reports()
-        if bugs:
-            print("a report without any damage:", bugs[0])
-            return 1
+            return None
         vols = {name: Volume(f"{self.out}/{name}.img") for name in ("clean", "dirty")}
         for name, vol in vols.items():
             print(f"{name}.img:", ", ".join(
@@ -512,11 +678,21 @@ class Guest:
         self.fsck = self.check() == 0
         print("fsck_advfs is", "used" if self.fsck else "not used: it refuses clean.img",
               flush=True)
+        return vols
+
+    def main(self):
+        vols = self.bases()
+        if vols is None:
+            return 77
+        bugs = self.reports()
+        if bugs:
+            print("a report without any damage:", bugs[0])
+            return 1
         n = mounts = goods = 0
         # Filling the volume can take minutes, and does not count
         start = time.time()
         while time.time() < start + self.seconds:
-            name = "dirty" if n % 3 else "clean"
+            name = self.pick(n, vols)
             try:
                 mounted, good = self.round(n, name, vols[name])
             except Hang as e:
@@ -538,10 +714,137 @@ class Guest:
         return self.kept > 0 or mounts == 0
 
 
+class OldGuest(Guest):
+    """For the volumes of the old formats"""
+
+    def __init__(self, out, seed, seconds, folder):
+        super().__init__(out, seed, seconds, "old")
+        self.folder = folder
+        self.vol, self.devs, self.calm = None, [], False
+
+    def attach(self):
+        self.devs = []
+        for at in self.vol.starts:
+            size = (self.vol.second if at == 0 else self.vol.img.size) - at
+            self.devs.append(subprocess.run(
+                ["losetup", "-f", "--show", "-o", str(at), "--sizelimit", str(size),
+                 self.image], check=True, capture_output=True, text=True).stdout.strip())
+
+    def detach(self):
+        for dev in self.devs:
+            subprocess.run(["losetup", "-d", dev], check=True)
+
+    def check(self):
+        rc = run("/opt/advfs/fsck_advfs", "-n", *self.devs)
+        if rc < 0:
+            raise RuntimeError(f"fsck_advfs died with signal {-rc}")
+        return rc
+
+    def mount(self, opt):
+        if len(self.devs) > 1:
+            opt += ",volumes=" + self.devs[1]
+        return run("mount", "-t", "advfs", "-o", opt, self.devs[0], MNT) == 0
+
+    def bases(self):
+        for path in sorted(glob.glob(f"{self.folder}/*.img.xz")):
+            name = os.path.basename(path)[:-len(".img.xz")]
+            if name.endswith(".two.2"):
+                continue
+            with lzma.open(path) as f:
+                data = f.read()
+            if name.endswith(".two.1"):
+                name = f"{name[:-2]}-second-at-{len(data)}"
+                with lzma.open(path.replace(".two.1.", ".two.2.")) as f:
+                    data += f.read()
+            with open(f"{self.out}/{name}.img", "wb") as f:
+                f.truncate(len(data))
+                for at in range(0, len(data), OLD_PG):
+                    if data.count(0, at, at + OLD_PG) != OLD_PG:
+                        f.seek(at)
+                        f.write(data[at:at + OLD_PG])
+        vols = {}
+        for path in sorted(glob.glob(f"{self.out}/*.img")):
+            name = os.path.basename(path)[:-len(".img")]
+            self.vol = vol = vols[name] = OldVolume(path)
+            # Without damage every one can be mounted
+            vol.img.write(self.image, {})
+            self.attach()
+            vol.fsck = not vol.tru64 and self.check() == 0
+            if not self.mount("ro"):
+                raise RuntimeError(f"{name} cannot be mounted without damage")
+            files = sum(len(f) for _, _, f in os.walk(MNT))
+            subprocess.run(["umount", MNT], check=True)
+            self.detach()
+            print(f"{name}: {files} files,", "fsck_advfs is used," if vol.fsck else "",
+                  ", ".join(f"{k} {len(v)}" for k, v in sorted(vol.pages.items())),
+                  flush=True)
+        return vols
+
+    def pick(self, n, vols):
+        # Ours and those of Tru64 in turn
+        some = [k for k, v in vols.items() if v.tru64 == bool(n % 2)] or list(vols)
+        self.vol = vols[some[n // 2 % len(some)]]
+        self.fsck = self.vol.fsck
+        return some[n // 2 % len(some)]
+
+    def use(self, rnd, good):
+        with open(self.image, "rb") as f:
+            before = f.read()
+        vol = self.vol
+        writable = rnd.random() < (0.3 if vol.tru64 else 0.6)
+        opt = "rw" if writable else rnd.choice(("ro", "ro", "ro,norecovery"))
+        mounted = self.mount(opt)
+        if good and not mounted and "norecovery" not in opt:
+            raise RuntimeError(f"fsck finds nothing wrong, but no mount with {opt}")
+        if mounted:
+            try:
+                me = [sys.executable, os.path.abspath(__file__)]
+                # Whatever is tried on a volume of Tru64 has to be refused
+                if run(*me, "read") or (writable or vol.tru64) and \
+                        run(*me, "stir", str(rnd.randrange(1 << 30))) or \
+                        run(*me, "read"):
+                    raise RuntimeError("the program that uses the files has died")
+            finally:
+                if run("umount", MNT):
+                    raise Hang("umount does not work")
+        # The journal of ours is replayed and marked also for reading
+        if vol.tru64 or "norecovery" in opt or not writable and self.calm:
+            self.unchanged(before, opt)
+        if good and mounted and self.check():
+            raise RuntimeError(f"fsck found nothing wrong before a mount with {opt}, "
+                               "but does after it")
+        return mounted
+
+    def unchanged(self, before, opt):
+        for dev in self.devs:
+            run("blockdev", "--flushbufs", dev)
+        with open(self.image, "rb") as f:
+            after = f.read()
+        if after == before:
+            return
+        log = () if self.vol.tru64 or "norecovery" in opt else self.vol.log
+        at = [at for at in range(0, len(before), 512)
+              if before[at:at + 512] != after[at:at + 512] and
+              not any(a <= at < b for a, b in log)]
+        if at:
+            raise RuntimeError(f"a mount with {opt} has written to {len(at)} sectors, "
+                               f"the first one at {at[0]}")
+
+    def round(self, n, name, vol):
+        # Whether nothing has to be replayed. More damage can make that different.
+        self.calm = False
+        if ".clean" in name:
+            text = damage(vol, random.Random(self.seed * 1000003 + n))[1]
+            self.calm = "journal" not in text and "header" not in text
+        return super().round(n, name, vol)
+
+
 def main():
     cmd, args = sys.argv[1], sys.argv[2:]
     if cmd == "guest":
         sys.exit(Guest(args[0], *map(int, args[1:])).main())
+    elif cmd == "old":
+        sys.exit(OldGuest(args[0], int(args[1]), int(args[2]), args[3]).main())
     elif cmd == "read":
         read_all()
     elif cmd == "stir":
@@ -550,7 +853,9 @@ def main():
     elif cmd == "apply":
         Image(args[0]).write(args[2], read_patch(args[1])[0])
     elif cmd == "make":
-        write_patch(args[1], *damage(Volume(args[0]), random.Random(int(args[2]))))
+        old = Image(args[0]).get(HDR_POS, 4) != b"AdFS"
+        write_patch(args[1], *damage((OldVolume if old else Volume)(args[0]),
+                                     random.Random(int(args[2]))))
     else:
         sys.exit(__doc__)
 

@@ -79,3 +79,8 @@ keeps each one that causes a report of the kernel, a hang or a crash:
 The volumes are made in the VM by the module itself, and damaged by
 `mount/damage.py`, again with checksums that are right. The last line of the
 output, and of `result.txt` in the folder, starts with `PASS` or `FAIL`.
+
+With `-b old` it takes the volumes in `tests/old-volumes` instead, ours of version 4
+and those with the format of Tru64 UNIX. A mount may not change a single byte of a
+volume of Tru64, also if the mount is writable or is refused, and of ours only the
+journal if it is for reading. With `-b "4 16 64 old"` both kinds are done.
