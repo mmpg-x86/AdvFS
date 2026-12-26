@@ -5,7 +5,7 @@
 #   make check    run the inputs in corpus/ and small changes of them, any compiler
 
 OUT      ?= build
-FUZZERS   = hdr cell folder tree map index
+FUZZERS   = hdr cell folder tree map index log
 CHANGES  ?= 2000
 CLANG    ?= clang
 CFLAGS   ?= -O1 -g -Wall -Wextra -Werror
