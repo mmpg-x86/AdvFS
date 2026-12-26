@@ -3301,7 +3301,9 @@ int advfs_v5_txn_init(struct super_block *sb)
 void advfs_v5_txn_retire(struct v5_sb *vs)
 {
 	down_write(&vs->txn_sem);
-	vs->old_slots = vs->slots;
+	/* Without any, it has failed before advfs_v5_txn_init() */
+	if (vs->slots)
+		vs->old_slots = vs->slots;
 	WRITE_ONCE(vs->slots, NULL);
 	up_write(&vs->txn_sem);
 }
