@@ -38,6 +38,7 @@
 #define TXN_WISHES	32U	/* 5 files with 3 quotas, and one more owner */
 #define TXN_MAPS	8U
 #define TXN_PARTS	128U
+#define TXN_SEEN	TXN_BLKS	/* so not all of them can be shared */
 
 /* Locks for parts of blocks, see txn_own() */
 #define OWN_BITS	12
@@ -77,11 +78,16 @@ struct txn_map {
 	advfs5_extent_t		*list;		/* for the readers */
 };
 
-/* A block that nearly all transactions change, like one of the bitmap. It is only read
- * while the transaction runs. If its end has to change it, it gets a copy then. */
-struct txn_shared {
+/* A block of a file that the transaction has looked at, so that it need not look for it
+ * again. Nearly all transactions change the same ones of the bitmap and others that are
+ * for all files. These are shared: a transaction only reads them while it runs, and if
+ * its end has to change one, it gets a copy then. */
+struct txn_seen {
+	const struct v5_map	*map;
+	uint64_t		pos;
 	struct buffer_head	*bh;
 	uint32_t		vd;
+	bool			shared;
 };
 
 /* Blocks that a transaction has allocated */
@@ -128,7 +134,9 @@ struct v5_txn {
 						 * is for something else. */
 	uint32_t		nr_shared;	/* They have a place in c at the
 						 * end, so they count now */
-	struct txn_shared	shared[TXN_BLKS];
+	uint32_t		nr_seen;
+	uint32_t		next_seen;	/* takes the place of this one */
+	struct txn_seen		seen[TXN_SEEN];
 	uint32_t		nr_take;
 	struct txn_take		take[TXN_TAKES];
 	uint32_t		nr_wish;
@@ -329,46 +337,34 @@ static void *txn_get(struct v5_txn *t, uint64_t addr,
 	return data;
 }
 
-/* The same, to look at it. *bh gets the buffer, or NULL. */
-const void *advfs_v5_txn_peek(struct v5_txn *t, struct v5_map *map,
-    const struct advfs5_blk_owner *owner, struct buffer_head **bh)
+/* The buffer with a block of a file whose map does not change in this transaction, with
+ * a reference. NULL after an error. */
+static struct buffer_head *txn_see(struct v5_txn *t, struct v5_map *map,
+    const struct advfs5_blk_owner *owner, bool share, uint32_t *vd)
 {
+	struct txn_seen *s = t->seen, *old;
 	struct advfs5_extent x;
-	int i, err;
-
-	*bh = NULL;
-	if (t->err)
-		return NULL;
-	check_cover(t, owner);
-	err = advfs_v5_lookup(t->sb, map, owner->pos, &x);
-	if (err) {
-		advfs_v5_txn_fail(t, err);
-		return NULL;
-	}
-	if (x.vd) {
-		x.blk += owner->pos - x.off;
-		i = txn_find(t, x.vd, x.blk);
-		if (i >= 0)
-			return txn_found(t, i, advfs5_addr(x.vd, x.blk), owner);
-	}
-	*bh = advfs_v5_map_bread(t->sb, map, owner);
-	if (IS_ERR(*bh)) {
-		advfs_v5_txn_fail(t, PTR_ERR(*bh));
-		*bh = NULL;
-		return NULL;
-	}
-	return (*bh)->b_data;
-}
-
-/* The block of a file whose map does not change in this transaction */
-void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
-    const struct advfs5_blk_owner *owner)
-{
-	struct advfs5_extent x;
+	struct buffer_head *bh;
+	uint32_t i;
 	int err;
 
 	if (t->err)
 		return NULL;
+	check_cover(t, owner);
+	for (i = 0; i < t->nr_seen; i++)
+		if (s[i].pos == owner->pos && s[i].map == map)
+			break;
+	if (share && (i == t->nr_seen || !s[i].shared)) {
+		if (txn_full(t))
+			return NULL;
+		t->nr_shared++;
+	}
+	if (i < t->nr_seen) {
+		s[i].shared |= share;
+		*vd = s[i].vd;
+		get_bh(s[i].bh);
+		return s[i].bh;
+	}
 	err = advfs_v5_lookup(t->sb, map, owner->pos, &x);
 	if (!err && (!x.vd || x.unwritten)) {
 		advfs_corrupt(t->sb, "file %llu of fileset %llu: block %llu is missing\n",
@@ -379,40 +375,80 @@ void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
 		advfs_v5_txn_fail(t, err);
 		return NULL;
 	}
-	return txn_get(t, advfs5_addr(x.vd, x.blk + owner->pos - x.off),
-	    owner);
+	bh = advfs_v5_bread(t->sb, advfs5_addr(x.vd, x.blk + owner->pos -
+	    x.off), owner);
+	if (IS_ERR(bh)) {
+		advfs_v5_txn_fail(t, PTR_ERR(bh));
+		return NULL;
+	}
+	*vd = x.vd;
+	if (t->nr_seen < TXN_SEEN) {
+		old = &s[t->nr_seen++];
+	} else {
+		do {
+			old = &s[t->next_seen++ % TXN_SEEN];
+		} while (old->shared);
+		brelse(old->bh);
+	}
+	get_bh(bh);
+	*old = (struct txn_seen){ .map = map, .pos = owner->pos, .bh = bh,
+		.vd = x.vd, .shared = share };
+	return bh;
 }
 
-/* The end of the transaction changes this block */
-void advfs_v5_txn_share(struct v5_txn *t, struct v5_map *map,
+/* The same, to look at it. *bh gets the buffer, or NULL. */
+const void *advfs_v5_txn_peek(struct v5_txn *t, struct v5_map *map,
+    const struct advfs5_blk_owner *owner, struct buffer_head **bh)
+{
+	uint64_t blk;
+	uint32_t vd;
+	int i;
+
+	*bh = txn_see(t, map, owner, false, &vd);
+	if (!*bh)
+		return NULL;
+	i = txn_find(t, vd, (*bh)->b_blocknr);
+	if (i < 0)
+		return (*bh)->b_data;
+	blk = (*bh)->b_blocknr;
+	brelse(*bh);
+	*bh = NULL;
+	return txn_found(t, i, advfs5_addr(vd, blk), owner);
+}
+
+/* The copy of a block of a file whose map does not change in this transaction */
+void *advfs_v5_txn_map_get(struct v5_txn *t, struct v5_map *map,
     const struct advfs5_blk_owner *owner)
 {
 	struct buffer_head *bh;
-	struct advfs5_extent x;
-	uint32_t i;
-	int err;
+	uint64_t blk;
+	uint32_t vd;
+	void *data;
+	int i;
 
-	if (t->err)
-		return;
-	err = advfs_v5_lookup(t->sb, map, owner->pos, &x);
-	if (err) {
-		advfs_v5_txn_fail(t, err);
-		return;
+	bh = txn_see(t, map, owner, false, &vd);
+	if (!bh)
+		return NULL;
+	blk = bh->b_blocknr;
+	i = txn_find(t, vd, blk);
+	if (i >= 0 || txn_full(t)) {
+		brelse(bh);
+		return i < 0 ? NULL : txn_found(t, i, advfs5_addr(vd, blk),
+		    owner);
 	}
-	x.blk += owner->pos - x.off;
-	for (i = 0; i < t->nr_shared; i++)
-		if (t->shared[i].vd == x.vd &&
-		    t->shared[i].bh->b_blocknr == x.blk)
-			return;
-	if (txn_full(t))
-		return;
-	/* This reports a hole */
-	bh = advfs_v5_map_bread(t->sb, map, owner);
-	if (IS_ERR(bh)) {
-		advfs_v5_txn_fail(t, PTR_ERR(bh));
-		return;
-	}
-	t->shared[t->nr_shared++] = (struct txn_shared){ .bh = bh, .vd = x.vd };
+	data = txn_add(t, bh, vd, false);
+	/* See txn_get() */
+	memcpy(data, bh->b_data, V5_SB(t->sb)->blk_size);
+	return data;
+}
+
+/* The end of the transaction can change this block */
+void advfs_v5_txn_share(struct v5_txn *t, struct v5_map *map,
+    const struct advfs5_blk_owner *owner)
+{
+	uint32_t vd;
+
+	brelse(txn_see(t, map, owner, true, &vd));
 }
 
 static void *after_hdr(void *blk)
@@ -2496,7 +2532,7 @@ static struct v5_txn *txn_begin(struct super_block *sb, bool parts,
 	t->data = s->data;
 	t->err = 0;
 	t->nr = t->nr_free = t->nr_map = t->nr_shared = t->nr_take = 0;
-	t->nr_wish = t->nr_part = t->nr_room = 0;
+	t->nr_wish = t->nr_part = t->nr_room = t->nr_seen = 0;
 	t->parts_only = t->owns = parts;
 	t->ending = false;
 	t->nr_held = 0;
@@ -2698,8 +2734,8 @@ static int txn_end(struct v5_txn *t, int err, advfs_v5_done_fn done, void *arg)
 		    t->f[i].count, false);
 	while (t->nr)
 		txn_drop(t, t->nr - 1);
-	while (t->nr_shared)
-		brelse(t->shared[--t->nr_shared].bh);
+	while (t->nr_seen)
+		brelse(t->seen[--t->nr_seen].bh);
 	while (t->nr_held)
 		ww_mutex_unlock(t->held[--t->nr_held]);
 	if (t->owns)
