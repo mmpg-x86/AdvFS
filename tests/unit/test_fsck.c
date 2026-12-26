@@ -2818,6 +2818,224 @@ test_lost_tags(void)
 	in_dir = 0;
 }
 
+/* What a file can lose, one thing at a time */
+enum loss { L_NONE, L_LINK_CUT, L_LINK_GONE, L_TYPE_FILE, L_TYPE_DIR, L_ENTRY,
+    L_DIR_MAP, L_FILE_MAP, L_FILE_GONE, L_BOTH_GONE, L_NAME, L_PROP, L_ACL,
+    L_SIZE, L_SPECIAL, L_SET_ID, L_LINKS, L_FLAGS, NLOSS };
+
+static int
+lose(advfs_dom_t *dom, enum loss what)
+{
+	static const char acl[] = "system.posix_acl_access";
+	uint8_t page[ADVFS_PGSZ];
+	advfs_bmt_page_t pg;
+	advfs_extent_rec_t *xr;
+	advfs_tag_record_t rec;
+	advfs_fs_stat_t *st;
+	advfs_pl_head_t *h;
+	advfs_dirent_t de;
+	advfs_mcell_t *mc;
+	uint32_t cell = 0, off, k;
+	int rc;
+
+	/* Cells 0 to 4: a file, a link, a directory with a file, a FIFO */
+	if (what == L_LINK_CUT || what == L_LINK_GONE)
+		cell = 1;
+	else if (what == L_TYPE_DIR || what == L_DIR_MAP)
+		cell = 2;
+	else if (what == L_SPECIAL)
+		cell = 4;
+	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	mc = &pg.bsMCA[cell];
+	st = advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(*st), NULL);
+	xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (rc != ADVFS_E_OK || st == NULL || xr == NULL)
+		return -1;
+	switch (what) {
+	case L_LINK_CUT:
+		st->advfs_st_size = (int64_t)ADVFS_W64(9);
+		break;
+	case L_LINK_GONE:
+		st->advfs_st_size = 0;
+		break;
+	case L_TYPE_FILE:
+	case L_TYPE_DIR:
+		st->advfs_st_mode = ADVFS_W32(0644U);
+		break;
+	case L_DIR_MAP:
+	case L_FILE_MAP:
+		/* It goes on in an mcell that is not there */
+		xr->chainVdIndex = ADVFS_W32(1);
+		xr->chainMCId.page = 0x7ffffffU;
+		break;
+	case L_SIZE:
+		st->advfs_st_size = -1;
+		break;
+	case L_SPECIAL:
+		st->advfs_st_mode = ADVFS_W32(S_IFCHR | 0600U);
+		break;
+	case L_SET_ID:
+		st->advfs_st_mode = ADVFS_W32(S_IFREG | S_ISUID | 0755U);
+		break;
+	case L_FLAGS:
+		st->advfs_st_flags = ADVFS_W32(0x20000U);
+		break;
+	case L_LINKS:
+		st->advfs_st_nlink = ADVFS_W32(2);
+		break;
+	case L_PROP:
+	case L_ACL:
+		off = (uint32_t)((uint8_t *)(st + 1) - mc->bsMR0);
+		h = rec_add(mc, &off, ADVFS_BSR_PROPLIST_HEAD,
+		    sizeof(*h) + sizeof(acl));
+		h->namelen = ADVFS_W32(what == L_ACL ? sizeof(acl) : 7U);
+		h->valuelen = ADVFS_W32(500);	/* there is no room for it */
+		memcpy(h->buffer, what == L_ACL ? acl : "user.a",
+		    what == L_ACL ? sizeof(acl) : 7U);
+		break;
+	case L_BOTH_GONE:
+		memset(mc, 0, sizeof(*mc));
+		break;
+	default:
+		break;
+	}
+	rc = advfs_rsv_write(dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	if (what == L_FILE_GONE) {
+		rc |= advfs_tag_read(dom, 10, &rec);
+		rec.u.inuse.bfMCId.cell = 20;
+		rc |= advfs_tag_write(dom, 10, &rec);
+	}
+	if (what != L_ENTRY && what != L_BOTH_GONE && what != L_NAME)
+		return rc;
+	/* The entry of the file in the root directory */
+	rc |= advfs_dom_read(dom, 1, ROOT, page);
+	for (off = 0; advfs_dirent_decode(page, off, &de) == 1 &&
+	    de.tag.num != 10; off += de.size)
+		;
+	if (what == L_ENTRY) {
+		/* The length of the name does not fit the entry */
+		page[off + 6] = page[off + 7] = 0xff;
+	} else {
+		/* A good entry that is not in use */
+		for (k = 0; k < 4; k++)
+			page[off + k] = 0;
+	}
+	return rc | advfs_dom_write(dom, 1, ROOT, page);
+}
+
+/*
+ * Whoever leaves an old volume has to know what stays behind: each loss has a
+ * message of its own with the name of the file, and the exit code tells.
+ */
+static void
+test_losses(void)
+{
+	static const char *const names[] = { "file", "link", "dir", "pipe" };
+	static const uint32_t tags[] = { 10, 11, 12, 14 };
+	static const char *const inner[] = { "inner" };
+	static const uint32_t itag[] = { 13 };
+	static const char *const msg[NLOSS][2] = {
+		[L_LINK_CUT] = { "\"link\" (tag 11): the target of the link "
+		    "is cut off", NULL },
+		[L_LINK_GONE] = { "\"link\" (tag 11): the target of the link "
+		    "is lost", NULL },
+		[L_TYPE_FILE] = { "\"file\" (tag 10): the file type is lost, "
+		    "this looks like a file", NULL },
+		[L_TYPE_DIR] = { "\"dir\" (tag 12): the file type is lost, "
+		    "this looks like a directory", NULL },
+		[L_ENTRY] = { "\"/\" (tag 2): 1 damaged entries",
+		    "\"#10\" (tag 10): its name is lost" },
+		[L_DIR_MAP] = { "\"dir\" (tag 12): continues ",
+		    ": names can be missing" },
+		[L_FILE_MAP] = { "\"file\" (tag 10): not complete: the file "
+		    "continues ", NULL },
+		[L_FILE_GONE] = { "\"file\" (tag 10): the file is lost",
+		    "\"#10\" (tag 10): its name is lost" },
+		[L_BOTH_GONE] = { "\"#10\" (tag 10): the file is lost, and so "
+		    "is its name", NULL },
+		[L_NAME] = { "\"#10\" (tag 10): its name is lost, the copy is "
+		    "in lost+found", NULL },
+		[L_PROP] = { "\"file\" (tag 10): extended attributes are lost",
+		    NULL },
+		[L_ACL] = { "\"file\" (tag 10): extended attributes are lost",
+		    "\"file\" (tag 10): the ACL is lost, so the group gets no "
+		    "rights" },
+		[L_SIZE] = { "\"file\" (tag 10): the size is lost, the copy "
+		    "has all pages", NULL },
+		[L_SPECIAL] = { "\"pipe\" (tag 14): special file left out",
+		    NULL },
+		[L_SET_ID] = { "Set-id bits or capabilities of 1 files were "
+		    "left out", NULL },
+		[L_LINKS] = { "\"file\" (tag 10): has 1 names, but there were "
+		    "2", NULL },
+		/* Only advfs-migrate copies them, or says so */
+		[L_FLAGS] = { "\"file\" (tag 10): flags 20000 (chflags) not "
+		    "set", NULL },
+	};
+	advfs_dom_t dom;
+	advfs_bmt_page_t pg;
+	advfs_extent_rec_t *xr;
+	char cmd[512], args[64];
+	uint32_t i;
+	int rc, st;
+
+	printf("== each loss has a message\n");
+	CHECK(sh("cp clean.img l.img") == 0);
+	CHECK(open_dom(&dom, "l.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 10, S_IFREG | 0640U, 5, "file\n", true);
+	rc |= add_file(&dom, 1, 11, S_IFLNK | 0777U, 4, "file", true);
+	nlink = 2;
+	rc |= add_file(&dom, 2, 12, S_IFDIR | 0755U, ADVFS_PGSZ, "", true);
+	rc |= make_dir(&dom, 12, 12);
+	nlink = 1;
+	in_dir = 12;
+	rc |= add_file(&dom, 3, 13, S_IFREG | 0644U, 6, "inner\n", true);
+	in_dir = ADVFS_TAG_ROOT;
+	rc |= add_file(&dom, 4, 14, S_IFIFO | 0600U, 0, "", true);
+	in_dir = 0;
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[4], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (xr != NULL) {
+		xr->firstXtnt.xCnt = ADVFS_W16(1);
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	}
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 14U, 1, false);
+	rc |= add_names(&dom, names, tags, 4);
+	rc |= add_names_at(&dom, BLK + 12U, inner, itag, 1);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	/* The page trailer of the directory, and the links of the root */
+	CHECK(fsck("-p l.img") == 1 && fsck("--strict l.img") == 0);
+
+	for (i = 0; i < NLOSS; i++) {
+		CHECK(sh("cp l.img m.img") == 0);
+		CHECK(open_dom(&dom, "m.img") == ADVFS_E_OK);
+		CHECK(lose(&dom, (enum loss)i) == ADVFS_E_OK &&
+		    advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		snprintf(args, sizeof(args), "-S loss%u m.img", i);
+		if (i == L_FLAGS) {
+			snprintf(cmd, sizeof(cmd), "mkdir loss%u && "
+			    "$(dirname %s)/../advfs-migrate/advfs-migrate "
+			    "-a m.img loss%u", i, FSCK_PATH, i);
+			st = sh(cmd);
+		} else {
+			st = fsck(args);
+		}
+		/* What is left out on purpose is only a note */
+		if (st != (i == L_NONE || i == L_SET_ID ? 0 : 4) ||
+		    (msg[i][0] != NULL && strstr(out, msg[i][0]) == NULL) ||
+		    (msg[i][1] != NULL && strstr(out, msg[i][1]) == NULL)) {
+			printf("FAIL: loss %u: exit code %d\n%s\n", i, st,
+			    out);
+			nfail++;
+		}
+	}
+}
+
 int
 main(void)
 {
@@ -3262,6 +3480,7 @@ main(void)
 	}
 	test_doubt();
 	test_empty();
+	test_losses();
 	test_older();
 	test_lost_tags();
 	CHECK(sh("cp clean.img c.img") == 0);
@@ -3559,7 +3778,10 @@ main(void)
 	    j.txn[0].commit_lsn - j.bias == 1003);
 	advfs_jrnl_free(&j);
 	advfs_dom_close(&dom);
-	CHECK(fsck("-S s4 b.img") == 0);
+	/* Nobody would look for it without a message */
+	CHECK(fsck("-S s4 b.img") == 4);
+	CHECK(strstr(out, "\"#11\" (tag 11): its name is lost, the copy is in "
+	    "lost+found\n") != NULL && strstr(out, "1 problems") != NULL);
 	CHECK(sh("cat s4/lost+found/*") == 0 &&
 	    strcmp(out, "damaged\n") == 0);
 	CHECK(fsck("-n b.img") == 0);

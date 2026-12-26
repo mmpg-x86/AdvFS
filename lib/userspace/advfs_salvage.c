@@ -975,7 +975,8 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	return rc;
 }
 
-/* Files that no directory names, in lost+found/#<tag> */
+/* Files that no directory names, in lost+found/#<tag>.  Each one is a problem:
+ * without a message nobody would look there. */
 static int
 copy_lost(struct sv *sv, const advfs_file_t *f, int top, int *lf)
 {
@@ -1011,6 +1012,9 @@ copy_lost(struct sv *sv, const advfs_file_t *f, int top, int *lf)
 		snprintf(name, sizeof(name), "#%u.%x.%u.%u", f->tag.num,
 		    f->tag.seq, f->cell.page, f->cell.cell);
 	sv->cur = sv->lf_dir;
+	/* What is in a directory keeps its name, but nobody knows this one */
+	bad(sv, name, f->tag.num, "its name is lost, the copy is in %s",
+	    sv->lf);
 	rc = copy_entry(sv, f, *lf, name);
 	sv->cur = 0;
 	(void)seen(sv, f->tag.num, true);	/* there is no other way */
