@@ -271,6 +271,9 @@ replays(void)
 	advfs5_hdr_seal(&h);
 	TOOL("cmp $one $one.old && echo same", 0, "same");
 	put(fd[0], ADVFS5_HDR_POS, &h, sizeof(h));
+	h.pos = ADVFS_W64((uint64_t)ADVFS5_HDR_NEAR_POS);
+	advfs5_hdr_seal(&h);
+	put(fd[0], ADVFS5_HDR_NEAR_POS, &h, sizeof(h));
 	TOOL("cp $one $one.old; $replay $one replay", 1, "features");
 	TOOL("cmp $one $one.old && rm $one.old && echo same", 0, "same");
 	put(fd[0], ADVFS5_HDR_NEAR_POS, zero, sizeof(h));
