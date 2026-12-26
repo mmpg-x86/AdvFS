@@ -71,6 +71,9 @@ struct tagst {
 	bool		 broken;	/* its map or a name has an error left */
 	bool		 no_target;	/* a symlink without its target */
 	bool		 deleted;	/* while it was in use */
+	bool		 fresh;		/* its attributes are new */
+	bool		 unsure;	/* it can have blocks of another file */
+	uint32_t	 in;		/* a directory that has a name of it */
 	uint16_t	 seq;
 	uint32_t	 nlink;		/* as stored */
 	uint32_t	 names;		/* directory entries, without . and .. */
@@ -1495,6 +1498,31 @@ volume_missing(struct ck *ck)
 	return 0;
 }
 
+/* The uuid of the domain from a good domain root on a volume other than 1.  All
+ * volumes have the same, or they are not mounted together. */
+static bool
+other_uuid(struct ck *ck, const advfs_domain_id_t *id, advfs_uuid_t *uuid)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	advfs_domain_root_t dr;
+	const advfs_volume_t *v;
+	uint32_t i;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		v = &ck->dom->vol[i];
+		if (v->vd == 1 || advfs_dom_read(ck->dom, v->vd,
+		    MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
+			continue;
+		memcpy(&dr, buf, sizeof(dr));
+		if (advfs_domain_root_validate(&dr) != ADVFS_E_OK ||
+		    memcmp(&dr.domain_id, id, sizeof(*id)) != 0)
+			continue;
+		memcpy(uuid, &dr.domain_uuid, sizeof(*uuid));
+		return true;
+	}
+	return false;
+}
+
 /*
  * The first volumes of the port did not have a domain root, and no kernel
  * module mounts them without one.  All that it needs is in other places.
@@ -1504,15 +1532,14 @@ volume_missing(struct ck *ck)
 static bool
 root_make(struct ck *ck, uint8_t *buf, advfs_domain_root_t *dr)
 {
-	uint8_t other[ADVFS_PGSZ];
 	advfs_bmt_page_t pg;
 	advfs_vol_member_t vm;
 	const advfs_domain_attr_t *da = NULL;
 	const advfs_volume_t *w;
 	advfs_domain_id_t id;
-	advfs_domain_root_t dr2;
+	advfs_uuid_t uuid;
 	uint32_t crc, i, n = 0;
-	bool uuid = false;
+	bool known;
 
 	if (advfs_rsv_read(ck->dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK)
 		da = advfs_rec_find(&pg.bsMCA[ADVFS_RBMT_ATTR_CELL],
@@ -1543,17 +1570,8 @@ root_make(struct ck *ck, uint8_t *buf, advfs_domain_root_t *dr)
 			return false;
 		}
 	}
-	/* All volumes have the same uuid, or they are not mounted together */
-	for (i = 0; da != NULL && i < ck->dom->nvol && !uuid; i++) {
-		w = &ck->dom->vol[i];
-		if (w->vd == 1 || advfs_dom_read(ck->dom, w->vd,
-		    MSFS_FAKE_SB_BLK, other) != ADVFS_E_OK)
-			continue;
-		memcpy(&dr2, other, sizeof(dr2));
-		uuid = advfs_domain_root_validate(&dr2) == ADVFS_E_OK &&
-		    memcmp(&dr2.domain_id, &id, sizeof(id)) == 0;
-	}
-	if (da != NULL && !uuid && ck->dom->nvol > 1) {
+	known = da != NULL && other_uuid(ck, &id, &uuid);
+	if (da != NULL && !known && ck->dom->nvol > 1) {
 		(void)prob(ck, NOFIX, "the domain root is missing, and no "
 		    "other volume has a good one");
 		ck->res->fatal = true;
@@ -1582,9 +1600,8 @@ root_make(struct ck *ck, uint8_t *buf, advfs_domain_root_t *dr)
 	dr->rbmt_blk = ADVFS_W32(MSFS_RESERVED_BLKS);
 
 	/* Without others any uuid will do, but not another one each time */
-	if (uuid) {
-		memcpy(&dr->domain_uuid, &dr2.domain_uuid,
-		    sizeof(dr->domain_uuid));
+	if (known) {
+		memcpy(&dr->domain_uuid, &uuid, sizeof(uuid));
 	} else {
 		crc = ADVFS_W32(advfs_crc32c(&id, sizeof(id)));
 		memcpy(&dr->domain_uuid, &id, sizeof(id));
@@ -1604,6 +1621,7 @@ check_super(struct ck *ck)
 	const advfs_volume_t *v = advfs_dom_vol(ck->dom, 1), *w;
 	advfs_domain_root_t dr;
 	advfs_vol_member_t vm;
+	advfs_uuid_t uuid;
 	uint32_t magic, i, members = 0, vds, cnt;
 	bool changed = false, bad = false, kept = false, agree = false;
 	int rc;
@@ -1701,6 +1719,16 @@ check_super(struct ck *ck)
 		    "of the domain was not given");
 		ck->res->missing_vol = true;
 		return;
+	}
+
+	/* Of a damaged root any part can be wrong, and that of another volume
+	 * is good */
+	if (rc != ADVFS_E_OK && other_uuid(ck, &dr.domain_id, &uuid) &&
+	    memcmp(&uuid, &dr.domain_uuid, sizeof(uuid)) != 0 &&
+	    prob(ck, SAFE, "domain root: the UUID is not that of the other "
+	    "volumes")) {
+		memcpy(&dr.domain_uuid, &uuid, sizeof(uuid));
+		bad = true;
 	}
 
 	/* The member table ends at the magic number at the latest */
@@ -1810,9 +1838,14 @@ check_roots(struct ck *ck)
 		return;
 	for (i = 0; i < ck->dom->nvol; i++) {
 		v = &ck->dom->vol[i];
-		if (v->vd == 1 || !advfs_vol_member(ck->dom, v,
-		    &dr.domain_id) || advfs_dom_read(ck->dom, v->vd,
-		    MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
+		if (v->vd == 1)
+			continue;
+		if (advfs_dom_read(ck->dom, v->vd, MSFS_FAKE_SB_BLK, buf) !=
+		    ADVFS_E_OK) {
+			io_error(ck, v->vd, "superblock at", MSFS_FAKE_SB_BLK);
+			continue;
+		}
+		if (!advfs_vol_member(ck->dom, v, &dr.domain_id))
 			continue;
 		memcpy(&dr2, buf, sizeof(dr2));
 		valid = advfs_domain_root_validate(&dr2) == ADVFS_E_OK;
@@ -2705,11 +2738,11 @@ known_rec(const advfs_mcell_rec_t *hdr)
 	    hdr->bCnt <= ADVFS_BSC_R_SZ - ATTR_OFF;
 }
 
-/* Whether the time of day in the attributes is one */
+/* Whether this field of a record can be the microseconds of a time */
 static bool
-nsec_ok(int32_t t)
+usec_ok(int32_t t)
 {
-	return t >= 0 && t < 1000000000;
+	return ADVFS_R32((uint32_t)t) < 1000000U;
 }
 
 /* The same, but one of the first two entries can be damaged */
@@ -2750,8 +2783,8 @@ attr_likely(struct ck *ck, const advfs_file_t *f, const advfs_fs_stat_t *st,
 	/* Not every module stored the tag here */
 	return a->size >= 0 && a->size / ADVFS_PGSZ < INT32_MAX &&
 	    a->nlink <= UINT16_MAX && a->dir.num < ck->ntags &&
-	    (ino == 0 || ino == f->tag.num) && nsec_ok(a->atime_ns) &&
-	    nsec_ok(a->mtime_ns) && nsec_ok(a->ctime_ns);
+	    (ino == 0 || ino == f->tag.num) && usec_ok(st->advfs_st_uatime) &&
+	    usec_ok(st->advfs_st_umtime) && usec_ok(st->advfs_st_uctime);
 }
 
 /* Whether a file or directory has the pages for a size, and no others */
@@ -2848,6 +2881,9 @@ check_attr_rec(struct ck *ck, advfs_file_t *f)
 		st.advfs_st_mode = ADVFS_W32(a.mode &
 		    ~(uint32_t)(S_ISUID | S_ISGID));
 	}
+	if (ck->tag[f->tag.num].unsure && type == S_IFREG)
+		st.advfs_st_mode = ADVFS_W32(ADVFS_R32(st.advfs_st_mode) &
+		    (S_IFMT | 0700U));
 	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its "
 	    "attributes has a damaged header%s", f->tag.num, how)) {
 		/* What it is, and what is in it, is not known */
@@ -2870,6 +2906,7 @@ check_attr_rec(struct ck *ck, advfs_file_t *f)
 		f->mc = pg.bsMCA[f->cell.cell];
 		advfs_attr_decode(&st, &f->attr);
 		f->has_attr = true;
+		ck->tag[f->tag.num].fresh = true;
 	}
 	done(ck, rc, "writing the attributes");
 }
@@ -3331,6 +3368,68 @@ map_owners(struct ck *ck)
 	return true;
 }
 
+/* Whether some block of the domain is in use without an owner.  It can be one
+ * of any file: the mcells of a file, and its blocks, can be on several volumes.
+ * Needs map_owners(). */
+static bool
+any_leaks(const struct ck *ck)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		if (ck->vol[i].leaks)
+			return true;
+	}
+	return false;
+}
+
+/* Whether another mcell has a block of those in the ones behind c, which are
+ * not damaged, or the volume itself uses it */
+static bool
+chain_shared(struct ck *ck, const advfs_cell_ref_t *c)
+{
+	const advfs_extent_t *x;
+	const struct volst *s;
+	advfs_cell_ref_t at = *c, next;
+	advfs_bmt_page_t pg;
+	uint32_t i, k, b, n, blk, cnt, tag = 0;
+	uint64_t left = 0;
+	bool raw;
+
+	/* A damaged chain can go around in a circle.  No file has more blocks
+	 * than there are. */
+	for (i = 0; i < ck->dom->nvol; i++)
+		left += ck->vol[i].pgs;
+	for (k = 0; k < ADVFS_MAX_CHAIN; k++, at = next) {
+		s = vol_st(ck, at.vd);
+		if (s == NULL || at.cell >= ADVFS_BSPG_CELLS ||
+		    cell_read(ck, &at, &pg) != ADVFS_E_OK)
+			return false;
+		/* The map ends in front of an mcell of another file */
+		if (k == 0)
+			tag = pg.bsMCA[at.cell].tag.num;
+		if (pg.bsMCA[at.cell].tag.num != tag)
+			return false;
+		n = cell_extents(&pg.bsMCA[at.cell], &x, &next, &raw);
+		if (next.vd == 0 && (next.page != 0 || next.cell != 0))
+			next.vd = at.vd;
+		for (i = 0; i < n && !raw; i++) {
+			if (!cell_run(ck, s, x, i, n, &next, &blk, &cnt))
+				continue;
+			if (cnt > left)
+				return false;
+			left -= cnt;
+			for (b = blk; b - blk < cnt; b++) {
+				if (bit_get(s->twice, b) || bit_get(s->rsv, b))
+					return true;
+			}
+		}
+		if (next.vd == 0)
+			return false;
+	}
+	return false;
+}
+
 /*
  * Whether another mcell has a block of those in c, which has a damaged header,
  * or the volume itself uses it.  *same: the other one has a damaged header as
@@ -3379,7 +3478,7 @@ map_sure(struct ck *ck, const advfs_file_t *f, const advfs_extent_rec_t *xr,
 	const uint32_t blk = ADVFS_R32(x[0].vdBlk), pgs = ADVFS_R32(x[1].bfPage);
 	uint32_t b;
 
-	if (s == NULL || s->sbm == NULL || s->leaks ||
+	if (s == NULL || s->sbm == NULL || any_leaks(ck) ||
 	    ADVFS_R32(xr->chainVdIndex) != 0 || ADVFS_R32(x[0].bfPage) != 0)
 		return false;
 	if (cnt == 1)
@@ -3440,7 +3539,7 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 	advfs_mcell_rec_t map;
 	advfs_extent_rec_t xr;
 	advfs_file_t g;
-	bool sure = false, same;
+	bool sure = false, same, unsure;
 	uint32_t n;
 	int rc;
 
@@ -3468,6 +3567,14 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		    "same blocks", num);
 		return true;
 	}
+	/* The rest can be most of the file, and good.  But a copy of the block
+	 * would show the other file to the owner of this one. */
+	if (chain_shared(ck, &f->cell)) {
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header, and something else has some of its "
+		    "blocks", num);
+		return true;
+	}
 
 	advfs_dom_save(ck->dom);
 	rc = map_rec_write(ck, f, &g);
@@ -3476,11 +3583,23 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		advfs_file_close(&g);
 	}
 	advfs_dom_undo(ck->dom);
+	/* If the map is wrong, its right blocks are some of those that nobody
+	 * has, and the ones that it leads to can be from a deleted file */
+	unsure = !sure && any_leaks(ck);
 	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its extent "
-	    "map has a damaged header", num))
+	    "map has a damaged header%s", num, unsure ? ", and it is not sure "
+	    "that the blocks are its own: only the owner can use it then" : ""))
 		return true;
 	rc = map_rec_write(ck, f, &g);
+	if (rc == ADVFS_E_OK && unsure && g.has_attr &&
+	    (g.attr.mode & S_IFMT) == S_IFREG) {
+		g.attr.mode &= S_IFMT | 0700U;
+		rc = attr_store(ck, &g);
+		if (rc != ADVFS_E_OK)
+			advfs_file_close(&g);
+	}
 	if (rc == ADVFS_E_OK) {
+		ck->tag[num].unsure = unsure;
 		advfs_file_close(f);
 		*f = g;
 	}
@@ -3542,7 +3661,8 @@ has_more(const struct ck *ck, uint32_t num, uint32_t seq)
 	return false;
 }
 
-enum whose { CELL_OURS, CELL_COPY, CELL_DOUBT };
+/* CELL_EMPTY: that of an empty file, probably of ours */
+enum whose { CELL_OURS, CELL_EMPTY, CELL_COPY, CELL_DOUBT };
 
 /*
  * The tag num leads to the mcell mc at c, which has the tag of another file.
@@ -3550,7 +3670,8 @@ enum whose { CELL_OURS, CELL_COPY, CELL_DOUBT };
  * other file, at other: then its contents, owner and mode are those of the
  * other file, and this one is lost.  other is NULL if there is no such file.
  * Then the mcell can still be that of a file that was deleted since, if a write
- * was lost.  The blocks of the right one would have no owner in that case.
+ * was lost.  The blocks of the right one would have no owner in that case, but
+ * if both files are empty, nothing tells them apart.
  */
 static enum whose
 cell_whose(struct ck *ck, uint32_t num, uint32_t seq, const advfs_cell_ref_t *c,
@@ -3561,7 +3682,7 @@ cell_whose(struct ck *ck, uint32_t num, uint32_t seq, const advfs_cell_ref_t *c,
 	const advfs_fs_stat_t *st;
 	advfs_cell_ref_t next;
 	advfs_bmt_page_t pg;
-	uint32_t ino, mode, i;
+	uint32_t ino, mode;
 	bool any, plain;
 
 	xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
@@ -3604,11 +3725,9 @@ cell_whose(struct ck *ck, uint32_t num, uint32_t seq, const advfs_cell_ref_t *c,
 	if ((!any && !plain) || ADVFS_R32(mc->tag.seq) != seq ||
 	    (next.vd == 0 && has_more(ck, num, seq)))
 		return CELL_DOUBT;
-	for (i = 0; i < ck->dom->nvol; i++) {
-		if (ck->vol[i].leaks)
-			return CELL_DOUBT;
-	}
-	return CELL_OURS;
+	if (any_leaks(ck))
+		return CELL_DOUBT;
+	return any ? CELL_OURS : CELL_EMPTY;
 }
 
 /* Whether a tag that is not in use belongs to a file nevertheless: there is a
@@ -3639,6 +3758,7 @@ cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 	const advfs_cell_ref_t *other = NULL;
 	advfs_tag_record_t orec;
 	advfs_bmt_page_t pg;
+	advfs_fs_stat_t *st;
 	advfs_mcell_t *mc;
 	enum whose whose;
 	bool missed = false;
@@ -3654,9 +3774,8 @@ cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 		return false;
 	mc = &pg.bsMCA[c.cell];
 	has = ADVFS_R32(mc->tag.num);
-	if (mc->linkSegment != 0 ||
-	    advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(advfs_fs_stat_t),
-	    NULL) == NULL ||
+	st = advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(*st), NULL);
+	if (mc->linkSegment != 0 || st == NULL ||
 	    advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(advfs_extent_rec_t),
 	    NULL) == NULL)
 		return false;
@@ -3688,8 +3807,13 @@ cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 		return false;
 	}
 	if (!prob(ck, RISK, "tag %u: its mcell %u.%u on volume %u has the tag "
-	    "%u", num, c.page, c.cell, c.vd, has))
+	    "%u%s", num, c.page, c.cell, c.vd, has, whose == CELL_EMPTY ?
+	    ", and can be the one of a deleted empty file: only the owner in "
+	    "it can use the file then" : ""))
 		return false;
+	if (whose == CELL_EMPTY)
+		st->advfs_st_mode = ADVFS_W32(ADVFS_R32(st->advfs_st_mode) &
+		    (S_IFMT | 0700U));
 	mc->tag.num = ADVFS_W32(num);
 	mc->tag.seq = ADVFS_W32(ADVFS_R16(rec->u.inuse.seqNo));
 	rc = cell_write(ck, &c, &pg);
@@ -4498,6 +4622,7 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 		    "the name \"%s\" twice", dir, nm));
 
 	t->names++;
+	t->in = dir;
 	ck->tag[dir].children++;
 	if (t->state == T_DIR) {
 		t->parent = dir;
@@ -4842,6 +4967,12 @@ check_tree(struct ck *ck)
 		t = &ck->tag[num];
 		if ((t->state != T_FILE && t->state != T_DIR) || !t->has_attr)
 			continue;
+		/* What the damage has left does not tell where it is */
+		if (t->fresh && t->in != 0 && !ck->hold) {
+			advfs_dom_save(ck->dom);
+			done(ck, parent_store(ck, num, t->in),
+			    "writing the attributes");
+		}
 		want = t->state == T_DIR ? 2U + t->subdirs : t->names;
 		if (t->nlink == want || (t->names == 0 &&
 		    num != ADVFS_TAG_ROOT))

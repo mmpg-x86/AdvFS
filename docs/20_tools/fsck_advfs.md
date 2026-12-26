@@ -91,6 +91,7 @@ Nothing is repaired and the exit status is 4.  Save the files with `-S`.
 | `volume <v>: its copy of the domain root is damaged, so it cannot be mounted` | `-p` and `-y` write a copy of the domain root of volume 1. |
 | `volume <v>: its copy of the domain root is that of another domain, so it cannot be mounted` | `-y` writes a copy of the domain root of volume 1.  `-p` does not. |
 | `domain root: the magic number is missing` | `-p` and `-y` write the number.  All else in the domain root is good. |
+| `domain root: the UUID is not that of the other volumes` | `-p` and `-y` take the UUID from the good copy on another volume.  It comes with a wrong checksum or a damaged domain root.  A damaged domain root needs `-y`. |
 
 A tag is damaged if its entry in the tag directory is not in use, or leads to
 no valid mcell, but the first mcell of its file is still there.  This holds
@@ -113,6 +114,9 @@ is taken from the copy on another volume.  A UUID is only made from the domain
 id for a domain of one volume.  If these attributes cannot be read, there is no
 repair.
 
+If the domain root has a wrong checksum or is damaged, its UUID can be wrong
+too.  The one of a good copy on another volume of the domain is then used.
+
 The other volumes of a domain have a copy of the domain root.  The Linux module
 mounts such a volume only if its copy is valid and has the UUID of volume 1.
 
@@ -129,7 +133,7 @@ name then gets one in `lost+found`.
 |---------|----------------|
 | `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too in the case below. |
 | `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file a new tag. |
-| `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`. |
+| `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`.  For an empty file see below. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>, and it is not known which file it belongs to` | Nothing.  See below. |
 
 The exception is a directory that is not damaged and is empty, or has only
@@ -164,6 +168,14 @@ lost.  So unless the attributes name file `<n>`, it is also not known if
 No option repairs this.  The exit status is 4, and nothing of the file is freed
 or changed.  A wrong guess could make a file that only its owner may read
 readable under another name.
+
+An empty regular file has no blocks that could show whose mcell it is.  So the
+owner and the mode in it can be those of an empty file that was deleted.  If
+the mcell has no blocks and the attributes do not name file `<n>`, the message
+ends with `, and can be the one of a deleted empty file: only the owner in it
+can use the file then`.  `-y` still writes `<n>` into the mcell, but takes away
+all rights of the group and of others.  Check the owner and the mode of the
+file afterwards, and set them with `chown` and `chmod` if they are wrong.
 
 Nothing is left to keep of a file that was deleted, of one without blocks and
 attributes, or of one whose blocks are all in use by others.  Its mcells are
@@ -333,11 +345,12 @@ deleted: its link count is wrong.  It is reported as `[LEAK] file <tag> has no n
 | Repairs that can lose something | no | no | yes |
 
 Repairs that lose nothing are, for example, the storage bitmap, free lists,
-the checksum of the domain root, a damaged copy of it on another volume, a
-damaged entry of the tag directory whose file is found, a missing or wrong `.`
-or `..` in a directory, wrong link counts, and some damaged headers of the
-attributes and of extent maps (see below).  The messages for `.` are
-`directory <n>: "." is tag <m>` and `directory <n> has no "."`.
+the checksum of the domain root, its UUID if another volume has the right one,
+a damaged copy of it on another volume, a damaged entry of the tag directory
+whose file is found, a missing or wrong `.` or `..` in a directory, wrong link
+counts, and some damaged headers of the attributes and of extent maps (see
+below).  The messages for `.` are `directory <n>: "." is tag <m>` and
+`directory <n> has no "."`.
 
 Repairs that can lose something are, for example, removing a name that points
 to no file, freeing a tag without a valid mcell, cutting a damaged extent map,
@@ -420,17 +433,27 @@ another kind, unless everything else says that it holds the attributes.
 With `tag <n>: the record with its extent map has a damaged header`, the type
 or the size of that record is damaged.  Before it repairs this, `fsck_advfs`
 looks at the extents of all mcells, also of files that no tag leads to.  If
-another mcell or the volume itself has one of the blocks, the map never comes
-back.  The message is then `tag <n> has no valid extent record`, and `-y` frees
-the file.  The other owner keeps its blocks.  The same message is used if the
-record behind the header makes no sense.  If a page of the metadata cannot be
-read, the message ends with `, and it is not known whether other files have its
-blocks`, and there is no repair.
+another mcell or the volume itself has one of the blocks of the first mcell of
+the map, the map never comes back.  The message is then
+`tag <n> has no valid extent record`, and `-y` frees the file.  The other owner
+keeps its blocks.  The same message is used if the record behind the header
+makes no sense.  If a page of the metadata cannot be read, or mcells name the
+same blocks too often to count them all, the message ends with
+`, and it is not known whether other files have its blocks`, and there is no
+repair.
 
 The message can also end with `, and so has another one with the same blocks`.
 Either of the two files can have the right map, so neither is written, and
 `fsck_advfs` exits with 4, also with `-y`.  Save the files with `-S`.  It cannot
 copy the contents of these two.
+
+The message can also end with `, and something else has some of its blocks`.
+Then the shared blocks are in the mcells behind the first one.  Nothing is
+written to the file, also with `-y`, and `fsck_advfs` exits with 4.  The rest of
+the file can be good, but a copy of a shared block could show the contents of
+another file to the owner of this one.  Save the file with `-S`.  It
+[copies the file](#a-damaged-header-of-an-extent-map), but the contents of the
+copy can be wrong.
 
 `-p` repairs an extent map only if also all of this is true:
 
@@ -438,12 +461,18 @@ copy the contents of these two.
 - the number of pages fits the file size,
 - the blocks are marked in use in the storage bitmap,
 - the type of the file agrees with its contents,
-- no block on the volume is allocated without an owner.
+- no block on any volume of the domain is allocated without an owner.
 
 If the map were wrong, the right blocks would be without an owner.  So after a
 crash that left such blocks, `-y` is needed.  It is also needed if both headers
 are damaged.  It repairs both.  `-n` then shows only the message for the
 extent map.
+
+If any volume of the domain has blocks without an owner, the map is never
+sure.  The message then ends with `, and it is not sure that the blocks are its
+own: only the owner can use it then`.  With `-y` a regular file keeps only the
+permission bits of its owner.  The group and all others lose their rights, and
+set-id bits are removed.
 
 If the first pass of `-p` finds anything that needs `-y`, or that has no
 repair, `-p` repairs nothing.  The same is so if the journal cannot be read or

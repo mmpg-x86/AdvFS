@@ -1291,7 +1291,7 @@ static void
 attr_body(void)
 {
 	enum { GARB, SUID, SGID, CHR, HUGE_SIZE, SHORT, DIRTYPE, FIFO, HIGH,
-	    INO, NOLINK, NBODY };
+	    INO, ATIME, MTIME, CTIME, NOLINK, NBODY };
 	const uint32_t off = 80;
 	uint8_t want[ADVFS_PGSZ], page[ADVFS_PGSZ];
 	advfs_fs_stat_t st;
@@ -1330,6 +1330,15 @@ attr_body(void)
 		case FIFO: mode = S_IFIFO | 0666U; break;
 		case HIGH: mode |= 0x10000U; break;
 		case INO: st.advfs_st_ino.num = ADVFS_W32(FIRST); break;
+		case ATIME:
+			st.advfs_st_uatime = (int32_t)ADVFS_W32(1000000U);
+			break;
+		case MTIME:
+			st.advfs_st_umtime = (int32_t)ADVFS_W32(1000000U);
+			break;
+		case CTIME:
+			st.advfs_st_uctime = (int32_t)ADVFS_W32(UINT32_MAX);
+			break;
 		case NOLINK: st.advfs_st_nlink = 0; break;
 		}
 		if (i != GARB)
@@ -1367,6 +1376,20 @@ attr_body(void)
 		advfs_file_close(&f);
 		CHECK(check(false, false).nerr == 0);
 	}
+
+	/* The new ones say in which directory the file is */
+	fill();
+	root_name("name", FIRST + 1U);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
+	memset(pg.bsMCA[1].bsMR0 + off, 0xa5, sizeof(hdr) + sizeof(st));
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(check(true, true).nleft == 0);
+	CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+	CHECK(f.has_attr && f.attr.mode == (S_IFREG | 0600U));
+	CHECK(f.attr.dir.num == ADVFS_TAG_ROOT && f.attr.dir.seq != 0);
+	advfs_file_close(&f);
+	CHECK(check(false, false).nerr == 0);
 
 	/* A type that other records have does not hide them */
 	fill();
@@ -1497,6 +1520,9 @@ map_over(void)
 		if (advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK) {
 			/* Not even a copy of its contents */
 			CHECK((f.map.err == ADVFS_MAP_OK) == (i == LEAKED));
+			/* Whose contents these were is not known */
+			CHECK(f.attr.mode == (S_IFREG |
+			    (i == LEAKED ? 0600U : 0644U)));
 			advfs_file_close(&f);
 		}
 		if (i == LEAKED || i == OWN_CHAIN_HDR || i == NO_VOLUME)
@@ -1520,6 +1546,35 @@ map_over(void)
 		advfs_file_close(&f);
 		CHECK(check(false, false).nerr == 0);
 	}
+}
+
+/*
+ * The header of an extent map is damaged, and a block of a chained mcell is
+ * that of another file.  The rest can be good, so the file is not freed, but it
+ * gets no copy of the block either.
+ */
+static void
+chain_over(void)
+{
+	advfs_mcell_rec_t hdr;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
+	memcpy(&hdr, pg.bsMCA[0].bsMR0, sizeof(hdr));
+	hdr.type = 9;
+	memcpy(pg.bsMCA[0].bsMR0, &hdr, sizeof(hdr));
+	chain_rec(&pg, 0)->bsXA[3].vdBlk = ADVFS_W32(BLK + 200U);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(check(true, true).nleft == 1);
+	CHECK(advfs_file_open(&dom, FIRST, &f) == ADVFS_E_OK);
+	CHECK(f.map.err == ADVFS_MAP_NOREC && f.attr.mode == (S_IFREG | 0644U));
+	advfs_file_close(&f);
+	CHECK(advfs_file_open(&dom, FIRST + 2U, &f) == ADVFS_E_OK);
+	CHECK(f.map.err == ADVFS_MAP_OK && f.map.npages == 1);
+	advfs_file_close(&f);
 }
 
 /* Entries that all lead to the same blocks do not add up without an end */
@@ -2186,6 +2241,7 @@ main(void)
 
 	printf("== a damaged map with blocks of another file\n");
 	map_over();
+	chain_over();
 
 	printf("== a map larger than the domain\n");
 	endless_map();

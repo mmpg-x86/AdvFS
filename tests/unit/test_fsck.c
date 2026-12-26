@@ -20,6 +20,7 @@
 #include "advfs/advfs_errno.h"
 #include "advfs/ods_log.h"
 #include "advfs/ods_validate.h"
+#include "advfs_check.h"
 #include "advfs_dom.h"
 #include "advfs_jrnl.h"
 #include "advfs_props.h"
@@ -323,6 +324,101 @@ open_dom(advfs_dom_t *dom, const char *name)
 	return advfs_dom_open(dom, paths, 1, ADVFS_DOM_RW);
 }
 
+static advfs_io_ops_t good_io;
+
+/* A disk whose superblock cannot be read */
+static int
+no_super(void *ctx, uint64_t off, void *buf, size_t len)
+{
+	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
+
+	if (off < sb + ADVFS_PGSZ && sb < off + len)
+		return ADVFS_E_IO;
+	return good_io.read(ctx, off, buf, len);
+}
+
+/* The superblock of the second volume cannot be read any more */
+static void
+check_unread(const char *name, const char *name2)
+{
+	char path[2][64];
+	char *const paths[] = { path[0], path[1] };
+	advfs_check_opt_t opt;
+	advfs_check_res_t res;
+	advfs_dom_t dom;
+	FILE *f = tmpfile();
+	size_t n;
+
+	snprintf(path[0], sizeof(path[0]), "%s/%s", dir, name);
+	snprintf(path[1], sizeof(path[1]), "%s/%s", dir, name2);
+	CHECK(f != NULL);
+	if (f == NULL)
+		return;
+	CHECK(advfs_dom_open(&dom, paths, 2, 0) == ADVFS_E_OK);
+	good_io = dom.vol[1].io;
+	dom.vol[1].io.read = no_super;
+	memset(&opt, 0, sizeof(opt));
+	opt.out = f;
+	advfs_check(&dom, &opt, &res);
+	advfs_dom_close(&dom);
+	rewind(f);
+	n = fread(out, 1, sizeof(out) - 1U, f);
+	out[n] = 0;
+	fclose(f);
+	CHECK(res.nio > 0);
+	CHECK(strstr(out, "volume 2: read error, superblock") != NULL);
+}
+
+/*
+ * The header of an extent map is damaged, and volume 2 has a block that no file
+ * has.  It can be the right one of this file, whose mcells and blocks can be on
+ * any volume.  So the map is no proof, and what it leads to is only for the
+ * owner.
+ */
+static void
+leak_on_other(const char *name, const char *name2)
+{
+	char path[2][64], cmd[128];
+	char *const paths[] = { path[0], path[1] };
+	static const char *const names[] = { "map" };
+	static const uint32_t tags[] = { 20 };
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	advfs_file_t f;
+	uint32_t i;
+	int rc;
+
+	snprintf(path[0], sizeof(path[0]), "%s/%s", dir, name);
+	snprintf(path[1], sizeof(path[1]), "%s/%s", dir, name2);
+	for (i = 0; i < 2U; i++) {
+		CHECK(advfs_dom_open(&dom, paths, 2, ADVFS_DOM_RW) ==
+		    ADVFS_E_OK);
+		if (i == 0)
+			rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "map\n",
+			    true) | add_names(&dom, names, tags, 1);
+		else
+			rc = advfs_sbm_modify(&dom, 2, BLK + 70U, 1, true);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		pg.bsMCA[0].bsMR0[2] ^= 8U;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+
+		snprintf(cmd, sizeof(cmd), "-p %s %s", name, name2);
+		CHECK(fsck(cmd) == (i == 0 ? 1 : 4));
+		snprintf(cmd, sizeof(cmd), "-y %s %s", name, name2);
+		CHECK(fsck(cmd) == (i == 0 ? 0 : 1));
+		CHECK((strstr(out, "only the owner can use it") != NULL) ==
+		    (i != 0));
+		CHECK(advfs_dom_open(&dom, paths, 2, 0) == ADVFS_E_OK);
+		CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
+		CHECK(f.map.err == ADVFS_MAP_OK && f.attr.mode ==
+		    (S_IFREG | (i == 0 ? 0644U : 0600U)));
+		advfs_file_close(&f);
+		advfs_dom_close(&dom);
+	}
+}
+
 /* Make name, a copy of the volume from, volume 2 of the same domain or of
  * another one */
 static int
@@ -566,6 +662,28 @@ test_no_root(void)
 			CHECK(sh("cmp u.img w.img && cmp w2.img w3.img") == 0);
 		}
 	}
+
+	/* The uuid of volume 1 is damaged.  The good one of volume 2 stays. */
+	CHECK(sh("cp v.img u.img && cp u2.img w2.img") == 0);
+	/* This byte of a random UUID is never an X */
+	snprintf(cmd, sizeof(cmd), "printf X | dd of=u.img bs=1 seek=%zu "
+	    "conv=notrunc", MSFS_FAKE_SB_BLK * (size_t)ADVFS_PGSZ +
+	    offsetof(advfs_domain_root_t, domain_uuid) + 6U);
+	CHECK(sh(cmd) == 0);
+	CHECK(fsck("-n u.img w2.img") == 4);
+	CHECK(strstr(out, "the UUID is not that of the other volumes") !=
+	    NULL);
+	CHECK(fsck("-y u.img w2.img") == 1);
+	CHECK(fsck("-n u.img w2.img") == 0);
+	/* The superblock is at block 16 */
+	CHECK(sh("cmp -i 131072 -n 8192 u2.img w2.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(dom.vol[0].io.read(dom.vol[0].io.ctx,
+	    (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ, &dr, sizeof(dr)) == 0);
+	CHECK(memcmp(&dr, &old, sizeof(dr)) == 0);
+	advfs_dom_close(&dom);
+	check_unread("u.img", "w2.img");
+	leak_on_other("u.img", "w2.img");
 
 	/* Only the magic number and the entry of volume 2 are lost.  The number
 	 * of volumes in the root is still right. */
@@ -827,6 +945,7 @@ test_cell_of_other(void)
 		{ "all of a deleted file, but the rest of the map is there",
 		    DOUBT },
 		{ "no tag, and both of two maps are damaged", DOUBT },
+		{ "all of a deleted empty file, and this one is empty", BACK },
 	};
 	advfs_extent_rec_t *xr[2];
 	advfs_xtra_xt_t *xx;
@@ -863,10 +982,10 @@ test_cell_of_other(void)
 				return;
 		}
 		for (i = 0; i < 2 && (k == 6 || k == 7 || k == 11 ||
-		    ((k == 18 || k == 19) && i == 0)); i++) {
+		    ((k == 18 || k == 19 || k == 25) && i == 0)); i++) {
 			st[i]->advfs_st_size = 0;
 			st[i]->advfs_st_mode = ADVFS_W32(k == 6 || k == 19 ?
-			    S_IFCHR | 0666U : k == 7 || k == 18 ?
+			    S_IFCHR | 0666U : k == 7 || k == 18 || k == 25 ?
 			    S_IFREG | 0644U :
 			    S_IFREG | 04755U);
 			xr[i]->firstXtnt.xCnt = ADVFS_W16(1);
@@ -891,7 +1010,8 @@ test_cell_of_other(void)
 		if (k != 9 && k != 13)
 			mc[0].tag.num = k == 5 ||
 			    k == 12 || k == 15 || k == 16 || k == 24 ? 0 : mc[1].tag.num;
-		if (k == 14 || (k >= 17 && k <= 20) || k == 22 || k == 23)
+		if (k == 14 || (k >= 17 && k <= 20) || k == 22 || k == 23 ||
+		    k == 25)
 			mc[0].tag.num = ADVFS_W32(22);
 		/* The blocks of a deleted file are free */
 		if (k == 17)
@@ -995,12 +1115,22 @@ test_cell_of_other(void)
 		if (t[k].then == DOUBT)
 			CHECK(memcmp(&pg.bsMCA[0], &was, sizeof(was)) == 0);
 		CHECK(pg.bsMCA[3].tag.num == 0);
+		if (k == 7 || k == 25) {
+			/* The mode can be that of the deleted one */
+			CHECK(strstr(out, "only the owner in it") != NULL);
+			st[0] = advfs_rec_find(&pg.bsMCA[0],
+			    ADVFS_BMTR_FS_STAT, sizeof(*st[0]), NULL);
+			CHECK(st[0] != NULL && st[0]->advfs_st_mode ==
+			    ADVFS_W32(S_IFREG | 0600U));
+		} else {
+			CHECK(strstr(out, "only the owner in it") == NULL);
+		}
 		advfs_dom_close(&dom);
 		CHECK(sh("rm -rf so && mkdir so") == 0);
 		rc = fsck("-S so o.img");
 		CHECK(rc == (t[k].then == DOUBT || k == 6 ? 4 : 0));
 		CHECK((sh("test -e so/open") == 0) == (t[k].then == BACK));
-		if (k == 6 || k == 7 || k == 11)
+		if (k == 6 || k == 7 || k == 11 || k == 25)
 			continue;
 		CHECK(sh("cat so/secret") == 0 && strcmp(out, "secret\n") == 0);
 		CHECK(sh("grep -rl secret so") == 0 &&
