@@ -367,9 +367,9 @@ clear_ours(struct back *b, uint64_t pos, size_t off, bool *any)
 }
 
 /* The upgrade did not get to its header.  Files can have taken the blocks that
- * it has written since then. */
+ * it has written since then.  *any: something was there, or can still be. */
 static int
-clear_rest(struct back *b)
+clear_rest(struct back *b, bool *any)
 {
 	const size_t hdr = offsetof(advfs5_hdr_t, meta_uuid);
 	const size_t anchor = offsetof(advfs5_anchor_t, meta_uuid);
@@ -380,7 +380,6 @@ clear_rest(struct back *b)
 	char *paths[] = { b->path };
 	FILE *null = fopen("/dev/null", "w");
 	advfs_dom_t dom;
-	bool any = false;
 	int rc;
 
 	if (null == NULL)
@@ -397,23 +396,25 @@ clear_rest(struct back *b)
 	}
 	fclose(null);
 	if (rc == ADVFS_E_OK && unused(&plan, first, 1))
-		rc = clear_ours(b, first * ADVFS_UPGRADE_BLK, anchor, &any);
+		rc = clear_ours(b, first * ADVFS_UPGRADE_BLK, anchor, any);
 	if (rc == ADVFS_E_OK && unused(&plan, last, 1))
-		rc = clear_ours(b, last * ADVFS_UPGRADE_BLK, anchor, &any);
+		rc = clear_ours(b, last * ADVFS_UPGRADE_BLK, anchor, any);
 	if (rc == ADVFS_E_OK && far != 0 &&
 	    unused(&plan, far / ADVFS_UPGRADE_BLK, COPY_BLKS))
-		rc = clear_ours(b, far, hdr, &any);
+		rc = clear_ours(b, far, hdr, any);
 	if (rc == ADVFS_E_OK)
-		rc = clear_ours(b, ADVFS5_HDR_NEAR_POS, hdr, &any);
+		rc = clear_ours(b, ADVFS5_HDR_NEAR_POS, hdr, any);
 	advfs_upgrade_plan_free(&plan);
 	fprintf(b->out, "The volume has version 4 already, and its files were "
 	    "left as they are\n");
-	if (rc == ADVFS_E_OK && any)
+	if (rc == ADVFS_E_OK && *any)
 		fprintf(b->out, "What the upgrade had left behind was "
 		    "cleared\n");
-	else if (rc != ADVFS_E_OK)
+	else if (rc != ADVFS_E_OK) {
 		fprintf(b->out, "Something of the upgrade can be left in free "
 		    "blocks, which does no harm\n");
+		*any = true;
+	}
 	return rc == ADVFS_E_IO ? rc : ADVFS_E_OK;
 }
 
@@ -439,6 +440,7 @@ static int
 back(struct back *b, const struct advfs_back_how *how,
     enum advfs_back_state *state)
 {
+	bool any = false;
 	int rc;
 
 	rc = advfs5_vol_open(&b->v, b->path, true);
@@ -463,8 +465,11 @@ back(struct back *b, const struct advfs_back_how *how,
 	if (rc != ADVFS_E_OK)
 		return rc;
 	if (b->is == S_OLD) {
-		*state = ADVFS_BACK_OLD;
-		return clear_rest(b);
+		rc = clear_rest(b, &any);
+		/* Only if it is certain that nothing was left */
+		if (rc != ADVFS_E_OK || any)
+			*state = ADVFS_BACK_OLD;
+		return rc;
 	}
 	if (b->is == S_OTHER)
 		return no(b, "the undo file is not of this volume, or its "

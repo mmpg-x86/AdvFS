@@ -75,7 +75,7 @@ for xz in /images/*.img.xz; do
 	umount $M
 	fsck 0 CLEAN -n
 	list /tmp/second
-	fsck 1 "its files were left as they are" -R $U.1
+	fsck 0 "its files were left as they are" -R $U.1
 	same /tmp/second "an old undo file"
 	fsck 0 CLEAN -n
 	/opt/advfs/fsck_advfs -p $DEV > /dev/null 2>&1

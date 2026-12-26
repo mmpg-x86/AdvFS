@@ -654,7 +654,7 @@ go_back(char *path, const char *undo)
 
 	if (rc == ADVFS_E_OK) {
 		printf("The volume has version 4.\n");
-		return EX_FIXED;
+		return state == ADVFS_BACK_NOTHING ? EX_CLEAN : EX_FIXED;
 	}
 	if (state == ADVFS_BACK_NOTHING)
 		printf("The volume was not changed%s.\n",

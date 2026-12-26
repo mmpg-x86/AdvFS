@@ -74,10 +74,11 @@ goes_back(struct cut *c, const char *undo)
 	if (rc != ADVFS_E_OK)
 		printf("  error %d: %s", rc, text);
 	CHECK(rc == ADVFS_E_OK);
-	CHECK(state == ADVFS_BACK_OLD);
+	/* Nothing to do is only said if nothing was written */
+	CHECK(state == (rec.n > 0 ? ADVFS_BACK_OLD : ADVFS_BACK_NOTHING));
 	CHECK(good4(c));
 	CHECK(back(c->path, undo, &state) == ADVFS_E_OK);
-	CHECK(state == ADVFS_BACK_OLD && rec.n == 0);
+	CHECK(state == ADVFS_BACK_NOTHING && rec.n == 0);
 	CHECK(strstr(text, "has version 4 already") != NULL);
 }
 
@@ -315,7 +316,8 @@ test_blind(struct cut *c, const char *undo)
 			memset(&rec, 0, sizeof(rec));
 			blind = n <= at;
 			CHECK(back(c->path, undo, &state) == ADVFS_E_OK);
-			CHECK(state == ADVFS_BACK_OLD && good4(c));
+			CHECK(state == (rec.n > 0 ? ADVFS_BACK_OLD :
+			    ADVFS_BACK_NOTHING) && good4(c));
 			blind = false;
 			goes_back(c, undo);
 		}
@@ -458,6 +460,33 @@ test_refused(struct cut *c, const char *image, const char *undo)
 	CHECK(truncate(other, 32000) == 0);
 	refused(c, other, "no good undo file");
 	(void)unlink(other);
+}
+
+/* Version 4 has a leak, so it is not certain which blocks it does not use.  Then
+ * nothing is cleared, and it must not look as if there was nothing. */
+static void
+test_not_sure(struct cut *c, const char *undo)
+{
+	enum advfs_back_state state;
+	char *paths[] = { c->path };
+	advfs_dom_t dom;
+	int leak;
+
+	name = "what is left is not known";
+	upgrade_state(c, 0, M_ALL);
+	for (leak = 1; leak >= 0; leak--) {
+		CHECK(advfs_dom_open(&dom, paths, 1, ADVFS_DOM_RW) ==
+		    ADVFS_E_OK);
+		CHECK(advfs_sbm_modify(&dom, 1, dom.vol[0].pgs - 1U, 1,
+		    leak == 1) == ADVFS_E_OK);
+		CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(back(c->path, undo, &state) == ADVFS_E_OK);
+		CHECK(rec.n == 0 && state == (leak == 1 ? ADVFS_BACK_OLD :
+		    ADVFS_BACK_NOTHING));
+		CHECK((strstr(text, "can be left in free blocks") != NULL) ==
+		    (leak == 1));
+	}
 }
 
 /* A write fails.  It can be tried again. */
@@ -808,6 +837,8 @@ main(int argc, char **argv)
 		test_proof(&c);
 		test_restore_cuts(&c, undo);
 		test_forget(&c);
+		/* Changes the volume */
+		test_not_sure(&c, undo);
 	}
 	drop(&up);
 	rec_free();

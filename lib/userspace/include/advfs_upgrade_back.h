@@ -13,7 +13,9 @@
 
 /* What the volume is afterwards */
 enum advfs_back_state {
-	ADVFS_BACK_NOTHING,		/* as before: nothing was written */
+	ADVFS_BACK_NOTHING,		/* as before: nothing was written.  With
+					 * ADVFS_E_OK it has version 4, and
+					 * nothing was left to do. */
 	ADVFS_BACK_UNSURE,		/* a write failed: try it again */
 	ADVFS_BACK_UNCHECKED,		/* version 4, but the check of it did
 					 * not end well */
