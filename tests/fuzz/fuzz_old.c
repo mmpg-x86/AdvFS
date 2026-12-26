@@ -89,6 +89,7 @@ struct vol {
 	uint64_t	*sum;		/* of pages in the file, 0: not known */
 	uint8_t		*meta;		/* pages that the tools read */
 	uint8_t		*log;		/* pages of the journal */
+	uint32_t	bad;		/* page that cannot be read, or 0 */
 	uint32_t	*list;		/* those that have damage or changes */
 	uint32_t	nlist;
 };
@@ -99,6 +100,12 @@ struct place {
 	uint32_t	vslot, slot, at;	/* its entry in the tag directory */
 	uint32_t	vcell, cell, cat;	/* its first mcell */
 	uint32_t	ext;			/* one in image.ext, or ~0 */
+};
+
+/* A place where damage needs a message of its own */
+struct spot {
+	enum { TAG_DIR, TAG_DIR_READ, BMT, BMT_READ, MAP, FOLDER, DATA } what;
+	uint32_t	v, page, at;	/* with Tru64 pages start anywhere */
 };
 
 struct image {
@@ -120,6 +127,8 @@ struct image {
 		bool		entry;	/* of a directory */
 	}		str[MAX_STR];	/* names, and targets of links */
 	uint32_t	nstr;
+	struct spot	*spot;		/* for fuzz_copy.c */
+	uint32_t	nspot;
 	struct place	*place;		/* of files */
 	uint32_t	nplace, ndata;	/* and how many of them have ext */
 	uint32_t	*owner;		/* pairs: the sum of a page of data that
@@ -135,6 +144,14 @@ static bool may_write;		/* or it is an error */
 static uint32_t nleft;	/* so many times -y could not repair all */
 static uint32_t nwrite, nlog;	/* pages, and those of the journal in it */
 static bool want_data;		/* for fuzz_copy.c */
+#ifdef COPY
+/* What a copy has to say about a file, and about a fileset */
+static void want_file(uint32_t set, const char *path, const advfs_src_t *src,
+    const advfs_file_t *f);
+static void want_set(uint32_t set, const advfs_src_t *src);
+static struct vol *last_vol;	/* where the last read was */
+static uint32_t last_page, last_at;
+#endif
 static bool learn;		/* remember which pages are read */
 static uint64_t *known;		/* the sum of the last page that was read, if it is
 				 * as in the file */
@@ -180,6 +197,7 @@ vol_reset(struct vol *v)
 		free(v->now[p]);
 		v->now[p] = NULL;
 	}
+	v->bad = 0;
 }
 
 static int
@@ -191,6 +209,13 @@ mem_read(void *ctx, uint64_t off, void *buf, size_t len)
 	CHECK(v != NULL);
 	if (off + len > (uint64_t)v->pages * PG)
 		return ADVFS_E_IO;
+	if (v->bad && off / PG <= v->bad && (off + len - 1) / PG >= v->bad)
+		return ADVFS_E_IO;
+#ifdef COPY
+	last_vol = v;
+	last_page = (uint32_t)(off / PG);
+	last_at = (uint32_t)(off % PG);
+#endif
 	if (off % PG == 0 && len == PG && v->now[off / PG] == NULL)
 		known = &v->sum[off / PG];
 	while (len) {
@@ -326,6 +351,8 @@ struct snap {
 	char		*set[MAX_SET];	/* names of the filesets */
 	bool		clone[MAX_SET];
 	uint32_t	nset;
+	bool		odd;		/* something is wrong with the domain */
+	bool		log_used;	/* and the log of Tru64 has something */
 };
 
 static uint32_t
@@ -515,6 +542,9 @@ snap_name(const advfs_dirent_t *de, void *arg)
 		if (want_data)
 			o->data = data_sum(s, &f);
 		learn = was;
+#ifdef COPY
+		want_file(o->set, o->path, s->src, &f);
+#endif
 		if (s->src->op->props(s->src, &f, &p) == ADVFS_E_OK) {
 			uint32_t i, all = 0;
 
@@ -630,8 +660,15 @@ snap_src(struct snap *s, const advfs_src_t *src)
 
 	s->src = src;
 	s->len = 0;
-	if (src->op->open(src, ADVFS_TAG_ROOT, &root) == ADVFS_E_OK)
+#ifdef COPY
+	want_set(s->nset, src);
+#endif
+	if (src->op->open(src, ADVFS_TAG_ROOT, &root) == ADVFS_E_OK) {
+#ifdef COPY
+		want_file(s->nset, "", src, &root);
+#endif
 		snap_dir(s, &root);
+	}
 	advfs_file_close(&root);
 }
 
@@ -696,6 +733,8 @@ snap_take(FILE *null)
 		advfs_t64_t t;
 
 		if (advfs_t64_open(&t, &dom, null) == ADVFS_E_OK) {
+			s->odd = t.nbad > 0;
+			s->log_used = t.log_used;
 			for (i = 0; i < t.nset && i < MAX_SET; i++) {
 				memset(s->seen, 0, s->nseen);
 				snap_src(s, &t.set[i].src);
@@ -1112,6 +1151,12 @@ get_ready(void)
 	if (getenv("SHOW") != NULL) {
 		uint32_t ok = 0;
 
+		for (i = 0; i < cur->nspot; i++)
+			dprintf(say, "%s: spot %u, volume %u, page %u, byte "
+			    "%u\n", cur->name, cur->spot[i].what,
+			    cur->spot[i].v, cur->spot[i].page,
+			    cur->spot[i].at);
+
 		for (i = 0; i < cur->good->n; i++)
 			ok += cur->good->f[i].ok;
 		dprintf(say, "%s: %u pages, %u extents, %u names, %u files, %u can be read, -n: %d\n",
@@ -1408,11 +1453,55 @@ damage_string(struct in *in, uint32_t how)
 	}
 }
 
+#ifdef COPY
+/* The same at t and behind it, len bytes from byte off on */
+static void
+spot_fill(const struct spot *t, uint32_t off, uint8_t val, uint32_t len)
+{
+	for (off += t->at; len; len--, off++)
+		page_change(&cur->vol[t->v], t->page + off / PG)[off % PG] = val;
+}
+
+static void
+damage_spot(struct in *in)
+{
+	const struct spot *t = &cur->spot[get(in, 1) % cur->nspot];
+	const uint32_t none = 0x7FFFFFF0U;
+
+	switch (t->what) {
+	case TAG_DIR:
+		/* The numbers of its first slot, which are too large */
+		spot_fill(t, offsetof(advfs_tdir_pg_hdr_t, numAllocTMaps),
+		    0xFF, 2);
+		break;
+	case BMT:
+		spot_fill(t, 0, 0xFF, 16);
+		break;
+	case MAP:
+	case FOLDER:
+		/* The blocks are behind the end of the volume */
+		memcpy(page_change(&cur->vol[t->v], t->page) + t->at, &none, 4);
+		break;
+	case TAG_DIR_READ:
+	case BMT_READ:
+	case DATA:
+		cur->vol[t->v].bad = t->page;
+		break;
+	}
+}
+#endif
+
 static void
 damage(struct in *in)
 {
 	const uint32_t how = get(in, 1);
 
+#ifdef COPY
+	if (how >= 0xC0 && how < 0xD0 && cur->nspot) {
+		damage_spot(in);
+		return;
+	}
+#endif
 	if (how >= 0xE0 && how < 0xF0 && cur->nstr) {
 		damage_string(in, how);
 		return;
@@ -1940,8 +2029,8 @@ out:
 /* What a sweep consists of, and how many of 20 inputs in a row are of each kind.
  * On most volumes most of the numbers are in old pages of the journal, and most
  * words are zero. */
-enum kind { NUMBER, JOURNAL, ZERO, PAGE, EXTENT, TEXT, PAIR, KINDS };
-static const uint8_t share[KINDS] = { 7, 2, 1, 2, 2, 2, 4 };
+enum kind { NUMBER, JOURNAL, ZERO, PAGE, EXTENT, TEXT, PAIR, SPOT, KINDS };
+static const uint8_t share[KINDS] = { 7, 2, 1, 2, 2, 2, 4, 0 };
 
 struct item {
 	uint8_t		kind, val;
@@ -2014,6 +2103,9 @@ make_list(void)
 		for (at = 1; at <= 16; at++)
 			for (val = 0; val < 2 * NPAIR; val++)
 				item_add(PAIR, i, at, val);
+	for (i = 0; i < cur->nspot; i++)
+		for (val = 0; val < 2; val++)
+			item_add(SPOT, i, 0, val);
 	for (k = 0; k < KINDS; k++) {
 		n += nitem[k];
 		for (i = nitem[k]; i > 1; i--) {
@@ -2031,6 +2123,9 @@ make_list(void)
 	}
 	list = malloc((n + 1) * sizeof(*list));
 	CHECK(list != NULL);
+	/* These are first, so that also a short run has all of them */
+	while (nlist < nitem[SPOT])
+		list[nlist++] = item[SPOT][next[SPOT]++];
 	while (nlist < n)
 		for (k = 0; k < KINDS; k++)
 			for (i = 0; i < share[k] && next[k] < nitem[k]; i++)
@@ -2057,6 +2152,11 @@ sweep_input(uint32_t image, const struct item *d, uint8_t *b)
 		b[3] = (uint8_t)hit;
 		b[4] = (uint8_t)val;
 		return 5;
+	case SPOT:
+		b[1] = (uint8_t)val;
+		b[2] = 0xC0;
+		b[3] = (uint8_t)hit;
+		return 4;
 	case PAIR:
 		b[1] = (uint8_t)((b[1] & 2) | (val & 1));
 		b[2] = 0xD0;

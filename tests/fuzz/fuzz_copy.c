@@ -14,8 +14,13 @@
  *   be read on the damaged volume, with the same names, contents, owners, modes and
  *   times, and no others. If it says that something is missing, it names each file
  *   that is not there or not the same.
+ * - It also says why, once for each reason: a map that ends too early or leaves out
+ *   a part, pages that cannot be read, a damaged page of the tag directory or BMT.
+ *   These tell that something unknown is missing. The number of problems is that of
+ *   the messages.
  * - A damaged volume never gives rights: no set-id bits from -S, and from
  *   advfs-migrate only with the owner that the file had.
+ * - advfs-migrate finds a wrong byte in its copy, and a volume that was not given.
  * - Everything is made in the target directory, through directories that are open.
  *   So all calls that make or change something by name go through this program
  *   first, with "ld --wrap". The directory next to the target stays empty too.
@@ -149,6 +154,23 @@ in_proc(const char *path)
 	CHECK(strchr(path + 14, '/') == name);
 	in_target(dfd, name + 1);
 	not_dot(name + 1);
+}
+
+static bool spoil;		/* the next data is written wrong */
+
+ssize_t __real_pwrite64(int fd, const void *buf, size_t len, off_t off);
+ssize_t __wrap_pwrite64(int fd, const void *buf, size_t len, off_t off);
+ssize_t
+__wrap_pwrite64(int fd, const void *buf, size_t len, off_t off)
+{
+	uint8_t bad[PG];
+
+	if (!guard || !spoil || len == 0 || len > PG)
+		return __real_pwrite64(fd, buf, len, off);
+	spoil = false;
+	memcpy(bad, buf, len);
+	bad[len / 2] ^= 1;
+	return __real_pwrite64(fd, bad, len, off);
 }
 
 WRAP(int, lsetxattr, (const char *path, const char *name, const void *val,
@@ -374,6 +396,383 @@ set_dir(const struct snap *s, uint32_t set, bool migrate, char *dir, size_t size
 	return true;
 }
 
+/* ------------------------------------------------------------------ */
+/* Messages                                                           */
+/* ------------------------------------------------------------------ */
+
+enum why { CUT, GAP, UNREAD, TAG_PAGE, BMT_PAGE, BMT_MAP, SHORT, ENTRIES, PROPS,
+    NAMES };
+
+static struct want {
+	enum why	why;
+	uint32_t	set, tag;	/* or the volume of a BMT */
+	uint32_t	n;		/* pages, entries or names, or the page of
+					 * the tag directory or a BMT */
+	char		*path;
+} *want;
+static uint32_t nwant, max_want;
+static uint8_t gap[1U << 20];		/* tags in the fileset that is read */
+static bool leak;			/* areas that no file has */
+
+static void
+want_add(enum why why, uint32_t set, uint32_t tag, uint32_t n, const char *path)
+{
+	if (nwant == max_want) {
+		max_want = max_want * 2 + 64;
+		want = realloc(want, max_want * sizeof(*want));
+		CHECK(want != NULL);
+	}
+	want[nwant++] = (struct want){ why, set, tag, n, strdup(path) };
+}
+
+static void
+want_none(void)
+{
+	while (nwant)
+		free(want[--nwant].path);
+}
+
+static void
+want_gap(void *arg, uint32_t tag)
+{
+	(void)arg;
+	if (tag / 8 < sizeof(gap))
+		gap[tag / 8] |= (uint8_t)(1U << tag % 8);
+}
+
+/* Up to three of each kind, where the last read was */
+static void
+spot_add(uint32_t what, uint32_t v, uint32_t page, uint32_t at)
+{
+	uint32_t i, n = 0;
+
+	for (i = 0; i < cur->nspot; i++)
+		n += cur->spot[i].what == what;
+	if (n == 3)
+		return;
+	cur->spot = realloc(cur->spot, (cur->nspot + 1) * sizeof(*cur->spot));
+	CHECK(cur->spot != NULL);
+	cur->spot[cur->nspot].what = what;
+	cur->spot[cur->nspot].v = v;
+	cur->spot[cur->nspot].page = page;
+	cur->spot[cur->nspot++].at = at;
+}
+
+/* Where a map has this block, in any mcell of the file. That of the BMT has a tag that
+ * no file can have. */
+static void
+spot_map(uint32_t what, uint32_t tag, uint32_t first)
+{
+	uint32_t v, p, c, k, blk;
+
+	for (v = 0; v < cur->nvol; v++)
+		for (p = 0; p < cur->vol[v].pages; p++) {
+			const uint8_t *b = page_now(&cur->vol[v], p);
+			const advfs_bmt_page_t *pg = (const void *)b;
+
+			if (!cur->vol[v].meta[p] ||
+			    advfs_bmt_page_validate(pg) != ADVFS_E_OK)
+				continue;
+			for (c = 0; c < ADVFS_BSPG_CELLS; c++)
+				for (k = 0; k + 8 <= ADVFS_BSC_R_SZ; k += 2) {
+					const uint8_t *at =
+					    pg->bsMCA[c].bsMR0 + k;
+
+					memcpy(&blk, at, 4);
+					if (ADVFS_R32(blk) != first ||
+					    (what == FOLDER ? ADVFS_R32(
+					    pg->bsMCA[c].tag.num) != tag :
+					    ADVFS_R32(pg->bsMCA[c].tag.num) <
+					    1U << 31))
+						continue;
+					spot_add(what, v, p,
+					    (uint32_t)(at - b));
+					return;
+				}
+		}
+}
+
+/* If the last read was that of a page of metadata, now in buf */
+static void
+spot_meta(uint32_t what, const void *buf)
+{
+	const uint8_t *b = buf;
+	uint32_t i;
+
+	for (i = 0; b != NULL && i < PG; i++)
+		if (page_now(last_vol, last_page + (last_at + i) / PG)[
+		    (last_at + i) % PG] != b[i])
+			return;
+	/* It is damaged, or cannot be read */
+	spot_add(what, (uint32_t)(last_vol - cur->vol), last_page, last_at);
+	spot_add(what + 1, (uint32_t)(last_vol - cur->vol), last_page, last_at);
+}
+
+static void
+spots(const advfs_src_t *src, const advfs_file_t *f)
+{
+	advfs_tdir_pg_t td;
+	uint8_t buf[PG];
+	uint32_t i, r, k;
+
+	/* These reads are not of metadata */
+	learn = false;
+	if (f == NULL) {
+		/* The last ones: without the first page there is nothing */
+		for (i = src->td_pages; i-- > 0;)
+			if (src->op->tag_page(src, i, &td) == ADVFS_E_OK)
+				spot_meta(TAG_DIR, &td);
+		for (i = 0; i < cur->nvol; i++) {
+			const advfs_map_t *map = src->op->bmt(src, i);
+
+			for (r = map->nrun; r-- > 1;)
+				if (map->run[r].blk != ADVFS_XTNT_TERM)
+					spot_map(MAP, 0, map->run[r].blk);
+			for (r = map->nrun; r-- > 0;)
+				for (k = map->run[r].blk == ADVFS_XTNT_TERM ?
+				    0 : map->run[r].cnt; k-- > 0;)
+					if (src->op->bmt_page(src, i,
+					    map->run[r].page + k) == ADVFS_E_OK)
+						spot_meta(BMT, NULL);
+		}
+	} else if (S_ISDIR(f->attr.mode)) {
+		if (f->map.nrun)
+			spot_map(FOLDER, f->tag.num, f->map.run[0].blk);
+	} else if (S_ISREG(f->attr.mode) && f->map.nrun &&
+	    f->attr.size > 0 && f->map.run[0].blk != ADVFS_XTNT_TERM &&
+	    src->op->read(src, &f->map.run[0], 0, buf) == ADVFS_E_OK) {
+		if (!last_vol->meta[last_page])
+			spot_add(DATA, (uint32_t)(last_vol - cur->vol),
+			    last_page, 0);
+	}
+	learn = true;
+}
+
+static void
+want_set(uint32_t set, const advfs_src_t *src)
+{
+	uint32_t i, r, k, nerr, nlost;
+	advfs_tdir_pg_t td;
+
+	if (learn) {
+		spots(src, NULL);
+		return;
+	}
+	memset(gap, 0, sizeof(gap));
+	nlost = 0;
+	leak = !src->op->gaps(src, want_gap, NULL, &nerr, &nlost) ||
+	    src->leaks;
+	leak = leak || nlost > 0;
+	for (i = 0; i < src->td_pages; i++)
+		if (src->op->tag_page(src, i, &td) != ADVFS_E_OK ||
+		    advfs_tdir_pg_hdr_validate(&td.tpPgHdr) != ADVFS_E_OK)
+			want_add(TAG_PAGE, set, 0, i, "");
+	for (i = 0; i < src->dom->nvol; i++) {
+		const advfs_map_t *map = src->op->bmt(src, i);
+		const uint32_t vd = src->dom->vol[i].vd;
+
+		if (map->err != ADVFS_MAP_OK)
+			want_add(BMT_MAP, set, vd, 0, "");
+		for (r = 0; r < map->nrun; r++)
+			for (k = 0; map->run[r].blk != ADVFS_XTNT_TERM &&
+			    k < map->run[r].cnt; k++)
+				if (src->op->bmt_page(src, i, map->run[r].page +
+				    k) != ADVFS_E_OK)
+					want_add(BMT_PAGE, set, vd,
+					    map->run[r].page + k, "");
+	}
+}
+
+static int
+no_entry(const advfs_dirent_t *de, void *arg)
+{
+	(void)de;
+	(void)arg;
+	return 0;
+}
+
+static void
+want_file(uint32_t set, const char *path, const advfs_src_t *src,
+    const advfs_file_t *f)
+{
+	const int64_t size = f->has_attr && f->attr.size >= 0 ? f->attr.size :
+	    (int64_t)f->map.npages * PG;
+	const uint32_t tag = f->tag.num;
+	uint32_t i, k, n = 0;
+	uint8_t buf[PG];
+	advfs_props_t p;
+
+	if (learn) {
+		spots(src, f);
+		return;
+	}
+	if (f->map.err != ADVFS_MAP_OK)
+		want_add(CUT, set, tag, 0, path);
+	if (tag / 8 < sizeof(gap) && gap[tag / 8] >> tag % 8 & 1)
+		want_add(GAP, set, tag, 0, path);
+	for (i = 0; i < f->map.nrun; i++) {
+		const advfs_run_t *r = &f->map.run[i];
+
+		for (k = 0; r->blk != ADVFS_XTNT_TERM && k < r->cnt &&
+		    (int64_t)(r->page + k) * PG < size; k++)
+			n += src->op->read(src, r, k, buf) != ADVFS_E_OK;
+	}
+	if (n)
+		want_add(UNREAD, set, tag, n, path);
+
+	if (leak && f->has_attr && f->attr.size > 0 &&
+	    ((uint64_t)f->attr.size + PG - 1) / PG > f->map.npages)
+		want_add(SHORT, set, tag, f->map.npages, path);
+	n = 0;
+	if (S_ISDIR(f->attr.mode)) {
+		(void)src->op->walk(src, f, no_entry, NULL, &n);
+		if (n)
+			want_add(ENTRIES, set, tag, n, path);
+	} else if (f->has_attr && f->attr.nlink > 1) {
+		want_add(NAMES, set, tag, f->attr.nlink, path);
+	}
+	/* Those of the target belong to who has made it */
+	if (path[0] != '\0' &&
+	    src->op->props(src, f, &p) == ADVFS_E_OK) {
+		for (i = n = 0; i < p.nprop; i++)
+			n += p.prop[i].bad != NULL;
+		if (n || p.why != NULL)
+			want_add(PROPS, set, tag, 0, path);
+		advfs_props_free(&p);
+	}
+}
+
+/* Whether a line has all of these. b can be NULL, and no is what it may not have. */
+static bool
+says(const char *a, const char *b, const char *no)
+{
+	const char *p, *end;
+
+	for (p = out; (end = strchr(p, '\n')) != NULL; p = end + 1) {
+		const size_t len = (size_t)(end - p);
+
+		if (memmem(p, len, a, strlen(a)) != NULL &&
+		    (b == NULL || memmem(p, len, b, strlen(b)) != NULL) &&
+		    (no == NULL || memmem(p, len, no, strlen(no)) == NULL))
+			return true;
+	}
+	return false;
+}
+
+/* Each of them is there by itself, not only another one about the same damage */
+static void
+messages(char (*dir)[ADVFS_PGSZ / 8], const bool *have, int rc, bool migrate)
+{
+	static const char part[] = "leaves out a part";
+	char path[8192 + PG], who[32], text[64];
+	uint32_t i;
+
+	for (i = 0; i < nwant; i++) {
+		const struct want *w = &want[i];
+		const struct file *c = NULL;
+		bool is_dir = true, ok = true;
+
+		if (!have[w->set])
+			continue;
+		(void)snprintf(path, sizeof(path), "%s%s", dir[w->set], w->path);
+		if (w->why == TAG_PAGE) {
+			(void)snprintf(text, sizeof(text),
+			    "Tag directory page %u ", w->n);
+			ok = says(text, "files can be missing", NULL);
+		} else if (w->why == BMT_PAGE || w->why == BMT_MAP) {
+			(void)snprintf(text, sizeof(text),
+			    w->why == BMT_MAP ? "The BMT of volume %u " :
+			    "BMT page %2$u of volume %1$u ", w->tag, w->n);
+			ok = says(text, "files can be missing", NULL);
+		} else if (w->path[0] != '\0') {
+			c = copy_find(path);
+			/* Not copied, which compare() looks at */
+			if (c == NULL || (!S_ISDIR(c->st.st_mode) &&
+			    !S_ISREG(c->st.st_mode)))
+				continue;
+			is_dir = S_ISDIR(c->st.st_mode);
+		}
+		(void)snprintf(who, sizeof(who), "(tag %u): ", w->tag);
+		switch (w->why) {
+		case CUT:
+			ok = says(who, is_dir ? "names can be missing" :
+			    "not complete: the file", part);
+			break;
+		case GAP:
+			ok = says(who, part, NULL);
+			break;
+		case UNREAD:
+			(void)snprintf(text, sizeof(text),
+			    ": %u pages could not be read", w->n);
+			ok = is_dir || says(who, text, NULL);
+			break;
+		case SHORT:
+			(void)snprintf(text, sizeof(text),
+			    ": its extent map ends at page %u of ", w->n);
+			ok = is_dir || says(who, text, NULL);
+			break;
+		case ENTRIES:
+			(void)snprintf(text, sizeof(text),
+			    ": %u damaged entries", w->n);
+			ok = !is_dir || says(who, text, NULL);
+			break;
+		case PROPS:
+			ok = says(who, "extended attributes are lost", NULL);
+			break;
+		case NAMES:
+			(void)snprintf(text, sizeof(text), "there were %u",
+			    w->n);
+			/* One of two that are the same has a message */
+			ok = is_dir || c->st.st_nlink >= w->n ||
+			    says(who, text, NULL) ||
+			    says(who, strerror(EEXIST), NULL);
+			break;
+		default:
+			break;
+		}
+		if (!ok) {
+			dprintf(say, "%s: \"%s\" (tag %u): no message %u, %u, "
+			    "exit %d, %s\n", cur->name, w->path, w->tag, w->why,
+			    w->n, rc, migrate ? "migrate" : "-S");
+			CHECK(!"a message is missing");
+		}
+	}
+}
+
+/* The number of problems is right */
+static void
+count(int rc, bool migrate)
+{
+	static const char *const text[] = { "can be missing",
+	    "can have wrong contents too", ": files can lack a part." };
+	const char *last = strstr(out, " files copied, "), *p, *end;
+	uint32_t n = 0, said, i;
+
+	CHECK(last != NULL &&
+	    sscanf(last, " files copied, %u problems", &said) == 1);
+	CHECK(rc == 4 || said == 0);
+	for (p = out; (end = strchr(p, '\n')) != NULL &&
+	    end < last; p = end + 1) {
+		const size_t len = (size_t)(end - p);
+
+		if (p[0] == '"' && memmem(p, len, "(tag ", 5) != NULL) {
+			n += memmem(p, len, "): note: ", 9) == NULL;
+			continue;
+		}
+		for (i = 0; i < 3; i++)
+			if (memmem(p, len, text[i], strlen(text[i])) != NULL)
+				break;
+		n += i < 3;
+	}
+	if (migrate && geteuid() != 0)
+		n++;			/* no owners */
+	if (n != said) {
+		dprintf(say, "%s: %u problems, but %u messages, "
+		    "exit %d, %s\n", cur->name, said, n, rc, migrate ? "migrate" : "-S");
+		CHECK(!"the number of problems is wrong");
+	}
+}
+
 #define WRONG(o, ...) do {						\
 	dprintf(say, "%s: %s (tag %u): ", cur->name, (o)->path, (o)->tag); \
 	dprintf(say, __VA_ARGS__);					\
@@ -529,6 +928,16 @@ compare(const struct snap *s, int rc, bool migrate)
 				    copy[i].path);
 		CHECK(!"more files than on the volume");
 	}
+	messages(dir, have, rc, migrate);
+	/* It has told that before the first file */
+	if (s->log_used)
+		CHECK(strstr(out, "The last changes can be in the log") != NULL);
+	if (s->odd || s->log_used) {
+		CHECK(rc == 4);
+		CHECK(!migrate || strstr(out, "Going on without ") != NULL);
+	}
+	if (!cur->tru64)
+		count(rc, migrate);
 	silent(s, dir, have, rc);
 }
 
@@ -638,12 +1047,28 @@ run_copy(bool migrate)
 	return rc;
 }
 
+/* What advfs-migrate has found, but for devices of Tru64: they are left out */
+static uint32_t
+differences(void)
+{
+	const char *p = strstr(out, " files compared, ");
+	uint32_t n, left = 0;
+
+	CHECK(p != NULL &&
+	    sscanf(p, " files compared, %u differences", &n) == 1);
+	for (p = out; (p = strstr(p, "special file left out")) != NULL; p++)
+		left++;
+	CHECK(n >= left && (cur->tru64 || left == 0));
+	return n - left;
+}
+
 /* Two copies of a volume without damage. Only special files can be left out. */
 static void
 no_damage(void)
 {
 	const struct one *o;
-	uint32_t i, k, links = 0;
+	/* Only root can set them */
+	uint32_t i, k, links = 0, owners = 0;
 	int rc;
 
 	for (i = 0; i < 2; i++) {
@@ -666,7 +1091,35 @@ no_damage(void)
 			}
 			links += !o->dir && o->attr.nlink > 1;
 		}
+		want_none();
 		compare(cur->good, rc, i);
+		/* All but devices of Tru64 can be copied, and is */
+		if (i)
+			owners = differences();
+		if (i && geteuid() == 0) {
+			CHECK(owners == 0);
+			CHECK(cur->tru64 || rc == 0 ||
+			    strstr(out, "fsck_advfs finds") != NULL);
+		}
+	}
+
+	/* advfs-migrate finds a wrong byte in the copy */
+	clear();
+	spoil = true;
+	rc = run_copy(true);
+	if (!spoil)
+		CHECK(rc == 4 && differences() == owners + 1);
+	spoil = false;
+
+	/* and tells if a volume is missing */
+	if (cur->nvol > 1) {
+		clear();
+		cur->nvol--;
+		rc = run_copy(true);
+		cur->nvol++;
+		CHECK(rc != 0);
+		CHECK(strstr(out, "more volumes than were given") != NULL ||
+		    rc == 8 || cur->tru64);
 	}
 	clear();
 	if (getenv("SHOW") != NULL)
@@ -702,6 +1155,7 @@ LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 	look_around();
 	if (look(false) && ncopy)
 		qsort(copy, ncopy, sizeof(*copy), file_cmp);
+	want_none();
 	s = snap_take(null);
 	if (s != NULL && rc != 8)
 		compare(s, rc, migrate);

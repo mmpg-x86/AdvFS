@@ -347,11 +347,14 @@ or pairs of damage are used (300, in about 40 seconds), or 2000 with
 list.
 
 **Copies** (`make -C tests/fuzz check-copy`), of the same volumes with the same
-damage, `COPY_COUNT` pieces (60).  `fsck_advfs -S` and `advfs-migrate` take
+damage, `COPY_COUNT` pieces (100).  `fsck_advfs -S` and `advfs-migrate` take
 turns to copy the files to a new folder in `/dev/shm`, or in `ADVFS_FUZZ_TMP`.
 The copy has to be the same as what can be read on the damaged volume, or the
-program has to say which files are not.  Nothing may be made outside of the
-folder.
+program has to say which files are not, and why.  Each kind of loss needs its
+own message, and the number of problems has to be right.  First in the list are
+pages of the tag directory, the BMT and files that are damaged or that the
+drive cannot read, and damaged maps of the BMT and of folders.  Nothing may be
+made outside of the folder.
 
 With `RUNS=1` the messages of the checker are printed.  The random part ends
 with lines like these:

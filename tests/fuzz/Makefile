@@ -57,12 +57,12 @@ OLD_DEPS = fuzz_old.c $(OLD_SRCS) ../../tools/fsck/main.c \
            $(wildcard ../../lib/*/include/*.h ../../include/advfs/*.h)
 CLANG    ?= clang
 # All calls that make or change something by name go through fuzz_copy.c
-COPY_COUNT ?= 60
+COPY_COUNT ?= 100
 COPY_SRCS = migrate_main.c $(OLD_SRCS)
 COMMA     = ,
 COPY_WRAP = $(addprefix -Wl$(COMMA)--wrap=,openat openat64 open open64 mkdir \
                mkdirat symlinkat linkat mkfifoat mknodat unlinkat fchownat \
-               fchmodat utimensat lsetxattr)
+               fchmodat utimensat lsetxattr pwrite64)
 COPY_DEPS = fuzz_copy.c migrate_main.c ../../tools/advfs-migrate/main.c \
             $(OLD_DEPS)
 
