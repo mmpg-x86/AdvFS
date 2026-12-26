@@ -2720,7 +2720,7 @@ static struct v5_txn *slot_get(struct v5_slots *s)
 	down(&s->unused);
 	/* There is one, but others look for it too */
 	do {
-		i = find_first_zero_bit(s->used, s->nr);
+		i = data_race(find_first_zero_bit(s->used, s->nr));
 	} while (i >= s->nr || test_and_set_bit_lock(i, s->used));
 	return &s->txn[i];
 }

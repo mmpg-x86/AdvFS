@@ -530,7 +530,8 @@ static int work_add(struct v5_txn *t, struct inode *inode, uint32_t kind,
 		p = (void *)advfs_v5_txn_peek(t, &vs->work, &owner, &bh);
 		if (!p)
 			return -EIO;
-		for (i = 0; i < per && work_at(p, i)->file; i++)
+		/* Others change theirs meanwhile. Only a first look. */
+		for (i = 0; i < per && data_race(work_at(p, i)->file); i++)
 			;
 		brelse(bh);
 		if (i == per)
