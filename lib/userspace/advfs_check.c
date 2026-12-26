@@ -2740,7 +2740,8 @@ check_attr_rec(struct ck *ck, advfs_file_t *f)
 	bool sure;
 	int rc;
 
-	if (f->has_attr)
+	/* Without a map they can only be out of reach, see check_map_rec() */
+	if (f->has_attr || f->map.err == ADVFS_MAP_NOREC)
 		return;
 	memcpy(&map, f->mc.bsMR0, sizeof(map));
 	memcpy(&hdr, f->mc.bsMR0 + ATTR_OFF, sizeof(hdr));
@@ -3010,6 +3011,88 @@ check_map_seq(struct ck *ck, const advfs_file_t *f, uint32_t seq)
 	}
 }
 
+/* Whether a map that ends in the first mcell is the right one beyond doubt: it
+ * has the pages for the size, and all its blocks are in use */
+static bool
+map_sure(struct ck *ck, const advfs_file_t *f, const advfs_extent_rec_t *xr,
+    int64_t size)
+{
+	const struct volst *s = vol_st(ck, f->cell.vd);
+	const advfs_extent_t *x = xr->firstXtnt.bsXA;
+	const uint32_t cnt = ADVFS_R16(xr->firstXtnt.xCnt);
+	const uint32_t blk = ADVFS_R32(x[0].vdBlk), pgs = ADVFS_R32(x[1].bfPage);
+	uint32_t b;
+
+	if (ADVFS_R32(xr->chainVdIndex) != 0 || ADVFS_R32(x[0].bfPage) != 0)
+		return false;
+	if (cnt == 1)
+		return blk == ADVFS_XTNT_TERM && size == 0;
+	if (cnt != 2 || ADVFS_R32(x[1].vdBlk) != ADVFS_XTNT_TERM ||
+	    (uint64_t)size > (uint64_t)pgs * ADVFS_PGSZ ||
+	    (uint64_t)size + ADVFS_PGSZ <= (uint64_t)pgs * ADVFS_PGSZ ||
+	    s == NULL || s->sbm == NULL || blk >= s->pgs ||
+	    pgs > s->pgs - blk)
+		return false;
+	for (b = 0; b < pgs; b++)
+		if (!bit_get(s->sbm, blk + b))
+			return false;
+	return true;
+}
+
+/*
+ * A damaged header of the extent map, with a good map behind it and good
+ * attributes behind that.  Without a map all blocks of the file would be lost.
+ * Returns true if it was reported, but not repaired.
+ */
+static bool
+check_map_rec(struct ck *ck, advfs_file_t *f)
+{
+	const uint32_t num = f->tag.num;
+	advfs_mcell_rec_t map, hdr;
+	advfs_extent_rec_t xr;
+	advfs_fs_stat_t st;
+	advfs_bmt_page_t pg;
+	advfs_attr_t a;
+	advfs_file_t g;
+	int rc;
+
+	if (f->map.err != ADVFS_MAP_NOREC)
+		return false;
+	memcpy(&map, f->mc.bsMR0, sizeof(map));
+	memcpy(&xr, f->mc.bsMR0 + sizeof(map), sizeof(xr));
+	memcpy(&hdr, f->mc.bsMR0 + ATTR_OFF, sizeof(hdr));
+	memcpy(&st, f->mc.bsMR0 + ATTR_OFF + sizeof(hdr), sizeof(st));
+	memset(&a, 0, sizeof(a));
+	advfs_attr_decode(&st, &a);
+	if ((map.type == ADVFS_BSR_XTNTS &&
+	    map.bCnt == sizeof(map) + sizeof(xr)) ||
+	    ADVFS_R32(xr.blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
+	    ADVFS_R16(xr.firstXtnt.xCnt) > ADVFS_BMT_XTNTS ||
+	    hdr.type != ADVFS_BMTR_FS_STAT ||
+	    hdr.bCnt != sizeof(hdr) + sizeof(st) ||
+	    !type_ok(a.mode) || a.size < 0)
+		return false;
+	if (!prob(ck, map_sure(ck, f, &xr, a.size) ? SAFE : RISK, "tag %u: the "
+	    "record with its extent map has a damaged header", num))
+		return true;
+	rc = cell_read(ck, &f->cell, &pg);
+	if (rc == ADVFS_E_OK) {
+		map.type = ADVFS_BSR_XTNTS;
+		map.bCnt = sizeof(map) + sizeof(xr);
+		map.version = 0;
+		memcpy(pg.bsMCA[f->cell.cell].bsMR0, &map, sizeof(map));
+		rc = cell_write(ck, &f->cell, &pg);
+	}
+	if (rc == ADVFS_E_OK)
+		rc = advfs_file_open(ck->dom, num, &g);
+	if (rc == ADVFS_E_OK) {
+		advfs_file_close(f);
+		*f = g;
+	}
+	done(ck, rc, "writing the extent map");
+	return false;
+}
+
 static void
 check_file(struct ck *ck, uint32_t num)
 {
@@ -3018,7 +3101,7 @@ check_file(struct ck *ck, uint32_t num)
 	advfs_props_t props;
 	advfs_file_t f;
 	uint32_t i;
-	bool fixed, whole;
+	bool fixed, whole, told;
 	int rc;
 
 	rc = advfs_tag_read(ck->dom, num, &rec);
@@ -3123,6 +3206,7 @@ check_file(struct ck *ck, uint32_t num)
 		return;
 	}
 
+	told = check_map_rec(ck, &f);
 	if (advfs_props_load(ck->dom, &f, &props) != ADVFS_E_OK) {
 		(void)prob(ck, NOFIX, "tag %u: not enough memory", num);
 		ck->incomplete = true;
@@ -3152,6 +3236,9 @@ check_file(struct ck *ck, uint32_t num)
 	if (f.map.err == ADVFS_MAP_IO) {
 		io_error(ck, f.cell.vd, "extent map of tag", num);
 		t->broken = true;
+	} else if (told) {
+		t->broken = true;
+		ck->incomplete = true;
 	} else if (f.map.err == ADVFS_MAP_NOREC) {
 		if (num == ADVFS_TAG_ROOT) {
 			(void)prob(ck, NOFIX, "the root directory %s",

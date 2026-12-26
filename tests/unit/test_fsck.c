@@ -865,7 +865,8 @@ test_maps(void)
 	CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
 	CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 2);
 	advfs_file_close(&f);
-	/* The size of the record is damaged now */
+	/* The size of the record is damaged now, and what is behind it */
+	xr->blksPerPage = 0;
 	memcpy(&hdr, pg.bsMCA[0].bsMR0, sizeof(hdr));
 	hdr.bCnt = 8;
 	memcpy(pg.bsMCA[0].bsMR0, &hdr, sizeof(hdr));
@@ -1882,11 +1883,12 @@ test_given_up(void)
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
 	memset(&pg.bsMCA[4], 0, sizeof(pg.bsMCA[4]));
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
-	/* The other one has no extents any more */
+	/* The other one has no extents any more, only wrong bytes */
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[1].bsMR0;
 	CHECK(hdr->type == ADVFS_BSR_XTNTS);
 	hdr->type = 200;
+	memset(hdr + 1, 0xff, sizeof(advfs_extent_rec_t));
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	rc |= advfs_tag_relink(&dom, true);
 	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
