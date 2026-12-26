@@ -10,6 +10,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "advfs/advfs_errno.h"
 #include "advfs/ods5_file.h"
@@ -116,6 +117,7 @@ struct shared {
 };
 
 #define MAX_SHARED	64U	/* of these the owners are printed */
+#define FILE_MEM	330U	/* bytes of memory for a file with one name */
 
 struct check {
 	advfs5_view_t	 fs;
@@ -3971,6 +3973,71 @@ advfs5_seen_free(advfs5_seen_t *seen)
 	memset(seen, 0, sizeof(*seen));
 }
 
+/* The blocks in use as the highest level of the summary has it, or 0 */
+static uint64_t
+sum_used(struct check *ck, uint32_t vd)
+{
+	const uint32_t size = ck->fs.blk_size;
+	const uint64_t nblk = ck->fs.vol[vd]->nblk;
+	const uint32_t top = nr_levels(ck, (nblk + ck->bits - 1U) / ck->bits) -
+	    1U;
+	const uint32_t len = top == 0 ? sizeof(advfs5_area_t) :
+	    sizeof(advfs5_areas_t);
+	const uint8_t *p = ck->buf + sizeof(advfs5_blk_t);
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_SUMMARY,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_SUMMARY),
+		.pos = ADVFS5_SUM_BLK(top),
+	};
+	advfs5_map_t map;
+	uint64_t free = 0;
+	uint32_t i;
+
+	if (advfs5_fs_fixed(&ck->fs, vd, ck->buf) != ADVFS_E_OK)
+		return 0;
+	fixed_map(ck, vd, ADVFS5_FIXED_SUMMARY, ck->buf, &map);
+	if (advfs5_fs_block(&ck->fs, &map, &owner, ck->buf) == ADVFS_E_OK) {
+		for (i = 0; i < advfs5_per_blk(size, len); i++)
+			free += top == 0 ? ADVFS_R32(((const advfs5_area_t *)
+			    (const void *)p)[i].free) : ADVFS_R64(((const
+			    advfs5_areas_t *)(const void *)p)[i].free);
+	} else {
+		free = nblk;
+	}
+	advfs5_map_free(&map);
+	return free < nblk ? nblk - free : 0;
+}
+
+/* Say it before the check takes hours, if the memory can be too small.  Without
+ * the names of hard links, whose number nobody knows yet. */
+static void
+check_memory(struct check *ck)
+{
+#ifdef _SC_PHYS_PAGES
+	const long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+	uint64_t need = 0, have;
+	uint32_t vd;
+
+	for (vd = 1; vd <= ADVFS5_MAX_VD; vd++) {
+		if (ck->fs.vol[vd] == NULL)
+			continue;
+		need += sum_used(ck, vd) / 8U;
+		/* Each file has one cell or more */
+		if (ck->fs.cells[vd].end <= ck->fs.vol[vd]->nblk)
+			need += ck->fs.cells[vd].end *
+			    advfs5_cells_per_blk(ck->fs.blk_size) * FILE_MEM;
+	}
+	if (pages <= 0 || size <= 0)
+		return;
+	have = (uint64_t)pages * (uint64_t)size;
+	if (need > have)
+		remark(ck, "the check can need %" PRIu64 " MiB of memory, and "
+		    "there are %" PRIu64 " MiB", need >> 20, have >> 20);
+#else
+	(void)ck;
+#endif
+}
+
 static int
 check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
     advfs5_check_res_t *res, advfs5_fix_t *fix, advfs5_seen_t *seen)
@@ -4028,6 +4095,8 @@ check_it(const advfs5_dev_t *dev, uint32_t ndev, FILE *out,
 	for (i = 0; seen != NULL && ck->rc == ADVFS_E_OK && i < ndev; i++)
 		see_trees(seen, &ck->fs, dev[i].vd);
 	ck->fs.seen = seen;
+	if (ck->rc == ADVFS_E_OK)
+		check_memory(ck);
 	if (ck->rc == ADVFS_E_OK)
 		check_all(ck, fixed);
 	check_spares(ck, dev, ndev);

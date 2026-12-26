@@ -2520,7 +2520,7 @@ spares(void)
 		{ cells + 1U, 7U * 496U + 100U, false },
 	};
 	const off_t log = (off_t)(ADVFS_R64(hdr.log_blk) * bs);
-	char text[80];
+	char text[80], cmd[1024];
 	advfs5_hdr_t h = hdr;
 	advfs5_anchor_t a;
 	uint32_t i;
@@ -2557,6 +2557,15 @@ spares(void)
 	a.crc32c = ADVFS_W32(advfs5_crc32c(&a, offsetof(advfs5_anchor_t,
 	    crc32c)));
 	CHECK(pwrite(fd, &a, sizeof(a), log) == (ssize_t)sizeof(a));
+	/* That needs less than a MiB, and one page is not enough */
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_MEM=1 %s", FAULT_PATH,
+	    FSCK_PATH);
+	expect(__LINE__, run(cmd, "-n", ""), 0, "[NOTE] the check can need ");
+	CHECK(strstr(out, "there are 0 MiB\n") != NULL);
+	snprintf(cmd, sizeof(cmd), "LD_PRELOAD=%s FAULT_MEM=4000 %s",
+	    FAULT_PATH, FSCK_PATH);
+	expect(__LINE__, run(cmd, "-n", ""), 0, "\nCLEAN\n");
+	CHECK(strstr(out, "[NOTE]") == NULL);
 	memcpy(h.spare3 + 8, "S3cr", 4);
 	put_hdrs(&h, true);
 	FSCK("-n", 0, "[NOTE] volume 1: spare fields of the header are not "

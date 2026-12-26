@@ -13,6 +13,7 @@
  * FAULT_BLK=1    a regular file that is not empty looks like a block device,
  *                and a discard does nothing, but is in the trace: the place is
  *                -2, and the data are the place and the length of it
+ * FAULT_MEM=n    the computer has n pages of memory
  *
  * It says "io_fault" on stderr when it did that.
  */
@@ -105,6 +106,16 @@ trace(int to, off64_t off, const void *buf, size_t len)
 	    write(fd, buf, len) != (ssize_t)len)
 		_exit(98);
 	close(fd);
+}
+
+long
+sysconf(int name)
+{
+	long (*next)(int);
+
+	*(void **)&next = dlsym(RTLD_NEXT, "sysconf");
+	return name == _SC_PHYS_PAGES && get("FAULT_MEM") > 0 ?
+	    get("FAULT_MEM") : next(name);
 }
 
 int
