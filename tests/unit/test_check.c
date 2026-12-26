@@ -1291,7 +1291,7 @@ static void
 attr_body(void)
 {
 	enum { GARB, SUID, SGID, CHR, HUGE_SIZE, SHORT, DIRTYPE, FIFO, HIGH,
-	    INO, NOLINK, NBODY };
+	    INO, ATIME, MTIME, CTIME, NOLINK, NBODY };
 	const uint32_t off = 80;
 	uint8_t want[ADVFS_PGSZ], page[ADVFS_PGSZ];
 	advfs_fs_stat_t st;
@@ -1330,6 +1330,15 @@ attr_body(void)
 		case FIFO: mode = S_IFIFO | 0666U; break;
 		case HIGH: mode |= 0x10000U; break;
 		case INO: st.advfs_st_ino.num = ADVFS_W32(FIRST); break;
+		case ATIME:
+			st.advfs_st_uatime = (int32_t)ADVFS_W32(1000000U);
+			break;
+		case MTIME:
+			st.advfs_st_umtime = (int32_t)ADVFS_W32(1000000U);
+			break;
+		case CTIME:
+			st.advfs_st_uctime = (int32_t)ADVFS_W32(UINT32_MAX);
+			break;
 		case NOLINK: st.advfs_st_nlink = 0; break;
 		}
 		if (i != GARB)
