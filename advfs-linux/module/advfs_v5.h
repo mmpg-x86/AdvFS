@@ -476,6 +476,8 @@ int advfs_v5_finish_volumes(struct super_block *sb);
 int advfs_v5_add_volume(struct super_block *sb, const char *path, uint32_t vd);
 int advfs_v5_remove_volume(struct super_block *sb, uint32_t vd);
 int advfs_v5_cancel_removal(struct super_block *sb, uint32_t vd);
+int advfs_v5_get_label(struct super_block *sb, char *name, size_t size);
+int advfs_v5_set_label(struct super_block *sb, const char *name);
 
 /* advfs_v5_move.c */
 /* Everything that files and filesets have on this volume gets another place */

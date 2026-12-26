@@ -609,12 +609,48 @@ static long v5_ioctl_volume_stat(struct super_block *sb,
 	return err;
 }
 
+static long v5_ioctl_get_label(struct super_block *sb, char __user *arg)
+{
+	char label[FSLABEL_MAX];
+	int err;
+
+	if (advfs_v5_shut_down(sb))
+		return -EIO;
+	err = advfs_v5_get_label(sb, label, sizeof(label));
+	if (!err && copy_to_user(arg, label, sizeof(label)))
+		err = -EFAULT;
+	return err;
+}
+
+static long v5_ioctl_set_label(struct file *file, const char __user *arg)
+{
+	/* One more than there is room for, to see that it is too long */
+	char label[sizeof_field(advfs5_fs_t, name) + 1] = {};
+	int err;
+
+	if (copy_from_user(label, arg, sizeof(label) - 1))
+		return -EFAULT;
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+	err = advfs_v5_set_label(file_inode(file)->i_sb, label);
+	mnt_drop_write_file(file);
+	return err;
+}
+
 long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct mutex *vols_lock = &V5_SB(file_inode(file)->i_sb)->vols_lock;
 	int err;
 
 	switch (cmd) {
+	case FS_IOC_GETFSLABEL:
+		return v5_ioctl_get_label(file_inode(file)->i_sb,
+		    (char __user *)arg);
+	case FS_IOC_SETFSLABEL:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		return v5_ioctl_set_label(file, (const char __user *)arg);
 	case ADVFS_IOC_DEFRAG:
 		return v5_ioctl_defrag(file,
 		    (struct advfs_defrag_info __user *)arg);

@@ -1555,6 +1555,7 @@ int advfs_v5_fill_super(struct super_block *sb, struct fs_context *fc)
 		advfs_err(sb, "volume 1 is missing, give all volumes, the others than the first with volumes=\n");
 		return -EINVAL;
 	}
+	super_set_uuid(sb, vs->hdr.uuid, sizeof(vs->hdr.uuid));
 	if (advfs5_hdr_access(&vs->hdr, !vs->norecovery) == ADVFS5_REFUSE) {
 		advfs_err(sb, "the filesystem has features that this module does not know: 0x%llx, in the journal: 0x%llx\n",
 		    ADVFS_R64(vs->hdr.incompat) & ~ADVFS5_INCOMPAT_KNOWN,
