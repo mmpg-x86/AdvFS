@@ -21,6 +21,11 @@
 #define ADVFS_UPGRADE_SB	((uint32_t)MSFS_FAKE_SB_BLK)
 #define ADVFS_UPGRADE_FIRST	((uint32_t)MSFS_RESERVED_BLKS)
 
+/* The copy of the header h for byte pos.  mark: it says that the upgrade is not
+ * finished, so nobody uses it. */
+void advfs_upgrade_copy(const advfs5_hdr_t *h, uint64_t pos, bool mark,
+    uint8_t buf[ADVFS_UPGRADE_BLK]);
+
 /* To read what is on the disk, and not what is in the page cache */
 typedef struct advfs_upgrade_disk {
 	int		 fd;

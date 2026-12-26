@@ -16,8 +16,23 @@
 #include "advfs/ods_endian.h"
 #include "advfs/ods5_file.h"
 #include "advfs5_crc.h"
+#include "advfs5_hdr.h"
 #include "advfs_io_posix.h"
 #include "advfs_upgrade_undo.h"
+
+void
+advfs_upgrade_copy(const advfs5_hdr_t *h, uint64_t pos, bool mark,
+    uint8_t buf[ADVFS_UPGRADE_BLK])
+{
+	advfs5_hdr_t c = *h;
+
+	c.pos = ADVFS_W64(pos);
+	if (mark)
+		c.flags = ADVFS_W32(ADVFS_R32(c.flags) | ADVFS5_HDR_UPGRADING);
+	advfs5_hdr_seal(&c);
+	memset(buf, 0, ADVFS_UPGRADE_BLK);
+	memcpy(buf, &c, sizeof(c));
+}
 
 /* ------------------------------------------------------------------ */
 /* The disk                                                           */

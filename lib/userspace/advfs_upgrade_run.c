@@ -98,20 +98,6 @@ put_blk(void *ctx, uint64_t blk, const void *buf)
 	return put(ctx, blk * ADVFS_UPGRADE_BLK, buf, ADVFS_UPGRADE_BLK);
 }
 
-/* The copy of the header for byte pos.  mark: the upgrade is not finished. */
-static void
-make_copy(const struct run *r, uint64_t pos, bool mark, uint8_t *buf)
-{
-	advfs5_hdr_t h = r->plan.h;
-
-	h.pos = ADVFS_W64(pos);
-	if (mark)
-		h.flags = ADVFS_W32(ADVFS_R32(h.flags) | ADVFS5_HDR_UPGRADING);
-	advfs5_hdr_seal(&h);
-	memset(buf, 0, ADVFS_UPGRADE_BLK);
-	memcpy(buf, &h, sizeof(h));
-}
-
 /* The far one first: a near one leads to it */
 static int
 put_copies(struct run *r, bool mark)
@@ -125,13 +111,13 @@ put_copies(struct run *r, bool mark)
 	for (i = 0; i < 2 && rc == ADVFS_E_OK; i++) {
 		if (pos[i] == 0)
 			continue;
-		make_copy(r, pos[i], mark, buf);
+		advfs_upgrade_copy(&r->plan.h, pos[i], mark, buf);
 		rc = put_only(r, pos[i], buf, sizeof(buf));
 	}
 	for (i = 0; i < 2 && rc == ADVFS_E_OK; i++) {
 		if (pos[i] == 0)
 			continue;
-		make_copy(r, pos[i], mark, buf);
+		advfs_upgrade_copy(&r->plan.h, pos[i], mark, buf);
 		rc = advfs_upgrade_disk_read(&r->disk, pos[i], sizeof(buf));
 		if (rc == ADVFS_E_OK &&
 		    memcmp(r->disk.mem, buf, sizeof(buf)) != 0) {
