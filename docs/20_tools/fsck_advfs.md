@@ -1150,8 +1150,9 @@ another mcell or the volume itself has one of the blocks, the map never comes
 back.  The message is then `tag <n> has no valid extent record`, and `-y` frees
 the file.  The other owner keeps its blocks.  The same message is used if the
 record behind the header makes no sense.  If a page of the metadata cannot be
-read, the message ends with `, and it is not known whether other files have its
-blocks`, and there is no repair.
+read, or mcells name the same blocks too often to count them all, the message
+ends with `, and it is not known whether other files have its blocks`, and
+there is no repair.
 
 The message can also end with `, and so has another one with the same blocks`.
 Either of the two files can have the right map, so neither is written, and
@@ -1170,6 +1171,12 @@ If the map were wrong, the right blocks would be without an owner.  So after a
 crash that left such blocks, `-y` is needed.  It is also needed if both headers
 are damaged.  It repairs both.  `-n` then shows only the message for the
 extent map.
+
+If the volume has blocks without an owner, the map is never sure.  The message
+then ends with `, and it is not sure that the blocks are its own: only the
+owner can use it then`.  With `-y` a regular file keeps only the permission
+bits of its owner.  The group and all others lose their rights, and set-id bits
+are removed.
 
 If the first pass of `-p` finds anything that needs `-y`, or that has no
 repair, `-p` repairs nothing.  The same is so if the journal cannot be read or
