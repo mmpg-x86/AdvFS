@@ -116,41 +116,37 @@ is_v5(const char *path)
 
 /* Whether the upgrade got to clearing what is left of version 4 */
 static bool
-first_cleared(const advfs5_dev_t *v)
+first_cleared(int fd)
 {
 	static const uint8_t zero[512];
 	uint8_t top[512];		/* where that page has its header */
 
-	return advfs5_vol_pread(v, (uint64_t)ADVFS_UPGRADE_FIRST * ADVFS_PGSZ,
-	    top, sizeof(top)) == 0 && memcmp(top, zero, sizeof(top)) == 0;
+	return pread(fd, top, sizeof(top), (off_t)ADVFS_UPGRADE_FIRST *
+	    ADVFS_PGSZ) == (ssize_t)sizeof(top) &&
+	    memcmp(top, zero, sizeof(top)) == 0;
 }
 
-/* advfs_dom_open() refuses a volume that can have version 5: show what is known
- * of it */
+/* The open volume can have version 5, but its main header does not say so: show
+ * what is known of it, and what helps */
 static void
-show_v5(const char *path)
+show_hdrs(const char *path, int fd, bool in_use)
 {
-	bool left = false;
-	advfs5_dev_t v;
-	int i, rc;
+	bool good, left = false;
+	advfs5_hdrs_t hs;
+	int i;
 
-	if (kind(path) == ADVFS5_KIND_NO)
-		return;
-	rc = advfs5_vol_open(&v, path, false);
-	if (rc == ADVFS_E_OK || rc == ADVFS_E_CORRUPT) {
-		printf("%s:%s\n", path, v.in_use ? " it is in use, so this can "
-		    "be wrong" : "");
-		advfs5_hdrs_print(&v.hdrs, stdout);
-		for (i = 0; i < ADVFS5_COPIES; i++)
-			left = left || v.hdrs.copy[i].state ==
-			    ADVFS5_HDR_UNFINISHED;
-	}
-	if (left && rc == ADVFS_E_CORRUPT) {
+	good = advfs5_hdrs_read(fd, advfs_io_posix_size(fd), &hs);
+	printf("%s:%s\n", path, in_use ? " it is in use, so this can be wrong" :
+	    "");
+	advfs5_hdrs_print(&hs, stdout);
+	for (i = 0; i < ADVFS5_COPIES; i++)
+		left = left || hs.copy[i].state == ADVFS5_HDR_UNFINISHED;
+	if (left && !good) {
 		printf("An upgrade to version 5 was interrupted, or the header "
 		    "was damaged later.  With its\nundo file, \"fsck_advfs -R "
 		    "undo-file %s\" makes the volume one of\nversion 4 again, "
 		    "if nothing has written to it since.  ", path);
-		if (first_cleared(&v))
+		if (first_cleared(fd))
 			printf("Without that file,\n\"fsck_advfs -n "
 			    "--finish-upgrade %s\" tells whether the\nheader "
 			    "of version 5 can be written again.\n", path);
@@ -160,6 +156,20 @@ show_v5(const char *path)
 			    "%u, and then run\n\"fsck_advfs -n\"\n",
 			    ADVFS5_HDR_POS);
 	}
+}
+
+/* advfs_dom_open() has refused it */
+static void
+show_v5(const char *path)
+{
+	advfs5_dev_t v;
+	int rc;
+
+	if (kind(path) == ADVFS5_KIND_NO)
+		return;
+	rc = advfs5_vol_open(&v, path, false);
+	if (rc == ADVFS_E_OK || rc == ADVFS_E_CORRUPT)
+		show_hdrs(path, v.fd, v.in_use);
 	advfs5_vol_close(&v);
 }
 
@@ -871,6 +881,10 @@ main(int argc, char *argv[])
 	if (!dom.tru64 && no_advfs(&dom)) {
 		advfs_dom_close(&dom);
 		return EX_OPER;
+	}
+	for (k = 0; k < (int)dom.nvol; k++) {
+		if (dom.vol[k].doubt)
+			show_hdrs(dom.vol[k].path, dom.vol[k].fd, dom.in_use);
 	}
 	if (dom.in_use)
 		printf("The volume is in use: what is reported can be "

@@ -1254,6 +1254,7 @@ vol_newer(const advfs_dom_t *dom, advfs_volume_t *v, bool quiet)
 		    what);
 		return true;
 	case ADVFS5_KIND_UNSURE:
+		v->doubt = true;
 		break;
 	}
 	fprintf(stderr, "%s: the superblock is damaged, and there is a header "

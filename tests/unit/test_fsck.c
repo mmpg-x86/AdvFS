@@ -2511,6 +2511,9 @@ test_doubt(void)
 		if (near != P_GOOD && far != P_GOOD) {
 			CHECK(fsck("-n c.img") == 4);
 			CHECK(strstr(out, "read as one of version 4") != NULL);
+			/* And the ways out, if it is from an upgrade */
+			CHECK((strstr(out, "fsck_advfs -R") != NULL) ==
+			    (near == P_MARKED || far == P_MARKED));
 		}
 		CHECK(sh("cmp c.img t.img") == 0);
 	}

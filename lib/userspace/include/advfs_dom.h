@@ -107,6 +107,7 @@ typedef struct advfs_volume {
 	uint32_t	 pgs;		/* pages of the volume that exist */
 	uint32_t	 vd_blk_cnt;	/* size that is on the volume, 0: none */
 	uint32_t	 nio;		/* reads that failed */
+	bool		 doubt;		/* it can have version 5, too */
 	advfs_map_t	 rsv[ADVFS_NRSV];
 	struct advfs_ovl **ovl;		/* changed pages, hashed by block */
 } advfs_volume_t;
