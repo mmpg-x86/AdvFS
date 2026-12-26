@@ -176,6 +176,9 @@ int advfs_log5_reclaim(struct advfs_log5 *l);
  * log and no transaction, and the log is writable. */
 int advfs_log5_renew(struct advfs_log5 *l);
 
+/* The number of the newest segment */
+uint64_t advfs_log5_newest(struct advfs_log5 *l);
+
 /* Has the log contents of blocks on this volume that are not in their place? */
 bool advfs_log5_has_volume(struct advfs_log5 *l, const struct block_device *bdev);
 /* Everything gets to its place, the log is as after an unmount, and nothing is

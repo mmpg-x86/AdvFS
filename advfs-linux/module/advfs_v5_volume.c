@@ -541,6 +541,7 @@ int advfs_v5_add_volume(struct super_block *sb, const char *path, uint32_t vd)
 	if (err)
 		goto out;
 	v.member = tab->next;
+	v.seq = advfs_log5_newest(&vs->log);
 	advfs5_newvol_hdr(&v, &vs->hdr, bdev_nr_bytes(file_bdev(file)), h);
 	err = advfs_v5_take_volume(sb, file_bdev(file), file, path, h,
 	    ADVFS5_VOL_ADDING);

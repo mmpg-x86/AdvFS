@@ -304,8 +304,7 @@ advfs5_newvol_blk(const struct advfs5_newvol *v, uint64_t i, void *blk)
 		fixed_cells(v, blk_begin(v, blk, at, ADVFS5_BLK_CELLS,
 		    ADVFS5_FIXED_CELLS, ADVFS5_FIXED_BLK));
 	}
-	/* No segment of the log has it */
-	advfs5_blk_seal(blk, v->blk_size, 0);
+	advfs5_blk_seal(blk, v->blk_size, v->seq);
 	return at;
 }
 

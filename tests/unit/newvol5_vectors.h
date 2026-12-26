@@ -73,6 +73,7 @@ newvol5_run(struct newvol5_test *t, const struct newvol5_vector *in)
 	v->nr_vols = 2;
 	v->sec = 1700000000;
 	v->uuid = uuid;
+	v->seq = 4711;
 	if (advfs5_newvol_plan(v) != (in->levels != 0))
 		return __LINE__;
 	if (in->levels == 0)
@@ -119,6 +120,8 @@ newvol5_run(struct newvol5_test *t, const struct newvol5_vector *in)
 		}
 		if (advfs5_blk_check(t->blk, bs, uuid, advfs5_addr(3, at),
 		    &owner) != ADVFS5_BLK_OK)
+			return __LINE__;
+		if (ADVFS_R64(((const advfs5_blk_t *)t->blk)->seq) != 4711U)
 			return __LINE__;
 
 		if (owner.magic == ADVFS5_BLK_CELLS) {
