@@ -3511,3 +3511,7 @@ void advfs_v5_txn_exit(struct v5_sb *vs)
 	slots_free(vs->old_slots);
 	vs->slots = vs->old_slots = NULL;
 }
+
+#ifdef ADVFS_KUNIT_TEST
+#include "advfs_v5_txn_kunit.c"
+#endif

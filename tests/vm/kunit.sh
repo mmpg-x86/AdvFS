@@ -10,5 +10,9 @@ if ! grep -q "# Subtest: advfs$" /tmp/dmesg; then
 	echo "Not run: the module has no KUnit tests"
 	exit 0
 fi
-sed -n '/# Subtest: advfs$/,/^\(not \)\?ok [0-9]* advfs$/p' /tmp/dmesg
-grep -q "^ok [0-9]* advfs$" /tmp/dmesg
+rc=0
+for s in advfs advfs_v5_txn; do
+	sed -n "/# Subtest: $s$/,/^\(not \)\?ok [0-9]* $s$/p" /tmp/dmesg
+	grep -q "^ok [0-9]* $s$" /tmp/dmesg || { echo "FAIL: $s"; rc=1; }
+done
+exit $rc

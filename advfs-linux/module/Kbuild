@@ -42,6 +42,8 @@ advfs-y += advfs_v5_index.o
 ifneq ($(CONFIG_KUNIT),)
 advfs-$(CONFIG_ADVFS_KUNIT_TEST) += advfs_kunit.o advfs_log5_kunit.o
 CFLAGS_advfs_kunit.o += -I$(src)/../../tests/unit
+# advfs_v5_txn.c includes advfs_v5_txn_kunit.c
+CFLAGS_advfs_v5_txn.o += $(if $(filter y,$(CONFIG_ADVFS_KUNIT_TEST)),-DADVFS_KUNIT_TEST)
 endif
 
 # Kernel I/O backend
