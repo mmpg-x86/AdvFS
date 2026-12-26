@@ -195,6 +195,15 @@ MUTANTS = [
 		 "\t    scan->anchor.generation == m->tried)",
 		 "true"),
 	]),
+	("all of a block is taken from a transaction that only has parts", [
+		("\tif (!c->part)\n", "\tif (1)\n"),
+	]),
+	("the parts of other blocks are taken for this one", [
+		("if (c->part[i].bh != c->bh)", "if (0)"),
+	]),
+	("only the first part of a block is taken", [
+		("i < c->nr_part; i++)", "i < 1; i++)"),
+	]),
 ]
 
 

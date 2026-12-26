@@ -561,6 +561,8 @@ void unlock_buffer(struct buffer_head *bh)
 /* The functions of log5.h                                            */
 /* ------------------------------------------------------------------ */
 
+#define MAX_PARTS	64
+
 struct log5 {
 	struct advfs_log5 k;
 	struct {
@@ -569,11 +571,18 @@ struct log5 {
 		/* In this transaction */
 		bool changed, fresh, freed;
 		uint8_t data[BLKSZ];
+		struct buffer_head *bh;	/* read, and kept until the end */
 		int data_io;		/* last write of file data */
 	} blk[NBLK];
 	int syncs;			/* threads in fsync */
 	uint64_t promise;		/* transaction that is durable for one
 					 * of them */
+	/* What this transaction has changed */
+	struct sim_part {
+		int b;
+		uint32_t off, len;
+	} part[MAX_PARTS];
+	uint32_t nr_part;
 };
 
 static struct log5 logs[2];
@@ -773,7 +782,7 @@ static void stage(struct log5 *l, int b)
 	unlock_buffer(bh);
 	memcpy(l->blk[b].data, bh->b_data, BLKSZ);
 	l->blk[b].changed = true;
-	brelse(bh);
+	l->blk[b].bh = bh;
 }
 
 void log5_change(struct log5 *l, int b, unsigned int off, const void *p,
@@ -782,6 +791,8 @@ void log5_change(struct log5 *l, int b, unsigned int off, const void *p,
 	CHECK(l->blk[b].meta && off >= BLK_HDR && off + len <= BLKSZ);
 	stage(l, b);
 	memcpy(l->blk[b].data + off, p, len);
+	CHECK(l->nr_part < MAX_PARTS);
+	l->part[l->nr_part++] = (struct sim_part){ b, off, len };
 }
 
 void log5_new(struct log5 *l, int b)
@@ -877,13 +888,40 @@ static void work_is_queued(struct advfs_log5 *k)
 		CHECK(w->running || w->pending);
 }
 
+/* Side by side, a transaction only knows its own parts of a block. The rest of its copy
+ * can be old, so nobody may look at it. */
+static void only_parts(struct log5 *l, struct advfs_log5_change *c, int b,
+    const struct advfs_log5_part *part)
+{
+	uint8_t all[BLKSZ];
+	uint32_t i;
+
+	memset(all, 0xCC, sizeof(all));
+	for (i = 0; i < l->nr_part; i++)
+		if (l->part[i].b == b)
+			memcpy(all + l->part[i].off, l->blk[b].data +
+			    l->part[i].off, l->part[i].len);
+	memcpy(l->blk[b].data, all, sizeof(all));
+	c->part = part;
+	c->nr_part = l->nr_part;
+}
+
 void log5_end(struct log5 *l)
 {
+	struct advfs_log5_part part[MAX_PARTS];
 	struct advfs_log5_change c[NBLK];
 	struct advfs_log5_free f[NBLK];
 	uint32_t nr = 0, nr_free = 0, i;
+	const bool beside = rnd(2);
 	int b;
 
+	/* One list for all blocks */
+	for (i = 0; i < l->nr_part; i++) {
+		b = l->part[i].b;
+		part[i] = (struct advfs_log5_part){
+			.bh = __getblk(blk_bdev(b), blk_nr(b), BLKSZ),
+			.off = l->part[i].off, .len = l->part[i].len };
+	}
 	for (b = 0; b < NBLK; b++) {
 		if (l->blk[b].freed) {
 			f[nr_free++] = (struct advfs_log5_free){
@@ -897,6 +935,9 @@ void log5_end(struct log5 *l)
 				.bh = __getblk(blk_bdev(b), blk_nr(b), BLKSZ),
 				.data = l->blk[b].data,
 				.fresh = l->blk[b].fresh };
+			/* A new block is whole, and so are some others */
+			if (beside && !l->blk[b].fresh && rnd(4))
+				only_parts(l, &c[nr - 1], b, part);
 			l->blk[b].changed = l->blk[b].fresh = false;
 		}
 	}
@@ -904,6 +945,14 @@ void log5_end(struct log5 *l)
 	work_is_queued(&l->k);
 	for (i = 0; i < nr; i++)
 		brelse(c[i].bh);
+	for (b = 0; b < NBLK; b++) {
+		if (l->blk[b].bh)
+			brelse(l->blk[b].bh);
+		l->blk[b].bh = NULL;
+	}
+	for (i = 0; i < l->nr_part; i++)
+		brelse((struct buffer_head *)part[i].bh);
+	l->nr_part = 0;
 }
 
 void log5_poll(struct log5 *l)

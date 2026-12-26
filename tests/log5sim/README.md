@@ -68,6 +68,10 @@ the module must stop, free everything, and leave a disk that the next mount can
 use. A mount can run out of memory. One of three mounts on a copy is read-only: it
 must not write anything, and the blocks in memory must be right.
 
+In half of the transactions, most changed blocks are given to the log as the module does
+it for transactions that run side by side: only as the parts that were changed, in one
+list for all blocks. The rest of the copy is filled with trash.
+
 It also checks that a buffer does not change while it is written, that a block
 that is given back is not needed by a replay, that all file data from before an
 fsync are durable after it, and that nothing is left after an unmount.

@@ -929,11 +929,14 @@ static void log5_apply(struct advfs_log5 *l, const struct advfs_log5_change *c)
 	if (!c->part)
 		log5_apply_part(b, (uint64_t *)c->bh->b_data, c->data, 0,
 		    log5_grains(l));
-	for (i = 0; c->part && i < c->nr_part; i++)
-		if (c->part[i].bh == c->bh)
-			log5_apply_part(b, (uint64_t *)c->bh->b_data, c->data,
-			    c->part[i].off / GRAIN,
-			    (c->part[i].off + c->part[i].len) / GRAIN);
+	for (i = 0; c->part && i < c->nr_part; i++) {
+		if (c->part[i].bh != c->bh)
+			continue;
+		WARN_ON_ONCE((c->part[i].off | c->part[i].len) % GRAIN);
+		log5_apply_part(b, (uint64_t *)c->bh->b_data, c->data,
+		    c->part[i].off / GRAIN,
+		    (c->part[i].off + c->part[i].len) / GRAIN);
+	}
 	set_buffer_uptodate(c->bh);
 	set_buffer_advfs_checked(c->bh);
 	unlock_buffer(c->bh);
