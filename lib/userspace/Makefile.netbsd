@@ -6,6 +6,8 @@ LIB=	advfs_userspace
 
 SRCS=	advfs_io_posix.c advfs_dom.c advfs_jrnl.c advfs_check.c advfs_salvage.c advfs_props.c \
 	advfs_vfsquota.c advfs_upgrade.c advfs_upgrade_plan.c advfs_upgrade_cmp.c advfs_overwrite.c \
+	advfs_upgrade_undo.c advfs_upgrade_run.c advfs_upgrade_end.c \
+	advfs_upgrade_back.c advfs_upgrade_restore.c \
 	advfs_vdump.c advfs_t64.c advfs_metadump.c advfs_scramble.c advfs_compare.c \
 	advfs5_hdrs.c advfs5_vol.c advfs5_jrnl.c \
 	advfs5_fs.c advfs5_check.c advfs5_file.c advfs5_fix.c \

@@ -8,7 +8,7 @@ LIB    = libadvfs_userspace.a
 OBJS   = advfs_io_posix.o advfs_dom.o advfs_jrnl.o advfs_check.o advfs_salvage.o advfs_props.o \
          advfs_vfsquota.o advfs_upgrade.o advfs_upgrade_plan.o advfs_upgrade_cmp.o advfs_upgrade_undo.o \
          advfs_upgrade_run.o advfs_upgrade_end.o \
-         advfs_upgrade_back.o advfs_overwrite.o \
+         advfs_upgrade_back.o advfs_upgrade_restore.o advfs_overwrite.o \
          advfs_vdump.o advfs_t64.o advfs_metadump.o advfs_scramble.o advfs_compare.o \
          advfs5_hdrs.o advfs5_vol.o advfs5_jrnl.o \
          advfs5_fs.o advfs5_check.o advfs5_file.o advfs5_fix.o \
