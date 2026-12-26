@@ -16,7 +16,8 @@ cat > /tmp/many.py <<'P'
 many.py check <mountpoint> <processes> <dir> [crash]
 Each process changes files of its own, some of them in folders that all use. After a
 crash those must be right that were synced and not changed again."""
-import errno, fcntl, os, pickle, random, struct, sys, time
+import ctypes, errno, fcntl, os, pickle, random, struct, sys, time
+libc = ctypes.CDLL(None, use_errno=True)
 
 def content(seed, n):
     return random.Random(seed).randbytes(4096) * (n // 4096 + 1)
@@ -98,7 +99,22 @@ class One:
             self.drop(n)
         elif what < 0.91:
             os.setxattr(f"{m}/{p}", "user.n", str(n).encode() * r.randrange(1, 200))
-        elif what < 0.93:
+        elif what < 0.925:
+            os.chmod(f"{m}/{p}", r.choice([0o600, 0o644, 0o755]))
+            os.chown(f"{m}/{p}", r.randrange(5) * 1000, r.randrange(3) * 1000)
+            os.utime(f"{m}/{p}", (r.randrange(1 << 32), r.randrange(1 << 32)))
+        elif what < 0.94 and d:
+            off = r.randrange(len(d))
+            n4 = r.randrange(1, 12000)
+            self.touch(n)
+            fd = os.open(f"{m}/{p}", os.O_WRONLY)
+            # A hole, and the size stays
+            if libc.fallocate(fd, 3, ctypes.c_long(off), ctypes.c_long(n4)):
+                raise OSError(ctypes.get_errno(), "punch")
+            os.close(fd)
+            end = min(len(d), off + n4)
+            d[off:end] = bytes(end - off)
+        elif what < 0.95:
             q = f"own{self.me}/new"
             os.mkdir(f"{m}/{q}")
             os.symlink("x" * r.randrange(1, 1500), f"{m}/{q}/link")

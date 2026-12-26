@@ -1592,7 +1592,7 @@ int advfs_v5_write_attrs(struct inode *inode)
 {
 	if (!inode->i_nlink || advfs_v5_read_only(inode))
 		return 0;
-	return advfs_v5_run(inode->i_sb, attrs_txn, NULL, inode);
+	return advfs_v5_run_beside(inode->i_sb, attrs_txn, NULL, inode);
 }
 
 /* Another owner. This has a transaction of its own, as other ones write what the
@@ -1674,7 +1674,7 @@ static int v5_chown(advfs_idmap_t *idmap, struct inode *inode,
 	a.uid = from_kuid(i_user_ns(inode), a.kuid);
 	a.gid = from_kgid(i_user_ns(inode), a.kgid);
 	return advfs_v5_run_flush(inode->i_sb, owner_txn, owner_done, &a,
-	    false);
+	    true);
 }
 
 int advfs_v5_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
@@ -1791,7 +1791,7 @@ int advfs_v5_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
 	old = inode_get_ctime(inode);
 	a.now = inode_set_ctime_current(inode);
 	err = advfs_v5_run_flush(inode->i_sb, flags_txn, flags_done, &a,
-	    false);
+	    true);
 	if (err)
 		inode_set_ctime_to_ts(inode, old);
 	return err;

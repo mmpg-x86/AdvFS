@@ -155,10 +155,13 @@ static int park_txn(struct v5_txn *t, void *arg)
 	struct move *a = arg;
 	struct advfs5_extent x = { .off = a->park, .len = a->len, .vd = a->vd,
 		.unwritten = true };
-	struct txn_map *m;
+	/* From here on nobody else changes the map that is_better() reads */
+	struct txn_map *m = file_map(t, a->inode);
 	uint32_t found;
 	int ret;
 
+	if (!m)
+		return -EIO;
 	advfs_v5_txn_keep_reserve(t);
 	if (advfs_v5_alloc_run(t, a->vd, a->goal, a->len, a->end - a->off, &x.blk,
 	    &found) < a->len)
@@ -170,8 +173,7 @@ static int park_txn(struct v5_txn *t, void *arg)
 		return ret ? ret : -ECANCELED;
 	if (a->blk != a->goal)
 		a->planned = a->off + found;
-	m = file_map(t, a->inode);
-	if (!m || advfs_v5_map_set(m, &x))
+	if (advfs_v5_map_set(m, &x))
 		return -EIO;
 	return map_changed(t, m, a, a->len);
 }
@@ -266,8 +268,8 @@ static int unpark(struct move *a)
 	for (pos = park_start(inode); pos < park_end(inode);) {
 		err = advfs_v5_lookup(inode->i_sb, &V5_I(inode)->map, pos, &x);
 		if (!err && x.vd)
-			err = advfs_v5_run(inode->i_sb, unpark_txn, move_done,
-			    a);
+			err = advfs_v5_run_beside(inode->i_sb, unpark_txn,
+			    move_done, a);
 		if (err)
 			return err;
 		if (!x.vd)
@@ -391,7 +393,7 @@ static int move(struct move *a, void *buf, uint32_t size)
 	if (err)
 		return err;
 	a->useless = false;
-	err = advfs_v5_run(inode->i_sb, park_txn, move_done, a);
+	err = advfs_v5_run_beside(inode->i_sb, park_txn, move_done, a);
 	if (err == -ECANCELED && a->useless) {
 		err = advfs_v5_lookup(inode->i_sb, &V5_I(inode)->map,
 		    a->off + a->len - 1, &x);
@@ -408,7 +410,7 @@ static int move(struct move *a, void *buf, uint32_t size)
 		return err;
 	err = copy(a, buf, size);
 	if (!err)
-		err = advfs_v5_run(inode->i_sb, swap_txn, move_done, a);
+		err = advfs_v5_run_beside(inode->i_sb, swap_txn, move_done, a);
 	if (err) {
 		unpark(a);
 		return err;

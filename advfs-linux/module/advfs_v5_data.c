@@ -1059,6 +1059,11 @@ static int punch_txn(struct v5_txn *t, void *arg)
 	a->blks = inode->i_blocks >> (V5_SB(sb)->blk_bits - SECTOR_SHIFT);
 	if (a->keep)	/* this frees nothing */
 		advfs_v5_txn_keep_reserve(t);
+	/* Writeback can change other parts of the map until the file belongs to this
+	 * transaction */
+	f = advfs_v5_txn_file(t, inode);
+	if (!f)
+		return -EIO;
 	for (; pos < a->end && n < PUNCH_PIECES && !advfs_v5_txn_half_full(t);
 	    pos = x.off + x.len, n++) {
 		if (!a->always && fatal_signal_pending(current))
@@ -1091,7 +1096,7 @@ static int punch_txn(struct v5_txn *t, void *arg)
 	}
 	a->next = pos;
 	if (!m)
-		return 0;
+		return advfs_v5_txn_nothing(t);
 	blks = advfs_v5_map_done(m, blks);
 	f = advfs_v5_txn_file(t, inode);
 	if (!f)
@@ -1124,11 +1129,11 @@ static int last_holes_txn(struct v5_txn *t, void *arg)
 	advfs5_file_t *f;
 	int64_t blks;
 
-	a->blks = inode->i_blocks >> (V5_SB(inode->i_sb)->blk_bits -
-	    SECTOR_SHIFT);
 	if (!vi->map.height)
 		return 0;
 	m = advfs_v5_txn_map(t, &vi->map, vi->cell, &owner);
+	a->blks = inode->i_blocks >> (V5_SB(inode->i_sb)->blk_bits -
+	    SECTOR_SHIFT);
 	if (!m || !advfs_v5_map_last(m, &x))
 		return -EIO;
 	if (!x.len || x.vd)
@@ -1163,7 +1168,8 @@ static int v5_punch_blks(struct punch *a)
 	int err = 0;
 
 	while (!err && a->off < a->end) {
-		err = advfs_v5_run(a->inode->i_sb, punch_txn, punch_done, a);
+		err = advfs_v5_run_beside(a->inode->i_sb, punch_txn,
+		    punch_done, a);
 		a->off = a->next;
 		cond_resched();
 	}
@@ -1173,7 +1179,8 @@ static int v5_punch_blks(struct punch *a)
 	 * work now, a later one does it. */
 	while (last_is_hole(a->inode) && (a->always ||
 	    !fatal_signal_pending(current)) &&
-	    !advfs_v5_run(a->inode->i_sb, last_holes_txn, punch_done, a))
+	    !advfs_v5_run_beside(a->inode->i_sb, last_holes_txn, punch_done,
+	    a))
 		cond_resched();
 	return 0;
 }
@@ -1631,6 +1638,9 @@ static int shift_txn(struct v5_txn *t, void *arg)
 
 	a->blks = inode->i_blocks >> (V5_SB(sb)->blk_bits - SECTOR_SHIFT);
 	a->done = false;
+	f = advfs_v5_txn_file(t, inode);
+	if (!f)
+		return -EIO;
 	for (; !a->done && n < PUNCH_PIECES && !advfs_v5_txn_half_full(t);
 	    n++) {
 		/* The map from before this transaction. What that has changed is
@@ -1666,7 +1676,7 @@ static int shift_txn(struct v5_txn *t, void *arg)
 	}
 	a->next = pos;
 	if (!m)
-		return 0;
+		return advfs_v5_txn_nothing(t);
 	/* The tree can have more or fewer blocks */
 	blks = advfs_v5_map_done(m, 0);
 	f = advfs_v5_txn_file(t, inode);
@@ -1786,7 +1796,7 @@ static int v5_shift(struct inode *inode, loff_t pos, loff_t len, bool insert,
 	}
 	s.done = insert && s.pos <= s.off;
 	while (!err && !s.done) {
-		err = advfs_v5_run(sb, shift_txn, shift_done, &s);
+		err = advfs_v5_run_beside(sb, shift_txn, shift_done, &s);
 		/* Also if it has only seen holes, and has changed nothing */
 		if (!err)
 			s.pos = s.next;

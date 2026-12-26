@@ -3306,8 +3306,9 @@ int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
 		wait = t->wait;
 		err = txn_end(t, err, done, arg);
 		/* What it needs can belong to others, or be too much. So only one that
-		 * is alone fails. */
-		if (err && how != TXN_ALONE) {
+		 * is alone fails, but for these: they are about its own file. */
+		if (err && how != TXN_ALONE && err != -EEXIST &&
+		    err != -ENODATA && err != -EINTR && err != -ECANCELED) {
 			if (err != -EDEADLK || ++tries > MAX_TRIES) {
 				how = TXN_ALONE;
 				wait = NULL;
