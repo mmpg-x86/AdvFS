@@ -817,6 +817,16 @@ test_cell_of_other(void)
 		    DOUBT },
 		{ "no tag, but shared blocks, and an mcell is freed before",
 		    DOUBT },
+		{ "all of a deleted file", DOUBT },
+		{ "all of a deleted file without blocks", DOUBT },
+		{ "all of a deleted device", DOUBT },
+		{ "the tag, and a block has no owner", DOUBT },
+		{ "the tag, the attributes name this file, and a block has no "
+		    "owner", BACK },
+		{ "the tag with its sequence number", DOUBT },
+		{ "all of a deleted file, but the rest of the map is there",
+		    DOUBT },
+		{ "no tag, and both of two maps are damaged", DOUBT },
 	};
 	advfs_extent_rec_t *xr[2];
 	advfs_xtra_xt_t *xx;
@@ -852,33 +862,58 @@ test_cell_of_other(void)
 			if (xr[i] == NULL || st[i] == NULL)
 				return;
 		}
-		for (i = 0; i < 2 && (k == 6 || k == 7 || k == 11); i++) {
+		for (i = 0; i < 2 && (k == 6 || k == 7 || k == 11 ||
+		    ((k == 18 || k == 19) && i == 0)); i++) {
 			st[i]->advfs_st_size = 0;
-			st[i]->advfs_st_mode = ADVFS_W32(k == 6 ?
-			    S_IFCHR | 0666U : k == 7 ? S_IFREG | 0644U :
+			st[i]->advfs_st_mode = ADVFS_W32(k == 6 || k == 19 ?
+			    S_IFCHR | 0666U : k == 7 || k == 18 ?
+			    S_IFREG | 0644U :
 			    S_IFREG | 04755U);
 			xr[i]->firstXtnt.xCnt = ADVFS_W16(1);
 			xr[i]->firstXtnt.bsXA[0].vdBlk =
 			    ADVFS_W32(ADVFS_XTNT_TERM);
 			memset(&xr[i]->firstXtnt.bsXA[1], 0,
 			    sizeof(xr[i]->firstXtnt.bsXA[1]));
-			rc |= advfs_sbm_modify(&dom, 1, BLK + tags[i], 1,
-			    false);
+			/* The right one still has its block in case 18 */
+			if (k != 18)
+				rc |= advfs_sbm_modify(&dom, 1, BLK + tags[i],
+				    1, false);
 		}
 		if (k == 1 || k == 2 || k == 6 || k == 11)
 			mc[0] = mc[1];
 		if (k == 2)
 			st[0]->advfs_st_mode = ADVFS_W32(S_IFREG | 0644U);
-		if (k == 3 || k == 4 || k == 10 || k == 14)
+		if (k == 3 || k == 4 || k == 10 || k == 14 || k == 21)
 			st[0]->advfs_st_ino.num = ADVFS_W32(k == 3 ? 21 :
-			    k == 10 ? 20 : 23);
+			    k == 10 || k == 21 ? 20 : 23);
 		if (k == 5 || k == 15 || k == 16)
 			xr[0]->firstXtnt.bsXA[0] = xr[1]->firstXtnt.bsXA[0];
 		if (k != 9 && k != 13)
 			mc[0].tag.num = k == 5 ||
-			    k == 12 || k > 14 ? 0 : mc[1].tag.num;
-		if (k == 14)
+			    k == 12 || k == 15 || k == 16 || k == 24 ? 0 : mc[1].tag.num;
+		if (k == 14 || (k >= 17 && k <= 20) || k == 22 || k == 23)
 			mc[0].tag.num = ADVFS_W32(22);
+		/* The blocks of a deleted file are free */
+		if (k == 17)
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
+		if (k == 20 || k == 21)
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 70U, 1, true);
+		if (k == 24) {
+			/* Behind the attributes is another map, and none can
+			 * be used as it is */
+			mc[0].bsMR0[2] = 77;
+			off = 180;
+			memcpy(rec_add(&mc[0], &off, ADVFS_BSR_XTNTS,
+			    sizeof(*xr[0])), xr[1], sizeof(*xr[1]));
+			xr[0] = advfs_rec_find(&mc[0], ADVFS_BSR_XTNTS,
+			    sizeof(*xr[0]), NULL);
+			CHECK(xr[0] != NULL);
+			if (xr[0] == NULL)
+				return;
+			xr[0]->blksPerPage = ADVFS_W32(7);
+		}
+		if (k == 22)
+			mc[0].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 2U);
 		if (k == 9 || k == 13)
 			memset(&mc[0], 0, sizeof(mc[0]));
 		if (k == 8) {
@@ -892,7 +927,24 @@ test_cell_of_other(void)
 			pg.nextfreeMCId.cell = 3;
 			pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - 3U);
 		}
-		if (k > 14) {
+		if (k == 23) {
+			mc[2] = mc[0];
+			mc[2].tag.num = ADVFS_W32(20);
+			mc[2].linkSegment = ADVFS_W16(1);
+			memset(mc[2].bsMR0, 0, sizeof(mc[2].bsMR0));
+			xx = rec_add(&mc[2], &off, ADVFS_BSR_XTRA_XTNTS,
+			    sizeof(*xx));
+			xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+			xx->xCnt = ADVFS_W16(2);
+			xx->bsXA[0].bfPage = ADVFS_W32(1);
+			xx->bsXA[0].vdBlk = ADVFS_W32(BLK + 71U);
+			xx->bsXA[1].bfPage = ADVFS_W32(2);
+			xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 71U, 1, true);
+			pg.nextfreeMCId.cell = 3;
+			pg.freeMcellCnt = ADVFS_W32(ADVFS_BSPG_CELLS - 3U);
+		}
+		if (k == 15 || k == 16) {
 			/* The map of the third file goes on with page 0 */
 			mc[3] = mc[2];
 			mc[3].linkSegment = ADVFS_W16(1);
