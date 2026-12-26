@@ -1177,6 +1177,73 @@ attr_header(void)
 	}
 }
 
+/* The header of an extent map is damaged, also of one with more mcells */
+static void
+map_header(void)
+{
+	static const struct {
+		uint32_t type, size;
+	} d[] = { { 9, 78 }, { ADVFS_BSR_NIL, 78 }, { ADVFS_BSR_XTNTS, 70 },
+	    { ADVFS_BSR_XTNTS, 0xff4e }, { 0, 0 } };
+	advfs_extent_rec_t *xr;
+	advfs_mcell_rec_t hdr;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+	uint32_t i, k;
+
+	for (i = 0; i < 2 * sizeof(d) / sizeof(d[0]); i++) {
+		k = i % 2;		/* the one with 40 pages, or with one */
+		fill();
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		memcpy(&hdr, pg.bsMCA[k].bsMR0, sizeof(hdr));
+		CHECK(hdr.type == ADVFS_BSR_XTNTS && hdr.bCnt == 78);
+		hdr.type = d[i / 2].type & 0xffU;
+		hdr.bCnt = d[i / 2].size & 0xffffU;
+		memcpy(pg.bsMCA[k].bsMR0, &hdr, sizeof(hdr));
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		/* Once, and that nothing is repaired leaves it as it is */
+		CHECK(check(false, false).nerr == 1);
+		/* Only -y repairs one with more mcells */
+		CHECK((check(true, false).nleft == 0) == (k == 1));
+		CHECK(check(true, true).nleft == 0);
+		CHECK(advfs_file_open(&dom, FIRST + k, &f) == ADVFS_E_OK);
+		CHECK(f.map.err == ADVFS_MAP_OK && f.has_attr);
+		CHECK(f.map.nblks == (k == 0 ? 40U : 1U));
+		advfs_file_close(&f);
+		CHECK(check(false, false).nerr == 0);
+	}
+
+	/* The safe repairs do not trust a map with a block that is not in use,
+	 * or with too few or too many pages */
+	for (i = 0; i < 3; i++) {
+		fill();
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		if (i == 0)
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_R32(
+			    xr->firstXtnt.bsXA[0].vdBlk) + 1U);
+		else
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(i == 1 ? 0 :
+			    2);
+		memcpy(&hdr, pg.bsMCA[1].bsMR0, sizeof(hdr));
+		hdr.type = 9;
+		memcpy(pg.bsMCA[1].bsMR0, &hdr, sizeof(hdr));
+		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		CHECK(check(true, false).nleft > 0);
+		CHECK(advfs_file_open(&dom, FIRST + 1U, &f) == ADVFS_E_OK);
+		CHECK(f.map.err == ADVFS_MAP_NOREC);
+		advfs_file_close(&f);
+	}
+}
+
 /* Entries that all lead to the same blocks do not add up without an end */
 static void
 endless_map(void)
@@ -1832,6 +1899,9 @@ main(void)
 
 	printf("== a damaged header of the attributes\n");
 	attr_header();
+
+	printf("== a damaged header of the extent map\n");
+	map_header();
 
 	printf("== a map larger than the domain\n");
 	endless_map();
