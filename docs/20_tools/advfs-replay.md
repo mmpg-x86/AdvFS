@@ -158,7 +158,17 @@ the journal ends in front of the first missing page, and what comes after it is
 dropped.  A crash leaves such a gap only near the end.  If the missing page is
 more than 256 pages before the newest record, the journal is damaged and cannot
 be replayed.  The same is so if the newest records have no end of a transaction
-for more than 256 pages.  `scan` and `verify` report this and exit with 1.
+for more than 256 pages.
+
+The end of a transaction is a commit record.  Those of newer kernel modules
+also say where their last write began.  A page in front of that write was on
+disk before the write began.  If such a page is missing behind the last
+checkpoint, no crash left it out: it was damaged later, or it cannot be read.
+The journal is then damaged too and is not replayed, however near the end the
+page is.  Only the newest commit record is asked.  Journals of older modules do
+not say this and are read as before.
+
+`scan` and `verify` report a damaged journal and exit with 1.
 
 Some changes take more than one transaction.  The commit records in the middle
 of such a group are marked.  The journal does not end at a marked record, but
