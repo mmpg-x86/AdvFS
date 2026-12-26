@@ -33,7 +33,7 @@ ten minutes without debug options, and some hours with KASAN.
 |---|---|---|
 | generic/042 | 16, 64 KiB | It makes a filesystem of 25 MiB. The smallest log is 8 or 32 MiB with these blocks, and mkfs wants a volume of four times that, 32 or 128 MiB. |
 | generic/500 | 64 KiB | A thin pool is full. The part of the log that was never written needs new space in it, so the log cannot go on. |
-| generic/563 | 64 KiB | The same with a filesystem of 64 MiB. |
+| generic/563 | 64 KiB | As 042, with a filesystem of 64 MiB. |
 | generic/751 | 64 KiB | Passes with 8 GiB of memory. Large blocks need 16 pages in a row, and a VM with 3 GiB runs out of these. |
 | generic/558 | 4 KiB, KASAN | Not finished after an hour. It fills a folder with files and removes them, which takes two and a half minutes without debug options. |
 
