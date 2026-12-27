@@ -1342,7 +1342,7 @@ t64_props(const advfs_src_t *src, const advfs_file_t *f, advfs_props_t *pr)
  * have itself from its original. */
 static bool
 t64_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg,
-    uint32_t *nerr)
+    uint32_t *nerr, uint32_t *nlost)
 {
 	const advfs_t64_set_t *s = src->set;
 	uint32_t i;
@@ -1352,7 +1352,7 @@ t64_gaps(const advfs_src_t *src, void (*fn)(void *arg, uint32_t tag), void *arg,
 		    (s->orig_tag != 0 && s->t->shared[i].set == s->orig_tag))
 			fn(arg, s->t->shared[i].num);
 	}
-	*nerr = 0;
+	*nerr = *nlost = 0;	/* the bitmaps were compared before */
 	return true;
 }
 
@@ -1618,8 +1618,8 @@ set_add(advfs_t64_t *t, uint32_t tag, const advfs_cell_ref_t *c,
 		s->cell = *c;
 	if (fe != NULL) {
 		s->frag_tag = ADVFS_R32(fe->fragBfTag.num);
-		if (fe->cloneId != 0)
-			s->orig_tag = ADVFS_R32(fe->origSetTag.num);
+		s->orig_tag = ADVFS_R32(fe->origSetTag.num);
+		s->nclone = ADVFS_R32(fe->numClones);
 		memcpy(s->name, fe->setName, sizeof(fe->setName));
 	} else {
 		s->frag_tag = ADVFS_TAG_FILESET;
@@ -1633,8 +1633,13 @@ set_wanted(advfs_t64_t *t, uint32_t tag, const advfs_fileset_entry_t *fe)
 {
 	const uint16_t state = ADVFS_R16(fe->state);
 
-	if (state == ADVFS_BFS_ODS_DELETED)
+	if (state == ADVFS_BFS_ODS_DELETED) {
+		t->ndel++;
 		return false;
+	}
+	if ((fe->cloneId != 0) != (fe->origSetTag.num != 0))
+		bad(t, "Fileset %u says that it is a clone, and that it is "
+		    "none: its files can be incomplete.", tag);
 	if (state != ADVFS_BFS_ODS_VALID)
 		bad(t, "Fileset %u has the state %u and not that of one in "
 		    "use: its files can be incomplete.", tag, state);
@@ -1761,6 +1766,31 @@ sets_load(advfs_t64_t *t, bool trouble)
 	if (rc == ADVFS_E_OK && (trouble || t->nset == 0))
 		rc = sets_scan(t);
 	return rc;
+}
+
+/* Every fileset knows how many clones it has */
+static void
+clones_count(advfs_t64_t *t)
+{
+	const advfs_t64_set_t *s;
+	char nm[4U * ADVFS_BFS_NAME_SZ + 8U];
+	uint32_t i, k, n;
+
+	for (i = 0; i < t->nset; i++) {
+		s = &t->set[i];
+		/* The attributes are lost, which was reported */
+		if (s->cell.vd == 0)
+			continue;
+		n = 0;
+		for (k = 0; k < t->nset; k++)
+			n += t->set[k].orig == s;
+		if (n == s->nclone || (n < s->nclone &&
+		    s->nclone - n <= t->ndel))
+			continue;
+		bad(t, "Fileset \"%s\" says that it has %u clones, and there "
+		    "are %u.", advfs_name_str(s->name,
+		    (uint32_t)strlen(s->name), nm, sizeof(nm)), s->nclone, n);
+	}
 }
 
 static int
@@ -2092,6 +2122,7 @@ blocks_check(advfs_t64_t *t)
 			    "the storage bitmap: they can have other data.",
 			    t->dom->vol[i].vd,
 			    (unsigned long long)nfree * bit_blks(t) / 2U);
+		t->leaks = t->leaks || nlost > 0;
 		if (nlost > 0)
 			bad(t, "Volume %u: %llu KB are in use, but no file has "
 			    "them: files can lack a part, or be missing.",
@@ -2123,6 +2154,10 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 	rc = vols_identify(t);
 	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
 		rc = vol_load(t, &dom->vol[i], &trouble);
+	if (rc == ADVFS_E_OK && t->log_used)
+		bad(t, "The last changes can be in the log of Tru64 UNIX "
+		    "only, also after a clean unmount.  This tool cannot "
+		    "replay it.");
 	if (rc == ADVFS_E_OK) {
 		ids_compare(t);
 		rc = sets_load(t, trouble);
@@ -2145,6 +2180,8 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 		s->src.dom = dom;
 		s->src.set = s;
 	}
+	if (rc == ADVFS_E_OK)
+		clones_count(t);
 	/* The tags of the originals have to be there for the clones */
 	for (i = 0; i < 2U * t->nset && rc == ADVFS_E_OK; i++) {
 		if ((t->set[i % t->nset].orig_tag != 0) == (i >= t->nset))
@@ -2152,6 +2189,8 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 	}
 	if (rc == ADVFS_E_OK)
 		rc = blocks_check(t);
+	for (i = 0; i < t->nset; i++)
+		t->set[i].src.leaks = t->leaks;
 	if (rc == ADVFS_E_OK && t->nomem)
 		rc = ADVFS_E_NOMEM;
 	if (rc != ADVFS_E_OK) {

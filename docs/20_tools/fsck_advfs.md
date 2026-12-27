@@ -709,6 +709,24 @@ For those see [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 - A file with a size that is not possible is reported.  The other files are
   still copied.
 
+### Areas that no file has
+
+For a volume that is not of Tru64 UNIX, the check can find areas that are
+allocated although no file has them.  `-S` then says:
+
+```
+<n> areas of the volume are allocated, but no file has them: files can lack a part.
+```
+
+This counts as a problem, and the exit status is 4.  Each file whose extent map
+ends before its size is then named:
+`its extent map ends at page <p> of <n>, so it can lack a part`.  A file with a
+hole at its end can be named too.
+
+A crash while a file was being deleted can leave such areas too.  Then nothing
+is missing, and `fsck_advfs -p` frees them.  Look at the named files before you
+run `-p`: it ends the evidence.
+
 ### What is restored
 
 - Owners are restored only for root.
@@ -838,8 +856,11 @@ differences:
   is copied, and this is reported.  Only filesets being deleted are left out.
 - If the attributes of the root directory of a fileset are lost, its directory
   keeps mode 0700.
-- The log is not replayed.  After a crash the last changes can be missing or
-  incomplete.  This is reported if the attributes of the volume can be read.
+- The log is not replayed, so the last changes can be missing or incomplete.
+  On version 4 this can be so also after a clean unmount.  It is reported for
+  every volume of version 4 that was ever mounted, and for a volume of version
+  2 or 3 that was not unmounted.  It is also reported if the attributes of a
+  volume are lost.
 - Properties become `user.tru64.<name>` attributes.  Those whose name is too
   long for Linux (more than 244 bytes) are lost and reported as
   `extended attributes are lost`.
@@ -858,6 +879,7 @@ Messages for these volumes include:
 | Message | Meaning |
 |---------|---------|
 | `Volume <n> was not unmounted, and only Tru64 UNIX can replay its log: ...` | The last changes can be missing or incomplete. |
+| `The last changes can be in the log of Tru64 UNIX only, also after a clean unmount.  This tool cannot replay it.` | As above.  On version 4 also a clean unmount does not rule it out. |
 | `The domain has <n> volumes, but only <m> were given.` | Give all volumes. |
 | `Volumes <a> and <b> have the ids of different domains. ...` | The copy goes on.  If the volumes are not of the same domain, the files are wrong: save those of each domain alone. |
 | `The directory of the filesets is damaged.` | The filesets are searched for in the metadata. |
