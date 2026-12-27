@@ -2034,14 +2034,34 @@ cmd_poke(struct db *db)
 static int
 cmd_metadump(struct db *db)
 {
-	const bool plain = strcmp(db->argv[0], "-n") == 0;
-	const int first = plain ? 1 : 0;
-	int rc;
+	bool plain = false, log_too = false;
+	int first, rc;
+
+	for (first = 0; first < db->argc; first++) {
+		if (strcmp(db->argv[first], "-n") == 0)
+			plain = true;
+		else if (strcmp(db->argv[first], "-l") == 0)
+			log_too = true;
+		else
+			break;
+	}
+	if (log_too && !db->dom.tru64)
+		return fail("-l is only for volumes made by Tru64 UNIX");
+	if (log_too && !plain)
+		return fail("-l only works with -n: the log has names");
 
 	if (db->argc - first != (int)db->dom.nvol)
 		return fail("give an image for each volume, in the same "
 		    "order");
-	rc = advfs_metadump(&db->dom, &db->argv[first], !plain, stdout);
+	if (log_too)
+		printf("WARNING: the log is copied, too.  It can have contents "
+		    "of files.\n");
+	if (db->dom.tru64)
+		rc = advfs_metadump_t64(&db->dom, &db->argv[first], !plain,
+		    log_too, stdout);
+	else
+		rc = advfs_metadump(&db->dom, &db->argv[first], !plain,
+		    stdout);
 	if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT)
 		return EX_BAD;
 	printf(plain ? "The names of all files, targets of links and extended "
@@ -2086,8 +2106,9 @@ static const struct {
 	{ "log", 0, 2, cmd_log, "[replay [--dry-run]]",
 	    "show or replay the journal" },
 	{ "export", 1, 1, cmd_export, "json", "all metadata as JSON" },
-	{ "metadump", 1, ADVFS_MAX_VDI + 1, cmd_metadump,
-	    "[-n] <image>...", "copy the metadata; -n: real names" },
+	{ "metadump", 1, ADVFS_MAX_VDI + 2, cmd_metadump,
+	    "[-n [-l]] <image>...",
+	    "copy the metadata; -n: real names, -l: log of Tru64" },
 	{ "salvage", 1, 1, cmd_salvage, "<dir>", "copy all files to dir" },
 	{ "repair", 4, 4, cmd_repair, "tag <n> <field> <value>",
 	    "set an attribute (--rw)" },
@@ -2181,10 +2202,15 @@ main(int argc, char *argv[])
 	/* No message may go into the volume */
 	if (!advfs_io_posix_std())
 		return EX_USE;
-	if (advfs_dom_open(&db.dom, paths, npaths,
-	    db.rw ? ADVFS_DOM_RW : 0) != ADVFS_E_OK)
+	if (advfs_dom_open(&db.dom, paths, npaths, db.rw ? ADVFS_DOM_RW :
+	    cmds[c].fn == cmd_metadump ? ADVFS_DOM_TRU64 : 0) != ADVFS_E_OK)
 		return EX_USE;
-	if (advfs_dom_vol(&db.dom, db.vd) == NULL) {
+	if (db.dom.tru64 && replay) {
+		(void)fail("only Tru64 UNIX can replay the log of this volume");
+		advfs_dom_close(&db.dom);
+		return EX_USE;
+	}
+	if (!db.dom.tru64 && advfs_dom_vol(&db.dom, db.vd) == NULL) {
 		(void)fail("there is no volume %u", db.vd);
 		advfs_dom_close(&db.dom);
 		return EX_USE;
