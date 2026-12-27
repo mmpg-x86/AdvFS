@@ -62,6 +62,9 @@ struct raw {
 
 enum { T_FREE, T_FILE, T_DIR, T_BAD };
 
+/* Whether it is known which files have a name */
+enum { N_UNKNOWN, N_SOME, N_ALL };
+
 /* What is known about a tag */
 struct tagst {
 	uint8_t		 state;
@@ -87,6 +90,7 @@ struct tagst {
 	advfs_cell_ref_t home;
 	uint16_t	 home_seq;
 	bool		 home_named;	/* a directory has it */
+	bool		 named;		/* see find_named() */
 	bool		 lost;		/* in use, but leads to no file */
 	bool		 doubt;		/* home can be that of another tag */
 	const char	*odd;		/* why its map can be damaged */
@@ -125,6 +129,7 @@ struct ck {
 	bool		 incomplete;	/* owners of blocks can be missing */
 	bool		 owners;	/* all mcells in use are claimed */
 	bool		 home_names;	/* home_named is set */
+	uint8_t		 named;		/* N_, for named of the tags */
 	bool		 maps;		/* those of the volumes are set */
 	bool		 crowded;	/* no space to separate shared blocks */
 	bool		 hold;		/* only report */
@@ -4631,15 +4636,87 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 	return true;
 }
 
+static int
+named_fn(const advfs_dirent_t *de, void *arg)
+{
+	struct ck *ck = arg;
+
+	if (de->tag.num < ck->ntags &&
+	    de->tag.seq == ck->tag[de->tag.num].seq &&
+	    strcmp(de->name, ".") != 0 && strcmp(de->name, "..") != 0)
+		ck->tag[de->tag.num].named = true;
+	return 0;
+}
+
+/* Which files have a name in any directory.  False if not all of the names can
+ * be read. */
+static bool
+find_named(struct ck *ck)
+{
+	uint32_t num, bad;
+	advfs_file_t f;
+	int rc;
+
+	if (ck->named != N_UNKNOWN)
+		return ck->named == N_ALL;
+	ck->named = N_SOME;
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+		if (ck->tag[num].state == T_BAD)
+			return false;
+		if (ck->tag[num].state != T_DIR)
+			continue;
+		if (advfs_file_open(ck->dom, num, &f) != ADVFS_E_OK)
+			return false;
+		rc = f.map.err != ADVFS_MAP_OK ? 1 :
+		    advfs_dir_walk(ck->dom, &f, named_fn, ck, &bad);
+		advfs_file_close(&f);
+		if (rc != 0 || bad != 0)
+			return false;
+	}
+	ck->named = N_ALL;
+	return true;
+}
+
+/*
+ * Whether an entry with another sequence number is still the name of the file:
+ * the file has one link, says that it is in this directory, and has no other
+ * name anywhere.
+ */
+static bool
+seq_damaged(struct ck *ck, uint32_t dir, const advfs_dirent_t *de)
+{
+	const uint32_t num = de->tag.num;
+	struct tagst *t;
+	advfs_file_t f;
+	bool own;
+
+	if (num >= ck->ntags || num <= ADVFS_TAG_ROOT ||
+	    strcmp(de->name, ".") == 0 || strcmp(de->name, "..") == 0)
+		return false;
+	t = &ck->tag[num];
+	if ((t->state != T_FILE && t->state != T_DIR) || t->seq == 0 ||
+	    de->tag.seq == t->seq || t->guess || !find_named(ck) ||
+	    t->named || advfs_file_open(ck->dom, num, &f) != ADVFS_E_OK)
+		return false;
+	own = f.has_attr && f.attr.dir.num == dir &&
+	    (t->state == T_DIR || f.attr.nlink == 1);
+	advfs_file_close(&f);
+	/* There is only one */
+	t->named = own;
+	return own;
+}
+
 static void
 check_dir_page(struct ck *ck, uint32_t dir, uint32_t pg, uint32_t vd,
     uint32_t blk, struct names *ns)
 {
+	char nm[4U * ADVFS_DIR_MAX_NAME + 8U];
 	uint8_t page[ADVFS_PGSZ];
 	uint32_t off, prev = UINT32_MAX;
 	advfs_dir_block_t tr;
 	advfs_dirent_t de;
 	bool changed = false;
+	uint32_t v32;
 	uint16_t v16;
 	int kind;
 
@@ -4672,6 +4749,22 @@ check_dir_page(struct ck *ck, uint32_t dir, uint32_t pg, uint32_t vd,
 			break;
 		}
 		prev = off;
+		if (kind == 1 && seq_damaged(ck, dir, &de)) {
+			v32 = ck->tag[de.tag.num].seq;
+			(void)advfs_name_str(de.name, de.namelen, nm,
+			    sizeof(nm));
+			if (!prob(ck, RISK, "directory %u: \"%s\" has a wrong "
+			    "sequence number for tag %u (%x, the file has %x)",
+			    dir, nm, de.tag.num, de.tag.seq, v32)) {
+				ck->tag[dir].broken = true;
+				continue;
+			}
+			de.tag.seq = v32;
+			v32 = ADVFS_W32(v32);
+			memcpy(page + off + ADVFS_DIR_ENTRY_TAG_OFF(
+			    de.namelen) + 4U, &v32, sizeof(v32));
+			changed = true;
+		}
 		if (kind == 0 || check_name(ck, dir, &de, kind, ns))
 			continue;
 		memset(page + off, 0, 4);
@@ -6127,6 +6220,7 @@ round_init(struct ck *ck)
 	ck->incomplete = ck->owners = ck->home_names = ck->maps = false;
 	ck->crowded = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
+	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
 	ck->res->fatal = ck->res->missing_vol = false;
 	ck->res->nfiles = ck->res->ndirs = ck->res->nother = 0;
