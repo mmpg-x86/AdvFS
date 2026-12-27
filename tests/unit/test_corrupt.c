@@ -12,7 +12,7 @@
  *
  * Tests:
  *   1. Corrupt domain_root.magic       -> ADVFS_E_BAD_MAGIC
- *   2. Corrupt domain_root.ods_version -> ADVFS_E_BAD_VERSION
+ *   2. domain_root.ods_version 3 -> ADVFS_E_BAD_VERSION
  *   3. Corrupt domain_root.crc32c      -> ADVFS_E_BAD_CHECKSUM
  *   4. Corrupt RBMT megaVersion to 31  -> ADVFS_E_BAD_VERSION
  *   5. Corrupt mcell nextVdIndex to 255 -> ADVFS_E_CORRUPT (OOB chain)
@@ -201,7 +201,7 @@ done:
 }
 
 /* ------------------------------------------------------------------ */
-/* Test 2: corrupt domain_root.ods_version to 99 -> ADVFS_E_BAD_VERSION */
+/* Test 2: corrupt domain_root.ods_version to 3 -> ADVFS_E_BAD_VERSION */
 /* ------------------------------------------------------------------ */
 static void
 test_corrupt_version(void)
@@ -222,8 +222,8 @@ test_corrupt_version(void)
 	}
 	memcpy(&root_copy, &page[ADVFS_DOMAIN_ROOT_OFF], sizeof(root_copy));
 
-	/* Set version to 99 — out of [FIRST_VALID_FS_VERSION, LAST_VALID_FS_VERSION] */
-	root_copy.ods_version = 99U;
+	/* Only Tru64 made volumes of version 3, and those have no domain_root */
+	root_copy.ods_version = 3U;
 	/* Leave CRC unchanged so we reach the version check before checksum */
 
 	if (pwrite_bytes(TMPFILE,

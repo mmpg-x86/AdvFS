@@ -302,11 +302,11 @@ test_domain_root_validate(void)
 	CHECK(advfs_domain_root_validate(&r) == ADVFS_E_OK,
 	    "valid domain root should pass");
 
-	/* Valid: ods_version == 3 */
+	/* Invalid: ods_version == 3, only Tru64 made those */
 	r.ods_version = 3;
 	r.crc32c = advfs_crc32c(&r, offsetof(advfs_domain_root_t, crc32c));
-	CHECK(advfs_domain_root_validate(&r) == ADVFS_E_OK,
-	    "ods_version=3 should be valid");
+	CHECK(advfs_domain_root_validate(&r) == ADVFS_E_BAD_VERSION,
+	    "ods_version=3 should be ADVFS_E_BAD_VERSION");
 
 	/* Legacy image: magic == 0 (bzero'd fake-sb, no domain_root written) */
 	make_domain_root(&r);

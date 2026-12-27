@@ -236,12 +236,6 @@ static void pl_copy(const struct pl_chain *pl, const struct pl_entry *e,
 	}
 }
 
-static bool advfs_has_xattrs(struct super_block *sb)
-{
-	/* Version 3 has records without pl_num and pl_seg */
-	return ADVFS_SB(sb)->ods_version >= 4;
-}
-
 /* Whether a part of an entry is in there */
 static bool pl_cell_used(const advfs_mcell_t *mc)
 {
@@ -276,7 +270,7 @@ int advfs_xattr_fiemap(struct inode *inode,
 		return -EIO;
 	fieinfo->fi_flags &= ~FIEMAP_FLAG_XATTR;
 	ret = fiemap_prep(inode, fieinfo, start, &len, 0);
-	if (ret || !advfs_has_xattrs(inode->i_sb))
+	if (ret)
 		return ret;
 
 	down_read(&ii->xattr_sem);
@@ -353,8 +347,6 @@ static int advfs_xattr_get(struct inode *inode, const char *name,
 
 	if (advfs_is_shutdown(inode->i_sb))
 		return -EIO;
-	if (!advfs_has_xattrs(inode->i_sb))
-		return -EOPNOTSUPP;
 
 	down_read(&ii->xattr_sem);
 	ret = pl_load(inode, &pl);
@@ -401,8 +393,6 @@ ssize_t advfs_listxattr(struct dentry *dentry, char *buffer, size_t size)
 
 	if (advfs_is_shutdown(inode->i_sb))
 		return -EIO;
-	if (!advfs_has_xattrs(inode->i_sb))
-		return 0;
 
 	down_read(&ii->xattr_sem);
 	ret = pl_load(inode, &pl);
@@ -677,8 +667,6 @@ static int advfs_xattr_set(struct inode *inode, const char *name,
 
 	if (advfs_is_shutdown(inode->i_sb))
 		return -EIO;
-	if (!advfs_has_xattrs(inode->i_sb))
-		return -EOPNOTSUPP;
 	if (namelen > ADVFS_PL_NAME_MAX)
 		return -ERANGE;
 	if (value && (size > ADVFS_PL_ENTRY_MAX ||

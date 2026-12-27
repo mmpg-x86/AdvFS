@@ -170,7 +170,8 @@ advfs_vol_attr_validate(const advfs_vol_attr_t *v, uint64_t vol_size_blks)
 /*       straight to BMT discovery (read RBMT page 0, check magic     */
 /*       at MSFS_MAGIC_OFFSET, then parse BSR_DMN_ATTR).              */
 /*   - magic != MSFS_MAGIC => ADVFS_E_BAD_MAGIC                      */
-/*   - ods_version not in [FIRST_VALID_FS_VERSION, LAST_VALID_FS_VERSION] */
+/*   - ods_version != LAST_VALID_FS_VERSION: only that one ever had a  */
+/*     domain_root.  Version 3 is always a volume of Tru64.            */
 /*   - rbmt_blk != MSFS_RESERVED_BLKS => ADVFS_E_CORRUPT             */
 /*   - CRC32C of bytes [0, offsetof(crc32c)) != stored crc32c        */
 /* ------------------------------------------------------------------ */
@@ -189,8 +190,7 @@ advfs_domain_root_validate(const advfs_domain_root_t *r)
 	if (r->magic != MSFS_MAGIC)
 		return ADVFS_E_BAD_MAGIC;
 
-	if (r->ods_version < FIRST_VALID_FS_VERSION ||
-	    r->ods_version > LAST_VALID_FS_VERSION)
+	if (r->ods_version != LAST_VALID_FS_VERSION)
 		return ADVFS_E_BAD_VERSION;
 
 	if (r->rbmt_blk != MSFS_RESERVED_BLKS)
