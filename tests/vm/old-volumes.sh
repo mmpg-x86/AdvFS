@@ -233,10 +233,16 @@ for path in sorted(glob.glob('/images/*.list')):
                not name.endswith('clean'), known.get(name, ()))
 extra = []
 
-# mkfs has never made version 3, but the module takes it. It has no attributes.
+# mkfs has never made version 3 of this layout, only Tru64 has one
 name = '9afbe82.clean'
-img, want = load(name), load_list('/images/%s.list' % name)
-old_volume(name + ' as version 3', [bytes(with_header(img, version=3))], want, False, known[name])
+v = bytes(with_header(load(name), version=3))
+put([v])
+for opts in ([], ['-r'], ['-o', 'format=linux']):
+    if mount(name + ' as version 3', *opts, quiet=True):
+        fail('version 3 of our layout: mounted with %s' % opts)
+        umount()
+if get([v])[0] != v:
+    fail('version 3 of our layout: written to')
 
 # Version 5 will keep a copy of its header in block 24. It stays there if the
 # volume is made again as version 4, and must not matter then.

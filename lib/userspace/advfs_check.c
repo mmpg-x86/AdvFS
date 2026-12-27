@@ -1594,7 +1594,7 @@ root_make(struct ck *ck, uint8_t *buf, advfs_domain_root_t *dr)
 	}
 	memset(dr, 0, sizeof(*dr));
 	dr->magic = ADVFS_W32(MSFS_MAGIC);
-	dr->ods_version = ADVFS_W32(pg.megaVersion);
+	dr->ods_version = ADVFS_W32(BFD_ODS_LAST_VERSION);
 	dr->vd_count = ADVFS_W32(n);
 	dr->domain_id = id;
 	dr->rbmt_blk = ADVFS_W32(MSFS_RESERVED_BLKS);

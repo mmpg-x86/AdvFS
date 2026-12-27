@@ -601,6 +601,18 @@ test_no_root(void)
 	    ADVFS_R32(dr.vd_count) == 1);
 	advfs_dom_close(&dom);
 
+	/* The BMT can say version 3, but there is no root for that */
+	CHECK(sh("cp clean.img u.img") == 0);
+	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK);
+	pg.megaVersion = 3;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK &&
+	    advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh(ZERO_ROOT("u.img", "8192", "16")) == 0);
+	CHECK(fsck("-y u.img") == 1);
+	CHECK(fsck("u.img") == 0);
+
 	/* Only its magic number is lost */
 	CHECK(sh("cp clean.img u.img && " ZERO_ROOT("u.img", "4", "32768")) ==
 	    0);
