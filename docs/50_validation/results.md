@@ -113,13 +113,30 @@ volumes are in Tru64 layouts.
 HP's log recovery replays generated logs of versions 3 and 4, and every byte is
 compared. In a test by hand during review it also replayed records that the
 writer in `lib/advfs` made, for versions 3 and 4, also with pages missing or
-torn, with every byte as expected. That test is not on main yet, and it used
-the library, not the module.
+torn, with every byte as expected. That test used the library alone and is not
+on main yet.
+
+### Writing by the module
+
+[`tests/vm/tru64-write.sh`](../../tests/vm/tru64-write.sh) writes to copies of
+generated Tru64 volumes with the mount option `tru64_write`, and compares each
+byte with what may change.
+
+| Measurement | Result |
+|---|---|
+| Volumes written | 11, all generated |
+| Writes | 9,407 |
+| HP's recovery code on the logs that the module wrote | Accepted and replayed them |
+| Failures on a fast kernel | 0 |
+| Failures on a kernel with KASAN and lockdep | 0 |
+
+A known problem in `t64_vol_write_pinned()` is on main, see the
+[roadmap](../40_design/linux_production_roadmap.md#the-eleven-pieces-of-writing).
 
 ## Honest gaps
 
-- No xfstests run exists on a Tru64 layout volume. It needs writing, which is
-  not built.
+- No xfstests run exists on a Tru64 layout volume. It needs creating and
+  removing files, which is not built.
 - No real Tru64 system has looked at anything that the project wrote. Nobody in
   the project has one.
 - No aged volume from real use is available. The public volumes are small test

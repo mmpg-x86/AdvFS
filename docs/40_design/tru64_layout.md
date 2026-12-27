@@ -54,9 +54,13 @@ the project's test runs.
   is compared. This test is on main.
 - HP's recovery code also replayed records that the writer in `lib/advfs` made,
   for versions 3 and 4, also with pages missing or torn, and every byte was as
-  expected. That was a test by hand during review. It is not on main yet as an
-  automated test, and it used the library, not the module. On main the
-  library's records have a unit test, which reads them the way Tru64 does.
+  expected. That was a test by hand during review, with the library alone. It
+  is not on main yet as an automated test. On main the library's records have a
+  unit test, which reads them the way Tru64 does.
+- HP's recovery code accepted and replayed the logs that the module wrote on
+  generated version 4 volumes. The test is
+  [`tests/vm/tru64-write.sh`](../../tests/vm/tru64-write.sh), see
+  [results.md](../50_validation/results.md#writing-by-the-module).
 
 ### By the public volumes
 
@@ -78,8 +82,9 @@ locally only. See the [validation guide](../50_validation/tru64_images.md).
 | Whether a real Tru64 mounts what the project writes | Nobody in the project has a Tru64 system or licence |
 | Aged volumes from real use | None is available |
 
-People with Tru64 systems are being asked for help. They are asked not to send
-images until the metadata-only copy works for Tru64 volumes.
+People with Tru64 systems are being asked for help. They were asked not to send
+images until the metadata-only copy works for Tru64 volumes. That copy,
+`advfsdb metadump`, is on main now.
 
 ## Limits of the layout
 
@@ -93,8 +98,8 @@ images until the metadata-only copy works for Tru64 volumes.
 
 ## The project's own version 4 against Tru64 version 4
 
-`mkfs_advfs` on main makes a layout of the project's own that carries the Tru64
-magic number and the number 4.
+Without `-T`, `mkfs_advfs` makes a layout of the project's own that carries the
+Tru64 magic number and the number 4.
 
 | Item | Own version 4 | Tru64 version 4 |
 |---|---|---|
@@ -117,8 +122,8 @@ Tru64 has about 150 kinds of changes in its log. Its recovery redoes every kind
 the same way, by copying bytes into a page, and undoes only changes that did not
 end (from HP's `ftx_recovery.c` and `ms_logger.c`).
 
-So the module is to write one complete record for each change. Tru64 then never
-has to undo one of its changes.
+So the module writes one complete record for each change. Tru64 then never has
+to undo one of its changes.
 
 **Proposal**, three rules:
 
@@ -139,8 +144,8 @@ the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
 |---|---|---|
 | 1 | A list of what a real volume holds, and copies of real volumes read in every full test run | Not on main as a test |
 | 2 | An own cache for metadata pages, no buffer heads. The reader moves to it | On main |
-| 3 | A log writer in Tru64's format, with a power cut simulator | Record format on main, module part in review |
-| 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | In work, not on main |
+| 3 | A log writer in Tru64's format, with a power cut simulator | On main |
+| 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main in part. Changing the owner is missing |
 | 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | Unfinished, parked |
 | 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | Not started |
 | 10 | Clones: copy a page before it is overwritten | Not started |
@@ -148,6 +153,17 @@ the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
 | 8 | Writing property lists, making fragments, quota limits | Not started |
 | 9 | Several volumes, striped files | Not started |
 | 11 | Version 3: 1 KiB units, no RBMT, other extent records | Not started |
+
+Piece 4 on main overwrites blocks that a file already has, and changes its
+times and mode, on version 4 volumes. It does not let files grow, fill holes,
+create or remove files, or change the owner or the group. All real Tru64 test
+volumes are refused for writing at the moment. The details are in the
+[roadmap](linux_production_roadmap.md#the-eleven-pieces-of-writing).
+
+**Known problem on main:** `t64_vol_write_pinned()` looks at a buffer without
+holding a reference, and the shrinker could free it at that moment. This can
+only happen with `tru64_write`, which is for tests only. It is the first thing
+to fix.
 
 ### Safety conditions
 
@@ -173,8 +189,8 @@ the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
 | 1 | HP's tools as judges | `fixfdmn` on main |
 | 2 | Correct the generated test volumes | Corrections found so far are on main |
 | 3 | HP's log recovery in user space | On main |
-| 4 | `advfsdb metadump` for Tru64 volumes: names scrambled by default, no file contents | In review |
-| 5 | `mkfs_advfs` for the Tru64 layout: version 4, one volume, a log of at least 512 pages, one fileset with the flag "no fragments" (0x0002) | Reviewed, not on main |
+| 4 | `advfsdb metadump` for Tru64 volumes: names scrambled by default, no file contents | On main |
+| 5 | `mkfs_advfs` for the Tru64 layout: version 4, one volume, a log of at least 512 pages, one fileset with the flag "no fragments" (0x0002) | On main, with `-T` |
 | 6 | `fsck_advfs -n` for the Tru64 layout | Unfinished |
 | 7 | `fsck_advfs -p` and `-y` | Not started |
 | 8 | Fuzzing against HP's tool | Not started |

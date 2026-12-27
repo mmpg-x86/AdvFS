@@ -141,6 +141,7 @@ of the BMT to 3. The other pages keep the 2.
 ### What works today
 
 - On main, the module mounts it read-only.
+- `advfsdb metadump` copies its metadata.
 - `fsck_advfs -S` copies its files out, and `advfs-migrate` copies them to a new
   volume. See [fsck_advfs.md](../20_tools/fsck_advfs.md#volumes-of-tru64-unix)
   and [advfs-migrate.md](../20_tools/advfs-migrate.md).
@@ -191,15 +192,20 @@ the [roadmap](linux_production_roadmap.md#the-eleven-pieces-of-writing).
 - A separate record for changes of the RBMT.
 - The part of the log that is still needed stays below half of the log.
 
-`lib/advfs` on main can write such records. The module on main does not write
-them to a volume.
+`lib/advfs` on main can write such records, and the module on main writes them
+to a volume when it is mounted with `tru64_write`.
 
 ### How it is proven
 
 **Proposal:** all of these are required before the write option loses the word
-"experimental". The module on main cannot write a Tru64 volume, so none of them
-has been applied to such a write. Parts of the means exist on main: HP's
-`fixfdmn` and HP's log recovery code run in the tests, on generated volumes.
+"experimental". The module on main writes to Tru64 volumes only in part, and
+only for tests. So far two of them have been applied to such writes, on
+generated volumes, by
+[`tests/vm/tru64-write.sh`](../../tests/vm/tru64-write.sh): the byte comparison,
+and HP's log recovery code. See
+[results.md](../50_validation/results.md#writing-by-the-module). HP's `fixfdmn`
+also runs in the tests, on generated volumes and on new volumes of
+`mkfs_advfs -T`.
 
 | Proof | What it shows |
 |---|---|
@@ -242,12 +248,14 @@ The [common proofs](#how-it-is-proven-2) apply.
 
 - On main, the module mounts it read-only, with a cache of its own for the
   metadata. It replays the Tru64 log in memory, and does not change the disk.
-  Replay has not been tested on a real volume that needs it.
+  Replay has not been tested on a real volume that needs it. It refuses to
+  write this version.
 - The module reads clones, domains of several volumes, striped files, property
   lists and fragments. Striped files, property lists, index files, symbolic
   links and device nodes have not been tested on a real volume.
 - `fsck_advfs -S` copies files out. Other modes of `fsck_advfs` refuse the
-  volume. So do `advfsdb` and `advfs-replay`.
+  volume. So does `advfs-replay`. Of the commands of `advfsdb`, only `metadump`
+  takes it.
 - `advfs-migrate` copies the files to a new volume. It cannot replay the Tru64
   log.
 - mkfs does not make this layout.
@@ -290,11 +298,25 @@ The [common proofs](#how-it-is-proven-2) apply.
 
 ### What works today
 
-As for [version 3](#version-3), with two differences:
+As for [version 3](#version-3), with these differences:
 
 - Tru64 can leave changes in the log after a clean unmount too. The module
   replays the log for every version 4 volume, unless mounted with `norecovery`.
 - `advfs-migrate` therefore copies a version 4 volume only with `-i`.
+- `mkfs_advfs -T` makes this layout: one volume, one fileset, and a log of at
+  least 512 pages. It is not the default. See
+  [mkfs_advfs.md](../20_tools/mkfs_advfs.md#volumes-in-the-layout-of-tru64-unix).
+- With the mount option `tru64_write`, which is for tests only, the module
+  overwrites blocks that a file already has, and changes its times and mode. It
+  does not let files grow, fill holes, create or remove files, or change the
+  owner or the group.
+- It refuses to write, with a message, among others: several volumes, clones,
+  damaged filesets, a log with changes that only Tru64 can finish, and devices
+  that cannot write blocks of 512 bytes. All real Tru64 test volumes are
+  refused for writing at the moment.
+- **Known problem:** `t64_vol_write_pinned()` looks at a buffer without holding
+  a reference, and the shrinker could free it at that moment. This can only
+  happen with `tru64_write`. It is the first thing to fix.
 
 ### Limits of the layout
 
@@ -348,8 +370,8 @@ repository.
 
 ## The project's own version 4 on main today
 
-`mkfs_advfs` on main makes a volume with the Tru64 magic number and version 4,
-but with a layout of the project's own:
+Without `-T`, `mkfs_advfs` on main makes a volume with the Tru64 magic number
+and version 4, but with a layout of the project's own:
 
 | Item | Own version 4 | Tru64 version 4 |
 |---|---|---|
