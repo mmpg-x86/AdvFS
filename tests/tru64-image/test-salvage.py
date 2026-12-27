@@ -290,7 +290,7 @@ def blocks(t):
                 text = ('KB belong to more than one file', 'KB are in use, '
                         'but no file has them', 'not complete')
             else:
-                end = len(data) // 512 - 64
+                end = len(data) // 512 // 16 * 16 - 1024
                 data[at[-1] + 4:at[-1] + 8] = end.to_bytes(4, 'little')
                 text = ('KB that are free in the storage bitmap',
                         'KB are in use, but no file has them')

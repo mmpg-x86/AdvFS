@@ -108,6 +108,7 @@ References are `file:line` in `dist`.
 | Copy on write for clones | One page at a time; the source copies up to 32 | `bs/bs_bitfile_sets.c:6593-6641` |
 | `bs_bfs_clone()` | Copies `fragGrps`, not `freeFragGrps` | `bs/bs_bitfile_sets.c:5095-5096` |
 | Removing a directory entry | Merges with free neighbours in the same 512 bytes | `fs/fs_dir_lookup.c:1920` and `2075` |
+| Where storage starts | On a page boundary, also in version 3 with its clusters of 1 KB | The bitmaps of version 3 volumes of Tru64 5.1B, and `RBMT/BMT0 xtnt map has a LBN %d which is not on a page boundary` in `fixfdmn_rbmt.c` of the same HP release |
 | BMT growth | `bmtXtntPgs` is 128 | `msfs/bs_bmt.h:32`, `bs/bs_init.c:570-571`, `bs/bs_bmt_util.c:2527` |
 | Transaction ids, `fsDev`, domain ids, dates | Invented | Fields only: `bs/ftx_routines.c:398-402`, `msfs/bs_ods.h:490`, `msfs/bs_public.h:70` |
 
@@ -135,6 +136,12 @@ frag groups, directories and the clone. The content of all files with a recorded
 The volumes have no index files, property lists, symbolic links, devices or logs
 that need recovery, and their files are not striped. For these the sources are
 the only proof, and for the split of `rdev` there is none.
+
+On 2026-12-26 the images were given to HP's own `fixfdmn -n`, built for Linux
+from HP's release of 2008. It refused most images of version 3, because the BMT
+did not start on a page boundary there. That is corrected. It knows only
+versions 3 and 4, and a BMT page with a 2 is a fault to it, so it still refuses
+the images of version 2, `v3-half-raised` and `v3-raised-small`.
 
 What was different, and what was done:
 

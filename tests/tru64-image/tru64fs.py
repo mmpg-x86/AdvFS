@@ -683,8 +683,7 @@ class Domain:
         sbm_pgs = rup(vol.nblks // 2, 65472) // 65472
         pre = sbm + sbm_pgs * PGBLKS
         vol.mark(0, pre + prealloc * PGBLKS)
-        # an odd kilobyte, so that no file page starts on a page boundary
-        vol.cursor = pre + prealloc * PGBLKS + 6
+        vol.cursor = pre + prealloc * PGBLKS
         vol.sbm, vol.sbm_pgs = sbm, sbm_pgs
         self.fake_super(vol)
         vol.meta_blk = 32
