@@ -1869,6 +1869,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	const struct advfs_mount_opts *opts = fc->fs_private;
 	struct inode *root = NULL;
+	struct t64_log_end end;
 	struct t64_sb *ts;
 	u32 vd, i;
 	int err;
@@ -1928,7 +1929,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (vd <= T64_MAX_VD && ts->norecovery) {
 		advfs_warn(sb, "the log is not replayed, files can be damaged or missing\n");
 	} else if (vd <= T64_MAX_VD) {
-		err = t64_replay(sb);
+		err = t64_replay(sb, &end);
 		if (err) {
 			advfs_err(sb, "cannot replay the log: %d. Mount with norecovery to read the domain without its last changes.\n",
 			    err);

@@ -6,8 +6,8 @@
  * page that was read stays in memory, by the volume and its first block, until
  * the memory is needed for something else. The tree of the volume has one
  * reference to each buffer, and a buffer with only that one can be freed.
- * Pages the replay of the log has changed are pinned: they are newer than what
- * the device has, so they stay until the domain is unmounted.
+ * Pages that the replay of the log or a transaction has changed are pinned: they
+ * are newer than what the device has, so they stay until they are written.
  *
  * File data only comes here if a part of the page can be in the log, or belongs
  * to other files. The page cache of the device is not used, so what others have
@@ -86,6 +86,7 @@ static struct t64_buf *t64_buf_insert(struct t64_vol *vol, u32 blk, bool *new)
 	b->blk = blk;
 	b->vol = vol;
 	INIT_LIST_HEAD(&b->lru);
+	spin_lock_init(&b->lock);
 	refcount_set(&b->refs, 2);	/* the tree and the caller */
 	__set_bit(T64_BUF_READING, &b->flags);
 
@@ -140,7 +141,7 @@ struct t64_buf *t64_buf_get(struct t64_vol *vol, u32 blk)
 	return b;
 }
 
-/* Keep it until the unmount. True if it was not pinned before. */
+/* It is newer than what the device has. True if it was not pinned before. */
 bool t64_buf_pin(struct t64_buf *b)
 {
 	struct t64_bufs *all = b->vol->all_bufs;
@@ -155,6 +156,51 @@ bool t64_buf_pin(struct t64_buf *b)
 	return true;
 }
 
+/* The device has the same contents again */
+void t64_buf_unpin(struct t64_buf *b)
+{
+	struct t64_bufs *all = b->vol->all_bufs;
+
+	spin_lock(&all->lock);
+	clear_bit(T64_BUF_PINNED, &b->flags);
+	list_add_tail(&b->lru, &all->lru);
+	all->count++;
+	spin_unlock(&all->lock);
+	t64_buf_put(b);
+}
+
+/* For what the replay has changed. The next record of the log has a flush. */
+int t64_vol_write_pinned(struct t64_vol *vol)
+{
+	struct t64_buf *b;
+	unsigned long blk;
+	int err;
+
+	xa_for_each(&vol->bufs, blk, b) {
+		if (!test_bit(T64_BUF_PINNED, &b->flags))
+			continue;
+		err = bdev_rw_virt(vol->bdev, b->blk, b->data, ADVFS_PGSZ,
+		    REQ_OP_WRITE | REQ_SYNC | REQ_META);
+		if (err)
+			return err;
+		t64_buf_unpin(b);
+		cond_resched();
+	}
+	return 0;
+}
+
+/* The one with the transaction sees its own changes, others only after its end */
+static void t64_buf_read(struct t64_buf *b, u32 off, void *buf, size_t len)
+{
+	if (READ_ONCE(b->vol->all_bufs->writer) == current && b->shadow) {
+		memcpy(buf, b->shadow + off, len);
+		return;
+	}
+	spin_lock(&b->lock);
+	memcpy(buf, b->data + off, len);
+	spin_unlock(&b->lock);
+}
+
 /* A part of a page of metadata */
 int t64_page_read(struct t64_vol *vol, u32 blk, u32 off, void *buf, size_t len)
 {
@@ -162,7 +208,7 @@ int t64_page_read(struct t64_vol *vol, u32 blk, u32 off, void *buf, size_t len)
 
 	if (IS_ERR(b))
 		return PTR_ERR(b);
-	memcpy(buf, b->data + off, len);
+	t64_buf_read(b, off, buf, len);
 	t64_buf_put(b);
 	return 0;
 }
@@ -180,7 +226,7 @@ int t64_page_copy(struct t64_vol *vol, u32 blk, void *buf)
 	b = t64_buf_wait(b);
 	if (IS_ERR(b))
 		return PTR_ERR(b);
-	memcpy(buf, b->data, ADVFS_PGSZ);
+	t64_buf_read(b, 0, buf, ADVFS_PGSZ);
 	t64_buf_put(b);
 	return 0;
 }
