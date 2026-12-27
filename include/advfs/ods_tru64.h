@@ -38,6 +38,8 @@
 
 /* More record types */
 #define ADVFS_T64_SHADOW_XTNTS	6	/* advfs_t64_shadow_t */
+#define ADVFS_T64_FREE_LIST	7	/* first page with free mcells */
+#define ADVFS_T64_DEL_LIST	14	/* files that are being deleted */
 #define ADVFS_T64_INDEX_FILE	250	/* this file is the index of a directory */
 #define ADVFS_T64_FS_DATA	254	/* target of a short symlink */
 
@@ -118,5 +120,29 @@ typedef struct advfs_t64_pl_head_v3 {
 } __attribute__((packed)) advfs_t64_pl_head_v3_t;
 ADVFS_STATIC_ASSERT(sizeof(advfs_t64_pl_head_v3_t) == 16,
     advfs_t64_pl_head_v3_sz);
+
+/*
+ * The frag file of a fileset consists of groups of 16 pages.  The first KB of
+ * a group is this header, the others are frags of one size (was: grpHdrT).
+ */
+#define ADVFS_T64_FRAG_GRP_PGS	16U
+#define ADVFS_T64_FRAG_GRP_KB	128U	/* slots for frags, of 1 KB each */
+#define ADVFS_T64_FRAG_NULL	0xffffU	/* end of freeList */
+
+typedef struct advfs_t64_frag_hdr {
+	uint32_t nextFreeFrag;		/* off  0: only used with version 0 */
+	uint32_t lastFreeFrag;		/* off  4: the same */
+	uint32_t nextFreeGrp;		/* off  8: a page, or 0xffffffff */
+	uint32_t self;			/* off 12: page of this header */
+	uint32_t fragType;		/* off 16: KB in a frag, 0: none yet */
+	int32_t  freeFrags;		/* off 20 */
+	advfs_bfset_id_t setId;		/* off 24 */
+	uint32_t version;		/* off 40: 0 before version 3 */
+	uint32_t firstFrag;		/* off 44: slot in the file */
+	/* A list of the free frags: slot 0 has the first one */
+	uint16_t freeList[ADVFS_T64_FRAG_GRP_KB];	/* off 48 */
+} __attribute__((packed)) advfs_t64_frag_hdr_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_frag_hdr_t) == 304,
+    advfs_t64_frag_hdr_sz);
 
 #endif /* _ADVFS_ODS_TRU64_H_ */
