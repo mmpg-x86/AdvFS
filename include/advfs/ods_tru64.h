@@ -34,13 +34,22 @@
 #define ADVFS_T64_CELL_RBMT	0U	/* version 3: the BMT */
 #define ADVFS_T64_CELL_SBM	1U	/* storage bitmap */
 #define ADVFS_T64_CELL_SETDIR	2U	/* tag directory of the filesets */
+#define ADVFS_T64_CELL_LOG	3U
 #define ADVFS_T64_CELL_BMT	4U	/* only in version 4 */
+#define ADVFS_T64_CELL_MISC	5U	/* boot blocks and superblock */
 
 /* More record types */
 #define ADVFS_T64_SHADOW_XTNTS	6	/* advfs_t64_shadow_t */
 #define ADVFS_T64_FREE_LIST	7	/* first page with free mcells */
 #define ADVFS_T64_DEL_LIST	14	/* files that are being deleted */
+#define ADVFS_T64_INHERIT	16	/* advfs_t64_cl_attr_t for new files */
+#define ADVFS_T64_RSVD17	17	/* no storage manager moved files away */
+#define ADVFS_T64_QUOTA_ATTR	18	/* advfs_t64_quota_attr_t */
+#define ADVFS_T64_DMN_TRANS	21	/* advfs_t64_dmn_trans_t */
+#define ADVFS_T64_VFAST		22	/* advfs_t64_vfast_t */
+#define ADVFS_T64_DMN_FREEZE	23	/* 28 bytes, zeros: never frozen */
 #define ADVFS_T64_INDEX_FILE	250	/* this file is the index of a directory */
+#define ADVFS_T64_FS_TIME	251	/* root directory: time of the mount */
 #define ADVFS_T64_FS_DATA	254	/* target of a short symlink */
 
 /* The extent map of a file (was: bsXtntRT) */
@@ -90,7 +99,90 @@ typedef struct advfs_t64_attr {
 } __attribute__((packed)) advfs_t64_attr_t;
 ADVFS_STATIC_ASSERT(sizeof(advfs_t64_attr_t) == 28, advfs_t64_attr_sz);
 
-/* ADVFS_BMTR_FS_STAT (was: statT) */
+/* The other part of ADVFS_BSR_ATTR (was: bsBfClAttrT) */
+#define ADVFS_T64_SAFE_NIL	0	/* dataSafety: nothing special */
+#define ADVFS_T64_SAFE_NO_NWR	1	/* the log */
+#define ADVFS_T64_SAFE_AGENT	2	/* all changes are in the log */
+
+typedef struct advfs_t64_cl_attr {
+	uint32_t    dataSafety;		/* off  0: ADVFS_T64_SAFE_* */
+	uint32_t    reqServices;	/* off  4: service classes */
+	uint32_t    optServices;	/* off  8 */
+	int32_t     extendSize;		/* off 12 */
+	int32_t     clientArea[4];	/* off 16 */
+	int32_t     rsvd[2];		/* off 32 */
+	advfs_tag_t acl;		/* off 40 */
+	int32_t     rsvd_sec[3];	/* off 48 */
+} __attribute__((packed)) advfs_t64_cl_attr_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_cl_attr_t) == 60, advfs_t64_cl_attr_sz);
+
+/* Quotas of a fileset (was: bsQuotaAttrT).  Limits are 0: none. */
+#define ADVFS_T64_QSTS_USR_MT	0x0004U	/* usage of users is kept */
+#define ADVFS_T64_QSTS_GRP_MT	0x0008U	/* that of groups */
+#define ADVFS_T64_QSTS_FS_GRP	0x0080U	/* that of the fileset is from it */
+#define ADVFS_T64_QSTS_FS_MT	0x0100U	/* size of the fileset is kept */
+#define ADVFS_T64_QSTS_LARGE	0x0400U	/* advfs_t64_dqblk_t: version 4 */
+
+typedef struct advfs_t64_quota_attr {
+	uint32_t blkHLimit[2];		/* off  0: low part, high part */
+	uint32_t blkSLimit[2];		/* off  8 */
+	uint32_t fileHLimit[2];		/* off 16 */
+	uint32_t fileSLimit[2];		/* off 24 */
+	int32_t  blkTLimit;		/* off 32 */
+	int32_t  fileTLimit;		/* off 36 */
+	uint32_t quotaStatus;		/* off 40: ADVFS_T64_QSTS_* */
+	uint32_t unused[4];		/* off 44 */
+} __attribute__((packed)) advfs_t64_quota_attr_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_quota_attr_t) == 60,
+    advfs_t64_quota_attr_sz);
+
+/* Entry of a quota file of version 4, at id * 48 (was: struct dQBlk64).  A
+ * block has 512 bytes.  The quota files themselves are not counted. */
+typedef struct advfs_t64_dqblk {
+	uint64_t bhardlimit;		/* off  0 */
+	uint64_t bsoftlimit;		/* off  8 */
+	uint64_t curblocks;		/* off 16 */
+	uint32_t ihardlimit;		/* off 24 */
+	uint32_t isoftlimit;		/* off 28 */
+	uint32_t curinodes;		/* off 32 */
+	int32_t  btime;			/* off 36 */
+	int32_t  itime;			/* off 40 */
+	uint32_t unused;		/* off 44 */
+} __attribute__((packed)) advfs_t64_dqblk_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_dqblk_t) == 48, advfs_t64_dqblk_sz);
+
+/* What a domain is in the middle of, where the log is (was: bsDmnTAttrT) */
+typedef struct advfs_t64_dmn_trans {
+	uint32_t         chainVdIndex;	/* off  0: 0xffffffff */
+	advfs_mcell_id_t chainMCId;	/* off  4 */
+	uint32_t         op;		/* off  8: 0: nothing */
+	uint32_t         dev;		/* off 12 */
+} __attribute__((packed)) advfs_t64_dmn_trans_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_dmn_trans_t) == 16,
+    advfs_t64_dmn_trans_sz);
+
+/*
+ * Settings of vfast, which moves files (was: bsSSDmnAttrT).  Older versions
+ * of bs_ods.h do not have verbosity, the one of HP's last release has it.
+ */
+typedef struct advfs_t64_vfast {
+	uint32_t state;			/* off  0: 0: off */
+	uint16_t defragment;		/* off  4 */
+	uint16_t smartPlace;		/* off  6 */
+	uint16_t balance;		/* off  8 */
+	uint16_t verbosity;		/* off 10 */
+	uint16_t directIo;		/* off 12 */
+	uint16_t maxPercentOfIo;	/* off 14 */
+	uint32_t counts[6];		/* off 16 */
+	uint16_t accessThreshHits;	/* off 40 */
+	uint16_t steadyState;		/* off 42 */
+	uint16_t minutesInHotList;	/* off 44 */
+	uint16_t rsvd0;			/* off 46 */
+	uint32_t rsvd[2];		/* off 48 */
+} __attribute__((packed)) advfs_t64_vfast_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_vfast_t) == 56, advfs_t64_vfast_sz);
+
+/* ADVFS_BMTR_FS_STAT (was: statT).  The u*time fields are nanoseconds. */
 typedef struct advfs_t64_stat {
 	advfs_tag_t ino;		/* off  0 */
 	uint32_t    mode;		/* off  8 */
