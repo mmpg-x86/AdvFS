@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Damaged volumes of Tru64: whatever is in them, reading them must not harm the
 # kernel. Takes the images in $ADVFS_TEST_IMAGES, changes random bytes of the
-# metadata and reads all files. For scripts/qemu-xfstests.sh:
+# metadata, reads all files, and writes to them where that is possible. For
+# scripts/qemu-xfstests.sh:
 #   ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
 #       tests/vm/tru64-damage.sh
 # A kernel with KASAN sees the most. TRU64_SEED starts another series.
@@ -51,6 +52,30 @@ def read_all():
             except OSError:
                 pass
 
+def write_some(rnd):
+    late = time.time() + 10
+    for top, dirs, files in os.walk(MNT, onerror=lambda e: None):
+        for name in files[:200]:
+            if time.time() > late:
+                return
+            path = os.path.join(top, name)
+            try:
+                if (os.lstat(path).st_mode & 0o170000) != 0o100000:
+                    continue
+                os.utime(path, (rnd.randrange(1 << 30), 5))
+                os.chmod(path, 0o600 + rnd.randrange(0o200))
+            except OSError:
+                pass
+            try:
+                with open(path, "r+b", buffering=0) as f:
+                    size = os.fstat(f.fileno()).st_size
+                    f.seek(rnd.randrange(size + 1))
+                    f.write(rnd.randbytes(rnd.randrange(1, 20000)))
+                    if not rnd.randrange(8):
+                        os.fsync(f.fileno())
+            except OSError:
+                pass
+
 def log_pages(data):
     """LSN and offset of the pages of the log, the oldest first"""
     found = []
@@ -77,7 +102,7 @@ def rewind(data, log):
     return []
 
 def main():
-    n = mounts = 0
+    n = mounts = written = 0
     images = [i for i in sorted(glob.glob("/images/*.img"))
               if not i.endswith(".2.img")]
     # Loading an image takes long on a debug kernel: rather a few of them for
@@ -121,9 +146,19 @@ def main():
                 for at, new in changed:
                     f.seek(at)
                     f.write(new)
+            before = written
             for name in rnd.sample(sorted(names), min(2, len(names))) + [None]:
                 opt = ("norecovery" if rnd.random() < 0.3 else "ro") + volumes
                 opt += ",fileset=" + name if name else ""
+                writable = rnd.random() < 0.3 and quiet("mount", "-w", "-t", "advfs", "-o",
+                    "tru64_write" + (",fileset=" + name if name else ""), DISK, MNT)
+                if writable:
+                    written += 1
+                    read_all()
+                    write_some(rnd)
+                    quiet("sync")
+                    if not quiet("umount", MNT):
+                        sys.exit("cannot unmount")
                 if not quiet("mount", "-t", "advfs", "-o", opt, DISK, MNT):
                     continue
                 mounts += 1
@@ -141,7 +176,11 @@ def main():
                 for at, new in changed:
                     f.seek(at)
                     f.write(data[at:at + len(new)])
-    print("%d damaged images, %d mounts" % (n, mounts))
+                if written > before:
+                    f.seek(0)
+                    f.write(data)
+    print("%d damaged images, %d mounts, %d of them for writing" %
+          (n, mounts + written, written))
     sys.exit(mounts == 0)
 
 main()
