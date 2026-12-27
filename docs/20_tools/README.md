@@ -13,6 +13,7 @@ tools are tested.
 | Make a new volume | `mkfs_advfs` | [mkfs_advfs.md](mkfs_advfs.md) |
 | Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
 | Copy files off a volume made by Tru64 UNIX | `fsck_advfs -S` | [fsck_advfs.md](fsck_advfs.md#volumes-of-tru64-unix) |
+| Copy the metadata of such a volume, to send it to others | `advfsdb metadump` | [advfsdb.md](advfsdb.md#volumes-made-by-tru64-unix) |
 | Move an old volume, also one of Tru64 UNIX, to a new one | `advfs-migrate` | [advfs-migrate.md](advfs-migrate.md) |
 | Look at what is on disk, change single fields | `advfsdb` | [advfsdb.md](advfsdb.md) |
 | Look at the journal, replay it | `advfs-replay` | [advfs-replay.md](advfs-replay.md) |
