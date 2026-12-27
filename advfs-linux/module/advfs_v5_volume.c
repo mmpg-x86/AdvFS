@@ -346,7 +346,7 @@ static int writer_wait(struct vol_writer *w)
 		struct buffer_head *bh = w->bh[--w->nr];
 
 		wait_on_buffer(bh);
-		if (!buffer_uptodate(bh))
+		if (buffer_write_io_error(bh) || !buffer_uptodate(bh))
 			err = -EIO;
 		brelse(bh);
 	}
