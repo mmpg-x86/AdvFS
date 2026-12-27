@@ -1,0 +1,189 @@
+# Tru64 volumes: what is known, what is a guess, and how writing is built
+
+This file covers the on-disk layouts that Tru64 UNIX wrote, versions 1 to 4.
+The requirements are in [format_requirements.md](format_requirements.md), the
+order of the work is in the [roadmap](linux_production_roadmap.md), and the
+test numbers are in [results.md](../50_validation/results.md).
+
+Development is paused. Only what this file calls "on main" is done.
+
+## Where the layout comes from
+
+- HP released the source of AdvFS in 2008 under the GPL version 2. The layout is
+  in `bs_ods.h`, `bs_public.h` and `fs_dir.h`.
+- The 2019 NetBSD port, with HP's headers, is in
+  [`advfs-bsd/legacy-msfs/`](../../advfs-bsd/legacy-msfs/).
+- What differs on Tru64 volumes is in
+  [`include/advfs/ods_tru64.h`](../../include/advfs/ods_tru64.h). The rest is
+  shared with [`include/advfs/ods.h`](../../include/advfs/ods.h).
+- A block number counts 512 bytes. A page is 16 blocks (8 KiB). The magic
+  number 0x11081953 is at byte 9564 of a volume. There is no superblock of the
+  kind that the project's own format has.
+
+## What is proven, and by what
+
+### By HP's source
+
+- The layouts of versions 3 and 4.
+- Version 2, from the code that reads it and raises it: the number, and the
+  heads of the groups of fragments.
+- The format of the log and the rules of its recovery.
+- The fields of the quota files. HP's backup sources name them, and the counts
+  agree with the public volumes.
+- Times are nanoseconds on disk, although the field names say microseconds.
+
+### By HP's tools as judges
+
+`fixfdmn` and three files of HP's kernel are built for Linux from HP's release.
+HP's source is not copied into the repository, see
+[tests/hp-tools](../../tests/hp-tools/README.md). The numbers are as reported by
+the project's test runs.
+
+- `fixfdmn` completes with exit status 0 on copies of all six public Tru64 5.1B
+  domains (versions 3 and 4) and on all twelve generated version 4 domains.
+- In the two public domains with a single volume it wants to "correct" a file
+  that is good: a hole of eight pages and a last piece in a fragment. A repair
+  by it would empty the file. So it is used to judge, never to repair.
+- It found a real mistake in the generated version 3 volumes (the metadata
+  table was not on a page boundary). With aligned places 14 of 16 pass.
+- It accepts versions 3 and 4 only, so it refuses version 2.
+- With one changed byte in a good volume, 120 tries on each of three volumes,
+  it reports 43, 65 and 59 percent. So its "no" is evidence, and its "yes"
+  alone is not a proof.
+- HP's recovery code replays logs that the test generator wrote, and every byte
+  is compared. It has not yet been run on records that `lib/advfs` wrote. Those
+  have a unit test of their own, which reads them the way Tru64 does.
+
+### By the public volumes
+
+Eight volume files, six domains, made on Tru64 UNIX 5.1B for the tests of
+[advfs-fuse](https://github.com/aspann/advfs-fuse): versions 3 and 4, a single
+volume, a fileset with a clone, and a domain of two volumes, 64 MB each.
+The module reads them and the recorded file checksums match. They are used
+locally only. See the [validation guide](../50_validation/tru64_images.md).
+
+## What is a guess
+
+| Item | Why it is not proven |
+|---|---|
+| Version 1 | HP's header only says field test. It is read like version 2 |
+| Device numbers | 12 bits major and 20 bits minor are assumed. No source, and no device file in the public volumes |
+| Index files, property lists, striped files | Built after HP's source only. The public volumes have none. `fixfdmn` checks the first two |
+| A log that needs recovery | Generated after HP's source |
+| How ACLs map between Linux and Tru64 | Open |
+| Whether a real Tru64 mounts what the project writes | Nobody in the project has a Tru64 system or licence |
+| Aged volumes from real use | None is available |
+
+People with Tru64 systems are being asked for help. They are asked not to send
+images until the metadata-only copy works for Tru64 volumes.
+
+## Limits of the layout
+
+| Limit | Value |
+|---|---|
+| Volume size | Up to 2 TiB |
+| Times | 32-bit seconds, which end in January 2038 |
+| Attribute, name and value together | Up to 1,548 bytes |
+| Unwritten space | None. Seven xfstests ask for it: generic/009, 092, 094, 677, 679, 796 and 797 |
+| Large attribute values | generic/020 and generic/486 ask for 64 KiB. The [xfstests patch](../../tests/xfstests-advfs.patch) tells them the largest value of AdvFS |
+
+## The project's own version 4 against Tru64 version 4
+
+`mkfs_advfs` on main makes a layout of the project's own that carries the Tru64
+magic number and the number 4.
+
+| Item | Own version 4 | Tru64 version 4 |
+|---|---|---|
+| Block numbers count | 8 KiB | 512 bytes |
+| Volume header | Own, at byte 131,072, with checksum and domain UUID | Magic at byte 9564, no superblock of its own |
+| File attributes | Own record, 96 bytes, 64-bit times | Tru64's, 32-bit times |
+| End of a small file | A page of its own | A fragment in the fragment file |
+| Log records and checksums | Own | HP's log |
+| Large folders | No index on disk | Index file |
+| Extended attributes | In property lists, one set of mcells for each entry | Property lists |
+| Quota files | As Linux makes them | Tru64's |
+| Storage bitmap | Check value not kept current | Tru64's |
+
+**Decided:** this layout is retired once xfstests run on a Tru64 layout volume.
+Until then it stays as the test bed, and nothing new is built on it.
+
+## The log
+
+Tru64 has about 150 kinds of changes in its log. Its recovery redoes every kind
+the same way, by copying bytes into a page, and undoes only changes that did not
+end (from HP's `ftx_recovery.c` and `ms_logger.c`).
+
+So the module is to write one complete record for each change. Tru64 then never
+has to undo one of its changes.
+
+**Proposal**, three rules:
+
+1. A change of the RBMT gets a record of its own.
+2. The part of the log that is still needed stays below half of the log. Tru64
+   stops with "log half full". The usual log has 512 pages (4 MiB).
+3. A volume whose Tru64 log has unfinished changes is mounted read-only.
+
+How a record looks is in [`ods_tru64.h`](../../include/advfs/ods_tru64.h), and
+the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
+
+## The eleven pieces
+
+**Proposal.** About 14,000 lines in total (an estimate). The order is 1, 2, 3,
+4, 5, 6, 10, 7, 8, 9, 11.
+
+| Piece | What it is | State |
+|---|---|---|
+| 1 | A list of what a real volume holds, and copies of real volumes read in every full test run | Not on main as a test |
+| 2 | An own cache for metadata pages, no buffer heads. The reader moves to it | On main |
+| 3 | A log writer in Tru64's format, with a power cut simulator | Record format on main, module part in review |
+| 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | In work, not on main |
+| 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | Unfinished, parked |
+| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | Not started |
+| 10 | Clones: copy a page before it is overwritten | Not started |
+| 7 | Folders with an index | Not started |
+| 8 | Writing property lists, making fragments, quota limits | Not started |
+| 9 | Several volumes, striped files | Not started |
+| 11 | Version 3: 1 KiB units, no RBMT, other extent records | Not started |
+
+### Safety conditions
+
+**Proposal.**
+
+- Domains with clone filesets, several volumes or striped files, and version 3,
+  are explicitly read-only, with a message, until their piece exists.
+- A file with a fragment must not grow before piece 6.
+- Only drives with a logical sector of 512 bytes are written. A physical sector
+  of 4 KiB is fine.
+- The log is proven against HP's recovery code in user space.
+- Nothing of the project's own is stored on the volume. So the module checks the
+  Tru64 structures itself when it mounts for writing.
+- Device files are not created until the mapping of numbers is known.
+- Tests write only to copies, and compare bytes.
+
+## The tools plan
+
+**Proposal.**
+
+| Step | What it is | State |
+|---|---|---|
+| 1 | HP's tools as judges | `fixfdmn` on main |
+| 2 | Correct the generated test volumes | Corrections found so far are on main |
+| 3 | HP's log recovery in user space | On main |
+| 4 | `advfsdb metadump` for Tru64 volumes: names scrambled by default, no file contents | In review |
+| 5 | `mkfs_advfs` for the Tru64 layout: version 4, one volume, a log of at least 512 pages, one fileset with the flag "no fragments" (0x0002) | Reviewed, not on main |
+| 6 | `fsck_advfs -n` for the Tru64 layout | Unfinished |
+| 7 | `fsck_advfs -p` and `-y` | Not started |
+| 8 | Fuzzing against HP's tool | Not started |
+| 9 | Retire the project's own version 4 | Not started |
+
+## When a volume of ours counts as a Tru64 volume
+
+**Proposal.** All of these:
+
+1. `fixfdmn` reports nothing.
+2. HP's recovery accepts its log and replays it.
+3. The reserved areas equal those of the public volumes field by field, except
+   ids, dates and sizes.
+4. `fsck_advfs` and the module agree.
+
+None of them replaces a real Tru64 system that mounts the volume.
