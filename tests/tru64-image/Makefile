@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Images in the Tru64 layout, what fsck_advfs -S copies out of them, and what
-# advfsdb metadump does.  Both are built with the sanitizers here.
+# Images in the Tru64 layout, what fsck_advfs -S copies out of them, what
+# advfsdb metadump does, and what mkfs_advfs -T makes.  All three are built with
+# the sanitizers here.
 CC      ?= cc
 CFLAGS   = -std=c99 -Wall -Wextra -Werror -O1 -g \
            -fsanitize=address,undefined -fno-sanitize-recover=undefined \
@@ -18,12 +19,16 @@ DUMPS   ?= 100
 
 .PHONY: all check clean
 
-all: fsck_san advfsdb_san $(IMAGES)/done
+all: fsck_san advfsdb_san mkfs_san $(IMAGES)/done
 
 fsck_san: ../../tools/fsck/main.c $(LIBS) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
 advfsdb_san: ../../tools/advfsdb/main.c $(LIBS) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+
+mkfs_san: $(wildcard ../../tools/mkfs/*.c) $(LIBS) $(HDRS) \
+    ../../tools/mkfs/mkfs.h
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
 $(IMAGES)/done: mktru64.py tru64fs.py
@@ -34,6 +39,7 @@ check: all
 	python3 test-salvage.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
 	python3 test-metadump.py ./advfsdb_san ./fsck_san $(IMAGES) $(SEED) \
 	    $(DUMPS)
+	PYTHONDONTWRITEBYTECODE=1 python3 test-mkfs.py ./mkfs_san ./fsck_san
 
 clean:
-	rm -rf fsck_san advfsdb_san images
+	rm -rf fsck_san advfsdb_san mkfs_san images
