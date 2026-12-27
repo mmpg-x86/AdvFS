@@ -792,11 +792,13 @@ Support is limited to what was tested.  See
 Tru64 system was available.  Do not rely on the copy as the only one: keep the
 volumes.
 
-Only `-S` reads such volumes.  `-n`, `-p` and `-y` refuse them and exit with
-8, and so do the other tools that open volumes, each with its own exit status:
+Of `fsck_advfs`, only `-S` reads such volumes.  `-n`, `-p` and `-y` refuse
+them and exit with 8.
+[`advfs-migrate`](advfs-migrate.md) reads them too.  The other tools that open
+volumes refuse them, each with its own exit status:
 
 ```
-x.img: a volume made by Tru64 UNIX; only "fsck_advfs -S" can read it, to save its files.  Nothing was changed
+x.img: a volume made by Tru64 UNIX; only "advfs-migrate", which moves its files to a new volume, and "fsck_advfs -S", which saves them, can read it.  Nothing was changed
 ```
 
 Nothing is written to the volumes.  Give all volumes of the domain.  Volumes
@@ -838,9 +840,16 @@ differences:
   keeps mode 0700.
 - The log is not replayed.  After a crash the last changes can be missing or
   incomplete.  This is reported if the attributes of the volume can be read.
-- Property lists become `user.*` attributes.  Those whose name is too long for
-  Linux (more than 250 bytes) are lost and reported as
+- Properties become `user.tru64.<name>` attributes.  Those whose name is too
+  long for Linux (more than 244 bytes) are lost and reported as
   `extended attributes are lost`.
+- ACLs of Tru64 are not in force in the copy.  Other users can have more rights
+  than before.  A list is kept as an attribute whose name starts with
+  `user.tru64.DEC_ACL`, and `-S` says how many files and directories had one.
+  This does not change the exit status.  The lists are not converted: the
+  public manuals of Tru64 describe the entries, but differ between the
+  versions.  They do not say how a list is stored in the property, and no
+  volume with a list was available.
 - As for other volumes, device nodes and sockets are left out, and so are
   set-user-ID and set-group-ID bits.
 

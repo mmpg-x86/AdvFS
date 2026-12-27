@@ -8,6 +8,7 @@ tools/fsck/fsck_advfs
 tools/defrag/defrag_advfs
 tools/advfs-replay/advfs-replay
 tools/advfs-vrestore/advfs-vrestore
+tools/advfs-migrate/advfs-migrate
 tests/unit/test_ods
 tests/unit/test_mkfs
 tests/unit/test_advfsdb_nav
@@ -59,5 +60,6 @@ _localreviews/
 tests/fuzz/fuzz_fsck
 tests/integration/test_full_pipeline
 tests/tru64-image/fsck_san
+tests/tru64-image/migrate_san
 tests/tru64-image/images/
 __pycache__/

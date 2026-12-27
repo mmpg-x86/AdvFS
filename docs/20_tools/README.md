@@ -13,6 +13,7 @@ tools are tested.
 | Make a new volume | `mkfs_advfs` | [mkfs_advfs.md](mkfs_advfs.md) |
 | Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
 | Copy files off a volume made by Tru64 UNIX | `fsck_advfs -S` | [fsck_advfs.md](fsck_advfs.md#volumes-of-tru64-unix) |
+| Move an old volume, also one of Tru64 UNIX, to a new one | `advfs-migrate` | [advfs-migrate.md](advfs-migrate.md) |
 | Look at what is on disk, change single fields | `advfsdb` | [advfsdb.md](advfsdb.md) |
 | Look at the journal, replay it | `advfs-replay` | [advfs-replay.md](advfs-replay.md) |
 | Copy files out of a `vdump` backup of Tru64 UNIX | `advfs-vrestore` | [advfs-vrestore.md](advfs-vrestore.md) |
@@ -142,8 +143,9 @@ one of version 4.
 - The `Makefile.netbsd` builds have not been run.
 - Block devices have only been tested in VMs, as virtio disks.
 - Volumes made by Tru64 UNIX (on-disk versions 2 to 4) can only be read by
-  `fsck_advfs -S`, to copy their files out.  The other tools and modes,
-  `advfsdb <volume> salvage` too, refuse them.  Support is limited to
+  `fsck_advfs -S` and `advfs-migrate`, to copy their files out.  The other
+  tools and modes, `advfsdb <volume> salvage` too, refuse them.  Support is
+  limited to
   [what was tested](../50_validation/tru64_images.md#what-was-tested), and no
   Tru64 system was available.
 - A mounted device is noticed through `O_EXCL`, and an image on a loop
@@ -178,7 +180,8 @@ UNIX in `tests/tru64-image/images/`, and compares what `fsck_advfs -S` copies
 out of them with their listings.  It also checks that `-n`, `-p` and `-y`
 refuse such a volume, and that `-S` does not change it.  Then it damages the
 single-volume images at random and runs `-S` again.  `fsck_advfs` is built
-with the address and undefined behaviour sanitizers for this.  `SEED` is the
+with the address and undefined behaviour sanitizers for this.  Then
+`test-migrate.py` does the like with `advfs-migrate`.  `SEED` is the
 seed of the first run with damage (default 1) and `RUNS` their number (default
 200).  See [NOTES.md](../../tests/tru64-image/NOTES.md).
 
@@ -254,6 +257,11 @@ Each process of the second part prints:
 165 files, 3 with a long extent map, 1 with attributes in other mcells
 520 wrong references: 0 lost something without a word, 6 were not put right by all repairs, 330 made them give up extended attributes
 ```
+
+### Moving volumes
+
+`tests/vm/migrate.sh` moves volumes to new ones in a VM.  See
+[advfs-migrate.md](advfs-migrate.md#tests).
 
 ### The tools against the kernel module
 

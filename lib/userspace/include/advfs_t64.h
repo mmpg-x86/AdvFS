@@ -40,6 +40,11 @@ typedef struct advfs_t64_home {
 	advfs_cell_ref_t cell;
 } advfs_t64_home_t;
 
+/* What the names of the properties of Tru64 get in front, and how those of its
+ * access control lists start then */
+#define ADVFS_T64_PROP		"user.tru64."
+#define ADVFS_T64_ACL		ADVFS_T64_PROP "DEC_ACL"
+
 typedef struct advfs_t64 {
 	advfs_dom_t	*dom;
 	FILE		*log;
@@ -53,6 +58,9 @@ typedef struct advfs_t64 {
 	bool		 have_homes;
 	advfs_t64_home_t *shared;	/* files with blocks of others */
 	uint32_t	 nshared;
+	/* Changes can be in the log and not in their place.  With version 4
+	 * that is possible also after a clean unmount. */
+	bool		 log_used;
 	bool		 nomem;
 } advfs_t64_t;
 
@@ -64,5 +72,10 @@ typedef struct advfs_t64 {
  */
 int  advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log);
 void advfs_t64_close(advfs_t64_t *t);
+
+/* Make a directory for a fileset in the open directory top, and open it.  name
+ * gets its name: that of the fileset, if it can be one.  -1: errno */
+int  advfs_t64_set_dir(const advfs_t64_set_t *set, int top, char *name,
+    size_t size);
 
 #endif /* _ADVFS_T64_H_ */
