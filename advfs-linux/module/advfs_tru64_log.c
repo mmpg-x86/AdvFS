@@ -3,9 +3,8 @@
  * advfs_tru64_log.c -- the log of domains written by Tru64 UNIX.
  *
  * A domain that Tru64 did not unmount has its last changes only in the log.
- * They are done here in memory: a page that the log changes is copied to
- * vol->pages, and all reads of metadata look there first. Nothing is written
- * to the volume.
+ * They are done here in memory: a page that the log changes is pinned in the
+ * cache of the metadata. Nothing is written to the volume.
  *
  * A change is a tree of subtransactions. Each writes a record when it is done,
  * with the bytes it has changed, and the last one is that of the root, at
@@ -36,8 +35,8 @@
 #define T64_LOG_HDR_WORDS	ADVFS_LOG_REC_HDR_WORDS
 #define T64_LOG_MAX_PAGES	8192
 #define T64_LOG_MAX_REC		65536	/* words */
-/* Copies of pages in memory. A real log changes far fewer. */
-#define T64_LOG_MAX_COPIES	65536
+/* Changed pages in memory. A real log changes far fewer. */
+#define T64_LOG_MAX_PINNED	65536
 #define T64_LOG_LSN_WRAP	(1U << 29)
 /* Changes at the same time. Tru64 has 100 slots for them. */
 #define T64_LOG_MAX_OPEN	100
@@ -57,7 +56,7 @@ struct t64_log {
 	u32 end;			/* the last page */
 	u8 *rec;			/* the current record */
 	u32 bytes;
-	u32 copies;
+	u32 pinned;
 	u32 lsn;			/* of the current record */
 	advfs_log_rec_addr_t before;	/* of the same tree, the one that undo
 					 * goes on with */
@@ -75,7 +74,7 @@ struct t64_log {
 	struct t64_file set_dir;
 
 	/* The last fileset and file that were changed */
-	u32 set_tag, set_seq, set_pages;
+	u32 set_tag, set_seq;
 	struct t64_file set;
 	u32 file_set, file_tag, file_seq;
 	bool file_ok;
@@ -347,29 +346,19 @@ static int t64_log_find_end(struct t64_log *log)
 	return -EUCLEAN;
 }
 
-/* The copy of a page that begins at this block */
+/* A page to change, by its first block. It stays in memory from now on. */
 static u8 *t64_log_page(struct t64_log *log, u32 vd, u32 blk)
 {
-	struct t64_vol *vol = t64_vol(log->sb, vd);
-	u8 *buf = xa_load(&vol->pages, blk);
-	int err;
+	struct t64_buf *b = t64_buf_get(t64_vol(log->sb, vd), blk);
+	u8 *data;
 
-	if (buf)
-		return buf;
-	if (log->copies == T64_LOG_MAX_COPIES)
-		return ERR_PTR(-EFBIG);
-	buf = kvmalloc(ADVFS_PGSZ, GFP_KERNEL_ACCOUNT);
-	if (!buf)
-		return ERR_PTR(-ENOMEM);
-	err = t64_bdev_read(vol->bdev, (u64)blk * T64_BLK, buf, ADVFS_PGSZ);
-	if (!err)
-		err = xa_err(xa_store(&vol->pages, blk, buf, GFP_KERNEL));
-	if (err) {
-		kvfree(buf);
-		return ERR_PTR(err);
-	}
-	log->copies++;
-	return buf;
+	if (IS_ERR(b))
+		return ERR_CAST(b);
+	data = b->data;
+	if (t64_buf_pin(b) && ++log->pinned > T64_LOG_MAX_PINNED)
+		data = ERR_PTR(-EFBIG);
+	t64_buf_put(b);
+	return data;
 }
 
 /* Read the map of a reserved file again */
@@ -719,6 +708,7 @@ static int t64_log_load(struct t64_log *log)
 	struct super_block *sb = log->sb;
 	struct t64_file file = {};
 	u32 tag = -T64_SB(sb)->log_tag, i, n;
+	u8 *page = NULL;
 	int err;
 
 	if ((s32)T64_SB(sb)->log_tag >= 0)
@@ -735,19 +725,29 @@ static int t64_log_load(struct t64_log *log)
 	log->pg = kvmalloc_array(n, sizeof(*log->pg), GFP_KERNEL);
 	log->state = kvzalloc(n, GFP_KERNEL);
 	log->rec = kvmalloc(T64_LOG_MAX_REC * 4, GFP_KERNEL);
-	if (!log->pg || !log->state || !log->rec)
+	page = kmalloc(ADVFS_PGSZ, GFP_KERNEL);
+	if (!log->pg || !log->state || !log->rec || !page)
 		goto out;
 	log->pages = n;
 	for (i = 0; i < n; i++) {
-		err = fatal_signal_pending(current) ? -EINTR :
-		    t64_meta_read(sb, &file, (u64)i * ADVFS_PGSZ, &log->pg[i],
-		    ADVFS_PGSZ);
+		u32 vd, blk, count;
+
+		err = -EINTR;
+		if (fatal_signal_pending(current))
+			goto out;
+		/* Not through the cache, the log is needed only once */
+		err = -EUCLEAN;
+		if (!t64_file_lookup(&file, i, &vd, &blk, &count))
+			goto out;
+		err = t64_page_copy(t64_vol(sb, vd), blk, page);
 		if (err)
 			goto out;
+		memcpy(&log->pg[i], page, ADVFS_PGSZ);
 		log->state[i] = t64_log_fix_page(&log->pg[i]);
 		cond_resched();
 	}
 out:
+	kfree(page);
 	t64_file_free(&file);
 	return err;
 }
@@ -800,9 +800,9 @@ int t64_replay(struct super_block *sb)
 		err = t64_log_pass(log, T64_PASS_DATA);
 	if (err)
 		goto out;
-	ts->replayed = log->copies;
+	ts->replayed = log->pinned;
 	advfs_info(sb, "log replayed in memory: %u pages changed\n",
-	    log->copies);
+	    log->pinned);
 	if (log->incomplete)
 		advfs_warn(sb, "%u changes were not finished, files that were changed last can be missing or incomplete\n",
 		    log->incomplete);

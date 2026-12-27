@@ -53,47 +53,9 @@ static struct kmem_cache *t64_inode_cache;
 /* Devices                                                            */
 /* ------------------------------------------------------------------ */
 
-/* Read from the page cache of the device */
-int t64_bdev_read(struct block_device *bdev, u64 pos, void *buf,
-    size_t len)
-{
-	if (pos + len > bdev_nr_bytes(bdev))
-		return -EIO;
-	while (len) {
-		struct folio *folio;
-		size_t off, n;
-
-		folio = read_mapping_folio(bdev->bd_mapping,
-		    pos >> PAGE_SHIFT, NULL);
-		if (IS_ERR(folio))
-			return PTR_ERR(folio);
-		off = offset_in_folio(folio, pos);
-		n = min(len, folio_size(folio) - off);
-		memcpy_from_folio(buf, folio, off, n);
-		folio_put(folio);
-		buf += n;
-		pos += n;
-		len -= n;
-	}
-	return 0;
-}
-
 struct t64_vol *t64_vol(struct super_block *sb, u32 vd)
 {
 	return vd && vd <= T64_MAX_VD ? T64_SB(sb)->vol[vd] : NULL;
-}
-
-/* A part of the page that begins at this block, with the changes of the log */
-int t64_page_read(struct t64_vol *vol, u32 blk, u32 off,
-    void *buf, size_t len)
-{
-	const u8 *page = xa_load(&vol->pages, blk);
-
-	if (page) {
-		memcpy(buf, page + off, len);
-		return 0;
-	}
-	return t64_bdev_read(vol->bdev, (u64)blk * T64_BLK + off, buf, len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1536,27 +1498,34 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 	const struct t64_dmn_mattr *ma;
 	const struct t64_dmn_attr *da;
 	const struct t64_vd_attr *va;
-	struct t64_bmt_page_hdr hdr;
+	const struct t64_bmt_page_hdr *hdr;
 	struct t64_mcell *mc;
 	struct t64_vol *vol;
+	u8 *page;
 	__le32 magic;
 	u32 vd, version;
 	int err;
 
 	mc = kmalloc(sizeof(*mc), GFP_KERNEL);
+	page = kmalloc(ADVFS_PGSZ, GFP_KERNEL);
 	vol = kzalloc(sizeof(*vol), GFP_KERNEL);
 	err = -ENOMEM;
-	if (!mc || !vol)
+	if (!mc || !page || !vol)
 		goto fail;
-	xa_init(&vol->pages);
-	err = t64_bdev_read(bdev, MSFS_FAKE_SB_BLK * T64_BLK +
-	    MSFS_MAGIC_OFFSET, &magic, sizeof(magic));
+	xa_init(&vol->bufs);
+	vol->all_bufs = &ts->bufs;
+	/* All reads go around the page cache of the device */
+	err = sync_blockdev(bdev);
 	if (!err)
-		err = t64_bdev_read(bdev, MSFS_RESERVED_BLKS * T64_BLK, &hdr,
-		    sizeof(hdr));
+		err = t64_bdev_read_page(bdev, MSFS_FAKE_SB_BLK, page);
 	if (err)
 		goto fail;
-	version = le32_to_cpu(hdr.id_version) >> 27;
+	memcpy(&magic, page + MSFS_MAGIC_OFFSET, sizeof(magic));
+	err = t64_bdev_read_page(bdev, MSFS_RESERVED_BLKS, page);
+	if (err)
+		goto fail;
+	hdr = (const void *)page;
+	version = le32_to_cpu(hdr->id_version) >> 27;
 	if (le32_to_cpu(magic) != MSFS_MAGIC || version < T64_FIRST_VERSION ||
 	    version > T64_LAST_VERSION ||
 	    (ts->vol_count && t64_raised(version) != t64_raised(ts->version))) {
@@ -1576,10 +1545,8 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 
 	/* The first mcell leads to the one with the attributes of the volume,
 	 * and so has the number of the volume */
-	err = t64_bdev_read(bdev, MSFS_RESERVED_BLKS * T64_BLK + sizeof(hdr) +
-	    T64_CELL_BMT0 * sizeof(*mc), mc, sizeof(*mc));
-	if (err)
-		goto damaged;
+	memcpy(mc, page + sizeof(*hdr) + T64_CELL_BMT0 * sizeof(*mc),
+	    sizeof(*mc));
 	vd = le16_to_cpu(mc->next_vd);
 	err = -EUCLEAN;
 	if (!vd || vd > T64_MAX_VD)
@@ -1650,6 +1617,7 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 		goto damaged_out;
 	vol->file = file;
 	ts->vol_count++;
+	kfree(page);
 	kfree(mc);
 	return 0;
 
@@ -1659,11 +1627,13 @@ fail_out:
 	ts->vol[vd] = NULL;
 	t64_map_free(&vol->rbmt);
 	t64_map_free(&vol->bmt);
+	t64_vol_free_bufs(vol);
 	goto fail;
 damaged:
 	advfs_err(sb, "%pg: volume attributes are damaged: %d\n", bdev, err);
 fail:
 	kfree(vol);
+	kfree(page);
 	kfree(mc);
 	return err;
 }
@@ -1927,7 +1897,9 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
 	    (loff_t)U32_MAX * ADVFS_PGSZ);
 
-	err = t64_add_volume(sb, sb->s_bdev, NULL);
+	err = t64_bufs_init(sb, &ts->bufs);
+	if (!err)
+		err = t64_add_volume(sb, sb->s_bdev, NULL);
 	if (!err && opts->volume_paths) {
 		ts->volume_paths = kstrdup(opts->volume_paths, GFP_KERNEL);
 		err = ts->volume_paths ?
@@ -2038,11 +2010,10 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 void advfs_tru64_kill_sb(struct super_block *sb)
 {
 	struct t64_sb *ts = T64_SB(sb);
-	unsigned long blk;
-	void *page;
 	u32 i;
 
 	kill_block_super(sb);
+	t64_bufs_exit(&ts->bufs);
 	for (i = 0; i < ts->set_count; i++) {
 		t64_file_free(&ts->sets[i].tagdir);
 		t64_file_free(&ts->sets[i].frags);
@@ -2058,9 +2029,7 @@ void advfs_tru64_kill_sb(struct super_block *sb)
 			continue;
 		t64_map_free(&vol->rbmt);
 		t64_map_free(&vol->bmt);
-		xa_for_each(&vol->pages, blk, page)
-			kvfree(page);
-		xa_destroy(&vol->pages);
+		t64_vol_free_bufs(vol);
 		if (vol->file)
 			advfs_close_volume(sb, vol->file);
 		kfree(vol);

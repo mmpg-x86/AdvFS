@@ -312,6 +312,25 @@ struct t64_set {
 	char name[T64_SET_NAME + 1];
 };
 
+/* A page of metadata in memory, see advfs_tru64_buf.c */
+struct t64_buf {
+	struct t64_vol *vol;
+	u32 blk;
+	refcount_t refs;
+	unsigned long flags;		/* T64_BUF_* */
+	u8 *data;			/* ADVFS_PGSZ */
+	struct list_head lru;
+	struct rcu_head rcu;
+};
+
+/* All of them that can be freed, the ones used last at the end */
+struct t64_bufs {
+	spinlock_t lock;
+	struct list_head lru;
+	unsigned long count;
+	struct shrinker *shrinker;
+};
+
 struct t64_vol {
 	struct block_device *bdev;
 	struct file *file;		/* NULL: the first one */
@@ -320,14 +339,15 @@ struct t64_vol {
 	u32 blk_cnt;
 	u32 cluster;
 	u32 state;
-	/* Pages that the replay of the log has changed, by first block */
-	struct xarray pages;
+	struct t64_bufs *all_bufs;
+	struct xarray bufs;		/* t64_buf by first block */
 };
 
 struct t64_sb {
 	struct t64_vol *vol[T64_MAX_VD + 1];	/* by vdIndex, from 1 */
 	struct t64_set *sets;
 	struct t64_file set_dir;	/* tag directory of the filesets */
+	struct t64_bufs bufs;
 	struct mutex free_lock;
 	u64 free;			/* bytes */
 	bool free_known;
@@ -350,7 +370,7 @@ struct t64_inode {
 	struct t64_set *set;
 	u32 frag, frag_kb, frag_page;
 	u32 vd, mcid;			/* primary mcell */
-	bool logged;			/* its pages can be in t64_vol.pages */
+	bool logged;			/* the log can have its pages */
 	struct inode vfs_inode;
 };
 
@@ -365,11 +385,7 @@ static inline struct t64_inode *T64_I(struct inode *inode)
 }
 
 /* advfs_tru64.c */
-int t64_bdev_read(struct block_device *bdev, u64 pos, void *buf,
-    size_t len);
 struct t64_vol *t64_vol(struct super_block *sb, u32 vd);
-int t64_page_read(struct t64_vol *vol, u32 blk, u32 off,
-    void *buf, size_t len);
 void t64_map_free(struct t64_map *map);
 void t64_file_free(struct t64_file *file);
 bool t64_map_lookup(const struct t64_map *map, u32 page, u32 *vd,
@@ -389,6 +405,17 @@ int t64_tag_lookup(struct super_block *sb, const struct t64_file *dir,
     u32 pages, u32 tag, u32 *seq, u32 *vd, u32 *mcid);
 int t64_tag_pages(struct super_block *sb, const struct t64_file *dir,
     u32 *pages);
+
+/* advfs_tru64_buf.c */
+int t64_bufs_init(struct super_block *sb, struct t64_bufs *all);
+void t64_bufs_exit(struct t64_bufs *all);
+void t64_vol_free_bufs(struct t64_vol *vol);
+struct t64_buf *t64_buf_get(struct t64_vol *vol, u32 blk);
+void t64_buf_put(struct t64_buf *b);
+bool t64_buf_pin(struct t64_buf *b);
+int t64_page_read(struct t64_vol *vol, u32 blk, u32 off, void *buf, size_t len);
+int t64_page_copy(struct t64_vol *vol, u32 blk, void *buf);
+int t64_bdev_read_page(struct block_device *bdev, u32 blk, void *buf);
 
 /* advfs_tru64_log.c */
 int t64_replay(struct super_block *sb);
