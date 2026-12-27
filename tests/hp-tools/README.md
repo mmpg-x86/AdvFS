@@ -6,7 +6,8 @@ looks at volumes that our code wrote. It shares no code with us, so it finds
 what a wrong idea of the format hides from our own checkers.
 
     make get                            # loads HP's source, 2 MB, once
-    make check                          # the volumes of tests/tru64-image
+    make check                          # the volumes of tests/tru64-image, and
+                                        # what advfsdb metadump makes of them
     make judge VOLUMES="1.img 2.img"    # all volumes of one domain
 
 It runs with `-n`, which writes nothing to the volumes. The files of volumes
