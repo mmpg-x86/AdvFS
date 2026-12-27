@@ -4,13 +4,58 @@ Agreed 2026-12-24, last updated 2026-12-25. The March 2026 version of this file,
 with its phases and design decision checkpoints, is in the git history of this
 file.
 
+## New focus since 2026-12-27: the formats old users have
+
+Real Tru64 volumes come first. The plan below from "Step 4: Format version 5"
+on is paused. Where the text below differs from this section, this section
+holds. The requirements for each format version are in
+[format_requirements.md](format_requirements.md).
+
+The new order:
+
+| Part | What it is |
+|---|---|
+| A | Finish the work on the old formats on main |
+| B | mkfs and fsck for the real Tru64 version 4 layout |
+| C | Writing to Tru64 volumes in the module |
+| D | xfstests on a Tru64 layout volume, with KASAN and power cuts. The project's own version 4 is retired |
+| E | Releases outside the kernel tree, a list of users, and an early question to the Linux file system mailing list |
+| F | The patch series |
+
+NetBSD comes later. Version 5 follows only if it is taken up again.
+
+Part C has these pieces, about 14,000 lines in total (an estimate):
+
+1. An own metadata cache.
+2. A log writer in Tru64's log format.
+3. A writable mount behind an option, with overwrite in place.
+4. Space allocation.
+5. Names, with quota usage. The first xfstests run comes after this piece.
+6. Clones, right after that.
+7. Indexed folders.
+8. Property lists, fragments and quota limits.
+9. Several volumes and striped files.
+10. Version 3.
+
+What the Linux kernel asks of a new file system today is described in
+[Adding new filesystems](https://docs.kernel.org/next/filesystems/adding-new-filesystems.html)
+and in [this article on LWN](https://lwn.net/Articles/1074557/):
+
+- users, and a reason why FUSE is not enough,
+- current interfaces, such as iomap and folios,
+- a mkfs tool, and preferably an fsck tool,
+- a summary of fstests results,
+- at least one maintainer, and better two,
+- releases outside the kernel tree first.
+
 ## Goal
 
 People with old Tru64 volumes can open them on Linux, move to newer formats
 when they choose, and AdvFS is good enough to submit upstream. The same file
 system then comes to NetBSD later, to give it a stable, modern one: same format,
-same tools, and a volume can move between both systems. Every step below is a
-row of small pull requests: one topic each, about ten commits at most
+same tools, and a volume can move between both systems. Since 2026-12-27 the
+formats that old users have come first, see the section above. Every step below
+is a row of small pull requests: one topic each, about ten commits at most
 (suggested), with its own tests, and main keeps working after each merge.
 
 The direction is set by xfstests failures first, then features, then the
@@ -127,7 +172,7 @@ and 3.3 can go in between later steps.
 | 3.4 Journal numbering | The journal's numbers restart in time, before they run out. No format change | Merged ([PR 12](https://github.com/mmpg-x86/AdvFS/pull/12)) |
 | 3.5 Journals of older modules | Three rare cases in which the replay of a journal written by an older module could drop changes that were already saved | Merged ([PR 15](https://github.com/mmpg-x86/AdvFS/pull/15)) |
 
-### Step 4: Format version 5
+### Step 4: Format version 5 (paused)
 
 This clears nine of the ten remaining xfstests failures. The tenth goes with
 2.1. **The version 5 layout passed its review on 2026-12-25, so the format
@@ -264,12 +309,12 @@ check the whole file system on real and stored volumes. Other file systems in
 Linux, such as ext4, have KUnit tests too, which should help when the code goes
 upstream.
 
-### Step 5: Project quotas
+### Step 5: Project quotas (paused)
 
 One pull request: limits per project, for example per directory tree, in the
 kernel module and fsck. It needs the project ids from 4.5.
 
-### Step 6: Snapshots
+### Step 6: Snapshots (paused)
 
 The [design](clones.md) is written, the code is not started. A snapshot (a clone
 in AdvFS terms) is a read-only image of a file system, meant for backups. The
@@ -289,7 +334,7 @@ B+tree, and both are reserved in 4.3d.
 Until 6.5 is in, creating a snapshot stays switched off outside of tests,
 because the snapshot would not be correct yet.
 
-## Milestone: all xfstests pass
+## Milestone: all xfstests pass (paused)
 
 The milestone comes in step 4, with 4.5. From then on, a full run on main with
 version 5 volumes should have no failures. An earlier build of version 5 passed
@@ -308,7 +353,7 @@ All numbers after today are expected, and a full run confirms each one. Nine of
 the ten failures are limits of format version 4, so those tests pass only on
 version 5 volumes. No pull request may add a failure.
 
-## Version 5 limits compared with XFS
+## Version 5 limits compared with XFS (paused)
 
 This describes the plan. Version 5 is meant to match modern file systems, with
 XFS as the measure. Limits that come only from the old format are not carried
@@ -354,13 +399,13 @@ them apart.
 
 | Format | Made by | Plan on Linux | Way to a newer format |
 |---|---|---|---|
-| Tru64 1 | Field test only | Experimental, read-only, planned as 1.5. The layout is a guess, because HP's source and documents don't describe it | None |
-| Tru64 2 | AdvFS V1 and V2 | Read-only, planned as 1.5. Tru64 5 changed it to version 3 when it opened the volume | Same as Tru64 3 |
+| Tru64 1 | Field test only | Experimental, read-only, with a mount option. The layout is a guess, because HP's source and documents don't describe it | None |
+| Tru64 2 | AdvFS V1 and V2 | Read-only. Tru64 5 changed it to version 3 when it opened the volume | Same as Tru64 3 |
 | Tru64 3 | AdvFS V3 and later (Digital UNIX 4) | Read-only now, read and write later | Migration tool (2.8) to a new volume, or read a vdump backup |
 | Tru64 4 | AdvFS V5 and later (Tru64 5) | Read-only now, read and write later | Same as Tru64 3 |
 | HP 5 | HP-UX successor, never shipped | Not supported | None needed |
-| Ours 3 and 4 | This project's mkfs, 4 is the default today | Read and write, stays supported | For version 4, fsck upgrade to version 5 (4.7) |
-| Ours 5 (planned) | This project's mkfs, step 4 | Read and write | None planned |
+| Ours 3 and 4 | This project's mkfs makes 4 today | Read and write, to be retired once xfstests run on the Tru64 layout | Copy to a new volume. The fsck upgrade to version 5 (4.7) is paused |
+| Ours 5 (paused) | This project's mkfs, step 4 | Backup option, on branches outside main | None planned |
 
 Where this comes from:
 
