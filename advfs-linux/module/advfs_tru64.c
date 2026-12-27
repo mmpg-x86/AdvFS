@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * advfs_tru64.c -- read-only access to domains written by Tru64 UNIX.
+ * advfs_tru64.c -- access to domains written by Tru64 UNIX.
  *
  * On these volumes a block number counts 512 bytes (not 8 KB), there is no
  * domain root, and several records have another layout than ours. So this is
@@ -584,15 +584,13 @@ out:
 	return err;
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-DECLARE_IOMAP_ITER_NEXT(t64_iomap_next);
-#define T64_IOMAP	t64_iomap_next
-#else
-static const struct iomap_ops t64_iomap_ops;
-#define T64_IOMAP	(&t64_iomap_ops)
-#endif
+/* There is no way yet to get blocks for a write */
+static int t64_hole(unsigned int flags)
+{
+	return flags & IOMAP_WRITE ? -EOPNOTSUPP : 0;
+}
 
-static int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
     unsigned int flags, struct iomap *iomap, struct iomap *srcmap)
 {
 	struct super_block *sb = inode->i_sb;
@@ -613,7 +611,7 @@ static int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 		iomap->offset = (loff_t)page * ADVFS_PGSZ + kb * 1024;
 		if (kb >= ti->frag_kb) {
 			iomap->length = (8 - kb) * 1024;
-			return 0;
+			return t64_hole(flags);
 		}
 		/* A frag can go on in the next page of the frag file */
 		iomap->length = min(ti->frag_kb - kb, 8 - slot % 8) * 1024;
@@ -634,7 +632,7 @@ static int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 		iomap->offset = (loff_t)page * ADVFS_PGSZ;
 		iomap->length = (u64)count * ADVFS_PGSZ;
 		if (!mapped)
-			return 0;
+			return t64_hole(flags);
 		iomap->addr = (u64)blk * T64_BLK;
 	}
 	iomap->type = IOMAP_MAPPED;
@@ -645,17 +643,17 @@ static int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
 DEFINE_IOMAP_ITER_NEXT(t64_iomap_next, t64_iomap_begin);
 #else
-static const struct iomap_ops t64_iomap_ops = {
+const struct iomap_ops t64_iomap_ops = {
 	.iomap_begin = t64_iomap_begin,
 };
 #endif
 
-static int t64_read_folio(struct file *file, struct folio *folio)
+int t64_read_folio(struct file *file, struct folio *folio)
 {
 	return advfs_iomap_read_folio(folio, T64_IOMAP);
 }
 
-static void t64_readahead(struct readahead_control *rac)
+void t64_readahead(struct readahead_control *rac)
 {
 	advfs_iomap_readahead(rac, T64_IOMAP,
 	    T64_SB(rac->mapping->host->i_sb)->vol_count > 1);
@@ -723,7 +721,7 @@ static const struct address_space_operations t64_parts_aops = {
 	.migrate_folio	= filemap_migrate_folio,
 };
 
-static loff_t t64_llseek(struct file *file, loff_t offset, int whence)
+loff_t t64_llseek(struct file *file, loff_t offset, int whence)
 {
 	struct inode *inode = file->f_mapping->host;
 
@@ -995,22 +993,26 @@ static const struct file_operations t64_file_fops = {
 
 static const struct inode_operations t64_file_iops = {
 	.getattr	= t64_getattr,
+	.setattr	= t64_setattr,
 	.listxattr	= t64_listxattr,
 	.fiemap		= t64_fiemap,
 };
 
 static const struct inode_operations t64_fast_symlink_iops = {
 	.getattr	= t64_getattr,
+	.setattr	= t64_setattr,
 	.get_link	= simple_get_link,
 };
 
 static const struct inode_operations t64_symlink_iops = {
 	.getattr	= t64_getattr,
+	.setattr	= t64_setattr,
 	.get_link	= page_get_link,
 };
 
 static const struct inode_operations t64_special_iops = {
 	.getattr	= t64_getattr,
+	.setattr	= t64_setattr,
 };
 
 /* ------------------------------------------------------------------ */
@@ -1170,12 +1172,14 @@ static const struct file_operations t64_dir_fops = {
 	.llseek		= generic_file_llseek,
 	.read		= generic_read_dir,
 	.iterate_shared	= t64_iterate,
+	.fsync		= t64_fsync,
 	.setlease	= generic_setlease,
 };
 
 static const struct inode_operations t64_dir_iops = {
 	.lookup		= t64_lookup,
 	.getattr	= t64_getattr,
+	.setattr	= t64_setattr,
 	.listxattr	= t64_listxattr,
 };
 
@@ -1282,7 +1286,12 @@ static int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	switch (inode->i_mode & S_IFMT) {
 	case S_IFREG:
 		inode->i_op = &t64_file_iops;
-		inode->i_fop = &t64_file_fops;
+		inode->i_fop = T64_SB(sb)->jnl ? &t64_rw_file_fops :
+		    &t64_file_fops;
+		if (!t64_can_overwrite(ti))
+			break;
+		inode->i_mapping->a_ops = &t64_rw_aops;
+		err = t64_check_data(sb, &ti->file.map);
 		break;
 	case S_IFDIR:
 		inode->i_op = &t64_dir_iops;
@@ -1487,6 +1496,8 @@ static int t64_show_options(struct seq_file *m, struct dentry *root)
 		seq_puts(m, ",norecovery");
 	if (ts->experimental)
 		seq_puts(m, ",experimental");
+	if (ts->jnl)
+		seq_puts(m, ",tru64_write");
 	if (ts->volume_paths)
 		seq_show_option(m, "volumes", ts->volume_paths);
 	return 0;
@@ -1495,7 +1506,11 @@ static int t64_show_options(struct seq_file *m, struct dentry *root)
 static const struct super_operations t64_sops = {
 	.alloc_inode	= t64_alloc_inode,
 	.free_inode	= t64_free_inode,
+	.write_inode	= t64_write_inode,
 	.evict_inode	= t64_evict_inode,
+	.put_super	= t64_stop_writing,
+	.sync_fs	= t64_sync_fs,
+	.freeze_fs	= t64_freeze_fs,
 	.statfs		= t64_statfs,
 	.show_options	= t64_show_options,
 };
@@ -1794,6 +1809,7 @@ static int t64_load_sets(struct super_block *sb)
 		if (err == -EUCLEAN || err == -EIO) {
 			pr_warn_ratelimited("skipping fileset %u: %d\n",
 			    sb->s_id, tag, err);
+			ts->bad_sets = true;
 			continue;
 		}
 		if (err)
@@ -1805,10 +1821,13 @@ static int t64_load_sets(struct super_block *sb)
 			if (err != -ENODATA && err != -EUCLEAN && err != -EIO)
 				goto out;
 			advfs_warn(sb, "skipping fileset %u: %d\n", tag, err);
+			ts->bad_sets = true;
 			continue;
 		}
-		if (le16_to_cpu(ba->state) != T64_BFS_VALID)
+		if (le16_to_cpu(ba->state) != T64_BFS_VALID) {
+			ts->bad_sets = true;
 			continue;	/* being deleted */
+		}
 		set = krealloc_array(ts->sets, ts->set_count + 1, sizeof(*set),
 		    GFP_KERNEL);
 		err = -ENOMEM;
@@ -1870,6 +1889,7 @@ static int t64_load_sets(struct super_block *sb)
 			    set->name, ret);
 		if (!set->bad)
 			err = 0;
+		ts->bad_sets |= ret != 0;
 	}
 	if (err)
 		advfs_err(sb, "the domain has no fileset that can be read\n");
@@ -1915,7 +1935,8 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -EINVAL;
 	}
 	sb->s_magic = MSFS_MAGIC;
-	sb->s_flags |= SB_RDONLY;
+	if (!opts->tru64_write)
+		sb->s_flags |= SB_RDONLY;
 	sb->s_time_gran = 1;
 	sb->s_time_min = S32_MIN;
 	sb->s_time_max = S32_MAX;
@@ -1952,7 +1973,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	if (vd <= T64_MAX_VD && ts->norecovery) {
 		advfs_warn(sb, "the log is not replayed, files can be damaged or missing\n");
-	} else if (vd <= T64_MAX_VD) {
+	} else if (vd <= T64_MAX_VD || !sb_rdonly(sb)) {
 		err = t64_replay(sb, &end);
 		if (err) {
 			advfs_err(sb, "cannot replay the log: %d. Mount with norecovery to read the domain without its last changes.\n",
@@ -1964,17 +1985,27 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	err = t64_load_sets(sb);
 	if (err)
 		return err;
+	/* Files in memory know what the replay has changed, so the domain gets
+	 * writable before there are any */
+	if (!sb_rdonly(sb)) {
+		err = t64_start_writing(sb, &end);
+		if (err)
+			return err;
+	}
 	for (i = 0; i < ts->set_count && IS_ERR_OR_NULL(root); i++) {
 		if (!ts->sets[i].bad)
 			root = t64_root(sb, &ts->sets[i]);
 	}
-	if (IS_ERR(root))
-		return PTR_ERR(root);
-	sb->s_root = d_make_root(root);
-	if (!sb->s_root)
-		return -ENOMEM;
-	advfs_info(sb, "Tru64 domain, version %u, %u volumes, %u filesets, read-only\n",
-	    ts->version, ts->vol_count, ts->set_count);
+	if (!IS_ERR(root))
+		sb->s_root = d_make_root(root);
+	if (!sb->s_root) {
+		/* There will be no t64_put_super() */
+		t64_stop_writing(sb);
+		return IS_ERR(root) ? PTR_ERR(root) : -ENOMEM;
+	}
+	advfs_info(sb, "Tru64 domain, version %u, %u volumes, %u filesets, %s\n",
+	    ts->version, ts->vol_count, ts->set_count,
+	    sb_rdonly(sb) ? "read-only" : "WRITABLE, which is not complete and only for tests");
 	if (ts->version < T64_KNOWN_VERSION)
 		advfs_warn(sb, "EXPERIMENTAL: the layout of version %u is a guess, check the contents of all files\n",
 		    ts->version);
@@ -1999,6 +2030,9 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 	    !((struct advfs_mount_opts *)fc->fs_private)->experimental)
 		return invalf(fc, "a Tru64 domain of version %u needs the option experimental",
 		    ts->version);
+	if (!sb_rdonly(sb) &&
+	    !((struct advfs_mount_opts *)fc->fs_private)->tru64_write)
+		return invalf(fc, "the domain is mounted for writing, which needs the option tru64_write here too");
 
 	for (i = 0; i < ts->set_count; i++) {
 		if (name ? strcmp(ts->sets[i].name, name) :
@@ -2059,6 +2093,7 @@ void advfs_tru64_kill_sb(struct super_block *sb)
 			advfs_close_volume(sb, vol->file);
 		kfree(vol);
 	}
+	kvfree(ts->rsvd);
 	kfree(ts->volume_paths);
 	kfree(ts);
 }

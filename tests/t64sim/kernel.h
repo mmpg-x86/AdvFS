@@ -78,6 +78,17 @@ void trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define WARN_ON_ONCE(x)		({ CHECK(!(x)); false; })
 #define cond_resched()		((void)0)
 
+/* Only for prototypes in advfs_tru64.h */
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
+#define LINUX_VERSION_CODE KERNEL_VERSION(7, 1, 0)
+typedef struct mnt_idmap advfs_idmap_t;
+struct dentry;
+struct folio;
+struct iattr;
+struct iomap;
+struct readahead_control;
+struct writeback_control;
+
 struct task_struct;
 extern struct task_struct *current;
 #define fatal_signal_pending(p)	((void)(p), false)

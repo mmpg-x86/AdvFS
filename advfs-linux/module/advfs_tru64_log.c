@@ -39,8 +39,6 @@
 #define T64_LOG_MAX_PINNED	65536
 /* Changes at the same time. Tru64 has 100 slots for them. */
 #define T64_LOG_MAX_OPEN	100
-/* The fileset of the tag directories of all filesets */
-#define T64_ROOT_SET		((u32)-2)
 /* The most records in a page, each of them takes a number and a half bit */
 #define T64_LOG_PAGE_LSNS	(2 * (T64_LOG_WORDS / \
 				 (T64_LOG_HDR_WORDS + sizeof(advfs_t64_done_t) / 4)))
@@ -806,6 +804,7 @@ int t64_replay(struct super_block *sb, struct t64_log_end *end)
 	if (err)
 		goto out;
 	end->page = log->end;
+	end->incomplete = log->incomplete;
 	ts->replayed = log->pinned;
 	advfs_info(sb, "log replayed in memory: %u pages changed\n",
 	    log->pinned);

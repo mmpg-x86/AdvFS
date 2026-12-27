@@ -380,6 +380,7 @@ struct advfs_mount_opts {
 	bool filled;			/* advfs_fill_super() was called */
 	int	format;			/* what the user says it is, 0: nothing */
 	bool experimental;		/* Tru64 volumes of version 1 */
+	bool tru64_write;		/* else those are read-only */
 };
 
 struct advfs_sb_info {
@@ -1285,6 +1286,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc);
 int advfs_tru64_select(struct fs_context *fc, const char *name);
 bool advfs_tru64_sb(struct super_block *sb);
 void advfs_tru64_kill_sb(struct super_block *sb);
+int advfs_tru64_reconfigure(struct super_block *sb, bool rdonly);
 int advfs_tru64_init(void);
 void advfs_tru64_exit(void);
 

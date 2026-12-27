@@ -961,7 +961,7 @@ static void history(void)
 			start(&end);
 			if (ts.jnl)
 				use(1 + rnd(rnd(3) ? 600 : 30));
-			err = t64_jnl_stop(&sb);
+			err = t64_jnl_stop(&sb, true);
 			CHECK(!err || (err == -EIO && has_failed));
 			if (!err && !has_failed)
 				durable_txn = last_txn;

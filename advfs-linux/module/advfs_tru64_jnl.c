@@ -671,17 +671,19 @@ fail:
 	return err;
 }
 
-/* There are no more transactions. The buffers are still needed. */
-int t64_jnl_stop(struct super_block *sb)
+/* There are no more transactions. The buffers are still needed. @write: false if
+ * nothing was changed since the last t64_jnl_clean(). */
+int t64_jnl_stop(struct super_block *sb, bool write)
 {
 	struct t64_jnl *j = T64_SB(sb)->jnl;
 	struct t64_dirty *d, *next;
-	int err;
+	int err = 0;
 
 	if (!j)
 		return 0;
 	cancel_delayed_work_sync(&j->work);
-	err = t64_jnl_clean(sb);
+	if (write)
+		err = t64_jnl_clean(sb);
 	/* Only after an error. The buffers stay pinned until they are freed. */
 	list_for_each_entry_safe(d, next, &j->batch, batch) {
 		d->b->dirty = NULL;

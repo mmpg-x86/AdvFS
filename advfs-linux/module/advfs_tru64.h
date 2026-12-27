@@ -14,6 +14,8 @@
 #define T64_MCELLS		28	/* per BMT page */
 #define T64_REC_BYTES		268	/* room for records in an mcell */
 #define T64_RSVD_TAGS		6
+#define T64_ROOT_SET		((u32)-2)	/* has the reserved files, and the tag
+						 * directories of all filesets */
 #define T64_MAX_VD		256
 #define T64_FIRST_VERSION	1	/* a guess, only if asked for */
 #define T64_KNOWN_VERSION	2
@@ -56,6 +58,7 @@
 #define T64_TXN_PAGES		24	/* that a transaction can change */
 
 #define T64_VD_VIRGIN		0
+#define T64_VD_MOUNTED		1
 #define T64_VD_DISMOUNTED	2
 
 #define T64_BSRA_CREATING	1
@@ -339,6 +342,7 @@ struct t64_log_end {
 	u32 page;			/* the last one in use */
 	u32 lsn;			/* the largest one, 0: the log is empty */
 	advfs_log_rec_addr_t last;	/* the last record */
+	u32 incomplete;			/* transactions without an end */
 };
 
 struct t64_jnl;
@@ -349,12 +353,16 @@ struct t64_sb {
 	struct t64_file set_dir;	/* tag directory of the filesets */
 	struct t64_bufs bufs;
 	struct t64_jnl *jnl;		/* NULL: nothing is written */
+	struct t64_ext *rsvd;		/* with jnl: the blocks of the reserved
+					 * files, page: how many pages */
+	u32 rsvd_count;
 	struct mutex free_lock;
 	u64 free;			/* bytes */
 	bool free_known;
 	bool norecovery;
 	bool experimental;
 	bool replayed;
+	bool bad_sets;			/* damaged, or being deleted */
 	u32 version;
 	u32 set_count;
 	u32 vol_count;
@@ -411,6 +419,32 @@ int t64_tag_lookup(struct super_block *sb, const struct t64_file *dir,
     u32 pages, u32 tag, u32 *seq, u32 *vd, u32 *mcid);
 int t64_tag_pages(struct super_block *sb, const struct t64_file *dir,
     u32 *pages);
+int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+    unsigned int flags, struct iomap *iomap, struct iomap *srcmap);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+DECLARE_IOMAP_ITER_NEXT(t64_iomap_next);
+#define T64_IOMAP	t64_iomap_next
+#else
+extern const struct iomap_ops t64_iomap_ops;
+#define T64_IOMAP	(&t64_iomap_ops)
+#endif
+int t64_read_folio(struct file *file, struct folio *folio);
+void t64_readahead(struct readahead_control *rac);
+loff_t t64_llseek(struct file *file, loff_t offset, int whence);
+
+/* advfs_tru64_write.c */
+extern const struct address_space_operations t64_rw_aops;
+extern const struct file_operations t64_rw_file_fops;
+int t64_check_data(struct super_block *sb, const struct t64_map *map);
+bool t64_can_overwrite(const struct t64_inode *ti);
+int t64_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
+    struct iattr *attr);
+int t64_write_inode(struct inode *inode, struct writeback_control *wbc);
+int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync);
+int t64_sync_fs(struct super_block *sb, int wait);
+int t64_freeze_fs(struct super_block *sb);
+int t64_start_writing(struct super_block *sb, const struct t64_log_end *end);
+void t64_stop_writing(struct super_block *sb);
 
 /* advfs_tru64_buf.c */
 int t64_bufs_init(struct super_block *sb, struct t64_bufs *all);
@@ -430,7 +464,7 @@ int t64_replay(struct super_block *sb, struct t64_log_end *end);
 
 /* advfs_tru64_jnl.c */
 int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end);
-int t64_jnl_stop(struct super_block *sb);
+int t64_jnl_stop(struct super_block *sb, bool write);
 int t64_jnl_sync(struct super_block *sb);
 int t64_jnl_clean(struct super_block *sb);
 int t64_txn_begin(struct super_block *sb, u32 most);

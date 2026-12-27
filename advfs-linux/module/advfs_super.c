@@ -35,6 +35,7 @@ enum {
 	Opt_fileset,
 	Opt_format,
 	Opt_experimental,
+	Opt_tru64_write,
 };
 
 enum { FORMAT_ANY = 0, FORMAT_LINUX, FORMAT_TRU64 };
@@ -56,6 +57,7 @@ static const struct fs_parameter_spec advfs_fs_parameters[] = {
 	fsparam_string("fileset", Opt_fileset),
 	fsparam_enum("format", Opt_format, advfs_param_format),
 	fsparam_flag("experimental", Opt_experimental),
+	fsparam_flag("tru64_write", Opt_tru64_write),
 	{}
 };
 
@@ -672,7 +674,7 @@ static int advfs_is_tru64_volume(struct super_block *sb, struct fs_context *fc)
 	if (opts->fileset || opts->format == FORMAT_TRU64)
 		return 1;
 	advfs_err(sb, "this has the signature of Tru64 and also that of a volume made on Linux\n");
-	advfs_err(sb, "mount it with format=tru64, which never writes, or with format=linux if mkfs_advfs made the filesystem last\n");
+	advfs_err(sb, "mount it with format=tru64, which is read-only, or with format=linux if mkfs_advfs made the filesystem last\n");
 	return invalf(fc, "signatures of Tru64 and of Linux, use format=tru64 or format=linux");
 }
 
@@ -1215,8 +1217,8 @@ static int advfs_get_tree(struct fs_context *fc)
 	int err;
 
 	err = get_tree_bdev(fc, advfs_fill_super);
-	/* A domain of Tru64 is always read-only, also when its next fileset is
-	 * mounted without that option */
+	/* A domain of Tru64 is read-only unless an option says otherwise, also
+	 * when its next fileset is mounted without that */
 	if (err == -EBUSY && !fc->root && !opts->filled &&
 	    !(fc->sb_flags & SB_RDONLY)) {
 		retry = true;
@@ -1295,6 +1297,9 @@ static int advfs_parse_param(struct fs_context *fc,
 	case Opt_experimental:
 		opts->experimental = true;
 		break;
+	case Opt_tru64_write:
+		opts->tru64_write = true;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -1309,8 +1314,8 @@ static int advfs_reconfigure(struct fs_context *fc)
 	uint32_t i;
 
 	if (advfs_tru64_sb(sb))
-		return (fc->sb_flags_mask & SB_RDONLY) &&
-		    !(fc->sb_flags & SB_RDONLY) ? -EROFS : 0;
+		return fc->sb_flags_mask & SB_RDONLY ?
+		    advfs_tru64_reconfigure(sb, fc->sb_flags & SB_RDONLY) : 0;
 
 	if (!sb_rdonly(sb) || (fc->sb_flags & SB_RDONLY)) {
 		if (!sb_rdonly(sb) && (fc->sb_flags & SB_RDONLY)) {
