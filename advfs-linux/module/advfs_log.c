@@ -277,7 +277,7 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 /* How long a write of the batch waits for groups to end */
 #define LOG_GROUP_TIME	(HZ / 20)
 
-static struct workqueue_struct *advfs_log_wq;
+struct workqueue_struct *advfs_log_wq;
 
 /* Write out every page that commits have changed, on all volumes */
 static int advfs_log_flush(struct advfs_sb_info *sbi)
