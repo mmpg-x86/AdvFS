@@ -68,8 +68,8 @@ recover: build/done recover.c kernel.c kernel.h tru64.h
 
 # The generated volumes
 check: fixfdmn recover
-	$(MAKE) -C ../tru64-image images/done
-	./check.sh $(IMAGES)
+	$(MAKE) -C ../tru64-image images/done advfsdb_san
+	./check.sh $(IMAGES) ../tru64-image/advfsdb_san
 	python3 test-recover.py
 
 # make judge VOLUMES="1.img 2.img": all volumes of one domain
