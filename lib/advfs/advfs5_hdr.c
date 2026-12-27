@@ -190,3 +190,22 @@ advfs5_hdr_access(const advfs5_hdr_t *h, bool replay)
 		return ADVFS5_READ_ONLY;
 	return ADVFS5_READ_WRITE;
 }
+
+bool
+advfs5_hdr_add_features(advfs5_hdr_t *h, uint64_t incompat, uint64_t ro_compat,
+    uint64_t log_incompat)
+{
+	incompat |= ADVFS_R64(h->incompat);
+	ro_compat |= ADVFS_R64(h->ro_compat);
+	log_incompat |= ADVFS_R64(h->log_incompat);
+	if (incompat == ADVFS_R64(h->incompat) &&
+	    ro_compat == ADVFS_R64(h->ro_compat) &&
+	    log_incompat == ADVFS_R64(h->log_incompat))
+		return false;
+	h->incompat = ADVFS_W64(incompat);
+	h->ro_compat = ADVFS_W64(ro_compat);
+	h->log_incompat = ADVFS_W64(log_incompat);
+	h->generation = ADVFS_W64(ADVFS_R64(h->generation) + 1);
+	advfs5_hdr_seal(h);
+	return true;
+}

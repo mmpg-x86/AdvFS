@@ -193,6 +193,13 @@ static void advfs_test_hdr5(struct kunit *test)
 	for (i = 0; i < ARRAY_SIZE(hdr5_order_vectors); i++)
 		KUNIT_EXPECT_EQ_MSG(test, hdr5_order(&hdr5_order_vectors[i], h,
 		    h + 1), hdr5_order_vectors[i].want, "case %zu", i);
+	for (i = 0; i < ARRAY_SIZE(hdr5_feature_vectors); i++) {
+		const char *why = hdr5_feature(&hdr5_feature_vectors[i], h,
+		    h + 1);
+
+		KUNIT_EXPECT_NULL_MSG(test, why, "features, case %zu: %s", i,
+		    why);
+	}
 	for (i = 0; i < ARRAY_SIZE(hdr5_vectors); i++)
 		KUNIT_EXPECT_EQ_MSG(test, hdr5_run(&hdr5_vectors[i], h),
 		    hdr5_vectors[i].want, "%s", hdr5_vectors[i].name);

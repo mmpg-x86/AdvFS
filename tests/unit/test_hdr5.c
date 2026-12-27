@@ -14,6 +14,8 @@ main(void)
 	size_t i, n = sizeof(hdr5_vectors) / sizeof(hdr5_vectors[0]);
 	size_t na = sizeof(hdr5_access_vectors) /
 	    sizeof(hdr5_access_vectors[0]);
+	size_t nf = sizeof(hdr5_feature_vectors) /
+	    sizeof(hdr5_feature_vectors[0]);
 	size_t no = sizeof(hdr5_order_vectors) / sizeof(hdr5_order_vectors[0]);
 	advfs5_hdr_t h, copy;
 	int bad = 0;
@@ -48,7 +50,16 @@ main(void)
 			bad++;
 		}
 	}
-	printf("%zu headers, %zu marks, %zu copies, %d failures\n", n, na, no,
-	    bad);
+	for (i = 0; i < nf; i++) {
+		const char *why = hdr5_feature(&hdr5_feature_vectors[i], &h,
+		    &copy);
+
+		if (why) {
+			printf("FAIL: features, case %zu: %s\n", i, why);
+			bad++;
+		}
+	}
+	printf("%zu headers, %zu marks, %zu copies, %zu changes, %d failures\n",
+	    n, na, no, nf, bad);
 	return bad != 0;
 }

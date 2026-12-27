@@ -760,6 +760,53 @@ static long v5_ioctl_volume_stat(struct super_block *sb,
 	return err;
 }
 
+static long v5_ioctl_features(struct file *file,
+    struct advfs_features __user *arg)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	struct v5_sb *vs = V5_SB(sb);
+	struct advfs_features f;
+	int err = 0;
+
+	if (copy_from_user(&f, arg, sizeof(f)))
+		return -EFAULT;
+	if (memchr_inv(f.spare, 0, sizeof(f.spare)))
+		return -EINVAL;
+	if (f.incompat || f.ro_compat || f.log_incompat) {
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		if ((f.incompat & ~ADVFS5_INCOMPAT_KNOWN) ||
+		    (f.ro_compat & ~ADVFS5_RO_COMPAT_KNOWN) ||
+		    (f.log_incompat & ~ADVFS5_LOG_INCOMPAT_KNOWN))
+			return -EOPNOTSUPP;
+		/* In the same order as v5_ioctl_volume() */
+		err = mutex_lock_killable(&vs->vols_lock);
+		if (err)
+			return err;
+		err = mnt_want_write_file(file);
+		if (!err) {
+			if (!vs->slots)
+				err = -EROFS;
+			else if (advfs_v5_shut_down(sb))
+				err = -EIO;
+			else
+				err = advfs_v5_add_features(sb, &f);
+			mnt_drop_write_file(file);
+		}
+		mutex_unlock(&vs->vols_lock);
+		if (err)
+			return err;
+	}
+	f = (struct advfs_features){
+		.incompat = READ_ONCE(vs->features.incompat),
+		.ro_compat = READ_ONCE(vs->features.ro_compat),
+		.log_incompat = READ_ONCE(vs->features.log_incompat),
+		.known_incompat = ADVFS5_INCOMPAT_KNOWN,
+		.known_ro_compat = ADVFS5_RO_COMPAT_KNOWN,
+		.known_log_incompat = ADVFS5_LOG_INCOMPAT_KNOWN };
+	return copy_to_user(arg, &f, sizeof(f)) ? -EFAULT : 0;
+}
+
 static long v5_ioctl_get_label(struct super_block *sb, char __user *arg)
 {
 	char label[FSLABEL_MAX];
@@ -834,6 +881,9 @@ long advfs_v5_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case ADVFS_IOC_VOLUME_STAT:
 		return v5_ioctl_volume_stat(file_inode(file)->i_sb,
 		    (struct advfs_volume_stat __user *)arg);
+	case ADVFS_IOC_FEATURES:
+		return v5_ioctl_features(file,
+		    (struct advfs_features __user *)arg);
 	case ADVFS_IOC_GOINGDOWN:
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;

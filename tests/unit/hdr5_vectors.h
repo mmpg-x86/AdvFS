@@ -265,6 +265,54 @@ hdr5_order(const struct hdr5_order_vector *v, advfs5_hdr_t *h,
 	return advfs5_hdr_compare(h, copy);
 }
 
+/* Turn on features, by a header that has some. The others stay on. */
+struct hdr5_feature_vector {
+	uint64_t	has[3], add[3], want[3];
+	bool		changed;
+};
+
+static const struct hdr5_feature_vector hdr5_feature_vectors[] = {
+	{ { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, false },
+	{ { 0, 0, 0 }, { 1, 0, 0 }, { 1, 0, 0 }, true },
+	{ { 0, 0, 0 }, { 0, 1, 0 }, { 0, 1, 0 }, true },
+	{ { 0, 0, 0 }, { 0, 0, 1 }, { 0, 0, 1 }, true },
+	{ { 4, 5, 6 }, { 4, 1, 2 }, { 4, 5, 6 }, false },
+	{ { 4, 5, 6 }, { 1ULL << 63, 0, 0 }, { 1ULL << 63 | 4, 5, 6 }, true },
+	{ { 4, 5, 6 }, { 1, 2, 1 }, { 5, 7, 7 }, true },
+};
+
+/* NULL if it is right */
+static inline const char *
+hdr5_feature(const struct hdr5_feature_vector *v, advfs5_hdr_t *h,
+    advfs5_hdr_t *old)
+{
+	hdr5_base(h);
+	h->incompat = ADVFS_W64(v->has[0]);
+	h->ro_compat = ADVFS_W64(v->has[1]);
+	h->log_incompat = ADVFS_W64(v->has[2]);
+	advfs5_hdr_seal(h);
+	*old = *h;
+	if (advfs5_hdr_add_features(h, v->add[0], v->add[1], v->add[2]) !=
+	    v->changed)
+		return "what it returns";
+	if (ADVFS_R64(h->incompat) != v->want[0] ||
+	    ADVFS_R64(h->ro_compat) != v->want[1] ||
+	    ADVFS_R64(h->log_incompat) != v->want[2])
+		return "the marks";
+	if (advfs5_hdr_check(h, ADVFS5_HDR_POS) != ADVFS5_HDR_OK)
+		return "the checksum";
+	if (advfs5_hdr_compare(old, h) != (v->changed ? ADVFS5_HDR_NEWER :
+	    ADVFS5_HDR_SAME))
+		return "the generation";
+	/* Nothing else is different */
+	old->incompat = h->incompat;
+	old->ro_compat = h->ro_compat;
+	old->log_incompat = h->log_incompat;
+	old->generation = h->generation;
+	old->crc32c = h->crc32c;
+	return memcmp(old, h, sizeof(*h)) ? "something else" : NULL;
+}
+
 #undef F
 
 #endif /* _HDR5_VECTORS_H */

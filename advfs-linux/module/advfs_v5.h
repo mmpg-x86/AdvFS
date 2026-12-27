@@ -156,6 +156,10 @@ struct v5_sb {
 	atomic64_t		reserve;	/* blocks of all volumes */
 	struct v5_vol		*vol[ADVFS5_MAX_VD + 1];
 	advfs5_hdr_t		hdr;		/* of volume 1 */
+	struct {
+		uint64_t	incompat, ro_compat, log_incompat;
+	}			features;	/* Those that are used, as in hdr,
+						 * for READ_ONCE() */
 	struct advfs_log5	log;
 	bool			log_open;
 	bool			down;		/* no reads any more */
@@ -320,7 +324,7 @@ static inline struct v5_sb *V5_SB(struct super_block *sb)
 /* Can folders have an index on the disk? */
 static inline bool advfs_v5_has_index(const struct v5_sb *vs)
 {
-	return ADVFS_R64(vs->hdr.ro_compat) & ADVFS5_RO_COMPAT_INDEX;
+	return READ_ONCE(vs->features.ro_compat) & ADVFS5_RO_COMPAT_INDEX;
 }
 
 static inline struct v5_inode *V5_I(struct inode *inode)
@@ -522,6 +526,7 @@ int advfs_v5_load_volume(struct super_block *sb, uint32_t vd, advfs5_cell_t *c);
 int advfs_v5_equal_fixed(struct super_block *sb, struct v5_vol *vol);
 void advfs_v5_remove_path(struct v5_sb *vs, const char *path);
 int advfs_v5_check_places(struct super_block *sb, struct v5_vol *vol);
+int advfs_v5_add_features(struct super_block *sb, const struct advfs_features *f);
 int advfs_v5_count_free(struct super_block *sb, uint32_t vd, uint64_t *free);
 void advfs_v5_put_volume(struct super_block *sb, struct v5_vol *vol);
 struct v5_set *advfs_v5_mounted_set(struct super_block *sb, uint32_t num,

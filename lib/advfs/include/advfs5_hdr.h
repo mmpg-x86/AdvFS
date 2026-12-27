@@ -67,4 +67,9 @@ void advfs5_hdr_seal(advfs5_hdr_t *h);
 /* The size of a block as a power of 2. For a header that is ok. */
 unsigned int advfs5_hdr_blk_bits(const advfs5_hdr_t *h);
 
+/* Turn on features of a sealed header: its generation goes up by one, and it gets a
+ * new checksum. False if all of them were on, then nothing is changed. */
+bool advfs5_hdr_add_features(advfs5_hdr_t *h, uint64_t incompat,
+    uint64_t ro_compat, uint64_t log_incompat);
+
 #endif /* _ADVFS5_HDR_H */

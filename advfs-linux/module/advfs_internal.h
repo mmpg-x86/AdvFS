@@ -114,6 +114,27 @@ struct advfs_volume_stat {
 
 #define ADVFS_IOC_VOLUME_STAT	_IOWR(ADVFS_IOC_MAGIC, 5, struct advfs_volume_stat)
 
+/*
+ * Turn on features of the filesystem, on all of its volumes, for which one needs
+ * CAP_SYS_ADMIN. Nothing turns them off again. A module that does not know one of
+ * them refuses the filesystem (incompat), only reads it (ro_compat), or refuses it if
+ * the journal has to be replayed (log_incompat). With 0 for all, anybody sees which
+ * are on. EOPNOTSUPP if this module does not know one. After another error some
+ * volumes can have them already, and the next try or the next mount does the rest.
+ * Version 5 only.
+ */
+struct advfs_features {
+	uint64_t	incompat;	/* to turn on, returned: what is on */
+	uint64_t	ro_compat;
+	uint64_t	log_incompat;
+	uint64_t	known_incompat;	/* returned: what this module knows */
+	uint64_t	known_ro_compat;
+	uint64_t	known_log_incompat;
+	uint64_t	spare[2];	/* 0 */
+};
+
+#define ADVFS_IOC_FEATURES	_IOWR(ADVFS_IOC_MAGIC, 6, struct advfs_features)
+
 /* The number and the modes are those of XFS_IOC_GOINGDOWN */
 #define ADVFS_IOC_GOINGDOWN	_IOR('X', 125, __u32)
 #define ADVFS_GOING_DEFAULT	0	/* write everything first */

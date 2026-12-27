@@ -133,6 +133,13 @@ static void v5_stable_writes(struct super_block *sb, struct block_device *bdev)
 	spin_unlock(&sb->s_inode_list_lock);
 }
 
+static void v5_use_features(struct v5_sb *vs)
+{
+	WRITE_ONCE(vs->features.incompat, ADVFS_R64(vs->hdr.incompat));
+	WRITE_ONCE(vs->features.ro_compat, ADVFS_R64(vs->hdr.ro_compat));
+	WRITE_ONCE(vs->features.log_incompat, ADVFS_R64(vs->hdr.log_incompat));
+}
+
 /* The volume belongs to the filesystem from here on, with its file */
 int advfs_v5_take_volume(struct super_block *sb, struct block_device *bdev,
     struct file *file, const char *name, const advfs5_hdr_t *h,
@@ -204,8 +211,10 @@ int advfs_v5_take_volume(struct super_block *sb, struct block_device *bdev,
 	v5_stable_writes(sb, bdev);
 	/* With everything that is set above, for those who have no lock */
 	smp_store_release(&vs->vol[vd], vol);
-	if (vd == 1)
+	if (vd == 1) {
 		vs->hdr = *h;
+		v5_use_features(vs);
+	}
 	if (state != ADVFS5_VOL_ADDING)
 		advfs_v5_use_volume(vs, vol);
 	return 0;
@@ -1141,7 +1150,7 @@ static void v5_common_hdr(const struct v5_sb *vs, struct v5_vol *vol,
 
 /* Write a copy of the header if it is not equal to the header */
 static int v5_equal_hdr(struct super_block *sb, struct v5_vol *vol,
-    uint64_t pos)
+    uint64_t pos, bool change)
 {
 	struct v5_sb *vs = V5_SB(sb);
 	advfs5_hdr_t want = vol->hdr;
@@ -1155,8 +1164,9 @@ static int v5_equal_hdr(struct super_block *sb, struct v5_vol *vol,
 	if (!h)
 		return -EIO;
 	if (memcmp(h, &want, sizeof(want))) {
-		advfs_warn(sb, "volume %u: writing the header at byte %llu again\n",
-		    vol->vd, pos);
+		if (!change)
+			advfs_warn(sb, "volume %u: writing the header at byte %llu again\n",
+			    vol->vd, pos);
 		lock_buffer(bh);
 		memcpy(bh->b_data + (pos & (vs->blk_size - 1)), &want,
 		    sizeof(want));
@@ -1164,6 +1174,9 @@ static int v5_equal_hdr(struct super_block *sb, struct v5_vol *vol,
 		mark_buffer_dirty(bh);
 		err = __sync_dirty_buffer(bh, REQ_SYNC | REQ_PREFLUSH |
 		    REQ_FUA);
+		/* The next look has to see what the device has */
+		if (err)
+			clear_buffer_uptodate(bh);
 	}
 	brelse(bh);
 	if (!err && pos == ADVFS5_HDR_POS)
@@ -1239,18 +1252,18 @@ int advfs_v5_check_places(struct super_block *sb, struct v5_vol *vol)
 }
 
 /* The copies first, so that they are never older than the header after a change */
-static int v5_write_hdrs(struct super_block *sb, struct v5_vol *vol)
+static int v5_write_hdrs(struct super_block *sb, struct v5_vol *vol, bool change)
 {
 	const uint64_t far_pos = ADVFS_R64(vol->hdr.far_pos);
-	int err = far_pos ? v5_equal_hdr(sb, vol, far_pos) : 0;
+	int err = far_pos ? v5_equal_hdr(sb, vol, far_pos, change) : 0;
 
 	if (!err)
-		err = v5_equal_hdr(sb, vol, ADVFS5_HDR_NEAR_POS);
-	return err ? err : v5_equal_hdr(sb, vol, ADVFS5_HDR_POS);
+		err = v5_equal_hdr(sb, vol, ADVFS5_HDR_NEAR_POS, change);
+	return err ? err : v5_equal_hdr(sb, vol, ADVFS5_HDR_POS, change);
 }
 
-/* The header, the block with the fixed cells, and their copies */
-static int v5_write_copies(struct super_block *sb, struct v5_vol *vol)
+/* Make the header fit to volume 1 */
+static int v5_follow_hdr(struct super_block *sb, struct v5_vol *vol)
 {
 	advfs5_hdr_t *old = kmalloc(sizeof(*old), GFP_KERNEL);
 	int err;
@@ -1258,19 +1271,60 @@ static int v5_write_copies(struct super_block *sb, struct v5_vol *vol)
 	if (!old)
 		return -ENOMEM;
 	/* First all copies of what is there, so that they are never two changes apart */
-	err = v5_write_hdrs(sb, vol);
+	err = v5_write_hdrs(sb, vol, false);
 	*old = vol->hdr;
 	if (!err)
 		v5_common_hdr(V5_SB(sb), vol, old);
 	kfree(old);
 	/* After an error the next try goes on with that */
-	if (!err)
-		err = v5_write_hdrs(sb, vol);
+	return err ? err : v5_write_hdrs(sb, vol, true);
+}
+
+/* The header, the block with the fixed cells, and their copies */
+static int v5_write_copies(struct super_block *sb, struct v5_vol *vol)
+{
+	int err = v5_follow_hdr(sb, vol);
+
 	if (!err)
 		err = advfs_v5_equal_fixed(sb, vol);
 	if (err)
 		advfs_err(sb, "volume %u: cannot write the copies of metadata: %d\n",
 		    vol->vd, err);
+	return err;
+}
+
+/*
+ * Turn on features. Volume 1 has them first, in all copies of its header, and only then
+ * they are used and the others get them: whatever is written with them, a module that
+ * does not know them sees that. After a power cut in between, or an error, the others
+ * get them from the next writable mount. The caller has vols_lock, and the filesystem
+ * stays writable.
+ */
+int advfs_v5_add_features(struct super_block *sb, const struct advfs_features *f)
+{
+	struct v5_sb *vs = V5_SB(sb);
+	struct v5_vol *one = vs->vol[1];
+	uint32_t vd;
+	int err;
+
+	/* No copy may be two changes behind, also after an error of the last call */
+	err = v5_write_hdrs(sb, one, false);
+	if (!err && advfs5_hdr_add_features(&one->hdr, f->incompat,
+	    f->ro_compat, f->log_incompat))
+		err = v5_write_hdrs(sb, one, true);
+	if (err)
+		goto out;
+	vs->hdr.incompat = one->hdr.incompat;
+	vs->hdr.ro_compat = one->hdr.ro_compat;
+	vs->hdr.log_incompat = one->hdr.log_incompat;
+	v5_use_features(vs);
+	for (vd = 2; vd <= ADVFS5_MAX_VD && !err; vd++)
+		if (vs->vol[vd])
+			err = v5_follow_hdr(sb, vs->vol[vd]);
+out:
+	if (err)
+		advfs_err(sb, "cannot turn on features on all volumes: %d\n",
+		    err);
 	return err;
 }
 
