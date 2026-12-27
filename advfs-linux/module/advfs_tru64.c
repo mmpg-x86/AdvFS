@@ -35,7 +35,7 @@
  *    are still those of the original.
  */
 
-#include "advfs_internal.h"
+#include "advfs_tru64.h"
 #include <linux/filelock.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
@@ -47,382 +47,15 @@
 #include <linux/unaligned.h>
 #include <linux/xattr.h>
 
-#define T64_BLK			512
-#define T64_PG_BLKS		16	/* a page of 8 KB */
-#define T64_MCELLS		28	/* per BMT page */
-#define T64_REC_BYTES		268	/* room for records in an mcell */
-#define T64_RSVD_TAGS		6
-#define T64_MAX_VD		256
-#define T64_FIRST_VERSION	1	/* a guess, only if asked for */
-#define T64_KNOWN_VERSION	2
-#define T64_FRAGS_VERSION	3	/* new headers in the frag file */
-#define T64_LAST_VERSION	4
-#define T64_RBMT_VERSION	4	/* reserved files have their own BMT */
-
-#define T64_XTNT_TERM		((u32)-1)	/* end of the extent before */
-#define T64_PERM_HOLE		((u32)-2)	/* hole that a clone keeps */
-
-/* Cells of page 0 */
-#define T64_CELL_BMT0		0	/* RBMT in version 4, BMT in 3 */
-#define T64_CELL_SBM		1
-#define T64_CELL_SET_DIR	2	/* tag directory of the filesets */
-#define T64_CELL_BMT		4	/* version 4 only */
-
-/* Record types */
-#define T64_BSR_NIL		0
-#define T64_BSR_XTNTS		1
-#define T64_BSR_ATTR		2
-#define T64_BSR_VD_ATTR		3
-#define T64_BSR_DMN_ATTR	4
-#define T64_BSR_XTRA_XTNTS	5
-#define T64_BSR_SHADOW_XTNTS	6
-#define T64_BSR_BFS_ATTR	8
-#define T64_BSR_DMN_MATTR	15
-#define T64_BSR_PROPLIST_HEAD	19
-#define T64_BSR_PROPLIST_DATA	20
-#define T64_BMTR_FS_DATA	254
-#define T64_BMTR_FS_STAT	255
-
-#define T64_XMT_APPEND		0
-#define T64_XMT_STRIPE		2
-
-#define T64_VD_VIRGIN		0
-#define T64_VD_DISMOUNTED	2
-
-#define T64_BSRA_CREATING	1
-#define T64_BSRA_VALID		3
-#define T64_SAFETY_AGENT	2	/* data_safety */
-#define T64_SAFETY_TEMPORARY	4
-#define T64_BFS_VALID		1
-#define T64_BFS_OUT_OF_SYNC	0x0001	/* fileset flag */
-#define T64_TD_IN_USE		0x8000	/* in the seqNo of a tag map */
-
-#define T64_PL_DELETED		(1ULL << 57)	/* flag of a property */
-#define T64_PL_NAME_MAX		255
-#define T64_PL_NUM_VERSION	4	/* the records have numbers */
-
-#define T64_SET_NAME		32
-/* No file has more mcells. A loop in the chain ends here. */
-#define T64_MAX_CHAIN		100000
-
-struct t64_tag {
-	__le32 num;
-	__le32 seq;
-};
-
-struct t64_bmt_page_hdr {
-	__le32 next_free_mcid;
-	__le32 next_free_pg;
-	__le32 free_cnt;
-	__le32 id_version;		/* 27 bits page number, 5 version */
-};
-
-struct t64_mcell {
-	__le32 next_mcid;		/* 5 bits cell, 27 page */
-	__le16 next_vd;
-	__le16 link_segment;
-	struct t64_tag tag;
-	struct t64_tag set_tag;
-	u8 rec[T64_REC_BYTES];
-};
-
-struct t64_rec_hdr {
-	__le16 bcnt;			/* with this header */
-	u8 type;
-	u8 version;
-};
-
-struct t64_xtnt {
-	__le32 page;
-	__le32 blk;
-};
-
-struct t64_xtnts {			/* BSR_XTNTS */
-	__le32 type;
-	__le32 chain_vd;
-	__le32 chain_mcid;
-	__le32 rsvd[2];
-	__le32 blks_per_page;
-	__le32 segment_size;
-	__le32 del_link[2];
-	__le32 del_rst[5];
-	__le16 mcell_cnt;
-	__le16 xcnt;
-	struct t64_xtnt x[2];
-};
-
-struct t64_shadow_xtnts {
-	__le16 alloc_vd;
-	__le16 mcell_cnt;
-	__le16 blks_per_page;
-	__le16 xcnt;
-	struct t64_xtnt x[31];
-};
-
-struct t64_xtra_xtnts {
-	__le16 blks_per_page;
-	__le16 xcnt;
-	struct t64_xtnt x[32];
-};
-
-struct t64_bf_attr {			/* BSR_ATTR, the first part */
-	__le32 state;
-	__le32 pg_blks;
-	__le32 transition_id;
-	__le32 clone_id;		/* 0: not a clone, or as the original */
-	__le32 clone_cnt;
-	__le32 max_clone_pgs;
-	__le16 delete_with_clone;
-	__le16 out_of_sync;
-	__le32 data_safety;		/* T64_SAFETY_* */
-};
-
-struct t64_vd_attr {
-	__le32 mnt_id[2];
-	__le32 state;
-	__le16 vd_index;
-	__le16 unused;
-	__le32 blk_cnt;
-	__le32 stg_cluster;		/* blocks for each bit in the SBM */
-};
-
-struct t64_dmn_attr {
-	__le32 domain_id[2];
-	__le32 max_vds;
-	struct t64_tag set_dir_tag;
-};
-
-struct t64_dmn_mattr {
-	__le32 seq;
-	struct t64_tag del_pending;
-	__le32 uid;
-	__le32 gid;
-	__le32 mode;
-	__le16 vd_cnt;
-	__le16 recovery_failed;
-	struct t64_tag set_dir_tag;
-	struct t64_tag log_tag;
-	__le32 log_pgs;
-};
-
-struct t64_bfs_attr {			/* a fileset, the first part */
-	__le32 domain_id[2];
-	struct t64_tag dir_tag;
-	struct t64_tag frag_tag;
-	struct t64_tag next_clone;
-	struct t64_tag orig_tag;
-	struct t64_tag next_del;
-	__le16 state;
-	__le16 flags;
-	__le32 clone_id;		/* 0: not a clone */
-	__le32 clone_cnt;
-	__le32 num_clones;
-	__le32 dev;
-	__le32 free_frag_grps;
-	__le32 quota_status;
-	__le32 uid;
-	__le32 gid;
-	__le32 mode;
-	char name[T64_SET_NAME];
-	struct t64_tag root_tag;
-	struct t64_tag tags_tag;
-};
-
-struct t64_stat {
-	struct t64_tag ino;
-	__le32 mode;
-	__le32 uid;
-	__le32 gid;
-	__le32 rdev;
-	__le64 size;
-	__le32 atime, uatime;
-	__le32 mtime, umtime;
-	__le32 ctime, uctime;
-	__le32 flags;
-	struct t64_tag dir_tag;
-	__le32 frag;			/* number of 1 KB in the frag file */
-	__le32 frag_type;		/* its size in KB, 0: none */
-	__le32 nlink;			/* 16 bits in version 3 */
-	__le32 frag_page;		/* the page of the file it holds */
-	__le32 unused;
-};
-
-struct t64_tagdir_hdr {
-	__le32 page;
-	__le32 next_free;
-	__le16 next_free_map;
-	__le16 alloc_maps;
-	__le16 dead_maps;
-	__le16 padding;
-};
-
-struct t64_tagmap {
-	__le16 seq;
-	__le16 vd;
-	__le32 mcid;
-};
-
-#define T64_TAGS_PG	((ADVFS_PGSZ - sizeof(struct t64_tagdir_hdr)) / \
-			 sizeof(struct t64_tagmap))
-/* More than 8000 filesets are taken for damage */
-#define T64_MAX_SET_PAGES	8
-
-struct t64_dirent {
-	__le32 tag;			/* 0: deleted */
-	__le16 size;
-	__le16 namelen;
-	char name[];			/* then 1 to 4 zeros, a t64_tag */
-};
-
-struct t64_dir_end {			/* at the end of each page */
-	__le32 last;			/* offset of the last entry */
-	__le32 largest_free;
-	__le32 type;
-};
-
-/* ------------------------------------------------------------------ */
-/* In memory                                                          */
-/* ------------------------------------------------------------------ */
-
-struct t64_ext {
-	u32 page;
-	u32 blk;			/* T64_XTNT_TERM, T64_PERM_HOLE: none */
-	u16 vd;
-};
-
-/* One stripe, or the whole file. The last entry only has the end. */
-struct t64_list {
-	struct t64_ext *e;
-	u32 count, alloc;
-};
-
-struct t64_map {
-	struct t64_list *stripe;
-	u32 stripes;
-	u32 segment;			/* pages in a row of a stripe */
-	u64 pages;			/* that have blocks */
-};
-
-struct t64_file {
-	struct t64_map map;
-	struct t64_map *orig;		/* has what a clone does not */
-	u32 orig_pages;			/* pages at the time of the clone */
-};
-
-struct t64_set {
-	struct t64_set *orig;		/* NULL: not a clone */
-	struct t64_file tagdir;
-	struct t64_file frags;
-	bool has_frags;
-	bool bad;			/* damaged, cannot be mounted */
-	u32 tag, tag_seq;
-	u32 orig_tag;
-	u32 root_tag, root_seq;
-	u32 frag_tag;
-	u32 tag_pages;			/* that are initialized */
-	dev_t dev;
-	char name[T64_SET_NAME + 1];
-};
-
-struct t64_vol {
-	struct block_device *bdev;
-	struct file *file;		/* NULL: the first one */
-	struct t64_map rbmt;		/* version 4: BMT of reserved files */
-	struct t64_map bmt;
-	u32 blk_cnt;
-	u32 cluster;
-	u32 state;
-	/* Pages that the replay of the log has changed, by first block */
-	struct xarray pages;
-};
-
-struct t64_sb {
-	struct t64_vol *vol[T64_MAX_VD + 1];	/* by vdIndex, from 1 */
-	struct t64_set *sets;
-	struct t64_file set_dir;	/* tag directory of the filesets */
-	struct mutex free_lock;
-	u64 free;			/* bytes */
-	bool free_known;
-	bool norecovery;
-	bool experimental;
-	bool replayed;
-	u32 version;
-	u32 set_count;
-	u32 vol_count;
-	u32 set_dir_tag;		/* negative, a reserved tag */
-	u32 log_tag;			/* also reserved */
-	u32 mattr_seq;
-	u32 vd_cnt;			/* volumes in the domain */
-	__le32 domain_id[2];
-	char *volume_paths;
-};
-
-struct t64_inode {
-	struct t64_file file;
-	struct t64_set *set;
-	u32 frag, frag_kb, frag_page;
-	u32 vd, mcid;			/* primary mcell */
-	bool logged;			/* its pages can be in t64_vol.pages */
-	struct inode vfs_inode;
-};
-
 static struct kmem_cache *t64_inode_cache;
-
-static inline struct t64_sb *T64_SB(struct super_block *sb)
-{
-	return sb->s_fs_info;
-}
-
-static inline struct t64_inode *T64_I(struct inode *inode)
-{
-	return container_of(inode, struct t64_inode, vfs_inode);
-}
 
 /* ------------------------------------------------------------------ */
 /* Devices                                                            */
 /* ------------------------------------------------------------------ */
 
-/* Read from the page cache of the device */
-static int t64_bdev_read(struct block_device *bdev, u64 pos, void *buf,
-    size_t len)
-{
-	if (pos + len > bdev_nr_bytes(bdev))
-		return -EIO;
-	while (len) {
-		struct folio *folio;
-		size_t off, n;
-
-		folio = read_mapping_folio(bdev->bd_mapping,
-		    pos >> PAGE_SHIFT, NULL);
-		if (IS_ERR(folio))
-			return PTR_ERR(folio);
-		off = offset_in_folio(folio, pos);
-		n = min(len, folio_size(folio) - off);
-		memcpy_from_folio(buf, folio, off, n);
-		folio_put(folio);
-		buf += n;
-		pos += n;
-		len -= n;
-	}
-	return 0;
-}
-
-static struct t64_vol *t64_vol(struct super_block *sb, u32 vd)
+struct t64_vol *t64_vol(struct super_block *sb, u32 vd)
 {
 	return vd && vd <= T64_MAX_VD ? T64_SB(sb)->vol[vd] : NULL;
-}
-
-/* A part of the page that begins at this block, with the changes of the log */
-static int t64_page_read(struct t64_vol *vol, u32 blk, u32 off,
-    void *buf, size_t len)
-{
-	const u8 *page = xa_load(&vol->pages, blk);
-
-	if (page) {
-		memcpy(buf, page + off, len);
-		return 0;
-	}
-	return t64_bdev_read(vol->bdev, (u64)blk * T64_BLK + off, buf, len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -434,7 +67,7 @@ static bool t64_has_blk(u32 blk)
 	return blk != T64_XTNT_TERM && blk != T64_PERM_HOLE;
 }
 
-static void t64_map_free(struct t64_map *map)
+void t64_map_free(struct t64_map *map)
 {
 	u32 i;
 
@@ -444,7 +77,7 @@ static void t64_map_free(struct t64_map *map)
 	memset(map, 0, sizeof(*map));
 }
 
-static void t64_file_free(struct t64_file *file)
+void t64_file_free(struct t64_file *file)
 {
 	t64_map_free(&file->map);
 	if (file->orig) {
@@ -526,7 +159,7 @@ static int t64_list_add(struct super_block *sb, struct t64_map *map,
  * from this one on that is so, with the blocks in a row. A hole that the
  * clone has on purpose is told from what is not in the map by *perm.
  */
-static bool t64_map_lookup(const struct t64_map *map, u32 page, u32 *vd,
+bool t64_map_lookup(const struct t64_map *map, u32 page, u32 *vd,
     u32 *blk, u32 *count, bool *perm)
 {
 	const struct t64_list *s;
@@ -568,7 +201,7 @@ static bool t64_map_lookup(const struct t64_map *map, u32 page, u32 *vd,
 	return true;
 }
 
-static bool t64_file_lookup(const struct t64_file *file, u32 page, u32 *vd,
+bool t64_file_lookup(const struct t64_file *file, u32 page, u32 *vd,
     u32 *blk, u32 *count)
 {
 	u32 ocount;
@@ -588,7 +221,7 @@ static bool t64_file_lookup(const struct t64_file *file, u32 page, u32 *vd,
 }
 
 /* Bytes of a file of the metadata. All of it has blocks. */
-static int t64_meta_read(struct super_block *sb, const struct t64_file *file,
+int t64_meta_read(struct super_block *sb, const struct t64_file *file,
     u64 pos, void *buf, size_t len)
 {
 	while (len) {
@@ -618,7 +251,7 @@ static int t64_meta_read(struct super_block *sb, const struct t64_file *file,
  * @rsvd: an mcell of a reserved file. In version 4 these are in the RBMT.
  * Page 0 has a fixed place, and what it says leads to the others.
  */
-static int t64_read_mcell(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
+int t64_read_mcell(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
     struct t64_mcell *mc)
 {
 	struct t64_vol *vol = t64_vol(sb, vd);
@@ -663,7 +296,7 @@ static const void *t64_find_rec(const struct t64_mcell *mc, u8 type,
 }
 
 /* Look for a record in the mcells of a file. -ENODATA if it has none. */
-static const void *t64_find_in_chain(struct super_block *sb, bool rsvd, u32 vd,
+const void *t64_find_in_chain(struct super_block *sb, bool rsvd, u32 vd,
     u32 mcid, u8 type, size_t min, size_t *len, struct t64_mcell *mc)
 {
 	u32 tag = 0;
@@ -697,7 +330,7 @@ static const void *t64_find_in_chain(struct super_block *sb, bool rsvd, u32 vd,
  * page of a table is always described by one before, so it can be read as soon
  * as it is needed.
  */
-static int t64_load_map(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
+int t64_load_map(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
     struct t64_map *map)
 {
 	const struct t64_xtnts *xr;
@@ -824,7 +457,7 @@ out:
 /* ------------------------------------------------------------------ */
 
 /* The primary mcell of a tag. *seq is 0 for any, and is set to what it is. */
-static int t64_tag_lookup(struct super_block *sb, const struct t64_file *dir,
+int t64_tag_lookup(struct super_block *sb, const struct t64_file *dir,
     u32 pages, u32 tag, u32 *seq, u32 *vd, u32 *mcid)
 {
 	struct t64_mcell *mc;
@@ -857,7 +490,7 @@ static int t64_tag_lookup(struct super_block *sb, const struct t64_file *dir,
 }
 
 /* Does Tru64 log the changes of the data of this file? */
-static bool t64_is_logged(const struct t64_bf_attr *attr)
+bool t64_is_logged(const struct t64_bf_attr *attr)
 {
 	u32 safety = le32_to_cpu(attr->data_safety);
 
@@ -1865,27 +1498,34 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 	const struct t64_dmn_mattr *ma;
 	const struct t64_dmn_attr *da;
 	const struct t64_vd_attr *va;
-	struct t64_bmt_page_hdr hdr;
+	const struct t64_bmt_page_hdr *hdr;
 	struct t64_mcell *mc;
 	struct t64_vol *vol;
+	u8 *page;
 	__le32 magic;
 	u32 vd, version;
 	int err;
 
 	mc = kmalloc(sizeof(*mc), GFP_KERNEL);
+	page = kmalloc(ADVFS_PGSZ, GFP_KERNEL);
 	vol = kzalloc(sizeof(*vol), GFP_KERNEL);
 	err = -ENOMEM;
-	if (!mc || !vol)
+	if (!mc || !page || !vol)
 		goto fail;
-	xa_init(&vol->pages);
-	err = t64_bdev_read(bdev, MSFS_FAKE_SB_BLK * T64_BLK +
-	    MSFS_MAGIC_OFFSET, &magic, sizeof(magic));
+	xa_init(&vol->bufs);
+	vol->all_bufs = &ts->bufs;
+	/* All reads go around the page cache of the device */
+	err = sync_blockdev(bdev);
 	if (!err)
-		err = t64_bdev_read(bdev, MSFS_RESERVED_BLKS * T64_BLK, &hdr,
-		    sizeof(hdr));
+		err = t64_bdev_read_page(bdev, MSFS_FAKE_SB_BLK, page);
 	if (err)
 		goto fail;
-	version = le32_to_cpu(hdr.id_version) >> 27;
+	memcpy(&magic, page + MSFS_MAGIC_OFFSET, sizeof(magic));
+	err = t64_bdev_read_page(bdev, MSFS_RESERVED_BLKS, page);
+	if (err)
+		goto fail;
+	hdr = (const void *)page;
+	version = le32_to_cpu(hdr->id_version) >> 27;
 	if (le32_to_cpu(magic) != MSFS_MAGIC || version < T64_FIRST_VERSION ||
 	    version > T64_LAST_VERSION ||
 	    (ts->vol_count && t64_raised(version) != t64_raised(ts->version))) {
@@ -1905,10 +1545,8 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 
 	/* The first mcell leads to the one with the attributes of the volume,
 	 * and so has the number of the volume */
-	err = t64_bdev_read(bdev, MSFS_RESERVED_BLKS * T64_BLK + sizeof(hdr) +
-	    T64_CELL_BMT0 * sizeof(*mc), mc, sizeof(*mc));
-	if (err)
-		goto damaged;
+	memcpy(mc, page + sizeof(*hdr) + T64_CELL_BMT0 * sizeof(*mc),
+	    sizeof(*mc));
 	vd = le16_to_cpu(mc->next_vd);
 	err = -EUCLEAN;
 	if (!vd || vd > T64_MAX_VD)
@@ -1979,6 +1617,7 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 		goto damaged_out;
 	vol->file = file;
 	ts->vol_count++;
+	kfree(page);
 	kfree(mc);
 	return 0;
 
@@ -1988,11 +1627,13 @@ fail_out:
 	ts->vol[vd] = NULL;
 	t64_map_free(&vol->rbmt);
 	t64_map_free(&vol->bmt);
+	t64_vol_free_bufs(vol);
 	goto fail;
 damaged:
 	advfs_err(sb, "%pg: volume attributes are damaged: %d\n", bdev, err);
 fail:
 	kfree(vol);
+	kfree(page);
 	kfree(mc);
 	return err;
 }
@@ -2033,7 +1674,7 @@ static int t64_add_volumes(struct super_block *sb, const char *paths)
 }
 
 /* The number of pages of a tag directory that are in use */
-static int t64_tag_pages(struct super_block *sb, const struct t64_file *dir,
+int t64_tag_pages(struct super_block *sb, const struct t64_file *dir,
     u32 *pages)
 {
 	__le32 first[2];
@@ -2045,855 +1686,6 @@ static int t64_tag_pages(struct super_block *sb, const struct t64_file *dir,
 	    sizeof(first));
 	if (!err)
 		*pages = le32_to_cpu(first[1]);
-	return err;
-}
-
-/* ------------------------------------------------------------------ */
-/* The log                                                            */
-/* ------------------------------------------------------------------ */
-
-/*
- * A domain that Tru64 did not unmount has its last changes only in the log.
- * They are done here in memory: a page that the log changes is copied to
- * vol->pages, and all reads of metadata look there first. Nothing is written
- * to the volume.
- *
- * A change is a tree of subtransactions. Each writes a record when it is done,
- * with the bytes it has changed, and the last one is that of the root, at
- * level 0. If that is missing, Tru64 applies the others and then takes them
- * back with the undo functions of about 30 agents. It follows the links from
- * the last record to the ones before, and what has nothing for undo stays.
- * Some records are not on that way because others already rely on them, like a
- * new page of the BMT. So the records that are on it and have something for undo
- * are not applied here, and all others are.
- *
- * That is the same, except for a page which was already on its way to the disk:
- * what an unfinished change has done to it stays. So a file that was deleted or
- * renamed just before the crash can be missing, or its map can be shorter than
- * its size.
- *
- * What comes after the root (freeing the space of a deleted file and the like)
- * does not matter for reading.
- *
- * As in Tru64 the changes are applied in passes: the BMT of the reserved
- * files, the other reserved files, the files. A later one finds its pages with
- * the results of the one before.
- */
-#define T64_LOG_WORDS		ADVFS_DATA_WORDS_PG
-#define T64_LOG_HDR_WORDS	ADVFS_LOG_REC_HDR_WORDS
-#define T64_LOG_MAX_PAGES	8192
-#define T64_LOG_MAX_REC		65536	/* words */
-/* Copies of pages in memory. A real log changes far fewer. */
-#define T64_LOG_MAX_COPIES	65536
-#define T64_LOG_LSN_WRAP	(1U << 29)
-/* Changes at the same time. Tru64 has 100 slots for them. */
-#define T64_LOG_MAX_OPEN	100
-/* The fileset of the tag directories of all filesets */
-#define T64_ROOT_SET		((u32)-2)
-/* The most records in a page, each of them takes a number and a half bit */
-#define T64_LOG_PAGE_LSNS	(2 * (T64_LOG_WORDS / \
-				 (T64_LOG_HDR_WORDS + sizeof(struct t64_done) / 4)))
-
-enum { T64_PASS_FIND = 0, T64_PASS_META = 1, T64_PASS_DATA = 2, T64_PASS_RBMT = 3 };
-
-struct t64_done {			/* a record of the log */
-	__le32 type;			/* 1 */
-	s8 level;			/* negative: written by an undo */
-	u8 pass;
-	__le16 member;
-	__le32 id;			/* of the tree */
-	__le32 domain_id[2];
-	__le16 redo_page;		/* recovery starts there */
-	__le16 redo_offset;
-	__le32 redo_lsn;
-	__le32 agent;
-	__le32 undo_bytes;
-	__le32 root_done_bytes;
-	__le32 op_redo_bytes;
-};
-
-struct t64_redo {			/* changes of one page */
-	struct t64_tag set_tag;
-	struct t64_tag tag;
-	__le32 page;
-	__le32 count;
-	struct {
-		__le32 off;
-		__le32 len;
-	} x[];
-};
-
-struct t64_log {
-	struct super_block *sb;
-	advfs_log_pg_t *pg;
-	u8 *state;			/* of each page, T64_LP_* */
-	u32 pages;
-	u32 end;			/* the last page */
-	u8 *rec;			/* the current record */
-	u32 bytes;
-	u32 copies;
-	u32 lsn;			/* of the current record */
-	advfs_log_rec_addr_t before;	/* of the same tree, the one that undo
-					 * goes on with */
-	/* Trees without their root so far, and their last record */
-	struct t64_tree {
-		u32 id;
-		u32 lsn;
-		u32 page, off;
-	} open[T64_LOG_MAX_OPEN];
-	u32 incomplete;
-	struct xarray undone;		/* LSNs of records not to apply */
-
-	/* The reserved files that are not in t64_vol */
-	struct t64_map *sbm[T64_MAX_VD + 1];
-	struct t64_file set_dir;
-
-	/* The last fileset and file that were changed */
-	u32 set_tag, set_seq, set_pages;
-	struct t64_file set;
-	u32 file_set, file_tag, file_seq;
-	bool file_ok;
-	struct t64_file file;
-};
-
-#define T64_LP_VALID	1
-#define T64_LP_COMPLETE	2	/* else its last record was taken off */
-
-/* LSNs wrap around, but those of a log are never far from each other */
-static bool t64_lsn_gt(u32 a, u32 b)
-{
-	if (!a || !b)
-		return a && !b;
-	if (a < T64_LOG_LSN_WRAP || a > -T64_LOG_LSN_WRAP)
-		return (s32)a > (s32)b;
-	return a > b;
-}
-
-static __le32 *t64_log_block(advfs_log_pg_t *pg, u32 i)
-{
-	return (__le32 *)((u8 *)pg + i * T64_BLK);
-}
-
-/* Was this block written together with the first one of the page? */
-static bool t64_log_block_ok(advfs_log_pg_t *pg, u32 i)
-{
-	return !(le32_to_cpu(*t64_log_block(pg, i)) & 1) ==
-	    !ADVFS_R16(pg->hdr.chkBit);
-}
-
-static const advfs_log_rec_hdr_t *t64_log_hdr(const advfs_log_pg_t *pg, u32 off)
-{
-	const advfs_log_rec_hdr_t *rh = (const void *)&pg->data[off];
-	u32 words;
-
-	if (off > T64_LOG_WORDS - T64_LOG_HDR_WORDS)
-		return NULL;
-	words = ADVFS_R32(rh->wordCnt);
-	if (words <= T64_LOG_HDR_WORDS || words > T64_LOG_WORDS - off)
-		return NULL;
-	return rh;
-}
-
-/*
- * The first word of each block has the LSN of the page, and the words that
- * belong there are in the trailer. If the last write of the page did not reach
- * all blocks, its last record can be damaged. Then the one before is the last.
- */
-static u8 t64_log_fix_page(advfs_log_pg_t *pg)
-{
-	u32 lsn = ADVFS_R32(pg->hdr.thisPageLSN.num);
-	int last = (s16)ADVFS_R16(pg->hdr.curLastRec);
-	int prev = (s16)ADVFS_R16(pg->hdr.prevLastRec);
-	const u32 hdr = sizeof(pg->hdr) / 4, blk = T64_BLK / 4;
-	const advfs_log_rec_hdr_t *l, *p = NULL;
-	u32 i, from = 1, to, torn = 0;
-
-	if (!lsn || ADVFS_R32(pg->hdr.pgType) != ADVFS_PGT_FTXLOG ||
-	    ADVFS_R32(pg->trlr.pgType) != ADVFS_PGT_FTXLOG ||
-	    memcmp(&pg->hdr.dmnId, &pg->trlr.dmnId, sizeof(pg->hdr.dmnId)))
-		return 0;
-	if (!ADVFS_R16(pg->hdr.pgSafe))
-		return T64_LP_VALID | T64_LP_COMPLETE;
-	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++) {
-		if ((le32_to_cpu(*t64_log_block(pg, i)) & ~1U) != lsn)
-			return 0;
-		if (!t64_log_block_ok(pg, i))
-			torn |= 1U << i;
-	}
-	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++)
-		memcpy(t64_log_block(pg, i), &pg->trlr.lsnOverwriteVal[i - 1],
-		    sizeof(__le32));
-	if (!torn)
-		return T64_LP_VALID | T64_LP_COMPLETE;
-
-	l = last < 0 ? NULL : t64_log_hdr(pg, last);
-	if (!l)
-		return 0;
-	if (prev < 0) {
-		/*
-		 * The first block is from the first write of the page, and
-		 * that one was complete. Only what came later is missing.
-		 */
-		prev = last;
-	} else if (prev == last) {
-		return 0;	/* it was the only one */
-	} else {
-		/* The blocks behind the record before, up to the last one */
-		p = t64_log_hdr(pg, prev);
-		if (!p)
-			return 0;
-		from = max((prev + ADVFS_R32(p->wordCnt) + hdr) / blk, 1U);
-		to = min((last + ADVFS_R32(l->wordCnt) + hdr) / blk,
-		    ADVFS_PGSZ_IN_BLKS - 1U);
-		if (!to || !(torn & (1U << (ADVFS_PGSZ_IN_BLKS - 1) |
-		    (from <= to ? GENMASK(to, from) : 0))))
-			return T64_LP_VALID | T64_LP_COMPLETE;
-	}
-	memset(&pg->data[prev], 0, sizeof(advfs_log_rec_addr_t));
-	return T64_LP_VALID;
-}
-
-/* The address is 0 or -1 then, but the LSN is always 0 */
-static bool t64_log_is_last(const advfs_log_rec_hdr_t *rh)
-{
-	return !ADVFS_R32(rh->nextRec.lsn.num);
-}
-
-/*
- * Read the record at *page, *off and go to the next one. 1: that was the last
- * one. *page and *off are not valid then. log->bytes is 0 if it is not
- * complete.
- */
-static int t64_log_read(struct t64_log *log, u32 *page, u32 *off)
-{
-	u32 words = 0, total = 0, steps = 0;
-
-	log->bytes = 0;
-	for (;;) {
-		const advfs_log_rec_hdr_t *rh;
-		bool more, last = false;
-		u32 n;
-
-		if (!log->state[*page])
-			return -EUCLEAN;
-		rh = t64_log_hdr(&log->pg[*page], *off);
-		if (!rh)
-			return -EUCLEAN;
-		if (!steps++) {
-			total = ADVFS_R32(rh->clientWordCnt);
-			log->lsn = ADVFS_R32(rh->lsn.num);
-			log->before = rh->prevClientRec;
-		}
-		n = ADVFS_R32(rh->wordCnt) - T64_LOG_HDR_WORDS;
-		if (total > T64_LOG_MAX_REC || n > total - words)
-			return -EUCLEAN;
-		memcpy(log->rec + words * 4, rh + 1, n * 4);
-		words += n;
-		more = ADVFS_R32(rh->segment) & ADVFS_LOG_MORE_SEGS;
-
-		if (!t64_log_is_last(rh)) {
-			u32 next = ADVFS_R16(rh->nextRec.offset);
-
-			if (ADVFS_R16(rh->nextRec.page) != *page || next <= *off)
-				return -EUCLEAN;
-			*off = next;
-		} else if (*page == log->end) {
-			last = true;
-		} else {
-			*page = (*page + 1) % log->pages;
-			*off = 0;
-		}
-		if (!more || last) {
-			if (words == total &&
-			    total * 4 >= sizeof(struct t64_done))
-				log->bytes = total * 4;
-			else if (!last)
-				return -EUCLEAN;
-			return last;
-		}
-	}
-}
-
-/* The start of the recovery is in the last record of a page. 1: that record is
- * not complete, and log->end is now an earlier page. */
-static int t64_log_start(struct t64_log *log, u32 page, u32 *start, u32 *off,
-    u32 *lsn)
-{
-	const advfs_log_rec_hdr_t *rh;
-	const struct t64_done *done;
-	u32 at = 0;
-
-	for (;;) {
-		rh = t64_log_hdr(&log->pg[page], at);
-		if (!rh)
-			return -EUCLEAN;
-		if (t64_log_is_last(rh))
-			break;
-		at += ADVFS_R32(rh->wordCnt);
-	}
-	/* The first part of a record always has all of this */
-	if (ADVFS_R32(rh->segment) & ~ADVFS_LOG_MORE_SEGS) {
-		u32 first = ADVFS_R16(rh->firstSeg.page);
-		u32 seg_lsn = ADVFS_R32(rh->firstSeg.lsn.num);
-
-		if (first >= log->pages)
-			return -EUCLEAN;
-		rh = log->state[first] ? t64_log_hdr(&log->pg[first],
-		    ADVFS_R16(rh->firstSeg.offset)) : NULL;
-		if (!rh || ADVFS_R32(rh->lsn.num) != seg_lsn) {
-			/* The page is from an earlier round */
-			if (first == page)
-				return -EUCLEAN;
-			log->end = (first + log->pages - 1) % log->pages;
-			return log->state[log->end] ? 1 : -EUCLEAN;
-		}
-	}
-	if ((ADVFS_R32(rh->wordCnt) - T64_LOG_HDR_WORDS) * 4 < sizeof(*done))
-		return -EUCLEAN;
-	done = (const void *)(rh + 1);
-	*start = le16_to_cpu(done->redo_page);
-	*off = le16_to_cpu(done->redo_offset);
-	*lsn = le32_to_cpu(done->redo_lsn);
-	return *start < log->pages ? 0 : -EUCLEAN;
-}
-
-/* Go through the pages of the recovery. 1: log->end is now an earlier page */
-static int t64_log_check_range(struct t64_log *log)
-{
-	const advfs_log_rec_hdr_t *rh;
-	u32 i, page, n, off, first_lsn, lsn = 0;
-	int err = t64_log_start(log, log->end, &page, &off, &first_lsn);
-
-	if (err)
-		return err;
-	n = (log->end + log->pages - page) % log->pages + 1;
-	for (i = 0; i < n; i++, page = (page + 1) % log->pages) {
-		u32 l = ADVFS_R32(log->pg[page].hdr.thisPageLSN.num);
-
-		if (!log->state[page] || (i ? t64_lsn_gt(lsn, l) :
-		    t64_lsn_gt(first_lsn, l + T64_LOG_PAGE_LSNS))) {
-			log->end = (page + log->pages - 1) % log->pages;
-			return log->state[log->end] ? 1 : -EUCLEAN;
-		}
-		/* What is left of this one was on the disk before */
-		if (!(log->state[page] & T64_LP_COMPLETE) && i < n - 1) {
-			log->end = page;
-			return 1;
-		}
-		lsn = l;
-	}
-	page = (log->end + log->pages - n + 1) % log->pages;
-	rh = t64_log_hdr(&log->pg[page], off);
-	return rh && ADVFS_R32(rh->lsn.num) == first_lsn ? 0 : -EUCLEAN;
-}
-
-/* Pages can reach the disk in any order. So the log ends before the first one
- * that is missing. -ENODATA if there is nothing in it. */
-static int t64_log_find_end(struct t64_log *log)
-{
-	u32 i, lsn = 0;
-	bool used = false;
-	int err;
-
-	log->end = U32_MAX;
-	for (i = 0; i < log->pages; i++) {
-		u32 l = ADVFS_R32(log->pg[i].hdr.thisPageLSN.num);
-
-		if (l)
-			used = true;
-		if (log->state[i] && (log->end == U32_MAX ||
-		    t64_lsn_gt(l, lsn))) {
-			log->end = i;
-			lsn = l;
-		}
-	}
-	if (log->end == U32_MAX)
-		return used ? -EUCLEAN : -ENODATA;
-	/* The start of the recovery can be another one for another end */
-	for (i = 0; i < log->pages; i++) {
-		cond_resched();
-		if (fatal_signal_pending(current))
-			return -EINTR;
-		err = t64_log_check_range(log);
-		if (err <= 0)
-			return err;
-	}
-	return -EUCLEAN;
-}
-
-/* The copy of a page that begins at this block */
-static u8 *t64_log_page(struct t64_log *log, u32 vd, u32 blk)
-{
-	struct t64_vol *vol = t64_vol(log->sb, vd);
-	u8 *buf = xa_load(&vol->pages, blk);
-	int err;
-
-	if (buf)
-		return buf;
-	if (log->copies == T64_LOG_MAX_COPIES)
-		return ERR_PTR(-EFBIG);
-	buf = kvmalloc(ADVFS_PGSZ, GFP_KERNEL_ACCOUNT);
-	if (!buf)
-		return ERR_PTR(-ENOMEM);
-	err = t64_bdev_read(vol->bdev, (u64)blk * T64_BLK, buf, ADVFS_PGSZ);
-	if (!err)
-		err = xa_err(xa_store(&vol->pages, blk, buf, GFP_KERNEL));
-	if (err) {
-		kvfree(buf);
-		return ERR_PTR(err);
-	}
-	log->copies++;
-	return buf;
-}
-
-/* Read the map of a reserved file again */
-static int t64_log_remap(struct super_block *sb, u32 vd, u32 cell,
-    struct t64_map *map)
-{
-	struct t64_map new = {};
-	int err = t64_load_map(sb, true, vd, cell, &new);
-
-	if (!err) {
-		t64_map_free(map);
-		*map = new;
-	}
-	return err;
-}
-
-/* All that is needed to find the pages of the next pass */
-static int t64_log_remap_all(struct t64_log *log)
-{
-	struct super_block *sb = log->sb;
-	bool rbmt = T64_SB(sb)->version >= T64_RBMT_VERSION;
-	u32 vd, tag = -T64_SB(sb)->set_dir_tag;
-	int err = 0;
-
-	for (vd = 1; vd <= T64_MAX_VD && !err; vd++) {
-		struct t64_vol *vol = t64_vol(sb, vd);
-
-		if (!vol)
-			continue;
-		if (rbmt)
-			err = t64_log_remap(sb, vd, T64_CELL_BMT0, &vol->rbmt);
-		if (!err)
-			err = t64_log_remap(sb, vd, rbmt ? T64_CELL_BMT :
-			    T64_CELL_BMT0, &vol->bmt);
-		if (!err)
-			err = t64_log_remap(sb, vd, T64_CELL_SBM,
-			    log->sbm[vd]);
-	}
-	if (!err)
-		err = t64_log_remap(sb, tag / T64_RSVD_TAGS,
-		    tag % T64_RSVD_TAGS, &log->set_dir.map);
-	return err;
-}
-
-/* Where a page of a reserved file is */
-static int t64_log_find_rsvd(struct t64_log *log, u32 tag, u32 page, u32 *vd,
-    u32 *blk)
-{
-	struct super_block *sb = log->sb;
-	bool rbmt = T64_SB(sb)->version >= T64_RBMT_VERSION, perm, again = false;
-	u32 in = -tag / T64_RSVD_TAGS, cell = -tag % T64_RSVD_TAGS, count;
-	struct t64_vol *vol = t64_vol(sb, in);
-	struct t64_map *map;
-	int err;
-
-	if (cell == T64_CELL_SET_DIR) {
-		if (tag != T64_SB(sb)->set_dir_tag)
-			return -EUCLEAN;
-		map = &log->set_dir.map;
-	} else if (!vol) {
-		return -EUCLEAN;
-	} else if (cell == T64_CELL_BMT0) {
-		map = rbmt ? &vol->rbmt : &vol->bmt;
-	} else if (cell == T64_CELL_SBM) {
-		map = log->sbm[in];
-	} else if (rbmt && cell == T64_CELL_BMT) {
-		map = &vol->bmt;
-	} else {
-		return -EUCLEAN;
-	}
-	/* The record before can have added the page to the file */
-	while (!t64_map_lookup(map, page, vd, blk, &count, &perm)) {
-		if (again)
-			return -EUCLEAN;
-		again = true;
-		err = t64_log_remap(sb, in, cell, map);
-		if (err)
-			return err;
-	}
-	return 0;
-}
-
-/* Is it the mcell of this file, and are the pages of the file logged? */
-static int t64_log_check_file(struct super_block *sb, u32 set_tag, u32 tag,
-    u32 vd, u32 mcid)
-{
-	const struct t64_bf_attr *attr;
-	struct t64_mcell *mc = kmalloc(sizeof(*mc), GFP_KERNEL);
-	int err;
-
-	if (!mc)
-		return -ENOMEM;
-	err = t64_read_mcell(sb, false, vd, mcid, mc);
-	if (!err && (le32_to_cpu(mc->tag.num) != tag ||
-	    le32_to_cpu(mc->set_tag.num) != set_tag))
-		err = -EUCLEAN;
-	if (!err) {
-		attr = t64_find_in_chain(sb, false, vd, mcid, T64_BSR_ATTR,
-		    sizeof(*attr), NULL, mc);
-		err = PTR_ERR_OR_ZERO(attr);
-	}
-	if (!err && !t64_is_logged(attr))
-		err = -ENOENT;
-	kfree(mc);
-	return err;
-}
-
-/* The map of a file of a fileset, or of the tag directory of a fileset */
-static int t64_log_open(struct t64_log *log, u32 set_tag, u32 tag, u32 seq,
-    struct t64_file *file)
-{
-	struct super_block *sb = log->sb;
-	bool is_set = set_tag == T64_ROOT_SET;
-	u32 pages, vd, mcid;
-	int err;
-
-	if (is_set)
-		err = t64_tag_pages(sb, &log->set_dir, &pages);
-	else
-		/* It is one of the pages that the log changes */
-		err = t64_tag_pages(sb, &log->set, &pages);
-	if (!err)
-		err = t64_tag_lookup(sb, is_set ? &log->set_dir : &log->set,
-		    pages, tag, &seq, &vd, &mcid);
-	if (!err)
-		err = t64_log_check_file(sb, set_tag, tag, vd, mcid);
-	if (!err)
-		err = t64_load_map(sb, false, vd, mcid, &file->map);
-	return err;
-}
-
-static bool t64_log_fatal(int err)
-{
-	return err == -ENOMEM || err == -EINTR || err == -EIO;
-}
-
-/* Where a page of a file is. -ENOENT: the file or the page is gone, as some
- * later change has removed it. */
-static int t64_log_find_page(struct t64_log *log, const struct t64_redo *redo,
-    u32 *vd, u32 *blk)
-{
-	u32 set_tag = le32_to_cpu(redo->set_tag.num);
-	u32 set_seq = le32_to_cpu(redo->set_tag.seq);
-	u32 tag = le32_to_cpu(redo->tag.num), seq = le32_to_cpu(redo->tag.seq);
-	u32 count;
-	int err;
-
-	if ((s32)set_tag > 0 &&
-	    (log->set_tag != set_tag || log->set_seq != set_seq)) {
-		t64_file_free(&log->set);
-		log->set_tag = 0;
-		err = t64_log_open(log, T64_ROOT_SET, set_tag, set_seq,
-		    &log->set);
-		if (err)
-			return t64_log_fatal(err) ? err : -ENOENT;
-		log->set_tag = set_tag;
-		log->set_seq = set_seq;
-	} else if ((s32)set_tag <= 0 && set_tag != T64_ROOT_SET) {
-		return -ENOENT;
-	}
-	if (!log->file_ok || log->file_set != set_tag ||
-	    log->file_tag != tag || log->file_seq != seq) {
-		t64_file_free(&log->file);
-		log->file_ok = false;
-		err = t64_log_open(log, set_tag, tag, seq, &log->file);
-		if (err)
-			return t64_log_fatal(err) ? err : -ENOENT;
-		log->file_ok = true;
-		log->file_set = set_tag;
-		log->file_tag = tag;
-		log->file_seq = seq;
-	}
-	return t64_file_lookup(&log->file, le32_to_cpu(redo->page), vd, blk,
-	    &count) ? 0 : -ENOENT;
-}
-
-/* Apply the changes of a record that belong to this pass */
-static int t64_log_redo(struct t64_log *log, int pass)
-{
-	const struct t64_done *done = (const void *)log->rec;
-	u64 pos = sizeof(*done);
-
-	pos += ALIGN((u64)le32_to_cpu(done->undo_bytes), 4);
-	pos += ALIGN((u64)le32_to_cpu(done->root_done_bytes), 4);
-	pos += ALIGN((u64)le32_to_cpu(done->op_redo_bytes), 4);
-	if (pos > log->bytes)
-		return -EUCLEAN;
-	while (pos < log->bytes) {
-		const struct t64_redo *redo = (const void *)(log->rec + pos);
-		u32 left = log->bytes - pos, count, i, tag, vd, blk;
-		u8 *page = NULL;
-		int err;
-
-		if (left < sizeof(*redo))
-			return -EUCLEAN;
-		count = le32_to_cpu(redo->count);
-		if (count > (left - sizeof(*redo)) / sizeof(redo->x[0]))
-			return -EUCLEAN;
-		tag = le32_to_cpu(redo->tag.num);
-		if (!count) {
-			/* changes nothing */
-		} else if ((s32)tag < 0) {
-			if (pass == T64_PASS_RBMT ? done->pass == pass :
-			    pass == T64_PASS_META && done->pass != T64_PASS_RBMT) {
-				err = t64_log_find_rsvd(log, tag,
-				    le32_to_cpu(redo->page), &vd, &blk);
-				if (err)
-					return err;
-				page = t64_log_page(log, vd, blk);
-			}
-		} else if (pass == T64_PASS_DATA && done->pass == pass) {
-			err = t64_log_find_page(log, redo, &vd, &blk);
-			if (!err)
-				page = t64_log_page(log, vd, blk);
-			else if (err != -ENOENT)
-				return err;
-		}
-		if (IS_ERR(page))
-			return PTR_ERR(page);
-
-		pos += struct_size(redo, x, count);
-		for (i = 0; i < count; i++) {
-			u32 off = le32_to_cpu(redo->x[i].off);
-			u32 len = le32_to_cpu(redo->x[i].len);
-
-			/* With the same alignment as in the page */
-			pos += off & 3;
-			if (off > ADVFS_PGSZ || len > ADVFS_PGSZ - off ||
-			    pos + len > log->bytes)
-				return -EUCLEAN;
-			if (page)
-				memcpy(page + off, log->rec + pos, len);
-			pos = ALIGN(pos + len, 4);
-		}
-	}
-	return 0;
-}
-
-/* Note which trees have their root */
-static int t64_log_track(struct t64_log *log, u32 page, u32 off)
-{
-	const struct t64_done *done = (const void *)log->rec;
-	u32 id = le32_to_cpu(done->id), i;
-
-	for (i = 0; i < log->incomplete && log->open[i].id != id; i++)
-		;
-	if (!done->level) {
-		if (i < log->incomplete)
-			log->open[i] = log->open[--log->incomplete];
-		return 0;
-	}
-	if (i == T64_LOG_MAX_OPEN)
-		return -EUCLEAN;
-	if (i == log->incomplete)
-		log->incomplete++;
-	log->open[i] = (struct t64_tree){ id, log->lsn, page, off };
-	return 0;
-}
-
-/* Go back from the last record of a tree without a root, as the undo does */
-static int t64_log_undo(struct t64_log *log, const struct t64_tree *tree,
-    u32 start, u32 start_lsn)
-{
-	const struct t64_done *done = (const void *)log->rec;
-	u32 page = tree->page, off = tree->off, lsn = tree->lsn;
-	/* The links of a damaged log can go round in a circle */
-	u32 steps = log->pages * (ADVFS_PGSZ / sizeof(*done));
-	int err;
-
-	for (;;) {
-		if (!steps--)
-			return -EUCLEAN;
-		cond_resched();
-		if (fatal_signal_pending(current))
-			return -EINTR;
-		if (page >= log->pages || (page + log->pages - start) %
-		    log->pages > (log->end + log->pages - start) % log->pages)
-			return -EUCLEAN;
-		err = t64_log_read(log, &page, &off);
-		if (err < 0)
-			return err;
-		if (!log->bytes || log->lsn != lsn ||
-		    le32_to_cpu(done->id) != tree->id)
-			return -EUCLEAN;
-		/* What comes after a root cannot be undone with it. A level
-		 * below 0 is an undo from before the crash. */
-		if (!done->level)
-			return 0;
-		if (done->level > 0 && done->undo_bytes) {
-			err = xa_err(xa_store(&log->undone, lsn, xa_mk_value(1),
-			    GFP_KERNEL));
-			if (err)
-				return err;
-		}
-		lsn = ADVFS_R32(log->before.lsn.num);
-		if (!lsn || t64_lsn_gt(start_lsn, lsn))
-			return 0;
-		if (!t64_lsn_gt(log->lsn, lsn))
-			return -EUCLEAN;
-		page = ADVFS_R16(log->before.page);
-		off = ADVFS_R16(log->before.offset);
-	}
-}
-
-static int t64_log_pass(struct t64_log *log, int pass)
-{
-	const struct t64_done *done = (const void *)log->rec;
-	u32 page, off, lsn, start, i, wraps = 0;
-	int last, err;
-
-	err = t64_log_start(log, log->end, &page, &off, &lsn);
-	if (err)
-		return err < 0 ? err : -EUCLEAN;
-	start = page;
-	do {
-		u32 before = page, before_off = off;
-
-		cond_resched();
-		if (fatal_signal_pending(current))
-			return -EINTR;
-		last = t64_log_read(log, &page, &off);
-		if (last < 0)
-			return last;
-		if (!last && page != before && page == start && wraps++)
-			return -EUCLEAN;
-		if (!log->bytes)
-			break;		/* the end of it is missing */
-		if (le32_to_cpu(done->type) != 1 || memcmp(done->domain_id,
-		    T64_SB(log->sb)->domain_id, sizeof(done->domain_id)))
-			return -EUCLEAN;
-		if (pass == T64_PASS_FIND)
-			err = t64_log_track(log, before, before_off);
-		else if (!xa_load(&log->undone, log->lsn))
-			err = t64_log_redo(log, pass);
-		if (err)
-			return err;
-	} while (!last);
-	if (pass != T64_PASS_FIND)
-		return 0;
-	for (i = 0; i < log->incomplete && !err; i++)
-		err = t64_log_undo(log, &log->open[i], start, lsn);
-	return err;
-}
-
-static int t64_log_load(struct t64_log *log)
-{
-	struct super_block *sb = log->sb;
-	struct t64_file file = {};
-	u32 tag = -T64_SB(sb)->log_tag, i, n;
-	int err;
-
-	if ((s32)T64_SB(sb)->log_tag >= 0)
-		return -EUCLEAN;
-	err = t64_load_map(sb, true, tag / T64_RSVD_TAGS, tag % T64_RSVD_TAGS,
-	    &file.map);
-	if (err)
-		return err;
-	err = -EUCLEAN;
-	if (!file.map.pages || file.map.pages > T64_LOG_MAX_PAGES)
-		goto out;
-	n = file.map.pages;
-	err = -ENOMEM;
-	log->pg = kvmalloc_array(n, sizeof(*log->pg), GFP_KERNEL);
-	log->state = kvzalloc(n, GFP_KERNEL);
-	log->rec = kvmalloc(T64_LOG_MAX_REC * 4, GFP_KERNEL);
-	if (!log->pg || !log->state || !log->rec)
-		goto out;
-	log->pages = n;
-	for (i = 0; i < n; i++) {
-		err = fatal_signal_pending(current) ? -EINTR :
-		    t64_meta_read(sb, &file, (u64)i * ADVFS_PGSZ, &log->pg[i],
-		    ADVFS_PGSZ);
-		if (err)
-			goto out;
-		log->state[i] = t64_log_fix_page(&log->pg[i]);
-		cond_resched();
-	}
-out:
-	t64_file_free(&file);
-	return err;
-}
-
-static int t64_replay(struct super_block *sb)
-{
-	struct t64_sb *ts = T64_SB(sb);
-	struct t64_log *log = kvzalloc(sizeof(*log), GFP_KERNEL);
-	u32 vd;
-	int err = -ENOMEM;
-
-	if (!log)
-		return -ENOMEM;
-	log->sb = sb;
-	xa_init(&log->undone);
-	for (vd = 1; vd <= T64_MAX_VD; vd++) {
-		if (!ts->vol[vd])
-			continue;
-		log->sbm[vd] = kzalloc(sizeof(*log->sbm[vd]), GFP_KERNEL);
-		if (!log->sbm[vd])
-			goto out;
-	}
-	err = -EUCLEAN;
-	if ((s32)ts->set_dir_tag >= 0 ||
-	    !t64_vol(sb, -ts->set_dir_tag / T64_RSVD_TAGS))
-		goto out;
-	err = t64_log_load(log);
-	if (!err)
-		err = t64_log_find_end(log);
-	if (err) {
-		if (err == -ENODATA)
-			err = 0;	/* nothing was ever written to it */
-		goto out;
-	}
-	err = t64_log_pass(log, T64_PASS_FIND);
-	if (err)
-		goto out;
-
-	err = t64_log_remap_all(log);
-	if (!err && ts->version >= T64_RBMT_VERSION) {
-		err = t64_log_pass(log, T64_PASS_RBMT);
-		if (!err)
-			err = t64_log_remap_all(log);
-	}
-	if (!err)
-		err = t64_log_pass(log, T64_PASS_META);
-	if (!err)
-		err = t64_log_remap_all(log);
-	if (!err)
-		err = t64_log_pass(log, T64_PASS_DATA);
-	if (err)
-		goto out;
-	ts->replayed = log->copies;
-	advfs_info(sb, "log replayed in memory: %u pages changed\n",
-	    log->copies);
-	if (log->incomplete)
-		advfs_warn(sb, "%u changes were not finished, files that were changed last can be missing or incomplete\n",
-		    log->incomplete);
-out:
-	for (vd = 1; vd <= T64_MAX_VD; vd++) {
-		if (log->sbm[vd])
-			t64_map_free(log->sbm[vd]);
-		kfree(log->sbm[vd]);
-	}
-	t64_file_free(&log->set_dir);
-	t64_file_free(&log->set);
-	t64_file_free(&log->file);
-	xa_destroy(&log->undone);
-	kvfree(log->pg);
-	kvfree(log->state);
-	kvfree(log->rec);
-	kvfree(log);
 	return err;
 }
 
@@ -3105,7 +1897,9 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
 	    (loff_t)U32_MAX * ADVFS_PGSZ);
 
-	err = t64_add_volume(sb, sb->s_bdev, NULL);
+	err = t64_bufs_init(sb, &ts->bufs);
+	if (!err)
+		err = t64_add_volume(sb, sb->s_bdev, NULL);
 	if (!err && opts->volume_paths) {
 		ts->volume_paths = kstrdup(opts->volume_paths, GFP_KERNEL);
 		err = ts->volume_paths ?
@@ -3216,11 +2010,10 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 void advfs_tru64_kill_sb(struct super_block *sb)
 {
 	struct t64_sb *ts = T64_SB(sb);
-	unsigned long blk;
-	void *page;
 	u32 i;
 
 	kill_block_super(sb);
+	t64_bufs_exit(&ts->bufs);
 	for (i = 0; i < ts->set_count; i++) {
 		t64_file_free(&ts->sets[i].tagdir);
 		t64_file_free(&ts->sets[i].frags);
@@ -3236,9 +2029,7 @@ void advfs_tru64_kill_sb(struct super_block *sb)
 			continue;
 		t64_map_free(&vol->rbmt);
 		t64_map_free(&vol->bmt);
-		xa_for_each(&vol->pages, blk, page)
-			kvfree(page);
-		xa_destroy(&vol->pages);
+		t64_vol_free_bufs(vol);
 		if (vol->file)
 			advfs_close_volume(sb, vol->file);
 		kfree(vol);
