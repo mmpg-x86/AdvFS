@@ -6,9 +6,14 @@ looks at volumes that our code wrote. It shares no code with us, so it finds
 what a wrong idea of the format hides from our own checkers.
 
     make get                            # loads HP's source, 2 MB, once
-    make check                          # the volumes of tests/tru64-image, and
-                                        # what advfsdb metadump makes of them
+    make check                          # the volumes of tests/tru64-image,
+                                        # what advfsdb metadump makes of them,
+                                        # and new volumes of mkfs_advfs -T
     make judge VOLUMES="1.img 2.img"    # all volumes of one domain
+
+The new volumes have 8 MiB, 64 MiB, 3 GiB with a log of 64 MiB, and 2047 GiB.
+`recover` must find nothing to replay on them.  The largest one is not tried
+with `recover`, which keeps a volume in memory.
 
 It runs with `-n`, which writes nothing to the volumes. The files of volumes
 have to end in `.img`. `judge.sh` prints what fixfdmn finds, and its exit status
