@@ -774,8 +774,10 @@ class Domain:
         end = struct.pack('<2HI', 0xffff, 0xffff, 0)
 
         def addr(i):
-            return struct.pack('<2HI', *recs[i][:3])
+            page, off, lsn = recs[i][:3]
+            return struct.pack('<2HI', page % self.log_pages, off, lsn)
 
+        assert page - recs[first_active][0] < self.log_pages
         pages = {}
         for i, r in enumerate(recs):
             pages.setdefault(r[0], []).append(i)
@@ -802,7 +804,8 @@ class Domain:
                 pg[PG - 72 + (b - 1) * 4:PG - 72 + b * 4] = \
                     pg[b * BLK:b * BLK + 4]
                 struct.pack_into('<I', pg, b * BLK, lsn)
-            o = (self.log_blk + p * PGBLKS) * BLK
+            # A full log goes on at its first page
+            o = (self.log_blk + p % self.log_pages * PGBLKS) * BLK
             vol.mm[o:o + PG] = pg
 
     # -- the end ------------------------------------------------------
