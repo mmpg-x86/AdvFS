@@ -569,11 +569,12 @@ class TagDir:
 
 class Domain:
     def __init__(self, paths, nblks, version=4, prealloc=1, log_pages=512,
-                 frag_version=1,
+                 frag_version=1, no_frags=False,
                  id_=(0x3ad3c1f0, 0x000a5f3c), mount=(0x3ad4e2b0, 0x4c1d8),
                  now=0x3ad3c200, bmt_xtnt_pgs=128):
         self.version = version
         self.frag_version = frag_version
+        self.no_frags = no_frags
         self.cluster = 16 if version >= 4 else 2
         self.id = id_
         self.mount = mount
@@ -1003,7 +1004,9 @@ class FileSet:
         d += struct.pack('<2I', *self.next_clone)
         d += struct.pack('<2I', *(self.orig.tag if self.orig else (0, 0)))
         d += bytes(8)
-        d += struct.pack('<2H9I', 1, 0, self.clone_id, self.clone_cnt,
+        # BFS_ODS_VALID, BFS_OD_NOFRAG
+        d += struct.pack('<2H9I', 1, 2 if self.dom.no_frags else 0,
+                         self.clone_id, self.clone_cnt,
                          self.num_clones, 0x4000 + self.tag[0],
                          self.free_frag_grps, 0, 0, SET_GID, 0o744)
         d += self.name.encode().ljust(32, b'\0')
