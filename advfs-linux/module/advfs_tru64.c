@@ -2050,8 +2050,6 @@ int __init advfs_tru64_init(void)
 	BUILD_BUG_ON(sizeof(struct t64_dmn_mattr) != 48);
 	BUILD_BUG_ON(sizeof(struct t64_bfs_attr) != 136);
 	BUILD_BUG_ON(sizeof(struct t64_stat) != 88);
-	BUILD_BUG_ON(sizeof(struct t64_done) != 44);
-	BUILD_BUG_ON(sizeof(struct t64_redo) != 24);
 	BUILD_BUG_ON(T64_TAGS_PG != 1022);
 
 	t64_inode_cache = kmem_cache_create("advfs_tru64_inode",

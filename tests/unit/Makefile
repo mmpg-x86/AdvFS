@@ -21,7 +21,8 @@ TESTS             = test_ods test_mkfs test_advfsdb_nav test_validate \
                     test_replay test_layout test_corrupt \
                     test_lib test_regress_001 test_bmtr_fs_stat test_dom \
                     test_check test_salvage test_fsck test_jrnl \
-                    test_vrestore test_metadump test_compare test_units
+                    test_vrestore test_metadump test_compare test_units \
+                    test_t64_log
 
 .PHONY: check clean all fixtures
 
@@ -124,6 +125,9 @@ eio_preload.so: eio_preload.c
 
 test_units: test_units.c units_vectors.h ../../include/advfs/advfs_units.h
 	$(CC) $(CFLAGS) -o $@ test_units.c
+
+test_t64_log: test_t64_log.c $(LIBA)
+	$(CC) $(CFLAGS) -o $@ test_t64_log.c $(LIBA)
 
 test_check: test_check.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_check.c $(LIBU) $(LIBA)
