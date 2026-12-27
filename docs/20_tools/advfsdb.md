@@ -14,6 +14,10 @@ advfsdb [-r] [-V volume]... [-v index] [--rw] <volume> <command> [args]
 `advfsdb` runs one command and exits.  It shows what is on the volumes of a
 domain, down to single records.  Without `--rw` nothing is written.
 
+Of a volume made by Tru64 UNIX, `advfsdb` can only
+[copy the metadata](#volumes-made-by-tru64-unix).  `metadump` is the only
+command for such a volume.
+
 ## Options
 
 Options come before the volume.
@@ -479,6 +483,77 @@ $ tar -cSzf x.tar.gz x.meta
 For this example the archive has 10 KiB, for an image of 64 MiB.  `tar -xzf`
 unpacks it as a sparse file again.  Say which tools made the image and whether
 `-n` was used.
+
+### Volumes made by Tru64 UNIX
+
+`metadump` also takes volumes of the on-disk versions 2, 3 and 4 of Tru64 UNIX.
+It is the only command of `advfsdb` that does.  The other commands, and
+`metadump` with `--rw`, refuse such a volume and exit with 2.  `-r` is refused
+with `only Tru64 UNIX can replay the log of this volume`, also with exit status
+2.  The volumes are only read.
+
+```
+$ advfsdb old.img metadump old.meta
+old.meta: volume 1, 525 of 8192 pages
+Names are scrambled, but their lengths, dots, sizes, times and owners are as they were.
+
+$ fsck_advfs -S saved old.meta
+Fileset 1, to ERKBD:
+Set-id bits or capabilities of 1 files were left out.
+10 files copied, 0 problems
+```
+
+Give all volumes of the domain, with `-V` for those after the first one.  What
+is said under [The images](#the-images) holds, too.  `525 of 8192 pages` counts
+pages of 8 KB.  Block numbers in messages count blocks of 512 bytes.
+
+`fsck_advfs -S` reads the images.  It gives the same tree as for the volumes,
+but the files have only zeros.  Without `-n` the names are scrambled.
+
+An image has:
+
+- the magic number of the superblock, and nothing else of the first 16 KB,
+- the RBMT, the BMT, the storage bitmap and the tag directories,
+- the directories and the targets of symbolic links,
+- the headers of the frag groups.
+
+It has nothing of regular files, frags or free space.  Pages that a tag
+directory or a directory has set aside but never used are not copied either.
+
+A long link target is copied only if it fills one page as described
+[above](#what-is-in-an-image), with mode 0777.  A target in a frag is not
+copied.  Both count as pages that are left out, and the exit status is 1.
+Other pages that do not look like what they should be are left out too.  The
+message is `<n> pages of metadata do not look like that, and are left out.`
+The storage bitmap is treated as [above](#a-damaged-volume).
+
+Without `-n`:
+
+- Names are scrambled as [above](#names), also the names of filesets and those
+  in property lists.  Values are zeros.
+- The image has an empty log.
+- The indexes of directories (version 4) are zeros, because they have hashes of
+  names.  HP's `fixfdmn` reports the indexes of such an image.
+
+With `-n`, names, log and indexes are as they are on the volume.
+
+The log is not replayed.  Only Tru64 UNIX can do that.  If a volume was not
+unmounted, `metadump` says so and exits with 1.  Without `-n` the image then
+lacks what is only in the log.
+
+Frag groups of the versions before 3 lose their lists of free frags, because
+these are in the frags.
+
+Problems that are found while the domain is read are printed first, with the
+same messages as [`fsck_advfs -S`](fsck_advfs.md#volumes-of-tru64-unix).  The
+exit status is then 1, and the images are still written.  For example:
+
+```
+The domain has 2 volumes, but only 1 were given.
+```
+
+If no fileset can be found in the domain, `metadump` says `there is no fileset
+in the domain`, writes no image and exits with 1.
 
 ## Changing a volume
 
