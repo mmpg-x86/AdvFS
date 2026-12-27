@@ -1,0 +1,5 @@
+# HP source, and what is built from it
+/advfs_tru64_src_v1.tar.gz
+/src/
+/build/
+/fixfdmn
