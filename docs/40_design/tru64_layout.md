@@ -51,8 +51,12 @@ the project's test runs.
   it reports 43, 65 and 59 percent. So its "no" is evidence, and its "yes"
   alone is not a proof.
 - HP's recovery code replays logs that the test generator wrote, and every byte
-  is compared. It has not yet been run on records that `lib/advfs` wrote. Those
-  have a unit test of their own, which reads them the way Tru64 does.
+  is compared. This test is on main.
+- HP's recovery code also replayed records that the writer in `lib/advfs` made,
+  for versions 3 and 4, also with pages missing or torn, and every byte was as
+  expected. That was a test by hand during review. It is not on main yet as an
+  automated test, and it used the library, not the module. On main the
+  library's records have a unit test, which reads them the way Tru64 does.
 
 ### By the public volumes
 

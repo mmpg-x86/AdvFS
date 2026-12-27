@@ -111,7 +111,10 @@ volumes are in Tru64 layouts.
 | One changed byte, 120 tries on each of three volumes | 43, 65 and 59 percent reported |
 
 HP's log recovery replays generated logs of versions 3 and 4, and every byte is
-compared. It has not been run on a log that the project's writer made.
+compared. In a test by hand during review it also replayed records that the
+writer in `lib/advfs` made, for versions 3 and 4, also with pages missing or
+torn, with every byte as expected. That test is not on main yet, and it used
+the library, not the module.
 
 ## Honest gaps
 
