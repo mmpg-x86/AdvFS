@@ -40,7 +40,7 @@ SAN_FLAGS_ASAN = -fsanitize=address,undefined -fno-sanitize-recover=all -g -O1
 # Build B: LSan only — catches memory/fd leaks (incompatible with ASan)
 SAN_FLAGS_LSAN = -fsanitize=leak -fno-sanitize-recover=all -g -O1
 
-.PHONY: all all-gcc all-clang san-asan san-lsan test fuzz tru64 lint clean vm-build vm-test check-headers qa dashboard hooks sashiko
+.PHONY: all all-gcc all-clang san-asan san-lsan test fuzz tru64 tru64-judge lint clean vm-build vm-test check-headers qa dashboard hooks sashiko
 
 all:
 	@for d in $(SUBDIRS); do $(MAKE) -C $$d CC=$(CC) CFLAGS="$(CFLAGS)" || exit 1; done
@@ -66,6 +66,11 @@ fuzz: all
 # Images in the layout of Tru64 UNIX, needs python3
 tru64:
 	$(MAKE) -C tests/tru64-image check
+
+# The same images for HP's fixfdmn.  Its source needs the network once.
+tru64-judge:
+	$(MAKE) -C tests/hp-tools get
+	$(MAKE) -C tests/hp-tools check
 
 check-headers:
 	@echo "Checking headers compile standalone..."

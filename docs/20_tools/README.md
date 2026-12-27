@@ -182,6 +182,14 @@ with the address and undefined behaviour sanitizers for this.  `SEED` is the
 seed of the first run with damage (default 1) and `RUNS` their number (default
 200).  See [NOTES.md](../../tests/tru64-image/NOTES.md).
 
+```
+$ make tru64-judge
+```
+
+This gives the same volumes to HP's own `fixfdmn -n`, built for Linux.  The
+first run loads HP's source, 2 MB, from SourceForge.  See
+[tests/hp-tools/README.md](../../tests/hp-tools/README.md).
+
 ### Random damage
 
 ```
