@@ -30,6 +30,9 @@
 #define T64_CELL_SET_DIR	2	/* tag directory of the filesets */
 #define T64_CELL_BMT		4	/* version 4 only */
 
+#define T64_MCELL_OFF(mcid)	(sizeof(struct t64_bmt_page_hdr) + \
+				 ((mcid) & 31) * sizeof(struct t64_mcell))
+
 /* Record types */
 #define T64_BSR_NIL		0
 #define T64_BSR_XTNTS		1
@@ -250,6 +253,11 @@ struct t64_dir_end {			/* at the end of each page */
 /* In memory                                                          */
 /* ------------------------------------------------------------------ */
 
+/* Where an mcell is */
+struct t64_mcell_at {
+	u32 vd, mcid;
+};
+
 struct t64_ext {
 	u32 page;
 	u32 blk;			/* T64_XTNT_TERM, T64_PERM_HOLE: none */
@@ -387,7 +395,12 @@ bool t64_file_lookup(const struct t64_file *file, u32 page, u32 *vd,
     u32 *blk, u32 *count);
 int t64_meta_read(struct super_block *sb, const struct t64_file *file,
     u64 pos, void *buf, size_t len);
+int t64_mcell_blk(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
+    u32 *blk);
 int t64_read_mcell(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
+    struct t64_mcell *mc);
+const void *t64_find_rec_at(struct super_block *sb, bool rsvd,
+    struct t64_mcell_at *at, u8 type, size_t min, size_t *len,
     struct t64_mcell *mc);
 const void *t64_find_in_chain(struct super_block *sb, bool rsvd, u32 vd,
     u32 mcid, u8 type, size_t min, size_t *len, struct t64_mcell *mc);

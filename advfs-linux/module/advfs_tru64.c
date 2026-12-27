@@ -248,27 +248,36 @@ int t64_meta_read(struct super_block *sb, const struct t64_file *file,
 /* ------------------------------------------------------------------ */
 
 /*
- * @rsvd: an mcell of a reserved file. In version 4 these are in the RBMT.
- * Page 0 has a fixed place, and what it says leads to the others.
+ * The page with an mcell. @rsvd: that of a reserved file. In version 4 these are
+ * in the RBMT. Page 0 has a fixed place, and what it says leads to the others.
  */
-int t64_read_mcell(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
-    struct t64_mcell *mc)
+int t64_mcell_blk(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
+    u32 *blk)
 {
-	struct t64_vol *vol = t64_vol(sb, vd);
-	u32 page = mcid >> 5, cell = mcid & 31;
-	u32 blk = MSFS_RESERVED_BLKS, count, evd;
+	const struct t64_vol *vol = t64_vol(sb, vd);
+	u32 page = mcid >> 5, count, evd;
 	bool rbmt = rsvd && T64_SB(sb)->version >= T64_RBMT_VERSION;
 	bool perm;
 
-	if (!vol || cell >= T64_MCELLS)
+	if (!vol || (mcid & 31) >= T64_MCELLS)
 		return -EUCLEAN;
+	*blk = MSFS_RESERVED_BLKS;
 	if (page || (!rsvd && T64_SB(sb)->version >= T64_RBMT_VERSION)) {
 		if (!t64_map_lookup(rbmt ? &vol->rbmt : &vol->bmt, page, &evd,
-		    &blk, &count, &perm))
+		    blk, &count, &perm))
 			return -EUCLEAN;
 	}
-	return t64_page_read(vol, blk, sizeof(struct t64_bmt_page_hdr) +
-	    cell * sizeof(*mc), mc, sizeof(*mc));
+	return 0;
+}
+
+int t64_read_mcell(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
+    struct t64_mcell *mc)
+{
+	u32 blk;
+	int err = t64_mcell_blk(sb, rsvd, vd, mcid, &blk);
+
+	return err ? err : t64_page_read(t64_vol(sb, vd), blk,
+	    T64_MCELL_OFF(mcid), mc, sizeof(*mc));
 }
 
 static const void *t64_find_rec(const struct t64_mcell *mc, u8 type,
@@ -295,16 +304,18 @@ static const void *t64_find_rec(const struct t64_mcell *mc, u8 type,
 	return NULL;
 }
 
-/* Look for a record in the mcells of a file. -ENODATA if it has none. */
-const void *t64_find_in_chain(struct super_block *sb, bool rsvd, u32 vd,
-    u32 mcid, u8 type, size_t min, size_t *len, struct t64_mcell *mc)
+/* Look for a record in the mcells of a file, from @at on. That is the one with the
+ * record then. -ENODATA if there is none. */
+const void *t64_find_rec_at(struct super_block *sb, bool rsvd,
+    struct t64_mcell_at *at, u8 type, size_t min, size_t *len,
+    struct t64_mcell *mc)
 {
 	u32 tag = 0;
 	u32 n;
 
-	for (n = 0; vd && n < T64_MAX_CHAIN; n++) {
+	for (n = 0; at->vd && n < T64_MAX_CHAIN; n++) {
 		const void *rec;
-		int err = t64_read_mcell(sb, rsvd, vd, mcid, mc);
+		int err = t64_read_mcell(sb, rsvd, at->vd, at->mcid, mc);
 
 		if (err)
 			return ERR_PTR(err);
@@ -316,12 +327,22 @@ const void *t64_find_in_chain(struct super_block *sb, bool rsvd, u32 vd,
 		if (rec)
 			return rec;
 		cond_resched();
-		if (fatal_signal_pending(current))
+		/* A transaction goes on, nobody could begin it again */
+		if (READ_ONCE(T64_SB(sb)->bufs.writer) != current &&
+		    fatal_signal_pending(current))
 			return ERR_PTR(-EINTR);
-		vd = le16_to_cpu(mc->next_vd);
-		mcid = le32_to_cpu(mc->next_mcid);
+		at->vd = le16_to_cpu(mc->next_vd);
+		at->mcid = le32_to_cpu(mc->next_mcid);
 	}
-	return ERR_PTR(vd ? -EUCLEAN : -ENODATA);
+	return ERR_PTR(at->vd ? -EUCLEAN : -ENODATA);
+}
+
+const void *t64_find_in_chain(struct super_block *sb, bool rsvd, u32 vd,
+    u32 mcid, u8 type, size_t min, size_t *len, struct t64_mcell *mc)
+{
+	struct t64_mcell_at at = { .vd = vd, .mcid = mcid };
+
+	return t64_find_rec_at(sb, rsvd, &at, type, min, len, mc);
 }
 
 /*
@@ -374,7 +395,10 @@ int t64_load_map(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
 	if (type == T64_XMT_APPEND &&
 	    (rsvd || T64_SB(sb)->version >= T64_RBMT_VERSION)) {
 		xcnt = le16_to_cpu(xr->xcnt);
-		if (xcnt > ARRAY_SIZE(xr->x))
+		/* The record of the boot blocks has room for more than two */
+		if (xcnt > ARRAY_SIZE(xr->x) &&
+		    !t64_find_rec(mc, T64_BSR_XTNTS, offsetof(struct t64_xtnts,
+		    x) + xcnt * sizeof(xr->x[0]), NULL))
 			goto out;
 		s = t64_map_add_stripe(map);
 		if (!s) {
