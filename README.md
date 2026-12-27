@@ -34,8 +34,12 @@ them build on a single, validated description of the on-disk format.
   them. Format version 5, the project's own, is paused as a backup option. A
   NetBSD kernel module in [`advfs-bsd/module/`](advfs-bsd/module/), built on the
   same shared format code, stays a goal and is planned after Linux is ready for
-  upstream. See the [roadmap](docs/40_design/linux_production_roadmap.md) and
-  the [requirements for the format versions](docs/40_design/format_requirements.md).
+  upstream. Development is paused for now. See the
+  [roadmap](docs/40_design/linux_production_roadmap.md), the
+  [requirements for the format versions](docs/40_design/format_requirements.md),
+  the notes on [Tru64 volumes](docs/40_design/tru64_layout.md) and on
+  [format version 5](docs/40_design/format_v5.md), and the
+  [test results](docs/50_validation/results.md).
 
 ## Repository layout
 

@@ -1,5 +1,9 @@
 # Fileset clones
 
+This file describes clones as the format of Tru64 has them. Writing to Tru64
+volumes with clones is piece 10 of the [roadmap](linux_production_roadmap.md).
+The snapshot design of version 5 is summarised in [format_v5.md](format_v5.md).
+
 Status: design, not implemented. Clones need format version 5, which is planned
 and not implemented either, see [Compatibility](#compatibility).
 
