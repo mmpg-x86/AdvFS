@@ -34,7 +34,6 @@
 
 #define T64_LOG_WORDS		ADVFS_DATA_WORDS_PG
 #define T64_LOG_HDR_WORDS	ADVFS_LOG_REC_HDR_WORDS
-#define T64_LOG_MAX_PAGES	8192
 #define T64_LOG_MAX_REC		65536	/* words */
 /* Changed pages in memory. A real log changes far fewer. */
 #define T64_LOG_MAX_PINNED	65536
@@ -59,6 +58,7 @@ struct t64_log {
 	u32 bytes;
 	u32 pinned;
 	u32 lsn;			/* of the current record */
+	struct t64_log_end *found;
 	advfs_log_rec_addr_t before;	/* of the same tree, the one that undo
 					 * goes on with */
 	/* Trees without their root so far, and their last record */
@@ -307,24 +307,25 @@ static int t64_log_check_range(struct t64_log *log)
  * that is missing. -ENODATA if there is nothing in it. */
 static int t64_log_find_end(struct t64_log *log)
 {
-	u32 i, lsn = 0;
-	bool used = false;
+	u32 i, lsn = 0, used = 0;
 	int err;
 
 	log->end = U32_MAX;
 	for (i = 0; i < log->pages; i++) {
 		u32 l = ADVFS_R32(log->pg[i].hdr.thisPageLSN.num);
 
-		if (l)
-			used = true;
+		used += l != 0;
 		if (log->state[i] && (log->end == U32_MAX ||
 		    advfs_t64_lsn_gt(l, lsn))) {
 			log->end = i;
 			lsn = l;
 		}
 	}
+	log->found->lsn = lsn;
+	/* Nothing has happened before the very first record is complete */
 	if (log->end == U32_MAX)
-		return used ? -EUCLEAN : -ENODATA;
+		return used > 1 || (used && !log->pg[0].hdr.thisPageLSN.num) ?
+		    -EUCLEAN : -ENODATA;
 	/* The start of the recovery can be another one for another end */
 	for (i = 0; i < log->pages; i++) {
 		cond_resched();
@@ -681,6 +682,9 @@ static int t64_log_pass(struct t64_log *log, int pass)
 		if (ADVFS_R32(done->type) != ADVFS_T64_LOG_DONE || memcmp(&done->dmn,
 		    T64_SB(log->sb)->domain_id, sizeof(done->dmn)))
 			return -EUCLEAN;
+		log->found->last.page = ADVFS_W16(before);
+		log->found->last.offset = ADVFS_W16(before_off);
+		log->found->last.lsn.num = ADVFS_W32(log->lsn);
 		if (pass == T64_PASS_FIND)
 			err = t64_log_track(log, before, before_off);
 		else if (!xa_load(&log->undone, log->lsn))
@@ -744,7 +748,8 @@ out:
 	return err;
 }
 
-int t64_replay(struct super_block *sb)
+/* The changes of the log are in memory then. @end is for t64_jnl_start(). */
+int t64_replay(struct super_block *sb, struct t64_log_end *end)
 {
 	struct t64_sb *ts = T64_SB(sb);
 	struct t64_log *log = kvzalloc(sizeof(*log), GFP_KERNEL);
@@ -754,6 +759,8 @@ int t64_replay(struct super_block *sb)
 	if (!log)
 		return -ENOMEM;
 	log->sb = sb;
+	log->found = end;
+	memset(end, 0, sizeof(*end));
 	xa_init(&log->undone);
 	for (vd = 1; vd <= T64_MAX_VD; vd++) {
 		if (!ts->vol[vd])
@@ -792,6 +799,7 @@ int t64_replay(struct super_block *sb)
 		err = t64_log_pass(log, T64_PASS_DATA);
 	if (err)
 		goto out;
+	end->page = log->end;
 	ts->replayed = log->pinned;
 	advfs_info(sb, "log replayed in memory: %u pages changed\n",
 	    log->pinned);
