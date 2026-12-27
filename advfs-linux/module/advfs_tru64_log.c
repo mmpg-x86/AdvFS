@@ -39,8 +39,6 @@
 #define T64_LOG_MAX_PINNED	65536
 /* Changes at the same time. Tru64 has 100 slots for them. */
 #define T64_LOG_MAX_OPEN	100
-/* The fileset of the tag directories of all filesets */
-#define T64_ROOT_SET		((u32)-2)
 /* The most records in a page, each of them takes a number and a half bit */
 #define T64_LOG_PAGE_LSNS	(2 * (T64_LOG_WORDS / \
 				 (T64_LOG_HDR_WORDS + sizeof(advfs_t64_done_t) / 4)))
@@ -66,6 +64,7 @@ struct t64_log {
 		u32 id;
 		u32 lsn;
 		u32 page, off;
+		bool undo;
 	} open[T64_LOG_MAX_OPEN];
 	u32 incomplete;
 	struct xarray undone;		/* LSNs of records not to apply */
@@ -590,7 +589,11 @@ static int t64_log_redo(struct t64_log *log, int pass)
 	return 0;
 }
 
-/* Note which trees have their root */
+/*
+ * Note which trees have their root. That can have work to do that begins after
+ * it, such as to make a new file valid. The last root, when all of that is done,
+ * is not a member of anything.
+ */
 static int t64_log_track(struct t64_log *log, u32 page, u32 off)
 {
 	const advfs_t64_done_t *done = (const void *)log->rec;
@@ -598,7 +601,7 @@ static int t64_log_track(struct t64_log *log, u32 page, u32 off)
 
 	for (i = 0; i < log->incomplete && log->open[i].id != id; i++)
 		;
-	if (!done->level) {
+	if (!done->level && !done->member) {
 		if (i < log->incomplete)
 			log->open[i] = log->open[--log->incomplete];
 		return 0;
@@ -607,7 +610,7 @@ static int t64_log_track(struct t64_log *log, u32 page, u32 off)
 		return -EUCLEAN;
 	if (i == log->incomplete)
 		log->incomplete++;
-	log->open[i] = (struct t64_tree){ id, log->lsn, page, off };
+	log->open[i] = (struct t64_tree){ id, log->lsn, page, off, done->level };
 	return 0;
 }
 
@@ -695,7 +698,8 @@ static int t64_log_pass(struct t64_log *log, int pass)
 	if (pass != T64_PASS_FIND)
 		return 0;
 	for (i = 0; i < log->incomplete && !err; i++)
-		err = t64_log_undo(log, &log->open[i], start, lsn);
+		if (log->open[i].undo)
+			err = t64_log_undo(log, &log->open[i], start, lsn);
 	return err;
 }
 
@@ -800,6 +804,7 @@ int t64_replay(struct super_block *sb, struct t64_log_end *end)
 	if (err)
 		goto out;
 	end->page = log->end;
+	end->incomplete = log->incomplete;
 	ts->replayed = log->pinned;
 	advfs_info(sb, "log replayed in memory: %u pages changed\n",
 	    log->pinned);
