@@ -54,7 +54,8 @@ what is different: the free parts of the frag file are linked through headers of
 their own. It does not say how such a group of frags was made, so that is taken
 from what the code expects. `tru64-v2-frags` has only such groups. In
 `tru64-v3-raised` Tru64 has raised the number to 3, which it only does in the
-first page of each BMT, and has added groups of the new kind.
+first page of each BMT, and has added groups of the new kind. They are the cases
+`v2-small` and `v3-raised-small` of `tests/tru64-image/mktru64.py`.
 
 Version 1 was used for field tests only, and HP's code says nothing about its
 layout. With the mount option `experimental` the module reads it like version 2,

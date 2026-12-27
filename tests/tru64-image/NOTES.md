@@ -101,7 +101,8 @@ References are `file:line` in `dist`.
 
 | Question | Reading used | Rests on |
 |----------|--------------|----------|
-| Quota file format | One page of zeros, as if nothing was used | No source found: `msfs/fs_quota.h` is empty, and `quota_files_init()`, called at `fs/fs_dir_init.c:557`, is not there. For real files see below |
+| Quota file format | An entry for each id: 32 bytes in version 3, 48 in version 4, with the 512-byte blocks and files in use. The two quota files are not counted | `msfs/fs_quota.h` is empty; the entries are in `sbin/backup` of the same HP release, and the counts agree with volumes of Tru64 5.1B |
+| Group of a file set and of its quota files | 1 and 20 | Volumes of Tru64 5.1B |
 | `quotaStatus` | `QSTS_DEFAULT` without `QUOTA_ON` and the two `QUOTA_EN` bits; version 4 adds `QSTS_LARGE_LIMITS` | `fs/fs_dir_init.c:471-474`, `msfs/ms_osf.h:164-181`; the bits that are off: volumes of Tru64 5.1B |
 | Quota grace times | 0 | Volumes of Tru64 5.1B |
 | `rdev` | `major << 20 \| minor` | No source found: `makedev()` is used (`fs/fs_create.c:434`) but not defined |
@@ -115,6 +116,7 @@ References are `file:line` in `dist`.
 | Copy on write for clones | One page at a time; the source copies up to 32 | `bs/bs_bitfile_sets.c:6593-6641` |
 | `bs_bfs_clone()` | Copies `fragGrps`, not `freeFragGrps` | `bs/bs_bitfile_sets.c:5095-5096` |
 | Removing a directory entry | Merges with free neighbours in the same 512 bytes | `fs/fs_dir_lookup.c:1920` and `2075` |
+| Where storage starts | On a page boundary, also in version 3 with its clusters of 1 KB | The bitmaps of version 3 volumes of Tru64 5.1B, and `RBMT/BMT0 xtnt map has a LBN %d which is not on a page boundary` in `fixfdmn_rbmt.c` of the same HP release |
 | BMT growth | `bmtXtntPgs` is 128 | `msfs/bs_bmt.h:32`, `bs/bs_init.c:570-571`, `bs/bs_bmt_util.c:2527` |
 | Transaction ids, `fsDev`, domain ids, dates | Invented | Fields only: `bs/ftx_routines.c:398-402`, `msfs/bs_ods.h:490`, `msfs/bs_public.h:70` |
 
@@ -143,13 +145,20 @@ The volumes have no index files, property lists, symbolic links, devices or logs
 that need recovery, and their files are not striped. For these the sources are
 the only proof, and for the split of `rdev` there is none.
 
+On 2026-12-26 the images were given to HP's own `fixfdmn -n`, built for Linux
+from HP's release of 2008. It refused most images of version 3, because the BMT
+did not start on a page boundary there. That is corrected. It knows only
+versions 3 and 4, and a BMT page with a 2 is a fault to it, so it still refuses
+the images of version 2, `v3-half-raised` and `v3-raised-small`.
+
 What was different, and what was done:
 
-- Quota files are not empty. The entry of id 0 is at the start of the file, with
-  the KB in use at byte 8 and the number of files at byte 20 in version 3, both
-  32 bits, and at bytes 16 and 32 in version 4. So an entry seems to have 32
-  bytes in version 3, and larger fields in version 4. The images here still have
-  zeros.
+- Quota files are not empty, and changes of them go through the log
+  (`dataSafety` is 2). Changed.
+- Cell 0 of the reserved files has the record of `vfast` (22) on the volume with
+  the log, and the root directory has the time of the last mount (251). `.tags`
+  has no attributes for new files (16), and those of the root are before its
+  `fs_stat`. Changed.
 - The quota record has no grace times, and other status bits. Changed.
 - `mcellCnt` is 0 for the file with the boot blocks and the superblock. Changed.
 - Unused extents behind `xCnt` can have old content. A reader must not look at
