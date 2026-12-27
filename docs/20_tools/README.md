@@ -145,8 +145,9 @@ one of version 4.
 - The `Makefile.netbsd` builds have not been run.
 - Block devices have only been tested in VMs, as virtio disks.
 - Volumes made by Tru64 UNIX (on-disk versions 2 to 4) can only be read by
-  `fsck_advfs -S` and `advfs-migrate`, to copy their files out.  The other
-  tools and modes, `advfsdb <volume> salvage` too, refuse them.  Support is
+  `fsck_advfs -S` and `advfs-migrate`, to copy their files out, and by
+  `advfsdb metadump`, to copy their metadata.  The other tools and modes,
+  `advfsdb <volume> salvage` too, refuse them.  Support is
   limited to
   [what was tested](../50_validation/tru64_images.md#what-was-tested), and no
   Tru64 system was available.
