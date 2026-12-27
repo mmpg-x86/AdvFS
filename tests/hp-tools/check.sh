@@ -44,5 +44,17 @@ if ./judge.sh build/run/bad.img >build/run/bad.out; then
 	echo "the judge does not see damage in the storage bitmap"
 	bad=$((bad + 1))
 fi
+
+# The kernel's recovery and the repair program have to understand each other
+for v in 3 4; do
+	cp "$dir/v$v-dirtylog.img" build/run/replayed.img || exit 1
+	if ! ./recover build/run/replayed.img >build/run/replayed.out 2>&1 ||
+	    cmp -s "$dir/v$v-dirtylog.img" build/run/replayed.img ||
+	    ! ./judge.sh build/run/replayed.img >>build/run/replayed.out; then
+		echo "v$v-dirtylog after the recovery:"
+		cat build/run/replayed.out
+		bad=$((bad + 1))
+	fi
+done
 echo "$n domains judged, $bad failures"
 [ $bad -eq 0 ]

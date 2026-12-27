@@ -19,10 +19,41 @@ compares its SHA-256. Only the archive of the source is needed, and nothing of
 Tru64 UNIX itself. The files here are ours:
 
 - `tru64.h` and `tru64.c` stand in for the headers and libraries of Tru64
+- `kernel.h` and `kernel.c` stand in for more of its kernel, for `recover`
 - `messages.py` makes the header with the numbers of the messages
 
 The Makefile changes three things in copies of HP's files: how an empty set of
 signals is written, a declaration of `errno`, and the name of `div_t`.
+
+## The recovery of HP's kernel
+
+    ./recover 1.img 2.img               # all volumes of one domain
+
+`recover` replays the log of a domain that was not unmounted. The code that does
+it is that of the Tru64 UNIX kernel: `ftx_recovery.c`, `ftx_routines.c` and
+`ms_logger.c`, unchanged. `recover.c` gives it the pages of the volumes in
+memory, and finds the pages of files with a small reader of its own. **It writes
+to the volumes**, so use copies. The exit status is 0 if the log was replayed, 1
+if HP's code found damage, and 2 if this program cannot do it. Then the volumes
+are as they were. With 3 writing them failed, and they can have a part of the
+changes.
+
+The log itself stays as it is, and the volume stays marked as mounted. Replaying
+it again does the same again.
+
+A transaction that was not finished has to be undone. That needs most of the
+kernel, so `recover` stops there with exit status 2.
+
+`test-recover.py` writes logs with the generator of `tests/tru64-image`, lets
+`recover` replay them, and compares every byte. What it taught us about the
+three passes of the recovery, where a record names the pass it is for:
+
+- Version 4 begins with a pass for the RBMT. Only records that name it count.
+- In the metadata pass come all other records for files with a negative tag, in
+  the order of the log, also if they name the data pass.
+- In the data pass come the records for all other files, such as directories and
+  tag directories of file sets, and only if they name the data pass. One that
+  names the metadata pass is never applied.
 
 ## What fixfdmn gets wrong, or does not know
 

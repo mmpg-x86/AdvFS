@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# HP's own fixfdmn as a judge for volumes in the layout of Tru64, see README.md
+# HP's own fixfdmn as a judge for volumes in the layout of Tru64, and the
+# recovery of its kernel, see README.md
 CC      ?= cc
 URL      = https://sourceforge.net/projects/advfs/files/AdvFS%20Tru64%20src/initial%20release/advfs_tru64_src_v1.tar.gz/download
 SHA256   = a7d6bbee493e63492ffc69b1881bbb8939a02de4008f7a2344ca9be81902ee1b
 ARCHIVE ?= advfs_tru64_src_v1.tar.gz
 SRC      = src/advfs_tru64_src_v1
 FIX      = $(SRC)/sbin/advfs/fixfdmn
+KERN     = $(SRC)/kernel/msfs/bs
 # It is code of the year 2000: no prototypes, and variables in several files
 CFLAGS   = -std=gnu89 -O1 -g -w -Werror=implicit-function-declaration \
            -fcommon -fno-strict-aliasing -I. -Ibuild/inc -Ibuild \
@@ -13,12 +15,14 @@ CFLAGS   = -std=gnu89 -O1 -g -w -Werror=implicit-function-declaration \
 # Headers of Tru64 that are not in the archive.  tru64.h has what is needed.
 NO_HDRS  = evm/evm.h kern/e_dyn_hash.h kern/lock.h kern/sched_prim.h \
            pthread_osf.h safe_open.h sys/fs_types.h sys/kernel.h sys/malloc.h \
-           sys/mode.h sys/proplist.h sys/syslimits.h sys/vnode.h tis.h
+           sys/mode.h sys/proplist.h sys/syslimits.h sys/vnode.h tis.h \
+           kern/event.h kern/rad.h kern/thread.h sys/clu.h sys/lock_probe.h \
+           sys/radset.h vm/vm_numa.h vm/vm_page.h vm/vm_ubc.h
 IMAGES  ?= ../tru64-image/images
 
 .PHONY: all get check judge
 
-all: fixfdmn
+all: fixfdmn recover
 
 # The only step that needs the network
 get:
@@ -50,10 +54,23 @@ fixfdmn: build/done tru64.c tru64.h
 	$(CC) $(CFLAGS) -c -o build/tru64.o tru64.c
 	$(CC) $(CFLAGS) -include tru64.h -o $@ build/*.c build/tru64.o -lpthread
 
+# Three files of the kernel, as they are.  --wrap catches what they cannot do
+# without the others.
+recover: build/done recover.c kernel.c kernel.h tru64.h
+	mkdir -p build/recover
+	for f in $(KERN)/ftx_recovery.c $(KERN)/ftx_routines.c \
+	    $(KERN)/ms_logger.c recover.c; do \
+	    $(CC) $(CFLAGS) -D_KERNEL -DKERNEL -include kernel.h -c \
+	    -o build/recover/$$(basename $$f .c).o $$f || exit 1; done
+	$(CC) -g -w -c -o build/recover/kernel.o kernel.c
+	$(CC) -Wl,--wrap=ftx_fail_2,--wrap=log_donerec_nunpin -o $@ \
+	    build/recover/*.o
+
 # The generated volumes
-check: fixfdmn
+check: fixfdmn recover
 	$(MAKE) -C ../tru64-image images/done
 	./check.sh $(IMAGES)
+	python3 test-recover.py
 
 # make judge VOLUMES="1.img 2.img": all volumes of one domain
 judge: fixfdmn
