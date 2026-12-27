@@ -34,4 +34,15 @@
 int advfs_metadump(advfs_dom_t *dom, char *const out[], bool scramble,
     FILE *log);
 
+/*
+ * The same for a domain that was opened with ADVFS_DOM_TRU64 and is one.  Tru64
+ * counts blocks of 512 bytes.
+ *
+ * Its log is not replayed.  With scramble the log in the images is empty, and
+ * so are the indexes of directories, which have hashes of the names.  Of the
+ * frags there are only the headers of their groups.
+ */
+int advfs_metadump_t64(advfs_dom_t *dom, char *const out[], bool scramble,
+    FILE *log);
+
 #endif /* _ADVFS_METADUMP_H_ */

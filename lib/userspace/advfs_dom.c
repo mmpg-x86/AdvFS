@@ -1550,7 +1550,8 @@ vol_kind(advfs_dom_t *dom, uint32_t i, int flags)
 
 	if (tru64 && !((flags & ADVFS_DOM_TRU64) && !dom->rw)) {
 		fprintf(stderr, "%s: a volume made by Tru64 UNIX; only "
-		    "\"fsck_advfs -S\" can read it, to save its files.  "
+		    "\"fsck_advfs -S\" can read it, to save its files, and "
+		    "\"advfsdb metadump\".  "
 		    "Nothing was changed\n", v->path);
 		return ADVFS_E_LEGACY_IMAGE;
 	}

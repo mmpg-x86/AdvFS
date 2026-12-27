@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Images in the Tru64 layout, and what fsck_advfs -S copies out of them.  It is
-# built with the sanitizers here.
+# Images in the Tru64 layout, what fsck_advfs -S copies out of them, and what
+# advfsdb metadump does.  Both are built with the sanitizers here.
 CC      ?= cc
 CFLAGS   = -std=c99 -Wall -Wextra -Werror -O1 -g \
            -fsanitize=address,undefined -fno-sanitize-recover=undefined \
@@ -8,18 +8,23 @@ CFLAGS   = -std=c99 -Wall -Wextra -Werror -O1 -g \
            -I../../lib/userspace/include \
            -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64
 LIBU     = ../../lib/userspace
-SRCS     = ../../tools/fsck/main.c $(wildcard ../../lib/advfs/*.c) \
+LIBS     = $(wildcard ../../lib/advfs/*.c) \
            $(filter-out %/advfs_vdump.c,$(wildcard $(LIBU)/*.c))
+HDRS     = $(wildcard $(LIBU)/include/*.h ../../include/advfs/*.h)
 IMAGES  ?= images
 SEED    ?= 1
 RUNS    ?= 200
+DUMPS   ?= 100
 
 .PHONY: all check clean
 
-all: fsck_san $(IMAGES)/done
+all: fsck_san advfsdb_san $(IMAGES)/done
 
-fsck_san: $(SRCS) $(wildcard $(LIBU)/include/*.h ../../include/advfs/*.h)
-	$(CC) $(CFLAGS) -o $@ $(SRCS)
+fsck_san: ../../tools/fsck/main.c $(LIBS) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+
+advfsdb_san: ../../tools/advfsdb/main.c $(LIBS) $(HDRS)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
 $(IMAGES)/done: mktru64.py tru64fs.py
 	PYTHONDONTWRITEBYTECODE=1 python3 mktru64.py $(IMAGES)
@@ -27,6 +32,8 @@ $(IMAGES)/done: mktru64.py tru64fs.py
 
 check: all
 	python3 test-salvage.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
+	python3 test-metadump.py ./advfsdb_san ./fsck_san $(IMAGES) $(SEED) \
+	    $(DUMPS)
 
 clean:
-	rm -rf fsck_san images
+	rm -rf fsck_san advfsdb_san images

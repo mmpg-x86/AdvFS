@@ -2041,7 +2041,8 @@ cmd_metadump(struct db *db)
 	if (db->argc - first != (int)db->dom.nvol)
 		return fail("give an image for each volume, in the same "
 		    "order");
-	rc = advfs_metadump(&db->dom, &db->argv[first], !plain, stdout);
+	rc = (db->dom.tru64 ? advfs_metadump_t64 : advfs_metadump)(&db->dom,
+	    &db->argv[first], !plain, stdout);
 	if (rc != ADVFS_E_OK && rc != ADVFS_E_CORRUPT)
 		return EX_BAD;
 	printf(plain ? "The names of all files, targets of links and extended "
@@ -2181,10 +2182,15 @@ main(int argc, char *argv[])
 	/* No message may go into the volume */
 	if (!advfs_io_posix_std())
 		return EX_USE;
-	if (advfs_dom_open(&db.dom, paths, npaths,
-	    db.rw ? ADVFS_DOM_RW : 0) != ADVFS_E_OK)
+	if (advfs_dom_open(&db.dom, paths, npaths, db.rw ? ADVFS_DOM_RW :
+	    cmds[c].fn == cmd_metadump ? ADVFS_DOM_TRU64 : 0) != ADVFS_E_OK)
 		return EX_USE;
-	if (advfs_dom_vol(&db.dom, db.vd) == NULL) {
+	if (db.dom.tru64 && replay) {
+		(void)fail("only Tru64 UNIX can replay the log of this volume");
+		advfs_dom_close(&db.dom);
+		return EX_USE;
+	}
+	if (!db.dom.tru64 && advfs_dom_vol(&db.dom, db.vd) == NULL) {
 		(void)fail("there is no volume %u", db.vd);
 		advfs_dom_close(&db.dom);
 		return EX_USE;
