@@ -263,6 +263,17 @@ Each process of the second part prints:
 `tests/vm/migrate.sh` moves volumes to new ones in a VM.  See
 [advfs-migrate.md](advfs-migrate.md#tests).
 
+### A collection of volumes
+
+```
+$ make tru64
+$ make -C tests/corpus check
+```
+
+It runs the tools on small volumes of all formats, also damaged ones, and checks
+that they change nothing that they should not.  See
+[tests/corpus/README.md](../../tests/corpus/README.md).
+
 ### The tools against the kernel module
 
 ```
