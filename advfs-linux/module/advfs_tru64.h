@@ -7,6 +7,7 @@
 #define ADVFS_TRU64_H
 
 #include "advfs_internal.h"
+#include "advfs/ods_tru64.h"
 
 #define T64_BLK			512
 #define T64_PG_BLKS		16	/* a page of 8 KB */
@@ -239,33 +240,6 @@ struct t64_dir_end {			/* at the end of each page */
 	__le32 last;			/* offset of the last entry */
 	__le32 largest_free;
 	__le32 type;
-};
-
-struct t64_done {			/* a record of the log */
-	__le32 type;			/* 1 */
-	s8 level;			/* negative: written by an undo */
-	u8 pass;
-	__le16 member;
-	__le32 id;			/* of the tree */
-	__le32 domain_id[2];
-	__le16 redo_page;		/* recovery starts there */
-	__le16 redo_offset;
-	__le32 redo_lsn;
-	__le32 agent;
-	__le32 undo_bytes;
-	__le32 root_done_bytes;
-	__le32 op_redo_bytes;
-};
-
-struct t64_redo {			/* changes of one page */
-	struct t64_tag set_tag;
-	struct t64_tag tag;
-	__le32 page;
-	__le32 count;
-	struct {
-		__le32 off;
-		__le32 len;
-	} x[];
 };
 
 /* ------------------------------------------------------------------ */
