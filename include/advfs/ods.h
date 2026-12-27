@@ -486,7 +486,7 @@ ADVFS_STATIC_ASSERT(sizeof(advfs_uuid_t) == 16, advfs_uuid_sz);
  *
  * Field layout (packed, 64 bytes total):
  *   off  0: magic (4)          -- MSFS_MAGIC = 0x11081953
- *   off  4: ods_version (4)    -- ODS version in [3, 4]
+ *   off  4: ods_version (4)    -- ODS version, always 4
  *   off  8: domain_id (8)      -- legacy timeval domain ID
  *   off 16: domain_uuid (16)   -- proper 128-bit UUID (new domains)
  *   off 32: rbmt_blk (4)       -- first RBMT page block# (== 32)

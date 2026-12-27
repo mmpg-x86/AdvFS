@@ -1252,8 +1252,7 @@ apply_volume(advfs_dom_t *dom, const advfs_jrec_t *r, bool add, bool undo)
 	memcpy(&dr, buf, sizeof(dr));
 	/* Not the checksum: the kernel changes the table and leaves it */
 	if (ADVFS_R32(dr.magic) != MSFS_MAGIC ||
-	    ADVFS_R32(dr.ods_version) < FIRST_VALID_FS_VERSION ||
-	    ADVFS_R32(dr.ods_version) > LAST_VALID_FS_VERSION ||
+	    ADVFS_R32(dr.ods_version) != LAST_VALID_FS_VERSION ||
 	    ADVFS_R32(dr.rbmt_blk) != MSFS_RESERVED_BLKS)
 		return ADVFS_E_CORRUPT;
 	dr.vd_count = count;

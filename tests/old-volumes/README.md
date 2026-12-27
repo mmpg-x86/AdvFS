@@ -42,8 +42,8 @@ The module of 9afbe82 loses files when it replays its own journal, so there is
 no `dirty` of it. It also leaves three errors in the volume that `fsck_advfs`
 reports. The test knows these.
 
-mkfs has never made version 3 of our format, but the module accepts it. For
-that the test changes the version in the header of a volume.
+mkfs has never made version 3 of our format, and the module refuses it. For that
+the test changes the version in the header of a volume.
 
 `tru64-*` are volumes in the format of Tru64, version 2 to 4. They are not from
 a Tru64 system: a generator made them from the description of the format. Images

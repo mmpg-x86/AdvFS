@@ -84,8 +84,8 @@ test_domain_root(void)
 	    "domain root " #field " = " #value, __LINE__);		\
 } while (0)
 	ROOT(magic, MSFS_MAGIC + 1, ADVFS_E_BAD_MAGIC);
-	ROOT(ods_version, FIRST_VALID_FS_VERSION, ADVFS_E_OK);
-	ROOT(ods_version, FIRST_VALID_FS_VERSION - 1, ADVFS_E_BAD_VERSION);
+	ROOT(ods_version, LAST_VALID_FS_VERSION, ADVFS_E_OK);
+	ROOT(ods_version, LAST_VALID_FS_VERSION - 1, ADVFS_E_BAD_VERSION);
 	ROOT(ods_version, LAST_VALID_FS_VERSION + 1, ADVFS_E_BAD_VERSION);
 	ROOT(rbmt_blk, MSFS_RESERVED_BLKS - 1, ADVFS_E_CORRUPT);
 	ROOT(rbmt_blk, 0, ADVFS_E_CORRUPT);
