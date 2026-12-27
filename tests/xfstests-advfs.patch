@@ -146,6 +146,31 @@
  	esac
  
  	_notrun "$FSTYP does not support fanotify ioerrors"
+--- a/tests/generic/020
++++ b/tests/generic/020
+@@ -146,6 +146,11 @@
+ 	bcachefs)
+ 		max_attrval_size=1024
+ 		;;
++	advfs)
++		# An entry of a property list has 1548 bytes for the name with
++		# the NUL and the value, each padded to a multiple of 8
++		max_attrval_size=$((1544 - (max_attrval_namelen + 8) / 8 * 8))
++		;;
+ 	nfs)
+ 		# NFS doesn't provide a way to find out the max_attrval_size for
+ 		# the underlying filesystem, so just use the lowest value above.
+--- a/tests/generic/486
++++ b/tests/generic/486
+@@ -47,6 +47,8 @@
+ #   larger than XATTR_SIZE_MAX (4M > 64k)
+ # Hence, we need to provide it with a maximum size.
+ [ "$FSTYP" = "ceph" ] && max_attr_size=65000
++# 1548 bytes for the name with the NUL and the value, each padded to 8
++[ "$FSTYP" = "advfs" ] && max_attr_size=1528
+ 
+ $here/src/attr_replace_test -m $max_attr_size $SCRATCH_MNT/hello
+ $ATTR_PROG -l $SCRATCH_MNT/hello >>$seqres.full 2>&1
 --- a/tests/generic/745
 +++ b/tests/generic/745
 @@ -36,7 +36,7 @@
