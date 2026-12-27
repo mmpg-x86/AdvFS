@@ -16,6 +16,10 @@ The reason: for the Linux kernel community, a new layout without existing users
 is a new file system. The case for AdvFS is the people who still have Tru64
 volumes.
 
+The layout in detail, with what is proven and what is a guess, is in
+[tru64_layout.md](tru64_layout.md). Test numbers are in
+[results.md](../50_validation/results.md).
+
 Main does not meet this principle yet. See
 [The project's own version 4 on main today](#the-projects-own-version-4-on-main-today).
 
@@ -41,6 +45,10 @@ verified" means that the repository does not confirm a statement.
   shared with [`include/advfs/ods.h`](../../include/advfs/ods.h).
 - A block number counts 512 bytes. A page is 16 blocks (8 KiB).
 - The magic number 0x11081953 is at byte 1372 of block 16.
+- Times are nanoseconds on disk, although the field names say microseconds.
+- HP used the number 5 for a format of its own that never shipped. It is in
+  [this copy](https://github.com/TheSledgeHammer/AdvFS) of the 2008 release, and
+  it is not supported.
 
 The versions, after the comment in HP's
 [`bs_ods.h`](../../advfs-bsd/legacy-msfs/dist/msfs/bs_ods.h):
@@ -156,18 +164,8 @@ These two are the main line.
 | Rescue (copy files out of a damaged volume) | **Proposal:** yes, for both |
 | Migrate (copy an old volume's files to a new one) | **Proposal:** yes, for both |
 
-**Proposal:** writing is built in these pieces, in this order:
-
-1. An own metadata cache.
-2. A log writer in Tru64's log format.
-3. A writable mount behind an option, with overwrite in place.
-4. Space allocation.
-5. Names, with quota usage.
-6. Clones.
-7. Indexed folders.
-8. Property lists, fragments and quota limits.
-9. Several volumes and striped files.
-10. Version 3.
+**Proposal:** writing is built in eleven pieces. Their order and state are in
+the [roadmap](linux_production_roadmap.md#the-eleven-pieces-of-writing).
 
 ### What must never happen
 
@@ -193,10 +191,15 @@ These two are the main line.
 - A separate record for changes of the RBMT.
 - The part of the log that is still needed stays below half of the log.
 
+`lib/advfs` on main can write such records. The module on main does not write
+them to a volume.
+
 ### How it is proven
 
 **Proposal:** all of these are required before the write option loses the word
-"experimental". None of the proofs for writing exists today.
+"experimental". The module on main cannot write a Tru64 volume, so none of them
+has been applied to such a write. Parts of the means exist on main: HP's
+`fixfdmn` and HP's log recovery code run in the tests, on generated volumes.
 
 | Proof | What it shows |
 |---|---|
@@ -237,9 +240,9 @@ The [common proofs](#how-it-is-proven-2) apply.
 
 ### What works today
 
-- On main, the module mounts it read-only. It replays the Tru64 log in memory,
-  and does not change the disk. Replay has not been tested on a real volume that
-  needs it.
+- On main, the module mounts it read-only, with a cache of its own for the
+  metadata. It replays the Tru64 log in memory, and does not change the disk.
+  Replay has not been tested on a real volume that needs it.
 - The module reads clones, domains of several volumes, striped files, property
   lists and fragments. Striped files, property lists, index files, symbolic
   links and device nodes have not been tested on a real volume.
@@ -258,7 +261,7 @@ The [common proofs](#how-it-is-proven-2) apply.
 | Limit | Value |
 |---|---|
 | Volume size | Up to 2 TiB (32-bit block numbers, blocks of 512 bytes) |
-| Times | 32-bit seconds, which end in January 2038. The tools and the module read the second field as nanoseconds, although its name says microseconds |
+| Times | 32-bit seconds, which end in January 2038, and nanoseconds |
 | Property list entry (name and value together) | Up to 1,548 bytes in HP's code |
 | Unwritten space | The extent map cannot mark space as unwritten. Some xfstests cannot pass and will be counted as not supported |
 | Allocation unit | 1 KiB |
@@ -303,8 +306,8 @@ unwritten space apply. Version 4 has an RBMT.
 ### Format
 
 **Decided:** the project's own format. It is the backup option. It is paused,
-lives on branches outside main, and is not the mkfs default. The design is described in the
-[roadmap](linux_production_roadmap.md).
+lives on branches outside main, and is not the mkfs default. The design is
+summarised in [format_v5.md](format_v5.md).
 
 Its goal was to match modern file systems: 4 KiB blocks with 16 and 64 KiB as
 options, B+trees, checksums, 64-bit numbers and its own magic number.
@@ -339,7 +342,9 @@ These requirements stay if the work is taken up again.
 
 ### Limits of the layout
 
-Not verified. The full design is not in the repository.
+Not verified on main. The limits of the design are in
+[format_v5.md](format_v5.md#why-it-was-designed). The full design is not in the
+repository.
 
 ## The project's own version 4 on main today
 
@@ -355,8 +360,8 @@ but with a layout of the project's own:
 | Fragment file | None | Used for the ends of small files |
 
 As far as the project knows, only its own test volumes use this layout (not
-verified). The module also accepts the number 3 in this layout, which mkfs has
-never made.
+verified). The project's own version 3, which mkfs never made, is gone: the
+module and `fsck_advfs` no longer accept it.
 
 - **Decided:** this layout is retired.
 - **Decided:** until xfstests run on the Tru64 layout, it stays as the test bed.

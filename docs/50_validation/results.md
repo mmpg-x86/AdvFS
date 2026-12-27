@@ -1,0 +1,128 @@
+# Test results by code and format
+
+**Scope:** what has been tested, with which code, on which format.
+
+The logs of the test runs are not in the repository. All numbers below are as
+reported by the project's test runs. Each table names the code and the format.
+A version 5 number is never a result of main.
+
+## Old formats, code on main
+
+| Test | Format | Result |
+|---|---|---|
+| Public Tru64 5.1B domains, read by the module | Tru64 3 and 4 | All six domains read, all 12 recorded checksums match |
+| The same, `fsck_advfs -S`, by hand | Tru64 3 and 4 | All files read, no problem reported |
+| 422 damaged old volumes mounted under KASAN (361 mounted) | Old formats | Nothing found, and no Tru64 volume changed by a byte |
+| Fuzzing of the tools | Old formats | Three mistakes in fsck found and fixed: a damaged attribute header passed as clean, a damaged map header where `-y` freed the file, and lost empty files |
+| About 120,000 damaged volumes through the copy tools (rescue, migrate) | Old formats | No crash, nothing written outside the target |
+
+Version 1 has no real volume. Its test only changes the number of a generated
+version 2 volume, see
+[tests/old-volumes](../../tests/old-volumes/README.md).
+
+What runs from the repository: `make test`, `make tru64`, `make tru64-judge`,
+`make fuzz`, the journal simulator in [tests/logsim](../../tests/logsim/README.md),
+the KUnit tests of the module, and the scripts in `tests/vm/`. The public Tru64
+volumes are not part of the automated tests.
+
+## The project's own version 4, code on main
+
+| Test | Result |
+|---|---|
+| First xfstests baseline, 2026-12-24, group quick | 58 pass, 86 fail of 652 |
+| xfstests, as the roadmap recorded it | 464 pass, 10 fail, 326 do not apply |
+| xfstests, later run, state of 2026-12-25 | 466 pass, 9 fail |
+
+The ten failures of the older run were generic/081 (mkfs and the journal),
+generic/009, 092, 094, 677, 679, 796, 797 (unwritten space) and generic/020, 486
+(long attribute values). Since then the
+[xfstests patch](../../tests/xfstests-advfs.patch) tells the tests the largest
+attribute of AdvFS. Which tests fail in the later run is not recorded here.
+
+Creating 100,000 empty files, measured on 2026-12-25:
+
+| Measurement | AdvFS, own version 4 | XFS |
+|---|---|---|
+| Written to the drive, one process | 6.7 GB | 30 MB |
+| Flushes, one process | 13,057 | 9 |
+| Processor time, one process | 2.9 s | 2.9 s |
+| Files per second, one process | about 16,000 | about 35,000 |
+| Files per second, 16 processes | about 11,000 | about 123,000 |
+
+About 67 KB of journal were written for each empty file. The likely reasons,
+not proven one by one: a whole 8 KiB journal page for every record, a
+transaction of its own for each file record stored in the background, and one
+lock for all transactions. Another run of the same day, on one machine, gave
+14,000 and 11,000 for AdvFS and 36,000 and 125,000 for XFS. Large reads and
+writes matched ext4 and XFS at about 2 GB/s.
+
+## Version 5 branches (code not on main, paused)
+
+Format version 5, see [format_v5.md](../40_design/format_v5.md).
+
+### xfstests, generic group
+
+811 generic tests exist, 801 were selected.
+
+| Block size | Kernel | Pass | Fail | Not run |
+|---|---|---|---|---|
+| 4 KiB | Normal and KASAN | 508 | 0 | 293 |
+| 16 KiB | | 496 | 1 (generic/042) | |
+| 64 KiB | | 491 | 3 (042, 500, 563: log size, thin pool) | |
+
+The 293 not run with 4 KiB blocks: 199 need shared blocks, 28 encryption, 20
+swapping contents, 13 fs-verity, 10 atomic writes, 7 DAX, and 16 single cases.
+
+### Crashes, size and damage
+
+| Test | Result |
+|---|---|
+| Power cuts under KASAN, 12 hours | 1,033 rounds, 609 power cuts, nothing found |
+| Model of the log, before kernel code | 1,000,000 simulated histories |
+| Large sizes | 64 TiB volume with 20 million pieces and 50 million names, 8 EiB file, 255 volumes, 1 PiB mounted, 16 PiB in the tools: clean |
+| Fuzzing of the version 5 library code, two rounds | About 130 million inputs, no access out of bounds, no change of the format needed |
+| 710 damaged volumes mounted under KASAN (608 mounted) | Nothing found |
+
+### Speed
+
+Several transactions at a time, 8 processes, RAM disk, files per second:
+
+| Work | Before | After |
+|---|---|---|
+| Create | 56,000 | 145,000 |
+| Delete | 23,000 | 61,000 |
+| Write | 30,000 | 46,000 |
+
+Before that work, with 32 processes: create 52,000 per second (ext4 205,000),
+delete 21,000 (ext4 131,000). A folder with 4 million names was created in 81 s
+(ext4 106 s).
+
+## HP's tools as judges
+
+The code is on main, see [tests/hp-tools](../../tests/hp-tools/README.md). The
+volumes are in Tru64 layouts.
+
+| Volumes | Result of `fixfdmn -n` |
+|---|---|
+| Six public Tru64 5.1B domains, versions 3 and 4, copies | Exit status 0. In the two single-volume domains it wants to "correct" a good file |
+| Twelve generated version 4 domains | Exit status 0 |
+| Generated version 3 domains | Found a real mistake in them. With aligned places 14 of 16 pass |
+| Version 2 | Refused, it knows 3 and 4 only |
+| One changed byte, 120 tries on each of three volumes | 43, 65 and 59 percent reported |
+
+HP's log recovery replays generated logs of versions 3 and 4, and every byte is
+compared. In a test by hand during review it also replayed records that the
+writer in `lib/advfs` made, for versions 3 and 4, also with pages missing or
+torn, with every byte as expected. That test is not on main yet, and it used
+the library, not the module.
+
+## Honest gaps
+
+- No xfstests run exists on a Tru64 layout volume. It needs writing, which is
+  not built.
+- No real Tru64 system has looked at anything that the project wrote. Nobody in
+  the project has one.
+- No aged volume from real use is available. The public volumes are small test
+  volumes.
+- The public volumes have no index files, property lists, symbolic links, device
+  files or logs that need recovery.
