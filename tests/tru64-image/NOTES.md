@@ -94,7 +94,8 @@ References are `file:line` in `dist`.
 
 | Question | Reading used | Rests on |
 |----------|--------------|----------|
-| Quota file format | One page of zeros, as if nothing was used | No source found: `msfs/fs_quota.h` is empty, and `quota_files_init()`, called at `fs/fs_dir_init.c:557`, is not there. For real files see below |
+| Quota file format | An entry for each id: 32 bytes in version 3, 48 in version 4, with the 512-byte blocks and files in use. The two quota files are not counted | `msfs/fs_quota.h` is empty; the entries are in `sbin/backup` of the same HP release, and the counts agree with volumes of Tru64 5.1B |
+| Group of a file set and of its quota files | 1 and 20 | Volumes of Tru64 5.1B |
 | `quotaStatus` | `QSTS_DEFAULT` without `QUOTA_ON` and the two `QUOTA_EN` bits; version 4 adds `QSTS_LARGE_LIMITS` | `fs/fs_dir_init.c:471-474`, `msfs/ms_osf.h:164-181`; the bits that are off: volumes of Tru64 5.1B |
 | Quota grace times | 0 | Volumes of Tru64 5.1B |
 | `rdev` | `major << 20 \| minor` | No source found: `makedev()` is used (`fs/fs_create.c:434`) but not defined |
@@ -145,11 +146,12 @@ the images of version 2, `v3-half-raised` and `v3-raised-small`.
 
 What was different, and what was done:
 
-- Quota files are not empty. The entry of id 0 is at the start of the file, with
-  the KB in use at byte 8 and the number of files at byte 20 in version 3, both
-  32 bits, and at bytes 16 and 32 in version 4. So an entry seems to have 32
-  bytes in version 3, and larger fields in version 4. The images here still have
-  zeros.
+- Quota files are not empty, and changes of them go through the log
+  (`dataSafety` is 2). Changed.
+- Cell 0 of the reserved files has the record of `vfast` (22) on the volume with
+  the log, and the root directory has the time of the last mount (251). `.tags`
+  has no attributes for new files (16), and those of the root are before its
+  `fs_stat`. Changed.
 - The quota record has no grace times, and other status bits. Changed.
 - `mcellCnt` is 0 for the file with the boot blocks and the superblock. Changed.
 - Unused extents behind `xCnt` can have old content. A reader must not look at

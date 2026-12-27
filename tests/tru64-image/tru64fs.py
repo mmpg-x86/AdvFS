@@ -39,9 +39,11 @@ R_QUOTA = 18
 R_PL_HEAD = 19
 R_PL_DATA = 20
 R_TRANS = 21
+R_SS_ATTR = 22
 R_FREEZE = 23
 R_DIR_INDEX = 249
 R_INDEX = 250
+R_FS_TIME = 251
 R_FS_DATA = 254
 R_FS_STAT = 255
 
@@ -57,6 +59,7 @@ SC_DEFAULT = 1				# defServiceClass
 
 DIRBLK = 512
 IDX_MAX = 510				# IDX_MAX_ELEMENTS
+SET_GID, QUOTA_GID = 1, 20		# what mkfset of Tru64 5.1B takes
 
 
 def rup(x, n):
@@ -613,6 +616,11 @@ class Domain:
                                          0) + client_attr(safety))
         # Volumes of Tru64 5.1B have 0 for the file of the superblock
         o = c.add(R_XTNTS, xtnts_rec(xa, kind != M_MISC, extra=extra))
+        if kind == M_RBMT and vol.idx == 1:
+            # bsSSDmnAttrT where the log is: ss_init_dmnInfo() in vfast.c
+            assert c.add(R_SS_ATTR, struct.pack(
+                '<I6H6I4H2I', 0, 0, 0, 0, 0, 1, 1, *([0] * 6), 1000, 24, 30,
+                0, 0, 0))
         return c, o
 
     def domain_recs(self, vol, ext):
@@ -952,19 +960,23 @@ class FileSet:
         self.frag_tag = self.fragbf.tag
         self.put_attr()
         root = self.create_bf(FTX_AGENT)
+        root.put_rec(R_INHERIT, client_attr(0, SC_DEFAULT))
         self.root = self.new_node(root, stat.S_IFDIR | 0o755, 0, 0,
-                                  root.tag)
+                                  root.tag, False)
+        # The time of a mount
+        root.put_rec(R_FS_TIME, struct.pack('<I', dom.mount[0]))
         self.init_dir(self.root, self.root)
         self.root.nlink = 3
         tags = self.create_bf(FTX_AGENT)
-        t = self.new_node(tags, stat.S_IFDIR | 0o700, 0, 0, root.tag)
+        t = self.new_node(tags, stat.S_IFDIR | 0o700, 0, 0, root.tag, False)
         self.init_dir(t, self.root)
         t.nlink = 2
         self.link(self.root, '.tags', t)
         ctx = [*root.tag, *t.tag]
         for name in ('quota.user', 'quota.group'):
-            bf = self.create_bf()
-            n = self.new_node(bf, stat.S_IFREG | 0o640, 0, 0, root.tag)
+            bf = self.create_bf(FTX_AGENT)
+            n = self.new_node(bf, stat.S_IFREG | 0o640, 0, QUOTA_GID,
+                              root.tag)
             bf.add_stg(0, 1)
             n.size = PG
             self.put_stat(n)
@@ -990,7 +1002,7 @@ class FileSet:
         d += bytes(8)
         d += struct.pack('<2H9I', 1, 0, self.clone_id, self.clone_cnt,
                          self.num_clones, 0x4000 + self.tag[0],
-                         self.free_frag_grps, 0, 0, 0, 0o744)
+                         self.free_frag_grps, 0, 0, SET_GID, 0o744)
         d += self.name.encode().ljust(32, b'\0')
         d += struct.pack('<8I', *self.context)
         for g in self.frag_grps:
@@ -1009,11 +1021,11 @@ class FileSet:
 
     # -- nodes --------------------------------------------------------
 
-    def new_node(self, bf, mode, uid, gid, parent):
+    def new_node(self, bf, mode, uid, gid, parent, inherit=True):
         n = Node(bf, mode, uid, gid, parent)
         n.atime = n.mtime = n.ctime = self.dom.tick()
         bf.put_rec(R_FS_STAT, n.pack())
-        if stat.S_ISDIR(mode):
+        if inherit and stat.S_ISDIR(mode):
             bf.put_rec(R_INHERIT, client_attr(0, SC_DEFAULT))
         return n
 
@@ -1505,11 +1517,42 @@ class FileSet:
         n.ctime = self.dom.tick()
         self.put_stat(n)
 
+    # -- quota --------------------------------------------------------
+
+    def put_quota(self):
+        """What each user and group has: struct dqblk of version 3, dQBlk64
+        of version 4.  An entry is at its id.  Limits and times are 0."""
+        files = [self.lookup(q) for q in ('quota.user', 'quota.group')]
+        large = self.dom.version >= 4
+        size = 48 if large else 32
+        for q, of in zip(files, ('uid', 'gid')):
+            use = {}
+            for n in self.nodes():
+                if n not in files:
+                    u = use.setdefault(getattr(n, of), [0, 0])
+                    u[0] += len(n.bf.map) * PGBLKS + n.frag[1] * 2
+                    u[1] += 1
+            pages = {}
+            for i, (blks, cnt) in use.items():
+                e = struct.pack('<3Q6I', 0, 0, blks, 0, 0, cnt, 0, 0, 0) \
+                    if large else struct.pack('<8I', 0, 0, blks, 0, 0, cnt,
+                                              0, 0)
+                for k in range(0, size, 4):	# an entry can cross pages
+                    p, o = divmod(i * size + k, PG)
+                    pages.setdefault(p, bytearray(PG))[o:o + 4] = e[k:k + 4]
+            for p in sorted({*pages, *q.bf.map}):
+                if p not in q.bf.map:
+                    q.bf.fill_hole(p, 1)
+                q.bf.write(p, bytes(pages.get(p, bytes(PG))))
+            q.size = q.bf.npages * PG
+            self.put_stat(q)
+
     # -- clones -------------------------------------------------------
 
     def make_clone(self, name):
         """bs_bfs_clone()"""
         assert not self.clone
+        self.put_quota()
         for n in self.nodes():
             if self.dom.version >= 4 and stat.S_ISDIR(n.mode):
                 self.sync_index(n)
@@ -1560,6 +1603,7 @@ class FileSet:
             for n in list(self.nodes()):
                 if stat.S_ISDIR(n.mode) and self.dom.version >= 4:
                     self.sync_index(n)
+            self.put_quota()
         for bf in list(self.files.values()):
             bf.sync()
         self.dirbf.sync()
