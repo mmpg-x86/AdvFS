@@ -81,4 +81,41 @@ void advfs_t64_close(advfs_t64_t *t);
 int  advfs_t64_set_dir(const advfs_t64_set_t *set, int top, char *name,
     size_t size);
 
+/* What the blocks of a bitfile are */
+enum advfs_t64_use {
+	ADVFS_T64_USE_BMT,		/* or the RBMT */
+	ADVFS_T64_USE_SBM,
+	ADVFS_T64_USE_TAGS,		/* a tag directory */
+	ADVFS_T64_USE_LOG,
+	ADVFS_T64_USE_BOOT,
+	ADVFS_T64_USE_FRAGS,
+	ADVFS_T64_USE_INDEX,		/* of a directory */
+	ADVFS_T64_USE_DIR,
+	ADVFS_T64_USE_LINK,
+	ADVFS_T64_USE_DATA		/* a file, or not known */
+};
+
+typedef struct advfs_t64_bf {
+	enum advfs_t64_use use;
+	uint32_t	 vd;		/* where its primary mcell is */
+	const advfs_map_t *map;		/* its own blocks */
+	uint32_t	 pages;		/* those behind were never written, and
+					 * have what was there before */
+	uint32_t	 mode;		/* 0: it has no attributes */
+	int64_t		 size;
+	bool		 in_cell;	/* the target of a link is there */
+} advfs_t64_bf_t;
+
+/*
+ * Call fn for each bitfile that has a primary mcell, also for those without a
+ * tag, and for those that are being deleted.  A clone only has the blocks that
+ * are its own.  Stops if fn returns something else than 0, and returns that.
+ */
+int  advfs_t64_bitfiles(const advfs_t64_t *t,
+    int (*fn)(void *arg, const advfs_t64_bf_t *bf), void *arg);
+
+/* Whether this can be the page of a BMT with this number */
+bool advfs_t64_bmt_page_ok(const advfs_t64_t *t, const advfs_bmt_page_t *pg,
+    uint32_t page);
+
 #endif /* _ADVFS_T64_H_ */

@@ -2141,6 +2141,161 @@ blocks_check(advfs_t64_t *t)
 	return rc;
 }
 
+bool
+advfs_t64_bmt_page_ok(const advfs_t64_t *t, const advfs_bmt_page_t *pg,
+    uint32_t page)
+{
+	return bmt_page_ok(t, pg, &page);
+}
+
+/* What a bitfile is that is not a reserved one */
+static void
+bf_describe(const advfs_t64_t *t, const advfs_cell_ref_t *c,
+    const advfs_mcell_t *prim, advfs_t64_bf_t *bf)
+{
+	const uint32_t set = ADVFS_R32(prim->bfSetTag.num);
+	const uint32_t num = ADVFS_R32(prim->tag.num);
+	const advfs_t64_stat_t *st;
+	advfs_mcell_t mc;
+	uint32_t i, type;
+	bool broken;
+
+	bf->use = ADVFS_T64_USE_DATA;
+	bf->in_cell = false;
+	bf->mode = 0;
+	bf->size = 0;
+	if ((int32_t)set < 0) {
+		bf->use = ADVFS_T64_USE_TAGS;
+		return;
+	}
+	for (i = 0; i < t->nset; i++) {
+		if (t->set[i].tag == set && t->set[i].frag_tag == num) {
+			bf->use = ADVFS_T64_USE_FRAGS;
+			return;
+		}
+	}
+	if (chain_find(t, false, c, ADVFS_T64_INDEX_FILE, 0, NULL, &mc,
+	    &broken) != NULL) {
+		bf->use = ADVFS_T64_USE_INDEX;
+		return;
+	}
+	st = chain_find(t, false, c, ADVFS_BMTR_FS_STAT, sizeof(*st), NULL,
+	    &mc, &broken);
+	if (st == NULL)
+		return;
+	bf->mode = ADVFS_R32(st->mode);
+	bf->size = (int64_t)ADVFS_R64((uint64_t)st->size);
+	type = bf->mode & S_IFMT;
+	if (type == S_IFDIR) {
+		bf->use = ADVFS_T64_USE_DIR;
+	} else if (type == S_IFLNK) {
+		bf->use = ADVFS_T64_USE_LINK;
+		bf->in_cell = chain_find(t, false, c, ADVFS_T64_FS_DATA, 1,
+		    NULL, &mc, &broken) != NULL;
+	}
+}
+
+/* Call fn for a bitfile with its map.  The space of tag directories and
+ * directories grows by several pages. */
+static int
+bf_call(const advfs_t64_t *t, advfs_t64_bf_t *bf, const advfs_map_t *map,
+    int (*fn)(void *arg, const advfs_t64_bf_t *bf), void *arg)
+{
+	bf->map = map;
+	bf->pages = map->npages;
+	if (bf->use == ADVFS_T64_USE_TAGS)
+		bf->pages = tag_pages(t, map);
+	else if (bf->use == ADVFS_T64_USE_DIR && bf->size > 0 &&
+	    bf->size / ADVFS_PGSZ < map->npages)
+		bf->pages = (uint32_t)((bf->size + ADVFS_PGSZ - 1) /
+		    ADVFS_PGSZ);
+	return fn(arg, bf);
+}
+
+/* The reserved files of a volume */
+static int
+bitfiles_rsvd(const advfs_t64_t *t, const advfs_volume_t *v,
+    int (*fn)(void *arg, const advfs_t64_bf_t *bf), void *arg)
+{
+	static const enum advfs_t64_use uses[ADVFS_T64_RSVD_TAGS] = {
+		ADVFS_T64_USE_BMT, ADVFS_T64_USE_SBM, ADVFS_T64_USE_TAGS,
+		ADVFS_T64_USE_LOG, ADVFS_T64_USE_BMT, ADVFS_T64_USE_BOOT,
+	};
+	const bool v4 = t->version >= ADVFS_T64_RBMT_VERSION;
+	advfs_cell_ref_t c = { v->vd, 0, 0 };
+	advfs_t64_bf_t bf;
+	advfs_map_t map;
+	int rc;
+
+	memset(&bf, 0, sizeof(bf));
+	bf.vd = v->vd;
+	for (c.cell = 0; c.cell < ADVFS_T64_RSVD_TAGS; c.cell++) {
+		bf.use = uses[c.cell];
+		/* This one can be from a search */
+		if (c.cell == (v4 ? ADVFS_T64_CELL_BMT : ADVFS_T64_CELL_RBMT)) {
+			rc = bf_call(t, &bf, &v->rsv[ADVFS_RSV_BMT], fn, arg);
+			if (rc != 0)
+				return rc;
+			continue;
+		}
+		if (c.cell == ADVFS_T64_CELL_BMT)
+			continue;	/* version 3 has something else here */
+		rc = map_load(t, true, &c, &map);
+		if (rc == ADVFS_E_OK)
+			rc = bf_call(t, &bf, &map, fn, arg);
+		advfs_map_free(&map);
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
+}
+
+int
+advfs_t64_bitfiles(const advfs_t64_t *t,
+    int (*fn)(void *arg, const advfs_t64_bf_t *bf), void *arg)
+{
+	const advfs_map_t *bmt;
+	advfs_cell_ref_t c;
+	advfs_bmt_page_t pg;
+	advfs_t64_bf_t bf;
+	advfs_map_t map;
+	uint32_t i, r, k;
+	int rc;
+
+	for (i = 0; i < t->dom->nvol; i++) {
+		rc = bitfiles_rsvd(t, &t->dom->vol[i], fn, arg);
+		if (rc != 0)
+			return rc;
+		bmt = &t->dom->vol[i].rsv[ADVFS_RSV_BMT];
+		c.vd = bf.vd = t->dom->vol[i].vd;
+		for (r = 0; r < bmt->nrun; r++) {
+			if (!has_blk(bmt->run[r].blk))
+				continue;
+			for (k = 0; k < bmt->run[r].cnt; k++) {
+				c.page = bmt->run[r].page + k;
+				if (page_read(t, bmt, c.page, &pg) !=
+				    ADVFS_E_OK)
+					continue;
+				for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS;
+				    c.cell++) {
+					if (!is_prim(&pg.bsMCA[c.cell]))
+						continue;
+					bf_describe(t, &c, &pg.bsMCA[c.cell],
+					    &bf);
+					rc = map_load(t, false, &c, &map);
+					if (rc == ADVFS_E_OK)
+						rc = bf_call(t, &bf, &map, fn,
+						    arg);
+					advfs_map_free(&map);
+					if (rc != 0)
+						return rc;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
 int
 advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 {
