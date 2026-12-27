@@ -19,8 +19,8 @@ fsck_advfs -S directory volume ...
 
 Give all volumes of the domain.  See [Several volumes](#several-volumes).
 
-Of a volume made by Tru64 UNIX only the files can be copied out, with `-S`.
-See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
+Of a volume made by Tru64 UNIX `fsck_advfs` can only copy the files out, with
+`-S`.  See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 ## Options
 
@@ -812,11 +812,13 @@ volumes.
 
 Of `fsck_advfs`, only `-S` reads such volumes.  `-n`, `-p` and `-y` refuse
 them and exit with 8.
-[`advfs-migrate`](advfs-migrate.md) reads them too.  The other tools that open
-volumes refuse them, each with its own exit status:
+[`advfs-migrate`](advfs-migrate.md) reads them too, and
+[`advfsdb metadump`](advfsdb.md#volumes-made-by-tru64-unix) copies their
+metadata.  The other tools that open volumes, and the other commands of
+`advfsdb`, refuse them, each with its own exit status:
 
 ```
-x.img: a volume made by Tru64 UNIX; only "advfs-migrate", which moves its files to a new volume, and "fsck_advfs -S", which saves them, can read it.  Nothing was changed
+x.img: a volume made by Tru64 UNIX; only "advfs-migrate", which moves its files to a new volume, "fsck_advfs -S", which saves them, and "advfsdb metadump" can read it.  Nothing was changed
 ```
 
 Nothing is written to the volumes.  Give all volumes of the domain.  Volumes
