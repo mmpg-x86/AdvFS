@@ -37,6 +37,7 @@ advfs-y += ../../lib/kernel/advfs_io_kern.o
 # Shared lib/ (compiled with -DADVFS_KERNEL via ccflags)
 advfs-y += ../../lib/advfs/advfs_bmt.o
 advfs-y += ../../lib/advfs/advfs_extents.o
+advfs-y += ../../lib/advfs/advfs_t64_log.o
 
 # Include paths:
 #  - project include/ for advfs/ods.h, advfs/advfs_compat.h, etc.

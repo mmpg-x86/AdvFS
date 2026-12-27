@@ -119,4 +119,47 @@ typedef struct advfs_t64_pl_head_v3 {
 ADVFS_STATIC_ASSERT(sizeof(advfs_t64_pl_head_v3_t) == 16,
     advfs_t64_pl_head_v3_sz);
 
+/*
+ * The log.  Its pages and the headers of the records are in ods.h.  A record is
+ * written at the end of each part of a transaction: advfs_t64_done_t, then the
+ * undo, root done and operational redo data of an agent, each filled up to
+ * whole words, and then for each changed page an advfs_t64_redo_t, its table of
+ * ranges, and the bytes of the ranges.  The bytes of a range begin with the same
+ * alignment in a word that they have in the page.
+ */
+#define ADVFS_T64_LOG_DONE	1U	/* the only type of a record */
+#define ADVFS_T64_PASS_DATA	2U	/* reserved files, then all others */
+#define ADVFS_T64_PASS_RBMT	3U	/* before that, only pages of the RBMT */
+
+typedef struct advfs_t64_done {
+	uint32_t type;			/* off  0: ADVFS_T64_LOG_DONE */
+	int8_t   level;			/* off  4: 0: the root, the last one */
+	uint8_t  pass;			/* off  5: ADVFS_T64_PASS_* */
+	int16_t  member;		/* off  6 */
+	uint32_t id;			/* off  8: of the transaction */
+	advfs_domain_id_t dmn;		/* off 12 */
+	advfs_log_rec_addr_t redo;	/* off 20: recovery starts there */
+	uint32_t agent;			/* off 28 */
+	uint32_t undo_bytes;		/* off 32 */
+	uint32_t root_done_bytes;	/* off 36 */
+	uint32_t op_redo_bytes;		/* off 40 */
+} __attribute__((packed)) advfs_t64_done_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_done_t) == 44, advfs_t64_done_sz);
+/* was: ftxDoneLRT */
+
+typedef struct advfs_t64_range {
+	uint32_t off;			/* off 0: in the page */
+	uint32_t len;			/* off 4: bytes */
+} __attribute__((packed)) advfs_t64_range_t;
+/* was: ftxRecXT */
+
+typedef struct advfs_t64_redo {
+	advfs_tag_t set_tag;		/* off  0: -2 for a tag directory */
+	advfs_tag_t tag;		/* off  8: negative: a reserved file */
+	uint32_t page;			/* off 16 */
+	uint32_t count;			/* off 20: ranges, they come next */
+} __attribute__((packed)) advfs_t64_redo_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_redo_t) == 24, advfs_t64_redo_sz);
+/* was: ftxRecRedoT */
+
 #endif /* _ADVFS_ODS_TRU64_H_ */
