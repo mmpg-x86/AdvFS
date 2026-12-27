@@ -1536,7 +1536,7 @@ bmt_scan(advfs_t64_t *t, advfs_volume_t *v)
 }
 
 static int
-vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble)
+vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble, bool *doubt)
 {
 	advfs_cell_ref_t c = { v->vd, 0, ADVFS_T64_CELL_RBMT };
 	const advfs_vol_attr_t *va;
@@ -1571,16 +1571,49 @@ vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble)
 		bad(t, "Volume %u has %u blocks of 512 bytes, but only %llu "
 		    "are here.", v->vd, v->vd_blk_cnt, (unsigned long long)
 		    v->dev_pgs * ADVFS_T64_PG_BLKS);
+	if (ADVFS_R32(va->state) == ADVFS_VD_DISMOUNTED &&
+	    t->version >= ADVFS_T64_RBMT_VERSION)
+		*doubt = true;
 	if (ADVFS_R32(va->state) != ADVFS_VD_VIRGIN &&
-	    (ADVFS_R32(va->state) != ADVFS_VD_DISMOUNTED ||
-	    t->version >= ADVFS_T64_RBMT_VERSION))
+	    ADVFS_R32(va->state) != ADVFS_VD_DISMOUNTED) {
 		t->log_used = true;
-	if (ADVFS_R32(va->state) != ADVFS_VD_VIRGIN &&
-	    ADVFS_R32(va->state) != ADVFS_VD_DISMOUNTED)
 		bad(t, "Volume %u was not unmounted, and only Tru64 UNIX can "
 		    "replay its log: the last changes can be missing or "
 		    "incomplete.", v->vd);
+	}
 	return ADVFS_E_OK;
+}
+
+/* Whether nothing was ever written to the log.  All pages have to say so, as
+ * the first one can be damaged.  With more volumes the log could have been on
+ * another one before, so then there is no certain answer. */
+static int
+log_empty(const advfs_t64_t *t, bool *empty)
+{
+	const advfs_cell_ref_t c = { t->dom->vol[0].vd, 0,
+	    ADVFS_T64_CELL_LOG };
+	advfs_log_pg_t pg;
+	advfs_map_t map;
+	uint32_t p;
+	int rc;
+
+	*empty = false;
+	if (t->dom->nvol != 1)
+		return ADVFS_E_OK;
+	rc = map_load(t, true, &c, &map);
+	for (p = 0; rc == ADVFS_E_OK && p < map.npages; p++) {
+		if (page_read(t, &map, p, &pg) != ADVFS_E_OK ||
+		    ADVFS_R32(pg.hdr.pgType) != ADVFS_PGT_FTXLOG ||
+		    ADVFS_R32(pg.trlr.pgType) != ADVFS_PGT_FTXLOG ||
+		    memcmp(&pg.hdr.dmnId, &pg.trlr.dmnId,
+		    sizeof(pg.hdr.dmnId)) != 0 ||
+		    pg.hdr.thisPageLSN.num != 0)
+			break;
+	}
+	if (rc == ADVFS_E_OK)
+		*empty = map.err == ADVFS_MAP_OK && p != 0 && p == map.npages;
+	advfs_map_free(&map);
+	return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2299,7 +2332,7 @@ advfs_t64_bitfiles(const advfs_t64_t *t,
 int
 advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 {
-	bool trouble = false;
+	bool trouble = false, doubt = false, empty;
 	uint32_t i;
 	int rc;
 
@@ -2308,7 +2341,11 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 	t->log = log;
 	rc = vols_identify(t);
 	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
-		rc = vol_load(t, &dom->vol[i], &trouble);
+		rc = vol_load(t, &dom->vol[i], &trouble, &doubt);
+	if (rc == ADVFS_E_OK && doubt && !t->log_used) {
+		rc = log_empty(t, &empty);
+		t->log_used = !empty;
+	}
 	if (rc == ADVFS_E_OK && t->log_used)
 		bad(t, "The last changes can be in the log of Tru64 UNIX "
 		    "only, also after a clean unmount.  This tool cannot "

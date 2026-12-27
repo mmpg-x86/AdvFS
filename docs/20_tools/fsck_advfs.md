@@ -860,8 +860,8 @@ differences:
   keeps mode 0700.
 - The log is not replayed, so the last changes can be missing or incomplete.
   On version 4 this can be so also after a clean unmount.  It is reported for
-  every volume of version 4 that was ever mounted, and for a volume of version
-  2 or 3 that was not unmounted.  It is also reported if the attributes of a
+  every volume of version 4 that was ever mounted, unless nothing was ever
+  written to its log, and for a volume of version 2 or 3 that was not unmounted.  It is also reported if the attributes of a
   volume are lost.
 - Properties become `user.tru64.<name>` attributes.  Those whose name is too
   long for Linux (more than 244 bytes) are lost and reported as

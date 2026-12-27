@@ -1,10 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# check.sh <directory> [advfsdb]: judge the volumes of tests/tru64-image in it,
-# and with advfsdb also copies of their metadata.  Also damages a copy of one,
-# as a judge that finds nothing is no judge.
+# check.sh <directory> [advfsdb [mkfs_advfs]]: judge the volumes of
+# tests/tru64-image in it, with advfsdb also copies of their metadata, and with
+# mkfs_advfs what that makes.  Also damages a copy of one, as a judge that finds
+# nothing is no judge.
 set -u
 db=${2:+$(realpath "$2")}
+mkfs=${3:+$(realpath "$3")}
 cd "$(dirname "$0")" || exit 1
 dir=$1
 bad=0
@@ -65,6 +67,26 @@ for first in "$dir"/v[34]-*.img; do
 	fi
 done
 [ $n -gt 0 ] || { echo "no volumes in $dir"; exit 1; }
+
+# New volumes.  Their log has nothing for the recovery.  That has all of a
+# volume in memory.
+for args in "8m" "64m" "3g -l 64m" "2047g"; do
+	[ -n "$mkfs" ] || break
+	n=$((n + 1))
+	rm -f build/run/new.img
+	replay=./recover
+	[ "$args" = 2047g ] && replay='echo recovered: 0 pages, not tried:'
+	# shellcheck disable=SC2086
+	if ! "$mkfs" -T -s $args build/run/new.img >build/run/new.out 2>&1 ||
+	    ! ./judge.sh build/run/new.img >>build/run/new.out ||
+	    ! $replay build/run/new.img >>build/run/new.out 2>&1 ||
+	    ! grep -q '^recovered: 0 pages' build/run/new.out; then
+		echo "mkfs_advfs -T -s $args:"
+		cat build/run/new.out
+		bad=$((bad + 1))
+	fi
+done
+rm -f build/run/new.img
 
 # The bitmap of the storage is at block 112 in version 3: set other bits
 cp "$dir/v3-basic.img" build/run/bad.img || exit 1

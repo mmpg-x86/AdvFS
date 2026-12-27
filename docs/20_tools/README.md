@@ -11,6 +11,7 @@ tools are tested.
 | Task | Tool | Page |
 |------|------|------|
 | Make a new volume | `mkfs_advfs` | [mkfs_advfs.md](mkfs_advfs.md) |
+| Make a new volume in the layout of Tru64 UNIX | `mkfs_advfs -T` | [mkfs_advfs.md](mkfs_advfs.md#volumes-in-the-layout-of-tru64-unix) |
 | Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
 | Copy files off a volume made by Tru64 UNIX | `fsck_advfs -S` | [fsck_advfs.md](fsck_advfs.md#volumes-of-tru64-unix) |
 | Copy the metadata of such a volume, to send it to others | `advfsdb metadump` | [advfsdb.md](advfsdb.md#volumes-made-by-tru64-unix) |
@@ -176,7 +177,7 @@ $ make tru64
 $ make tru64 SEED=5 RUNS=1
 ```
 
-This needs `python3`.  It makes 26 domains in the on-disk layout of Tru64
+This needs `python3`.  It makes 31 domains in the on-disk layout of Tru64
 UNIX in `tests/tru64-image/images/`, and compares what `fsck_advfs -S` copies
 out of them with their listings.  It also checks that `-n`, `-p` and `-y`
 refuse such a volume, and that `-S` does not change it.  Then it damages the
@@ -185,6 +186,9 @@ with the address and undefined behaviour sanitizers for this.  Then
 `test-migrate.py` does the like with `advfs-migrate`.  `SEED` is the
 seed of the first run with damage (default 1) and `RUNS` their number (default
 200).  See [NOTES.md](../../tests/tru64-image/NOTES.md).
+
+It also compares new volumes of `mkfs_advfs -T` with those that the generator
+of these images makes.
 
 ```
 $ make tru64-judge

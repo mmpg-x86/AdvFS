@@ -162,7 +162,7 @@ The tool cannot replay the log of Tru64 UNIX.
 |--------------|---------------------------|
 | version 2 or 3, unmounted | copied |
 | version 2 or 3, not unmounted | nothing is copied |
-| version 4 | nothing is copied, also if it was unmounted |
+| version 4 | nothing is copied, also if it was unmounted, unless nothing was ever written to its log |
 
 On version 4 the last changes can be in the log only, also after a clean
 unmount.  Whenever the log can be needed, the tool says:
