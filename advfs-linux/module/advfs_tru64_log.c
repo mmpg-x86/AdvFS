@@ -29,6 +29,7 @@
  */
 
 #include "advfs_tru64.h"
+#include "advfs_t64_log.h"
 #include <linux/sched/signal.h>
 
 #define T64_LOG_WORDS		ADVFS_DATA_WORDS_PG
@@ -37,16 +38,16 @@
 #define T64_LOG_MAX_REC		65536	/* words */
 /* Changed pages in memory. A real log changes far fewer. */
 #define T64_LOG_MAX_PINNED	65536
-#define T64_LOG_LSN_WRAP	(1U << 29)
 /* Changes at the same time. Tru64 has 100 slots for them. */
 #define T64_LOG_MAX_OPEN	100
 /* The fileset of the tag directories of all filesets */
 #define T64_ROOT_SET		((u32)-2)
 /* The most records in a page, each of them takes a number and a half bit */
 #define T64_LOG_PAGE_LSNS	(2 * (T64_LOG_WORDS / \
-				 (T64_LOG_HDR_WORDS + sizeof(struct t64_done) / 4)))
+				 (T64_LOG_HDR_WORDS + sizeof(advfs_t64_done_t) / 4)))
 
-enum { T64_PASS_FIND = 0, T64_PASS_META = 1, T64_PASS_DATA = 2, T64_PASS_RBMT = 3 };
+enum { T64_PASS_FIND = 0, T64_PASS_META = 1, T64_PASS_DATA = ADVFS_T64_PASS_DATA,
+       T64_PASS_RBMT = ADVFS_T64_PASS_RBMT };
 
 struct t64_log {
 	struct super_block *sb;
@@ -83,16 +84,6 @@ struct t64_log {
 
 #define T64_LP_VALID	1
 #define T64_LP_COMPLETE	2	/* else its last record was taken off */
-
-/* LSNs wrap around, but those of a log are never far from each other */
-static bool t64_lsn_gt(u32 a, u32 b)
-{
-	if (!a || !b)
-		return a && !b;
-	if (a < T64_LOG_LSN_WRAP || a > -T64_LOG_LSN_WRAP)
-		return (s32)a > (s32)b;
-	return a > b;
-}
 
 static __le32 *t64_log_block(advfs_log_pg_t *pg, u32 i)
 {
@@ -230,7 +221,7 @@ static int t64_log_read(struct t64_log *log, u32 *page, u32 *off)
 		}
 		if (!more || last) {
 			if (words == total &&
-			    total * 4 >= sizeof(struct t64_done))
+			    total * 4 >= sizeof(advfs_t64_done_t))
 				log->bytes = total * 4;
 			else if (!last)
 				return -EUCLEAN;
@@ -245,7 +236,7 @@ static int t64_log_start(struct t64_log *log, u32 page, u32 *start, u32 *off,
     u32 *lsn)
 {
 	const advfs_log_rec_hdr_t *rh;
-	const struct t64_done *done;
+	const advfs_t64_done_t *done;
 	u32 at = 0;
 
 	for (;;) {
@@ -276,9 +267,9 @@ static int t64_log_start(struct t64_log *log, u32 page, u32 *start, u32 *off,
 	if ((ADVFS_R32(rh->wordCnt) - T64_LOG_HDR_WORDS) * 4 < sizeof(*done))
 		return -EUCLEAN;
 	done = (const void *)(rh + 1);
-	*start = le16_to_cpu(done->redo_page);
-	*off = le16_to_cpu(done->redo_offset);
-	*lsn = le32_to_cpu(done->redo_lsn);
+	*start = ADVFS_R16(done->redo.page);
+	*off = ADVFS_R16(done->redo.offset);
+	*lsn = ADVFS_R32(done->redo.lsn.num);
 	return *start < log->pages ? 0 : -EUCLEAN;
 }
 
@@ -295,8 +286,8 @@ static int t64_log_check_range(struct t64_log *log)
 	for (i = 0; i < n; i++, page = (page + 1) % log->pages) {
 		u32 l = ADVFS_R32(log->pg[page].hdr.thisPageLSN.num);
 
-		if (!log->state[page] || (i ? t64_lsn_gt(lsn, l) :
-		    t64_lsn_gt(first_lsn, l + T64_LOG_PAGE_LSNS))) {
+		if (!log->state[page] || (i ? advfs_t64_lsn_gt(lsn, l) :
+		    advfs_t64_lsn_gt(first_lsn, l + T64_LOG_PAGE_LSNS))) {
 			log->end = (page + log->pages - 1) % log->pages;
 			return log->state[log->end] ? 1 : -EUCLEAN;
 		}
@@ -327,7 +318,7 @@ static int t64_log_find_end(struct t64_log *log)
 		if (l)
 			used = true;
 		if (log->state[i] && (log->end == U32_MAX ||
-		    t64_lsn_gt(l, lsn))) {
+		    advfs_t64_lsn_gt(l, lsn))) {
 			log->end = i;
 			lsn = l;
 		}
@@ -497,12 +488,12 @@ static bool t64_log_fatal(int err)
 
 /* Where a page of a file is. -ENOENT: the file or the page is gone, as some
  * later change has removed it. */
-static int t64_log_find_page(struct t64_log *log, const struct t64_redo *redo,
+static int t64_log_find_page(struct t64_log *log, const advfs_t64_redo_t *redo,
     u32 *vd, u32 *blk)
 {
-	u32 set_tag = le32_to_cpu(redo->set_tag.num);
-	u32 set_seq = le32_to_cpu(redo->set_tag.seq);
-	u32 tag = le32_to_cpu(redo->tag.num), seq = le32_to_cpu(redo->tag.seq);
+	u32 set_tag = ADVFS_R32(redo->set_tag.num);
+	u32 set_seq = ADVFS_R32(redo->set_tag.seq);
+	u32 tag = ADVFS_R32(redo->tag.num), seq = ADVFS_R32(redo->tag.seq);
 	u32 count;
 	int err;
 
@@ -531,40 +522,41 @@ static int t64_log_find_page(struct t64_log *log, const struct t64_redo *redo,
 		log->file_tag = tag;
 		log->file_seq = seq;
 	}
-	return t64_file_lookup(&log->file, le32_to_cpu(redo->page), vd, blk,
+	return t64_file_lookup(&log->file, ADVFS_R32(redo->page), vd, blk,
 	    &count) ? 0 : -ENOENT;
 }
 
 /* Apply the changes of a record that belong to this pass */
 static int t64_log_redo(struct t64_log *log, int pass)
 {
-	const struct t64_done *done = (const void *)log->rec;
+	const advfs_t64_done_t *done = (const void *)log->rec;
 	u64 pos = sizeof(*done);
 
-	pos += ALIGN((u64)le32_to_cpu(done->undo_bytes), 4);
-	pos += ALIGN((u64)le32_to_cpu(done->root_done_bytes), 4);
-	pos += ALIGN((u64)le32_to_cpu(done->op_redo_bytes), 4);
+	pos += ALIGN((u64)ADVFS_R32(done->undo_bytes), 4);
+	pos += ALIGN((u64)ADVFS_R32(done->root_done_bytes), 4);
+	pos += ALIGN((u64)ADVFS_R32(done->op_redo_bytes), 4);
 	if (pos > log->bytes)
 		return -EUCLEAN;
 	while (pos < log->bytes) {
-		const struct t64_redo *redo = (const void *)(log->rec + pos);
+		const advfs_t64_redo_t *redo = (const void *)(log->rec + pos);
+		const advfs_t64_range_t *x = (const void *)(redo + 1);
 		u32 left = log->bytes - pos, count, i, tag, vd, blk;
 		u8 *page = NULL;
 		int err;
 
 		if (left < sizeof(*redo))
 			return -EUCLEAN;
-		count = le32_to_cpu(redo->count);
-		if (count > (left - sizeof(*redo)) / sizeof(redo->x[0]))
+		count = ADVFS_R32(redo->count);
+		if (count > (left - sizeof(*redo)) / sizeof(*x))
 			return -EUCLEAN;
-		tag = le32_to_cpu(redo->tag.num);
+		tag = ADVFS_R32(redo->tag.num);
 		if (!count) {
 			/* changes nothing */
 		} else if ((s32)tag < 0) {
 			if (pass == T64_PASS_RBMT ? done->pass == pass :
 			    pass == T64_PASS_META && done->pass != T64_PASS_RBMT) {
 				err = t64_log_find_rsvd(log, tag,
-				    le32_to_cpu(redo->page), &vd, &blk);
+				    ADVFS_R32(redo->page), &vd, &blk);
 				if (err)
 					return err;
 				page = t64_log_page(log, vd, blk);
@@ -579,10 +571,10 @@ static int t64_log_redo(struct t64_log *log, int pass)
 		if (IS_ERR(page))
 			return PTR_ERR(page);
 
-		pos += struct_size(redo, x, count);
+		pos += sizeof(*redo) + (u64)count * sizeof(*x);
 		for (i = 0; i < count; i++) {
-			u32 off = le32_to_cpu(redo->x[i].off);
-			u32 len = le32_to_cpu(redo->x[i].len);
+			u32 off = ADVFS_R32(x[i].off);
+			u32 len = ADVFS_R32(x[i].len);
 
 			/* With the same alignment as in the page */
 			pos += off & 3;
@@ -600,8 +592,8 @@ static int t64_log_redo(struct t64_log *log, int pass)
 /* Note which trees have their root */
 static int t64_log_track(struct t64_log *log, u32 page, u32 off)
 {
-	const struct t64_done *done = (const void *)log->rec;
-	u32 id = le32_to_cpu(done->id), i;
+	const advfs_t64_done_t *done = (const void *)log->rec;
+	u32 id = ADVFS_R32(done->id), i;
 
 	for (i = 0; i < log->incomplete && log->open[i].id != id; i++)
 		;
@@ -622,7 +614,7 @@ static int t64_log_track(struct t64_log *log, u32 page, u32 off)
 static int t64_log_undo(struct t64_log *log, const struct t64_tree *tree,
     u32 start, u32 start_lsn)
 {
-	const struct t64_done *done = (const void *)log->rec;
+	const advfs_t64_done_t *done = (const void *)log->rec;
 	u32 page = tree->page, off = tree->off, lsn = tree->lsn;
 	/* The links of a damaged log can go round in a circle */
 	u32 steps = log->pages * (ADVFS_PGSZ / sizeof(*done));
@@ -641,7 +633,7 @@ static int t64_log_undo(struct t64_log *log, const struct t64_tree *tree,
 		if (err < 0)
 			return err;
 		if (!log->bytes || log->lsn != lsn ||
-		    le32_to_cpu(done->id) != tree->id)
+		    ADVFS_R32(done->id) != tree->id)
 			return -EUCLEAN;
 		/* What comes after a root cannot be undone with it. A level
 		 * below 0 is an undo from before the crash. */
@@ -654,9 +646,9 @@ static int t64_log_undo(struct t64_log *log, const struct t64_tree *tree,
 				return err;
 		}
 		lsn = ADVFS_R32(log->before.lsn.num);
-		if (!lsn || t64_lsn_gt(start_lsn, lsn))
+		if (!lsn || advfs_t64_lsn_gt(start_lsn, lsn))
 			return 0;
-		if (!t64_lsn_gt(log->lsn, lsn))
+		if (!advfs_t64_lsn_gt(log->lsn, lsn))
 			return -EUCLEAN;
 		page = ADVFS_R16(log->before.page);
 		off = ADVFS_R16(log->before.offset);
@@ -665,7 +657,7 @@ static int t64_log_undo(struct t64_log *log, const struct t64_tree *tree,
 
 static int t64_log_pass(struct t64_log *log, int pass)
 {
-	const struct t64_done *done = (const void *)log->rec;
+	const advfs_t64_done_t *done = (const void *)log->rec;
 	u32 page, off, lsn, start, i, wraps = 0;
 	int last, err;
 
@@ -686,8 +678,8 @@ static int t64_log_pass(struct t64_log *log, int pass)
 			return -EUCLEAN;
 		if (!log->bytes)
 			break;		/* the end of it is missing */
-		if (le32_to_cpu(done->type) != 1 || memcmp(done->domain_id,
-		    T64_SB(log->sb)->domain_id, sizeof(done->domain_id)))
+		if (ADVFS_R32(done->type) != ADVFS_T64_LOG_DONE || memcmp(&done->dmn,
+		    T64_SB(log->sb)->domain_id, sizeof(done->dmn)))
 			return -EUCLEAN;
 		if (pass == T64_PASS_FIND)
 			err = t64_log_track(log, before, before_off);
