@@ -215,7 +215,10 @@ def good(t, case):
         rc2, log, out2 = t.salvage(copies)
         # Some attributes have names that Linux cannot have, until they are
         # scrambled
-        if rc2 != rc and (opts or not case.endswith('proplists')):
+        if doubt and not dirty and '-l' not in opts and len(vols) == 1:
+            if 'can be in the log' in log:
+                fail(name, 'the log of the copy is empty, but it says', log)
+        elif rc2 != rc and (opts or not case.endswith('proplists')):
             fail(name, 'exit status', rc2, 'of the copy, not', rc, log)
         # The file sets have their names, too
         if tree(out, opts) != tree(out2, opts):
