@@ -1,0 +1,423 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs_tru64.h -- domains written by Tru64 UNIX: their layout, and what the
+ * module keeps in memory. See advfs_tru64.c.
+ */
+#ifndef ADVFS_TRU64_H
+#define ADVFS_TRU64_H
+
+#include "advfs_internal.h"
+
+#define T64_BLK			512
+#define T64_PG_BLKS		16	/* a page of 8 KB */
+#define T64_MCELLS		28	/* per BMT page */
+#define T64_REC_BYTES		268	/* room for records in an mcell */
+#define T64_RSVD_TAGS		6
+#define T64_MAX_VD		256
+#define T64_FIRST_VERSION	1	/* a guess, only if asked for */
+#define T64_KNOWN_VERSION	2
+#define T64_FRAGS_VERSION	3	/* new headers in the frag file */
+#define T64_LAST_VERSION	4
+#define T64_RBMT_VERSION	4	/* reserved files have their own BMT */
+
+#define T64_XTNT_TERM		((u32)-1)	/* end of the extent before */
+#define T64_PERM_HOLE		((u32)-2)	/* hole that a clone keeps */
+
+/* Cells of page 0 */
+#define T64_CELL_BMT0		0	/* RBMT in version 4, BMT in 3 */
+#define T64_CELL_SBM		1
+#define T64_CELL_SET_DIR	2	/* tag directory of the filesets */
+#define T64_CELL_BMT		4	/* version 4 only */
+
+/* Record types */
+#define T64_BSR_NIL		0
+#define T64_BSR_XTNTS		1
+#define T64_BSR_ATTR		2
+#define T64_BSR_VD_ATTR		3
+#define T64_BSR_DMN_ATTR	4
+#define T64_BSR_XTRA_XTNTS	5
+#define T64_BSR_SHADOW_XTNTS	6
+#define T64_BSR_BFS_ATTR	8
+#define T64_BSR_DMN_MATTR	15
+#define T64_BSR_PROPLIST_HEAD	19
+#define T64_BSR_PROPLIST_DATA	20
+#define T64_BMTR_FS_DATA	254
+#define T64_BMTR_FS_STAT	255
+
+#define T64_XMT_APPEND		0
+#define T64_XMT_STRIPE		2
+
+#define T64_VD_VIRGIN		0
+#define T64_VD_DISMOUNTED	2
+
+#define T64_BSRA_CREATING	1
+#define T64_BSRA_VALID		3
+#define T64_SAFETY_AGENT	2	/* data_safety */
+#define T64_SAFETY_TEMPORARY	4
+#define T64_BFS_VALID		1
+#define T64_BFS_OUT_OF_SYNC	0x0001	/* fileset flag */
+#define T64_TD_IN_USE		0x8000	/* in the seqNo of a tag map */
+
+#define T64_PL_DELETED		(1ULL << 57)	/* flag of a property */
+#define T64_PL_NAME_MAX		255
+#define T64_PL_NUM_VERSION	4	/* the records have numbers */
+
+#define T64_SET_NAME		32
+/* No file has more mcells. A loop in the chain ends here. */
+#define T64_MAX_CHAIN		100000
+
+struct t64_tag {
+	__le32 num;
+	__le32 seq;
+};
+
+struct t64_bmt_page_hdr {
+	__le32 next_free_mcid;
+	__le32 next_free_pg;
+	__le32 free_cnt;
+	__le32 id_version;		/* 27 bits page number, 5 version */
+};
+
+struct t64_mcell {
+	__le32 next_mcid;		/* 5 bits cell, 27 page */
+	__le16 next_vd;
+	__le16 link_segment;
+	struct t64_tag tag;
+	struct t64_tag set_tag;
+	u8 rec[T64_REC_BYTES];
+};
+
+struct t64_rec_hdr {
+	__le16 bcnt;			/* with this header */
+	u8 type;
+	u8 version;
+};
+
+struct t64_xtnt {
+	__le32 page;
+	__le32 blk;
+};
+
+struct t64_xtnts {			/* BSR_XTNTS */
+	__le32 type;
+	__le32 chain_vd;
+	__le32 chain_mcid;
+	__le32 rsvd[2];
+	__le32 blks_per_page;
+	__le32 segment_size;
+	__le32 del_link[2];
+	__le32 del_rst[5];
+	__le16 mcell_cnt;
+	__le16 xcnt;
+	struct t64_xtnt x[2];
+};
+
+struct t64_shadow_xtnts {
+	__le16 alloc_vd;
+	__le16 mcell_cnt;
+	__le16 blks_per_page;
+	__le16 xcnt;
+	struct t64_xtnt x[31];
+};
+
+struct t64_xtra_xtnts {
+	__le16 blks_per_page;
+	__le16 xcnt;
+	struct t64_xtnt x[32];
+};
+
+struct t64_bf_attr {			/* BSR_ATTR, the first part */
+	__le32 state;
+	__le32 pg_blks;
+	__le32 transition_id;
+	__le32 clone_id;		/* 0: not a clone, or as the original */
+	__le32 clone_cnt;
+	__le32 max_clone_pgs;
+	__le16 delete_with_clone;
+	__le16 out_of_sync;
+	__le32 data_safety;		/* T64_SAFETY_* */
+};
+
+struct t64_vd_attr {
+	__le32 mnt_id[2];
+	__le32 state;
+	__le16 vd_index;
+	__le16 unused;
+	__le32 blk_cnt;
+	__le32 stg_cluster;		/* blocks for each bit in the SBM */
+};
+
+struct t64_dmn_attr {
+	__le32 domain_id[2];
+	__le32 max_vds;
+	struct t64_tag set_dir_tag;
+};
+
+struct t64_dmn_mattr {
+	__le32 seq;
+	struct t64_tag del_pending;
+	__le32 uid;
+	__le32 gid;
+	__le32 mode;
+	__le16 vd_cnt;
+	__le16 recovery_failed;
+	struct t64_tag set_dir_tag;
+	struct t64_tag log_tag;
+	__le32 log_pgs;
+};
+
+struct t64_bfs_attr {			/* a fileset, the first part */
+	__le32 domain_id[2];
+	struct t64_tag dir_tag;
+	struct t64_tag frag_tag;
+	struct t64_tag next_clone;
+	struct t64_tag orig_tag;
+	struct t64_tag next_del;
+	__le16 state;
+	__le16 flags;
+	__le32 clone_id;		/* 0: not a clone */
+	__le32 clone_cnt;
+	__le32 num_clones;
+	__le32 dev;
+	__le32 free_frag_grps;
+	__le32 quota_status;
+	__le32 uid;
+	__le32 gid;
+	__le32 mode;
+	char name[T64_SET_NAME];
+	struct t64_tag root_tag;
+	struct t64_tag tags_tag;
+};
+
+struct t64_stat {
+	struct t64_tag ino;
+	__le32 mode;
+	__le32 uid;
+	__le32 gid;
+	__le32 rdev;
+	__le64 size;
+	__le32 atime, uatime;
+	__le32 mtime, umtime;
+	__le32 ctime, uctime;
+	__le32 flags;
+	struct t64_tag dir_tag;
+	__le32 frag;			/* number of 1 KB in the frag file */
+	__le32 frag_type;		/* its size in KB, 0: none */
+	__le32 nlink;			/* 16 bits in version 3 */
+	__le32 frag_page;		/* the page of the file it holds */
+	__le32 unused;
+};
+
+struct t64_tagdir_hdr {
+	__le32 page;
+	__le32 next_free;
+	__le16 next_free_map;
+	__le16 alloc_maps;
+	__le16 dead_maps;
+	__le16 padding;
+};
+
+struct t64_tagmap {
+	__le16 seq;
+	__le16 vd;
+	__le32 mcid;
+};
+
+#define T64_TAGS_PG	((ADVFS_PGSZ - sizeof(struct t64_tagdir_hdr)) / \
+			 sizeof(struct t64_tagmap))
+/* More than 8000 filesets are taken for damage */
+#define T64_MAX_SET_PAGES	8
+
+struct t64_dirent {
+	__le32 tag;			/* 0: deleted */
+	__le16 size;
+	__le16 namelen;
+	char name[];			/* then 1 to 4 zeros, a t64_tag */
+};
+
+struct t64_dir_end {			/* at the end of each page */
+	__le32 last;			/* offset of the last entry */
+	__le32 largest_free;
+	__le32 type;
+};
+
+struct t64_done {			/* a record of the log */
+	__le32 type;			/* 1 */
+	s8 level;			/* negative: written by an undo */
+	u8 pass;
+	__le16 member;
+	__le32 id;			/* of the tree */
+	__le32 domain_id[2];
+	__le16 redo_page;		/* recovery starts there */
+	__le16 redo_offset;
+	__le32 redo_lsn;
+	__le32 agent;
+	__le32 undo_bytes;
+	__le32 root_done_bytes;
+	__le32 op_redo_bytes;
+};
+
+struct t64_redo {			/* changes of one page */
+	struct t64_tag set_tag;
+	struct t64_tag tag;
+	__le32 page;
+	__le32 count;
+	struct {
+		__le32 off;
+		__le32 len;
+	} x[];
+};
+
+/* ------------------------------------------------------------------ */
+/* In memory                                                          */
+/* ------------------------------------------------------------------ */
+
+struct t64_ext {
+	u32 page;
+	u32 blk;			/* T64_XTNT_TERM, T64_PERM_HOLE: none */
+	u16 vd;
+};
+
+/* One stripe, or the whole file. The last entry only has the end. */
+struct t64_list {
+	struct t64_ext *e;
+	u32 count, alloc;
+};
+
+struct t64_map {
+	struct t64_list *stripe;
+	u32 stripes;
+	u32 segment;			/* pages in a row of a stripe */
+	u64 pages;			/* that have blocks */
+};
+
+struct t64_file {
+	struct t64_map map;
+	struct t64_map *orig;		/* has what a clone does not */
+	u32 orig_pages;			/* pages at the time of the clone */
+};
+
+struct t64_set {
+	struct t64_set *orig;		/* NULL: not a clone */
+	struct t64_file tagdir;
+	struct t64_file frags;
+	bool has_frags;
+	bool bad;			/* damaged, cannot be mounted */
+	u32 tag, tag_seq;
+	u32 orig_tag;
+	u32 root_tag, root_seq;
+	u32 frag_tag;
+	u32 tag_pages;			/* that are initialized */
+	dev_t dev;
+	char name[T64_SET_NAME + 1];
+};
+
+/* A page of metadata in memory, see advfs_tru64_buf.c */
+struct t64_buf {
+	struct t64_vol *vol;
+	u32 blk;
+	refcount_t refs;
+	unsigned long flags;		/* T64_BUF_* */
+	u8 *data;			/* ADVFS_PGSZ */
+	struct list_head lru;
+	struct rcu_head rcu;
+};
+
+/* All of them that can be freed, the ones used last at the end */
+struct t64_bufs {
+	spinlock_t lock;
+	struct list_head lru;
+	unsigned long count;
+	struct shrinker *shrinker;
+};
+
+struct t64_vol {
+	struct block_device *bdev;
+	struct file *file;		/* NULL: the first one */
+	struct t64_map rbmt;		/* version 4: BMT of reserved files */
+	struct t64_map bmt;
+	u32 blk_cnt;
+	u32 cluster;
+	u32 state;
+	struct t64_bufs *all_bufs;
+	struct xarray bufs;		/* t64_buf by first block */
+};
+
+struct t64_sb {
+	struct t64_vol *vol[T64_MAX_VD + 1];	/* by vdIndex, from 1 */
+	struct t64_set *sets;
+	struct t64_file set_dir;	/* tag directory of the filesets */
+	struct t64_bufs bufs;
+	struct mutex free_lock;
+	u64 free;			/* bytes */
+	bool free_known;
+	bool norecovery;
+	bool experimental;
+	bool replayed;
+	u32 version;
+	u32 set_count;
+	u32 vol_count;
+	u32 set_dir_tag;		/* negative, a reserved tag */
+	u32 log_tag;			/* also reserved */
+	u32 mattr_seq;
+	u32 vd_cnt;			/* volumes in the domain */
+	__le32 domain_id[2];
+	char *volume_paths;
+};
+
+struct t64_inode {
+	struct t64_file file;
+	struct t64_set *set;
+	u32 frag, frag_kb, frag_page;
+	u32 vd, mcid;			/* primary mcell */
+	bool logged;			/* the log can have its pages */
+	struct inode vfs_inode;
+};
+
+static inline struct t64_sb *T64_SB(struct super_block *sb)
+{
+	return sb->s_fs_info;
+}
+
+static inline struct t64_inode *T64_I(struct inode *inode)
+{
+	return container_of(inode, struct t64_inode, vfs_inode);
+}
+
+/* advfs_tru64.c */
+struct t64_vol *t64_vol(struct super_block *sb, u32 vd);
+void t64_map_free(struct t64_map *map);
+void t64_file_free(struct t64_file *file);
+bool t64_map_lookup(const struct t64_map *map, u32 page, u32 *vd,
+    u32 *blk, u32 *count, bool *perm);
+bool t64_file_lookup(const struct t64_file *file, u32 page, u32 *vd,
+    u32 *blk, u32 *count);
+int t64_meta_read(struct super_block *sb, const struct t64_file *file,
+    u64 pos, void *buf, size_t len);
+int t64_read_mcell(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
+    struct t64_mcell *mc);
+const void *t64_find_in_chain(struct super_block *sb, bool rsvd, u32 vd,
+    u32 mcid, u8 type, size_t min, size_t *len, struct t64_mcell *mc);
+int t64_load_map(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
+    struct t64_map *map);
+bool t64_is_logged(const struct t64_bf_attr *attr);
+int t64_tag_lookup(struct super_block *sb, const struct t64_file *dir,
+    u32 pages, u32 tag, u32 *seq, u32 *vd, u32 *mcid);
+int t64_tag_pages(struct super_block *sb, const struct t64_file *dir,
+    u32 *pages);
+
+/* advfs_tru64_buf.c */
+int t64_bufs_init(struct super_block *sb, struct t64_bufs *all);
+void t64_bufs_exit(struct t64_bufs *all);
+void t64_vol_free_bufs(struct t64_vol *vol);
+struct t64_buf *t64_buf_get(struct t64_vol *vol, u32 blk);
+void t64_buf_put(struct t64_buf *b);
+bool t64_buf_pin(struct t64_buf *b);
+int t64_page_read(struct t64_vol *vol, u32 blk, u32 off, void *buf, size_t len);
+int t64_page_copy(struct t64_vol *vol, u32 blk, void *buf);
+int t64_bdev_read_page(struct block_device *bdev, u32 blk, void *buf);
+
+/* advfs_tru64_log.c */
+int t64_replay(struct super_block *sb);
+
+#endif /* ADVFS_TRU64_H */
