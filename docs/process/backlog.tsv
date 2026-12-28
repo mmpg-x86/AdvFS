@@ -1,0 +1,21 @@
+milestone	title	acceptance
+Tru64 writes	Resolve the known buffer lifetime issue in tru64_write	Track the issue disclosed in PR #64. Require maintainer review and passing KASAN and lockdep VM tests before expanding writes.
+Tru64 writes	Complete ownership changes on Tru64 v4	Check uid, gid and mode after remount and log replay. Keep unsupported layouts read-only.
+Tru64 writes	Finish space allocation and release	Review wip/tru64-space. Test growth, truncate, holes, metadata expansion, quota accounting and ENOSPC after replay.
+Tru64 writes	Support directory operations without indexes	Exercise create, unlink, rename, hard links and directories before and after remount. Unblock the first xfstests run.
+Tru64 writes	Preserve clone contents during writes	Check that a changed page leaves its clone intact across replay and verify out-of-space handling.
+Tru64 writes	Update indexed directories	Check index consistency across splits, rename, deletion and recovery.
+Tru64 writes	Complete property lists, fragments and quotas	Verify round trips for attributes and modes, fragment reuse, logged quota data and quota enforcement.
+Tru64 writes	Support multi-volume domains and striped files	Check extent placement and recovery across devices. Refuse incomplete domains without modifying media.
+Tru64 writes	Qualify Tru64 v3 writes after v4	Document format differences and repeat the v4 recovery suite on v3 copies. Keep versions 1 and 2 read-only.
+Tru64 writes	Finish fsck for the Tru64 layout	Test detection and repair on disposable copies, compare with HP tools and verify that a second check is clean.
+Validation	Automate log replay with HP recovery	Run the library cross-check against HP recovery, compare expected bytes and publish seeds, versions and results.
+Validation	Include real Tru64 volumes in full test runs	Inventory coverage, check all 12 recorded checksums across six domains and verify read-only mounts leave images unchanged. Record missing fixtures.
+Validation	Run xfstests and power-cut tests on Tru64 v4	After directory support, use mkfs_advfs -T in a disposable VM. Publish kernel config, KASAN results, failures, skips, seeds and replay checks.
+Validation	Verify interoperability on a genuine Tru64 system	Document image provenance and confirm Tru64 can read, check and recover Linux-written copies. Record unavailable hardware as a blocker.
+Validation	Resolve Debian 7.3.8 module build failures	Recheck advfs_dir.c create callback and advfs_super.c fs_holder_ops on 7.3.8+deb13-amd64. Add coverage alongside 6.18 or document unsupported versions.
+Validation	Isolate userspace and kernel build products	Building the module first can leave non-PIE objects in lib/advfs. Verify both build orders from clean trees without linker errors.
+Upstream readiness	Retire the private v4 layout after qualification	Once Tru64 xfstests run, document migration, test the new mkfs default and retain explicit refusal of incompatible layouts.
+Upstream readiness	Publish an experimental out-of-tree release	Follow the release policy. Attach versioned evidence, checksums, limitations and recovery instructions. Mark it as a prerelease.
+Upstream readiness	Document users and maintainers for Linux review	Collect consented use cases, explain kernel integration and identify maintainers. Prepare an early linux-fsdevel inquiry for review.
+Upstream readiness	Prepare the Linux filesystem patch series	Check current VFS interfaces and licensing, include tools and fstests evidence, document review feedback and remaining blockers.
