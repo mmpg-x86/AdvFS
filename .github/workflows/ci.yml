@@ -11,12 +11,14 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    container: debian:trixie
+    container:
+      image: debian:trixie
+      options: --shm-size=2g
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        target: [userspace, kernel]
+        target: [userspace, kernel, tru64]
     steps:
       - name: Install build tools
         run: |

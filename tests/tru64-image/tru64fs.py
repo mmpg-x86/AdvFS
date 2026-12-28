@@ -1149,15 +1149,19 @@ class FileSet:
             m[po + o % PG:po + o % PG + k] = data[:k]
             data, o = data[k:], o + k
 
-    def content(self, n):
-        out = b''.join(n.bf.read(p) for p in range(rup(n.size, PG) // PG))
+    def content_md5(self, n):
+        # The sparse fixture has an 8 GiB hole. Hash one page at a time.
+        digest = hashlib.md5()
+        end = n.frag_page * PG if n.frag[1] else n.size
+        for offset in range(0, end, PG):
+            digest.update(n.bf.read(offset // PG)[:end - offset])
         if n.frag[1]:
             fb = self.files.get(self.frag_tag) or self.orig.fragbf
             o, k = n.frag[0] * 1024, n.size - n.frag_page * PG
             a = b''.join(fb.read(p)
                          for p in range(o // PG, (o + k - 1) // PG + 1))
-            out = out[:n.frag_page * PG] + a[o % PG:o % PG + k]
-        return out[:n.size]
+            digest.update(a[o % PG:o % PG + k])
+        return digest.hexdigest()
 
     # -- frags: bs_bitfile_sets.c --------------------------------------
 
@@ -1633,7 +1637,7 @@ class FileSet:
                     self.files.get(n.tag, n.bf)
                 m = n.copy()
                 m.bf = bf
-                md5 = hashlib.md5(self.content(m)).hexdigest()
+                md5 = self.content_md5(m)
             out.append('%s|%s|%04o|%d|%d|%d|%d|%d.%09d|%s|%s' % (
                 path, t, stat.S_IMODE(n.mode), n.uid, n.gid, n.size,
                 n.nlink, *n.mtime, extra, md5))
