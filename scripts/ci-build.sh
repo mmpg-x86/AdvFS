@@ -21,6 +21,14 @@ run() {
         run make all
         run make test
         ;;
+    tru64)
+        # tmpfs supports the complete set of attributes on the salvage target.
+        # Keep the large mkfs reference images on disk.
+        run make -j2 tru64 SEED=1 RUNS=20 DUMPS=10 SALVAGE_TMPDIR=/dev/shm
+        dir=$(mktemp -d)
+        run sh tests/t64sim/build.sh "$dir"
+        run env JOBS=2 sh tests/t64sim/run.sh "$dir" 800 1
+        ;;
     kernel)
         dir=$(mktemp -d)
         run pahole --version
