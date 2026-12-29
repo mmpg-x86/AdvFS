@@ -81,6 +81,10 @@ volume to a new one.
 
 ## Development flow
 
+See [GitHub maintenance](docs/process/github.md) for the backlog and branch
+inventory, and the [release policy](docs/process/release-policy.md) for CI
+evidence and support status.
+
 Every commit that changes C code is reviewed by
 [sashiko](https://github.com/sashiko-dev/sashiko), using its Linux kernel
 profile for `advfs-linux/` and a NetBSD profile kept in `.sashiko/netbsd/` for
