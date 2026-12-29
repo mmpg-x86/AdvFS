@@ -87,6 +87,21 @@ void sim_free(const void *p)
 	free(m);
 }
 
+/* During the replay write test, check ownership at the exact point
+ * where the shrinker is allowed to remove an idle buffer again. */
+static struct xarray *watched;
+static struct t64_buf *selected;
+
+void sim_xa_unlock(struct xarray *x)
+{
+	CHECK(x->locked);
+	if (x == watched && selected) {
+		CHECK(selected->refs.v > 1);
+		selected = NULL;
+	}
+	x->locked = false;
+}
+
 static u32 xa_pos(const struct xarray *x, unsigned long index)
 {
 	u32 i = 0;
@@ -104,6 +119,10 @@ void *xa_find(const struct xarray *x, unsigned long *index, unsigned long last,
 	(void)what;
 	if (i == x->n || x->e[i].index > last)
 		return NULL;
+	if (x == watched) {
+		CHECK(x->locked);
+		selected = x->e[i].p;
+	}
 	*index = x->e[i].index;
 	return x->e[i].p;
 }
@@ -362,6 +381,7 @@ int bdev_rw_virt(struct block_device *bdev, u64 sector, void *data, size_t len,
 {
 	const u64 off = sector * T64_BLK;
 
+	CHECK(!watched || !watched->locked);
 	if (!(op & REQ_OP_WRITE)) {
 		vol_read(bdev->vd, off, data, len);
 		return 0;
@@ -987,11 +1007,49 @@ static void history(void)
 	unmount();
 }
 
+/* A clean page precedes a replay pin. A failed write keeps the pin,
+ * a retry drops it, and both pages must then be reclaimable. */
+static void check_write_pinned(void)
+{
+	struct shrink_control sc = { .nr_to_scan = 8 };
+	struct t64_vol *v = &vol[1];
+	struct t64_buf *clean, *dirty;
+
+	vols = 1;
+	CHECK(!t64_bufs_init(&sb, &ts.bufs));
+	v->all_bufs = &ts.bufs;
+	v->bdev = &bdevs[1];
+	*v->bdev = (struct block_device){ .vd = 1, .bytes = sizeof(disk[1]) };
+	clean = t64_buf_get(v, 0);
+	dirty = t64_buf_get(v, META_START);
+	CHECK(!IS_ERR(clean) && !IS_ERR(dirty));
+	CHECK(t64_buf_pin(dirty));
+	t64_buf_put(clean);
+	t64_buf_put(dirty);
+
+	watched = &v->bufs;
+	io_fails = 1;
+	CHECK(t64_vol_write_pinned(v) == -EIO);
+	CHECK(!nr_ops && clean->refs.v == 1 && dirty->refs.v == 2);
+	io_fails = 0;
+	CHECK(!t64_vol_write_pinned(v));
+	CHECK(nr_ops == 1 && ops[0].off == META_START * T64_BLK);
+	CHECK(!t64_vol_write_pinned(v) && nr_ops == 1);
+	watched = NULL;
+	op_drop(0);
+	CHECK(ts.bufs.shrinker->scan_objects(ts.bufs.shrinker, &sc) == 2);
+	CHECK(!v->bufs.n);
+	unmount();
+	memset(&count, 0, sizeof(count));
+	has_failed = false;
+}
+
 int main(int argc, char **argv)
 {
 	u64 first = argc > 1 ? strtoull(argv[1], NULL, 0) : 1;
 	u64 n = argc > 2 ? strtoull(argv[2], NULL, 0) : 1000;
 
+	check_write_pinned();
 	verbose = argc > 3;
 	for (seed = first; seed < first + n; seed++) {
 		rng = mix(seed);

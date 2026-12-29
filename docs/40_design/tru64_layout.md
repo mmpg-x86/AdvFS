@@ -160,10 +160,9 @@ create or remove files, or change the owner or the group. All real Tru64 test
 volumes are refused for writing at the moment. The details are in the
 [roadmap](linux_production_roadmap.md#the-eleven-pieces-of-writing).
 
-**Known problem on main:** `t64_vol_write_pinned()` looks at a buffer without
-holding a reference, and the shrinker could free it at that moment. This can
-only happen with `tru64_write`, which is for tests only. It is the first thing
-to fix.
+During replay writeback, `t64_vol_write_pinned()` takes a reference under
+the XArray lock before testing the pin. The simulator checks that a failed
+write keeps the pin and that a successful retry allows reclamation.
 
 ### Safety conditions
 
