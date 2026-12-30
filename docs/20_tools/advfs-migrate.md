@@ -156,22 +156,23 @@ The tool checks that the clones are all there.  These are problems, which need
 For a volume of the Linux module, the tool replays the journal in memory.  A
 volume that was not unmounted then needs no option.
 
-The tool cannot replay the log of Tru64 UNIX.
+For a volume of Tru64 UNIX, the tool applies the log in memory, as Tru64 does
+when it recovers.  The files are copied with their last changes.  A volume that
+was not unmounted, and a volume of version 4, then need no option either.  The
+messages are those of
+[`fsck_advfs -S`](fsck_advfs.md#volumes-of-tru64-unix).
 
-| Tru64 volume | What happens without `-i` |
-|--------------|---------------------------|
-| version 2 or 3, unmounted | copied |
-| version 2 or 3, not unmounted | nothing is copied |
-| version 4 | nothing is copied, also if it was unmounted, unless nothing was ever written to its log |
+Some things about the log are problems, and need `-i`:
 
-On version 4 the last changes can be in the log only, also after a clean
-unmount.  Whenever the log can be needed, the tool says:
+- The log cannot be used: it is damaged, or it has no record although the domain
+  was not unmounted.  With `-i` the files are copied as they are without the
+  log.
+- A part of the log is damaged, and the changes behind it are left out.
+- The domain was unmounted, but the end of its log is damaged.  The log is not
+  applied then.
+- Changes were not finished.  They are left out as far as possible.
 
-```
-The last changes can be in the log of Tru64 UNIX only, also after a clean unmount.  This tool cannot replay it.
-```
-
-Without `-i` it then stops:
+Without `-i` the tool then stops:
 
 ```
 Nothing is copied.  With -i it goes on without what is missing.
@@ -181,7 +182,8 @@ Nothing is copied.  With -i it goes on without what is missing.
 the copy starts.  Other examples are:
 
 - a volume that was not given,
-- a journal that cannot be used,
+- a journal or a Tru64 log that cannot be used,
+- changes in a Tru64 log that were not finished,
 - maps of Tru64 files that do not agree with the storage bitmap,
 - a source that is itself a copy which was interrupted.  It has the attribute
   of [an interrupted run](#an-interrupted-run): `The source is a copy itself,
