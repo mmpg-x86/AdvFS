@@ -1088,14 +1088,16 @@ struct advfs_run {
 
 /*
  * What the transaction for an extent map can take along: runs that the map
- * is new to, runs that it has lost, and mcells that it does not need any more.
- * With the two mcells of the map that is at most 14 pages and 27 records.
+ * is new to, runs that it has lost, mcells that it does not need any more, and
+ * new ones. With the two mcells of the map that is at most 16 pages and 31
+ * records, two of them for each new mcell.
  */
 #define ADVFS_SET_RUNS		8
 #define ADVFS_SET_PAGES		4
 #define ADVFS_CLEAR_RUNS	14
 #define ADVFS_CLEAR_PAGES	5
 #define ADVFS_CLEAR_CELLS	3
+#define ADVFS_NEW_CELLS		2
 
 /* Runs, each on one page of the SBM, that are to go into one transaction */
 struct advfs_bits {
