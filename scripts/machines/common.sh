@@ -173,6 +173,15 @@ run() {
 	(cd "$T/$tree" && ADVFS_ANY_KERNEL=$any ADVFS_TOOLS_DIR=$T/$tools/tools scripts/qemu-xfstests.sh -o "$RUN" \
 	    "${opts[@]}" "$(K "$kernel")" "$ko" "$@") > "$RUN.log" 2>&1
 	mv "$RUN.log" "$RUN/run.log" 2>/dev/null
+	if [ ! -f "$RUN/summary.txt" ]; then
+		# Not again and again when something is wrong with this computer
+		sleep 120
+		if grep -q 'in use by another run' "$RUN/run.log" "$RUN.log" 2>/dev/null; then
+			say "$label: the drive is in use, trying again"
+			BAD=0
+			return
+		fi
+	fi
 	BAD=$(triage "$RUN" "$label" "$cmd")
 	rm -f "$CT/state/$MACHINE.run"
 	say "$label: $(awk '{ n[$1]++ } END { for (r in n) printf "%s %d, ", r, n[r] }' "$RUN/summary.txt" 2>/dev/null)$BAD to look at"
