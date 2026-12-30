@@ -103,8 +103,8 @@ def one_file(name, p, want):
         fail(name, 'has', st.st_nlink, 'links')
     if kind == 'f':
         with open(p, 'rb') as f:
-            data = f.read()
-        if len(data) != int(size) or hashlib.md5(data).hexdigest() != md5:
+            got = hashlib.file_digest(f, 'md5').hexdigest()
+        if st.st_size != int(size) or got != md5:
             fail(name, 'has other data')
 
 
