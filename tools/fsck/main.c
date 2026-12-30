@@ -212,6 +212,7 @@ replay_only(advfs_dom_t *dom)
 	int rc;
 
 	advfs_dom_discard(dom);
+	(void)advfs_dom_identify(dom);	/* as it was when it was opened */
 	advfs_dom_load(dom);
 	rc = advfs_jrnl_load(dom, &j, false);
 	if (rc == ADVFS_E_OK)
@@ -252,6 +253,7 @@ replay_first(advfs_dom_t *dom, enum mode mode, const advfs_check_opt_t *opt,
 		return EX_OPER;
 	}
 	advfs_dom_discard(dom);
+	(void)advfs_dom_identify(dom);	/* as it was when it was opened */
 	advfs_dom_load(dom);
 	ret = replay(dom, mode, &nerr, &njunk, &replayed, null);
 	if (ret == EX_CLEAN && junk > 0 &&
