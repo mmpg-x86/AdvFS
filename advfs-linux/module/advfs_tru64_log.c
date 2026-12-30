@@ -98,11 +98,12 @@ static bool t64_log_block_ok(advfs_log_pg_t *pg, u32 i)
 
 static const advfs_log_rec_hdr_t *t64_log_hdr(const advfs_log_pg_t *pg, u32 off)
 {
-	const advfs_log_rec_hdr_t *rh = (const void *)&pg->data[off];
+	const advfs_log_rec_hdr_t *rh;
 	u32 words;
 
 	if (off > T64_LOG_WORDS - T64_LOG_HDR_WORDS)
 		return NULL;
+	rh = (const void *)&pg->data[off];
 	words = ADVFS_R32(rh->wordCnt);
 	if (words <= T64_LOG_HDR_WORDS || words > T64_LOG_WORDS - off)
 		return NULL;
