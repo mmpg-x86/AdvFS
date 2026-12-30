@@ -44,6 +44,10 @@ if HP's code found damage, and 2 if this program cannot do it. Then the volumes
 are as they were. With 3 writing them failed, and they can have a part of the
 changes.
 
+The kernel reads the maps of the reserved files, such as the BMT, when it opens
+the domain, and not again during the recovery. `recover` does the same: a record
+for a page of the BMT that only a record in the log adds is damage to it.
+
 The log itself stays as it is, and the volume stays marked as mounted. Replaying
 it again does the same again.
 

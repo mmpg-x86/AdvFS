@@ -29,6 +29,7 @@ struct page {
 struct image {
 	int fd;
 	char *map;
+	char *old;		/* before the replay */
 	size_t blks;
 	char *dirty;		/* a byte for each page of the volume */
 };
@@ -187,7 +188,20 @@ page_addr(int vdi, uint32T blk)
 	return im->map + (size_t)blk * BS_BLKSIZE;
 }
 
-/* A page of the BMT, or of the RBMT for reserved files */
+/* The same page as it was before the replay */
+static char *
+old_addr(int vdi, uint32T blk)
+{
+	char *now = page_addr(vdi, blk);
+
+	return now ? images[vdi - 1].old + (now - images[vdi - 1].map) : NULL;
+}
+
+/*
+ * A page of the BMT, or of the RBMT for reserved files. The kernel reads the
+ * maps of the reserved files when it opens the domain, and no pass of the
+ * recovery reads them again. So the maps are those from before the replay.
+ */
 static bsMPgT *
 meta_page(int vdi, uint32T page, int rsvd)
 {
@@ -196,15 +210,19 @@ meta_page(int vdi, uint32T page, int rsvd)
 	uint32T blk;
 	int pvdi, ok;
 
-	if (page == 0 && (rsvd || !RBMT_THERE(&dom)))
+	if (page == 0 && !rsvd && !RBMT_THERE(&dom))
 		return (bsMPgT *)page_addr(vdi, MSFS_RESERVED_BLKS);
+	if (page == 0 && rsvd)
+		return (bsMPgT *)old_addr(vdi, MSFS_RESERVED_BLKS);
 	id.page = 0;
 	id.cell = RBMT_THERE(&dom) && !rsvd ? BFM_BMT : BFM_RBMT;
 	if (++depth > 1000)
 		cannot("the map of the BMT needs itself");
 	ok = find_page(vdi, id, 1, page, &pvdi, &blk);
 	depth--;
-	return ok ? (bsMPgT *)page_addr(pvdi, blk) : NULL;
+	if (!ok)
+		return NULL;
+	return (bsMPgT *)(rsvd ? old_addr(pvdi, blk) : page_addr(pvdi, blk));
 }
 
 static bfAccessT *
@@ -477,6 +495,10 @@ open_volume(const char *path)
 	im.map = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE,
 	    im.fd, 0);
 	if (im.map == MAP_FAILED)
+		cannot("%s: %s", path, strerror(errno));
+	/* Changes only get into the file at the end */
+	im.old = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, im.fd, 0);
+	if (im.old == MAP_FAILED)
 		cannot("%s: %s", path, strerror(errno));
 	im.dirty = calloc(im.blks / ADVFS_PGSZ_IN_BLKS + 1, 1);
 	pg = (bsMPgT *)(im.map + MSFS_RESERVED_BLKS * BS_BLKSIZE);
