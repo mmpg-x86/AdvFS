@@ -86,6 +86,8 @@ struct dentry;
 struct folio;
 struct iattr;
 struct iomap;
+struct iov_iter;
+struct kiocb;
 struct readahead_control;
 struct writeback_control;
 
