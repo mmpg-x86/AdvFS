@@ -3,6 +3,8 @@
 # Memory and the disk fail while the filesystem is used, see tests/machines/faults.py.
 # For scripts/qemu-xfstests.sh, which runs it in a VM. The seed and the format come from
 # scripts/machines/fuzz.sh.
+# TOMOYO panics when it gets no memory, so it stays off.
+# kernel parameters: lsm=capability
 # test images: tests/machines
 set -u
 umount /mnt/test 2>/dev/null

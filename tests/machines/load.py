@@ -125,7 +125,10 @@ def vol_ioctl(nr, path, vd):
         os.close(fd)
 
 def check(vols, when):
-    run("/opt/advfs/fsck_advfs", "-n", "--strict", *vols)
+    try:
+        run("/opt/advfs/fsck_advfs", "-n", "--strict", *vols)
+    except Bad as e:
+        raise Bad(f"after {when}: {e}")
     if V5 and shutil.which("v5check"):
         run("v5check", *vols)
     tally("checks")
