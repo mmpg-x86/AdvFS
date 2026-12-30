@@ -471,6 +471,37 @@ def tail(name, old, opts):
                 run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
     umount()
 
+def stored_behind(name, old, opts):
+    """What mmap stores behind the end must not be seen when the file grows"""
+    put(old)
+    if not mount(opts):
+        return
+    f = files()[0]
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.c_int] * 3 + [ctypes.c_long]
+    for size in 1, 1000, 1024, 3000, 2 * PG + 4095:
+        for how in 'truncate', 'write', 'near write':
+            with open(f.path, 'r+b', buffering=0) as fd:
+                os.truncate(f.path, 0)
+                fd.write(b'x' * size)
+                off = size // 4096 * 4096
+                at = libc.mmap(None, 4096, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd.fileno(), off)
+                ctypes.memset(at + size - off, 0x73, 4096 - (size - off))
+                end = {'truncate': 3 * PG, 'write': 3 * PG + 5, 'near write': off + 4090}[how]
+                if how == 'truncate':
+                    os.truncate(f.path, end)
+                else:
+                    os.pwrite(fd.fileno(), b'y', end)
+                libc.munmap(ctypes.c_void_p(at), ctypes.c_size_t(4096))
+                for again in 'at once', 'read again':
+                    have = os.pread(fd.fileno(), end, 0)
+                    if have[size:] != bytes(max(end - size, 0)):
+                        fail('%s: %s, size %d: stored data behind the old end, %s' % (name, how, size, again))
+                    os.fsync(fd.fileno())
+                    run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+    umount()
+
 def damaged(rnd, name, old, opts):
     """With a wrong bitmap a block could be given to two files"""
     def refused(what, img):
@@ -760,6 +791,7 @@ for name in [c for c in cases if c in me] or cases:
         fsx(rnd, name, old, opts)
         full(rnd, name, old, opts)
         tail(name, old, opts)
+        stored_behind(name, old, opts)
         damaged(rnd, name, old, opts)
         bad_disk(rnd, name, old, opts)
     else:
