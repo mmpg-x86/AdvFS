@@ -2724,6 +2724,11 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 		mutex_unlock(&ii->xt_lock);
 		err = filemap_write_and_wait_range(inode->i_mapping, from,
 		    size - 1);
+		/* Whoever waited for the data before has taken the error away.
+		 * The pages are clean since then, but not on disk. So any error
+		 * counts, for as long as the inode is in memory. */
+		if (!err)
+			err = errseq_check(&inode->i_mapping->wb_err, 0);
 		mutex_lock(&ii->xt_lock);
 		/* Not with old data in the blocks. fsync() gets the error as
 		 * well, from where writeback has noted it. */
@@ -2850,18 +2855,24 @@ int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 
 	if (!err || err == -ENODATA)
 		return 0;
+	/* Memory pressure would drop it. Keep it if this can work later. The
+	 * next fsync() tries again. It is no error of the mapping: with one of
+	 * those the file could not grow any more. If there is one already, a
+	 * write of the data has failed, and another try would not help. */
+	if ((err == -ENOSPC || err == -ENOMEM) &&
+	    !errseq_check(&inode->i_mapping->wb_err, 0)) {
+		errseq_set(&inode->i_sb->s_wb_err, err);
+		mark_inode_dirty(inode);
+		return err;
+	}
 	/* It is taken for clean now, and nobody may have waited for this. Who
 	 * syncs the file next gets the error. This is not mapping_set_error():
 	 * its flag is for the next one who waits for the data, and that is
-	 * advfs_store_inode(), which would not store the inode then. */
+	 * advfs_store_inode(), which would not store the inode then. It does
+	 * not stay dirty: after an error of the data the next try would fail
+	 * too. */
 	__filemap_set_wb_err(inode->i_mapping, err);
 	errseq_set(&inode->i_sb->s_wb_err, err);
-	/* Memory pressure would drop it. Keep it if this can work later. That
-	 * is not so after an I/O error: it can be one of the data, whose pages
-	 * are clean now, and the next try would give the file blocks with old
-	 * contents. */
-	if (err == -ENOSPC || err == -ENOMEM)
-		mark_inode_dirty(inode);
 	return err;
 }
 
