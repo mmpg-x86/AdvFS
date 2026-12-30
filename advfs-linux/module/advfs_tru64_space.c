@@ -401,7 +401,7 @@ static struct t64_mcell *t64_take_mcell(struct t64_bmt_page_hdr *h, u32 page,
 	    free > T64_MCELLS)
 		return ERR_PTR(-EUCLEAN);
 	mc = (void *)h + T64_MCELL_OFF(*mcid);
-	if (mc->tag.num && mc->set_tag.num)
+	if (mc->tag.num || mc->set_tag.num)
 		return ERR_PTR(-EUCLEAN);
 	h->next_free_mcid = mc->next_mcid;
 	h->free_cnt = cpu_to_le32(free - 1);
