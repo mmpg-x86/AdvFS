@@ -7,7 +7,7 @@
 #   ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
 #       tests/vm/tru64-log-end.sh
 set -u
-[ -f /images/v4-basic.img ] || exit 77
+[ -f /images/v4-basic.img ] && [ -f /images/v4-dirtylog.img ] || exit 77
 umount /mnt/test 2>/dev/null
 cat > /tmp/logend.py <<'P'
 import os, struct, subprocess, sys
@@ -62,6 +62,12 @@ def damage(img, *pages):
         img[at + 5 * 512 + 1] ^= 0x55
     return bytes(img)
 
+def zero(img, *pages):
+    img = bytearray(img)
+    for at in pages:
+        img[at:at + PG] = bytes(PG)
+    return bytes(img)
+
 old = open('/images/v4-basic.img', 'rb').read()
 SET = 'fileset=basic'
 put(old)
@@ -103,9 +109,9 @@ def look(what, img, opts, must, message=''):
 look('clean', clean, SET, [last])
 look('crash', crash, SET, [last])
 skipped = 0
-for n in 1, 2, 3, 5, 9:
-    what = 'clean, %d damaged pages' % n
-    img = damage(clean, *[newest(clean, k) for k in range(n)])
+for how, n in [(how, n) for how in (damage, zero) for n in (1, 2, 3, 5, 9)]:
+    what = 'clean, %d pages, %s' % (n, how.__name__)
+    img = how(clean, *[newest(clean, k) for k in range(n)])
     # The last records of an unmount have nothing to do. If the end is one of
     # them, the replay is harmless.
     skip = look(what, img, SET, [last])
@@ -120,8 +126,10 @@ for n in 1, 2, 3, 5, 9:
         look(what + ', written', get(len(old)), SET, [0o604])
     elif not skip:
         fail(what + ': cannot be written')
-if not skipped:
-    fail('there was always nothing to do')
+    if n == 9 and not skipped:
+        fail(what + ': there was always nothing to do')
+    if n == 9:
+        skipped = 0
 at = log_pages(clean)
 other = at[(at.index(newest(clean)) + 5) % len(at)]
 if look('clean, a page that is not needed', damage(clean, other), SET, [last]):
@@ -138,6 +146,78 @@ mount(SET, '-r')
 was = os.stat(name).st_mode & 0o777
 run('umount', M)
 look('only the first page, damaged', damage(one, at[0]), SET, [was], 'is not complete')
+
+def attributes(img, opts):
+    put(img)
+    if not mount(opts):
+        fail('v4-dirtylog: no mount: ' + run('dmesg').stdout[-400:])
+        return None, ''
+    log = run('dmesg').stdout
+    st = [os.stat(os.path.join(d, n)) for d, dirs, names in os.walk(M) for n in sorted(dirs + names)]
+    run('umount', M)
+    return sorted((x.st_ino, x.st_mode, x.st_uid) for x in st), log
+
+def unmounted(img):
+    """The mark that Tru64 makes. It leaves the last changes in the log."""
+    at = 32 * 512 + 16 + 6 * 292 + 24       # the attributes of the volume
+    while img[at + 2] != 3:
+        at += (struct.unpack_from('<H', img, at)[0] + 3) // 4 * 4
+    if struct.unpack_from('<I', img, at + 12)[0] != 1:
+        sys.exit('FAIL: not marked as mounted')
+    return img[:at + 12] + struct.pack('<I', 2) + img[at + 16:]
+
+# A new volume of ours. The page behind the last record was never written, which
+# is no damage.
+SET = 'fileset=default'
+size = 256 << 20
+put(bytes(size))
+r = run('/opt/advfs/mkfs_advfs', '-F', '-T', '-s', '256m', VDA)
+if r.returncode:
+    sys.exit('FAIL: mkfs_advfs: ' + r.stdout)
+if not mount(SET + ',tru64_write', '-w'):
+    sys.exit('FAIL: no mount of a new volume: ' + run('dmesg').stdout[-400:])
+os.chmod(M, 0o710)
+fd = os.open(M, os.O_RDONLY)
+os.fsync(fd)
+os.close(fd)
+img = unmounted(get(size))
+run('umount', M)
+put(img)
+for how in '-r', '-w':
+    if not mount(SET + (',tru64_write' if how == '-w' else ''), how):
+        fail('new volume, %s: no mount: %s' % (how, run('dmesg').stdout[-400:]))
+        continue
+    log = run('dmesg').stdout
+    if os.stat(M).st_mode & 0o777 != 0o710 or 'damaged' in log or 'replayed in memory' not in log:
+        fail('new volume, %s: mode %o: %s' % (how, os.stat(M).st_mode, log[-400:]))
+    run('umount', M)
+
+# A page with several records, and one does not lead to the others any more
+SET = 'fileset=dirty'
+crash = open('/images/v4-dirtylog.img', 'rb').read()
+page = newest(crash)
+place, number = struct.unpack_from('<II', crash, page + 32)
+if not number or place >> 16 == 0:
+    sys.exit('FAIL: v4-dirtylog has one record in the last page')
+clean = unmounted(crash)
+new, old = attributes(crash, SET)[0], attributes(crash, SET + ',norecovery')[0]
+if new == old:
+    fail('v4-dirtylog: nothing to replay')
+if attributes(clean, SET)[0] != new:
+    fail('v4-dirtylog, unmounted: the log was not replayed')
+skipped, at = 0, page + 32
+while True:
+    off, number = struct.unpack_from('<II', clean, at)
+    if not number:
+        break
+    have, log = attributes(clean[:at + 4] + bytes(4) + clean[at + 8:], SET)
+    skipped += 'end of the log is damaged' in log
+    if have != old:
+        fail('v4-dirtylog, unmounted, record %d without the next one: replayed' % ((at - page - 32) // 4))
+    at = page + 32 + (off >> 16) * 4
+if not skipped:
+    fail('v4-dirtylog: there was always nothing to do')
+print('v4-dirtylog: skipped with %d damaged records' % skipped)
 print('%d failures' % bad)
 sys.exit(bad != 0)
 P

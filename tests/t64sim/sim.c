@@ -551,6 +551,7 @@ struct action {
 static u8 base[MAX_META][ADVFS_PGSZ];	/* before the first action */
 static u8 now[MAX_META][ADVFS_PGSZ];
 static struct action *acts;
+static const __le32 domain_id[2] = { 0x1234, 0x5678 };
 static bool was_clean;			/* the last mount ended with an unmount */
 static u32 nr_acts, max_acts;
 static u32 last_txn, durable_txn, nr_data;
@@ -786,8 +787,7 @@ static int mount_ro(struct t64_log_end *end)
 	ts.version = 4;
 	ts.set_dir_tag = -(1 * T64_RSVD_TAGS + 2);
 	ts.log_tag = -(log_vd * T64_RSVD_TAGS + 3);
-	ts.domain_id[0] = 0x1234;
-	ts.domain_id[1] = 0x5678;
+	memcpy(ts.domain_id, domain_id, sizeof(domain_id));
 	err = t64_bufs_init(&sb, &ts.bufs);
 	if (err)
 		return err;
@@ -902,6 +902,23 @@ static void start(struct t64_log_end *end)
 	CHECK(same(now, &bad));
 }
 
+/* A new log, as Tru64 and mkfs_advfs make it */
+static void format_log(void)
+{
+	static advfs_log_pg_t pg;
+	u32 i;
+
+	memset(&pg, 0, sizeof(pg));
+	pg.hdr.pgType = pg.trlr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
+	memcpy(&pg.hdr.dmnId, domain_id, sizeof(pg.hdr.dmnId));
+	pg.trlr.dmnId = pg.hdr.dmnId;
+	for (i = 0; i < LOG_PAGES; i++) {
+		pg.data[0] = ADVFS_W32(i + 1);
+		memcpy(disk[log_vd] + (LOG_START + i * T64_PG_BLKS) * T64_BLK,
+		    &pg, sizeof(pg));
+	}
+}
+
 static void history(void)
 {
 	static struct t64_log_end end;
@@ -926,6 +943,7 @@ static void history(void)
 	}
 	has_failed = false;
 	was_clean = true;
+	format_log();
 	look(&end);
 	CHECK(!end.lsn && !end.page);
 	if (rnd(2)) {
