@@ -216,6 +216,7 @@ class Base:
         n = rnd.choice((1, 1, 1, 2, 3))
         self.sizes = [rnd.choice((128, 256, 512)) * MIB for _ in range(n)]
         self.ledger, self.next = {}, 1
+        self.room = sum(self.sizes) // 2    # for files. The oldest copies stay in the count
         subprocess.run(["losetup", "-D"])
         time.sleep(0.2)
         self.work, self.vols, self.old = (slices(d, self.sizes) for d in disks)
@@ -304,6 +305,9 @@ class Base:
             else:
                 size = rnd.choice((0, 40, 700, 4096, 5000, 9000, 40000, 70000, 70000, 300000, MIB, 3 * MIB))
                 size += rnd.randrange(3) if size > 40 else 0
+                if size > self.room:
+                    size = 40
+                self.room -= size
                 e = dict(kind="file", id=fid, size=size, holes=[], mode=rnd.choice((0o644, 0o600, 0o755)),
                          uid=rnd.choice((0, 1000, 2000)))
                 if size > 60000 and rnd.random() < 0.2:
