@@ -2,10 +2,12 @@
 
 This file covers the on-disk layouts that Tru64 UNIX wrote, versions 1 to 4.
 The requirements are in [format_requirements.md](format_requirements.md), the
-order of the work is in the [roadmap](linux_production_roadmap.md), and the
-test numbers are in [results.md](../50_validation/results.md).
+order of the work is in the [roadmap](linux_production_roadmap.md), the steps
+of each change in [tru64_write_steps.md](tru64_write_steps.md), and the test
+numbers are in [results.md](../50_validation/results.md).
 
-Development is paused. Only what this file calls "on main" is done.
+What this file calls "on main" is merged. What it says about the branch
+`kernel/tru64-space` is in review and not on main.
 
 ## Where the layout comes from
 
@@ -145,8 +147,8 @@ the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
 | 1 | A list of what a real volume holds, and copies of real volumes read in every full test run | Not on main as a test |
 | 2 | An own cache for metadata pages, no buffer heads. The reader moves to it | On main |
 | 3 | A log writer in Tru64's format, with a power cut simulator | On main |
-| 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main in part. Changing the owner is missing |
-| 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | Unfinished, parked |
+| 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main in part. Changing the owner is on `kernel/tru64-space` |
+| 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | On `kernel/tru64-space`, in review |
 | 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | Not started |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
@@ -160,10 +162,17 @@ create or remove files, or change the owner or the group. All real Tru64 test
 volumes are refused for writing at the moment. The details are in the
 [roadmap](linux_production_roadmap.md#the-eleven-pieces-of-writing).
 
+The branch `kernel/tru64-space` adds new data for growing files and holes,
+truncate, changing owner and group, the usage in the quota files, a growing BMT,
+extents over many mcells, and the free space in `statfs`. See
+[tru64_write_steps.md](tru64_write_steps.md). Creating and removing files is
+still missing, and real Tru64 volumes are still refused.
+
 **Known problem on main:** `t64_vol_write_pinned()` looks at a buffer without
 holding a reference, and the shrinker could free it at that moment. This can
-only happen with `tru64_write`, which is for tests only. It is the first thing
-to fix.
+only happen with `tru64_write`, which is for tests only. It is fixed in
+[PR 68](https://github.com/mmpg-x86/AdvFS/pull/68), which is not merged as far as
+known.
 
 ### Safety conditions
 
@@ -171,7 +180,8 @@ to fix.
 
 - Domains with clone filesets, several volumes or striped files, and version 3,
   are explicitly read-only, with a message, until their piece exists.
-- A file with a fragment must not grow before piece 6.
+- A file with a fragment must not grow before piece 6. On
+  `kernel/tru64-space` its size cannot change at all.
 - Only drives with a logical sector of 512 bytes are written. A physical sector
   of 4 KiB is fine.
 - The log is proven against HP's recovery code in user space.
@@ -179,6 +189,27 @@ to fix.
   Tru64 structures itself when it mounts for writing.
 - Device files are not created until the mapping of numbers is known.
 - Tests write only to copies, and compare bytes.
+
+On `kernel/tru64-space` the module also refuses to write a domain whose bitmap
+does not count pages of 8 KiB, has a wrong XOR word, or does not have the blocks
+of the reserved files, tag directories and frag files as used, and one with a
+quota file that it cannot keep. The full list is in
+[tru64_write_steps.md](tru64_write_steps.md#what-is-checked-before-a-domain-is-written-to).
+
+### What the module relies on when it uses and frees space
+
+This is what the code on `kernel/tru64-space` reads and writes. It was built
+after HP's source and is tested on generated volumes only.
+
+| Structure | What the module relies on |
+|---|---|
+| Storage bitmap | One bit for each page of 8 KiB. A page of the bitmap has a number, then the XOR of all its data words, then 2,046 words for 65,472 bits. The XOR word is checked at mount and kept current |
+| Free mcells, BMT | A list of free mcells in each page, with their count in the page header. A list of the pages that have free ones, which starts in the record `BSR_MCELL_FREE_LIST` (7) of page 0 |
+| Free mcells, RBMT | Only in its last page |
+| New BMT pages | The page number has 27 bits of `id_version`, the version is above it. The extent is in the RBMT. The recovery finds the pages of the BMT with it, so it is in its place before a record changes a new page |
+| Extents | `BSR_XTNTS` has 2 entries (one extent and the end). Records `BSR_XTRA_XTNTS` in a chain have up to 32 (31 extents). The last entry only has the end, and the next record starts there. `mcellCnt` in `BSR_XTNTS` counts the records |
+| Quota files | An entry for each id at id * 48 bytes, with large limits. Blocks in units of 512 bytes, with fragments, and the number of files. An entry can cross a page, a field does not. They are kept if `quotaStatus` of the fileset says so, for users and for groups |
+| Space after a crash | A file can have blocks behind its end |
 
 ## The tools plan
 

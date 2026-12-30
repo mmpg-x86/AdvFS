@@ -310,6 +310,10 @@ As for [version 3](#version-3), with these differences:
   overwrites blocks that a file already has, and changes its times and mode. It
   does not let files grow, fill holes, create or remove files, or change the
   owner or the group.
+- On the branch `kernel/tru64-space`, in review and not on main, it also lets
+  files grow and shrink, fills holes and changes owner and group. It still does
+  not create or remove files. See
+  [tru64_write_steps.md](tru64_write_steps.md).
 - It refuses to write, with a message, among others: several volumes, clones,
   damaged filesets, a log with changes that only Tru64 can finish, and devices
   that cannot write blocks of 512 bytes. All real Tru64 test volumes are
