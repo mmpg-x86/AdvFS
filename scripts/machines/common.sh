@@ -48,6 +48,9 @@ drive() {
 # Take the newest code. A tree that does not change keeps its built modules.
 update() {
 	local t ref
+	# The branches can change while a machine runs
+	# shellcheck disable=SC1091
+	[ ! -f "$CT/ct.conf" ] || . "$CT/ct.conf"
 	(
 		flock 8
 		git -C "$HARNESS" fetch -q origin || say "no fetch, going on with the old code"

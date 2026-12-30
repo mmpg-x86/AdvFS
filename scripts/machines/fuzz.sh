@@ -12,6 +12,22 @@ MACHINE=fuzz-$1
 SERIAL=${SERIAL:-S666NE0T340007} MIN=${MIN:-60}
 G=mainline-advfs-gcc-debug L=mainline-advfs-gcc-long
 
+# As triage in common.sh, but the kernel says with a stack trace that it got no memory, which
+# is what this test does to it
+eval "plain_$(declare -f triage)"
+triage() {
+	local d
+	for d in "$1"/*/; do
+		[ -f "$d/kernel-bugs.txt" ] || continue
+		awk '/(vmalloc error|allocation failure)/ { ok = NR }
+		    /Call Trace:/ && ok && NR - ok < 12 { next }
+		    /BUG:|WARNING:|KASAN:|UBSAN:|Oops:|Call Trace:|circular lock|inconsistent lock|recursive lock|suspicious RCU|general protection|unable to handle|blocked for more|soft lockup|unreferenced object|Kernel panic/ { n++ }
+		    END { exit !n }' "$d/console.log" ||
+		    sed -i "\\#$(cat "$d/test")#s/ !\$//" "$1/summary.txt"
+	done
+	plain_triage "$@"
+}
+
 note() { echo "$(date '+%F %T') $*" >> "$CT/state/$MACHINE.history"; }
 
 mounts() { # label, module tree, tools tree, sizes
