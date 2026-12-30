@@ -1,0 +1,95 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# xfs.sh -- Test machine 1: xfstests and our own tests, over and over.
+#
+# A round has version 4 on main and version 5, each with all of generic/auto under KASAN,
+# lockdep and kmemleak, then the tests of tests/vm, which include those for Tru64 volumes,
+# and one other combination that changes from round to round. A test that fails for the
+# first time runs three more times, to tell whether it always fails.
+MACHINE=xfs
+. "$(dirname "$0")/common.sh"
+SERIAL=${SERIAL:-S666NE0T340002} JOBS=${JOBS:-12}
+G=mainline-advfs-gcc-debug
+
+again() { # the arguments of run, without the tests
+	local res secs t flag i first=$RUN
+	[ "$BAD" -gt 0 ] && [ "$BAD" -le 20 ] || return 0
+	local -a args=("$@") tests=()
+	args[0]+=-again
+	while read -r res secs t flag; do
+		[ "$res" = pass ] || [ "$res" = notrun ] || {
+			[ -f "$CT/state/seen/${args[0]}-${t//\//-}" ] || tests+=("$t"); }
+	done < "$first/summary.txt"
+	[ ${#tests[@]} -gt 0 ] || return 0
+	mkdir -p "$CT/state/seen"
+	for i in 1 2 3; do run "${args[@]}" -- "${tests[@]}"; done
+	for t in "${tests[@]}"; do touch "$CT/state/seen/${args[0]}-${t//\//-}"; done
+}
+
+tru64() { # label, tree, module, kernel, tools: volumes with the layout of Tru64
+	# Only copies are used. The real ones must not leave this computer, nor must their
+	# contents, so do not copy the results of these.
+	ADVFS_TEST_IMAGES=$DATA/images/tru64 run "$@" -j 1 -t 3600 -d "$P" -- \
+	    tests/vm/tru64-images.sh
+	ADVFS_TEST_IMAGES=$CT/images/tru64-made run "$1-write" "${@:2}" -j 1 -t 3600 -d "$P" -- \
+	    tests/vm/tru64-write.sh
+}
+
+toolcheck() { # the tools against the module: this one starts its own guests
+	local ko out
+	ko=$(module main $G) || return
+	out=$CT/runs/$MACHINE/$(date +%m%d-%H%M%S)-tools-vs-kernel
+	now "tools-vs-kernel: $(git -C "$T/main" rev-parse --short HEAD) on $G"
+	mkdir -p "$out"
+	if (cd "$T/main" && ADVFS_LOG_DIR=$out tests/vm/tools-vs-kernel.sh "$(K $G)" "$ko" 1800) > "$out/run.log" 2>&1; then
+		note=pass
+		find "$out" -name '*.img' -delete
+	else
+		note=FAIL
+		bug tools-vs-kernel "tools-vs-kernel.sh: $(grep -am 1 -E 'FAIL|differ|ERROR|missing' "$out/run.log" || tail -n 1 "$out/run.log")" \
+		    "$out" "cd $T/main; tests/vm/tools-vs-kernel.sh $(K $G) $ko 1800"
+	fi
+	echo "$(date '+%F %T') tools-vs-kernel $(git -C "$T/main" rev-parse --short HEAD) $G: $note" >> "$CT/state/$MACHINE.history"
+}
+
+full() { # label, tree, module, kernel, tools, options...
+	run "$@" -- -g auto
+	again "$@"
+}
+
+own() { # label, tree, module, kernel, tools: tests/vm of this tree
+	local -a list
+	# Those that take hours are for the other machines
+	mapfile -t list < <(cd "$T/$2" && printf '%s\n' tests/vm/*.sh |
+	    grep -vE '/(tools-vs-kernel|tru64-(images|write|damage)|bench|speed|v5-long|v5-large|large-volume|v5-damage|kunit|machine-.*)\.sh$')
+	run "$@" -j "$JOBS" -t 3600 -d "$P" -- "${list[@]}"
+	again "$@" -j 4 -t 3600 -d "$P"
+}
+
+main() {
+	while :; do
+		P=$(drive "$SERIAL" 3) || { sleep 300; continue; }
+		update
+		n=$(counter xfs-round)
+		D=(-j "$JOBS" -t 7200 -d "$P")
+		full v4-kasan main main $G main "${D[@]}"
+		own v4-own main main $G main
+		tru64 tru64 main main $G main
+		toolcheck
+		export ADVFS_FORMAT="-x v5 -b 4k"
+		full v5-4k-kasan xfs5 v5 $G v5tools "${D[@]}"
+		unset ADVFS_FORMAT
+		own v5-own v5 v5 $G v5tools
+		case $((n % 6)) in
+		0) full v4-linux-6.18 main main 6.18.44-advfs-gcc-debug main "${D[@]}" ;;
+		1) ADVFS_FORMAT="-x v5 -b 16k" full v5-16k-kasan xfs5 v5 $G v5tools "${D[@]}" ;;
+		2) full v4-overlay main main $G main -O "${D[@]}" ;;
+		3) ADVFS_FORMAT="-x v5 -b 64k" QEMU_MEM=8192 full v5-64k-kasan xfs5 v5 $G v5tools \
+		    -j 5 -t 7200 -d "$P" ;;
+		4) full v4-clang main main mainline-advfs-llvm-debug main "${D[@]}" ;;
+		5) full v4-kcsan main main mainline-advfs-gcc-kcsan main "${D[@]}" ;;
+		esac
+		[ "${ONCE:-0}" = 0 ] || break
+	done
+}
+main "$@"; exit
