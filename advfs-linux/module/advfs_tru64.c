@@ -1917,6 +1917,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	struct t64_sb *ts;
 	u32 vd, i;
 	int err;
+	bool clean = true;
 
 	ts = kzalloc(sizeof(*ts), GFP_KERNEL);
 	if (!ts)
@@ -1967,6 +1968,11 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * unmount too */
 	for (vd = 1; vd <= T64_MAX_VD; vd++) {
 		if (ts->vol[vd] && ts->vol[vd]->state != T64_VD_VIRGIN &&
+		    ts->vol[vd]->state != T64_VD_DISMOUNTED)
+			clean = false;
+	}
+	for (vd = 1; vd <= T64_MAX_VD; vd++) {
+		if (ts->vol[vd] && ts->vol[vd]->state != T64_VD_VIRGIN &&
 		    (ts->vol[vd]->state != T64_VD_DISMOUNTED ||
 		     ts->version >= T64_RBMT_VERSION))
 			break;
@@ -1974,7 +1980,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (vd <= T64_MAX_VD && ts->norecovery) {
 		advfs_warn(sb, "the log is not replayed, files can be damaged or missing\n");
 	} else if (vd <= T64_MAX_VD || !sb_rdonly(sb)) {
-		err = t64_replay(sb, &end);
+		err = t64_replay(sb, clean, &end);
 		if (err) {
 			advfs_err(sb, "cannot replay the log: %d. Mount with norecovery to read the domain without its last changes.\n",
 			    err);
