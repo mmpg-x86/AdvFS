@@ -51,8 +51,10 @@ A transaction that was not finished has to be undone. That needs most of the
 kernel, so `recover` stops there with exit status 2.
 
 `test-recover.py` writes logs with the generator of `tests/tru64-image`, lets
-`recover` replay them, and compares every byte. What it taught us about the
-three passes of the recovery, where a record names the pass it is for:
+`recover` replay them, and compares every byte. `replayed` prints the pages as
+the replay of our tools sees them, and they are compared in the same way. What
+`recover` taught us about the three passes of the recovery, where a record names
+the pass it is for:
 
 - Version 4 begins with a pass for the RBMT. Only records that name it count.
 - In the metadata pass come all other records for files with a negative tag, in

@@ -1687,7 +1687,7 @@ salvage_tru64(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 	uint32_t i;
 	int top, fd, rc;
 
-	rc = advfs_t64_open(&t, dom, log);
+	rc = advfs_t64_open(&t, dom, log, false);
 	if (rc != ADVFS_E_OK)	/* ADVFS_E_CORRUPT would be a copy with gaps */
 		return rc == ADVFS_E_CORRUPT ? ADVFS_E_IO : rc;
 	top = advfs_target_open(dir, &mode, &made);
@@ -1723,7 +1723,7 @@ salvage_tru64(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 		rc = ADVFS_E_IO;
 	}
 	close(top);
-	sum.nbad += t.nbad;
+	sum.nbad += t.nbad + (t.replay.unfinished > 0);
 	if (rc != ADVFS_E_NOMEM)
 		rc = report(&sum, rc, log);
 	advfs_t64_close(&t);

@@ -103,6 +103,7 @@ ADVFS_STATIC_ASSERT(sizeof(advfs_t64_attr_t) == 28, advfs_t64_attr_sz);
 #define ADVFS_T64_SAFE_NIL	0	/* dataSafety: nothing special */
 #define ADVFS_T64_SAFE_NO_NWR	1	/* the log */
 #define ADVFS_T64_SAFE_AGENT	2	/* all changes are in the log */
+#define ADVFS_T64_SAFE_TEMP	4	/* the same, for as long as it takes */
 
 typedef struct advfs_t64_cl_attr {
 	uint32_t    dataSafety;		/* off  0: ADVFS_T64_SAFE_* */

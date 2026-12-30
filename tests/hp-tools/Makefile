@@ -22,7 +22,7 @@ IMAGES  ?= ../tru64-image/images
 
 .PHONY: all get check judge
 
-all: fixfdmn recover
+all: fixfdmn recover replayed
 
 # The only step that needs the network
 get:
@@ -66,8 +66,20 @@ recover: build/done recover.c kernel.c kernel.h tru64.h
 	$(CC) -Wl,--wrap=ftx_fail_2,--wrap=log_donerec_nunpin -o $@ \
 	    build/recover/*.o
 
+# What our own tools make of a log
+LIBU     = ../../lib/userspace
+LIBS     = $(wildcard ../../lib/advfs/*.c) \
+           $(filter-out %/advfs_vdump.c,$(wildcard $(LIBU)/*.c))
+replayed: replayed.c $(LIBS) \
+    $(wildcard $(LIBU)/include/*.h ../../include/advfs/*.h)
+	$(CC) -std=c99 -Wall -Wextra -Werror -O1 -g \
+	    -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+	    -I../../include -I../../lib/advfs/include -I$(LIBU)/include \
+	    -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 \
+	    -o $@ $(filter %.c,$^)
+
 # The generated volumes
-check: fixfdmn recover
+check: fixfdmn recover replayed
 	$(MAKE) -C ../tru64-image images/done advfsdb_san mkfs_san
 	./check.sh $(IMAGES) ../tru64-image/advfsdb_san ../tru64-image/mkfs_san
 	python3 test-recover.py

@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 PG = 8192
-IN_LOG = 'The last changes can be in the log of Tru64 UNIX only'
+FROM_LOG = 'The last changes of 1 pages are taken from the log'
 SET_ID = 0o6000
 STICKY = 0o1000
 nfail = 0
@@ -153,7 +153,7 @@ def attributes(t, case, fset, listing, log):
 
 def good(t, cases, xattrs):
     # What is not copied, or is not sure
-    left = {'special': 4, 'proplists': 4, 'dirtylog': 4}
+    left = {'special': 4, 'proplists': 4}
     for case in cases:
         rc, log = t.salvage(*t.vols(case))
         if case == 'v3-sparse':
@@ -161,21 +161,38 @@ def good(t, cases, xattrs):
             # its map, so it looks like one that lost it.
             ok = rc == 4 and log.count('has a size but no blocks') == 1
         else:
-            # The last changes to a volume of version 4 can be in the log
-            ok = rc == (4 if case[:2] == 'v4' else left.get(case[3:], 0))
-        if (case[:2] == 'v4' or case == 'v3-dirtylog') != (IN_LOG in log):
+            ok = rc == left.get(case[3:], 0)
+        if case.endswith('dirtylog') != (FROM_LOG in log):
             fail(case, 'what it says about the log:', log)
         if not ok:
             fail(case, 'exit status', rc, log)
         for path in sorted(glob.glob(os.path.join(t.images, case + '.*'))):
             fset, *kind = os.path.basename(path)[len(case) + 1:].split('.')
-            # Nobody but Tru64 replays the log
-            if kind == (['norecovery', 'list'] if case.endswith('dirtylog')
-                        else ['list']):
+            if kind == ['list']:
                 print('%s: %s, %d names' % (
                     case, fset, compare(t, case, fset, path)))
             elif kind == ['xattr'] and xattrs:
                 attributes(t, case, fset, path, log)
+
+
+def no_log(t):
+    """Without the log the files are as they were before its changes"""
+    path = os.path.join(t.tmp, 'x.img')
+    for case in ('v3-dirtylog', 'v4-dirtylog'):
+        with open(t.vols(case)[0], 'rb') as f:
+            data = bytearray(f.read())
+        for i in range(0, len(data), PG):
+            # Its pages have their type at both ends
+            if data[i + 4:i + 8] == data[i + PG - 12:i + PG - 8] == \
+                    b'\3\0\0\0' and any(data[i:i + 4]):
+                data[i:i + PG] = b'\xff' * PG
+        with open(path, 'wb') as f:
+            f.write(data)
+        rc, log = t.salvage(path)
+        if rc != 4 or 'The log has no record' not in log:
+            fail(case, 'with a damaged log: exit status', rc, log)
+        compare(t, case, 'dirty', os.path.join(
+            t.images, case + '.dirty.norecovery.list'))
 
 
 def refused(t):
@@ -194,7 +211,7 @@ def refused(t):
                 if rc != 8 or 'Tru64' not in log:
                     fail(case, mode, 'exit status', rc, log)
             rc, log = t.salvage(path)
-            if rc != (4 if case == 'v4-basic' else 0):
+            if rc != 0:
                 fail(case, 'without a superblock', rc, log)
             compare(t, case, 'basic', os.path.join(
                 t.images, case + '.basic.list'))
@@ -467,6 +484,7 @@ def main(argv):
             print('SKIP: no extended attributes in', t.tmp)
             xattrs = False
         good(t, cases, xattrs)
+        no_log(t)
         refused(t)
         lost_directory(t)
         short_map(t)
