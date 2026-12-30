@@ -335,6 +335,13 @@ struct t64_vol {
 	u32 state;
 	struct t64_bufs *all_bufs;
 	struct xarray bufs;		/* t64_buf by first block */
+	/* With jnl, see advfs_tru64_space.c. In pages of 8 KB. */
+	struct mutex space_lock;
+	struct t64_map sbm;
+	unsigned long *used;		/* a bit for each */
+	u32 clusters;			/* how many there are */
+	u32 idle;			/* bits that are clear */
+	u32 freed;			/* by transactions that are not durable */
 };
 
 /* What the replay knows about the log */
@@ -393,6 +400,11 @@ static inline struct t64_inode *T64_I(struct inode *inode)
 	return container_of(inode, struct t64_inode, vfs_inode);
 }
 
+static inline bool t64_has_blk(u32 blk)
+{
+	return blk != T64_XTNT_TERM && blk != T64_PERM_HOLE;
+}
+
 /* advfs_tru64.c */
 struct t64_vol *t64_vol(struct super_block *sb, u32 vd);
 void t64_map_free(struct t64_map *map);
@@ -431,6 +443,12 @@ extern const struct iomap_ops t64_iomap_ops;
 int t64_read_folio(struct file *file, struct folio *folio);
 void t64_readahead(struct readahead_control *rac);
 loff_t t64_llseek(struct file *file, loff_t offset, int whence);
+
+/* advfs_tru64_space.c */
+int t64_start_space(struct super_block *sb);
+void t64_stop_space(struct t64_vol *vol);
+bool t64_all_used(struct t64_vol *vol, const struct t64_map *map);
+void t64_runs_done(struct list_head *runs, bool give);
 
 /* advfs_tru64_write.c */
 extern const struct address_space_operations t64_rw_aops;
@@ -472,5 +490,9 @@ void *t64_txn_page(struct super_block *sb, struct t64_vol *vol, u32 blk,
     const advfs_tag_t *set_tag, const advfs_tag_t *tag, u32 page);
 void t64_txn_commit(struct super_block *sb);
 void t64_txn_abort(struct super_block *sb);
+int t64_txn_begin_alone(struct super_block *sb, u32 most);
+int t64_txn_commit_alone(struct super_block *sb);
+void t64_txn_abort_alone(struct super_block *sb);
+void t64_txn_add_run(struct super_block *sb, struct list_head *run);
 
 #endif /* ADVFS_TRU64_H */

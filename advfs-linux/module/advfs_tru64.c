@@ -62,11 +62,6 @@ struct t64_vol *t64_vol(struct super_block *sb, u32 vd)
 /* Extent maps                                                        */
 /* ------------------------------------------------------------------ */
 
-static bool t64_has_blk(u32 blk)
-{
-	return blk != T64_XTNT_TERM && blk != T64_PERM_HOLE;
-}
-
 void t64_map_free(struct t64_map *map)
 {
 	u32 i;
@@ -1553,6 +1548,7 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 		goto fail;
 	xa_init(&vol->bufs);
 	vol->all_bufs = &ts->bufs;
+	mutex_init(&vol->space_lock);
 	/* All reads go around the page cache of the device */
 	err = sync_blockdev(bdev);
 	if (!err)
@@ -2088,6 +2084,7 @@ void advfs_tru64_kill_sb(struct super_block *sb)
 			continue;
 		t64_map_free(&vol->rbmt);
 		t64_map_free(&vol->bmt);
+		t64_stop_space(vol);
 		t64_vol_free_bufs(vol);
 		if (vol->file)
 			advfs_close_volume(sb, vol->file);

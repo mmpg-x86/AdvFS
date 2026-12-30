@@ -176,6 +176,20 @@ static inline void list_del_init(struct list_head *n)
 	INIT_LIST_HEAD(n);
 }
 
+static inline void list_splice_tail_init(struct list_head *from,
+    struct list_head *h)
+{
+	if (list_empty(from))
+		return;
+	from->next->prev = h->prev;
+	h->prev->next = from->next;
+	from->prev->next = h;
+	h->prev = from->prev;
+	INIT_LIST_HEAD(from);
+}
+#define list_splice_init(f, h)	list_splice_tail_init(f, h)
+#define list_del(n)		list_del_init(n)
+
 static inline void list_move_tail(struct list_head *n, struct list_head *h)
 {
 	list_del_init(n);
@@ -239,6 +253,10 @@ struct mutex {
 #define mutex_lock(m)		do { CHECK(!(m)->held); (m)->held = true; } while (0)
 #define mutex_unlock(m)		do { CHECK((m)->held); (m)->held = false; } while (0)
 #define lockdep_assert_held(m)	CHECK((m)->held)
+
+struct rw_semaphore {
+	int unused;
+};
 
 typedef struct mutex spinlock_t;
 #define spin_lock_init		mutex_init
@@ -336,8 +354,11 @@ int blkdev_issue_flush(struct block_device *bdev);
 /* ---- the rest of the module ---- */
 
 struct inode {
-	int unused;
+	unsigned long i_ino;
 };
+typedef struct {
+	u32 val;
+} kuid_t, kgid_t;
 struct super_block {
 	const char *s_id;
 	void *s_fs_info;

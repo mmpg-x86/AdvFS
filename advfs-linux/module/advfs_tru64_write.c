@@ -538,6 +538,8 @@ int t64_start_writing(struct super_block *sb, const struct t64_log_end *end)
 		return -EROFS;
 	}
 	err = t64_check_reserved(sb);
+	if (!err)
+		err = t64_start_space(sb);
 	if (err)
 		return err;
 	/* The mount has read some blocks through it */
