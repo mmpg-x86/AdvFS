@@ -482,8 +482,11 @@ static int t64_store_inode(struct inode *inode)
 		}
 	}
 	err = t64_txn_begin(sb, 1);
-	if (err)
+	if (err) {
+		if (err == -EROFS)	/* it has become read-only */
+			err = 0;
 		goto out;
+	}
 	st = t64_txn_stat(inode);
 	if (IS_ERR(st)) {
 		t64_txn_abort(sb);
@@ -866,5 +869,14 @@ int advfs_tru64_reconfigure(struct super_block *sb, bool rdonly)
 	if (!rdonly)
 		return t64_set_state(sb, T64_VD_MOUNTED);
 	err = sync_filesystem(sb);
-	return err ? err : t64_set_state(sb, T64_VD_DISMOUNTED);
+	if (err)
+		return err;
+	/* The VFS only sets it after this. fsync() of a file that is open for
+	 * reading does not wait for that, and could change something after the
+	 * mark. t64_txn_begin() looks for it. */
+	sb->s_flags |= SB_RDONLY;
+	err = t64_set_state(sb, T64_VD_DISMOUNTED);
+	if (err)
+		sb->s_flags &= ~SB_RDONLY;
+	return err;
 }

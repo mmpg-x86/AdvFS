@@ -382,7 +382,14 @@ typedef struct {
 struct super_block {
 	const char *s_id;
 	void *s_fs_info;
+	bool s_rdonly;
 };
+
+static inline bool sb_rdonly(const struct super_block *sb)
+{
+	return sb->s_rdonly;
+}
+
 #define advfs_info(sb, fmt, ...)	trace("module: " fmt, ##__VA_ARGS__)
 #define advfs_warn		advfs_info
 #define advfs_err		advfs_info

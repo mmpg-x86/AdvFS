@@ -448,6 +448,12 @@ int t64_txn_begin(struct super_block *sb, u32 most)
 			err = -EIO;
 			break;
 		}
+		/* The volume is marked as unmounted, or will be after the end
+		 * of the transactions before this one */
+		if (sb_rdonly(sb)) {
+			err = -EROFS;
+			break;
+		}
 		if (advfs_t64_rec_pages(j->words + most * PAGE_WORDS) <=
 		    j->max_rec) {
 			t64_txn_start(j, most, nofs);
@@ -481,7 +487,7 @@ int t64_txn_begin_alone(struct super_block *sb, u32 most)
 	nofs = memalloc_nofs_save();
 	mutex_lock(&j->io);
 	mutex_lock(&j->trans);
-	err = t64_step(j, false, false, true);
+	err = sb_rdonly(sb) ? -EROFS : t64_step(j, false, false, true);
 	if (!err) {
 		t64_txn_start(j, most, nofs);
 		return 0;
