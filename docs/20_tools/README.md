@@ -305,7 +305,8 @@ directories, and volumes of
 It fails if the current `fsck_advfs` loses a file that the older one keeps,
 or ends with a status other than 0, 1, 4 or 8.  A file under another tag is
 not lost, one with another size or other contents is.  A directory counts if
-it was one before the damage and is not one afterwards.  A `-p` that the
+it was one before the damage and is not one afterwards, and if no other
+directory has its names.  A `-p` that the
 current one refuses, with status 4 and nothing written, is no loss, as `-y`
 is still possible.
 

@@ -556,8 +556,8 @@ make_chain(advfs_dom_t *dom, uint32_t blk, uint32_t vd, uint32_t cell)
 static void
 size_rounds(uint32_t what)
 {
-	static const char *const names[] = { "one", "two" };
-	static const uint32_t tags[] = { 20, 21 };
+	static const char *const names[] = { "one", "two", "three" };
+	static const uint32_t tags[] = { 20, 21, 22 };
 	const size_t mine = ADVFS_VOL_MEMBER_TBL_OFF;
 	advfs_mcell_rec_t *hdr;
 	uint8_t sb[ADVFS_PGSZ];
@@ -571,14 +571,17 @@ size_rounds(uint32_t what)
 	int rc;
 
 	printf("== the size of the device, %s\n", what == 0 ?
-	    "and then another one" : "and a block that two files have");
+	    "and then another one" : what == 1 ?
+	    "and a block that two files have" :
+	    "a size that cannot be, and a block that two files have");
 	CHECK(sh("cp clean.img f.img") == 0);
 	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
 	cnt = dom.vol[0].vd_blk_cnt;
 	CHECK(cnt == dom.vol[0].dev_pgs);
 	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
 	rc |= add_file(&dom, 1, 21, S_IFREG | 0644U, 4, "two\n", true);
-	rc |= add_names(&dom, names, tags, 2);
+	rc |= add_file(&dom, 2, 22, S_IFREG | 0644U, 6, "three\n", true);
+	rc |= add_names(&dom, names, tags, 3);
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	for (i = 0; i < 2U; i++) {
 		xr = advfs_rec_find(&pg.bsMCA[i], ADVFS_BSR_XTNTS, sizeof(*xr),
@@ -589,8 +592,12 @@ size_rounds(uint32_t what)
 	}
 	hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[0].bsMR0;
 	CHECK(hdr->type == ADVFS_BSR_XTNTS);
-	if (what == 1)
+	if (what > 0) {
+		/* That of file 22 has nothing to do with the size */
 		hdr->type = 200;
+		hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[2].bsMR0;
+		hdr->type = 200;
+	}
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 	va = advfs_rec_find(&rb.bsMCA[ADVFS_RBMT_ATTR_CELL],
@@ -608,7 +615,7 @@ size_rounds(uint32_t what)
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 	rc |= advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb);
 	memcpy(&vm, sb + mine, sizeof(vm));
-	vm.vdBlkCnt = ADVFS_W32(cnt - 40U);
+	vm.vdBlkCnt = ADVFS_W32(what == 2 ? 41U : cnt - 40U);
 	memcpy(sb + mine, &vm, sizeof(vm));
 	if (what == 0)
 		memset(sb, 0, 4);
@@ -619,19 +626,123 @@ size_rounds(uint32_t what)
 	CHECK(sh("cp f.img g.img") == 0);
 	CHECK(fsck("-p g.img") == 4);
 	CHECK(sh("cmp f.img g.img") == 0);
+	if (what == 2) {
+		/* It is no reason to wait for anything */
+		CHECK(fsck("-y f.img") == 1);
+		CHECK(strstr(out, "waits") == NULL);
+		CHECK(fsck("--strict f.img") == 0);
+		return;
+	}
 	CHECK(fsck("-y f.img") == 4);
 	CHECK(strstr(out, "outside of the volume") == NULL);
 	CHECK(strstr(out, "no valid extent record") == NULL);
 	CHECK((strstr(out, "behind the end of the volume") != NULL) ==
 	    (what == 1));
+	/* If the size was written, the next run would not know the other one,
+	 * and free the file.  All other repairs are made. */
+	if (what == 1) {
+		CHECK(strstr(out, "sizes was not repaired") != NULL);
+		CHECK(sh("cp f.img g.img") == 0);
+		CHECK(fsck("-y f.img") == 4 && sh("cmp f.img g.img") == 0);
+		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+		CHECK(advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb) ==
+		    ADVFS_E_OK);
+		memcpy(&vm, sb + mine, sizeof(vm));
+		CHECK(ADVFS_R32(vm.vdBlkCnt) == cnt - 40U);
+		CHECK(advfs_file_open(&dom, 22, &f) == ADVFS_E_OK);
+		CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
+		advfs_file_close(&f);
+		advfs_dom_close(&dom);
+		return;
+	}
 	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
 	CHECK(dom.vol[0].vd_blk_cnt == cnt);
 	CHECK(advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb) == ADVFS_E_OK);
 	memcpy(&vm, sb + mine, sizeof(vm));
 	CHECK(ADVFS_R32(vm.vdBlkCnt) == cnt);
 	CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
-	CHECK(what == 1 || (f.map.err == ADVFS_MAP_OK && f.map.nblks == 1));
+	CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
 	advfs_file_close(&f);
+	advfs_dom_close(&dom);
+}
+
+/*
+ * The entry of volume 2 says that it is smaller, and one of two files with the
+ * same block behind that end has a damaged map.  The domain root in front of
+ * the entry is damaged as well.  To write that must not change the entry, or the
+ * next run would free the file.
+ */
+static void
+size_second(void)
+{
+	static const char *const names[] = { "one", "two" };
+	static const uint32_t tags[] = { 20, 21 };
+	const size_t mine = ADVFS_VOL_MEMBER_TBL_OFF;
+	char path[2][64];
+	char *const paths[] = { path[0], path[1] };
+	advfs_bmt_page_t pg, before;
+	advfs_tag_record_t rec;
+	advfs_vol_member_t vm;
+	advfs_mcell_rec_t *hdr;
+	advfs_extent_rec_t *xr;
+	uint8_t sb[ADVFS_PGSZ];
+	advfs_dom_t dom;
+	uint32_t i, cnt;
+	int rc;
+
+	printf("== the size of volume 2, and its copy of the domain root\n");
+	snprintf(path[0], sizeof(path[0]), "%s/w1.img", dir);
+	snprintf(path[1], sizeof(path[1]), "%s/w2.img", dir);
+	CHECK(sh("cp clean.img w1.img") == 0);
+	CHECK(second_vol("w1.img", "w2.img", true) == ADVFS_E_OK);
+	CHECK(list_second("w1.img") == ADVFS_E_OK);
+	CHECK(advfs_dom_open(&dom, paths, 2, ADVFS_DOM_RW) == ADVFS_E_OK);
+	cnt = dom.vol[1].vd_blk_cnt;
+	rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &before);
+	rc |= add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
+	rc |= add_file(&dom, 1, 21, S_IFREG | 0644U, 4, "two\n", true);
+	rc |= add_names(&dom, names, tags, 2);
+	rc |= file_to_second(&dom, 20, &before);
+	rc |= advfs_tag_read(&dom, 21, &rec);
+	rec.u.inuse.vdIndex = ADVFS_W16(2);
+	rc |= advfs_tag_write(&dom, 21, &rec);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 21U, 1, false);
+	rc |= advfs_sbm_modify(&dom, 2, BLK + 20U, 1, false);
+	rc |= advfs_sbm_modify(&dom, 2, cnt - 20U, 1, true);
+	rc |= advfs_rsv_read(&dom, 2, ADVFS_RSV_BMT, PAGE, &pg);
+	for (i = 0; i < 2; i++) {
+		xr = advfs_rec_find(&pg.bsMCA[i], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr != NULL)
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(cnt - 20U);
+	}
+	hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[0].bsMR0;
+	CHECK(hdr->type == ADVFS_BSR_XTNTS);
+	hdr->type = 200;
+	rc |= advfs_rsv_write(&dom, 2, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_dom_read(&dom, 2, MSFS_FAKE_SB_BLK, sb);
+	memcpy(&vm, sb + mine, sizeof(vm));
+	vm.vdBlkCnt = ADVFS_W32(cnt - 40U);
+	memcpy(sb + mine, &vm, sizeof(vm));
+	sb[offsetof(advfs_domain_root_t, crc32c)] ^= 1U;
+	rc |= advfs_dom_write(&dom, 2, MSFS_FAKE_SB_BLK, sb);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-y w1.img w2.img") == 4);
+	CHECK(strstr(out, "domain root is damaged, so it cannot be mounted: "
+	    "this waits") != NULL);
+	CHECK(strstr(out, "sizes was not repaired") != NULL);
+	CHECK(sh("cp w1.img g1.img && cp w2.img g2.img") == 0);
+	CHECK(fsck("-y w1.img w2.img") == 4);
+	CHECK(sh("cmp w1.img g1.img && cmp w2.img g2.img") == 0);
+	CHECK(advfs_dom_open(&dom, paths, 2, 0) == ADVFS_E_OK);
+	CHECK(advfs_tag_read(&dom, 20, &rec) == ADVFS_E_OK);
+	CHECK((ADVFS_R16(rec.u.inuse.seqNo) & ADVFS_TD_IN_USE) != 0);
+	CHECK(advfs_dom_read(&dom, 2, MSFS_FAKE_SB_BLK, sb) == ADVFS_E_OK);
+	memcpy(&vm, sb + mine, sizeof(vm));
+	CHECK(ADVFS_R32(vm.vdBlkCnt) == cnt - 40U);
 	advfs_dom_close(&dom);
 }
 
@@ -2195,6 +2306,11 @@ test_cut_damaged(void)
 	/* The mcell, its extent, and the page it gets.  0: also no block */
 	static const uint32_t bad[][3] = { { 2, 3, 0 }, { 7, 2, 0 },
 	    { 3, 0, 1 } };
+	static const char *const lost[] = {
+		"tag 10: what it had in pages 14-16 is lost",
+		"tag 10: what it had in pages 38-39 is lost",
+		"tag 10: what it had in pages 16-21 is lost"
+	};
 	advfs_xtra_xt_t *xx;
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
@@ -2231,6 +2347,8 @@ test_cut_damaged(void)
 		CHECK(sh("cp d.img good.img") == 0);
 		CHECK(fsck("-y good.img") == 1);
 		CHECK(strstr(out, "out of order") != NULL);
+		CHECK(strstr(out, lost[i]) != NULL);
+		CHECK(strstr(out, "wrong contents") == NULL);
 		CHECK(fsck("--strict good.img") == 0);
 		CHECK(sh("rm -rf q0 && mkdir q0") == 0);
 		CHECK(fsck("-S q0 good.img") == 0);
@@ -2277,6 +2395,157 @@ long_dir(advfs_dom_t *dom)
 		rc |= advfs_dom_write(dom, 1, LONG + 2U * i, page);
 	}
 	return rc;
+}
+
+/*
+ * What is damaged in the map of make_long(), and what is told about it:
+ *	0  an extent has a higher page, so the run in front of it seems longer
+ *	1  it has a block behind the end of the volume
+ *	2  both
+ *	3  the next mcell is empty, and the run in front of that is a longer one
+ *	4  the same, but it goes back to an mcell of the map
+ *	5  an extent behind a hole has a block behind the end of the volume
+ *	6  the same, and it has a page behind the end of the file
+ *	7  like 3, and the size is negative
+ */
+static void
+test_cut_lost(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const want[] = {
+		"tag 10: its pages 13-15 can have wrong contents\n",
+		"tag 10: what it had in pages 13-13 is lost,",
+		"tag 10: what it had in pages 15-15 is lost,",
+		"tag 10: what it had in pages 16-39 is lost,",
+		"tag 10: what it had in pages 16-39 is lost,",
+		"tag 10: what it had in pages 13-15 is lost,",
+		"tag 10: what it had in pages 13-21 is lost,",
+		"tag 10: what it had from page 16 on is lost, and its size is "
+		    "not known\n"
+	};
+	advfs_fs_stat_t *st;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t i, k;
+	int rc;
+
+	for (k = 0; k < 8; k++) {
+		printf("== what a file has lost with a damaged extent, %u\n",
+		    k);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
+		    "long", false);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+		rc |= make_long(&dom, 0, 10, pages);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		/* This one has the pages from 12 on */
+		xx = advfs_rec_find(&pg.bsMCA[6], ADVFS_BSR_XTRA_XTNTS,
+		    sizeof(*xx), NULL);
+		CHECK(xx != NULL);
+		if (xx == NULL)
+			return;
+		if (k == 0)
+			xx->bsXA[1].bfPage = ADVFS_W32(16);
+		if (k == 1 || k == 2)
+			xx->bsXA[1].vdBlk = ADVFS_W32(0x7ffffff0U);
+		if (k == 2) {
+			xx->bsXA[1].bfPage = ADVFS_W32(15);
+			for (i = 2; i < 5; i++)
+				xx->bsXA[i].bfPage = ADVFS_W32(16);
+		}
+		if (k == 5 || k == 6) {
+			xx->xCnt = ADVFS_W16(4);
+			xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+			xx->bsXA[2].bfPage = ADVFS_W32(k == 5 ? 15 : 1000);
+			xx->bsXA[2].vdBlk = ADVFS_W32(0x7ffffff0U);
+			xx->bsXA[3] = xx->bsXA[4];
+			if (k == 6)
+				xx->bsXA[3].bfPage = ADVFS_W32(1001);
+		}
+		if (k == 3 || k == 4 || k == 7) {
+			xx->xCnt = ADVFS_W16(2);
+			xx->bsXA[1].bfPage = ADVFS_W32(16);
+			xx->bsXA[1].vdBlk = ADVFS_W32(LONG + 32U);
+			for (i = 7; i < 4U + LONG_CELLS; i++)
+				memset(&pg.bsMCA[i], 0, sizeof(pg.bsMCA[i]));
+		}
+		if (k == 4)
+			pg.bsMCA[6].nextMCId.cell = 4;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT,
+		    sizeof(*st), NULL);
+		CHECK(st != NULL);
+		if (st == NULL)
+			return;
+		if (k == 7)
+			st->advfs_st_size = -1;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(fsck("-y d.img") == 1);
+		CHECK(strstr(out, want[k]) != NULL);
+		if (strstr(out, want[k]) == NULL)
+			printf("%s instead of %s\n", out, want[k]);
+		if (k == 2)
+			CHECK(strstr(out, "tag 10: its pages 13-14 can have "
+			    "wrong contents\n") != NULL);
+		else
+			CHECK(k == 0 || strstr(out, "wrong contents") == NULL);
+		CHECK(fsck("--strict d.img") == 0);
+		CHECK(strstr(out, "is lost") == NULL);
+	}
+}
+
+/*
+ * One file has a map that can be cut, but two others have the same blocks, and
+ * these are more than there is space for.  Then nothing is written at all, so
+ * nothing may be told to be lost.
+ */
+static void
+test_cut_crowded(void)
+{
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t i, cnt;
+	int rc = 0;
+
+	printf("== a map to cut, but no space to separate other files\n");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	cnt = advfs_dom_vol(&dom, 1)->pgs - BLK - 100U;
+	CHECK(cnt > BLK + 100U);
+	for (i = 0; i < 3; i++)
+		rc |= add_file(&dom, i, 10U + i, S_IFREG | 0644U,
+		    (i < 2 ? (int64_t)cnt : 1) * ADVFS_PGSZ, "", true);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 3, false);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 100U, cnt, true);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	for (i = 0; i < 3; i++) {
+		xr = advfs_rec_find(&pg.bsMCA[i], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(i < 2 ? BLK + 100U :
+		    0x7ffffff0U);
+		if (i < 2)
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(cnt);
+	}
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp d.img good.img") == 0);
+	CHECK(fsck("-y d.img") == 4);
+	CHECK(strstr(out, "there is no space for a copy") != NULL);
+	CHECK(strstr(out, "tag 12 has blocks outside of the volume") != NULL);
+	CHECK(strstr(out, "is lost") == NULL);
+	if (strstr(out, "is lost") != NULL || strstr(out, "no space") == NULL)
+		printf("%s\n", out);
+	CHECK(sh("cmp d.img good.img") == 0);
 }
 
 /*
@@ -4048,6 +4317,49 @@ late_name(uint32_t dirtag, const char *mode, bool other)
 	advfs_dom_close(&dom);
 }
 
+/* A free mcell has an old copy of the first one of a file.  It is in the list of
+ * free ones, so it has to be cleared there. */
+static void
+filled_cell(void)
+{
+	static const char *const names[] = { "file" };
+	static const uint32_t tags[] = { 20 };
+	advfs_mcell_id_t next;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t c;
+	void *xr;
+	int rc;
+
+	printf("== a free mcell has a copy of one in use\n");
+	CHECK(sh("cp clean.img g.img") == 0);
+	CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 20, S_IFREG | 0600U, 5, "file\n", true);
+	in_dir = 0;
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_tag_relink(&dom, true);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	CHECK(rc == ADVFS_E_OK);
+	c = pg.nextfreeMCId.cell;
+	next = pg.bsMCA[c].nextMCId;
+	CHECK(ADVFS_R32(pg.freeMcellCnt) > 1U && c != 0);
+	pg.bsMCA[c] = pg.bsMCA[0];
+	pg.bsMCA[c].nextMCId = next;
+	xr = advfs_rec_find(&pg.bsMCA[c], ADVFS_BSR_XTNTS,
+	    sizeof(advfs_extent_rec_t), NULL);
+	CHECK(xr != NULL);
+	if (xr != NULL)
+		((advfs_mcell_rec_t *)xr - 1)->type = 77;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-n g.img") == 4);
+	CHECK(fsck("-y g.img") == 1);
+	CHECK(fsck("--strict g.img") == 0);
+}
+
 /* The same with the root directory, which nothing names.  It looks deleted and
  * has no tag, but its names are there.  With mode, it seems to be a regular file
  * instead, and its page is gone. */
@@ -4497,6 +4809,8 @@ main(void)
 	wrong_size();
 	size_rounds(0);
 	size_rounds(1);
+	size_rounds(2);
+	size_second();
 	doubtful_size();
 	test_cell_of_other();
 	test_hole();
@@ -4517,6 +4831,8 @@ main(void)
 	test_cut();
 	test_cut_shared();
 	test_cut_damaged();
+	test_cut_lost();
+	test_cut_crowded();
 	test_cut_dir();
 
 	printf("== a volume of version 5\n");
@@ -4611,6 +4927,7 @@ main(void)
 	    D_SEQ);
 	lost_name("no links and no tag, below a lost directory", 19, D_PARENT);
 	lost_name("no links and no tag, below a lost directory", 21, D_PARENT);
+	filled_cell();
 	lost_root(false);
 	lost_root(true);
 	lost_name("an old directory", 19, D_OLD);

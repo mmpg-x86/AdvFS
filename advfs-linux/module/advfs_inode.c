@@ -2446,6 +2446,50 @@ static int advfs_xtra_free_some(struct super_block *sb,
 }
 
 /*
+ * Allocate one mcell for xt[0..count), which fit into it, and put it in front
+ * of the chain at *head, in the transaction of parent.
+ */
+static int advfs_xtra_new(struct super_block *sb,
+    struct advfs_ftx_handle *parent, struct advfs_volume *vol, advfs_tag_t tag,
+    const advfs_kern_extent_t *xt, uint32_t count, struct advfs_cell_ref *head)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	struct advfs_ftx_handle child;
+	struct buffer_head *bh;
+	advfs_bmt_page_t *bmt;
+	advfs_mcell_id_t mcid;
+	advfs_mcell_t *mc;
+	int err;
+
+	err = advfs_mcell_alloc_xtra(sb, parent, vol, tag, &mcid);
+	if (err)
+		return err;
+
+	bmt = advfs_bmt_pin(sbi, parent, vol, mcid.page, &bh);
+	if (IS_ERR(bmt))
+		return PTR_ERR(bmt);
+
+	mc = &bmt->bsMCA[mcid.cell];
+	advfs_xtra_fill(mc, xt, count);
+	if (advfs_cell_set(head)) {
+		mc->nextVdIndex = ADVFS_W16(head->vd);
+		mc->nextMCId = head->id;
+	}
+	advfs_ftx_mark_dirty(parent, bh);
+
+	err = advfs_ftx_start(sbi, parent, &child);
+	if (!err)
+		err = advfs_ftx_done_cell(sbi, &child, vol,
+		    FTA_BS_BMT_PUT_REC_V1, mcid.page, bmt, mcid.cell);
+	if (err)
+		return err;
+
+	head->vd = vol->vd_index;
+	head->id = mcid;
+	return 0;
+}
+
+/*
  * Allocate mcells for xt[0..count) and chain them, the last one first, so
  * that every new mcell names its successor when it is written. Nothing
  * points at the new chain yet: a crash or an error leaves the file as it
@@ -2471,12 +2515,9 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 
 	while (k--) {
 		uint32_t start = first[k];
-		struct advfs_ftx_handle handle, child;
+		struct advfs_cell_ref next = *head;
+		struct advfs_ftx_handle handle;
 		struct advfs_volume *vol;
-		struct buffer_head *bh;
-		advfs_bmt_page_t *bmt;
-		advfs_mcell_id_t mcid;
-		advfs_mcell_t *mc;
 
 		vol = advfs_extent_volume(sbi,
 		    advfs_xt_vd(xt + start, end - start));
@@ -2488,48 +2529,71 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 		if (err)
 			break;
 
-		err = advfs_mcell_alloc_xtra(sb, &handle, vol, ii->tag, &mcid);
-		if (err)
-			goto fail;
-
-		bmt = advfs_bmt_pin(sbi, &handle, vol, mcid.page, &bh);
-		if (IS_ERR(bmt)) {
-			err = PTR_ERR(bmt);
-			goto fail;
+		err = advfs_xtra_new(sb, &handle, vol, ii->tag, xt + start,
+		    end - start, &next);
+		if (err) {
+			advfs_ftx_fail(sbi, &handle);
+			if (err != -ENOSPC || !--tries)
+				break;
+			err = 0;
+			k++;	/* this one again */
+			continue;
 		}
-
-		mc = &bmt->bsMCA[mcid.cell];
-		advfs_xtra_fill(mc, xt + start, end - start);
-		if (advfs_cell_set(head)) {
-			mc->nextVdIndex = ADVFS_W16(head->vd);
-			mc->nextMCId = head->id;
-		}
-		advfs_ftx_mark_dirty(&handle, bh);
-
-		err = advfs_ftx_start(sbi, &handle, &child);
-		if (!err)
-			err = advfs_ftx_done_cell(sbi, &child, vol,
-			    FTA_BS_BMT_PUT_REC_V1, mcid.page, bmt, mcid.cell);
-		if (err)
-			goto fail;
 
 		err = advfs_ftx_done(sbi, &handle, FTA_BS_BMT_PUT_REC_V1,
 		    NULL, 0, NULL, 0);
 		if (err)
 			break;
-
-		head->vd = vol->vd_index;
-		head->id = mcid;
+		*head = next;
 		end = start;
-		continue;
-fail:
-		advfs_ftx_fail(sbi, &handle);
-		if (err != -ENOSPC || !--tries)
-			break;
-		err = 0;
-		k++;	/* this one again */
 	}
 	kvfree(first);
+	return err;
+}
+
+/* The same in the transaction of parent, for at most ADVFS_NEW_CELLS mcells */
+static int advfs_xtra_new_few(struct inode *inode,
+    struct advfs_ftx_handle *parent, const advfs_kern_extent_t *xt,
+    uint32_t count, struct advfs_cell_ref *head)
+{
+	struct super_block *sb = inode->i_sb;
+	uint32_t first[ADVFS_NEW_CELLS], end = count;
+	uint32_t k = advfs_xt_cells(xt, count, NULL);
+	int err = 0;
+
+	if (WARN_ON_ONCE(k > ADVFS_NEW_CELLS))
+		return -EINVAL;
+	advfs_xt_cells(xt, count, first);
+
+	while (k-- && !err) {
+		uint32_t start = first[k];
+		struct advfs_volume *vol = advfs_extent_volume(ADVFS_SB(sb),
+		    advfs_xt_vd(xt + start, end - start));
+
+		err = vol ? advfs_xtra_new(sb, parent, vol,
+		    ADVFS_I(inode)->tag, xt + start, end - start, head) :
+		    -EUCLEAN;
+		end = start;
+	}
+	return err;
+}
+
+/* Make sure that there is a mcell on each volume that the mcells for
+ * xt[0..count) will be on. Others can still be faster. */
+static int advfs_xtra_room(struct advfs_sb_info *sbi,
+    const advfs_kern_extent_t *xt, uint32_t count)
+{
+	int err = 0;
+
+	while (count && !err) {
+		uint32_t vd = advfs_xt_vd(xt, count);
+		uint32_t n = advfs_xt_fit(xt, count, ADVFS_BMT_XTRA_XTNTS, vd);
+		struct advfs_volume *vol = advfs_extent_volume(sbi, vd);
+
+		err = vol ? advfs_make_mcell_room(sbi, vol) : -EUCLEAN;
+		xt += n;
+		count -= n;
+	}
 	return err;
 }
 
@@ -2538,7 +2602,9 @@ fail:
  * memory: the attributes and first map entries in the primary mcell, the
  * new entries of the last chain mcell, and the link to the mcells that
  * advfs_xtra_grow() prepared, which takes the place of the link to the ones
- * that are dropped. The size never gets ahead of the map.
+ * that are dropped. If they are few they are made here, for the nr_new entries
+ * behind the first n, and *grown is the first one after that. The size never
+ * gets ahead of the map.
  *
  * The bits of the nset runs in set are set and those of the runs in clear are
  * cleared, and the first mcells that are dropped are freed. *stale is the
@@ -2546,12 +2612,14 @@ fail:
  */
 static int advfs_inode_commit(struct inode *inode,
     const struct advfs_xtra_plan *plan, const advfs_kern_extent_t *xt,
-    uint32_t n, const struct advfs_cell_ref *grown,
+    uint32_t n, uint32_t nr_new, struct advfs_cell_ref *grown,
     const struct advfs_run *set, uint32_t nset, struct list_head *clear,
     struct advfs_cell_ref *stale)
 {
-	/* grown can be empty: then the chain ends where plan->stale was */
-	bool relink = advfs_cell_set(grown) || advfs_cell_set(&plan->stale);
+	/* It can stay empty: then the chain ends where plan->stale was */
+	struct advfs_cell_ref head = *grown;
+	bool relink = nr_new || advfs_cell_set(&head) ||
+	    advfs_cell_set(&plan->stale);
 	struct super_block *sb = inode->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
@@ -2568,6 +2636,12 @@ static int advfs_inode_commit(struct inode *inode,
 	if (err)
 		return err;
 
+	if (nr_new) {
+		err = advfs_xtra_new_few(inode, &handle, xt + n, nr_new, &head);
+		if (err)
+			goto fail;
+	}
+
 	err = -EUCLEAN;
 	vol = advfs_extent_volume(sbi, ii->primary_vd);
 	if (!vol || ii->primary_mcid.cell >= ADVFS_BSPG_CELLS)
@@ -2580,7 +2654,7 @@ static int advfs_inode_commit(struct inode *inode,
 	}
 
 	err = advfs_primary_fill(inode, &bmt->bsMCA[ii->primary_mcid.cell],
-	    relink && !has_tail ? grown : NULL);
+	    relink && !has_tail ? &head : NULL);
 	if (err)
 		goto fail;
 	advfs_ftx_mark_dirty(&handle, bh);
@@ -2622,8 +2696,8 @@ static int advfs_inode_commit(struct inode *inode,
 		if (plan->rewrite)
 			advfs_xtra_fill(mc, xt, n);
 		if (relink) {
-			mc->nextVdIndex = ADVFS_W16(grown->vd);
-			mc->nextMCId = grown->id;
+			mc->nextVdIndex = ADVFS_W16(head.vd);
+			mc->nextMCId = head.id;
 		}
 		advfs_ftx_mark_dirty(&handle, bh);
 
@@ -2644,8 +2718,11 @@ static int advfs_inode_commit(struct inode *inode,
 	if (err)
 		goto fail;
 
-	return advfs_ftx_done(sbi, &handle, FTA_BS_BMT_PUT_REC_V1,
+	err = advfs_ftx_done(sbi, &handle, FTA_BS_BMT_PUT_REC_V1,
 	    NULL, 0, NULL, 0);
+	if (!err)
+		*grown = head;
+	return err;
 
 fail:
 	advfs_ftx_fail(sbi, &handle);
@@ -2680,7 +2757,7 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 	struct advfs_xtra_plan plan;
 	const struct advfs_xt_map *map;
 	const advfs_kern_extent_t *xt;
-	uint32_t count, n = 0, i;
+	uint32_t count, n = 0, nr_new = 0, i;
 	bool group = false;
 	int err;
 
@@ -2704,17 +2781,22 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 	 * it was cut off meanwhile, nobody knows what is on disk. What could
 	 * not be written is cleared. If that does not work either, the size on
 	 * disk stays in front of it. advfs_write_inode() has the error for
-	 * that, and all the rest is stored. */
+	 * that, and all the rest is stored. After a truncate, there can be
+	 * something to clear in the block with the end, too. */
 	while (S_ISREG(inode->i_mode) &&
-	    i_size_read(inode) > ii->uw.safe_size) {
+	    (i_size_read(inode) > ii->uw.safe_size ||
+	    advfs_uw_any(&ii->uw))) {
 		loff_t from = ii->uw.safe_size, size = i_size_read(inode);
 		unsigned int cuts = ii->size_cuts;
 
 		mutex_unlock(&ii->xt_lock);
 		/* The error is for the one who has written the data */
-		filemap_fdatawrite_range(inode->i_mapping, from, size - 1);
-		filemap_fdatawait_range_keep_errors(inode->i_mapping, from,
-		    size - 1);
+		if (size > from) {
+			filemap_fdatawrite_range(inode->i_mapping, from,
+			    size - 1);
+			filemap_fdatawait_range_keep_errors(inode->i_mapping,
+			    from, size - 1);
+		}
 		advfs_uw_fix(inode, &ii->uw, &ii->xt_lock, advfs_iomap_begin);
 		mutex_lock(&ii->xt_lock);
 		if (cuts == ii->size_cuts) {
@@ -2743,34 +2825,49 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 
 	err = advfs_xtra_plan(inode, xt, count, &plan);
 	if (!err) {
-		uint32_t pos = plan.pos;
+		uint32_t pos = plan.pos, cells;
 
 		if (plan.rewrite) {
 			n = advfs_xt_fit(xt + pos, count - pos,
 			    ADVFS_BMT_XTRA_XTNTS, plan.tail.vd);
 			pos += n;
 		}
+		cells = advfs_xt_cells(xt + pos, count - pos, NULL);
+		if (plan.depth + cells > ADVFS_MAX_CHAIN_DEPTH)
+			err = -EFBIG;
+		else if (cells && cells <= ADVFS_NEW_CELLS &&
+		    !advfs_xtra_room(sbi, xt + pos, count - pos))
+			nr_new = count - pos;
+
 		/* If it takes more than the transaction that writes the
 		 * inode */
-		if (pos < count || advfs_cell_set(&plan.stale) ||
-		    (freed && !clear))
+		if (advfs_cell_set(&plan.stale) || (freed && !clear) ||
+		    (cells && !nr_new))
 			advfs_store_group(sbi, &group);
-		if (plan.depth + advfs_xt_cells(xt + pos, count - pos, NULL) >
-		    ADVFS_MAX_CHAIN_DEPTH)
-			err = -EFBIG;
-		else
+		if (!err && !nr_new)
 			err = advfs_xtra_grow(inode, xt + pos, count - pos,
 			    &grown);
 	}
 	if (!err) {
 		err = advfs_inode_commit(inode, &plan, xt + plan.pos, n,
-		    &grown, set, nset, clear, &stale);
+		    nr_new, &grown, set, nset, clear, &stale);
+		if (err == -ENOSPC && nr_new) {
+			/* Others were faster. This one gets them one by one. */
+			advfs_store_group(sbi, &group);
+			err = advfs_xtra_grow(inode, xt + plan.pos + n, nr_new,
+			    &grown);
+			nr_new = 0;
+			if (!err)
+				err = advfs_inode_commit(inode, &plan,
+				    xt + plan.pos, n, 0, &grown, set, nset,
+				    clear, &stale);
+		}
 		if (err == -EUCLEAN && clear) {
 			/* The bitmap may not agree that these were blocks of
 			 * the file. That must not keep it from changing. */
 			clear = NULL;
 			err = advfs_inode_commit(inode, &plan, xt + plan.pos,
-			    n, &grown, set, nset, NULL, &stale);
+			    n, nr_new, &grown, set, nset, NULL, &stale);
 		}
 	}
 	if (!err)
@@ -2834,11 +2931,12 @@ int advfs_store_inode(struct inode *inode)
  * the commit gets to the disk */
 int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
+	const struct advfs_unwritten *uw = &ADVFS_I(inode)->uw;
 	int err = advfs_store_inode(inode);
 
 	/* Without all of the size? */
-	if (!err && advfs_uw_any(&ADVFS_I(inode)->uw))
-		err = -EIO;
+	if (!err && advfs_uw_any(uw))
+		err = READ_ONCE(uw->err) == -ENOMEM ? -ENOMEM : -EIO;
 	if (!err || err == -ENODATA)
 		return 0;
 	/* It is taken for clean now, and nobody may have waited for this. Who

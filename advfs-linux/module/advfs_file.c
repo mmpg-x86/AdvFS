@@ -208,8 +208,8 @@ static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 static int advfs_zero_range(struct inode *inode, loff_t pos, loff_t len)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-	return iomap_zero_range(inode, pos, len, NULL, ADVFS_IOMAP, NULL,
-	    NULL);
+	return iomap_zero_range(inode, pos, len, NULL, ADVFS_IOMAP,
+	    &advfs_write_ops, NULL);
 #else
 	return iomap_zero_range(inode, pos, len, NULL, ADVFS_IOMAP);
 #endif
@@ -442,7 +442,7 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		sync = true;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
 		ret = iomap_file_buffered_write(iocb, from, ADVFS_IOMAP,
-		    NULL, NULL);
+		    &advfs_write_ops, NULL);
 #else
 		ret = iomap_file_buffered_write(iocb, from, ADVFS_IOMAP,
 		    NULL);
@@ -459,6 +459,7 @@ out:
 int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
+	const struct advfs_unwritten *uw = &ADVFS_I(inode)->uw;
 	int err, ret;
 
 	if (advfs_is_shutdown(inode->i_sb))
@@ -469,8 +470,10 @@ int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 		return ret;
 
 	/* The size and the extent map. If the size could not be stored last
-	 * time, there is still something to do. */
-	if (advfs_uw_any(&ADVFS_I(inode)->uw))
+	 * time, there is still something to do, also if the data are on disk
+	 * by now. */
+	if (S_ISREG(inode->i_mode) && (advfs_uw_any(uw) ||
+	    i_size_read(inode) > READ_ONCE(uw->safe_size)))
 		mark_inode_dirty_sync(inode);
 	ret = sync_inode_metadata(inode, 1);
 
