@@ -49,6 +49,7 @@ typedef unsigned int gfp_t;
 #define HZ			100
 #define READ_ONCE(x)		(x)
 #define WRITE_ONCE(x, v)	((x) = (v))
+#define smp_load_acquire(p)	(*(p))
 #define xchg(p, v)							\
 	({ __typeof__(*(p)) old_ = *(p); *(p) = (v); old_; })
 #define cmpxchg(p, o, n)						\
@@ -382,7 +383,14 @@ typedef struct {
 struct super_block {
 	const char *s_id;
 	void *s_fs_info;
+	bool s_rdonly;
 };
+
+static inline bool sb_rdonly(const struct super_block *sb)
+{
+	return sb->s_rdonly;
+}
+
 #define advfs_info(sb, fmt, ...)	trace("module: " fmt, ##__VA_ARGS__)
 #define advfs_warn		advfs_info
 #define advfs_err		advfs_info

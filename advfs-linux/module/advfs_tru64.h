@@ -316,9 +316,10 @@ struct t64_set {
 	u32 orig_tag;
 	u32 root_tag, root_seq;
 	u32 tags_tag;			/* the directory .tags */
-	u32 frag_tag;
+	u32 frag_tag, frag_seq;
 	u32 tag_pages;			/* that are initialized */
 	struct t64_mcell_at tagdir_at;	/* its primary mcell */
+	struct t64_mcell_at attr_at;	/* the one with the t64_bfs_attr */
 	__le32 clone_cnt;		/* new files get it */
 	u32 quota_tag[T64_QUOTAS];
 	u32 quota_seq[T64_QUOTAS];
@@ -404,6 +405,7 @@ struct t64_sb {
 	bool norecovery;
 	bool experimental;
 	bool replayed;
+	bool shutdown;			/* until the next mount */
 	bool bad_sets;			/* damaged, or being deleted */
 	u32 version;
 	u32 set_count;
@@ -441,6 +443,11 @@ struct t64_inode {
 static inline struct t64_sb *T64_SB(struct super_block *sb)
 {
 	return sb->s_fs_info;
+}
+
+static inline bool t64_is_shutdown(struct super_block *sb)
+{
+	return READ_ONCE(T64_SB(sb)->shutdown);
 }
 
 static inline struct t64_inode *T64_I(struct inode *inode)
@@ -501,9 +508,14 @@ DECLARE_IOMAP_ITER_NEXT(t64_iomap_next);
 extern const struct iomap_ops t64_iomap_ops;
 #define T64_IOMAP	(&t64_iomap_ops)
 #endif
+extern const struct iomap_write_ops t64_write_ops;
 int t64_read_folio(struct file *file, struct folio *folio);
 void t64_readahead(struct readahead_control *rac);
 loff_t t64_llseek(struct file *file, loff_t offset, int whence);
+ssize_t t64_read_iter(struct kiocb *iocb, struct iov_iter *to);
+ssize_t t64_splice_read(struct file *in, loff_t *ppos,
+    struct pipe_inode_info *pipe, size_t len, unsigned int flags);
+long t64_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 
 struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags);
@@ -571,6 +583,21 @@ int t64_freeze_fs(struct super_block *sb);
 int t64_start_writing(struct super_block *sb, const struct t64_log_end *end);
 void t64_stop_writing(struct super_block *sb);
 
+/* advfs_tru64_frag.c */
+#define T64_FRAG_CHANGES	8	/* pages that t64_txn_free_frag() changes */
+int t64_txn_free_frag(struct inode *inode);
+void t64_frag_gone(struct inode *inode);
+int t64_copy_frag(struct inode *inode, struct t64_vol *vol, u32 blk);
+int t64_drop_frag(struct inode *inode);
+int t64_move_frag(struct inode *inode, loff_t end);
+
+/* KB in the frag of a file. If this is 0, the file has a page for them already. */
+static inline u32 t64_frag_size(const struct t64_inode *ti)
+{
+	/* With t64_frag_gone() */
+	return smp_load_acquire(&ti->frag_kb);
+}
+
 /* advfs_tru64_name.c */
 void t64_init_dir_page(void *page);
 extern const struct inode_operations t64_rw_dir_iops;
@@ -604,6 +631,7 @@ int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end);
 int t64_jnl_stop(struct super_block *sb, bool write);
 int t64_jnl_sync(struct super_block *sb);
 int t64_jnl_clean(struct super_block *sb);
+void t64_jnl_shutdown(struct super_block *sb);
 int t64_txn_begin(struct super_block *sb, u32 most);
 void *t64_txn_page(struct super_block *sb, struct t64_vol *vol, u32 blk,
     const advfs_tag_t *set_tag, const advfs_tag_t *tag, u32 page);

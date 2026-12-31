@@ -441,6 +441,7 @@ second_vol(const char *from, const char *name, bool same)
 	if (va == NULL)
 		return ADVFS_E_CORRUPT;
 	va->vdIndex = ADVFS_W16(2);
+	pg.bsMCA[ADVFS_RBMT_ATTR_CELL].tag.num = ADVFS_W32(0U - 2U);
 	rc |= advfs_dom_write(&dom, 1, MSFS_RESERVED_BLKS, &pg);
 	rc |= advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb);
 	memcpy(&vm, sb + ADVFS_VOL_MEMBER_TBL_OFF, sizeof(vm));
@@ -481,9 +482,11 @@ list_second(const char *name)
 	return rc;
 }
 
-/* Move the file of add_file() with mcell 0 to volume 2, all but its tag */
+/* Move the n files of add_file() with the first mcells to volume 2, all but
+ * their tags */
 static int
-file_to_second(advfs_dom_t *dom, uint32_t tag, const advfs_bmt_page_t *before)
+files_to_second(advfs_dom_t *dom, uint32_t tag, uint32_t n,
+    const advfs_bmt_page_t *before)
 {
 	uint8_t page[ADVFS_PGSZ];
 	advfs_tag_record_t rec;
@@ -493,13 +496,22 @@ file_to_second(advfs_dom_t *dom, uint32_t tag, const advfs_bmt_page_t *before)
 	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	rc |= advfs_rsv_write(dom, 1, ADVFS_RSV_BMT, PAGE, before);
 	rc |= advfs_rsv_write(dom, 2, ADVFS_RSV_BMT, PAGE, &pg);
-	rc |= advfs_dom_read(dom, 1, BLK + tag, page);
-	rc |= advfs_dom_write(dom, 2, BLK + tag, page);
-	rc |= advfs_sbm_modify(dom, 1, BLK + tag, 1, false);
-	rc |= advfs_sbm_modify(dom, 2, BLK + tag, 1, true);
-	rc |= advfs_tag_read(dom, tag, &rec);
-	rec.u.inuse.vdIndex = ADVFS_W16(2);
-	return rc | advfs_tag_write(dom, tag, &rec);
+	for (; n > 0; n--, tag++) {
+		rc |= advfs_dom_read(dom, 1, BLK + tag, page);
+		rc |= advfs_dom_write(dom, 2, BLK + tag, page);
+		rc |= advfs_sbm_modify(dom, 1, BLK + tag, 1, false);
+		rc |= advfs_sbm_modify(dom, 2, BLK + tag, 1, true);
+		rc |= advfs_tag_read(dom, tag, &rec);
+		rec.u.inuse.vdIndex = ADVFS_W16(2);
+		rc |= advfs_tag_write(dom, tag, &rec);
+	}
+	return rc;
+}
+
+static int
+file_to_second(advfs_dom_t *dom, uint32_t tag, const advfs_bmt_page_t *before)
+{
+	return files_to_second(dom, tag, 1, before);
 }
 
 /*
@@ -873,7 +885,8 @@ wrong_size(void)
 		if ((t[i].brief && !t[i].later) || (t[i].near && !t[i].own))
 			vm.vdIndex = ADVFS_W32(UINT32_MAX);
 		memcpy(sb[1] + mine, &vm, sizeof(vm));
-		if (t[i].own_bad)
+		/* With both nothing tells what volume it is */
+		if (t[i].own_bad && vm.vdIndex != ADVFS_W32(UINT32_MAX))
 			memset(sb[1], 0, 4);
 		memcpy(&vm, sb[0] + mine + sizeof(vm), sizeof(vm));
 		if (t[i].table)
@@ -985,7 +998,7 @@ doubtful_size(void)
 		int table_add;
 	} t[] = {
 		{ 60, -20, LOW, 0, false, 0, 0, NOIDX, 0, -40 },
-		{ 0, -20, LOW, 0, false, 1, 0, NOMAGIC, 0, -40 },
+		{ 0, -20, LOW, 0, false, 1, 0, 0, 0, -40 },
 		{ HUGE, 8, UINT32_MAX, 0, true, LOW, 0, 0, 0, -40 },
 		{ 60, 8, LOW, 0, false, 0, 0, NOMAGIC, UINT32_MAX, 0 },
 		{ 60, -4, 1, 0, false, LOW, 0, 0, 0, -40 },
@@ -1160,6 +1173,212 @@ test_foreign(void)
 	CHECK(fsck("f1.img f2.img") == 0);
 }
 
+#define ZERO_ROOT(img, bs, n) "dd if=/dev/zero of=" img " bs=" bs " seek=" n \
+	" count=1 conv=notrunc"
+
+/* Take all mcells of files from volume 2, so that it is empty */
+static int
+no_cells(const char *name)
+{
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t p, k;
+	int rc = ADVFS_E_OK;
+
+	if (open_dom(&dom, name) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	for (p = 0; p < dom.vol[0].rsv[ADVFS_RSV_BMT].npages; p++) {
+		rc |= advfs_rsv_read(&dom, 2, ADVFS_RSV_BMT, p, &pg);
+		for (k = 0; k < ADVFS_BSPG_CELLS; k++) {
+			if (ADVFS_R32(pg.bsMCA[k].tag.num) < 0x80000000U)
+				memset(&pg.bsMCA[k].tag, 0,
+				    sizeof(pg.bsMCA[k].tag));
+		}
+		rc |= advfs_rsv_write(&dom, 2, ADVFS_RSV_BMT, p, &pg);
+	}
+	rc |= advfs_dom_commit(&dom);
+	advfs_dom_close(&dom);
+	return rc;
+}
+
+/* Change the index in entry i of the volume table */
+static int
+set_member(const char *name, uint32_t i, uint32_t vd)
+{
+	const size_t at = ADVFS_VOL_MEMBER_TBL_OFF + i *
+	    sizeof(advfs_vol_member_t);
+	uint8_t sb[ADVFS_PGSZ];
+	advfs_vol_member_t vm;
+	advfs_dom_t dom;
+	int rc;
+
+	if (open_dom(&dom, name) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	rc = advfs_dom_read(&dom, dom.vol[0].vd, MSFS_FAKE_SB_BLK, sb);
+	memcpy(&vm, sb + at, sizeof(vm));
+	vm.vdIndex = ADVFS_W32(vd);
+	memcpy(sb + at, &vm, sizeof(vm));
+	rc |= advfs_dom_write(&dom, dom.vol[0].vd, MSFS_FAKE_SB_BLK, sb);
+	rc |= advfs_dom_commit(&dom);
+	advfs_dom_close(&dom);
+	return rc;
+}
+
+/*
+ * The superblock of volume 2 is destroyed, with its copy of the domain root and
+ * its entry of the volume table.  Nothing tells for sure what disk this is, so
+ * nothing is written, and the owner has to do it.
+ */
+static void
+test_second_super(void)
+{
+	static const char *const names[] = { "one", "two", "three" };
+	static const uint32_t tags[] = { 20, 21, 22 };
+	static const char lost[] = "volume 2: the superblock of ";
+	static const char entry[] = "volume 2: its entry of the volume table "
+	    "is damaged";
+	static const struct {
+		const char *what, *cmd, *say;
+		bool empty, other, unlisted, index;
+		int check, preen, all;
+	} t[] = {
+		{ .what = "zeros", .say = lost, .check = 8, .preen = 8,
+		    .all = 8 },
+		{ .what = "junk", .cmd = "head -c 8192 /dev/zero | tr '\\0' x "
+		    "| dd of=s2.img bs=8192 seek=16 conv=notrunc",
+		    .say = lost, .check = 8, .preen = 8, .all = 8 },
+		{ .what = "zeros, and the volume is empty", .empty = true,
+		    .say = lost, .check = 8, .preen = 8, .all = 8 },
+		{ .what = "zeros, and it is not in the table of volume 1",
+		    .empty = true, .unlisted = true, .say = lost, .check = 8,
+		    .preen = 8, .all = 8 },
+		/* This still has the id and the uuid of the domain */
+		{ .what = "only the magic number and its entry", .empty = true,
+		    .cmd = "dd if=/dev/zero of=s2.img bs=4 seek=32768 count=1 "
+		    "conv=notrunc && dd if=/dev/zero of=s2.img bs=4 seek=%u "
+		    "count=%u conv=notrunc", .say = lost, .check = 8,
+		    .preen = 8, .all = 8 },
+		{ .what = "only its copy of the domain root",
+		    .cmd = "dd if=/dev/zero of=s2.img bs=4 seek=32768 count=1 "
+		    "conv=notrunc", .say = "volume 2: its copy of the domain "
+		    "root is damaged", .check = 4, .preen = 1, .all = 1 },
+		{ .what = "that of another domain", .other = true,
+		    .cmd = "true", .say = "is part of another domain",
+		    .check = 8, .preen = 8, .all = 8 },
+		{ .what = "a disk with nothing on it",
+		    .cmd = "dd if=/dev/zero of=s2.img bs=8192 count=8192 "
+		    "conv=notrunc", .say = "this is not an AdvFS volume",
+		    .check = 8, .preen = 8, .all = 8 },
+		{ .what = "only the entry of the volume table",
+		    .cmd = "dd if=/dev/zero of=s2.img bs=4 seek=%u count=%u "
+		    "conv=notrunc", .say = entry, .check = 4, .preen = 1,
+		    .all = 1 },
+		{ .what = "only a wrong index in this entry", .index = true,
+		    .cmd = "true", .say = entry, .check = 4, .preen = 1,
+		    .all = 1 },
+	};
+	char path[2][64], cmd[200];
+	char *const paths[] = { path[0], path[1] };
+	advfs_domain_root_t dr, first;
+	advfs_vol_member_t vm;
+	advfs_bmt_page_t before;
+	uint8_t sb[ADVFS_PGSZ];
+	advfs_dom_t dom;
+	advfs_file_t f;
+	uint32_t i, k;
+	int rc;
+
+	snprintf(path[0], sizeof(path[0]), "%s/s1.img", dir);
+	snprintf(path[1], sizeof(path[1]), "%s/s2.img", dir);
+	for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		printf("== the superblock of volume 2: %s\n", t[i].what);
+		CHECK(sh("cp clean.img s1.img") == 0);
+		CHECK(second_vol("s1.img", "s2.img", true) == ADVFS_E_OK);
+		CHECK(no_cells("s2.img") == ADVFS_E_OK);
+		if (!t[i].unlisted)
+			CHECK(list_second("s1.img") == ADVFS_E_OK);
+		CHECK(advfs_dom_open(&dom, paths, 2, ADVFS_DOM_RW) ==
+		    ADVFS_E_OK);
+		rc = ADVFS_E_OK;
+		if (!t[i].empty) {
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE,
+			    &before);
+			for (k = 0; k < 3U; k++)
+				rc |= add_file(&dom, k, tags[k], S_IFREG |
+				    0644U, 4, "one\n", true);
+			rc |= add_names(&dom, names, tags, 3);
+			rc |= files_to_second(&dom, 20, 3, &before);
+		}
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		if (!t[i].unlisted) {
+			CHECK(fsck("-y s1.img s2.img") <= 1);
+			CHECK(fsck("--strict s1.img s2.img") == 0);
+		}
+		if (t[i].other)
+			CHECK(second_vol("s1.img", "s2.img", false) ==
+			    ADVFS_E_OK);
+		snprintf(cmd, sizeof(cmd), t[i].cmd != NULL ? t[i].cmd :
+		    ZERO_ROOT("s2.img", "8192", "16"),
+		    (unsigned)(MSFS_FAKE_SB_BLK * ADVFS_PGSZ +
+		    ADVFS_VOL_MEMBER_TBL_OFF) / 4U,
+		    (unsigned)sizeof(advfs_vol_member_t) / 4U);
+		CHECK(sh(cmd) == 0);
+		if (t[i].index)
+			CHECK(set_member("s2.img", 0, 3) == ADVFS_E_OK);
+		CHECK(sh("cp s1.img g1.img && cp s2.img g2.img") == 0);
+
+		CHECK(fsck("-n s1.img s2.img") == t[i].check);
+		CHECK(strstr(out, t[i].say) != NULL);
+		/* The order of the volumes does not matter if they tell it */
+		if (t[i].check == 4 && t[i].all == 1) {
+			CHECK(fsck("-n s2.img s1.img") == 4);
+			CHECK(strstr(out, t[i].say) != NULL);
+		}
+		CHECK(fsck("-p s1.img s2.img") == t[i].preen);
+		if (t[i].preen != 1)
+			CHECK(sh("cmp s1.img g1.img && cmp s2.img g2.img") ==
+			    0);
+		else
+			CHECK(fsck("s1.img s2.img") == 0);
+		CHECK(sh("cp g1.img s1.img && cp g2.img s2.img") == 0);
+		CHECK(fsck("-y s1.img s2.img") == t[i].all);
+		if (t[i].all != 1) {
+			CHECK(sh("cmp s1.img g1.img && cmp s2.img g2.img") ==
+			    0);
+			if (t[i].say != lost || t[i].unlisted)
+				continue;
+			/* What the manual says for somebody who knows it */
+			CHECK(sh("dd if=s1.img of=s2.img bs=8192 skip=16 "
+			    "seek=16 count=1 conv=notrunc") == 0);
+			CHECK(fsck("-y s1.img s2.img") == 1);
+		}
+		CHECK(fsck("--strict s1.img s2.img") == 0);
+		CHECK(advfs_dom_open(&dom, paths, 2, 0) == ADVFS_E_OK);
+		CHECK(advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb) ==
+		    ADVFS_E_OK);
+		memcpy(&first, sb, sizeof(first));
+		CHECK(advfs_dom_read(&dom, 2, MSFS_FAKE_SB_BLK, sb) ==
+		    ADVFS_E_OK);
+		memcpy(&dr, sb, sizeof(dr));
+		memcpy(&vm, sb + ADVFS_VOL_MEMBER_TBL_OFF, sizeof(vm));
+		CHECK(advfs_domain_root_validate(&dr) == ADVFS_E_OK &&
+		    memcmp(&dr.domain_uuid, &first.domain_uuid,
+		    sizeof(dr.domain_uuid)) == 0);
+		CHECK(advfs_vol_member_validate(&vm, 0) == ADVFS_E_OK &&
+		    ADVFS_R32(vm.vdIndex) == 2U && ADVFS_R32(vm.vdBlkCnt) ==
+		    dom.vol[1].vd_blk_cnt && memcmp(&vm.vdMntId, &dr.domain_id,
+		    sizeof(vm.vdMntId)) == 0);
+		if (!t[i].empty) {
+			CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
+			CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 1 &&
+			    f.cell.vd == 2);
+			advfs_file_close(&f);
+		}
+		advfs_dom_close(&dom);
+	}
+}
+
 /* The first mcell of the root directory does not tell that it is one, and the
  * tag directory does not have it */
 static int
@@ -1190,8 +1409,6 @@ lose_root(advfs_dom_t *dom, bool cell)
 static void
 test_no_root(void)
 {
-#define ZERO_ROOT(img, bs, n) "dd if=/dev/zero of=" img " bs=" bs " seek=" n \
-	" count=1 conv=notrunc"
 	advfs_domain_root_t dr, old;
 	advfs_tag_record_t rec;
 	advfs_extent_rec_t *xr;
@@ -2893,6 +3110,16 @@ test_skip(void)
 		CHECK(sh("cp k.img w.img") == 0);
 		CHECK(sh("rm -rf k1 && mkdir k1") == 0);
 		CHECK(fsck("-S k1 k.img") == 4);
+		CHECK(strstr(out, "\"file\" (tag 20): not complete: its extent "
+		    "map leaves out a part") != NULL);
+		/* This is told with a destroyed superblock on volume 2, too */
+		CHECK(sh("cp k.img s1.img && rm -rf k1 && mkdir k1") == 0);
+		CHECK(second_vol("s1.img", "s2.img", true) == ADVFS_E_OK);
+		CHECK(no_cells("s2.img") == ADVFS_E_OK);
+		CHECK(list_second("s1.img") == ADVFS_E_OK);
+		CHECK(sh("dd if=/dev/zero of=s2.img bs=8192 seek=16 count=1 "
+		    "conv=notrunc") == 0);
+		CHECK(fsck("-S k1 s1.img s2.img") == 4);
 		CHECK(strstr(out, "\"file\" (tag 20): not complete: its extent "
 		    "map leaves out a part") != NULL);
 		CHECK(fsck("k.img") == 4);
@@ -4804,6 +5031,7 @@ main(void)
 	    IMAGES_DIR);
 	CHECK(sh(cmd) == 0);
 	test_no_root();
+	test_second_super();
 	test_tags();
 	test_maps();
 	wrong_size();

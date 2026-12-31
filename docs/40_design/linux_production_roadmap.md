@@ -92,7 +92,7 @@ formats for lack of users and maintenance
 | State | What |
 |---|---|
 | Unfinished | `fsck_advfs` for the Tru64 layout |
-| Not started | Removing and renaming files, giving fragments back, and all other later pieces |
+| Not started | Folders with an index, and all other later pieces |
 | Paused | Format version 5, on branches outside main ([format_v5.md](format_v5.md)) |
 
 ## The order
@@ -123,7 +123,7 @@ Part C, about 14,000 lines in total (an estimate). The order is 1, 2, 3, 4, 5,
 | 3 | A log writer in Tru64's format, with a power cut simulator | On main (PR 59 and 60) |
 | 4 | A writable mount behind an option: overwrite in place, times, owner, mode | On main (PR 64 and 73) |
 | 5 | Space: bitmap, extents, a growing metadata table. New data, truncate, holes, quota usage | On main (PR 73) |
-| 6 | Names: create, delete, rename, links, folders without an index | On main in part (PR 78): create and links. Delete and rename are not built |
+| 6 | Names: create, delete, rename, links, folders without an index | On main, without folders that have an index |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
 | 8 | Property lists, making fragments, quota limits | Not started |
@@ -136,12 +136,10 @@ clone fileset.
 
 What writing on main does not do:
 
-- It does not remove or rename files.
 - It makes no new names in a directory with an index, and no new files in a
   directory with a property list.
 - It does not write striped files, or files whose data Tru64 logs.
 - It does not change the mode of a file that has a property list.
-- Files whose end is in a fragment keep their size.
 - It does not enforce quota limits, and has no `fallocate` and no direct I/O.
 
 The other limits are
@@ -165,8 +163,10 @@ write keeps the pin and that a successful retry allows reclamation.
    recovery. Done, on main (PR 70).
 3. Finish using and freeing space (piece 5). Done, on main (PR 73).
 
-Next come deleting and renaming files and giving fragments back (the rest of
-piece 6), then the first xfstests run on a Tru64 layout volume.
+4. Deleting and renaming files and giving fragments back (the rest of piece 6).
+   Done.
+
+Next come the features that xfstests need on the Tru64 layout.
 
 ## Tools for the Tru64 layout
 

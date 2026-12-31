@@ -118,6 +118,15 @@ static int t64_jnl_fail(struct t64_jnl *j, int err)
 	return -EIO;
 }
 
+/* The same without an error. A record that has begun is finished. */
+void t64_jnl_shutdown(struct super_block *sb)
+{
+	struct t64_jnl *j = T64_SB(sb)->jnl;
+
+	if (j)
+		WRITE_ONCE(j->failed, true);
+}
+
 /* ------------------------------------------------------------------ */
 /* I/O                                                                */
 /* ------------------------------------------------------------------ */
@@ -475,6 +484,12 @@ int t64_txn_begin(struct super_block *sb, u32 most)
 			err = -EIO;
 			break;
 		}
+		/* The volume is marked as unmounted, or will be after the end
+		 * of the transactions before this one */
+		if (sb_rdonly(sb)) {
+			err = -EROFS;
+			break;
+		}
 		if (advfs_t64_rec_pages(j->words + most * PAGE_WORDS) <=
 		    j->max_rec) {
 			t64_txn_start(j, most, nofs);
@@ -508,7 +523,7 @@ int t64_txn_begin_alone(struct super_block *sb, u32 most)
 	nofs = memalloc_nofs_save();
 	mutex_lock(&j->io);
 	mutex_lock(&j->trans);
-	err = t64_step(j, false, false, true);
+	err = sb_rdonly(sb) ? -EROFS : t64_step(j, false, false, true);
 	if (!err) {
 		t64_txn_start(j, most, nofs);
 		return 0;
@@ -732,6 +747,11 @@ static bool t64_jnl_alloc(struct t64_jnl *j)
  * places, then a new record says that the ones before it are not needed any
  * more. Until that is durable, the same replay can be done again. @end is what
  * t64_replay() has found.
+ *
+ * After a crash the log can have newer pages behind its end, with a missing one in
+ * between. The record goes to the place of the missing one all the same. The
+ * recovery of Tru64 looks for the end with a binary search. It would find that
+ * place, and drop all that was written behind it.
  */
 int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end)
 {
