@@ -9,7 +9,7 @@
 set -u
 umount /mnt/test 2>/dev/null
 cat > /tmp/failed.py <<'P'
-import ctypes, errno, fcntl, mmap, os, struct, subprocess, sys, threading, time
+import ctypes, errno, fcntl, hashlib, mmap, os, struct, subprocess, sys, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
 VDA, DEV, M, PG = '/dev/vda', '/dev/mapper/failed', '/mnt/test', 8192
 OTHER, OWN = b'other file data ', b'mine '
@@ -210,6 +210,59 @@ def synced(fd, want):
     switch([])
     run('mount', '-t', 'advfs', DEV, M)
 
+def disk():
+    """What the device has, not what is in its page cache"""
+    h, at = hashlib.md5(), 0
+    d = os.open(VDA, os.O_RDONLY | os.O_DIRECT)
+    buf = mmap.mmap(-1, 1 << 20)
+    while n := os.preadv(d, [buf], at):
+        h.update(buf[:n])
+        at += n
+    os.close(d)
+    return h.hexdigest()
+
+def frozen(name, fd):
+    """fsync has something to store, and must wait until that is allowed"""
+    run('fsfreeze', '-f', M)
+    before, result = disk(), []
+    t = threading.Thread(target=lambda: result.append(try_fsync(fd)))
+    t.start()
+    t.join(2)
+    if result:
+        fail('%s: fsync has returned %d on a frozen file system' % (name, result[0]))
+    if disk() != before:
+        fail(name + ': fsync has written to a frozen file system')
+    run('fsfreeze', '-u', M)
+    t.join()
+
+def emergency():
+    """A file that is open for writing gets blocks in a hole after an emergency remount"""
+    run('sh', '-c', 'mkfs.advfs $MKFS_OPTIONS %s' % VDA)
+    run('mount', '-t', 'advfs', VDA, M)
+    fd = os.open(f, os.O_RDWR | os.O_CREAT, 0o644)
+    os.ftruncate(fd, 20 * PG)
+    os.pwrite(fd, OLD[:PG], 0)
+    good('emergency', fd)
+    with open('/proc/sysrq-trigger', 'w') as x:
+        x.write('u')
+    for i in range(100):
+        if any(l.split()[1] == M and 'ro' in l.split()[3].split(',') for l in open('/proc/mounts')):
+            break
+        time.sleep(0.1)
+    else:
+        fail('emergency: the volume is not read-only')
+    try:
+        os.pwrite(fd, OLD[:PG], 10 * PG)
+    except OSError as e:
+        print('emergency: write: %s' % e, flush=True)
+    else:
+        for i in range(3):
+            if try_fsync(fd) != errno.EIO:
+                fail('emergency: no error from fsync %d, but the block is lost' % i)
+    os.close(fd)
+    run('umount', M)
+    print('emergency', flush=True)
+
 def test(how, tail):
     """@tail: the block that has the old end in it fails too"""
     name = how + (', with the last block' if tail else '')
@@ -264,6 +317,7 @@ def test(how, tail):
                 fail('%s: no error from fsync %d without the inode' % (name, i))
         switch([])
         if how == 'metadata':
+            frozen(name, fd)
             good(name, fd)
             os.close(fd)
             remount()
@@ -375,6 +429,7 @@ for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evic
             'synced direct', 'moved', 'late', 'still broken', 'metadata', 'metadata, synced direct'):
     for tail in False, True:
         test(how, tail)
+emergency()
 print('%d failures' % bad)
 sys.exit(bad != 0)
 P
