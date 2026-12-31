@@ -937,6 +937,9 @@ static long t64_ioctl_goingdown(struct super_block *sb, u32 __user *arg)
 
 	if (get_user(mode, arg))
 		return -EFAULT;
+	/* It cannot be frozen any more */
+	if (mode <= ADVFS_GOING_NOLOGFLUSH && t64_is_shutdown(sb))
+		return 0;
 	switch (mode) {
 	case ADVFS_GOING_DEFAULT:
 		err = bdev_freeze(sb->s_bdev);

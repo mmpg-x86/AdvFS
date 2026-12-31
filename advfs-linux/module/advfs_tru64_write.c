@@ -360,7 +360,9 @@ ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			return ret;
 	}
 	inode_lock(inode);
-	ret = generic_write_checks(iocb, from);
+	/* It can have been waiting for the lock */
+	ret = t64_is_shutdown(inode->i_sb) ? -EIO :
+	    generic_write_checks(iocb, from);
 	if (ret <= 0)
 		goto out;
 	size = i_size_read(inode);
@@ -572,13 +574,15 @@ static long t64_fallocate(struct file *file, int mode, loff_t offset,
 	bool grows;
 	int err;
 
-	if (t64_is_shutdown(inode->i_sb))
-		return -EIO;
 	if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_ZERO_RANGE |
 	    FALLOC_FL_PUNCH_HOLE) ||
 	    !t64_can_resize(T64_I(inode)))
 		return -EOPNOTSUPP;
 	inode_lock(inode);
+	if (t64_is_shutdown(inode->i_sb)) {
+		inode_unlock(inode);
+		return -EIO;
+	}
 	size = i_size_read(inode);
 	grows = !(mode & FALLOC_FL_KEEP_SIZE) && end > size;
 	err = grows ? inode_newsize_ok(inode, end) : 0;
