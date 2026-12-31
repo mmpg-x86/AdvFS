@@ -32,6 +32,8 @@ CALLS = re.compile(
 NOT_V4 = {"lstat03", "lstat03_64", "stat04", "stat04_64"}
 # It wants to hear of compression, which AdvFS does not have
 NOT_ADVFS = {"statx04"}
+# They end with a timeout after 25 and 10 minutes in our guests, on ext4 too
+TOO_LONG = {"readahead02", "statx11"}
 
 def sh(*cmd):
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace")
@@ -138,7 +140,7 @@ def test(name, fs, note=""):
     return bad
 
 only = open("/images/only").read().strip() if os.path.exists("/images/only") else "."
-names = sorted(n for n in LIST if re.search(only, n) and n not in NOT_ADVFS and (V5 or n not in NOT_V4))
+names = sorted(n for n in LIST if re.search(only, n) and n not in NOT_ADVFS | TOO_LONG and (V5 or n not in NOT_V4))
 new("advfs")
 for name in names:
     res[name]["advfs"] = test(name, "advfs")
