@@ -737,46 +737,27 @@ static int t64_xrec_insert(struct t64_xrec *r, u32 page, u32 count, u32 blk)
 }
 
 /*
- * Add an extent to the records of a file. @first: its first mcell. Changes the
- * pages of up to two records, the first record, and what t64_new_mcell() needs.
+ * Store a record whose entries have changed. If there are too many now, the last
+ * ones go to a new record. @first: the first mcell of the file. @next: the record
+ * after this one, without a vd if there is none.
  */
-static int t64_txn_insert(struct super_block *sb, bool rsvd,
-    const struct t64_mcell_at *first, u32 page, u32 count, u32 blk)
+static int t64_txn_put_record(struct super_block *sb, bool rsvd,
+    const struct t64_mcell_at *first, struct t64_xrec *r,
+    const struct t64_mcell_at *next)
 {
-	struct t64_xrec *r, *new = NULL;
-	struct t64_mcell_at at = *first, next;
 	const struct t64_mcell *like;
 	struct t64_rec_hdr *rh;
 	struct t64_mcell *mc;
-	u32 keep, n;
+	struct t64_xrec *new;
+	u32 keep;
 	int err;
 
-	r = kmalloc(sizeof(*r), GFP_KERNEL);
-	new = kmalloc(sizeof(*new), GFP_KERNEL);
-	err = -ENOMEM;
-	if (!r || !new)
-		goto out;
-	for (n = 0; ; n++) {
-		err = t64_xrec_read(sb, rsvd, &at, !n, r, &next);
-		if (err)
-			goto out;
-		if (!next.vd || page < t64_xrec_end(r))
-			break;
-		at = next;
-		err = -EUCLEAN;
-		if (n == T64_MAX_CHAIN)
-			goto out;
-	}
-	err = t64_xrec_insert(r, page, count, blk);
-	if (err)
-		goto out;
-	if (r->n <= t64_xrec_room(r)) {
-		err = t64_xrec_write(sb, rsvd, r);
-		goto out;
-	}
+	if (r->n <= t64_xrec_room(r))
+		return t64_xrec_write(sb, rsvd, r);
 
-	/* The last ones go to a new record. A file that grows at its end leaves
-	 * full ones behind. */
+	new = kmalloc(sizeof(*new), GFP_KERNEL);
+	if (!new)
+		return -ENOMEM;
 	like = t64_txn_mcell(sb, rsvd, &r->at);
 	err = PTR_ERR_OR_ZERO(like);
 	if (err)
@@ -794,7 +775,8 @@ static int t64_txn_insert(struct super_block *sb, bool rsvd,
 	rh = (void *)rh + sizeof(*rh) + sizeof(struct t64_xtra_xtnts);
 	rh->bcnt = cpu_to_le16(sizeof(*rh));
 
-	keep = r->first ? 1 : next.vd ? r->n / 2 : 31;
+	/* A file that grows at its end leaves full ones behind */
+	keep = r->first ? 1 : next->vd ? r->n / 2 : 31;
 	new->first = false;
 	new->n = r->n - keep;
 	memcpy(new->x, &r->x[keep], new->n * sizeof(r->x[0]));
@@ -804,13 +786,46 @@ static int t64_txn_insert(struct super_block *sb, bool rsvd,
 	if (!err)
 		err = t64_xrec_write(sb, rsvd, new);
 	if (!err)
-		err = t64_xrec_link(sb, rsvd, false, &new->at, &next);
+		err = t64_xrec_link(sb, rsvd, false, &new->at, next);
 	if (!err)
 		err = t64_xrec_link(sb, rsvd, r->first, &r->at, &new->at);
 	if (!err)
 		err = t64_xrec_count(sb, rsvd, *first, 1);
 out:
 	kfree(new);
+	return err;
+}
+
+/*
+ * Add an extent to the records of a file. @first: its first mcell. Changes the
+ * pages of up to two records, the first record, and what t64_new_mcell() needs.
+ */
+static int t64_txn_insert(struct super_block *sb, bool rsvd,
+    const struct t64_mcell_at *first, u32 page, u32 count, u32 blk)
+{
+	struct t64_mcell_at at = *first, next;
+	struct t64_xrec *r;
+	u32 n;
+	int err;
+
+	r = kmalloc(sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return -ENOMEM;
+	for (n = 0; ; n++) {
+		err = t64_xrec_read(sb, rsvd, &at, !n, r, &next);
+		if (err)
+			goto out;
+		if (!next.vd || page < t64_xrec_end(r))
+			break;
+		at = next;
+		err = -EUCLEAN;
+		if (n == T64_MAX_CHAIN)
+			goto out;
+	}
+	err = t64_xrec_insert(r, page, count, blk);
+	if (!err)
+		err = t64_txn_put_record(sb, rsvd, first, r, &next);
+out:
 	kfree(r);
 	return err;
 }
@@ -861,6 +876,40 @@ static int t64_list_with(const struct t64_map *map, u32 page, u32 count, u32 vd,
 	/* The last one only has the end */
 	new->e[n++] = (struct t64_ext){ .page = max(end, page + count),
 	    .blk = T64_XTNT_TERM, .vd = vd };
+	new->count = n;
+	return 0;
+}
+
+/* The list of @map with a hole from @page to @end, which is not behind the last
+ * entry. Nothing that is a hole now gets longer, see t64_list_with(). */
+static int t64_list_without(const struct t64_map *map, u32 page, u32 end,
+    struct t64_list *new)
+{
+	const struct t64_list *l = map->stripe;
+	u32 i, n = 0;
+
+	new->alloc = l->count + 4;
+	new->e = kvmalloc_array(new->alloc, sizeof(*new->e), GFP_KERNEL);
+	if (!new->e)
+		return -ENOMEM;
+	for (i = 0; l->e[i].page < page; i++)
+		new->e[n++] = l->e[i];
+	new->e[n] = l->e[i ? i - 1 : 0];
+	new->e[n].page = page;
+	new->e[n++].blk = T64_XTNT_TERM;
+	while (i + 1 < l->count && l->e[i + 1].page <= end)
+		i++;
+	if (i && l->e[i].page > end)
+		i--;
+	for (; i < l->count; i++, n++) {
+		new->e[n] = l->e[i];
+		if (l->e[i].page < end) {
+			new->e[n].page = end;
+			if (t64_has_blk(l->e[i].blk))
+				new->e[n].blk += (end - l->e[i].page) *
+				    T64_PG_BLKS;
+		}
+	}
 	new->count = n;
 	return 0;
 }
@@ -1980,6 +2029,32 @@ out:
 	return err;
 }
 
+/* Free the blocks from page @first on. With map_lock. */
+static int t64_cut_pages(struct inode *inode, u32 first)
+{
+	struct t64_inode *ti = T64_I(inode);
+	const struct t64_mcell_at at = { .vd = ti->vd, .mcid = ti->mcid };
+	const struct t64_list *l = ti->file.map.stripe;
+	struct t64_mcell_at *all;
+	bool done = false;
+	int err = 0;
+	u32 i;
+
+	if (!ti->file.map.stripes || l->count < 2 ||
+	    l->e[l->count - 1].page <= first)
+		return 0;
+	all = t64_xrec_all(inode->i_sb, &at, &i);
+	if (IS_ERR(all))
+		return PTR_ERR(all);
+	i--;
+	while (!done && !err) {
+		err = t64_cut_some(inode, all, &i, first, &done);
+		cond_resched();
+	}
+	kvfree(all);
+	return err;
+}
+
 /*
  * The file is not longer than @size any more: free the blocks behind that. It
  * takes several transactions if there are many. A crash between them leaves
@@ -1992,12 +2067,7 @@ int t64_cut(struct inode *inode, loff_t size)
 {
 	const u32 first = DIV_ROUND_UP_ULL(size, ADVFS_PGSZ);
 	struct t64_inode *ti = T64_I(inode);
-	const struct t64_mcell_at at = { .vd = ti->vd, .mcid = ti->mcid };
-	struct t64_mcell_at *all = NULL;
-	const struct t64_list *l;
 	unsigned int nofs;
-	bool done;
-	u32 i = 0;
 	int err = 0;
 
 	mutex_lock(&ti->map_lock);
@@ -2006,20 +2076,195 @@ int t64_cut(struct inode *inode, loff_t size)
 	ti->size_cuts++;
 	if (ti->frag_kb && first <= ti->frag_page)
 		err = t64_drop_frag(inode);
+	if (!err)
+		err = t64_cut_pages(inode, first);
+	memalloc_nofs_restore(nofs);
+	mutex_unlock(&ti->map_lock);
+	return err;
+}
+
+/* The pages of a record from @page to @last without blocks. *to: where it has
+ * to stop, as one transaction can only change so many pages of the bitmap. */
+static int t64_xrec_punch(const struct t64_xrec *r, u32 page, u32 last,
+    struct t64_xrec *new, u32 *to)
+{
+	u32 left = CUT_BITMAPS, end = page, k, n = 0;
+
+	last = min(last, t64_xrec_end(r));
+	for (k = 0; k + 1 < r->n && end < last; k++) {
+		u32 to_page = min(last, r->x[k + 1].page), bit, bits;
+
+		if (r->x[k + 1].page <= r->x[k].page)
+			return -EUCLEAN;
+		if (to_page <= end)
+			continue;
+		if (t64_has_blk(r->x[k].blk)) {
+			if (!left)
+				break;
+			bit = r->x[k].blk / T64_PG_BLKS + end - r->x[k].page;
+			bits = min(to_page - end,
+			    left * SBM_BITS - bit % SBM_BITS);
+			left -= DIV_ROUND_UP(bit % SBM_BITS + bits, SBM_BITS);
+			if (bits < to_page - end) {
+				end += bits;
+				break;
+			}
+		}
+		end = to_page;
+	}
+	*to = end;
+
+	new->at = r->at;
+	new->first = r->first;
+	for (k = 0; r->x[k].page < page; k++)
+		new->x[n++] = r->x[k];
+	new->x[n].page = page;
+	new->x[n++].blk = T64_XTNT_TERM;
+	while (k + 1 < r->n && r->x[k + 1].page <= end)
+		k++;
+	if (k && r->x[k].page > end)
+		k--;
+	for (; k < r->n; k++, n++) {
+		new->x[n] = r->x[k];
+		if (r->x[k].page < end) {
+			new->x[n].page = end;
+			if (t64_has_blk(r->x[k].blk))
+				new->x[n].blk += (end - r->x[k].page) *
+				    T64_PG_BLKS;
+		}
+	}
+	new->n = n;
+	t64_xrec_merge(new);
+	return 0;
+}
+
+/* One transaction of t64_punch(), for the record @at. *page moves on, also over
+ * the end of the record. *split: there is one record more. */
+static int t64_punch_some(struct inode *inode, const struct t64_mcell_at *at,
+    bool first, u32 *page, u32 last, bool *split)
+{
+	struct t64_inode *ti = T64_I(inode);
+	const struct t64_mcell_at file = { .vd = ti->vd, .mcid = ti->mcid };
+	struct super_block *sb = inode->i_sb;
+	struct t64_xrec *r, *new = NULL;
+	struct t64_mcell_at next;
+	struct t64_list list = {};
+	u32 to, k, freed = 0;
+	int err = -ENOMEM;
+
+	r = kmalloc(sizeof(*r), GFP_KERNEL);
+	new = kmalloc(sizeof(*new), GFP_KERNEL);
+	if (!r || !new)
+		goto out;
+	err = t64_xrec_read(sb, false, at, first, r, &next);
+	if (err || t64_xrec_end(r) <= *page)
+		goto out;
+	err = -EUCLEAN;
+	if (r->x[0].page > *page)
+		goto out;
+	err = t64_xrec_punch(r, *page, last, new, &to);
+	if (!err)
+		err = t64_list_without(&ti->file.map, *page, to, &list);
+	if (err)
+		goto out;
+	*split = new->n > t64_xrec_room(new);
+	/* A new mcell only if it takes one: the volume can be full */
+	err = t64_txn_begin_cells(sb, FILL_CHANGES + CUT_BITMAPS, *split);
+	if (err)
+		goto out;
+	for (k = 0; k + 1 < r->n && !err; k++) {
+		u32 from = max(*page, r->x[k].page);
+		u32 end = min(to, r->x[k + 1].page);
+
+		if (from >= end || !t64_has_blk(r->x[k].blk))
+			continue;
+		err = t64_txn_free(sb, t64_vol(sb, 1), r->x[k].blk /
+		    T64_PG_BLKS + from - r->x[k].page, end - from);
+		freed += end - from;
+	}
+	if (!err)
+		err = t64_txn_put_record(sb, false, &file, new, &next);
+	if (!err)
+		err = t64_txn_count(inode, -(s64)freed * QUOTA_BLKS, 0);
+	if (err) {
+		t64_txn_abort(sb);
+		goto out;
+	}
+	down_write(&ti->map_sem);
+	t64_map_swap(&ti->file.map, &list, 0);
+	ti->file.map.pages -= freed;
+	WRITE_ONCE(ti->cuts, ti->cuts + 1);
+	up_write(&ti->map_sem);
+	inode_sub_bytes(inode, (loff_t)freed * ADVFS_PGSZ);
+	t64_txn_commit(sb);
+	*page = to;
+out:
+	kvfree(list.e);
+	kfree(new);
+	kfree(r);
+	return err;
+}
+
+/*
+ * Free the blocks of the pages from @page to @last, which is not one of them. A
+ * crash can leave a part of them.
+ *
+ * Called with the inode lock and the invalidate lock. The page cache has nothing
+ * of these pages.
+ */
+int t64_punch(struct inode *inode, u32 page, u32 last)
+{
+	struct t64_inode *ti = T64_I(inode);
+	const struct t64_mcell_at at = { .vd = ti->vd, .mcid = ti->mcid };
+	const struct t64_list *l;
+	struct t64_mcell_at *all = NULL;
+	unsigned int nofs;
+	bool split = true;
+	u32 i, n = 0, end;
+	int err = 0;
+
+	mutex_lock(&ti->map_lock);
+	nofs = memalloc_nofs_save();
 	l = ti->file.map.stripe;
-	done = !ti->file.map.stripes || l->count < 2 ||
-	    l->e[l->count - 1].page <= first;
-	if (!done && !err) {
-		all = t64_xrec_all(inode->i_sb, &at, &i);
-		err = PTR_ERR_OR_ZERO(all);
-		i--;
+	for (i = ti->file.map.stripes ? l->count - 1 : 0; i; i--) {
+		if (t64_has_blk(l->e[i - 1].blk))
+			break;
 	}
-	while (!done && !err) {
-		err = t64_cut_some(inode, all, &i, first, &done);
-		cond_resched();
+	end = i ? l->e[i].page : 0;
+	if (page >= end)
+		goto out;
+	if (last >= end) {
+		/* No record ends with a hole */
+		err = t64_cut_pages(inode, page);
+		goto out;
 	}
-	if (!IS_ERR(all))
-		kvfree(all);
+	for (i = 0; page < last && !err; i++) {
+		if (split) {
+			kvfree(all);
+			all = t64_xrec_all(inode->i_sb, &at, &n);
+			err = PTR_ERR_OR_ZERO(all);
+			if (err) {
+				all = NULL;
+				break;
+			}
+			split = false;
+			i = 0;
+		}
+		err = -EUCLEAN;
+		if (i == n)
+			break;
+		for (;;) {
+			const u32 old = page;
+
+			err = t64_punch_some(inode, &all[i], !i, &page, last,
+			    &split);
+			if (err || split || page == old || page >= last)
+				break;
+			cond_resched();
+		}
+	}
+	kvfree(all);
+out:
 	memalloc_nofs_restore(nofs);
 	mutex_unlock(&ti->map_lock);
 	return err;
