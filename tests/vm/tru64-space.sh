@@ -1035,6 +1035,54 @@ def slow_disk(rnd, name, old, opts):
     judge(get(len(old)), name + ', crash with a slow disk', True)
     print('%s: %d records before the data' % (name, n), flush=True)
 
+def shut_down(rnd, name, old, opts):
+    """After a shutdown nothing is possible, and the next mount finds what was synced. The first two ways of it store
+    all before."""
+    put(old)
+    for mode in 0, 1, 2, 2:
+        if not mount(opts):
+            return
+        pool = files()
+        what = '%s, shutdown %d' % (name, mode)
+        for i in range(30):
+            rnd.choice(pool).op(rnd)
+        run('sync')
+        then = [(bytes(f.data), f.owner) for f in pool]
+        changed = set()
+        for i in range(15):
+            f = rnd.choice(pool)
+            f.op(rnd)
+            changed.add(f)
+        path = pool[0].path
+        fd = os.open(path, os.O_RDWR)
+        top = os.open(M, os.O_RDONLY)
+        fcntl.ioctl(top, 0x8004587d, struct.pack('<I', mode))
+        for call, text in ((lambda: os.pread(fd, 100, 0), 'read'), (lambda: os.pwrite(fd, b'x', 0), 'write'),
+                           (lambda: os.fsync(fd), 'fsync'), (lambda: os.ftruncate(fd, 5), 'truncate'),
+                           (lambda: os.fchmod(fd, 0o600), 'chmod'),
+                           (lambda: os.listdir(top), 'list'), (lambda: os.stat(M + '/no such file'), 'lookup')):
+            try:
+                call()
+                fail('%s: %s is possible' % (what, text))
+            except OSError as e:
+                if e.errno != errno.EIO:
+                    fail('%s: %s: %s' % (what, text, e))
+        os.close(fd)
+        os.close(top)
+        umount()
+        img = get(len(old))
+        judge(img, what, True, False)
+        if not mount(opts):
+            return
+        for f, (f.data, f.owner) in zip(pool, then if mode == 2 else [(bytes(f.data), f.owner) for f in pool]):
+            if mode == 2 and f in changed:
+                f.check_crash(what)
+            else:
+                f.check(what)
+        umount()
+        judge(get(len(old)), what + ', after the next mount', True)
+    print(name + ': shut down', flush=True)
+
 def fsx(rnd, name, old, opts):
     put(old)
     if not mount(opts):
@@ -2214,6 +2262,7 @@ for name in [c for c in cases if c in me] or cases:
         histories(rnd, name, old, opts, 250)
         grow_bmt(rnd, name, old, opts)
         together(rnd, name, old, opts, 12)
+        shut_down(rnd, name, old, opts)
         fsx(rnd, name, old, opts)
         full(rnd, name, old, opts)
         tail(name, old, opts)
