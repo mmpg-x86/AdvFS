@@ -89,6 +89,7 @@ save() { # format, image: the scratch device is behind the test device
 main() {
 	[ "$1" != soak ] || resume
 	while :; do
+		reload
 		update
 		n=$(counter "$MACHINE-round")
 		case $1 in

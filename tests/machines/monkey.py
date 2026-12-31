@@ -481,7 +481,8 @@ def compare(case, top, missing_is):
                     if (e["id"], n) in case.hit:
                         continue
                     want = bytes(len(got)) if n in holes else content(e["id"], n * BS, min((n + 1) * BS, e["size"]))
-                    if got == want:
+                    # A last piece that is too short for a mark can be hit without a trace
+                    if got == want or (case.damage and len(got) < 31):
                         continue
                     m = MARK.match(got)
                     if m and int(m.group(2), 16) != e["id"]:
@@ -490,11 +491,26 @@ def compare(case, top, missing_is):
             return res
         except OSError as x:
             return "read error", x.strerror
+    gone = set()
+    def renamed(p):
+        """Is there a name in its folder that nobody gave? Then the damage has hit the name.
+        So it is with all below a folder with such a name"""
+        up = os.path.dirname(p)
+        if up in gone:
+            return True
+        try:
+            return any((f"{up}/{n}" if up else n) not in led for n in os.listdir(f"{top}/{up}")
+                       if up or n not in OURS)
+        except OSError:
+            return False
     for p, e in led.items():
         path = f"{top}/{p}"
         if not os.path.lexists(path):
             if e["kind"] == "file" and e["size"] >= 40:
                 where[e["id"]] = p
+            elif case.damage and renamed(p):
+                gone.add(p)
+                bad("other name", p)
             else:
                 bad("missing", p)
             continue
@@ -543,6 +559,9 @@ def compare(case, top, missing_is):
     for k, v in wrong.items():
         case.note(f"{missing_is}: {k}: {len(v)}: " + "; ".join(v[:6]))
     return wrong, good
+
+# What is in the root folder beside the files that are compared
+OURS = ("stress", "lost+found", "after", ".tags", "quota.user", "quota.group")
 
 Base.meta = lambda self, path: True
 

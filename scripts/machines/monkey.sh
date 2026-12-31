@@ -102,6 +102,7 @@ monkey() { # format
 main() {
 	local disk f=v4 done=0 fd1 fd3 last=
 	while :; do
+		reload
 		WHY="time of development"
 		disk=$(lsblk -dnro NAME,SERIAL | awk -v s="$SERIAL" '$2 == s { print $1 }')
 		if ours $((MIN * 60 + 180)) && quiet "$disk"; then

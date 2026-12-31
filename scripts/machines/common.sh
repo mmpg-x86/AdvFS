@@ -16,9 +16,23 @@ T=$CT/trees HARNESS=$CT/trees/ct
 export XFSTESTS_DIR=$DATA/xfstests-uring GUEST_TOOLS_DIR=$CT/guest-tools ADVFS_DATA_DIR=$DATA
 K() { echo "$DATA/kernels/build-$1/arch/x86/boot/bzImage"; }
 MAIN_REF=origin/main
+# Of tests/vm: those that take hours, or that need something
+NOT_OWN='/(tools-vs-kernel|tru64-(images|write|damage|space|crash|log-end)|bench|speed|v5-long|v5-large|large-volume|v5-damage|kunit|machine-.*)\.sh$'
 V5_REF=origin/m/v5-features
 # shellcheck disable=SC1091
 [ ! -f "$CT/ct.conf" ] || . "$CT/ct.conf"
+
+# At the start of each round a machine begins anew if its scripts have changed. By hand they
+# would only be stopped in the middle of something.
+SELF=$(realpath "$0") ARGS=("$@")
+scripts_sum() { cat "$(dirname "$SELF")"/*.sh | sha1sum; }
+SUM=$(scripts_sum)
+reload() {
+	[ "$(scripts_sum)" = "$SUM" ] && return
+	bash -n "$SELF" && bash -n "$(dirname "$SELF")/common.sh" || return
+	say "the scripts have changed, beginning anew"
+	exec "$SELF" "${ARGS[@]}"
+}
 
 say() { echo "$(date '+%F %T') $*"; }
 now() { echo "$(date '+%F %T') $*" > "$CT/state/$MACHINE.now"; say "$*"; }
@@ -59,13 +73,6 @@ update() {
 			[ "$(git -C "$T/$t" rev-parse HEAD)" = "$(git -C "$T/$t" rev-parse "$ref")" ] ||
 			    git -C "$T/$t" checkout -q --detach "$ref"
 		done
-		for t in advfsdb advfsimg-populate; do
-			make -s -C "$T/main/tools/$t" > /dev/null || say "$t does not build"
-		done
-		for t in main v5tools; do
-			make -s -C "$T/$t/tools/mkfs" && make -s -C "$T/$t/tools/fsck" &&
-			    make -s -C "$T/$t/tools/advfs-replay" || say "tools of $t do not build"
-		done > /dev/null
 	) 8> "$CT/state/update.lock"
 }
 
@@ -89,6 +96,26 @@ module() {
 		bug "build-$1-$2" "the module of $1 does not build for kernel $2" "$d.log" "make" >&2
 		return 1; }
 	echo "$ko"
+}
+
+# tooldir <tree>: builds the tools and prints their folder. It is for one commit, because make
+# does not see changes of the library, and a run can still use older ones.
+tooldir() {
+	local d t
+	d=$CT/build/tools-$1-$(git -C "$T/$1" rev-parse --short=10 HEAD)
+	(
+		flock 8
+		[ ! -f "$d/done" ] || exit 0
+		rm -r -f "${d:?}"
+		mkdir -p "$d"
+		git -C "$T/$1" archive HEAD include lib tools tests | tar -x -C "$d"
+		for t in mkfs fsck advfs-replay advfsdb advfsimg-populate; do
+			make -s -C "$d/tools/$t" >> "$d/log" 2>&1 || exit 1
+		done
+		touch "$d/done"
+	) 8> "$CT/state/tools-$1.lock"
+	[ -f "$d/done" ] || { say "the tools of $1 do not build, see $d/log" >&2; return 1; }
+	echo "$d/tools"
 }
 
 # bug <name> <one line> <file or folder with evidence> <how to repeat it>
@@ -160,22 +187,23 @@ triage() {
 # run <label> <tree with the script> <module tree> <kernel> <tools tree> <options> -- <tests>
 # Extra settings come from the environment. Sets RUN, BAD.
 run() {
-	local label=$1 tree=$2 mod=$3 kernel=$4 tools=$5 ko cmd opts=() commit
+	local label=$1 tree=$2 mod=$3 kernel=$4 tools=$5 ko cmd opts=() commit td
 	shift 5
 	while [ "$1" != -- ]; do opts+=("$1"); shift; done
 	shift
 	RUN=$CT/runs/$MACHINE/$(date +%m%d-%H%M%S)-$label
 	mkdir -p "${RUN%/*}"
 	ko=$(module "$mod" "$kernel") || { BAD=1; sleep 60; return 1; }
+	td=$(tooldir "$tools") || { BAD=1; sleep 60; return 1; }
 	# Another job can change the tree while this runs
 	commit=${ko#"$CT/build/$mod-"} commit=${commit:0:8}
 	now "$label: $commit on $kernel"
-	cmd="cd $T/$tree; ADVFS_FORMAT='${ADVFS_FORMAT:-}' ADVFS_TOOLS_DIR=$T/$tools/tools XFSTESTS_DIR=$XFSTESTS_DIR GUEST_TOOLS_DIR=$GUEST_TOOLS_DIR QEMU_CPUS=${QEMU_CPUS:-2} QEMU_MEM=${QEMU_MEM:-3072} scripts/qemu-xfstests.sh -j 1 -t 7200 $(K "$kernel") $ko"
+	cmd="cd $T/$tree; ADVFS_FORMAT='${ADVFS_FORMAT:-}' ADVFS_TOOLS_DIR=$td XFSTESTS_DIR=$XFSTESTS_DIR GUEST_TOOLS_DIR=$GUEST_TOOLS_DIR QEMU_CPUS=${QEMU_CPUS:-2} QEMU_MEM=${QEMU_MEM:-3072} scripts/qemu-xfstests.sh -j 1 -t 7200 $(K "$kernel") $ko"
 	# KCSAN and KASAN are not possible together, so the script would refuse it
 	local any=0
 	[[ $kernel != *kcsan* ]] || any=1
 	echo "$RUN" > "$CT/state/$MACHINE.run"
-	(cd "$T/$tree" && ADVFS_ANY_KERNEL=$any ADVFS_TOOLS_DIR=$T/$tools/tools scripts/qemu-xfstests.sh -o "$RUN" \
+	(cd "$T/$tree" && ADVFS_ANY_KERNEL=$any ADVFS_TOOLS_DIR=$td scripts/qemu-xfstests.sh -o "$RUN" \
 	    "${opts[@]}" "$(K "$kernel")" "$ko" "$@") > "$RUN.log" 2>&1
 	mv "$RUN.log" "$RUN/run.log" 2>/dev/null
 	if [ ! -f "$RUN/summary.txt" ]; then
@@ -193,6 +221,26 @@ run() {
 	echo "$(date '+%F %T') $label $commit $kernel: $(awk '{ n[$1]++ } END { for (r in n) printf "%s=%d ", r, n[r] }' "$RUN/summary.txt" 2>/dev/null)bad=$BAD" >> "$CT/state/$MACHINE.history"
 	"$HARNESS/scripts/machines/status.sh" > /dev/null || true
 	prune
+}
+
+# tru64_write <label> <tree> <module tree> <kernel> <tools tree>: writes to copies of made
+# Tru64 volumes, with other work each time. Never with the real ones. In that folder are
+# also fixfdmn and recover from tests/hp-tools, which say if a volume is right.
+tru64_write() {
+	local d g=$T/$2/tests/tru64-image
+	d=$CT/images/tru64-$(cat "$g"/{mktru64,tru64fs,check}.py | sha1sum | cut -c1-10)
+	(
+		flock 8
+		[ ! -d "$d" ] || exit 0
+		rm -r -f "${d:?}.new"
+		mkdir -p "$d.new/all"
+		(cd "$g" && PYTHONDONTWRITEBYTECODE=1 python3 mktru64.py "$d.new/all") > "$d.new/log" 2>&1 || exit 1
+		mv "$d.new"/all/v4-* "$d.new/" && rm -r -f "${d:?}.new/all"
+		cp "$g/check.py" "$CT/images/tru64-made/"{fixfdmn,recover} "$d.new/"
+		mv "$d.new" "$d"
+	) 8> "$CT/state/tru64-made.lock"
+	[ -d "$d" ] || { say "no Tru64 volumes, see $d.new/log"; BAD=1; return 1; }
+	ADVFS_TEST_IMAGES=$d run "$@" -j 4 -t 3600 -- tests/vm/tru64-{write,space,crash,log-end}.sh
 }
 
 prune() { # the newest 60 runs stay

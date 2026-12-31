@@ -31,14 +31,15 @@ triage() {
 note() { echo "$(date '+%F %T') $*" >> "$CT/state/$MACHINE.history"; }
 
 mounts() { # label, module tree, tools tree, sizes
-	local ko seed dir f why last cmd
+	local ko td seed dir f why last cmd
 	ko=$(module "$2" $G) || { sleep 60; return; }
+	td=$(tooldir "$3") || { sleep 60; return; }
 	seed=$(($(counter fuzz-seed) * 1000))
 	now "$1: $(git -C "$T/$2" rev-parse --short HEAD), seed $seed"
 	dir=$CT/runs/$MACHINE/$(date +%m%d-%H%M%S)-$1
 	mkdir -p "$dir"
-	cmd="cd $T/fuzz; ADVFS_TOOLS_DIR=$T/$3/tools XFSTESTS_DIR=$XFSTESTS_DIR GUEST_TOOLS_DIR=$GUEST_TOOLS_DIR scripts/fuzz-mounts.sh -m $MIN -s $seed -b '$4' $(K $G) $ko <folder>"
-	(cd "$T/fuzz" && ADVFS_TOOLS_DIR=$T/$3/tools scripts/fuzz-mounts.sh -m "$MIN" -s "$seed" \
+	cmd="cd $T/fuzz; ADVFS_TOOLS_DIR=$td XFSTESTS_DIR=$XFSTESTS_DIR GUEST_TOOLS_DIR=$GUEST_TOOLS_DIR scripts/fuzz-mounts.sh -m $MIN -s $seed -b '$4' $(K $G) $ko <folder>"
+	(cd "$T/fuzz" && ADVFS_TOOLS_DIR=$td scripts/fuzz-mounts.sh -m "$MIN" -s "$seed" \
 	    -b "$4" "$(K $G)" "$ko" "$dir") > "$dir/run.log" 2>&1
 	last=$(tail -n 1 "$dir/run.log")
 	for f in "$dir"/fuzz-mounts-*/found/*.txt; do
@@ -126,6 +127,7 @@ tools() {
 
 main() {
 	while :; do
+		reload
 		update
 		case $1 in
 		volumes)
@@ -133,6 +135,7 @@ main() {
 			# Real and made volumes of Tru64, with another seed each time. Local only.
 			ADVFS_TEST_IMAGES=$DATA/images/tru64 run tru64-damage main main $G main \
 			    -j 1 -t 3600 -- tests/vm/tru64-damage.sh
+			tru64_write tru64-write main main $G main
 			mounts v5 v5 v5tools "4 16 64" ;;
 		faults) faults v4; faults v5 ;;
 		tools) tools ;;

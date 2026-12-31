@@ -32,13 +32,17 @@ tru64() { # label, tree, module, kernel, tools: volumes with the layout of Tru64
 	# contents, so do not copy the results of these.
 	ADVFS_TEST_IMAGES=$DATA/images/tru64 run "$@" -j 1 -t 3600 -d "$P" -- \
 	    tests/vm/tru64-images.sh
-	ADVFS_TEST_IMAGES=$CT/images/tru64-made run "$1-write" "${@:2}" -j 1 -t 3600 -d "$P" -- \
-	    tests/vm/tru64-write.sh
+	tru64_write "$1-write" "${@:2}"
 }
 
 toolcheck() { # the tools against the module: this one starts its own guests
 	local ko out
 	ko=$(module main $G) || return
+	# The script wants this name, and tools that are in its own tree
+	ko=${ko%.ko}/advfs-linux/module/advfs.ko
+	for out in mkfs fsck advfs-replay advfsdb advfsimg-populate; do
+		make -s -C "$T/main/tools/$out" clean && make -s -C "$T/main/tools/$out"
+	done > /dev/null || return
 	out=$CT/runs/$MACHINE/$(date +%m%d-%H%M%S)-tools-vs-kernel
 	now "tools-vs-kernel: $(git -C "$T/main" rev-parse --short HEAD) on $G"
 	mkdir -p "$out"
@@ -62,13 +66,14 @@ own() { # label, tree, module, kernel, tools: tests/vm of this tree
 	local -a list
 	# Those that take hours are for the other machines
 	mapfile -t list < <(cd "$T/$2" && printf '%s\n' tests/vm/*.sh |
-	    grep -vE '/(tools-vs-kernel|tru64-(images|write|damage)|bench|speed|v5-long|v5-large|large-volume|v5-damage|kunit|machine-.*)\.sh$')
+	    grep -vE "$NOT_OWN")
 	run "$@" -j "$JOBS" -t 3600 -d "$P" -- "${list[@]}"
 	again "$@" -j 4 -t 3600 -d "$P"
 }
 
 main() {
 	while :; do
+		reload
 		P=$(drive "$SERIAL" 3) || { sleep 300; continue; }
 		update
 		n=$(counter xfs-round)
