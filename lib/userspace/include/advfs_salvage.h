@@ -21,6 +21,14 @@
  */
 typedef struct advfs_src advfs_src_t;
 
+/* What parts of the volume are called in messages */
+typedef struct advfs_src_words {
+	const char	*num;		/* the number of a file */
+	const char	*page;		/* what the data of a file is made of */
+	const char	*cells;		/* where all files are described */
+	const char	*cells_page;	/* a page of that */
+} advfs_src_words_t;
+
 typedef struct advfs_src_ops {
 	int	(*open)(const advfs_src_t *src, uint32_t num, advfs_file_t *f);
 	int	(*open_cell)(const advfs_src_t *src, const advfs_cell_ref_t *c,
@@ -28,6 +36,20 @@ typedef struct advfs_src_ops {
 	/* Whether an open file, found by its mcell, is one of this fileset.
 	 * NULL: there is only one. */
 	bool	(*own)(const advfs_src_t *src, const advfs_file_t *f);
+	/*
+	 * The next three are for a source that has no runs in the maps of its
+	 * files; the others leave them out.  Its map.npages and map.nblks only
+	 * say how large a file is.
+	 *
+	 * copy: write the data of a file to fd, which is empty, and count what
+	 * could not be read in *lost.  ADVFS_E_CORRUPT: no such file is
+	 * possible in the target.  left: whether a file without a name that was
+	 * found by its mcell was not deleted.
+	 */
+	int	(*copy)(const advfs_src_t *src, const advfs_file_t *f, int fd,
+		    uint32_t *lost);
+	bool	(*is_dir)(const advfs_src_t *src, const advfs_file_t *f);
+	bool	(*left)(const advfs_src_t *src, const advfs_file_t *f);
 	/* Page i of a run with blocks */
 	int	(*read)(const advfs_src_t *src, const advfs_run_t *r,
 		    uint32_t i, void *buf);
@@ -50,6 +72,7 @@ typedef struct advfs_src_ops {
 	/* The first slot of a tag directory page is in use, too, but not that
 	 * of tag 0 */
 	bool	first_slot;
+	const advfs_src_words_t *words;	/* NULL: those of our own format */
 	/* Calls fn for each file whose map leaves out a part, or has blocks of
 	 * other files.  *nerr: all errors that were found and not reported.
 	 * *nlost: areas that are allocated, but no file has them.  False if
@@ -64,6 +87,7 @@ struct advfs_src {
 	advfs_dom_t	*dom;
 	void		*set;		/* for op */
 	uint32_t	 td_pages;	/* of the tag directory */
+	uint32_t	 ncell;		/* on a page of the BMT */
 	bool		 any_tag;	/* open finds files that are not in it */
 	bool		 leaks;		/* it was reported that blocks have
 					 * lost their file */
@@ -131,6 +155,30 @@ int advfs_copy_fileset(const advfs_src_t *src, int top, uint32_t flags,
  */
 int advfs_salvage(advfs_dom_t *dom, const char *dir, uint32_t flags,
     FILE *log);
+
+/* A fileset that is copied to a directory with its name */
+typedef struct advfs_copy_set {
+	const advfs_src_t *src;
+	const char	*name;		/* can be anything */
+	uint32_t	 num;
+} advfs_copy_set_t;
+
+/*
+ * What advfs_salvage() does, for n filesets that the caller has opened.  Each
+ * gets a directory of its own, or without own_dirs the only one gets dir.
+ * *nbad: problems that the source has reported itself, also while this runs.
+ * *nomem: it had not enough memory.
+ */
+int advfs_salvage_sets(const advfs_copy_set_t *set, uint32_t n, bool own_dirs,
+    const char *dir, uint32_t flags, const uint32_t *nbad, const bool *nomem,
+    FILE *log);
+
+/*
+ * Make and open the directory for a fileset in top.  name gets what it is
+ * called.  -1 and errno: that is not possible.
+ */
+int advfs_set_dir(const char *set_name, uint32_t num, int top, char *name,
+    size_t size);
 
 /*
  * Open the directory that files are copied to: a new one, or an empty one of

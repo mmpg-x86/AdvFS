@@ -2190,6 +2190,7 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 			s->orig = NULL;		/* a clone has no clones */
 		s->src.op = &t64_ops;
 		s->src.any_tag = true;
+		s->src.ncell = ADVFS_BSPG_CELLS;
 		s->src.dom = dom;
 		s->src.set = s;
 	}

@@ -106,9 +106,19 @@ struct ent {
 	struct sv	*sv;
 };
 
+static const advfs_src_words_t own_words = {
+	"tag", "pages", "BMT", "BMT page"
+};
+
 static int copy_entry(struct sv *sv, const advfs_file_t *f, int dfd,
     const char *name);
 static bool is_dir(struct sv *sv, const advfs_file_t *f);
+
+static const advfs_src_words_t *
+words(const struct sv *sv)
+{
+	return sv->src->op->words != NULL ? sv->src->op->words : &own_words;
+}
 
 /* Whether num belongs to one file.  With our layout an mcell whose tag is not
  * in the tag directory can have the tag of another. */
@@ -163,8 +173,9 @@ bad(struct sv *sv, const char *name, uint32_t tag, const char *fmt, ...)
 	va_list ap;
 
 	sv->nbad++;
-	fprintf(sv->log, "\"%s\" (tag %u): ",
-	    advfs_name_str(name, (uint32_t)strlen(name), nm, sizeof(nm)), tag);
+	fprintf(sv->log, "\"%s\" (%s %u): ",
+	    advfs_name_str(name, (uint32_t)strlen(name), nm, sizeof(nm)),
+	    words(sv)->num, tag);
 	va_start(ap, fmt);
 	vfprintf(sv->log, fmt, ap);
 	va_end(ap);
@@ -199,6 +210,8 @@ file_copy(struct sv *sv, const advfs_file_t *f, int fd, uint32_t *lost)
 	    (int64_t)f->map.npages * ADVFS_PGSZ;
 	if (ftruncate(fd, 0) != 0)
 		return ADVFS_E_IO;
+	if (sv->src->op->copy != NULL)
+		return sv->src->op->copy(sv->src, f, fd, lost);
 	for (r = 0; r < f->map.nrun; r++) {
 		const advfs_run_t *x = &f->map.run[r];
 
@@ -282,6 +295,8 @@ looks_like_dir(struct sv *sv, const advfs_file_t *f)
 	uint8_t page[ADVFS_PGSZ];
 	advfs_dirent_t de;
 
+	if (sv->src->op->is_dir != NULL)
+		return sv->src->op->is_dir(sv->src, f);
 	return r != NULL && r->blk != ADVFS_XTNT_TERM &&
 	    sv->src->op->read(sv->src, r, 0, page) == ADVFS_E_OK &&
 	    advfs_dirent_decode(page, 0, &de) == 1 &&
@@ -666,7 +681,7 @@ copy_props(struct sv *sv, const advfs_file_t *f, int fd, int dfd,
 		nfail++;
 	}
 	/* Tru64 has other ones, which do not change the mode */
-	if (sv->src->any_tag)
+	if (sv->src->dom->tru64)
 		sv->no_acl = false;
 	else if (p.why != NULL)
 		sv->no_acl = true;
@@ -994,7 +1009,8 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 		    "it can lack a part", f->map.npages,
 		    (unsigned long long)npages);
 	if (lost > 0)
-		bad(sv, name, num, "%u pages could not be read", lost);
+		bad(sv, name, num, "%u %s could not be read", lost,
+		    words(sv)->page);
 	note_behind(sv, f, name);
 	keep_name(sv, f, name);
 	if (rc == ADVFS_E_OK)
@@ -1061,6 +1077,8 @@ is_left(struct sv *sv, const advfs_file_t *f)
 	if (f->map.err == ADVFS_MAP_NOREC || (f->has_attr ?
 	    advfs_attr_deleted(&f->attr) : f->map.nblks == 0))
 		return false;
+	if (sv->src->op->left != NULL)
+		return sv->src->op->left(sv->src, f);
 	if (sv->src->op->tag(sv->src, f->tag.num, &rec) != ADVFS_E_OK)
 		return true;
 	/* The tag of a deleted file is free, but still counts its uses.  The
@@ -1090,8 +1108,8 @@ scan_cells(struct sv *sv, int top, int *lf, advfs_file_t *root)
 		c.vd = src->dom->vol[i].vd;
 		if (map->err != ADVFS_MAP_OK && root == NULL) {
 			sv->nbad++;
-			fprintf(sv->log, "The BMT of volume %u %s: files can "
-			    "be missing.\n", c.vd, map->why);
+			fprintf(sv->log, "The %s of volume %u %s: files can "
+			    "be missing.\n", words(sv)->cells, c.vd, map->why);
 		}
 		for (r = 0; r < map->nrun; r++) {
 			if (map->run[r].blk == ADVFS_XTNT_TERM)
@@ -1101,15 +1119,16 @@ scan_cells(struct sv *sv, int top, int *lf, advfs_file_t *root)
 				rc = src->op->bmt_page(src, i, c.page);
 				if (rc != ADVFS_E_OK && root == NULL) {
 					sv->nbad++;
-					fprintf(sv->log, "BMT page %u of "
+					fprintf(sv->log, "%s %u of "
 					    "volume %u %s: files can be "
-					    "missing.\n", c.page, c.vd,
+					    "missing.\n",
+					    words(sv)->cells_page, c.page, c.vd,
 					    rc == ADVFS_E_CORRUPT ?
 					    "is damaged" : "cannot be used");
 				}
 				if (rc == ADVFS_E_IO)
 					continue;
-				for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS;
+				for (c.cell = 0; c.cell < src->ncell;
 				    c.cell++) {
 					if (src->op->open_cell(src, &c, &f) !=
 					    ADVFS_E_OK)
@@ -1662,6 +1681,7 @@ advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log)
 	src->op = &own_ops;
 	src->dom = dom;
 	src->td_pages = dom->td_pages;
+	src->ncell = ADVFS_BSPG_CELLS;
 	return nbad;
 }
 
@@ -1692,14 +1712,15 @@ out:
 }
 
 int
-advfs_t64_set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
+advfs_set_dir(const char *set_name, uint32_t num, int top, char *name,
+    size_t size)
 {
 	const char *p;
 	bool good;
 	uint32_t i;
 	int rc = -1;
 
-	snprintf(name, size, "%s", set->name);
+	snprintf(name, size, "%s", set_name);
 	good = name[0] != '\0' && strcmp(name, ".") != 0 &&
 	    strcmp(name, "..") != 0;
 	for (p = name; *p != '\0'; p++)
@@ -1711,64 +1732,118 @@ advfs_t64_set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
 	 * not take the bytes in it */
 	for (i = 0; i < 100U && rc != 0 && (i < 2U || errno == EEXIST); i++) {
 		snprintf(name, size, i == 0 ? "fileset.%u" : "fileset.%u.%u",
-		    set->tag, i);
+		    num, i);
 		rc = mkdirat(top, name, 0700);
 	}
 	return rc != 0 ? -1 : openat(top, name, O_RDONLY | O_DIRECTORY |
 	    O_NOFOLLOW | O_CLOEXEC);
 }
 
-/* All filesets of a domain made by Tru64, each to a directory of its own */
-static int
-salvage_tru64(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
+int
+advfs_t64_set_dir(const advfs_t64_set_t *set, int top, char *name, size_t size)
 {
-	advfs_copy_sum_t sum = { UINT64_MAX, 0, 0, 0, 0 };
-	char name[ADVFS_BFS_NAME_SZ + 32];
-	advfs_t64_t t;
-	mode_t mode;
-	bool made;
-	uint32_t i;
-	int top, fd, rc;
+	return advfs_set_dir(set->name, set->tag, top, name, size);
+}
 
-	rc = advfs_t64_open(&t, dom, log);
-	if (rc != ADVFS_E_OK)	/* ADVFS_E_CORRUPT would be a copy with gaps */
-		return rc == ADVFS_E_CORRUPT ? ADVFS_E_IO : rc;
-	top = advfs_target_open(dir, &mode, &made);
-	if (top < 0) {
-		advfs_t64_close(&t);
-		return ADVFS_E_IO;
-	}
-	/* A clone shares the blocks of its fileset, but the many filesets of a
-	 * damaged domain must not each fill the target again */
-	sum.room = 0;
-	for (i = 0; i < dom->nvol; i++)
-		sum.room += 4ULL * (ADVFS_PGSZ / 1024U) * dom->vol[i].pgs;
-	for (i = 0; i < t.nset && rc == ADVFS_E_OK; i++) {
-		fd = advfs_t64_set_dir(&t.set[i], top, name, sizeof(name));
+/* Each fileset to a directory of its own */
+static int
+copy_sets(const advfs_copy_set_t *set, uint32_t n, int top, const char *dir,
+    uint32_t flags, const bool *nomem, FILE *log, advfs_copy_sum_t *sum)
+{
+	char name[ADVFS_BFS_NAME_SZ + 64];
+	uint32_t i;
+	int fd, rc = ADVFS_E_OK;
+
+	for (i = 0; i < n && rc == ADVFS_E_OK; i++) {
+		fd = advfs_set_dir(set[i].name, set[i].num, top, name,
+		    sizeof(name));
 		if (fd < 0) {
 			fprintf(stderr, "%s/%s: %s\n", dir, name,
 			    strerror(errno));
-			rc = ADVFS_E_IO;
-			break;
+			return ADVFS_E_IO;
 		}
-		fprintf(log, "Fileset %u, to %s:\n", t.set[i].tag, name);
-		rc = copy_fileset(&t.set[i].src, fd, 0700, true, flags,
-		    log, &sum);
+		fprintf(log, "Fileset %u, to %s:\n", set[i].num, name);
+		rc = copy_fileset(set[i].src, fd, 0700, true, flags, log, sum);
 		close(fd);
-		if (rc == ADVFS_E_OK && t.nomem) {
+		if (rc == ADVFS_E_OK && *nomem) {
 			fprintf(stderr, "not enough memory\n");
 			rc = ADVFS_E_NOMEM;
 		}
+	}
+	return rc;
+}
+
+static int
+salvage_sets(const advfs_copy_set_t *set, uint32_t n, bool own_dirs,
+    const char *dir, uint32_t flags, const uint32_t *nbad, const bool *nomem,
+    FILE *log)
+{
+	advfs_copy_sum_t sum = { UINT64_MAX, 0, 0, 0, 0 };
+	const advfs_dom_t *dom;
+	mode_t mode;
+	bool made;
+	uint32_t i;
+	int top, rc = ADVFS_E_OK;
+
+	top = advfs_target_open(dir, &mode, &made);
+	if (top < 0)
+		return ADVFS_E_IO;
+	if (!own_dirs && n == 1) {
+		rc = copy_fileset(set[0].src, top, mode,
+		    made || (flags & ADVFS_COPY_ALL), flags, log, &sum);
+		if (rc == ADVFS_E_OK && *nomem) {
+			fprintf(stderr, "not enough memory\n");
+			rc = ADVFS_E_NOMEM;
+		}
+		goto out;
+	}
+	/* A clone shares the blocks of its fileset, but the many filesets of a
+	 * damaged domain must not each fill the target again */
+	if (n > 0) {
+		dom = set[0].src->dom;
+		sum.room = 0;
+		for (i = 0; i < dom->nvol; i++)
+			sum.room += 4ULL * (ADVFS_PGSZ / 1024U) *
+			    dom->vol[i].pgs;
+		rc = copy_sets(set, n, top, dir, flags, nomem, log, &sum);
 	}
 	(void)fchmod(top, mode);
 	if (fsync(top) != 0 && errno != EINVAL && rc == ADVFS_E_OK) {
 		fprintf(stderr, "%s: %s\n", dir, strerror(errno));
 		rc = ADVFS_E_IO;
 	}
+out:
 	close(top);
-	sum.nbad += t.nbad;
-	if (rc != ADVFS_E_NOMEM)
-		rc = report(&sum, rc, log);
+	sum.nbad += *nbad;
+	return rc == ADVFS_E_NOMEM ? rc : report(&sum, rc, log);
+}
+
+/* All filesets of a domain made by Tru64 */
+static int
+salvage_tru64(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
+{
+	advfs_copy_set_t *set;
+	advfs_t64_t t;
+	uint32_t i;
+	int rc;
+
+	rc = advfs_t64_open(&t, dom, log);
+	if (rc != ADVFS_E_OK)	/* ADVFS_E_CORRUPT would be a copy with gaps */
+		return rc == ADVFS_E_CORRUPT ? ADVFS_E_IO : rc;
+	set = calloc((size_t)t.nset + 1U, sizeof(*set));
+	if (set == NULL) {
+		fprintf(stderr, "not enough memory\n");
+		advfs_t64_close(&t);
+		return ADVFS_E_NOMEM;
+	}
+	for (i = 0; i < t.nset; i++) {
+		set[i].src = &t.set[i].src;
+		set[i].name = t.set[i].name;
+		set[i].num = t.set[i].tag;
+	}
+	rc = salvage_sets(set, t.nset, true, dir, flags, &t.nbad, &t.nomem,
+	    log);
+	free(set);
 	advfs_t64_close(&t);
 	return rc;
 }
@@ -1841,6 +1916,20 @@ advfs_salvage(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 	env_set(&env);
 	rc = dom->tru64 ? salvage_tru64(dom, dir, flags, log) :
 	    salvage(dom, dir, flags, log);
+	env_restore(&env);
+	return rc;
+}
+
+int
+advfs_salvage_sets(const advfs_copy_set_t *set, uint32_t n, bool own_dirs,
+    const char *dir, uint32_t flags, const uint32_t *nbad, const bool *nomem,
+    FILE *log)
+{
+	struct env env;
+	int rc;
+
+	env_set(&env);
+	rc = salvage_sets(set, n, own_dirs, dir, flags, nbad, nomem, log);
 	env_restore(&env);
 	return rc;
 }
