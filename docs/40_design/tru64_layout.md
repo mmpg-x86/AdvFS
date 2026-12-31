@@ -2,10 +2,11 @@
 
 This file covers the on-disk layouts that Tru64 UNIX wrote, versions 1 to 4.
 The requirements are in [format_requirements.md](format_requirements.md), the
-order of the work is in the [roadmap](linux_production_roadmap.md), and the
-test numbers are in [results.md](../50_validation/results.md).
+order of the work is in the [roadmap](linux_production_roadmap.md), the steps
+of each change in [tru64_write_steps.md](tru64_write_steps.md), and the test
+numbers are in [results.md](../50_validation/results.md).
 
-Development is paused. Only what this file calls "on main" is done.
+What this file calls "on main" is merged.
 
 ## Where the layout comes from
 
@@ -51,12 +52,13 @@ the project's test runs.
   it reports 43, 65 and 59 percent. So its "no" is evidence, and its "yes"
   alone is not a proof.
 - HP's recovery code replays logs that the test generator wrote, and every byte
-  is compared. This test is on main.
-- HP's recovery code also replayed records that the writer in `lib/advfs` made,
-  for versions 3 and 4, also with pages missing or torn, and every byte was as
-  expected. That was a test by hand during review, with the library alone. It
-  is not on main yet as an automated test. On main the library's records have a
-  unit test, which reads them the way Tru64 does.
+  is compared. This test is on main. It also compares what the replay of the
+  tools sees.
+- HP's recovery code also replays records that the writer in `lib/advfs` makes,
+  for versions 3 and 4, and every byte is compared. In some of them pages are
+  missing or torn, and then none of the record may be applied. The test is
+  [`test-log-writer.py`](../../tests/hp-tools/test-log-writer.py), a part of
+  `make check` in `tests/hp-tools`.
 - HP's recovery code accepted and replayed the logs that the module wrote on
   generated version 4 volumes. The test is
   [`tests/vm/tru64-write.sh`](../../tests/vm/tru64-write.sh), see
@@ -75,7 +77,6 @@ locally only. See the [validation guide](../50_validation/tru64_images.md).
 | Item | Why it is not proven |
 |---|---|
 | Version 1 | HP's header only says field test. It is read like version 2 |
-| Device numbers | 12 bits major and 20 bits minor are assumed. No source, and no device file in the public volumes |
 | Index files, property lists, striped files | Built after HP's source only. The public volumes have none. `fixfdmn` checks the first two |
 | A log that needs recovery | Generated after HP's source |
 | How ACLs map between Linux and Tru64 | Open |
@@ -93,7 +94,7 @@ images until the metadata-only copy works for Tru64 volumes. That copy,
 | Volume size | Up to 2 TiB |
 | Times | 32-bit seconds, which end in January 2038 |
 | Attribute, name and value together | Up to 1,548 bytes |
-| Unwritten space | None. Seven xfstests ask for it: generic/009, 092, 094, 677, 679, 796 and 797 |
+| Unwritten space | None, see [the options](unwritten_space.md). Seven xfstests ask for it: generic/009, 092, 094, 677, 679, 796 and 797 |
 | Large attribute values | generic/020 and generic/486 ask for 64 KiB. The [xfstests patch](../../tests/xfstests-advfs.patch) tells them the largest value of AdvFS |
 
 ## The project's own version 4 against Tru64 version 4
@@ -145,25 +146,32 @@ the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
 | 1 | A list of what a real volume holds, and copies of real volumes read in every full test run | Not on main as a test |
 | 2 | An own cache for metadata pages, no buffer heads. The reader moves to it | On main |
 | 3 | A log writer in Tru64's format, with a power cut simulator | On main |
-| 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main in part. Changing the owner is missing |
-| 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | Unfinished, parked |
-| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | Not started |
+| 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main (PR 64 and 73) |
+| 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | On main (PR 73) |
+| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | On main in part (PR 78): create and links. Delete and rename are not built |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
 | 8 | Writing property lists, making fragments, quota limits | Not started |
 | 9 | Several volumes, striped files | Not started |
 | 11 | Version 3: 1 KiB units, no RBMT, other extent records | Not started |
 
-Piece 4 on main overwrites blocks that a file already has, and changes its
-times and mode, on version 4 volumes. It does not let files grow, fill holes,
-create or remove files, or change the owner or the group. All real Tru64 test
+Piece 4 is on main: it overwrites blocks that a file already has, and changes
+its times, mode, owner and group, on version 4 volumes. All real Tru64 test
 volumes are refused for writing at the moment. The details are in the
 [roadmap](linux_production_roadmap.md#the-eleven-pieces-of-writing).
 
-**Known problem on main:** `t64_vol_write_pinned()` looks at a buffer without
-holding a reference, and the shrinker could free it at that moment. This can
-only happen with `tru64_write`, which is for tests only. It is the first thing
-to fix.
+Piece 5, on main since PR 73, adds new data for growing files and holes,
+truncate, the usage in the quota files, a growing BMT, extents over many
+mcells, and the free space in `statfs`. See
+[tru64_write_steps.md](tru64_write_steps.md).
+
+The part of piece 6 that is on main since PR 78 adds new files, directories,
+hard links, symbolic links and device nodes, and a growing tag directory.
+Removing and renaming files and giving fragments back are still missing.
+
+During replay writeback, `t64_vol_write_pinned()` takes a reference under
+the XArray lock before testing the pin. The simulator checks that a failed
+write keeps the pin and that a successful retry allows reclamation.
 
 ### Safety conditions
 
@@ -171,14 +179,57 @@ to fix.
 
 - Domains with clone filesets, several volumes or striped files, and version 3,
   are explicitly read-only, with a message, until their piece exists.
-- A file with a fragment must not grow before piece 6.
+- A file with a fragment must not grow before piece 6. With the code on main
+  its size cannot change at all.
 - Only drives with a logical sector of 512 bytes are written. A physical sector
   of 4 KiB is fine.
 - The log is proven against HP's recovery code in user space.
 - Nothing of the project's own is stored on the volume. So the module checks the
   Tru64 structures itself when it mounts for writing.
-- Device files are not created until the mapping of numbers is known.
+- The number of a device file has 12 bits for the major number and below them 20
+  bits for the minor one. HP's source says so in the comment above
+  `bs_bfset_get_dev()` (`bs/bs_domain.c:6552`). If the upper 16 bits are 0 it is
+  an old number, with 8 bits for each, or one with major number 0
+  (`fs/fs_create.c:415`). So major number 0 with a minor number above 255 is
+  refused. The public volumes have no device file.
 - Tests write only to copies, and compare bytes.
+
+The module also refuses to write a domain whose bitmap
+does not count pages of 8 KiB, has a wrong XOR word, or does not have the blocks
+of the reserved files, tag directories and frag files as used, and one with a
+quota file that it cannot keep. The full list is in
+[tru64_write_steps.md](tru64_write_steps.md#what-is-checked-before-a-domain-is-written-to).
+
+### What the module relies on when it uses and frees space
+
+This is what the code on main reads and writes for that. It was built
+after HP's source and is tested on generated volumes only.
+
+| Structure | What the module relies on |
+|---|---|
+| Storage bitmap | One bit for each page of 8 KiB. A page of the bitmap has a number, then the XOR of all its data words, then 2,046 words for 65,472 bits. The XOR word is checked at mount and kept current |
+| Free mcells, BMT | A list of free mcells in each page, with their count in the page header. A list of the pages that have free ones, which starts in the record `BSR_MCELL_FREE_LIST` (7) of page 0 |
+| Free mcells, RBMT | Only in its last page |
+| New BMT pages | The page number has 27 bits of `id_version`, the version is above it. The extent is in the RBMT. The recovery finds the pages of the BMT with it, so it is in its place before a record changes a new page |
+| Extents | `BSR_XTNTS` has 2 entries (one extent and the end). Records `BSR_XTRA_XTNTS` in a chain have up to 32 (31 extents). The last entry only has the end, and the next record starts there. `mcellCnt` in `BSR_XTNTS` counts the records |
+| Quota files | An entry for each id at id * 48 bytes, with large limits. Blocks in units of 512 bytes, with fragments, and the number of files. An entry can cross a page, a field does not. They are kept if `quotaStatus` of the fileset says so, for users and for groups |
+| Space after a crash | A file can have blocks behind its end |
+
+### What the module relies on when it makes files and names
+
+This is what the code on main reads and writes for that, in addition to
+the table above. It was built after HP's source and is tested on generated
+volumes only.
+
+| Structure | What the module relies on |
+|---|---|
+| Tags | 1,022 in each page of a tag directory. Page 0 has, in place of its first entry, the head of the list of pages with free tags and the number of initialized pages. Each such page has a list of its free entries. A sequence number of 0x7fff or more is not used |
+| Directory entry | Tag number (4 bytes), size (2), name length (2), name, 1 to 4 zeros, the whole tag (8 bytes). No entry crosses a border of 512 bytes. A free one has the tag number 0 |
+| End of a directory page | 12 bytes: the offset of the last entry, a 0, a 1. The size of the last entry includes these bytes, so it reaches the end of the page |
+| New directory page | 16 free entries of 512 bytes |
+| Use of a free entry | What the name does not need stays a free entry if it has at least 20 bytes |
+| New mcells | `BSR_ATTR`, `BSR_XTNTS` and the stat data fill the first one. `BSR_INHERIT` (16) or the target of a symbolic link (`BMTR_FS_DATA`, 254) is in a second one |
+| Index of a directory | A directory has one if it has the record `BMTR_DIR_INDEX` (249). Tru64 gives a directory of more than one page an index, but can also use one without |
 
 ## The tools plan
 

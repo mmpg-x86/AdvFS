@@ -1,0 +1,1291 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Files on Tru64 volumes that grow, get shorter, have holes and get other
+# owners, also with crashes and on a full volume. With "names" in the name of the
+# test: new files, directories, links and others. For scripts/qemu-xfstests.sh,
+# with the images of tru64-images.sh:
+#   ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
+#       tests/vm/tru64-space.sh
+# These programs in the directory say if a volume is right:
+#   check.py   from tests/tru64-image, has to be there
+#   fixfdmn    HP's checker, from tests/hp-tools
+#   recover    the recovery of HP's kernel, from there too
+# kernel modules: dm-delay
+set -u
+[ -f /images/check.py ] || exit 77
+umount /mnt/test 2>/dev/null
+cat > /tmp/space.py <<'P'
+import copy, ctypes, errno, fcntl, glob, hashlib, mmap, os, random, shutil, stat, struct, subprocess, sys, time
+VDA, VDB, M, PG = '/dev/vda', '/dev/vdb', '/mnt/test', 8192
+LW = '/dev/mapper/lw'
+MAX = 3 << 20
+bad = 0
+
+def fail(msg):
+    global bad
+    bad += 1
+    print('FAIL: ' + msg, flush=True)
+
+def run(*cmd, **kw):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', **kw)
+
+def put(img, have=None):
+    """@have: what the device has now"""
+    step = 1 << 16
+    with open(VDA, 'r+b') as f:
+        for at in range(0, len(img), step):
+            if not have or img[at:at + step] != have[at:at + step]:
+                f.seek(at)
+                f.write(img[at:at + step])
+        os.fsync(f.fileno())
+
+def get(size, dev=VDA, off=0):
+    """What the device has, not what is in its page cache"""
+    buf = mmap.mmap(-1, size)
+    fd = os.open(dev, os.O_RDONLY | os.O_DIRECT)
+    at = 0
+    while at < size:
+        at += os.preadv(fd, [memoryview(buf)[at:at + (1 << 20)]], off + at)
+    os.close(fd)
+    return bytes(buf)
+
+def mount(opts, dev=VDA):
+    run('dmesg', '-C')
+    r = run('mount', '-w' if 'tru64_write' in opts else '-r', '-t', 'advfs', '-o', opts, dev, M)
+    if r.returncode:
+        fail('no mount: ' + r.stdout + run('dmesg').stdout[-400:])
+    return not r.returncode
+
+def umount():
+    r = run('umount', M)
+    if r.returncode:
+        sys.exit('FAIL: umount: ' + r.stdout)
+    log = run('dmesg').stdout.replace('files can be damaged or missing', '')
+    for word in ('damaged', 'corrupt', 'failed', 'cannot', 'wrong'):
+        if word in log:
+            fail('messages: ' + log[-500:])
+            break
+
+def judge(img, what, crashed=False, hp=True):
+    """@crashed: a truncate can have been in the middle"""
+    path = '/tmp/judge/vol.img'
+    shutil.rmtree('/tmp/judge', ignore_errors=True)
+    os.makedirs('/tmp/judge/fdmns/domain')
+    with open(path, 'wb') as f:
+        f.write(img)
+    r = run('python3', '/images/check.py', *(['-c'] if crashed else []), path)
+    if r.returncode:
+        fail('%s: check.py: %s' % (what, r.stdout[-400:]))
+        if not os.path.exists('/out/bad.img.gz'):
+            run('sh', '-c', 'gzip -1 < %s > /out/bad.img.gz' % path)
+    if hp and os.access('/images/fixfdmn', os.X_OK):
+        os.symlink(path, '/tmp/judge/fdmns/domain/vol1')
+        r = run('/images/fixfdmn', '-n', '-d', '/tmp/judge', 'domain', stdin=subprocess.DEVNULL,
+                env=dict(os.environ, ADVFS_FDMNS='/tmp/judge/fdmns'))
+        log = open('/tmp/judge/fixfdmn.domain.log', errors='replace').read()
+        found = [l for l in log.splitlines() if l.strip() and not any(x in l for x in (
+            '| INFO |', '| SUMMARY |', 'the log is marked as empty', 'rootTagVolume via'))]
+        if found or r.returncode or '| Completed' not in log:
+            fail('%s: fixfdmn: %d %s' % (what, r.returncode, '\n'.join(found)[-600:] or r.stdout[-300:]))
+
+def hp_recovery(img, what):
+    with open('/tmp/hp.img', 'wb') as f:
+        f.write(img)
+    r = run('/images/recover', '/tmp/hp.img')
+    if r.returncode:
+        fail('%s: recovery of HP: %d: %s' % (what, r.returncode, r.stdout[-300:]))
+        return None
+    return open('/tmp/hp.img', 'rb').read()
+
+def pattern(rnd, name, off, n):
+    """Says which file it is for, in each 16 bytes"""
+    cell = hashlib.md5(os.fsencode(name)).digest()[:12] + rnd.randbytes(4)
+    return (cell * (n // 16 + 2))[off % 16:off % 16 + n]
+
+class File:
+    def __init__(self, path):
+        self.path = path
+        with open(path, 'rb') as f:
+            self.data = bytearray(f.read())
+        self.old = bytes(self.data)
+        st = os.stat(path)
+        self.owner = st.st_uid, st.st_gid
+
+    def op(self, rnd, full=False):
+        kind = rnd.choice(('write', 'write', 'append', 'behind', 'truncate', 'truncate', 'sparse', 'mmap', 'chown',
+                           'fsync', 'check', 'empty'))
+        size = len(self.data)
+        fd = os.open(self.path, os.O_RDWR)
+        try:
+            if kind in ('write', 'append', 'behind'):
+                n = rnd.randrange(1, 1 << rnd.randrange(1, 19))
+                off = size if kind == 'append' else rnd.randrange(size + 1)
+                if kind == 'behind':
+                    off = size + rnd.randrange(1 << rnd.randrange(1, 20))
+                if off + n <= MAX:
+                    self.write(fd, rnd, off, n)
+            elif kind == 'truncate':
+                self.cut(fd, rnd.randrange(min(MAX, size * 5 // 4 + 100)))
+            elif kind == 'empty':
+                self.cut(fd, 0)
+            elif kind == 'sparse':          # many extents
+                at = rnd.randrange(100)
+                for k in range(rnd.choice((3, 40, 90))):
+                    self.write(fd, rnd, (at + 2 * k) * PG + rnd.randrange(PG - 200), 200)
+            elif kind == 'mmap' and size and not full:      # a write to a hole would get SIGBUS
+                m = mmap.mmap(fd, size)
+                for k in range(rnd.randrange(1, 8)):
+                    off = rnd.randrange(size)
+                    new = pattern(rnd, self.path, off, min(size - off, rnd.randrange(1, 20000)))
+                    m[off:off + len(new)] = self.data[off:off + len(new)] = new
+                m.close()
+            elif kind == 'chown':
+                self.owner = rnd.choice((0, 3, 1000, 70000, 5000000)), rnd.choice((0, 15, 1000, 170))
+                os.fchown(fd, *self.owner)
+            elif kind == 'fsync':
+                os.fsync(fd)
+            elif kind == 'check':
+                self.check('in use')
+        finally:
+            os.close(fd)
+        return kind
+
+    def comb(self, rnd, pages):
+        """An extent for each page, which takes many mcells"""
+        with open(self.path, 'r+b', buffering=0) as f:
+            for k in range(0, 2 * pages, 2):
+                self.write(f.fileno(), rnd, k * PG + rnd.randrange(PG - 20), 20)
+
+    def write(self, fd, rnd, off, n):
+        new = pattern(rnd, self.path, off, n)
+        if off > len(self.data):
+            self.data += bytes(off - len(self.data))
+        done = 0
+        while done < n:                 # a full volume takes a part, and then none
+            done += os.pwrite(fd, new[done:], off + done)
+        self.data[off:off + n] = new
+
+    def cut(self, fd, size):
+        os.ftruncate(fd, size)
+        if size < len(self.data):
+            del self.data[size:]
+        else:
+            self.data += bytes(size - len(self.data))
+
+    def check(self, what):
+        with open(self.path, 'rb') as f:
+            have = f.read()
+        st = os.stat(self.path)
+        if have != self.data:
+            at = next((i for i, (a, b) in enumerate(zip(have, self.data)) if a != b), min(len(have), len(self.data)))
+            fail('%s: %s has %d bytes, not %d, different at %d: %s, not %s' % (what, self.path, len(have),
+                 len(self.data), at, have[at:at + 16].hex(), self.data[at:at + 16].hex()))
+        if (st.st_uid, st.st_gid) != self.owner:
+            fail('%s: %s has the owner %d %d' % (what, self.path, st.st_uid, st.st_gid))
+
+    def check_crash(self, what):
+        """Only what was written to this file, and zeros"""
+        with open(self.path, 'rb') as f:
+            have = f.read()
+        own = hashlib.md5(self.path.encode()).digest()[:12]
+        for i in (i for p in range(0, len(have), 512) if have[p:p + 512] != bytes(512)
+                  for i in range(p, min(p + 512, len(have)), 16)):
+            c = have[i:i + 16]
+            if c != bytes(len(c)) and c[:12] != own[:len(c)] and c != self.old[i:i + 16]:
+                # The ends of a write
+                if any(x and x != y and x != z for x, y, z in
+                       zip(c, own + c[12:], self.old[i:i + 16].ljust(16, b'\0'))):
+                    fail('%s: %s has something else at %d: %s' % (what, self.path, i, c.hex()))
+                    return
+
+def files():
+    out = []
+    for d, dirs, names in os.walk(M):
+        for n in sorted(names):
+            p = os.path.join(d, n)
+            if n.startswith('quota.') or os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) > MAX:
+                continue
+            try:
+                os.truncate(p, os.path.getsize(p))
+                with open(p, 'r+b') as f:       # does its size change?
+                    size = os.fstat(f.fileno()).st_size
+                    os.ftruncate(f.fileno(), size + 1)
+                    os.ftruncate(f.fileno(), size)
+            except OSError as e:
+                if e.errno != errno.EOPNOTSUPP:
+                    raise
+                continue
+            out.append(File(p))
+    return out
+
+def reserved(img, n):
+    """The extents of a reserved file, from its first two records"""
+    at = 32 * 512 + 16 + n * 292 + 24
+    while True:
+        size, kind = struct.unpack_from('<HB', img, at)
+        if kind == 1:
+            break
+        at += (size + 3) // 4 * 4
+    vd, mcid = struct.unpack_from('<II', img, at + 8)
+    out = [struct.unpack_from('<%dI' % (2 * struct.unpack_from('<H', img, at + 62)[0]), img, at + 64)]
+    if vd:
+        e = 32 * 512 + 16 + (mcid & 31) * 292 + 24
+        out.append(struct.unpack_from('<%dI' % (2 * struct.unpack_from('<H', img, e + 6)[0]), img, e + 8))
+    return [(x[i + 1] * 512, x[i], x[i + 2]) for x in out for i in range(0, len(x) - 2, 2)]
+
+def free_pages(img):
+    bits = b''.join(img[b + 8 + p * PG:b + PG + p * PG] for b, first, end in reserved(img, 1)
+                    for p in range(end - first))
+    return [i for i in range(len(img) // PG) if not bits[i // 8] >> i % 8 & 1]
+
+OTHER = b'other file data '
+
+def used_up(img):
+    """The same volume, but no free block is empty"""
+    img = bytearray(img)
+    for i in free_pages(img):
+        img[i * PG:(i + 1) * PG] = OTHER * (PG // 16)
+    return bytes(img)
+
+def bmt_pages(img):
+    return reserved(img, 4)[-1][2]
+
+def keep(img, what):
+    """For other programs, if the name of the test has "keep" in it"""
+    if 'keep' in me:
+        with open('/tmp/keep.img', 'wb') as f:
+            f.write(img)
+        run('sh', '-c', 'gzip -1 < /tmp/keep.img > /out/%s.img.gz' % what)
+
+def histories(rnd, name, old, opts, count):
+    """Changes, a crash without a loss, more changes, an unmount"""
+    put(old)
+    if not mount(opts):
+        return
+    pool = files()
+    if len(pool) < 2:
+        fail(name + ': no files to change')
+    for half in range(2):
+        for i in range(count):
+            rnd.choice(pool).op(rnd)
+            if rnd.random() < 0.02:
+                run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        for f in pool:
+            f.check(name)
+        if not half:
+            run('sync')
+            crash = get(len(old))
+            want = [(f, bytes(f.data), f.owner) for f in pool]
+    run('sync')                             # what is freed counts after that
+    st = os.statvfs(M)
+    umount()
+    clean = get(len(old))
+    judge(clean, name + ' unmounted')
+    keep(clean, name + '-changed')
+    keep(crash, name + '-crashed')
+    if mount(opts.replace('tru64_write', 'norecovery')):
+        for f in pool:
+            f.check(name + ' unmounted')
+        if os.statvfs(M).f_bfree != st.f_bfree:
+            fail('%s: %d blocks free, not %d' % (name, st.f_bfree, os.statvfs(M).f_bfree))
+        umount()
+    for f, f.data, f.owner in want:
+        pass
+    if os.access('/images/recover', os.X_OK):
+        img = hp_recovery(crash, name)
+        if img:
+            judge(img, name + ' after a crash, recovery of HP')
+            put(img)
+            if mount(opts.replace('tru64_write', 'norecovery')):
+                for f in pool:
+                    f.check(name + ' after the recovery of HP')
+                umount()
+    put(crash)
+    if mount(opts):
+        for f in pool:
+            f.check(name + ' after a crash')
+        umount()
+        judge(get(len(old)), name + ' after a crash')
+    print('%s: %d files, BMT of %d pages, before %d' % (name, len(pool), bmt_pages(clean), bmt_pages(old)), flush=True)
+
+def together(rnd, name, old, opts, seconds):
+    """Several programs, each with its own files"""
+    put(old)
+    if not mount(opts):
+        return
+    pool = files()
+    end = time.monotonic() + seconds
+    kids = []
+    before = bad
+    for k in range(4):
+        pid = os.fork()
+        if pid:
+            kids.append(pid)
+            continue
+        code = 1
+        try:
+            mine, r = pool[k::4], random.Random(rnd.random() + k)
+            while mine and time.monotonic() < end:
+                r.choice(mine).op(r)
+            run('sync')
+            for f in mine:
+                f.check(name + ' together')
+            code = bad != before
+        except BaseException as e:
+            print('together: %r' % e, flush=True)
+        os._exit(code)
+    while time.monotonic() < end:
+        run('sync')
+        if run('fsfreeze', '-f', M).returncode or run('fsfreeze', '-u', M).returncode:
+            fail('freeze')
+        run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        os.statvfs(M)
+        time.sleep(0.05)
+    for pid in kids:
+        if os.waitpid(pid, 0)[1]:
+            fail(name + ': together')
+    umount()
+    judge(get(len(old)), name + ' together')
+
+def grow_bmt(rnd, name, old, opts):
+    put(old)
+    if not mount(opts):
+        return
+    f, g = files()[:2]
+    for x in f, g:
+        with open(x.path, 'r+b') as fd:
+            x.cut(fd.fileno(), 0)
+        x.comb(rnd, 1700)
+        run('sync')
+    img = get(len(old))
+    if bmt_pages(img) <= bmt_pages(old) and bmt_pages(old) < 100:
+        fail('%s: the BMT has still %d pages' % (name, bmt_pages(img)))
+    print('%s: BMT of %d pages, before %d' % (name, bmt_pages(img), bmt_pages(old)), flush=True)
+    with open(f.path, 'r+b') as fd:
+        for k in range(2801, 1, -2):        # the holes, from the last one on
+            f.write(fd.fileno(), rnd, k * PG, 100)
+        f.cut(fd.fileno(), 5000)
+    with open(g.path, 'r+b') as fd:
+        g.cut(fd.fileno(), 777 * PG + 5)    # takes many transactions
+    for again in range(2):
+        for x in f, g:
+            x.check(name + ' with many extents')
+        umount()
+        if not again:
+            judge(get(len(old)), name + ' with many extents')
+            keep(get(len(old)), name + '-many-extents')
+            if not mount(opts):
+                return
+
+def full(rnd, name, old, opts):
+    put(old)
+    if not mount(opts):
+        return
+    f, g = files()[:2]
+    f.data, g.data = bytearray(), bytearray()
+    for x in f, g:
+        os.truncate(x.path, 0)
+    run('sync')
+    free = os.statvfs(M).f_bfree
+    for again in range(3):
+        # Without a sync: what was freed is needed at once
+        os.truncate(f.path, 0)
+        n = 0
+        with open(f.path, 'r+b', buffering=0) as fd:
+            try:
+                while True:
+                    n += fd.write(b'%07x\n' % n * 8192)
+            except OSError as e:
+                if e.errno != errno.ENOSPC:
+                    raise
+        if n < (free - 200) * PG or os.path.getsize(f.path) != n:
+            fail('%s: full with %d of %d bytes, size %d' % (name, n, free * PG, os.path.getsize(f.path)))
+        try:
+            with open(g.path, 'r+b', buffering=0) as fd:
+                fd.write(b'g' * PG * 300)
+            os.truncate(g.path, 0)
+        except OSError as e:
+            if e.errno != errno.ENOSPC:
+                raise
+        run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        with open(f.path, 'rb') as fd:
+            at = 0
+            while data := fd.read(1 << 16):
+                if data != (b'%07x\n' % at * 8192)[:len(data)]:
+                    fail('%s: wrong data at %d of a full volume' % (name, at))
+                    break
+                at += len(data)
+        os.truncate(g.path, 0)
+    umount()
+    judge(get(len(old)), name + ' full')
+    if mount(opts):
+        os.truncate(f.path, 0)
+        os.truncate(g.path, 0)
+        run('sync')
+        if os.statvfs(M).f_bfree != free:
+            fail('%s: %d pages free, not %d' % (name, os.statvfs(M).f_bfree, free))
+        umount()
+        judge(get(len(old)), name + ' empty again')
+
+def clear_bit(img, page):
+    img = bytearray(img)
+    at = reserved(img, 1)[0][0] + page // 65472 * PG
+    bit = page % 65472
+    for w in (at + 4, at + 8 + bit // 32 * 4):
+        img[w + bit % 32 // 8] ^= 1 << bit % 8
+    return bytes(img)
+
+def extents(fd, start=0):
+    """The places from there on in bytes, and the lengths. Does not sync."""
+    arg = bytearray(struct.pack('<QQIIII', start, 1 << 60, 0, 0, 100, 0) + bytes(5600))
+    fcntl.ioctl(fd.fileno(), 0xC020660B, arg)
+    out = []
+    for i in range(struct.unpack_from('<I', arg, 20)[0]):
+        logical, physical, length = struct.unpack_from('<QQQ', arg, 32 + 56 * i)
+        skip = max(start - logical, 0)
+        out.append((physical + skip, length - skip))
+    return out
+
+def tail(name, old, opts):
+    """What was behind the new end of a file must not be seen in its last page"""
+    put(old)
+    if not mount(opts):
+        return
+    f = files()[0]
+    for size in 5000, 3 * PG + 1, 2 * PG + 4095, 6 * PG - 1:
+        with open(f.path, 'r+b', buffering=0) as fd:
+            os.truncate(f.path, 0)
+            fd.write(b'secret! ' * PG)
+            os.fsync(fd.fileno())
+            run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+            os.truncate(f.path, size)
+            for again in 'at once', 'read again':
+                # mmap of Python stops at the size, the page does not
+                end = (size + 4095) // 4096 * 4096
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.mmap.restype = ctypes.c_void_p
+                libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.c_int] * 3 + [ctypes.c_long]
+                at = libc.mmap(None, 4096, mmap.PROT_READ, mmap.MAP_SHARED, fd.fileno(), end - 4096)
+                have = ctypes.string_at(at + size % 4096, end - size)
+                libc.munmap(ctypes.c_void_p(at), ctypes.c_size_t(4096))
+                if have != bytes(len(have)):
+                    fail('%s: old data behind the end at %d, %s' % (name, size, again))
+                os.fsync(fd.fileno())
+                run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+    umount()
+
+def stored_behind(name, old, opts):
+    """What mmap stores behind the end must not be seen when the file grows"""
+    put(old)
+    if not mount(opts):
+        return
+    f = files()[0]
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t] + [ctypes.c_int] * 3 + [ctypes.c_long]
+    for size in 1, 1000, 1024, 3000, 2 * PG + 4095:
+        for how in 'truncate', 'write', 'near write':
+            with open(f.path, 'r+b', buffering=0) as fd:
+                os.truncate(f.path, 0)
+                fd.write(b'x' * size)
+                off = size // 4096 * 4096
+                at = libc.mmap(None, 4096, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd.fileno(), off)
+                ctypes.memset(at + size - off, 0x73, 4096 - (size - off))
+                end = {'truncate': 3 * PG, 'write': 3 * PG + 5, 'near write': off + 4090}[how]
+                if how == 'truncate':
+                    os.truncate(f.path, end)
+                else:
+                    os.pwrite(fd.fileno(), b'y', end)
+                libc.munmap(ctypes.c_void_p(at), ctypes.c_size_t(4096))
+                for again in 'at once', 'read again':
+                    have = os.pread(fd.fileno(), end, 0)
+                    if have[size:] != bytes(max(end - size, 0)):
+                        fail('%s: %s, size %d: stored data behind the old end, %s' % (name, how, size, again))
+                    os.fsync(fd.fileno())
+                    run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+    umount()
+
+def damaged(rnd, name, old, opts):
+    """With a wrong bitmap a block could be given to two files"""
+    def refused(what, img):
+        put(img)
+        if not run('mount', '-w', '-t', 'advfs', '-o', opts, VDA, M).returncode:
+            fail('%s: mounted for writing with %s' % (name, what))
+            run('umount', M)
+        if get(len(img)) != img:
+            fail('%s: written to in spite of %s' % (name, what))
+    bitmap, bmt = reserved(old, 1)[0][0], reserved(old, 4)[-1][0]
+    refused('a wrong sum in the bitmap', old[:bitmap + 4] + bytes([old[bitmap + 4] ^ 1]) + old[bitmap + 5:])
+    refused('a free page of the BMT', clear_bit(old, bmt // PG))
+    put(old)
+    if not mount(opts):
+        return
+    f = files()[0]
+    with open(f.path, 'r+b') as fd:
+        f.cut(fd.fileno(), 0)
+        f.write(fd.fileno(), rnd, 0, 3 * PG)
+        os.fsync(fd.fileno())
+        block, n = extents(fd)[0]
+    with open(M + '/quota.user', 'rb') as fd:
+        quota = extents(fd)[0][0]
+    umount()
+    img = get(len(old))
+    refused_change(name, f, clear_bit(img, block // PG), opts, 'a free block')
+    # The same file with the block of a quota file. Its extent is in the BMT.
+    entry = struct.pack('<III', 0, block // 512, n // PG)
+    at = [a + i for a, first, end in reserved(img, 4)
+          for i in range(0, (end - first) * PG, 4) if img[a + i:a + i + 12] == entry]
+    if len(at) != 1:
+        fail('%s: %d extents of %s' % (name, len(at), f.path))
+        return
+    img = img[:at[0] + 4] + struct.pack('<I', quota // 512) + img[at[0] + 8:]
+    f.data = None
+    refused_change(name, f, img, opts, 'the block of a quota file')
+    if get(PG, off=quota) != img[quota:quota + PG]:
+        fail(name + ': a quota file has changed')
+
+def refused_change(name, f, img, opts, what):
+    put(img)
+    if not mount(opts):
+        return
+    for call in (lambda: os.truncate(f.path, 0), lambda: open(f.path, 'r+b', buffering=0).write(b'x')):
+        try:
+            call()
+            fail('%s: changed a file with %s' % (name, what))
+        except OSError as e:
+            # Not even opened if others have its blocks
+            if e.errno != (errno.EOPNOTSUPP if f.data is not None else errno.EUCLEAN):
+                fail('%s: file with %s: %s' % (name, what, e))
+    if f.data is not None:
+        f.check('%s with %s' % (name, what))
+        g = next(x for x in files() if x.path != f.path)
+        with open(g.path, 'r+b') as fd:
+            g.cut(fd.fileno(), 0)
+            g.write(fd.fileno(), random.Random(1), 0, 100000)
+        g.check('%s beside a file with %s' % (name, what))
+    if run('umount', M).returncode:
+        fail(name + ': umount')
+
+def bad_blocks(size, broken, delay=0):
+    """The disk as /dev/mapper/bad. These sectors have errors, or writes to them take
+    @delay ms."""
+    table, at = '', 0
+    for a, n in sorted(broken):
+        if a > at:
+            table += '%d %d linear %s %d\n' % (at, a - at, VDA, at)
+        if delay:
+            # A flush does not wait for writes that are on their way
+            table += '%d %d delay %s %d 0 %s %d %d %s %d 0\n' % (a, n, VDA, a, VDA, a, delay, VDA, a)
+        else:
+            table += '%d %d error\n' % (a, n)  # not flakey, which fails each flush
+        at = a + n
+    table += '%d %d linear %s %d\n' % (at, size // 512 - at, VDA, at)
+    if os.path.exists('/dev/mapper/bad'):
+        r = run('sh', '-c', 'dmsetup suspend --nolockfs bad && dmsetup load bad && dmsetup resume bad', input=table)
+    else:
+        r = run('dmsetup', 'create', 'bad', input=table)
+    if r.returncode:
+        sys.exit('FAIL: no bad disk: ' + r.stdout)
+
+def bad_disk(rnd, name, old, opts):
+    """The data of new blocks cannot be written, all else can. The file may not get
+    a size with these blocks, as they have what was in them before."""
+    for how in 'fsync', 'sync', 'evicted':
+        put(old)
+        bad_blocks(len(old), [])
+        if not mount(opts, '/dev/mapper/bad'):
+            return
+        f = files()[0]
+        with open(f.path, 'r+b') as fd:
+            f.cut(fd.fileno(), 0)
+            f.write(fd.fileno(), rnd, 0, 3 * PG)
+        run('sync')
+        with open(f.path, 'r+b', buffering=0) as fd:
+            fd.seek(3 * PG)
+            fd.write(pattern(rnd, f.path, 3 * PG, 40 * PG))
+            broken = [(at // 512, n // 512) for at, n in extents(fd, 3 * PG)]
+            if not broken:
+                sys.exit('FAIL: no new blocks')
+            bad_blocks(len(old), broken)
+            if how == 'fsync':
+                try:
+                    os.fsync(fd.fileno())
+                    fail(name + ': no error from fsync')
+                except OSError as e:
+                    if e.errno != errno.EIO:
+                        raise
+            else:
+                run('sync')
+        if how == 'evicted':
+            run('sh', '-c', 'echo 1 > /proc/sys/vm/drop_caches')
+        # Each of these stores the inode again, and maybe the size with it
+        for mode in 0o600, 0o644:
+            os.chmod(f.path, mode)
+            run('sync')
+            fd = os.open(f.path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+            os.close(fd)
+        if run('umount', M).returncode:
+            sys.exit('FAIL: umount of the bad disk')
+        # The disk is good again
+        run('dmsetup', 'remove', 'bad')
+        now = get(len(old))
+        judge(now, '%s, bad disk, %s' % (name, how), True)
+        if not mount(opts):
+            return
+        with open(f.path, 'rb') as fd:
+            have = fd.read()
+        if OTHER in have or have[:3 * PG] != f.data:
+            fail('%s: bad disk, %s: %d bytes, with old contents of the disk at %d' %
+                 (name, how, len(have), have.find(OTHER)))
+        with open(f.path, 'r+b') as fd:
+            f.data = bytearray(have)
+            f.write(fd.fileno(), rnd, 3 * PG, 9 * PG)
+        f.check(name + ' after the disk was bad')
+        umount()
+
+def slow_disk(rnd, name, old, opts):
+    """The data of new blocks take long to get to the disk, and the power fails
+    meanwhile. The size may not be there before them."""
+    put(old)
+    bad_blocks(len(old), [])
+    if not mount(opts, '/dev/mapper/bad'):
+        return
+    f, g = files()[:2]
+    with open(f.path, 'r+b') as fd:
+        f.cut(fd.fileno(), 0)
+        f.write(fd.fileno(), rnd, 0, 3 * PG)
+    run('sync')
+    with open(f.path, 'r+b', buffering=0) as fd:
+        fd.seek(3 * PG)
+        fd.write(pattern(rnd, f.path, 3 * PG, 40 * PG))
+        slow = [(at // 512, n // 512) for at, n in extents(fd, 3 * PG)]
+        if not slow:
+            sys.exit('FAIL: no new blocks')
+        before = [get(k * 512, off=a * 512) for a, k in slow]
+        bad_blocks(len(old), slow, 6000)
+    # The writeback in the background stores the inode without waiting for the data
+    knobs = ['/proc/sys/vm/dirty_%s_centisecs' % x for x in ('expire', 'writeback')]
+    was = [open(k).read() for k in knobs]
+    for k in knobs:
+        open(k, 'w').write('10')
+    end, n = time.monotonic() + 3, 0
+    while time.monotonic() < end:
+        with open(g.path, 'r+b') as fd:         # a record with all that there is
+            g.write(fd.fileno(), rnd, 0, 100)
+            os.fsync(fd.fileno())
+        n += 1
+        time.sleep(0.1)
+    crash = get(len(old))
+    if [crash[a * 512:(a + k) * 512] for a, k in slow] != before:
+        fail('%s: the data of the slow disk are there already' % name)
+    for k, v in zip(knobs, was):
+        open(k, 'w').write(v)
+    if run('umount', M).returncode:
+        sys.exit('FAIL: umount of the slow disk')
+    run('dmsetup', 'remove', 'bad')
+    judge(get(len(old)), name + ', slow disk', True)
+    if mount(opts):
+        size = os.path.getsize(f.path)
+        if size != 43 * PG:
+            fail('%s: slow disk, unmounted: %d bytes' % (name, size))
+        umount()
+    put(crash)
+    if not mount(opts):
+        return
+    with open(f.path, 'rb') as fd:
+        have = fd.read()
+    if have != f.data:
+        fail('%s: crash with a slow disk: %d bytes, not %d' % (name, len(have), len(f.data)))
+    g.check(name + ' after a crash with a slow disk')
+    umount()
+    judge(get(len(old)), name + ', crash with a slow disk', True)
+    print('%s: %d records before the data' % (name, n), flush=True)
+
+def fsx(rnd, name, old, opts):
+    put(old)
+    if not mount(opts):
+        return
+    f = files()[0]
+    r = run('/xfstests/ltp/fsx', '-q', '-N', '15000', '-l', '600000', '-S', str(rnd.randrange(1, 1 << 30)),
+            '-P', '/tmp', f.path)
+    if r.returncode:
+        fail('%s: fsx: %s' % (name, r.stdout[-1500:]))
+    umount()
+    judge(get(len(old)), name + ' after fsx')
+
+class Names:
+    """New files, directories, links and others, and what they should be"""
+    def __init__(self, dirs):
+        self.all = {}                       # by path, hard links have the same dict
+        self.dirs = dirs                    # that can be changed
+        self.count = 0
+        os.umask(0)
+
+    def name(self, rnd):
+        self.count += 1
+        n = rnd.choice((rnd.randrange(1, 12), rnd.randrange(1, 40), rnd.randrange(1, 256)))
+        name = ('%x' % self.count).encode()
+        fill = bytes(rnd.choice(b'abcXYZ.-_ \xe4\xf6\xff\x01') for i in range(max(n - len(name) - 1, 0)))
+        return os.fsdecode(name + b'-' + fill if fill else name)
+
+    def op(self, rnd, kind=None):
+        kind = kind or rnd.choice(('file', 'file', 'file', 'empty', 'dir', 'symlink', 'long symlink', 'link', 'node'))
+        d = rnd.choice(self.dirs)
+        path = os.path.join(d, self.name(rnd))
+        me = rnd.choice(((0, 0), (0, 0), (1000, 100), (70000, 15), (5000000, 170)))
+        want = {'uid': me[0], 'gid': me[1], 'mode': 0, 'links': 1, 'data': None}
+        if os.stat(d).st_mode & stat.S_ISGID:
+            want['gid'] = os.stat(d).st_gid
+        fine = {p for p, w in self.all.items() if stat.S_ISREG(w['mode'])}
+        try:
+            os.setegid(me[1])
+            fsuid(me[0])                    # who has all rights anyway
+            if kind == 'link' and fine:
+                old = rnd.choice(sorted(fine))
+                os.link(old, path)
+                want = self.all[old]
+                want['links'] += 1
+            elif kind == 'dir':
+                mode = rnd.choice((0o755, 0o700, 0o2775))
+                os.mkdir(path, mode & 0o777)
+                want['mode'], want['links'] = stat.S_IFDIR | mode & 0o777, 2
+                if os.stat(d).st_mode & stat.S_ISGID:
+                    want['mode'] |= stat.S_ISGID
+                if mode & stat.S_ISGID:
+                    os.chmod(path, mode)
+                    want['mode'] |= mode
+                self.dirs.append(path)
+                if d in self.all:
+                    self.all[d]['links'] += 1
+            elif 'symlink' in kind:
+                n = rnd.choice((1, 259, 260)) if kind == 'symlink' else rnd.choice((261, 1022, 1023))
+                want['data'] = '/'.join(['%x' % self.count] * 4096)[:n]
+                want['mode'] = stat.S_IFLNK | 0o777
+                try:
+                    # Tru64 could not follow it
+                    os.symlink((want['data'] * 1024)[:1024], path)
+                    fail('%s: a symbolic link that is too long' % path)
+                    os.unlink(path)
+                except OSError as e:
+                    if e.errno != errno.ENAMETOOLONG:
+                        raise
+                os.symlink(want['data'], path)
+            elif kind == 'node':
+                what = rnd.choice((stat.S_IFCHR, stat.S_IFBLK, stat.S_IFIFO, stat.S_IFSOCK))
+                want['mode'] = what | 0o640
+                if what in (stat.S_IFCHR, stat.S_IFBLK):
+                    want['data'] = os.makedev(rnd.randrange(4096), rnd.randrange(1 << 20))
+                    if os.major(want['data']) == 0 or rnd.random() < 0.2:
+                        want['data'] = os.makedev(0, rnd.randrange(256))
+                        try:
+                            # An old number for Tru64, with 8 bits for each half
+                            os.mknod(path, want['mode'], os.makedev(0, rnd.randrange(256, 1 << 20)))
+                            fail(path + ': a device number that Tru64 reads as another')
+                            os.unlink(path)
+                        except OSError as e:
+                            if e.errno != errno.EINVAL:
+                                raise
+                os.mknod(path, want['mode'], want['data'] or 0)
+            else:
+                want['mode'] = stat.S_IFREG | rnd.choice((0o644, 0o600, 0o755))
+                want['data'] = b'' if kind == 'empty' else pattern(rnd, path, 0, rnd.randrange(1, 30000))
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, want['mode'] & 0o777)
+                self.all[path] = want
+                if os.write(fd, want['data']) != len(want['data']):
+                    fail('%s: short write' % path)
+                os.close(fd)
+            self.all[path] = want
+            want['ino'] = os.lstat(path).st_ino
+        finally:
+            fsuid(0)
+            os.setegid(0)
+
+    def check(self, what, some=None):
+        """@some: only these have to be right, and others can be there"""
+        for path in some if some is not None else self.all:
+            w = self.all[path]
+            try:
+                st = os.lstat(path)
+                have = {'uid': st.st_uid, 'gid': st.st_gid, 'mode': st.st_mode, 'links': st.st_nlink,
+                        'ino': st.st_ino, 'data': None}
+                if stat.S_ISREG(st.st_mode):
+                    with open(path, 'rb') as f:
+                        have['data'] = f.read()
+                elif stat.S_ISLNK(st.st_mode):
+                    have['data'] = os.readlink(path)
+                elif stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode):
+                    have['data'] = st.st_rdev
+            except OSError as e:
+                have = {'error': str(e)}
+            wrong = [k for k in have if have[k] != w.get(k) and not (some is not None and k == 'links')]
+            if wrong:
+                fail('%s: %r: %s' % (what, path[-80:], ', '.join('%s is %.60r, not %.60r' % (
+                     k, have[k], w.get(k)) for k in wrong)))
+                return
+        if some is None:
+            found = {os.path.join(d, n) for d in self.dirs for n in os.listdir(d)}
+            for path in found ^ self.all.keys():
+                if path in self.all or path not in self.before:
+                    fail('%s: %r is %sin its directory' % (what, path[-80:], 'not ' if path in self.all else ''))
+                    return
+
+    def start(self):
+        self.before = {os.path.join(d, n) for d in self.dirs for n in os.listdir(d)}
+
+def fsuid(uid):
+    """The owner of new files. root keeps its rights."""
+    ctypes.CDLL(None).setfsuid(ctypes.c_uint(uid))
+    if uid:                                 # which took the rights for files away
+        capability(True)
+
+def capability(on):
+    """CAP_CHOWN to CAP_FSETID, CAP_MKNOD"""
+    libc = ctypes.CDLL(None, use_errno=True)
+    head = struct.pack('<Ii', 0x20080522, 0)
+    have = ctypes.create_string_buffer(24)
+    libc.capget(head, have)
+    e = list(struct.unpack('<6I', have.raw))
+    e[0] |= e[1] & (0x1f | 1 << 27)
+    if libc.capset(head, struct.pack('<6I', *e)):
+        sys.exit('FAIL: capset')
+
+def dirs_of(name):
+    """Some that were there before"""
+    out = [M]
+    for d, dirs, names in os.walk(M):
+        out += [os.path.join(d, n) for n in sorted(dirs) if n != '.tags']
+    return out[:5]
+
+def new_names(rnd, name, old, opts, count):
+    """As histories(), with new names"""
+    put(old)
+    if not mount(opts):
+        return
+    n = Names(dirs_of(name))
+    n.start()
+    for half in range(2):
+        for i in range(count):
+            n.op(rnd)
+            if rnd.random() < 0.02:
+                run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        n.check(name)
+        if not half:
+            run('sync')
+            crash = get(len(old))
+            want = copy.deepcopy((n.all, n.dirs))
+    umount()
+    clean = get(len(old))
+    judge(clean, name + ' with new names')
+    keep(clean, name + '-names')
+    keep(crash, name + '-names-crashed')
+    if mount(opts.replace('tru64_write', 'norecovery')):
+        n.check(name + ' new names, unmounted')
+        umount()
+    total = len(n.all)
+    n.all, n.dirs = want
+    if os.access('/images/recover', os.X_OK):
+        img = hp_recovery(crash, name)
+        if img:
+            judge(img, name + ' new names, recovery of HP')
+            put(img)
+            if mount(opts.replace('tru64_write', 'norecovery')):
+                n.check(name + ' new names, after the recovery of HP')
+                umount()
+    put(crash)
+    if mount(opts):
+        n.check(name + ' new names, after a crash')
+        for i in range(50):                 # goes on as if nothing had been
+            n.op(rnd)
+        n.check(name + ' more new names after a crash')
+        umount()
+        judge(get(len(old)), name + ' more new names after a crash')
+    print('%s: %d new names, %d directories' % (name, total, len(n.dirs)), flush=True)
+
+def many_names(rnd, name, old, opts):
+    """One large directory, and more tags than the first eight pages have"""
+    put(old)
+    if not mount(opts):
+        return
+    top = M + '/many'
+    os.mkdir(top)
+    kids = []
+    for k in range(4):
+        pid = os.fork()
+        if not pid:
+            for i in range(2200):
+                fd = os.open('%s/%d-%s' % (top, k * 10000 + i, 'x' * (i % 50)), os.O_CREAT | os.O_EXCL)
+                os.close(fd)
+            os._exit(0)
+        kids.append(pid)
+    for pid in kids:
+        if os.waitpid(pid, 0)[1]:
+            fail(name + ': many names')
+    want = sorted('%d-%s' % (k * 10000 + i, 'x' * (i % 50)) for k in range(4) for i in range(2200))
+    for again in range(2):
+        if sorted(os.listdir(top)) != want:
+            fail('%s: not all of the many names, %d' % (name, len(os.listdir(top))))
+        inos = {os.stat(top + '/' + x).st_ino for x in want}
+        if len(inos) != len(want):
+            fail('%s: %d inode numbers for %d files' % (name, len(inos), len(want)))
+        try:
+            os.mkdir(top + '/' + want[77])
+            fail(name + ': the same name twice')
+        except FileExistsError:
+            pass
+        run('sync')
+        if not again:
+            crash = get(len(old))
+        umount()
+        if not again:
+            judge(get(len(old)), name + ' many names')
+            if not mount(opts):
+                return
+    img = hp_recovery(crash, name) if os.access('/images/recover', os.X_OK) else None
+    if img:
+        judge(img, name + ' many names, recovery of HP')
+    print('%s: %d names in one directory, up to file %d' % (name, len(want), max(inos)), flush=True)
+
+def names_together(rnd, name, old, opts, seconds):
+    """Several programs, in the same directories"""
+    put(old)
+    if not mount(opts):
+        return
+    end = time.monotonic() + seconds
+    kids = []
+    before = bad
+    for k in range(4):
+        pid = os.fork()
+        if pid:
+            kids.append(pid)
+            continue
+        code = 1
+        try:
+            r, n = random.Random(rnd.random() + k), Names(dirs_of(name))
+            n.name = lambda r, name=n.name: 'p%d-' % k + name(r)[:200]
+            ops = 0
+            while time.monotonic() < end and ops < 500:     # the volumes are small
+                n.op(r)
+                ops += 1
+            while True:
+                n.check(name + ' names together', list(n.all))
+                if time.monotonic() >= end:
+                    break
+            code = bad != before
+        except BaseException as e:
+            print('names together: %r' % e, flush=True)
+        os._exit(code)
+    while time.monotonic() < end:
+        run('sync')
+        if run('fsfreeze', '-f', M).returncode or run('fsfreeze', '-u', M).returncode:
+            fail('freeze')
+        run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        run('ls', '-lR', M)
+        time.sleep(0.05)
+    for pid in kids:
+        if os.waitpid(pid, 0)[1]:
+            fail(name + ': names together')
+    umount()
+    judge(get(len(old)), name + ' names together')
+
+def names_full(rnd, name, old, opts):
+    put(old)
+    if not mount(opts):
+        return
+    f = files()[0].path
+    with open(f, 'r+b', buffering=0) as fd:
+        try:
+            while True:
+                fd.write(bytes(1 << 16))
+        except OSError as e:
+            if e.errno != errno.ENOSPC:
+                raise
+    n = Names([M])
+    n.start()
+    kinds = {}
+    for i in range(3000):
+        kind = rnd.choice(('empty', 'dir', 'symlink', 'long symlink', 'node'))
+        try:
+            n.op(rnd, kind)
+            kinds.setdefault(kind, [0, 0])[0] += 1
+        except OSError as e:
+            if e.errno != errno.ENOSPC:
+                raise
+            kinds.setdefault(kind, [0, 0])[1] += 1
+    if not kinds['dir'][1]:
+        fail(name + ': always room for directories')
+    n.check(name + ' names on a full volume')
+    os.truncate(f, 0)
+    for i in range(100):
+        n.op(rnd)
+    n.check(name + ' names, not full any more')
+    umount()
+    judge(get(len(old)), name + ' names on a full volume')
+    print('%s: full, made and failed: %s' % (name, kinds), flush=True)
+
+def names_refused(name, img, fileset):
+    """What cannot be changed yet stays as it is"""
+    put(img)
+    if not mount('tru64_write,fileset=' + fileset):
+        return
+    kinds = {}
+    for d in [M] + [os.path.join(d, n) for d, dirs, names in os.walk(M) for n in dirs]:
+        for call in (lambda: os.mkdir(d + '/new'), lambda: os.symlink('x', d + '/link')):
+            try:
+                call()
+                kinds['made'] = kinds.get('made', 0) + 1
+            except OSError as e:
+                if e.errno != errno.EOPNOTSUPP:
+                    fail('%s: %s: %s' % (name, d, e))
+                kinds['refused'] = kinds.get('refused', 0) + 1
+                if set(os.listdir(d)) & {'new', 'link'}:
+                    fail('%s: a new name in %s' % (name, d))
+    umount()
+    judge(get(len(img)), name + ' names')
+    print('%s: %s' % (name, kinds), flush=True)
+    if not kinds.get('refused'):
+        fail(name + ': nothing was refused')
+
+FLUSH, FUA, DISCARD, MARK = 1, 2, 4, 8
+
+def recorded(dev):
+    """What dm-log-writes has seen: flags, offset, data or the name of a mark"""
+    out = []
+    with open(dev, 'rb') as f:
+        magic, version, count, sector = struct.unpack('<QQQI', f.read(28))
+        assert magic == 0x6a736677736872
+        f.seek(sector)
+        for i in range(count):
+            at, n, flags, size = struct.unpack('<4Q', f.read(32))
+            name = f.read(sector - 32)
+            if flags & MARK:
+                data = name[:size].decode()
+            else:
+                data = b'' if flags & DISCARD else f.read(n * sector)
+            out.append((flags, at * sector, data))
+    return out
+
+def crashes(rnd, name, old, opts, count, seconds, tight):
+    """At many of the writes. What had been synced has to be there, no file may
+    have something of another one, and no block may be lost."""
+    put(old)
+    ballast = None
+    if tight:
+        # Few blocks are free, so they are used again soon
+        if not mount(opts):
+            return
+        f = files()[-1]
+        with open(f.path, 'r+b') as fd:
+            for off in range(0, (os.statvfs(M).f_bfree - 350) * PG, 1 << 20):
+                fd.write(b'\0' * (1 << 20))
+        umount()
+        ballast, old = f.path, get(len(old))
+    size = len(old) // 512
+    if run('dmsetup', 'create', 'lw', '--table', '0 %d log-writes %s %s' % (size, VDA, VDB)).returncode:
+        sys.exit('FAIL: no dm-log-writes')
+    if not mount(opts, LW):
+        return
+    pool = [f for f in files() if f.path != ballast]
+    # The log is also written while the data of the files are on their way
+    syncer = os.fork()
+    if not syncer:
+        fd = os.open(M, os.O_RDONLY)
+        while True:
+            os.fsync(fd)
+            time.sleep(0.002)
+    marks = []
+    for i in range(count):
+        run('sync')
+        run('dmsetup', 'message', 'lw', '0', 'mark', 'm%d' % i)
+        marks.append([[(bytes(f.data), f.owner) for f in pool], set()])
+        if not tight and i in (count // 3, count // 2):
+            f = pool[i == count // 2]
+            f.comb(rnd, 1200)
+            marks[-1][1].add(f)
+            continue
+        for k in range(rnd.randrange(1, 12)):
+            f = rnd.choice(pool)
+            marks[-1][1].add(f)
+            try:
+                f.op(rnd, tight)
+            except OSError as e:
+                if e.errno != errno.ENOSPC or not tight:
+                    raise
+                with open(f.path, 'rb') as fd:
+                    f.data = bytearray(fd.read())
+                    st = os.fstat(fd.fileno())
+                    f.owner = st.st_uid, st.st_gid
+        if rnd.randrange(2):
+            fd = os.open(rnd.choice(pool).path, os.O_RDWR)
+            os.fsync(fd)
+            os.close(fd)
+    os.kill(syncer, 9)
+    os.waitpid(syncer, 0)
+    umount()
+    run('dmsetup', 'remove', 'lw')
+    log = recorded(VDB)
+    at = [i for i, x in enumerate(log) if x[0] & MARK]
+    fua = [i + 1 for i, x in enumerate(log) if x[0] & FUA and i > at[0]]
+    # Before the extents of the BMT and others get to their place
+    rbmt = [i for i, x in enumerate(log) if 32 * 512 <= x[1] < 32 * 512 + PG and not x[0] & MARK and i > at[0]][:-1]
+    points = set(rnd.choice(fua) for i in range(60)) | set(rnd.randrange(at[0] + 1, len(log)) for i in range(20))
+    points = rnd.sample(sorted(points), min(len(points), 60))
+    points = [sorted(set(max(at[0] + 1, i - k) for i in rbmt[:3] for k in (0, 2)))] + \
+        [sorted(points[k::3]) for k in range(3)]
+    end = time.monotonic() + seconds
+    done, have = 0, None
+    for some in points:                     # so that a slow computer looks everywhere too
+        disk, n = bytearray(old), 0
+        for stop in some:
+            if time.monotonic() > end or bad > 5:
+                break
+            for flags, off, data in log[n:stop]:
+                if not flags & MARK:
+                    disk[off:off + len(data)] = data
+            n = stop
+            crash = bytes(disk)
+            what = '%s, crash after write %d of %d' % (name, n, len(log))
+            if os.access('/images/recover', os.X_OK):
+                img = hp_recovery(crash, what)
+                if img:
+                    judge(img, what + ', recovery of HP', True, not done % 4)
+            put(crash, have)
+            have = None
+            if not mount(opts):
+                continue
+            k = max(i for i in range(count) if at[i] < n)
+            for f, (f.data, f.owner) in zip(pool, marks[k][0]):
+                if f in marks[k][1]:
+                    f.check_crash(what)
+                else:
+                    f.check(what)
+            umount()
+            have = get(len(old))
+            judge(have, what, True, False)
+            done += 1
+    print('%s%s: %d crashes in %d writes, %d records, %d writes to the RBMT' %
+          (name, ', nearly full' if tight else '', done, len(log), len(fua), len(rbmt)), flush=True)
+
+def name_crashes(rnd, name, old, opts, count, seconds):
+    """As crashes(), with new names. Those that were synced are there, and of the
+    others all or nothing."""
+    put(old)
+    size = len(old) // 512
+    if run('dmsetup', 'create', 'lw', '--table', '0 %d log-writes %s %s' % (size, VDA, VDB)).returncode:
+        sys.exit('FAIL: no dm-log-writes')
+    if not mount(opts, LW):
+        return
+    n = Names(dirs_of(name))
+    n.start()
+    marks = []
+    for i in range(count):
+        run('sync')
+        run('dmsetup', 'message', 'lw', '0', 'mark', 'm%d' % i)
+        marks.append(list(n.all))
+        for k in range(300 if i == count // 2 else rnd.randrange(1, 40)):
+            n.op(rnd)
+            if not rnd.randrange(10):
+                fd = os.open(rnd.choice(n.dirs), os.O_RDONLY)
+                os.fsync(fd)
+                os.close(fd)
+    umount()
+    run('dmsetup', 'remove', 'lw')
+    log = recorded(VDB)
+    at = [i for i, x in enumerate(log) if x[0] & MARK]
+    fua = [i + 1 for i, x in enumerate(log) if x[0] & FUA and i > at[0]]
+    points = set(rnd.choice(fua) for i in range(60)) | set(rnd.randrange(at[0] + 1, len(log)) for i in range(60))
+    points = rnd.sample(sorted(points), min(len(points), 90))
+    end = time.monotonic() + seconds
+    done, have = 0, None
+    for some in [sorted(points[k::3]) for k in range(3)]:
+        disk, pos = bytearray(old), 0
+        for stop in some:
+            if time.monotonic() > end or bad > 5:
+                break
+            for flags, off, data in log[pos:stop]:
+                if not flags & MARK:
+                    disk[off:off + len(data)] = data
+            pos = stop
+            crash = bytes(disk)
+            what = '%s, new names, crash after write %d of %d' % (name, pos, len(log))
+            if os.access('/images/recover', os.X_OK):
+                img = hp_recovery(crash, what)
+                if img:
+                    judge(img, what + ', recovery of HP', True, not done % 4)
+            put(crash, have)
+            have = None
+            if not mount(opts):
+                continue
+            k = max(i for i in range(count) if at[i] < pos)
+            n.check(what, marks[k])
+            for d in n.dirs:
+                for x in os.listdir(d) if os.path.isdir(d) else ():
+                    path = os.path.join(d, x)
+                    if path in n.before:
+                        continue
+                    st, w = os.lstat(path), n.all.get(path)
+                    if not w or st.st_ino != w['ino'] or stat.S_IFMT(st.st_mode) != stat.S_IFMT(w['mode']):
+                        fail('%s: %r is wrong' % (what, path[-80:]))
+                    elif stat.S_ISREG(st.st_mode):
+                        with open(path, 'rb') as f:
+                            data = f.read()
+                        if any(a != b and a for a, b in zip(data, w['data'])) or len(data) > len(w['data']):
+                            fail('%s: %r has something else in it' % (what, path[-80:]))
+                    elif stat.S_ISLNK(st.st_mode) and os.readlink(path) != w['data']:
+                        fail('%s: %r has another target' % (what, path[-80:]))
+            for i in range(3):              # with the tags and blocks of those that are gone
+                os.mkdir('%s/after-%d' % (M, i))
+            umount()
+            have = get(len(old))
+            judge(have, what, True, False)
+            done += 1
+    print('%s, new names: %d crashes in %d writes, %d records' % (name, done, len(log), len(fua)), flush=True)
+
+seed = int(os.environ.get('SEED') or struct.unpack('<I', os.urandom(4))[0])
+print('SEED=%d' % seed, 'judges:', *[x for x in ('check.py', 'fixfdmn', 'recover') if os.path.exists('/images/' + x)],
+      flush=True)
+rnd = random.Random(seed)
+# tru64-crash.sh, tru64-names.sh and tru64-names-crash.sh are this file too. A
+# copy with one of these in its name only takes that volume.
+me = open('/out/test').read()
+crash = 'crash' in me
+names = 'names' in me
+cases = ['v4-basic', 'v4-extents', 'v4-sparse']
+for name in [c for c in cases if c in me] or cases:
+    old = used_up(open('/images/%s.img' % name, 'rb').read())
+    opts = 'tru64_write,fileset=' + name[3:]
+    t = time.monotonic()
+    if names:
+        if crash:
+            name_crashes(rnd, name, old, opts, 20, 80)
+        else:
+            new_names(rnd, name, old, opts, 400)
+            many_names(rnd, name, old, opts)
+            names_together(rnd, name, old, opts, 12)
+            names_full(rnd, name, old, opts)
+    elif not crash:
+        histories(rnd, name, old, opts, 250)
+        grow_bmt(rnd, name, old, opts)
+        together(rnd, name, old, opts, 12)
+        fsx(rnd, name, old, opts)
+        full(rnd, name, old, opts)
+        tail(name, old, opts)
+        stored_behind(name, old, opts)
+        damaged(rnd, name, old, opts)
+        bad_disk(rnd, name, old, opts)
+        slow_disk(rnd, name, old, opts)
+    else:
+        for tight in False, True:
+            crashes(rnd, name, old, opts, 25, 40, tight)
+    print('%s: %d s' % (name, time.monotonic() - t), flush=True)
+if names and not crash:
+    for name in 'v4-dirs', 'v4-proplists':
+        if os.path.exists('/images/%s.img' % name):
+            names_refused(name, open('/images/%s.img' % name, 'rb').read(), name[3:])
+print('%d failures' % bad)
+sys.exit(bad != 0)
+P
+python3 -u /tmp/space.py

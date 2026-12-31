@@ -50,6 +50,18 @@ bad(advfs_t64_t *t, const char *fmt, ...)
 	fputc('\n', t->log);
 }
 
+/* Something to know, but not damage */
+static void __attribute__((format(printf, 2, 3)))
+note(const advfs_t64_t *t, const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vfprintf(t->log, fmt, ap);
+	va_end(ap);
+	fputc('\n', t->log);
+}
+
 /* ------------------------------------------------------------------ */
 /* Blocks and mcells                                                  */
 /* ------------------------------------------------------------------ */
@@ -1535,34 +1547,49 @@ bmt_scan(advfs_t64_t *t, advfs_volume_t *v)
 	return rc;
 }
 
+/* The maps of the tables with the mcells.  Again after a replay, which can have
+ * changed them. */
 static int
-vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble, bool *doubt)
+vol_maps(const advfs_t64_t *t, advfs_volume_t *v)
 {
 	advfs_cell_ref_t c = { v->vd, 0, ADVFS_T64_CELL_RBMT };
-	const advfs_vol_attr_t *va;
-	advfs_mcell_t mc;
-	bool broken;
 	int rc = ADVFS_E_OK;
 
+	advfs_map_free(&v->rsv[ADVFS_RSV_RBMT]);
+	advfs_map_free(&v->rsv[ADVFS_RSV_BMT]);
 	if (t->version >= ADVFS_T64_RBMT_VERSION) {
 		rc = map_load(t, true, &c, &v->rsv[ADVFS_RSV_RBMT]);
 		c.cell = ADVFS_T64_CELL_BMT;
 	}
 	if (rc == ADVFS_E_OK)
 		rc = map_load(t, true, &c, &v->rsv[ADVFS_RSV_BMT]);
-	if (rc != ADVFS_E_OK)
-		return rc;
+	return rc;
+}
+
+static const advfs_vol_attr_t *
+vol_attr(const advfs_t64_t *t, const advfs_volume_t *v, advfs_mcell_t *mc)
+{
+	const advfs_cell_ref_t c = { v->vd, 0, ADVFS_T64_CELL_RBMT };
+
+	return advfs_t64_rec(t, true, &c, ADVFS_BSR_VD_ATTR,
+	    sizeof(advfs_vol_attr_t), NULL, mc);
+}
+
+static int
+vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble)
+{
+	const advfs_vol_attr_t *va;
+	advfs_mcell_t mc;
+	int rc;
+
 	if (v->rsv[ADVFS_RSV_BMT].err != ADVFS_MAP_OK) {
 		*trouble = true;
 		rc = bmt_scan(t, v);
 		if (rc != ADVFS_E_OK)
 			return rc;
 	}
-	c.cell = ADVFS_T64_CELL_RBMT;
-	va = chain_find(t, true, &c, ADVFS_BSR_VD_ATTR, sizeof(*va), NULL,
-	    &mc, &broken);
+	va = vol_attr(t, v, &mc);
 	if (va == NULL) {
-		t->log_used = true;
 		bad(t, "Volume %u: its attributes are lost.", v->vd);
 		return ADVFS_E_OK;
 	}
@@ -1571,49 +1598,89 @@ vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble, bool *doubt)
 		bad(t, "Volume %u has %u blocks of 512 bytes, but only %llu "
 		    "are here.", v->vd, v->vd_blk_cnt, (unsigned long long)
 		    v->dev_pgs * ADVFS_T64_PG_BLKS);
-	if (ADVFS_R32(va->state) == ADVFS_VD_DISMOUNTED &&
-	    t->version >= ADVFS_T64_RBMT_VERSION)
-		*doubt = true;
-	if (ADVFS_R32(va->state) != ADVFS_VD_VIRGIN &&
-	    ADVFS_R32(va->state) != ADVFS_VD_DISMOUNTED) {
-		t->log_used = true;
-		bad(t, "Volume %u was not unmounted, and only Tru64 UNIX can "
-		    "replay its log: the last changes can be missing or "
-		    "incomplete.", v->vd);
-	}
 	return ADVFS_E_OK;
 }
 
-/* Whether nothing was ever written to the log.  All pages have to say so, as
- * the first one can be damaged.  With more volumes the log could have been on
- * another one before, so then there is no certain answer. */
+/*
+ * Do in memory what is only in the log.  Tru64 looks at the log after a crash,
+ * and with version 4 also after a clean unmount.  With raw the volumes stay as
+ * they are, and only the number of pages is told.
+ */
 static int
-log_empty(const advfs_t64_t *t, bool *empty)
+log_apply(advfs_t64_t *t, bool raw)
 {
-	const advfs_cell_ref_t c = { t->dom->vol[0].vd, 0,
-	    ADVFS_T64_CELL_LOG };
-	advfs_log_pg_t pg;
-	advfs_map_t map;
-	uint32_t p;
+	bool need = false, crash = false, late;
+	const advfs_vol_attr_t *va;
+	advfs_mcell_t mc;
+	uint32_t i, st;
 	int rc;
 
-	*empty = false;
-	if (t->dom->nvol != 1)
-		return ADVFS_E_OK;
-	rc = map_load(t, true, &c, &map);
-	for (p = 0; rc == ADVFS_E_OK && p < map.npages; p++) {
-		if (page_read(t, &map, p, &pg) != ADVFS_E_OK ||
-		    ADVFS_R32(pg.hdr.pgType) != ADVFS_PGT_FTXLOG ||
-		    ADVFS_R32(pg.trlr.pgType) != ADVFS_PGT_FTXLOG ||
-		    memcmp(&pg.hdr.dmnId, &pg.trlr.dmnId,
-		    sizeof(pg.hdr.dmnId)) != 0 ||
-		    pg.hdr.thisPageLSN.num != 0)
-			break;
+	for (i = 0; i < t->dom->nvol; i++) {
+		va = vol_attr(t, &t->dom->vol[i], &mc);
+		st = va == NULL ? ADVFS_VD_DISMOUNTED : ADVFS_R32(va->state);
+		if (st == ADVFS_VD_VIRGIN)
+			continue;
+		if (st != ADVFS_VD_DISMOUNTED)
+			crash = true;
+		if (st != ADVFS_VD_DISMOUNTED || va == NULL ||
+		    t->version >= ADVFS_T64_RBMT_VERSION)
+			need = true;
 	}
-	if (rc == ADVFS_E_OK)
-		*empty = map.err == ADVFS_MAP_OK && p != 0 && p == map.npages;
-	advfs_map_free(&map);
-	return rc;
+	if (!need)
+		return ADVFS_E_OK;
+	rc = advfs_t64_replay(t, &t->replay);
+	if (rc == ADVFS_E_NOMEM)
+		return rc;
+	/* After an unmount all of the log is on the disk.  If its end no longer
+	 * is, what is left can be older than the rest of the disk.  It can
+	 * also be that a page behind the end is left from an earlier crash.
+	 * Then the log has nothing that the disk does not have. */
+	late = !crash && rc == ADVFS_E_OK && (t->replay.cut ||
+	    t->replay.torn);
+	if (rc == ADVFS_E_OK && (raw || late))
+		advfs_t64_replay_free(t);
+	for (i = 0; i < t->dom->nvol; i++) {
+		if (vol_maps(t, &t->dom->vol[i]) != ADVFS_E_OK)
+			return ADVFS_E_NOMEM;
+	}
+	if (rc != ADVFS_E_OK) {
+		bad(t, "The log cannot be used: %s.  The last changes can be "
+		    "missing or incomplete.", t->replay.why);
+	} else if (t->replay.none && (crash || t->replay.junk)) {
+		/* It could be from a crash in the first moments of a domain,
+		 * but that one has no files */
+		bad(t, "The log has no record, and %s.  The last changes can "
+		    "be missing or incomplete.", crash ?
+		    "the domain was not unmounted" : "is damaged");
+	} else if (late) {
+		if (t->replay.pages > 0)
+			bad(t, "The domain was unmounted, but it is not sure "
+			    "where its log ends.  %u pages are not the same "
+			    "as in the log, and are left as they are.",
+			    t->replay.pages);
+		t->replay.pages = t->replay.unfinished = 0;
+	} else if (raw && t->replay.pages > 0) {
+		bad(t, "The last changes of %u pages are only in the log.",
+		    t->replay.pages);
+	} else if (!raw && (crash || t->replay.pages > 0 ||
+	    t->replay.unfinished > 0)) {
+		note(t, "%sThe last changes of %u pages are taken from the "
+		    "log.", crash ? "The domain was not unmounted.  " : "",
+		    t->replay.pages);
+		if (t->replay.unfinished > 0)
+			note(t, "%u changes were not finished, and are left "
+			    "out as far as possible.  Files that were changed "
+			    "last can be missing or incomplete.",
+			    t->replay.unfinished);
+	}
+	if (crash && rc == ADVFS_E_OK && t->replay.cut)
+		bad(t, "The end of the log is left out, as something before "
+		    "it is damaged or was never written.  The last changes "
+		    "can be missing.");
+	else if (crash && rc == ADVFS_E_OK && t->replay.torn)
+		note(t, "The last write to the log is not complete, and is "
+		    "left out.  After a crash that is normal.");
+	return ADVFS_E_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1755,7 +1822,7 @@ static int
 sets_load(advfs_t64_t *t, bool trouble)
 {
 	const advfs_fileset_entry_t *fe;
-	advfs_map_t dir;
+	advfs_map_t *dir = &t->setdir;
 	advfs_cell_ref_t c;
 	advfs_mcell_t mc;
 	advfs_tag_t tag;
@@ -1763,19 +1830,16 @@ sets_load(advfs_t64_t *t, bool trouble)
 	bool broken;
 	int rc, err;
 
-	memset(&dir, 0, sizeof(dir));
-	if (!setdir_find(t, &dir, &rc)) {
-		if (rc != ADVFS_E_OK) {
-			advfs_map_free(&dir);
+	if (!setdir_find(t, dir, &rc)) {
+		if (rc != ADVFS_E_OK)
 			return rc;
-		}
 		bad(t, "The directory of the filesets is damaged.");
 		trouble = true;
 	}
-	pages = tag_pages(t, &dir);
+	pages = tag_pages(t, dir);
 	for (num = 1; num < pages * ADVFS_TD_TAGS_PG && rc == ADVFS_E_OK;
 	    num++) {
-		err = tag_find(t, &dir, pages, num, &tag, &c);
+		err = tag_find(t, dir, pages, num, &tag, &c);
 		if (err == ADVFS_E_NOENT)
 			continue;
 		if (err != ADVFS_E_OK) {
@@ -1795,7 +1859,6 @@ sets_load(advfs_t64_t *t, bool trouble)
 			continue;
 		rc = set_add(t, num, &c, fe);
 	}
-	advfs_map_free(&dir);
 	if (rc == ADVFS_E_OK && (trouble || t->nset == 0))
 		rc = sets_scan(t);
 	return rc;
@@ -2181,6 +2244,43 @@ advfs_t64_bmt_page_ok(const advfs_t64_t *t, const advfs_bmt_page_t *pg,
 	return bmt_page_ok(t, pg, &page);
 }
 
+int
+advfs_t64_page(const advfs_t64_t *t, const advfs_map_t *map, uint32_t page,
+    void *buf)
+{
+	return page_read(t, map, page, buf);
+}
+
+int
+advfs_t64_cell(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *c,
+    advfs_mcell_t *mc)
+{
+	return cell_read(t, rsvd, c, mc);
+}
+
+int
+advfs_t64_map(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
+    advfs_map_t *map)
+{
+	return map_load(t, rsvd, prim, map);
+}
+
+const void *
+advfs_t64_rec(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
+    uint32_t type, size_t min, uint32_t *len, advfs_mcell_t *mc)
+{
+	bool broken;
+
+	return chain_find(t, rsvd, prim, type, min, len, mc, &broken);
+}
+
+int
+advfs_t64_tag(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t num,
+    advfs_tag_t *tag, advfs_cell_ref_t *c)
+{
+	return tag_find(t, dir, tag_pages(t, dir), num, tag, c);
+}
+
 /* What a bitfile is that is not a reserved one */
 static void
 bf_describe(const advfs_t64_t *t, const advfs_cell_ref_t *c,
@@ -2330,9 +2430,9 @@ advfs_t64_bitfiles(const advfs_t64_t *t,
 }
 
 int
-advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
+advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log, bool raw)
 {
-	bool trouble = false, doubt = false, empty;
+	bool trouble = false;
 	uint32_t i;
 	int rc;
 
@@ -2341,15 +2441,11 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log)
 	t->log = log;
 	rc = vols_identify(t);
 	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
-		rc = vol_load(t, &dom->vol[i], &trouble, &doubt);
-	if (rc == ADVFS_E_OK && doubt && !t->log_used) {
-		rc = log_empty(t, &empty);
-		t->log_used = !empty;
-	}
-	if (rc == ADVFS_E_OK && t->log_used)
-		bad(t, "The last changes can be in the log of Tru64 UNIX "
-		    "only, also after a clean unmount.  This tool cannot "
-		    "replay it.");
+		rc = vol_maps(t, &dom->vol[i]);
+	if (rc == ADVFS_E_OK)
+		rc = log_apply(t, raw);
+	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
+		rc = vol_load(t, &dom->vol[i], &trouble);
 	if (rc == ADVFS_E_OK) {
 		ids_compare(t);
 		rc = sets_load(t, trouble);
@@ -2402,6 +2498,8 @@ advfs_t64_close(advfs_t64_t *t)
 		advfs_map_free(&t->set[i].tagdir);
 		advfs_file_close(&t->set[i].frags);
 	}
+	advfs_map_free(&t->setdir);
+	advfs_t64_replay_free(t);
 	free(t->set);
 	free(t->home);
 	free(t->shared);

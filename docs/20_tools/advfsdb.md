@@ -508,7 +508,10 @@ is said under [The images](#the-images) holds, too.  `525 of 8192 pages` counts
 pages of 8 KB.  Block numbers in messages count blocks of 512 bytes.
 
 `fsck_advfs -S` reads the images.  It gives the same tree as for the volumes,
-but the files have only zeros.  Without `-n` the names are scrambled.
+but the files have only zeros.  Without `-n` the names are scrambled.  Without
+`-l` the image has an empty log.  Then the tree lacks the changes that were only
+in the log.  If the domain was not unmounted, `-S` also says `The log has no
+record, and the domain was not unmounted.` and exits with 4.
 
 An image has:
 
@@ -556,11 +559,17 @@ WARNING: the log is copied, too.  It can have contents of files.
 names`.  On a volume that is not of Tru64 UNIX it says `-l is only for volumes
 made by Tru64 UNIX`.  Both exit with 1.
 
-The log is not replayed.  Only Tru64 UNIX can do that.  If a volume was not
-unmounted, `metadump` says so and exits with 1.  It does the same for every
-volume of version 4 that was ever mounted, because Tru64 replays the log of
-those also after an unmount.  The image lacks what is only in the log, unless
-`-l` is used.
+`metadump` does not apply the log.  It copies what is on the disk.  It reads
+the log to see if the disk lacks changes.  If so, it says how many pages and
+exits with 1, also with `-l`:
+
+```
+The last changes of <n> pages are only in the log.
+```
+
+It also exits with 1 if the log cannot be used, with the messages of
+[`fsck_advfs -S`](fsck_advfs.md#volumes-of-tru64-unix).  The image lacks what
+is only in the log, unless `-l` is used.
 
 Frag groups of the versions before 3 lose their lists of free frags, because
 these are in the frags.

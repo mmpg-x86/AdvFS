@@ -1,11 +1,13 @@
 # AdvFS roadmap
 
+See [the stability roadmap](stability.md) for compatibility checks by version and the order of validation.
+
 Agreed 2026-12-24, rewritten 2026-12-27. Earlier versions of this file, with
 the step tables, the version 5 plan and the design decision checkpoints of March
 2026, are in the git history of this file.
 
-**Development is paused** since 2026-12-27, apart from wrapping up. This file
-has no dates and makes no promises.
+Development was paused on 2026-12-27 and started again on 2026-12-30. This file
+gives no target dates and makes no promises.
 
 Related files:
 
@@ -14,8 +16,10 @@ Related files:
 | [format_requirements.md](format_requirements.md) | What must hold for each format version |
 | [tru64_layout.md](tru64_layout.md) | The Tru64 layout: what is known and guessed, and how writing is built |
 | [format_v5.md](format_v5.md) | The design of format version 5 (paused) |
+| [tru64_write_steps.md](tru64_write_steps.md) | How each change to a Tru64 volume goes to the disk, and the known limits |
 | [results.md](../50_validation/results.md) | Test results by code and format |
 | [clones.md](clones.md) | How clones work |
+| [unwritten_space.md](unwritten_space.md) | Options for `fallocate()` without unwritten space |
 
 ## Goal
 
@@ -59,8 +63,12 @@ formats for lack of users and maintenance
 - With the mount option `tru64_write`, which is for tests only, the module
   overwrites blocks that a file already has, and changes its times and mode, on
   Tru64 version 4 volumes
-  ([PR 64](https://github.com/mmpg-x86/AdvFS/pull/64)). See
-  [piece 4](#the-eleven-pieces-of-writing), also for a known problem.
+  ([PR 64](https://github.com/mmpg-x86/AdvFS/pull/64)). With the same option,
+  files can grow and shrink, holes are filled, and owner and group change
+  ([PR 73](https://github.com/mmpg-x86/AdvFS/pull/73)). Files, directories,
+  links, symbolic links and device nodes can be made
+  ([PR 78](https://github.com/mmpg-x86/AdvFS/pull/78)). See
+  [the pieces](#the-eleven-pieces-of-writing) for the remaining limits.
 - The tools in [docs/20_tools](../20_tools/README.md): `mkfs_advfs`,
   `fsck_advfs`, `advfsdb`, `advfs-replay`, `advfs-vrestore` and
   `advfs-migrate`. On Tru64 volumes `fsck_advfs -S` and `advfs-migrate` copy
@@ -70,7 +78,9 @@ formats for lack of users and maintenance
   ([PR 63](https://github.com/mmpg-x86/AdvFS/pull/63)).
 - HP's own tools as judges in the tests: the repair tool `fixfdmn`
   ([PR 53](https://github.com/mmpg-x86/AdvFS/pull/53)) and HP's log recovery
-  code ([PR 58](https://github.com/mmpg-x86/AdvFS/pull/58)).
+  code ([PR 58](https://github.com/mmpg-x86/AdvFS/pull/58)). The log records of
+  the library are tested against that recovery
+  ([PR 70](https://github.com/mmpg-x86/AdvFS/pull/70)).
 - The project's own version 3 is gone
   ([PR 56](https://github.com/mmpg-x86/AdvFS/pull/56)).
 - Without `-T`, `mkfs_advfs` still makes the project's own version 4, not the
@@ -80,10 +90,8 @@ formats for lack of users and maintenance
 
 | State | What |
 |---|---|
-| Unfinished and parked | Using and freeing space on a Tru64 volume |
 | Unfinished | `fsck_advfs` for the Tru64 layout |
-| Not started | Changing the owner of a file on a Tru64 volume |
-| Not started | Creating and removing files, and all other later pieces |
+| Not started | Removing and renaming files, giving fragments back, and all other later pieces |
 | Paused | Format version 5, on branches outside main ([format_v5.md](format_v5.md)) |
 
 ## The order
@@ -112,9 +120,9 @@ Part C, about 14,000 lines in total (an estimate). The order is 1, 2, 3, 4, 5,
 | 1 | A list of what a real volume holds, and copies of real volumes read in every full test run | Not on main as a test |
 | 2 | An own cache for metadata pages | On main (PR 55) |
 | 3 | A log writer in Tru64's format, with a power cut simulator | On main (PR 59 and 60) |
-| 4 | A writable mount behind an option: overwrite in place, times, owner, mode | On main in part (PR 64). Changing the owner is missing |
-| 5 | Space: bitmap, extents, a growing metadata table. New data, truncate, holes, quota usage | Unfinished, parked |
-| 6 | Names: create, delete, rename, links, folders without an index | Not started |
+| 4 | A writable mount behind an option: overwrite in place, times, owner, mode | On main (PR 64 and 73) |
+| 5 | Space: bitmap, extents, a growing metadata table. New data, truncate, holes, quota usage | On main (PR 73) |
+| 6 | Names: create, delete, rename, links, folders without an index | On main in part (PR 78): create and links. Delete and rename are not built |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
 | 8 | Property lists, making fragments, quota limits | Not started |
@@ -125,33 +133,39 @@ The first xfstests run on a Tru64 layout can come after piece 6. Piece 10 comes
 right after it, because several of the real version 4 test domains have a
 clone fileset.
 
-What piece 4 on main does not do:
+What writing on main does not do:
 
-- It does not change the owner or the group of a file.
-- It does not let files grow, fill holes, or create or remove files.
+- It does not remove or rename files.
+- It makes no new names in a directory with an index, and no new files in a
+  directory with a property list.
 - It does not write striped files, or files whose data Tru64 logs.
 - It does not change the mode of a file that has a property list.
+- Files whose end is in a fragment keep their size.
+- It does not enforce quota limits, and has no `fallocate` and no direct I/O.
+
+The other limits are
+in [tru64_write_steps.md](tru64_write_steps.md#known-limits).
 
 It refuses to write, with a message, among others: versions other than 4,
 several volumes, clones, damaged filesets, a log with changes that only Tru64
 can finish, and devices that cannot write blocks of 512 bytes. All real Tru64
 test volumes are refused at the moment.
 
-**Known problem on main:** `t64_vol_write_pinned()` looks at a buffer without
-holding a reference, and the shrinker could free it at that moment. This can
-only happen with `tru64_write`, which is for tests only. It is the first thing
-to fix.
+During replay writeback, `t64_vol_write_pinned()` takes a reference under
+the XArray lock before testing the pin. The simulator checks that a failed
+write keeps the pin and that a successful retry allows reclamation.
 
 ## When work resumes
 
 **Proposal.** In this order:
 
-1. Fix `t64_vol_write_pinned()`.
+1. Repeat replay writeback under KASAN and lockdep with cache pressure.
 2. Add the automated cross test of the library's log records against HP's
-   recovery.
-3. Finish using and freeing space (piece 5).
+   recovery. Done, on main (PR 70).
+3. Finish using and freeing space (piece 5). Done, on main (PR 73).
 
-Then come creating files and the first xfstests run on a Tru64 layout.
+Next come deleting and renaming files and giving fragments back (the rest of
+piece 6), then the first xfstests run on a Tru64 layout volume.
 
 ## Tools for the Tru64 layout
 
@@ -234,6 +248,6 @@ The requirements for each are in
 | Tru64 1 | Field test only | Read-only, option `experimental`, a guess | Stays so |
 | Tru64 2 | AdvFS V1.0 and V2.0 | Read-only | Stays read-only |
 | Tru64 3 | AdvFS V3.0 | Read-only | Writing comes last (piece 11) |
-| Tru64 4 | AdvFS V5.0 (Tru64 5) | Read-only. Writes in place with `tru64_write`. Made by `mkfs_advfs -T` | Read, write and make |
+| Tru64 4 | AdvFS V5.0 (Tru64 5) | Read-only. With `tru64_write`, writes and makes files. Made by `mkfs_advfs -T` | Read, write and make |
 | The project's own 4 | `mkfs_advfs` without `-T` | Read and write | Retired |
 | Version 5 | Branches only | Refused | Paused |

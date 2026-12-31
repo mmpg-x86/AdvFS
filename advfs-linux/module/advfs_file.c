@@ -89,11 +89,18 @@ int advfs_iomap_read_folio(struct folio *folio, advfs_iomap_cb_t cb)
 void advfs_iomap_readahead(struct readahead_control *rac, advfs_iomap_cb_t cb,
     bool many_volumes)
 {
-	/* iomap adds to a bio what has the next sector number. It does not
-	 * look if that is on the same device, and nobody else can. Without
-	 * readahead a bio is for one page, which is in one block. */
-	if (!many_volumes)
+	struct folio *folio;
+
+	if (!many_volumes) {
 		iomap_readahead(rac, cb);
+		return;
+	}
+	/* iomap adds to a bio what has the next sector number. It does not
+	 * look if that is on the same device, and nobody else can. So each
+	 * page, which is in one block, gets a bio of its own. The block layer
+	 * puts them together again. */
+	while ((folio = readahead_folio(rac)))
+		iomap_read_folio(folio, cb);
 }
 #endif
 

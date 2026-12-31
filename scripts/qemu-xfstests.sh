@@ -33,6 +33,9 @@
 # Programs that some tests need and that the host does not have can be in
 # $ADVFS_DATA_DIR/guest-tools (or $GUEST_TOOLS_DIR): bin, lib and etc.
 #
+# With -d, $ADVFS_KEEP_DISKS=1 leaves on the disks what the last run has written. The test
+# device is formatted all the same, the scratch device (/dev/vdb) is not.
+#
 # $ADVFS_MODULE_ARGS are parameters of the module, for example "txn_test=2".
 #
 # The guest sees the directory $ADVFS_TEST_IMAGES as /images. If that is not set,
@@ -167,10 +170,17 @@ if [ ! -f "$PROGRAMS" ]; then
 	PATH=$PATH:/usr/sbin mke2fs -q -t ext4 -O ^has_journal -m 0 -i 8192 \
 	    -d "$tar" "$PROGRAMS.new" "${mb}m" || die "cannot make $PROGRAMS"
 	rm "$tar"
-	# Another run can still need its own one, for the VMs it will start
-	find "$DATA_DIR/qemu" -maxdepth 1 -name 'programs-*.img' -mtime +1 -delete
 	mv "$PROGRAMS.new" "$PROGRAMS"
+	# Another run can still need its own one, for the VMs it will start. It
+	# has a lock on it then.
+	find "$DATA_DIR/qemu" -maxdepth 1 -name 'programs-*.img' -mtime +1 \
+	    ! -path "$PROGRAMS" -exec flock -n -x {} rm {} \; || true
 fi
+# Kept until this script and all its VMs have ended. Older versions of this
+# script only look at the time.
+exec {programs_fd}<"$PROGRAMS"
+flock -s "$programs_fd"
+touch "$PROGRAMS"
 flock -u 9
 
 I="$WORK/initrd"
@@ -203,7 +213,7 @@ mkfs > /tmp/mkfs.out 2>&1
 rc=$?
 # Tests make new volumes over old ones and over patterns without asking, but other
 # filesystems have to stay
-if [ $rc != 0 ] && grep -Eq 'has (an AdvFS volume|data) on it' /tmp/mkfs.out; then
+if [ $rc != 0 ] && grep -Eq 'has (an AdvFS volume.*|data) on it' /tmp/mkfs.out; then
 	mkfs -F > /tmp/mkfs.out 2>&1
 	rc=$?
 fi
@@ -455,7 +465,8 @@ run_one() {
 		# locks the whole partition, so that has to be off
 		dev=${list[SLOT % ${#list[@]}]}
 		start=$((SLOT / ${#list[@]} * SLICE))
-		PATH=$PATH:/usr/sbin blkdiscard -f -o "$start" -l "$SLICE" "$dev" ||
+		[ "${ADVFS_KEEP_DISKS:-0}" = 1 ] ||
+		    PATH=$PATH:/usr/sbin blkdiscard -f -o "$start" -l "$SLICE" "$dev" ||
 			echo "$1: no discard, the disks have old contents" >&2
 		local size=$(((SLICE - LOG_SIZE) / 2))
 		vm_disk() { # offset in the slice, size

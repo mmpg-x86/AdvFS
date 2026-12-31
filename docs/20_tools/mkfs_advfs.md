@@ -121,7 +121,7 @@ volume on Tru64.
 
 | Program | What it does with the volume |
 |---------|------------------------------|
-| Linux kernel module | Mounts it read-only. With the option `tru64_write`, which is for tests only, it overwrites blocks that a file already has. |
+| Linux kernel module | Mounts it read-only. With the option `tru64_write`, which is for tests only, it overwrites blocks that a file already has, changes the size and owner of files, and makes new files and names. It does not remove or rename files. |
 | [`fsck_advfs -S`](fsck_advfs.md#volumes-of-tru64-unix) | Copies the files out. |
 | [`advfsdb metadump`](advfsdb.md#volumes-made-by-tru64-unix) | Copies the metadata. |
 

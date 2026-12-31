@@ -21,7 +21,7 @@ $(LIBU):
 	$(MAKE) -C ../../lib/userspace CC=$(CC)
 
 $(PROG): main.c tru64.c mkfs.h $(LIBA) $(LIBU)
-	$(CC) $(CFLAGS) -o $@ main.c tru64.c $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -o $@ main.c tru64.c $(LIBU) $(LIBA)
 
 clean:
 	rm -f $(PROG) *.o
