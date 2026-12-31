@@ -95,6 +95,8 @@ def git():
     open("/tmp/gitconfig", "w").write("[user]\nname = t\nemail = t@example.org\n[init]\ndefaultBranch = main\n"
                                       "[core]\nfsync = all\n[safe]\ndirectory = *\n[gc]\nauto = 0\n[advice]\ndetachedHead = false\n")
     g = lambda a, d=s: run(f"git {a}", d)
+    # Half of it is large enough, all of it takes hours
+    run("rm -r Documentation drivers/gpu sound; ls -d arch/*/ | grep -v x86 | xargs rm -r", s)
     g("init -q")
     g("add -A -f")
     g("commit -q -m all")
@@ -141,7 +143,8 @@ def writer(path, me, n, q):
     done = 0
     try:
         db = sqlite3.connect(path, timeout=600, isolation_level=None)
-        db.execute("pragma synchronous=full")
+        # With "full", a commit that removes the journal is not on the disk when it returns
+        db.execute("pragma synchronous=extra")
         for i in range(n):
             db.execute("begin immediate")
             db.execute("insert into t values(?,?,?)", (me, i, bytes([me]) * (i * 37 % 6000)))
@@ -176,12 +179,8 @@ def sqlite():
             db.close()      # with a WAL the last one to close would clean up
         else:
             db.execute("pragma wal_autocheckpoint=0")
-            db.execute("pragma synchronous=full")
+            db.execute("pragma synchronous=extra")
             db.execute("update c set n = n + 0")
-            pid = os.fork()     # keeps its memory of the database out of the way of the umount
-            if not pid:
-                os._exit(0)
-            os.waitpid(pid, 0)
             shutil.copy(p, p + ".keep"); shutil.copy(p + "-wal", p + ".keep-wal")
             os.sync()
             db.close()
@@ -262,13 +261,20 @@ run(["mkfs.ext4", "-q", "-F", DEV] if FS == "ext4" else os.environ["MKFS"])
 mount()
 for part in sys.argv[3:] or ["build", "git", "sqlite", "layers"]:
     began = time.time()
-    try:
-        out = globals()[part]()
-        open(f"{OUT}/{FS}.{part}", "w").write("\n".join(out) + "\n")
-        print(f"ok   {FS} {part}: {len(out)} lines, {time.time() - began:.0f} s", flush=True)
-    except Exception as e:
+    # In a process of its own, or what it has open would be in the way of the next one
+    sys.stdout.flush()
+    pid = os.fork()
+    if not pid:
+        try:
+            out = globals()[part]()
+            open(f"{OUT}/{FS}.{part}", "w").write("\n".join(out) + "\n")
+            print(f"ok   {FS} {part}: {len(out)} lines, {time.time() - began:.0f} s", flush=True)
+            os._exit(0)
+        except Exception as e:
+            print(f"FAIL: {FS} {part}: {e}", flush=True)
+            os._exit(1)
+    if os.waitpid(pid, 0)[1]:
         bad += 1
-        print(f"FAIL: {FS} {part}: {e}", flush=True)
         run(f"umount {M}/c/root", ok=False)
 run(["umount", M])
 if FS == "advfs":

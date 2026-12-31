@@ -7,7 +7,7 @@
 # first, one every 10 minutes while there are more than 40 GB.
 MACHINE=guard
 . "$(dirname "$0")/common.sh"
-ORDER=(advfs-monkey advfs-fuzz-tools advfs-fuzz-volumes advfs-fuzz-faults advfs-chaos-cuts)
+ORDER=(advfs-monkey advfs-databases advfs-fuzz-tools advfs-fuzz-volumes advfs-fuzz-faults advfs-chaos-cuts)
 stopped=() since=0
 [ ! -s "$CT/state/guard.stopped" ] || mapfile -t stopped < "$CT/state/guard.stopped"
 while sleep 5; do
