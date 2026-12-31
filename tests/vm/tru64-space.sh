@@ -80,7 +80,16 @@ def judge(img, what, crashed=False, hp=True, deleted=False):
         if not os.path.exists('/out/bad.img.gz'):
             run('sh', '-c', 'gzip -1 < %s > /out/bad.img.gz' % path)
     r = run('/opt/advfs/fsck_advfs', '-n', path)
-    if r.returncode:
+    wrong = [l for l in r.stdout.splitlines() if l.startswith('[')]
+    n = re.search(r'(\d+) deleted files, or ends of files, still have', r.stdout)
+    if deleted and n:
+        # Their tags are not in use, but the page and the quota still count
+        # them, until the next mount has freed them
+        def counts(l):
+            m = re.search(r'page \d+ has (\d+) tags in use and (\d+) used up, but says (\d+) and (\d+)\.', l)
+            return m and m[2] == m[4] and 0 < int(m[3]) - int(m[1]) <= int(n[1])
+        wrong = [l for l in wrong if not l.startswith('[LEAK]') and not counts(l)]
+    if r.returncode and (wrong or not n or not deleted):
         fail('%s: fsck_advfs: %d %s' % (what, r.returncode, r.stdout[-600:]))
         if not os.path.exists('/out/bad-fsck.img.gz'):
             run('sh', '-c', 'gzip -1 < %s > /out/bad-fsck.img.gz' % path)
