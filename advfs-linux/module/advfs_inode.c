@@ -2946,11 +2946,12 @@ int advfs_store_inode(struct inode *inode)
  * the commit gets to the disk */
 int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
+	const struct advfs_unwritten *uw = &ADVFS_I(inode)->uw;
 	int err = advfs_store_inode(inode);
 
 	/* Without all of the size? */
-	if (!err && advfs_uw_any(&ADVFS_I(inode)->uw))
-		err = -EIO;
+	if (!err && advfs_uw_any(uw))
+		err = READ_ONCE(uw->err) == -ENOMEM ? -ENOMEM : -EIO;
 	if (!err || err == -ENODATA)
 		return 0;
 	/* It is taken for clean now, and nobody may have waited for this. Who
