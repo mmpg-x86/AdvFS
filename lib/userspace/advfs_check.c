@@ -72,6 +72,8 @@ struct tagst {
 	bool		 guess;		/* the type is not what is on disk */
 	bool		 junk;		/* wrong type, and nothing in it */
 	bool		 broken;	/* its map or a name has an error left */
+	bool		 stays;		/* a wrong entry is left, others are known */
+	bool		 twice;		/* such an entry is a name of it */
 	bool		 no_target;	/* a symlink without its target */
 	bool		 deleted;	/* while it was in use */
 	bool		 fresh;		/* its attributes are new */
@@ -4576,13 +4578,13 @@ names_free(struct names *ns)
 	free(ns->slot);
 }
 
-/* Whether an entry with a problem stays.  What it was the name of has none
- * that is known then, but must not be freed because of that. */
+/* Whether an entry that can be read, but has a problem, stays.  What it was the
+ * name of has none that is known then, but must not be freed because of that. */
 static bool
 entry_stays(struct ck *ck, uint32_t dir, bool fixed)
 {
 	if (!fixed)
-		ck->tag[dir].broken = true;
+		ck->tag[dir].stays = true;
 	return !fixed;
 }
 
@@ -4597,10 +4599,14 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 	int rc;
 
 	(void)advfs_name_str(de->name, de->namelen, nm, sizeof(nm));
-	if (kind != 1)
-		return entry_stays(ck, dir, prob(ck, RISK, "directory %u: the "
-		    "entry at offset %u of page %u is damaged", dir, de->off,
-		    de->page));
+	if (kind != 1) {
+		if (prob(ck, RISK, "directory %u: the entry at offset %u of "
+		    "page %u is damaged", dir, de->off, de->page))
+			return false;
+		/* It can be the name of any file */
+		ck->tag[dir].broken = true;
+		return true;
+	}
 	if (strcmp(de->name, ".") == 0) {
 		/* check_tree() makes a wrong one right */
 		if (ck->tag[dir].dot == 0) {
@@ -4633,9 +4639,11 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 	rc = names_add(ns, de->name);
 	if (rc < 0)
 		ck->nomem = true;
-	if (rc == 0)
-		return entry_stays(ck, dir, prob(ck, RISK, "directory %u has "
-		    "the name \"%s\" twice", dir, nm));
+	if (rc == 0) {
+		t->twice = entry_stays(ck, dir, prob(ck, RISK, "directory %u "
+		    "has the name \"%s\" twice", dir, nm));
+		return t->twice;
+	}
 
 	t->names++;
 	t->in = dir;
@@ -4864,7 +4872,7 @@ lost_found(struct ck *ck, bool *made)
 			break;
 		}
 		if (num < ck->ntags && ck->tag[num].state == T_DIR &&
-		    !ck->tag[num].broken)
+		    !ck->tag[num].broken && !ck->tag[num].stays)
 			ck->lost_found = num;
 		/* The name can be that of a file */
 		snprintf(path, sizeof(path), "/" LOST_FOUND ".%u", i);
@@ -4946,7 +4954,7 @@ check_tree(struct ck *ck)
 	uint8_t *ok;
 	uint32_t num;
 	struct tagst *t;
-	bool all = true;
+	bool all = true, known = true, hold = ck->hold;
 
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (ck->tag[num].state == T_DIR)
@@ -4960,11 +4968,18 @@ check_tree(struct ck *ck)
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (ck->tag[num].state == T_BAD ||
 		    (ck->tag[num].state == T_DIR && ck->tag[num].broken))
+			known = false;
+		if (ck->tag[num].state == T_DIR && ck->tag[num].stays)
 			all = false;
 	}
+	all = all && known;
 
-	/* Without all directories there is no telling what has no name */
-	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags && all; num++) {
+	/*
+	 * Without all directories there is no telling what has no name.  With a
+	 * wrong entry left there is, but it can be the name of one of them.
+	 */
+	ck->hold = hold || !all;
+	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags && known; num++) {
 		t = &ck->tag[num];
 		if (t->state != T_FILE && t->state != T_DIR)
 			continue;
@@ -5010,6 +5025,8 @@ check_tree(struct ck *ck)
 			}
 			continue;
 		}
+		if (t->twice)
+			continue;
 		if (t->deleted && t->children == 0) {
 			/* The next replay by the kernel does the same */
 			if (prob(ck, LEAK, "%s %u was deleted while it was in "
@@ -5031,6 +5048,7 @@ check_tree(struct ck *ck)
 		    "directory" : "file", num))
 			(void)reconnect(ck, num);
 	}
+	ck->hold = hold;
 	free(ok);
 
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
@@ -5038,7 +5056,8 @@ check_tree(struct ck *ck)
 		    ck->tag[num].parent;
 
 		t = &ck->tag[num];
-		if (t->state != T_DIR || t->npages == 0 || t->broken)
+		if (t->state != T_DIR || t->npages == 0 || t->broken ||
+		    t->stays)
 			continue;
 		if (t->dot == 0) {
 			if (prob(ck, SAFE, "directory %u has no \".\"", num))
