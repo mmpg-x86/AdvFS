@@ -153,7 +153,7 @@ static int t64_clear_past_eof(struct inode *inode, loff_t to)
 
 	if (pos < next && pos < to) {
 		int err = iomap_zero_range(inode, pos, min(next, to) - pos,
-		    NULL, T64_IOMAP, NULL, NULL);
+		    NULL, T64_IOMAP, &t64_write_ops, NULL);
 
 		if (err)
 			return err;
@@ -262,8 +262,8 @@ ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (!ret && iocb->ki_pos > size)
 		ret = t64_clear_past_eof(inode, iocb->ki_pos);
 	if (!ret)
-		ret = iomap_file_buffered_write(iocb, from, T64_IOMAP, NULL,
-		    NULL);
+		ret = iomap_file_buffered_write(iocb, from, T64_IOMAP,
+		    &t64_write_ops, NULL);
 	if (i_size_read(inode) != size)
 		mark_inode_dirty(inode);
 out:
@@ -275,6 +275,7 @@ out:
 int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
+	const struct advfs_unwritten *uw = &T64_I(inode)->uw;
 	int err, ret;
 
 	if (!T64_SB(inode->i_sb)->jnl)
@@ -283,7 +284,8 @@ int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	if (ret)
 		return ret;
 	/* See advfs_fsync() */
-	if (advfs_uw_any(&T64_I(inode)->uw))
+	if (S_ISREG(inode->i_mode) && (advfs_uw_any(uw) ||
+	    i_size_read(inode) > READ_ONCE(uw->safe_size)))
 		mark_inode_dirty_sync(inode);
 	ret = sync_inode_metadata(inode, 1);
 	err = t64_jnl_sync(inode->i_sb);
@@ -374,7 +376,7 @@ static int t64_set_size(struct inode *inode, loff_t size)
 		/* The rest of the block with the end can be seen with mmap */
 		if (size < next) {
 			err = iomap_zero_range(inode, size, next - size, NULL,
-			    T64_IOMAP, NULL, NULL);
+			    T64_IOMAP, &t64_write_ops, NULL);
 			if (err)
 				return err;
 		}
@@ -445,14 +447,18 @@ static int t64_store_inode(struct inode *inode)
 	if (!T64_SB(sb)->jnl)
 		return -EROFS;
 	mutex_lock(&ti->map_lock);
-	while (S_ISREG(inode->i_mode) && i_size_read(inode) > ti->uw.safe_size) {
+	while (S_ISREG(inode->i_mode) &&
+	    (i_size_read(inode) > ti->uw.safe_size || advfs_uw_any(&ti->uw))) {
 		loff_t from = ti->uw.safe_size, size = i_size_read(inode);
 		u32 cuts = ti->size_cuts;
 
 		mutex_unlock(&ti->map_lock);
-		filemap_fdatawrite_range(inode->i_mapping, from, size - 1);
-		filemap_fdatawait_range_keep_errors(inode->i_mapping, from,
-		    size - 1);
+		if (size > from) {
+			filemap_fdatawrite_range(inode->i_mapping, from,
+			    size - 1);
+			filemap_fdatawait_range_keep_errors(inode->i_mapping,
+			    from, size - 1);
+		}
 		advfs_uw_fix(inode, &ti->uw, &ti->map_lock, t64_iomap_begin);
 		mutex_lock(&ti->map_lock);
 		if (cuts == ti->size_cuts) {
@@ -480,10 +486,11 @@ out:
 
 int t64_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
+	const struct advfs_unwritten *uw = &T64_I(inode)->uw;
 	int err = t64_store_inode(inode);
 
-	if (!err && advfs_uw_any(&T64_I(inode)->uw))
-		err = -EIO;
+	if (!err && advfs_uw_any(uw))
+		err = READ_ONCE(uw->err) == -ENOMEM ? -ENOMEM : -EIO;
 	/* Once more, so no error yet */
 	if (err == -ENOMEM) {
 		mark_inode_dirty(inode);

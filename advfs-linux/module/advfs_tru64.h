@@ -496,6 +496,7 @@ DECLARE_IOMAP_ITER_NEXT(t64_iomap_next);
 extern const struct iomap_ops t64_iomap_ops;
 #define T64_IOMAP	(&t64_iomap_ops)
 #endif
+extern const struct iomap_write_ops t64_write_ops;
 int t64_read_folio(struct file *file, struct folio *folio);
 void t64_readahead(struct readahead_control *rac);
 loff_t t64_llseek(struct file *file, loff_t offset, int whence);

@@ -342,7 +342,7 @@ def test(how, tail):
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'old size', 'held', 'held, then good',
             'synced direct', 'moved', 'late', 'still broken'):
-    if TRU64 and how in ('direct', 'synced direct', 'moved', 'old size', 'held', 'held, then good'):
+    if TRU64 and how in ('direct', 'synced direct', 'moved'):
         continue             # not there yet
     for tail in False, True:
         test(how, tail)
