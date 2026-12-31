@@ -67,8 +67,9 @@ def umount():
             fail('messages: ' + log[-500:])
             break
 
-def judge(img, what, crashed=False, hp=True, deleted=False):
-    """@crashed: a truncate can have been in the middle. @deleted: the end of a file too"""
+def judge(img, what, crashed=False, hp=True, deleted=False, torn=False):
+    """@crashed: a truncate can have been in the middle. @deleted: the end of a file too.
+    @torn: a page of the log is damaged, with newer ones behind it"""
     path = '/tmp/judge/vol.img'
     shutil.rmtree('/tmp/judge', ignore_errors=True)
     os.makedirs('/tmp/judge/fdmns/domain')
@@ -89,7 +90,10 @@ def judge(img, what, crashed=False, hp=True, deleted=False):
             m = re.search(r'page \d+ has (\d+) tags in use and (\d+) used up, but says (\d+) and (\d+)\.', l)
             return m and m[2] == m[4] and 0 < int(m[3]) - int(m[1]) <= int(n[1])
         wrong = [l for l in wrong if not l.startswith('[LEAK]') and not counts(l)]
-    if r.returncode and (wrong or not n or not deleted):
+    # The recovery of HP leaves such a page as it is, and fsck_advfs calls it an error until now
+    end = [l for l in wrong if torn and l.startswith('[ERR]  The end of the log is left out')]
+    wrong = [l for l in wrong if l not in end]
+    if r.returncode and (wrong or not (end or n and deleted)):
         fail('%s: fsck_advfs: %d %s' % (what, r.returncode, r.stdout[-600:]))
         if not os.path.exists('/out/bad-fsck.img.gz'):
             run('sh', '-c', 'gzip -1 < %s > /out/bad-fsck.img.gz' % path)
@@ -1678,6 +1682,201 @@ def name_crashes(rnd, name, old, opts, count, seconds):
             done += 1
     print('%s, new names: %d crashes in %d writes, %d records' % (name, done, len(log), len(fua)), flush=True)
 
+def all_files():
+    out = []
+    for d, dirs, names in os.walk(M):
+        for n in dirs + names:
+            st = os.lstat(os.path.join(d, n))
+            out.append((os.path.join(d, n), st.st_ino, st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns))
+    return sorted(out)
+
+def log_after_gap(rnd, name, old, opts):
+    """A crash has lost a page of the log, and then many changes follow. HP's
+    recovery looks for the end of the log with a binary search, in a new log
+    at the pages 255, 127, 63 and so on and the ones behind them. So it must
+    not find the place of the missing page there."""
+    if not os.access('/images/recover', os.X_OK):
+        return
+    def record():
+        if run('dmsetup', 'create', 'lw', '--table', '0 %d log-writes %s %s' % (len(old) // 512, VDA, VDB)).returncode:
+            sys.exit('FAIL: no dm-log-writes')
+        if mount(opts, LW):
+            return True
+        run('dmsetup', 'remove', 'lw')
+    put(old)
+    if not record():
+        return
+    for i in range(1200):
+        os.mkdir('%s/before-%d' % (M, i))
+        if i % 200 == 199:
+            run('sync')
+    umount()
+    run('dmsetup', 'remove', 'lw')
+    places = [b + k * PG for b, first, end in reserved(old, 3) for k in range(end - first)]
+    index = {at: i for i, at in enumerate(places)}
+    # The pages of each record: {number of the record: {page: data}}, and its first write
+    records, first, log = {}, {}, recorded(VDB)
+    for i, (flags, off, data) in enumerate(log):
+        if flags & MARK:
+            continue
+        for at in range(off, off + len(data), PG):
+            if at in index:
+                page = data[at - off:at - off + PG]
+                w = struct.unpack_from('<12I', page, 32)
+                number = w[7] if w[11] & 0x7fffffff else w[10]
+                first.setdefault(number, i)
+                records.setdefault(number, {})[index[at]] = page
+    cases = [(n, p) for n, r in records.items() for p in (63, 64, 127, 128, 255, 256)
+             if p in r and min(r) < p < max(r) and len(r) == max(r) - min(r) + 1]
+    if not cases:
+        print('%s: no record is at a page that HP looks at' % name, flush=True)
+    for number, lost in cases[:2]:
+        r = records[number]
+        img = bytearray(old)
+        for flags, off, data in log[:first[number]]:
+            if not flags & MARK:
+                img[off:off + len(data)] = data
+        for p, page in r.items():
+            if p != lost:
+                img[places[p]:places[p] + PG] = page
+        what = '%s, page %d of a record in %d to %d is missing' % (name, lost, min(r), max(r))
+        put(bytes(img))
+        if not record():
+            continue
+        states = [all_files()]
+        for i in range(12):
+            for k in range(rnd.randrange(1, 60)):
+                os.mkdir('%s/after-%d-%d' % (M, i, k))
+            run('sync')
+            run('dmsetup', 'message', 'lw', '0', 'mark', 'after-%d' % i)
+            states.append(all_files())
+        umount()
+        run('dmsetup', 'remove', 'lw')
+        n, wrong, written = 0, 0, []
+        for flags, off, data in recorded(VDB):
+            if not flags & MARK:
+                img[off:off + len(data)] = data
+                written += [index[at] for at in range(off, off + len(data), PG) if at in index]
+                continue
+            if data.startswith('after-'):
+                n += 1
+            else:
+                data = 'unmounted'
+            have = hp_recovery(bytes(img), '%s, %s' % (what, data))
+            if not have:
+                continue
+            put(have)
+            if not mount(opts.replace('tru64_write,', '')):
+                continue
+            now = all_files()
+            umount()
+            if now != states[n]:
+                wrong += 1
+                print('%s, %s, log up to page %d: %d files after the recovery of HP, not %d' %
+                      (what, data, written[-1], len(now), len(states[n])), flush=True)
+        print('%s: the first page written then is %d, the last one %d' % (what, written[0], written[-1]), flush=True)
+        if wrong:
+            fail('%s: the recovery of HP gives other files in %d cases' % (what, wrong))
+
+def log_gap(rnd, name, old, opts):
+    """A crash has lost a page in the middle of the last write to the log. The
+    first record of the next mount must not damage that log either, if the
+    power fails while it is written."""
+    def recorder():
+        if run('dmsetup', 'create', 'lw', '--table', '0 %d log-writes %s %s' %
+               (len(old) // 512, VDA, VDB)).returncode:
+            sys.exit('FAIL: no dm-log-writes')
+    put(old)
+    recorder()
+    if not mount(opts, LW):
+        return
+    for i in range(500):
+        os.mkdir('%s/gap-%d' % (M, i))
+    run('sync')
+    run('dmsetup', 'message', 'lw', '0', 'mark', 'synced')
+    umount()
+    run('dmsetup', 'remove', 'lw')
+    writes = recorded(VDB)
+    writes = writes[:next(i for i, x in enumerate(writes) if x[0] & MARK and x[2] == 'synced')]
+    after = bytearray(old)
+    for flags, off, data in writes:
+        after[off:off + len(data)] = data
+    places = [b + k * PG for b, first, end in reserved(old, 3) for k in range(end - first)]
+    def number(img, at):
+        return struct.unpack_from('<I', img, at)[0]
+    # The last pages of the log, the newest one first. Those of one write to it have a segment from the page before.
+    new = sorted((at for at in places if old[at:at + PG] != after[at:at + PG]), key=lambda at: -number(after, at))
+    many = 1
+    while many < len(new) and struct.unpack_from('<I', after, new[many - 1] + 32 + 44)[0] & 0x7fffffff:
+        many += 1
+    if many < 4:
+        fail('%s: the last record is in %d pages of the log only' % (name, many))
+        return
+    # What was on the disk when it was written
+    before = bytearray(old)
+    for flags, off, data in writes:
+        if any(at < off + len(data) and off < at + PG for at in new[:many]):
+            break
+        before[off:off + len(data)] = data
+    cuts = 0
+    for back in sorted({1, 2, many - 2}):
+        img = bytearray(before)
+        for at in new[:many]:
+            if at != new[back]:
+                img[at:at + PG] = after[at:at + PG]
+        img = bytes(img)
+        what = '%s, %d of %d pages of the log behind a missing one' % (name, back, many)
+        put(img)
+        if not mount(opts.replace('tru64_write,', '')):
+            continue
+        want = all_files()
+        umount()
+        recorder()
+        if not mount(opts, LW):
+            run('dmsetup', 'remove', 'lw')
+            continue
+        umount()
+        run('dmsetup', 'remove', 'lw')
+        log = recorded(VDB)
+        disk = bytearray(img)
+        for flags, off, data in log:
+            if flags & MARK:
+                continue
+            if any(at < off + len(data) and off < at + PG for at in places):
+                break
+            disk[off:off + len(data)] = data
+        else:
+            fail(what + ': the mount has written no record')
+            continue
+        print('%s: the record goes to page %d, the newest one is %d, the missing one %d' %
+              (what, places.index(off), places.index(new[0]), places.index(new[back])), flush=True)
+        # Some of the blocks have been written
+        blocks = range(len(data) // 512)
+        some = rnd.sample([set(blocks[:1]), set(blocks[1:]), set(blocks[:8]), set(blocks[8:]), set(blocks[:-1])], 2) + \
+            [{b for b in blocks if rnd.randrange(2)}]
+        for k, part in enumerate(some):
+            if bad > 8:
+                return
+            torn = bytearray(disk)
+            for b in part:
+                torn[off + b * 512:off + b * 512 + 512] = data[b * 512:b * 512 + 512]
+            torn = bytes(torn)
+            each = '%s, then blocks %s of the next record' % (what, ' '.join(map(str, sorted(part))))
+            if os.access('/images/recover', os.X_OK):
+                have = hp_recovery(torn, each)
+                if have:
+                    judge(have, each + ', recovery of HP', True, not k, True, True)
+            # fsck_advfs refuses such a log until now, so only what is there after a mount has to be right for it
+            put(torn)
+            for o in opts.replace('tru64_write,', ''), opts:
+                if mount(o):
+                    if all_files() != want:
+                        fail('%s: other files with -o %s' % (each, o))
+                    umount()
+            judge(get(len(old)), each + ', mounted', True, False)
+            cuts += 1
+    print('%s: %d cuts in the first record' % (name, cuts), flush=True)
+
 seed = int(os.environ.get('SEED') or struct.unpack('<I', os.urandom(4))[0])
 print('SEED=%d' % seed, 'judges:', *[x for x in ('check.py', 'fixfdmn', 'recover') if os.path.exists('/images/' + x)],
       flush=True)
@@ -1695,6 +1894,8 @@ for name in [c for c in cases if c in me] or cases:
     if names:
         if crash:
             name_crashes(rnd, name, old, opts, 20, 80)
+            log_gap(rnd, name, old, opts)
+            log_after_gap(rnd, name, old, opts)
         else:
             new_names(rnd, name, old, opts, 400)
             many_names(rnd, name, old, opts)
