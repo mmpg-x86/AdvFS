@@ -104,6 +104,119 @@ Before that work, with 32 processes: create 52,000 per second (ext4 205,000),
 delete 21,000 (ext4 131,000). A folder with 4 million names was created in 81 s
 (ext4 106 s).
 
+## Databases, 2026-12-31
+
+PostgreSQL 18.7, built from source, and MySQL 8.4.13, official binaries, run by
+[`scripts/machines/db.sh`](../../scripts/machines/db.sh). One VM under QEMU/KVM
+with 4 processors and 5 GB, a mainline kernel with KASAN, lockdep and kmemleak,
+and no real drive. ext4 with the same setup is the comparison.
+
+| Name below | Code | Format |
+|---|---|---|
+| Version 4 | Module of main at `eda5c8c8` | The project's own version 4 |
+| Version 5 | Kernel module at `1d1506e3`, a branch, not main | Version 5 |
+
+### The test suites of the databases
+
+All that the suites write is on the tested filesystem, on an image file on the
+host. The times only say what a run takes. The host was loaded very differently,
+so they do not compare the filesystems.
+
+| Suite | ext4 | Version 4 | Version 5 |
+|---|---|---|---|
+| PostgreSQL main, 235 tests | All pass, 376 s | All pass, 550 s | All pass, 394 s |
+| PostgreSQL isolation (concurrency), 130 tests | All pass, 698 s | All pass, 814 s | All pass, 264 s |
+| PostgreSQL TAP, recovery and backup, 8 folders, 1590 tests | All pass, 3110 s | All pass, 6429 s | All pass, 1780 s in two parts |
+| MySQL `innodb`, `innodb_undo`, `innodb_zip` | 390 pass, 4 fail, 5854 s | 391 pass, 4 fail | 1 fail of 395, 2382 s |
+
+The four MySQL failures are the same tests on ext4 and version 4:
+
+- Three failed because the limit of open files in the VM was too low. With a
+  higher limit they pass on ext4 and version 4. The version 5 run already had
+  that limit.
+- `innodb.alter_kill` fails on all three, ext4 too, so it is not a matter of
+  AdvFS.
+
+About 475 MySQL tests were skipped. 309 of them need MySQL's debug server and 98
+are marked as big.
+
+`fsck_advfs` found the volumes clean after the PostgreSQL suites and the
+version 5 MySQL suite. After the main and
+isolation suites the checksums of the PostgreSQL data were right, too. The
+version 4 MySQL run was stopped by the time limit of the VM, after the tests
+and before the final `fsck_advfs`. The later run of the four tests ended with a
+clean one.
+
+### Crash rounds
+
+[`dbcuts.py`](../../tests/machines/dbcuts.py) uses a disk in memory
+(`null_blk`) with a write cache. In each round clients change tables and note
+what the database has confirmed. In the middle of that the power is cut, or, in
+about one round in five, the filesystem is shut down by ioctl. Then come mount,
+recovery by the database and these checks:
+
+- Every confirmed transaction is there, and nothing that was not sent.
+- Row contents by checksum, a transfer sum, created and dropped tables.
+- The database's own checks: `pg_amcheck` and `pg_checksums`, or `mysqlcheck`
+  and `innochecksum`.
+- `fsck_advfs --strict` (`e2fsck` for ext4) and the kernel log.
+
+A new disk comes after 6 rounds, with settings of the database chosen at random,
+such as direct I/O, the WAL sync method and io_uring.
+
+All rounds below are with the corrected disk.
+
+| Filesystem and database | Rounds | Power cuts | Shutdowns | Confirmed writes | Seconds per round |
+|---|---|---|---|---|---|
+| ext4, PostgreSQL | 9 | 9 | 0 | 2,507 | 112 |
+| ext4, MySQL (ended by the time limit) | 34 | 25 | 9 | 12,686 | 62 |
+| Version 4, PostgreSQL (three runs) | 106 | 83 | 23 | 113,074 | 63 |
+| Version 4, MySQL (ended by the time limit) | 41 | 36 | 5 | 6,636 | 67 |
+| Version 5, PostgreSQL | 49 | 41 | 8 | 56,900 | 66 |
+| Version 5, MySQL | 62 | 50 | 12 | 29,259 | 47 |
+
+No confirmed write was lost. No database check and no `fsck` found damage. KASAN,
+lockdep and the module reported nothing, so no bug in the kernel module was
+found. Two of the three PostgreSQL runs on version 4 ended early, because the
+test took normal messages of PostgreSQL for damage: a folder that was already
+removed, and a torn record at the end of its log. The test knows both now, and
+the rounds before that count.
+
+A short repeat on main at `d0b03e01` gave the same: all 235 tests of the
+PostgreSQL main suite passed in 435 s with the start of the VM, and 13 rounds
+under PostgreSQL with 10 power cuts and 15,004 confirmed writes lost nothing.
+
+On versions 4 and 5 a round takes 45 to 80 s, after 2 to 12 minutes of
+preparation. An hour gives 40 to 60 rounds.
+
+### The corrected disk
+
+A simulated disk must really lose what was not flushed. Three things were wrong
+with the usual one:
+
+| Problem | Correction |
+|---|---|
+| Switching `null_blk` off directly under a filesystem first lets the filesystem write everything out | `dm-linear` is above it. For the cut its table is replaced without flushing |
+| `null_blk` writes a page that is written a second time past its own cache, so it survives | [`null_blk-cache.patch`](../../tests/machines/null_blk-cache.patch) |
+| The device-mapper target `error` answers a flush with success, so the database confirmed a write that the disk never had. It showed as one lost transaction on ext4 | The target `flakey` with `error_reads` and `error_writes` |
+
+Every new disk first proves in the test itself that it loses data that was not
+flushed, keeps flushed data and refuses a flush after the cut. Rounds before
+these corrections are not counted.
+
+### Limits
+
+- Image files and a disk in memory. No real drive and no real loss of power.
+- XFS was not compared.
+- The skipped MySQL tests did not run.
+- PostgreSQL's test servers switch `fsync` off. The main and isolation suites
+  ran on a server with it on, the TAP tests start their own servers.
+- Nothing ran on Tru64 volumes yet. That needs deleting and renaming of files.
+- The rounds are few compared with the long run of power cuts above.
+- Under KASAN the PostgreSQL recovery tests used 5,821 s of kernel processor
+  time on version 4, 1,864 s on ext4 and 999 s on version 5. This is a hint at
+  slow spots in version 4 that nobody has looked into.
+
 ## HP's tools as judges
 
 The code is on main, see [tests/hp-tools](../../tests/hp-tools/README.md). The
