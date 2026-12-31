@@ -8,6 +8,8 @@ volumes are still refused.
 PR 73, new files and names since PR 78. Removing and renaming files is not
 built.
 
+Deleting files is on the branch `kernel/tru64-delete`, not on main.
+
 The layout facts that the code relies on are in
 [tru64_layout.md](tru64_layout.md#what-the-module-relies-on-when-it-uses-and-frees-space)
 and
@@ -23,6 +25,7 @@ The test numbers are in
 | `advfs_tru64_write.c` | Writes, the size, mmap, fsync, mount and unmount |
 | `advfs_tru64_jnl.c` | Transactions, the log, when freed blocks are given back |
 | `advfs_unwritten.c` | Blocks whose data could not be written, also used for our own layout |
+| `advfs_tru64_del.c` | Deleting files |
 
 ## Rules for all changes
 
@@ -141,7 +144,7 @@ that leaves them in the old file, so no other file can have them yet.
 ## New files and names
 
 The module can make files, directories, hard links, symbolic links, device
-nodes, pipes and sockets. It cannot remove or rename them.
+nodes, pipes and sockets. It cannot rename them.
 
 ### A new file
 
@@ -197,8 +200,11 @@ can have 65,533 links.
 | With an index file | Refused | Refused |
 | With a property list | Refused | Allowed |
 | Striped, not logged, or one of its blocks counts as free | Refused | Refused |
+| `.tags` | Refused | Refused |
 
-The call gets `EOPNOTSUPP`. A name added to a directory with an index would
+The call gets `EOPNOTSUPP`, or `EACCES` for `.tags`, as on Tru64. There a name
+in `.tags` is the number of a file. The attributes of the fileset have the number
+of `.tags`, so it cannot be removed either. A name added to a directory with an index would
 have to go into the index too, which the module cannot write yet. A property
 list can hold an ACL that new files get, which the module does not apply.
 
@@ -259,6 +265,47 @@ A crash leaves either the old owner with the old usage, or the new owner with
 the new usage. The blocks that count are those of the file and its fragment. The
 quota files are not counted.
 
+## Deleting a file
+
+This is on the branch `kernel/tru64-delete`, not on main. The code is in
+`advfs_tru64_del.c`. It covers `unlink` and `rmdir`.
+
+Removing a name that is not the last one is one transaction: the name, the
+times of the directory, and the link count and change time of the file.
+
+For the last name, the same transaction also
+
+- sets the state in `BSR_ATTR` to "deleting",
+- marks the tag as not in use,
+- puts the first mcell of the file on the deferred delete list of the volume.
+
+The file keeps its blocks and its mcells, because it can still be
+open. When nobody uses it any more, the module frees them. After a crash, the
+next writable mount does this for the files on the list.
+
+| Step | What happens | A crash after it leaves |
+|---|---|---|
+| 1 | One transaction: the name goes, and the file is on the list | Before the record is durable: the old file with its name. After that: no name. The file is on the list with all that it has |
+| 2 | Transactions free the blocks, from the last extent record on, and take them off the quota | On the list, with fewer blocks |
+| 3 | Transactions free the mcells after the first one, up to 10 at a time | On the list, with fewer mcells |
+| 4 | The last of these also takes the file off the list, frees the first mcell, makes the tag free with the next sequence number and counts one file less in the quota | Before the record is durable: as after step 4. After that: the file is gone |
+
+A tag that was used too often is not used again.
+
+If freeing fails, there is a message and the file stays on the list. The next
+writable mount frees what it can. A file on the list that the module cannot
+free (its state is not "deleting", or it is one of the refused kinds) stays
+there, with a warning. Tru64 puts other things on this list too, such as blocks
+that were cut off from a file.
+
+A directory must be empty. The removal of the last name is refused with
+`EOPNOTSUPP` for a file whose end is in a fragment, for a directory with an index, for a striped file, for a file
+whose first mcell is not on volume 1 and for a quota file (`t64_can_delete()`).
+A file with a block that belongs to a reserved file gets `EUCLEAN`.
+A file with blocks that are free in the bitmap gets `EUCLEAN`. A name in a
+directory that the module cannot change (with an index, striped or not logged)
+cannot be removed either.
+
 ## Lock order
 
 From the outside in:
@@ -307,11 +354,10 @@ When a file is read in:
 | A failed overwrite in front of `safe_size` | The block can keep old data of the same file, or a part of the new data |
 | Quota limits | Not enforced. Only the usage is kept |
 | Preallocation | None. No `fallocate`, no direct I/O |
-| Files whose end is in a fragment | Their size cannot change |
+| Files whose end is in a fragment | Their size cannot change, and they cannot be deleted |
+| Deleting a directory with an index, or a striped file | Refused, see [above](#deleting-a-file) |
 | Striped files, files whose data Tru64 logs | Cannot be written |
 | The RBMT | Cannot grow |
 | Quota files | Cannot be mapped with mmap on a writable mount |
-| Removing and renaming files | Not built yet |
-| Giving fragments back | Not built yet |
 | Directories with an index file or a property list | Get no new files, see [above](#directories-that-get-no-new-name) |
 | Large directories | No index is made |

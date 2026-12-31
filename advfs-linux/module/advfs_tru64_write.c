@@ -2,10 +2,8 @@
 /*
  * advfs_tru64_write.c -- change files in domains written by Tru64 UNIX.
  *
- * Only with the mount option tru64_write. So far this can change what is in
- * files, their size, owner, mode and times. It cannot make files or remove them,
- * and a file whose end is in the frag file keeps its size. These calls get
- * EOPNOTSUPP, or what the VFS returns without a function for them.
+ * Only with the mount option tru64_write. A file whose end is in the frag file
+ * keeps its size for now, and cannot be deleted. These calls get EOPNOTSUPP.
  *
  * Data go to their blocks through the page cache, without the log. All metadata
  * are changed in transactions, see advfs_tru64_jnl.c.
@@ -815,6 +813,8 @@ int t64_start_writing(struct super_block *sb, const struct t64_log_end *end)
 	err = t64_start_quota(sb);
 	if (err)
 		t64_stop_writing(sb);
+	else
+		t64_finish_deleted(sb);
 	return err;
 }
 
