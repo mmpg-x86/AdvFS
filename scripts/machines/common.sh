@@ -17,7 +17,7 @@ export XFSTESTS_DIR=$DATA/xfstests-uring GUEST_TOOLS_DIR=$CT/guest-tools ADVFS_D
 K() { echo "$DATA/kernels/build-$1/arch/x86/boot/bzImage"; }
 MAIN_REF=origin/main
 # Of tests/vm: those that take hours, or that need something
-NOT_OWN='/(tools-vs-kernel|tru64-(images|write|failed-data|damage|space|crash|log-end|names.*|fuse|make-volumes)|posix-.*|bench|speed|v5-long|v5-large|large-volume|v5-damage|kunit|machine-.*|db-.*)\.sh$'
+NOT_OWN='/(tools-vs-kernel|tru64-(images|write|failed-data|damage|space|crash|log-end|names.*|frags.*|fuse|make-volumes)|posix-.*|bench|speed|v5-long|v5-large|large-volume|v5-damage|kunit|machine-.*|db-.*)\.sh$'
 # Tests that do not run on disks of 1 GB
 BIG=(generic/{038,048,213,256,273,274,275,312,320,460,590,620,694,701,747,801})
 # These do not end in 3 hours on version 4 with KASAN. They need minutes with this kernel
