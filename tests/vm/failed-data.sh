@@ -9,7 +9,7 @@
 set -u
 umount /mnt/test 2>/dev/null
 cat > /tmp/failed.py <<'P'
-import ctypes, errno, fcntl, mmap, os, struct, subprocess, sys
+import ctypes, errno, fcntl, mmap, os, struct, subprocess, sys, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
 VDA, DEV, M, PG = '/dev/vda', '/dev/mapper/failed', '/mnt/test', 8192
 OTHER, OWN = b'other file data ', b'mine '
@@ -124,6 +124,43 @@ def direct(fd, want, data, at):
     fcntl.fcntl(fd, fcntl.F_SETFL, 0)
     want.put(data[:n], at)
 
+def held(fd, want, source, first):
+    """A write has looked its blocks up, and waits for its data. Then the ones it is about to write get lost: they
+    cannot be written, and leave the page cache."""
+    run('dmsetup', 'create', 'slow', input='0 %d linear %s 0\n' % (size, VDA))
+    with open('/dev/mapper/slow', 'rb') as d:
+        data = mmap.mmap(d.fileno(), PG + 100, mmap.MAP_PRIVATE, mmap.PROT_READ, offset=source * 512)
+    run('dmsetup', 'suspend', '--nolockfs', 'slow')
+    tid = []
+
+    def write():
+        tid.append(threading.get_native_id())
+        if os.pwrite(fd, data, first + PG) != len(data):
+            fail('short write')
+
+    t = threading.Thread(target=write)
+    t.start()
+    state = ''
+    for i in range(600):
+        time.sleep(0.05)
+        if tid:
+            state = open('/proc/self/task/%d/stat' % tid[0]).read().rsplit(')', 1)[1].split()[0]
+        if state == 'D':
+            break
+    else:
+        fail('the write does not wait for its data')
+    if not libc.sync_file_range(fd, ctypes.c_long(first), ctypes.c_long(4 * PG), 7):
+        fail('no error from sync_file_range')
+    run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+    switch([])
+    run('dmsetup', 'resume', 'slow')
+    t.join()
+    want.put(OLD[:PG + 100], first + PG)
+    if OTHER in os.pread(fd, 1 << 20, 0):
+        fail('held: a read has old contents of the disk')
+    data.close()
+    run('dmsetup', 'remove', 'slow')
+
 def test(how, tail):
     """@tail: the block that has the old end in it fails too"""
     name = how + (', with the last block' if tail else '')
@@ -144,6 +181,18 @@ def test(how, tail):
     if not where or max(a + n for a, n in where) * 512 > USED:
         sys.exit('FAIL: the new blocks of the file: %s' % where)
     switch(where)
+    if how == 'held':
+        gone = Want(OLD + NEW, len(OLD))
+        held(fd, gone, blocks(fd, 0)[0][0], (len(OLD) + PG - 1) // PG * PG)
+        try_fsync(fd)
+        good(name, fd)
+        os.close(fd)
+        remount()
+        look(name, gone, 0o644)
+        print('%s: %d bytes' % (name, len(gone)), flush=True)
+        run('umount', M)
+        run('dmsetup', 'remove', 'failed')
+        return
     if how == 'sync':
         run('sh', '-c', 'sync; true')
     if try_fsync(fd) != errno.EIO:
@@ -248,7 +297,7 @@ def test(how, tail):
     run('dmsetup', 'remove', 'failed')
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
-            'closed', 'shorter', 'old size', 'moved', 'late', 'still broken'):
+            'closed', 'shorter', 'old size', 'held', 'moved', 'late', 'still broken'):
     for tail in False, True:
         test(how, tail)
 print('%d failures' % bad)
