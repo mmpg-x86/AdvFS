@@ -8,7 +8,9 @@ All tests run on AdvFS. Those that fail or do not run there also run on ext4, be
 the same there says nothing about AdvFS. What fails only on AdvFS is tried twice more, and is a
 FAIL. Runs in a VM, from tests/vm/posix-*.sh. /images has the programs:
     pjdfstest/   https://github.com/pjd/pjdfstest, built
-    ltp/         the Linux Test Project, installed
+    ltp/         the Linux Test Project, installed. Its tests of ACLs have a list of filesystems,
+                 to which AdvFS has to be added
+    only         an expression for the names of the tests, if it is there
 All results are in /out/compare.txt, the output of what fails in /out/<name>.<filesystem>.txt.
 """
 import collections, glob, os, re, shutil, signal, subprocess, sys, time
@@ -135,7 +137,8 @@ def test(name, fs, note=""):
         new(fs)
     return bad
 
-names = sorted(n for n in LIST if n not in NOT_ADVFS and (V5 or n not in NOT_V4))
+only = open("/images/only").read().strip() if os.path.exists("/images/only") else "."
+names = sorted(n for n in LIST if re.search(only, n) and n not in NOT_ADVFS and (V5 or n not in NOT_V4))
 new("advfs")
 for name in names:
     res[name]["advfs"] = test(name, "advfs")
