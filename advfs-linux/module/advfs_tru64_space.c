@@ -1478,7 +1478,9 @@ static ssize_t t64_quota_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	buf = kmalloc(ADVFS_PGSZ, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
-	while (iov_iter_count(to) && iocb->ki_pos < i_size_read(inode)) {
+	if (t64_is_shutdown(sb))
+		err = -EIO;
+	while (!err && iov_iter_count(to) && iocb->ki_pos < i_size_read(inode)) {
 		u32 page = iocb->ki_pos >> ADVFS_PGSHIFT, vd, blk, count;
 		size_t off = iocb->ki_pos & (ADVFS_PGSZ - 1), n;
 

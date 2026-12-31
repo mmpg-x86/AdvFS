@@ -247,7 +247,7 @@ void t64_delete_inode(struct inode *inode)
 	if (err == -EUCLEAN)
 		advfs_corrupt(sb, "the deleted file %lu of %s is damaged\n",
 		    (unsigned long)inode->i_ino, T64_I(inode)->set->name);
-	if (err)
+	if (err && !t64_is_shutdown(sb))
 		advfs_err(sb, "the space of the deleted file %lu of %s is not free yet: %d\n",
 		    (unsigned long)inode->i_ino, T64_I(inode)->set->name, err);
 }

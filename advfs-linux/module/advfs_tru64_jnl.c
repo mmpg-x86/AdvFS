@@ -118,6 +118,15 @@ static int t64_jnl_fail(struct t64_jnl *j, int err)
 	return -EIO;
 }
 
+/* The same without an error. A record that has begun is finished. */
+void t64_jnl_shutdown(struct super_block *sb)
+{
+	struct t64_jnl *j = T64_SB(sb)->jnl;
+
+	if (j)
+		WRITE_ONCE(j->failed, true);
+}
+
 /* ------------------------------------------------------------------ */
 /* I/O                                                                */
 /* ------------------------------------------------------------------ */
