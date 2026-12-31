@@ -72,6 +72,7 @@ Cases with other names:
 |------|----------|
 | v2-tags, v3-raised | `tags` with BMT pages of version 2, all or only page 0 raised |
 | v2-frags | `frags` with frag groups of version 0 |
+| v2-clone | A file set with such groups, its clone, and frags made after it |
 | v3-raised-frags | The same, and new groups of version 1 after the raise |
 | v2-small, v3-raised-small | The same with less in it, small with `xz` |
 | v3-half-raised | `volumes` of version 2, only the first volume raised |

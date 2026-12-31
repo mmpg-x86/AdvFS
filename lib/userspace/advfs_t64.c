@@ -1726,9 +1726,16 @@ log_apply(advfs_t64_t *t, bool raw)
 		bad(t, "The end of the log is left out, as something before "
 		    "it is damaged or was never written.  The last changes "
 		    "can be missing.");
-	else if (crash && rc == ADVFS_E_OK && t->replay.torn)
+	else if (crash && rc == ADVFS_E_OK && t->replay.torn &&
+	    t->replay.left == 0)
 		note(t, "The last write to the log is not complete, and is "
 		    "left out.  After a crash that is normal.");
+	else if (crash && rc == ADVFS_E_OK && t->replay.torn)
+		note(t, "The last write to the log is not complete: %u pages "
+		    "at the end of the log are left out.  %s", t->replay.left,
+		    t->replay.left <= ADVFS_T64_LOG_WRITE ?
+		    "After a crash that is normal." : "These are many for one "
+		    "write, so the last changes can be missing.");
 	return ADVFS_E_OK;
 }
 

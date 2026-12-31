@@ -123,18 +123,21 @@ gdb --version
 
 ---
 
-## §4 Download and Build Linux 6.12
+## §4 Download and Build Linux 6.18
 
 The kernel is built inside the VM.  The build uses `localmodconfig` as a
 base (only modules currently loaded in the VM) and then enables the AdvFS
 development flags on top.
 
+The module is developed and tested on Linux 6.18 and on mainline.  Linux 6.12
+is not supported: the module does not build on it.
+
 ```bash
 cd /usr/src
-sudo wget https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
-sudo tar xf linux-6.12.tar.xz
-sudo chown -R $(whoami) linux-6.12
-cd linux-6.12
+sudo wget https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.tar.xz
+sudo tar xf linux-6.18.tar.xz
+sudo chown -R $(whoami) linux-6.18
+cd linux-6.18
 ```
 
 ### Configure
@@ -187,7 +190,7 @@ sudo make install
 sudo update-grub
 
 # Verify the new entry appears in grub
-grep -A2 "menuentry.*6\.12" /boot/grub/grub.cfg | head -6
+grep -A2 "menuentry.*6\.18" /boot/grub/grub.cfg | head -6
 ```
 
 Reboot into the new kernel:
@@ -196,7 +199,7 @@ Reboot into the new kernel:
 sudo reboot
 # After reconnecting:
 uname -r
-# Expected: 6.12.x
+# Expected: 6.18.x
 ```
 
 ---
@@ -237,7 +240,7 @@ virsh dumpxml advfs-dev | grep -A3 "serial type"
 socat /tmp/advfs-kgdb PTY,link=/tmp/advfs-gdb-pty,raw,echo=0 &
 
 # Connect GDB — run from the kernel source directory
-gdb /usr/src/linux-6.12/vmlinux
+gdb /usr/src/linux-6.18/vmlinux
 (gdb) target remote /tmp/advfs-gdb-pty
 (gdb) continue
 ```
@@ -282,8 +285,8 @@ kernel data structures in ways that take hours to debug without it.
 ```bash
 # From host
 virsh snapshot-create-as advfs-dev \
-  --name base-6.12-clean \
-  --description "Debian 12 + Linux 6.12 + build deps, no advfs.ko loaded" \
+  --name base-6.18-clean \
+  --description "Debian 12 + Linux 6.18 + build deps, no advfs.ko loaded" \
   --atomic
 
 # Verify the snapshot was created
@@ -295,14 +298,14 @@ Expected output:
 ```
  Name              Creation Time               State
 ------------------------------------------------------
- base-6.12-clean   2024-xx-xx xx:xx:xx +0000   shutoff
+ base-6.18-clean   2024-xx-xx xx:xx:xx +0000   shutoff
 ```
 
 ### Restoring
 
 ```bash
 # Restore to clean state (works from any state including mid-panic)
-virsh snapshot-revert advfs-dev base-6.12-clean
+virsh snapshot-revert advfs-dev base-6.18-clean
 virsh start advfs-dev
 ```
 
@@ -375,7 +378,7 @@ virsh reboot advfs-dev
 1. Do not try to fix in place.
 2. Restore from snapshot immediately:
    ```bash
-   virsh snapshot-revert advfs-dev base-6.12-clean
+   virsh snapshot-revert advfs-dev base-6.18-clean
    virsh start advfs-dev
    ```
 3. Add `pr_debug()` tracing to the module init path and rebuild.
@@ -467,7 +470,7 @@ sudo losetup -d /dev/loop0
 sudo rmmod advfs
 
 # ── Restore clean state after panic ──────────────────────────────────────
-virsh snapshot-revert advfs-dev base-6.12-clean
+virsh snapshot-revert advfs-dev base-6.18-clean
 virsh start advfs-dev
 
 # ── Run full test suite ───────────────────────────────────────────────────

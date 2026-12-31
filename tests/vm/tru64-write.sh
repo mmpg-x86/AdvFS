@@ -6,7 +6,7 @@
 #   ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
 #       tests/vm/tru64-write.sh
 # If there is a program /images/recover, the recovery of HP's kernel from
-# tests/hp-tools, it replays the logs too.
+# tests/hp-tools, it replays the logs too. fsck_advfs -n looks at each volume.
 set -u
 ls /images/*v4*.img >/dev/null 2>&1 || exit 77
 umount /mnt/test 2>/dev/null
@@ -53,6 +53,14 @@ def umount():
         if word in log:
             fail('messages: ' + log[-500:])
             break
+
+def fsck(img, what):
+    """What our checker says about it"""
+    with open('/tmp/fsck.img', 'wb') as f:
+        f.write(img)
+    r = run('/opt/advfs/fsck_advfs', '-n', '/tmp/fsck.img')
+    if r.returncode:
+        fail('%s: fsck_advfs: %d %s' % (what, r.returncode, r.stdout[-600:]))
 
 def expect(what, err, f, *args, **kw):
     try:
@@ -378,6 +386,7 @@ for path in sorted(glob.glob('/images/*.img')):
     changes(old, clean, vol.ok, name + ' after the unmount')
     if Volume(clean).state() != 2:
         fail(name + ': not marked as unmounted')
+    fsck(clean, name + ' unmounted')
 
     for what, img, files_are, opt in ((' unmounted', clean, later, ',norecovery'), (' unmounted', clean, later, ''),
                                       (' after a crash', crash, want, ''),
@@ -392,6 +401,8 @@ for path in sorted(glob.glob('/images/*.img')):
         umount()
         if 'tru64_write' not in opt and get(len(img)) != img:
             fail(name + what + opt + ': written to')
+        if 'tru64_write' in opt:
+            fsck(get(len(img)), name + what)
     if hp:
         with open('/tmp/hp.img', 'wb') as f:
             f.write(crash)
