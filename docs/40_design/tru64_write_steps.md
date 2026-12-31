@@ -140,6 +140,49 @@ them, also one that does not change the size.
 The freed blocks can be used again once the record is durable. A crash before
 that leaves them in the old file, so no other file can have them yet.
 
+## Reserved space and holes
+
+`fallocate()` reserves space, makes a range read as zeros, or takes blocks out
+of a file. The code is `t64_fallocate()` in `advfs_tru64_write.c`, with
+`t64_fill()` and `t64_punch()` in `advfs_tru64_space.c`.
+
+| Mode | What it does |
+|---|---|
+| Plain | The holes in the range get blocks. The file grows if the range ends behind it |
+| `KEEP_SIZE` | The same. The size stays |
+| `ZERO_RANGE` | The range reads as zeros and has blocks. With or without `KEEP_SIZE` |
+| `PUNCH_HOLE` | The range reads as zeros, and its whole pages of 8 KiB lose their blocks |
+| Collapse, insert and all others | Refused with `EOPNOTSUPP` |
+
+A file that cannot change its size, such as a striped one, gets `EOPNOTSUPP`
+too.
+
+Tru64 has no mark for space without data. So zeros are written for all that is
+reserved, also behind the end of the file. Tru64 does not clear those blocks
+when the file grows.
+
+| Step | What happens | A crash after it leaves |
+|---|---|---|
+| 1 | If the range reaches the page of a [fragment](#the-end-of-a-file-that-is-a-fragment) or goes behind it, the file gets a page of its own for it | The old contents |
+| 2 | `ZERO_RANGE` and `PUNCH_HOLE`: parts of pages are cleared in the page cache. Whole pages are cleared on the device, or freed for `PUNCH_HOLE` | A part of the range as zeros or as a hole |
+| 3 | If the file grows: what is behind the old end is cleared | The old size |
+| 4 | Not for `PUNCH_HOLE`: blocks are taken for the holes and behind the end, cleared on the device, and put into the file in transactions | The old size. The file can have a part of the blocks, also behind its end |
+| 5 | The new size, if the file grows. It reaches the volume as [above](#storing-the-size) | The old size or the new one |
+
+If there is not enough space in step 4 for a file that grows, what it has behind
+its old end is given back. With `KEEP_SIZE` the blocks that it got stay.
+
+### Freeing pages in the middle of a file
+
+One transaction changes one extent record, and no more pages of the bitmap than
+a transaction has room for. A record can get up to two entries more by that. So
+a part of them can move to a new record, which needs a new mcell. An mcell is
+only asked for if it is needed, as the volume can be full.
+
+If the pages reach to the last block of the file, the blocks are cut off from
+the first of these pages on instead. Tru64 has no record that ends with a hole
+behind the last block.
+
 ## New files and names
 
 The module can make files, directories, hard links, symbolic links, device
@@ -428,7 +471,7 @@ range cannot be dropped.
 A write with `O_DSYNC` always syncs the inode and the log. Its blocks can be
 new from a write before that is not stored yet.
 
-Truncate waits for direct writes that are running.
+Truncate and `fallocate` wait for direct writes that are running.
 
 ## Lock order
 
@@ -477,7 +520,7 @@ When a file is read in:
 | A failed data write behind `safe_size` | The data of that block is lost. The blocks are noted in memory only. The size on the volume does not move over a block that could not be cleared |
 | A failed overwrite in front of `safe_size` | The block can keep old data of the same file, or a part of the new data |
 | Quota limits | Not enforced. Only the usage is kept |
-| Preallocation | None. No `fallocate` |
+| Collapsing or inserting a range | Refused |
 | Making fragments | Not done. A file that had one has a whole page after the change |
 | Deleting a directory with an index, or a striped file | Refused, see [above](#deleting-a-file) |
 | Striped files, files whose data Tru64 logs | Cannot be written |
