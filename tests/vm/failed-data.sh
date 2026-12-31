@@ -10,7 +10,7 @@
 set -u
 umount /mnt/test 2>/dev/null
 cat > /tmp/failed.py <<'P'
-import ctypes, errno, fcntl, mmap, os, struct, subprocess, sys
+import ctypes, errno, fcntl, mmap, os, struct, subprocess, sys, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
 TRU64 = len(sys.argv) > 1
 MOUNT = ['mount', '-t', 'advfs', '-o', 'tru64_write' if TRU64 else 'defaults']
@@ -39,7 +39,8 @@ def switch(broken):
             table += '%d %d linear %s %d\n' % (at, a - at, VDA, at)
         table += '%d %d error\n' % (a, n)          # not flakey, which fails each flush
         at = a + n
-    table += '%d %d linear %s %d\n' % (at, size - at, VDA, at)
+    if at < size:
+        table += '%d %d linear %s %d\n' % (at, size - at, VDA, at)
     if os.path.exists(DEV):
         run('dmsetup', 'suspend', '--nolockfs', 'failed')
         run('dmsetup', 'load', 'failed', input=table)
@@ -127,6 +128,78 @@ def direct(fd, want, data, at):
     fcntl.fcntl(fd, fcntl.F_SETFL, 0)
     want.put(data[:n], at)
 
+def held(fd, want, source, first, well):
+    """A write has looked its blocks up, and waits for its data. Then the ones it is about to write get lost: they
+    cannot be written, and leave the page cache. Or that has been so before, and now they are written well with mmap."""
+    if well:
+        try_fsync(fd)
+        run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        # Not all is cleared, so that the write finds a block that is not good
+        switch([])
+    run('dmsetup', 'create', 'slow', input='0 %d linear %s 0\n' % (size, VDA))
+    with open('/dev/mapper/slow', 'rb') as d:
+        data = mmap.mmap(d.fileno(), PG + 100, mmap.MAP_PRIVATE, mmap.PROT_READ, offset=source * 512)
+    run('dmsetup', 'suspend', '--nolockfs', 'slow')
+    tid = []
+
+    def write():
+        tid.append(threading.get_native_id())
+        if os.pwrite(fd, data, first + PG) != len(data):
+            fail('short write')
+
+    t = threading.Thread(target=write)
+    t.start()
+    state = ''
+    for i in range(600):
+        time.sleep(0.05)
+        if tid:
+            state = open('/proc/self/task/%d/stat' % tid[0]).read().rsplit(')', 1)[1].split()[0]
+        if state == 'D':
+            break
+    else:
+        fail('the write does not wait for its data')
+    if well:
+        with mmap.mmap(fd, PG, offset=first + 2 * PG) as m:
+            m[2000:2010] = b'with mmap '
+            m.flush()
+    elif not libc.sync_file_range(fd, ctypes.c_long(first), ctypes.c_long(4 * PG), 7):
+        fail('no error from sync_file_range')
+    run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+    switch([])
+    run('dmsetup', 'resume', 'slow')
+    t.join()
+    want.put(OLD[:PG + 100], first + PG)
+    if well:
+        want.put(b'with mmap ', first + 2 * PG + 2000)
+    if OTHER in os.pread(fd, 1 << 20, 0):
+        fail('held: a read has old contents of the disk')
+    data.close()
+    run('dmsetup', 'remove', 'slow')
+
+def crash(fd, want):
+    """The data get to the disk after all, but not the size. A direct write that syncs has to see to that."""
+    # The first one stops at the data. The second one stores the inode, which is clean then.
+    try_fsync(fd)
+    try_fsync(fd)
+    switch([])
+    put(fd, want, NEW, len(OLD))
+    libc.sync_file_range(fd, ctypes.c_long(0), ctypes.c_long(0), 7)
+    # So that the write needs no flush, and iomap can do without fsync
+    dev = os.stat(DEV).st_rdev
+    with open('/sys/dev/block/%d:%d/queue/write_cache' % (os.major(dev), os.minor(dev)), 'w') as x:
+        x.write('write through')
+    d = os.open(f, os.O_RDWR | os.O_DIRECT | os.O_DSYNC)
+    buf = mmap.mmap(-1, PG)
+    buf[:] = MORE[:PG]
+    os.pwritev(d, [buf], PG)
+    want.put(MORE[:PG], PG)
+    switch([(0, size)])
+    os.close(d)
+    os.close(fd)
+    run('umount', M)
+    switch([])
+    run(*MOUNT, DEV, M)
+
 def test(how, tail):
     """@tail: the block that has the old end in it fails too"""
     name = how + (', with the last block' if tail else '')
@@ -147,6 +220,21 @@ def test(how, tail):
     if not where or max(a + n for a, n in where) * 512 > USED:
         sys.exit('FAIL: the new blocks of the file: %s' % where)
     switch(where)
+    if how in ('held', 'held, then good', 'synced direct'):
+        gone = Want(OLD + NEW, len(OLD))
+        if how == 'synced direct':
+            crash(fd, gone)
+        else:
+            held(fd, gone, blocks(fd, 0)[0][0], (len(OLD) + PG - 1) // PG * PG, how != 'held')
+            try_fsync(fd)
+            good(name, fd)
+            os.close(fd)
+            remount()
+        look(name, gone, 0o644)
+        print('%s: %d bytes' % (name, len(gone)), flush=True)
+        run('umount', M)
+        run('dmsetup', 'remove', 'failed')
+        return
     if how == 'sync':
         run('sh', '-c', 'sync; true')
     if try_fsync(fd) != errno.EIO:
@@ -212,6 +300,11 @@ def test(how, tail):
             os.ftruncate(fd, first + 9 * PG)
             want.cut(first + 5 * PG + 1000)
             want.put(b'', first + 9 * PG)
+        elif how == 'old size':
+            # A part of the last block is behind the end then, and that must not keep fsync from working
+            os.ftruncate(fd, len(OLD))
+            want.cut(len(OLD))
+            good(name + ', first', fd)
         elif how == 'moved':
             # The blocks that failed are 10 pages further up then
             fcntl.fcntl(fd, fcntl.F_SETFL, 0)
@@ -247,8 +340,9 @@ def test(how, tail):
     run('dmsetup', 'remove', 'failed')
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
-            'closed', 'shorter', 'moved', 'late', 'still broken'):
-    if TRU64 and how in ('direct', 'moved'):
+            'closed', 'shorter', 'old size', 'held', 'held, then good',
+            'synced direct', 'moved', 'late', 'still broken'):
+    if TRU64 and how in ('direct', 'synced direct', 'moved', 'old size', 'held', 'held, then good'):
         continue             # not there yet
     for tail in False, True:
         test(how, tail)

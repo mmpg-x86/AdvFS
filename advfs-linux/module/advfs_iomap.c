@@ -17,6 +17,35 @@
 #include "advfs_internal.h"
 #include <linux/iomap.h>
 
+/* What the mapping of a page depends on */
+static u64 advfs_map_cookie(struct inode *inode)
+{
+	const struct advfs_inode_info *ii = ADVFS_I(inode);
+
+	return (u64)smp_load_acquire(&ii->uw.gen) << 32 |
+	    smp_load_acquire(&ii->xt_gen);
+}
+
+/*
+ * A long write keeps its mapping while it waits for writeback, and its next
+ * page can fail to be written and leave the page cache meanwhile. The rest of
+ * the block must not come from the disk then. With the folio locked.
+ */
+static bool advfs_iomap_valid(struct inode *inode, const struct iomap *iomap)
+{
+	return iomap->validity_cookie == advfs_map_cookie(inode);
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+const struct iomap_write_ops advfs_write_ops = {
+	.iomap_valid = advfs_iomap_valid,
+};
+#else
+static const struct iomap_folio_ops advfs_folio_ops = {
+	.iomap_valid = advfs_iomap_valid,
+};
+#endif
+
 /* With IOMAP_REPORT it is where the blocks are, whatever they have in them */
 int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
     unsigned flags, struct iomap *iomap, struct iomap *srcmap)
@@ -35,6 +64,10 @@ int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	bool boundary = false;
 	int new = 0;			/* pages that were a hole */
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+	if (flags & (IOMAP_WRITE | IOMAP_ZERO))
+		iomap->folio_ops = &advfs_folio_ops;
+#endif
 	if (advfs_is_shutdown(sb))
 		return -EIO;
 	if (pos >= sb->s_maxbytes)
@@ -46,7 +79,7 @@ again:
 
 	/* Take what is needed from the map before it can be replaced. An old
 	 * number with a new map only costs another lookup. */
-	iomap->validity_cookie = smp_load_acquire(&ii->xt_gen);
+	iomap->validity_cookie = advfs_map_cookie(inode);
 	rcu_read_lock();
 	map = rcu_dereference(ii->xt);
 	kxt = advfs_kern_extent_lookup(map, fob);
@@ -131,6 +164,7 @@ again:
 #endif
 
 		if (new || pos + length > i_size_read(inode) ||
+		    i_size_read(inode) > READ_ONCE(ii->uw.safe_size) ||
 		    (state & (I_DIRTY_DATASYNC | I_SYNC)))
 			iomap->flags |= IOMAP_F_DIRTY;
 #ifdef ADVFS_ATOMIC_WRITES
@@ -192,8 +226,7 @@ static int advfs_writeback_map(struct inode *inode, loff_t offset,
 	int err;
 
 	if (iomap->type == IOMAP_MAPPED &&
-	    iomap->validity_cookie ==
-	    smp_load_acquire(&ADVFS_I(inode)->xt_gen) &&
+	    advfs_iomap_valid(inode, iomap) &&
 	    offset >= iomap->offset &&
 	    offset < iomap->offset + iomap->length)
 		return 0;
