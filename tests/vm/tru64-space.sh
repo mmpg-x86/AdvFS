@@ -58,11 +58,16 @@ def mount(opts, dev=VDA):
         fail('no mount: ' + r.stdout + run('dmesg').stdout[-400:])
     return not r.returncode
 
-def umount():
+def umount(damaged=False):
+    """@damaged: the volume is, so the messages have to say so"""
     r = run('umount', M)
     if r.returncode:
         sys.exit('FAIL: umount: ' + r.stdout)
     log = run('dmesg').stdout.replace('files can be damaged or missing', '')
+    if damaged:
+        if 'damaged' not in log and 'not free yet' not in log:
+            fail('no message about the damage: ' + log[-500:])
+        return
     for word in ('damaged', 'corrupt', 'failed', 'cannot', 'wrong'):
         if word in log:
             fail('messages: ' + log[-500:])
@@ -518,6 +523,48 @@ def no_frags(rnd, name, old, opts):
     judge(img, name + ' without frags')
     keep(img, name + '-no-frags')
     print('%s: %d frags given back, %d files could not be deleted' % (name, n, refused), flush=True)
+
+def damaged_groups(name, old, opts):
+    """The free list of each group is longer than its header says. Nothing may be put into it."""
+    img, groups = bytearray(old), []
+    for at in range(0, len(img), PG):
+        page, kb, free = struct.unpack_from('<IIi', img, at + 12)
+        version, slot, first = struct.unpack_from('<IIH', img, at + 40)
+        if not page % 16 and 1 <= kb <= 7 and 1 <= free <= 127 // kb and version == 1 and slot == page * 8 + 1 and \
+                0 < first < 128:
+            struct.pack_into('<i', img, at + 20, free - 1)
+            groups.append(at)
+    if not groups:
+        fail(name + ': no groups of frags')
+        return
+    img = bytes(img)
+    put(img)
+    if not mount(opts):
+        return
+    n = 0
+    for f in files():
+        size = len(f.data)
+        if not os.stat(f.path).st_blocks % 16:
+            continue
+        try:
+            os.truncate(f.path, size + 1)
+        except OSError as e:
+            n += 1
+            if e.errno != errno.EUCLEAN:
+                fail('%s, damaged groups: %s: %s' % (name, f.path, e))
+            f.check(name + ', damaged groups')
+            if n % 2:
+                os.unlink(f.path)
+    umount(True)
+    now = get(len(old))
+    if not n:
+        fail(name + ': no file has a frag in a damaged group')
+    # A group that was full comes behind the last one in the list, which then has its page at 8
+    if any(now[at:at + 8] + now[at + 12:at + PG] != img[at:at + 8] + img[at + 12:at + PG] for at in groups):
+        fail(name + ': a damaged group has changed')
+    if mount(opts):
+        umount(True)
+    print('%s: %d damaged groups, %d files with frags there' % (name, len(groups), n), flush=True)
 
 def deleted_frags(rnd, name, old, opts):
     """Files without a name have theirs until the end, also after a crash"""
@@ -2160,6 +2207,7 @@ for name in [c for c in cases if c in me] or cases:
         histories(rnd, name, old, opts, 400)
         together(rnd, name, old, opts, 12)
         no_frags(rnd, name, old, opts)
+        damaged_groups(name, old, opts)
         deleted_frags(rnd, name, old, opts)
         full_frags(rnd, name, old, opts)
     elif not crash:
