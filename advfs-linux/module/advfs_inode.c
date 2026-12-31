@@ -8,6 +8,8 @@
  * Phase 1 Step 1.3.
  */
 
+#include <linux/bsearch.h>
+#include <linux/sort.h>
 #include "advfs_internal.h"
 
 /* ------------------------------------------------------------------ */
@@ -37,6 +39,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	memset(&ii->tag, 0, sizeof(ii->tag));
 	memset(&ii->xtra_mcid, 0, sizeof(ii->xtra_mcid));
 	ii->xtra_vd = 0;
+	memset(&ii->unused, 0, sizeof(ii->unused));
 	RCU_INIT_POINTER(ii->xt, NULL);
 	ii->xt_gen = 0;
 	ii->pending = RB_ROOT;
@@ -404,6 +407,8 @@ static int advfs_extent_replace(struct advfs_inode_info *ii,
     advfs_fob_t first, advfs_fob_t end, advfs_fob_t hole,
     struct advfs_xt_map **cut);
 
+static int advfs_unused_settle(struct inode *inode);
+
 /* The last step: give up the tag and the primary mcell, and the blocks in
  * runs */
 static int advfs_delete_commit(struct inode *inode, struct list_head *runs)
@@ -482,7 +487,11 @@ static int advfs_delete_inode(struct inode *inode)
 		cond_resched();
 	} while (from);
 
-	err = advfs_xattr_delete(inode);
+	mutex_lock(&ii->xt_lock);
+	err = advfs_unused_settle(inode);
+	mutex_unlock(&ii->xt_lock);
+	if (!err)
+		err = advfs_xattr_delete(inode);
 	if (!err)
 		err = advfs_delete_commit(inode, &runs);
 	if (err == -EUCLEAN && !list_empty(&runs)) {
@@ -2195,16 +2204,55 @@ static loff_t advfs_disk_size(struct inode *inode)
 	    min(size, ADVFS_I(inode)->uw.safe_size) : size;
 }
 
+/* The extent record of a primary mcell, or NULL */
+static advfs_extent_rec_t *advfs_primary_xr(advfs_mcell_t *mc)
+{
+	advfs_mcell_rec_t *xhdr;
+
+	xhdr = (advfs_mcell_rec_t *)advfs_mcell_find_rec(mc, ADVFS_BSR_XTNTS);
+	if (!xhdr || xhdr->bCnt < sizeof(*xhdr) + sizeof(advfs_extent_rec_t))
+		return NULL;
+	return (advfs_extent_rec_t *)(xhdr + 1);
+}
+
+/*
+ * Note in the primary mcell which chain of BSR_XTRA_XTNTS mcells belongs to
+ * the file but is not part of its map: one that is being made, or one that was
+ * replaced. A crash can come between the transactions for it. The next mount
+ * then frees what the note names. Versions that do not know it, and fsck, take
+ * these mcells for ones without an owner.
+ */
+static void advfs_note_unused(advfs_extent_rec_t *xr,
+    const struct advfs_cell_ref *c)
+{
+	memset(&xr->delRst, 0, sizeof(xr->delRst));
+	if (advfs_cell_set(c)) {
+		xr->delRst.mcid = c->id;
+		xr->delRst.vdIndex = ADVFS_W16(c->vd);
+	}
+}
+
+static struct advfs_cell_ref advfs_noted_unused(const advfs_extent_rec_t *xr)
+{
+	struct advfs_cell_ref c = { ADVFS_R16(xr->delRst.vdIndex),
+	    xr->delRst.mcid };
+
+	if (!c.vd)
+		memset(&c, 0, sizeof(c));
+	return c;
+}
+
 /*
  * Put the inode attributes and the first ADVFS_BMT_XTNTS map entries into
- * the primary mcell, and the head of the mcell chain if chain is given.
+ * the primary mcell, the head of the mcell chain if chain is given, and the
+ * chain that the file does not use.
  * -ENODATA: the mcell has no BMTR_FS_STAT, so there is nothing to persist.
  */
 static int advfs_primary_fill(struct inode *inode, advfs_mcell_t *mc,
-    const struct advfs_cell_ref *chain)
+    const struct advfs_cell_ref *chain, const struct advfs_cell_ref *unused)
 {
 	struct advfs_inode_info *ii = ADVFS_I(inode);
-	const advfs_mcell_rec_t *xhdr;
+	advfs_extent_rec_t *xr;
 	advfs_fs_stat_t *fst;
 
 	fst = advfs_stat_rec(mc);
@@ -2213,11 +2261,8 @@ static int advfs_primary_fill(struct inode *inode, advfs_mcell_t *mc,
 	fst->advfs_st_size = ADVFS_W64(advfs_disk_size(inode));
 	advfs_stat_fill(inode, fst);
 
-	xhdr = advfs_mcell_find_rec(mc, ADVFS_BSR_XTNTS);
-	if (xhdr && xhdr->bCnt >=
-	    sizeof(advfs_mcell_rec_t) + sizeof(advfs_extent_rec_t)) {
-		advfs_extent_rec_t *xr = (advfs_extent_rec_t *)
-		    ((advfs_mcell_rec_t *)xhdr + 1);
+	xr = advfs_primary_xr(mc);
+	if (xr) {
 		const struct advfs_xt_map *map = advfs_xt_locked(ii);
 		uint32_t n = map ? advfs_xt_fit(map->e, map->count,
 		    ADVFS_BMT_XTNTS, ii->primary_vd) : 0;
@@ -2234,7 +2279,8 @@ static int advfs_primary_fill(struct inode *inode, advfs_mcell_t *mc,
 			xr->chainVdIndex = ADVFS_W32(chain->vd);
 			xr->chainMCId = chain->id;
 		}
-	} else if (chain) {
+		advfs_note_unused(xr, unused);
+	} else if (chain || advfs_cell_set(unused)) {
 		return -EUCLEAN;
 	}
 	return 0;
@@ -2339,21 +2385,70 @@ static int advfs_xtra_plan(struct inode *inode, const advfs_kern_extent_t *xt,
 	return err;
 }
 
-/* Free the chain of BSR_XTRA_XTNTS mcells that starts at *from. On return
- * *from is the first mcell that is still allocated and worth a retry. */
-static int advfs_xtra_free_chain(struct super_block *sb,
-    struct advfs_cell_ref *from, advfs_tag_t tag)
+/* Write in the transaction of parent which chain the file does not use */
+static int advfs_unused_log(struct inode *inode,
+    struct advfs_ftx_handle *parent, const struct advfs_cell_ref *c)
 {
-	struct advfs_sb_info *sbi = ADVFS_SB(sb);
-	struct advfs_cell_ref cur = *from;
+	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct advfs_ftx_handle child;
+	struct advfs_volume *vol;
+	advfs_extent_rec_t *xr;
+	struct buffer_head *bh;
 	advfs_bmt_page_t *bmt;
-	uint32_t depth = 0;
+	int err;
+
+	vol = advfs_extent_volume(sbi, ii->primary_vd);
+	if (!vol || ii->primary_mcid.cell >= ADVFS_BSPG_CELLS)
+		return -EUCLEAN;
+	bmt = advfs_bmt_pin(sbi, parent, vol, ii->primary_mcid.page, &bh);
+	if (IS_ERR(bmt))
+		return PTR_ERR(bmt);
+	xr = advfs_primary_xr(&bmt->bsMCA[ii->primary_mcid.cell]);
+	if (!xr)
+		return -EUCLEAN;
+	advfs_note_unused(xr, c);
+	advfs_ftx_mark_dirty(parent, bh);
+
+	err = advfs_ftx_start(sbi, parent, &child);
+	if (err)
+		return err;
+	return advfs_ftx_done_cell(sbi, &child, vol, FTA_BS_BMT_PUT_REC_V1,
+	    ii->primary_mcid.page, bmt, ii->primary_mcid.cell);
+}
+
+/* Is the mcell part of an extent map of this file? */
+static bool advfs_xtra_ours(const advfs_mcell_t *mc, advfs_tag_t tag)
+{
+	uint32_t cnt;
+
+	return mc->tag.num == tag.num && mc->tag.seq == tag.seq &&
+	    advfs_xtra_rec(mc, &cnt);
+}
+
+/*
+ * Free the chain that the file does not use. The note about it moves on in the
+ * same transactions, so a crash or an error leaves the rest of the chain for
+ * the next try. What is not a mcell of the file ends it, and so does damage:
+ * the rest is for fsck then, and the next change of the file drops the note.
+ */
+static int advfs_unused_free(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	struct advfs_sb_info *sbi = ADVFS_SB(sb);
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct advfs_cell_ref cur = ii->unused;
+	advfs_bmt_page_t *bmt;
 	int err = 0;
 
+	lockdep_assert_held(&ii->xt_lock);
+	if (!advfs_cell_set(&cur))
+		return 0;
 	bmt = kmalloc(sizeof(*bmt), GFP_NOFS);
 	if (!bmt)
 		return -ENOMEM;
 
+	/* Each mcell is free after its turn, so a loop ends as well */
 	while (!err && advfs_cell_set(&cur)) {
 		struct advfs_ftx_handle handle;
 		uint32_t n;
@@ -2363,53 +2458,165 @@ static int advfs_xtra_free_chain(struct super_block *sb,
 			break;
 
 		/* A few mcells per transaction: each one can pin a page */
-		for (n = 0; n < FTX_MAX_PINS / 2 && advfs_cell_set(&cur);
-		    n++) {
+		for (n = 0; n < FTX_MAX_PINS / 2 && !err &&
+		    advfs_cell_set(&cur); n++) {
 			const advfs_mcell_t *mc;
-			uint32_t cnt;
-			int rerr = -EUCLEAN;
+			int rerr;
 
-			/* Only free what belongs to this file */
-			mc = depth++ < ADVFS_MAX_CHAIN_DEPTH ?
-			    advfs_xtra_read(sbi, &cur, bmt, &rerr) : NULL;
-			if (!mc || mc->tag.num != tag.num ||
-			    mc->tag.seq != tag.seq ||
-			    !advfs_xtra_rec(mc, &cnt)) {
+			mc = advfs_xtra_read(sbi, &cur, bmt, &rerr);
+			if (rerr == -ENOMEM) {
 				err = rerr;
 				break;
 			}
-
+			if (!mc || !advfs_xtra_ours(mc, ii->tag)) {
+				pr_warn_ratelimited("tag %u: unused extent mcell %u/%u on volume %u is not one of this file, left to fsck\n",
+				    sb->s_id, ii->tag.num, cur.id.page,
+				    cur.id.cell, cur.vd);
+				memset(&cur, 0, sizeof(cur));
+				break;
+			}
 			err = advfs_mcell_free(sb, &handle,
 			    advfs_extent_volume(sbi, cur.vd), cur.id,
-			    tag.num);
-			if (err)
-				break;
+			    ii->tag.num);
 			cur = advfs_xtra_next(mc, &cur);
 		}
 
-		if (err && err != -EUCLEAN) {
+		if (!err)
+			err = advfs_unused_log(inode, &handle, &cur);
+		if (err) {
 			advfs_ftx_fail(sbi, &handle);
 			break;
 		}
-		/* Mcells freed before an unusable one stay freed */
-		if (advfs_ftx_done(sbi, &handle, FTA_FS_REMOVE_V1,
-		    NULL, 0, NULL, 0)) {
-			err = -EIO;
-			break;
-		}
-		*from = cur;
+		err = advfs_ftx_done(sbi, &handle, FTA_FS_REMOVE_V1,
+		    NULL, 0, NULL, 0);
+		if (!err)
+			ii->unused = cur;
 	}
 	kfree(bmt);
+	if (err == -EUCLEAN) {
+		pr_warn_ratelimited("tag %u: unused extent mcells left to fsck\n",
+		    sb->s_id, ii->tag.num);
+		memset(&ii->unused, 0, sizeof(ii->unused));
+		err = 0;
+	}
+	return err;
+}
 
-	/* No retry gets past a mcell that is not this file's */
-	if (err == -EUCLEAN)
-		memset(from, 0, sizeof(*from));
+static int advfs_cell_key_cmp(const void *a, const void *b)
+{
+	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+static uint64_t advfs_cell_key(const struct advfs_cell_ref *c)
+{
+	return (uint64_t)c->vd << 32 | (uint32_t)c->id.page << 5 | c->id.cell;
+}
+
+/* The mcells of the map of the file, at most max of them, in order */
+static int advfs_xtra_keys(struct inode *inode, uint64_t *key, uint32_t max,
+    uint32_t *n)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct advfs_cell_ref cur = { ii->xtra_vd, ii->xtra_mcid };
+	advfs_bmt_page_t *bmt;
+	int err = 0;
+
+	bmt = kmalloc(sizeof(*bmt), GFP_NOFS);
+	if (!bmt)
+		return -ENOMEM;
+	for (*n = 0; *n < max && advfs_cell_set(&cur); ) {
+		const advfs_mcell_t *mc = advfs_xtra_read(
+		    ADVFS_SB(inode->i_sb), &cur, bmt, &err);
+
+		if (!mc)
+			break;
+		key[(*n)++] = advfs_cell_key(&cur);
+		cur = advfs_xtra_next(mc, &cur);
+	}
+	kfree(bmt);
+	sort(key, *n, sizeof(*key), advfs_cell_key_cmp, NULL);
+	return err;
+}
+
+/* Does the chain that the note names have a mcell of the map in it? */
+static int advfs_unused_in_map(struct inode *inode, bool *used)
+{
+	struct advfs_inode_info *ii = ADVFS_I(inode);
+	struct advfs_cell_ref cur = ii->unused;
+	advfs_bmt_page_t *bmt = NULL;
+	uint32_t n = 0, depth;
+	uint64_t *key;
+	int err;
+
+	key = kvmalloc_array(ADVFS_MAX_CHAIN_DEPTH, sizeof(*key), GFP_NOFS);
+	bmt = kmalloc(sizeof(*bmt), GFP_NOFS);
+	err = key && bmt ? advfs_xtra_keys(inode, key, ADVFS_MAX_CHAIN_DEPTH,
+	    &n) : -ENOMEM;
+
+	for (depth = 0, *used = false; !err && !*used &&
+	    depth < ADVFS_MAX_CHAIN_DEPTH && advfs_cell_set(&cur); depth++) {
+		uint64_t k = advfs_cell_key(&cur);
+		const advfs_mcell_t *mc;
+
+		if (bsearch(&k, key, n, sizeof(*key), advfs_cell_key_cmp)) {
+			*used = true;
+			break;
+		}
+		/* advfs_unused_free() stops there, too */
+		mc = advfs_xtra_read(ADVFS_SB(inode->i_sb), &cur, bmt, &err);
+		if (!mc || !advfs_xtra_ours(mc, ii->tag)) {
+			err = err == -ENOMEM ? err : 0;
+			break;
+		}
+		cur = advfs_xtra_next(mc, &cur);
+	}
+	kfree(bmt);
+	kvfree(key);
+	return err;
+}
+
+/*
+ * Free what a note from before the file was loaded names. A version that does
+ * not know such notes can have written to the volume since, or fsck: the mcells
+ * can be in use again, also in the map of this file. Then only the note goes.
+ */
+static int advfs_unused_settle(struct inode *inode)
+{
+	struct advfs_sb_info *sbi = ADVFS_SB(inode->i_sb);
+	const struct advfs_cell_ref none = { 0 };
+	struct advfs_ftx_handle handle;
+	bool used;
+	int err;
+
+	lockdep_assert_held(&ADVFS_I(inode)->xt_lock);
+	if (!advfs_cell_set(&ADVFS_I(inode)->unused))
+		return 0;
+	err = advfs_unused_in_map(inode, &used);
+	if (err)
+		return err;
+	if (!used)
+		return advfs_unused_free(inode);
+
+	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
+	if (err)
+		return err;
+	err = advfs_unused_log(inode, &handle, &none);
+	if (err) {
+		advfs_ftx_fail(sbi, &handle);
+		return err;
+	}
+	err = advfs_ftx_done(sbi, &handle, FTA_BS_BMT_PUT_REC_V1, NULL, 0,
+	    NULL, 0);
+	if (!err)
+		ADVFS_I(inode)->unused = none;
 	return err;
 }
 
 /*
  * Free the first mcells of the chain at *from, as children of parent. The
- * rest is for advfs_xtra_free_chain(), and also what is wrong with it.
+ * rest is for advfs_unused_free(), and also what is wrong with it.
  */
 static int advfs_xtra_free_some(struct super_block *sb,
     struct advfs_ftx_handle *parent, struct advfs_cell_ref *from,
@@ -2428,12 +2635,10 @@ static int advfs_xtra_free_some(struct super_block *sb,
 
 	for (n = 0; n < ADVFS_CLEAR_CELLS && advfs_cell_set(from); n++) {
 		const advfs_mcell_t *mc;
-		uint32_t cnt;
 		int rerr;
 
 		mc = advfs_xtra_read(sbi, from, bmt, &rerr);
-		if (!mc || mc->tag.num != tag.num || mc->tag.seq != tag.seq ||
-		    !advfs_xtra_rec(mc, &cnt))
+		if (!mc || !advfs_xtra_ours(mc, tag))
 			break;
 		err = advfs_mcell_free(sb, parent,
 		    advfs_extent_volume(sbi, from->vd), from->id, tag.num);
@@ -2491,12 +2696,12 @@ static int advfs_xtra_new(struct super_block *sb,
 
 /*
  * Allocate mcells for xt[0..count) and chain them, the last one first, so
- * that every new mcell names its successor when it is written. Nothing
- * points at the new chain yet: a crash or an error leaves the file as it
- * was. *head is the first mcell of what has been allocated so far.
+ * that every new mcell names its successor when it is written. The new chain
+ * is not part of the map yet: a crash or an error leaves the file as it was,
+ * with a note about the chain so far, ii->unused.
  */
 static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
-    uint32_t count, struct advfs_cell_ref *head)
+    uint32_t count)
 {
 	struct super_block *sb = inode->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
@@ -2515,7 +2720,7 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 
 	while (k--) {
 		uint32_t start = first[k];
-		struct advfs_cell_ref next = *head;
+		struct advfs_cell_ref next = ii->unused;
 		struct advfs_ftx_handle handle;
 		struct advfs_volume *vol;
 
@@ -2531,6 +2736,8 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 
 		err = advfs_xtra_new(sb, &handle, vol, ii->tag, xt + start,
 		    end - start, &next);
+		if (!err)
+			err = advfs_unused_log(inode, &handle, &next);
 		if (err) {
 			advfs_ftx_fail(sbi, &handle);
 			if (err != -ENOSPC || !--tries)
@@ -2544,7 +2751,7 @@ static int advfs_xtra_grow(struct inode *inode, const advfs_kern_extent_t *xt,
 		    NULL, 0, NULL, 0);
 		if (err)
 			break;
-		*head = next;
+		ii->unused = next;
 		end = start;
 	}
 	kvfree(first);
@@ -2603,21 +2810,22 @@ static int advfs_xtra_room(struct advfs_sb_info *sbi,
  * new entries of the last chain mcell, and the link to the mcells that
  * advfs_xtra_grow() prepared, which takes the place of the link to the ones
  * that are dropped. If they are few they are made here, for the nr_new entries
- * behind the first n, and *grown is the first one after that. The size never
+ * behind the first n. *grown is the first new one after that. The size never
  * gets ahead of the map.
  *
  * The bits of the nset runs in set are set and those of the runs in clear are
- * cleared, and the first mcells that are dropped are freed. *stale is the
- * first one that is left.
+ * cleared, and the first mcells that are dropped are freed. The rest of them
+ * is ii->unused then.
  */
 static int advfs_inode_commit(struct inode *inode,
     const struct advfs_xtra_plan *plan, const advfs_kern_extent_t *xt,
     uint32_t n, uint32_t nr_new, struct advfs_cell_ref *grown,
-    const struct advfs_run *set, uint32_t nset, struct list_head *clear,
-    struct advfs_cell_ref *stale)
+    const struct advfs_run *set, uint32_t nset, struct list_head *clear)
 {
 	/* It can stay empty: then the chain ends where plan->stale was */
-	struct advfs_cell_ref head = *grown;
+	struct advfs_cell_ref head = nr_new ? (struct advfs_cell_ref){ 0 } :
+	    ADVFS_I(inode)->unused;
+	struct advfs_cell_ref stale = plan->stale;
 	bool relink = nr_new || advfs_cell_set(&head) ||
 	    advfs_cell_set(&plan->stale);
 	struct super_block *sb = inode->i_sb;
@@ -2631,10 +2839,20 @@ static int advfs_inode_commit(struct inode *inode,
 	uint32_t i;
 	int err;
 
-	*stale = plan->stale;
+	/* Its worst case, with a record for each run and mcell, two for a new
+	 * one */
+	static_assert(ADVFS_NEW_CELLS + 2 + ADVFS_CLEAR_CELLS +
+	    ADVFS_SET_PAGES + ADVFS_CLEAR_PAGES <= FTX_MAX_PINS);
+	static_assert(2 * ADVFS_NEW_CELLS + 2 + ADVFS_CLEAR_CELLS +
+	    ADVFS_SET_RUNS + ADVFS_CLEAR_RUNS <= FTX_MAX_RECORDS);
+
 	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
 	if (err)
 		return err;
+
+	err = advfs_xtra_free_some(sb, &handle, &stale, ii->tag);
+	if (err)
+		goto fail;
 
 	if (nr_new) {
 		err = advfs_xtra_new_few(inode, &handle, xt + n, nr_new, &head);
@@ -2654,7 +2872,7 @@ static int advfs_inode_commit(struct inode *inode,
 	}
 
 	err = advfs_primary_fill(inode, &bmt->bsMCA[ii->primary_mcid.cell],
-	    relink && !has_tail ? &head : NULL);
+	    relink && !has_tail ? &head : NULL, &stale);
 	if (err)
 		goto fail;
 	advfs_ftx_mark_dirty(&handle, bh);
@@ -2709,8 +2927,7 @@ static int advfs_inode_commit(struct inode *inode,
 			goto fail;
 	}
 
-	err = advfs_xtra_free_some(sb, &handle, stale, ii->tag);
-	for (i = 0; i < nset && !err; i++)
+	for (i = 0, err = 0; i < nset && !err; i++)
 		err = advfs_extent_set_bits(sbi, &handle, set[i].vol,
 		    set[i].start, set[i].count);
 	if (!err && clear)
@@ -2720,8 +2937,10 @@ static int advfs_inode_commit(struct inode *inode,
 
 	err = advfs_ftx_done(sbi, &handle, FTA_BS_BMT_PUT_REC_V1,
 	    NULL, 0, NULL, 0);
-	if (!err)
+	if (!err) {
 		*grown = head;
+		ii->unused = stale;
+	}
 	return err;
 
 fail:
@@ -2747,7 +2966,6 @@ static void advfs_store_group(struct advfs_sb_info *sbi, bool *group)
 int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 {
 	struct list_head *clear = freed && advfs_runs_few(freed) ? freed : NULL;
-	struct advfs_cell_ref stale = { 0 };
 	struct advfs_run *set = NULL;
 	uint32_t nset = 0;
 	struct super_block *sb = inode->i_sb;
@@ -2814,6 +3032,12 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 			goto out;
 	}
 
+	/* From before the file was loaded, or that did not work the last time.
+	 * There is one note for a file. */
+	err = advfs_unused_settle(inode);
+	if (err)
+		goto out;
+
 	map = advfs_xt_locked(ii);
 	xt = map ? map->e : NULL;
 	count = map ? map->count : 0;
@@ -2840,29 +3064,23 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 		    (cells && !nr_new))
 			advfs_store_group(sbi, &group);
 		if (!err && !nr_new)
-			err = advfs_xtra_grow(inode, xt + pos, count - pos,
-			    &grown);
+			err = advfs_xtra_grow(inode, xt + pos, count - pos);
 	}
-	if (!err) {
+	while (!err) {
 		err = advfs_inode_commit(inode, &plan, xt + plan.pos, n,
-		    nr_new, &grown, set, nset, clear, &stale);
+		    nr_new, &grown, set, nset, clear);
 		if (err == -ENOSPC && nr_new) {
 			/* Others were faster. This one gets them one by one. */
 			advfs_store_group(sbi, &group);
-			err = advfs_xtra_grow(inode, xt + plan.pos + n, nr_new,
-			    &grown);
+			err = advfs_xtra_grow(inode, xt + plan.pos + n, nr_new);
 			nr_new = 0;
-			if (!err)
-				err = advfs_inode_commit(inode, &plan,
-				    xt + plan.pos, n, 0, &grown, set, nset,
-				    clear, &stale);
-		}
-		if (err == -EUCLEAN && clear) {
+		} else if (err == -EUCLEAN && clear) {
 			/* The bitmap may not agree that these were blocks of
 			 * the file. That must not keep it from changing. */
 			clear = NULL;
-			err = advfs_inode_commit(inode, &plan, xt + plan.pos,
-			    n, nr_new, &grown, set, nset, NULL, &stale);
+			err = 0;
+		} else {
+			break;
 		}
 	}
 	if (!err)
@@ -2874,21 +3092,16 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 	if (!err || err == -ENODATA)
 		advfs_map_saved(ii);
 
-	if (err) {
-		/* Nothing names the new mcells */
-		if (advfs_cell_set(&grown) &&
-		    advfs_xtra_free_chain(sb, &grown, ii->tag))
-			pr_warn_ratelimited("tag %u: unused extent mcells not freed\n",
-			    sb->s_id, ii->tag.num);
-	} else {
-		if (!advfs_cell_set(&plan.tail) &&
-		    (advfs_cell_set(&plan.stale) || advfs_cell_set(&grown))) {
-			ii->xtra_vd = grown.vd;
-			ii->xtra_mcid = grown.id;
-		}
-		if (advfs_cell_set(&stale) &&
-		    advfs_xtra_free_chain(sb, &stale, ii->tag))
-			pr_warn_ratelimited("tag %u: replaced extent mcells not freed\n",
+	if (!err && !advfs_cell_set(&plan.tail) &&
+	    (advfs_cell_set(&plan.stale) || advfs_cell_set(&grown))) {
+		ii->xtra_vd = grown.vd;
+		ii->xtra_mcid = grown.id;
+	}
+	/* The new mcells after an error, the old ones without */
+	if (advfs_unused_free(inode)) {
+		WRITE_ONCE(sbi->orphans, true);
+		if (!advfs_is_shutdown(sb))
+			pr_warn_ratelimited("tag %u: unused extent mcells not freed yet\n",
 			    sb->s_id, ii->tag.num);
 	}
 out:
@@ -3164,6 +3377,7 @@ static int advfs_fill_inode(struct inode *inode)
 	ii->xtra_vd = 0;
 	ii->xtra_mcid.page = 0;
 	ii->xtra_mcid.cell = 0;
+	ii->unused = advfs_noted_unused(xr);
 
 	/* Walk chained BSR_XTRA_XTNTS overflow mcells (Phase 3.5).
 	 * Phase 4.2: read chainVdIndex to route I/O to correct volume
@@ -3498,16 +3712,35 @@ struct inode *advfs_iget_unlinked(struct super_block *sb, advfs_tag_t tag)
 	return advfs_iget_any(sb, tag, true);
 }
 
+/* Free the mcells that a file with links does not use, after a crash */
+static int advfs_unused_recover(struct super_block *sb, advfs_tag_t tag)
+{
+	struct inode *inode = advfs_iget(sb, tag);
+	int err;
+
+	if (IS_ERR(inode))
+		return PTR_ERR(inode);
+	mutex_lock(&ADVFS_I(inode)->xt_lock);
+	err = advfs_unused_settle(inode);
+	mutex_unlock(&ADVFS_I(inode)->xt_lock);
+	iput(inode);
+	if (err)
+		advfs_warn(sb, "tag %u: unused extent mcells not freed (%d)\n",
+		    tag.num, err);
+	return err;
+}
+
 /*
  * Delete the files that have no links. After a crash these are the ones that
  * were deleted while they were in use, temporary files, and new ones that had
- * no name yet. Called at mount, when nothing else uses the filesystem.
+ * no name yet. Also free the mcells that other files do not use, see
+ * advfs_note_unused(). Called at mount, when nothing else uses the filesystem.
  */
 int advfs_delete_orphans(struct super_block *sb)
 {
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
 	const struct advfs_volume *bmt_vol = NULL;
-	uint32_t page, slot, found = 0, bmt_page = 0;
+	uint32_t page, slot, found = 0, cells = 0, bmt_page = 0;
 	advfs_tdir_pg_t *tdir;
 	advfs_bmt_page_t *bmt;
 	bool again = false;
@@ -3533,6 +3766,7 @@ int advfs_delete_orphans(struct super_block *sb)
 			const advfs_tag_record_t *tr = &tdir->tMapA[slot];
 			advfs_mcell_id_t mcid = tr->u.inuse.bfMCId;
 			const advfs_fs_stat_t *fst;
+			const advfs_extent_rec_t *xr;
 			struct advfs_volume *vol;
 			struct inode *inode;
 			advfs_tag_t tag;
@@ -3540,7 +3774,7 @@ int advfs_delete_orphans(struct super_block *sb)
 			tag.num = page * ADVFS_TD_TAGS_PG + slot;
 			tag.seq = ADVFS_R16(tr->u.inuse.seqNo);
 			if (!(tag.seq & ADVFS_TD_IN_USE) ||
-			    tag.num <= sbi->root_tag.num ||
+			    tag.num < sbi->root_tag.num ||
 			    mcid.cell >= ADVFS_BSPG_CELLS)
 				continue;
 
@@ -3563,7 +3797,23 @@ int advfs_delete_orphans(struct super_block *sb)
 			if (ADVFS_R32(bmt->bsMCA[mcid.cell].tag.num) != tag.num)
 				continue;
 			fst = advfs_stat_rec(&bmt->bsMCA[mcid.cell]);
-			if (!fst || fst->advfs_st_nlink)
+			if (!fst)
+				continue;
+			if (fst->advfs_st_nlink) {
+				struct advfs_cell_ref c = { 0 };
+
+				xr = advfs_primary_xr(&bmt->bsMCA[mcid.cell]);
+				if (xr)
+					c = advfs_noted_unused(xr);
+				if (!advfs_cell_set(&c))
+					continue;
+				ret = advfs_unused_recover(sb, tag);
+				again |= ret == -EIO || ret == -ENOMEM;
+				cells += !ret;
+				bmt_vol = NULL;		/* it has changed */
+				continue;
+			}
+			if (tag.num == sbi->root_tag.num)
 				continue;
 			if (fst->dir_tag.num) {
 				advfs_warn(sb, "tag %u has no links but a directory, not deleted\n",
@@ -3594,6 +3844,9 @@ int advfs_delete_orphans(struct super_block *sb)
 	}
 	if (found)
 		advfs_info(sb, "found %u files without a name, to be deleted\n", found);
+	if (cells)
+		advfs_info(sb, "%u files had extent mcells they did not use\n",
+		    cells);
 out:
 	if (err || again)
 		WRITE_ONCE(sbi->orphans, true);
