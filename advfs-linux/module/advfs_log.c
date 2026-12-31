@@ -143,9 +143,17 @@ int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
 #define LOG_BATCH_MAX	(ADVFS_LOG_GROUP_PAGES + ADVFS_LOG_TXN_PAGES)
 static_assert(LOG_BATCH_MAX <= BIO_MAX_VECS);	/* advfs_log_io() */
 
+/* The mount goes on read-only, with the metadata as it is on disk */
+void advfs_log_unreadable(const struct advfs_sb_info *sbi, uint32_t pg_idx)
+{
+	pr_err("page %u of the log cannot be read, the log is not replayed. If that stays, copy the files from a read-only mount or with fsck_advfs -S\n",
+	    sbi->sb->s_id, pg_idx);
+}
+
 /*
  * A page that cannot be read fails this: it can be the mark of a clean log, or
- * have a record, and nothing that is found without it can be relied on.
+ * have a record, and nothing that is found without it can be relied on. Behind
+ * the mark it has nothing that is needed, and the log starts again.
  */
 int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 {
@@ -189,8 +197,10 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 				    ADVFS_BS_BLKSIZE / 4] != 0;
 			for (p = 1; p < min(LOG_BATCH_MAX, j->log_pg_count);
 			    p++) {
-				if (advfs_log_read_raw(sbi, p, pg))
-					goto unreadable;
+				if (advfs_log_read_raw(sbi, p, pg)) {
+					j->restart = true;
+					continue;
+				}
 				if (!memchr_inv(pg, 0, sizeof(*pg)))
 					continue;
 				/* A torn one has to go as well */
@@ -235,7 +245,7 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 	return 0;
 
 unreadable:
-	pr_err("page %u of the log cannot be read\n", sbi->sb->s_id, p);
+	advfs_log_unreadable(sbi, p);
 	kfree(pg);
 	return -EIO;
 }
@@ -687,9 +697,14 @@ int advfs_log_clear_torn(struct advfs_sb_info *sbi)
 		lsn = j->next_lsn + i - j->log_pg_count;
 		if (p ? i >= LOG_BATCH_MAX : !lsn)
 			continue;
-		if (!advfs_log_read_raw(sbi, p, pg) &&
-		    (log_pg_is_valid(pg) ? pg->hdr.thisPageLSN.num == lsn :
-		     p && !memchr_inv(pg, 0, sizeof(*pg))))
+		/* It can be a record of this round, which is still needed */
+		err = advfs_log_read_raw(sbi, p, pg);
+		if (err) {
+			advfs_log_unreadable(sbi, p);
+			break;
+		}
+		if (log_pg_is_valid(pg) ? pg->hdr.thisPageLSN.num == lsn :
+		    p && !memchr_inv(pg, 0, sizeof(*pg)))
 			continue;
 		empty->hdr.thisPageLSN.num = lsn;
 		advfs_log_make_pg_safe(empty);

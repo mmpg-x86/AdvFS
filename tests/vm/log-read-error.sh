@@ -8,19 +8,20 @@
 # change anything then, and the next one without errors has to find everything.
 # For scripts/qemu-xfstests.sh, which runs it in a VM:
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/log-read-error.sh
+# kernel modules: dm-flakey
 set -u
 M=/mnt/test DEV=/dev/mapper/log-read N=40
 bad=0
 fail() { echo "FAIL: $*"; dmesg | grep advfs | tail -n 8; bad=$((bad + 1)); }
 size=$(blockdev --getsz /dev/vda)
-table() { # all of the disk, or with errors for one page of the log
+table() { # all of the disk, or with errors for who reads one page of the log
 	local at=$((($1 + ${2:-0}) * 16))
 	if [ $# = 1 ]; then
 		echo "0 $size linear /dev/vda 0"
 		return
 	fi
 	echo "0 $at linear /dev/vda 0"
-	echo "$at 16 error"
+	echo "$at 16 flakey /dev/vda $at 0 1 1 error_reads"
 	echo "$((at + 16)) $((size - at - 16)) linear /dev/vda $((at + 16))"
 }
 switch() {
@@ -36,6 +37,8 @@ refused() {
 	dmesg | grep -q "page $2 of the log cannot be read" || fail "message, $1"
 	umount $M
 }
+# Nothing of the log may change in such a mount
+sum() { blockdev --flushbufs /dev/vda; dd if=/dev/vda bs=8k skip=$blk count=$pages status=none | md5sum; }
 
 umount $M 2>/dev/null
 table 0 | dmsetup create log-read || exit 1
@@ -79,6 +82,7 @@ sync $DEV; blockdev --flushbufs $DEV
 xfs_io -x -c shutdown $M; umount $M
 
 # In the last write, in front of it, and the newest page of all
+old=$(sum)
 for n in $((before + 3)) $((last - 2)) $before $last; do
 	p=$(log page $n)
 	switch $blk $p
@@ -87,6 +91,24 @@ for n in $((before + 3)) $((last - 2)) $before $last; do
 	refused "record $n" $p
 	switch 0
 done
+# Behind the end, where the search for it does not get to: that can be a page
+# that the last write has not got to, or one that it has
+p=$((pages - 4))
+switch $blk $p
+dmesg -C
+mount -t advfs $DEV $M || fail "mount, page behind the end"
+refused "page behind the end" $p
+# A device that cannot be written has no replay, so it must not be mounted as
+# if it needed none
+switch $blk $(log page $before)
+blockdev --setro $DEV
+mount -t advfs -o ro $DEV $M 2>/dev/null && { fail "mounted without a replay"; umount $M; }
+mount -t advfs -o ro,norecovery $DEV $M || fail "mount with norecovery"
+[ "$(cat $M/f5)" = 5 ] || fail "f5 with norecovery"
+umount $M
+blockdev --setrw $DEV
+switch 0
+[ "$(sum)" = "$old" ] || fail "the log has changed"
 
 mount -t advfs $DEV $M || fail "mount without errors"
 for i in $(seq 3 $N); do [ "$(cat $M/f$i)" = $i ] || fail "f$i is lost"; done
@@ -101,17 +123,20 @@ touch $M/x || fail "not writable without errors"
 umount $M
 fsck_advfs -n $DEV > /tmp/fsck.log 2>&1 || { cat /tmp/fsck.log; fail fsck; }
 
-# A clean log starts with its mark, or with the pages of a torn first write
-for p in 0 3; do
-	switch $blk $p
-	dmesg -C
-	mount -t advfs $DEV $M || fail "mount, clean log, page $p"
-	refused "clean log, page $p" $p
-	switch 0
-done
+# A clean log starts with its mark
+switch $blk 0
+dmesg -C
+mount -t advfs $DEV $M || fail "mount, clean log, page 0"
+refused "clean log, page 0" 0
+# Behind it there can be pages of a torn first write, which nobody needs
+switch $blk 3
+mount -t advfs $DEV $M || fail "mount, clean log, page 3"
+touch $M/y || fail "not writable, clean log, page 3"
+umount $M
+switch 0
 mount -t advfs $DEV $M || fail "mount of the clean log"
-touch $M/y || fail "not writable, clean log"
-[ -e $M/x ] || fail "x is lost"
+touch $M/z || fail "not writable, clean log"
+[ -e $M/x ] && [ -e $M/y ] || fail "x or y is lost"
 umount $M
 fsck_advfs -n $DEV > /tmp/fsck.log 2>&1 || { cat /tmp/fsck.log; fail "fsck at the end"; }
 dmsetup remove log-read

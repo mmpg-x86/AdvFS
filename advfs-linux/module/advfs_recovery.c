@@ -340,13 +340,6 @@ log_map_one_mount(const struct advfs_log_map *map, const unsigned long *valid,
 	return true;
 }
 
-static void
-log_read_failed(const struct advfs_sb_info *sbi, uint32_t pg_idx)
-{
-	pr_err("page %u of the log cannot be read, the log is not replayed\n",
-	    sbi->sb->s_id, pg_idx);
-}
-
 /*
  * Read which pages have a record of the last mount. If the LSNs have wrapped
  * around since the oldest of them, all get bias added to them, so that newer
@@ -378,7 +371,7 @@ log_map_read(struct advfs_sb_info *sbi, struct advfs_log_map *map,
 	for (p = 0; p < map->nr; p++) {
 		err = advfs_log_read_page(sbi, p, pg);
 		if (err == -EIO) {
-			log_read_failed(sbi, p);
+			advfs_log_unreadable(sbi, p);
 			goto out;
 		}
 		if (err) {
@@ -397,7 +390,7 @@ log_map_read(struct advfs_sb_info *sbi, struct advfs_log_map *map,
 	if (!known) {
 		err = advfs_log_read_raw(sbi, 0, pg);
 		if (err) {
-			log_read_failed(sbi, 0);
+			advfs_log_unreadable(sbi, 0);
 			goto out;
 		}
 		page0 = log_torn_lsn(pg);
@@ -633,7 +626,7 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 		/* It was valid a moment ago */
 		err = advfs_log_read_page(sbi, p, pg);
 		if (err) {
-			log_read_failed(sbi, p);
+			advfs_log_unreadable(sbi, p);
 			err = -EIO;
 			goto out;
 		}
@@ -689,7 +682,7 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 			goto out;
 		}
 		if (advfs_log_read_page(sbi, p, pg) != 0) {
-			log_read_failed(sbi, p);
+			advfs_log_unreadable(sbi, p);
 			err = -EIO;
 			goto out;
 		}

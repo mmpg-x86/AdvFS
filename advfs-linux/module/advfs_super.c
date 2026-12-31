@@ -1099,8 +1099,18 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	} else {
 		/* Without a replay, metadata can be from in the middle of a
 		 * transaction. Only for who asks for it. */
-		if (!advfs_log_init(sbi) && sbi->journal.active &&
-		    !sbi->journal.unused &&
+		err = advfs_log_init(sbi);
+		if (err) {
+			/* Nothing tells whether it needs replay */
+			if (!sbi->norecovery) {
+				advfs_err(sb, "the log cannot be read (%d) and the device is read-only, mount with norecovery to read the volume as it is\n",
+				    err);
+				goto err_close_volumes;
+			}
+			advfs_warn(sb, "the log cannot be read (%d) and is not replayed, recent changes can be missing\n",
+			    err);
+			err = 0;
+		} else if (sbi->journal.active && !sbi->journal.unused &&
 		    !advfs_log_is_clean_shutdown(sbi)) {
 			if (!sbi->norecovery) {
 				advfs_err(sb, "the log needs replay and the device is read-only, mount with norecovery to read it as it is\n");
