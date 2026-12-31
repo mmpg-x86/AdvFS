@@ -49,6 +49,7 @@ typedef unsigned int gfp_t;
 #define HZ			100
 #define READ_ONCE(x)		(x)
 #define WRITE_ONCE(x, v)	((x) = (v))
+#define smp_load_acquire(p)	(*(p))
 #define xchg(p, v)							\
 	({ __typeof__(*(p)) old_ = *(p); *(p) = (v); old_; })
 #define cmpxchg(p, o, n)						\
