@@ -6,6 +6,7 @@
  *	damage dir seed image ...	damage around one directory
  *	damage any seed image ...	and also files, parents and the root
  *	damage list image ...		all files, and all names
+ *	damage supers image ...		0 if the module takes all superblocks
  *
  * The damage makes it look as if nobody needs a file: its tag is lost, another
  * file has its blocks, and the directory with its name is damaged in several
@@ -455,8 +456,9 @@ damage(advfs_dom_t *dom, const struct file *x, const struct file *f, enum op op)
 	}
 }
 
-/* A directory with files, one of these files, and a file that gets its blocks.
- * With any the first one can be in another directory. */
+/* A directory with files, one of these files, and a file that gets its blocks,
+ * or NULL if there is none.  With any the first one can be in another
+ * directory. */
 static bool
 choose(struct file **d, struct file **f, struct file **g, bool any)
 {
@@ -488,7 +490,9 @@ choose(struct file **d, struct file **f, struct file **g, bool any)
 		    (*g)->f.cell.vd == (*f)->f.map.run[0].vd)
 			return true;
 	}
-	return false;
+	/* With several volumes all mcells can be on another one */
+	*g = NULL;
+	return true;
 }
 
 /* Nothing but the directory and its parent */
@@ -538,6 +542,18 @@ damage_any(advfs_dom_t *dom, const struct file *d, const struct file *f)
 		    ops[rnd(sizeof(ops) / sizeof(ops[0]))]);
 }
 
+/* All of the superblock of a volume is gone */
+static void
+damage_super(advfs_dom_t *dom)
+{
+	const uint32_t vd = dom->vol[rnd(dom->nvol)].vd;
+	uint8_t pg[ADVFS_PGSZ];
+
+	printf(" super-%u", vd);
+	memset(pg, percent(50) ? 0 : 'x', sizeof(pg));
+	(void)advfs_dom_write(dom, vd, MSFS_FAKE_SB_BLK, pg);
+}
+
 static int
 do_damage(char *const paths[], int n, bool any)
 {
@@ -551,8 +567,8 @@ do_damage(char *const paths[], int n, bool any)
 	if (nfile == 0 || !choose(&d, &f, &g, any))
 		return 3;
 	printf("directory %u in %u, file %u in %u, other file %u:", d->num,
-	    d->parent, f->num, f->parent, g->num);
-	if (percent(85) && steal(&dom, g, f->f.map.run[0].blk,
+	    d->parent, f->num, f->parent, g != NULL ? g->num : 0U);
+	if (percent(85) && g != NULL && steal(&dom, g, f->f.map.run[0].blk,
 	    f->f.map.run[0].cnt))
 		printf(" its-blocks");
 	if (percent(90)) {
@@ -563,6 +579,8 @@ do_damage(char *const paths[], int n, bool any)
 		damage_any(&dom, d, f);
 	else
 		damage_dir(&dom, d, f);
+	if (percent(dom.nvol > 1U ? 30 : 5))
+		damage_super(&dom);
 	putchar('\n');
 	rc = advfs_tag_relink(&dom, true);
 	if (rc == ADVFS_E_OK)
@@ -734,6 +752,34 @@ do_list(char *const paths[], int n)
 	return 0;
 }
 
+/* Whether all volumes have a domain root, with the same uuid */
+static int
+do_supers(char *const paths[], int n)
+{
+	advfs_domain_root_t dr, first;
+	uint8_t pg[ADVFS_PGSZ];
+	advfs_dom_t dom;
+	uint32_t i;
+	int bad = 0;
+
+	if (advfs_dom_open(&dom, paths, n, 0) != ADVFS_E_OK)
+		return 2;
+	memset(&first, 0, sizeof(first));
+	for (i = 0; i < dom.nvol && bad == 0; i++) {
+		if (advfs_dom_read(&dom, dom.vol[i].vd, MSFS_FAKE_SB_BLK, pg) !=
+		    ADVFS_E_OK)
+			memset(pg, 0, sizeof(pg));
+		memcpy(&dr, pg, sizeof(dr));
+		if (i == 0)
+			first = dr;
+		bad = advfs_domain_root_validate(&dr) != ADVFS_E_OK ||
+		    memcmp(&dr.domain_uuid, &first.domain_uuid,
+		    sizeof(dr.domain_uuid)) != 0;
+	}
+	advfs_dom_close(&dom);
+	return bad;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -742,9 +788,11 @@ main(int argc, char *argv[])
 
 	if (strcmp(what, "list") == 0)
 		return do_list(argv + 2, argc - 2);
+	if (strcmp(what, "supers") == 0)
+		return do_supers(argv + 2, argc - 2);
 	if (argc < 4) {
 		fprintf(stderr, "usage: damage build|dir|any seed image ...\n"
-		    "       damage list image ...\n");
+		    "       damage list|supers image ...\n");
 		return 16;
 	}
 	state = strtoull(argv[2], NULL, 10) * 0x9e3779b97f4a7c15ULL +
