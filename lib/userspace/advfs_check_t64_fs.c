@@ -1327,16 +1327,38 @@ quota_entry(const struct set_ck *sc, const advfs_map_t *map, uint32_t id,
 }
 
 static void
-quota_compare(struct set_ck *sc, const char *what, const struct usage *is,
-    const struct usage *says)
+quota_compare(struct set_ck *sc, uint32_t num, const char *what,
+    const struct usage *is, const struct usage *says)
 {
-	if (says->blks < is->blks || says->blks - is->blks > is->idx ||
-	    is->files != says->files)
-		advfs_t64_problem(sc->ck, LEAK, "%s: %s %u has %u files with "
-		    "%llu blocks, but the quota file says %u with %llu.",
-		    sc->nm, what, says->id, is->files,
-		    (unsigned long long)is->blks, says->files,
-		    (unsigned long long)says->blks);
+	struct t64_ck *ck = sc->ck;
+	struct t64_quota *q;
+	uint32_t n;
+
+	if (says->blks >= is->blks && says->blks - is->blks <= is->idx &&
+	    is->files == says->files)
+		return;
+	advfs_t64_problem(ck, LEAK, "%s: %s %u has %u files with "
+	    "%llu blocks, but the quota file says %u with %llu.",
+	    sc->nm, what, says->id, is->files, (unsigned long long)is->blks,
+	    says->files, (unsigned long long)says->blks);
+	if (ck->nquota == ck->quota_alloc) {
+		n = 2U * ck->quota_alloc + 64U;
+		q = realloc(ck->quota, n * sizeof(*q));
+		if (q == NULL) {
+			ck->res->nomem = true;
+			return;
+		}
+		ck->quota = q;
+		ck->quota_alloc = n;
+	}
+	q = &ck->quota[ck->nquota++];
+	q->set = sc->s->tag;
+	q->num = num;
+	q->seq = sc->f[num].seq;
+	q->cell = sc->f[num].cell;
+	q->id = says->id;
+	q->files = is->files;
+	q->blks = is->blks;
 }
 
 static void
@@ -1403,15 +1425,15 @@ quota_file(struct set_ck *sc, uint32_t num, bool group)
 				for (; k < n && u[k].id < id; k++) {
 					says = none;
 					says.id = u[k].id;
-					quota_compare(sc, what, &u[k], &says);
+					quota_compare(sc, num, what, &u[k], &says);
 				}
 				quota_entry(sc, &f.map, (uint32_t)id, pg,
 				    &have, &says);
 				if (k < n && u[k].id == id)
-					quota_compare(sc, what, &u[k++],
+					quota_compare(sc, num, what, &u[k++],
 					    &says);
 				else
-					quota_compare(sc, what, &none, &says);
+					quota_compare(sc, num, what, &none, &says);
 			}
 			next = end;
 		}
@@ -1419,7 +1441,7 @@ quota_file(struct set_ck *sc, uint32_t num, bool group)
 	for (; k < n; k++) {
 		says = none;
 		says.id = u[k].id;
-		quota_compare(sc, what, &u[k], &says);
+		quota_compare(sc, num, what, &u[k], &says);
 	}
 	free(u);
 	advfs_map_free(&f.map);

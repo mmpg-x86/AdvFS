@@ -15,6 +15,7 @@
  * All of it is done in memory, see advfs_t64_change().
  */
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -616,6 +617,93 @@ bitmap_fix(struct fix *fx)
 }
 
 /* ------------------------------------------------------------------ */
+/* Quotas                                                             */
+/* ------------------------------------------------------------------ */
+
+struct quota_file {
+	advfs_tag_t	 set, tag;
+	advfs_map_t	 map;
+};
+
+/* Write a part of a quota file, which can be in two of its pages */
+static int
+quota_put(struct fix *fx, const struct quota_file *qf, uint64_t at,
+    const void *val, uint32_t len)
+{
+	const uint8_t *from = val;
+	uint8_t pg[ADVFS_PGSZ];
+	uint32_t page, off, n;
+	int rc = ADVFS_E_OK;
+
+	for (; len > 0 && rc == ADVFS_E_OK; at += n, from += n, len -= n) {
+		page = (uint32_t)(at / ADVFS_PGSZ);
+		off = (uint32_t)(at % ADVFS_PGSZ);
+		n = len < ADVFS_PGSZ - off ? len : ADVFS_PGSZ - off;
+		rc = advfs_t64_page(fx->t, &qf->map, page, pg);
+		if (rc != ADVFS_E_OK)
+			break;
+		memcpy(pg + off, from, n);
+		rc = advfs_t64_change(fx->t, &qf->set, &qf->tag, &qf->map,
+		    page, pg);
+	}
+	return rc;
+}
+
+static bool
+page_there(const advfs_map_t *map, uint64_t page)
+{
+	uint32_t i;
+
+	for (i = 0; i < map->nrun; i++) {
+		if (page >= map->run[i].page &&
+		    page - map->run[i].page < map->run[i].cnt)
+			return true;
+	}
+	return false;
+}
+
+/* Only the use, not the limits.  An entry whose page has no blocks yet is made
+ * when Tru64 needs it. */
+static int
+quota_fix(struct fix *fx, const struct t64_quota *q)
+{
+	const uint32_t size = fx->v4 ? sizeof(advfs_t64_dqblk_t) :
+	    sizeof(advfs_t64_dqblk_v3_t);
+	const uint64_t at = (uint64_t)q->id * size;
+	const uint64_t blks = ADVFS_W64(q->blks);
+	const uint32_t low = ADVFS_W32((uint32_t)q->blks);
+	const uint32_t files = ADVFS_W32(q->files);
+	struct quota_file qf;
+	uint32_t seq;
+	int rc;
+
+	if ((!fx->v4 && q->blks > UINT32_MAX) || !set_seq(fx, q->set, &seq))
+		return ADVFS_E_OK;
+	qf.set.num = ADVFS_W32(q->set);
+	qf.set.seq = ADVFS_W32(seq);
+	qf.tag.num = ADVFS_W32(q->num);
+	qf.tag.seq = ADVFS_W32(q->seq);
+	rc = advfs_t64_map(fx->t, false, &q->cell, &qf.map);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	if (qf.map.err == ADVFS_MAP_OK && page_there(&qf.map, at /
+	    ADVFS_PGSZ) && page_there(&qf.map, (at + size - 1U) /
+	    ADVFS_PGSZ)) {
+		rc = fx->v4 ? quota_put(fx, &qf, at + offsetof(
+		    advfs_t64_dqblk_t, curblocks), &blks, sizeof(blks)) :
+		    quota_put(fx, &qf, at + offsetof(advfs_t64_dqblk_v3_t,
+		    curblocks), &low, sizeof(low));
+		if (rc == ADVFS_E_OK)
+			rc = quota_put(fx, &qf, at + (fx->v4 ?
+			    offsetof(advfs_t64_dqblk_t, curinodes) :
+			    offsetof(advfs_t64_dqblk_v3_t, curinodes)),
+			    &files, sizeof(files));
+	}
+	advfs_map_free(&qf.map);
+	return rc;
+}
+
+/* ------------------------------------------------------------------ */
 
 /* The free mcells of the pages for the reserved files: the RBMT, or before
  * version 4 the first page of the BMT.  These pages are in no list. */
@@ -693,6 +781,8 @@ advfs_t64_repair(advfs_t64_t *t, advfs_t64_fixed_t *res)
 	}
 	if (rc == ADVFS_E_OK)
 		rc = bitmap_fix(&fx);
+	for (i = 0; i < t->ck->nquota && rc == ADVFS_E_OK; i++)
+		rc = quota_fix(&fx, &t->ck->quota[i]);
 	if (rc == ADVFS_E_OK)
 		res->pages = advfs_t64_change_pages(t);
 	free(fx.pg);

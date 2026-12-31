@@ -59,6 +59,18 @@ struct t64_ck {
 	uint32_t	 nsafe;		/* problems that are SAFE */
 	uint32_t	 nlacks;	/* files that have no blocks for some of
 					 * their pages */
+	struct t64_quota *quota;	/* what the quota files should say */
+	uint32_t	 nquota, quota_alloc;
+};
+
+/* An entry of a quota file that is wrong */
+struct t64_quota {
+	uint32_t	 set;		/* the tag of the fileset */
+	uint32_t	 num, seq;	/* the tag of the quota file */
+	advfs_cell_ref_t cell;		/* its primary mcell */
+	uint32_t	 id;		/* of the user or the group */
+	uint32_t	 files;
+	uint64_t	 blks;
 };
 
 void advfs_t64_problem(struct t64_ck *ck, enum t64_sev sev, const char *fmt,

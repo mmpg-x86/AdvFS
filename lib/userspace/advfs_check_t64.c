@@ -1085,5 +1085,6 @@ advfs_t64_check_then(advfs_dom_t *dom, FILE *out, bool verbose,
 		fn(arg, &ck.t);
 	tables_free(&ck, ck.rbmt);
 	tables_free(&ck, ck.bmt);
+	free(ck.quota);
 	advfs_t64_close(&ck.t);
 }
