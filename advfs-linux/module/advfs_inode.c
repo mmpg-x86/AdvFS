@@ -43,6 +43,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->tail_clear = false;
 	advfs_uw_init_inode(&ii->uw);
 	ii->size_cuts = 0;
+	ii->unsaved = false;
 	ii->bsd_flags = 0;
 	ii->dir_tag = (advfs_tag_t){ };
 	ii->dindex = NULL;
@@ -2912,6 +2913,9 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 			    sb->s_id, ii->tag.num);
 	}
 out:
+	/* For the next fsync(), see advfs_sync_inode() */
+	if (err != -ENODATA)
+		WRITE_ONCE(ii->unsaved, err != 0);
 	mutex_unlock(&ii->xt_lock);
 	kfree(set);
 
@@ -2940,6 +2944,34 @@ out:
 int advfs_store_inode(struct inode *inode)
 {
 	return advfs_store_inode_free(inode, NULL);
+}
+
+/* Is something of the inode not on disk after an error, or held back? */
+static bool advfs_not_stored(struct inode *inode)
+{
+	const struct advfs_inode_info *ii = ADVFS_I(inode);
+
+	return READ_ONCE(ii->unsaved) || (S_ISREG(inode->i_mode) &&
+	    (advfs_uw_any(&ii->uw) ||
+	    i_size_read(inode) > READ_ONCE(ii->uw.safe_size)));
+}
+
+/*
+ * Store the inode if that is still to be done, for fsync() and nfsd. The VFS
+ * takes it for clean after an error, and would never try again. So whoever syncs
+ * it has the error until it is stored, or until the size on disk is all of it.
+ */
+int advfs_sync_inode(struct inode *inode)
+{
+	int err;
+
+	if (!sb_rdonly(inode->i_sb) && advfs_not_stored(inode))
+		mark_inode_dirty_sync(inode);
+	err = sync_inode_metadata(inode, 1);
+	/* It waits for a mount that writes then */
+	if (!err && sb_rdonly(inode->i_sb) && advfs_not_stored(inode))
+		err = -EIO;
+	return err;
 }
 
 /* Only commits, also for WB_SYNC_ALL: fsync, sync and nfsd each see to it that

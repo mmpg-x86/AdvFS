@@ -452,7 +452,6 @@ out:
 int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
-	const struct advfs_unwritten *uw = &ADVFS_I(inode)->uw;
 	int err, ret;
 
 	if (advfs_is_shutdown(inode->i_sb))
@@ -462,13 +461,8 @@ int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	if (ret)
 		return ret;
 
-	/* The size and the extent map. If the size could not be stored last
-	 * time, there is still something to do, also if the data are on disk
-	 * by now. */
-	if (S_ISREG(inode->i_mode) && (advfs_uw_any(uw) ||
-	    i_size_read(inode) > READ_ONCE(uw->safe_size)))
-		mark_inode_dirty_sync(inode);
-	ret = sync_inode_metadata(inode, 1);
+	/* The size and the extent map, also if that failed last time */
+	ret = advfs_sync_inode(inode);
 
 	/* The commit, and the data if there was nothing to commit */
 	err = advfs_log_force(ADVFS_SB(inode->i_sb));

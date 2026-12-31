@@ -45,6 +45,15 @@ def switch(broken):
     else:
         run('dmsetup', 'create', 'failed', input=table)
 
+def others(where):
+    """All sectors but these"""
+    out, at = [], 0
+    for a, n in sorted(where) + [(size, 0)]:
+        if a > at:
+            out.append((at, a - at))
+        at = a + n
+    return out
+
 def blocks(fd, start):
     """Where the file has its blocks from there on, without a sync"""
     arg = bytearray(struct.pack('<QQIIII', start, 1 << 60, 0, 0, 100, 0) + bytes(5600))
@@ -181,6 +190,10 @@ def crash(fd, want):
     switch([])
     put(fd, want, NEW, len(OLD))
     libc.sync_file_range(fd, ctypes.c_long(0), ctypes.c_long(0), 7)
+    synced(fd, want)
+
+def synced(fd, want):
+    """A direct write that syncs, to blocks that the file has had before. Then the disk is gone."""
     # So that the write needs no flush, and iomap can do without fsync
     dev = os.stat(DEV).st_rdev
     with open('/sys/dev/block/%d:%d/queue/write_cache' % (os.major(dev), os.minor(dev)), 'w') as x:
@@ -239,6 +252,28 @@ def test(how, tail):
     # All that was written together can have failed
     want = Want(OLD + NEW, len(OLD))
     mode = 0o600
+    if how in ('metadata', 'metadata, synced direct'):
+        # The disk is well again, but the inode cannot be read to store the size. The next fsync has to do that.
+        run('fsfreeze', '-f', M)            # so that nothing is left for the log, and the inode can leave the memory
+        run('fsfreeze', '-u', M)
+        for i in range(4):
+            run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        switch(others(where))
+        for i in range(3):                  # the first one can stop at the old error of the data
+            if try_fsync(fd) != errno.EIO:
+                fail('%s: no error from fsync %d without the inode' % (name, i))
+        switch([])
+        if how == 'metadata':
+            good(name, fd)
+            os.close(fd)
+            remount()
+        else:
+            synced(fd, want)
+        look(name, want, 0o644)
+        print('%s: %d bytes' % (name, len(want)), flush=True)
+        run('umount', M)
+        run('dmsetup', 'remove', 'failed')
+        return
     if how == 'still broken':
         # All that can be stored is, and nobody is told that it is all
         os.fchmod(fd, mode)
@@ -337,7 +372,7 @@ def test(how, tail):
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'old size', 'held', 'held, then good',
-            'synced direct', 'moved', 'late', 'still broken'):
+            'synced direct', 'moved', 'late', 'still broken', 'metadata', 'metadata, synced direct'):
     for tail in False, True:
         test(how, tail)
 print('%d failures' % bad)
