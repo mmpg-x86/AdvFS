@@ -141,6 +141,8 @@ struct ck {
 	uint8_t		 named;		/* N_, for named of the tags */
 	bool		 maps;		/* those of the volumes are set */
 	bool		 crowded;	/* no space to separate shared blocks */
+	bool		 maybe_behind;	/* a file is kept only because one of
+					 * the sizes of its volume is smaller */
 	bool		 hold;		/* only report */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
@@ -3782,6 +3784,7 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 			    "extent map has a damaged header, and something "
 			    "else has some of its blocks, but these can be "
 			    "behind the end of the volume", num);
+			ck->maybe_behind = true;
 			return true;
 		}
 		if (!same)
@@ -6445,7 +6448,7 @@ round_init(struct ck *ck)
 	ck->rfixed = ck->rerr = ck->rleak = 0;
 	ck->nkinds = 0;
 	ck->incomplete = ck->owners = ck->home_names = ck->maps = false;
-	ck->crowded = ck->doubt = ck->mixed = false;
+	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
@@ -6617,6 +6620,9 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 	}
 	/* The repairs, and the replay, are not only in blocks of their own */
 	if (ck.crowded && o.fix_all)
+		res->fatal = true;
+	/* With one size everywhere, the next run would free that file */
+	if (ck.maybe_behind && o.fix_all)
 		res->fatal = true;
 	/* Nothing is written in these cases */
 	if (!res->fatal && res->nio == 0 && !res->unstable)

@@ -624,13 +624,21 @@ size_rounds(uint32_t what)
 	CHECK(strstr(out, "no valid extent record") == NULL);
 	CHECK((strstr(out, "behind the end of the volume") != NULL) ==
 	    (what == 1));
+	/* If the size was written, the next run would not know the other one,
+	 * and free the file */
+	if (what == 1) {
+		CHECK(strstr(out, "Nothing was written") != NULL);
+		CHECK(sh("cmp f.img g.img") == 0);
+		CHECK(fsck("-y f.img") == 4 && sh("cmp f.img g.img") == 0);
+		return;
+	}
 	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
 	CHECK(dom.vol[0].vd_blk_cnt == cnt);
 	CHECK(advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb) == ADVFS_E_OK);
 	memcpy(&vm, sb + mine, sizeof(vm));
 	CHECK(ADVFS_R32(vm.vdBlkCnt) == cnt);
 	CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
-	CHECK(what == 1 || (f.map.err == ADVFS_MAP_OK && f.map.nblks == 1));
+	CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
 	advfs_file_close(&f);
 	advfs_dom_close(&dom);
 }

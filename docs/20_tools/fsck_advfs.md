@@ -475,9 +475,12 @@ keeps its blocks.  If the size of the volume was damaged too, and one of the
 places that store it has a size that ends before the shared block, that block
 may not belong to the volume at all.  The message then ends with
 `, and something else has some of its blocks, but these can be behind the end of
-the volume`, and there is no repair.  The first message is also used if the
-record behind the header makes no sense.  If a page of the metadata cannot be read, or mcells name the
-same blocks too often to count them all, the message ends with
+the volume`, and there is no repair.  `-y` then writes nothing at all, not even
+other repairs or the replayed journal, and exits with 4.  The repair of the size
+would remove the only sign of this doubt, and the next `-y` would free the file.
+Save the files with `-S`.  The first message is also used if the record behind
+the header makes no sense.  If a page of the metadata cannot be read, or mcells
+name the same blocks too often to count them all, the message ends with
 `, and it is not known whether other files have its blocks`, and there is no
 repair.
 
