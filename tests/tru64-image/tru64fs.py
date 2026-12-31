@@ -553,6 +553,12 @@ class TagDir:
         struct.pack_into('<2HI', m, o + 16 + tag[0] % self.PER * 8,
                          tag[1], cell.vol.idx, cell.mc)
 
+    def release(self, tag):
+        """tagdir_remove_tag(): the file still has a user"""
+        m, o = self.page(tag[0] // self.PER)
+        struct.pack_into('<H', m, o + 16 + tag[0] % self.PER * 8,
+                         tag[1] & 0x7fff)
+
     def remove(self, tag):
         """tagdir_tag_to_freelist()"""
         pg = tag[0] // self.PER
