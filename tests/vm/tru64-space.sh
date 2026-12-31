@@ -1214,7 +1214,11 @@ def tags_stay(name, old, opts):
         return
     tags = M + '/.tags'
     before = os.stat(tags)
+    os.mkdir(M + '/other')
     for what, call in (('rmdir of it', lambda: os.rmdir(tags)), ('mkdir', lambda: os.mkdir(tags + '/d')),
+                       ('rename', lambda: os.rename(tags, M + '/else')),
+                       ('rename over it', lambda: os.rename(M + '/other', tags)),
+                       ('rename into it', lambda: os.rename(M + '/other', tags + '/other')),
                        ('a file', lambda: os.close(os.open(tags + '/f', os.O_CREAT | os.O_WRONLY)))):
         try:
             call()

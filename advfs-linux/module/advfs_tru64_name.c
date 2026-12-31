@@ -25,6 +25,7 @@
 #define NAME_CHANGES	14	/* pages that a new file changes */
 #define LINK_CHANGES	3	/* and a new name for a file */
 #define UNLINK_CHANGES	6	/* and the end of a name, or of a file */
+#define RENAME_CHANGES	12
 #define ENTRY_MIN	20	/* no free entry is made that is smaller */
 #define ATTR_BYTES	88	/* BSR_ATTR: t64_bf_attr has the first part */
 #define ATTR_CLIENT	offsetof(struct t64_bf_attr, data_safety)
@@ -342,27 +343,45 @@ static int t64_txn_name(struct inode *dir, const struct t64_slot *slot,
 	return t64_txn_dir_stat(dir, links, now);
 }
 
-/* Remove the name of @inode, which has @nlink links after that. Without one it
- * is deleted. */
-static int t64_txn_unname(struct inode *dir, const struct t64_slot *slot,
-    struct inode *inode, u32 nlink, int links, struct timespec64 now)
+/* A name is that of another file now */
+static int t64_txn_replace(struct inode *dir, const struct t64_slot *slot,
+    const struct inode *old, const struct inode *inode)
+{
+	void *page = t64_txn_file_page(dir, slot->page);
+	const struct t64_tag tag = t64_tag_of(inode);
+	struct t64_dirent *de;
+
+	if (IS_ERR_OR_NULL(page))
+		return page ? PTR_ERR(page) : -EUCLEAN;
+	de = page + slot->off;
+	if (old && de->tag != cpu_to_le32((u32)old->i_ino))
+		return -EUCLEAN;
+	de->tag = tag.num;
+	memcpy((void *)de + t64_entry_need(le16_to_cpu(de->namelen)) -
+	    sizeof(tag), &tag, sizeof(tag));
+	return 0;
+}
+
+/* The name of @inode goes from its directory */
+static int t64_txn_remove_name(struct inode *dir, const struct t64_slot *slot,
+    const struct inode *inode)
 {
 	void *page = t64_txn_file_page(dir, slot->page);
 	const struct t64_dirent *de;
-	struct t64_stat *st;
-	int err;
 
 	if (IS_ERR_OR_NULL(page))
 		return page ? PTR_ERR(page) : -EUCLEAN;
 	de = page + slot->off;
 	if (de->tag != cpu_to_le32((u32)inode->i_ino))
 		return -EUCLEAN;
-	err = t64_remove_entry(page, slot->off);
-	if (!err)
-		err = t64_txn_dir_stat(dir, links, now);
-	if (err)
-		return err;
-	st = t64_txn_stat(inode);
+	return t64_remove_entry(page, slot->off);
+}
+
+/* @inode has @nlink links now. Without one it is deleted. */
+static int t64_txn_nlink(struct inode *inode, u32 nlink, struct timespec64 now)
+{
+	struct t64_stat *st = t64_txn_stat(inode);
+
 	if (IS_ERR(st))
 		return PTR_ERR(st);
 	st->nlink = cpu_to_le32(nlink);
@@ -696,7 +715,6 @@ static int t64_link(struct dentry *old, struct inode *dir,
 	struct super_block *sb = dir->i_sb;
 	struct timespec64 now;
 	struct t64_slot slot;
-	struct t64_stat *st;
 	int err;
 
 	/* All filesets of a domain have the same super block */
@@ -709,14 +727,12 @@ static int t64_link(struct dentry *old, struct inode *dir,
 		return err;
 	now = current_time(dir);
 	err = t64_txn_name(dir, &slot, &dentry->d_name, inode, 0, now);
-	st = err ? ERR_PTR(err) : t64_txn_stat(inode);
-	if (IS_ERR(st)) {
+	if (!err)
+		err = t64_txn_nlink(inode, inode->i_nlink + 1, now);
+	if (err) {
 		t64_txn_abort(sb);
-		return PTR_ERR(st);
+		return err;
 	}
-	st->nlink = cpu_to_le32(inode->i_nlink + 1);
-	st->ctime = cpu_to_le32(now.tv_sec);
-	st->uctime = cpu_to_le32(now.tv_nsec);
 	t64_dir_changed(dir, 0, now);
 	inode_set_ctime_to_ts(inode, now);
 	inc_nlink(inode);
@@ -730,22 +746,31 @@ static int t64_link(struct dentry *old, struct inode *dir,
 /* The end of names                                                   */
 /* ------------------------------------------------------------------ */
 
+/* Can a name of this file go? *nlink is how many it has then. */
+static int t64_can_unname(struct inode *inode, u32 *nlink)
+{
+	if (!inode->i_nlink)
+		return -EUCLEAN;
+	*nlink = S_ISDIR(inode->i_mode) ? 0 : inode->i_nlink - 1;
+	return *nlink ? 0 : t64_can_delete(inode);
+}
+
 static int t64_remove(struct inode *dir, struct dentry *dentry)
 {
 	struct inode *inode = d_inode(dentry);
 	const bool is_dir = S_ISDIR(inode->i_mode);
-	const u32 nlink = is_dir ? 0 : inode->i_nlink - 1;
 	const int links = is_dir ? -1 : 0;
 	struct super_block *sb = dir->i_sb;
 	struct timespec64 now;
 	struct t64_slot slot;
+	u32 nlink;
 	int err;
 
 	err = t64_can_change_dir(dir);
-	if (!err && (!inode->i_nlink || (is_dir && dir->i_nlink < 3)))
+	if (!err && is_dir && dir->i_nlink < 3)
 		err = -EUCLEAN;
-	if (!err && !nlink)
-		err = t64_can_delete(inode);
+	if (!err)
+		err = t64_can_unname(inode, &nlink);
 	if (!err)
 		err = t64_find_entry(dir, &dentry->d_name, &slot);
 	if (!err)
@@ -753,7 +778,11 @@ static int t64_remove(struct inode *dir, struct dentry *dentry)
 	if (err)
 		return err;
 	now = current_time(dir);
-	err = t64_txn_unname(dir, &slot, inode, nlink, links, now);
+	err = t64_txn_remove_name(dir, &slot, inode);
+	if (!err)
+		err = t64_txn_dir_stat(dir, links, now);
+	if (!err)
+		err = t64_txn_nlink(inode, nlink, now);
 	if (err) {
 		t64_txn_abort(sb);
 		return err;
@@ -764,14 +793,189 @@ static int t64_remove(struct inode *dir, struct dentry *dentry)
 	return IS_DIRSYNC(dir) ? t64_jnl_sync(sb) : 0;
 }
 
-static int t64_rmdir(struct inode *dir, struct dentry *dentry)
+static int t64_dir_is_empty(struct inode *dir)
 {
 	struct t64_slot slot;
-	int err = t64_find_entry(d_inode(dentry), NULL, &slot);
+	int err = t64_find_entry(dir, NULL, &slot);
 
-	if (err != -ENOENT)
-		return err ? err : -ENOTEMPTY;
-	return t64_remove(dir, dentry);
+	return err == -ENOENT ? 0 : err ? err : -ENOTEMPTY;
+}
+
+static int t64_rmdir(struct inode *dir, struct dentry *dentry)
+{
+	int err = t64_dir_is_empty(d_inode(dentry));
+
+	return err ? err : t64_remove(dir, dentry);
+}
+
+/* ------------------------------------------------------------------ */
+/* Other names                                                        */
+/* ------------------------------------------------------------------ */
+
+/* One of the two files in a rename: where its name is, and its new directory */
+struct t64_moved {
+	struct inode *dir, *inode;
+	struct t64_slot slot;
+	struct inode *to;
+	struct t64_slot parent;		/* its entry "..", if that changes */
+	bool new_parent;
+};
+
+static int t64_find_moved(struct t64_moved *m, const struct qstr *name)
+{
+	int err = t64_find_entry(m->dir, name, &m->slot);
+
+	m->new_parent = S_ISDIR(m->inode->i_mode) && m->dir != m->to;
+	if (!err && m->new_parent)
+		err = t64_can_change_dir(m->inode);
+	if (!err && m->new_parent)
+		err = t64_find_entry(m->inode, &(struct qstr)QSTR_INIT("..", 2),
+		    &m->parent);
+	return err == -ENOENT ? -EUCLEAN : err;
+}
+
+/* The file knows its directory */
+static int t64_txn_moved(const struct t64_moved *m, struct timespec64 now)
+{
+	struct t64_stat *st = t64_txn_stat(m->inode);
+
+	if (IS_ERR(st))
+		return PTR_ERR(st);
+	st->ctime = cpu_to_le32(now.tv_sec);
+	st->uctime = cpu_to_le32(now.tv_nsec);
+	st->dir_tag = t64_tag_of(m->to);
+	return m->new_parent ? t64_txn_replace(m->inode, &m->parent, m->dir,
+	    m->to) : 0;
+}
+
+/* Two files get the name of each other */
+static int t64_exchange(struct t64_moved *a, struct t64_moved *b)
+{
+	const int links = S_ISDIR(b->inode->i_mode) - S_ISDIR(a->inode->i_mode);
+	struct super_block *sb = a->dir->i_sb;
+	const bool same = a->dir == b->dir;
+	struct timespec64 now;
+	int err;
+
+	err = t64_txn_begin(sb, RENAME_CHANGES);
+	if (err)
+		return err;
+	now = current_time(a->dir);
+	err = t64_txn_replace(a->dir, &a->slot, a->inode, b->inode);
+	if (!err)
+		err = t64_txn_replace(b->dir, &b->slot, b->inode, a->inode);
+	if (!err)
+		err = t64_txn_moved(a, now);
+	if (!err)
+		err = t64_txn_moved(b, now);
+	if (!err)
+		err = t64_txn_dir_stat(a->dir, same ? 0 : links, now);
+	if (!err && !same)
+		err = t64_txn_dir_stat(b->dir, -links, now);
+	if (err) {
+		t64_txn_abort(sb);
+		return err;
+	}
+	t64_dir_changed(a->dir, same ? 0 : links, now);
+	if (!same)
+		t64_dir_changed(b->dir, -links, now);
+	inode_set_ctime_to_ts(a->inode, now);
+	inode_set_ctime_to_ts(b->inode, now);
+	t64_txn_commit(sb);
+	return 0;
+}
+
+/* @m gets the name @name at @slot, which was that of @old if there is one */
+static int t64_move(struct t64_moved *m, const struct qstr *name,
+    const struct t64_slot *slot, struct inode *old)
+{
+	const bool is_dir = S_ISDIR(m->inode->i_mode), same = m->dir == m->to;
+	struct super_block *sb = m->dir->i_sb;
+	int links = is_dir && !same;
+	struct timespec64 now;
+	u32 nlink = 0;
+	int err = 0;
+
+	if (old) {
+		if (S_ISDIR(old->i_mode)) {
+			links--;
+			err = t64_dir_is_empty(old);
+		}
+		if (!err)
+			err = t64_can_unname(old, &nlink);
+	}
+	if (!err)
+		err = t64_txn_begin(sb, RENAME_CHANGES);
+	if (err)
+		return err;
+	now = current_time(m->dir);
+	/* The new name first: without the old one the free entries are others */
+	if (old) {
+		err = t64_txn_replace(m->to, slot, old, m->inode);
+		if (!err)
+			err = t64_txn_dir_stat(m->to, links, now);
+		if (!err)
+			err = t64_txn_nlink(old, nlink, now);
+	} else {
+		err = t64_txn_name(m->to, slot, name, m->inode, links, now);
+	}
+	if (!err)
+		err = t64_txn_remove_name(m->dir, &m->slot, m->inode);
+	if (!err && !same)
+		err = t64_txn_dir_stat(m->dir, is_dir ? -1 : 0, now);
+	if (!err)
+		err = t64_txn_moved(m, now);
+	if (err) {
+		t64_txn_abort(sb);
+		return err;
+	}
+	t64_dir_changed(m->to, links, now);
+	if (!same)
+		t64_dir_changed(m->dir, is_dir ? -1 : 0, now);
+	inode_set_ctime_to_ts(m->inode, now);
+	if (old)
+		t64_unnamed(old, nlink, now);
+	t64_txn_commit(sb);
+	return 0;
+}
+
+static int t64_rename(advfs_idmap_t *idmap, struct inode *old_dir,
+    struct dentry *old_dentry, struct inode *new_dir,
+    struct dentry *new_dentry, unsigned int flags)
+{
+	struct inode *old = d_inode(new_dentry);
+	struct t64_moved a = { .dir = old_dir, .to = new_dir,
+	    .inode = d_inode(old_dentry) };
+	struct t64_moved b = { .dir = new_dir, .to = old_dir, .inode = old };
+	struct t64_slot slot;
+	int err;
+
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+		return -EINVAL;
+	if (T64_I(old_dir)->set != T64_I(new_dir)->set)
+		return -EXDEV;
+	/* The fileset has its number, and Tru64 looks for it in the root */
+	if (a.inode->i_ino == T64_I(old_dir)->set->tags_tag ||
+	    (old && old->i_ino == T64_I(old_dir)->set->tags_tag))
+		return -EACCES;
+	err = t64_can_change_dir(old_dir);
+	if (!err)
+		err = t64_can_change_dir(new_dir);
+	if (!err && !old)
+		err = t64_find_slot(new_dir, new_dentry->d_name.len, &slot);
+	if (!err && old && !(flags & RENAME_EXCHANGE))
+		err = t64_find_entry(new_dir, &new_dentry->d_name, &slot);
+	if (!err)
+		err = t64_find_moved(&a, &old_dentry->d_name);
+	if (!err && (flags & RENAME_EXCHANGE))
+		err = t64_find_moved(&b, &new_dentry->d_name);
+	if (err)
+		return err;
+	err = flags & RENAME_EXCHANGE ? t64_exchange(&a, &b) :
+	    t64_move(&a, &new_dentry->d_name, &slot, old);
+	if (!err && (IS_DIRSYNC(old_dir) || IS_DIRSYNC(new_dir)))
+		err = t64_jnl_sync(old_dir->i_sb);
+	return err;
 }
 
 const struct inode_operations t64_rw_dir_iops = {
@@ -782,6 +986,7 @@ const struct inode_operations t64_rw_dir_iops = {
 	.symlink	= t64_symlink,
 	.mkdir		= t64_mkdir,
 	.rmdir		= t64_rmdir,
+	.rename		= t64_rename,
 	.mknod		= t64_mknod,
 	.getattr	= t64_getattr,
 	.setattr	= t64_setattr,
