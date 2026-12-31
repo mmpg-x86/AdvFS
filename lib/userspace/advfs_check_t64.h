@@ -52,6 +52,7 @@ struct t64_ck {
 	const char	*kind[MAX_KINDS];
 	uint32_t	 kindcnt[MAX_KINDS];
 	uint32_t	 nkinds;
+	uint32_t	 nleft_out;	/* indexes that metadump left out */
 };
 
 void advfs_t64_problem(struct t64_ck *ck, enum t64_sev sev, const char *fmt,

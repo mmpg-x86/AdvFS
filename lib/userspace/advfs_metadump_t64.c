@@ -32,6 +32,9 @@
 
 #define TAGS_WRONG_MAX	16U	/* on a page of a tag directory */
 
+#define KB		1024U
+#define PG_KB		(ADVFS_PGSZ / KB)
+
 #define INDEX_HEAD	32U
 #define INDEX_ENTRY	16U
 
@@ -200,6 +203,40 @@ page_read(const struct dump *d, uint32_t vol, uint32_t blk, void *buf)
 	    ADVFS_PGSZ) == 0 ? ADVFS_E_OK : ADVFS_E_IO;
 }
 
+/* Before version 3 the list of the free frags of a group is in these, so the
+ * other pages of such groups go to the list as well */
+static void
+list_free(struct dump *d, const advfs_t64_bf_t *bf)
+{
+	const advfs_run_t *r = NULL;
+	const advfs_volume_t *v;
+	advfs_t64_frag_hdr_t *h;
+	uint8_t page[ADVFS_PGSZ];
+	uint32_t p, blk;
+	bool old = false;
+
+	h = (void *)page;
+	for (p = 0; p < bf->pages && !d->nomem; p++) {
+		if (r == NULL || p - r->page >= r->cnt)
+			r = advfs_map_run(bf->map, p);
+		if (p % ADVFS_T64_FRAG_GRP_PGS == 0)
+			old = false;
+		if (r == NULL)
+			return;
+		v = advfs_dom_vol(d->dom, r->vd);
+		if (!has_blk(r->blk) || v == NULL)
+			continue;
+		blk = r->blk + (p - r->page) * ADVFS_T64_PG_BLKS;
+		if (p % ADVFS_T64_FRAG_GRP_PGS == 0)
+			old = page_read(d, (uint32_t)(v - d->dom->vol), blk,
+			    page) == ADVFS_E_OK && ADVFS_R32(h->self) == p &&
+			    h->version == 0;
+		else if (old)
+			list_page(d, bf->use, (uint32_t)(v - d->dom->vol), blk,
+			    p, 0);
+	}
+}
+
 /* Whether a link has its target in one page, with zeros behind it.  The type
  * can be damaged, and then this is the content of a file; but most have lines
  * or other modes. */
@@ -242,11 +279,10 @@ bitfile(void *arg, const advfs_t64_bf_t *bf)
 		/* Only the headers of its groups.  The rest is of files. */
 		mark(d, d->data, bf->map, ADVFS_T64_FRAG_GRP_PGS);
 		list(d, bf, ADVFS_T64_FRAG_GRP_PGS);
+		list_free(d, bf);
 		break;
 	case ADVFS_T64_USE_INDEX:
-		/* It has hashes of the names, which are others now */
-		if (!d->scramble)
-			list(d, bf, 1);
+		list(d, bf, 1);
 		break;
 	case ADVFS_T64_USE_LINK:
 		if (bf->map->nblks == 0)
@@ -319,6 +355,30 @@ dir_page(const struct dump *d, uint8_t *pg)
 	return any;
 }
 
+/* Keep only the first bytes of the free frags of a page, from KB i on: the next
+ * one, its own number and its size.  False if there are none. */
+static bool
+free_page(uint8_t *pg, uint32_t page, uint32_t i)
+{
+	uint32_t k, w[3], first = page * PG_KB;
+	bool any = false;
+
+	for (; i < PG_KB; i++) {
+		memcpy(w, pg + i * KB, sizeof(w));
+		k = ADVFS_R32(w[0]);
+		if (ADVFS_R32(w[1]) != first + i || w[2] == 0 ||
+		    ADVFS_R32(w[2]) > ADVFS_T64_FRAG_MAX || (k != UINT32_MAX &&
+		    k / ADVFS_T64_FRAG_GRP_KB !=
+		    first / ADVFS_T64_FRAG_GRP_KB))
+			memset(w, 0, sizeof(w));
+		else
+			any = true;
+		memset(pg + i * KB, 0, KB);
+		memcpy(pg + i * KB, w, sizeof(w));
+	}
+	return any;
+}
+
 /* The header of a group of frags, and nothing of the frags */
 static bool
 frag_page(uint8_t *pg, uint32_t page)
@@ -337,7 +397,11 @@ frag_page(uint8_t *pg, uint32_t page)
 		    slot != ADVFS_T64_FRAG_NULL))
 			h->freeList[i] = 0;
 	}
-	memset(pg + sizeof(*h), 0, ADVFS_PGSZ - sizeof(*h));
+	memset(pg + sizeof(*h), 0, KB - sizeof(*h));
+	if (h->version == 0)
+		(void)free_page(pg, page, 1);
+	else
+		memset(pg + KB, 0, ADVFS_PGSZ - KB);
 	return true;
 }
 
@@ -378,8 +442,6 @@ index_page(const struct dump *d, uint8_t *pg)
 	uint64_t n, key, last = 0;
 	uint32_t i;
 
-	if (d->scramble)
-		return false;
 	memcpy(&n, pg, sizeof(n));
 	n = ADVFS_R64(n);
 	if (n > (ADVFS_PGSZ - INDEX_HEAD) / INDEX_ENTRY)
@@ -391,6 +453,14 @@ index_page(const struct dump *d, uint8_t *pg)
 			return false;
 	}
 	i = INDEX_HEAD + (uint32_t)n * INDEX_ENTRY;
+	if (d->scramble) {
+		/* A page that is wrong becomes zeros instead, so that
+		 * fsck_advfs can tell these from damage */
+		memset(pg, 0, ADVFS_PGSZ);
+		memcpy(pg + INDEX_HEAD, ADVFS_T64_IDX_LEFT_OUT,
+		    sizeof(ADVFS_T64_IDX_LEFT_OUT));
+		return true;
+	}
 	memset(pg + i, 0, ADVFS_PGSZ - i);
 	return true;
 }
@@ -788,7 +858,14 @@ write_vol(struct dump *d, uint32_t vol, const char *out)
 			d->nbad++;
 			continue;
 		}
-		if (any_marked(d, d->data, vol, m->blk) ||
+		/* The other frags on the page are of files, so it is no
+		 * loss to leave it out */
+		if (m->use == ADVFS_T64_USE_FRAGS &&
+		    m->page % ADVFS_T64_FRAG_GRP_PGS != 0) {
+			if (any_marked(d, d->done, vol, m->blk) ||
+			    !free_page(page, m->page, 0))
+				continue;
+		} else if (any_marked(d, d->data, vol, m->blk) ||
 		    any_marked(d, d->done, vol, m->blk) ||
 		    !page_clean(d, m, page)) {
 			d->nleft++;

@@ -1004,6 +1004,10 @@ advfs_t64_check(advfs_dom_t *dom, FILE *out, bool verbose,
 		tables_check(&ck);
 	if (res->nomem)
 		fprintf(stderr, "not enough memory\n");
+	if (ck.nleft_out > 0)
+		fprintf(out, "This is a copy of advfsdb metadump without the "
+		    "indexes of %u directories, so these were not checked.\n",
+		    ck.nleft_out);
 	tables_free(&ck, ck.rbmt);
 	tables_free(&ck, ck.bmt);
 	advfs_t64_close(&ck.t);

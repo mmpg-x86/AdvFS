@@ -782,8 +782,10 @@ Without `-n`:
 
 - Names are scrambled as [above](#names), also the names of filesets and those
   in property lists.  Values are zeros.
-- The indexes of directories (version 4) are zeros, because they have hashes of
-  names.  HP's `fixfdmn` reports the indexes of such an image.
+- The indexes of directories (version 4) are left out, because they have hashes
+  of names.  Their pages say so, and `fsck_advfs` does not check them then.  HP's
+  `fixfdmn` reports the indexes of such an image.  An index page that is damaged
+  becomes zeros, and `fsck_advfs` reports the index if a tree begins there.
 
 With `-n`, names and indexes are as they are on the volume.  Pages of metadata
 are copied whole, so unused parts of them, such as deleted names, are copied
@@ -818,8 +820,8 @@ It also exits with 1 if the log cannot be used, with the messages of
 [`fsck_advfs -S`](fsck_advfs.md#volumes-of-tru64-unix).  The image lacks what
 is only in the log, unless `-l` is used.
 
-Frag groups of the versions before 3 lose their lists of free frags, because
-these are in the frags.
+In frag groups of the versions before 3, the list of the free frags is in these.
+Of such a frag, the image has the 12 bytes for that list and nothing else.
 
 Problems that are found while the domain is read are printed first, with the
 same messages as [`fsck_advfs -S`](fsck_advfs.md#volumes-of-tru64-unix).  The
