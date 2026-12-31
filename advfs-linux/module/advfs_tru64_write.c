@@ -175,6 +175,10 @@ static ssize_t t64_writeback_range(struct iomap_writepage_ctx *wpc,
 	u32 cuts = READ_ONCE(T64_I(wpc->inode)->cuts);
 	int err;
 
+	/* iomap drops the dirty pages then */
+	if (t64_is_shutdown(wpc->inode->i_sb))
+		return -EIO;
+
 	/* The file can have been cut off here, and have other blocks now. Not
 	 * for this folio, which is locked. */
 	if (iomap->type != IOMAP_MAPPED || offset < iomap->offset ||
@@ -241,6 +245,8 @@ ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	loff_t size;
 	ssize_t ret;
 
+	if (t64_is_shutdown(inode->i_sb))
+		return -EIO;
 	if (!t64_can_overwrite(T64_I(inode)))
 		return -EOPNOTSUPP;
 	inode_lock(inode);
@@ -282,22 +288,33 @@ static bool t64_not_stored(struct inode *inode)
 int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
+	struct super_block *sb = inode->i_sb;
+	const bool rdonly = sb_rdonly(sb);
 	int err, ret;
+	bool again;
 
-	if (!T64_SB(inode->i_sb)->jnl)
+	if (t64_is_shutdown(sb))
+		return -EIO;
+	if (!T64_SB(sb)->jnl)
 		return 0;
 	ret = file_write_and_wait_range(file, start, end);
 	if (ret)
 		return ret;
-	/* See advfs_fsync(). The inode is clean after an error, too. */
-	if (!sb_rdonly(inode->i_sb) && t64_not_stored(inode))
+	/* See advfs_fsync(). The inode is clean after an error, too. A frozen
+	 * file system has no dirty inodes, so this must wait then. */
+	again = !rdonly && t64_not_stored(inode);
+	if (again) {
+		sb_start_intwrite(sb);
 		mark_inode_dirty_sync(inode);
+	}
 	ret = sync_inode_metadata(inode, 1);
-	err = t64_jnl_sync(inode->i_sb);
+	if (again)
+		sb_end_intwrite(sb);
+	err = t64_jnl_sync(sb);
 	ret = ret ? ret : err;
-	/* It waits for a mount that writes. The flag can be newer than the
-	 * look at it above: then nothing was stored either. */
-	if (!ret && sb_rdonly(inode->i_sb) && t64_not_stored(inode))
+	/* It waits for a mount that writes. A remount can have been going on,
+	 * from or to read-only: then nothing was stored either. */
+	if (!ret && (rdonly || sb_rdonly(sb)) && t64_not_stored(inode))
 		ret = -EIO;
 	/* The inode can have been written before, with an error */
 	err = file_check_and_advance_wb_err(file);
@@ -327,6 +344,8 @@ static const struct vm_operations_struct t64_file_vm_ops = {
 
 static int t64_file_mmap(struct file *file, struct vm_area_struct *vma)
 {
+	if (t64_is_shutdown(file_inode(file)->i_sb))
+		return -EIO;
 	if (!t64_can_overwrite(T64_I(file_inode(file)))) {
 		if ((vma->vm_flags & VM_SHARED) &&
 		    (vma->vm_flags & VM_MAYWRITE))
@@ -340,13 +359,15 @@ static int t64_file_mmap(struct file *file, struct vm_area_struct *vma)
 
 const struct file_operations t64_rw_file_fops = {
 	.llseek		= t64_llseek,
-	.read_iter	= generic_file_read_iter,
+	.read_iter	= t64_read_iter,
 	.write_iter	= t64_write_iter,
 	.mmap		= t64_file_mmap,
 	.fsync		= t64_fsync,
-	.splice_read	= filemap_splice_read,
+	.splice_read	= t64_splice_read,
 	.splice_write	= iter_file_splice_write,
 	.setlease	= generic_setlease,
+	.unlocked_ioctl	= t64_ioctl,
+	.compat_ioctl	= t64_ioctl,
 };
 
 /* The property list can have an ACL, which has a copy of the mode */
@@ -412,6 +433,8 @@ int t64_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	bool resize = false;
 	int err;
 
+	if (t64_is_shutdown(inode->i_sb))
+		return -EIO;
 	err = setattr_prepare(idmap, dentry, attr);
 	if (err)
 		return err;
@@ -460,6 +483,8 @@ static int t64_store_inode(struct inode *inode)
 
 	if (!T64_SB(sb)->jnl)
 		return -EROFS;
+	if (t64_is_shutdown(sb))
+		return -EIO;
 	/* The volume is marked as unmounted then. What could not be stored
 	 * before that waits for a mount that writes. */
 	if (sb_rdonly(sb))
@@ -530,6 +555,8 @@ int t64_write_inode(struct inode *inode, struct writeback_control *wbc)
 
 int t64_sync_fs(struct super_block *sb, int wait)
 {
+	if (t64_is_shutdown(sb))
+		return -EIO;
 	return wait && T64_SB(sb)->jnl ? t64_jnl_sync(sb) : 0;
 }
 

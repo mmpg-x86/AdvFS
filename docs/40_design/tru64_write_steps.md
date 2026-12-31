@@ -358,6 +358,11 @@ A truncate inside the fragment needs a free page too. So it can fail with
 A truncate to the start of that page or in front of it, and deleting the file,
 give the fragment back in one transaction without a new page.
 
+If the list of free fragments in a group is not right, the module takes nothing
+back into it. A file with a fragment there cannot change its last page or get
+longer. If it is deleted, it stays on the delete list with its blocks. Tru64
+goes on in that case and leaves the fragment lost.
+
 So the data in the frag file are never written. Only the headers of its groups
 change, through the log. This matters because a header is in one 8 KB page with
 data of other files. A free fragment keeps what it had.
@@ -375,6 +380,24 @@ back. By HP's source, Tru64 does so too when it finishes the delete
 [`bs_delete.c`](../../advfs-bsd/legacy-msfs/dist/bs/bs_delete.c)). If that
 function fails, Tru64 frees only the blocks and mcells, and the fragment stays
 in use without a file. This has not been run with Tru64's code.
+
+## Shutting down
+
+A shut down volume is left as after a power failure. This happens in two cases:
+
+- the ioctl `ADVFS_IOC_GOINGDOWN`, on a file or directory of the volume. It
+  needs `CAP_SYS_ADMIN`,
+- the block layer says that a device went away.
+
+| Mode of the ioctl | What happens first |
+|---|---|
+| `ADVFS_GOING_DEFAULT` | The first volume is frozen, and thawed after the shutdown |
+| `ADVFS_GOING_LOGFLUSH` | The file data are written, and the log is synced |
+| `ADVFS_GOING_NOLOGFLUSH` | Nothing |
+
+After that nothing is written. Reads and changes get `EIO`, and dirty pages are
+dropped. A record of the log that has begun is finished. This lasts until the
+next mount, which replays the log.
 
 ## Lock order
 

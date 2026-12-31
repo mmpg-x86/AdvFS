@@ -634,6 +634,8 @@ int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	u32 page = pos >> ADVFS_PGSHIFT;
 	u32 vd, blk, count, frag_kb = t64_frag_size(ti);
 
+	if (t64_is_shutdown(sb))
+		return -EIO;
 	if (pos >= sb->s_maxbytes)
 		return -EFBIG;
 	if (frag_kb && page == ti->frag_page &&
@@ -928,6 +930,8 @@ static int t64_pl_next(struct t64_pl *pl)
 	const u8 *rec;
 	int err;
 
+	if (t64_is_shutdown(pl->sb))
+		return -EIO;
 	do {
 		rec = t64_pl_rec(pl, T64_BSR_PROPLIST_HEAD, head, &len);
 		if (IS_ERR(rec))
@@ -1043,12 +1047,80 @@ ssize_t t64_listxattr(struct dentry *dentry, char *buffer, size_t size)
 	return err == -ENODATA ? used : err;
 }
 
+ssize_t t64_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	if (t64_is_shutdown(file_inode(iocb->ki_filp)->i_sb))
+		return -EIO;
+	return generic_file_read_iter(iocb, to);
+}
+
+ssize_t t64_splice_read(struct file *in, loff_t *ppos,
+    struct pipe_inode_info *pipe, size_t len, unsigned int flags)
+{
+	if (t64_is_shutdown(file_inode(in)->i_sb))
+		return -EIO;
+	return filemap_splice_read(in, ppos, pipe, len, flags);
+}
+
+/* Stop all changes, as if the power had failed. Also called when the device goes
+ * away. See advfs_shutdown(). */
+static void t64_shutdown(struct super_block *sb)
+{
+	t64_jnl_shutdown(sb);
+	if (!xchg(&T64_SB(sb)->shutdown, true)) {
+		advfs_info(sb, "shut down, unmount it\n");
+		advfs_report_error(sb, -ESHUTDOWN);
+	}
+}
+
+/* See advfs_ioctl_goingdown() */
+static long t64_ioctl_goingdown(struct super_block *sb, u32 __user *arg)
+{
+	u32 mode;
+	int err;
+
+	if (get_user(mode, arg))
+		return -EFAULT;
+	switch (mode) {
+	case ADVFS_GOING_DEFAULT:
+		err = bdev_freeze(sb->s_bdev);
+		if (err)
+			return err;
+		t64_shutdown(sb);
+		return bdev_thaw(sb->s_bdev);
+	case ADVFS_GOING_LOGFLUSH:
+		down_read(&sb->s_umount);
+		sync_inodes_sb(sb);
+		up_read(&sb->s_umount);
+		if (T64_SB(sb)->jnl)
+			t64_jnl_sync(sb);
+		fallthrough;
+	case ADVFS_GOING_NOLOGFLUSH:
+		t64_shutdown(sb);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+long t64_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	if (cmd != ADVFS_IOC_GOINGDOWN)
+		return -ENOTTY;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	return t64_ioctl_goingdown(file_inode(file)->i_sb,
+	    (u32 __user *)arg);
+}
+
 static const struct file_operations t64_file_fops = {
 	.llseek		= t64_llseek,
-	.read_iter	= generic_file_read_iter,
+	.read_iter	= t64_read_iter,
 	.mmap		= generic_file_readonly_mmap,
-	.splice_read	= filemap_splice_read,
+	.splice_read	= t64_splice_read,
 	.setlease	= generic_setlease,
+	.unlocked_ioctl	= t64_ioctl,
+	.compat_ioctl	= t64_ioctl,
 };
 
 static const struct inode_operations t64_file_iops = {
@@ -1143,6 +1215,8 @@ static int t64_iterate(struct file *file, struct dir_context *ctx)
 	void *buf;
 	int err = 0;
 
+	if (t64_is_shutdown(dir->i_sb))
+		return -EIO;
 	if (ctx->pos < 0 || ctx->pos & 3)
 		return -EINVAL;
 	buf = kvmalloc(ADVFS_PGSZ, GFP_KERNEL);
@@ -1190,6 +1264,8 @@ struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
 	void *buf;
 	int err = 0;
 
+	if (t64_is_shutdown(dir->i_sb))
+		return ERR_PTR(-EIO);
 	if (dentry->d_name.len > NAME_MAX)
 		return ERR_PTR(-ENAMETOOLONG);
 	buf = kvmalloc(ADVFS_PGSZ, GFP_KERNEL);
@@ -1234,6 +1310,8 @@ static const struct file_operations t64_dir_fops = {
 	.iterate_shared	= t64_iterate,
 	.fsync		= t64_fsync,
 	.setlease	= generic_setlease,
+	.unlocked_ioctl	= t64_ioctl,
+	.compat_ioctl	= t64_ioctl,
 };
 
 static const struct inode_operations t64_dir_iops = {
@@ -1627,6 +1705,7 @@ static const struct super_operations t64_sops = {
 	.freeze_fs	= t64_freeze_fs,
 	.statfs		= t64_statfs,
 	.show_options	= t64_show_options,
+	.shutdown	= t64_shutdown,
 };
 
 bool advfs_tru64_sb(struct super_block *sb)

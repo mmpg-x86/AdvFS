@@ -405,6 +405,7 @@ struct t64_sb {
 	bool norecovery;
 	bool experimental;
 	bool replayed;
+	bool shutdown;			/* until the next mount */
 	bool bad_sets;			/* damaged, or being deleted */
 	u32 version;
 	u32 set_count;
@@ -442,6 +443,11 @@ struct t64_inode {
 static inline struct t64_sb *T64_SB(struct super_block *sb)
 {
 	return sb->s_fs_info;
+}
+
+static inline bool t64_is_shutdown(struct super_block *sb)
+{
+	return READ_ONCE(T64_SB(sb)->shutdown);
 }
 
 static inline struct t64_inode *T64_I(struct inode *inode)
@@ -506,6 +512,10 @@ extern const struct iomap_write_ops t64_write_ops;
 int t64_read_folio(struct file *file, struct folio *folio);
 void t64_readahead(struct readahead_control *rac);
 loff_t t64_llseek(struct file *file, loff_t offset, int whence);
+ssize_t t64_read_iter(struct kiocb *iocb, struct iov_iter *to);
+ssize_t t64_splice_read(struct file *in, loff_t *ppos,
+    struct pipe_inode_info *pipe, size_t len, unsigned int flags);
+long t64_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
 
 struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags);
@@ -621,6 +631,7 @@ int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end);
 int t64_jnl_stop(struct super_block *sb, bool write);
 int t64_jnl_sync(struct super_block *sb);
 int t64_jnl_clean(struct super_block *sb);
+void t64_jnl_shutdown(struct super_block *sb);
 int t64_txn_begin(struct super_block *sb, u32 most);
 void *t64_txn_page(struct super_block *sb, struct t64_vol *vol, u32 blk,
     const advfs_tag_t *set_tag, const advfs_tag_t *tag, u32 page);
