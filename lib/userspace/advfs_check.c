@@ -6625,7 +6625,8 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 	if (ck.maybe_behind && o.fix_all)
 		res->fatal = true;
 	/* Nothing is written in these cases */
-	if (!res->fatal && res->nio == 0 && !res->unstable)
+	if (!res->fatal && res->nio == 0 && !res->unstable &&
+	    advfs_dom_nio(dom) == 0)
 		cuts_print(&ck);
 	free(ck.cut);
 	while (ck.nfailed > 0)
