@@ -2,7 +2,10 @@
 
 **Audience:** developers of the port.
 **Source:** [`tools/advfs-replay/main.c`](../../tools/advfs-replay/main.c),
-[`lib/userspace/advfs_jrnl.c`](../../lib/userspace/advfs_jrnl.c).
+[`lib/userspace/advfs_jrnl.c`](../../lib/userspace/advfs_jrnl.c); for volumes
+made by Tru64 UNIX [`tools/advfs-replay/t64.c`](../../tools/advfs-replay/t64.c)
+and
+[`lib/userspace/advfs_t64_replay.c`](../../lib/userspace/advfs_t64_replay.c).
 
 ---
 
@@ -17,7 +20,14 @@ advfs-replay [-V volume]... <volume> replay [--dry-run] [--to-lsn n]
 rules of the kernel module.  `fsck_advfs -p` replays the journal too, so this
 tool is for looking at the journal, or for replaying and nothing else.
 
+It also shows the log of [volumes made by Tru64 UNIX](#volumes-made-by-tru64-unix),
+but it never writes to them.  What this page says about the journal, its replay
+and its errors is about volumes of `mkfs_advfs` without `-T`.  A volume of
+`mkfs_advfs -T` has the layout of Tru64 UNIX and is handled like one of Tru64.
+
 ## Commands and options
+
+For volumes made by Tru64 UNIX see [their section](#volumes-made-by-tru64-unix).
 
 | Command | What it does |
 |---------|--------------|
@@ -69,6 +79,8 @@ transaction that has to be replayed ends at `n`, it says
 
 ## The journal is emptied
 
+This is about volumes of `mkfs_advfs` without `-T`.
+
 `replay`, `fsck_advfs -p` and `fsck_advfs -y` empty the journal after they
 have written a replay or a repair, also when `-p` writes only the replayed
 journal.  This way a later recovery cannot replay the old records over what is
@@ -102,6 +114,8 @@ exits with 1.  `fsck_advfs` says `the changes are written, but the old records
 of the journal cannot be cleared` and exits with 8.
 
 ## Deleted files
+
+This is about volumes of `mkfs_advfs` without `-T`.
 
 A file that was deleted while it was in use has link count 0 and no directory
 in its attributes.  The Linux module looks for such files only when it replays
@@ -153,6 +167,8 @@ tag, the files stay until a later `-p` or `-y` frees them.
 
 ## Where the journal ends
 
+This is about volumes of `mkfs_advfs` without `-T`.
+
 A crash can leave pages of the journal unwritten.  Behind the last checkpoint,
 the journal ends in front of the first missing page, and what comes after it is
 dropped.  A crash leaves such a gap only near the end.  If the missing page is
@@ -181,6 +197,8 @@ A commit record can have more words than the tools know.  It is used like any
 other, and the further words are ignored.
 
 ## Which records are of the last mount
+
+This is about volumes of `mkfs_advfs` without `-T`.
 
 Older kernel modules start every mount in page 0 and leave the records of
 earlier mounts in the pages behind.  Each page from page 0 on has the next LSN.
@@ -233,6 +251,8 @@ includes these pages.
 
 ## Examples
 
+These are volumes of `mkfs_advfs` without `-T`.
+
 A volume that was not unmounted:
 
 ```
@@ -277,16 +297,201 @@ A volume of [format version 5](README.md#format-version-5) or newer is refused
 by every command, and nothing is changed.  So is a damaged one that can be of
 version 5.  The exit status is 1.
 
+## Volumes made by Tru64 UNIX
+
+`scan`, `dump`, `verify` and `replay --dry-run` take volumes of the on-disk
+versions 2, 3 and 4.  Nothing is ever written to them.  `replay` without
+`--dry-run` refuses them and exits with 1:
+
+```
+$ advfs-replay v4-dirtylog.img replay
+v4-dirtylog.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb metadump" can read it.  Nothing was changed
+advfs-replay: "replay --dry-run" shows what is only in its log
+```
+
+This is so with `--to-lsn` too.  `replay --dry-run --to-lsn n` says
+`--to-lsn is not for volumes made by Tru64 UNIX` and exits with 2.  Give the
+other volumes of the domain with `-V`.  Volumes of Tru64 UNIX and others cannot
+be given together.
+
+If a volume of the domain is missing, or other damage is found when the volumes
+are opened, every command says so in a line that starts with `[ERR]` and exits
+with 1:
+
+```
+$ advfs-replay v4-volumes.1.img scan
+[ERR] The domain has 2 volumes, but only 1 were given.
+...
+```
+
+The commands read the log as [`fsck_advfs`](fsck_advfs.md#volumes-of-tru64-unix)
+does and do the recovery in memory.  They show the records of this recovery,
+from where it starts to where the log ends, not all old records that are still
+on the pages.  Support is limited to
+[what was tested](../50_validation/tru64_images.md#what-was-tested).  The
+examples here are from the synthetic images of `make tru64`.
+
+| Command | What it shows |
+|---------|---------------|
+| `scan` | The pages of the log that have something, a count of the pages, where the recovery starts and ends, and the state of the log. |
+| `dump` | The records with the pages that they change, their number, and the state of the log. |
+| `verify` | The damaged pages, the same summary as `scan`, and `verify: OK` or `verify: FAIL`. |
+| `replay --dry-run` | The records as `dump` does, the [changes of a recovery](#the-changes-of-a-recovery), and the last lines of `scan` without the count of pages. |
+
+### The pages
+
+```
+$ advfs-replay v4-dirtylog.img scan
+  page 0     lsn 2          first last
+512 pages, 1 with records, 0 written in part, 0 damaged
+log: a recovery starts on page 0 and ends on page 0, 3 records
+log: the domain was not unmounted, 1 pages are not the same on the disk
+```
+
+A line has the number of the page in the log and the LSN of the page.  Pages
+that never had a record are not listed.  `first` and `last` mark where the
+recovery starts and ends.  They are missing if the log cannot be used.  A line
+can also say:
+
+| Text | Meaning |
+|------|---------|
+| `its last record is not complete` | The last write of the page did not finish.  This record is left out. |
+| `written in part` | The page cannot be used. |
+| `not a page of this log` | Its header or trailer is not that of this log.  It counts as `damaged`. |
+
+In the count, `written in part` includes pages of the first two kinds, and
+`with records` includes those of the first.
+
+### The records
+
+```
+$ advfs-replay v4-dirtylog.img dump
+record lsn 10 page 0 word 92: change 21 level 0 member 0 pass 2 agent 109 mss_common_1
+  BMT of volume 1 page 0: bytes 3144+12
+record lsn 12 page 0 word 126: change 22 level 0 member 0 pass 2 agent 109 mss_common_1
+  BMT of volume 1 page 0: bytes 3436+12
+record lsn 14 page 0 word 160: change 23 level 0 member 0 pass 2 agent 109 mss_common_1
+  BMT of volume 1 page 0: bytes 6064+12
+dump: 3 records
+log: the domain was not unmounted, 1 pages are not the same on the disk
+```
+
+A change can have several parts, which form a tree.  Each part has a record.
+
+| Field | Meaning |
+|-------|---------|
+| `lsn` | The LSN of the record. |
+| `page`, `word` | Where the record is: the page of the log, and the word (4 bytes) in the data of the page. |
+| `change` | The id of the change.  All parts of a change have the same. |
+| `level`, `member` | The place of the part in the tree.  Level 0 is the root.  Level 0 and member 0 is the last part of a change. |
+| `pass` | 2: the changes of the reserved files are done first, then those of all others.  3: changes of the RBMT, which are done before all of these. |
+| `agent` | Who wrote the record: the number, and the name of the Tru64 function. |
+
+If a record has data for more than changing pages, a line says how many bytes
+there are `to undo`, `for the end of the change` and `to do again`.
+
+Each further line is a page that the record changes: the file, the page in the
+file, and the changed bytes as `offset+length` in the page of 8 KiB.  The file
+is one of:
+
+- `RBMT`, `SBM`, `fileset directory`, `log`, `BMT` or `misc file` of a volume,
+- `tag directory of fileset <n>.<seq>`,
+- `tag <n>.<seq> of fileset <n>.<seq>`, with the sequence numbers in
+  hexadecimal.
+
+`an entry without a change` changes nothing.  The Linux module writes such
+entries to fill pages of the log.
+
+### Changes that were not finished
+
+A change without its root has to be taken back.  Tru64 has undo functions for
+this.  The tools do not run them.  They leave out the records that these would
+undo, and mark them `left out`.  This is a log with such a change.  It was made
+for this example with the functions of
+[`test-replay.py`](../../tests/tru64-image/test-replay.py):
+
+```
+record lsn 6 page 0 word 59: change 19 level 1 member 0 pass 2 agent 7 bs_bmt_alloc_mcell_v1, left out
+  9 bytes to undo, 0 for the end of the change, 0 to do again
+  BMT of volume 1 page 0: bytes 5000+4
+```
+
+`scan`, `verify` and `replay --dry-run` then say after the state of the log,
+as `dump` does:
+
+```
+log: 1 changes were not finished, 2 records are left out
+```
+
+If the log cannot be used, no record is marked.
+
+### The changes of a recovery
+
+```
+$ advfs-replay v4-dirtylog.img replay --dry-run
+...
+Changes in the order of a recovery:
+  lsn 10       volume 1 block 48         BMT of volume 1 page 0: bytes 3144+12
+  lsn 12       volume 1 block 48         BMT of volume 1 page 0: bytes 3436+12
+  lsn 14       volume 1 block 48         BMT of volume 1 page 0: bytes 6064+12
+log: a recovery starts on page 0 and ends on page 0, 3 records
+log: the domain was not unmounted, 1 pages are not the same on the disk
+```
+
+A line has the LSN of the record, where the changed page is (the volume, and the
+number of its first block, in blocks of 512 bytes), the file and the bytes.  The
+recovery goes through the log once for each pass, so the LSNs need not go up.
+Not listed are records that are left out, and pages that a later change has
+removed or whose changes are not logged.  Without any change the heading is not
+printed.
+
+The list is not printed if a recovery does not apply the log: for an unmounted
+domain of version 2 or 3, and for an unmounted one of version 4 if it is not
+sure where the log ends.
+
+### The state of the log
+
+The last lines of each command start with `log:`.
+
+| Text | Meaning | Exit status |
+|------|---------|-------------|
+| `nothing to replay, it was never used` or `..., the domain was unmounted` | Tru64 does not look at the log. | 0 |
+| `<n> pages are not the same on the disk` | A recovery would change this many pages.  It starts with `the domain was not unmounted, ` after a crash. | 0 |
+| `the last write is not complete and is left out` | The log is torn, as a crash can leave it. | 0 |
+| `its end is left out, as something before it is damaged or was never written` | The log is damaged: more is missing than the last write. | 1 |
+| `it cannot be used: <why>` | The log is damaged, and nothing of it is applied.  `dump` and `replay --dry-run` still show the records in front of the damaged one, and add `log: which changes were not finished is not known`. | 1 |
+| `no page has a record` | A new log.  It exits with 1 if `, but the domain was not unmounted` follows, or if the pages have something that cannot be read. | 0 or 1 |
+| `the domain was unmounted, but it is not sure where the log ends.  <n> pages are not the same on the disk and are left as they are` | After an unmount all changes are on the disk.  What is left of the log can be older, so it is not applied. | 1, or 0 if `<n>` is 0 |
+
+In version 4 Tru64 also looks at the log after a clean unmount, so it is read
+and applied then too.  In versions 2 and 3 it does not.  The log of an
+unmounted domain of these versions says `nothing to replay`.  If its log is
+damaged, every command also says `log: it is damaged, but not needed: <why>`,
+and `dump` and `replay --dry-run` that it is not known which changes were not
+finished.  Only `verify` fails: the others exit with 0.
+
+`verify` also says `verify: FAIL` and exits with 1 if a page is
+`not a page of this log`, also one that is not needed.  `scan` counts such a
+page as `damaged`, but exits with 0 if no recovery needs the page and nothing
+else is wrong.  Pages that are written
+in part do not make `verify` fail by themselves.
+
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | 0 | Done. |
 | 1 | An error: the volume cannot be opened, there is no usable journal or it cannot be read, `scan` or `verify` found that it cannot be replayed, `scan` found damaged pages in a journal that has to be replayed, `scan` could read nothing in a damaged journal, `verify` found something else, the replay failed, or the old records could not be cleared. |
-| 2 | Wrong usage. |
+| 2 | Wrong usage, or `replay --dry-run --to-lsn` on a volume made by Tru64 UNIX. |
+
+Code 1 is described for volumes of `mkfs_advfs`.  For those of Tru64 UNIX it
+also means that `replay` without `--dry-run` refused them.  For their logs see
+[the state of the log](#the-state-of-the-log).
 
 ## Limits
 
+- Volumes made by Tru64 UNIX are only read.  Their log cannot be replayed to
+  the disk.
 - A mounted device is refused by `replay`.
 - `replay` writes nothing if a read failed, even one that worked later.  It
   then exits with 1.
