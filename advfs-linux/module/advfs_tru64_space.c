@@ -43,6 +43,7 @@
 #define SBM_WORDS	(ADVFS_PGSZ / 4 - 2)	/* after a number, and the XOR */
 #define SBM_BITS	(SBM_WORDS * 32)
 #define BMT_GROW	128U			/* pages */
+#define TAGS_GROW	8U			/* pages, as in Tru64 */
 #define NO_PAGE		((u32)-1)		/* the end of a list of pages */
 #define MAX_X		36			/* what one change can make */
 #define MAX_FILL	8192U			/* pages, less than SBM_BITS */
@@ -77,7 +78,7 @@ static void *t64_txn_rsvd_page(struct super_block *sb, struct t64_vol *vol,
 }
 
 /* Set or clear the bits for some pages. They all must be the other way before. */
-static int t64_sbm_change(struct super_block *sb, struct t64_vol *vol,
+int t64_sbm_change(struct super_block *sb, struct t64_vol *vol,
     u32 start, u32 count, bool set)
 {
 	while (count) {
@@ -167,7 +168,7 @@ static int t64_take(struct super_block *sb, struct t64_vol *vol, u32 goal,
 }
 
 /* Others can take these again */
-static void t64_give(struct t64_vol *vol, u32 start, u32 count)
+void t64_give(struct t64_vol *vol, u32 start, u32 count)
 {
 	mutex_lock(&vol->space_lock);
 	bitmap_clear(vol->used, start, count);
@@ -410,12 +411,9 @@ static struct t64_mcell *t64_take_mcell(struct t64_bmt_page_hdr *h, u32 page,
 	return mc;
 }
 
-/*
- * A new mcell for the file that @like belongs to. t64_txn_begin_cells() has
- * looked if there is one.
- */
-static struct t64_mcell *t64_new_mcell(struct super_block *sb, bool rsvd, u32 vd,
-    const struct t64_mcell *like, struct t64_mcell_at *at)
+/* A new mcell for a file. t64_txn_begin_cells() has looked if there is one. */
+struct t64_mcell *t64_new_mcell(struct super_block *sb, bool rsvd, u32 vd,
+    struct t64_tag tag, struct t64_tag set_tag, struct t64_mcell_at *at)
 {
 	struct t64_rec_hdr *rh;
 	struct t64_mcell *mc;
@@ -458,8 +456,8 @@ static struct t64_mcell *t64_new_mcell(struct super_block *sb, bool rsvd, u32 vd
 		return mc;
 	}
 	memset(mc, 0, sizeof(*mc));
-	mc->tag = like->tag;
-	mc->set_tag = like->set_tag;
+	mc->tag = tag;
+	mc->set_tag = set_tag;
 	rh = (struct t64_rec_hdr *)mc->rec;
 	rh->bcnt = cpu_to_le16(sizeof(*rh));
 	return mc;
@@ -767,7 +765,8 @@ static int t64_txn_insert(struct super_block *sb, bool rsvd,
 	err = PTR_ERR_OR_ZERO(like);
 	if (err)
 		goto out;
-	mc = t64_new_mcell(sb, rsvd, r->at.vd, like, &new->at);
+	mc = t64_new_mcell(sb, rsvd, r->at.vd, like->tag, like->set_tag,
+	    &new->at);
 	err = PTR_ERR_OR_ZERO(mc);
 	if (err)
 		goto out;
@@ -860,7 +859,35 @@ static void t64_map_swap(struct t64_map *map, struct t64_list *new, u32 count)
 /* A larger BMT                                                       */
 /* ------------------------------------------------------------------ */
 
-static int t64_init_bmt(struct t64_vol *vol, u32 blk, u32 page, u32 count)
+/* Are there @cells free mcells for files? Returns 1 or 0, or an error. */
+static int t64_has_cells(struct super_block *sb, u32 cells)
+{
+	struct t64_vol *vol = t64_vol(sb, 1);
+	u32 page, free = 0, vd, blk, count;
+	struct t64_bmt_page_hdr h;
+	bool perm;
+	int err;
+
+	err = t64_free_page(sb, 1, &page);
+	while (!err && free < cells && page != NO_PAGE) {
+		err = -EUCLEAN;
+		if (!t64_map_lookup(&vol->bmt, page, &vd, &blk, &count, &perm))
+			break;
+		err = t64_page_read(vol, blk, 0, &h, sizeof(h));
+		/* A page without any would go round in a circle */
+		if (!err && !h.free_cnt)
+			err = -EUCLEAN;
+		free += le32_to_cpu(h.free_cnt);
+		page = le32_to_cpu(h.next_free_pg);
+	}
+	if (err == -EUCLEAN)
+		advfs_corrupt(sb, "the list of pages with free mcells is damaged\n");
+	return err ? err : free >= cells;
+}
+
+/* The list of pages with free mcells goes on with @next */
+static int t64_init_bmt(struct t64_vol *vol, u32 blk, u32 page, u32 count,
+    u32 next)
 {
 	struct t64_bmt_page_hdr *h = kzalloc(ADVFS_PGSZ, GFP_KERNEL);
 	u32 i, k;
@@ -878,7 +905,7 @@ static int t64_init_bmt(struct t64_vol *vol, u32 blk, u32 page, u32 count)
 	for (k = 0; k < count && !err; k++, page++) {
 		h->next_free_mcid = cpu_to_le32(page << 5);
 		h->next_free_pg = cpu_to_le32(k + 1 < count ? page + 1 :
-		    NO_PAGE);
+		    next);
 		h->id_version = cpu_to_le32(page | T64_LAST_VERSION <<
 		    T64_BMT_VERSION_SHIFT);
 		for (i = 0; i + 1 < T64_MCELLS; i++) {
@@ -894,13 +921,14 @@ static int t64_init_bmt(struct t64_vol *vol, u32 blk, u32 page, u32 count)
 }
 
 /*
- * More pages for the BMT, which has no free mcells any more. The recovery looks
+ * More pages for the BMT, if it has less than @cells free mcells. The recovery looks
  * for its pages with the extents that it finds in the RBMT, and Tru64 does that
  * before it replays the log. So these extents go to their place before there is
  * a record with a change in one of the new pages.
  */
-static int t64_grow_bmt(struct super_block *sb, u32 vd)
+static int t64_grow_bmt(struct super_block *sb, u32 cells)
 {
+	const u32 vd = 1;
 	const struct t64_mcell_at first = { .vd = vd, .mcid = T64_CELL_BMT };
 	struct t64_vol *vol = t64_vol(sb, vd);
 	const struct t64_list *l = vol->bmt.stripe;
@@ -912,8 +940,13 @@ static int t64_grow_bmt(struct super_block *sb, u32 vd)
 	if (err)
 		return err;
 	/* Somebody else can have been here */
+	err = t64_has_cells(sb, cells);
+	if (err) {
+		err = min(err, 0);
+		goto abort;
+	}
 	err = t64_free_page(sb, vd, &head);
-	if (err || head != NO_PAGE)
+	if (err)
 		goto abort;
 	page = l->e[l->count - 1].page;
 	goal = l->count > 1 ? l->e[l->count - 2].blk / T64_PG_BLKS + page -
@@ -929,7 +962,7 @@ static int t64_grow_bmt(struct super_block *sb, u32 vd)
 	err = -EFBIG;
 	if (page + n > T64_BMT_PAGE_ID)
 		goto abort;
-	err = t64_init_bmt(vol, start * T64_PG_BLKS, page, n);
+	err = t64_init_bmt(vol, start * T64_PG_BLKS, page, n, head);
 	if (!err)
 		err = t64_sbm_change(sb, vol, start, n, true);
 	if (!err)
@@ -962,43 +995,218 @@ abort:
  * Begin a transaction that needs up to @cells new mcells for files, and changes
  * @most pages.
  */
-static int t64_txn_begin_cells(struct super_block *sb, u32 most, u32 cells)
+int t64_txn_begin_cells(struct super_block *sb, u32 most, u32 cells)
 {
 	for (;;) {
-		struct t64_bmt_page_hdr h;
-		u32 page, free = 0, vd, blk, count;
-		struct t64_vol *vol = t64_vol(sb, 1);
-		bool perm;
-		int err;
+		int err = t64_txn_begin(sb, most);
 
-		err = t64_txn_begin(sb, most);
 		if (err)
 			return err;
-		err = t64_free_page(sb, 1, &page);
-		while (!err && free < cells && page != NO_PAGE) {
-			err = -EUCLEAN;
-			if (!t64_map_lookup(&vol->bmt, page, &vd, &blk, &count,
-			    &perm))
-				break;
-			err = t64_page_read(vol, blk, 0, &h, sizeof(h));
-			/* A page without any would go round in a circle */
-			if (!err && !h.free_cnt)
-				err = -EUCLEAN;
-			free += le32_to_cpu(h.free_cnt);
-			page = le32_to_cpu(h.next_free_pg);
-		}
-		if (!err && free >= cells)
+		err = t64_has_cells(sb, cells);
+		if (err > 0)
 			return 0;
 		t64_txn_abort(sb);
-		if (err) {
-			if (err == -EUCLEAN)
-				advfs_corrupt(sb, "the list of pages with free mcells is damaged\n");
+		if (!err)
+			err = t64_grow_bmt(sb, cells);
+		if (err)
 			return err;
-		}
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Tag directories                                                    */
+/* ------------------------------------------------------------------ */
+
+static void *t64_txn_tag_blk(struct super_block *sb, const struct t64_set *set,
+    u32 page, u32 blk)
+{
+	const advfs_tag_t set_tag = { .num = ADVFS_W32(T64_ROOT_SET) };
+	const advfs_tag_t tag = {
+		.num = ADVFS_W32(set->tag),
+		.seq = ADVFS_W32(set->tag_seq),
+	};
+
+	return t64_txn_page(sb, t64_vol(sb, 1), blk, &set_tag, &tag, page);
+}
+
+/* A page of the tag directory of a fileset, that is initialized */
+static struct t64_tagdir_hdr *t64_txn_tag_page(struct super_block *sb,
+    const struct t64_set *set, u32 page)
+{
+	struct t64_tagdir_hdr *h;
+	u32 vd, blk, count;
+	bool perm;
+
+	if (page >= set->tag_pages || !t64_map_lookup(&set->tagdir.map, page,
+	    &vd, &blk, &count, &perm))
+		return ERR_PTR(-EUCLEAN);
+	h = t64_txn_tag_blk(sb, set, page, blk);
+	return !IS_ERR(h) && le32_to_cpu(h->page) != page ?
+	    ERR_PTR(-EUCLEAN) : h;
+}
+
+/* In a transaction: is there a tag for a new file? 0: t64_grow_tags() helps. */
+int t64_tag_is_free(struct super_block *sb, const struct t64_set *set)
+{
+	__le32 head;
+	int err = t64_meta_read(sb, &set->tagdir, sizeof(struct t64_tagdir_hdr),
+	    &head, sizeof(head));
+
+	return err ? err : head != 0;
+}
+
+/* Take a free tag. The caller says where the mcell of the file is. */
+struct t64_tagmap *t64_txn_new_tag(struct super_block *sb,
+    const struct t64_set *set, struct t64_tag *tag)
+{
+	struct t64_tagdir_hdr *first, *h;
+	struct t64_tagmap *map;
+	u32 page, slot, seq, next;
+	__le32 *head;
+
+	first = t64_txn_tag_page(sb, set, 0);
+	if (IS_ERR(first))
+		return ERR_CAST(first);
+	head = (void *)(first + 1);
+	page = le32_to_cpu(*head) - 1;
+	h = t64_txn_tag_page(sb, set, page);
+	if (IS_ERR(h))
+		return ERR_CAST(h);
+	slot = le16_to_cpu(h->next_free_map) - 1;
+	/* The first one of all has the head of the list */
+	if (slot >= T64_TAGS_PG || (!page && !slot))
+		goto damaged;
+	map = (struct t64_tagmap *)(h + 1) + slot;
+	seq = le16_to_cpu(map->seq);
+	next = le32_to_cpu(map->mcid);
+	if (!seq || seq >= T64_TD_DEAD || next > T64_TAGS_PG)
+		goto damaged;
+	h->next_free_map = cpu_to_le16(next);
+	le16_add_cpu(&h->alloc_maps, 1);
+	if (!next)
+		*head = h->next_free;
+	seq |= T64_TD_IN_USE;
+	map->seq = cpu_to_le16(seq);
+	tag->num = cpu_to_le32(page * T64_TAGS_PG + slot);
+	tag->seq = cpu_to_le32(seq);
+	return map;
+
+damaged:
+	advfs_corrupt(sb, "the free tags of %s are damaged in page %u\n",
+	    set->name, page);
+	return ERR_PTR(-EUCLEAN);
+}
+
+/* A page with only free tags, the last one in the list */
+static void t64_init_tags(struct t64_tagdir_hdr *h, u32 page)
+{
+	struct t64_tagmap *map = (void *)(h + 1);
+	u32 i;
+
+	memset(h, 0, ADVFS_PGSZ);
+	h->page = cpu_to_le32(page);
+	h->next_free_map = cpu_to_le16(1);
+	for (i = 0; i < T64_TAGS_PG; i++) {
+		map[i].seq = cpu_to_le16(1);
+		if (i + 1 < T64_TAGS_PG)
+			map[i].mcid = cpu_to_le32(i + 2);
+	}
+}
+
+/*
+ * No tag of this fileset is free: initialize one more page of them. If the file
+ * has no more pages it gets some. The recovery of Tru64 can keep the old number
+ * of pages while it goes through the log, so the new one is in its place before
+ * a record has a file with one of the new tags.
+ */
+int t64_grow_tags(struct super_block *sb, struct t64_set *set)
+{
+	const struct t64_list *l = set->tagdir.map.stripe;
+	struct t64_vol *vol = t64_vol(sb, 1);
+	u32 page, end, start = 0, blk, count, vd;
+	struct t64_tagdir_hdr *first, *h;
+	struct t64_list new = {};
+	__le32 *anchor;
+	bool perm;
+	int n = 0, err;
+
+	for (;;) {
+		err = t64_txn_begin_alone(sb, 10);
+		if (err)
+			return err;
+		/* For one more record with extents */
+		err = t64_has_cells(sb, 1);
+		if (err)
+			break;
+		t64_txn_abort_alone(sb);
 		err = t64_grow_bmt(sb, 1);
 		if (err)
 			return err;
 	}
+	first = err < 0 ? ERR_PTR(err) : t64_txn_tag_page(sb, set, 0);
+	err = PTR_ERR_OR_ZERO(first);
+	if (err)
+		goto abort;
+	anchor = (void *)(first + 1);
+	/* Somebody else can have been here */
+	if (anchor[0])
+		goto abort;
+	page = le32_to_cpu(anchor[1]);
+	end = l->e[l->count - 1].page;
+	err = -EUCLEAN;
+	if (page != set->tag_pages || page > end)
+		goto abort;
+	/* Tags are positive numbers */
+	err = -ENOSPC;
+	if (page >= S32_MAX / T64_TAGS_PG)
+		goto abort;
+	if (page < end) {
+		err = -EUCLEAN;
+		if (!t64_map_lookup(&set->tagdir.map, page, &vd, &blk, &count,
+		    &perm))
+			goto abort;
+	} else {
+		n = t64_take(sb, vol, l->e[l->count - 2].blk / T64_PG_BLKS +
+		    page - l->e[l->count - 2].page, TAGS_GROW, true, &start);
+		err = min(n, 0);
+		if (err)
+			goto abort;
+		blk = start * T64_PG_BLKS;
+		err = blkdev_issue_zeroout(vol->bdev, blk,
+		    (sector_t)n * T64_PG_BLKS, GFP_NOFS, 0);
+		if (!err)
+			err = t64_sbm_change(sb, vol, start, n, true);
+		if (!err)
+			err = t64_txn_insert(sb, false, &set->tagdir_at, page,
+			    n, blk);
+		if (!err)
+			err = t64_list_with(&set->tagdir.map, page, n, 1, blk,
+			    &new);
+		if (err)
+			goto abort;
+	}
+	h = t64_txn_tag_blk(sb, set, page, blk);
+	err = PTR_ERR_OR_ZERO(h);
+	if (!err && n)
+		err = t64_add_rsvd(sb, blk, n, T64_NO_CELL);
+	if (err)
+		goto abort;
+	t64_init_tags(h, page);
+	anchor[0] = anchor[1] = cpu_to_le32(page + 1);
+	down_write(&T64_SB(sb)->tags_sem);
+	if (n)
+		t64_map_swap(&set->tagdir.map, &new, n);
+	set->tag_pages++;
+	up_write(&T64_SB(sb)->tags_sem);
+	kvfree(new.e);
+	return t64_txn_commit_alone(sb);
+
+abort:
+	kvfree(new.e);
+	t64_txn_abort_alone(sb);
+	if (n > 0)
+		t64_give(vol, start, n);
+	return err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1014,24 +1222,39 @@ static u32 t64_owner(const struct inode *inode, u32 type)
 	return type ? i_gid_read(inode) : i_uid_read(inode);
 }
 
+static void *t64_txn_file_blk(struct inode *inode, u32 page, struct t64_vol *vol,
+    u32 blk)
+{
+	const struct t64_inode *ti = T64_I(inode);
+	const advfs_tag_t set_tag = {
+		.num = ADVFS_W32(ti->set->tag),
+		.seq = ADVFS_W32(ti->set->tag_seq),
+	};
+	const advfs_tag_t tag = {
+		.num = ADVFS_W32((u32)inode->i_ino),
+		.seq = ADVFS_W32(inode->i_generation),
+	};
+
+	return t64_txn_page(inode->i_sb, vol, blk, &set_tag, &tag, page);
+}
+
+/* A page of a file whose changes are logged. NULL: it is not there. */
+void *t64_txn_file_page(struct inode *inode, u32 page)
+{
+	u32 vd, blk, count;
+
+	if (!t64_lookup_block(T64_I(inode), page, &vd, &blk, &count))
+		return NULL;
+	return t64_txn_file_blk(inode, page, t64_vol(inode->i_sb, vd), blk);
+}
+
 /* The part of the entry of a user or a group at @pos, for the current
  * transaction. NULL: the file has nothing there. */
 static void *t64_txn_quota(struct inode *quota, u64 pos)
 {
-	struct t64_inode *ti = T64_I(quota);
-	advfs_tag_t set_tag, tag;
-	u32 page = pos / ADVFS_PGSZ, vd, blk, count;
-	void *p;
+	void *p = t64_txn_file_page(quota, pos / ADVFS_PGSZ);
 
-	if (!t64_lookup_block(ti, page, &vd, &blk, &count))
-		return NULL;
-	set_tag.num = ADVFS_W32(ti->set->tag);
-	set_tag.seq = ADVFS_W32(ti->set->tag_seq);
-	tag.num = ADVFS_W32((u32)quota->i_ino);
-	tag.seq = ADVFS_W32(quota->i_generation);
-	p = t64_txn_page(quota->i_sb, t64_vol(quota->i_sb, vd), blk, &set_tag,
-	    &tag, page);
-	return IS_ERR(p) ? p : p + pos % ADVFS_PGSZ;
+	return IS_ERR_OR_NULL(p) ? p : p + pos % ADVFS_PGSZ;
 }
 
 /* A user or a group uses more, or less, in the current transaction. Changes up
@@ -1065,7 +1288,7 @@ static int t64_txn_use(struct inode *quota, u32 id, s64 blks, int files)
 }
 
 /* The same for the owners of a file. The quota files do not count. */
-static int t64_txn_count(struct inode *inode, s64 blks, int files)
+int t64_txn_count(struct inode *inode, s64 blks, int files)
 {
 	const struct t64_inode *ti = T64_I(inode);
 	u32 i;
@@ -1096,6 +1319,18 @@ static int t64_quota_room(struct inode *quota, u32 id)
 	for (; page <= last && !err; page++)
 		err = t64_fill_locked(quota, page, 1, 0);
 	mutex_unlock(&T64_I(quota)->map_lock);
+	return err;
+}
+
+/* The same for the owners of a file */
+int t64_owner_room(struct inode *inode)
+{
+	const struct t64_inode *ti = T64_I(inode);
+	u32 i;
+	int err = 0;
+
+	for (i = 0; i < T64_QUOTAS && !err && !t64_is_quota(ti); i++)
+		err = t64_quota_room(ti->set->quota[i], t64_owner(inode, i));
 	return err;
 }
 
@@ -1316,7 +1551,7 @@ void t64_stop_quota(struct super_block *sb)
 /* ------------------------------------------------------------------ */
 
 /* Take blocks for a file, also those that were freed a moment ago */
-static int t64_take_file(struct super_block *sb, struct t64_vol *vol, u32 goal,
+int t64_take_file(struct super_block *sb, struct t64_vol *vol, u32 goal,
     u32 want, u32 *start)
 {
 	int n = t64_take(sb, vol, goal, want, false, start), err;
@@ -1337,6 +1572,8 @@ static int t64_add_blocks(struct inode *inode, u32 page, u32 count, u32 start)
 	loff_t size = i_size_read(inode);
 	struct t64_vol *vol = t64_vol(sb, 1);
 	struct t64_list new = {};
+	/* These get the size together with the blocks */
+	bool whole = t64_is_quota(ti) || S_ISDIR(inode->i_mode);
 	int err;
 
 	err = t64_list_with(&ti->file.map, page, count, 1, start * T64_PG_BLKS,
@@ -1352,19 +1589,26 @@ static int t64_add_blocks(struct inode *inode, u32 page, u32 count, u32 start)
 		    start * T64_PG_BLKS);
 	if (!err)
 		err = t64_txn_count(inode, (s64)count * QUOTA_BLKS, 0);
-	if (!err && t64_is_quota(ti)) {
-		struct t64_stat *st = t64_txn_rec(sb, false, at,
-		    T64_BMTR_FS_STAT, sizeof(*st));
+	if (!err && S_ISDIR(inode->i_mode)) {
+		void *p = t64_txn_file_blk(inode, page, vol,
+		    start * T64_PG_BLKS);
+
+		if (IS_ERR(p))
+			err = PTR_ERR(p);
+		else
+			t64_init_dir_page(p);
+	}
+	if (!err && whole) {
+		struct t64_stat *st = t64_txn_stat(inode);
 
 		size = max(size, (loff_t)(page + count) * ADVFS_PGSZ);
 		if (IS_ERR(st))
 			err = PTR_ERR(st);
 		else
 			put_unaligned_le64(size, &st->size);
-		if (!err)
-			err = t64_add_rsvd(sb, start * T64_PG_BLKS, count,
-			    T64_NO_CELL);
 	}
+	if (!err && t64_is_quota(ti))
+		err = t64_add_rsvd(sb, start * T64_PG_BLKS, count, T64_NO_CELL);
 	if (err) {
 		t64_txn_abort(sb);
 		goto out;
@@ -1373,7 +1617,7 @@ static int t64_add_blocks(struct inode *inode, u32 page, u32 count, u32 start)
 	t64_map_swap(&ti->file.map, &new, count);
 	up_write(&ti->map_sem);
 	inode_add_bytes(inode, (loff_t)count * ADVFS_PGSZ);
-	if (t64_is_quota(ti)) {
+	if (whole) {
 		ti->safe_size = size;
 		i_size_write(inode, size);
 	}
@@ -1389,10 +1633,10 @@ static int t64_fill_locked(struct inode *inode, u32 page, u32 want, loff_t from)
 	struct t64_inode *ti = T64_I(inode);
 	struct super_block *sb = inode->i_sb;
 	struct t64_vol *vol = t64_vol(sb, 1);
-	u32 vd, blk, count, start, goal, i;
+	u32 vd, blk, count, start, goal;
 	unsigned int nofs;
 	loff_t seen;
-	int n, err = 0;
+	int n, err;
 
 	lockdep_assert_held(&ti->map_lock);
 	if (!T64_SB(sb)->jnl)
@@ -1408,8 +1652,7 @@ static int t64_fill_locked(struct inode *inode, u32 page, u32 want, loff_t from)
 		goal = blk / T64_PG_BLKS + 1;
 
 	nofs = memalloc_nofs_save();
-	for (i = 0; i < T64_QUOTAS && !err && !t64_is_quota(ti); i++)
-		err = t64_quota_room(ti->set->quota[i], t64_owner(inode, i));
+	err = t64_owner_room(inode);
 	if (err)
 		goto out;
 	n = t64_take_file(sb, vol, goal, want, &start);
@@ -1418,9 +1661,9 @@ static int t64_fill_locked(struct inode *inode, u32 page, u32 want, loff_t from)
 		goto out;
 	}
 	/* What is before the end of the file, or will be with a write at @from.
-	 * All of a quota file. */
+	 * All of a quota file or a directory. */
 	seen = max(i_size_read(inode), from);
-	if (t64_is_quota(ti))
+	if (t64_is_quota(ti) || S_ISDIR(inode->i_mode))
 		seen = LLONG_MAX;
 	if (seen > pos)
 		err = blkdev_issue_zeroout(vol->bdev,

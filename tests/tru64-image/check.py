@@ -319,8 +319,7 @@ class Dom:
                 o += size
         need(names[0][0] == b'.' and names[1][0] == b'..', 'dots')
         ix = [b for t, b in recs if t == 249]
-        if not ix:
-            need(len(pages) == 1 or not self.v4, 'no index')
+        if not ix:                      # Tru64 can use a large one too
             return
         irec, ip, _ = files[struct.unpack('<2I', ix[0])]
         a = struct.unpack('<4I', dict(irec)[250])

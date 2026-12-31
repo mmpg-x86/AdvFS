@@ -1069,7 +1069,7 @@ class FileSet:
 
     def mknod(self, path, mode, major=0, minor=0, uid=0, gid=0):
         n = self.make(path, mode, uid, gid)
-        # Not in the sources: 12 bits major, 20 bits minor (NOTES.md)
+        # 12 bits major, 20 bits minor (NOTES.md)
         n.rdev = major << 20 | minor
         self.put_stat(n)
         return n

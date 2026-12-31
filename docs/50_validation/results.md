@@ -182,10 +182,32 @@ notice.
 | The size is stored without a wait for the data | **No** |
 | The larger BMT is not put in its place first | **No** |
 
+### New files and names, 2026-12-30
+
+Code of the branch `kernel/tru64-create`, which is not on main. The volumes are
+generated ones in the Tru64 version 4 layout, written with `tru64_write`. See
+[tru64_write_steps.md](../40_design/tru64_write_steps.md#new-files-and-names).
+
+VM tests, on Linux 6.18.44 with KASAN and lockdep, before the branch was
+rebased:
+
+| Test | Result | Time |
+|---|---|---|
+| `tru64-names.sh` | Passed | 253 s |
+| `tru64-names-crash.sh` | Passed | 278 s |
+
+[`tru64-names.sh`](../../tests/vm/tru64-space.sh) makes files, directories, hard
+links, symbolic links and device nodes, also from several programs and on a full
+volume. In one directory four programs made 8,800 names. The crash part cuts the
+power at points of a recorded run. The images are checked by `check.py`, by HP's
+`fixfdmn` and by HP's recovery code.
+
 ## Honest gaps
 
-- No xfstests run exists on a Tru64 layout volume. It needs creating and
-  removing files, which is not built.
+- No xfstests run exists on a Tru64 layout volume. It needs removing and
+  renaming files, which is not built.
+- Removing and renaming files and giving fragments back are not built, so they
+  are not tested.
 - No real Tru64 system has looked at anything that the project wrote. Nobody in
   the project has one.
 - No aged volume from real use is available. The public volumes are small test

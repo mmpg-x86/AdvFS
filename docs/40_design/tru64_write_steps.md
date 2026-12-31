@@ -4,18 +4,23 @@ This is about the Linux kernel module and volumes in the Tru64 layout, version
 4, mounted with `tru64_write`. The option is for tests only. All real Tru64 test
 volumes are still refused.
 
-**State:** what is described here is on the branch `kernel/tru64-space`, in
-review. It is not on main. Main only overwrites blocks that a file already has,
-and changes times and mode.
+**State:** main only overwrites blocks that a file already has, and changes
+times and mode. Using and freeing space is on the branch `kernel/tru64-space`,
+in review. New files and names are on the branch `kernel/tru64-create`, which
+builds on it. Neither is on main.
 
 The layout facts that the code relies on are in
-[tru64_layout.md](tru64_layout.md#what-the-module-relies-on-when-it-uses-and-frees-space).
+[tru64_layout.md](tru64_layout.md#what-the-module-relies-on-when-it-uses-and-frees-space)
+and
+[here for names](tru64_layout.md#what-the-module-relies-on-when-it-makes-files-and-names).
 The test numbers are in
-[results.md](../50_validation/results.md#using-and-freeing-space-2026-12-30).
+[results.md](../50_validation/results.md#using-and-freeing-space-2026-12-30) and
+[results.md](../50_validation/results.md#new-files-and-names-2026-12-30).
 
 | Code | What it does |
 |---|---|
-| `advfs_tru64_space.c` | Bitmap, mcells, extents, a larger BMT, quota, truncate, chown |
+| `advfs_tru64_space.c` | Bitmap, mcells, extents, a larger BMT and tag directory, quota, truncate, chown |
+| `advfs_tru64_name.c` | New files, directories and names |
 | `advfs_tru64_write.c` | Writes, the size, mmap, fsync, mount and unmount |
 | `advfs_tru64_jnl.c` | Transactions, the log, when freed blocks are given back |
 
@@ -112,10 +117,96 @@ them, also one that does not change the size.
 The freed blocks can be used again once the record is durable. A crash before
 that leaves them in the old file, so no other file can have them yet.
 
+## New files and names
+
+The module can make files, directories, hard links, symbolic links, device
+nodes, pipes and sockets. It cannot remove or rename them.
+
+### A new file
+
+This is for everything but a hard link.
+
+| Step | What happens | A crash after it leaves |
+|---|---|---|
+| 1 | A place for the name is found. If the directory has none, it gets one more page, in a transaction of its own that also stores the new size | No new name. The directory can be one empty page longer |
+| 2 | For each quota that is kept, the quota file gets blocks for the entry of the owner, in transactions of their own | No new name. A longer quota file with zeros |
+| 3 | For a directory or a long symbolic link: a block is taken in memory and written, with zeros or with the target | No new name. The block is still free |
+| 4 | If no tag is free, the tag directory grows, and if there are too few free mcells, the BMT grows | No new name. A larger tag directory or BMT |
+| 5 | One transaction: the new file | Before the record is durable: no new name. After that: the whole file |
+
+The transaction of step 5 has:
+
+- the tag, taken from the list of free tags of the fileset,
+- the mcell of the file with `BSR_ATTR`, `BSR_XTNTS` and the stat data,
+- a second mcell for a directory (`BSR_INHERIT`, what new files in it get) and
+  for a short symbolic link (the target),
+- the bit in the bitmap for the block of step 3,
+- the file count and the blocks of the owners in the quota files,
+- the first page of a new directory, with `.` and `..`,
+- the name in the parent directory, and its times and link count.
+
+So a new file is there with its name and its usage, or not at all.
+
+A symbolic link of up to 260 bytes is in an mcell. A longer one has a block.
+More than 1,023 bytes are refused with `ENAMETOOLONG`: Tru64 reads the target
+into a buffer of `MAXPATHLEN` (1,024) bytes, and `msfs_readlink()` returns
+`ERANGE` if it does not fit.
+
+A new file is empty. Its data are written later, as [above](#a-write).
+
+### The tag directory comes first
+
+The record names each page by fileset, file and page number. The recovery finds
+the block of a page of a file with the tag directory. The first page of a new
+directory is in the same record as its tag. So the change of the tag directory
+comes first in the record: when the recovery reaches the page of the new
+directory, the tag already leads to it.
+
+### A hard link
+
+One transaction: the name in the directory, the times and link count of the
+directory, and the link count and change time of the file. A place for the name
+is found first, as in step 1. A link into another fileset gets `EXDEV`. A file
+can have 65,533 links.
+
+### Directories that get no new name
+
+| Directory | New files | Hard links into it |
+|---|---|---|
+| With an index file | Refused | Refused |
+| With a property list | Refused | Allowed |
+| Striped, not logged, or one of its blocks counts as free | Refused | Refused |
+
+The call gets `EOPNOTSUPP`. A name added to a directory with an index would
+have to go into the index too, which the module cannot write yet. A property
+list can hold an ACL that new files get, which the module does not apply.
+
+A large directory that the module made has no index. A lookup reads its pages
+one after the other.
+
+## A larger tag directory
+
+This happens when no tag of the fileset is free. It is a transaction that is
+alone, as for [the BMT](#a-larger-bmt), with a record of its own.
+
+The reason: Tru64's recovery can keep the old number of pages of the tag
+directory while it goes through the log. So the new number is in its place
+before a record has a file with one of the new tags.
+
+| Step | What happens |
+|---|---|
+| 1 | What is in the open batch becomes durable. No other transaction can begin |
+| 2 | If the tag directory has no page left that is not initialized, up to 8 pages are taken and cleared on the device |
+| 3 | One transaction: bitmap and extent for new pages, one page with free tags, and the list of free tags and the number of pages in page 0 |
+| 4 | The record is written, and the changed pages are written to their places |
+
+Only one page is initialized at a time. A crash before the record is durable
+leaves the old tag directory.
+
 ## A larger BMT
 
-This happens when a new mcell is needed and no page has a free one. It is a
-transaction that is **alone**: it has a record of its own, and its changes are
+This happens when a change needs new mcells and there are not enough free ones.
+It is a transaction that is **alone**: it has a record of its own, and its changes are
 in their places before there is another transaction.
 
 The reason: the recovery finds the pages of the BMT with the extents in the
@@ -126,7 +217,7 @@ in its place before any record changes a new page.
 |---|---|---|
 | 1 | What is in the open batch becomes durable. No other transaction can begin | The old BMT |
 | 2 | Up to 128 pages are taken, at most an eighth of the free ones | The old BMT |
-| 3 | The new pages, with lists of free mcells, are written to the device | The old BMT. The blocks are still free |
+| 3 | The new pages, with lists of free mcells, are written to the device. The last one is followed by the pages that had free mcells before | The old BMT. The blocks are still free |
 | 4 | One transaction: bitmap, extent of the BMT in the RBMT, first page with free mcells | Before the record is durable: the old BMT |
 | 5 | The record is written, with a flush, which covers step 3 too | The log has the change. No record touches a new page |
 | 6 | The changed pages are written to their places | The new BMT |
@@ -151,15 +242,16 @@ quota files are not counted.
 
 From the outside in:
 
-1. The inode lock (`i_rwsem`), and for truncate and write faults the invalidate
-   lock of the page cache.
+1. The inode lock (`i_rwsem`), of the directory for a new name, and for
+   truncate and write faults the invalidate lock of the page cache.
 2. `map_lock` of the file.
 3. `map_lock` of a quota file.
 4. The transaction: the `trans` mutex of the log. An alone transaction takes
    the `io` mutex before it.
 5. `space_lock` of the volume, for the bitmap in memory.
 
-`map_sem` (the extents of a file in memory), `bmt_sem` (the extents of the BMT)
+`map_sem` (the extents of a file in memory), `bmt_sem` (the extents of the
+BMT), `tags_sem` (the extents and the number of pages of the tag directories)
 and `rsvd_sem` (the list of blocks that no other file may have) are held for
 short times only, to read or change these.
 
@@ -198,4 +290,7 @@ When a file is read in:
 | Striped files, files whose data Tru64 logs | Cannot be written |
 | The RBMT | Cannot grow |
 | Quota files | Cannot be mapped with mmap on a writable mount |
-| Creating and removing files | Not built yet |
+| Removing and renaming files | Not built yet |
+| Giving fragments back | Not built yet |
+| Directories with an index file or a property list | Get no new files, see [above](#directories-that-get-no-new-name) |
+| Large directories | No index is made |
