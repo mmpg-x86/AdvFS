@@ -147,6 +147,8 @@ static int t64_clear_past_eof(struct inode *inode, loff_t to)
 	loff_t pos = i_size_read(inode);
 	loff_t next = round_up(pos, PAGE_SIZE);
 
+	/* See advfs_clear_past_eof() */
+	inode_dio_wait(inode);
 	if (pos < next && pos < to) {
 		int err = iomap_zero_range(inode, pos, min(next, to) - pos,
 		    NULL, T64_IOMAP, &t64_write_ops, NULL);
@@ -239,9 +241,78 @@ const struct address_space_operations t64_rw_aops = {
 	.error_remove_folio = generic_error_remove_folio,
 };
 
+/* See advfs_dio_write_end_io() */
+static int t64_dio_end_io(struct kiocb *iocb, ssize_t size, int error,
+    unsigned int flags)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+
+	if (error || !size)
+		return error;
+	if (iocb->ki_pos + size > i_size_read(inode)) {
+		i_size_write(inode, iocb->ki_pos + size);
+		mark_inode_dirty(inode);
+	}
+	return 0;
+}
+
+static const struct iomap_dio_ops t64_dio_write_ops = {
+	.end_io = t64_dio_end_io,
+};
+
+/* Does the file have blocks for all of the range? Those of a frag do not count. */
+static bool t64_range_mapped(struct t64_inode *ti, loff_t pos, size_t len)
+{
+	const u32 last = (pos + len - 1) >> ADVFS_PGSHIFT;
+	u32 page = pos >> ADVFS_PGSHIFT, vd, blk, count;
+
+	while (page <= last) {
+		if (!t64_lookup_block(ti, page, &vd, &blk, &count))
+			return false;
+		if (count > last - page)
+			break;
+		page += count;
+	}
+	return true;
+}
+
+/* A direct write to blocks that the file has, together with others. -EAGAIN if
+ * it is not one of these. See advfs_dio_overwrite(). */
+static ssize_t t64_dio_overwrite(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct t64_inode *ti = T64_I(inode);
+	const size_t len = iov_iter_count(from);
+	const loff_t pos = iocb->ki_pos;
+	ssize_t ret = -EAGAIN;
+
+	if (iocb->ki_flags & IOCB_APPEND || !len)
+		return -EAGAIN;
+	inode_lock_shared(inode);
+	/* What file_remove_privs() would do needs the lock for itself */
+	if (!IS_NOSEC(inode) || pos < 0 || pos >= i_size_read(inode) ||
+	    len > i_size_read(inode) - pos || advfs_uw_any(&ti->uw) ||
+	    !t64_range_mapped(ti, pos, len))
+		goto out;
+	ret = generic_write_checks(iocb, from);
+	if (ret <= 0)
+		goto out;
+	ret = file_update_time(iocb->ki_filp);
+	if (ret)
+		goto out;
+	ret = iomap_dio_rw(iocb, from, T64_IOMAP, &t64_dio_write_ops, 0, NULL,
+	    0);
+	if (ret == -ENOTBLK)
+		ret = -EAGAIN;
+out:
+	inode_unlock_shared(inode);
+	return ret;
+}
+
 ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	bool sync = true;
 	loff_t size;
 	ssize_t ret;
 
@@ -249,6 +320,11 @@ ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		return -EIO;
 	if (!t64_can_overwrite(T64_I(inode)))
 		return -EOPNOTSUPP;
+	if (iocb->ki_flags & IOCB_DIRECT) {
+		ret = t64_dio_overwrite(iocb, from);
+		if (ret != -EAGAIN)
+			return ret;
+	}
 	inode_lock(inode);
 	ret = generic_write_checks(iocb, from);
 	if (ret <= 0)
@@ -265,14 +341,33 @@ ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		ret = file_update_time(iocb->ki_filp);
 	if (!ret && iocb->ki_pos > size)
 		ret = t64_clear_past_eof(inode, iocb->ki_pos);
-	if (!ret)
+	if (ret)
+		goto dirty;
+	/* Blocks that could not be written are cleared with the page cache as the
+	 * lock, so they are written through it too */
+	ret = -ENOTBLK;
+	if (iocb->ki_flags & IOCB_DIRECT && !advfs_uw_any(&T64_I(inode)->uw)) {
+		/* A direct write up to the end of the file has zeros behind it
+		 * for the rest of the block. This one can be there. */
+		if (!IS_ALIGNED(size, i_blocksize(inode)))
+			inode_dio_wait(inode);
+		ret = iomap_dio_rw(iocb, from, T64_IOMAP, &t64_dio_write_ops,
+		    IOMAP_DIO_FORCE_WAIT, NULL, 0);
+		sync = false;			/* it has done that */
+	}
+	if (ret == -ENOTBLK) {
+		/* What is in the block already has to be on the volume */
+		inode_dio_wait(inode);
+		sync = true;
 		ret = iomap_file_buffered_write(iocb, from, T64_IOMAP,
 		    &t64_write_ops, NULL);
+	}
+dirty:
 	if (i_size_read(inode) != size)
 		mark_inode_dirty(inode);
 out:
 	inode_unlock(inode);
-	return ret > 0 ? generic_write_sync(iocb, ret) : ret;
+	return ret > 0 && sync ? generic_write_sync(iocb, ret) : ret;
 }
 
 /* Has the file blocks that are not good yet, or another size on the volume? */
@@ -358,6 +453,7 @@ static int t64_file_mmap(struct file *file, struct vm_area_struct *vma)
 }
 
 const struct file_operations t64_rw_file_fops = {
+	.open		= t64_file_open,
 	.llseek		= t64_llseek,
 	.read_iter	= t64_read_iter,
 	.write_iter	= t64_write_iter,
@@ -395,6 +491,7 @@ static int t64_set_size(struct inode *inode, loff_t size)
 
 	if (!S_ISREG(inode->i_mode) || !t64_can_resize(T64_I(inode)))
 		return -EOPNOTSUPP;
+	inode_dio_wait(inode);
 	err = t64_move_frag(inode, size);
 	if (err)
 		return err;
