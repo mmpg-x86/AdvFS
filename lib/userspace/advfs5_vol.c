@@ -33,6 +33,14 @@ advfs5_vol_kind(int fd)
 	return advfs5_hdrs_kind(fd, advfs_io_posix_size(fd));
 }
 
+uint64_t
+advfs5_vol_blks(const advfs5_dev_t *v)
+{
+	const uint64_t have = v->hdrs.size >> v->blk_bits;
+
+	return v->hdrs.cut && have < v->nblk ? have : v->nblk;
+}
+
 uint32_t
 advfs5_vol_sector(int fd)
 {

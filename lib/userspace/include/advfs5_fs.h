@@ -206,8 +206,10 @@ void advfs5_fs_changed(advfs5_view_t *fs);
  * For a volume whose cell file has lost its map: read the whole volume, and make
  * a map of the blocks of cells that say that they belong to it.  cnt is set to
  * their number.  Places without one are gaps in the map.  Only for a copy of the
- * files: who can write to a file could have made such a block there.
+ * files: who can write to a file could have made such a block there.  nbad: how
+ * many blocks of the volume could not be read.
  */
-int advfs5_fs_find_cells(advfs5_view_t *fs, uint32_t vd, uint64_t *cnt);
+int advfs5_fs_find_cells(advfs5_view_t *fs, uint32_t vd, uint64_t *cnt,
+    uint64_t *nbad);
 
 #endif /* _ADVFS5_FS_H_ */

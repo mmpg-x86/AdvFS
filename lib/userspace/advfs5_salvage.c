@@ -44,6 +44,7 @@ struct v5 {
 	advfs_map_t	*cells;		/* the blocks with cells, of each */
 	FILE		*log;
 	uint32_t	 nbad;		/* problems reported to log */
+	uint64_t	 total;		/* blocks of all volumes together */
 	bool		 nomem;
 	/* All first cells, in the order of fileset, number and reuse */
 	struct first	*first;
@@ -215,6 +216,21 @@ cap_u32(uint64_t n)
 	return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
 }
 
+/* What so many blocks are for advfs_salvage.c.  No map has more than 2^63
+ * bytes. */
+static uint32_t
+pages(const struct v5 *v, uint64_t blks)
+{
+	return cap_u32((blks * v->fs.blk_size + ADVFS_PGSZ - 1U) / ADVFS_PGSZ);
+}
+
+/* Whether a piece of a map was written, and its volume is here */
+static bool
+has_data(const advfs5_view_t *fs, const struct advfs5_extent *x)
+{
+	return x->vd != 0 && !x->unwritten && fs->vol[x->vd] != NULL;
+}
+
 /* What advfs_salvage.c has to know of an open file */
 static int
 convert(struct v5 *v, const advfs5_fh_t *h, advfs_file_t *f)
@@ -257,14 +273,13 @@ convert(struct v5 *v, const advfs5_fh_t *h, advfs_file_t *f)
 		f->attr.dir.seq = ADVFS_R32(rec->parent_reuse);
 	}
 
+	/* Only what will be copied: nothing of a missing volume */
 	for (i = 0; i < h->map.n; i++) {
-		if (h->map.x[i].vd != 0 && !h->map.x[i].unwritten)
+		if (has_data(&v->fs, &h->map.x[i]))
 			blks += h->map.x[i].len;
 	}
-	f->map.nblks = cap_u32((blks * blk_size + ADVFS_PGSZ - 1U) /
-	    ADVFS_PGSZ);
-	f->map.npages = cap_u32((h->map.end * blk_size + ADVFS_PGSZ - 1U) /
-	    ADVFS_PGSZ);
+	f->map.nblks = pages(v, blks);
+	f->map.npages = pages(v, h->map.end);
 	/* Without a map the contents can be in a cell that was not read.  What
 	 * is missing of a tiny file is seen when it is read. */
 	if (!h->map_cut && !(h->cells_cut && h->map.n == 0 && !h->tiny &&
@@ -363,6 +378,12 @@ write_all(int fd, const uint8_t *buf, size_t len, uint64_t pos)
 	return ADVFS_E_OK;
 }
 
+static void
+count(uint32_t *n, uint64_t more)
+{
+	*n = cap_u32(*n + more);
+}
+
 static int
 copy_blk(struct v5 *v, const advfs5_fh_t *h, uint64_t blk, uint8_t *buf,
     int fd, uint32_t *lost)
@@ -371,7 +392,7 @@ copy_blk(struct v5 *v, const advfs5_fh_t *h, uint64_t blk, uint8_t *buf,
 	const uint64_t left = ADVFS_R64(h->rec.size) - pos;
 
 	if (advfs5_file_read(&v->fs, h, blk, buf) != ADVFS_E_OK) {
-		*lost += *lost < UINT32_MAX;
+		count(lost, 1);
 		return ADVFS_E_OK;
 	}
 	return write_all(fd, buf, left < v->fs.blk_size ? (size_t)left :
@@ -379,11 +400,12 @@ copy_blk(struct v5 *v, const advfs5_fh_t *h, uint64_t blk, uint8_t *buf,
 }
 
 static int
-v5_copy(const advfs_src_t *src, const advfs_file_t *f, int fd, uint32_t *lost)
+v5_copy(const advfs_src_t *src, const advfs_file_t *f, int fd, uint32_t *lost,
+    uint32_t *behind)
 {
 	struct v5_set *s = set_of(src);
 	const uint32_t blk_size = s->v->fs.blk_size;
-	uint64_t size, end, b;
+	uint64_t size, end, b, n, room = s->v->total;
 	advfs5_fh_t h;
 	uint8_t *buf;
 	size_t i;
@@ -406,9 +428,20 @@ v5_copy(const advfs_src_t *src, const advfs_file_t *f, int fd, uint32_t *lost)
 
 		if (x->vd == 0 || x->unwritten)
 			continue;
-		for (b = x->off; b < x->off + x->len && b < end &&
-		    rc == ADVFS_E_OK; b++)
-			rc = copy_blk(s->v, &h, b, buf, fd, lost);
+		if (x->off + x->len > end)
+			count(behind, x->off + x->len - (x->off > end ?
+			    x->off : end));
+		n = x->off >= end ? 0 : end - x->off < x->len ? end - x->off :
+		    x->len;
+		/* A piece on a volume that is not here can be huge, and so can
+		 * be a map that has the same blocks many times */
+		if (s->v->fs.vol[x->vd] == NULL || x->len > room) {
+			count(lost, n);
+			continue;
+		}
+		room -= x->len;
+		for (b = 0; b < n && rc == ADVFS_E_OK; b++)
+			rc = copy_blk(s->v, &h, x->off + b, buf, fd, lost);
 	}
 	free(buf);
 	advfs5_file_close(&h);
@@ -787,6 +820,20 @@ sets_have(const struct sets *l, uint64_t num)
 	return i < l->n;
 }
 
+/* Whether the loops over all of a map come to an end.  It is one of a file that
+ * has no holes. */
+static bool
+map_solid(const advfs5_map_t *map, uint64_t max)
+{
+	size_t i;
+
+	for (i = 0; i < map->n; i++) {
+		if (map->x[i].vd == 0 || map->x[i].unwritten)
+			return false;
+	}
+	return map->end <= max;
+}
+
 /* Those in the directory of filesets.  *whole: there are no others. */
 static int
 sets_listed(struct v5 *v, struct sets *l, bool *whole)
@@ -813,6 +860,13 @@ sets_listed(struct v5 *v, struct sets *l, bool *whole)
 		rc = advfs5_sets_next(&v->fs, &dir, &s->set);
 		if (rc == ADVFS_E_NOENT || rc == ADVFS_E_NOMEM)
 			break;
+		if (rc == ADVFS_E_OK && !map_solid(&s->set.files, v->total)) {
+			advfs5_map_free(&s->set.files);
+			s->set.nfile = 0;
+			snprintf(v->fs.why, sizeof(v->fs.why), "it has a hole, "
+			    "or is larger than all volumes");
+			rc = ADVFS_E_CORRUPT;
+		}
 		if (rc == ADVFS_E_OK) {
 			memcpy(s->name, s->set.rec.name, sizeof(s->name) - 1U);
 			l->n++;
@@ -938,20 +992,33 @@ load_cells(struct v5 *v, uint32_t i)
 	const uint32_t group = advfs5_group_blks(v->fs.blk_size);
 	const uint64_t end = v->fs.cells[vd].end;
 	advfs_map_t *m = &v->cells[i];
-	const uint64_t n = end / group + 1U;
-	uint64_t at;
+	uint64_t at, to;
+	size_t k;
 
-	m->run = calloc((size_t)n, sizeof(*m->run));
+	/* The end of a piece or of a group is the end of a run */
+	m->run = calloc((size_t)(end / group + v->fs.cells[vd].n + 1U),
+	    sizeof(*m->run));
 	if (m->run == NULL)
 		return false;
-	/* Each group starts with a map */
-	for (at = 1; at < end && at < UINT32_MAX - group; at += group) {
-		advfs_run_t *r = &m->run[m->nrun++];
+	for (k = 0; k < v->fs.cells[vd].n; k++) {
+		const struct advfs5_extent *x = &v->fs.cells[vd].x[k];
 
-		r->page = (uint32_t)at;
-		r->cnt = (uint32_t)(end - at < group - 1U ? end - at :
-		    group - 1U);
-		r->vd = vd;
+		for (at = x->off; x->vd != 0 && at < x->off + x->len &&
+		    at < UINT32_MAX - group; at = to) {
+			advfs_run_t *r = &m->run[m->nrun];
+
+			to = at - at % group + group;
+			if (to > x->off + x->len)
+				to = x->off + x->len;
+			/* Each group starts with a map */
+			at += at % group == 0;
+			if (at == to)
+				continue;
+			r->page = (uint32_t)at;
+			r->cnt = (uint32_t)(to - at);
+			r->vd = vd;
+			m->nrun++;
+		}
 	}
 	m->npages = cap_u32(end);
 	return true;
@@ -962,8 +1029,8 @@ load_cells(struct v5 *v, uint32_t i)
 static int
 find_cells(struct v5 *v, uint32_t vd)
 {
-	uint64_t n;
-	int rc = advfs5_fs_find_cells(&v->fs, vd, &n);
+	uint64_t n, nbad;
+	int rc = advfs5_fs_find_cells(&v->fs, vd, &n, &nbad);
 
 	if (rc != ADVFS_E_OK)
 		return rc;
@@ -971,6 +1038,11 @@ find_cells(struct v5 *v, uint32_t vd)
 	fprintf(v->log, "The map of the cell file of volume %u is lost: %"
 	    PRIu64 " of its blocks were found on the volume, others can be "
 	    "missing.\n", vd, n);
+	if (nbad > 0) {
+		v->nbad++;
+		fprintf(v->log, "%" PRIu64 " blocks of volume %u could not be "
+		    "read, and can be such ones.\n", nbad, vd);
+	}
 	return ADVFS_E_OK;
 }
 
@@ -1032,11 +1104,21 @@ v5_load(struct v5 *v, struct sets *l)
 	if (v->dom.vol == NULL || v->cells == NULL)
 		return ADVFS_E_NOMEM;
 	for (i = 0; i < v->nvol; i++) {
+		const advfs5_map_t *map = &v->fs.cells[v->vol[i].vd];
+		const uint64_t n = advfs5_vol_blks(&v->vol[i]);
+
+		v->total += n;
 		v->dom.vol[i].vd = v->vol[i].vd;
-		v->dom.vol[i].pgs = cap_u32(v->vol[i].nblk *
-		    v->vol[i].blk_size / ADVFS_PGSZ);
-		if (v->fs.cells[v->vol[i].vd].end == 0 && find_cells(v,
-		    v->vol[i].vd) != ADVFS_E_OK)
+		v->dom.vol[i].pgs = cap_u32(n * v->vol[i].blk_size /
+		    ADVFS_PGSZ);
+		if (n < v->vol[i].nblk) {
+			v->nbad++;
+			fprintf(v->log, "Volume %u has %" PRIu64 " blocks, but "
+			    "its device only %" PRIu64 ".\n", v->vol[i].vd,
+			    v->vol[i].nblk, n);
+		}
+		if ((map->end == 0 || !map_solid(map, n)) &&
+		    find_cells(v, v->vol[i].vd) != ADVFS_E_OK)
 			return ADVFS_E_NOMEM;
 		if (!load_cells(v, i))
 			return ADVFS_E_NOMEM;
@@ -1049,12 +1131,11 @@ v5_load(struct v5 *v, struct sets *l)
 /* What the check of the volumes finds.  Leaks are no sign of a loss here, as the
  * map of each file says where it ends. */
 static void
-note_errors(struct v5 *v, struct sets *l)
+note_errors(struct v5 *v)
 {
 	advfs5_check_res_t res;
 	FILE *null = fopen("/dev/null", "w");
 	int rc = ADVFS_E_IO;
-	uint32_t i;
 
 	memset(&res, 0, sizeof(res));
 	if (null != NULL) {
@@ -1065,8 +1146,6 @@ note_errors(struct v5 *v, struct sets *l)
 		v->nbad++;
 		fprintf(v->log, "The cells cannot be checked: parts of files "
 		    "can be missing without a message.\n");
-		for (i = 0; i < l->n; i++)
-			l->s[i].src.leaks = true;
 	}
 	if (res.nerr + res.nfix > 0) {
 		v->nbad++;
@@ -1105,7 +1184,7 @@ advfs5_salvage(const advfs5_dev_t *vol, uint32_t n, const char *dir,
 	if (rc != ADVFS_E_OK) {
 		fprintf(stderr, "not enough memory\n");
 	} else {
-		note_errors(&v, &l);
+		note_errors(&v);
 		for (i = 0; i < l.n; i++) {
 			set[i].src = &l.s[i].src;
 			set[i].name = l.s[i].name;

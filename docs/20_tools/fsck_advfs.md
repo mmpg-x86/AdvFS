@@ -1985,7 +1985,7 @@ Some messages about single files:
 | Message | Meaning |
 |---------|---------|
 | `the target of the link is cut off` | The symbolic link was made with a shorter target. |
-| `not complete: a file with size <n> and <m> pages is not possible here` | The target refused the size or a position in the file. |
+| `not complete: a file with size <n> and <m> pages of 8 KB is not possible here` | The target refused the size or a position in the file. |
 | `the size is lost, the copy has all pages` | The stored size is negative. |
 | `its name is lost, the copy is in lost+found` | No directory names the file or folder. |
 | `the file is lost` | A name leads to a file that cannot be read. |
@@ -2043,7 +2043,8 @@ $ fsck_advfs -S saved a.img
 
 Volume 1 is always needed.  Without it `-S` says `volume 1 is missing, and
 nothing can be found without it` and exits with 8.  Another missing volume is
-named, and what can be found without it is copied.
+named, and what can be found without it is copied.  Files that are on the given
+volumes only are complete.
 
 These messages say that something can be missing.  Each counts as a problem.
 
@@ -2053,7 +2054,9 @@ These messages say that something can be missing.  Each counts as a problem.
 | `The log has changes for a volume that was not given.` | |
 | `Volume <v> is missing: files can lack a part, or be missing.` | |
 | `The table of volumes cannot be used (<why>): volumes can be missing.` | |
-| `The map of the cell file of volume <v> is lost: <n> of its blocks were found on the volume, others can be missing.` | |
+| `The map of the cell file of volume <v> is lost: <n> of its blocks were found on the volume, others can be missing.` | Also if the map has a hole, or is larger than the volume. |
+| `<n> blocks of volume <v> could not be read, and can be such ones.` | After the line above. |
+| `Volume <v> has <n> blocks, but its device only <m>.` | The header is damaged, or the end of the device is missing. |
 | `The cells cannot be checked: parts of files can be missing without a message.` | For example because a volume is missing. |
 | `Block of cells <n> of volume <v> cannot be used: files can be missing.` | |
 | `The directory of filesets cannot be used (<why>): files are looked for by their cells.` | |
@@ -2064,7 +2067,11 @@ These messages say that something can be missing.  Each counts as a problem.
 | `"<name>" (file <n>): left out, its number is too large for this program` | `-S` copies files with numbers of up to 32 bits. |
 | `Fileset <n> has numbers up to <m>: files above <k> are left out.` | The same. |
 | `"<name>" (file <n>): not complete: the file has lost a part of its extent map (<why>)` | Or `of its cells`. |
-| `"<name>" (file <n>): <m> blocks could not be read` | They are holes in the copy. |
+| `"<name>" (file <n>): <m> blocks could not be read` | They are holes in the copy.  Those on a missing volume count, too. |
+
+This one is only a note: `"<name>" (file <n>): note: <m> blocks behind the end of
+the file are left out`.  A power cut leaves such blocks when data was written,
+but not yet the new size.
 
 The exit status is 0 without a problem and 4 with one, also if there is no
 fileset.  It is 8 if the copy could not start or was stopped, for example

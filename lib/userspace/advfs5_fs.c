@@ -1074,7 +1074,8 @@ found_put(advfs5_view_t *fs, advfs5_map_t *map, uint32_t vd, uint64_t blk,
 }
 
 int
-advfs5_fs_find_cells(advfs5_view_t *fs, uint32_t vd, uint64_t *cnt)
+advfs5_fs_find_cells(advfs5_view_t *fs, uint32_t vd, uint64_t *cnt,
+    uint64_t *nbad)
 {
 	const struct advfs5_blk_owner owner = {
 		.magic = ADVFS5_BLK_CELLS,
@@ -1083,26 +1084,34 @@ advfs5_fs_find_cells(advfs5_view_t *fs, uint32_t vd, uint64_t *cnt)
 	advfs5_map_t map;
 	struct found *f = NULL;
 	size_t n = 0, alloc = 0, i;
-	uint64_t blk;
+	uint64_t blk, end;
 	uint8_t *buf;
 	int rc = ADVFS_E_OK;
 
-	*cnt = 0;
+	*cnt = *nbad = 0;
+	if (vd > ADVFS5_MAX_VD || fs->vol[vd] == NULL) {
+		snprintf(fs->why, sizeof(fs->why), "volume %u is missing", vd);
+		return ADVFS_E_NOENT;
+	}
+	end = advfs5_vol_blks(fs->vol[vd]);
 	memset(&map, 0, sizeof(map));
 	buf = malloc(fs->blk_size);
 	if (buf == NULL)
 		return no_memory(fs);
-	for (blk = 0; rc == ADVFS_E_OK && blk < fs->vol[vd]->nblk; blk++) {
+	for (blk = 0; rc == ADVFS_E_OK && blk < end; blk++) {
 		const advfs5_blk_t *h = (const void *)buf;
 		struct advfs5_blk_owner own = owner;
 
-		if (advfs5_fs_raw(fs, vd, blk, buf) != ADVFS_E_OK ||
-		    ADVFS_R32(h->magic) != ADVFS5_BLK_CELLS)
+		if (advfs5_fs_raw(fs, vd, blk, buf) != ADVFS_E_OK) {
+			(*nbad)++;
+			continue;
+		}
+		if (ADVFS_R32(h->magic) != ADVFS5_BLK_CELLS)
 			continue;
 		/* The place is what is looked for.  A cell file has no more
 		 * blocks than its volume. */
 		own.pos = ADVFS_R64(h->pos);
-		if (own.pos < fs->vol[vd]->nblk &&
+		if (own.pos < end &&
 		    advfs5_blk_check(buf, fs->blk_size,
 		    fs->vol[vd]->h->meta_uuid, advfs5_addr(vd, blk), &own) ==
 		    ADVFS5_BLK_OK)

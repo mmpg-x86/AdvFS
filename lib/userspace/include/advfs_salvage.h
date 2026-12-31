@@ -42,12 +42,13 @@ typedef struct advfs_src_ops {
 	 * say how large a file is.
 	 *
 	 * copy: write the data of a file to fd, which is empty, and count what
-	 * could not be read in *lost.  ADVFS_E_CORRUPT: no such file is
-	 * possible in the target.  left: whether a file without a name that was
+	 * could not be read in *lost, and what was written behind the end of
+	 * the file, which is no damage, in *behind.  ADVFS_E_CORRUPT: no such file is possible in the
+	 * target.  left: whether a file without a name that was
 	 * found by its mcell was not deleted.
 	 */
 	int	(*copy)(const advfs_src_t *src, const advfs_file_t *f, int fd,
-		    uint32_t *lost);
+		    uint32_t *lost, uint32_t *behind);
 	bool	(*is_dir)(const advfs_src_t *src, const advfs_file_t *f);
 	bool	(*left)(const advfs_src_t *src, const advfs_file_t *f);
 	/* Page i of a run with blocks */

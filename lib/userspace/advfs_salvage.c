@@ -197,7 +197,8 @@ write_error(void)
  * size in the attributes is not possible, the file ends behind its last block.
  */
 static int NOINLINE
-file_copy(struct sv *sv, const advfs_file_t *f, int fd, uint32_t *lost)
+file_copy(struct sv *sv, const advfs_file_t *f, int fd, uint32_t *lost,
+    uint32_t *behind)
 {
 	uint8_t buf[ADVFS_PGSZ];
 	int64_t size, pos;
@@ -205,13 +206,13 @@ file_copy(struct sv *sv, const advfs_file_t *f, int fd, uint32_t *lost)
 	size_t len, off;
 	ssize_t n;
 
-	*lost = 0;
+	*lost = *behind = 0;
 	size = f->has_attr && f->attr.size >= 0 ? f->attr.size :
 	    (int64_t)f->map.npages * ADVFS_PGSZ;
 	if (ftruncate(fd, 0) != 0)
 		return ADVFS_E_IO;
 	if (sv->src->op->copy != NULL)
-		return sv->src->op->copy(sv->src, f, fd, lost);
+		return sv->src->op->copy(sv->src, f, fd, lost, behind);
 	for (r = 0; r < f->map.nrun; r++) {
 		const advfs_run_t *x = &f->map.run[r];
 
@@ -811,6 +812,17 @@ copy_symlink(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	return ADVFS_E_OK;
 }
 
+static void NOINLINE
+note_left(struct sv *sv, const advfs_file_t *f, const char *name, uint32_t n)
+{
+	char nm[4U * ADVFS_DIR_MAX_NAME + 8U];
+
+	fprintf(sv->log, "\"%s\" (%s %u): note: %u %s behind the end of the "
+	    "file are left out\n", advfs_name_str(name,
+	    (uint32_t)strlen(name), nm, sizeof(nm)), words(sv)->num,
+	    f->tag.num, n, words(sv)->page);
+}
+
 /* Blocks behind the end of a file can be allocated in advance, or the size is
  * damaged.  Without data in them it does not matter which. */
 static void NOINLINE
@@ -820,7 +832,6 @@ note_behind(struct sv *sv, const advfs_file_t *f, const char *name)
 	uint8_t page[ADVFS_PGSZ];
 	uint64_t end, from;
 	bool data = false;
-	char nm[4U * ADVFS_DIR_MAX_NAME + 8U];
 	uint32_t i, n = 0;
 
 	if (!f->has_attr || f->attr.size < 0)
@@ -844,9 +855,7 @@ note_behind(struct sv *sv, const advfs_file_t *f, const char *name)
 		    "file are left out, and they have data: the size can be "
 		    "wrong", n);
 	else if (n > 0)
-		fprintf(sv->log, "\"%s\" (tag %u): note: %u pages behind the "
-		    "end of the file are left out\n", advfs_name_str(name,
-		    (uint32_t)strlen(name), nm, sizeof(nm)), f->tag.num, n);
+		note_left(sv, f, name, n);
 }
 
 /* The frags of Tru64 are smaller than a page */
@@ -914,7 +923,7 @@ static int
 copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 {
 	uint64_t kb, npages;
-	uint32_t num = f->tag.num, lost, type, dir, was;
+	uint32_t num = f->tag.num, lost, behind, type, dir, was;
 	int fd, rc = ADVFS_E_OK;
 	bool guess;
 
@@ -979,11 +988,11 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	(void)seen(sv, num, true);
 	if (f->has_attr && f->attr.size < 0)
 		bad(sv, name, num, "the size is lost, the copy has all pages");
-	rc = file_copy(sv, f, fd, &lost);
+	rc = file_copy(sv, f, fd, &lost, &behind);
 	if (rc == ADVFS_E_CORRUPT) {
 		bad(sv, name, num, "not complete: a file with size %lld and "
-		    "%u pages is not possible here", (long long)f->attr.size,
-		    f->map.npages);
+		    "%u pages of 8 KB is not possible here",
+		    (long long)f->attr.size, f->map.npages);
 		rc = ADVFS_E_OK;
 	} else if (rc != ADVFS_E_OK)
 		bad(sv, name, num, "writing: %s", strerror(errno));
@@ -1011,6 +1020,8 @@ copy_entry(struct sv *sv, const advfs_file_t *f, int dfd, const char *name)
 	if (lost > 0)
 		bad(sv, name, num, "%u %s could not be read", lost,
 		    words(sv)->page);
+	if (behind > 0)
+		note_left(sv, f, name, behind);
 	note_behind(sv, f, name);
 	keep_name(sv, f, name);
 	if (rc == ADVFS_E_OK)
@@ -1450,7 +1461,8 @@ copy_fileset(const advfs_src_t *src, int top, mode_t mode, bool made,
 
 	rc = open_tag(&sv, ADVFS_TAG_ROOT, &root);
 	if (rc != ADVFS_E_OK) {
-		bad(&sv, "/", ADVFS_TAG_ROOT, "the tag is damaged");
+		bad(&sv, "/", ADVFS_TAG_ROOT, "the %s is damaged",
+		    words(&sv)->num);
 		rc = scan_cells(&sv, top, NULL, &root);
 	}
 	have_root = rc == ADVFS_E_OK;

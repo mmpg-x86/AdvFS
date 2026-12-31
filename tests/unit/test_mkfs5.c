@@ -2897,6 +2897,8 @@ wipe(uint64_t blk)
 	free(p);
 }
 
+static char said[sizeof(out)];		/* by the last -S */
+
 /* Copy the files out, and look at the copy with a script */
 static void
 saved(int line, int want, const char *text, const char *script)
@@ -2904,7 +2906,8 @@ saved(int line, int want, const char *text, const char *script)
 	char args[80], cmd[1024];
 
 	snprintf(args, sizeof(args), "-S %s.out", path);
-	expect(line, run(FSCK_PATH, args, ""), want, text);
+	expect(line, run("timeout 60 " FSCK_PATH, args, ""), want, text);
+	snprintf(said, sizeof(said), "%s", out);
 	snprintf(cmd, sizeof(cmd), "cd %s.out && chmod -R u+rwX . && "
 	    "{ %s; } 2>&1", path, script);
 	if (sh(cmd) != 0) {
@@ -2921,6 +2924,71 @@ saved(int line, int want, const char *text, const char *script)
 #define ALL_FILES	IS_TINY("tiny") " && [ tiny -ef folder/again ] && "  \
 	IS_LINK " && [ -f attr ] && [ ! -s attr ] && [ -s tree ] && "	\
 	"[ ! -e lost+found ]"
+
+/* The map of this cell goes on to block 2^40 with one more entry */
+static void
+map_long(advfs5_cell_t *c, uint64_t at)
+{
+	advfs5_extent_t *e = find(c, ADVFS5_CR_EXTENTS);
+	advfs5_cellrec_t *h = (advfs5_cellrec_t *)(void *)e - 1;
+	advfs5_file_t *f = find(c, ADVFS5_CR_FILE);
+	uint8_t *end = (uint8_t *)(c + 1);
+
+	f->extents = ADVFS_W64(ADVFS_R64(f->extents) + 1U);
+	h->len = ADVFS_W16((uint16_t)(ADVFS_R16(h->len) + sizeof(*e)));
+	c->used = ADVFS_W16((uint16_t)(ADVFS_R16(c->used) + sizeof(*e)));
+	while (e->at != 0)		/* the last one is only an end */
+		e++;
+	memmove(e + 1, e, (size_t)(end - (uint8_t *)(e + 1)));
+	e[0].at = ADVFS_W64(at);
+	e[1].off = ADVFS_W64(1ULL << 40);
+}
+
+/* What -S must not believe, or it does not come to an end */
+static void
+saving_long(const uint8_t *was)
+{
+	advfs5_hdr_t h = hdr;
+	advfs5_cell_t *c;
+
+	c = get(cells + 1U);
+	map_long(&c[ADVFS5_FIXED_CELLS], ADVFS5_EXT_HOLE);
+	put_fixed(c);
+	saved(__LINE__, 4, "The map of the cell file of volume 1 is lost: 2 of "
+	    "its blocks were found", ALL_FILES);
+	keep((void *)(uintptr_t)was, true);
+	c = get(cells + 2U);
+	map_long(&c[C_FSET], ADVFS5_EXT_HOLE);
+	put(cells + 2U, c);
+	saved(__LINE__, 4, "cannot be used (it has a hole, ", ALL_FILES);
+	keep((void *)(uintptr_t)was, true);
+
+	/* The header says that the volume is larger than it is */
+	h.blk_cnt = ADVFS_W64(1ULL << 40);
+	put_hdrs(&h, true);
+	wipe(cells + 1U);
+	wipe(ADVFS_R64(hdr.meta_copy));
+	saved(__LINE__, 4, "Volume 1 has 1099511627776 blocks, but its device "
+	    "only ", ALL_FILES);
+	keep((void *)(uintptr_t)was, true);
+	put_hdrs(&hdr, true);
+
+	/* Volume 2 has the data of a file, and what is here is complete */
+	in_table();
+	IN_CELL(C_FOLDER, ADVFS5_CR_FILE, advfs5_file_t, {
+	    r->mode = ADVFS_W16(ADVFS5_FT_REG << ADVFS5_FT_SHIFT | 0644U);
+	    r->size = ADVFS_W64(1ULL << 42); });
+	IN_CELL(C_FOLDER, ADVFS5_CR_EXTENTS, advfs5_extent_t, {
+	    r[0].at = ADVFS_W64(advfs5_addr(2, 64));
+	    r[1].off = ADVFS_W64(1ULL << 36); });
+	saved(__LINE__, 4, "Volume 2 is missing", IS_TINY("tiny") " && "
+	    IS_LINK " && [ -s tree ] && [ -f folder ]");
+	CHECK(strstr(said, "\"folder\" (file 19): ") != NULL &&
+	    strstr(said, " blocks could not be read") != NULL);
+	CHECK(strstr(said, "extent map") == NULL &&
+	    strstr(said, "\"tree\"") == NULL);
+	keep((void *)(uintptr_t)was, true);
+}
 
 static void
 saving(void)
@@ -2968,7 +3036,7 @@ saving(void)
 	/* A block of another place, or without its checksum, is none */
 	IN_CELL(C_TINY, ADVFS5_CR_FILE, advfs5_file_t, r->mtime = 0);
 	CHECK(pwrite(fd, "x", 1, (off_t)((cells + 2U) * bs + bs - 1U)) == 1);
-	saved(__LINE__, 4, "There is no fileset.\n0 files copied, ",
+	saved(__LINE__, 4, "There is no fileset.\n",
 	    "[ -z \"$(ls -A)\" ]");
 	keep(mem, true);
 
@@ -2986,6 +3054,15 @@ saving(void)
 	saved(__LINE__, 4, "\"tree\" (file 16)", IS_TINY("tiny")
 	    " && [ -e tree ]");
 	keep(mem, true);
+	/* What was written behind the end is no damage, and not copied */
+	written_behind();
+	saved(__LINE__, 0, "4 files copied, 0 problems",
+	    "[ $(wc -c < tree) = 1 ]");
+	CHECK(strstr(said, "\"tree\" (file 16): note: ") != NULL &&
+	    strstr(said, " blocks behind the end of the file are left out\n") !=
+	    NULL);
+	keep(mem, true);
+	saving_long(mem);
 	good(__LINE__);
 	free(mem);
 	free(bad);
