@@ -119,6 +119,8 @@ enum advfs_t64_use {
 typedef struct advfs_t64_bf {
 	enum advfs_t64_use use;
 	uint32_t	 vd;		/* where its primary mcell is */
+	uint32_t	 set, num;	/* its tags, 0 for a reserved file */
+	bool		 dead;		/* it is being deleted */
 	const advfs_map_t *map;		/* its own blocks */
 	uint32_t	 pages;		/* those behind were never written, and
 					 * have what was there before */

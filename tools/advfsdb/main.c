@@ -3,8 +3,8 @@
 /*
  * advfsdb -- AdvFS file system debugger
  *
- * Usage: advfsdb [-r] [-V volume]... [-v index] [--rw] <volume> <command>
- *                [args]
+ * Usage: advfsdb [-r] [-V volume]... [-v index] [-s fileset] [--rw]
+ *                <volume> <command> [args]
  *
  * Shows what is on the volumes of a domain, down to single records, and
  * changes single fields with --rw.  Without --rw nothing is ever written.
@@ -13,7 +13,9 @@
  * with -V.
  *
  * A file is named by its path or by "#<tag>".  Block numbers are in units of
- * ADVFS_PGSZ (8192 bytes).
+ * ADVFS_PGSZ (8192 bytes).  On volumes made by Tru64 UNIX they count 512 bytes,
+ * as the volumes themselves do; -s selects one of their filesets.  Nothing can
+ * be written there.
  *
  * The exit status is 0, 1 if something is wrong with the volume or not found,
  * and 2 for a usage error or a volume that cannot be opened.
@@ -29,6 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "advfs/ods_tru64.h"
 #include "advfs/ods_validate.h"
 #include "advfs/advfs_errno.h"
 #include "advfs_check.h"
@@ -152,6 +155,24 @@ file_arg(struct db *db, const char *s, uint32_t *tag)
 	    "cannot be looked up");
 }
 
+/* Open a file of this fileset */
+int
+tag_file(struct db *db, uint32_t num, advfs_file_t *f)
+{
+	const advfs_src_ops_t *op = db->src.op;
+	advfs_tag_record_t rec;
+	int rc = op->open(&db->src, num, f);
+
+	/* A clone also finds what was made later in the original */
+	if (rc == ADVFS_E_OK && op->own != NULL && !op->own(&db->src, f) &&
+	    (op->tag(&db->src, num, &rec) != ADVFS_E_OK ||
+	    !(ADVFS_R16(rec.u.inuse.seqNo) & ADVFS_TD_IN_USE))) {
+		advfs_file_close(f);
+		rc = ADVFS_E_NOENT;
+	}
+	return rc;
+}
+
 int
 file_open(struct db *db, const char *s, advfs_file_t *f)
 {
@@ -160,7 +181,7 @@ file_open(struct db *db, const char *s, advfs_file_t *f)
 
 	if (file_arg(db, s, &tag) != 0)
 		return EX_BAD;
-	rc = db->src.op->open(&db->src, tag, f);
+	rc = tag_file(db, tag, f);
 	if (rc == ADVFS_E_NOENT)
 		return fail("tag %u is not in use", tag);
 	if (rc != ADVFS_E_OK)
@@ -248,7 +269,7 @@ rsv_page(struct db *db, uint32_t vd, enum advfs_rsv file, uint32_t page,
 bool
 next_file(struct db *db, uint32_t num, advfs_file_t *f)
 {
-	int rc = db->src.op->open(&db->src, num, f);
+	const int rc = tag_file(db, num, f);
 
 	if (rc != ADVFS_E_OK && rc != ADVFS_E_NOENT) {
 		(void)fail("tag %u has no valid mcell", num);
@@ -290,6 +311,13 @@ walk_name(const advfs_dirent_t *de, void *arg)
 	if (strcmp(de->name, ".") == 0 || strcmp(de->name, "..") == 0)
 		return 0;
 	w->stale = true;
+	/* A file of Tru64 can be found without the tag directory */
+	if (num >= ntags(w->db)) {
+		w->broken = true;
+		if (w->fn != NULL)
+			w->fn(w, de);
+		return 0;
+	}
 	rc = w->db->src.op->open(&w->db->src, num, &f);
 	w->broken = rc != ADVFS_E_OK && rc != ADVFS_E_NOENT;
 	if (rc == ADVFS_E_OK) {
@@ -855,22 +883,39 @@ cmd_fileset(struct db *db)
 /* ------------------------------------------------------------------ */
 
 void
-print_runs(const advfs_file_t *f)
+print_runs(const struct db *db, const advfs_file_t *f)
 {
-	uint32_t i;
+	const uint32_t blks = db->dom.tru64 ? ADVFS_T64_PG_BLKS : 1U;
+	uint32_t i, n = 0;
 
-	printf("Extent map: %u pages, %u blocks, %u runs, %u mcells\n",
-	    f->map.npages, f->map.nblks, f->map.nrun, f->map.ncell);
+	for (i = 0; i < f->map.nrun; i++) {
+		const advfs_run_t *r = &f->map.run[i];
+
+		if (r->blk != ADVFS_XTNT_TERM && r->vd != 0 &&
+		    r->blk != ADVFS_PERM_HOLE_START)
+			n += r->cnt * blks;
+	}
+	printf("Extent map: %u pages, %u blocks, %u runs", f->map.npages, n,
+	    f->map.nrun);
+	if (!db->dom.tru64)
+		printf(", %u mcells", f->map.ncell);
+	printf("\n");
 	for (i = 0; i < f->map.nrun; i++) {
 		const advfs_run_t *r = &f->map.run[i];
 
 		if (r->blk == ADVFS_XTNT_TERM)
 			printf("  pages %u-%u: hole\n", r->page,
 			    r->page + r->cnt - 1U);
+		else if (r->blk == ADVFS_PERM_HOLE_START)
+			printf("  pages %u-%u: hole, also in the original\n",
+			    r->page, r->page + r->cnt - 1U);
+		else if (r->vd == 0)
+			printf("  page %u: %u KB at slot %u of the frag file\n",
+			    r->page, r->idx, r->blk);
 		else
 			printf("  pages %u-%u: volume %u blocks %u-%u\n",
 			    r->page, r->page + r->cnt - 1U, r->vd, r->blk,
-			    r->blk + r->cnt - 1U);
+			    r->blk + r->cnt * blks - 1U);
 	}
 	if (f->map.err != ADVFS_MAP_OK)
 		printf("  DAMAGED: the file %s\n", f->map.why);
@@ -914,9 +959,11 @@ print_props(struct db *db, const advfs_file_t *f)
 		(void)fail("not enough memory");
 		return false;
 	}
-	if (p.nprop > 0)
+	if (p.nprop > 0 && p.ncell > 0)
 		printf("Extended attributes: %u in %u mcells\n", p.nprop,
 		    p.ncell - 1U);
+	else if (p.nprop > 0)
+		printf("Extended attributes: %u\n", p.nprop);
 	for (i = 0; i < p.nprop; i++) {
 		const advfs_prop_t *e = &p.prop[i];
 
@@ -968,7 +1015,7 @@ cmd_stat(struct db *db)
 		printf("Target: %s\n", advfs_name_str(target,
 		    (uint32_t)f.attr.size, nm, sizeof(nm)));
 	ret = print_props(db, &f) ? 0 : EX_BAD;
-	print_runs(&f);
+	print_runs(db, &f);
 	if (f.map.err != ADVFS_MAP_OK)
 		ret = EX_BAD;
 	advfs_file_close(&f);
@@ -1026,7 +1073,7 @@ cmd_tag(struct db *db)
 		print_attr(&f);
 		if (!print_props(db, &f) || f.map.err != ADVFS_MAP_OK)
 			ret = EX_BAD;
-		print_runs(&f);
+		print_runs(db, &f);
 	}
 	advfs_file_close(&f);
 	return ret;
@@ -1210,7 +1257,7 @@ cmd_names(struct db *db)
 /* block                                                              */
 /* ------------------------------------------------------------------ */
 
-static void
+void
 hex_dump(const uint8_t *page)
 {
 	uint32_t i, j;
@@ -1273,14 +1320,13 @@ show_bmt(struct db *db, uint32_t blk, const uint8_t *page)
 	return rc == ADVFS_E_OK ? 0 : EX_BAD;
 }
 
-static int
+int
 show_tagdir(struct db *db, uint32_t blk, const uint8_t *page)
 {
 	advfs_tdir_pg_t td;
 	uint32_t i, first;
 	bool ok;
 
-	(void)db;
 	(void)blk;
 	memcpy(&td, page, sizeof(td));
 	ok = advfs_tdir_pg_hdr_validate(&td.tpPgHdr) == ADVFS_E_OK;
@@ -1296,7 +1342,7 @@ show_tagdir(struct db *db, uint32_t blk, const uint8_t *page)
 		printf("  anchor: free list from %u, %u pages\n",
 		    ADVFS_R32(td.tMapA[0].u.anchor.freeListHead),
 		    ADVFS_R32(td.tMapA[0].u.anchor.unInitPg));
-	for (i = 1; i < ADVFS_TD_TAGS_PG; i++) {
+	for (i = first > 0 && db->dom.tru64 ? 0 : 1; i < ADVFS_TD_TAGS_PG; i++) {
 		const advfs_tag_record_t *r = &td.tMapA[i];
 		uint16_t seq = ADVFS_R16(r->u.inuse.seqNo);
 
@@ -1386,7 +1432,7 @@ show_sbm(struct db *db, uint32_t blk, const uint8_t *page)
 	return 0;
 }
 
-static int
+int
 show_log(struct db *db, uint32_t blk, const uint8_t *page)
 {
 	const advfs_log_rec_hdr_t *rec;
@@ -1496,6 +1542,17 @@ print_owner(struct walk *w, const advfs_dirent_t *de)
 	w->arg = hit;
 }
 
+bool
+print_paths(struct db *db, uint8_t *hit)
+{
+	struct walk w;
+
+	if (!walk_tree(db, &w, print_owner, hit))
+		return false;
+	walk_free(&w);
+	return true;
+}
+
 static int
 cmd_owner(struct db *db)
 {
@@ -1505,7 +1562,6 @@ cmd_owner(struct db *db)
 	int ret = 0;
 	advfs_sbm_page_t pg;
 	advfs_file_t f;
-	struct walk w;
 	bool alloc;
 
 	if (!num_arg(db->argv[0], "block number", &blk))
@@ -1559,12 +1615,8 @@ cmd_owner(struct db *db)
 	}
 	if (ntags(db) > ADVFS_TAG_ROOT && hits[ADVFS_TAG_ROOT])
 		printf("  /\n");
-	if (nhit > 0) {
-		if (walk_tree(db, &w, print_owner, hits))
-			walk_free(&w);
-		else
-			ret = EX_BAD;
-	}
+	if (nhit > 0 && !print_paths(db, hits))
+		ret = EX_BAD;
 	free(hits);
 	if (n == 0)
 		printf("  no owner\n");
@@ -2146,34 +2198,56 @@ static const struct {
 	const char	*name;
 	int		 min, max;	/* number of arguments */
 	int		(*fn)(struct db *db);
+	int		(*t64)(struct db *db);	/* NULL: not for Tru64 */
+	enum { NONE, DOMAIN, FILESET } needs;	/* what is open for t64 */
 	const char	*args;
 	const char	*help;
 } cmds[] = {
-	{ "verify", 0, 0, cmd_verify, "", "check everything, like fsck -n" },
-	{ "domain", 0, 0, cmd_domain, "", "identity and attributes" },
-	{ "volumes", 0, 0, cmd_volumes, "", "volumes and their metadata" },
-	{ "fileset", 0, 0, cmd_fileset, "", "the fileset" },
-	{ "ls", 0, 2, cmd_ls, "[-l] [file]", "list a directory" },
-	{ "dir", 1, 1, cmd_dir, "<tag>", "list a directory by tag" },
-	{ "stat", 1, 1, cmd_stat, "<file>", "attributes and extents" },
-	{ "cat", 1, 1, cmd_cat, "<file>", "write the content to stdout" },
-	{ "tag", 1, 1, cmd_tag, "<tag|file>", "tag, mcells and records" },
-	{ "names", 0, 1, cmd_names, "[tag]", "all paths, or those of a tag" },
-	{ "block", 1, 3, cmd_block, "<n> [as <type>]",
-	    "show a block; bmt, tagdir, dir, sbm, log, super" },
-	{ "owner", 1, 1, cmd_owner, "<n>", "what a block is used for" },
-	{ "frag", 0, 0, cmd_frag, "", "fragmentation of files and space" },
-	{ "orphans", 0, 0, cmd_orphans, "", "files without a path" },
-	{ "log", 0, 2, cmd_log, "[replay [--dry-run]]",
+	{ "verify", 0, 0, cmd_verify, t64_verify, NONE,
+	    "", "check everything, like fsck -n" },
+	{ "domain", 0, 0, cmd_domain, t64_domain, DOMAIN,
+	    "", "identity and attributes" },
+	{ "volumes", 0, 0, cmd_volumes, t64_volumes, DOMAIN,
+	    "", "volumes and their metadata" },
+	{ "fileset", 0, 0, cmd_fileset, t64_fileset, DOMAIN,
+	    "", "the fileset" },
+	{ "ls", 0, 2, cmd_ls, cmd_ls, FILESET,
+	    "[-l] [file]", "list a directory" },
+	{ "dir", 1, 1, cmd_dir, cmd_dir, FILESET,
+	    "<tag>", "list a directory by tag" },
+	{ "stat", 1, 1, cmd_stat, cmd_stat, FILESET,
+	    "<file>", "attributes and extents" },
+	{ "cat", 1, 1, cmd_cat, cmd_cat, FILESET,
+	    "<file>", "write the content to stdout" },
+	{ "tag", 1, 1, cmd_tag, t64_tag, FILESET,
+	    "<tag|file>", "tag, mcells and records" },
+	{ "names", 0, 1, cmd_names, cmd_names, FILESET,
+	    "[tag]", "all paths, or those of a tag" },
+	{ "block", 1, 3, cmd_block, t64_block, DOMAIN,
+	    "<n> [as <type>]",
+	    "show a block; bmt, tagdir, dir, sbm, log, super; "
+	    "on Tru64\n    also frag, index" },
+	{ "owner", 1, 1, cmd_owner, t64_owner, DOMAIN,
+	    "<n>", "what a block is used for" },
+	{ "frag", 0, 0, cmd_frag, NULL, NONE,
+	    "", "fragmentation of files and space" },
+	{ "orphans", 0, 0, cmd_orphans, cmd_orphans, FILESET,
+	    "", "files without a path" },
+	{ "log", 0, 2, cmd_log, NULL, NONE,
+	    "[replay [--dry-run]]",
 	    "show or replay the journal" },
-	{ "export", 1, 1, cmd_export, "json", "all metadata as JSON" },
-	{ "metadump", 1, ADVFS_MAX_VDI + 2, cmd_metadump,
+	{ "export", 1, 1, cmd_export, NULL, NONE,
+	    "json", "all metadata as JSON" },
+	{ "metadump", 1, ADVFS_MAX_VDI + 2, cmd_metadump, cmd_metadump, NONE,
 	    "[-n [-l]] <image>...",
 	    "copy the metadata; -n: real names, -l: log of Tru64" },
-	{ "salvage", 1, 1, cmd_salvage, "<dir>", "copy all files to dir" },
-	{ "repair", 4, 4, cmd_repair, "tag <n> <field> <value>",
+	{ "salvage", 1, 1, cmd_salvage, cmd_salvage, NONE,
+	    "<dir>", "copy all files to dir" },
+	{ "repair", 4, 4, cmd_repair, NULL, NONE,
+	    "tag <n> <field> <value>",
 	    "set an attribute (--rw)" },
-	{ "poke", 3, 3, cmd_poke, "<n> <offset> <hex>",
+	{ "poke", 3, 3, cmd_poke, NULL, NONE,
+	    "<n> <offset> <hex>",
 	    "write bytes to a block (--rw)" },
 };
 
@@ -2182,11 +2256,13 @@ usage(void)
 {
 	size_t i;
 
-	fprintf(stderr, "usage: advfsdb [-r] [-V volume]... [-v index] [--rw] "
-	    "<volume> <command> [args]\n"
+	fprintf(stderr, "usage: advfsdb [-r] [-V volume]... [-v index] "
+	    "[-s fileset] [--rw]\n               <volume> <command> [args]\n"
 	    "  -r         replay the journal in memory first\n"
 	    "  -V volume  another volume of the domain\n"
 	    "  -v index   the volume that block numbers are on (1)\n"
+	    "  -s fileset a fileset by name or \"#<tag>\", only for "
+	    "volumes of Tru64\n"
 	    "  --rw       allow commands that write\n"
 	    "A file is a path or \"#<tag>\".  Commands:\n");
 	for (i = 0; i < ARRAY_LEN(cmds); i++)
@@ -2212,6 +2288,33 @@ replay_first(struct db *db)
 	return ret;
 }
 
+/* A command for volumes made by Tru64 UNIX */
+static int
+run_tru64(struct db *db, size_t c, bool replay)
+{
+	int ret = 0;
+
+	if (cmds[c].t64 == NULL) {
+		(void)fail("%s does not work with volumes made by Tru64 UNIX",
+		    cmds[c].name);
+		return EX_USE;
+	}
+	if (cmds[c].needs == NONE) {
+		if (replay || db->set_arg != NULL) {
+			(void)fail("%s has no use for %s", cmds[c].name,
+			    replay ? "-r" : "-s");
+			return EX_USE;
+		}
+	} else {
+		ret = t64_open(db, replay, cmds[c].needs == FILESET);
+	}
+	if (ret == 0)
+		ret = cmds[c].t64(db);
+	if (cmds[c].needs != NONE)
+		advfs_t64_close(&db->t64);
+	return ret;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2234,6 +2337,8 @@ main(int argc, char *argv[])
 		} else if (strcmp(argv[i], "-v") == 0 && i + 1 < argc) {
 			if (!num_arg(argv[++i], "volume index", &db.vd))
 				return EX_USE;
+		} else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
+			db.set_arg = argv[++i];
 		} else {
 			return usage();
 		}
@@ -2264,22 +2369,22 @@ main(int argc, char *argv[])
 	if (!advfs_io_posix_std())
 		return EX_USE;
 	if (advfs_dom_open(&db.dom, paths, npaths, db.rw ? ADVFS_DOM_RW :
-	    cmds[c].fn == cmd_metadump ? ADVFS_DOM_TRU64 : 0) != ADVFS_E_OK)
+	    ADVFS_DOM_TRU64) != ADVFS_E_OK)
 		return EX_USE;
-	if (db.dom.tru64 && replay) {
-		(void)fail("only Tru64 UNIX can replay the log of this volume");
-		advfs_dom_close(&db.dom);
-		return EX_USE;
-	}
-	if (!db.dom.tru64 && advfs_dom_vol(&db.dom, db.vd) == NULL) {
+	if (db.dom.tru64) {
+		ret = run_tru64(&db, c, replay);
+	} else if (db.set_arg != NULL) {
+		(void)fail("-s is only for volumes made by Tru64 UNIX");
+		ret = EX_USE;
+	} else if (advfs_dom_vol(&db.dom, db.vd) == NULL) {
 		(void)fail("there is no volume %u", db.vd);
-		advfs_dom_close(&db.dom);
-		return EX_USE;
+		ret = EX_USE;
+	} else {
+		ret = replay ? replay_first(&db) : 0;
+		advfs_src_own(&db.src, &db.dom);
+		if (ret == 0)
+			ret = cmds[c].fn(&db);
 	}
-	ret = replay ? replay_first(&db) : 0;
-	advfs_src_own(&db.src, &db.dom);
-	if (ret == 0)
-		ret = cmds[c].fn(&db);
 	if (ret == 0 && db.damaged)
 		ret = EX_BAD;
 	advfs_dom_close(&db.dom);

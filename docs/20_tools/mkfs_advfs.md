@@ -131,7 +131,7 @@ All other commands of the tools refuse it, also `fsck_advfs -p` and `-y`.
 
 ```
 $ fsck_advfs -p t.img
-t.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb metadump" can read it.  Nothing was changed
+t.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can read it.  Nothing was changed
 ```
 
 ### What is on the new volume

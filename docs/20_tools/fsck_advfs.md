@@ -826,7 +826,7 @@ metadata.  The other tools that open volumes, and the other commands of
 `advfsdb`, refuse them, each with its own exit status:
 
 ```
-x.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb metadump" can read it.  Nothing was changed
+x.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can read it.  Nothing was changed
 ```
 
 Neither `-n` nor `-S` writes to the volumes.  Give all volumes of the domain.
