@@ -608,6 +608,7 @@ static int t64_fill_hole(struct inode *inode, loff_t pos, loff_t length,
 	return t64_fill(inode, page, min_t(u64, want, count), pos);
 }
 
+/* With IOMAP_REPORT it is where the blocks are, whatever they have in them */
 int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
     unsigned int flags, struct iomap *iomap, struct iomap *srcmap)
 {
@@ -669,6 +670,8 @@ int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	}
 	iomap->type = IOMAP_MAPPED;
 	iomap->bdev = t64_vol(sb, vd)->bdev;
+	if (!(flags & IOMAP_REPORT))
+		advfs_uw_trim(inode, &ti->uw, pos, flags, iomap);
 	return 0;
 }
 
@@ -1281,7 +1284,7 @@ int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	i_uid_write(inode, le32_to_cpu(st->uid));
 	i_gid_write(inode, le32_to_cpu(st->gid));
 	i_size_write(inode, size);
-	ti->safe_size = size;
+	ti->uw.safe_size = size;
 	nlink = le32_to_cpu(st->nlink);
 	if (T64_SB(sb)->version < T64_RBMT_VERSION)
 		nlink &= 0xffff;
@@ -1446,7 +1449,7 @@ static struct inode *t64_alloc_inode(struct super_block *sb)
 	ti->indexed = false;
 	ti->slot_page = 0;
 	ti->cuts = 0;
-	ti->safe_size = 0;
+	advfs_uw_init_inode(&ti->uw);
 	ti->size_cuts = 0;
 	return &ti->vfs_inode;
 }
@@ -1454,6 +1457,7 @@ static struct inode *t64_alloc_inode(struct super_block *sb)
 static void t64_evict_inode(struct inode *inode)
 {
 	truncate_inode_pages_final(&inode->i_data);
+	advfs_uw_cut(inode, &T64_I(inode)->uw, 0);
 	clear_inode(inode);
 	t64_file_free(&T64_I(inode)->file);
 }
