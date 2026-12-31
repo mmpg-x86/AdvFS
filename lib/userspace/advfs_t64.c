@@ -1640,6 +1640,28 @@ vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble)
 	return ADVFS_E_OK;
 }
 
+/* Whether the domain was not unmounted, and whether Tru64 looks at the log */
+static void
+log_state(const advfs_t64_t *t, bool *crash, bool *need)
+{
+	const advfs_vol_attr_t *va;
+	advfs_mcell_t mc;
+	uint32_t i, st;
+
+	*crash = *need = false;
+	for (i = 0; i < t->dom->nvol; i++) {
+		va = vol_attr(t, &t->dom->vol[i], &mc);
+		st = va == NULL ? ADVFS_VD_DISMOUNTED : ADVFS_R32(va->state);
+		if (st == ADVFS_VD_VIRGIN)
+			continue;
+		if (st != ADVFS_VD_DISMOUNTED)
+			*crash = true;
+		if (st != ADVFS_VD_DISMOUNTED || va == NULL ||
+		    t->version >= ADVFS_T64_RBMT_VERSION)
+			*need = true;
+	}
+}
+
 /*
  * Do in memory what is only in the log.  Tru64 looks at the log after a crash,
  * and with version 4 also after a clean unmount.  With raw the volumes stay as
@@ -1648,26 +1670,14 @@ vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble)
 static int
 log_apply(advfs_t64_t *t, bool raw)
 {
-	bool need = false, crash = false, late;
-	const advfs_vol_attr_t *va;
-	advfs_mcell_t mc;
-	uint32_t i, st;
+	bool need, crash, late;
+	uint32_t i;
 	int rc;
 
-	for (i = 0; i < t->dom->nvol; i++) {
-		va = vol_attr(t, &t->dom->vol[i], &mc);
-		st = va == NULL ? ADVFS_VD_DISMOUNTED : ADVFS_R32(va->state);
-		if (st == ADVFS_VD_VIRGIN)
-			continue;
-		if (st != ADVFS_VD_DISMOUNTED)
-			crash = true;
-		if (st != ADVFS_VD_DISMOUNTED || va == NULL ||
-		    t->version >= ADVFS_T64_RBMT_VERSION)
-			need = true;
-	}
+	log_state(t, &crash, &need);
 	if (!need)
 		return ADVFS_E_OK;
-	rc = advfs_t64_replay(t, &t->replay);
+	rc = advfs_t64_replay(t, NULL, &t->replay);
 	if (rc == ADVFS_E_NOMEM)
 		return rc;
 	/* After an unmount all of the log is on the disk.  If its end no longer
@@ -2579,6 +2589,40 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log, const char *pre,
 			fprintf(stderr, "not enough memory\n");
 		advfs_t64_close(t);
 	}
+	return rc;
+}
+
+int
+advfs_t64_log_show(advfs_dom_t *dom, FILE *out, const char *pre,
+    const advfs_t64_watch_t *watch, advfs_t64_replay_t *res)
+{
+	advfs_t64_t t;
+	uint32_t i;
+	int rc;
+
+	memset(&t, 0, sizeof(t));
+	memset(res, 0, sizeof(*res));
+	t.dom = dom;
+	t.log = out;
+	t.pre = pre;
+	rc = vols_identify(&t);
+	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
+		rc = vol_maps(&t, &dom->vol[i]);
+	if (rc == ADVFS_E_OK) {
+		ids_compare(&t);
+		(void)setdir_find(&t, &t.setdir, &rc);	/* for the messages */
+	}
+	if (rc == ADVFS_E_OK) {
+		res->version = t.version;
+		log_state(&t, &res->crash, &res->need);
+		rc = advfs_t64_replay(&t, watch, res);
+		if (res->why != NULL)
+			rc = ADVFS_E_OK;
+	}
+	res->nbad = t.nbad;
+	if (rc == ADVFS_E_NOMEM)
+		fprintf(stderr, "not enough memory\n");
+	advfs_t64_close(&t);
 	return rc;
 }
 
