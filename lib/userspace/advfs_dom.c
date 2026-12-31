@@ -1400,6 +1400,27 @@ size_score(const advfs_volume_t *v, uint32_t cnt, uint32_t sbm)
 	    (sbm > 0 && (cnt - 1U) / ADVFS_SBM_BITS == sbm - 1U ? 1U : 0U);
 }
 
+/* Whether two of the files of the volume itself, or more, reach behind this
+ * size.  Then it cannot be that of the volume.  One of them can be damaged. */
+static bool
+size_absurd(const advfs_bmt_page_t *rbmt, uint32_t dev_pgs, uint32_t cnt)
+{
+	const advfs_extent_rec_t *xr;
+	uint32_t i, blk, end, n = 0;
+
+	for (i = 0; i < ADVFS_NRSV; i++) {
+		xr = advfs_rec_find(&rbmt->bsMCA[i], ADVFS_BSR_XTNTS,
+		    sizeof(*xr), NULL);
+		if (xr == NULL || ADVFS_R16(xr->firstXtnt.xCnt) < 2U)
+			continue;
+		blk = ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk);
+		end = ADVFS_R32(xr->firstXtnt.bsXA[1].bfPage);
+		if (blk < dev_pgs && end > 0 && end <= dev_pgs - blk)
+			n += blk + end > cnt;
+	}
+	return n > 1U;
+}
+
 /* What the volume table in a superblock says about volume vd: its size, or 0.
  * Without the magic number it still can. */
 static uint32_t
@@ -1750,7 +1771,8 @@ vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
 		v->vd_blk_cnt = end > cnt ? 0 : size_told(s, cnt);
 	for (i = 0; i < 3U; i++) {
 		if (s[i].cnt > MSFS_RESERVED_BLKS &&
-		    (v->least == 0 || s[i].cnt < v->least))
+		    (v->least == 0 || s[i].cnt < v->least) &&
+		    !size_absurd(pg, v->dev_pgs, s[i].cnt))
 			v->least = s[i].cnt;
 	}
 	/* Two places, or one and the device, are sure enough.  A size that
