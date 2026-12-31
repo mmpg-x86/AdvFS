@@ -899,6 +899,7 @@ int advfs_log_read_raw(struct advfs_sb_info *sbi, uint32_t pg_idx,
     advfs_log_pg_t *pg_out);
 int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
     advfs_log_pg_t *pg_out);
+void advfs_log_unreadable(const struct advfs_sb_info *sbi, uint32_t pg_idx);
 void advfs_log_make_pg_safe(advfs_log_pg_t *pg);
 void advfs_log_restore_pg(advfs_log_pg_t *pg);
 
@@ -1239,6 +1240,9 @@ DECLARE_IOMAP_ITER_NEXT(advfs_iomap_next);
 #else
 extern const struct iomap_ops advfs_iomap_ops;
 #define ADVFS_IOMAP	(&advfs_iomap_ops)
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+extern const struct iomap_write_ops advfs_write_ops;
 #endif
 int advfs_writepages(struct address_space *mapping,
     struct writeback_control *wbc);

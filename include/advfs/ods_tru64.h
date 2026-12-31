@@ -342,4 +342,9 @@ ADVFS_STATIC_ASSERT(sizeof(advfs_t64_idx_page_t) == ADVFS_PGSZ,
     advfs_t64_idx_page_sz);
 /* was: idxNodeT */
 
+/* What advfsdb metadump has in the first entry of each index page, which has no
+ * entries then, if it changes the names: the hashes would tell about them.  No
+ * volume of Tru64 has this. */
+#define ADVFS_T64_IDX_LEFT_OUT	"names left out"
+
 #endif /* _ADVFS_ODS_TRU64_H_ */

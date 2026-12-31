@@ -458,6 +458,7 @@ The last lines of each command start with `log:`.
 | `nothing to replay, it was never used` or `..., the domain was unmounted` | Tru64 does not look at the log. | 0 |
 | `<n> pages are not the same on the disk` | A recovery would change this many pages.  It starts with `the domain was not unmounted, ` after a crash. | 0 |
 | `the last write is not complete and is left out` | The log is torn, as a crash can leave it.  Several pages can be on their way at the same time, so this also means that a page at the end is there, but not one in front of it. | 0 |
+| `the last write is not complete, and <n> pages at the end are left out` | The same, and there are newer pages behind the one that is missing.  The driver of this project writes at most 32 pages at once.  With more the line goes on with `These are many for one write, so the last changes can be missing`. | 0 |
 | `its end is left out, as something before it is damaged or was never written` | The log is damaged: a page has something else than an earlier write, or more is missing than the last writes. | 1 |
 | `it cannot be used: <why>` | The log is damaged, and nothing of it is applied.  `dump` and `replay --dry-run` still show the records in front of the damaged one, and add `log: which changes were not finished is not known`. | 1 |
 | `no page has a record` | A new log.  It exits with 1 if `, but the domain was not unmounted` follows, or if the pages have something that cannot be read. | 0 or 1 |

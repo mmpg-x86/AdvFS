@@ -150,8 +150,7 @@ P
 	for list in /images/*.list; do
 		case=$(basename "$list" .list)
 		case $case in
-		*.norecovery) set=${case#*.} set=${set%.norecovery} ;;
-		*dirtylog.*) continue ;;	# needs a replay of the log
+		*.norecovery) continue ;;	# the tool applies the log
 		*) set=${case#*.} ;;
 		esac
 		case=${case%%.*}

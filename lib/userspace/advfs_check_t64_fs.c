@@ -458,6 +458,22 @@ space_compare(const struct entries *all, const struct leaves *lv)
 	return sum != 0 ? "has free space that is not there" : NULL;
 }
 
+/* Whether advfsdb metadump has left the index out */
+static bool
+index_left_out(struct set_ck *sc, const advfs_map_t *map, uint32_t root)
+{
+	advfs_t64_idx_page_t *pg = malloc(sizeof(*pg));
+	bool res = false;
+
+	if (pg == NULL)
+		sc->ck->res->nomem = true;
+	else if (advfs_t64_page(&sc->ck->t, map, root, pg) == ADVFS_E_OK)
+		res = pg->count == 0 && memcmp(pg->e, ADVFS_T64_IDX_LEFT_OUT,
+		    sizeof(ADVFS_T64_IDX_LEFT_OUT)) == 0;
+	free(pg);
+	return res;
+}
+
 static void
 index_check(struct set_ck *sc, uint32_t num, struct entries *all,
     const struct entries *names, bool broken)
@@ -505,6 +521,11 @@ index_check(struct set_ck *sc, uint32_t num, struct entries *all,
 	}
 	if (f.map.err != ADVFS_MAP_OK)
 		goto done;		/* reported */
+	if (index_left_out(sc, &f.map, ix.fname_page) &&
+	    index_left_out(sc, &f.map, ix.ffree_page)) {
+		ck->nleft_out++;
+		goto done;
+	}
 	why = tree_load(sc, &f.map, ix.fname_page, ix.fname_levels,
 	    false, &lv);
 	if (why == NULL && !broken && !ck->res->nomem)

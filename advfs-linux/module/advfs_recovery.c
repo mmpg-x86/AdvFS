@@ -345,6 +345,10 @@ log_map_one_mount(const struct advfs_log_map *map, const unsigned long *valid,
  * around since the oldest of them, all get bias added to them, so that newer
  * ones are higher.
  *
+ * A page that cannot be read is not a page without a record: the write that
+ * it is from has ended, and what its transactions changed can be in its place
+ * already. To end the log in front of it would take a part of them back.
+ *
  * Older modules start in page 0 after an unmount and after a replay, but leave
  * the old records in the other pages. If that first write is torn and no other
  * page of it is there, only the LSN in page 0 tells that all others are old: it
@@ -365,8 +369,15 @@ log_map_read(struct advfs_sb_info *sbi, struct advfs_log_map *map,
 	if (!valid)
 		return -ENOMEM;
 	for (p = 0; p < map->nr; p++) {
-		if (advfs_log_read_page(sbi, p, pg) != 0)
+		err = advfs_log_read_page(sbi, p, pg);
+		if (err == -EIO) {
+			advfs_log_unreadable(sbi, p);
+			goto out;
+		}
+		if (err) {
+			err = 0;
 			continue;
+		}
 		__set_bit(p, valid);
 		map->lsns[p] = pg->hdr.thisPageLSN.num;
 		has_high |= map->lsns[p] >= high;
@@ -377,8 +388,11 @@ log_map_read(struct advfs_sb_info *sbi, struct advfs_log_map *map,
 	known = test_bit(0, valid);
 	page0 = map->lsns[0];
 	if (!known) {
-		if (advfs_log_read_raw(sbi, 0, pg))
-			memset(pg, 0, sizeof(*pg));
+		err = advfs_log_read_raw(sbi, 0, pg);
+		if (err) {
+			advfs_log_unreadable(sbi, 0);
+			goto out;
+		}
 		page0 = log_torn_lsn(pg);
 		if (bitmap_empty(valid, map->nr)) {
 			/* Not a log that was never used */
@@ -607,9 +621,15 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 		const uint32_t *words;
 		uint32_t nr_words;
 
-		if (!log_map_has(&map, lsn, &p) ||
-		    advfs_log_read_page(sbi, p, pg) != 0)
+		if (!log_map_has(&map, lsn, &p))
 			continue;
+		/* It was valid a moment ago */
+		err = advfs_log_read_page(sbi, p, pg);
+		if (err) {
+			advfs_log_unreadable(sbi, p);
+			err = -EIO;
+			goto out;
+		}
 		words = log_commit_words(&map, pg, &nr_words);
 		if (!words)
 			continue;
@@ -657,8 +677,12 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 		uint32_t agent_id, is_redo_flag;
 		uint32_t payload_words, nr_words, data_len;
 
-		if (!log_map_has(&map, lsn, &p) ||
-		    advfs_log_read_page(sbi, p, pg) != 0) {
+		if (!log_map_has(&map, lsn, &p)) {
+			err = -EIO;
+			goto out;
+		}
+		if (advfs_log_read_page(sbi, p, pg) != 0) {
+			advfs_log_unreadable(sbi, p);
 			err = -EIO;
 			goto out;
 		}
