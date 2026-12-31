@@ -17,7 +17,8 @@ again() { # the arguments of run, without the tests
 	local -a args=("$@") tests=()
 	args[0]+=-again
 	while read -r res secs t flag; do
-		[ "$res" = pass ] || [ "$res" = notrun ] || {
+		# The slowest tests would take hours again
+		[ "$res" = pass ] || [ "$res" = notrun ] || [ "$res" = timeout ] || {
 			[ -f "$CT/state/seen/${args[0]}-${t//\//-}" ] || tests+=("$t"); }
 	done < "$first/summary.txt"
 	[ ${#tests[@]} -gt 0 ] || return 0
@@ -71,7 +72,7 @@ main() {
 		P=$(drive "$SERIAL" 3) || { sleep 300; continue; }
 		update
 		n=$(counter xfs-round)
-		D=(-j "$JOBS" -t 7200 -d "$P")
+		D=(-j "$JOBS" -t 4500 -d "$P")
 		full v4-kasan main main $G main "${D[@]}"
 		own v4-own main main $G main
 		tru64 tru64 main main $G main
