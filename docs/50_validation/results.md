@@ -214,6 +214,36 @@ volume. In one directory four programs made 8,800 names. The crash part cuts the
 power at points of a recorded run. The images are checked by `check.py`, by HP's
 `fixfdmn` and by HP's recovery code.
 
+### Volumes made by the module and an independent reader, 2026-12-30
+
+Code of main at `eda5c8c8`. The volumes are in the Tru64 version 4 layout,
+except where said. No test here is on a running Tru64 system. See
+[tru64_images.md](tru64_images.md#collection-of-volumes).
+
+[`tru64-make-volumes.sh`](../../tests/vm/tru64-make-volumes.sh) made 11 volumes
+on Linux 6.18.44 with KASAN and lockdep:
+
+| Test | Result |
+|---|---|
+| Making the 11 volumes | Passed, no kernel report |
+| HP's `fixfdmn` and `check.py` on the 11 clean volumes, `big` by hand on the host | Nothing wrong |
+| The same, the 11 crashed volumes after HP's own recovery ([tests/hp-tools](../../tests/hp-tools/README.md)) | Nothing wrong |
+| `tru64-images.sh`, the four large generated images, versions 3 and 4: four volumes, directories of 20,000 names | Passed |
+| The 10 filesets of the public real Tru64 5.1B volumes, [independent reader](tru64_images.md#an-independent-reader) with its patch | All equal |
+| `tru64-fuse.sh`, the independent reader with its patch: the generated images, the large ones, the 11 clean volumes and the 11 crashed ones after HP's own recovery | 59 filesets with 178,011 files, all equal. 5 filesets of version 2 are left out, the driver cannot read them |
+| `tru64-images.sh`, the 11 crashed volumes: the module replays the log in memory and reads all files | Passed |
+
+The independent reader ran on a kernel without KASAN, as it does not use the
+module. In its first form it differed from the listings in many files. HP's
+source supported our side each time, see
+[the mistakes](tru64_images.md#mistakes-found-in-the-driver). No mistake of the
+module, of `mkfs_advfs -T` or of the image generator was found.
+
+Not covered: striped files, files whose data Tru64 logs, and property lists,
+clones or several disks on volumes that the module has written. The module
+cannot make these yet. No file was deleted or renamed on these volumes, and the
+module makes no fragments and no index.
+
 ## Honest gaps
 
 - No xfstests run exists on a Tru64 layout volume. It needs removing and
