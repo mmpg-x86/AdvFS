@@ -149,6 +149,10 @@ struct ck {
 	bool		 crowded;	/* no space to separate shared blocks */
 	bool		 maybe_behind;	/* a file is kept only because one of
 					 * the sizes of its volume is smaller */
+	/* For each volume, in the order of the domain: where the first block
+	 * is that such a file has, and the end of all that is in use, or that a
+	 * map with a damaged header has. */
+	uint32_t	 stake[ADVFS_MAX_VDI], end[ADVFS_MAX_VDI];
 	bool		 keep_sizes;	/* a volume can be smaller, and the
 					 * places that say so stay as they are */
 	bool		 sizes_kept;	/* so far */
@@ -3859,7 +3863,7 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 	const struct volst *s = vol_st(ck, c->vd);
 	const struct raw *r, *o;
 	const uint32_t least = advfs_dom_vol(ck->dom, c->vd)->least;
-	uint32_t i, k, b;
+	uint32_t i, k, b, first = UINT32_MAX;
 
 	*same = *behind = false;
 	for (i = 0; i < ck->nraw; i++) {
@@ -3874,6 +3878,8 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 				*same = false;
 				return true;
 			}
+			if (b < first)
+				first = b;
 			break;
 		}
 		for (k = 0; k < ck->nraw && !*same; k++) {
@@ -3883,6 +3889,10 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 			    r->blk < o->blk + o->cnt;
 		}
 	}
+	i = (uint32_t)(s - ck->vol);
+	*behind = first != UINT32_MAX;
+	if (*behind && i < ADVFS_MAX_VDI && first < ck->stake[i])
+		ck->stake[i] = first;
 	return *same || *behind;
 }
 
@@ -6706,6 +6716,8 @@ round_init(struct ck *ck)
 	ck->incomplete = ck->owners = ck->maps = false;
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
+	memset(ck->stake, 0xff, sizeof(ck->stake));
+	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
 	ck->res->fatal = ck->res->missing_vol = false;
@@ -6844,27 +6856,57 @@ journal_clean(advfs_dom_t *dom)
 	return clean;
 }
 
-/* Whether the next run will choose the same sizes after the repairs, and still
- * finds the smaller ones */
+/* The end of what is in use on each volume.  A map with a damaged header can
+ * stay as it is, and then only ck->raw has its blocks. */
+static void
+used_ends(struct ck *ck)
+{
+	const struct raw *r;
+	const struct volst *s;
+	uint32_t i, k, b;
+
+	for (i = 0; ck->vol != NULL && i < ck->dom->nvol &&
+	    i < ADVFS_MAX_VDI; i++) {
+		if (ck->vol[i].used == NULL)
+			continue;
+		for (b = ck->vol[i].pgs; b > ck->end[i]; b--) {
+			if (bit_get(ck->vol[i].used, b - 1U))
+				ck->end[i] = b;
+		}
+	}
+	for (k = 0; ck->vol != NULL && k < ck->nraw; k++) {
+		r = &ck->raw[k];
+		s = vol_st(ck, r->ref.vd);
+		i = s == NULL ? ADVFS_MAX_VDI : (uint32_t)(s - ck->vol);
+		if (i < ADVFS_MAX_VDI && r->blk + r->cnt > ck->end[i])
+			ck->end[i] = r->blk + r->cnt;
+	}
+}
+
+/*
+ * Whether the sizes that the next run will choose after the repairs keep the
+ * files as well.  They can be other ones than now.  Nothing that is in use may
+ * be behind the new end of its volume, and where a file needs the smaller size,
+ * there still has to be one in front of its first such block.
+ */
 static bool
-sizes_stay(struct ck *ck)
+sizes_keep(struct ck *ck)
 {
 	advfs_dom_t *dom = ck->dom;
-	uint32_t cnt[ADVFS_MAX_VDI], least[ADVFS_MAX_VDI], i;
+	uint32_t i;
 
 	if (dom->nvol > ADVFS_MAX_VDI)
 		return false;
-	for (i = 0; i < dom->nvol; i++) {
-		cnt[i] = dom->vol[i].pgs;
-		least[i] = size_differs(&dom->vol[i]) ? dom->vol[i].least : 0;
+	for (i = 0; i < dom->nvol; i++)
 		dom->vol[i].least = 0;
-	}
 	if (advfs_dom_identify(dom) != ADVFS_E_OK)
 		return false;
 	advfs_dom_load(dom);
 	for (i = 0; i < dom->nvol; i++) {
-		if (cnt[i] != dom->vol[i].pgs ||
-		    (least[i] != 0 && dom->vol[i].least != least[i]))
+		if (ck->end[i] > dom->vol[i].pgs ||
+		    (ck->stake[i] != UINT32_MAX &&
+		    (!size_differs(&dom->vol[i]) ||
+		    dom->vol[i].least > ck->stake[i])))
 			return false;
 	}
 	return true;
@@ -6897,6 +6939,7 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 			fprintf(opt->out, "Checking again after the "
 			    "repairs.\n");
 		check_round(&ck);
+		used_ends(&ck);
 		round_free(&ck);
 		if (ck.round == 1) {
 			res->nerr = ck.rerr;
@@ -6932,7 +6975,7 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 		res->fatal = true;
 	/* With one size everywhere, the next run would free that file */
 	if (ck.maybe_behind && o.fix_all && (!ck.keep_sizes ||
-	    !sizes_stay(&ck)))
+	    !sizes_keep(&ck)))
 		res->fatal = true;
 	else if (ck.maybe_behind && o.fix_all)
 		fprintf(opt->out, "What the volumes say about their sizes was "

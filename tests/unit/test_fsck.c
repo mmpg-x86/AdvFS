@@ -569,6 +569,8 @@ make_chain(advfs_dom_t *dom, uint32_t blk, uint32_t vd, uint32_t cell)
  * 4: like 1, and once the end of the map of another file is repaired, the size
  *    in the attributes fits, so the next run takes that.
  * 5: like 1, and an old file without a tag has only blocks of file 21.
+ * 6: like 4, but two other files with damaged maps have blocks behind the size
+ *    of the next run, so nothing is written.
  */
 static void
 size_rounds(uint32_t what)
@@ -592,7 +594,8 @@ size_rounds(uint32_t what)
 	    "and a block that two files have" :
 	    what == 2 ? "a size that cannot be, and a block that two files have" :
 	    what == 3 ? "a size in front of the storage bitmap" : what == 4 ?
-	    "and a third one after the repairs" :
+	    "and a third one after the repairs" : what == 6 ?
+	    "and a third one that is too small" :
 	    "and an old file with the same block");
 	CHECK(sh("cp clean.img f.img") == 0);
 	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
@@ -609,7 +612,7 @@ size_rounds(uint32_t what)
 		CHECK(xr != NULL);
 		if (xr != NULL && (i == 0 || what > 0))
 			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(cnt -
-			    (what == 4 ? 72U : 20U));
+			    (what == 4 || what == 6 ? 72U : 20U));
 	}
 	hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[0].bsMR0;
 	CHECK(hdr->type == ADVFS_BSR_XTNTS);
@@ -629,10 +632,24 @@ size_rounds(uint32_t what)
 		CHECK(xr != NULL);
 		if (xr == NULL)
 			return;
-		if (what == 4)
+		if (what != 5)
 			xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(cnt - 42U);
 		else
 			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(cnt - 20U);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	}
+	for (i = 4; what == 6 && i < 6U; i++) {
+		rc |= add_file(&dom, i, 20U + i, S_IFREG | 0644U, 4, "raw\n",
+		    true);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[i], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(cnt - 10U);
+		hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[i].bsMR0;
+		hdr->type = 200;
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	}
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
@@ -645,7 +662,7 @@ size_rounds(uint32_t what)
 		hdr = (advfs_mcell_rec_t *)(void *)((uint8_t *)va -
 		    sizeof(*hdr));
 		hdr->type = 200;
-	} else if (what == 4) {
+	} else if (what == 4 || what == 6) {
 		va->vdBlkCnt = ADVFS_W32(cnt - 52U);
 	} else {
 		va->vdIndex = ADVFS_W16(0xffff);
@@ -659,7 +676,8 @@ size_rounds(uint32_t what)
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 	rc |= advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb);
 	memcpy(&vm, sb + mine, sizeof(vm));
-	least = what == 2 ? 41U : what == 3 ? sbm : cnt - (what == 4 ? 92U : 40U);
+	least = what == 2 ? 41U : what == 3 ? sbm : cnt - (what == 4 ||
+	    what == 6 ? 92U : 40U);
 	vm.vdBlkCnt = ADVFS_W32(least);
 	memcpy(sb + mine, &vm, sizeof(vm));
 	if (what == 0)
@@ -683,6 +701,10 @@ size_rounds(uint32_t what)
 	CHECK(strstr(out, "no valid extent record") == NULL);
 	CHECK((strstr(out, "behind the end of the volume") != NULL) ==
 	    (what != 0));
+	if (what == 6) {
+		CHECK(sh("cmp f.img g.img") == 0);
+		return;
+	}
 	/* If the size was written, the next run would not know the other one,
 	 * and free the file.  All other repairs are made. */
 	if (what != 0) {
@@ -5093,6 +5115,8 @@ main(void)
 	size_rounds(1);
 	size_rounds(2);
 	size_rounds(3);
+	size_rounds(4);
+	size_rounds(6);
 	size_second();
 	doubtful_size();
 	test_cell_of_other();
