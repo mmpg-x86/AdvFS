@@ -618,6 +618,9 @@ everything could be read`.  For a loop device the message is `<volume>: the
 image is in use by a loop device`, then `writing the changes failed; run fsck
 again`, and the exit status is 8.
 
+After a failed flush, the program tells the system to forget the pages that it
+keeps in memory, so that the next run reads what the disk has.
+
 A journal that could not be replayed counts as an error that is left, unless
 the journal is clean after the repair.
 
@@ -1065,6 +1068,11 @@ $ cp --sparse=always volume.img copy.img
 
 For a device, use `dd` to make an image of it.
 
+One more reason for the copy is a limit of the format: records of the Tru64 log
+have no checksum.  If a bit in a record is wrong, the check can miss it, and the
+wrong bytes go to the volume.  In a test, 1 of 876 single wrong bits changed a
+page without a message.
+
 A volume that was not unmounted, here a copy of the generated image
 `v4-dirtylog.img`:
 
@@ -1086,7 +1094,8 @@ CLEAN: the log was replayed, 5 leaks
 1. The log is applied in memory, and the whole result is checked, as with `-n`.
 2. If the check finds no error and nothing else
    [speaks against it](#when-nothing-is-written), the changed pages are written.
-3. The log gets a new record, so that the old ones are not replayed again.
+3. The log gets a new, empty record behind its newest page, so that the old ones
+   are not replayed again.
 4. The volume is marked as unmounted.
 5. The volume is checked once more.  The last lines are about what is on it now.
 
@@ -1154,9 +1163,9 @@ written.
 | Message | Meaning and what to do |
 |---------|------------------------|
 | `The log is written to the volume now.  You should have a copy of the volume.` | Writing starts.  A signal (hang-up, interrupt or terminate) waits until it is done. |
-| `[ERR]  writing the changes failed; run fsck again` | A write or a flush failed.  Check the device, copy it if it may be failing, and run the same command again.  The exit status is 8.  No `CLEAN` or `NOT CLEAN` line follows. |
+| `[ERR]  writing the changes failed; run fsck again` | A write or a flush failed.  Check the device, copy it if it may be failing, and run the same command again.  The next run writes all pages from the log again, also those that read the same.  After a failed flush, the program first tells the system to forget the pages that it keeps in memory, so that the next run reads what the disk has.  The exit status is 8.  No `CLEAN` or `NOT CLEAN` line follows. |
 | `[ERR]  not enough memory: nothing was written` | Run it again with more free memory.  The exit status is 8. |
-| `[ERR]  the log cannot be written to this volume: nothing was written` | The program cannot write this log safely.  Save the files with `-S`.  The exit status is 8. |
+| `[ERR]  the log cannot be written to this volume: nothing was written` | The program cannot write this log safely.  One reason is a full log: the place for the new record is still needed by the recovery.  Save the files with `-S`.  The exit status is 8. |
 | `<volume>: it is in use by a loop device` | The image was given to a loop device while `fsck_advfs` ran.  Nothing was written.  Detach it and run again.  The exit status is 8. |
 
 A volume that cannot be opened for writing is refused before the check, for

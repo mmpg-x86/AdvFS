@@ -27,9 +27,9 @@ if the check finds no error.
 
 The order on the disk is:
 
-1. The changed pages, then a flush.
-2. A new record behind the last one, at which the next recovery starts, then a
-   flush.
+1. All pages that the log changes, also those that read the same, then a flush.
+2. A new record behind the newest page of the log, at which the next recovery
+   starts, then a flush.  It never goes to a page that the recovery still needs.
 3. The state "unmounted", then a flush.
 
 So after a power cut at any moment the next run does the same again.  It is the
