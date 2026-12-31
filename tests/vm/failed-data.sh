@@ -209,6 +209,11 @@ def test(how, tail):
             os.ftruncate(fd, first + 9 * PG)
             want.cut(first + 5 * PG + 1000)
             want.put(b'', first + 9 * PG)
+        elif how == 'old size':
+            # A part of the last block is behind the end then, and that must not keep fsync from working
+            os.ftruncate(fd, len(OLD))
+            want.cut(len(OLD))
+            good(name + ', first', fd)
         elif how == 'moved':
             # The blocks that failed are 10 pages further up then
             fcntl.fcntl(fd, fcntl.F_SETFL, 0)
@@ -243,7 +248,7 @@ def test(how, tail):
     run('dmsetup', 'remove', 'failed')
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
-            'closed', 'shorter', 'moved', 'late', 'still broken'):
+            'closed', 'shorter', 'old size', 'moved', 'late', 'still broken'):
     for tail in False, True:
         test(how, tail)
 print('%d failures' % bad)
