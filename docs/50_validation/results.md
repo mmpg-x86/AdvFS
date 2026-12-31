@@ -214,6 +214,27 @@ volume. In one directory four programs made 8,800 names. The crash part cuts the
 power at points of a recorded run. The images are checked by `check.py`, by HP's
 `fixfdmn` and by HP's recovery code.
 
+## The check of Tru64 volumes
+
+`fsck_advfs -n` on volumes of Tru64 layouts, 2026-12-30. See
+[fsck_advfs.md](../20_tools/fsck_advfs.md#the-check).
+
+| Volumes | Result |
+|---|---|
+| All generated volumes | Clean. After an unclean shutdown only quota leaks |
+| Real Tru64 volumes, in local tests | Clean |
+| Six volumes that the kernel module wrote | Clean |
+| Versions 3 and 4, damaged by `tests/tru64-image/test-check.py` in about 30 kinds of places | The test looks for the expected message |
+| What Tru64 leaves behind in versions 3 and 4: deleted files that still have blocks, ends that were cut off, a fileset that is being deleted, no fileset at all | No errors, at most leaks |
+
+[`tests/hp-tools/test-damage.py`](../../tests/hp-tools/README.md#damaged-volumes)
+changes one byte in a generated volume and asks `fsck_advfs -n` and `fixfdmn`.
+
+| Run | Result |
+|---|---|
+| 10,000 volumes | Only one damage was found by `fixfdmn` alone: the domain id in the log pages differed from that of the domain. That check was then added |
+| A later run, 300 volumes | Both found damage in 171, neither in 94, only `fsck_advfs` in 35, only `fixfdmn` in 0 |
+
 ## Honest gaps
 
 - No xfstests run exists on a Tru64 layout volume. It needs removing and
