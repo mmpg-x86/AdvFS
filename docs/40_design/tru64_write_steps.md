@@ -8,7 +8,8 @@ volumes are still refused.
 PR 73, new files and names since PR 78. Removing and renaming files is not
 built.
 
-Deleting files is on the branch `kernel/tru64-delete`, not on main.
+Deleting files is on the branch `kernel/tru64-delete`, and renaming on
+`kernel/tru64-rename`. Neither is on main.
 
 The layout facts that the code relies on are in
 [tru64_layout.md](tru64_layout.md#what-the-module-relies-on-when-it-uses-and-frees-space)
@@ -21,7 +22,7 @@ The test numbers are in
 | Code | What it does |
 |---|---|
 | `advfs_tru64_space.c` | Bitmap, mcells, extents, a larger BMT and tag directory, quota, truncate, chown |
-| `advfs_tru64_name.c` | New files, directories and names |
+| `advfs_tru64_name.c` | New files, directories and names, renaming |
 | `advfs_tru64_write.c` | Writes, the size, mmap, fsync, mount and unmount |
 | `advfs_tru64_jnl.c` | Transactions, the log, when freed blocks are given back |
 | `advfs_unwritten.c` | Blocks whose data could not be written, also used for our own layout |
@@ -144,7 +145,7 @@ that leaves them in the old file, so no other file can have them yet.
 ## New files and names
 
 The module can make files, directories, hard links, symbolic links, device
-nodes, pipes and sockets. It cannot rename them.
+nodes, pipes and sockets.
 
 ### A new file
 
@@ -268,7 +269,8 @@ quota files are not counted.
 ## Deleting a file
 
 This is on the branch `kernel/tru64-delete`, not on main. The code is in
-`advfs_tru64_del.c`. It covers `unlink` and `rmdir`.
+`advfs_tru64_del.c`. It covers `unlink`, `rmdir` and a file that a rename
+replaces.
 
 Removing a name that is not the last one is one transaction: the name, the
 times of the directory, and the link count and change time of the file.
@@ -305,6 +307,35 @@ A file with a block that belongs to a reserved file gets `EUCLEAN`.
 A file with blocks that are free in the bitmap gets `EUCLEAN`. A name in a
 directory that the module cannot change (with an index, striped or not logged)
 cannot be removed either.
+
+## Renaming
+
+This is on the branch `kernel/tru64-rename`, not on main. The code is
+`t64_rename()` in `advfs_tru64_name.c`.
+
+All of a rename is in one transaction, also when the target is replaced. So a
+crash leaves all old names or all new names. The only thing before it: if the
+new directory has no room for the name, it gets one more page, in a transaction
+of its own. A crash then leaves the old names and a longer directory.
+
+| Case | What the transaction changes |
+|---|---|
+| Plain rename | The name in the new directory, the old name, the times of the directories, and the change time and `dir_tag` of the file |
+| Target exists | The entry of the target gets the tag of the moved file. The target loses a link. Without a link it goes on the deferred delete list, as [above](#deleting-a-file) |
+| `RENAME_NOREPLACE` | As a plain rename. A target that exists is refused before |
+| `RENAME_EXCHANGE` | The two entries get the tag of each other, and both files get a new `dir_tag` |
+| A directory gets another parent | Also its entry `..`, and the link counts of the old and the new parent |
+
+A directory can only replace an empty directory.
+
+Refused:
+
+| Call | Error |
+|---|---|
+| Other flags, such as `RENAME_WHITEOUT` | `EINVAL` |
+| From one fileset into another | `EXDEV` |
+| One of the two directories has an index, is striped or is not logged. The same for a directory that gets another parent | `EOPNOTSUPP` |
+| The target would lose its last name and [cannot be deleted](#deleting-a-file) | `EOPNOTSUPP`, or `EUCLEAN` |
 
 ## Lock order
 
