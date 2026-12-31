@@ -83,6 +83,11 @@ swapping contents, 13 fs-verity, 10 atomic writes, 7 DAX, and 16 single cases.
 | Fuzzing of the version 5 library code, two rounds | About 130 million inputs, no access out of bounds, no change of the format needed |
 | 710 damaged volumes mounted under KASAN (608 mounted) | Nothing found |
 
+The power cut run in the first row proves less than it seems. The simulated
+disk kept nearly all data that had not been written out at the moment of the
+cut, so few changes were really lost. A new long run with corrected disks is
+planned.
+
 ### Speed
 
 Several transactions at a time, 8 processes, RAM disk, files per second:
@@ -138,7 +143,7 @@ now checks reference ownership during replay writeback before each batch.
 
 ### Using and freeing space, 2026-12-30
 
-Code of the branch `kernel/tru64-space`, which is in review and not on main.
+Code of the former branch `kernel/tru64-space`, on main since PR 73.
 The volumes are generated ones in the Tru64 version 4 layout, written with
 `tru64_write`. See [tru64_write_steps.md](../40_design/tru64_write_steps.md).
 
@@ -165,7 +170,7 @@ the code that reads the log. The fix is on main
 ([PR 72](https://github.com/mmpg-x86/AdvFS/pull/72)).
 
 `tru64-images.sh` reports `v4-mkfsbig` as different, because its listing in the
-local corpus is an empty file. It failed in the same way before this branch.
+local corpus is an empty file. It failed in the same way before this code.
 
 Mutants are copies of the code that were broken on purpose, to see if the tests
 notice.
@@ -179,12 +184,17 @@ notice.
 | Freed blocks are given back after an error (simulator) | Yes |
 | An alone transaction is not in its place (simulator) | Yes |
 | The size is stored after a failed write of the data | Yes |
-| The size is stored without a wait for the data | **No** |
-| The larger BMT is not put in its place first | **No** |
+| The size is stored without a wait for the data | Yes, since PR 80 |
+| The larger BMT is not put in its place first | Yes, since PR 80 |
+
+The last two were not noticed at first. Now HP's recovery in the tests replays
+with the maps from before the replay, and `tru64-space.sh` cuts the power while
+dm-delay holds data back (it needs `CONFIG_DM_DELAY`). As reported in PR 80,
+both mistakes are noticed, and the module without them passes.
 
 ### New files and names, 2026-12-30
 
-Code of the branch `kernel/tru64-create`, which is not on main. The volumes are
+Code of the former branch `kernel/tru64-create`, on main since PR 78. The volumes are
 generated ones in the Tru64 version 4 layout, written with `tru64_write`. See
 [tru64_write_steps.md](../40_design/tru64_write_steps.md#new-files-and-names).
 
@@ -196,7 +206,7 @@ rebased:
 | `tru64-names.sh` | Passed | 253 s |
 | `tru64-names-crash.sh` | Passed | 278 s |
 
-[`tru64-names.sh`](../../tests/vm/tru64-space.sh) makes files, directories, hard
+[`tru64-names.sh`](../../tests/vm/tru64-names.sh) makes files, directories, hard
 links, symbolic links and device nodes, also from several programs and on a full
 volume. In one directory four programs made 8,800 names. The crash part cuts the
 power at points of a recorded run. The images are checked by `check.py`, by HP's
@@ -214,8 +224,3 @@ power at points of a recorded run. The images are checked by `check.py`, by HP's
   volumes.
 - The public volumes have no index files, property lists, symbolic links, device
   files or logs that need recovery.
-- No test notices if the module stores the size of a file without a wait for its
-  data. It notices if a write of the data has failed.
-- No test notices if a larger BMT is not put in its place before the next
-  record. HP's recovery looks up the pages of the BMT only when it needs them, so
-  it cannot see this.

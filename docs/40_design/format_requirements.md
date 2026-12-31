@@ -310,15 +310,11 @@ As for [version 3](#version-3), with these differences:
   least 512 pages. It is not the default. See
   [mkfs_advfs.md](../20_tools/mkfs_advfs.md#volumes-in-the-layout-of-tru64-unix).
 - With the mount option `tru64_write`, which is for tests only, the module
-  overwrites blocks that a file already has, and changes its times and mode. It
-  does not let files grow, fill holes, create or remove files, or change the
-  owner or the group.
-- On the branch `kernel/tru64-space`, in review and not on main, it also lets
-  files grow and shrink, fills holes and changes owner and group. See
-  [tru64_write_steps.md](tru64_write_steps.md).
-- On the branch `kernel/tru64-create`, not on main, it also makes files,
-  directories, links, symbolic links and device nodes. It does not remove or
-  rename files.
+  overwrites blocks that a file already has, and changes its times and mode.
+- It also lets files grow and shrink, fills holes and changes owner and group
+  (on main since PR 73). See [tru64_write_steps.md](tru64_write_steps.md).
+- It also makes files, directories, links, symbolic links and device nodes (on
+  main since PR 78). It does not remove or rename files.
 - It refuses to write, with a message, among others: several volumes, clones,
   damaged filesets, a log with changes that only Tru64 can finish, and devices
   that cannot write blocks of 512 bytes. All real Tru64 test volumes are

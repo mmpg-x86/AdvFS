@@ -6,8 +6,7 @@ order of the work is in the [roadmap](linux_production_roadmap.md), the steps
 of each change in [tru64_write_steps.md](tru64_write_steps.md), and the test
 numbers are in [results.md](../50_validation/results.md).
 
-What this file calls "on main" is merged. What it says about the branches
-`kernel/tru64-space` and `kernel/tru64-create` is not on main.
+What this file calls "on main" is merged.
 
 ## Where the layout comes from
 
@@ -147,28 +146,26 @@ the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
 | 1 | A list of what a real volume holds, and copies of real volumes read in every full test run | Not on main as a test |
 | 2 | An own cache for metadata pages, no buffer heads. The reader moves to it | On main |
 | 3 | A log writer in Tru64's format, with a power cut simulator | On main |
-| 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main in part. Changing the owner is on `kernel/tru64-space` |
-| 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | On `kernel/tru64-space`, in review |
-| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | In part on `kernel/tru64-create`: new files and links |
+| 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main (PR 64 and 73) |
+| 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | On main (PR 73) |
+| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | On main in part (PR 78): create and links. Delete and rename are not built |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
 | 8 | Writing property lists, making fragments, quota limits | Not started |
 | 9 | Several volumes, striped files | Not started |
 | 11 | Version 3: 1 KiB units, no RBMT, other extent records | Not started |
 
-Piece 4 on main overwrites blocks that a file already has, and changes its
-times and mode, on version 4 volumes. It does not let files grow, fill holes,
-create or remove files, or change the owner or the group. All real Tru64 test
+Piece 4 is on main: it overwrites blocks that a file already has, and changes
+its times, mode, owner and group, on version 4 volumes. All real Tru64 test
 volumes are refused for writing at the moment. The details are in the
 [roadmap](linux_production_roadmap.md#the-eleven-pieces-of-writing).
 
-The branch `kernel/tru64-space` adds new data for growing files and holes,
-truncate, changing owner and group, the usage in the quota files, a growing BMT,
-extents over many mcells, and the free space in `statfs`. See
-[tru64_write_steps.md](tru64_write_steps.md). Real Tru64 volumes are still
-refused.
+Piece 5, on main since PR 73, adds new data for growing files and holes,
+truncate, the usage in the quota files, a growing BMT, extents over many
+mcells, and the free space in `statfs`. See
+[tru64_write_steps.md](tru64_write_steps.md).
 
-The branch `kernel/tru64-create` builds on it and adds new files, directories,
+The part of piece 6 that is on main since PR 78 adds new files, directories,
 hard links, symbolic links and device nodes, and a growing tag directory.
 Removing and renaming files and giving fragments back are still missing.
 
@@ -182,8 +179,8 @@ write keeps the pin and that a successful retry allows reclamation.
 
 - Domains with clone filesets, several volumes or striped files, and version 3,
   are explicitly read-only, with a message, until their piece exists.
-- A file with a fragment must not grow before piece 6. On
-  `kernel/tru64-space` its size cannot change at all.
+- A file with a fragment must not grow before piece 6. With the code on main
+  its size cannot change at all.
 - Only drives with a logical sector of 512 bytes are written. A physical sector
   of 4 KiB is fine.
 - The log is proven against HP's recovery code in user space.
@@ -197,7 +194,7 @@ write keeps the pin and that a successful retry allows reclamation.
   refused. The public volumes have no device file.
 - Tests write only to copies, and compare bytes.
 
-On `kernel/tru64-space` the module also refuses to write a domain whose bitmap
+The module also refuses to write a domain whose bitmap
 does not count pages of 8 KiB, has a wrong XOR word, or does not have the blocks
 of the reserved files, tag directories and frag files as used, and one with a
 quota file that it cannot keep. The full list is in
@@ -205,7 +202,7 @@ quota file that it cannot keep. The full list is in
 
 ### What the module relies on when it uses and frees space
 
-This is what the code on `kernel/tru64-space` reads and writes. It was built
+This is what the code on main reads and writes for that. It was built
 after HP's source and is tested on generated volumes only.
 
 | Structure | What the module relies on |
@@ -220,7 +217,7 @@ after HP's source and is tested on generated volumes only.
 
 ### What the module relies on when it makes files and names
 
-This is what the code on `kernel/tru64-create` reads and writes, in addition to
+This is what the code on main reads and writes for that, in addition to
 the table above. It was built after HP's source and is tested on generated
 volumes only.
 
