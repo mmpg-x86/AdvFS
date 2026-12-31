@@ -15,7 +15,8 @@ tools are tested.
 | Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
 | Check a volume made by Tru64 UNIX | `fsck_advfs -n` | [fsck_advfs.md](fsck_advfs.md#the-check) |
 | Copy files off a volume made by Tru64 UNIX | `fsck_advfs -S` | [fsck_advfs.md](fsck_advfs.md#volumes-of-tru64-unix) |
-| Copy the metadata of such a volume, to send it to others | `advfsdb metadump` | [advfsdb.md](advfsdb.md#volumes-made-by-tru64-unix) |
+| Look at what is on such a volume | `advfsdb` | [advfsdb.md](advfsdb.md#volumes-made-by-tru64-unix) |
+| Copy the metadata of such a volume, to send it to others | `advfsdb metadump` | [advfsdb.md](advfsdb.md#copying-volumes-of-tru64-unix) |
 | Move an old volume, also one of Tru64 UNIX, to a new one | `advfs-migrate` | [advfs-migrate.md](advfs-migrate.md) |
 | Look at what is on disk, change single fields | `advfsdb` | [advfsdb.md](advfsdb.md) |
 | Look at the journal, replay it | `advfs-replay` | [advfs-replay.md](advfs-replay.md) |
@@ -145,11 +146,13 @@ one of version 4.
   This does not hold for volumes of Tru64 UNIX.
 - The `Makefile.netbsd` builds have not been run.
 - Block devices have only been tested in VMs, as virtio disks.
-- Volumes made by Tru64 UNIX (on-disk versions 2 to 4) can only be read by
+- Volumes made by Tru64 UNIX (on-disk versions 2 to 4) can only be read, by
   `fsck_advfs -n`, to check them, by `fsck_advfs -S` and `advfs-migrate`, to
-  copy their files out, and by `advfsdb metadump`, to copy their metadata.
-  Nothing repairs them.  The other tools and modes, `advfsdb <volume> salvage`
-  too, refuse them.  Support is
+  copy their files out, and by `advfsdb`, to look at them, to copy their files
+  or their metadata.  Besides these,
+  [`advfs-replay`](advfs-replay.md#volumes-made-by-tru64-unix) shows their log.
+  Nothing repairs them.  `advfsdb` refuses `log`, `export`, `frag`, `repair`,
+  `poke` and `--rw` for them.  The other tools and modes refuse them.  Support is
   limited to
   [what was tested](../50_validation/tru64_images.md#what-was-tested), and no
   Tru64 system was available.

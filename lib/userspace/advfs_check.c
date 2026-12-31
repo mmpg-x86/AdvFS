@@ -1767,10 +1767,14 @@ check_super(struct ck *ck)
 			ck->incomplete = true;
 			continue;
 		}
-		cnt = advfs_dom_vol(ck->dom, i + 1U)->vd_blk_cnt;
-		if (cnt != 0 && ADVFS_R32(vm.vdBlkCnt) != cnt &&
-		    prob(ck, SAFE, "volume %u has %u blocks, but %u in the "
-		    "volume table", i + 1U, cnt, ADVFS_R32(vm.vdBlkCnt))) {
+		w = advfs_dom_vol(ck->dom, i + 1U);
+		cnt = w->vd_blk_cnt != 0 ? w->vd_blk_cnt : w->pgs;
+		/* A size that was not used must not count in the next round,
+		 * when other repairs have made this entry a good one */
+		if (ADVFS_R32(vm.vdBlkCnt) != cnt &&
+		    prob(ck, w->vd_blk_cnt != 0 ? SAFE : RISK, "volume %u has "
+		    "%u blocks, but %u in the volume table", i + 1U, cnt,
+		    ADVFS_R32(vm.vdBlkCnt))) {
 			vm.vdBlkCnt = ADVFS_W32(cnt);
 			memcpy(buf + ADVFS_VOL_MEMBER_TBL_OFF + i * sizeof(vm),
 			    &vm, sizeof(vm));
@@ -3471,25 +3475,31 @@ chain_shared(struct ck *ck, const advfs_cell_ref_t *c)
 /*
  * Whether another mcell has a block of those in c, which has a damaged header,
  * or the volume itself uses it.  *same: the other one has a damaged header as
- * well, so either of them can be right.
+ * well, so either of them can be right.  *behind: these blocks are only on the
+ * volume if it is larger than one of its sizes says.
  */
 static bool
-map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same)
+map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 {
 	const struct volst *s = vol_st(ck, c->vd);
 	const struct raw *r, *o;
+	const uint32_t least = advfs_dom_vol(ck->dom, c->vd)->least;
 	uint32_t i, k, b;
 
-	*same = false;
+	*same = *behind = false;
 	for (i = 0; i < ck->nraw; i++) {
 		r = &ck->raw[i];
 		if (!cell_in(&r->ref, c, 1))
 			continue;
 		for (b = r->blk; b - r->blk < r->cnt; b++) {
-			if (bit_get(s->own, b) || bit_get(s->rsv, b)) {
+			if (!bit_get(s->own, b) && !bit_get(s->rsv, b))
+				continue;
+			*behind = least != 0 && b >= least;
+			if (!*behind) {
 				*same = false;
 				return true;
 			}
+			break;
 		}
 		for (k = 0; k < ck->nraw && !*same; k++) {
 			o = &ck->raw[k];
@@ -3498,7 +3508,7 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same)
 			    r->blk < o->blk + o->cnt;
 		}
 	}
-	return *same;
+	return *same || *behind;
 }
 
 /*
@@ -3577,7 +3587,7 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 	advfs_mcell_rec_t map;
 	advfs_extent_rec_t xr;
 	advfs_file_t g;
-	bool sure = false, same, unsure;
+	bool sure = false, same, behind, unsure;
 	uint32_t n;
 	int rc;
 
@@ -3597,7 +3607,14 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		    "files have its blocks", num);
 		return true;
 	}
-	if (map_shared(ck, &f->cell, &same)) {
+	if (map_shared(ck, &f->cell, &same, &behind)) {
+		if (behind) {
+			(void)prob(ck, NOFIX, "tag %u: the record with its "
+			    "extent map has a damaged header, and something "
+			    "else has some of its blocks, but these can be "
+			    "behind the end of the volume", num);
+			return true;
+		}
 		if (!same)
 			return false;
 		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
@@ -4341,20 +4358,24 @@ blocks_left(const struct volst *v, uint32_t cnt)
 
 enum { DUP_NONE, DUP_FILE, DUP_META };
 
-/* Whether a block has an owner already, and what */
+/*
+ * Whether a block has an owner already, and what.  Only up to the first page of
+ * the RBMT no file can have one.  For all others, the map of the metadata can be
+ * the damaged one, and lead to a block of the file.  What is in the block does
+ * not tell: a file can have the same.
+ */
 static int
 dup_kind(const struct volst *s, const uint8_t *seen, uint32_t blk)
 {
 	if (!bit_get(s->dup, blk) || !bit_get(seen, blk))
 		return DUP_NONE;
-	return bit_get(s->rsv, blk) ? DUP_META : DUP_FILE;
+	return blk <= MSFS_RESERVED_BLKS ? DUP_META : DUP_FILE;
 }
 
 /*
  * Copy only the blocks of a run that another file has, to wherever there is
- * space.  What is in a block of the metadata is not from this file, so that
- * becomes a hole.  The runs that the file had before are still there, for the
- * caller.
+ * space.  A block that no file can have becomes a hole.  The runs that the file
+ * had before are still there, for the caller.
  */
 static int
 dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
@@ -4398,8 +4419,9 @@ dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
 
 /*
  * Look at the blocks of a run.  If one of them has an owner already, the file
- * gets a copy of the run, or without enough space in one piece, of these
- * blocks.  Returns the number of runs that it is now.
+ * gets a copy of the run.  Without enough space in one piece, or if no file can
+ * have one of them, only of these blocks.  Returns the number of runs that it is
+ * now.
  */
 static uint32_t
 dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
@@ -4412,11 +4434,14 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	bool clash = false, cut = false, fix = false;
 	advfs_run_t *old = f->map.run;
 	uint32_t b, to = 0, nrun = f->map.nrun, need = 0, pieces = 1;
-	int rc;
+	uint32_t zeros = 0;
+	int kind, rc;
 
 	for (b = x.blk; b < x.blk + x.cnt; b++) {
-		clash = clash || dup_kind(s, seen, b) != DUP_NONE;
-		need += dup_kind(s, seen, b) == DUP_FILE;
+		kind = dup_kind(s, seen, b);
+		clash = clash || kind != DUP_NONE;
+		need += kind == DUP_FILE;
+		zeros += kind == DUP_META;
 	}
 	if (clash && f->map.err == ADVFS_MAP_OK && !blocks_left(s, need)) {
 		/* The leaks can be enough for the next round */
@@ -4436,7 +4461,9 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	if (clash && !fix)
 		ck->mixed = true;
 	if (fix) {
-		rc = blocks_alloc(ck, x.vd, x.cnt, &to);
+		/* A copy of the whole run would have the superblock, too */
+		rc = zeros > 0 ? ADVFS_E_NOENT :
+		    blocks_alloc(ck, x.vd, x.cnt, &to);
 		if (rc == ADVFS_E_NOENT) {
 			cut = true;
 			rc = dup_pieces(ck, f, r, s, seen, !dir);
@@ -4462,6 +4489,12 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 			free(old);
 		}
 		done(ck, rc, "separating the blocks");
+		/* These are the first ones of the run */
+		if (rc == ADVFS_E_OK && zeros > 0)
+			fprintf(ck->opt->out, "        tag %u: pages %u-%u led "
+			    "to blocks that no file can have, and read as "
+			    "zeros now\n", f->tag.num, x.page,
+			    x.page + zeros - 1U);
 		if (rc == ADVFS_E_OK && !cut)
 			return 1;	/* the old blocks are not its own */
 	}

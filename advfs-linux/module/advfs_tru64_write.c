@@ -467,7 +467,8 @@ static int t64_store_inode(struct inode *inode)
 		err = PTR_ERR(st);
 		goto out;
 	}
-	put_unaligned_le64(t64_disk_size(inode), &st->size);
+	ti->stored_size = t64_disk_size(inode);
+	put_unaligned_le64(ti->stored_size, &st->size);
 	st->mode = cpu_to_le32(inode->i_mode);
 	t64_put_times(inode, st);
 	t64_txn_commit(sb);

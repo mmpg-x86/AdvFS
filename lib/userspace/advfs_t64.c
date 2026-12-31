@@ -1640,6 +1640,28 @@ vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble)
 	return ADVFS_E_OK;
 }
 
+/* Whether the domain was not unmounted, and whether Tru64 looks at the log */
+static void
+log_state(const advfs_t64_t *t, bool *crash, bool *need)
+{
+	const advfs_vol_attr_t *va;
+	advfs_mcell_t mc;
+	uint32_t i, st;
+
+	*crash = *need = false;
+	for (i = 0; i < t->dom->nvol; i++) {
+		va = vol_attr(t, &t->dom->vol[i], &mc);
+		st = va == NULL ? ADVFS_VD_DISMOUNTED : ADVFS_R32(va->state);
+		if (st == ADVFS_VD_VIRGIN)
+			continue;
+		if (st != ADVFS_VD_DISMOUNTED)
+			*crash = true;
+		if (st != ADVFS_VD_DISMOUNTED || va == NULL ||
+		    t->version >= ADVFS_T64_RBMT_VERSION)
+			*need = true;
+	}
+}
+
 /*
  * Do in memory what is only in the log.  Tru64 looks at the log after a crash,
  * and with version 4 also after a clean unmount.  With raw the volumes stay as
@@ -1648,26 +1670,14 @@ vol_load(advfs_t64_t *t, advfs_volume_t *v, bool *trouble)
 static int
 log_apply(advfs_t64_t *t, bool raw)
 {
-	bool need = false, crash = false, late;
-	const advfs_vol_attr_t *va;
-	advfs_mcell_t mc;
-	uint32_t i, st;
+	bool need, crash, late;
+	uint32_t i;
 	int rc;
 
-	for (i = 0; i < t->dom->nvol; i++) {
-		va = vol_attr(t, &t->dom->vol[i], &mc);
-		st = va == NULL ? ADVFS_VD_DISMOUNTED : ADVFS_R32(va->state);
-		if (st == ADVFS_VD_VIRGIN)
-			continue;
-		if (st != ADVFS_VD_DISMOUNTED)
-			crash = true;
-		if (st != ADVFS_VD_DISMOUNTED || va == NULL ||
-		    t->version >= ADVFS_T64_RBMT_VERSION)
-			need = true;
-	}
+	log_state(t, &crash, &need);
 	if (!need)
 		return ADVFS_E_OK;
-	rc = advfs_t64_replay(t, &t->replay);
+	rc = advfs_t64_replay(t, NULL, &t->replay);
 	if (rc == ADVFS_E_NOMEM)
 		return rc;
 	/* After an unmount all of the log is on the disk.  If its end no longer
@@ -1789,7 +1799,7 @@ set_wanted(advfs_t64_t *t, uint32_t tag, const advfs_fileset_entry_t *fe)
 static bool
 setdir_find(advfs_t64_t *t, advfs_map_t *dir, int *rc)
 {
-	uint32_t i, tag = 0, seq = 0;
+	uint32_t i, tag = 0, seq = 0, nvol = 0;
 	advfs_cell_ref_t c = { 0, 0, ADVFS_T64_CELL_RBMT };
 	const advfs_domain_mattr_t *ma;
 	advfs_mcell_t mc;
@@ -1804,11 +1814,13 @@ setdir_find(advfs_t64_t *t, advfs_map_t *dir, int *rc)
 			continue;
 		seq = ADVFS_R32(ma->seqNum);
 		tag = 0U - ADVFS_R32(ma->bfSetDirTag.num);
-		if (ADVFS_R16(ma->vdCnt) > t->dom->nvol) {
-			t->missing_vol = true;
-			bad(t, "The domain has %u volumes, but only %u were "
-			    "given.", ADVFS_R16(ma->vdCnt), t->dom->nvol);
-		}
+		nvol = ADVFS_R16(ma->vdCnt);
+	}
+	/* An older entry can have the number from before a removal */
+	if (nvol > t->dom->nvol) {
+		t->missing_vol = true;
+		bad(t, "The domain has %u volumes, but only %u were given.",
+		    nvol, t->dom->nvol);
 	}
 	if (tag == 0 && advfs_dom_vol(t->dom, 1) == NULL) {
 		/* Any volume can have it, but it begins on this one */
@@ -2503,6 +2515,11 @@ advfs_t64_bitfiles(const advfs_t64_t *t,
 				    c.cell++) {
 					if (!is_prim(&pg.bsMCA[c.cell]))
 						continue;
+					bf.set = ADVFS_R32(
+					    pg.bsMCA[c.cell].bfSetTag.num);
+					bf.num = ADVFS_R32(
+					    pg.bsMCA[c.cell].tag.num);
+					bf.dead = is_dead(&pg.bsMCA[c.cell]);
 					bf_describe(t, &c, &pg.bsMCA[c.cell],
 					    &bf);
 					rc = map_load(t, false, &c, &map);
@@ -2574,6 +2591,47 @@ advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log, const char *pre,
 			fprintf(stderr, "not enough memory\n");
 		advfs_t64_close(t);
 	}
+	return rc;
+}
+
+int
+advfs_t64_log_show(advfs_dom_t *dom, FILE *out, const char *pre,
+    const advfs_t64_watch_t *watch, advfs_t64_replay_t *res)
+{
+	advfs_t64_t t;
+	uint32_t i;
+	int rc;
+
+	memset(&t, 0, sizeof(t));
+	memset(res, 0, sizeof(*res));
+	t.dom = dom;
+	t.log = out;
+	t.pre = pre;
+	rc = vols_identify(&t);
+	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
+		rc = vol_maps(&t, &dom->vol[i]);
+	if (rc == ADVFS_E_OK) {
+		res->version = t.version;
+		log_state(&t, &res->crash, &res->need);
+		rc = advfs_t64_replay(&t, watch, res);
+		if (rc != ADVFS_E_NOMEM && res->why != NULL)
+			rc = ADVFS_E_OK;
+	}
+	/* These are only for their messages.  They need what is in the log, if
+	 * a recovery takes it, as in log_apply(). */
+	if (rc == ADVFS_E_OK && (!res->need || (!res->crash &&
+	    (res->cut || res->torn))))
+		advfs_t64_replay_free(&t);
+	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
+		rc = vol_maps(&t, &dom->vol[i]);
+	if (rc == ADVFS_E_OK) {
+		ids_compare(&t);
+		(void)setdir_find(&t, &t.setdir, &rc);
+	}
+	res->nbad = t.nbad;
+	if (rc == ADVFS_E_NOMEM)
+		fprintf(stderr, "not enough memory\n");
+	advfs_t64_close(&t);
 	return rc;
 }
 
