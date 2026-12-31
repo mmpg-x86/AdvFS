@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Images in the Tru64 layout, what fsck_advfs says about them, what it and
+# Images in the Tru64 layout, what fsck_advfs says about them and repairs, what it and
 # advfs-migrate copy out of them, what advfsdb and advfs-replay show, what the
 # metadump of advfsdb does, and what mkfs_advfs -T makes.  All are built with the
 # sanitizers here.
@@ -22,10 +22,13 @@ SALVAGE_TMPDIR ?= $(TMPDIR)
 
 .PHONY: all check clean
 
-all: fsck_san migrate_san advfsdb_san replay_san mkfs_san $(IMAGES)/done
+all: fsck_san fsck_trace migrate_san advfsdb_san replay_san mkfs_san $(IMAGES)/done
 
 fsck_san: ../../tools/fsck/main.c $(LIBS) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+
+fsck_trace: ../../tools/fsck/main.c trace_writes.c $(LIBS) $(HDRS)
+	$(CC) $(CFLAGS) -Wl,--wrap=pread64,--wrap=pwrite64,--wrap=fsync -o $@ $(filter %.c,$^)
 
 migrate_san: ../../tools/advfs-migrate/main.c $(LIBS) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
@@ -49,6 +52,7 @@ $(IMAGES)/done: mktru64.py tru64fs.py
 check: all
 	python3 test-check.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
 	TMPDIR="$(SALVAGE_TMPDIR)" python3 test-salvage.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
+	python3 test-repair.py ./fsck_trace $(IMAGES) $(SEED) $(RUNS)
 	python3 test-migrate.py ./migrate_san $(IMAGES) $(SEED) $(RUNS)
 	python3 test-metadump.py ./advfsdb_san ./fsck_san $(IMAGES) $(SEED) \
 	    $(DUMPS)
@@ -57,4 +61,4 @@ check: all
 	PYTHONDONTWRITEBYTECODE=1 python3 test-mkfs.py ./mkfs_san ./fsck_san
 
 clean:
-	rm -rf fsck_san migrate_san advfsdb_san replay_san mkfs_san images
+	rm -rf fsck_san fsck_trace migrate_san advfsdb_san replay_san mkfs_san images

@@ -22,7 +22,7 @@ from tru64fs import (BLK, M_BMT, M_RBMT, PGBLKS, SET_ROOT, VD_DISMOUNTED,
 
 META, DATA, META_META = 1, 2, 3         # the passes, as the disk has them
 IMAGE = 7900                            # most of a page fits in a record
-nfail = 0
+nfail = nwrote = 0
 
 
 class Log:
@@ -109,10 +109,55 @@ class Log:
                 self.version, name, r.returncode,
                 r.stdout.decode(errors='replace')))
 
+    def rest(self, data):
+        """All but the log and the state of the volume"""
+        data = bytearray(data)
+        at = self.dom.log_blk * BLK
+        n = self.dom.log_pages * PGBLKS * BLK
+        data[at:at + n] = bytes(n)
+        at = self.vol.vd_attr_off + 8
+        data[at:at + 4] = bytes(4)
+        return data
+
+    def repaired(self, name, status, want):
+        """fsck_advfs -p writes what HP's recovery does.  After that there is
+        nothing left for that one, and fixfdmn finds nothing."""
+        global nfail, nwrote
+        copy = self.path[:-4] + '-repaired.img'
+        with open(copy, 'wb') as f:
+            f.write(self.vol.mm)
+        r = subprocess.run([os.path.join(HERE, '..', 'tru64-image', 'fsck_san'),
+                            '-p', copy], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=300)
+        out = r.stdout.decode(errors='replace')
+        with open(copy, 'rb') as f:
+            got = f.read()
+        what = 'FAIL: fsck_advfs -p, version %d, %s:' % (self.version, name)
+        if r.returncode != 0:
+            # Some of the changes make no sense in a real volume
+            if r.returncode != 4 or got != bytes(self.vol.mm):
+                nfail += 1
+                print(what, 'exit status %d\n%s' % (r.returncode, out))
+            return
+        nwrote += 1
+        if status != 0 or self.rest(got) != self.rest(want):
+            nfail += 1
+            print(what, 'it is not what comes out of the recovery\n' + out)
+        for cmd in (['./recover', copy], ['./judge.sh', copy]):
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, cwd=HERE,
+                               stderr=subprocess.STDOUT, timeout=300)
+            with open(copy, 'rb') as f:
+                same = f.read() == got
+            if r.returncode != 0 or not same:
+                nfail += 1
+                print(what, cmd[0], 'has more to do: exit status %d\n%s' % (
+                    r.returncode, r.stdout.decode(errors='replace')))
+
     def check(self, name, status, want, ours=None):
         """ours: what our tools see if that is not the same"""
         global nfail
         self.ours(name, 4 if status == 1 else 0, ours or want)
+        self.repaired(name, status, want)
         r = subprocess.run([os.path.join(HERE, 'recover'), self.path],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            timeout=300)
@@ -295,6 +340,7 @@ class Edge(Log):
 
 
 def main(argv):
+    global nfail
     with tempfile.TemporaryDirectory(
             prefix='advfs-recover-', dir=argv[1] if argv[1:] else None) as tmp:
         for version in (3, 4):
@@ -306,6 +352,9 @@ def main(argv):
         log = Edge(tmp)
         log.check_end()
         log.dom.close()
+    print('fsck_advfs -p has written %d volumes' % nwrote)
+    if nwrote < 10:
+        nfail += 1
     print('FAIL: %d' % nfail if nfail else 'PASS')
     return nfail != 0
 

@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# fsck_advfs -p and -y must write the log of a volume made by Tru64 UNIX to the
+# places of its pages, and nothing else.  Wherever the power fails, the next run
+# must come to the same result.  With any damage they must write nothing.
+"""Usage: test-repair.py fsck_trace image-directory [seed [runs]]"""
+
+import glob
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+
+from mktru64 import Case, small_and_large                       # noqa: E402
+from tru64fs import (BLK, M_BMT, M_RBMT, PG, PGBLKS, SET_ROOT,  # noqa: E402
+                     VD_DISMOUNTED, VD_MOUNTED, FileSet, rsvd_tag)
+
+FILES = 60
+nfail = 0
+
+
+def fail(*what):
+    global nfail
+    nfail += 1
+    if nfail <= 30:
+        print('FAIL:', *what)
+
+
+class Volume:
+    """A volume with changes of many files that are only in its log"""
+
+    def __init__(self, tmp, version, nrec, rng, big=False, first=0):
+        c = Case(tmp, 'v%d-log' % version)
+        self.path = c.base + '.img'
+        self.name = 'version %d, %d records from %d%s' % (
+            version, nrec, first, ', large ones' if big else '')
+        self.dom = c.domain(version=version)
+        s = FileSet(self.dom, 'set')
+        small_and_large(s)
+        for i in range(FILES):
+            s.file('/f%d' % i, i)
+        self.dom.finish(VD_MOUNTED, False)
+        v = self.dom.vols[0]
+        base = bytes(v.mm)
+        self.want = bytearray(base)
+        bmt = rsvd_tag(1, M_BMT if version >= 4 else M_RBMT)
+        for i in range(nrec):
+            cell, at, _ = s.lookup('/f%d' % rng.randrange(FILES)).bf.find_rec(
+                255)
+            page = cell.mc >> 5
+            start = v.bmt_off(page)
+            # The two ids of the owner
+            data = struct.pack('<2I', rng.randrange(60000), i)
+            off = at + 12 - start
+            self.want[start + off:start + off + 8] = data
+            if big and off + 8 <= 7900:
+                off, data = 0, bytes(self.want[start:start + 7900])
+            self.dom.log_done([(SET_ROOT, bmt, page, [(off, data)])])
+            if i < first:       # it is on the disk
+                v.mm[start + off:start + off + len(data)] = data
+        self.dom.write_log(first)
+        self.size = len(base)
+        at = self.dom.log_blk * BLK
+        self.log = at, at + self.dom.log_pages * PG
+        self.state = v.vd_attr_off + 8
+        self.dom.close()
+        with open(self.path, 'rb') as f:
+            self.before = f.read()
+
+    def rest(self, data):
+        """All but the log and the state"""
+        data = bytearray(data)
+        data[self.log[0]:self.log[1]] = bytes(self.log[1] - self.log[0])
+        data[self.state:self.state + 4] = bytes(4)
+        return data
+
+
+class Test:
+    def __init__(self, prog, images, tmp):
+        self.prog = os.path.abspath(prog)
+        self.images = images
+        self.tmp = tmp
+        self.trace = os.path.join(tmp, 'trace')
+        self.img = os.path.join(tmp, 'x.img')
+
+    def run(self, mode, *vols, **env):
+        """Exit status, output, and the writes in groups between flushes"""
+        with open(self.trace, 'wb'):
+            pass
+        r = subprocess.run([self.prog, mode, *vols], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=300,
+                           env=dict(os.environ, TRACE_WRITES=self.trace,
+                                    **env))
+        with open(self.trace, 'rb') as f:
+            data = f.read()
+        groups, at = [[]], 0
+        while at < len(data):
+            off, n = struct.unpack_from('<2Q', data, at)
+            at += 16
+            if n:
+                groups[-1].append((off, data[at:at + n]))
+                at += n
+            else:
+                groups.append([])
+        return r.returncode, r.stdout.decode(errors='replace'), groups
+
+    def put(self, data):
+        with open(self.img, 'wb') as f:
+            f.write(data)
+
+    def get(self):
+        with open(self.img, 'rb') as f:
+            return f.read()
+
+    def clean(self, what, rest, vol):
+        """The volume is right, and nobody looks at the old log again"""
+        data = self.get()
+        if vol.rest(data) != rest:
+            fail(what, 'the pages are not those of the log')
+        if struct.unpack_from('<I', data, vol.state)[0] != VD_DISMOUNTED:
+            fail(what, 'it is not unmounted')
+        for mode in '-n', '-p', '-y':
+            rc, out, groups = self.run(mode, self.img)
+            if rc != 0 or 'from the log' in out or groups != [[]]:
+                fail(what, mode, 'after the repair: exit status', rc, out)
+        # An old version 4 looks at the log even then
+        struct.pack_into('<I', data := bytearray(data), vol.state, VD_MOUNTED)
+        self.put(data)
+        rc, out, _ = self.run('-n', self.img)
+        if rc != 0 or 'last changes of 0 pages' not in out:
+            fail(what, 'the log still has changes', rc, out)
+
+
+def states(groups, rng, most):
+    """What the disk can have after a power cut: all groups before a flush, and
+    any part of the next one"""
+    out, done = [], []
+    for g in groups:
+        for i in range(len(g)):
+            out.append(done + g[:i + 1])
+            # Only some sectors of the last write
+            off, data = g[i]
+            some = [(off + k, data[k:k + BLK]) for k in range(0, len(data), BLK)
+                    if rng.random() < 0.5]
+            out.append(done + g[:i] + some)
+        for _ in range(3 if len(g) > 1 else 0):
+            out.append(done + [w for w in g if rng.random() < 0.5])
+        done = done + g
+    return out if len(out) <= most else rng.sample(out, most)
+
+
+def power_cuts(t, vol, rng, mode, most):
+    rest = vol.rest(vol.want)
+    t.put(vol.before)
+    rc, out, groups = t.run(mode, t.img)
+    what = vol.name + ', ' + mode
+    if rc != 0 or 'CLEAN: the log was replayed' not in out or \
+            'copy of the volume' not in out:
+        fail(what, 'exit status', rc, out)
+        return 0
+    if [len(g) for g in groups[1:]] != [1, 1, 0] or not groups[0]:
+        fail(what, 'the order of the writes is', [len(g) for g in groups])
+    t.clean(what, rest, vol)
+    cuts = states(groups, rng, most)
+    for i, writes in enumerate(cuts):
+        data = bytearray(vol.before)
+        for off, d in writes:
+            data[off:off + len(d)] = d
+        t.put(data)
+        rc, out, _ = t.run('-n', t.img)
+        if rc != 0:
+            fail(what, 'power cut', i, 'exit status of -n', rc, out)
+        rc, out, _ = t.run(mode, t.img)
+        if rc != 0:
+            fail(what, 'power cut', i, 'exit status', rc, out)
+        t.clean('%s, power cut %d' % (what, i), rest, vol)
+    return len(cuts)
+
+
+def logs(t, rng):
+    n = 0
+    for version in 3, 4:
+        for nrec, big, first in ((1, False, 0), (400, False, 0),
+                                 (400, False, 250), (600, True, 500)):
+            vol = Volume(t.tmp, version, nrec, rng, big, first)
+            n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 12)
+    print('%d power cuts' % n)
+
+
+def failed_reads(t, rng, count):
+    """With a read error nothing is written, or all of it"""
+    for version in 3, 4:
+        vol = Volume(t.tmp, version, 50, rng)
+        rest = vol.rest(vol.want)
+
+        def fails(n, mode):
+            t.put(vol.before)
+            rc, out, groups = t.run(mode, t.img, FAIL_READ=str(n))
+            return 'read %d fails' % n in out, rc, out, groups
+
+        t.put(vol.before)
+        _, healthy, _ = t.run('-n', t.img)
+        low, high = 1, 2        # how many reads there are
+        while fails(high, '-p')[0]:
+            low, high = high, 2 * high
+        while high - low > 1:
+            mid = (low + high) // 2
+            low, high = (mid, high) if fails(mid, '-p')[0] else (low, mid)
+        for n in sorted(rng.sample(range(1, low + 1), min(count, low))):
+            what = 'version %d, read %d of %d fails' % (version, n, low)
+            failed, rc, out, _ = fails(n, '-n')
+            # The replay reads the sectors again, and then nothing is missing
+            if failed and rc == 0 and \
+                    out.replace('read %d fails\n' % n, '') != healthy:
+                fail(what, '-n finds nothing', out)
+            _, rc, out, groups = fails(n, '-y')
+            data = t.get()
+            if data == vol.before:
+                if rc not in (4, 8):
+                    fail(what, 'nothing is written, but the exit status is', rc,
+                         out)
+                continue
+            t.run('-y', t.img)
+            if vol.rest(t.get()) != rest:
+                fail(what, 'something else was written', rc, out)
+        print('version %d: a program with %d reads' % (version, low))
+
+
+def images(t):
+    """Healthy volumes, and those that are only checked"""
+    for img in sorted(glob.glob(os.path.join(t.images, '*.img'))):
+        if img.endswith('.2.img') or 'dirtylog' in img:
+            continue
+        vols = [img]
+        if img.endswith('.1.img'):
+            vols = sorted(glob.glob(img[:-5] + '*.img'))
+        # Runs at the same time would lock each other out
+        copies = [os.path.join(t.tmp, 'i%d.img' % i)
+                  for i in range(len(vols))]
+        for v, c in zip(vols, copies):
+            shutil.copy(v, c)
+        vols = copies
+        want, _, _ = t.run('-n', *vols)
+        for mode in '-p', '-y':
+            rc, out, groups = t.run(mode, *vols)
+            if rc != want or groups != [[]]:
+                fail(os.path.basename(img), mode, 'exit status', rc,
+                     'instead of', want, 'or it has written', out)
+
+
+def state_off(data):
+    """The state of the volume, which is in the third word of its attributes"""
+    page = 32 * BLK
+    at = data.find(struct.pack('<HBB', 40, 3, 0), page, page + PG)
+    return at + 4 + 8 if at >= 0 else None
+
+
+def refused(t):
+    """Not unmounted, but the repair is not for them"""
+    for case, why in (('v2-small', 'older than version 3'),
+                      ('v2-frags', 'older than version 3'),
+                      ('v3-clone', 'clones'), ('v4-clone', 'clones'),
+                      ('v3-volumes', 'more than one'),
+                      ('v4-volumes', 'more than one')):
+        vols = sorted(glob.glob(os.path.join(t.images, case + '*.img')))
+        copies = []
+        for i, v in enumerate(vols):
+            with open(v, 'rb') as f:
+                data = bytearray(f.read())
+            at = state_off(data)
+            if at is None:
+                fail(case, 'has no state')
+                return
+            struct.pack_into('<I', data, at, VD_MOUNTED)
+            copies.append(os.path.join(t.tmp, 'r%d.img' % i))
+            with open(copies[-1], 'wb') as f:
+                f.write(data)
+        rc, out, _ = t.run('-n', *copies)
+        if rc != 0 or 'was not unmounted' not in out:
+            fail(case, 'is not healthy:', rc, out)
+        for mode in '-p', '-y':
+            rc, out, groups = t.run(mode, *copies)
+            if rc != 4 or groups != [[]] or why not in out or \
+                    'nothing was written' not in out:
+                fail(case, mode, 'exit status', rc, out)
+
+
+def damage(t, rng, runs):
+    """Whatever is wrong: -n decides, and else nothing is written"""
+    fixed = 0
+    for version in 3, 4:
+        vol = Volume(t.tmp, version, 200, rng)
+        used = [p for p in range(0, vol.size, PG)
+                if any(vol.before[p:p + PG])]
+        meta = [p for p in used if p < 2 << 20 or
+                vol.log[0] <= p < vol.log[0] + 40 * PG]
+        full = [i for p in meta for i in range(p, p + PG) if vol.before[i]]
+        for _ in range(runs // 2):
+            data = bytearray(vol.before)
+            for _ in range(rng.choice((1, 1, 1, 2, 5))):
+                at = rng.choice(full)
+                n = rng.choice((1, 1, 2, 4, 8, 512, PG))
+                data[at:at + n] = rng.choice((
+                    bytes(n), b'\xff' * n, rng.randbytes(n)))
+            data = data[:vol.size]
+            mode = rng.choice(('-p', '-y'))
+            t.put(data)
+            want, before, _ = t.run('-n', t.img)
+            rc, out, groups = t.run(mode, t.img)
+            what = 'damaged version %d, %s' % (version, mode)
+            wrote = groups != [[]]
+            if rc not in (0, 4, 8) or 'Sanitizer' in out:
+                fail(what, 'exit status', rc, out)
+            elif wrote and (want != 0 or rc != 0):
+                fail(what, 'has written; -n says', want, before, out)
+            elif want != 0 and rc == 0:
+                fail(what, 'finds nothing, but -n does', before, out)
+            elif want == 0 and rc != 0 and 'nothing was written' not in out:
+                fail(what, 'does not say why', out)
+            if not wrote:
+                continue
+            fixed += 1
+            rc, out, groups = t.run('-y', t.img)
+            if rc != 0 or groups != [[]]:
+                fail(what, 'is not clean after the repair', rc, out)
+    print('%d of %d damaged volumes had only the log to write' % (fixed,
+                                                                  runs))
+
+
+def main(argv):
+    if len(argv) < 3:
+        sys.stderr.write(__doc__)
+        return 16
+    seed = int(argv[3]) if argv[3:] else 1
+    runs = int(argv[4]) if argv[4:] else 200
+    rng = random.Random(seed)
+    with tempfile.TemporaryDirectory(prefix='advfs-repair-') as tmp:
+        t = Test(argv[1], argv[2], tmp)
+        images(t)
+        refused(t)
+        logs(t, rng)
+        failed_reads(t, rng, min(runs, 200))
+        damage(t, rng, runs)
+    print('FAIL: %d' % nfail if nfail else 'PASS')
+    return nfail != 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

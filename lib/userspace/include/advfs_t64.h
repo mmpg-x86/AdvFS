@@ -67,9 +67,15 @@ typedef struct advfs_t64_replay {
 	uint32_t	 npages;	/* of the log */
 	uint32_t	 first, last;	/* those of the recovery, if there are
 					 * records */
+	uint32_t	 tag;		/* 0 - that of the log */
+	uint32_t	 lsn;		/* the newest one; 0: no records */
+	advfs_log_rec_addr_t rec;	/* the last record, as on the disk */
+	advfs_domain_id_t dmn;		/* as on the disk */
 	const char	*why;		/* it cannot be used */
-	/* Set by advfs_t64_log_show(), not by the recovery: */
+	/* Set by advfs_t64_open() and advfs_t64_log_show(), not by the
+	 * recovery: */
 	bool		 crash;		/* the domain was not unmounted */
+	/* Only by advfs_t64_log_show(): */
 	bool		 need;		/* Tru64 looks at it at the next mount */
 	uint32_t	 version;	/* of the domain */
 	uint32_t	 nbad;		/* other problems that were reported */
@@ -122,7 +128,8 @@ typedef struct advfs_t64 {
 	advfs_dom_t	*dom;
 	FILE		*log;
 	const char	*pre;		/* in front of each problem */
-	uint32_t	 version;
+	uint32_t	 version;	/* 3 or 4; what is older counts as 3 */
+	bool		 older;		/* a volume has version 2 */
 	uint32_t	 nbad;		/* problems reported to log */
 	bool		 missing_vol;	/* the domain has more volumes */
 	advfs_map_t	 setdir;	/* the directory of the filesets */
@@ -256,6 +263,20 @@ int  advfs_t64_replay(advfs_t64_t *t, const advfs_t64_watch_t *watch,
 void advfs_t64_replay_free(advfs_t64_t *t);
 
 /*
+ * Write what advfs_t64_open() has taken from the log to its place, and mark the
+ * domain as unmounted.  Before that the log gets a new record, so that nobody
+ * replays the old ones again.  At each moment the volume can be repaired in the
+ * same way again.  The caller has checked the domain.  Only for a domain that
+ * was opened with ADVFS_DOM_RW, has one volume, and no unfinished changes.
+ * ADVFS_E_CORRUPT: nothing was written.
+ */
+int  advfs_t64_replay_write(advfs_t64_t *t);
+
+/* The attributes of a volume, and where they are on it in bytes */
+int  advfs_t64_vol_attr(const advfs_t64_t *t, uint32_t vd, advfs_vol_attr_t *va,
+    uint64_t *off);
+
+/*
  * Show the log of the volumes, also if no recovery needs it.  Damage that is
  * not in the log is reported to out.  Only fails without memory, or if a volume
  * was given twice; else see res.
@@ -269,5 +290,9 @@ int  advfs_t64_log_show(advfs_dom_t *dom, FILE *out, const char *pre,
  */
 void advfs_t64_check(advfs_dom_t *dom, FILE *out, bool verbose,
     advfs_check_res_t *res);
+/* The same, and then call fn with the open domain, which has the changes of the
+ * log in memory.  It is not called if the volumes do not belong together. */
+void advfs_t64_check_then(advfs_dom_t *dom, FILE *out, bool verbose,
+    advfs_check_res_t *res, void (*fn)(void *arg, advfs_t64_t *t), void *arg);
 
 #endif /* _ADVFS_T64_H_ */

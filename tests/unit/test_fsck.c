@@ -4262,8 +4262,8 @@ main(void)
 	/* It is checked as one of Tru64, but not repaired */
 	CHECK(fsck("-n c.img") == 4);
 	CHECK(strstr(out, "Volume 1: its attributes are lost") != NULL);
-	CHECK(fsck("-y c.img") == 8);
-	CHECK(strstr(out, "Tru64") != NULL);
+	CHECK(fsck("-y c.img") == 4);
+	CHECK(strstr(out, "nothing was written") != NULL);
 	CHECK(replay("c.img replay") == 1);
 	CHECK(strstr(out, "Tru64") != NULL);
 	CHECK(sh("cmp -s c.img t.img") == 0);

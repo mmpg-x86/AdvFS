@@ -879,7 +879,8 @@ volume(struct t64_ck *ck, const advfs_volume_t *v)
 	advfs_map_t map;
 	uint32_t magic, p, i, x;
 
-	if (v->io.read(v->io.ctx, ADVFS_TRU64_MAGIC_OFF, &magic,
+	if (advfs_vol_read(advfs_dom_vol(ck->t.dom, v->vd),
+	    ADVFS_TRU64_MAGIC_OFF, &magic,
 	    sizeof(magic)) != 0 || ADVFS_R32(magic) != MSFS_MAGIC)
 		advfs_t64_problem(ck, ERR, "Volume %u: the superblock does not have the "
 		    "magic number of AdvFS.", v->vd);
@@ -1022,6 +1023,13 @@ void
 advfs_t64_check(advfs_dom_t *dom, FILE *out, bool verbose,
     advfs_check_res_t *res)
 {
+	advfs_t64_check_then(dom, out, verbose, res, NULL, NULL);
+}
+
+void
+advfs_t64_check_then(advfs_dom_t *dom, FILE *out, bool verbose,
+    advfs_check_res_t *res, void (*fn)(void *arg, advfs_t64_t *t), void *arg)
+{
 	struct t64_ck ck;
 	int rc;
 
@@ -1061,6 +1069,8 @@ advfs_t64_check(advfs_dom_t *dom, FILE *out, bool verbose,
 		    ck.nleft_out);
 	tables_free(&ck, ck.rbmt);
 	tables_free(&ck, ck.bmt);
-	advfs_t64_close(&ck.t);
 	res->nio = advfs_dom_nio(dom);
+	if (fn != NULL && !res->nomem)
+		fn(arg, &ck.t);
+	advfs_t64_close(&ck.t);
 }

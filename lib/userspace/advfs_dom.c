@@ -185,8 +185,8 @@ advfs_dom_undo(advfs_dom_t *dom)
 	dom->savepoint = false;
 }
 
-static int
-vol_read_at(advfs_volume_t *v, uint64_t off, void *buf, size_t len)
+int
+advfs_vol_read(advfs_volume_t *v, uint64_t off, void *buf, size_t len)
 {
 	int rc = v->io.read(v->io.ctx, off, buf, len);
 
@@ -198,7 +198,7 @@ vol_read_at(advfs_volume_t *v, uint64_t off, void *buf, size_t len)
 static int
 vol_read_raw(advfs_volume_t *v, uint32_t blk, void *buf)
 {
-	return vol_read_at(v, (uint64_t)blk * ADVFS_PGSZ, buf, ADVFS_PGSZ);
+	return advfs_vol_read(v, (uint64_t)blk * ADVFS_PGSZ, buf, ADVFS_PGSZ);
 }
 
 uint32_t
@@ -654,9 +654,8 @@ write_ovl(advfs_volume_t *v, const struct advfs_ovl *o, int step)
 	return write_block(v, o->blk, page);
 }
 
-/* Whether one was given to a loop device after it was opened */
-static bool
-now_in_use(const advfs_dom_t *dom)
+bool
+advfs_dom_in_use(const advfs_dom_t *dom)
 {
 	struct stat st;
 	uint32_t i;
@@ -693,7 +692,7 @@ advfs_dom_commit(advfs_dom_t *dom)
 
 	if (dom->nchanged == 0)
 		return ADVFS_E_OK;
-	if (!dom->rw || advfs_dom_nio(dom) > 0 || now_in_use(dom))
+	if (!dom->rw || advfs_dom_nio(dom) > 0 || advfs_dom_in_use(dom))
 		return ADVFS_E_IO;
 	advfs_dom_keep(dom);		/* there is no way back from here */
 
@@ -1153,7 +1152,7 @@ page_tru64(advfs_volume_t *v)
 	advfs_bmt_page_t pg;
 	uint32_t i, tag, vd = 0;
 
-	if (vol_read_at(v, at, &pg, sizeof(pg)) != 0 ||
+	if (advfs_vol_read(v, at, &pg, sizeof(pg)) != 0 ||
 	    pg.pageId != 0 || pg.megaVersion < ADVFS_T64_OLD_VERSION ||
 	    pg.megaVersion > LAST_VALID_FS_VERSION)
 		return false;
@@ -1178,14 +1177,14 @@ vol_tru64(advfs_volume_t *v)
 	uint32_t old, our, dr;
 	const uint64_t sb = (uint64_t)MSFS_FAKE_SB_BLK * ADVFS_PGSZ;
 
-	return ((vol_read_at(v, ADVFS_TRU64_MAGIC_OFF, &old,
+	return ((advfs_vol_read(v, ADVFS_TRU64_MAGIC_OFF, &old,
 	    sizeof(old)) == 0 && ADVFS_R32(old) == MSFS_MAGIC) ||
 	    page_tru64(v)) &&
-	    vol_read_at(v, sb + MSFS_MAGIC_OFFSET, &our,
+	    advfs_vol_read(v, sb + MSFS_MAGIC_OFFSET, &our,
 	    sizeof(our)) == 0 && ADVFS_R32(our) != MSFS_MAGIC &&
-	    vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr,
+	    advfs_vol_read(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr,
 	    sizeof(dr)) == 0 && ADVFS_R32(dr) != MSFS_MAGIC &&
-	    vol_read_at(v, (uint64_t)MSFS_RESERVED_BLKS * ADVFS_PGSZ,
+	    advfs_vol_read(v, (uint64_t)MSFS_RESERVED_BLKS * ADVFS_PGSZ,
 	    &pg, sizeof(pg)) == 0 &&
 	    (advfs_bmt_page_validate(&pg) != ADVFS_E_OK ||
 	    advfs_rec_find(&pg.bsMCA[ADVFS_RBMT_ATTR_CELL], ADVFS_BSR_VD_ATTR,
@@ -1209,7 +1208,7 @@ vol_newer(advfs_volume_t *v)
 	const char *what = newer;
 	uint32_t copy;
 
-	if (vol_read_at(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr, sizeof(dr)) != 0)
+	if (advfs_vol_read(v, sb + ADVFS_DOMAIN_ROOT_OFF, &dr, sizeof(dr)) != 0)
 		return false;
 	if (ADVFS_R32(dr.magic) == MSFS_MAGIC) {
 		/* A damaged version number does not fit to the checksum */
@@ -1218,7 +1217,7 @@ vol_newer(advfs_volume_t *v)
 		    offsetof(advfs_domain_root_t, crc32c)))
 			return false;
 	} else if (ADVFS_R32(dr.magic) != ADVFS_MAGIC_V5) {
-		if (vol_read_at(v, (uint64_t)ADVFS_V5_COPY_BLK * ADVFS_PGSZ,
+		if (advfs_vol_read(v, (uint64_t)ADVFS_V5_COPY_BLK * ADVFS_PGSZ,
 		    &copy, sizeof(copy)) != 0 ||
 		    ADVFS_R32(copy) != ADVFS_MAGIC_V5)
 			return false;
@@ -1868,12 +1867,12 @@ vol_kind(advfs_dom_t *dom, uint32_t i, int flags)
 	advfs_volume_t *v = &dom->vol[i];
 	bool tru64 = vol_tru64(v);
 
-	if (tru64 && !((flags & ADVFS_DOM_TRU64) && !dom->rw)) {
+	if (tru64 && !(flags & ADVFS_DOM_TRU64)) {
 		fprintf(stderr, "%s: a volume made by Tru64 UNIX; only "
-		    "\"fsck_advfs -n\", which checks it, \"fsck_advfs -S\", "
-		    "which saves its files, \"advfs-migrate\", which moves "
-		    "them to a new volume, and \"advfsdb\" without --rw, "
-		    "which shows it, can read it.  Nothing was changed\n",
+		    "\"fsck_advfs\", which checks it and saves its files, "
+		    "\"advfs-migrate\", which moves them to a new volume, "
+		    "and \"advfsdb\" without --rw, which shows it, can use "
+		    "it.  Nothing was changed\n",
 		    v->path);
 		return ADVFS_E_LEGACY_IMAGE;
 	}

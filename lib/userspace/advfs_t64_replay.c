@@ -6,7 +6,8 @@
  * Tru64 writes changes of metadata to the log first.  What did not get to its
  * place before a crash is only there, so without the log files look older than
  * they are, or damaged.  Here the changes are done in memory: afterwards all
- * reads of the volumes find the changed pages.  Nothing is written.
+ * reads of the volumes find the changed pages.  Only advfs_t64_replay_write()
+ * writes them.
  *
  * The rules are those of advfs-linux/module/advfs_tru64_log.c, which has more
  * about them.  In short:
@@ -645,6 +646,7 @@ end_find(struct log *log, bool *none)
 		    fail(log, "all of its pages are damaged") : ADVFS_E_OK;
 	}
 	newest = log->end;
+	log->res->lsn = lsn;
 	i = (newest + 1U) % log->pages;
 	log->res->torn = log->state[i] == 0 && !is_blank(&log->pg[i]);
 	/* The start of the recovery can be another one for another end */
@@ -1113,6 +1115,9 @@ pass_run(struct log *log, enum pass pass)
 			return fail(log, "a record is of another domain");
 		if (pass == FIND) {
 			log->res->records++;
+			log->res->rec.page = ADVFS_W16((uint16_t)at);
+			log->res->rec.offset = ADVFS_W16((uint16_t)at_off);
+			log->res->rec.lsn.num = ADVFS_W32(log->lsn);
 			rc = track(log, at, at_off);
 		} else if (pass == SHOW) {
 			rc = rec_show(log, at, at_off);
@@ -1195,6 +1200,8 @@ log_load(struct log *log)
 		rc = fail(log, "its map is damaged");
 		goto out;
 	}
+	log->res->tag = tag;
+	log->res->dmn = log->dmn;
 	log->pages = map.npages;
 	log->pg = malloc((size_t)log->pages * sizeof(*log->pg));
 	log->res->npages = log->pages;
@@ -1319,5 +1326,152 @@ advfs_t64_replay(advfs_t64_t *t, const advfs_t64_watch_t *watch,
 	free(log->look);
 	free(log->pg);
 	free(log);
+	return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Writing the changes                                                */
+/* ------------------------------------------------------------------ */
+
+/* A page that the volume gets */
+static int
+under_write(const struct advfs_t64_ovl *o, uint64_t off, const void *buf,
+    uint32_t len)
+{
+	return o->under.write(o->under.ctx, off, buf, len) == 0 ? ADVFS_E_OK :
+	    ADVFS_E_IO;
+}
+
+static int
+under_flush(const struct advfs_t64_ovl *o)
+{
+	return o->under.flush(o->under.ctx) == 0 ? ADVFS_E_OK : ADVFS_E_IO;
+}
+
+/* Whether a change is in one of the pages of the log.  Until all changes are
+ * on the disk they can be needed. */
+static bool
+in_log(const struct advfs_t64_ovl *o, const advfs_map_t *map)
+{
+	const advfs_run_t *r;
+	uint64_t from, to;
+	uint32_t i, k;
+
+	for (i = 0; i < map->nrun; i++) {
+		r = &map->run[i];
+		from = (uint64_t)r->blk * ADVFS_BS_BLKSIZE;
+		to = from + (uint64_t)r->cnt * ADVFS_PGSZ;
+		k = ovl_at(o, from / ADVFS_PGSZ);
+		if (k < o->n && o->pg[k].no * ADVFS_PGSZ < to)
+			return true;
+	}
+	return false;
+}
+
+/* The place of a page of the log */
+static bool
+log_place(const advfs_map_t *map, uint32_t page, uint64_t *off)
+{
+	const advfs_run_t *r = advfs_map_run(map, page);
+
+	if (r == NULL || r->blk == ADVFS_XTNT_TERM ||
+	    r->blk == ADVFS_PERM_HOLE_START)
+		return false;
+	*off = (r->blk + (uint64_t)(page - r->page) * ADVFS_T64_PG_BLKS) *
+	    ADVFS_BS_BLKSIZE;
+	return true;
+}
+
+static int
+changes_write(const struct advfs_t64_ovl *o)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	uint32_t k, len;
+
+	for (k = 0; k < o->n; k++) {
+		if (under_read(o, o->pg[k].no, buf, &len) != ADVFS_E_OK ||
+		    len != o->pg[k].len)
+			return ADVFS_E_IO;
+		if (memcmp(buf, o->pg[k].data, len) != 0 &&
+		    under_write(o, o->pg[k].no * ADVFS_PGSZ, o->pg[k].data,
+		    len) != ADVFS_E_OK)
+			return ADVFS_E_IO;
+	}
+	return under_flush(o);
+}
+
+/* The state is alone in its sector, so the disk has the old or the new one */
+static int
+unmounted_write(const struct advfs_t64_ovl *o, uint64_t off)
+{
+	const uint32_t state = ADVFS_W32(ADVFS_VD_DISMOUNTED);
+	const uint32_t at = (uint32_t)(off % ADVFS_BS_BLKSIZE);
+	uint8_t blk[ADVFS_BS_BLKSIZE];
+
+	if (o->under.read(o->under.ctx, off - at, blk, sizeof(blk)) != 0)
+		return ADVFS_E_IO;
+	memcpy(blk + at, &state, sizeof(state));
+	if (under_write(o, off - at, blk, sizeof(blk)) != ADVFS_E_OK)
+		return ADVFS_E_IO;
+	return under_flush(o);
+}
+
+/*
+ * As t64_start_writing() of the module does it.  First the pages, while the log
+ * still has them.  Then a record from which the next recovery starts, behind the
+ * last one; if it is not complete, the log ends where it did before.  The state
+ * is last.
+ */
+int
+advfs_t64_replay_write(advfs_t64_t *t)
+{
+	const advfs_t64_replay_t *res = &t->replay;
+	const advfs_cell_ref_t c = { res->tag / ADVFS_T64_RSVD_TAGS, 0,
+	    res->tag % ADVFS_T64_RSVD_TAGS };
+	const struct advfs_t64_ovl *o = t->ovl;
+	advfs_log_pg_t *pg = NULL;
+	advfs_t64_log_t log;
+	advfs_t64_rec_t rec;
+	advfs_vol_attr_t va;
+	uint64_t at, state;
+	advfs_map_t map;
+	int rc;
+
+	if (o == NULL || t->dom->nvol != 1U || !t->dom->rw ||
+	    o->under.write == NULL || o->under.flush == NULL ||
+	    res->records == 0 || res->unfinished > 0 || res->why != NULL ||
+	    res->cut)
+		return ADVFS_E_CORRUPT;
+	rc = advfs_t64_map(t, true, &c, &map);
+	if (rc == ADVFS_E_OK && (map.err != ADVFS_MAP_OK ||
+	    map.npages != res->npages || res->last >= map.npages ||
+	    in_log(o, &map)))
+		rc = ADVFS_E_CORRUPT;
+	if (rc != ADVFS_E_OK)
+		goto out;
+	advfs_t64_log_init(&log, res->npages, &res->dmn, res->last, res->lsn,
+	    &res->rec);
+	rc = ADVFS_E_CORRUPT;
+	if (!log_place(&map, log.page, &at) || advfs_t64_vol_attr(t,
+	    t->dom->vol[0].vd, &va, &state) != ADVFS_E_OK)
+		goto out;
+	state += offsetof(advfs_vol_attr_t, state);
+	rc = ADVFS_E_NOMEM;
+	pg = calloc(1, sizeof(*pg));
+	if (pg == NULL)
+		goto out;
+	advfs_t64_rec_begin(&rec, &pg, 1U);
+	(void)advfs_t64_rec_end(&rec, &log, 1U, ADVFS_T64_PASS_DATA, NULL);
+
+	rc = changes_write(o);
+	if (rc == ADVFS_E_OK)
+		rc = under_write(o, at, pg, sizeof(*pg));
+	if (rc == ADVFS_E_OK)
+		rc = under_flush(o);
+	if (rc == ADVFS_E_OK)
+		rc = unmounted_write(o, state);
+out:
+	free(pg);
+	advfs_map_free(&map);
 	return rc;
 }
