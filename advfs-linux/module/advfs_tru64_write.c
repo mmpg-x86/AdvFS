@@ -60,6 +60,30 @@ void *t64_txn_rec(struct super_block *sb, bool rsvd,
 	return IS_ERR(page) ? page : page + T64_MCELL_OFF(at.mcid) + off;
 }
 
+/* The stat data of a file, for the current transaction to change */
+struct t64_stat *t64_txn_stat(struct inode *inode)
+{
+	const struct t64_mcell_at at = { .vd = T64_I(inode)->vd,
+	    .mcid = T64_I(inode)->mcid };
+
+	return t64_txn_rec(inode->i_sb, false, at, T64_BMTR_FS_STAT,
+	    sizeof(struct t64_stat));
+}
+
+void t64_put_times(const struct inode *inode, struct t64_stat *st)
+{
+	struct timespec64 ts = inode_get_atime(inode);
+
+	st->atime = cpu_to_le32(ts.tv_sec);
+	st->uatime = cpu_to_le32(ts.tv_nsec);
+	ts = inode_get_mtime(inode);
+	st->mtime = cpu_to_le32(ts.tv_sec);
+	st->umtime = cpu_to_le32(ts.tv_nsec);
+	ts = inode_get_ctime(inode);
+	st->ctime = cpu_to_le32(ts.tv_sec);
+	st->uctime = cpu_to_le32(ts.tv_nsec);
+}
+
 /* ------------------------------------------------------------------ */
 /* Files                                                              */
 /* ------------------------------------------------------------------ */
@@ -294,7 +318,7 @@ const struct file_operations t64_rw_file_fops = {
 };
 
 /* The property list can have an ACL, which has a copy of the mode */
-static int t64_no_properties(struct inode *inode)
+int t64_no_properties(struct inode *inode)
 {
 	const struct t64_inode *ti = T64_I(inode);
 	struct t64_mcell *mc = kmalloc(sizeof(*mc), GFP_KERNEL);
@@ -393,9 +417,7 @@ int t64_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 static int t64_store_inode(struct inode *inode)
 {
 	struct t64_inode *ti = T64_I(inode);
-	const struct t64_mcell_at at = { .vd = ti->vd, .mcid = ti->mcid };
 	struct super_block *sb = inode->i_sb;
-	struct timespec64 ts;
 	struct t64_stat *st;
 	int err;
 
@@ -424,7 +446,7 @@ static int t64_store_inode(struct inode *inode)
 	err = t64_txn_begin(sb, 1);
 	if (err)
 		goto out;
-	st = t64_txn_rec(sb, false, at, T64_BMTR_FS_STAT, sizeof(*st));
+	st = t64_txn_stat(inode);
 	if (IS_ERR(st)) {
 		t64_txn_abort(sb);
 		err = PTR_ERR(st);
@@ -432,15 +454,7 @@ static int t64_store_inode(struct inode *inode)
 	}
 	put_unaligned_le64(t64_disk_size(inode), &st->size);
 	st->mode = cpu_to_le32(inode->i_mode);
-	ts = inode_get_atime(inode);
-	st->atime = cpu_to_le32(ts.tv_sec);
-	st->uatime = cpu_to_le32(ts.tv_nsec);
-	ts = inode_get_mtime(inode);
-	st->mtime = cpu_to_le32(ts.tv_sec);
-	st->umtime = cpu_to_le32(ts.tv_nsec);
-	ts = inode_get_ctime(inode);
-	st->ctime = cpu_to_le32(ts.tv_sec);
-	st->uctime = cpu_to_le32(ts.tv_nsec);
+	t64_put_times(inode, st);
 	t64_txn_commit(sb);
 out:
 	mutex_unlock(&ti->map_lock);

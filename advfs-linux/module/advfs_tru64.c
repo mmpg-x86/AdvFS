@@ -778,7 +778,7 @@ static int t64_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 	return iomap_fiemap(inode, info, start, len, T64_IOMAP);
 }
 
-static int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
+int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
     struct kstat *stat, u32 request_mask, unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
@@ -977,7 +977,7 @@ static const struct xattr_handler * const t64_xattr_handlers[] = {
 	NULL
 };
 
-static ssize_t t64_listxattr(struct dentry *dentry, char *buffer, size_t size)
+ssize_t t64_listxattr(struct dentry *dentry, char *buffer, size_t size)
 {
 	struct inode *inode = d_inode(dentry);
 	struct t64_pl *pl = t64_pl_open(inode);
@@ -1052,10 +1052,13 @@ static const struct inode_operations t64_special_iops = {
 /* ------------------------------------------------------------------ */
 
 /* A page of a directory. Directories have no frag. */
-static int t64_dir_page(struct inode *dir, u64 page, void *buf)
+int t64_dir_page(struct inode *dir, u32 page, void *buf)
 {
-	return t64_meta_read(dir->i_sb, &T64_I(dir)->file, page * ADVFS_PGSZ,
-	    buf, ADVFS_PGSZ);
+	u32 vd, blk, count;
+
+	if (!t64_lookup_block(T64_I(dir), page, &vd, &blk, &count))
+		return -EUCLEAN;
+	return t64_page_read(t64_vol(dir->i_sb, vd), blk, 0, buf, ADVFS_PGSZ);
 }
 
 /*
@@ -1150,7 +1153,7 @@ out:
 	return err;
 }
 
-static struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
+struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags)
 {
 	struct inode *inode = NULL;
@@ -1249,7 +1252,7 @@ static bool t64_split_frag(const struct t64_inode *ti)
 	    ti->frag % 8 + ti->frag_kb > 8;
 }
 
-static int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
+int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 {
 	struct super_block *sb = inode->i_sb;
 	struct t64_inode *ti = T64_I(inode);
@@ -1332,8 +1335,13 @@ static int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 		err = t64_check_data(sb, &ti->file.map);
 		break;
 	case S_IFDIR:
-		inode->i_op = &t64_dir_iops;
+		inode->i_op = T64_SB(sb)->jnl ? &t64_rw_dir_iops : &t64_dir_iops;
 		inode->i_fop = &t64_dir_fops;
+		target = t64_find_in_chain(sb, false, vd, mcid,
+		    T64_BMTR_DIR_INDEX, 0, NULL, mc);
+		ti->indexed = PTR_ERR(target) != -ENODATA;
+		if (IS_ERR(target) && ti->indexed)
+			err = PTR_ERR(target);
 		break;
 	case S_IFLNK:
 		target = t64_find_in_chain(sb, false, vd, mcid,
@@ -1376,11 +1384,17 @@ struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
 {
 	struct t64_key key = { .set = set, .tag = tag };
 	struct inode *inode;
+	unsigned int nofs;
 	u32 vd, mcid;
 	int err;
 
+	/* What it needs memory for may not wait for a transaction */
+	nofs = memalloc_nofs_save();
+	down_read(&T64_SB(sb)->tags_sem);
 	err = t64_tag_lookup(sb, &set->tagdir, set->tag_pages, tag, &seq, &vd,
 	    &mcid);
+	up_read(&T64_SB(sb)->tags_sem);
+	memalloc_nofs_restore(nofs);
 	if (err == -EUCLEAN)
 		advfs_corrupt(sb, "file %u of %s is damaged\n", tag, set->name);
 	if (err)
@@ -1403,6 +1417,16 @@ struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
 	return inode;
 }
 
+/* A new file has got this tag. The inode is locked until the file is complete. */
+int t64_hash_new(struct inode *inode, u32 tag, u32 seq)
+{
+	struct t64_key key = { .set = T64_I(inode)->set, .tag = tag };
+
+	inode->i_ino = tag;
+	inode->i_generation = seq;
+	return insert_inode_locked4(inode, tag, t64_iget_test, &key);
+}
+
 static struct inode *t64_alloc_inode(struct super_block *sb)
 {
 	struct t64_inode *ti;
@@ -1415,6 +1439,8 @@ static struct inode *t64_alloc_inode(struct super_block *sb)
 	ti->frag_kb = 0;
 	ti->logged = false;
 	ti->doubtful = false;
+	ti->indexed = false;
+	ti->slot_page = 0;
 	ti->cuts = 0;
 	ti->safe_size = 0;
 	ti->size_cuts = 0;
@@ -1793,6 +1819,8 @@ static int t64_open_set(struct super_block *sb, struct t64_set *set)
 	if (!err)
 		err = t64_load_map(sb, false, vd, mcid, &set->tagdir.map);
 	if (!err)
+		set->tagdir_at = (struct t64_mcell_at){ .vd = vd, .mcid = mcid };
+	if (!err)
 		err = t64_tag_pages(sb, &set->tagdir, &set->tag_pages);
 	if (!err)
 		err = get_anon_bdev(&set->dev);
@@ -1897,6 +1925,7 @@ static int t64_load_sets(struct super_block *sb)
 			set->quota_tag[i] = le32_to_cpu(ba->quota_tag[i].num);
 			set->quota_seq[i] = le32_to_cpu(ba->quota_tag[i].seq);
 		}
+		set->clone_cnt = ba->clone_cnt;
 		if (ba->clone_id)
 			set->orig_tag = le32_to_cpu(ba->orig_tag.num);
 		memcpy(set->name, ba->name, T64_SET_NAME);
@@ -1983,6 +2012,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_xattr = t64_xattr_handlers;
 	mutex_init(&ts->free_lock);
 	init_rwsem(&ts->rsvd_sem);
+	init_rwsem(&ts->tags_sem);
 	ts->norecovery = opts->norecovery;
 	ts->experimental = opts->experimental;
 
@@ -1995,6 +2025,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (!opts->tru64_write)
 		sb->s_flags |= SB_RDONLY;
 	sb->s_time_gran = 1;
+	sb->s_max_links = T64_LINK_MAX;
 	sb->s_time_min = S32_MIN;
 	sb->s_time_max = S32_MAX;
 	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
