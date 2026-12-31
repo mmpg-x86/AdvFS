@@ -201,8 +201,8 @@ static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 static int advfs_zero_range(struct inode *inode, loff_t pos, loff_t len)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-	return iomap_zero_range(inode, pos, len, NULL, ADVFS_IOMAP, NULL,
-	    NULL);
+	return iomap_zero_range(inode, pos, len, NULL, ADVFS_IOMAP,
+	    &advfs_write_ops, NULL);
 #else
 	return iomap_zero_range(inode, pos, len, NULL, ADVFS_IOMAP);
 #endif
@@ -435,7 +435,7 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		sync = true;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
 		ret = iomap_file_buffered_write(iocb, from, ADVFS_IOMAP,
-		    NULL, NULL);
+		    &advfs_write_ops, NULL);
 #else
 		ret = iomap_file_buffered_write(iocb, from, ADVFS_IOMAP,
 		    NULL);

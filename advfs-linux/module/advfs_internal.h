@@ -1307,6 +1307,9 @@ DECLARE_IOMAP_ITER_NEXT(advfs_iomap_next);
 extern const struct iomap_ops advfs_iomap_ops;
 #define ADVFS_IOMAP	(&advfs_iomap_ops)
 #endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+extern const struct iomap_write_ops advfs_write_ops;
+#endif
 int advfs_writepages(struct address_space *mapping,
     struct writeback_control *wbc);
 

@@ -60,6 +60,7 @@ static void advfs_uw_note(struct advfs_unwritten *uw, loff_t from, loff_t to)
 		new->to = to;
 		list_add(&new->list, &uw->ranges);
 		new = NULL;
+		smp_store_release(&uw->gen, uw->gen + 1);
 	}
 	spin_unlock_irqrestore(&uw->lock, flags);
 	kfree(new);
@@ -381,6 +382,7 @@ void advfs_uw_init_inode(struct advfs_unwritten *uw)
 	INIT_LIST_HEAD(&uw->ioends);
 	INIT_WORK(&uw->work, advfs_uw_work);
 	uw->safe_size = 0;
+	uw->gen = 0;
 	uw->err = 0;
 }
 
