@@ -2767,7 +2767,15 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 	if (sb_rdonly(sb) || advfs_is_shutdown(sb)) {
 		if (freed)
 			advfs_forget_runs(freed);
-		return sb_rdonly(sb) ? 0 : -EIO;
+		if (!sb_rdonly(sb))
+			return -EIO;
+		/* After an emergency remount a file can still be open for
+		 * writing, and get blocks in a hole. The data are lost. */
+		mutex_lock(&ii->xt_lock);
+		if (!RB_EMPTY_ROOT(&ii->pending) || ii->map_same != UINT_MAX)
+			WRITE_ONCE(ii->unsaved, true);
+		mutex_unlock(&ii->xt_lock);
+		return 0;
 	}
 
 	/* Serializes with extent growth and with another write of this
@@ -2948,13 +2956,22 @@ static bool advfs_not_stored(struct inode *inode)
  */
 int advfs_sync_inode(struct inode *inode)
 {
+	struct super_block *sb = inode->i_sb;
+	bool again = !sb_rdonly(sb) && advfs_not_stored(inode);
 	int err;
 
-	if (!sb_rdonly(inode->i_sb) && advfs_not_stored(inode))
+	/* A frozen file system has no dirty inodes, so this must wait */
+	if (again) {
+		sb_start_intwrite(sb);
 		mark_inode_dirty_sync(inode);
+	}
 	err = sync_inode_metadata(inode, 1);
-	/* It waits for a mount that writes then */
-	if (!err && sb_rdonly(inode->i_sb) && advfs_not_stored(inode))
+	if (again)
+		sb_end_intwrite(sb);
+	/* Somebody else can have tried to store it just now, and has the error
+	 * then. On a read-only mount it waits for one that writes. */
+	if (!err && (READ_ONCE(ADVFS_I(inode)->unsaved) ||
+	    (sb_rdonly(sb) && advfs_not_stored(inode))))
 		err = -EIO;
 	return err;
 }
@@ -3445,6 +3462,7 @@ static int advfs_fill_inode(struct inode *inode)
 		inode->i_uid = GLOBAL_ROOT_UID;
 		inode->i_gid = GLOBAL_ROOT_GID;
 		inode->i_size = advfs_to_bytes(ADVFS_SB(sb), total_pages);
+		ii->uw.safe_size = inode->i_size;
 		inode->i_blocks = advfs_to_sectors(ADVFS_SB(sb),
 		    mapped_pages);
 
