@@ -217,6 +217,7 @@ class Base:
         self.sizes = [rnd.choice((128, 256, 512)) * MIB for _ in range(n)]
         self.ledger, self.next = {}, 1
         self.room = sum(self.sizes) // 2    # for files. The oldest copies stay in the count
+        self.bs = 8192
         subprocess.run(["losetup", "-D"])
         time.sleep(0.2)
         self.work, self.vols, self.old = (slices(d, self.sizes) for d in disks)
@@ -227,6 +228,7 @@ class Base:
         v = self.vols
         if V5:
             bs = rnd.choice((4, 4, 16, 64))
+            self.bs = bs << 10
             sh("/opt/advfs/mkfs_advfs", "-F", "-x", "v5", "-b", f"{bs}k", v[0])
             self.what = f"v5, blocks of {bs} KiB"
         else:
@@ -285,6 +287,10 @@ class Base:
             n += rnd.randrange(100, 700)
         writing = []
         for _ in range(n):
+            # With blocks of 64 KiB many small files fill a small volume, too
+            if self.room < 0:
+                break
+            self.room -= self.bs
             fid = self.next
             self.next += 1
             top = big if big and rnd.random() < 0.7 else rnd.choice([""] + self.dirs())
@@ -307,7 +313,7 @@ class Base:
                 size += rnd.randrange(3) if size > 40 else 0
                 if size > self.room:
                     size = 40
-                self.room -= size
+                self.room -= size // self.bs * self.bs
                 e = dict(kind="file", id=fid, size=size, holes=[], mode=rnd.choice((0o644, 0o600, 0o755)),
                          uid=rnd.choice((0, 1000, 2000)))
                 if size > 60000 and rnd.random() < 0.2:
