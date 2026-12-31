@@ -124,9 +124,14 @@ def direct(fd, want, data, at):
     fcntl.fcntl(fd, fcntl.F_SETFL, 0)
     want.put(data[:n], at)
 
-def held(fd, want, source, first):
+def held(fd, want, source, first, well):
     """A write has looked its blocks up, and waits for its data. Then the ones it is about to write get lost: they
-    cannot be written, and leave the page cache."""
+    cannot be written, and leave the page cache. Or that has been so before, and now they are written well with mmap."""
+    if well:
+        try_fsync(fd)
+        run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        # Not all is cleared, so that the write finds a block that is not good
+        switch([])
     run('dmsetup', 'create', 'slow', input='0 %d linear %s 0\n' % (size, VDA))
     with open('/dev/mapper/slow', 'rb') as d:
         data = mmap.mmap(d.fileno(), PG + 100, mmap.MAP_PRIVATE, mmap.PROT_READ, offset=source * 512)
@@ -149,13 +154,19 @@ def held(fd, want, source, first):
             break
     else:
         fail('the write does not wait for its data')
-    if not libc.sync_file_range(fd, ctypes.c_long(first), ctypes.c_long(4 * PG), 7):
+    if well:
+        with mmap.mmap(fd, PG, offset=first + 2 * PG) as m:
+            m[2000:2010] = b'with mmap '
+            m.flush()
+    elif not libc.sync_file_range(fd, ctypes.c_long(first), ctypes.c_long(4 * PG), 7):
         fail('no error from sync_file_range')
     run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
     switch([])
     run('dmsetup', 'resume', 'slow')
     t.join()
     want.put(OLD[:PG + 100], first + PG)
+    if well:
+        want.put(b'with mmap ', first + 2 * PG + 2000)
     if OTHER in os.pread(fd, 1 << 20, 0):
         fail('held: a read has old contents of the disk')
     data.close()
@@ -181,9 +192,9 @@ def test(how, tail):
     if not where or max(a + n for a, n in where) * 512 > USED:
         sys.exit('FAIL: the new blocks of the file: %s' % where)
     switch(where)
-    if how == 'held':
+    if how in ('held', 'held, then good'):
         gone = Want(OLD + NEW, len(OLD))
-        held(fd, gone, blocks(fd, 0)[0][0], (len(OLD) + PG - 1) // PG * PG)
+        held(fd, gone, blocks(fd, 0)[0][0], (len(OLD) + PG - 1) // PG * PG, how != 'held')
         try_fsync(fd)
         good(name, fd)
         os.close(fd)
@@ -297,7 +308,8 @@ def test(how, tail):
     run('dmsetup', 'remove', 'failed')
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
-            'closed', 'shorter', 'old size', 'held', 'moved', 'late', 'still broken'):
+            'closed', 'shorter', 'old size', 'held', 'held, then good',
+            'moved', 'late', 'still broken'):
     for tail in False, True:
         test(how, tail)
 print('%d failures' % bad)

@@ -16,8 +16,8 @@ struct advfs_unwritten {
 	struct list_head	ranges;
 	struct list_head	ioends;		/* done, for work to look at */
 	struct work_struct	work;
-	/* Changes with each failed write: what a lookup has said about blocks
-	 * is not true any more */
+	/* Changes with the ranges: what a lookup has said about blocks is not
+	 * true any more */
 	u32			gen;
 	/* Why they could not be cleared last time */
 	int			err;
