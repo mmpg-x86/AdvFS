@@ -1100,7 +1100,12 @@ static void v5_shutdown(struct super_block *sb)
 
 static int v5_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
-	return advfs_v5_write_attrs(inode);
+	int err = advfs_v5_write_attrs(inode);
+
+	/* It counts as stored now, and the next fsync() has to try again */
+	if (err && !advfs_v5_shut_down(inode->i_sb))
+		mark_inode_dirty_sync(inode);
+	return err;
 }
 
 static void v5_put_super(struct super_block *sb)
