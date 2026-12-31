@@ -213,37 +213,37 @@ growth() { # GB that guests will still take, of anybody. On average they get to 
 		n = substr($0, RSTART + 4, RLENGTH - 4) * 1024 / 2 - $1
 		if (n > 0) sum += n } END { print int(sum / 1048576) }'
 }
-room() { # prints how many guests there may be, waits until it is one at least
-	local each=$(((${QEMU_MEM:-3072} / 2 + 1023) / 1024)) n last=
+MOST=1
+room() { # sets MOST to how many guests there may be, waits until it is one at least
+	local each=$(((${QEMU_MEM:-3072} / 2 + 1023) / 1024)) why last=
 	while :; do
-		n=$((($(available) - $(growth) - RESERVE) / each))
+		# One after the other, or all would count the same memory
+		exec 7> "$CT/state/start.lock"
+		flock 7
+		MOST=$((($(available) - $(growth) - RESERVE) / each))
 		if [[ $MACHINE = xfs || $MACHINE = monkey ]] && ! flock -n "$CT/state/gate.lock" true; then
-			n="a branch is tested"
-		elif [ "$n" -ge 1 ]; then
-			echo "$n"
+			why="a branch is tested"
+		elif [ "$MOST" -ge 1 ]; then
+			{ sleep 60 & } 2>/dev/null	# holds the lock while the guests start
+			exec 7>&-
 			return
 		else
-			n="$(available) GB of memory are available, $((RESERVE + each)) are needed"
+			why="$(available) GB of memory are available, guests take $(growth) more, $((RESERVE + each)) have to be left"
 		fi
-		[ "$n" = "$last" ] || now "waiting: $n" >&2
-		last=$n
+		exec 7>&-	# others may need less
+		[ "${why//[0-9]/}" = "$last" ] || now "waiting: $why"
+		last=${why//[0-9]/}
 		sleep 60
 	done
 }
 run() {
 	local label=$1 tree=$2 mod=$3 kernel=$4 tools=$5 ko cmd opts=() commit td
 	shift 5
-	local most
-	# One after the other, or all would count the same memory
-	exec 7> "$CT/state/start.lock"
-	flock 7
-	most=$(room)
-	{ sleep 60 & } 2>/dev/null	# holds the lock while the guests start
-	exec 7>&-
+	room
 	while [ "$1" != -- ]; do
-		if [ "$1" = -j ] && [ "$2" -gt "$most" ]; then
-			opts+=(-j "$most")
-			say "$label: $most guests at a time, not $2, for want of memory"
+		if [ "$1" = -j ] && [ "$2" -gt "$MOST" ]; then
+			opts+=(-j "$MOST")
+			say "$label: $MOST guests at a time, not $2, for want of memory"
 			shift 2
 			continue
 		fi
