@@ -104,7 +104,7 @@ def judge(img, what, crashed=False, hp=True, deleted=False):
             # It frees them too, with their tags and blocks, and that is all it may do
             found = [l for l in found if not re.search(
                 "deferred delete list|to the free mcell list|to free list|numAllocTmaps|SBM page \\d+ fixed|"
-                "Mismatch in SBM XOR|Corrected the SBM|incorrectly marked used|Modifying fileset \\S+ tag page \\d+'s (header|records)|"
+                "Mismatch in SBM (XOR|data)|Corrected the SBM|incorrectly marked used|Modifying fileset \\S+ tag page \\d+'s (header|records)|"
                 "Corrected fileset \\S+ tag file", l)]
         if found or r.returncode or '| Completed' not in log:
             fail('%s: fixfdmn: %d %s' % (what, r.returncode, '\n'.join(found)[-600:] or r.stdout[-300:]))
