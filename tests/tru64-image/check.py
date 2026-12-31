@@ -5,8 +5,9 @@
 # the storage bitmap against all extent maps, the tag directories against
 # the mcells, frag groups, directory pages and index files.  It does not
 # show that the layout is right: it shares the constants of the writer.
-"""Usage: check.py [-c] volume-1 [volume-2 ...]
--c: after a crash, which can leave files with blocks behind their ends"""
+"""Usage: check.py [-c] [-d] volume-1 [volume-2 ...]
+-c: after a crash, which can leave files with blocks behind their ends
+-d: there can be deleted files that still have blocks and mcells"""
 
 import mmap
 import struct
@@ -14,7 +15,7 @@ import sys
 
 NIL = 0xffffffff
 PG = 8192
-CRASHED = False
+CRASHED = DELETED = False
 
 
 class Bad(Exception):
@@ -101,6 +102,7 @@ class Dom:
         v.pages = v.files[4 if self.v4 else 0]
         # the free lists
         v.free = set()
+        v.deleted = {}
         first = 0 if self.v4 else 1
         end = NIL if self.v4 else 0
         head = v.recs(v.pages[first] * 512 + 16)[0]
@@ -122,6 +124,22 @@ class Dom:
                 need(v.d[c + 8:c + 24] == bytes(16), 'tag of a free mcell')
                 nf, = struct.unpack_from('<I', v.d, c)
             need(nf == 0, 'end of the free cells')
+        self.deleted(v, dict(v.recs(v.pages[first] * 512 + 16)).get(14, bytes(8)))
+
+    def deleted(self, v, head):
+        """The deferred delete list: tag, and tag of the fileset"""
+        mc, prev = struct.unpack_from('<I', head)[0], 0
+        while mc:
+            need(DELETED and mc not in v.free, 'deleted file', mc)
+            o = v.pages[mc >> 5] * 512 + 16 + (mc & 31) * 292
+            r = dict(v.recs(o))
+            need(struct.unpack_from('<I', r[2])[0] == 2, 'state of a deleted file')
+            tag, stag = struct.unpack_from('<2I', v.d, o + 8), struct.unpack_from('<2I', v.d, o + 16)
+            need((stag, tag) not in v.deleted, 'loop in the deleted files')
+            v.deleted[stag, tag] = mc
+            nxt, back = struct.unpack_from('<2I', r[1], 28)
+            need(back == prev, 'list of deleted files')
+            mc, prev = nxt, mc
 
     def use(self, vd, mc, tag, settag):
         v, o = self.cell(vd, mc)
@@ -171,7 +189,8 @@ class Dom:
             at = d[-1][0]
         return recs, pages, perm
 
-    def tagdir(self, pages):
+    def tagdir(self, pages, stag=None):
+        gone = {tag for v in self.vols for s, tag in v.deleted if s == stag}
         n = 0
         head, uninit = struct.unpack_from('<2I', pages[0], 16)
         listed = set()
@@ -182,7 +201,7 @@ class Dom:
         for p in range(uninit):
             d = pages[p]
             cur, _, nxt, cnt, dead = struct.unpack_from('<2I3H', d)
-            need(cur == p and not dead, 'tag page')
+            need(cur == p, 'tag page')
             need((nxt != 0) == (p + 1 in listed), 'tag page list', p)
             free = set()
             while nxt:
@@ -193,12 +212,20 @@ class Dom:
             used = 0
             for i in range(0 if p else 1, 1022):
                 seq, vd, mc = struct.unpack_from('<2HI', d, 16 + i * 8)
+                if seq == 0x7fff:
+                    dead -= 1
+                    need(i + 1 not in free, 'dead tag', p, i)
+                    continue
+                if (p * 1022 + i, seq | 0x8000) in gone:
+                    gone.discard((p * 1022 + i, seq | 0x8000))
+                    seq |= 0x8000
                 need((seq & 0x8000 == 0) == (i + 1 in free), 'tag', p, i)
                 if seq & 0x8000:
                     used += 1
                     yield (p * 1022 + i, seq), vd, mc
-            need(used == cnt, 'count of tags', used, cnt)
+            need(used == cnt and not dead, 'count of tags', used, cnt, dead)
             n += used
+        need(not gone, 'tags of deleted files', gone)
 
     def check(self):
         root = (NIL - 1, 0)
@@ -217,7 +244,7 @@ class Dom:
             need(len(a) == 216, 'set attributes')
             orig = struct.unpack_from('<2I', a, 32)
             files = done[stag] = {}
-            for tag, vd, mc in self.tagdir(pages):
+            for tag, vd, mc in self.tagdir(pages, stag):
                 w, o = self.cell(vd, mc)
                 own = struct.unpack_from('<2I', w.d, o + 16) == stag
                 if own:
@@ -265,6 +292,9 @@ class Dom:
             elif mode & 0xf000 == 0x8000:
                 need(CRASHED or max(pages, default=0) * PG <= size, 'size')
             links.setdefault(tag, [0, nlink])
+            if struct.unpack_from('<I', recs[0][1])[0] != 3:
+                need(nlink == 0, 'links of a deleted file')
+                continue
             if mode & 0xf000 == 0x4000:
                 need(sorted(pages) == list(range(size // PG)), 'dir size')
                 self.dir(tag, recs, pages, files, links)
@@ -411,11 +441,13 @@ class Dom:
 
 
 def main():
-    global CRASHED
+    global CRASHED, DELETED
     vols = sys.argv[1:]
-    if vols[0] == '-c':
-        CRASHED = True
-        vols.pop(0)
+    while vols[0] in ('-c', '-d'):
+        if vols.pop(0) == '-c':
+            CRASHED = True
+        else:
+            DELETED = True
     try:
         d = Dom(vols)
         print('%s: %d file sets, %d files' % (vols[0], *d.check()))

@@ -15,7 +15,7 @@ set -u
 [ -f /images/check.py ] || exit 77
 umount /mnt/test 2>/dev/null
 cat > /tmp/space.py <<'P'
-import copy, ctypes, errno, fcntl, glob, hashlib, mmap, os, random, shutil, stat, struct, subprocess, sys, time
+import copy, ctypes, errno, fcntl, glob, hashlib, mmap, os, random, re, shutil, stat, struct, subprocess, sys, time
 VDA, VDB, M, PG = '/dev/vda', '/dev/vdb', '/mnt/test', 8192
 LW = '/dev/mapper/lw'
 MAX = 3 << 20
@@ -66,14 +66,14 @@ def umount():
             fail('messages: ' + log[-500:])
             break
 
-def judge(img, what, crashed=False, hp=True):
-    """@crashed: a truncate can have been in the middle"""
+def judge(img, what, crashed=False, hp=True, deleted=False):
+    """@crashed: a truncate can have been in the middle. @deleted: the end of a file too"""
     path = '/tmp/judge/vol.img'
     shutil.rmtree('/tmp/judge', ignore_errors=True)
     os.makedirs('/tmp/judge/fdmns/domain')
     with open(path, 'wb') as f:
         f.write(img)
-    r = run('python3', '/images/check.py', *(['-c'] if crashed else []), path)
+    r = run('python3', '/images/check.py', *(['-c'] if crashed else []), *(['-d'] if deleted else []), path)
     if r.returncode:
         fail('%s: check.py: %s' % (what, r.stdout[-400:]))
         if not os.path.exists('/out/bad.img.gz'):
@@ -85,6 +85,12 @@ def judge(img, what, crashed=False, hp=True):
         log = open('/tmp/judge/fixfdmn.domain.log', errors='replace').read()
         found = [l for l in log.splitlines() if l.strip() and not any(x in l for x in (
             '| INFO |', '| SUMMARY |', 'the log is marked as empty', 'rootTagVolume via'))]
+        if deleted and 'deferred delete list' in log:
+            # It frees them too, with their tags and blocks, and that is all it may do
+            found = [l for l in found if not re.search(
+                "deferred delete list|to the free mcell list|to free list|numAllocTmaps|SBM page \\d+ fixed|"
+                "Mismatch in SBM XOR|Corrected the SBM|incorrectly marked used|Modifying fileset \\S+ tag page \\d+'s (header|records)|"
+                "Corrected fileset \\S+ tag file", l)]
         if found or r.returncode or '| Completed' not in log:
             fail('%s: fixfdmn: %d %s' % (what, r.returncode, '\n'.join(found)[-600:] or r.stdout[-300:]))
 
@@ -723,17 +729,22 @@ class Names:
         self.all = {}                       # by path, hard links have the same dict
         self.dirs = dirs                    # that can be changed
         self.count = 0
+        self.gone = {}                      # what was removed
+        self.open = []                      # and is still open
         os.umask(0)
 
     def name(self, rnd):
         self.count += 1
         n = rnd.choice((rnd.randrange(1, 12), rnd.randrange(1, 40), rnd.randrange(1, 256)))
-        name = ('%x' % self.count).encode()
+        name = ('n%x' % self.count).encode()   # not a name of the image
         fill = bytes(rnd.choice(b'abcXYZ.-_ \xe4\xf6\xff\x01') for i in range(max(n - len(name) - 1, 0)))
         return os.fsdecode(name + b'-' + fill if fill else name)
 
     def op(self, rnd, kind=None):
-        kind = kind or rnd.choice(('file', 'file', 'file', 'empty', 'dir', 'symlink', 'long symlink', 'link', 'node'))
+        kinds = ['file', 'file', 'file', 'empty', 'dir', 'symlink', 'long symlink', 'link', 'node']
+        kind = kind or rnd.choice(kinds + ['remove'] * (4 if len(self.all) < self.many else 14))
+        if kind == 'remove':
+            return self.remove(rnd)
         d = rnd.choice(self.dirs)
         path = os.path.join(d, self.name(rnd))
         me = rnd.choice(((0, 0), (0, 0), (1000, 100), (70000, 15), (5000000, 170)))
@@ -804,6 +815,53 @@ class Names:
             fsuid(0)
             os.setegid(0)
 
+    many = 150
+
+    def remove(self, rnd, path=None):
+        path = path or rnd.choice(sorted(self.all) or [None])
+        if not path:
+            return
+        w = self.all[path]
+        if stat.S_ISDIR(w['mode']):
+            try:
+                os.rmdir(path)
+            except OSError as e:
+                if e.errno != errno.ENOTEMPTY or not os.listdir(path):
+                    raise
+                return
+            if any(os.path.dirname(p) == path for p in self.all):
+                fail('%r was not empty' % path[-80:])
+            self.dirs.remove(path)
+            d = self.all.get(os.path.dirname(path))
+            if d:
+                d['links'] -= 1
+        else:
+            fd = None
+            if stat.S_ISREG(w['mode']) and w['links'] == 1 and rnd.random() < 0.2:
+                fd = os.open(path, os.O_RDWR)
+            os.unlink(path)
+            w['links'] -= 1
+            if fd is not None:
+                self.open.append((fd, path, bytearray(w['data'])))
+        self.gone[path] = self.all.pop(path)
+        if len(self.open) > 5 or rnd.random() < 0.02:
+            self.close(rnd)
+
+    def close(self, rnd=None):
+        """Files without a name are files as before"""
+        while self.open:
+            fd, path, data = self.open.pop()
+            if rnd and rnd.random() < 0.5:
+                new = pattern(rnd, path, len(data), rnd.randrange(1, 40000))
+                os.pwrite(fd, new, len(data))
+                data += new
+                os.fsync(fd)
+                run('sh', '-c', 'echo 1 > /proc/sys/vm/drop_caches')
+            st = os.fstat(fd)
+            if os.pread(fd, len(data) + 1, 0) != data or st.st_nlink:
+                fail('%r: open without a name, %d links' % (path[-80:], st.st_nlink))
+            os.close(fd)
+
     def check(self, what, some=None):
         """@some: only these have to be right, and others can be there"""
         for path in some if some is not None else self.all:
@@ -828,6 +886,9 @@ class Names:
                 return
         if some is None:
             found = {os.path.join(d, n) for d in self.dirs for n in os.listdir(d)}
+            for path in found & self.gone.keys() - self.all.keys():
+                fail('%s: %r is still there' % (what, path[-80:]))
+                return
             for path in found ^ self.all.keys():
                 if path in self.all or path not in self.before:
                     fail('%s: %r is %sin its directory' % (what, path[-80:], 'not ' if path in self.all else ''))
@@ -876,7 +937,9 @@ def new_names(rnd, name, old, opts, count):
         if not half:
             run('sync')
             crash = get(len(old))
-            want = copy.deepcopy((n.all, n.dirs))
+            want = copy.deepcopy((n.all, n.dirs, n.gone))
+            still = len(n.open)
+    n.close()
     umount()
     clean = get(len(old))
     judge(clean, name + ' with new names')
@@ -886,11 +949,11 @@ def new_names(rnd, name, old, opts, count):
         n.check(name + ' new names, unmounted')
         umount()
     total = len(n.all)
-    n.all, n.dirs = want
+    n.all, n.dirs, n.gone = want
     if os.access('/images/recover', os.X_OK):
         img = hp_recovery(crash, name)
         if img:
-            judge(img, name + ' new names, recovery of HP')
+            judge(img, name + ' new names, recovery of HP', deleted=True)
             put(img)
             if mount(opts.replace('tru64_write', 'norecovery')):
                 n.check(name + ' new names, after the recovery of HP')
@@ -901,9 +964,11 @@ def new_names(rnd, name, old, opts, count):
         for i in range(50):                 # goes on as if nothing had been
             n.op(rnd)
         n.check(name + ' more new names after a crash')
+        n.close()
         umount()
         judge(get(len(old)), name + ' more new names after a crash')
-    print('%s: %d new names, %d directories' % (name, total, len(n.dirs)), flush=True)
+    print('%s: %d names, %d removed, %d directories, %d deleted files in the crash' % (
+          name, total, len(n.gone), len(n.dirs), still), flush=True)
 
 def many_names(rnd, name, old, opts):
     """One large directory, and more tags than the first eight pages have"""
@@ -956,6 +1021,7 @@ def names_together(rnd, name, old, opts, seconds):
         return
     end = time.monotonic() + seconds
     kids = []
+    dirs = dirs_of(name)            # not those of the other programs
     before = bad
     for k in range(4):
         pid = os.fork()
@@ -964,7 +1030,7 @@ def names_together(rnd, name, old, opts, seconds):
             continue
         code = 1
         try:
-            r, n = random.Random(rnd.random() + k), Names(dirs_of(name))
+            r, n = random.Random(rnd.random() + k), Names(list(dirs))
             n.name = lambda r, name=n.name: 'p%d-' % k + name(r)[:200]
             ops = 0
             while time.monotonic() < end and ops < 500:     # the volumes are small
@@ -972,6 +1038,7 @@ def names_together(rnd, name, old, opts, seconds):
                 ops += 1
             while True:
                 n.check(name + ' names together', list(n.all))
+                n.close(r)
                 if time.monotonic() >= end:
                     break
             code = bad != before
@@ -1022,9 +1089,41 @@ def names_full(rnd, name, old, opts):
     for i in range(100):
         n.op(rnd)
     n.check(name + ' names, not full any more')
+    n.close()
     umount()
     judge(get(len(old)), name + ' names on a full volume')
     print('%s: full, made and failed: %s' % (name, kinds), flush=True)
+
+def remove_all(name, old, opts):
+    """What Tru64 has made, as far as that is possible"""
+    put(old)
+    if not mount(opts):
+        return
+    free, kinds = os.statvfs(M).f_bfree, {}
+    for d, dirs, names in os.walk(M, topdown=False):
+        for n in names + dirs:
+            path = os.path.join(d, n)
+            is_dir = os.path.isdir(path) and not os.path.islink(path)
+            try:
+                (os.rmdir if is_dir else os.unlink)(path)
+                kinds['removed'] = kinds.get('removed', 0) + 1
+                if os.path.lexists(path):
+                    fail('%s: %s is still there' % (name, path))
+            except OSError as e:
+                if e.errno not in (errno.EOPNOTSUPP, errno.ENOTEMPTY):
+                    fail('%s: %s: %s' % (name, path, e))
+                kinds[errno.errorcode[e.errno]] = kinds.get(errno.errorcode[e.errno], 0) + 1
+    run('sync')
+    crash = get(len(old))
+    freed = os.statvfs(M).f_bfree - free
+    umount()
+    judge(get(len(old)), name + ' all removed')
+    img = hp_recovery(crash, name) if os.access('/images/recover', os.X_OK) else None
+    if img:
+        judge(img, name + ' all removed, recovery of HP')
+    print('%s: all removed: %s, %d blocks' % (name, kinds, freed), flush=True)
+    if not kinds.get('removed') or freed <= 0:
+        fail(name + ': nothing was removed')
 
 def names_refused(name, img, fileset):
     """What cannot be changed yet stays as it is"""
@@ -1184,13 +1283,23 @@ def name_crashes(rnd, name, old, opts, count, seconds):
     for i in range(count):
         run('sync')
         run('dmsetup', 'message', 'lw', '0', 'mark', 'm%d' % i)
-        marks.append(list(n.all))
+        marks.append((list(n.all), set(n.gone)))
         for k in range(300 if i == count // 2 else rnd.randrange(1, 40)):
             n.op(rnd)
             if not rnd.randrange(10):
                 fd = os.open(rnd.choice(n.dirs), os.O_RDONLY)
                 os.fsync(fd)
                 os.close(fd)
+        if i % 5 == 2:
+            # Its end takes many transactions
+            path = '%s/large-%d' % (M, i)
+            with open(path, 'wb', buffering=0) as f:
+                for k in range(0, 600, 2):
+                    f.seek(k * PG)
+                    f.write(b'large')
+            run('sync')
+            os.unlink(path)
+    n.close()
     umount()
     run('dmsetup', 'remove', 'lw')
     log = recorded(VDB)
@@ -1214,19 +1323,23 @@ def name_crashes(rnd, name, old, opts, count, seconds):
             if os.access('/images/recover', os.X_OK):
                 img = hp_recovery(crash, what)
                 if img:
-                    judge(img, what + ', recovery of HP', True, not done % 4)
+                    judge(img, what + ', recovery of HP', True, not done % 4, True)
             put(crash, have)
             have = None
             if not mount(opts):
                 continue
             k = max(i for i in range(count) if at[i] < pos)
-            n.check(what, marks[k])
-            for d in n.dirs:
+            ever = {**n.gone, **n.all}
+            n.check(what, [p for p in marks[k][0] if p in n.all])
+            for path in marks[k][1]:
+                if os.path.lexists(path):
+                    fail('%s: %r is still there' % (what, path[-80:]))
+            for d in n.dirs + [p for p, w in n.gone.items() if stat.S_ISDIR(w['mode'])]:
                 for x in os.listdir(d) if os.path.isdir(d) else ():
                     path = os.path.join(d, x)
-                    if path in n.before:
+                    if path in n.before or path.startswith(M + '/large-'):
                         continue
-                    st, w = os.lstat(path), n.all.get(path)
+                    st, w = os.lstat(path), ever.get(path)
                     if not w or st.st_ino != w['ino'] or stat.S_IFMT(st.st_mode) != stat.S_IFMT(w['mode']):
                         fail('%s: %r is wrong' % (what, path[-80:]))
                     elif stat.S_ISREG(st.st_mode):
@@ -1266,6 +1379,7 @@ for name in [c for c in cases if c in me] or cases:
             many_names(rnd, name, old, opts)
             names_together(rnd, name, old, opts, 12)
             names_full(rnd, name, old, opts)
+            remove_all(name, old, opts)
     elif not crash:
         histories(rnd, name, old, opts, 250)
         grow_bmt(rnd, name, old, opts)
