@@ -18,6 +18,8 @@ K() { echo "$DATA/kernels/build-$1/arch/x86/boot/bzImage"; }
 MAIN_REF=origin/main
 # Of tests/vm: those that take hours, or that need something
 NOT_OWN='/(tools-vs-kernel|tru64-(images|write|damage|space|crash|log-end)|bench|speed|v5-long|v5-large|large-volume|v5-damage|kunit|machine-.*)\.sh$'
+# Tests that do not run on disks of 1 GB
+BIG=(generic/{038,048,213,256,273,274,275,312,320,460,590,620,694,701,747,801})
 V5_REF=origin/m/v5-features
 # shellcheck disable=SC1091
 [ ! -f "$CT/ct.conf" ] || . "$CT/ct.conf"
@@ -186,10 +188,59 @@ triage() {
 
 # run <label> <tree with the script> <module tree> <kernel> <tools tree> <options> -- <tests>
 # Extra settings come from the environment. Sets RUN, BAD.
+# null_blk writes past its cache, see the patch. This builds one that does not, and prints
+# where it is
+nullblk() { # kernel
+	local b=$DATA/kernels/build-$1 src d=$CT/build/null_blk-$1
+	src=$(sed -n 's/^include \([^ ]*\).*/\1/p' "$b/Makefile" | head -n 1)
+	src=${src%/Makefile}
+	if [ ! -f "$d/null_blk.ko" ] || [ "$b/vmlinux" -nt "$d/null_blk.ko" ] ||
+	    [ "$HARNESS/tests/machines/null_blk-cache.patch" -nt "$d/null_blk.ko" ]; then
+		rm -r -f "${d:?}"
+		mkdir -p "$d"
+		cp "$src"/drivers/block/null_blk/{Makefile,*.c,*.h} "$d/" &&
+		patch -s -d "$d" -p1 < "$HARNESS/tests/machines/null_blk-cache.patch" >&2 &&
+		make -s -C "$b" M="$d" CONFIG_BLK_DEV_NULL_BLK=m modules >&2 || return 1
+	fi
+	echo "$d/null_blk.ko"
+}
+# Others work on this computer too. RESERVE GB stay available for them when guests start.
+# While a branch is tested before a merge, the XFS tests and the monkey wait.
+RESERVE=${RESERVE:-24}
+available() { awk '/^MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo; }
+room() { # prints how many guests there may be, waits until it is one at least
+	# On average a guest uses less than two thirds of what it may
+	local each=$(((${QEMU_MEM:-3072} * 2 / 3 + 1023) / 1024)) n last=
+	while :; do
+		n=$((($(available) - RESERVE) / each))
+		if [[ $MACHINE = xfs || $MACHINE = monkey ]] && ! flock -n "$CT/state/gate.lock" true; then
+			n="a branch is tested"
+		elif [ "$n" -ge 1 ]; then
+			echo "$n"
+			return
+		else
+			n="$(available) GB of memory are available, $((RESERVE + each)) are needed"
+		fi
+		[ "$n" = "$last" ] || now "waiting: $n" >&2
+		last=$n
+		sleep 60
+	done
+}
 run() {
 	local label=$1 tree=$2 mod=$3 kernel=$4 tools=$5 ko cmd opts=() commit td
 	shift 5
-	while [ "$1" != -- ]; do opts+=("$1"); shift; done
+	local most
+	most=$(room)
+	while [ "$1" != -- ]; do
+		if [ "$1" = -j ] && [ "$2" -gt "$most" ]; then
+			opts+=(-j "$most")
+			say "$label: $most guests at a time, not $2, for want of memory"
+			shift 2
+			continue
+		fi
+		opts+=("$1")
+		shift
+	done
 	shift
 	RUN=$CT/runs/$MACHINE/$(date +%m%d-%H%M%S)-$label
 	mkdir -p "${RUN%/*}"
@@ -203,8 +254,17 @@ run() {
 	local any=0
 	[[ $kernel != *kcsan* ]] || any=1
 	echo "$RUN" > "$CT/state/$MACHINE.run"
+	# qemu-xfstests.sh of another tree removes an image that has not changed for two days,
+	# even if guests use it
+	(while sleep 600; do
+		pgrep -af "qemu-system.*$RUN/" | grep -oE "$DATA/qemu/programs-[0-9a-f]+\.img" |
+		    sort -u | xargs -r touch -c
+	done) > /dev/null 2>&1 &
+	local keep=$!
 	(cd "$T/$tree" && ADVFS_ANY_KERNEL=$any ADVFS_TOOLS_DIR=$td scripts/qemu-xfstests.sh -o "$RUN" \
 	    "${opts[@]}" "$(K "$kernel")" "$ko" "$@") > "$RUN.log" 2>&1
+	pkill -P "$keep" 2>/dev/null
+	kill "$keep" 2>/dev/null
 	mv "$RUN.log" "$RUN/run.log" 2>/dev/null
 	if [ ! -f "$RUN/summary.txt" ]; then
 		# Not again and again when something is wrong with this computer

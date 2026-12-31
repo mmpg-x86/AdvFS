@@ -4,9 +4,9 @@
 # scripts/qemu-xfstests.sh, which runs it in a VM:
 #   QEMU_CPUS=8 QEMU_MEM=10000 scripts/qemu-xfstests.sh -j 1 -t <seconds> \
 #       <bzImage> <advfs.ko> tests/vm/machine-load.sh
-# scripts/machines/chaos.sh gives it a folder with other settings. For more than an hour
+# scripts/machines/chaos.sh gives it a folder with settings and null_blk.ko. For more than an hour
 # the kernel needs CONFIG_LOCKDEP_CHAINS_BITS=20.
-# kernel modules: null_blk
+# kernel modules: configfs
 # kernel parameters: ftrace_dump_on_oops trace_buf_size=1M trace_event=block:block_rq_error,writeback:writeback_single_inode
 # test images: tests/machines
 set -u
@@ -24,7 +24,8 @@ if [ "$MODE" = soak ]; then
 else
 	mount | grep -q /sys/kernel/config || mount -t configfs none /sys/kernel/config || {
 		modprobe configfs; mount -t configfs none /sys/kernel/config; }
-	modprobe null_blk nr_devices=0 || exit 1
+	# That of the kernel writes past its cache, see tests/machines/null_blk-cache.patch
+	insmod /images/null_blk.ko nr_devices=0 || exit 1
 	python3 /images/load.py cuts "$FORMAT" $(($(cat /out/limit) - 600)) "$SEED" 2>&1 |
 		tee /out/long.txt
 fi

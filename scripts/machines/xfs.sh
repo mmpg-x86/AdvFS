@@ -60,6 +60,11 @@ toolcheck() { # the tools against the module: this one starts its own guests
 full() { # label, tree, module, kernel, tools, options...
 	run "$@" -- -g auto
 	again "$@"
+	# These need disks larger than the 1 GB of all others
+	local -a big=("$@")
+	big[0]+=-16g
+	run "${big[@]}" -s 16G -j 6 -- "${BIG[@]}"
+	again "${big[@]}" -s 16G -j 6
 }
 
 own() { # label, tree, module, kernel, tools: tests/vm of this tree

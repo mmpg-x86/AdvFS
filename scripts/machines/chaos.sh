@@ -23,6 +23,7 @@ cuts() {
 	local f=$1 kernel=$2 mod=main tools=main
 	[ "$f" = v4 ] || { mod=v5 tools=v5tools; }
 	load cuts "$f" 0
+	cp "$(nullblk "$kernel")" "$IMG/" || { sleep 600; return; }
 	export QEMU_CPUS=8 QEMU_MEM=10000
 	run "$f-cuts" ct $mod "$kernel" $tools -j 1 -t ${CUT_SECS:-$((HOURS * 3600))} -- tests/vm/machine-load.sh
 }

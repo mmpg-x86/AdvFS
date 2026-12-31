@@ -4,7 +4,8 @@
 
 load.py cuts <format> <seconds> <seed>
     Rounds on disks in memory (null_blk) that have a write cache. When the power fails the
-    cache is lost. The volumes are used for 25 rounds, then there are new ones.
+    cache is lost. The volumes are used for 25 rounds, then there are new ones. Files that
+    nobody has synced must be gone after some of the cuts, or the cuts are no cuts.
 load.py soak <format> <seconds> <seed> <device> <ledger>
     One boot of a volume that is used for weeks, on a real drive. First everything that was
     safe before the last boot has to be there, and fsck_advfs must find nothing. Then there
@@ -16,7 +17,7 @@ they wrote, with quotas, while volumes are added and removed, the filesystem is 
 memory is taken away. Runs in a VM, from tests/vm/machine-load.sh. At the first problem it
 ends with status 1, and what is needed to look at it is in /out.
 """
-import errno, fcntl, functools, itertools, os, random, re, shutil, signal, struct, subprocess, sys, time, traceback
+import errno, fcntl, functools, itertools, mmap, os, random, re, shutil, signal, struct, subprocess, sys, time, traceback
 MODE, FORMAT, SECS, SEED = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 V5 = FORMAT == "v5"
 M, CFG = "/mnt/test", "/sys/kernel/config/nullb"
@@ -51,19 +52,73 @@ def put(path, v):
 def power(i, on):
     put(f"{CFG}/nullb{i}/power", int(on))
 
+# The filesystem must not be on null_blk itself. When its power goes, the kernel takes the
+# disk away, which syncs the filesystem first, and nothing would be lost. So there is a
+# device-mapper disk above it, which first fails everything.
+
+SIZE = {}
+
+def table(i, kind):
+    return f"0 {SIZE[i] << 11} " + (f"linear /dev/nullb{i} 0" if kind == "linear" else kind)
+
+def connect(i):
+    power(i, 1)
+    if not os.path.exists(f"/dev/mapper/d{i}"):
+        # Fixed numbers, because the kernel shows the name dm-N
+        run("dmsetup", "create", f"d{i}", "--major", DM_MAJOR, "--minor", str(i),
+            "--table", table(i, "linear"))
+
+def fail_all():
+    """From here on nothing reaches the disks. What was not flushed is lost in off()."""
+    for i in range(NVOL):       # volume 1 has the log, and goes first
+        run("dmsetup", "suspend", "--noflush", "--nolockfs", f"d{i}")
+        run("dmsetup", "load", f"d{i}", "--table", table(i, "error"))
+        run("dmsetup", "resume", f"d{i}")
+
+def off(i):
+    if os.path.exists(f"/dev/mapper/d{i}"):
+        run("dmsetup", "remove", "--retry", f"d{i}")
+    power(i, 0)
+
+def cache_check():
+    """A cut must lose what was written to the disk, but not what was flushed"""
+    dev = f"/dev/mapper/d{NVOL - 1}"
+    old, new = b"o" * 4096, b"n" * 4096
+    for data, flags in ((old, os.O_SYNC), (new, 0)):
+        buf = mmap.mmap(-1, 4096)
+        buf.write(data)
+        fd = os.open(dev, os.O_WRONLY | os.O_DIRECT | flags)
+        os.pwrite(fd, buf, 8192)
+        if data is old:
+            os.fsync(fd)
+            os.close(fd)
+    # Closing it would flush
+    fail_all()
+    os.close(fd)
+    for i in range(NVOL):
+        off(i)
+        connect(i)
+    with open(dev, "rb") as f:
+        f.seek(8192)
+        got = f.read(4096)
+    if got != old:
+        raise Bad(f"the test is wrong: after a cut the disk has {got[:8]}, not the flushed data")
+
 def new_disk(i, mib):
     d = f"{CFG}/nullb{i}"
     if os.path.isdir(d):
-        power(i, 0)
+        off(i)
         os.rmdir(d)
     os.mkdir(d)
     for k, v in (("size", mib), ("blocksize", 4096), ("memory_backed", 1),
                  ("cache_size", rnd.choice((8, 32, 128))), ("discard", 1),
                  ("irqmode", 1), ("submit_queues", 4)):
         put(f"{d}/{k}", v)
-    power(i, 1)
+    SIZE[i] = mib
+    connect(i)
 
-DEV = {i: f"/dev/nullb{i}" for i in range(NVOL)}
+DM_MAJOR = next((l.split()[0] for l in open("/proc/devices") if l.endswith(" device-mapper\n")), "")
+DEV = {i: f"/dev/dm-{i}" for i in range(NVOL)}
 
 # ---- the filesystem
 
@@ -338,6 +393,36 @@ def child(f, *a):
 def writer(me, end):
     Writer(me).work(end)
 
+def unsynced(n, end):
+    """Files that nobody syncs, except the kernel after some time"""
+    d = f"{M}/u"
+    os.makedirs(d, exist_ok=True)
+    k = 0
+    with open("/tmp/unsynced", "w", buffering=1) as log:
+        while time.time() < end:
+            name = f"{d}/{n}-{k}"
+            with open(name, "wb") as f:
+                f.write(pattern("u", name, n, 20000))
+            log.write(name + "\n")
+            k += 1
+            time.sleep(0.2)
+
+def lost(n):
+    """How many of the last ones are gone after the cut"""
+    names = open("/tmp/unsynced").read().split()[-10:] if os.path.exists("/tmp/unsynced") else []
+    gone = 0
+    for name in names:
+        try:
+            with open(name, "rb") as f:
+                gone += f.read() != pattern("u", name, n, 20000)
+        except FileNotFoundError:
+            gone += 1
+    count["cuts that lost unsynced files"] = count.get("cuts that lost unsynced files", 0) + (gone > 0)
+    subprocess.run(["rm", "-rf", f"{M}/u"])
+    if count["power"] >= 12 and not count["cuts that lost unsynced files"]:
+        raise Bad("the test is wrong: no cut has lost anything that was not synced")
+    return f"{gone} of {len(names)}"
+
 def freezer(end, seed):
     r = random.Random(seed)
     while time.time() < end:
@@ -420,6 +505,7 @@ def fresh(n):
     bs = rnd.choice((4, 4, 16, 64))
     shutil.rmtree(LED, ignore_errors=True)
     os.makedirs(LED)
+    cache_check()
     make(DEV[0], bs)
     out(f"round {n}: new filesystem" + (f", blocks of {bs} KiB" if V5 else ""))
     mount()
@@ -437,6 +523,7 @@ def round(n):
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               start_new_session=True)
     kids = [child(writer, i, end) for i in range(WRITERS)]
+    kids.append(child(unsynced, n, end))
     kids += [child(f, end, rnd.random()) for f in (freezer, volumes, others)
              if rnd.random() < 0.7]
     fill, cut = rnd.choice((0.5, 0.5, 0.7, 1)), time.time() + secs
@@ -446,8 +533,7 @@ def round(n):
             os.killpg(stress.pid, signal.SIGSTOP)
     how = rnd.choice(("power",) * 7 + ("down 0", "down 1", "down 2") + ("umount",) * 2)
     if how == "power":
-        for i in range(NVOL):       # volume 1 has the log, and goes first
-            power(i, 0)
+        fail_all()
     elif how != "umount":
         fd = os.open(M, os.O_RDONLY)
         try:
@@ -488,10 +574,13 @@ def round(n):
     umount()
     if how == "power":
         for i in range(NVOL):
-            power(i, 1)
+            off(i)
+        for i in range(NVOL):
+            connect(i)
     mount()
     t.append(time.monotonic())
     files = verify()
+    gone = f", {lost(n)} unsynced files lost" if how == "power" else ""
     t.append(time.monotonic())
     vols = members()
     umount()
@@ -499,7 +588,7 @@ def round(n):
     t.append(time.monotonic())
     kernel()
     mount()
-    out(f"round {n}: {secs:.0f} s, {how}, {len(vols)} volumes, {files} files are right, "
+    out(f"round {n}: {secs:.0f} s, {how}, {len(vols)} volumes, {files} files are right{gone}, "
         f"{t[0] - began:.0f} s until all had ended, then mount, read, check: " +
         ", ".join(f"{b - a:.1f}" for a, b in zip(t, t[1:])))
 
@@ -515,9 +604,12 @@ def save(why):
     subprocess.run(["umount", M], capture_output=True)
     for i in range(NVOL):
         try:
-            power(i, 1)
-        except OSError:
-            pass
+            # After a cut, what is on the disk and not what was in the cache
+            if " error" in run("dmsetup", "table", f"d{i}", ok=(0, 1)):
+                off(i)
+            connect(i)
+        except (Bad, OSError) as e:
+            out(f"disk {i}: {e}")
         subprocess.run(f"dd if={DEV[i]} bs=1M iflag=direct status=none | "
                        f"xz -T4 -1 > /out/long-{i}.img.xz", shell=True)
 

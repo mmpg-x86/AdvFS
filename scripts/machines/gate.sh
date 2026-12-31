@@ -4,18 +4,18 @@
 #
 #   gate.sh <branch or commit>         for changes of version 4 and of the tools
 #   LEAK=0 gate.sh <branch>            a lost mcell counts too. main still has that bug
-#   ALL=1 gate.sh <branch>             also the slow tests and those that do not apply
+#   SHORT=1 gate.sh <branch>           without tests of more than 400 s, for a first look
 #
 # It runs beside the machines, one gate at a time:
-#   - xfstests under KASAN, lockdep and kmemleak, against the last full round of main. Tests
-#     that need more than 400 seconds, or that did not apply, are only in the full rounds.
-#     What fails and did not on main runs three more times
-#   - our tests in tests/vm that need less than 15 minutes, and those for Tru64 volumes
+#   - all xfstests that applied in the last full round of main, under KASAN, lockdep and
+#     kmemleak. What fails and did not on main runs three more times. Those that need larger
+#     disks have a run of their own
+#   - our tests in tests/vm, and those for Tru64 volumes
 #   - power cuts for CUT_SECS seconds in two VMs, and 15 minutes with failing memory and disk
 # The result is in $CT/gates/<branch>-<commit>/RESULT.txt. Exit status 0: may be merged.
 MACHINE=gate
 . "$(dirname "$0")/common.sh"
-REF=${1:?which branch?} CUT_SECS=${CUT_SECS:-3000} LEAK=${LEAK:-1} ALL=${ALL:-0}
+REF=${1:?which branch?} CUT_SECS=${CUT_SECS:-3000} LEAK=${LEAK:-1} SHORT=${SHORT:-0}
 G=mainline-advfs-gcc-debug L=mainline-advfs-gcc-long
 triage() { echo 0; }	# not among the bugs of main
 
@@ -43,16 +43,21 @@ module gate $G > /dev/null && module gate $L > /dev/null && tooldir gate > /dev/
 }
 
 xfs() {
-	local d1 d2 t i list
+	local d t i list small large
 	MACHINE=gate-xfs
-	d1=$(drive S666NE0T340002 2) && d2=$(drive S666NE0T340007 2) || return
-	mapfile -t list < <(awk -v all="$ALL" -v base="$base" '
+	# That of machine 1, which waits meanwhile, but first ends what it is doing
+	d=$(drive S666NE0T340002 3) || return
+	flock "$DATA/qemu/${d#/dev/}.lock" true
+	mapfile -t list < <(awk -v short="$SHORT" -v base="$base" '
 	    BEGIN { while ((getline l < base) > 0) { split(l, f, " "); res[f[3]] = f[1]; secs[f[3]] = f[2] } }
 	    /^[0-9]/ { for (i = 2; i <= NF; i++) if ($i == "auto") { t = "generic/" $1
-		if (all || !(t in res) || (res[t] != "notrun" && secs[t] <= 400)) print t; break } }' \
-	    "$XFSTESTS_DIR/tests/generic/group.list")
-	run xfs gate gate $G gate -j 10 -t 1500 -d "$d1" -d "$d2" -- "${list[@]}"
+		if (!(t in res) || (res[t] != "notrun" && (!short || secs[t] <= 400))) print secs[t] + 0, t; break } }' \
+	    "$XFSTESTS_DIR/tests/generic/group.list" | sort -rn | cut -d' ' -f2)
+	run xfs gate gate $G gate -j 16 -t 10800 -d "$d" -- "${list[@]}"
 	cp "$RUN/summary.txt" "$O/xfs.txt"
+	echo "$RUN" >> "$O/runs"
+	run xfs-16g gate gate $G gate -s 16G -j 6 -t 10800 -d "$d" -- "${BIG[@]}"
+	cat "$RUN/summary.txt" >> "$O/xfs.txt"
 	echo "$RUN" >> "$O/runs"
 	# Bad, and not known from main. A kernel report counts too
 	awk 'NR == FNR { if ($1 !~ /pass|notrun/ || $4 == "!") known[$3] = 1; next }
@@ -60,19 +65,30 @@ xfs() {
 	mapfile -t list < "$O/xfs-new"
 	[ ${#list[@]} -gt 0 ] && [ ${#list[@]} -le 30 ] || return 0
 	for i in 1 2 3; do
-		run xfs-again gate gate $G gate -j 6 -t 1500 -d "$d1" -d "$d2" -- "${list[@]}"
-		sed "s/^/$i /" "$RUN/summary.txt" >> "$O/xfs-again.txt"
-		echo "$RUN" >> "$O/runs"
+		small=() large=()
+		for t in "${list[@]}"; do
+			if [[ " ${BIG[*]} " = *" $t "* ]]; then large+=("$t"); else small+=("$t"); fi
+		done
+		[ ${#small[@]} = 0 ] || again1 "$i" -- "${small[@]}"
+		[ ${#large[@]} = 0 ] || again1 "$i" -s 16G -- "${large[@]}"
 	done
+}
+
+again1() { # round, options, --, tests
+	local i=$1
+	shift
+	run xfs-again gate gate $G gate -j 6 -t 10800 -d "$d" "$@"
+	sed "s/^/$i /" "$RUN/summary.txt" >> "$O/xfs-again.txt"
+	echo "$RUN" >> "$O/runs"
 }
 
 own() {
 	local list
 	MACHINE=gate-own
 	mapfile -t list < <(cd "$T/gate" && printf '%s\n' tests/vm/*.sh | grep -vE "$NOT_OWN" |
-	    awk -v all="$ALL" -v base="$own" '
+	    awk -v short="$SHORT" -v base="$own" '
 	    BEGIN { while ((getline l < base) > 0) { split(l, f, " "); secs[f[3]] = f[2] } }
-	    all || secs[$1] < 900')
+	    !short || secs[$1] < 900')
 	run own gate gate $G gate -j 4 -t 3600 -- "${list[@]}"
 	cp "$RUN/summary.txt" "$O/own.txt"
 	echo "$RUN" >> "$O/runs"
@@ -109,6 +125,7 @@ cuts() { # number
 	# A run ends at the first problem. Go on with another one if main has that too
 	while left=$((end - $(date +%s))) && [ "$left" -ge 300 ]; do
 		settings load.py "MODE=cuts FORMAT=v4 WORK=0 SEED=$((RANDOM * 10 + $1))"
+		cp "$(nullblk $L)" "$IMG/"
 		run cuts ct gate $L gate -j 1 -t $((left + 600)) -- tests/vm/machine-load.sh
 		rm -r "${IMG:?}"
 		echo "$RUN" >> "$O/runs"
@@ -143,6 +160,10 @@ no() { echo "FAIL: $*"; bad=1; }
 		grep -vE '^(pass|notrun) .*[^!]$' "$O/$f.txt" && no "$f"
 	done
 	n=$(wc -l < "$O/xfs-new")
+	echo "xfstests without a pass, on main too: $(awk 'NR == FNR { new[$1]; next }
+	    ($1 !~ /pass|notrun/ || $4 == "!") && !($3 in new) { print $3 " (" $1 ")" }' "$O/xfs-new" "$O/xfs.txt" | xargs)"
+	echo "xfstests not run, because they did not apply on main: $(grep -c '^notrun' "$base") minus ${#BIG[@]}"
+	echo "own tests not run: $(cd "$T/gate" && printf '%s\n' tests/vm/*.sh | grep -E "$NOT_OWN" | xargs -n1 basename | xargs)"
 	if [ "$n" -gt 30 ]; then no "$n xfstests that are fine on main"; fi
 	while read -r t; do
 		[ "$n" -le 30 ] || break
