@@ -462,8 +462,12 @@ looks at the extents of all mcells, also of files that no tag leads to.  If
 another mcell or the volume itself has one of the blocks of the first mcell of
 the map, the map never comes back.  The message is then
 `tag <n> has no valid extent record`, and `-y` frees the file.  The other owner
-keeps its blocks.  The same message is used if the record behind the header
-makes no sense.  If a page of the metadata cannot be read, or mcells name the
+keeps its blocks.  If the size of the volume was damaged too, and one of the
+places that store it has a size that ends before the shared block, that block
+may not belong to the volume at all.  The message then ends with
+`, and something else has some of its blocks, but these can be behind the end of
+the volume`, and there is no repair.  The first message is also used if the
+record behind the header makes no sense.  If a page of the metadata cannot be read, or mcells name the
 same blocks too often to count them all, the message ends with
 `, and it is not known whether other files have its blocks`, and there is no
 repair.
@@ -839,12 +843,12 @@ volumes.
 
 `-p` and `-y` refuse such volumes and exit with 8.
 [`advfs-migrate`](advfs-migrate.md) reads them too, and
-[`advfsdb metadump`](advfsdb.md#volumes-made-by-tru64-unix) copies their
-metadata.  The other tools that open volumes, and the other commands of
-`advfsdb`, refuse them, each with its own exit status:
+[`advfsdb`](advfsdb.md#volumes-made-by-tru64-unix) shows what is on them.  It
+refuses `--rw` and some of its commands.  The other tools that open volumes
+refuse them, each with its own exit status:
 
 ```
-x.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb metadump" can read it.  Nothing was changed
+x.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can read it.  Nothing was changed
 ```
 
 Neither `-n` nor `-S` writes to the volumes.  Give all volumes of the domain.

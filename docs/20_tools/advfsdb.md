@@ -8,15 +8,16 @@
 ## Synopsis
 
 ```
-advfsdb [-r] [-V volume]... [-v index] [--rw] <volume> <command> [args]
+advfsdb [-r] [-V volume]... [-v index] [-s fileset] [--rw]
+        <volume> <command> [args]
 ```
 
 `advfsdb` runs one command and exits.  It shows what is on the volumes of a
 domain, down to single records.  Without `--rw` nothing is written.
 
-Of a volume made by Tru64 UNIX, `advfsdb` can only
-[copy the metadata](#volumes-made-by-tru64-unix).  `metadump` is the only
-command for such a volume.
+Most commands also work with volumes made by Tru64 UNIX.  Nothing is written to
+such a volume.  See
+[Volumes made by Tru64 UNIX](#volumes-made-by-tru64-unix).
 
 ## Options
 
@@ -27,10 +28,12 @@ Options come before the volume.
 | `-r` | Replay the journal in memory first, as a mount would.  Without it, the commands show the disk as it is.  Not together with `--rw`. |
 | `-V volume` | Another volume of the domain.  Can be given several times. |
 | `-v index` | The volume that block numbers are on.  Default: 1. |
-| `--rw` | Allow commands that write. |
+| `-s fileset` | A fileset by name or `#<tag>`.  Only for [volumes of Tru64 UNIX](#filesets). |
+| `--rw` | Allow commands that write.  Refused for volumes of Tru64 UNIX. |
 
 A file is named by its path or by `#<tag>`.  Block numbers count blocks of
-8 KiB.  Numbers are decimal, or hex with `0x`.
+8 KiB, but of 512 bytes on a volume of Tru64 UNIX.  Numbers are decimal, or
+hex with `0x`.
 
 ## Commands
 
@@ -39,14 +42,14 @@ A file is named by its path or by `#<tag>`.  Block numbers count blocks of
 | `verify` | The check of `fsck_advfs -n`.  It replays the journal in memory. |
 | `domain` | Identity and attributes of the domain. |
 | `volumes` | Volume table, where the metadata files are, free space. |
-| `fileset` | The fileset. |
+| `fileset` | The fileset.  On Tru64 UNIX, all filesets or the one of `-s`. |
 | `ls [-l] [file]` | List a directory.  Default: `/`. |
 | `dir <tag>` | List a directory by its tag. |
 | `stat <file>` | Attributes, extended attributes and extent map. |
 | `cat <file>` | Write the content to standard output. |
 | `tag <tag\|file>` | Tag, mcells and records.  A bare number is a tag here. |
 | `names [tag]` | All paths, or those of one tag. |
-| `block <n> [as <type>]` | Hex dump of a block, or a view of it.  Types: `bmt`, `tagdir`, `dir`, `sbm`, `log`, `super`. |
+| `block <n> [as <type>]` | Hex dump of a block, or a view of it.  Types: `bmt`, `tagdir`, `dir`, `sbm`, `log`, `super`, and on Tru64 UNIX also `frag` and `index`. |
 | `owner <n>` | What a block is used for. |
 | `frag` | Fragmentation of files and free space. |
 | `orphans` | Files that cannot be reached from the root directory. |
@@ -58,7 +61,13 @@ A file is named by its path or by `#<tag>`.  Block numbers count blocks of
 | `repair tag <n> <field> <value>` | Set one attribute of a file.  Needs `--rw`. |
 | `poke <n> <offset> <hex>` | Write bytes into a block.  Needs `--rw`. |
 
-## Examples
+`log`, `export`, `frag`, `repair` and `poke` do not work with volumes of
+Tru64 UNIX.
+
+## Examples of `mkfs_advfs` volumes
+
+The examples in this part are of volumes in the format of `mkfs_advfs`.  Those
+of Tru64 UNIX are [further down](#volumes-made-by-tru64-unix).
 
 ### The domain
 
@@ -328,6 +337,246 @@ superblock that it is in the same domain as volume 1.  The same is so if fewer
 volumes are given than the domain has: `advfsdb: give all volumes of the
 domain`.
 
+## Volumes made by Tru64 UNIX
+
+`advfsdb` reads volumes of the on-disk versions 2, 3 and 4 of Tru64 UNIX, also
+damaged ones.  It never writes to them.  It finds out by itself what kind of
+volume it has.  Give the other volumes of a domain with `-V`, as for any
+domain.
+
+### Commands
+
+| Commands | On a volume of Tru64 UNIX |
+|----------|---------------------------|
+| `verify`, `domain`, `volumes`, `fileset`, `block`, `owner` | Work. |
+| `ls`, `dir`, `stat`, `cat`, `tag`, `names`, `orphans` | Work, on [one fileset](#filesets). |
+| `salvage` | Works.  It copies every fileset into a directory of its own name. |
+| `metadump` | Works.  See [Copying volumes of Tru64 UNIX](#copying-volumes-of-tru64-unix). |
+| `log`, `export`, `frag`, `repair`, `poke` | Refused. |
+
+```
+$ advfsdb v4-basic.img log
+advfsdb: log does not work with volumes made by Tru64 UNIX
+```
+
+`--rw` is refused with every command:
+
+```
+$ advfsdb --rw v4-basic.img ls
+v4-basic.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can read it.  Nothing was changed
+```
+
+```
+$ advfsdb v4-basic.img verify
+1 filesets, 15 files, 20 of 56 mcells in use, 0 leaks
+verify: OK
+
+$ advfsdb v4-basic.img domain
+Domain of Tru64 UNIX
+  version        4
+  volume 1       domain id 3ad3c1f0.a5f3c, room for 256 volumes
+Changeable domain attributes, on volume 1
+  sequence       1
+  volumes        1, 1 of them given
+  owner          0:0 mode 0744
+  recovery       ok
+  log pages      512
+  log            recovery reads 1 records, 0 pages change, 0 changes are not finished
+  filesets       1, and 0 that are being deleted
+
+$ advfsdb v4-basic.img volumes
+Volume 1: v4-basic.img, 131072 blocks of 512 bytes
+  attributes      state DISMOUNTED, 131072 blocks, 16 for each bit, service class 1
+  RBMT                 1 pages, 32-47
+  storage bitmap       1 pages, 52400-52415
+  free            108944 blocks in 3 areas, the longest has 52288
+  filesets             1 pages, 96-111
+  log                512 pages, 65536-73727
+  BMT                  2 pages, 48-63, 52416-52431
+  boot blocks          4 pages, 0-31, 64-95
+```
+
+### Filesets
+
+A domain can have several filesets, also clones.  `ls`, `dir`, `stat`, `cat`,
+`tag`, `names` and `orphans` look at one of them.  If there is only one, it is
+taken.  If there are several, select one with `-s`, by its name or by `#` and
+its tag.  Without `-s`, or with a fileset that does not exist, the command
+lists them and exits with 2:
+
+```
+$ advfsdb v4-clone.img ls
+advfsdb: select a fileset with -s
+  #1 "orig"
+  #2 "clone"
+```
+
+In a shell, quote the tag, as in `-s '#2'`.
+
+`domain`, `volumes`, `block` and `owner` do not need `-s`.  `fileset` shows all
+filesets, or with `-s` only one:
+
+```
+$ advfsdb -s clone v4-clone.img fileset
+Fileset "clone"
+  tag          2
+  id           3ad3c1f0.a5f3c.2.8001
+  state        1
+  owner        0:1 mode 0744
+  clones       0
+  clone of     fileset 1
+  frag file    tag 1, 48 pages
+  tags         21 in use, room for 1022
+    tag directory      8 pages, 86304-86431
+```
+
+A clone shows its files as they were when it was made.  A file that was made
+later in the original is not in the clone, neither by its path nor by its tag:
+
+```
+$ advfsdb -s clone v4-clone.img stat /later0
+advfsdb: /later0: not found
+
+$ advfsdb -s clone v4-clone.img stat '#22'
+advfsdb: tag 22 is not in use
+
+$ advfsdb -s clone v4-clone.img tag 22
+Tag 22: not allocated, sequence 1
+```
+
+`-s` is refused with `verify`, `salvage` and `metadump`, which take the whole
+domain.  On a volume that is not of Tru64 UNIX, `advfsdb` says `-s is only for
+volumes made by Tru64 UNIX`.  Both exit with 2.
+
+### The log
+
+As for other volumes, the commands show the disk as it is.  With `-r` they show
+it with the log applied, as after a mount.  The log is applied in memory only.
+If the disk lacks changes, `advfsdb` says so on standard error:
+
+```
+$ advfsdb v4-dirtylog.img stat /one
+advfsdb: The last changes of 1 pages are only in the log.
+Tag 7.8001
+Attributes: file
+  mode=0100600 uid=100 gid=15 nlink=1 size=1 rdev=0 parent=2
+...
+
+$ advfsdb -r v4-dirtylog.img stat /one
+The domain was not unmounted.  The last changes of 1 pages are taken from the log.
+Tag 7.8001
+Attributes: file
+  mode=0100755 uid=7 gid=15 nlink=1 size=1 rdev=0 parent=2
+...
+```
+
+`verify` and `salvage` apply the log by themselves, and `metadump` does not
+apply it.  All three refuse `-r`, for example with `verify has no use for -r`.
+
+### Blocks and pages
+
+Block numbers count blocks of 512 bytes, as on Tru64 UNIX.  This holds for
+`block` and `owner` and for the extent maps.  A page is 8 KiB, which is 16
+blocks.  `block <n>` shows the 16 blocks that begin at block `<n>`.  Page
+numbers count pages of 8 KiB.
+
+The last pages of a small file can be in the frag file of its fileset, in a
+part of 1 to 7 KB.  `stat` and `tag` show this in the extent map:
+
+```
+$ advfsdb v4-basic.img stat /dir/page+1
+Tag 10.8001
+Attributes: file
+  mode=0100644 uid=0 gid=0 nlink=1 size=8193 rdev=0 parent=8
+  atime  986956307.908925 (2001-04-11 02:31:47 UTC)
+  mtime  986956309.492726 (2001-04-11 02:31:49 UTC)
+  ctime  986956309.492726 (2001-04-11 02:31:49 UTC)
+Extent map: 2 pages, 16 blocks, 2 runs
+  pages 0-0: volume 1 blocks 53424-53439
+  page 1: 1 KB at slot 2 of the frag file
+```
+
+`block` has two more types than for other volumes.  `block <n> as frag` shows
+the head of a group of frags, and `block <n> as index` shows a page of the
+index of a directory:
+
+```
+$ advfsdb v4-frags.img block 52640 as frag
+Block 52640 (byte offset 0x19B4000), 16 blocks as frag:
+  self          page 0
+  fragType      1 KB
+  freeFrags     3
+  nextFreeGrp   -1
+  setId         3ad3c1f0.a5f3c.1.8001
+  version       1
+  firstFrag     slot 1
+  free list     78 6 4
+
+$ advfsdb v4-dirs.img block 56528 as index
+Block 56528 (byte offset 0x1B9A000), 16 blocks as index:
+  300 entries, left 1, right 2
+     0: 0000000000002e00 0
+     1: 0000000000030e00 20
+     2: 0000006c5b9c0000 40
+...
+```
+
+### The owner of a block
+
+`owner` names the metadata file, the index, or the file that has a block:
+
+```
+$ advfsdb v4-basic.img owner 53488
+Volume 1 block 53488: allocated
+  block 0 of page 0 of a file, tag 13, fileset "basic"
+13       /dir/200k+100
+
+$ advfsdb v4-dirs.img owner 56528
+Volume 1 block 56528: allocated
+  block 0 of page 0 of the index of a directory, tag 534, fileset "dirs"
+```
+
+For a block of the frag file, it also names the files that have a part in the
+1 KB where the block is:
+
+```
+$ advfsdb v4-frags.img owner 52642
+Volume 1 block 52642: allocated
+  block 2 of page 0 of the frag file, tag 1, fileset "frags"
+    page 0 of tag 7 (file)
+7        /1k/f000
+```
+
+If no file has this part, it says `no file has this part`.  For the first KB of
+a group it says `head of a group of frags`.
+
+A clone shares blocks with its original.  `owner` names such a block for the
+original only.  It names the clone for the blocks that the clone has of its
+own.
+
+### Problems and exit status
+
+Problems that are found when the volumes are opened go to standard error, for
+example if a volume was not given:
+
+```
+$ advfsdb v3-volumes.1.img ls
+advfsdb: The domain has 2 volumes, but only 1 were given.
+advfsdb: Volume 1: 320 KB are in use, but no file has them: files can lack a part, or be missing.
+  tag=2       .
+...
+```
+
+The command still shows what it finds, and these messages do not change its
+exit status.  Here it is 0.  So read standard error, or run `verify` first.
+`verify` prints what it finds on standard output and exits with 1 if it finds
+errors or cannot check everything.  `salvage` and `metadump` exit with 1 here,
+too.
+
+The [exit codes](#exit-codes) are the same as for other volumes.  A refused
+command or option, and a fileset that was not selected or does not exist, give
+2.
+
 ## A copy of the metadata
 
 `metadump` makes an image of a volume that has its metadata and not the
@@ -484,13 +733,11 @@ For this example the archive has 10 KiB, for an image of 64 MiB.  `tar -xzf`
 unpacks it as a sparse file again.  Say which tools made the image and whether
 `-n` or `-l` was used.
 
-### Volumes made by Tru64 UNIX
+### Copying volumes of Tru64 UNIX
 
-`metadump` also takes volumes of the on-disk versions 2, 3 and 4 of Tru64 UNIX.
-It is the only command of `advfsdb` that does.  The other commands, and
-`metadump` with `--rw`, refuse such a volume and exit with 2.  `-r` is refused
-with `only Tru64 UNIX can replay the log of this volume`, also with exit status
-2.  The volumes are only read.
+`metadump` also takes [volumes of Tru64 UNIX](#volumes-made-by-tru64-unix).
+It refuses `-r` and `-s`, and with `--rw` the volume is refused.  All of these
+exit with 2.  The volumes are only read.
 
 ```
 $ advfsdb old.img metadump old.meta
@@ -630,7 +877,7 @@ block 3248 offset 633 was 00
 |------|---------|
 | 0 | Done. |
 | 1 | Something is wrong with the volume or was not found, or the command failed. |
-| 2 | Wrong usage, a write command without `--rw`, or a volume that cannot be opened. |
+| 2 | Wrong usage, a write command without `--rw`, or a volume that cannot be opened.  On Tru64 UNIX also a [refused command](#commands-1) or a missing `-s`. |
 
 `verify` exits with 0 if there are only leaks.
 
