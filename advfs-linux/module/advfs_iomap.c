@@ -34,6 +34,7 @@ int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	uint32_t vd_index = ii->primary_vd;	/* a hole needs some volume */
 	bool boundary = false;
 	int new = 0;			/* pages that were a hole */
+	bool clear = false;		/* and have zeros on disk now */
 
 	if (advfs_is_shutdown(sb))
 		return -EIO;
@@ -79,9 +80,10 @@ again:
 		 * clears it. Everything else needs a page of zeros. */
 		uint32_t count = advfs_to_blks_up(sbi, min_t(loff_t,
 		    pos - page_start + length, ADVFS_FILL_BYTES));
-		int ret = advfs_extent_fill(inode, fob, count, NULL,
-		    pos > page_start || page_start < i_size_read(inode));
+		int ret;
 
+		clear = pos > page_start || page_start < i_size_read(inode);
+		ret = advfs_extent_fill(inode, fob, count, NULL, clear);
 		if (ret < 0)
 			return ret;
 		new = ret;
@@ -116,7 +118,13 @@ again:
 		vdblk += fob - advfs_to_blks(sbi, start);
 		start = page_start;
 		end = page_start + advfs_to_bytes(sbi, new);
-		iomap->flags |= IOMAP_F_NEW;
+		/* A direct write clears the rest of its blocks. One through
+		 * the page cache must not get the flag: it can wait before
+		 * its last block, and by then mmap can have put data into the
+		 * rest of that, which are on disk and nowhere else. It takes
+		 * the rest from the disk, or zeros behind the end. */
+		if ((flags & IOMAP_DIRECT) && !clear)
+			iomap->flags |= IOMAP_F_NEW;
 	}
 
 	/* An O_DSYNC direct write can need more than its data on disk: the
