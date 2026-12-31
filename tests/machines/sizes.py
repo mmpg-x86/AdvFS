@@ -16,7 +16,9 @@ volumes. Both programs repair a copy of the same damaged domain, and then each c
 files out with -S. A finding is
   - a file that is right after the old program, but not after the new one
   - a new program that crashes, or says that all is repaired when the next check says no
-  - a new program that refuses what the old one repairs without a loss
+  - a new program that refuses what the old one repairs without a loss. The files that the domain
+    was made with do not show if the last transactions are lost, so what the new one copies out
+    of the damaged domain with -S has to be there too
 The other way round it is only counted. Findings keep their volumes.
 """
 import collections, hashlib, json, multiprocessing, os, random, re, shutil, struct, subprocess, sys, time
@@ -219,7 +221,7 @@ def saved(fsck, vols, files, tmp):
     """Which files does the program copy as they were?"""
     shutil.rmtree(tmp, ignore_errors=True)
     r = subprocess.run(["timeout", "-k", "5", "120", fsck, "-S", tmp, *vols], capture_output=True, text=True, errors="replace")
-    have, cut = collections.Counter(), {}
+    have, cut, all = collections.Counter(), {}, {}
     for top, _, names in os.walk(tmp):
         for f in names:
             p = f"{top}/{f}"
@@ -229,9 +231,10 @@ def saved(fsck, vols, files, tmp):
                     continue
                 b = open(p, "rb").read()
                 have[hashlib.blake2b(b).hexdigest()] += 1
+                all[os.path.relpath(p, tmp)] = hashlib.blake2b(b).hexdigest()
                 cut[f] = len(b)
     shutil.rmtree(tmp, ignore_errors=True)
-    return {f for f, h in files.items() if h in have}, cut, r
+    return {f for f, h in files.items() if h in have}, cut, r, all
 
 def one(args):
     seed, doms, tools, res = args
@@ -268,6 +271,8 @@ def one(args):
         log.insert(0, f"seed {seed}: {d.path}, volumes of {d.sizes} pages, files end at {d.ends}, devices of {dev}, "
                    f"dirty {d.dirty}, fsck_advfs {how}, order {[i + 1 for i in order]}")
         kept, said, again = [], [], []
+        first = saved(tools[1], [vols[i] for i in order], d.files, fast)[3]     # before any repair
+        less = []       # files that are not as in that copy after the repair
         for k, fsck in enumerate(tools):
             mine = [f"{work}/{'old' if k == 0 else 'new'}-{i + 1}.img" for i in range(len(vols))]
             for v, m in zip(vols, mine):
@@ -287,7 +292,10 @@ def one(args):
                         tally[f"{'old' if k == 0 else 'new'}: said repaired, but was not"] += 1
                         if k:
                             bad.append("the new program says repaired, the next check says no")
-            files, cut, r = saved(fsck, mine, d.files, fast)
+            files, cut, r, now = saved(fsck, mine, d.files, fast)
+            less.append(sorted(f for f, h in first.items() if now.get(f) != h))
+            if rc in (0, 1) and less[-1]:
+                tally[f"{'old' if k == 0 else 'new'} {how}: repaired, but files differ from those of -S before"] += 1
             if k and (r.returncode not in (0, 1, 4, 8) or re.search("Sanitizer|runtime error", r.stderr)):
                 bad.append("the new program crashes or hangs with -S")
             kept.append(files)
@@ -298,6 +306,9 @@ def one(args):
         tally[f"exit {how}: old {said[0]}, new {said[1]}"] += 1
         lost, won = kept[0] - kept[1], kept[1] - kept[0]
         log.append(f"--- {len(d.files)} files: {len(kept[0])} right with old, {len(kept[1])} with new")
+        for k in (0, 1):
+            if less[k]:
+                log.append(f"{'old' if k == 0 else 'new'}: {len(less[k])} of {len(first)} files are not as -S copied them before: " + ", ".join(less[k][:20]))
         if lost:
             tally["files that only old keeps"] += len(lost)
             tally[f"cases where old keeps more, {how}"] += 1
@@ -305,7 +316,7 @@ def one(args):
             log.append("only old: " + ", ".join(f"{f} (new has {again[1].get(f, 'no file')})" for f in sorted(lost)[:20]))
         if said[0] in (0, 1) and said[1] not in (0, 1):
             tally["old repairs, new refuses"] += 1
-            if kept[0] == set(d.files):
+            if kept[0] == set(d.files) and not less[0]:
                 bad.append(f"the new program refuses what the old one repairs without a loss, {how}")
         if won:
             tally["files that only new keeps"] += len(won)
