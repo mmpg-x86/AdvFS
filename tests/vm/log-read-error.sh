@@ -139,6 +139,35 @@ touch $M/z || fail "not writable, clean log"
 [ -e $M/x ] && [ -e $M/y ] || fail "x or y is lost"
 umount $M
 fsck_advfs -n $DEV > /tmp/fsck.log 2>&1 || { cat /tmp/fsck.log; fail "fsck at the end"; }
+
+# A volume without a log that could be replayed, as old ones are: a device that
+# cannot be written must not be refused for that
+cat > /tmp/nolog.py <<'PYTHON'
+import struct, sys
+blk, pages, new = (int(a) for a in sys.argv[2:5])
+with open(sys.argv[1], 'r+b') as f:
+    f.seek(32 * 8192)
+    d = f.read(8192)
+    # The extent map of the log in the RBMT: page 0 at blk, the end at pages
+    at = d.index(struct.pack('<III', 0, blk, pages)) + 8
+    f.seek(32 * 8192 + at)
+    f.write(struct.pack('<I', new))
+PYTHON
+python3 /tmp/nolog.py $DEV $blk $pages 2 || fail "no map of the log"
+blockdev --flushbufs $DEV
+blockdev --setro $DEV
+dmesg -C
+mount -t advfs -o ro $DEV $M || fail "mount without a log, device read-only"
+dmesg | grep -q "no valid log" || fail "it has a log"
+[ "$(cat $M/f5)" = 5 ] || fail "f5 without a log"
+umount $M
+blockdev --setrw $DEV
+python3 /tmp/nolog.py $DEV $blk 2 $pages || fail "map of the log"
+blockdev --flushbufs $DEV
+mount -t advfs $DEV $M || fail "mount with the log again"
+touch $M/w || fail "not writable with the log again"
+umount $M
+fsck_advfs -n $DEV > /tmp/fsck.log 2>&1 || { cat /tmp/fsck.log; fail "fsck after all"; }
 dmsetup remove log-read
 echo "$bad failures"
 [ $bad = 0 ]

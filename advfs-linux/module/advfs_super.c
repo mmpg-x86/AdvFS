@@ -1100,7 +1100,12 @@ static int advfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		/* Without a replay, metadata can be from in the middle of a
 		 * transaction. Only for who asks for it. */
 		err = advfs_log_init(sbi);
-		if (err) {
+		if (err == -EUCLEAN) {
+			/* No log that could be replayed, as on old volumes.
+			 * A device that can be written is mounted too. */
+			advfs_warn(sb, "no log, the volume is mounted as it is\n");
+			err = 0;
+		} else if (err) {
 			/* Nothing tells whether it needs replay */
 			if (!sbi->norecovery) {
 				advfs_err(sb, "the log cannot be read (%d) and the device is read-only, mount with norecovery to read the volume as it is\n",
