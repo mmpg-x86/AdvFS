@@ -57,8 +57,10 @@ block takes these steps.
 Notes:
 
 - Step 4 clears the blocks that begin before the end of the file, or before the
-  position of the write. The others are behind the end. The size on the volume
-  does not move over them before the data are there.
+  position of the write, or before the size that is on the volume. That one can
+  still be larger: a file that got shorter by only a hole gets no transaction
+  for that, so its new size comes with the inode. The others are behind the end.
+  The size on the volume does not move over them before the data are there.
 - There are no unwritten extents in this layout. So clearing is the only way.
 - If there is no free block, the log is synced first. That gives back what was
   freed a moment ago. Then the module tries once more.

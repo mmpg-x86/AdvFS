@@ -257,6 +257,18 @@ def keep(img, what):
             f.write(img)
         run('sh', '-c', 'gzip -1 < /tmp/keep.img > /out/%s.img.gz' % what)
 
+def keep_crash(before, crash, stop):
+    """The first crash that fails: the volume before the writes and with the
+    first @stop of them, and what dm-log-writes has recorded"""
+    if os.path.exists('/out/writes.gz'):
+        return
+    print('kept: before.img.gz, crash.img.gz after write %d, writes.gz' % stop, flush=True)
+    for img, what in (before, 'before.img'), (crash, 'crash.img'):
+        with open('/tmp/kept', 'wb') as f:
+            f.write(img)
+        run('sh', '-c', 'gzip -1 < /tmp/kept > /out/%s.gz' % what)
+    run('sh', '-c', 'head -c %d %s | gzip -1 > /out/writes.gz' % (recorded_end, VDB))
+
 def histories(rnd, name, old, opts, count):
     """Changes, a crash without a loss, more changes, an unmount"""
     put(old)
@@ -473,6 +485,42 @@ def tail(name, old, opts):
                 os.fsync(fd.fileno())
                 run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
     umount()
+
+def hole_cut(name, old, opts):
+    """A file gets shorter by a hole, and then new blocks. A crash before its
+    size is stored must not show what was in them."""
+    for keep, stored in (0, 5 * PG), (0, 77), (PG, 9 * PG), (PG + 100, 40 * PG + 5), (3 * PG, 3 * PG + 1):
+        for how in 'write', 'append', 'behind', 'grow':
+            put(old)
+            if not mount(opts):
+                return
+            path = files()[0].path
+            with open(path, 'r+b', buffering=0) as fd:
+                os.truncate(path, 0)
+                fd.write(b'k' * keep)
+                os.truncate(path, stored)
+                run('sync')
+                os.truncate(path, keep)
+                if how == 'grow':
+                    os.truncate(path, stored - 1)
+                at = {'write': keep // PG * PG, 'append': keep, 'behind': keep + 2 * PG + 9, 'grow': keep}[how]
+                os.pwrite(fd.fileno(), b'n' * (2 * PG + 3), at)
+                # The log, but not the file
+                top = os.open(M, os.O_RDONLY)
+                os.fsync(top)
+                os.close(top)
+                crash = get(len(old))
+            umount()
+            put(crash)
+            if not mount(opts):
+                return
+            with open(path, 'rb') as fd:
+                have = fd.read()
+            if have.strip(b'kn\0'):
+                i = next(i for i, c in enumerate(have) if c not in b'kn\0')
+                fail('%s: %d bytes and a hole up to %d, %s: %d bytes, old data at %d: %s' %
+                     (name, keep, stored, how, len(have), i, have[i:i + 16]))
+            umount()
 
 def stored_behind(name, old, opts):
     """What mmap stores behind the end must not be seen when the file grows"""
@@ -1053,6 +1101,7 @@ FLUSH, FUA, DISCARD, MARK = 1, 2, 4, 8
 
 def recorded(dev):
     """What dm-log-writes has seen: flags, offset, data or the name of a mark"""
+    global recorded_end
     out = []
     with open(dev, 'rb') as f:
         magic, version, count, sector = struct.unpack('<QQQI', f.read(28))
@@ -1066,6 +1115,7 @@ def recorded(dev):
             else:
                 data = b'' if flags & DISCARD else f.read(n * sector)
             out.append((flags, at * sector, data))
+        recorded_end = f.tell()
     return out
 
 def crashes(rnd, name, old, opts, count, seconds, tight):
@@ -1142,6 +1192,7 @@ def crashes(rnd, name, old, opts, count, seconds, tight):
         for stop in some:
             if time.monotonic() > end or bad > 5:
                 break
+            was = bad
             for flags, off, data in log[n:stop]:
                 if not flags & MARK:
                     disk[off:off + len(data)] = data
@@ -1155,6 +1206,7 @@ def crashes(rnd, name, old, opts, count, seconds, tight):
             put(crash, have)
             have = None
             if not mount(opts):
+                keep_crash(old, crash, stop)
                 continue
             k = max(i for i in range(count) if at[i] < n)
             for f, (f.data, f.owner) in zip(pool, marks[k][0]):
@@ -1165,6 +1217,8 @@ def crashes(rnd, name, old, opts, count, seconds, tight):
             umount()
             have = get(len(old))
             judge(have, what, True, False)
+            if bad != was:
+                keep_crash(old, crash, stop)
             done += 1
     print('%s%s: %d crashes in %d writes, %d records, %d writes to the RBMT' %
           (name, ', nearly full' if tight else '', done, len(log), len(fua), len(rbmt)), flush=True)
@@ -1205,6 +1259,7 @@ def name_crashes(rnd, name, old, opts, count, seconds):
         for stop in some:
             if time.monotonic() > end or bad > 5:
                 break
+            was = bad
             for flags, off, data in log[pos:stop]:
                 if not flags & MARK:
                     disk[off:off + len(data)] = data
@@ -1218,6 +1273,7 @@ def name_crashes(rnd, name, old, opts, count, seconds):
             put(crash, have)
             have = None
             if not mount(opts):
+                keep_crash(old, crash, stop)
                 continue
             k = max(i for i in range(count) if at[i] < pos)
             n.check(what, marks[k])
@@ -1241,6 +1297,8 @@ def name_crashes(rnd, name, old, opts, count, seconds):
             umount()
             have = get(len(old))
             judge(have, what, True, False)
+            if bad != was:
+                keep_crash(old, crash, stop)
             done += 1
     print('%s, new names: %d crashes in %d writes, %d records' % (name, done, len(log), len(fua)), flush=True)
 
@@ -1273,6 +1331,7 @@ for name in [c for c in cases if c in me] or cases:
         fsx(rnd, name, old, opts)
         full(rnd, name, old, opts)
         tail(name, old, opts)
+        hole_cut(name, old, opts)
         stored_behind(name, old, opts)
         damaged(rnd, name, old, opts)
         bad_disk(rnd, name, old, opts)

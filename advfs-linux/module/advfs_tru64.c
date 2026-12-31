@@ -1301,6 +1301,7 @@ int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	i_gid_write(inode, le32_to_cpu(st->gid));
 	i_size_write(inode, size);
 	ti->uw.safe_size = size;
+	ti->stored_size = size;
 	nlink = le32_to_cpu(st->nlink);
 	if (T64_SB(sb)->version < T64_RBMT_VERSION)
 		nlink &= 0xffff;
@@ -1467,6 +1468,7 @@ static struct inode *t64_alloc_inode(struct super_block *sb)
 	ti->cuts = 0;
 	advfs_uw_init_inode(&ti->uw);
 	ti->size_cuts = 0;
+	ti->stored_size = 0;
 	return &ti->vfs_inode;
 }
 
