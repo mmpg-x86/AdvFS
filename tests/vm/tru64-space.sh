@@ -158,8 +158,9 @@ class File:
         new = pattern(rnd, self.path, off, n)
         if off > len(self.data):
             self.data += bytes(off - len(self.data))
-        if os.pwrite(fd, new, off) != n:
-            fail('%s: short write' % self.path)
+        done = 0
+        while done < n:                 # a full volume takes a part, and then none
+            done += os.pwrite(fd, new[done:], off + done)
         self.data[off:off + n] = new
 
     def cut(self, fd, size):
