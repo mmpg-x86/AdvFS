@@ -3247,6 +3247,143 @@ test_same_page(void)
 	CHECK(sh("test -d k1/d1/sub && test -d k1/d2") == 0);
 }
 
+/* The hole of a file got the number of a block of the metadata.  A copy of that
+ * would show it to the owner of the file. */
+static void
+test_hole_meta(bool is_dir)
+{
+	static const char *const names[] = { "file" };
+	static const uint32_t tags[] = { 20 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== a hole that leads to the superblock%s\n",
+	    is_dir ? ", directory" : "");
+	CHECK(sh("cp clean.img hm.img") == 0);
+	CHECK(open_dom(&dom, "hm.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 20, is_dir ? S_IFDIR | 0755U : S_IFREG | 0644U,
+	    ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(MSFS_FAKE_SB_BLK);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-y hm.img") == 1);
+	CHECK(strstr(out, "have another owner") != NULL);
+	CHECK(strstr(out, "tag 20: pages 0-0 led to blocks that no file can "
+	    "have, and read as zeros now") != NULL);
+	CHECK(fsck("--strict hm.img") == 0);
+	CHECK(sh("rm -rf k1 && mkdir k1") == 0 && fsck("-S k1 hm.img") == 0);
+	CHECK(sh(is_dir ? "test -d k1/file" :
+	    "head -c 8192 /dev/zero | cmp - k1/file") == 0);
+}
+
+/*
+ * The map of a part of the metadata leads to the block of a file.  Then -y must
+ * not take what is there for metadata: earlier repairs can have written a header
+ * to it, and the data of the file can look like one.
+ */
+static void
+test_meta_file(enum advfs_rsv f)
+{
+	static const char *const names[] = { "file" };
+	static const uint32_t tags[] = { 20 };
+	uint8_t page[ADVFS_PGSZ];
+	const uint32_t to = BLK + 20U;
+	advfs_mcell_id_t next;
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_mcell_t *mc;
+	advfs_dom_t dom;
+	uint32_t i, n, at, end, blk, cell, k = 0, off = 0;
+	char cmd[200];
+	int rc;
+
+	printf("== the map of reserved file %d leads to a file\n", (int)f);
+	CHECK(sh("cp clean.img mf.img") == 0);
+	CHECK(open_dom(&dom, "mf.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 1);
+	if (f == ADVFS_RSV_LOG) {
+		/* Not clean, so -y starts a new one */
+		rc |= make_log(&dom, LOG, 4);
+		rc |= log_blocks(&dom, BLK + 10U, 1);
+	}
+	CHECK(dom.vol[0].rsv[f].nrun == 1);
+	if (dom.vol[0].rsv[f].nrun != 1)
+		return;
+	n = dom.vol[0].rsv[f].npages;
+	blk = dom.vol[0].rsv[f].run[0].blk;
+	/* The last page, one more, or the first */
+	at = f == ADVFS_RSV_BMT ? n - 1U : f == ADVFS_RSV_TAGDIR ? n : 1U;
+	end = f == ADVFS_RSV_TAGDIR ? n + 1U : n;
+
+	for (i = 0; i < sizeof(page); i++)
+		page[i] = (uint8_t)('A' + i % 26U);
+	if (f == ADVFS_RSV_TAGDIR) {
+		/* A number and zeros are a valid header of a tag page */
+		memset(page, 0, sizeof(advfs_tdir_pg_hdr_t));
+		*(uint32_t *)(void *)page = ADVFS_W32(at);
+	}
+	rc |= advfs_dom_write(&dom, 1, to, page);
+
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[f], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	cell = pg.nextfreeMCId.cell;
+	CHECK(rc == ADVFS_E_OK && xr != NULL && cell < ADVFS_BSPG_CELLS);
+	if (xr == NULL || cell >= ADVFS_BSPG_CELLS)
+		return;
+	mc = &pg.bsMCA[cell];
+	next = mc->nextMCId;
+	pg.nextfreeMCId = next;
+	pg.freeMcellCnt = ADVFS_W32(ADVFS_R32(pg.freeMcellCnt) - 1U);
+	memset(mc, 0, sizeof(*mc));
+	mc->tag = pg.bsMCA[f].tag;
+	xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+	xx->blksPerPage = ADVFS_W32(ADVFS_PGSZ_IN_BLKS);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(at);
+	if (f == ADVFS_RSV_LOG) {
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(to);
+		xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(blk + 1U);
+	} else {
+		xx->bsXA[k].bfPage = ADVFS_W32(at);
+		xx->bsXA[k++].vdBlk = ADVFS_W32(to);
+	}
+	xx->bsXA[k].bfPage = ADVFS_W32(end);
+	xx->bsXA[k++].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	xx->xCnt = ADVFS_W16((uint16_t)k);
+	xr->firstXtnt.mcellCnt = ADVFS_W16(2);
+	xr->chainVdIndex = ADVFS_W16(1);
+	xr->chainMCId.page = 0;
+	xr->chainMCId.cell = cell & 0x1fU;
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	(void)snprintf(cmd, sizeof(cmd),
+	    "dd if=mf.img bs=8192 skip=%u count=1 of=want.bin 2>/dev/null", to);
+	CHECK(sh(cmd) == 0);
+
+	CHECK(fsck("-p mf.img") == 4);
+	CHECK(fsck("-y mf.img") == 1);
+	CHECK(strstr(out, "tag 20: some of the blocks") != NULL);
+	CHECK(strstr(out, "read as zeros") == NULL);
+	CHECK(fsck("--strict mf.img") == 0);
+	CHECK(sh("rm -rf k1 && mkdir k1") == 0 && fsck("-S k1 mf.img") == 0);
+	CHECK(sh("cmp want.bin k1/file") == 0);
+}
+
 /* The free list of a BMT page leads into a file */
 static void
 test_free_list(void)
@@ -4039,6 +4176,11 @@ main(void)
 	test_holes();
 	test_odd();
 	test_same_page();
+	test_hole_meta(false);
+	test_hole_meta(true);
+	test_meta_file(ADVFS_RSV_BMT);
+	test_meta_file(ADVFS_RSV_TAGDIR);
+	test_meta_file(ADVFS_RSV_LOG);
 	test_faults();
 	test_cut();
 	test_cut_shared();

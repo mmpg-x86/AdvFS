@@ -4358,20 +4358,24 @@ blocks_left(const struct volst *v, uint32_t cnt)
 
 enum { DUP_NONE, DUP_FILE, DUP_META };
 
-/* Whether a block has an owner already, and what */
+/*
+ * Whether a block has an owner already, and what.  Only up to the first page of
+ * the RBMT no file can have one.  For all others, the map of the metadata can be
+ * the damaged one, and lead to a block of the file.  What is in the block does
+ * not tell: a file can have the same.
+ */
 static int
 dup_kind(const struct volst *s, const uint8_t *seen, uint32_t blk)
 {
 	if (!bit_get(s->dup, blk) || !bit_get(seen, blk))
 		return DUP_NONE;
-	return bit_get(s->rsv, blk) ? DUP_META : DUP_FILE;
+	return blk <= MSFS_RESERVED_BLKS ? DUP_META : DUP_FILE;
 }
 
 /*
  * Copy only the blocks of a run that another file has, to wherever there is
- * space.  What is in a block of the metadata is not from this file, so that
- * becomes a hole.  The runs that the file had before are still there, for the
- * caller.
+ * space.  A block that no file can have becomes a hole.  The runs that the file
+ * had before are still there, for the caller.
  */
 static int
 dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
@@ -4415,8 +4419,9 @@ dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
 
 /*
  * Look at the blocks of a run.  If one of them has an owner already, the file
- * gets a copy of the run, or without enough space in one piece, of these
- * blocks.  Returns the number of runs that it is now.
+ * gets a copy of the run.  Without enough space in one piece, or if no file can
+ * have one of them, only of these blocks.  Returns the number of runs that it is
+ * now.
  */
 static uint32_t
 dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
@@ -4429,11 +4434,14 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	bool clash = false, cut = false, fix = false;
 	advfs_run_t *old = f->map.run;
 	uint32_t b, to = 0, nrun = f->map.nrun, need = 0, pieces = 1;
-	int rc;
+	uint32_t zeros = 0;
+	int kind, rc;
 
 	for (b = x.blk; b < x.blk + x.cnt; b++) {
-		clash = clash || dup_kind(s, seen, b) != DUP_NONE;
-		need += dup_kind(s, seen, b) == DUP_FILE;
+		kind = dup_kind(s, seen, b);
+		clash = clash || kind != DUP_NONE;
+		need += kind == DUP_FILE;
+		zeros += kind == DUP_META;
 	}
 	if (clash && f->map.err == ADVFS_MAP_OK && !blocks_left(s, need)) {
 		/* The leaks can be enough for the next round */
@@ -4453,7 +4461,9 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	if (clash && !fix)
 		ck->mixed = true;
 	if (fix) {
-		rc = blocks_alloc(ck, x.vd, x.cnt, &to);
+		/* A copy of the whole run would have the superblock, too */
+		rc = zeros > 0 ? ADVFS_E_NOENT :
+		    blocks_alloc(ck, x.vd, x.cnt, &to);
 		if (rc == ADVFS_E_NOENT) {
 			cut = true;
 			rc = dup_pieces(ck, f, r, s, seen, !dir);
@@ -4479,6 +4489,12 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 			free(old);
 		}
 		done(ck, rc, "separating the blocks");
+		/* These are the first ones of the run */
+		if (rc == ADVFS_E_OK && zeros > 0)
+			fprintf(ck->opt->out, "        tag %u: pages %u-%u led "
+			    "to blocks that no file can have, and read as "
+			    "zeros now\n", f->tag.num, x.page,
+			    x.page + zeros - 1U);
 		if (rc == ADVFS_E_OK && !cut)
 			return 1;	/* the old blocks are not its own */
 	}
