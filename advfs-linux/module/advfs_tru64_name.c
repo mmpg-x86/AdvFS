@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * advfs_tru64_name.c -- new files, directories and names in domains written by
+ * Tru64 UNIX.
+ *
+ * All of a new file is in one transaction: its tag, its mcells, its name, and
+ * what changes in the directory and in the quota files. The recovery finds the
+ * page of a file with the tag directory, so that comes first in the record.
+ *
+ * A directory is a file whose pages go through the log. Its entries do not cross
+ * a border of 512 bytes. A free one has the tag 0, and the last one of a page also
+ * has the struct at the end of the page in its size. Tru64 gives a directory of
+ * more than one page an index, but can also use one that has none. A directory
+ * with an index cannot be changed here yet, as the index would get wrong.
+ *
+ * Locks: the inode lock of the directory, and then as in advfs_tru64_space.c.
+ */
+
+#include "advfs_tru64.h"
+#include <linux/blkdev.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
+#include <linux/unaligned.h>
+
+#define NAME_CHANGES	14	/* pages that a new file changes */
+#define LINK_CHANGES	3	/* and a new name for a file */
+#define ENTRY_MIN	20	/* no free entry is made that is smaller */
+#define ATTR_BYTES	88	/* BSR_ATTR: t64_bf_attr has the first part */
+#define ATTR_CLIENT	offsetof(struct t64_bf_attr, data_safety)
+
+/* What new files in a directory get in BSR_ATTR, bsBfClAttrT in Tru64 */
+struct t64_inherit {
+	__le32 data_safety;
+	__le32 req_services;
+	__le32 rest[13];
+};
+
+struct t64_slot {
+	u32 page, off;
+};
+
+/* What a new file has, besides what is in its inode */
+struct t64_new {
+	dev_t rdev;
+	const char *target;		/* of a symbolic link */
+	u32 len;
+	u32 start, pages;		/* its blocks, in pages of 8 KB */
+	struct t64_inherit inherit;
+};
+
+/* ------------------------------------------------------------------ */
+/* Pages of directories                                               */
+/* ------------------------------------------------------------------ */
+
+static struct t64_dir_end *t64_dir_end(void *page)
+{
+	return page + ADVFS_PGSZ - sizeof(struct t64_dir_end);
+}
+
+void t64_init_dir_page(void *page)
+{
+	u32 off;
+
+	memset(page, 0, ADVFS_PGSZ);
+	for (off = 0; off < ADVFS_PGSZ; off += T64_DIR_BLK)
+		((struct t64_dirent *)(page + off))->size =
+		    cpu_to_le16(T64_DIR_BLK);
+	t64_dir_end(page)->last = cpu_to_le32(ADVFS_PGSZ - T64_DIR_BLK);
+	t64_dir_end(page)->type = cpu_to_le32(1);
+}
+
+/* The bytes that an entry needs: 1 to 4 zeros are behind the name */
+static u32 t64_entry_need(u32 len)
+{
+	return sizeof(struct t64_dirent) + ALIGN_DOWN(len, 4) + 4 +
+	    sizeof(struct t64_tag);
+}
+
+/* A free entry with room for @need bytes. -ENOSPC: the page has none. */
+static int t64_page_slot(void *page, u32 need, u32 *res)
+{
+	u32 last = le32_to_cpu(t64_dir_end(page)->last), off, size;
+
+	for (off = 0; off < ADVFS_PGSZ; off += size) {
+		const struct t64_dirent *de = page + off;
+		u32 room = T64_DIR_BLK - off % T64_DIR_BLK, own = 0;
+
+		if (room < sizeof(*de) + 4)
+			return -EUCLEAN;
+		size = le16_to_cpu(de->size);
+		if (size > room || size % 4 || size < sizeof(*de) + 4 ||
+		    (off == last) != (off + size == ADVFS_PGSZ))
+			return -EUCLEAN;
+		if (off == last)
+			own = sizeof(struct t64_dir_end);
+		if (!de->tag && size >= need + own) {
+			*res = off;
+			return 0;
+		}
+	}
+	return -ENOSPC;
+}
+
+/* Use a free entry that t64_page_slot() has found. What it does not need stays
+ * free. */
+static void t64_put_entry(void *page, u32 off, const char *name, u32 len,
+    struct t64_tag tag)
+{
+	struct t64_dir_end *end = t64_dir_end(page);
+	struct t64_dirent *de = page + off, *rest;
+	u32 size = le16_to_cpu(de->size), real = size, need;
+	bool last = off == le32_to_cpu(end->last);
+
+	need = t64_entry_need(len);
+	if (last)
+		real -= sizeof(*end);
+	if (real - need >= ENTRY_MIN) {
+		rest = (void *)de + need;
+		rest->tag = 0;
+		rest->size = cpu_to_le16(size - need);
+		rest->namelen = 0;
+		if (last)
+			end->last = cpu_to_le32(off + need);
+		size = need;
+	}
+	de->tag = tag.num;
+	de->size = cpu_to_le16(size);
+	de->namelen = cpu_to_le16(len);
+	memset(de->name, 0, need - sizeof(*de));
+	memcpy(de->name, name, len);
+	memcpy((void *)de + need - sizeof(tag), &tag, sizeof(tag));
+}
+
+/* Can names be added to this directory? */
+static int t64_can_change_dir(struct inode *dir)
+{
+	const struct t64_inode *ti = T64_I(dir);
+
+	if (!T64_SB(dir->i_sb)->jnl)
+		return -EROFS;
+	if (ti->indexed || ti->doubtful || !ti->logged ||
+	    ti->file.map.stripes != 1 || ti->file.map.striped)
+		return -EOPNOTSUPP;
+	if (i_size_read(dir) % ADVFS_PGSZ)
+		return -EUCLEAN;
+	return 0;
+}
+
+/*
+ * Room for a name in a directory, which gets one more page if there is none. The
+ * inode lock keeps the place free.
+ */
+static int t64_find_slot(struct inode *dir, u32 len, struct t64_slot *slot)
+{
+	struct t64_inode *ti = T64_I(dir);
+	u32 need = t64_entry_need(len), i, pages;
+	void *buf;
+	int err;
+
+	if (len > NAME_MAX)
+		return -ENAMETOOLONG;
+	err = t64_can_change_dir(dir);
+	if (err)
+		return err;
+	buf = kvmalloc(ADVFS_PGSZ, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	/* The page where the last one was is a good place to begin */
+	pages = i_size_read(dir) / ADVFS_PGSZ;
+	err = -ENOSPC;
+	for (i = 0; i < pages && err == -ENOSPC; i++) {
+		slot->page = (ti->slot_page + i) % pages;
+		err = fatal_signal_pending(current) ? -EINTR :
+		    t64_dir_page(dir, slot->page, buf);
+		if (!err)
+			err = t64_page_slot(buf, need, &slot->off);
+		cond_resched();
+	}
+	kvfree(buf);
+	if (err == -ENOSPC) {
+		slot->page = pages;
+		slot->off = 0;
+		err = t64_fill(dir, pages, 1, 0);
+		if (!err && i_size_read(dir) <= (loff_t)pages * ADVFS_PGSZ)
+			err = -EUCLEAN;
+	}
+	if (!err)
+		ti->slot_page = slot->page;
+	if (err == -EUCLEAN)
+		advfs_corrupt(dir->i_sb, "directory %lu is damaged at page %u\n",
+		    (unsigned long)dir->i_ino, slot->page);
+	return err;
+}
+
+/* ------------------------------------------------------------------ */
+/* Parts of a transaction                                             */
+/* ------------------------------------------------------------------ */
+
+static struct t64_tag t64_tag_of(const struct inode *inode)
+{
+	return (struct t64_tag){ .num = cpu_to_le32((u32)inode->i_ino),
+	    .seq = cpu_to_le32(inode->i_generation) };
+}
+
+/* Add a name to a directory, which gets @links more links */
+static int t64_txn_name(struct inode *dir, const struct t64_slot *slot,
+    const struct qstr *name, struct inode *inode, u32 links,
+    struct timespec64 now)
+{
+	void *page = t64_txn_file_page(dir, slot->page);
+	struct t64_stat *st;
+
+	if (IS_ERR_OR_NULL(page))
+		return page ? PTR_ERR(page) : -EUCLEAN;
+	st = t64_txn_stat(dir);
+	if (IS_ERR(st))
+		return PTR_ERR(st);
+	t64_put_entry(page, slot->off, name->name, name->len,
+	    t64_tag_of(inode));
+	st->nlink = cpu_to_le32(dir->i_nlink + links);
+	st->mtime = st->ctime = cpu_to_le32(now.tv_sec);
+	st->umtime = st->uctime = cpu_to_le32(now.tv_nsec);
+	return 0;
+}
+
+/* The same in memory, before the end of the transaction */
+static void t64_name_added(struct inode *dir, u32 links, struct timespec64 now)
+{
+	inode_set_mtime_to_ts(dir, inode_set_ctime_to_ts(dir, now));
+	set_nlink(dir, dir->i_nlink + links);
+}
+
+/* One more record in an mcell. The caller knows that there is room. */
+static void *t64_put_rec(struct t64_mcell *mc, u8 type, size_t len)
+{
+	struct t64_rec_hdr *rh = (void *)mc->rec, *end;
+
+	while (rh->type != T64_BSR_NIL)
+		rh = (void *)rh + ALIGN(le16_to_cpu(rh->bcnt), 4);
+	rh->bcnt = cpu_to_le16(sizeof(*rh) + len);
+	rh->type = type;
+	end = (void *)rh + ALIGN(sizeof(*rh) + len, 4);
+	end->bcnt = cpu_to_le16(sizeof(*end));
+	return rh + 1;
+}
+
+/* The records of a new file. The three in the first mcell just fit. */
+static int t64_txn_new_records(struct inode *parent, struct inode *inode,
+    struct t64_mcell *mc, const struct t64_new *new)
+{
+	const bool dir = S_ISDIR(inode->i_mode);
+	struct t64_inherit cl = new->inherit;
+	struct super_block *sb = inode->i_sb;
+	struct t64_mcell_at at;
+	struct t64_mcell *more;
+	struct t64_bf_attr *a;
+	struct t64_xtnts *x;
+	struct t64_stat *st;
+
+	BUILD_BUG_ON(sizeof(cl) != ATTR_BYTES - ATTR_CLIENT);
+	BUILD_BUG_ON(4 * sizeof(struct t64_rec_hdr) + ATTR_BYTES + sizeof(*x) +
+	    sizeof(*st) != T64_REC_BYTES);
+	/* The log has the pages of a directory, and not those of a file. */
+	cl.data_safety = dir ? cpu_to_le32(T64_SAFETY_AGENT) : 0;
+	a = t64_put_rec(mc, T64_BSR_ATTR, ATTR_BYTES);
+	a->state = cpu_to_le32(T64_BSRA_VALID);
+	a->pg_blks = cpu_to_le32(T64_PG_BLKS);
+	a->clone_cnt = T64_I(inode)->set->clone_cnt;
+	memcpy((void *)a + ATTR_CLIENT, &cl, sizeof(cl));
+
+	x = t64_put_rec(mc, T64_BSR_XTNTS, sizeof(*x));
+	x->blks_per_page = cpu_to_le32(T64_PG_BLKS);
+	x->mcell_cnt = cpu_to_le16(1);
+	x->xcnt = cpu_to_le16(new->pages ? 2 : 1);
+	x->x[0].blk = cpu_to_le32(new->pages ? new->start * T64_PG_BLKS :
+	    T64_XTNT_TERM);
+	if (new->pages) {
+		x->x[1].page = cpu_to_le32(new->pages);
+		x->x[1].blk = cpu_to_le32(T64_XTNT_TERM);
+	}
+
+	st = t64_put_rec(mc, T64_BMTR_FS_STAT, sizeof(*st));
+	st->ino = mc->tag;
+	st->mode = cpu_to_le32(inode->i_mode);
+	st->uid = cpu_to_le32(i_uid_read(inode));
+	st->gid = cpu_to_le32(i_gid_read(inode));
+	st->rdev = cpu_to_le32(MAJOR(new->rdev) << 20 | MINOR(new->rdev));
+	put_unaligned_le64(dir ? ADVFS_PGSZ : new->len, &st->size);
+	t64_put_times(inode, st);
+	st->dir_tag = t64_tag_of(parent);
+	st->nlink = cpu_to_le32(dir ? 2 : 1);
+
+	if (!dir && (!new->target || new->pages))
+		return 0;
+	more = t64_new_mcell(sb, false, 1, mc->tag, mc->set_tag, &at);
+	if (IS_ERR(more))
+		return PTR_ERR(more);
+	more->link_segment = cpu_to_le16(1);
+	mc->next_vd = cpu_to_le16(at.vd);
+	mc->next_mcid = cpu_to_le32(at.mcid);
+	if (dir)
+		memcpy(t64_put_rec(more, T64_BSR_INHERIT, sizeof(cl)),
+		    &new->inherit, sizeof(new->inherit));
+	else
+		memcpy(t64_put_rec(more, T64_BMTR_FS_DATA, new->len),
+		    new->target, new->len);
+	return 0;
+}
+
+/* All of a new file but its name. @inode has the mode, the owner and the times. */
+static int t64_txn_new_file(struct inode *dir, struct inode *inode,
+    const struct t64_new *new)
+{
+	const struct t64_set *set = T64_I(inode)->set;
+	const struct t64_tag set_tag = { .num = cpu_to_le32(set->tag),
+	    .seq = cpu_to_le32(set->tag_seq) };
+	struct super_block *sb = inode->i_sb;
+	struct t64_mcell_at at;
+	struct t64_tagmap *map;
+	struct t64_mcell *mc;
+	struct t64_tag tag;
+	int err;
+
+	map = t64_txn_new_tag(sb, set, &tag);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+	mc = t64_new_mcell(sb, false, 1, tag, set_tag, &at);
+	if (IS_ERR(mc))
+		return PTR_ERR(mc);
+	map->vd = cpu_to_le16(at.vd);
+	map->mcid = cpu_to_le32(at.mcid);
+	err = t64_txn_new_records(dir, inode, mc, new);
+	if (!err && new->pages)
+		err = t64_sbm_change(sb, t64_vol(sb, 1), new->start, new->pages,
+		    true);
+	/* Nobody can look for this tag before the end of the transaction */
+	if (!err)
+		err = t64_hash_new(inode, le32_to_cpu(tag.num),
+		    le32_to_cpu(tag.seq));
+	if (err == -EBUSY) {
+		advfs_corrupt(sb, "file %u of %s is in use, but its tag is free\n",
+		    le32_to_cpu(tag.num), set->name);
+		err = -EUCLEAN;
+	}
+	if (!err)
+		err = t64_txn_count(inode, new->pages * T64_PG_BLKS, 1);
+	if (err)
+		return err;
+	err = t64_fill_inode(inode, at.vd, at.mcid);
+	if (!err && S_ISDIR(inode->i_mode)) {
+		void *page = t64_txn_file_page(inode, 0);
+
+		if (IS_ERR_OR_NULL(page))
+			return page ? PTR_ERR(page) : -EUCLEAN;
+		t64_init_dir_page(page);
+		t64_put_entry(page, 0, ".", 1, tag);
+		t64_put_entry(page, t64_entry_need(1), "..", 2,
+		    t64_tag_of(dir));
+	}
+	return err;
+}
+
+/* ------------------------------------------------------------------ */
+/* New files                                                          */
+/* ------------------------------------------------------------------ */
+
+static int t64_get_inherit(struct inode *dir, struct t64_inherit *res)
+{
+	const struct t64_inode *ti = T64_I(dir);
+	struct t64_mcell *mc = kmalloc(sizeof(*mc), GFP_KERNEL);
+	const void *rec;
+	int err = 0;
+
+	if (!mc)
+		return -ENOMEM;
+	rec = t64_find_in_chain(dir->i_sb, false, ti->vd, ti->mcid,
+	    T64_BSR_INHERIT, sizeof(*res), NULL, mc);
+	memset(res, 0, sizeof(*res));
+	if (!IS_ERR(rec))
+		memcpy(res, rec, sizeof(*res));
+	else if (PTR_ERR(rec) == -ENODATA)
+		res->req_services = cpu_to_le32(1);	/* as in Tru64 */
+	else
+		err = PTR_ERR(rec);
+	kfree(mc);
+	return err;
+}
+
+/* The first page of a new directory or of a long symbolic link. Its contents are
+ * on the volume before the transaction. */
+static int t64_first_page(struct inode *inode, struct t64_new *new)
+{
+	struct t64_vol *vol = t64_vol(inode->i_sb, 1);
+	void *buf;
+	int n, err;
+
+	buf = kzalloc(ADVFS_PGSZ, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	if (new->target)
+		memcpy(buf, new->target, new->len);
+	n = t64_take_file(inode->i_sb, vol, READ_ONCE(vol->cursor), 1,
+	    &new->start);
+	err = min(n, 0);
+	if (!err) {
+		new->pages = 1;
+		err = bdev_rw_virt(vol->bdev, (sector_t)new->start *
+		    T64_PG_BLKS, buf, ADVFS_PGSZ, REQ_OP_WRITE);
+	}
+	kfree(buf);
+	return err;
+}
+
+/* Begin a transaction that needs a free tag */
+static int t64_txn_begin_tag(struct super_block *sb, struct t64_set *set)
+{
+	for (;;) {
+		int err = t64_txn_begin_cells(sb, NAME_CHANGES, 2);
+
+		if (err)
+			return err;
+		err = t64_tag_is_free(sb, set);
+		if (err > 0)
+			return 0;
+		t64_txn_abort(sb);
+		if (!err)
+			err = t64_grow_tags(sb, set);
+		if (err)
+			return err;
+	}
+}
+
+static int t64_new_name(advfs_idmap_t *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode, dev_t rdev, const char *target)
+{
+	struct t64_new new = { .rdev = rdev, .target = target };
+	const u32 links = S_ISDIR(mode) ? 1 : 0;
+	struct super_block *sb = dir->i_sb;
+	struct timespec64 now;
+	struct t64_slot slot;
+	struct inode *inode;
+	unsigned int nofs;
+	int err;
+
+	if (target)
+		new.len = strlen(target);
+	if (new.len > T64_LINK_LEN)
+		return -ENAMETOOLONG;
+	/* An ACL that new files get can be in there */
+	err = t64_no_properties(dir);
+	if (!err)
+		err = t64_get_inherit(dir, &new.inherit);
+	if (!err)
+		err = t64_find_slot(dir, dentry->d_name.len, &slot);
+	if (err)
+		return err;
+	inode = new_inode(sb);
+	if (!inode)
+		return -ENOMEM;
+	T64_I(inode)->set = T64_I(dir)->set;
+	inode_init_owner(idmap, inode, dir, mode);
+	now = simple_inode_init_ts(inode);
+
+	nofs = memalloc_nofs_save();
+	err = t64_owner_room(inode);
+	if (!err && (S_ISDIR(mode) || new.len > T64_FAST_LINK))
+		err = t64_first_page(inode, &new);
+	memalloc_nofs_restore(nofs);
+	if (!err)
+		err = t64_txn_begin_tag(sb, T64_I(dir)->set);
+	if (err)
+		goto fail;
+	err = t64_txn_new_file(dir, inode, &new);
+	if (!err)
+		err = t64_txn_name(dir, &slot, &dentry->d_name, inode, links,
+		    now);
+	if (err) {
+		t64_txn_abort(sb);
+		goto fail;
+	}
+	t64_name_added(dir, links, now);
+	t64_txn_commit(sb);
+	d_instantiate_new(dentry, inode);
+	return IS_DIRSYNC(dir) ? t64_jnl_sync(sb) : 0;
+
+fail:
+	if (new.pages)
+		t64_give(t64_vol(sb, 1), new.start, new.pages);
+	if (inode_unhashed(inode))
+		iput(inode);
+	else
+		iget_failed(inode);
+	return err;
+}
+
+static int t64_mknod(advfs_idmap_t *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode, dev_t rdev)
+{
+	/* Tru64 would take it for a number of the old kind */
+	if (!MAJOR(rdev) && MINOR(rdev) > 0xff)
+		return -EINVAL;
+	return t64_new_name(idmap, dir, dentry, mode, rdev, NULL);
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+static int t64_create(advfs_idmap_t *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode)
+#else
+static int t64_create(advfs_idmap_t *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode, bool excl)
+#endif
+{
+	return t64_new_name(idmap, dir, dentry, mode, 0, NULL);
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+static struct dentry *t64_mkdir(advfs_idmap_t *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode)
+{
+	return ERR_PTR(t64_new_name(idmap, dir, dentry, mode | S_IFDIR, 0,
+	    NULL));
+}
+#else
+static int t64_mkdir(advfs_idmap_t *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode)
+{
+	return t64_new_name(idmap, dir, dentry, mode | S_IFDIR, 0, NULL);
+}
+#endif
+
+static int t64_symlink(advfs_idmap_t *idmap, struct inode *dir,
+    struct dentry *dentry, const char *target)
+{
+	return t64_new_name(idmap, dir, dentry, S_IFLNK | 0777, 0, target);
+}
+
+static int t64_link(struct dentry *old, struct inode *dir,
+    struct dentry *dentry)
+{
+	struct inode *inode = d_inode(old);
+	struct super_block *sb = dir->i_sb;
+	struct timespec64 now;
+	struct t64_slot slot;
+	struct t64_stat *st;
+	int err;
+
+	/* All filesets of a domain have the same super block */
+	if (T64_I(inode)->set != T64_I(dir)->set)
+		return -EXDEV;
+	err = t64_find_slot(dir, dentry->d_name.len, &slot);
+	if (!err)
+		err = t64_txn_begin(sb, LINK_CHANGES);
+	if (err)
+		return err;
+	now = current_time(dir);
+	err = t64_txn_name(dir, &slot, &dentry->d_name, inode, 0, now);
+	st = err ? ERR_PTR(err) : t64_txn_stat(inode);
+	if (IS_ERR(st)) {
+		t64_txn_abort(sb);
+		return PTR_ERR(st);
+	}
+	st->nlink = cpu_to_le32(inode->i_nlink + 1);
+	st->ctime = cpu_to_le32(now.tv_sec);
+	st->uctime = cpu_to_le32(now.tv_nsec);
+	t64_name_added(dir, 0, now);
+	inode_set_ctime_to_ts(inode, now);
+	inc_nlink(inode);
+	t64_txn_commit(sb);
+	ihold(inode);
+	d_instantiate(dentry, inode);
+	return IS_DIRSYNC(dir) ? t64_jnl_sync(sb) : 0;
+}
+
+const struct inode_operations t64_rw_dir_iops = {
+	.lookup		= t64_lookup,
+	.create		= t64_create,
+	.link		= t64_link,
+	.symlink	= t64_symlink,
+	.mkdir		= t64_mkdir,
+	.mknod		= t64_mknod,
+	.getattr	= t64_getattr,
+	.setattr	= t64_setattr,
+	.listxattr	= t64_listxattr,
+};

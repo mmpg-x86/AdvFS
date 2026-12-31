@@ -29,6 +29,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int16_t s16;
 typedef int32_t s32;
+typedef int64_t s64;
 typedef uint16_t __le16;
 typedef uint32_t __le32;
 typedef uint64_t __le64;
@@ -86,6 +87,10 @@ struct dentry;
 struct folio;
 struct iattr;
 struct iomap;
+struct iov_iter;
+struct kiocb;
+struct kstat;
+struct path;
 struct readahead_control;
 struct writeback_control;
 
@@ -176,6 +181,20 @@ static inline void list_del_init(struct list_head *n)
 	INIT_LIST_HEAD(n);
 }
 
+static inline void list_splice_tail_init(struct list_head *from,
+    struct list_head *h)
+{
+	if (list_empty(from))
+		return;
+	from->next->prev = h->prev;
+	h->prev->next = from->next;
+	from->prev->next = h;
+	h->prev = from->prev;
+	INIT_LIST_HEAD(from);
+}
+#define list_splice_init(f, h)	list_splice_tail_init(f, h)
+#define list_del(n)		list_del_init(n)
+
 static inline void list_move_tail(struct list_head *n, struct list_head *h)
 {
 	list_del_init(n);
@@ -196,6 +215,7 @@ static inline void list_move_tail(struct list_head *n, struct list_head *h)
 /* ---- numbers with something behind them ---- */
 
 struct xarray {
+	bool locked;
 	struct {
 		unsigned long index;
 		void *p;
@@ -214,8 +234,9 @@ void xa_destroy(struct xarray *x);
 #define xa_mk_value(v)		((void *)((unsigned long)(v) << 1 | 1))
 #define xa_is_err(p)		IS_ERR(p)
 #define xa_err(p)		(IS_ERR(p) ? PTR_ERR(p) : 0)
-#define xa_lock(x)		((void)(x))
-#define xa_unlock(x)		((void)(x))
+#define xa_lock(x)		do { CHECK(!(x)->locked); (x)->locked = true; } while (0)
+#define xa_unlock(x)		sim_xa_unlock(x)
+void sim_xa_unlock(struct xarray *x);
 #define xa_for_each(x, i, p)						\
 	for ((i) = 0; ((p) = xa_find(x, &(i), -1UL, 0)); (i)++)
 
@@ -232,6 +253,16 @@ static inline void *__xa_cmpxchg(struct xarray *x, unsigned long i, void *old,
 
 /* ---- locks and work ---- */
 
+static inline void *memchr_inv(const void *p, int c, size_t len)
+{
+	const unsigned char *s = p;
+
+	for (; len; s++, len--)
+		if (*s != (unsigned char)c)
+			return (void *)s;
+	return NULL;
+}
+
 struct mutex {
 	bool held;
 };
@@ -239,6 +270,10 @@ struct mutex {
 #define mutex_lock(m)		do { CHECK(!(m)->held); (m)->held = true; } while (0)
 #define mutex_unlock(m)		do { CHECK((m)->held); (m)->held = false; } while (0)
 #define lockdep_assert_held(m)	CHECK((m)->held)
+
+struct rw_semaphore {
+	int unused;
+};
 
 typedef struct mutex spinlock_t;
 #define spin_lock_init		mutex_init
@@ -336,8 +371,11 @@ int blkdev_issue_flush(struct block_device *bdev);
 /* ---- the rest of the module ---- */
 
 struct inode {
-	int unused;
+	unsigned long i_ino;
 };
+typedef struct {
+	u32 val;
+} kuid_t, kgid_t;
 struct super_block {
 	const char *s_id;
 	void *s_fs_info;

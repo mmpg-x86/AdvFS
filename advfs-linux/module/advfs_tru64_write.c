@@ -2,10 +2,10 @@
 /*
  * advfs_tru64_write.c -- change files in domains written by Tru64 UNIX.
  *
- * Only with the mount option tru64_write. So far this can write to blocks that a
- * file has, and change its mode and times. It cannot get or free blocks, make
- * files or remove them. These calls get EOPNOTSUPP, or what the VFS returns
- * without a function for them.
+ * Only with the mount option tru64_write. So far this can change what is in
+ * files, their size, owner, mode and times. It cannot make files or remove them,
+ * and a file whose end is in the frag file keeps its size. These calls get
+ * EOPNOTSUPP, or what the VFS returns without a function for them.
  *
  * Data go to their blocks through the page cache, without the log. All metadata
  * are changed in transactions, see advfs_tru64_jnl.c.
@@ -25,7 +25,7 @@
  * A record in the mcells of a file from @at on, to be changed by the current
  * transaction.
  */
-static void *t64_txn_rec(struct super_block *sb, bool rsvd,
+void *t64_txn_rec(struct super_block *sb, bool rsvd,
     struct t64_mcell_at at, u8 type, size_t min)
 {
 	advfs_tag_t set_tag, tag;
@@ -60,25 +60,129 @@ static void *t64_txn_rec(struct super_block *sb, bool rsvd,
 	return IS_ERR(page) ? page : page + T64_MCELL_OFF(at.mcid) + off;
 }
 
+/* The stat data of a file, for the current transaction to change */
+struct t64_stat *t64_txn_stat(struct inode *inode)
+{
+	const struct t64_mcell_at at = { .vd = T64_I(inode)->vd,
+	    .mcid = T64_I(inode)->mcid };
+
+	return t64_txn_rec(inode->i_sb, false, at, T64_BMTR_FS_STAT,
+	    sizeof(struct t64_stat));
+}
+
+void t64_put_times(const struct inode *inode, struct t64_stat *st)
+{
+	struct timespec64 ts = inode_get_atime(inode);
+
+	st->atime = cpu_to_le32(ts.tv_sec);
+	st->uatime = cpu_to_le32(ts.tv_nsec);
+	ts = inode_get_mtime(inode);
+	st->mtime = cpu_to_le32(ts.tv_sec);
+	st->umtime = cpu_to_le32(ts.tv_nsec);
+	ts = inode_get_ctime(inode);
+	st->ctime = cpu_to_le32(ts.tv_sec);
+	st->uctime = cpu_to_le32(ts.tv_nsec);
+}
+
 /* ------------------------------------------------------------------ */
 /* Files                                                              */
 /* ------------------------------------------------------------------ */
 
-/* Tru64 logs the data of some files. That is not possible here yet. */
+/* Tru64 logs the data of some files. That is not possible here yet. Only the
+ * module writes to the quota files. */
 bool t64_can_overwrite(const struct t64_inode *ti)
 {
 	return T64_SB(ti->vfs_inode.i_sb)->jnl && !ti->logged &&
-	    ti->file.map.stripes <= 1;
+	    !ti->doubtful && !t64_is_quota(ti) && ti->file.map.stripes <= 1;
 }
+
+/* The end of a small file is in the frag file, where it cannot be moved yet */
+bool t64_can_resize(const struct t64_inode *ti)
+{
+	return t64_can_overwrite(ti) && !ti->file.map.striped && !ti->frag_kb;
+}
+
+/* The size that the volume may have. With map_lock. */
+loff_t t64_disk_size(struct inode *inode)
+{
+	loff_t size = i_size_read(inode);
+
+	return S_ISREG(inode->i_mode) ? min(size, T64_I(inode)->safe_size) :
+	    size;
+}
+
+/* Clear the blocks that the file has between pos and to on the volume. What the
+ * page cache has of them must be zeros. */
+static int t64_zero_blocks(struct inode *inode, loff_t pos, loff_t to)
+{
+	loff_t next;
+	int err;
+
+	for (; pos < to; pos = next) {
+		struct iomap iomap = {};
+
+		err = t64_iomap_begin(inode, pos, to - pos, 0, &iomap, NULL);
+		if (err)
+			return err;
+		next = min_t(loff_t, to, iomap.offset + iomap.length);
+		if (iomap.type != IOMAP_MAPPED)
+			continue;
+		err = blkdev_issue_zeroout(iomap.bdev,
+		    (iomap.addr + (pos - iomap.offset)) >> SECTOR_SHIFT,
+		    (next - pos) >> SECTOR_SHIFT, GFP_NOFS, 0);
+		if (err)
+			return err;
+		cond_resched();
+	}
+	return 0;
+}
+
+/*
+ * Make everything between the end of the file and to read as zeros, before the
+ * file grows over it. Its blocks behind the end can have anything in them. The
+ * page with the end in it can be in the page cache, with something stored behind
+ * the end with mmap, and is cleared there. It is behind safe_size or the end, so
+ * it goes to the volume before the new size.
+ * See advfs_clear_past_eof() for the others.
+ */
+static int t64_clear_past_eof(struct inode *inode, loff_t to)
+{
+	loff_t pos = i_size_read(inode);
+	loff_t next = round_up(pos, PAGE_SIZE);
+
+	if (pos < next && pos < to) {
+		int err = iomap_zero_range(inode, pos, min(next, to) - pos,
+		    NULL, T64_IOMAP, NULL, NULL);
+
+		if (err)
+			return err;
+	}
+	/* Until the size changes, writeback only writes the block with the end
+	 * and takes the page for clean, so the rest of its blocks too */
+	return t64_zero_blocks(inode, round_up(pos, i_blocksize(inode)),
+	    round_up(to, i_blocksize(inode)));
+}
+
+/* With the lookup that t64_writeback_range() has made */
+struct t64_writepage_ctx {
+	struct iomap_writepage_ctx wpc;
+	u32 cuts;
+};
 
 static ssize_t t64_writeback_range(struct iomap_writepage_ctx *wpc,
     struct folio *folio, u64 offset, unsigned int len, u64 end_pos)
 {
+	struct t64_writepage_ctx *ctx =
+	    container_of(wpc, struct t64_writepage_ctx, wpc);
 	const struct iomap *iomap = &wpc->iomap;
+	u32 cuts = READ_ONCE(T64_I(wpc->inode)->cuts);
 	int err;
 
+	/* The file can have been cut off here, and have other blocks now. Not
+	 * for this folio, which is locked. */
 	if (iomap->type != IOMAP_MAPPED || offset < iomap->offset ||
-	    offset >= iomap->offset + iomap->length) {
+	    offset >= iomap->offset + iomap->length || ctx->cuts != cuts) {
+		ctx->cuts = cuts;
 		wpc->iomap.flags = 0;
 		err = t64_iomap_begin(wpc->inode, offset, len, 0, &wpc->iomap,
 		    NULL);
@@ -96,13 +200,13 @@ static const struct iomap_writeback_ops t64_writeback_ops = {
 static int t64_writepages(struct address_space *mapping,
     struct writeback_control *wbc)
 {
-	struct iomap_writepage_ctx wpc = {
-		.inode = mapping->host,
-		.wbc   = wbc,
-		.ops   = &t64_writeback_ops,
+	struct t64_writepage_ctx ctx = {
+		.wpc.inode = mapping->host,
+		.wpc.wbc   = wbc,
+		.wpc.ops   = &t64_writeback_ops,
 	};
 
-	return iomap_writepages(&wpc);
+	return iomap_writepages(&ctx.wpc);
 }
 
 const struct address_space_operations t64_rw_aops = {
@@ -117,9 +221,10 @@ const struct address_space_operations t64_rw_aops = {
 	.error_remove_folio = generic_error_remove_folio,
 };
 
-static ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	loff_t size;
 	ssize_t ret;
 
 	if (!t64_can_overwrite(T64_I(inode)))
@@ -128,17 +233,21 @@ static ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	ret = generic_write_checks(iocb, from);
 	if (ret <= 0)
 		goto out;
-	/* No blocks for a longer file yet */
-	if (ret > i_size_read(inode) - iocb->ki_pos) {
+	size = i_size_read(inode);
+	if (ret > size - iocb->ki_pos && !t64_can_resize(T64_I(inode))) {
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
 	ret = file_remove_privs(iocb->ki_filp);
 	if (!ret)
 		ret = file_update_time(iocb->ki_filp);
+	if (!ret && iocb->ki_pos > size)
+		ret = t64_clear_past_eof(inode, iocb->ki_pos);
 	if (!ret)
 		ret = iomap_file_buffered_write(iocb, from, T64_IOMAP, NULL,
 		    NULL);
+	if (i_size_read(inode) != size)
+		mark_inode_dirty(inode);
 out:
 	inode_unlock(inode);
 	return ret > 0 ? generic_write_sync(iocb, ret) : ret;
@@ -209,7 +318,7 @@ const struct file_operations t64_rw_file_fops = {
 };
 
 /* The property list can have an ACL, which has a copy of the mode */
-static int t64_no_properties(struct inode *inode)
+int t64_no_properties(struct inode *inode)
 {
 	const struct t64_inode *ti = T64_I(inode);
 	struct t64_mcell *mc = kmalloc(sizeof(*mc), GFP_KERNEL);
@@ -225,76 +334,144 @@ static int t64_no_properties(struct inode *inode)
 	return PTR_ERR(rec) == -ENODATA ? 0 : PTR_ERR(rec);
 }
 
+/* A file gets another size. Called with the inode lock. */
+static int t64_set_size(struct inode *inode, loff_t size)
+{
+	struct address_space *mapping = inode->i_mapping;
+	int err;
+
+	if (!S_ISREG(inode->i_mode) || !t64_can_resize(T64_I(inode)))
+		return -EOPNOTSUPP;
+	if (size > i_size_read(inode)) {
+		err = t64_clear_past_eof(inode, size);
+		if (!err)
+			truncate_setsize(inode, size);
+	} else {
+		loff_t next = min(round_up(size, i_blocksize(inode)),
+		    i_size_read(inode));
+
+		/* The rest of the block with the end can be seen with mmap */
+		if (size < next) {
+			err = iomap_zero_range(inode, size, next - size, NULL,
+			    T64_IOMAP, NULL, NULL);
+			if (err)
+				return err;
+		}
+		/* No page behind the new end can be read from blocks that are
+		 * about to be another file's */
+		filemap_invalidate_lock(mapping);
+		truncate_setsize(inode, size);
+		err = t64_cut(inode, size);
+		filemap_invalidate_unlock(mapping);
+	}
+	mark_inode_dirty(inode);
+	return err;
+}
+
 int t64_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *attr)
 {
 	struct inode *inode = d_inode(dentry);
+	kuid_t uid = inode->i_uid;
+	kgid_t gid = inode->i_gid;
+	bool resize = false;
 	int err;
 
 	err = setattr_prepare(idmap, dentry, attr);
 	if (err)
 		return err;
-	if ((attr->ia_valid & ATTR_SIZE) &&
-	    attr->ia_size != i_size_read(inode))
-		return -EOPNOTSUPP;
-	/* The owner has the blocks in the quota files, which stay the same */
-	if (i_uid_needs_update(idmap, attr, inode) ||
-	    i_gid_needs_update(idmap, attr, inode))
-		return -EOPNOTSUPP;
 	if ((attr->ia_valid & ATTR_MODE) && attr->ia_mode != inode->i_mode) {
 		err = t64_no_properties(inode);
 		if (err)
 			return err;
 	}
+	if (attr->ia_valid & ATTR_SIZE) {
+		resize = attr->ia_size != i_size_read(inode);
+		/* Also without a change: there can be blocks behind the end */
+		if (resize || t64_can_resize(T64_I(inode)))
+			err = t64_set_size(inode, attr->ia_size);
+		if (err)
+			return err;
+	}
+	if (i_uid_needs_update(idmap, attr, inode))
+		uid = from_vfsuid(idmap, i_user_ns(inode), attr->ia_vfsuid);
+	if (i_gid_needs_update(idmap, attr, inode))
+		gid = from_vfsgid(idmap, i_user_ns(inode), attr->ia_vfsgid);
+	if (!uid_eq(uid, inode->i_uid) || !gid_eq(gid, inode->i_gid)) {
+		err = t64_chown(inode, uid, gid);
+		if (err)
+			return err;
+	}
 	setattr_copy(idmap, inode, attr);
+	if (resize && !(attr->ia_valid & (ATTR_MTIME | ATTR_CTIME)))
+		inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
 	mark_inode_dirty(inode);
 	return 0;
 }
 
-/* The stat data */
+/*
+ * The stat data. A crash after that must not show what was in new blocks before,
+ * so what the file has for them goes to the volume before the size does. See
+ * advfs_store_inode_free() for the loop.
+ */
 static int t64_store_inode(struct inode *inode)
 {
-	const struct t64_inode *ti = T64_I(inode);
-	const struct t64_mcell_at at = { .vd = ti->vd, .mcid = ti->mcid };
+	struct t64_inode *ti = T64_I(inode);
 	struct super_block *sb = inode->i_sb;
-	struct timespec64 ts;
 	struct t64_stat *st;
 	int err;
 
 	if (!T64_SB(sb)->jnl)
 		return -EROFS;
+	mutex_lock(&ti->map_lock);
+	while (S_ISREG(inode->i_mode) && i_size_read(inode) > ti->safe_size) {
+		loff_t from = ti->safe_size, size = i_size_read(inode);
+		u32 cuts = ti->size_cuts;
+
+		mutex_unlock(&ti->map_lock);
+		err = filemap_write_and_wait_range(inode->i_mapping, from,
+		    size - 1);
+		/* An error before that counts too, for as long as the inode is
+		 * in memory: the pages are clean, but not on the volume */
+		if (!err)
+			err = errseq_check(&inode->i_mapping->wb_err, 0);
+		if (err)
+			return err;
+		mutex_lock(&ti->map_lock);
+		if (cuts == ti->size_cuts) {
+			ti->safe_size = size;
+			break;
+		}
+	}
 	err = t64_txn_begin(sb, 1);
 	if (err)
-		return err;
-	st = t64_txn_rec(sb, false, at, T64_BMTR_FS_STAT, sizeof(*st));
+		goto out;
+	st = t64_txn_stat(inode);
 	if (IS_ERR(st)) {
 		t64_txn_abort(sb);
-		return PTR_ERR(st);
+		err = PTR_ERR(st);
+		goto out;
 	}
+	put_unaligned_le64(t64_disk_size(inode), &st->size);
 	st->mode = cpu_to_le32(inode->i_mode);
-	ts = inode_get_atime(inode);
-	st->atime = cpu_to_le32(ts.tv_sec);
-	st->uatime = cpu_to_le32(ts.tv_nsec);
-	ts = inode_get_mtime(inode);
-	st->mtime = cpu_to_le32(ts.tv_sec);
-	st->umtime = cpu_to_le32(ts.tv_nsec);
-	ts = inode_get_ctime(inode);
-	st->ctime = cpu_to_le32(ts.tv_sec);
-	st->uctime = cpu_to_le32(ts.tv_nsec);
+	t64_put_times(inode, st);
 	t64_txn_commit(sb);
-	return 0;
+out:
+	mutex_unlock(&ti->map_lock);
+	return err;
 }
 
 int t64_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
 	int err = t64_store_inode(inode);
 
-	if (err) {
+	/* Once more, so no error yet. Not if it is one of the data. */
+	if (err == -ENOMEM && !errseq_check(&inode->i_mapping->wb_err, 0)) {
+		mark_inode_dirty(inode);
+	} else if (err) {
 		/* See advfs_write_inode() */
 		__filemap_set_wb_err(inode->i_mapping, err);
 		errseq_set(&inode->i_sb->s_wb_err, err);
-		if (err == -ENOMEM)
-			mark_inode_dirty(inode);
 	}
 	return err;
 }
@@ -428,13 +605,16 @@ out:
  */
 int t64_check_data(struct super_block *sb, const struct t64_map *map)
 {
-	const struct t64_sb *ts = T64_SB(sb);
+	struct t64_sb *ts = T64_SB(sb);
+	int err = 0;
 	u32 i, k;
 
-	for (i = 0; i < map->stripes; i++) {
+	down_read(&ts->rsvd_sem);
+
+	for (i = 0; i < map->stripes && !err; i++) {
 		const struct t64_list *l = &map->stripe[i];
 
-		for (k = 0; k + 1 < l->count; k++) {
+		for (k = 0; k + 1 < l->count && !err; k++) {
 			u32 blk = l->e[k].blk, lo = 0, hi = ts->rsvd_count;
 			u64 end = blk + (u64)(l->e[k + 1].page - l->e[k].page) *
 			    T64_PG_BLKS;
@@ -452,10 +632,62 @@ int t64_check_data(struct super_block *sb, const struct t64_map *map)
 					lo = mid + 1;
 			}
 			if (lo < ts->rsvd_count && ts->rsvd[lo].blk < end)
-				return -EUCLEAN;
+				err = -EUCLEAN;
 		}
 	}
-	return 0;
+	up_read(&ts->rsvd_sem);
+	return err;
+}
+
+/* A reserved file has got more blocks */
+int t64_add_rsvd(struct super_block *sb, u32 blk, u32 pages, u32 cell)
+{
+	struct t64_sb *ts = T64_SB(sb);
+	struct t64_ext *all;
+	int err = -ENOMEM;
+	u32 i;
+
+	down_write(&ts->rsvd_sem);
+	all = kvrealloc(ts->rsvd, array_size(ts->rsvd_count + 1, sizeof(*all)),
+	    GFP_KERNEL);
+	if (all) {
+		ts->rsvd = all;
+		for (i = ts->rsvd_count++; i && all[i - 1].blk > blk; i--)
+			all[i] = all[i - 1];
+		all[i] = (struct t64_ext){ .blk = blk, .page = pages,
+		    .vd = cell };
+		err = 0;
+	}
+	up_write(&ts->rsvd_sem);
+	return err;
+}
+
+/* No other file may have the blocks of this one */
+int t64_reserve_map(struct super_block *sb, const struct t64_map *map)
+{
+	u32 i, k;
+	int err = 0;
+
+	for (i = 0; i < map->stripes && !err; i++) {
+		const struct t64_list *l = &map->stripe[i];
+
+		for (k = 0; k + 1 < l->count && !err; k++) {
+			struct t64_ext one[2] = { l->e[k],
+			    { .page = l->e[k + 1].page, .blk = T64_XTNT_TERM } };
+			struct t64_list list = { .e = one, .count = 2 };
+			const struct t64_map part = { .stripe = &list,
+			    .stripes = 1 };
+
+			if (!t64_has_blk(one[0].blk))
+				continue;
+			/* Also not twice in this one */
+			err = t64_check_data(sb, &part);
+			if (!err)
+				err = t64_add_rsvd(sb, one[0].blk, one[1].page -
+				    one[0].page, T64_NO_CELL);
+		}
+	}
+	return err;
 }
 
 static int t64_check_reserved(struct super_block *sb)
@@ -490,10 +722,12 @@ out:
 	ts->rsvd = all;
 	ts->rsvd_count = err ? 0 : count;
 	for (i = 0; i < ts->set_count && !err; i++) {
-		err = t64_check_data(sb, &ts->sets[i].frags.map);
+		err = t64_reserve_map(sb, &ts->sets[i].tagdir.map);
+		if (!err)
+			err = t64_reserve_map(sb, &ts->sets[i].frags.map);
 		if (err)
-			advfs_err(sb, "the frag file of %s has blocks of reserved files\n",
-			    ts->sets[i].name);
+			advfs_err(sb, "the tag directory or the frag file of %s has blocks of other files: %d\n",
+			    ts->sets[i].name, err);
 	}
 	return err;
 }
@@ -512,6 +746,8 @@ static const char *t64_why_not(struct super_block *sb,
 		return "it has more than one volume";
 	if (ts->norecovery)
 		return "the log was not replayed";
+	if (end->skipped)
+		return "the end of its log is damaged";
 	if (end->incomplete)
 		return "only Tru64 can undo the changes that were not finished";
 	if (ts->bad_sets)
@@ -520,6 +756,8 @@ static const char *t64_why_not(struct super_block *sb,
 		if (ts->sets[i].orig_tag)
 			return "it has a clone fileset";
 	}
+	if (vol->cluster != T64_PG_BLKS)
+		return "its bitmap does not count pages";
 	if (bdev_logical_block_size(vol->bdev) > T64_BLK)
 		return "the device cannot write blocks of 512 bytes";
 	if ((u64)vol->blk_cnt * T64_BLK > bdev_nr_bytes(vol->bdev))
@@ -538,6 +776,8 @@ int t64_start_writing(struct super_block *sb, const struct t64_log_end *end)
 		return -EROFS;
 	}
 	err = t64_check_reserved(sb);
+	if (!err)
+		err = t64_start_space(sb);
 	if (err)
 		return err;
 	/* The mount has read some blocks through it */
@@ -552,7 +792,10 @@ int t64_start_writing(struct super_block *sb, const struct t64_log_end *end)
 	}
 	/* All of that is in its place now */
 	T64_SB(sb)->replayed = false;
-	return 0;
+	err = t64_start_quota(sb);
+	if (err)
+		t64_stop_writing(sb);
+	return err;
 }
 
 /* The unmount. After an error the volume stays marked as mounted. */
@@ -562,6 +805,7 @@ void t64_stop_writing(struct super_block *sb)
 
 	if (!T64_SB(sb)->jnl)
 		return;
+	t64_stop_quota(sb);
 	if (write)
 		t64_set_state(sb, T64_VD_DISMOUNTED);
 	t64_jnl_stop(sb, write);

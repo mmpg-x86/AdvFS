@@ -48,6 +48,10 @@ enum { T64_PASS_FIND = 0, T64_PASS_META = 1, T64_PASS_DATA = ADVFS_T64_PASS_DATA
 
 struct t64_log {
 	struct super_block *sb;
+	bool clean;			/* the domain was unmounted */
+	bool doubt;			/* and the end can be missing */
+	bool is_short;			/* the last page has lost a record */
+	bool changes;			/* there is something to do again */
 	advfs_log_pg_t *pg;
 	u8 *state;			/* of each page, T64_LP_* */
 	u32 pages;
@@ -98,11 +102,12 @@ static bool t64_log_block_ok(advfs_log_pg_t *pg, u32 i)
 
 static const advfs_log_rec_hdr_t *t64_log_hdr(const advfs_log_pg_t *pg, u32 off)
 {
-	const advfs_log_rec_hdr_t *rh = (const void *)&pg->data[off];
+	const advfs_log_rec_hdr_t *rh;
 	u32 words;
 
 	if (off > T64_LOG_WORDS - T64_LOG_HDR_WORDS)
 		return NULL;
+	rh = (const void *)&pg->data[off];
 	words = ADVFS_R32(rh->wordCnt);
 	if (words <= T64_LOG_HDR_WORDS || words > T64_LOG_WORDS - off)
 		return NULL;
@@ -165,6 +170,7 @@ static u8 t64_log_fix_page(advfs_log_pg_t *pg)
 			return T64_LP_VALID | T64_LP_COMPLETE;
 	}
 	memset(&pg->data[prev], 0, sizeof(advfs_log_rec_addr_t));
+	pg->hdr.curLastRec = ADVFS_W16(prev);
 	return T64_LP_VALID;
 }
 
@@ -172,6 +178,12 @@ static u8 t64_log_fix_page(advfs_log_pg_t *pg)
 static bool t64_log_is_last(const advfs_log_rec_hdr_t *rh)
 {
 	return !ADVFS_R32(rh->nextRec.lsn.num);
+}
+
+/* The page has more behind the record that looks like its last one */
+static bool t64_log_is_short(const advfs_log_pg_t *pg, u32 off)
+{
+	return (s16)ADVFS_R16(pg->hdr.curLastRec) != (int)off;
 }
 
 /*
@@ -215,6 +227,8 @@ static int t64_log_read(struct t64_log *log, u32 *page, u32 *off)
 		} else if (*page == log->end) {
 			last = true;
 		} else {
+			if (t64_log_is_short(&log->pg[*page], *off))
+				return -EUCLEAN;
 			*page = (*page + 1) % log->pages;
 			*off = 0;
 		}
@@ -246,6 +260,7 @@ static int t64_log_start(struct t64_log *log, u32 page, u32 *start, u32 *off,
 			break;
 		at += ADVFS_R32(rh->wordCnt);
 	}
+	log->is_short |= t64_log_is_short(&log->pg[page], at);
 	/* The first part of a record always has all of this */
 	if (ADVFS_R32(rh->segment) & ~ADVFS_LOG_MORE_SEGS) {
 		u32 first = ADVFS_R16(rh->firstSeg.page);
@@ -302,11 +317,32 @@ static int t64_log_check_range(struct t64_log *log)
 	return rh && ADVFS_R32(rh->lsn.num) == first_lsn ? 0 : -EUCLEAN;
 }
 
-/* Pages can reach the disk in any order. So the log ends before the first one
- * that is missing. -ENODATA if there is nothing in it. */
+/* Was no record ever written to the page? Tru64 gives all pages of a new log a
+ * header and a trailer, and their number in the first word. */
+static bool t64_log_blank(const struct t64_log *log, u32 page)
+{
+	const advfs_log_pg_t *pg = &log->pg[page];
+
+	return !pg->hdr.thisPageLSN.num &&
+	    ADVFS_R32(pg->hdr.pgType) == ADVFS_PGT_FTXLOG &&
+	    ADVFS_R32(pg->trlr.pgType) == ADVFS_PGT_FTXLOG &&
+	    !memcmp(&pg->hdr.dmnId, &pg->trlr.dmnId, sizeof(pg->hdr.dmnId)) &&
+	    !memchr_inv(&pg->data[1], 0, sizeof(pg->data) - sizeof(pg->data[0]));
+}
+
+/*
+ * Pages can reach the disk in any order. So the log ends before the first one
+ * that is missing. -ENODATA if there is nothing in it.
+ *
+ * After an unmount all of them were there. If one is missing at the end then, it
+ * can have been damaged later. The changes before it are older than what the
+ * volumes have, so they must not be done again. The recovery of Tru64 does them.
+ * It can also be from a crash in front of the last mount, and then the log has
+ * all that was written to it.
+ */
 static int t64_log_find_end(struct t64_log *log)
 {
-	u32 i, lsn = 0, used = 0;
+	u32 i, lsn = 0, used = 0, newest;
 	int err;
 
 	log->end = U32_MAX;
@@ -322,17 +358,28 @@ static int t64_log_find_end(struct t64_log *log)
 	}
 	log->found->lsn = lsn;
 	/* Nothing has happened before the very first record is complete */
-	if (log->end == U32_MAX)
-		return used > 1 || (used && !log->pg[0].hdr.thisPageLSN.num) ?
-		    -EUCLEAN : -ENODATA;
+	if (log->end == U32_MAX) {
+		if (used > 1 || (used && !log->pg[0].hdr.thisPageLSN.num))
+			return -EUCLEAN;
+		return -ENODATA;
+	}
+	newest = log->end;
+	i = (newest + 1) % log->pages;
+	log->doubt = log->clean && !log->state[i] && !t64_log_blank(log, i);
 	/* The start of the recovery can be another one for another end */
 	for (i = 0; i < log->pages; i++) {
 		cond_resched();
 		if (fatal_signal_pending(current))
 			return -EINTR;
 		err = t64_log_check_range(log);
-		if (err <= 0)
+		if (err < 0)
 			return err;
+		if (err)
+			continue;
+		if (log->clean && (log->is_short || log->end != newest ||
+		    !(log->state[newest] & T64_LP_COMPLETE)))
+			log->doubt = true;
+		return 0;
 	}
 	return -EUCLEAN;
 }
@@ -599,6 +646,10 @@ static int t64_log_track(struct t64_log *log, u32 page, u32 off)
 	const advfs_t64_done_t *done = (const void *)log->rec;
 	u32 id = ADVFS_R32(done->id), i;
 
+	if (sizeof(*done) + (u64)ADVFS_R32(done->undo_bytes) +
+	    ADVFS_R32(done->root_done_bytes) + ADVFS_R32(done->op_redo_bytes) <
+	    log->bytes)
+		log->changes = true;
 	for (i = 0; i < log->incomplete && log->open[i].id != id; i++)
 		;
 	if (!done->level && !done->member) {
@@ -752,8 +803,9 @@ out:
 	return err;
 }
 
-/* The changes of the log are in memory then. @end is for t64_jnl_start(). */
-int t64_replay(struct super_block *sb, struct t64_log_end *end)
+/* The changes of the log are in memory then. @clean: the domain was unmounted.
+ * @end is for t64_jnl_start(). */
+int t64_replay(struct super_block *sb, bool clean, struct t64_log_end *end)
 {
 	struct t64_sb *ts = T64_SB(sb);
 	struct t64_log *log = kvzalloc(sizeof(*log), GFP_KERNEL);
@@ -763,6 +815,7 @@ int t64_replay(struct super_block *sb, struct t64_log_end *end)
 	if (!log)
 		return -ENOMEM;
 	log->sb = sb;
+	log->clean = clean;
 	log->found = end;
 	memset(end, 0, sizeof(*end));
 	xa_init(&log->undone);
@@ -781,13 +834,23 @@ int t64_replay(struct super_block *sb, struct t64_log_end *end)
 	if (!err)
 		err = t64_log_find_end(log);
 	if (err) {
-		if (err == -ENODATA)
-			err = 0;	/* nothing was ever written to it */
+		/* Nothing was ever written to it, or not all of the first page
+		 * before a crash */
+		if (err == -ENODATA) {
+			err = 0;
+			if (!t64_log_blank(log, 0))
+				advfs_warn(sb, "the first page of the log is not complete, so nothing is replayed\n");
+		}
 		goto out;
 	}
 	err = t64_log_pass(log, T64_PASS_FIND);
 	if (err)
 		goto out;
+	if (log->doubt && (log->changes || log->incomplete)) {
+		advfs_warn(sb, "the end of the log is damaged. The domain was unmounted, so what is left can be older than the files, and is not replayed.\n");
+		end->skipped = true;
+		goto out;
+	}
 
 	err = t64_log_remap_all(log);
 	if (!err && ts->version >= T64_RBMT_VERSION) {

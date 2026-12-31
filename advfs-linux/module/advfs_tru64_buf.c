@@ -173,19 +173,33 @@ void t64_buf_unpin(struct t64_buf *b)
 int t64_vol_write_pinned(struct t64_vol *vol)
 {
 	struct t64_buf *b;
-	unsigned long blk;
-	int err;
+	unsigned long blk = 0;
+	int err = 0;
 
-	xa_for_each(&vol->bufs, blk, b) {
-		if (!test_bit(T64_BUF_PINNED, &b->flags))
-			continue;
-		err = bdev_rw_virt(vol->bdev, b->blk, b->data, ADVFS_PGSZ,
-		    REQ_OP_WRITE | REQ_SYNC | REQ_META);
+	do {
+		/* Even testing the pin needs a live buffer. Take a reference
+		 * under the same lock as the shrinker's refcount_dec_if_one().
+		 * Drop the lock before I/O or taking the LRU lock in unpin.
+		 */
+		xa_lock(&vol->bufs);
+		b = xa_find(&vol->bufs, &blk, ULONG_MAX, XA_PRESENT);
+		if (b)
+			refcount_inc(&b->refs);
+		xa_unlock(&vol->bufs);
+		if (!b)
+			break;
+
+		if (test_bit(T64_BUF_PINNED, &b->flags)) {
+			err = bdev_rw_virt(vol->bdev, b->blk, b->data,
+			    ADVFS_PGSZ, REQ_OP_WRITE | REQ_SYNC | REQ_META);
+			if (!err)
+				t64_buf_unpin(b);
+		}
+		t64_buf_put(b);
 		if (err)
 			return err;
-		t64_buf_unpin(b);
 		cond_resched();
-	}
+	} while (++blk);
 	return 0;
 }
 

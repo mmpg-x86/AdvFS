@@ -24,6 +24,8 @@ advfs-y += advfs_tru64.o
 advfs-y += advfs_tru64_buf.o
 advfs-y += advfs_tru64_jnl.o
 advfs-y += advfs_tru64_log.o
+advfs-y += advfs_tru64_name.o
+advfs-y += advfs_tru64_space.o
 advfs-y += advfs_tru64_write.o
 
 # KUnit tests, which run when the module is loaded. For a kernel with

@@ -256,8 +256,10 @@ The [common proofs](#how-it-is-proven-2) apply.
 - `fsck_advfs -S` copies files out. Other modes of `fsck_advfs` refuse the
   volume. So does `advfs-replay`. Of the commands of `advfsdb`, only `metadump`
   takes it.
-- `advfs-migrate` copies the files to a new volume. It cannot replay the Tru64
-  log.
+- `advfs-migrate` copies the files to a new volume.
+- `fsck_advfs -S` and `advfs-migrate` apply the Tru64 log in memory, and do not
+  change the disk. `advfsdb metadump` copies what is on the disk, and says if
+  the log has more.
 - mkfs does not make this layout.
 - The module read the public Tru64 5.1B test domains, and the recorded checksums
   matched. `fsck_advfs -S` read them too. These runs are not part of the
@@ -302,7 +304,8 @@ As for [version 3](#version-3), with these differences:
 
 - Tru64 can leave changes in the log after a clean unmount too. The module
   replays the log for every version 4 volume, unless mounted with `norecovery`.
-- `advfs-migrate` therefore copies a version 4 volume only with `-i`.
+  `fsck_advfs -S` and `advfs-migrate` do so too, but not if the domain was
+  unmounted and the end of its log is damaged.
 - `mkfs_advfs -T` makes this layout: one volume, one fileset, and a log of at
   least 512 pages. It is not the default. See
   [mkfs_advfs.md](../20_tools/mkfs_advfs.md#volumes-in-the-layout-of-tru64-unix).
@@ -310,13 +313,18 @@ As for [version 3](#version-3), with these differences:
   overwrites blocks that a file already has, and changes its times and mode. It
   does not let files grow, fill holes, create or remove files, or change the
   owner or the group.
+- On the branch `kernel/tru64-space`, in review and not on main, it also lets
+  files grow and shrink, fills holes and changes owner and group. See
+  [tru64_write_steps.md](tru64_write_steps.md).
+- On the branch `kernel/tru64-create`, not on main, it also makes files,
+  directories, links, symbolic links and device nodes. It does not remove or
+  rename files.
 - It refuses to write, with a message, among others: several volumes, clones,
   damaged filesets, a log with changes that only Tru64 can finish, and devices
   that cannot write blocks of 512 bytes. All real Tru64 test volumes are
   refused for writing at the moment.
-- **Known problem:** `t64_vol_write_pinned()` looks at a buffer without holding
-  a reference, and the shrinker could free it at that moment. This can only
-  happen with `tru64_write`. It is the first thing to fix.
+- During replay writeback the module holds a reference to each buffer it
+  inspects. A failed write leaves the replay pin in place.
 
 ### Limits of the layout
 
