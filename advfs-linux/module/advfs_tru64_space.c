@@ -200,6 +200,22 @@ void t64_runs_done(struct list_head *runs, bool give)
 	}
 }
 
+/* Buffers for pages that were metadata, with the locks of the log. Most files
+ * have none. */
+void t64_runs_forget(struct t64_jnl *j, const struct list_head *runs)
+{
+	const struct t64_run *r;
+	struct t64_buf *b;
+
+	list_for_each_entry(r, runs, list) {
+		u32 blk = r->start * T64_PG_BLKS;
+		u32 last = blk + r->count * T64_PG_BLKS - 1;
+
+		while ((b = t64_buf_next(r->vol, &blk, last)))
+			t64_jnl_forget(j, b);
+	}
+}
+
 /* The current transaction frees these pages */
 static int t64_txn_free(struct super_block *sb, struct t64_vol *vol, u32 start,
     u32 count)
@@ -347,7 +363,7 @@ static struct t64_bmt_page_hdr *t64_txn_bmt_page(struct super_block *sb,
 	return h;
 }
 
-static struct t64_mcell *t64_txn_mcell(struct super_block *sb, bool rsvd,
+struct t64_mcell *t64_txn_mcell(struct super_block *sb, bool rsvd,
     const struct t64_mcell_at *at)
 {
 	struct t64_bmt_page_hdr *h;
@@ -463,7 +479,7 @@ struct t64_mcell *t64_new_mcell(struct super_block *sb, bool rsvd, u32 vd,
 	return mc;
 }
 
-static int t64_free_mcell(struct super_block *sb, const struct t64_mcell_at *at)
+int t64_free_mcell(struct super_block *sb, const struct t64_mcell_at *at)
 {
 	u32 page = at->mcid >> 5, head;
 	struct t64_bmt_page_hdr *h;
@@ -1095,6 +1111,67 @@ damaged:
 	advfs_corrupt(sb, "the free tags of %s are damaged in page %u\n",
 	    set->name, page);
 	return ERR_PTR(-EUCLEAN);
+}
+
+/* The entry of a tag in its page, NULL if the sequence number is not @seq */
+static struct t64_tagmap *t64_tagmap_at(struct t64_tagdir_hdr *h, u32 tag,
+    u32 seq)
+{
+	struct t64_tagmap *map = (struct t64_tagmap *)(h + 1) + tag % T64_TAGS_PG;
+
+	return le16_to_cpu(map->seq) == seq ? map : NULL;
+}
+
+/* A file with this tag is deleted. It keeps the tag as long as it is open. */
+int t64_txn_unuse_tag(struct super_block *sb, const struct t64_set *set,
+    u32 tag, u32 seq)
+{
+	struct t64_tagdir_hdr *h = t64_txn_tag_page(sb, set, tag / T64_TAGS_PG);
+	struct t64_tagmap *map;
+
+	if (IS_ERR(h))
+		return PTR_ERR(h);
+	map = t64_tagmap_at(h, tag, seq);
+	if (!map || !(seq & T64_TD_IN_USE))
+		return -EUCLEAN;
+	map->seq = cpu_to_le16(seq & ~T64_TD_IN_USE);
+	return 0;
+}
+
+/* The next file can have this tag, with another sequence number. Changes two
+ * pages. */
+int t64_txn_free_tag(struct super_block *sb, const struct t64_set *set, u32 tag,
+    u32 seq)
+{
+	const u32 page = tag / T64_TAGS_PG;
+	struct t64_tagdir_hdr *h = t64_txn_tag_page(sb, set, page), *first;
+	struct t64_tagmap *map;
+	__le32 *head;
+
+	if (IS_ERR(h))
+		return PTR_ERR(h);
+	seq &= ~T64_TD_IN_USE;
+	map = t64_tagmap_at(h, tag, seq);
+	if (!map || !h->alloc_maps)
+		return -EUCLEAN;
+	le16_add_cpu(&h->alloc_maps, -1);
+	map->seq = cpu_to_le16(++seq);
+	if (seq >= T64_TD_DEAD) {
+		le16_add_cpu(&h->dead_maps, 1);
+		return 0;
+	}
+	map->mcid = cpu_to_le32(le16_to_cpu(h->next_free_map));
+	if (!h->next_free_map) {
+		/* The page had none, so it is not in the list */
+		first = t64_txn_tag_page(sb, set, 0);
+		if (IS_ERR(first))
+			return PTR_ERR(first);
+		head = (void *)(first + 1);
+		h->next_free = *head;
+		*head = cpu_to_le32(page + 1);
+	}
+	h->next_free_map = cpu_to_le16(tag % T64_TAGS_PG + 1);
+	return 0;
 }
 
 /* A page with only free tags, the last one in the list */
@@ -1912,7 +1989,8 @@ int t64_cut(struct inode *inode, loff_t size)
 	advfs_uw_cut(inode, &ti->uw, size);
 	ti->size_cuts++;
 	l = ti->file.map.stripe;
-	done = !ti->file.map.pages || l->e[l->count - 1].page <= first;
+	done = !ti->file.map.stripes || l->count < 2 ||
+	    l->e[l->count - 1].page <= first;
 	if (!done) {
 		all = t64_xrec_all(inode->i_sb, &at, &i);
 		err = PTR_ERR_OR_ZERO(all);
