@@ -116,14 +116,15 @@ static int t64_zero_blocks(struct inode *inode, loff_t pos, loff_t to)
 /*
  * Make everything between the end of the file and to read as zeros, before the
  * file grows over it. Its blocks behind the end can have anything in them. The
- * block with the end in it can be in the page cache, and is cleared there. It is
- * behind safe_size or the end, so it goes to the volume before the new size.
+ * page with the end in it can be in the page cache, with something stored behind
+ * the end with mmap, and is cleared there. It is behind safe_size or the end, so
+ * it goes to the volume before the new size.
  * See advfs_clear_past_eof() for the others.
  */
 static int t64_clear_past_eof(struct inode *inode, loff_t to)
 {
 	loff_t pos = i_size_read(inode);
-	loff_t next = round_up(pos, i_blocksize(inode));
+	loff_t next = round_up(pos, PAGE_SIZE);
 
 	if (pos < next && pos < to) {
 		int err = iomap_zero_range(inode, pos, min(next, to) - pos,
@@ -132,7 +133,10 @@ static int t64_clear_past_eof(struct inode *inode, loff_t to)
 		if (err)
 			return err;
 	}
-	return t64_zero_blocks(inode, next, round_up(to, i_blocksize(inode)));
+	/* Until the size changes, writeback only writes the block with the end
+	 * and takes the page for clean, so the rest of its blocks too */
+	return t64_zero_blocks(inode, round_up(pos, i_blocksize(inode)),
+	    round_up(to, i_blocksize(inode)));
 }
 
 /* With the lookup that t64_writeback_range() has made */
