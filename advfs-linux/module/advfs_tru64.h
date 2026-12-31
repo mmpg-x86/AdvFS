@@ -316,9 +316,10 @@ struct t64_set {
 	u32 orig_tag;
 	u32 root_tag, root_seq;
 	u32 tags_tag;			/* the directory .tags */
-	u32 frag_tag;
+	u32 frag_tag, frag_seq;
 	u32 tag_pages;			/* that are initialized */
 	struct t64_mcell_at tagdir_at;	/* its primary mcell */
+	struct t64_mcell_at attr_at;	/* the one with the t64_bfs_attr */
 	__le32 clone_cnt;		/* new files get it */
 	u32 quota_tag[T64_QUOTAS];
 	u32 quota_seq[T64_QUOTAS];
@@ -571,6 +572,21 @@ int t64_sync_fs(struct super_block *sb, int wait);
 int t64_freeze_fs(struct super_block *sb);
 int t64_start_writing(struct super_block *sb, const struct t64_log_end *end);
 void t64_stop_writing(struct super_block *sb);
+
+/* advfs_tru64_frag.c */
+#define T64_FRAG_CHANGES	8	/* pages that t64_txn_free_frag() changes */
+int t64_txn_free_frag(struct inode *inode);
+void t64_frag_gone(struct inode *inode);
+int t64_copy_frag(struct inode *inode, struct t64_vol *vol, u32 blk);
+int t64_drop_frag(struct inode *inode);
+int t64_move_frag(struct inode *inode, loff_t end);
+
+/* KB in the frag of a file. If this is 0, the file has a page for them already. */
+static inline u32 t64_frag_size(const struct t64_inode *ti)
+{
+	/* With t64_frag_gone() */
+	return smp_load_acquire(&ti->frag_kb);
+}
 
 /* advfs_tru64_name.c */
 void t64_init_dir_page(void *page);

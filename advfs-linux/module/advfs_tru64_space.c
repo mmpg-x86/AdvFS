@@ -1649,6 +1649,8 @@ static int t64_add_blocks(struct inode *inode, u32 page, u32 count, u32 start)
 	loff_t size = i_size_read(inode);
 	struct t64_vol *vol = t64_vol(sb, 1);
 	struct t64_list new = {};
+	/* The frag of the file is in them now */
+	bool frag = ti->frag_kb && page == ti->frag_page;
 	/* These get the size together with the blocks */
 	bool whole = t64_is_quota(ti) || S_ISDIR(inode->i_mode);
 	int err;
@@ -1657,7 +1659,8 @@ static int t64_add_blocks(struct inode *inode, u32 page, u32 count, u32 start)
 	    &new);
 	if (err)
 		return err;
-	err = t64_txn_begin_cells(sb, FILL_CHANGES, 1);
+	err = t64_txn_begin_cells(sb, FILL_CHANGES +
+	    (frag ? T64_FRAG_CHANGES : 0), 1);
 	if (err)
 		goto out;
 	err = t64_sbm_change(sb, vol, start, count, true);
@@ -1684,6 +1687,8 @@ static int t64_add_blocks(struct inode *inode, u32 page, u32 count, u32 start)
 		else
 			put_unaligned_le64(size, &st->size);
 	}
+	if (!err && frag)
+		err = t64_txn_free_frag(inode);
 	if (!err && t64_is_quota(ti))
 		err = t64_add_rsvd(sb, start * T64_PG_BLKS, count, T64_NO_CELL);
 	if (err) {
@@ -1694,6 +1699,8 @@ static int t64_add_blocks(struct inode *inode, u32 page, u32 count, u32 start)
 	t64_map_swap(&ti->file.map, &new, count);
 	up_write(&ti->map_sem);
 	inode_add_bytes(inode, (loff_t)count * ADVFS_PGSZ);
+	if (frag)
+		t64_frag_gone(inode);
 	if (whole) {
 		ti->uw.safe_size = size;
 		ti->stored_size = size;
@@ -1724,6 +1731,11 @@ static int t64_fill_locked(struct inode *inode, u32 page, u32 want, loff_t from)
 		return 0;
 	if (ti->file.map.striped)
 		return -EOPNOTSUPP;
+	if (ti->frag_kb && page != ti->frag_page) {
+		if (page > ti->frag_page)
+			return -EUCLEAN;
+		count = min(count, ti->frag_page - page);
+	}
 	want = min3(want, count, MAX_FILL);
 	goal = READ_ONCE(vol->cursor);
 	if (page && t64_lookup_block(ti, page - 1, &vd, &blk, &count))
@@ -1744,7 +1756,9 @@ static int t64_fill_locked(struct inode *inode, u32 page, u32 want, loff_t from)
 	seen = max3(i_size_read(inode), from, ti->stored_size);
 	if (t64_is_quota(ti) || S_ISDIR(inode->i_mode))
 		seen = LLONG_MAX;
-	if (seen > pos)
+	if (ti->frag_kb && page == ti->frag_page)
+		err = t64_copy_frag(inode, vol, start * T64_PG_BLKS);
+	else if (seen > pos)
 		err = blkdev_issue_zeroout(vol->bdev,
 		    (sector_t)start * T64_PG_BLKS, min_t(u64, n,
 		    DIV_ROUND_UP_ULL(seen - pos, ADVFS_PGSZ)) * T64_PG_BLKS,
@@ -1988,10 +2002,12 @@ int t64_cut(struct inode *inode, loff_t size)
 	nofs = memalloc_nofs_save();
 	advfs_uw_cut(inode, &ti->uw, size);
 	ti->size_cuts++;
+	if (ti->frag_kb && first <= ti->frag_page)
+		err = t64_drop_frag(inode);
 	l = ti->file.map.stripe;
 	done = !ti->file.map.stripes || l->count < 2 ||
 	    l->e[l->count - 1].page <= first;
-	if (!done) {
+	if (!done && !err) {
 		all = t64_xrec_all(inode->i_sb, &at, &i);
 		err = PTR_ERR_OR_ZERO(all);
 		i--;

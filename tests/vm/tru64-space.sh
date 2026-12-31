@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Files on Tru64 volumes that grow, get shorter, have holes and get other
 # owners, also with crashes and on a full volume. With "names" in the name of the
-# test: new files, directories, links and others. For scripts/qemu-xfstests.sh,
+# test: new files, directories, links and others. With "frags": files whose end is
+# in the frag file. For scripts/qemu-xfstests.sh,
 # with the images of tru64-images.sh:
 #   ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
 #       tests/vm/tru64-space.sh
@@ -70,6 +71,7 @@ def umount():
 def judge(img, what, crashed=False, hp=True, deleted=False, torn=False):
     """@crashed: a truncate can have been in the middle. @deleted: the end of a file too.
     @torn: a page of the log is damaged, with newer ones behind it"""
+    deleted = deleted or crashed and frags
     path = '/tmp/judge/vol.img'
     shutil.rmtree('/tmp/judge', ignore_errors=True)
     os.makedirs('/tmp/judge/fdmns/domain')
@@ -105,11 +107,12 @@ def judge(img, what, crashed=False, hp=True, deleted=False, torn=False):
         found = [l for l in log.splitlines() if l.strip() and not any(x in l for x in (
             '| INFO |', '| SUMMARY |', 'the log is marked as empty', 'rootTagVolume via'))]
         if deleted and 'deferred delete list' in log:
-            # It frees them too, with their tags and blocks, and that is all it may do
+            # It frees them too, with their tags, blocks and frags, and that is all it may do
             found = [l for l in found if not re.search(
                 "deferred delete list|to the free mcell list|to free list|numAllocTmaps|SBM page \\d+ fixed|"
                 "Mismatch in SBM (XOR|data)|Corrected the SBM|incorrectly marked used|Modifying fileset \\S+ tag page \\d+'s (header|records)|"
-                "Corrected fileset \\S+ tag file", l)]
+                "Corrected fileset \\S+ (tag|frag) file|frag group \\d+'s free frag list|Added group \\d+ to \\d+K frag free|"
+                "nextFreeGrp from|lastFreeGrp from", l)]
         if found or r.returncode or '| Completed' not in log:
             fail('%s: fixfdmn: %d %s' % (what, r.returncode, '\n'.join(found)[-600:] or r.stdout[-300:]))
 
@@ -135,6 +138,7 @@ class File:
         self.old = bytes(self.data)
         st = os.stat(path)
         self.owner = st.st_uid, st.st_gid
+        self.replaced = False               # was not there for a moment
 
     def op(self, rnd, full=False):
         kind = rnd.choice(('write', 'write', 'append', 'behind', 'truncate', 'truncate', 'sparse', 'mmap', 'chown',
@@ -210,6 +214,8 @@ class File:
 
     def check_crash(self, what):
         """Only what was written to this file, and zeros"""
+        if self.replaced and not os.path.exists(self.path):
+            return
         with open(self.path, 'rb') as f:
             have = f.read()
         own = hashlib.md5(self.path.encode()).digest()[:12]
@@ -223,8 +229,112 @@ class File:
                     fail('%s: %s has something else at %d: %s' % (what, self.path, i, c.hex()))
                     return
 
+class FragFile(File):
+    """Its end is in the frag file, until the first change that needs a page"""
+    def op(self, rnd, full=False):
+        size = len(self.data)
+        st = os.stat(self.path)
+        if not st.st_blocks % 16:
+            return super().op(rnd, full)
+        start = size // PG * PG
+        kind = rnd.choice(('write', 'write', 'before', 'append', 'append', 'behind', 'grow', 'shrink', 'page', 'less',
+                           'empty', 'mmap', 'chown', 'unlink', 'unlink', 'unlink in use', 'same', 'check'))
+        fd = os.open(self.path, os.O_RDWR)
+        moved = True
+        try:
+            if kind == 'write':
+                off = rnd.randrange(start, size)
+                self.write(fd, rnd, off, rnd.randrange(1, size - off + 1))
+            elif kind == 'before' and start:
+                off = rnd.randrange(start)
+                self.write(fd, rnd, off, rnd.randrange(1, start - off + 1))
+                moved = False
+            elif kind == 'append':
+                self.write(fd, rnd, size, rnd.choice((1, 1024, rnd.randrange(1, 40000))))
+            elif kind == 'behind':
+                self.write(fd, rnd, size + rnd.randrange(1, 40000), rnd.randrange(1, 9000))
+            elif kind == 'grow':
+                self.cut(fd, size + rnd.choice((1, 1023, PG, rnd.randrange(1, 40000))))
+            elif kind == 'shrink' and size > start + 1:
+                self.cut(fd, rnd.randrange(start + 1, size))
+            elif kind == 'page':
+                self.cut(fd, start)
+            elif kind == 'less' and start:
+                self.cut(fd, rnd.randrange(start))
+            elif kind == 'empty':
+                self.cut(fd, 0)
+            elif kind == 'mmap':
+                m = mmap.mmap(fd, size)
+                off = rnd.randrange(start, size)
+                new = pattern(rnd, self.path, off, rnd.randrange(1, size - off + 1))
+                pid = os.fork() if full else 0      # it needs a page, and gets SIGBUS if there is none
+                if not pid:
+                    m[off:off + len(new)] = self.data[off:off + len(new)] = new
+                    if full:
+                        os._exit(0)
+                elif os.waitpid(pid, 0)[1]:
+                    self.write(fd, rnd, off, len(new))
+                    fail('%s: a write works, and mmap does not' % self.path)
+                else:
+                    self.data[off:off + len(new)] = new
+                m.close()
+            elif kind.startswith('unlink'):
+                try:
+                    os.unlink(self.path)
+                except OSError as e:
+                    if e.errno != errno.EOPNOTSUPP:
+                        raise
+                    return 'refused'        # the directory has an index
+                if kind == 'unlink in use':
+                    if rnd.randrange(2):
+                        try:
+                            self.write(fd, rnd, size, 3000)
+                        except OSError as e:
+                            if e.errno != errno.ENOSPC or not full:
+                                raise
+                            self.data = bytearray(os.pread(fd, size + 3000, 0))
+                    if rnd.randrange(2):
+                        os.fsync(fd)
+                    if os.pread(fd, len(self.data) + 1, 0) != self.data:
+                        fail('%s: other data after unlink' % self.path)
+                self.replaced = True
+                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+                self.data = bytearray()
+                st = os.stat(self.path)
+                self.owner = st.st_uid, st.st_gid
+            else:
+                moved = False
+                if kind == 'chown':
+                    self.owner = rnd.choice((0, 3, 1000, 70000)), rnd.choice((0, 15, 1000, 170))
+                    os.fchown(fd, *self.owner)
+                elif kind == 'same':
+                    self.cut(fd, size)
+        finally:
+            os.close(fd)
+        if rnd.randrange(3) == 0:
+            self.check(kind)
+        if bool(os.stat(self.path).st_blocks % 16) == moved:
+            fail('%s: %s of %d bytes, blocks %d, before %d' % (kind, self.path, size, os.stat(self.path).st_blocks,
+                                                               st.st_blocks))
+        return kind
+
 def files():
     out = []
+    if frags:
+        for d, dirs, names in os.walk(M):
+            dirs.sort()
+            for n in sorted(names):
+                p = os.path.join(d, n)
+                if n.startswith('quota.') or os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                st = os.stat(p)             # with one name, as the others would change too
+                if st.st_size <= MAX and st.st_blocks % 16 and st.st_nlink == 1:
+                    out.append(p)
+        n = 40 if crash else 200
+        out = [FragFile(p) for p in out[::max(len(out) // n, 1)][:n]]
+        if len(out) < 10:
+            sys.exit('FAIL: %d files with a frag' % len(out))
+        return out
     for d, dirs, names in os.walk(M):
         for n in sorted(names):
             p = os.path.join(d, n)
@@ -383,6 +493,106 @@ def together(rnd, name, old, opts, seconds):
             fail(name + ': together')
     umount()
     judge(get(len(old)), name + ' together')
+
+def no_frags(rnd, name, old, opts):
+    """All of them are given back"""
+    put(old)
+    if not mount(opts):
+        return
+    n = refused = 0
+    for d, dirs, names in os.walk(M):
+        for x in names:
+            p = os.path.join(d, x)
+            if x.startswith('quota.') or os.path.islink(p) or not os.path.isfile(p) or not os.stat(p).st_blocks % 16:
+                continue
+            n += 1
+            try:
+                rnd.choice((os.unlink, lambda p: os.truncate(p, 0), lambda p: os.truncate(p, os.path.getsize(p) + 1)))(p)
+            except OSError as e:
+                if e.errno != errno.EOPNOTSUPP:
+                    raise
+                refused += 1
+                os.truncate(p, 0)
+    umount()
+    img = get(len(old))
+    judge(img, name + ' without frags')
+    keep(img, name + '-no-frags')
+    print('%s: %d frags given back, %d files could not be deleted' % (name, n, refused), flush=True)
+
+def deleted_frags(rnd, name, old, opts):
+    """Files without a name have theirs until the end, also after a crash"""
+    put(old)
+    if not mount(opts):
+        return
+    pool = files()
+    rnd.shuffle(pool)
+    fds = []
+    for f in pool:
+        if len(fds) == 5:
+            break
+        fd = os.open(f.path, os.O_RDONLY)
+        try:
+            os.unlink(f.path)
+            fds.append(fd)
+        except OSError as e:
+            if e.errno != errno.EOPNOTSUPP:
+                raise
+            os.close(fd)
+    run('sync')
+    crash = get(len(old))
+    for fd in fds:
+        os.close(fd)
+    umount()
+    judge(get(len(old)), name + ' deleted files with frags')
+    img = hp_recovery(crash, name) if os.access('/images/recover', os.X_OK) else None
+    if img:
+        judge(img, name + ' deleted files with frags, recovery of HP', deleted=True)
+    put(crash)
+    if mount(opts):
+        umount()
+        judge(get(len(old)), name + ' deleted files with frags, after a crash')
+    print('%s: %d deleted files with frags' % (name, len(fds)), flush=True)
+
+def full_frags(rnd, name, old, opts):
+    """There is no page for a frag, so the file stays as it is"""
+    put(old)
+    if not mount(opts):
+        return
+    pool = files()
+    big = M + '/ballast'
+    try:
+        with open(big, 'wb', buffering=0) as fd:
+            while True:
+                fd.write(bytes(PG))
+    except OSError as e:
+        if e.errno != errno.ENOSPC:
+            raise
+    for f in pool[2:]:
+        size = len(f.data)
+        if size < PG:
+            with open(f.path, 'r+b', buffering=0) as fd:
+                calls = [lambda: fd.write(b'x' * size), lambda: os.pwrite(fd.fileno(), b'x', size),
+                         lambda: os.truncate(f.path, size + 1)]
+                if size > 1:                # an empty file needs no page
+                    calls.append(lambda: os.truncate(f.path, size - 1))
+                for call in calls:
+                    try:
+                        call()
+                        fail('%s: %s has a page, but none was free' % (name, f.path))
+                    except OSError as e:
+                        if e.errno != errno.ENOSPC:
+                            raise
+        f.check(name + ' full')
+        if rnd.randrange(3) == 0:           # needs no page
+            os.truncate(f.path, size // PG * PG)
+            del f.data[size // PG * PG:]
+            f.check(name + ' full and cut')
+    os.unlink(big)
+    for f in pool:
+        f.op(rnd)
+        f.check(name + ' not full any more')
+    umount()
+    judge(get(len(old)), name + ' was full')
 
 def grow_bmt(rnd, name, old, opts):
     put(old)
@@ -1269,6 +1479,44 @@ def mcell_of(img, tag):
                     rec += (size + 3) // 4 * 4
     raise ValueError('no file %d' % tag)
 
+def few_links(name, old, opts):
+    """A directory with a link count that is too small, which is only made up here, does not lose a subdirectory"""
+    put(old)
+    if not mount(opts):
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    few, other = M + '/new-few', M + '/new-other'
+    for d in few, few + '/one', few + '/two', other, other + '/three':
+        os.mkdir(d)
+    open(other + '/file', 'w').close()
+    tag = os.stat(few).st_ino
+    umount()
+    img = bytearray(get(len(old)))
+    page, cell, xtnts = mcell_of(img, tag)
+    rec = cell + 24
+    while struct.unpack_from('<HB', img, rec)[1] != 255:        # the stat data
+        rec += (struct.unpack_from('<H', img, rec)[0] + 3) // 4 * 4
+    if struct.unpack_from('<I', img, rec + 4 + 76)[0] != 4:
+        sys.exit('FAIL: no link count')
+    for links in 0, 1, 2:
+        struct.pack_into('<I', img, rec + 4 + 76, links)
+        put(bytes(img))
+        if not mount(opts):
+            return
+        for what, a, b, flag in (('out of it', few + '/one', other + '/one', 0),
+                                 ('inside', few + '/one', few + '/two', 0),
+                                 ('over one in it', other + '/three', few + '/two', 0),
+                                 ('exchanged', few + '/one', other + '/file', 2),
+                                 ('exchanged, other way', other + '/file', few + '/one', 2)):
+            got = ctypes.get_errno() if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), flag) else 0
+            if got != errno.EUCLEAN:
+                fail('%s: rename %s with %d links: %s' % (name, what, links, os.strerror(got)))
+        if sorted(os.listdir(few)) != ['one', 'two'] or os.stat(few).st_nlink != links:
+            fail('%s: a directory with %d links has changed' % (name, links))
+        # It can still get one
+        os.rename(other + '/three', few + '/three')
+        umount()
+
 def tags_stay(name, old, opts):
     """Nothing but a lookup is allowed in .tags, and it cannot be removed"""
     put(old)
@@ -1886,7 +2134,8 @@ rnd = random.Random(seed)
 me = open('/out/test').read()
 crash = 'crash' in me
 names = 'names' in me
-cases = ['v4-basic', 'v4-extents', 'v4-sparse']
+frags = 'frags' in me
+cases = ['v4-frags', 'v4-dirs', 'v4-tags'] if frags else ['v4-basic', 'v4-extents', 'v4-sparse']
 for name in [c for c in cases if c in me] or cases:
     old = used_up(open('/images/%s.img' % name, 'rb').read())
     opts = 'tru64_write,fileset=' + name[3:]
@@ -1902,10 +2151,17 @@ for name in [c for c in cases if c in me] or cases:
             names_together(rnd, name, old, opts, 12)
             names_full(rnd, name, old, opts)
             remove_all(name, old, opts)
+            few_links(name, old, opts)
             tags_stay(name, old, opts)
             empty_records(name, old, opts)
             record_behind(name, old, opts)
             unlink_mapped(name, old, opts)
+    elif frags and not crash:
+        histories(rnd, name, old, opts, 400)
+        together(rnd, name, old, opts, 12)
+        no_frags(rnd, name, old, opts)
+        deleted_frags(rnd, name, old, opts)
+        full_frags(rnd, name, old, opts)
     elif not crash:
         histories(rnd, name, old, opts, 250)
         grow_bmt(rnd, name, old, opts)

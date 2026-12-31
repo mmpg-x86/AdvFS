@@ -106,8 +106,8 @@ int t64_can_delete(struct inode *inode)
 	/* A part of a page could have more names */
 	if (S_ISDIR(inode->i_mode) && i_size_read(inode) % ADVFS_PGSZ)
 		return -EUCLEAN;
-	/* A frag cannot be given back yet, nor the index of a directory */
-	if (ti->file.map.stripes > 1 || ti->file.map.striped || ti->frag_kb ||
+	/* The index of a directory cannot be freed yet */
+	if (ti->file.map.stripes > 1 || ti->file.map.striped ||
 	    ti->indexed || ti->vd != 1 || t64_is_quota(ti))
 		return -EOPNOTSUPP;
 	/* Its place on the list of deleted files is in that record, so the
