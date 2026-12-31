@@ -88,6 +88,7 @@ save() { # format, image: the scratch device is behind the test device
 }
 
 main() {
+	local f
 	[ "$1" != soak ] || resume
 	while :; do
 		reload
@@ -95,9 +96,9 @@ main() {
 		n=$(counter "$MACHINE-round")
 		case $1 in
 		cuts)
-			cuts v4 $G
-			cuts v5 $G
-			[ $((n % 3)) != 2 ] || HOURS=1 cuts v4 mainline-advfs-gcc-kcsan ;;
+			# CUTS in ct.conf can be only one of them, for a long count with one build
+			for f in ${CUTS:-v4 v5}; do cuts "$f" $G; done
+			[ -n "${CUTS:-}" ] || [ $((n % 3)) != 2 ] || HOURS=1 cuts v4 mainline-advfs-gcc-kcsan ;;
 		soak)
 			for _ in 1 2 3 4; do soak v4 3 200G; done
 			for _ in 1 2 3 4; do soak v5 2 40G; done ;;

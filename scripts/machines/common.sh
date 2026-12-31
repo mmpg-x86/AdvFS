@@ -275,7 +275,7 @@ run() {
 	cmd="cd $T/$tree; ADVFS_FORMAT='${ADVFS_FORMAT:-}' ADVFS_TOOLS_DIR=$td XFSTESTS_DIR=$XFSTESTS_DIR GUEST_TOOLS_DIR=$GUEST_TOOLS_DIR QEMU_CPUS=${QEMU_CPUS:-2} QEMU_MEM=${QEMU_MEM:-3072} scripts/qemu-xfstests.sh -j 1 -t 7200 $(K "$kernel") $ko"
 	# KCSAN and KASAN are not possible together, so the script would refuse it
 	local any=0
-	[[ $kernel != *kcsan* ]] || any=1
+	[[ $kernel != *kcsan* && $kernel != *-fast ]] || any=1
 	echo "$RUN" > "$CT/state/$MACHINE.run"
 	# qemu-xfstests.sh of another tree removes an image that has not changed for two days,
 	# even if guests use it
