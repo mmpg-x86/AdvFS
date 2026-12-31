@@ -164,6 +164,7 @@ again:
 #endif
 
 		if (new || pos + length > i_size_read(inode) ||
+		    i_size_read(inode) > READ_ONCE(ii->uw.safe_size) ||
 		    (state & (I_DIRTY_DATASYNC | I_SYNC)))
 			iomap->flags |= IOMAP_F_DIRTY;
 #ifdef ADVFS_ATOMIC_WRITES

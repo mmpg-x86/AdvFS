@@ -36,7 +36,8 @@ def switch(broken):
             table += '%d %d linear %s %d\n' % (at, a - at, VDA, at)
         table += '%d %d error\n' % (a, n)          # not flakey, which fails each flush
         at = a + n
-    table += '%d %d linear %s %d\n' % (at, size - at, VDA, at)
+    if at < size:
+        table += '%d %d linear %s %d\n' % (at, size - at, VDA, at)
     if os.path.exists(DEV):
         run('dmsetup', 'suspend', '--nolockfs', 'failed')
         run('dmsetup', 'load', 'failed', input=table)
@@ -172,6 +173,30 @@ def held(fd, want, source, first, well):
     data.close()
     run('dmsetup', 'remove', 'slow')
 
+def crash(fd, want):
+    """The data get to the disk after all, but not the size. A direct write that syncs has to see to that."""
+    # The first one stops at the data. The second one stores the inode, which is clean then.
+    try_fsync(fd)
+    try_fsync(fd)
+    switch([])
+    put(fd, want, NEW, len(OLD))
+    libc.sync_file_range(fd, ctypes.c_long(0), ctypes.c_long(0), 7)
+    # So that the write needs no flush, and iomap can do without fsync
+    dev = os.stat(DEV).st_rdev
+    with open('/sys/dev/block/%d:%d/queue/write_cache' % (os.major(dev), os.minor(dev)), 'w') as x:
+        x.write('write through')
+    d = os.open(f, os.O_RDWR | os.O_DIRECT | os.O_DSYNC)
+    buf = mmap.mmap(-1, PG)
+    buf[:] = MORE[:PG]
+    os.pwritev(d, [buf], PG)
+    want.put(MORE[:PG], PG)
+    switch([(0, size)])
+    os.close(d)
+    os.close(fd)
+    run('umount', M)
+    switch([])
+    run('mount', '-t', 'advfs', DEV, M)
+
 def test(how, tail):
     """@tail: the block that has the old end in it fails too"""
     name = how + (', with the last block' if tail else '')
@@ -192,13 +217,16 @@ def test(how, tail):
     if not where or max(a + n for a, n in where) * 512 > USED:
         sys.exit('FAIL: the new blocks of the file: %s' % where)
     switch(where)
-    if how in ('held', 'held, then good'):
+    if how in ('held', 'held, then good', 'synced direct'):
         gone = Want(OLD + NEW, len(OLD))
-        held(fd, gone, blocks(fd, 0)[0][0], (len(OLD) + PG - 1) // PG * PG, how != 'held')
-        try_fsync(fd)
-        good(name, fd)
-        os.close(fd)
-        remount()
+        if how == 'synced direct':
+            crash(fd, gone)
+        else:
+            held(fd, gone, blocks(fd, 0)[0][0], (len(OLD) + PG - 1) // PG * PG, how != 'held')
+            try_fsync(fd)
+            good(name, fd)
+            os.close(fd)
+            remount()
         look(name, gone, 0o644)
         print('%s: %d bytes' % (name, len(gone)), flush=True)
         run('umount', M)
@@ -309,7 +337,7 @@ def test(how, tail):
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'old size', 'held', 'held, then good',
-            'moved', 'late', 'still broken'):
+            'synced direct', 'moved', 'late', 'still broken'):
     for tail in False, True:
         test(how, tail)
 print('%d failures' % bad)
