@@ -20,6 +20,8 @@ case $WHAT in
 cuts-pg) unpack pg /mnt/prog && mount --bind /mnt/prog/opt/pg /opt/pg || exit 1 ;;
 cuts-mysql) unpack mysql /mnt/prog || exit 1 ;;
 esac
-python3 /images/dbcuts.py "${WHAT#cuts-}" "$FS" $(($(cat /out/limit) - 420)) "$SEED" 2>&1 |
+# Until some minutes before the VM is stopped. A slow start has taken a part already
+read -r up _ < /proc/uptime
+python3 /images/dbcuts.py "${WHAT#cuts-}" "$FS" $(($(cat /out/limit) - ${up%.*} - 480)) "$SEED" 2>&1 |
 	tee /out/long.txt
 [ "${PIPESTATUS[0]}" = 0 ]

@@ -60,7 +60,7 @@ pg-tap)
 	    -D "$B/tmp_install/initdb-template" > /dev/null || exit 1
 	for dir in $ARGS; do
 		as_user make -s -C "$B/$dir" check NO_TEMP_INSTALL=1 PROVE_FLAGS="--timer -j ${JOBS:-2}" 2>&1 |
-		    sed 's/WARNING:/warning:/' | tail -n 200
+		    sed 's/WARNING:/warning:/' | tee "/out/${dir//\//-}.log" | tail -n 200
 		[ "${PIPESTATUS[0]}" = 0 ] || { rc=1; mkdir -p "/out/$dir"
 			cp -r "$B/$dir"/tmp_check/log "/out/$dir/"; }
 	done ;;
@@ -69,6 +69,8 @@ mysql)
 	(cd $D/w/mysql/mysql-test && as_user PERL5LIB="$PERL5LIB" ./mtr --force --max-test-fail=0 --timer \
 	    --parallel="${JOBS:-2}" --retry=1 --testcase-timeout=60 --suite-timeout=1000 \
 	    --vardir=$D/w/var --port-base=13000 $ARGS) > /out/mtr.log 2>&1 || rc=1
+	# It is a success for mysql-test-run if there was nothing to do
+	grep -q '\[ pass \]' /out/mtr.log || rc=1
 	grep -E '\[ (fail|retry-fail) \]' /out/mtr.log | sort -u | head -n 60
 	tail -n 25 /out/mtr.log | sed 's/WARNING:/warning:/'
 	[ $rc = 0 ] || tar -C $D/w/var -cf - log 2>/dev/null | zstd -q -T0 > /out/mtr-log.tar.zst ;;
