@@ -307,7 +307,8 @@ without an error, with a hole, and the mcells in between are left out.  The
 message is `tag <n>: its extent map leaves out mcell <p>.<c> on volume <v>,
 which has page <q>`.  `-p` frees nothing and exits with 4.  `-y` puts the mcell
 back into the chain.  If it fits nowhere and the map has nothing for one of its
-pages, no option repairs that, and nothing of the file is freed.  This is
+pages, no option repairs that, and nothing of the file is freed.  See
+[An mcell that fits nowhere](#an-mcell-that-fits-nowhere).  This is
 reported only for an mcell with a page inside the size of the file, whose block
 is allocated and belongs to no file, or if the extent in front of the gap seems
 to go on over its blocks, or if the map has a wrong block where the mcell has
@@ -374,6 +375,46 @@ it is left over.
 A free list of a BMT page that leads to an mcell with a part of a file is
 damaged.  It is ignored as a whole when `fsck_advfs` looks for files, and is
 made again.
+
+### An mcell that fits nowhere
+
+Sometimes `tag <n>: its extent map leaves out mcell <p>.<c>` stays after `-y`,
+and the exit status is 4.  `-y` then also says, on one line:
+
+```
+An mcell with the tag of file <n> fits nowhere in the extent map of that file.
+Either a power cut has left it over, or it is a lost part of the map of this
+file, or of another one if its tag is damaged.  Nothing tells which, so nothing
+is freed that could belong to a file.  Delete no file yet: "An mcell that fits
+nowhere" in fsck_advfs.md tells how to go on.
+```
+
+The tag of the mcell says which file it belongs to, but the tag can be the
+damaged part.  Then file `<n>` can be whole, while the pages belong to another
+file.  `fsck_advfs` cannot tell.  **To delete file `<n>` and run `fsck_advfs
+-p` can then destroy pages of the other file for good.**
+
+All other repairs are written, but leaks are not reported or freed.  `-p` keeps
+ending with 4, also at boot.  Only one file is named.  There can be more, each
+with its `leaves out` line.
+
+Do these steps in this order:
+
+1. Copy all files out, [with `-S`](#copying-files-out) or from a read-only
+   mount, and keep that copy.  If there is room, keep an image of the volumes
+   too: only that still has the lost pages.
+2. Check file `<n>`, every other file that an `[ERR]` line of the first `-y` or
+   of `fsck_advfs -n` names, and as many of the other files as you have a
+   backup for.  The first `-y` can have repaired what told of the other file.
+   `advfsdb <volume> names <n>` shows the path of file `<n>`.  A file that is
+   too short, or has zeros where the backup has data, can be the one that lost
+   the pages.
+3. The safe way on is to make a new file system and copy the files to it.  Take
+   a damaged file from the backup.
+4. Keep the volume only if all files have been found good, or have been
+   restored from a backup.  Then copy file `<n>` to a new file, delete the
+   original with all its names, unmount, and run `fsck_advfs -p`.  This frees
+   the mcell and its blocks for good, whichever file they belonged to.
 
 ### A map that can have lost an extent
 

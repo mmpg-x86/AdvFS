@@ -6586,6 +6586,8 @@ check_missed(struct ck *ck, bool old, bool keep)
 			    x->ref.vd, x->page))
 				done(ck, cell_insert(ck, &f, x, at, piece,
 				    npiece), "linking the mcell");
+			else if (!place)
+				ck->res->nowhere = x->num;
 		}
 		free(piece);
 		advfs_file_close(&f);
@@ -6740,6 +6742,7 @@ round_init(struct ck *ck)
 	ck->lost_found = ck->nbehind = 0;
 	ck->res->fatal = ck->res->missing_vol = false;
 	ck->res->no_super = false;
+	ck->res->nowhere = 0;
 	ck->res->nfiles = ck->res->ndirs = ck->res->nother = 0;
 	ck->res->nused = ck->res->ntotal = 0;
 	ck->res->nio = 0;

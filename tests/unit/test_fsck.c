@@ -2729,6 +2729,142 @@ test_cut_damaged(void)
 	}
 }
 
+/* An mcell of the file with tag 10 that is in no map: n extents of one page
+ * from page on, with the blocks of make_long(), and a reference to cell next, or
+ * an end */
+static int
+other_cell(advfs_dom_t *dom, uint32_t cell, uint32_t page, uint32_t n,
+    uint32_t next)
+{
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_mcell_t *mc;
+	uint32_t i, off = 0;
+	int rc;
+
+	rc = advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, 4, &pg);
+	mc = &pg.bsMCA[cell];
+	memset(mc, 0, sizeof(*mc));
+	mc->tag.num = ADVFS_W32(10);
+	mc->tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+	mc->linkSegment = ADVFS_W16(3);
+	if (next != 0) {
+		mc->nextVdIndex = ADVFS_W16(1);
+		mc->nextMCId.page = 4;
+		mc->nextMCId.cell = next & 0x1fU;
+	}
+	xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+	xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+	for (i = 0; i < n; i++) {
+		xx->bsXA[i].bfPage = ADVFS_W32(page + i);
+		xx->bsXA[i].vdBlk = ADVFS_W32(LONG + 2U * (page + i));
+	}
+	if (next == 0) {
+		xx->bsXA[n].bfPage = ADVFS_W32(page + n);
+		xx->bsXA[n++].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	}
+	xx->xCnt = ADVFS_W16((uint16_t)n);
+	return rc | advfs_rsv_write(dom, 1, ADVFS_RSV_BMT, 4, &pg);
+}
+
+/*
+ * A crash has left mcells of another map, with blocks for pages that are holes
+ * in the one that is in use.  The file is whole.  But one wrong tag or
+ * reference can make a damaged map look the same, so nothing is freed.  It says
+ * so, and that is all that is left.
+ *	0  the mcell starts inside of one of the map
+ *	1  it starts in front of one, and ends inside of it
+ *	2  it has all pages of one, and more
+ *	3  like 0, and it leads to an mcell with pages between two of the map
+ *	4  like 0, but the map has a block there that is free
+ * When the owner has deleted the file, it is a leak.
+ */
+static void
+test_other_map(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "long" };
+	static const uint32_t tags[] = { 10 };
+	/* The first page of the mcell, and how many it has */
+	static const uint32_t at[][2] = { { 13, 3 }, { 16, 3 }, { 11, 7 },
+	    { 13, 2 }, { 13, 3 } };
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t k, n;
+	int rc;
+
+	for (k = 0; k < 5; k++) {
+		printf("== an mcell of another extent map, %u\n", k);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
+		    "", true);
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+		rc |= make_long(&dom, 0, 10, pages);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		/* Pages 14 and 18 are holes, and in case 3 also page 16 */
+		xx = advfs_rec_find(&pg.bsMCA[6], ADVFS_BSR_XTRA_XTNTS,
+		    sizeof(*xx), NULL);
+		CHECK(xx != NULL);
+		if (xx == NULL)
+			return;
+		xx->bsXA[2].vdBlk = ADVFS_W32(ADVFS_PERM_HOLE_START);
+		if (k == 3) {
+			xx->bsXA[3].vdBlk = ADVFS_W32(ADVFS_PERM_HOLE_START);
+			xx->xCnt = ADVFS_W16(4);
+		}
+		xx = advfs_rec_find(&pg.bsMCA[7], ADVFS_BSR_XTRA_XTNTS,
+		    sizeof(*xx), NULL);
+		CHECK(xx != NULL);
+		if (xx == NULL)
+			return;
+		xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_PERM_HOLE_START);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		rc |= other_cell(&dom, 4, at[k][0], at[k][1], k == 3 ? 5 : 0);
+		if (k == 3)
+			rc |= other_cell(&dom, 5, 16, 1, 0);
+		if (k == 4)
+			rc |= advfs_sbm_modify(&dom, 1, LONG + 2U * 15U, 1,
+			    false);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp d.img w.img") == 0);
+		CHECK(fsck("-p w.img") == 4);
+		CHECK(strstr(out, "leaves out mcell 4.4") != NULL);
+		CHECK(strstr(out, "fits nowhere") == NULL);
+		CHECK(sh("cmp d.img w.img") == 0);
+		CHECK(sh("rm -rf q0 q1") == 0);
+		CHECK(fsck("-S q0 d.img") == 4);
+		for (n = 0; n < 2; n++) {
+			CHECK(fsck("-y w.img") == 4);
+			CHECK(strstr(out, "leaves out mcell 4.4") != NULL);
+			CHECK(strstr(out, "An mcell with the tag of file "
+			    "10 fits nowhere") != NULL);
+			CHECK(strstr(out, "Delete no file yet") != NULL);
+			CHECK(open_dom(&dom, "w.img") == ADVFS_E_OK);
+			CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 4, &pg) ==
+			    ADVFS_E_OK);
+			CHECK(ADVFS_R32(pg.bsMCA[4].tag.num) == 10);
+			advfs_dom_close(&dom);
+		}
+		CHECK(fsck("-S q1 w.img") == 4);
+		CHECK(sh("diff -r q0 q1") == 0);
+	}
+
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = other_cell(&dom, 4, 13, 3, 0);
+	for (n = 13; n < 16; n++)
+		rc |= advfs_sbm_modify(&dom, 1, LONG + 2U * n, 1, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-p d.img") == 1);
+	CHECK(fsck("--strict d.img") == 0);
+}
+
 /* Empty pages for a directory with a map from make_long() */
 static int
 long_dir(advfs_dom_t *dom)
@@ -5204,6 +5340,7 @@ main(void)
 	test_cut();
 	test_cut_shared();
 	test_cut_damaged();
+	test_other_map();
 	test_cut_lost();
 	test_cut_crowded();
 	test_cut_dir();
