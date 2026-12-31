@@ -282,7 +282,6 @@ static bool t64_not_stored(struct inode *inode)
 int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
-	const bool rdonly = sb_rdonly(inode->i_sb);
 	int err, ret;
 
 	if (!T64_SB(inode->i_sb)->jnl)
@@ -291,13 +290,14 @@ int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	if (ret)
 		return ret;
 	/* See advfs_fsync(). The inode is clean after an error, too. */
-	if (!rdonly && t64_not_stored(inode))
+	if (!sb_rdonly(inode->i_sb) && t64_not_stored(inode))
 		mark_inode_dirty_sync(inode);
 	ret = sync_inode_metadata(inode, 1);
 	err = t64_jnl_sync(inode->i_sb);
 	ret = ret ? ret : err;
-	/* It waits for a mount that writes */
-	if (!ret && rdonly && t64_not_stored(inode))
+	/* It waits for a mount that writes. The flag can be newer than the
+	 * look at it above: then nothing was stored either. */
+	if (!ret && sb_rdonly(inode->i_sb) && t64_not_stored(inode))
 		ret = -EIO;
 	/* The inode can have been written before, with an error */
 	err = file_check_and_advance_wb_err(file);
