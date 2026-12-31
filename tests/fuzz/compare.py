@@ -96,9 +96,19 @@ def listing(vols):
     return files, names
 
 
-def missing(have, other, first):
-    """The files of have that other lacks.  A file can have another tag there.
-    Of directories only those count that were some before the damage."""
+def entries(names):
+    """What each directory has"""
+    out = collections.defaultdict(set)
+    for (num, name), tag in names.items():
+        out[num].add((name, tag))
+    return out
+
+
+def missing(have, other, first, names, onames):
+    """The files of have that other lacks.  A file can have another tag there,
+    and so can a directory, with the same names.  Of directories only those count
+    that were some before the damage."""
+    dirs, odirs = entries(names), entries(onames)
     left = collections.Counter(v for k, v in other.items() if have.get(k) != v)
     out = []
     for tag, x in have.items():
@@ -107,7 +117,9 @@ def missing(have, other, first):
             continue
         if x[0] == DIR:
             if first.get(tag, x)[0] == DIR and (y is None or y[0] != DIR) and \
-                    tag in first:
+                    tag in first and not (dirs[tag] and any(
+                        dirs[tag] <= d for n, d in odirs.items()
+                        if n not in have)):
                 out.append((tag, x, y))
         elif left[x] > 0:
             left[x] -= 1
@@ -168,7 +180,9 @@ def compare(job):
             res[mode] = {
                 'old': rc1, 'new': rc2,
                 'refuses': refuses and w1,
-                'lost': [] if refuses else missing(f1, f2, first), 'more': missing(f2, f1, first),
+                'lost': [] if refuses else
+                        missing(f1, f2, first, n1, n2),
+                'more': missing(f2, f1, first, n2, n1),
                 'names': len(set(n1) - set(n2)),
                 'writes': w2 and not w1}
     return res

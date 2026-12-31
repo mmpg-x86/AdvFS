@@ -385,6 +385,24 @@ mcell](#a-broken-chain-of-extent-mcells) that an extent map does not need, and
 replacing a copy
 of the domain root that is that of another domain.
 
+Where `-y` has cut a damaged extent map of a regular file, it says at the end of
+the check what the file lacks, in pages of 8 KiB counted from 0:
+`tag <n>: what it had in pages <a>-<b> is lost, and they read as zeros`, or
+`tag <n>: its pages <a>-<b> can have wrong contents`, as the damaged entry also
+tells where the run of blocks in front of it ends.  If the size of the file was
+negative, the message is `tag <n>: what it had from page <a> on is lost, and
+its size is not known`.  A range of lost pages includes a hole in front of the
+damaged entry, so it can be larger than the loss.  After about 20 lines about
+lost pages of one file, further ranges are joined: `tag <n>: what it had in
+parts of the pages <a>-<b> is lost, and they read as zeros`.  After 20 lines
+about wrong contents of one file, one line says `tag <n>: pages in front of
+other lost ones can have wrong contents, too`.  These lines are only there if
+the repairs are written: if `-y` ends with `this damage cannot be repaired.
+Nothing was written`, it names no lost pages.  The lines do not change the exit
+status: the volume can be `CLEAN: repaired` although a file has lost data.
+Restore such files from a backup.  To keep what can still be read, save the
+files with [`-S`](#copying-files-out) before you use `-y`.
+
 `-y` is also needed to get back [a file that nothing leads
 to](#a-file-that-nothing-leads-to) (with one exception, told there), and to link
 [a broken chain of extent mcells](#a-broken-chain-of-extent-mcells).
@@ -472,11 +490,40 @@ keeps its blocks.  If the size of the volume was damaged too, and one of the
 places that store it has a size that ends before the shared block, that block
 may not belong to the volume at all.  The message then ends with
 `, and something else has some of its blocks, but these can be behind the end of
-the volume`, and there is no repair.  The first message is also used if the
-record behind the header makes no sense.  If a page of the metadata cannot be read, or mcells name the
-same blocks too often to count them all, the message ends with
-`, and it is not known whether other files have its blocks`, and there is no
-repair.
+the volume`, and there is no repair for this file.  The first message is also
+used if the record behind the header makes no sense.  If a page of the metadata
+cannot be read, or mcells name the same blocks too often to count them all, the
+message ends with `, and it is not known whether other files have its blocks`,
+and there is no repair.
+
+While a place has a smaller size of a volume than the one that is used, the
+repairs of the superblock and of the volume attributes wait for the others, with
+`: this waits for the other repairs`.  So does the copy of the domain root on a
+volume other than 1, as its size entry is written with it.  If no file needs the
+smaller size, they follow in a round that starts with `Checking again, and
+repairing the sizes of the volumes.`  If a file needs it, as above, `-y` makes
+all other repairs, says `What the volumes say about their sizes was not
+repaired: with the larger one, the next run would free a file.` and exits with
+4.  A further `-y` changes nothing.  A volume whose copy of the domain root was
+left out cannot be mounted until the size is settled.
+
+`-S` does not get the contents of the file with the damaged header: the copy
+reads as zeros, with `not complete: the file has no valid extent record`.  To
+settle it, first make a copy of all volumes.
+
+- If only the type of the record is wrong, write it again.  It is 1 for an
+  extent map.  `advfsdb <volume> tag <n>` shows the mcell `<p>.<c>` of the file,
+  and `advfsdb <volume> volumes` where the BMT is.  The byte is at offset
+  42 + 292 * `<c>` in page `<p>` of the BMT: `advfsdb --rw <volume> poke <block>
+  <offset> 01`.  For another volume than 1 give `-v <v>` and `-V`.  Look at the
+  extents with `advfsdb <volume> stat "#<n>"`, then run `-y`.  On test images
+  the file had its map again, the other owner of the block got a copy, and the
+  sizes were repaired.  If more than the type is damaged, the file can get wrong
+  contents this way.
+- Making the sizes equal by hand loses data while the header is damaged.  With
+  the larger size in all places, `-y` frees the file.  With the smaller size,
+  `-y` cuts off what is behind it, from this file and from the other owner of
+  the block.  Do the latter only if the smaller size is known to be right.
 
 The message can also end with `, and so has another one with the same blocks`.
 Either of the two files can have the right map, so neither is written, and
@@ -598,6 +645,8 @@ Nothing is written, not even the replayed journal, if:
 - a loop device has taken the image since it was opened,
 - the repairs do not come to an end,
 - `-y` has no space for a copy of shared blocks,
+- a file needs the smaller size of a volume, and the other repairs would change
+  which size is used, so the next run could free it,
 - a volume is missing,
 - there is not enough memory for the check.  `fsck_advfs` then says
   `Not enough memory.` and exits with 8.
