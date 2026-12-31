@@ -1872,8 +1872,9 @@ vol_kind(advfs_dom_t *dom, uint32_t i, int flags)
 		fprintf(stderr, "%s: a volume made by Tru64 UNIX; only "
 		    "\"fsck_advfs -n\", which checks it, \"fsck_advfs -S\", "
 		    "which saves its files, \"advfs-migrate\", which moves "
-		    "them to a new volume, and \"advfsdb metadump\" can read "
-		    "it.  Nothing was changed\n", v->path);
+		    "them to a new volume, and \"advfsdb\" without --rw, "
+		    "which shows it, can read it.  Nothing was changed\n",
+		    v->path);
 		return ADVFS_E_LEGACY_IMAGE;
 	}
 	if (i > 0 && tru64 != dom->tru64) {

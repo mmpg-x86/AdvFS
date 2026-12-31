@@ -2503,6 +2503,11 @@ advfs_t64_bitfiles(const advfs_t64_t *t,
 				    c.cell++) {
 					if (!is_prim(&pg.bsMCA[c.cell]))
 						continue;
+					bf.set = ADVFS_R32(
+					    pg.bsMCA[c.cell].bfSetTag.num);
+					bf.num = ADVFS_R32(
+					    pg.bsMCA[c.cell].tag.num);
+					bf.dead = is_dead(&pg.bsMCA[c.cell]);
 					bf_describe(t, &c, &pg.bsMCA[c.cell],
 					    &bf);
 					rc = map_load(t, false, &c, &map);

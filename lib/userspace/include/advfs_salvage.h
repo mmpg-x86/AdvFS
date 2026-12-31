@@ -69,10 +69,13 @@ struct advfs_src {
 					 * lost their file */
 };
 
+/* Get src ready for a domain that is not from Tru64, as it is */
+void advfs_src_own(advfs_src_t *src, advfs_dom_t *dom);
+
 /*
- * Get src ready for a domain that is not from Tru64.  The journal is replayed
- * in memory: the caller has to drop that with advfs_dom_discard() and
- * advfs_dom_load().  Returns how many problems it has reported to log.
+ * The same with the journal replayed in memory: the caller has to drop that
+ * with advfs_dom_discard() and advfs_dom_load().  Returns how many problems it
+ * has reported to log.
  */
 uint32_t advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log);
 
