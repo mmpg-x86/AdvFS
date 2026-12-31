@@ -522,7 +522,8 @@ bool t64_is_logged(const struct t64_bf_attr *attr)
 
 /* The map of a file of a fileset, with that of the original for a clone */
 static int t64_open_file(struct super_block *sb, struct t64_set *set, u32 tag,
-    u32 seq, u32 vd, u32 mcid, struct t64_file *file, bool *logged)
+    u32 seq, u32 vd, u32 mcid, struct t64_file *file, bool *logged,
+    bool deleting)
 {
 	const struct t64_bf_attr *attr;
 	struct t64_mcell *mc;
@@ -547,7 +548,8 @@ static int t64_open_file(struct super_block *sb, struct t64_set *set, u32 tag,
 	err = -ESTALE;
 	if (le32_to_cpu(attr->state) != T64_BSRA_VALID && !set->orig &&
 	    !(T64_SB(sb)->replayed &&
-	      le32_to_cpu(attr->state) == T64_BSRA_CREATING))
+	      le32_to_cpu(attr->state) == T64_BSRA_CREATING) &&
+	    !(deleting && le32_to_cpu(attr->state) == T64_BSRA_DELETING))
 		goto out;
 	if (logged)
 		*logged = t64_is_logged(attr);
@@ -1305,7 +1307,7 @@ int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	st = NULL;
 
 	err = t64_open_file(sb, ti->set, inode->i_ino, inode->i_generation, vd,
-	    mcid, &ti->file, &ti->logged);
+	    mcid, &ti->file, &ti->logged, ti->deleting);
 	if (err)
 		goto out;
 	err = -EUCLEAN;
@@ -1447,6 +1449,7 @@ static struct inode *t64_alloc_inode(struct super_block *sb)
 	ti->logged = false;
 	ti->doubtful = false;
 	ti->indexed = false;
+	ti->deleting = false;
 	ti->slot_page = 0;
 	ti->cuts = 0;
 	advfs_uw_init_inode(&ti->uw);
@@ -1458,6 +1461,8 @@ static void t64_evict_inode(struct inode *inode)
 {
 	truncate_inode_pages_final(&inode->i_data);
 	advfs_uw_cut(inode, &T64_I(inode)->uw, 0);
+	if (T64_I(inode)->deleting)
+		t64_delete_inode(inode);
 	clear_inode(inode);
 	t64_file_free(&T64_I(inode)->file);
 }
@@ -1846,7 +1851,7 @@ static int t64_open_frags(struct super_block *sb, struct t64_set *set)
 	    &seq, &vd, &mcid);
 	if (!err)
 		err = t64_open_file(sb, set, set->frag_tag, seq, vd, mcid,
-		    &set->frags, NULL);
+		    &set->frags, NULL, false);
 	set->has_frags = !err;
 	return err;
 }
