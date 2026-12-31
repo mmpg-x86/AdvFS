@@ -94,7 +94,7 @@ images until the metadata-only copy works for Tru64 volumes. That copy,
 | Volume size | Up to 2 TiB |
 | Times | 32-bit seconds, which end in January 2038 |
 | Attribute, name and value together | Up to 1,548 bytes |
-| Unwritten space | None. Seven xfstests ask for it: generic/009, 092, 094, 677, 679, 796 and 797 |
+| Unwritten space | None, see [the options](unwritten_space.md). Seven xfstests ask for it: generic/009, 092, 094, 677, 679, 796 and 797 |
 | Large attribute values | generic/020 and generic/486 ask for 64 KiB. The [xfstests patch](../../tests/xfstests-advfs.patch) tells them the largest value of AdvFS |
 
 ## The project's own version 4 against Tru64 version 4

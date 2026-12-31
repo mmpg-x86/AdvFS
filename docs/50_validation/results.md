@@ -37,7 +37,9 @@ The ten failures of the older run were generic/081 (mkfs and the journal),
 generic/009, 092, 094, 677, 679, 796, 797 (unwritten space) and generic/020, 486
 (long attribute values). Since then the
 [xfstests patch](../../tests/xfstests-advfs.patch) tells the tests the largest
-attribute of AdvFS. Which tests fail in the later run is not recorded here.
+attribute of AdvFS, and that this version cannot mark space as unwritten
+([why](../40_design/unwritten_space.md)), so those seven count as "not run" from
+2026-12-30 on. Which tests fail in the later run is not recorded here.
 
 Creating 100,000 empty files, measured on 2026-12-25:
 
