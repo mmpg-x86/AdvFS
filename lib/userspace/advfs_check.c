@@ -4313,15 +4313,61 @@ blocks_left(const struct volst *v, uint32_t cnt)
 	return cnt == 0;
 }
 
+/*
+ * Whether a block that a reserved file has is what it says.  If not, the map of
+ * that can be the damaged one, and lead to a block of a file.  Nothing tells
+ * that of a page of the storage bitmap.
+ */
+static bool
+is_meta(struct ck *ck, uint32_t vd, uint32_t blk)
+{
+	const advfs_volume_t *v = advfs_dom_vol(ck->dom, vd);
+	uint8_t page[ADVFS_PGSZ];
+	advfs_bmt_page_t pg;
+	advfs_tdir_pg_t td;
+	advfs_log_pg_t lp;
+	uint32_t r, i, num;
+
+	if (blk < MIN_DATA_BLK)
+		return true;	/* these have fixed places */
+	if (v == NULL || advfs_dom_read(ck->dom, vd, blk, page) != ADVFS_E_OK)
+		return false;
+	memcpy(&pg, page, sizeof(pg));
+	memcpy(&td, page, sizeof(td));
+	memcpy(&lp, page, sizeof(lp));
+	for (r = 0; r < ADVFS_NRSV; r++) {
+		for (i = 0; i < v->rsv[r].nrun; i++) {
+			const advfs_run_t *x = &v->rsv[r].run[i];
+
+			if (x->blk == ADVFS_XTNT_TERM || x->vd != vd ||
+			    blk < x->blk || blk - x->blk >= x->cnt)
+				continue;
+			num = x->page + blk - x->blk;
+			if (((r == ADVFS_RSV_RBMT || r == ADVFS_RSV_BMT) &&
+			    advfs_bmt_page_validate(&pg) == ADVFS_E_OK &&
+			    pg.pageId == num) || (r == ADVFS_RSV_TAGDIR &&
+			    advfs_tdir_pg_hdr_validate(&td.tpPgHdr) ==
+			    ADVFS_E_OK &&
+			    ADVFS_R32(td.tpPgHdr.currPage) == num) ||
+			    (r == ADVFS_RSV_LOG &&
+			    advfs_log_header_validate(&lp.hdr) == ADVFS_E_OK))
+				return true;
+		}
+	}
+	return false;
+}
+
 enum { DUP_NONE, DUP_FILE, DUP_META };
 
 /* Whether a block has an owner already, and what */
 static int
-dup_kind(const struct volst *s, const uint8_t *seen, uint32_t blk)
+dup_kind(struct ck *ck, const struct volst *s, const uint8_t *seen,
+    uint32_t blk)
 {
 	if (!bit_get(s->dup, blk) || !bit_get(seen, blk))
 		return DUP_NONE;
-	return bit_get(s->rsv, blk) ? DUP_META : DUP_FILE;
+	return bit_get(s->rsv, blk) && is_meta(ck, s->vd, blk) ? DUP_META :
+	    DUP_FILE;
 }
 
 /*
@@ -4345,9 +4391,9 @@ dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
 		return ADVFS_E_NOMEM;
 	memcpy(run, f->map.run, r * sizeof(*run));
 	for (i = 0, n = r; i < x.cnt && rc == ADVFS_E_OK; i += m, n++) {
-		kind = dup_kind(s, seen, x.blk + i);
+		kind = dup_kind(ck, s, seen, x.blk + i);
 		for (m = 1; i + m < x.cnt &&
-		    dup_kind(s, seen, x.blk + i + m) == kind; m++)
+		    dup_kind(ck, s, seen, x.blk + i + m) == kind; m++)
 			;
 		to = kind == DUP_META ? ADVFS_XTNT_TERM : x.blk + i;
 		if (kind == DUP_FILE)
@@ -4372,8 +4418,8 @@ dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
 
 /*
  * Look at the blocks of a run.  If one of them has an owner already, the file
- * gets a copy of the run, or without enough space in one piece, of these
- * blocks.  Returns the number of runs that it is now.
+ * gets a copy of the run.  Without enough space in one piece, or if one is of
+ * the metadata, only of these blocks.  Returns the number of runs that it is now.
  */
 static uint32_t
 dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
@@ -4383,14 +4429,17 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	/* Only the replay and the repairs of a directory change its pages.  The
 	 * data of a file changes with the metadata that has the same block. */
 	const bool dir = ck->tag[f->tag.num].state == T_DIR;
-	bool clash = false, cut = false, fix = false;
+	bool clash = false, cut = false, fix = false, meta = false;
+	int kind;
 	advfs_run_t *old = f->map.run;
 	uint32_t b, to = 0, nrun = f->map.nrun, need = 0, pieces = 1;
 	int rc;
 
 	for (b = x.blk; b < x.blk + x.cnt; b++) {
-		clash = clash || dup_kind(s, seen, b) != DUP_NONE;
-		need += dup_kind(s, seen, b) == DUP_FILE;
+		kind = dup_kind(ck, s, seen, b);
+		clash = clash || kind != DUP_NONE;
+		need += kind == DUP_FILE;
+		meta = meta || kind == DUP_META;
 	}
 	if (clash && f->map.err == ADVFS_MAP_OK && !blocks_left(s, need)) {
 		/* The leaks can be enough for the next round */
@@ -4410,7 +4459,9 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	if (clash && !fix)
 		ck->mixed = true;
 	if (fix) {
-		rc = blocks_alloc(ck, x.vd, x.cnt, &to);
+		/* A copy of the whole run would have what is in a block of the
+		 * metadata */
+		rc = meta ? ADVFS_E_NOENT : blocks_alloc(ck, x.vd, x.cnt, &to);
 		if (rc == ADVFS_E_NOENT) {
 			cut = true;
 			rc = dup_pieces(ck, f, r, s, seen, !dir);

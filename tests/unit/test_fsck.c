@@ -2742,6 +2742,42 @@ test_same_page(void)
 	CHECK(sh("test -d k1/d1/sub && test -d k1/d2") == 0);
 }
 
+/* The hole of a file got the number of a block of the metadata.  A copy of that
+ * would show it to the owner of the file. */
+static void
+test_hole_meta(void)
+{
+	static const char *const names[] = { "file" };
+	static const uint32_t tags[] = { 20 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== a hole that leads to the superblock\n");
+	CHECK(sh("cp clean.img hm.img") == 0);
+	CHECK(open_dom(&dom, "hm.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(MSFS_FAKE_SB_BLK);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-y hm.img") == 1);
+	CHECK(strstr(out, "have another owner") != NULL);
+	CHECK(fsck("--strict hm.img") == 0);
+	CHECK(sh("rm -rf k1 && mkdir k1") == 0 && fsck("-S k1 hm.img") == 0);
+	CHECK(sh("head -c 8192 /dev/zero | cmp - k1/file") == 0);
+}
+
 /* The free list of a BMT page leads into a file */
 static void
 test_free_list(void)
@@ -3487,6 +3523,7 @@ main(void)
 	test_holes();
 	test_odd();
 	test_same_page();
+	test_hole_meta();
 	test_faults();
 	test_cut();
 	test_cut_shared();
