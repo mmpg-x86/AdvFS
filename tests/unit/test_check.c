@@ -1709,6 +1709,63 @@ no_vol_attr(void)
 	CHECK(advfs_dom_identify(&dom) == ADVFS_E_OK && dom.vol[0].vd == 1);
 }
 
+/* Attributes for another volume, and no superblock.  That can still have a
+ * volume table with this size; 0: it has not, and the attributes have none.
+ * both: the attributes have this size, too. */
+static void
+lose_super(uint32_t entry, bool both)
+{
+	uint8_t page[ADVFS_PGSZ];
+	advfs_vol_member_t *vm;
+	advfs_bmt_page_t pg;
+	advfs_vol_attr_t *va;
+
+	fill();
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK);
+	va = advfs_rec_find(&pg.bsMCA[ADVFS_RBMT_ATTR_CELL], ADVFS_BSR_VD_ATTR,
+	    sizeof(*va), NULL);
+	CHECK(va != NULL);
+	if (va == NULL)
+		return;
+	va->vdIndex = ADVFS_W16(0xffff);
+	if (entry == 0 || both)
+		va->vdBlkCnt = ADVFS_W32(entry);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &pg) == ADVFS_E_OK);
+	CHECK(advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, page) == ADVFS_E_OK);
+	memset(page, 0, sizeof(advfs_domain_root_t));
+	vm = (void *)(page + ADVFS_VOL_MEMBER_TBL_OFF);
+	if (entry == 0)
+		memset(vm, 0, sizeof(*vm));
+	else
+		vm->vdBlkCnt = ADVFS_W32(entry);
+	CHECK(advfs_dom_write(&dom, 1, MSFS_FAKE_SB_BLK, page) == ADVFS_E_OK);
+	CHECK(advfs_dom_identify(&dom) == ADVFS_E_OK);
+}
+
+/* What the repair of the superblock brings up must not be left to the next
+ * run, and must not be another size than the one that was good */
+static void
+lost_super(void)
+{
+	advfs_check_res_t res;
+	uint32_t cnt, i;
+
+	fill();
+	cnt = dom.vol[0].vd_blk_cnt;
+	CHECK(cnt > 1);
+	for (i = 0; i < 4U; i++) {
+		lose_super(i == 0 ? 0 : i == 1U ? cnt : cnt / 2U, i == 3U);
+		/* Two damaged places are no answer, also if they agree */
+		CHECK(dom.vol[0].vd_blk_cnt == 0);
+		res = check(true, true);
+		CHECK(!res.fatal && res.nfixed > 1 && res.nleft == 0);
+		CHECK(advfs_dom_identify(&dom) == ADVFS_E_OK);
+		CHECK(dom.vol[0].vd_blk_cnt == cnt);
+		res = check(false, false);
+		CHECK(!res.fatal && res.nerr == 0 && res.nleak == 0);
+	}
+}
+
 /* The rest of a damaged map of the log is not made free */
 static void
 log_map(void)
@@ -2254,6 +2311,7 @@ main(void)
 
 	printf("== a volume without attributes\n");
 	no_vol_attr();
+	lost_super();
 
 	printf("== a damaged map of the journal\n");
 	log_map();

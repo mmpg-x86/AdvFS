@@ -85,12 +85,15 @@ which uses the modules built in that stage.
 scripts/dev-pipeline.sh --skip-sashiko        # build and test
 scripts/qemu-smoke.sh <bzImage> <advfs.ko> [timeout_sec]
 scripts/qemu-xfstests.sh [-j VMs] [-t seconds] [-s size] [-o results-dir] \
-    <bzImage> <advfs.ko> -g <group> | generic/NNN...
+    [-T] <bzImage> <advfs.ko> -g <group> | generic/NNN...
 ```
 
 `qemu-smoke.sh` boots one VM and runs a fixed set of file system tests.
 `qemu-xfstests.sh` boots one VM per test, by default 16 at a time with 3 GB of
 memory each and a limit of 300 seconds per test.
+With `-T` it makes all volumes in the Tru64 layout with `mkfs_advfs -T`, gives
+every mount in the VM the option `tru64_write` through a mount helper, and runs
+`tests/tru64-image/check.py` after each test instead of `fsck_advfs`.
 
 `scripts/run-xfstests-nvme.sh` is different: it runs on the host, which must be
 booted into the kernel under test, and it **formats** the NVMe partitions

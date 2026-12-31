@@ -37,7 +37,9 @@ The ten failures of the older run were generic/081 (mkfs and the journal),
 generic/009, 092, 094, 677, 679, 796, 797 (unwritten space) and generic/020, 486
 (long attribute values). Since then the
 [xfstests patch](../../tests/xfstests-advfs.patch) tells the tests the largest
-attribute of AdvFS. Which tests fail in the later run is not recorded here.
+attribute of AdvFS, and that this version cannot mark space as unwritten
+([why](../40_design/unwritten_space.md)), so those seven count as "not run" from
+2026-12-30 on. Which tests fail in the later run is not recorded here.
 
 Creating 100,000 empty files, measured on 2026-12-25:
 
@@ -82,6 +84,11 @@ swapping contents, 13 fs-verity, 10 atomic writes, 7 DAX, and 16 single cases.
 | Large sizes | 64 TiB volume with 20 million pieces and 50 million names, 8 EiB file, 255 volumes, 1 PiB mounted, 16 PiB in the tools: clean |
 | Fuzzing of the version 5 library code, two rounds | About 130 million inputs, no access out of bounds, no change of the format needed |
 | 710 damaged volumes mounted under KASAN (608 mounted) | Nothing found |
+
+The power cut run in the first row proves less than it seems. The simulated
+disk kept nearly all data that had not been written out at the moment of the
+cut, so few changes were really lost. A new long run with corrected disks is
+planned.
 
 ### Speed
 
@@ -138,7 +145,7 @@ now checks reference ownership during replay writeback before each batch.
 
 ### Using and freeing space, 2026-12-30
 
-Code of the branch `kernel/tru64-space`, which is in review and not on main.
+Code of the former branch `kernel/tru64-space`, on main since PR 73.
 The volumes are generated ones in the Tru64 version 4 layout, written with
 `tru64_write`. See [tru64_write_steps.md](../40_design/tru64_write_steps.md).
 
@@ -165,7 +172,7 @@ the code that reads the log. The fix is on main
 ([PR 72](https://github.com/mmpg-x86/AdvFS/pull/72)).
 
 `tru64-images.sh` reports `v4-mkfsbig` as different, because its listing in the
-local corpus is an empty file. It failed in the same way before this branch.
+local corpus is an empty file. It failed in the same way before this code.
 
 Mutants are copies of the code that were broken on purpose, to see if the tests
 notice.
@@ -179,12 +186,17 @@ notice.
 | Freed blocks are given back after an error (simulator) | Yes |
 | An alone transaction is not in its place (simulator) | Yes |
 | The size is stored after a failed write of the data | Yes |
-| The size is stored without a wait for the data | **No** |
-| The larger BMT is not put in its place first | **No** |
+| The size is stored without a wait for the data | Yes, since PR 80 |
+| The larger BMT is not put in its place first | Yes, since PR 80 |
+
+The last two were not noticed at first. Now HP's recovery in the tests replays
+with the maps from before the replay, and `tru64-space.sh` cuts the power while
+dm-delay holds data back (it needs `CONFIG_DM_DELAY`). As reported in PR 80,
+both mistakes are noticed, and the module without them passes.
 
 ### New files and names, 2026-12-30
 
-Code of the branch `kernel/tru64-create`, which is not on main. The volumes are
+Code of the former branch `kernel/tru64-create`, on main since PR 78. The volumes are
 generated ones in the Tru64 version 4 layout, written with `tru64_write`. See
 [tru64_write_steps.md](../40_design/tru64_write_steps.md#new-files-and-names).
 
@@ -196,16 +208,113 @@ rebased:
 | `tru64-names.sh` | Passed | 253 s |
 | `tru64-names-crash.sh` | Passed | 278 s |
 
-[`tru64-names.sh`](../../tests/vm/tru64-space.sh) makes files, directories, hard
+[`tru64-names.sh`](../../tests/vm/tru64-names.sh) makes files, directories, hard
 links, symbolic links and device nodes, also from several programs and on a full
 volume. In one directory four programs made 8,800 names. The crash part cuts the
 power at points of a recorded run. The images are checked by `check.py`, by HP's
 `fixfdmn` and by HP's recovery code.
 
+### xfstests on the Tru64 layout, 2026-12-31
+
+The first run of the xfstests group quick (652 tests) with
+`scripts/qemu-xfstests.sh -T`, on a Linux 6.18.44 debug kernel (KASAN,
+lockdep). The code is from branches that are not on main yet (deleting,
+renaming, fragments), on top of main at `eda5c8c8`. After each test
+[`check.py`](../../tests/tru64-image/check.py) checks the volume.
+
+| Pass | Not run | Fail |
+|---|---|---|
+| 156 | 481 | 15 |
+
+The 15 failures:
+
+| Tests | Cause | Now |
+|---|---|---|
+| 108, 409, 410, 411, 731 | Test setup: mounts made by a test itself did not have `tru64_write` | Pass, since the script and the patch know the layout |
+| 321, 520, 782, 784, 790, 792 | Test setup: `quota.user` and `quota.group` in the root directory | Pass, the same way |
+| 402 | Test setup: times have 32 bits of seconds | Passes, the same way |
+| 563 | A real mistake: writeback was not charged to the cgroup of the writer | Passes with the fix (branch `kernel/tru64-cgroup`) |
+| 805 | A mistake of the kernel's block layer; it fails on our own layout too on 6.18 | Passes on 7.4 |
+| 704 | Needs direct I/O, which files on Tru64 volumes do not have yet | Open |
+
+Why tests did not run, the largest groups:
+
+| Needs | Tests |
+|---|---|
+| Reflink or dedupe | 159 |
+| `fallocate` in all its forms (allocate, punch, zero, collapse, insert) | about 77 |
+| Direct I/O | 42 |
+| Encryption | 23 |
+| Extended attributes of users | 23 |
+| `shutdown` ioctl | 18 |
+| exchangerange | 18 |
+| ACLs | 15 |
+| Swap files | 12 |
+| fsverity | 10 |
+| O_TMPFILE | 4 |
+| NFS export | 4 |
+
+Of these, direct I/O, `fallocate`, user attributes, ACLs, shutdown, swap files,
+O_TMPFILE and NFS export are there on our own version 4 and are what is left to
+do for the Tru64 layout; the others AdvFS does not have at all.
+
+The longer group auto is not finished, so it has no result yet.
+
+### Volumes made by the module and an independent reader, 2026-12-30
+
+Code of main at `eda5c8c8`. The volumes are in the Tru64 version 4 layout,
+except where said. No test here is on a running Tru64 system. See
+[tru64_images.md](tru64_images.md#collection-of-volumes).
+
+[`tru64-make-volumes.sh`](../../tests/vm/tru64-make-volumes.sh) made 11 volumes
+on Linux 6.18.44 with KASAN and lockdep:
+
+| Test | Result |
+|---|---|
+| Making the 11 volumes | Passed, no kernel report |
+| HP's `fixfdmn` and `check.py` on the 11 clean volumes, `big` by hand on the host | Nothing wrong |
+| The same, the 11 crashed volumes after HP's own recovery ([tests/hp-tools](../../tests/hp-tools/README.md)) | Nothing wrong |
+| `tru64-images.sh`, the four large generated images, versions 3 and 4: four volumes, directories of 20,000 names | Passed |
+| The 10 filesets of the public real Tru64 5.1B volumes, [independent reader](tru64_images.md#an-independent-reader) with its patch | All equal |
+| `tru64-fuse.sh`, the independent reader with its patch: the generated images, the large ones, the 11 clean volumes and the 11 crashed ones after HP's own recovery | 59 filesets with 178,011 files, all equal. 5 filesets of version 2 are left out, the driver cannot read them |
+| `tru64-images.sh`, the 11 crashed volumes: the module replays the log in memory and reads all files | Passed |
+
+The independent reader ran on a kernel without KASAN, as it does not use the
+module. In its first form it differed from the listings in many files. HP's
+source supported our side each time, see
+[the mistakes](tru64_images.md#mistakes-found-in-the-driver). No mistake of the
+module, of `mkfs_advfs -T` or of the image generator was found.
+
+Not covered: striped files, files whose data Tru64 logs, and property lists,
+clones or several disks on volumes that the module has written. The module
+cannot make these yet. No file was deleted or renamed on these volumes, and the
+module makes no fragments and no index.
+
+## The check of Tru64 volumes
+
+`fsck_advfs -n` on volumes of Tru64 layouts, 2026-12-30. See
+[fsck_advfs.md](../20_tools/fsck_advfs.md#the-check).
+
+| Volumes | Result |
+|---|---|
+| All generated volumes | Clean. After an unclean shutdown only quota leaks |
+| Real Tru64 volumes, in local tests | Clean |
+| 34 volumes that the kernel module wrote | Clean |
+| Versions 3 and 4, damaged by `tests/tru64-image/test-check.py` in about 30 kinds of places | The test looks for the expected message |
+| What Tru64 leaves behind in versions 3 and 4: deleted files that still have blocks, ends that were cut off, a fileset that is being deleted, no fileset at all | No errors, at most leaks |
+
+[`tests/hp-tools/test-damage.py`](../../tests/hp-tools/README.md#damaged-volumes)
+changes one byte in a generated volume and asks `fsck_advfs -n` and `fixfdmn`.
+
+| Run | Result |
+|---|---|
+| 10,000 volumes | Only one damage was found by `fixfdmn` alone: the domain id in the log pages differed from that of the domain. That check was then added |
+| A later run, 300 volumes | Both found damage in 171, neither in 94, only `fsck_advfs` in 35, only `fixfdmn` in 0 |
+
 ## Honest gaps
 
-- No xfstests run exists on a Tru64 layout volume. It needs removing and
-  renaming files, which is not built.
+- The xfstests run on volumes in the Tru64 layout used code that is not on main
+  yet, and only the group quick.
 - Removing and renaming files and giving fragments back are not built, so they
   are not tested.
 - No real Tru64 system has looked at anything that the project wrote. Nobody in
@@ -214,8 +323,3 @@ power at points of a recorded run. The images are checked by `check.py`, by HP's
   volumes.
 - The public volumes have no index files, property lists, symbolic links, device
   files or logs that need recovery.
-- No test notices if the module stores the size of a file without a wait for its
-  data. It notices if a write of the data has failed.
-- No test notices if a larger BMT is not put in its place before the next
-  record. HP's recovery looks up the pages of the BMT only when it needs them, so
-  it cannot see this.

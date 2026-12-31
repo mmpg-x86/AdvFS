@@ -4,11 +4,9 @@ This is about the Linux kernel module and volumes in the Tru64 layout, version
 4, mounted with `tru64_write`. The option is for tests only. All real Tru64 test
 volumes are still refused.
 
-**State:** main only overwrites blocks that a file already has, and changes
-times and mode. Using and freeing space is on the branch `kernel/tru64-space`,
-in review. New files and names are on the branch `kernel/tru64-create`, which
-builds on it. Keeping later data after a failed data write is on the branch
-`kernel/tru64-failed-write`. None of these is on main.
+**State:** all of this is on main. Using and freeing space is on main since
+PR 73, new files and names since PR 78. Removing and renaming files is not
+built.
 
 The layout facts that the code relies on are in
 [tru64_layout.md](tru64_layout.md#what-the-module-relies-on-when-it-uses-and-frees-space)

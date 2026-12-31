@@ -9,7 +9,8 @@ what a wrong idea of the format hides from our own checkers.
     make check                          # the volumes of tests/tru64-image,
                                         # what advfsdb metadump makes of them,
                                         # new volumes of mkfs_advfs -T, and logs
-                                        # of the generator and of our writer
+                                        # of the generator and of our writer, and
+                                        # volumes with one wrong byte
     make judge VOLUMES="1.img 2.img"    # all volumes of one domain
 
 The new volumes have 8 MiB, 64 MiB, 3 GiB with a log of 64 MiB, and 2047 GiB.
@@ -92,3 +93,15 @@ can be run alone with another seed:
   is not a proof.
 - It empties the log in memory and does not replay it. A volume that was not
   unmounted is judged without the changes that are only in its log.
+
+## Damaged volumes
+
+    python3 test-damage.py ../tru64-image/fsck_san ../tru64-image/images 1 300
+
+`test-damage.py` changes one byte of the metadata in a copy of a generated
+volume, and asks both `fsck_advfs -n` and `fixfdmn -n` about it. The numbers are
+the first seed and how many volumes. What only `fixfdmn` finds is printed, and
+the test fails then: `fsck_advfs` should find all that HP's program does. The
+other way round is normal, as `fixfdmn` does not look at everything. A volume
+that `fixfdmn` does not finish within 30 seconds, or crashes on, is only
+counted.

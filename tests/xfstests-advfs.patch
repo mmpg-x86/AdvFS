@@ -1,15 +1,28 @@
 --- a/common/defrag
 +++ b/common/defrag
-@@ -35,6 +35,9 @@
+@@ -35,6 +35,11 @@
      btrfs)
  	DEFRAG_PROG="$BTRFS_UTIL_PROG filesystem defragment"
  	;;
 +    advfs)
++	[ ! -f /opt/advfs/check.py ] ||
++		_notrun "Tru64 volumes cannot be defragmented yet"
 +	DEFRAG_PROG=/opt/advfs/defrag_advfs
 +	;;
      *)
          _notrun "defragmentation not supported for fstype \"$FSTYP\""
  	;;
+--- a/common/filter
++++ b/common/filter
+@@ -503,7 +503,7 @@
+ 
+ _filter_lostfound()
+ {
+-	sed -e '/^lost+found$/d'
++	sed -E -e '/^(lost\+found|quota\.(user|group))$/d'
+ }
+ 
+ _filter_ovl_dirs()
 --- a/common/log
 +++ b/common/log
 @@ -265,6 +265,11 @@
@@ -107,7 +120,22 @@
  		;;
 --- a/common/rc
 +++ b/common/rc
-@@ -1425,6 +1425,9 @@
+@@ -218,11 +218,12 @@
+ 
+ # ls -l w/ selinux sometimes puts a dot at the end:
+ # -rwxrw-r--. id1 id2 file1
+-# Also filter out lost+found directory on extN file system if present
++# Also filter out lost+found directory on extN file system if present, and the
++# quota files of an AdvFS volume of Tru64
+ 
+ _ls_l()
+ {
+-	ls -l $* | sed "s/\(^[-rwxdlbcpsStT]*\)\. /\1 /" | grep -v 'lost+found'
++	ls -l $* | sed "s/\(^[-rwxdlbcpsStT]*\)\. /\1 /" | grep -v 'lost+found\|quota\.\(user\|group\)$'
+ }
+ 
+ _dump_err()
+@@ -1425,6 +1426,9 @@
  	bcachefs)
  		$MKFS_BCACHEFS_PROG $MKFS_OPTIONS --fs_size=$fssize $blocksize_opt "$@" $SCRATCH_DEV
  		;;
@@ -117,16 +145,49 @@
  	*)
  		_notrun "Filesystem $FSTYP not supported in _scratch_mkfs_sized"
  		;;
-@@ -2826,7 +2829,7 @@
+@@ -2791,7 +2795,8 @@
+ 	fi
+ 
+ 	# expect console warning from rw scratch mount if fs limit is near
+-	if [ $tsmax -le $((1<<31)) ] && \
++	# There is none if mount(8) uses fsmount(2)
++	if [ $FSTYP != advfs ] && [ $tsmax -le $((1<<31)) ] && \
+ 		! _check_dmesg_for "filesystem being mounted at .* supports timestamps until"
+ 	then
+ 		_notrun "Kernel does not support timestamp limits"
+@@ -2826,6 +2831,13 @@
  	xfs)
  		_xfs_timestamp_range "$device"
  		;;
--	btrfs)
-+	btrfs|advfs)
++	advfs)
++		if [ -f /opt/advfs/check.py ]; then
++			echo "$s32min $s32max"
++		else
++			echo "$s64min $s64max"
++		fi
++		;;
+ 	btrfs)
  		echo "$s64min $s64max"
  		;;
- 	overlay)
-@@ -5975,7 +5978,7 @@
+@@ -3339,6 +3351,17 @@
+ 	_scratch_unmount
+ }
+ 
++# Tests that expect allocated space without data to be marked as unwritten. AdvFS
++# writes zeros there, only format version 5 has the mark: its magic is at 128 KiB.
++_require_unwritten_space()
++{
++	[ "${OVL_BASE_FSTYP:-$FSTYP}" = advfs ] || return 0
++
++	local magic=$(od -An -tx4 -j131072 -N4 ${OVL_BASE_TEST_DEV:-$TEST_DEV})
++	[ "${magic// }" = 53466441 ] ||
++		_notrun "this version of the AdvFS format has no mark for unwritten space"
++}
++
+ # Check that a fs has enough free space (in 1024b blocks)
+ #
+ _require_fs_space()
+@@ -5975,7 +5998,7 @@
  # fs labels, and extended attribute names) as raw byte sequences.
  _require_names_are_bytes() {
          case "$FSTYP" in
@@ -135,7 +196,7 @@
  		# do nothing
  	        ;;
  	*)
-@@ -6380,6 +6383,10 @@
+@@ -6380,6 +6403,10 @@
  			return 0
  		fi
  		;;
@@ -146,6 +207,16 @@
  	esac
  
  	_notrun "$FSTYP does not support fanotify ioerrors"
+--- a/tests/generic/009
++++ b/tests/generic/009
+@@ -16,6 +16,7 @@
+ _require_xfs_io_command "fzero"
+ _require_xfs_io_command "fiemap"
+ _require_xfs_io_command "falloc"
++_require_unwritten_space
+ _require_test
+ 
+ testfile=$TEST_DIR/009.$$
 --- a/tests/generic/020
 +++ b/tests/generic/020
 @@ -146,6 +146,11 @@
@@ -160,6 +231,55 @@
  	nfs)
  		# NFS doesn't provide a way to find out the max_attrval_size for
  		# the underlying filesystem, so just use the lowest value above.
+--- a/tests/generic/062
++++ b/tests/generic/062
+@@ -44,7 +44,7 @@
+ 	mknod $SCRATCH_MNT/dev/c c 1 3
+ 	mknod $SCRATCH_MNT/dev/p p
+ 	# sanity check
+-	find $SCRATCH_MNT | LC_COLLATE=POSIX sort | _filter_scratch | grep -v "lost+found"
++	find $SCRATCH_MNT | LC_COLLATE=POSIX sort | _filter_scratch | grep -v 'lost+found\|quota\.\(user\|group\)$'
+ }
+ 
+ 
+@@ -143,7 +143,7 @@
+ 	# whack a symlink in the middle, just to be difficult
+ 	ln -s $SCRATCH_MNT/here/up $SCRATCH_MNT/descend/and
+ 	# dump out our new starting point
+-	find $SCRATCH_MNT | LC_COLLATE=POSIX sort | _filter_scratch | grep -v "lost+found"
++	find $SCRATCH_MNT | LC_COLLATE=POSIX sort | _filter_scratch | grep -v 'lost+found\|quota\.\(user\|group\)$'
+ }
+ 
+ _extend_test_bed
+@@ -177,7 +177,7 @@
+ _backup $tmp.backup1
+ 
+ echo "*** clear out the scratch device"
+-rm -rf $(find $SCRATCH_MNT/* | grep -v "lost+found")
++rm -rf $(find $SCRATCH_MNT/* | grep -v 'lost+found\|quota\.\(user\|group\)$')
+ echo "AFTER REMOVE" >>$seqres.full
+ getfattr -L -R -m '.' $SCRATCH_MNT >>$seqres.full
+ 
+--- a/tests/generic/092
++++ b/tests/generic/092
+@@ -25,6 +25,7 @@
+ _require_test
+ _require_xfs_io_command "falloc"
+ _require_xfs_io_command "fiemap"
++_require_unwritten_space
+ 
+ # If the truncation sizes (5M/7M) aren't aligned with the file allocation unit
+ # length, then the FIEMAP output will show blocks beyond EOF.  That will cause
+--- a/tests/generic/094
++++ b/tests/generic/094
+@@ -23,6 +23,7 @@
+ _require_odirect
+ _require_xfs_io_command "fiemap"
+ _require_xfs_io_command "falloc"
++_require_unwritten_space
+ 
+ fiemapfile=$TEST_DIR/$seq.fiemap
+ 
 --- a/tests/generic/486
 +++ b/tests/generic/486
 @@ -47,6 +47,8 @@
@@ -171,6 +291,37 @@
  
  $here/src/attr_replace_test -m $max_attr_size $SCRATCH_MNT/hello
  $ATTR_PROG -l $SCRATCH_MNT/hello >>$seqres.full 2>&1
+--- a/tests/generic/520
++++ b/tests/generic/520
+@@ -45,7 +45,7 @@
+ clean_dir()
+ {
+ 	_scratch_mount
+-	rm -rf $(find $SCRATCH_MNT/* | grep -v "lost+found")
++	rm -rf $(find $SCRATCH_MNT/* | grep -v 'lost+found\|quota\.\(user\|group\)$')
+ 	_scratch_unmount
+ }
+ 
+--- a/tests/generic/677
++++ b/tests/generic/677
+@@ -27,6 +27,7 @@
+ _require_dm_target flakey
+ _require_xfs_io_command "falloc" "-k"
+ _require_xfs_io_command "fiemap"
++_require_unwritten_space
+ _require_odirect
+ 
+ rm -f $seqres.full
+--- a/tests/generic/679
++++ b/tests/generic/679
+@@ -18,6 +18,7 @@
+ _require_scratch
+ _require_xfs_io_command "falloc"
+ _require_xfs_io_command "fiemap"
++_require_unwritten_space
+ 
+ # This test is currently not valid for xfs, see the following thread for details:
+ #
 --- a/tests/generic/745
 +++ b/tests/generic/745
 @@ -36,7 +36,7 @@
@@ -229,3 +380,66 @@
      *)
          _notrun "$FSTYP does not support atomic writes"
          ;;
+--- a/tests/generic/782
++++ b/tests/generic/782
+@@ -63,7 +63,7 @@
+ # The directory "dir" should be present as well as file "foo".
+ # Filter the 'lost+found' that only exists in some filesystems like ext4.
+ echo "Root content:"
+-ls -1 $SCRATCH_MNT | grep -v 'lost+found'
++ls -1 $SCRATCH_MNT | grep -v 'lost+found\|quota\.\(user\|group\)$'
+ 
+ # Also check file "foo" has the expected data.
+ echo "File data:"
+--- a/tests/generic/784
++++ b/tests/generic/784
+@@ -38,7 +38,7 @@
+ 	# Remove the 'lost+found' directory which only exists in some
+ 	# filesystems like extN and remove empty lines to have a consistent
+ 	# output regardless of the existence of the 'lost+found' directory.
+-	ls -1R $SCRATCH_MNT/ | grep -v 'lost+found' | grep -v -e '^$' | \
++	ls -1R $SCRATCH_MNT/ | grep -v 'lost+found\|quota\.\(user\|group\)$' | grep -v -e '^$' | \
+ 		_filter_scratch
+ }
+ 
+--- a/tests/generic/790
++++ b/tests/generic/790
+@@ -65,7 +65,7 @@
+ echo -e "Filesystem content after power failure:\n"
+ # Exclude 'lost+found' dir from ext4 and last line if it's blank (due to removal
+ # of 'lost+found').
+-ls -R $SCRATCH_MNT/ | grep -v 'lost+found' | sed -e '${/^$/d;}' | _filter_scratch
++ls -R $SCRATCH_MNT/ | grep -v 'lost+found\|quota\.\(user\|group\)$' | sed -e '${/^$/d;}' | _filter_scratch
+ 
+ # success, all done
+ _exit 0
+--- a/tests/generic/792
++++ b/tests/generic/792
+@@ -65,6 +65,6 @@
+ echo -e "Filesystem content after power failure:\n"
+ # Exclude 'lost+found' dir from ext4 and last line if it's blank (due to removal
+ # of 'lost+found').
+-ls -R $SCRATCH_MNT/ | grep -v 'lost+found' | sed -e '${/^$/d;}' | _filter_scratch
++ls -R $SCRATCH_MNT/ | grep -v 'lost+found\|quota\.\(user\|group\)$' | sed -e '${/^$/d;}' | _filter_scratch
+ 
+ _exit 0
+--- a/tests/generic/796
++++ b/tests/generic/796
+@@ -16,6 +16,7 @@
+ _require_scratch
+ _require_xfs_io_command "falloc" "-k"
+ _require_xfs_io_command "fiemap"
++_require_unwritten_space
+ 
+ _fixed_by_fs_commit btrfs c562ba61fc5e \
+ 	"btrfs: fix incorrect i_size after remount caused by KEEP_SIZE prealloc gap"
+--- a/tests/generic/797
++++ b/tests/generic/797
+@@ -17,6 +17,7 @@
+ _require_scratch
+ _require_xfs_io_command "falloc" "-k"
+ _require_xfs_io_command "fiemap"
++_require_unwritten_space
+ 
+ _fixed_by_fs_commit btrfs 080ecbd05432 \
+ 	"btrfs: mark file extent range dirty after converting prealloc extents"

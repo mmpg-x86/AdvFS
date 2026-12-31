@@ -2031,6 +2031,8 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -EINVAL;
 	}
 	sb->s_magic = MSFS_MAGIC;
+	/* iomap tells whose writes it submits */
+	sb->s_iflags |= SB_I_CGROUPWB;
 	if (!opts->tru64_write)
 		sb->s_flags |= SB_RDONLY;
 	sb->s_time_gran = 1;

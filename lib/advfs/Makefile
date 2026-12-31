@@ -14,12 +14,8 @@ all: $(LIB)
 $(LIB): $(OBJS)
 	ar rcs $@ $^
 
-%.o: %.c
+%.o: %.c $(wildcard include/*.h ../../include/advfs/*.h)
 	$(CC) $(CFLAGS) -c -o $@ $<
-
-advfs_bmt.o: advfs_bmt.c include/advfs_bmt.h
-advfs_extents.o: advfs_extents.c include/advfs_extents.h include/advfs_bmt.h
-advfs_t64_log.o: advfs_t64_log.c include/advfs_t64_log.h
 
 clean:
 	rm -f $(LIB) $(OBJS)

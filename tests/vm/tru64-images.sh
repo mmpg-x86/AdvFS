@@ -4,7 +4,8 @@
 # scripts/qemu-xfstests.sh, with the directory of the images:
 #   ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
 #       tests/vm/tru64-images.sh
-# CASE.img is a domain of one volume, CASE.1.img and CASE.2.img one of two.
+# CASE.img is a domain of one volume, CASE.1.img and CASE.2.img one of two, and
+# so on. The third volume and later ones are loop devices, and images over 2 GB.
 # CASE.SET.list has the files of a fileset, one in a line, sorted:
 #   path|type|mode|uid|gid|size|nlink|mtime|rdev or link target|md5
 # CASE.SET.xattr has the property lists: "path: name=0x<value>"
@@ -59,13 +60,26 @@ for d, dirs, files in os.walk(top):
             print("%s: %s=0x%s" % (path[len(top):] or "/", name.removeprefix("user."),
                                    os.getxattr(path, name, follow_symlinks=False).hex()))
 P
+put() { # image, device: only the blocks that are not zero, as some are large
+	blkdiscard -q -z -f "$2" && dd if="$1" of="$2" bs=64k conv=sparse,notrunc status=none || exit 1
+}
 for img in /images/*.img; do
-	case $img in *.2.img) continue ;; esac
-	case=$(basename "$img" .img) opt=
-	cp "$img" /dev/vda
+	case $img in *.[2-9].img) continue ;; esac
+	case=$(basename "$img" .img) opt= dev=/dev/vda
+	# All of a very large one would take too long over 9p
+	if [ "$(stat -c %s "$img")" -gt $((2 << 30)) ]; then
+		dev=$(losetup -r -f --show "$img") || exit 1
+	else
+		put "$img" $dev
+	fi
 	if [ -e "/images/${case%.1}.2.img" ]; then
 		case=${case%.1} opt=,volumes=/dev/vdb
-		cp "/images/$case.2.img" /dev/vdb
+		put "/images/$case.2.img" /dev/vdb
+		for more in /images/"$case".[3-9].img; do
+			[ -e "$more" ] || break
+			cp --sparse=always "$more" /tmp/
+			opt=$opt:$(losetup -f --show "/tmp/${more##*/}") || exit 1
+		done
 	fi
 	for list in /images/"$case".*.list; do
 		set=${list#/images/"$case".} set=${set%.list}
@@ -75,7 +89,7 @@ for img in /images/*.img; do
 		fi
 		n=$((n + 1))
 		dmesg -C
-		if ! mount -t advfs -o "fileset=$set$more" /dev/vda $M 2>/dev/null; then
+		if ! mount -t advfs -o "fileset=$set$more" "$dev" $M 2>/dev/null; then
 			echo "FAIL: $case $set: no mount"; dmesg | tail -n 5
 			bad=$((bad + 1)); continue
 		fi
@@ -100,6 +114,8 @@ for img in /images/*.img; do
 		fi
 		umount $M || exit 1
 	done
+	losetup -D
+	rm -f /tmp/*.img
 done
 echo "$n filesets, $bad failures"
 [ $bad = 0 ]

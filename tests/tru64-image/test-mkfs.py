@@ -131,7 +131,7 @@ def main(argv):
             rc, out = t.run(t.mkfs, '-F', '-s', '64m', *args, t.img)
             t.check(rc == 0, args, rc, out)
             rc, out = t.run(t.fsck, '-n', t.img)
-            t.check(rc == (8 if args else 0), args, 'fsck -n', rc, out)
+            t.check(rc == 0 and 'CLEAN' in out, args, 'fsck -n', rc, out)
             if not args:
                 t.refused('has an AdvFS volume on it')
     print('FAILED: %d' % t.nfail if t.nfail else 'PASS')
