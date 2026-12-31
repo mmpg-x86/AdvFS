@@ -143,6 +143,10 @@ int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
 #define LOG_BATCH_MAX	(ADVFS_LOG_GROUP_PAGES + ADVFS_LOG_TXN_PAGES)
 static_assert(LOG_BATCH_MAX <= BIO_MAX_VECS);	/* advfs_log_io() */
 
+/*
+ * A page that cannot be read fails this: it can be the mark of a clean log, or
+ * have a record, and nothing that is found without it can be relied on.
+ */
 int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 {
 	struct advfs_journal *j = &sbi->journal;
@@ -161,12 +165,13 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 	 * Raw read (not log_read_page) because the clean marker has
 	 * pgSafe=DIRTY and would fail safe-page validation. */
 	{
-		int rc = advfs_log_read_raw(sbi, 0, pg);
+		p = 0;
+		if (advfs_log_read_raw(sbi, 0, pg))
+			goto unreadable;
 
 		/* A torn page has something in it */
-		j->unused = rc == 0 && !memchr_inv(pg, 0, sizeof(*pg));
-		if (rc == 0 &&
-		    pg->hdr.curLastRec == (int16_t)-1 &&
+		j->unused = !memchr_inv(pg, 0, sizeof(*pg));
+		if (pg->hdr.curLastRec == (int16_t)-1 &&
 		    pg->hdr.pgType == ADVFS_PGT_FTXLOG &&
 		    pg->hdr.pgSafe == ADVFS_LOG_DIRTY) {
 			/* Clean log — start fresh from marker's LSN. The
@@ -184,8 +189,9 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 				    ADVFS_BS_BLKSIZE / 4] != 0;
 			for (p = 1; p < min(LOG_BATCH_MAX, j->log_pg_count);
 			    p++) {
-				if (advfs_log_read_raw(sbi, p, pg) ||
-				    !memchr_inv(pg, 0, sizeof(*pg)))
+				if (advfs_log_read_raw(sbi, p, pg))
+					goto unreadable;
+				if (!memchr_inv(pg, 0, sizeof(*pg)))
 					continue;
 				/* A torn one has to go as well */
 				j->restart = true;
@@ -205,7 +211,9 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 
 	/* Dirty log — scan for actual tail and track highest LSN */
 	for (p = 0; p < j->log_pg_count; p++) {
-		if (advfs_log_read_raw(sbi, p, pg) || !log_pg_is_valid(pg)) {
+		if (advfs_log_read_raw(sbi, p, pg))
+			goto unreadable;
+		if (!log_pg_is_valid(pg)) {
 			*tail_out = p;
 			j->next_lsn = highest_lsn + 1;
 			if (j->next_lsn == 0)
@@ -225,6 +233,11 @@ int advfs_log_find_tail(struct advfs_sb_info *sbi, uint32_t *tail_out)
 		j->next_lsn = 1;
 	kfree(pg);
 	return 0;
+
+unreadable:
+	pr_err("page %u of the log cannot be read\n", sbi->sb->s_id, p);
+	kfree(pg);
+	return -EIO;
 }
 
 /* ------------------------------------------------------------------ */
