@@ -565,7 +565,10 @@ repairing the sizes of the volumes.`  If a file needs it, as above, `-y` makes
 all other repairs, says `What the volumes say about their sizes was not
 repaired: with the larger one, the next run would free a file.` and exits with
 4.  A further `-y` changes nothing.  A volume whose copy of the domain root was
-left out cannot be mounted until the size is settled.
+left out cannot be mounted until the size is settled.  A size that cannot be
+that of the volume does not count as a smaller one: one that ends before two
+files of the volume itself, or before its storage bitmap if that is really
+there.
 
 `-S` does not get the contents of the file with the damaged header: the copy
 reads as zeros, with `not complete: the file has no valid extent record`.  To
@@ -583,7 +586,9 @@ settle it, first make a copy of all volumes.
 - Making the sizes equal by hand loses data while the header is damaged.  With
   the larger size in all places, `-y` frees the file.  With the smaller size,
   `-y` cuts off what is behind it, from this file and from the other owner of
-  the block.  Do the latter only if the smaller size is known to be right.
+  the block.  Copies that `-y` made of shared blocks while the sizes differed
+  can be behind the smaller size, and are cut off with it too.  Do the latter
+  only if the smaller size is known to be right.
 
 The message can also end with `, and so has another one with the same blocks`.
 Either of the two files can have the right map, so neither is written, and
@@ -705,8 +710,9 @@ Nothing is written, not even the replayed journal, if:
 - a loop device has taken the image since it was opened,
 - the repairs do not come to an end,
 - `-y` has no space for a copy of shared blocks,
-- a file needs the smaller size of a volume, and the other repairs would change
-  which size is used, so the next run could free it,
+- a file needs the smaller size of a volume, and after the other repairs
+  something in use would be behind the size that the next run uses, or there
+  would be no smaller size in front of the first block that the file shares,
 - a volume is missing,
 - there is not enough memory for the check.  `fsck_advfs` then says
   `Not enough memory.` and exits with 8.
