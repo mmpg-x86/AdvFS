@@ -214,6 +214,52 @@ volume. In one directory four programs made 8,800 names. The crash part cuts the
 power at points of a recorded run. The images are checked by `check.py`, by HP's
 `fixfdmn` and by HP's recovery code.
 
+### xfstests on the Tru64 layout, 2026-12-31
+
+The first run of the xfstests group quick (652 tests) with
+`scripts/qemu-xfstests.sh -T`, on a Linux 6.18.44 debug kernel (KASAN,
+lockdep). The code is from branches that are not on main yet (deleting,
+renaming, fragments), on top of main at `eda5c8c8`. After each test
+[`check.py`](../../tests/tru64-image/check.py) checks the volume.
+
+| Pass | Not run | Fail |
+|---|---|---|
+| 156 | 481 | 15 |
+
+The 15 failures:
+
+| Tests | Cause | Now |
+|---|---|---|
+| 108, 409, 410, 411, 731 | Test setup: mounts made by a test itself did not have `tru64_write` | Pass, since the script and the patch know the layout |
+| 321, 520, 782, 784, 790, 792 | Test setup: `quota.user` and `quota.group` in the root directory | Pass, the same way |
+| 402 | Test setup: times have 32 bits of seconds | Passes, the same way |
+| 563 | A real mistake: writeback was not charged to the cgroup of the writer | Passes with the fix (branch `kernel/tru64-cgroup`) |
+| 805 | A mistake of the kernel's block layer; it fails on our own layout too on 6.18 | Passes on 7.4 |
+| 704 | Needs direct I/O, which files on Tru64 volumes do not have yet | Open |
+
+Why tests did not run, the largest groups:
+
+| Needs | Tests |
+|---|---|
+| Reflink or dedupe | 159 |
+| `fallocate` in all its forms (allocate, punch, zero, collapse, insert) | about 77 |
+| Direct I/O | 42 |
+| Encryption | 23 |
+| Extended attributes of users | 23 |
+| `shutdown` ioctl | 18 |
+| exchangerange | 18 |
+| ACLs | 15 |
+| Swap files | 12 |
+| fsverity | 10 |
+| O_TMPFILE | 4 |
+| NFS export | 4 |
+
+Of these, direct I/O, `fallocate`, user attributes, ACLs, shutdown, swap files,
+O_TMPFILE and NFS export are there on our own version 4 and are what is left to
+do for the Tru64 layout; the others AdvFS does not have at all.
+
+The longer group auto is not finished, so it has no result yet.
+
 ### Volumes made by the module and an independent reader, 2026-12-30
 
 Code of main at `eda5c8c8`. The volumes are in the Tru64 version 4 layout,
@@ -267,8 +313,8 @@ changes one byte in a generated volume and asks `fsck_advfs -n` and `fixfdmn`.
 
 ## Honest gaps
 
-- No xfstests run exists on a Tru64 layout volume. It needs removing and
-  renaming files, which is not built.
+- The xfstests run on volumes in the Tru64 layout used code that is not on main
+  yet, and only the group quick.
 - Removing and renaming files and giving fragments back are not built, so they
   are not tested.
 - No real Tru64 system has looked at anything that the project wrote. Nobody in

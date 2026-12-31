@@ -9,7 +9,7 @@
 #
 # Usage:
 #   scripts/qemu-xfstests.sh [-j VMs] [-t seconds] [-s size] [-o results-dir] \
-#       [-d partition]... [-A] [-O] <bzImage> <advfs.ko> -g <group> | generic/NNN... | tests/vm/NAME.sh...
+#       [-d partition]... [-A] [-O] [-T] <bzImage> <advfs.ko> -g <group> | generic/NNN... | tests/vm/NAME.sh...
 #
 # tests/vm has tests of our own. They run in the same VM in place of xfstests
 # and pass if they exit with 0. A line "# kernel parameters: ..." in one of them
@@ -29,6 +29,9 @@
 #
 # -O runs the tests on overlayfs with all its layers on AdvFS, as for containers.
 # -g then also takes tests of tests/overlay.
+#
+# -T makes all volumes in the layout of Tru64 and mounts them with tru64_write. After
+# each test tests/tru64-image/check.py looks at them in place of fsck_advfs.
 #
 # Programs that some tests need and that the host does not have can be in
 # $ADVFS_DATA_DIR/guest-tools (or $GUEST_TOOLS_DIR): bin, lib and etc.
@@ -69,9 +72,10 @@ OUT=
 DISKS=()
 ATOMIC=
 OVERLAY=
+TRU64=
 die() { echo "qemu-xfstests: $*" >&2; exit 2; }
 
-while getopts j:t:s:o:d:AO opt; do
+while getopts j:t:s:o:d:AOT opt; do
 	case $opt in
 	j) JOBS=$OPTARG ;;
 	t) LIMIT=$OPTARG ;;
@@ -80,6 +84,7 @@ while getopts j:t:s:o:d:AO opt; do
 	d) DISKS+=("$OPTARG") ;;
 	A) ATOMIC=1 ;;
 	O) OVERLAY=1 ;;
+	T) TRU64=1 ;;
 	*) die "bad option" ;;
 	esac
 done
@@ -207,6 +212,7 @@ size=$((size / 1048576))
 # a small snapshot of the volume have no room for it to be written then.
 log=
 [ "$size" -lt 64 ] || [ "$size" -gt 1024 ] || [[ " $* " == *" -"[ls]" "* ]] || log="-l 4m"
+[ ! -f /opt/advfs/check.py ] || log="$log -T"
 mkfs() { /opt/advfs/mkfs_advfs "$@" $log -s "${size}m" -d xfstests -f default "${args[@]}" </dev/null; }
 args=("$@")
 mkfs > /tmp/mkfs.out 2>&1
@@ -223,6 +229,11 @@ MKFS
 # fsck(8) and xfstests pass options that fsck_advfs does not have
 cat > "$I/opt/advfs/fsck.advfs" <<'FSCK'
 #!/bin/bash
+if [ -f /opt/advfs/check.py ]; then
+	# The module does not write through the page cache of the device
+	blockdev --flushbufs "${@: -1}"
+	exec python3 /opt/advfs/check.py "${@: -1}"
+fi
 exec /opt/advfs/fsck_advfs "${@: -1}"
 FSCK
 # The xfs_io of the host can be too old for some tests
@@ -318,6 +329,17 @@ export LOGWRITES_DEV=/dev/vdc
 export SCRATCH_MNT=/mnt/scratch
 export RESULT_BASE=/tmp/results
 CONFIG
+if [ -n "$TRU64" ]; then
+	cp "$ROOT/tests/tru64-image/check.py" "$I/opt/advfs/"
+	# Some tests mount without the options of xfstests. mount(8) asks this
+	# program for all of them.
+	mkdir "$I/opt/sbin"
+	cat > "$I/opt/sbin/mount.advfs" <<'MOUNT'
+#!/bin/bash
+exec mount -i -t advfs "$@" -o tru64_write
+MOUNT
+	chmod +x "$I/opt/sbin/mount.advfs"
+fi
 
 cat > "$I/init" <<'INIT'
 #!/opt/busybox sh
@@ -350,6 +372,9 @@ cp -r /opt/xfstests/. /xfstests/ || $B poweroff -f
 ! $B grep -q advfs_images /proc/cmdline || $B mount -t 9p -o ro,$P images /images ||
     $B poweroff -f
 $B mount -t 9p -o $P out /out || $B poweroff -f
+[ ! -d /opt/sbin ] ||
+    $B mount -t overlay -o lowerdir=/opt/sbin:/usr/sbin overlay /usr/sbin ||
+    $B poweroff -f
 export PATH=/opt/advfs:/usr/sbin:/usr/bin HOME=/root TERM=dumb
 [ ! -d /opt/advfs/lib ] || export LD_LIBRARY_PATH=/opt/advfs/lib
 export HOST_OPTIONS=/etc/xfstests.config
@@ -378,7 +403,7 @@ fi
 	sed -i 's,/dev/vdb,/dev/vdc,; /LOGWRITES/d' /etc/xfstests.config
 . /etc/xfstests.config
 insmod /opt/advfs.ko $(cat /opt/advfs/module-args) && mkfs.advfs $TEST_DEV >/tmp/mkfs.log 2>&1 &&
-    mount -t advfs $TEST_DEV /mnt/test && umount /mnt/test ||
+    mount -t advfs $TEST_FS_MOUNT_OPTS $TEST_DEV /mnt/test && umount /mnt/test ||
     { cat /tmp/mkfs.log; echo "XFSTESTS_SETUP_FAILED"; sync; $B poweroff -f; }
 # For overlayfs, xfstests only empties the file systems
 ! grep -q advfs_overlay /proc/cmdline || mkfs.advfs $SCRATCH_DEV >/dev/null 2>&1
