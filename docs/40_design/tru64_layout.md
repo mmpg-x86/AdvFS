@@ -52,11 +52,11 @@ the project's test runs.
   alone is not a proof.
 - HP's recovery code replays logs that the test generator wrote, and every byte
   is compared. This test is on main.
-- HP's recovery code also replayed records that the writer in `lib/advfs` made,
-  for versions 3 and 4, also with pages missing or torn, and every byte was as
-  expected. That was a test by hand during review, with the library alone. It
-  is not on main yet as an automated test. On main the library's records have a
-  unit test, which reads them the way Tru64 does.
+- HP's recovery code also replays records that the writer in `lib/advfs` makes,
+  for versions 3 and 4, and every byte is compared. In some of them pages are
+  missing or torn, and then none of the record may be applied. The test is
+  [`test-log-writer.py`](../../tests/hp-tools/test-log-writer.py), a part of
+  `make check` in `tests/hp-tools`.
 - HP's recovery code accepted and replayed the logs that the module wrote on
   generated version 4 volumes. The test is
   [`tests/vm/tru64-write.sh`](../../tests/vm/tru64-write.sh), see
