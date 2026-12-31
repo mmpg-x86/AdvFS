@@ -83,6 +83,8 @@ static void advfs_uw_done(struct advfs_unwritten *uw, loff_t from, loff_t to)
 	list_for_each_entry_safe(r, next, &uw->ranges, list) {
 		if (r->from >= to || r->to <= from)
 			continue;
+		/* With an old lookup, a write would clear the block */
+		smp_store_release(&uw->gen, uw->gen + 1);
 		if (r->from < from && r->to > to) {
 			spare->from = to;
 			spare->to = r->to;
