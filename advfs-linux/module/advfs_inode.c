@@ -2796,17 +2796,22 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 	 * it was cut off meanwhile, nobody knows what is on disk. What could
 	 * not be written is cleared. If that does not work either, the size on
 	 * disk stays in front of it. advfs_write_inode() has the error for
-	 * that, and all the rest is stored. */
+	 * that, and all the rest is stored. After a truncate, there can be
+	 * something to clear in the block with the end, too. */
 	while (S_ISREG(inode->i_mode) &&
-	    i_size_read(inode) > ii->uw.safe_size) {
+	    (i_size_read(inode) > ii->uw.safe_size ||
+	    advfs_uw_any(&ii->uw))) {
 		loff_t from = ii->uw.safe_size, size = i_size_read(inode);
 		unsigned int cuts = ii->size_cuts;
 
 		mutex_unlock(&ii->xt_lock);
 		/* The error is for the one who has written the data */
-		filemap_fdatawrite_range(inode->i_mapping, from, size - 1);
-		filemap_fdatawait_range_keep_errors(inode->i_mapping, from,
-		    size - 1);
+		if (size > from) {
+			filemap_fdatawrite_range(inode->i_mapping, from,
+			    size - 1);
+			filemap_fdatawait_range_keep_errors(inode->i_mapping,
+			    from, size - 1);
+		}
 		advfs_uw_fix(inode, &ii->uw, &ii->xt_lock, advfs_iomap_begin);
 		mutex_lock(&ii->xt_lock);
 		if (cuts == ii->size_cuts) {
