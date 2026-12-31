@@ -26,6 +26,8 @@ enum t64_sev { ERR, LEAK };
 #define C_SEEN		0x04U	/* a chain has it */
 #define C_FREE		0x08U	/* it is in the list of its page */
 #define C_LOST		0x10U	/* its page cannot be read */
+#define C_DEL		0x20U	/* the first one of a file in a list of deleted
+				 * files */
 
 struct t64_cellst {
 	uint32_t	 set, set_seq, num, seq;
