@@ -126,7 +126,25 @@
  		echo "$s64min $s64max"
  		;;
  	overlay)
-@@ -5975,7 +5978,7 @@
+@@ -3339,6 +3342,17 @@
+ 	_scratch_unmount
+ }
+ 
++# Tests that expect allocated space without data to be marked as unwritten. AdvFS
++# writes zeros there, only format version 5 has the mark: its magic is at 128 KiB.
++_require_unwritten_space()
++{
++	[ "${OVL_BASE_FSTYP:-$FSTYP}" = advfs ] || return 0
++
++	local magic=$(od -An -tx4 -j131072 -N4 ${OVL_BASE_TEST_DEV:-$TEST_DEV})
++	[ "${magic// }" = 53466441 ] ||
++		_notrun "this version of the AdvFS format has no mark for unwritten space"
++}
++
+ # Check that a fs has enough free space (in 1024b blocks)
+ #
+ _require_fs_space()
+@@ -5975,7 +5989,7 @@
  # fs labels, and extended attribute names) as raw byte sequences.
  _require_names_are_bytes() {
          case "$FSTYP" in
@@ -135,7 +153,7 @@
  		# do nothing
  	        ;;
  	*)
-@@ -6380,6 +6383,10 @@
+@@ -6380,6 +6394,10 @@
  			return 0
  		fi
  		;;
@@ -146,6 +164,16 @@
  	esac
  
  	_notrun "$FSTYP does not support fanotify ioerrors"
+--- a/tests/generic/009
++++ b/tests/generic/009
+@@ -16,6 +16,7 @@
+ _require_xfs_io_command "fzero"
+ _require_xfs_io_command "fiemap"
+ _require_xfs_io_command "falloc"
++_require_unwritten_space
+ _require_test
+ 
+ testfile=$TEST_DIR/009.$$
 --- a/tests/generic/020
 +++ b/tests/generic/020
 @@ -146,6 +146,11 @@
@@ -160,6 +188,26 @@
  	nfs)
  		# NFS doesn't provide a way to find out the max_attrval_size for
  		# the underlying filesystem, so just use the lowest value above.
+--- a/tests/generic/092
++++ b/tests/generic/092
+@@ -25,6 +25,7 @@
+ _require_test
+ _require_xfs_io_command "falloc"
+ _require_xfs_io_command "fiemap"
++_require_unwritten_space
+ 
+ # If the truncation sizes (5M/7M) aren't aligned with the file allocation unit
+ # length, then the FIEMAP output will show blocks beyond EOF.  That will cause
+--- a/tests/generic/094
++++ b/tests/generic/094
+@@ -23,6 +23,7 @@
+ _require_odirect
+ _require_xfs_io_command "fiemap"
+ _require_xfs_io_command "falloc"
++_require_unwritten_space
+ 
+ fiemapfile=$TEST_DIR/$seq.fiemap
+ 
 --- a/tests/generic/486
 +++ b/tests/generic/486
 @@ -47,6 +47,8 @@
@@ -171,6 +219,26 @@
  
  $here/src/attr_replace_test -m $max_attr_size $SCRATCH_MNT/hello
  $ATTR_PROG -l $SCRATCH_MNT/hello >>$seqres.full 2>&1
+--- a/tests/generic/677
++++ b/tests/generic/677
+@@ -27,6 +27,7 @@
+ _require_dm_target flakey
+ _require_xfs_io_command "falloc" "-k"
+ _require_xfs_io_command "fiemap"
++_require_unwritten_space
+ _require_odirect
+ 
+ rm -f $seqres.full
+--- a/tests/generic/679
++++ b/tests/generic/679
+@@ -18,6 +18,7 @@
+ _require_scratch
+ _require_xfs_io_command "falloc"
+ _require_xfs_io_command "fiemap"
++_require_unwritten_space
+ 
+ # This test is currently not valid for xfs, see the following thread for details:
+ #
 --- a/tests/generic/745
 +++ b/tests/generic/745
 @@ -36,7 +36,7 @@
@@ -229,3 +297,23 @@
      *)
          _notrun "$FSTYP does not support atomic writes"
          ;;
+--- a/tests/generic/796
++++ b/tests/generic/796
+@@ -16,6 +16,7 @@
+ _require_scratch
+ _require_xfs_io_command "falloc" "-k"
+ _require_xfs_io_command "fiemap"
++_require_unwritten_space
+ 
+ _fixed_by_fs_commit btrfs c562ba61fc5e \
+ 	"btrfs: fix incorrect i_size after remount caused by KEEP_SIZE prealloc gap"
+--- a/tests/generic/797
++++ b/tests/generic/797
+@@ -17,6 +17,7 @@
+ _require_scratch
+ _require_xfs_io_command "falloc" "-k"
+ _require_xfs_io_command "fiemap"
++_require_unwritten_space
+ 
+ _fixed_by_fs_commit btrfs 080ecbd05432 \
+ 	"btrfs: mark file extent range dirty after converting prealloc extents"
