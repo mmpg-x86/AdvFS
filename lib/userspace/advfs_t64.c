@@ -2612,7 +2612,7 @@ advfs_t64_log_show(advfs_dom_t *dom, FILE *out, const char *pre,
 		res->version = t.version;
 		log_state(&t, &res->crash, &res->need);
 		rc = advfs_t64_replay(&t, watch, res);
-		if (res->why != NULL)
+		if (rc != ADVFS_E_NOMEM && res->why != NULL)
 			rc = ADVFS_E_OK;
 	}
 	/* These are only for their messages.  They need what is in the log, if
