@@ -51,11 +51,12 @@ module gate $G > /dev/null && module gate $L > /dev/null && tooldir gate > /dev/
 }
 
 # The results of a run. A test that has passed while a processor of its guest stood still gets
-# no "!", see host_stall. It is in stalls.txt
+# no "!", see host_stall, and the same for injected_oom. It is in stalls.txt
 results() {
 	local res secs t flag
 	while read -r res secs t flag; do
-		if [ "$flag" = "!" ] && [ "$res" = pass ] && host_stall "$RUN/${t//\//-}"; then
+		if [ "$flag" = "!" ] && [ "$res" = pass ] &&
+		    { host_stall "$RUN/${t//\//-}" || injected_oom "$RUN/${t//\//-}"; }; then
 			echo "$t $RUN" >> "$O/stalls.txt"
 			flag=
 		fi

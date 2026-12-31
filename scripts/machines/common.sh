@@ -169,6 +169,17 @@ host_stall() { # folder of a test
 		/Call Trace:/ { n++; if (!at || NR - at > 80 || (!serial && n == 1)) bad = 1; at = NR }
 		END { exit bad || !n }' "$1/console.log"
 }
+# Are all kernel reports of the test with injected errors about memory that the kernel itself,
+# not AdvFS, did not get? The kernel prints a trace for that, fork() for example
+injected_oom() { # folder of a test
+	[[ $1 == *machine-faults.sh ]] && [ -s "$1/kernel-bugs.txt" ] &&
+	    ! grep -qv 'Call Trace:' "$1/kernel-bugs.txt" &&
+	    awk '/allocation failed, mode:|page allocation failure: order:/ { at = NR }
+		/Call Trace:/ { n++; if (!at || NR - at > 6) bad = 1; at = 0; trace = 1 }
+		trace && /\[advfs\]/ { bad = 1 }
+		/<\/TASK>/ { trace = 0 }
+		END { exit bad || !n }' "$1/console.log"
+}
 # The first real line that the kernel has reported, without what changes each time
 kernel_line() {
 	grep -avE 'Call Trace:' "$1" | head -n 1 | tr -d '\r' |
@@ -184,11 +195,17 @@ triage() {
 		if [ "$flag" = "!" ] && [ "$res" = pass ] && host_stall "$d"; then
 			say "$t on $2: a processor of the guest stood still, this computer is overloaded" >&2
 			continue
+		elif [ "$flag" = "!" ] && [ "$res" = pass ] && injected_oom "$d"; then
+			say "$t on $2: the kernel says that it got no memory, as the test wants" >&2
+			continue
 		elif [ "$flag" = "!" ]; then
 			line=$(kernel_line "$d/kernel-bugs.txt")
 			name="kernel-$2-${line:-$t}"
 			line="$t on $2: $line"
 		elif [ "$res" = pass ] || [ "$res" = notrun ]; then
+			# What it has counted, the number of power cuts say
+			grep -ahE '^\[[0-9]+\] [0-9]+ rounds' "$d"/{long,faults}.txt 2>/dev/null |
+			    tail -n 1 >> "$1/tally.txt"
 			rm -r -f "${d:?}"
 			continue
 		else
