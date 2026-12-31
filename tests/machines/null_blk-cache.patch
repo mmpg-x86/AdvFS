@@ -1,0 +1,31 @@
+From: mmpg-x86 <1118727+mmpg-x86@users.noreply.github.com>
+Subject: null_blk: put every write into the write cache
+
+null_insert_page() looks for a page to write to with null_lookup_page(), which
+takes the page of the medium if the cache has none. So only the first write to
+a page goes to the cache. All later ones are on the medium at once, without a
+flush, and survive when the power is turned off. A test of power cuts then
+finds much less than it should.
+
+Only look in the store that the write is for.
+
+--- a/main.c
++++ b/main.c
+@@ -986,7 +986,7 @@
+ 	u64 idx = sector >> PAGE_SECTORS_SHIFT;
+ 	struct nullb_page *t_page, *cur;
+ 
+-	t_page = null_lookup_page(nullb, sector, true, ignore_cache);
++	t_page = __null_lookup_page(nullb, sector, true, !ignore_cache);
+ 	if (t_page)
+ 		return t_page;
+ 
+@@ -1019,7 +1019,7 @@
+ 	null_free_page(t_page);
+ out_lock:
+ 	spin_lock_irq(&nullb->lock);
+-	return null_lookup_page(nullb, sector, true, ignore_cache);
++	return __null_lookup_page(nullb, sector, true, !ignore_cache);
+ }
+ 
+ static int null_flush_cache_page(struct nullb *nullb, struct nullb_page *c_page,

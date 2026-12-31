@@ -373,6 +373,9 @@ int blkdev_issue_flush(struct block_device *bdev);
 struct inode {
 	unsigned long i_ino;
 };
+struct advfs_unwritten {		/* of files, which the log does not use */
+	int unused;
+};
 typedef struct {
 	u32 val;
 } kuid_t, kgid_t;

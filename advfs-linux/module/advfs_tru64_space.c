@@ -1618,7 +1618,7 @@ static int t64_add_blocks(struct inode *inode, u32 page, u32 count, u32 start)
 	up_write(&ti->map_sem);
 	inode_add_bytes(inode, (loff_t)count * ADVFS_PGSZ);
 	if (whole) {
-		ti->safe_size = size;
+		ti->uw.safe_size = size;
 		i_size_write(inode, size);
 	}
 	t64_txn_commit(sb);
@@ -1904,7 +1904,7 @@ int t64_cut(struct inode *inode, loff_t size)
 
 	mutex_lock(&ti->map_lock);
 	nofs = memalloc_nofs_save();
-	ti->safe_size = min(ti->safe_size, size);
+	advfs_uw_cut(inode, &ti->uw, size);
 	ti->size_cuts++;
 	l = ti->file.map.stripe;
 	done = !ti->file.map.pages || l->e[l->count - 1].page <= first;

@@ -8,6 +8,7 @@
 """Usage: check.py [-c] volume-1 [volume-2 ...]
 -c: after a crash, which can leave files with blocks behind their ends"""
 
+import mmap
 import struct
 import sys
 
@@ -27,7 +28,9 @@ def need(cond, *what):
 
 class Vol:
     def __init__(self, path):
-        self.d = open(path, 'rb').read()
+        with open(path, 'rb') as f:
+            # The size of a device is where it ends
+            self.d = mmap.mmap(f.fileno(), f.seek(0, 2), access=mmap.ACCESS_READ)
         self.v4 = struct.unpack_from('<I', self.d, 32 * 512 + 12)[0] >> 27
         need(self.v4 in (2, 3, 4), 'version', self.v4)
         self.v4 = self.v4 == 4

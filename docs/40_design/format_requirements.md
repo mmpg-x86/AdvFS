@@ -141,7 +141,9 @@ of the BMT to 3. The other pages keep the 2.
 ### What works today
 
 - On main, the module mounts it read-only.
-- `advfsdb metadump` copies its metadata.
+- `advfsdb` shows it, without writing, and `advfsdb metadump` copies its
+  metadata.
+- `fsck_advfs -n` checks it.
 - `fsck_advfs -S` copies its files out, and `advfs-migrate` copies them to a new
   volume. See [fsck_advfs.md](../20_tools/fsck_advfs.md#volumes-of-tru64-unix)
   and [advfs-migrate.md](../20_tools/advfs-migrate.md).
@@ -253,9 +255,10 @@ The [common proofs](#how-it-is-proven-2) apply.
 - The module reads clones, domains of several volumes, striped files, property
   lists and fragments. Striped files, property lists, index files, symbolic
   links and device nodes have not been tested on a real volume.
-- `fsck_advfs -S` copies files out. Other modes of `fsck_advfs` refuse the
-  volume. So does `advfs-replay`. Of the commands of `advfsdb`, only `metadump`
-  takes it.
+- `fsck_advfs -n` checks the volume and `-S` copies files out. `-p` and `-y`
+  refuse it. `advfs-replay` only shows its log.
+- `advfsdb` shows the volume and does not write to it. It refuses `log`,
+  `export`, `frag`, `repair`, `poke` and `--rw`.
 - `advfs-migrate` copies the files to a new volume.
 - `fsck_advfs -S` and `advfs-migrate` apply the Tru64 log in memory, and do not
   change the disk. `advfsdb metadump` copies what is on the disk, and says if
@@ -310,15 +313,11 @@ As for [version 3](#version-3), with these differences:
   least 512 pages. It is not the default. See
   [mkfs_advfs.md](../20_tools/mkfs_advfs.md#volumes-in-the-layout-of-tru64-unix).
 - With the mount option `tru64_write`, which is for tests only, the module
-  overwrites blocks that a file already has, and changes its times and mode. It
-  does not let files grow, fill holes, create or remove files, or change the
-  owner or the group.
-- On the branch `kernel/tru64-space`, in review and not on main, it also lets
-  files grow and shrink, fills holes and changes owner and group. See
-  [tru64_write_steps.md](tru64_write_steps.md).
-- On the branch `kernel/tru64-create`, not on main, it also makes files,
-  directories, links, symbolic links and device nodes. It does not remove or
-  rename files.
+  overwrites blocks that a file already has, and changes its times and mode.
+- It also lets files grow and shrink, fills holes and changes owner and group
+  (on main since PR 73). See [tru64_write_steps.md](tru64_write_steps.md).
+- It also makes files, directories, links, symbolic links and device nodes (on
+  main since PR 78). It does not remove or rename files.
 - It refuses to write, with a message, among others: several volumes, clones,
   damaged filesets, a log with changes that only Tru64 can finish, and devices
   that cannot write blocks of 512 bytes. All real Tru64 test volumes are

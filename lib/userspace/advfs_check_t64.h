@@ -1,0 +1,79 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * advfs_check_t64.h -- between the parts of the check of Tru64 domains.
+ */
+
+#ifndef _ADVFS_CHECK_T64_H_
+#define _ADVFS_CHECK_T64_H_
+
+#include <stdarg.h>
+#include <stdio.h>
+
+#include "advfs_check.h"
+#include "advfs_t64.h"
+
+#define MAX_MSGS	20U	/* of one kind */
+#define MAX_KINDS	64U
+#define NONE		ADVFS_XTNT_TERM
+/* What the tag directories have as their fileset (was: staticRootTagDirTag) */
+#define ROOT_SET	(0U - 2U)
+
+enum t64_sev { ERR, LEAK };
+
+/* What is known of an mcell */
+#define C_USED		0x01U	/* it has a tag */
+#define C_PRIM		0x02U	/* the first one of a file */
+#define C_SEEN		0x04U	/* a chain has it */
+#define C_FREE		0x08U	/* it is in the list of its page */
+#define C_LOST		0x10U	/* its page cannot be read */
+
+struct t64_cellst {
+	uint32_t	 set, set_seq, num, seq;
+	uint32_t	 flags;
+};
+
+/* The mcells of a BMT, or of an RBMT */
+struct t64_table {
+	const advfs_map_t *map;
+	bool		 rsvd;		/* that of the reserved files */
+	uint32_t	 vd;
+	uint32_t	 npages;
+	struct t64_cellst *cell;
+};
+
+struct t64_ck {
+	advfs_t64_t	 t;
+	FILE		*out;
+	bool		 verbose;
+	advfs_check_res_t *res;
+	struct t64_table *bmt, *rbmt;	/* for each volume; version 3 has no
+					 * RBMT */
+	uint32_t	 setdir_pages;	/* of the directory of the filesets */
+	const char	*kind[MAX_KINDS];
+	uint32_t	 kindcnt[MAX_KINDS];
+	uint32_t	 nkinds;
+};
+
+void advfs_t64_problem(struct t64_ck *ck, enum t64_sev sev, const char *fmt,
+    ...) __attribute__((format(printf, 3, 4)));
+
+/* The same, with where in front of it */
+void advfs_t64_vproblem(struct t64_ck *ck, enum t64_sev sev, const char *where,
+    const char *fmt, va_list ap) __attribute__((format(printf, 4, 0)));
+
+/* What each table is called */
+const char *advfs_t64_table_name(const struct t64_ck *ck,
+    const struct t64_table *tb);
+
+/*
+ * The parts of an mcell that can be judged without the rest of its file.
+ * heads: it is the one with the heads of the lists, and belongs to no file.
+ */
+void advfs_t64_check_cell(struct t64_ck *ck, const struct t64_table *tb,
+    uint32_t page, uint32_t cell, const advfs_mcell_t *mc, bool heads);
+
+/* What the files of a fileset say about themselves, their names, the frags and
+ * the quotas */
+void advfs_t64_check_files(struct t64_ck *ck, const advfs_t64_set_t *s);
+
+#endif /* _ADVFS_CHECK_T64_H_ */

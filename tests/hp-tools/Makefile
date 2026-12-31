@@ -86,10 +86,12 @@ build/log-writer.so: ../../lib/advfs/advfs_t64_log.c build/done \
 
 # The generated volumes
 check: fixfdmn recover replayed build/log-writer.so
-	$(MAKE) -C ../tru64-image images/done advfsdb_san mkfs_san
+	$(MAKE) -C ../tru64-image images/done advfsdb_san mkfs_san \
+	    fsck_san
 	./check.sh $(IMAGES) ../tru64-image/advfsdb_san ../tru64-image/mkfs_san
 	python3 test-recover.py
 	python3 test-log-writer.py
+	python3 test-damage.py ../tru64-image/fsck_san $(IMAGES)
 
 # make judge VOLUMES="1.img 2.img": all volumes of one domain
 judge: fixfdmn

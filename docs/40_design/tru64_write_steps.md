@@ -4,10 +4,9 @@ This is about the Linux kernel module and volumes in the Tru64 layout, version
 4, mounted with `tru64_write`. The option is for tests only. All real Tru64 test
 volumes are still refused.
 
-**State:** main only overwrites blocks that a file already has, and changes
-times and mode. Using and freeing space is on the branch `kernel/tru64-space`,
-in review. New files and names are on the branch `kernel/tru64-create`, which
-builds on it. Neither is on main.
+**State:** all of this is on main. Using and freeing space is on main since
+PR 73, new files and names since PR 78. Removing and renaming files is not
+built.
 
 The layout facts that the code relies on are in
 [tru64_layout.md](tru64_layout.md#what-the-module-relies-on-when-it-uses-and-frees-space)
@@ -23,6 +22,7 @@ The test numbers are in
 | `advfs_tru64_name.c` | New files, directories and names |
 | `advfs_tru64_write.c` | Writes, the size, mmap, fsync, mount and unmount |
 | `advfs_tru64_jnl.c` | Transactions, the log, when freed blocks are given back |
+| `advfs_unwritten.c` | Blocks whose data could not be written, also used for our own layout |
 
 ## Rules for all changes
 
@@ -52,7 +52,7 @@ block takes these steps.
 | 5 | One transaction: bits in the bitmap, the extent, the use in the quota files | The old size. The file can have blocks behind its end |
 | 6 | The data goes to the page cache | As after step 5 |
 | 7 | Writeback writes the data | As after step 5 |
-| 8 | The size is stored: see below | The new size with the new data |
+| 8 | The size is stored: see below | The new size with the new data. If a write of the data failed, see below |
 
 Notes:
 
@@ -71,15 +71,33 @@ Notes:
 ### Storing the size
 
 The size on the volume is never more than `safe_size`: up to there the blocks
-have what was written to them, or zeros.
+have what was written to them, or zeros. In front of `safe_size`, a failed
+write of a block leaves the size as it is.
 
-1. The module writes the range from `safe_size` to the size, and waits for it.
-2. If any data write of the file has failed since the inode was read, the size
-   is not stored. The call gets the error.
-3. Then a transaction writes the size with the other stat data.
+A write of new data behind `safe_size` can fail. Its page is clean then, and
+nobody writes it again. So the module notes the block before the page leaves
+writeback (`struct advfs_unwritten`). It does the same if writeback finds no
+place for a page.
 
-`map_lock` is dropped during step 1. If the file was cut off in that time, the
-loop starts again.
+| Step | What happens | A crash after it leaves |
+|---|---|---|
+| 1 | The range from `safe_size` to the size is written, and waited for | The old size |
+| 2 | Noted blocks are cleared on the device | The old size |
+| 3 | `safe_size` becomes the size, or the start of the first block that is still noted | The old size |
+| 4 | A transaction stores the size, at most `safe_size`, with the other stat data | Before the record is durable: the old size. After that: the new size. Blocks that were cleared are zeros |
+
+If a block cannot be cleared in step 2, the size on the volume stays in front of
+it. The rest of the inode is stored nevertheless, and the call gets `EIO`. The
+next one who stores the inode tries to clear it again. A later write of the
+block that gets to the disk ends this too.
+
+While a block is noted, a read that does not find it in the page cache gives
+zeros. A block that also has good data, in front of `safe_size`, is read as it
+is. A write to a noted block clears what it does not cover. Good data further
+up in the file stays. Who wrote the lost data gets the error from `fsync`.
+
+`map_lock` is dropped during steps 1 and 2. If the file was cut off in that
+time, the loop starts again.
 
 A quota file is different. It gets its size and its blocks in the same
 transaction, after all of them were cleared.
@@ -108,7 +126,8 @@ Each transaction of step 3:
 - ends the extent record there, or frees the mcell of a record that is empty,
 - takes the blocks off the quota of the owners,
 - stores the new size. If not all data up to there are written yet, it stores
-  the smaller `safe_size`, see [above](#storing-the-size).
+  the smaller `safe_size`, see [above](#storing-the-size). A cut also forgets
+  the noted blocks behind the new end.
 
 The first of them already stores that size. A crash between them leaves it, and
 some blocks behind the end, which Tru64 allows. The next truncate frees
@@ -282,8 +301,8 @@ When a file is read in:
 | Limit | What it means |
 |---|---|
 | Two ordinary files with the same block | On a damaged volume this is not found without a scan of all files. Only the blocks of reserved files, tag directories, frag files and quota files are checked |
-| A failed data write | After it, and after the page was dropped from memory, a read in the same mount can show what was in the block before |
-| Size after a failed data write | A larger size of that file is not stored any more while its inode is in memory |
+| A failed data write behind `safe_size` | The data of that block is lost. The blocks are noted in memory only. The size on the volume does not move over a block that could not be cleared |
+| A failed overwrite in front of `safe_size` | The block can keep old data of the same file, or a part of the new data |
 | Quota limits | Not enforced. Only the usage is kept |
 | Preallocation | None. No `fallocate`, no direct I/O |
 | Files whose end is in a fragment | Their size cannot change |

@@ -72,6 +72,8 @@ struct tagst {
 	bool		 guess;		/* the type is not what is on disk */
 	bool		 junk;		/* wrong type, and nothing in it */
 	bool		 broken;	/* its map or a name has an error left */
+	bool		 stays;		/* a wrong entry is left, others are known */
+	bool		 twice;		/* such an entry is a name of it */
 	bool		 no_target;	/* a symlink without its target */
 	bool		 deleted;	/* while it was in use */
 	bool		 fresh;		/* its attributes are new */
@@ -129,6 +131,7 @@ struct ck {
 	bool		 incomplete;	/* owners of blocks can be missing */
 	bool		 owners;	/* all mcells in use are claimed */
 	bool		 home_names;	/* home_named is set */
+	bool		 names_lost;	/* but some names cannot be read */
 	uint8_t		 named;		/* N_, for named of the tags */
 	bool		 maps;		/* those of the volumes are set */
 	bool		 crowded;	/* no space to separate shared blocks */
@@ -248,7 +251,8 @@ prob(struct ck *ck, enum sev sev, const char *fmt, ...)
 		ck->rleak++;
 	else
 		ck->rerr++;
-	if (ck->round == 1 && (sev == RISK || sev == NOFIX))
+	/* A repair can bring up what was hidden, so later rounds count, too */
+	if (sev == RISK || sev == NOFIX)
 		ck->res->nunsafe++;
 
 	for (i = 0; i < ck->nkinds && ck->kind[i] != fmt; i++)
@@ -1402,11 +1406,16 @@ check_vol_attr(struct ck *ck)
 	uint8_t buf[ADVFS_PGSZ];
 	const advfs_bmt_page_t *pg = (const void *)buf;
 	advfs_vol_attr_t *va;
-	uint32_t i;
+	uint32_t i, cnt;
+	bool fix;
 
 	for (i = 0; i < ck->dom->nvol; i++) {
 		const advfs_volume_t *v = &ck->dom->vol[i];
 
+		/* The repairs below write it to all places */
+		if (v->size_doubt)
+			(void)prob(ck, RISK, "volume %u: it is not sure that "
+			    "its size is %u blocks", v->vd, v->vd_blk_cnt);
 		if (advfs_rsv_read(ck->dom, v->vd, ADVFS_RSV_RBMT, 0, buf) !=
 		    ADVFS_E_OK)
 			continue;	/* reported already */
@@ -1417,15 +1426,24 @@ check_vol_attr(struct ck *ck)
 			    "attributes", v->vd);
 			continue;
 		}
-		if ((ADVFS_R16(va->vdIndex) == v->vd &&
-		    ADVFS_R32(va->vdBlkCnt) == v->vd_blk_cnt) ||
-		    v->vd_blk_cnt == 0)
+		cnt = v->vd_blk_cnt != 0 ? v->vd_blk_cnt : v->pgs;
+		if (ADVFS_R16(va->vdIndex) == v->vd &&
+		    ADVFS_R32(va->vdBlkCnt) == cnt)
 			continue;
-		if (prob(ck, SAFE, "volume %u, %u blocks: its attributes are "
-		    "for volume %u with %u blocks", v->vd, v->vd_blk_cnt,
-		    ADVFS_R16(va->vdIndex), ADVFS_R32(va->vdBlkCnt))) {
+		if (v->vd_blk_cnt == 0) {
+			/* member_make does the same */
+			fix = prob(ck, RISK, "volume %u: nothing tells its "
+			    "size, only that of its device, %u blocks", v->vd,
+			    cnt);
+		} else {
+			fix = prob(ck, SAFE, "volume %u, %u blocks: its "
+			    "attributes are for volume %u with %u blocks",
+			    v->vd, cnt, ADVFS_R16(va->vdIndex),
+			    ADVFS_R32(va->vdBlkCnt));
+		}
+		if (fix) {
 			va->vdIndex = ADVFS_W16((uint16_t)v->vd);
-			va->vdBlkCnt = ADVFS_W32(v->vd_blk_cnt);
+			va->vdBlkCnt = ADVFS_W32(cnt);
 			done(ck, advfs_rsv_write(ck->dom, v->vd,
 			    ADVFS_RSV_RBMT, 0, buf), "writing the RBMT");
 		}
@@ -1749,10 +1767,14 @@ check_super(struct ck *ck)
 			ck->incomplete = true;
 			continue;
 		}
-		cnt = advfs_dom_vol(ck->dom, i + 1U)->vd_blk_cnt;
-		if (cnt != 0 && ADVFS_R32(vm.vdBlkCnt) != cnt &&
-		    prob(ck, SAFE, "volume %u has %u blocks, but %u in the "
-		    "volume table", i + 1U, cnt, ADVFS_R32(vm.vdBlkCnt))) {
+		w = advfs_dom_vol(ck->dom, i + 1U);
+		cnt = w->vd_blk_cnt != 0 ? w->vd_blk_cnt : w->pgs;
+		/* A size that was not used must not count in the next round,
+		 * when other repairs have made this entry a good one */
+		if (ADVFS_R32(vm.vdBlkCnt) != cnt &&
+		    prob(ck, w->vd_blk_cnt != 0 ? SAFE : RISK, "volume %u has "
+		    "%u blocks, but %u in the volume table", i + 1U, cnt,
+		    ADVFS_R32(vm.vdBlkCnt))) {
 			vm.vdBlkCnt = ADVFS_W32(cnt);
 			memcpy(buf + ADVFS_VOL_MEMBER_TBL_OFF + i * sizeof(vm),
 			    &vm, sizeof(vm));
@@ -1833,6 +1855,7 @@ check_roots(struct ck *ck)
 	advfs_domain_root_t dr, dr2;
 	uint8_t buf[ADVFS_PGSZ];
 	const advfs_volume_t *v;
+	advfs_vol_member_t vm;
 	uint32_t i, magic;
 	bool valid;
 
@@ -1864,6 +1887,14 @@ check_roots(struct ck *ck)
 		magic = ADVFS_W32(MSFS_MAGIC);
 		memcpy(buf, &dr, sizeof(dr));
 		memcpy(buf + MSFS_MAGIC_OFFSET, &magic, sizeof(magic));
+		/* Its own entry counts again now, and could have another size.
+		 * With another index it is a copy of the table. */
+		if (member_get(buf, 0, &vm) && (member_ok(&vm, v->vd - 1U) ||
+		    advfs_vol_member_validate(&vm, 0) != ADVFS_E_OK)) {
+			member_make(&vm, v, &dr.domain_id);
+			memcpy(buf + ADVFS_VOL_MEMBER_TBL_OFF, &vm,
+			    sizeof(vm));
+		}
 		done(ck, advfs_dom_write(ck->dom, v->vd, MSFS_FAKE_SB_BLK,
 		    buf), "writing the superblock");
 	}
@@ -2245,15 +2276,21 @@ static void
 find_home_names(struct ck *ck)
 {
 	advfs_file_t f;
-	uint32_t num;
+	uint32_t num, bad;
 
 	ck->home_names = true;
+	ck->names_lost = false;
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (ck->tag[num].home.vd == 0 || advfs_file_open_cell(ck->dom,
 		    &ck->tag[num].home, &f) != ADVFS_E_OK)
 			continue;
-		if (looks_like_dir(ck, &f))
-			(void)advfs_dir_walk(ck->dom, &f, home_name, ck, NULL);
+		if (looks_like_dir(ck, &f)) {
+			(void)advfs_dir_walk(ck->dom, &f, home_name, ck, &bad);
+			if (bad > 0 || f.map.err != ADVFS_MAP_OK)
+				ck->names_lost = true;
+		} else if (f.has_attr && (f.attr.mode & S_IFMT) == S_IFDIR) {
+			ck->names_lost = true;
+		}
 		advfs_file_close(&f);
 	}
 }
@@ -3438,25 +3475,31 @@ chain_shared(struct ck *ck, const advfs_cell_ref_t *c)
 /*
  * Whether another mcell has a block of those in c, which has a damaged header,
  * or the volume itself uses it.  *same: the other one has a damaged header as
- * well, so either of them can be right.
+ * well, so either of them can be right.  *behind: these blocks are only on the
+ * volume if it is larger than one of its sizes says.
  */
 static bool
-map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same)
+map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 {
 	const struct volst *s = vol_st(ck, c->vd);
 	const struct raw *r, *o;
+	const uint32_t least = advfs_dom_vol(ck->dom, c->vd)->least;
 	uint32_t i, k, b;
 
-	*same = false;
+	*same = *behind = false;
 	for (i = 0; i < ck->nraw; i++) {
 		r = &ck->raw[i];
 		if (!cell_in(&r->ref, c, 1))
 			continue;
 		for (b = r->blk; b - r->blk < r->cnt; b++) {
-			if (bit_get(s->own, b) || bit_get(s->rsv, b)) {
+			if (!bit_get(s->own, b) && !bit_get(s->rsv, b))
+				continue;
+			*behind = least != 0 && b >= least;
+			if (!*behind) {
 				*same = false;
 				return true;
 			}
+			break;
 		}
 		for (k = 0; k < ck->nraw && !*same; k++) {
 			o = &ck->raw[k];
@@ -3465,7 +3508,7 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same)
 			    r->blk < o->blk + o->cnt;
 		}
 	}
-	return *same;
+	return *same || *behind;
 }
 
 /*
@@ -3544,7 +3587,7 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 	advfs_mcell_rec_t map;
 	advfs_extent_rec_t xr;
 	advfs_file_t g;
-	bool sure = false, same, unsure;
+	bool sure = false, same, behind, unsure;
 	uint32_t n;
 	int rc;
 
@@ -3564,7 +3607,14 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		    "files have its blocks", num);
 		return true;
 	}
-	if (map_shared(ck, &f->cell, &same)) {
+	if (map_shared(ck, &f->cell, &same, &behind)) {
+		if (behind) {
+			(void)prob(ck, NOFIX, "tag %u: the record with its "
+			    "extent map has a damaged header, and something "
+			    "else has some of its blocks, but these can be "
+			    "behind the end of the volume", num);
+			return true;
+		}
 		if (!same)
 			return false;
 		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
@@ -4069,7 +4119,11 @@ file_gone(struct ck *ck, const advfs_file_t *f)
 		    blocks_unused(ck, r->vd, r->blk, r->cnt))
 			return false;
 	}
-	return true;
+	/* Or the map of one of those is damaged, and has too many blocks.  If
+	 * a directory cannot be read, this file can have a name there. */
+	if (!ck->home_names)
+		find_home_names(ck);
+	return !ck->names_lost;
 }
 
 static int
@@ -4304,20 +4358,24 @@ blocks_left(const struct volst *v, uint32_t cnt)
 
 enum { DUP_NONE, DUP_FILE, DUP_META };
 
-/* Whether a block has an owner already, and what */
+/*
+ * Whether a block has an owner already, and what.  Only up to the first page of
+ * the RBMT no file can have one.  For all others, the map of the metadata can be
+ * the damaged one, and lead to a block of the file.  What is in the block does
+ * not tell: a file can have the same.
+ */
 static int
 dup_kind(const struct volst *s, const uint8_t *seen, uint32_t blk)
 {
 	if (!bit_get(s->dup, blk) || !bit_get(seen, blk))
 		return DUP_NONE;
-	return bit_get(s->rsv, blk) ? DUP_META : DUP_FILE;
+	return blk <= MSFS_RESERVED_BLKS ? DUP_META : DUP_FILE;
 }
 
 /*
  * Copy only the blocks of a run that another file has, to wherever there is
- * space.  What is in a block of the metadata is not from this file, so that
- * becomes a hole.  The runs that the file had before are still there, for the
- * caller.
+ * space.  A block that no file can have becomes a hole.  The runs that the file
+ * had before are still there, for the caller.
  */
 static int
 dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
@@ -4361,8 +4419,9 @@ dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
 
 /*
  * Look at the blocks of a run.  If one of them has an owner already, the file
- * gets a copy of the run, or without enough space in one piece, of these
- * blocks.  Returns the number of runs that it is now.
+ * gets a copy of the run.  Without enough space in one piece, or if no file can
+ * have one of them, only of these blocks.  Returns the number of runs that it is
+ * now.
  */
 static uint32_t
 dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
@@ -4375,11 +4434,14 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	bool clash = false, cut = false, fix = false;
 	advfs_run_t *old = f->map.run;
 	uint32_t b, to = 0, nrun = f->map.nrun, need = 0, pieces = 1;
-	int rc;
+	uint32_t zeros = 0;
+	int kind, rc;
 
 	for (b = x.blk; b < x.blk + x.cnt; b++) {
-		clash = clash || dup_kind(s, seen, b) != DUP_NONE;
-		need += dup_kind(s, seen, b) == DUP_FILE;
+		kind = dup_kind(s, seen, b);
+		clash = clash || kind != DUP_NONE;
+		need += kind == DUP_FILE;
+		zeros += kind == DUP_META;
 	}
 	if (clash && f->map.err == ADVFS_MAP_OK && !blocks_left(s, need)) {
 		/* The leaks can be enough for the next round */
@@ -4399,7 +4461,9 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	if (clash && !fix)
 		ck->mixed = true;
 	if (fix) {
-		rc = blocks_alloc(ck, x.vd, x.cnt, &to);
+		/* A copy of the whole run would have the superblock, too */
+		rc = zeros > 0 ? ADVFS_E_NOENT :
+		    blocks_alloc(ck, x.vd, x.cnt, &to);
 		if (rc == ADVFS_E_NOENT) {
 			cut = true;
 			rc = dup_pieces(ck, f, r, s, seen, !dir);
@@ -4425,6 +4489,12 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 			free(old);
 		}
 		done(ck, rc, "separating the blocks");
+		/* These are the first ones of the run */
+		if (rc == ADVFS_E_OK && zeros > 0)
+			fprintf(ck->opt->out, "        tag %u: pages %u-%u led "
+			    "to blocks that no file can have, and read as "
+			    "zeros now\n", f->tag.num, x.page,
+			    x.page + zeros - 1U);
 		if (rc == ADVFS_E_OK && !cut)
 			return 1;	/* the old blocks are not its own */
 	}
@@ -4565,13 +4635,13 @@ names_free(struct names *ns)
 	free(ns->slot);
 }
 
-/* Whether an entry with a problem stays.  What it was the name of has none
- * that is known then, but must not be freed because of that. */
+/* Whether an entry that can be read, but has a problem, stays.  What it was the
+ * name of has none that is known then, but must not be freed because of that. */
 static bool
 entry_stays(struct ck *ck, uint32_t dir, bool fixed)
 {
 	if (!fixed)
-		ck->tag[dir].broken = true;
+		ck->tag[dir].stays = true;
 	return !fixed;
 }
 
@@ -4586,10 +4656,14 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 	int rc;
 
 	(void)advfs_name_str(de->name, de->namelen, nm, sizeof(nm));
-	if (kind != 1)
-		return entry_stays(ck, dir, prob(ck, RISK, "directory %u: the "
-		    "entry at offset %u of page %u is damaged", dir, de->off,
-		    de->page));
+	if (kind != 1) {
+		if (prob(ck, RISK, "directory %u: the entry at offset %u of "
+		    "page %u is damaged", dir, de->off, de->page))
+			return false;
+		/* It can be the name of any file */
+		ck->tag[dir].broken = true;
+		return true;
+	}
 	if (strcmp(de->name, ".") == 0) {
 		/* check_tree() makes a wrong one right */
 		if (ck->tag[dir].dot == 0) {
@@ -4622,9 +4696,11 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 	rc = names_add(ns, de->name);
 	if (rc < 0)
 		ck->nomem = true;
-	if (rc == 0)
-		return entry_stays(ck, dir, prob(ck, RISK, "directory %u has "
-		    "the name \"%s\" twice", dir, nm));
+	if (rc == 0) {
+		t->twice = entry_stays(ck, dir, prob(ck, RISK, "directory %u "
+		    "has the name \"%s\" twice", dir, nm));
+		return t->twice;
+	}
 
 	t->names++;
 	t->in = dir;
@@ -4853,7 +4929,7 @@ lost_found(struct ck *ck, bool *made)
 			break;
 		}
 		if (num < ck->ntags && ck->tag[num].state == T_DIR &&
-		    !ck->tag[num].broken)
+		    !ck->tag[num].broken && !ck->tag[num].stays)
 			ck->lost_found = num;
 		/* The name can be that of a file */
 		snprintf(path, sizeof(path), "/" LOST_FOUND ".%u", i);
@@ -4935,7 +5011,7 @@ check_tree(struct ck *ck)
 	uint8_t *ok;
 	uint32_t num;
 	struct tagst *t;
-	bool all = true;
+	bool all = true, known = true, hold = ck->hold;
 
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (ck->tag[num].state == T_DIR)
@@ -4949,11 +5025,18 @@ check_tree(struct ck *ck)
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (ck->tag[num].state == T_BAD ||
 		    (ck->tag[num].state == T_DIR && ck->tag[num].broken))
+			known = false;
+		if (ck->tag[num].state == T_DIR && ck->tag[num].stays)
 			all = false;
 	}
+	all = all && known;
 
-	/* Without all directories there is no telling what has no name */
-	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags && all; num++) {
+	/*
+	 * Without all directories there is no telling what has no name.  With a
+	 * wrong entry left there is, but it can be the name of one of them.
+	 */
+	ck->hold = hold || !all;
+	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags && known; num++) {
 		t = &ck->tag[num];
 		if (t->state != T_FILE && t->state != T_DIR)
 			continue;
@@ -4999,6 +5082,8 @@ check_tree(struct ck *ck)
 			}
 			continue;
 		}
+		if (t->twice)
+			continue;
 		if (t->deleted && t->children == 0) {
 			/* The next replay by the kernel does the same */
 			if (prob(ck, LEAK, "%s %u was deleted while it was in "
@@ -5020,6 +5105,7 @@ check_tree(struct ck *ck)
 		    "directory" : "file", num))
 			(void)reconnect(ck, num);
 	}
+	ck->hold = hold;
 	free(ok);
 
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
@@ -5027,7 +5113,8 @@ check_tree(struct ck *ck)
 		    ck->tag[num].parent;
 
 		t = &ck->tag[num];
-		if (t->state != T_DIR || t->npages == 0 || t->broken)
+		if (t->state != T_DIR || t->npages == 0 || t->broken ||
+		    t->stays)
 			continue;
 		if (t->dot == 0) {
 			if (prob(ck, SAFE, "directory %u has no \".\"", num))
@@ -6260,10 +6347,20 @@ static void
 check_round(struct ck *ck)
 {
 	uint32_t num;
+	int rc;
 
+	/* The repairs, or the replay, can have changed what the volumes say
+	 * about themselves.  The next program looks at that again, so what it
+	 * finds has to be reported here. */
+	rc = advfs_dom_identify(ck->dom);
 	advfs_dom_load(ck->dom);
 	if (!round_init(ck)) {
 		ck->nomem = true;
+		return;
+	}
+	if (rc != ADVFS_E_OK) {
+		(void)prob(ck, NOFIX, "two volumes have the same index");
+		ck->res->fatal = true;
 		return;
 	}
 	if (!check_reserved(ck)) {
