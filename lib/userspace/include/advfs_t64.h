@@ -49,7 +49,8 @@ typedef struct advfs_t64_home {
 #define ADVFS_T64_ACL		ADVFS_T64_PROP "DEC_ACL"
 
 /* A crash can leave the pages of one write of the module in any order, and it
- * has no more than these.  Of Tru64 this is not known. */
+ * has no more than these.  Of Tru64 this is not known.  A larger record of the
+ * repairs could not be read again. */
 #define ADVFS_T64_LOG_WRITE	32U
 
 /* What was found in the log */
@@ -137,6 +138,7 @@ typedef struct advfs_t64 {
 	uint32_t	 version;	/* 3 or 4; what is older counts as 3 */
 	bool		 older;		/* a volume has version 2 */
 	uint32_t	 nbad;		/* problems reported to log */
+	uint32_t	 nsafe;		/* those that can be counted again */
 	bool		 missing_vol;	/* the domain has more volumes */
 	advfs_map_t	 setdir;	/* the directory of the filesets */
 	uint64_t	 max_pgs;	/* no file has more */
@@ -151,6 +153,7 @@ typedef struct advfs_t64 {
 	bool		 leaks;		/* blocks in use without a file */
 	advfs_t64_replay_t replay;	/* what the log had */
 	struct advfs_t64_ovl *ovl;	/* the pages that it has changed */
+	struct t64_ck	*ck;		/* for fn of advfs_t64_check_then() */
 	bool		 nomem;
 } advfs_t64_t;
 
@@ -271,12 +274,46 @@ void advfs_t64_replay_free(advfs_t64_t *t);
 /*
  * Write what advfs_t64_open() has taken from the log to its place, and mark the
  * domain as unmounted.  Before that the log gets a new record, so that nobody
- * replays the old ones again.  At each moment the volume can be repaired in the
- * same way again.  The caller has checked the domain.  Only for a domain that
- * was opened with ADVFS_DOM_RW, has one volume, and no unfinished changes.
+ * replays the old ones again.  With repairs, what advfs_t64_change() did is
+ * written too, as one record of the log.  So after a crash all of it is there,
+ * or nothing.  At each moment the volume can be repaired in the same way again.
+ * The caller has checked the domain.  Only for a domain that was opened with
+ * ADVFS_DOM_RW, has one volume, and no unfinished changes.
  * ADVFS_E_CORRUPT: nothing was written.
  */
-int  advfs_t64_replay_write(advfs_t64_t *t);
+int  advfs_t64_replay_write(advfs_t64_t *t, bool repairs);
+
+/*
+ * Change a page of a bitfile in memory, as the log does it: all reads find the
+ * new contents, and advfs_t64_replay_write() writes them.  map is that of the
+ * bitfile, and set and tag are its tags as on the disk.  The first change can
+ * fail with ADVFS_E_CORRUPT, if the log is not one that can be written.
+ */
+int  advfs_t64_change(advfs_t64_t *t, const advfs_tag_t *set,
+    const advfs_tag_t *tag, const advfs_map_t *map, uint32_t page,
+    const void *buf);
+/* How many pages of the log these changes need */
+uint32_t advfs_t64_change_pages(const advfs_t64_t *t);
+
+/* Mark all blocks that a file has on the only volume.  A bit is for blks blocks
+ * of 512 bytes.  *used is for the caller to free. */
+int  advfs_t64_used(advfs_t64_t *t, uint8_t **used, uint64_t *nbits,
+    uint32_t *blks);
+
+/* What advfs_t64_repair() did */
+typedef struct advfs_t64_fixed {
+	uint32_t	 pages;		/* of the log; 0: nothing to do */
+	uint32_t	 files;		/* deleted ones that are finished */
+	uint32_t	 left;		/* those that only Tru64 can finish */
+	uint64_t	 kb;		/* that are free now */
+} advfs_t64_fixed_t;
+
+/*
+ * In fn of advfs_t64_check_then(), if there are no errors but those that can be
+ * counted again: do that, free what no file has, and finish the deletions.  All
+ * is done in memory, and has to be checked before it is written.
+ */
+int  advfs_t64_repair(advfs_t64_t *t, advfs_t64_fixed_t *fixed);
 
 /* The attributes of a volume, and where they are on it in bytes */
 int  advfs_t64_vol_attr(const advfs_t64_t *t, uint32_t vd, advfs_vol_attr_t *va,

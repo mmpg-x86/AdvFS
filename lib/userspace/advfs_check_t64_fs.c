@@ -187,6 +187,31 @@ map_pages(const advfs_map_t *map)
 	return n;
 }
 
+/* Whether a page of a file has no blocks.  Mostly that is a hole, but nothing
+ * tells it from a page that the map has lost. */
+static bool
+lacks_pages(const struct file *f, const advfs_t64_stat_t *st,
+    const advfs_map_t *map)
+{
+	const uint64_t size = ADVFS_R64((uint64_t)st->size);
+	uint64_t need = (size + ADVFS_PGSZ - 1U) / ADVFS_PGSZ, have = 0, to;
+	const advfs_run_t *r;
+	uint32_t i;
+
+	if ((f->flags & F_DEAD) || (!is_dir(f) && (f->mode & S_IFMT) !=
+	    S_IFREG))
+		return false;
+	if (f->kb != 0)
+		need = ADVFS_R32(st->fragPage);
+	for (i = 0; i < map->nrun; i++) {
+		r = &map->run[i];
+		to = r->page + (uint64_t)r->cnt;
+		if (r->blk < ADVFS_PERM_HOLE_START && r->page < need)
+			have += (to < need ? to : need) - r->page;
+	}
+	return have < need;
+}
+
 /* The attributes of a file */
 static void
 file_check(struct set_ck *sc, uint32_t num)
@@ -249,6 +274,7 @@ file_check(struct set_ck *sc, uint32_t num)
 		    "is no kind of file.", sc->nm, num, f->mode);
 	}
 	file_size(sc, num, &st, &of.map);
+	ck->nlacks += lacks_pages(f, &st, &of.map);
 	if ((f->mode & S_IFMT) == S_IFLNK)
 		link_target(sc, num, &st, &of.map);
 	if (is_dir(f))
@@ -1150,6 +1176,37 @@ grp_lists(struct set_ck *sc, struct frags *fr)
 		    ADVFS_R32(a->freeFragGrps));
 }
 
+/* Whether a group of frags has only some of its pages.  Tru64 takes them all
+ * or none, and no frag would miss the page of a free one. */
+static bool
+frags_lack(const advfs_map_t *map)
+{
+	uint32_t i, n, grp = 0, have = 0;
+	const advfs_run_t *r;
+	uint64_t page, to;
+
+	for (i = 0; i < map->nrun; i++) {
+		r = &map->run[i];
+		if (r->blk >= ADVFS_PERM_HOLE_START)
+			continue;
+		to = r->page + (uint64_t)r->cnt;
+		for (page = r->page; page < to; page += n) {
+			if (page / ADVFS_T64_FRAG_GRP_PGS != grp) {
+				if (have % ADVFS_T64_FRAG_GRP_PGS != 0)
+					return true;
+				grp = (uint32_t)(page / ADVFS_T64_FRAG_GRP_PGS);
+				have = 0;
+			}
+			n = ADVFS_T64_FRAG_GRP_PGS -
+			    (uint32_t)(page % ADVFS_T64_FRAG_GRP_PGS);
+			if (n > to - page)
+				n = (uint32_t)(to - page);
+			have += n;
+		}
+	}
+	return have % ADVFS_T64_FRAG_GRP_PGS != 0;
+}
+
 static void
 frags_check(struct set_ck *sc)
 {
@@ -1165,6 +1222,7 @@ frags_check(struct set_ck *sc)
 		return;
 	memset(&fr, 0, sizeof(fr));
 	fr.map = &sc->s->frags.map;
+	ck->nlacks += frags_lack(fr.map);
 	r = fr.map->nrun > 0 ? &fr.map->run[fr.map->nrun - 1U] : NULL;
 	end = r != NULL ? r->page + r->cnt : 0;
 	fr.ngrp = end / ADVFS_T64_FRAG_GRP_PGS;

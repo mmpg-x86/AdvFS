@@ -15,8 +15,8 @@
  * whole check of the result has nothing more to repair.  The replayed journal
  * is written before them.
  *
- * Of volumes made by Tru64 UNIX only the log is written, and only if there is
- * nothing else to repair.
+ * Of volumes made by Tru64 UNIX only the log is written, and what can be counted
+ * again, and only if there is no other error.
  *
  * Space and files that nothing refers to are leaks.  A crash can leave them
  * behind and they do no harm, so they do not make a volume unclean, unless
@@ -438,6 +438,8 @@ struct t64_job {
 	enum mode	 mode;
 	const advfs_check_res_t *res;
 	bool		 wrote;
+	bool		 nomem;
+	advfs_t64_fixed_t fixed;	/* besides the log */
 	int		 ret;
 };
 
@@ -450,8 +452,8 @@ t64_refuse(const struct t64_job *job, const advfs_t64_t *t)
 
 	if (r->nio > 0)
 		return "Not everything could be read";
-	if (r->nerr > 0)
-		return "A volume made by Tru64 UNIX with errors cannot be "
+	if (r->nunsafe > 0)
+		return "Such errors on a volume made by Tru64 UNIX cannot be "
 		    "repaired yet";
 	if (t->older)
 		return "Volumes older than version 3 are only checked";
@@ -475,7 +477,49 @@ t64_refuse(const struct t64_job *job, const advfs_t64_t *t)
 	return NULL;
 }
 
-/* The domain was checked, with the changes of its log in memory: write them */
+/* The safe repairs, in memory.  They are only good if the check finds no error
+ * then.  Returns why nothing can be written, or NULL. */
+static const char *
+t64_safe(struct t64_job *job, advfs_t64_t *t)
+{
+	advfs_check_res_t r;
+	FILE *none;
+	int rc;
+
+	rc = advfs_t64_repair(t, &job->fixed);
+	job->nomem = rc == ADVFS_E_NOMEM;
+	if (job->nomem)
+		return "Not enough memory";
+	if (rc != ADVFS_E_OK)
+		return job->res->nerr > 0 ? "The errors cannot be repaired" :
+		    "The leaks cannot be repaired";
+	if (job->fixed.pages == 0)
+		return job->res->nerr > 0 ? "The errors cannot be repaired" :
+		    NULL;
+	if (job->fixed.pages > ADVFS_T64_LOG_WRITE ||
+	    job->fixed.pages > t->replay.npages / 4U)
+		return "There are more repairs than one record of the log can "
+		    "have";
+	/* So that -p can also go on with it after a power cut */
+	if (job->mode == M_PREEN &&
+	    job->fixed.pages + t->replay.left > ADVFS_T64_LOG_WRITE)
+		return "So many repairs at once need -y";
+	none = fopen("/dev/null", "w");
+	if (none == NULL)
+		return "/dev/null cannot be opened";
+	t->dom->no_log = true;
+	advfs_t64_check(t->dom, none, false, &r);
+	t->dom->no_log = false;
+	(void)fclose(none);
+	job->nomem = r.nomem;
+	if (r.nomem)
+		return "Not enough memory";
+	return r.nerr > 0 || r.nio > 0 || r.fatal ?
+	    "The repairs would leave errors" : NULL;
+}
+
+/* The domain was checked, with the changes of its log in memory: write them,
+ * and the repairs */
 static void
 t64_repair(void *arg, advfs_t64_t *t)
 {
@@ -484,29 +528,48 @@ t64_repair(void *arg, advfs_t64_t *t)
 	sigset_t old;
 	int rc;
 
-	/* An unmounted domain has them on the disk, but a log of version 4 can
-	 * still be replayed */
-	if (job->res->nerr == 0 && !t->replay.crash && t->replay.pages == 0 &&
-	    t->replay.unfinished == 0)
-		return;
 	why = t64_refuse(job, t);
+	if (why == NULL) {
+		why = t64_safe(job, t);
+		/* Leaks do no harm, so the log is written without that */
+		if (why != NULL && job->res->nerr == 0 && !job->nomem) {
+			printf("%s: they stay.\n", why);
+			memset(&job->fixed, 0, sizeof(job->fixed));
+			why = NULL;
+		}
+	}
+	/* An unmounted domain has the changes on the disk, but a log of version
+	 * 4 can still be replayed */
+	if (!t->replay.crash && t->replay.pages == 0 &&
+	    t->replay.unfinished == 0 && job->res->nerr == 0 &&
+	    job->fixed.pages == 0)
+		return;
 	if (why != NULL) {
+		memset(&job->fixed, 0, sizeof(job->fixed));
 		printf("%s: nothing was written.\n", why);
-		job->ret = job->res->nio > 0 ? EX_OPER : EX_LEFT;
+		job->ret = job->res->nio > 0 || job->nomem ? EX_OPER : EX_LEFT;
 		return;
 	}
 	if (advfs_dom_in_use(t->dom)) {
 		job->ret = EX_OPER;
 		return;
 	}
-	printf("The log is written to the volume now.  You should have a copy "
-	    "of the volume.\n");
+	printf("The %s written to the volume now.  You should have a copy of "
+	    "the volume.\n", job->fixed.pages > 0 ? "repairs are" :
+	    "log is");
 	signals_hold(&old);
-	rc = advfs_t64_replay_write(t);
+	rc = advfs_t64_replay_write(t, job->fixed.pages > 0);
 	(void)sigprocmask(SIG_SETMASK, &old, NULL);
 	job->wrote = rc == ADVFS_E_OK;
-	if (rc == ADVFS_E_OK)
+	if (rc == ADVFS_E_OK) {
+		if (job->fixed.files > 0)
+			printf("Finished the deletion of %u files.\n",
+			    job->fixed.files);
+		if (job->fixed.kb > 0)
+			printf("Freed %llu KB that no file has.\n",
+			    (unsigned long long)job->fixed.kb);
 		return;
+	}
 	job->ret = EX_OPER;
 	if (rc == ADVFS_E_CORRUPT || rc == ADVFS_E_NOMEM)
 		printf("[ERR]  %s: nothing was written\n",
@@ -520,11 +583,14 @@ t64_repair(void *arg, advfs_t64_t *t)
 static int
 run_tru64(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 {
-	struct t64_job job = { mode, NULL, false, EX_CLEAN };
+	struct t64_job job;
 	advfs_check_res_t r;
 	FILE *none;
 
+	memset(&job, 0, sizeof(job));
+	job.mode = mode;
 	job.res = &r;
+	job.ret = EX_CLEAN;
 	advfs_t64_check_then(dom, stdout, verbose, &r,
 	    mode == M_CHECK ? NULL : t64_repair, &job);
 	/* What counts is what is on the disk now.  It is the same as before, so
@@ -557,7 +623,7 @@ run_tru64(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 		    (unsigned long long)r.ntotal);
 	if (r.nerr > 0) {
 		printf("NOT CLEAN: %u errors, %u leaks\n", r.nerr, r.nleak);
-		return r.nio > 0 ? EX_OPER : EX_LEFT;
+		return r.nio > 0 || job.ret == EX_OPER ? EX_OPER : EX_LEFT;
 	}
 	if (r.nio > 0) {
 		printf("NOT KNOWN: not everything could be read\n");
@@ -571,11 +637,15 @@ run_tru64(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 	}
 	if (r.nleak > 0) {
 		printf("%s: %s%u leaks\n", strict ? "NOT CLEAN" : "CLEAN",
-		    job.wrote ? "the log was replayed, " : "", r.nleak);
-		return strict ? EX_LEFT : EX_CLEAN;
+		    !job.wrote ? "" : job.fixed.pages > 0 ? "repaired, " :
+		    "the log was replayed, ", r.nleak);
+		if (strict)
+			return EX_LEFT;
+	} else {
+		printf("CLEAN%s\n", !job.wrote ? "" : job.fixed.pages > 0 ?
+		    ": repaired" : ": the log was replayed");
 	}
-	printf("CLEAN%s\n", job.wrote ? ": the log was replayed" : "");
-	return EX_CLEAN;
+	return job.wrote && job.fixed.pages > 0 ? EX_FIXED : EX_CLEAN;
 }
 
 /* One letter of an option.  False if there is no such option. */

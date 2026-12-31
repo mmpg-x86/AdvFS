@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # fsck_advfs -p and -y must write the log of a volume made by Tru64 UNIX to the
-# places of its pages, and nothing else.  Wherever the power fails, the next run
-# must come to the same result, also if a write or a flush has failed before.
-# With any damage they must write nothing.
+# places of its pages, and make the free lists, the counters and the storage
+# bitmap right again.  Wherever the power fails, the next run must come to the
+# same result, also if a write or a flush has failed before.  With any other
+# damage they must write nothing.
 """Usage: test-repair.py fsck_trace image-directory [seed [runs]]"""
 
 import glob
+import importlib
 import os
 import random
 import shutil
@@ -19,8 +21,12 @@ import tempfile
 sys.dont_write_bytecode = True
 
 from mktru64 import Case, small_and_large                       # noqa: E402
-from tru64fs import (BLK, M_BMT, M_RBMT, PG, PGBLKS, SET_ROOT,  # noqa: E402
-                     VD_DISMOUNTED, VD_MOUNTED, FileSet, rsvd_tag)
+from tru64fs import (BLK, CELLS, M_BMT, M_RBMT, MCELL,        # noqa: E402
+                     NIL32, PG, PGBLKS, SET_ROOT, VD_DISMOUNTED, VD_MOUNTED,
+                     FileSet, mcid, rsvd_tag)
+
+deleted_file = importlib.import_module('test-check').deleted_file
+CHECK = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check.py')
 
 FILES = 60
 nfail = 0
@@ -532,6 +538,174 @@ def log_damage(t, rng, runs):
         for (mode, rc, back), n in sorted(count.items())))
 
 
+class Broken:
+    """A volume with files, and what can be counted again in it"""
+
+    def __init__(self, tmp, version, prepare=None):
+        d = Case(tmp, 'safe%d' % version).domain(version=version)
+        self.name = 'version %d' % version
+        self.s = s = FileSet(d, 'set')
+        small_and_large(s)
+        for i in range(200):
+            s.file('/f%d' % i, i * 100)
+        for i in range(0, 200, 7):
+            s.unlink('/f%d' % i)
+        if prepare:
+            prepare(d, s)
+        v = d.vols[0]
+        d.finish(VD_MOUNTED if prepare else VD_DISMOUNTED)
+        self.v4 = version >= 4
+        self.end = NIL32 if self.v4 else 0
+        self.bmt = [v.bmt_off(p) for p in range(len(v.bmt))]
+        self.first = 0 if self.v4 else 1
+        self.head = v.free_head_off()
+        self.dirs = [d.tagdir_blk * BLK, s.dirbf.pg(0)[1]]
+        self.sbm = v.sbm * BLK
+        self.bits = len(v.used)
+        self.log = d.log_blk * BLK, d.log_blk * BLK + d.log_pages * PG
+        self.state = v.vd_attr_off + 8
+        path = v.path
+        d.close()
+        with open(path, 'rb') as f:
+            self.before = f.read()
+        self.cells = [(p, i) for p in range(self.first, len(self.bmt))
+                      for i in range(CELLS) if self.cell_free(p, i)]
+        self.slots = [(o, i) for o in self.dirs for i in range(1, 1022)
+                      if not self.word(o + 16 + i * 8) & 0x8000]
+
+    def word(self, at, data=None):
+        return struct.unpack_from('<I', data or self.before, at)[0]
+
+    def cell_off(self, page, cell):
+        return self.bmt[page] + 16 + cell * MCELL
+
+    def cell_free(self, page, cell, data=None):
+        at = self.cell_off(page, cell)
+        return (page, cell) != (self.first, 0) and \
+            self.word(at + 8, data) == 0 == self.word(at + 16, data)
+
+    def rest(self, data):
+        """Without what can be counted again"""
+        data = bytearray(data)
+        data[self.log[0]:self.log[1]] = bytes(self.log[1] - self.log[0])
+        data[self.sbm:self.sbm + PG] = bytes(PG)
+        for at in self.state, self.head:
+            data[at:at + 4] = bytes(4)
+        for o in self.bmt[self.first:]:
+            data[o:o + 12] = bytes(12)
+        for p, i in self.cells:
+            at = self.cell_off(p, i)
+            data[at:at + MCELL] = bytes(MCELL)
+        for o in self.dirs:
+            data[o:o + 12] = bytes(12)
+            data[o + 16:o + 20] = bytes(4)
+        for o, i in self.slots:
+            at = o + 20 + i * 8
+            data[at:at + 4] = bytes(4)
+        return data
+
+    def hurt(self, data, rng):
+        def put(at, *vals, size='I'):
+            struct.pack_into('<' + size, data, at, rng.choice(vals))
+        some = rng.getrandbits(32)
+        page = rng.randrange(self.first, min(len(self.bmt), self.first + 12))
+        o = self.bmt[page]
+        d = rng.choice(self.dirs)
+        kind = rng.randrange(12)
+        if kind == 0:           # blocks that are in use, or free
+            for _ in range(rng.choice((1, 3, 40))):
+                bit = rng.randrange(self.bits)
+                data[self.sbm + 8 + bit // 8] ^= 1 << bit % 8
+        elif kind == 1:
+            put(self.sbm + 4, 0, some)
+        elif kind == 2:
+            put(o, 0, some & ~31, mcid(page, rng.randrange(CELLS)), mcid(page + 1, 3))
+        elif kind == 3:
+            put(o + 4, 0, NIL32, some, page, page + 1)
+        elif kind == 4:
+            put(o + 8, 0, 1, 2, CELLS)
+        elif kind == 5:
+            put(self.head, 0, NIL32, some, page)
+        elif kind == 6:
+            p, i = rng.choice(self.cells)
+            put(self.cell_off(p, i), 0, some, mcid(p, i),
+                mcid(p, rng.randrange(CELLS)))
+        elif kind == 7:         # nobody has it
+            p, i = rng.choice(self.cells[:200])
+            struct.pack_into('<6I', data, self.cell_off(p, i), 0, 0, 9000,
+                             0x8001, 1, 0x8001)
+        elif kind == 8:
+            put(d + rng.choice((0, 4)), 0, 1, 2, some)
+        elif kind == 9:
+            put(d + rng.choice((8, 10, 12)), 0, 1, 2, 1022, 1023,
+                some & 0xffff, size='H')
+        elif kind == 10:
+            put(d + 16, 0, 1, 2, some)
+        else:
+            at, i = rng.choice(self.slots)
+            put(at + 20 + i * 8, 0, 1, i + 1, 1022, 1023, some)
+        return kind
+
+
+def good(t, what, vol, rest):
+    """After the repair: nothing is left to do, and the files are there"""
+    rc, out, groups = t.run('-n', t.img)
+    if rc != 0 or 'CLEAN\n' not in out or 'LEAK' in out:
+        fail(what, 'not clean after the repair:', rc, out)
+    for mode in '-p', '-y':
+        rc, out, groups = t.run(mode, t.img)
+        if rc != 0 or groups != [[]]:
+            fail(what, 'a second', mode, 'writes something:', rc, out)
+    r = subprocess.run([sys.executable, CHECK, t.img], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        fail(what, 'check.py:', r.stdout.decode(errors='replace'))
+    data = t.get()
+    if vol.rest(data) != rest:
+        fail(what, 'something else has changed')
+    return data
+
+
+def safe(t, rng, runs):
+    """What can be counted again, and power cuts while that is written"""
+    n = cuts = 0
+    for version in 3, 4:
+        vol = Broken(t.tmp, version)
+        rest = vol.rest(vol.before)
+        for i in range(runs // 2):
+            data = bytearray(vol.before)
+            kinds = [vol.hurt(data, rng) for _ in range(rng.choice((1, 1, 2,
+                                                                    5)))]
+            data = bytes(data)
+            t.put(data)
+            what = '%s, %s, run %d' % (vol.name, kinds, i)
+            want, before, _ = t.run('-n', t.img)
+            mode = rng.choice(('-p', '-y'))
+            rc, out, groups = t.run(mode, t.img)
+            if want == 0 and 'LEAK' not in before:
+                if groups != [[]]:
+                    fail(what, 'was clean, but is written', out)
+                continue
+            if rc != 1 or 'CLEAN: repaired' not in out or groups == [[]]:
+                fail(what, mode, 'exit status', rc, out, '-n says', before)
+                continue
+            n += 1
+            good(t, what, vol, rest)
+            if i % 8:
+                continue
+            for k, writes in enumerate(states(groups, rng, 12)):
+                cut = bytearray(data)
+                for off, d in writes:
+                    cut[off:off + len(d)] = d
+                t.put(cut)
+                rc, out, _ = t.run(mode, t.img)
+                if rc not in (0, 1):
+                    fail(what, 'power cut', k, 'exit status', rc, out)
+                good(t, '%s, power cut %d' % (what, k), vol, rest)
+                cuts += 1
+    print('%d volumes repaired, and %d power cuts' % (n, cuts))
+
+
 def damage(t, rng, runs):
     """Whatever is wrong: -n decides, and else nothing is written"""
     fixed = 0
@@ -556,13 +730,13 @@ def damage(t, rng, runs):
             rc, out, groups = t.run(mode, t.img)
             what = 'damaged version %d, %s' % (version, mode)
             wrote = groups != [[]]
-            if rc not in (0, 4, 8) or 'Sanitizer' in out:
+            if rc not in (0, 1, 4, 8) or 'Sanitizer' in out:
                 fail(what, 'exit status', rc, out)
-            elif wrote and (want != 0 or rc != 0):
+            elif rc not in (0, 1) and wrote:
                 fail(what, 'has written; -n says', want, before, out)
             elif want != 0 and rc == 0:
                 fail(what, 'finds nothing, but -n does', before, out)
-            elif want == 0 and rc != 0 and 'nothing was written' not in out:
+            elif want == 0 and rc > 1 and 'nothing was written' not in out:
                 fail(what, 'does not say why', out)
             if not wrote:
                 continue
@@ -570,8 +744,7 @@ def damage(t, rng, runs):
             rc, out, groups = t.run('-y', t.img)
             if rc != 0 or groups != [[]]:
                 fail(what, 'is not clean after the repair', rc, out)
-    print('%d of %d damaged volumes had only the log to write' % (fixed,
-                                                                  runs))
+    print('%d of %d damaged volumes could be repaired' % (fixed, runs))
 
 
 def main(argv):
@@ -588,6 +761,7 @@ def main(argv):
         logs(t, rng)
         failed_reads(t, rng, min(runs, 200))
         log_damage(t, rng, runs)
+        safe(t, rng, runs)
         damage(t, rng, runs)
     print('FAIL: %d' % nfail if nfail else 'PASS')
     return nfail != 0

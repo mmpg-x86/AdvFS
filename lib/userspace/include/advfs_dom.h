@@ -128,6 +128,7 @@ typedef struct advfs_dom {
 	uint32_t	 td_pages;	/* initialised tag directory pages */
 	int		 td_err;	/* why there can be more of them, or 0 */
 	bool		 tru64;		/* only advfs_t64.h can read it */
+	bool		 no_log;	/* what its log has is in memory */
 } advfs_dom_t;
 
 /* Attributes of a file, in host byte order */

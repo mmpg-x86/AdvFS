@@ -42,6 +42,7 @@ advfs_t64_vproblem(struct t64_ck *ck, enum t64_sev sev, const char *where,
 		ck->res->nleak++;
 	else
 		ck->res->nerr++;
+	ck->nsafe += sev == SAFE;
 	/* The format tells the kind */
 	for (i = 0; i < ck->nkinds && ck->kind[i] != fmt; i++)
 		continue;
@@ -71,8 +72,8 @@ advfs_t64_problem(struct t64_ck *ck, enum t64_sev sev, const char *fmt, ...)
 	va_end(ap);
 }
 
-static const advfs_t64_set_t *
-set_of(const struct t64_ck *ck, uint32_t tag)
+const advfs_t64_set_t *
+advfs_t64_set_of(const struct t64_ck *ck, uint32_t tag)
 {
 	uint32_t i;
 
@@ -95,7 +96,7 @@ name_of(const struct t64_ck *ck, const struct id *id, char *buf)
 	};
 	const uint32_t neg = 0U - id->num;
 	const bool dir = (int32_t)id->set < 0;
-	const advfs_t64_set_t *s = set_of(ck, dir ? id->num : id->set);
+	const advfs_t64_set_t *s = advfs_t64_set_of(ck, dir ? id->num : id->set);
 	char nm[4U * ADVFS_BFS_NAME_SZ + 8U];
 
 	if (id->rsvd) {
@@ -133,8 +134,8 @@ advfs_t64_table_name(const struct t64_ck *ck, const struct t64_table *tb)
 /* Pages of mcells                                                    */
 /* ------------------------------------------------------------------ */
 
-static bool
-is_nil(const advfs_mcell_id_t *id)
+bool
+advfs_t64_nil(const advfs_mcell_id_t *id)
 {
 	return id->page == 0 && id->cell == 0;
 }
@@ -149,10 +150,10 @@ free_cells(struct t64_ck *ck, const struct t64_table *tb, uint32_t page,
 	advfs_mcell_id_t c = pg->nextfreeMCId;
 	uint32_t n = 0, lost = 0, i;
 
-	while (!is_nil(&c)) {
+	while (!advfs_t64_nil(&c)) {
 		if (c.page != page || c.cell >= ADVFS_BSPG_CELLS ||
 		    (cell[c.cell].flags & (C_USED | C_FREE)) != 0) {
-			advfs_t64_problem(ck, ERR, "Volume %u: the list of free mcells "
+			advfs_t64_problem(ck, SAFE, "Volume %u: the list of free mcells "
 			    "of page %u of the %s goes to mcell %u of page "
 			    "%u, which %s.", tb->vd, page, what, c.cell,
 			    c.page, c.page != page ? "is another page" :
@@ -165,13 +166,13 @@ free_cells(struct t64_ck *ck, const struct t64_table *tb, uint32_t page,
 		n++;
 		c = pg->bsMCA[c.cell].nextMCId;
 	}
-	if (is_nil(&c) && n != ADVFS_R32(pg->freeMcellCnt))
-		advfs_t64_problem(ck, ERR, "Volume %u: page %u of the %s has %u free "
+	if (advfs_t64_nil(&c) && n != ADVFS_R32(pg->freeMcellCnt))
+		advfs_t64_problem(ck, SAFE, "Volume %u: page %u of the %s has %u free "
 		    "mcells in its list, but says %u.", tb->vd, page, what, n,
 		    ADVFS_R32(pg->freeMcellCnt));
 	for (i = first ? 1U : 0U; i < ADVFS_BSPG_CELLS; i++)
 		lost += (cell[i].flags & (C_USED | C_FREE)) == 0;
-	if (is_nil(&c) && lost > 0)
+	if (advfs_t64_nil(&c) && lost > 0)
 		advfs_t64_problem(ck, LEAK, "Volume %u: page %u of the %s has %u free "
 		    "mcells that are not in its list.", tb->vd, page, what,
 		    lost);
@@ -221,7 +222,7 @@ table_load(struct t64_ck *ck, struct t64_table *tb, uint32_t first)
 		next = ADVFS_R32(pg.nextFreePg);
 		rbmt = (tb->rsvd && ck->rbmt != NULL) || page < first;
 		if (rbmt ? next != 0 : next != NONE && next >= tb->npages)
-			advfs_t64_problem(ck, ERR, "Volume %u: page %u of the "
+			advfs_t64_problem(ck, SAFE, "Volume %u: page %u of the "
 			    "%s leads to page %u for more free mcells, which "
 			    "%s.", tb->vd, page, what, next, rbmt ?
 			    "this one does not use" : "does not exist");
@@ -256,7 +257,7 @@ free_pages(struct t64_ck *ck, const struct t64_table *tb, uint32_t first)
 	}
 	for (p = ADVFS_R32(*rec); p != end; p = ADVFS_R32(pg.nextFreePg)) {
 		if (p >= tb->npages || seen[p]) {
-			advfs_t64_problem(ck, ERR, "Volume %u: the list of pages with "
+			advfs_t64_problem(ck, SAFE, "Volume %u: the list of pages with "
 			    "free mcells goes to page %u, which %s.", tb->vd,
 			    p, p >= tb->npages ? "does not exist" :
 			    "was there before");
@@ -266,7 +267,7 @@ free_pages(struct t64_ck *ck, const struct t64_table *tb, uint32_t first)
 		if (advfs_t64_page(&ck->t, tb->map, p, &pg) != ADVFS_E_OK)
 			goto out;	/* reported */
 		if (pg.freeMcellCnt == 0)
-			advfs_t64_problem(ck, ERR, "Volume %u: page %u of the BMT has "
+			advfs_t64_problem(ck, SAFE, "Volume %u: page %u of the BMT has "
 			    "no free mcells, but is in the list of those that "
 			    "have some.", tb->vd, p);
 	}
@@ -290,8 +291,8 @@ out:
 /* Chains of mcells                                                   */
 /* ------------------------------------------------------------------ */
 
-static struct t64_cellst *
-cell_at(const struct t64_ck *ck, bool rsvd, const advfs_cell_ref_t *c)
+struct t64_cellst *
+advfs_t64_cell_at(const struct t64_ck *ck, bool rsvd, const advfs_cell_ref_t *c)
 {
 	const advfs_volume_t *v = advfs_dom_vol(ck->t.dom, c->vd);
 	const struct t64_table *tb;
@@ -309,7 +310,7 @@ static bool
 claim(struct t64_ck *ck, const struct id *id, const advfs_cell_ref_t *c,
     const char *chain, advfs_mcell_t *mc)
 {
-	struct t64_cellst *st = cell_at(ck, id->rsvd, c);
+	struct t64_cellst *st = advfs_t64_cell_at(ck, id->rsvd, c);
 	const char *why = NULL;
 	char nm[NAME_SZ];
 
@@ -475,7 +476,7 @@ tag_goes(const struct t64_ck *ck, const struct id *dir, uint32_t orig,
 {
 	const advfs_cell_ref_t c = { ADVFS_R16(rec->u.inuse.vdIndex),
 	    rec->u.inuse.bfMCId.page, rec->u.inuse.bfMCId.cell };
-	const struct t64_cellst *st = cell_at(ck, false, &c);
+	const struct t64_cellst *st = advfs_t64_cell_at(ck, false, &c);
 
 	return st != NULL && (st->flags & C_DEL) != 0 && st->num == num &&
 	    (st->set == (dir->rsvd ? ROOT_SET : dir->num) ||
@@ -504,7 +505,7 @@ free_tags(struct t64_ck *ck, const struct id *dir, uint32_t orig,
 	}
 	if (ADVFS_R16(td->tpPgHdr.numAllocTMaps) != nused ||
 	    ADVFS_R16(td->tpPgHdr.numDeadTMaps) != ndead)
-		advfs_t64_problem(ck, ERR, "%s: page %u has %u tags in use and %u used "
+		advfs_t64_problem(ck, SAFE, "%s: page %u has %u tags in use and %u used "
 		    "up, but says %u and %u.", nm, page, nused, ndead,
 		    ADVFS_R16(td->tpPgHdr.numAllocTMaps),
 		    ADVFS_R16(td->tpPgHdr.numDeadTMaps));
@@ -517,7 +518,7 @@ free_tags(struct t64_ck *ck, const struct id *dir, uint32_t orig,
 		    seen[i] || seq >= ADVFS_TD_DEAD_SLOT ||
 		    tag_goes(ck, dir, orig, page * ADVFS_TD_TAGS_PG + i,
 		    &td->tMapA[i])) {
-			advfs_t64_problem(ck, ERR, "%s: the list of free tags of page "
+			advfs_t64_problem(ck, SAFE, "%s: the list of free tags of page "
 			    "%u goes to place %u, which is not free or was "
 			    "there before.", nm, page, i);
 			return nfree;
@@ -559,7 +560,7 @@ tag_table(struct t64_ck *ck, const struct id *id, uint32_t orig,
 			continue;
 		}
 		if (ADVFS_R32(td.tpPgHdr.currPage) != p)
-			advfs_t64_problem(ck, ERR, "%s: page %u says that it is page "
+			advfs_t64_problem(ck, SAFE, "%s: page %u says that it is page "
 			    "%u.", nm, p, ADVFS_R32(td.tpPgHdr.currPage));
 		left[p] = free_tags(ck, id, orig, nm, p, &td) > 0;
 		if (p > 0)
@@ -573,7 +574,7 @@ tag_table(struct t64_ck *ck, const struct id *id, uint32_t orig,
 	for (; head != 0; head = ADVFS_R32(td.tpPgHdr.nextFreePage)) {
 		p = head - 1U;
 		if (p >= npages || left[p] != 1) {
-			advfs_t64_problem(ck, ERR, "%s: the list of pages with free "
+			advfs_t64_problem(ck, SAFE, "%s: the list of pages with free "
 			    "tags goes to page %u, which %s.", nm, p,
 			    p >= npages ? "is not in use" :
 			    "has none or was there before");
@@ -597,7 +598,7 @@ static bool
 is_shared(const struct t64_ck *ck, const advfs_t64_set_t *s, struct id *id,
     const advfs_cell_ref_t *c)
 {
-	const struct t64_cellst *st = cell_at(ck, false, c);
+	const struct t64_cellst *st = advfs_t64_cell_at(ck, false, c);
 
 	if (s == NULL || s->orig_tag == 0 || st == NULL ||
 	    st->set != s->orig_tag)
@@ -643,7 +644,7 @@ tag_files(struct t64_ck *ck, const advfs_t64_set_t *s, uint32_t set,
 			if (is_shared(ck, s, &id, &c) ||
 			    !chains(ck, &id, &c, "its tag", &nx))
 				continue;
-			st = cell_at(ck, false, &c);
+			st = advfs_t64_cell_at(ck, false, &c);
 			if (st != NULL && !(st->flags & C_PRIM))
 				advfs_t64_problem(ck, ERR, "%s: its first mcell lacks "
 				    "a record that each file has.",
@@ -672,7 +673,7 @@ rsvd_files(struct t64_ck *ck, uint32_t vd)
 		/* In version 3 this one goes on with the BMT */
 		if (c.cell == ADVFS_T64_CELL_BMT && ck->rbmt == NULL)
 			continue;
-		st = cell_at(ck, true, &c);
+		st = advfs_t64_cell_at(ck, true, &c);
 		if (st == NULL || (st->flags & C_LOST) != 0)
 			return;		/* reported */
 		id.set = ROOT_SET;
@@ -741,10 +742,10 @@ del_mark(struct t64_ck *ck, uint32_t vd, uint32_t first)
 	if (advfs_t64_cell(&ck->t, false, &c, &mc) != ADVFS_E_OK)
 		return;
 	rec = advfs_rec_find(&mc, ADVFS_T64_DEL_LIST, 2U * sizeof(*rec), NULL);
-	while (rec != NULL && !is_nil(rec)) {
+	while (rec != NULL && !advfs_t64_nil(rec)) {
 		c.page = rec->page;
 		c.cell = rec->cell;
-		st = cell_at(ck, false, &c);
+		st = advfs_t64_cell_at(ck, false, &c);
 		if (st == NULL || (st->flags & (C_PRIM | C_DEL)) != C_PRIM ||
 		    advfs_t64_cell(&ck->t, false, &c, &mc) != ADVFS_E_OK)
 			return;
@@ -775,10 +776,10 @@ del_list(struct t64_ck *ck, uint32_t vd, uint32_t first)
 		    "files.", vd);
 		return;
 	}
-	while (!is_nil(rec)) {
+	while (!advfs_t64_nil(rec)) {
 		c.page = rec->page;
 		c.cell = rec->cell;
-		st = cell_at(ck, false, &c);
+		st = advfs_t64_cell_at(ck, false, &c);
 		if (st == NULL || (st->flags & (C_PRIM | C_SEEN)) != C_PRIM) {
 			advfs_t64_problem(ck, ERR, "Volume %u: the list of deleted "
 			    "files goes to mcell %u of page %u, which is not "
@@ -816,7 +817,7 @@ set_deleted(const struct t64_ck *ck, uint32_t num)
 	advfs_mcell_t mc;
 	advfs_tag_t tag;
 
-	if ((int32_t)num <= 0 || set_of(ck, num) != NULL || advfs_t64_tag(
+	if ((int32_t)num <= 0 || advfs_t64_set_of(ck, num) != NULL || advfs_t64_tag(
 	    &ck->t, &ck->t.setdir, ck->setdir_pages, num, &tag, &c) !=
 	    ADVFS_E_OK)
 		return false;
@@ -895,7 +896,7 @@ volume(struct t64_ck *ck, const advfs_volume_t *v)
 		for (i = 0, x = 0; i < ADVFS_SBM_BITS / 32U; i++)
 			x ^= pg.map[i];
 		if (x != pg.xor_val)
-			advfs_t64_problem(ck, ERR, "Volume %u: page %u of the storage "
+			advfs_t64_problem(ck, SAFE, "Volume %u: page %u of the storage "
 			    "bitmap has a wrong checksum.", v->vd, p);
 	}
 	advfs_map_free(&map);
@@ -1044,11 +1045,12 @@ advfs_t64_check_then(advfs_dom_t *dom, FILE *out, bool verbose,
 	if (rc != ADVFS_E_OK) {
 		res->nomem = rc == ADVFS_E_NOMEM;
 		res->fatal = true;
-		res->nerr = ck.t.nbad;
+		res->nerr = res->nunsafe = ck.t.nbad;
 		res->nio = advfs_dom_nio(dom);
 		return;
 	}
 	res->nerr = ck.t.nbad;
+	ck.nsafe = ck.t.nsafe;
 	res->missing_vol = ck.t.missing_vol;
 	res->nother = ck.t.nset;
 	if (res->missing_vol) {
@@ -1069,10 +1071,19 @@ advfs_t64_check_then(advfs_dom_t *dom, FILE *out, bool verbose,
 		fprintf(out, "This is a copy of advfsdb metadump without the "
 		    "indexes of %u directories, so these were not checked.\n",
 		    ck.nleft_out);
-	tables_free(&ck, ck.rbmt);
-	tables_free(&ck, ck.bmt);
 	res->nio = advfs_dom_nio(dom);
+	/* What is in use without a file can be what such a file lacks */
+	if (ck.t.leaks && ck.nlacks > 0) {
+		fprintf(out, "%u files have no blocks for some of their pages.  "
+		    "These can be holes, or what is in use and no file has.\n",
+		    ck.nlacks);
+		ck.nsafe -= ck.nsafe > 0;
+	}
+	res->nunsafe = res->nerr - ck.nsafe;
+	ck.t.ck = &ck;
 	if (fn != NULL && !res->nomem)
 		fn(arg, &ck.t);
+	tables_free(&ck, ck.rbmt);
+	tables_free(&ck, ck.bmt);
 	advfs_t64_close(&ck.t);
 }

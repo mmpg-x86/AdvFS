@@ -18,7 +18,8 @@
 /* What the tag directories have as their fileset (was: staticRootTagDirTag) */
 #define ROOT_SET	(0U - 2U)
 
-enum t64_sev { ERR, LEAK };
+/* SAFE: an error in something that can be counted again from the rest */
+enum t64_sev { ERR, LEAK, SAFE };
 
 /* What is known of an mcell */
 #define C_USED		0x01U	/* it has a tag */
@@ -55,6 +56,9 @@ struct t64_ck {
 	uint32_t	 kindcnt[MAX_KINDS];
 	uint32_t	 nkinds;
 	uint32_t	 nleft_out;	/* indexes that metadump left out */
+	uint32_t	 nsafe;		/* problems that are SAFE */
+	uint32_t	 nlacks;	/* files that have no blocks for some of
+					 * their pages */
 };
 
 void advfs_t64_problem(struct t64_ck *ck, enum t64_sev sev, const char *fmt,
@@ -78,5 +82,14 @@ void advfs_t64_check_cell(struct t64_ck *ck, const struct t64_table *tb,
 /* What the files of a fileset say about themselves, their names, the frags and
  * the quotas */
 void advfs_t64_check_files(struct t64_ck *ck, const advfs_t64_set_t *s);
+
+/* The end of a list of mcells */
+bool advfs_t64_nil(const advfs_mcell_id_t *id);
+/* The fileset with this tag, or NULL */
+const advfs_t64_set_t *advfs_t64_set_of(const struct t64_ck *ck, uint32_t tag);
+/* The mcell in the table of all files, or with rsvd in that of the reserved
+ * ones.  NULL: there is none at this place. */
+struct t64_cellst *advfs_t64_cell_at(const struct t64_ck *ck, bool rsvd,
+    const advfs_cell_ref_t *c);
 
 #endif /* _ADVFS_CHECK_T64_H_ */

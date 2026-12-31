@@ -1711,6 +1711,9 @@ log_apply(advfs_t64_t *t, bool raw)
 	uint32_t i;
 	int rc;
 
+	/* The changes are in memory already, together with the repairs */
+	if (t->dom->no_log)
+		return ADVFS_E_OK;
 	log_state(t, &crash, &need);
 	t->replay.crash = crash;
 	if (!need)
@@ -2294,7 +2297,7 @@ blocks_check(advfs_t64_t *t)
 {
 	uint64_t nfree, nlost, ntwice, k;
 	struct blocks *b;
-	uint32_t i;
+	uint32_t i, volfree = 0, vollost = 0;
 	int rc = ADVFS_E_OK;
 
 	b = calloc(t->dom->nvol, sizeof(*b));
@@ -2332,17 +2335,23 @@ blocks_check(advfs_t64_t *t)
 			continue;
 		}
 		if (nfree > 0)
-			bad(t, "Volume %u: files have %llu KB that are free in "
-			    "the storage bitmap: they can have other data.",
+			bad(t, "Volume %u: files have %llu KB that are free "
+			    "in the storage bitmap: they can have other data.",
 			    t->dom->vol[i].vd,
 			    (unsigned long long)nfree * bit_blks(t) / 2U);
 		t->leaks = t->leaks || nlost > 0;
 		if (nlost > 0)
-			bad(t, "Volume %u: %llu KB are in use, but no file has "
-			    "them: files can lack a part, or be missing.",
+			bad(t, "Volume %u: %llu KB are in use, but no file "
+			    "has them: files can lack a part, or be missing.",
 			    t->dom->vol[i].vd,
 			    (unsigned long long)nlost * bit_blks(t) / 2U);
+		volfree += nfree > 0;
+		vollost += nlost > 0;
 	}
+	/* With both, a map can lead to a wrong place, maybe on another volume.
+	 * Then what no file has are the real blocks of the file. */
+	if (volfree == 0 || vollost == 0)
+		t->nsafe += volfree + vollost;
 	for (i = 0; i < t->dom->nvol && rc == ADVFS_E_OK; i++)
 		rc = blocks_files(t, b, &t->dom->vol[i], true);
 	frags_check(t);
@@ -2353,6 +2362,36 @@ blocks_check(advfs_t64_t *t)
 	}
 	free(b);
 	return rc;
+}
+
+int
+advfs_t64_used(advfs_t64_t *t, uint8_t **used, uint64_t *nbits, uint32_t *blks)
+{
+	const advfs_volume_t *v = &t->dom->vol[0];
+	struct blocks b;
+	int rc;
+
+	*used = NULL;
+	if (t->dom->nvol != 1U)
+		return ADVFS_E_CORRUPT;
+	memset(&b, 0, sizeof(b));
+	*blks = bit_blks(t);
+	*nbits = b.nbits = (v->dev_pgs + 1ULL) * ADVFS_T64_PG_BLKS / *blks;
+	b.used = calloc((size_t)(b.nbits / 8U + 1U), 1);
+	b.twice = calloc((size_t)(b.nbits / 8U + 1U), 1);
+	b.sbm = calloc((size_t)(b.nbits / 8U + 1U), 1);
+	rc = b.used == NULL || b.twice == NULL || b.sbm == NULL ?
+	    ADVFS_E_NOMEM : blocks_rsvd(t, &b, v);
+	if (rc == ADVFS_E_OK)
+		rc = blocks_files(t, &b, v, false);
+	free(b.twice);
+	free(b.sbm);
+	if (rc != ADVFS_E_OK) {
+		free(b.used);
+		return rc;
+	}
+	*used = b.used;
+	return ADVFS_E_OK;
 }
 
 bool
