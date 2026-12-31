@@ -237,6 +237,24 @@ def volumes(c, **kw):
     c.dom.finish()
 
 
+def many_volumes(c, **kw):
+    """Four volumes, files with storage on all of them"""
+    c.domain(nvols=4, **kw)
+    vols = c.dom.vols
+    s = FileSet(c.dom, 'volumes')
+    small_and_large(s)
+    for i in range(24):
+        turn = vols[i % 4:] + vols[:i % 4]
+        s.file('/turns%d' % i, (i * 5 + 1) * PG, chunk=1 + i % 3,
+               vol=vols[i % 3], vols=turn)
+    for k, v in enumerate(vols):
+        s.mkdir('/dir%d' % k, vol=v)
+        s.place = v
+        for i in range(60):
+            s.file('/dir%d/f%d' % (k, i), i * 900)
+    c.dom.finish()
+
+
 def clone(c, **kw):
     s = FileSet(c.domain(**kw), 'orig')
     small_and_large(s)
@@ -381,19 +399,25 @@ CASES['v3-half-raised'] = (half_raised, {'version': 3, 'frag_version': 0})
 CASES['v2-frags'] = (old_frags, {'version': 3, 'frag_version': 0})
 CASES['v3-raised-frags'] = (raised_frags, {'version': 3, 'frag_version': 0})
 
+# These take long and are only made if they are named
+LARGE = {}
+for v, kw in ('v4-', {}), ('v3-', {'version': 3}):
+    LARGE[v + 'large-dirs'] = (dirs, dict(kw, count=20000, mb=256))
+    LARGE[v + 'many-volumes'] = (many_volumes, kw)
+
 
 def main():
     args = sys.argv[1:]
     if args[:1] == ['-l']:
-        print('\n'.join(CASES))
+        print('\n'.join([*CASES, *LARGE]))
         return 0
     if not args or args[0].startswith('-') or \
-            any(a not in CASES for a in args[1:]):
+            any(a not in CASES and a not in LARGE for a in args[1:]):
         sys.stderr.write(__doc__)
         return 16
     os.makedirs(args[0], exist_ok=True)
     for name in args[1:] or CASES:
-        f, kw = CASES[name]
+        f, kw = CASES.get(name) or LARGE[name]
         c = Case(args[0], name)
         f(c, **kw)
         c.lists()
