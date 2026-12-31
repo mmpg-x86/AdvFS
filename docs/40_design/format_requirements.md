@@ -318,9 +318,8 @@ As for [version 3](#version-3), with these differences:
   damaged filesets, a log with changes that only Tru64 can finish, and devices
   that cannot write blocks of 512 bytes. All real Tru64 test volumes are
   refused for writing at the moment.
-- **Known problem:** `t64_vol_write_pinned()` looks at a buffer without holding
-  a reference, and the shrinker could free it at that moment. This can only
-  happen with `tru64_write`. It is the first thing to fix.
+- During replay writeback the module holds a reference to each buffer it
+  inspects. A failed write leaves the replay pin in place.
 
 ### Limits of the layout
 

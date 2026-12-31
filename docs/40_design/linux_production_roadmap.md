@@ -1,5 +1,7 @@
 # AdvFS roadmap
 
+See [the stability roadmap](stability.md) for compatibility checks by version and the order of validation.
+
 Agreed 2026-12-24, rewritten 2026-12-27. Earlier versions of this file, with
 the step tables, the version 5 plan and the design decision checkpoints of March
 2026, are in the git history of this file.
@@ -61,7 +63,7 @@ formats for lack of users and maintenance
   overwrites blocks that a file already has, and changes its times and mode, on
   Tru64 version 4 volumes
   ([PR 64](https://github.com/mmpg-x86/AdvFS/pull/64)). See
-  [piece 4](#the-eleven-pieces-of-writing), also for a known problem.
+  [piece 4](#the-eleven-pieces-of-writing) for the remaining limits.
 - The tools in [docs/20_tools](../20_tools/README.md): `mkfs_advfs`,
   `fsck_advfs`, `advfsdb`, `advfs-replay`, `advfs-vrestore` and
   `advfs-migrate`. On Tru64 volumes `fsck_advfs -S` and `advfs-migrate` copy
@@ -71,7 +73,9 @@ formats for lack of users and maintenance
   ([PR 63](https://github.com/mmpg-x86/AdvFS/pull/63)).
 - HP's own tools as judges in the tests: the repair tool `fixfdmn`
   ([PR 53](https://github.com/mmpg-x86/AdvFS/pull/53)) and HP's log recovery
-  code ([PR 58](https://github.com/mmpg-x86/AdvFS/pull/58)).
+  code ([PR 58](https://github.com/mmpg-x86/AdvFS/pull/58)). The log records of
+  the library are tested against that recovery
+  ([PR 70](https://github.com/mmpg-x86/AdvFS/pull/70)).
 - The project's own version 3 is gone
   ([PR 56](https://github.com/mmpg-x86/AdvFS/pull/56)).
 - Without `-T`, `mkfs_advfs` still makes the project's own version 4, not the
@@ -82,8 +86,6 @@ formats for lack of users and maintenance
 | State | What |
 |---|---|
 | On branch `kernel/tru64-space`, in review | Using and freeing space on a Tru64 volume (piece 5), and changing the owner of a file (the rest of piece 4). See [tru64_write_steps.md](tru64_write_steps.md) |
-| [PR 68](https://github.com/mmpg-x86/AdvFS/pull/68), branch `kernel/tru64-pinned-lifetime`, not merged as far as known | The fix of the known problem below |
-| On branch `tests/tru64-log-cross`, pushed | The automated test of the library's log records against HP's recovery |
 | Unfinished | `fsck_advfs` for the Tru64 layout |
 | Not started | Creating and removing files, and all other later pieces |
 | Paused | Format version 5, on branches outside main ([format_v5.md](format_v5.md)) |
@@ -144,21 +146,17 @@ several volumes, clones, damaged filesets, a log with changes that only Tru64
 can finish, and devices that cannot write blocks of 512 bytes. All real Tru64
 test volumes are refused at the moment.
 
-**Known problem on main:** `t64_vol_write_pinned()` looks at a buffer without
-holding a reference, and the shrinker could free it at that moment. This can
-only happen with `tru64_write`, which is for tests only. It is fixed in
-[PR 68](https://github.com/mmpg-x86/AdvFS/pull/68), which is not merged as far as
-known. The branch `kernel/tru64-space` does not have that fix.
+During replay writeback, `t64_vol_write_pinned()` takes a reference under
+the XArray lock before testing the pin. The simulator checks that a failed
+write keeps the pin and that a successful retry allows reclamation.
 
 ## When work resumes
 
 **Proposal.** In this order:
 
-1. Fix `t64_vol_write_pinned()`. Done in
-   [PR 68](https://github.com/mmpg-x86/AdvFS/pull/68), not on main as far as
-   known.
+1. Repeat replay writeback under KASAN and lockdep with cache pressure.
 2. Add the automated cross test of the library's log records against HP's
-   recovery. Pushed as branch `tests/tru64-log-cross`, not on main.
+   recovery. Done, on main (PR 70).
 3. Finish using and freeing space (piece 5). Done on branch
    `kernel/tru64-space`, in review, not on main.
 

@@ -210,6 +210,7 @@ static inline void list_move_tail(struct list_head *n, struct list_head *h)
 /* ---- numbers with something behind them ---- */
 
 struct xarray {
+	bool locked;
 	struct {
 		unsigned long index;
 		void *p;
@@ -228,8 +229,9 @@ void xa_destroy(struct xarray *x);
 #define xa_mk_value(v)		((void *)((unsigned long)(v) << 1 | 1))
 #define xa_is_err(p)		IS_ERR(p)
 #define xa_err(p)		(IS_ERR(p) ? PTR_ERR(p) : 0)
-#define xa_lock(x)		((void)(x))
-#define xa_unlock(x)		((void)(x))
+#define xa_lock(x)		do { CHECK(!(x)->locked); (x)->locked = true; } while (0)
+#define xa_unlock(x)		sim_xa_unlock(x)
+void sim_xa_unlock(struct xarray *x);
 #define xa_for_each(x, i, p)						\
 	for ((i) = 0; ((p) = xa_find(x, &(i), -1UL, 0)); (i)++)
 

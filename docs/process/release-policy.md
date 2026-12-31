@@ -28,17 +28,18 @@ publish recovery guidance and issue a corrected version after retesting.
 
 ## Evidence for either channel
 
-The Actions workflow runs two isolated jobs on pull requests, pushes to main
+The Actions workflow runs three isolated jobs on pull requests, pushes to main
 and manual dispatch. Each uploads a build log and environment record for
 30 days, including failed builds that reached the script. Kernel compilation
 does not test a mounted filesystem. Run mount tests only in a disposable VM.
-For local reproduction, use two fresh checkouts on Debian 13 amd64. Install
+For local reproduction, use three fresh checkouts on Debian 13 amd64. Install
 the packages listed in [the workflow](../../.github/workflows/ci.yml).
 Run one command per checkout because the two builds share object paths.
 
 ```sh
 bash scripts/ci-build.sh userspace
 bash scripts/ci-build.sh kernel
+bash scripts/ci-build.sh tru64
 ```
 
 The kernel job extracts checksum-pinned Debian 6.18.15 headers and kbuild

@@ -111,10 +111,12 @@ volumes are in Tru64 layouts.
 | One changed byte, 120 tries on each of three volumes | 43, 65 and 59 percent reported |
 
 HP's log recovery replays generated logs of versions 3 and 4, and every byte is
-compared. In a test by hand during review it also replayed records that the
-writer in `lib/advfs` made, for versions 3 and 4, also with pages missing or
-torn, with every byte as expected. That test used the library alone and is not
-on main yet.
+compared. The same is done with records that the writer in `lib/advfs` makes,
+also with pages missing or torn, see
+[`tests/hp-tools`](../../tests/hp-tools/README.md#the-recovery-of-hps-kernel).
+That test uses the library alone. On 2026-12-30 it passed with the seeds 1, 101,
+202 and 303, each for 30 random logs of both versions. Three mistakes that were
+put into a copy of the writer made it fail.
 
 ### Writing by the module
 
@@ -130,8 +132,8 @@ byte with what may change.
 | Failures on a fast kernel | 0 |
 | Failures on a kernel with KASAN and lockdep | 0 |
 
-A known problem in `t64_vol_write_pinned()` is on main, see the
-[roadmap](../40_design/linux_production_roadmap.md#the-eleven-pieces-of-writing).
+These figures predate the buffer lifetime fix. The [simulator](../../tests/t64sim/README.md)
+now checks reference ownership during replay writeback before each batch.
 
 ### Using and freeing space, 2026-12-30
 
@@ -158,8 +160,8 @@ It also lets the writes of new blocks fail. Without the check for that, the file
 gets a size with blocks that have old contents of the disk.
 
 `tru64-damage.sh` found an array index that was used before its check, in
-the code on main that reads the log. The fix is on the branch
-`kernel/tru64-log-range`.
+the code that reads the log. The fix is on main
+([PR 72](https://github.com/mmpg-x86/AdvFS/pull/72)).
 
 `tru64-images.sh` reports `v4-mkfsbig` as different, because its listing in the
 local corpus is an empty file. It failed in the same way before this branch.

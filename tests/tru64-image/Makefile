@@ -16,6 +16,7 @@ IMAGES  ?= images
 SEED    ?= 1
 RUNS    ?= 200
 DUMPS   ?= 100
+SALVAGE_TMPDIR ?= $(TMPDIR)
 
 .PHONY: all check clean
 
@@ -39,7 +40,7 @@ $(IMAGES)/done: mktru64.py tru64fs.py
 	touch $@
 
 check: all
-	python3 test-salvage.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
+	TMPDIR="$(SALVAGE_TMPDIR)" python3 test-salvage.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
 	python3 test-migrate.py ./migrate_san $(IMAGES) $(SEED) $(RUNS)
 	python3 test-metadump.py ./advfsdb_san ./fsck_san $(IMAGES) $(SEED) \
 	    $(DUMPS)
