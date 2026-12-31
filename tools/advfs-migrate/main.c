@@ -265,9 +265,9 @@ source_open(char **vols, int nvol)
 		return false;
 	}
 	if (g.dom.tru64) {
-		if (advfs_t64_open(&g.t, &g.dom, stdout) != ADVFS_E_OK)
+		if (advfs_t64_open(&g.t, &g.dom, stdout, false) != ADVFS_E_OK)
 			return false;
-		g.nbad = g.t.nbad;
+		g.nbad = g.t.nbad + (g.t.replay.unfinished > 0);
 		return true;
 	}
 	if (advfs_dom_foreign(&g.dom, false) != NULL) {

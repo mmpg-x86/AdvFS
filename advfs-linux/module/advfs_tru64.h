@@ -376,6 +376,7 @@ struct t64_log_end {
 	u32 lsn;			/* the largest one, 0: the log is empty */
 	advfs_log_rec_addr_t last;	/* the last record */
 	u32 incomplete;			/* transactions without an end */
+	bool skipped;			/* damaged, and not replayed */
 };
 
 struct t64_jnl;
@@ -575,7 +576,7 @@ int t64_page_copy(struct t64_vol *vol, u32 blk, void *buf);
 int t64_bdev_read_page(struct block_device *bdev, u32 blk, void *buf);
 
 /* advfs_tru64_log.c */
-int t64_replay(struct super_block *sb, struct t64_log_end *end);
+int t64_replay(struct super_block *sb, bool clean, struct t64_log_end *end);
 
 /* advfs_tru64_jnl.c */
 int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end);

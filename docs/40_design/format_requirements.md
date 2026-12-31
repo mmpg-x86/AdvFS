@@ -256,8 +256,10 @@ The [common proofs](#how-it-is-proven-2) apply.
 - `fsck_advfs -S` copies files out. Other modes of `fsck_advfs` refuse the
   volume. So does `advfs-replay`. Of the commands of `advfsdb`, only `metadump`
   takes it.
-- `advfs-migrate` copies the files to a new volume. It cannot replay the Tru64
-  log.
+- `advfs-migrate` copies the files to a new volume.
+- `fsck_advfs -S` and `advfs-migrate` apply the Tru64 log in memory, and do not
+  change the disk. `advfsdb metadump` copies what is on the disk, and says if
+  the log has more.
 - mkfs does not make this layout.
 - The module read the public Tru64 5.1B test domains, and the recorded checksums
   matched. `fsck_advfs -S` read them too. These runs are not part of the
@@ -302,7 +304,8 @@ As for [version 3](#version-3), with these differences:
 
 - Tru64 can leave changes in the log after a clean unmount too. The module
   replays the log for every version 4 volume, unless mounted with `norecovery`.
-- `advfs-migrate` therefore copies a version 4 volume only with `-i`.
+  `fsck_advfs -S` and `advfs-migrate` do so too, but not if the domain was
+  unmounted and the end of its log is damaged.
 - `mkfs_advfs -T` makes this layout: one volume, one fileset, and a log of at
   least 512 pages. It is not the default. See
   [mkfs_advfs.md](../20_tools/mkfs_advfs.md#volumes-in-the-layout-of-tru64-unix).

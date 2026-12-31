@@ -30,8 +30,9 @@ listed here.  No Tru64 system was available.
 that `-S` copies are compared with listings: names, types, contents, modes,
 modification times, link counts, link targets and `user.*` attributes.  Owners
 are not compared, nor are sticky bits and the set-id bits of files.  Device
-nodes and sockets must be left out.  For the images with changes that are only
-in the log, the listing without recovery is used.
+nodes and sockets must be left out.  Images with changes that are only in the
+log must give the files after recovery.  With their log damaged they must give
+the files without recovery.
 The single-volume images are also damaged at random and read again, with
 `fsck_advfs` built with the address and undefined behaviour sanitizers.  These
 images are not real Tru64 volumes.  See

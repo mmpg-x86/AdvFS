@@ -45,6 +45,10 @@ if HP's code found damage, and 2 if this program cannot do it. Then the volumes
 are as they were. With 3 writing them failed, and they can have a part of the
 changes.
 
+The kernel reads the maps of the reserved files, such as the BMT, when it opens
+the domain, and not again during the recovery. `recover` does the same: a record
+for a page of the BMT that only a record in the log adds is damage to it.
+
 The log itself stays as it is, and the volume stays marked as mounted. Replaying
 it again does the same again.
 
@@ -52,8 +56,10 @@ A transaction that was not finished has to be undone. That needs most of the
 kernel, so `recover` stops there with exit status 2.
 
 `test-recover.py` writes logs with the generator of `tests/tru64-image`, lets
-`recover` replay them, and compares every byte. What it taught us about the
-three passes of the recovery, where a record names the pass it is for:
+`recover` replay them, and compares every byte. `replayed` prints the pages as
+the replay of our tools sees them, and they are compared in the same way. What
+`recover` taught us about the three passes of the recovery, where a record names
+the pass it is for:
 
 - Version 4 begins with a pass for the RBMT. Only records that name it count.
 - In the metadata pass come all other records for files with a negative tag, in

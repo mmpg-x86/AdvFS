@@ -53,7 +53,8 @@ the project's test runs.
   it reports 43, 65 and 59 percent. So its "no" is evidence, and its "yes"
   alone is not a proof.
 - HP's recovery code replays logs that the test generator wrote, and every byte
-  is compared. This test is on main.
+  is compared. This test is on main. It also compares what the replay of the
+  tools sees.
 - HP's recovery code also replays records that the writer in `lib/advfs` makes,
   for versions 3 and 4, and every byte is compared. In some of them pages are
   missing or torn, and then none of the record may be applied. The test is

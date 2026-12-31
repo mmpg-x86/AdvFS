@@ -111,8 +111,9 @@ volumes are in Tru64 layouts.
 | One changed byte, 120 tries on each of three volumes | 43, 65 and 59 percent reported |
 
 HP's log recovery replays generated logs of versions 3 and 4, and every byte is
-compared. The same is done with records that the writer in `lib/advfs` makes,
-also with pages missing or torn, see
+compared. The same test compares what the replay of the tools sees. HP's code
+also replays records that the writer in `lib/advfs` makes, also with pages
+missing or torn, see
 [`tests/hp-tools`](../../tests/hp-tools/README.md#the-recovery-of-hps-kernel).
 That test uses the library alone. On 2026-12-30 it passed with the seeds 1, 101,
 202 and 303, each for 30 random logs of both versions. Three mistakes that were

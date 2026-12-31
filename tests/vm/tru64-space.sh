@@ -10,6 +10,7 @@
 #   check.py   from tests/tru64-image, has to be there
 #   fixfdmn    HP's checker, from tests/hp-tools
 #   recover    the recovery of HP's kernel, from there too
+# kernel modules: dm-delay
 set -u
 [ -f /images/check.py ] || exit 77
 umount /mnt/test 2>/dev/null
@@ -565,13 +566,18 @@ def refused_change(name, f, img, opts, what):
     if run('umount', M).returncode:
         fail(name + ': umount')
 
-def bad_blocks(size, broken):
-    """The disk as /dev/mapper/bad. These sectors have errors."""
+def bad_blocks(size, broken, delay=0):
+    """The disk as /dev/mapper/bad. These sectors have errors, or writes to them take
+    @delay ms."""
     table, at = '', 0
     for a, n in sorted(broken):
         if a > at:
             table += '%d %d linear %s %d\n' % (at, a - at, VDA, at)
-        table += '%d %d error\n' % (a, n)      # not flakey, which fails each flush
+        if delay:
+            # A flush does not wait for writes that are on their way
+            table += '%d %d delay %s %d 0 %s %d %d %s %d 0\n' % (a, n, VDA, a, VDA, a, delay, VDA, a)
+        else:
+            table += '%d %d error\n' % (a, n)  # not flakey, which fails each flush
         at = a + n
     table += '%d %d linear %s %d\n' % (at, size // 512 - at, VDA, at)
     if os.path.exists('/dev/mapper/bad'):
@@ -640,6 +646,64 @@ def bad_disk(rnd, name, old, opts):
             f.write(fd.fileno(), rnd, 3 * PG, 9 * PG)
         f.check(name + ' after the disk was bad')
         umount()
+
+def slow_disk(rnd, name, old, opts):
+    """The data of new blocks take long to get to the disk, and the power fails
+    meanwhile. The size may not be there before them."""
+    put(old)
+    bad_blocks(len(old), [])
+    if not mount(opts, '/dev/mapper/bad'):
+        return
+    f, g = files()[:2]
+    with open(f.path, 'r+b') as fd:
+        f.cut(fd.fileno(), 0)
+        f.write(fd.fileno(), rnd, 0, 3 * PG)
+    run('sync')
+    with open(f.path, 'r+b', buffering=0) as fd:
+        fd.seek(3 * PG)
+        fd.write(pattern(rnd, f.path, 3 * PG, 40 * PG))
+        slow = [(at // 512, n // 512) for at, n in extents(fd, 3 * PG)]
+        if not slow:
+            sys.exit('FAIL: no new blocks')
+        before = [get(k * 512, off=a * 512) for a, k in slow]
+        bad_blocks(len(old), slow, 6000)
+    # The writeback in the background stores the inode without waiting for the data
+    knobs = ['/proc/sys/vm/dirty_%s_centisecs' % x for x in ('expire', 'writeback')]
+    was = [open(k).read() for k in knobs]
+    for k in knobs:
+        open(k, 'w').write('10')
+    end, n = time.monotonic() + 3, 0
+    while time.monotonic() < end:
+        with open(g.path, 'r+b') as fd:         # a record with all that there is
+            g.write(fd.fileno(), rnd, 0, 100)
+            os.fsync(fd.fileno())
+        n += 1
+        time.sleep(0.1)
+    crash = get(len(old))
+    if [crash[a * 512:(a + k) * 512] for a, k in slow] != before:
+        fail('%s: the data of the slow disk are there already' % name)
+    for k, v in zip(knobs, was):
+        open(k, 'w').write(v)
+    if run('umount', M).returncode:
+        sys.exit('FAIL: umount of the slow disk')
+    run('dmsetup', 'remove', 'bad')
+    judge(get(len(old)), name + ', slow disk', True)
+    if mount(opts):
+        size = os.path.getsize(f.path)
+        if size != 43 * PG:
+            fail('%s: slow disk, unmounted: %d bytes' % (name, size))
+        umount()
+    put(crash)
+    if not mount(opts):
+        return
+    with open(f.path, 'rb') as fd:
+        have = fd.read()
+    if have != f.data:
+        fail('%s: crash with a slow disk: %d bytes, not %d' % (name, len(have), len(f.data)))
+    g.check(name + ' after a crash with a slow disk')
+    umount()
+    judge(get(len(old)), name + ', crash with a slow disk', True)
+    print('%s: %d records before the data' % (name, n), flush=True)
 
 def fsx(rnd, name, old, opts):
     put(old)
@@ -1212,6 +1276,7 @@ for name in [c for c in cases if c in me] or cases:
         stored_behind(name, old, opts)
         damaged(rnd, name, old, opts)
         bad_disk(rnd, name, old, opts)
+        slow_disk(rnd, name, old, opts)
     else:
         for tight in False, True:
             crashes(rnd, name, old, opts, 25, 40, tight)

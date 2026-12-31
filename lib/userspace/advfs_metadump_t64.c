@@ -874,7 +874,7 @@ advfs_metadump_t64(advfs_dom_t *dom, char *const out[], bool scramble,
 		if (rc != ADVFS_E_OK)
 			return rc;
 	}
-	rc = advfs_t64_open(&t, dom, log);
+	rc = advfs_t64_open(&t, dom, log, true);
 	if (rc != ADVFS_E_OK)
 		return rc == ADVFS_E_CORRUPT ? ADVFS_E_IO : rc;
 	d.bit_blks = t.version >= ADVFS_T64_RBMT_VERSION ? ADVFS_T64_PG_BLKS :

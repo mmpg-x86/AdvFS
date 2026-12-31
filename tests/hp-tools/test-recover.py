@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Write logs with the generator of tests/tru64-image, let HP's recovery replay
-# them, and compare every byte of the volume with what has to come out.
+# Write logs with the generator of tests/tru64-image, let HP's recovery and our
+# own tools replay them, and compare every byte of the volume with what has to
+# come out.
 """Usage: test-recover.py [directory for the volumes]"""
 
 import os
@@ -16,8 +17,8 @@ sys.path.insert(0, os.path.join(HERE, '..', 'tru64-image'))
 sys.dont_write_bytecode = True
 
 from mktru64 import Case, small_and_large                       # noqa: E402
-from tru64fs import (BLK, M_BMT, M_RBMT, PGBLKS, SET_ROOT, VD_MOUNTED,
-                     FileSet, rsvd_tag)                         # noqa: E402
+from tru64fs import (BLK, M_BMT, M_RBMT, PGBLKS, SET_ROOT, VD_DISMOUNTED,
+                     VD_MOUNTED, Domain, FileSet, rsvd_tag)     # noqa: E402
 
 META, DATA, META_META = 1, 2, 3         # the passes, as the disk has them
 IMAGE = 7900                            # most of a page fits in a record
@@ -89,8 +90,29 @@ class Log:
             want[at:at + len(data)] = data
         return bytes(want)
 
-    def check(self, name, status, want):
+    def ours(self, name, status, want):
+        """What our tools see, without a change of the volume"""
         global nfail
+        copy = self.path + '.copy'
+        before = bytes(self.vol.mm)
+        r = subprocess.run([os.path.join(HERE, 'replayed'), self.path, copy],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=300)
+        got = b''
+        if r.returncode == 0:
+            with open(copy, 'rb') as f:
+                got = f.read()
+        if (r.returncode != status or (status == 0 and got != want) or
+                bytes(self.vol.mm) != before):
+            nfail += 1
+            print('FAIL: our tools, version %d, %s: exit status %d\n%s' % (
+                self.version, name, r.returncode,
+                r.stdout.decode(errors='replace')))
+
+    def check(self, name, status, want, ours=None):
+        """ours: what our tools see if that is not the same"""
+        global nfail
+        self.ours(name, 4 if status == 1 else 0, ours or want)
         r = subprocess.run([os.path.join(HERE, 'recover'), self.path],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            timeout=300)
@@ -177,7 +199,8 @@ def unfinished(log):
     log.uid(1)
     log.uid(2, level=1)
     log.write(0)
-    log.check('a transaction without end', 2, log.before)
+    # Nothing in these records tells how to undo them, so Tru64 lets them be
+    log.check('a transaction without end', 2, log.before, log.expect(0, 2))
 
 
 def damaged(log):
@@ -198,15 +221,91 @@ def empty(log):
     log.check('no changes', 0, log.before)
 
 
+def late(log):
+    """The domain was unmounted, so the disk has all of the log.  If its last
+    page is damaged, what is before that is older than the disk.  HP's recovery
+    applies it all the same."""
+    if log.version < 4:
+        return                  # it has no need of the log then
+    log.start()
+    for i in range(300):
+        log.uid(2000 + i)
+    log.dom.set_vd_state(VD_DISMOUNTED)
+    log.write(0)
+    want = log.expect(0, 300)
+    log.vol.mm[:] = want
+    log.vol.mm.flush()
+    log.ours('unmounted', 0, want)
+    last = max(p for p in range(log.dom.log_pages) if struct.unpack_from(
+        '<I', want, (log.dom.log_blk + p * PGBLKS) * BLK)[0])
+    assert last > 1
+    for p, off, what in ((last, 4, 'type'), (last, 5 * BLK, 'block'),
+                         (last - 1, 5 * BLK, 'block of the page before'),
+                         (last, 0, 'number')):
+        at = (log.dom.log_blk + p * PGBLKS) * BLK + off
+        old = bytes(log.vol.mm[at:at + 4])
+        log.vol.mm[at:at + 4] = b'\0' * 4 if what == 'number' else b'\xff' * 4
+        log.vol.mm.flush()
+        log.ours('unmounted, damaged %s' % what, 0, bytes(log.vol.mm))
+        log.vol.mm[at:at + 4] = old
+    # A page of zeros was never written by Tru64, and a record is not the last
+    # one because its pointer to the next one is gone
+    page = (log.dom.log_blk + last * PGBLKS) * BLK
+    old = bytes(log.vol.mm[page:page + PGBLKS * BLK])
+    rec = 32                    # the third one of the page, behind its header
+    for _ in range(2):
+        rec = 32 + 4 * struct.unpack_from('<H', old, rec + 2)[0]
+    assert struct.unpack_from('<I', old, rec + 4)[0]
+    for new, what in ((bytes(PGBLKS * BLK), 'page of zeros'),
+                      (old[:rec + 4] + bytes(4) + old[rec + 8:], 'record')):
+        log.vol.mm[page:page + PGBLKS * BLK] = new
+        log.vol.mm.flush()
+        log.ours('unmounted, damaged %s' % what, 0, bytes(log.vol.mm))
+        log.vol.mm[page:page + PGBLKS * BLK] = old
+    log.dom.set_vd_state(VD_MOUNTED)
+
+
+class Edge(Log):
+    """A volume whose size is not a multiple of a page.  In version 3 a page can
+    begin at any even block, and here one ends with the volume."""
+
+    def __init__(self, tmp):
+        self.version = 3
+        self.path = os.path.join(tmp, 'edge.img')
+        self.dom = Domain([self.path], 131078, version=3)
+        self.set = FileSet(self.dom, 'set')
+        self.vol = self.dom.vols[0]
+        cursor, self.vol.cursor = self.vol.cursor, self.vol.nblks - PGBLKS
+        self.set.mkdir('/end')
+        self.vol.cursor = cursor
+        self.dom.finish(VD_MOUNTED, False)
+        self.base = bytes(self.vol.mm)
+
+    def check_end(self):
+        d = self.set.lookup('/end').bf
+        at = d.pg(0)[1]
+        assert at == len(self.base) - PGBLKS * BLK
+        self.start()
+        for off in 40, 4096, 7000, 8184:
+            self.record(d.tag, 0, at, off, b'data', rpass=DATA,
+                        st=self.set.tag)
+        self.write(0)
+        # recover.c only has pages at a multiple of their size
+        self.ours('a page at the end of the volume', 0, self.expect(0, 4))
+
+
 def main(argv):
     with tempfile.TemporaryDirectory(
             prefix='advfs-recover-', dir=argv[1] if argv[1:] else None) as tmp:
         for version in (3, 4):
             log = Log(tmp, version)
             for f in (empty, small, order, nested, wrapped, unfinished,
-                      damaged):
+                      damaged, late):
                 f(log)
             log.dom.close()
+        log = Edge(tmp)
+        log.check_end()
+        log.dom.close()
     print('FAIL: %d' % nfail if nfail else 'PASS')
     return nfail != 0
 
