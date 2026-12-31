@@ -109,7 +109,7 @@ References are `file:line` in `dist`.
 | Group of a file set and of its quota files | 1 and 20 | Volumes of Tru64 5.1B |
 | `quotaStatus` | `QSTS_DEFAULT` without `QUOTA_ON` and the two `QUOTA_EN` bits; version 4 adds `QSTS_LARGE_LIMITS` | `fs/fs_dir_init.c:471-474`, `msfs/ms_osf.h:164-181`; the bits that are off: volumes of Tru64 5.1B |
 | Quota grace times | 0 | Volumes of Tru64 5.1B |
-| `rdev` | `major << 20 \| minor` | No source found: `makedev()` is used (`fs/fs_create.c:434`) but not defined |
+| `rdev` | `major << 20 \| minor` | Comment above `bs_bfset_get_dev()`, `bs/bs_domain.c:6552`: the high 12 bits are the major number, the low 20 bits the minor one |
 | Width of `time_t` | 32 bits | Comment at `bsIdT`: `struct timeval` is 64 bits, `msfs/bs_public.h:70` |
 | File that begins with a hole | First extents `{0,-1},{n,-1}` | `bs/bs_create.c:650-655`, `bs/bs_stg.c:4123-4140`, `msfs/bs_ods.h:324` |
 | Storage starts on another volume | First record has `xCnt` 1 with `{0,-1}`, then the chain | `bs/bs_create.c:650-655`, `bs/bs_stg.c:3423` and `3520-3557` |
@@ -147,7 +147,7 @@ frag groups, directories and the clone. The content of all files with a recorded
 
 The volumes have no index files, property lists, symbolic links, devices or logs
 that need recovery, and their files are not striped. For these the sources are
-the only proof, and for the split of `rdev` there is none.
+the only proof.
 
 On 2026-12-26 the images were given to HP's own `fixfdmn -n`, built for Linux
 from HP's release of 2008. It refused most images of version 3, because the BMT

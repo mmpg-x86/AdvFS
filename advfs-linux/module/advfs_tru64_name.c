@@ -496,6 +496,9 @@ fail:
 static int t64_mknod(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode, dev_t rdev)
 {
+	/* Tru64 would take it for a number of the old kind */
+	if (!MAJOR(rdev) && MINOR(rdev) > 0xff)
+		return -EINVAL;
 	return t64_new_name(idmap, dir, dentry, mode, rdev, NULL);
 }
 

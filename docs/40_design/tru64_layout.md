@@ -77,7 +77,6 @@ locally only. See the [validation guide](../50_validation/tru64_images.md).
 | Item | Why it is not proven |
 |---|---|
 | Version 1 | HP's header only says field test. It is read like version 2 |
-| Device numbers | 12 bits major and 20 bits minor are assumed. No source, and no device file in the public volumes |
 | Index files, property lists, striped files | Built after HP's source only. The public volumes have none. `fixfdmn` checks the first two |
 | A log that needs recovery | Generated after HP's source |
 | How ACLs map between Linux and Tru64 | Open |
@@ -189,9 +188,12 @@ write keeps the pin and that a successful retry allows reclamation.
 - The log is proven against HP's recovery code in user space.
 - Nothing of the project's own is stored on the volume. So the module checks the
   Tru64 structures itself when it mounts for writing.
-- Device files are not created until the mapping of numbers is known. The
-  branch `kernel/tru64-create` does not keep this rule: it creates them with
-  the [guessed](#what-is-a-guess) mapping.
+- The number of a device file has 12 bits for the major number and below them 20
+  bits for the minor one. HP's source says so in the comment above
+  `bs_bfset_get_dev()` (`bs/bs_domain.c:6552`). If the upper 16 bits are 0 it is
+  an old number, with 8 bits for each, or one with major number 0
+  (`fs/fs_create.c:415`). So major number 0 with a minor number above 255 is
+  refused. The public volumes have no device file.
 - Tests write only to copies, and compare bytes.
 
 On `kernel/tru64-space` the module also refuses to write a domain whose bitmap

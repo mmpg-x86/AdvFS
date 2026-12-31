@@ -291,4 +291,3 @@ When a file is read in:
 | Giving fragments back | Not built yet |
 | Directories with an index file or a property list | Get no new files, see [above](#directories-that-get-no-new-name) |
 | Large directories | No index is made |
-| Device numbers | How Tru64 stores them is a guess |

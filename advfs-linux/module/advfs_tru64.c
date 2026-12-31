@@ -1368,8 +1368,12 @@ int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	case S_IFIFO:
 	case S_IFSOCK:
 		inode->i_op = &t64_special_iops;
-		init_special_inode(inode, inode->i_mode,
-		    MKDEV(rdev >> 20, rdev & 0xfffff));
+		/* 12 bits for the major number and 20 for the minor one, see
+		 * bs_bfset_get_dev() of HP. Without anything in the upper half
+		 * it is an old number with 8 bits for each, or major 0. */
+		init_special_inode(inode, inode->i_mode, rdev >> 16 ?
+		    MKDEV(rdev >> 20, rdev & 0xfffff) :
+		    MKDEV(rdev >> 8, rdev & 0xff));
 		break;
 	default:
 		err = -EUCLEAN;

@@ -707,6 +707,16 @@ class Names:
                 want['mode'] = what | 0o640
                 if what in (stat.S_IFCHR, stat.S_IFBLK):
                     want['data'] = os.makedev(rnd.randrange(4096), rnd.randrange(1 << 20))
+                    if os.major(want['data']) == 0 or rnd.random() < 0.2:
+                        want['data'] = os.makedev(0, rnd.randrange(256))
+                        try:
+                            # An old number for Tru64, with 8 bits for each half
+                            os.mknod(path, want['mode'], os.makedev(0, rnd.randrange(256, 1 << 20)))
+                            fail(path + ': a device number that Tru64 reads as another')
+                            os.unlink(path)
+                        except OSError as e:
+                            if e.errno != errno.EINVAL:
+                                raise
                 os.mknod(path, want['mode'], want['data'] or 0)
             else:
                 want['mode'] = stat.S_IFREG | rnd.choice((0o644, 0o600, 0o755))
