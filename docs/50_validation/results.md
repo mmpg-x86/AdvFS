@@ -174,6 +174,8 @@ All rounds below are with the corrected disk.
 | Version 4, MySQL (ended by the time limit) | 41 | 36 | 5 | 6,636 | 67 |
 | Version 5, PostgreSQL | 49 | 41 | 8 | 56,900 | 66 |
 | Version 5, MySQL | 62 | 50 | 12 | 29,259 | 47 |
+| Version 5 at `0b4d8cd7`, PostgreSQL | 90 | 72 | 18 | 127,853 | 54 |
+| Version 5 at `0b4d8cd7`, MySQL | 93 | 70 | 23 | 40,827 | 50 |
 
 No confirmed write was lost. No database check and no `fsck` found damage. KASAN,
 lockdep and the module reported nothing, so no bug in the kernel module was
@@ -186,8 +188,11 @@ A short repeat on main at `d0b03e01` gave the same: all 235 tests of the
 PostgreSQL main suite passed in 435 s with the start of the VM, and 13 rounds
 under PostgreSQL with 10 power cuts and 15,004 confirmed writes lost nothing.
 
+`0b4d8cd7` is the version 5 branch with a later fix for failed writes. Only the
+crash rounds ran on it, not the test suites.
+
 On versions 4 and 5 a round takes 45 to 80 s, after 2 to 12 minutes of
-preparation. An hour gives 40 to 60 rounds.
+preparation. An hour gives 40 to 70 rounds.
 
 ### The corrected disk
 
@@ -326,6 +331,36 @@ links, symbolic links and device nodes, also from several programs and on a full
 volume. In one directory four programs made 8,800 names. The crash part cuts the
 power at points of a recorded run. The images are checked by `check.py`, by HP's
 `fixfdmn` and by HP's recovery code.
+
+### Old data after a crash, 2026-12-31
+
+`tru64-crash.sh` failed once in about 15 runs, on mainline: on a nearly full
+volume, a file had the old contents of a freed block after a crash.
+
+The cause was in the code on main, for volumes mounted with `tru64_write`. It
+needs these steps:
+
+1. A file with a hole at its end is stored.
+2. It gets shorter by only that hole. No block is freed, so there was no
+   transaction, and the volume kept the larger size.
+3. A write behind the new end gets a new block. It counted as behind the end,
+   so it was not cleared.
+4. Another file is synced. The log then has the new block, but neither the new
+   size nor the data.
+5. The power fails. The file has its larger size again, and shows what was in
+   the block before, which can be from another file.
+
+Now new blocks are also cleared up to the size that is on the volume
+([rule](../40_design/tru64_write_steps.md#a-write)).
+
+| Test of these steps | Before | After |
+|---|---|---|
+| Tru64 volumes, `hole_cut` in `tru64-space.sh` | 28 of 40 show old data | 40 of 40 good |
+| The project's own layout, `crash-hole.sh` | 20 of 20 good | 20 of 20 good |
+
+The own layout stores the size and the blocks in one transaction, so it did not
+have this mistake. The crash tests now keep the volume and the recorded writes
+of the first crash that fails.
 
 ### xfstests on the Tru64 layout, 2026-12-31
 

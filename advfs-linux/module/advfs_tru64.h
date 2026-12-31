@@ -427,11 +427,10 @@ struct t64_inode {
 	struct mutex map_lock;
 	struct rw_semaphore map_sem;	/* for the contents of file.map */
 	u32 cuts;			/* times that it got shorter, map_sem */
-	/* Up to here the blocks have what was written to them, or zeros. The
-	 * size on the volume is never more. Changes of the size to less count
-	 * in size_cuts. Both with map_lock. */
-	loff_t safe_size;
+	struct advfs_unwritten uw;
+	/* Changes of the size to less, with map_lock */
 	u32 size_cuts;
+	loff_t stored_size;		/* on the volume, with map_lock */
 	struct inode vfs_inode;
 };
 

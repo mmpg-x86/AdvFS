@@ -480,8 +480,8 @@ def main(argv):
         cases = sorted(os.path.basename(p)[:-len('.img')].split('.')[0]
                        for p in glob.glob(os.path.join(argv[2], '*.img')))
         cases = sorted(set(cases))
-        if len(cases) != 31:
-            fail('there are', len(cases), 'images and not 31')
+        if len(cases) != 32:
+            fail('there are', len(cases), 'images and not 32')
         try:
             os.setxattr(t.tmp, 'user.x', b'y')
             xattrs = True

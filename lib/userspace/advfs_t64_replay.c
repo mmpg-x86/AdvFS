@@ -43,7 +43,8 @@
 #define BLK_WORDS	(ADVFS_BS_BLKSIZE / 4U)
 
 enum pass { FIND = 0, META = 1, DATA = ADVFS_T64_PASS_DATA,
-	RBMT = ADVFS_T64_PASS_RBMT };
+	RBMT = ADVFS_T64_PASS_RBMT,
+	SHOW };				/* only for log->watch */
 
 /* What a page of the log is */
 #define LP_VALID	1U
@@ -258,10 +259,12 @@ struct tree {
 struct log {
 	advfs_t64_t	*t;
 	advfs_t64_replay_t *res;
+	const advfs_t64_watch_t *watch;	/* or NULL */
 	advfs_domain_id_t dmn;
 	uint32_t	 log_tag, dir_tag;	/* both negative */
 	advfs_log_pg_t	*pg;
 	uint8_t		*state;		/* of each page, LP_* */
+	uint8_t		*look;		/* what it is for log->watch */
 	uint32_t	 pages;
 	uint32_t	 end;		/* the last page */
 
@@ -317,6 +320,16 @@ rec_hdr(const advfs_log_pg_t *pg, uint32_t off)
 	if (words <= HDR_WORDS || words > ADVFS_DATA_WORDS_PG - off)
 		return NULL;
 	return rh;
+}
+
+/* Whether the header and the trailer are those of a page of this log */
+static bool
+is_page(const struct log *log, const advfs_log_pg_t *pg)
+{
+	return ADVFS_R32(pg->hdr.pgType) == ADVFS_PGT_FTXLOG &&
+	    ADVFS_R32(pg->trlr.pgType) == ADVFS_PGT_FTXLOG &&
+	    memcmp(&pg->hdr.dmnId, &log->dmn, sizeof(log->dmn)) == 0 &&
+	    memcmp(&pg->trlr.dmnId, &log->dmn, sizeof(log->dmn)) == 0;
 }
 
 /*
@@ -538,8 +551,9 @@ range_check(struct log *log, bool *again)
 		}
 		lsn = l;
 	}
-	rh = rec_hdr(&log->pg[ADVFS_R16(start.page)],
-	    ADVFS_R16(start.offset));
+	log->res->first = ADVFS_R16(start.page);
+	log->res->last = log->end;
+	rh = rec_hdr(&log->pg[log->res->first], ADVFS_R16(start.offset));
 	return rh != NULL && ADVFS_R32(rh->lsn.num) == first ? ADVFS_E_OK :
 	    fail(log, "the first record that counts is not there");
 }
@@ -559,6 +573,49 @@ is_blank(const advfs_log_pg_t *pg)
 	for (i = 1; i < ADVFS_DATA_WORDS_PG && pg->data[i] == 0; i++)
 		continue;
 	return i == ADVFS_DATA_WORDS_PG && pg->hdr.thisPageLSN.num == 0;
+}
+
+/* What a page is for a program that shows it, after page_fix() */
+static enum advfs_t64_logpg
+page_look(const struct log *log, const advfs_log_pg_t *pg, uint8_t state)
+{
+	if (!is_page(log, pg))
+		return ADVFS_T64_LOGPG_BAD;
+	if (is_blank(pg))
+		return ADVFS_T64_LOGPG_BLANK;
+	if (state == 0)
+		return ADVFS_T64_LOGPG_TORN;
+	return (state & LP_COMPLETE) != 0 ? ADVFS_T64_LOGPG_OK :
+	    ADVFS_T64_LOGPG_CUT;
+}
+
+/*
+ * Whether the pages that are missing between the end and the newest page still
+ * have what was there before.  They are written together, so after a crash some
+ * can be on the disk without those in front of them.  Many of them are no single
+ * write, and a page that has something else was damaged.
+ */
+static bool
+never_written(const struct log *log, uint32_t newest)
+{
+	const uint32_t last = ADVFS_R32(log->pg[log->end].hdr.thisPageLSN.num);
+	uint32_t i, n = 0, l;
+	const uint32_t dist = (newest + log->pages - log->end) % log->pages;
+
+	if (dist >= log->pages / 4U)
+		return false;
+	for (i = 1; i < dist; i++) {
+		const uint32_t page = (log->end + i) % log->pages;
+
+		l = ADVFS_R32(log->pg[page].hdr.thisPageLSN.num);
+		if (log->state[page] != 0 && advfs_t64_lsn_gt(l, last))
+			continue;
+		if (!is_page(log, &log->pg[page]) || (log->state[page] == 0 &&
+		    !is_blank(&log->pg[page])))
+			return false;
+		n++;
+	}
+	return n > 0;
 }
 
 /* Pages can reach the disk in any order.  So the log ends before the first one
@@ -597,7 +654,11 @@ end_find(struct log *log, bool *none)
 			return rc;
 		if (again)
 			continue;
-		log->res->cut |= log->end != newest;
+		log->res->left = (newest + log->pages - log->end) % log->pages;
+		if (log->end != newest && never_written(log, newest))
+			log->res->torn = true;
+		else
+			log->res->cut |= log->end != newest;
 		log->res->torn |= !(log->state[log->end] & LP_COMPLETE);
 		return ADVFS_E_OK;
 	}
@@ -834,6 +895,7 @@ redo_apply(struct log *log, enum pass pass)
 	const advfs_t64_done_t *done = (const void *)rec;
 	const advfs_t64_redo_t *redo;
 	const advfs_t64_range_t *x;
+	const advfs_t64_watch_t *w = log->watch;
 	uint32_t left, count, i, off, len, vd = 0;
 	uint64_t pos = sizeof(*done), at = 0;
 	const advfs_volume_t *v;
@@ -875,6 +937,11 @@ redo_apply(struct log *log, enum pass pass)
 			}
 			pos = words_up(pos + len);
 		}
+		if (w != NULL && pass == SHOW)
+			w->change(w->ctx, redo, x);
+		else if (w != NULL && v != NULL)
+			w->apply(w->ctx, log->lsn, (uint32_t)pass, redo, x, vd,
+			    at);
 	}
 	return ADVFS_E_OK;
 }
@@ -981,6 +1048,40 @@ undo_find(struct log *log, const struct tree *tree,
 	    "record");
 }
 
+static bool
+is_undone(const struct log *log)
+{
+	return log->nundone > 0 && bsearch(&log->lsn, log->undone,
+	    log->nundone, sizeof(*log->undone), u32_cmp) != NULL;
+}
+
+/* The current record for a program that shows it */
+static int
+rec_show(struct log *log, uint32_t page, uint32_t off)
+{
+	const advfs_t64_done_t *done = (const void *)log->rec;
+	advfs_t64_logrec_t r = {
+		.page = page,
+		.off = off,
+		.lsn = log->lsn,
+		.id = ADVFS_R32(done->id),
+		.level = done->level,
+		.member = (int16_t)ADVFS_R16(done->member),
+		.pass = done->pass,
+		.agent = ADVFS_R32(done->agent),
+		.undo_bytes = ADVFS_R32(done->undo_bytes),
+		.root_done_bytes = ADVFS_R32(done->root_done_bytes),
+		.op_redo_bytes = ADVFS_R32(done->op_redo_bytes),
+		.left_out = is_undone(log)
+	};
+	int rc;
+
+	log->watch->rec(log->watch->ctx, &r);
+	rc = redo_apply(log, SHOW);
+	/* Nothing looks into the others */
+	return r.left_out ? ADVFS_E_OK : rc;
+}
+
 static int
 pass_run(struct log *log, enum pass pass)
 {
@@ -1013,9 +1114,9 @@ pass_run(struct log *log, enum pass pass)
 		if (pass == FIND) {
 			log->res->records++;
 			rc = track(log, at, at_off);
-		} else if (log->nundone == 0 || bsearch(&log->lsn,
-		    log->undone, log->nundone, sizeof(*log->undone),
-		    u32_cmp) == NULL) {
+		} else if (pass == SHOW) {
+			rc = rec_show(log, at, at_off);
+		} else if (!is_undone(log)) {
 			rc = redo_apply(log, pass);
 		}
 		if (rc != ADVFS_E_OK)
@@ -1096,19 +1197,52 @@ log_load(struct log *log)
 	}
 	log->pages = map.npages;
 	log->pg = malloc((size_t)log->pages * sizeof(*log->pg));
+	log->res->npages = log->pages;
 	log->state = calloc(log->pages, 1);
+	log->look = calloc(log->pages, 1);
 	log->rec = malloc(MAX_WORDS * 4U);
 	log->rsvd = calloc(log->t->dom->nvol, sizeof(*log->rsvd));
-	if (log->pg == NULL || log->state == NULL || log->rec == NULL ||
-	    log->rsvd == NULL)
+	if (log->pg == NULL || log->state == NULL || log->look == NULL ||
+	    log->rec == NULL || log->rsvd == NULL)
 		rc = ADVFS_E_NOMEM;
 	for (i = 0; i < log->pages && rc == ADVFS_E_OK; i++) {
 		rc = advfs_t64_page(log->t, &map, i, &log->pg[i]);
-		if (rc == ADVFS_E_OK)
-			log->state[i] = page_fix(&log->pg[i]);
+		if (rc != ADVFS_E_OK)
+			break;
+		log->state[i] = page_fix(&log->pg[i]);
+		log->look[i] = (uint8_t)page_look(log, &log->pg[i],
+		    log->state[i]);
 	}
 out:
 	advfs_map_free(&map);
+	return rc;
+}
+
+static void
+pages_show(const struct log *log)
+{
+	uint32_t i;
+
+	for (i = 0; i < log->pages; i++)
+		log->watch->page(log->watch->ctx, i,
+		    ADVFS_R32(log->pg[i].hdr.thisPageLSN.num),
+		    (enum advfs_t64_logpg)log->look[i]);
+}
+
+/* Find what has to be taken back.  All records are shown, or those in front of
+ * a damaged one. */
+static int
+records_find(struct log *log)
+{
+	int rc = pass_run(log, FIND);
+	const char *why = log->res->why;
+
+	if (log->watch == NULL || rc == ADVFS_E_NOMEM)
+		return rc;
+	if (rc != ADVFS_E_OK)
+		log->nundone = 0;	/* not sorted */
+	(void)pass_run(log, SHOW);
+	log->res->why = why;
 	return rc;
 }
 
@@ -1123,9 +1257,12 @@ replay(struct log *log)
 		rc = log_load(log);
 	if (rc == ADVFS_E_OK)
 		rc = end_find(log, &none);
+	if (log->watch != NULL && log->look != NULL &&
+	    (rc == ADVFS_E_OK || rc == ADVFS_E_CORRUPT))
+		pages_show(log);
 	if (rc != ADVFS_E_OK || none)
 		return rc;
-	rc = pass_run(log, FIND);
+	rc = records_find(log);
 	if (rc == ADVFS_E_OK)
 		rc = remap_all(log);
 	if (rc == ADVFS_E_OK && log->t->version >= ADVFS_T64_RBMT_VERSION) {
@@ -1147,17 +1284,18 @@ replay(struct log *log)
 }
 
 int
-advfs_t64_replay(advfs_t64_t *t, advfs_t64_replay_t *res)
+advfs_t64_replay(advfs_t64_t *t, const advfs_t64_watch_t *watch,
+    advfs_t64_replay_t *res)
 {
 	struct log *log = calloc(1, sizeof(*log));
 	uint32_t i;
 	int rc;
 
-	memset(res, 0, sizeof(*res));
 	if (log == NULL)
 		return ADVFS_E_NOMEM;
 	log->t = t;
 	log->res = res;
+	log->watch = watch;
 	rc = ovl_new(t);
 	if (rc == ADVFS_E_OK)
 		rc = replay(log);
@@ -1178,6 +1316,7 @@ advfs_t64_replay(advfs_t64_t *t, advfs_t64_replay_t *res)
 	free(log->undone);
 	free(log->rec);
 	free(log->state);
+	free(log->look);
 	free(log->pg);
 	free(log);
 	return rc;

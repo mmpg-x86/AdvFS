@@ -1618,7 +1618,8 @@ static int t64_add_blocks(struct inode *inode, u32 page, u32 count, u32 start)
 	up_write(&ti->map_sem);
 	inode_add_bytes(inode, (loff_t)count * ADVFS_PGSZ);
 	if (whole) {
-		ti->safe_size = size;
+		ti->uw.safe_size = size;
+		ti->stored_size = size;
 		i_size_write(inode, size);
 	}
 	t64_txn_commit(sb);
@@ -1661,8 +1662,9 @@ static int t64_fill_locked(struct inode *inode, u32 page, u32 want, loff_t from)
 		goto out;
 	}
 	/* What is before the end of the file, or will be with a write at @from.
-	 * All of a quota file or a directory. */
-	seen = max(i_size_read(inode), from);
+	 * The volume can still have a larger size, if the file got shorter by a
+	 * hole. All of a quota file or a directory. */
+	seen = max3(i_size_read(inode), from, ti->stored_size);
 	if (t64_is_quota(ti) || S_ISDIR(inode->i_mode))
 		seen = LLONG_MAX;
 	if (seen > pos)
@@ -1835,6 +1837,7 @@ static int t64_cut_some(struct inode *inode, const struct t64_mcell_at *all,
 	struct t64_stat *st;
 	struct t64_xrec *r;
 	u32 from, freed;
+	loff_t size = 0;
 	bool gone = false;
 	int err;
 
@@ -1861,15 +1864,17 @@ static int t64_cut_some(struct inode *inode, const struct t64_mcell_at *all,
 	if (!err) {
 		/* Before the first blocks are gone */
 		st = t64_txn_rec(sb, false, at, T64_BMTR_FS_STAT, sizeof(*st));
+		size = t64_disk_size(inode);
 		if (IS_ERR(st))
 			err = PTR_ERR(st);
 		else
-			put_unaligned_le64(t64_disk_size(inode), &st->size);
+			put_unaligned_le64(size, &st->size);
 	}
 	if (err) {
 		t64_txn_abort(sb);
 		goto out;
 	}
+	ti->stored_size = size;
 	t64_list_cut(ti, from, freed);
 	inode_sub_bytes(inode, (loff_t)freed * ADVFS_PGSZ);
 	t64_txn_commit(sb);
@@ -1904,7 +1909,7 @@ int t64_cut(struct inode *inode, loff_t size)
 
 	mutex_lock(&ti->map_lock);
 	nofs = memalloc_nofs_save();
-	ti->safe_size = min(ti->safe_size, size);
+	advfs_uw_cut(inode, &ti->uw, size);
 	ti->size_cuts++;
 	l = ti->file.map.stripe;
 	done = !ti->file.map.pages || l->e[l->count - 1].page <= first;

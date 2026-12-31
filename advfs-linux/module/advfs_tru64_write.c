@@ -107,7 +107,7 @@ loff_t t64_disk_size(struct inode *inode)
 {
 	loff_t size = i_size_read(inode);
 
-	return S_ISREG(inode->i_mode) ? min(size, T64_I(inode)->safe_size) :
+	return S_ISREG(inode->i_mode) ? min(size, T64_I(inode)->uw.safe_size) :
 	    size;
 }
 
@@ -121,7 +121,8 @@ static int t64_zero_blocks(struct inode *inode, loff_t pos, loff_t to)
 	for (; pos < to; pos = next) {
 		struct iomap iomap = {};
 
-		err = t64_iomap_begin(inode, pos, to - pos, 0, &iomap, NULL);
+		err = t64_iomap_begin(inode, pos, to - pos, IOMAP_REPORT,
+		    &iomap, NULL);
 		if (err)
 			return err;
 		next = min_t(loff_t, to, iomap.offset + iomap.length);
@@ -184,17 +185,34 @@ static ssize_t t64_writeback_range(struct iomap_writepage_ctx *wpc,
 	    offset >= iomap->offset + iomap->length || ctx->cuts != cuts) {
 		ctx->cuts = cuts;
 		wpc->iomap.flags = 0;
-		err = t64_iomap_begin(wpc->inode, offset, len, 0, &wpc->iomap,
-		    NULL);
-		if (err)
+		err = t64_iomap_begin(wpc->inode, offset, len, IOMAP_REPORT,
+		    &wpc->iomap, NULL);
+		if (err) {
+			advfs_uw_no_place(wpc->inode, &T64_I(wpc->inode)->uw,
+			    offset);
 			return err;
+		}
 	}
 	return iomap_add_to_ioend(wpc, folio, offset, end_pos, len);
 }
 
+static void t64_written(struct bio *bio)
+{
+	advfs_uw_end_bio(bio, &T64_I(iomap_ioend_from_bio(bio)->io_inode)->uw);
+}
+
+static int t64_writeback_submit(struct iomap_writepage_ctx *wpc, int error)
+{
+	struct iomap_ioend *ioend = wpc->wb_ctx;
+
+	if (advfs_uw_wants(&T64_I(wpc->inode)->uw, ioend))
+		ioend->io_bio.bi_end_io = t64_written;
+	return iomap_ioend_writeback_submit(wpc, error);
+}
+
 static const struct iomap_writeback_ops t64_writeback_ops = {
 	.writeback_range  = t64_writeback_range,
-	.writeback_submit = iomap_ioend_writeback_submit,
+	.writeback_submit = t64_writeback_submit,
 };
 
 static int t64_writepages(struct address_space *mapping,
@@ -264,6 +282,9 @@ int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	ret = file_write_and_wait_range(file, start, end);
 	if (ret)
 		return ret;
+	/* See advfs_fsync() */
+	if (advfs_uw_any(&T64_I(inode)->uw))
+		mark_inode_dirty_sync(inode);
 	ret = sync_inode_metadata(inode, 1);
 	err = t64_jnl_sync(inode->i_sb);
 	ret = ret ? ret : err;
@@ -424,22 +445,18 @@ static int t64_store_inode(struct inode *inode)
 	if (!T64_SB(sb)->jnl)
 		return -EROFS;
 	mutex_lock(&ti->map_lock);
-	while (S_ISREG(inode->i_mode) && i_size_read(inode) > ti->safe_size) {
-		loff_t from = ti->safe_size, size = i_size_read(inode);
+	while (S_ISREG(inode->i_mode) && i_size_read(inode) > ti->uw.safe_size) {
+		loff_t from = ti->uw.safe_size, size = i_size_read(inode);
 		u32 cuts = ti->size_cuts;
 
 		mutex_unlock(&ti->map_lock);
-		err = filemap_write_and_wait_range(inode->i_mapping, from,
+		filemap_fdatawrite_range(inode->i_mapping, from, size - 1);
+		filemap_fdatawait_range_keep_errors(inode->i_mapping, from,
 		    size - 1);
-		/* An error before that counts too, for as long as the inode is
-		 * in memory: the pages are clean, but not on the volume */
-		if (!err)
-			err = errseq_check(&inode->i_mapping->wb_err, 0);
-		if (err)
-			return err;
+		advfs_uw_fix(inode, &ti->uw, &ti->map_lock, t64_iomap_begin);
 		mutex_lock(&ti->map_lock);
 		if (cuts == ti->size_cuts) {
-			ti->safe_size = size;
+			advfs_uw_advance(&ti->uw, size);
 			break;
 		}
 	}
@@ -452,7 +469,8 @@ static int t64_store_inode(struct inode *inode)
 		err = PTR_ERR(st);
 		goto out;
 	}
-	put_unaligned_le64(t64_disk_size(inode), &st->size);
+	ti->stored_size = t64_disk_size(inode);
+	put_unaligned_le64(ti->stored_size, &st->size);
 	st->mode = cpu_to_le32(inode->i_mode);
 	t64_put_times(inode, st);
 	t64_txn_commit(sb);
@@ -465,8 +483,10 @@ int t64_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
 	int err = t64_store_inode(inode);
 
-	/* Once more, so no error yet. Not if it is one of the data. */
-	if (err == -ENOMEM && !errseq_check(&inode->i_mapping->wb_err, 0)) {
+	if (!err && advfs_uw_any(&T64_I(inode)->uw))
+		err = -EIO;
+	/* Once more, so no error yet */
+	if (err == -ENOMEM) {
 		mark_inode_dirty(inode);
 	} else if (err) {
 		/* See advfs_write_inode() */

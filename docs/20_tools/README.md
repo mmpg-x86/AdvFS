@@ -149,9 +149,11 @@ one of version 4.
 - Volumes made by Tru64 UNIX (on-disk versions 2 to 4) can only be read, by
   `fsck_advfs -n`, to check them, by `fsck_advfs -S` and `advfs-migrate`, to
   copy their files out, and by `advfsdb`, to look at them, to copy their files
-  or their metadata.  Nothing repairs them.  `advfsdb` refuses `log`, `export`,
-  `frag`, `repair`, `poke` and `--rw` for them.  The other tools and modes
-  refuse them.  Support is limited to
+  or their metadata.  Besides these,
+  [`advfs-replay`](advfs-replay.md#volumes-made-by-tru64-unix) shows their log.
+  Nothing repairs them.  `advfsdb` refuses `log`, `export`, `frag`, `repair`,
+  `poke` and `--rw` for them.  The other tools and modes refuse them.  Support is
+  limited to
   [what was tested](../50_validation/tru64_images.md#what-was-tested), and no
   Tru64 system was available.
 - A mounted device is noticed through `O_EXCL`, and an image on a loop
@@ -181,7 +183,7 @@ $ make tru64
 $ make tru64 SEED=5 RUNS=1
 ```
 
-This needs `python3`.  It makes 31 domains in the on-disk layout of Tru64
+This needs `python3`.  It makes 32 domains in the on-disk layout of Tru64
 UNIX in `tests/tru64-image/images/`, and compares what `fsck_advfs -S` copies
 out of them with their listings.  It also checks that `-p` and `-y` refuse
 such a volume, and that `-S` does not change it.  `test-check.py` checks that
