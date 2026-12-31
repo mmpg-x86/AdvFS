@@ -3715,6 +3715,71 @@ lost_name(const char *what, uint32_t dirtag, enum dirdamage damage)
 	advfs_dom_close(&dom);
 }
 
+/* The directory with the name can be repaired, and only then the name is known.
+ * The attributes of the file are those of a deleted one.  With other the mode of
+ * the directory is wrong, too, and another file has the block of this one. */
+static void
+late_name(uint32_t dirtag, const char *mode, bool other)
+{
+	static const char *const names[] = { "dir" }, *const inner[] =
+	    { "kept" };
+	static const uint32_t itags[] = { 20 };
+	advfs_fs_stat_t *st;
+	advfs_mcell_rec_t *hdr;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+	advfs_dom_t dom;
+	void *xr;
+	int rc;
+
+	printf("== a name is known after a repair of directory %u%s: %s\n",
+	    dirtag, other ? ", which looks like a file" : "", mode);
+	CHECK(sh("cp clean.img g.img") == 0);
+	CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
+	in_dir = dirtag;
+	rc = add_file(&dom, 0, 20, S_IFREG | 0600U, 5, "kept\n", false);
+	in_dir = ADVFS_TAG_ROOT;
+	rc |= add_file(&dom, 1, dirtag, S_IFDIR | 0755U, ADVFS_PGSZ, "", true);
+	if (other)
+		rc |= add_file(&dom, 2, 23, S_IFREG | 0600U, 5, "more\n", true);
+	in_dir = 0;
+	rc |= add_names(&dom, names, &dirtag, 1);
+	rc |= make_dir(&dom, dirtag, dirtag);
+	rc |= add_names_at(&dom, BLK + dirtag, inner, itags, 1);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	st = advfs_rec_find(&pg.bsMCA[other ? 1 : 0], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS,
+	    sizeof(advfs_extent_rec_t), NULL);
+	CHECK(st != NULL && xr != NULL);
+	if (st == NULL || xr == NULL)
+		return;
+	if (other)
+		st->advfs_st_mode = ADVFS_W32(S_IFREG | 0755U);
+	else
+		st->advfs_st_nlink = st->dir_tag.num = 0;
+	hdr = (advfs_mcell_rec_t *)xr - 1;
+	hdr->type = 77;
+	xr = advfs_rec_find(&pg.bsMCA[2], ADVFS_BSR_XTNTS,
+	    sizeof(advfs_extent_rec_t), NULL);
+	CHECK(!other || xr != NULL);
+	if (other && xr != NULL)
+		((advfs_extent_rec_t *)xr)->firstXtnt.bsXA[0].vdBlk =
+		    ADVFS_W32(BLK + 20);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck(mode) == 1);
+	CHECK(fsck("--strict g.img") == 0);
+	CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
+	CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
+	CHECK(f.has_attr && f.attr.size == 5 && f.map.nblks == 1);
+	advfs_file_close(&f);
+	advfs_dom_close(&dom);
+}
+
 /* The same with the root directory, which nothing names.  It looks deleted and
  * has no tag, but its names are there.  With mode, it seems to be a regular file
  * instead, and its page is gone. */
@@ -4237,6 +4302,12 @@ main(void)
 	test_older();
 	test_lost_tags();
 	test_lost_name();
+	late_name(19, "-p g.img", false);
+	late_name(19, "-y g.img", false);
+	late_name(19, "-y g.img", true);
+	late_name(21, "-p g.img", false);
+	late_name(21, "-y g.img", false);
+	late_name(21, "-y g.img", true);
 	lost_name("a map that is cut, before the file", 19, D_MAP);
 	lost_name("a map that is cut, behind the file", 21, D_MAP);
 	lost_name("a long map that is cut, before the file", 19, D_CUT);
