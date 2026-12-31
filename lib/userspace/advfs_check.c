@@ -472,7 +472,7 @@ static void
 cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_file_t *f)
 {
 	const advfs_map_t *map = &f->map;
-	struct cut c = { num, seq, 0, 0, 0, !f->has_attr || f->attr.size < 0 };
+	struct cut c = { num, seq, 0, 0, 0, f->has_attr && f->attr.size < 0 };
 	const advfs_run_t *x;
 	uint32_t i, k, tail = map->nrun;
 
@@ -525,8 +525,9 @@ static void
 cutmsg_flush(struct ck *ck, struct cutmsg *m)
 {
 	if (m->end == NO_END)
-		fprintf(ck->opt->out, "tag %u: what it had from page %llu on "
+		fprintf(ck->opt->out, "tag %u: %s it had from page %llu on "
 		    "is lost, and its size is not known\n", m->num,
+		    m->parts ? "some of what" : "what",
 		    (unsigned long long)m->page);
 	else if (m->end != 0)
 		fprintf(ck->opt->out, "tag %u: what it had in %spages "
