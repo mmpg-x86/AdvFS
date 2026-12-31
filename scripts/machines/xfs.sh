@@ -59,6 +59,14 @@ toolcheck() { # the tools against the module: this one starts its own guests
 	echo "$(date '+%F %T') tools-vs-kernel $(git -C "$T/main" rev-parse --short HEAD) $G: $note" >> "$CT/state/$MACHINE.history"
 }
 
+posix() { # label, tree, module, kernel, tools: pjdfstest and LTP, see tests/machines/compare.py
+	[ -d "$DATA/suites/ltp" ] || return 0
+	cp "$HARNESS/tests/machines/compare.py" "$DATA/suites/"
+	# The tree for version 5 does not have them
+	[ "$2" = ct ] || cp "$HARNESS"/tests/vm/posix-*.sh "$T/$2/tests/vm/"
+	ADVFS_TEST_IMAGES=$DATA/suites run "$@" -j 3 -t 14400 -s 4G -d "$P" -- tests/vm/posix-{pjdfstest,ltp-syscalls,ltp-fs}.sh
+}
+
 full() { # label, tree, module, kernel, tools, options...
 	run "$@" -- -g auto
 	again "$@"
@@ -74,7 +82,7 @@ own() { # label, tree, module, kernel, tools: tests/vm of this tree
 	# Those that take hours are for the other machines
 	mapfile -t list < <(cd "$T/$2" && printf '%s\n' tests/vm/*.sh |
 	    grep -vE "$NOT_OWN")
-	run "$@" -j "$JOBS" -t 3600 -d "$P" -- "${list[@]}"
+	run "$@" -j "$JOBS" -t 7200 -d "$P" -- "${list[@]}"
 	again "$@" -j 4 -t 3600 -d "$P"
 }
 
@@ -88,10 +96,16 @@ main() {
 		full v4-kasan main main $G main "${D[@]}"
 		own v4-own main main $G main
 		tru64 tru64 main main $G main
+		posix v4-posix ct main $G main
+		"$HARNESS/scripts/machines/oldnew.sh" main
+		"$HARNESS/scripts/machines/programs.sh" main
 		toolcheck
 		export ADVFS_FORMAT="-x v5 -b 4k"
 		full v5-4k-kasan xfs5 v5 $G v5tools "${D[@]}"
+		posix v5-posix xfs5 v5 $G v5tools
 		unset ADVFS_FORMAT
+		"$HARNESS/scripts/machines/oldnew.sh" v5
+		"$HARNESS/scripts/machines/programs.sh" v5
 		own v5-own v5 v5 $G v5tools
 		case $((n % 6)) in
 		0) full v4-linux-6.18 main main 6.18.44-advfs-gcc-debug main "${D[@]}" ;;

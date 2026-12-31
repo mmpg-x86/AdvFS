@@ -167,13 +167,13 @@ def check(base):
     compare(want, listing())
     run("umount", M)
     mount(devs)
-    new, gone = change()
+    wrote, gone = change()
     os.sync()
     now = listing()
     shutdown()
     mount(devs)
     compare(now, listing())
-    for p, b in new.items():
+    for p, b in wrote.items():
         if open(p, "rb").read() != b:
             raise RuntimeError(f"{p} has other contents after the crash")
     for p in gone:

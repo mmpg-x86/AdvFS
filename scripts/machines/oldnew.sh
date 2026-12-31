@@ -9,19 +9,24 @@
 # there is only something to know. Machine 1 runs this for each new commit.
 MACHINE=${MACHINE:-oldnew}
 . "$(dirname "$(realpath "$0")")/common.sh"
-tree=${1:-main} format=v4
-[ "$tree" = main ] || format=v5
+tree=${1:-main} format=v4 tools=main
+[ "$tree" = main ] || { format=v5; tools=v5tools; }
 OLD=$CT/oldnew
-commit=$(git -C "$T/$tree" rev-parse --short=10 HEAD)
 in=$CT/state/oldnew-$format
 rm -r -f "${in:?}"
 mkdir -p "$in/volumes" "$OLD"
 cp -l "$OLD/$format"-* "$in/volumes/" 2>/dev/null
 cp "$HARNESS/tests/machines/oldnew.py" "$HARNESS/tests/old-volumes/"{list,fill}.py "$in/"
-printf 'FORMAT=%s\nBUILD=%s\n' "$format" "$(git -C "$T/$tree" show -s --format=%cd --date=format:%y%m%d HEAD)-$commit" > "$in/settings"
+printf 'FORMAT=%s\nBUILD=%s\n' "$format" "new-$RANDOM" > "$in/settings"
 kernel=${KERNEL:-mainline-advfs-gcc-debug}
 keep() { # the volumes of a build that passes
-	grep -q '^pass .*sh$' "$RUN/summary.txt" 2>/dev/null && cp -n "$RUN"/*machine-oldnew*/new/* "$OLD/"
+	grep -q '^pass .*sh$' "$RUN/summary.txt" 2>/dev/null || return
+	# The tree can have moved while this has waited, so run() has to say what it was
+	local f b
+	b=$(git -C "$T/$tree" show -s --format=%cd --date=format:%y%m%d "$commit")-$commit
+	for f in "$RUN"/*machine-oldnew*/new/*; do
+		cp -n "$f" "$OLD/$(sed "s/-new-[0-9]*\./-$b./" <<< "${f##*/}")"
+	done
 }
-AFTER=keep ADVFS_TEST_IMAGES=$in run "oldnew-$format" ct "$tree" "$kernel" "$tree" -j 1 -t 7200 -s 1G -- tests/vm/machine-oldnew.sh
+AFTER=keep ADVFS_TEST_IMAGES=$in run "oldnew-$format" ct "$tree" "$kernel" $tools -j 1 -t 7200 -s 1G -- tests/vm/machine-oldnew.sh
 grep -q '^pass .*sh$' "$RUN/summary.txt" 2>/dev/null || exit 1
