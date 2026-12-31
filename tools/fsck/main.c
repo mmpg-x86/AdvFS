@@ -33,6 +33,7 @@
 #include "advfs_io_posix.h"
 #include "advfs_jrnl.h"
 #include "advfs_salvage.h"
+#include "advfs_t64.h"
 
 #define EX_CLEAN	0
 #define EX_FIXED	1
@@ -423,6 +424,47 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 	return EX_FIXED;
 }
 
+/* A domain made by Tru64 UNIX: only -n */
+static int
+run_tru64(advfs_dom_t *dom, bool verbose, bool strict)
+{
+	advfs_check_res_t r;
+
+	advfs_t64_check(dom, stdout, verbose, &r);
+	if (r.nio > 0)
+		printf("%u read errors: the device may be failing, copy it "
+		    "first.\n", r.nio);
+	if (r.nomem)
+		return EX_OPER;
+	if (r.missing_vol) {
+		printf("INCOMPLETE: give all volumes of the domain, and no "
+		    "others\n");
+		return EX_OPER;
+	}
+	/* The volumes do not belong together */
+	if (r.fatal && r.nerr == 0)
+		return EX_OPER;
+	if (!r.fatal)
+		printf("%u filesets, %u files, %llu of %llu mcells in use\n",
+		    r.nother, r.nfiles, (unsigned long long)r.nused,
+		    (unsigned long long)r.ntotal);
+	if (r.nerr > 0) {
+		printf("NOT CLEAN: %u errors, %u leaks\n", r.nerr, r.nleak);
+		return r.nio > 0 ? EX_OPER : EX_LEFT;
+	}
+	if (r.nio > 0) {
+		printf("NOT KNOWN: not everything could be read\n");
+		return EX_OPER;
+	}
+	if (r.nleak > 0) {
+		printf("%s: %u leaks\n", strict ? "NOT CLEAN" : "CLEAN",
+		    r.nleak);
+		return strict ? EX_LEFT : EX_CLEAN;
+	}
+	printf("CLEAN\n");
+	return EX_CLEAN;
+}
+
 /* One letter of an option.  False if there is no such option. */
 static bool
 letter(char c, enum mode *mode, int *nmode, bool *verbose)
@@ -496,7 +538,7 @@ main(int argc, char *argv[])
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (advfs_dom_open(&dom, &argv[i], argc - i,
 	    mode != M_CHECK ? ADVFS_DOM_RW :
-	    salvage != NULL ? ADVFS_DOM_TRU64 : 0) != ADVFS_E_OK)
+	    ADVFS_DOM_TRU64) != ADVFS_E_OK)
 		return EX_OPER;
 	if (!dom.tru64 && no_advfs(&dom)) {
 		advfs_dom_close(&dom);
@@ -514,6 +556,8 @@ main(int argc, char *argv[])
 		ret = advfs_salvage(&dom, salvage, 0, stdout);
 		ret = ret == ADVFS_E_OK ? EX_CLEAN :
 		    ret == ADVFS_E_CORRUPT ? EX_LEFT : EX_OPER;
+	} else if (dom.tru64) {
+		ret = run_tru64(&dom, verbose, strict);
 	} else {
 		ret = run(&dom, mode, verbose, strict);
 	}

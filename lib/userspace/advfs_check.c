@@ -72,6 +72,8 @@ struct tagst {
 	bool		 guess;		/* the type is not what is on disk */
 	bool		 junk;		/* wrong type, and nothing in it */
 	bool		 broken;	/* its map or a name has an error left */
+	bool		 stays;		/* a wrong entry is left, others are known */
+	bool		 twice;		/* such an entry is a name of it */
 	bool		 no_target;	/* a symlink without its target */
 	bool		 deleted;	/* while it was in use */
 	bool		 fresh;		/* its attributes are new */
@@ -4534,20 +4536,24 @@ blocks_left(const struct volst *v, uint32_t cnt)
 
 enum { DUP_NONE, DUP_FILE, DUP_META };
 
-/* Whether a block has an owner already, and what */
+/*
+ * Whether a block has an owner already, and what.  Only up to the first page of
+ * the RBMT no file can have one.  For all others, the map of the metadata can be
+ * the damaged one, and lead to a block of the file.  What is in the block does
+ * not tell: a file can have the same.
+ */
 static int
 dup_kind(const struct volst *s, const uint8_t *seen, uint32_t blk)
 {
 	if (!bit_get(s->dup, blk) || !bit_get(seen, blk))
 		return DUP_NONE;
-	return bit_get(s->rsv, blk) ? DUP_META : DUP_FILE;
+	return blk <= MSFS_RESERVED_BLKS ? DUP_META : DUP_FILE;
 }
 
 /*
  * Copy only the blocks of a run that another file has, to wherever there is
- * space.  What is in a block of the metadata is not from this file, so that
- * becomes a hole.  The runs that the file had before are still there, for the
- * caller.
+ * space.  A block that no file can have becomes a hole.  The runs that the file
+ * had before are still there, for the caller.
  */
 static int
 dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
@@ -4591,8 +4597,9 @@ dup_pieces(struct ck *ck, advfs_file_t *f, uint32_t r, const struct volst *s,
 
 /*
  * Look at the blocks of a run.  If one of them has an owner already, the file
- * gets a copy of the run, or without enough space in one piece, of these
- * blocks.  Returns the number of runs that it is now.
+ * gets a copy of the run.  Without enough space in one piece, or if no file can
+ * have one of them, only of these blocks.  Returns the number of runs that it is
+ * now.
  */
 static uint32_t
 dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
@@ -4605,11 +4612,14 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	bool clash = false, cut = false, fix = false;
 	advfs_run_t *old = f->map.run;
 	uint32_t b, to = 0, nrun = f->map.nrun, need = 0, pieces = 1;
-	int rc;
+	uint32_t zeros = 0;
+	int kind, rc;
 
 	for (b = x.blk; b < x.blk + x.cnt; b++) {
-		clash = clash || dup_kind(s, seen, b) != DUP_NONE;
-		need += dup_kind(s, seen, b) == DUP_FILE;
+		kind = dup_kind(s, seen, b);
+		clash = clash || kind != DUP_NONE;
+		need += kind == DUP_FILE;
+		zeros += kind == DUP_META;
 	}
 	if (clash && f->map.err == ADVFS_MAP_OK && !blocks_left(s, need)) {
 		/* The leaks can be enough for the next round */
@@ -4629,7 +4639,9 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	if (clash && !fix)
 		ck->mixed = true;
 	if (fix) {
-		rc = blocks_alloc(ck, x.vd, x.cnt, &to);
+		/* A copy of the whole run would have the superblock, too */
+		rc = zeros > 0 ? ADVFS_E_NOENT :
+		    blocks_alloc(ck, x.vd, x.cnt, &to);
 		if (rc == ADVFS_E_NOENT) {
 			cut = true;
 			rc = dup_pieces(ck, f, r, s, seen, !dir);
@@ -4655,6 +4667,12 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 			free(old);
 		}
 		done(ck, rc, "separating the blocks");
+		/* These are the first ones of the run */
+		if (rc == ADVFS_E_OK && zeros > 0)
+			fprintf(ck->opt->out, "        tag %u: pages %u-%u led "
+			    "to blocks that no file can have, and read as "
+			    "zeros now\n", f->tag.num, x.page,
+			    x.page + zeros - 1U);
 		if (rc == ADVFS_E_OK && !cut)
 			return 1;	/* the old blocks are not its own */
 	}
@@ -4795,13 +4813,13 @@ names_free(struct names *ns)
 	free(ns->slot);
 }
 
-/* Whether an entry with a problem stays.  What it was the name of has none
- * that is known then, but must not be freed because of that. */
+/* Whether an entry that can be read, but has a problem, stays.  What it was the
+ * name of has none that is known then, but must not be freed because of that. */
 static bool
 entry_stays(struct ck *ck, uint32_t dir, bool fixed)
 {
 	if (!fixed)
-		ck->tag[dir].broken = true;
+		ck->tag[dir].stays = true;
 	return !fixed;
 }
 
@@ -4816,10 +4834,14 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 	int rc;
 
 	(void)advfs_name_str(de->name, de->namelen, nm, sizeof(nm));
-	if (kind != 1)
-		return entry_stays(ck, dir, prob(ck, RISK, "directory %u: the "
-		    "entry at offset %u of page %u is damaged", dir, de->off,
-		    de->page));
+	if (kind != 1) {
+		if (prob(ck, RISK, "directory %u: the entry at offset %u of "
+		    "page %u is damaged", dir, de->off, de->page))
+			return false;
+		/* It can be the name of any file */
+		ck->tag[dir].broken = true;
+		return true;
+	}
 	if (strcmp(de->name, ".") == 0) {
 		/* check_tree() makes a wrong one right */
 		if (ck->tag[dir].dot == 0) {
@@ -4852,9 +4874,11 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 	rc = names_add(ns, de->name);
 	if (rc < 0)
 		ck->nomem = true;
-	if (rc == 0)
-		return entry_stays(ck, dir, prob(ck, RISK, "directory %u has "
-		    "the name \"%s\" twice", dir, nm));
+	if (rc == 0) {
+		t->twice = entry_stays(ck, dir, prob(ck, RISK, "directory %u "
+		    "has the name \"%s\" twice", dir, nm));
+		return t->twice;
+	}
 
 	t->names++;
 	t->in = dir;
@@ -5083,7 +5107,7 @@ lost_found(struct ck *ck, bool *made)
 			break;
 		}
 		if (num < ck->ntags && ck->tag[num].state == T_DIR &&
-		    !ck->tag[num].broken)
+		    !ck->tag[num].broken && !ck->tag[num].stays)
 			ck->lost_found = num;
 		/* The name can be that of a file */
 		snprintf(path, sizeof(path), "/" LOST_FOUND ".%u", i);
@@ -5165,7 +5189,7 @@ check_tree(struct ck *ck)
 	uint8_t *ok;
 	uint32_t num;
 	struct tagst *t;
-	bool all = true;
+	bool all = true, known = true, hold = ck->hold;
 
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (ck->tag[num].state == T_DIR)
@@ -5179,11 +5203,18 @@ check_tree(struct ck *ck)
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (ck->tag[num].state == T_BAD ||
 		    (ck->tag[num].state == T_DIR && ck->tag[num].broken))
+			known = false;
+		if (ck->tag[num].state == T_DIR && ck->tag[num].stays)
 			all = false;
 	}
+	all = all && known;
 
-	/* Without all directories there is no telling what has no name */
-	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags && all; num++) {
+	/*
+	 * Without all directories there is no telling what has no name.  With a
+	 * wrong entry left there is, but it can be the name of one of them.
+	 */
+	ck->hold = hold || !all;
+	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags && known; num++) {
 		t = &ck->tag[num];
 		if (t->state != T_FILE && t->state != T_DIR)
 			continue;
@@ -5229,6 +5260,8 @@ check_tree(struct ck *ck)
 			}
 			continue;
 		}
+		if (t->twice)
+			continue;
 		if (t->deleted && t->children == 0) {
 			/* The next replay by the kernel does the same */
 			if (prob(ck, LEAK, "%s %u was deleted while it was in "
@@ -5250,6 +5283,7 @@ check_tree(struct ck *ck)
 		    "directory" : "file", num))
 			(void)reconnect(ck, num);
 	}
+	ck->hold = hold;
 	free(ok);
 
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
@@ -5257,7 +5291,8 @@ check_tree(struct ck *ck)
 		    ck->tag[num].parent;
 
 		t = &ck->tag[num];
-		if (t->state != T_DIR || t->npages == 0 || t->broken)
+		if (t->state != T_DIR || t->npages == 0 || t->broken ||
+		    t->stays)
 			continue;
 		if (t->dot == 0) {
 			if (prob(ck, SAFE, "directory %u has no \".\"", num))

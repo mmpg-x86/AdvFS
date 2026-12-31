@@ -242,7 +242,7 @@ volumes only.
 | 3 | HP's log recovery in user space | On main |
 | 4 | `advfsdb metadump` for Tru64 volumes: names scrambled by default, no file contents | On main |
 | 5 | `mkfs_advfs` for the Tru64 layout: version 4, one volume, a log of at least 512 pages, one fileset with the flag "no fragments" (0x0002) | On main, with `-T` |
-| 6 | `fsck_advfs -n` for the Tru64 layout | Unfinished |
+| 6 | `fsck_advfs -n` for the Tru64 layout | On main |
 | 7 | `fsck_advfs -p` and `-y` | Not started |
 | 8 | Fuzzing against HP's tool | Not started |
 | 9 | Retire the project's own version 4 | Not started |

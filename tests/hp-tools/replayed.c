@@ -32,7 +32,7 @@ main(int argc, char **argv)
 		return 2;
 	}
 	if (advfs_dom_open(&dom, &argv[1], 1, ADVFS_DOM_TRU64) != ADVFS_E_OK ||
-	    !dom.tru64 || advfs_t64_open(&t, &dom, stdout, false) !=
+	    !dom.tru64 || advfs_t64_open(&t, &dom, stdout, "", false) !=
 	    ADVFS_E_OK)
 		return 2;
 	if (t.replay.why != NULL) {

@@ -30,9 +30,10 @@ images.
     mktru64.py [-l] directory [case ...]
     check.py [-c] volume-1 [volume-2 ...]
 
-`mktru64.py -l` lists the case names. Without case names all cases are made.
-The directory is created if needed, and existing images are overwritten. Each
-volume is a 64 MB sparse file.
+`mktru64.py -l` lists the case names. Without case names all cases are made, but
+not the large ones. The directory is created if needed, and existing images are
+overwritten. Each volume is a 64 MB sparse file, but those of `large-dirs` have
+256 MB.
 
 `check.py` takes all volumes of one domain, in order. It prints the number of
 file sets and files and exits 0, or prints what failed and exits 1. Both
@@ -75,9 +76,17 @@ Cases with other names:
 | v2-small, v3-raised-small | The same with less in it, small with `xz` |
 | v3-half-raised | `volumes` of version 2, only the first volume raised |
 
+The large cases are only made if they are named:
+
+| Case | Contents |
+|------|----------|
+| v3-large-dirs, v4-large-dirs | `dirs` with 20,000 names in one directory, with an index in version 4; a 256 MB volume |
+| v3-many-volumes, v4-many-volumes | Four volumes, files with storage on all of them |
+
 ## Output files
 
-`CASE.img`, or `CASE.1.img` and `CASE.2.img` for `volumes`, are the volumes.
+`CASE.img`, or `CASE.1.img`, `CASE.2.img` and so on for a domain of several
+volumes, are the volumes.
 `CASE.SET.list` is written for each file set. It is sorted and has one line
 per path, including `/`, `/.tags` and the quota files:
 

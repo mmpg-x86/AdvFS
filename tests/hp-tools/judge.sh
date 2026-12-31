@@ -5,14 +5,14 @@
 #
 # Prints the findings.  The exit status is 0 if there are none, 1 if there are
 # some, and 2 if fixfdmn could not do its work.  Its log stays in build/run, in
-# a directory for each domain.
+# a directory for each domain, or in $JUDGE_RUN.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 [ $# -gt 0 ] || { echo "usage: judge.sh <volume>..." >&2; exit 2; }
 [ -x "$here/fixfdmn" ] || { echo "no fixfdmn: see README.md" >&2; exit 2; }
 for v; do realpath -e "$v" || exit 2; done >/dev/null
 name=$(basename "$1" .img)-$(realpath "$@" | cksum | cut -d' ' -f1)
-run=$here/build/run/$name
+run=${JUDGE_RUN:-$here/build/run/$name}
 mkdir -p "$run/fdmns/domain" || exit 2
 n=0
 for v; do

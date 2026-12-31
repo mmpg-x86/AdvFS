@@ -12,6 +12,7 @@
 
 #include <stdio.h>
 
+#include "advfs_check.h"
 #include "advfs_dom.h"
 #include "advfs_salvage.h"
 
@@ -63,8 +64,10 @@ struct advfs_t64_ovl;
 typedef struct advfs_t64 {
 	advfs_dom_t	*dom;
 	FILE		*log;
+	const char	*pre;		/* in front of each problem */
 	uint32_t	 version;
 	uint32_t	 nbad;		/* problems reported to log */
+	bool		 missing_vol;	/* the domain has more volumes */
 	advfs_map_t	 setdir;	/* the directory of the filesets */
 	uint64_t	 max_pgs;	/* no file has more */
 	advfs_t64_set_t	*set;
@@ -85,10 +88,13 @@ typedef struct advfs_t64 {
  * Read what the volumes say about themselves and the filesets.  dom was opened
  * with ADVFS_DOM_TRU64 and has only such volumes; their maps in vol[].rsv have
  * block numbers of 512 bytes afterwards.  Damage is reported to log and
- * counted in nbad.  Only fails without memory, or if there is no fileset.
- * With raw all is as on the disk, without the changes that are only in the log.
+ * counted in nbad.  Only fails without memory, or if a volume was given twice.
+ * nset can be 0.
+ * pre is what the lines about damage begin with.  With raw all is as on the
+ * disk, without the changes that are only in the log.
  */
-int  advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log, bool raw);
+int  advfs_t64_open(advfs_t64_t *t, advfs_dom_t *dom, FILE *log,
+    const char *pre, bool raw);
 void advfs_t64_close(advfs_t64_t *t);
 
 /* Make a directory for a fileset in the open directory top, and open it.  name
@@ -113,6 +119,8 @@ enum advfs_t64_use {
 typedef struct advfs_t64_bf {
 	enum advfs_t64_use use;
 	uint32_t	 vd;		/* where its primary mcell is */
+	uint32_t	 set, num;	/* its tags, 0 for a reserved file */
+	bool		 dead;		/* it is being deleted */
 	const advfs_map_t *map;		/* its own blocks */
 	uint32_t	 pages;		/* those behind were never written, and
 					 * have what was there before */
@@ -142,6 +150,17 @@ int  advfs_t64_page(const advfs_t64_t *t, const advfs_map_t *map,
     uint32_t page, void *buf);
 int  advfs_t64_cell(const advfs_t64_t *t, bool rsvd,
     const advfs_cell_ref_t *c, advfs_mcell_t *mc);
+/* The mcell behind mc.  False at the end of the chain. */
+bool advfs_t64_next(const advfs_mcell_t *mc, advfs_cell_ref_t *c);
+/* Whether it is the first mcell of a file or of a tag directory */
+bool advfs_t64_prim(const advfs_mcell_t *mc);
+/*
+ * Blocks that a file loses when it gets shorter or moves to another volume get
+ * a primary mcell of their own, which goes to the list of deleted files (was:
+ * odm_create_xtnt_rec()).  It has the tag of the file, but only the state is
+ * set in its attributes, and the extents can begin anywhere in the file.
+ */
+bool advfs_t64_part(const advfs_mcell_t *mc);
 /* The extents of a file; what is wrong with them is in map->err.  Only fails
  * without memory. */
 int  advfs_t64_map(const advfs_t64_t *t, bool rsvd,
@@ -151,10 +170,22 @@ int  advfs_t64_map(const advfs_t64_t *t, bool rsvd,
 const void *advfs_t64_rec(const advfs_t64_t *t, bool rsvd,
     const advfs_cell_ref_t *prim, uint32_t type, size_t min, uint32_t *len,
     advfs_mcell_t *mc);
-/* The primary mcell of a tag in use.  Only the number and the sequence of
- * *tag are set, in the order of the host. */
-int  advfs_t64_tag(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t num,
-    advfs_tag_t *tag, advfs_cell_ref_t *c);
+/* The primary mcell of a tag in use, in a tag directory with this many pages.
+ * Only the number and the sequence of *tag are set, in the order of the
+ * host. */
+int  advfs_t64_tag(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t pages,
+    uint32_t num, advfs_tag_t *tag, advfs_cell_ref_t *c);
+/* How many pages of a tag directory are in use.  In a damaged one this looks at
+ * all pages, so ask once and not for each tag. */
+uint32_t advfs_t64_tag_pages(const advfs_t64_t *t, const advfs_map_t *dir);
+/* The same with one page read.  In a damaged one it can be too many: then what
+ * a tag leads to has to be compared with the tag. */
+uint32_t advfs_t64_tag_limit(const advfs_t64_t *t, const advfs_map_t *dir);
+/* The file of a set with this primary mcell, also if it is one of those that no
+ * user sees.  Its map has all of its own blocks, and a clone those of the
+ * original, but not the frag. */
+int  advfs_t64_file(const advfs_t64_set_t *set, const advfs_cell_ref_t *c,
+    advfs_file_t *f);
 
 /*
  * Apply the log in memory: all reads of the volumes find the changed pages then,
@@ -163,5 +194,12 @@ int  advfs_t64_tag(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t num,
  */
 int  advfs_t64_replay(advfs_t64_t *t, advfs_t64_replay_t *res);
 void advfs_t64_replay_free(advfs_t64_t *t);
+
+/*
+ * Check the domain and write what is wrong to out.  Nothing is repaired.
+ * Without verbose the number of lines of one kind is limited.
+ */
+void advfs_t64_check(advfs_dom_t *dom, FILE *out, bool verbose,
+    advfs_check_res_t *res);
 
 #endif /* _ADVFS_T64_H_ */

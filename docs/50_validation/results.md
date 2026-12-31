@@ -104,6 +104,119 @@ Before that work, with 32 processes: create 52,000 per second (ext4 205,000),
 delete 21,000 (ext4 131,000). A folder with 4 million names was created in 81 s
 (ext4 106 s).
 
+## Databases, 2026-12-31
+
+PostgreSQL 18.7, built from source, and MySQL 8.4.13, official binaries, run by
+[`scripts/machines/db.sh`](../../scripts/machines/db.sh). One VM under QEMU/KVM
+with 4 processors and 5 GB, a mainline kernel with KASAN, lockdep and kmemleak,
+and no real drive. ext4 with the same setup is the comparison.
+
+| Name below | Code | Format |
+|---|---|---|
+| Version 4 | Module of main at `eda5c8c8` | The project's own version 4 |
+| Version 5 | Kernel module at `1d1506e3`, a branch, not main | Version 5 |
+
+### The test suites of the databases
+
+All that the suites write is on the tested filesystem, on an image file on the
+host. The times only say what a run takes. The host was loaded very differently,
+so they do not compare the filesystems.
+
+| Suite | ext4 | Version 4 | Version 5 |
+|---|---|---|---|
+| PostgreSQL main, 235 tests | All pass, 376 s | All pass, 550 s | All pass, 394 s |
+| PostgreSQL isolation (concurrency), 130 tests | All pass, 698 s | All pass, 814 s | All pass, 264 s |
+| PostgreSQL TAP, recovery and backup, 8 folders, 1590 tests | All pass, 3110 s | All pass, 6429 s | All pass, 1780 s in two parts |
+| MySQL `innodb`, `innodb_undo`, `innodb_zip` | 390 pass, 4 fail, 5854 s | 391 pass, 4 fail | 1 fail of 395, 2382 s |
+
+The four MySQL failures are the same tests on ext4 and version 4:
+
+- Three failed because the limit of open files in the VM was too low. With a
+  higher limit they pass on ext4 and version 4. The version 5 run already had
+  that limit.
+- `innodb.alter_kill` fails on all three, ext4 too, so it is not a matter of
+  AdvFS.
+
+About 475 MySQL tests were skipped. 309 of them need MySQL's debug server and 98
+are marked as big.
+
+`fsck_advfs` found the volumes clean after the PostgreSQL suites and the
+version 5 MySQL suite. After the main and
+isolation suites the checksums of the PostgreSQL data were right, too. The
+version 4 MySQL run was stopped by the time limit of the VM, after the tests
+and before the final `fsck_advfs`. The later run of the four tests ended with a
+clean one.
+
+### Crash rounds
+
+[`dbcuts.py`](../../tests/machines/dbcuts.py) uses a disk in memory
+(`null_blk`) with a write cache. In each round clients change tables and note
+what the database has confirmed. In the middle of that the power is cut, or, in
+about one round in five, the filesystem is shut down by ioctl. Then come mount,
+recovery by the database and these checks:
+
+- Every confirmed transaction is there, and nothing that was not sent.
+- Row contents by checksum, a transfer sum, created and dropped tables.
+- The database's own checks: `pg_amcheck` and `pg_checksums`, or `mysqlcheck`
+  and `innochecksum`.
+- `fsck_advfs --strict` (`e2fsck` for ext4) and the kernel log.
+
+A new disk comes after 6 rounds, with settings of the database chosen at random,
+such as direct I/O, the WAL sync method and io_uring.
+
+All rounds below are with the corrected disk.
+
+| Filesystem and database | Rounds | Power cuts | Shutdowns | Confirmed writes | Seconds per round |
+|---|---|---|---|---|---|
+| ext4, PostgreSQL | 9 | 9 | 0 | 2,507 | 112 |
+| ext4, MySQL (ended by the time limit) | 34 | 25 | 9 | 12,686 | 62 |
+| Version 4, PostgreSQL (three runs) | 106 | 83 | 23 | 113,074 | 63 |
+| Version 4, MySQL (ended by the time limit) | 41 | 36 | 5 | 6,636 | 67 |
+| Version 5, PostgreSQL | 49 | 41 | 8 | 56,900 | 66 |
+| Version 5, MySQL | 62 | 50 | 12 | 29,259 | 47 |
+
+No confirmed write was lost. No database check and no `fsck` found damage. KASAN,
+lockdep and the module reported nothing, so no bug in the kernel module was
+found. Two of the three PostgreSQL runs on version 4 ended early, because the
+test took normal messages of PostgreSQL for damage: a folder that was already
+removed, and a torn record at the end of its log. The test knows both now, and
+the rounds before that count.
+
+A short repeat on main at `d0b03e01` gave the same: all 235 tests of the
+PostgreSQL main suite passed in 435 s with the start of the VM, and 13 rounds
+under PostgreSQL with 10 power cuts and 15,004 confirmed writes lost nothing.
+
+On versions 4 and 5 a round takes 45 to 80 s, after 2 to 12 minutes of
+preparation. An hour gives 40 to 60 rounds.
+
+### The corrected disk
+
+A simulated disk must really lose what was not flushed. Three things were wrong
+with the usual one:
+
+| Problem | Correction |
+|---|---|
+| Switching `null_blk` off directly under a filesystem first lets the filesystem write everything out | `dm-linear` is above it. For the cut its table is replaced without flushing |
+| `null_blk` writes a page that is written a second time past its own cache, so it survives | [`null_blk-cache.patch`](../../tests/machines/null_blk-cache.patch) |
+| The device-mapper target `error` answers a flush with success, so the database confirmed a write that the disk never had. It showed as one lost transaction on ext4 | The target `flakey` with `error_reads` and `error_writes` |
+
+Every new disk first proves in the test itself that it loses data that was not
+flushed, keeps flushed data and refuses a flush after the cut. Rounds before
+these corrections are not counted.
+
+### Limits
+
+- Image files and a disk in memory. No real drive and no real loss of power.
+- XFS was not compared.
+- The skipped MySQL tests did not run.
+- PostgreSQL's test servers switch `fsync` off. The main and isolation suites
+  ran on a server with it on, the TAP tests start their own servers.
+- Nothing ran on Tru64 volumes yet. That needs deleting and renaming of files.
+- The rounds are few compared with the long run of power cuts above.
+- Under KASAN the PostgreSQL recovery tests used 5,821 s of kernel processor
+  time on version 4, 1,864 s on ext4 and 999 s on version 5. This is a hint at
+  slow spots in version 4 that nobody has looked into.
+
 ## HP's tools as judges
 
 The code is on main, see [tests/hp-tools](../../tests/hp-tools/README.md). The
@@ -214,10 +327,107 @@ volume. In one directory four programs made 8,800 names. The crash part cuts the
 power at points of a recorded run. The images are checked by `check.py`, by HP's
 `fixfdmn` and by HP's recovery code.
 
+### xfstests on the Tru64 layout, 2026-12-31
+
+The first run of the xfstests group quick (652 tests) with
+`scripts/qemu-xfstests.sh -T`, on a Linux 6.18.44 debug kernel (KASAN,
+lockdep). The code is from branches that are not on main yet (deleting,
+renaming, fragments), on top of main at `eda5c8c8`. After each test
+[`check.py`](../../tests/tru64-image/check.py) checks the volume.
+
+| Pass | Not run | Fail |
+|---|---|---|
+| 156 | 481 | 15 |
+
+The 15 failures:
+
+| Tests | Cause | Now |
+|---|---|---|
+| 108, 409, 410, 411, 731 | Test setup: mounts made by a test itself did not have `tru64_write` | Pass, since the script and the patch know the layout |
+| 321, 520, 782, 784, 790, 792 | Test setup: `quota.user` and `quota.group` in the root directory | Pass, the same way |
+| 402 | Test setup: times have 32 bits of seconds | Passes, the same way |
+| 563 | A real mistake: writeback was not charged to the cgroup of the writer | Passes with the fix (branch `kernel/tru64-cgroup`) |
+| 805 | A mistake of the kernel's block layer; it fails on our own layout too on 6.18 | Passes on 7.4 |
+| 704 | Needs direct I/O, which files on Tru64 volumes do not have yet | Open |
+
+Why tests did not run, the largest groups:
+
+| Needs | Tests |
+|---|---|
+| Reflink or dedupe | 159 |
+| `fallocate` in all its forms (allocate, punch, zero, collapse, insert) | about 77 |
+| Direct I/O | 42 |
+| Encryption | 23 |
+| Extended attributes of users | 23 |
+| `shutdown` ioctl | 18 |
+| exchangerange | 18 |
+| ACLs | 15 |
+| Swap files | 12 |
+| fsverity | 10 |
+| O_TMPFILE | 4 |
+| NFS export | 4 |
+
+Of these, direct I/O, `fallocate`, user attributes, ACLs, shutdown, swap files,
+O_TMPFILE and NFS export are there on our own version 4 and are what is left to
+do for the Tru64 layout; the others AdvFS does not have at all.
+
+The longer group auto is not finished, so it has no result yet.
+
+### Volumes made by the module and an independent reader, 2026-12-30
+
+Code of main at `eda5c8c8`. The volumes are in the Tru64 version 4 layout,
+except where said. No test here is on a running Tru64 system. See
+[tru64_images.md](tru64_images.md#collection-of-volumes).
+
+[`tru64-make-volumes.sh`](../../tests/vm/tru64-make-volumes.sh) made 11 volumes
+on Linux 6.18.44 with KASAN and lockdep:
+
+| Test | Result |
+|---|---|
+| Making the 11 volumes | Passed, no kernel report |
+| HP's `fixfdmn` and `check.py` on the 11 clean volumes, `big` by hand on the host | Nothing wrong |
+| The same, the 11 crashed volumes after HP's own recovery ([tests/hp-tools](../../tests/hp-tools/README.md)) | Nothing wrong |
+| `tru64-images.sh`, the four large generated images, versions 3 and 4: four volumes, directories of 20,000 names | Passed |
+| The 10 filesets of the public real Tru64 5.1B volumes, [independent reader](tru64_images.md#an-independent-reader) with its patch | All equal |
+| `tru64-fuse.sh`, the independent reader with its patch: the generated images, the large ones, the 11 clean volumes and the 11 crashed ones after HP's own recovery | 59 filesets with 178,011 files, all equal. 5 filesets of version 2 are left out, the driver cannot read them |
+| `tru64-images.sh`, the 11 crashed volumes: the module replays the log in memory and reads all files | Passed |
+
+The independent reader ran on a kernel without KASAN, as it does not use the
+module. In its first form it differed from the listings in many files. HP's
+source supported our side each time, see
+[the mistakes](tru64_images.md#mistakes-found-in-the-driver). No mistake of the
+module, of `mkfs_advfs -T` or of the image generator was found.
+
+Not covered: striped files, files whose data Tru64 logs, and property lists,
+clones or several disks on volumes that the module has written. The module
+cannot make these yet. No file was deleted or renamed on these volumes, and the
+module makes no fragments and no index.
+
+## The check of Tru64 volumes
+
+`fsck_advfs -n` on volumes of Tru64 layouts, 2026-12-30. See
+[fsck_advfs.md](../20_tools/fsck_advfs.md#the-check).
+
+| Volumes | Result |
+|---|---|
+| All generated volumes | Clean. After an unclean shutdown only quota leaks |
+| Real Tru64 volumes, in local tests | Clean |
+| 34 volumes that the kernel module wrote | Clean |
+| Versions 3 and 4, damaged by `tests/tru64-image/test-check.py` in about 30 kinds of places | The test looks for the expected message |
+| What Tru64 leaves behind in versions 3 and 4: deleted files that still have blocks, ends that were cut off, a fileset that is being deleted, no fileset at all | No errors, at most leaks |
+
+[`tests/hp-tools/test-damage.py`](../../tests/hp-tools/README.md#damaged-volumes)
+changes one byte in a generated volume and asks `fsck_advfs -n` and `fixfdmn`.
+
+| Run | Result |
+|---|---|
+| 10,000 volumes | Only one damage was found by `fixfdmn` alone: the domain id in the log pages differed from that of the domain. That check was then added |
+| A later run, 300 volumes | Both found damage in 171, neither in 94, only `fsck_advfs` in 35, only `fixfdmn` in 0 |
+
 ## Honest gaps
 
-- No xfstests run exists on a Tru64 layout volume. It needs removing and
-  renaming files, which is not built.
+- The xfstests run on volumes in the Tru64 layout used code that is not on main
+  yet, and only the group quick.
 - Removing and renaming files and giving fragments back are not built, so they
   are not tested.
 - No real Tru64 system has looked at anything that the project wrote. Nobody in

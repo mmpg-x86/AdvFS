@@ -1579,6 +1579,15 @@ static const advfs_src_ops_t own_ops = {
 	.gaps		= own_gaps,
 };
 
+void
+advfs_src_own(advfs_src_t *src, advfs_dom_t *dom)
+{
+	memset(src, 0, sizeof(*src));
+	src->op = &own_ops;
+	src->dom = dom;
+	src->td_pages = dom->td_pages;
+}
+
 uint32_t
 advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log)
 {
@@ -1614,11 +1623,7 @@ advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log)
 		    "last changes can be missing.\n", j.njunk, j.npages);
 	}
 	advfs_jrnl_free(&j);
-
-	memset(src, 0, sizeof(*src));
-	src->op = &own_ops;
-	src->dom = dom;
-	src->td_pages = dom->td_pages;
+	advfs_src_own(src, dom);
 	return nbad;
 }
 
@@ -1687,10 +1692,14 @@ salvage_tru64(advfs_dom_t *dom, const char *dir, uint32_t flags, FILE *log)
 	uint32_t i;
 	int top, fd, rc;
 
-	rc = advfs_t64_open(&t, dom, log, false);
+	rc = advfs_t64_open(&t, dom, log, "", false);
 	if (rc != ADVFS_E_OK)	/* ADVFS_E_CORRUPT would be a copy with gaps */
 		return rc == ADVFS_E_CORRUPT ? ADVFS_E_IO : rc;
-	top = advfs_target_open(dir, &mode, &made);
+	top = -1;
+	if (t.nset == 0)
+		fprintf(stderr, "there is no fileset in the domain\n");
+	else
+		top = advfs_target_open(dir, &mode, &made);
 	if (top < 0) {
 		advfs_t64_close(&t);
 		return ADVFS_E_IO;

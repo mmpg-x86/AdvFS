@@ -50,6 +50,96 @@ index files, striped files, logs that need recovery, and damage.  Striped
 files are not in the generated images either, so the code for them is
 untested.
 
+## Collection of volumes
+
+[`tests/vm/tru64-make-volumes.sh`](../../tests/vm/tru64-make-volumes.sh) makes
+11 version 4 domains of one volume each, with `mkfs_advfs -T` and the kernel
+module.  They are not volumes of Tru64 UNIX, and no Tru64 system has read them.
+The script needs disks of 16 GB for all cases:
+
+    ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh -s 16G <bzImage> \
+        <advfs.ko> tests/vm/tru64-make-volumes.sh
+
+The volumes are in the directory `volumes` of the results of the test.  To make
+only some cases, run a copy of the script with their names in its name.  If
+`<dir>` has `check.py` or HP's `fixfdmn`, the script runs them on each
+unmounted volume.  `check.py` only runs on volumes of up to 2 GB.
+
+| Case | Size | Contents |
+|------|------|----------|
+| tree | 512 MB | 2,500 files of many sizes in 150 directories, different owners |
+| large-dir | 512 MB | One directory of 20,000 names, most of them hard links, without an index |
+| many-files | 512 MB | 30,000 empty files |
+| names | 128 MB | Names of 1 to 255 bytes, UTF-8, 300 directories deep |
+| extents | 512 MB | Files with up to 9,000 extents |
+| sparse | 256 MB | 80 files with holes, a file that is only a hole |
+| special | 128 MB | Symbolic links of up to 1,023 bytes, device nodes, pipes, sockets, 3,000 hard links |
+| owners | 128 MB | 1,500 files with different owners, far apart in the quota files |
+| aged | 256 MB | 12,000 random steps: new files, writes, appends, truncates |
+| full | 128 MB | New data gets no space, a few pages are left |
+| big | 15 GB | 12 files with holes |
+
+Each case gives two images:
+
+- `made-NAME.img` is unmounted.  Its listing is `made-NAME.made.list`.
+- `made-NAME-crashed.img` is the disk after a sync and before the unmount.  Many
+  changes are only in the log.  Its listing, `made-NAME-crashed.made.list`, is
+  right after a recovery.
+
+The listings have the format of
+[NOTES.md](../../tests/tru64-image/NOTES.md#output-files).  They hold what the
+program has written, not what the module reads back.  So a mistake of the module
+shows as a difference.  A few things are read from the mounted volume: the lines
+of the quota files (with a new mount), the sizes of directories, and the mode of
+a file after a change of its owner.
+
+## An independent reader
+
+[`tests/vm/tru64-fuse.sh`](../../tests/vm/tru64-fuse.sh) reads test images with
+the FUSE driver of <https://github.com/aspann/advfs-fuse> at commit `328fb34`.
+The driver shares no code with ours, and it is read-only by design.  The script
+compares names, types, modes, owners, groups, sizes, link counts, modification
+times, link targets, device numbers and checksums with the listings.  This is
+not a test on a Tru64 system.
+
+The driver needs [`tests/advfs-fuse.patch`](../../tests/advfs-fuse.patch) and
+the FUSE development files (`libfuse3-dev` or `libfuse-dev`):
+
+    git clone https://github.com/aspann/advfs-fuse
+    cd advfs-fuse
+    git checkout 328fb34
+    git apply <AdvFS>/tests/advfs-fuse.patch
+    make fuse
+    cp advfs-fuse <dir>/
+    cd <AdvFS>
+    ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
+        tests/vm/tru64-fuse.sh
+
+What it cannot do:
+
+- It does not read domains of version 2.
+- It does not replay the log.  A volume after a crash is compared with its
+  `norecovery` listing.  Without such a listing a `-crashed` volume is left out.
+- Property lists are not compared.
+- Files over 1 GB are not read, because the driver needs memory for the whole
+  file.  Their other fields are compared.
+
+### Mistakes found in the driver
+
+The patch corrects these.  The references are in
+`advfs-bsd/legacy-msfs/dist`.  They support our reading of the format.
+
+| Mistake | HP source |
+|---------|-----------|
+| Owner and group are read 4 bytes too late: the owner is the group, and the group is the device number.  HP's structure has `uid`, `gid`, `rdev` after `mode`, the driver has `dev`, `uid`, `gid` | `struct fs_stat`, `msfs/fs_dir.h:70-77` |
+| Nanoseconds are taken for microseconds | `osf/msfs_vnops.c:890-895` divides by 1000 |
+| Device numbers are not reported | `osf/msfs_vnops.c:947`; 12 bits major, 20 bits minor: `bs/bs_domain.c:6552` |
+| The tag of a name is read from the end of the entry.  It is directly behind the name and its NULs, so a name in an entry that is larger than needed gets a wrong tag and is not found | `GETTAGP`, `msfs/fs_dir.h:153-160` |
+| The FUSE part does not look in the original fileset for the directories of a clone, so a clone looks empty (seen with real Tru64 5.1B volumes).  The library of the driver already has a function for it | A clone file with nothing copied uses the original: `bs/bs_stg.c:7092-7101`, `bs/bs_buffer2.c:1112-1121` |
+| In a clone, a permanent hole (-2) is read from the original, and a page that was not copied (-1) as zeros.  It is the other way round.  The pages behind the end of the clone's map are also from the original | `msfs/bs_ods.h:285-289`, comment of `imm_get_xtnt_desc`, `bs/bs_inmem_map.c:363-375`, and `bs/bs_inmem_map.c:5421-5451` |
+| Pages of version 2 in a domain that was raised to 3 are refused | `check_BMT_pg`, `bs/bs_bmt_util.c:5873-5877` accepts them |
+| A file with more than 512 extent records gets zeros at its end, without a message.  This is a limit of the driver | HP follows the chain to its end: `bs/bs_extents.c:3062` |
+
 ---
 
 ## 1. Internet Archive Sources
@@ -308,8 +398,8 @@ print(f'byte {off}: 0x{magic:08X}', '(MATCH)' if magic == 0x11081953 else '(NO M
 
 Note the byte offset formula for a **real Tru64 image**: the OG
 `MSFS_FAKE_SB_BLK = 16` and `MSFS_RESERVED_BLKS = 32` constants are in
-512-byte (`DEV_BSIZE`) units.  Our port's `read_blk()` multiplies by
-`ADVFS_PGSZ = 8192` instead, so our tools use a different physical placement.
+512-byte (`DEV_BSIZE`) units.  The format of our port counts blocks of
+`ADVFS_PGSZ = 8192` bytes instead, so its physical placement is different.
 See §4 for the full comparison.
 
 ---
@@ -333,12 +423,10 @@ BMT first page     byte  48 * 512  =  24 576     byte  48 * 8192 = 393 216
 Tag directory      byte  96 * 512  =  49 152     byte 400 * 8192 = 3 276 800
 ```
 
-**Consequence:** our layout cannot be used to read a real Tru64 image.
-`advfsdb` refuses such a volume, and `fsck_advfs -S` can copy its files out.
-To examine the structures you must either:
-
-1. Use the Python one-liner in §3 to manually locate structures, or
-2. Add a `--512` flag to `advfsdb` that uses 512-byte block units.
+**Consequence:** the two layouts are not interchangeable.  `fsck_advfs -n`,
+`fsck_advfs -S`, `advfs-migrate` and `advfsdb` read volumes of Tru64 UNIX as
+they are, and do not write to them.  In `advfsdb` the block numbers of such a
+volume count 512 bytes.
 
 ### On-disk structure comparison
 
@@ -360,11 +448,11 @@ placement differs.
 
 ### `advfsdb verify` on a real V4 image
 
-`advfsdb` refuses a Tru64 volume, so `verify` does not run on it.  On other
-volumes `verify` prints a `[OK]` line for the journal and the
-tag directory, an `[ERR]` or `[LEAK]` line for each problem, a summary, and
-`verify: OK` or `verify: FAILED`.  See
-[advfsdb.md](../20_tools/advfsdb.md).
+On a Tru64 volume `verify` does the check of `fsck_advfs -n`.  It prints an
+`[ERR]` or `[LEAK]` line for each problem, a summary, and a last line that
+begins with `verify:`.  On other volumes it also prints `[OK]` lines for the
+journal and the tag directory.  See
+[advfsdb.md](../20_tools/advfsdb.md#volumes-made-by-tru64-unix).
 
 Expected differences from a volume made by `mkfs_advfs`:
 - no domain root at byte 0 of the fake superblock
@@ -386,11 +474,7 @@ is a regular BMT page, not an RBMT page.  Cell assignments differ:
 | 5 | `BFM_MISC_V3` — fake-sb owner | `BFM_MISC` — fake-sb owner |
 | 6 | (not present in V3) | domain/volume attrs |
 
-`advfsdb verify` on a V3 image will find `megaVersion=3` and succeed if V3
-support is fully implemented in `ods_validate.h`; currently `FIRST_VALID_FS_VERSION = 3`
-so validation accepts version 3.  However `BSR_VD_ATTR` and `BSR_DMN_ATTR`
-live in cell 4 (V3 `BFM_BMT_EXT_V3`), not cell 6, so `scan_rbmt` needs to
-scan the full range.
+`advfsdb` and `fsck_advfs -n` read volumes of version 3 as well.
 
 ---
 
@@ -485,61 +569,30 @@ BSR_VD_ATTR (cell 6):
   stgCluster=128
 ```
 
-### Step 4 — Run `advfsdb` with block-unit adjustment
+### Step 4 — Look at the image with `advfsdb`
 
-Until `advfsdb` supports a `--512` mode, use an offset-adjusted copy:
-
-```bash
-# Create a version of the image padded to align real structures
-# to our 8192-byte block boundaries
-python3 - <<'EOF'
-import sys, shutil
-
-src = '/path/to/tru64_disk.img'
-dst = '/tmp/tru64_aligned.img'
-
-SRC_BLKSZ = 512
-DST_BLKSZ = 8192
-RATIO = DST_BLKSZ // SRC_BLKSZ   # 16
-
-with open(src,'rb') as f_in, open(dst,'wb') as f_out:
-    while True:
-        blk = f_in.read(SRC_BLKSZ)
-        if not blk:
-            break
-        # pad each 512-byte block to 8192 bytes
-        f_out.write(blk + b'\x00' * (DST_BLKSZ - SRC_BLKSZ))
-
-print(f'Written {dst}')
-print('Run: ./tools/advfsdb/advfsdb', dst, 'verify')
-EOF
-
-./tools/advfsdb/advfsdb /tmp/tru64_aligned.img verify
-./tools/advfsdb/advfsdb /tmp/tru64_aligned.img domain
-./tools/advfsdb/advfsdb /tmp/tru64_aligned.img block 32 as bmt
-```
-
-Note: this padding trick works for inspection-only because it preserves the
-relative structure of each page while shifting their byte offsets to match
-what our tools expect.  Extent references (vdBlk fields within the RBMT)
-will still point to the unaligned locations and will not resolve correctly
-in `block` commands — those require the full `--512` mode.
-
-### Step 5 — Run `fsck_advfs` and compare
+`advfsdb` reads the image as it is and does not write to it:
 
 ```bash
-./tools/fsck/fsck_advfs /tmp/tru64_aligned.img 2>&1 | tee /tmp/fsck_real.txt
-
-# Compare against our mkfs image
-./tools/fsck/fsck_advfs /tmp/test.img 2>&1 | tee /tmp/fsck_mkfs.txt
-
-diff /tmp/fsck_mkfs.txt /tmp/fsck_real.txt
+./tools/advfsdb/advfsdb "$IMAGE" verify
+./tools/advfsdb/advfsdb "$IMAGE" domain
+./tools/advfsdb/advfsdb "$IMAGE" volumes
+./tools/advfsdb/advfsdb "$IMAGE" block 32 as bmt
 ```
 
-`fsck_advfs` exits 0 for a clean volume, 4 if errors are left and 8 if it
-cannot work on the file (see [fsck_advfs.md](../20_tools/fsck_advfs.md)).
-These commands are for the padded copy of step 4, and what they report for it
-is not known.  On the image itself `fsck_advfs` only takes `-S`.
+Block numbers count 512 bytes.  Give the other volumes of a domain with `-V`,
+and select one of several filesets with `-s`.  See
+[advfsdb.md](../20_tools/advfsdb.md#volumes-made-by-tru64-unix).
+
+### Step 5 — Check the image with `fsck_advfs`
+
+```bash
+./tools/fsck/fsck_advfs -n "$IMAGE"
+```
+
+Give all volumes of the domain.  The exit status is 0 without errors, 4 with
+errors and 8 if the check is not complete (see
+[fsck_advfs.md](../20_tools/fsck_advfs.md#exit-status-of-the-check)).
 
 ### Step 6 — Record reference values
 

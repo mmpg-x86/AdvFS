@@ -1872,10 +1872,11 @@ vol_kind(advfs_dom_t *dom, uint32_t i, int flags)
 
 	if (tru64 && !((flags & ADVFS_DOM_TRU64) && !dom->rw)) {
 		fprintf(stderr, "%s: a volume made by Tru64 UNIX; only "
-		    "\"advfs-migrate\", which moves its files to a new "
-		    "volume, \"fsck_advfs -S\", which saves them, and "
-		    "\"advfsdb metadump\" can read it.  "
-		    "Nothing was changed\n", v->path);
+		    "\"fsck_advfs -n\", which checks it, \"fsck_advfs -S\", "
+		    "which saves its files, \"advfs-migrate\", which moves "
+		    "them to a new volume, and \"advfsdb\" without --rw, "
+		    "which shows it, can read it.  Nothing was changed\n",
+		    v->path);
 		return ADVFS_E_LEGACY_IMAGE;
 	}
 	if (i > 0 && tru64 != dom->tru64) {
