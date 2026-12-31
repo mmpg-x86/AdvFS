@@ -474,6 +474,42 @@ def tail(name, old, opts):
                 run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
     umount()
 
+def hole_cut(name, old, opts):
+    """A file gets shorter by a hole, and then new blocks. A crash before its
+    size is stored must not show what was in them."""
+    for keep, stored in (0, 5 * PG), (0, 77), (PG, 9 * PG), (PG + 100, 40 * PG + 5), (3 * PG, 3 * PG + 1):
+        for how in 'write', 'append', 'behind', 'grow':
+            put(old)
+            if not mount(opts):
+                return
+            path = files()[0].path
+            with open(path, 'r+b', buffering=0) as fd:
+                os.truncate(path, 0)
+                fd.write(b'k' * keep)
+                os.truncate(path, stored)
+                run('sync')
+                os.truncate(path, keep)
+                if how == 'grow':
+                    os.truncate(path, stored - 1)
+                at = {'write': keep // PG * PG, 'append': keep, 'behind': keep + 2 * PG + 9, 'grow': keep}[how]
+                os.pwrite(fd.fileno(), b'n' * (2 * PG + 3), at)
+                # The log, but not the file
+                top = os.open(M, os.O_RDONLY)
+                os.fsync(top)
+                os.close(top)
+                crash = get(len(old))
+            umount()
+            put(crash)
+            if not mount(opts):
+                return
+            with open(path, 'rb') as fd:
+                have = fd.read()
+            if have.strip(b'kn\0'):
+                i = next(i for i, c in enumerate(have) if c not in b'kn\0')
+                fail('%s: %d bytes and a hole up to %d, %s: %d bytes, old data at %d: %s' %
+                     (name, keep, stored, how, len(have), i, have[i:i + 16]))
+            umount()
+
 def stored_behind(name, old, opts):
     """What mmap stores behind the end must not be seen when the file grows"""
     put(old)
@@ -1273,6 +1309,7 @@ for name in [c for c in cases if c in me] or cases:
         fsx(rnd, name, old, opts)
         full(rnd, name, old, opts)
         tail(name, old, opts)
+        hole_cut(name, old, opts)
         stored_behind(name, old, opts)
         damaged(rnd, name, old, opts)
         bad_disk(rnd, name, old, opts)
