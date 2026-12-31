@@ -441,7 +441,7 @@ def freezer(end, seed):
 
 def volumes(end, seed):
     r = random.Random(seed)
-    here = {}
+    failed = set()
     fine = (0, errno.ENOSPC, errno.EBUSY, errno.EINTR, errno.EINVAL,
             errno.ENOENT) + STOP
     while time.time() < end:
@@ -452,7 +452,14 @@ def volumes(end, seed):
             return
         spare = [d for d in DEV.values() if d not in now]
         if spare and r.random() < 0.6:
-            got, what = vol_ioctl(1, r.choice(spare), 0), "add"
+            dev = r.choice(spare)
+            got, what = vol_ioctl(1, dev, 0), "add"
+            # If the last step of an add cannot get into the log, the filesystem stops. It still
+            # has the device, but does not show it in /proc/mounts
+            if got == errno.EIO:
+                failed.add(dev)
+            elif got == errno.EEXIST and dev in failed:
+                got = errno.EIO
         else:
             got, what = vol_ioctl(2, "", r.randrange(2, 9)), "remove"
         with open("/tmp/vols", "a") as f:
