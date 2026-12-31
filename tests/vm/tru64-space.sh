@@ -10,6 +10,7 @@
 #   check.py   from tests/tru64-image, has to be there
 #   fixfdmn    HP's checker, from tests/hp-tools
 #   recover    the recovery of HP's kernel, from there too
+# fsck_advfs -n looks at each volume as well.
 # kernel modules: dm-delay
 set -u
 [ -f /images/check.py ] || exit 77
@@ -78,6 +79,11 @@ def judge(img, what, crashed=False, hp=True):
         fail('%s: check.py: %s' % (what, r.stdout[-400:]))
         if not os.path.exists('/out/bad.img.gz'):
             run('sh', '-c', 'gzip -1 < %s > /out/bad.img.gz' % path)
+    r = run('/opt/advfs/fsck_advfs', '-n', path)
+    if r.returncode:
+        fail('%s: fsck_advfs: %d %s' % (what, r.returncode, r.stdout[-600:]))
+        if not os.path.exists('/out/bad-fsck.img.gz'):
+            run('sh', '-c', 'gzip -1 < %s > /out/bad-fsck.img.gz' % path)
     if hp and os.access('/images/fixfdmn', os.X_OK):
         os.symlink(path, '/tmp/judge/fdmns/domain/vol1')
         r = run('/images/fixfdmn', '-n', '-d', '/tmp/judge', 'domain', stdin=subprocess.DEVNULL,
