@@ -28,7 +28,7 @@ if the check finds no error.
 The order on the disk is:
 
 1. All pages that the log changes, also those that read the same, then a flush.
-2. A new record behind the newest page of the log, at which the next recovery
+2. A new record right behind the end of the log, at which the next recovery
    starts, then a flush.  It never goes to a page that the recovery still needs.
 3. The state "unmounted", then a flush.
 
@@ -36,7 +36,10 @@ So after a power cut at any moment the next run does the same again.  It is the
 same order as in the kernel module (`t64_start_writing`, `t64_jnl_start`).
 
 `-p` refuses, and `-y` does it, if more than 32 pages at the end of the log are
-left out, because the last changes can be missing.
+left out, because the last changes can be missing.  The same holds if the disk
+already has changes that are left out, because the log was then damaged after
+they were written.  It also holds if the program cannot find out whether the
+disk has such changes.
 
 These are refused, and nothing is written:
 
@@ -143,3 +146,23 @@ Measured on 2026-12-31.
 | Power cuts ([`test-repair.py`](../../tests/tru64-image/test-repair.py)) | The writes were cut at 84 places in each of 6 runs (504 in all).  The next run always came to the same result. |
 | Damaged volumes, same test | 12,000 volumes damaged at random (seeds 8001 to 8006, 2,000 each).  In 7,652 only the log had to be written, and that was right in all.  In the other ones no wrong write was found. |
 | Read errors, same test | With one failing read, either nothing is written or all of it (200 reads for each of versions 3 and 4 in each run). |
+| Damage of single sectors and bits in the log | In 3 of 22,400 runs, changes that the disk already had were not recognised.  These pages had 3 of 9, 3 of 9 and 3 of 12 places newer.  The damaged sector hides the rest of the change. |
+| Simulated power cuts without damage, before the limit below was lowered | In 4,000 runs, at most 27 percent of the places of a page looked newer. |
+| Simulated power cuts after the change (names-crash runs, 8 seeds of 500) | All 4,000 were repaired with exit status 0. |
+
+### A limit that stays
+
+The metadata pages have no LSN on disk.  So a replay that would set pages back
+to an older state is recognised by their contents.  A page counts if both of
+these hold:
+
+1. One record has more than half of its places newer on disk.
+2. Of all compared places of the page, at least two fifths are newer on disk, and
+   at least one.
+
+A lower limit would refuse good logs.
+
+In rare cases damage hides too much of a change.  Then the log is replayed
+without a warning.
+[`test-repair.py`](../../tests/tru64-image/test-repair.py) accepts at most
+1 + runs/1000 such cases.
