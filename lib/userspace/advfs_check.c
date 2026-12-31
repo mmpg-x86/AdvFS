@@ -23,6 +23,7 @@
 #include "advfs_jrnl.h"
 #include "advfs_props.h"
 
+#define MAX_TRIES	(1U << 22)	/* in a round, see has_home_name() */
 #define MAX_ROUNDS	10U
 #define MAX_MSGS	20U		/* of one kind in a round */
 #define MAX_KINDS	128U
@@ -92,6 +93,7 @@ struct tagst {
 	advfs_cell_ref_t home;
 	uint16_t	 home_seq;
 	bool		 home_named;	/* a directory has it */
+	bool		 dark;		/* can have names that are not known */
 	bool		 named;		/* see find_named() */
 	bool		 lost;		/* in use, but leads to no file */
 	bool		 doubt;		/* home can be that of another tag */
@@ -130,8 +132,9 @@ struct ck {
 	uint32_t	 lost_found;
 	bool		 incomplete;	/* owners of blocks can be missing */
 	bool		 owners;	/* all mcells in use are claimed */
-	bool		 home_names;	/* home_named is set */
-	bool		 names_lost;	/* but some names cannot be read */
+	bool		 names_lost;	/* some names could not be read */
+	uint32_t	 names_at;	/* rfixed when they were read */
+	uint32_t	 names_tries;	/* files opened again for them */
 	uint8_t		 named;		/* N_, for named of the tags */
 	bool		 maps;		/* those of the volumes are set */
 	bool		 crowded;	/* no space to separate shared blocks */
@@ -2270,29 +2273,102 @@ home_name(const advfs_dirent_t *de, void *arg)
 	return 0;
 }
 
-/* Which of the files at home have a name.  Not every module stored in which
- * directory a file is, so this looks at all of them. */
+/* Whether the mode is that of something else than a directory */
+static bool
+known_other(const advfs_file_t *f)
+{
+	const uint32_t type = f->has_attr ? f->attr.mode & S_IFMT : 0;
+
+	return type == S_IFREG || type == S_IFLNK || type == S_IFCHR ||
+	    type == S_IFBLK || type == S_IFIFO || type == S_IFSOCK;
+}
+
+/* The names in an open file, if it is a directory or could be one.  Its tag is
+ * dark if there can be more of them after a repair. */
 static void
-find_home_names(struct ck *ck)
+home_dir(struct ck *ck, const advfs_file_t *f, struct tagst *t)
+{
+	uint32_t bad;
+
+	if (looks_like_dir(ck, f)) {
+		(void)advfs_dir_walk(ck->dom, f, home_name, ck, &bad);
+		/* A map can also have lost its end */
+		t->dark = bad > 0 || f->map.err != ADVFS_MAP_OK ||
+		    (f->has_attr && f->attr.size / ADVFS_PGSZ >
+		    (int64_t)f->map.npages);
+	} else if (f->tag.num == ADVFS_TAG_ROOT || !known_other(f)) {
+		/* The root directory is one, whatever its mode says */
+		t->dark = true;
+	} else {
+		/* The mode can be wrong, and the pages tell it.  But that is
+		 * no reason to keep all files that have no name. */
+		t->dark = f->map.err != ADVFS_MAP_OK;
+		return;
+	}
+	if (t->dark)
+		ck->names_lost = true;
+}
+
+/* Open the file with this tag as find_home_names() has to see it.  Without
+ * attributes it is not at home, but can still be a directory. */
+static int
+home_open(struct ck *ck, uint32_t num, advfs_file_t *f)
+{
+	const struct tagst *t = &ck->tag[num];
+
+	return t->home.vd != 0 ? advfs_file_open_cell(ck->dom, &t->home, f) :
+	    advfs_file_open(ck->dom, num, f);
+}
+
+/*
+ * Which of the files at home have a name.  Not every module stored in which
+ * directory a file is, so this looks at all of them.  names_lost stays from one
+ * round to the next: a repair can cut a directory, and then nothing shows it any
+ * more.
+ *
+ * A directory that was deleted long ago can still be here, and its blocks can
+ * have a new owner.  Damage can look the same, so its names count as lost, too.
+ *
+ * With again only those are looked at whose names were not known.
+ */
+static void
+find_home_names(struct ck *ck, bool again)
 {
 	advfs_file_t f;
-	uint32_t num, bad;
+	uint32_t num;
+	int rc;
 
-	ck->home_names = true;
-	ck->names_lost = false;
+	ck->names_at = ck->rfixed;
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
-		if (ck->tag[num].home.vd == 0 || advfs_file_open_cell(ck->dom,
-		    &ck->tag[num].home, &f) != ADVFS_E_OK)
+		struct tagst *t = &ck->tag[num];
+
+		if (again && !t->dark)
 			continue;
-		if (looks_like_dir(ck, &f)) {
-			(void)advfs_dir_walk(ck->dom, &f, home_name, ck, &bad);
-			if (bad > 0 || f.map.err != ADVFS_MAP_OK)
+		ck->names_tries += again;
+		rc = home_open(ck, num, &f);
+		if (rc != ADVFS_E_OK) {
+			/* It can be a directory */
+			t->dark = t->home.vd != 0 || rc != ADVFS_E_NOENT;
+			if (t->home.vd != 0)
 				ck->names_lost = true;
-		} else if (f.has_attr && (f.attr.mode & S_IFMT) == S_IFDIR) {
-			ck->names_lost = true;
+			continue;
 		}
+		home_dir(ck, &f, t);
 		advfs_file_close(&f);
 	}
+}
+
+/* Whether a directory has a name for the file at home.  A repair can have made
+ * one readable since the last look. */
+static bool
+has_home_name(struct ck *ck, uint32_t num)
+{
+	const struct tagst *t = &ck->tag[num];
+
+	if (!t->home_named && ck->names_at != ck->rfixed &&
+	    ck->names_tries < MAX_TRIES)
+		find_home_names(ck, true);
+	return t->home_named;
 }
 
 /* Make the tag lead to the first mcell of its file */
@@ -2331,12 +2407,9 @@ tag_damaged(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 		return false;
 	/* It can be the mcell of a file that was deleted long ago */
 	if (num > ADVFS_TAG_ROOT &&
-	    ADVFS_R16(rec->u.inuse.seqNo) != t->home_seq) {
-		if (!ck->home_names)
-			find_home_names(ck);
-		if (!t->home_named)
-			return false;
-	}
+	    ADVFS_R16(rec->u.inuse.seqNo) != t->home_seq &&
+	    !has_home_name(ck, num))
+		return false;
 	if (!prob(ck, SAFE, "tag %u is damaged, its file starts at mcell "
 	    "%u.%u on volume %u", num, t->home.page, t->home.cell,
 	    t->home.vd))
@@ -3794,9 +3867,7 @@ tag_missed(struct ck *ck, uint32_t num, const advfs_mcell_t *mc)
 		return true;
 	if (ck->tag[num].home_seq != ADVFS_R32(mc->tag.seq))
 		return false;
-	if (!ck->home_names)
-		find_home_names(ck);
-	return ck->tag[num].home_named;
+	return has_home_name(ck, num);
 }
 
 /*
@@ -4121,8 +4192,6 @@ file_gone(struct ck *ck, const advfs_file_t *f)
 	}
 	/* Or the map of one of those is damaged, and has too many blocks.  If
 	 * a directory cannot be read, this file can have a name there. */
-	if (!ck->home_names)
-		find_home_names(ck);
 	return !ck->names_lost;
 }
 
@@ -4160,6 +4229,7 @@ check_lost_file(struct ck *ck, uint32_t num)
 	struct tagst *t = &ck->tag[num];
 	advfs_file_t f;
 	bool gone = cell_claimed(ck, &t->home), ours = false;
+	const bool named = !gone && has_home_name(ck, num);
 	int rc;
 
 	if (!gone) {
@@ -4168,7 +4238,8 @@ check_lost_file(struct ck *ck, uint32_t num)
 			io_error(ck, t->home.vd, "BMT page", t->home.page);
 			return;
 		}
-		gone = file_gone(ck, &f);
+		/* A deleted file has no name */
+		gone = !named && file_gone(ck, &f);
 		ours = !t->lost && is_lost_found(ck, &f);
 		advfs_file_close(&f);
 	}
@@ -4187,10 +4258,11 @@ check_lost_file(struct ck *ck, uint32_t num)
 		ck->incomplete = true;
 		return;
 	}
-	if (prob(ck, ours ? SAFE : RISK,
-	    "tag %u does not lead to its file, which has no "
-	    "name and starts at mcell %u.%u on volume %u", num, t->home.page,
-	    t->home.cell, t->home.vd) && tag_restore(ck, num)) {
+	if (prob(ck, ours || named ? SAFE : RISK,
+	    "tag %u does not lead to its file, which has %s "
+	    "name and starts at mcell %u.%u on volume %u", num,
+	    named ? "a" : "no", t->home.page, t->home.cell, t->home.vd) &&
+	    tag_restore(ck, num)) {
 		t->lost = t->broken = false;
 		check_file(ck, num);
 		return;
@@ -6303,8 +6375,9 @@ round_init(struct ck *ck)
 	size_t n;
 
 	ck->rfixed = ck->rerr = ck->rleak = 0;
+	ck->names_tries = 0;
 	ck->nkinds = 0;
-	ck->incomplete = ck->owners = ck->home_names = ck->maps = false;
+	ck->incomplete = ck->owners = ck->maps = false;
 	ck->crowded = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	ck->named = N_UNKNOWN;
@@ -6389,6 +6462,8 @@ check_round(struct ck *ck)
 		ck->res->fatal = true;
 		return;
 	}
+	/* Before the first repair of a directory */
+	find_home_names(ck, false);
 	for (num = ADVFS_TAG_FILESET; num < ck->ntags; num++)
 		check_file(ck, num);
 	if (ck->res->fatal)
