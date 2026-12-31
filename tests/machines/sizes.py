@@ -221,7 +221,9 @@ def saved(fsck, vols, files, tmp):
     """Which files does the program copy as they were?"""
     shutil.rmtree(tmp, ignore_errors=True)
     r = subprocess.run(["timeout", "-k", "5", "120", fsck, "-S", tmp, *vols], capture_output=True, text=True, errors="replace")
-    have, cut, all = collections.Counter(), {}, {}
+    have, cut, pages = collections.Counter(), {}, set()
+    # Damage can take the right to read them
+    subprocess.run(["chmod", "-R", "u+rwX", tmp], capture_output=True)
     for top, _, names in os.walk(tmp):
         for f in names:
             p = f"{top}/{f}"
@@ -231,10 +233,14 @@ def saved(fsck, vols, files, tmp):
                     continue
                 b = open(p, "rb").read()
                 have[hashlib.blake2b(b).hexdigest()] += 1
-                all[os.path.relpath(p, tmp)] = hashlib.blake2b(b).hexdigest()
+                # Each page says of which file it is, and which one, so names do not matter
+                for i in range(0, len(b), PG):
+                    m = re.match(rb"SZ([0-9a-f]{8})\.([0-9a-f]{8})\|", b[i:i + 20])
+                    if m and int(m[2], 16) == i // PG and b[i:i + PG] == (m[0] * 410)[:len(b[i:i + PG])]:
+                        pages.add((int(m[1], 16), i // PG))
                 cut[f] = len(b)
     shutil.rmtree(tmp, ignore_errors=True)
-    return {f for f, h in files.items() if h in have}, cut, r, all
+    return {f for f, h in files.items() if h in have}, cut, r, pages
 
 def one(args):
     seed, doms, tools, res = args
@@ -272,7 +278,7 @@ def one(args):
                    f"dirty {d.dirty}, fsck_advfs {how}, order {[i + 1 for i in order]}")
         kept, said, again = [], [], []
         first = saved(tools[1], [vols[i] for i in order], d.files, fast)[3]     # before any repair
-        less = []       # files that are not as in that copy after the repair
+        less = []       # pages that were right in that copy, and are not after the repair
         for k, fsck in enumerate(tools):
             mine = [f"{work}/{'old' if k == 0 else 'new'}-{i + 1}.img" for i in range(len(vols))]
             for v, m in zip(vols, mine):
@@ -293,9 +299,9 @@ def one(args):
                         if k:
                             bad.append("the new program says repaired, the next check says no")
             files, cut, r, now = saved(fsck, mine, d.files, fast)
-            less.append(sorted(f for f, h in first.items() if now.get(f) != h))
+            less.append(sorted(first - now))
             if rc in (0, 1) and less[-1]:
-                tally[f"{'old' if k == 0 else 'new'} {how}: repaired, but files differ from those of -S before"] += 1
+                tally[f"{'old' if k == 0 else 'new'} {how}: repaired, but pages are lost that -S has copied before"] += 1
             if k and (r.returncode not in (0, 1, 4, 8) or re.search("Sanitizer|runtime error", r.stderr)):
                 bad.append("the new program crashes or hangs with -S")
             kept.append(files)
@@ -308,7 +314,7 @@ def one(args):
         log.append(f"--- {len(d.files)} files: {len(kept[0])} right with old, {len(kept[1])} with new")
         for k in (0, 1):
             if less[k]:
-                log.append(f"{'old' if k == 0 else 'new'}: {len(less[k])} of {len(first)} files are not as -S copied them before: " + ", ".join(less[k][:20]))
+                log.append(f"{'old' if k == 0 else 'new'}: {len(less[k])} of {len(first)} pages that -S copied before are lost, of files " + ", ".join(sorted({f"{f:x}" for f, _ in less[k]})[:20]))
         if lost:
             tally["files that only old keeps"] += len(lost)
             tally[f"cases where old keeps more, {how}"] += 1
