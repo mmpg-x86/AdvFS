@@ -183,7 +183,7 @@ $ make tru64
 $ make tru64 SEED=5 RUNS=1
 ```
 
-This needs `python3`.  It makes 31 domains in the on-disk layout of Tru64
+This needs `python3`.  It makes 32 domains in the on-disk layout of Tru64
 UNIX in `tests/tru64-image/images/`, and compares what `fsck_advfs -S` copies
 out of them with their listings.  It also checks that `-p` and `-y` refuse
 such a volume, and that `-S` does not change it.  `test-check.py` checks that

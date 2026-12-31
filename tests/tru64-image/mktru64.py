@@ -340,6 +340,18 @@ def old_frags(c, **kw):
         v.set_page_versions(2)
 
 
+def old_clone(c, **kw):
+    """A clone whose original got more frags after it was made, so pages of the
+    old groups are in both, and the frag file of the clone has gaps."""
+    s = fill_frags(c, **kw)
+    s.make_clone('clone')
+    for k in range(1, 8):
+        s.file('/%dk/later' % k, k * 1024 - 10)
+    c.dom.finish()
+    for v in c.dom.vols:
+        v.set_page_versions(2)
+
+
 def raised_frags(c, **kw):
     """Old frag groups, and new ones that were made after the raise to 3."""
     s = fill_frags(c, **kw)
@@ -397,6 +409,7 @@ CASES['v3-raised-small'] = (small_frags, {'version': 3, 'frag_version': 0,
                                           'new': True})
 CASES['v3-half-raised'] = (half_raised, {'version': 3, 'frag_version': 0})
 CASES['v2-frags'] = (old_frags, {'version': 3, 'frag_version': 0})
+CASES['v2-clone'] = (old_clone, {'version': 3, 'frag_version': 0})
 CASES['v3-raised-frags'] = (raised_frags, {'version': 3, 'frag_version': 0})
 
 # These take long and are only made if they are named
