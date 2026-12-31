@@ -279,6 +279,51 @@ Each process of the second part prints:
 520 wrong references: 0 lost something without a word, 6 were not put right by all repairs, 330 made them give up extended attributes
 ```
 
+### Comparison with an older fsck
+
+```
+$ make -C tests/fuzz compare OLD_FSCK=/absolute/path/to/older/fsck_advfs
+```
+
+A new `fsck_advfs` must not lose a file that an older one keeps.
+`tests/fuzz/compare.py` lets `tests/fuzz/damage` damage a volume.  Then the
+older and the current `fsck_advfs` each repair a copy of it, once with `-p`
+and once with `-y`.
+
+There are two kinds of damage.  In both, another file mostly gets the blocks
+of one file, and the tag of that file is damaged.  `dir` also damages one
+directory and its parent.  `any` also damages other files, and sometimes the
+root.
+
+The volumes are 60 small new ones, to which `damage build` adds files and
+directories, and volumes of
+[tests/old-volumes](../../tests/old-volumes/README.md).
+
+It fails if the current `fsck_advfs` loses a file that the older one keeps,
+or ends with a status other than 0, 1, 4 or 8.  A file under another tag is
+not lost, one with another size or other contents is.  A directory counts if
+it was one before the damage and is not one afterwards, and if no other
+directory has its names.  A `-p` that the
+current one refuses, with status 4 and nothing written, is no loss, as `-y`
+is still possible.
+
+Only counted are files that only the current one keeps, names that are gone
+but for those in `lost+found` that `fsck_advfs` made up, refused `-p` runs, and writes where the older one wrote nothing.
+
+`SEED` is the number of the first volume, 1 if not set.  `RUNS` is how many
+numbers are taken, 1000 if not set.  Each is run with both kinds.  `JOBS` is
+the number of processes, by default the number of CPUs.
+
+The script has `-o file`, which writes a line for each volume with a
+difference.  To repeat one volume, give its number, a count of 1 and its
+kind, after `make compare` has built the programs:
+
+```
+$ cd tests/fuzz
+$ ./compare.py -k dir -o diff.log /absolute/path/to/older/fsck_advfs \
+    ../../tools/fsck/fsck_advfs 17 1
+```
+
 ### Moving volumes
 
 `tests/vm/migrate.sh` moves volumes to new ones in a VM.  See

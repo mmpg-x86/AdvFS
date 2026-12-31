@@ -106,6 +106,26 @@ static struct t64_buf *t64_buf_insert(struct t64_vol *vol, u32 blk, bool *new)
 	return err ? ERR_PTR(err) : old;
 }
 
+/* The first buffer from *blk to @last, NULL if there is none */
+struct t64_buf *t64_buf_next(struct t64_vol *vol, u32 *blk, u32 last)
+{
+	unsigned long at = *blk;
+	struct t64_buf *b;
+
+	do {
+		rcu_read_lock();
+		b = xa_find(&vol->bufs, &at, last, XA_PRESENT);
+		/* Else the shrinker has just taken it out */
+		if (b && !refcount_inc_not_zero(&b->refs))
+			b = NULL;
+		else if (!b)
+			at = (unsigned long)last + 1;
+		rcu_read_unlock();
+	} while (!b && at <= last);
+	*blk = at;
+	return b;
+}
+
 /* The page that begins at this block. Give it back with t64_buf_put(). */
 struct t64_buf *t64_buf_get(struct t64_vol *vol, u32 blk)
 {
@@ -166,6 +186,27 @@ void t64_buf_unpin(struct t64_buf *b)
 	list_add_tail(&b->lru, &all->lru);
 	all->count++;
 	spin_unlock(&all->lock);
+	t64_buf_put(b);
+}
+
+/* Its blocks are free, so nobody looks for it. The caller has a reference, which
+ * it gives back with this. */
+void t64_buf_drop(struct t64_buf *b)
+{
+	struct t64_bufs *all = b->vol->all_bufs;
+	bool pinned;
+
+	spin_lock(&all->lock);
+	pinned = test_and_clear_bit(T64_BUF_PINNED, &b->flags);
+	if (!pinned) {
+		list_del_init(&b->lru);
+		all->count--;
+	}
+	xa_erase(&b->vol->bufs, b->blk);
+	spin_unlock(&all->lock);
+	if (pinned)
+		t64_buf_put(b);
+	t64_buf_put(b);			/* that of the tree */
 	t64_buf_put(b);
 }
 

@@ -46,6 +46,7 @@
 #define T64_BSR_SHADOW_XTNTS	6
 #define T64_BSR_MCELL_FREE_LIST	7	/* first page of the BMT with free ones */
 #define T64_BSR_BFS_ATTR	8
+#define T64_BSR_DEL_LIST	14	/* deleted files, see advfs_tru64_del.c */
 #define T64_BSR_DMN_MATTR	15
 #define T64_BSR_INHERIT		16	/* for new files in the directory */
 #define T64_BSR_BFS_QUOTA	18	/* advfs_t64_quota_attr_t */
@@ -71,6 +72,7 @@
 #define T64_BMT_VERSION_SHIFT	27
 
 #define T64_BSRA_CREATING	1
+#define T64_BSRA_DELETING	2
 #define T64_BSRA_VALID		3
 #define T64_SAFETY_AGENT	2	/* data_safety */
 #define T64_SAFETY_TEMPORARY	4
@@ -130,7 +132,7 @@ struct t64_xtnts {			/* BSR_XTNTS */
 	__le32 rsvd[2];
 	__le32 blks_per_page;
 	__le32 segment_size;
-	__le32 del_link[2];
+	__le32 del_link[2];		/* in the list of deleted files */
 	__le32 del_rst[5];
 	__le16 mcell_cnt;
 	__le16 xcnt;
@@ -313,6 +315,7 @@ struct t64_set {
 	u32 tag, tag_seq;
 	u32 orig_tag;
 	u32 root_tag, root_seq;
+	u32 tags_tag;			/* the directory .tags */
 	u32 frag_tag;
 	u32 tag_pages;			/* that are initialized */
 	struct t64_mcell_at tagdir_at;	/* its primary mcell */
@@ -421,6 +424,7 @@ struct t64_inode {
 	bool logged;			/* the log can have its pages */
 	bool doubtful;			/* others may get its blocks */
 	bool indexed;			/* a directory with an index */
+	bool deleting;			/* has no name, and is on the list */
 	u32 slot_page;			/* where a directory can have room */
 	/* Changes of the map and of the owner, also on the volume. Before
 	 * that of a quota file, and before a transaction. */
@@ -514,6 +518,10 @@ void t64_stop_space(struct t64_vol *vol);
 bool t64_all_used(struct t64_vol *vol, const struct t64_map *map);
 void t64_count_idle(struct t64_vol *vol, u32 *idle, u32 *avail);
 void t64_runs_done(struct list_head *runs, bool give);
+void t64_runs_forget(struct t64_jnl *j, const struct list_head *runs);
+struct t64_mcell *t64_txn_mcell(struct super_block *sb, bool rsvd,
+    const struct t64_mcell_at *at);
+int t64_free_mcell(struct super_block *sb, const struct t64_mcell_at *at);
 int t64_fill(struct inode *inode, u32 page, u32 want, loff_t from);
 int t64_cut(struct inode *inode, loff_t size);
 int t64_take_file(struct super_block *sb, struct t64_vol *vol, u32 goal,
@@ -527,6 +535,10 @@ int t64_txn_begin_cells(struct super_block *sb, u32 most, u32 cells);
 int t64_tag_is_free(struct super_block *sb, const struct t64_set *set);
 struct t64_tagmap *t64_txn_new_tag(struct super_block *sb,
     const struct t64_set *set, struct t64_tag *tag);
+int t64_txn_unuse_tag(struct super_block *sb, const struct t64_set *set,
+    u32 tag, u32 seq);
+int t64_txn_free_tag(struct super_block *sb, const struct t64_set *set,
+    u32 tag, u32 seq);
 int t64_grow_tags(struct super_block *sb, struct t64_set *set);
 void *t64_txn_file_page(struct inode *inode, u32 page);
 int t64_owner_room(struct inode *inode);
@@ -564,11 +576,19 @@ void t64_stop_writing(struct super_block *sb);
 void t64_init_dir_page(void *page);
 extern const struct inode_operations t64_rw_dir_iops;
 
+/* advfs_tru64_del.c */
+int t64_can_delete(struct inode *inode);
+int t64_txn_delete(struct inode *inode);
+void t64_delete_inode(struct inode *inode);
+void t64_finish_deleted(struct super_block *sb);
+
 /* advfs_tru64_buf.c */
 int t64_bufs_init(struct super_block *sb, struct t64_bufs *all);
 void t64_bufs_exit(struct t64_bufs *all);
 void t64_vol_free_bufs(struct t64_vol *vol);
 struct t64_buf *t64_buf_get(struct t64_vol *vol, u32 blk);
+struct t64_buf *t64_buf_next(struct t64_vol *vol, u32 *blk, u32 last);
+void t64_buf_drop(struct t64_buf *b);
 void t64_buf_put(struct t64_buf *b);
 bool t64_buf_pin(struct t64_buf *b);
 void t64_buf_unpin(struct t64_buf *b);
@@ -594,5 +614,6 @@ int t64_txn_begin_alone(struct super_block *sb, u32 most);
 int t64_txn_commit_alone(struct super_block *sb);
 void t64_txn_abort_alone(struct super_block *sb);
 void t64_txn_add_run(struct super_block *sb, struct list_head *run);
+void t64_jnl_forget(struct t64_jnl *j, struct t64_buf *b);
 
 #endif /* ADVFS_TRU64_H */

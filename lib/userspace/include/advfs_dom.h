@@ -59,6 +59,8 @@ typedef struct advfs_run {
 	uint32_t	vd;
 	advfs_cell_ref_t cell;		/* where the entry of the run is */
 	uint32_t	idx;		/* its place in that mcell */
+	bool		bad;		/* a hole, as its blocks are not on
+					 * the volume */
 } advfs_run_t;
 
 /* What can be wrong with an extent map */
@@ -107,8 +109,9 @@ typedef struct advfs_volume {
 	uint32_t	 pgs;		/* pages of the volume that exist */
 	uint32_t	 vd_blk_cnt;	/* size that is on the volume, 0: none */
 	bool		 size_doubt;	/* another place has another one */
-	uint32_t	 least;		/* the smallest one that a place had
-					 * since it was opened, 0: none */
+	uint32_t	 least;		/* the smallest possible one that a
+					 * place had since it was opened, 0:
+					 * none */
 	uint32_t	 nio;		/* reads that failed */
 	advfs_map_t	 rsv[ADVFS_NRSV];
 	struct advfs_ovl **ovl;		/* changed pages, hashed by block */

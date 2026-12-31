@@ -23,6 +23,7 @@
 #include "advfs_jrnl.h"
 #include "advfs_props.h"
 
+#define MAX_TRIES	(1U << 22)	/* in a round, see has_home_name() */
 #define MAX_ROUNDS	10U
 #define MAX_MSGS	20U		/* of one kind in a round */
 #define MAX_KINDS	128U
@@ -92,6 +93,7 @@ struct tagst {
 	advfs_cell_ref_t home;
 	uint16_t	 home_seq;
 	bool		 home_named;	/* a directory has it */
+	bool		 dark;		/* can have names that are not known */
 	bool		 named;		/* see find_named() */
 	bool		 lost;		/* in use, but leads to no file */
 	bool		 doubt;		/* home can be that of another tag */
@@ -114,6 +116,15 @@ struct claim {
 	bool		 was;
 };
 
+/* Pages that a file has lost when its extent map was repaired */
+struct cut {
+	uint32_t	 num, seq;
+	uint32_t	 page, end;	/* 0: up to its next block */
+	uint32_t	 doubt;		/* pages in front of these that can be
+					 * wrong */
+	bool		 no_size;	/* nor is it known how large it was */
+};
+
 /* A repair that did not work, known by the text of its message */
 struct failed {
 	char		*msg;
@@ -130,11 +141,18 @@ struct ck {
 	uint32_t	 lost_found;
 	bool		 incomplete;	/* owners of blocks can be missing */
 	bool		 owners;	/* all mcells in use are claimed */
-	bool		 home_names;	/* home_named is set */
-	bool		 names_lost;	/* but some names cannot be read */
+	bool		 names_lost;	/* some names could not be read */
+	uint32_t	 names_at;	/* rfixed when they were read */
+	uint32_t	 names_tries;	/* files opened again for them */
 	uint8_t		 named;		/* N_, for named of the tags */
 	bool		 maps;		/* those of the volumes are set */
 	bool		 crowded;	/* no space to separate shared blocks */
+	bool		 maybe_behind;	/* a file is kept only because one of
+					 * the sizes of its volume is smaller */
+	bool		 keep_sizes;	/* a volume can be smaller, and the
+					 * places that say so stay as they are */
+	bool		 sizes_kept;	/* so far */
+	bool		 waits;		/* hold is only for now */
 	bool		 hold;		/* only report */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
@@ -149,6 +167,8 @@ struct ck {
 	char		 msg[1400];	/* of the last problem */
 	struct claim	*claim;		/* made by the current repair */
 	uint32_t	 nclaim, claim_alloc;
+	struct cut	*cut;
+	uint32_t	 ncut;
 	struct failed	*failed;
 	uint32_t	 nfailed, failed_alloc;
 	/* Tags freed in any round.  Their mcells must not bring them back. */
@@ -225,7 +245,7 @@ failed_add(struct ck *ck, const char *msg)
 static bool __attribute__((format(printf, 3, 4)))
 prob(struct ck *ck, enum sev sev, const char *fmt, ...)
 {
-	bool fix = false;
+	bool fix = false, later;
 	uint32_t i;
 	va_list ap;
 
@@ -236,6 +256,7 @@ prob(struct ck *ck, enum sev sev, const char *fmt, ...)
 		fix = ck->opt->fix_safe;
 	else if (sev == RISK)
 		fix = ck->opt->fix_all;
+	later = fix && ck->hold && ck->waits;
 	fix = fix && !ck->hold;
 	if (fix) {
 		const struct failed *f = failed_find(ck, ck->msg);
@@ -271,7 +292,8 @@ prob(struct ck *ck, enum sev sev, const char *fmt, ...)
 	}
 	fputs(sev == LEAK ? "[LEAK] " : "[ERR]  ", ck->opt->out);
 	fputs(ck->msg, ck->opt->out);
-	fputs(fix ? ": repairing\n" : "\n", ck->opt->out);
+	fputs(fix ? ": repairing\n" : later ? ": this waits for the other "
+	    "repairs\n" : "\n", ck->opt->out);
 	return fix;
 }
 
@@ -420,6 +442,186 @@ done(struct ck *ck, int rc, const char *what)
 	if (rc == ADVFS_E_NOMEM)
 		ck->nomem = true;
 	fprintf(ck->opt->out, "[ERR]  %s failed (error %d)\n", what, rc);
+}
+
+static bool
+cell_in(const advfs_cell_ref_t *c, const advfs_cell_ref_t *list, uint32_t n)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		if (memcmp(c, &list[i], sizeof(*c)) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void
+cut_add(struct ck *ck, const struct cut *c)
+{
+	struct cut *p;
+
+	p = realloc(ck->cut, (ck->ncut + 1U) * sizeof(*p));
+	if (p == NULL) {
+		ck->nomem = true;
+		return;
+	}
+	ck->cut = p;
+	p[ck->ncut++] = *c;
+}
+
+/* What is lost with a damaged map that is going to be written as it was read */
+static void
+cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_file_t *f)
+{
+	const advfs_map_t *map = &f->map;
+	struct cut c = { num, seq, 0, 0, 0, f->has_attr && f->attr.size < 0 };
+	const advfs_run_t *x;
+	uint32_t i, k, tail = map->nrun;
+
+	/* A hole at the end can be there because the next entry is damaged */
+	while (map->err != ADVFS_MAP_RANGE && tail > 0 &&
+	    map->run[tail - 1U].blk == ADVFS_XTNT_TERM)
+		tail--;
+	/* A damaged entry also tells where the blocks in front of it end.  If
+	 * its page is wrong, some of a hole there was no hole. */
+	for (i = 0; i < tail; i++) {
+		x = &map->run[i];
+		if (!x->bad)
+			continue;
+		for (k = i; k > 0 && map->run[k - 1U].blk == ADVFS_XTNT_TERM &&
+		    !map->run[k - 1U].bad; )
+			k--;
+		c.page = map->run[k].page;
+		c.end = x->page + x->cnt;
+		c.doubt = i > 0 && x[-1].blk != ADVFS_XTNT_TERM ?
+		    x[-1].cnt - 1U : 0;
+		cut_add(ck, &c);
+	}
+	if (map->err == ADVFS_MAP_RANGE)
+		return;
+	c.page = c.end = c.doubt = 0;
+	if (tail > 0) {
+		x = &map->run[tail - 1U];
+		c.page = x->page + x->cnt;
+		/* With a wrong reference to the next mcell all entries that
+		 * were read are good */
+		if (map->err == ADVFS_MAP_ORDER && !(map->ncell > 1U &&
+		    cell_in(&map->cell[map->ncell - 1U], map->cell,
+		    map->ncell - 1U)))
+			c.doubt = x->cnt - 1U;
+	}
+	cut_add(ck, &c);
+}
+
+#define NO_END	UINT64_MAX
+
+/* Pages of a file for one message, joined with those of the next cut */
+struct cutmsg {
+	uint32_t	 num;
+	uint32_t	 lines;		/* of this file */
+	uint64_t	 page, end;	/* end 0: none, NO_END: not known */
+	bool		 parts;		/* there are good ones between them */
+};
+
+static void
+cutmsg_flush(struct ck *ck, struct cutmsg *m)
+{
+	if (m->end == NO_END)
+		fprintf(ck->opt->out, "tag %u: %s it had from page %llu on "
+		    "is lost, and its size is not known\n", m->num,
+		    m->parts ? "some of what" : "what",
+		    (unsigned long long)m->page);
+	else if (m->end != 0)
+		fprintf(ck->opt->out, "tag %u: what it had in %spages "
+		    "%llu-%llu is lost, and they read as zeros\n", m->num,
+		    m->parts ? "parts of the " : "",
+		    (unsigned long long)m->page,
+		    (unsigned long long)m->end - 1U);
+	m->end = 0;
+	m->parts = false;
+}
+
+/* Those of a damaged map come in ascending order, but a file can have been
+ * repaired more than once */
+static void
+cutmsg_add(struct ck *ck, struct cutmsg *m, uint64_t page, uint64_t end)
+{
+	if (m->end != 0 && page >= m->page && (page <= m->end ||
+	    m->lines >= MAX_MSGS)) {
+		m->parts |= page > m->end;
+		if (end > m->end)
+			m->end = end;
+		return;
+	}
+	cutmsg_flush(ck, m);
+	m->page = page;
+	m->end = end;
+	m->lines++;
+}
+
+/* What the files lack whose maps were cut off, after the last round: mcells
+ * behind the bad place can be linked again by then */
+static void
+cuts_print(struct ck *ck)
+{
+	struct cutmsg m = { 0, 0, 0, 0, false };
+	uint64_t pages = 0, end;
+	const advfs_run_t *x;
+	const struct cut *c;
+	advfs_file_t f;
+	bool open = false, skip = true;
+	uint32_t i, k = 0, doubts = 0;
+
+	for (i = 0; i < ck->ncut; i++) {
+		c = &ck->cut[i];
+		if (i == 0 || c->num != c[-1].num || c->seq != c[-1].seq) {
+			cutmsg_flush(ck, &m);
+			if (open)
+				advfs_file_close(&f);
+			open = advfs_file_open(ck->dom, c->num, &f) ==
+			    ADVFS_E_OK;		/* or it was removed */
+			skip = !open || f.tag.seq != c->seq || !f.has_attr ||
+			    (f.attr.mode & S_IFMT) != S_IFREG;
+			if (!skip)
+				pages = (f.attr.size + ADVFS_PGSZ - 1U) /
+				    ADVFS_PGSZ;
+			m.num = c->num;
+			m.lines = doubts = 0;
+			k = 0;
+		} else if (c->page < c[-1].page) {
+			k = 0;
+		}
+		if (skip)
+			continue;
+		if (c->doubt > 0 && doubts++ < MAX_MSGS) {
+			cutmsg_flush(ck, &m);
+			fprintf(ck->opt->out, "tag %u: its pages %u-%u can "
+			    "have wrong contents\n", c->num, c->page -
+			    c->doubt, c->page - 1U);
+		} else if (c->doubt > 0 && doubts == MAX_MSGS + 1U) {
+			cutmsg_flush(ck, &m);
+			fprintf(ck->opt->out, "tag %u: pages in front of "
+			    "other lost ones can have wrong contents, too\n",
+			    c->num);
+		}
+		end = c->end != 0 && (c->end < pages || c->no_size) ? c->end :
+		    c->no_size ? NO_END : pages;
+		for (; k < f.map.nrun; k++) {
+			x = &f.map.run[k];
+			if (x->blk == ADVFS_XTNT_TERM ||
+			    (uint64_t)x->page + x->cnt <= c->page)
+				continue;
+			if (x->page < end)
+				end = x->page;
+			break;
+		}
+		if (c->page < end)
+			cutmsg_add(ck, &m, c->page, end);
+	}
+	cutmsg_flush(ck, &m);
+	if (open)
+		advfs_file_close(&f);
 }
 
 static void
@@ -600,18 +802,6 @@ blocks_alloc(struct ck *ck, uint32_t vd, uint32_t cnt, uint32_t *blk)
 		return advfs_sbm_modify(ck->dom, vd, *blk, cnt, true);
 	}
 	return ADVFS_E_NOENT;
-}
-
-static bool
-cell_in(const advfs_cell_ref_t *c, const advfs_cell_ref_t *list, uint32_t n)
-{
-	uint32_t i;
-
-	for (i = 0; i < n; i++) {
-		if (memcmp(c, &list[i], sizeof(*c)) == 0)
-			return true;
-	}
-	return false;
 }
 
 static int
@@ -1399,6 +1589,27 @@ member_make(advfs_vol_member_t *vm, const advfs_volume_t *v,
 	vm->vdMntId = *id;
 }
 
+/* Whether a place has a smaller size of a volume than the one that is used, and
+ * it is one that the volume can have */
+static bool
+size_differs(const advfs_volume_t *v)
+{
+	return v->least != 0 && v->least < (v->vd_blk_cnt != 0 ?
+	    v->vd_blk_cnt : v->pgs);
+}
+
+static bool
+sizes_differ(const struct ck *ck)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		if (size_differs(&ck->dom->vol[i]))
+			return true;
+	}
+	return false;
+}
+
 /* Index and size in the attributes of the volumes; see vol_identify */
 static void
 check_vol_attr(struct ck *ck)
@@ -1857,7 +2068,7 @@ check_roots(struct ck *ck)
 	const advfs_volume_t *v;
 	advfs_vol_member_t vm;
 	uint32_t i, magic;
-	bool valid;
+	bool valid, fix;
 
 	if (advfs_dom_read(ck->dom, 1, MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
 		return;		/* reported already */
@@ -1880,9 +2091,13 @@ check_roots(struct ck *ck)
 		if (valid && memcmp(&dr2.domain_uuid, &dr.domain_uuid,
 		    sizeof(dr.domain_uuid)) == 0)
 			continue;
-		if (!prob(ck, valid ? RISK : SAFE, "volume %u: its copy of the "
-		    "domain root is %s, so it cannot be mounted", v->vd,
-		    valid ? "that of another domain" : "damaged"))
+		/* This also writes its size, see below */
+		ck->hold = ck->waits = ck->keep_sizes && size_differs(v);
+		fix = prob(ck, valid ? RISK : SAFE, "volume %u: its copy of "
+		    "the domain root is %s, so it cannot be mounted", v->vd,
+		    valid ? "that of another domain" : "damaged");
+		ck->hold = ck->waits = false;
+		if (!fix)
 			continue;
 		magic = ADVFS_W32(MSFS_MAGIC);
 		memcpy(buf, &dr, sizeof(dr));
@@ -2130,11 +2345,22 @@ looks_like_dir(struct ck *ck, const advfs_file_t *f)
 	    de.tag.num == f->tag.num && strcmp(de.name, ".") == 0;
 }
 
+/* Whether an mcell has a tag and a part of a file.  The module clears those that
+ * it frees. */
+static bool
+cell_filled(const advfs_mcell_t *mc)
+{
+	return mc->tag.num != 0 &&
+	    (advfs_rec_find(mc, ADVFS_BSR_XTNTS,
+	    sizeof(advfs_extent_rec_t), NULL) != NULL ||
+	    advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA), NULL) != NULL || has_attrs(mc));
+}
+
 /*
- * The mcells on the free list of a page, one bit for each.  The module clears
- * an mcell that it frees, so one that still has a tag and a part of a file is
- * in use, and the list leads to it because it is damaged.  Then nobody can say
- * where it went wrong, and it does not count at all.
+ * The mcells on the free list of a page, one bit for each.  If one of them is
+ * filled, it is in use, and the list leads to it because it is damaged.  Then
+ * nobody can say where it went wrong, and it does not count at all.
  */
 static uint32_t
 free_cells(const advfs_bmt_page_t *pg)
@@ -2145,13 +2371,7 @@ free_cells(const advfs_bmt_page_t *pg)
 	for (n = ADVFS_R32(pg->freeMcellCnt); n > 0 &&
 	    c < ADVFS_BSPG_CELLS && !(cells & (1U << c)); n--) {
 		mc = &pg->bsMCA[c];
-		if (mc->tag.num != 0 &&
-		    (advfs_rec_find(mc, ADVFS_BSR_XTNTS,
-		    sizeof(advfs_extent_rec_t), NULL) != NULL ||
-		    advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
-		    offsetof(advfs_xtra_xt_t, bsXA), NULL) != NULL ||
-		    advfs_rec_find(mc, ADVFS_BMTR_FS_STAT,
-		    sizeof(advfs_fs_stat_t), NULL) != NULL))
+		if (cell_filled(mc))
 			return 0;
 		cells |= 1U << c;
 		c = mc->nextMCId.cell;
@@ -2270,29 +2490,102 @@ home_name(const advfs_dirent_t *de, void *arg)
 	return 0;
 }
 
-/* Which of the files at home have a name.  Not every module stored in which
- * directory a file is, so this looks at all of them. */
+/* Whether the mode is that of something else than a directory */
+static bool
+known_other(const advfs_file_t *f)
+{
+	const uint32_t type = f->has_attr ? f->attr.mode & S_IFMT : 0;
+
+	return type == S_IFREG || type == S_IFLNK || type == S_IFCHR ||
+	    type == S_IFBLK || type == S_IFIFO || type == S_IFSOCK;
+}
+
+/* The names in an open file, if it is a directory or could be one.  Its tag is
+ * dark if there can be more of them after a repair. */
 static void
-find_home_names(struct ck *ck)
+home_dir(struct ck *ck, const advfs_file_t *f, struct tagst *t)
+{
+	uint32_t bad;
+
+	if (looks_like_dir(ck, f)) {
+		(void)advfs_dir_walk(ck->dom, f, home_name, ck, &bad);
+		/* A map can also have lost its end */
+		t->dark = bad > 0 || f->map.err != ADVFS_MAP_OK ||
+		    (f->has_attr && f->attr.size / ADVFS_PGSZ >
+		    (int64_t)f->map.npages);
+	} else if (f->tag.num == ADVFS_TAG_ROOT || !known_other(f)) {
+		/* The root directory is one, whatever its mode says */
+		t->dark = true;
+	} else {
+		/* The mode can be wrong, and the pages tell it.  But that is
+		 * no reason to keep all files that have no name. */
+		t->dark = f->map.err != ADVFS_MAP_OK;
+		return;
+	}
+	if (t->dark)
+		ck->names_lost = true;
+}
+
+/* Open the file with this tag as find_home_names() has to see it.  Without
+ * attributes it is not at home, but can still be a directory. */
+static int
+home_open(struct ck *ck, uint32_t num, advfs_file_t *f)
+{
+	const struct tagst *t = &ck->tag[num];
+
+	return t->home.vd != 0 ? advfs_file_open_cell(ck->dom, &t->home, f) :
+	    advfs_file_open(ck->dom, num, f);
+}
+
+/*
+ * Which of the files at home have a name.  Not every module stored in which
+ * directory a file is, so this looks at all of them.  names_lost stays from one
+ * round to the next: a repair can cut a directory, and then nothing shows it any
+ * more.
+ *
+ * A directory that was deleted long ago can still be here, and its blocks can
+ * have a new owner.  Damage can look the same, so its names count as lost, too.
+ *
+ * With again only those are looked at whose names were not known.
+ */
+static void
+find_home_names(struct ck *ck, bool again)
 {
 	advfs_file_t f;
-	uint32_t num, bad;
+	uint32_t num;
+	int rc;
 
-	ck->home_names = true;
-	ck->names_lost = false;
+	ck->names_at = ck->rfixed;
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
-		if (ck->tag[num].home.vd == 0 || advfs_file_open_cell(ck->dom,
-		    &ck->tag[num].home, &f) != ADVFS_E_OK)
+		struct tagst *t = &ck->tag[num];
+
+		if (again && !t->dark)
 			continue;
-		if (looks_like_dir(ck, &f)) {
-			(void)advfs_dir_walk(ck->dom, &f, home_name, ck, &bad);
-			if (bad > 0 || f.map.err != ADVFS_MAP_OK)
+		ck->names_tries += again;
+		rc = home_open(ck, num, &f);
+		if (rc != ADVFS_E_OK) {
+			/* It can be a directory */
+			t->dark = t->home.vd != 0 || rc != ADVFS_E_NOENT;
+			if (t->home.vd != 0)
 				ck->names_lost = true;
-		} else if (f.has_attr && (f.attr.mode & S_IFMT) == S_IFDIR) {
-			ck->names_lost = true;
+			continue;
 		}
+		home_dir(ck, &f, t);
 		advfs_file_close(&f);
 	}
+}
+
+/* Whether a directory has a name for the file at home.  A repair can have made
+ * one readable since the last look. */
+static bool
+has_home_name(struct ck *ck, uint32_t num)
+{
+	const struct tagst *t = &ck->tag[num];
+
+	if (!t->home_named && ck->names_at != ck->rfixed &&
+	    ck->names_tries < MAX_TRIES)
+		find_home_names(ck, true);
+	return t->home_named;
 }
 
 /* Make the tag lead to the first mcell of its file */
@@ -2331,12 +2624,9 @@ tag_damaged(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 		return false;
 	/* It can be the mcell of a file that was deleted long ago */
 	if (num > ADVFS_TAG_ROOT &&
-	    ADVFS_R16(rec->u.inuse.seqNo) != t->home_seq) {
-		if (!ck->home_names)
-			find_home_names(ck);
-		if (!t->home_named)
-			return false;
-	}
+	    ADVFS_R16(rec->u.inuse.seqNo) != t->home_seq &&
+	    !has_home_name(ck, num))
+		return false;
 	if (!prob(ck, SAFE, "tag %u is damaged, its file starts at mcell "
 	    "%u.%u on volume %u", num, t->home.page, t->home.cell,
 	    t->home.vd))
@@ -3613,6 +3903,7 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 			    "extent map has a damaged header, and something "
 			    "else has some of its blocks, but these can be "
 			    "behind the end of the volume", num);
+			ck->maybe_behind = true;
 			return true;
 		}
 		if (!same)
@@ -3794,9 +4085,7 @@ tag_missed(struct ck *ck, uint32_t num, const advfs_mcell_t *mc)
 		return true;
 	if (ck->tag[num].home_seq != ADVFS_R32(mc->tag.seq))
 		return false;
-	if (!ck->home_names)
-		find_home_names(ck);
-	return ck->tag[num].home_named;
+	return has_home_name(ck, num);
 }
 
 /*
@@ -3883,7 +4172,7 @@ check_file(struct ck *ck, uint32_t num)
 	advfs_tag_record_t rec;
 	advfs_props_t props;
 	advfs_file_t f;
-	uint32_t i;
+	uint32_t i, n;
 	bool fixed, whole, told;
 	int rc;
 
@@ -4048,10 +4337,14 @@ check_file(struct ck *ck, uint32_t num)
 	} else if (f.map.err != ADVFS_MAP_OK) {
 		if (prob(ck, RISK, "tag %u %s, behind page %u", num, f.map.why,
 		    f.map.npages)) {
+			n = ck->ncut;
+			cuts_note(ck, num, t->seq, &f);
 			rc = map_store(ck, &f);
 			done(ck, rc, "writing the extent map");
 			if (rc == ADVFS_E_OK)
 				f.map.err = ADVFS_MAP_OK;
+			else
+				ck->ncut = n;
 		}
 		if (f.map.err != ADVFS_MAP_OK) {
 			t->broken = true;
@@ -4098,6 +4391,15 @@ blocks_unused(struct ck *ck, uint32_t vd, uint32_t blk, uint32_t cnt)
 	return false;
 }
 
+/* Whether one of the sizes of a volume ends before this one */
+static bool
+maybe_behind(struct ck *ck, uint32_t vd, uint32_t end)
+{
+	const advfs_volume_t *v = advfs_dom_vol(ck->dom, vd);
+
+	return v != NULL && v->least != 0 && end > v->least;
+}
+
 /* Whether nothing would be lost with a file that nothing leads to */
 static bool
 file_gone(struct ck *ck, const advfs_file_t *f)
@@ -4112,17 +4414,17 @@ file_gone(struct ck *ck, const advfs_file_t *f)
 		return false;
 	if (f->map.nblks == 0)
 		return !f->has_attr;
-	/* Its blocks can be those of other files now */
+	/* Its blocks can be those of other files now.  Nor is it known whose
+	 * they are if the volume can end before them. */
 	for (i = 0; i < f->map.nrun; i++) {
 		r = &f->map.run[i];
 		if (r->blk != ADVFS_XTNT_TERM &&
-		    blocks_unused(ck, r->vd, r->blk, r->cnt))
+		    (blocks_unused(ck, r->vd, r->blk, r->cnt) ||
+		    maybe_behind(ck, r->vd, r->blk + r->cnt)))
 			return false;
 	}
 	/* Or the map of one of those is damaged, and has too many blocks.  If
 	 * a directory cannot be read, this file can have a name there. */
-	if (!ck->home_names)
-		find_home_names(ck);
 	return !ck->names_lost;
 }
 
@@ -4160,6 +4462,7 @@ check_lost_file(struct ck *ck, uint32_t num)
 	struct tagst *t = &ck->tag[num];
 	advfs_file_t f;
 	bool gone = cell_claimed(ck, &t->home), ours = false;
+	const bool named = !gone && has_home_name(ck, num);
 	int rc;
 
 	if (!gone) {
@@ -4168,7 +4471,8 @@ check_lost_file(struct ck *ck, uint32_t num)
 			io_error(ck, t->home.vd, "BMT page", t->home.page);
 			return;
 		}
-		gone = file_gone(ck, &f);
+		/* A deleted file has no name */
+		gone = !named && file_gone(ck, &f);
 		ours = !t->lost && is_lost_found(ck, &f);
 		advfs_file_close(&f);
 	}
@@ -4187,10 +4491,11 @@ check_lost_file(struct ck *ck, uint32_t num)
 		ck->incomplete = true;
 		return;
 	}
-	if (prob(ck, ours ? SAFE : RISK,
-	    "tag %u does not lead to its file, which has no "
-	    "name and starts at mcell %u.%u on volume %u", num, t->home.page,
-	    t->home.cell, t->home.vd) && tag_restore(ck, num)) {
+	if (prob(ck, ours || named ? SAFE : RISK,
+	    "tag %u does not lead to its file, which has %s "
+	    "name and starts at mcell %u.%u on volume %u", num,
+	    named ? "a" : "no", t->home.page, t->home.cell, t->home.vd) &&
+	    tag_restore(ck, num)) {
 		t->lost = t->broken = false;
 		check_file(ck, num);
 		return;
@@ -5175,6 +5480,21 @@ check_tree(struct ck *ck)
 /* Free space                                                         */
 /* ------------------------------------------------------------------ */
 
+/* An mcell with the tag of a file that is in use */
+static bool
+cell_of_file(struct ck *ck, uint32_t num, uint32_t seq,
+    const advfs_cell_ref_t *c)
+{
+	const struct tagst *t;
+
+	if (num < ADVFS_TAG_ROOT || num >= ck->ntags || cell_claimed(ck, c) ||
+	    (num < ck->nfreed && bit_get(ck->freed, num)))
+		return false;
+	t = &ck->tag[num];
+	return (t->state == T_FILE || t->state == T_DIR) && !t->deleted &&
+	    seq == t->seq;
+}
+
 static void
 check_bmt_free(struct ck *ck)
 {
@@ -5187,6 +5507,7 @@ check_bmt_free(struct ck *ck)
 
 		for (p = 0; p < s->bmt_pages; p++) {
 			bool bad = false, used = false;
+			const advfs_mcell_t *mc;
 
 			if (advfs_rsv_read(ck->dom, s->vd, ADVFS_RSV_BMT, p,
 			    &pg) != ADVFS_E_OK) {
@@ -5215,7 +5536,14 @@ check_bmt_free(struct ck *ck)
 			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
 				if (cell_claimed(ck, &c))
 					continue;
-				if (!(listed & (1U << c.cell)))
+				/* What check_left() gave up can be in the list
+				 * already, see free_cells().  If its file is
+				 * not there, the next round can need it. */
+				mc = &pg.bsMCA[c.cell];
+				if (!(listed & (1U << c.cell)) ||
+				    (cell_filled(mc) && cell_of_file(ck,
+				    ADVFS_R32(mc->tag.num),
+				    ADVFS_R32(mc->tag.seq), &c)))
 					orphans++;
 			}
 			if (ck->incomplete && !bad && (used || orphans))
@@ -5922,21 +6250,6 @@ cell_place(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
 	return false;
 }
 
-/* An mcell with the tag of a file that is in use */
-static bool
-cell_of_file(struct ck *ck, uint32_t num, uint32_t seq,
-    const advfs_cell_ref_t *c)
-{
-	const struct tagst *t;
-
-	if (num < ADVFS_TAG_ROOT || num >= ck->ntags || cell_claimed(ck, c) ||
-	    (num < ck->nfreed && bit_get(ck->freed, num)))
-		return false;
-	t = &ck->tag[num];
-	return (t->state == T_FILE || t->state == T_DIR) && !t->deleted &&
-	    seq == t->seq;
-}
-
 /* The next record in an mcell.  NULL at the end, and *type is ADVFS_BSR_NIL if
  * that is as it should be. */
 static const uint8_t *
@@ -6303,9 +6616,10 @@ round_init(struct ck *ck)
 	size_t n;
 
 	ck->rfixed = ck->rerr = ck->rleak = 0;
+	ck->names_tries = 0;
 	ck->nkinds = 0;
-	ck->incomplete = ck->owners = ck->home_names = ck->maps = false;
-	ck->crowded = ck->doubt = ck->mixed = false;
+	ck->incomplete = ck->owners = ck->maps = false;
+	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
@@ -6352,7 +6666,10 @@ check_round(struct ck *ck)
 	/* The repairs, or the replay, can have changed what the volumes say
 	 * about themselves.  The next program looks at that again, so what it
 	 * finds has to be reported here. */
-	rc = advfs_dom_identify(ck->dom);
+	/* As long as the sizes are kept, the choice is that of the first round:
+	 * a file that was repaired must not change it */
+	rc = ck->round == 1 || !ck->sizes_kept ?
+	    advfs_dom_identify(ck->dom) : ADVFS_E_OK;
 	advfs_dom_load(ck->dom);
 	if (!round_init(ck)) {
 		ck->nomem = true;
@@ -6363,12 +6680,17 @@ check_round(struct ck *ck)
 		ck->res->fatal = true;
 		return;
 	}
+	if (ck->round == 1)
+		ck->keep_sizes = ck->sizes_kept = sizes_differ(ck);
 	if (!check_reserved(ck)) {
 		ck->res->fatal = true;
 		return;
 	}
+	ck->hold = ck->waits = ck->keep_sizes;
 	check_vol_attr(ck);
 	check_super(ck);
+	ck->hold = ck->waits = false;
+	ck->sizes_kept = ck->keep_sizes;
 	if (ck->res->missing_vol) {
 		/* What is on that volume would only be reported as damage */
 		ck->res->fatal = true;
@@ -6389,6 +6711,8 @@ check_round(struct ck *ck)
 		ck->res->fatal = true;
 		return;
 	}
+	/* Before the first repair of a directory */
+	find_home_names(ck, false);
 	for (num = ADVFS_TAG_FILESET; num < ck->ntags; num++)
 		check_file(ck, num);
 	if (ck->res->fatal)
@@ -6428,6 +6752,32 @@ journal_clean(advfs_dom_t *dom)
 	return clean;
 }
 
+/* Whether the next run will choose the same sizes after the repairs, and still
+ * finds the smaller ones */
+static bool
+sizes_stay(struct ck *ck)
+{
+	advfs_dom_t *dom = ck->dom;
+	uint32_t cnt[ADVFS_MAX_VDI], least[ADVFS_MAX_VDI], i;
+
+	if (dom->nvol > ADVFS_MAX_VDI)
+		return false;
+	for (i = 0; i < dom->nvol; i++) {
+		cnt[i] = dom->vol[i].pgs;
+		least[i] = size_differs(&dom->vol[i]) ? dom->vol[i].least : 0;
+		dom->vol[i].least = 0;
+	}
+	if (advfs_dom_identify(dom) != ADVFS_E_OK)
+		return false;
+	advfs_dom_load(dom);
+	for (i = 0; i < dom->nvol; i++) {
+		if (cnt[i] != dom->vol[i].pgs ||
+		    (least[i] != 0 && dom->vol[i].least != least[i]))
+			return false;
+	}
+	return true;
+}
+
 void
 advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
     advfs_check_res_t *res)
@@ -6448,7 +6798,10 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 	ck.opt = &o;
 	ck.res = res;
 	for (ck.round = 1; ; ck.round++) {
-		if (ck.round == 2)
+		if (ck.sizes_kept && !ck.keep_sizes)
+			fprintf(opt->out, "Checking again, and repairing the "
+			    "sizes of the volumes.\n");
+		else if (ck.round == 2)
 			fprintf(opt->out, "Checking again after the "
 			    "repairs.\n");
 		check_round(&ck);
@@ -6468,8 +6821,15 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 		}
 		/* With read errors nothing may be written anyway, and the
 		 * next round could miss them */
-		if (ck.rfixed == 0 || res->fatal || res->nio > 0)
+		if (res->fatal || res->nio > 0)
 			break;
+		if (ck.rfixed == 0) {
+			/* No file needs the smaller size, so the sizes can be
+			 * repaired, too */
+			if (!ck.keep_sizes || ck.maybe_behind || !o.fix_safe)
+				break;
+			ck.keep_sizes = false;
+		}
 		if (ck.round == MAX_ROUNDS) {
 			res->unstable = true;
 			break;
@@ -6478,6 +6838,19 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 	/* The repairs, and the replay, are not only in blocks of their own */
 	if (ck.crowded && o.fix_all)
 		res->fatal = true;
+	/* With one size everywhere, the next run would free that file */
+	if (ck.maybe_behind && o.fix_all && (!ck.keep_sizes ||
+	    !sizes_stay(&ck)))
+		res->fatal = true;
+	else if (ck.maybe_behind && o.fix_all)
+		fprintf(opt->out, "What the volumes say about their sizes was "
+		    "not repaired: with the larger one, the next run would "
+		    "free a file.\n");
+	/* Nothing is written in these cases */
+	if (!res->fatal && res->nio == 0 && !res->unstable &&
+	    advfs_dom_nio(dom) == 0)
+		cuts_print(&ck);
+	free(ck.cut);
 	while (ck.nfailed > 0)
 		free(ck.failed[--ck.nfailed].msg);
 	free(ck.failed);

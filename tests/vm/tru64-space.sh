@@ -16,7 +16,7 @@ set -u
 [ -f /images/check.py ] || exit 77
 umount /mnt/test 2>/dev/null
 cat > /tmp/space.py <<'P'
-import copy, ctypes, errno, fcntl, glob, hashlib, mmap, os, random, shutil, stat, struct, subprocess, sys, time
+import copy, ctypes, errno, fcntl, glob, hashlib, mmap, os, random, re, shutil, stat, struct, subprocess, sys, time
 VDA, VDB, M, PG = '/dev/vda', '/dev/vdb', '/mnt/test', 8192
 LW = '/dev/mapper/lw'
 MAX = 3 << 20
@@ -67,20 +67,29 @@ def umount():
             fail('messages: ' + log[-500:])
             break
 
-def judge(img, what, crashed=False, hp=True):
-    """@crashed: a truncate can have been in the middle"""
+def judge(img, what, crashed=False, hp=True, deleted=False):
+    """@crashed: a truncate can have been in the middle. @deleted: the end of a file too"""
     path = '/tmp/judge/vol.img'
     shutil.rmtree('/tmp/judge', ignore_errors=True)
     os.makedirs('/tmp/judge/fdmns/domain')
     with open(path, 'wb') as f:
         f.write(img)
-    r = run('python3', '/images/check.py', *(['-c'] if crashed else []), path)
+    r = run('python3', '/images/check.py', *(['-c'] if crashed else []), *(['-d'] if deleted else []), path)
     if r.returncode:
         fail('%s: check.py: %s' % (what, r.stdout[-400:]))
         if not os.path.exists('/out/bad.img.gz'):
             run('sh', '-c', 'gzip -1 < %s > /out/bad.img.gz' % path)
     r = run('/opt/advfs/fsck_advfs', '-n', path)
-    if r.returncode:
+    wrong = [l for l in r.stdout.splitlines() if l.startswith('[')]
+    n = re.search(r'(\d+) deleted files, or ends of files, still have', r.stdout)
+    if deleted and n:
+        # Their tags are not in use, but the page and the quota still count
+        # them, until the next mount has freed them
+        def counts(l):
+            m = re.search(r'page \d+ has (\d+) tags in use and (\d+) used up, but says (\d+) and (\d+)\.', l)
+            return m and m[2] == m[4] and 0 < int(m[3]) - int(m[1]) <= int(n[1])
+        wrong = [l for l in wrong if not l.startswith('[LEAK]') and not counts(l)]
+    if r.returncode and (wrong or not n or not deleted):
         fail('%s: fsck_advfs: %d %s' % (what, r.returncode, r.stdout[-600:]))
         if not os.path.exists('/out/bad-fsck.img.gz'):
             run('sh', '-c', 'gzip -1 < %s > /out/bad-fsck.img.gz' % path)
@@ -91,6 +100,12 @@ def judge(img, what, crashed=False, hp=True):
         log = open('/tmp/judge/fixfdmn.domain.log', errors='replace').read()
         found = [l for l in log.splitlines() if l.strip() and not any(x in l for x in (
             '| INFO |', '| SUMMARY |', 'the log is marked as empty', 'rootTagVolume via'))]
+        if deleted and 'deferred delete list' in log:
+            # It frees them too, with their tags and blocks, and that is all it may do
+            found = [l for l in found if not re.search(
+                "deferred delete list|to the free mcell list|to free list|numAllocTmaps|SBM page \\d+ fixed|"
+                "Mismatch in SBM XOR|Corrected the SBM|incorrectly marked used|Modifying fileset \\S+ tag page \\d+'s (header|records)|"
+                "Corrected fileset \\S+ tag file", l)]
         if found or r.returncode or '| Completed' not in log:
             fail('%s: fixfdmn: %d %s' % (what, r.returncode, '\n'.join(found)[-600:] or r.stdout[-300:]))
 
@@ -777,17 +792,25 @@ class Names:
         self.all = {}                       # by path, hard links have the same dict
         self.dirs = dirs                    # that can be changed
         self.count = 0
+        self.gone = {}                      # what was removed
+        self.open = []                      # and is still open
+        self.moved = set()                  # every path that a rename has changed
         os.umask(0)
 
     def name(self, rnd):
         self.count += 1
         n = rnd.choice((rnd.randrange(1, 12), rnd.randrange(1, 40), rnd.randrange(1, 256)))
-        name = ('%x' % self.count).encode()
+        name = ('n%x' % self.count).encode()   # not a name of the image
         fill = bytes(rnd.choice(b'abcXYZ.-_ \xe4\xf6\xff\x01') for i in range(max(n - len(name) - 1, 0)))
         return os.fsdecode(name + b'-' + fill if fill else name)
 
     def op(self, rnd, kind=None):
-        kind = kind or rnd.choice(('file', 'file', 'file', 'empty', 'dir', 'symlink', 'long symlink', 'link', 'node'))
+        kinds = ['file', 'file', 'file', 'empty', 'dir', 'symlink', 'long symlink', 'link', 'node']
+        kind = kind or rnd.choice(kinds + ['rename'] * 4 + ['remove'] * (4 if len(self.all) < self.many else 14))
+        if kind == 'remove':
+            return self.remove(rnd)
+        if kind == 'rename':
+            return self.rename(rnd)
         d = rnd.choice(self.dirs)
         path = os.path.join(d, self.name(rnd))
         me = rnd.choice(((0, 0), (0, 0), (1000, 100), (70000, 15), (5000000, 170)))
@@ -858,6 +881,108 @@ class Names:
             fsuid(0)
             os.setegid(0)
 
+    many = 150
+
+    def remove(self, rnd, path=None):
+        path = path or rnd.choice(sorted(self.all) or [None])
+        if not path:
+            return
+        w = self.all[path]
+        if stat.S_ISDIR(w['mode']):
+            try:
+                os.rmdir(path)
+            except OSError as e:
+                if e.errno != errno.ENOTEMPTY or not os.listdir(path):
+                    raise
+                return
+            if any(os.path.dirname(p) == path for p in self.all):
+                fail('%r was not empty' % path[-80:])
+            self.dirs.remove(path)
+            d = self.all.get(os.path.dirname(path))
+            if d:
+                d['links'] -= 1
+        else:
+            fd = None
+            if stat.S_ISREG(w['mode']) and w['links'] == 1 and rnd.random() < 0.2:
+                fd = os.open(path, os.O_RDWR)
+            os.unlink(path)
+            w['links'] -= 1
+            if fd is not None:
+                self.open.append((fd, path, bytearray(w['data'])))
+        self.gone[path] = self.all.pop(path)
+        if len(self.open) > 5 or rnd.random() < 0.02:
+            self.close(rnd)
+
+    def rename(self, rnd):
+        if len(self.all) < 3:
+            return
+        a, flag = rnd.choice(sorted(self.all)), rnd.choice((0, 0, 0, 0, 1, 2))     # NOREPLACE, EXCHANGE
+        b = os.path.join(rnd.choice(self.dirs), self.name(rnd))
+        if flag == 2 or rnd.random() < 0.4:
+            b = rnd.choice(sorted(self.all))
+        if a == b:
+            return
+        x, y = self.all[a], self.all.get(b)
+        is_dir = [w and stat.S_ISDIR(w['mode']) for w in (x, y)]
+        want = 0
+        if y and flag == 1:
+            want = errno.EEXIST
+        elif b.startswith(a + '/'):
+            want = errno.EINVAL
+        elif a.startswith(b + '/'):
+            want = errno.EINVAL if flag == 2 else errno.ENOTEMPTY
+        elif y and not flag and x is not y:
+            if is_dir[1] and not is_dir[0]:
+                want = errno.EISDIR
+            elif is_dir[0] and not is_dir[1]:
+                want = errno.ENOTDIR
+            elif is_dir[1] and any(os.path.dirname(p) == b for p in self.all):
+                want = errno.ENOTEMPTY
+        libc = ctypes.CDLL(None, use_errno=True)
+        got = ctypes.get_errno() if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), flag) else 0
+        if got != want:
+            if got == errno.ENOSPC:
+                raise OSError(got, 'rename')
+            fail('rename %d of %r to %r: %s, not %s' % (flag, a[-60:], b[-60:], os.strerror(got), os.strerror(want)))
+            return
+        if want or (x is y and not flag):
+            return                          # two names of a file stay as they are
+        if y and not flag:
+            y['links'] -= 1
+            del self.all[b]
+            if is_dir[1]:
+                self.dirs.remove(b)
+        for path, n in (a, is_dir[1] - is_dir[0] if flag == 2 else -bool(is_dir[0])), \
+                (b, (is_dir[0] - is_dir[1] if flag == 2 else bool(is_dir[0]) - bool(is_dir[1]))):
+            d = self.all.get(os.path.dirname(path))
+            if d:
+                d['links'] += n
+        def new(path):
+            for old, to in ((a, b), (b, a)) if flag == 2 else ((a, b),):
+                if path == old or path.startswith(old + '/'):
+                    self.moved |= {path, to + path[len(old):]}
+                    return to + path[len(old):]
+            return path
+        self.all = {new(p): w for p, w in self.all.items()}
+        self.dirs = [new(p) for p in self.dirs]
+        if flag != 2:
+            self.gone[a] = x
+
+    def close(self, rnd=None):
+        """Files without a name are files as before"""
+        while self.open:
+            fd, path, data = self.open.pop()
+            if rnd and rnd.random() < 0.5:
+                new = pattern(rnd, path, len(data), rnd.randrange(1, 40000))
+                os.pwrite(fd, new, len(data))
+                data += new
+                os.fsync(fd)
+                run('sh', '-c', 'echo 1 > /proc/sys/vm/drop_caches')
+            st = os.fstat(fd)
+            if os.pread(fd, len(data) + 1, 0) != data or st.st_nlink:
+                fail('%r: open without a name, %d links' % (path[-80:], st.st_nlink))
+            os.close(fd)
+
     def check(self, what, some=None):
         """@some: only these have to be right, and others can be there"""
         for path in some if some is not None else self.all:
@@ -882,6 +1007,9 @@ class Names:
                 return
         if some is None:
             found = {os.path.join(d, n) for d in self.dirs for n in os.listdir(d)}
+            for path in found & self.gone.keys() - self.all.keys():
+                fail('%s: %r is still there' % (what, path[-80:]))
+                return
             for path in found ^ self.all.keys():
                 if path in self.all or path not in self.before:
                     fail('%s: %r is %sin its directory' % (what, path[-80:], 'not ' if path in self.all else ''))
@@ -930,7 +1058,9 @@ def new_names(rnd, name, old, opts, count):
         if not half:
             run('sync')
             crash = get(len(old))
-            want = copy.deepcopy((n.all, n.dirs))
+            want = copy.deepcopy((n.all, n.dirs, n.gone))
+            still = len(n.open)
+    n.close()
     umount()
     clean = get(len(old))
     judge(clean, name + ' with new names')
@@ -940,11 +1070,11 @@ def new_names(rnd, name, old, opts, count):
         n.check(name + ' new names, unmounted')
         umount()
     total = len(n.all)
-    n.all, n.dirs = want
+    n.all, n.dirs, n.gone = want
     if os.access('/images/recover', os.X_OK):
         img = hp_recovery(crash, name)
         if img:
-            judge(img, name + ' new names, recovery of HP')
+            judge(img, name + ' new names, recovery of HP', deleted=True)
             put(img)
             if mount(opts.replace('tru64_write', 'norecovery')):
                 n.check(name + ' new names, after the recovery of HP')
@@ -955,9 +1085,11 @@ def new_names(rnd, name, old, opts, count):
         for i in range(50):                 # goes on as if nothing had been
             n.op(rnd)
         n.check(name + ' more new names after a crash')
+        n.close()
         umount()
         judge(get(len(old)), name + ' more new names after a crash')
-    print('%s: %d new names, %d directories' % (name, total, len(n.dirs)), flush=True)
+    print('%s: %d names, %d removed, %d directories, %d deleted files in the crash' % (
+          name, total, len(n.gone), len(n.dirs), still), flush=True)
 
 def many_names(rnd, name, old, opts):
     """One large directory, and more tags than the first eight pages have"""
@@ -1010,6 +1142,7 @@ def names_together(rnd, name, old, opts, seconds):
         return
     end = time.monotonic() + seconds
     kids = []
+    dirs = dirs_of(name)            # not those of the other programs
     before = bad
     for k in range(4):
         pid = os.fork()
@@ -1018,7 +1151,7 @@ def names_together(rnd, name, old, opts, seconds):
             continue
         code = 1
         try:
-            r, n = random.Random(rnd.random() + k), Names(dirs_of(name))
+            r, n = random.Random(rnd.random() + k), Names(list(dirs))
             n.name = lambda r, name=n.name: 'p%d-' % k + name(r)[:200]
             ops = 0
             while time.monotonic() < end and ops < 500:     # the volumes are small
@@ -1026,6 +1159,7 @@ def names_together(rnd, name, old, opts, seconds):
                 ops += 1
             while True:
                 n.check(name + ' names together', list(n.all))
+                n.close(r)
                 if time.monotonic() >= end:
                     break
             code = bad != before
@@ -1076,9 +1210,212 @@ def names_full(rnd, name, old, opts):
     for i in range(100):
         n.op(rnd)
     n.check(name + ' names, not full any more')
+    n.close()
     umount()
     judge(get(len(old)), name + ' names on a full volume')
     print('%s: full, made and failed: %s' % (name, kinds), flush=True)
+
+def remove_all(name, old, opts):
+    """What Tru64 has made, as far as that is possible"""
+    put(old)
+    if not mount(opts):
+        return
+    free, kinds = os.statvfs(M).f_bfree, {}
+    for d, dirs, names in os.walk(M, topdown=False):
+        for n in names + dirs:
+            path = os.path.join(d, n)
+            is_dir = os.path.isdir(path) and not os.path.islink(path)
+            try:
+                (os.rmdir if is_dir else os.unlink)(path)
+                kinds['removed'] = kinds.get('removed', 0) + 1
+                if os.path.lexists(path):
+                    fail('%s: %s is still there' % (name, path))
+            except OSError as e:
+                if e.errno not in ((errno.EACCES,) if n == '.tags' else (errno.EOPNOTSUPP, errno.ENOTEMPTY)):
+                    fail('%s: %s: %s' % (name, path, e))
+                kinds[errno.errorcode[e.errno]] = kinds.get(errno.errorcode[e.errno], 0) + 1
+    run('sync')
+    crash = get(len(old))
+    freed = os.statvfs(M).f_bfree - free
+    umount()
+    judge(get(len(old)), name + ' all removed')
+    img = hp_recovery(crash, name) if os.access('/images/recover', os.X_OK) else None
+    if img:
+        judge(img, name + ' all removed, recovery of HP')
+    print('%s: all removed: %s, %d blocks' % (name, kinds, freed), flush=True)
+    if not kinds.get('removed') or freed <= 0:
+        fail(name + ': nothing was removed')
+
+def mcell_of(img, tag):
+    """The page of the BMT, the first mcell of a file there, and its record of extents"""
+    for b, first, end in reserved(img, 4):
+        for page in range(first, end):
+            at = b + (page - first) * PG
+            for c in range(32):
+                cell = at + 16 + c * 292
+                if struct.unpack_from('<I', img, cell + 8)[0] != tag or struct.unpack_from('<i', img, cell + 16)[0] <= 0:
+                    continue
+                rec = cell + 24
+                while rec < cell + 292:
+                    size, kind = struct.unpack_from('<HB', img, rec)
+                    if kind == 1:
+                        return at, cell, rec + 4
+                    if not kind or not size:
+                        break
+                    rec += (size + 3) // 4 * 4
+    raise ValueError('no file %d' % tag)
+
+def tags_stay(name, old, opts):
+    """Nothing but a lookup is allowed in .tags, and it cannot be removed"""
+    put(old)
+    if not mount(opts):
+        return
+    tags = M + '/.tags'
+    before = os.stat(tags)
+    os.mkdir(M + '/other')
+    for what, call in (('rmdir of it', lambda: os.rmdir(tags)), ('mkdir', lambda: os.mkdir(tags + '/d')),
+                       ('rename', lambda: os.rename(tags, M + '/else')),
+                       ('rename over it', lambda: os.rename(M + '/other', tags)),
+                       ('rename into it', lambda: os.rename(M + '/other', tags + '/other')),
+                       ('a file', lambda: os.close(os.open(tags + '/f', os.O_CREAT | os.O_WRONLY)))):
+        try:
+            call()
+            fail('%s: .tags: %s worked' % (name, what))
+        except OSError as e:
+            if e.errno != errno.EACCES:
+                fail('%s: .tags: %s: %s' % (name, what, e))
+    os.mkdir(M + '/new-dir')                    # would get its number
+    if os.stat(tags).st_ino != before.st_ino or os.stat(M + '/new-dir').st_ino == before.st_ino:
+        fail(name + ': .tags has another number')
+    umount()
+    judge(get(len(old)), name + ' .tags')
+
+def empty_records(name, old, opts):
+    """Extent records without blocks, which are only made up here, go with the
+    file. HP's checker takes them for an error, so Tru64 does not make them. A
+    symbolic link whose block belongs to the BMT is not removed."""
+    put(old)
+    if not mount(opts):
+        return
+    for n in 'one', 'two':
+        open(M + '/new-' + n, 'w').close()
+    os.symlink('x' * 1000, M + '/new-link')
+    tag, tag_link = os.stat(M + '/new-one').st_ino, os.lstat(M + '/new-link').st_ino
+    umount()
+    img = bytearray(get(len(old)))
+    page, cell, xtnts = mcell_of(img, tag)
+    free, pages, count, number = struct.unpack_from('<4I', img, page)
+    if count < 2 or free >> 5 != number & (1 << 27) - 1:
+        print(name + ': no free mcell next to the file')
+        return
+    new = page + 16 + (free & 31) * 292
+    struct.pack_into('<I', img, page, struct.unpack_from('<I', img, new)[0])
+    struct.pack_into('<I', img, page + 8, count - 1)
+    img[new:new + 292] = bytes(292)
+    img[new + 8:new + 24] = img[cell + 8:cell + 24]
+    struct.pack_into('<HBBHHII', img, new + 24, 4 + 4 + 32 * 8, 5, 0, 16, 1, 0, 0xffffffff)
+    struct.pack_into('<II', img, xtnts + 4, 1, free)
+    struct.pack_into('<H', img, xtnts + 56, 2)
+    put(bytes(img))
+    if not mount(opts):
+        return
+    os.unlink(M + '/new-one')
+    run('sync')
+    crash = get(len(old))
+    umount()
+    if 'not free yet' in run('dmesg').stdout:
+        fail(name + ': the file with an empty record was not freed')
+    judge(get(len(old)), name + ' empty record')
+    judge(crash, name + ' empty record, crash', True, False)
+
+    # The extent of the link
+    bmt = reserved(img, 4)[-1][0] // 512
+    img = bytearray(get(len(old)))
+    struct.pack_into('<I', img, mcell_of(img, tag_link)[2] + 64, bmt)
+    put(bytes(img))
+    if run('mount', '-w', '-t', 'advfs', '-o', opts, VDA, M).returncode:
+        return
+    try:
+        os.unlink(M + '/new-link')
+        fail(name + ': a link with a block of the BMT was removed')
+    except OSError:
+        pass
+    run('umount', M)
+    if get(PG, off=bmt * 512) != bytes(img[bmt * 512:bmt * 512 + PG]) or \
+            bmt * 512 // PG in free_pages(get(len(old))):
+        fail(name + ': the BMT was changed or freed')
+
+def record_behind(name, old, opts):
+    """A file whose record of extents is not in its first mcell, which is only
+    made up here, stays, and so do the ones that are deleted after it"""
+    put(old)
+    if not mount(opts):
+        return
+    for n in 'one', 'two':
+        open(M + '/new-' + n, 'w').close()
+    tag = os.stat(M + '/new-one').st_ino
+    umount()
+    img = bytearray(get(len(old)))
+    page, cell, xtnts = mcell_of(img, tag)
+    free, pages, count, number = struct.unpack_from('<4I', img, page)
+    if count < 2 or free >> 5 != number & (1 << 27) - 1 or struct.unpack_from('<H', img, cell + 4)[0]:
+        print(name + ': no free mcell next to the file')
+        return
+    new = page + 16 + (free & 31) * 292
+    struct.pack_into('<I', img, page, struct.unpack_from('<I', img, new)[0])
+    struct.pack_into('<I', img, page + 8, count - 1)
+    size = struct.unpack_from('<H', img, xtnts - 4)[0]
+    img[new:new + 292] = bytes(292)
+    img[new + 8:new + 24] = img[cell + 8:cell + 24]
+    img[new + 24:new + 24 + size] = img[xtnts - 4:xtnts - 4 + size]
+    img[xtnts - 2] = 250
+    struct.pack_into('<IH', img, cell, free, 1)
+    put(bytes(img))
+    if not mount(opts):
+        return
+    try:
+        os.unlink(M + '/new-one')
+        fail(name + ': a file with its extents behind the first mcell was removed')
+    except OSError as e:
+        if e.errno != errno.EOPNOTSUPP:
+            fail('%s: extents behind the first mcell: %s' % (name, e))
+    os.unlink(M + '/new-two')
+    umount()
+    if 'not free yet' in run('dmesg').stdout:
+        fail(name + ': a file was not freed')
+
+def unlink_mapped(name, old, opts, seconds=20):
+    """Writes through a mapping give a file blocks while its name goes"""
+    put(old)
+    if not mount(opts):
+        return
+    path, n, end = M + '/new-mapped', 0, time.monotonic() + seconds
+    pages = min(300, len(free_pages(old)) // 3)
+    while time.monotonic() < end:
+        with open(path, 'w+b') as fd:
+            os.truncate(path, 2 * pages * PG)
+            for k in range(0, pages, 2):
+                os.pwrite(fd.fileno(), b'x', 2 * k * PG)
+            m = mmap.mmap(fd.fileno(), 2 * pages * PG)
+            ready, go = os.pipe()
+            pid = os.fork()
+            if not pid:
+                os.write(go, b'x')
+                for k in range(1, pages, 2):
+                    m[2 * k * PG] = 1
+                os._exit(0)
+            os.read(ready, 1)
+            time.sleep(n % 7 / 1000)
+            os.unlink(path)
+            if os.waitpid(pid, 0)[1]:
+                fail(name + ': the write through a mapping ended')
+            m.close()
+            os.close(ready)
+            os.close(go)
+        n += 1
+    umount()
+    print('%s: %d mapped files without a name' % (name, n), flush=True)
+    judge(get(len(old)), name + ' mapped')
 
 def names_refused(name, img, fileset):
     """What cannot be changed yet stays as it is"""
@@ -1086,7 +1423,7 @@ def names_refused(name, img, fileset):
     if not mount('tru64_write,fileset=' + fileset):
         return
     kinds = {}
-    for d in [M] + [os.path.join(d, n) for d, dirs, names in os.walk(M) for n in dirs]:
+    for d in [M] + [os.path.join(d, n) for d, dirs, names in os.walk(M) for n in dirs if n != '.tags']:
         for call in (lambda: os.mkdir(d + '/new'), lambda: os.symlink('x', d + '/link')):
             try:
                 call()
@@ -1229,9 +1566,22 @@ def crashes(rnd, name, old, opts, count, seconds, tight):
     print('%s%s: %d crashes in %d writes, %d records, %d writes to the RBMT' %
           (name, ', nearly full' if tight else '', done, len(log), len(fua), len(rbmt)), flush=True)
 
+def tree():
+    """All names with their file and its links"""
+    out = {}
+    for d, dirs, names in os.walk(M):
+        if '.tags' in dirs:
+            dirs.remove('.tags')
+        for x in dirs + names:
+            path = os.path.join(d, x)
+            if not path.startswith(M + '/large-'):
+                st = os.lstat(path)
+                out[path] = st.st_ino, stat.S_IFMT(st.st_mode), st.st_nlink
+    return out
+
 def name_crashes(rnd, name, old, opts, count, seconds):
     """As crashes(), with new names. Those that were synced are there, and of the
-    others all or nothing."""
+    others all or nothing: the names are those after one of the changes."""
     put(old)
     size = len(old) // 512
     if run('dmsetup', 'create', 'lw', '--table', '0 %d log-writes %s %s' % (size, VDA, VDB)).returncode:
@@ -1240,17 +1590,28 @@ def name_crashes(rnd, name, old, opts, count, seconds):
         return
     n = Names(dirs_of(name))
     n.start()
-    marks = []
+    marks, states = [], [tree()]
     for i in range(count):
         run('sync')
         run('dmsetup', 'message', 'lw', '0', 'mark', 'm%d' % i)
-        marks.append(list(n.all))
+        marks.append((list(n.all), set(n.gone), len(states) - 1))
         for k in range(300 if i == count // 2 else rnd.randrange(1, 40)):
             n.op(rnd)
+            states.append(tree())
             if not rnd.randrange(10):
                 fd = os.open(rnd.choice(n.dirs), os.O_RDONLY)
                 os.fsync(fd)
                 os.close(fd)
+        if i % 5 == 2:
+            # Its end takes many transactions
+            path = '%s/large-%d' % (M, i)
+            with open(path, 'wb', buffering=0) as f:
+                for k in range(0, 600, 2):
+                    f.seek(k * PG)
+                    f.write(b'large')
+            run('sync')
+            os.unlink(path)
+    n.close()
     umount()
     run('dmsetup', 'remove', 'lw')
     log = recorded(VDB)
@@ -1275,20 +1636,29 @@ def name_crashes(rnd, name, old, opts, count, seconds):
             if os.access('/images/recover', os.X_OK):
                 img = hp_recovery(crash, what)
                 if img:
-                    judge(img, what + ', recovery of HP', True, not done % 4)
+                    judge(img, what + ', recovery of HP', True, not done % 4, True)
             put(crash, have)
             have = None
             if not mount(opts):
                 keep_crash(old, crash, stop)
                 continue
             k = max(i for i in range(count) if at[i] < pos)
-            n.check(what, marks[k])
-            for d in n.dirs:
+            ever = {**n.gone, **n.all}
+            now = tree()
+            some = states[marks[k][2]:marks[k + 1][2] + 1 if k + 1 < count else None]
+            if now not in some:
+                best = min((set(now.items()) ^ set(x.items()) for x in some), key=len)
+                fail('%s: names as after none of the %d changes: %s' % (what, len(some), sorted(best)[:6]))
+            n.check(what, [p for p in marks[k][0] if p in n.all and p not in n.moved])
+            for path in marks[k][1] - n.moved:
+                if os.path.lexists(path):
+                    fail('%s: %r is still there' % (what, path[-80:]))
+            for d in n.dirs + [p for p, w in n.gone.items() if stat.S_ISDIR(w['mode'])]:
                 for x in os.listdir(d) if os.path.isdir(d) else ():
                     path = os.path.join(d, x)
-                    if path in n.before:
+                    if path in n.before or path in n.moved or path.startswith(M + '/large-'):
                         continue
-                    st, w = os.lstat(path), n.all.get(path)
+                    st, w = os.lstat(path), ever.get(path)
                     if not w or st.st_ino != w['ino'] or stat.S_IFMT(st.st_mode) != stat.S_IFMT(w['mode']):
                         fail('%s: %r is wrong' % (what, path[-80:]))
                     elif stat.S_ISREG(st.st_mode):
@@ -1330,6 +1700,11 @@ for name in [c for c in cases if c in me] or cases:
             many_names(rnd, name, old, opts)
             names_together(rnd, name, old, opts, 12)
             names_full(rnd, name, old, opts)
+            remove_all(name, old, opts)
+            tags_stay(name, old, opts)
+            empty_records(name, old, opts)
+            record_behind(name, old, opts)
+            unlink_mapped(name, old, opts)
     elif not crash:
         histories(rnd, name, old, opts, 250)
         grow_bmt(rnd, name, old, opts)
