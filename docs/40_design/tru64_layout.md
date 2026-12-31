@@ -6,8 +6,8 @@ order of the work is in the [roadmap](linux_production_roadmap.md), the steps
 of each change in [tru64_write_steps.md](tru64_write_steps.md), and the test
 numbers are in [results.md](../50_validation/results.md).
 
-What this file calls "on main" is merged. What it says about the branch
-`kernel/tru64-space` is in review and not on main.
+What this file calls "on main" is merged. What it says about the branches
+`kernel/tru64-space` and `kernel/tru64-create` is not on main.
 
 ## Where the layout comes from
 
@@ -149,7 +149,7 @@ the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
 | 3 | A log writer in Tru64's format, with a power cut simulator | On main |
 | 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main in part. Changing the owner is on `kernel/tru64-space` |
 | 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | On `kernel/tru64-space`, in review |
-| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | Not started |
+| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | In part on `kernel/tru64-create`: new files and links |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
 | 8 | Writing property lists, making fragments, quota limits | Not started |
@@ -165,8 +165,12 @@ volumes are refused for writing at the moment. The details are in the
 The branch `kernel/tru64-space` adds new data for growing files and holes,
 truncate, changing owner and group, the usage in the quota files, a growing BMT,
 extents over many mcells, and the free space in `statfs`. See
-[tru64_write_steps.md](tru64_write_steps.md). Creating and removing files is
-still missing, and real Tru64 volumes are still refused.
+[tru64_write_steps.md](tru64_write_steps.md). Real Tru64 volumes are still
+refused.
+
+The branch `kernel/tru64-create` builds on it and adds new files, directories,
+hard links, symbolic links and device nodes, and a growing tag directory.
+Removing and renaming files and giving fragments back are still missing.
 
 During replay writeback, `t64_vol_write_pinned()` takes a reference under
 the XArray lock before testing the pin. The simulator checks that a failed
@@ -185,7 +189,9 @@ write keeps the pin and that a successful retry allows reclamation.
 - The log is proven against HP's recovery code in user space.
 - Nothing of the project's own is stored on the volume. So the module checks the
   Tru64 structures itself when it mounts for writing.
-- Device files are not created until the mapping of numbers is known.
+- Device files are not created until the mapping of numbers is known. The
+  branch `kernel/tru64-create` does not keep this rule: it creates them with
+  the [guessed](#what-is-a-guess) mapping.
 - Tests write only to copies, and compare bytes.
 
 On `kernel/tru64-space` the module also refuses to write a domain whose bitmap
@@ -208,6 +214,22 @@ after HP's source and is tested on generated volumes only.
 | Extents | `BSR_XTNTS` has 2 entries (one extent and the end). Records `BSR_XTRA_XTNTS` in a chain have up to 32 (31 extents). The last entry only has the end, and the next record starts there. `mcellCnt` in `BSR_XTNTS` counts the records |
 | Quota files | An entry for each id at id * 48 bytes, with large limits. Blocks in units of 512 bytes, with fragments, and the number of files. An entry can cross a page, a field does not. They are kept if `quotaStatus` of the fileset says so, for users and for groups |
 | Space after a crash | A file can have blocks behind its end |
+
+### What the module relies on when it makes files and names
+
+This is what the code on `kernel/tru64-create` reads and writes, in addition to
+the table above. It was built after HP's source and is tested on generated
+volumes only.
+
+| Structure | What the module relies on |
+|---|---|
+| Tags | 1,022 in each page of a tag directory. Page 0 has, in place of its first entry, the head of the list of pages with free tags and the number of initialized pages. Each such page has a list of its free entries. A sequence number of 0x7fff or more is not used |
+| Directory entry | Tag number (4 bytes), size (2), name length (2), name, 1 to 4 zeros, the whole tag (8 bytes). No entry crosses a border of 512 bytes. A free one has the tag number 0 |
+| End of a directory page | 12 bytes: the offset of the last entry, a 0, a 1. The size of the last entry includes these bytes, so it reaches the end of the page |
+| New directory page | 16 free entries of 512 bytes |
+| Use of a free entry | What the name does not need stays a free entry if it has at least 20 bytes |
+| New mcells | `BSR_ATTR`, `BSR_XTNTS` and the stat data fill the first one. `BSR_INHERIT` (16) or the target of a symbolic link (`BMTR_FS_DATA`, 254) is in a second one |
+| Index of a directory | A directory has one if it has the record `BMTR_DIR_INDEX` (249). Tru64 gives a directory of more than one page an index, but can also use one without |
 
 ## The tools plan
 

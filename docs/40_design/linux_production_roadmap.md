@@ -87,7 +87,8 @@ formats for lack of users and maintenance
 |---|---|
 | On branch `kernel/tru64-space`, in review | Using and freeing space on a Tru64 volume (piece 5), and changing the owner of a file (the rest of piece 4). See [tru64_write_steps.md](tru64_write_steps.md) |
 | Unfinished | `fsck_advfs` for the Tru64 layout |
-| Not started | Creating and removing files, and all other later pieces |
+| On branch `kernel/tru64-create` | New files, directories, links, symbolic links and device nodes (part of piece 6). It builds on `kernel/tru64-space` |
+| Not started | Removing and renaming files, giving fragments back, and all other later pieces |
 | Paused | Format version 5, on branches outside main ([format_v5.md](format_v5.md)) |
 
 ## The order
@@ -118,7 +119,7 @@ Part C, about 14,000 lines in total (an estimate). The order is 1, 2, 3, 4, 5,
 | 3 | A log writer in Tru64's format, with a power cut simulator | On main (PR 59 and 60) |
 | 4 | A writable mount behind an option: overwrite in place, times, owner, mode | On main in part (PR 64). Changing the owner is done on `kernel/tru64-space`, not on main |
 | 5 | Space: bitmap, extents, a growing metadata table. New data, truncate, holes, quota usage | Done on `kernel/tru64-space`, in review, not on main |
-| 6 | Names: create, delete, rename, links, folders without an index | Not started |
+| 6 | Names: create, delete, rename, links, folders without an index | In part on `kernel/tru64-create`: create and links. Delete and rename not started |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
 | 8 | Property lists, making fragments, quota limits | Not started |
@@ -137,8 +138,9 @@ What piece 4 on main does not do:
 - It does not change the mode of a file that has a property list.
 
 The branch `kernel/tru64-space` removes the first limit, and the parts of the
-second one about growing and holes. Creating and removing files is still
-missing. Files whose end is in a fragment keep their size. Its other limits are
+second one about growing and holes. The branch `kernel/tru64-create` adds
+creating files. Removing and renaming them is still missing. Files whose end is
+in a fragment keep their size. The other limits are
 in [tru64_write_steps.md](tru64_write_steps.md#known-limits).
 
 It refuses to write, with a message, among others: versions other than 4,
@@ -160,8 +162,8 @@ write keeps the pin and that a successful retry allows reclamation.
 3. Finish using and freeing space (piece 5). Done on branch
    `kernel/tru64-space`, in review, not on main.
 
-Next come creating files (piece 6) and the first xfstests run on a Tru64
-layout.
+Next come the rest of piece 6 (creating files is on `kernel/tru64-create`) and
+the first xfstests run on a Tru64 layout.
 
 ## Tools for the Tru64 layout
 
