@@ -12,7 +12,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 U=~/.config/systemd/user
 mkdir -p "$U"
-for m in xfs: fuzz:volumes fuzz:faults fuzz:tools chaos:cuts chaos:soak monkey:; do
+for m in xfs: fuzz:volumes fuzz:faults fuzz:tools chaos:cuts chaos:soak monkey: guard:; do
 	s=${m%%:*} a=${m#*:}
 	n=advfs-$s${a:+-$a}
 	cat > "$U/$n.service" <<UNIT
@@ -34,5 +34,5 @@ WantedBy=default.target
 UNIT
 done
 systemctl --user daemon-reload
-systemctl --user enable --now advfs-xfs advfs-fuzz-{volumes,faults,tools} advfs-chaos-{cuts,soak} advfs-monkey
+systemctl --user enable --now advfs-xfs advfs-fuzz-{volumes,faults,tools} advfs-chaos-{cuts,soak} advfs-monkey advfs-guard
 systemctl --user --no-pager list-units 'advfs-*'

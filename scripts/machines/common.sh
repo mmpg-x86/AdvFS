@@ -208,11 +208,15 @@ nullblk() { # kernel
 # While a branch is tested before a merge, the XFS tests and the monkey wait.
 RESERVE=${RESERVE:-24}
 available() { awk '/^MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo; }
+growth() { # GB that guests will still take, of anybody. On average they get to half of what they may
+	ps -eo rss,args | awk '$2 ~ /qemu-system/ && match($0, / -m [0-9]+/) {
+		n = substr($0, RSTART + 4, RLENGTH - 4) * 1024 / 2 - $1
+		if (n > 0) sum += n } END { print int(sum / 1048576) }'
+}
 room() { # prints how many guests there may be, waits until it is one at least
-	# On average a guest uses less than two thirds of what it may
-	local each=$(((${QEMU_MEM:-3072} * 2 / 3 + 1023) / 1024)) n last=
+	local each=$(((${QEMU_MEM:-3072} / 2 + 1023) / 1024)) n last=
 	while :; do
-		n=$((($(available) - RESERVE) / each))
+		n=$((($(available) - $(growth) - RESERVE) / each))
 		if [[ $MACHINE = xfs || $MACHINE = monkey ]] && ! flock -n "$CT/state/gate.lock" true; then
 			n="a branch is tested"
 		elif [ "$n" -ge 1 ]; then
@@ -230,7 +234,12 @@ run() {
 	local label=$1 tree=$2 mod=$3 kernel=$4 tools=$5 ko cmd opts=() commit td
 	shift 5
 	local most
+	# One after the other, or all would count the same memory
+	exec 7> "$CT/state/start.lock"
+	flock 7
 	most=$(room)
+	{ sleep 60 & } 2>/dev/null	# holds the lock while the guests start
+	exec 7>&-
 	while [ "$1" != -- ]; do
 		if [ "$1" = -j ] && [ "$2" -gt "$most" ]; then
 			opts+=(-j "$most")
