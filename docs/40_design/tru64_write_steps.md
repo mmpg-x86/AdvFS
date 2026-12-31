@@ -5,11 +5,8 @@ This is about the Linux kernel module and volumes in the Tru64 layout, version
 volumes are still refused.
 
 **State:** all of this is on main. Using and freeing space is on main since
-PR 73, new files and names since PR 78. Removing and renaming files is not
-built.
-
-Deleting files is on the branch `kernel/tru64-delete`, and renaming on
-`kernel/tru64-rename`. Neither is on main.
+PR 73, new files and names since PR 78. Deleting files, renaming and fragments
+came after that.
 
 The layout facts that the code relies on are in
 [tru64_layout.md](tru64_layout.md#what-the-module-relies-on-when-it-uses-and-frees-space)
@@ -27,6 +24,7 @@ The test numbers are in
 | `advfs_tru64_jnl.c` | Transactions, the log, when freed blocks are given back |
 | `advfs_unwritten.c` | Blocks whose data could not be written, also used for our own layout |
 | `advfs_tru64_del.c` | Deleting files |
+| `advfs_tru64_frag.c` | Giving back fragments |
 
 ## Rules for all changes
 
@@ -268,7 +266,7 @@ quota files are not counted.
 
 ## Deleting a file
 
-This is on the branch `kernel/tru64-delete`, not on main. The code is in
+The code is in
 `advfs_tru64_del.c`. It covers `unlink`, `rmdir` and a file that a rename
 replaces.
 
@@ -281,16 +279,17 @@ For the last name, the same transaction also
 - marks the tag as not in use,
 - puts the first mcell of the file on the deferred delete list of the volume.
 
-The file keeps its blocks and its mcells, because it can still be
+The file keeps its blocks, its mcells and its fragment, because it can still be
 open. When nobody uses it any more, the module frees them. After a crash, the
 next writable mount does this for the files on the list.
 
 | Step | What happens | A crash after it leaves |
 |---|---|---|
 | 1 | One transaction: the name goes, and the file is on the list | Before the record is durable: the old file with its name. After that: no name. The file is on the list with all that it has |
-| 2 | Transactions free the blocks, from the last extent record on, and take them off the quota | On the list, with fewer blocks |
-| 3 | Transactions free the mcells after the first one, up to 10 at a time | On the list, with fewer mcells |
-| 4 | The last of these also takes the file off the list, frees the first mcell, makes the tag free with the next sequence number and counts one file less in the quota | Before the record is durable: as after step 4. After that: the file is gone |
+| 2 | If the file has a fragment, one transaction gives it back | On the list, without the fragment |
+| 3 | Transactions free the blocks, from the last extent record on, and take them off the quota | On the list, with fewer blocks |
+| 4 | Transactions free the mcells after the first one, up to 10 at a time | On the list, with fewer mcells |
+| 5 | The last of these also takes the file off the list, frees the first mcell, makes the tag free with the next sequence number and counts one file less in the quota | Before the record is durable: as after step 4. After that: the file is gone |
 
 A tag that was used too often is not used again.
 
@@ -301,7 +300,7 @@ there, with a warning. Tru64 puts other things on this list too, such as blocks
 that were cut off from a file.
 
 A directory must be empty. The removal of the last name is refused with
-`EOPNOTSUPP` for a file whose end is in a fragment, for a directory with an index, for a striped file, for a file
+`EOPNOTSUPP` for a directory with an index, for a striped file, for a file
 whose first mcell is not on volume 1 and for a quota file (`t64_can_delete()`).
 A file with a block that belongs to a reserved file gets `EUCLEAN`.
 A file with blocks that are free in the bitmap gets `EUCLEAN`. A name in a
@@ -310,7 +309,7 @@ cannot be removed either.
 
 ## Renaming
 
-This is on the branch `kernel/tru64-rename`, not on main. The code is
+The code is
 `t64_rename()` in `advfs_tru64_name.c`.
 
 All of a rename is in one transaction, also when the target is replaced. So a
@@ -336,6 +335,46 @@ Refused:
 | From one fileset into another | `EXDEV` |
 | One of the two directories has an index, is striped or is not logged. The same for a directory that gets another parent | `EOPNOTSUPP` |
 | The target would lose its last name and [cannot be deleted](#deleting-a-file) | `EOPNOTSUPP`, or `EUCLEAN` |
+
+## The end of a file that is a fragment
+
+The code is in
+`advfs_tru64_frag.c`.
+
+The last page of a small file can be a fragment of 1 to 7 KB in the frag file.
+The module makes no new fragments. Before the page of a fragment changes, or
+the file gets longer, the page moves to a page of its own. This is for a write
+that reaches it or goes behind it, a write fault of mmap in it, and a truncate
+that makes the file longer or ends inside the fragment.
+
+| Step | What happens | A crash after it leaves |
+|---|---|---|
+| 1 | A free page is taken. What is in the fragment, and zeros, are written to it | The old file |
+| 2 | One transaction: bitmap, extent and quota for the page, and the fragment is given back | Before the record is durable: the old file with its fragment. After that: the file with the page |
+
+A truncate inside the fragment needs a free page too. So it can fail with
+`ENOSPC` on a full volume.
+
+A truncate to the start of that page or in front of it, and deleting the file,
+give the fragment back in one transaction without a new page.
+
+So the data in the frag file are never written. Only the headers of its groups
+change, through the log. This matters because a header is in one 8 KB page with
+data of other files. A free fragment keeps what it had.
+
+HP gives a completely free group back to the list of free groups, if its
+tunable `AdvfsFragGroupDealloc` is set and the group is not the only one in its
+list
+([`bs_frag_dealloc()`](../../advfs-bsd/legacy-msfs/dist/bs/bs_bitfile_sets.c)).
+The module does not do that. Both are valid.
+
+A crash in the middle of deleting a file can leave the file on the deferred
+delete list with its fragment. The next writable mount of the module gives it
+back. By HP's source, Tru64 does so too when it finishes the delete
+(`ddl_complete_delete()` in
+[`bs_delete.c`](../../advfs-bsd/legacy-msfs/dist/bs/bs_delete.c)). If that
+function fails, Tru64 frees only the blocks and mcells, and the fragment stays
+in use without a file. This has not been run with Tru64's code.
 
 ## Lock order
 
@@ -385,7 +424,7 @@ When a file is read in:
 | A failed overwrite in front of `safe_size` | The block can keep old data of the same file, or a part of the new data |
 | Quota limits | Not enforced. Only the usage is kept |
 | Preallocation | None. No `fallocate`, no direct I/O |
-| Files whose end is in a fragment | Their size cannot change, and they cannot be deleted |
+| Making fragments | Not done. A file that had one has a whole page after the change |
 | Deleting a directory with an index, or a striped file | Refused, see [above](#deleting-a-file) |
 | Striped files, files whose data Tru64 logs | Cannot be written |
 | The RBMT | Cannot grow |
