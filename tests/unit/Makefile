@@ -147,11 +147,14 @@ test_bmtr_fs_stat: test_bmtr_fs_stat.c
 test_dom: test_dom.c $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ test_dom.c $(LIBU) $(LIBA)
 
-$(LIBA):
+# make there finds out if they are up to date
+$(LIBA): FORCE
 	$(MAKE) -C ../../lib/advfs CC=$(CC)
 
-$(LIBU):
+$(LIBU): FORCE
 	$(MAKE) -C ../../lib/userspace CC=$(CC)
+
+FORCE:
 
 clean:
 	rm -f $(TESTS) *.o *.so
