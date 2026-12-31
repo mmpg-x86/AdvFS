@@ -1158,7 +1158,7 @@ def remove_all(name, old, opts):
                 if os.path.lexists(path):
                     fail('%s: %s is still there' % (name, path))
             except OSError as e:
-                if e.errno not in (errno.EOPNOTSUPP, errno.ENOTEMPTY):
+                if e.errno not in ((errno.EACCES,) if n == '.tags' else (errno.EOPNOTSUPP, errno.ENOTEMPTY)):
                     fail('%s: %s: %s' % (name, path, e))
                 kinds[errno.errorcode[e.errno]] = kinds.get(errno.errorcode[e.errno], 0) + 1
     run('sync')
@@ -1173,13 +1173,180 @@ def remove_all(name, old, opts):
     if not kinds.get('removed') or freed <= 0:
         fail(name + ': nothing was removed')
 
+def mcell_of(img, tag):
+    """The page of the BMT, the first mcell of a file there, and its record of extents"""
+    for b, first, end in reserved(img, 4):
+        for page in range(first, end):
+            at = b + (page - first) * PG
+            for c in range(32):
+                cell = at + 16 + c * 292
+                if struct.unpack_from('<I', img, cell + 8)[0] != tag or struct.unpack_from('<i', img, cell + 16)[0] <= 0:
+                    continue
+                rec = cell + 24
+                while rec < cell + 292:
+                    size, kind = struct.unpack_from('<HB', img, rec)
+                    if kind == 1:
+                        return at, cell, rec + 4
+                    if not kind or not size:
+                        break
+                    rec += (size + 3) // 4 * 4
+    raise ValueError('no file %d' % tag)
+
+def tags_stay(name, old, opts):
+    """Nothing but a lookup is allowed in .tags, and it cannot be removed"""
+    put(old)
+    if not mount(opts):
+        return
+    tags = M + '/.tags'
+    before = os.stat(tags)
+    for what, call in (('rmdir of it', lambda: os.rmdir(tags)), ('mkdir', lambda: os.mkdir(tags + '/d')),
+                       ('a file', lambda: os.close(os.open(tags + '/f', os.O_CREAT | os.O_WRONLY)))):
+        try:
+            call()
+            fail('%s: .tags: %s worked' % (name, what))
+        except OSError as e:
+            if e.errno != errno.EACCES:
+                fail('%s: .tags: %s: %s' % (name, what, e))
+    os.mkdir(M + '/new-dir')                    # would get its number
+    if os.stat(tags).st_ino != before.st_ino or os.stat(M + '/new-dir').st_ino == before.st_ino:
+        fail(name + ': .tags has another number')
+    umount()
+    judge(get(len(old)), name + ' .tags')
+
+def empty_records(name, old, opts):
+    """Extent records without blocks, which are only made up here, go with the
+    file. HP's checker takes them for an error, so Tru64 does not make them. A
+    symbolic link whose block belongs to the BMT is not removed."""
+    put(old)
+    if not mount(opts):
+        return
+    for n in 'one', 'two':
+        open(M + '/new-' + n, 'w').close()
+    os.symlink('x' * 1000, M + '/new-link')
+    tag, tag_link = os.stat(M + '/new-one').st_ino, os.lstat(M + '/new-link').st_ino
+    umount()
+    img = bytearray(get(len(old)))
+    page, cell, xtnts = mcell_of(img, tag)
+    free, pages, count, number = struct.unpack_from('<4I', img, page)
+    if count < 2 or free >> 5 != number & (1 << 27) - 1:
+        print(name + ': no free mcell next to the file')
+        return
+    new = page + 16 + (free & 31) * 292
+    struct.pack_into('<I', img, page, struct.unpack_from('<I', img, new)[0])
+    struct.pack_into('<I', img, page + 8, count - 1)
+    img[new:new + 292] = bytes(292)
+    img[new + 8:new + 24] = img[cell + 8:cell + 24]
+    struct.pack_into('<HBBHHII', img, new + 24, 4 + 4 + 32 * 8, 5, 0, 16, 1, 0, 0xffffffff)
+    struct.pack_into('<II', img, xtnts + 4, 1, free)
+    struct.pack_into('<H', img, xtnts + 56, 2)
+    put(bytes(img))
+    if not mount(opts):
+        return
+    os.unlink(M + '/new-one')
+    run('sync')
+    crash = get(len(old))
+    umount()
+    if 'not free yet' in run('dmesg').stdout:
+        fail(name + ': the file with an empty record was not freed')
+    judge(get(len(old)), name + ' empty record')
+    judge(crash, name + ' empty record, crash', True, False)
+
+    # The extent of the link
+    bmt = reserved(img, 4)[-1][0] // 512
+    img = bytearray(get(len(old)))
+    struct.pack_into('<I', img, mcell_of(img, tag_link)[2] + 64, bmt)
+    put(bytes(img))
+    if run('mount', '-w', '-t', 'advfs', '-o', opts, VDA, M).returncode:
+        return
+    try:
+        os.unlink(M + '/new-link')
+        fail(name + ': a link with a block of the BMT was removed')
+    except OSError:
+        pass
+    run('umount', M)
+    if get(PG, off=bmt * 512) != bytes(img[bmt * 512:bmt * 512 + PG]) or \
+            bmt * 512 // PG in free_pages(get(len(old))):
+        fail(name + ': the BMT was changed or freed')
+
+def record_behind(name, old, opts):
+    """A file whose record of extents is not in its first mcell, which is only
+    made up here, stays, and so do the ones that are deleted after it"""
+    put(old)
+    if not mount(opts):
+        return
+    for n in 'one', 'two':
+        open(M + '/new-' + n, 'w').close()
+    tag = os.stat(M + '/new-one').st_ino
+    umount()
+    img = bytearray(get(len(old)))
+    page, cell, xtnts = mcell_of(img, tag)
+    free, pages, count, number = struct.unpack_from('<4I', img, page)
+    if count < 2 or free >> 5 != number & (1 << 27) - 1 or struct.unpack_from('<H', img, cell + 4)[0]:
+        print(name + ': no free mcell next to the file')
+        return
+    new = page + 16 + (free & 31) * 292
+    struct.pack_into('<I', img, page, struct.unpack_from('<I', img, new)[0])
+    struct.pack_into('<I', img, page + 8, count - 1)
+    size = struct.unpack_from('<H', img, xtnts - 4)[0]
+    img[new:new + 292] = bytes(292)
+    img[new + 8:new + 24] = img[cell + 8:cell + 24]
+    img[new + 24:new + 24 + size] = img[xtnts - 4:xtnts - 4 + size]
+    img[xtnts - 2] = 250
+    struct.pack_into('<IH', img, cell, free, 1)
+    put(bytes(img))
+    if not mount(opts):
+        return
+    try:
+        os.unlink(M + '/new-one')
+        fail(name + ': a file with its extents behind the first mcell was removed')
+    except OSError as e:
+        if e.errno != errno.EOPNOTSUPP:
+            fail('%s: extents behind the first mcell: %s' % (name, e))
+    os.unlink(M + '/new-two')
+    umount()
+    if 'not free yet' in run('dmesg').stdout:
+        fail(name + ': a file was not freed')
+
+def unlink_mapped(name, old, opts, seconds=20):
+    """Writes through a mapping give a file blocks while its name goes"""
+    put(old)
+    if not mount(opts):
+        return
+    path, n, end = M + '/new-mapped', 0, time.monotonic() + seconds
+    pages = min(300, len(free_pages(old)) // 3)
+    while time.monotonic() < end:
+        with open(path, 'w+b') as fd:
+            os.truncate(path, 2 * pages * PG)
+            for k in range(0, pages, 2):
+                os.pwrite(fd.fileno(), b'x', 2 * k * PG)
+            m = mmap.mmap(fd.fileno(), 2 * pages * PG)
+            ready, go = os.pipe()
+            pid = os.fork()
+            if not pid:
+                os.write(go, b'x')
+                for k in range(1, pages, 2):
+                    m[2 * k * PG] = 1
+                os._exit(0)
+            os.read(ready, 1)
+            time.sleep(n % 7 / 1000)
+            os.unlink(path)
+            if os.waitpid(pid, 0)[1]:
+                fail(name + ': the write through a mapping ended')
+            m.close()
+            os.close(ready)
+            os.close(go)
+        n += 1
+    umount()
+    print('%s: %d mapped files without a name' % (name, n), flush=True)
+    judge(get(len(old)), name + ' mapped')
+
 def names_refused(name, img, fileset):
     """What cannot be changed yet stays as it is"""
     put(img)
     if not mount('tru64_write,fileset=' + fileset):
         return
     kinds = {}
-    for d in [M] + [os.path.join(d, n) for d, dirs, names in os.walk(M) for n in dirs]:
+    for d in [M] + [os.path.join(d, n) for d, dirs, names in os.walk(M) for n in dirs if n != '.tags']:
         for call in (lambda: os.mkdir(d + '/new'), lambda: os.symlink('x', d + '/link')):
             try:
                 call()
@@ -1438,6 +1605,10 @@ for name in [c for c in cases if c in me] or cases:
             names_together(rnd, name, old, opts, 12)
             names_full(rnd, name, old, opts)
             remove_all(name, old, opts)
+            tags_stay(name, old, opts)
+            empty_records(name, old, opts)
+            record_behind(name, old, opts)
+            unlink_mapped(name, old, opts)
     elif not crash:
         histories(rnd, name, old, opts, 250)
         grow_bmt(rnd, name, old, opts)
