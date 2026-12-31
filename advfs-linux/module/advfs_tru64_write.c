@@ -271,11 +271,20 @@ out:
 	return ret > 0 ? generic_write_sync(iocb, ret) : ret;
 }
 
+/* Has the file blocks that are not good yet, or another size on the volume? */
+static bool t64_not_stored(struct inode *inode)
+{
+	const struct t64_inode *ti = T64_I(inode);
+
+	return S_ISREG(inode->i_mode) && (advfs_uw_any(&ti->uw) ||
+	    i_size_read(inode) != READ_ONCE(ti->stored_size));
+}
+
 /* The inode lock can be held */
 int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
-	const struct advfs_unwritten *uw = &T64_I(inode)->uw;
+	const bool rdonly = sb_rdonly(inode->i_sb);
 	int err, ret;
 
 	if (!T64_SB(inode->i_sb)->jnl)
@@ -283,14 +292,15 @@ int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	ret = file_write_and_wait_range(file, start, end);
 	if (ret)
 		return ret;
-	/* See advfs_fsync() */
-	if (S_ISREG(inode->i_mode) && !sb_rdonly(inode->i_sb) &&
-	    (advfs_uw_any(uw) ||
-	    i_size_read(inode) > READ_ONCE(uw->safe_size)))
+	/* See advfs_fsync(). The inode is clean after an error, too. */
+	if (!rdonly && t64_not_stored(inode))
 		mark_inode_dirty_sync(inode);
 	ret = sync_inode_metadata(inode, 1);
 	err = t64_jnl_sync(inode->i_sb);
 	ret = ret ? ret : err;
+	/* It waits for a mount that writes */
+	if (!ret && rdonly && t64_not_stored(inode))
+		ret = -EIO;
 	/* The inode can have been written before, with an error */
 	err = file_check_and_advance_wb_err(file);
 	return ret ? ret : err;
