@@ -220,7 +220,8 @@ def change(rnd, vol):
                 vol.allow(physical + off, cnt)
                 n += 1
         except OSError as e:
-            if e.errno != errno.EOPNOTSUPP:
+            # The quota files cannot be mapped
+            if e.errno != errno.EOPNOTSUPP and not (e.errno == errno.ENODEV and '/quota.' in p):
                 raise
         os.close(fd)
         if rnd.randrange(2):
@@ -246,8 +247,15 @@ def errors():
         expect('unlink', not_yet, os.unlink, p)
         expect('rename', not_yet, os.rename, p, M + '/new')
         expect('link', not_yet, os.link, p, M + '/new')
-        expect('chown', not_yet, os.chown, p, 1234, 1234)
+        break
+    for p in files():
+        st = os.stat(p)
+        size, tail = st.st_size, st.st_size % PG
+        if not tail or st.st_blocks * 512 != size - tail + (tail + 1023) // 1024 * 1024 or tail > 7168:
+            continue
+        # The end is in the frag file
         expect('truncate', not_yet, os.truncate, p, size + 1)
+        expect('truncate', not_yet, os.truncate, p, size - 1)
         with open(p, 'r+b', buffering=0) as f:
             expect('write behind the end', not_yet, os.pwrite, f.fileno(), b'x', size)
         break
@@ -268,8 +276,8 @@ def storm(seconds):
                 fd = os.open(p, os.O_RDWR)
                 x = [x for x in fiemap(fd) if x[0] < os.fstat(fd).st_size]
                 if x and not p.startswith(M + '/quota.'):
-                    off = rnd.choice(x)[0]
-                    data = os.pread(fd, 1 << rnd.randrange(17), off)
+                    off, _, length = rnd.choice(x)      # a hole would get blocks
+                    data = os.pread(fd, min(length, 1 << rnd.randrange(17)), off)
                     os.pwrite(fd, data, off)
                 os.utime(p, ns=(rnd.randrange(1 << 60), rnd.randrange(1 << 60)))
                 if not rnd.randrange(4):

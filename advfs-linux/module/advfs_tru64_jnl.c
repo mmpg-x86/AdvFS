@@ -22,6 +22,10 @@
  * The caller writes the data of new blocks, and waits for that, before it ends
  * the transaction that makes them part of a file.
  *
+ * Blocks that a transaction frees can be used again once that is durable. Until
+ * then a crash leaves them in the file that they were in. A transaction that
+ * failed has not freed them.
+ *
  * Locks: io, then trans. Records are made with both of them. While they are
  * written there can be new transactions, those have only the second one. If
  * too much of the log is in use, trans is kept until it is less.
@@ -83,6 +87,7 @@ struct t64_jnl {
 
 	struct list_head batch;
 	u32 words;			/* for all of it */
+	struct list_head runs;		/* what it frees */
 	struct list_head pinned;
 	u32 nr_pinned;
 	struct delayed_work work;
@@ -90,6 +95,7 @@ struct t64_jnl {
 	/* The one transaction */
 	struct t64_change c[T64_TXN_PAGES];
 	u32 changes, most;
+	struct list_head txn_runs;	/* what it frees */
 	unsigned int nofs;
 
 	advfs_log_pg_t *rec[MAX_REC];
@@ -330,6 +336,7 @@ static void t64_unpin(struct t64_jnl *j, u32 n)
 static int t64_step(struct t64_jnl *j, bool all, bool last, bool hold)
 {
 	u32 page = j->log.page, pages = 0, copies = 0;
+	LIST_HEAD(runs);
 	int err = 0;
 
 	lockdep_assert_held(&j->io);
@@ -340,6 +347,7 @@ static int t64_step(struct t64_jnl *j, bool all, bool last, bool hold)
 		pages = t64_make_record(j);
 		if (!pages)
 			return t64_jnl_fail(j, -EUCLEAN);
+		list_splice_init(&j->runs, &runs);
 	}
 	if (all || t64_too_many(j))
 		copies = t64_copy_pinned(j);
@@ -348,6 +356,7 @@ static int t64_step(struct t64_jnl *j, bool all, bool last, bool hold)
 		mutex_unlock(&j->trans);
 	if (pages)
 		err = t64_write_record(j, page, pages);
+	t64_runs_done(&runs, !err);
 	if (!err && copies)
 		err = t64_write_copies(j, copies);
 	if (!hold)
@@ -412,6 +421,13 @@ int t64_jnl_clean(struct super_block *sb)
 /* Transactions                                                       */
 /* ------------------------------------------------------------------ */
 
+static void t64_txn_start(struct t64_jnl *j, u32 most, unsigned int nofs)
+{
+	j->nofs = nofs;
+	j->most = most;
+	WRITE_ONCE(T64_SB(j->sb)->bufs.writer, current);
+}
+
 /*
  * Begin a transaction that changes at most @most pages. It can wait for I/O, so
  * the caller may not have a page locked that the writeback needs.
@@ -434,9 +450,7 @@ int t64_txn_begin(struct super_block *sb, u32 most)
 		}
 		if (advfs_t64_rec_pages(j->words + most * PAGE_WORDS) <=
 		    j->max_rec) {
-			j->nofs = nofs;
-			j->most = most;
-			WRITE_ONCE(T64_SB(sb)->bufs.writer, current);
+			t64_txn_start(j, most, nofs);
 			return 0;
 		}
 		mutex_unlock(&j->trans);
@@ -449,6 +463,43 @@ int t64_txn_begin(struct super_block *sb, u32 most)
 	mutex_unlock(&j->trans);
 	memalloc_nofs_restore(nofs);
 	return err;
+}
+
+/*
+ * Begin a transaction that is alone in its record, and whose changes are in
+ * their places before there is another one. Nobody else gets the log until
+ * t64_txn_commit_alone() or t64_txn_abort_alone().
+ */
+int t64_txn_begin_alone(struct super_block *sb, u32 most)
+{
+	struct t64_jnl *j = T64_SB(sb)->jnl;
+	unsigned int nofs;
+	int err;
+
+	if (WARN_ON_ONCE(most > T64_TXN_PAGES))
+		return -EINVAL;
+	nofs = memalloc_nofs_save();
+	mutex_lock(&j->io);
+	mutex_lock(&j->trans);
+	err = t64_step(j, false, false, true);
+	if (!err) {
+		t64_txn_start(j, most, nofs);
+		return 0;
+	}
+	mutex_unlock(&j->trans);
+	mutex_unlock(&j->io);
+	memalloc_nofs_restore(nofs);
+	return err;
+}
+
+/* The current transaction frees some blocks: @run is in a struct for
+ * t64_runs_done() */
+void t64_txn_add_run(struct super_block *sb, struct list_head *run)
+{
+	struct t64_jnl *j = T64_SB(sb)->jnl;
+
+	lockdep_assert_held(&j->trans);
+	list_add_tail(run, &j->txn_runs);
 }
 
 /*
@@ -498,10 +549,11 @@ void *t64_txn_page(struct super_block *sb, struct t64_vol *vol, u32 blk,
 	return c->shadow;
 }
 
-static void t64_txn_end(struct t64_jnl *j)
+/* It is over. The locks stay. */
+static void t64_txn_drop(struct t64_jnl *j)
 {
-	unsigned int nofs = j->nofs;
-
+	/* Empty after a commit */
+	t64_runs_done(&j->txn_runs, false);
 	while (j->changes) {
 		struct t64_change *c = &j->c[--j->changes];
 
@@ -510,6 +562,13 @@ static void t64_txn_end(struct t64_jnl *j)
 		t64_buf_put(c->b);
 	}
 	WRITE_ONCE(T64_SB(j->sb)->bufs.writer, NULL);
+}
+
+static void t64_txn_end(struct t64_jnl *j)
+{
+	unsigned int nofs = j->nofs;
+
+	t64_txn_drop(j);
 	mutex_unlock(&j->trans);
 	memalloc_nofs_restore(nofs);
 }
@@ -518,6 +577,17 @@ static void t64_txn_end(struct t64_jnl *j)
 void t64_txn_abort(struct super_block *sb)
 {
 	t64_txn_end(T64_SB(sb)->jnl);
+}
+
+void t64_txn_abort_alone(struct super_block *sb)
+{
+	struct t64_jnl *j = T64_SB(sb)->jnl;
+	unsigned int nofs = j->nofs;
+
+	t64_txn_drop(j);
+	mutex_unlock(&j->trans);
+	mutex_unlock(&j->io);
+	memalloc_nofs_restore(nofs);
 }
 
 static void t64_txn_apply(struct t64_jnl *j, struct t64_change *c)
@@ -550,18 +620,44 @@ static void t64_txn_apply(struct t64_jnl *j, struct t64_change *c)
 	spin_unlock(&b->lock);
 }
 
-/* Everybody sees the changes now. They are durable after t64_jnl_sync(). */
-void t64_txn_commit(struct super_block *sb)
+static void t64_txn_apply_all(struct t64_jnl *j)
 {
-	struct t64_jnl *j = T64_SB(sb)->jnl;
 	u32 i;
 
 	lockdep_assert_held(&j->trans);
 	for (i = 0; i < j->changes; i++)
 		t64_txn_apply(j, &j->c[i]);
+	list_splice_tail_init(&j->txn_runs, &j->runs);
+}
+
+/* Everybody sees the changes now. They are durable after t64_jnl_sync(). */
+void t64_txn_commit(struct super_block *sb)
+{
+	struct t64_jnl *j = T64_SB(sb)->jnl;
+
+	t64_txn_apply_all(j);
 	if (!list_empty(&j->batch))
 		queue_delayed_work(advfs_log_wq, &j->work, COMMIT_TIME);
 	t64_txn_end(j);
+}
+
+/* The changes are durable and in their places, and the next record has a flush.
+ * After an error everybody sees them, and nothing is written any more. */
+int t64_txn_commit_alone(struct super_block *sb)
+{
+	struct t64_jnl *j = T64_SB(sb)->jnl;
+	unsigned int nofs = j->nofs;
+	int err;
+
+	t64_txn_apply_all(j);
+	t64_txn_drop(j);
+	do {
+		err = t64_step(j, true, false, true);
+	} while (!err && !list_empty(&j->pinned));
+	mutex_unlock(&j->trans);
+	mutex_unlock(&j->io);
+	memalloc_nofs_restore(nofs);
+	return err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -630,6 +726,8 @@ int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end)
 	mutex_init(&j->trans);
 	INIT_LIST_HEAD(&j->batch);
 	INIT_LIST_HEAD(&j->pinned);
+	INIT_LIST_HEAD(&j->runs);
+	INIT_LIST_HEAD(&j->txn_runs);
 	INIT_DELAYED_WORK(&j->work, t64_commit_work);
 	err = -ENOMEM;
 	if (!t64_jnl_alloc(j))
@@ -684,6 +782,7 @@ int t64_jnl_stop(struct super_block *sb, bool write)
 	cancel_delayed_work_sync(&j->work);
 	if (write)
 		err = t64_jnl_clean(sb);
+	t64_runs_done(&j->runs, false);
 	/* Only after an error. The buffers stay pinned until they are freed. */
 	list_for_each_entry_safe(d, next, &j->batch, batch) {
 		d->b->dirty = NULL;

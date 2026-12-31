@@ -28,7 +28,7 @@ images.
 ## Usage
 
     mktru64.py [-l] directory [case ...]
-    check.py volume-1 [volume-2 ...]
+    check.py [-c] volume-1 [volume-2 ...]
 
 `mktru64.py -l` lists the case names. Without case names all cases are made.
 The directory is created if needed, and existing images are overwritten. Each
@@ -37,6 +37,10 @@ volume is a 64 MB sparse file.
 `check.py` takes all volumes of one domain, in order. It prints the number of
 file sets and files and exits 0, or prints what failed and exits 1. Both
 programs exit 16 on wrong usage.
+
+With `-c`, for a volume after a crash, a file may have blocks behind its end.
+In version 4 domains whose fileset is not a clone, `check.py` also compares the
+quota files with what each user and each group has.
 
 `check.py` shares the constants and assumptions of the writer. It shows that
 an image is consistent with itself, not that the layout is right. It does not

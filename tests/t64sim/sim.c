@@ -48,7 +48,7 @@ static u32 rnd(u32 n)
 
 static struct counts {
 	long crashes, replays, txns, aborted, nested, records, errors, rounds,
-	    memory, longest;
+	    memory, longest, freed, alone;
 } count;
 
 /* ------------------------------------------------------------------ */
@@ -564,6 +564,7 @@ void advfs_report_error(struct super_block *s, int error)
 /* A part of a page, or file data if len is 0 */
 struct action {
 	u32 txn, n;
+	bool gone;			/* the file data are not needed any more */
 	u32 off, len;
 	u64 value;
 };
@@ -573,6 +574,7 @@ static u8 now[MAX_META][ADVFS_PGSZ];
 static struct action *acts;
 static u32 nr_acts, max_acts;
 static u32 last_txn, durable_txn, nr_data;
+static bool freed[DATA];		/* file data with an action "gone" */
 
 static void fill(u8 *p, u32 len, u64 value)
 {
@@ -637,8 +639,12 @@ static void check_replayed(void)
 		    (unsigned long long)seed, bad, durable_txn, last_txn);
 		sim_fail(__FILE__, __LINE__, "wrong contents");
 	}
+	memset(freed, 0, sizeof(freed));
+	for (k = 0; k < at; k++)
+		if (acts[k].gone)
+			freed[acts[k].n] = true;
 	for (k = 0; k < at; k++) {
-		if (acts[k].len)
+		if (acts[k].len || freed[acts[k].n])
 			continue;
 		fill(want, sizeof(want), acts[k].value);
 		vol_read(acts[k].n % vols + 1, (u64)(DATA_START + acts[k].n) *
@@ -649,6 +655,7 @@ static void check_replayed(void)
 	/* From here on, that is the past */
 	nr_acts = 0;
 	last_txn = durable_txn = 0;
+	memset(freed, 0, sizeof(freed));
 	memcpy(now, base, sizeof(now));
 }
 
@@ -697,6 +704,60 @@ static void write_data(u32 txn, bool sync)
 	step();
 }
 
+/* The place of file data that a transaction frees */
+struct run {
+	struct list_head list;
+	u32 n;
+};
+
+/* Another file gets it at once, and writes to it. That is not lost if the power
+ * is, but the transaction before must not be lost either. */
+void t64_runs_done(struct list_head *runs, bool give)
+{
+	struct run *r, *next;
+
+	list_for_each_entry_safe(r, next, runs, list) {
+		u8 buf[DATA_LEN];
+
+		if (give) {
+			fill(buf, sizeof(buf), mix(r->n));
+			op_add(r->n % vols + 1, (u64)(DATA_START + r->n) *
+			    T64_BLK, buf, sizeof(buf))->arrived = true;
+			count.freed++;
+		}
+		list_del(&r->list);
+		sim_free(r);
+	}
+}
+
+static void free_data(u32 txn)
+{
+	const struct action *a = nr_acts ? &acts[rnd(nr_acts)] : NULL;
+	struct run *r;
+
+	if (!a || a->len || a->txn >= txn || freed[a->n])
+		return;
+	r = sim_alloc(sizeof(*r), false);
+	r->n = a->n;
+	freed[r->n] = true;
+	t64_txn_add_run(&sb, &r->list);
+	note((struct action){ .txn = txn, .n = r->n, .gone = true });
+}
+
+/* All changes are in their places, for a program that does not know the log */
+static void check_places(void)
+{
+	static u8 buf[ADVFS_PGSZ];
+	u32 i;
+
+	CHECK(list_empty(&ts.jnl->batch) && list_empty(&ts.jnl->pinned));
+	for (i = 0; i < metas; i++) {
+		vol_read(meta_vd(i), (u64)meta_blk(i) * T64_BLK, buf,
+		    sizeof(buf));
+		CHECK(!memcmp(buf, now[i], sizeof(buf)));
+	}
+}
+
 static void check_read(u32 n)
 {
 	static u8 buf[ADVFS_PGSZ];
@@ -714,7 +775,7 @@ static void check_read(u32 n)
 	current = me;
 }
 
-static void transaction(void)
+static void transaction(bool alone)
 {
 	const u32 most = 1 + rnd(rnd(4) ? 4 : T64_TXN_PAGES);
 	static u8 undo[MAX_META][ADVFS_PGSZ];
@@ -725,7 +786,8 @@ static void transaction(void)
 
 	if (nr_data < DATA && rnd(4) == 0)
 		write_data(last_txn + 1, false);
-	err = t64_txn_begin(&sb, most);
+	err = alone ? t64_txn_begin_alone(&sb, most) :
+	    t64_txn_begin(&sb, most);
 	if (err) {
 		CHECK(err == -EIO && has_failed);
 		return;
@@ -766,15 +828,33 @@ static void transaction(void)
 		if (rnd(20) == 0)
 			check_read(n);
 	}
+	/* A transaction without a change cannot be told from the one before */
+	for (i = nr_acts > first ? rnd(4) : 0; i > 1; i--)
+		free_data(last_txn + 1);
 	if (abort) {
-		t64_txn_abort(&sb);
+		while (nr_acts > first)
+			if (acts[--nr_acts].gone)
+				freed[acts[nr_acts].n] = false;
+		if (alone)
+			t64_txn_abort_alone(&sb);
+		else
+			t64_txn_abort(&sb);
 		memcpy(now, undo, sizeof(now));
-		nr_acts = first;
 		count.aborted++;
-	} else {
+		return;
+	}
+	last_txn++;
+	count.txns++;
+	if (!alone) {
 		t64_txn_commit(&sb);
-		last_txn++;
-		count.txns++;
+		return;
+	}
+	count.alone++;
+	err = t64_txn_commit_alone(&sb);
+	CHECK(!err || (err == -EIO && has_failed));
+	if (!err) {
+		durable_txn = last_txn;
+		check_places();
 	}
 }
 
@@ -789,7 +869,7 @@ static void other_txn(void)
 	    j->max_rec)
 		return;
 	in_step = true;
-	transaction();
+	transaction(false);
 	in_step = false;
 	count.nested++;
 }
@@ -854,7 +934,7 @@ static void use(int txns)
 		struct t64_jnl *j = ts.jnl;
 		const u32 before = last_txn;
 
-		transaction();
+		transaction(rnd(40) == 0);
 		if (rnd(8) == 0)
 			shrink();
 		if (j->work.pending && rnd(30) == 0) {
@@ -1055,9 +1135,10 @@ int main(int argc, char **argv)
 		rng = mix(seed);
 		history();
 	}
-	printf("%llu histories: %ld crashes, %ld replays, %ld transactions, %ld during I/O, %ld aborted, %ld pages of the log, %ld times round it, at most %ld in use, %ld errors, %ld times no memory\n",
+	printf("%llu histories: %ld crashes, %ld replays, %ld transactions, %ld during I/O, %ld aborted, %ld alone, %ld times data freed, %ld pages of the log, %ld times round it, at most %ld in use, %ld errors, %ld times no memory\n",
 	    (unsigned long long)n, count.crashes, count.replays, count.txns,
-	    count.nested, count.aborted, count.records, count.rounds,
+	    count.nested, count.aborted, count.alone, count.freed,
+	    count.records, count.rounds,
 	    count.longest, count.errors, count.memory);
 	return 0;
 }

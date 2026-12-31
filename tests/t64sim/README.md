@@ -30,7 +30,10 @@ pages of metadata of all kinds of files that the log can have. The log is empty
 at first, or it has a record with any number, often one that wraps around soon.
 
 Then the domain is mounted and used up to six times. A transaction changes up to
-24 pages, and some of them put new file data on a volume first. Some are given
+24 pages, and some of them put new file data on a volume first. Some free file
+data of an earlier transaction. When the module gives that place back, new data
+of another file is written there at once. Some transactions are alone: after
+their commit all changes must be durable and in their places. Some are given
 up. While the log waits for I/O, other transactions go on. Now and then there is a
 sync, or pages are taken out of memory. Most mounts end with a crash, which can
 also be in the replay. Writes that no flush has followed are then on the disk,
@@ -38,7 +41,7 @@ or lost, or some blocks of 512 bytes of them are there.
 
 After that the metadata must be as they were after one of the transactions, and
 not before the last one that a sync has made durable. File data that belong to
-these transactions must be there. In between, some allocations and some writes
+these transactions must be there, unless one of them has freed it. In between, some allocations and some writes
 fail. After a failed write nothing may change any more, and the next mount has to
 be as good as after a crash.
 
@@ -48,6 +51,8 @@ needs half of the log or more.
 ## Limits
 
 There is one thread. Another transaction can come only where the log waits for
-I/O. Pages always belong to the same file and are never freed. Where the pages of
-a file are comes from the simulator, not from mcells. The replay is ours: the
+I/O, and it is never an alone one. Pages of metadata always belong to the same
+file and are never freed. Only file data is freed. The bitmap, extents and
+quota of `advfs_tru64_space.c` are not run here. Where the pages of a file are
+comes from the simulator, not from mcells. The replay is ours: the
 recovery of HP's kernel is compared with it on whole volumes.

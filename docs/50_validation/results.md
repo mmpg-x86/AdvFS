@@ -135,6 +135,52 @@ byte with what may change.
 These figures predate the buffer lifetime fix. The [simulator](../../tests/t64sim/README.md)
 now checks reference ownership during replay writeback before each batch.
 
+### Using and freeing space, 2026-12-30
+
+Code of the branch `kernel/tru64-space`, which is in review and not on main.
+The volumes are generated ones in the Tru64 version 4 layout, written with
+`tru64_write`. See [tru64_write_steps.md](../40_design/tru64_write_steps.md).
+
+The power cut [simulator](../../tests/t64sim/README.md), now with freed data and
+alone transactions: 20,000 histories, no failures.
+
+VM tests, on Linux 6.18.44 and mainline, with KASAN and lockdep:
+
+| Test | Result |
+|---|---|
+| `tru64-space.sh`, `v4-basic`, `v4-extents`, `v4-sparse` | Passed on both |
+| `tru64-crash.sh`, the same three volumes | Passed on both |
+| `tru64-write.sh` | Passed on both |
+| `tru64-damage.sh`, `tru64-mkfs.sh`, `tru64-volume.sh` | Passed on both |
+| `tru64-images.sh` | All listings equal but one, see below |
+
+[`tru64-space.sh`](../../tests/vm/tru64-space.sh) and its crash part are judged
+by `check.py`, by HP's `fixfdmn` and by HP's log recovery.
+It also lets the writes of new blocks fail. Without the check for that, the file
+gets a size with blocks that have old contents of the disk.
+
+`tru64-damage.sh` found an array index that was used before its check, in
+the code that reads the log. The fix is on main
+([PR 72](https://github.com/mmpg-x86/AdvFS/pull/72)).
+
+`tru64-images.sh` reports `v4-mkfsbig` as different, because its listing in the
+local corpus is an empty file. It failed in the same way before this branch.
+
+Mutants are copies of the code that were broken on purpose, to see if the tests
+notice.
+
+| Mutant | Noticed |
+|---|---|
+| New blocks are not zeroed | Yes |
+| Nothing is cleared past the end | Yes |
+| Freed blocks are used again too early | Yes |
+| Freed blocks are given back early (simulator) | Yes |
+| Freed blocks are given back after an error (simulator) | Yes |
+| An alone transaction is not in its place (simulator) | Yes |
+| The size is stored after a failed write of the data | Yes |
+| The size is stored without a wait for the data | **No** |
+| The larger BMT is not put in its place first | **No** |
+
 ## Honest gaps
 
 - No xfstests run exists on a Tru64 layout volume. It needs creating and
@@ -145,3 +191,8 @@ now checks reference ownership during replay writeback before each batch.
   volumes.
 - The public volumes have no index files, property lists, symbolic links, device
   files or logs that need recovery.
+- No test notices if the module stores the size of a file without a wait for its
+  data. It notices if a write of the data has failed.
+- No test notices if a larger BMT is not put in its place before the next
+  record. HP's recovery looks up the pages of the BMT only when it needs them, so
+  it cannot see this.
