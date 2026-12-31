@@ -4317,6 +4317,49 @@ late_name(uint32_t dirtag, const char *mode, bool other)
 	advfs_dom_close(&dom);
 }
 
+/* A free mcell has an old copy of the first one of a file.  It is in the list of
+ * free ones, so it has to be cleared there. */
+static void
+filled_cell(void)
+{
+	static const char *const names[] = { "file" };
+	static const uint32_t tags[] = { 20 };
+	advfs_mcell_id_t next;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t c;
+	void *xr;
+	int rc;
+
+	printf("== a free mcell has a copy of one in use\n");
+	CHECK(sh("cp clean.img g.img") == 0);
+	CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 20, S_IFREG | 0600U, 5, "file\n", true);
+	in_dir = 0;
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_tag_relink(&dom, true);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	CHECK(rc == ADVFS_E_OK);
+	c = pg.nextfreeMCId.cell;
+	next = pg.bsMCA[c].nextMCId;
+	CHECK(ADVFS_R32(pg.freeMcellCnt) > 1U && c != 0);
+	pg.bsMCA[c] = pg.bsMCA[0];
+	pg.bsMCA[c].nextMCId = next;
+	xr = advfs_rec_find(&pg.bsMCA[c], ADVFS_BSR_XTNTS,
+	    sizeof(advfs_extent_rec_t), NULL);
+	CHECK(xr != NULL);
+	if (xr != NULL)
+		((advfs_mcell_rec_t *)xr - 1)->type = 77;
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-n g.img") == 4);
+	CHECK(fsck("-y g.img") == 1);
+	CHECK(fsck("--strict g.img") == 0);
+}
+
 /* The same with the root directory, which nothing names.  It looks deleted and
  * has no tag, but its names are there.  With mode, it seems to be a regular file
  * instead, and its page is gone. */
@@ -4884,6 +4927,7 @@ main(void)
 	    D_SEQ);
 	lost_name("no links and no tag, below a lost directory", 19, D_PARENT);
 	lost_name("no links and no tag, below a lost directory", 21, D_PARENT);
+	filled_cell();
 	lost_root(false);
 	lost_root(true);
 	lost_name("an old directory", 19, D_OLD);

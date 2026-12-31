@@ -2345,11 +2345,22 @@ looks_like_dir(struct ck *ck, const advfs_file_t *f)
 	    de.tag.num == f->tag.num && strcmp(de.name, ".") == 0;
 }
 
+/* Whether an mcell has a tag and a part of a file.  The module clears those that
+ * it frees. */
+static bool
+cell_filled(const advfs_mcell_t *mc)
+{
+	return mc->tag.num != 0 &&
+	    (advfs_rec_find(mc, ADVFS_BSR_XTNTS,
+	    sizeof(advfs_extent_rec_t), NULL) != NULL ||
+	    advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA), NULL) != NULL || has_attrs(mc));
+}
+
 /*
- * The mcells on the free list of a page, one bit for each.  The module clears
- * an mcell that it frees, so one that still has a tag and a part of a file is
- * in use, and the list leads to it because it is damaged.  Then nobody can say
- * where it went wrong, and it does not count at all.
+ * The mcells on the free list of a page, one bit for each.  If one of them is
+ * filled, it is in use, and the list leads to it because it is damaged.  Then
+ * nobody can say where it went wrong, and it does not count at all.
  */
 static uint32_t
 free_cells(const advfs_bmt_page_t *pg)
@@ -2360,13 +2371,7 @@ free_cells(const advfs_bmt_page_t *pg)
 	for (n = ADVFS_R32(pg->freeMcellCnt); n > 0 &&
 	    c < ADVFS_BSPG_CELLS && !(cells & (1U << c)); n--) {
 		mc = &pg->bsMCA[c];
-		if (mc->tag.num != 0 &&
-		    (advfs_rec_find(mc, ADVFS_BSR_XTNTS,
-		    sizeof(advfs_extent_rec_t), NULL) != NULL ||
-		    advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
-		    offsetof(advfs_xtra_xt_t, bsXA), NULL) != NULL ||
-		    advfs_rec_find(mc, ADVFS_BMTR_FS_STAT,
-		    sizeof(advfs_fs_stat_t), NULL) != NULL))
+		if (cell_filled(mc))
 			return 0;
 		cells |= 1U << c;
 		c = mc->nextMCId.cell;
@@ -5475,6 +5480,21 @@ check_tree(struct ck *ck)
 /* Free space                                                         */
 /* ------------------------------------------------------------------ */
 
+/* An mcell with the tag of a file that is in use */
+static bool
+cell_of_file(struct ck *ck, uint32_t num, uint32_t seq,
+    const advfs_cell_ref_t *c)
+{
+	const struct tagst *t;
+
+	if (num < ADVFS_TAG_ROOT || num >= ck->ntags || cell_claimed(ck, c) ||
+	    (num < ck->nfreed && bit_get(ck->freed, num)))
+		return false;
+	t = &ck->tag[num];
+	return (t->state == T_FILE || t->state == T_DIR) && !t->deleted &&
+	    seq == t->seq;
+}
+
 static void
 check_bmt_free(struct ck *ck)
 {
@@ -5487,6 +5507,7 @@ check_bmt_free(struct ck *ck)
 
 		for (p = 0; p < s->bmt_pages; p++) {
 			bool bad = false, used = false;
+			const advfs_mcell_t *mc;
 
 			if (advfs_rsv_read(ck->dom, s->vd, ADVFS_RSV_BMT, p,
 			    &pg) != ADVFS_E_OK) {
@@ -5515,7 +5536,14 @@ check_bmt_free(struct ck *ck)
 			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
 				if (cell_claimed(ck, &c))
 					continue;
-				if (!(listed & (1U << c.cell)))
+				/* What check_left() gave up can be in the list
+				 * already, see free_cells().  If its file is
+				 * not there, the next round can need it. */
+				mc = &pg.bsMCA[c.cell];
+				if (!(listed & (1U << c.cell)) ||
+				    (cell_filled(mc) && cell_of_file(ck,
+				    ADVFS_R32(mc->tag.num),
+				    ADVFS_R32(mc->tag.seq), &c)))
 					orphans++;
 			}
 			if (ck->incomplete && !bad && (used || orphans))
@@ -6220,21 +6248,6 @@ cell_place(struct ck *ck, const advfs_file_t *f, const struct xtra *x,
 		}
 	}
 	return false;
-}
-
-/* An mcell with the tag of a file that is in use */
-static bool
-cell_of_file(struct ck *ck, uint32_t num, uint32_t seq,
-    const advfs_cell_ref_t *c)
-{
-	const struct tagst *t;
-
-	if (num < ADVFS_TAG_ROOT || num >= ck->ntags || cell_claimed(ck, c) ||
-	    (num < ck->nfreed && bit_get(ck->freed, num)))
-		return false;
-	t = &ck->tag[num];
-	return (t->state == T_FILE || t->state == T_DIR) && !t->deleted &&
-	    seq == t->seq;
 }
 
 /* The next record in an mcell.  NULL at the end, and *type is ADVFS_BSR_NIL if
