@@ -4571,19 +4571,152 @@ test_lost_name(void)
 }
 
 /*
- * D_UNLINKED to D_MODE have the map of D_MAP, too.  In the first two the
- * attributes are those of a deleted directory, and either its tag or its name
- * in the root says that it is not.  D_PAGE has an empty page in place of the
- * map.  From D_NOWHERE on the tag is gone, too: nothing names it and the map is
- * that of D_MAP, or only the page has names, or the name
- * in the root has another sequence number, or that was in a lost directory.
- * D_OLD is a deleted directory, and D_OLD_PAGE one with its first page: damage
- * can look the same, so -y keeps the file then, too.  In the last ones a map
- * with one wrong field hides the page with the name.
+ * The tags of files are lost, but not their names.  Of file 20 there is a second
+ * copy of the mcell, and file 22 claims its block.  The mcell of file 24 has the
+ * tag 23, and its own tag leads to it.  Of file 3 only the second mcell is left,
+ * and a new file must not get this tag.  All of them have a name, so nothing of
+ * them may be freed.  deleted: that of file 3 is in a directory that looks as if
+ * it was deleted, and that has nothing else.
  */
-enum dirdamage { D_MAP, D_CUT, D_END, D_HOLE, D_RECORD, D_UNLINKED, D_UNTAGGED,
-	D_PAGE, D_ATTR, D_MODE, D_NOWHERE, D_NAMES, D_SEQ, D_PARENT,
-	D_OLD, D_OLD_PAGE, D_TERM, D_FIRST, D_ZERO };
+static void
+test_named_cells(bool deleted)
+{
+	static const char *const names[] = { "copied", "other", "right",
+	    "wrong", "part" };
+	static const uint32_t tags[] = { 20, 22, 23, 24, 3 };
+	const uint32_t blk = BLK + 40U;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_sbm_page_t sbm;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t i, at = 0, v32, off = 0;
+	const char *fresh = "new";
+	advfs_dirent_t de;
+	uint16_t seq;
+	int rc = 0;
+
+	printf("== tags of files that have a name are lost, %d\n", deleted);
+	CHECK(sh("cp clean.img h.img") == 0);
+	CHECK(open_dom(&dom, "h.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc |= add_file(&dom, 0, 20, S_IFREG | 0600U, 5, "kept\n", false);
+	rc |= add_file(&dom, 2, 22, S_IFREG | 0644U, 5, "none\n", true);
+	rc |= add_file(&dom, 3, 23, S_IFREG | 0600U, 6, "right\n", false);
+	rc |= add_file(&dom, 4, 24, S_IFREG | 0600U, 6, "wrong\n", true);
+	rc |= add_file(&dom, 7, 26, S_IFREG | 0600U, 7, "noname\n", true);
+	in_dir = 0;
+	rc |= add_names(&dom, names, tags, deleted ? 4 : 5);
+	if (deleted) {
+		nlink = 0;
+		rc |= add_file(&dom, 8, 27, S_IFDIR | 0755U, ADVFS_PGSZ, "",
+		    true);
+		nlink = 1;
+		rc |= make_dir(&dom, 27, 27);
+		rc |= add_names_at(&dom, BLK + 27U, names + 4, tags + 4, 1);
+	}
+	memset(page, 'p', sizeof(page));
+	rc |= advfs_dom_write(&dom, 1, blk, page);
+	rc |= advfs_sbm_modify(&dom, 1, blk, 1, true);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 22U, 1, false);
+
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	pg.bsMCA[1] = pg.bsMCA[0];
+	xr = advfs_rec_find(&pg.bsMCA[2], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
+	pg.bsMCA[4].tag.num = ADVFS_W32(23);
+	memset(&pg.bsMCA[6], 0, sizeof(pg.bsMCA[6]));
+	pg.bsMCA[6].tag.num = ADVFS_W32(3);
+	pg.bsMCA[6].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+	pg.bsMCA[6].linkSegment = ADVFS_W32(1);
+	xx = rec_add(&pg.bsMCA[6], &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+	xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+	xx->xCnt = ADVFS_W16(2);
+	xx->bsXA[0].bfPage = ADVFS_W32(5);
+	xx->bsXA[0].vdBlk = ADVFS_W32(blk);
+	xx->bsXA[1].bfPage = ADVFS_W32(6);
+	xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	/* No tag can have the sequence of this mcell.  All else is repaired. */
+	CHECK(sh("cp h.img h2.img") == 0);
+	CHECK(open_dom(&dom, "h2.img") == ADVFS_E_OK);
+	pg.bsMCA[6].tag.seq = ADVFS_W32(0x18001U);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK && advfs_tag_relink(&dom, true) == ADVFS_E_OK &&
+	    advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-y h2.img") == 4);
+	CHECK(strstr(out, "repairs written") != NULL);
+	CHECK(strstr(out, "mcell 2.6 has a part of file 3, which has a name") !=
+	    NULL);
+
+	for (i = 0; i < 3; i++) {
+		CHECK(fsck(i == 0 ? "-p h.img" : "-y h.img") == 4);
+		CHECK(i == 0 || strstr(out, "mcell 2.6 has a part of file 3, "
+		    "which has a name") != NULL);
+		CHECK(strstr(out, "\"part\" is tag 3, which does not lead to "
+		    "its file, but") != NULL);
+		CHECK(strstr(out, "tag 23, which is not in use") == NULL);
+		CHECK((strstr(out, "repairs written") != NULL) == (i == 1));
+		CHECK(open_dom(&dom, "h.img") == ADVFS_E_OK);
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+		    ADVFS_E_OK);
+		CHECK(ADVFS_R32(pg.bsMCA[0].tag.num) == 20);
+		CHECK(ADVFS_R32(pg.bsMCA[6].tag.num) == 3);
+		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_SBM, 0, &sbm) ==
+		    ADVFS_E_OK);
+		CHECK(ADVFS_R32(sbm.map[blk / 32U]) & 1U << blk % 32U);
+		advfs_dom_close(&dom);
+	}
+	/* Everything else was repaired */
+	CHECK(strstr(out, "2 errors and 0 leaks are left") != NULL);
+	CHECK(sh("rm -rf s_h") == 0);
+	CHECK(fsck("-S s_h h.img") == 4);
+	CHECK(sh("cd s_h && cat copied right wrong lost+found/*26*") == 0);
+	CHECK(strcmp(out, "kept\nright\nwrong\nnoname\n") == 0);
+
+	/* A new file gets this tag as the module does it, see advfs_dir.c.  The
+	 * old name and the mcell are none of it, and stay. */
+	CHECK(open_dom(&dom, "h.img") == ADVFS_E_OK);
+	rc = advfs_tag_read(&dom, 3, &rec);
+	seq = ADVFS_R16(rec.u.free_slot.seqNo);
+	CHECK(rc == ADVFS_E_OK && !(seq & ADVFS_TD_IN_USE));
+	CHECK(seq > 0);			/* 0x8001 is the sequence of "part" */
+	seq = (uint16_t)((seq + 1U) | ADVFS_TD_IN_USE);
+	in_dir = ADVFS_TAG_ROOT;
+	rc |= add_file(&dom, 9, 3, S_IFREG | 0600U, 4, "new\n", true);
+	in_dir = 0;
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	pg.bsMCA[9].tag.seq = ADVFS_W32(seq);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_read(&dom, 3, &rec);
+	rec.u.inuse.seqNo = ADVFS_W16(seq);
+	rc |= advfs_tag_write(&dom, 3, &rec);
+	rc |= advfs_tag_relink(&dom, true);
+	rc |= add_names(&dom, &fresh, tags + 4, 1);
+	rc |= advfs_dom_read(&dom, 1, ROOT, page);
+	for (off = 0; advfs_dirent_decode(page, off, &de) == 1; off += de.size)
+		at = off + (uint32_t)ADVFS_DIR_ENTRY_TAG_OFF(de.namelen) + 4U;
+	v32 = ADVFS_W32(seq);
+	memcpy(page + at, &v32, 4);
+	rc |= advfs_dom_write(&dom, 1, ROOT, page);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp h.img h2.img") == 0);
+	CHECK(fsck("-p h.img") == 4);
+	CHECK(strstr(out, "\"part\" is tag 3, which does not lead to its "
+	    "file, but") != NULL);
+	CHECK(sh("cmp h.img h2.img") == 0);
+}
 
 /* The name of a file in the root directory has another sequence number */
 static int
@@ -4605,6 +4738,217 @@ other_seq(advfs_dom_t *dom, uint32_t num)
 	}
 	return advfs_dom_write(dom, 1, ROOT, page);
 }
+
+/*
+ * The tag of a file is lost, and the header of its attributes is damaged.  It
+ * gets the same tag again, as names in damaged directories can lead to that.
+ * And a part of file 3, while a directory has lost a name that can be its one:
+ * -y frees that, and nothing else is left to do.
+ * old: file 20 has an mcell that it does not use, and a name of an older file.
+ */
+static void
+test_own_tag(bool old)
+{
+	static const char *const names[] = { "dir", "old" };
+	static const uint32_t tags[] = { 21, 20 };
+	static const char *const inner[] = { "kept" };
+	static const uint32_t itags[] = { 20 };
+	uint8_t page[ADVFS_PGSZ];
+	advfs_mcell_rec_t *hdr;
+	advfs_fs_stat_t *st;
+	advfs_bmt_page_t pg;
+	advfs_dirent_t de;
+	advfs_xtra_xt_t *xx;
+	advfs_file_t f;
+	advfs_dom_t dom;
+	uint32_t i, off;
+	int rc;
+
+	printf("== a file gets its own tag again, and a lost part, %d\n",
+	    old);
+	CHECK(sh("cp clean.img o.img") == 0);
+	CHECK(open_dom(&dom, "o.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 20, S_IFREG | 0600U, 5, "kept\n", true);
+	rc |= add_file(&dom, 1, 21, S_IFDIR | 0755U, ADVFS_PGSZ, "", true);
+	rc |= add_file(&dom, 2, 25, S_IFREG | 0600U, 4, "own\n", false);
+	in_dir = 0;
+	rc |= add_names(&dom, names, tags, old ? 2 : 1);
+	rc |= other_seq(&dom, 20);
+	rc |= make_dir(&dom, 21, 21);
+	rc |= add_names_at(&dom, BLK + 21U, inner, itags, 1);
+
+	rc |= advfs_dom_read(&dom, 1, BLK + 21U, page);
+	for (i = 0, off = 0; i < 2U &&
+	    advfs_dirent_decode(page, off, &de) == 1; i++)
+		off += de.size;
+	memset(page + off, 0, 512);
+	rc |= advfs_dom_write(&dom, 1, BLK + 21U, page);
+
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	st = advfs_rec_find(&pg.bsMCA[2], ADVFS_BMTR_FS_STAT, sizeof(*st),
+	    NULL);
+	CHECK(st != NULL);
+	if (st == NULL)
+		return;
+	hdr = (advfs_mcell_rec_t *)st - 1;
+	hdr->type = 77;
+	memset(&pg.bsMCA[6], 0, sizeof(pg.bsMCA[6]));
+	pg.bsMCA[6].tag.num = ADVFS_W32(3);
+	pg.bsMCA[6].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+	pg.bsMCA[6].linkSegment = ADVFS_W32(1);
+	off = 0;
+	xx = rec_add(&pg.bsMCA[6], &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+	xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+	xx->xCnt = ADVFS_W16(2);
+	xx->bsXA[0].bfPage = ADVFS_W32(5);
+	xx->bsXA[0].vdBlk = ADVFS_W32(BLK + 40U);
+	xx->bsXA[1].bfPage = ADVFS_W32(6);
+	xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	if (old) {
+		pg.bsMCA[7] = pg.bsMCA[6];
+		pg.bsMCA[7].tag = pg.bsMCA[0].tag;
+	}
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-y o.img") == 1);
+	CHECK(strstr(out, "mcell 2.6 has a part of file 3, which can have a "
+	    "name") != NULL);
+	CHECK((strstr(out, "\"old\" is an older file with tag 20") != NULL) ==
+	    old);
+	CHECK(strstr(out, "but there are mcells of it") == NULL);
+	CHECK(fsck("--strict o.img") == 0);
+	CHECK(open_dom(&dom, "o.img") == ADVFS_E_OK);
+	CHECK(advfs_file_open(&dom, 25, &f) == ADVFS_E_OK);
+	advfs_file_close(&f);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(ADVFS_R32(pg.bsMCA[6].tag.num) == 0);
+	advfs_dom_close(&dom);
+	CHECK(sh("rm -rf s_o") == 0);
+	CHECK(fsck("-S s_o o.img") == 0);
+	CHECK(sh("cat s_o/lost+found/*25*") == 0);
+	CHECK(strcmp(out, "own\n") == 0);
+}
+
+/*
+ * The tag of a file is lost, and its first mcell has a damaged one.  Only the
+ * mcell with its last page still has the right one, so the file gets that.
+ */
+static void
+test_next_tag(void)
+{
+	static const char *const names[] = { "long" };
+	static const uint32_t tags[] = { 25 };
+	const uint32_t blk = BLK + 40U;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t off = 0;
+	int rc;
+
+	printf("== only the second mcell of a file has its tag\n");
+	CHECK(sh("cp clean.img z.img") == 0);
+	CHECK(open_dom(&dom, "z.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 25, S_IFREG | 0600U, ADVFS_PGSZ + 5U, "long",
+	    false);
+	in_dir = 0;
+	rc |= add_names(&dom, names, tags, 1);
+	memset(page, 0, sizeof(page));
+	memcpy(page, "last\n", 5);
+	rc |= advfs_dom_write(&dom, 1, blk, page);
+	rc |= advfs_sbm_modify(&dom, 1, blk, 1, true);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	memset(&pg.bsMCA[6], 0, sizeof(pg.bsMCA[6]));
+	pg.bsMCA[6].tag = pg.bsMCA[0].tag;
+	xx = rec_add(&pg.bsMCA[6], &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+	xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+	xx->xCnt = ADVFS_W16(2);
+	xx->bsXA[0].bfPage = ADVFS_W32(1);
+	xx->bsXA[0].vdBlk = ADVFS_W32(blk);
+	xx->bsXA[1].bfPage = ADVFS_W32(2);
+	xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->chainVdIndex = ADVFS_W32(1);
+	xr->chainMCId.page = PAGE;
+	xr->chainMCId.cell = 6;
+	pg.bsMCA[0].tag.num = ADVFS_W32(0x300019);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-p z.img") == 4);
+	CHECK(fsck("-y z.img") == 1);
+	CHECK(fsck("--strict z.img") == 0);
+	CHECK(sh("rm -rf s_z") == 0);
+	CHECK(fsck("-S s_z z.img") == 0);
+	CHECK(sh("tail -c 5 s_z/long") == 0);
+	CHECK(strcmp(out, "last\n") == 0);
+}
+
+/*
+ * The tag 20 leads to its file, of which the first mcell looks like a later one.
+ * So the only other mcell with this tag, that of file 21 with a damaged one, is
+ * where the file seems to start.  It is no copy, and both files have to stay.
+ */
+static void
+test_wrong_home(void)
+{
+	static const char *const names[] = { "first" };
+	static const uint32_t tags[] = { 20 };
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== the mcell of a file has the tag of another one\n");
+	CHECK(sh("cp clean.img y.img") == 0);
+	CHECK(open_dom(&dom, "y.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 20, S_IFREG | 0600U, 6, "first\n", true);
+	rc |= add_file(&dom, 1, 21, S_IFREG | 0600U, 7, "second\n", false);
+	in_dir = 0;
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	pg.bsMCA[0].linkSegment = ADVFS_W32(1);
+	pg.bsMCA[1].tag.num = ADVFS_W32(20);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-p y.img") == 4);
+	CHECK(fsck("-y y.img") == 1);
+	CHECK(fsck("--strict y.img") == 0);
+	CHECK(sh("rm -rf s_y") == 0);
+	CHECK(fsck("-S s_y y.img") == 0);
+	CHECK(sh("cat s_y/first s_y/lost+found/*") == 0);
+	CHECK(strcmp(out, "first\nsecond\n") == 0);
+}
+
+/*
+ * D_UNLINKED to D_MODE have the map of D_MAP, too.  In the first two the
+ * attributes are those of a deleted directory, and either its tag or its name
+ * in the root says that it is not.  D_PAGE has an empty page in place of the
+ * map.  From D_NOWHERE on the tag is gone, too: nothing names it and the map is
+ * that of D_MAP, or only the page has names, or the name
+ * in the root has another sequence number, or that was in a lost directory.
+ * D_OLD is a deleted directory, and D_OLD_PAGE one with its first page: damage
+ * can look the same, so -y keeps the file then, too.  In the last ones a map
+ * with one wrong field hides the page with the name.
+ */
+enum dirdamage { D_MAP, D_CUT, D_END, D_HOLE, D_RECORD, D_UNLINKED, D_UNTAGGED,
+	D_PAGE, D_ATTR, D_MODE, D_NOWHERE, D_NAMES, D_SEQ, D_PARENT,
+	D_OLD, D_OLD_PAGE, D_TERM, D_FIRST, D_ZERO };
 
 /* The same, but a repair of the directory leaves nothing that shows it.  Two
  * files have a damaged map: with the block of the file without a tag, and with
@@ -5404,6 +5748,12 @@ main(void)
 	test_older();
 	test_lost_tags();
 	test_lost_name();
+	test_named_cells(false);
+	test_named_cells(true);
+	test_own_tag(false);
+	test_own_tag(true);
+	test_next_tag();
+	test_wrong_home();
 	late_name(19, "-p g.img", false);
 	late_name(19, "-y g.img", false);
 	late_name(19, "-y g.img", true);
