@@ -59,7 +59,10 @@ def power(i, on):
 SIZE = {}
 
 def table(i, kind):
-    return f"0 {SIZE[i] << 11} " + (f"linear /dev/nullb{i} 0" if kind == "linear" else kind)
+    # Not the target "error": a flush that has no data succeeds there, and an fsync() after
+    # the cut would say that what is lost is safe
+    return f"0 {SIZE[i] << 11} " + (f"linear /dev/nullb{i} 0" if kind == "linear" else
+        f"flakey /dev/nullb{i} 0 0 3600 2 error_reads error_writes")
 
 def connect(i):
     power(i, 1)
@@ -72,7 +75,7 @@ def fail_all():
     """From here on nothing reaches the disks. What was not flushed is lost in off()."""
     for i in range(NVOL):       # volume 1 has the log, and goes first
         run("dmsetup", "suspend", "--noflush", "--nolockfs", f"d{i}")
-        run("dmsetup", "load", f"d{i}", "--table", table(i, "error"))
+        run("dmsetup", "load", f"d{i}", "--table", table(i, "fail"))
         run("dmsetup", "resume", f"d{i}")
 
 def off(i):
@@ -94,6 +97,11 @@ def cache_check():
             os.close(fd)
     # Closing it would flush
     fail_all()
+    try:
+        os.fsync(fd)
+        raise Bad("the test is wrong: fsync() of a disk succeeds after a cut")
+    except OSError:
+        pass
     os.close(fd)
     for i in range(NVOL):
         off(i)
@@ -605,7 +613,7 @@ def save(why):
     for i in range(NVOL):
         try:
             # After a cut, what is on the disk and not what was in the cache
-            if " error" in run("dmsetup", "table", f"d{i}", ok=(0, 1)):
+            if "flakey" in run("dmsetup", "table", f"d{i}", ok=(0, 1)):
                 off(i)
             connect(i)
         except (Bad, OSError) as e:
