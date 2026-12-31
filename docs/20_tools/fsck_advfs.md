@@ -1141,6 +1141,7 @@ with the log.  They are not problems:
 | `The last changes of <n> pages are taken from the log.` | The domain was unmounted, and its log had more than the disk. |
 | `The domain was not unmounted.  The last changes of <n> pages are taken from the log.` | As above, after a crash.  `<n>` can be 0. |
 | `The last write to the log is not complete, and is left out.  After a crash that is normal.` | The system stopped while it wrote to the log. |
+| `The last write to the log is not complete: <n> pages at the end of the log are left out.  ...` | Note.  The same, but newer pages are there behind one that is missing.  Up to 32 pages it goes on with `After a crash that is normal.`  That is the largest write of the driver of this project.  With more it says that the last changes can be missing: an old page in the middle of the log can be damage, too. |
 
 If no
 fileset is found, `-S` says `there is no fileset in the domain` and exits with

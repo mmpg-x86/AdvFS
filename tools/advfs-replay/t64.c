@@ -245,9 +245,14 @@ print_state(const struct show *s)
 		    "damaged or was never written\n");
 		return true;
 	}
-	if (r->torn)
+	if (r->torn && r->left == 0)
 		printf("log: the last write is not complete and is left "
 		    "out\n");
+	else if (r->torn)
+		printf("log: the last write is not complete, and %u pages at "
+		    "the end are left out%s\n", r->left,
+		    r->left <= ADVFS_T64_LOG_WRITE ? "" : ".  These are many "
+		    "for one write, so the last changes can be missing");
 	return false;
 }
 

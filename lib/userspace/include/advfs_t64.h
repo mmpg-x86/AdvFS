@@ -48,6 +48,10 @@ typedef struct advfs_t64_home {
 #define ADVFS_T64_PROP		"user.tru64."
 #define ADVFS_T64_ACL		ADVFS_T64_PROP "DEC_ACL"
 
+/* A crash can leave the pages of one write of the module in any order, and it
+ * has no more than these.  Of Tru64 this is not known. */
+#define ADVFS_T64_LOG_WRITE	32U
+
 /* What was found in the log */
 typedef struct advfs_t64_replay {
 	uint32_t	 records;	/* that the recovery starts with */
@@ -56,6 +60,8 @@ typedef struct advfs_t64_replay {
 	bool		 cut;		/* what is behind a damaged place
 					 * does not count */
 	bool		 torn;		/* the last write is not complete */
+	uint32_t	 left;		/* pages from its end to the newest one,
+					 * which are left out if torn */
 	bool		 none;		/* no page of it has a record */
 	bool		 junk;		/* but one of these was written */
 	uint32_t	 npages;	/* of the log */
