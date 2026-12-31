@@ -159,6 +159,9 @@ bug() {
 # Is the kernel report only that a processor of the guest stood still, in its serial console?
 # That happens when this computer has too much to do
 host_stall() { # folder of a test
+	# LTP mounts with an old option, which the kernel calls a WARNING
+	[ "$(grep -v 'mand mount option' "$1/kernel-bugs.txt" 2>/dev/null | wc -l)" = 0 ] &&
+	    [ -s "$1/kernel-bugs.txt" ] && return
 	[ -s "$1/kernel-bugs.txt" ] && ! grep -qv 'Call Trace:' "$1/kernel-bugs.txt" &&
 	    awk '/clocksource: Watchdog remote CPU|csd: (Detected|Re-sending)|rcu_preempt (detected stalls|kthread starved)/ { at = NR }
 		/Comm: / { serial = /Comm: pr\/ttyS|Comm: swapper/ }

@@ -27,7 +27,9 @@ CALLS = re.compile(
     r"statvfs|statx|symlink|sync|tee|truncate|umask|umount|unlink|utime|vmsplice|write)")
 
 # LTP formats with blocks of 4 KiB for these, and version 4 has only 8 KiB
-NOT_V4 = {"lstat03", "lstat03_64"}
+NOT_V4 = {"lstat03", "lstat03_64", "stat04", "stat04_64"}
+# It wants to hear of compression, which AdvFS does not have
+NOT_ADVFS = {"statx04"}
 
 def sh(*cmd):
     return subprocess.run(cmd, capture_output=True, text=True, errors="replace")
@@ -133,7 +135,7 @@ def test(name, fs, note=""):
         new(fs)
     return bad
 
-names = sorted(n for n in LIST if V5 or n not in NOT_V4)
+names = sorted(n for n in LIST if n not in NOT_ADVFS and (V5 or n not in NOT_V4))
 new("advfs")
 for name in names:
     res[name]["advfs"] = test(name, "advfs")
