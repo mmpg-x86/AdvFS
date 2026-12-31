@@ -78,11 +78,18 @@ replayed: replayed.c $(LIBS) \
 	    -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 \
 	    -o $@ $(filter %.c,$^)
 
+# What writes the log for the kernel module, for test-log-writer.py
+build/log-writer.so: ../../lib/advfs/advfs_t64_log.c build/done \
+    ../../lib/advfs/include/advfs_t64_log.h ../../include/advfs/ods_tru64.h
+	$(CC) -std=c99 -Wall -Wextra -O1 -g -shared -fPIC -I../../include \
+	    -I../../lib/advfs/include -o $@ $<
+
 # The generated volumes
-check: fixfdmn recover replayed
+check: fixfdmn recover replayed build/log-writer.so
 	$(MAKE) -C ../tru64-image images/done advfsdb_san mkfs_san
 	./check.sh $(IMAGES) ../tru64-image/advfsdb_san ../tru64-image/mkfs_san
 	python3 test-recover.py
+	python3 test-log-writer.py
 
 # make judge VOLUMES="1.img 2.img": all volumes of one domain
 judge: fixfdmn

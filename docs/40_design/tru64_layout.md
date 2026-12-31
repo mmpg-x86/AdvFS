@@ -53,11 +53,11 @@ the project's test runs.
 - HP's recovery code replays logs that the test generator wrote, and every byte
   is compared. This test is on main. It also compares what the replay of the
   tools sees.
-- HP's recovery code also replayed records that the writer in `lib/advfs` made,
-  for versions 3 and 4, also with pages missing or torn, and every byte was as
-  expected. That was a test by hand during review, with the library alone. It
-  is not on main yet as an automated test. On main the library's records have a
-  unit test, which reads them the way Tru64 does.
+- HP's recovery code also replays records that the writer in `lib/advfs` makes,
+  for versions 3 and 4, and every byte is compared. In some of them pages are
+  missing or torn, and then none of the record may be applied. The test is
+  [`test-log-writer.py`](../../tests/hp-tools/test-log-writer.py), a part of
+  `make check` in `tests/hp-tools`.
 - HP's recovery code accepted and replayed the logs that the module wrote on
   generated version 4 volumes. The test is
   [`tests/vm/tru64-write.sh`](../../tests/vm/tru64-write.sh), see
@@ -161,10 +161,9 @@ create or remove files, or change the owner or the group. All real Tru64 test
 volumes are refused for writing at the moment. The details are in the
 [roadmap](linux_production_roadmap.md#the-eleven-pieces-of-writing).
 
-**Known problem on main:** `t64_vol_write_pinned()` looks at a buffer without
-holding a reference, and the shrinker could free it at that moment. This can
-only happen with `tru64_write`, which is for tests only. It is the first thing
-to fix.
+During replay writeback, `t64_vol_write_pinned()` takes a reference under
+the XArray lock before testing the pin. The simulator checks that a failed
+write keeps the pin and that a successful retry allows reclamation.
 
 ### Safety conditions
 
