@@ -256,7 +256,7 @@ static bool advfs_uw_first(struct advfs_unwritten *uw, loff_t *from, loff_t *to)
  * blocks meanwhile, and with map_lock they stay those of the file. The page
  * keeps what it has.
  */
-int advfs_uw_fix(struct inode *inode, struct advfs_unwritten *uw,
+static int advfs_uw_clear(struct inode *inode, struct advfs_unwritten *uw,
     struct mutex *map_lock, advfs_uw_begin_t begin)
 {
 	loff_t pos, to;
@@ -289,6 +289,15 @@ int advfs_uw_fix(struct inode *inode, struct advfs_unwritten *uw,
 		cond_resched();
 	}
 	return 0;
+}
+
+int advfs_uw_fix(struct inode *inode, struct advfs_unwritten *uw,
+    struct mutex *map_lock, advfs_uw_begin_t begin)
+{
+	int err = advfs_uw_clear(inode, uw, map_lock, begin);
+
+	WRITE_ONCE(uw->err, err);
+	return err;
 }
 
 /* ------------------------------------------------------------------ */
@@ -372,6 +381,7 @@ void advfs_uw_init_inode(struct advfs_unwritten *uw)
 	INIT_LIST_HEAD(&uw->ioends);
 	INIT_WORK(&uw->work, advfs_uw_work);
 	uw->safe_size = 0;
+	uw->err = 0;
 }
 
 int advfs_uw_init(void)

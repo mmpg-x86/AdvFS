@@ -16,6 +16,8 @@ struct advfs_unwritten {
 	struct list_head	ranges;
 	struct list_head	ioends;		/* done, for work to look at */
 	struct work_struct	work;
+	/* Why they could not be cleared last time */
+	int			err;
 	/* Of a regular file: up to here the blocks have what was written to
 	 * them, or zeros. The size on disk is never more. It only changes with
 	 * the lock of the extent map, too. */
