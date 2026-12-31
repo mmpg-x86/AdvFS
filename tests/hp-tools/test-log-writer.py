@@ -96,6 +96,16 @@ class Writer:
         self.recs.append((addr, [p.raw for p in pgs[:n]], done))
         return len(self.recs) - 1
 
+    def recovered(self, end):
+        """What follows is written after a recovery that ended with this
+        record.  The newest page is that of the last one."""
+        addr, pgs, _ = self.recs[end]
+        page = (addr.page + len(pgs) - 1) % self.log.dom.log_pages
+        lib.advfs_t64_log_init(ctypes.byref(self.state),
+                               self.log.dom.log_pages,
+                               tag_of(self.log.dom.id), page, self.state.lsn,
+                               ctypes.byref(addr))
+
     def write(self, lost=None):
         """Write all pages.  lost has the blocks that do not reach the disk,
         by (record, page of it)."""
@@ -110,13 +120,14 @@ class Writer:
                             pg[b * BLK:(b + 1) * BLK]
         mm.flush()
 
-    def check(self, name, first, end):
-        """Of all records, the recovery has to replay these"""
+    def check(self, name, first, end, must=False):
+        """Of all records, the recovery has to replay these.  must: and
+        fsck_advfs -p has to write it."""
         want = bytearray(self.log.vol.mm)
         for _, _, done in self.recs[first:end]:
             for at, data in done:
                 want[at:at + len(data)] = data
-        self.log.check(name, 0, bytes(want))
+        self.log.check(name, 0, bytes(want), must=must)
 
     # Changes for rec()
 
@@ -233,6 +244,51 @@ def crashes(log):
         w.rec(w.large(), n)
         w.write({(n + 1, p): blocks for p, blocks in lost.items()})
         w.check('full log, ' + name, n, n + 1)
+
+    # Two records are on their way, and of both something is missing
+    for name, one, two in (
+            ('one lost, and the first page of the next', ALL, {0: ALL}),
+            ('one lost, and the next torn', ALL, {1: ALL[5:]}),
+            ('one torn, and the next torn', ALL[3:], {0: ALL[5:], 2: ALL})):
+        for full in 0, log.dom.log_pages + 40:
+            w = Writer(log)
+            n = a = w.rec([w.uid(1)])
+            for i in range(full):
+                n = w.rec([w.uid(1000 + i)], n)
+            w.rec([w.uid(3, True)], n)
+            w.rec(w.large(), n)
+            w.write({(n + 1, 0): one,
+                     **{(n + 2, p): blocks for p, blocks in two.items()}})
+            w.check(('full log, ' if full else 'new log, ') + name, n, n + 1)
+
+    # Two crashes: behind the record of the first recovery are pages that never
+    # counted.  The record of the second one goes over such a page, and is torn.
+    for full in 0, log.dom.log_pages + 40:
+        for cut in ALL[1:], ALL[5:], ALL[15:], ALL[:3]:
+            w = Writer(log)
+            n = w.rec([w.uid(1)])
+            for i in range(full):
+                n = w.rec([w.uid(1000 + i)], n)
+            w.rec(w.large(), n)
+            w.recovered(n)
+            w.rec([])
+            w.rec(w.large() + [w.uid(9, True)], n + 2)
+            w.recovered(n + 2)
+            w.rec([])
+            w.write({(n + 1, 0): ALL, (n + 3, 0): ALL, (n + 4, 0): cut})
+            w.check('%s log, the record of a second recovery torn, %d blocks'
+                    % ('full' if full else 'new', PGBLKS - len(cut)),
+                    n + 2, n + 2, True)
+
+    # The recovery starts at a record that is not complete
+    for before in 0, 1, 3:
+        w = Writer(log)
+        for i in range(before):
+            w.rec([w.uid(1 + i)])
+        w.rec(w.large())
+        w.write({(before, p): ALL for p in range(1, len(w.recs[before][1]))})
+        w.check('the first record not complete, %d before it' % before,
+                before, before)
 
     # The last record goes on at the first page of the log, and one before it
     # is not there.  Only the address of the start, which each page of the last

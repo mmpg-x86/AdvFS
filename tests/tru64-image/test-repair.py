@@ -50,7 +50,10 @@ class Volume:
         v = self.dom.vols[0]
         base = bytes(v.mm)
         self.want = bytearray(base)
-        bmt = rsvd_tag(1, M_BMT if version >= 4 else M_RBMT)
+        self.base = base
+        self.changes = []       # place, bytes, and where the two ids are
+        self.place = {}         # and for that its page, and where this is
+        self.bmt = bmt = rsvd_tag(1, M_BMT if version >= 4 else M_RBMT)
         for i in range(nrec):
             cell, at, _ = s.lookup('/f%d' % rng.randrange(FILES)).bf.find_rec(
                 255)
@@ -62,6 +65,8 @@ class Volume:
             self.want[start + off:start + off + 8] = data
             if big and off + 8 <= 7900:
                 off, data = 0, bytes(self.want[start:start + 7900])
+            self.changes.append((start + off, data, at + 12))
+            self.place[at + 12] = page, start
             self.dom.log_done([(SET_ROOT, bmt, page, [(off, data)])])
             if i < first:       # it is on the disk
                 v.mm[start + off:start + off + len(data)] = data
@@ -74,20 +79,40 @@ class Volume:
         with open(self.path, 'rb') as f:
             self.before = f.read()
 
-    def lose(self, back):
+    def lose(self, back, before=None, blocks=()):
         """The page of the log with this distance from the last one was never
-        written, so the last ones do not count"""
+        written, so the last ones do not count.  It still has what it had in the
+        volume before, or nothing.  Some blocks of it can be written."""
         lsn = [struct.unpack_from('<I', self.before, at)[0]
                for at in range(*self.log, PG)]
-        no = lsn.index(max(lsn)) - back
+        no = (lsn.index(max(lsn)) - back) % len(lsn)
         at = self.log[0] + no * PG
         page = self.before[at:at + PG]
         blank = bytearray(PG)
         blank[4:16] = page[4:16]
         struct.pack_into('<I', blank, 32, no + 1)
         blank[PG - 12:] = page[PG - 12:]
+        if before:
+            blank = bytearray(before.before[at:at + PG])
+        for b in blocks:
+            blank[b * BLK:(b + 1) * BLK] = page[b * BLK:(b + 1) * BLK]
         self.before = self.before[:at] + bytes(blank) + self.before[at + PG:]
-        self.name += ', %d pages behind a missing one' % back
+        self.name += ', %d pages behind %s one%s' % (
+            back, 'an incomplete' if blocks else 'a missing',
+            ' of a full log' if before else '')
+        self.lost = no
+
+    def part(self):
+        """The only record goes on in a page that was never written, so nothing
+        is to be done"""
+        at = self.log[0] + 32
+        words, more = struct.unpack_from('<I', self.before, at + 36)[0], 1 << 31
+        self.before = bytearray(self.before)
+        struct.pack_into('<I', self.before, at + 36, words + 500)
+        struct.pack_into('<I', self.before, at + 44, more)
+        self.before = bytes(self.before)
+        self.want = self.base
+        self.name += ', not complete'
 
     def rest(self, data):
         """All but the log and the state"""
@@ -222,7 +247,8 @@ def power_cuts(t, vol, rng, mode, most, rest=None):
             'copy of the volume' not in out:
         fail(what, 'exit status', rc, out)
         return 0
-    if [len(g) for g in groups[1:]] != [1, 1, 0] or not groups[0]:
+    if [len(g) for g in groups[1:]] != [1, 1, 0] or \
+            (not groups[0] and vol.want != vol.base):
         fail(what, 'the order of the writes is', [len(g) for g in groups])
     rest = rest or vol.rest(t.get())
     t.clean(what, rest, vol)
@@ -252,6 +278,26 @@ def logs(t, rng):
             vol = Volume(t.tmp, version, nrec, rng, big)
             vol.lose(back)
             n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 40)
+        # The page behind the end has blocks of one write, and then, after a
+        # crash while the new record is written, of two
+        for nrec, full in (100, False), (620, True):
+            seed = rng.random()
+            first = 500 if full else 0
+            vol = Volume(t.tmp, version, nrec, random.Random(seed), True, first)
+            before = Volume(t.tmp, version, nrec - 9, random.Random(seed), True,
+                            first) if full else None
+            vol.lose(4, before, rng.sample(range(16), rng.randrange(1, 16)))
+            n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 40)
+        # Another one behind that page is missing, or not complete, too
+        for blocks in (), (0, 1, 2, 5, 8):
+            vol = Volume(t.tmp, version, 60, rng, True)
+            vol.lose(4)
+            vol.lose(rng.randrange(1, 4), None, blocks)
+            n += power_cuts(t, vol, rng, '-p', 40)
+        vol = Volume(t.tmp, version, 1, rng)
+        vol.part()
+        n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 40,
+                        vol.rest(vol.want))
         vol = Volume(t.tmp, version, 30, rng)
         nfailed += failures(t, vol, rng.choice(('-p', '-y')),
                             vol.rest(vol.want))
@@ -356,6 +402,78 @@ def refused(t):
                 fail(case, mode, 'exit status', rc, out)
 
 
+def log_damage(t, rng, runs):
+    """One sector or one bit of the log is damaged, and some pages or all of
+    them are on the disk already.  None goes back to older contents without
+    a word.  A log has no checksums, so a bit in the changes themselves is not
+    found.  Pages do not say how new they are either, so if the damage hides most
+    of what a page lost, that is not found.  This is rare: 3 of 22,400 runs."""
+    count = {}
+    missed = []
+    for version in 3, 4:
+        for nrec, big, first in (100, False, 0), (1500, False, 0), \
+                (60, True, 0), (600, True, 500):
+            vol = Volume(t.tmp, version, nrec, rng, big, first)
+            seen = {}           # for each place of two ids: what it had when
+            for i, (_, _, ids) in enumerate(vol.changes):
+                seen.setdefault(ids, {vol.base[ids:ids + 8]: -1})
+            now = bytearray(vol.base)
+            for i, (off, data, ids) in enumerate(vol.changes):
+                now[off:off + len(data)] = data
+                seen[ids][bytes(now[ids:ids + 8])] = i
+            used = [p for p in range(*vol.log, PG)
+                    if vol.before[p:p + 4] != bytes(4)]
+            for _ in range(runs // 8):
+                data = bytearray(vol.before)
+                some = rng.random() < 0.3
+                upto = {}
+                for i, (off, new, _) in enumerate(vol.changes):
+                    page = off // PG
+                    if page not in upto:
+                        upto[page] = rng.randrange(first, nrec) \
+                            if some else nrec
+                    if i < upto[page]:
+                        data[off:off + len(new)] = new
+                at = rng.choice(used) + rng.randrange(PG // BLK) * BLK
+                kind = rng.choice(('zero', 'random', 'bit', 'word'))
+                if kind == 'zero':
+                    data[at:at + BLK] = bytes(BLK)
+                elif kind == 'random':
+                    data[at:at + BLK] = rng.randbytes(BLK)
+                else:
+                    bit = rng.randrange(32 if kind == 'word' else 8 * BLK)
+                    data[at + bit // 8] ^= 1 << bit % 8
+                mode = rng.choice(('-p', '-p', '-y'))
+                t.put(data)
+                rc, out, groups = t.run(mode, t.img)
+                new = t.get()
+                what = '%s, %s, %s in page %d, sector %d, %s in place' % (
+                    vol.name, mode, kind, (at - vol.log[0]) // PG,
+                    at % PG // BLK, 'some' if some else 'all')
+                back = [ids for ids, was in seen.items()
+                        if was.get(new[ids:ids + 8], nrec) <
+                        was[bytes(data[ids:ids + 8])]]
+                told = 'go back to older contents' in \
+                    out[:out.find('The log is written')]
+                if rc not in (0, 4, 8):
+                    fail(what, 'exit status', rc, out)
+                # The change can be in the damaged sector itself, or its record
+                # begins there.  Then nothing tells this from a crash.
+                lost = all(at - 8 <= vol.before.find(
+                    data[ids:ids + 8], *vol.log) < at + BLK + 200
+                    for ids in back) or big and at % PG == 0
+                if back and not lost and (mode == '-p' or not told):
+                    missed.append((what, len(back), 'older', out))
+                key = mode, rc, bool(back)
+                count[key] = count.get(key, 0) + 1
+    if len(missed) > 1 + runs // 1000:
+        for m in missed:
+            fail(*m)
+    print('damaged logs:', ', '.join('%s exit %d%s: %d' % (
+        mode, rc, ' older' if back else '', n)
+        for (mode, rc, back), n in sorted(count.items())))
+
+
 def damage(t, rng, runs):
     """Whatever is wrong: -n decides, and else nothing is written"""
     fixed = 0
@@ -411,6 +529,7 @@ def main(argv):
         refused(t)
         logs(t, rng)
         failed_reads(t, rng, min(runs, 200))
+        log_damage(t, rng, runs)
         damage(t, rng, runs)
     print('FAIL: %d' % nfail if nfail else 'PASS')
     return nfail != 0

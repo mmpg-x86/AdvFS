@@ -119,9 +119,10 @@ class Log:
         data[at:at + 4] = bytes(4)
         return data
 
-    def repaired(self, name, status, want):
+    def repaired(self, name, status, want, must):
         """fsck_advfs -p writes what HP's recovery does.  After that there is
-        nothing left for that one, and fixfdmn finds nothing."""
+        nothing left for that one, and fixfdmn finds nothing.  must: it may not
+        refuse the volume."""
         global nfail, nwrote
         copy = self.path[:-4] + '-repaired.img'
         with open(copy, 'wb') as f:
@@ -135,7 +136,7 @@ class Log:
         what = 'FAIL: fsck_advfs -p, version %d, %s:' % (self.version, name)
         if r.returncode != 0:
             # Some of the changes make no sense in a real volume
-            if r.returncode != 4 or got != bytes(self.vol.mm):
+            if must or r.returncode != 4 or got != bytes(self.vol.mm):
                 nfail += 1
                 print(what, 'exit status %d\n%s' % (r.returncode, out))
             return
@@ -153,11 +154,11 @@ class Log:
                 print(what, cmd[0], 'has more to do: exit status %d\n%s' % (
                     r.returncode, r.stdout.decode(errors='replace')))
 
-    def check(self, name, status, want, ours=None):
+    def check(self, name, status, want, ours=None, must=False):
         """ours: what our tools see if that is not the same"""
         global nfail
         self.ours(name, 4 if status == 1 else 0, ours or want)
-        self.repaired(name, status, want)
+        self.repaired(name, status, want, must)
         r = subprocess.run([os.path.join(HERE, 'recover'), self.path],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            timeout=300)
