@@ -794,6 +794,8 @@ doubtful_size(void)
 		{ 0, -4, LOW, 0, false, 5, 0, 0, 0, -40 },
 		{ 0, -20, LOW, 0, false, 0, -40, NOMAGIC, 0, -25 },
 		{ HUGE, 8, LOW, 0, false, 0, -40, NOMAGIC, LOW, 0 },
+		/* Two places agree, but one of them is damaged */
+		{ HUGE, 8, LOW, 0, false, 0, -113, NOMAGIC, 0, -113 },
 	};
 	const size_t mine = ADVFS_VOL_MEMBER_TBL_OFF;
 	char path[2][64], cmd[128];

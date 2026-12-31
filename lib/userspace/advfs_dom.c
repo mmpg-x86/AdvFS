@@ -1660,8 +1660,9 @@ files_end(advfs_dom_t *dom, advfs_volume_t *v, bool all)
  * repair can bring it up, and then it should not be another one.
  *
  * A size that ends before the blocks of files is wrong.  Then another place, or
- * only the device, tells.  If the size is not sure, a single extent is enough
- * for that, also one that the storage bitmap does not have.
+ * only the device, tells.  If less than two undamaged places agree and another
+ * one has a different size, a single extent is enough for that, also one that
+ * the storage bitmap does not have.
  * dom is NULL as long as the index of all volumes is not known.
  *
  * A volume that does not tell gets the index of its place in the command line
@@ -1679,6 +1680,7 @@ vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
 	advfs_vol_member_t vm;
 	struct size s[3] = { { 0, false }, { 0, false }, { 0, false } };
 	uint32_t avd = 0, mvd = 0, tvd, sbm, cnt, end = 0, votes, sure;
+	bool other;
 
 	v->vd = i + 1U;
 	v->pgs = v->dev_pgs;
@@ -1747,16 +1749,22 @@ vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
 	/* Two places, or one and the device, are sure enough.  A size that
 	 * neither the device nor the bitmap is made for is no other choice. */
 	v->size_doubt = false;
-	for (i = 0, votes = 0; i < 3U; i++) {
+	other = false;
+	for (i = 0, votes = 0, sure = 0; i < 3U; i++) {
 		votes += s[i].cnt == v->vd_blk_cnt;
+		sure += s[i].cnt == v->vd_blk_cnt && s[i].sure;
+		other |= s[i].cnt > MSFS_RESERVED_BLKS &&
+		    s[i].cnt != v->vd_blk_cnt;
 		v->size_doubt |= s[i].cnt > MSFS_RESERVED_BLKS &&
 		    s[i].cnt != v->vd_blk_cnt &&
 		    (sbm == 0 || size_score(v, s[i].cnt, sbm) != 0);
 	}
 	if (v->vd_blk_cnt == 0 || votes > 1U || v->vd_blk_cnt == v->dev_pgs)
 		v->size_doubt = false;
-	/* Then the bitmap can be wrong, too.  The device cuts off nothing. */
-	if (dom != NULL && v->size_doubt && v->vd_blk_cnt < v->dev_pgs &&
+	/* If a place has another one, and less than two undamaged ones agree,
+	 * the bitmap can be wrong, too.  The device cuts off nothing. */
+	if (dom != NULL && v->vd_blk_cnt != 0 && other && sure < 2U &&
+	    v->vd_blk_cnt < v->dev_pgs &&
 	    files_end(dom, v, true) > v->vd_blk_cnt) {
 		v->vd_blk_cnt = 0;
 		v->size_doubt = false;
