@@ -13,6 +13,7 @@ tools are tested.
 | Make a new volume | `mkfs_advfs` | [mkfs_advfs.md](mkfs_advfs.md) |
 | Make a new volume in the layout of Tru64 UNIX | `mkfs_advfs -T` | [mkfs_advfs.md](mkfs_advfs.md#volumes-in-the-layout-of-tru64-unix) |
 | Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
+| Check a volume made by Tru64 UNIX | `fsck_advfs -n` | [fsck_advfs.md](fsck_advfs.md#the-check) |
 | Copy files off a volume made by Tru64 UNIX | `fsck_advfs -S` | [fsck_advfs.md](fsck_advfs.md#volumes-of-tru64-unix) |
 | Copy the metadata of such a volume, to send it to others | `advfsdb metadump` | [advfsdb.md](advfsdb.md#volumes-made-by-tru64-unix) |
 | Move an old volume, also one of Tru64 UNIX, to a new one | `advfs-migrate` | [advfs-migrate.md](advfs-migrate.md) |
@@ -145,9 +146,10 @@ one of version 4.
 - The `Makefile.netbsd` builds have not been run.
 - Block devices have only been tested in VMs, as virtio disks.
 - Volumes made by Tru64 UNIX (on-disk versions 2 to 4) can only be read by
-  `fsck_advfs -S` and `advfs-migrate`, to copy their files out, and by
-  `advfsdb metadump`, to copy their metadata.  The other tools and modes,
-  `advfsdb <volume> salvage` too, refuse them.  Support is
+  `fsck_advfs -n`, to check them, by `fsck_advfs -S` and `advfs-migrate`, to
+  copy their files out, and by `advfsdb metadump`, to copy their metadata.
+  Nothing repairs them.  The other tools and modes, `advfsdb <volume> salvage`
+  too, refuse them.  Support is
   limited to
   [what was tested](../50_validation/tru64_images.md#what-was-tested), and no
   Tru64 system was available.
@@ -180,8 +182,10 @@ $ make tru64 SEED=5 RUNS=1
 
 This needs `python3`.  It makes 31 domains in the on-disk layout of Tru64
 UNIX in `tests/tru64-image/images/`, and compares what `fsck_advfs -S` copies
-out of them with their listings.  It also checks that `-n`, `-p` and `-y`
-refuse such a volume, and that `-S` does not change it.  Then it damages the
+out of them with their listings.  It also checks that `-p` and `-y` refuse
+such a volume, and that `-S` does not change it.  `test-check.py` checks that
+`-n` finds the images clean, apart from leaks in the quotas of those that were
+not unmounted, and that it names the damage that the test makes.  Then it damages the
 single-volume images at random and runs `-S` again.  `fsck_advfs` is built
 with the address and undefined behaviour sanitizers for this.  Then
 `test-migrate.py` does the like with `advfs-migrate`.  `SEED` is the

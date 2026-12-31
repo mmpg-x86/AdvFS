@@ -1,0 +1,290 @@
+diff --git a/src/bmt.c b/src/bmt.c
+index 12c0ea1..1ca86f2 100644
+--- a/src/bmt.c
++++ b/src/bmt.c
+@@ -33,8 +33,10 @@ int advfs_bmt_read_page(advfs_volume_t *vol, uint32_t page_num,
+ 
+     /* Validate the ODS version in the page header */
+     uint32_t version = ADV_BMT_PG_VERSION(*bmt_pg);
+-    if (version < ADVFS_FIRST_VALID_VERSION ||
+-        version > ADVFS_LAST_VALID_VERSION) {
++    /* 2 is fine too: a domain that was raised to 3 keeps it in all pages
++     * but the first, see check_BMT_pg() of the AdvFS source */
++    if (version != 2 && (version < ADVFS_FIRST_VALID_VERSION ||
++        version > ADVFS_LAST_VALID_VERSION)) {
+         advfs_err("bmt: page %u has invalid ODS version %u",
+                   page_num, version);
+         return -EILSEQ;
+diff --git a/src/dir.c b/src/dir.c
+index 9d56151..854ab15 100644
+--- a/src/dir.c
++++ b/src/dir.c
+@@ -284,6 +284,12 @@ int advfs_dir_has_undelete(advfs_volume_t *vol, advfs_domain_t *domain,
+     return 0;
+ }
+ 
++/* Where the full tag is in an entry: behind the name and its NULs. */
++static uint32_t full_tag_off(uint16_t name_count)
++{
++    return ADVFS_DIR_ENTRY_HDR_SZ + name_count + 4 - name_count % 4;
++}
++
+ /*
+  * Parse directory entries within one 512-byte block.
+  *
+@@ -345,11 +351,10 @@ static int walk_dir_block(const uint8_t *block, advfs_dir_entry_cb cb,
+                 uint16_t name_count = hdr.name_count;
+ 
+                 if (name_count > 0 && entry_size >= 20 &&
+-                    ADVFS_DIR_ENTRY_HDR_SZ + name_count +
+-                        sizeof(adv_bf_tag_t) <= entry_size) {
++                    full_tag_off(name_count) + sizeof(adv_bf_tag_t) <= entry_size) {
+                     adv_bf_tag_t trailing_tag;
+                     memcpy(&trailing_tag,
+-                           block + off + entry_size - sizeof(adv_bf_tag_t),
++                           block + off + full_tag_off(name_count),
+                            sizeof(adv_bf_tag_t));
+ 
+                     char name_buf[MAX_DIR_NAME + 1];
+@@ -381,12 +386,13 @@ static int walk_dir_block(const uint8_t *block, advfs_dir_entry_cb cb,
+              * Minimum valid entry: 8 + 4 + 8 = 20 bytes.
+              */
+             if (name_count > 0 && entry_size >= 20 &&
+-                ADVFS_DIR_ENTRY_HDR_SZ + name_count +
+-                    sizeof(adv_bf_tag_t) <= entry_size) {
++                full_tag_off(name_count) + sizeof(adv_bf_tag_t) <= entry_size) {
+                 /* Extract trailing tag (last 8 bytes of entry) */
+                 adv_bf_tag_t trailing_tag;
++                /* GETTAGP(): behind the name, not at the end of an
++                 * entry that is larger than it has to be */
+                 memcpy(&trailing_tag,
+-                       block + off + entry_size - sizeof(adv_bf_tag_t),
++                       block + off + full_tag_off(name_count),
+                        sizeof(adv_bf_tag_t));
+ 
+                 char name_buf[MAX_DIR_NAME + 1];
+diff --git a/src/extents.c b/src/extents.c
+index 0950c48..7b5fef0 100644
+--- a/src/extents.c
++++ b/src/extents.c
+@@ -51,7 +51,7 @@
+  * Each hop yields ~4-8 extent descriptors. With ADVFS_MAX_EXTENTS at
+  * 4096, 512 hops cover worst-case fragmentation while still catching
+  * genuine corruption loops. */
+-#define MAX_CHAIN_HOPS  512
++#define MAX_CHAIN_HOPS  ADVFS_MAX_EXTENTS
+ 
+ /* Maximum stripe columns we track (>= any sane stripe width). */
+ #define MAX_STRIPE_COLS  16
+@@ -570,7 +570,7 @@ int advfs_extents_stripe_interleave(const advfs_extent_t *raw,
+  * the volume named by the matched extent's vd_index; otherwise to
+  * the caller-supplied single volume.
+  *
+- * perm_hole_out (optional): when non-NULL, a permanent hole (PERM_HOLE)
++ * perm_hole_out (optional): when non-NULL, a page that is not in the map
+  * page is reported through *perm_hole_out = 1 and the buffer is
+  * zero-filled WITHOUT a warning -- the caller is expected to supply the
+  * real data via clone fallback. When NULL, a permanent hole keeps the
+@@ -635,43 +635,29 @@ static int read_data_core(advfs_volume_t *legacy_vol,
+     }
+ 
+     /*
+-     * Permanent hole: this page belongs to a clone fileset and was
+-     * never copy-on-write'd -- the real data lives in the ORIGINAL
+-     * fileset's extent map. The page is always zero-filled here; a
+-     * caller that passed perm_hole_out is told about the hole so it can
+-     * overlay the original fileset's data (clone fallback). Callers
+-     * that pass NULL get the legacy warn-and-zero-fill behavior.
+-     *
+-     * Two on-disk encodings mean "clone hole, read from original":
+-     *   - ADVFS_PERM_HOLE (-2): ODS V4 permanent-hole marker.
+-     *   - vd_blk == 0: ODS V3 clone stub. A copy-on-write file/dir that
+-     *     was never modified in the clone carries a stub BSR_XTNTS
+-     *     (x_cnt == 0xFFFF, no BSR_SHADOW_XTNTS) whose sole descriptor
+-     *     maps to disk block 0. Block 0 is the volume's reserved boot
+-     *     area and is never valid bitfile data, so a data extent that
+-     *     resolves to block 0 is unambiguously a clone stub, not real
+-     *     storage. Treat it exactly like a permanent hole.
++     * A page without storage. In a clone there are two kinds, see
++     * imm_get_xtnt_desc() and page_is_mapped() of the AdvFS source:
++     *   - ADVFS_PERM_HOLE (-2): the original had a hole here when the
++     *     clone was made and got storage later. The clone has zeros.
++     *   - ADVFS_XTNT_TERM (-1), or the end of the map: the page was
++     *     not copied, because it has not changed. It is read from the
++     *     original.
++     * vd_blk == 0 is the stub of a clone in ODS V3 (x_cnt == 0xFFFF).
++     * Block 0 is never file data, so this is also "not copied".
+      */
+-    if (extents[found].vd_blk == ADVFS_PERM_HOLE ||
++    if (extents[found].vd_blk == ADVFS_PERM_HOLE) {
++        memset(buf, 0, ADVFS_PGSZ);
++        return 0;
++    }
++    if (extents[found].vd_blk == ADVFS_XTNT_TERM ||
+         extents[found].vd_blk == 0) {
+         memset(buf, 0, ADVFS_PGSZ);
+         if (perm_hole_out) {
+             *perm_hole_out = 1;
+-        } else {
+-            advfs_warn("extents: page %u is a clone permanent hole -- "
+-                       "clone fallback not available, zero-filling",
+-                       page_num);
+         }
+         return 0;
+     }
+ 
+-    /* Sparse hole: the page is allocated no storage -- read as zeros */
+-    if (extents[found].vd_blk == ADVFS_XTNT_TERM) {
+-        advfs_dbg("extents: page %u is in a hole, zero-filling", page_num);
+-        memset(buf, 0, ADVFS_PGSZ);
+-        return 0;
+-    }
+-
+     /* Pick the volume holding this extent's blocks. */
+     advfs_volume_t *vol = legacy_vol;
+     if (domain) {
+diff --git a/src/filedata.c b/src/filedata.c
+index cfca057..ba146ae 100644
+--- a/src/filedata.c
++++ b/src/filedata.c
+@@ -457,11 +457,10 @@ static int copy_bitfile_bytes(advfs_domain_t *domain,
+             int perm_hole = 0;
+             err = advfs_extents_read_data_dom_ex(domain, extents, num_extents,
+                                                  pg, page_buf, &perm_hole);
+-            if (err == -ENOENT) {
+-                memset(page_buf, 0, ADVFS_PGSZ);
+-            } else if (err) {
++            if (err && err != -ENOENT) {
+                 return err;
+-            } else if (perm_hole) {
++            }
++            if (err || perm_hole) {
+                 err = clone_fallback_read_page(fb, pg, page_buf);
+                 if (err) {
+                     return err;
+@@ -708,11 +707,13 @@ static int filedata_read_impl(advfs_volume_t *vol, advfs_domain_t *domain,
+      * and the sub-page tail may instead live in a frag. Copy only up
+      * to the file size -- the frag overlay below supplies the tail.
+      */
+-    if (err == 0 && num_extents > 0) {
++    int is_clone = clone && clone->is_clone && clone->orig_set_tag.num != 0;
++    if (err == 0 && (num_extents > 0 || is_clone)) {
+         uint64_t mapped_len =
+             (uint64_t)advfs_extents_page_count(extents, num_extents) *
+             ADVFS_PGSZ;
+-        if (mapped_len > size) {
++        /* The map of a clone ends before pages that were not copied */
++        if (is_clone || mapped_len > size) {
+             mapped_len = size;  /* Step f: truncate the overshoot */
+         }
+ 
+@@ -725,7 +726,7 @@ static int filedata_read_impl(advfs_volume_t *vol, advfs_domain_t *domain,
+          */
+         clone_fallback_t fb;
+         clone_fallback_t *fbp = NULL;
+-        if (clone && clone->is_clone && clone->orig_set_tag.num != 0) {
++        if (is_clone) {
+             memset(&fb, 0, sizeof(fb));
+             fb.vol = vol;
+             fb.domain = domain;
+diff --git a/src/filedata.h b/src/filedata.h
+index 92c9824..f31ca5f 100644
+--- a/src/filedata.h
++++ b/src/filedata.h
+@@ -37,9 +37,9 @@
+ typedef struct {
+     adv_bf_tag_t st_ino;            /* file tag */
+     uint32_t     st_mode;           /* file type + permission bits */
+-    uint32_t     st_dev;
+     uint32_t     st_uid;
+     uint32_t     st_gid;
++    uint32_t     st_rdev;           /* 12 bits major, 20 bits minor */
+     uint64_t     st_size;           /* file size in bytes */
+     int32_t      st_atime_sec;
+     int32_t      st_uatime;
+diff --git a/src/fuse_ops.c b/src/fuse_ops.c
+index 84ddabf..5a54e66 100644
+--- a/src/fuse_ops.c
++++ b/src/fuse_ops.c
+@@ -31,6 +31,7 @@
+ #include <string.h>
+ #include <sys/stat.h>
+ #include <sys/statvfs.h>
++#include <sys/sysmacros.h>
+ 
+ #include "dir.h"
+ #include "filedata.h"
+@@ -71,6 +72,20 @@ void advfs_fuse_ctx_drop_cache(advfs_fuse_ctx_t *ctx)
+  * Path resolution
+  * ---------------------------------------------------------------- */
+ 
++/* Read a directory. The pages of a clone can be in the original fileset. */
++static int fuse_dir_read(advfs_fuse_ctx_t *ctx, adv_bf_tag_t dir_tag,
++                         advfs_dir_entry_cb cb, void *user_data)
++{
++    advfs_clone_ctx_t clone = {
++        .is_clone = ctx->is_clone,
++        .orig_set_tag = ctx->orig_set_tag,
++    };
++
++    return advfs_dir_read_clone(ctx->vol, ctx->domain, ctx->fs_tag_extents,
++                                ctx->fs_tag_num_extents, ctx->fs_tag,
++                                dir_tag, cb, &clone, user_data);
++}
++
+ /* Directory-entry lookup state for resolve_component(). */
+ typedef struct {
+     const char  *name;   /* component we are searching for */
+@@ -97,9 +112,7 @@ static int resolve_component(advfs_fuse_ctx_t *ctx, adv_bf_tag_t dir_tag,
+ {
+     lookup_state_t ls = { .name = name, .found = 0 };
+ 
+-    int err = advfs_dir_read(ctx->vol, ctx->domain, ctx->fs_tag_extents,
+-                             ctx->fs_tag_num_extents, ctx->fs_tag,
+-                             dir_tag, lookup_cb, &ls);
++    int err = fuse_dir_read(ctx, dir_tag, lookup_cb, &ls);
+     if (err) {
+         return err;
+     }
+@@ -196,15 +209,16 @@ static void fill_stat(const adv_fs_stat_t *fst, struct stat *st)
+     st->st_nlink = fst->st_nlink ? fst->st_nlink : 1;
+     st->st_uid = fst->st_uid;
+     st->st_gid = fst->st_gid;
++    st->st_rdev = makedev(fst->st_rdev >> 20, fst->st_rdev & 0xfffff);
+     st->st_size = (off_t)fst->st_size;
+     st->st_blksize = ADVFS_PGSZ;
+     st->st_blocks = (blkcnt_t)((fst->st_size + 511) / 512);
+     st->st_atim.tv_sec = fst->st_atime_sec;
+-    st->st_atim.tv_nsec = (long)fst->st_uatime * 1000;
++    st->st_atim.tv_nsec = (long)fst->st_uatime;
+     st->st_mtim.tv_sec = fst->st_mtime_sec;
+-    st->st_mtim.tv_nsec = (long)fst->st_umtime * 1000;
++    st->st_mtim.tv_nsec = (long)fst->st_umtime;
+     st->st_ctim.tv_sec = fst->st_ctime_sec;
+-    st->st_ctim.tv_nsec = (long)fst->st_uctime * 1000;
++    st->st_ctim.tv_nsec = (long)fst->st_uctime;
+ }
+ 
+ /* advfs_dir_read callback for probe_is_dir(): stop at first entry. */
+@@ -220,9 +234,7 @@ static int probe_cb(const char *name, adv_bf_tag_t tag, void *user_data)
+ static int probe_is_dir(advfs_fuse_ctx_t *ctx, adv_bf_tag_t tag)
+ {
+     int has_entry = 0;
+-    int err = advfs_dir_read(ctx->vol, ctx->domain, ctx->fs_tag_extents,
+-                             ctx->fs_tag_num_extents, ctx->fs_tag,
+-                             tag, probe_cb, &has_entry);
++    int err = fuse_dir_read(ctx, tag, probe_cb, &has_entry);
+     return err == 0 && has_entry;
+ }
+ 
+@@ -345,9 +357,7 @@ static int advfs_op_readdir(const char *path, void *buf,
+ 
+     readdir_state_t rs = { .buf = buf, .filler = filler };
+ 
+-    err = advfs_dir_read(ctx->vol, ctx->domain, ctx->fs_tag_extents,
+-                         ctx->fs_tag_num_extents, ctx->fs_tag,
+-                         tag, readdir_cb, &rs);
++    err = fuse_dir_read(ctx, tag, readdir_cb, &rs);
+     if (err) {
+         return err;
+     }
