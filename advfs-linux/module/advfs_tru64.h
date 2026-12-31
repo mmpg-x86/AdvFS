@@ -522,6 +522,9 @@ struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags);
 int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
     struct kstat *stat, u32 mask, unsigned int flags);
+
+/* advfs_tru64_attr.c */
+extern const struct xattr_handler * const t64_xattr_handlers[];
 ssize_t t64_listxattr(struct dentry *dentry, char *buffer, size_t size);
 
 /* advfs_tru64_space.c */
