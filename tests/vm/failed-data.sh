@@ -406,8 +406,8 @@ def test(how, tail):
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'old size', 'held', 'held, then good',
             'synced direct', 'moved', 'late', 'still broken', 'read-only', 'metadata'):
-    if TRU64 and how in ('direct', 'synced direct', 'moved'):
-        continue             # not there yet
+    if TRU64 and how == 'moved':
+        continue             # they have no way to do that
     if not TRU64 and how == 'metadata':
         continue             # our own volumes still have that error
     for tail in False, True:

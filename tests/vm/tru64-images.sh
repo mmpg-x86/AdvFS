@@ -11,6 +11,7 @@
 # CASE.SET.xattr has the property lists: "path: name=0x<value>"
 # CASE.SET.norecovery.list is what is there without a replay of the log, and
 # CASE.SET.list what is there with it.
+# Files that can be read with O_DIRECT have to have the same contents then.
 set -u
 M=/mnt/test bad=0 n=0
 # With "user." in front these names are too long for Linux
@@ -18,8 +19,24 @@ long='^[^:]*: [^=]{251,}='
 umount $M 2>/dev/null
 ls /images/*.list > /dev/null || exit 77
 cat > /tmp/list.py <<'P'
-import hashlib, os, stat, sys
+import hashlib, mmap, os, stat, sys
 top = sys.argv[1]
+def direct(path):
+    """The md5 of what is read without the page cache"""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    except OSError:
+        return None                     # not for this file
+    h = hashlib.md5()
+    buf = mmap.mmap(-1, 1 << 17)
+    at = 0
+    while n := os.preadv(fd, [buf], at):
+        h.update(buf[:n])
+        at += n
+        if at % 512:
+            break
+    os.close(fd)
+    return h.hexdigest()
 def line(path):
     st = os.lstat(path)
     kind = {stat.S_IFREG: "f", stat.S_IFDIR: "d", stat.S_IFLNK: "l", stat.S_IFCHR: "c",
@@ -34,6 +51,8 @@ def line(path):
                     break
                 h.update(b)
         md5 = h.hexdigest()
+        if direct(path) not in (None, md5):
+            md5 = "something else with O_DIRECT"
     elif kind == "l":
         extra = os.readlink(path)
     elif kind in "cb":
