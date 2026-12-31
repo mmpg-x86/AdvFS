@@ -376,6 +376,8 @@ struct t64_vol {
 /* What the replay knows about the log */
 struct t64_log_end {
 	u32 page;			/* the last one in use */
+	u32 first;			/* the recovery starts there */
+	u32 newest;			/* behind page if some are missing */
 	u32 lsn;			/* the largest one, 0: the log is empty */
 	advfs_log_rec_addr_t last;	/* the last record */
 	u32 incomplete;			/* transactions without an end */

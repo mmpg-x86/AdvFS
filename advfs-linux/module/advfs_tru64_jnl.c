@@ -732,6 +732,10 @@ static bool t64_jnl_alloc(struct t64_jnl *j)
  * places, then a new record says that the ones before it are not needed any
  * more. Until that is durable, the same replay can be done again. @end is what
  * t64_replay() has found.
+ *
+ * After a crash the log can have newer pages behind its end, with a missing one in
+ * between. The record goes behind them. In front of them it would look like damage
+ * if only a part of it gets to the disk, and not like the end of the log.
  */
 int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end)
 {
@@ -765,7 +769,13 @@ int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end)
 		goto fail;
 	err = -EUCLEAN;
 	if (j->map.pages < T64_LOG_MIN_PAGES ||
-	    j->map.pages > T64_LOG_MAX_PAGES || end->page >= j->map.pages)
+	    j->map.pages > T64_LOG_MAX_PAGES || end->page >= j->map.pages ||
+	    end->newest >= j->map.pages)
+		goto fail;
+	/* The replay still needs all from the first page to the last one */
+	if (end->lsn && (end->newest + 1 + j->map.pages - end->first) %
+	    j->map.pages <= (end->page + j->map.pages - end->first) %
+	    j->map.pages)
 		goto fail;
 	for (i = 0; i < j->map.pages; i++) {
 		if (!t64_map_lookup(&j->map, i, &vd, &blk, &count, &perm) ||
@@ -773,7 +783,7 @@ int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end)
 			goto fail;
 	}
 	memcpy(&dmn, ts->domain_id, sizeof(dmn));
-	advfs_t64_log_init(&j->log, j->map.pages, &dmn, end->page, end->lsn,
+	advfs_t64_log_init(&j->log, j->map.pages, &dmn, end->newest, end->lsn,
 	    &end->last);
 	j->max_rec = min(MAX_REC, j->log.pages / 8);
 	j->pos = 1;

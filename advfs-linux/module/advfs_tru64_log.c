@@ -313,6 +313,7 @@ static int t64_log_check_range(struct t64_log *log)
 		lsn = l;
 	}
 	page = (log->end + log->pages - n + 1) % log->pages;
+	log->found->first = page;
 	rh = t64_log_hdr(&log->pg[page], off);
 	return rh && ADVFS_R32(rh->lsn.num) == first_lsn ? 0 : -EUCLEAN;
 }
@@ -363,7 +364,7 @@ static int t64_log_find_end(struct t64_log *log)
 			return -EUCLEAN;
 		return -ENODATA;
 	}
-	newest = log->end;
+	log->found->newest = newest = log->end;
 	i = (newest + 1) % log->pages;
 	log->doubt = log->clean && !log->state[i] && !t64_log_blank(log, i);
 	/* The start of the recovery can be another one for another end */
