@@ -2609,15 +2609,22 @@ advfs_t64_log_show(advfs_dom_t *dom, FILE *out, const char *pre,
 	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
 		rc = vol_maps(&t, &dom->vol[i]);
 	if (rc == ADVFS_E_OK) {
-		ids_compare(&t);
-		(void)setdir_find(&t, &t.setdir, &rc);	/* for the messages */
-	}
-	if (rc == ADVFS_E_OK) {
 		res->version = t.version;
 		log_state(&t, &res->crash, &res->need);
 		rc = advfs_t64_replay(&t, watch, res);
 		if (res->why != NULL)
 			rc = ADVFS_E_OK;
+	}
+	/* These are only for their messages.  They need what is in the log, if
+	 * a recovery takes it, as in log_apply(). */
+	if (rc == ADVFS_E_OK && (!res->need || (!res->crash &&
+	    (res->cut || res->torn))))
+		advfs_t64_replay_free(&t);
+	for (i = 0; i < dom->nvol && rc == ADVFS_E_OK; i++)
+		rc = vol_maps(&t, &dom->vol[i]);
+	if (rc == ADVFS_E_OK) {
+		ids_compare(&t);
+		(void)setdir_find(&t, &t.setdir, &rc);
 	}
 	res->nbad = t.nbad;
 	if (rc == ADVFS_E_NOMEM)

@@ -166,6 +166,33 @@ def changes(t, version):
     d.close()
 
 
+def fewer_volumes(t, version):
+    """The number of volumes is only right in the log, after a crash"""
+    d = domain(t, version)
+    v = d.vols[0]
+    first = len(d.log_recs)
+    page = 32 * BLK                     # the first one of the RBMT
+    at = v.mm.find(struct.pack('<I2H', 0o744, 1, 0), page, page + PG) + 4
+    if at < page:
+        sys.exit('no number of volumes')
+    v.mm[at:at + 2] = struct.pack('<H', 2)
+    d.log_done([(SET_ROOT, rsvd_tag(1, M_RBMT), 0,
+                 [(at - page, struct.pack('<H', 1))])])
+    d.write_log(first)
+    out = t.want([v.path], 'verify', 0, '^verify: OK', '1 pages are not')
+    if 'has 2 volumes' in out:
+        fail('version', version, 'the log was not used', out)
+    # The other way round it is the log that says so
+    v.mm[at:at + 2] = struct.pack('<H', 1)
+    d.log_recs[-1:] = []
+    d.log_done([(SET_ROOT, rsvd_tag(1, M_RBMT), 0,
+                 [(at - page, struct.pack('<H', 2))])])
+    d.write_log(first)
+    t.want([v.path], 'verify', 1, 'has 2 volumes, but only 1',
+           '^verify: FAIL')
+    d.close()
+
+
 def random_damage(t, seed, runs):
     rnd = random.Random(seed)
     good = []
@@ -222,6 +249,8 @@ def main(argv):
         healthy(t)
         changes(t, 3)
         changes(t, 4)
+        fewer_volumes(t, 3)
+        fewer_volumes(t, 4)
         random_damage(t, seed, runs)
     finally:
         shutil.rmtree(t.tmp)
