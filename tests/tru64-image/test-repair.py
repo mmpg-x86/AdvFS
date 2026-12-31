@@ -3,7 +3,8 @@
 #
 # fsck_advfs -p and -y must write the log of a volume made by Tru64 UNIX to the
 # places of its pages, and nothing else.  Wherever the power fails, the next run
-# must come to the same result.  With any damage they must write nothing.
+# must come to the same result, also if a write or a flush has failed before.
+# With any damage they must write nothing.
 """Usage: test-repair.py fsck_trace image-directory [seed [runs]]"""
 
 import glob
@@ -73,6 +74,21 @@ class Volume:
         with open(self.path, 'rb') as f:
             self.before = f.read()
 
+    def lose(self, back):
+        """The page of the log with this distance from the last one was never
+        written, so the last ones do not count"""
+        lsn = [struct.unpack_from('<I', self.before, at)[0]
+               for at in range(*self.log, PG)]
+        no = lsn.index(max(lsn)) - back
+        at = self.log[0] + no * PG
+        page = self.before[at:at + PG]
+        blank = bytearray(PG)
+        blank[4:16] = page[4:16]
+        struct.pack_into('<I', blank, 32, no + 1)
+        blank[PG - 12:] = page[PG - 12:]
+        self.before = self.before[:at] + bytes(blank) + self.before[at + PG:]
+        self.name += ', %d pages behind a missing one' % back
+
     def rest(self, data):
         """All but the log and the state"""
         data = bytearray(data)
@@ -100,14 +116,17 @@ class Test:
         with open(self.trace, 'rb') as f:
             data = f.read()
         groups, at = [[]], 0
+        self.forgot = False
         while at < len(data):
             off, n = struct.unpack_from('<2Q', data, at)
             at += 16
             if n:
                 groups[-1].append((off, data[at:at + n]))
                 at += n
-            else:
+            elif off == 0:
                 groups.append([])
+            elif off == 2:
+                self.forgot = True
         return r.returncode, r.stdout.decode(errors='replace'), groups
 
     def put(self, data):
@@ -155,8 +174,47 @@ def states(groups, rng, most):
     return out if len(out) <= most else rng.sample(out, most)
 
 
-def power_cuts(t, vol, rng, mode, most):
-    rest = vol.rest(vol.want)
+def patched(data, writes):
+    data = bytearray(data)
+    for off, d in writes:
+        data[off:off + len(d)] = d
+    return data
+
+
+def failures(t, vol, mode, rest):
+    """Each write and each flush fails once, and then the program runs again"""
+    n = 0
+    for var, what in ('FAIL_WRITE', 'write'), ('FAIL_FLUSH', 'flush'):
+        for i in range(1, 10000):
+            t.put(vol.before)
+            rc, out, groups = t.run(mode, t.img, **{var: str(i)})
+            name = '%s, %s, %s %d fails' % (vol.name, mode, what, i)
+            if '%s %d fails' % (what, i) not in out:
+                break
+            n += 1
+            if rc != 8 or 'run fsck again' not in out:
+                fail(name, 'exit status', rc, out)
+            if what == 'flush' and not t.forgot:
+                fail(name, 'the pages in memory are still there')
+            # What is in memory, and what the disk has for sure
+            memory = t.get()
+            disk = patched(vol.before, [w for g in groups[:-1] for w in g])
+            if memory != patched(disk, groups[-1]):
+                fail(name, 'not all writes are known')
+            for seen in memory, disk:
+                t.put(seen)
+                rc, out, groups = t.run(mode, t.img)
+                if rc != 0:
+                    fail(name, 'then exit status', rc, out)
+                t.put(patched(disk, [w for g in groups for w in g]))
+                rc, out, _ = t.run(mode, t.img)
+                if rc != 0:
+                    fail(name, 'then on the disk: exit status', rc, out)
+                t.clean(name, rest, vol)
+    return n
+
+
+def power_cuts(t, vol, rng, mode, most, rest=None):
     t.put(vol.before)
     rc, out, groups = t.run(mode, t.img)
     what = vol.name + ', ' + mode
@@ -166,13 +224,11 @@ def power_cuts(t, vol, rng, mode, most):
         return 0
     if [len(g) for g in groups[1:]] != [1, 1, 0] or not groups[0]:
         fail(what, 'the order of the writes is', [len(g) for g in groups])
+    rest = rest or vol.rest(t.get())
     t.clean(what, rest, vol)
     cuts = states(groups, rng, most)
     for i, writes in enumerate(cuts):
-        data = bytearray(vol.before)
-        for off, d in writes:
-            data[off:off + len(d)] = d
-        t.put(data)
+        t.put(patched(vol.before, writes))
         rc, out, _ = t.run('-n', t.img)
         if rc != 0:
             fail(what, 'power cut', i, 'exit status of -n', rc, out)
@@ -184,13 +240,22 @@ def power_cuts(t, vol, rng, mode, most):
 
 
 def logs(t, rng):
-    n = 0
+    n = nfailed = 0
     for version in 3, 4:
         for nrec, big, first in ((1, False, 0), (400, False, 0),
                                  (400, False, 250), (600, True, 500)):
             vol = Volume(t.tmp, version, nrec, rng, big, first)
-            n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 12)
-    print('%d power cuts' % n)
+            n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 12,
+                            vol.rest(vol.want))
+        for nrec, big, back in (300, False, 1), (1500, False, 3), \
+                (120, True, 25):
+            vol = Volume(t.tmp, version, nrec, rng, big)
+            vol.lose(back)
+            n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 40)
+        vol = Volume(t.tmp, version, 30, rng)
+        nfailed += failures(t, vol, rng.choice(('-p', '-y')),
+                            vol.rest(vol.want))
+    print('%d power cuts, %d failed writes and flushes' % (n, nfailed))
 
 
 def failed_reads(t, rng, count):

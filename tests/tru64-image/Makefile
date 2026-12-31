@@ -28,7 +28,7 @@ fsck_san: ../../tools/fsck/main.c $(LIBS) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
 fsck_trace: ../../tools/fsck/main.c trace_writes.c $(LIBS) $(HDRS)
-	$(CC) $(CFLAGS) -Wl,--wrap=pread64,--wrap=pwrite64,--wrap=fsync -o $@ $(filter %.c,$^)
+	$(CC) $(CFLAGS) -Wl,--wrap=pread64,--wrap=pwrite64,--wrap=fsync,--wrap=posix_fadvise64 -o $@ $(filter %.c,$^)
 
 migrate_san: ../../tools/advfs-migrate/main.c $(LIBS) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)

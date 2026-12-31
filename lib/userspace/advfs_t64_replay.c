@@ -591,10 +591,48 @@ page_look(const struct log *log, const advfs_log_pg_t *pg, uint8_t state)
 }
 
 /*
+ * Whether only some blocks of a page were written, and the others still have
+ * what was there before, or nothing.  All that was written has an LSN behind
+ * last.  The first record after a recovery has one that is far behind the newest
+ * page, see advfs_t64_log_init().
+ */
+static bool
+half_written(const struct log *log, const advfs_log_pg_t *pg, uint32_t last)
+{
+	const uint32_t most = advfs_t64_lsn_add(log->res->lsn, log->pages *
+	    PAGE_LSNS);
+	uint32_t i, l, new = 0, old = 0;
+	bool any_old = false;
+
+	for (i = 0; i < ADVFS_PGSZ_IN_BLKS; i++) {
+		if (i == 0)
+			l = ADVFS_R32(pg->hdr.thisPageLSN.num);
+		else
+			memcpy(&l, (const uint8_t *)pg + i * ADVFS_BS_BLKSIZE,
+			    sizeof(l));
+		if (i > 0)
+			l = ADVFS_R32(l) & ~1U;
+		if (l != 0 && advfs_t64_lsn_gt(l, last)) {
+			if ((new != 0 && l != new) ||
+			    advfs_t64_lsn_gt(l, most))
+				return false;
+			new = l;
+		} else {
+			if (any_old && l != old)
+				return false;
+			any_old = true;
+			old = l;
+		}
+	}
+	return new != 0;
+}
+
+/*
  * Whether the pages that are missing between the end and the newest page still
- * have what was there before.  They are written together, so after a crash some
- * can be on the disk without those in front of them.  Many of them are no single
- * write, and a page that has something else was damaged.
+ * have what was there before, at least in a part of their blocks.  They are
+ * written together, so after a crash some can be on the disk without those in
+ * front of them.  Many of them are no single write, and a page that has
+ * something else was damaged.
  */
 static bool
 never_written(const struct log *log, uint32_t newest)
@@ -612,7 +650,8 @@ never_written(const struct log *log, uint32_t newest)
 		if (log->state[page] != 0 && advfs_t64_lsn_gt(l, last))
 			continue;
 		if (!is_page(log, &log->pg[page]) || (log->state[page] == 0 &&
-		    !is_blank(&log->pg[page])))
+		    !is_blank(&log->pg[page]) && !half_written(log,
+		    &log->pg[page], last)))
 			return false;
 		n++;
 	}
@@ -1382,19 +1421,16 @@ log_place(const advfs_map_t *map, uint32_t page, uint64_t *off)
 	return true;
 }
 
+/* All of them, also if they read the same: after a failed write that can come
+ * from the memory of the system, while the disk has something else. */
 static int
 changes_write(const struct advfs_t64_ovl *o)
 {
-	uint8_t buf[ADVFS_PGSZ];
-	uint32_t k, len;
+	uint32_t k;
 
 	for (k = 0; k < o->n; k++) {
-		if (under_read(o, o->pg[k].no, buf, &len) != ADVFS_E_OK ||
-		    len != o->pg[k].len)
-			return ADVFS_E_IO;
-		if (memcmp(buf, o->pg[k].data, len) != 0 &&
-		    under_write(o, o->pg[k].no * ADVFS_PGSZ, o->pg[k].data,
-		    len) != ADVFS_E_OK)
+		if (under_write(o, o->pg[k].no * ADVFS_PGSZ, o->pg[k].data,
+		    o->pg[k].len) != ADVFS_E_OK)
 			return ADVFS_E_IO;
 	}
 	return under_flush(o);
@@ -1417,10 +1453,10 @@ unmounted_write(const struct advfs_t64_ovl *o, uint64_t off)
 }
 
 /*
- * As t64_start_writing() of the module does it.  First the pages, while the log
- * still has them.  Then a record from which the next recovery starts, behind the
- * last one; if it is not complete, the log ends where it did before.  The state
- * is last.
+ * First the pages, while the log still has them.  Then a record from which the
+ * next recovery starts; if it is not complete, the log ends where it did before.
+ * So it goes behind the newest page, also if the log ends in front of that one.
+ * The state is last.
  */
 int
 advfs_t64_replay_write(advfs_t64_t *t)
@@ -1434,6 +1470,7 @@ advfs_t64_replay_write(advfs_t64_t *t)
 	advfs_t64_rec_t rec;
 	advfs_vol_attr_t va;
 	uint64_t at, state;
+	uint32_t newest;
 	advfs_map_t map;
 	int rc;
 
@@ -1449,10 +1486,13 @@ advfs_t64_replay_write(advfs_t64_t *t)
 		rc = ADVFS_E_CORRUPT;
 	if (rc != ADVFS_E_OK)
 		goto out;
-	advfs_t64_log_init(&log, res->npages, &res->dmn, res->last, res->lsn,
+	newest = (res->last + res->left) % res->npages;
+	advfs_t64_log_init(&log, res->npages, &res->dmn, newest, res->lsn,
 	    &res->rec);
 	rc = ADVFS_E_CORRUPT;
-	if (!log_place(&map, log.page, &at) || advfs_t64_vol_attr(t,
+	/* The recovery needs all from the first page to the last one until this
+	 * record is there */
+	if (log.page == res->first || !log_place(&map, log.page, &at) || advfs_t64_vol_attr(t,
 	    t->dom->vol[0].vd, &va, &state) != ADVFS_E_OK)
 		goto out;
 	state += offsetof(advfs_vol_attr_t, state);
