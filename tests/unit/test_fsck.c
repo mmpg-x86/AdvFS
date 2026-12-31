@@ -548,6 +548,94 @@ make_chain(advfs_dom_t *dom, uint32_t blk, uint32_t vd, uint32_t cell)
 }
 
 /*
+ * Volume 1 has a wrong size in its entry, but round 1 takes that of the device.
+ * What it repairs makes the entry a good one, so without a new size there round
+ * 2 would cut the file off (what 0).  Or the block of a file is only on the
+ * volume with the size of the device, and another file has it, too (what 1).
+ */
+static void
+size_rounds(uint32_t what)
+{
+	static const char *const names[] = { "one", "two" };
+	static const uint32_t tags[] = { 20, 21 };
+	const size_t mine = ADVFS_VOL_MEMBER_TBL_OFF;
+	advfs_mcell_rec_t *hdr;
+	uint8_t sb[ADVFS_PGSZ];
+	advfs_bmt_page_t pg, rb;
+	advfs_vol_member_t vm;
+	advfs_vol_attr_t *va;
+	advfs_extent_rec_t *xr;
+	advfs_dom_t dom;
+	advfs_file_t f;
+	uint32_t i, cnt;
+	int rc;
+
+	printf("== the size of the device, %s\n", what == 0 ?
+	    "and then another one" : "and a block that two files have");
+	CHECK(sh("cp clean.img f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	cnt = dom.vol[0].vd_blk_cnt;
+	CHECK(cnt == dom.vol[0].dev_pgs);
+	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
+	rc |= add_file(&dom, 1, 21, S_IFREG | 0644U, 4, "two\n", true);
+	rc |= add_names(&dom, names, tags, 2);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	for (i = 0; i < 2U; i++) {
+		xr = advfs_rec_find(&pg.bsMCA[i], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr != NULL && i <= what)
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(cnt - 20U);
+	}
+	hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[0].bsMR0;
+	CHECK(hdr->type == ADVFS_BSR_XTNTS);
+	if (what == 1)
+		hdr->type = 200;
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
+	va = advfs_rec_find(&rb.bsMCA[ADVFS_RBMT_ATTR_CELL],
+	    ADVFS_BSR_VD_ATTR, sizeof(*va), NULL);
+	CHECK(va != NULL);
+	if (va == NULL)
+		return;
+	if (what == 0) {
+		hdr = (advfs_mcell_rec_t *)(void *)((uint8_t *)va -
+		    sizeof(*hdr));
+		hdr->type = 200;
+	} else {
+		va->vdIndex = ADVFS_W16(0xffff);
+	}
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
+	rc |= advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb);
+	memcpy(&vm, sb + mine, sizeof(vm));
+	vm.vdBlkCnt = ADVFS_W32(cnt - 40U);
+	memcpy(sb + mine, &vm, sizeof(vm));
+	if (what == 0)
+		memset(sb, 0, 4);
+	rc |= advfs_dom_write(&dom, 1, MSFS_FAKE_SB_BLK, sb);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(sh("cp f.img g.img") == 0);
+	CHECK(fsck("-p g.img") == 4);
+	CHECK(sh("cmp f.img g.img") == 0);
+	CHECK(fsck("-y f.img") == 4);
+	CHECK(strstr(out, "outside of the volume") == NULL);
+	CHECK(strstr(out, "no valid extent record") == NULL);
+	CHECK((strstr(out, "behind the end of the volume") != NULL) ==
+	    (what == 1));
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	CHECK(dom.vol[0].vd_blk_cnt == cnt);
+	CHECK(advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb) == ADVFS_E_OK);
+	memcpy(&vm, sb + mine, sizeof(vm));
+	CHECK(ADVFS_R32(vm.vdBlkCnt) == cnt);
+	CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
+	CHECK(what == 1 || (f.map.err == ADVFS_MAP_OK && f.map.nblks == 1));
+	advfs_file_close(&f);
+	advfs_dom_close(&dom);
+}
+
+/*
  * The size of volume 2 is in its attributes, in its own entry, and in the table
  * of volume 1.  If some of these are wrong in the same way, no file may be cut
  * off.
@@ -3938,6 +4026,8 @@ main(void)
 	test_tags();
 	test_maps();
 	wrong_size();
+	size_rounds(0);
+	size_rounds(1);
 	doubtful_size();
 	test_cell_of_other();
 	test_hole();

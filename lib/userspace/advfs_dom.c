@@ -1746,6 +1746,11 @@ vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
 	}
 	if (v->vd_blk_cnt != 0 && v->vd_blk_cnt < cnt)
 		v->vd_blk_cnt = end > cnt ? 0 : size_told(s, cnt);
+	for (i = 0; i < 3U; i++) {
+		if (s[i].cnt > MSFS_RESERVED_BLKS &&
+		    (v->least == 0 || s[i].cnt < v->least))
+			v->least = s[i].cnt;
+	}
 	/* Two places, or one and the device, are sure enough.  A size that
 	 * neither the device nor the bitmap is made for is no other choice. */
 	v->size_doubt = false;
