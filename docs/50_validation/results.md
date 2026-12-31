@@ -130,8 +130,8 @@ byte with what may change.
 | Failures on a fast kernel | 0 |
 | Failures on a kernel with KASAN and lockdep | 0 |
 
-A known problem in `t64_vol_write_pinned()` is on main, see the
-[roadmap](../40_design/linux_production_roadmap.md#the-eleven-pieces-of-writing).
+These figures predate the buffer lifetime fix. The [simulator](../../tests/t64sim/README.md)
+now checks reference ownership during replay writeback before each batch.
 
 ## Honest gaps
 

@@ -60,7 +60,7 @@ formats for lack of users and maintenance
   overwrites blocks that a file already has, and changes its times and mode, on
   Tru64 version 4 volumes
   ([PR 64](https://github.com/mmpg-x86/AdvFS/pull/64)). See
-  [piece 4](#the-eleven-pieces-of-writing), also for a known problem.
+  [piece 4](#the-eleven-pieces-of-writing) for the remaining limits.
 - The tools in [docs/20_tools](../20_tools/README.md): `mkfs_advfs`,
   `fsck_advfs`, `advfsdb`, `advfs-replay`, `advfs-vrestore` and
   `advfs-migrate`. On Tru64 volumes `fsck_advfs -S` and `advfs-migrate` copy
@@ -137,16 +137,15 @@ several volumes, clones, damaged filesets, a log with changes that only Tru64
 can finish, and devices that cannot write blocks of 512 bytes. All real Tru64
 test volumes are refused at the moment.
 
-**Known problem on main:** `t64_vol_write_pinned()` looks at a buffer without
-holding a reference, and the shrinker could free it at that moment. This can
-only happen with `tru64_write`, which is for tests only. It is the first thing
-to fix.
+During replay writeback, `t64_vol_write_pinned()` takes a reference under
+the XArray lock before testing the pin. The simulator checks that a failed
+write keeps the pin and that a successful retry allows reclamation.
 
 ## When work resumes
 
 **Proposal.** In this order:
 
-1. Fix `t64_vol_write_pinned()`.
+1. Repeat replay writeback under KASAN and lockdep with cache pressure.
 2. Add the automated cross test of the library's log records against HP's
    recovery.
 3. Finish using and freeing space (piece 5).
