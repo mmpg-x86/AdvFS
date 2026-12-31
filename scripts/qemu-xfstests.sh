@@ -33,6 +33,9 @@
 # Programs that some tests need and that the host does not have can be in
 # $ADVFS_DATA_DIR/guest-tools (or $GUEST_TOOLS_DIR): bin, lib and etc.
 #
+# With -d, $ADVFS_KEEP_DISKS=1 leaves on the disks what the last run has written. The test
+# device is formatted all the same, the scratch device (/dev/vdb) is not.
+#
 # $ADVFS_MODULE_ARGS are parameters of the module, for example "txn_test=2".
 #
 # The guest sees the directory $ADVFS_TEST_IMAGES as /images. If that is not set,
@@ -210,7 +213,7 @@ mkfs > /tmp/mkfs.out 2>&1
 rc=$?
 # Tests make new volumes over old ones and over patterns without asking, but other
 # filesystems have to stay
-if [ $rc != 0 ] && grep -Eq 'has (an AdvFS volume|data) on it' /tmp/mkfs.out; then
+if [ $rc != 0 ] && grep -Eq 'has (an AdvFS volume.*|data) on it' /tmp/mkfs.out; then
 	mkfs -F > /tmp/mkfs.out 2>&1
 	rc=$?
 fi
@@ -462,7 +465,8 @@ run_one() {
 		# locks the whole partition, so that has to be off
 		dev=${list[SLOT % ${#list[@]}]}
 		start=$((SLOT / ${#list[@]} * SLICE))
-		PATH=$PATH:/usr/sbin blkdiscard -f -o "$start" -l "$SLICE" "$dev" ||
+		[ "${ADVFS_KEEP_DISKS:-0}" = 1 ] ||
+		    PATH=$PATH:/usr/sbin blkdiscard -f -o "$start" -l "$SLICE" "$dev" ||
 			echo "$1: no discard, the disks have old contents" >&2
 		local size=$(((SLICE - LOG_SIZE) / 2))
 		vm_disk() { # offset in the slice, size
