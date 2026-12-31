@@ -40,6 +40,8 @@ toolcheck() { # the tools against the module: this one starts its own guests
 	ko=$(module main $G) || return
 	# The script wants this name, and tools that are in its own tree
 	ko=${ko%.ko}/advfs-linux/module/advfs.ko
+	# make of a tool does not see that the library is that of another commit
+	for out in lib/advfs lib/userspace; do make -s -C "$T/main/$out" clean; done > /dev/null || return
 	for out in mkfs fsck advfs-replay advfsdb advfsimg-populate; do
 		make -s -C "$T/main/tools/$out" clean && make -s -C "$T/main/tools/$out"
 	done > /dev/null || return
