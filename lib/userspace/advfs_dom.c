@@ -1424,6 +1424,27 @@ sbm_there(advfs_volume_t *v, const advfs_bmt_page_t *rbmt, uint32_t blk)
 	return true;
 }
 
+bool
+advfs_vol_sbm_doubt(advfs_volume_t *v)
+{
+	advfs_bmt_page_t rbmt;
+	const advfs_extent_rec_t *xr;
+	uint32_t blk;
+
+	if (v->least == 0)
+		return false;
+	if (vol_read(v, MSFS_RESERVED_BLKS, &rbmt) != ADVFS_E_OK ||
+	    advfs_bmt_page_validate(&rbmt) != ADVFS_E_OK)
+		return true;
+	xr = advfs_rec_find(&rbmt.bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	if (xr == NULL || ADVFS_R16(xr->firstXtnt.xCnt) < 2U)
+		return true;
+	blk = ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk);
+	return blk + ADVFS_R32(xr->firstXtnt.bsXA[1].bfPage) > v->least &&
+	    !sbm_there(v, &rbmt, blk);
+}
+
 /*
  * Whether two of the files of the volume itself, or more, reach behind this
  * size.  Then it cannot be that of the volume.  The place of one of them can be

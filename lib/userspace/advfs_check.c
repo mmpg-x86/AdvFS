@@ -42,6 +42,7 @@ struct volst {
 	uint8_t		*rsv;		/* those of the reserved bitfiles */
 	uint8_t		*dup;		/* blocks with several owners */
 	uint8_t		*sbm;		/* the storage bitmap */
+	bool		 sbm_doubt;	/* it can be at a wrong place */
 	uint8_t		*maps;		/* blocks that a file has on disk */
 	uint32_t	 ndup;
 	uint32_t	 pad;		/* mkfs has blocks below this one, and */
@@ -156,6 +157,7 @@ struct ck {
 	bool		 keep_sizes;	/* a volume can be smaller, and the
 					 * places that say so stay as they are */
 	bool		 sizes_kept;	/* so far */
+	bool		 sbm_kept;	/* a storage bitmap stays as it is */
 	bool		 waits;		/* hold is only for now */
 	bool		 hold;		/* only report */
 	bool		 no_leaks;	/* the first round found none */
@@ -788,7 +790,7 @@ blocks_alloc(struct ck *ck, uint32_t vd, uint32_t cnt, uint32_t *blk)
 	struct volst *v = vol_st(ck, vd);
 	uint32_t b, run = 0, i;
 
-	if (v == NULL || v->sbm == NULL)
+	if (v == NULL || v->sbm == NULL || v->sbm_doubt)
 		return ADVFS_E_IO;	/* not the same as a full volume */
 	for (b = MIN_DATA_BLK; b < v->pgs; b++) {
 		if (bit_get(v->used, b) || bit_get(v->sbm, b)) {
@@ -2341,6 +2343,7 @@ load_sbm(struct ck *ck)
 	for (i = 0; i < ck->dom->nvol; i++) {
 		struct volst *s = &ck->vol[i];
 
+		s->sbm_doubt = advfs_vol_sbm_doubt(&ck->dom->vol[i]);
 		for (p = 0; p <= (s->pgs - 1U) / ADVFS_SBM_BITS; p++) {
 			if (advfs_rsv_read(ck->dom, s->vd, ADVFS_RSV_SBM, p,
 			    &pg) != ADVFS_E_OK) {
@@ -4728,6 +4731,8 @@ blocks_some(struct ck *ck, uint32_t vd, uint32_t max, uint32_t *from,
 	struct volst *v = vol_st(ck, vd);
 	uint32_t b = *from, n;
 
+	if (v->sbm_doubt)
+		return ADVFS_E_IO;
 	while (b < v->pgs && (bit_get(v->used, b) || bit_get(v->sbm, b)))
 		b++;
 	for (n = 0; n < max && n < v->pgs - b && !bit_get(v->used, b + n) &&
@@ -5835,6 +5840,7 @@ blk_leaked(const struct volst *s, uint32_t b)
 static void
 check_sbm(struct ck *ck)
 {
+	const bool hold = ck->hold;
 	uint32_t i, b, from;
 	int what, prev;
 
@@ -5843,6 +5849,13 @@ check_sbm(struct ck *ck)
 
 		if (s->sbm == NULL)
 			continue;
+		/* A file needs the smaller size of this volume.  To write the
+		 * bitmap to a wrong place would make that look right, and rule
+		 * the size out. */
+		ck->hold = i < ADVFS_MAX_VDI && ck->stake[i] != UINT32_MAX &&
+		    s->sbm_doubt;
+		ck->sbm_kept |= ck->hold;
+		ck->hold |= hold;
 		ck->res->ntotal += s->pgs;
 		for (b = 0, from = 0, prev = 0; b <= s->pgs; b++) {
 			what = 0;
@@ -5865,6 +5878,7 @@ check_sbm(struct ck *ck)
 			prev = what;
 		}
 	}
+	ck->hold = hold;
 }
 
 /* ------------------------------------------------------------------ */
@@ -6720,6 +6734,7 @@ round_init(struct ck *ck)
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	memset(ck->stake, 0xff, sizeof(ck->stake));
+	ck->sbm_kept = false;
 	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
@@ -6983,7 +6998,9 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 	else if (ck.maybe_behind && o.fix_all)
 		fprintf(opt->out, "What the volumes say about their sizes was "
 		    "not repaired: with the larger one, the next run would "
-		    "free a file.\n");
+		    "free a file.\n%s", ck.sbm_kept ? "The storage bitmap was "
+		    "not repaired either: it does not seem to be where the "
+		    "volume says.\n" : "");
 	/* Nothing is written in these cases */
 	if (!res->fatal && res->nio == 0 && !res->unstable &&
 	    advfs_dom_nio(dom) == 0)

@@ -564,7 +564,14 @@ smaller size, they follow in a round that starts with `Checking again, and
 repairing the sizes of the volumes.`  If a file needs it, as above, `-y` makes
 all other repairs, says `What the volumes say about their sizes was not
 repaired: with the larger one, the next run would free a file.` and exits with
-4.  A further `-y` changes nothing.  A volume whose copy of the domain root was
+4.  A further `-y` changes nothing.  The storage bitmap of such a volume is not
+repaired either if it ends behind the smaller size and does not seem to be where
+the volume says: the page there does not have the files of the volume itself as
+in use.  A repair would make a wrong place look right.  The next run would then
+rule out the smaller size, and free the file.  No blocks are allocated on this
+volume either, so files that share blocks keep doing so.  The message then has a
+second line, `The storage bitmap was not repaired either: it does not seem to be
+where the volume says.`  A volume whose copy of the domain root was
 left out cannot be mounted until the size is settled.  A size that cannot be
 that of the volume does not count as a smaller one: one that ends before two
 files of the volume itself, or before its storage bitmap if that is really

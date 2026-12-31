@@ -571,15 +571,24 @@ make_chain(advfs_dom_t *dom, uint32_t blk, uint32_t vd, uint32_t cell)
  * 5: like 1, and an old file without a tag has only blocks of file 21.
  * 6: like 4, but two other files with damaged maps have blocks behind the size
  *    of the next run, so nothing is written.
+ * 7: like 4, and the volume has a wrong place for its storage bitmap.  If that
+ *    was written there, the next run would trust it, and rule the size out.
+ *    A directory has the block of a file, and a copy cannot be allocated, so
+ *    the directory must not be repaired.
+ * 8: like 1, and the storage bitmap is erased, but at the right place.
+ * 9: like 1, and the storage bitmap is there, but its length is wrong, so it
+ *    seems to reach behind the size.
  */
 static void
 size_rounds(uint32_t what)
 {
 	static const char *const names[] = { "one", "two", "three" };
 	static const uint32_t tags[] = { 20, 21, 22 };
+	static const char *const more[] = { "data", "dir" };
+	static const uint32_t more_tags[] = { 26, 25 };
 	const size_t mine = ADVFS_VOL_MEMBER_TBL_OFF;
 	advfs_mcell_rec_t *hdr;
-	uint8_t sb[ADVFS_PGSZ];
+	uint8_t sb[ADVFS_PGSZ], map[2][ADVFS_PGSZ];
 	advfs_bmt_page_t pg, rb;
 	advfs_vol_member_t vm;
 	advfs_vol_attr_t *va;
@@ -595,7 +604,10 @@ size_rounds(uint32_t what)
 	    what == 2 ? "a size that cannot be, and a block that two files have" :
 	    what == 3 ? "a size in front of the storage bitmap" : what == 4 ?
 	    "and a third one after the repairs" : what == 6 ?
-	    "and a third one that is too small" :
+	    "and a third one that is too small" : what == 7 ?
+	    "and a wrong place for the storage bitmap" : what == 8 ?
+	    "and an erased storage bitmap" : what == 9 ?
+	    "and a wrong length of the storage bitmap" :
 	    "and an old file with the same block");
 	CHECK(sh("cp clean.img f.img") == 0);
 	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
@@ -623,7 +635,7 @@ size_rounds(uint32_t what)
 		hdr->type = 200;
 	}
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
-	if (what > 3U) {
+	if (what > 3U && what < 8U) {
 		/* Its tag is free, and no directory has it */
 		rc |= add_file(&dom, 3, 23, S_IFREG | 0644U, 4, "old\n", false);
 		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
@@ -652,6 +664,23 @@ size_rounds(uint32_t what)
 		hdr->type = 200;
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	}
+	if (what == 7) {
+		rc |= add_file(&dom, 4, 26, S_IFREG | 0644U, 5, "data\n",
+		    true);
+		rc |= add_file(&dom, 5, 25, S_IFDIR | 0755U, 2 * ADVFS_PGSZ,
+		    "", true);
+		rc |= make_dir(&dom, 25, 25);
+		rc |= add_names(&dom, more, more_tags, 2);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[5], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		/* Its second page is the block of the file */
+		xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(2);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	}
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 	va = advfs_rec_find(&rb.bsMCA[ADVFS_RBMT_ATTR_CELL],
 	    ADVFS_BSR_VD_ATTR, sizeof(*va), NULL);
@@ -664,6 +693,9 @@ size_rounds(uint32_t what)
 		hdr->type = 200;
 	} else if (what == 4 || what == 6) {
 		va->vdBlkCnt = ADVFS_W32(cnt - 52U);
+	} else if (what == 7) {
+		/* Behind the volume's own files, in front of the bitmap */
+		va->vdBlkCnt = ADVFS_W32(cnt / 10U);
 	} else {
 		va->vdIndex = ADVFS_W16(0xffff);
 	}
@@ -678,11 +710,25 @@ size_rounds(uint32_t what)
 	memcpy(&vm, sb + mine, sizeof(vm));
 	least = what == 2 ? 41U : what == 3 ? sbm : cnt - (what == 4 ||
 	    what == 6 ? 92U : 40U);
+	if (what == 8) {
+		memset(map[0], 0, sizeof(map[0]));
+		rc |= advfs_dom_write(&dom, 1, sbm, map[0]);
+	}
+	if (what == 7) {
+		least = cnt - 11U;
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(cnt / 2U);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
+	}
+	if (what == 9) {
+		xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(cnt - 20U - sbm);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
+	}
 	vm.vdBlkCnt = ADVFS_W32(least);
 	memcpy(sb + mine, &vm, sizeof(vm));
 	if (what == 0)
 		memset(sb, 0, 4);
 	rc |= advfs_dom_write(&dom, 1, MSFS_FAKE_SB_BLK, sb);
+	rc |= advfs_dom_read(&dom, 1, sbm, map[0]);
 	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
 
@@ -709,9 +755,11 @@ size_rounds(uint32_t what)
 	 * and free the file.  All other repairs are made. */
 	if (what != 0) {
 		CHECK(strstr(out, "sizes was not repaired") != NULL);
+		CHECK((strstr(out, "bitmap was not repaired") != NULL) ==
+		    (what == 7));
 		CHECK(strstr(out, "with tag 23") == NULL);
 		CHECK((strstr(out, "tag 23 does not lead to its file") !=
-		    NULL) == (what == 4));
+		    NULL) == (what == 4 || what == 7));
 		CHECK(sh("cp f.img g.img") == 0);
 		CHECK(fsck("-y f.img") == 4 && sh("cmp f.img g.img") == 0);
 		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
@@ -719,6 +767,20 @@ size_rounds(uint32_t what)
 		    ADVFS_E_OK);
 		memcpy(&vm, sb + mine, sizeof(vm));
 		CHECK(ADVFS_R32(vm.vdBlkCnt) == least);
+		CHECK(advfs_dom_read(&dom, 1, sbm, map[1]) == ADVFS_E_OK);
+		if (what == 7) {
+			CHECK(memcmp(map[0], map[1], sizeof(map[0])) == 0);
+			memset(map[0], 0, sizeof(map[0]));
+			CHECK(advfs_dom_read(&dom, 1, cnt / 2U, map[1]) ==
+			    ADVFS_E_OK);
+			CHECK(memcmp(map[0], map[1], sizeof(map[0])) == 0);
+			CHECK(advfs_dom_read(&dom, 1, BLK + 26U, map[1]) ==
+			    ADVFS_E_OK);
+			CHECK(memcmp(map[1], "data\n", 5) == 0);
+		} else if (what == 8) {
+			CHECK(memcmp(map[0], map[1], sizeof(map[0])) != 0);
+			CHECK(strstr(out, "marked free") == NULL);
+		}
 		CHECK(advfs_file_open(&dom, 22, &f) == ADVFS_E_OK);
 		CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
 		advfs_file_close(&f);
@@ -5118,6 +5180,9 @@ main(void)
 	size_rounds(4);
 	size_rounds(5);
 	size_rounds(6);
+	size_rounds(7);
+	size_rounds(8);
+	size_rounds(9);
 	size_second();
 	doubtful_size();
 	test_cell_of_other();
