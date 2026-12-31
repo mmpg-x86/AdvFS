@@ -953,6 +953,10 @@ tables_check(struct t64_ck *ck)
 	}
 	for (i = 0; ck->t.nset == 0 && i < dom->nvol; i++)
 		del_list(ck, dom->vol[i].vd, first);
+	for (i = 0; i < ck->t.nset && !ck->res->nomem; i++) {
+		if (ck->t.set[i].cell.vd != 0)
+			advfs_t64_check_files(ck, &ck->t.set[i]);
+	}
 	for (i = 0; i < dom->nvol; i++) {
 		if (ck->rbmt != NULL)
 			unclaimed(ck, &ck->rbmt[i]);

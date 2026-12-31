@@ -71,4 +71,8 @@ const char *advfs_t64_table_name(const struct t64_ck *ck,
 void advfs_t64_check_cell(struct t64_ck *ck, const struct t64_table *tb,
     uint32_t page, uint32_t cell, const advfs_mcell_t *mc, bool heads);
 
+/* What the files of a fileset say about themselves, their names, the frags and
+ * the quotas */
+void advfs_t64_check_files(struct t64_ck *ck, const advfs_t64_set_t *s);
+
 #endif /* _ADVFS_CHECK_T64_H_ */
