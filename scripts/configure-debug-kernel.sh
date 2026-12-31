@@ -56,6 +56,7 @@ cfg=(--file "$output_dir/.config")
 	--enable BLK_DEV_DM \
 	--enable DM_LOG_WRITES \
 	--module DM_FLAKEY \
+	--module DM_DELAY \
 	--module DM_SNAPSHOT \
 	--enable PROVE_RCU \
 	--enable BLK_DEV_NVME \

@@ -858,11 +858,16 @@ differences:
   is copied, and this is reported.  Only filesets being deleted are left out.
 - If the attributes of the root directory of a fileset are lost, its directory
   keeps mode 0700.
-- The log is not replayed, so the last changes can be missing or incomplete.
-  On version 4 this can be so also after a clean unmount.  It is reported for
-  every volume of version 4 that was ever mounted, unless nothing was ever
-  written to its log, and for a volume of version 2 or 3 that was not unmounted.  It is also reported if the attributes of a
-  volume are lost.
+- The log is applied in memory, as Tru64 does when it recovers.  Nothing is
+  written to the volumes.  The files are copied with their last changes.  This
+  is done for a domain that was not unmounted, and for every domain of version
+  4, as Tru64 also looks at its log after a clean unmount.  If a domain was
+  unmounted and the end of its log is damaged, the log is not applied.
+- Changes that were not finished are left out as far as possible.  This counts
+  as a problem.
+- If the log cannot be used, the files are copied as they are without it.  This
+  is a problem, and the exit status is 4.  The same holds for a log that has no
+  record although the domain was not unmounted, or although it was written to.
 - Properties become `user.tru64.<name>` attributes.  Those whose name is too
   long for Linux (more than 244 bytes) are lost and reported as
   `extended attributes are lost`.
@@ -880,8 +885,13 @@ Messages for these volumes include:
 
 | Message | Meaning |
 |---------|---------|
-| `Volume <n> was not unmounted, and only Tru64 UNIX can replay its log: ...` | The last changes can be missing or incomplete. |
-| `The last changes can be in the log of Tru64 UNIX only, also after a clean unmount.  This tool cannot replay it.` | As above.  On version 4 also a clean unmount does not rule it out. |
+| `The log cannot be used: <why>.  The last changes can be missing or incomplete.` | None of the log is applied. |
+| `The log has no record, and the domain was not unmounted.  The last changes can be missing or incomplete.` | There is nothing to apply, but there should be. |
+| `The end of the log is left out, as something before it is damaged or was never written.  The last changes can be missing.` | After a crash.  The log is applied up to there. |
+| `The domain was unmounted, but it is not sure where its log ends.  <n> pages are not the same as in the log, and are left as they are.` | The end of the log is damaged.  The log is not applied, as what is left of it can be older than the disk. |
+| `The log has no record, and is damaged.  The last changes can be missing or incomplete.` | Its pages were written, but none can be used. |
+| `<n> changes were not finished, and are left out as far as possible.  Files that were changed last can be missing or incomplete.` | See above. |
+| `Volume <n>: its attributes are lost.` | The metadata of the volume is damaged. |
 | `The domain has <n> volumes, but only <m> were given.` | Give all volumes. |
 | `Volumes <a> and <b> have the ids of different domains. ...` | The copy goes on.  If the volumes are not of the same domain, the files are wrong: save those of each domain alone. |
 | `The directory of the filesets is damaged.` | The filesets are searched for in the metadata. |
@@ -894,7 +904,16 @@ Messages for these volumes include:
 | `Volume <n>: the storage bitmap cannot be read, ...` | The maps cannot be compared with it. |
 | `Fileset "<name>": the frag file has blocks of other files: ...` | Small files and the ends of others can have wrong contents. |
 
-Each of these counts as a problem.  If no
+Each of these counts as a problem.  Three more messages tell what was done
+with the log.  They are not problems:
+
+| Message | Meaning |
+|---------|---------|
+| `The last changes of <n> pages are taken from the log.` | The domain was unmounted, and its log had more than the disk. |
+| `The domain was not unmounted.  The last changes of <n> pages are taken from the log.` | As above, after a crash.  `<n>` can be 0. |
+| `The last write to the log is not complete, and is left out.  After a crash that is normal.` | The system stopped while it wrote to the log. |
+
+If no
 fileset is found, `-S` says `there is no fileset in the domain` and exits with
 8.
 
