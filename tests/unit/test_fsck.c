@@ -3532,7 +3532,14 @@ test_lost_name(void)
 	CHECK(strcmp(out, "kept\n") == 0);
 }
 
-enum dirdamage { D_MAP, D_CUT, D_END, D_HOLE, D_RECORD, D_OLD };
+/*
+ * D_UNLINKED to D_MODE have the map of D_MAP, too.  In the first two the
+ * attributes are those of a deleted directory, and either its tag or its name
+ * in the root says that it is not.  D_PAGE has an empty page in place of the
+ * map.  D_OLD is a deleted directory, and D_OLD_PAGE one with its first page.
+ */
+enum dirdamage { D_MAP, D_CUT, D_END, D_HOLE, D_RECORD, D_UNLINKED, D_UNTAGGED,
+	D_PAGE, D_ATTR, D_MODE, D_OLD, D_OLD_PAGE };
 
 /* The same, but a repair of the directory leaves nothing that shows it.  Two
  * files have a damaged map: with the block of the file without a tag, and with
@@ -3553,7 +3560,11 @@ lost_name(const char *what, uint32_t dirtag, enum dirdamage damage)
 	advfs_bmt_page_t pg;
 	advfs_file_t f;
 	advfs_dom_t dom;
-	const bool old = damage == D_OLD;
+	const bool old = damage == D_OLD || damage == D_OLD_PAGE;
+	const bool map = damage == D_MAP || damage == D_UNLINKED ||
+	    damage == D_UNTAGGED || damage == D_ATTR || damage == D_MODE;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_mcell_rec_t *hdr;
 	const bool is_long = damage == D_CUT || damage == D_HOLE;
 	uint32_t cell;
 	int rc;
@@ -3565,16 +3576,19 @@ lost_name(const char *what, uint32_t dirtag, enum dirdamage damage)
 	rc = add_file(&dom, 0, 20, S_IFREG | 0600U, 5, "kept\n", false);
 	in_dir = ADVFS_TAG_ROOT;
 	rc |= add_file(&dom, 1, dirtag, S_IFDIR | 0755U,
-	    (is_long ? 40 : damage == D_END ? 2 : 1) * ADVFS_PGSZ,
-	    "", !old);
+	    (is_long ? 40 : damage == D_END || damage == D_OLD_PAGE ? 2 : 1) *
+	    ADVFS_PGSZ, "", !old && damage != D_UNTAGGED);
 	rc |= add_file(&dom, 2, 22, S_IFREG | 0644U, 5, "none\n", true);
 	rc |= add_file(&dom, 3, 23, S_IFREG | 0644U, 5, "more\n", true);
 	in_dir = 0;
 	rc |= add_names(&dom, names, tags, old ? 2 : 3);
-	if (!old && !is_long)
+	if (damage != D_OLD && !is_long)
 		rc |= make_dir(&dom, dirtag, dirtag);
-	if (damage == D_MAP || damage == D_RECORD)
+	if (map || damage == D_RECORD)
 		rc |= add_names_at(&dom, BLK + dirtag, inner, itags, 1);
+	memset(page, 0, sizeof(page));
+	if (damage == D_PAGE)
+		rc |= advfs_dom_write(&dom, 1, BLK + dirtag, page);
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	for (cell = 1; cell < 4U; cell++) {
 		xr = advfs_rec_find(&pg.bsMCA[cell], ADVFS_BSR_XTNTS,
@@ -3586,13 +3600,25 @@ lost_name(const char *what, uint32_t dirtag, enum dirdamage damage)
 			return;
 		if (cell == 2U)
 			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
-		else if (cell == 3U && old)
+		else if (cell == 3U && damage == D_OLD)
 			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + dirtag);
-		else if (cell == 1U && old)
+		else if (cell == 3U && old)	/* its second page */
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + dirtag +
+			    1U);
+		if (cell == 1U && (old || damage == D_UNLINKED ||
+		    damage == D_UNTAGGED || damage == D_PAGE))
 			st->advfs_st_nlink = st->dir_tag.num = 0;
+		if (cell == 1U && damage == D_MODE)
+			st->advfs_st_mode = 0;
+		if (cell == 1U && damage == D_ATTR) {
+			hdr = (advfs_mcell_rec_t *)st - 1;
+			hdr->type = 77;
+		}
+		if (cell == 1U && damage == D_OLD_PAGE)
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(2);
 		else if (cell == 1U && damage == D_RECORD)
 			xr->firstXtnt.xCnt = ADVFS_W16(9);
-		else if (cell == 1U && damage == D_MAP)
+		else if (cell == 1U && map)
 			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(0x7fffff00U);
 	}
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
@@ -4097,7 +4123,17 @@ main(void)
 	lost_name("a hole, behind the file", 21, D_HOLE);
 	lost_name("no map, before the file", 19, D_RECORD);
 	lost_name("no map, behind the file", 21, D_RECORD);
+	lost_name("no links, before the file", 19, D_UNLINKED);
+	lost_name("no links, behind the file", 21, D_UNLINKED);
+	lost_name("no links and no tag, before the file", 19, D_UNTAGGED);
+	lost_name("no links and no tag, behind the file", 21, D_UNTAGGED);
+	lost_name("no links and an empty page", 19, D_PAGE);
+	lost_name("no attributes, before the file", 19, D_ATTR);
+	lost_name("no attributes, behind the file", 21, D_ATTR);
+	lost_name("no mode, before the file", 19, D_MODE);
+	lost_name("no mode, behind the file", 21, D_MODE);
 	lost_name("an old directory", 19, D_OLD);
+	lost_name("an old directory with its first page", 21, D_OLD_PAGE);
 	CHECK(sh("cp clean.img c.img") == 0);
 
 	printf("== a volume of Tru64\n");

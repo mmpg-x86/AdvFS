@@ -90,6 +90,7 @@ struct tagst {
 	advfs_cell_ref_t home;
 	uint16_t	 home_seq;
 	bool		 home_named;	/* a directory has it */
+	bool		 home_gone;	/* it was deleted long ago */
 	bool		 named;		/* see find_named() */
 	bool		 lost;		/* in use, but leads to no file */
 	bool		 doubt;		/* home can be that of another tag */
@@ -2263,38 +2264,101 @@ home_name(const advfs_dirent_t *de, void *arg)
 	return 0;
 }
 
-/* Which of the files at home have a name.  Not every module stored in which
+/* The names in an open file, if it is a directory or could be one */
+static void
+home_dir(struct ck *ck, const advfs_file_t *f)
+{
+	const uint32_t type = f->has_attr ? f->attr.mode & S_IFMT : 0;
+	uint32_t bad;
+
+	if (looks_like_dir(ck, f)) {
+		(void)advfs_dir_walk(ck->dom, f, home_name, ck, &bad);
+		/* A map can also have lost its end */
+		if (bad > 0 || f->map.err != ADVFS_MAP_OK || (f->has_attr &&
+		    f->attr.size / ADVFS_PGSZ > (int64_t)f->map.npages))
+			ck->names_lost = true;
+	} else if (type != S_IFREG && type != S_IFLNK && type != S_IFCHR &&
+	    type != S_IFBLK && type != S_IFIFO && type != S_IFSOCK) {
+		ck->names_lost = true;
+	}
+}
+
+/* Whether the tag of a file at home is in use, and not by a later file.  If
+ * the tag cannot be read, it can be. */
+static bool
+home_in_use(struct ck *ck, uint32_t num)
+{
+	const struct tagst *t = &ck->tag[num];
+	advfs_tag_record_t rec;
+	int rc = advfs_tag_read(ck->dom, num, &rec);
+
+	if (rc != ADVFS_E_OK)
+		return rc != ADVFS_E_NOENT;
+	if (!(ADVFS_R16(rec.u.inuse.seqNo) & ADVFS_TD_IN_USE))
+		return false;
+	return ADVFS_R16(rec.u.inuse.seqNo) == t->home_seq ||
+	    (ADVFS_R16(rec.u.inuse.vdIndex) == t->home.vd &&
+	    rec.u.inuse.bfMCId.page == t->home.page &&
+	    rec.u.inuse.bfMCId.cell == t->home.cell);
+}
+
+/*
+ * Which of the files at home have a name.  Not every module stored in which
  * directory a file is, so this looks at all of them.  names_lost stays from one
  * round to the next: a repair can cut a directory, and then nothing shows it any
- * more. */
+ * more.
+ *
+ * A directory that was deleted long ago had no names, and its blocks can have a
+ * new owner.  But damaged attributes can look like that, so it only counts as
+ * deleted if its tag is not in use, and if no other directory has it.
+ */
 static void
 find_home_names(struct ck *ck)
 {
 	advfs_file_t f;
-	uint32_t num, bad;
+	struct tagst *t;
+	uint32_t num, i;
+	bool again = true;
+	int rc;
 
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
-		if (ck->tag[num].home.vd == 0)
-			continue;
-		if (advfs_file_open_cell(ck->dom, &ck->tag[num].home, &f) !=
-		    ADVFS_E_OK) {
-			ck->names_lost = true;	/* it can be a directory */
-			continue;
-		}
-		if (looks_like_dir(ck, &f)) {
-			(void)advfs_dir_walk(ck->dom, &f, home_name, ck, &bad);
-			/* A map can also have lost its end */
-			if (bad > 0 || f.map.err != ADVFS_MAP_OK ||
-			    (f.has_attr && f.attr.size / ADVFS_PGSZ >
-			    (int64_t)f.map.npages))
+		t = &ck->tag[num];
+		/* Without attributes it is not at home, but can still be a
+		 * directory */
+		rc = t->home.vd != 0 ? advfs_file_open_cell(ck->dom, &t->home,
+		    &f) : advfs_file_open(ck->dom, num, &f);
+		if (rc != ADVFS_E_OK) {
+			if (t->home.vd != 0)
 				ck->names_lost = true;
-		} else if (f.has_attr && (f.attr.mode & S_IFMT) == S_IFDIR &&
-		    !advfs_attr_deleted(&f.attr)) {
-			/* One that was deleted had no names */
-			ck->names_lost = true;
+			continue;
 		}
+		if (t->home.vd != 0 && f.has_attr &&
+		    advfs_attr_deleted(&f.attr) && !home_in_use(ck, num))
+			t->home_gone = true;
+		else
+			home_dir(ck, &f);
 		advfs_file_close(&f);
 	}
+	/* One of these can have the name of another */
+	for (i = 0; again && i < 8U; i++) {
+		again = false;
+		for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+			t = &ck->tag[num];
+			if (!t->home_gone || !t->home_named)
+				continue;
+			t->home_gone = false;
+			again = true;
+			if (advfs_file_open_cell(ck->dom, &t->home, &f) !=
+			    ADVFS_E_OK) {
+				ck->names_lost = true;
+				continue;
+			}
+			home_dir(ck, &f);
+			advfs_file_close(&f);
+		}
+	}
+	if (again)
+		ck->names_lost = true;
 }
 
 /* Make the tag lead to the first mcell of its file */
