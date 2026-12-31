@@ -22,4 +22,7 @@ enum mode { M_CHECK, M_PREEN, M_ALL };
  * exit status. */
 int v5_run(char *const *paths, uint32_t n, enum mode mode, bool strict);
 
+/* Copy what can be read of such volumes to dir */
+int v5_save(char *const *paths, uint32_t n, const char *dir);
+
 #endif /* _FSCK_H_ */

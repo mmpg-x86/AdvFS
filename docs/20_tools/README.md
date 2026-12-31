@@ -106,7 +106,7 @@ Linux module mounts them read-only.  It writes them only with the mount option
 |------|--------------------------|
 | `mkfs_advfs -x v5` | [Makes one](mkfs_advfs.md#volumes-of-version-5). |
 | `advfsdb` | [Shows and checks it](advfsdb.md#volumes-of-version-5).  It cannot write it, and not all commands are there yet. |
-| `fsck_advfs` | [Checks it](fsck_advfs.md#format-version-5).  If there is no error, `-p` and `-y` replay the log, write the copies of the header and free leaks.  `-y` also writes a damaged header again.  `-S` does not know it. |
+| `fsck_advfs` | [Checks it](fsck_advfs.md#format-version-5).  If there is no error, `-p` and `-y` replay the log, write the copies of the header and free leaks.  `-y` also writes a damaged header again.  `-S` [copies the files out](fsck_advfs.md#volumes-of-version-5). |
 | `advfs-replay` | [Shows and replays the log](advfs-replay.md#volumes-of-version-5). |
 
 Of the others, only `advfs-replay ... replay` and `fsck_advfs -p` and `-y`

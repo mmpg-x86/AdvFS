@@ -5,6 +5,8 @@
 [`tools/fsck/v5.c`](../../tools/fsck/v5.c) and
 [`lib/userspace/advfs5_check.c`](../../lib/userspace/advfs5_check.c) and
 [`lib/userspace/advfs5_fix.c`](../../lib/userspace/advfs5_fix.c) (version 5),
+[`lib/userspace/advfs5_salvage.c`](../../lib/userspace/advfs5_salvage.c)
+(`-S` of version 5),
 [`lib/userspace/advfs_check.c`](../../lib/userspace/advfs_check.c),
 [`lib/userspace/advfs_salvage.c`](../../lib/userspace/advfs_salvage.c),
 [`lib/userspace/advfs_t64.c`](../../lib/userspace/advfs_t64.c),
@@ -74,8 +76,9 @@ checks such a volume and frees leaks.  It can repair only these errors: a
 damaged header, copies of the header that contradict each other, damaged fixed
 cells that have a good copy, errors in the bitmap and the summary of the free space, wrong use in the quotas, a damaged log, and
 [some errors in files and folders](#errors-in-files-and-folders).  Some damage
-of these kinds [cannot be repaired](#what-is-done).  The rest of this page is
-about version 4, unless it says otherwise.
+of these kinds [cannot be repaired](#what-is-done).  `-S` [copies its files
+out](#volumes-of-version-5).  The rest of this page is about version 4, unless
+it says otherwise.
 
 `fsck_advfs` does this if the first volume that is given certainly [has version
 5](README.md#which-version-a-volume-has) and has a header that can be used.
@@ -442,8 +445,8 @@ Else `fsck_advfs` prints `The header cannot be written again: <why>`.
 If `fsck_advfs` may only read the volume and only leaks or old sums are wrong,
 `-p` and `-y` leave them.  They print `The free space is left as it is: <why>`.
 
-`-v` has no effect.  After 1000 lines, more are only counted.  `-S` does not
-know version 5 and exits with 8.
+`-v` has no effect.  After 1000 lines, more are only counted.  For `-S` see
+[Volumes of version 5](#volumes-of-version-5).
 
 ```
 $ fsck_advfs -n near.img
@@ -2002,6 +2005,73 @@ This does not count as a problem.  The last line is
 `<n> files copied, <m> problems`.  `, stopped early` is added if the copy
 could not be finished, for example because the target is full.
 
+### Volumes of version 5
+
+`-S` also copies the files out of a volume of [format version
+5](#format-version-5), which is EXPERIMENTAL.  What is said above holds, with
+these differences.  Give all volumes.  Nothing is written to them.
+
+```
+$ fsck_advfs -S saved a.img
+0 files copied, 0 problems
+```
+
+- The log is replayed in memory.
+- Files are found by the file directory of their fileset.  Where it is damaged,
+  or does not have a file that a folder names, the file is looked for by its
+  first cell, which says to whom it belongs.
+- If the map of the cell file of a volume is lost, the whole volume is read to
+  find its blocks of cells.  This can take long.  A block counts if its magic
+  number, its checksum and what it says about its owner and place are right.
+  Someone who could write to a file may have made such a block in it, so do
+  not trust the copy more than the users of the volume.
+- A filesystem with one fileset is copied to the target itself.  With more, each
+  fileset gets its own directory in the target, with the name of the fileset,
+  or `fileset.<n>` if that name cannot be used or is not known.  `-S` prints
+  `Fileset <n>, to <name>:` in front of each.
+- Quota files are not copied, so the limits are lost.
+- Files with link count 0 were deleted while they were in use.  They are not
+  copied.
+- Messages have `(file <n>)` in place of `(tag <n>)`, and a file in
+  `lost+found` is named after its file number.
+- Files are not checked for mcells that their map leaves out, and there is no
+  message about [areas that no file has](#areas-that-no-file-has).
+- If the check of the volumes finds errors, the line with their number is
+  printed once, in front of all filesets.
+- A disk that [does not belong to the filesystem any
+  more](#format-version-5) is left out, with the same message as for a check.
+
+Volume 1 is always needed.  Without it `-S` says `volume 1 is missing, and
+nothing can be found without it` and exits with 8.  Another missing volume is
+named, and what can be found without it is copied.
+
+These messages say that something can be missing.  Each counts as a problem.
+
+| Message | Meaning |
+|---------|---------|
+| `The log is damaged (<why>): the last changes can be missing.` | |
+| `The log has changes for a volume that was not given.` | |
+| `Volume <v> is missing: files can lack a part, or be missing.` | |
+| `The table of volumes cannot be used (<why>): volumes can be missing.` | |
+| `The map of the cell file of volume <v> is lost: <n> of its blocks were found on the volume, others can be missing.` | |
+| `The cells cannot be checked: parts of files can be missing without a message.` | For example because a volume is missing. |
+| `Block of cells <n> of volume <v> cannot be used: files can be missing.` | |
+| `The directory of filesets cannot be used (<why>): files are looked for by their cells.` | |
+| `A block of the directory of filesets cannot be used (<why>): files are looked for by their cells.` | |
+| `The file directory of fileset <n> cannot be used (<why>): files are looked for by their cells.` | |
+| `The file directory is damaged for the numbers <a> to <b> (<why>): files can be missing.` | Those that have a first cell are still found. |
+| `There is no fileset.` | Nothing is copied. |
+| `"<name>" (file <n>): left out, its number is too large for this program` | `-S` copies files with numbers of up to 32 bits. |
+| `Fileset <n> has numbers up to <m>: files above <k> are left out.` | The same. |
+| `"<name>" (file <n>): not complete: the file has lost a part of its extent map (<why>)` | Or `of its cells`. |
+| `"<name>" (file <n>): <m> blocks could not be read` | They are holes in the copy. |
+
+The exit status is 0 without a problem and 4 with one, also if there is no
+fileset.  It is 8 if the copy could not start or was stopped, for example
+because volume 1 is missing, a volume has no good header of version 5 or has
+features that this program does not know, or the volumes do not belong
+together.
+
 ## Volumes of Tru64 UNIX
 
 `-S` also copies the files of a domain that Tru64 UNIX made, of the on-disk
@@ -2274,7 +2344,7 @@ With `-S`, the codes are:
 |------|---------|
 | 0 | No problems.  Set-id bits and capabilities that were left out do not count. |
 | 4 | Something is missing or incomplete, was not restored, or could not be checked. |
-| 8 | The copy could not start or was stopped: the volume cannot be opened, the target cannot be used or is not empty, the target is full or cannot be written, no fileset is found in a domain of Tru64 UNIX, or not enough memory. |
+| 8 | The copy could not start or was stopped: the volume cannot be opened, the target cannot be used or is not empty, the target is full or cannot be written, no fileset is found in a domain of Tru64 UNIX, [a case of version 5](#volumes-of-version-5), or not enough memory. |
 | 16 | Wrong usage. |
 
 ## Limits

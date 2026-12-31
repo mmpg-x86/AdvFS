@@ -2887,6 +2887,110 @@ hdr_copies(void)
 	advfs5_vol_close(&v);
 }
 
+/* Nothing of a block is left */
+static void
+wipe(uint64_t blk)
+{
+	void *p = calloc(1, bs);
+
+	CHECK(p != NULL && pwrite(fd, p, bs, (off_t)(blk * bs)) == (ssize_t)bs);
+	free(p);
+}
+
+/* Copy the files out, and look at the copy with a script */
+static void
+saved(int line, int want, const char *text, const char *script)
+{
+	char args[80], cmd[1024];
+
+	snprintf(args, sizeof(args), "-S %s.out", path);
+	expect(line, run(FSCK_PATH, args, ""), want, text);
+	snprintf(cmd, sizeof(cmd), "cd %s.out && chmod -R u+rwX . && "
+	    "{ %s; } 2>&1", path, script);
+	if (sh(cmd) != 0) {
+		printf("FAIL: line %d: blocks of %u: the copy is not right: "
+		    "%s\n", line, bs, out);
+		nfail++;
+	}
+	snprintf(cmd, sizeof(cmd), "rm -r %s.out", path);
+	CHECK(sh(cmd) == 0);
+}
+
+#define IS_TINY(name)	"[ \"$(cat '" name "')\" = hello ]"
+#define IS_LINK		"[ \"$(readlink link)\" = folder ]"
+#define ALL_FILES	IS_TINY("tiny") " && [ tiny -ef folder/again ] && "  \
+	IS_LINK " && [ -f attr ] && [ ! -s attr ] && [ -s tree ] && "	\
+	"[ ! -e lost+found ]"
+
+static void
+saving(void)
+{
+	const size_t len = (size_t)(64U + NEW_BLKS + 1U) * bs;
+	uint8_t *mem = calloc(1, len), *bad = calloc(1, len);
+	char size[64];
+
+	CHECK(mem != NULL && bad != NULL);
+	if (mem == NULL || bad == NULL)
+		return;
+	/* Nothing is only in the log */
+	log_tiny("hello");
+	FSCK("-p", 0, "the log was replayed.\n");
+	keep(mem, false);
+	saved(__LINE__, 0, "4 files copied, 0 problems", ALL_FILES);
+	snprintf(size, sizeof(size), "[ $(wc -c < tree) = %u ]",
+	    5U * bs - 100U);
+	saved(__LINE__, 0, "4 files copied, 0 problems", size);
+	/* The volume is only read, and what is in the log counts */
+	log_tiny("HELLO");
+	keep(bad, false);
+	saved(__LINE__, 0, "4 files copied, 0 problems",
+	    "[ \"$(cat folder/again)\" = HELLO ]");
+	log_tiny("hello");
+	FSCK("-p", 0, "the log was replayed.\n");
+	keep(mem, true);
+
+	/* Without the directories the cells say which files there are */
+	wipe(files + 1U);
+	saved(__LINE__, 4, "4 files copied, ", ALL_FILES);
+	wipe(filesets + 1U);
+	saved(__LINE__, 4, "files are looked for by their cells", ALL_FILES);
+	keep(mem, true);
+	lost_file();
+	saved(__LINE__, 4, "4 files copied, ", "[ -e tiny ]");
+	keep(mem, true);
+
+	/* And the blocks of cells are found without their map */
+	wipe(cells + 1U);
+	saved(__LINE__, 4, "4 files copied, 1 problems", ALL_FILES);
+	wipe(ADVFS_R64(hdr.meta_copy));
+	saved(__LINE__, 4, "The map of the cell file of volume 1 is lost: 1 of "
+	    "its blocks were found", ALL_FILES);
+	/* A block of another place, or without its checksum, is none */
+	IN_CELL(C_TINY, ADVFS5_CR_FILE, advfs5_file_t, r->mtime = 0);
+	CHECK(pwrite(fd, "x", 1, (off_t)((cells + 2U) * bs + bs - 1U)) == 1);
+	saved(__LINE__, 4, "There is no fileset.\n0 files copied, ",
+	    "[ -z \"$(ls -A)\" ]");
+	keep(mem, true);
+
+	/* Without its folder a file keeps its number */
+	wipe(root);
+	saved(__LINE__, 4, "4 files copied, ",
+	    "cd lost+found && " IS_TINY("#19/again") " && [ -s '#16' ]");
+	keep(mem, true);
+	wipe(new + B_FOLDER);
+	saved(__LINE__, 4, "4 files copied, ", IS_TINY("tiny") " && " IS_LINK
+	    " && [ -d folder ]");
+	keep(mem, true);
+	/* A file with a part of its blocks says so */
+	wipe(new + B_LEAF2);
+	saved(__LINE__, 4, "\"tree\" (file 16)", IS_TINY("tiny")
+	    " && [ -e tree ]");
+	keep(mem, true);
+	good(__LINE__);
+	free(mem);
+	free(bad);
+}
+
 static void
 fsck(void)
 {
@@ -2905,7 +3009,7 @@ fsck(void)
 	keep(mem, false);
 	refused(__LINE__, "-n", 0, "CLEAN\n", mem);
 	refused(__LINE__, "-p", 0, "3 files, 2 folders, 1 other, ", mem);
-	refused(__LINE__, "-S /nonexistent", 8, "-S does not know it", mem);
+	refused(__LINE__, "-S /nonexistent/a", 8, "/nonexistent/a", mem);
 	written_behind();
 	keep(bad, false);
 	refused(__LINE__, "-n", 0, "CLEAN\n", bad);
@@ -6526,6 +6630,7 @@ main(void)
 		headers();
 		show();
 		fsck();
+		saving();
 		secrets();
 		spares();
 		space();

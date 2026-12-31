@@ -859,12 +859,9 @@ main(int argc, char *argv[])
 			printf("%s has version 5 already.\n", argv[i]);
 			return EX_OPER;
 		}
-		if (salvage == NULL)
-			return v5_run(&argv[i], (uint32_t)(argc - i), mode,
-			    strict);
-		fprintf(stderr, "fsck_advfs: %s has version 5 of the format, "
-		    "and -S does not know it yet\n", argv[i]);
-		return EX_OPER;
+		return salvage != NULL ? v5_save(&argv[i],
+		    (uint32_t)(argc - i), salvage) : v5_run(&argv[i],
+		    (uint32_t)(argc - i), mode, strict);
 	}
 	if (rc == ADVFS_E_BAD_VERSION) {
 		/* If there was no message this has it, and ends the same */

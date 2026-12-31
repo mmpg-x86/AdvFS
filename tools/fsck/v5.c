@@ -31,6 +31,7 @@
 #include "advfs5_fs.h"
 #include "advfs5_jrnl.h"
 #include "advfs5_lost.h"
+#include "advfs5_salvage.h"
 #include "advfs5_vol.h"
 #include "advfs_upgrade_end.h"
 
@@ -574,44 +575,88 @@ run(advfs5_dev_t *v, uint32_t n, enum mode mode, bool strict)
 	return any && ret == EX_CLEAN ? EX_FIXED : ret;
 }
 
-int
-v5_run(char *const *paths, uint32_t n, enum mode mode, bool strict)
+static void
+close_all(advfs5_dev_t *v, uint32_t n)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++)
+		advfs5_vol_close(&v[i]);
+	free(v);
+}
+
+/* Open the volumes, and leave out those that do not belong to the others any
+ * more: *nused are left.  NULL: this has been reported.  All *nopen have to be
+ * closed with close_all(). */
+static advfs5_dev_t *
+open_all(char *const *paths, uint32_t n, bool rw, uint32_t *nopen,
+    uint32_t *nused)
 {
 	advfs5_dev_t *v = calloc(n, sizeof(*v));
-	uint32_t i, nopen, nused = n;
-	int rc = ADVFS_E_OK, ret = EX_OPER;
+	int rc = ADVFS_E_OK;
+	uint32_t i;
 
+	*nopen = 0;
+	*nused = n;
 	if (v == NULL) {
 		fprintf(stderr, "fsck_advfs: not enough memory\n");
-		return EX_OPER;
+		return NULL;
 	}
-	for (nopen = 0; nopen < n && rc == ADVFS_E_OK; nopen++) {
-		rc = advfs5_vol_open(&v[nopen], paths[nopen], mode != M_CHECK);
+	for (i = 0; i < n && rc == ADVFS_E_OK; i++) {
+		rc = advfs5_vol_open(&v[i], paths[i], rw);
 		if (rc == ADVFS_E_CORRUPT)
 			fprintf(stderr, "%s: there is no good header of "
 			    "version 5.  Leave it out if it was removed from "
-			    "the filesystem.\n", paths[nopen]);
+			    "the filesystem.\n", paths[i]);
+		*nopen = i + 1U;
 		if (rc != ADVFS_E_OK)
 			continue;
-		v[nopen].cut_log = true;
-		if (v[nopen].in_use)
+		v[i].cut_log = true;
+		if (v[i].in_use)
 			printf("%s: the volume is in use: what is reported "
-			    "can be wrong.\n", paths[nopen]);
-		if (v[nopen].newer) {
+			    "can be wrong.\n", paths[i]);
+		if (v[i].newer) {
 			printf("%s: the volume has features that this program "
-			    "does not know\n", paths[nopen]);
+			    "does not know\n", paths[i]);
 			rc = ADVFS_E_BAD_VERSION;
 		}
 	}
 	if (rc == ADVFS_E_OK) {
-		rc = advfs5_fs_pick(v, &nused, stdout);
+		rc = advfs5_fs_pick(v, nused, stdout);
 		if (rc != ADVFS_E_OK)
 			fprintf(stderr, "fsck_advfs: not enough memory\n");
 	}
 	if (rc == ADVFS_E_OK)
-		ret = run(v, nused, mode, strict);
-	for (i = 0; i < nopen; i++)
-		advfs5_vol_close(&v[i]);
-	free(v);
+		return v;
+	close_all(v, *nopen);
+	return NULL;
+}
+
+int
+v5_run(char *const *paths, uint32_t n, enum mode mode, bool strict)
+{
+	uint32_t nopen, nused;
+	advfs5_dev_t *v = open_all(paths, n, mode != M_CHECK, &nopen, &nused);
+	int ret;
+
+	if (v == NULL)
+		return EX_OPER;
+	ret = run(v, nused, mode, strict);
+	close_all(v, nopen);
 	return ret;
+}
+
+int
+v5_save(char *const *paths, uint32_t n, const char *dir)
+{
+	uint32_t nopen, nused;
+	advfs5_dev_t *v = open_all(paths, n, false, &nopen, &nused);
+	int rc;
+
+	if (v == NULL)
+		return EX_OPER;
+	rc = advfs5_salvage(v, nused, dir, 0, stdout);
+	close_all(v, nopen);
+	return rc == ADVFS_E_OK ? EX_CLEAN : rc == ADVFS_E_CORRUPT ? EX_LEFT :
+	    EX_OPER;
 }
