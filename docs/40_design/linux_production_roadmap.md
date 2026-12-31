@@ -1,5 +1,7 @@
 # AdvFS roadmap
 
+See [the stability roadmap](stability.md) for compatibility checks by version and the order of validation.
+
 Agreed 2026-12-24, rewritten 2026-12-27. Earlier versions of this file, with
 the step tables, the version 5 plan and the design decision checkpoints of March
 2026, are in the git history of this file.
