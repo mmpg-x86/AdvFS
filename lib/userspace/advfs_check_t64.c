@@ -765,7 +765,8 @@ set_deleted(const struct t64_ck *ck, uint32_t num)
 	advfs_tag_t tag;
 
 	if ((int32_t)num <= 0 || set_of(ck, num) != NULL || advfs_t64_tag(
-	    &ck->t, &ck->t.setdir, num, &tag, &c) != ADVFS_E_OK)
+	    &ck->t, &ck->t.setdir, ck->setdir_pages, num, &tag, &c) !=
+	    ADVFS_E_OK)
 		return false;
 	fe = advfs_t64_rec(&ck->t, false, &c, ADVFS_BSR_BFS_ATTR, sizeof(*fe),
 	    NULL, &mc);
@@ -902,8 +903,8 @@ set_seq(const struct t64_ck *ck, const advfs_t64_set_t *s)
 	advfs_cell_ref_t c;
 	advfs_tag_t tag;
 
-	return advfs_t64_tag(&ck->t, &ck->t.setdir, s->tag, &tag, &c) ==
-	    ADVFS_E_OK ? tag.seq : 0;
+	return advfs_t64_tag(&ck->t, &ck->t.setdir, ck->setdir_pages, s->tag,
+	    &tag, &c) == ADVFS_E_OK ? tag.seq : 0;
 }
 
 static void
@@ -915,6 +916,7 @@ tables_check(struct t64_ck *ck)
 	uint32_t i, k;
 	struct id id;
 
+	ck->setdir_pages = advfs_t64_tag_pages(&ck->t, &ck->t.setdir);
 	for (i = 0; i < dom->nvol; i++) {
 		volume(ck, &dom->vol[i]);
 		if (ck->rbmt != NULL)

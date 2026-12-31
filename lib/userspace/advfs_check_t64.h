@@ -48,6 +48,7 @@ struct t64_ck {
 	advfs_check_res_t *res;
 	struct t64_table *bmt, *rbmt;	/* for each volume; version 3 has no
 					 * RBMT */
+	uint32_t	 setdir_pages;	/* of the directory of the filesets */
 	const char	*kind[MAX_KINDS];
 	uint32_t	 kindcnt[MAX_KINDS];
 	uint32_t	 nkinds;

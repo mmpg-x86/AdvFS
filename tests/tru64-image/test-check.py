@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 
@@ -369,6 +370,25 @@ def structures(t):
             look('clone, ' + what, d, 'Fileset "copy": ' + want % n.tag[0])
 
 
+def tag_directory(t):
+    """The number of its pages is lost, and its map goes on over the rest of a
+    large volume.  To look at all of that once is fast, but not for each tag."""
+    d = Case(t.tmp, 'tags').domain(1024, version=4)
+    s = FileSet(d, 'set')
+    small_and_large(s)
+    d.finish()
+    m, off = s.dirbf.pg(0)
+    struct.pack_into('<I', m, off + 20, 0)      # unInitPg
+    off = s.dirbf.xt_off + 60
+    page, blk, end, term = struct.unpack_from('<4I', m, off)
+    assert (page, term) == (0, TERM) and end > 0
+    struct.pack_into('<I', m, off + 8, (len(m) // 512 - blk) // 16)
+    start = time.monotonic()
+    rc, log = t.run(d.vols[0].path)
+    if rc != 4 or time.monotonic() - start > 60:
+        fail('long tag directory: exit status', rc, log)
+
+
 def random_damage(t, seed, runs):
     rnd = random.Random(seed)
     found = 0
@@ -416,6 +436,7 @@ def main(argv):
         damaged(t)
         special(t)
         structures(t)
+        tag_directory(t)
         random_damage(t, seed, runs)
     finally:
         shutil.rmtree(t.tmp)

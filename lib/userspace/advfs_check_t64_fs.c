@@ -1382,6 +1382,7 @@ void
 advfs_t64_check_files(struct t64_ck *ck, const advfs_t64_set_t *s)
 {
 	char nm[4U * ADVFS_BFS_NAME_SZ + 8U];
+	const uint32_t pages = s->src.td_pages;
 	const advfs_fileset_entry_t *a;
 	advfs_mcell_t mc;
 	struct set_ck sc;
@@ -1399,15 +1400,15 @@ advfs_t64_check_files(struct t64_ck *ck, const advfs_t64_set_t *s)
 	if (a == NULL)
 		return;			/* reported when it was opened */
 	sc.attr = *a;
-	sc.nf = advfs_t64_tag_pages(&ck->t, &s->tagdir) * ADVFS_TD_TAGS_PG;
+	sc.nf = pages * ADVFS_TD_TAGS_PG;
 	sc.f = calloc((size_t)sc.nf + 1U, sizeof(*sc.f));
 	if (sc.f == NULL) {
 		ck->res->nomem = true;
 		return;
 	}
 	for (i = 1; i < sc.nf && !ck->res->nomem; i++) {
-		if (advfs_t64_tag(&ck->t, &s->tagdir, i, &tag, &sc.f[i].cell) !=
-		    ADVFS_E_OK)
+		if (advfs_t64_tag(&ck->t, &s->tagdir, pages, i, &tag,
+		    &sc.f[i].cell) != ADVFS_E_OK)
 			continue;
 		sc.f[i].seq = tag.seq;
 		sc.f[i].flags = F_USED;

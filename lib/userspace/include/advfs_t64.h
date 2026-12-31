@@ -168,12 +168,17 @@ int  advfs_t64_map(const advfs_t64_t *t, bool rsvd,
 const void *advfs_t64_rec(const advfs_t64_t *t, bool rsvd,
     const advfs_cell_ref_t *prim, uint32_t type, size_t min, uint32_t *len,
     advfs_mcell_t *mc);
-/* The primary mcell of a tag in use.  Only the number and the sequence of
- * *tag are set, in the order of the host. */
-int  advfs_t64_tag(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t num,
-    advfs_tag_t *tag, advfs_cell_ref_t *c);
-/* How many pages of a tag directory are in use */
+/* The primary mcell of a tag in use, in a tag directory with this many pages.
+ * Only the number and the sequence of *tag are set, in the order of the
+ * host. */
+int  advfs_t64_tag(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t pages,
+    uint32_t num, advfs_tag_t *tag, advfs_cell_ref_t *c);
+/* How many pages of a tag directory are in use.  In a damaged one this looks at
+ * all pages, so ask once and not for each tag. */
 uint32_t advfs_t64_tag_pages(const advfs_t64_t *t, const advfs_map_t *dir);
+/* The same with one page read.  In a damaged one it can be too many: then what
+ * a tag leads to has to be compared with the tag. */
+uint32_t advfs_t64_tag_limit(const advfs_t64_t *t, const advfs_map_t *dir);
 /* The file of a set with this primary mcell, also if it is one of those that no
  * user sees.  Its map has all of its own blocks, and a clone those of the
  * original, but not the frag. */

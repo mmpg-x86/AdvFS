@@ -708,13 +708,14 @@ tag_find(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t pages,
 }
 
 /*
- * How many pages of a tag directory are in use.  The place of tag 0, which
+ * How many pages of a tag directory can be in use.  The place of tag 0, which
  * does not exist, has the number of the first page that was never written.
+ * *lost: that is damaged, so some of the pages can have anything.
  */
 static uint32_t
-tag_pages(const advfs_t64_t *t, const advfs_map_t *dir)
+tag_limit(const advfs_t64_t *t, const advfs_map_t *dir, bool *lost)
 {
-	uint32_t i, uninit = 0, npages = dir->npages;
+	uint32_t uninit = 0, npages = dir->npages;
 	advfs_tdir_pg_t td;
 
 	if (npages > UINT32_MAX / ADVFS_TD_TAGS_PG - 1U)
@@ -723,10 +724,20 @@ tag_pages(const advfs_t64_t *t, const advfs_map_t *dir)
 		npages = dir->nblks;
 	if (page_read(t, dir, 0, &td) == ADVFS_E_OK)
 		uninit = ADVFS_R32(td.tMapA[0].u.anchor.unInitPg);
-	if (uninit > 0 && uninit <= npages)
-		return uninit;
-	/* It is lost: the pages have their numbers */
-	for (i = npages; i > 0; i--) {
+	*lost = uninit == 0 || uninit > npages;
+	return *lost ? npages : uninit;
+}
+
+/* How many are in use.  This can read all of them, so not for each tag. */
+static uint32_t
+tag_pages(const advfs_t64_t *t, const advfs_map_t *dir)
+{
+	advfs_tdir_pg_t td;
+	bool lost;
+	uint32_t i = tag_limit(t, dir, &lost);
+
+	/* The pages have their numbers */
+	for (; lost && i > 0; i--) {
 		if (page_read(t, dir, i - 1U, &td) == ADVFS_E_OK &&
 		    ADVFS_R32(td.tpPgHdr.currPage) == i - 1U)
 			break;
@@ -2323,10 +2334,18 @@ advfs_t64_rec(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 }
 
 int
-advfs_t64_tag(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t num,
-    advfs_tag_t *tag, advfs_cell_ref_t *c)
+advfs_t64_tag(const advfs_t64_t *t, const advfs_map_t *dir, uint32_t pages,
+    uint32_t num, advfs_tag_t *tag, advfs_cell_ref_t *c)
 {
-	return tag_find(t, dir, tag_pages(t, dir), num, tag, c);
+	return tag_find(t, dir, pages, num, tag, c);
+}
+
+uint32_t
+advfs_t64_tag_limit(const advfs_t64_t *t, const advfs_map_t *dir)
+{
+	bool lost;
+
+	return tag_limit(t, dir, &lost);
 }
 
 uint32_t
