@@ -10,7 +10,7 @@
 set -u
 umount /mnt/test 2>/dev/null
 cat > /tmp/failed.py <<'P'
-import ctypes, errno, fcntl, mmap, os, struct, subprocess, sys, threading, time
+import ctypes, errno, fcntl, hashlib, mmap, os, struct, subprocess, sys, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
 TRU64 = len(sys.argv) > 1
 MOUNT = ['mount', '-t', 'advfs', '-o', 'tru64_write' if TRU64 else 'defaults']
@@ -200,6 +200,39 @@ def crash(fd, want):
     switch([])
     run(*MOUNT, DEV, M)
 
+def disk():
+    """What the device has, not what is in its page cache"""
+    h, at = hashlib.md5(), 0
+    d = os.open(VDA, os.O_RDONLY | os.O_DIRECT)
+    buf = mmap.mmap(-1, 1 << 20)
+    while n := os.preadv(d, [buf], at):
+        h.update(buf[:n])
+        at += n
+    os.close(d)
+    return h.hexdigest()
+
+def read_only(name, fd):
+    """There are blocks that could not be cleared either. Nobody writes to the volume after a remount."""
+    if try_fsync(fd) != errno.EIO:
+        fail(name + ': no error from fsync')
+    ro = os.open(f, os.O_RDONLY)
+    os.close(fd)
+    run('mount', '-o', 'remount,ro', M)
+    switch([])
+    before = disk()
+    os.pread(ro, 1 << 20, 0)
+    try_fsync(ro)                       # this one only tells of the old error
+    try_fsync(ro)
+    run('sync')
+    if disk() != before:
+        fail(name + ': fsync has written to a read-only volume')
+    os.close(ro)
+    run('umount', M)
+    if TRU64 and disk() != before:      # ours gets an empty log with the unmount
+        fail(name + ': the unmount has written to a read-only volume')
+    run('dmsetup', 'remove', 'failed')
+    print(name, flush=True)
+
 def test(how, tail):
     """@tail: the block that has the old end in it fails too"""
     name = how + (', with the last block' if tail else '')
@@ -234,6 +267,9 @@ def test(how, tail):
         print('%s: %d bytes' % (name, len(gone)), flush=True)
         run('umount', M)
         run('dmsetup', 'remove', 'failed')
+        return
+    if how == 'read-only':
+        read_only(name, fd)
         return
     if how == 'sync':
         run('sh', '-c', 'sync; true')
@@ -341,7 +377,7 @@ def test(how, tail):
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'old size', 'held', 'held, then good',
-            'synced direct', 'moved', 'late', 'still broken'):
+            'synced direct', 'moved', 'late', 'still broken', 'read-only'):
     if TRU64 and how in ('direct', 'synced direct', 'moved'):
         continue             # not there yet
     for tail in False, True:

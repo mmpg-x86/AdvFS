@@ -284,7 +284,8 @@ int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	if (ret)
 		return ret;
 	/* See advfs_fsync() */
-	if (S_ISREG(inode->i_mode) && (advfs_uw_any(uw) ||
+	if (S_ISREG(inode->i_mode) && !sb_rdonly(inode->i_sb) &&
+	    (advfs_uw_any(uw) ||
 	    i_size_read(inode) > READ_ONCE(uw->safe_size)))
 		mark_inode_dirty_sync(inode);
 	ret = sync_inode_metadata(inode, 1);
@@ -446,6 +447,10 @@ static int t64_store_inode(struct inode *inode)
 
 	if (!T64_SB(sb)->jnl)
 		return -EROFS;
+	/* The volume is marked as unmounted then. What could not be stored
+	 * before that waits for a mount that writes. */
+	if (sb_rdonly(sb))
+		return 0;
 	mutex_lock(&ti->map_lock);
 	while (S_ISREG(inode->i_mode) &&
 	    (i_size_read(inode) > ti->uw.safe_size || advfs_uw_any(&ti->uw))) {
