@@ -167,10 +167,17 @@ if [ ! -f "$PROGRAMS" ]; then
 	PATH=$PATH:/usr/sbin mke2fs -q -t ext4 -O ^has_journal -m 0 -i 8192 \
 	    -d "$tar" "$PROGRAMS.new" "${mb}m" || die "cannot make $PROGRAMS"
 	rm "$tar"
-	# Another run can still need its own one, for the VMs it will start
-	find "$DATA_DIR/qemu" -maxdepth 1 -name 'programs-*.img' -mtime +1 -delete
 	mv "$PROGRAMS.new" "$PROGRAMS"
+	# Another run can still need its own one, for the VMs it will start. It
+	# has a lock on it then.
+	find "$DATA_DIR/qemu" -maxdepth 1 -name 'programs-*.img' -mtime +1 \
+	    ! -path "$PROGRAMS" -exec flock -n -x {} rm {} \; || true
 fi
+# Kept until this script and all its VMs have ended. Older versions of this
+# script only look at the time.
+exec {programs_fd}<"$PROGRAMS"
+flock -s "$programs_fd"
+touch "$PROGRAMS"
 flock -u 9
 
 I="$WORK/initrd"
