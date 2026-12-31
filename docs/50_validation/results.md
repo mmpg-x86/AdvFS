@@ -174,6 +174,8 @@ All rounds below are with the corrected disk.
 | Version 4, MySQL (ended by the time limit) | 41 | 36 | 5 | 6,636 | 67 |
 | Version 5, PostgreSQL | 49 | 41 | 8 | 56,900 | 66 |
 | Version 5, MySQL | 62 | 50 | 12 | 29,259 | 47 |
+| Version 5 at `0b4d8cd7`, PostgreSQL | 90 | 72 | 18 | 127,853 | 54 |
+| Version 5 at `0b4d8cd7`, MySQL | 93 | 70 | 23 | 40,827 | 50 |
 
 No confirmed write was lost. No database check and no `fsck` found damage. KASAN,
 lockdep and the module reported nothing, so no bug in the kernel module was
@@ -186,8 +188,11 @@ A short repeat on main at `d0b03e01` gave the same: all 235 tests of the
 PostgreSQL main suite passed in 435 s with the start of the VM, and 13 rounds
 under PostgreSQL with 10 power cuts and 15,004 confirmed writes lost nothing.
 
+`0b4d8cd7` is the version 5 branch with a later fix for failed writes. Only the
+crash rounds ran on it, not the test suites.
+
 On versions 4 and 5 a round takes 45 to 80 s, after 2 to 12 minutes of
-preparation. An hour gives 40 to 60 rounds.
+preparation. An hour gives 40 to 70 rounds.
 
 ### The corrected disk
 
