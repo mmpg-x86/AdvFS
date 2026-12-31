@@ -2381,6 +2381,9 @@ test_cut_damaged(void)
  *	2  both
  *	3  the next mcell is empty, and the run in front of that is a longer one
  *	4  the same, but it goes back to an mcell of the map
+ *	5  an extent behind a hole has a block behind the end of the volume
+ *	6  the same, and it has a page behind the end of the file
+ *	7  like 3, and the size is negative
  */
 static void
 test_cut_lost(void)
@@ -2391,15 +2394,20 @@ test_cut_lost(void)
 		"tag 10: what it had in pages 13-13 is lost,",
 		"tag 10: what it had in pages 15-15 is lost,",
 		"tag 10: what it had in pages 16-39 is lost,",
-		"tag 10: what it had in pages 16-39 is lost,"
+		"tag 10: what it had in pages 16-39 is lost,",
+		"tag 10: what it had in pages 13-15 is lost,",
+		"tag 10: what it had in pages 13-21 is lost,",
+		"tag 10: what it had from page 16 on is lost, and its size is "
+		    "not known\n"
 	};
+	advfs_fs_stat_t *st;
 	advfs_xtra_xt_t *xx;
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
 	uint32_t i, k;
 	int rc;
 
-	for (k = 0; k < 5; k++) {
+	for (k = 0; k < 8; k++) {
 		printf("== what a file has lost with a damaged extent, %u\n",
 		    k);
 		CHECK(sh("cp clean.img d.img") == 0);
@@ -2424,7 +2432,16 @@ test_cut_lost(void)
 			for (i = 2; i < 5; i++)
 				xx->bsXA[i].bfPage = ADVFS_W32(16);
 		}
-		if (k > 2) {
+		if (k == 5 || k == 6) {
+			xx->xCnt = ADVFS_W16(4);
+			xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+			xx->bsXA[2].bfPage = ADVFS_W32(k == 5 ? 15 : 1000);
+			xx->bsXA[2].vdBlk = ADVFS_W32(0x7ffffff0U);
+			xx->bsXA[3] = xx->bsXA[4];
+			if (k == 6)
+				xx->bsXA[3].bfPage = ADVFS_W32(1001);
+		}
+		if (k == 3 || k == 4 || k == 7) {
 			xx->xCnt = ADVFS_W16(2);
 			xx->bsXA[1].bfPage = ADVFS_W32(16);
 			xx->bsXA[1].vdBlk = ADVFS_W32(LONG + 32U);
@@ -2434,6 +2451,15 @@ test_cut_lost(void)
 		if (k == 4)
 			pg.bsMCA[6].nextMCId.cell = 4;
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT,
+		    sizeof(*st), NULL);
+		CHECK(st != NULL);
+		if (st == NULL)
+			return;
+		if (k == 7)
+			st->advfs_st_size = -1;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
 		CHECK(fsck("-y d.img") == 1);

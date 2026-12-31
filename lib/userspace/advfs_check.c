@@ -120,6 +120,7 @@ struct cut {
 	uint32_t	 page, end;	/* 0: up to its next block */
 	uint32_t	 doubt;		/* pages in front of these that can be
 					 * wrong */
+	bool		 no_size;	/* nor is it known how large it was */
 };
 
 /* A repair that did not work, known by the text of its message */
@@ -468,22 +469,27 @@ cut_add(struct ck *ck, const struct cut *c)
 
 /* What is lost with a damaged map that is going to be written as it was read */
 static void
-cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_map_t *map)
+cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_file_t *f)
 {
-	struct cut c = { num, seq, 0, 0, 0 };
+	const advfs_map_t *map = &f->map;
+	struct cut c = { num, seq, 0, 0, 0, !f->has_attr || f->attr.size < 0 };
 	const advfs_run_t *x;
-	uint32_t i, tail = map->nrun;
+	uint32_t i, k, tail = map->nrun;
 
 	/* A hole at the end can be there because the next entry is damaged */
 	while (map->err != ADVFS_MAP_RANGE && tail > 0 &&
 	    map->run[tail - 1U].blk == ADVFS_XTNT_TERM)
 		tail--;
-	/* A damaged entry also tells where the blocks in front of it end */
+	/* A damaged entry also tells where the blocks in front of it end.  If
+	 * its page is wrong, some of a hole there was no hole. */
 	for (i = 0; i < tail; i++) {
 		x = &map->run[i];
 		if (!x->bad)
 			continue;
-		c.page = x->page;
+		for (k = i; k > 0 && map->run[k - 1U].blk == ADVFS_XTNT_TERM &&
+		    !map->run[k - 1U].bad; )
+			k--;
+		c.page = map->run[k].page;
 		c.end = x->page + x->cnt;
 		c.doubt = i > 0 && x[-1].blk != ADVFS_XTNT_TERM ?
 		    x[-1].cnt - 1U : 0;
@@ -502,27 +508,27 @@ cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_map_t *map)
 		    map->ncell - 1U)))
 			c.doubt = x->cnt - 1U;
 	}
-	for (i = tail; i < map->nrun; i++) {
-		if (map->run[i].bad) {
-			c.page = map->run[i].page;
-			break;
-		}
-	}
 	cut_add(ck, &c);
 }
+
+#define NO_END	UINT64_MAX
 
 /* Pages of a file for one message, joined with those of the next cut */
 struct cutmsg {
 	uint32_t	 num;
 	uint32_t	 lines;		/* of this file */
-	uint64_t	 page, end;	/* end 0: none */
+	uint64_t	 page, end;	/* end 0: none, NO_END: not known */
 	bool		 parts;		/* there are good ones between them */
 };
 
 static void
 cutmsg_flush(struct ck *ck, struct cutmsg *m)
 {
-	if (m->end != 0)
+	if (m->end == NO_END)
+		fprintf(ck->opt->out, "tag %u: what it had from page %llu on "
+		    "is lost, and its size is not known\n", m->num,
+		    (unsigned long long)m->page);
+	else if (m->end != 0)
 		fprintf(ck->opt->out, "tag %u: what it had in %spages "
 		    "%llu-%llu is lost, and they read as zeros\n", m->num,
 		    m->parts ? "parts of the " : "",
@@ -595,7 +601,8 @@ cuts_print(struct ck *ck)
 			    "other lost ones can have wrong contents, too\n",
 			    c->num);
 		}
-		end = c->end != 0 && c->end < pages ? c->end : pages;
+		end = c->end != 0 && (c->end < pages || c->no_size) ? c->end :
+		    c->no_size ? NO_END : pages;
 		for (; k < f.map.nrun; k++) {
 			x = &f.map.run[k];
 			if (x->blk == ADVFS_XTNT_TERM ||
@@ -4254,7 +4261,7 @@ check_file(struct ck *ck, uint32_t num)
 		if (prob(ck, RISK, "tag %u %s, behind page %u", num, f.map.why,
 		    f.map.npages)) {
 			n = ck->ncut;
-			cuts_note(ck, num, t->seq, &f.map);
+			cuts_note(ck, num, t->seq, &f);
 			rc = map_store(ck, &f);
 			done(ck, rc, "writing the extent map");
 			if (rc == ADVFS_E_OK)
