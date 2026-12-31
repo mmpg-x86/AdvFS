@@ -163,7 +163,8 @@ again:
 		unsigned long state = READ_ONCE(inode->i_state);
 #endif
 
-		if (new || pos + length > i_size_read(inode) ||
+		if (new || READ_ONCE(ii->unsaved) ||
+		    pos + length > i_size_read(inode) ||
 		    i_size_read(inode) > READ_ONCE(ii->uw.safe_size) ||
 		    (state & (I_DIRTY_DATASYNC | I_SYNC)))
 			iomap->flags |= IOMAP_F_DIRTY;

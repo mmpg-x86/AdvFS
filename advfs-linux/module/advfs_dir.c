@@ -209,7 +209,7 @@ static struct dentry *advfs_get_parent(struct dentry *child)
 /* What nfsd has told a client must survive a crash */
 static int advfs_commit_metadata(struct inode *inode)
 {
-	int err = sync_inode_metadata(inode, 1);
+	int err = advfs_sync_inode(inode);
 	int ret = advfs_log_force(ADVFS_SB(inode->i_sb));
 
 	return err ? err : ret;

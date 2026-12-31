@@ -193,6 +193,10 @@ def crash(fd, want):
     switch([])
     put(fd, want, NEW, len(OLD))
     libc.sync_file_range(fd, ctypes.c_long(0), ctypes.c_long(0), 7)
+    synced(fd, want)
+
+def synced(fd, want):
+    """A direct write that syncs, to blocks that the file has had before. Then the disk is gone."""
     # So that the write needs no flush, and iomap can do without fsync
     dev = os.stat(DEV).st_rdev
     with open('/sys/dev/block/%d:%d/queue/write_cache' % (os.major(dev), os.minor(dev)), 'w') as x:
@@ -287,7 +291,7 @@ def test(how, tail):
     # All that was written together can have failed
     want = Want(OLD + NEW, len(OLD))
     mode = 0o600
-    if how == 'metadata':
+    if how in ('metadata', 'metadata, synced direct'):
         # The disk is well again, but the inode cannot be read to store the size. The next fsync has to do that.
         run('fsfreeze', '-f', M)            # so that nothing is left for the log, and the inode can leave the memory
         run('fsfreeze', '-u', M)
@@ -298,9 +302,12 @@ def test(how, tail):
             if try_fsync(fd) != errno.EIO:
                 fail('%s: no error from fsync %d without the inode' % (name, i))
         switch([])
-        good(name, fd)
-        os.close(fd)
-        remount()
+        if how == 'metadata':
+            good(name, fd)
+            os.close(fd)
+            remount()
+        else:
+            synced(fd, want)
         look(name, want, 0o644)
         print('%s: %d bytes' % (name, len(want)), flush=True)
         run('umount', M)
@@ -405,11 +412,9 @@ def test(how, tail):
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'old size', 'held', 'held, then good',
-            'synced direct', 'moved', 'late', 'still broken', 'read-only', 'metadata'):
-    if TRU64 and how in ('direct', 'synced direct', 'moved'):
+            'synced direct', 'moved', 'late', 'still broken', 'read-only', 'metadata', 'metadata, synced direct'):
+    if TRU64 and how in ('direct', 'synced direct', 'moved', 'metadata, synced direct'):
         continue             # not there yet
-    if not TRU64 and how == 'metadata':
-        continue             # our own volumes still have that error
     for tail in False, True:
         test(how, tail)
 print('%d failures' % bad)
