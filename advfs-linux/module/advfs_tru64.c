@@ -1413,6 +1413,7 @@ static struct inode *t64_alloc_inode(struct super_block *sb)
 	ti->cuts = 0;
 	advfs_uw_init_inode(&ti->uw);
 	ti->size_cuts = 0;
+	ti->skips = 0;
 	ti->stored_size = 0;
 	return &ti->vfs_inode;
 }

@@ -418,6 +418,7 @@ int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
 	struct super_block *sb = inode->i_sb;
+	const u32 skips = READ_ONCE(T64_I(inode)->skips);
 	const bool rdonly = sb_rdonly(sb);
 	int err, ret;
 	bool again;
@@ -443,7 +444,8 @@ int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	ret = ret ? ret : err;
 	/* It waits for a mount that writes. A remount can have been going on,
 	 * from or to read-only: then nothing was stored either. */
-	if (!ret && (rdonly || sb_rdonly(sb)) && t64_not_stored(inode))
+	if (!ret && (rdonly || skips != READ_ONCE(T64_I(inode)->skips)) &&
+	    t64_not_stored(inode))
 		ret = -EIO;
 	/* The inode can have been written before, with an error */
 	err = file_check_and_advance_wb_err(file);
@@ -733,8 +735,10 @@ static int t64_store_inode(struct inode *inode)
 		return -EIO;
 	/* The volume is marked as unmounted then. What could not be stored
 	 * before that waits for a mount that writes. */
-	if (sb_rdonly(sb))
+	if (sb_rdonly(sb)) {
+		WRITE_ONCE(ti->skips, READ_ONCE(ti->skips) + 1);
 		return 0;
+	}
 	mutex_lock(&ti->map_lock);
 	while (S_ISREG(inode->i_mode) &&
 	    (i_size_read(inode) > ti->uw.safe_size || advfs_uw_any(&ti->uw))) {
@@ -757,8 +761,10 @@ static int t64_store_inode(struct inode *inode)
 	}
 	err = t64_txn_begin(sb, 1);
 	if (err) {
-		if (err == -EROFS)	/* it has become read-only */
+		if (err == -EROFS) {	/* it has become read-only */
+			WRITE_ONCE(ti->skips, READ_ONCE(ti->skips) + 1);
 			err = 0;
+		}
 		goto out;
 	}
 	st = t64_txn_stat(inode);
