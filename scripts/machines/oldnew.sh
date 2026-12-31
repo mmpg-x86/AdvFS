@@ -15,7 +15,11 @@ OLD=$CT/oldnew
 in=$CT/state/oldnew-$format
 rm -r -f "${in:?}"
 mkdir -p "$in/volumes" "$OLD"
-cp -l "$OLD/$format"-* "$in/volumes/" 2>/dev/null
+# Each takes half a minute. The newest 10 builds, and 10 others
+builds=$(cd "$OLD" && printf '%s\n' "$format"-*.clean.list | grep -v '[*]' | sed 's/\.clean\.list$//' | sort)
+for b in $(tail -n 10 <<< "$builds"; head -n -10 <<< "$builds" | shuf -n 10); do
+	cp -l "$OLD/$b".* "$in/volumes/"
+done
 cp "$HARNESS/tests/machines/oldnew.py" "$HARNESS/tests/old-volumes/"{list,fill}.py "$in/"
 printf 'FORMAT=%s\nBUILD=%s\n' "$format" "new-$RANDOM" > "$in/settings"
 kernel=${KERNEL:-mainline-advfs-gcc-debug}
