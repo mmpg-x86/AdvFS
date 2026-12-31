@@ -5,12 +5,15 @@
 # written to the file later, and is good, must stay. For scripts/qemu-xfstests.sh, which runs it in a
 # VM:
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/failed-data.sh
-# MKFS_OPTIONS are for mkfs.advfs.
+# MKFS_OPTIONS are for mkfs.advfs. tru64-failed-data.sh is this file too, and uses
+# volumes in the layout of Tru64.
 set -u
 umount /mnt/test 2>/dev/null
 cat > /tmp/failed.py <<'P'
 import ctypes, errno, fcntl, mmap, os, struct, subprocess, sys
 libc = ctypes.CDLL(None, use_errno=True)
+TRU64 = len(sys.argv) > 1
+MOUNT = ['mount', '-t', 'advfs', '-o', 'tru64_write' if TRU64 else 'defaults']
 VDA, DEV, M, PG = '/dev/vda', '/dev/mapper/failed', '/mnt/test', 8192
 OTHER, OWN = b'other file data ', b'mine '
 USED = 100 << 20           # the file gets its blocks there
@@ -67,7 +70,7 @@ OLD, NEW, MORE = OWN * 5000, OWN * 60000, b'more ' * 7000
 
 def remount():
     run('umount', M)
-    run('mount', '-t', 'advfs', DEV, M)
+    run(*MOUNT, DEV, M)
 
 class Want:
     """What the file must have. Where the data could not be written that is zeros, or the data after all: with a part
@@ -133,8 +136,8 @@ def test(how, tail):
             d.write(OTHER * 65536)
         os.fsync(d.fileno())
     switch([])
-    run('sh', '-c', 'mkfs.advfs $MKFS_OPTIONS ' + DEV)
-    run('mount', '-t', 'advfs', DEV, M)
+    run('sh', '-c', 'mkfs.advfs %s $MKFS_OPTIONS %s' % ('-F -T' if TRU64 else '', DEV))
+    run(*MOUNT, DEV, M)
     fd = os.open(f, os.O_RDWR | os.O_CREAT, 0o644)
     os.pwrite(fd, OLD, 0)
     os.fsync(fd)
@@ -162,7 +165,7 @@ def test(how, tail):
         os.close(fd)
         run('umount', M)
         switch([])
-        run('mount', '-t', 'advfs', DEV, M)
+        run(*MOUNT, DEV, M)
         # It can have cleared some blocks in front of the first bad one
         size = os.stat(f).st_size
         if not len(OLD) <= size <= max(first, len(OLD)):
@@ -237,16 +240,20 @@ def test(how, tail):
     want.put(OWN * 9000, len(OLD))
     look(name + ', new data', want, mode)
     run('umount', M)
-    r = subprocess.run(['fsck_advfs', '-n', DEV], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    r = subprocess.run(['python3', '/images/check.py', DEV] if TRU64 else ['fsck_advfs', '-n', DEV],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if r.returncode:
         fail('%s: fsck: %s' % (name, r.stdout[-500:]))
     run('dmsetup', 'remove', 'failed')
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'moved', 'late', 'still broken'):
+    if TRU64 and how in ('direct', 'moved'):
+        continue             # not there yet
     for tail in False, True:
         test(how, tail)
 print('%d failures' % bad)
 sys.exit(bad != 0)
 P
-python3 -u /tmp/failed.py
+case $(cat /out/test) in *tru64*) [ -f /images/check.py ] || exit 77; set -- tru64;; *) set --;; esac
+python3 -u /tmp/failed.py "$@"
