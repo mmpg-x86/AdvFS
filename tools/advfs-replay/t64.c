@@ -240,6 +240,12 @@ print_state(const struct show *s)
 	if (r->unfinished > 0)
 		printf("log: %u changes were not finished, %u records are "
 		    "left out\n", r->unfinished, s->nleft);
+	if (r->crash && r->newer > 0)
+		printf("log: %u pages on the disk already have changes that "
+		    "are left out, a recovery sets them back\n", r->newer);
+	else if (r->crash && r->unsure)
+		printf("log: it is not known whether the disk already has "
+		    "changes that are left out\n");
 	if (r->cut) {
 		printf("log: its end is left out, as something before it is "
 		    "damaged or was never written\n");
@@ -253,7 +259,7 @@ print_state(const struct show *s)
 		    "the end are left out%s\n", r->left,
 		    r->left <= ADVFS_T64_LOG_WRITE ? "" : ".  These are many "
 		    "for one write, so the last changes can be missing");
-	return false;
+	return r->crash && (r->newer > 0 || r->unsure);
 }
 
 int

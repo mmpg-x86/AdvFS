@@ -1774,6 +1774,15 @@ log_apply(advfs_t64_t *t, bool raw)
 		    t->replay.left <= ADVFS_T64_LOG_WRITE ?
 		    "After a crash that is normal." : "These are many for one "
 		    "write, so the last changes can be missing.");
+	if (crash && rc == ADVFS_E_OK && t->replay.newer > 0)
+		note(t, "%u pages on the disk already have changes that are "
+		    "left out, so the log was damaged after they were "
+		    "written.  With the log they go back to older contents.",
+		    t->replay.newer);
+	else if (crash && rc == ADVFS_E_OK && t->replay.unsure)
+		note(t, "It is not known whether pages on the disk already "
+		    "have changes that are left out.  With the log these would "
+		    "go back to older contents.");
 	return ADVFS_E_OK;
 }
 

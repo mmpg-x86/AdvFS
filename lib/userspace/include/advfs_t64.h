@@ -62,6 +62,10 @@ typedef struct advfs_t64_replay {
 	bool		 torn;		/* the last write is not complete */
 	uint32_t	 left;		/* pages from its end to the newest one,
 					 * which are left out if torn */
+	uint32_t	 newer;		/* pages on the disk that have changes
+					 * which are left out, so that the
+					 * replay sets them back */
+	bool		 unsure;	/* if there are such pages */
 	bool		 none;		/* no page of it has a record */
 	bool		 junk;		/* but one of these was written */
 	uint32_t	 npages;	/* of the log */
