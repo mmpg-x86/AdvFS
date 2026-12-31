@@ -3,16 +3,18 @@
 #
 # A new fsck_advfs must not lose a file that an older one keeps.  Both repair
 # copies of the same damaged volumes, and the files that are left are compared.
-"""Usage: compare.py old-fsck new-fsck [-j jobs] [-k dir|any|map|all] [-o file]
-                  [first [count]]
+"""Usage: compare.py old-fsck new-fsck [-j jobs] [-k dir|any|map|tags|all]
+                  [-o file] [first [count]]
 
 For each number from first on, and for each kind of damage, a volume is
 damaged and repaired with -p and -y by both.  The exit status is 1 if the new one
 has lost something, or says that nothing is wrong any more with a domain that
 cannot be mounted.  The same if only the new one says so after it has changed a
 file whose extent map had some mcells of another one.  A repair with -p that the
-new one refuses is no loss, as -y is still possible.  With -o there is a line
-for each volume with a difference.
+new one refuses is no loss, as -y is still possible.  With damage of the tag
+directory it also is a loss if the new one frees a file that was good before the
+damage and is still complete, also when the old one does the same.  With -o
+there is a line for each volume with a difference.
 """
 
 import argparse
@@ -101,6 +103,20 @@ def listing(vols):
     return files, names
 
 
+def cells(vols):
+    """The files that the mcells know: tag, hash of the mcells, and the
+    type, size and hash of the file.  All mcells that are not free: tag, place
+    and hash.  And the tags that are in use."""
+    r = subprocess.run([DAMAGE, 'cells', *vols], stdout=subprocess.PIPE)
+    if r.returncode not in (0, 2):
+        raise RuntimeError('damage cells: %d' % r.returncode)
+    lines = [x.split(' ')[1:] for x in r.stdout.decode().split('\n') if x]
+    return [(x[0], x[1], tuple(x[2:])) for x in lines
+            if len(x) > 3], \
+        {tuple(x) for x in lines if len(x) == 3}, \
+        {x[0] for x in lines if len(x) == 1}
+
+
 def entries(names):
     """What each directory has"""
     out = collections.defaultdict(set)
@@ -143,6 +159,22 @@ def fsck(prog, mode, vols):
     return r.returncode, b'so nothing but the journal was' in r.stdout
 
 
+def freed(good, parts, rc, vols):
+    """The good files that are gone.  After 0 and 1 a file has to be in use,
+    after 4 it can wait for another repair.  And the mcells that are free now,
+    although their files have a name and are not there."""
+    if not good and not parts:
+        return []
+    found, places, _ = cells(vols)
+    files, _ = listing(vols)
+    there = set(files.values())
+    if rc not in (0, 1):
+        there |= {x for t, h, x in found}
+    places = {m[1] for m in places}
+    return [(t, x) for t, x in good.items() if x not in there] + \
+        [m for m in parts if m[1] not in places and m[0] not in files]
+
+
 def data(vols):
     out = []
     for v in vols:
@@ -163,7 +195,7 @@ def compare(job):
     with tempfile.TemporaryDirectory(dir=args.tmp) as tmp:
         bad = [os.path.join(tmp, 'bad%d' % i) for i in range(len(base))]
         copy(base, bad)
-        first, _ = listing(base)
+        first, names = listing(base)
         r = subprocess.run([DAMAGE, kind, str(seed), *bad],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         res['damage'] = r.stdout.decode(errors='replace').strip()
@@ -173,6 +205,22 @@ def compare(job):
         if r.returncode != 0:
             raise RuntimeError('damage: %d' % r.returncode)
         before = data(bad)
+        good, parts, named, whole = {}, set(), set(), set()
+        if kind == 'tags':
+            (was, mwas, _), (here, mhere, tags) = cells(base), cells(bad)
+            here = set(here)
+            good = {t: x for t, h, x in was
+                    if (t, h, x) in here and first.get(t) == x and
+                    t in names.values()}
+            whole = {t for t, h, x in was if (t, h, x) in here}
+            # Mcells of files that still have a name, but no tag any more
+            named = set(listing(bad)[1].values())
+            parts = {m for m in mwas & mhere
+                     if m[0] not in tags and m[0] in named}
+        if ' its-blocks' in res['damage']:
+            # Without a name, and with blocks that others have as well, a file
+            # looks like one that was deleted
+            good = {t: x for t, x in good.items() if t in named}
         for mode in '-p', '-y':
             got, wrong = {}, {}
             for who, prog in ('old', args.old), ('new', args.new):
@@ -180,7 +228,8 @@ def compare(job):
                         for i in range(len(base))]
                 copy(bad, vols)
                 rc, journal = fsck(prog, mode, vols)
-                got[who] = rc, listing(vols), data(vols) != before
+                got[who] = rc, listing(vols), data(vols) != before, \
+                    freed(good, parts, rc, vols)
                 # It says that all is well, but a file is not what it was
                 wrong[who] = kind == 'map' and rc in (0, 1) and \
                     any(got[who][1][0].get(k) != v for k, v in first.items()
@@ -188,15 +237,24 @@ def compare(job):
             # Of the new one: a domain without errors that cannot be mounted
             mount = rc in (0, 1) and subprocess.run(
                 [DAMAGE, 'supers', *vols]).returncode != 0
-            (rc1, (f1, n1), w1), (rc2, (f2, n2), w2) = got['old'], got['new']
+            (rc1, (f1, n1), w1, freed1), (rc2, (f2, n2), w2, freed2) = \
+                got['old'], got['new']
             # With 4 or 8 and nothing written the files are as they were, and that
             # is from the new one, too.  8 is for a destroyed superblock.
             refuses = rc2 in (4, 8) and (journal or not w2)
+            lost = missing(f1, f2, first, n1, n2)
+            if kind == 'tags':
+                # Not what is left of a damaged file, or a second file made from
+                # a copy of an mcell
+                lost = [x for x in lost if x[1][0] == DIR and
+                        x[0] in whole or x[1][0] != DIR and
+                        x[1] in first.values() and x[1] not in f2.values()]
             res[mode] = {
+                'freed': [] if refuses else freed2,
+                'old freed': freed1,
                 'old': rc1, 'new': rc2,
                 'refuses': refuses and w1,
-                'lost': [] if refuses else
-                        missing(f1, f2, first, n1, n2),
+                'lost': [] if refuses else lost,
                 'more': missing(f2, f1, first, n2, n1),
                 'names': len(set(n1) - set(n2)),
                 'writes': w2 and not w1,
@@ -213,14 +271,16 @@ def main():
     p.add_argument('old')
     p.add_argument('new')
     p.add_argument('-j', dest='jobs', type=int, default=4)
-    p.add_argument('-k', dest='kind', choices=('dir', 'any', 'map', 'all'),
+    p.add_argument('-k', dest='kind',
+                   choices=('dir', 'any', 'map', 'tags', 'all'),
                    default='all')
     p.add_argument('-o', dest='log')
     p.add_argument('first', nargs='?', type=int, default=1)
     p.add_argument('count', nargs='?', type=int, default=200)
     args = p.parse_args()
     args.old, args.new = map(os.path.abspath, (args.old, args.new))
-    kinds = ('dir', 'any', 'map') if args.kind == 'all' else (args.kind,)
+    kinds = ('dir', 'any', 'map', 'tags') if args.kind == 'all' else \
+        (args.kind,)
     jobs = [(k, s) for s in range(args.first, args.first + args.count)
             for k in kinds]
     cnt = collections.Counter()
@@ -242,22 +302,27 @@ def main():
                 for m in '-p', '-y':
                     x = r[m]
                     crash = x['new'] not in (0, 1, 4, 8)
-                    for what in ('lost', 'more', 'names', 'writes', 'refuses',
-                                 'unmountable', 'changed before', 'changed'):
+                    for what in ('lost', 'freed', 'old freed', 'more', 'names',
+                                 'writes', 'refuses', 'unmountable',
+                                 'changed before', 'changed'):
                         cnt[k, '%s: %s' % (m, what)] += bool(x[what])
                     cnt[k, m + ': crashed'] += crash
-                    differ |= bool(x['lost'] or x['more'] or x['names'] or
-                                   x['writes'] or x['refuses'] or crash or
+                    differ |= bool(x['lost'] or x['freed'] or x['more'] or
+                                   x['names'] or x['writes'] or
+                                   x['refuses'] or crash or
                                    x['unmountable'] or x['changed'] or
                                    x['old'] != x['new'])
                     worse = x['changed'] and not x['changed before']
-                    if x['lost'] or crash or x['unmountable'] or worse:
+                    if x['lost'] or x['freed'] or crash or \
+                            x['unmountable'] or worse:
                         failed = True
-                        print('LOST' if x['lost'] else 'CRASH' if crash else
-                              'NO MOUNT' if x['unmountable'] else 'CHANGED',
+                        print('LOST' if x['lost'] else 'FREED' if x['freed']
+                              else 'CRASH' if crash else 'NO MOUNT'
+                              if x['unmountable'] else 'CHANGED',
                               k, r['seed'], r['volume'], m,
                               'exit status', x['old'], x['new'],
-                              r['damage'], x['lost'][:3], flush=True)
+                              r['damage'], x['lost'][:3],
+                              x['freed'][:3], flush=True)
                 if differ and log:
                     log.write(json.dumps(r) + '\n')
     for (k, what), n in sorted(cnt.items()):
