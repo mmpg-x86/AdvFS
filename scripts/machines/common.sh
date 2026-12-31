@@ -154,6 +154,16 @@ bug() {
 	[ -d "$d" ]
 }
 
+# Is the kernel report only that a processor of the guest stood still, in its serial console?
+# That happens when this computer has too much to do
+host_stall() { # folder of a test
+	[ -s "$1/kernel-bugs.txt" ] && ! grep -qv 'Call Trace:' "$1/kernel-bugs.txt" &&
+	    awk '/clocksource: Watchdog remote CPU|csd: (Detected|Re-sending)|rcu_preempt (detected stalls|kthread starved)/ { at = NR }
+		/Comm: / { serial = /Comm: pr\/ttyS|Comm: swapper/ }
+		/RIP: / { if (/io_serial_|serial8250|delay_/) serial = 1 }
+		/Call Trace:/ { n++; if (!at || NR - at > 80 || (!serial && n == 1)) bad = 1; at = NR }
+		END { exit bad || !n }' "$1/console.log"
+}
 # The first real line that the kernel has reported, without what changes each time
 kernel_line() {
 	grep -avE 'Call Trace:' "$1" | head -n 1 | tr -d '\r' |
@@ -166,7 +176,10 @@ triage() {
 	[ -f "$1/summary.txt" ] || { bug "no-results-$2" "a run of $2 ended without results" "$1" "$3" >&2; echo 1; return; }
 	while read -r res secs t flag; do
 		d=$1/${t//\//-}
-		if [ "$flag" = "!" ]; then
+		if [ "$flag" = "!" ] && [ "$res" = pass ] && host_stall "$d"; then
+			say "$t on $2: a processor of the guest stood still, this computer is overloaded" >&2
+			continue
+		elif [ "$flag" = "!" ]; then
 			line=$(kernel_line "$d/kernel-bugs.txt")
 			name="kernel-$2-${line:-$t}"
 			line="$t on $2: $line"
@@ -186,8 +199,6 @@ triage() {
 	echo "$n"
 }
 
-# run <label> <tree with the script> <module tree> <kernel> <tools tree> <options> -- <tests>
-# Extra settings come from the environment. Sets RUN, BAD.
 # null_blk writes past its cache, see the patch. This builds one that does not, and prints
 # where it is
 nullblk() { # kernel
@@ -236,6 +247,9 @@ room() { # sets MOST to how many guests there may be, waits until it is one at l
 		sleep 60
 	done
 }
+# run <label> <tree with the script> <module tree> <kernel> <tools tree> <options> -- <tests>
+# Extra settings come from the environment. Sets RUN, BAD.
+# AFTER is a function that gets what it wants from the results, before those of passed tests go.
 run() {
 	local label=$1 tree=$2 mod=$3 kernel=$4 tools=$5 ko cmd opts=() commit td
 	shift 5
@@ -284,6 +298,7 @@ run() {
 			return
 		fi
 	fi
+	[ -z "${AFTER:-}" ] || "$AFTER"
 	BAD=$(triage "$RUN" "$label" "$cmd")
 	rm -f "$CT/state/$MACHINE.run"
 	say "$label: $(awk '{ n[$1]++ } END { for (r in n) printf "%s %d, ", r, n[r] }' "$RUN/summary.txt" 2>/dev/null)$BAD to look at"

@@ -15,6 +15,7 @@ volumes. Both programs repair a copy of the same damaged domain, and then each c
 files out with -S. A finding is
   - a file that is right after the old program, but not after the new one
   - a new program that crashes, or says that all is repaired when the next check says no
+  - a new program that refuses what the old one repairs without a loss
 The other way round it is only counted. Findings keep their volumes.
 """
 import collections, hashlib, json, multiprocessing, os, random, re, shutil, struct, subprocess, sys, time
@@ -222,6 +223,9 @@ def saved(fsck, vols, files, tmp):
         for f in names:
             p = f"{top}/{f}"
             if os.path.isfile(p) and not os.path.islink(p):
+                if os.path.getsize(p) > 1 << 28:    # no file of ours is that long
+                    cut[f] = os.path.getsize(p)
+                    continue
                 b = open(p, "rb").read()
                 have[hashlib.blake2b(b).hexdigest()] += 1
                 cut[f] = len(b)
@@ -298,6 +302,10 @@ def one(args):
             tally[f"cases where old keeps more, {how}"] += 1
             bad.append(f"files that only the old program keeps, {how}, exit {said[0]} and {said[1]}")
             log.append("only old: " + ", ".join(f"{f} (new has {again[1].get(f, 'no file')})" for f in sorted(lost)[:20]))
+        if said[0] in (0, 1) and said[1] not in (0, 1):
+            tally["old repairs, new refuses"] += 1
+            if kept[0] == set(d.files):
+                bad.append(f"the new program refuses what the old one repairs without a loss, {how}")
         if won:
             tally["files that only new keeps"] += len(won)
             tally[f"cases where new keeps more, {how}"] += 1
