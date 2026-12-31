@@ -80,6 +80,7 @@
 #define T64_TD_DEAD		0x7fff	/* this one was used too often */
 #define T64_LINK_MAX		65533	/* in version 4 */
 #define T64_FAST_LINK		(T64_REC_BYTES - 8)	/* in a record */
+#define T64_LINK_LEN		1023	/* what Tru64 has buffers for */
 #define T64_DIR_BLK		512	/* no entry crosses a border of these */
 
 #define T64_PL_DELETED		(1ULL << 57)	/* flag of a property */

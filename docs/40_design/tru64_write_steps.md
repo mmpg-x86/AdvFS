@@ -148,6 +148,9 @@ The transaction of step 5 has:
 So a new file is there with its name and its usage, or not at all.
 
 A symbolic link of up to 260 bytes is in an mcell. A longer one has a block.
+More than 1,023 bytes are refused with `ENAMETOOLONG`: Tru64 reads the target
+into a buffer of `MAXPATHLEN` (1,024) bytes, and `msfs_readlink()` returns
+`ERANGE` if it does not fit.
 
 A new file is empty. Its data are written later, as [above](#a-write).
 

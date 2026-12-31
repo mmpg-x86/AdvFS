@@ -444,7 +444,7 @@ static int t64_new_name(advfs_idmap_t *idmap, struct inode *dir,
 
 	if (target)
 		new.len = strlen(target);
-	if (new.len > ADVFS_PGSZ)
+	if (new.len > T64_LINK_LEN)
 		return -ENAMETOOLONG;
 	/* An ACL that new files get can be in there */
 	err = t64_no_properties(dir);

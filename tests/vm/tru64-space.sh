@@ -698,9 +698,17 @@ class Names:
                 if d in self.all:
                     self.all[d]['links'] += 1
             elif 'symlink' in kind:
-                n = rnd.choice((1, 259, 260)) if kind == 'symlink' else rnd.choice((261, 1023, 1025, 4095))
+                n = rnd.choice((1, 259, 260)) if kind == 'symlink' else rnd.choice((261, 1022, 1023))
                 want['data'] = '/'.join(['%x' % self.count] * 4096)[:n]
                 want['mode'] = stat.S_IFLNK | 0o777
+                try:
+                    # Tru64 could not follow it
+                    os.symlink((want['data'] * 1024)[:1024], path)
+                    fail('%s: a symbolic link that is too long' % path)
+                    os.unlink(path)
+                except OSError as e:
+                    if e.errno != errno.ENAMETOOLONG:
+                        raise
                 os.symlink(want['data'], path)
             elif kind == 'node':
                 what = rnd.choice((stat.S_IFCHR, stat.S_IFBLK, stat.S_IFIFO, stat.S_IFSOCK))
