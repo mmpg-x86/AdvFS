@@ -21,7 +21,7 @@ $(LIBA): FORCE
 $(LIBU): FORCE
 	$(MAKE) -C ../../lib/userspace CC=$(CC)
 
-$(PROG): main.c $(LIBA) $(LIBU)
+$(PROG): main.c db.h $(LIBA) $(LIBU)
 	$(CC) $(CFLAGS) -o $@ main.c $(LIBU) $(LIBA)
 
 FORCE:

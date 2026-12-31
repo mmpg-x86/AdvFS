@@ -39,19 +39,9 @@
 #include "advfs_props.h"
 #include "advfs_salvage.h"
 
-#define EX_BAD		1
-#define EX_USE		2
-#define NAME_BUF	(4U * ADVFS_DIR_MAX_NAME + 8U)
-#define ARRAY_LEN(a)	(sizeof(a) / sizeof((a)[0]))
+#include "db.h"
 
-struct db {
-	advfs_dom_t	 dom;
-	bool		 rw;
-	uint32_t	 vd;		/* volume that block numbers are on */
-	bool		 damaged;	/* something is missing or can be wrong */
-	int		 argc;		/* arguments of the command */
-	char		**argv;
-};
+#define NAME_BUF	(4U * ADVFS_DIR_MAX_NAME + 8U)
 
 static const char *const rsv_name[ADVFS_NRSV] = {
 	"RBMT", "storage bitmap", "tag directory", "log", "BMT", "misc"
@@ -61,7 +51,7 @@ static const char *const rsv_name[ADVFS_NRSV] = {
 /* Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-static int __attribute__((format(printf, 1, 2)))
+int
 fail(const char *fmt, ...)
 {
 	va_list ap;
@@ -75,7 +65,7 @@ fail(const char *fmt, ...)
 	return EX_BAD;
 }
 
-static bool
+bool
 num_arg(const char *s, const char *what, uint32_t *val)
 {
 	if (advfs_parse_u32(s, val))
@@ -84,11 +74,77 @@ num_arg(const char *s, const char *what, uint32_t *val)
 	return false;
 }
 
-/* The tag that a path or "#<tag>" stands for */
+static bool
+is_dir(const advfs_file_t *f)
+{
+	/* Volumes from before there were attributes */
+	if (!f->has_attr)
+		return f->tag.num == ADVFS_TAG_ROOT;
+	return (f->attr.mode & S_IFMT) == S_IFDIR;
+}
+
+struct lookup {
+	const char	*name;
+	size_t		 len;
+	uint32_t	 tag;
+};
+
 static int
+lookup_name(const advfs_dirent_t *de, void *arg)
+{
+	struct lookup *l = arg;
+
+	if (de->namelen != l->len || memcmp(de->name, l->name, l->len) != 0)
+		return 0;
+	l->tag = de->tag.num;
+	return 1;
+}
+
+/* What advfs_path_lookup() does, for all kinds of volumes */
+static int
+path_lookup(struct db *db, const char *path, uint32_t *tag)
+{
+	const advfs_src_t *src = &db->src;
+	uint32_t cur = ADVFS_TAG_ROOT, bad;
+	struct lookup l;
+	advfs_file_t f;
+	int rc;
+
+	if (path[0] == '#')
+		return advfs_parse_u32(path + 1, tag) ? ADVFS_E_OK :
+		    ADVFS_E_NOENT;
+	for (;;) {
+		path += strspn(path, "/");
+		if (*path == '\0')
+			break;
+		l.name = path;
+		l.len = strcspn(path, "/");
+		l.tag = 0;
+		path += l.len;
+		rc = src->op->open(src, cur, &f);
+		if (rc != ADVFS_E_OK)
+			return rc;
+		if (f.has_attr && !is_dir(&f)) {
+			advfs_file_close(&f);
+			return ADVFS_E_NOENT;
+		}
+		rc = src->op->walk(src, &f, lookup_name, &l, &bad);
+		if (f.map.err != ADVFS_MAP_OK)
+			bad++;
+		advfs_file_close(&f);
+		if (rc == 0)
+			return bad > 0 ? ADVFS_E_CORRUPT : ADVFS_E_NOENT;
+		cur = l.tag;
+	}
+	*tag = cur;
+	return ADVFS_E_OK;
+}
+
+/* The tag that a path or "#<tag>" stands for */
+int
 file_arg(struct db *db, const char *s, uint32_t *tag)
 {
-	int rc = advfs_path_lookup(&db->dom, s, tag);
+	int rc = path_lookup(db, s, tag);
 
 	if (rc == ADVFS_E_OK)
 		return 0;
@@ -96,7 +152,7 @@ file_arg(struct db *db, const char *s, uint32_t *tag)
 	    "cannot be looked up");
 }
 
-static int
+int
 file_open(struct db *db, const char *s, advfs_file_t *f)
 {
 	uint32_t tag;
@@ -104,7 +160,7 @@ file_open(struct db *db, const char *s, advfs_file_t *f)
 
 	if (file_arg(db, s, &tag) != 0)
 		return EX_BAD;
-	rc = advfs_file_open(&db->dom, tag, f);
+	rc = db->src.op->open(&db->src, tag, f);
 	if (rc == ADVFS_E_NOENT)
 		return fail("tag %u is not in use", tag);
 	if (rc != ADVFS_E_OK)
@@ -112,10 +168,10 @@ file_open(struct db *db, const char *s, advfs_file_t *f)
 	return 0;
 }
 
-static uint32_t
+uint32_t
 ntags(const struct db *db)
 {
-	return db->dom.td_pages * ADVFS_TD_TAGS_PG;
+	return db->src.td_pages * ADVFS_TD_TAGS_PG;
 }
 
 static char
@@ -133,7 +189,7 @@ type_char(uint32_t mode)
 	}
 }
 
-static const char *
+const char *
 type_name(uint32_t mode)
 {
 	switch (mode & S_IFMT) {
@@ -146,15 +202,6 @@ type_name(uint32_t mode)
 	case S_IFSOCK:	return "socket";
 	default:	return "unknown";
 	}
-}
-
-static bool
-is_dir(const advfs_file_t *f)
-{
-	/* Volumes from before there were attributes */
-	if (!f->has_attr)
-		return f->tag.num == ADVFS_TAG_ROOT;
-	return (f->attr.mode & S_IFMT) == S_IFDIR;
 }
 
 static void
@@ -171,7 +218,7 @@ print_time(const char *what, int64_t sec, int32_t nsec)
 	    (int)(nsec / 1000), buf);
 }
 
-static const char *
+const char *
 state_name(uint32_t state)
 {
 	switch (state) {
@@ -198,10 +245,10 @@ rsv_page(struct db *db, uint32_t vd, enum advfs_rsv file, uint32_t page,
 
 /* Open a file for a list of all.  False without a message only if the tag is
  * not in use. */
-static bool
+bool
 next_file(struct db *db, uint32_t num, advfs_file_t *f)
 {
-	int rc = advfs_file_open(&db->dom, num, f);
+	int rc = db->src.op->open(&db->src, num, f);
 
 	if (rc != ADVFS_E_OK && rc != ADVFS_E_NOENT) {
 		(void)fail("tag %u has no valid mcell", num);
@@ -243,7 +290,7 @@ walk_name(const advfs_dirent_t *de, void *arg)
 	if (strcmp(de->name, ".") == 0 || strcmp(de->name, "..") == 0)
 		return 0;
 	w->stale = true;
-	rc = advfs_file_open(&w->db->dom, num, &f);
+	rc = w->db->src.op->open(&w->db->src, num, &f);
 	w->broken = rc != ADVFS_E_OK && rc != ADVFS_E_NOENT;
 	if (rc == ADVFS_E_OK) {
 		if (f.tag.seq == de->tag.seq) {
@@ -295,11 +342,11 @@ walk_tree(struct db *db, struct walk *w,
 	w->queue[w->tail++] = ADVFS_TAG_ROOT;
 	while (w->head < w->tail) {
 		w->dir = w->queue[w->head++];
-		if (advfs_file_open(&db->dom, w->dir, &f) != ADVFS_E_OK) {
+		if (db->src.op->open(&db->src, w->dir, &f) != ADVFS_E_OK) {
 			w->nbad++;
 			continue;
 		}
-		(void)advfs_dir_walk(&db->dom, &f, walk_name, w, &bad);
+		(void)db->src.op->walk(&db->src, &f, walk_name, w, &bad);
 		w->nbad += bad;
 		advfs_file_close(&f);
 	}
@@ -335,8 +382,8 @@ print_dir_path(struct walk *w, uint32_t dir)
 {
 	struct find_name fn;
 	char nm[NAME_BUF];
-	uint32_t d, n = 0, *way;
-	advfs_tag_record_t rec;
+	const advfs_src_t *src = &w->db->src;
+	uint32_t d, n = 0, bad, *way;
 	advfs_file_t f;
 
 	/* The depth is up to the volume, so there is no recursion here */
@@ -352,12 +399,12 @@ print_dir_path(struct walk *w, uint32_t dir)
 	while (n-- > 0) {
 		memset(&fn, 0, sizeof(fn));
 		fn.child = way[n];
-		if (advfs_tag_read(&w->db->dom, way[n], &rec) == ADVFS_E_OK)
-			fn.seq = ADVFS_R16(rec.u.inuse.seqNo);
-		if (advfs_file_open(&w->db->dom, w->parent[way[n]], &f) ==
-		    ADVFS_E_OK) {
-			(void)advfs_dir_walk(&w->db->dom, &f, find_name, &fn,
-			    NULL);
+		if (src->op->open(src, way[n], &f) == ADVFS_E_OK) {
+			fn.seq = f.tag.seq;
+			advfs_file_close(&f);
+		}
+		if (src->op->open(src, w->parent[way[n]], &f) == ADVFS_E_OK) {
+			(void)src->op->walk(src, &f, find_name, &fn, &bad);
 			advfs_file_close(&f);
 		}
 		printf("/%s", advfs_name_str(fn.name, fn.len, nm,
@@ -370,7 +417,7 @@ print_dir_path(struct walk *w, uint32_t dir)
 /* Records                                                            */
 /* ------------------------------------------------------------------ */
 
-static const char *
+const char *
 rec_type_name(uint32_t t)
 {
 	switch (t) {
@@ -807,7 +854,7 @@ cmd_fileset(struct db *db)
 /* tag, stat, cat, ls                                                 */
 /* ------------------------------------------------------------------ */
 
-static void
+void
 print_runs(const advfs_file_t *f)
 {
 	uint32_t i;
@@ -829,7 +876,7 @@ print_runs(const advfs_file_t *f)
 		printf("  DAMAGED: the file %s\n", f->map.why);
 }
 
-static void
+void
 print_attr(const advfs_file_t *f)
 {
 	const advfs_attr_t *a = &f->attr;
@@ -855,7 +902,7 @@ print_attr(const advfs_file_t *f)
 }
 
 /* Extended attributes and ACLs.  False if some are damaged. */
-static bool
+bool
 print_props(struct db *db, const advfs_file_t *f)
 {
 	char nm[4U * (ADVFS_PL_NAME_MAX + 1U)];
@@ -863,7 +910,7 @@ print_props(struct db *db, const advfs_file_t *f)
 	uint32_t i, k;
 	bool ok = true;
 
-	if (advfs_props_load(&db->dom, f, &p) != ADVFS_E_OK) {
+	if (db->src.op->props(&db->src, f, &p) != ADVFS_E_OK) {
 		(void)fail("not enough memory");
 		return false;
 	}
@@ -917,7 +964,7 @@ cmd_stat(struct db *db)
 	print_attr(&f);
 	if (f.has_attr && (f.attr.mode & S_IFMT) == S_IFLNK &&
 	    f.attr.size > 0 && f.attr.size < ADVFS_PGSZ &&
-	    advfs_file_page(&db->dom, &f, 0, target) == ADVFS_E_OK)
+	    db->src.op->symlink(&db->src, &f, target) == ADVFS_E_OK)
 		printf("Target: %s\n", advfs_name_str(target,
 		    (uint32_t)f.attr.size, nm, sizeof(nm)));
 	ret = print_props(db, &f) ? 0 : EX_BAD;
@@ -986,6 +1033,19 @@ cmd_tag(struct db *db)
 }
 
 static int
+file_page(struct db *db, const advfs_file_t *f, uint32_t page, void *buf)
+{
+	const advfs_run_t *r = advfs_map_run(&f->map, page);
+
+	if (r == NULL || r->blk == ADVFS_XTNT_TERM ||
+	    r->blk == ADVFS_PERM_HOLE_START) {
+		memset(buf, 0, ADVFS_PGSZ);
+		return ADVFS_E_OK;
+	}
+	return db->src.op->read(&db->src, r, page - r->page, buf);
+}
+
+static int
 cmd_cat(struct db *db)
 {
 	uint8_t buf[ADVFS_PGSZ];
@@ -1010,7 +1070,7 @@ cmd_cat(struct db *db)
 		left = end;
 	}
 	for (page = 0; left > 0; page++, left -= ADVFS_PGSZ) {
-		if (advfs_file_page(&db->dom, &f, page, buf) != ADVFS_E_OK) {
+		if (file_page(db, &f, page, buf) != ADVFS_E_OK) {
 			memset(buf, 0, sizeof(buf));
 			lost++;
 		}
@@ -1048,7 +1108,8 @@ ls_name(const advfs_dirent_t *de, void *arg)
 		printf("  tag=%-6u  %s\n", de->tag.num, nm);
 		return 0;
 	}
-	if (advfs_file_open(&ls->db->dom, de->tag.num, &f) != ADVFS_E_OK) {
+	if (ls->db->src.op->open(&ls->db->src, de->tag.num, &f) !=
+	    ADVFS_E_OK) {
 		printf("  tag=%-6u  ? (no file)%30s  %s\n", de->tag.num, "",
 		    nm);
 		return 0;
@@ -1075,7 +1136,7 @@ list(struct db *db, const char *name, bool details)
 		advfs_file_close(&f);
 		return fail("%s: not a directory", name);
 	}
-	(void)advfs_dir_walk(&db->dom, &f, ls_name, &ls, &bad);
+	(void)db->src.op->walk(&db->src, &f, ls_name, &ls, &bad);
 	if (ls.n == 0)
 		printf("(empty directory)\n");
 	if (bad > 0)
@@ -2216,6 +2277,7 @@ main(int argc, char *argv[])
 		return EX_USE;
 	}
 	ret = replay ? replay_first(&db) : 0;
+	advfs_src_own(&db.src, &db.dom);
 	if (ret == 0)
 		ret = cmds[c].fn(&db);
 	if (ret == 0 && db.damaged)
