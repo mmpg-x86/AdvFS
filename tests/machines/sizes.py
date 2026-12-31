@@ -5,6 +5,7 @@
 sizes.py make <seconds> <seed> <folder for the volumes>
 sizes.py run <seconds> <seed> <folder with volumes> <old fsck_advfs> <new fsck_advfs>
              <folder for results> [jobs]
+    <seconds> can also be a number of cases, as 25000n
 
 "make" runs in a VM (tests/vm/machine-sizes.sh): version 4 domains of one, two and three
 volumes, with files of many extents, most of them close to the end of the volumes.
@@ -323,14 +324,15 @@ def one(args):
         shutil.rmtree(work, ignore_errors=True)
     return seed, bad, tally, log[0] if log else ""
 
-def run(secs, seed, top, old, new, res, jobs=8):
+def run(much, seed, top, old, new, res, jobs=8):
     doms = [Domain(f"{top}/{x}") for x in sorted(os.listdir(top)) if os.path.exists(f"{top}/{x}/base.json")]
     os.makedirs(res, exist_ok=True)
     print(f"{len(doms)} domains, {sum(len(d.sizes) > 1 for d in doms)} with more than one volume", flush=True)
-    stop, total, kinds = time.time() + secs, collections.Counter(), collections.Counter()
+    many = int(much[:-1]) if much.endswith("n") else 0
+    stop, total, kinds = time.time() + (0 if many else int(much)), collections.Counter(), collections.Counter()
     def seeds():
         s = seed
-        while time.time() < stop:
+        while s < seed + many or time.time() < stop:
             yield s, doms, (old, new), res
             s += 1
     with multiprocessing.Pool(jobs) as pool:
@@ -360,4 +362,4 @@ if __name__ == "__main__":
     if sys.argv[1] == "make":
         make(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
     else:
-        sys.exit(run(int(sys.argv[2]), int(sys.argv[3]), *sys.argv[4:8], int((sys.argv[8:] or [8])[0])))
+        sys.exit(run(sys.argv[2], int(sys.argv[3]), *sys.argv[4:8], int((sys.argv[8:] or [8])[0])))
