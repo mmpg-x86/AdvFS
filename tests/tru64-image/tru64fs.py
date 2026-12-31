@@ -745,16 +745,19 @@ class Domain:
             vol.mm[o:o + PG] = pg
         self.log_recs = []
 
-    def log_done(self, redo=(), level=0, rpass=2, agent=99):
+    def log_done(self, redo=(), level=0, rpass=2, agent=99, undo=b'',
+                 ftx=None):
         """Queue a transaction record; redo: (set, tag, page, [(off, b)])"""
-        self.log_recs.append((redo, level, rpass, agent, self.next_ftx()))
+        ftx = ftx or self.next_ftx()
+        self.log_recs.append((redo, level, rpass, agent, ftx, undo))
+        return ftx
 
     def write_log(self, first_active=None, start_page=0, start_lsn=2):
         """Write the queued records in safe format, as lgr_writev_ftx()."""
         vol = self.vols[0]
         recs, page, off, lsn = [], start_page, 0, start_lsn
-        for redo, level, rpass, agent, ftx in self.log_recs:
-            body = b''
+        for redo, level, rpass, agent, ftx, undo in self.log_recs:
+            body = undo.ljust(rup(len(undo), 4), b'\0')
             for st, tag, pgno, xts in redo:
                 body += struct.pack('<6I', *st, *tag, pgno, len(xts))
                 body += b''.join(struct.pack('<2I', o, len(b))
@@ -767,7 +770,7 @@ class Domain:
             if off + words > 2022:
                 page, off = page + 1, 0
             recs.append([page, off, lsn, words, body, level, rpass, agent,
-                         ftx])
+                         ftx, len(undo)])
             off += words
             lsn += 2
         if first_active is None:
@@ -785,15 +788,18 @@ class Domain:
         for p, idx in pages.items():
             data = bytearray(2022 * 4)
             for i in idx:
-                _, o, ls, words, body, level, rpass, agent, ftx = recs[i]
+                _, o, ls, words, body, level, rpass, agent, ftx, undo = recs[i]
+                # The record of the same transaction before this one
+                same = [k for k in range(i) if recs[k][8] == ftx]
                 nxt = addr(i + 1) if i != idx[-1] else end
                 redo_pt = first_active if i >= first_active else i
-                h = nxt + (addr(i - 1) if i else end) + end + addr(i)
+                h = nxt + (addr(i - 1) if i else end)
+                h += (addr(same[-1]) if same else end) + addr(i)
                 h += struct.pack('<4I', words, words - 12, ls, 0)
                 h += struct.pack('<IbBh3I', 1, level, rpass, 0, ftx,
                                  *self.id)
                 h += addr(redo_pt)
-                h += struct.pack('<4I', agent, 0, 0, 0)
+                h += struct.pack('<4I', agent, undo, 0, 0)
                 data[o * 4:o * 4 + words * 4] = h + body
             lsn = recs[idx[0]][2]
             pg = bytearray(struct.pack('<4I2H2h', lsn, M_LOG, *self.id, 1,
