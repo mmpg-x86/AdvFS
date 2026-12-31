@@ -68,7 +68,7 @@ static bool t64_frag_in_use(const advfs_t64_frag_hdr_t *h, u32 slot, u32 kb)
 			return false;
 		at = ADVFS_R16(h->freeList[at]);
 	}
-	return true;
+	return at == ADVFS_T64_FRAG_NULL;
 }
 
 /* This group has a free frag now. It is the last one in the list for the size. */

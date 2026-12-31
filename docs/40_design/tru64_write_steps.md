@@ -358,6 +358,11 @@ A truncate inside the fragment needs a free page too. So it can fail with
 A truncate to the start of that page or in front of it, and deleting the file,
 give the fragment back in one transaction without a new page.
 
+If the list of free fragments in a group is not right, the module takes nothing
+back into it. A file with a fragment there cannot change its last page or get
+longer. If it is deleted, it stays on the delete list with its blocks. Tru64
+goes on in that case and leaves the fragment lost.
+
 So the data in the frag file are never written. Only the headers of its groups
 change, through the log. This matters because a header is in one 8 KB page with
 data of other files. A free fragment keeps what it had.
