@@ -27,17 +27,25 @@ cuts() {
 	run "$f-cuts" ct $mod "$kernel" $tools -j 1 -t ${CUT_SECS:-$((HOURS * 3600))} -- tests/vm/machine-load.sh
 }
 
+# If this script was stopped in the middle, the volume has newer files than the ledger that
+# was kept. The run that was stopped has the right one.
+resume() {
+	local last f
+	last=$(cat "$CT/state/$MACHINE.run" 2>/dev/null)/tests-vm-machine-load.sh/ledger
+	f=$(sed -nE 's#.*-(v[45])-soak/.*#\1#p' <<< "$last")
+	if [ -n "$f" ] && [ -f "$last/made" ]; then
+		say "going on with the ledger of a run of $f that was stopped"
+		rm -r -f "${CT:?}/state/ledger-$f"
+		cp -r "$last" "$CT/state/ledger-$f"
+	fi
+	rm -f "$CT/state/$MACHINE.run"
+}
+
 soak() { # format, partition, size
-	local f=$1 mod=main tools=main led=$CT/state/ledger-$1 p secs last
+	local f=$1 mod=main tools=main led=$CT/state/ledger-$1 p secs
 	[ "$f" = v4 ] || { mod=v5 tools=v5tools; }
 	p=$(drive "$SERIAL" "$2") || { sleep 300; return; }
 	secs=${SOAK_SECS:-$((120 + RANDOM % 1500))}
-	# If this script was stopped in the middle, the newer ledger is still there
-	last=$(cat "$CT/state/$MACHINE.run" 2>/dev/null)/tests-vm-machine-load.sh/ledger
-	if [[ $last == *-$f-soak/* ]] && [ -f "$last/made" ]; then
-		say "going on with the ledger of a run that was stopped"
-		rm -r -f "${led:?}"; cp -r "$last" "$led"
-	fi
 	load soak "$f" $secs "$led"
 	export QEMU_CPUS=4 QEMU_MEM=6144 ADVFS_KEEP_DISKS=1
 	SOAK=1 run "$f-soak" ct $mod $G $tools -j 1 -t $((secs + 3600)) -s "$3" -d "$p" -- tests/vm/machine-load.sh
@@ -79,6 +87,7 @@ save() { # format, image: the scratch device is behind the test device
 }
 
 main() {
+	[ "$1" != soak ] || resume
 	while :; do
 		update
 		n=$(counter "$MACHINE-round")

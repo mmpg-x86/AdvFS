@@ -160,14 +160,16 @@ triage() {
 # run <label> <tree with the script> <module tree> <kernel> <tools tree> <options> -- <tests>
 # Extra settings come from the environment. Sets RUN, BAD.
 run() {
-	local label=$1 tree=$2 mod=$3 kernel=$4 tools=$5 ko cmd opts=()
+	local label=$1 tree=$2 mod=$3 kernel=$4 tools=$5 ko cmd opts=() commit
 	shift 5
 	while [ "$1" != -- ]; do opts+=("$1"); shift; done
 	shift
 	RUN=$CT/runs/$MACHINE/$(date +%m%d-%H%M%S)-$label
 	mkdir -p "${RUN%/*}"
 	ko=$(module "$mod" "$kernel") || { BAD=1; sleep 60; return 1; }
-	now "$label: $(git -C "$T/$mod" rev-parse --short HEAD) on $kernel"
+	# Another job can change the tree while this runs
+	commit=${ko#"$CT/build/$mod-"} commit=${commit:0:8}
+	now "$label: $commit on $kernel"
 	cmd="cd $T/$tree; ADVFS_FORMAT='${ADVFS_FORMAT:-}' ADVFS_TOOLS_DIR=$T/$tools/tools XFSTESTS_DIR=$XFSTESTS_DIR GUEST_TOOLS_DIR=$GUEST_TOOLS_DIR QEMU_CPUS=${QEMU_CPUS:-2} QEMU_MEM=${QEMU_MEM:-3072} scripts/qemu-xfstests.sh -j 1 -t 7200 $(K "$kernel") $ko"
 	# KCSAN and KASAN are not possible together, so the script would refuse it
 	local any=0
@@ -188,7 +190,7 @@ run() {
 	BAD=$(triage "$RUN" "$label" "$cmd")
 	rm -f "$CT/state/$MACHINE.run"
 	say "$label: $(awk '{ n[$1]++ } END { for (r in n) printf "%s %d, ", r, n[r] }' "$RUN/summary.txt" 2>/dev/null)$BAD to look at"
-	echo "$(date '+%F %T') $label $(git -C "$T/$mod" rev-parse --short HEAD) $kernel: $(awk '{ n[$1]++ } END { for (r in n) printf "%s=%d ", r, n[r] }' "$RUN/summary.txt" 2>/dev/null)bad=$BAD" >> "$CT/state/$MACHINE.history"
+	echo "$(date '+%F %T') $label $commit $kernel: $(awk '{ n[$1]++ } END { for (r in n) printf "%s=%d ", r, n[r] }' "$RUN/summary.txt" 2>/dev/null)bad=$BAD" >> "$CT/state/$MACHINE.history"
 	"$HARNESS/scripts/machines/status.sh" > /dev/null || true
 	prune
 }
