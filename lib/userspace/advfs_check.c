@@ -2058,8 +2058,35 @@ out:
 		    "writing the superblock");
 }
 
-/* The module mounts a volume only with a domain root that has the uuid of that
- * on volume 1.  The number of volumes in it can be an old one. */
+/* The own entry of a volume in its volume table is damaged, but its copy of the
+ * domain root is good.  Nothing but the tools reads this entry. */
+static void
+fix_member(struct ck *ck, const advfs_volume_t *v, uint8_t buf[],
+    const advfs_domain_root_t *dr)
+{
+	advfs_vol_member_t vm;
+	bool fix;
+
+	/* This also writes its size, see check_roots() */
+	ck->hold = ck->waits = ck->keep_sizes && size_differs(v);
+	fix = prob(ck, SAFE, "volume %u: its entry of the volume table is "
+	    "damaged", v->vd);
+	ck->hold = ck->waits = false;
+	if (!fix)
+		return;
+	member_make(&vm, v, &dr->domain_id);
+	memcpy(buf + ADVFS_VOL_MEMBER_TBL_OFF, &vm, sizeof(vm));
+	done(ck, advfs_dom_write(ck->dom, v->vd, MSFS_FAKE_SB_BLK, buf),
+	    "writing the superblock");
+}
+
+/*
+ * The module mounts a volume only with a domain root that has the uuid of that
+ * on volume 1.  The number of volumes in it can be an old one.  If the whole
+ * superblock is destroyed, only the owner can tell what disk this is: one that
+ * was taken out has the id of the domain in its attributes, too, and an older
+ * copy cannot always be told from the right one.
+ */
 static void
 check_roots(struct ck *ck)
 {
@@ -2068,7 +2095,7 @@ check_roots(struct ck *ck)
 	const advfs_volume_t *v;
 	advfs_vol_member_t vm;
 	uint32_t i, magic;
-	bool valid, fix;
+	bool valid, same, fix;
 
 	if (advfs_dom_read(ck->dom, 1, MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
 		return;		/* reported already */
@@ -2084,12 +2111,25 @@ check_roots(struct ck *ck)
 			io_error(ck, v->vd, "superblock at", MSFS_FAKE_SB_BLK);
 			continue;
 		}
-		if (!advfs_vol_member(ck->dom, v, &dr.domain_id))
-			continue;
 		memcpy(&dr2, buf, sizeof(dr2));
 		valid = advfs_domain_root_validate(&dr2) == ADVFS_E_OK;
-		if (valid && memcmp(&dr2.domain_uuid, &dr.domain_uuid,
-		    sizeof(dr.domain_uuid)) == 0)
+		same = valid && memcmp(&dr2.domain_uuid, &dr.domain_uuid,
+		    sizeof(dr.domain_uuid)) == 0;
+		if (!advfs_vol_member(ck->dom, v, &dr.domain_id)) {
+			if (same && memcmp(&dr2.domain_id, &dr.domain_id,
+			    sizeof(dr.domain_id)) == 0) {
+				fix_member(ck, v, buf, &dr);
+				continue;
+			}
+			(void)prob(ck, NOFIX, "volume %u: the superblock of "
+			    "%s is destroyed, and it can be the wrong disk or "
+			    "an older copy.  \"A destroyed superblock\" in "
+			    "fsck_advfs.md tells how to go on", v->vd,
+			    v->path);
+			ck->res->missing_vol = true;
+			continue;
+		}
+		if (same)
 			continue;
 		/* This also writes its size, see below */
 		ck->hold = ck->waits = ck->keep_sizes && size_differs(v);
@@ -6699,6 +6739,12 @@ check_round(struct ck *ck)
 	if (ck->res->fatal)
 		return;
 	check_roots(ck);
+	/* A repair must not write to what can be the wrong disk.  -S does not
+	 * write, and has to know which files lack a part. */
+	if (ck->res->missing_vol && ck->opt->left_out == NULL) {
+		ck->res->fatal = true;
+		return;
+	}
 	load_sbm(ck);
 	check_bmt_headers(ck);
 	find_homes(ck);
