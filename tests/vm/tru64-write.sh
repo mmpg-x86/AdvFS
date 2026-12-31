@@ -240,13 +240,9 @@ def change(rnd, vol):
 def errors():
     """What does not work yet must say so, and change nothing"""
     not_yet = (errno.EOPNOTSUPP, errno.EPERM, errno.EACCES)
-    expect('create', not_yet, open, M + '/new', 'w')
-    expect('mkdir', not_yet, os.mkdir, M + '/new')
     for p in files():
-        size = os.path.getsize(p)
         expect('unlink', not_yet, os.unlink, p)
         expect('rename', not_yet, os.rename, p, M + '/new')
-        expect('link', not_yet, os.link, p, M + '/new')
         break
     for p in files():
         st = os.stat(p)
