@@ -4,7 +4,10 @@
 **Source:** [`tools/fsck/main.c`](../../tools/fsck/main.c),
 [`lib/userspace/advfs_check.c`](../../lib/userspace/advfs_check.c),
 [`lib/userspace/advfs_salvage.c`](../../lib/userspace/advfs_salvage.c),
-[`lib/userspace/advfs_t64.c`](../../lib/userspace/advfs_t64.c).
+[`lib/userspace/advfs_t64.c`](../../lib/userspace/advfs_t64.c),
+[`lib/userspace/advfs_check_t64.c`](../../lib/userspace/advfs_check_t64.c),
+[`lib/userspace/advfs_check_t64_rec.c`](../../lib/userspace/advfs_check_t64_rec.c),
+[`lib/userspace/advfs_check_t64_fs.c`](../../lib/userspace/advfs_check_t64_fs.c).
 
 ---
 
@@ -19,8 +22,9 @@ fsck_advfs -S directory volume ...
 
 Give all volumes of the domain.  See [Several volumes](#several-volumes).
 
-Of a volume made by Tru64 UNIX `fsck_advfs` can only copy the files out, with
-`-S`.  See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
+A volume made by Tru64 UNIX can be checked with `-n`, and its files can be
+copied out with `-S`.  It cannot be repaired: `-p` and `-y` refuse it.  See
+[Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 ## Options
 
@@ -50,6 +54,10 @@ that copy is cleared.  Clear it only if you know that the volume is of version
 
 ## What is checked
 
+This and the next sections, up to [Copying files out](#copying-files-out),
+are about volumes that are not of Tru64 UNIX.  For those of Tru64 see
+[The check](#the-check).
+
 The superblock, the metadata files, the mcells and extent maps, blocks with
 several owners, attributes, extended attributes and ACLs, directories and
 names, link counts, free lists and the storage bitmap.  A journal that needs
@@ -57,10 +65,28 @@ replay is replayed first, in memory.  See
 [When the volume is written](#when-the-volume-is-written).
 
 The index and size of each volume are stored in its volume attributes and in
-the volume table.  They are compared.  If they differ, the storage bitmap and
-the size of the device help to decide which is right.  `-p` and `-y` write it
-to both.  `-p` and `-y` also build a damaged entry of the volume table again,
-if its volume is given and belongs to the domain.
+the volume table.  The size is in up to three places: the attributes of the
+volume, the first entry of the volume table in its own superblock, and the
+table on volume 1.  The size that most places have counts, if at least one of
+them is not damaged.  It also has to fit to the device and to the storage
+bitmap, and it must not end before blocks that files use.  A size smaller than
+what an undamaged place on the volume itself says is never chosen.  If two
+such places differ, the one that fits better counts.  A size that is too large
+cuts nothing off.
+
+The size is in doubt if only one place has it, it is not that of the device,
+and another place has a different possible size.  The message is then
+`volume <n>: it is not sure that its size is <m> blocks`.  If no size can be
+chosen, it is `volume <n>: nothing tells its size, only that of its device,
+<m> blocks`.  In both cases `-p` does not guess.  It repairs nothing and exits
+with 4, also at boot.  It only writes a journal that it has to replay.  A
+person has to decide.  Look with `-n`, copy the files out with `-S <dir>`, and
+then run `-y`, which uses the size in the message.
+
+`-p` and `-y` write the index and size into the attributes and the table.  If
+they restore a damaged superblock of a volume other than 1, they also write
+them into its own entry.  They also build a damaged entry of the volume table
+again, if its volume is given and belongs to the domain.
 
 Pages of the journal that are not those of a journal are an error:
 `<n> of <m> pages of the journal are damaged`.  `: the last changes can be
@@ -798,10 +824,11 @@ could not be finished, for example because the target is full.
 
 ## Volumes of Tru64 UNIX
 
-`-S` also copies the files of a domain that Tru64 UNIX made, of the on-disk
-versions 2, 3 and 4:
+`fsck_advfs` checks (`-n`) and copies out (`-S`) domains that Tru64 UNIX made,
+of the on-disk versions 2, 3 and 4:
 
 ```
+$ fsck_advfs -n vol1.img vol2.img
 $ fsck_advfs -S saved vol1.img vol2.img
 ```
 
@@ -810,21 +837,211 @@ Support is limited to what was tested.  See
 Tru64 system was available.  Do not rely on the copy as the only one: keep the
 volumes.
 
-Of `fsck_advfs`, only `-S` reads such volumes.  `-n`, `-p` and `-y` refuse
-them and exit with 8.
+`-p` and `-y` refuse such volumes and exit with 8.
 [`advfs-migrate`](advfs-migrate.md) reads them too, and
 [`advfsdb metadump`](advfsdb.md#volumes-made-by-tru64-unix) copies their
 metadata.  The other tools that open volumes, and the other commands of
 `advfsdb`, refuse them, each with its own exit status:
 
 ```
-x.img: a volume made by Tru64 UNIX; only "advfs-migrate", which moves its files to a new volume, "fsck_advfs -S", which saves them, and "advfsdb metadump" can read it.  Nothing was changed
+x.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb metadump" can read it.  Nothing was changed
 ```
 
-Nothing is written to the volumes.  Give all volumes of the domain.  Volumes
-of Tru64 UNIX and others cannot be given together.  A volume whose superblock
-is lost is still taken for one of Tru64 UNIX if the first page of its metadata
-is there.
+Neither `-n` nor `-S` writes to the volumes.  Give all volumes of the domain.
+Volumes of Tru64 UNIX and others cannot be given together.  A volume whose
+superblock is lost is still taken for one of Tru64 UNIX if the first page of its
+metadata is there.
+
+### The check
+
+```
+$ fsck_advfs -n vol1.img vol2.img
+```
+
+`-n` is the default.  Nothing is written to the volumes.  Give all volumes of
+the domain in one command.  `-v` and `--strict` work as for other volumes.
+
+The check first applies the log in memory, as Tru64 does when it recovers, and
+then looks at the result.  So changes that are only in the log are not
+reported as damage.  It looks at:
+
+- the superblock, the log and the storage bitmap, also compared with the
+  blocks that the files have,
+- the tables of mcells (RBMT and BMT): each mcell is in the free list of its
+  page or in the chains of one file,
+- the records in the mcells: a known type, the right size, and values that fit,
+- the tag directories with their lists of free tags,
+- the extent maps and the number of mcells that they say they have,
+- the attributes of the files, the names, the link counts and the targets of
+  symbolic links,
+- the directories and their indexes,
+- the frags and their free lists,
+- the quota files, compared with what the files use.
+
+The contents of files are not checked.
+
+A clean volume:
+
+```
+$ fsck_advfs -n v4-basic.img
+1 filesets, 15 files, 20 of 56 mcells in use
+CLEAN
+```
+
+The second line from the end counts the tags in use in all filesets, so also
+directories and files that the file system keeps for itself.
+
+A copy of this volume where one name was removed from a directory:
+
+```
+$ fsck_advfs -n damaged.img
+[ERR]  Fileset "basic": no name leads to tag 11, a file in directory 8.
+1 filesets, 15 files, 20 of 56 mcells in use
+NOT CLEAN: 1 errors, 0 leaks
+```
+
+A volume that was not unmounted:
+
+```
+$ fsck_advfs -n v4-dirtylog.img
+The domain was not unmounted.  The last changes of 1 pages are taken from the log.
+[LEAK] Fileset "dirty": user 3 has 0 files with 0 blocks, but the quota file says 1 with 12304.
+[LEAK] Fileset "dirty": user 7 has 1 files with 2 blocks, but the quota file says 0 with 0.
+[LEAK] Fileset "dirty": user 8 has 1 files with 16 blocks, but the quota file says 0 with 0.
+[LEAK] Fileset "dirty": user 9 has 1 files with 12304 blocks, but the quota file says 0 with 0.
+[LEAK] Fileset "dirty": user 100 has 1 files with 16 blocks, but the quota file says 3 with 34.
+1 filesets, 15 files, 41 of 84 mcells in use
+CLEAN: 5 leaks
+```
+
+These volumes were made by the generator in
+[tests/tru64-image](../../tests/tru64-image/NOTES.md).
+
+#### Errors and leaks on Tru64
+
+`[ERR]` is damage.  `[LEAK]` is lost space, or work that Tru64 finishes or
+repairs itself, for example files that it was deleting, or quota values after a
+crash, which `quotacheck` repairs.  `fsck_advfs` repairs neither of the two
+here.
+
+#### Exit status of the check
+
+| Code | Last line | Meaning |
+|------|-----------|---------|
+| 0 | `CLEAN` or `CLEAN: <n> leaks` | No errors. |
+| 4 | `NOT CLEAN: <e> errors, <l> leaks` | There are errors, or there are leaks and `--strict` was given. |
+| 8 | `INCOMPLETE: give all volumes of the domain, and no others` | A volume is missing.  The rest of the domain is not checked then. |
+| 8 | `NOT KNOWN: not everything could be read`, or `NOT CLEAN` after a line about read errors | The device may be failing.  Copy it first. |
+| 8 | | A volume cannot be opened, one volume was given twice, volumes of Tru64 and others were given together, or there is not enough memory. |
+
+A missing volume is noticed if one of the given volumes says how many the
+domain has now, or if volume 1 is missing and no other one tells where the
+filesets are.  A domain without filesets is clean.
+
+#### Messages of the check
+
+In the messages, a file is `Fileset "<name>": tag <n>`, and the tag is its file
+number.  `Volume <v>: the <name>` is a file that AdvFS keeps for itself, like
+the BMT or the log.  An mcell is named by its number and its page.  Without
+`-v`, at most 20 messages of one kind are printed.  All lines in these tables
+are errors, unless they are marked as leaks or notes.
+
+The log, the volumes and the filesets:
+
+| Message | Meaning |
+|---------|---------|
+| `The domain was not unmounted.  The last changes of <n> pages are taken from the log.`, `The last changes of <n> pages are taken from the log.` | Note.  The log was applied in memory. |
+| `<n> changes were not finished, and are left out as far as possible. ...` | Note.  Files that were changed last can be missing or incomplete. |
+| `The last write to the log is not complete, and is left out. ...` | Note.  Normal after a crash. |
+| `The end of the log is left out, ...`, `The log cannot be used: <why>. ...`, `The log has no record, and ...`, `The domain was unmounted, but it is not sure where its log ends. ...` | The log is damaged.  Not all of it, or none of it, was applied. |
+| `Volume <v>: <n> pages of the log have the id of another domain, ...` | These pages belong to another domain, or the id is damaged. |
+| `<volume>: the start of the metadata is damaged; taking it for volume <v>.` | The number of the volume was guessed. |
+| `Volume <v>: the superblock does not have the magic number of AdvFS.` | The superblock is damaged. |
+| `Volume <v>: the metadata table <why>; <n> of its pages were found by a search.` | The map of the RBMT or BMT is damaged. |
+| `Volume <v>: its attributes are lost.`, `Volume <v> has <n> blocks of 512 bytes, but only <m> are here.` | The volume record is damaged, or the image is too short. |
+| `The domain has <n> volumes, but only <m> were given.`, `Volumes <a> and <b> have the ids of different domains. ...` | The wrong set of volumes was given. |
+| `The directory of the filesets is damaged.`, `Fileset <n>: its name and its tag directory are lost.`, `Fileset "<name>": the tag directory <why>.`, `Fileset "<name>" has no root directory.` | A fileset is damaged. |
+| `Fileset <n> has the state <s> and not that of one in use: ...`, `Fileset <n> says that it is a clone, and that it is none: ...`, `Fileset "<name>" says that it has <n> clones, and there are <m>.`, `Fileset "<name>" is a clone, and its original is lost: ...` | The fileset is damaged, or an operation on it was not finished. |
+| `Volume <v>: fileset <n> was being deleted. ...` | Leak.  Tru64 goes on with that when it mounts the domain. |
+
+Blocks:
+
+| Message | Meaning |
+|---------|---------|
+| `Volume <v>: <k> KB belong to more than one file.` | Two maps have the same blocks. |
+| `Volume <v>: files have <k> KB that are free in the storage bitmap: ...` | Tru64 could give these blocks to another file. |
+| `Volume <v>: <k> KB are in use, but no file has them: ...` | A file can lack a part.  This is an error here, not a leak. |
+| `Volume <v>: the storage bitmap cannot be read, ...`, `Volume <v>: page <p> of the storage bitmap has a wrong checksum.` | The storage bitmap is damaged. |
+| `Fileset "<name>": the frag file is lost: ...`, `... is damaged: ...`, `... has blocks of other files: ...` | Small files and the ends of others can be lost or wrong. |
+
+Mcells and their records (`<t>` is `BMT` or `RBMT`):
+
+| Message | Meaning |
+|---------|---------|
+| `Volume <v>: page <p> of the <t> cannot be read.`, `Volume <v>: the header of page <p> of the <t> is damaged.` | A page of the table is damaged. |
+| `Volume <v>: the list of free mcells of page <p> of the <t> goes to ...`, `... page <p> of the <t> has <n> free mcells in its list, but says <m>.`, `... leads to page <q> for more free mcells, which ...` | A free list is wrong. |
+| `Volume <v>: the BMT has no list of pages with free mcells.`, `... the list of pages with free mcells goes to page <p>, which ...`, `... page <p> of the BMT has no free mcells, but is in the list ...` | The list of pages with free mcells is wrong. |
+| `Volume <v>: page <p> of the <t> has <n> free mcells that are not in its list.`, `Volume <v>: <n> pages of the BMT with free mcells are not in the list of these.` | Leak. |
+| `Volume <v>: mcell <c> of page <p> of the <t> ...` | What is wrong with this one mcell or one of its records, for example `has a record of type <n>, which is not known`, or a value that the field cannot have. |
+| `Volume <v>: mcell <c> of page <p> of the BMT says that Tru64 UNIX could not recover the domain.` | Tru64 has marked the domain. |
+| `Volume <v>: the BMT has no list of deleted files.`, `... the list of deleted files goes to mcell <c> of page <p>, ...` | The list is damaged. |
+| `Volume <v>: <n> deleted files, or ends of files, still have blocks. ...`, `Volume <v>: <n> mcells are of files in filesets that are being deleted. ...` | Leak.  Tru64 frees them when it mounts the domain. |
+| `Volume <v>: <n> mcells of the <t> are in use, but no file has them.` | Leak. |
+
+Files, their maps and the tag directories:
+
+| Message | Meaning |
+|---------|---------|
+| `<file>: its tag goes to mcell <c> of page <p> on volume <v>, which ...`, also with `the chain of its records`, `the chain of its extents` or `its place` | A chain of mcells is broken: the mcell is free, does not exist, cannot be read, belongs to another file or is there twice. |
+| `<file>: no tag leads to the file of mcell <c> of page <p> on volume <v>.` | A file is there, but has no tag. |
+| `<file>: its first mcell lacks a record that each file has.`, `<file> has no attributes of a bitfile.` | A record is missing. |
+| `<file> has pages of <n> blocks, ...`, `<file> has the state <n>, ...` | The attributes are wrong. |
+| `<file>: a map consists of <n> mcells, but it says <m>.`, `<file> <why>.` | The extent map is damaged, for example `has lost a part of its map`. |
+| `<tags> has no page that can be used.`, `<tags>: page <p> cannot be read.`, `... page <p> says that it is page <q>.`, `... <n> pages are in use, but it says <m>.`, `... page <p> has <n> tags in use and <m> used up, but says ...` | A tag directory is damaged.  `<tags>` is `Fileset "<name>": the tag directory`, or `Volume <v>: the directory of the filesets`. |
+| `<tags>: the list of free tags of page <p> goes to ...`, `<tags>: the list of pages with free tags goes to page <p>, which ...` | A list of free tags is wrong. |
+| `<tags>: <n> free tags of page <p> are not in its list.`, `<tags>: <n> pages with free tags are not in the list of these.` | Leak. |
+
+Attributes, names and directories (each line begins with `Fileset "<name>":`):
+
+| Message | Meaning |
+|---------|---------|
+| `tag <n> has no attributes.`, `tag <n> has the mode <m>, which is no kind of file.`, `tag <n> has the size <s>.` | The attributes of the file are damaged. |
+| `tag <n> is a symbolic link of <s> bytes, but its target is lost.`, or `shorter` | The target of the link is damaged. |
+| `tag <n> has <p> pages, but its size is only <s> bytes.` | Leak. |
+| `directory <d> has the size <s>, which is not one of whole pages.`, `page <p> of directory <d> cannot be read.`, `directory <d> has <n> pages, but page <p> has no blocks.` | The directory is damaged. |
+| `directory <d> has <n> pages behind its end.` | Leak. |
+| `directory <d>, page <p>: the entry at <o> ...`, `the name at <o> has no end`, `the last entry is at <o>, but the page says <m>`, `directory <d>, page <p> has the type <t>.` | A page of the directory is damaged. |
+| `directory <d> has the name "<x>" for tag <n>, which ...` | The name leads to no file, to another one, or to one that cannot have a name here. |
+| `directory <d> has no "."` (or `".."`), `... has "<x>" for tag <n> where ".." has to be.`, `... has "." twice.`, `... has the name "<x>" twice.` | Wrong names in the directory. |
+| `directory <d> says that it is in <a>, but its ".." is <b>.`, `directory <d> is in <a>, but says that it is in <b>.`, `directory <d> has a second name, ...`, `directory <d> is in itself, ...` | The tree of directories is wrong. |
+| `no name leads to tag <n>, a file in directory <d>.`, `tag <n> has <a> links, but says <b>.` | The names and the link count do not agree. |
+| `tag <n> was deleted while it was in use, and is still there.` | Leak. |
+| `the index of directory <d> (tag <n>) ...`, `tag <n> is the index of a directory, but no directory has it.` | An index is damaged, or does not fit the directory. |
+
+Frags and quotas (each line begins with `Fileset "<name>":`):
+
+| Message | Meaning |
+|---------|---------|
+| `the frag of tag <n> (...) ...` | A file has a wrong frag, or one that another file has too. |
+| `page <p> of the frag file cannot be read.`, `the group of frags at page <p> has ...`, `the list of free frags of the group at page <p> ...`, `the group of frags at page <p> ... free ones ...` | A group of frags or its free list is damaged. |
+| `the list of groups with free frags of <k> KB goes to page <p>, which ...`, `... ends at page <p>, but the fileset says <q>.`, `there are <n> free groups of frags, but the fileset says <m>.` | A list of groups is wrong. |
+| `<n> frags of the group at page <p> are not free, but no file has them.`, `the group of frags at page <p> has free ones, but is in no list.` | Leak. |
+| `the quota file of the users, tag <n>, does not exist.` (or `groups`) | A quota file is lost. |
+| `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right. |
+
+#### A damaged volume
+
+No option of `fsck_advfs` repairs a volume of Tru64.
+
+1. Make a copy of each volume, and work on the copies.
+2. Save the files with `-S`, see below, or move them to a new volume with
+   [`advfs-migrate`](advfs-migrate.md).
+3. Look at what the check named.  `-S` does not run this check for volumes of
+   Tru64, so `0 problems` does not mean that nothing is damaged.  For the
+   damaged copy above, `-S` saves the file without a name as `lost+found/#11`
+   and reports `0 problems`.
+
+### Copying the files out
 
 What is said under [Copying files out](#copying-files-out) holds, with these
 differences:

@@ -195,6 +195,9 @@ def no_log(t):
             fail(case, 'with a damaged log: exit status', rc, log)
         compare(t, case, 'dirty', os.path.join(
             t.images, case + '.dirty.norecovery.list'))
+        rc, log = t.run('-n', path)
+        if rc != 4 or 'The log has no record' not in log:
+            fail(case, 'with a damaged log: fsck -n', rc, log)
 
 
 def refused(t):
@@ -208,7 +211,7 @@ def refused(t):
                 data = data[:PG] + bytes(PG) + data[2 * PG:]
             with open(path, 'wb') as f:
                 f.write(data)
-            for mode in ('-n', '-p', '-y'):
+            for mode in ('-p', '-y'):
                 rc, log = t.run(mode, path)
                 if rc != 8 or 'Tru64' not in log:
                     fail(case, mode, 'exit status', rc, log)
