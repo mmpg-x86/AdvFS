@@ -21,7 +21,9 @@ import copy, ctypes, errno, fcntl, glob, hashlib, mmap, os, random, re, shutil, 
 VDA, VDB, M, PG = '/dev/vda', '/dev/vdb', '/mnt/test', 8192
 LW = '/dev/mapper/lw'
 MAX = 3 << 20
+KEEP, PUNCH, ZERO = 1, 2, 16               # for fallocate
 bad = 0
+kept = False                                # there can be space behind the end of a file
 
 def fail(msg):
     global bad
@@ -77,6 +79,7 @@ def judge(img, what, crashed=False, hp=True, deleted=False, torn=False):
     """@crashed: a truncate can have been in the middle. @deleted: the end of a file too.
     @torn: a page of the log is damaged, with newer ones behind it"""
     deleted = deleted or crashed and frags
+    crashed = crashed or kept
     path = '/tmp/judge/vol.img'
     shutil.rmtree('/tmp/judge', ignore_errors=True)
     os.makedirs('/tmp/judge/fdmns/domain')
@@ -130,6 +133,19 @@ def hp_recovery(img, what):
         return None
     return open('/tmp/hp.img', 'rb').read()
 
+def fallocate(fd, mode, off, n):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.fallocate(fd, mode, ctypes.c_long(off), ctypes.c_long(n)):
+        raise OSError(ctypes.get_errno(), 'fallocate')
+
+def seek(fd, off, what):
+    try:
+        return os.lseek(fd, off, what)
+    except OSError as e:
+        if e.errno != errno.ENXIO:
+            raise
+        return 1 << 60
+
 def pattern(rnd, name, off, n):
     """Says which file it is for, in each 16 bytes"""
     cell = hashlib.md5(os.fsencode(name)).digest()[:12] + rnd.randbytes(4)
@@ -147,7 +163,7 @@ class File:
 
     def op(self, rnd, full=False):
         kind = rnd.choice(('write', 'write', 'append', 'behind', 'truncate', 'truncate', 'sparse', 'mmap', 'chown',
-                           'fsync', 'check', 'empty', 'direct', 'direct', 'direct read'))
+                           'fsync', 'check', 'empty', 'reserve', 'keep', 'zero', 'zero', 'punch', 'punch', 'punch', 'direct', 'direct', 'direct read'))
         size = len(self.data)
         fd = os.open(self.path, os.O_RDWR)
         try:
@@ -178,6 +194,13 @@ class File:
                 os.fchown(fd, *self.owner)
             elif kind == 'fsync':
                 os.fsync(fd)
+            elif kind in ('reserve', 'keep', 'zero', 'punch'):
+                n = rnd.randrange(1, 1 << rnd.randrange(1, 20))
+                off = rnd.randrange(size + 1 if kind != 'keep' else size + 100000)
+                if kind != 'reserve' and rnd.randrange(3) == 0:
+                    off = off // PG * PG
+                if off + n <= MAX:
+                    self.reserve(fd, kind, off, n, rnd.randrange(2))
             elif kind == 'direct':
                 n = rnd.randrange(1, 1 << rnd.randrange(1, 10)) * 512
                 off = rnd.randrange((size + 100000) // 512 if rnd.randrange(4) == 0 else size // 512 + 1) * 512
@@ -237,6 +260,26 @@ class File:
             fail('%s: direct read of %d at %d: %d bytes, of %d in the file' % (self.path, n, off, got, size))
         elif buf[got:].strip(b'\xaa\0'):
             fail('%s: direct read of %d at %d: something behind the end at %d' % (self.path, n, off, size))
+
+    def reserve(self, fd, kind, off, n, keep=False):
+        global kept
+        size = len(self.data)
+        mode = {'reserve': 0, 'keep': KEEP, 'zero': ZERO | keep, 'punch': PUNCH | KEEP}[kind]
+        fallocate(fd, mode, off, n)
+        if kind in ('zero', 'punch'):
+            m = max(min(off + n, size) - off, 0)
+            self.data[off:off + m] = bytes(m)
+        if not mode & KEEP and off + n > size:
+            self.data += bytes(off + n - size)
+        end = min(off + n, len(self.data))
+        if kind == 'punch':
+            first, last = -(-off // PG) * PG, end if end == size else end // PG * PG
+            if first < last and seek(fd, first, os.SEEK_DATA) < last:
+                fail('%s: data at %d after a hole of %d at %d' % (self.path, seek(fd, first, os.SEEK_DATA), n, off))
+        else:
+            kept = kept or off + n > len(self.data)
+            if off < end and seek(fd, off, os.SEEK_HOLE) < end:
+                fail('%s: a hole at %d, %s of %d at %d' % (self.path, seek(fd, off, os.SEEK_HOLE), kind, n, off))
 
     def cut(self, fd, size):
         os.ftruncate(fd, size)
@@ -313,7 +356,8 @@ class FragFile(File):
             return super().op(rnd, full)
         start = size // PG * PG
         kind = rnd.choice(('write', 'write', 'before', 'append', 'append', 'behind', 'grow', 'shrink', 'page', 'less',
-                           'empty', 'mmap', 'chown', 'unlink', 'unlink', 'unlink in use', 'same', 'check'))
+                           'empty', 'mmap', 'chown', 'unlink', 'unlink', 'unlink in use', 'same', 'check',
+                           'reserve', 'keep', 'zero', 'punch', 'punch', 'punch before'))
         fd = os.open(self.path, os.O_RDWR)
         moved = True
         try:
@@ -338,6 +382,14 @@ class FragFile(File):
                 self.cut(fd, rnd.randrange(start))
             elif kind == 'empty':
                 self.cut(fd, 0)
+            elif kind in ('reserve', 'keep', 'zero', 'punch'):
+                off = rnd.randrange(size)
+                self.reserve(fd, kind, off, start - off + rnd.randrange(1, 20000) if off < start else
+                             rnd.randrange(1, 20000), rnd.randrange(2))
+            elif kind == 'punch before' and start:
+                off = rnd.randrange(start)
+                self.reserve(fd, 'punch', off, rnd.randrange(1, start - off + 1))
+                moved = False
             elif kind == 'mmap':
                 m = mmap.mmap(fd, size)
                 off = rnd.randrange(start, size)
@@ -481,6 +533,8 @@ def keep_crash(before, crash, stop):
 
 def histories(rnd, name, old, opts, count):
     """Changes, a crash without a loss, more changes, an unmount"""
+    global kept
+    kept = False
     put(old)
     if not mount(opts):
         return
@@ -498,6 +552,11 @@ def histories(rnd, name, old, opts, count):
             run('sync')
             crash = get(len(old))
             want = [(f, bytes(f.data), f.owner) for f in pool]
+            crash_kept = kept
+    if rnd.random() < 0.7:                  # frees what is behind the ends
+        for f in pool:
+            os.truncate(f.path, len(f.data))
+        kept = False
     run('sync')                             # what is freed counts after that
     st = os.statvfs(M)
     umount()
@@ -513,6 +572,7 @@ def histories(rnd, name, old, opts, count):
         umount()
     for f, f.data, f.owner in want:
         pass
+    kept = crash_kept
     if os.access('/images/recover', os.X_OK):
         img = hp_recovery(crash, name)
         if img:
@@ -528,6 +588,7 @@ def histories(rnd, name, old, opts, count):
             f.check(name + ' after a crash')
         umount()
         judge(get(len(old)), name + ' after a crash')
+    kept = False
     print('%s: %d files, BMT of %d pages, before %d' % (name, len(pool), bmt_pages(clean), bmt_pages(old)), flush=True)
 
 def together(rnd, name, old, opts, seconds):
@@ -552,6 +613,7 @@ def together(rnd, name, old, opts, seconds):
             run('sync')
             for f in mine:
                 f.check(name + ' together')
+                os.truncate(f.path, len(f.data))    # no space behind the end
             code = bad != before
         except BaseException as e:
             print('together: %r' % e, flush=True)
@@ -790,6 +852,155 @@ def full(rnd, name, old, opts):
             fail('%s: %d pages free, not %d' % (name, os.statvfs(M).f_bfree, free))
         umount()
         judge(get(len(old)), name + ' empty again')
+
+def frozen(old):
+    """The volume with an empty log"""
+    if run('fsfreeze', '-f', M).returncode:
+        fail('freeze')
+    img = get(len(old))
+    run('fsfreeze', '-u', M)
+    return img
+
+def holes(rnd, name, old, opts):
+    """Many holes in one extent, and then larger ones over many extents"""
+    global kept
+    put(old)
+    if not mount(opts):
+        return
+    f, g = files()[:2]
+    for x in f, g:
+        with open(x.path, 'r+b') as fd:
+            x.cut(fd.fileno(), 0)
+            x.reserve(fd.fileno(), 'reserve', 0, 1000 * PG)
+            for off in range(0, 1000 * PG, 100 * PG):
+                x.write(fd.fileno(), rnd, off, 100 * PG)
+            one = list(range(1, 1000, 2))
+            if x is g:
+                rnd.shuffle(one)
+            for k in one:
+                x.reserve(fd.fileno(), 'punch', k * PG, PG)
+        x.check(name + ' with many holes')
+    judge(frozen(old), name + ' with many holes')
+    with open(f.path, 'r+b') as fd, open(g.path, 'r+b') as gd:
+        for a, b in (100, 131), (3, 5), (250, 700), (0, 40), (998, 1000), (699, 2000):
+            f.reserve(fd.fileno(), 'punch', a * PG + 5, (b - a) * PG)
+            f.check('%s: a hole from %d to %d' % (name, a, b))
+        g.reserve(gd.fileno(), 'reserve', 200 * PG, 500 * PG)
+        g.reserve(gd.fileno(), 'zero', 300 * PG + 1, 77 * PG)
+        g.check(name + ' with filled holes')
+    judge(frozen(old), name + ' with large holes')
+    with open(f.path, 'r+b') as fd:
+        f.reserve(fd.fileno(), 'punch', 0, 1000 * PG)
+        if os.fstat(fd.fileno()).st_blocks:
+            fail('%s: %d blocks after a hole over the whole file' % (name, os.fstat(fd.fileno()).st_blocks))
+        # Tru64 does not clear what a file has behind its end
+        f.cut(fd.fileno(), PG + 100)
+        f.reserve(fd.fileno(), 'keep', 0, 30 * PG)
+        os.fsync(fd.fileno())
+        for at, n in extents(fd):
+            if get(n, off=at) != bytes(n):
+                fail('%s: reserved space at %d is not empty' % (name, at))
+        kept = True
+    judge(frozen(old), name + ' with reserved space')
+    kept = False
+    os.truncate(f.path, len(f.data))
+    for x in f, g:
+        x.check(name + ' at the end')
+    umount()
+    judge(get(len(old)), name + ' with holes, unmounted')
+    if mount(opts):
+        for x in f, g:
+            x.check(name + ' mounted again')
+        umount()
+
+def reserved_full(rnd, name, old, opts):
+    """What is reserved is there when the volume is full"""
+    put(old)
+    if not mount(opts):
+        return
+    f, g = files()[:2]
+    with open(f.path, 'r+b') as fd, open(g.path, 'r+b', buffering=0) as gd:
+        f.cut(fd.fileno(), 0)
+        f.reserve(fd.fileno(), 'reserve', 0, 100 * PG)
+        fallocate(fd.fileno(), KEEP, 100 * PG, 60 * PG)
+        g.cut(gd.fileno(), 0)
+        try:
+            while True:
+                gd.write(bytes(1 << 20))
+        except OSError as e:
+            if e.errno != errno.ENOSPC:
+                raise
+        size = os.path.getsize(g.path)
+        os.ftruncate(gd.fileno(), size - 20 * PG)
+        size = os.path.getsize(g.path)
+        run('sync')
+        free = os.statvfs(M).f_bfree
+        try:
+            fallocate(gd.fileno(), 0, size, 1 << 20)
+            fail(name + ': reserved space on a full volume')
+        except OSError as e:
+            if e.errno != errno.ENOSPC:
+                raise
+        if os.path.getsize(g.path) != size:
+            fail(name + ': another size after a failure')
+        run('sync')
+        if os.statvfs(M).f_bfree != free:
+            fail('%s: %d blocks free after a failure, before %d' % (name, os.statvfs(M).f_bfree, free))
+        fallocate(gd.fileno(), 0, size, os.statvfs(M).f_bavail * PG)
+        for off in range(0, 160 * PG, 10 * PG):
+            f.write(fd.fileno(), rnd, off, 10 * PG)
+        os.fsync(fd.fileno())
+        f.check(name + ' full, reserved')
+        f.reserve(fd.fileno(), 'punch', 5 * PG, 8 * PG)
+        f.write(fd.fileno(), rnd, 5 * PG, 8 * PG)       # it is free at once
+        f.check(name + ' full, a hole')
+    os.truncate(g.path, 0)
+    umount()
+    judge(get(len(old)), name + ' was full, reserved')
+    if mount(opts):
+        f.check(name + ' was full, reserved')
+        umount()
+
+def large():
+    """A hole whose blocks take more pages of the bitmap than one transaction can
+    change. The disk has nothing where there are zeros."""
+    with open('/tmp/large.img', 'wb') as f:
+        f.truncate(11 << 30)
+    dev = run('losetup', '-f', '--show', '/tmp/large.img').stdout.strip()
+    r = run('mkfs.advfs', '-F', '-T', dev)
+    if r.returncode:
+        sys.exit('FAIL: mkfs: ' + r.stdout)
+    if not mount('tru64_write', dev):
+        return
+    free, n = os.statvfs(M).f_bfree, (10 << 30) // PG
+    with open(M + '/large', 'w+b', buffering=0) as f:
+        fallocate(f.fileno(), 0, 0, n * PG)
+        for k in 0, 7, n // 2, n - 1:
+            os.pwrite(f.fileno(), b'%-8d' % k * (PG // 8), k * PG)
+        fallocate(f.fileno(), PUNCH | KEEP, 8 * PG, (n // 2 - 8) * PG)
+        fallocate(f.fileno(), PUNCH | KEEP, (n // 2 + 1) * PG, (n // 2 - 2) * PG)
+        for again in range(2):
+            run('sync')
+            have = os.fstat(f.fileno()).st_blocks * 512 // PG
+            if have != 10:
+                fail('large: %d pages have blocks' % have)
+            for k in range(0, n, 1):
+                if k in (0, 7, n // 2, n - 1) or k % 9973 == 0:
+                    want = b'%-8d' % k * (PG // 8) if k in (0, 7, n // 2, n - 1) else bytes(PG)
+                    if os.pread(f.fileno(), PG, k * PG) != want:
+                        fail('large: wrong data in page %d' % k)
+            if not again:
+                fallocate(f.fileno(), PUNCH | KEEP, 100 * PG, PG)
+                run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        os.unlink(M + '/large')
+    umount()
+    if mount('tru64_write', dev):
+        # The BMT can have got larger
+        if not free - 300 < os.statvfs(M).f_bfree <= free:
+            fail('large: %d pages free, before %d' % (os.statvfs(M).f_bfree, free))
+        umount()
+    run('losetup', '-d', dev)
+    os.unlink('/tmp/large.img')
 
 def clear_bit(img, page):
     img = bytearray(img)
@@ -1165,7 +1376,7 @@ def shut_down(rnd, name, old, opts):
         fcntl.ioctl(top, 0x8004587d, struct.pack('<I', mode))
         for call, text in ((lambda: os.pread(fd, 100, 0), 'read'), (lambda: os.pwrite(fd, b'x', 0), 'write'),
                            (lambda: os.fsync(fd), 'fsync'), (lambda: os.ftruncate(fd, 5), 'truncate'),
-                           (lambda: os.fchmod(fd, 0o600), 'chmod'),
+                           (lambda: os.fchmod(fd, 0o600), 'chmod'), (lambda: fallocate(fd, 0, 0, 1 << 20), 'fallocate'),
                            (lambda: os.listdir(top), 'list'), (lambda: os.stat(M + '/no such file'), 'lookup')):
             try:
                 call()
@@ -1198,6 +1409,7 @@ def fsx(rnd, name, old, opts, direct=()):
             '-P', '/tmp', f.path)
     if r.returncode:
         fail('%s: fsx: %s' % (name, r.stdout[-1500:]))
+    os.truncate(f.path, os.path.getsize(f.path))    # it can reserve space behind the end
     umount()
     judge(get(len(old)), name + ' after fsx')
 
@@ -2367,6 +2579,8 @@ for name in [c for c in cases if c in me] or cases:
     elif not crash:
         histories(rnd, name, old, opts, 250)
         grow_bmt(rnd, name, old, opts)
+        holes(rnd, name, old, opts)
+        reserved_full(rnd, name, old, opts)
         together(rnd, name, old, opts, 12)
         shut_down(rnd, name, old, opts)
         fsx(rnd, name, old, opts)
@@ -2383,6 +2597,8 @@ for name in [c for c in cases if c in me] or cases:
         for tight in False, True:
             crashes(rnd, name, old, opts, 25, 40, tight)
     print('%s: %d s' % (name, time.monotonic() - t), flush=True)
+if not names and not frags and not crash:
+    large()
 if names and not crash:
     for name in 'v4-dirs', 'v4-proplists':
         if os.path.exists('/images/%s.img' % name):

@@ -7,6 +7,7 @@
 # show that the layout is right: it shares the constants of the writer.
 """Usage: check.py [-c] [-d] volume-1 [volume-2 ...]
 -c: after a crash, which can leave files with blocks behind their ends
+    (a program can have reserved them too, with FALLOC_FL_KEEP_SIZE)
 -d: there can be deleted files that still have blocks and mcells"""
 
 import mmap
