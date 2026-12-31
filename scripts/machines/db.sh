@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # db.sh -- PostgreSQL and MySQL on a filesystem, in a VM. On image files, needs no drive.
 #
-#   db.sh [-t seconds] [-o results] [-s seed] [-S size] <what> <v4|v5|ext4|xfs> <bzImage> <advfs.ko> <tools> [arguments]
+#   db.sh [-t seconds] [-o results] [-s seed] [-S size] <what> <v4|v5|t64|ext4|xfs> <bzImage> <advfs.ko> <tools> [arguments]
 #
 # what is one of
 #   cuts-pg, cuts-mysql     load and power cuts until the time is over
@@ -49,7 +49,7 @@ mkdir -p "$DATA/tmp"
 IMG=$(mktemp -d "$DATA/tmp/db-images.XXXXXX")
 trap 'rm -r -f "${IMG:?}"' EXIT
 ln "$DB"/packed/*.tar.zst "$IMG/"
-cp tests/machines/{dbcuts.py,db-lib.sh} "$IMG/"
+cp tests/machines/{dbcuts.py,db-lib.sh} tests/tru64-image/check.py "$IMG/"
 [ ! -x "$DATA/xfsprogs/repair/xfs_repair" ] || cp "$DATA/xfsprogs/repair/xfs_repair" "$IMG/"
 # With a write cache that is really lost. common.sh builds it
 [ ! -f "${NULL_BLK:-}" ] || cp "$NULL_BLK" "$IMG/null_blk.ko"

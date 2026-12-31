@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """dbcuts.py -- lose the power under a database, and check that nothing is lost
 
-dbcuts.py <pg|mysql> <v4|v5|ext4|xfs> <seconds> <seed>
+dbcuts.py <pg|mysql> <v4|v5|t64|ext4|xfs> <seconds> <seed>
 
 The disk is in memory (null_blk) and has a write cache that is lost with the power. In each
 round clients change tables, and write down what the database has confirmed. Then the disk
@@ -11,14 +11,15 @@ is gone in the middle of it. After that the filesystem and the database have to 
   - tables that were made or dropped are there or gone
   - the database finds no damage with its own checks, and the filesystem with fsck
 Between two disks the settings of the database change, such as how it writes its log.
-Runs in a VM, from tests/vm/db-cuts.sh. ext4 and XFS are there to compare.
+Runs in a VM, from tests/vm/db-cuts.sh. ext4 and XFS are there to compare. t64 is AdvFS on a
+volume in the layout of Tru64 UNIX. What a filesystem cannot do yet is not used.
 
 The filesystem is on a dm-linear device. null_blk alone would not do: when its power goes, the
 block layer first tells the filesystem on it to write everything, and only then the cache is
 lost. So first the device below the filesystem is replaced by one that has only errors. Each
 new disk is tested for this. null_blk needs tests/machines/null_blk-cache.patch.
 """
-import fcntl, glob, hashlib, mmap, os, random, re, shutil, signal, struct, subprocess, sys, threading, time, traceback
+import ctypes, fcntl, glob, hashlib, mmap, os, random, re, shutil, signal, struct, subprocess, sys, threading, time, traceback
 DB, FS, SECS, SEED = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 CFG, M, DEV = "/sys/kernel/config/nullb/nullb0", "/mnt/cut", "/dev/mapper/cut"
 SIZE = 3072
@@ -73,7 +74,8 @@ def new_disk():
         os.rmdir(CFG)
     os.mkdir(CFG)
     cache = rnd.choice((8, 32, 128, 512))
-    for k, v in (("size", SIZE), ("blocksize", 4096), ("memory_backed", 1), ("cache_size", cache),
+    # The metadata of Tru64 are in pieces of 1024 bytes
+    for k, v in (("size", SIZE), ("blocksize", 512 if FS == "t64" else 4096), ("memory_backed", 1), ("cache_size", cache),
                  ("discard", 1), ("irqmode", 1), ("submit_queues", 4)):
         put(f"{CFG}/{k}", v)
     connect()
@@ -132,6 +134,8 @@ def make():
         run("/opt/advfs/mkfs_advfs", "-F", "-s", f"{SIZE}m", "-d", "db", "-f", "default", DEV)
     elif FS == "v5":
         run("/opt/advfs/mkfs_advfs", "-F", "-x", "v5", "-b", f"{rnd.choice((4, 4, 16, 64))}k", DEV)
+    elif FS == "t64":
+        run("/opt/advfs/mkfs_advfs", "-F", "-T", "-l", rnd.choice(("4m", "16m", "64m")), DEV)
     elif FS == "ext4":
         run("mkfs.ext4", "-q", "-F", DEV)
     else:
@@ -139,8 +143,25 @@ def make():
 
 def mount():
     os.makedirs(M, exist_ok=True)
-    o = ["-o", "experimental"] if FS == "v5" else []
-    run("mount", "-t", "advfs" if FS in ("v4", "v5") else FS, *o, DEV, M)
+    o = {"v5": ["-o", "experimental"], "t64": ["-o", "tru64_write"]}.get(FS, [])
+    run("mount", "-t", "advfs" if FS in ("v4", "v5", "t64") else FS, *o, DEV, M)
+
+def can():
+    """What the databases use only if the filesystem has it"""
+    have, f = set(), f"{M}/probe"
+    fd = os.open(f, os.O_RDWR | os.O_CREAT)
+    os.write(fd, bytes(65536))
+    # Punch a hole
+    if ctypes.CDLL(None).fallocate(fd, 3, ctypes.c_long(16384), ctypes.c_long(16384)) == 0:
+        have.add("holes")
+    os.close(fd)
+    try:
+        os.close(os.open(f, os.O_RDWR | os.O_DIRECT))
+        have.add("direct")
+    except OSError:
+        pass
+    os.unlink(f)
+    return have
 
 def umount():
     for i in range(150):
@@ -154,6 +175,14 @@ def fsck(when):
     try:
         if FS in ("v4", "v5"):
             run("/opt/advfs/fsck_advfs", "-n", "--strict", DEV)
+        elif FS == "t64":
+            # A crash can leave blocks behind the end of a file, which Tru64 allows too
+            o = run("/opt/advfs/fsck_advfs", "-n", "-v", "--strict", DEV, ok=(0, 4))
+            bad = [l for l in o.splitlines() if re.match(r"\s*\[(ERR|LEAK)", l)
+                   and not re.search(r"\[LEAK\].* has \d+ pages?, but its size is only ", l)]
+            if bad or not re.search(r"^(CLEAN|NOT CLEAN: \d+ leaks?)$", o, re.M):
+                raise Bad("\n".join(bad[:40]) or o)
+            run("python3", "/images/check.py", "-c", DEV)
         elif FS == "ext4":
             run("e2fsck", "-fn", DEV)
         elif shutil.which("xfs_repair"):
@@ -224,7 +253,7 @@ def ask(sql, base="t"):
 class Postgres:
     log = f"{M}/d/server.log"
     def settings(self):
-        direct = rnd.choice(("", "", "data", "wal", "data,wal,wal_init"))
+        direct = rnd.choice(("", "", "data", "wal", "data,wal,wal_init")) if "direct" in CAN else ""
         s = {"wal_sync_method": rnd.choice(("fdatasync", "fdatasync", "fsync", "open_datasync", "open_sync")),
              "io_method": rnd.choice(("worker", "io_uring", "sync")),
              "wal_init_zero": rnd.choice(("on", "off")), "wal_recycle": rnd.choice(("on", "off")),
@@ -299,7 +328,7 @@ class Postgres:
 class MySQL:
     log = f"{M}/d/server.log"
     def create(self):
-        s = {"innodb_flush_method": rnd.choice(("fsync", "O_DSYNC", "O_DIRECT", "O_DIRECT")),
+        s = {"innodb_flush_method": rnd.choice(("fsync", "O_DSYNC", *("O_DIRECT",) * 2 * ("direct" in CAN))),
              "innodb_page_size": rnd.choice(("4k", "16k", "16k", "64k")),
              "innodb_use_native_aio": rnd.choice((0, 1, 1)),
              "innodb_buffer_pool_size": rnd.choice(("32M", "128M")),
@@ -307,7 +336,7 @@ class MySQL:
              "innodb_extend_and_initialize": rnd.choice(("ON", "OFF")),
              "innodb_flush_neighbors": rnd.choice((0, 1))}
         # Page compression makes holes in the files
-        self.holes = s["innodb_page_size"] == "16k" and rnd.random() < 0.6
+        self.holes = "holes" in CAN and s["innodb_page_size"] == "16k" and rnd.random() < 0.6
         shown = ", ".join(f"{k[7:]} {v}" for k, v in s.items()) + (", page compression" if self.holes else "")
         s |= {"innodb_flush_log_at_trx_commit": 1, "sync_binlog": 1, "innodb_doublewrite": "ON",
               "max_binlog_size": "8M", "datadir": f"{M}/d/my", "basedir": MY, "mysqlx": "OFF",
@@ -503,20 +532,22 @@ class Tables:
 # ---- one round
 
 vol = 0
+CAN = set()
 stop = threading.Event()
 workers = []
 
 def fresh():
-    global vol, workers
+    global vol, workers, CAN
     vol += 1
     cache = new_disk()
     make()
     mount()
+    CAN = can()
     os.makedirs(f"{M}/d")
     os.chown(f"{M}/d", UID, UID)
     os.makedirs(SOCK, exist_ok=True)
     os.chown(SOCK, UID, UID)
-    out(f"disk {vol}: write cache {cache} MB")
+    out(f"disk {vol}: write cache {cache} MB, filesystem has {sorted(CAN)}")
     s = S.create()
     kind = "TEXT" if DB == "pg" else "LONGTEXT"
     serial = "BIGSERIAL PRIMARY KEY" if DB == "pg" else "BIGINT AUTO_INCREMENT PRIMARY KEY"
@@ -549,7 +580,8 @@ def round(n):
     for t in threads:
         t.start()
     time.sleep(secs)
-    how = rnd.choice(("power",) * 8 + ("shutdown 1", "shutdown 2"))
+    # Tru64 volumes have no shutdown by ioctl
+    how = "power" if FS == "t64" else rnd.choice(("power",) * 8 + ("shutdown 1", "shutdown 2"))
     if how == "power":
         cut()
     else:
