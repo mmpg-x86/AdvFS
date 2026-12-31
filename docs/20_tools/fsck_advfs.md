@@ -1029,6 +1029,7 @@ Attributes, names and directories (each line begins with `Fileset "<name>":`):
 | `no name leads to tag <n>, a file in directory <d>.`, `tag <n> has <a> links, but says <b>.` | The names and the link count do not agree. |
 | `tag <n> was deleted while it was in use, and is still there.` | Leak. |
 | `the index of directory <d> (tag <n>) ...`, `tag <n> is the index of a directory, but no directory has it.` | An index is damaged, or does not fit the directory. |
+| `This is a copy of advfsdb metadump without the indexes of <n> directories, so these were not checked.` | No damage.  `advfsdb metadump` replaces the names in a volume, so it leaves out the indexes made from them.  This line begins without a fileset. |
 
 Frags and quotas (each line begins with `Fileset "<name>":`):
 
