@@ -10,7 +10,7 @@
 set -u
 umount /mnt/test 2>/dev/null
 cat > /tmp/failed.py <<'P'
-import ctypes, errno, fcntl, mmap, os, struct, subprocess, sys, threading, time
+import ctypes, errno, fcntl, hashlib, mmap, os, struct, subprocess, sys, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
 TRU64 = len(sys.argv) > 1
 MOUNT = ['mount', '-t', 'advfs', '-o', 'tru64_write' if TRU64 else 'defaults']
@@ -47,6 +47,15 @@ def switch(broken):
         run('dmsetup', 'resume', 'failed')
     else:
         run('dmsetup', 'create', 'failed', input=table)
+
+def others(where):
+    """All sectors but these"""
+    out, at = [], 0
+    for a, n in sorted(where) + [(size, 0)]:
+        if a > at:
+            out.append((at, a - at))
+        at = a + n
+    return out
 
 def blocks(fd, start):
     """Where the file has its blocks from there on, without a sync"""
@@ -200,6 +209,39 @@ def crash(fd, want):
     switch([])
     run(*MOUNT, DEV, M)
 
+def disk():
+    """What the device has, not what is in its page cache"""
+    h, at = hashlib.md5(), 0
+    d = os.open(VDA, os.O_RDONLY | os.O_DIRECT)
+    buf = mmap.mmap(-1, 1 << 20)
+    while n := os.preadv(d, [buf], at):
+        h.update(buf[:n])
+        at += n
+    os.close(d)
+    return h.hexdigest()
+
+def read_only(name, fd):
+    """There are blocks that could not be cleared either. Nobody writes to the volume after a remount."""
+    if try_fsync(fd) != errno.EIO:
+        fail(name + ': no error from fsync')
+    ro = os.open(f, os.O_RDONLY)
+    os.close(fd)
+    run('mount', '-o', 'remount,ro', M)
+    switch([])
+    before = disk()
+    os.pread(ro, 1 << 20, 0)
+    try_fsync(ro)                       # this one only tells of the old error
+    try_fsync(ro)
+    run('sync')
+    if disk() != before:
+        fail(name + ': fsync has written to a read-only volume')
+    os.close(ro)
+    run('umount', M)
+    if TRU64 and disk() != before:      # ours gets an empty log with the unmount
+        fail(name + ': the unmount has written to a read-only volume')
+    run('dmsetup', 'remove', 'failed')
+    print(name, flush=True)
+
 def test(how, tail):
     """@tail: the block that has the old end in it fails too"""
     name = how + (', with the last block' if tail else '')
@@ -235,6 +277,9 @@ def test(how, tail):
         run('umount', M)
         run('dmsetup', 'remove', 'failed')
         return
+    if how == 'read-only':
+        read_only(name, fd)
+        return
     if how == 'sync':
         run('sh', '-c', 'sync; true')
     if try_fsync(fd) != errno.EIO:
@@ -242,6 +287,25 @@ def test(how, tail):
     # All that was written together can have failed
     want = Want(OLD + NEW, len(OLD))
     mode = 0o600
+    if how == 'metadata':
+        # The disk is well again, but the inode cannot be read to store the size. The next fsync has to do that.
+        run('fsfreeze', '-f', M)            # so that nothing is left for the log, and the inode can leave the memory
+        run('fsfreeze', '-u', M)
+        for i in range(4):
+            run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        switch(others(where))
+        for i in range(3):                  # the first one can stop at the old error of the data
+            if try_fsync(fd) != errno.EIO:
+                fail('%s: no error from fsync %d without the inode' % (name, i))
+        switch([])
+        good(name, fd)
+        os.close(fd)
+        remount()
+        look(name, want, 0o644)
+        print('%s: %d bytes' % (name, len(want)), flush=True)
+        run('umount', M)
+        run('dmsetup', 'remove', 'failed')
+        return
     if how == 'still broken':
         # All that can be stored is, and nobody is told that it is all
         os.fchmod(fd, mode)
@@ -341,9 +405,11 @@ def test(how, tail):
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'old size', 'held', 'held, then good',
-            'synced direct', 'moved', 'late', 'still broken'):
-    if TRU64 and how in ('direct', 'synced direct', 'moved', 'old size', 'held', 'held, then good'):
+            'synced direct', 'moved', 'late', 'still broken', 'read-only', 'metadata'):
+    if TRU64 and how in ('direct', 'synced direct', 'moved'):
         continue             # not there yet
+    if not TRU64 and how == 'metadata':
+        continue             # our own volumes still have that error
     for tail in False, True:
         test(how, tail)
 print('%d failures' % bad)

@@ -610,6 +610,21 @@ static int t64_fill_hole(struct inode *inode, loff_t pos, loff_t length,
 	return t64_fill(inode, page, min_t(u64, want, count), pos);
 }
 
+/* What the mapping of a block depends on, see advfs_iomap_valid() */
+static u64 t64_map_cookie(const struct t64_inode *ti)
+{
+	return (u64)smp_load_acquire(&ti->uw.gen) << 32 | READ_ONCE(ti->cuts);
+}
+
+static bool t64_iomap_valid(struct inode *inode, const struct iomap *iomap)
+{
+	return iomap->validity_cookie == t64_map_cookie(T64_I(inode));
+}
+
+const struct iomap_write_ops t64_write_ops = {
+	.iomap_valid = t64_iomap_valid,
+};
+
 /* With IOMAP_REPORT it is where the blocks are, whatever they have in them */
 int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
     unsigned int flags, struct iomap *iomap, struct iomap *srcmap)
@@ -621,6 +636,7 @@ int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 
 	if (pos >= sb->s_maxbytes)
 		return -EFBIG;
+	iomap->validity_cookie = t64_map_cookie(ti);
 	iomap->bdev = sb->s_bdev;
 	iomap->type = IOMAP_HOLE;
 	iomap->addr = IOMAP_NULL_ADDR;

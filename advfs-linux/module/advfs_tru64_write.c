@@ -151,7 +151,7 @@ static int t64_clear_past_eof(struct inode *inode, loff_t to)
 
 	if (pos < next && pos < to) {
 		int err = iomap_zero_range(inode, pos, min(next, to) - pos,
-		    NULL, T64_IOMAP, NULL, NULL);
+		    NULL, T64_IOMAP, &t64_write_ops, NULL);
 
 		if (err)
 			return err;
@@ -260,8 +260,8 @@ ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (!ret && iocb->ki_pos > size)
 		ret = t64_clear_past_eof(inode, iocb->ki_pos);
 	if (!ret)
-		ret = iomap_file_buffered_write(iocb, from, T64_IOMAP, NULL,
-		    NULL);
+		ret = iomap_file_buffered_write(iocb, from, T64_IOMAP,
+		    &t64_write_ops, NULL);
 	if (i_size_read(inode) != size)
 		mark_inode_dirty(inode);
 out:
@@ -269,10 +269,20 @@ out:
 	return ret > 0 ? generic_write_sync(iocb, ret) : ret;
 }
 
+/* Has the file blocks that are not good yet, or another size on the volume? */
+static bool t64_not_stored(struct inode *inode)
+{
+	const struct t64_inode *ti = T64_I(inode);
+
+	return S_ISREG(inode->i_mode) && (advfs_uw_any(&ti->uw) ||
+	    i_size_read(inode) != READ_ONCE(ti->stored_size));
+}
+
 /* The inode lock can be held */
 int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
+	const bool rdonly = sb_rdonly(inode->i_sb);
 	int err, ret;
 
 	if (!T64_SB(inode->i_sb)->jnl)
@@ -280,12 +290,15 @@ int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	ret = file_write_and_wait_range(file, start, end);
 	if (ret)
 		return ret;
-	/* See advfs_fsync() */
-	if (advfs_uw_any(&T64_I(inode)->uw))
+	/* See advfs_fsync(). The inode is clean after an error, too. */
+	if (!rdonly && t64_not_stored(inode))
 		mark_inode_dirty_sync(inode);
 	ret = sync_inode_metadata(inode, 1);
 	err = t64_jnl_sync(inode->i_sb);
 	ret = ret ? ret : err;
+	/* It waits for a mount that writes */
+	if (!ret && rdonly && t64_not_stored(inode))
+		ret = -EIO;
 	/* The inode can have been written before, with an error */
 	err = file_check_and_advance_wb_err(file);
 	return ret ? ret : err;
@@ -372,7 +385,7 @@ static int t64_set_size(struct inode *inode, loff_t size)
 		/* The rest of the block with the end can be seen with mmap */
 		if (size < next) {
 			err = iomap_zero_range(inode, size, next - size, NULL,
-			    T64_IOMAP, NULL, NULL);
+			    T64_IOMAP, &t64_write_ops, NULL);
 			if (err)
 				return err;
 		}
@@ -442,15 +455,23 @@ static int t64_store_inode(struct inode *inode)
 
 	if (!T64_SB(sb)->jnl)
 		return -EROFS;
+	/* The volume is marked as unmounted then. What could not be stored
+	 * before that waits for a mount that writes. */
+	if (sb_rdonly(sb))
+		return 0;
 	mutex_lock(&ti->map_lock);
-	while (S_ISREG(inode->i_mode) && i_size_read(inode) > ti->uw.safe_size) {
+	while (S_ISREG(inode->i_mode) &&
+	    (i_size_read(inode) > ti->uw.safe_size || advfs_uw_any(&ti->uw))) {
 		loff_t from = ti->uw.safe_size, size = i_size_read(inode);
 		u32 cuts = ti->size_cuts;
 
 		mutex_unlock(&ti->map_lock);
-		filemap_fdatawrite_range(inode->i_mapping, from, size - 1);
-		filemap_fdatawait_range_keep_errors(inode->i_mapping, from,
-		    size - 1);
+		if (size > from) {
+			filemap_fdatawrite_range(inode->i_mapping, from,
+			    size - 1);
+			filemap_fdatawait_range_keep_errors(inode->i_mapping,
+			    from, size - 1);
+		}
 		advfs_uw_fix(inode, &ti->uw, &ti->map_lock, t64_iomap_begin);
 		mutex_lock(&ti->map_lock);
 		if (cuts == ti->size_cuts) {
@@ -459,8 +480,11 @@ static int t64_store_inode(struct inode *inode)
 		}
 	}
 	err = t64_txn_begin(sb, 1);
-	if (err)
+	if (err) {
+		if (err == -EROFS)	/* it has become read-only */
+			err = 0;
 		goto out;
+	}
 	st = t64_txn_stat(inode);
 	if (IS_ERR(st)) {
 		t64_txn_abort(sb);
@@ -479,10 +503,11 @@ out:
 
 int t64_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
+	const struct advfs_unwritten *uw = &T64_I(inode)->uw;
 	int err = t64_store_inode(inode);
 
-	if (!err && advfs_uw_any(&T64_I(inode)->uw))
-		err = -EIO;
+	if (!err && advfs_uw_any(uw))
+		err = READ_ONCE(uw->err) == -ENOMEM ? -ENOMEM : -EIO;
 	/* Once more, so no error yet */
 	if (err == -ENOMEM) {
 		mark_inode_dirty(inode);
@@ -844,5 +869,14 @@ int advfs_tru64_reconfigure(struct super_block *sb, bool rdonly)
 	if (!rdonly)
 		return t64_set_state(sb, T64_VD_MOUNTED);
 	err = sync_filesystem(sb);
-	return err ? err : t64_set_state(sb, T64_VD_DISMOUNTED);
+	if (err)
+		return err;
+	/* The VFS only sets it after this. fsync() of a file that is open for
+	 * reading does not wait for that, and could change something after the
+	 * mark. t64_txn_begin() looks for it. */
+	sb->s_flags |= SB_RDONLY;
+	err = t64_set_state(sb, T64_VD_DISMOUNTED);
+	if (err)
+		sb->s_flags &= ~SB_RDONLY;
+	return err;
 }
