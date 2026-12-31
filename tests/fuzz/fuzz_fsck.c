@@ -11,7 +11,8 @@
  *     not touch, even if nothing leads to the file any more,
  *   - a repair that says it is complete leaves something behind,
  *   - repairs do not come to an end,
- *   - the journal is not clean after a repair,
+ *   - the journal is not clean after a repair, or the superblock of a volume
+ *     is not one that the kernel module takes,
  *   - more runs than usual end with errors that have no repair, with a volume
  *     that cannot be repaired at all, or with the loss of a file that the
  *     damage did not touch.  See limit().
@@ -194,6 +195,47 @@ damage(advfs_dom_t *dom)
 		else
 			(void)advfs_dom_write(dom, vd, blk, pg);
 	}
+}
+
+/* A write to the wrong place, or none: all of a superblock is gone */
+static void
+damage_super(advfs_dom_t *dom)
+{
+	uint8_t pg[ADVFS_PGSZ];
+	uint32_t i, k;
+
+	if (rnd(32) != 0)
+		return;
+	i = rnd(dom->nvol);
+	k = rnd(nmeta);
+	if (rnd(2) == 0 || advfs_dom_read(dom, meta[k].vd, meta[k].blk, pg) !=
+	    ADVFS_E_OK)
+		memset(pg, 0, sizeof(pg));
+	(void)advfs_dom_write(dom, dom->vol[i].vd, MSFS_FAKE_SB_BLK, pg);
+}
+
+/* Whether the kernel module takes the superblocks of all volumes */
+static bool
+supers_ok(advfs_dom_t *dom)
+{
+	advfs_domain_root_t dr, first;
+	uint8_t pg[ADVFS_PGSZ];
+	uint32_t i;
+
+	if (advfs_dom_read(dom, 1, MSFS_FAKE_SB_BLK, pg) != ADVFS_E_OK)
+		return false;
+	memcpy(&first, pg, sizeof(first));
+	for (i = 0; i < dom->nvol; i++) {
+		if (advfs_dom_read(dom, dom->vol[i].vd, MSFS_FAKE_SB_BLK, pg) !=
+		    ADVFS_E_OK)
+			return false;
+		memcpy(&dr, pg, sizeof(dr));
+		if (advfs_domain_root_validate(&dr) != ADVFS_E_OK ||
+		    memcmp(&dr.domain_uuid, &first.domain_uuid,
+		    sizeof(dr.domain_uuid)) != 0)
+			return false;
+	}
+	return true;
 }
 
 /*
@@ -729,6 +771,7 @@ main(int argc, char *argv[])
 		(void)advfs_dom_identify(&dom);
 		advfs_dom_load(&dom);
 		damage(&dom);
+		damage_super(&dom);
 		(void)repair(&dom, out, &a, true, &lost, &tag, &less);
 		if (lost > 0) {
 			printf("seed %u: the safe repairs lost %u files\n",
@@ -773,6 +816,10 @@ main(int argc, char *argv[])
 		} else if (st == J_DIRTY || (st == J_NONE && a.nleft == 0)) {
 			printf("seed %u: the journal is not clean after the "
 			    "repair\n", seed);
+			bad++;
+		} else if (a.nleft == 0 && !supers_ok(&dom)) {
+			printf("seed %u: the domain cannot be mounted after "
+			    "the repair\n", seed);
 			bad++;
 		} else if (a.nleft > 0) {
 			left++;

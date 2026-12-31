@@ -8,8 +8,9 @@
 
 For each number from first on, and for each kind of damage, a volume is
 damaged and repaired with -p and -y by both.  The exit status is 1 if the new one
-has lost something.  A repair with -p that the new one refuses is no loss, as
--y is still possible.  With -o there is a line for each volume with a difference.
+has lost something, or says that nothing is wrong any more with a domain that
+cannot be mounted.  A repair with -p that the new one refuses is no loss, as -y is
+still possible.  With -o there is a line for each volume with a difference.
 """
 
 import argparse
@@ -58,8 +59,8 @@ def make_volumes(top):
         subprocess.run([DAMAGE, 'build', str(i + 1), path], check=True)
         # That did not set the trailers of directories and the link counts
         have = listing([path])
-        if fsck(args.old, '-p', [path]) not in (0, 1) or \
-                fsck(args.new, '-n', [path]) != 0 or listing([path]) != have:
+        if fsck(args.old, '-p', [path])[0] not in (0, 1) or \
+                fsck(args.new, '-n', [path])[0] != 0 or listing([path]) != have:
             sys.exit('compare: new volume %d has errors' % (i + 1))
         vols['new'].append([path])
     for m in MODULES:
@@ -129,12 +130,13 @@ def missing(have, other, first, names, onames):
 
 
 def fsck(prog, mode, vols):
+    """The exit status, and whether only the journal was replayed"""
     try:
         r = subprocess.run([prog, mode, *vols], stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=300)
     except subprocess.TimeoutExpired:
-        return 'timeout'
-    return r.returncode
+        return 'timeout', False
+    return r.returncode, b'so nothing but the journal was' in r.stdout
 
 
 def data(vols):
@@ -172,11 +174,15 @@ def compare(job):
                 vols = [os.path.join(tmp, '%s%d' % (who, i))
                         for i in range(len(base))]
                 copy(bad, vols)
-                rc = fsck(prog, mode, vols)
+                rc, journal = fsck(prog, mode, vols)
                 got[who] = rc, listing(vols), data(vols) != before
+            # Of the new one: a domain without errors that cannot be mounted
+            mount = rc in (0, 1) and subprocess.run(
+                [DAMAGE, 'supers', *vols]).returncode != 0
             (rc1, (f1, n1), w1), (rc2, (f2, n2), w2) = got['old'], got['new']
-            # With 4 and nothing written the files are as they were
-            refuses = rc2 == 4 and not w2
+            # With 4 or 8 and nothing written the files are as they were, and that
+            # is from the new one, too.  8 is for a destroyed superblock.
+            refuses = rc2 in (4, 8) and (journal or not w2)
             res[mode] = {
                 'old': rc1, 'new': rc2,
                 'refuses': refuses and w1,
@@ -184,7 +190,8 @@ def compare(job):
                         missing(f1, f2, first, n1, n2),
                 'more': missing(f2, f1, first, n2, n1),
                 'names': len(set(n1) - set(n2)),
-                'writes': w2 and not w1}
+                'writes': w2 and not w1,
+                'unmountable': mount}
     return res
 
 
@@ -225,15 +232,16 @@ def main():
                     x = r[m]
                     crash = x['new'] not in (0, 1, 4, 8)
                     for what in 'lost', 'more', 'names', 'writes', \
-                            'refuses':
+                            'refuses', 'unmountable':
                         cnt[k, '%s: %s' % (m, what)] += bool(x[what])
                     cnt[k, m + ': crashed'] += crash
                     differ |= bool(x['lost'] or x['more'] or x['names'] or
                                    x['writes'] or x['refuses'] or crash or
-                                   x['old'] != x['new'])
-                    if x['lost'] or crash:
+                                   x['unmountable'] or x['old'] != x['new'])
+                    if x['lost'] or crash or x['unmountable']:
                         failed = True
-                        print('LOST' if x['lost'] else 'CRASH', k, r['seed'],
+                        print('LOST' if x['lost'] else 'CRASH' if crash else
+                              'NO MOUNT', k, r['seed'],
                               r['volume'], m, 'exit status', x['old'], x['new'],
                               r['damage'], x['lost'][:3], flush=True)
                 if differ and log:
