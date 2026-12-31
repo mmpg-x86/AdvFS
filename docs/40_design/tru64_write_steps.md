@@ -552,6 +552,14 @@ removes all properties of that file. By HP's source, Tru64 writes these entries
 the same way. So the module does too, and its
 [test](../../tests/vm/tru64-space.sh) leaves these sizes out.
 
+## Swap files
+
+A file on a writable mount can be a swap file, as on the project's own volumes.
+`swapon` syncs it first. It is refused for a file whose end is a fragment, and
+for one with blocks that still have to be cleared. `FIBMAP` works too. On a
+domain of several volumes it gives 0, as it cannot say which volume a block is
+on.
+
 ## Lock order
 
 From the outside in:
