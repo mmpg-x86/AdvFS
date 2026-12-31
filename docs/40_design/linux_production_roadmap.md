@@ -125,7 +125,7 @@ Part C, about 14,000 lines in total (an estimate). The order is 1, 2, 3, 4, 5,
 | 6 | Names: create, delete, rename, links, folders without an index | On main, without folders that have an index |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
-| 8 | Property lists, making fragments, quota limits | Not started |
+| 8 | Property lists, making fragments, quota limits | Property lists are written, for `user.*`. The rest is not started |
 | 9 | Several volumes and striped files | Not started |
 | 11 | Version 3 | Not started |
 
@@ -136,9 +136,10 @@ clone fileset.
 What writing on main does not do:
 
 - It makes no new names in a directory with an index, and no new files in a
-  directory with a property list.
+  directory with a property of the system (`DEC_...`), which can be an ACL.
 - It does not write striped files, or files whose data Tru64 logs.
-- It does not change the mode of a file that has a property list.
+- It does not change the mode of a file that has such a property.
+- It does not support ACLs, `trusted.*` or `security.*`.
 - It does not enforce quota limits.
 
 The other limits are
