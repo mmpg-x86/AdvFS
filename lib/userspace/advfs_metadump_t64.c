@@ -203,37 +203,45 @@ page_read(const struct dump *d, uint32_t vol, uint32_t blk, void *buf)
 	    ADVFS_PGSZ) == 0 ? ADVFS_E_OK : ADVFS_E_IO;
 }
 
-/* Before version 3 the list of the free frags of a group is in these, so the
- * other pages of such groups go to the list as well */
+/*
+ * Before version 3 the list of the free frags of a group is in these, so the
+ * other pages of such groups go to the list as well.  A clone has only pages of
+ * its own here: without the header of the group nobody knows, and free_page()
+ * looks for free frags in them.
+ */
 static void
 list_free(struct dump *d, const advfs_t64_bf_t *bf)
 {
-	const advfs_run_t *r = NULL;
+	const advfs_run_t *r;
 	const advfs_volume_t *v;
 	advfs_t64_frag_hdr_t *h;
 	uint8_t page[ADVFS_PGSZ];
-	uint32_t p, blk;
+	uint32_t i, k, p, blk, grp = UINT32_MAX;
 	bool old = false;
 
 	h = (void *)page;
-	for (p = 0; p < bf->pages && !d->nomem; p++) {
-		if (r == NULL || p - r->page >= r->cnt)
-			r = advfs_map_run(bf->map, p);
-		if (p % ADVFS_T64_FRAG_GRP_PGS == 0)
-			old = false;
-		if (r == NULL)
-			return;
+	for (i = 0; i < bf->map->nrun; i++) {
+		r = &bf->map->run[i];
 		v = advfs_dom_vol(d->dom, r->vd);
 		if (!has_blk(r->blk) || v == NULL)
 			continue;
-		blk = r->blk + (p - r->page) * ADVFS_T64_PG_BLKS;
-		if (p % ADVFS_T64_FRAG_GRP_PGS == 0)
-			old = page_read(d, (uint32_t)(v - d->dom->vol), blk,
-			    page) == ADVFS_E_OK && ADVFS_R32(h->self) == p &&
-			    h->version == 0;
-		else if (old)
+		for (k = 0; k < r->cnt && r->page + k < bf->pages; k++) {
+			p = r->page + k;
+			blk = r->blk + k * ADVFS_T64_PG_BLKS;
+			if (p % ADVFS_T64_FRAG_GRP_PGS == 0) {
+				grp = p;
+				old = page_read(d, (uint32_t)(v - d->dom->vol),
+				    blk, page) == ADVFS_E_OK &&
+				    ADVFS_R32(h->self) == p && h->version == 0;
+				continue;
+			}
+			if (p - p % ADVFS_T64_FRAG_GRP_PGS == grp && !old)
+				continue;
 			list_page(d, bf->use, (uint32_t)(v - d->dom->vol), blk,
 			    p, 0);
+			if (d->nomem)
+				return;
+		}
 	}
 }
 

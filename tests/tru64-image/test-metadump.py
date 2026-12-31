@@ -319,8 +319,8 @@ def main(argv):
     try:
         cases = {os.path.basename(p)[:-len('.img')].split('.')[0]
                  for p in glob.glob(os.path.join(argv[3], '*.img'))}
-        if len(cases) != 31:
-            fail('there are', len(cases), 'images and not 31')
+        if len(cases) != 32:
+            fail('there are', len(cases), 'images and not 32')
         damaged(t, {c: good(t, c) for c in sorted(cases)}, seed, runs)
     finally:
         t.clean()
