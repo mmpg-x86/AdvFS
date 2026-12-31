@@ -90,8 +90,6 @@ def refused(t):
     t.refuse(8, 'No such file', '-a', v3, os.path.join(t.tmp, 'none'))
     if os.path.exists(os.path.join(t.tmp, 'none')):
         fail('it made the directory')
-    t.refuse(8, 'With -i it goes on', '-a', t.img('v4-basic'), t.new)
-    t.refuse(8, 'With -i it goes on', '-a', t.img('v3-dirtylog'), t.new)
     t.refuse(8, 'With -i it goes on', '-a', '-f', 'volumes',
              t.img('v3-volumes.1'), t.new)
     t.refuse(8, 'no fileset with the name "none"', '-a', '-f', 'none', v3,
@@ -115,8 +113,24 @@ def refused(t):
 def copied(t):
     v3 = t.img('v3-basic')
     # What is known before the copy counts as well, and so do the owners
-    t.expect(4, ' %d problems' % (1 if os.getuid() == 0 else 2), '-ai', t.img('v4-basic'), t.new)
+    path = os.path.join(t.tmp, 'x.img')
+    with open(t.img('v3-dirtylog'), 'rb') as f:
+        data = bytearray(f.read())
+    for i in range(0, len(data), PG):
+        if data[i + 4:i + 8] == data[i + PG - 12:i + PG - 8] == \
+                b'\3\0\0\0' and any(data[i:i + 4]):
+            data[i:i + PG] = b'\xff' * PG
+    with open(path, 'wb') as f:
+        f.write(data)
+    t.refuse(8, 'The log has no record', '-a', path, t.new)
+    t.expect(4, ' %d problems' % (1 if os.getuid() == 0 else 2), '-ai', path,
+             t.new)
+    os.unlink(path)
     t.empty()
+    # The log is replayed
+    for case in ('v3-dirtylog', 'v4-dirtylog', 'v4-basic'):
+        t.expect(DONE, 'Comparing the copy', '-a', t.img(case), t.new)
+        t.empty()
     rc, _ = t.expect(DONE, 'Comparing the copy', '-a', v3, t.new)
     if not os.path.exists(os.path.join(t.new, 'dir/sub/large')):
         fail('v3-basic: a file is missing')
@@ -138,9 +152,6 @@ def copied(t):
             os.stat(t.new).st_mode & 0o7777 != 0o555:
         fail('v3-basic: the mark or mode of a directory without w is wrong')
     os.chmod(t.new, 0o755)
-    t.empty()
-    t.expect(DONE, 'Going on without what is missing', '-ai',
-             t.img('v4-basic'), t.new)
     t.empty()
     t.expect(4, 'Going on without what is missing', '-ai', '-f', 'volumes',
              t.img('v3-volumes.1'), t.new)

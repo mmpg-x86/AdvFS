@@ -14,14 +14,17 @@ LIBU   = ../../lib/userspace/libadvfs_userspace.a
 
 all: $(LIBA) $(LIBU) $(PROG)
 
-$(LIBA):
+# make there finds out if they are up to date
+$(LIBA): FORCE
 	$(MAKE) -C ../../lib/advfs CC=$(CC)
 
-$(LIBU):
+$(LIBU): FORCE
 	$(MAKE) -C ../../lib/userspace CC=$(CC)
 
 $(PROG): main.c $(LIBA) $(LIBU)
-	$(CC) $(CFLAGS) -o $@ main.c $(LIBA) $(LIBU)
+	$(CC) $(CFLAGS) -o $@ main.c $(LIBU) $(LIBA)
+
+FORCE:
 
 clean:
 	rm -f $(PROG) *.o

@@ -17,6 +17,7 @@
 #include "advfs_internal.h"
 #include <linux/iomap.h>
 
+/* With IOMAP_REPORT it is where the blocks are, whatever they have in them */
 int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
     unsigned flags, struct iomap *iomap, struct iomap *srcmap)
 {
@@ -148,6 +149,8 @@ again:
 	iomap->offset = start;
 	iomap->length = end - start;
 	iomap->addr = advfs_to_bytes(sbi, vdblk);
+	if (!(flags & IOMAP_REPORT))
+		advfs_uw_trim(inode, &ii->uw, pos, flags, iomap);
 	return 0;
 }
 
@@ -186,6 +189,8 @@ const struct iomap_ops advfs_iomap_ops = {
 static int advfs_writeback_map(struct inode *inode, loff_t offset,
     unsigned int len, struct iomap *iomap)
 {
+	int err;
+
 	if (iomap->type == IOMAP_MAPPED &&
 	    iomap->validity_cookie ==
 	    smp_load_acquire(&ADVFS_I(inode)->xt_gen) &&
@@ -198,7 +203,15 @@ static int advfs_writeback_map(struct inode *inode, loff_t offset,
 		return -EIO;
 	/* Those of the last mapping */
 	iomap->flags = 0;
-	return advfs_iomap_begin(inode, offset, len, 0, iomap, NULL);
+	err = advfs_iomap_begin(inode, offset, len, IOMAP_REPORT, iomap, NULL);
+	if (err)
+		advfs_uw_no_place(inode, &ADVFS_I(inode)->uw, offset);
+	return err;
+}
+
+static void advfs_written(struct bio *bio)
+{
+	advfs_uw_end_bio(bio, &ADVFS_I(iomap_ioend_from_bio(bio)->io_inode)->uw);
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
@@ -214,9 +227,18 @@ static ssize_t advfs_writeback_range(struct iomap_writepage_ctx *wpc,
 	return iomap_add_to_ioend(wpc, folio, offset, end_pos, len);
 }
 
+static int advfs_writeback_submit(struct iomap_writepage_ctx *wpc, int error)
+{
+	struct iomap_ioend *ioend = wpc->wb_ctx;
+
+	if (advfs_uw_wants(&ADVFS_I(wpc->inode)->uw, ioend))
+		ioend->io_bio.bi_end_io = advfs_written;
+	return iomap_ioend_writeback_submit(wpc, error);
+}
+
 static const struct iomap_writeback_ops advfs_writeback_ops = {
 	.writeback_range  = advfs_writeback_range,
-	.writeback_submit = iomap_ioend_writeback_submit,
+	.writeback_submit = advfs_writeback_submit,
 };
 
 int advfs_writepages(struct address_space *mapping,
@@ -237,8 +259,21 @@ static int advfs_map_blocks(struct iomap_writepage_ctx *wpc,
 	return advfs_writeback_map(inode, offset, len, &wpc->iomap);
 }
 
+static int advfs_submit_ioend(struct iomap_writepage_ctx *wpc, int status)
+{
+	struct iomap_ioend *ioend = wpc->ioend;
+
+	if (advfs_uw_wants(&ADVFS_I(ioend->io_inode)->uw, ioend))
+		ioend->io_bio.bi_end_io = advfs_written;
+	/* The caller ends it after an error */
+	if (!status)
+		submit_bio(&ioend->io_bio);
+	return status;
+}
+
 static const struct iomap_writeback_ops advfs_writeback_ops = {
 	.map_blocks = advfs_map_blocks,
+	.submit_ioend = advfs_submit_ioend,
 };
 
 int advfs_writepages(struct address_space *mapping,

@@ -48,7 +48,7 @@ static u32 rnd(u32 n)
 
 static struct counts {
 	long crashes, replays, txns, aborted, nested, records, errors, rounds,
-	    memory, longest;
+	    memory, longest, freed, alone;
 } count;
 
 /* ------------------------------------------------------------------ */
@@ -87,6 +87,21 @@ void sim_free(const void *p)
 	free(m);
 }
 
+/* During the replay write test, check ownership at the exact point
+ * where the shrinker is allowed to remove an idle buffer again. */
+static struct xarray *watched;
+static struct t64_buf *selected;
+
+void sim_xa_unlock(struct xarray *x)
+{
+	CHECK(x->locked);
+	if (x == watched && selected) {
+		CHECK(selected->refs.v > 1);
+		selected = NULL;
+	}
+	x->locked = false;
+}
+
 static u32 xa_pos(const struct xarray *x, unsigned long index)
 {
 	u32 i = 0;
@@ -104,6 +119,10 @@ void *xa_find(const struct xarray *x, unsigned long *index, unsigned long last,
 	(void)what;
 	if (i == x->n || x->e[i].index > last)
 		return NULL;
+	if (x == watched) {
+		CHECK(x->locked);
+		selected = x->e[i].p;
+	}
 	*index = x->e[i].index;
 	return x->e[i].p;
 }
@@ -362,6 +381,7 @@ int bdev_rw_virt(struct block_device *bdev, u64 sector, void *data, size_t len,
 {
 	const u64 off = sector * T64_BLK;
 
+	CHECK(!watched || !watched->locked);
 	if (!(op & REQ_OP_WRITE)) {
 		vol_read(bdev->vd, off, data, len);
 		return 0;
@@ -544,6 +564,7 @@ void advfs_report_error(struct super_block *s, int error)
 /* A part of a page, or file data if len is 0 */
 struct action {
 	u32 txn, n;
+	bool gone;			/* the file data are not needed any more */
 	u32 off, len;
 	u64 value;
 };
@@ -551,8 +572,11 @@ struct action {
 static u8 base[MAX_META][ADVFS_PGSZ];	/* before the first action */
 static u8 now[MAX_META][ADVFS_PGSZ];
 static struct action *acts;
+static const __le32 domain_id[2] = { 0x1234, 0x5678 };
+static bool was_clean;			/* the last mount ended with an unmount */
 static u32 nr_acts, max_acts;
 static u32 last_txn, durable_txn, nr_data;
+static bool freed[DATA];		/* file data with an action "gone" */
 
 static void fill(u8 *p, u32 len, u64 value)
 {
@@ -617,8 +641,12 @@ static void check_replayed(void)
 		    (unsigned long long)seed, bad, durable_txn, last_txn);
 		sim_fail(__FILE__, __LINE__, "wrong contents");
 	}
+	memset(freed, 0, sizeof(freed));
+	for (k = 0; k < at; k++)
+		if (acts[k].gone)
+			freed[acts[k].n] = true;
 	for (k = 0; k < at; k++) {
-		if (acts[k].len)
+		if (acts[k].len || freed[acts[k].n])
 			continue;
 		fill(want, sizeof(want), acts[k].value);
 		vol_read(acts[k].n % vols + 1, (u64)(DATA_START + acts[k].n) *
@@ -629,6 +657,7 @@ static void check_replayed(void)
 	/* From here on, that is the past */
 	nr_acts = 0;
 	last_txn = durable_txn = 0;
+	memset(freed, 0, sizeof(freed));
 	memcpy(now, base, sizeof(now));
 }
 
@@ -677,6 +706,60 @@ static void write_data(u32 txn, bool sync)
 	step();
 }
 
+/* The place of file data that a transaction frees */
+struct run {
+	struct list_head list;
+	u32 n;
+};
+
+/* Another file gets it at once, and writes to it. That is not lost if the power
+ * is, but the transaction before must not be lost either. */
+void t64_runs_done(struct list_head *runs, bool give)
+{
+	struct run *r, *next;
+
+	list_for_each_entry_safe(r, next, runs, list) {
+		u8 buf[DATA_LEN];
+
+		if (give) {
+			fill(buf, sizeof(buf), mix(r->n));
+			op_add(r->n % vols + 1, (u64)(DATA_START + r->n) *
+			    T64_BLK, buf, sizeof(buf))->arrived = true;
+			count.freed++;
+		}
+		list_del(&r->list);
+		sim_free(r);
+	}
+}
+
+static void free_data(u32 txn)
+{
+	const struct action *a = nr_acts ? &acts[rnd(nr_acts)] : NULL;
+	struct run *r;
+
+	if (!a || a->len || a->txn >= txn || freed[a->n])
+		return;
+	r = sim_alloc(sizeof(*r), false);
+	r->n = a->n;
+	freed[r->n] = true;
+	t64_txn_add_run(&sb, &r->list);
+	note((struct action){ .txn = txn, .n = r->n, .gone = true });
+}
+
+/* All changes are in their places, for a program that does not know the log */
+static void check_places(void)
+{
+	static u8 buf[ADVFS_PGSZ];
+	u32 i;
+
+	CHECK(list_empty(&ts.jnl->batch) && list_empty(&ts.jnl->pinned));
+	for (i = 0; i < metas; i++) {
+		vol_read(meta_vd(i), (u64)meta_blk(i) * T64_BLK, buf,
+		    sizeof(buf));
+		CHECK(!memcmp(buf, now[i], sizeof(buf)));
+	}
+}
+
 static void check_read(u32 n)
 {
 	static u8 buf[ADVFS_PGSZ];
@@ -694,7 +777,7 @@ static void check_read(u32 n)
 	current = me;
 }
 
-static void transaction(void)
+static void transaction(bool alone)
 {
 	const u32 most = 1 + rnd(rnd(4) ? 4 : T64_TXN_PAGES);
 	static u8 undo[MAX_META][ADVFS_PGSZ];
@@ -705,7 +788,8 @@ static void transaction(void)
 
 	if (nr_data < DATA && rnd(4) == 0)
 		write_data(last_txn + 1, false);
-	err = t64_txn_begin(&sb, most);
+	err = alone ? t64_txn_begin_alone(&sb, most) :
+	    t64_txn_begin(&sb, most);
 	if (err) {
 		CHECK(err == -EIO && has_failed);
 		return;
@@ -746,15 +830,35 @@ static void transaction(void)
 		if (rnd(20) == 0)
 			check_read(n);
 	}
+	/* A transaction without a change cannot be told from the one before */
+	for (i = nr_acts > first ? rnd(4) : 0; i > 1; i--)
+		free_data(last_txn + 1);
 	if (abort) {
-		t64_txn_abort(&sb);
+		while (nr_acts > first)
+			if (acts[--nr_acts].gone)
+				freed[acts[nr_acts].n] = false;
+		if (alone)
+			t64_txn_abort_alone(&sb);
+		else
+			t64_txn_abort(&sb);
 		memcpy(now, undo, sizeof(now));
-		nr_acts = first;
 		count.aborted++;
-	} else {
+		return;
+	}
+	last_txn++;
+	count.txns++;
+	if (!alone) {
 		t64_txn_commit(&sb);
-		last_txn++;
-		count.txns++;
+		return;
+	}
+	count.alone++;
+	err = t64_txn_commit_alone(&sb);
+	CHECK(!err || (err == -EIO && has_failed));
+	if (!err) {
+		/* Without a change there is no record, and no flush either */
+		if (nr_acts > first)
+			durable_txn = last_txn;
+		check_places();
 	}
 }
 
@@ -769,7 +873,7 @@ static void other_txn(void)
 	    j->max_rec)
 		return;
 	in_step = true;
-	transaction();
+	transaction(false);
 	in_step = false;
 	count.nested++;
 }
@@ -785,8 +889,7 @@ static int mount_ro(struct t64_log_end *end)
 	ts.version = 4;
 	ts.set_dir_tag = -(1 * T64_RSVD_TAGS + 2);
 	ts.log_tag = -(log_vd * T64_RSVD_TAGS + 3);
-	ts.domain_id[0] = 0x1234;
-	ts.domain_id[1] = 0x5678;
+	memcpy(ts.domain_id, domain_id, sizeof(domain_id));
 	err = t64_bufs_init(&sb, &ts.bufs);
 	if (err)
 		return err;
@@ -797,7 +900,7 @@ static int mount_ro(struct t64_log_end *end)
 		ts.vol[i] = &vol[i];
 	}
 	count.replays++;
-	return t64_replay(&sb, end);
+	return t64_replay(&sb, was_clean, end);
 }
 
 static void unmount(void)
@@ -834,7 +937,7 @@ static void use(int txns)
 		struct t64_jnl *j = ts.jnl;
 		const u32 before = last_txn;
 
-		transaction();
+		transaction(rnd(40) == 0);
 		if (rnd(8) == 0)
 			shrink();
 		if (j->work.pending && rnd(30) == 0) {
@@ -879,7 +982,7 @@ static void look(struct t64_log_end *end)
 
 	crash_at = 0;
 	err = mount_ro(end);
-	CHECK(!err);
+	CHECK(!err && !end->skipped);
 	check_replayed();
 }
 
@@ -899,6 +1002,23 @@ static void start(struct t64_log_end *end)
 	err = t64_jnl_start(&sb, end);
 	CHECK(!err || (err == -EIO && has_failed));
 	CHECK(same(now, &bad));
+}
+
+/* A new log, as Tru64 and mkfs_advfs make it */
+static void format_log(void)
+{
+	static advfs_log_pg_t pg;
+	u32 i;
+
+	memset(&pg, 0, sizeof(pg));
+	pg.hdr.pgType = pg.trlr.pgType = ADVFS_W32(ADVFS_PGT_FTXLOG);
+	memcpy(&pg.hdr.dmnId, domain_id, sizeof(pg.hdr.dmnId));
+	pg.trlr.dmnId = pg.hdr.dmnId;
+	for (i = 0; i < LOG_PAGES; i++) {
+		pg.data[0] = ADVFS_W32(i + 1);
+		memcpy(disk[log_vd] + (LOG_START + i * T64_PG_BLKS) * T64_BLK,
+		    &pg, sizeof(pg));
+	}
 }
 
 static void history(void)
@@ -924,6 +1044,8 @@ static void history(void)
 		    ADVFS_PGSZ);
 	}
 	has_failed = false;
+	was_clean = true;
+	format_log();
 	look(&end);
 	CHECK(!end.lsn && !end.page);
 	if (rnd(2)) {
@@ -956,6 +1078,7 @@ static void history(void)
 		io_fails = rnd(6) ? 0 : 1 + rnd(rnd(2) ? 2000 : 60);
 		if (setjmp(crashed)) {
 			count.crashes++;
+			was_clean = false;
 			reset_all();
 		} else {
 			start(&end);
@@ -963,7 +1086,8 @@ static void history(void)
 				use(1 + rnd(rnd(3) ? 600 : 30));
 			err = t64_jnl_stop(&sb, true);
 			CHECK(!err || (err == -EIO && has_failed));
-			if (!err && !has_failed)
+			was_clean = !err && !has_failed;
+			if (was_clean)
 				durable_txn = last_txn;
 			unmount();
 			/* Sometimes nothing is lost */
@@ -987,19 +1111,58 @@ static void history(void)
 	unmount();
 }
 
+/* A clean page precedes a replay pin. A failed write keeps the pin,
+ * a retry drops it, and both pages must then be reclaimable. */
+static void check_write_pinned(void)
+{
+	struct shrink_control sc = { .nr_to_scan = 8 };
+	struct t64_vol *v = &vol[1];
+	struct t64_buf *clean, *dirty;
+
+	vols = 1;
+	CHECK(!t64_bufs_init(&sb, &ts.bufs));
+	v->all_bufs = &ts.bufs;
+	v->bdev = &bdevs[1];
+	*v->bdev = (struct block_device){ .vd = 1, .bytes = sizeof(disk[1]) };
+	clean = t64_buf_get(v, 0);
+	dirty = t64_buf_get(v, META_START);
+	CHECK(!IS_ERR(clean) && !IS_ERR(dirty));
+	CHECK(t64_buf_pin(dirty));
+	t64_buf_put(clean);
+	t64_buf_put(dirty);
+
+	watched = &v->bufs;
+	io_fails = 1;
+	CHECK(t64_vol_write_pinned(v) == -EIO);
+	CHECK(!nr_ops && clean->refs.v == 1 && dirty->refs.v == 2);
+	io_fails = 0;
+	CHECK(!t64_vol_write_pinned(v));
+	CHECK(nr_ops == 1 && ops[0].off == META_START * T64_BLK);
+	CHECK(!t64_vol_write_pinned(v) && nr_ops == 1);
+	watched = NULL;
+	op_drop(0);
+	CHECK(ts.bufs.shrinker->scan_objects(ts.bufs.shrinker, &sc) == 2);
+	CHECK(!v->bufs.n);
+	unmount();
+	memset(&count, 0, sizeof(count));
+	has_failed = false;
+}
+
 int main(int argc, char **argv)
 {
 	u64 first = argc > 1 ? strtoull(argv[1], NULL, 0) : 1;
 	u64 n = argc > 2 ? strtoull(argv[2], NULL, 0) : 1000;
 
+	check_write_pinned();
 	verbose = argc > 3;
 	for (seed = first; seed < first + n; seed++) {
 		rng = mix(seed);
 		history();
 	}
-	printf("%llu histories: %ld crashes, %ld replays, %ld transactions, %ld during I/O, %ld aborted, %ld pages of the log, %ld times round it, at most %ld in use, %ld errors, %ld times no memory\n",
+	printf("%llu histories: %ld crashes, %ld replays, %ld transactions, %ld during I/O, %ld aborted, %ld alone, %ld times data freed, %ld pages of the log, %ld times round it, at most %ld in use, %ld errors, %ld times no memory\n",
 	    (unsigned long long)n, count.crashes, count.replays, count.txns,
-	    count.nested, count.aborted, count.records, count.rounds,
+	    count.nested, count.aborted, count.alone, count.freed,
+	    count.records, count.rounds,
 	    count.longest, count.errors, count.memory);
 	return 0;
 }

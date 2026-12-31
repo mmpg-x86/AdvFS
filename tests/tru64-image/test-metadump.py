@@ -188,8 +188,6 @@ def good(t, case):
     vols = t.vols(case)
     before = [read(v) for v in vols]
     dirty = case.endswith('dirtylog')
-    # Tru64 replays the log of version 4 also after an unmount
-    doubt = dirty or case.startswith('v4')
     log_pages = logs(vols)
     if dirty and not any(log_pages):
         fail(case, 'there is nothing in the log')
@@ -197,10 +195,23 @@ def good(t, case):
         fail(case, 'the log was copied, but not the names')
     rc, _, out = t.salvage(vols)
     secrets = Secrets(out)
+    # Without the log its changes are missing
+    older = out
+    if dirty:
+        data = bytearray(before[0])
+        for i, _ in log_pages[0]:
+            data[i:i + PG] = bytes(PG)
+        path = t.path('img')
+        with open(path, 'wb') as f:
+            f.write(data)
+        rc_older, _, older = t.salvage([path])
+        os.unlink(path)
+        if tree(older, True) == tree(out, True):
+            fail(case, 'the log is not used')
     for opts in ((), ('-n',), ('-n', '-l')):
         name = ' '.join((case, *opts))
         st, log, copies = t.dump(vols, *opts)
-        if st != doubt:
+        if st != dirty:
             fail(name, 'exit status', st, log)
             continue
         if any(os.path.getsize(a) != os.path.getsize(b)
@@ -215,13 +226,12 @@ def good(t, case):
         rc2, log, out2 = t.salvage(copies)
         # Some attributes have names that Linux cannot have, until they are
         # scrambled
-        if doubt and not dirty and '-l' not in opts and len(vols) == 1:
-            if 'can be in the log' in log:
-                fail(name, 'the log of the copy is empty, but it says', log)
-        elif rc2 != rc and (opts or not case.endswith('proplists')):
-            fail(name, 'exit status', rc2, 'of the copy, not', rc, log)
+        want = rc_older if dirty and '-l' not in opts else rc
+        if rc2 != want and (opts or not case.endswith('proplists')):
+            fail(name, 'exit status', rc2, 'of the copy, not', want,
+                 log)
         # The file sets have their names, too
-        if tree(out, opts) != tree(out2, opts):
+        if tree(out if '-l' in opts else older, opts) != tree(out2, opts):
             fail(name, 'the copy has another tree')
     if [read(v) for v in vols] != before:
         fail(case, 'was changed')

@@ -89,11 +89,18 @@ int advfs_iomap_read_folio(struct folio *folio, advfs_iomap_cb_t cb)
 void advfs_iomap_readahead(struct readahead_control *rac, advfs_iomap_cb_t cb,
     bool many_volumes)
 {
-	/* iomap adds to a bio what has the next sector number. It does not
-	 * look if that is on the same device, and nobody else can. Without
-	 * readahead a bio is for one page, which is in one block. */
-	if (!many_volumes)
+	struct folio *folio;
+
+	if (!many_volumes) {
 		iomap_readahead(rac, cb);
+		return;
+	}
+	/* iomap adds to a bio what has the next sector number. It does not
+	 * look if that is on the same device, and nobody else can. So each
+	 * page, which is in one block, gets a bio of its own. The block layer
+	 * puts them together again. */
+	while ((folio = readahead_folio(rac)))
+		iomap_read_folio(folio, cb);
 }
 #endif
 
@@ -218,7 +225,7 @@ static int advfs_zero_blocks(struct inode *inode, loff_t pos, loff_t to)
 	for (; pos < to; pos = next) {
 		struct iomap iomap = { };
 
-		err = advfs_iomap_begin(inode, pos, to - pos, 0,
+		err = advfs_iomap_begin(inode, pos, to - pos, IOMAP_REPORT,
 		    &iomap, NULL);
 		if (err)
 			return err;
@@ -342,6 +349,7 @@ static ssize_t advfs_dio_overwrite(struct kiocb *iocb, struct iov_iter *from)
 	if (!IS_NOSEC(inode) || iocb->ki_pos < 0 ||
 	    iocb->ki_pos >= i_size_read(inode) ||
 	    iov_iter_count(from) > i_size_read(inode) - iocb->ki_pos ||
+	    advfs_uw_any(&ADVFS_I(inode)->uw) ||
 	    !advfs_range_mapped(inode, iocb->ki_pos, iov_iter_count(from)))
 		goto out;
 
@@ -414,8 +422,15 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			goto out;
 	}
 
+	/* Blocks that could not be written are cleared with the page cache as
+	 * the lock, so they are written through it, too */
 	ret = -ENOTBLK;
-	if (iocb->ki_flags & IOCB_DIRECT)
+	if (advfs_uw_any(&ADVFS_I(inode)->uw)) {
+#ifdef ADVFS_ATOMIC_WRITES
+		if (iocb->ki_flags & IOCB_ATOMIC)
+			ret = -EAGAIN;
+#endif
+	} else if (iocb->ki_flags & IOCB_DIRECT)
 		ret = iomap_dio_rw(iocb, from, ADVFS_IOMAP,
 		    &advfs_dio_write_ops,
 		    IOMAP_DIO_FORCE_WAIT, NULL, 0);	/* syncs itself */
@@ -453,7 +468,10 @@ int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	if (ret)
 		return ret;
 
-	/* The size and the extent map */
+	/* The size and the extent map. If the size could not be stored last
+	 * time, there is still something to do. */
+	if (advfs_uw_any(&ADVFS_I(inode)->uw))
+		mark_inode_dirty_sync(inode);
 	ret = sync_inode_metadata(inode, 1);
 
 	/* The commit, and the data if there was nothing to commit */
@@ -721,6 +739,10 @@ static int advfs_shift_range(struct inode *inode, int mode, loff_t offset,
 	 * leave zeros in a folio that begins in front of it. */
 	err = filemap_write_and_wait_range(inode->i_mapping, offset,
 	    LLONG_MAX);
+	/* The places of blocks that could not be written would be wrong */
+	if (!err)
+		err = advfs_uw_fix(inode, &ADVFS_I(inode)->uw,
+		    &ADVFS_I(inode)->xt_lock, advfs_iomap_begin);
 	if (!err)
 		err = invalidate_inode_pages2_range(inode->i_mapping,
 		    offset >> PAGE_SHIFT, -1);

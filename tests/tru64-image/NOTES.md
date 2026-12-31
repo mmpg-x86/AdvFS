@@ -28,15 +28,20 @@ images.
 ## Usage
 
     mktru64.py [-l] directory [case ...]
-    check.py volume-1 [volume-2 ...]
+    check.py [-c] volume-1 [volume-2 ...]
 
-`mktru64.py -l` lists the case names. Without case names all cases are made.
-The directory is created if needed, and existing images are overwritten. Each
-volume is a 64 MB sparse file.
+`mktru64.py -l` lists the case names. Without case names all cases are made, but
+not the large ones. The directory is created if needed, and existing images are
+overwritten. Each volume is a 64 MB sparse file, but those of `large-dirs` have
+256 MB.
 
 `check.py` takes all volumes of one domain, in order. It prints the number of
 file sets and files and exits 0, or prints what failed and exits 1. Both
 programs exit 16 on wrong usage.
+
+With `-c`, for a volume after a crash, a file may have blocks behind its end.
+In version 4 domains whose fileset is not a clone, `check.py` also compares the
+quota files with what each user and each group has.
 
 `check.py` shares the constants and assumptions of the writer. It shows that
 an image is consistent with itself, not that the layout is right. It does not
@@ -71,9 +76,17 @@ Cases with other names:
 | v2-small, v3-raised-small | The same with less in it, small with `xz` |
 | v3-half-raised | `volumes` of version 2, only the first volume raised |
 
+The large cases are only made if they are named:
+
+| Case | Contents |
+|------|----------|
+| v3-large-dirs, v4-large-dirs | `dirs` with 20,000 names in one directory, with an index in version 4; a 256 MB volume |
+| v3-many-volumes, v4-many-volumes | Four volumes, files with storage on all of them |
+
 ## Output files
 
-`CASE.img`, or `CASE.1.img` and `CASE.2.img` for `volumes`, are the volumes.
+`CASE.img`, or `CASE.1.img`, `CASE.2.img` and so on for a domain of several
+volumes, are the volumes.
 `CASE.SET.list` is written for each file set. It is sorted and has one line
 per path, including `/`, `/.tags` and the quota files:
 
@@ -105,7 +118,7 @@ References are `file:line` in `dist`.
 | Group of a file set and of its quota files | 1 and 20 | Volumes of Tru64 5.1B |
 | `quotaStatus` | `QSTS_DEFAULT` without `QUOTA_ON` and the two `QUOTA_EN` bits; version 4 adds `QSTS_LARGE_LIMITS` | `fs/fs_dir_init.c:471-474`, `msfs/ms_osf.h:164-181`; the bits that are off: volumes of Tru64 5.1B |
 | Quota grace times | 0 | Volumes of Tru64 5.1B |
-| `rdev` | `major << 20 \| minor` | No source found: `makedev()` is used (`fs/fs_create.c:434`) but not defined |
+| `rdev` | `major << 20 \| minor` | Comment above `bs_bfset_get_dev()`, `bs/bs_domain.c:6552`: the high 12 bits are the major number, the low 20 bits the minor one |
 | Width of `time_t` | 32 bits | Comment at `bsIdT`: `struct timeval` is 64 bits, `msfs/bs_public.h:70` |
 | File that begins with a hole | First extents `{0,-1},{n,-1}` | `bs/bs_create.c:650-655`, `bs/bs_stg.c:4123-4140`, `msfs/bs_ods.h:324` |
 | Storage starts on another volume | First record has `xCnt` 1 with `{0,-1}`, then the chain | `bs/bs_create.c:650-655`, `bs/bs_stg.c:3423` and `3520-3557` |
@@ -143,7 +156,7 @@ frag groups, directories and the clone. The content of all files with a recorded
 
 The volumes have no index files, property lists, symbolic links, devices or logs
 that need recovery, and their files are not striped. For these the sources are
-the only proof, and for the split of `rdev` there is none.
+the only proof.
 
 On 2026-12-26 the images were given to HP's own `fixfdmn -n`, built for Linux
 from HP's release of 2008. It refused most images of version 3, because the BMT

@@ -62,11 +62,6 @@ struct t64_vol *t64_vol(struct super_block *sb, u32 vd)
 /* Extent maps                                                        */
 /* ------------------------------------------------------------------ */
 
-static bool t64_has_blk(u32 blk)
-{
-	return blk != T64_XTNT_TERM && blk != T64_PERM_HOLE;
-}
-
 void t64_map_free(struct t64_map *map)
 {
 	u32 i;
@@ -254,17 +249,20 @@ int t64_meta_read(struct super_block *sb, const struct t64_file *file,
 int t64_mcell_blk(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
     u32 *blk)
 {
-	const struct t64_vol *vol = t64_vol(sb, vd);
+	struct t64_vol *vol = t64_vol(sb, vd);
 	u32 page = mcid >> 5, count, evd;
 	bool rbmt = rsvd && T64_SB(sb)->version >= T64_RBMT_VERSION;
-	bool perm;
+	bool found, perm;
 
 	if (!vol || (mcid & 31) >= T64_MCELLS)
 		return -EUCLEAN;
 	*blk = MSFS_RESERVED_BLKS;
 	if (page || (!rsvd && T64_SB(sb)->version >= T64_RBMT_VERSION)) {
-		if (!t64_map_lookup(rbmt ? &vol->rbmt : &vol->bmt, page, &evd,
-		    blk, &count, &perm))
+		down_read(&vol->bmt_sem);
+		found = t64_map_lookup(rbmt ? &vol->rbmt : &vol->bmt, page,
+		    &evd, blk, &count, &perm);
+		up_read(&vol->bmt_sem);
+		if (!found)
 			return -EUCLEAN;
 	}
 	return 0;
@@ -379,6 +377,7 @@ int t64_load_map(struct super_block *sb, bool rsvd, u32 vd, u32 mcid,
 	}
 	type = le32_to_cpu(xr->type);
 	map->segment = le32_to_cpu(xr->segment_size);
+	map->striped = type == T64_XMT_STRIPE;
 	err = -EUCLEAN;
 	if (type != T64_XMT_APPEND && type != T64_XMT_STRIPE)
 		goto out;
@@ -584,10 +583,29 @@ out:
 	return err;
 }
 
-/* There is no way yet to get blocks for a write */
-static int t64_hole(unsigned int flags)
+/* t64_file_lookup() for the map of an inode, which can change */
+bool t64_lookup_block(struct t64_inode *ti, u32 page, u32 *vd, u32 *blk,
+    u32 *count)
 {
-	return flags & IOMAP_WRITE ? -EOPNOTSUPP : 0;
+	bool found;
+
+	down_read(&ti->map_sem);
+	found = t64_file_lookup(&ti->file, page, vd, blk, count);
+	up_read(&ti->map_sem);
+	return found;
+}
+
+/*
+ * Blocks for a write to a hole. The new ones are cleared where the file has
+ * something, so what the write leaves of them can be read from the volume.
+ */
+static int t64_fill_hole(struct inode *inode, loff_t pos, loff_t length,
+    u32 count)
+{
+	u32 page = pos >> ADVFS_PGSHIFT;
+	u64 want = DIV_ROUND_UP_ULL(pos + length, ADVFS_PGSZ) - page;
+
+	return t64_fill(inode, page, min_t(u64, want, count), pos);
 }
 
 int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
@@ -611,7 +629,8 @@ int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 		iomap->offset = (loff_t)page * ADVFS_PGSZ + kb * 1024;
 		if (kb >= ti->frag_kb) {
 			iomap->length = (8 - kb) * 1024;
-			return t64_hole(flags);
+			/* The frag would have to be longer */
+			return flags & IOMAP_WRITE ? -EOPNOTSUPP : 0;
 		}
 		/* A frag can go on in the next page of the frag file */
 		iomap->length = min(ti->frag_kb - kb, 8 - slot % 8) * 1024;
@@ -623,8 +642,21 @@ int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 		}
 		iomap->addr = (u64)blk * T64_BLK + slot % 8 * 1024;
 	} else {
-		bool mapped = t64_file_lookup(&ti->file, page, &vd, &blk,
-		    &count);
+		bool mapped = t64_lookup_block(ti, page, &vd, &blk, &count);
+
+		if (!mapped && (flags & (IOMAP_WRITE | IOMAP_ZERO)) ==
+		    IOMAP_WRITE) {
+			int err;
+
+			if (ti->frag_kb && page < ti->frag_page)
+				count = min_t(u32, count, ti->frag_page - page);
+			err = t64_fill_hole(inode, pos, length, count);
+			if (err)
+				return err;
+			mapped = t64_lookup_block(ti, page, &vd, &blk, &count);
+			if (WARN_ON_ONCE(!mapped))
+				return -EIO;
+		}
 
 		/* Up to the frag at most */
 		if (ti->frag_kb && page < ti->frag_page)
@@ -632,7 +664,7 @@ int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 		iomap->offset = (loff_t)page * ADVFS_PGSZ;
 		iomap->length = (u64)count * ADVFS_PGSZ;
 		if (!mapped)
-			return t64_hole(flags);
+			return 0;
 		iomap->addr = (u64)blk * T64_BLK;
 	}
 	iomap->type = IOMAP_MAPPED;
@@ -673,7 +705,7 @@ static int t64_parts_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
 	struct super_block *sb = inode->i_sb;
-	const struct t64_inode *ti = T64_I(inode);
+	struct t64_inode *ti = T64_I(inode);
 	loff_t pos = folio_pos(folio);
 	size_t done = 0;
 	void *buf;
@@ -746,7 +778,7 @@ static int t64_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 	return iomap_fiemap(inode, info, start, len, T64_IOMAP);
 }
 
-static int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
+int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
     struct kstat *stat, u32 request_mask, unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
@@ -945,7 +977,7 @@ static const struct xattr_handler * const t64_xattr_handlers[] = {
 	NULL
 };
 
-static ssize_t t64_listxattr(struct dentry *dentry, char *buffer, size_t size)
+ssize_t t64_listxattr(struct dentry *dentry, char *buffer, size_t size)
 {
 	struct inode *inode = d_inode(dentry);
 	struct t64_pl *pl = t64_pl_open(inode);
@@ -1020,10 +1052,13 @@ static const struct inode_operations t64_special_iops = {
 /* ------------------------------------------------------------------ */
 
 /* A page of a directory. Directories have no frag. */
-static int t64_dir_page(struct inode *dir, u64 page, void *buf)
+int t64_dir_page(struct inode *dir, u32 page, void *buf)
 {
-	return t64_meta_read(dir->i_sb, &T64_I(dir)->file, page * ADVFS_PGSZ,
-	    buf, ADVFS_PGSZ);
+	u32 vd, blk, count;
+
+	if (!t64_lookup_block(T64_I(dir), page, &vd, &blk, &count))
+		return -EUCLEAN;
+	return t64_page_read(t64_vol(dir->i_sb, vd), blk, 0, buf, ADVFS_PGSZ);
 }
 
 /*
@@ -1118,10 +1153,7 @@ out:
 	return err;
 }
 
-static struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
-    u32 tag, u32 seq);
-
-static struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
+struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags)
 {
 	struct inode *inode = NULL;
@@ -1220,7 +1252,7 @@ static bool t64_split_frag(const struct t64_inode *ti)
 	    ti->frag % 8 + ti->frag_kb > 8;
 }
 
-static int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
+int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 {
 	struct super_block *sb = inode->i_sb;
 	struct t64_inode *ti = T64_I(inode);
@@ -1249,6 +1281,7 @@ static int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	i_uid_write(inode, le32_to_cpu(st->uid));
 	i_gid_write(inode, le32_to_cpu(st->gid));
 	i_size_write(inode, size);
+	ti->safe_size = size;
 	nlink = le32_to_cpu(st->nlink);
 	if (T64_SB(sb)->version < T64_RBMT_VERSION)
 		nlink &= 0xffff;
@@ -1279,6 +1312,12 @@ static int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	inode_set_bytes(inode, ti->file.map.pages * ADVFS_PGSZ +
 	    ti->frag_kb * 1024);
 
+	/* Its blocks can be given to another file too */
+	ti->doubtful = T64_SB(sb)->jnl &&
+	    !t64_all_used(t64_vol(sb, 1), &ti->file.map);
+	if (ti->doubtful)
+		advfs_warn(sb, "file %lu of %s has blocks that are free in the bitmap, it cannot be changed\n",
+		    (unsigned long)inode->i_ino, ti->set->name);
 	err = 0;
 	inode->i_mapping->a_ops = (T64_SB(sb)->replayed &&
 	    (ti->logged || ti->frag_kb)) ||
@@ -1288,14 +1327,21 @@ static int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 		inode->i_op = &t64_file_iops;
 		inode->i_fop = T64_SB(sb)->jnl ? &t64_rw_file_fops :
 		    &t64_file_fops;
+		if (T64_SB(sb)->jnl && t64_is_quota(ti))
+			inode->i_fop = &t64_quota_fops;
 		if (!t64_can_overwrite(ti))
 			break;
 		inode->i_mapping->a_ops = &t64_rw_aops;
 		err = t64_check_data(sb, &ti->file.map);
 		break;
 	case S_IFDIR:
-		inode->i_op = &t64_dir_iops;
+		inode->i_op = T64_SB(sb)->jnl ? &t64_rw_dir_iops : &t64_dir_iops;
 		inode->i_fop = &t64_dir_fops;
+		target = t64_find_in_chain(sb, false, vd, mcid,
+		    T64_BMTR_DIR_INDEX, 0, NULL, mc);
+		ti->indexed = PTR_ERR(target) != -ENODATA;
+		if (IS_ERR(target) && ti->indexed)
+			err = PTR_ERR(target);
 		break;
 	case S_IFLNK:
 		target = t64_find_in_chain(sb, false, vd, mcid,
@@ -1322,8 +1368,12 @@ static int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	case S_IFIFO:
 	case S_IFSOCK:
 		inode->i_op = &t64_special_iops;
-		init_special_inode(inode, inode->i_mode,
-		    MKDEV(rdev >> 20, rdev & 0xfffff));
+		/* 12 bits for the major number and 20 for the minor one, see
+		 * bs_bfset_get_dev() of HP. Without anything in the upper half
+		 * it is an old number with 8 bits for each, or major 0. */
+		init_special_inode(inode, inode->i_mode, rdev >> 16 ?
+		    MKDEV(rdev >> 20, rdev & 0xfffff) :
+		    MKDEV(rdev >> 8, rdev & 0xff));
 		break;
 	default:
 		err = -EUCLEAN;
@@ -1333,16 +1383,22 @@ out:
 	return err;
 }
 
-static struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
+struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
     u32 tag, u32 seq)
 {
 	struct t64_key key = { .set = set, .tag = tag };
 	struct inode *inode;
+	unsigned int nofs;
 	u32 vd, mcid;
 	int err;
 
+	/* What it needs memory for may not wait for a transaction */
+	nofs = memalloc_nofs_save();
+	down_read(&T64_SB(sb)->tags_sem);
 	err = t64_tag_lookup(sb, &set->tagdir, set->tag_pages, tag, &seq, &vd,
 	    &mcid);
+	up_read(&T64_SB(sb)->tags_sem);
+	memalloc_nofs_restore(nofs);
 	if (err == -EUCLEAN)
 		advfs_corrupt(sb, "file %u of %s is damaged\n", tag, set->name);
 	if (err)
@@ -1365,6 +1421,16 @@ static struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
 	return inode;
 }
 
+/* A new file has got this tag. The inode is locked until the file is complete. */
+int t64_hash_new(struct inode *inode, u32 tag, u32 seq)
+{
+	struct t64_key key = { .set = T64_I(inode)->set, .tag = tag };
+
+	inode->i_ino = tag;
+	inode->i_generation = seq;
+	return insert_inode_locked4(inode, tag, t64_iget_test, &key);
+}
+
 static struct inode *t64_alloc_inode(struct super_block *sb)
 {
 	struct t64_inode *ti;
@@ -1375,6 +1441,13 @@ static struct inode *t64_alloc_inode(struct super_block *sb)
 	memset(&ti->file, 0, sizeof(ti->file));
 	ti->set = NULL;
 	ti->frag_kb = 0;
+	ti->logged = false;
+	ti->doubtful = false;
+	ti->indexed = false;
+	ti->slot_page = 0;
+	ti->cuts = 0;
+	ti->safe_size = 0;
+	ti->size_cuts = 0;
 	return &ti->vfs_inode;
 }
 
@@ -1396,6 +1469,8 @@ static void t64_init_once(void *p)
 {
 	struct t64_inode *ti = p;
 
+	mutex_init(&ti->map_lock);
+	init_rwsem(&ti->map_sem);
 	inode_init_once(&ti->vfs_inode);
 }
 
@@ -1456,12 +1531,16 @@ static int t64_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
 	struct super_block *sb = dentry->d_sb;
 	struct t64_sb *ts = T64_SB(sb);
-	u64 blks = 0;
+	u64 blks = 0, avail;
+	u32 idle, some;
 	u32 vd;
 	int err = 0;
 
 	mutex_lock(&ts->free_lock);
-	if (!ts->free_known) {
+	if (ts->jnl) {
+		t64_count_idle(t64_vol(sb, 1), &idle, &some);
+		ts->free = (u64)idle * ADVFS_PGSZ;
+	} else if (!ts->free_known) {
 		err = t64_count_free(sb, &ts->free);
 		/* Damaged bitmaps are no reason not to show the rest */
 		if (err != -EINTR && err != -ENOMEM) {
@@ -1471,6 +1550,7 @@ static int t64_statfs(struct dentry *dentry, struct kstatfs *buf)
 			err = 0;
 		}
 	}
+	avail = ts->jnl ? some : ts->free / ADVFS_PGSZ;
 	mutex_unlock(&ts->free_lock);
 	if (err)
 		return err;
@@ -1480,7 +1560,7 @@ static int t64_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_bsize = ADVFS_PGSZ;
 	buf->f_blocks = blks / T64_PG_BLKS;
 	buf->f_bfree = ts->free / ADVFS_PGSZ;
-	buf->f_bavail = buf->f_bfree;
+	buf->f_bavail = avail;
 	buf->f_namelen = NAME_MAX;
 	buf->f_fsid = u64_to_fsid(huge_encode_dev(
 	    T64_I(d_inode(dentry))->set->dev));
@@ -1553,6 +1633,8 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 		goto fail;
 	xa_init(&vol->bufs);
 	vol->all_bufs = &ts->bufs;
+	init_rwsem(&vol->bmt_sem);
+	mutex_init(&vol->space_lock);
 	/* All reads go around the page cache of the device */
 	err = sync_blockdev(bdev);
 	if (!err)
@@ -1741,6 +1823,8 @@ static int t64_open_set(struct super_block *sb, struct t64_set *set)
 	if (!err)
 		err = t64_load_map(sb, false, vd, mcid, &set->tagdir.map);
 	if (!err)
+		set->tagdir_at = (struct t64_mcell_at){ .vd = vd, .mcid = mcid };
+	if (!err)
 		err = t64_tag_pages(sb, &set->tagdir, &set->tag_pages);
 	if (!err)
 		err = get_anon_bdev(&set->dev);
@@ -1841,6 +1925,11 @@ static int t64_load_sets(struct super_block *sb)
 		set->frag_tag = le32_to_cpu(ba->frag_tag.num);
 		set->root_tag = le32_to_cpu(ba->root_tag.num);
 		set->root_seq = le32_to_cpu(ba->root_tag.seq);
+		for (i = 0; i < T64_QUOTAS; i++) {
+			set->quota_tag[i] = le32_to_cpu(ba->quota_tag[i].num);
+			set->quota_seq[i] = le32_to_cpu(ba->quota_tag[i].seq);
+		}
+		set->clone_cnt = ba->clone_cnt;
 		if (ba->clone_id)
 			set->orig_tag = le32_to_cpu(ba->orig_tag.num);
 		memcpy(set->name, ba->name, T64_SET_NAME);
@@ -1917,6 +2006,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	struct t64_sb *ts;
 	u32 vd, i;
 	int err;
+	bool clean = true;
 
 	ts = kzalloc(sizeof(*ts), GFP_KERNEL);
 	if (!ts)
@@ -1926,6 +2016,8 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_op = &t64_sops;
 	sb->s_xattr = t64_xattr_handlers;
 	mutex_init(&ts->free_lock);
+	init_rwsem(&ts->rsvd_sem);
+	init_rwsem(&ts->tags_sem);
 	ts->norecovery = opts->norecovery;
 	ts->experimental = opts->experimental;
 
@@ -1935,9 +2027,12 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 		return -EINVAL;
 	}
 	sb->s_magic = MSFS_MAGIC;
+	/* iomap tells whose writes it submits */
+	sb->s_iflags |= SB_I_CGROUPWB;
 	if (!opts->tru64_write)
 		sb->s_flags |= SB_RDONLY;
 	sb->s_time_gran = 1;
+	sb->s_max_links = T64_LINK_MAX;
 	sb->s_time_min = S32_MIN;
 	sb->s_time_max = S32_MAX;
 	sb->s_maxbytes = min_t(loff_t, MAX_LFS_FILESIZE,
@@ -1967,6 +2062,11 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	 * unmount too */
 	for (vd = 1; vd <= T64_MAX_VD; vd++) {
 		if (ts->vol[vd] && ts->vol[vd]->state != T64_VD_VIRGIN &&
+		    ts->vol[vd]->state != T64_VD_DISMOUNTED)
+			clean = false;
+	}
+	for (vd = 1; vd <= T64_MAX_VD; vd++) {
+		if (ts->vol[vd] && ts->vol[vd]->state != T64_VD_VIRGIN &&
 		    (ts->vol[vd]->state != T64_VD_DISMOUNTED ||
 		     ts->version >= T64_RBMT_VERSION))
 			break;
@@ -1974,7 +2074,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (vd <= T64_MAX_VD && ts->norecovery) {
 		advfs_warn(sb, "the log is not replayed, files can be damaged or missing\n");
 	} else if (vd <= T64_MAX_VD || !sb_rdonly(sb)) {
-		err = t64_replay(sb, &end);
+		err = t64_replay(sb, clean, &end);
 		if (err) {
 			advfs_err(sb, "cannot replay the log: %d. Mount with norecovery to read the domain without its last changes.\n",
 			    err);
@@ -2088,6 +2188,7 @@ void advfs_tru64_kill_sb(struct super_block *sb)
 			continue;
 		t64_map_free(&vol->rbmt);
 		t64_map_free(&vol->bmt);
+		t64_stop_space(vol);
 		t64_vol_free_bufs(vol);
 		if (vol->file)
 			advfs_close_volume(sb, vol->file);
@@ -2108,7 +2209,7 @@ int __init advfs_tru64_init(void)
 	BUILD_BUG_ON(sizeof(struct t64_xtra_xtnts) != 260);
 	BUILD_BUG_ON(sizeof(struct t64_bf_attr) != 32);
 	BUILD_BUG_ON(sizeof(struct t64_dmn_mattr) != 48);
-	BUILD_BUG_ON(sizeof(struct t64_bfs_attr) != 136);
+	BUILD_BUG_ON(sizeof(struct t64_bfs_attr) != 152);
 	BUILD_BUG_ON(sizeof(struct t64_stat) != 88);
 	BUILD_BUG_ON(T64_TAGS_PG != 1022);
 

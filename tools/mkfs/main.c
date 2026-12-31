@@ -1543,7 +1543,8 @@ check_tru64(int fd, const char *path)
 		fprintf(stderr, "mkfs_advfs: %s: this is something else now\n",
 		    path);
 	if (good) {
-		good = advfs_t64_open(&t, &dom, stderr) == ADVFS_E_OK;
+		good = advfs_t64_open(&t, &dom, stderr, "",
+		    false) == ADVFS_E_OK;
 		if (good) {
 			good = t.nbad == 0 && t.nset == 1;
 			advfs_t64_close(&t);

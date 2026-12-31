@@ -30,8 +30,9 @@ listed here.  No Tru64 system was available.
 that `-S` copies are compared with listings: names, types, contents, modes,
 modification times, link counts, link targets and `user.*` attributes.  Owners
 are not compared, nor are sticky bits and the set-id bits of files.  Device
-nodes and sockets must be left out.  For the images with changes that are only
-in the log, the listing without recovery is used.
+nodes and sockets must be left out.  Images with changes that are only in the
+log must give the files after recovery.  With their log damaged they must give
+the files without recovery.
 The single-volume images are also damaged at random and read again, with
 `fsck_advfs` built with the address and undefined behaviour sanitizers.  These
 images are not real Tru64 volumes.  See
@@ -48,6 +49,96 @@ repository.
 index files, striped files, logs that need recovery, and damage.  Striped
 files are not in the generated images either, so the code for them is
 untested.
+
+## Collection of volumes
+
+[`tests/vm/tru64-make-volumes.sh`](../../tests/vm/tru64-make-volumes.sh) makes
+11 version 4 domains of one volume each, with `mkfs_advfs -T` and the kernel
+module.  They are not volumes of Tru64 UNIX, and no Tru64 system has read them.
+The script needs disks of 16 GB for all cases:
+
+    ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh -s 16G <bzImage> \
+        <advfs.ko> tests/vm/tru64-make-volumes.sh
+
+The volumes are in the directory `volumes` of the results of the test.  To make
+only some cases, run a copy of the script with their names in its name.  If
+`<dir>` has `check.py` or HP's `fixfdmn`, the script runs them on each
+unmounted volume.  `check.py` only runs on volumes of up to 2 GB.
+
+| Case | Size | Contents |
+|------|------|----------|
+| tree | 512 MB | 2,500 files of many sizes in 150 directories, different owners |
+| large-dir | 512 MB | One directory of 20,000 names, most of them hard links, without an index |
+| many-files | 512 MB | 30,000 empty files |
+| names | 128 MB | Names of 1 to 255 bytes, UTF-8, 300 directories deep |
+| extents | 512 MB | Files with up to 9,000 extents |
+| sparse | 256 MB | 80 files with holes, a file that is only a hole |
+| special | 128 MB | Symbolic links of up to 1,023 bytes, device nodes, pipes, sockets, 3,000 hard links |
+| owners | 128 MB | 1,500 files with different owners, far apart in the quota files |
+| aged | 256 MB | 12,000 random steps: new files, writes, appends, truncates |
+| full | 128 MB | New data gets no space, a few pages are left |
+| big | 15 GB | 12 files with holes |
+
+Each case gives two images:
+
+- `made-NAME.img` is unmounted.  Its listing is `made-NAME.made.list`.
+- `made-NAME-crashed.img` is the disk after a sync and before the unmount.  Many
+  changes are only in the log.  Its listing, `made-NAME-crashed.made.list`, is
+  right after a recovery.
+
+The listings have the format of
+[NOTES.md](../../tests/tru64-image/NOTES.md#output-files).  They hold what the
+program has written, not what the module reads back.  So a mistake of the module
+shows as a difference.  A few things are read from the mounted volume: the lines
+of the quota files (with a new mount), the sizes of directories, and the mode of
+a file after a change of its owner.
+
+## An independent reader
+
+[`tests/vm/tru64-fuse.sh`](../../tests/vm/tru64-fuse.sh) reads test images with
+the FUSE driver of <https://github.com/aspann/advfs-fuse> at commit `328fb34`.
+The driver shares no code with ours, and it is read-only by design.  The script
+compares names, types, modes, owners, groups, sizes, link counts, modification
+times, link targets, device numbers and checksums with the listings.  This is
+not a test on a Tru64 system.
+
+The driver needs [`tests/advfs-fuse.patch`](../../tests/advfs-fuse.patch) and
+the FUSE development files (`libfuse3-dev` or `libfuse-dev`):
+
+    git clone https://github.com/aspann/advfs-fuse
+    cd advfs-fuse
+    git checkout 328fb34
+    git apply <AdvFS>/tests/advfs-fuse.patch
+    make fuse
+    cp advfs-fuse <dir>/
+    cd <AdvFS>
+    ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
+        tests/vm/tru64-fuse.sh
+
+What it cannot do:
+
+- It does not read domains of version 2.
+- It does not replay the log.  A volume after a crash is compared with its
+  `norecovery` listing.  Without such a listing a `-crashed` volume is left out.
+- Property lists are not compared.
+- Files over 1 GB are not read, because the driver needs memory for the whole
+  file.  Their other fields are compared.
+
+### Mistakes found in the driver
+
+The patch corrects these.  The references are in
+`advfs-bsd/legacy-msfs/dist`.  They support our reading of the format.
+
+| Mistake | HP source |
+|---------|-----------|
+| Owner and group are read 4 bytes too late: the owner is the group, and the group is the device number.  HP's structure has `uid`, `gid`, `rdev` after `mode`, the driver has `dev`, `uid`, `gid` | `struct fs_stat`, `msfs/fs_dir.h:70-77` |
+| Nanoseconds are taken for microseconds | `osf/msfs_vnops.c:890-895` divides by 1000 |
+| Device numbers are not reported | `osf/msfs_vnops.c:947`; 12 bits major, 20 bits minor: `bs/bs_domain.c:6552` |
+| The tag of a name is read from the end of the entry.  It is directly behind the name and its NULs, so a name in an entry that is larger than needed gets a wrong tag and is not found | `GETTAGP`, `msfs/fs_dir.h:153-160` |
+| The FUSE part does not look in the original fileset for the directories of a clone, so a clone looks empty (seen with real Tru64 5.1B volumes).  The library of the driver already has a function for it | A clone file with nothing copied uses the original: `bs/bs_stg.c:7092-7101`, `bs/bs_buffer2.c:1112-1121` |
+| In a clone, a permanent hole (-2) is read from the original, and a page that was not copied (-1) as zeros.  It is the other way round.  The pages behind the end of the clone's map are also from the original | `msfs/bs_ods.h:285-289`, comment of `imm_get_xtnt_desc`, `bs/bs_inmem_map.c:363-375`, and `bs/bs_inmem_map.c:5421-5451` |
+| Pages of version 2 in a domain that was raised to 3 are refused | `check_BMT_pg`, `bs/bs_bmt_util.c:5873-5877` accepts them |
+| A file with more than 512 extent records gets zeros at its end, without a message.  This is a limit of the driver | HP follows the chain to its end: `bs/bs_extents.c:3062` |
 
 ---
 

@@ -5,13 +5,16 @@
 # the storage bitmap against all extent maps, the tag directories against
 # the mcells, frag groups, directory pages and index files.  It does not
 # show that the layout is right: it shares the constants of the writer.
-"""Usage: check.py volume-1 [volume-2 ...]"""
+"""Usage: check.py [-c] volume-1 [volume-2 ...]
+-c: after a crash, which can leave files with blocks behind their ends"""
 
+import mmap
 import struct
 import sys
 
 NIL = 0xffffffff
 PG = 8192
+CRASHED = False
 
 
 class Bad(Exception):
@@ -25,7 +28,9 @@ def need(cond, *what):
 
 class Vol:
     def __init__(self, path):
-        self.d = open(path, 'rb').read()
+        with open(path, 'rb') as f:
+            # The size of a device is where it ends
+            self.d = mmap.mmap(f.fileno(), f.seek(0, 2), access=mmap.ACCESS_READ)
         self.v4 = struct.unpack_from('<I', self.d, 32 * 512 + 12)[0] >> 27
         need(self.v4 in (2, 3, 4), 'version', self.v4)
         self.v4 = self.v4 == 4
@@ -77,10 +82,14 @@ class Dom:
             h = struct.unpack_from('<3I', r[1])
             n, x = struct.unpack_from('<2H', r[1], 56)
             m = [descs(r[1][60:], x)]
-            if h[1]:
-                need(n == 2, 'mcellCnt')
-                e = dict(v.recs(self.rsvd(v, h[2])))[5]
+            vd, mc = h[1:]
+            while vd:
+                at = self.rsvd(v, mc) if mc < 32 else \
+                    v.files[0][mc >> 5] * 512 + 16 + (mc & 31) * 292
+                e = dict(v.recs(at))[5]
                 m.append(descs(e[4:], struct.unpack_from('<H', e, 2)[0]))
+                mc, vd = struct.unpack_from('<IH', v.d, at)
+            need(len(m) == 1 or n == len(m), 'mcellCnt')
             pages = {}
             for d in m:
                 for (p, b), (q, _) in zip(d, d[1:]):
@@ -254,7 +263,7 @@ class Dom:
                 g, = struct.unpack_from('<I', frag[fr // 128 * 16], 16)
                 need(g == typ, 'type of the frag group')
             elif mode & 0xf000 == 0x8000:
-                need(max(pages, default=0) * PG <= size, 'size')
+                need(CRASHED or max(pages, default=0) * PG <= size, 'size')
             links.setdefault(tag, [0, nlink])
             if mode & 0xf000 == 0x4000:
                 need(sorted(pages) == list(range(size // PG)), 'dir size')
@@ -262,6 +271,30 @@ class Dom:
         for tag, (n, want) in links.items():
             need(n == want, 'links of', tag, n, want)
         self.frags(frag, used, attr)
+        if self.v4 and attr[32:40] == bytes(8):
+            self.quota(files, struct.unpack_from('<4I', attr, 136))
+
+    def quota(self, files, tags):
+        """What each user and each group has, in units of 512 bytes"""
+        for i in range(2):
+            use = {}
+            for tag, (recs, pages, _) in files.items():
+                st = [b for t, b in recs if t == 255]
+                if st and tag not in (tags[:2], tags[2:]):
+                    own, = struct.unpack_from('<I', st[0], 12 + 4 * i)
+                    u = use.setdefault(own, [0, 0])
+                    u[0] += len(pages) * 16 + \
+                        struct.unpack_from('<I', st[0], 72)[0] * 2
+                    u[1] += 1
+            pages = files[tags[2 * i:2 * i + 2]][1]
+            for own in {*use, *(p * PG // 48 + k for p in pages
+                                for k in range(172))}:
+                e = b''.join(pages.get(o // PG, bytes(PG))[o % PG:o % PG + 4]
+                             for o in range(own * 48, own * 48 + 48, 4))
+                got = [*struct.unpack_from('<Q', e, 16),
+                       *struct.unpack_from('<I', e, 32)]
+                need(got == use.get(own, [0, 0]), 'quota of',
+                     ('user', 'group')[i], own, got, use.get(own))
 
     def dir(self, tag, recs, pages, files, links):
         names, free = [], []
@@ -289,8 +322,7 @@ class Dom:
                 o += size
         need(names[0][0] == b'.' and names[1][0] == b'..', 'dots')
         ix = [b for t, b in recs if t == 249]
-        if not ix:
-            need(len(pages) == 1 or not self.v4, 'no index')
+        if not ix:                      # Tru64 can use a large one too
             return
         irec, ip, _ = files[struct.unpack('<2I', ix[0])]
         a = struct.unpack('<4I', dict(irec)[250])
@@ -379,11 +411,16 @@ class Dom:
 
 
 def main():
+    global CRASHED
+    vols = sys.argv[1:]
+    if vols[0] == '-c':
+        CRASHED = True
+        vols.pop(0)
     try:
-        d = Dom(sys.argv[1:])
-        print('%s: %d file sets, %d files' % (sys.argv[1], *d.check()))
+        d = Dom(vols)
+        print('%s: %d file sets, %d files' % (vols[0], *d.check()))
     except Bad as e:
-        print('%s: %s' % (sys.argv[1], e))
+        print('%s: %s' % (vols[0], e))
         return 1
     return 0
 
