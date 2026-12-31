@@ -87,9 +87,17 @@ own() { # label, tree, module, kernel, tools: tests/vm of this tree
 	local -a list
 	# Those that take hours are for the other machines
 	mapfile -t list < <(cd "$T/$2" && printf '%s\n' tests/vm/*.sh |
-	    grep -vE "$NOT_OWN")
+	    grep -vE "$NOT_OWN" | grep -E "${OWN:-.}")
 	run "$@" -j "$JOBS" -t 7200 -d "$P" -- "${list[@]}"
 	again "$@" -j 4 -t 3600 -d "$P"
+}
+
+# Only tests/vm/v5-*.sh make volumes of version 5. The others make volumes of version 4,
+# with this module too, so they count on their own.
+own5() { # module, kernel, tools
+	OWN='/v5-' NOT_OWN="$NOT_OWN|/v5-small-machine" own v5-own v5 "$@"
+	QEMU_MEM=1024 run v5-own-10g v5 "$@" -j 1 -t 7200 -s 10G -d "$P" -- tests/vm/v5-small-machine.sh
+	OWN='/([^v]|v[^5])[^/]*$' own v5-module-v4-volumes v5 "$@"
 }
 
 main() {
@@ -112,7 +120,7 @@ main() {
 		unset ADVFS_FORMAT
 		"$HARNESS/scripts/machines/oldnew.sh" v5
 		"$HARNESS/scripts/machines/programs.sh" v5
-		own v5-own v5 v5 $G v5tools
+		own5 v5 $G v5tools
 		case $((n % 6)) in
 		0) full v4-linux-6.18 main main 6.18.44-advfs-gcc-debug main "${D[@]}" ;;
 		1) ADVFS_FORMAT="-x v5 -b 16k" full v5-16k-kasan xfs5 v5 $G v5tools "${D[@]}" ;;
