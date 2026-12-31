@@ -3313,6 +3313,49 @@ test_older(void)
 	CHECK(strcmp(out, "damaged\nlost+found\nright\nsub\n") == 0);
 }
 
+/* Files without a name, and an entry that leads to no file */
+static void
+test_wrong_entry(void)
+{
+	static const char *const names[] = { "gone", "named" };
+	static const uint32_t tags[] = { 20, 10 };
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== files without a name, and a wrong entry\n");
+	CHECK(sh("cp clean.img f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 10, S_IFREG | 0600U, 6, "named\n", true);
+	rc |= add_file(&dom, 1, 11, S_IFREG | 0600U, 9, "nameless\n", true);
+	rc |= add_file(&dom, 2, 12, S_IFREG | 0600U, 0, "", true);
+	rc |= make_empty(&dom, 2, 12, 1236);
+	in_dir = 0;
+	rc |= add_names(&dom, names, tags, 2);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	/* The entry stays, but what has no name is known */
+	CHECK(fsck("-n f.img") == 4);
+	CHECK(strstr(out, "\"gone\" is tag 20, which is not in use\n") != NULL);
+	CHECK(strstr(out, "file 10 has no name") == NULL);
+	CHECK(strstr(out, "file 11 has no name\n") != NULL);
+	CHECK(strstr(out, "file 12 has no name\n") != NULL);
+	/* It can be the name of one of them, so they stay as they are */
+	CHECK(sh("cp f.img g.img") == 0);
+	CHECK(fsck("-p g.img") == 4);
+	CHECK(strstr(out, "file 11 has no name\n") != NULL);
+	CHECK(sh("cmp f.img g.img") == 0);
+	CHECK(fsck("-y f.img") == 1);
+	CHECK(strstr(out, "file 11 has no name: repairing") != NULL);
+	CHECK(strstr(out, "file 12 has no name: repairing") != NULL);
+	CHECK(fsck("--strict f.img") == 0);
+	CHECK(fsck("-S s10 f.img") == 0);
+	CHECK(sh("cd s10 && cat named lost+found/* && ls lost+found | wc -l")
+	    == 0);
+	CHECK(strcmp(out, "named\nnameless\n2\n") == 0);
+}
+
 /*
  * Empty files and directories without a name.  A crash does not leave one with
  * links, so its name was lost, and it still has its owner, mode, times and
@@ -3966,6 +4009,7 @@ main(void)
 		CHECK((strstr(out, "version 5") != NULL) == (rc != 0));
 		CHECK(sh("cmp c.img t.img") == 0);
 	}
+	test_wrong_entry();
 	test_empty();
 	test_older();
 	test_lost_tags();
