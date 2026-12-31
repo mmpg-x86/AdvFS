@@ -256,7 +256,7 @@ The [common proofs](#how-it-is-proven-2) apply.
   lists and fragments. Striped files, property lists, index files, symbolic
   links and device nodes have not been tested on a real volume.
 - `fsck_advfs -n` checks the volume and `-S` copies files out. `-p` and `-y`
-  refuse it. So does `advfs-replay`.
+  refuse it. `advfs-replay` only shows its log.
 - `advfsdb` shows the volume and does not write to it. It refuses `log`,
   `export`, `frag`, `repair`, `poke` and `--rw`.
 - `advfs-migrate` copies the files to a new volume.
