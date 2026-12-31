@@ -193,6 +193,15 @@ def fewer_volumes(t, version):
     d.close()
 
 
+def old_number(t, version):
+    """A volume that had the log before still has the old number of volumes"""
+    d = domain(t, version, nvols=2, old_log=True)
+    d.write_log(0)
+    for vols in d.vols, d.vols[::-1]:
+        t.want([v.path for v in vols], 'verify', 0, '^verify: OK')
+    d.close()
+
+
 def random_damage(t, seed, runs):
     rnd = random.Random(seed)
     good = []
@@ -251,6 +260,8 @@ def main(argv):
         changes(t, 4)
         fewer_volumes(t, 3)
         fewer_volumes(t, 4)
+        old_number(t, 3)
+        old_number(t, 4)
         random_damage(t, seed, runs)
     finally:
         shutil.rmtree(t.tmp)

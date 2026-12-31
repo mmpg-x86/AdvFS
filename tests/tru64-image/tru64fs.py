@@ -571,10 +571,11 @@ class Domain:
     def __init__(self, paths, nblks, version=4, prealloc=1, log_pages=512,
                  frag_version=1, no_frags=False,
                  id_=(0x3ad3c1f0, 0x000a5f3c), mount=(0x3ad4e2b0, 0x4c1d8),
-                 now=0x3ad3c200, bmt_xtnt_pgs=128):
+                 now=0x3ad3c200, bmt_xtnt_pgs=128, old_log=False):
         self.version = version
         self.frag_version = frag_version
         self.no_frags = no_frags
+        self.old_log = old_log          # volume 2 had the log before
         self.cluster = 16 if version >= 4 else 2
         self.id = id_
         self.mount = mount
@@ -633,11 +634,14 @@ class Domain:
         assert vol.vd_attr_off
         assert ext.add(R_DMN_ATTR, struct.pack('<5I', *self.id, 256,
                                                *SET_ROOT))
-        if vol.idx == 1:
+        if vol.idx == 1 or self.old_log:
+            # The older one is from before the removal of a volume
+            old = vol.idx > 1
             assert ext.add(R_DMN_MATTR, struct.pack(
-                '<6I2H5I', 1, 0, 0, 0, 0, 0o744, len(self.vols), 0,
+                '<6I2H5I', 1 - old, 0, 0, 0, 0, 0o744, len(self.vols) + old, 0,
                 *rsvd_tag(1, M_BFSDIR), *rsvd_tag(1, M_LOG),
                 self.log_pages))
+        if vol.idx == 1:
             assert ext.add(R_TRANS, struct.pack('<4I', NIL32, 0, 0, 0))
             assert ext.add(R_FREEZE, bytes(28))
 

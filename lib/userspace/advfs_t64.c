@@ -1799,7 +1799,7 @@ set_wanted(advfs_t64_t *t, uint32_t tag, const advfs_fileset_entry_t *fe)
 static bool
 setdir_find(advfs_t64_t *t, advfs_map_t *dir, int *rc)
 {
-	uint32_t i, tag = 0, seq = 0;
+	uint32_t i, tag = 0, seq = 0, nvol = 0;
 	advfs_cell_ref_t c = { 0, 0, ADVFS_T64_CELL_RBMT };
 	const advfs_domain_mattr_t *ma;
 	advfs_mcell_t mc;
@@ -1814,11 +1814,13 @@ setdir_find(advfs_t64_t *t, advfs_map_t *dir, int *rc)
 			continue;
 		seq = ADVFS_R32(ma->seqNum);
 		tag = 0U - ADVFS_R32(ma->bfSetDirTag.num);
-		if (ADVFS_R16(ma->vdCnt) > t->dom->nvol) {
-			t->missing_vol = true;
-			bad(t, "The domain has %u volumes, but only %u were "
-			    "given.", ADVFS_R16(ma->vdCnt), t->dom->nvol);
-		}
+		nvol = ADVFS_R16(ma->vdCnt);
+	}
+	/* An older entry can have the number from before a removal */
+	if (nvol > t->dom->nvol) {
+		t->missing_vol = true;
+		bad(t, "The domain has %u volumes, but only %u were given.",
+		    nvol, t->dom->nvol);
 	}
 	if (tag == 0 && advfs_dom_vol(t->dom, 1) == NULL) {
 		/* Any volume can have it, but it begins on this one */
