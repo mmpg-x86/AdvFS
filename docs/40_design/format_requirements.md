@@ -141,7 +141,8 @@ of the BMT to 3. The other pages keep the 2.
 ### What works today
 
 - On main, the module mounts it read-only.
-- `advfsdb metadump` copies its metadata.
+- `advfsdb` shows it, without writing, and `advfsdb metadump` copies its
+  metadata.
 - `fsck_advfs -n` checks it.
 - `fsck_advfs -S` copies its files out, and `advfs-migrate` copies them to a new
   volume. See [fsck_advfs.md](../20_tools/fsck_advfs.md#volumes-of-tru64-unix)
@@ -255,8 +256,9 @@ The [common proofs](#how-it-is-proven-2) apply.
   lists and fragments. Striped files, property lists, index files, symbolic
   links and device nodes have not been tested on a real volume.
 - `fsck_advfs -n` checks the volume and `-S` copies files out. `-p` and `-y`
-  refuse it. So does `advfs-replay`. Of the commands of `advfsdb`, only `metadump`
-  takes it.
+  refuse it. So does `advfs-replay`.
+- `advfsdb` shows the volume and does not write to it. It refuses `log`,
+  `export`, `frag`, `repair`, `poke` and `--rw`.
 - `advfs-migrate` copies the files to a new volume.
 - `fsck_advfs -S` and `advfs-migrate` apply the Tru64 log in memory, and do not
   change the disk. `advfsdb metadump` copies what is on the disk, and says if
