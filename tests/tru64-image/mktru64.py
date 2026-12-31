@@ -324,6 +324,36 @@ def dirtylog(c, **kw):
     c.dom.write_log(first)
 
 
+def fraglog(c, **kw):
+    """The ends of two files were written again. The volume has the old ones, and
+    only the log the new ones. Not dismounted."""
+    s = FileSet(c.domain(**kw), 'frags')
+    s.file('/small', 3 * 1024)
+    s.file('/behind-pages', 2 * PG + 5 * 1024)
+    s.file('/other', 3 * 1024)
+    c.dom.log_done()
+    c.dom.finish(VD_MOUNTED, False)
+    c.lists('.norecovery')
+    first = len(c.dom.log_recs)
+    before = []
+    for path, size in ('/small', 3 * 1024), ('/behind-pages', 5 * 1024):
+        at = s.lookup(path).frag[0] * 1024
+        new = (b'only the log has this in %-22s\n' % path.encode()) * 128
+        for o in range(at, at + size, 1024):
+            m, po = s.fragbf.pin(o // PG)
+            po += o % PG
+            before.append((m, po, m[po:po + 1024]))
+            m[po:po + 1024] = new[o - at:o - at + 1024]
+            c.dom.log_done([(s.tag, s.frag_tag, o // PG,
+                             [(o % PG, m[po:po + 1024])])])
+    c.dom.write_log(first)
+
+    def old():
+        for m, po, b in before:
+            m[po:po + 1024] = b
+    return old
+
+
 def raised(c, first=3, **kw):
     """Raised from version 2 to 3: only page 0 of each BMT has the new number.
     With first=2 the volume was never raised."""
@@ -412,8 +442,8 @@ CASES['v2-frags'] = (old_frags, {'version': 3, 'frag_version': 0})
 CASES['v2-clone'] = (old_clone, {'version': 3, 'frag_version': 0})
 CASES['v3-raised-frags'] = (raised_frags, {'version': 3, 'frag_version': 0})
 
-# These take long and are only made if they are named
-LARGE = {}
+# These are only made if they are named. Most of them take long.
+LARGE = {'v4-fraglog': (fraglog, {})}
 for v, kw in ('v4-', {}), ('v3-', {'version': 3}):
     LARGE[v + 'large-dirs'] = (dirs, dict(kw, count=20000, mb=256))
     LARGE[v + 'many-volumes'] = (many_volumes, kw)
@@ -432,8 +462,10 @@ def main():
     for name in args[1:] or CASES:
         f, kw = CASES.get(name) or LARGE[name]
         c = Case(args[0], name)
-        f(c, **kw)
+        old = f(c, **kw)
         c.lists()
+        if callable(old):
+            old()       # what the volume has, if that is something else
         c.dom.close()
         print(name)
     return 0
