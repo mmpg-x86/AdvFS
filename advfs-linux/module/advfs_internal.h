@@ -896,6 +896,7 @@ int advfs_log_read_raw(struct advfs_sb_info *sbi, uint32_t pg_idx,
     advfs_log_pg_t *pg_out);
 int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
     advfs_log_pg_t *pg_out);
+void advfs_log_unreadable(const struct advfs_sb_info *sbi, uint32_t pg_idx);
 void advfs_log_make_pg_safe(advfs_log_pg_t *pg);
 void advfs_log_restore_pg(advfs_log_pg_t *pg);
 
