@@ -514,7 +514,9 @@ free_tags(struct t64_ck *ck, const struct id *dir, uint32_t orig,
 		seq = i < ADVFS_TD_TAGS_PG ?
 		    ADVFS_R16(td->tMapA[i].u.inuse.seqNo) : 0;
 		if (i >= ADVFS_TD_TAGS_PG || (page == 0 && i == 0) ||
-		    seen[i] || seq >= ADVFS_TD_DEAD_SLOT) {
+		    seen[i] || seq >= ADVFS_TD_DEAD_SLOT ||
+		    tag_goes(ck, dir, orig, page * ADVFS_TD_TAGS_PG + i,
+		    &td->tMapA[i])) {
 			advfs_t64_problem(ck, ERR, "%s: the list of free tags of page "
 			    "%u goes to place %u, which is not free or was "
 			    "there before.", nm, page, i);

@@ -234,6 +234,7 @@ def deleted_file(d, s, part, tag_free=True):
         struct.pack_into('<I', vol.mm, n.bf.attr_off, 2)
     heads = Mcell(vol, mcid(0 if v4 else 1, 0))
     struct.pack_into('<I', vol.mm, heads.find(R_DEL_LIST)[0], cell.mc)
+    return n.tag[0]
 
 
 def special(t):
@@ -267,6 +268,23 @@ def special(t):
                 look('delete list, part %s, tag free %s, clone %s' %
                      (part, tag_free, clone), d,
                      '^.LEAK. .*: 1 deleted files')
+
+        # Until the file is gone its tag must not be given to another one:
+        # neither the page nor a free tag leads to it
+        for first in (True, False):
+            d, s = domain('tagfree%d' % first, version)
+            tag = deleted_file(d, s, False, False)
+            d.finish(state=VD_MOUNTED)
+            m, off = s.dirbf.pg(0)
+            slot, = struct.unpack_from('<H', m, off + 8)
+            struct.pack_into('<H' if first else '<I', m,
+                             off + (8 if first else 12 + 8 * slot), tag + 1)
+            rc, log = t.run(d.vols[0].path)
+            if rc != 4 or not re.search('^.ERR. .* free tags of page 0 goes to '
+                                        'place %d, which is not free' % tag,
+                                        log, re.M):
+                fail('version %d, tag of a deleted file in the list of free '
+                     'ones: exit status' % version, rc, log)
 
         # It counts as in use without a file in the list
         d, s = domain('tagcount', version)
