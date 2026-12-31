@@ -75,7 +75,8 @@ def new_disk():
     os.mkdir(CFG)
     cache = rnd.choice((8, 32, 128, 512))
     # The metadata of Tru64 are in pieces of 1024 bytes
-    for k, v in (("size", SIZE), ("blocksize", 512 if FS == "t64" else 4096), ("memory_backed", 1), ("cache_size", cache),
+    sector = 512 if FS == "t64" else 4096
+    for k, v in (("size", SIZE), ("blocksize", sector), ("memory_backed", 1), ("cache_size", cache),
                  ("discard", 1), ("irqmode", 1), ("submit_queues", 4)):
         put(f"{CFG}/{k}", v)
     connect()
@@ -580,8 +581,7 @@ def round(n):
     for t in threads:
         t.start()
     time.sleep(secs)
-    # Tru64 volumes have no shutdown by ioctl
-    how = "power" if FS == "t64" else rnd.choice(("power",) * 8 + ("shutdown 1", "shutdown 2"))
+    how = rnd.choice(("power",) * 8 + ("shutdown 1", "shutdown 2"))
     if how == "power":
         cut()
     else:
