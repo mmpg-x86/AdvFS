@@ -3039,6 +3039,71 @@ test_lost_tags(void)
 	in_dir = 0;
 }
 
+/* The tag of a file is lost, another file claims its block, and the directory
+ * with its name is damaged.  The safe repairs must not free it. */
+static void
+test_lost_name(void)
+{
+	static const char *const names[] = { "dir", "other" };
+	static const uint32_t tags[] = { 21, 22 };
+	static const char *const inner[] = { "kept" };
+	static const uint32_t itags[] = { 20 };
+	uint8_t page[ADVFS_PGSZ];
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dirent_t de;
+	advfs_dom_t dom;
+	uint32_t i, off;
+	int rc;
+
+	printf("== a tag and the name of its file are lost\n");
+	CHECK(sh("cp clean.img g.img") == 0);
+	CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
+	in_dir = 21;
+	rc = add_file(&dom, 0, 20, S_IFREG | 0600U, 5, "kept\n", false);
+	in_dir = ADVFS_TAG_ROOT;
+	rc |= add_file(&dom, 1, 21, S_IFDIR | 0755U, ADVFS_PGSZ, "", true);
+	rc |= add_file(&dom, 2, 22, S_IFREG | 0644U, 5, "none\n", true);
+	in_dir = 0;
+	rc |= add_names(&dom, names, tags, 2);
+	rc |= make_dir(&dom, 21, 21);
+	rc |= add_names_at(&dom, BLK + 21U, inner, itags, 1);
+
+	/* Its name cannot be read */
+	rc |= advfs_dom_read(&dom, 1, BLK + 21U, page);
+	for (i = 0, off = 0; i < 2U &&
+	    advfs_dirent_decode(page, off, &de) == 1; i++)
+		off += de.size;
+	memset(page + off, 0, 512);
+	rc |= advfs_dom_write(&dom, 1, BLK + 21U, page);
+
+	/* The map of the other one is damaged */
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[2], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-p g.img") == 4);
+	CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK);
+	CHECK(ADVFS_R32(pg.bsMCA[0].tag.num) == 20);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-y g.img") == 1);
+	CHECK(strstr(out, "tag 20 does not lead to its file") != NULL);
+	CHECK(fsck("--strict g.img") == 0);
+	CHECK(fsck("-S sg g.img") == 0);
+	CHECK(sh("cat sg/lost+found/*20*") == 0);
+	CHECK(strcmp(out, "kept\n") == 0);
+}
+
 int
 main(void)
 {
@@ -3485,6 +3550,7 @@ main(void)
 	test_empty();
 	test_older();
 	test_lost_tags();
+	test_lost_name();
 	CHECK(sh("cp clean.img c.img") == 0);
 
 	printf("== a volume of Tru64\n");

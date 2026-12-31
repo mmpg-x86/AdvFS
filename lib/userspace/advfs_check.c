@@ -129,6 +129,7 @@ struct ck {
 	bool		 incomplete;	/* owners of blocks can be missing */
 	bool		 owners;	/* all mcells in use are claimed */
 	bool		 home_names;	/* home_named is set */
+	bool		 names_lost;	/* but some names cannot be read */
 	uint8_t		 named;		/* N_, for named of the tags */
 	bool		 maps;		/* those of the volumes are set */
 	bool		 crowded;	/* no space to separate shared blocks */
@@ -2245,15 +2246,21 @@ static void
 find_home_names(struct ck *ck)
 {
 	advfs_file_t f;
-	uint32_t num;
+	uint32_t num, bad;
 
 	ck->home_names = true;
+	ck->names_lost = false;
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (ck->tag[num].home.vd == 0 || advfs_file_open_cell(ck->dom,
 		    &ck->tag[num].home, &f) != ADVFS_E_OK)
 			continue;
-		if (looks_like_dir(ck, &f))
-			(void)advfs_dir_walk(ck->dom, &f, home_name, ck, NULL);
+		if (looks_like_dir(ck, &f)) {
+			(void)advfs_dir_walk(ck->dom, &f, home_name, ck, &bad);
+			if (bad > 0 || f.map.err != ADVFS_MAP_OK)
+				ck->names_lost = true;
+		} else if (f.has_attr && (f.attr.mode & S_IFMT) == S_IFDIR) {
+			ck->names_lost = true;
+		}
 		advfs_file_close(&f);
 	}
 }
@@ -4069,7 +4076,11 @@ file_gone(struct ck *ck, const advfs_file_t *f)
 		    blocks_unused(ck, r->vd, r->blk, r->cnt))
 			return false;
 	}
-	return true;
+	/* Or the map of one of those is damaged, and has too many blocks.  If
+	 * a directory cannot be read, this file can have a name there. */
+	if (!ck->home_names)
+		find_home_names(ck);
+	return !ck->names_lost;
 }
 
 static int
