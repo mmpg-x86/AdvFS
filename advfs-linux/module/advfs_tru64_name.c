@@ -24,7 +24,7 @@
 
 #define NAME_CHANGES	14	/* pages that a new file changes */
 #define LINK_CHANGES	3	/* and a new name for a file */
-#define UNLINK_CHANGES	6	/* and the end of a name, or of a file */
+#define UNLINK_CHANGES	7	/* and the end of a name, or of a file */
 #define RENAME_CHANGES	12
 #define ENTRY_MIN	20	/* no free entry is made that is smaller */
 #define ATTR_BYTES	88	/* BSR_ATTR: t64_bf_attr has the first part */
