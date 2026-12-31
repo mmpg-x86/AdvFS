@@ -28,7 +28,7 @@ check_fs() { # device
 }
 export PATH=$PATH:/images
 unpack() { # archive, folder
-	zstd -dc "/images/$1.tar.zst" | tar -xf - -C "$2"
+	dd if="/images/$1.tar.zst" bs=4M status=none | zstd -dc | tar -xf - -C "$2"
 }
 # The databases refuse to run as root
 as_user() {

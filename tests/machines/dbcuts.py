@@ -15,9 +15,10 @@ Runs in a VM, from tests/vm/db-cuts.sh. ext4 and XFS are there to compare.
 
 The filesystem is on a dm-linear device. null_blk alone would not do: when its power goes, the
 block layer first tells the filesystem on it to write everything, and only then the cache is
-lost. So first the device below the filesystem is replaced by one that has only errors.
+lost. So first the device below the filesystem is replaced by one that has only errors. Each
+new disk is tested for this. null_blk needs tests/machines/null_blk-cache.patch.
 """
-import fcntl, glob, hashlib, os, random, re, shutil, signal, struct, subprocess, sys, threading, time, traceback
+import fcntl, glob, hashlib, mmap, os, random, re, shutil, signal, struct, subprocess, sys, threading, time, traceback
 DB, FS, SECS, SEED = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 CFG, M, DEV = "/sys/kernel/config/nullb/nullb0", "/mnt/cut", "/dev/mapper/cut"
 SIZE = 3072
@@ -59,7 +60,11 @@ def put(path, v):
 
 def table(kind):
     n = SIZE * 2048
-    return f"0 {n} error" if kind == "error" else f"0 {n} linear /dev/nullb0 0"
+    if kind == "error":
+        # Not the target "error": a flush of the cache is a success there, and a database
+        # would confirm what is in the cache and will be lost
+        return f"0 {n} flakey /dev/nullb0 0 0 3600 2 error_reads error_writes"
+    return f"0 {n} linear /dev/nullb0 0"
 
 def new_disk():
     if os.path.isdir(CFG):
@@ -71,7 +76,39 @@ def new_disk():
                  ("discard", 1), ("irqmode", 1), ("submit_queues", 4)):
         put(f"{CFG}/{k}", v)
     connect()
+    prove()
     return cache
+
+def prove():
+    """The disk has to lose what was not flushed, and only that, or a round says nothing"""
+    fd = os.open(DEV, os.O_RDWR | os.O_DIRECT)
+    buf = mmap.mmap(-1, 4096)
+    def write(block, c):
+        buf[:] = c * 4096
+        os.pwritev(fd, [buf], block * 4096)
+    def read(block):
+        os.preadv(fd, [buf], block * 4096)
+        return buf[:1]
+    write(5, b"A")
+    os.fsync(fd)
+    write(5, b"B")
+    write(5, b"C")
+    write(9, b"D")
+    if read(5) != b"C":
+        raise Bad("the disk does not keep what is written")
+    cut()
+    try:
+        os.fsync(fd)
+        raise Bad("a flush is a success after the disk has gone")
+    except OSError:
+        pass
+    os.close(fd)
+    disconnect()
+    connect()
+    fd = os.open(DEV, os.O_RDWR | os.O_DIRECT)
+    if read(5) != b"A" or read(9) == b"D":
+        raise Bad(f"after a power cut the disk has {read(5)}, {read(9)}, not A and nothing")
+    os.close(fd)
 
 def connect():
     put(f"{CFG}/power", 1)
@@ -196,6 +233,9 @@ class Postgres:
              "autovacuum_naptime": "3s", "listen_addresses": "''",
              "unix_socket_directories": f"'{SOCK}'", "log_min_messages": "warning",
              "log_checkpoints": "off", "fsync": "on", "full_page_writes": "on"}
+        if "wal_init" in direct:
+            # Without zeroes PostgreSQL writes one byte, which is not possible with O_DIRECT
+            s["wal_init_zero"] = "on"
         self.seg = rnd.choice((1, 16))
         return s
 
@@ -205,6 +245,8 @@ class Postgres:
             f"--wal-segsize={self.seg}", "-E", "UTF8", "--no-locale", db=True)
         with open(f"{M}/d/pg/postgresql.conf", "a") as f:
             f.writelines(f"{k} = {v}\n" for k, v in s.items())
+            f.flush()
+            os.fsync(f.fileno())        # or it is right that it is gone after a cut
         self.start()
         ask("CREATE DATABASE t;", "postgres")
         run(f"{PG}/pgbench", "-i", "-q", "-s", "4", "t", db=True)
@@ -467,6 +509,7 @@ def fresh():
     os.chown(f"{M}/d", UID, UID)
     os.makedirs(SOCK, exist_ok=True)
     os.chown(SOCK, UID, UID)
+    out(f"disk {vol}: write cache {cache} MB")
     s = S.create()
     kind = "TEXT" if DB == "pg" else "LONGTEXT"
     serial = "BIGSERIAL PRIMARY KEY" if DB == "pg" else "BIGINT AUTO_INCREMENT PRIMARY KEY"
@@ -484,7 +527,7 @@ def fresh():
           "INSERT INTO numbers VALUES " + ", ".join(f"({i})" for i in range(3000)) + ";"]
     ask("\n".join(q))
     workers = [Writer(i) for i in range(WRITERS)] + [Banker(i) for i in range(BANKERS)] + [Tables()]
-    out(f"disk {vol}: write cache {cache} MB, {s}")
+    out(f"disk {vol}: {s}")
 
 def alive():
     return subprocess.run(["pgrep", "-u", str(UID)], capture_output=True).returncode == 0

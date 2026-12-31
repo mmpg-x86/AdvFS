@@ -34,7 +34,7 @@ OUT=${OUT:-$DATA/results/databases/$(date +%m%d-%H%M%S)-$FS-$WHAT}
 pack() { # name, folder, what
 	[ ! -f "$DB/packed/$1.tar.zst" ] || return 0
 	mkdir -p "$DB/packed"
-	tar -C "$2" --exclude='*.a' --exclude=mysqld-debug --exclude='*debug*.so' -cf - $3 |
+	tar -C "$2" --exclude='*.a' --exclude=mysqld-debug --exclude=lib/plugin/debug --exclude='suite/*ndb*' --exclude=suite/group_replication -cf - $3 |
 	    zstd -q -T8 -3 -o "$DB/packed/$1.new" -f
 	mv "$DB/packed/$1.new" "$DB/packed/$1.tar.zst"
 }

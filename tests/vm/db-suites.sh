@@ -53,6 +53,10 @@ pg-regress | pg-isolation)
 	cp $D/w/log /out/server.log ;;
 pg-tap)
 	pg_tree || exit 1
+	# The test instances are copies of this one. That of the build has another user
+	rm -r -f "$B/tmp_install/initdb-template"
+	as_user /opt/pg/bin/initdb -A trust --no-sync --no-instructions --lc-messages=C --no-clean \
+	    -D "$B/tmp_install/initdb-template" > /dev/null || exit 1
 	for dir in $ARGS; do
 		as_user make -s -C "$B/$dir" check NO_TEMP_INSTALL=1 PROVE_FLAGS="--timer -j ${JOBS:-2}" 2>&1 |
 		    tail -n 200
