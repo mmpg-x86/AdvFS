@@ -10,6 +10,7 @@
 #   - all xfstests that applied in the last full round of main, under KASAN, lockdep and
 #     kmemleak. What fails and did not on main runs three more times. Those that need larger
 #     disks have a run of their own
+#   - generic/558 and 757 with a kernel without KASAN, because they need too long with it
 #   - our tests in tests/vm, and those for Tru64 volumes
 #   - power cuts for CUT_SECS seconds in two VMs, and 15 minutes with failing memory and disk
 # The result is in $CT/gates/<branch>-<commit>/RESULT.txt. Exit status 0: may be merged.
@@ -72,9 +73,13 @@ xfs() {
 	    BEGIN { while ((getline l < base) > 0) { split(l, f, " "); res[f[3]] = f[1]; secs[f[3]] = f[2] } }
 	    /^[0-9]/ { for (i = 2; i <= NF; i++) if ($i == "auto") { t = "generic/" $1
 		if (!(t in res) || (res[t] != "notrun" && (!short || secs[t] <= 400))) print secs[t] + 0, t; break } }' \
-	    "$XFSTESTS_DIR/tests/generic/group.list" | sort -rn | cut -d' ' -f2)
+	    "$XFSTESTS_DIR/tests/generic/group.list" | sort -rn | cut -d' ' -f2 |
+	    grep -vxF "$(printf '%s\n' "${SLOW[@]}")")
 	run xfs gate gate $G gate -j 16 -t 10800 -d "$d" -- "${list[@]}"
 	results > "$O/xfs.txt"
+	echo "$RUN" >> "$O/runs"
+	QEMU_CPUS=4 run xfs-slow gate gate $FAST gate -j 2 -t 7200 -d "$d" -- "${SLOW[@]}"
+	results >> "$O/xfs.txt"
 	echo "$RUN" >> "$O/runs"
 	run xfs-16g gate gate $G gate -s 16G -j 6 -t 10800 -d "$d" -- "${BIG[@]}"
 	results >> "$O/xfs.txt"

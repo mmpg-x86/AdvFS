@@ -68,7 +68,13 @@ posix() { # label, tree, module, kernel, tools: pjdfstest and LTP, see tests/mac
 }
 
 full() { # label, tree, module, kernel, tools, options...
-	run "$@" -- -g auto
+	local -a tests=(-g auto)
+	if [ -z "${ADVFS_FORMAT:-}" ] && [[ " $* " != *" -O "* ]]; then
+		mapfile -t tests < <(awk '/^[0-9]/ { for (i = 2; i <= NF; i++) if ($i == "auto") { print "generic/" $1; break } }' \
+		    "$XFSTESTS_DIR/tests/generic/group.list" | grep -vxF "$(printf '%s\n' "${SLOW[@]}")")
+		QEMU_CPUS=4 run "$1-slow" "$2" "$3" "$FAST" "$5" -j 2 -t 7200 -d "$P" -- "${SLOW[@]}"
+	fi
+	run "$@" -- "${tests[@]}"
 	again "$@"
 	# These need disks larger than the 1 GB of all others
 	local -a big=("$@")

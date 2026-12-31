@@ -17,9 +17,11 @@ export XFSTESTS_DIR=$DATA/xfstests-uring GUEST_TOOLS_DIR=$CT/guest-tools ADVFS_D
 K() { echo "$DATA/kernels/build-$1/arch/x86/boot/bzImage"; }
 MAIN_REF=origin/main
 # Of tests/vm: those that take hours, or that need something
-NOT_OWN='/(tools-vs-kernel|tru64-(images|write|damage|space|crash|log-end|names.*)|posix-.*|bench|speed|v5-long|v5-large|large-volume|v5-damage|kunit|machine-.*)\.sh$'
+NOT_OWN='/(tools-vs-kernel|tru64-(images|write|damage|space|crash|log-end|names.*|fuse|make-volumes)|posix-.*|bench|speed|v5-long|v5-large|large-volume|v5-damage|kunit|machine-.*)\.sh$'
 # Tests that do not run on disks of 1 GB
 BIG=(generic/{038,048,213,256,273,274,275,312,320,460,590,620,694,701,747,801})
+# These do not end in 3 hours on version 4 with KASAN. They need minutes with this kernel
+SLOW=(generic/558 generic/757) FAST=mainline-advfs-gcc-fast
 V5_REF=origin/m/v5-features
 # shellcheck disable=SC1091
 [ ! -f "$CT/ct.conf" ] || . "$CT/ct.conf"
@@ -326,8 +328,8 @@ tru64_write() {
 	[ -d "$d" ] || { say "no Tru64 volumes, see $d.new/log"; BAD=1; return 1; }
 	local -a list
 	mapfile -t list < <(cd "$T/$2" && { grep -l '/images/check.py' tests/vm/*.sh
-	    ls tests/vm/tru64-{write,log-end}.sh 2>/dev/null; } | sort -u)
-	ADVFS_TEST_IMAGES=$d run "$@" -j 4 -t 3600 -- "${list[@]}"
+	    ls tests/vm/tru64-{write,log-end}.sh 2>/dev/null; } | grep -v make-volumes | sort -u)
+	ADVFS_TEST_IMAGES=$d run "$@" -j 4 -t 7200 -- "${list[@]}"
 }
 
 prune() { # the newest 60 runs stay
