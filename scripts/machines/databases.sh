@@ -48,7 +48,8 @@ while :; do
 		[ -z "$(find "$day" -mmin -1380 2>/dev/null)" ] || continue
 		touch "$day"
 		db $f 14400 pg-tap "${TAP[@]}"
-		db $f 14400 mysql --suite=innodb
+		# alter_kill fails on ext4, too
+		db $f 14400 mysql --suite=innodb --skip-test=alter_kill
 	done
 	[ "${ONCE:-0}" = 0 ] || break
 done
