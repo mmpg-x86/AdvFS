@@ -1269,6 +1269,44 @@ def mcell_of(img, tag):
                     rec += (size + 3) // 4 * 4
     raise ValueError('no file %d' % tag)
 
+def few_links(name, old, opts):
+    """A directory with a link count that is too small, which is only made up here, does not lose a subdirectory"""
+    put(old)
+    if not mount(opts):
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    few, other = M + '/new-few', M + '/new-other'
+    for d in few, few + '/one', few + '/two', other, other + '/three':
+        os.mkdir(d)
+    open(other + '/file', 'w').close()
+    tag = os.stat(few).st_ino
+    umount()
+    img = bytearray(get(len(old)))
+    page, cell, xtnts = mcell_of(img, tag)
+    rec = cell + 24
+    while struct.unpack_from('<HB', img, rec)[1] != 255:        # the stat data
+        rec += (struct.unpack_from('<H', img, rec)[0] + 3) // 4 * 4
+    if struct.unpack_from('<I', img, rec + 4 + 76)[0] != 4:
+        sys.exit('FAIL: no link count')
+    for links in 0, 1, 2:
+        struct.pack_into('<I', img, rec + 4 + 76, links)
+        put(bytes(img))
+        if not mount(opts):
+            return
+        for what, a, b, flag in (('out of it', few + '/one', other + '/one', 0),
+                                 ('inside', few + '/one', few + '/two', 0),
+                                 ('over one in it', other + '/three', few + '/two', 0),
+                                 ('exchanged', few + '/one', other + '/file', 2),
+                                 ('exchanged, other way', other + '/file', few + '/one', 2)):
+            got = ctypes.get_errno() if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), flag) else 0
+            if got != errno.EUCLEAN:
+                fail('%s: rename %s with %d links: %s' % (name, what, links, os.strerror(got)))
+        if sorted(os.listdir(few)) != ['one', 'two'] or os.stat(few).st_nlink != links:
+            fail('%s: a directory with %d links has changed' % (name, links))
+        # It can still get one
+        os.rename(other + '/three', few + '/three')
+        umount()
+
 def tags_stay(name, old, opts):
     """Nothing but a lookup is allowed in .tags, and it cannot be removed"""
     put(old)
@@ -1902,6 +1940,7 @@ for name in [c for c in cases if c in me] or cases:
             names_together(rnd, name, old, opts, 12)
             names_full(rnd, name, old, opts)
             remove_all(name, old, opts)
+            few_links(name, old, opts)
             tags_stay(name, old, opts)
             empty_records(name, old, opts)
             record_behind(name, old, opts)

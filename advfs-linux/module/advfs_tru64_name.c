@@ -25,7 +25,7 @@
 #define NAME_CHANGES	14	/* pages that a new file changes */
 #define LINK_CHANGES	3	/* and a new name for a file */
 #define UNLINK_CHANGES	7	/* and the end of a name, or of a file */
-#define RENAME_CHANGES	12
+#define RENAME_CHANGES	12	/* all of them if it replaces a file */
 #define ENTRY_MIN	20	/* no free entry is made that is smaller */
 #define ATTR_BYTES	88	/* BSR_ATTR: t64_bf_attr has the first part */
 #define ATTR_CLIENT	offsetof(struct t64_bf_attr, data_safety)
@@ -746,6 +746,13 @@ static int t64_link(struct dentry *old, struct inode *dir,
 /* The end of names                                                   */
 /* ------------------------------------------------------------------ */
 
+/* Can a directory lose a subdirectory? Its link count can be too small for that
+ * on a damaged volume. */
+static int t64_can_lose_dir(const struct inode *dir)
+{
+	return dir->i_nlink < 3 ? -EUCLEAN : 0;
+}
+
 /* Can a name of this file go? *nlink is how many it has then. */
 static int t64_can_unname(struct inode *inode, u32 *nlink)
 {
@@ -767,8 +774,8 @@ static int t64_remove(struct inode *dir, struct dentry *dentry)
 	int err;
 
 	err = t64_can_change_dir(dir);
-	if (!err && is_dir && dir->i_nlink < 3)
-		err = -EUCLEAN;
+	if (!err && is_dir)
+		err = t64_can_lose_dir(dir);
 	if (!err)
 		err = t64_can_unname(inode, &nlink);
 	if (!err)
@@ -855,9 +862,12 @@ static int t64_exchange(struct t64_moved *a, struct t64_moved *b)
 	struct super_block *sb = a->dir->i_sb;
 	const bool same = a->dir == b->dir;
 	struct timespec64 now;
-	int err;
+	int err = 0;
 
-	err = t64_txn_begin(sb, RENAME_CHANGES);
+	if (!same && links)
+		err = t64_can_lose_dir(links < 0 ? a->dir : b->dir);
+	if (!err)
+		err = t64_txn_begin(sb, RENAME_CHANGES);
 	if (err)
 		return err;
 	now = current_time(a->dir);
@@ -899,11 +909,15 @@ static int t64_move(struct t64_moved *m, const struct qstr *name,
 	if (old) {
 		if (S_ISDIR(old->i_mode)) {
 			links--;
-			err = t64_dir_is_empty(old);
+			err = t64_can_lose_dir(m->to);
+			if (!err)
+				err = t64_dir_is_empty(old);
 		}
 		if (!err)
 			err = t64_can_unname(old, &nlink);
 	}
+	if (!err && is_dir && !same)
+		err = t64_can_lose_dir(m->dir);
 	if (!err)
 		err = t64_txn_begin(sb, RENAME_CHANGES);
 	if (err)
