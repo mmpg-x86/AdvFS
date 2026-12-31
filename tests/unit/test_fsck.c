@@ -5116,6 +5116,7 @@ main(void)
 	size_rounds(2);
 	size_rounds(3);
 	size_rounds(4);
+	size_rounds(5);
 	size_rounds(6);
 	size_second();
 	doubtful_size();

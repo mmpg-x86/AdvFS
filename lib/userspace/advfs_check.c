@@ -4495,9 +4495,10 @@ maybe_behind(struct ck *ck, uint32_t vd, uint32_t end)
 	return v != NULL && v->least != 0 && end > v->least;
 }
 
-/* Whether nothing would be lost with a file that nothing leads to */
+/* Whether nothing would be lost with a file that nothing leads to.  tag: it has
+ * one that is in use, so it was not deleted. */
 static bool
-file_gone(struct ck *ck, const advfs_file_t *f)
+file_gone(struct ck *ck, const advfs_file_t *f, bool tag)
 {
 	const advfs_run_t *r;
 	uint32_t i;
@@ -4515,7 +4516,7 @@ file_gone(struct ck *ck, const advfs_file_t *f)
 		r = &f->map.run[i];
 		if (r->blk != ADVFS_XTNT_TERM &&
 		    (blocks_unused(ck, r->vd, r->blk, r->cnt) ||
-		    maybe_behind(ck, r->vd, r->blk + r->cnt)))
+		    (tag && maybe_behind(ck, r->vd, r->blk + r->cnt))))
 			return false;
 	}
 	/* Or the map of one of those is damaged, and has too many blocks.  If
@@ -4567,7 +4568,7 @@ check_lost_file(struct ck *ck, uint32_t num)
 			return;
 		}
 		/* A deleted file has no name */
-		gone = !named && file_gone(ck, &f);
+		gone = !named && file_gone(ck, &f, t->lost);
 		ours = !t->lost && is_lost_found(ck, &f);
 		advfs_file_close(&f);
 	}
@@ -4701,7 +4702,7 @@ check_lost(struct ck *ck)
 				    NULL || advfs_file_open_cell(ck->dom, &c,
 				    &f) != ADVFS_E_OK)
 					continue;
-				gone = file_gone(ck, &f);
+				gone = file_gone(ck, &f, false);
 				advfs_file_close(&f);
 				if (gone)
 					continue;
