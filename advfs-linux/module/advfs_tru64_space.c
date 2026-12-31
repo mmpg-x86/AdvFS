@@ -1222,7 +1222,8 @@ static u32 t64_owner(const struct inode *inode, u32 type)
 	return type ? i_gid_read(inode) : i_uid_read(inode);
 }
 
-static void *t64_txn_file_blk(struct inode *inode, u32 page, u32 blk)
+static void *t64_txn_file_blk(struct inode *inode, u32 page, struct t64_vol *vol,
+    u32 blk)
 {
 	const struct t64_inode *ti = T64_I(inode);
 	const advfs_tag_t set_tag = {
@@ -1234,8 +1235,7 @@ static void *t64_txn_file_blk(struct inode *inode, u32 page, u32 blk)
 		.seq = ADVFS_W32(inode->i_generation),
 	};
 
-	return t64_txn_page(inode->i_sb, t64_vol(inode->i_sb, 1), blk, &set_tag,
-	    &tag, page);
+	return t64_txn_page(inode->i_sb, vol, blk, &set_tag, &tag, page);
 }
 
 /* A page of a file whose changes are logged. NULL: it is not there. */
@@ -1245,7 +1245,7 @@ void *t64_txn_file_page(struct inode *inode, u32 page)
 
 	if (!t64_lookup_block(T64_I(inode), page, &vd, &blk, &count))
 		return NULL;
-	return t64_txn_file_blk(inode, page, blk);
+	return t64_txn_file_blk(inode, page, t64_vol(inode->i_sb, vd), blk);
 }
 
 /* The part of the entry of a user or a group at @pos, for the current
@@ -1590,7 +1590,8 @@ static int t64_add_blocks(struct inode *inode, u32 page, u32 count, u32 start)
 	if (!err)
 		err = t64_txn_count(inode, (s64)count * QUOTA_BLKS, 0);
 	if (!err && S_ISDIR(inode->i_mode)) {
-		void *p = t64_txn_file_blk(inode, page, start * T64_PG_BLKS);
+		void *p = t64_txn_file_blk(inode, page, vol,
+		    start * T64_PG_BLKS);
 
 		if (IS_ERR(p))
 			err = PTR_ERR(p);
