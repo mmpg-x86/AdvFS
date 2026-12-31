@@ -45,6 +45,7 @@
 #include "advfs5_hdr.h"
 #include <linux/ioctl.h>
 #include <linux/iomap.h>
+#include "advfs_unwritten.h"
 
 /* 7.4 made the idmap argument of the inode operations const */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
@@ -849,10 +850,8 @@ struct advfs_inode_info {
 	 * on disk. Protected by the inode lock. */
 	bool                 tail_clear;
 
-	/* Of a regular file: up to here the blocks have what was written to
-	 * them, or zeros. The size on disk is never more. Changes of the size
-	 * to less count in size_cuts. Protected by xt_lock. */
-	loff_t               safe_size;
+	struct advfs_unwritten uw;
+	/* Changes of the size to less. Protected by xt_lock. */
 	unsigned int         size_cuts;
 
 	uint32_t             bsd_flags;	/* advfs_st_flags */
