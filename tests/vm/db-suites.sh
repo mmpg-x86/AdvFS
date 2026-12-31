@@ -44,7 +44,7 @@ pg-regress | pg-isolation)
 	[ "$WHAT" != pg-regress ] || target=installcheck-parallel
 	for i in $(seq "${ARGS:-1}"); do
 		as_user make -s -C "$B/$dir" $target \
-		    MAKELEVEL=1 2>&1 | sed 's/^/# /' | tail -n 400
+		    MAKELEVEL=1 2>&1 | sed 's/^/# /; s/WARNING:/warning:/' | tail -n 400
 		[ "${PIPESTATUS[0]}" = 0 ] || { rc=1; cp -r "$B/$dir"/regression.* "$B/$dir/output_iso" /out/ 2>/dev/null; }
 	done
 	as_user /opt/pg/bin/pg_amcheck -a --install-missing --heapallindexed || rc=1
@@ -59,7 +59,7 @@ pg-tap)
 	    -D "$B/tmp_install/initdb-template" > /dev/null || exit 1
 	for dir in $ARGS; do
 		as_user make -s -C "$B/$dir" check NO_TEMP_INSTALL=1 PROVE_FLAGS="--timer -j ${JOBS:-2}" 2>&1 |
-		    tail -n 200
+		    sed 's/WARNING:/warning:/' | tail -n 200
 		[ "${PIPESTATUS[0]}" = 0 ] || { rc=1; mkdir -p "/out/$dir"
 			cp -r "$B/$dir"/tmp_check/log "/out/$dir/"; }
 	done ;;
@@ -69,7 +69,7 @@ mysql)
 	    --parallel="${JOBS:-2}" --retry=1 --testcase-timeout=60 --suite-timeout=1000 \
 	    --vardir=$D/w/var --port-base=13000 $ARGS) > /out/mtr.log 2>&1 || rc=1
 	grep -E '\[ (fail|retry-fail) \]' /out/mtr.log | sort -u | head -n 60
-	tail -n 25 /out/mtr.log
+	tail -n 25 /out/mtr.log | sed 's/WARNING:/warning:/'
 	[ $rc = 0 ] || tar -C $D/w/var -cf - log 2>/dev/null | zstd -q -T0 > /out/mtr-log.tar.zst ;;
 esac
 echo "== $WHAT on $FS: exit $rc after $(($(date +%s) - start)) s"

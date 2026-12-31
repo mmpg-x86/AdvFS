@@ -36,7 +36,8 @@ class Bad(Exception):
     pass
 
 def out(*a):
-    print(f"[{time.monotonic():.0f}]", *a, flush=True)
+    # On the console "WARNING:" is a message of the kernel for qemu-xfstests.sh
+    print(f"[{time.monotonic():.0f}]", " ".join(map(str, a)).replace("WARNING:", "warning:"), flush=True)
 
 def tally(what):
     count[what] = count.get(what, 0) + 1
@@ -286,6 +287,9 @@ class Postgres:
         run(f"{PG}/pg_checksums", "--check", "-D", f"{M}/d/pg", db=True)
 
     def complaints(self, text):
+        # DROP DATABASE is repeated in the recovery, and its folder can be gone already
+        text = re.sub(r'.*WARNING:  could not open directory "base/\d+": No such file.*\n'
+                      r'(?=.*CONTEXT:  WAL redo at \S+ for Database/DROP)', "", text)
         return [l for l in text.splitlines() if re.search(
             r"PANIC|invalid page|checksum|corrupt|could not (read|open|access|stat|fsync)|missing chunk", l)]
 
