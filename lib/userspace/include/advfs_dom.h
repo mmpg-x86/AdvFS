@@ -59,6 +59,8 @@ typedef struct advfs_run {
 	uint32_t	vd;
 	advfs_cell_ref_t cell;		/* where the entry of the run is */
 	uint32_t	idx;		/* its place in that mcell */
+	bool		bad;		/* a hole, as its blocks are not on
+					 * the volume */
 } advfs_run_t;
 
 /* What can be wrong with an extent map */

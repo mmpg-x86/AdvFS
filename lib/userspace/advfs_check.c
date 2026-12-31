@@ -112,6 +112,14 @@ struct claim {
 	bool		 was;
 };
 
+/* Pages that a file has lost when its extent map was repaired */
+struct cut {
+	uint32_t	 num, seq;
+	uint32_t	 page, end;	/* 0: up to its next block */
+	uint32_t	 doubt;		/* pages in front of these that can be
+					 * wrong */
+};
+
 /* A repair that did not work, known by the text of its message */
 struct failed {
 	char		*msg;
@@ -147,6 +155,8 @@ struct ck {
 	char		 msg[1400];	/* of the last problem */
 	struct claim	*claim;		/* made by the current repair */
 	uint32_t	 nclaim, claim_alloc;
+	struct cut	*cut;
+	uint32_t	 ncut;
 	struct failed	*failed;
 	uint32_t	 nfailed, failed_alloc;
 	/* Tags freed in any round.  Their mcells must not bring them back. */
@@ -420,6 +430,179 @@ done(struct ck *ck, int rc, const char *what)
 	fprintf(ck->opt->out, "[ERR]  %s failed (error %d)\n", what, rc);
 }
 
+static bool
+cell_in(const advfs_cell_ref_t *c, const advfs_cell_ref_t *list, uint32_t n)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++) {
+		if (memcmp(c, &list[i], sizeof(*c)) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void
+cut_add(struct ck *ck, const struct cut *c)
+{
+	struct cut *p;
+
+	p = realloc(ck->cut, (ck->ncut + 1U) * sizeof(*p));
+	if (p == NULL) {
+		ck->nomem = true;
+		return;
+	}
+	ck->cut = p;
+	p[ck->ncut++] = *c;
+}
+
+/* What is lost with a damaged map that is going to be written as it was read */
+static void
+cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_map_t *map)
+{
+	struct cut c = { num, seq, 0, 0, 0 };
+	const advfs_run_t *x;
+	uint32_t i, tail = map->nrun;
+
+	/* A hole at the end can be there because the next entry is damaged */
+	while (map->err != ADVFS_MAP_RANGE && tail > 0 &&
+	    map->run[tail - 1U].blk == ADVFS_XTNT_TERM)
+		tail--;
+	/* A damaged entry also tells where the blocks in front of it end */
+	for (i = 0; i < tail; i++) {
+		x = &map->run[i];
+		if (!x->bad)
+			continue;
+		c.page = x->page;
+		c.end = x->page + x->cnt;
+		c.doubt = i > 0 && x[-1].blk != ADVFS_XTNT_TERM ?
+		    x[-1].cnt - 1U : 0;
+		cut_add(ck, &c);
+	}
+	if (map->err == ADVFS_MAP_RANGE)
+		return;
+	c.page = c.end = c.doubt = 0;
+	if (tail > 0) {
+		x = &map->run[tail - 1U];
+		c.page = x->page + x->cnt;
+		/* With a wrong reference to the next mcell all entries that
+		 * were read are good */
+		if (map->err == ADVFS_MAP_ORDER && !(map->ncell > 1U &&
+		    cell_in(&map->cell[map->ncell - 1U], map->cell,
+		    map->ncell - 1U)))
+			c.doubt = x->cnt - 1U;
+	}
+	for (i = tail; i < map->nrun; i++) {
+		if (map->run[i].bad) {
+			c.page = map->run[i].page;
+			break;
+		}
+	}
+	cut_add(ck, &c);
+}
+
+/* Pages of a file for one message, joined with those of the next cut */
+struct cutmsg {
+	uint32_t	 num;
+	uint32_t	 lines;		/* of this file */
+	uint64_t	 page, end;	/* end 0: none */
+	bool		 parts;		/* there are good ones between them */
+};
+
+static void
+cutmsg_flush(struct ck *ck, struct cutmsg *m)
+{
+	if (m->end != 0)
+		fprintf(ck->opt->out, "tag %u: what it had in %spages "
+		    "%llu-%llu is lost, and they read as zeros\n", m->num,
+		    m->parts ? "parts of the " : "",
+		    (unsigned long long)m->page,
+		    (unsigned long long)m->end - 1U);
+	m->end = 0;
+	m->parts = false;
+}
+
+/* Those of a damaged map come in ascending order, but a file can have been
+ * repaired more than once */
+static void
+cutmsg_add(struct ck *ck, struct cutmsg *m, uint64_t page, uint64_t end)
+{
+	if (m->end != 0 && page >= m->page && (page <= m->end ||
+	    m->lines >= MAX_MSGS)) {
+		m->parts |= page > m->end;
+		if (end > m->end)
+			m->end = end;
+		return;
+	}
+	cutmsg_flush(ck, m);
+	m->page = page;
+	m->end = end;
+	m->lines++;
+}
+
+/* What the files lack whose maps were cut off, after the last round: mcells
+ * behind the bad place can be linked again by then */
+static void
+cuts_print(struct ck *ck)
+{
+	struct cutmsg m = { 0, 0, 0, 0, false };
+	uint64_t pages = 0, end;
+	const advfs_run_t *x;
+	const struct cut *c;
+	advfs_file_t f;
+	bool open = false, skip = true;
+	uint32_t i, k = 0, doubts = 0;
+
+	for (i = 0; i < ck->ncut; i++) {
+		c = &ck->cut[i];
+		if (i == 0 || c->num != c[-1].num || c->seq != c[-1].seq) {
+			cutmsg_flush(ck, &m);
+			if (open)
+				advfs_file_close(&f);
+			open = advfs_file_open(ck->dom, c->num, &f) ==
+			    ADVFS_E_OK;		/* or it was removed */
+			skip = !open || f.tag.seq != c->seq || !f.has_attr ||
+			    (f.attr.mode & S_IFMT) != S_IFREG;
+			if (!skip)
+				pages = (f.attr.size + ADVFS_PGSZ - 1U) /
+				    ADVFS_PGSZ;
+			m.num = c->num;
+			m.lines = doubts = 0;
+			k = 0;
+		} else if (c->page < c[-1].page) {
+			k = 0;
+		}
+		if (skip)
+			continue;
+		if (c->doubt > 0 && doubts++ < MAX_MSGS) {
+			cutmsg_flush(ck, &m);
+			fprintf(ck->opt->out, "tag %u: its pages %u-%u can "
+			    "have wrong contents\n", c->num, c->page -
+			    c->doubt, c->page - 1U);
+		} else if (c->doubt > 0 && doubts == MAX_MSGS + 1U) {
+			cutmsg_flush(ck, &m);
+			fprintf(ck->opt->out, "tag %u: pages in front of "
+			    "other lost ones can have wrong contents, too\n",
+			    c->num);
+		}
+		end = c->end != 0 && c->end < pages ? c->end : pages;
+		for (; k < f.map.nrun; k++) {
+			x = &f.map.run[k];
+			if (x->blk == ADVFS_XTNT_TERM ||
+			    (uint64_t)x->page + x->cnt <= c->page)
+				continue;
+			if (x->page < end)
+				end = x->page;
+			break;
+		}
+		if (c->page < end)
+			cutmsg_add(ck, &m, c->page, end);
+	}
+	cutmsg_flush(ck, &m);
+	if (open)
+		advfs_file_close(&f);
+}
+
 static void
 io_error(struct ck *ck, uint32_t vd, const char *what, uint32_t page)
 {
@@ -598,18 +781,6 @@ blocks_alloc(struct ck *ck, uint32_t vd, uint32_t cnt, uint32_t *blk)
 		return advfs_sbm_modify(ck->dom, vd, *blk, cnt, true);
 	}
 	return ADVFS_E_NOENT;
-}
-
-static bool
-cell_in(const advfs_cell_ref_t *c, const advfs_cell_ref_t *list, uint32_t n)
-{
-	uint32_t i;
-
-	for (i = 0; i < n; i++) {
-		if (memcmp(c, &list[i], sizeof(*c)) == 0)
-			return true;
-	}
-	return false;
 }
 
 static int
@@ -3881,7 +4052,7 @@ check_file(struct ck *ck, uint32_t num)
 	advfs_tag_record_t rec;
 	advfs_props_t props;
 	advfs_file_t f;
-	uint32_t i;
+	uint32_t i, n;
 	bool fixed, whole, told;
 	int rc;
 
@@ -4046,10 +4217,14 @@ check_file(struct ck *ck, uint32_t num)
 	} else if (f.map.err != ADVFS_MAP_OK) {
 		if (prob(ck, RISK, "tag %u %s, behind page %u", num, f.map.why,
 		    f.map.npages)) {
+			n = ck->ncut;
+			cuts_note(ck, num, t->seq, &f.map);
 			rc = map_store(ck, &f);
 			done(ck, rc, "writing the extent map");
 			if (rc == ADVFS_E_OK)
 				f.map.err = ADVFS_MAP_OK;
+			else
+				ck->ncut = n;
 		}
 		if (f.map.err != ADVFS_MAP_OK) {
 			t->broken = true;
@@ -6443,6 +6618,10 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 	/* The repairs, and the replay, are not only in blocks of their own */
 	if (ck.crowded && o.fix_all)
 		res->fatal = true;
+	/* Nothing is written in these cases */
+	if (!res->fatal && res->nio == 0 && !res->unstable)
+		cuts_print(&ck);
+	free(ck.cut);
 	while (ck.nfailed > 0)
 		free(ck.failed[--ck.nfailed].msg);
 	free(ck.failed);

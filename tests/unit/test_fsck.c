@@ -2195,6 +2195,11 @@ test_cut_damaged(void)
 	/* The mcell, its extent, and the page it gets.  0: also no block */
 	static const uint32_t bad[][3] = { { 2, 3, 0 }, { 7, 2, 0 },
 	    { 3, 0, 1 } };
+	static const char *const lost[] = {
+		"tag 10: what it had in pages 14-16 is lost",
+		"tag 10: what it had in pages 38-39 is lost",
+		"tag 10: what it had in pages 16-21 is lost"
+	};
 	advfs_xtra_xt_t *xx;
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
@@ -2231,6 +2236,8 @@ test_cut_damaged(void)
 		CHECK(sh("cp d.img good.img") == 0);
 		CHECK(fsck("-y good.img") == 1);
 		CHECK(strstr(out, "out of order") != NULL);
+		CHECK(strstr(out, lost[i]) != NULL);
+		CHECK(strstr(out, "wrong contents") == NULL);
 		CHECK(fsck("--strict good.img") == 0);
 		CHECK(sh("rm -rf q0 && mkdir q0") == 0);
 		CHECK(fsck("-S q0 good.img") == 0);
@@ -2254,6 +2261,131 @@ test_cut_damaged(void)
 		}
 		CHECK(n > 3 && n < 200);
 	}
+}
+
+/*
+ * What is damaged in the map of make_long(), and what is told about it:
+ *	0  an extent has a higher page, so the run in front of it seems longer
+ *	1  it has a block behind the end of the volume
+ *	2  both
+ *	3  the next mcell is empty, and the run in front of that is a longer one
+ *	4  the same, but it goes back to an mcell of the map
+ */
+static void
+test_cut_lost(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const want[] = {
+		"tag 10: its pages 13-15 can have wrong contents\n",
+		"tag 10: what it had in pages 13-13 is lost,",
+		"tag 10: what it had in pages 15-15 is lost,",
+		"tag 10: what it had in pages 16-39 is lost,",
+		"tag 10: what it had in pages 16-39 is lost,"
+	};
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t i, k;
+	int rc;
+
+	for (k = 0; k < 5; k++) {
+		printf("== what a file has lost with a damaged extent, %u\n",
+		    k);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
+		    "long", false);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+		rc |= make_long(&dom, 0, 10, pages);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		/* This one has the pages from 12 on */
+		xx = advfs_rec_find(&pg.bsMCA[6], ADVFS_BSR_XTRA_XTNTS,
+		    sizeof(*xx), NULL);
+		CHECK(xx != NULL);
+		if (xx == NULL)
+			return;
+		if (k == 0)
+			xx->bsXA[1].bfPage = ADVFS_W32(16);
+		if (k == 1 || k == 2)
+			xx->bsXA[1].vdBlk = ADVFS_W32(0x7ffffff0U);
+		if (k == 2) {
+			xx->bsXA[1].bfPage = ADVFS_W32(15);
+			for (i = 2; i < 5; i++)
+				xx->bsXA[i].bfPage = ADVFS_W32(16);
+		}
+		if (k > 2) {
+			xx->xCnt = ADVFS_W16(2);
+			xx->bsXA[1].bfPage = ADVFS_W32(16);
+			xx->bsXA[1].vdBlk = ADVFS_W32(LONG + 32U);
+			for (i = 7; i < 4U + LONG_CELLS; i++)
+				memset(&pg.bsMCA[i], 0, sizeof(pg.bsMCA[i]));
+		}
+		if (k == 4)
+			pg.bsMCA[6].nextMCId.cell = 4;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(fsck("-y d.img") == 1);
+		CHECK(strstr(out, want[k]) != NULL);
+		if (strstr(out, want[k]) == NULL)
+			printf("%s instead of %s\n", out, want[k]);
+		if (k == 2)
+			CHECK(strstr(out, "tag 10: its pages 13-14 can have "
+			    "wrong contents\n") != NULL);
+		else
+			CHECK(k == 0 || strstr(out, "wrong contents") == NULL);
+		CHECK(fsck("--strict d.img") == 0);
+		CHECK(strstr(out, "is lost") == NULL);
+	}
+}
+
+/*
+ * One file has a map that can be cut, but two others have the same blocks, and
+ * these are more than there is space for.  Then nothing is written at all, so
+ * nothing may be told to be lost.
+ */
+static void
+test_cut_crowded(void)
+{
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t i, cnt;
+	int rc = 0;
+
+	printf("== a map to cut, but no space to separate other files\n");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	cnt = advfs_dom_vol(&dom, 1)->pgs - BLK - 100U;
+	CHECK(cnt > BLK + 100U);
+	for (i = 0; i < 3; i++)
+		rc |= add_file(&dom, i, 10U + i, S_IFREG | 0644U,
+		    (i < 2 ? (int64_t)cnt : 1) * ADVFS_PGSZ, "", true);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 3, false);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 100U, cnt, true);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	for (i = 0; i < 3; i++) {
+		xr = advfs_rec_find(&pg.bsMCA[i], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(i < 2 ? BLK + 100U :
+		    0x7ffffff0U);
+		if (i < 2)
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(cnt);
+	}
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp d.img good.img") == 0);
+	CHECK(fsck("-y d.img") == 4);
+	CHECK(strstr(out, "there is no space for a copy") != NULL);
+	CHECK(strstr(out, "tag 12 has blocks outside of the volume") != NULL);
+	CHECK(strstr(out, "is lost") == NULL);
+	if (strstr(out, "is lost") != NULL || strstr(out, "no space") == NULL)
+		printf("%s\n", out);
+	CHECK(sh("cmp d.img good.img") == 0);
 }
 
 /*
@@ -4000,6 +4132,8 @@ main(void)
 	test_cut();
 	test_cut_shared();
 	test_cut_damaged();
+	test_cut_lost();
+	test_cut_crowded();
 	test_cut_dir();
 
 	printf("== a volume of version 5\n");

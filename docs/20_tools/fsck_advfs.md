@@ -377,6 +377,23 @@ mcell](#a-broken-chain-of-extent-mcells) that an extent map does not need, and
 replacing a copy
 of the domain root that is that of another domain.
 
+Where `-y` has cut a damaged extent map of a regular file, it says at the end of
+the check what the file lacks, in pages of 8 KiB counted from 0:
+`tag <n>: what it had in pages <a>-<b> is lost, and they read as zeros`, or
+`tag <n>: its pages <a>-<b> can have wrong contents`, as the damaged entry also
+tells where the run of blocks in front of it ends.  Ranges of lost pages can be
+larger than the loss, as a part of them may have been a hole before.  After
+about 20 lines about lost pages of one file, further ranges are joined:
+`tag <n>: what it had in parts of the pages <a>-<b> is lost, and they read as
+zeros`.  After 20 lines about wrong contents of one file, one line says
+`tag <n>: pages in front of other lost ones can have wrong contents, too`.
+These lines are only there if the repairs are written: if `-y` ends with
+`this damage cannot be repaired.  Nothing was written`, it names no lost pages.
+The lines do not change the exit status: the volume can be `CLEAN: repaired`
+although a file has lost data.  Restore such files from a backup.  To keep what
+can still be read, save the files with [`-S`](#copying-files-out) before you use
+`-y`.
+
 `-y` is also needed to get back [a file that nothing leads
 to](#a-file-that-nothing-leads-to) (with one exception, told there), and to link
 [a broken chain of extent mcells](#a-broken-chain-of-extent-mcells).

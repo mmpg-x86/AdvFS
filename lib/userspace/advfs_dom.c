@@ -915,6 +915,7 @@ map_add_entry(advfs_dom_t *dom, advfs_map_t *map, const advfs_cell_ref_t *c,
 		uint64_t total = 0;
 		bool hole = *last_blk == ADVFS_XTNT_TERM ||
 		    *last_blk == ADVFS_PERM_HOLE_START;
+		bool bad = false;
 		advfs_run_t *r;
 
 		/* The entries behind a wrong block can still be good */
@@ -922,7 +923,7 @@ map_add_entry(advfs_dom_t *dom, advfs_map_t *map, const advfs_cell_ref_t *c,
 		    cnt > v->pgs - *last_blk)) {
 			(void)map_fail(map, ADVFS_MAP_RANGE,
 			    "has blocks outside of the volume");
-			hole = true;
+			hole = bad = true;
 		}
 		/* Entries with the same blocks could go on without an end */
 		for (i = 0; i < dom->nvol; i++)
@@ -948,6 +949,7 @@ map_add_entry(advfs_dom_t *dom, advfs_map_t *map, const advfs_cell_ref_t *c,
 		r->vd = map->last_cell.vd;
 		r->cell = map->last_cell;
 		r->idx = map->last_idx;
+		r->bad = bad;
 		if (!hole)
 			map->nblks += cnt;
 	}
