@@ -65,10 +65,28 @@ replay is replayed first, in memory.  See
 [When the volume is written](#when-the-volume-is-written).
 
 The index and size of each volume are stored in its volume attributes and in
-the volume table.  They are compared.  If they differ, the storage bitmap and
-the size of the device help to decide which is right.  `-p` and `-y` write it
-to both.  `-p` and `-y` also build a damaged entry of the volume table again,
-if its volume is given and belongs to the domain.
+the volume table.  The size is in up to three places: the attributes of the
+volume, the first entry of the volume table in its own superblock, and the
+table on volume 1.  The size that most places have counts, if at least one of
+them is not damaged.  It also has to fit to the device and to the storage
+bitmap, and it must not end before blocks that files use.  A size smaller than
+what an undamaged place on the volume itself says is never chosen.  If two
+such places differ, the one that fits better counts.  A size that is too large
+cuts nothing off.
+
+The size is in doubt if only one place has it, it is not that of the device,
+and another place has a different possible size.  The message is then
+`volume <n>: it is not sure that its size is <m> blocks`.  If no size can be
+chosen, it is `volume <n>: nothing tells its size, only that of its device,
+<m> blocks`.  In both cases `-p` does not guess.  It repairs nothing and exits
+with 4, also at boot.  It only writes a journal that it has to replay.  A
+person has to decide.  Look with `-n`, copy the files out with `-S <dir>`, and
+then run `-y`, which uses the size in the message.
+
+`-p` and `-y` write the index and size into the attributes and the table.  If
+they restore a damaged superblock of a volume other than 1, they also write
+them into its own entry.  They also build a damaged entry of the volume table
+again, if its volume is given and belongs to the domain.
 
 Pages of the journal that are not those of a journal are an error:
 `<n> of <m> pages of the journal are damaged`.  `: the last changes can be

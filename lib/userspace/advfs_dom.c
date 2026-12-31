@@ -1398,18 +1398,279 @@ size_score(const advfs_volume_t *v, uint32_t cnt, uint32_t sbm)
 	    (sbm > 0 && (cnt - 1U) / ADVFS_SBM_BITS == sbm - 1U ? 1U : 0U);
 }
 
+/* What the volume table in a superblock says about volume vd: its size, or 0.
+ * Without the magic number it still can. */
+static uint32_t
+member_size(const uint8_t *sb, uint32_t at, uint32_t vd)
+{
+	const size_t off = ADVFS_VOL_MEMBER_TBL_OFF + at * sizeof(
+	    advfs_vol_member_t);
+	advfs_vol_member_t vm;
+
+	if (off + sizeof(vm) > MSFS_MAGIC_OFFSET)
+		return 0;		/* the table ends there */
+	memcpy(&vm, sb + off, sizeof(vm));
+	return advfs_vol_member_validate(&vm, 0) == ADVFS_E_OK &&
+	    ADVFS_R32(vm.vdIndex) == vd ? ADVFS_R32(vm.vdBlkCnt) : 0;
+}
+
+/* A size of a volume.  Not sure: the place has it, but is damaged. */
+struct size {
+	uint32_t	 cnt;		/* 0: none */
+	bool		 sure;
+};
+
+/*
+ * Choose one of the sizes that the volume has in different places.  The one
+ * that most of them have counts, but one of these has to be sure: damaged
+ * places can have the same wrong size.  Then it has to make sense.  Too large
+ * does no harm, too small cuts off files.
+ *
+ * With min, files have blocks up to there.  Two places that are not sure count
+ * too then.  0: there is no such size.
+ */
+static uint32_t
+size_choose(const advfs_volume_t *v, const struct size *s, uint32_t n,
+    uint32_t sbm, uint32_t min)
+{
+	uint32_t i, k, votes, score, best = 0, res = 0;
+	bool sure;
+
+	for (i = 0; i < n; i++) {
+		/* The page that says it would be behind the end */
+		if (s[i].cnt <= MSFS_RESERVED_BLKS || s[i].cnt < min)
+			continue;
+		for (k = 0, votes = 0, sure = false; k < n; k++) {
+			if (s[k].cnt == s[i].cnt) {
+				votes++;
+				sure |= s[k].sure;
+			}
+		}
+		if (!sure && (min == 0 || votes < 2U))
+			continue;
+		score = votes * 4U + size_score(v, s[i].cnt, sbm);
+		if (score > best || (score == best && s[i].cnt > res)) {
+			best = score;
+			res = s[i].cnt;
+		}
+	}
+	return res;
+}
+
+/*
+ * The least size to use.  First what an undamaged place on the volume itself
+ * has, or else the size of the device.  Then any larger one that fits to the
+ * device and to the storage bitmap, also from a damaged place.  No other place
+ * can prove that this is too large, and files could have blocks up to there.
+ */
+static uint32_t
+size_least(const advfs_volume_t *v, const struct size s[3], uint32_t sbm)
+{
+	uint32_t i, score, best = 0, res = v->dev_pgs;
+
+	for (i = 0; i < 2U; i++) {
+		if (!s[i].sure || s[i].cnt <= MSFS_RESERVED_BLKS)
+			continue;
+		score = 1U + size_score(v, s[i].cnt, sbm);
+		if (score > best || (score == best && s[i].cnt > res)) {
+			best = score;
+			res = s[i].cnt;
+		}
+	}
+	for (i = 0; i < 3U; i++) {
+		if (s[i].cnt > res && size_score(v, s[i].cnt, sbm) == 3U)
+			res = s[i].cnt;
+	}
+	return res;
+}
+
+/* cnt, or 0 if no place has this size */
+static uint32_t
+size_told(const struct size s[3], uint32_t cnt)
+{
+	uint32_t i;
+
+	for (i = 0; i < 3U; i++) {
+		if (s[i].cnt == cnt)
+			return cnt;
+	}
+	return 0;
+}
+
+/* For files_end() */
+struct fend {
+	advfs_dom_t		*dom;
+	const advfs_volume_t	*v;
+	advfs_sbm_page_t	 sbm;
+	uint32_t		 page;	/* of the bitmap, that sbm has */
+	bool			 ok;	/* it could be read */
+	bool			 all;	/* the bitmap does not matter */
+	uint32_t		 end;
+};
+
+/* Whether the storage bitmap has the block as in use */
+static bool
+blk_used(struct fend *e, uint32_t blk)
+{
+	const uint32_t page = blk / ADVFS_SBM_BITS;
+	const uint32_t bit = blk % ADVFS_SBM_BITS;
+
+	if (page != e->page) {
+		e->page = page;
+		e->ok = advfs_rsv_read(e->dom, e->v->vd, ADVFS_RSV_SBM, page,
+		    &e->sbm) == ADVFS_E_OK;
+	}
+	return e->ok && (ADVFS_R32(e->sbm.map[bit / 32U]) >>
+	    (bit % 32U) & 1U) != 0;
+}
+
+/* The page that the extents of an mcell in a chain start with, 0: not known */
+static uint32_t
+chain_page(const struct fend *e, enum advfs_rsv file, uint32_t vd,
+    const advfs_mcell_id_t *id)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	const advfs_bmt_page_t *pg = (const void *)buf;
+	const advfs_xtra_xt_t *xx;
+
+	if ((id->page == 0 && id->cell == 0) || id->cell >= ADVFS_BSPG_CELLS)
+		return 0;
+	/* As in advfs_map_load() */
+	if (vd == 0 || file == ADVFS_RSV_RBMT)
+		vd = e->v->vd;
+	if (advfs_rsv_read(e->dom, vd, file, id->page, buf) != ADVFS_E_OK ||
+	    advfs_bmt_page_validate(pg) != ADVFS_E_OK)
+		return 0;
+	xx = advfs_rec_find(&pg->bsMCA[id->cell], ADVFS_BSR_XTRA_XTNTS,
+	    offsetof(advfs_xtra_xt_t, bsXA) + sizeof(advfs_extent_t), NULL);
+	return xx == NULL || xx->xCnt == 0 ? 0 : ADVFS_R32(xx->bsXA[0].bfPage);
+}
+
+/* next: the page behind the last extent, 0: not known */
+static void
+extents_end(struct fend *e, const advfs_extent_t *x, uint32_t n, uint32_t next)
+{
+	uint32_t i, blk, page, end, cnt, last;
+
+	for (i = 0; i < n; i++) {
+		blk = ADVFS_R32(x[i].vdBlk);
+		page = ADVFS_R32(x[i].bfPage);
+		if (blk >= e->v->dev_pgs)
+			continue;	/* a hole, or damaged */
+		end = i + 1U < n ? ADVFS_R32(x[i + 1U].bfPage) : next;
+		cnt = end > page ? end - page : 1U;
+		if (cnt > e->v->dev_pgs - blk)
+			cnt = e->v->dev_pgs - blk;
+		last = blk + cnt - 1U;
+		if (last >= e->end && (e->all || (blk_used(e, blk) &&
+		    blk_used(e, last))))
+			e->end = last + 1U;
+	}
+}
+
+/*
+ * The end of the blocks that files have on a volume.  All extents in its BMT
+ * are for this volume.  A damaged one can be wrong, so only those count that
+ * the storage bitmap has as in use, or with all any of them.
+ */
+static uint32_t
+files_end(advfs_dom_t *dom, advfs_volume_t *v, bool all)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	const advfs_bmt_page_t *pg = (const void *)buf;
+	const enum advfs_rsv file[3] = { ADVFS_RSV_SBM, ADVFS_RSV_RBMT,
+	    ADVFS_RSV_BMT };
+	const advfs_extent_rec_t *xr;
+	const advfs_xtra_xt_t *xx;
+	const advfs_mcell_t *mc;
+	struct fend e = { .dom = dom, .v = v, .page = UINT32_MAX,
+	    .all = all };
+	uint32_t f, page, i, n, len, room, pgs;
+
+	/* What was loaded is replaced: advfs_dom_load() comes later.  A map can
+	 * go on in the BMT of another volume. */
+	for (i = 0; i < dom->nvol; i++) {
+		advfs_volume_t *o = &dom->vol[i];
+
+		pgs = o->pgs;
+		o->pgs = o->dev_pgs;
+		for (f = 0; f < 3U; f++) {
+			advfs_cell_ref_t c = { o->vd, 0, file[f] };
+
+			(void)advfs_map_load(dom, ADVFS_RSV_RBMT, &c, 0,
+			    &o->rsv[file[f]]);
+		}
+		o->pgs = pgs;
+	}
+	pgs = v->pgs;
+	v->pgs = v->dev_pgs;
+	for (f = 0; f < 3U; f++) {
+		const advfs_map_t *map = &v->rsv[file[f]];
+
+		/* A damaged map can have more pages than the device */
+		if (map->err != ADVFS_MAP_OK || map->npages > v->dev_pgs ||
+		    file[f] == ADVFS_RSV_SBM)
+			continue;
+		for (page = 0; page < map->npages; page++) {
+			if (advfs_rsv_read(dom, v->vd, file[f], page, buf) !=
+			    ADVFS_E_OK || advfs_bmt_page_validate(pg) !=
+			    ADVFS_E_OK)
+				continue;
+			for (i = 0; i < ADVFS_BSPG_CELLS; i++) {
+				mc = &pg->bsMCA[i];
+				if (mc->tag.num == 0)
+					continue;
+				xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS,
+				    sizeof(*xr), NULL);
+				n = xr == NULL ? 0 :
+				    ADVFS_R16(xr->firstXtnt.xCnt);
+				if (n > 0 && n <= ADVFS_BMT_XTNTS)
+					extents_end(&e, xr->firstXtnt.bsXA, n,
+					    chain_page(&e, file[f], ADVFS_R32(
+					    xr->chainVdIndex),
+					    &xr->chainMCId));
+				xx = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+				    offsetof(advfs_xtra_xt_t, bsXA), &len);
+				if (xx == NULL)
+					continue;
+				room = (len - (uint32_t)offsetof(
+				    advfs_xtra_xt_t, bsXA)) /
+				    (uint32_t)sizeof(advfs_extent_t);
+				n = ADVFS_R16(xx->xCnt);
+				if (n <= ADVFS_BMT_XTRA_XTNTS && n <= room)
+					extents_end(&e, xx->bsXA, n,
+					    chain_page(&e, file[f], ADVFS_R16(
+					    mc->nextVdIndex), &mc->nextMCId));
+			}
+		}
+	}
+	v->pgs = pgs;
+	return e.end;
+}
+
 /*
  * Volume index and size.  The volume attributes tell both, and so does the
  * first entry of the volume table on the same volume: an added volume has
- * only its own there.  The tag of the mcell with the attributes is the
- * negative index.  If they differ, one of them is damaged; the checker writes
- * what is chosen here into all of them.
+ * only its own there.  The table on volume 1, first if it is known, has the
+ * size of all.  The tag of the mcell with the attributes is the negative index.
+ * If they differ, one of them is damaged; the checker writes what is chosen
+ * here into all of them.
+ *
+ * A place where something else is wrong still helps to choose the size.  A
+ * repair can bring it up, and then it should not be another one.
+ *
+ * A size that ends before the blocks of files is wrong.  Then another place, or
+ * only the device, tells.  If less than two undamaged places agree and another
+ * one has a different size, a single extent is enough for that, also one that
+ * the storage bitmap does not have.
+ * dom is NULL as long as the index of all volumes is not known.
  *
  * A volume that does not tell gets the index of its place in the command line
  * and the size of its device.
  */
 static void
-vol_identify(advfs_volume_t *v, uint32_t i)
+vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
+    const uint8_t *first)
 {
 	uint8_t buf[ADVFS_PGSZ], sb[ADVFS_PGSZ];
 	const advfs_bmt_page_t *pg = (const void *)buf;
@@ -1417,26 +1678,29 @@ vol_identify(advfs_volume_t *v, uint32_t i)
 	const advfs_vol_attr_t *va;
 	advfs_domain_root_t dr;
 	advfs_vol_member_t vm;
-	uint32_t avd = 0, mvd = 0, tvd, acnt = 0, mcnt = 0, sbm, as, ms;
+	struct size s[3] = { { 0, false }, { 0, false }, { 0, false } };
+	uint32_t avd = 0, mvd = 0, tvd, sbm, cnt, end = 0, votes, sure;
+	bool other;
 
 	v->vd = i + 1U;
-	v->vd_blk_cnt = 0;
 	v->pgs = v->dev_pgs;
 	if (vol_read(v, MSFS_RESERVED_BLKS, buf) != ADVFS_E_OK)
 		memset(buf, 0, sizeof(buf));	/* the table can still tell */
 	va = advfs_rec_find(mc, ADVFS_BSR_VD_ATTR, sizeof(*va), NULL);
-	if (va != NULL && advfs_vol_attr_validate(va, 0) == ADVFS_E_OK) {
-		avd = ADVFS_R16(va->vdIndex);
-		acnt = ADVFS_R32(va->vdBlkCnt);
+	if (va != NULL) {
+		s[0].cnt = ADVFS_R32(va->vdBlkCnt);
+		s[0].sure = advfs_vol_attr_validate(va, 0) == ADVFS_E_OK;
+		if (s[0].sure)
+			avd = ADVFS_R16(va->vdIndex);
 	}
 	if (vol_read(v, MSFS_FAKE_SB_BLK, sb) == ADVFS_E_OK) {
 		memcpy(&vm, sb + ADVFS_VOL_MEMBER_TBL_OFF, sizeof(vm));
 		memcpy(&dr, sb, sizeof(dr));
 		if (ADVFS_R32(dr.magic) == MSFS_MAGIC &&
-		    advfs_vol_member_validate(&vm, 0) == ADVFS_E_OK) {
+		    advfs_vol_member_validate(&vm, 0) == ADVFS_E_OK)
 			mvd = ADVFS_R32(vm.vdIndex);
-			mcnt = ADVFS_R32(vm.vdBlkCnt);
-		}
+	} else {
+		memset(sb, 0, sizeof(sb));
 	}
 	tvd = 0U - ADVFS_R32(mc->tag.num);
 
@@ -1446,22 +1710,64 @@ vol_identify(advfs_volume_t *v, uint32_t i)
 		v->vd = avd;
 
 	/* The entry can be that of another volume */
-	if (mvd != v->vd)
-		mcnt = 0;
-	/* This page would be behind the end */
-	if (acnt <= MSFS_RESERVED_BLKS)
-		acnt = 0;
-	if (mcnt <= MSFS_RESERVED_BLKS)
-		mcnt = 0;
+	s[1].cnt = member_size(sb, 0, v->vd);
+	s[1].sure = mvd != 0;
+	if (first != NULL && v->vd != 1 && v->vd <= ADVFS_MAX_VDI)
+		s[2].cnt = member_size(first, v->vd - 1U, v->vd);
+	s[2].sure = true;
 	sbm = sbm_pages(pg);
-	if (acnt == 0 || mcnt == 0) {
-		v->vd_blk_cnt = acnt != 0 ? acnt : mcnt;
-	} else {
-		as = size_score(v, acnt, sbm);
-		ms = size_score(v, mcnt, sbm);
-		/* Too large does no harm, too small cuts off files */
-		v->vd_blk_cnt = as > ms || (as == ms && acnt > mcnt) ? acnt :
-		    mcnt;
+	v->vd_blk_cnt = size_choose(v, s, 3, sbm, 0);
+	for (i = 0, sure = 0; i < 3U; i++)
+		sure += s[i].cnt == v->vd_blk_cnt && s[i].sure;
+	if (dom != NULL && v->vd_blk_cnt != 0 && v->vd_blk_cnt < v->dev_pgs &&
+	    sure < (v->vd == 1 ? 2U : 3U)) {
+		end = files_end(dom, v, false);
+		cnt = end > v->vd_blk_cnt ? size_choose(v, s, 3, sbm, end) :
+		    v->vd_blk_cnt;
+		/* Two undamaged places that agree are better than a size of
+		 * the device that the storage bitmap is too short for */
+		if (cnt != 0 || sure < 2U || sbm == 0 ||
+		    v->dev_pgs <= (uint64_t)sbm * ADVFS_SBM_BITS)
+			v->vd_blk_cnt = cnt;
+	}
+	/* Whatever else is damaged, a repair must not cut off more than this */
+	cnt = size_least(v, s, sbm);
+	/* If the choice does not fit to the device and to the bitmap, but this
+	 * does, it is better.  All files have to end before it, or at least
+	 * before the end of the device. */
+	if (dom != NULL && v->vd_blk_cnt != 0 &&
+	    size_score(v, v->vd_blk_cnt, sbm) != 3U &&
+	    size_score(v, cnt, sbm) == 3U) {
+		end = files_end(dom, v, false);
+		if (end > cnt && size_score(v, v->dev_pgs, sbm) == 3U)
+			cnt = v->dev_pgs;
+		if (end <= cnt)
+			v->vd_blk_cnt = size_told(s, cnt);
+	}
+	if (v->vd_blk_cnt != 0 && v->vd_blk_cnt < cnt)
+		v->vd_blk_cnt = end > cnt ? 0 : size_told(s, cnt);
+	/* Two places, or one and the device, are sure enough.  A size that
+	 * neither the device nor the bitmap is made for is no other choice. */
+	v->size_doubt = false;
+	other = false;
+	for (i = 0, votes = 0, sure = 0; i < 3U; i++) {
+		votes += s[i].cnt == v->vd_blk_cnt;
+		sure += s[i].cnt == v->vd_blk_cnt && s[i].sure;
+		other |= s[i].cnt > MSFS_RESERVED_BLKS &&
+		    s[i].cnt != v->vd_blk_cnt;
+		v->size_doubt |= s[i].cnt > MSFS_RESERVED_BLKS &&
+		    s[i].cnt != v->vd_blk_cnt &&
+		    (sbm == 0 || size_score(v, s[i].cnt, sbm) != 0);
+	}
+	if (v->vd_blk_cnt == 0 || votes > 1U || v->vd_blk_cnt == v->dev_pgs)
+		v->size_doubt = false;
+	/* If a place has another one, and less than two undamaged ones agree,
+	 * the bitmap can be wrong, too.  The device cuts off nothing. */
+	if (dom != NULL && v->vd_blk_cnt != 0 && other && sure < 2U &&
+	    v->vd_blk_cnt < v->dev_pgs &&
+	    files_end(dom, v, true) > v->vd_blk_cnt) {
+		v->vd_blk_cnt = 0;
+		v->size_doubt = false;
 	}
 	if (v->vd_blk_cnt != 0 && v->vd_blk_cnt < v->dev_pgs)
 		v->pgs = v->vd_blk_cnt;
@@ -1470,15 +1776,24 @@ vol_identify(advfs_volume_t *v, uint32_t i)
 int
 advfs_dom_identify(advfs_dom_t *dom)
 {
+	uint8_t sb[ADVFS_PGSZ];
+	const uint8_t *first = NULL;
 	uint32_t i, j;
 
 	for (i = 0; i < dom->nvol; i++) {
-		vol_identify(&dom->vol[i], i);
+		vol_identify(NULL, &dom->vol[i], i, NULL);
 		for (j = 0; j < i; j++) {
 			if (dom->vol[j].vd == dom->vol[i].vd)
 				return ADVFS_E_CORRUPT;
 		}
 	}
+	for (i = 0; i < dom->nvol && first == NULL; i++) {
+		if (dom->vol[i].vd == 1 && vol_read(&dom->vol[i],
+		    MSFS_FAKE_SB_BLK, sb) == ADVFS_E_OK)
+			first = sb;
+	}
+	for (i = 0; i < dom->nvol; i++)
+		vol_identify(dom, &dom->vol[i], i, first);
 	return ADVFS_E_OK;
 }
 
@@ -1594,7 +1909,7 @@ advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 		}
 		if (dom->tru64)
 			continue;
-		vol_identify(&dom->vol[i], i);
+		vol_identify(NULL, &dom->vol[i], i, NULL);
 		for (j = 0; j < i; j++) {
 			if (dom->vol[j].vd == dom->vol[i].vd) {
 				fprintf(stderr, "%s and %s are both volume "
@@ -1605,8 +1920,10 @@ advfs_dom_open(advfs_dom_t *dom, char *const paths[], int npaths, int flags)
 			}
 		}
 	}
-	if (!dom->tru64)
+	if (!dom->tru64) {
+		(void)advfs_dom_identify(dom);	/* they do not have the same */
 		advfs_dom_load(dom);
+	}
 	return ADVFS_E_OK;
 }
 
