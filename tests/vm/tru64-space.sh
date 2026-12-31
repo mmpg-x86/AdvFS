@@ -794,6 +794,7 @@ class Names:
         self.count = 0
         self.gone = {}                      # what was removed
         self.open = []                      # and is still open
+        self.moved = set()                  # every path that a rename has changed
         os.umask(0)
 
     def name(self, rnd):
@@ -805,9 +806,11 @@ class Names:
 
     def op(self, rnd, kind=None):
         kinds = ['file', 'file', 'file', 'empty', 'dir', 'symlink', 'long symlink', 'link', 'node']
-        kind = kind or rnd.choice(kinds + ['remove'] * (4 if len(self.all) < self.many else 14))
+        kind = kind or rnd.choice(kinds + ['rename'] * 4 + ['remove'] * (4 if len(self.all) < self.many else 14))
         if kind == 'remove':
             return self.remove(rnd)
+        if kind == 'rename':
+            return self.rename(rnd)
         d = rnd.choice(self.dirs)
         path = os.path.join(d, self.name(rnd))
         me = rnd.choice(((0, 0), (0, 0), (1000, 100), (70000, 15), (5000000, 170)))
@@ -909,6 +912,61 @@ class Names:
         self.gone[path] = self.all.pop(path)
         if len(self.open) > 5 or rnd.random() < 0.02:
             self.close(rnd)
+
+    def rename(self, rnd):
+        if len(self.all) < 3:
+            return
+        a, flag = rnd.choice(sorted(self.all)), rnd.choice((0, 0, 0, 0, 1, 2))     # NOREPLACE, EXCHANGE
+        b = os.path.join(rnd.choice(self.dirs), self.name(rnd))
+        if flag == 2 or rnd.random() < 0.4:
+            b = rnd.choice(sorted(self.all))
+        if a == b:
+            return
+        x, y = self.all[a], self.all.get(b)
+        is_dir = [w and stat.S_ISDIR(w['mode']) for w in (x, y)]
+        want = 0
+        if y and flag == 1:
+            want = errno.EEXIST
+        elif b.startswith(a + '/'):
+            want = errno.EINVAL
+        elif a.startswith(b + '/'):
+            want = errno.EINVAL if flag == 2 else errno.ENOTEMPTY
+        elif y and not flag and x is not y:
+            if is_dir[1] and not is_dir[0]:
+                want = errno.EISDIR
+            elif is_dir[0] and not is_dir[1]:
+                want = errno.ENOTDIR
+            elif is_dir[1] and any(os.path.dirname(p) == b for p in self.all):
+                want = errno.ENOTEMPTY
+        libc = ctypes.CDLL(None, use_errno=True)
+        got = ctypes.get_errno() if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), flag) else 0
+        if got != want:
+            if got == errno.ENOSPC:
+                raise OSError(got, 'rename')
+            fail('rename %d of %r to %r: %s, not %s' % (flag, a[-60:], b[-60:], os.strerror(got), os.strerror(want)))
+            return
+        if want or (x is y and not flag):
+            return                          # two names of a file stay as they are
+        if y and not flag:
+            y['links'] -= 1
+            del self.all[b]
+            if is_dir[1]:
+                self.dirs.remove(b)
+        for path, n in (a, is_dir[1] - is_dir[0] if flag == 2 else -bool(is_dir[0])), \
+                (b, (is_dir[0] - is_dir[1] if flag == 2 else bool(is_dir[0]) - bool(is_dir[1]))):
+            d = self.all.get(os.path.dirname(path))
+            if d:
+                d['links'] += n
+        def new(path):
+            for old, to in ((a, b), (b, a)) if flag == 2 else ((a, b),):
+                if path == old or path.startswith(old + '/'):
+                    self.moved |= {path, to + path[len(old):]}
+                    return to + path[len(old):]
+            return path
+        self.all = {new(p): w for p, w in self.all.items()}
+        self.dirs = [new(p) for p in self.dirs]
+        if flag != 2:
+            self.gone[a] = x
 
     def close(self, rnd=None):
         """Files without a name are files as before"""
@@ -1508,9 +1566,22 @@ def crashes(rnd, name, old, opts, count, seconds, tight):
     print('%s%s: %d crashes in %d writes, %d records, %d writes to the RBMT' %
           (name, ', nearly full' if tight else '', done, len(log), len(fua), len(rbmt)), flush=True)
 
+def tree():
+    """All names with their file and its links"""
+    out = {}
+    for d, dirs, names in os.walk(M):
+        if '.tags' in dirs:
+            dirs.remove('.tags')
+        for x in dirs + names:
+            path = os.path.join(d, x)
+            if not path.startswith(M + '/large-'):
+                st = os.lstat(path)
+                out[path] = st.st_ino, stat.S_IFMT(st.st_mode), st.st_nlink
+    return out
+
 def name_crashes(rnd, name, old, opts, count, seconds):
     """As crashes(), with new names. Those that were synced are there, and of the
-    others all or nothing."""
+    others all or nothing: the names are those after one of the changes."""
     put(old)
     size = len(old) // 512
     if run('dmsetup', 'create', 'lw', '--table', '0 %d log-writes %s %s' % (size, VDA, VDB)).returncode:
@@ -1519,13 +1590,14 @@ def name_crashes(rnd, name, old, opts, count, seconds):
         return
     n = Names(dirs_of(name))
     n.start()
-    marks = []
+    marks, states = [], [tree()]
     for i in range(count):
         run('sync')
         run('dmsetup', 'message', 'lw', '0', 'mark', 'm%d' % i)
-        marks.append((list(n.all), set(n.gone)))
+        marks.append((list(n.all), set(n.gone), len(states) - 1))
         for k in range(300 if i == count // 2 else rnd.randrange(1, 40)):
             n.op(rnd)
+            states.append(tree())
             if not rnd.randrange(10):
                 fd = os.open(rnd.choice(n.dirs), os.O_RDONLY)
                 os.fsync(fd)
@@ -1572,14 +1644,19 @@ def name_crashes(rnd, name, old, opts, count, seconds):
                 continue
             k = max(i for i in range(count) if at[i] < pos)
             ever = {**n.gone, **n.all}
-            n.check(what, [p for p in marks[k][0] if p in n.all])
-            for path in marks[k][1]:
+            now = tree()
+            some = states[marks[k][2]:marks[k + 1][2] + 1 if k + 1 < count else None]
+            if now not in some:
+                best = min((set(now.items()) ^ set(x.items()) for x in some), key=len)
+                fail('%s: names as after none of the %d changes: %s' % (what, len(some), sorted(best)[:6]))
+            n.check(what, [p for p in marks[k][0] if p in n.all and p not in n.moved])
+            for path in marks[k][1] - n.moved:
                 if os.path.lexists(path):
                     fail('%s: %r is still there' % (what, path[-80:]))
             for d in n.dirs + [p for p, w in n.gone.items() if stat.S_ISDIR(w['mode'])]:
                 for x in os.listdir(d) if os.path.isdir(d) else ():
                     path = os.path.join(d, x)
-                    if path in n.before or path.startswith(M + '/large-'):
+                    if path in n.before or path in n.moved or path.startswith(M + '/large-'):
                         continue
                     st, w = os.lstat(path), ever.get(path)
                     if not w or st.st_ino != w['ino'] or stat.S_IFMT(st.st_mode) != stat.S_IFMT(w['mode']):
