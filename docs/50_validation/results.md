@@ -332,6 +332,36 @@ volume. In one directory four programs made 8,800 names. The crash part cuts the
 power at points of a recorded run. The images are checked by `check.py`, by HP's
 `fixfdmn` and by HP's recovery code.
 
+### Old data after a crash, 2026-12-31
+
+`tru64-crash.sh` failed once in about 15 runs, on mainline: on a nearly full
+volume, a file had the old contents of a freed block after a crash.
+
+The cause was in the code on main, for volumes mounted with `tru64_write`. It
+needs these steps:
+
+1. A file with a hole at its end is stored.
+2. It gets shorter by only that hole. No block is freed, so there was no
+   transaction, and the volume kept the larger size.
+3. A write behind the new end gets a new block. It counted as behind the end,
+   so it was not cleared.
+4. Another file is synced. The log then has the new block, but neither the new
+   size nor the data.
+5. The power fails. The file has its larger size again, and shows what was in
+   the block before, which can be from another file.
+
+Now new blocks are also cleared up to the size that is on the volume
+([rule](../40_design/tru64_write_steps.md#a-write)).
+
+| Test of these steps | Before | After |
+|---|---|---|
+| Tru64 volumes, `hole_cut` in `tru64-space.sh` | 28 of 40 show old data | 40 of 40 good |
+| The project's own layout, `crash-hole.sh` | 20 of 20 good | 20 of 20 good |
+
+The own layout stores the size and the blocks in one transaction, so it did not
+have this mistake. The crash tests now keep the volume and the recorded writes
+of the first crash that fails.
+
 ### xfstests on the Tru64 layout, 2026-12-31
 
 The first run of the xfstests group quick (652 tests) with
