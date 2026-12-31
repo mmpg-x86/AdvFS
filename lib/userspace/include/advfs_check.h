@@ -45,6 +45,7 @@ typedef struct advfs_check_res {
 	bool		fatal;		/* the domain cannot be read */
 	bool		nomem;		/* ... for lack of memory */
 	bool		missing_vol;	/* or one too many */
+	bool		no_super;	/* or one that nobody can tell */
 	bool		 shared;	/* blocks had several owners */
 	bool		unstable;	/* repairs did not come to an end */
 	/* What there is */

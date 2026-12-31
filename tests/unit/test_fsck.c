@@ -1341,6 +1341,24 @@ test_second_super(void)
 			    0);
 		else
 			CHECK(fsck("s1.img s2.img") == 0);
+		/* With a damaged root on volume 1 as well: its version, or the
+		 * block of the RBMT */
+		for (k = 0; k < 2U; k++) {
+			CHECK(sh("cp g1.img s1.img && cp g2.img s2.img") == 0);
+			snprintf(cmd, sizeof(cmd), "printf '\\377\\377' | dd "
+			    "of=s1.img bs=1 seek=%u conv=notrunc && "
+			    "cp s1.img h1.img", (unsigned)MSFS_FAKE_SB_BLK *
+			    ADVFS_PGSZ + (k == 0 ? 4U : 32U));
+			CHECK(sh(cmd) == 0);
+			rc = t[i].check == 8 ? 8 : 4;
+			CHECK(fsck("-n s1.img s2.img") == rc);
+			CHECK((strstr(out, lost) != NULL) == (t[i].say == lost));
+			CHECK((strstr(out, "is destroyed, see above") !=
+			    NULL) == (t[i].say == lost));
+			CHECK(fsck("-p s1.img s2.img") == rc);
+			CHECK(sh("cmp s1.img h1.img && cmp s2.img g2.img") ==
+			    0);
+		}
 		CHECK(sh("cp g1.img s1.img && cp g2.img s2.img") == 0);
 		CHECK(fsck("-y s1.img s2.img") == t[i].all);
 		if (t[i].all != 1) {
