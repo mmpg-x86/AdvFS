@@ -1765,10 +1765,14 @@ check_super(struct ck *ck)
 			ck->incomplete = true;
 			continue;
 		}
-		cnt = advfs_dom_vol(ck->dom, i + 1U)->vd_blk_cnt;
-		if (cnt != 0 && ADVFS_R32(vm.vdBlkCnt) != cnt &&
-		    prob(ck, SAFE, "volume %u has %u blocks, but %u in the "
-		    "volume table", i + 1U, cnt, ADVFS_R32(vm.vdBlkCnt))) {
+		w = advfs_dom_vol(ck->dom, i + 1U);
+		cnt = w->vd_blk_cnt != 0 ? w->vd_blk_cnt : w->pgs;
+		/* A size that was not used must not count in the next round,
+		 * when other repairs have made this entry a good one */
+		if (ADVFS_R32(vm.vdBlkCnt) != cnt &&
+		    prob(ck, w->vd_blk_cnt != 0 ? SAFE : RISK, "volume %u has "
+		    "%u blocks, but %u in the volume table", i + 1U, cnt,
+		    ADVFS_R32(vm.vdBlkCnt))) {
 			vm.vdBlkCnt = ADVFS_W32(cnt);
 			memcpy(buf + ADVFS_VOL_MEMBER_TBL_OFF + i * sizeof(vm),
 			    &vm, sizeof(vm));
@@ -3469,25 +3473,31 @@ chain_shared(struct ck *ck, const advfs_cell_ref_t *c)
 /*
  * Whether another mcell has a block of those in c, which has a damaged header,
  * or the volume itself uses it.  *same: the other one has a damaged header as
- * well, so either of them can be right.
+ * well, so either of them can be right.  *behind: these blocks are only on the
+ * volume if it is larger than one of its sizes says.
  */
 static bool
-map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same)
+map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 {
 	const struct volst *s = vol_st(ck, c->vd);
 	const struct raw *r, *o;
+	const uint32_t least = advfs_dom_vol(ck->dom, c->vd)->least;
 	uint32_t i, k, b;
 
-	*same = false;
+	*same = *behind = false;
 	for (i = 0; i < ck->nraw; i++) {
 		r = &ck->raw[i];
 		if (!cell_in(&r->ref, c, 1))
 			continue;
 		for (b = r->blk; b - r->blk < r->cnt; b++) {
-			if (bit_get(s->own, b) || bit_get(s->rsv, b)) {
+			if (!bit_get(s->own, b) && !bit_get(s->rsv, b))
+				continue;
+			*behind = least != 0 && b >= least;
+			if (!*behind) {
 				*same = false;
 				return true;
 			}
+			break;
 		}
 		for (k = 0; k < ck->nraw && !*same; k++) {
 			o = &ck->raw[k];
@@ -3496,7 +3506,7 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same)
 			    r->blk < o->blk + o->cnt;
 		}
 	}
-	return *same;
+	return *same || *behind;
 }
 
 /*
@@ -3575,7 +3585,7 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 	advfs_mcell_rec_t map;
 	advfs_extent_rec_t xr;
 	advfs_file_t g;
-	bool sure = false, same, unsure;
+	bool sure = false, same, behind, unsure;
 	uint32_t n;
 	int rc;
 
@@ -3595,7 +3605,14 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		    "files have its blocks", num);
 		return true;
 	}
-	if (map_shared(ck, &f->cell, &same)) {
+	if (map_shared(ck, &f->cell, &same, &behind)) {
+		if (behind) {
+			(void)prob(ck, NOFIX, "tag %u: the record with its "
+			    "extent map has a damaged header, and something "
+			    "else has some of its blocks, but these can be "
+			    "behind the end of the volume", num);
+			return true;
+		}
 		if (!same)
 			return false;
 		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
