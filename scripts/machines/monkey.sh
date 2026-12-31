@@ -42,7 +42,7 @@ ours() { # is this the time of the monkey, for so many seconds more?
 	[ "${ALWAYS:-0}" = 0 ] || return 0
 	h=$((10#$(date +%H)))
 	[ $((h / 2 % 2)) = 0 ] || return 1
-	end=$(date -d "$(date +%F) $((h / 2 * 2)):00 + 2 hours" +%s)
+	end=$(date -d "$(date +%F) $((h / 2 * 2)):00 2 hours" +%s)
 	[ $((end - $(date +%s))) -ge "$1" ]
 }
 
