@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Images in the Tru64 layout, what fsck_advfs -S and advfs-migrate copy out of
-# them, what advfsdb metadump does, and what mkfs_advfs -T makes.  All are built
-# with the sanitizers here.
+# Images in the Tru64 layout, what fsck_advfs says about them, what it and
+# advfs-migrate copy out of them, what advfsdb metadump does, and what
+# mkfs_advfs -T makes.  All are built with the sanitizers here.
 CC      ?= cc
 CFLAGS   = -std=c99 -Wall -Wextra -Werror -O1 -g \
            -fsanitize=address,undefined -fno-sanitize-recover=undefined \
@@ -40,6 +40,7 @@ $(IMAGES)/done: mktru64.py tru64fs.py
 	touch $@
 
 check: all
+	python3 test-check.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
 	TMPDIR="$(SALVAGE_TMPDIR)" python3 test-salvage.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
 	python3 test-migrate.py ./migrate_san $(IMAGES) $(SEED) $(RUNS)
 	python3 test-metadump.py ./advfsdb_san ./fsck_san $(IMAGES) $(SEED) \

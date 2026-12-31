@@ -714,7 +714,9 @@ file_open(const struct log *log, const advfs_map_t *dir, uint32_t set,
 	int rc;
 
 	advfs_map_free(map);
-	rc = advfs_t64_tag(log->t, dir, num, &tag, &c);
+	/* The changes before can have added pages, so this asks each time */
+	rc = advfs_t64_tag(log->t, dir, advfs_t64_tag_limit(log->t, dir), num,
+	    &tag, &c);
 	if (rc == ADVFS_E_OK && seq != 0 && seq != tag.seq)
 		rc = ADVFS_E_NOENT;
 	if (rc == ADVFS_E_OK)
