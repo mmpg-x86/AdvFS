@@ -248,7 +248,8 @@ prob(struct ck *ck, enum sev sev, const char *fmt, ...)
 		ck->rleak++;
 	else
 		ck->rerr++;
-	if (ck->round == 1 && (sev == RISK || sev == NOFIX))
+	/* A repair can bring up what was hidden, so later rounds count, too */
+	if (sev == RISK || sev == NOFIX)
 		ck->res->nunsafe++;
 
 	for (i = 0; i < ck->nkinds && ck->kind[i] != fmt; i++)
@@ -1402,11 +1403,16 @@ check_vol_attr(struct ck *ck)
 	uint8_t buf[ADVFS_PGSZ];
 	const advfs_bmt_page_t *pg = (const void *)buf;
 	advfs_vol_attr_t *va;
-	uint32_t i;
+	uint32_t i, cnt;
+	bool fix;
 
 	for (i = 0; i < ck->dom->nvol; i++) {
 		const advfs_volume_t *v = &ck->dom->vol[i];
 
+		/* The repairs below write it to all places */
+		if (v->size_doubt)
+			(void)prob(ck, RISK, "volume %u: it is not sure that "
+			    "its size is %u blocks", v->vd, v->vd_blk_cnt);
 		if (advfs_rsv_read(ck->dom, v->vd, ADVFS_RSV_RBMT, 0, buf) !=
 		    ADVFS_E_OK)
 			continue;	/* reported already */
@@ -1417,15 +1423,24 @@ check_vol_attr(struct ck *ck)
 			    "attributes", v->vd);
 			continue;
 		}
-		if ((ADVFS_R16(va->vdIndex) == v->vd &&
-		    ADVFS_R32(va->vdBlkCnt) == v->vd_blk_cnt) ||
-		    v->vd_blk_cnt == 0)
+		cnt = v->vd_blk_cnt != 0 ? v->vd_blk_cnt : v->pgs;
+		if (ADVFS_R16(va->vdIndex) == v->vd &&
+		    ADVFS_R32(va->vdBlkCnt) == cnt)
 			continue;
-		if (prob(ck, SAFE, "volume %u, %u blocks: its attributes are "
-		    "for volume %u with %u blocks", v->vd, v->vd_blk_cnt,
-		    ADVFS_R16(va->vdIndex), ADVFS_R32(va->vdBlkCnt))) {
+		if (v->vd_blk_cnt == 0) {
+			/* member_make does the same */
+			fix = prob(ck, RISK, "volume %u: nothing tells its "
+			    "size, only that of its device, %u blocks", v->vd,
+			    cnt);
+		} else {
+			fix = prob(ck, SAFE, "volume %u, %u blocks: its "
+			    "attributes are for volume %u with %u blocks",
+			    v->vd, cnt, ADVFS_R16(va->vdIndex),
+			    ADVFS_R32(va->vdBlkCnt));
+		}
+		if (fix) {
 			va->vdIndex = ADVFS_W16((uint16_t)v->vd);
-			va->vdBlkCnt = ADVFS_W32(v->vd_blk_cnt);
+			va->vdBlkCnt = ADVFS_W32(cnt);
 			done(ck, advfs_rsv_write(ck->dom, v->vd,
 			    ADVFS_RSV_RBMT, 0, buf), "writing the RBMT");
 		}
@@ -1833,6 +1848,7 @@ check_roots(struct ck *ck)
 	advfs_domain_root_t dr, dr2;
 	uint8_t buf[ADVFS_PGSZ];
 	const advfs_volume_t *v;
+	advfs_vol_member_t vm;
 	uint32_t i, magic;
 	bool valid;
 
@@ -1864,6 +1880,14 @@ check_roots(struct ck *ck)
 		magic = ADVFS_W32(MSFS_MAGIC);
 		memcpy(buf, &dr, sizeof(dr));
 		memcpy(buf + MSFS_MAGIC_OFFSET, &magic, sizeof(magic));
+		/* Its own entry counts again now, and could have another size.
+		 * With another index it is a copy of the table. */
+		if (member_get(buf, 0, &vm) && (member_ok(&vm, v->vd - 1U) ||
+		    advfs_vol_member_validate(&vm, 0) != ADVFS_E_OK)) {
+			member_make(&vm, v, &dr.domain_id);
+			memcpy(buf + ADVFS_VOL_MEMBER_TBL_OFF, &vm,
+			    sizeof(vm));
+		}
 		done(ck, advfs_dom_write(ck->dom, v->vd, MSFS_FAKE_SB_BLK,
 		    buf), "writing the superblock");
 	}
@@ -6273,10 +6297,20 @@ static void
 check_round(struct ck *ck)
 {
 	uint32_t num;
+	int rc;
 
+	/* The repairs, or the replay, can have changed what the volumes say
+	 * about themselves.  The next program looks at that again, so what it
+	 * finds has to be reported here. */
+	rc = advfs_dom_identify(ck->dom);
 	advfs_dom_load(ck->dom);
 	if (!round_init(ck)) {
 		ck->nomem = true;
+		return;
+	}
+	if (rc != ADVFS_E_OK) {
+		(void)prob(ck, NOFIX, "two volumes have the same index");
+		ck->res->fatal = true;
 		return;
 	}
 	if (!check_reserved(ck)) {
