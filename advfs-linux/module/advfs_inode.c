@@ -2551,7 +2551,7 @@ static int advfs_xtra_keys(struct inode *inode, uint64_t *key, uint32_t max,
 	return err;
 }
 
-/* Does the chain that the note names have a mcell of the map in it? */
+/* Can the chain that the note names have a mcell of the map in it? */
 static int advfs_unused_in_map(struct inode *inode, bool *used)
 {
 	struct advfs_inode_info *ii = ADVFS_I(inode);
@@ -2577,8 +2577,21 @@ static int advfs_unused_in_map(struct inode *inode, bool *used)
 		}
 		/* advfs_unused_free() stops there, too */
 		mc = advfs_xtra_read(ADVFS_SB(inode->i_sb), &cur, bmt, &err);
-		if (!mc || !advfs_xtra_ours(mc, ii->tag)) {
-			err = err == -ENOMEM ? err : 0;
+		if (err == -EUCLEAN || (mc && !advfs_xtra_ours(mc, ii->tag))) {
+			err = 0;
+			break;
+		}
+		if (!mc) {
+			/* The next read can work. Nobody knows what is behind
+			 * it, but the file must not depend on that. */
+			if (err != -ENOMEM) {
+				pr_warn_ratelimited("tag %u: unused extent mcell %u/%u on volume %u cannot be read, left to fsck\n",
+				    inode->i_sb->s_id,
+				    ii->tag.num, cur.id.page, cur.id.cell,
+				    cur.vd);
+				*used = true;
+				err = 0;
+			}
 			break;
 		}
 		cur = advfs_xtra_next(mc, &cur);
@@ -2853,11 +2866,11 @@ static int advfs_inode_commit(struct inode *inode,
 	int err;
 
 	/* Its worst case, with a record for each run and mcell, two for a new
-	 * one */
+	 * one, and its own at the end */
 	static_assert(ADVFS_NEW_CELLS + 2 + ADVFS_CLEAR_CELLS +
 	    ADVFS_SET_PAGES + ADVFS_CLEAR_PAGES <= FTX_MAX_PINS);
 	static_assert(2 * ADVFS_NEW_CELLS + 2 + ADVFS_CLEAR_CELLS +
-	    ADVFS_SET_RUNS + ADVFS_CLEAR_RUNS <= FTX_MAX_RECORDS);
+	    ADVFS_SET_RUNS + ADVFS_CLEAR_RUNS + 1 <= FTX_MAX_RECORDS);
 
 	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
 	if (err)
