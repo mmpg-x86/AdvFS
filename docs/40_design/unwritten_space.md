@@ -1,6 +1,8 @@
 # Unwritten space: what the two version 4 layouts can do without it
 
-Status: decision note. Nothing here is implemented. The decision is the owner's.
+Status: decided on 2026-12-30 by the maintainer: the seven tests are listed as
+not applicable. The own version 4 keeps writing zeros. The rest of the
+recommendation is not implemented.
 
 "Unwritten" means that a file has blocks which read as zeros although nobody
 wrote zeros to them. Neither the project's own version 4 nor the
@@ -17,9 +19,12 @@ the Tru64 layout.
 Read in the code and in test output:
 
 - Own version 4: `fallocate()` takes blocks and writes zeros
-  (`advfs_fill_range()` in `advfs_file.c`). In the file maps of the seven tests
-  that were compared, the only difference was "data" in place of "unwritten".
-  The contents were right.
+  (`advfs_fill_range()` in `advfs_file.c`). The label is the only thing in which
+  the seven tests differ from what they expect, "data" in place of "unwritten".
+  Checked on the results of a run on 6.18: six outputs are equal once the label
+  is ignored. generic/094 stops at the first missing label, so it ran once more
+  with a checker that does not look for it, 200 rounds with and 200 without
+  syncing, and passed.
 - generic/757 is very slow for the same reason: the zeros are real writes. In a
   test run its first replay round wrote 802 blocks of 1 MB, and there can be up
   to 100 rounds.
@@ -110,9 +115,10 @@ a note in memory. It would only please the tests and be false after a remount.
 3. C only later, if a measurement shows a need.
 4. Mark the seven tests "not run" for a format without unwritten space, through
    the [xfstests patch](../../tests/xfstests-advfs.patch), with the reason
-   printed. They never count as passed.
+   printed. They never count as passed. Done: the tests look at the volume, so a
+   volume of version 5 still runs them.
 5. Keep their checks of the contents in a test of the project's own, so that
-   nothing is hidden.
+   nothing is hidden. Not done yet.
 
 Not verified: anything on a real Tru64 system, the behaviour of the database
 versions in use today, and the effect of each option in a test run.
