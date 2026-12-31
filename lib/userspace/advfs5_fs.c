@@ -1002,6 +1002,135 @@ advfs5_fs_changed(advfs5_view_t *fs)
 	fs->kept = NULL;
 }
 
+/* A block of cells that a look at a whole volume found */
+struct found {
+	uint64_t	pos;
+	uint64_t	blk;
+	uint64_t	seq;
+};
+
+/* By their place in the cell file, and the latest one of a place first */
+static int
+found_cmp(const void *a, const void *b)
+{
+	const struct found *x = a, *y = b;
+
+	if (x->pos != y->pos)
+		return x->pos < y->pos ? -1 : 1;
+	if (x->seq != y->seq)
+		return x->seq > y->seq ? -1 : 1;
+	return x->blk < y->blk ? -1 : x->blk > y->blk;
+}
+
+static int
+found_add(advfs5_view_t *fs, struct found **f, size_t *n, size_t *alloc,
+    uint64_t blk, const advfs5_blk_t *h)
+{
+	const size_t want = *alloc != 0 ? *alloc * 2U : 256U;
+	struct found *more;
+
+	if (*n == *alloc) {
+		more = realloc(*f, want * sizeof(**f));
+		if (more == NULL)
+			return no_memory(fs);
+		*f = more;
+		*alloc = want;
+	}
+	(*f)[*n].pos = ADVFS_R64(h->pos);
+	(*f)[*n].blk = blk;
+	(*f)[*n].seq = ADVFS_R64(h->seq);
+	(*n)++;
+	return ADVFS_E_OK;
+}
+
+/* Append a piece, or a gap with volume 0 */
+static int
+found_put(advfs5_view_t *fs, advfs5_map_t *map, uint32_t vd, uint64_t blk,
+    uint64_t len)
+{
+	struct advfs5_extent *x = map->n > 0 ? &map->x[map->n - 1U] : NULL;
+	const size_t want = map->alloc != 0 ? map->alloc * 2U : 64U;
+
+	if (x != NULL && vd != 0 && x->vd == vd && x->blk + x->len == blk) {
+		x->len += len;
+		map->end += len;
+		return ADVFS_E_OK;
+	}
+	if (map->n == map->alloc) {
+		x = realloc(map->x, want * sizeof(*x));
+		if (x == NULL)
+			return no_memory(fs);
+		map->x = x;
+		map->alloc = want;
+	}
+	x = &map->x[map->n++];
+	memset(x, 0, sizeof(*x));
+	x->off = map->end;
+	x->len = len;
+	x->blk = blk;
+	x->vd = vd;
+	map->end += len;
+	return ADVFS_E_OK;
+}
+
+int
+advfs5_fs_find_cells(advfs5_view_t *fs, uint32_t vd, uint64_t *cnt)
+{
+	const struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_CELLS,
+		.file = ADVFS5_FIXED_FILE(vd, ADVFS5_FIXED_CELLS),
+	};
+	advfs5_map_t map;
+	struct found *f = NULL;
+	size_t n = 0, alloc = 0, i;
+	uint64_t blk;
+	uint8_t *buf;
+	int rc = ADVFS_E_OK;
+
+	*cnt = 0;
+	memset(&map, 0, sizeof(map));
+	buf = malloc(fs->blk_size);
+	if (buf == NULL)
+		return no_memory(fs);
+	for (blk = 0; rc == ADVFS_E_OK && blk < fs->vol[vd]->nblk; blk++) {
+		const advfs5_blk_t *h = (const void *)buf;
+		struct advfs5_blk_owner own = owner;
+
+		if (advfs5_fs_raw(fs, vd, blk, buf) != ADVFS_E_OK ||
+		    ADVFS_R32(h->magic) != ADVFS5_BLK_CELLS)
+			continue;
+		/* The place is what is looked for.  A cell file has no more
+		 * blocks than its volume. */
+		own.pos = ADVFS_R64(h->pos);
+		if (own.pos < fs->vol[vd]->nblk &&
+		    advfs5_blk_check(buf, fs->blk_size,
+		    fs->vol[vd]->h->meta_uuid, advfs5_addr(vd, blk), &own) ==
+		    ADVFS5_BLK_OK)
+			rc = found_add(fs, &f, &n, &alloc, blk, h);
+	}
+	free(buf);
+	if (n > 0)
+		qsort(f, n, sizeof(*f), found_cmp);
+	for (i = 0; rc == ADVFS_E_OK && i < n; i++) {
+		if (i > 0 && f[i].pos == f[i - 1U].pos)
+			continue;
+		if (f[i].pos > map.end)
+			rc = found_put(fs, &map, 0, 0, f[i].pos - map.end);
+		if (rc == ADVFS_E_OK)
+			rc = found_put(fs, &map, vd, f[i].blk, 1);
+		(*cnt)++;
+	}
+	free(f);
+	if (rc != ADVFS_E_OK) {
+		advfs5_map_free(&map);
+		return rc;
+	}
+	advfs5_map_free(&fs->cells[vd]);
+	fs->cells[vd] = map;
+	advfs5_fs_changed(fs);
+	return ADVFS_E_OK;
+}
+
 void
 advfs5_fs_close(advfs5_view_t *fs)
 {

@@ -25,6 +25,14 @@ typedef struct advfs5_set {
 int advfs5_set_open(advfs5_view_t *fs, uint64_t num, advfs5_set_t *set);
 void advfs5_set_close(advfs5_set_t *set);
 
+/*
+ * The entries of n numbers in the file directory.  Those that are not there, or
+ * in a block that cannot be used, are zero, and then the error of the last such
+ * block is returned.
+ */
+int advfs5_set_entries(advfs5_view_t *fs, const advfs5_set_t *set, uint64_t num,
+    uint32_t n, advfs5_filenum_t *e);
+
 /* To go through all filesets */
 typedef struct advfs5_sets {
 	advfs5_map_t	 map;		/* of their directory */
@@ -66,6 +74,10 @@ typedef struct advfs5_fh {
  */
 int advfs5_file_open(advfs5_view_t *fs, const advfs5_set_t *set, uint64_t num,
     advfs5_fh_t *f);
+/* The same for the file whose first cell is at addr, without a look at the
+ * directory.  Never ADVFS_E_NOENT. */
+int advfs5_file_open_at(advfs5_view_t *fs, const advfs5_set_t *set,
+    uint64_t num, uint32_t reuse, uint64_t addr, advfs5_fh_t *f);
 void advfs5_file_close(advfs5_fh_t *f);
 
 /* The type, ADVFS5_FT_ */

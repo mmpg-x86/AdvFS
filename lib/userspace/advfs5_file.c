@@ -129,6 +129,40 @@ get_entry(advfs5_view_t *fs, const advfs5_map_t *map, uint64_t file,
 	return not_given(rc);
 }
 
+int
+advfs5_set_entries(advfs5_view_t *fs, const advfs5_set_t *set, uint64_t num,
+    uint32_t n, advfs5_filenum_t *e)
+{
+	struct advfs5_blk_owner owner = {
+		.magic = ADVFS5_BLK_FILES,
+		.file = ADVFS5_DIRECTORY_FILE(set->num), .reuse = set->reuse,
+	};
+	const uint64_t end = numbers(fs, set->files.end);
+	uint64_t pos, have = 0;		/* block 0 is a map */
+	uint32_t i, at;
+	uint8_t *buf;
+	int rc = ADVFS_E_OK, err = ADVFS_E_OK;
+
+	memset(e, 0, n * sizeof(*e));
+	buf = malloc(fs->blk_size);
+	if (buf == NULL)
+		return no_memory(fs);
+	for (i = 0; i < n && num + i < end; i++) {
+		pos = advfs5_filenum_blk(fs->blk_size, num + i, &at);
+		if (pos != have) {
+			owner.pos = have = pos;
+			rc = advfs5_fs_block(fs, &set->files, &owner, buf);
+			if (rc != ADVFS_E_OK)
+				err = not_given(rc);
+		}
+		if (rc == ADVFS_E_OK)
+			memcpy(&e[i], buf + sizeof(advfs5_blk_t) +
+			    at * sizeof(*e), sizeof(*e));
+	}
+	free(buf);
+	return err;
+}
+
 /* Open the fileset with this entry of the directory */
 static int
 load_set(advfs5_view_t *fs, uint64_t num, const advfs5_filenum_t *e,
@@ -313,10 +347,7 @@ int
 advfs5_file_open(advfs5_view_t *fs, const advfs5_set_t *set, uint64_t num,
     advfs5_fh_t *f)
 {
-	struct advfs5_cell_owner owner = { .fileset = set->num, .file = num };
-	const advfs5_file_t *rec;
 	advfs5_filenum_t e;
-	advfs5_cell_t c;
 	int rc;
 
 	memset(f, 0, sizeof(*f));
@@ -329,9 +360,25 @@ advfs5_file_open(advfs5_view_t *fs, const advfs5_set_t *set, uint64_t num,
 		    num);
 		return ADVFS_E_NOENT;
 	}
+	return advfs5_file_open_at(fs, set, num, ADVFS_R32(e.reuse),
+	    ADVFS_R64(e.cell), f);
+}
+
+int
+advfs5_file_open_at(advfs5_view_t *fs, const advfs5_set_t *set, uint64_t num,
+    uint32_t reuse, uint64_t addr, advfs5_fh_t *f)
+{
+	struct advfs5_cell_owner owner = {
+		.fileset = set->num, .file = num, .reuse = reuse,
+	};
+	const advfs5_file_t *rec;
+	advfs5_cell_t c;
+	int rc;
+
+	memset(f, 0, sizeof(*f));
 	f->num = num;
-	f->reuse = owner.reuse = ADVFS_R32(e.reuse);
-	rc = advfs5_fs_cell(fs, ADVFS_R64(e.cell), &owner, &c);
+	f->reuse = reuse;
+	rc = advfs5_fs_cell(fs, addr, &owner, &c);
 	if (rc != ADVFS_E_OK)
 		return not_given(rc);
 	rec = advfs5_cellrec_find(&c, ADVFS5_CR_FILE);
@@ -339,7 +386,7 @@ advfs5_file_open(advfs5_view_t *fs, const advfs5_set_t *set, uint64_t num,
 		return newer(fs, "file", num);
 	f->rec = *rec;
 	f->tiny = advfs5_cellrec_find(&c, ADVFS5_CR_DATA) != NULL;
-	if (!add_cell(f, &c, ADVFS_R64(e.cell))) {
+	if (!add_cell(f, &c, addr)) {
 		advfs5_file_close(f);
 		return no_memory(fs);
 	}
