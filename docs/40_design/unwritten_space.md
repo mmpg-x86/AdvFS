@@ -118,7 +118,7 @@ a note in memory. It would only please the tests and be false after a remount.
    printed. They never count as passed. Done: the tests look at the volume, so a
    volume of version 5 still runs them.
 5. Keep their checks of the contents in a test of the project's own, so that
-   nothing is hidden. Not done yet.
+   nothing is hidden. Done: [preallocation.sh](../../tests/vm/preallocation.sh).
 
 Not verified: anything on a real Tru64 system, the behaviour of the database
 versions in use today, and the effect of each option in a test run.
