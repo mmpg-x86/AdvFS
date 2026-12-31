@@ -551,10 +551,12 @@ static int pl_free(struct inode *inode, struct advfs_ftx_handle *parent,
 
 /*
  * Put the n mcells in new at the end of the chain, take out those of the entry
- * old, and write the attributes of the inode, all in one transaction.
+ * old, and write the attributes of the inode, all in one transaction. If that
+ * is too much for one, old is only marked as deleted, and *left is set: its
+ * mcells stay in the chain until another call takes them out.
  */
 static int pl_commit(struct inode *inode, const struct pl_chain *pl,
-    const struct pl_entry *old, advfs_mcell_t *new, uint32_t n)
+    const struct pl_entry *old, advfs_mcell_t *new, uint32_t n, bool *left)
 {
 	struct super_block *sb = inode->i_sb;
 	struct advfs_sb_info *sbi = ADVFS_SB(sb);
@@ -564,8 +566,9 @@ static int pl_commit(struct inode *inode, const struct pl_chain *pl,
 	uint32_t nch = 0, ndrop = 0, last = 0, i, k;
 	int tries = ADVFS_ROOM_TRIES;
 	struct advfs_ftx_handle handle;
-	bool free_later;
 	int err;
+
+	*left = false;
 
 	/* The mcells that stay, and what changes in them */
 	for (i = 0, k = 0; i < pl->n; i++) {
@@ -601,7 +604,17 @@ static int pl_commit(struct inode *inode, const struct pl_chain *pl,
 		ch[nch - 1].relink = true;
 	}
 	/* Every mcell can be on a page of its own */
-	free_later = n + nch + ndrop + 1 > FTX_MAX_PINS;
+	if (n + nch + ndrop + 1 > FTX_MAX_PINS) {
+		last = pl->n - 1;
+		ndrop = 0;
+		nch = 1;
+		ch[0] = (struct pl_change){ .cell = old->cell[0], .hide = true,
+		    .off = old->off };
+		if (n && last != old->cell[0])
+			ch[nch++] = (struct pl_change){ .cell = last };
+		ch[nch - 1].relink = n;
+		*left = true;
+	}
 
 	do {
 		struct advfs_cell_ref next = { 0 };
@@ -629,32 +642,33 @@ static int pl_commit(struct inode *inode, const struct pl_chain *pl,
 			    &ch[i]);
 		if (!err)
 			err = advfs_log_attr(inode, &handle);
-		if (!err && !free_later)
+		if (!err)
 			err = pl_free(inode, &handle, drop, ndrop);
 		if (err)
 			advfs_ftx_fail(sbi, &handle);
 	} while (err == -ENOSPC && --tries);
 	if (err)
 		return err;
-	err = advfs_ftx_done(sbi, &handle, FTA_BS_BMT_PUT_REC_V1, NULL, 0,
+	return advfs_ftx_done(sbi, &handle, FTA_BS_BMT_PUT_REC_V1, NULL, 0,
 	    NULL, 0);
-	if (err || !free_later)
-		return err;
+}
 
-	/* Not a failure of the change: fsck finds what is left over */
-	err = advfs_ftx_start(sbi, FTX_NILH, &handle);
+/* Take the mcells of an entry that is marked as deleted out of the chain. If
+ * that fails they stay in it, where they do no harm. */
+static void pl_take_out(struct inode *inode, const struct pl_entry *old)
+{
+	struct pl_chain pl;
+	bool left;
+	int err;
+
+	err = pl_load(inode, &pl);
 	if (!err) {
-		err = pl_free(inode, &handle, drop, ndrop);
-		if (err)
-			advfs_ftx_fail(sbi, &handle);
-		else
-			err = advfs_ftx_done(sbi, &handle, FTA_FS_REMOVE_V1,
-			    NULL, 0, NULL, 0);
+		err = pl_commit(inode, &pl, old, NULL, 0, &left);
+		pl_release(&pl);
 	}
 	if (err)
 		pr_warn_ratelimited("tag %u: mcells of an old attribute not freed (%d)\n",
-		    sb->s_id, ADVFS_I(inode)->tag.num, err);
-	return 0;
+		    inode->i_sb->s_id, ADVFS_I(inode)->tag.num, err);
 }
 
 /*
@@ -674,6 +688,7 @@ static int advfs_xattr_set(struct inode *inode, const char *name,
 	struct pl_chain pl;
 	struct pl_entry e;
 	int err, found;
+	bool left;
 
 	if (advfs_is_shutdown(inode->i_sb))
 		return -EIO;
@@ -730,12 +745,14 @@ static int advfs_xattr_set(struct inode *inode, const char *name,
 
 	inode->i_mode = mode;
 	inode_set_ctime_current(inode);
-	err = pl_commit(inode, &pl, found ? &e : NULL, new, n);
+	err = pl_commit(inode, &pl, found ? &e : NULL, new, n, &left);
 	if (err) {
 		inode->i_mode = old_mode;
 		inode_set_ctime_to_ts(inode, ctime);
 		/* Writeback can have come in between */
 		mark_inode_dirty(inode);
+	} else if (left) {
+		pl_take_out(inode, &e);
 	}
 out_pl:
 	pl_release(&pl);
