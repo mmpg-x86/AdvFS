@@ -290,6 +290,9 @@ class Postgres:
         # DROP DATABASE is repeated in the recovery, and its folder can be gone already
         text = re.sub(r'.*WARNING:  could not open directory "base/\d+": No such file.*\n'
                       r'(?=.*CONTEXT:  WAL redo at \S+ for Database/DROP)', "", text)
+        # The end of the log can be a record of which only a part was written. verify() finds
+        # out if that was too early
+        text = re.sub(r".*LOG:  incorrect resource manager data checksum in record.*\n", "", text)
         return [l for l in text.splitlines() if re.search(
             r"PANIC|invalid page|checksum|corrupt|could not (read|open|access|stat|fsync)|missing chunk", l)]
 

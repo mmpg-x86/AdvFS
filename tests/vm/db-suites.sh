@@ -5,6 +5,7 @@
 # settings.
 # kernel modules: xfs
 set -u
+ulimit -n 65536
 FS=v4 WHAT=pg-regress ARGS=
 . /images/settings
 . /images/db-lib.sh

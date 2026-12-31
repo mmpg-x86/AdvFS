@@ -4,6 +4,7 @@
 # scripts/machines/db.sh, which prepares the databases and the settings.
 # kernel modules: xfs configfs
 set -u
+ulimit -n 65536
 FS=v4 WHAT=cuts-pg SEED=$RANDOM
 . /images/settings
 . /images/db-lib.sh
