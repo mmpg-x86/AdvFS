@@ -392,7 +392,13 @@ to](#a-file-that-nothing-leads-to) (with one exception, told there), and to link
 If blocks have several owners, `-y` leaves them to one and gives each of the
 others a copy.  It copies the whole run of blocks if there is free space for it
 in one piece.  Otherwise it copies only the shared blocks, to wherever there is
-space, and a block that is shared with the metadata becomes a hole.
+space.  No file can have the blocks 0 to 32, which hold the superblock and the
+first page of the RBMT.  A page that leads to one of them always becomes a
+hole, and then only the shared blocks of its run are copied.  The message is
+`tag <n>: pages <a>-<b> led to blocks that no file can have, and read as zeros
+now`.  Of every other block that is shared with the metadata the file gets a
+copy, because the damaged map can be that of the metadata, and the block that
+of the file.
 
 A directory that shares a page with another one is repaired only after the
 pages are separated.  As long as `-y` cannot separate some shared blocks, for
