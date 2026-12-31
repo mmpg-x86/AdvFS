@@ -92,18 +92,45 @@ static int t64_txn_list_del(struct super_block *sb, u32 mcid)
 /* Can all that this file has be freed? */
 int t64_can_delete(struct inode *inode)
 {
-	const struct t64_inode *ti = T64_I(inode);
+	struct t64_inode *ti = T64_I(inode);
+	struct t64_mcell_at at = { .vd = ti->vd, .mcid = ti->mcid };
+	const struct t64_xtnts *xr;
+	struct t64_mcell *mc;
+	int err = 0;
 
 	/* The fileset has its number */
 	if (inode->i_ino == ti->set->tags_tag)
 		return -EACCES;
 	if (ti->doubtful)
 		return -EUCLEAN;
+	/* A part of a page could have more names */
+	if (S_ISDIR(inode->i_mode) && i_size_read(inode) % ADVFS_PGSZ)
+		return -EUCLEAN;
 	/* A frag cannot be given back yet, nor the index of a directory */
 	if (ti->file.map.stripes > 1 || ti->file.map.striped || ti->frag_kb ||
 	    ti->indexed || ti->vd != 1 || t64_is_quota(ti))
 		return -EOPNOTSUPP;
-	return 0;
+	/* Its place on the list of deleted files is in that record, so the
+	 * mcell with it has to be the last one that is freed */
+	mc = kmalloc(sizeof(*mc), GFP_NOFS);
+	if (!mc)
+		return -ENOMEM;
+	xr = t64_find_rec_at(inode->i_sb, false, &at, T64_BSR_XTNTS,
+	    sizeof(*xr), NULL, mc);
+	if (IS_ERR(xr))
+		err = PTR_ERR(xr) == -ENODATA ? -EUCLEAN : PTR_ERR(xr);
+	else if (at.mcid != ti->mcid)
+		err = -EOPNOTSUPP;
+	kfree(mc);
+	if (err)
+		return err;
+
+	/* No block of a reserved file may get free. A write through a mapping
+	 * can still give the file more blocks, but not such ones. */
+	mutex_lock(&ti->map_lock);
+	err = t64_check_data(inode->i_sb, &ti->file.map);
+	mutex_unlock(&ti->map_lock);
+	return err;
 }
 
 /* The last name of a file goes in this transaction. Changes MARK_CHANGES pages.
@@ -140,7 +167,7 @@ static int t64_free_some(struct inode *inode, bool *done)
 	struct super_block *sb = inode->i_sb;
 	const struct t64_mcell *more;
 	struct t64_mcell_at at;
-	const struct t64_xtnts *xr;
+	struct t64_xtnts *xr;
 	struct t64_mcell *mc;
 	u32 n;
 	int err;
@@ -170,8 +197,17 @@ static int t64_free_some(struct inode *inode, bool *done)
 	if (*done) {
 		xr = t64_txn_rec(sb, false, first, T64_BSR_XTNTS, sizeof(*xr));
 		err = PTR_ERR_OR_ZERO(xr);
-		if (!err && xr->chain_vd)
-			err = -EUCLEAN;
+		if (!err && xr->chain_vd) {
+			/* Extent records without blocks, which t64_cut() did
+			 * not have to change. They are freed like the rest. */
+			mc->next_vd = cpu_to_le16(le32_to_cpu(xr->chain_vd));
+			mc->next_mcid = xr->chain_mcid;
+			xr->chain_vd = 0;
+			xr->chain_mcid = 0;
+			*done = false;
+		}
+	}
+	if (*done) {
 		if (!err)
 			err = t64_txn_list_del(sb, first.mcid);
 		if (!err)
