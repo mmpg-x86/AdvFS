@@ -399,6 +399,37 @@ After that nothing is written. Reads and changes get `EIO`, and dirty pages are
 dropped. A record of the log that has begun is finished. This lasts until the
 next mount, which replays the log.
 
+## Direct I/O
+
+Reads and writes with `O_DIRECT` do not go through the page cache, as on the
+project's own volumes. They work for regular files, except quota files, files
+whose data Tru64 logs, and files that count as damaged. `statx()` reports the
+alignment. Reads also work on a read-only mount.
+
+A read-only mount after a crash replays the log only in memory. Files whose end
+is in a fragment then have no direct I/O, as the volume can still have the old
+fragment.
+
+| Case | How it is done |
+|---|---|
+| A write inside the file, to blocks that it has | Direct. It can run together with others |
+| A write that needs new blocks or makes the file longer | Direct. It has the file for itself, and the call waits for it |
+| A write that reaches a fragment or goes behind it | The page of the fragment moves to [a page of its own](#the-end-of-a-file-that-is-a-fragment) first. Then as above |
+| A write to a file with blocks that [could not be written](#storing-the-size) | Through the page cache |
+| A read that ends in front of the last block of 1 KiB, or of a file that ends with a whole block | Direct |
+| Any other read that reaches the last block | Through the page cache |
+
+The reason for the last row: Tru64 can have left anything behind the end of a
+file. A direct read of the whole block would put that into the buffer.
+
+A write also goes through the page cache if the pages that the cache has of the
+range cannot be dropped.
+
+A write with `O_DSYNC` always syncs the inode and the log. Its blocks can be
+new from a write before that is not stored yet.
+
+Truncate waits for direct writes that are running.
+
 ## Lock order
 
 From the outside in:
@@ -446,7 +477,7 @@ When a file is read in:
 | A failed data write behind `safe_size` | The data of that block is lost. The blocks are noted in memory only. The size on the volume does not move over a block that could not be cleared |
 | A failed overwrite in front of `safe_size` | The block can keep old data of the same file, or a part of the new data |
 | Quota limits | Not enforced. Only the usage is kept |
-| Preallocation | None. No `fallocate`, no direct I/O |
+| Preallocation | None. No `fallocate` |
 | Making fragments | Not done. A file that had one has a whole page after the change |
 | Deleting a directory with an index, or a striped file | Refused, see [above](#deleting-a-file) |
 | Striped files, files whose data Tru64 logs | Cannot be written |
