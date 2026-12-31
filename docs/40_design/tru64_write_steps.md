@@ -381,6 +381,24 @@ back. By HP's source, Tru64 does so too when it finishes the delete
 function fails, Tru64 frees only the blocks and mcells, and the fragment stays
 in use without a file. This has not been run with Tru64's code.
 
+## Shutting down
+
+A shut down volume is left as after a power failure. This happens in two cases:
+
+- the ioctl `ADVFS_IOC_GOINGDOWN`, on a file or directory of the volume. It
+  needs `CAP_SYS_ADMIN`,
+- the block layer says that a device went away.
+
+| Mode of the ioctl | What happens first |
+|---|---|
+| `ADVFS_GOING_DEFAULT` | The first volume is frozen, and thawed after the shutdown |
+| `ADVFS_GOING_LOGFLUSH` | The file data are written, and the log is synced |
+| `ADVFS_GOING_NOLOGFLUSH` | Nothing |
+
+After that nothing is written. Reads and changes get `EIO`, and dirty pages are
+dropped. A record of the log that has begun is finished. This lasts until the
+next mount, which replays the log.
+
 ## Lock order
 
 From the outside in:
