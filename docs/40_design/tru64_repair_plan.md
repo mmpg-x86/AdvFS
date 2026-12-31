@@ -1,0 +1,145 @@
+# Repairing Tru64 volumes: the plan
+
+**Audience:** developers of `fsck_advfs`.
+
+This plan says how `fsck_advfs` learns to repair volumes that Tru64 UNIX made,
+step by step.  Later steps are checked against it.  The plan is accepted.  What
+the program does today is in
+[fsck_advfs.md](../20_tools/fsck_advfs.md#volumes-of-tru64-unix).  The layout
+is in [tru64_layout.md](tru64_layout.md).
+
+## The steps
+
+| Step | What it is | Status |
+|---|---|---|
+| 1 | `-p` and `-y` write the log, and nothing else | In review |
+| 2 | Safe repairs with `-p` | Not started |
+| 3 | `-y` for indexes and names | Not started |
+| 4 | `-y` for maps and fragments | Not started |
+| 5 | Domains with several volumes, clones and striped files | Not started |
+
+Each step is one pull request.
+
+## Step 1: write the log
+
+`-p` and `-y` replay the log in memory, check the whole result, and write only
+if the check finds no error.
+
+The order on the disk is:
+
+1. The changed pages, then a flush.
+2. A new record behind the last one, at which the next recovery starts, then a
+   flush.
+3. The state "unmounted", then a flush.
+
+So after a power cut at any moment the next run does the same again.  It is the
+same order as in the kernel module (`t64_start_writing`, `t64_jnl_start`).
+
+`-p` refuses, and `-y` does it, if more than 32 pages at the end of the log are
+left out, because the last changes can be missing.
+
+These are refused, and nothing is written:
+
+- errors in the check,
+- version 2,
+- several volumes,
+- clones,
+- changes that were not finished.  Only Tru64 can take them back.  HP's own
+  recovery code outside its kernel stops there too.
+- read errors.
+
+## Step 2: safe repairs with `-p`
+
+Numbers that can be counted again:
+
+- quotas,
+- bitmap bits that are used but free,
+- free lists of mcells, pages and tags,
+- summary numbers.
+
+Leaks are freed only if no file has an unreadable map.
+
+`-p` also finishes the deletion of the files in the list of deleted files, as
+Tru64 and our kernel module do when they mount a domain writable.  For each
+file:
+
+- free its blocks and mcells,
+- take it out of the list,
+- count its tag as free in the page of the tag directory, and put the tag in the
+  list of free tags.
+
+If the last names are gone but the fileset still has a clone that uses the file,
+it is not touched.
+
+The judges for this are `fixfdmn` and the mount of our module.  The mount must
+give the same tags, mcells and blocks.
+
+## Step 3: `-y` for indexes and names
+
+- Drop a damaged index and build it again.
+- Repair `.` and `..`.
+- Take out names that lead nowhere.
+- Repair link counts.
+- Put files without a name into `lost+found`.
+
+## Step 4: `-y` for maps and fragments
+
+- Damaged extents.
+- Blocks that two files have.
+- Fragment groups.
+
+From the start the rules of our own format apply: no file is freed while names
+or owners are in doubt, and all lost pages are named.
+
+## Step 5: several volumes, clones, striped files
+
+Domains with several volumes, clones and striped files.  Until then they are
+refused with a clear message.
+
+## Judges for each step
+
+The test volumes are:
+
+- generated volumes with one or several kinds of damage,
+- **and** volumes that the kernel module left after a crash.
+
+After a repair:
+
+- our `-n`, HP's `fixfdmn -n`,
+  [`tests/tru64-image/check.py`](../../tests/tru64-image/check.py) and the module
+  must all call the volume good,
+- every file that could be read before is still there with the same contents.
+
+Also:
+
+- A second `-y` changes nothing.
+- A power cut after each single write, then run again: same result.
+- Random damage on at least 10,000 volumes for each step.
+- For step 1 also: HP's recovery code
+  ([`tests/hp-tools/recover`](../../tests/hp-tools)) on a copy gives the same
+  pages.
+
+`fixfdmn` is only a judge, never the repair tool.  It would empty a file that
+has a hole of eight pages and a last piece in a fragment, which is correct on
+disk.
+
+## Limits
+
+- Tests use only copies of images, never a real volume.
+- Versions 3 and 4 are repaired.  Version 2 is only checked.  Version 1 is never
+  repaired.
+- Before the first write the program says that there should be a copy of the
+  volume.  The manual says so too.
+
+## Results of step 1
+
+Measured on 2026-12-31.
+
+| What | Result |
+|---|---|
+| Comparison with HP's recovery ([`test-recover.py`](../../tests/hp-tools/test-recover.py)) | `fsck_advfs -p` wrote 10 made-up volumes.  Apart from the log and the state of the volume, each is byte for byte what HP's recovery writes.  HP's recovery then has nothing left to do, and `fixfdmn` finds nothing. |
+| Volumes that our kernel module left after a crash (16 volumes) | All were repaired, and a second run finds them clean.  For 15 of them HP's recovery gives the same, apart from the page with the state and one page of the log, and `fixfdmn` finds nothing.  The last one has 15 GB and was checked without the HP tools. |
+| Crash tests in VMs ([`tru64-crash.sh`](../../tests/vm/tru64-crash.sh), [`tru64-names-crash.sh`](../../tests/vm/tru64-names-crash.sh)) on a mainline debug kernel, with `fsck_advfs -y` after each crash and a mount of every second repaired volume | 78 crashes in the last run and 86 in the one before, no failure. |
+| Power cuts ([`test-repair.py`](../../tests/tru64-image/test-repair.py)) | The writes were cut at 84 places in each of 6 runs (504 in all).  The next run always came to the same result. |
+| Damaged volumes, same test | 12,000 volumes damaged at random (seeds 8001 to 8006, 2,000 each).  In 7,652 only the log had to be written, and that was right in all.  In the other ones no wrong write was found. |
+| Read errors, same test | With one failing read, either nothing is written or all of it (200 reads for each of versions 3 and 4 in each run). |

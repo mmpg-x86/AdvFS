@@ -23,8 +23,9 @@ fsck_advfs -S directory volume ...
 Give all volumes of the domain.  See [Several volumes](#several-volumes).
 
 A volume made by Tru64 UNIX can be checked with `-n`, and its files can be
-copied out with `-S`.  It cannot be repaired: `-p` and `-y` refuse it.  See
-[Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
+copied out with `-S`.  `-p` and `-y` only write its log to the volume, for
+example after a crash.  They do not repair damage yet.  Make a copy of the
+volume first.  See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 ## Options
 
@@ -56,7 +57,7 @@ that copy is cleared.  Clear it only if you know that the volume is of version
 
 This and the next sections, up to [Copying files out](#copying-files-out),
 are about volumes that are not of Tru64 UNIX.  For those of Tru64 see
-[The check](#the-check).
+[Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 The superblock, the metadata files, the mcells and extent maps, blocks with
 several owners, attributes, extended attributes and ACLs, directories and
@@ -835,11 +836,16 @@ could not be finished, for example because the target is full.
 ## Volumes of Tru64 UNIX
 
 `fsck_advfs` checks (`-n`) and copies out (`-S`) domains that Tru64 UNIX made,
-of the on-disk versions 2, 3 and 4:
+of the on-disk versions 2, 3 and 4.  With `-p` and `-y` it can also
+[write the log](#writing-the-log--p-and--y) of a domain of version 3 or 4 that
+has one volume and no clones.  It does not repair damage yet.
+
+**Make a copy of each volume before you use `-p` or `-y`.**
 
 ```
 $ fsck_advfs -n vol1.img vol2.img
 $ fsck_advfs -S saved vol1.img vol2.img
+$ fsck_advfs -p copy.img
 ```
 
 Support is limited to what was tested.  See
@@ -847,7 +853,6 @@ Support is limited to what was tested.  See
 Tru64 system was available.  Do not rely on the copy as the only one: keep the
 volumes.
 
-`-p` and `-y` refuse such volumes and exit with 8.
 [`advfs-migrate`](advfs-migrate.md) reads them too, and
 [`advfsdb`](advfsdb.md#volumes-made-by-tru64-unix) shows what is on them.  It
 refuses `--rw` and some of its commands.
@@ -856,7 +861,7 @@ refuses its other commands.  The other tools that open volumes refuse them, each
 with its own exit status:
 
 ```
-x.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can read it.  Nothing was changed
+x.img: a volume made by Tru64 UNIX; only "fsck_advfs", which checks it and saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can use it.  Nothing was changed
 ```
 
 Neither `-n` nor `-S` writes to the volumes.  Give all volumes of the domain.
@@ -922,7 +927,7 @@ The domain was not unmounted.  The last changes of 1 pages are taken from the lo
 [LEAK] Fileset "dirty": user 8 has 1 files with 16 blocks, but the quota file says 0 with 0.
 [LEAK] Fileset "dirty": user 9 has 1 files with 12304 blocks, but the quota file says 0 with 0.
 [LEAK] Fileset "dirty": user 100 has 1 files with 16 blocks, but the quota file says 3 with 34.
-1 filesets, 15 files, 41 of 84 mcells in use
+1 filesets, 15 files, 20 of 56 mcells in use
 CLEAN: 5 leaks
 ```
 
@@ -933,10 +938,13 @@ These volumes were made by the generator in
 
 `[ERR]` is damage.  `[LEAK]` is lost space, or work that Tru64 finishes or
 repairs itself, for example files that it was deleting, or quota values after a
-crash, which `quotacheck` repairs.  `fsck_advfs` repairs neither of the two
-here.
+crash, which `quotacheck` repairs.  `fsck_advfs` does not repair either of
+them yet.  Leaks stay also when `-p` or `-y` write the log.
 
 #### Exit status of the check
+
+This table is for `-n`.  For `-p` and `-y` see
+[Exit status of -p and -y](#exit-status-of--p-and--y).
 
 | Code | Last line | Meaning |
 |------|-----------|---------|
@@ -962,9 +970,10 @@ The log, the volumes and the filesets:
 
 | Message | Meaning |
 |---------|---------|
-| `The domain was not unmounted.  The last changes of <n> pages are taken from the log.`, `The last changes of <n> pages are taken from the log.` | Note.  The log was applied in memory. |
+| `The domain was not unmounted.  The last changes of <n> pages are taken from the log.`, `The last changes of <n> pages are taken from the log.` | Note.  The log was applied in memory.  `-p` and `-y` can [write it](#writing-the-log--p-and--y). |
 | `<n> changes were not finished, and are left out as far as possible. ...` | Note.  Files that were changed last can be missing or incomplete. |
 | `The last write to the log is not complete, and is left out. ...` | Note.  Normal after a crash. |
+| `The last write to the log is not complete: <n> pages at the end of the log are left out. ...` | Note.  Up to 32 pages are normal after a crash.  With more, the last changes can be missing, and [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
 | `The end of the log is left out, ...`, `The log cannot be used: <why>. ...`, `The log has no record, and ...`, `The domain was unmounted, but it is not sure where its log ends. ...` | The log is damaged.  Not all of it, or none of it, was applied. |
 | `Volume <v>: <n> pages of the log have the id of another domain, ...` | These pages belong to another domain, or the id is damaged. |
 | `<volume>: the start of the metadata is damaged; taking it for volume <v>.` | The number of the volume was guessed. |
@@ -1009,7 +1018,7 @@ Files, their maps and the tag directories:
 | `<file>: its first mcell lacks a record that each file has.`, `<file> has no attributes of a bitfile.` | A record is missing. |
 | `<file> has pages of <n> blocks, ...`, `<file> has the state <n>, ...` | The attributes are wrong. |
 | `<file>: a map consists of <n> mcells, but it says <m>.`, `<file> <why>.` | The extent map is damaged, for example `has lost a part of its map`. |
-| `<tags> has no page that can be used.`, `<tags>: page <p> cannot be read.`, `... page <p> says that it is page <q>.`, `... <n> pages are in use, but it says <m>.`, `... page <p> has <n> tags in use and <m> used up, but says ...` | A tag directory is damaged.  `<tags>` is `Fileset "<name>": the tag directory`, or `Volume <v>: the directory of the filesets`. |
+| `<tags> has no page that can be used.`, `<tags>: page <p> cannot be read.`, `... page <p> says that it is page <q>.`, `... <n> pages are in use, but it says <m>.`, `... page <p> has <n> tags in use and <m> used up, but says ...` | A tag directory is damaged.  `<tags>` is `Fileset "<name>": the tag directory`, or `Volume <v>: the directory of the filesets`.  The tag of a file in the list of deleted files counts as in use, as Tru64 counts it so until the file is gone. |
 | `<tags>: the list of free tags of page <p> goes to ...`, `<tags>: the list of pages with free tags goes to page <p>, which ...` | A list of free tags is wrong. |
 | `<tags>: <n> free tags of page <p> are not in its list.`, `<tags>: <n> pages with free tags are not in the list of these.` | Leak. |
 
@@ -1042,9 +1051,134 @@ Frags and quotas (each line begins with `Fileset "<name>":`):
 | `the quota file of the users, tag <n>, does not exist.` (or `groups`) | A quota file is lost. |
 | `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right. |
 
-#### A damaged volume
+### Writing the log: -p and -y
 
-No option of `fsck_advfs` repairs a volume of Tru64.
+Tru64 writes changes of metadata to its log first.  After a crash, some of them
+are only there.  `-p` and `-y` write them to their places on the volume.  This
+is the only thing that they write.
+
+**Make a copy of each volume first.**  For an image:
+
+```
+$ cp --sparse=always volume.img copy.img
+```
+
+For a device, use `dd` to make an image of it.
+
+A volume that was not unmounted, here a copy of the generated image
+`v4-dirtylog.img`:
+
+```
+$ fsck_advfs -p v4-dirtylog.img
+The domain was not unmounted.  The last changes of 1 pages are taken from the log.
+[LEAK] Fileset "dirty": user 3 has 0 files with 0 blocks, but the quota file says 1 with 12304.
+[LEAK] Fileset "dirty": user 7 has 1 files with 2 blocks, but the quota file says 0 with 0.
+[LEAK] Fileset "dirty": user 8 has 1 files with 16 blocks, but the quota file says 0 with 0.
+[LEAK] Fileset "dirty": user 9 has 1 files with 12304 blocks, but the quota file says 0 with 0.
+[LEAK] Fileset "dirty": user 100 has 1 files with 16 blocks, but the quota file says 3 with 34.
+The log is written to the volume now.  You should have a copy of the volume.
+1 filesets, 15 files, 20 of 56 mcells in use
+CLEAN: the log was replayed, 5 leaks
+```
+
+#### What happens
+
+1. The log is applied in memory, and the whole result is checked, as with `-n`.
+2. If the check finds no error and nothing else
+   [speaks against it](#when-nothing-is-written), the changed pages are written.
+3. The log gets a new record, so that the old ones are not replayed again.
+4. The volume is marked as unmounted.
+5. The volume is checked once more.  The last lines are about what is on it now.
+
+If the run is stopped, or the power fails, run `fsck_advfs` again with the same
+option.  It does the same again.
+
+#### A volume that needs nothing
+
+A clean volume is not changed:
+
+```
+$ fsck_advfs -p v4-basic.img
+1 filesets, 15 files, 20 of 56 mcells in use
+CLEAN
+```
+
+This is so if the domain was unmounted and the disk has all that the log has.
+It also holds for version 2, clones and several volumes.  A volume of version 4
+can have changes in its log after a clean unmount.  Then they are written, as
+after a crash.
+
+`-p` and `-y` need write access to the volume, also if there is nothing to
+write.  A second run after a repair finds nothing to write.
+
+#### What -p does not do, but -y does
+
+The end of the log can be incomplete, because the last write to it did not
+finish.  These pages are left out.  Up to 32 of them are normal after a crash,
+and `-p` writes the log.  With more, the last changes can be missing.  `-p` then
+writes nothing and `-y` writes the log.  What was in those pages is lost.
+
+#### When nothing is written
+
+The message ends with `: nothing was written.`  The last line is then
+`NOT CLEAN: the log has to be replayed`.  With errors or read errors it says
+that instead.
+
+| Message begins with | Why | What to do |
+|---------------------|-----|------------|
+| `A volume made by Tru64 UNIX with errors cannot be repaired yet` | The check found errors, also after the log was applied in memory. | See [A damaged volume](#a-damaged-volume). |
+| `Volumes older than version 3 are only checked` | A volume of the domain has version 2 or older. | Save the files with `-S`, or move them with [`advfs-migrate`](advfs-migrate.md). |
+| `Domains with more than one volume are only checked` | Writing them is not built yet. | The same. |
+| `Domains with clones are only checked` | Writing them is not built yet. | The same. |
+| `Only Tru64 UNIX can take back the changes that were not finished` | The log has changes that were started and not completed. | Mount the volume on a Tru64 system, which finishes the recovery.  Without one, save the files with `-S`. |
+| `The last changes can be missing, so this needs -y` | More than 32 pages at the end of the log are left out.  Only with `-p`. | Make a copy, then use `-y`.  Or save the files with `-S` first. |
+| `Not everything could be read` | There are read errors.  The exit status is 8. | Copy the device to an image and work on the image. |
+
+For example, a copy of the generated image `v4-clone.img` whose volume was
+marked as mounted:
+
+```
+$ fsck_advfs -p v4-clone.img
+The domain was not unmounted.  The last changes of 0 pages are taken from the log.
+Domains with clones are only checked: nothing was written.
+2 filesets, 62 files, 72 of 3640 mcells in use
+NOT CLEAN: the log has to be replayed
+```
+
+If a volume of the domain is missing, the last line is
+`INCOMPLETE: give all volumes of the domain, and no others`, and nothing is
+written.
+
+#### Other messages
+
+| Message | Meaning and what to do |
+|---------|------------------------|
+| `The log is written to the volume now.  You should have a copy of the volume.` | Writing starts.  A signal (hang-up, interrupt or terminate) waits until it is done. |
+| `[ERR]  writing the changes failed; run fsck again` | A write or a flush failed.  Check the device, copy it if it may be failing, and run the same command again.  The exit status is 8.  No `CLEAN` or `NOT CLEAN` line follows. |
+| `[ERR]  not enough memory: nothing was written` | Run it again with more free memory.  The exit status is 8. |
+| `[ERR]  the log cannot be written to this volume: nothing was written` | The program cannot write this log safely.  Save the files with `-S`.  The exit status is 8. |
+| `<volume>: it is in use by a loop device` | The image was given to a loop device while `fsck_advfs` ran.  Nothing was written.  Detach it and run again.  The exit status is 8. |
+
+A volume that cannot be opened for writing is refused before the check, for
+example with `<volume>: Permission denied`,
+`<volume>: the device is mounted or in use` or
+`<volume>: another program is changing it`.  The exit status is 8.
+
+#### Exit status of -p and -y
+
+| Code | Last line | Meaning |
+|------|-----------|---------|
+| 0 | `CLEAN` or `CLEAN: <n> leaks` | Nothing had to be written. |
+| 0 | `CLEAN: the log was replayed` or `CLEAN: the log was replayed, <n> leaks` | The log was written.  The status is 0, not 1. |
+| 4 | `NOT CLEAN: the log has to be replayed` | `fsck_advfs` refuses.  Nothing was written. |
+| 4 | `NOT CLEAN: <e> errors, <l> leaks` | There are errors.  Nothing was written. |
+| 4 | `NOT CLEAN: <n> leaks` or `NOT CLEAN: the log was replayed, <n> leaks` | `--strict` was given and there are leaks.  In the second case the log was written. |
+| 8 | | A read or write error, a missing volume, a volume that cannot be opened, or not enough memory. |
+
+### A damaged volume
+
+`-p` and `-y` do not repair damage on a volume of Tru64 yet.  See
+[the plan](../40_design/tru64_repair_plan.md).
 
 1. Make a copy of each volume, and work on the copies.
 2. Save the files with `-S`, see below, or move them to a new volume with
@@ -1296,13 +1430,14 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 | Code | Meaning |
 |------|---------|
 | 0 | Clean.  Also: only leaks, without `--strict`. |
-| 1 | Errors or leaks were repaired. |
+| 1 | Errors or leaks were repaired.  Not used for volumes of Tru64 UNIX. |
 | 4 | Errors are left.  With `--strict`, also: leaks are left. |
 | 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, a volume of the domain is missing, or not enough memory. |
 | 16 | Wrong usage. |
 
 `-p` or `-y` exit with 0 if the journal replay was all there was to do, even
-though the volume was written.
+though the volume was written.  For volumes of Tru64 UNIX see
+[Exit status of -p and -y](#exit-status-of--p-and--y).
 
 With `-S`, the codes are:
 

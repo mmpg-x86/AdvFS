@@ -305,9 +305,12 @@ versions 2, 3 and 4.  Nothing is ever written to them.  `replay` without
 
 ```
 $ advfs-replay v4-dirtylog.img replay
-v4-dirtylog.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb metadump" can read it.  Nothing was changed
+v4-dirtylog.img: a volume made by Tru64 UNIX; only "fsck_advfs", which checks it and saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can use it.  Nothing was changed
 advfs-replay: "replay --dry-run" shows what is only in its log
 ```
+
+[`fsck_advfs -p` or `-y`](fsck_advfs.md#writing-the-log--p-and--y) can write
+the log to the volume.
 
 This is so with `--to-lsn` too.  `replay --dry-run --to-lsn n` says
 `--to-lsn is not for volumes made by Tru64 UNIX` and exits with 2.  Give the

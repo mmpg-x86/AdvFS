@@ -123,17 +123,18 @@ volume on Tru64.
 |---------|------------------------------|
 | Linux kernel module | Mounts it read-only. With the option `tru64_write`, which is for tests only, it overwrites blocks that a file already has, changes the size and owner of files, and makes new files and names. It does not remove or rename files. |
 | [`fsck_advfs -n`](fsck_advfs.md#the-check) | Checks it. |
+| [`fsck_advfs -p`, `-y`](fsck_advfs.md#writing-the-log--p-and--y) | Writes its log to it, for example after a crash. |
 | [`fsck_advfs -S`](fsck_advfs.md#volumes-of-tru64-unix) | Copies the files out. |
 | [`advfs-migrate`](advfs-migrate.md) | Copies the files to a new volume. |
 | [`advfsdb`](advfsdb.md#volumes-made-by-tru64-unix) | Shows what is on it, and copies its files or its [metadata](advfsdb.md#copying-volumes-of-tru64-unix). |
 | [`advfs-replay`](advfs-replay.md#volumes-made-by-tru64-unix) `scan`, `dump`, `verify`, `replay --dry-run` | Shows the log. |
 
-The other tools refuse it, and so do `fsck_advfs -p` and `-y`, and `advfsdb`
+The other tools refuse it, and so does `advfsdb`
 with `--rw` or with `log`, `export`, `frag`, `repair` or `poke`.
 
 ```
-$ fsck_advfs -p t.img
-t.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can read it.  Nothing was changed
+$ advfsdb --rw t.img ls
+t.img: a volume made by Tru64 UNIX; only "fsck_advfs", which checks it and saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can use it.  Nothing was changed
 ```
 
 ### What is on the new volume

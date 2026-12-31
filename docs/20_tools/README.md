@@ -14,6 +14,7 @@ tools are tested.
 | Make a new volume in the layout of Tru64 UNIX | `mkfs_advfs -T` | [mkfs_advfs.md](mkfs_advfs.md#volumes-in-the-layout-of-tru64-unix) |
 | Check and repair, copy files out | `fsck_advfs` | [fsck_advfs.md](fsck_advfs.md) |
 | Check a volume made by Tru64 UNIX | `fsck_advfs -n` | [fsck_advfs.md](fsck_advfs.md#the-check) |
+| Write the log of a Tru64 volume after a crash (make a copy first) | `fsck_advfs -p` | [fsck_advfs.md](fsck_advfs.md#writing-the-log--p-and--y) |
 | Copy files off a volume made by Tru64 UNIX | `fsck_advfs -S` | [fsck_advfs.md](fsck_advfs.md#volumes-of-tru64-unix) |
 | Look at what is on such a volume | `advfsdb` | [advfsdb.md](advfsdb.md#volumes-made-by-tru64-unix) |
 | Copy the metadata of such a volume, to send it to others | `advfsdb metadump` | [advfsdb.md](advfsdb.md#copying-volumes-of-tru64-unix) |
@@ -150,8 +151,10 @@ one of version 4.
   `fsck_advfs -n`, to check them, by `fsck_advfs -S` and `advfs-migrate`, to
   copy their files out, and by `advfsdb`, to look at them, to copy their files
   or their metadata.  Besides these,
-  [`advfs-replay`](advfs-replay.md#volumes-made-by-tru64-unix) shows their log.
-  Nothing repairs them.  `advfsdb` refuses `log`, `export`, `frag`, `repair`,
+  [`advfs-replay`](advfs-replay.md#volumes-made-by-tru64-unix) shows their log,
+  and `fsck_advfs -p` and `-y`
+  [write it to the volume](fsck_advfs.md#writing-the-log--p-and--y).  Nothing
+  repairs damage on them yet.  `advfsdb` refuses `log`, `export`, `frag`, `repair`,
   `poke` and `--rw` for them.  The other tools and modes refuse them.  Support is
   limited to
   [what was tested](../50_validation/tru64_images.md#what-was-tested), and no

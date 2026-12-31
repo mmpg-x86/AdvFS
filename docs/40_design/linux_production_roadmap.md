@@ -17,6 +17,7 @@ Related files:
 | [tru64_layout.md](tru64_layout.md) | The Tru64 layout: what is known and guessed, and how writing is built |
 | [format_v5.md](format_v5.md) | The design of format version 5 (paused) |
 | [tru64_write_steps.md](tru64_write_steps.md) | How each change to a Tru64 volume goes to the disk, and the known limits |
+| [tru64_repair_plan.md](tru64_repair_plan.md) | The steps in which `fsck_advfs` learns to repair Tru64 volumes |
 | [results.md](../50_validation/results.md) | Test results by code and format |
 | [clones.md](clones.md) | How clones work |
 | [unwritten_space.md](unwritten_space.md) | Options for `fallocate()` without unwritten space |
