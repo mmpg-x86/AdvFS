@@ -107,11 +107,12 @@ def judge(img, what, crashed=False, hp=True, deleted=False, torn=False):
         found = [l for l in log.splitlines() if l.strip() and not any(x in l for x in (
             '| INFO |', '| SUMMARY |', 'the log is marked as empty', 'rootTagVolume via'))]
         if deleted and 'deferred delete list' in log:
-            # It frees them too, with their tags and blocks, and that is all it may do
+            # It frees them too, with their tags, blocks and frags, and that is all it may do
             found = [l for l in found if not re.search(
                 "deferred delete list|to the free mcell list|to free list|numAllocTmaps|SBM page \\d+ fixed|"
                 "Mismatch in SBM (XOR|data)|Corrected the SBM|incorrectly marked used|Modifying fileset \\S+ tag page \\d+'s (header|records)|"
-                "Corrected fileset \\S+ tag file", l)]
+                "Corrected fileset \\S+ (tag|frag) file|frag group \\d+'s free frag list|Added group \\d+ to \\d+K frag free|"
+                "nextFreeGrp from|lastFreeGrp from", l)]
         if found or r.returncode or '| Completed' not in log:
             fail('%s: fixfdmn: %d %s' % (what, r.returncode, '\n'.join(found)[-600:] or r.stdout[-300:]))
 
@@ -517,6 +518,40 @@ def no_frags(rnd, name, old, opts):
     judge(img, name + ' without frags')
     keep(img, name + '-no-frags')
     print('%s: %d frags given back, %d files could not be deleted' % (name, n, refused), flush=True)
+
+def deleted_frags(rnd, name, old, opts):
+    """Files without a name have theirs until the end, also after a crash"""
+    put(old)
+    if not mount(opts):
+        return
+    pool = files()
+    rnd.shuffle(pool)
+    fds = []
+    for f in pool:
+        if len(fds) == 5:
+            break
+        fd = os.open(f.path, os.O_RDONLY)
+        try:
+            os.unlink(f.path)
+            fds.append(fd)
+        except OSError as e:
+            if e.errno != errno.EOPNOTSUPP:
+                raise
+            os.close(fd)
+    run('sync')
+    crash = get(len(old))
+    for fd in fds:
+        os.close(fd)
+    umount()
+    judge(get(len(old)), name + ' deleted files with frags')
+    img = hp_recovery(crash, name) if os.access('/images/recover', os.X_OK) else None
+    if img:
+        judge(img, name + ' deleted files with frags, recovery of HP', deleted=True)
+    put(crash)
+    if mount(opts):
+        umount()
+        judge(get(len(old)), name + ' deleted files with frags, after a crash')
+    print('%s: %d deleted files with frags' % (name, len(fds)), flush=True)
 
 def full_frags(rnd, name, old, opts):
     """There is no page for a frag, so the file stays as it is"""
@@ -2125,6 +2160,7 @@ for name in [c for c in cases if c in me] or cases:
         histories(rnd, name, old, opts, 400)
         together(rnd, name, old, opts, 12)
         no_frags(rnd, name, old, opts)
+        deleted_frags(rnd, name, old, opts)
         full_frags(rnd, name, old, opts)
     elif not crash:
         histories(rnd, name, old, opts, 250)
