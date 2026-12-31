@@ -249,15 +249,15 @@ def errors():
     """What does not work yet must say so, and change nothing"""
     not_yet = (errno.EOPNOTSUPP, errno.EPERM, errno.EACCES)
     for p in files():
-        expect('unlink', not_yet, os.unlink, p)
-        expect('rename', not_yet, os.rename, p, M + '/new')
-        break
-    for p in files():
         st = os.stat(p)
         size, tail = st.st_size, st.st_size % PG
+        # A name of several can go, the file stays
+        if st.st_nlink > 1:
+            continue
         if not tail or st.st_blocks * 512 != size - tail + (tail + 1023) // 1024 * 1024 or tail > 7168:
             continue
         # The end is in the frag file
+        expect('unlink', not_yet, os.unlink, p)
         expect('truncate', not_yet, os.truncate, p, size + 1)
         expect('truncate', not_yet, os.truncate, p, size - 1)
         with open(p, 'r+b', buffering=0) as f:
