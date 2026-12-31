@@ -621,7 +621,7 @@ static int t64_new_name(advfs_idmap_t *idmap, struct inode *dir,
 	if (new.len > T64_LINK_LEN)
 		return -ENAMETOOLONG;
 	/* An ACL that new files get can be in there */
-	err = t64_no_properties(dir);
+	err = t64_no_acl(dir);
 	if (!err)
 		err = t64_get_inherit(dir, &new.inherit);
 	if (!err)

@@ -599,23 +599,6 @@ const struct file_operations t64_rw_file_fops = {
 	.compat_ioctl	= t64_ioctl,
 };
 
-/* The property list can have an ACL, which has a copy of the mode */
-int t64_no_properties(struct inode *inode)
-{
-	const struct t64_inode *ti = T64_I(inode);
-	struct t64_mcell *mc = kmalloc(sizeof(*mc), GFP_KERNEL);
-	const void *rec;
-
-	if (!mc)
-		return -ENOMEM;
-	rec = t64_find_in_chain(inode->i_sb, false, ti->vd, ti->mcid,
-	    T64_BSR_PROPLIST_HEAD, 0, NULL, mc);
-	kfree(mc);
-	if (!IS_ERR(rec))
-		return -EOPNOTSUPP;
-	return PTR_ERR(rec) == -ENODATA ? 0 : PTR_ERR(rec);
-}
-
 /* A file gets another size. Called with the inode lock. */
 static int t64_set_size(struct inode *inode, loff_t size)
 {
@@ -669,7 +652,7 @@ int t64_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	if (err)
 		return err;
 	if ((attr->ia_valid & ATTR_MODE) && attr->ia_mode != inode->i_mode) {
-		err = t64_no_properties(inode);
+		err = t64_no_acl(inode);
 		if (err)
 			return err;
 	}

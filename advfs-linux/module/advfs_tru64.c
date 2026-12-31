@@ -1440,6 +1440,7 @@ static void t64_init_once(void *p)
 
 	mutex_init(&ti->map_lock);
 	init_rwsem(&ti->map_sem);
+	init_rwsem(&ti->attr_sem);
 	inode_init_once(&ti->vfs_inode);
 }
 
