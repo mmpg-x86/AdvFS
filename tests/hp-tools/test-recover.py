@@ -57,7 +57,7 @@ class Log:
                           level, rpass)
         if not new:             # it belongs to the one before
             recs = self.dom.log_recs
-            recs[-1] = recs[-1][:4] + (recs[-2][4],)
+            recs[-1] = recs[-1][:4] + (recs[-2][4],) + recs[-1][5:]
         self.states.append((at + off, bytes(data)))
 
     def uid(self, uid, whole=False, **kw):
