@@ -589,6 +589,35 @@ page_look(const struct log *log, const advfs_log_pg_t *pg, uint8_t state)
 	    ADVFS_T64_LOGPG_CUT;
 }
 
+/*
+ * Whether the pages that are missing between the end and the newest page still
+ * have what was there before.  They are written together, so after a crash some
+ * can be on the disk without those in front of them.  Many of them are no single
+ * write, and a page that has something else was damaged.
+ */
+static bool
+never_written(const struct log *log, uint32_t newest)
+{
+	const uint32_t last = ADVFS_R32(log->pg[log->end].hdr.thisPageLSN.num);
+	uint32_t i, n = 0, l;
+	const uint32_t dist = (newest + log->pages - log->end) % log->pages;
+
+	if (dist >= log->pages / 4U)
+		return false;
+	for (i = 1; i < dist; i++) {
+		const uint32_t page = (log->end + i) % log->pages;
+
+		l = ADVFS_R32(log->pg[page].hdr.thisPageLSN.num);
+		if (log->state[page] != 0 && advfs_t64_lsn_gt(l, last))
+			continue;
+		if (!is_page(log, &log->pg[page]) || (log->state[page] == 0 &&
+		    !is_blank(&log->pg[page])))
+			return false;
+		n++;
+	}
+	return n > 0;
+}
+
 /* Pages can reach the disk in any order.  So the log ends before the first one
  * that is missing.  With *none nothing was ever written to it. */
 static int
@@ -625,7 +654,10 @@ end_find(struct log *log, bool *none)
 			return rc;
 		if (again)
 			continue;
-		log->res->cut |= log->end != newest;
+		if (log->end != newest && never_written(log, newest))
+			log->res->torn = true;
+		else
+			log->res->cut |= log->end != newest;
 		log->res->torn |= !(log->state[log->end] & LP_COMPLETE);
 		return ADVFS_E_OK;
 	}
