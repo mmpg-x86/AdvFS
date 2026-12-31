@@ -206,6 +206,11 @@ triage() {
 			# What it has counted, the number of power cuts say
 			grep -ahE '^\[[0-9]+\] [0-9]+ rounds' "$d"/{long,faults}.txt 2>/dev/null |
 			    tail -n 1 >> "$1/tally.txt"
+			# And which format its volumes had. One mount of version 4 is from before the
+			# test, by the harness.
+			[ ! -f "$d/console.log" ] || echo "$t: mounts of version 5:" \
+			    "$(grep -acE 'version 5, [0-9]+ volumes' "$d/console.log"), of version 4:" \
+			    "$(grep -ac 'mounted (ODS v4' "$d/console.log")" >> "$1/tally.txt"
 			rm -r -f "${d:?}"
 			continue
 		else
