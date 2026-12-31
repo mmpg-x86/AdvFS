@@ -855,7 +855,9 @@ static void transaction(bool alone)
 	err = t64_txn_commit_alone(&sb);
 	CHECK(!err || (err == -EIO && has_failed));
 	if (!err) {
-		durable_txn = last_txn;
+		/* Without a change there is no record, and no flush either */
+		if (nr_acts > first)
+			durable_txn = last_txn;
 		check_places();
 	}
 }
