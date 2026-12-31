@@ -850,8 +850,10 @@ volumes.
 `-p` and `-y` refuse such volumes and exit with 8.
 [`advfs-migrate`](advfs-migrate.md) reads them too, and
 [`advfsdb`](advfsdb.md#volumes-made-by-tru64-unix) shows what is on them.  It
-refuses `--rw` and some of its commands.  The other tools that open volumes
-refuse them, each with its own exit status:
+refuses `--rw` and some of its commands.
+[`advfs-replay`](advfs-replay.md#volumes-made-by-tru64-unix) shows their log, and
+refuses its other commands.  The other tools that open volumes refuse them, each
+with its own exit status:
 
 ```
 x.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can read it.  Nothing was changed

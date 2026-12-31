@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Images in the Tru64 layout, what fsck_advfs says about them, what it and
-# advfs-migrate copy out of them, what advfsdb shows, what its metadump does,
-# and what mkfs_advfs -T makes.  All are built with the sanitizers here.
+# advfs-migrate copy out of them, what advfsdb and advfs-replay show, what the
+# metadump of advfsdb does, and what mkfs_advfs -T makes.  All are built with the
+# sanitizers here.
 CC      ?= cc
 CFLAGS   = -std=c99 -Wall -Wextra -Werror -O1 -g \
            -fsanitize=address,undefined -fno-sanitize-recover=undefined \
@@ -21,7 +22,7 @@ SALVAGE_TMPDIR ?= $(TMPDIR)
 
 .PHONY: all check clean
 
-all: fsck_san migrate_san advfsdb_san mkfs_san $(IMAGES)/done
+all: fsck_san migrate_san advfsdb_san replay_san mkfs_san $(IMAGES)/done
 
 fsck_san: ../../tools/fsck/main.c $(LIBS) $(HDRS)
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
@@ -31,6 +32,10 @@ migrate_san: ../../tools/advfs-migrate/main.c $(LIBS) $(HDRS)
 
 advfsdb_san: $(wildcard ../../tools/advfsdb/*.c) $(LIBS) $(HDRS) \
     ../../tools/advfsdb/db.h
+	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
+
+replay_san: $(wildcard ../../tools/advfs-replay/*.c) $(LIBS) $(HDRS) \
+    ../../tools/advfs-replay/replay.h
 	$(CC) $(CFLAGS) -o $@ $(filter %.c,$^)
 
 mkfs_san: $(wildcard ../../tools/mkfs/*.c) $(LIBS) $(HDRS) \
@@ -48,7 +53,8 @@ check: all
 	python3 test-metadump.py ./advfsdb_san ./fsck_san $(IMAGES) $(SEED) \
 	    $(DUMPS)
 	python3 test-advfsdb.py ./advfsdb_san $(IMAGES) $(SEED) $(LOOKS)
+	python3 test-replay.py ./replay_san $(IMAGES) $(SEED) $(RUNS)
 	PYTHONDONTWRITEBYTECODE=1 python3 test-mkfs.py ./mkfs_san ./fsck_san
 
 clean:
-	rm -rf fsck_san migrate_san advfsdb_san mkfs_san images
+	rm -rf fsck_san migrate_san advfsdb_san replay_san mkfs_san images

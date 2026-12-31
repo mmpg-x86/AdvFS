@@ -126,6 +126,7 @@ volume on Tru64.
 | [`fsck_advfs -S`](fsck_advfs.md#volumes-of-tru64-unix) | Copies the files out. |
 | [`advfs-migrate`](advfs-migrate.md) | Copies the files to a new volume. |
 | [`advfsdb`](advfsdb.md#volumes-made-by-tru64-unix) | Shows what is on it, and copies its files or its [metadata](advfsdb.md#copying-volumes-of-tru64-unix). |
+| [`advfs-replay`](advfs-replay.md#volumes-made-by-tru64-unix) `scan`, `dump`, `verify`, `replay --dry-run` | Shows the log. |
 
 The other tools refuse it, and so do `fsck_advfs -p` and `-y`, and `advfsdb`
 with `--rw` or with `log`, `export`, `frag`, `repair` or `poke`.
