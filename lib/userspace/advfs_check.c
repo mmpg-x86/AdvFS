@@ -4890,6 +4890,8 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 			free(old);
 		}
 		done(ck, rc, "separating the blocks");
+		if (rc != ADVFS_E_OK)
+			ck->mixed = true;
 		/* These are the first ones of the run */
 		if (rc == ADVFS_E_OK && zeros > 0)
 			fprintf(ck->opt->out, "        tag %u: pages %u-%u led "
