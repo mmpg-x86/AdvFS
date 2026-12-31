@@ -728,6 +728,8 @@ static const char *t64_why_not(struct super_block *sb,
 		return "it has more than one volume";
 	if (ts->norecovery)
 		return "the log was not replayed";
+	if (end->skipped)
+		return "the end of its log is damaged";
 	if (end->incomplete)
 		return "only Tru64 can undo the changes that were not finished";
 	if (ts->bad_sets)

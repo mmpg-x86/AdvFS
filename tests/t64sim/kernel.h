@@ -248,6 +248,16 @@ static inline void *__xa_cmpxchg(struct xarray *x, unsigned long i, void *old,
 
 /* ---- locks and work ---- */
 
+static inline void *memchr_inv(const void *p, int c, size_t len)
+{
+	const unsigned char *s = p;
+
+	for (; len; s++, len--)
+		if (*s != (unsigned char)c)
+			return (void *)s;
+	return NULL;
+}
+
 struct mutex {
 	bool held;
 };
