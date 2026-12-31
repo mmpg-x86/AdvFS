@@ -251,6 +251,9 @@ def errors():
     for p in files():
         st = os.stat(p)
         size, tail = st.st_size, st.st_size % PG
+        # A name of several can go, the file stays
+        if st.st_nlink > 1:
+            continue
         if not tail or st.st_blocks * 512 != size - tail + (tail + 1023) // 1024 * 1024 or tail > 7168:
             continue
         # The end is in the frag file
