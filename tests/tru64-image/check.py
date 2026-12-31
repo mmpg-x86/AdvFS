@@ -6,9 +6,11 @@
 # the mcells, frag groups, directory pages and index files.  It does not
 # show that the layout is right: it shares the constants of the writer.
 """Usage: check.py [-c] [-d] volume-1 [volume-2 ...]
+       check.py -m volume
 -c: after a crash, which can leave files with blocks behind their ends
     (a program can have reserved them too, with FALLOC_FL_KEEP_SIZE)
--d: there can be deleted files that still have blocks and mcells"""
+-d: there can be deleted files that still have blocks and mcells
+-m: only look if it was unmounted. If not, 1 is returned"""
 
 import mmap
 import struct
@@ -444,6 +446,12 @@ class Dom:
 def main():
     global CRASHED, DELETED
     vols = sys.argv[1:]
+    if vols[0] == '-m':
+        v, attr, at = Vol(vols[1]), {}, 32 * 512 + 16
+        while 3 not in attr:
+            attr = dict(v.recs(at))
+            at = 32 * 512 + 16 + struct.unpack_from('<I', v.d, at)[0] * 292
+        return struct.unpack_from('<I', attr[3], 8)[0] == 1
     while vols[0] in ('-c', '-d'):
         if vols.pop(0) == '-c':
             CRASHED = True
