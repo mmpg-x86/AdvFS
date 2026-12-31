@@ -1936,6 +1936,7 @@ static int t64_load_sets(struct super_block *sb)
 		set->frag_tag = le32_to_cpu(ba->frag_tag.num);
 		set->root_tag = le32_to_cpu(ba->root_tag.num);
 		set->root_seq = le32_to_cpu(ba->root_tag.seq);
+		set->tags_tag = le32_to_cpu(ba->tags_tag.num);
 		for (i = 0; i < T64_QUOTAS; i++) {
 			set->quota_tag[i] = le32_to_cpu(ba->quota_tag[i].num);
 			set->quota_seq[i] = le32_to_cpu(ba->quota_tag[i].seq);

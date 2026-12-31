@@ -200,8 +200,11 @@ can have 65,533 links.
 | With an index file | Refused | Refused |
 | With a property list | Refused | Allowed |
 | Striped, not logged, or one of its blocks counts as free | Refused | Refused |
+| `.tags` | Refused | Refused |
 
-The call gets `EOPNOTSUPP`. A name added to a directory with an index would
+The call gets `EOPNOTSUPP`, or `EACCES` for `.tags`, as on Tru64. There a name
+in `.tags` is the number of a file. The attributes of the fileset have the number
+of `.tags`, so it cannot be removed either. A name added to a directory with an index would
 have to go into the index too, which the module cannot write yet. A property
 list can hold an ACL that new files get, which the module does not apply.
 
@@ -298,6 +301,7 @@ that were cut off from a file.
 A directory must be empty. The removal of the last name is refused with
 `EOPNOTSUPP` for a file whose end is in a fragment, for a directory with an index, for a striped file, for a file
 whose first mcell is not on volume 1 and for a quota file (`t64_can_delete()`).
+A file with a block that belongs to a reserved file gets `EUCLEAN`.
 A file with blocks that are free in the bitmap gets `EUCLEAN`. A name in a
 directory that the module cannot change (with an index, striped or not logged)
 cannot be removed either.

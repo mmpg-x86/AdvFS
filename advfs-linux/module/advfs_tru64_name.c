@@ -200,6 +200,9 @@ static int t64_can_change_dir(struct inode *dir)
 
 	if (!T64_SB(dir->i_sb)->jnl)
 		return -EROFS;
+	/* On Tru64 the names in it are the numbers of files */
+	if (dir->i_ino == ti->set->tags_tag)
+		return -EACCES;
 	if (ti->indexed || ti->doubtful || !ti->logged ||
 	    ti->file.map.stripes != 1 || ti->file.map.striped)
 		return -EOPNOTSUPP;

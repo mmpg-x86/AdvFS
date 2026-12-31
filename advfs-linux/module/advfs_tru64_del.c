@@ -94,6 +94,9 @@ int t64_can_delete(struct inode *inode)
 {
 	const struct t64_inode *ti = T64_I(inode);
 
+	/* The fileset has its number */
+	if (inode->i_ino == ti->set->tags_tag)
+		return -EACCES;
 	if (ti->doubtful)
 		return -EUCLEAN;
 	/* A frag cannot be given back yet, nor the index of a directory */
@@ -136,8 +139,8 @@ static int t64_free_some(struct inode *inode, bool *done)
 	const struct t64_mcell_at first = { .vd = ti->vd, .mcid = ti->mcid };
 	struct super_block *sb = inode->i_sb;
 	const struct t64_mcell *more;
-	const struct t64_xtnts *xr;
 	struct t64_mcell_at at;
+	const struct t64_xtnts *xr;
 	struct t64_mcell *mc;
 	u32 n;
 	int err;

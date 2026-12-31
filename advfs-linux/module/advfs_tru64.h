@@ -315,6 +315,7 @@ struct t64_set {
 	u32 tag, tag_seq;
 	u32 orig_tag;
 	u32 root_tag, root_seq;
+	u32 tags_tag;			/* the directory .tags */
 	u32 frag_tag;
 	u32 tag_pages;			/* that are initialized */
 	struct t64_mcell_at tagdir_at;	/* its primary mcell */
