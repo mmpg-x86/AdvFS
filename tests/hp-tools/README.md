@@ -8,7 +8,8 @@ what a wrong idea of the format hides from our own checkers.
     make get                            # loads HP's source, 2 MB, once
     make check                          # the volumes of tests/tru64-image,
                                         # what advfsdb metadump makes of them,
-                                        # and new volumes of mkfs_advfs -T
+                                        # new volumes of mkfs_advfs -T, and logs
+                                        # of the generator and of our writer
     make judge VOLUMES="1.img 2.img"    # all volumes of one domain
 
 The new volumes have 8 MiB, 64 MiB, 3 GiB with a log of 64 MiB, and 2047 GiB.
@@ -64,6 +65,16 @@ three passes of the recovery, where a record names the pass it is for:
 - In the data pass come the records for all other files, such as directories and
   tag directories of file sets, and only if they name the data pass. One that
   names the metadata pass is never applied.
+
+`test-log-writer.py` tests `lib/advfs/advfs_t64_log.c`, which writes the log for
+the kernel module. HP's recovery replays what it wrote, and every byte is
+compared, so the writer and the recovery are checked against each other. The
+Makefile builds the library as `build/log-writer.so`, and the test calls it from
+Python. It has small and large records, a log that goes round, pages that are
+lost or torn in a crash, and random records. `make check` runs it. After that it
+can be run alone with another seed:
+
+    python3 test-log-writer.py 7
 
 ## What fixfdmn gets wrong, or does not know
 

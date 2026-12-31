@@ -102,9 +102,11 @@ def one_file(name, p, want):
     if st.st_nlink != int(nlink):
         fail(name, 'has', st.st_nlink, 'links')
     if kind == 'f':
+        digest = hashlib.md5()
         with open(p, 'rb') as f:
-            data = f.read()
-        if len(data) != int(size) or hashlib.md5(data).hexdigest() != md5:
+            for chunk in iter(lambda: f.read(1024 * 1024), b''):
+                digest.update(chunk)
+        if st.st_size != int(size) or digest.hexdigest() != md5:
             fail(name, 'has other data')
 
 

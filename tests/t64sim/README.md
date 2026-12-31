@@ -17,6 +17,12 @@ replays the log. After random crashes it checks what the replay finds.
 once, so the limits for that are reached. `sim-san` has the address and undefined
 behaviour sanitizers.
 
+Every simulator invocation first checks replay writeback with a clean buffer
+and a pinned buffer. It checks the XArray lock at lookup, buffer lifetime at
+unlock, unlocked I/O, an I/O failure, retry and reclamation. Run just this
+check with `/tmp/t64sim/sim-san 1 0` after building. This is a deterministic
+ownership check. Concurrent reclaim still needs kernel testing.
+
 ## What a history is
 
 A seed is one history: one or two volumes with a log of 512 pages, and up to 160
