@@ -654,6 +654,7 @@ end_find(struct log *log, bool *none)
 			return rc;
 		if (again)
 			continue;
+		log->res->left = (newest + log->pages - log->end) % log->pages;
 		if (log->end != newest && never_written(log, newest))
 			log->res->torn = true;
 		else

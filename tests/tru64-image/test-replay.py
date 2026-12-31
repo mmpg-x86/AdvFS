@@ -207,30 +207,34 @@ def gap(t, version):
     d = domain(t, version)
     bmt = rsvd_tag(1, M_BMT if version >= 4 else M_RBMT)
     first = len(d.log_recs)
-    for i in range(400):
-        d.log_done([(SET_ROOT, bmt, 0, [(4000 + 8 * i, b'%8d' % i)])])
+    for i in range(2500):
+        d.log_done([(SET_ROOT, bmt, 0, [(4000 + 8 * (i % 400), b'%8d' % i)])])
     d.write_log(first)
     v = d.vols[0]
     data, log = bytes(v.mm), d.log_blk * BLK
     path = [v.path]
     last = int(re.search(r'and ends on page (\d+)', t.want(
         path, 'verify', 0))[1])
-    if last < 5:
+    if last < 40:
         sys.exit('the log is too short')
 
-    def without(what, new, rc, *texts):
+    def without(what, new, rc, *texts, back=1):
         bad = bytearray(data)
-        at = log + (last - 1) * PG
+        at = log + (last - back) * PG
         bad[at:at + PG] = new
         out = t.want(t.write(bad), 'verify', rc,
-                     'ends on page %d,' % (last - 2), *texts)
+                     'ends on page %d,' % (last - back - 1), *texts)
+        if ('These are many' in out) != (rc == 0 and back > 31):
+            fail('version', version, what, out)
         if ('its end is left out' in out) != (rc != 0):
             fail('version', version, what, out)
 
     # Nothing was there before, or what the log had a round earlier
     new = data[log + (last + 2) * PG:log + (last + 3) * PG]
-    without('never written', new, 0, 'last write is not complete',
-            '^verify: OK')
+    for back in (1, 31, 32):
+        without('never written', new, 0, 'last write is not complete, and '
+                '%d pages at the end are left out' % (back + 1), '^verify: OK',
+                back=back)
     old = data[log + PG:log + 2 * PG]
     without('an older one', old, 0, 'last write is not complete',
             '^verify: OK')
