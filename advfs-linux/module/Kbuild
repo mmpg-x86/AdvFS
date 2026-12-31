@@ -13,6 +13,7 @@ advfs-y += advfs_dindex.o
 advfs-y += advfs_file.o
 advfs-y += advfs_xattr.o
 advfs-y += advfs_iomap.o
+advfs-y += advfs_unwritten.o
 advfs-y += advfs_alloc.o
 advfs-y += advfs_meta.o
 advfs-y += advfs_ftx.o

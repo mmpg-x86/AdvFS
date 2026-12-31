@@ -41,7 +41,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->xt_gen = 0;
 	ii->pending = RB_ROOT;
 	ii->tail_clear = false;
-	ii->safe_size = 0;
+	advfs_uw_init_inode(&ii->uw);
 	ii->size_cuts = 0;
 	ii->bsd_flags = 0;
 	ii->dir_tag = (advfs_tag_t){ };
@@ -511,6 +511,7 @@ void advfs_evict_inode(struct inode *inode)
 	struct rb_node *node;
 
 	truncate_inode_pages_final(&inode->i_data);
+	advfs_uw_cut(inode, &ii->uw, 0);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0)
 	invalidate_inode_buffers(inode);
 #endif
@@ -887,7 +888,7 @@ void advfs_size_cut(struct inode *inode, loff_t size)
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 
 	mutex_lock(&ii->xt_lock);
-	ii->safe_size = min(ii->safe_size, size);
+	advfs_uw_cut(inode, &ii->uw, size);
 	ii->size_cuts++;
 	mutex_unlock(&ii->xt_lock);
 }
@@ -929,7 +930,7 @@ int advfs_replace_pages(struct inode *inode, advfs_fob_t first,
 		 * xt_lock */
 		if (!err) {
 			i_size_write(inode, size);
-			ii->safe_size = min(ii->safe_size, size);
+			advfs_uw_cut(inode, &ii->uw, size);
 			ii->size_cuts++;
 		}
 		mutex_unlock(&ii->xt_lock);
@@ -2191,7 +2192,7 @@ static loff_t advfs_disk_size(struct inode *inode)
 
 	lockdep_assert_held(&ADVFS_I(inode)->xt_lock);
 	return S_ISREG(inode->i_mode) ?
-	    min(size, ADVFS_I(inode)->safe_size) : size;
+	    min(size, ADVFS_I(inode)->uw.safe_size) : size;
 }
 
 /*
@@ -2700,27 +2701,24 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 	 * behind its end were not, so what the file has for them goes to disk
 	 * before the size does. It can grow meanwhile: that is for the next
 	 * time, as whoever moves the end marks the inode dirty after that. If
-	 * it was cut off meanwhile, nobody knows what is on disk. */
+	 * it was cut off meanwhile, nobody knows what is on disk. What could
+	 * not be written is cleared. If that does not work either, the size on
+	 * disk stays in front of it. advfs_write_inode() has the error for
+	 * that, and all the rest is stored. */
 	while (S_ISREG(inode->i_mode) &&
-	    i_size_read(inode) > ii->safe_size) {
-		loff_t from = ii->safe_size, size = i_size_read(inode);
+	    i_size_read(inode) > ii->uw.safe_size) {
+		loff_t from = ii->uw.safe_size, size = i_size_read(inode);
 		unsigned int cuts = ii->size_cuts;
 
 		mutex_unlock(&ii->xt_lock);
-		err = filemap_write_and_wait_range(inode->i_mapping, from,
+		/* The error is for the one who has written the data */
+		filemap_fdatawrite_range(inode->i_mapping, from, size - 1);
+		filemap_fdatawait_range_keep_errors(inode->i_mapping, from,
 		    size - 1);
-		/* Whoever waited for the data before has taken the error away.
-		 * The pages are clean since then, but not on disk. So any error
-		 * counts, for as long as the inode is in memory. */
-		if (!err)
-			err = errseq_check(&inode->i_mapping->wb_err, 0);
+		advfs_uw_fix(inode, &ii->uw, &ii->xt_lock, advfs_iomap_begin);
 		mutex_lock(&ii->xt_lock);
-		/* Not with old data in the blocks. fsync() gets the error as
-		 * well, from where writeback has noted it. */
-		if (err)
-			goto out;
 		if (cuts == ii->size_cuts) {
-			ii->safe_size = size;
+			advfs_uw_advance(&ii->uw, size);
 			break;
 		}
 	}
@@ -2838,26 +2836,20 @@ int advfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 {
 	int err = advfs_store_inode(inode);
 
+	/* Without all of the size? */
+	if (!err && advfs_uw_any(&ADVFS_I(inode)->uw))
+		err = -EIO;
 	if (!err || err == -ENODATA)
 		return 0;
-	/* Memory pressure would drop it. Keep it if this can work later. The
-	 * next fsync() tries again. It is no error of the mapping: with one of
-	 * those the file could not grow any more. If there is one already, a
-	 * write of the data has failed, and another try would not help. */
-	if ((err == -ENOSPC || err == -ENOMEM) &&
-	    !errseq_check(&inode->i_mapping->wb_err, 0)) {
-		errseq_set(&inode->i_sb->s_wb_err, err);
-		mark_inode_dirty(inode);
-		return err;
-	}
 	/* It is taken for clean now, and nobody may have waited for this. Who
 	 * syncs the file next gets the error. This is not mapping_set_error():
-	 * its flag is for the next one who waits for the data, and that is
-	 * advfs_store_inode(), which would not store the inode then. It does
-	 * not stay dirty: after an error of the data the next try would fail
-	 * too. */
+	 * its flag is for the next one who waits for the data. */
 	__filemap_set_wb_err(inode->i_mapping, err);
 	errseq_set(&inode->i_sb->s_wb_err, err);
+	/* Memory pressure would drop it. Keep it if this can work later. After
+	 * an I/O error that is up to the next fsync() or change. */
+	if (err == -ENOSPC || err == -ENOMEM)
+		mark_inode_dirty(inode);
 	return err;
 }
 
@@ -3284,7 +3276,7 @@ static int advfs_fill_inode(struct inode *inode)
 			    ii->tag.num, inode->i_size);
 			return -EUCLEAN;
 		}
-		ii->safe_size = inode->i_size;
+		ii->uw.safe_size = inode->i_size;
 		set_nlink(inode, ADVFS_R32(fst.advfs_st_nlink));
 		ii->dir_tag.num = ADVFS_R32(fst.dir_tag.num);
 		ii->dir_tag.seq = ADVFS_R32(fst.dir_tag.seq);

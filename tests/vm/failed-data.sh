@@ -1,15 +1,16 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# The data of new blocks at the end of a file cannot be written. The file must
-# not get a size later that has these blocks in it, as they still have what
-# another file has left there. For scripts/qemu-xfstests.sh, which runs it in a
+# The data of new blocks at the end of a file cannot be written. They still have
+# what another file has left there, and the file must never show that. What is
+# written to the file later, and is good, must stay. For scripts/qemu-xfstests.sh, which runs it in a
 # VM:
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/failed-data.sh
 # MKFS_OPTIONS are for mkfs.advfs.
 set -u
 umount /mnt/test 2>/dev/null
 cat > /tmp/failed.py <<'P'
-import errno, fcntl, os, struct, subprocess, sys
+import ctypes, errno, fcntl, mmap, os, struct, subprocess, sys
+libc = ctypes.CDLL(None, use_errno=True)
 VDA, DEV, M, PG = '/dev/vda', '/dev/mapper/failed', '/mnt/test', 8192
 OTHER, OWN = b'other file data ', b'mine '
 USED = 100 << 20           # the file gets its blocks there
@@ -62,7 +63,70 @@ def try_fsync(fd):
     return 0
 
 f = M + '/file'
-for how in 'fsync', 'sync', 'write again', 'evicted':
+OLD, NEW, MORE = OWN * 5000, OWN * 60000, b'more ' * 7000
+
+def remount():
+    run('umount', M)
+    run('mount', '-t', 'advfs', DEV, M)
+
+class Want:
+    """What the file must have. Where the data could not be written that is zeros, or the data after all: with a part
+    of a page the rest of it can get to the disk later."""
+    def __init__(self, data, gone):
+        self.zeros, self.data = bytearray(data), bytearray(data)
+        self.zeros[gone:] = bytes(len(data) - gone)
+
+    def __len__(self):
+        return len(self.zeros)
+
+    def each(self, change):
+        change(self.zeros)
+        change(self.data)
+
+    def cut(self, size):
+        self.each(lambda x: x.__delitem__(slice(size, None)))
+
+    def put(self, data, at, sure=True):
+        def change(x):
+            x.extend(bytes(max(at - len(x), 0)))
+            x[at:at + len(data)] = data if sure or x is self.data else bytes(len(data))
+        self.each(change)
+
+def look(what, want, mode):
+    with open(f, 'rb') as x:
+        have = x.read()
+    if OTHER in have:
+        fail('%s: %d bytes, with old contents of the disk at %d' % (what, len(have), have.find(OTHER)))
+    elif len(have) != len(want) or any(a != b and a != c for a, b, c in zip(have, want.zeros, want.data)):
+        at = next((i for i, (a, b, c) in enumerate(zip(have, want.zeros, want.data)) if a != b and a != c),
+                  min(len(have), len(want)))
+        fail('%s: %d bytes, not %d, different at %d' % (what, len(have), len(want), at))
+    if os.stat(f).st_mode & 0o777 != mode:
+        fail('%s: mode %o, not %o' % (what, os.stat(f).st_mode & 0o777, mode))
+
+def good(what, fd):
+    e = try_fsync(fd)
+    if e:
+        fail('%s: fsync: %s' % (what, os.strerror(e)))
+
+def put(fd, want, data, at, sure=True):
+    os.pwrite(fd, data, at)
+    want.put(data, at, sure)
+
+def direct(fd, want, data, at):
+    """With O_DIRECT, in whole blocks"""
+    n = len(data) // PG * PG
+    buf = mmap.mmap(-1, n)
+    buf[:] = data[:n]
+    fcntl.fcntl(fd, fcntl.F_SETFL, os.O_DIRECT)
+    if os.pwritev(fd, [buf], at) != n:
+        fail('short direct write')
+    fcntl.fcntl(fd, fcntl.F_SETFL, 0)
+    want.put(data[:n], at)
+
+def test(how, tail):
+    """@tail: the block that has the old end in it fails too"""
+    name = how + (', with the last block' if tail else '')
     # Every block has something of another file in it
     with open(VDA, 'r+b') as d:
         for i in range(0, USED, 1 << 20):
@@ -72,60 +136,116 @@ for how in 'fsync', 'sync', 'write again', 'evicted':
     run('sh', '-c', 'mkfs.advfs $MKFS_OPTIONS ' + DEV)
     run('mount', '-t', 'advfs', DEV, M)
     fd = os.open(f, os.O_RDWR | os.O_CREAT, 0o644)
-    old = OWN * 5000
-    os.pwrite(fd, old, 0)
+    os.pwrite(fd, OLD, 0)
     os.fsync(fd)
-    first = (len(old) + PG - 1) // PG * PG
-    os.pwrite(fd, OWN * 60000, len(old))
+    first = len(OLD) // PG * PG if tail else (len(OLD) + PG - 1) // PG * PG
+    os.pwrite(fd, NEW, len(OLD))
     where = blocks(fd, first)
     if not where or max(a + n for a, n in where) * 512 > USED:
         sys.exit('FAIL: the new blocks of the file: %s' % where)
     switch(where)
-    if how != 'fsync':
+    if how == 'sync':
         run('sh', '-c', 'sync; true')
     if try_fsync(fd) != errno.EIO:
-        fail(how + ': no error from fsync')
-    switch([])
-    # The disk is good again. All of these store the inode.
-    if how == 'evicted':
-        os.close(fd)
-        run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
-        fd = os.open(f, os.O_RDWR)
-    for mode in 0o600, 0o640:
+        fail(name + ': no error from fsync')
+    # All that was written together can have failed
+    want = Want(OLD + NEW, len(OLD))
+    mode = 0o600
+    if how == 'still broken':
+        # All that can be stored is, and nobody is told that it is all
         os.fchmod(fd, mode)
-        if how == 'write again':
-            os.pwrite(fd, OWN * 100, os.fstat(fd).st_size)
-        run('sync')
-        try_fsync(fd)
+        put(fd, want, MORE, len(want))
+        put(fd, want, b'good', 100)
+        for i in range(3):
+            if try_fsync(fd) != errno.EIO:
+                fail('%s: no error from fsync %d' % (name, i))
+        os.close(fd)
+        run('umount', M)
+        switch([])
+        run('mount', '-t', 'advfs', DEV, M)
+        # It can have cleared some blocks in front of the first bad one
+        size = os.stat(f).st_size
+        if not len(OLD) <= size <= max(first, len(OLD)):
+            fail('%s: %d bytes' % (name, size))
+        want.cut(size)
+        look(name, want, mode)
+        fd = os.open(f, os.O_RDWR)
+    elif how == 'late':
+        # It gets well after another try has failed. That has a part in a bad block.
+        put(fd, want, MORE, len(want), sure=False)
+        if try_fsync(fd) != errno.EIO:
+            fail(name + ': no error from the second fsync')
+        os.fchmod(fd, mode)
+        switch([])
+        good(name, fd)
+    else:
+        switch([])
+        if how in ('evicted', 'evicted append', 'evicted inside'):
+            run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+            if OTHER in os.pread(fd, 1 << 20, 0):
+                fail(name + ': a read has old contents of the disk')
+        if how == 'closed':
+            os.close(fd)
+            run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+            fd = os.open(f, os.O_RDWR)
+            # The inode can have been dropped, as it was stored last
+            size = os.fstat(fd).st_size
+            if len(OLD) <= size <= max(first, len(OLD)):
+                want.cut(size)
+        if how in ('append', 'evicted append', 'sync'):
+            put(fd, want, MORE, len(want))
+        elif how == 'gap':
+            put(fd, want, MORE, len(want) + 50001)
+        elif how == 'direct':
+            direct(fd, want, MORE, (len(want) + PG - 1) // PG * PG - PG)
+        elif how in ('inside', 'evicted inside'):
+            put(fd, want, b'good', 100)
+            # A part of a block that failed
+            put(fd, want, b'also good', first + 3 * PG + 77)
+        elif how == 'again':
+            put(fd, want, NEW, len(OLD))
+        elif how == 'shorter':
+            os.ftruncate(fd, first + 5 * PG + 1000)
+            os.ftruncate(fd, first + 9 * PG)
+            want.cut(first + 5 * PG + 1000)
+            want.put(b'', first + 9 * PG)
+        elif how == 'moved':
+            # The blocks that failed are 10 pages further up then
+            fcntl.fcntl(fd, fcntl.F_SETFL, 0)
+            r = libc.fallocate(fd, 0x20, ctypes.c_long(PG), ctypes.c_long(10 * PG))
+            if r:
+                fail(name + ': insert: ' + os.strerror(ctypes.get_errno()))
+            want.each(lambda x: x.__setitem__(slice(PG, PG), bytes(10 * PG)))
+        os.fchmod(fd, mode)
+        good(name, fd)
+    if how == 'still broken':
+        put(fd, want, MORE, len(want))
+        good(name, fd)
     os.close(fd)
-    run('umount', M)
-    run('mount', '-t', 'advfs', DEV, M)
-    with open(f, 'rb') as x:
-        have = x.read()
-    print('%s: %d bytes, %d of them synced before' % (how, len(have), len(old)), flush=True)
-    if OTHER in have:
-        fail('%s: %d bytes, with old contents of the disk at %d' % (how, len(have), have.find(OTHER)))
-    if have[:len(old)] != old:
-        fail(how + ': the data from before are wrong')
-    if os.stat(f).st_mode & 0o777 not in (0o600, 0o640, 0o644):
-        fail(how + ': mode %o' % os.stat(f).st_mode)
-    # A new inode works again
+    remount()
+    look(name, want, mode)
+    print('%s: %d bytes' % (name, len(want)), flush=True)
+    # And as if nothing had been
     with open(f, 'r+b') as x:
-        x.truncate(len(old))
-        x.seek(len(old))
+        x.truncate(len(OLD))
+        x.seek(len(OLD))
         x.write(OWN * 9000)
         x.flush()
-        if try_fsync(x.fileno()):
-            fail(how + ': fsync after all is good again')
-    run('umount', M)
-    run('mount', '-t', 'advfs', DEV, M)
-    if open(f, 'rb').read() != old + OWN * 9000:
-        fail(how + ': new data are lost')
+        good(name + ', new data', x.fileno())
+    remount()
+    want.cut(len(OLD))
+    want.put(OWN * 9000, len(OLD))
+    look(name + ', new data', want, mode)
     run('umount', M)
     r = subprocess.run(['fsck_advfs', '-n', DEV], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if r.returncode:
-        fail('%s: fsck: %s' % (how, r.stdout[-500:]))
+        fail('%s: fsck: %s' % (name, r.stdout[-500:]))
     run('dmsetup', 'remove', 'failed')
+
+for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
+            'closed', 'shorter', 'moved', 'late', 'still broken'):
+    for tail in False, True:
+        test(how, tail)
 print('%d failures' % bad)
 sys.exit(bad != 0)
 P
