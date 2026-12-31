@@ -1266,8 +1266,12 @@ pass_run(struct log *log, enum pass pass)
 			return rc;
 		if (!last && page != at && page == first && wraps++ > 0)
 			return fail(log, "it has no end");
-		if (log->bytes == 0)
-			break;			/* its end is missing */
+		if (log->bytes == 0) {		/* its end is missing */
+			if (log->res->records == 0)
+				log->res->rec = rec_hdr(&log->pg[at],
+				    at_off)->prevRec;
+			break;
+		}
 		if (ADVFS_R32(done->type) != ADVFS_T64_LOG_DONE ||
 		    memcmp(&done->dmn, &log->dmn, sizeof(done->dmn)) != 0)
 			return fail(log, "a record is of another domain");
@@ -1914,9 +1918,12 @@ unmounted_write(const struct advfs_t64_ovl *o, uint64_t off)
 
 /*
  * First the pages, while the log still has them.  Then a record from which the
- * next recovery starts; if it is not complete, the log ends where it did before.
- * So it goes behind the newest page, also if the log ends in front of that one.
- * The state is last.
+ * next recovery starts.  It goes right behind the end, also if there are newer
+ * pages which are left out: Tru64 finds the end with a binary search for the
+ * place where the LSNs go down, and an old page in front of the record would be
+ * such a place until the log has come round to it.  The pages behind the record
+ * stay as they are, as after a recovery of Tru64.  If the record is not
+ * complete, the log ends where it did before.  The state is last.
  */
 int
 advfs_t64_replay_write(advfs_t64_t *t)
@@ -1930,13 +1937,12 @@ advfs_t64_replay_write(advfs_t64_t *t)
 	advfs_t64_rec_t rec;
 	advfs_vol_attr_t va;
 	uint64_t at, state;
-	uint32_t newest;
 	advfs_map_t map;
 	int rc;
 
 	if (o == NULL || t->dom->nvol != 1U || !t->dom->rw ||
 	    o->under.write == NULL || o->under.flush == NULL ||
-	    res->records == 0 || res->unfinished > 0 || res->why != NULL ||
+	    res->none || res->unfinished > 0 || res->why != NULL ||
 	    res->cut)
 		return ADVFS_E_CORRUPT;
 	rc = advfs_t64_map(t, true, &c, &map);
@@ -1946,14 +1952,14 @@ advfs_t64_replay_write(advfs_t64_t *t)
 		rc = ADVFS_E_CORRUPT;
 	if (rc != ADVFS_E_OK)
 		goto out;
-	newest = (res->last + res->left) % res->npages;
-	advfs_t64_log_init(&log, res->npages, &res->dmn, newest, res->lsn,
+	advfs_t64_log_init(&log, res->npages, &res->dmn, res->last, res->lsn,
 	    &res->rec);
 	rc = ADVFS_E_CORRUPT;
 	/* The recovery needs all from the first page to the last one until this
 	 * record is there */
-	if (log.page == res->first || !log_place(&map, log.page, &at) || advfs_t64_vol_attr(t,
-	    t->dom->vol[0].vd, &va, &state) != ADVFS_E_OK)
+	if (log.page == res->first || !log_place(&map, log.page, &at) ||
+	    advfs_t64_vol_attr(t, t->dom->vol[0].vd, &va, &state) !=
+	    ADVFS_E_OK)
 		goto out;
 	state += offsetof(advfs_vol_attr_t, state);
 	rc = ADVFS_E_NOMEM;
