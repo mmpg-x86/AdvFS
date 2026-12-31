@@ -1751,6 +1751,29 @@ test_cut_damaged(void)
 	}
 }
 
+/* Empty pages for a directory with a map from make_long() */
+static int
+long_dir(advfs_dom_t *dom)
+{
+	uint8_t page[ADVFS_PGSZ];
+	advfs_dir_block_t tr;
+	uint32_t i;
+	uint16_t v16;
+	int rc = 0;
+
+	for (i = 0; i < 40; i++) {
+		memset(page, 0, sizeof(page));
+		v16 = ADVFS_W16(ADVFS_DIR_USABLE_SZ);
+		memcpy(page + 4, &v16, 2);
+		memset(&tr, 0, sizeof(tr));
+		tr.largestFreeSpace = ADVFS_W32(ADVFS_DIR_USABLE_SZ);
+		tr.pageType = ADVFS_W32(ADVFS_DIR_PAGE_SEQ);
+		memcpy(page + ADVFS_DIR_BLOCK_OFF, &tr, sizeof(tr));
+		rc |= advfs_dom_write(dom, 1, LONG + 2U * i, page);
+	}
+	return rc;
+}
+
 /*
  * A directory with a hole, and with a map from make_long().  The safe repairs
  * close the hole, so all behind it gets another place in the map.  If they end
@@ -1765,13 +1788,10 @@ test_cut_dir(void)
 	static const uint32_t dtags[] = { 11, ADVFS_TAG_ROOT, 12 };
 	static const uint32_t pages[][2] = { { 3, PAGE }, { PAGE, 3 },
 	    { 3, 4 } };
-	uint8_t page[ADVFS_PGSZ];
-	advfs_dir_block_t tr;
 	advfs_xtra_xt_t *xx;
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
 	uint32_t k, n, i, cell;
-	uint16_t v16;
 	bool hit;
 	int rc;
 
@@ -1791,16 +1811,7 @@ test_cut_dir(void)
 		rc |= add_names(&dom, names, tags, 2);
 		rc |= advfs_sbm_modify(&dom, 1, BLK + 11U, 1, false);
 		rc |= make_long(&dom, 1, 11, pages[k]);
-		for (i = 0; i < 40; i++) {
-			memset(page, 0, sizeof(page));
-			v16 = ADVFS_W16(ADVFS_DIR_USABLE_SZ);
-			memcpy(page + 4, &v16, 2);
-			memset(&tr, 0, sizeof(tr));
-			tr.largestFreeSpace = ADVFS_W32(ADVFS_DIR_USABLE_SZ);
-			tr.pageType = ADVFS_W32(ADVFS_DIR_PAGE_SEQ);
-			memcpy(page + ADVFS_DIR_BLOCK_OFF, &tr, sizeof(tr));
-			rc |= advfs_dom_write(&dom, 1, LONG + 2U * i, page);
-		}
+		rc |= long_dir(&dom);
 		rc |= add_names_at(&dom, LONG, dots, dtags, 2);
 		rc |= add_names_at(&dom, LONG + 60U, &dots[2], &dtags[2], 1);
 		/* Page 12 is the first one of the third mcell */
@@ -3104,6 +3115,112 @@ test_lost_name(void)
 	CHECK(strcmp(out, "kept\n") == 0);
 }
 
+enum dirdamage { D_MAP, D_CUT, D_END, D_HOLE, D_RECORD, D_OLD };
+
+/* The same, but a repair of the directory leaves nothing that shows it.  Two
+ * files have a damaged map: with the block of the file without a tag, and with
+ * that of the directory if old. */
+static void
+lost_name(const char *what, uint32_t dirtag, enum dirdamage damage)
+{
+	static const char *const names[] = { "other", "more", "dir" };
+	const uint32_t tags[] = { 22, 23, dirtag };
+	static const char *const inner[] = { "kept" };
+	static const uint32_t itags[] = { 20 };
+	static const char *const dots[] = { ".", ".." };
+	const uint32_t dtags[] = { dirtag, ADVFS_TAG_ROOT };
+	static const uint32_t pages[] = { 3, 4 };
+	advfs_xtra_xt_t *xx;
+	advfs_extent_rec_t *xr;
+	advfs_fs_stat_t *st;
+	advfs_bmt_page_t pg;
+	advfs_file_t f;
+	advfs_dom_t dom;
+	const bool old = damage == D_OLD;
+	const bool is_long = damage == D_CUT || damage == D_HOLE;
+	uint32_t cell;
+	int rc;
+
+	printf("== a tag and the name of its file are lost: %s\n", what);
+	CHECK(sh("cp clean.img g.img") == 0);
+	CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
+	in_dir = dirtag;
+	rc = add_file(&dom, 0, 20, S_IFREG | 0600U, 5, "kept\n", false);
+	in_dir = ADVFS_TAG_ROOT;
+	rc |= add_file(&dom, 1, dirtag, S_IFDIR | 0755U,
+	    (is_long ? 40 : damage == D_END ? 2 : 1) * ADVFS_PGSZ,
+	    "", !old);
+	rc |= add_file(&dom, 2, 22, S_IFREG | 0644U, 5, "none\n", true);
+	rc |= add_file(&dom, 3, 23, S_IFREG | 0644U, 5, "more\n", true);
+	in_dir = 0;
+	rc |= add_names(&dom, names, tags, old ? 2 : 3);
+	if (!old && !is_long)
+		rc |= make_dir(&dom, dirtag, dirtag);
+	if (damage == D_MAP || damage == D_RECORD)
+		rc |= add_names_at(&dom, BLK + dirtag, inner, itags, 1);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	for (cell = 1; cell < 4U; cell++) {
+		xr = advfs_rec_find(&pg.bsMCA[cell], ADVFS_BSR_XTNTS,
+		    sizeof(*xr), NULL);
+		st = advfs_rec_find(&pg.bsMCA[cell], ADVFS_BMTR_FS_STAT,
+		    sizeof(*st), NULL);
+		CHECK(xr != NULL && st != NULL);
+		if (xr == NULL || st == NULL)
+			return;
+		if (cell == 2U)
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
+		else if (cell == 3U && old)
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + dirtag);
+		else if (cell == 1U && old)
+			st->advfs_st_nlink = st->dir_tag.num = 0;
+		else if (cell == 1U && damage == D_RECORD)
+			xr->firstXtnt.xCnt = ADVFS_W16(9);
+		else if (cell == 1U && damage == D_MAP)
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(0x7fffff00U);
+	}
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	if (is_long) {
+		rc |= advfs_sbm_modify(&dom, 1, BLK + dirtag, 1, false);
+		rc |= make_long(&dom, 1, dirtag, pages);
+		rc |= long_dir(&dom);
+		rc |= add_names_at(&dom, LONG, dots, dtags, 2);
+		/* Page 12 is the first one of the third mcell */
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+		xx = advfs_rec_find(&pg.bsMCA[6], ADVFS_BSR_XTRA_XTNTS,
+		    sizeof(*xx), NULL);
+		CHECK(xx != NULL);
+		if (xx == NULL)
+			return;
+		if (damage == D_CUT)	/* out of order */
+			xx->bsXA[0].bfPage = ADVFS_W32(1);
+		else
+			xx->bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+		rc |= advfs_sbm_modify(&dom, 1, LONG + 24U, 1, false);
+	}
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	if (old) {
+		/* It had no names, so nobody has to decide */
+		CHECK(fsck("-p g.img") <= 1);
+		CHECK(fsck("--strict g.img") == 0);
+		return;
+	}
+	/* It writes nothing then, so the next time is the same */
+	for (cell = 0; cell < 2U; cell++)
+		CHECK(fsck("-p g.img") == 4);
+
+	CHECK(fsck("-y g.img") == 1);
+	CHECK(fsck("--strict g.img") == 0);
+	CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
+	CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
+	CHECK(f.has_attr && f.attr.size == 5 && f.map.nblks == 1);
+	advfs_file_close(&f);
+	advfs_dom_close(&dom);
+}
+
 int
 main(void)
 {
@@ -3551,6 +3668,17 @@ main(void)
 	test_older();
 	test_lost_tags();
 	test_lost_name();
+	lost_name("a map that is cut, before the file", 19, D_MAP);
+	lost_name("a map that is cut, behind the file", 21, D_MAP);
+	lost_name("a long map that is cut, before the file", 19, D_CUT);
+	lost_name("a long map that is cut, behind the file", 21, D_CUT);
+	lost_name("a map without its end, before the file", 19, D_END);
+	lost_name("a map without its end, behind the file", 21, D_END);
+	lost_name("a hole, before the file", 19, D_HOLE);
+	lost_name("a hole, behind the file", 21, D_HOLE);
+	lost_name("no map, before the file", 19, D_RECORD);
+	lost_name("no map, behind the file", 21, D_RECORD);
+	lost_name("an old directory", 19, D_OLD);
 	CHECK(sh("cp clean.img c.img") == 0);
 
 	printf("== a volume of Tru64\n");
