@@ -632,27 +632,36 @@ int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	struct super_block *sb = inode->i_sb;
 	struct t64_inode *ti = T64_I(inode);
 	u32 page = pos >> ADVFS_PGSHIFT;
-	u32 vd, blk, count;
+	u32 vd, blk, count, frag_kb = t64_frag_size(ti);
 
 	if (pos >= sb->s_maxbytes)
 		return -EFBIG;
+	if (frag_kb && page == ti->frag_page &&
+	    (flags & (IOMAP_WRITE | IOMAP_ZERO))) {
+		int err = t64_fill(inode, page, 1, pos);
+
+		if (err)
+			return err;
+		frag_kb = t64_frag_size(ti);
+		if (frag_kb)
+			return -EUCLEAN;
+	}
 	iomap->validity_cookie = t64_map_cookie(ti);
 	iomap->bdev = sb->s_bdev;
 	iomap->type = IOMAP_HOLE;
 	iomap->addr = IOMAP_NULL_ADDR;
 
-	if (ti->frag_kb && page == ti->frag_page) {
+	if (frag_kb && page == ti->frag_page) {
 		u32 kb = (pos & (ADVFS_PGSZ - 1)) / 1024;
 		u32 slot = ti->frag + kb;
 
 		iomap->offset = (loff_t)page * ADVFS_PGSZ + kb * 1024;
-		if (kb >= ti->frag_kb) {
+		if (kb >= frag_kb) {
 			iomap->length = (8 - kb) * 1024;
-			/* The frag would have to be longer */
-			return flags & IOMAP_WRITE ? -EOPNOTSUPP : 0;
+			return 0;
 		}
 		/* A frag can go on in the next page of the frag file */
-		iomap->length = min(ti->frag_kb - kb, 8 - slot % 8) * 1024;
+		iomap->length = min(frag_kb - kb, 8 - slot % 8) * 1024;
 		if (!t64_file_lookup(&ti->set->frags, slot / 8, &vd, &blk,
 		    &count)) {
 			advfs_corrupt(sb, "file %lu: no frag %u\n",
@@ -667,8 +676,6 @@ int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 		    IOMAP_WRITE) {
 			int err;
 
-			if (ti->frag_kb && page < ti->frag_page)
-				count = min_t(u32, count, ti->frag_page - page);
 			err = t64_fill_hole(inode, pos, length, count);
 			if (err)
 				return err;
@@ -678,7 +685,7 @@ int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 		}
 
 		/* Up to the frag at most */
-		if (ti->frag_kb && page < ti->frag_page)
+		if (frag_kb && page < ti->frag_page)
 			count = min_t(u32, count, ti->frag_page - page);
 		iomap->offset = (loff_t)page * ADVFS_PGSZ;
 		iomap->length = (u64)count * ADVFS_PGSZ;
@@ -1870,6 +1877,7 @@ static int t64_open_frags(struct super_block *sb, struct t64_set *set)
 	if (!err)
 		err = t64_open_file(sb, set, set->frag_tag, seq, vd, mcid,
 		    &set->frags, NULL, false);
+	set->frag_seq = seq;
 	set->has_frags = !err;
 	return err;
 }
@@ -1906,6 +1914,7 @@ static int t64_load_sets(struct super_block *sb)
 	for (tag = 1; tag / T64_TAGS_PG < pages; tag++) {
 		const struct t64_bfs_attr *ba;
 		struct t64_set *set;
+		struct t64_mcell_at at;
 		u32 vd, mcid, seq = 0;
 
 		cond_resched();
@@ -1925,7 +1934,9 @@ static int t64_load_sets(struct super_block *sb)
 		}
 		if (err)
 			goto out;
-		ba = t64_find_in_chain(sb, false, vd, mcid, T64_BSR_BFS_ATTR,
+		at.vd = vd;
+		at.mcid = mcid;
+		ba = t64_find_rec_at(sb, false, &at, T64_BSR_BFS_ATTR,
 		    sizeof(*ba), NULL, mc);
 		if (IS_ERR(ba)) {
 			err = PTR_ERR(ba);
@@ -1949,6 +1960,7 @@ static int t64_load_sets(struct super_block *sb)
 		memset(set, 0, sizeof(*set));
 		set->tag = tag;
 		set->tag_seq = seq;
+		set->attr_at = at;
 		set->frag_tag = le32_to_cpu(ba->frag_tag.num);
 		set->root_tag = le32_to_cpu(ba->root_tag.num);
 		set->root_seq = le32_to_cpu(ba->root_tag.seq);

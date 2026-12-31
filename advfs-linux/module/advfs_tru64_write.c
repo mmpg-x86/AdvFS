@@ -2,8 +2,7 @@
 /*
  * advfs_tru64_write.c -- change files in domains written by Tru64 UNIX.
  *
- * Only with the mount option tru64_write. A file whose end is in the frag file
- * keeps its size for now, and cannot be deleted. These calls get EOPNOTSUPP.
+ * Only with the mount option tru64_write.
  *
  * Data go to their blocks through the page cache, without the log. All metadata
  * are changed in transactions, see advfs_tru64_jnl.c.
@@ -94,10 +93,9 @@ bool t64_can_overwrite(const struct t64_inode *ti)
 	    !ti->doubtful && !t64_is_quota(ti) && ti->file.map.stripes <= 1;
 }
 
-/* The end of a small file is in the frag file, where it cannot be moved yet */
 bool t64_can_resize(const struct t64_inode *ti)
 {
-	return t64_can_overwrite(ti) && !ti->file.map.striped && !ti->frag_kb;
+	return t64_can_overwrite(ti) && !ti->file.map.striped;
 }
 
 /* The size that the volume may have. With map_lock. */
@@ -254,7 +252,9 @@ ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
-	ret = file_remove_privs(iocb->ki_filp);
+	ret = t64_move_frag(inode, iocb->ki_pos + ret);
+	if (!ret)
+		ret = file_remove_privs(iocb->ki_filp);
 	if (!ret)
 		ret = file_update_time(iocb->ki_filp);
 	if (!ret && iocb->ki_pos > size)
@@ -374,6 +374,9 @@ static int t64_set_size(struct inode *inode, loff_t size)
 
 	if (!S_ISREG(inode->i_mode) || !t64_can_resize(T64_I(inode)))
 		return -EOPNOTSUPP;
+	err = t64_move_frag(inode, size);
+	if (err)
+		return err;
 	if (size > i_size_read(inode)) {
 		err = t64_clear_past_eof(inode, size);
 		if (!err)
@@ -419,8 +422,10 @@ int t64_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	}
 	if (attr->ia_valid & ATTR_SIZE) {
 		resize = attr->ia_size != i_size_read(inode);
-		/* Also without a change: there can be blocks behind the end */
-		if (resize || t64_can_resize(T64_I(inode)))
+		/* Also without a change: there can be blocks behind the end,
+		 * but not behind a frag */
+		if (resize || (t64_can_resize(T64_I(inode)) &&
+		    !T64_I(inode)->frag_kb))
 			err = t64_set_size(inode, attr->ia_size);
 		if (err)
 			return err;
