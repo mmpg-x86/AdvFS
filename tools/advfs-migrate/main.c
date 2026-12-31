@@ -265,8 +265,13 @@ source_open(char **vols, int nvol)
 		return false;
 	}
 	if (g.dom.tru64) {
-		if (advfs_t64_open(&g.t, &g.dom, stdout, false) != ADVFS_E_OK)
+		if (advfs_t64_open(&g.t, &g.dom, stdout, "", false) != ADVFS_E_OK)
 			return false;
+		if (g.t.nset == 0) {
+			fprintf(stderr, "there is no fileset in the domain\n");
+			advfs_t64_close(&g.t);
+			return false;
+		}
 		g.nbad = g.t.nbad + (g.t.replay.unfinished > 0);
 		return true;
 	}

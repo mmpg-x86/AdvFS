@@ -24,6 +24,10 @@
  * the heads of the groups of frags. */
 #define ADVFS_T64_OLD_VERSION	2
 #define ADVFS_T64_FRAG_MAX	7	/* KB in the largest frag */
+#define ADVFS_T64_STRIPE_PGS	8	/* pages in a row on a stripe */
+#define ADVFS_T64_SC_MAX	3U	/* classes of service are bits: 1 and 2 */
+/* The ADVFS_BSR_XTNTS record of the boot blocks has room for 12 extents */
+#define ADVFS_T64_MISC_XTNTS_SZ	156
 
 /*
  * A reserved file has the tag -(volume * ADVFS_T64_RSVD_TAGS + cell).  Its
@@ -41,6 +45,7 @@
 /* More record types */
 #define ADVFS_T64_SHADOW_XTNTS	6	/* advfs_t64_shadow_t */
 #define ADVFS_T64_FREE_LIST	7	/* first page with free mcells */
+#define ADVFS_T64_VD_IO		9	/* 24 bytes, only used on old volumes */
 #define ADVFS_T64_DEL_LIST	14	/* files that are being deleted */
 #define ADVFS_T64_INHERIT	16	/* advfs_t64_cl_attr_t for new files */
 #define ADVFS_T64_RSVD17	17	/* no storage manager moved files away */
@@ -48,8 +53,10 @@
 #define ADVFS_T64_DMN_TRANS	21	/* advfs_t64_dmn_trans_t */
 #define ADVFS_T64_VFAST		22	/* advfs_t64_vfast_t */
 #define ADVFS_T64_DMN_FREEZE	23	/* 28 bytes, zeros: never frozen */
+#define ADVFS_T64_DIR_INDEX	249	/* tag of the index of this directory */
 #define ADVFS_T64_INDEX_FILE	250	/* this file is the index of a directory */
 #define ADVFS_T64_FS_TIME	251	/* root directory: time of the mount */
+#define ADVFS_T64_UNDEL_DIR	252	/* tag of the trashcan of a directory */
 #define ADVFS_T64_FS_DATA	254	/* target of a short symlink */
 
 /* The extent map of a file (was: bsXtntRT) */
@@ -151,6 +158,20 @@ typedef struct advfs_t64_dqblk {
 	uint32_t unused;		/* off 44 */
 } __attribute__((packed)) advfs_t64_dqblk_t;
 ADVFS_STATIC_ASSERT(sizeof(advfs_t64_dqblk_t) == 48, advfs_t64_dqblk_sz);
+
+/* The same in the versions before, at id * 32 (was: struct dqblk) */
+typedef struct advfs_t64_dqblk_v3 {
+	uint32_t bhardlimit;		/* off  0 */
+	uint32_t bsoftlimit;		/* off  4 */
+	uint32_t curblocks;		/* off  8 */
+	uint32_t ihardlimit;		/* off 12 */
+	uint32_t isoftlimit;		/* off 16 */
+	uint32_t curinodes;		/* off 20 */
+	int32_t  btime;			/* off 24 */
+	int32_t  itime;			/* off 28 */
+} __attribute__((packed)) advfs_t64_dqblk_v3_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_dqblk_v3_t) == 32,
+    advfs_t64_dqblk_v3_sz);
 
 /* What a domain is in the middle of, where the log is (was: bsDmnTAttrT) */
 typedef struct advfs_t64_dmn_trans {
@@ -280,5 +301,45 @@ typedef struct advfs_t64_frag_hdr {
 } __attribute__((packed)) advfs_t64_frag_hdr_t;
 ADVFS_STATIC_ASSERT(sizeof(advfs_t64_frag_hdr_t) == 304,
     advfs_t64_frag_hdr_sz);
+
+/*
+ * The index of a directory of version 4 is a file with two B-trees: one has the
+ * hash of each name with its place, the other the free space of the directory.
+ * A place is page * 8192 + offset.  ADVFS_T64_DIR_INDEX of the directory has the
+ * tag of that file, and ADVFS_T64_INDEX_FILE the roots.
+ */
+#define ADVFS_T64_IDX_LEVELS	4U
+#define ADVFS_T64_IDX_NODES	510U	/* entries in a page */
+
+typedef struct advfs_t64_index {
+	uint32_t fname_page;		/* off  0: root of the names */
+	uint32_t ffree_page;		/* off  4: root of the free space */
+	uint32_t fname_levels;		/* off  8: above the leaves */
+	uint32_t ffree_levels;		/* off 12 */
+} __attribute__((packed)) advfs_t64_index_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_index_t) == 16, advfs_t64_index_sz);
+/* was: bsIdxBmtRecT */
+
+typedef struct advfs_t64_idx_entry {
+	uint64_t key;			/* off 0: hash, or place of the space;
+					 * above the leaves the highest key
+					 * below */
+	uint64_t val;			/* off 8: place, or size; above the
+					 * leaves a page */
+} __attribute__((packed)) advfs_t64_idx_entry_t;
+/* was: idxNodeEntryT */
+
+typedef struct advfs_t64_idx_page {
+	uint64_t count;			/* off  0 */
+	int32_t  left;			/* off  8: page before, or -1.  In the
+					 * tree of the names 1 for the first
+					 * page and 0 for others */
+	int32_t  right;			/* off 12: next page, or -1 */
+	uint64_t rsvd[2];		/* off 16 */
+	advfs_t64_idx_entry_t e[ADVFS_T64_IDX_NODES];	/* off 32 */
+} __attribute__((packed)) advfs_t64_idx_page_t;
+ADVFS_STATIC_ASSERT(sizeof(advfs_t64_idx_page_t) == ADVFS_PGSZ,
+    advfs_t64_idx_page_sz);
+/* was: idxNodeT */
 
 #endif /* _ADVFS_ODS_TRU64_H_ */

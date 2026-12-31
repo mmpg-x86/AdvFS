@@ -3564,9 +3564,11 @@ main(void)
 	CHECK(sh("dd if=/dev/zero of=c.img bs=8k seek=32 count=1 "
 	    "conv=notrunc") == 0);
 	CHECK(sh("cp c.img t.img") == 0);
-	CHECK(fsck("-n c.img") == 8);
-	CHECK(strstr(out, "Tru64") != NULL);
+	/* It is checked as one of Tru64, but not repaired */
+	CHECK(fsck("-n c.img") == 4);
+	CHECK(strstr(out, "Volume 1: its attributes are lost") != NULL);
 	CHECK(fsck("-y c.img") == 8);
+	CHECK(strstr(out, "Tru64") != NULL);
 	CHECK(replay("c.img replay") == 1);
 	CHECK(strstr(out, "Tru64") != NULL);
 	CHECK(sh("cmp -s c.img t.img") == 0);
