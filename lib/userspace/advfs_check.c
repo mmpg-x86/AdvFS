@@ -5131,8 +5131,8 @@ own_tag(struct ck *ck, const struct stray *x)
 }
 
 /* The tag that a file had: that of its first mcell, or if this is damaged that
- * of the next one, if its map goes on there.  With a new tag that would no
- * longer be a part of it. */
+ * of the first later one that still has it, as far as its map goes on.  With a
+ * new tag those would no longer be a part of it. */
 static bool
 old_tag(struct ck *ck, struct stray *x)
 {
@@ -5141,7 +5141,8 @@ old_tag(struct ck *ck, struct stray *x)
 	const advfs_xtra_xt_t *xx;
 	advfs_cell_ref_t c;
 	advfs_bmt_page_t pg;
-	uint32_t n, page, open;
+	const advfs_mcell_t *mc;
+	uint32_t n, len, page, open, left;
 
 	if (own_tag(ck, x))
 		return true;
@@ -5159,19 +5160,38 @@ old_tag(struct ck *ck, struct stray *x)
 	c.vd = ADVFS_R32(xr->chainVdIndex);
 	c.page = xr->chainMCId.page;
 	c.cell = xr->chainMCId.cell;
-	if (c.vd == 0 || c.cell >= ADVFS_BSPG_CELLS || cell_claimed(ck, &c) ||
-	    cell_read(ck, &c, &pg) != ADVFS_E_OK)
-		return false;
-	xx = advfs_rec_find(&pg.bsMCA[c.cell], ADVFS_BSR_XTRA_XTNTS,
-	    offsetof(advfs_xtra_xt_t, bsXA) + sizeof(xx->bsXA[0]), NULL);
-	/* The last run ends where the next entry begins */
-	if (xx == NULL || ADVFS_R16(xx->xCnt) == 0 ||
-	    ADVFS_R32(xx->bsXA[0].bfPage) < page + open)
-		return false;
-	x->num = ADVFS_R32(pg.bsMCA[c.cell].tag.num);
-	x->seq = ADVFS_R32(pg.bsMCA[c.cell].tag.seq);
-	if (own_tag(ck, x))
-		return true;
+	/* Older volumes leave the volume out */
+	if (c.vd == 0 && (c.page != 0 || c.cell != 0))
+		c.vd = x->ref.vd;
+	for (left = ADVFS_MAX_CHAIN; left > 0 && c.vd != 0 &&
+	    c.cell < ADVFS_BSPG_CELLS && !cell_claimed(ck, &c) &&
+	    cell_read(ck, &c, &pg) == ADVFS_E_OK; left--) {
+		mc = &pg.bsMCA[c.cell];
+		xx = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+		    offsetof(advfs_xtra_xt_t, bsXA) + sizeof(xx->bsXA[0]),
+		    &len);
+		n = xx == NULL ? 0 : ADVFS_R16(xx->xCnt);
+		if (n == 0 || n > (len - offsetof(advfs_xtra_xt_t, bsXA)) /
+		    sizeof(xx->bsXA[0]))
+			break;
+		/* The last run ends where the next entry begins.  So a chain
+		 * that goes round comes to an end, too. */
+		if (ADVFS_R32(xx->bsXA[0].bfPage) < (uint64_t)page + open ||
+		    ADVFS_R32(xx->bsXA[n - 1U].bfPage) <
+		    ADVFS_R32(xx->bsXA[0].bfPage))
+			break;
+		x->num = ADVFS_R32(mc->tag.num);
+		x->seq = ADVFS_R32(mc->tag.seq);
+		if (own_tag(ck, x))
+			return true;
+		page = ADVFS_R32(xx->bsXA[n - 1U].bfPage);
+		open = xx->bsXA[n - 1U].vdBlk != ADVFS_W32(ADVFS_XTNT_TERM);
+		if (mc->nextVdIndex != 0 || (mc->nextMCId.page == 0 &&
+		    mc->nextMCId.cell == 0))
+			c.vd = ADVFS_R16(mc->nextVdIndex);
+		c.page = mc->nextMCId.page;
+		c.cell = mc->nextMCId.cell;
+	}
 	*x = first;
 	return false;
 }

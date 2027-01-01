@@ -4838,6 +4838,8 @@ test_named_cells(bool deleted)
  *	   own tag was cleared.  The other mcells tell which one that was.
  *	1  the last one, with the tag of a file that has only a name.  Then
  *	   the pages can be of both files.
+ *	2  as 0, and the second one has the wrong tag, too.
+ *	3  as 2, and both leave out the volume of the next one.
  */
 static void
 test_part_tags(void)
@@ -4848,18 +4850,19 @@ test_part_tags(void)
 	advfs_tag_record_t rec;
 	advfs_extent_rec_t *xr;
 	advfs_bmt_page_t pg;
+	advfs_mcell_id_t chain;
 	advfs_dom_t dom;
 	uint32_t k;
 	int rc;
 
-	for (k = 0; k < 2; k++) {
+	for (k = 0; k < 4; k++) {
 		printf("== parts of a file with another tag, %u\n", k);
 		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
 		    0);
 		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
 		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
 		    "", true);
-		if (k == 0)
+		if (k != 1)
 			rc |= add_file(&dom, 1, 13, S_IFREG | 0644U, 5,
 			    "live\n", true);
 		rc |= add_names(&dom, names, tags, 2);
@@ -4871,7 +4874,8 @@ test_part_tags(void)
 		CHECK(xr != NULL);
 		if (xr == NULL)
 			return;
-		if (k == 0) {
+		chain = xr->chainMCId;
+		if (k != 1) {
 			xr->firstXtnt.xCnt = 0;
 			memset(xr->firstXtnt.bsXA, 0,
 			    sizeof(xr->firstXtnt.bsXA));
@@ -4882,18 +4886,36 @@ test_part_tags(void)
 		rc |= advfs_tag_relink(&dom, true);
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
-		if (k == 0) {
+		if (k != 1) {
 			CHECK(fsck("-p d.img") <= 1);
 			CHECK(fsck("-S q0 d.img") == 0);
 		}
 
 		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
-		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, k == 0 ? PAGE : 3,
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, k != 1 ? PAGE : 3,
 		    &pg);
-		pg.bsMCA[k == 0 ? 0 : 11].tag.num = ADVFS_W32(13);
-		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, k == 0 ? PAGE : 3,
+		pg.bsMCA[k != 1 ? 0 : 11].tag.num = ADVFS_W32(13);
+		if (k == 3) {
+			xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
+			    sizeof(*xr), NULL);
+			CHECK(xr != NULL);
+			if (xr == NULL)
+				return;
+			xr->chainVdIndex = 0;
+		}
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, k != 1 ? PAGE : 3,
 		    &pg);
-		if (k == 0) {
+		if (k >= 2) {
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT,
+			    chain.page, &pg);
+			CHECK(pg.bsMCA[chain.cell].tag.num == ADVFS_W32(10));
+			pg.bsMCA[chain.cell].tag.num = ADVFS_W32(13);
+			if (k == 3)
+				pg.bsMCA[chain.cell].nextVdIndex = 0;
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT,
+			    chain.page, &pg);
+		}
+		if (k != 1) {
 			memset(&rec, 0, sizeof(rec));
 			rc |= advfs_tag_write(&dom, 10, &rec);
 			rc |= advfs_tag_relink(&dom, true);
