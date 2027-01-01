@@ -87,6 +87,7 @@
 
 #define T64_PL_LARGE		(1ULL << 56)	/* flag of a property */
 #define T64_PL_DELETED		(1ULL << 57)	/* flag of a property */
+#define T64_PL_RESERVED		(0xffULL << 56)	/* other flags are of users */
 #define T64_PL_NAME_MAX		255
 #define T64_PL_NUM_VERSION	4	/* the records have numbers */
 

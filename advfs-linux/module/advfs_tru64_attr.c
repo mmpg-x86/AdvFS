@@ -19,7 +19,8 @@ struct t64_pl {
 	struct super_block *sb;
 	struct t64_mcell *mc;
 	struct t64_mcell_at at, prev;	/* mc, and the one before it */
-	u32 next_vd, next_mcid, tag;
+	u32 next_vd, next_mcid;
+	struct t64_tag tag, set_tag;	/* of the file */
 	u32 cells;			/* read so far */
 	size_t off;			/* of the next record in mc */
 	const u8 *data;			/* what is left of the entry in mc */
@@ -29,6 +30,7 @@ struct t64_pl {
 	size_t head_off, head_len;	/* the record, with its header */
 	u32 head_cell;			/* the value of cells there */
 	u32 num;
+	u64 user_flags;			/* they mean nothing here */
 	bool large;			/* has mcells for itself */
 	u32 namelen, valuelen;		/* the name has a NUL */
 	char name[ALIGN(T64_PL_NAME_MAX + 1, 8)];
@@ -38,6 +40,14 @@ struct t64_pl {
 static bool t64_pl_is_system(const char *name)
 {
 	return str_has_prefix(name, "DEC_");
+}
+
+/* Is this mcell of the file with these tags? */
+static bool t64_pl_is_own(const struct t64_mcell *mc, const struct t64_tag *tag,
+    const struct t64_tag *set_tag)
+{
+	return !memcmp(&mc->tag, tag, sizeof(*tag)) &&
+	    !memcmp(&mc->set_tag, set_tag, sizeof(*set_tag));
 }
 
 /* The next record of this type, -ENODATA if there is none */
@@ -82,10 +92,12 @@ static const void *t64_pl_rec(struct t64_pl *pl, u8 type, size_t min,
 		pl->prev = pl->at;
 		pl->at.vd = pl->next_vd;
 		pl->at.mcid = pl->next_mcid;
-		if (!pl->cells++)
-			pl->tag = le32_to_cpu(mc->tag.num);
-		else if (le32_to_cpu(mc->tag.num) != pl->tag)
+		if (!pl->cells++) {
+			pl->tag = mc->tag;
+			pl->set_tag = mc->set_tag;
+		} else if (!t64_pl_is_own(mc, &pl->tag, &pl->set_tag)) {
 			return ERR_PTR(-EUCLEAN);
+		}
 		pl->off = 0;
 		pl->next_vd = le16_to_cpu(mc->next_vd);
 		pl->next_mcid = le32_to_cpu(mc->next_mcid);
@@ -145,6 +157,7 @@ static int t64_pl_next(struct t64_pl *pl)
 	pl->head_off = rec - sizeof(struct t64_rec_hdr) - pl->mc->rec;
 	pl->head_len = len + sizeof(struct t64_rec_hdr);
 	pl->large = get_unaligned_le64(rec) & T64_PL_LARGE;
+	pl->user_flags = get_unaligned_le64(rec) & ~T64_PL_RESERVED;
 	pl->num = num ? get_unaligned_le32(rec + 8) : 0;
 	pl->namelen = get_unaligned_le32(rec + head - 8);
 	pl->valuelen = get_unaligned_le32(rec + head - 4);
@@ -253,6 +266,7 @@ struct t64_pl_change {
 	size_t len;
 	u32 namelen, valuelen;
 	u32 num;
+	u64 user_flags;			/* those of the old one stay */
 	bool large;
 	struct t64_mcell_at spot;	/* for a small one, or without vd */
 	size_t spot_off;
@@ -288,6 +302,7 @@ static int t64_pl_find_old(struct t64_pl_change *c, const char *name)
 	c->old_off = pl->head_off;
 	c->old_len = pl->head_len;
 	c->num = pl->num;
+	c->user_flags = pl->user_flags;
 	if (!pl->large)
 		goto out;
 	/* To the last record */
@@ -311,7 +326,8 @@ static int t64_pl_find_spot(struct t64_pl_change *c)
 		.vd = T64_I(c->inode)->vd, .mcid = T64_I(c->inode)->mcid,
 	};
 	struct t64_mcell *mc = kmalloc(sizeof(*mc), GFP_KERNEL);
-	u32 cells = 0, most = 0, tag = 0;
+	struct t64_tag tag = {}, set_tag = {};
+	u32 cells = 0, most = 0;
 	int err = 0;
 
 	if (!mc)
@@ -326,10 +342,12 @@ static int t64_pl_find_spot(struct t64_pl_change *c)
 		err = t64_read_mcell(sb, false, at.vd, at.mcid, mc);
 		if (err)
 			break;
-		if (!cells++)
-			tag = le32_to_cpu(mc->tag.num);
-		else if (le32_to_cpu(mc->tag.num) != tag)
+		if (!cells++) {
+			tag = mc->tag;
+			set_tag = mc->set_tag;
+		} else if (!t64_pl_is_own(mc, &tag, &set_tag)) {
 			err = -EUCLEAN;
+		}
 		while (!err && off + sizeof(struct t64_rec_hdr) <=
 		    sizeof(mc->rec)) {
 			const struct t64_rec_hdr *rh = t64_pl_at(mc, off);
@@ -400,7 +418,7 @@ static size_t t64_pl_put_head(const struct t64_pl_change *c,
 	rh->bcnt = cpu_to_le16(len);
 	rh->type = T64_BSR_PROPLIST_HEAD;
 	rh->version = 0;
-	put_unaligned_le64(c->large ? T64_PL_LARGE : 0, rec);
+	put_unaligned_le64(c->user_flags | (c->large ? T64_PL_LARGE : 0), rec);
 	put_unaligned_le32(c->num, rec + 8);
 	put_unaligned_le32(0, rec + 12);
 	put_unaligned_le32(c->namelen, rec + 16);
@@ -468,22 +486,27 @@ static int t64_pl_add_cells(struct t64_pl_change *c)
 	return 0;
 }
 
-/* Has this mcell nothing but deleted entries? */
-static bool t64_pl_all_deleted(struct t64_mcell *mc)
+/* Has this mcell nothing but deleted entries? Nobody has looked at those behind the
+ * old one yet. */
+static int t64_pl_all_deleted(struct t64_mcell *mc)
 {
-	size_t off = 0;
+	size_t off = 0, n;
 
 	while (off + sizeof(struct t64_rec_hdr) <= sizeof(mc->rec)) {
 		const struct t64_rec_hdr *rh = t64_pl_at(mc, off);
 
 		if (rh->type == T64_BSR_NIL)
 			break;
-		if (rh->type != T64_BSR_PROPLIST_HEAD ||
-		    !(get_unaligned_le64(rh + 1) & T64_PL_DELETED))
-			return false;
-		off += ALIGN(le16_to_cpu(rh->bcnt), 4);
+		if (rh->type != T64_BSR_PROPLIST_HEAD)
+			return 0;
+		n = le16_to_cpu(rh->bcnt);
+		if (n < sizeof(*rh) + PL_HEAD || off + n > sizeof(mc->rec))
+			return -EUCLEAN;
+		if (!(get_unaligned_le64(rh + 1) & T64_PL_DELETED))
+			return 0;
+		off += ALIGN(n, 4);
 	}
-	return true;
+	return 1;
 }
 
 /* Has this mcell one record, and that of this type? */
@@ -515,8 +538,9 @@ static int t64_pl_del_old(struct t64_pl_change *c)
 		    flags);
 		/* Tru64 leaves it there, and uses it again for an entry of the
 		 * same size only */
-		if (!c->old_prev.vd || !t64_pl_all_deleted(mc))
-			return 0;
+		err = c->old_prev.vd ? t64_pl_all_deleted(mc) : 0;
+		if (err <= 0)
+			return err;
 		cells = 1;
 	}
 	prev = t64_txn_mcell(sb, false, &c->old_prev);
