@@ -180,6 +180,9 @@ static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		ssize_t ret = 0;
 		loff_t size;
 
+		if (!iov_iter_count(to))
+			return 0;
+		file_accessed(iocb->ki_filp);
 		/* So that truncate can wait for those that have started
 		 * and none begins while it frees blocks */
 		inode_lock_shared(inode);

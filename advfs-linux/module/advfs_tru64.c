@@ -833,7 +833,11 @@ int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
 	generic_fillattr(idmap, request_mask, inode, stat);
 	stat->dev = T64_I(inode)->set->dev;
 	stat->blksize = ADVFS_PGSZ;
-	if ((request_mask & STATX_DIOALIGN) && t64_can_dio(inode)) {
+	if (!(request_mask & STATX_DIOALIGN) || !S_ISREG(inode->i_mode))
+		return 0;
+	/* For a file that cannot do it, both stay 0 */
+	stat->result_mask |= STATX_DIOALIGN;
+	if (t64_can_dio(inode)) {
 		const struct t64_sb *ts = T64_SB(inode->i_sb);
 		u32 vd;
 
@@ -849,7 +853,6 @@ int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
 			stat->dio_offset_align = max(stat->dio_offset_align,
 			    bdev_logical_block_size(bdev));
 		}
-		stat->result_mask |= STATX_DIOALIGN;
 	}
 	return 0;
 }
@@ -1113,6 +1116,9 @@ static ssize_t t64_dio_read(struct kiocb *iocb, struct iov_iter *to)
 	ssize_t ret = -ENOTBLK;
 	loff_t size;
 
+	if (!iov_iter_count(to))
+		return 0;
+	file_accessed(iocb->ki_filp);
 	/* Who takes blocks away has the lock, and waits for those that have
 	 * begun */
 	inode_lock_shared(inode);
