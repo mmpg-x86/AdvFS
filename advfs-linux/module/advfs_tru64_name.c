@@ -933,9 +933,8 @@ static int t64_exchange(struct t64_moved *a, struct t64_moved *b)
 	return 0;
 }
 
-/* @m gets the name @name at @slot, which was that of @old if there is one */
-/* @old: what had the new name. @whiteout: a file without a name, which gets the
- * old one. Both can be NULL. */
+/* @m gets the name @name at @slot, which was that of @old if there is one.
+ * @whiteout: a file without a name, which gets the old name of @m, or NULL. */
 static int t64_move(struct t64_moved *m, const struct qstr *name,
     const struct t64_slot *slot, struct inode *old, struct inode *whiteout)
 {

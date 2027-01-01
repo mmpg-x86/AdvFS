@@ -409,9 +409,10 @@ The code is
 `t64_rename()` in `advfs_tru64_name.c`.
 
 All of a rename is in one transaction, also when the target is replaced. So a
-crash leaves all old names or all new names. The only thing before it: if the
-new directory has no room for the name, it gets one more page, in a transaction
-of its own. A crash then leaves the old names and a longer directory.
+crash leaves all old names or all new names. Before it, in transactions of
+their own: if the new directory has no room for the name, it gets one more
+page, and `RENAME_WHITEOUT` [makes its device](#a-whiteout). A crash then
+leaves the old names, and the directory can be longer.
 
 | Case | What the transaction changes |
 |---|---|
@@ -419,6 +420,7 @@ of its own. A crash then leaves the old names and a longer directory.
 | Target exists | The entry of the target gets the tag of the moved file. The target loses a link. Without a link it goes on the deferred delete list, as [above](#deleting-a-file) |
 | `RENAME_NOREPLACE` | As a plain rename. A target that exists is refused before |
 | `RENAME_EXCHANGE` | The two entries get the tag of each other, and both files get a new `dir_tag` |
+| `RENAME_WHITEOUT` | As a plain rename or a replaced target, but the old entry gets the tag of the whiteout. The whiteout gets a link, a valid state and its `dir_tag`, and leaves the deferred delete list |
 | A directory gets another parent | Also its entry `..`, and the link counts of the old and the new parent |
 
 A directory can only replace an empty directory.
@@ -427,10 +429,26 @@ Refused:
 
 | Call | Error |
 |---|---|
-| Other flags, such as `RENAME_WHITEOUT` | `EINVAL` |
+| Other flags | `EINVAL` |
 | From one fileset into another | `EXDEV` |
 | One of the two directories has an index, is striped or is not logged. The same for a directory that gets another parent | `EOPNOTSUPP` |
 | The target would lose its last name and [cannot be deleted](#deleting-a-file) | `EOPNOTSUPP`, or `EUCLEAN` |
+| `RENAME_WHITEOUT` from a directory with a property of the system (`DEC_...`) | `EOPNOTSUPP` |
+
+### A whiteout
+
+overlayfs renames with `RENAME_WHITEOUT`: a character device with the number
+0, 0 takes the old name. First the device is made as a
+[file without a name](#a-file-without-a-name), on the deferred delete list.
+Then the transaction of the rename puts it into the old entry and takes it off
+that list. If the rename fails, the device is deleted like any other file
+without a name.
+
+| A crash | Leaves |
+|---|---|
+| Before the record with the device is durable | The old names, no device |
+| After that, before the record with the rename is durable | The old names. The device is on the list, and the next writable mount frees it |
+| After the record with the rename is durable | The new name, and the device at the old one |
 
 ## The end of a file that is a fragment
 

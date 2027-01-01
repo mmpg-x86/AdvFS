@@ -162,8 +162,8 @@ int t64_txn_delete(struct inode *inode)
 }
 
 /*
- * A file from O_TMPFILE gets its first name in this transaction, in @dir. Until
- * now it was a deleted file that is open. Changes MARK_CHANGES pages. After its
+ * A file from O_TMPFILE, or a whiteout, gets its first name in this transaction,
+ * in @dir. Until now it was a deleted file that is open. Changes MARK_CHANGES pages. After its
  * end the caller clears ti->deleting.
  */
 int t64_txn_undelete(struct inode *inode, struct inode *dir)
