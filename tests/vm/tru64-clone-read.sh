@@ -1,11 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Files of a clone that cannot be read give an error, and never wrong data: the
-# ones with blocks in the list of deleted files, and all of a clone that does
-# not say of what. For scripts/qemu-xfstests.sh, with images that have to be
+# ones that lack blocks which are in the list of deleted files, and all of a clone
+# that does not say of what. For scripts/qemu-xfstests.sh, with images that have to be
 # named to get made:
 #   cd tests/tru64-image && ./mktru64.py <dir> \
-#       v{3,4}-cut-clone v{3,4}-bad-clone-{id,orig,list}
+#       v{3,4}-cut-clone v{3,4}-bad-clone-{id,orig,list,prev}
 #   ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
 #       tests/vm/tru64-clone-read.sh
 set -u
@@ -78,9 +78,10 @@ for img in sorted(glob.glob('/images/v*-clone*.img')):
         if damage in ('id', 'orig'):
             fail('%s: the clone can be mounted' % name)
         else:
-            broken = ['/cut', '/cut2']
-            if damage == 'list':
-                broken += '/changed', '/quota.user', '/quota.group'
+            broken = ['/cut', '/cut2', '/twice', '/stripes']
+            if damage:
+                broken += ('/changed', '/copied', '/grown', '/stripes-copied',
+                           '/quota.user', '/quota.group')
             compare(name + ' clone', img[:-4] + '.clone.list', broken)
         subprocess.check_call(('umount', M))
     elif damage not in ('id', 'orig'):

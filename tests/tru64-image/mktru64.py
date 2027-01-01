@@ -13,10 +13,11 @@ Writes for each case:
 
 import os
 import stat
+import struct
 import sys
 
-from tru64fs import (M_BMT, M_RBMT, PG, R_DEL_LIST, SET_ROOT, VD_MOUNTED,
-                     Domain, FileSet, Mcell, mcid, rsvd_tag)
+from tru64fs import (M_BMT, M_RBMT, PG, R_DEL_LIST, R_XTNTS, SET_ROOT,
+                     VD_MOUNTED, Domain, FileSet, Mcell, mcid, rsvd_tag)
 
 MB = 2048				# blocks
 
@@ -294,19 +295,30 @@ def clone(c, **kw):
 
 def cut_clone(c, damage=None, **kw):
     """The machine stopped while the original got shorter.  The clone gets the
-    pages when Tru64 mounts the domain.  Until then it lacks those of /cut and
-    /cut2, and all others are to be read as before."""
+    pages when Tru64 mounts the domain.  Until then it lacks those of /cut,
+    /cut2, /twice and /stripes, and all others are to be read as before.  So are
+    /copied and /grown, of which it needs nothing that was cut off."""
     c.domain(**kw).leftovers = True
     s = FileSet(c.dom, 'orig')
     small_and_large(s)
-    for name in '/cut', '/cut2', '/changed':
+    for name in '/cut', '/cut2', '/changed', '/copied', '/grown', '/twice':
         s.file(name, 20 * PG)
+    for name in '/stripes', '/stripes-copied':
+        s.file(name, 40 * PG).bf.stripes = 2, 8
     cl = s.make_clone('clone')
     s.lookup('/changed').bf.write(5, b'changed after the clone ' * 341)
-    for name, pages in ('/cut', 4), ('/cut2', 0):
+    s.lookup('/grown').bf.add_stg(20, 4)
+    for name, changed, *cuts in (
+            ('/cut', (1,), 4), ('/cut2', (1,), 0), ('/grown', (1,), 20),
+            ('/copied', range(4, 20), 4),
+            ('/twice', [*range(4, 15), *range(16, 20)], 12, 4),
+            ('/stripes', [*range(12, 29), *range(30, 40)], 12),
+            ('/stripes-copied', range(12, 40), 12)):
         n = s.lookup(name)
-        n.bf.write(1, b'changed after the clone ' * 341)
-        n.bf.cut(pages)
+        for page in changed:
+            n.bf.write(page, b'changed after the clone ' * 341)
+        for pages in cuts:
+            n.bf.cut(pages)
         n.size = pages * PG
         s.put_stat(n)
     if damage == 'id':
@@ -320,6 +332,15 @@ def cut_clone(c, damage=None, **kw):
         vol = s.lookup('/cut').bf.vol
         cell = Mcell(vol, mcid(0 if c.dom.version >= 4 else 1, 0))
         vol.mm[cell.find(R_DEL_LIST)[0] + 3] = 0x7f
+    elif damage == 'prev':
+        # The first entry goes to the last one, and leaves out the others
+        vol = s.lookup('/cut').bf.vol
+        cell = Mcell(vol, mcid(0 if c.dom.version >= 4 else 1, 0))
+        link, entries = cell.find(R_DEL_LIST)[0], []
+        while mc := struct.unpack_from('<I', vol.mm, link)[0]:
+            link = Mcell(vol, mc).find(R_XTNTS)[0] + 28
+            entries.append((link, mc))
+        struct.pack_into('<I', vol.mm, entries[0][0], entries[-1][1])
     c.dom.finish()
 
 
@@ -478,7 +499,7 @@ CASES['v3-raised-frags'] = (raised_frags, {'version': 3, 'frag_version': 0})
 LARGE = {'v4-fraglog': (fraglog, {})}
 for v, kw in ('v4-', {}), ('v3-', {'version': 3}):
     LARGE[v + 'cut-clone'] = (cut_clone, kw)
-    for d in 'id', 'orig', 'list':
+    for d in 'id', 'orig', 'list', 'prev':
         LARGE[v + 'bad-clone-' + d] = (cut_clone, dict(kw, damage=d))
 for v, kw in ('v4-', {}), ('v3-', {'version': 3}):
     LARGE[v + 'large-dirs'] = (dirs, dict(kw, count=20000, mb=256))

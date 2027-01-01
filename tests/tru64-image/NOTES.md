@@ -82,8 +82,8 @@ The large cases are only made if they are named:
 | Case | Contents |
 |------|----------|
 | v3-large-dirs, v4-large-dirs | `dirs` with 20,000 names in one directory, with an index in version 4; a 256 MB volume |
-| v3-cut-clone, v4-cut-clone | A clone, and a crash in the middle of two truncates of the original. The blocks that were cut off are in the list of deleted files, and belong to the clone (`create_xtnt_map_hdr()` in `bs_stg.c`, `xfer_xtnts_to_clone()` in `bs_delete.c`). The listing of the clone has `/cut` and `/cut2` as they are after the next mount by Tru64 |
-| v3-bad-clone-*, v4-bad-clone-* | The same with damage. `id`: the clone has 0 as its number. `orig`: it has 0 as the tag of its original. `list`: the list of deleted files goes nowhere |
+| v3-cut-clone, v4-cut-clone | A clone, and a crash in the middle of truncates of the original. The blocks that were cut off are in the list of deleted files, and belong to the clone (`create_xtnt_map_hdr()` in `bs_stg.c`, `xfer_xtnts_to_clone()` in `bs_delete.c`). The listing of the clone has all files as they are after the next mount by Tru64. Until then it lacks pages of `/cut`, `/cut2`, `/twice` and `/stripes`, but none of `/copied`, `/grown` and `/stripes-copied`. The striped files have an entry for each stripe |
+| v3-bad-clone-*, v4-bad-clone-* | The same with damage. `id`: the clone has 0 as its number. `orig`: it has 0 as the tag of its original. `list`: the list of deleted files goes nowhere. `prev`: it leaves out entries |
 | v3-many-volumes, v4-many-volumes | Four volumes, files with storage on all of them |
 
 ## Output files
