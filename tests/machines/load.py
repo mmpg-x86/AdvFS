@@ -28,7 +28,10 @@ V5 = FORMAT == "v5"
 M, CFG = "/mnt/test", "/sys/kernel/config/nullb"
 LED = sys.argv[6] if MODE == "soak" else "/tmp/ledger"
 FSSTRESS = "/xfstests/ltp/fsstress"
-NVOL, WRITERS, RANGES = 4, 4, 2 if stale else 0
+# AIM in the environment: short rounds on slow disks, and each ends with a power cut while a
+# range is zeroed, for a closer look at that
+AIM = bool(stale and os.environ.get("AIM"))
+NVOL, WRITERS, RANGES = 4, 1 if AIM else 4, 2 * bool(stale) * (1 + AIM)
 rnd = random.Random(SEED)
 count = {}
 
@@ -569,7 +572,7 @@ def fresh(n):
     global MBPS
     LAST.clear()
     # On a slow disk a cut hits the middle of an operation more often
-    MBPS = rnd.choice((0, 0, 60))
+    MBPS = 60 if AIM else rnd.choice((0, 0, 60))
     for i in range(NVOL):
         new_disk(i, 2048 if i == 0 else 1024)
     bs = rnd.choice((4, 4, 16, 64))
@@ -587,10 +590,10 @@ def round(n):
     os.makedirs(f"{M}/s", exist_ok=True)
     if stale and used() < 0.5:
         stale.junk(M, rnd.choice((100, 300)))
-    secs = rnd.uniform(3, 45)
+    secs = rnd.uniform(2, 5) if AIM else rnd.uniform(3, 45)
     end = time.time() + secs + 1
     began = time.monotonic()
-    stress = subprocess.Popen([FSSTRESS, "-d", f"{M}/s", "-p", str(rnd.choice((2, 8, 24))),
+    stress = subprocess.Popen([FSSTRESS, "-d", f"{M}/s", "-p", str(2 if AIM else rnd.choice((2, 8, 24))),
                                "-n", "10000000", "-s", str(rnd.randrange(1 << 30))],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               start_new_session=True)
@@ -598,16 +601,18 @@ def round(n):
     kids += [child(ranges, i, end + 2) for i in range(RANGES)]
     kids.append(child(unsynced, n, end))
     kids += [child(f, end, rnd.random()) for f in (freezer, volumes, others)
-             if rnd.random() < 0.7]
+             if not AIM and rnd.random() < 0.7]
     fill, cut = rnd.choice((0.5, 0.5, 0.7, 1)), time.time() + secs
     while time.time() < cut:
         time.sleep(min(0.3, max(0, cut - time.time())))
         if used() > fill:
             os.killpg(stress.pid, signal.SIGSTOP)
-    how = rnd.choice(("power",) * 7 + ("down 0", "down 1", "down 2") + ("umount",) * 2)
+    how = "power" if AIM else rnd.choice(("power",) * 7 + ("down 0", "down 1", "down 2") + ("umount",) * 2)
     if how == "power":
-        if RANGES and rnd.random() < 0.5:
+        if AIM or RANGES and rnd.random() < 0.5:
             tally("power while a range is zeroed" if zeroing(3) else "power, no range was zeroed")
+            if AIM:
+                time.sleep(rnd.choice((0, 0, 0.01, 0.03)))
         fail_all()
     elif how != "umount":
         fd = os.open(M, os.O_RDONLY)
