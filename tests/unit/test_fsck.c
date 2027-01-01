@@ -3534,6 +3534,67 @@ test_empty_count(bool garbage)
 	    (garbage ? 1 : 0));
 }
 
+/*
+ * A file is kept although its map is damaged, and its block is marked free.
+ * The copy of a block that two other files have must not go there.
+ * header: the one of the record is damaged, and not the number of extents.
+ */
+static void
+test_kept_block(bool header)
+{
+	static const char *const names[] = { "kept", "one", "two" };
+	static const uint32_t tags[] = { 20, 21, 22 };
+	advfs_sbm_page_t sbm;
+	advfs_extent_rec_t *xr;
+	advfs_mcell_rec_t *hdr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	char cmd[128];
+	uint32_t b;
+	int rc;
+
+	printf("== the block of a file with a damaged %s is free\n", header ?
+	    "header" : "map");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 5, "kept\n", true);
+	rc |= add_file(&dom, 1, 21, S_IFREG | 0644U, 4, "one\n", true);
+	rc |= add_file(&dom, 2, 22, S_IFREG | 0644U, 4, "two\n", true);
+	rc |= add_names(&dom, names, tags, 3);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 22U, 1, false);
+	/* The first free block is the one that fsck takes */
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_SBM, 0, &sbm);
+	for (b = MSFS_RESERVED_BLKS + 128U; b < 8000U &&
+	    (ADVFS_R32(sbm.map[b / 32U]) >> b % 32U & 1U) != 0; b++)
+		;
+	rc |= advfs_dom_copy(&dom, 1, BLK + 20U, b, false);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[2], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 21U);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(b);
+	hdr = (void *)pg.bsMCA[0].bsMR0;
+	if (header)
+		hdr->type = 77;
+	else
+		xr->firstXtnt.xCnt = ADVFS_W16(200);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-y d.img") == (header ? 1 : 4));
+	CHECK(strstr(out, "have another owner: repairing") != NULL);
+	snprintf(cmd, sizeof(cmd), "dd if=d.img bs=8192 skip=%u count=1 "
+	    "status=none | head -c 5 | grep -qx kept", b);
+	CHECK(sh(cmd) == 0);
+}
+
 /* A sparse file whose first mcell has lost the way to the others.  Its map
  * ends well, as there is a hole. */
 static void
@@ -6371,6 +6432,8 @@ main(void)
 	test_map_head();
 	test_empty_count(false);
 	test_empty_count(true);
+	test_kept_block(false);
+	test_kept_block(true);
 	wrong_size();
 	size_rounds(0);
 	size_rounds(1);
