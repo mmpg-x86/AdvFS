@@ -856,7 +856,8 @@ for at in range(0, size - (9 << 20), 9 << 20):
 n, before = pieces("two"), digest("two")
 moved = defrag("two")
 print(f"{n} pieces, {pieces('two')} after {moved // 1024} KiB without a better place")
-if pieces("two") > n or moved or digest("two") != before:
+# One of these holes is better for a file that got more than the two pieces
+if (pieces("two") >= n if moved else pieces("two") != n) or digest("two") != before:
     sys.exit("useless work")
 for at in range(0, size, 9 << 20):
     try:
