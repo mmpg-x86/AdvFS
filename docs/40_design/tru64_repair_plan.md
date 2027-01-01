@@ -37,9 +37,9 @@ same order as in the kernel module (`t64_start_writing`, `t64_jnl_start`).
 
 `-p` refuses, and `-y` does it, if more than 32 pages at the end of the log are
 left out, because the last changes can be missing.  The same holds if the disk
-already has changes that are left out, because the log was then damaged after
-they were written.  It also holds if the program cannot find out whether the
-disk has such changes.
+already has changes that are left out and this is taken for damage, see
+[A limit that stays](#a-limit-that-stays).  It also holds if the program cannot
+find out whether the disk has such changes.
 
 These are refused, and nothing is written:
 
@@ -136,7 +136,9 @@ disk.
 
 ## Results of step 1
 
-Measured on 2026-12-31.
+Measured on 2026-12-31.  The rule for pages that look newer was changed after
+that (see [A limit that stays](#a-limit-that-stays)).  All numbers are from
+before this change, except those in the rows marked "rule of today".
 
 | What | Result |
 |---|---|
@@ -149,12 +151,15 @@ Measured on 2026-12-31.
 | Damage of single sectors and bits in the log | In 3 of 22,400 runs, changes that the disk already had were not recognised.  These pages had 3 of 9, 3 of 9 and 3 of 12 places newer.  The damaged sector hides the rest of the change. |
 | Simulated power cuts without damage, before the limit below was lowered | In 4,000 runs, at most 27 percent of the places of a page looked newer. |
 | Simulated power cuts after the change (names-crash runs, 8 seeds of 500) | All 4,000 were repaired with exit status 0. |
+| Power cuts, rule of today: also with a torn record of a recovery of Tru64 UNIX, and with a last change that puts a page back ([`test-repair.py`](../../tests/tru64-image/test-repair.py)) | 827 power cuts in two runs (seeds 1 and 3), no failure.  With the rule before, `-p` refused some of both kinds. |
+| Damage of single sectors and bits in the log, rule of today | 3,200 runs (seeds 41 and 42, 1,600 each).  In 99 runs `-p` wrote the log although pages went back to older contents.  At most 2 of 1,600 came without the message. |
+| Simulated power cuts, rule of today | 7,032 cuts of 800 logs with up to 31 pages on their way, where up to all changes put back older contents.  `-p` refused 1, in a log as only Tru64 UNIX writes it.  The rule before refused 251 of them.  In 250 `-p` wrote the log and told that pages look newer. |
 
 ### A limit that stays
 
 The metadata pages have no LSN on disk.  So a replay that would set pages back
-to an older state is recognised by their contents.  A page counts if both of
-these hold:
+to an older state is recognised by their contents.  A page looks newer if both
+of these hold:
 
 1. One record has more than half of its places newer on disk.
 2. Of all compared places of the page, at least two fifths are newer on disk, and
@@ -162,7 +167,31 @@ these hold:
 
 A lower limit would refuse good logs.
 
-In rare cases damage hides too much of a change.  Then the log is replayed
-without a warning.
-[`test-repair.py`](../../tests/tru64-image/test-repair.py) accepts at most
-1 + runs/1000 such cases.
+Such pages do not prove damage.  A change can put back what was there before,
+such as the removal of a new file, and a crash can leave that.  So `-p` refuses
+only if one of these holds:
+
+- A record that starts behind the first missing page of the log is on the disk
+  in full, and no page lacks what one of these later records changed.
+- At least 8 complete left-out records are on the disk, and at least four times
+  as many as are missing there.
+
+Only records that can be read to their end count.  Else `-p` writes the log,
+exits as usual, and says before it writes that pages look newer.
+
+An ordinary power cut must never be refused.  So some damage is not refused:
+damage in the newest log page with few changes in it, and damage when only some
+of the changed pages were on the disk.  It is told with that message if pages
+look newer.
+
+Some damage gets no warning.  If the changes behind the damage were not on the
+disk yet, and the damage is in the last 32 pages of the log, they are dropped
+and the exit status is as after a crash, because this looks exactly like a
+crash.  HP's recovery does the same.  In rare cases damage also hides too much
+of a change that is on the disk.
+
+[`test-repair.py`](../../tests/tru64-image/test-repair.py) damages one sector or
+one bit of the log.  It accepts at most 1 + runs/1000 cases where older contents
+come back without a warning, or where `-p` only warns although all pages were on
+the disk and the damage is not in the newest log page.  It does not count cases
+where the change is in the damaged sector or its record begins there.

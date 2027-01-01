@@ -1081,6 +1081,7 @@ The log, the volumes and the filesets:
 | `The last write to the log is not complete, and is left out. ...` | Note.  Normal after a crash. |
 | `The last write to the log is not complete: <n> pages at the end of the log are left out. ...` | Note.  Up to 32 pages are normal after a crash.  With more, the last changes can be missing, and [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
 | `<n> pages on the disk already have changes that are left out, so the log was damaged after they were written.  ...` | Note.  [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
+| `<n> pages on the disk look as if they already have changes that are left out.  ...` | Note.  A crash can leave that, and [`-p` writes the log](#what--p-does-not-do-but--y-does). |
 | `It is not known whether pages on the disk already have changes that are left out.  ...` | Note.  [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
 | `The end of the log is left out, ...`, `The log cannot be used: <why>. ...`, `The log has no record, and ...`, `The domain was unmounted, but it is not sure where its log ends. ...` | The log is damaged.  Not all of it, or none of it, was applied. |
 | `Volume <v>: <n> pages of the log have the id of another domain, ...` | These pages belong to another domain, or the id is damaged. |
@@ -1235,13 +1236,36 @@ That is a normal crash too.  With more than 32, the last changes can be missing.
 lost.
 
 The disk can also have changes that are left out behind the end.  A page gets to
-its place only after its changes are in the log.  So the log was damaged after
-they were written.  `-p` then writes nothing.  `-y` writes the log, and these
-pages go back to older contents.  It says so before it writes:
+its place only after its changes are in the log.  So this can mean that the log
+was damaged after they were written.  But a crash can also leave pages that only
+look so.  The last change can put back what was there before, as when a file is
+made and removed.  If nothing of that was on the disk, a page can look newer.  A
+power cut must not be refused.  So `-p` refuses because of such pages only if
+one of these holds:
+
+- A record that starts behind the first missing page of the log is on the disk
+  in full, and no page lacks what one of these later records changed.
+- At least 8 complete left-out records are on the disk, and at least four times
+  as many as are missing there.
+
+Only records that can be read to their end count.  `-p` then writes nothing.
+`-y` writes the log, and these pages go back to older contents.  It says so
+before it writes:
 
 ```
 <n> pages on the disk already have changes that are left out, so the log was damaged after they were written.  With the log they go back to older contents.
 ```
+
+In the other cases where pages look newer, `-p` writes the log and exits as
+usual.  Before it writes, it says:
+
+```
+<n> pages on the disk look as if they already have changes that are left out.  A crash can leave that.  But if the log was damaged, these pages go back to older contents.
+```
+
+`-n` and `-y` say this too.  If you see it, run `-n` first.  If there was no
+crash, keep a copy of the volume before `-p` or `-y`.  The files that `-S` saves
+are made with the log, so they can have the older contents as well.
 
 Sometimes the program cannot find out whether the disk has such changes,
 because of a read error or because the log is made so that the search would take
@@ -1251,15 +1275,30 @@ too long.  Then `-p` writes nothing either, and `-y` says before it writes:
 It is not known whether pages on the disk already have changes that are left out.  With the log these would go back to older contents.
 ```
 
-The program sees this from the contents of the pages, as metadata pages have no
-log position on disk.  This is a limit that stays.  In rare cases damage in the
-log hides too much of a change.  Then the log is replayed without a warning.
+The program sees all this from the contents of the pages, as metadata pages have
+no log position on disk.  This is a limit that stays.  An ordinary power cut
+must never be refused, so some damage is not refused either:
+
+- damage in the newest page of the log, if it has few changes,
+- damage when only some of the changed pages were on the disk.
+
+If pages look newer then, the message above tells it.  Some damage gets no
+warning at all:
+
+- The changes behind the damage were not on the disk yet, and the damage is in
+  the last 32 pages of the log.  These changes are dropped, and the messages and
+  the exit status are as after a crash, because this looks exactly like a crash.
+  HP's recovery does the same.
+- In rare cases damage hides too much of a change that is on the disk.  Then the
+  log is replayed without a warning.
 
 A page of the log of which only some blocks were written can be anywhere among
 the left-out pages behind the end, as several pages can be on their way at once.
 It is taken for a crash if the other blocks can be from the round before, and all
 is within a few writes.  Damage in front of the end, or a page with something
-else, is still damage, and nothing is written.
+else, is still damage, and nothing is written.  Such a page can also have parts
+of two records of a recovery: Tru64 UNIX was stopped while it wrote its record
+there, and `fsck_advfs -p` was stopped while it wrote its own.
 
 A crash can also leave only the first page of a record that has several, where
 the recovery starts.  Then nothing is replayed.  `-p` and `-y` write the new
@@ -1279,7 +1318,7 @@ that instead.
 | `Domains with clones are only checked` | Writing them is not built yet. | The same. |
 | `Only Tru64 UNIX can take back the changes that were not finished` | The log has changes that were started and not completed. | Mount the volume on a Tru64 system, which finishes the recovery.  Without one, save the files with `-S`. |
 | `The last changes can be missing, so this needs -y` | More than 32 pages at the end of the log are left out.  Only with `-p`. | Make a copy, then use `-y`.  Or save the files with `-S` first. |
-| `The log is older than the disk, so this needs -y` | The disk already has changes that are left out behind the end of the log.  Only with `-p`. | Save the files with `-S` first.  Make a copy, then use `-y`. |
+| `The log is older than the disk, so this needs -y` | The disk has changes that are left out behind the end of the log, and this is [taken for damage](#what--p-does-not-do-but--y-does).  Only with `-p`. | Save the files with `-S` first.  Make a copy, then use `-y`. |
 | `The log can be older than the disk, so this needs -y` | It is not known whether the disk has such changes.  Only with `-p`. | The same. |
 | `Not everything could be read` | There are read errors.  The exit status is 8. | Copy the device to an image and work on the image. |
 
@@ -1417,7 +1456,7 @@ Messages for these volumes include:
 | `Volume <n>: the storage bitmap cannot be read, ...` | The maps cannot be compared with it. |
 | `Fileset "<name>": the frag file has blocks of other files: ...` | Small files and the ends of others can have wrong contents. |
 
-Each of these counts as a problem.  Five more messages tell what was done
+Each of these counts as a problem.  Six more messages tell what was done
 with the log.  They are not problems:
 
 | Message | Meaning |
@@ -1427,6 +1466,7 @@ with the log.  They are not problems:
 | `The last write to the log is not complete, and is left out.  After a crash that is normal.` | The system stopped while it wrote to the log. |
 | `The last write to the log is not complete: <n> pages at the end of the log are left out.  ...` | Note.  The same, but newer pages are there behind one that is missing.  Up to 32 pages it goes on with `After a crash that is normal.`  That is the largest write of the driver of this project.  With more it says that the last changes can be missing: an old page in the middle of the log can be damage, too. |
 | `<n> pages on the disk already have changes that are left out, so the log was damaged after they were written.  With the log they go back to older contents.` | The copy has the older contents of these pages. |
+| `<n> pages on the disk look as if they already have changes that are left out.  A crash can leave that.  But if the log was damaged, these pages go back to older contents.` | A crash can leave that.  If the log was damaged, the copy has the older contents of these pages. |
 | `It is not known whether pages on the disk already have changes that are left out.  With the log these would go back to older contents.` | The copy can have older contents of some pages. |
 
 If no
