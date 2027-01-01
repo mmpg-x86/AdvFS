@@ -3315,6 +3315,98 @@ test_two_refs(void)
 }
 
 /*
+ * The extents of a file are in its second mcell, and the header of the map in the
+ * first one is damaged.  The second one has the tag of no file (k 0), or that of
+ * a file that does not need it (k 1).  A repair of the header alone would cut the
+ * map there, and all of the file would be zeros.
+ */
+static void
+test_head_tag(void)
+{
+	static const char *const names[] = { "data", "other" };
+	static const uint32_t tags[] = { 10, 12 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_xtra_xt_t *xx;
+	advfs_mcell_t *mc;
+	uint32_t k, i, off;
+	uint16_t type = 0x7f;
+	advfs_dom_t dom;
+	int rc;
+
+	for (k = 0; k < 2; k++) {
+		printf("== a damaged header in front of a wrong tag, %u\n", k);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 1, 10, S_IFREG | 0644U, 5, "one\n", true);
+		rc |= add_file(&dom, 2, 12, S_IFREG | 0644U, 5, "two\n", true);
+		rc |= add_names(&dom, names, tags, 2);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		mc = &pg.bsMCA[1];
+		xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.mcellCnt = ADVFS_W16(2);
+		xr->firstXtnt.xCnt = 0;
+		memset(xr->firstXtnt.bsXA, 0, sizeof(xr->firstXtnt.bsXA));
+		xr->chainVdIndex = ADVFS_W32(1);
+		xr->chainMCId.page = 3;
+		xr->chainMCId.cell = 4;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		mc = &pg.bsMCA[4];
+		memset(mc, 0, sizeof(*mc));
+		mc->tag.num = ADVFS_W32(10);
+		mc->tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+		mc->linkSegment = ADVFS_W16(1);
+		off = 0;
+		xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+		xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+		xx->xCnt = ADVFS_W16(2);
+		xx->bsXA[0].vdBlk = ADVFS_W32(BLK + 10U);
+		xx->bsXA[1].bfPage = ADVFS_W32(1);
+		xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(fsck("-p d.img") <= 1);
+		CHECK(fsck("--strict d.img") == 0);
+
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		for (i = 0; i < sizeof(pg.bsMCA[1].bsMR0) - 4U; i += 4U) {
+			advfs_mcell_rec_t hdr;
+
+			memcpy(&hdr, pg.bsMCA[1].bsMR0 + i, sizeof(hdr));
+			if (hdr.type == ADVFS_BSR_XTNTS &&
+			    hdr.bCnt == sizeof(hdr) + sizeof(*xr)) {
+				hdr.type = (uint8_t)type;
+				memcpy(pg.bsMCA[1].bsMR0 + i, &hdr,
+				    sizeof(hdr));
+				break;
+			}
+		}
+		CHECK(i == 0);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		pg.bsMCA[4].tag.num = ADVFS_W32(k == 0 ? 99U : 12U);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+
+		CHECK(fsck("-y d.img") == 1);
+		CHECK(strstr(out, "Freed") == NULL);
+		CHECK(fsck("--strict d.img") == 0);
+		CHECK(sh("rm -rf sh && mkdir sh") == 0);
+		CHECK(fsck("-S sh d.img") == 0);
+		CHECK(sh("cat sh/data sh/other | tr -d '\\0'") == 0 &&
+		    strcmp(out, "one\ntwo\n") == 0);
+	}
+}
+
+/*
  * What is damaged in the map of make_long(), and what is told about it:
  *	0  an extent has a higher page, so the run in front of it seems longer
  *	1  it has a block behind the end of the volume
@@ -7211,6 +7303,7 @@ main(void)
 	test_wrong_owner();
 	test_map_size();
 	test_two_refs();
+	test_head_tag();
 	test_cut_lost();
 	test_cut_crowded();
 	test_dir_next();
