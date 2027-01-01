@@ -457,8 +457,8 @@ def test(how, tail):
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'old size', 'held', 'held, then good',
             'synced direct', 'moved', 'late', 'still broken', 'read-only', 'metadata', 'metadata, synced direct'):
-    if TRU64 and how in ('direct', 'synced direct', 'moved', 'metadata, synced direct'):
-        continue             # not there yet
+    if TRU64 and how == 'moved':
+        continue             # they have no way to do that
     for tail in False, True:
         test(how, tail)
 if not TRU64:

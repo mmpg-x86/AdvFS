@@ -118,6 +118,15 @@ static int t64_jnl_fail(struct t64_jnl *j, int err)
 	return -EIO;
 }
 
+/* The same without an error. A record that has begun is finished. */
+void t64_jnl_shutdown(struct super_block *sb)
+{
+	struct t64_jnl *j = T64_SB(sb)->jnl;
+
+	if (j)
+		WRITE_ONCE(j->failed, true);
+}
+
 /* ------------------------------------------------------------------ */
 /* I/O                                                                */
 /* ------------------------------------------------------------------ */
@@ -738,6 +747,11 @@ static bool t64_jnl_alloc(struct t64_jnl *j)
  * places, then a new record says that the ones before it are not needed any
  * more. Until that is durable, the same replay can be done again. @end is what
  * t64_replay() has found.
+ *
+ * After a crash the log can have newer pages behind its end, with a missing one in
+ * between. The record goes to the place of the missing one all the same. The
+ * recovery of Tru64 looks for the end with a binary search. It would find that
+ * place, and drop all that was written behind it.
  */
 int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end)
 {

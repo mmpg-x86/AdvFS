@@ -336,8 +336,9 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 
 	if (mode == M_CHECK) {
 		if (r.missing_vol) {
-			printf("INCOMPLETE: give all volumes of the domain, "
-			    "and no others\n");
+			printf("INCOMPLETE: %s\n", r.no_super ? "the superblock "
+			    "of a volume is destroyed, see above" : "give all "
+			    "volumes of the domain, and no others");
 			return EX_OPER;
 		}
 		if (jerr + r.nerr > 0) {
@@ -361,8 +362,9 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 	}
 
 	if (r.missing_vol) {
-		printf("Nothing repaired: give all volumes of the domain, and "
-		    "no others.\n");
+		printf("Nothing repaired: %s.\n", r.no_super ? "the superblock "
+		    "of a volume is destroyed, see above" : "give all volumes "
+		    "of the domain, and no others");
 		return EX_OPER;
 	}
 	if (r.nio > 0) {

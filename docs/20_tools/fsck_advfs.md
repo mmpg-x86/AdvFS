@@ -116,6 +116,8 @@ Nothing is repaired and the exit status is 4.  Save the files with `-S`.
 | `the domain root is missing, and no other volume has a good one` | None, nothing is written and the exit status is 4.  Nothing else knows the UUID that the other volumes need.  Save the files with `-S`. |
 | `volume <v>: its copy of the domain root is damaged, so it cannot be mounted` | `-p` and `-y` write a copy of the domain root of volume 1. |
 | `volume <v>: its copy of the domain root is that of another domain, so it cannot be mounted` | `-y` writes a copy of the domain root of volume 1.  `-p` does not. |
+| `volume <v>: its entry of the volume table is damaged` | `-p` and `-y` write the entry again.  Only if the copy of the domain root on the volume is good and has the id and the UUID of volume 1. |
+| `volume <v>: the superblock of <path> is destroyed, and it can be the wrong disk or an older copy.  "A destroyed superblock" in fsck_advfs.md tells how to go on` | None, nothing is written to any volume and the exit status is 8.  See [A destroyed superblock](#a-destroyed-superblock). |
 | `domain root: the magic number is missing` | `-p` and `-y` write the number.  All else in the domain root is good. |
 | `domain root: the UUID is not that of the other volumes` | `-p` and `-y` take the UUID from the good copy on another volume.  It comes with a wrong checksum or a damaged domain root.  A damaged domain root needs `-y`. |
 
@@ -145,6 +147,64 @@ too.  The one of a good copy on another volume of the domain is then used.
 
 The other volumes of a domain have a copy of the domain root.  The Linux module
 mounts such a volume only if its copy is valid and has the UUID of volume 1.
+
+### A destroyed superblock
+
+The superblock of a volume other than the first is destroyed when neither its
+own entry of the volume table nor its copy of the domain root is good.  A good
+copy has the id and the UUID of volume 1.  A destroyed superblock is always an
+error.  `-p` and `-y` write nothing to any volume, and the exit status is 8.
+A superblock that is only damaged in part is repaired as above.
+
+This holds also if the domain root on volume 1 is damaged.  A copy is then good
+if it is valid, whatever its id and UUID.  `-n` ends with
+`INCOMPLETE: the superblock of a volume is destroyed, see above`, and `-p` and
+`-y` with `Nothing repaired: the superblock of a volume is destroyed, see
+above.`  The journal is not replayed to the disks.
+
+Nothing on the disk tells for sure which disk it is.  A disk that was taken out
+of the domain still has the id of the domain and its index in its RBMT, and
+another volume can have got the index since.  An older copy of the right disk
+cannot always be told from it.  So you have to decide.
+
+Look at the disk with [`advfsdb`](advfsdb.md) first.  Without `--rw` it writes
+nothing.  Give volume 1 first and the disk with `-V`.  `<v>` is the index in the
+message.
+
+- `advfsdb -V <disk> <volume 1> domain` shows the id of the domain, as volume 1
+  has it.
+- `advfsdb -V <disk> -v <v> <volume 1> block 32` is a hex dump of the RBMT of
+  the disk.  The id of the domain that the disk has is in the 8 bytes behind
+  `28 00 03 00`: two numbers of 4 bytes, the low byte first.  It must be the
+  same.
+- `advfsdb -V <disk> -v <v> <volume 1> block 32 as bmt` shows the index and the
+  size that the disk has, in the record `VD_ATTR`.
+- `advfsdb -V <disk> <volume 1> volumes` shows the volume table of volume 1.
+  Its entry `<v>` must have the same size.
+- `advfsdb -V <disk> <volume 1> names` lists the files.  For files with data on
+  volume `<v>`, `stat <file>` must not say `DAMAGED`, and `cat <file>` must show
+  what you expect.
+- Compare the serial number of the disk with your own notes.
+
+A disk that passes all of this can still be an older copy.  It cannot always be
+recognised.
+
+If you know that it is the right disk, do the following.  **With the wrong disk
+or an older copy, these steps overwrite 8 KiB of it, and files can be
+damaged.**
+
+1. Make copies of all volumes.  Do steps 2 to 4 on the copies.
+2. Copy the superblock of volume 1 to volume `<v>`:
+
+   ```
+   dd if=<volume 1> of=<volume> bs=8192 skip=16 seek=16 count=1 conv=notrunc
+   ```
+
+3. Run `fsck_advfs -y` with all volumes.  It says
+   `volume <v>: its entry of the volume table is damaged: repairing` and writes
+   the volume's own entry.
+4. Look at the result, with `fsck_advfs` and at the files.
+5. Only then do steps 2 and 3 on the disks.
 
 ### A file that nothing leads to
 
@@ -1347,7 +1407,7 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 | 0 | Clean.  Also: only leaks, without `--strict`. |
 | 1 | Errors or leaks were repaired. |
 | 4 | Errors are left.  With `--strict`, also: leaks are left. |
-| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, a volume of the domain is missing, or not enough memory. |
+| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, a volume of the domain is missing, the superblock of a volume is destroyed, or not enough memory. |
 | 16 | Wrong usage. |
 
 `-p` or `-y` exit with 0 if the journal replay was all there was to do, even

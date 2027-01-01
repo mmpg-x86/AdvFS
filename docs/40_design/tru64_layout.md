@@ -148,7 +148,7 @@ the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
 | 3 | A log writer in Tru64's format, with a power cut simulator | On main |
 | 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main (PR 64 and 73) |
 | 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | On main (PR 73) |
-| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | On main in part (PR 78): create and links. Delete and rename are not built |
+| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | On main, without folders that have an index |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
 | 8 | Writing property lists, making fragments, quota limits | Not started |
@@ -165,9 +165,9 @@ truncate, the usage in the quota files, a growing BMT, extents over many
 mcells, and the free space in `statfs`. See
 [tru64_write_steps.md](tru64_write_steps.md).
 
-The part of piece 6 that is on main since PR 78 adds new files, directories,
-hard links, symbolic links and device nodes, and a growing tag directory.
-Removing and renaming files and giving fragments back are still missing.
+Piece 6 adds new files, directories, hard links, symbolic links and device
+nodes, and a growing tag directory (PR 78), and removing files, renaming them
+and giving fragments back.
 
 During replay writeback, `t64_vol_write_pinned()` takes a reference under
 the XArray lock before testing the pin. The simulator checks that a failed
@@ -179,8 +179,7 @@ write keeps the pin and that a successful retry allows reclamation.
 
 - Domains with clone filesets, several volumes or striped files, and version 3,
   are explicitly read-only, with a message, until their piece exists.
-- A file with a fragment must not grow before piece 6. With the code on main
-  its size cannot change at all.
+- A file with a fragment gets a block for it before it grows.
 - Only drives with a logical sector of 512 bytes are written. A physical sector
   of 4 KiB is fine.
 - The log is proven against HP's recovery code in user space.
@@ -230,6 +229,17 @@ volumes only.
 | Use of a free entry | What the name does not need stays a free entry if it has at least 20 bytes |
 | New mcells | `BSR_ATTR`, `BSR_XTNTS` and the stat data fill the first one. `BSR_INHERIT` (16) or the target of a symbolic link (`BMTR_FS_DATA`, 254) is in a second one |
 | Index of a directory | A directory has one if it has the record `BMTR_DIR_INDEX` (249). Tru64 gives a directory of more than one page an index, but can also use one without |
+
+### What the module relies on when it deletes files and gives fragments back
+
+It was built after HP's source.
+
+| Structure | What the module relies on |
+|---|---|
+| Deferred delete list | Doubly linked. The head is in the record `BSR_DEF_DEL_MCELL_LIST` (14) of the first mcell of the BMT, the links are in `BSR_XTNTS` of each file. 0 is the end |
+| Header of a group of the frag file | A group is 16 pages: 128 slots of 1 KB, and the first one is the header. It has its own page number, the size of its fragments, the number of free ones and the version, which must be 1. A group with `lastFreeFrag` 1 is damaged and left alone |
+| `freeList` of a group | 128 numbers of 2 bytes at offset 48. Number 0 is the first free slot, and the number of a free slot is the next one. `freeFrags` says how many there are |
+| Lists of groups | In the record `BSR_BFS_ATTR` of the fileset, at offset 152: 8 pairs of the first and the last page, one pair for each size in KB. `0xffffffff` is none. Each header has the next group of its list. A group gets to the end of its list when its first fragment becomes free. Pair 0 is HP's list of free groups, which the module does not change |
 
 ## The tools plan
 
