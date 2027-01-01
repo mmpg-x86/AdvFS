@@ -4085,92 +4085,59 @@ type_fits(struct ck *ck, const advfs_file_t *f)
 }
 
 /*
- * A damaged header of the extent map, with a map behind it.  Without it all
- * blocks of the file would be lost.  But if they are those of another file as
- * well, the map is wrong, and that file can be one that nothing leads to by
- * now.  Returns true if it was reported, but not repaired.
+ * Whether other mcells of this file have more of its map, with blocks.  One that
+ * has none can be left behind.
  */
 static bool
-check_map_rec(struct ck *ck, advfs_file_t *f)
+map_goes_on(struct ck *ck, uint32_t num, uint32_t seq)
 {
-	const uint32_t num = f->tag.num;
-	advfs_mcell_rec_t map;
-	advfs_extent_rec_t xr;
-	advfs_file_t g;
-	bool sure = false, same, behind, unsure;
-	uint32_t n;
-	int rc;
+	const advfs_extent_t *x;
+	advfs_cell_ref_t next;
+	advfs_bmt_page_t pg;
+	uint32_t i, k, n;
+	bool raw;
 
-	if (f->map.err != ADVFS_MAP_NOREC)
-		return false;
-	memcpy(&map, f->mc.bsMR0, sizeof(map));
-	memcpy(&xr, f->mc.bsMR0 + sizeof(map), sizeof(xr));
-	n = ADVFS_R16(xr.firstXtnt.xCnt);
-	if ((map.type == ADVFS_BSR_XTNTS &&
-	    map.bCnt == sizeof(map) + sizeof(xr)) ||
-	    ADVFS_R32(xr.blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
-	    n == 0 || n > ADVFS_BMT_XTNTS)
-		return false;
-	if (!map_owners(ck)) {
-		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
-		    "has a damaged header, and it is not known whether other "
-		    "files have its blocks", num);
-		return true;
-	}
-	if (map_shared(ck, &f->cell, &same, &behind)) {
-		if (behind) {
-			(void)prob(ck, NOFIX, "tag %u: the record with its "
-			    "extent map has a damaged header, and something "
-			    "else has some of its blocks, but these can be "
-			    "behind the end of the volume", num);
-			ck->maybe_behind = true;
-			return true;
+	for (i = 0; i < ck->nxtra; i++) {
+		if (ck->xtra[i].num != num || ck->xtra[i].seq != seq ||
+		    cell_read(ck, &ck->xtra[i].ref, &pg) != ADVFS_E_OK)
+			continue;
+		n = cell_extents(&pg.bsMCA[ck->xtra[i].ref.cell], &x, &next,
+		    &raw);
+		for (k = 0; k < n; k++) {
+			if (ADVFS_R32(x[k].vdBlk) < ADVFS_PERM_HOLE_START)
+				return true;
 		}
-		if (!same)
-			return false;
-		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
-		    "has a damaged header, and so has another one with the "
-		    "same blocks", num);
-		return true;
 	}
-	/* The rest can be most of the file, and good.  But a copy of the block
-	 * would show the other file to the owner of this one. */
-	if (chain_shared(ck, &f->cell)) {
-		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
-		    "has a damaged header, and something else has some of its "
-		    "blocks", num);
-		return true;
-	}
-
-	advfs_dom_save(ck->dom);
-	rc = map_rec_write(ck, f, &g);
-	if (rc == ADVFS_E_OK) {
-		sure = map_sure(ck, f, &xr, g.attr.size) && type_fits(ck, &g);
-		advfs_file_close(&g);
-	}
-	advfs_dom_undo(ck->dom);
-	/* If the map is wrong, its right blocks are some of those that nobody
-	 * has, and the ones that it leads to can be from a deleted file */
-	unsure = !sure && any_leaks(ck);
-	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its extent "
-	    "map has a damaged header%s", num, unsure ? ", and it is not sure "
-	    "that the blocks are its own: only the owner can use it then" : ""))
-		return true;
-	rc = map_rec_write(ck, f, &g);
-	if (rc == ADVFS_E_OK && unsure && g.has_attr &&
-	    (g.attr.mode & S_IFMT) == S_IFREG) {
-		g.attr.mode &= S_IFMT | 0700U;
-		rc = attr_store(ck, &g);
-		if (rc != ADVFS_E_OK)
-			advfs_file_close(&g);
-	}
-	if (rc == ADVFS_E_OK) {
-		ck->tag[num].unsure = unsure;
-		advfs_file_close(f);
-		*f = g;
-	}
-	done(ck, rc, "writing the extent map");
 	return false;
+}
+
+/* Whether a file has mcells with more extents than its first one leads to */
+static bool
+has_more(const struct ck *ck, uint32_t num, uint32_t seq)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->nxtra; i++) {
+		if (ck->xtra[i].num == num && ck->xtra[i].seq == seq)
+			return true;
+	}
+	return false;
+}
+
+/* Whether the record with the extent map of a file is there, and only the number
+ * of its extents is impossible.  If the first one is not for page 0, it is not
+ * only the number. */
+static bool
+map_bad_count(const advfs_file_t *f, uint32_t *n)
+{
+	const advfs_extent_rec_t *xr;
+
+	xr = advfs_rec_find(&f->mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (xr == NULL || ADVFS_R32(xr->blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
+	    ADVFS_R32(xr->firstXtnt.bsXA[0].bfPage) != 0)
+		return false;
+	*n = ADVFS_R16(xr->firstXtnt.xCnt);
+	return *n > ADVFS_BMT_XTNTS;
 }
 
 /* Whether all blocks of the first mcell of a file are in use, and nothing else
@@ -4214,16 +4181,211 @@ cell_alone(struct ck *ck, const advfs_cell_ref_t *c, const advfs_mcell_t *mc,
 	return true;
 }
 
-/* Whether a file has mcells with more extents than its first one leads to */
-static bool
-has_more(const struct ck *ck, uint32_t num, uint32_t seq)
+/*
+ * How many extents the first mcell of a file has if the number is damaged, or 0
+ * if that is not sure.  The last extent of a map has no blocks, and if no other
+ * mcell goes on, it is here: behind the blocks of the first one, or the first
+ * one itself.  With other mcells the second one can be an old one, unless it has
+ * blocks: those of old ones are free by now, or belong to something else.  Or
+ * they have leaked.  But then the other mcells begin at page 0, or the blocks
+ * that the first one has behind the page of the old one are in use as well.
+ */
+static uint32_t
+map_count(struct ck *ck, const advfs_file_t *f)
 {
-	uint32_t i;
+	const advfs_extent_rec_t *xr;
+	const advfs_extent_t *x;
+	const struct volst *s = vol_st(ck, f->cell.vd);
+	advfs_cell_ref_t next;
+	uint32_t blk, cnt, b;
+	bool any, more, sure;
 
-	for (i = 0; i < ck->nxtra; i++) {
-		if (ck->xtra[i].num == num && ck->xtra[i].seq == seq)
+	xr = advfs_rec_find(&f->mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (xr == NULL || s == NULL)
+		return 0;
+	x = xr->firstXtnt.bsXA;
+	more = xr->chainVdIndex != 0 || xr->chainMCId.page != 0 ||
+	    xr->chainMCId.cell != 0;
+	/* If there are others that it does not lead to, more is wrong */
+	if (!more && has_more(ck, f->tag.num, ADVFS_R32(f->mc.tag.seq)))
+		return 0;
+	if (ADVFS_R32(x[0].vdBlk) == ADVFS_XTNT_TERM)
+		return more ? 0 : 1;
+	if (ADVFS_R32(x[0].vdBlk) >= ADVFS_PERM_HOLE_START ||
+	    ADVFS_R32(x[1].bfPage) == 0 ||
+	    (more ? ADVFS_R32(x[1].vdBlk) >= ADVFS_PERM_HOLE_START :
+	    ADVFS_R32(x[1].vdBlk) != ADVFS_XTNT_TERM) ||
+	    !map_owners(ck) || !cell_alone(ck, &f->cell, &f->mc, &any) || !any)
+		return 0;
+	if (!more)
+		return 2;
+	next.vd = ADVFS_R32(xr->chainVdIndex);
+	next.page = xr->chainMCId.page;
+	next.cell = xr->chainMCId.cell;
+	if (next.vd == 0)
+		next.vd = f->cell.vd;
+	if (!cell_run_end(ck, s, x, 1, 2, &next, &f->mc.tag, &blk, &cnt,
+	    &sure) || !sure)
+		return 0;
+	b = ADVFS_R32(x[0].vdBlk) + ADVFS_R32(x[1].bfPage);
+	if (b < s->pgs && bit_get(s->sbm, b) && !bit_get(s->own, b) &&
+	    !bit_get(s->rsv, b))
+		return 0;
+	return 2;
+}
+
+/* Store how many extents the first mcell of a file has */
+static int
+map_count_write(struct ck *ck, const advfs_file_t *f, uint32_t cnt)
+{
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	int rc;
+
+	rc = cell_read(ck, &f->cell, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	xr = advfs_rec_find(&pg.bsMCA[f->cell.cell], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	if (xr == NULL)
+		return ADVFS_E_CORRUPT;
+	xr->firstXtnt.xCnt = ADVFS_W16((uint16_t)cnt);
+	return cell_write(ck, &f->cell, &pg);
+}
+
+/* Whether the first extent in the mcells behind the first one of the file num,
+ * at c, is not the one of page 0.  A map always begins there, with a hole if
+ * need be.  If the reference is wrong, the mcells with its tag tell it. */
+static bool
+chain_late(struct ck *ck, uint32_t num, const advfs_cell_ref_t *c)
+{
+	const advfs_extent_t *x;
+	advfs_cell_ref_t at = *c, next;
+	advfs_bmt_page_t pg;
+	uint32_t k, n, seq = 0;
+	bool raw, late = false;
+
+	for (k = 0; k < ADVFS_MAX_CHAIN; k++, at = next) {
+		if (vol_st(ck, at.vd) == NULL || at.cell >= ADVFS_BSPG_CELLS ||
+		    cell_read(ck, &at, &pg) != ADVFS_E_OK)
+			break;
+		if (k == 0)
+			seq = ADVFS_R32(pg.bsMCA[at.cell].tag.seq);
+		n = cell_extents(&pg.bsMCA[at.cell], &x, &next, &raw);
+		if (n > 0 && x[0].bfPage == 0)
+			return false;
+		if (ADVFS_R32(pg.bsMCA[at.cell].tag.num) != num)
+			break;
+		if (n > 0)
 			return true;
+		if (next.vd == 0 && (next.page != 0 || next.cell != 0))
+			next.vd = at.vd;
 	}
+	for (k = 0; k < ck->nxtra; k++) {
+		if (ck->xtra[k].num != num || ck->xtra[k].seq != seq)
+			continue;
+		if (ck->xtra[k].page == 0)
+			return false;
+		late = true;
+	}
+	return late;
+}
+
+/*
+ * A damaged header of the extent map, with a map behind it.  Without it all
+ * blocks of the file would be lost.  But if they are those of another file as
+ * well, the map is wrong, and that file can be one that nothing leads to by
+ * now.  Returns true if it was reported, but not repaired.
+ */
+static bool
+check_map_rec(struct ck *ck, advfs_file_t *f)
+{
+	const uint32_t num = f->tag.num;
+	advfs_mcell_rec_t map;
+	advfs_extent_rec_t xr;
+	advfs_file_t g;
+	bool sure = false, same, behind, unsure;
+	uint32_t n;
+	int rc;
+
+	if (f->map.err != ADVFS_MAP_NOREC)
+		return false;
+	memcpy(&map, f->mc.bsMR0, sizeof(map));
+	memcpy(&xr, f->mc.bsMR0 + sizeof(map), sizeof(xr));
+	n = ADVFS_R16(xr.firstXtnt.xCnt);
+	if ((map.type == ADVFS_BSR_XTNTS &&
+	    map.bCnt == sizeof(map) + sizeof(xr)) ||
+	    ADVFS_R32(xr.blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
+	    n > ADVFS_BMT_XTNTS)
+		return false;
+	/* With several volumes the first mcell can be without extents */
+	if (n == 0 && xr.chainMCId.page == 0 && xr.chainMCId.cell == 0)
+		return false;
+	if (!map_owners(ck)) {
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header, and it is not known whether other "
+		    "files have its blocks", num);
+		return true;
+	}
+	if (map_shared(ck, &f->cell, &same, &behind)) {
+		if (behind) {
+			(void)prob(ck, NOFIX, "tag %u: the record with its "
+			    "extent map has a damaged header, and something "
+			    "else has some of its blocks, but these can be "
+			    "behind the end of the volume", num);
+			ck->maybe_behind = true;
+			return true;
+		}
+		if (!same)
+			return false;
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header, and so has another one with the "
+		    "same blocks", num);
+		return true;
+	}
+	/* The rest can be most of the file, and good.  But a copy of the block
+	 * would show the other file to the owner of this one. */
+	if (chain_shared(ck, &f->cell)) {
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header, and something else has some of its "
+		    "blocks", num);
+		return true;
+	}
+	if (n == 0 && chain_late(ck, num, &f->cell)) {
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header and no extents, but the rest of the "
+		    "map does not start at page 0", num);
+		return true;
+	}
+
+	advfs_dom_save(ck->dom);
+	rc = map_rec_write(ck, f, &g);
+	if (rc == ADVFS_E_OK) {
+		sure = map_sure(ck, f, &xr, g.attr.size) && type_fits(ck, &g);
+		advfs_file_close(&g);
+	}
+	advfs_dom_undo(ck->dom);
+	/* If the map is wrong, its right blocks are some of those that nobody
+	 * has, and the ones that it leads to can be from a deleted file */
+	unsure = !sure && any_leaks(ck);
+	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its extent "
+	    "map has a damaged header%s", num, unsure ? ", and it is not sure "
+	    "that the blocks are its own: only the owner can use it then" : ""))
+		return true;
+	rc = map_rec_write(ck, f, &g);
+	if (rc == ADVFS_E_OK && unsure && g.has_attr &&
+	    (g.attr.mode & S_IFMT) == S_IFREG) {
+		g.attr.mode &= S_IFMT | 0700U;
+		rc = attr_store(ck, &g);
+		if (rc != ADVFS_E_OK)
+			advfs_file_close(&g);
+	}
+	if (rc == ADVFS_E_OK) {
+		ck->tag[num].unsure = unsure;
+		advfs_file_close(f);
+		*f = g;
+	}
+	done(ck, rc, "writing the extent map");
 	return false;
 }
 
@@ -4414,7 +4576,7 @@ check_file(struct ck *ck, uint32_t num)
 	advfs_tag_record_t rec;
 	advfs_props_t props;
 	advfs_file_t f;
-	uint32_t i, n;
+	uint32_t i, n, cnt;
 	bool fixed, whole, told;
 	int rc;
 
@@ -4564,6 +4726,18 @@ check_file(struct ck *ck, uint32_t num)
 			(void)prob(ck, NOFIX, "the root directory %s",
 			    f.map.why);
 			ck->res->fatal = true;
+		} else if (map_bad_count(&f, &n)) {
+			cnt = map_count(ck, &f);
+			/* The next round reads the map */
+			if (prob(ck, cnt > 0 ? RISK : NOFIX,
+			    "tag %u: the record with its extent map has %u "
+			    "extents, but there is only room for %u", num, n,
+			    ADVFS_BMT_XTNTS))
+				done(ck, map_count_write(ck, &f, cnt),
+				    "writing the extent map");
+		} else if (map_goes_on(ck, num, t->seq)) {
+			(void)prob(ck, NOFIX, "tag %u %s, but other mcells "
+			    "have more of its map", num, f.map.why);
 		} else if (prob(ck, RISK, "tag %u %s", num, f.map.why)) {
 			done(ck, tag_free(ck, num), "freeing the tag");
 			if (t->state == T_FREE) {
