@@ -46,6 +46,7 @@
 #
 # results-dir/summary.txt has one line per test: result, seconds, test.
 #   pass, fail, notrun   as reported by ./check
+#   known                fail, and tests/xfstests-known-tru64.txt says why (-T only)
 #   crash                the guest died before the test ended
 #   timeout              no result after -t seconds: a hang or only a slow test,
 #                        above all without KVM. state.txt in the
@@ -56,8 +57,8 @@
 # console.log.decoded the stack traces with source lines. That includes leaks
 # that kmemleak found, and a lockdep that switched itself off.
 #
-# The exit status is 0 only if every test passed or was not run and no kernel
-# reported a bug.
+# The exit status is 0 only if every test passed, was not run or is known to
+# fail, and no kernel reported a bug.
 set -euo pipefail
 
 ROOT=$(git rev-parse --show-toplevel)
@@ -546,6 +547,9 @@ run_one() {
 		elif grep -q '^Passed all 1 tests' "$d/check.log"; then res=pass
 		else res=error
 		fi
+		if [ "$res" = fail ] && [ -n "$KNOWN" ] && grep -q "^$t[[:blank:]]" "$KNOWN"; then
+			res=known
+		fi
 	elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then res=timeout
 	elif grep -aq XFSTESTS_START "$d/console.log"; then res=crash; secs=-
 	else res=error; secs=-
@@ -555,7 +559,8 @@ run_one() {
 export -f run_one
 ACCEL="${QEMU_ACCEL[*]}"
 export ROOT OUT WORK SIZE LIMIT BZIMAGE PROGRAMS BUILD KO ACCEL
-export DISK_LIST SLICE LOG_SIZE ATOMIC OVERLAY
+KNOWN=${TRU64:+$ROOT/tests/xfstests-known-tru64.txt}
+export KNOWN DISK_LIST SLICE LOG_SIZE ATOMIC OVERLAY
 
 {
 	echo "commit $(git describe --always --dirty --abbrev=12)"
@@ -573,6 +578,13 @@ sort -k3 "$OUT/summary.tmp" > "$OUT/summary.txt"
 rm -f "$OUT/summary.tmp"
 echo "== $(basename "$BUILD"), $(basename "$KO")"
 awk '{ n[$1]++ } END { for (r in n) print n[r], r }' "$OUT/summary.txt" | sort -rn
+if [ -n "$KNOWN" ] && awk '$1 == "pass" { print $3 }' "$OUT/summary.txt" |
+    grep -wFf - "$KNOWN" > "$OUT/known-pass.txt"; then
+	echo "Known to fail, but passed:"
+	cat "$OUT/known-pass.txt"
+else
+	rm -f "$OUT/known-pass.txt"
+fi
 if grep -q ' !$' "$OUT/summary.txt"; then
 	echo "Kernel bug reports in:"
 	grep ' !$' "$OUT/summary.txt"
