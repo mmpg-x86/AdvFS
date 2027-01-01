@@ -134,6 +134,12 @@ Fileset clone is a clone, and left out (-f copies it).
 
 A clone does not share blocks with its original in the copy.
 
+After a crash in the middle of a truncate of an original, some pages of the
+clone are in the list of deleted files.  The tool takes them from there.  A file
+for which this cannot be proved is named as not complete.  See
+[clones after an
+unfinished truncate](fsck_advfs.md#clones-after-an-unfinished-truncate).
+
 The tool checks that the clones are all there.  These are problems, which need
 `-i` to copy:
 

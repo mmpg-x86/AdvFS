@@ -444,6 +444,13 @@ $ advfsdb -s clone v4-clone.img tag 22
 Tag 22: not allocated, sequence 1
 ```
 
+After a crash in the middle of a truncate of an original, some pages of the
+clone are in the list of deleted files.  `advfsdb` takes them from there.  If
+it cannot be proved that a file has all its pages, `cat` of it exits with an
+error.  See
+[clones after an
+unfinished truncate](fsck_advfs.md#clones-after-an-unfinished-truncate).
+
 `-s` is refused with `verify`, `salvage` and `metadump`, which take the whole
 domain.  On a volume that is not of Tru64 UNIX, `advfsdb` says `-s is only for
 volumes made by Tru64 UNIX`.  Both exit with 2.

@@ -84,6 +84,14 @@ blocks and mcells are freed, it is taken out of the list, and its tag is put in
 the list of free tags, if the tag is not free already.  Ends that were cut off
 files are in this list too.
 
+Tru64 does not clear an mcell when it frees it (`bmt_free_mcell()`).  It also
+does not clear the attributes of such an entry of the list (`init_mcell()`,
+`odm_create_xtnt_rec()`): only the state and the number of the clone are set.
+All else can be left from the file that had the mcell before.  So `fsck_advfs
+-n` reports errors for an ordinary entry, a cut-off end of a file, in such a
+reused mcell, and `-p` refuses.  Nothing is lost.  A fix is planned as a branch
+of its own.
+
 Free mcells and blocks are only given back if there is no other error.  This is
 stronger than the first plan, which asked only that no file has an unreadable
 map.

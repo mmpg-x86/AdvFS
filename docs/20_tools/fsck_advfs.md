@@ -1412,6 +1412,7 @@ Mcells and their records (`<t>` is `BMT` or `RBMT`):
 | `Volume <v>: mcell <c> of page <p> of the BMT says that Tru64 UNIX could not recover the domain.` | Tru64 has marked the domain. |
 | `Volume <v>: the BMT has no list of deleted files.`, `... the list of deleted files goes to mcell <c> of page <p>, ...` | The list is damaged. |
 | `Volume <v>: <n> deleted files, or ends of files, still have blocks. ...`, `Volume <v>: <n> mcells are of files in filesets that are being deleted. ...` | Leak.  Tru64 frees them when it mounts the domain. |
+| `Volume <v>: <n> ends of files were cut off, but a clone can need their blocks. ...` | Leak.  A truncate of an original was not finished.  When Tru64 mounts the domain, it gives the clone the pages that the clone lacks and frees the rest.  `-p` and `-y` leave these entries alone. |
 | `Volume <v>: <n> mcells of the <t> are in use, but no file has them.` | Leak. |
 
 Files, their maps and the tag directories:
@@ -1791,6 +1792,8 @@ differences:
   root directory of the fileset.  The target keeps its own mode.
 - A clone is copied in full.  What it shares with its original needs the space
   a second time.
+- A clone also gets the pages that an unfinished truncate of the original has
+  left for it, see [below](#clones-after-an-unfinished-truncate).
 - Files without a name go to `lost+found` in the directory of their fileset.
 - If the tag directory of a fileset is lost, its files are found by their
   mcells.  Each file is still copied once, and hard links stay hard links.
@@ -1834,6 +1837,48 @@ differences:
   volume with a list was available.
 - As for other volumes, device nodes and sockets are left out, and so are
   set-user-ID and set-group-ID bits.
+
+#### Clones after an unfinished truncate
+
+A clone reads what it does not have from the original.  Tru64 truncates a file
+of the original in two steps.  First the blocks go to the list of deleted files,
+with the tags of the clone.  Then the clone gets those that it lacks.  After a
+crash between the two, the pages are still in the list.
+
+`-S`, [`advfs-migrate`](advfs-migrate.md) and [`advfsdb`](advfsdb.md) take them
+from there, by the rule of Tru64: the clone gets the pages below the number that
+it had when it was made (`maxClonePgs`) and that it does not have itself.  The
+mcells are searched too, so a damaged list does not hide the pages.  A clone
+whose attributes do not tell its original is found by its tag, which the
+original still has.
+
+A striped file leaves one such part for each stripe, with the page numbers of
+that stripe.  The tools put these pages in place by the number of the stripe in
+the part and the number of stripes of the clone's file.  If a part does not fit
+these stripes, its pages are not used, and the file is named if it lacks pages.
+
+A file can have several parts, because it was truncated more than once or is
+striped.  All of them are used.  A hole in a part means that the file had no
+data there.  The clone reads zeros there, not new data of the original.
+
+Normally Tru64 finishes the truncate when it mounts the domain, before the
+original can grow.  If the original has pages for what is in the list, the pages
+from the list are used, but the file is named, because this cannot be told from
+damage.
+
+What cannot be proved is not given as right.  The file is reported as
+`not complete: the file is that of a clone, ...`, with the reason, and the exit
+status is 4.
+
+These are the limits:
+
+- A damaged file size cannot be detected.
+- Nor can a hole in the map of the clone's own file that is longer than it was.
+- No number tells how many stripes a file has.  If the mcells of the last ones
+  are missing and nothing leads to them any more, this is only found if one
+  stripe is left.
+- If two parts of one file have the same page and the clone needs it, the file
+  is named.
 
 Messages for these volumes include:
 

@@ -25,6 +25,17 @@ the images in `images/`.  `test-salvage.py` compares what `fsck_advfs -S`
 copies out with the listings.  `test-migrate.py` runs `advfs-migrate` on the
 images.
 
+`test-clone.py` makes the clones that are cut by an unfinished truncate, with
+and without damage, and runs `fsck_advfs -S` and `-n`, `advfs-migrate` and
+`advfsdb` on them.  There are 10 volumes, 5 each of versions 3 and 4, and the
+contents are right.
+
+Apart from this test, each word of the mcells of these files was changed, but
+not the file sizes in the attributes, and `fsck_advfs -S` copied the files out.
+In 32,239 runs no file was wrong without being named, except for one case in
+each version: a permanent hole at the end of the map of a clone was made longer.
+Nothing on the volume contradicts that.
+
 ## Usage
 
     mktru64.py [-l] directory [case ...]
@@ -83,6 +94,7 @@ The large cases are only made if they are named:
 |------|----------|
 | v3-large-dirs, v4-large-dirs | `dirs` with 20,000 names in one directory, with an index in version 4; a 256 MB volume |
 | v3-cut-clone, v4-cut-clone | A clone, and a crash in the middle of two truncates of the original. The blocks that were cut off are in the list of deleted files, and belong to the clone (`create_xtnt_map_hdr()` in `bs_stg.c`, `xfer_xtnts_to_clone()` in `bs_delete.c`). The listing of the clone has `/cut` and `/cut2` as they are after the next mount by Tru64 |
+| v3-stripe-clone, v4-stripe-clone | The same with striped files, files that were truncated twice, new pages in the original where the clone had data or a hole, and a permanent hole behind `maxClonePgs` (`stripe_clone()` in `mktru64.py`). Only `test-clone.py` uses it |
 | v3-bad-clone-*, v4-bad-clone-* | The same with damage. `id`: the clone has 0 as its number. `orig`: it has 0 as the tag of its original. `list`: the list of deleted files goes nowhere |
 | v3-many-volumes, v4-many-volumes | Four volumes, files with storage on all of them |
 
@@ -182,7 +194,9 @@ What was different, and what was done:
 
 ## Not covered
 
-- Striped files.
+- Striped files, apart from `stripe-clone`.  The generator makes them only
+  there, with all stripes on one volume, and there is no image from Tru64 to
+  compare with.
 - How Tru64 itself made frag groups of version 0: only the code that reads and
   changes them is known.
 - Deleting a file that a clone still shares. `unlink()` asserts against it.
