@@ -43,6 +43,7 @@ struct inode *advfs_alloc_inode(struct super_block *sb)
 	ii->tail_clear = false;
 	advfs_uw_init_inode(&ii->uw);
 	ii->size_cuts = 0;
+	ii->unsaved = false;
 	ii->bsd_flags = 0;
 	ii->dir_tag = (advfs_tag_t){ };
 	ii->dindex = NULL;
@@ -2766,7 +2767,15 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 	if (sb_rdonly(sb) || advfs_is_shutdown(sb)) {
 		if (freed)
 			advfs_forget_runs(freed);
-		return sb_rdonly(sb) ? 0 : -EIO;
+		if (!sb_rdonly(sb))
+			return -EIO;
+		/* After an emergency remount a file can still be open for
+		 * writing, and get blocks in a hole. The data are lost. */
+		mutex_lock(&ii->xt_lock);
+		if (!RB_EMPTY_ROOT(&ii->pending) || ii->map_same != UINT_MAX)
+			WRITE_ONCE(ii->unsaved, true);
+		mutex_unlock(&ii->xt_lock);
+		return 0;
 	}
 
 	/* Serializes with extent growth and with another write of this
@@ -2897,6 +2906,9 @@ int advfs_store_inode_free(struct inode *inode, struct list_head *freed)
 			    sb->s_id, ii->tag.num);
 	}
 out:
+	/* For the next fsync(), see advfs_sync_inode() */
+	if (err != -ENODATA)
+		WRITE_ONCE(ii->unsaved, err != 0);
 	mutex_unlock(&ii->xt_lock);
 	kfree(set);
 
@@ -2925,6 +2937,43 @@ out:
 int advfs_store_inode(struct inode *inode)
 {
 	return advfs_store_inode_free(inode, NULL);
+}
+
+/* Is something of the inode not on disk after an error, or held back? */
+static bool advfs_not_stored(struct inode *inode)
+{
+	const struct advfs_inode_info *ii = ADVFS_I(inode);
+
+	return READ_ONCE(ii->unsaved) || (S_ISREG(inode->i_mode) &&
+	    (advfs_uw_any(&ii->uw) ||
+	    i_size_read(inode) > READ_ONCE(ii->uw.safe_size)));
+}
+
+/*
+ * Store the inode if that is still to be done, for fsync() and nfsd. The VFS
+ * takes it for clean after an error, and would never try again. So whoever syncs
+ * it has the error until it is stored, or until the size on disk is all of it.
+ */
+int advfs_sync_inode(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	bool again = !sb_rdonly(sb) && advfs_not_stored(inode);
+	int err;
+
+	/* A frozen file system has no dirty inodes, so this must wait */
+	if (again) {
+		sb_start_intwrite(sb);
+		mark_inode_dirty_sync(inode);
+	}
+	err = sync_inode_metadata(inode, 1);
+	if (again)
+		sb_end_intwrite(sb);
+	/* Somebody else can have tried to store it just now, and has the error
+	 * then. On a read-only mount it waits for one that writes. */
+	if (!err && (READ_ONCE(ADVFS_I(inode)->unsaved) ||
+	    (sb_rdonly(sb) && advfs_not_stored(inode))))
+		err = -EIO;
+	return err;
 }
 
 /* Only commits, also for WB_SYNC_ALL: fsync, sync and nfsd each see to it that
@@ -3413,6 +3462,7 @@ static int advfs_fill_inode(struct inode *inode)
 		inode->i_uid = GLOBAL_ROOT_UID;
 		inode->i_gid = GLOBAL_ROOT_GID;
 		inode->i_size = advfs_to_bytes(ADVFS_SB(sb), total_pages);
+		ii->uw.safe_size = inode->i_size;
 		inode->i_blocks = advfs_to_sectors(ADVFS_SB(sb),
 		    mapped_pages);
 

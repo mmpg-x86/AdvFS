@@ -784,6 +784,9 @@ struct advfs_inode_info {
 	struct advfs_unwritten uw;
 	/* Changes of the size to less. Protected by xt_lock. */
 	unsigned int         size_cuts;
+	/* The inode could not be stored last time. It is clean nevertheless.
+	 * Changes under xt_lock. */
+	bool                 unsaved;
 
 	uint32_t             bsd_flags;	/* advfs_st_flags */
 
@@ -919,6 +922,7 @@ void advfs_evict_inode(struct inode *inode);
 int advfs_write_inode(struct inode *inode, struct writeback_control *wbc);
 int advfs_store_inode(struct inode *inode);
 int advfs_store_inode_free(struct inode *inode, struct list_head *freed);
+int advfs_sync_inode(struct inode *inode);
 int advfs_log_attr(struct inode *inode, struct advfs_ftx_handle *parent);
 void advfs_stat_times(advfs_fs_stat_t *fst, struct timespec64 atime,
     struct timespec64 mtime, struct timespec64 ctime);

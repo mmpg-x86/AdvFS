@@ -193,6 +193,10 @@ def crash(fd, want):
     switch([])
     put(fd, want, NEW, len(OLD))
     libc.sync_file_range(fd, ctypes.c_long(0), ctypes.c_long(0), 7)
+    synced(fd, want)
+
+def synced(fd, want):
+    """A direct write that syncs, to blocks that the file has had before. Then the disk is gone."""
     # So that the write needs no flush, and iomap can do without fsync
     dev = os.stat(DEV).st_rdev
     with open('/sys/dev/block/%d:%d/queue/write_cache' % (os.major(dev), os.minor(dev)), 'w') as x:
@@ -219,6 +223,48 @@ def disk():
         at += n
     os.close(d)
     return h.hexdigest()
+
+def frozen(name, fd):
+    """fsync has something to store, and must wait until that is allowed"""
+    run('fsfreeze', '-f', M)
+    before, result = disk(), []
+    t = threading.Thread(target=lambda: result.append(try_fsync(fd)))
+    t.start()
+    t.join(2)
+    if result:
+        fail('%s: fsync has returned %d on a frozen file system' % (name, result[0]))
+    if disk() != before:
+        fail(name + ': fsync has written to a frozen file system')
+    run('fsfreeze', '-u', M)
+    t.join()
+
+def emergency():
+    """A file that is open for writing gets blocks in a hole after an emergency remount"""
+    run('sh', '-c', 'mkfs.advfs $MKFS_OPTIONS %s' % VDA)
+    run('mount', '-t', 'advfs', VDA, M)
+    fd = os.open(f, os.O_RDWR | os.O_CREAT, 0o644)
+    os.ftruncate(fd, 20 * PG)
+    os.pwrite(fd, OLD[:PG], 0)
+    good('emergency', fd)
+    with open('/proc/sysrq-trigger', 'w') as x:
+        x.write('u')
+    for i in range(100):
+        if any(l.split()[1] == M and 'ro' in l.split()[3].split(',') for l in open('/proc/mounts')):
+            break
+        time.sleep(0.1)
+    else:
+        fail('emergency: the volume is not read-only')
+    try:
+        os.pwrite(fd, OLD[:PG], 10 * PG)
+    except OSError as e:
+        print('emergency: write: %s' % e, flush=True)
+    else:
+        for i in range(3):
+            if try_fsync(fd) != errno.EIO:
+                fail('emergency: no error from fsync %d, but the block is lost' % i)
+    os.close(fd)
+    run('umount', M)
+    print('emergency', flush=True)
 
 def read_only(name, fd):
     """There are blocks that could not be cleared either. Nobody writes to the volume after a remount."""
@@ -287,7 +333,7 @@ def test(how, tail):
     # All that was written together can have failed
     want = Want(OLD + NEW, len(OLD))
     mode = 0o600
-    if how == 'metadata':
+    if how in ('metadata', 'metadata, synced direct'):
         # The disk is well again, but the inode cannot be read to store the size. The next fsync has to do that.
         run('fsfreeze', '-f', M)            # so that nothing is left for the log, and the inode can leave the memory
         run('fsfreeze', '-u', M)
@@ -298,9 +344,14 @@ def test(how, tail):
             if try_fsync(fd) != errno.EIO:
                 fail('%s: no error from fsync %d without the inode' % (name, i))
         switch([])
-        good(name, fd)
-        os.close(fd)
-        remount()
+        if how == 'metadata':
+            if not TRU64:
+                frozen(name, fd)
+            good(name, fd)
+            os.close(fd)
+            remount()
+        else:
+            synced(fd, want)
         look(name, want, 0o644)
         print('%s: %d bytes' % (name, len(want)), flush=True)
         run('umount', M)
@@ -405,13 +456,13 @@ def test(how, tail):
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'old size', 'held', 'held, then good',
-            'synced direct', 'moved', 'late', 'still broken', 'read-only', 'metadata'):
+            'synced direct', 'moved', 'late', 'still broken', 'read-only', 'metadata', 'metadata, synced direct'):
     if TRU64 and how == 'moved':
         continue             # they have no way to do that
-    if not TRU64 and how == 'metadata':
-        continue             # our own volumes still have that error
     for tail in False, True:
         test(how, tail)
+if not TRU64:
+    emergency()
 print('%d failures' % bad)
 sys.exit(bad != 0)
 P
