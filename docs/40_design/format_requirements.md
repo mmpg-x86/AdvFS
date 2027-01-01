@@ -317,7 +317,9 @@ As for [version 3](#version-3), with these differences:
 - It also lets files grow and shrink, fills holes and changes owner and group
   (on main since PR 73). See [tru64_write_steps.md](tru64_write_steps.md).
 - It also makes files, directories, links, symbolic links and device nodes (on
-  main since PR 78). It does not remove or rename files.
+  main since PR 78), and removes and renames them.
+- It does `O_DIRECT` reads and writes. Some cases still go through the page
+  cache, see [Direct I/O](tru64_write_steps.md#direct-io).
 - It refuses to write, with a message, among others: several volumes, clones,
   damaged filesets, a log with changes that only Tru64 can finish, and devices
   that cannot write blocks of 512 bytes. All real Tru64 test volumes are
