@@ -233,10 +233,15 @@ def changed(vols, tmp, change):
 
 
 def lost(t, tmp, version):
-    """Without the attributes of the volume"""
+    """Without the attributes of the volume, or the end of a link's target"""
     def attributes(data):
         for o in records(bytes(data), 3):
             data[o + 2] = 99
+
+    def target(data):
+        for o in records(bytes(data), 254):
+            if data[o + 4:o + 14] == b'dir/target':
+                struct.pack_into('<H', data, o, 4 + 4)
 
     case = version + '-basic'
     vols = t.vols(case)
@@ -258,6 +263,13 @@ def lost(t, tmp, version):
     rc, out, err = t.run(vols, 'owner', str((4 << 30) // BLK - 1))
     if rc != 1 or out or 'has no block' not in err:
         fail(case, 'owner behind the storage bitmap', rc, out, err)
+
+    case = version + '-special'
+    vols = changed(t.vols(case), tmp, target)
+    rc, out, err = t.run(vols, 'stat', '/short')
+    if 'Target: dir/' + '\\x00' * 6 + '\n' not in \
+            out.decode(errors='replace'):
+        fail(case, 'a target that is cut off', rc, out, err)
 
 
 def damaged(t, cases, seed, runs):

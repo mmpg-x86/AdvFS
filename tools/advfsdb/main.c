@@ -1007,6 +1007,8 @@ cmd_stat(struct db *db)
 
 	if (file_open(db, db->argv[0], &f) != 0)
 		return EX_BAD;
+	/* The volume can have less of it than the size says */
+	memset(target, 0, sizeof(target));
 	printf("Tag %u.%x\n", f.tag.num, f.tag.seq);
 	print_attr(&f);
 	if (f.has_attr && (f.attr.mode & S_IFMT) == S_IFLNK &&
