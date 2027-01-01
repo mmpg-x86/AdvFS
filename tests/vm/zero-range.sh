@@ -6,16 +6,17 @@
 # scripts/qemu-xfstests.sh, which runs it in a VM:
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/zero-range.sh
 # tru64-zero-range.sh is this file too, and uses volumes in the layout of Tru64.
-# kernel modules: dm-log-writes
+# kernel modules: dm-log-writes dm-delay
 set -u
 umount /mnt/test 2>/dev/null
+modprobe dm-delay || exit 1
 cat > /tmp/zero.py <<'P'
 import ctypes, fcntl, os, random, struct, subprocess, sys, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
 TRU64 = len(sys.argv) > 1
 OPTS = 'tru64_write' if TRU64 else 'defaults'
 VDA, VDB, M = '/dev/vda', '/dev/vdb', '/mnt/test'
-DEV = '/dev/mapper/zero'
+DEV, SLOW = '/dev/mapper/zero', '/dev/mapper/slow'
 OTHER, OWN = b'other file data ', b'mine '
 KEEP, ZERO, PUNCH = 1, 16, 2
 SIZE, MARK, DISCARD = 128 << 20, 8, 4
@@ -45,6 +46,7 @@ def begin(table):
         for i in range(SIZE >> 20):
             d.write(OTHER * 65536)
         os.fsync(d.fileno())
+    run('dmsetup', 'create', 'slow', input='0 %d linear %s 0\n' % (SIZE // 512, VDA))
     run('dmsetup', 'create', 'zero', input='0 %d linear %s 0\n' % (SIZE // 512, VDA))
     run('sh', '-c', 'mkfs.advfs %s $MKFS_OPTIONS %s' % ('-F -T' if TRU64 else '', DEV))
     run('dmsetup', 'remove', 'zero')
@@ -67,10 +69,10 @@ def old(what):
         fail('%s: %d bytes, with old contents of the disk at %d' % (what, len(have), at))
     return at >= 0
 
-def switch(table):
-    run('dmsetup', 'suspend', '--nolockfs', 'zero')
-    run('dmsetup', 'load', 'zero', input=table)
-    run('dmsetup', 'resume', 'zero')
+def switch(table, dev='zero'):
+    run('dmsetup', 'suspend', '--nolockfs', dev)
+    run('dmsetup', 'load', dev, input=table)
+    run('dmsetup', 'resume', dev)
 
 def blocks(fd, start, size):
     """Where the file has its blocks in this range, in sectors, without a sync"""
@@ -106,6 +108,7 @@ def error(mode, name):
     old(name + ', with an error, after a remount')
     run('umount', M)
     run('dmsetup', 'remove', 'zero')
+    run('dmsetup', 'remove', 'slow')
     print('%s, with an error: %s' % (name, os.strerror(e)), flush=True)
     if not e:
         fail(name + ': no error')
@@ -124,16 +127,28 @@ def recorded():
                 yield flags, at * sector, b'' if flags & DISCARD else x.read(n * sector)
 
 def crash(mode, name):
-    """The power fails while somebody else stores the inode all the time"""
-    fd = begin('0 %d log-writes %s %s\n' % (SIZE // 512, VDA, VDB))
+    """
+    The power fails while somebody else stores the inode all the time. The disk takes long
+    for blocks in the middle of the range, so that it happens while they are cleared. What is
+    at the ends is written before that, and must not wait.
+    """
+    fd = begin('0 %d log-writes %s %s\n' % (SIZE // 512, SLOW, VDB))
     with open(VDA, 'rb') as d:
         img = bytearray(d.read(SIZE))
     # What was written until here is in img already, that does no harm
     run('dmsetup', 'message', 'zero', '0', 'mark', 'begin')
     append(fd)
+    table, at = '', 0
+    for a, n in blocks(fd, START + (4 << 20), LEN - (8 << 20)):
+        if a > at:
+            table += '%d %d linear %s %d\n' % (at, a - at, VDA, at)
+        table += '%d %d delay %s %d 0 %s %d 200\n' % (a, n, VDA, a, VDA, a)
+        at = a + n
+    switch(table + '%d %d linear %s %d\n' % (at, SIZE // 512 - at, VDA, at), 'slow')
     over = threading.Event()
     other = os.open(M + '/other', os.O_RDWR | os.O_CREAT)
     def sync():
+        time.sleep(0.02)        # or it writes the data before fallocate has begun
         while not over.is_set():
             os.fchmod(other, 0o600 + rnd.randrange(64))
             libc.syncfs(other)
@@ -148,6 +163,7 @@ def crash(mode, name):
     os.close(fd)
     run('umount', M)
     run('dmsetup', 'remove', 'zero')
+    run('dmsetup', 'remove', 'slow')
     if e:
         fail('%s: %s' % (name, os.strerror(e)))
     log = list(recorded())

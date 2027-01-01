@@ -201,7 +201,7 @@ def no_log(t):
 
 
 def refused(t):
-    """Nothing else can use such a volume, and nothing changes it"""
+    """A volume that is right is not changed, and saved without superblock"""
     path = os.path.join(t.tmp, 'x.img')
     for case in ('v3-basic', 'v4-basic'):
         with open(t.vols(case)[0], 'rb') as f:
@@ -213,7 +213,7 @@ def refused(t):
                 f.write(data)
             for mode in ('-p', '-y'):
                 rc, log = t.run(mode, path)
-                if rc != 8 or 'Tru64' not in log:
+                if rc != (4 if lost else 0):
                     fail(case, mode, 'exit status', rc, log)
             rc, log = t.salvage(path)
             if rc != 0:

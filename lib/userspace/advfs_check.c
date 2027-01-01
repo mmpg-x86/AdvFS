@@ -42,6 +42,7 @@ struct volst {
 	uint8_t		*rsv;		/* those of the reserved bitfiles */
 	uint8_t		*dup;		/* blocks with several owners */
 	uint8_t		*sbm;		/* the storage bitmap */
+	bool		 sbm_doubt;	/* it can be at a wrong place */
 	uint8_t		*maps;		/* blocks that a file has on disk */
 	uint32_t	 ndup;
 	uint32_t	 pad;		/* mkfs has blocks below this one, and */
@@ -52,6 +53,7 @@ struct volst {
 	uint8_t		*own;		/* see map_owners() */
 	uint8_t		*twice;		/* blocks that several mcells have */
 	uint64_t	 nown;		/* blocks counted for it, some twice */
+	uint64_t	 nkept;		/* the same for stray_keep() */
 	bool		 leaks;		/* it has blocks without an owner */
 };
 
@@ -92,11 +94,14 @@ struct tagst {
 	/* The first mcell of the file, as the mcells say; volume 0: none */
 	advfs_cell_ref_t home;
 	uint16_t	 home_seq;
+	uint8_t		 ntwin;		/* mcells that could be home, up to 3 */
+	advfs_cell_ref_t twin[2];	/* the first two, if there are more */
 	bool		 home_named;	/* a directory has it */
 	bool		 dark;		/* can have names that are not known */
 	bool		 named;		/* see find_named() */
 	bool		 lost;		/* in use, but leads to no file */
 	bool		 doubt;		/* home can be that of another tag */
+	bool		 strays;	/* see strays_find() */
 	const char	*odd;		/* why its map can be damaged */
 };
 
@@ -104,6 +109,20 @@ struct tagst {
 struct xtra {
 	uint32_t	 num, seq;
 	uint32_t	 page;		/* of its first extent */
+	advfs_cell_ref_t ref;
+};
+
+/* An mcell with a tag that nothing leads to */
+struct stray {
+	uint32_t	 num, seq;
+	bool		 named;		/* a directory has the file, */
+	bool		 maybe;		/* or its tag with a sequence number of
+					 * no file, so one can be damaged */
+	bool		 first;		/* starts an extent map */
+	bool		 filled;	/* has something of a file */
+	bool		 kept;		/* claimed, but not for a file */
+	bool		 gone;		/* nothing is left of its file */
+	bool		 drop;		/* the owner does not want it */
 	advfs_cell_ref_t ref;
 };
 
@@ -123,6 +142,8 @@ struct cut {
 	uint32_t	 doubt;		/* pages in front of these that can be
 					 * wrong */
 	bool		 no_size;	/* nor is it known how large it was */
+	advfs_cell_ref_t next;		/* the mcell of another file where the
+					 * map went on */
 };
 
 /* A repair that did not work, known by the text of its message */
@@ -149,9 +170,14 @@ struct ck {
 	bool		 crowded;	/* no space to separate shared blocks */
 	bool		 maybe_behind;	/* a file is kept only because one of
 					 * the sizes of its volume is smaller */
+	/* For each volume, in the order of the domain: where the first block
+	 * is that such a file has, and the end of all that is in use, or that a
+	 * map with a damaged header has. */
+	uint32_t	 stake[ADVFS_MAX_VDI], end[ADVFS_MAX_VDI];
 	bool		 keep_sizes;	/* a volume can be smaller, and the
 					 * places that say so stay as they are */
 	bool		 sizes_kept;	/* so far */
+	bool		 sbm_kept;	/* a storage bitmap stays as it is */
 	bool		 waits;		/* hold is only for now */
 	bool		 hold;		/* only report */
 	bool		 no_leaks;	/* the first round found none */
@@ -174,12 +200,16 @@ struct ck {
 	/* Tags freed in any round.  Their mcells must not bring them back. */
 	uint8_t		*freed;
 	uint32_t	 nfreed;	/* tags that the map has room for */
+	bool		 forgot;	/* it was cleared, for the last round */
 	uint32_t	 nbehind;	/* files behind the end of the tag
 					 * directory, */
 	uint32_t	 behind;	/* and the tag of one */
 	/* All mcells with extents only, by file and page */
 	struct xtra	*xtra;
 	uint32_t	 nxtra, xtra_alloc;
+	/* See strays_find(), by file */
+	struct stray	*stray;
+	uint32_t	 nstray, stray_alloc;
 	/* All extents behind damaged headers, once map_owners() was called */
 	struct raw	*raw;
 	uint32_t	 nraw, raw_alloc;
@@ -475,7 +505,8 @@ static void
 cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_file_t *f)
 {
 	const advfs_map_t *map = &f->map;
-	struct cut c = { num, seq, 0, 0, 0, f->has_attr && f->attr.size < 0 };
+	struct cut c = { num, seq, 0, 0, 0, f->has_attr && f->attr.size < 0,
+	    { 0, 0, 0 } };
 	const advfs_run_t *x;
 	uint32_t i, k, tail = map->nrun;
 
@@ -784,7 +815,7 @@ blocks_alloc(struct ck *ck, uint32_t vd, uint32_t cnt, uint32_t *blk)
 	struct volst *v = vol_st(ck, vd);
 	uint32_t b, run = 0, i;
 
-	if (v == NULL || v->sbm == NULL)
+	if (v == NULL || v->sbm == NULL || v->sbm_doubt)
 		return ADVFS_E_IO;	/* not the same as a full volume */
 	for (b = MIN_DATA_BLK; b < v->pgs; b++) {
 		if (bit_get(v->used, b) || bit_get(v->sbm, b)) {
@@ -1184,8 +1215,8 @@ tag_free(struct ck *ck, uint32_t num)
 	return cell_write(ck, c, &pg);
 }
 
-/* A free tag that no lost file had, and the sequence number for its next use.
- * 0: there is none. */
+/* A free tag that no lost file has or had, and the sequence number for its next
+ * use.  0: there is none. */
 static uint32_t
 tag_new(struct ck *ck, uint16_t *seq)
 {
@@ -1195,7 +1226,7 @@ tag_new(struct ck *ck, uint16_t *seq)
 
 	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags; num++) {
 		if (ck->tag[num].state != T_FREE || ck->tag[num].lost ||
-		    ck->tag[num].home_seq != 0 ||
+		    ck->tag[num].home_seq != 0 || ck->tag[num].strays ||
 		    advfs_tag_read(ck->dom, num, &rec) != ADVFS_E_OK)
 			continue;
 		old = ADVFS_R16(rec.u.free_slot.seqNo);
@@ -2337,6 +2368,7 @@ load_sbm(struct ck *ck)
 	for (i = 0; i < ck->dom->nvol; i++) {
 		struct volst *s = &ck->vol[i];
 
+		s->sbm_doubt = advfs_vol_sbm_doubt(&ck->dom->vol[i]);
 		for (p = 0; p <= (s->pgs - 1U) / ADVFS_SBM_BITS; p++) {
 			if (advfs_rsv_read(ck->dom, s->vd, ADVFS_RSV_SBM, p,
 			    &pg) != ADVFS_E_OK) {
@@ -2505,9 +2537,83 @@ xtra_add(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c)
 	x->ref = *c;
 }
 
+/* Whether an mcell is the same as the one at c, byte for byte */
+static bool
+cell_same(struct ck *ck, const advfs_cell_ref_t *c, const advfs_mcell_t *mc)
+{
+	advfs_bmt_page_t pg;
+
+	return cell_read(ck, c, &pg) == ADVFS_E_OK &&
+	    memcmp(&pg.bsMCA[c->cell], mc, sizeof(*mc)) == 0;
+}
+
+/* Another mcell at c has the same tag and sequence as the first one of a file
+ * that is known so far */
+static void
+home_twin(struct ck *ck, struct tagst *t, const advfs_mcell_t *mc,
+    const advfs_cell_ref_t *c)
+{
+	if (t->home.vd != 0) {
+		if (cell_same(ck, &t->home, mc))
+			return;
+		t->twin[0] = t->home;
+		t->twin[1] = *c;
+		t->ntwin = 2;
+		t->home.vd = 0;
+	} else {
+		t->ntwin = 3;
+	}
+}
+
+static bool
+cell_is(const advfs_cell_ref_t *a, const advfs_cell_ref_t *b)
+{
+	return a->vd == b->vd && a->page == b->page && a->cell == b->cell;
+}
+
+/*
+ * Another tag can lead to one of two such mcells, and not have any other: then
+ * it is the one of that file, with a damaged tag, and the other one is at home.
+ */
+static void
+find_twins(struct ck *ck)
+{
+	advfs_tag_record_t rec;
+	advfs_bmt_page_t pg;
+	advfs_cell_ref_t c;
+	struct tagst *t;
+	uint32_t num, has;
+
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+		if (ck->tag[num].home_seq != 0 ||
+		    advfs_tag_read(ck->dom, num, &rec) != ADVFS_E_OK ||
+		    !(ADVFS_R16(rec.u.inuse.seqNo) & ADVFS_TD_IN_USE))
+			continue;
+		c.vd = ADVFS_R16(rec.u.inuse.vdIndex);
+		c.page = rec.u.inuse.bfMCId.page;
+		c.cell = rec.u.inuse.bfMCId.cell;
+		if (c.cell >= ADVFS_BSPG_CELLS ||
+		    cell_read(ck, &c, &pg) != ADVFS_E_OK)
+			continue;
+		has = ADVFS_R32(pg.bsMCA[c.cell].tag.num);
+		if (has >= ck->ntags || ck->tag[has].ntwin != 2)
+			continue;
+		t = &ck->tag[has];
+		if (cell_is(&t->twin[0], &c))
+			t->home = t->twin[1];
+		else if (cell_is(&t->twin[1], &c))
+			t->home = t->twin[0];
+		else
+			continue;
+		t->ntwin = 0;
+	}
+}
+
 /*
  * The mcells know their tags, so a file can be found without the tag
- * directory.  Two mcells with the same tag and sequence tell nothing.
+ * directory.  Two mcells with the same tag and sequence tell nothing, unless
+ * one is a copy of the other, so that both lead to the same file.  See also
+ * find_twins().
  */
 static void
 find_homes(struct ck *ck)
@@ -2516,6 +2622,7 @@ find_homes(struct ck *ck)
 	advfs_cell_ref_t c;
 	struct tagst *t;
 	uint32_t i, num, seq, listed;
+	bool twins = false;
 
 	for (i = 0; i < ck->dom->nvol; i++) {
 		c.vd = ck->vol[i].vd;
@@ -2552,13 +2659,19 @@ find_homes(struct ck *ck)
 				t = &ck->tag[num];
 				if (seq < t->home_seq)
 					continue;
+				if (seq == t->home_seq) {
+					home_twin(ck, t, mc, &c);
+					twins = twins || t->ntwin == 2;
+					continue;
+				}
 				t->home = c;
-				if (seq == t->home_seq)
-					t->home.vd = 0;
 				t->home_seq = (uint16_t)seq;
+				t->ntwin = 0;
 			}
 		}
 	}
+	if (twins)
+		find_twins(ck);
 	if (ck->nxtra > 0)
 		qsort(ck->xtra, ck->nxtra, sizeof(*ck->xtra), xtra_cmp);
 }
@@ -3650,18 +3763,19 @@ raw_add(struct ck *ck, const advfs_cell_ref_t *c, uint32_t blk, uint32_t cnt)
 	return true;
 }
 
-/* The blocks of extent i of the n in an mcell.  False if it has none. */
+/* The blocks of extent i of the n in an mcell.  False if it has none.  Not
+ * sure: nothing tells its end, or only the mcell of another file than tag. */
 static bool
-cell_run(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
-    uint32_t i, uint32_t n, const advfs_cell_ref_t *next, uint32_t *blk,
-    uint32_t *cnt)
+cell_run_end(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
+    uint32_t i, uint32_t n, const advfs_cell_ref_t *next,
+    const advfs_tag_t *tag, uint32_t *blk, uint32_t *cnt, bool *sure)
 {
 	const uint32_t page = ADVFS_R32(x[i].bfPage);
 	const advfs_extent_t *y;
 	advfs_cell_ref_t last;
 	advfs_bmt_page_t pg;
 	uint32_t end = page;
-	bool raw;
+	bool raw, other = false;
 
 	*blk = ADVFS_R32(x[i].vdBlk);
 	if (*blk == ADVFS_XTNT_TERM || *blk == ADVFS_PERM_HOLE_START ||
@@ -3671,12 +3785,26 @@ cell_run(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
 		end = ADVFS_R32(x[i + 1U].bfPage);
 	else if (next->vd != 0 && next->cell < ADVFS_BSPG_CELLS &&
 	    cell_read(ck, next, &pg) == ADVFS_E_OK &&
-	    cell_extents(&pg.bsMCA[next->cell], &y, &last, &raw) > 0)
+	    cell_extents(&pg.bsMCA[next->cell], &y, &last, &raw) > 0) {
 		end = ADVFS_R32(y[0].bfPage);
-	*cnt = end > page ? end - page : 1U;
+		other = tag != NULL && memcmp(&pg.bsMCA[next->cell].tag, tag,
+		    sizeof(*tag)) != 0;
+	}
+	*sure = end > page && !other;
+	*cnt = end > page && !other ? end - page : 1U;
 	if (*cnt > s->pgs - *blk)
 		*cnt = s->pgs - *blk;
 	return true;
+}
+
+static bool
+cell_run(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
+    uint32_t i, uint32_t n, const advfs_cell_ref_t *next, uint32_t *blk,
+    uint32_t *cnt)
+{
+	bool sure;
+
+	return cell_run_end(ck, s, x, i, n, next, NULL, blk, cnt, &sure);
 }
 
 /* Note the blocks of an mcell.  False if there is no end of them: mcells with
@@ -3859,7 +3987,7 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 	const struct volst *s = vol_st(ck, c->vd);
 	const struct raw *r, *o;
 	const uint32_t least = advfs_dom_vol(ck->dom, c->vd)->least;
-	uint32_t i, k, b;
+	uint32_t i, k, b, first = UINT32_MAX;
 
 	*same = *behind = false;
 	for (i = 0; i < ck->nraw; i++) {
@@ -3874,6 +4002,8 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 				*same = false;
 				return true;
 			}
+			if (b < first)
+				first = b;
 			break;
 		}
 		for (k = 0; k < ck->nraw && !*same; k++) {
@@ -3883,6 +4013,10 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 			    r->blk < o->blk + o->cnt;
 		}
 	}
+	i = (uint32_t)(s - ck->vol);
+	*behind = first != UINT32_MAX;
+	if (*behind && i < ADVFS_MAX_VDI && first < ck->stake[i])
+		ck->stake[i] = first;
 	return *same || *behind;
 }
 
@@ -4218,6 +4352,9 @@ cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 		at.cell = orec.u.inuse.bfMCId.cell;
 		if (ADVFS_R16(orec.u.inuse.seqNo) & ADVFS_TD_IN_USE)
 			other = &at;
+		else if (ck->tag[has].home.vd != 0 &&
+		    !cell_is(&ck->tag[has].home, &c))
+			other = &ck->tag[has].home;	/* lost its tag */
 		else
 			missed = tag_missed(ck, has, mc);
 	}
@@ -4248,6 +4385,25 @@ cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 	rc = cell_write(ck, &c, &pg);
 	done(ck, rc, "writing the mcell");
 	return rc == ADVFS_E_OK;
+}
+
+/* The mcell behind the last one that a map has */
+static void
+cut_next(struct ck *ck, const advfs_file_t *f, advfs_cell_ref_t *next)
+{
+	const advfs_cell_ref_t *at;
+	const advfs_extent_t *x;
+	advfs_bmt_page_t pg;
+	bool raw;
+
+	if (f->map.ncell == 0)
+		return;
+	at = &f->map.cell[f->map.ncell - 1U];
+	if (cell_read(ck, at, &pg) != ADVFS_E_OK)
+		return;
+	(void)cell_extents(&pg.bsMCA[at->cell], &x, next, &raw);
+	if (next->vd == 0)
+		next->vd = at->vd;
 }
 
 static void
@@ -4424,6 +4580,8 @@ check_file(struct ck *ck, uint32_t num)
 		    f.map.npages)) {
 			n = ck->ncut;
 			cuts_note(ck, num, t->seq, &f);
+			if (f.map.err == ADVFS_MAP_CHAIN && ck->ncut > n)
+				cut_next(ck, &f, &ck->cut[n].next);
 			rc = map_store(ck, &f);
 			done(ck, rc, "writing the extent map");
 			if (rc == ADVFS_E_OK)
@@ -4485,9 +4643,366 @@ maybe_behind(struct ck *ck, uint32_t vd, uint32_t end)
 	return v != NULL && v->least != 0 && end > v->least;
 }
 
-/* Whether nothing would be lost with a file that nothing leads to */
+/* Whether a tag is in use, with this sequence number */
 static bool
-file_gone(struct ck *ck, const advfs_file_t *f)
+tag_in_use(const struct ck *ck, uint32_t num, uint32_t seq)
+{
+	return num < ck->ntags && ck->tag[num].state != T_FREE &&
+	    ck->tag[num].seq == seq;
+}
+
+static int
+stray_cmp(const void *a, const void *b)
+{
+	const struct stray *x = a, *y = b;
+
+	if (x->num != y->num)
+		return x->num < y->num ? -1 : 1;
+	if (x->seq != y->seq)
+		return x->seq < y->seq ? -1 : 1;
+	if (x->ref.vd != y->ref.vd)
+		return x->ref.vd < y->ref.vd ? -1 : 1;
+	if (x->ref.page != y->ref.page)
+		return x->ref.page < y->ref.page ? -1 : 1;
+	return x->ref.cell < y->ref.cell ? -1 : x->ref.cell > y->ref.cell;
+}
+
+static void
+stray_add(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c)
+{
+	struct stray *x;
+	uint32_t want;
+
+	if (ck->nstray == ck->stray_alloc) {
+		want = ck->stray_alloc * 2U + 64U;
+		x = realloc(ck->stray, want * sizeof(*x));
+		if (x == NULL) {
+			ck->nomem = true;
+			ck->incomplete = true;
+			return;
+		}
+		ck->stray = x;
+		ck->stray_alloc = want;
+	}
+	x = &ck->stray[ck->nstray++];
+	x->num = ADVFS_R32(mc->tag.num);
+	x->seq = ADVFS_R32(mc->tag.seq);
+	x->named = x->maybe = x->kept = x->drop = false;
+	x->first = advfs_rec_find(mc, ADVFS_BSR_XTNTS,
+	    sizeof(advfs_extent_rec_t), NULL) != NULL;
+	x->filled = cell_filled(mc);
+	x->gone = false;
+	if (x->num < ck->ntags)
+		ck->tag[x->num].strays = true;
+	x->ref = *c;
+}
+
+/* The first mcell of a file in the list, or the end of it */
+static uint32_t
+stray_first(const struct ck *ck, uint32_t num, uint32_t seq)
+{
+	uint32_t lo = 0, hi = ck->nstray, mid;
+
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2U;
+		if (ck->stray[mid].num < num || (ck->stray[mid].num == num &&
+		    ck->stray[mid].seq < seq))
+			lo = mid + 1U;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* Whether nothing leads to an mcell in the list so far, and its tag was not
+ * given up either */
+static bool
+is_stray(struct ck *ck, const struct stray *x)
+{
+	return !cell_claimed(ck, &x->ref) &&
+	    !(x->num < ck->nfreed && bit_get(ck->freed, x->num));
+}
+
+/* The first mcell in the list of a file, or NULL */
+static const struct stray *
+stray_find(const struct ck *ck, uint32_t num, uint32_t seq)
+{
+	const uint32_t i = stray_first(ck, num, seq);
+
+	return i < ck->nstray && ck->stray[i].num == num &&
+	    ck->stray[i].seq == seq ? &ck->stray[i] : NULL;
+}
+
+/* Whether there still are mcells with this tag that nothing leads to.  Those
+ * that the owner does not want count as long as they cannot be freed. */
+static bool
+stray_left(struct ck *ck, uint32_t num)
+{
+	uint32_t i;
+
+	for (i = stray_first(ck, num, 0); i < ck->nstray &&
+	    ck->stray[i].num == num; i++) {
+		if (tag_in_use(ck, num, ck->stray[i].seq))
+			continue;	/* of the file with this tag now */
+		if (ck->stray[i].drop && !ck->incomplete)
+			continue;
+		if (ck->stray[i].kept || is_stray(ck, &ck->stray[i]))
+			return true;
+	}
+	return false;
+}
+
+/* Whether stray_keep() has claimed all that is left with this tag */
+static bool
+stray_kept(struct ck *ck, uint32_t num)
+{
+	uint32_t i;
+
+	for (i = stray_first(ck, num, 0); i < ck->nstray &&
+	    ck->stray[i].num == num; i++) {
+		if (tag_in_use(ck, num, ck->stray[i].seq))
+			continue;	/* of the file with this tag now */
+		if (ck->stray[i].drop && !ck->incomplete)
+			continue;
+		if (is_stray(ck, &ck->stray[i]))
+			return false;
+	}
+	return true;
+}
+
+/* The file whose map was cut in front of this mcell, or 0 */
+static uint32_t
+cut_at(const struct ck *ck, const advfs_cell_ref_t *c)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->ncut; i++) {
+		if (cell_is(&ck->cut[i].next, c))
+			return ck->cut[i].num;
+	}
+	return 0;
+}
+
+/* Whether a block is allocated, but nothing uses it */
+static bool
+blk_leaked(const struct volst *s, uint32_t b)
+{
+	return bit_get(s->sbm, b) && !bit_get(s->used, b) && b >= s->pad &&
+	    (b < s->pad_from || b >= s->pad_to);
+}
+
+/* Whether block blk + n can be of the run from blk on in the mcell at c, which
+ * map_owners() took for cnt blocks.  The first one always is. */
+static bool
+run_has(const struct ck *ck, const struct volst *s, const advfs_cell_ref_t *c,
+    uint32_t blk, uint32_t cnt, uint32_t n)
+{
+	const uint32_t b = blk + n;
+	const struct raw *r;
+	uint32_t i;
+
+	if (n == 0)
+		return true;
+	if (b >= s->pgs || !blk_leaked(s, b) ||
+	    bit_get(n < cnt ? s->twice : s->own, b))
+		return false;
+	for (i = 0; i < ck->nraw; i++) {
+		r = &ck->raw[i];
+		if (r->ref.vd == s->vd && !cell_is(&r->ref, c) &&
+		    b >= r->blk && b - r->blk < r->cnt)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The next part of a run if nothing tells its end, from block *at of it on: what
+ * follows, is in use, and no file and no other mcell has.  Something else can
+ * have blocks in the middle.  Returns how many blocks it has, or 0.  Without the
+ * owners of all blocks, nothing may be freed if this is to keep them.
+ */
+static uint32_t
+run_part(struct ck *ck, const struct volst *s, const advfs_cell_ref_t *c,
+    uint32_t blk, uint32_t cnt, uint32_t *at, bool keep)
+{
+	uint32_t n;
+
+	if (s->sbm == NULL || !map_owners(ck)) {
+		ck->incomplete = ck->incomplete || keep;
+		return *at == 0 ? 1U : 0;
+	}
+	while (*at < cnt && !run_has(ck, s, c, blk, cnt, *at))
+		++*at;
+	for (n = 0; run_has(ck, s, c, blk, cnt, *at + n); n++)
+		;
+	return n;
+}
+
+/* Say where some pages of a file are that has lost its start */
+static void
+stray_show(struct ck *ck, const struct stray *x, uint32_t page, uint32_t blk,
+    uint32_t cnt, const char *note, bool shared, uint32_t *shown)
+{
+	const uint32_t was = cut_at(ck, &x->ref);
+
+	if (shown == NULL || ((*shown)++ >= MAX_MSGS && !ck->opt->verbose))
+		return;
+	fprintf(ck->opt->out, "        file %u: pages %u-%u are in blocks "
+	    "%u-%u of volume %u%s%s", x->num, page, page + cnt - 1U, blk,
+	    blk + cnt - 1U, x->ref.vd, note, shared ?
+	    ", and some of these blocks can be of something else, too" : "");
+	if (was != 0)
+		fprintf(ck->opt->out, ", or they are of file %u, whose map "
+		    "went on there", was);
+	fputc('\n', ck->opt->out);
+	if (*shown == MAX_MSGS && !ck->opt->verbose)
+		fprintf(ck->opt->out, "        (use -v for more)\n");
+}
+
+/* Say what an mcell has.  With keep, claim it and its blocks, so that they stay,
+ * and everything else can be repaired. */
+static void
+stray_keep(struct ck *ck, struct stray *x, bool keep, uint32_t *shown)
+{
+	struct volst *s = vol_st(ck, x->ref.vd);
+	const advfs_extent_t *xt;
+	advfs_cell_ref_t next;
+	advfs_bmt_page_t pg;
+	uint32_t i, b, n, blk, cnt, at, part;
+	bool raw, sure, shared;
+
+	if (cell_read(ck, &x->ref, &pg) != ADVFS_E_OK) {
+		ck->incomplete = true;
+		return;
+	}
+	if (keep) {
+		cell_claim(ck, &x->ref, true);
+		x->kept = true;
+	}
+	n = cell_extents(&pg.bsMCA[x->ref.cell], &xt, &next, &raw);
+	if (next.vd == 0 && (next.page != 0 || next.cell != 0))
+		next.vd = x->ref.vd;
+	for (i = 0; i < n; i++) {
+		if (!cell_run_end(ck, s, xt, i, n, &next,
+		    &pg.bsMCA[x->ref.cell].tag, &blk, &cnt, &sure))
+			continue;
+		if (!sure)
+			(void)cell_run(ck, s, xt, i, n, &next, &blk, &cnt);
+		for (at = 0; (part = sure ? cnt - at : run_part(ck, s,
+		    &x->ref, blk, cnt, &at, keep)) > 0; at += part) {
+			s->nkept += part;
+			if (s->nkept > 4ULL * s->pgs) {
+				/* Random numbers, see cell_owns() */
+				ck->incomplete = ck->incomplete || keep;
+				return;
+			}
+			shared = false;
+			for (b = blk + at; b - blk - at < part; b++) {
+				shared |= bit_get(s->used, b) ||
+				    (s->twice != NULL && bit_get(s->twice, b));
+				if (keep)
+					bit_set(s->used, b);
+			}
+			stray_show(ck, x, ADVFS_R32(xt[i].bfPage) + at,
+			    blk + at, part, sure ? "" : at + part > 1U ?
+			    ", but it can be fewer" :
+			    ", and it is not known if more follow", shared,
+			    shown);
+		}
+	}
+}
+
+/* Whether the names in a file count.  Its first page can be damaged, and
+ * check_dir() still finds those in the others. */
+static bool
+has_names(struct ck *ck, const advfs_file_t *f)
+{
+	return looks_like_dir(ck, f) || (f->has_attr &&
+	    (f->attr.mode & S_IFMT) == S_IFDIR);
+}
+
+static int
+stray_name(const advfs_dirent_t *de, void *arg)
+{
+	struct ck *ck = arg;
+	uint32_t i;
+
+	if (strcmp(de->name, ".") == 0 || strcmp(de->name, "..") == 0 ||
+	    tag_in_use(ck, de->tag.num, de->tag.seq))
+		return 0;
+	for (i = stray_first(ck, de->tag.num, 0); i < ck->nstray &&
+	    ck->stray[i].num == de->tag.num; i++) {
+		if (ck->stray[i].seq == de->tag.seq)
+			ck->stray[i].named = true;
+		ck->stray[i].maybe = true;
+	}
+	return 0;
+}
+
+/*
+ * The mcells that nothing leads to, except those that were freed, and which of
+ * them are of a file that still has a name.  The module removes the name of a
+ * file before it frees its mcells, so a crash does not leave these behind: it
+ * is the tag that was lost.
+ */
+static void
+strays_find(struct ck *ck)
+{
+	advfs_bmt_page_t pg;
+	advfs_cell_ref_t c;
+	advfs_file_t f;
+	uint32_t i, num, listed, bad;
+
+	ck->nstray = 0;
+	for (i = 0; i < ck->dom->nvol; i++) {
+		c.vd = ck->vol[i].vd;
+		for (c.page = 0; c.page < ck->vol[i].bmt_pages; c.page++) {
+			if (cell_read(ck, &c, &pg) != ADVFS_E_OK ||
+			    advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
+				continue;	/* reported already */
+			listed = free_cells(&pg);
+			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
+				num = ADVFS_R32(pg.bsMCA[c.cell].tag.num);
+				if (num != 0 && !(listed & (1U << c.cell)) &&
+				    !cell_claimed(ck, &c) &&
+				    !(num < ck->nfreed &&
+				    bit_get(ck->freed, num)))
+					stray_add(ck, &pg.bsMCA[c.cell], &c);
+			}
+		}
+	}
+	if (ck->nstray == 0)
+		return;
+	qsort(ck->stray, ck->nstray, sizeof(*ck->stray), stray_cmp);
+
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+		if (home_open(ck, num, &f) != ADVFS_E_OK)
+			continue;	/* see find_home_names() */
+		if (ck->tag[num].state == T_DIR || has_names(ck, &f))
+			(void)advfs_dir_walk(ck->dom, &f, stray_name, ck,
+			    &bad);
+		advfs_file_close(&f);
+	}
+	/* One of them can be a directory, too.  If its first page is damaged,
+	 * its names count after check_stray_file() has given it a tag. */
+	for (i = 0; i < ck->nstray; i++) {
+		if (!ck->stray[i].first || advfs_file_open_cell(ck->dom,
+		    &ck->stray[i].ref, &f) != ADVFS_E_OK)
+			continue;
+		if (looks_like_dir(ck, &f)) {
+			(void)advfs_dir_walk(ck->dom, &f, stray_name, ck,
+			    &bad);
+			if (bad > 0 || f.map.err != ADVFS_MAP_OK)
+				ck->names_lost = true;
+		}
+		advfs_file_close(&f);
+	}
+}
+
+/* Whether nothing would be lost with a file that nothing leads to.  tag: it has
+ * one that is in use, so it was not deleted. */
+static bool
+file_gone(struct ck *ck, const advfs_file_t *f, bool tag)
 {
 	const advfs_run_t *r;
 	uint32_t i;
@@ -4498,14 +5013,14 @@ file_gone(struct ck *ck, const advfs_file_t *f)
 	if (f->map.err != ADVFS_MAP_OK)
 		return false;
 	if (f->map.nblks == 0)
-		return !f->has_attr;
+		return !f->has_attr && !ck->names_lost;
 	/* Its blocks can be those of other files now.  Nor is it known whose
 	 * they are if the volume can end before them. */
 	for (i = 0; i < f->map.nrun; i++) {
 		r = &f->map.run[i];
 		if (r->blk != ADVFS_XTNT_TERM &&
 		    (blocks_unused(ck, r->vd, r->blk, r->cnt) ||
-		    maybe_behind(ck, r->vd, r->blk + r->cnt)))
+		    (tag && maybe_behind(ck, r->vd, r->blk + r->cnt))))
 			return false;
 	}
 	/* Or the map of one of those is damaged, and has too many blocks.  If
@@ -4547,7 +5062,9 @@ check_lost_file(struct ck *ck, uint32_t num)
 	struct tagst *t = &ck->tag[num];
 	advfs_file_t f;
 	bool gone = cell_claimed(ck, &t->home), ours = false;
-	const bool named = !gone && has_home_name(ck, num);
+	const struct stray *x = stray_find(ck, num, t->home_seq);
+	const bool named = !gone && ((x != NULL && x->named) ||
+	    has_home_name(ck, num));
 	int rc;
 
 	if (!gone) {
@@ -4557,7 +5074,8 @@ check_lost_file(struct ck *ck, uint32_t num)
 			return;
 		}
 		/* A deleted file has no name */
-		gone = !named && file_gone(ck, &f);
+		gone = !named && !(x != NULL && x->maybe) &&
+		    file_gone(ck, &f, t->lost);
 		ours = !t->lost && is_lost_found(ck, &f);
 		advfs_file_close(&f);
 	}
@@ -4590,13 +5108,106 @@ check_lost_file(struct ck *ck, uint32_t num)
 	ck->incomplete = true;
 }
 
+/* Whether a file can have the tag that its first mcell has: nothing else uses
+ * it, and no other mcell says that it starts a file with this tag */
+static bool
+own_tag(struct ck *ck, const struct stray *x)
+{
+	advfs_tag_record_t rec;
+	const struct tagst *t;
+	uint32_t i;
+
+	if (x->num <= ADVFS_TAG_ROOT || x->num >= ck->ntags)
+		return false;
+	t = &ck->tag[x->num];
+	if (t->state != T_FREE || t->lost || t->home_seq != 0 ||
+	    !(x->seq & ADVFS_TD_IN_USE) || x->seq > UINT16_MAX ||
+	    advfs_tag_read(ck->dom, x->num, &rec) != ADVFS_E_OK ||
+	    (ADVFS_R16(rec.u.free_slot.seqNo) & ADVFS_TD_IN_USE))
+		return false;
+	for (i = stray_first(ck, x->num, 0); i < ck->nstray &&
+	    ck->stray[i].num == x->num; i++) {
+		if (ck->stray[i].first && !cell_is(&ck->stray[i].ref, &x->ref))
+			return false;
+	}
+	return true;
+}
+
+/* The tag that a file had: that of its first mcell, or if this is damaged that
+ * of the first later one that still has it, as far as its map goes on.  With a
+ * new tag those would no longer be a part of it. */
+static bool
+old_tag(struct ck *ck, struct stray *x)
+{
+	const struct stray first = *x;
+	const advfs_extent_rec_t *xr;
+	const advfs_xtra_xt_t *xx;
+	advfs_cell_ref_t c;
+	advfs_bmt_page_t pg;
+	const advfs_mcell_t *mc;
+	uint32_t n, len, page, open, left;
+
+	if (own_tag(ck, x))
+		return true;
+	if (cell_read(ck, &x->ref, &pg) != ADVFS_E_OK)
+		return false;
+	xr = advfs_rec_find(&pg.bsMCA[x->ref.cell], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	n = xr == NULL ? 0 : ADVFS_R16(xr->firstXtnt.xCnt);
+	if (xr == NULL || n > ADVFS_BMT_XTNTS)
+		return false;
+	/* With several volumes the module leaves the first one empty */
+	page = n == 0 ? 0 : ADVFS_R32(xr->firstXtnt.bsXA[n - 1U].bfPage);
+	open = n > 0 && xr->firstXtnt.bsXA[n - 1U].vdBlk !=
+	    ADVFS_W32(ADVFS_XTNT_TERM);
+	c.vd = ADVFS_R32(xr->chainVdIndex);
+	c.page = xr->chainMCId.page;
+	c.cell = xr->chainMCId.cell;
+	/* Older volumes leave the volume out */
+	if (c.vd == 0 && (c.page != 0 || c.cell != 0))
+		c.vd = x->ref.vd;
+	for (left = ADVFS_MAX_CHAIN; left > 0 && c.vd != 0 &&
+	    c.cell < ADVFS_BSPG_CELLS && !cell_claimed(ck, &c) &&
+	    cell_read(ck, &c, &pg) == ADVFS_E_OK; left--) {
+		mc = &pg.bsMCA[c.cell];
+		xx = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+		    offsetof(advfs_xtra_xt_t, bsXA) + sizeof(xx->bsXA[0]),
+		    &len);
+		n = xx == NULL ? 0 : ADVFS_R16(xx->xCnt);
+		if (n == 0 || n > (len - offsetof(advfs_xtra_xt_t, bsXA)) /
+		    sizeof(xx->bsXA[0]))
+			break;
+		/* The last run ends where the next entry begins.  So a chain
+		 * that goes round comes to an end, too. */
+		if (ADVFS_R32(xx->bsXA[0].bfPage) < (uint64_t)page + open ||
+		    ADVFS_R32(xx->bsXA[n - 1U].bfPage) <
+		    ADVFS_R32(xx->bsXA[0].bfPage))
+			break;
+		x->num = ADVFS_R32(mc->tag.num);
+		x->seq = ADVFS_R32(mc->tag.seq);
+		if (own_tag(ck, x))
+			return true;
+		page = ADVFS_R32(xx->bsXA[n - 1U].bfPage);
+		open = xx->bsXA[n - 1U].vdBlk != ADVFS_W32(ADVFS_XTNT_TERM);
+		if (mc->nextVdIndex != 0 || (mc->nextMCId.page == 0 &&
+		    mc->nextMCId.cell == 0))
+			c.vd = ADVFS_R16(mc->nextVdIndex);
+		c.page = mc->nextMCId.page;
+		c.cell = mc->nextMCId.cell;
+	}
+	*x = first;
+	return false;
+}
+
 /*
- * Give a file a tag of its own.  Returns it, or 0.  The old one is that of
- * another file, or damaged, so its names are not known.
+ * Give a file a tag again.  Returns it, or 0.  If the old one is that of
+ * another file, or damaged, it gets a new one, and its names are not known.
  */
 static uint32_t
-file_adopt(struct ck *ck, const advfs_cell_ref_t *c)
+file_adopt(struct ck *ck, const struct stray *x)
 {
+	const advfs_cell_ref_t *c = &x->ref;
+	struct stray old = *x;
 	advfs_tag_record_t rec;
 	advfs_bmt_page_t pg;
 	advfs_props_t props;
@@ -4606,7 +5217,12 @@ file_adopt(struct ck *ck, const advfs_cell_ref_t *c)
 	uint16_t seq = 0;
 	int rc;
 
-	num = tag_new(ck, &seq);
+	if (old_tag(ck, &old)) {
+		num = old.num;
+		seq = (uint16_t)old.seq;
+	} else {
+		num = tag_new(ck, &seq);
+	}
 	rc = num != 0 ? advfs_file_open_cell(ck->dom, c, &f) : ADVFS_E_NOENT;
 	if (rc != ADVFS_E_OK) {
 		done(ck, rc, "finding a free tag");
@@ -4642,6 +5258,138 @@ file_adopt(struct ck *ck, const advfs_cell_ref_t *c)
 	return rc == ADVFS_E_OK ? num : 0;
 }
 
+/* Whether an mcell is a copy of the first one of its file, which is in use */
+static bool
+home_copy(struct ck *ck, const struct stray *x)
+{
+	const struct tagst *t;
+	advfs_bmt_page_t pg;
+
+	if (!tag_in_use(ck, x->num, x->seq))
+		return false;
+	t = &ck->tag[x->num];
+	/* The tag can also lead to another mcell than that, with x as home */
+	return t->home.vd != 0 && t->home_seq == x->seq &&
+	    !cell_is(&t->home, &x->ref) && cell_claimed(ck, &t->home) &&
+	    cell_read(ck, &x->ref, &pg) == ADVFS_E_OK &&
+	    cell_same(ck, &t->home, &pg.bsMCA[x->ref.cell]);
+}
+
+/* A file with the tag of another one, or with one that several have.  True if
+ * its mcells have to stay as they are. */
+static bool
+check_stray_file(struct ck *ck, struct stray *x)
+{
+	const bool named = x->maybe && !tag_in_use(ck, x->num, x->seq);
+	advfs_file_t f;
+	uint32_t num;
+
+	if (advfs_file_open_cell(ck->dom, &x->ref, &f) != ADVFS_E_OK)
+		return false;
+	x->gone = !named && (home_copy(ck, x) ||
+	    file_gone(ck, &f, false));
+	advfs_file_close(&f);
+	if (x->gone)
+		return false;
+	num = prob(ck, RISK, "volume %u: mcell %u.%u has a file with tag %u, "
+	    "but the tag does not lead to it", x->ref.vd, x->ref.page,
+	    x->ref.cell, x->num) ? file_adopt(ck, x) : 0;
+	if (num == 0)
+		return true;
+	check_file(ck, num);
+	return false;
+}
+
+/* A name or an mcell of this file is kept, but its tag is free.  A new file must
+ * not get the same tag with the same sequence number: it would have them. */
+static void
+tag_raise(struct ck *ck, uint32_t num, uint32_t seq)
+{
+	advfs_tag_record_t rec;
+
+	/* No tag has more than 16 bits of it */
+	if (seq > UINT16_MAX)
+		return;
+	seq &= ~ADVFS_TD_IN_USE;
+	if (num >= ck->ntags || ck->tag[num].state == T_BAD ||
+	    advfs_tag_read(ck->dom, num, &rec) != ADVFS_E_OK ||
+	    (ADVFS_R16(rec.u.inuse.seqNo) & ADVFS_TD_IN_USE) ||
+	    ADVFS_R16(rec.u.free_slot.seqNo) >= seq)
+		return;
+	if (!prob(ck, SAFE, "tag %u is free with sequence %x, but something of "
+	    "a file with sequence %x is left", num,
+	    ADVFS_R16(rec.u.free_slot.seqNo), seq))
+		return;
+	rec.u.free_slot.seqNo = ADVFS_W16((uint16_t)seq);
+	done(ck, advfs_tag_write(ck->dom, num, &rec), "writing the tag");
+}
+
+/* All mcells of a file that nothing leads to: with keep they stay.  With show,
+ * where its pages are, so that a person can copy them.  Returns how many lines
+ * that took. */
+static uint32_t
+strays_keep(struct ck *ck, uint32_t num, uint32_t seq, bool keep, bool show)
+{
+	uint32_t shown = 0;
+	uint32_t i;
+
+	for (i = stray_first(ck, num, seq); i < ck->nstray &&
+	    ck->stray[i].num == num && ck->stray[i].seq == seq; i++) {
+		if (is_stray(ck, &ck->stray[i]))
+			stray_keep(ck, &ck->stray[i], keep,
+			    show ? &shown : NULL);
+	}
+	return shown;
+}
+
+/*
+ * A file of which only other mcells than the first are known.  They do not make
+ * a file, but as long as that can have a name, a person has to look at them.
+ */
+static void
+check_stray_part(struct ck *ck, const struct stray *x)
+{
+	uint32_t i;
+
+	if (tag_in_use(ck, x->num, x->seq))
+		return;			/* see check_left() */
+	if (x->maybe && x->num < ck->ntags && !ck->opt->drop_parts) {
+		(void)prob(ck, NOFIX, "volume %u: mcell %u.%u has a part of "
+		    "file %u, which has a name, but its tag and its first "
+		    "mcell are lost", x->ref.vd, x->ref.page, x->ref.cell,
+		    x->num);
+		ck->res->nparts++;
+		ck->res->nstart++;
+		ck->res->part = x->num;
+		(void)strays_keep(ck, x->num, x->seq, true, true);
+		tag_raise(ck, x->num, x->seq);
+		return;
+	}
+	if (!x->maybe && !ck->names_lost)
+		return;
+	if (!prob(ck, RISK, "volume %u: mcell %u.%u has a part of file %u, "
+	    "which %s", x->ref.vd, x->ref.page, x->ref.cell, x->num, !x->maybe ?
+	    "can have a name in a directory that is damaged" :
+	    x->num < ck->ntags ? "has lost its start, and is not wanted" :
+	    "has a name, but there is no place for its tag")) {
+		/* check_left() has to see the rest, as with -y */
+		(void)strays_keep(ck, x->num, x->seq, true, false);
+		return;
+	}
+	if (ck->opt->drop_parts &&
+	    strays_keep(ck, x->num, x->seq, false, true) > 0 && !ck->incomplete)
+		fprintf(ck->opt->out, "        These blocks of file %u become "
+		    "free if nothing else uses them.  Only the first run with "
+		    "-y could tell if they can be of another file.\n", x->num);
+	for (i = stray_first(ck, x->num, x->seq); i < ck->nstray &&
+	    ck->stray[i].num == x->num && ck->stray[i].seq == x->seq; i++)
+		ck->stray[i].drop = ck->opt->drop_parts;
+	/* check_bmt_free() does it, and only that counts as a repair: with a
+	 * problem that is found before it nothing is freed */
+	advfs_dom_keep(ck->dom);
+	ck->nclaim = 0;
+}
+
 /*
  * What is about to be freed because nothing leads to it, but can still be a
  * file.  The kernel module frees the first mcell of a file together with its
@@ -4650,14 +5398,12 @@ file_adopt(struct ck *ck, const advfs_cell_ref_t *c)
 static void
 check_lost(struct ck *ck)
 {
-	const advfs_mcell_t *mc;
+	const struct stray *x, *last = NULL;
 	const struct tagst *t;
-	advfs_bmt_page_t pg;
-	advfs_cell_ref_t c;
-	advfs_file_t f;
-	uint32_t i, num, listed;
-	bool keep = false, gone;
+	uint32_t i, num;
+	bool keep = false;
 
+	strays_find(ck);
 	for (num = ADVFS_TAG_ROOT + 1U; num < ck->ntags; num++) {
 		t = &ck->tag[num];
 		if (t->doubt)
@@ -4669,44 +5415,24 @@ check_lost(struct ck *ck)
 	if (ck->incomplete)
 		return;
 
-	/* Those with the tag of another file, or with one that several have */
-	for (i = 0; i < ck->dom->nvol; i++) {
-		c.vd = ck->vol[i].vd;
-		for (c.page = 0; c.page < ck->vol[i].bmt_pages; c.page++) {
-			if (advfs_rsv_read(ck->dom, c.vd, ADVFS_RSV_BMT,
-			    c.page, &pg) != ADVFS_E_OK ||
-			    advfs_bmt_page_validate(&pg) != ADVFS_E_OK)
-				continue;
-			listed = free_cells(&pg);
-			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
-				mc = &pg.bsMCA[c.cell];
-				num = ADVFS_R32(mc->tag.num);
-				if (num == 0 || cell_claimed(ck, &c) ||
-				    (listed & (1U << c.cell)) ||
-				    (num < ck->nfreed &&
-				    bit_get(ck->freed, num)))
-					continue;
-				if (advfs_rec_find(mc, ADVFS_BSR_XTNTS,
-				    sizeof(advfs_extent_rec_t), NULL) ==
-				    NULL || advfs_file_open_cell(ck->dom, &c,
-				    &f) != ADVFS_E_OK)
-					continue;
-				gone = file_gone(ck, &f);
-				advfs_file_close(&f);
-				if (gone)
-					continue;
-				num = prob(ck, RISK, "volume %u: mcell %u.%u "
-				    "has a file with tag %u, but the tag does "
-				    "not lead to it", c.vd, c.page, c.cell,
-				    num) ? file_adopt(ck, &c) : 0;
-				if (num != 0)
-					check_file(ck, num);
-				else
-					keep = true;
-			}
-		}
+	for (i = 0; i < ck->nstray; i++) {
+		if (ck->stray[i].first && is_stray(ck, &ck->stray[i]))
+			keep = check_stray_file(ck, &ck->stray[i]) || keep;
 	}
-	ck->incomplete = ck->incomplete || keep;
+	if (keep) {
+		/* Nothing is freed, and the others can be parts of these */
+		ck->incomplete = true;
+		return;
+	}
+	for (i = 0; i < ck->nstray; i++) {
+		x = &ck->stray[i];
+		if (!is_stray(ck, x) || x->gone || (!x->maybe && !x->filled) ||
+		    (last != NULL && last->num == x->num &&
+		    last->seq == x->seq))
+			continue;
+		last = x;		/* once for each file */
+		check_stray_part(ck, x);
+	}
 }
 
 /* Allocate the first free blocks from *from on, up to max of them */
@@ -4717,6 +5443,8 @@ blocks_some(struct ck *ck, uint32_t vd, uint32_t max, uint32_t *from,
 	struct volst *v = vol_st(ck, vd);
 	uint32_t b = *from, n;
 
+	if (v->sbm_doubt)
+		return ADVFS_E_IO;
 	while (b < v->pgs && (bit_get(v->used, b) || bit_get(v->sbm, b)))
 		b++;
 	for (n = 0; n < max && n < v->pgs - b && !bit_get(v->used, b + n) &&
@@ -4879,6 +5607,8 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 			free(old);
 		}
 		done(ck, rc, "separating the blocks");
+		if (rc != ADVFS_E_OK)
+			ck->mixed = true;
 		/* These are the first ones of the run */
 		if (rc == ADVFS_E_OK && zeros > 0)
 			fprintf(ck->opt->out, "        tag %u: pages %u-%u led "
@@ -5068,6 +5798,23 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 			return true;
 		}
 		return !prob(ck, SAFE, "directory %u has several \"..\"", dir);
+	}
+	if (num > ADVFS_TAG_ROOT && num < ck->ntags &&
+	    !tag_in_use(ck, num, de->tag.seq) && ck->tag[num].state != T_BAD &&
+	    stray_left(ck, num)) {
+		(void)prob(ck, NOFIX, "directory %u: \"%s\" is tag %u, which "
+		    "does not lead to its file, but there are mcells of it",
+		    dir, nm, num);
+		if (stray_kept(ck, num)) {
+			ck->res->nparts++;
+			tag_raise(ck, num, de->tag.seq);
+			/* So the directory is not empty */
+			ck->tag[dir].children++;
+			return true;
+		}
+		/* It could not be read until now */
+		ck->incomplete = true;
+		return entry_stays(ck, dir, false);
 	}
 	if (num >= ck->ntags || num <= ADVFS_TAG_ROOT ||
 	    ck->tag[num].state == T_FREE)
@@ -5811,17 +6558,10 @@ sbm_run(struct ck *ck, const struct volst *s, uint32_t from, uint32_t to,
 	}
 }
 
-/* Whether a block is allocated, but nothing uses it */
-static bool
-blk_leaked(const struct volst *s, uint32_t b)
-{
-	return bit_get(s->sbm, b) && !bit_get(s->used, b) && b >= s->pad &&
-	    (b < s->pad_from || b >= s->pad_to);
-}
-
 static void
 check_sbm(struct ck *ck)
 {
+	const bool hold = ck->hold;
 	uint32_t i, b, from;
 	int what, prev;
 
@@ -5830,6 +6570,13 @@ check_sbm(struct ck *ck)
 
 		if (s->sbm == NULL)
 			continue;
+		/* A file needs the smaller size of this volume.  To write the
+		 * bitmap to a wrong place would make that look right, and rule
+		 * the size out. */
+		ck->hold = i < ADVFS_MAX_VDI && ck->stake[i] != UINT32_MAX &&
+		    s->sbm_doubt;
+		ck->sbm_kept |= ck->hold;
+		ck->hold |= hold;
 		ck->res->ntotal += s->pgs;
 		for (b = 0, from = 0, prev = 0; b <= s->pgs; b++) {
 			what = 0;
@@ -5852,6 +6599,7 @@ check_sbm(struct ck *ck)
 			prev = what;
 		}
 	}
+	ck->hold = hold;
 }
 
 /* ------------------------------------------------------------------ */
@@ -6559,6 +7307,8 @@ check_missed(struct ck *ck, bool old, bool keep)
 			    x->ref.vd, x->page))
 				done(ck, cell_insert(ck, &f, x, at, piece,
 				    npiece), "linking the mcell");
+			else if (!place)
+				ck->res->nowhere = x->num;
 		}
 		free(piece);
 		advfs_file_close(&f);
@@ -6686,6 +7436,9 @@ round_free(struct ck *ck)
 	free(ck->tag);
 	free(ck->xtra);
 	free(ck->raw);
+	free(ck->stray);
+	ck->stray = NULL;
+	ck->nstray = ck->stray_alloc = 0;
 	ck->raw = NULL;
 	ck->nraw = ck->raw_alloc = 0;
 	ck->xtra = NULL;
@@ -6706,10 +7459,15 @@ round_init(struct ck *ck)
 	ck->incomplete = ck->owners = ck->maps = false;
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
+	memset(ck->stake, 0xff, sizeof(ck->stake));
+	ck->sbm_kept = false;
+	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
+	ck->res->nparts = ck->res->nstart = 0;
 	ck->res->fatal = ck->res->missing_vol = false;
 	ck->res->no_super = false;
+	ck->res->nowhere = 0;
 	ck->res->nfiles = ck->res->ndirs = ck->res->nother = 0;
 	ck->res->nused = ck->res->ntotal = 0;
 	ck->res->nio = 0;
@@ -6844,27 +7602,57 @@ journal_clean(advfs_dom_t *dom)
 	return clean;
 }
 
-/* Whether the next run will choose the same sizes after the repairs, and still
- * finds the smaller ones */
+/* The end of what is in use on each volume.  A map with a damaged header can
+ * stay as it is, and then only ck->raw has its blocks. */
+static void
+used_ends(struct ck *ck)
+{
+	const struct raw *r;
+	const struct volst *s;
+	uint32_t i, k, b;
+
+	for (i = 0; ck->vol != NULL && i < ck->dom->nvol &&
+	    i < ADVFS_MAX_VDI; i++) {
+		if (ck->vol[i].used == NULL)
+			continue;
+		for (b = ck->vol[i].pgs; b > ck->end[i]; b--) {
+			if (bit_get(ck->vol[i].used, b - 1U))
+				ck->end[i] = b;
+		}
+	}
+	for (k = 0; ck->vol != NULL && k < ck->nraw; k++) {
+		r = &ck->raw[k];
+		s = vol_st(ck, r->ref.vd);
+		i = s == NULL ? ADVFS_MAX_VDI : (uint32_t)(s - ck->vol);
+		if (i < ADVFS_MAX_VDI && r->blk + r->cnt > ck->end[i])
+			ck->end[i] = r->blk + r->cnt;
+	}
+}
+
+/*
+ * Whether the sizes that the next run will choose after the repairs keep the
+ * files as well.  They can be other ones than now.  Nothing that is in use may
+ * be behind the new end of its volume, and where a file needs the smaller size,
+ * there still has to be one in front of its first such block.
+ */
 static bool
-sizes_stay(struct ck *ck)
+sizes_keep(struct ck *ck)
 {
 	advfs_dom_t *dom = ck->dom;
-	uint32_t cnt[ADVFS_MAX_VDI], least[ADVFS_MAX_VDI], i;
+	uint32_t i;
 
 	if (dom->nvol > ADVFS_MAX_VDI)
 		return false;
-	for (i = 0; i < dom->nvol; i++) {
-		cnt[i] = dom->vol[i].pgs;
-		least[i] = size_differs(&dom->vol[i]) ? dom->vol[i].least : 0;
+	for (i = 0; i < dom->nvol; i++)
 		dom->vol[i].least = 0;
-	}
 	if (advfs_dom_identify(dom) != ADVFS_E_OK)
 		return false;
 	advfs_dom_load(dom);
 	for (i = 0; i < dom->nvol; i++) {
-		if (cnt[i] != dom->vol[i].pgs ||
-		    (least[i] != 0 && dom->vol[i].least != least[i]))
+		if (ck->end[i] > dom->vol[i].pgs ||
+		    (ck->stake[i] != UINT32_MAX &&
+		    (!size_differs(&dom->vol[i]) ||
+		    dom->vol[i].least > ck->stake[i])))
 			return false;
 	}
 	return true;
@@ -6897,6 +7685,7 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 			fprintf(opt->out, "Checking again after the "
 			    "repairs.\n");
 		check_round(&ck);
+		used_ends(&ck);
 		round_free(&ck);
 		if (ck.round == 1) {
 			res->nerr = ck.rerr;
@@ -6915,6 +7704,14 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 		 * next round could miss them */
 		if (res->fatal || res->nio > 0)
 			break;
+		/* The next run does not know which tags were freed in this
+		 * one, and can keep more because of their mcells */
+		if (ck.rfixed == 0 && ck.rerr > 0 && ck.nfreed > 0 &&
+		    !ck.forgot && ck.round < MAX_ROUNDS) {
+			ck.forgot = true;
+			memset(ck.freed, 0, ck.nfreed / 8U);
+			continue;
+		}
 		if (ck.rfixed == 0) {
 			/* No file needs the smaller size, so the sizes can be
 			 * repaired, too */
@@ -6932,12 +7729,14 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 		res->fatal = true;
 	/* With one size everywhere, the next run would free that file */
 	if (ck.maybe_behind && o.fix_all && (!ck.keep_sizes ||
-	    !sizes_stay(&ck)))
+	    !sizes_keep(&ck)))
 		res->fatal = true;
 	else if (ck.maybe_behind && o.fix_all)
 		fprintf(opt->out, "What the volumes say about their sizes was "
 		    "not repaired: with the larger one, the next run would "
-		    "free a file.\n");
+		    "free a file.\n%s", ck.sbm_kept ? "The storage bitmap was "
+		    "not repaired either: it does not seem to be where the "
+		    "volume says.\n" : "");
 	/* Nothing is written in these cases */
 	if (!res->fatal && res->nio == 0 && !res->unstable &&
 	    advfs_dom_nio(dom) == 0)

@@ -16,15 +16,16 @@ Read [A damaged volume](README.md#a-damaged-volume) before a repair.
 ## Synopsis
 
 ```
-fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...
+fsck_advfs [-n | -p | -y [--drop-parts]] [-v] [--strict] volume ...
 fsck_advfs -S directory volume ...
 ```
 
 Give all volumes of the domain.  See [Several volumes](#several-volumes).
 
 A volume made by Tru64 UNIX can be checked with `-n`, and its files can be
-copied out with `-S`.  It cannot be repaired: `-p` and `-y` refuse it.  See
-[Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
+copied out with `-S`.  `-p` and `-y` only write its log to the volume, for
+example after a crash.  They do not repair damage yet.  Make a copy of the
+volume first.  See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 ## Options
 
@@ -33,6 +34,7 @@ copied out with `-S`.  It cannot be repaired: `-p` and `-y` refuse it.  See
 | `-n` | Check only.  Nothing is written.  This is the default. |
 | `-p`, `-a` | Make the repairs that cannot lose anything. |
 | `-y`, `--repair` | Make all repairs. |
+| `--drop-parts` | With `-y`: free what is left of [files without a start](#a-file-without-its-start), and remove their names.  Their data is gone then.  Only if a plain `-y` has nothing left to repair: else nothing is written and the exit status is 4.  Without `-y` it is wrong usage, and the exit status is 16. |
 | `-S dir` | [Copy all files](#copying-files-out) that can be read to `dir`.  The volume is not changed.  Not together with `-p` or `-y`.  `-v` and `--strict` have no effect. |
 | `-v` | Print every message.  Without it, at most 20 messages of one kind are printed in a round. |
 | `--strict` | Leaks make the volume not clean.  With `-p` and `-y`, these are the leaks that are left after the repairs. |
@@ -56,7 +58,7 @@ that copy is cleared.  Clear it only if you know that the volume is of version
 
 This and the next sections, up to [Copying files out](#copying-files-out),
 are about volumes that are not of Tru64 UNIX.  For those of Tru64 see
-[The check](#the-check).
+[Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 The superblock, the metadata files, the mcells and extent maps, blocks with
 several owners, attributes, extended attributes and ACLs, directories and
@@ -128,8 +130,9 @@ for every file, also for the root directory and the fileset.
 - If the entry has another sequence number than the mcell, it is only repaired
   if a directory has the file.  An mcell of a deleted file can still be there.
   This condition does not apply to the root directory and the fileset.
-- If two mcells have the same tag and sequence number, the entry is not
-  repaired.
+- If two mcells where a file starts have the same tag and sequence number, the
+  entry is only repaired if it is
+  [clear which is the file](#a-file-that-nothing-leads-to).
 
 If the file of the root directory or of the fileset cannot be found this way,
 there is no repair.  The message is then
@@ -210,17 +213,33 @@ damaged.**
 
 A file can still be there although its tag does not lead to it, and the tag
 cannot be repaired as above.  This is an error, not a leak.  `-p` reports it,
-writes no repair and exits with 4, except in the case below the table.  It does
-not free the mcells or blocks of such a file.  `-y` gives the file its tag back,
-or a new one if the tag is that of another file or of several.  A file without a
-name then gets one in `lost+found`.
+writes no repair and exits with 4, except where the table or the text below it
+says otherwise.  It does not free the mcells or blocks of such a file.  `-y`
+gives the file its tag back, or a new one if the tag is that of another file or
+of several.  A file without a name then gets one in `lost+found`.
+
+An mcell that nothing leads to is no leak while a directory has a name for its
+tag, and that tag is not in use.  A directory that nothing leads to counts too,
+and so does a name with another sequence number.  This holds only for a name
+that can be read, and for a tag that the tag directory has a place for, as
+below.
+
+A file can have two first mcells with the same tag and sequence number.  If
+they are the same byte for byte, the first one is the file.  If they differ,
+the tag of another file leads to one of them, and that file has no other first
+mcell, then the other one is the file.
 
 | Message | What `-y` does |
 |---------|----------------|
 | `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too in the case below. |
-| `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file a new tag. |
+| `tag <n> does not lead to its file, which has a name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too. |
+| `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file tag `<n>` again if nothing else uses it and no other mcell starts a file with it, and a new tag otherwise. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`.  For an empty file see below. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>, and it is not known which file it belongs to` | Nothing.  See below. |
+| `volume <v>: mcell <p>.<c> has a part of file <n>, which has a name, but its tag and its first mcell are lost` | Keeps these mcells and their blocks.  See [A file without its start](#a-file-without-its-start). |
+| `volume <v>: mcell <p>.<c> has a part of file <n>, which can have a name in a directory that is damaged` | Frees the mcells.  `-p` writes no repair. |
+| `volume <v>: mcell <p>.<c> has a part of file <n>, which has a name, but there is no place for its tag` | Frees the mcells and removes the name.  `-p` writes no repair. |
+| `tag <n> is free with sequence <x>, but something of a file with sequence <y> is left` | Gives the free tag the sequence number `<y>`.  See below. |
 
 The exception is a directory that is not damaged and is empty, or has only
 names of the form `#<tag>`, when its tag is free.  A run that ends half way can
@@ -229,7 +248,34 @@ name `#<tag>` in a new `lost+found`.
 
 The mcell can also be a copy of that of file `<m>`, which has overwritten it.
 Then file `<n>` is lost.  `-y` frees its tag, with `tag <n> has no valid mcell`,
-and removes its name.  File `<m>` does not change, and no copy of it is made.
+and removes its name, if the file has no later mcells.  File `<m>` does not
+change, and no copy of it is made.
+
+In the case of `its tag and its first mcell are lost`, the start of the file is
+lost.  The rest is kept.  See
+[A file without its start](#a-file-without-its-start).
+
+The tag of such a file is free.  A new file must not get the same tag with the
+same sequence number, as it would be opened under the old name.  So
+`fsck_advfs` raises the sequence number of the free tag if it is lower.  This
+repair loses nothing, but `-p` does not write it here, because of the other
+error.
+
+Limit: the sequence number of a tag has 15 bits.  The module goes on from 7fff
+to the start again.  So after up to 32,768 new files in the same tag, a kept
+name can open another file.  Finish the repair soon.
+
+Limit: if a directory is damaged so that not all names can be read, its names
+are lost for good.  `-y` then frees later mcells of a file that can have had
+such a name, and exits with 1 if nothing else is left.  `-p` frees none.  The
+same is so for a tag number that the tag directory has no place for, although
+the name can be read.
+
+Limit: if the tag is in use and leads to a first mcell that is destroyed, `-y`
+frees the tag, and says `tag <n> has no valid mcell`.  Then the file counts as
+[one without its start](#a-file-without-its-start): its later mcells and its
+name are kept, and the exit status is 4.  If it has no later mcells, the name is
+removed too.
 
 It is not known which file the mcell belongs to if
 
@@ -239,7 +285,8 @@ It is not known which file the mcell belongs to if
 - one of its blocks is free in the storage bitmap,
 - the owners of all blocks cannot be found out,
 - or file `<m>` cannot be checked: its mcell cannot be read or has another tag,
-  or its tag is free, but a name still leads to it or this run has freed it.
+  or its tag is free, no other first mcell of it is found, and a name still
+  leads to it or this run has freed it.
 
 The mcell can also be the old one of a file that was deleted, when a write was
 lost.  So unless the attributes name file `<n>`, it is also not known if
@@ -263,12 +310,92 @@ can use the file then`.  `-y` still writes `<n>` into the mcell, but takes away
 all rights of the group and of others.  Check the owner and the mode of the
 file afterwards, and set them with `chown` and `chmod` if they are wrong.
 
-Nothing is left to keep of a file that was deleted, of one without blocks and
-attributes, or of one whose blocks are all in use by others.  Its mcells are
+Nothing is left to keep of a file without a name if it was deleted, if it has
+no blocks and no attributes, or if others use all its blocks.  Its mcells are
 leaks.
 If its tag is still in use, that is an error which needs `-y`:
 `tag <n> leads to no file, and nothing is left of the one that it had`.  A file
 with a damaged extent map is kept, unless it was deleted.
+
+### A file without its start
+
+The tag and the first mcell of a file can be destroyed while its name and later
+mcells are still there.  In every mode `fsck_advfs` says then:
+
+```
+volume <v>: mcell <p>.<c> has a part of file <n>, which has a name, but its tag and its first mcell are lost
+        file <n>: pages <a>-<b> are in blocks <c>-<d> of volume <v>
+directory <d>: "<name>" is tag <n>, which does not lead to its file, but there are mcells of it
+```
+
+The second line comes once for each run of blocks of the file.  After 20 of
+them, the rest is printed only with `-v`.  A line can have these endings, also
+several of them, in this order:
+
+| Ending | Meaning |
+|--------|---------|
+| `, but it can be fewer` | Nothing tells where the run ends.  All blocks that follow, are in use and that no other mcell has are kept and listed with it.  Some of them can be something else.  If something else has blocks in the middle, these are left out and the rest comes on a line of its own. |
+| `, and it is not known if more follow` | The same, but there is no such block behind the first one, or the storage bitmap cannot be read.  In that case nothing is freed. |
+| `, and some of these blocks can be of something else, too` | Another mcell or file has some of them, or can have them. |
+| `, or they are of file <m>, whose map went on there` | The map of file `<m>` was cut in front of this mcell.  So the mcell may have got a wrong tag, and the pages can be those of file `<m>`. |
+
+The last one is known only in the run that cuts the map.  So read the output of
+the first `-y`: a later run no longer says it.  In general a listed page can
+belong to another file if the tag number in an mcell was damaged.  So look at
+the contents before you use them.
+
+At the end comes this, or the number of such files if there are several:
+
+```
+File <n> has a name, but its start is lost.  The rest is kept, as it can be the only copy.  "A file without its start" in fsck_advfs.md tells how to save it and how to go on.
+```
+
+The mcells and their blocks are kept, and other files are not affected.  `-p`
+writes no repair.  `-y` repairs everything else, and exits with 4, also in every
+later run.  The module cannot open or delete such a name: it reports damage
+(`EUCLEAN`), so `rm` does not help.  `-S` leaves the file out.  The first mcell
+had the size and the attributes of the file, so these are lost.  Pages that are
+not in the list are lost too.
+
+What to do:
+
+1. Keep a copy of each volume.  Or at least copy the other files out with `-S`.
+2. Run `fsck_advfs -y -v` with all volumes.  It makes all other repairs and
+   frees nothing of these parts.  Keep the output of this first `-y` in a file
+   on another disk, and read the list.  No later run can tell all of it again.
+
+   ```
+   $ fsck_advfs -y -v <volumes> > /other/disk/first-y.txt
+   ```
+3. Look for the file in a backup.  The name is in the message.
+4. If there is none, copy the listed pages into a new file, one for each lost
+   file.  A page and a block have 8192 bytes each.  Use one `dd` for each line,
+   with the volume that the line names:
+
+   ```
+   $ dd if=<volume> of=part bs=8192 skip=<c> seek=<a> count=<d-c+1> conv=notrunc
+   ```
+
+   The size of the file is not known.  So the last page can have old bytes
+   behind the end of the file.  Look at what is in the pages, above all on lines
+   with one of the endings above.
+5. Then run `fsck_advfs -y --drop-parts` with all volumes.  It frees all such
+   parts of all files of the domain and removes their names.  For each file it
+   says
+   `volume <v>: mcell <p>.<c> has a part of file <n>, which has lost its start, and is not wanted`.
+   Before it frees them, it lists their pages and blocks again, in the same
+   lines as above, and then says
+   `These blocks of file <n> become free if nothing else uses them.  Only the first run with -y could tell if they can be of another file.`
+   The first `-y` can have repaired the other file.  Then nothing on the volume
+   shows the doubt any more.  The data is gone then.  The volume ends clean if
+   nothing else is wrong.
+
+`--drop-parts` works only if a plain `-y` has nothing left to repair, and the
+journal needs no replay.  Otherwise it writes nothing, exits with 4 and says:
+
+```
+NOT CLEAN: something else needs a repair first, so nothing was written.  Run fsck_advfs -y without --drop-parts, and read what it says about parts of files: that is what --drop-parts frees.
+```
 
 ### A broken chain of extent mcells
 
@@ -307,7 +434,8 @@ without an error, with a hole, and the mcells in between are left out.  The
 message is `tag <n>: its extent map leaves out mcell <p>.<c> on volume <v>,
 which has page <q>`.  `-p` frees nothing and exits with 4.  `-y` puts the mcell
 back into the chain.  If it fits nowhere and the map has nothing for one of its
-pages, no option repairs that, and nothing of the file is freed.  This is
+pages, no option repairs that, and nothing of the file is freed.  See
+[An mcell that fits nowhere](#an-mcell-that-fits-nowhere).  This is
 reported only for an mcell with a page inside the size of the file, whose block
 is allocated and belongs to no file, or if the extent in front of the gap seems
 to go on over its blocks, or if the map has a wrong block where the mcell has
@@ -374,6 +502,46 @@ it is left over.
 A free list of a BMT page that leads to an mcell with a part of a file is
 damaged.  It is ignored as a whole when `fsck_advfs` looks for files, and is
 made again.
+
+### An mcell that fits nowhere
+
+Sometimes `tag <n>: its extent map leaves out mcell <p>.<c>` stays after `-y`,
+and the exit status is 4.  `-y` then also says, on one line:
+
+```
+An mcell with the tag of file <n> fits nowhere in the extent map of that file.
+Either a power cut has left it over, or it is a lost part of the map of this
+file, or of another one if its tag is damaged.  Nothing tells which, so nothing
+is freed that could belong to a file.  Delete no file yet: "An mcell that fits
+nowhere" in fsck_advfs.md tells how to go on.
+```
+
+The tag of the mcell says which file it belongs to, but the tag can be the
+damaged part.  Then file `<n>` can be whole, while the pages belong to another
+file.  `fsck_advfs` cannot tell.  **To delete file `<n>` and run `fsck_advfs
+-p` can then destroy pages of the other file for good.**
+
+All other repairs are written, but leaks are not reported or freed.  `-p` keeps
+ending with 4, also at boot.  Only one file is named.  There can be more, each
+with its `leaves out` line.
+
+Do these steps in this order:
+
+1. Copy all files out, [with `-S`](#copying-files-out) or from a read-only
+   mount, and keep that copy.  If there is room, keep an image of the volumes
+   too: only that still has the lost pages.
+2. Check file `<n>`, every other file that an `[ERR]` line of the first `-y` or
+   of `fsck_advfs -n` names, and as many of the other files as you have a
+   backup for.  The first `-y` can have repaired what told of the other file.
+   `advfsdb <volume> names <n>` shows the path of file `<n>`.  A file that is
+   too short, or has zeros where the backup has data, can be the one that lost
+   the pages.
+3. The safe way on is to make a new file system and copy the files to it.  Take
+   a damaged file from the backup.
+4. Keep the volume only if all files have been found good, or have been
+   restored from a backup.  Then copy file `<n>` to a new file, delete the
+   original with all its names, unmount, and run `fsck_advfs -p`.  This frees
+   the mcell and its blocks for good, whichever file they belonged to.
 
 ### A map that can have lost an extent
 
@@ -564,8 +732,18 @@ smaller size, they follow in a round that starts with `Checking again, and
 repairing the sizes of the volumes.`  If a file needs it, as above, `-y` makes
 all other repairs, says `What the volumes say about their sizes was not
 repaired: with the larger one, the next run would free a file.` and exits with
-4.  A further `-y` changes nothing.  A volume whose copy of the domain root was
-left out cannot be mounted until the size is settled.
+4.  A further `-y` changes nothing.  The storage bitmap of such a volume is not
+repaired either if it ends behind the smaller size and does not seem to be where
+the volume says: the page there does not have the files of the volume itself as
+in use.  A repair would make a wrong place look right.  The next run would then
+rule out the smaller size, and free the file.  No blocks are allocated on this
+volume either, so files that share blocks keep doing so.  The message then has a
+second line, `The storage bitmap was not repaired either: it does not seem to be
+where the volume says.`  A volume whose copy of the domain root was
+left out cannot be mounted until the size is settled.  A size that cannot be
+that of the volume does not count as a smaller one: one that ends before two
+files of the volume itself, or before its storage bitmap if that is really
+there.
 
 `-S` does not get the contents of the file with the damaged header: the copy
 reads as zeros, with `not complete: the file has no valid extent record`.  To
@@ -583,7 +761,9 @@ settle it, first make a copy of all volumes.
 - Making the sizes equal by hand loses data while the header is damaged.  With
   the larger size in all places, `-y` frees the file.  With the smaller size,
   `-y` cuts off what is behind it, from this file and from the other owner of
-  the block.  Do the latter only if the smaller size is known to be right.
+  the block.  Copies that `-y` made of shared blocks while the sizes differed
+  can be behind the smaller size, and are cut off with it too.  Do the latter
+  only if the smaller size is known to be right.
 
 The message can also end with `, and so has another one with the same blocks`.
 Either of the two files can have the right map, so neither is written, and
@@ -705,8 +885,9 @@ Nothing is written, not even the replayed journal, if:
 - a loop device has taken the image since it was opened,
 - the repairs do not come to an end,
 - `-y` has no space for a copy of shared blocks,
-- a file needs the smaller size of a volume, and the other repairs would change
-  which size is used, so the next run could free it,
+- a file needs the smaller size of a volume, and after the other repairs
+  something in use would be behind the size that the next run uses, or there
+  would be no smaller size in front of the first block that the file shares,
 - a volume is missing,
 - there is not enough memory for the check.  `fsck_advfs` then says
   `Not enough memory.` and exits with 8.
@@ -725,6 +906,9 @@ nothing wrong, but could not read everything, ends with `NOT KNOWN: not
 everything could be read`.  For a loop device the message is `<volume>: the
 image is in use by a loop device`, then `writing the changes failed; run fsck
 again`, and the exit status is 8.
+
+After a failed flush, the program tells the system to forget the pages that it
+keeps in memory, so that the next run reads what the disk has.
 
 A journal that could not be replayed counts as an error that is left, unless
 the journal is clean after the repair.
@@ -944,11 +1128,16 @@ could not be finished, for example because the target is full.
 ## Volumes of Tru64 UNIX
 
 `fsck_advfs` checks (`-n`) and copies out (`-S`) domains that Tru64 UNIX made,
-of the on-disk versions 2, 3 and 4:
+of the on-disk versions 2, 3 and 4.  With `-p` and `-y` it can also
+[write the log](#writing-the-log--p-and--y) of a domain of version 3 or 4 that
+has one volume and no clones.  It does not repair damage yet.
+
+**Make a copy of each volume before you use `-p` or `-y`.**
 
 ```
 $ fsck_advfs -n vol1.img vol2.img
 $ fsck_advfs -S saved vol1.img vol2.img
+$ fsck_advfs -p copy.img
 ```
 
 Support is limited to what was tested.  See
@@ -956,7 +1145,6 @@ Support is limited to what was tested.  See
 Tru64 system was available.  Do not rely on the copy as the only one: keep the
 volumes.
 
-`-p` and `-y` refuse such volumes and exit with 8.
 [`advfs-migrate`](advfs-migrate.md) reads them too, and
 [`advfsdb`](advfsdb.md#volumes-made-by-tru64-unix) shows what is on them.  It
 refuses `--rw` and some of its commands.
@@ -965,7 +1153,7 @@ refuses its other commands.  The other tools that open volumes refuse them, each
 with its own exit status:
 
 ```
-x.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can read it.  Nothing was changed
+x.img: a volume made by Tru64 UNIX; only "fsck_advfs", which checks it and saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can use it.  Nothing was changed
 ```
 
 Neither `-n` nor `-S` writes to the volumes.  Give all volumes of the domain.
@@ -1031,7 +1219,7 @@ The domain was not unmounted.  The last changes of 1 pages are taken from the lo
 [LEAK] Fileset "dirty": user 8 has 1 files with 16 blocks, but the quota file says 0 with 0.
 [LEAK] Fileset "dirty": user 9 has 1 files with 12304 blocks, but the quota file says 0 with 0.
 [LEAK] Fileset "dirty": user 100 has 1 files with 16 blocks, but the quota file says 3 with 34.
-1 filesets, 15 files, 41 of 84 mcells in use
+1 filesets, 15 files, 20 of 56 mcells in use
 CLEAN: 5 leaks
 ```
 
@@ -1042,10 +1230,13 @@ These volumes were made by the generator in
 
 `[ERR]` is damage.  `[LEAK]` is lost space, or work that Tru64 finishes or
 repairs itself, for example files that it was deleting, or quota values after a
-crash, which `quotacheck` repairs.  `fsck_advfs` repairs neither of the two
-here.
+crash, which `quotacheck` repairs.  `fsck_advfs` does not repair either of
+them yet.  Leaks stay also when `-p` or `-y` write the log.
 
 #### Exit status of the check
+
+This table is for `-n`.  For `-p` and `-y` see
+[Exit status of -p and -y](#exit-status-of--p-and--y).
 
 | Code | Last line | Meaning |
 |------|-----------|---------|
@@ -1071,9 +1262,13 @@ The log, the volumes and the filesets:
 
 | Message | Meaning |
 |---------|---------|
-| `The domain was not unmounted.  The last changes of <n> pages are taken from the log.`, `The last changes of <n> pages are taken from the log.` | Note.  The log was applied in memory. |
+| `The domain was not unmounted.  The last changes of <n> pages are taken from the log.`, `The last changes of <n> pages are taken from the log.` | Note.  The log was applied in memory.  `-p` and `-y` can [write it](#writing-the-log--p-and--y). |
 | `<n> changes were not finished, and are left out as far as possible. ...` | Note.  Files that were changed last can be missing or incomplete. |
 | `The last write to the log is not complete, and is left out. ...` | Note.  Normal after a crash. |
+| `The last write to the log is not complete: <n> pages at the end of the log are left out. ...` | Note.  Up to 32 pages are normal after a crash.  With more, the last changes can be missing, and [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
+| `<n> pages on the disk already have changes that are left out.  So the log was damaged after they were written, or in rare cases a power cut has left that.  ...` | Note.  [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
+| `<n> pages on the disk look as if they already have changes that are left out.  ...` | Note.  A crash can leave that, and [`-p` writes the log](#what--p-does-not-do-but--y-does). |
+| `It is not known whether pages on the disk already have changes that are left out.  ...` | Note.  [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
 | `The end of the log is left out, ...`, `The log cannot be used: <why>. ...`, `The log has no record, and ...`, `The domain was unmounted, but it is not sure where its log ends. ...` | The log is damaged.  Not all of it, or none of it, was applied. |
 | `Volume <v>: <n> pages of the log have the id of another domain, ...` | These pages belong to another domain, or the id is damaged. |
 | `<volume>: the start of the metadata is damaged; taking it for volume <v>.` | The number of the volume was guessed. |
@@ -1118,7 +1313,7 @@ Files, their maps and the tag directories:
 | `<file>: its first mcell lacks a record that each file has.`, `<file> has no attributes of a bitfile.` | A record is missing. |
 | `<file> has pages of <n> blocks, ...`, `<file> has the state <n>, ...` | The attributes are wrong. |
 | `<file>: a map consists of <n> mcells, but it says <m>.`, `<file> <why>.` | The extent map is damaged, for example `has lost a part of its map`. |
-| `<tags> has no page that can be used.`, `<tags>: page <p> cannot be read.`, `... page <p> says that it is page <q>.`, `... <n> pages are in use, but it says <m>.`, `... page <p> has <n> tags in use and <m> used up, but says ...` | A tag directory is damaged.  `<tags>` is `Fileset "<name>": the tag directory`, or `Volume <v>: the directory of the filesets`. |
+| `<tags> has no page that can be used.`, `<tags>: page <p> cannot be read.`, `... page <p> says that it is page <q>.`, `... <n> pages are in use, but it says <m>.`, `... page <p> has <n> tags in use and <m> used up, but says ...` | A tag directory is damaged.  `<tags>` is `Fileset "<name>": the tag directory`, or `Volume <v>: the directory of the filesets`.  The tag of a file in the list of deleted files counts as in use, as Tru64 counts it so until the file is gone. |
 | `<tags>: the list of free tags of page <p> goes to ...`, `<tags>: the list of pages with free tags goes to page <p>, which ...` | A list of free tags is wrong. |
 | `<tags>: <n> free tags of page <p> are not in its list.`, `<tags>: <n> pages with free tags are not in the list of these.` | Leak. |
 
@@ -1151,9 +1346,233 @@ Frags and quotas (each line begins with `Fileset "<name>":`):
 | `the quota file of the users, tag <n>, does not exist.` (or `groups`) | A quota file is lost. |
 | `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right. |
 
-#### A damaged volume
+### Writing the log: -p and -y
 
-No option of `fsck_advfs` repairs a volume of Tru64.
+Tru64 writes changes of metadata to its log first.  After a crash, some of them
+are only there.  `-p` and `-y` write them to their places on the volume.  This
+is the only thing that they write.
+
+**Make a copy of each volume first.**  For an image:
+
+```
+$ cp --sparse=always volume.img copy.img
+```
+
+For a device, use `dd` to make an image of it.
+
+One more reason for the copy is a limit of the format: records of the Tru64 log
+have no checksum.  A damaged bit inside the changes themselves is not found, and
+the wrong bytes go to the volume.  Damage in the last record is not found either,
+as it looks like a crash.
+
+A volume that was not unmounted, here a copy of the generated image
+`v4-dirtylog.img`:
+
+```
+$ fsck_advfs -p v4-dirtylog.img
+The domain was not unmounted.  The last changes of 1 pages are taken from the log.
+[LEAK] Fileset "dirty": user 3 has 0 files with 0 blocks, but the quota file says 1 with 12304.
+[LEAK] Fileset "dirty": user 7 has 1 files with 2 blocks, but the quota file says 0 with 0.
+[LEAK] Fileset "dirty": user 8 has 1 files with 16 blocks, but the quota file says 0 with 0.
+[LEAK] Fileset "dirty": user 9 has 1 files with 12304 blocks, but the quota file says 0 with 0.
+[LEAK] Fileset "dirty": user 100 has 1 files with 16 blocks, but the quota file says 3 with 34.
+The log is written to the volume now.  You should have a copy of the volume.
+1 filesets, 15 files, 20 of 56 mcells in use
+CLEAN: the log was replayed, 5 leaks
+```
+
+#### What happens
+
+1. The log is applied in memory, and the whole result is checked, as with `-n`.
+2. If the check finds no error and nothing else
+   [speaks against it](#when-nothing-is-written), the changed pages are written.
+3. The log gets a new, empty record right behind its end, so that the old ones
+   are not replayed again.
+4. The volume is marked as unmounted.
+5. The volume is checked once more.  The last lines are about what is on it now.
+
+If the run is stopped, or the power fails, run `fsck_advfs` again with the same
+option.  It does the same again.
+
+#### A volume that needs nothing
+
+A clean volume is not changed:
+
+```
+$ fsck_advfs -p v4-basic.img
+1 filesets, 15 files, 20 of 56 mcells in use
+CLEAN
+```
+
+This is so if the domain was unmounted and the disk has all that the log has.
+It also holds for version 2, clones and several volumes.  A volume of version 4
+can have changes in its log after a clean unmount.  Then they are written, as
+after a crash.
+
+`-p` and `-y` need write access to the volume, also if there is nothing to
+write.  A second run after a repair finds nothing to write.
+
+#### What -p does not do, but -y does
+
+The end of the log can be incomplete, because the last write to it did not
+finish.  These pages are left out.  Up to 32 of them are normal after a crash,
+and `-p` writes the log.  Two or more pages in a row can be missing at the end.
+That is a normal crash too.  With more than 32, the last changes can be missing.
+`-p` then writes nothing and `-y` writes the log.  What was in those pages is
+lost.
+
+The disk can also have changes that are left out behind the end.  A page gets to
+its place only after its changes are in the log.  So this can mean that the log
+was damaged after they were written.  But a crash can also leave pages that only
+look so.  The last change can put back what was there before, as when a file is
+made and removed.  If nothing of that was on the disk, a page can look newer.  A
+power cut should not be refused.  So `-p` refuses because of such pages only if
+one of these holds:
+
+- A record that starts behind the first missing page of the log is on the disk
+  in full, and no page lacks what one of these later records changed.
+- At least 8 complete left-out records are on the disk, and at least four times
+  as many as are missing there.
+
+For the second rule, the records count like this:
+
+- A record counts only if all of it can be read.
+- It is missing if any of its bytes is not on the disk, unless a later record
+  that can be read explains this.
+- It is on the disk if it is not missing, and on at least one of its pages more
+  than half of the bytes that differ are on the disk and would be lost.
+- Other records count as neither, and so do records that the replay leaves
+  alone.
+
+So even 24 left-out records do not always lead to a refusal.  In a test of a
+reviewer, `-p` still wrote the log in 20 of 24 such runs.
+
+If one of the two rules holds, `-p` writes nothing.
+`-y` writes the log, and these pages go back to older contents.  It says so
+before it writes:
+
+```
+<n> pages on the disk already have changes that are left out.  So the log was damaged after they were written, or in rare cases a power cut has left that.  With the log they go back to older contents.
+```
+
+In the other cases where pages look newer, `-p` writes the log and exits as
+usual.  Before it writes, it says:
+
+```
+<n> pages on the disk look as if they already have changes that are left out.  A crash can leave that.  But if the log was damaged, these pages go back to older contents.
+```
+
+`-n` and `-y` say this too.  If you see it, run `-n` first.  If there was no
+crash, keep a copy of the volume before `-p` or `-y`.  The files that `-S` saves
+are made with the log, so they can have the older contents as well.
+
+Sometimes the program cannot find out whether the disk has such changes,
+because of a read error or because the log is made so that the search would take
+too long.  Then `-p` writes nothing either, and `-y` says before it writes:
+
+```
+It is not known whether pages on the disk already have changes that are left out.  With the log these would go back to older contents.
+```
+
+The program sees all this from the contents of the pages, as metadata pages have
+no log position on disk.  This is a limit that stays.
+
+In rare cases `-p` refuses an ordinary power cut of Tru64 UNIX that had several
+log pages on their way.  It happens like this: a change is in the log but not
+yet in its place, the next log page is lost, and the page behind it reached the
+disk and holds only records that put those bytes back.  Nothing is written then,
+and `-y` replays the log.
+
+To keep such refusals rare, some damage is not refused either:
+
+- damage in the newest page of the log, if it has few changes,
+- damage when only some of the changed pages were on the disk.
+
+If pages look newer then, the message above tells it.  Some damage gets no
+warning at all:
+
+- The changes behind the damage were not on the disk yet, and the damage is in
+  the last 32 pages of the log.  These changes are dropped, and the messages and
+  the exit status are as after a crash, because this looks exactly like a crash.
+  HP's recovery does the same.
+- In rare cases damage hides too much of a change that is on the disk.  Then the
+  log is replayed without a warning.
+
+A page of the log of which only some blocks were written can be anywhere among
+the left-out pages behind the end, as several pages can be on their way at once.
+It is taken for a crash if the other blocks can be from the round before, and all
+is within a few writes.  Damage in front of the end, or a page with something
+else, is still damage, and nothing is written.  Such a page can also have parts
+of two records of a recovery: Tru64 UNIX was stopped while it wrote its record
+there, and `fsck_advfs -p` was stopped while it wrote its own.
+
+A crash can also leave only the first page of a record that has several, where
+the recovery starts.  Then nothing is replayed.  `-p` and `-y` write the new
+record and mark the volume as unmounted.
+
+#### When nothing is written
+
+The message ends with `: nothing was written.`  The last line is then
+`NOT CLEAN: the log has to be replayed`.  With errors or read errors it says
+that instead.
+
+| Message begins with | Why | What to do |
+|---------------------|-----|------------|
+| `A volume made by Tru64 UNIX with errors cannot be repaired yet` | The check found errors, also after the log was applied in memory. | See [A damaged volume](#a-damaged-volume). |
+| `Volumes older than version 3 are only checked` | A volume of the domain has version 2 or older. | Save the files with `-S`, or move them with [`advfs-migrate`](advfs-migrate.md). |
+| `Domains with more than one volume are only checked` | Writing them is not built yet. | The same. |
+| `Domains with clones are only checked` | Writing them is not built yet. | The same. |
+| `Only Tru64 UNIX can take back the changes that were not finished` | The log has changes that were started and not completed. | Mount the volume on a Tru64 system, which finishes the recovery.  Without one, save the files with `-S`. |
+| `The last changes can be missing, so this needs -y` | More than 32 pages at the end of the log are left out.  Only with `-p`. | Make a copy, then use `-y`.  Or save the files with `-S` first. |
+| `The log seems to be older than the disk, but a power cut can look like this too, so this needs -y to replay the log` | The disk has changes that are left out behind the end of the log, and this is [taken for damage](#what--p-does-not-do-but--y-does).  In rare cases it is a power cut of Tru64 UNIX with several log pages on their way.  Nothing is written.  Only with `-p`. | Save the files with `-S` first.  Make a copy, then use `-y`. |
+| `The log can be older than the disk, so this needs -y` | It is not known whether the disk has such changes.  Only with `-p`. | The same. |
+| `Not everything could be read` | There are read errors.  The exit status is 8. | Copy the device to an image and work on the image. |
+
+For example, a copy of the generated image `v4-clone.img` whose volume was
+marked as mounted:
+
+```
+$ fsck_advfs -p v4-clone.img
+The domain was not unmounted.  The last changes of 0 pages are taken from the log.
+Domains with clones are only checked: nothing was written.
+2 filesets, 62 files, 72 of 3640 mcells in use
+NOT CLEAN: the log has to be replayed
+```
+
+If a volume of the domain is missing, the last line is
+`INCOMPLETE: give all volumes of the domain, and no others`, and nothing is
+written.
+
+#### Other messages
+
+| Message | Meaning and what to do |
+|---------|------------------------|
+| `The log is written to the volume now.  You should have a copy of the volume.` | Writing starts.  A signal (hang-up, interrupt or terminate) waits until it is done. |
+| `[ERR]  writing the changes failed; run fsck again` | A write or a flush failed.  Check the device, copy it if it may be failing, and run the same command again.  The next run writes all pages from the log again, also those that read the same.  After a failed flush, the program first tells the system to forget the pages that it keeps in memory, so that the next run reads what the disk has.  The exit status is 8.  No `CLEAN` or `NOT CLEAN` line follows. |
+| `[ERR]  not enough memory: nothing was written` | Run it again with more free memory.  The exit status is 8. |
+| `[ERR]  the log cannot be written to this volume: nothing was written` | The program cannot write this log safely.  One reason is a full log: the place for the new record is still needed by the recovery.  Save the files with `-S`.  The exit status is 8. |
+| `<volume>: it is in use by a loop device` | The image was given to a loop device while `fsck_advfs` ran.  Nothing was written.  Detach it and run again.  The exit status is 8. |
+
+A volume that cannot be opened for writing is refused before the check, for
+example with `<volume>: Permission denied`,
+`<volume>: the device is mounted or in use` or
+`<volume>: another program is changing it`.  The exit status is 8.
+
+#### Exit status of -p and -y
+
+| Code | Last line | Meaning |
+|------|-----------|---------|
+| 0 | `CLEAN` or `CLEAN: <n> leaks` | Nothing had to be written. |
+| 0 | `CLEAN: the log was replayed` or `CLEAN: the log was replayed, <n> leaks` | The log was written.  The status is 0, not 1. |
+| 4 | `NOT CLEAN: the log has to be replayed` | `fsck_advfs` refuses.  Nothing was written. |
+| 4 | `NOT CLEAN: <e> errors, <l> leaks` | There are errors.  Nothing was written. |
+| 4 | `NOT CLEAN: <n> leaks` or `NOT CLEAN: the log was replayed, <n> leaks` | `--strict` was given and there are leaks.  In the second case the log was written. |
+| 8 | | A read or write error, a missing volume, a volume that cannot be opened, or not enough memory. |
+
+### A damaged volume
+
+`-p` and `-y` do not repair damage on a volume of Tru64 yet.  See
+[the plan](../40_design/tru64_repair_plan.md).
 
 1. Make a copy of each volume, and work on the copies.
 2. Save the files with `-S`, see below, or move them to a new volume with
@@ -1243,7 +1662,7 @@ Messages for these volumes include:
 | `Volume <n>: the storage bitmap cannot be read, ...` | The maps cannot be compared with it. |
 | `Fileset "<name>": the frag file has blocks of other files: ...` | Small files and the ends of others can have wrong contents. |
 
-Each of these counts as a problem.  Three more messages tell what was done
+Each of these counts as a problem.  Six more messages tell what was done
 with the log.  They are not problems:
 
 | Message | Meaning |
@@ -1252,6 +1671,9 @@ with the log.  They are not problems:
 | `The domain was not unmounted.  The last changes of <n> pages are taken from the log.` | As above, after a crash.  `<n>` can be 0. |
 | `The last write to the log is not complete, and is left out.  After a crash that is normal.` | The system stopped while it wrote to the log. |
 | `The last write to the log is not complete: <n> pages at the end of the log are left out.  ...` | Note.  The same, but newer pages are there behind one that is missing.  Up to 32 pages it goes on with `After a crash that is normal.`  That is the largest write of the driver of this project.  With more it says that the last changes can be missing: an old page in the middle of the log can be damage, too. |
+| `<n> pages on the disk already have changes that are left out.  So the log was damaged after they were written, or in rare cases a power cut has left that.  With the log they go back to older contents.` | The copy has the older contents of these pages. |
+| `<n> pages on the disk look as if they already have changes that are left out.  A crash can leave that.  But if the log was damaged, these pages go back to older contents.` | A crash can leave that.  If the log was damaged, the copy has the older contents of these pages. |
+| `It is not known whether pages on the disk already have changes that are left out.  With the log these would go back to older contents.` | The copy can have older contents of some pages. |
 
 If no
 fileset is found, `-S` says `there is no fileset in the domain` and exits with
@@ -1405,13 +1827,14 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 | Code | Meaning |
 |------|---------|
 | 0 | Clean.  Also: only leaks, without `--strict`. |
-| 1 | Errors or leaks were repaired. |
+| 1 | Errors or leaks were repaired.  Not used for volumes of Tru64 UNIX. |
 | 4 | Errors are left.  With `--strict`, also: leaks are left. |
 | 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, a volume of the domain is missing, the superblock of a volume is destroyed, or not enough memory. |
 | 16 | Wrong usage. |
 
 `-p` or `-y` exit with 0 if the journal replay was all there was to do, even
-though the volume was written.
+though the volume was written.  For volumes of Tru64 UNIX see
+[Exit status of -p and -y](#exit-status-of--p-and--y).
 
 With `-S`, the codes are:
 
