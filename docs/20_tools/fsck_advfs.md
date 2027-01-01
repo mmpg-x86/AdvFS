@@ -722,6 +722,11 @@ mode, times, extended attributes and ACLs.  Only these are freed:
 - a directory without any page,
 - with `-y`, an empty file whose type was wrong.
 
+A symbolic link whose map is damaged only looks as if it had no target, and a
+directory can have no pages because of its damaged map.  These get a name in
+`lost+found` too, and `-p` then exits with 4.  `-y` then frees such a link, with
+`symlink <n> has lost its target`.
+
 A file whose mode has no valid type is an error that needs `-y`.  `-p` then
 writes no repair, and does not remove the file even if it has no name.  `-y`
 takes it for a file or a directory, going by its content.  If it has no name,

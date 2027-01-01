@@ -549,6 +549,20 @@ cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_file_t *f)
 	cut_add(ck, &c);
 }
 
+/* Whether the map of a file is damaged, or was so before its repair */
+static bool
+map_hurt(const struct ck *ck, uint32_t num)
+{
+	const struct tagst *t = &ck->tag[num];
+	uint32_t i;
+
+	for (i = 0; i < ck->ncut; i++) {
+		if (ck->cut[i].num == num && ck->cut[i].seq == t->seq)
+			return true;
+	}
+	return t->broken;
+}
+
 #define NO_END	UINT64_MAX
 
 /* Pages of a file for one message, joined with those of the next cut */
@@ -6386,7 +6400,8 @@ check_tree(struct ck *ck)
 			continue;
 		/*
 		 * A symlink gets its target before its name, so without a name
-		 * it is only one that was never finished.
+		 * it is only one that was never finished, unless its map is
+		 * damaged.
 		 */
 		if (t->no_target && t->names > 0) {
 			if (prob(ck, RISK, "symlink %u has lost its target",
@@ -6437,9 +6452,11 @@ check_tree(struct ck *ck)
 			continue;
 		}
 		/* What was never finished counts as deleted: a file gets its
-		 * links together with its name */
-		if (!t->guess && (t->state == T_DIR ? t->npages == 0 &&
-		    t->children == 0 : t->junk || t->no_target)) {
+		 * links together with its name.  If its map is damaged, it was
+		 * finished, and only looks empty. */
+		if (!t->guess && !map_hurt(ck, num) && (t->state == T_DIR ?
+		    t->npages == 0 && t->children == 0 :
+		    t->junk || t->no_target)) {
 			if (prob(ck, LEAK, "%s %u has no name and is empty",
 			    t->state == T_DIR ? "directory" : "file", num))
 				done(ck, tag_free(ck, num), "freeing the tag");
