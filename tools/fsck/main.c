@@ -3,12 +3,14 @@
 /*
  * fsck_advfs -- check and repair an AdvFS domain
  *
- * Usage: fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...
+ * Usage: fsck_advfs [-n | -p | -y [--drop-parts]] [-v] [--strict] volume ...
  *        fsck_advfs -S directory volume ...
  *
  * Without an option, or with -n, nothing is written.  -p makes the repairs
  * that cannot lose anything and stops if there is more to do; -y (--repair)
- * makes all repairs.  -S copies all files that can be read to a directory.
+ * makes all repairs.  What is left of a file that has a name but not its start
+ * is kept, and only freed with --drop-parts.  -S copies all files that can be
+ * read to a directory.
  *
  * A journal that needs replay is replayed first, in memory if nothing may be
  * written.  Repairs are tried in memory too, and go to the disk only when a
@@ -47,11 +49,14 @@ static int
 usage(void)
 {
 	fprintf(stderr,
-	    "usage: fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...\n"
+	    "usage: fsck_advfs [-n | -p | -y [--drop-parts]] [-v] [--strict] "
+	    "volume ...\n"
 	    "       fsck_advfs -S directory volume ...\n"
 	    "  -n        check only (default)\n"
 	    "  -p, -a    make the repairs that cannot lose anything\n"
 	    "  -y        make all repairs (also --repair)\n"
+	    "  --drop-parts\n"
+	    "            with -y: free what is left of files without a start\n"
 	    "  -v        print every message\n"
 	    "  --strict  space or files without owner count as errors\n"
 	    "  -S dir    copy all files that can be read to dir\n");
@@ -303,14 +308,46 @@ summary(const advfs_check_res_t *r)
 	    (unsigned long long)r->nused, (unsigned long long)r->ntotal);
 }
 
+/*
+ * What --drop-parts has to do after a check that says nothing and keeps nothing
+ * in memory: go on, leave it because something else needs a repair, or not
+ * free anything because the next check will say what stops it.
+ */
+enum drop { D_GO, D_LEFT, D_STOP, D_FAIL };
+
+static enum drop
+drop_first(advfs_dom_t *dom, const advfs_check_opt_t *opt)
+{
+	advfs_check_opt_t quiet = *opt;
+	advfs_check_res_t r;
+	bool changed;
+
+	quiet.out = fopen("/dev/null", "w");
+	if (quiet.out == NULL) {
+		printf("[ERR]  /dev/null cannot be opened, nothing was "
+		    "repaired\n");
+		return D_FAIL;
+	}
+	advfs_check(dom, &quiet, &r);
+	fclose(quiet.out);
+	changed = r.nfixed > 0 || dom->nchanged > 0;
+	advfs_dom_discard(dom);
+	(void)advfs_dom_identify(dom);	/* as it was when it was opened */
+	advfs_dom_load(dom);
+	if (r.fatal || r.missing_vol || r.nio > 0 || r.unstable || r.nomem)
+		return D_STOP;
+	return changed ? D_LEFT : D_GO;
+}
+
 static int
-run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
+run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict, bool drop)
 {
 	advfs_check_opt_t opt = { stdout, mode != M_CHECK, mode == M_ALL,
-	    verbose, false, NULL, NULL };
+	    verbose, false, NULL, NULL, false };
 	advfs_check_res_t r;
 	uint32_t jerr = 0, junk;
 	bool replayed, changed, dirty;
+	enum drop first = D_STOP;
 	int ret;
 
 	ret = replay(dom, mode, &jerr, &junk, &replayed, stdout);
@@ -322,6 +359,19 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 
 	/* Without a usable one -y goes on, as nobody can replay it */
 	opt.no_journal = mode == M_ALL && jerr > 0;
+	if (drop)
+		first = dirty || junk > 0 || jerr > 0 ? D_LEFT :
+		    drop_first(dom, &opt);
+	if (first == D_FAIL)
+		return EX_OPER;
+	if (first == D_LEFT) {
+		printf("NOT CLEAN: something else needs a repair first, so "
+		    "nothing was written.  Run fsck_advfs -y without "
+		    "--drop-parts, and read what it says about parts of "
+		    "files: that is what --drop-parts frees.\n");
+		return EX_LEFT;
+	}
+	opt.drop_parts = first == D_GO;
 	advfs_check(dom, &opt, &r);
 	summary(&r);
 	/* Also those that did not stop the check */
@@ -419,6 +469,15 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 		    "which, so nothing is freed that could belong to a file.  "
 		    "Delete no file yet: \"An mcell that fits nowhere\" in "
 		    "fsck_advfs.md tells how to go on.\n", r.nowhere);
+	if (r.nstart == 1)
+		printf("File %u has a name, but its start is lost.", r.part);
+	else if (r.nstart > 1)
+		printf("%u files have a name, but their start is lost.",
+		    r.nstart);
+	if (r.nstart > 0)
+		printf("  The rest is kept, as it can be the only copy.  \"A "
+		    "file without its start\" in fsck_advfs.md tells how to "
+		    "save it and how to go on.\n");
 	if (r.nleft > 0 || (strict && r.nleak_left > 0)) {
 		printf("NOT CLEAN: %u errors and %u leaks are left\n", r.nleft,
 		    r.nleak_left);
@@ -512,7 +571,7 @@ main(int argc, char *argv[])
 {
 	enum mode mode = M_CHECK;
 	const char *salvage = NULL;
-	bool verbose = false, strict = false, ok = true;
+	bool verbose = false, strict = false, drop = false, ok = true;
 	const advfs_volume_t *v;
 	advfs_dom_t dom;
 	int i, ret, nmode = 0;
@@ -528,6 +587,8 @@ main(int argc, char *argv[])
 			ok = letter('y', &mode, &nmode, &verbose);
 		} else if (strcmp(a, "--strict") == 0) {
 			strict = true;
+		} else if (strcmp(a, "--drop-parts") == 0) {
+			drop = true;
 		} else if (strcmp(a, "-S") == 0) {
 			if (++i >= argc)
 				return usage();
@@ -539,7 +600,8 @@ main(int argc, char *argv[])
 		if (!ok)
 			return usage();
 	}
-	if (i >= argc || (salvage != NULL && mode != M_CHECK))
+	if (i >= argc || (salvage != NULL && mode != M_CHECK) ||
+	    (drop && mode != M_ALL))
 		return usage();
 
 	if (!advfs_io_posix_std())
@@ -569,7 +631,7 @@ main(int argc, char *argv[])
 	} else if (dom.tru64) {
 		ret = run_tru64(&dom, verbose, strict);
 	} else {
-		ret = run(&dom, mode, verbose, strict);
+		ret = run(&dom, mode, verbose, strict, drop);
 	}
 	advfs_dom_close(&dom);
 	return ret;

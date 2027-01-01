@@ -607,7 +607,7 @@ static int
 cmd_verify(struct db *db)
 {
 	advfs_check_opt_t opt = { stdout, false, false, false, false,
-	    NULL, NULL };
+	    NULL, NULL, false };
 	advfs_check_res_t r;
 	advfs_replay_t rr;
 	advfs_tdir_pg_t td;

@@ -477,7 +477,7 @@ repair(advfs_dom_t *dom, FILE *out, advfs_check_res_t *res, bool fix,
     uint32_t *lost, uint32_t *gone, uint32_t *less)
 {
 	advfs_check_opt_t opt = { out, fix, false, true, true, NULL,
-	    NULL };
+	    NULL, false };
 	advfs_replay_t rr;
 	advfs_jrnl_t j;
 	bool junk, unstable = false;
@@ -565,7 +565,7 @@ try_ref(advfs_dom_t *dom, FILE *out, uint32_t num, bool attr, const char *what,
     uint32_t *silent, uint32_t *lost, uint32_t *given)
 {
 	advfs_check_opt_t opt = { out, true, false, true, true, NULL,
-	    NULL };
+	    NULL, false };
 	advfs_check_res_t res;
 	uint32_t tag;
 	bool told;
@@ -717,7 +717,7 @@ int
 main(int argc, char *argv[])
 {
 	uint32_t seed, i, runs, fatal = 0, left = 0, good = 0, bad = 0, r2 = 0;
-	uint32_t lost, less = 0, gone = 0, ngone = 0, n, tag;
+	uint32_t lost, less = 0, gone = 0, ngone = 0, n, tag, parts = 0;
 	int rc;
 	bool refs;
 	enum jstate st;
@@ -821,6 +821,8 @@ main(int argc, char *argv[])
 			printf("seed %u: the domain cannot be mounted after "
 			    "the repair\n", seed);
 			bad++;
+		} else if (a.nleft > 0 && a.nleft == a.nparts) {
+			parts++;
 		} else if (a.nleft > 0) {
 			left++;
 		} else {
@@ -833,6 +835,8 @@ main(int argc, char *argv[])
 	printf("%u runs: %u repaired (%u in more than one round), %u with "
 	    "errors left, %u beyond repair, %u FAILED\n", runs, good, r2,
 	    left, fatal, bad);
+	printf("%u runs left only parts of files that have a name, but no "
+	    "start\n", parts);
 	printf("%u files with undamaged mcells were lost by all repairs\n",
 	    gone);
 	printf("%u files had a damaged extent map that makes sense, and lost "
@@ -840,11 +844,14 @@ main(int argc, char *argv[])
 	advfs_dom_close(&dom);
 	free(meta);
 	free(files);
-	if (good + left == 0)
+	if (good + left + parts == 0)
 		printf("No run was checked again.\n");
+	/* In a domain of two volumes, the first mcell of a file is often in
+	 * another page than the others */
 	if (limit("have errors left", left, runs, 10) |
+	    limit("left only parts of files", parts, runs, argc > 4 ? 25 : 8) |
 	    limit("are beyond repair", fatal, runs, 8) |
 	    limit("lost undamaged files", ngone, runs, 1))
 		bad++;
-	return bad > 0 || good + left == 0;
+	return bad > 0 || good + left + parts == 0;
 }
