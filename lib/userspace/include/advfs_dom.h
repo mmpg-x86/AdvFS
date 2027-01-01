@@ -204,9 +204,6 @@ int  advfs_dom_identify(advfs_dom_t *dom);
 void advfs_dom_close(advfs_dom_t *dom);
 advfs_volume_t *advfs_dom_vol(const advfs_dom_t *dom, uint32_t vd);
 
-/* Whether a commit would write this block */
-bool advfs_vol_changed(const advfs_volume_t *v, uint32_t blk);
-
 /* How many pages of its storage bitmap the volume can need at most.  The map can
  * have more if its length is damaged, and these are not the bitmap. */
 uint32_t advfs_vol_sbm_most(const advfs_volume_t *v);

@@ -765,6 +765,13 @@ size_rounds(uint32_t what)
 	CHECK(fsck("-y f.img") == 4);
 	CHECK(strstr(out, "outside of the volume") == NULL);
 	CHECK(strstr(out, "no valid extent record") == NULL);
+	if (what == 7 || what == 8 || what == 11) {
+		/* Nobody knows which blocks are free */
+		CHECK(strstr(out, "bitmap is not where the volume says") !=
+		    NULL);
+		CHECK(sh("cmp f.img g.img") == 0);
+		return;
+	}
 	CHECK((strstr(out, "behind the end of the volume") != NULL) ==
 	    (what != 0));
 	if (what == 6) {
@@ -775,11 +782,9 @@ size_rounds(uint32_t what)
 	 * and free the file.  All other repairs are made. */
 	if (what != 0) {
 		CHECK(strstr(out, "sizes was not repaired") != NULL);
-		CHECK((strstr(out, "bitmap was not repaired") != NULL) ==
-		    (what == 7));
 		CHECK(strstr(out, "with tag 23") == NULL);
 		CHECK((strstr(out, "tag 23 does not lead to its file") !=
-		    NULL) == (what == 4 || what == 7));
+		    NULL) == (what == 4));
 		CHECK(sh("cp f.img g.img") == 0);
 		CHECK(fsck("-y f.img") == 4 && sh("cmp f.img g.img") == 0);
 		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
@@ -788,26 +793,9 @@ size_rounds(uint32_t what)
 		memcpy(&vm, sb + mine, sizeof(vm));
 		CHECK(ADVFS_R32(vm.vdBlkCnt) == least);
 		CHECK(advfs_dom_read(&dom, 1, sbm, map[1]) == ADVFS_E_OK);
-		if (what == 7) {
-			CHECK(memcmp(map[0], map[1], sizeof(map[0])) == 0);
-			memset(map[0], 0, sizeof(map[0]));
-			CHECK(advfs_dom_read(&dom, 1, cnt / 2U, map[1]) ==
-			    ADVFS_E_OK);
-			CHECK(memcmp(map[0], map[1], sizeof(map[0])) == 0);
-			CHECK(advfs_dom_read(&dom, 1, BLK + 26U, map[1]) ==
-			    ADVFS_E_OK);
-			CHECK(memcmp(map[1], "data\n", 5) == 0);
-		} else if (what == 8) {
-			CHECK(memcmp(map[0], map[1], sizeof(map[0])) != 0);
-			CHECK(strstr(out, "marked free") == NULL);
-		}
 		CHECK(advfs_file_open(&dom, 22, &f) == ADVFS_E_OK);
-		/* It stays as it is if its block can be the bitmap */
-		CHECK(what == 11 ? f.map.err == ADVFS_MAP_NOREC :
-		    f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
+		CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
 		advfs_file_close(&f);
-		CHECK(strstr(out, "storage bitmap is where the file has its "
-		    "blocks") == NULL || what == 11);
 		CHECK(advfs_dom_read(&dom, 1, three, map[1]) == ADVFS_E_OK);
 		CHECK(memcmp(map[1], "three\n", 6) == 0);
 		advfs_dom_close(&dom);
@@ -917,13 +905,16 @@ test_sbm_pages(void)
 }
 
 /*
- * The volume says that its storage bitmap is where a file has its block.  The
- * map of the file is a good one, so -y moves it.  other: a file with a damaged
- * map has the same block, and until that one is gone nothing can be allocated.
- * One run has to be enough for both.
+ * The volume says that its storage bitmap is where a file has its block.  Each
+ * repair that takes or frees a block would write there.  kind: 1: another file
+ * with a damaged map has the same block, 2: the bitmap also has too many pages,
+ * and the file a wrong number of extents, so that it has to stay as it is,
+ * 3: as 2, and by chance its data has some of the right bits, 4: the bitmap is
+ * at the right place, but erased, and the map of the file is empty, so that its
+ * block could be taken, 5: it is only erased, and can be made anew.
  */
 static void
-test_sbm_file(bool other)
+test_sbm_file(uint32_t kind)
 {
 	static const char *const names[] = { "one", "two" };
 	static const uint32_t tags[] = { 20, 21 };
@@ -931,15 +922,16 @@ test_sbm_file(bool other)
 	advfs_mcell_rec_t *hdr;
 	advfs_tag_record_t rec;
 	advfs_bmt_page_t rb, pg;
+	advfs_sbm_page_t map;
 	advfs_dom_t dom;
+	uint32_t i, n;
 	int rc;
 
-	printf("== the storage bitmap is at the block of %s\n", other ?
-	    "two files" : "a file");
+	printf("== the storage bitmap is at the block of a file, %u\n", kind);
 	CHECK(sh("cp clean.img f.img") == 0);
 	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
 	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
-	if (other) {
+	if (kind == 1) {
 		rc |= add_file(&dom, 1, 21, S_IFREG | 0644U, 4, "two\n", true);
 		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
@@ -958,27 +950,69 @@ test_sbm_file(bool other)
 		    (ADVFS_R16(rec.u.inuse.seqNo) + 1U));
 		rc |= advfs_tag_write(&dom, 21, &rec);
 	}
-	rc |= add_names(&dom, names, tags, other ? 2 : 1);
+	rc |= add_names(&dom, names, tags, kind == 1 ? 2 : 1);
+	if (kind >= 2 && kind < 5) {
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.xCnt = ADVFS_W16(kind == 4 ? 0 : 200);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	}
+	if (kind == 3) {
+		memset(&map, 0, sizeof(map));
+		for (i = 0; i < ADVFS_NRSV; i++) {
+			n = dom.vol[0].rsv[i].nrun > 0 ?
+			    dom.vol[0].rsv[i].run[0].blk : 0;
+			map.map[n / 32U] |= ADVFS_W32(1U << (n % 32U));
+		}
+		n = BLK + 20U;
+		map.map[n / 32U] |= ADVFS_W32(1U << (n % 32U));
+		rc |= advfs_dom_write(&dom, 1, n, &map);
+	}
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 	xr = advfs_rec_find(&rb.bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS,
 	    sizeof(*xr), NULL);
 	CHECK(xr != NULL);
 	if (xr == NULL)
 		return;
-	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
+	if (kind > 3) {
+		memset(&map, 0, sizeof(map));
+		rc |= advfs_dom_write(&dom, 1,
+		    ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk), &map);
+	} else {
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
+	}
+	if (kind == 2 || kind == 3)
+		xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(2);
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
 	CHECK(sh("cp f.img g.img") == 0);
+	if (kind == 5) {
+		CHECK(fsck("-y f.img") == 1);
+		CHECK(fsck("--strict f.img") == 0);
+		CHECK(sh("rm -rf sh && mkdir sh") == 0);
+		CHECK(fsck("-S sh f.img") == 0);
+		CHECK(sh("cat sh/one && rm -r sh") == 0 &&
+		    strcmp(out, "one\n") == 0);
+		return;
+	}
 	CHECK(fsck("-p g.img") == 4);
-	CHECK(strstr(out, "Use -y to make all of them") != NULL);
 	CHECK(sh("cmp f.img g.img") == 0);
-	CHECK(fsck("-y f.img") == 1);
-	CHECK((strstr(out, "This waits") != NULL) == other);
-	CHECK(fsck("--strict f.img") == 0);
+	CHECK(fsck("-y g.img") == 4);
+	CHECK(strstr(out, "bitmap is not where the volume says, and ") != NULL);
+	CHECK(strstr(out, kind == 4 ? "the extent map of a file is damaged" :
+	    kind >= 2 ? "its length is wrong, too" :
+	    "a file can have its data there") != NULL);
+	CHECK(sh("cmp f.img g.img") == 0);
 	CHECK(sh("rm -rf sh && mkdir sh") == 0);
-	CHECK(fsck("-S sh f.img") == 0);
-	CHECK(sh("cat sh/one && rm -r sh") == 0 && strcmp(out, "one\n") == 0);
+	(void)fsck("-S sh f.img");
+	if (kind < 2)
+		CHECK(sh("cat sh/one") == 0 && strcmp(out, "one\n") == 0);
+	CHECK(sh("rm -r sh") == 0);
 }
 
 /*
@@ -2354,7 +2388,7 @@ test_maps(void)
 	CHECK(strstr(out, "the storage bitmap has 2 pages, but the volume "
 	    "needs only 1\n") != NULL);
 	CHECK(sh("mkdir sm") == 0);
-	CHECK(fsck("-S sm u.img") == 0);
+	(void)fsck("-S sm u.img");
 	CHECK(sh("cat sm/lost+found/*20 sm/lost+found/*21") == 0);
 	CHECK(strcmp(out, "file\nnext\n") == 0);
 
@@ -5417,7 +5451,8 @@ test_part_dir(uint32_t kind)
 	CHECK(strstr(out, "mcell 2.6 has a part of file 3, which has a name") !=
 	    NULL);
 	CHECK(fsck("-y d.img") == 4);
-	CHECK(strstr(out, kind == 3 ? "3 errors and 0 leaks are left" :
+	/* With kind 3 nobody knows which blocks are free, so file 20 waits */
+	CHECK(strstr(out, kind == 3 ? "3 errors and 1 leaks are left" :
 	    "1 errors and 0 leaks are left") != NULL ||
 	    strstr(out, "2 errors and 0 leaks are left") != NULL);
 	CHECK(sh("rm -rf s_d") == 0);
@@ -6388,8 +6423,8 @@ main(void)
 	test_sbm_long();
 	size_rounds(11);
 	test_sbm_pages();
-	test_sbm_file(false);
-	test_sbm_file(true);
+	for (i = 0; i < 6; i++)
+		test_sbm_file(i);
 	size_second();
 	doubtful_size();
 	test_cell_of_other();

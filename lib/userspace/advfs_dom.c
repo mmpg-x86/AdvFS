@@ -256,14 +256,6 @@ advfs_dom_write(advfs_dom_t *dom, uint32_t vd, uint32_t blk, const void *buf)
 	return ADVFS_E_OK;
 }
 
-bool
-advfs_vol_changed(const advfs_volume_t *v, uint32_t blk)
-{
-	const struct advfs_ovl *o = ovl_find(v, blk);
-
-	return o != NULL && (o->data != NULL || o->src != blk);
-}
-
 int
 advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst,
     bool disk)
@@ -1435,28 +1427,41 @@ size_score(const advfs_volume_t *v, uint32_t cnt, uint32_t sbm)
 	    (sbm > 0 && (cnt - 1U) / ADVFS_SBM_BITS == sbm - 1U ? 1U : 0U);
 }
 
-/* Whether the storage bitmap is at block blk: it has itself and all the other
- * files of the volume as in use */
+/*
+ * Whether the storage bitmap is at block blk: it has the start of the volume,
+ * itself and the other metadata as in use.  A few bits can be damaged, but the
+ * data of a file has about half of them as free.
+ */
 static bool
 sbm_there(advfs_volume_t *v, const advfs_bmt_page_t *rbmt, uint32_t blk)
 {
 	const advfs_extent_rec_t *xr;
 	advfs_sbm_page_t pg;
-	uint32_t i, b;
+	uint32_t i, k, b, cnt, all = 0, clear = 0;
 
 	if (vol_read(v, blk, &pg) != ADVFS_E_OK)
 		return false;
+	for (b = 0; b <= MSFS_RESERVED_BLKS; b++, all++)
+		clear += ((ADVFS_R32(pg.map[b / 32U]) >> (b % 32U)) & 1U) == 0;
 	for (i = 0; i < ADVFS_NRSV; i++) {
+		/* The others are only used on volume 1 */
+		if (v->vd > 1 && i != ADVFS_RSV_RBMT && i != ADVFS_RSV_SBM &&
+		    i != ADVFS_RSV_BMT)
+			continue;
 		xr = advfs_rec_find(&rbmt->bsMCA[i], ADVFS_BSR_XTNTS,
 		    sizeof(*xr), NULL);
 		if (xr == NULL || ADVFS_R16(xr->firstXtnt.xCnt) < 2U)
 			continue;
 		b = ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk);
-		if (b < ADVFS_SBM_BITS && ((ADVFS_R32(pg.map[b / 32U]) >>
-		    (b % 32U)) & 1U) == 0)
-			return false;
+		/* The length of the bitmap can be the wrong one */
+		cnt = i == ADVFS_RSV_SBM ? 1U :
+		    ADVFS_R32(xr->firstXtnt.bsXA[1].bfPage);
+		for (k = 0; k < cnt && k < 32U && b < ADVFS_SBM_BITS - k;
+		    k++, all++)
+			clear += ((ADVFS_R32(pg.map[(b + k) / 32U]) >>
+			    ((b + k) % 32U)) & 1U) == 0;
 	}
-	return true;
+	return clear <= all / 8U;
 }
 
 bool
