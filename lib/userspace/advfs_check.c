@@ -228,6 +228,9 @@ struct ck {
 					 * freed in any round, and maps that
 					 * were cut in front of the end of the
 					 * file */
+	uint32_t	 ncopied;	/* runs that a file got a copy of, as
+					 * another one had a block of them, in
+					 * any round */
 	uint32_t	 nbehind;	/* files behind the end of the tag
 					 * directory, */
 	uint32_t	 behind;	/* and the tag of one */
@@ -6416,7 +6419,7 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	}
 	/* What was not read of a map would be lost if it was written */
 	if (clash)
-		fix = prob(ck, f->map.err == ADVFS_MAP_OK ? RISK : NOFIX,
+		fix = prob(ck, f->map.err == ADVFS_MAP_OK ? map_sev(ck) : NOFIX,
 		    "tag %u: some of the blocks %u-%u at page %u have another "
 		    "owner", f->tag.num, x.blk, x.blk + x.cnt - 1U, x.page);
 	/* Then two directories can have the same page, and what is right for
@@ -6454,6 +6457,8 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 		done(ck, rc, "separating the blocks");
 		if (rc != ADVFS_E_OK)
 			ck->mixed = true;
+		else
+			ck->ncopied++;
 		/* These are the first ones of the run */
 		if (rc == ADVFS_E_OK && zeros > 0)
 			fprintf(ck->opt->out, "        tag %u: pages %u-%u led "
@@ -8785,13 +8790,14 @@ ck_free(struct ck *ck)
 /*
  * Whether a map that ended too early was given more mcells, and then there were
  * blocks or mcells that nothing used, or a map was cut in front of the end of
- * its file.  So pages can be missing, and what is left over can be them.
+ * its file.  So pages can be missing, and what is left over can be them.  Or two
+ * files had the same block, and then one of them has lost its own.
  */
 static bool
 guess_lost(const struct ck *ck)
 {
-	return ck->guess != 0 && ck->nloose > 0 && !ck->res->fatal &&
-	    !ck->res->unstable && ck->res->nio == 0;
+	return ck->guess != 0 && ck->nloose + ck->ncopied > 0 &&
+	    !ck->res->fatal && !ck->res->unstable && ck->res->nio == 0;
 }
 
 void
@@ -8875,11 +8881,11 @@ again:
 	}
 	if (o.fix_all && !o.drop_parts && !ck.careful && guess_lost(&ck)) {
 		fprintf(opt->out, "The extent map of file %u got more "
-		    "mcells, but pages of a file can still be missing.  What "
-		    "nothing uses can be these pages, so all of this is "
-		    "undone.  Checking again without repairs of extent "
-		    "maps.\n",
-		    ck.guess);
+		    "mcells, but pages of a file can still be missing.  %s, "
+		    "so all of this is undone.  Checking again without "
+		    "repairs of extent maps.\n", ck.guess, ck.nloose > 0 ?
+		    "What nothing uses can be these pages" :
+		    "Two files have the same block");
 		guess = ck.guess;
 		ck_free(&ck);
 		rc = advfs_dom_rewind(dom, &start);
@@ -8897,8 +8903,10 @@ again:
 	advfs_dom_unmark(&start);
 	if (o.drop_parts && guess_lost(&ck))
 		fprintf(opt->out, "The extent map of file %u got more "
-		    "mcells, but pages of a file can still be missing.  What "
-		    "was freed can have been these pages.\n", ck.guess);
+		    "mcells, but pages of a file can still be missing.  %s.\n",
+		    ck.guess, ck.nloose > 0 ?
+		    "What was freed can have been these pages" :
+		    "Two files had the same block, and each has a copy now");
 	/* Without the tag of a file, which has a new one now, the next run or
 	 * a person could no longer find out what was wrong.  But --drop-parts
 	 * needs everything else to be repaired. */

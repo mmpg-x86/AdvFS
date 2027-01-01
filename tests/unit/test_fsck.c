@@ -3020,6 +3020,12 @@ test_other_map(void)
  *	9  like 0, and there are blocks that nobody has.  They can be pages of a
  *	   file, so its map is not repaired, and they are not freed
  *	10 the same, but a reference leads to an mcell of the other file
+ *	11 like 0, and a page number further behind is one too low.  So page 26,
+ *	   which was a hole, has the block of page 27, and that one the block of
+ *	   the other file.  A copy of it for both would hide that
+ *	12 the same, but the mcell with the wrong tag is the last one.  A copy
+ *	   must not be made without its repair, either: the next -y would end
+ *	   with a clean volume
  */
 static void
 test_wrong_owner(void)
@@ -3036,7 +3042,7 @@ test_wrong_owner(void)
 	bool good, more;
 	int rc;
 
-	for (k = 0; k < 11; k++) {
+	for (k = 0; k < 13; k++) {
 		printf("== an mcell of a map has another tag, %u\n", k);
 		good = k < 2 || k == 5 || k > 8;
 		more = k == 1 || k == 2 || k == 6 || k == 8 || k == 10;
@@ -3049,6 +3055,20 @@ test_wrong_owner(void)
 		rc |= add_names(&dom, names, tags, 2);
 		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
 		rc |= make_long(&dom, 0, 10, pages);
+		if (k >= 11) {
+			/* Pages 25 and 26 are a hole */
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+			xx = advfs_rec_find(&pg.bsMCA[8], ADVFS_BSR_XTRA_XTNTS,
+			    sizeof(*xx), NULL);
+			CHECK(xx != NULL);
+			if (xx == NULL)
+				return;
+			xx->xCnt = ADVFS_W16(4);
+			xx->bsXA[3].vdBlk = ADVFS_W32(ADVFS_PERM_HOLE_START);
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+			rc |= advfs_sbm_modify(&dom, 1, LONG + 50U, 1, false);
+			rc |= advfs_sbm_modify(&dom, 1, LONG + 52U, 1, false);
+		}
 		rc |= advfs_tag_relink(&dom, true);
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
@@ -3085,6 +3105,11 @@ test_wrong_owner(void)
 		} else if (k == 4) {
 			/* Pages 17 to 21 are in mcell 3.7 */
 			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(LONG + 38U);
+		} else if (k >= 11) {
+			/* The one behind page 27 of the first file */
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(LONG + 55U);
+			rc |= advfs_sbm_modify(&dom, 1, LONG + 55U, 1, true);
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 11U, 1, false);
 		} else if (k == 7) {
 			pg.bsMCA[1].tag.num = ADVFS_W32(77);
 			st->advfs_st_ino.num = ADVFS_W32(78);
@@ -3120,10 +3145,20 @@ test_wrong_owner(void)
 			pg.bsMCA[6].nextMCId.page = 4;
 			pg.bsMCA[6].nextMCId.cell = 9;
 		} else {
-			pg.bsMCA[7].tag.num = ADVFS_W32(k == 5 ? 99U : 11U);
+			pg.bsMCA[k == 12 ? 11 : 7].tag.num =
+			    ADVFS_W32(k == 5 ? 99U : 11U);
 		}
-		if (k > 8)
+		if (k == 9 || k == 10)
 			rc |= advfs_sbm_modify(&dom, 1, BLK + 14U, 1, true);
+		if (k >= 11) {
+			xx = advfs_rec_find(&pg.bsMCA[9], ADVFS_BSR_XTRA_XTNTS,
+			    sizeof(*xx), NULL);
+			CHECK(xx != NULL);
+			if (xx == NULL)
+				return;
+			CHECK(xx->bsXA[0].bfPage == ADVFS_W32(27));
+			xx->bsXA[0].bfPage = ADVFS_W32(26);
+		}
 		if (k == 2 || k == 6 || k == 8)
 			pg.bsMCA[9].tag.num = ADVFS_W32(11);
 		for (i = 7; k == 8 && i < ADVFS_BSPG_CELLS; i++) {
@@ -3139,10 +3174,20 @@ test_wrong_owner(void)
 		for (i = 0; k > 8 && i < 2; i++) {
 			CHECK(fsck("-y w.img") == 4);
 			CHECK(strstr(out, "all of this is undone") != NULL);
+			CHECK((strstr(out, "Two files have the same block") !=
+			    NULL) == (k >= 11));
 			CHECK(strstr(out, "The extent map of file 10 is "
 			    "damaged.") != NULL);
 			CHECK(strstr(out, "Freed") == NULL);
 			CHECK(sh("cmp d.img w.img") == 0);
+		}
+		if (k >= 11) {
+			CHECK(fsck("-y --drop-parts w.img") == 1);
+			CHECK(strstr(out, "Two files had the same block") !=
+			    NULL);
+			CHECK(strstr(out, "was freed") == NULL);
+			CHECK(fsck("--strict w.img") == 0);
+			continue;
 		}
 		if (k > 8) {
 			CHECK(fsck("-y --drop-parts w.img") == 1);
