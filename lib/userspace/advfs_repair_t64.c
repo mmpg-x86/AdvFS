@@ -168,7 +168,7 @@ pages_list(struct fix *fx)
 	 * never such a page */
 	for (p = fx->first; p < fx->npages; p++) {
 		next = ADVFS_R32(fx->pg[p].nextFreePg);
-		if (next != NONE && next >= fx->npages)
+		if (next >= fx->npages && (!fx->v4 || next != NONE))
 			fx->pg[p].nextFreePg = end;
 	}
 	free(seen);

@@ -221,7 +221,8 @@ table_load(struct t64_ck *ck, struct t64_table *tb, uint32_t first)
 		/* Tru64 leaves what was there in a page that is in no list */
 		next = ADVFS_R32(pg.nextFreePg);
 		rbmt = (tb->rsvd && ck->rbmt != NULL) || page < first;
-		if (rbmt ? next != 0 : next != NONE && next >= tb->npages)
+		if (rbmt ? next != 0 : next >= tb->npages &&
+		    (ck->rbmt == NULL || next != NONE))
 			advfs_t64_problem(ck, SAFE, "Volume %u: page %u of the "
 			    "%s leads to page %u for more free mcells, which "
 			    "%s.", tb->vd, page, what, next, rbmt ?

@@ -688,6 +688,8 @@ def good(t, what, vol, rest):
     if r.returncode != 0:
         fail(what, 'check.py:', r.stdout.decode(errors='replace'))
     data = t.get()
+    if not vol.v4 and any(vol.word(o + 4, data) == NIL32 for o in vol.bmt):
+        fail(what, 'a page of the BMT leads to the end of version 4')
     if vol.rest(data) != rest:
         fail(what, 'something else has changed')
     return data
@@ -699,6 +701,14 @@ def full_pages(t, vol, rest):
             if not any(vol.cell_free(p, i) for i in range(CELLS))]
     if not full and not vol.v4:
         fail(vol.name, 'has no full page')
+    if full and not vol.v4:
+        data = bytearray(vol.before)
+        struct.pack_into('<I', data, vol.bmt[full[0]] + 4, NIL32)
+        t.put(data)
+        rc, out, _ = t.run('-p', t.img)
+        if rc != 1:
+            fail(vol.name, 'a full page with the end of version 4', rc, out)
+        good(t, vol.name + ', a full page', vol, rest)
     for ring in [full[:n] for n in (1, 2) if len(full) >= n]:
         data = bytearray(vol.before)
         struct.pack_into('<I', data, vol.head, ring[0])
