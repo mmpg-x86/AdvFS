@@ -2214,13 +2214,33 @@ static const char *const rsv_name[ADVFS_NRSV] = {
 	"RBMT", "storage bitmap", "tag directory", "log", "BMT", "misc"
 };
 
+/* Whether the pages that the storage bitmap has, but no size of the volume
+ * needs, reach over other metadata.  Then its place can be damaged, too. */
+static bool
+sbm_reaches(const struct volst *s, const advfs_map_t *m, uint32_t most)
+{
+	const advfs_run_t *x;
+	uint32_t i, n;
+
+	for (i = 0; i < m->nrun; i++) {
+		x = &m->run[i];
+		n = x->page < most ? most - x->page : 0;
+		for (; x->blk != ADVFS_XTNT_TERM && x->blk < s->pgs &&
+		    n < x->cnt && n < s->pgs - x->blk; n++) {
+			if (bit_get(s->used, x->blk + n))
+				return true;
+		}
+	}
+	return false;
+}
+
 /* False if the domain cannot be checked any further */
 static bool
 check_reserved(struct ck *ck)
 {
 	uint8_t buf[ADVFS_PGSZ];
 	const advfs_bmt_page_t *pg = (const void *)buf;
-	uint32_t i, f, r;
+	uint32_t i, f, r, cnt, most;
 	bool ok = true;
 
 	if (vol_st(ck, 1) == NULL) {
@@ -2245,6 +2265,7 @@ check_reserved(struct ck *ck)
 			return false;
 		}
 
+		most = advfs_vol_sbm_most(v);
 		(void)claim_blocks(ck, v->vd, 0, MSFS_RESERVED_BLKS + 1U);
 		for (f = 0; f < ADVFS_NRSV; f++) {
 			const advfs_map_t *m = &v->rsv[f];
@@ -2290,15 +2311,28 @@ check_reserved(struct ck *ck)
 						    x->blk + 1U, x->cnt - 1U);
 					continue;
 				}
-				if (!claim_blocks(ck, x->vd, x->blk, x->cnt))
+				cnt = x->cnt;
+				/* Its length can be damaged.  What no size of
+				 * this volume needs must not take the blocks of
+				 * a file. */
+				if (f == ADVFS_RSV_SBM && x->page + cnt > most)
+					cnt = x->page < most ?
+					    most - x->page : 0;
+				if (!claim_blocks(ck, x->vd, x->blk, cnt))
 					continue;
 				/* A repair of one would damage the other */
 				(void)prob(ck, NOFIX, "volume %u: blocks "
 				    "%u-%u of the %s also belong to other "
 				    "metadata", x->vd, x->blk,
-				    x->blk + x->cnt - 1U, rsv_name[f]);
+				    x->blk + cnt - 1U, rsv_name[f]);
 				ok = false;
 			}
+		}
+		if (ok && sbm_reaches(s, &v->rsv[ADVFS_RSV_SBM], most)) {
+			(void)prob(ck, NOFIX, "volume %u: the %s is too long, "
+			    "and reaches over other metadata", v->vd,
+			    rsv_name[ADVFS_RSV_SBM]);
+			ok = false;
 		}
 		if (v->rsv[ADVFS_RSV_BMT].npages == 0 ||
 		    v->rsv[ADVFS_RSV_SBM].npages <= (v->pgs - 1U) /

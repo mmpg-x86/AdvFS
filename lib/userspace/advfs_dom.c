@@ -354,6 +354,33 @@ in_rsv(const advfs_volume_t *v, enum advfs_rsv file, uint32_t blk)
 	return false;
 }
 
+uint32_t
+advfs_vol_sbm_most(const advfs_volume_t *v)
+{
+	uint32_t pgs = v->pgs > v->dev_pgs ? v->pgs : v->dev_pgs;
+
+	if (pgs < v->vd_blk_cnt)
+		pgs = v->vd_blk_cnt;
+	return pgs == 0 ? 0 : (pgs - 1U) / ADVFS_SBM_BITS + 1U;
+}
+
+/* Whether a block has a page of the storage bitmap */
+static bool
+in_sbm(const advfs_volume_t *v, uint32_t blk)
+{
+	const uint32_t most = advfs_vol_sbm_most(v);
+	const advfs_run_t *r = v->rsv[ADVFS_RSV_SBM].run;
+	uint32_t i;
+
+	for (i = 0; i < v->rsv[ADVFS_RSV_SBM].nrun; i++, r++) {
+		if (r->vd == v->vd && r->blk != ADVFS_XTNT_TERM &&
+		    blk >= r->blk && blk - r->blk < r->cnt &&
+		    r->page + (uint64_t)(blk - r->blk) < most)
+			return true;
+	}
+	return false;
+}
+
 /* The steps of advfs_dom_commit(), with a flush behind each */
 enum {
 	W_COPY,		/* from other blocks, before a write changes those */
@@ -638,7 +665,7 @@ write_ovl(advfs_volume_t *v, const struct advfs_ovl *o, int step)
 	uint8_t page[ADVFS_PGSZ];
 
 	if (step == W_NEW && o->step == W_REST &&
-	    in_rsv(v, ADVFS_RSV_SBM, o->blk))
+	    in_sbm(v, o->blk))
 		return write_alloc(v, o);
 	if (step == W_NEW && o->step == W_TAGDIR)
 		return write_untag(v, o);

@@ -204,6 +204,10 @@ int  advfs_dom_identify(advfs_dom_t *dom);
 void advfs_dom_close(advfs_dom_t *dom);
 advfs_volume_t *advfs_dom_vol(const advfs_dom_t *dom, uint32_t vd);
 
+/* How many pages of its storage bitmap the volume can need at most.  The map can
+ * have more if its length is damaged, and these are not the bitmap. */
+uint32_t advfs_vol_sbm_most(const advfs_volume_t *v);
+
 /* Whether the storage bitmap would rule out the smaller size of the volume, but
  * can be at a wrong place: it does not have the files of the volume itself */
 bool advfs_vol_sbm_doubt(advfs_volume_t *v);

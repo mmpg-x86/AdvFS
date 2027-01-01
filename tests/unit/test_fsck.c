@@ -578,6 +578,7 @@ make_chain(advfs_dom_t *dom, uint32_t blk, uint32_t vd, uint32_t cell)
  * 8: like 1, and the storage bitmap is erased, but at the right place.
  * 9: like 1, and the storage bitmap is there, but its length is wrong, so it
  *    seems to reach behind the size.
+ * 10: like 9, and the block of another file is where it seems to be.
  */
 static void
 size_rounds(uint32_t what)
@@ -595,7 +596,7 @@ size_rounds(uint32_t what)
 	advfs_extent_rec_t *xr;
 	advfs_dom_t dom;
 	advfs_file_t f;
-	uint32_t i, cnt, least, sbm;
+	uint32_t i, cnt, least, sbm, three = BLK + 22U;
 	int rc;
 
 	printf("== the size of the device, %s\n", what == 0 ?
@@ -607,7 +608,8 @@ size_rounds(uint32_t what)
 	    "and a third one that is too small" : what == 7 ?
 	    "and a wrong place for the storage bitmap" : what == 8 ?
 	    "and an erased storage bitmap" : what == 9 ?
-	    "and a wrong length of the storage bitmap" :
+	    "and a wrong length of the storage bitmap" : what == 10 ?
+	    "and a storage bitmap that reaches to a file" :
 	    "and an old file with the same block");
 	CHECK(sh("cp clean.img f.img") == 0);
 	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
@@ -617,12 +619,21 @@ size_rounds(uint32_t what)
 	rc |= add_file(&dom, 1, 21, S_IFREG | 0644U, 4, "two\n", true);
 	rc |= add_file(&dom, 2, 22, S_IFREG | 0644U, 6, "three\n", true);
 	rc |= add_names(&dom, names, tags, 3);
+	if (what == 10) {
+		three = dom.vol[0].rsv[ADVFS_RSV_SBM].run[0].blk + 100U;
+		rc |= advfs_dom_read(&dom, 1, BLK + 22U, sb);
+		rc |= advfs_dom_write(&dom, 1, three, sb);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 22U, 1, false);
+		rc |= advfs_sbm_modify(&dom, 1, three, 1, true);
+	}
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
-	for (i = 0; i < 2U; i++) {
+	for (i = 0; i < 3U; i++) {
 		xr = advfs_rec_find(&pg.bsMCA[i], ADVFS_BSR_XTNTS, sizeof(*xr),
 		    NULL);
 		CHECK(xr != NULL);
-		if (xr != NULL && (i == 0 || what > 0))
+		if (xr != NULL && i == 2)
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(three);
+		else if (xr != NULL && (i == 0 || what > 0))
 			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(cnt -
 			    (what == 4 || what == 6 ? 72U : 20U));
 	}
@@ -719,8 +730,12 @@ size_rounds(uint32_t what)
 		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(cnt / 2U);
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 	}
-	if (what == 9) {
-		xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(cnt - 20U - sbm);
+	if (what > 8) {
+		if (what == 9)
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(cnt - 20U -
+			    sbm);
+		else
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(101);
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 	}
 	vm.vdBlkCnt = ADVFS_W32(least);
@@ -784,6 +799,8 @@ size_rounds(uint32_t what)
 		CHECK(advfs_file_open(&dom, 22, &f) == ADVFS_E_OK);
 		CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
 		advfs_file_close(&f);
+		CHECK(advfs_dom_read(&dom, 1, three, map[1]) == ADVFS_E_OK);
+		CHECK(memcmp(map[1], "three\n", 6) == 0);
 		advfs_dom_close(&dom);
 		return;
 	}
@@ -796,6 +813,40 @@ size_rounds(uint32_t what)
 	CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
 	advfs_file_close(&f);
 	advfs_dom_close(&dom);
+}
+
+/*
+ * The storage bitmap is at a wrong place, and so long that it reaches over other
+ * metadata.  That is too much to repair.
+ */
+static void
+test_sbm_long(void)
+{
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t rb;
+	advfs_dom_t dom;
+	uint32_t td;
+	int rc;
+
+	printf("== the storage bitmap reaches over the tag directory\n");
+	CHECK(sh("cp clean.img f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	td = dom.vol[0].rsv[ADVFS_RSV_TAGDIR].run[0].blk;
+	rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
+	xr = advfs_rec_find(&rb.bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(td - 5U);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(6);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp f.img g.img") == 0);
+	CHECK(fsck("-y f.img") == 4);
+	CHECK(strstr(out, "reaches over other metadata") != NULL);
+	CHECK(sh("cmp f.img g.img") == 0);
 }
 
 /*
@@ -5319,6 +5370,8 @@ main(void)
 	size_rounds(7);
 	size_rounds(8);
 	size_rounds(9);
+	size_rounds(10);
+	test_sbm_long();
 	size_second();
 	doubtful_size();
 	test_cell_of_other();
