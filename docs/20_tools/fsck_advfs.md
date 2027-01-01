@@ -697,6 +697,19 @@ now`.  Of every other block that is shared with the metadata the file gets a
 copy, because the damaged map can be that of the metadata, and the block that
 of the file.
 
+Nothing tells which of the files had the right block.  One wrong page number or
+block number in a map can give it a block of another file, and then pages of
+this file are wrong, not those of the other one.  So `-y` names both at the end:
+`tag <n>: its pages <a>-<b> had the same blocks as pages <c>-<d> of tag <m>, so
+one of both has wrong contents there`.  If no file has these blocks any more, or
+if it was metadata, the message is `tag <n>: its pages <a>-<b> had the same
+blocks as something else, and can have wrong contents`.  If the file with
+the copy was removed in the same run, it names the other one: `tag <m>: its pages
+<c>-<d> had the same blocks as a file that was removed, and can have wrong
+contents`.  After about 20 lines for one file the rest is counted, but each pair
+of files is named at least once, and `-v` lists all.  The exit status does not
+change: the volume can be `CLEAN: repaired`.  Compare both files with a backup.
+
 A directory that shares a page with another one is repaired only after the
 pages are separated.  As long as `-y` cannot separate some shared blocks, for
 example because the map of the file is damaged, it repairs no directory, name
