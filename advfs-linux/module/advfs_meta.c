@@ -287,7 +287,11 @@ int advfs_tagdir_get(struct advfs_sb_info *sbi, uint32_t page,
 	if (vol->io.read(vol->io.ctx, blk * ADVFS_PGSZ, tdir,
 	    sizeof(*tdir)) != ADVFS_E_OK)
 		return -EIO;
-	return advfs_tdir_pg_hdr_validate(&tdir->tpPgHdr) == ADVFS_E_OK ?
+	if (advfs_tdir_pg_hdr_validate(&tdir->tpPgHdr) == ADVFS_E_OK)
+		return 0;
+	/* These are only counts. After the replay,
+	 * advfs_tag_rebuild_free_list() makes them anew. */
+	return sbi->journal.replaying && tdir->tpPgHdr.currPage == page ?
 	    0 : -EUCLEAN;
 }
 

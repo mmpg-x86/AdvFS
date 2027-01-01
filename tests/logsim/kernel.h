@@ -342,7 +342,7 @@ struct advfs_journal {
 	struct list_head freed, giving;
 	struct delayed_work batch_work;
 	struct work_struct give_work;
-	bool active, unused, restart, failed;
+	bool active, unused, restart, failed, replaying;
 };
 
 struct advfs_sb_info {

@@ -472,6 +472,8 @@ struct advfs_sb_info {
 						 * than new ones will have */
 		bool		failed;		/* a commit may be on disk without
 						 * its pages in memory */
+		bool		replaying;	/* counts in the metadata can still
+						 * be old */
 	}			journal;
 	bool			norecovery;	/* mount option */
 	bool			discard;	/* mount option */

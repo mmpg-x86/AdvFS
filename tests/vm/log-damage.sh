@@ -17,6 +17,7 @@ mount -t advfs $D $M || exit 1
 umount $M
 mount -t advfs $D $M || exit 1
 blk=$(dmesg | sed -n 's/.*log: [0-9]* pages at block \([0-9]*\).*/\1/p' | tail -n 1)
+tags=$(dmesg | sed -n 's/.*tag directory: .* from block \([0-9]*\),.*/\1/p' | tail -n 1)
 
 # last: the number of the newest page of the log
 # redo <number>: the first page behind this one that has a change to be replayed
@@ -119,6 +120,22 @@ for change in "20 0xf80006 unknown" "20 45 unknown" "20 0 damaged" \
 	[ "$sum" = "$(md5sum < $D)" ] || fail "written to, $change"
 	dd if=/tmp/image of=$D bs=1M conv=fsync status=none
 done
+
+# The header of a page of the tag directory has only counts. They are made anew
+# after a replay, so it does not matter what they were.
+python3 - $D $tags <<'PYTHON'
+import struct, sys
+with open(sys.argv[1], 'r+b') as f:
+    f.seek(int(sys.argv[2]) * 8192 + 8)
+    f.write(struct.pack('<HHH', 0x67e, 0x1234, 0x4321))
+PYTHON
+mount -t advfs $D $M || fail "mount, header of the tag directory"
+touch $M/x || fail "not writable, header of the tag directory"
+umount $M
+mount -t advfs $D $M || fail "second mount, header of the tag directory"
+for i in $(seq $N); do [ "$(cat $M/f$i)" = $i ] || fail "f$i is lost, header"; done
+umount $M
+dd if=/tmp/image of=$D bs=1M conv=fsync status=none
 
 mount -t advfs $D $M || fail "mount without damage"
 for i in $(seq $N); do [ "$(cat $M/f$i)" = $i ] || fail "f$i is lost"; done

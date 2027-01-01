@@ -1012,6 +1012,7 @@ advfs_recovery_finalize(struct advfs_sb_info *sbi,
 	err = advfs_tag_rebuild_free_list(sbi);
 	if (err)
 		return err;
+	j->replaying = false;
 
 	/* The log goes on behind the last record found. What is in front of
 	 * that must stay until the next record is on disk, or another recovery
@@ -1130,6 +1131,7 @@ int advfs_recovery(struct advfs_sb_info *sbi)
 	err = advfs_recovery_check(sbi, &scan);
 	if (err)
 		goto fail;
+	sbi->journal.replaying = true;
 
 	/* Pass 0: undo incomplete transactions */
 	err = advfs_recovery_undo_pass(sbi, &scan);
@@ -1164,6 +1166,7 @@ fail:
 	/* The log is still needed: keep unmount from marking it clean, and
 	 * remount from making the volume writable */
 	sbi->journal.failed = true;
+	sbi->journal.replaying = false;
 	advfs_log_scan_free(&scan);
 	return -EUCLEAN;
 }
