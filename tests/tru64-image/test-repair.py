@@ -829,9 +829,10 @@ def wrong_maps(t):
                          'exit status', rc, out)
 
 
-def lost_meta(t):
-    """One wrong word in the map of a file that the volume itself needs.  What it
-    has lost looks like blocks without an owner, and must not be freed."""
+def lost_meta(t, rng):
+    """One wrong word in the map of a file that the volume itself needs, or a
+    link less between the mcells of a file.  What these have lost looks like
+    blocks and mcells without an owner, and must not be freed."""
     def first(data, cell, kind=1):
         """Where the count of extents of a reserved file is"""
         at = RSVD + 16 + cell * MCELL
@@ -861,9 +862,22 @@ def lost_meta(t):
         else:
             cases.append(('the bitmap has lost a page', first(before, M_SBM) +
                           10, '<I', 2, 1))
+        links = []
+        for page in {c // PG * PG for c, _ in records(before, 2)} | \
+                {c // PG * PG for c, _ in records(before, 5)}:
+            for off in range(page + 16, page + 16 + CELLS * MCELL, MCELL):
+                link, tag, fileset = struct.unpack_from('<I4xI4xI', before, off)
+                if link and 0 < tag < 1 << 31 and 0 < fileset < 1 << 31:
+                    links.append(off)
+        if len(links) < 20:
+            fail(name, 'has only', len(links), 'links between mcells')
+        for at in rng.sample(links, min(len(links), 12)):
+            # The mcell and its volume
+            cases.append(('a link between mcells is lost', at, '6s', None,
+                          bytes(6)))
         for what, at, fmt, old, new in cases:
             what = 'version %d: %s' % (version, what)
-            if old != struct.unpack_from(fmt, before, at)[0]:
+            if old not in (None, struct.unpack_from(fmt, before, at)[0]):
                 fail(what, 'found', struct.unpack_from(fmt, before, at)[0])
                 continue
             data = bytearray(before)
@@ -1018,7 +1032,7 @@ def main(argv):
         full_tags(t)
         wrong_maps(t)
         frag_gap(t)
-        lost_meta(t)
+        lost_meta(t, rng)
         deletions(t, rng)
         leaks_stay(t, rng)
         damage(t, rng, runs)

@@ -910,6 +910,40 @@ set_deleted(const struct t64_ck *ck, uint32_t num)
 	return fe != NULL && ADVFS_R16(fe->state) == ADVFS_BFS_ODS_DELETED;
 }
 
+/*
+ * Whether the file that an mcell names is still there.  Then the mcell is a
+ * part of it that its chains have lost, and not one that was left behind.  A
+ * clone can also have a file of its original.
+ */
+static bool
+names_file(const struct t64_ck *ck, const struct t64_cellst *st)
+{
+	const advfs_t64_set_t *s;
+	const struct t64_cellst *first;
+	advfs_cell_ref_t c;
+	advfs_tag_t tag;
+	uint32_t i;
+
+	if (st->set == ROOT_SET)
+		return (int32_t)st->num < 0 || (advfs_t64_tag(&ck->t,
+		    &ck->t.setdir, ck->setdir_pages, st->num, &tag, &c) ==
+		    ADVFS_E_OK && tag.seq == st->seq);
+	for (i = 0; i < ck->t.nset; i++) {
+		s = &ck->t.set[i];
+		if ((s->tag != st->set && s->orig_tag != st->set) ||
+		    s->cell.vd == 0 || advfs_t64_tag(&ck->t, &s->tagdir,
+		    s->src.td_pages, st->num, &tag, &c) != ADVFS_E_OK ||
+		    tag.seq != st->seq)
+			continue;
+		/* The clone can have a copy, and the original none any more */
+		first = advfs_t64_cell_at(ck, false, &c);
+		if (s->tag == st->set || first == NULL ||
+		    first->set == st->set)
+			return true;
+	}
+	return false;
+}
+
 /* The mcells that nothing has led to */
 static void
 unclaimed(struct t64_ck *ck, const struct t64_table *tb)
@@ -934,15 +968,22 @@ unclaimed(struct t64_ck *ck, const struct t64_table *tb)
 				set = st->set;
 				deleted = set_deleted(ck, set);
 			}
+			id.set = st->set;
+			id.num = st->num;
+			id.seq = st->seq;
+			id.rsvd = (int32_t)st->num < 0;
+			if (!deleted && !(st->flags & C_PRIM) &&
+			    names_file(ck, st)) {
+				advfs_t64_problem(ck, ERR, "%s does not lead "
+				    "to its mcell %u of page %u on volume %u.",
+				    name_of(ck, &id, nm), i, p, tb->vd);
+				continue;
+			}
 			if (deleted || !(st->flags & C_PRIM)) {
 				n += !deleted;
 				ndel += deleted;
 				continue;
 			}
-			id.set = st->set;
-			id.num = st->num;
-			id.seq = st->seq;
-			id.rsvd = false;
 			advfs_t64_problem(ck, ERR, "%s: no tag leads to the file of "
 			    "mcell %u of page %u on volume %u.",
 			    name_of(ck, &id, nm), i, p, tb->vd);
