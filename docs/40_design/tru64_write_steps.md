@@ -23,6 +23,7 @@ The test numbers are in
 | `advfs_tru64_write.c` | Writes, the size, mmap, fsync, mount and unmount |
 | `advfs_tru64_jnl.c` | Transactions, the log, when freed blocks are given back |
 | `advfs_unwritten.c` | Blocks whose data could not be written, also used for our own layout |
+| `advfs_tru64_attr.c` | Property lists, as extended attributes |
 | `advfs_tru64_del.c` | Deleting files |
 | `advfs_tru64_frag.c` | Giving back fragments |
 
@@ -257,15 +258,16 @@ can have 65,533 links.
 | Directory | New files | Hard links into it |
 |---|---|---|
 | With an index file | Refused | Refused |
-| With a property list | Refused | Allowed |
+| With a property of the system (`DEC_...`) | Refused | Allowed |
 | Striped, not logged, or one of its blocks counts as free | Refused | Refused |
 | `.tags` | Refused | Refused |
 
 The call gets `EOPNOTSUPP`, or `EACCES` for `.tags`, as on Tru64. There a name
 in `.tags` is the number of a file. The attributes of the fileset have the number
-of `.tags`, so it cannot be removed either. A name added to a directory with an index would
-have to go into the index too, which the module cannot write yet. A property
-list can hold an ACL that new files get, which the module does not apply.
+of `.tags`, so it cannot be removed either. A name added to a directory with an
+index would have to go into the index too, which the module cannot write yet. A
+[property of the system](#extended-attributes) can be an ACL that new files get,
+which the module does not apply.
 
 A large directory that the module made has no index. A lookup reads its pages
 one after the other.
@@ -490,13 +492,82 @@ new from a write before that is not stored yet.
 
 Truncate and `fallocate` wait for direct writes that are running.
 
+## Extended attributes
+
+The code is in `advfs_tru64_attr.c`. Tru64 keeps a list of properties for a
+file: names with values, in records of its mcells. The property `NAME` is the
+extended attribute `user.NAME`. They are written on version 4 volumes that are
+mounted with `tru64_write`. Setting an ACL, a `trusted.*` or a `security.*`
+attribute gets `EOPNOTSUPP`, see
+[why](tru64_layout.md#acls-and-other-namespaces).
+
+### The records
+
+An entry has a head record, `BSR_PROPLIST_HEAD`. A long entry also has data
+records, `BSR_PROPLIST_DATA`. The body of an entry is the name with its NUL,
+then the value, each padded to 8 bytes.
+
+| Record | After the record header of 4 bytes |
+|---|---|
+| Head | Flags (8 bytes), number of the entry (4), 4 bytes of 0, length of the name with its NUL (4), length of the value (4), then the body or its start |
+| Data | Number of the entry (4 bytes), number of the segment (4), then the next part of the body |
+
+| Entry | Size of the body | Where it goes |
+|---|---|---|
+| Short | Up to 130 bytes | One head record, in any mcell of the file that has room and no part of a long entry. Else in a new mcell |
+| Long (flag "large") | Up to 1,548 bytes | New mcells for itself, behind the first one of the file. The head record holds 236 bytes of the body, each data record 252. Each of these records fills its mcell |
+
+A value that is too long gets `ENOSPC`. A file whose chain of mcells has about
+1,000 of them gets `ENOSPC` too.
+
+### A change
+
+Setting, replacing or removing one attribute is one transaction, with the change
+time of the file. So a crash leaves the old value or the new one.
+
+- A short entry that keeps the length of its record is overwritten in place.
+- Else a new short entry takes the place of a deleted one of the same size, or
+  goes behind the records of an mcell.
+- An old short entry is only marked as deleted, as Tru64 does. If its mcell has
+  nothing but deleted entries, and is not the first one of the file, the mcell
+  is freed.
+- The mcells of an old long entry are freed.
+
+### Names of the system
+
+Names that begin with `DEC_` belong to the system, ACLs among them
+(`DEC_ACL...`). What is in them is not known. They can be read, but setting and
+removing them gets `EPERM`. A file with one keeps its mode: `chmod` gets
+`EOPNOTSUPP`. A directory with one gets
+[no new files](#directories-that-get-no-new-name). Other properties have no such
+effect.
+
+### What `fixfdmn` says about some sizes
+
+`correct_chain_proplist()` of HP's `fixfdmn` counts the record header of 4 bytes
+in the head record as data. So for a long entry whose padded name and padded
+value are together 240, 744 or 1,248 bytes, it thinks that the entry is complete
+one mcell early. It then reports "Missing Head of prop list", and a repair by it
+removes all properties of that file. By HP's source, Tru64 writes these entries
+the same way. So the module does too, and its
+[test](../../tests/vm/tru64-space.sh) leaves these sizes out.
+
+## Swap files
+
+A file on a writable mount can be a swap file, as on the project's own volumes.
+`swapon` syncs it first. It is refused for a file whose end is a fragment, and
+for one with blocks that still have to be cleared. `FIBMAP` works too. On a
+domain of several volumes it gives 0, as it cannot say which volume a block is
+on.
+
 ## Lock order
 
 From the outside in:
 
 1. The inode lock (`i_rwsem`), of the directory for a new name, and for
    truncate and write faults the invalidate lock of the page cache.
-2. `map_lock` of the file.
+2. `map_lock` of the file. For extended attributes `attr_sem` of the file
+   instead.
 3. `map_lock` of a quota file.
 4. The transaction: the `trans` mutex of the log. An alone transaction takes
    the `io` mutex before it.
@@ -543,5 +614,7 @@ When a file is read in:
 | Striped files, files whose data Tru64 logs | Cannot be written |
 | The RBMT | Cannot grow |
 | Quota files | Cannot be mapped with mmap on a writable mount |
-| Directories with an index file or a property list | Get no new files, see [above](#directories-that-get-no-new-name) |
+| Directories with an index file or a `DEC_` property | Get no new files, see [above](#directories-that-get-no-new-name) |
+| The mode of a file with a `DEC_` property | Cannot be changed |
+| ACLs, `trusted.*` and `security.*` | Not supported for now, setting one gets `EOPNOTSUPP`. See [the decision](tru64_layout.md#acls-and-other-namespaces) |
 | Large directories | No index is made |

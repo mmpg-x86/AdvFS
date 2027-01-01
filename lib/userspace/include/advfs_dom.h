@@ -182,7 +182,7 @@ bool advfs_fd_lock(int fd, const char *path);
  * A volume made by Tru64 UNIX is refused with ADVFS_E_LEGACY_IMAGE: all block
  * numbers on it would be taken for others.  With ADVFS_DOM_TRU64 a domain of
  * such volumes is opened, and dom->tru64 is set.  Nothing of it is loaded; that
- * is for advfs_t64_open().
+ * is for advfs_t64_open().  The functions here that write are not for it.
  *
  * A volume of a version that is newer than these tools is refused with
  * ADVFS_E_BAD_VERSION, whatever else is damaged: a repair would make it one of
@@ -239,6 +239,11 @@ bool advfs_dom_same(advfs_dom_t *dom, uint32_t vd, uint32_t blk, uint32_t vd2,
  * page can be wrong.  Nor if a loop device uses an image by now.
  */
 int  advfs_dom_commit(advfs_dom_t *dom);
+/* Whether one of the volumes was given to a loop device after it was opened.
+ * Says so on stderr. */
+bool advfs_dom_in_use(const advfs_dom_t *dom);
+/* Bytes of a volume, as advfs_dom_nio() counts them if that fails */
+int  advfs_vol_read(advfs_volume_t *v, uint64_t off, void *buf, size_t len);
 /* The number of reads that failed */
 uint32_t advfs_dom_nio(const advfs_dom_t *dom);
 void advfs_dom_discard(advfs_dom_t *dom);

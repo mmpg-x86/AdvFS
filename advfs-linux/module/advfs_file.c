@@ -187,6 +187,9 @@ static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		ssize_t ret = 0;
 		loff_t size;
 
+		if (!iov_iter_count(to))
+			return 0;
+		file_accessed(iocb->ki_filp);
 		/* So that truncate can wait for those that have started
 		 * and none begins while it frees blocks */
 		inode_lock_shared(inode);
@@ -437,10 +440,15 @@ static ssize_t advfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		if (iocb->ki_flags & IOCB_ATOMIC)
 			ret = -EAGAIN;
 #endif
-	} else if (iocb->ki_flags & IOCB_DIRECT)
+	} else if (iocb->ki_flags & IOCB_DIRECT) {
+		/* A direct write up to the end of the file has zeros behind it
+		 * for the rest of the block. This one can be there. */
+		if (!IS_ALIGNED(i_size_read(inode), i_blocksize(inode)))
+			inode_dio_wait(inode);
 		ret = iomap_dio_rw(iocb, from, ADVFS_IOMAP,
 		    &advfs_dio_write_ops,
 		    IOMAP_DIO_FORCE_WAIT, NULL, 0);	/* syncs itself */
+	}
 	/* Also when a direct write could not drop the page cache */
 	if (ret == -ENOTBLK) {
 		/* The rest of a block that the write only covers a part of

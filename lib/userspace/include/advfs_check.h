@@ -26,6 +26,8 @@ typedef struct advfs_check_opt {
 	/* If set, called for each file whose extent map leaves out an mcell */
 	void		(*left_out)(void *arg, uint32_t tag);
 	void		*arg;
+	bool		 drop_parts;	/* with fix_all: free what is left of a
+					 * file without its start */
 } advfs_check_opt_t;
 
 typedef struct advfs_check_res {
@@ -42,6 +44,10 @@ typedef struct advfs_check_res {
 	uint32_t	nleak_left;
 	uint32_t	nowhere;	/* a file with an mcell that fits
 					 * nowhere in its map, or 0 */
+	uint32_t	nparts;		/* errors left for a file without its
+					 * start, which is kept */
+	uint32_t	nstart;		/* these files, */
+	uint32_t	part;		/* and the tag of one */
 	uint32_t	nio;		/* read errors */
 	uint32_t	rounds;
 	bool		fatal;		/* the domain cannot be read */

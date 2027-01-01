@@ -13,6 +13,7 @@
 #include <linux/falloc.h>
 #include <linux/filelock.h>
 #include <linux/iomap.h>
+#include <linux/swap.h>
 #include <linux/pagemap.h>
 #include <linux/sort.h>
 #include <linux/splice.h>
@@ -230,6 +231,36 @@ static int t64_writepages(struct address_space *mapping,
 	return iomap_writepages(&ctx.wpc);
 }
 
+static int t64_swap_activate(struct swap_info_struct *sis,
+    struct file *swap_file, sector_t *span)
+{
+	struct inode *inode = file_inode(swap_file);
+	struct t64_inode *ti = T64_I(inode);
+	int err;
+
+	if (t64_is_shutdown(inode->i_sb))
+		return -EIO;
+	if (!t64_can_overwrite(ti))
+		return -EOPNOTSUPP;
+	/* It has to survive a crash with the blocks that it has now */
+	err = vfs_fsync(swap_file, 1);
+	if (err)
+		return err;
+	/* Blocks that have to be cleared yet, or that have other files in them */
+	if (advfs_uw_any(&ti->uw) || t64_frag_size(ti))
+		return -EINVAL;
+	sis->bdev = t64_vol(inode->i_sb, ti->vd)->bdev;
+	return iomap_swapfile_activate(sis, swap_file, span, T64_IOMAP);
+}
+
+/* FIBMAP cannot say which volume a block is on */
+static sector_t t64_bmap(struct address_space *mapping, sector_t block)
+{
+	if (T64_SB(mapping->host->i_sb)->vd_cnt > 1)
+		return 0;
+	return iomap_bmap(mapping, block, T64_IOMAP);
+}
+
 static int t64_error_remove_folio(struct address_space *mapping,
     struct folio *folio)
 {
@@ -237,6 +268,8 @@ static int t64_error_remove_folio(struct address_space *mapping,
 }
 
 const struct address_space_operations t64_rw_aops = {
+	.bmap		= t64_bmap,
+	.swap_activate	= t64_swap_activate,
 	.read_folio	= t64_read_folio,
 	.readahead	= t64_readahead,
 	.writepages	= t64_writepages,
@@ -550,6 +583,12 @@ static long t64_fallocate(struct file *file, int mode, loff_t offset,
 	    !t64_can_resize(T64_I(inode)))
 		return -EOPNOTSUPP;
 	inode_lock(inode);
+	/* The VFS has looked without the lock, which swapon has until the file
+	 * is a swap file */
+	if (IS_SWAPFILE(inode)) {
+		inode_unlock(inode);
+		return -ETXTBSY;
+	}
 	size = i_size_read(inode);
 	grows = !(mode & FALLOC_FL_KEEP_SIZE) && end > size;
 	err = grows ? inode_newsize_ok(inode, end) : 0;
@@ -605,23 +644,6 @@ const struct file_operations t64_rw_file_fops = {
 	.compat_ioctl	= t64_ioctl,
 };
 
-/* The property list can have an ACL, which has a copy of the mode */
-int t64_no_properties(struct inode *inode)
-{
-	const struct t64_inode *ti = T64_I(inode);
-	struct t64_mcell *mc = kmalloc(sizeof(*mc), GFP_KERNEL);
-	const void *rec;
-
-	if (!mc)
-		return -ENOMEM;
-	rec = t64_find_in_chain(inode->i_sb, false, ti->vd, ti->mcid,
-	    T64_BSR_PROPLIST_HEAD, 0, NULL, mc);
-	kfree(mc);
-	if (!IS_ERR(rec))
-		return -EOPNOTSUPP;
-	return PTR_ERR(rec) == -ENODATA ? 0 : PTR_ERR(rec);
-}
-
 /* A file gets another size. Called with the inode lock. */
 static int t64_set_size(struct inode *inode, loff_t size)
 {
@@ -675,7 +697,7 @@ int t64_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	if (err)
 		return err;
 	if ((attr->ia_valid & ATTR_MODE) && attr->ia_mode != inode->i_mode) {
-		err = t64_no_properties(inode);
+		err = t64_no_acl(inode);
 		if (err)
 			return err;
 	}

@@ -21,9 +21,9 @@ and nothing from them may be committed to this repository.
 
 `fsck_advfs -S` copies the files of domains that Tru64 UNIX made, of the
 on-disk versions 2, 3 and 4.  See
-[Volumes of Tru64 UNIX](../20_tools/fsck_advfs.md#volumes-of-tru64-unix).  All
-other tools and modes refuse such volumes.  Support is limited to what is
-listed here.  No Tru64 system was available.
+[Volumes of Tru64 UNIX](../20_tools/fsck_advfs.md#volumes-of-tru64-unix).
+That section also says which other tools and modes take such volumes.  Support
+is limited to what is listed here.  No Tru64 system was available.
 
 **Generated images** (`make tru64`).  26 domains, versions 2, 3 and 4, made by
 `tests/tru64-image/mktru64.py` from the layout in the HP sources.  All files
@@ -425,7 +425,9 @@ Tag directory      byte  96 * 512  =  49 152     byte 400 * 8192 = 3 276 800
 
 **Consequence:** the two layouts are not interchangeable.  `fsck_advfs -n`,
 `fsck_advfs -S`, `advfs-migrate` and `advfsdb` read volumes of Tru64 UNIX as
-they are, and do not write to them.  In `advfsdb` the block numbers of such a
+they are, and do not write to them.  `fsck_advfs -p` and `-y` can
+[write the log](../20_tools/fsck_advfs.md#writing-the-log--p-and--y) of such a
+volume.  In `advfsdb` the block numbers of such a
 volume count 512 bytes.
 
 ### On-disk structure comparison

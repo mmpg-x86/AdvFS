@@ -90,6 +90,7 @@ check: fixfdmn recover replayed build/log-writer.so
 	    fsck_san
 	./check.sh $(IMAGES) ../tru64-image/advfsdb_san ../tru64-image/mkfs_san
 	python3 test-recover.py
+	python3 test-repaired-log.py
 	python3 test-log-writer.py
 	python3 test-damage.py ../tru64-image/fsck_san $(IMAGES)
 

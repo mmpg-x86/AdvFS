@@ -3,7 +3,7 @@
 # Files on Tru64 volumes that grow, get shorter, have holes and get other
 # owners, also with crashes and on a full volume. With "names" in the name of the
 # test: new files, directories, links and others. With "frags": files whose end is
-# in the frag file. For scripts/qemu-xfstests.sh,
+# in the frag file. With "attrs": extended attributes. For scripts/qemu-xfstests.sh,
 # with the images of tru64-images.sh:
 #   ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
 #       tests/vm/tru64-space.sh
@@ -11,7 +11,8 @@
 #   check.py   from tests/tru64-image, has to be there
 #   fixfdmn    HP's checker, from tests/hp-tools
 #   recover    the recovery of HP's kernel, from there too
-# fsck_advfs -n looks at each volume as well.
+# fsck_advfs -n looks at each volume as well. After a crash fsck_advfs -y writes
+# the log, as the recovery of HP does, and the module mounts some of these volumes.
 # kernel modules: dm-delay
 set -u
 [ -f /images/check.py ] || exit 77
@@ -134,6 +135,26 @@ def hp_recovery(img, what):
         fail('%s: recovery of HP: %d: %s' % (what, r.returncode, r.stdout[-300:]))
         return None
     return open('/tmp/hp.img', 'rb').read()
+
+def repair(img, what, hp):
+    """@hp: the same volume after the recovery of HP. Only the state in the first
+    page of the RBMT and one page of the log are not the same."""
+    path = '/tmp/repair.img'
+    with open(path, 'wb') as f:
+        f.write(img)
+    r = run('/opt/advfs/fsck_advfs', '-y', path)
+    again = run('/opt/advfs/fsck_advfs', '-n', path)
+    new = open(path, 'rb').read()
+    # What is left of deleted files is an error that -y does not repair yet
+    if r.returncode == 4 and new == img and re.search(r'\d+ deleted files, or ends of files, still have', r.stdout):
+        return img
+    other = [i for i in range(0, len(new), PG) if new[i:i + PG] != hp[i:i + PG]] if hp else []
+    if r.returncode or again.returncode or len(other) > 2 or \
+            any(i != 2 * PG and new[i + 4:i + 8] != b'\3\0\0\0' for i in other):
+        fail('%s: fsck_advfs -y: %d, then %d, other pages %s: %s' % (
+            what, r.returncode, again.returncode, other[:9], r.stdout[-600:]))
+        return img
+    return new
 
 def fallocate(fd, mode, off, n):
     libc = ctypes.CDLL(None, use_errno=True)
@@ -1357,6 +1378,107 @@ def direct_at_end(rnd, name, old, opts):
     judge(get(len(old)), name + ', two direct writes at the end')
     print('%s: two direct writes at the end in %.1f s' % (name, took), flush=True)
 
+def swap(name, old, opts):
+    """A swap file, and FIBMAP"""
+    put(old)
+    if not mount(opts):
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def call(want, what, *args):
+        r = getattr(libc, args[0])(*args[1:])
+        got = ctypes.get_errno() if r else 0
+        if got != want:
+            fail('%s: %s: %s, not %s' % (name, what, os.strerror(got), os.strerror(want)))
+        return not r
+
+    path, size = M + '/swap', 4 << 20
+    head = bytearray(4096)
+    struct.pack_into('<3I', head, 1024, 1, size // 4096 - 1, 0)
+    head[4086:] = b'SWAPSPACE2'
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    os.ftruncate(fd, size)
+    os.pwrite(fd, head, 0)
+    call(errno.EINVAL, 'swap to a hole', 'swapon', path.encode(), 0)
+    fallocate(fd, 0, 0, size)
+    run('sync')
+    arg = bytearray(struct.pack('<QQIIII', 0, 1 << 60, 0, 0, 200, 0) + bytes(56 * 200))
+    fcntl.ioctl(fd, 0xC020660B, arg)
+    for i in range(struct.unpack_from('<I', arg, 20)[0]):
+        logical, physical, n = struct.unpack_from('<QQQ', arg, 32 + 56 * i)
+        for off in 0, n - 1024:
+            block, = struct.unpack('<i', fcntl.ioctl(fd, 1, struct.pack('<i', (logical + off) // 1024)))
+            if block != (physical + off) // 1024:
+                fail('%s: FIBMAP: %d, not %d' % (name, block, (physical + off) // 1024))
+    if call(0, 'swapon', 'swapon', path.encode(), 0):
+        data = os.urandom(1 << 20) * 3
+        m = mmap.mmap(-1, len(data), mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        m[:] = data
+        m.madvise(21)                       # MADV_PAGEOUT
+        used = int(open('/proc/swaps').read().split('\n')[1].split()[3])
+        if used < 1024:
+            fail('%s: only %d KB in the swap file' % (name, used))
+        for what, f in (('write', lambda: os.pwrite(fd, b'x', 0)), ('truncate', lambda: os.ftruncate(fd, 0)),
+                        ('hole', lambda: fallocate(fd, PUNCH | KEEP, 0, 1 << 20))):
+            try:
+                f()
+                fail('%s: %s of a swap file' % (name, what))
+            except OSError as e:
+                if e.errno != errno.ETXTBSY:
+                    fail('%s: %s of a swap file: %s' % (name, what, e))
+        if m[:] != data:
+            fail(name + ': something else comes back from the swap file')
+        m.madvise(21)
+        call(0, 'swapoff', 'swapoff', path.encode())
+        if m[:] != data:
+            fail(name + ': something else comes back with swapoff')
+        m.close()
+    os.close(fd)
+    os.unlink(path)
+    umount()
+    judge(get(len(old)), name + ' with a swap file')
+    print('%s: swapped %d KB' % (name, used), flush=True)
+
+def swap_frag(name, old, opts):
+    """The end of a swap file must not be in a frag, as other files are in that block too"""
+    put(old)
+    if not mount(opts):
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    n = 0
+    for f in files():
+        size = len(f.data)
+        if size < 2 * PG or not os.stat(f.path).st_blocks % 16:
+            continue
+        head = bytearray(4096)
+        struct.pack_into('<3I', head, 1024, 1, size // 4096 - 1, 0)
+        head[4086:] = b'SWAPSPACE2'
+        with open(f.path, 'r+b', buffering=0) as fd:
+            os.pwrite(fd.fileno(), head, 0)
+        f.data[:4096] = head
+        if not os.stat(f.path).st_blocks % 16:
+            fail('%s: %s has no frag any more' % (name, f.path))
+        if not libc.swapon(f.path.encode(), 0):
+            fail('%s: swapon takes %s, which has a frag' % (name, f.path))
+            libc.swapoff(f.path.encode())
+        elif ctypes.get_errno() != errno.EINVAL:
+            fail('%s: swapon of %s: %s' % (name, f.path, os.strerror(ctypes.get_errno())))
+        f.check(name + ', swapon with a frag')
+        # With a page in place of the frag it is a good one, if it has no holes
+        os.truncate(f.path, size + 1)
+        f.data += bytes(1)
+        run('sync')
+        if not libc.swapon(f.path.encode(), 0):
+            n += 1
+            if libc.swapoff(f.path.encode()):
+                fail('%s: swapoff of %s' % (name, f.path))
+        f.check(name + ', swapon without a frag')
+    umount()
+    judge(get(len(old)), name + ' with frags in swap files')
+    if not n:
+        fail(name + ': no file was good for swap without its frag')
+    print('%s: %d files are good for swap without their frag' % (name, n), flush=True)
+
 def shut_down(rnd, name, old, opts):
     """After a shutdown nothing is possible, and the next mount finds what was synced. The first two ways of it store
     all before."""
@@ -2212,10 +2334,14 @@ def crashes(rnd, name, old, opts, count, seconds, tight):
             n = stop
             crash = bytes(disk)
             what = '%s, crash after write %d of %d' % (name, n, len(log))
+            img = None
             if os.access('/images/recover', os.X_OK):
                 img = hp_recovery(crash, what)
                 if img:
                     judge(img, what + ', recovery of HP', True, not done % 4)
+            new = repair(crash, what, img)
+            if done % 2:
+                crash, what = new, what + ', after fsck_advfs -y'
             put(crash, have)
             have = None
             if not mount(opts):
@@ -2303,10 +2429,14 @@ def name_crashes(rnd, name, old, opts, count, seconds):
             pos = stop
             crash = bytes(disk)
             what = '%s, new names, crash after write %d of %d' % (name, pos, len(log))
+            img = None
             if os.access('/images/recover', os.X_OK):
                 img = hp_recovery(crash, what)
                 if img:
                     judge(img, what + ', recovery of HP', True, not done % 4, True)
+            new = repair(crash, what, img)
+            if done % 2:
+                crash, what = new, what + ', after fsck_advfs -y'
             put(crash, have)
             have = None
             if not mount(opts):
@@ -2543,6 +2673,334 @@ def log_gap(rnd, name, old, opts):
             cuts += 1
     print('%s: %d cuts in the first record' % (name, cuts), flush=True)
 
+class Attrs:
+    """Extended attributes of files and directories: {path: {name: value}}"""
+    def __init__(self):
+        self.all = {}
+        for d, dirs, names in os.walk(M):
+            if '.tags' in dirs:
+                dirs.remove('.tags')
+            for x in ['.'] + names:
+                path = os.path.join(d, x)
+                if not os.path.islink(path) and (x == '.' or os.path.isfile(path)):
+                    self.all[path] = self.read(path)
+        some = sorted(self.all, key=lambda p: (not self.all[p], p))[:12]
+        self.all = {p: self.all[p] for p in some}
+
+    def read(self, path):
+        return {n: os.getxattr(path, n) for n in os.listxattr(path)}
+
+    def tree(self):
+        return {p: self.read(p) for p in self.all}
+
+    @staticmethod
+    def room(name):
+        """Name and value have 1548 bytes, and each is a multiple of 8"""
+        return (1548 - (len(name) - len('user.') + 1 + 7) // 8 * 8) // 8 * 8
+
+    @staticmethod
+    def judged(name, size):
+        """fixfdmn takes the header of a record for data. So it misses an mcell, and removes all attributes of a file, if
+        only 4 bytes of one are in its last mcell. Tru64 writes them like that."""
+        n = (len(name) - len('user.') + 1 + 7) // 8 * 8 + (size + 7) // 8 * 8
+        return n if n not in (240, 744, 1248) else 0
+
+    def op(self, rnd):
+        path = rnd.choice(list(self.all))
+        have = self.all[path]
+        mine = [n for n in have if not n.startswith('user.DEC_')]
+        kind = rnd.choice(('new', 'new', 'replace', 'replace', 'same size', 'remove', 'remove', 'data', 'chmod', 'errors'))
+        # The name takes 8 to 256 bytes, and with more than 130 it gets mcells for itself
+        size = rnd.choice((0, 1, 8, rnd.randrange(130), rnd.randrange(130), rnd.randrange(90, 240), rnd.randrange(1290), 1292))
+        if kind == 'new' and len(mine) < 40:
+            name = 'user.' + 'n%x' % rnd.randrange(1 << 32) + 'x' * rnd.choice((0, 0, 0, 3, 9, 100, 240))
+            size = min(size, self.room(name))
+            if not self.judged(name, size):
+                size -= 8
+            os.setxattr(path, name, value := rnd.randbytes(size), rnd.choice((0, os.XATTR_CREATE)))
+            have[name] = value
+        elif kind in ('replace', 'same size') and mine:
+            name = rnd.choice(mine)
+            size = len(have[name]) if kind == 'same size' else min(size, self.room(name))
+            if not self.judged(name, size):
+                size -= 8
+            os.setxattr(path, name, value := rnd.randbytes(size), rnd.choice((0, os.XATTR_REPLACE)))
+            have[name] = value
+        elif kind == 'remove' and mine:
+            name = rnd.choice(mine)
+            os.removexattr(path, name)
+            del have[name]
+        elif kind == 'data' and os.path.isfile(path) and 'quota.' not in path:
+            with open(path, 'r+b') as f:
+                f.write(b'data')
+        elif kind == 'chmod':
+            acl = any(n.startswith('user.DEC_') for n in have)
+            mode = stat.S_IMODE(os.stat(path).st_mode) ^ 0o020
+            self.refused(errno.EOPNOTSUPP if acl else 0, lambda: os.chmod(path, mode), 'chmod of ' + path)
+        elif kind == 'errors':
+            self.refused(errno.ENOSPC, lambda: os.setxattr(path, 'user.long', bytes(1537)), 'too long')
+            self.refused(errno.ENODATA, lambda: os.setxattr(path, 'user.none', b'x', os.XATTR_REPLACE), 'replace')
+            self.refused(errno.ENODATA, lambda: os.removexattr(path, 'user.none'), 'remove')
+            self.refused(errno.EPERM, lambda: os.setxattr(path, 'user.DEC_ACL_ACC', b'x'), 'an ACL')
+            self.refused(errno.EPERM, lambda: os.removexattr(path, 'user.DEC_ACL_ACC'), 'the end of an ACL')
+            # rwx for the owner, nothing for others: Tru64 would not enforce it
+            acl = struct.pack('<I' + 'HHI' * 3, 2, 1, 7, 0xffffffff, 4, 0, 0xffffffff, 32, 0, 0xffffffff)
+            for n in 'trusted.x', 'security.x', 'system.posix_acl_access', 'system.posix_acl_default':
+                self.refused(errno.EOPNOTSUPP, lambda: os.setxattr(path, n, acl), n)
+            for name in mine[:1]:
+                self.refused(errno.EEXIST, lambda: os.setxattr(path, name, b'x', os.XATTR_CREATE), 'create')
+        return path
+
+    def refused(self, want, call, what):
+        try:
+            call()
+            got = 0
+        except OSError as e:
+            got = e.errno
+        if got != want:
+            fail('%s: error %s, not %s' % (what, errno.errorcode.get(got), errno.errorcode.get(want)))
+
+    def check(self, what):
+        for path, want in self.all.items():
+            have = self.read(path)
+            if have != want:
+                diff = [n for n in have.keys() | want.keys() if have.get(n) != want.get(n)]
+                fail('%s: %s: %d of %d attributes: %s' % (what, path, len(diff), len(want), sorted(diff)[0][:40]))
+
+def attrs(rnd, name, old, opts, count):
+    put(old)
+    if not mount(opts):
+        return
+    a = Attrs()
+    # All lengths around the borders between small and large, and between mcells
+    path = M + '/lengths'
+    open(path, 'w').close()
+    a.all[path] = {}
+    borders = [-1, 0, 1, 7, 8, 9] + [x + d for x in (122, 228, 236 + 244, 236 + 2 * 252, 236 + 4 * 252, 1536) for d in (-9, -8, -7, -1, 0, 1)]
+    for size in borders:
+        if 0 <= size <= 1536 and a.judged('user.l%d' % size, size):
+            os.setxattr(path, 'user.l%d' % size, value := rnd.randbytes(size))
+            a.all[path]['user.l%d' % size] = value
+    a.check(name + ' lengths')
+    # Somebody reads while they change
+    reader = os.fork()
+    if not reader:
+        while True:
+            for p in a.all:
+                try:
+                    for n in os.listxattr(p):
+                        try:
+                            os.getxattr(p, n)
+                        except OSError as e:
+                            if e.errno not in (errno.ENODATA, errno.ERANGE):
+                                raise
+                except OSError as e:
+                    if e.errno != errno.ERANGE:
+                        print('FAIL: reader: %s' % e, flush=True)
+                        os._exit(1)
+    for i in range(count):
+        a.op(rnd)
+        if rnd.random() < 0.02:
+            run('sh', '-c', 'echo 3 > /proc/sys/vm/drop_caches')
+        if rnd.random() < 0.02:
+            a.check(name + ' attributes')
+        if i == count // 2:
+            run('sync')
+            crash, want = get(len(old)), copy.deepcopy(a.all)
+    if os.waitpid(reader, os.WNOHANG)[0]:
+        fail(name + ': the reader has ended')
+    else:
+        os.kill(reader, 9)
+        os.waitpid(reader, 0)
+    a.check(name + ' attributes')
+    umount()
+    clean = get(len(old))
+    judge(clean, name + ' attributes')
+    keep(clean, name + '-attrs')
+    if mount(opts.replace('tru64_write', 'norecovery')):
+        a.check(name + ' attributes, unmounted')
+        umount()
+    a.all = want
+    if os.access('/images/recover', os.X_OK):
+        img = hp_recovery(crash, name)
+        if img:
+            judge(img, name + ' attributes, recovery of HP', deleted=True)
+            put(img)
+            if mount(opts.replace('tru64_write', 'norecovery')):
+                a.check(name + ' attributes, after the recovery of HP')
+                umount()
+    put(crash)
+    if mount(opts):
+        a.check(name + ' attributes, after a crash')
+        # Nothing of them stays after the files
+        os.unlink(path)
+        del a.all[path]
+        for i in range(400):
+            a.op(rnd)
+        many = M + '/crowd'
+        os.mkdir(many)
+        a.all[many] = {}
+        for i in range(600):
+            os.setxattr(many, 'user.many%d' % i, value := b'%d' % i * 40)
+            a.all[many]['user.many%d' % i] = value
+        a.check(name + ' many attributes')
+        a.refused(errno.ENOSPC, lambda: [os.setxattr(many, 'user.more%d' % i, bytes(1400)) for i in range(1000)], 'no end')
+        a.all[many] = a.read(many)
+        # Without them the mcells are free again
+        for n in list(a.all[many]):
+            os.removexattr(many, n)
+        os.rmdir(many)
+        del a.all[many]
+        a.check(name + ' more attributes after a crash')
+        umount()
+        judge(get(len(old)), name + ' more attributes after a crash')
+    print('%s: %d attributes of %d files' % (name, sum(len(x) for x in a.all.values()), len(a.all)), flush=True)
+
+def damaged_attrs(name, old, opts):
+    """Records of attributes with wrong lengths, and mcells of another file, are errors. Flags of users stay."""
+    put(old)
+    if not mount(opts):
+        return
+    path, names, size = M + '/damaged', ['user.dmg%02d' % i for i in range(8)], 72
+    open(path, 'w').close()
+    for n in names:
+        os.setxattr(path, n, n.encode() * 9)        # 100 bytes each
+    tag = os.stat(path).st_ino
+    umount()
+    good = get(len(old))
+    places = {}
+    for b, first, end in reserved(good, 4):
+        for cell in (b + p * PG + 16 + c * 292 for p in range(end - first) for c in range(28)):
+            if struct.unpack_from('<I', good, cell + 8)[0] != tag or struct.unpack_from('<i', good, cell + 16)[0] <= 0:
+                continue
+            off = 0
+            while off <= 264:
+                n, kind = struct.unpack_from('<HB', good, cell + 24 + off)
+                if not kind:
+                    break
+                if kind == 19:
+                    places.setdefault(cell, []).append((off, n, 'user.' + good[cell + 24 + off + 28:].split(b'\0', 1)[0][:20].decode()))
+                off += (n + 3) // 4 * 4
+    # The mcell that only has attributes, with two of them
+    two = [(c, p) for c, p in places.items() if len(p) == 2 and p[0][0] == 0]
+    if not two:
+        fail('%s: no mcell with two attributes: %s' % (name, places))
+        return
+    cell, ((_, _, one), (off, _, _)) = two[0]
+    rec, deleted = cell + 24, 1 << 57
+    head = lambda n: struct.pack('<HBBQ', n, 19, 0, deleted)
+    for what, at, data in (('length 0', off, head(0)), ('length 4', off, head(4)), ('length 27', off, head(27)),
+                           ('a length behind the mcell', off, head(264 - off + 8)),
+                           ('a header at the end', off, head(264 - off)),
+                           ('another number', -16 + 4, struct.pack('<I', 0x4321)), ('another fileset', -8, struct.pack('<I', 77))):
+        img = bytearray(good)
+        img[rec + at:rec + at + len(data)] = data
+        if what == 'a header at the end':
+            img[rec + 264:rec + 268] = struct.pack('<HBB', 4, 19, 0)
+        put(bytes(img))
+        if not mount(opts):
+            continue
+        try:
+            os.removexattr(path, one)
+            fail('%s: removed an attribute beside one with %s' % (name, what))
+        except OSError as e:
+            if e.errno != errno.EUCLEAN:
+                fail('%s: %s: %s' % (name, what, e))
+        if at == off and os.getxattr(path, one) != one.encode() * 9:
+            fail('%s: %s: another value' % (name, what))
+        # Others can be changed, and nothing waits for ever
+        beside = M + '/beside'
+        open(beside, 'w').close()
+        os.setxattr(beside, 'user.a', b'x')
+        os.removexattr(beside, 'user.a')
+        os.unlink(beside)
+        umount(True)
+        now = get(len(old))
+        if now[rec:rec + 268] != bytes(img[rec:rec + 268]):
+            fail('%s: %s: the mcell has changed' % (name, what))
+    # Programs of Tru64 can set flags for themselves
+    img = bytearray(good)
+    img[rec + 4:rec + 11] = bytes(range(1, 8))
+    for value in b'y' * size, b'z' * 20, b'z' * 1000:
+        put(bytes(img))
+        if not mount(opts):
+            return
+        os.setxattr(path, one, value)
+        if os.getxattr(path, one) != value:
+            fail(name + ': an attribute with flags: another value')
+        umount()
+        now, seen = get(len(old)), []
+        key = one[5:].encode() + b'\0'
+        for b, first, end in reserved(now, 4):
+            area = now[b:b + (end - first) * PG]
+            i = area.find(key)
+            while i >= 0:
+                flags, = struct.unpack_from('<Q', area, i - 24)
+                if area[i - 26] == 19 and not flags & deleted:
+                    seen.append(flags & (1 << 56) - 1)
+                i = area.find(key, i + 1)
+        if seen != [int.from_bytes(bytes(range(1, 8)), 'little')]:
+            fail('%s: flags of an attribute with %d bytes: %s' % (name, len(value), seen))
+        judge(now, name + ' flags of an attribute')
+    print('%s: damaged attributes' % name, flush=True)
+
+def attr_crashes(rnd, name, old, opts, count, seconds):
+    """What was synced is there, and of each change all or nothing"""
+    put(old)
+    size = len(old) // 512
+    if run('dmsetup', 'create', 'lw', '--table', '0 %d log-writes %s %s' % (size, VDA, VDB)).returncode:
+        sys.exit('FAIL: no dm-log-writes')
+    if not mount(opts, LW):
+        return
+    a = Attrs()
+    marks, states = [], [copy.deepcopy(a.all)]
+    for i in range(count):
+        run('sync')
+        run('dmsetup', 'message', 'lw', '0', 'mark', 'm%d' % i)
+        marks.append(len(states) - 1)
+        for k in range(rnd.randrange(1, 60)):
+            path = a.op(rnd)
+            states.append({**states[-1], path: dict(a.all[path])})
+            if not rnd.randrange(10):
+                fd = os.open(path, os.O_RDONLY)
+                os.fsync(fd)
+                os.close(fd)
+    umount()
+    run('dmsetup', 'remove', 'lw')
+    log = recorded(VDB)
+    at = [i for i, x in enumerate(log) if x[0] & MARK]
+    fua = [i + 1 for i, x in enumerate(log) if x[0] & FUA and i > at[0]]
+    points = sorted(set(rnd.choice(fua) for i in range(40)) | set(rnd.randrange(at[0] + 1, len(log)) for i in range(40)))
+    end = time.monotonic() + seconds
+    done, have = 0, None
+    for some in [points[k::3] for k in range(3)]:
+        disk, pos = bytearray(old), 0
+        for stop in some:
+            if time.monotonic() > end or bad > 5:
+                break
+            for flags, off, data in log[pos:stop]:
+                if not flags & MARK:
+                    disk[off:off + len(data)] = data
+            pos = stop
+            crash = bytes(disk)
+            what = '%s, attributes, crash after write %d of %d' % (name, pos, len(log))
+            if os.access('/images/recover', os.X_OK):
+                img = hp_recovery(crash, what)
+                if img:
+                    judge(img, what + ', recovery of HP', True, not done % 4)
+            put(crash, have)
+            have = None
+            if not mount(opts):
+                continue
+            k = max(i for i in range(count) if at[i] < pos)
+            if a.tree() not in states[marks[k]:marks[k + 1] + 1 if k + 1 < count else None]:
+                fail(what + ': attributes as after none of the changes')
+            umount()
+            have = get(len(old))
+            judge(have, what, True, False)
+            done += 1
+    print('%s, attributes: %d crashes in %d writes, %d records' % (name, done, len(log), len(fua)), flush=True)
+
 seed = int(os.environ.get('SEED') or struct.unpack('<I', os.urandom(4))[0])
 print('SEED=%d' % seed, 'judges:', *[x for x in ('check.py', 'fixfdmn', 'recover') if os.path.exists('/images/' + x)],
       flush=True)
@@ -2553,12 +3011,19 @@ me = open('/out/test').read()
 crash = 'crash' in me
 names = 'names' in me
 frags = 'frags' in me
-cases = ['v4-frags', 'v4-dirs', 'v4-tags'] if frags else ['v4-basic', 'v4-extents', 'v4-sparse']
+attributes = 'attrs' in me
+cases = ['v4-frags', 'v4-dirs', 'v4-tags'] if frags else ['v4-proplists', 'v4-basic'] if attributes else ['v4-basic', 'v4-extents', 'v4-sparse']
 for name in [c for c in cases if c in me] or cases:
     old = used_up(open('/images/%s.img' % name, 'rb').read())
     opts = 'tru64_write,fileset=' + name[3:]
     t = time.monotonic()
-    if names:
+    if attributes:
+        if crash:
+            attr_crashes(rnd, name, old, opts, 20, 80)
+        else:
+            attrs(rnd, name, old, opts, 1500)
+            damaged_attrs(name, old, opts)
+    elif names:
         if crash:
             name_crashes(rnd, name, old, opts, 20, 80)
             log_gap(rnd, name, old, opts)
@@ -2581,6 +3046,8 @@ for name in [c for c in cases if c in me] or cases:
         damaged_groups(name, old, opts)
         deleted_frags(rnd, name, old, opts)
         full_frags(rnd, name, old, opts)
+        if name == 'v4-frags':              # the others have no large files with frags
+            swap_frag(name, old, opts)
     elif not crash:
         histories(rnd, name, old, opts, 250)
         grow_bmt(rnd, name, old, opts)
@@ -2588,6 +3055,7 @@ for name in [c for c in cases if c in me] or cases:
         reserved_full(rnd, name, old, opts)
         together(rnd, name, old, opts, 12)
         shut_down(rnd, name, old, opts)
+        swap(name, old, opts)
         fsx(rnd, name, old, opts)
         fsx(rnd, name, old, opts, ('-Z', '-R', '-W', '-r', '512', '-w', '512'))
         full(rnd, name, old, opts)
@@ -2602,7 +3070,7 @@ for name in [c for c in cases if c in me] or cases:
         for tight in False, True:
             crashes(rnd, name, old, opts, 25, 40, tight)
     print('%s: %d s' % (name, time.monotonic() - t), flush=True)
-if not names and not frags and not crash:
+if not names and not frags and not attributes and not crash:
     large()
 if names and not crash:
     for name in 'v4-dirs', 'v4-proplists':
