@@ -98,6 +98,7 @@ extern int verbose;
 #define printk(...)		trace(__VA_ARGS__)
 #define pr_err(fmt, id, ...)	trace("module: " fmt, ##__VA_ARGS__)
 #define pr_info			pr_err
+#define advfs_err(sb, fmt, ...)	trace("module: " fmt, ##__VA_ARGS__)
 #define pr_err_ratelimited	pr_err
 
 void warned(const char *file, int line);
@@ -299,6 +300,7 @@ struct advfs_ftx_rec {
 struct advfs_ftx_slot;
 
 struct advfs_ftx_agent {
+	const char *name;
 	int (*redo_fn)(struct super_block *sb, const void *data, uint32_t len);
 	int (*undo_fn)(struct super_block *sb, const void *data, uint32_t len);
 };

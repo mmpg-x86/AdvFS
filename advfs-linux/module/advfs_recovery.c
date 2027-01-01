@@ -32,6 +32,8 @@ struct advfs_txn_scan {
 	uint32_t commit_lsn;	/* LSN of the commit record */
 	bool     committed;
 	bool     partial;	/* some of its records are not in the log */
+	uint32_t bad;		/* LSN of a damaged record behind the last
+				 * transaction, or 0 */
 	struct advfs_rec_entry *records;
 	uint32_t nr_records;
 	uint32_t alloc_records;
@@ -577,7 +579,7 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 	struct advfs_journal *j = &sbi->journal;
 	struct advfs_log_map map = { .nr = j->log_pg_count };
 	advfs_log_pg_t *pg;
-	uint32_t p, lsn, lo, top, end = 0, inside = 0, gap = 0;
+	uint32_t p, lsn, lo, top, end = 0, inside = 0, gap = 0, bad = 0;
 	bool newest = true;
 	/* Pending records not yet assigned to a txn */
 	struct advfs_rec_entry *pending = NULL;
@@ -712,6 +714,8 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 			txn->commit_lsn = lsn;
 			txn->partial = first != 0 &&
 			    (first < lo || first > lsn);
+			txn->bad = bad;
+			bad = 0;
 			/* Commit records without the third word come from
 			 * a module that did not track it: replay all. */
 			scan->stable_lsn = nr_words >= 3 ? words[2] : 0;
@@ -737,32 +741,22 @@ advfs_log_scan_all(struct advfs_sb_info *sbi, struct advfs_log_scan *scan)
 
 		rh = (advfs_log_rec_hdr_t *)&pg->data[0];
 
-		/* Extract payload after record header */
-		if (rh->wordCnt <= ADVFS_LOG_REC_HDR_WORDS)
-			continue; /* empty record */
-
+		/* Every page of the log has one record. If it cannot be read,
+		 * it can as well be a commit record. Agent 0 is that of a
+		 * commit record, and a record is either redo or undo. */
 		payload = &pg->data[ADVFS_LOG_REC_HDR_WORDS];
 		payload_words = rh->clientWordCnt;
-		/* H1 fix (review): bounds check untrusted on-disk value */
-		if (payload_words > ADVFS_DATA_WORDS_PG ||
-		    payload_words < 2)
+		if (rh->wordCnt <= ADVFS_LOG_REC_HDR_WORDS ||
+		    payload_words < 2 || payload_words >
+		    ADVFS_DATA_WORDS_PG - ADVFS_LOG_REC_HDR_WORDS ||
+		    payload[0] == 0 || payload[1] > 1) {
+			bad = lsn;
 			continue;
+		}
 
 		agent_id = payload[0];
 		is_redo_flag = payload[1];
-
-		/* Agent 0 is the commit record's; anything else it has
-		 * is not a record */
-		if (agent_id == 0)
-			continue;
-
 		data_len = (payload_words - 2) * 4;
-
-		/* M3 fix (review): cap allocation from untrusted on-disk value */
-		if (data_len > ADVFS_PGSZ) {
-			WARN_ON_ONCE(1);
-			continue;
-		}
 
 		if (nr_pending >= alloc_pending) {
 			uint32_t new_alloc = alloc_pending ?
@@ -841,6 +835,60 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
+/* Before anything is changed                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Whether all records that are needed are there and of a kind that is known. A
+ * log without one of them is damaged, and a replay that leaves it out would
+ * look as if all was well. Behind the last transaction that is complete, it
+ * looks like a write that did not end.
+ */
+static int advfs_recovery_check(struct advfs_sb_info *sbi,
+    const struct advfs_log_scan *scan)
+{
+	const struct advfs_ftx_agent *ag;
+	uint32_t i, r;
+
+	for (i = 0; i < scan->nr_txns; i++) {
+		const struct advfs_txn_scan *txn = &scan->txns[i];
+
+		/* See advfs_recovery_redo_pass() */
+		if (txn->committed && txn->commit_lsn <= scan->stable_lsn)
+			continue;
+		/* Nothing overwrites the records of a transaction whose
+		 * pages can still be missing; without them it cannot be
+		 * replayed in part. */
+		if (txn->committed && txn->partial) {
+			advfs_err(sbi->sb, "recovery: records of the transaction at LSN %u are missing\n",
+			    txn->commit_lsn);
+			return -EUCLEAN;
+		}
+		if (txn->bad > scan->stable_lsn) {
+			advfs_err(sbi->sb, "recovery: the record at LSN %u is damaged\n",
+			    txn->bad);
+			return -EUCLEAN;
+		}
+		for (r = 0; r < txn->nr_records; r++) {
+			const struct advfs_rec_entry *rec = &txn->records[r];
+
+			if (rec->is_redo != txn->committed)
+				continue;
+			ag = rec->agent_id < ADVFS_FTX_MAX_AGENTS ?
+			    &sbi->ftx.agents[rec->agent_id] : NULL;
+			/* Some have no data of their own, and no functions */
+			if (ag && ag->name && (txn->committed || ag->undo_fn ||
+			    !ag->redo_fn))
+				continue;
+			advfs_err(sbi->sb, "recovery: the record at LSN %u is of an unknown kind (%u)\n",
+			    rec->lsn, rec->agent_id);
+			return -EUCLEAN;
+		}
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Pass 0: Undo incomplete transactions                               */
 /* ------------------------------------------------------------------ */
 
@@ -867,17 +915,9 @@ advfs_recovery_undo_pass(struct advfs_sb_info *sbi,
 			if (rec->is_redo)
 				continue; /* only process undo records */
 
-			if (rec->agent_id >= ADVFS_FTX_MAX_AGENTS) {
-				WARN_ON_ONCE(1);
-				continue;
-			}
-
 			ag = &sbi->ftx.agents[rec->agent_id];
-			if (!ag->undo_fn) {
-				if (rec->agent_id != 0)
-					WARN_ON_ONCE(1);
-				continue;
-			}
+			if (!ag->undo_fn)
+				continue; /* root agents have no payload */
 
 			err = ag->undo_fn(sb, rec->data, rec->data_len);
 			if (err) {
@@ -926,16 +966,6 @@ advfs_recovery_redo_pass(struct advfs_sb_info *sbi,
 		if (txn->commit_lsn <= scan->stable_lsn)
 			continue;
 
-		/* Nothing overwrites the records of a transaction whose
-		 * pages can still be missing; without them it cannot be
-		 * replayed in part. */
-		if (txn->partial) {
-			printk(KERN_ERR
-			    "advfs: recovery: records of the transaction at LSN %u are missing\n",
-			    txn->commit_lsn);
-			return -EUCLEAN;
-		}
-
 		/* Walk records in FORWARD order */
 		for (r = 0; r < txn->nr_records; r++) {
 			struct advfs_rec_entry *rec = &txn->records[r];
@@ -944,11 +974,6 @@ advfs_recovery_redo_pass(struct advfs_sb_info *sbi,
 			if (!rec->is_redo ||
 			    advfs_agent_is_dir(rec->agent_id) != dirs)
 				continue;
-
-			if (rec->agent_id >= ADVFS_FTX_MAX_AGENTS) {
-				WARN_ON_ONCE(1);
-				continue;
-			}
 
 			ag = &sbi->ftx.agents[rec->agent_id];
 			if (!ag->redo_fn)
@@ -1101,6 +1126,10 @@ int advfs_recovery(struct advfs_sb_info *sbi)
 
 	printk(KERN_INFO "advfs: recovery: %u transactions found, "
 	    "%u committed\n", scan.nr_txns, count_committed(&scan));
+
+	err = advfs_recovery_check(sbi, &scan);
+	if (err)
+		goto fail;
 
 	/* Pass 0: undo incomplete transactions */
 	err = advfs_recovery_undo_pass(sbi, &scan);

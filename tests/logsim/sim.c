@@ -434,6 +434,7 @@ static int do_mount(void)
 	vol.vd_index = 1;
 	sbi.journal.log_blk = LOG_START;
 	sbi.journal.log_pg_count = nr_pages;
+	sbi.ftx.agents[1].name = "test";
 	sbi.ftx.agents[1].redo_fn = redo;
 	for (i = 0; i < BLOCKS; i++) {
 		cached[i] = disk[i];
