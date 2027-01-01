@@ -618,6 +618,15 @@ that of the volume does not count as a smaller one: one that ends before two
 files of the volume itself, or before its storage bitmap if that is really
 there.
 
+The length of the storage bitmap can be damaged, too.  `fsck_advfs` reserves
+only as many of its pages as the larger size needs, of the one that the volume
+says and that of the device.  So a file behind them keeps its blocks.  If the
+others reach over other metadata, nothing is repaired: `the storage bitmap is too
+long, and reaches over other metadata`.  The place can be damaged as well: see
+[A wrong place of the storage bitmap](#a-wrong-place-of-the-storage-bitmap).
+For such a volume its message is printed instead of the second line about the
+sizes.
+
 `-S` does not get the contents of the file with the damaged header: the copy
 reads as zeros, with `not complete: the file has no valid extent record`.  To
 settle it, first make a copy of all volumes.
@@ -679,6 +688,60 @@ records that cannot be applied.
 
 A journal cannot be replayed if, for example, it has lost a page that it needs:
 see [Where the journal ends](advfs-replay.md#where-the-journal-ends).
+
+### A wrong place of the storage bitmap
+
+A volume says where its storage bitmap is.  The page there looks like the bitmap
+if it has the first blocks of the volume's metadata files as in use.  If it does
+not, and a file has its data there, each change of the bitmap would write into
+that file.  `fsck_advfs` then does not write the bitmap, and allocates and frees
+nothing on that volume.  `-y` says:
+
+```
+The storage bitmap of volume <v> was not repaired: where the volume says that it is, a file has its data.
+```
+
+The exit status is 4, and there is one such line for each volume.  `-n` and `-p`
+do not print it.  They show the errors that come from the wrong place, often very
+many `are in use, but marked free`.
+
+- If the map of the file is whole, `-y` can move the file: it gives it a copy in
+  other blocks.  Then the bitmap is written to the place that the volume says,
+  and the volume can end clean.
+- If the file cannot be moved then, the bitmap is not written.  If another
+  repair, or the journal, has changed that page in memory by then, nothing at
+  all is written.  `-p` moves no file and writes nothing, and says that `-y`
+  makes all repairs.
+- If the extent map of the file has a damaged header, the file stays as it is,
+  with `tag <n>: the record with its extent map has a damaged header, and the
+  volume says that its storage bitmap is where the file has its blocks`.  The
+  other repairs of `-y` are made.
+
+If the owners of the blocks cannot be found out, the bitmap also stays as it is
+where its place is in doubt.
+
+The better way is to correct the place, as `-y` otherwise takes the wrong one:
+
+1. Make a copy of all volumes, or save the files with `-S` first.  `-S` cannot
+   copy the contents of a file with a damaged header.
+2. `advfsdb <volume> block 32 as bmt` shows the place in `Cell 1  [storage
+   bitmap]`, as `vdBlk`.
+3. Find the right block `<b>`.  For a volume that `mkfs_advfs` made, make a new
+   one of the same size in an empty file.  `advfsdb <new> volumes` shows where
+   its storage bitmap is.  Then look with `advfsdb <volume> block <b> as sbm`:
+   the blocks of the RBMT, the tag directory and the BMT, which
+   `advfsdb <volume> volumes` shows, must be in its `allocated` ranges.  If they
+   are not, this is not the place.
+4. Write `<b>` as four bytes, the lowest first.  For block 3248 this is:
+
+   ```
+   $ advfsdb --rw <volume> poke 32 398 b00c0000
+   ```
+
+5. Run `fsck_advfs -n`, and then `-y` if it still finds errors.
+
+These commands were tried on copies of a 64 MiB volume of `mkfs_advfs`, for
+volume 1.
 
 ## When the volume is written
 
