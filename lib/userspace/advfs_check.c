@@ -43,6 +43,8 @@ struct volst {
 	uint8_t		*dup;		/* blocks with several owners */
 	uint8_t		*sbm;		/* the storage bitmap */
 	bool		 sbm_doubt;	/* it can be at a wrong place */
+	bool		 sbm_away;	/* it is at a wrong place, or erased */
+	bool		 sbm_taken;	/* and a file has its data there */
 	uint8_t		*maps;		/* blocks that a file has on disk */
 	uint32_t	 ndup;
 	uint32_t	 pad;		/* mkfs has blocks below this one, and */
@@ -158,6 +160,10 @@ struct ck {
 					 * places that say so stay as they are */
 	bool		 sizes_kept;	/* so far */
 	bool		 sbm_kept;	/* a storage bitmap stays as it is */
+	bool		 spoiled;	/* nothing may be written, see
+					 * check_sbm() */
+	bool		 taken[ADVFS_MAX_VDI];	/* volumes with a file's data
+					 * where they say that the bitmap is */
 	bool		 waits;		/* hold is only for now */
 	bool		 hold;		/* only report */
 	bool		 no_leaks;	/* the first round found none */
@@ -3774,6 +3780,21 @@ has_leaks(const struct ck *ck, const struct volst *s, uint8_t *map)
 	return false;
 }
 
+/* Whether an mcell with a damaged header has a block */
+static bool
+raw_has(const struct ck *ck, uint32_t vd, uint32_t b)
+{
+	const struct raw *r;
+	uint32_t i;
+
+	for (i = 0; i < ck->nraw; i++) {
+		r = &ck->raw[i];
+		if (r->ref.vd == vd && b >= r->blk && b - r->blk < r->cnt)
+			return true;
+	}
+	return false;
+}
+
 /*
  * Find out which blocks the mcells have, all of them: also those of files that
  * have no name or no tag, or a damaged header.  False if that is not possible.
@@ -3824,6 +3845,113 @@ map_owners(struct ck *ck)
 	}
 	ck->own = OWN_KNOWN;
 	return true;
+}
+
+/* How many pages a storage bitmap has at least for the size of its volume */
+static uint32_t
+sbm_need(const struct volst *s)
+{
+	return (s->pgs - 1U) / ADVFS_SBM_BITS + 1U;
+}
+
+/* Whether a page at the place of the storage bitmap is another one in memory
+ * than on the disk, so that it would be written */
+static bool
+sbm_changed(const struct ck *ck, uint32_t vol)
+{
+	const advfs_volume_t *v = &ck->dom->vol[vol];
+	const advfs_map_t *m = &v->rsv[ADVFS_RSV_SBM];
+	uint32_t i, n;
+
+	for (i = 0; i < m->nrun; i++) {
+		for (n = 0; n < m->run[i].cnt && m->run[i].page + n <
+		    sbm_need(&ck->vol[vol]); n++) {
+			if (advfs_vol_changed(v, m->run[i].blk + n))
+				return true;
+		}
+	}
+	return false;
+}
+
+/* How many of the blocks at the place of the storage bitmap are in the map of a
+ * file, as it is now.  Only maps without an error. */
+static uint32_t
+sbm_files(struct ck *ck, uint32_t vol)
+{
+	const advfs_map_t *m = &ck->dom->vol[vol].rsv[ADVFS_RSV_SBM];
+	const uint32_t most = sbm_need(&ck->vol[vol]);
+	uint32_t num, i, k, page, n = 0;
+	const advfs_run_t *x, *y;
+	advfs_file_t f;
+	int rc;
+
+	for (num = ADVFS_TAG_FILESET; num < ck->ntags; num++) {
+		rc = advfs_file_open(ck->dom, num, &f);
+		if (rc == ADVFS_E_NOMEM)
+			ck->nomem = true;
+		if (rc != ADVFS_E_OK)
+			continue;
+		for (i = 0; i < m->nrun && f.map.err == ADVFS_MAP_OK; i++) {
+			x = &m->run[i];
+			for (k = 0; k < f.map.nrun; k++) {
+				y = &f.map.run[k];
+				if (y->vd != ck->vol[vol].vd ||
+				    y->blk == ADVFS_XTNT_TERM)
+					continue;
+				for (page = 0; page < x->cnt &&
+				    x->page + page < most; page++)
+					n += x->blk + page >= y->blk &&
+					    x->blk + page - y->blk < y->cnt;
+			}
+		}
+		advfs_file_close(&f);
+	}
+	return n;
+}
+
+/*
+ * Whether the storage bitmap of a volume is where a file has its data, and that
+ * cannot be moved as its map is damaged.  Each change of the bitmap would write
+ * to that, so nothing may be allocated or freed there.  It is the right place
+ * if what is there looks like the bitmap.
+ */
+static void
+sbm_places(struct ck *ck)
+{
+	const advfs_run_t *x;
+	struct volst *s;
+	uint32_t i, k, b, n, cnt;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		const advfs_map_t *m = &ck->dom->vol[i].rsv[ADVFS_RSV_SBM];
+
+		s = &ck->vol[i];
+		if (s->sbm == NULL || advfs_vol_sbm_there(&ck->dom->vol[i]))
+			continue;
+		s->sbm_away = true;
+		if (!map_owners(ck)) {
+			s->sbm_taken = s->sbm_doubt;
+		} else {
+			for (k = 0, cnt = 0; k < m->nrun; k++) {
+				x = &m->run[k];
+				for (n = 0; n < x->cnt &&
+				    x->page + n < sbm_need(s); n++) {
+					b = x->blk + n;
+					if (b >= s->pgs)
+						continue;
+					cnt += bit_get(s->own, b);
+					cnt += bit_get(s->twice, b);
+					cnt += raw_has(ck, s->vd, b);
+				}
+			}
+			s->sbm_taken = cnt > 0 && cnt != sbm_files(ck, i);
+		}
+		if (s->sbm_taken) {
+			s->sbm_doubt = true;
+			/* A replay can change the page as well */
+			ck->res->shared = true;
+		}
+	}
 }
 
 /* Whether some block of the domain is in use without an owner.  It can be one
@@ -3888,6 +4016,44 @@ chain_shared(struct ck *ck, const advfs_cell_ref_t *c)
 	return false;
 }
 
+/* Whether a volume says that its storage bitmap is at this block, and it can be
+ * that of a file, see sbm_places() */
+static bool
+sbm_wrong(const struct ck *ck, const struct volst *s, uint32_t b)
+{
+	const advfs_map_t *m = &ck->dom->vol[s - ck->vol].rsv[ADVFS_RSV_SBM];
+	const uint32_t most = sbm_need(s);
+	const advfs_run_t *x;
+	uint32_t i;
+
+	for (i = 0; i < m->nrun && s->sbm_taken; i++) {
+		x = &m->run[i];
+		if (b >= x->blk && b - x->blk < x->cnt &&
+		    x->page + (b - x->blk) < most)
+			return true;
+	}
+	return false;
+}
+
+/* Whether one of the blocks in c, which has a damaged header, is such a one */
+static bool
+map_sbm_wrong(struct ck *ck, const advfs_cell_ref_t *c)
+{
+	const struct volst *s = vol_st(ck, c->vd);
+	const struct raw *r;
+	uint32_t i, k;
+
+	for (i = 0; i < ck->nraw && s->sbm_taken; i++) {
+		r = &ck->raw[i];
+		if (!cell_in(&r->ref, c, 1))
+			continue;
+		for (k = 0; k < r->cnt; k++)
+			if (sbm_wrong(ck, s, r->blk + k))
+				return true;
+	}
+	return false;
+}
+
 /*
  * Whether another mcell has a block of those in c, which has a damaged header,
  * or the volume itself uses it.  *same: the other one has a damaged header as
@@ -3908,7 +4074,8 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 		if (!cell_in(&r->ref, c, 1))
 			continue;
 		for (b = r->blk; b - r->blk < r->cnt; b++) {
-			if (!bit_get(s->own, b) && !bit_get(s->rsv, b))
+			if (!bit_get(s->own, b) && (!bit_get(s->rsv, b) ||
+			    sbm_wrong(ck, s, b)))
 				continue;
 			*behind = least != 0 && b >= least;
 			if (!*behind) {
@@ -4043,6 +4210,12 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
 		    "has a damaged header, and so has another one with the "
 		    "same blocks", num);
+		return true;
+	}
+	if (map_sbm_wrong(ck, &f->cell)) {
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header, and the volume says that its "
+		    "storage bitmap is where the file has its blocks", num);
 		return true;
 	}
 	/* The rest can be most of the file, and good.  But a copy of the block
@@ -5886,9 +6059,18 @@ check_sbm(struct ck *ck)
 		/* A file needs the smaller size of this volume.  To write the
 		 * bitmap to a wrong place would make that look right, and rule
 		 * the size out. */
-		ck->hold = i < ADVFS_MAX_VDI && ck->stake[i] != UINT32_MAX &&
-		    s->sbm_doubt;
-		ck->sbm_kept |= ck->hold;
+		if (s->sbm_away && !s->sbm_taken && sbm_files(ck, i) > 0)
+			s->sbm_taken = true;	/* it was not moved */
+		if (s->sbm_taken) {
+			/* But what was allocated for others, maybe in a round
+			 * before, can be in its data now */
+			ck->spoiled |= sbm_changed(ck, i);
+			if (i < ADVFS_MAX_VDI)
+				ck->taken[i] = true;
+		}
+		ck->hold = s->sbm_taken || (i < ADVFS_MAX_VDI &&
+		    ck->stake[i] != UINT32_MAX && s->sbm_doubt);
+		ck->sbm_kept |= ck->hold && !s->sbm_taken;
 		ck->hold |= hold;
 		ck->res->ntotal += s->pgs;
 		for (b = 0, from = 0, prev = 0; b <= s->pgs; b++) {
@@ -6771,6 +6953,8 @@ round_init(struct ck *ck)
 	ck->own = OWN_NOT_YET;
 	memset(ck->stake, 0xff, sizeof(ck->stake));
 	ck->sbm_kept = false;
+	memset(ck->taken, 0, sizeof(ck->taken));
+	ck->spoiled = false;
 	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
@@ -6859,6 +7043,7 @@ check_round(struct ck *ck)
 		return;
 	}
 	load_sbm(ck);
+	sbm_places(ck);
 	check_bmt_headers(ck);
 	find_homes(ck);
 	/* One can have a damaged tag.  With more it is the tag directory, and
@@ -6973,6 +7158,7 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 {
 	advfs_check_opt_t o = *opt;
 	struct ck ck;
+	uint32_t i;
 
 	/* Some of the others need the safe ones */
 	o.fix_safe |= o.fix_all;
@@ -7038,6 +7224,15 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 		    "free a file.\n%s", ck.sbm_kept ? "The storage bitmap was "
 		    "not repaired either: it does not seem to be where the "
 		    "volume says.\n" : "");
+	/* With unsafe repairs left -p writes nothing anyway, and -y can help */
+	res->fatal = res->fatal || (ck.spoiled && o.fix_safe &&
+	    (o.fix_all || res->nunsafe == 0));
+	for (i = 0; i < dom->nvol && i < ADVFS_MAX_VDI && o.fix_all; i++) {
+		if (ck.taken[i])
+			fprintf(opt->out, "The storage bitmap of volume %u was "
+			    "not repaired: where the volume says that it is, a "
+			    "file has its data.\n", dom->vol[i].vd);
+	}
 	/* Nothing is written in these cases */
 	if (!res->fatal && res->nio == 0 && !res->unstable &&
 	    advfs_dom_nio(dom) == 0)

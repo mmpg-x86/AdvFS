@@ -579,6 +579,8 @@ make_chain(advfs_dom_t *dom, uint32_t blk, uint32_t vd, uint32_t cell)
  * 9: like 1, and the storage bitmap is there, but its length is wrong, so it
  *    seems to reach behind the size.
  * 10: like 9, and the block of another file is where it seems to be.
+ * 11: like 1, and the volume says that its storage bitmap is where that file
+ *    has its block.
  */
 static void
 size_rounds(uint32_t what)
@@ -609,7 +611,8 @@ size_rounds(uint32_t what)
 	    "and a wrong place for the storage bitmap" : what == 8 ?
 	    "and an erased storage bitmap" : what == 9 ?
 	    "and a wrong length of the storage bitmap" : what == 10 ?
-	    "and a storage bitmap that reaches to a file" :
+	    "and a storage bitmap that reaches to a file" : what == 11 ?
+	    "and a storage bitmap in the place of a file" :
 	    "and an old file with the same block");
 	CHECK(sh("cp clean.img f.img") == 0);
 	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
@@ -734,8 +737,10 @@ size_rounds(uint32_t what)
 		if (what == 9)
 			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(cnt - 20U -
 			    sbm);
-		else
+		else if (what == 10)
 			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(101);
+		else
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(three);
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 	}
 	vm.vdBlkCnt = ADVFS_W32(least);
@@ -797,8 +802,12 @@ size_rounds(uint32_t what)
 			CHECK(strstr(out, "marked free") == NULL);
 		}
 		CHECK(advfs_file_open(&dom, 22, &f) == ADVFS_E_OK);
-		CHECK(f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
+		/* It stays as it is if its block can be the bitmap */
+		CHECK(what == 11 ? f.map.err == ADVFS_MAP_NOREC :
+		    f.map.err == ADVFS_MAP_OK && f.map.nblks == 1);
 		advfs_file_close(&f);
+		CHECK(strstr(out, "storage bitmap is where the file has its "
+		    "blocks") == NULL || what == 11);
 		CHECK(advfs_dom_read(&dom, 1, three, map[1]) == ADVFS_E_OK);
 		CHECK(memcmp(map[1], "three\n", 6) == 0);
 		advfs_dom_close(&dom);
@@ -847,6 +856,46 @@ test_sbm_long(void)
 	CHECK(fsck("-y f.img") == 4);
 	CHECK(strstr(out, "reaches over other metadata") != NULL);
 	CHECK(sh("cmp f.img g.img") == 0);
+}
+
+/*
+ * The volume says that its storage bitmap is where a file has its block.  The
+ * map of the file is a good one, so -y moves it.
+ */
+static void
+test_sbm_file(void)
+{
+	static const char *const names[] = { "one" };
+	static const uint32_t tags[] = { 20 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t rb;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== the storage bitmap is at the block of a file\n");
+	CHECK(sh("cp clean.img f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
+	xr = advfs_rec_find(&rb.bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp f.img g.img") == 0);
+	CHECK(fsck("-p g.img") == 4);
+	CHECK(strstr(out, "Use -y to make all of them") != NULL);
+	CHECK(sh("cmp f.img g.img") == 0);
+	CHECK(fsck("-y f.img") == 1);
+	CHECK(fsck("--strict f.img") == 0);
+	CHECK(sh("rm -rf sh && mkdir sh") == 0);
+	CHECK(fsck("-S sh f.img") == 0);
+	CHECK(sh("cat sh/one && rm -r sh") == 0 && strcmp(out, "one\n") == 0);
 }
 
 /*
@@ -5372,6 +5421,8 @@ main(void)
 	size_rounds(9);
 	size_rounds(10);
 	test_sbm_long();
+	size_rounds(11);
+	test_sbm_file();
 	size_second();
 	doubtful_size();
 	test_cell_of_other();

@@ -256,6 +256,14 @@ advfs_dom_write(advfs_dom_t *dom, uint32_t vd, uint32_t blk, const void *buf)
 	return ADVFS_E_OK;
 }
 
+bool
+advfs_vol_changed(const advfs_volume_t *v, uint32_t blk)
+{
+	const struct advfs_ovl *o = ovl_find(v, blk);
+
+	return o != NULL && (o->data != NULL || o->src != blk);
+}
+
 int
 advfs_dom_copy(advfs_dom_t *dom, uint32_t vd, uint32_t src, uint32_t dst,
     bool disk)
@@ -1449,6 +1457,17 @@ sbm_there(advfs_volume_t *v, const advfs_bmt_page_t *rbmt, uint32_t blk)
 			return false;
 	}
 	return true;
+}
+
+bool
+advfs_vol_sbm_there(advfs_volume_t *v)
+{
+	advfs_bmt_page_t rbmt;
+
+	return v->rsv[ADVFS_RSV_SBM].nrun > 0 &&
+	    vol_read(v, MSFS_RESERVED_BLKS, &rbmt) == ADVFS_E_OK &&
+	    advfs_bmt_page_validate(&rbmt) == ADVFS_E_OK &&
+	    sbm_there(v, &rbmt, v->rsv[ADVFS_RSV_SBM].run[0].blk);
 }
 
 bool
