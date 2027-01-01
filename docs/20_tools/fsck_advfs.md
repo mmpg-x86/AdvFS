@@ -471,6 +471,9 @@ deleted: its link count is wrong.  It is reported as `[LEAK] file <tag> has no n
 | Repairs errors that lose nothing | no | yes | yes |
 | Repairs that can lose something | no | no | yes |
 
+A run can end with 4, also with `-y`.  Then [do not mount the volume
+read-write](#exit-codes).
+
 Repairs that lose nothing are, for example, the storage bitmap, free lists,
 the checksum of the domain root, its UUID if another volume has the right one,
 a damaged copy of it on another volume, a damaged entry of the tag directory
@@ -597,6 +600,19 @@ cannot be read, or mcells name the same blocks too often to count them all, the
 message ends with `, and it is not known whether other files have its blocks`,
 and there is no repair.
 
+`-y` does not free the file in two cases.  No option repairs them, the exit
+status is 4, and the file is kept:
+
+- `tag <n> has no valid extent record, but other mcells have more of its map`:
+  other mcells of the file still have blocks of it.
+- `tag <n>: the record with its extent map has <k> extents, but there is only
+  room for 2`: only the number of extents is impossible.  The right one is not
+  known, as the entries behind it can be old ones.
+
+With several volumes the first mcell of a file can have no extents, and only
+lead to the next one.  A damaged header of such a record is repaired like the
+others.
+
 While a place has a smaller size of a volume than the one that is used, the
 repairs of the superblock and of the volume attributes wait for the others, with
 `: this waits for the other repairs`.  So does the copy of the domain root on a
@@ -622,7 +638,15 @@ The length of the storage bitmap can be damaged, too.  `fsck_advfs` reserves
 only as many of its pages as the larger size needs, of the one that the volume
 says and that of the device.  So a file behind them keeps its blocks.  If the
 others reach over other metadata, nothing is repaired: `the storage bitmap is too
-long, and reaches over other metadata`.  The place can be damaged as well: see
+long, and reaches over other metadata`.
+
+A length that is too large is an error of its own:
+`volume <v>: the storage bitmap has <n> pages, but the volume needs only <m>`.
+`-y` writes the right length if the bitmap is at its right place and its map is
+one run of blocks.  `-p` writes no repair then and exits with 4.  If the place
+is not sure, `-y` does not repair it either, and exits with 4.
+
+The place can be damaged as well: see
 [A wrong place of the storage bitmap](#a-wrong-place-of-the-storage-bitmap).
 For such a volume its message is printed instead of the second line about the
 sizes.
@@ -719,6 +743,11 @@ many `are in use, but marked free`.
 
 If the owners of the blocks cannot be found out, the bitmap also stays as it is
 where its place is in doubt.
+
+A repair that needs new blocks on a volume where the place is in doubt cannot be
+made yet.  Under its error it says
+`This waits: it is not known where the storage bitmap is.`  The run tries it
+again once another repair has settled the place.  If none does, the error stays.
 
 The better way is to correct the place, as `-y` otherwise takes the wrong one:
 
@@ -1529,6 +1558,10 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 
 `-p` or `-y` exit with 0 if the journal replay was all there was to do, even
 though the volume was written.
+
+**Do not mount a volume read-write after `fsck_advfs` ended with 4.**  Something
+is still wrong on it, and new writes can land on blocks that hold the data of a
+file.  Mount it read-only, or save the files with `-S`.
 
 With `-S`, the codes are:
 
