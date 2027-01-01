@@ -127,9 +127,21 @@ bitmap in its data, so what is at the place proves nothing.  A repair could
 overwrite the blocks of a file.
 
 If the sizes that a volume stores differ, a bitmap that fits any of them is
-accepted.
+accepted.  On volume 1, `fsck_advfs` then takes the size that the record of the
+bitmap fits, if all of this is true:
+
+- a place that is not damaged has this size,
+- no file has a block behind it,
+- there is no bitmap at the place for the size that it would take otherwise.
+
+On volume 1 a bitmap can also be at the place of a smaller size.  An older
+`fsck_advfs` could write a larger size to all places.  This is accepted if the
+length fits the size, the blocks there hold a bitmap, there is none at the
+place for the size, and no file has these blocks.
 
 Save the files [with `-S`](#copying-files-out), which does not need the bitmap.
+It replays the journal in memory, but not its changes to the bitmaps, as the
+blocks there can be those of a file.
 Do not mount such a volume read-write: the kernel would use the wrong blocks as
 the bitmap.
 
