@@ -80,6 +80,21 @@ def client_attr(safety=0, req=0, opt=0):
     return struct.pack('<3Ii4i2i2I3i', safety, req, opt, *([0] * 12))
 
 
+def records(data, kind):
+    """Offset of each mcell of a file with such a record, and of that"""
+    for page in range(2 * PG, len(data), PG):
+        for off in range(page + 16, page + 16 + CELLS * MCELL, MCELL):
+            tag, settag = struct.unpack_from('<I4xI', data, off + 8)
+            o = off + 24
+            while tag != 0 and settag != 0 and o + 4 <= off + MCELL:
+                size, k = struct.unpack_from('<HB', data, o)
+                if k == 0 or size < 4 or o + size > off + MCELL:
+                    break
+                if k == kind:
+                    yield off, o + 4
+                o += (size + 3) & ~3
+
+
 class Volume:
     def __init__(self, dom, idx, path, nblks):
         self.dom = dom

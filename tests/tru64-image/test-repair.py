@@ -23,7 +23,7 @@ sys.dont_write_bytecode = True
 from mktru64 import Case, small_and_large                       # noqa: E402
 from tru64fs import (BLK, CELLS, M_BMT, M_RBMT, MCELL,        # noqa: E402
                      NIL32, PG, PGBLKS, SET_ROOT, VD_DISMOUNTED, VD_MOUNTED,
-                     FileSet, mcid, rsvd_tag)
+                     FileSet, mcid, records, rsvd_tag)
 
 deleted_file = importlib.import_module('test-check').deleted_file
 CHECK = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check.py')
@@ -68,9 +68,9 @@ class Volume:
                 255)
             page = cell.mc >> 5
             start = v.bmt_off(page)
-            # The two ids of the owner
+            # The time of the last access, which nothing else depends on
             data = struct.pack('<2I', rng.randrange(60000), i)
-            off = at + 12 - start
+            off = at + 32 - start
             self.want[start + off:start + off + 8] = data
             if big and off + 8 <= 7900:
                 off, data = 0, bytes(self.want[start:start + 7900])
@@ -90,6 +90,7 @@ class Volume:
         at = self.dom.log_blk * BLK
         self.log = at, at + self.dom.log_pages * PG
         self.state = v.vd_attr_off + 8
+        self.pages = [v.bmt_off(p) for p in range(len(v.bmt))]
         self.dom.close()
         with open(self.path, 'rb') as f:
             self.before = f.read()
@@ -252,12 +253,14 @@ def patched(data, writes):
     return data
 
 
-def failures(t, vol, mode, rest):
+def failures(t, vol, mode, rest, clean=None, before=None):
     """Each write and each flush fails once, and then the program runs again"""
     n = 0
+    before = before or vol.before
+    clean = clean or (lambda name: t.clean(name, rest, vol))
     for var, what in ('FAIL_WRITE', 'write'), ('FAIL_FLUSH', 'flush'):
         for i in range(1, 10000):
-            t.put(vol.before)
+            t.put(before)
             rc, out, groups = t.run(mode, t.img, **{var: str(i)})
             name = '%s, %s, %s %d fails' % (vol.name, mode, what, i)
             if '%s %d fails' % (what, i) not in out:
@@ -269,19 +272,19 @@ def failures(t, vol, mode, rest):
                 fail(name, 'the pages in memory are still there')
             # What is in memory, and what the disk has for sure
             memory = t.get()
-            disk = patched(vol.before, [w for g in groups[:-1] for w in g])
+            disk = patched(before, [w for g in groups[:-1] for w in g])
             if memory != patched(disk, groups[-1]):
                 fail(name, 'not all writes are known')
             for seen in memory, disk:
                 t.put(seen)
                 rc, out, groups = t.run(mode, t.img)
-                if rc != 0:
+                if rc not in (0, 1):
                     fail(name, 'then exit status', rc, out)
                 t.put(patched(disk, [w for g in groups for w in g]))
                 rc, out, _ = t.run(mode, t.img)
-                if rc != 0:
+                if rc not in (0, 1):
                     fail(name, 'then on the disk: exit status', rc, out)
-                t.clean(name, rest, vol)
+                clean(name)
     return n
 
 
@@ -462,6 +465,9 @@ def refused(t):
                 fail(case, mode, 'exit status', rc, out)
 
 
+RSVD = 32 * BLK
+
+
 def log_damage(t, rng, runs):
     """One sector or one bit of the log is damaged, and some pages or all of
     them are on the disk already.  None goes back to older contents without
@@ -541,17 +547,16 @@ def log_damage(t, rng, runs):
 class Broken:
     """A volume with files, and what can be counted again in it"""
 
-    def __init__(self, tmp, version, prepare=None):
+    def __init__(self, tmp, version, prepare=None, files=200):
         d = Case(tmp, 'safe%d' % version).domain(version=version)
         self.name = 'version %d' % version
         self.s = s = FileSet(d, 'set')
         small_and_large(s)
-        for i in range(200):
-            s.file('/f%d' % i, i * 100)
-        for i in range(0, 200, 7):
+        for i in range(files):
+            s.file('/f%d' % i, i % 200 * 100)
+        for i in range(files - 200, files, 7):
             s.unlink('/f%d' % i)
-        if prepare:
-            prepare(d, s)
+        tag = prepare(d, s) if prepare else 0
         v = d.vols[0]
         d.finish(VD_MOUNTED if prepare else VD_DISMOUNTED)
         self.v4 = version >= 4
@@ -560,8 +565,11 @@ class Broken:
         self.first = 0 if self.v4 else 1
         self.head = v.free_head_off()
         self.dirs = [d.tagdir_blk * BLK, s.dirbf.pg(0)[1]]
+        self.gone = self.dirs[1] + 16 + tag * 8
+        self.quota = [s.lookup(n).bf.pg(0)[1] for n in ('/quota.user',
+                                                        '/quota.group')]
         self.sbm = v.sbm * BLK
-        self.bits = len(v.used)
+        self.bits = min(len(v.used), 65472)     # those of its first page
         self.log = d.log_blk * BLK, d.log_blk * BLK + d.log_pages * PG
         self.state = v.vd_attr_off + 8
         path = v.path
@@ -570,6 +578,10 @@ class Broken:
             self.before = f.read()
         self.cells = [(p, i) for p in range(self.first, len(self.bmt))
                       for i in range(CELLS) if self.cell_free(p, i)]
+        # The first page of metadata, which has the mcells of reserved files
+        self.rsvd = [RSVD + 16 + i * MCELL for i in range(CELLS)
+                     if self.word(RSVD + 24 + i * MCELL) == 0 ==
+                     self.word(RSVD + 32 + i * MCELL)]
         self.slots = [(o, i) for o in self.dirs for i in range(1, 1022)
                       if not self.word(o + 16 + i * 8) & 0x8000]
 
@@ -596,6 +608,9 @@ class Broken:
         for p, i in self.cells:
             at = self.cell_off(p, i)
             data[at:at + MCELL] = bytes(MCELL)
+        data[RSVD:RSVD + 12] = bytes(12)
+        for at in self.rsvd:
+            data[at:at + MCELL] = bytes(MCELL)
         for o in self.dirs:
             data[o:o + 12] = bytes(12)
             data[o + 16:o + 20] = bytes(4)
@@ -604,18 +619,20 @@ class Broken:
             data[at:at + 4] = bytes(4)
         return data
 
-    def hurt(self, data, rng):
+    def hurt(self, data, rng, used):
         def put(at, *vals, size='I'):
             struct.pack_into('<' + size, data, at, rng.choice(vals))
         some = rng.getrandbits(32)
         page = rng.randrange(self.first, min(len(self.bmt), self.first + 12))
         o = self.bmt[page]
         d = rng.choice(self.dirs)
-        kind = rng.randrange(12)
+        kind = rng.randrange(14)
         if kind == 0:           # blocks that are in use, or free
+            # Both in one volume would be the sign of a wrong map
             for _ in range(rng.choice((1, 3, 40))):
                 bit = rng.randrange(self.bits)
-                data[self.sbm + 8 + bit // 8] ^= 1 << bit % 8
+                if data[self.sbm + 8 + bit // 8] >> bit % 8 & 1 == used:
+                    data[self.sbm + 8 + bit // 8] ^= 1 << bit % 8
         elif kind == 1:
             put(self.sbm + 4, 0, some)
         elif kind == 2:
@@ -641,6 +658,13 @@ class Broken:
                 some & 0xffff, size='H')
         elif kind == 10:
             put(d + 16, 0, 1, 2, some)
+        elif kind == 11:
+            # Other values of the first and the third are no header of a page
+            at = rng.choice((0, 4, 8))
+            put(RSVD + at, 0, 1, 2, *{0: (some & ~31,), 4: (NIL32, some),
+                                      8: (CELLS,)}[at])
+        elif kind == 12:
+            put(rng.choice(self.rsvd), 0, some, mcid(0, rng.randrange(CELLS)))
         else:
             at, i = rng.choice(self.slots)
             put(at + 20 + i * 8, 0, 1, i + 1, 1022, 1023, some)
@@ -666,16 +690,54 @@ def good(t, what, vol, rest):
     return data
 
 
+def full_pages(t, vol, rest):
+    """The list of the pages with free mcells goes round in full ones"""
+    full = [p for p in range(vol.first, len(vol.bmt))
+            if not any(vol.cell_free(p, i) for i in range(CELLS))]
+    if not full and not vol.v4:
+        fail(vol.name, 'has no full page')
+    for ring in [full[:n] for n in (1, 2) if len(full) >= n]:
+        data = bytearray(vol.before)
+        struct.pack_into('<I', data, vol.head, ring[0])
+        for p, after in zip(ring, ring[1:] + ring[:1]):
+            struct.pack_into('<I', data, vol.bmt[p] + 4, after)
+        t.put(data)
+        what = '%s, a ring of %d full pages' % (vol.name, len(ring))
+        rc, out, _ = t.run('-p', t.img)
+        if rc != 1:
+            fail(what, 'exit status', rc, out)
+        good(t, what, vol, rest)
+
+
+def full_tags(t):
+    """The same with the tags: page 0 of a fileset has no free one"""
+    vol = Broken(t.tmp, 4, files=1300)
+    at = vol.dirs[1]
+    data = bytearray(vol.before)
+    for i in range(1, 1022):
+        if not vol.word(at + 16 + i * 8) & 0x8000:
+            return fail(vol.name, 'page 0 of the tags is not full')
+    struct.pack_into('<I', data, at + 4, 1)
+    struct.pack_into('<I', data, at + 16, 1)
+    t.put(data)
+    rc, out, _ = t.run('-p', t.img)
+    if rc != 1:
+        fail(vol.name, 'a ring of a full page of tags: exit status', rc, out)
+    good(t, 'a ring of a full page of tags', vol, vol.rest(vol.before))
+
+
 def safe(t, rng, runs):
     """What can be counted again, and power cuts while that is written"""
-    n = cuts = 0
+    n = cuts = nfailed = 0
     for version in 3, 4:
         vol = Broken(t.tmp, version)
         rest = vol.rest(vol.before)
+        full_pages(t, vol, rest)
         for i in range(runs // 2):
             data = bytearray(vol.before)
-            kinds = [vol.hurt(data, rng) for _ in range(rng.choice((1, 1, 2,
-                                                                    5)))]
+            used = rng.randrange(2)
+            kinds = [vol.hurt(data, rng, used)
+                     for _ in range(rng.choice((1, 1, 2, 5)))]
             data = bytes(data)
             t.put(data)
             what = '%s, %s, run %d' % (vol.name, kinds, i)
@@ -693,6 +755,9 @@ def safe(t, rng, runs):
             good(t, what, vol, rest)
             if i % 8:
                 continue
+            if i % 40 == 0:
+                nfailed += failures(t, vol, mode, rest, lambda name:
+                                    good(t, what + name, vol, rest), data)
             for k, writes in enumerate(states(groups, rng, 12)):
                 cut = bytearray(data)
                 for off, d in writes:
@@ -703,7 +768,146 @@ def safe(t, rng, runs):
                     fail(what, 'power cut', k, 'exit status', rc, out)
                 good(t, '%s, power cut %d' % (what, k), vol, rest)
                 cuts += 1
-    print('%d volumes repaired, and %d power cuts' % (n, cuts))
+    print('%d volumes repaired, %d power cuts, %d failed writes and flushes' %
+          (n, cuts, nfailed))
+
+
+def frag_gap(t):
+    """The file with the frags has lost some pages of a group, and its map shows
+    no error.  The frags of other files are in these blocks."""
+    for name, kind, head in ('v3-frags', 6, 4), ('v4-frags', 5, 0):
+        with open(os.path.join(t.images, name + '.img'), 'rb') as f:
+            data = bytearray(f.read())
+        at = [o + head for c, o in records(data, kind)
+              if struct.unpack_from('<I', data, c + 8)[0] == 1 and
+              struct.unpack_from('<I', data, c + 16)[0] == 1][0]
+        n, = struct.unpack_from('<H', data, at + 2)
+        ext = [struct.unpack_from('<2I', data, at + 4 + i * 8)
+               for i in range(n)]
+        ext.insert(1, (ext[1][0] - 8, NIL32))
+        struct.pack_into('<H', data, at + 2, n + 1)
+        for i, e in enumerate(ext):
+            struct.pack_into('<2I', data, at + 4 + i * 8, *e)
+        t.put(data)
+        for mode in '-p', '-y':
+            rc, out, groups = t.run(mode, t.img)
+            if rc != 4 or groups != [[]] or \
+                    'have no blocks for some of their pages' not in out or \
+                    '64 KB are in use, but no file has them' not in out:
+                fail(name, 'a gap in the frags', mode, 'exit status', rc, out)
+
+
+def wrong_maps(t):
+    """A map that leads to a wrong place, or has lost its end, and shows no
+    error.  The blocks that no file has are then those of the file, so they must
+    not be freed."""
+    def moved(data):
+        at = [o for _, o in records(data, 5)][-1]
+        struct.pack_into('<I', data, at + 8,
+                         len(data) // BLK - 4 * PG // BLK & -(PG // BLK))
+
+    def short(data):
+        at = [o for _, o in records(data, 1) if any(data[o + 4:o + 8])][-1]
+        data[at + 4:at + 12] = bytes(8)
+
+    for name in glob.glob(os.path.join(t.images, 'v[34]-extents.img')):
+        with open(name, 'rb') as f:
+            before = f.read()
+        for damage, text in (moved, 'free in the storage bitmap'), (
+                short, 'have no blocks for some of their pages'):
+            data = bytearray(before)
+            damage(data)
+            t.put(data)
+            for mode in '-p', '-y':
+                rc, out, groups = t.run(mode, t.img)
+                if rc != 4 or groups != [[]] or text not in out or \
+                        'KB are in use, but no file has them' not in out:
+                    fail(os.path.basename(name), damage.__name__, mode,
+                         'exit status', rc, out)
+
+
+def deletions(t, rng):
+    """Files whose deletion was not finished, and quotas that are behind"""
+    cuts = nfailed = 0
+    for version in 3, 4:
+        for part, tag_free in (False, True), (False, False), (True, True):
+            def prepare(d, s):
+                return deleted_file(d, s, part, tag_free)
+
+            vol = Broken(t.tmp, version, prepare)
+            vol.name += ', deleted file, part %s, tag free %s' % (part,
+                                                                  tag_free)
+            for quota in False, True:
+                data = bytearray(vol.before)
+                if quota:
+                    # user 0 and group 0: more blocks, and files than there are
+                    vol.name += ', quotas'
+                    for m in vol.quota:
+                        for at in (m + 8, m + 20) if version < 4 else \
+                                (m + 16, m + 32):
+                            struct.pack_into('<I', data, at, rng.choice((
+                                0, 12345)))
+                data = bytes(data)
+                t.put(data)
+                mode = rng.choice(('-p', '-y'))
+                rc, out, groups = t.run(mode, t.img)
+                if rc != 1 or 'Finished the deletion of 1 files.' not in out \
+                        or 'CLEAN: repaired\n' not in out:
+                    fail(vol.name, mode, 'exit status', rc, out)
+                    continue
+                # Nothing that was in use before, but was not of that file, is
+                # another one
+                after = t.get()
+                vol.cells = [(p, i) for p in range(vol.first, len(vol.bmt))
+                             for i in range(CELLS)
+                             if vol.cell_free(p, i, after)]
+                rest = vol.rest(after)
+                good(t, vol.name, vol, rest)
+                want = vol.rest(vol.before)
+                # The list of deleted files is behind that of the pages
+                want[vol.head + 8:vol.head + 16] = bytes(8)
+                for m in vol.quota:
+                    want[m:m + 48] = rest[m:m + 48]
+                want[vol.gone + 4:vol.gone + 8] = rest[vol.gone + 4:
+                                                       vol.gone + 8]
+                want[vol.gone:vol.gone + 4] = rest[vol.gone:vol.gone + 4]
+                if want != rest:
+                    fail(vol.name, 'something else has changed')
+                for k, writes in enumerate(states(groups, rng, 20)):
+                    t.put(patched(data, writes))
+                    rc, out, _ = t.run(mode, t.img)
+                    if rc not in (0, 1):
+                        fail(vol.name, 'power cut', k, 'exit status', rc, out)
+                    good(t, '%s, power cut %d' % (vol.name, k), vol, rest)
+                    cuts += 1
+                nfailed += failures(t, vol, mode, rest, lambda name:
+                                    good(t, name, vol, rest), data)
+    print('Deleted files: %d power cuts, %d failed writes and flushes' %
+          (cuts, nfailed))
+
+
+def leaks_stay(t, rng):
+    """Leaks do no harm.  If -p cannot repair them, it still writes the log"""
+    for version in 3, 4:
+        vol = Volume(t.tmp, version, 120, rng, True)
+        vol.lose(31)
+        data = bytearray(vol.before)
+        used = {start for _, start in vol.place.values()}
+        at = max(a for a in vol.pages if a not in used and
+                 struct.unpack_from('<I', data, a + 8)[0] > 1)
+        # The first free mcell of a page is not in the list
+        head, n = struct.unpack_from('<I4xI', data, at)
+        cell = at + 16 + (head & 31) * MCELL
+        data[at:at + 4] = data[cell:cell + 4]
+        struct.pack_into('<I', data, at + 8, n - 1)
+        t.put(data)
+        rc, out, groups = t.run('-p', t.img)
+        if rc != 0 or 'need -y: they stay' not in out or groups == [[]] or \
+                'the log was replayed, ' not in out:
+            fail('leaks stay, version %d:' % version, rc, out)
+        rc, out, _ = t.run('-p', t.img)
+        if rc != 1 or 'CLEAN: repaired\n' not in out:
+            fail('leaks without the log, version %d:' % version, rc, out)
 
 
 def damage(t, rng, runs):
@@ -762,6 +966,11 @@ def main(argv):
         failed_reads(t, rng, min(runs, 200))
         log_damage(t, rng, runs)
         safe(t, rng, runs)
+        full_tags(t)
+        wrong_maps(t)
+        frag_gap(t)
+        deletions(t, rng)
+        leaks_stay(t, rng)
         damage(t, rng, runs)
     print('FAIL: %d' % nfail if nfail else 'PASS')
     return nfail != 0

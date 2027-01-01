@@ -15,6 +15,10 @@ import subprocess
 import sys
 import tempfile
 
+sys.dont_write_bytecode = True
+
+from tru64fs import records                                 # noqa: E402
+
 PG = 8192
 MARK = 'user.advfs-migrate.unfinished'
 nfail = 0
@@ -202,21 +206,6 @@ def filesets(t):
     t.empty()
     t.expect(DONE, 'Comparing the copy', '-a', '-f', 'clone', clone, t.new)
     t.empty()
-
-
-def records(data, kind):
-    """Offset of each mcell of a file with such a record, and of that"""
-    for page in range(2 * PG, len(data), PG):
-        for off in range(page + 16, page + 16 + 28 * 292, 292):
-            tag, settag = struct.unpack_from('<I4xI', data, off + 8)
-            o = off + 24
-            while tag != 0 and settag != 0 and o + 4 <= off + 292:
-                size, k = struct.unpack_from('<HB', data, o)
-                if k == 0 or size < 4 or o + size > off + 292:
-                    break
-                if k == kind:
-                    yield off, o + 4
-                o += (size + 3) & ~3
 
 
 def lost(t):
