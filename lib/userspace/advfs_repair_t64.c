@@ -400,9 +400,9 @@ set_seq(const struct fix *fx, uint32_t set, uint32_t *seq)
 /* ------------------------------------------------------------------ */
 
 /*
- * Whether all that the file has can be freed.  Not known is what becomes of a
- * frag, of the index of a directory and of stripes, so Tru64 has to do it.  The
- * module leaves these, too.
+ * Whether all that the file has can be freed.  A frag would have to go back to
+ * its group, which only Tru64 and the module do.  And Tru64 alone knows what
+ * becomes of the index of a directory and of stripes.
  */
 static bool
 can_finish(const struct fix *fx, const advfs_cell_ref_t *c)
