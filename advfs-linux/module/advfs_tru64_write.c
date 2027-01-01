@@ -525,7 +525,7 @@ static int t64_zero_range(struct inode *inode, loff_t pos, loff_t end,
 
 /*
  * Tru64 has no mark for space without data, so there are zeros on the volume
- * for all of it. If that does not work, what is behind the end is freed.
+ * for all of it. If that does not work, the new blocks behind the end are freed.
  */
 static long t64_fallocate(struct file *file, int mode, loff_t offset,
     loff_t len)
@@ -561,11 +561,18 @@ static long t64_fallocate(struct file *file, int mode, loff_t offset,
 	if (!err && grows)
 		err = t64_clear_past_eof(inode, end);
 	if (!err && !punch) {
+		/* What was reserved before stays */
+		const loff_t old = max(size,
+		    (loff_t)t64_blocks_end(T64_I(inode)) << ADVFS_PGSHIFT);
+
 		err = t64_fill_range(inode, offset, end);
 		if (err && grows) {
+			int undo;
+
 			filemap_invalidate_lock(inode->i_mapping);
-			t64_cut(inode, size);
+			undo = t64_cut(inode, old);
 			filemap_invalidate_unlock(inode->i_mapping);
+			err = undo ? undo : err;
 		} else if (grows) {
 			truncate_setsize(inode, end);
 		}

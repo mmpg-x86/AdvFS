@@ -933,8 +933,9 @@ def reserved_full(rnd, name, old, opts):
         size = os.path.getsize(g.path)
         os.ftruncate(gd.fileno(), size - 20 * PG)
         size = os.path.getsize(g.path)
+        fallocate(gd.fileno(), KEEP, size, 5 * PG)
         run('sync')
-        free = os.statvfs(M).f_bfree
+        free, blocks = os.statvfs(M).f_bfree, os.fstat(gd.fileno()).st_blocks
         try:
             fallocate(gd.fileno(), 0, size, 1 << 20)
             fail(name + ': reserved space on a full volume')
@@ -946,6 +947,8 @@ def reserved_full(rnd, name, old, opts):
         run('sync')
         if os.statvfs(M).f_bfree != free:
             fail('%s: %d blocks free after a failure, before %d' % (name, os.statvfs(M).f_bfree, free))
+        if os.fstat(gd.fileno()).st_blocks != blocks:
+            fail('%s: %d blocks after a failure, before %d' % (name, os.fstat(gd.fileno()).st_blocks, blocks))
         fallocate(gd.fileno(), 0, size, os.statvfs(M).f_bavail * PG)
         for off in range(0, 160 * PG, 10 * PG):
             f.write(fd.fileno(), rnd, off, 10 * PG)
