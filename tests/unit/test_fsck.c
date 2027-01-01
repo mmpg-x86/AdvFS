@@ -804,6 +804,9 @@ size_rounds(uint32_t what)
  * that block has the data.  -p must not free it, and -y has to name the file.
  * With only one of both there is nothing to lose.
  *	0  both, 1  only the free block, 2  only the other one
+ * A block that mkfs set aside is as wrong, although it is not marked free, but
+ * not if the bitmap no longer has all of them:
+ *	3  such a block, 4  another one of them is free
  */
 static void
 test_wrong_place(void)
@@ -813,11 +816,13 @@ test_wrong_place(void)
 	advfs_extent_rec_t *xr;
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
-	uint32_t k;
+	uint32_t k, b;
+	char msg[128];
 	int rc;
 
-	for (k = 0; k < 3; k++) {
-		printf("== the map of a file leads to a free block, %u\n", k);
+	for (k = 0; k < 5; k++) {
+		printf("== the map of a file leads to a wrong block, %u\n", k);
+		b = k < 3 ? BLK + 50U : 40U;
 		CHECK(sh("cp clean.img f.img") == 0);
 		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
 		rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
@@ -828,28 +833,100 @@ test_wrong_place(void)
 		CHECK(xr != NULL);
 		if (xr == NULL)
 			return;
-		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 50U);
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(b);
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 		if (k == 1)
 			rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
 		if (k == 2)
-			rc |= advfs_sbm_modify(&dom, 1, BLK + 50U, 1, true);
+			rc |= advfs_sbm_modify(&dom, 1, b, 1, true);
+		if (k == 4)
+			rc |= advfs_sbm_modify(&dom, 1, b + 1U, 1, false);
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
 		CHECK(sh("cp f.img g.img") == 0);
-		CHECK(fsck("-p g.img") == (k == 0 ? 4 : 1));
-		CHECK((strstr(out, "tag 20: blocks 2050-2050 of volume 1, for "
-		    "its page 0, are marked free") != NULL) == (k == 0));
-		if (k == 0) {
+		CHECK(fsck("-p g.img") == (k % 3U == 0 ? 4 : 1));
+		snprintf(msg, sizeof(msg), "tag 20: blocks %u-%u of volume 1, "
+		    "for its page 0, are %s: its data", b, b,
+		    k == 0 ? "marked free" : "set aside by mkfs");
+		CHECK((strstr(out, msg) != NULL) == (k % 3U == 0));
+		if (k % 3U == 0) {
 			CHECK(strstr(out, "Use -y to make all of them") !=
 			    NULL);
 			CHECK(sh("cmp f.img g.img") == 0);
 			CHECK(fsck("-n f.img") == 4);
 			CHECK(strstr(out, " 449 of 8192 blocks allocated") !=
 			    NULL);
+			CHECK(strstr(out, msg) != NULL);
 			CHECK(fsck("-y g.img") == 1);
-			CHECK(strstr(out, "tag 20: blocks 2050-2050") != NULL);
+			CHECK(strstr(out, msg) != NULL);
 			CHECK(strstr(out, "blocks 2020-2020 are allocated, but "
+			    "nothing uses them") != NULL);
+		}
+		CHECK(fsck("--strict g.img") == 0);
+	}
+}
+
+/*
+ * The map of a directory ends too early.  If a block seems to have no owner, it
+ * can have the names, so -p must not free it.
+ *	0  such a block, 1  none
+ */
+static void
+test_dir_gap(void)
+{
+	static const char *const names[] = { "one" }, *const sub[] = { "sub" };
+	static const uint32_t tags[] = { 20 }, dirs[] = { 21 };
+	static const char msg[] = "directory 21 lacks pages: they can be in";
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t k;
+	int rc;
+
+	for (k = 0; k < 2; k++) {
+		printf("== a directory lacks a page, %u\n", k);
+		CHECK(sh("cp clean.img f.img") == 0);
+		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+		in_dir = 21;
+		rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
+		in_dir = ADVFS_TAG_ROOT;
+		nlink = 2;
+		rc |= add_file(&dom, 1, 21, S_IFDIR | 0755U, ADVFS_PGSZ, "",
+		    true);
+		nlink = 1;
+		in_dir = 0;
+		rc |= make_dir(&dom, 21, 21);
+		rc |= add_names_at(&dom, BLK + 21U, names, tags, 1);
+		rc |= add_names(&dom, sub, dirs, 1);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		(void)fsck("-n f.img");
+		CHECK(strstr(out, "lacks") == NULL);
+
+		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		xr->firstXtnt.xCnt = ADVFS_W16(1);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		if (k == 1)
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 21U, 1, false);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp f.img g.img") == 0);
+		CHECK(fsck("-p g.img") == (k == 0 ? 4 : 1));
+		CHECK((strstr(out, msg) != NULL) == (k == 0));
+		if (k == 0) {
+			CHECK(sh("cmp f.img g.img") == 0);
+			CHECK(fsck("-n f.img") == 4);
+			CHECK(strstr(out, msg) != NULL);
+			CHECK(fsck("-y g.img") == 1);
+			CHECK(strstr(out, msg) != NULL);
+			CHECK(strstr(out, "blocks 2021-2021 are allocated, but "
 			    "nothing uses them") != NULL);
 		}
 		CHECK(fsck("--strict g.img") == 0);
@@ -3164,6 +3241,19 @@ test_cut_dir(void)
 		CHECK(fsck("-p good.img") == 1);
 		CHECK(strstr(out, "has 1 holes") != NULL);
 		CHECK(fsck("--strict good.img") == 0);
+		/* If a block has no owner, it can be the page of the hole */
+		CHECK(sh("cp d.img e.img") == 0);
+		CHECK(open_dom(&dom, "e.img") == ADVFS_E_OK);
+		CHECK(advfs_sbm_modify(&dom, 1, LONG + 24U, 1, true) ==
+		    ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp e.img w.img") == 0);
+		CHECK(fsck("-p w.img") == 4);
+		CHECK(strstr(out, "directory 11 lacks pages") != NULL);
+		CHECK(sh("cmp e.img w.img") == 0);
+		CHECK(fsck("-y w.img") == 1);
+		CHECK(strstr(out, "directory 11 lacks pages") != NULL);
+		CHECK(fsck("--strict w.img") == 0);
 		for (n = 1, hit = true; hit && n < 200; n++) {
 			CHECK(sh("cp d.img w.img") == 0);
 			rc = fault("FAULT_WRITE", n, "-p w.img", &hit);
@@ -6293,6 +6383,7 @@ main(void)
 	size_rounds(8);
 	size_rounds(9);
 	test_wrong_place();
+	test_dir_gap();
 	size_second();
 	doubtful_size();
 	test_cell_of_other();

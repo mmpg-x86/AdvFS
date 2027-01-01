@@ -55,6 +55,7 @@ struct volst {
 	uint64_t	 nown;		/* blocks counted for it, some twice */
 	uint64_t	 nkept;		/* the same for stray_keep() */
 	bool		 leaks;		/* it has blocks without an owner */
+	bool		 aside;		/* see aside_kept() */
 };
 
 /* Extents behind a damaged header */
@@ -77,6 +78,7 @@ struct tagst {
 	bool		 broken;	/* its map or a name has an error left */
 	bool		 stays;		/* a wrong entry is left, others are known */
 	bool		 twice;		/* such an entry is a name of it */
+	bool		 gap;		/* a directory that lacks pages */
 	bool		 no_target;	/* a symlink without its target */
 	bool		 deleted;	/* while it was in use */
 	bool		 fresh;		/* its attributes are new */
@@ -181,6 +183,7 @@ struct ck {
 	bool		 waits;		/* hold is only for now */
 	bool		 hold;		/* only report */
 	bool		 each;		/* print all messages of a kind */
+	bool		 dir_gaps;	/* a directory lacks pages */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
 					 * its own, see check_missed() */
@@ -3482,6 +3485,8 @@ check_attr(struct ck *ck, advfs_file_t *f, struct tagst *t)
 	want = (int64_t)f->map.npages * ADVFS_PGSZ;
 	if (t->state == T_DIR) {
 		ck->res->ndirs++;
+		if (f->attr.size > want)
+			ck->dir_gaps = t->gap = true;
 		if (f->attr.size != want && f->map.err == ADVFS_MAP_OK &&
 		    prob(ck, SAFE, "directory %u: size is %lld instead of "
 		    "%lld", num, (long long)f->attr.size, (long long)want)) {
@@ -6191,6 +6196,8 @@ check_dir(struct ck *ck, uint32_t dir)
 			    x->blk + i, &ns);
 	}
 	names_free(&ns);
+	if (holes > 0)
+		ck->dir_gaps = ck->tag[dir].gap = true;
 
 	/* Close the gaps.  The size is put right in the next round. */
 	if (holes > 0 && f.map.err == ADVFS_MAP_OK &&
@@ -6733,60 +6740,142 @@ sbm_run(struct ck *ck, const struct volst *s, uint32_t from, uint32_t to,
 	}
 }
 
-/* Whether both a block that is in use, but marked free, and one that nothing
- * uses, but allocated, are on the domain */
+/* Whether mkfs set a block aside, and nobody has it or a file that should not.
+ * The root directory has the first of its 16 blocks. */
 static bool
-free_and_leaks(const struct ck *ck)
+blk_closed(const struct volst *s, uint32_t b)
 {
-	bool lost = false, leak = false;
-	const struct volst *s;
+	return !bit_get(s->rsv, b) && b + 16U != s->pad &&
+	    (b < s->pad || (b >= s->pad_from && b < s->pad_to));
+}
+
+/* Whether a file has blocks that mkfs set aside on a volume */
+static bool
+file_aside(struct ck *ck, const struct volst *s, uint32_t num)
+{
+	const advfs_run_t *r;
+	bool found = false;
+	advfs_file_t f;
+	uint32_t i, b;
+	int rc;
+
+	rc = advfs_file_open(ck->dom, num, &f);
+	if (rc != ADVFS_E_OK) {
+		ck->nomem |= rc == ADVFS_E_NOMEM;
+		return false;
+	}
+	for (i = 0; i < f.map.nrun && !found; i++) {
+		r = &f.map.run[i];
+		if (r->vd != s->vd || r->blk >= ADVFS_PERM_HOLE_START)
+			continue;
+		for (b = 0; b < r->cnt && r->blk + b < s->pgs && !found; b++)
+			found = blk_closed(s, r->blk + b);
+	}
+	advfs_file_close(&f);
+	return found;
+}
+
+/*
+ * Whether the space that mkfs set aside on a volume still is that.  The module
+ * never allocates it.  But after -y made a lost bitmap new, it was free, and
+ * files can have it, and some images are made with files there.  So if some of
+ * it is free, or more files than one or two damaged ones have it, it is not.
+ */
+static bool
+aside_kept(struct ck *ck, const struct volst *s)
+{
+	uint32_t b, num, n = 0;
+	bool taken = false;
+
+	if (s->sbm == NULL || s->pad_to == 0)
+		return false;
+	for (b = 0; b < s->pad_to && b < s->pgs; b++) {
+		if (!blk_closed(s, b))
+			continue;
+		if (!bit_get(s->sbm, b))
+			return false;
+		taken |= bit_get(s->used, b);
+	}
+	for (num = ADVFS_TAG_ROOT; taken && num < ck->ntags && n < 3U; num++) {
+		if (ck->tag[num].state == T_FILE || ck->tag[num].state == T_DIR)
+			n += file_aside(ck, s, num);
+	}
+	return taken && n < 3U;
+}
+
+/* How a file can have a block that is not its own */
+enum { P_GOOD, P_FREE, P_ASIDE };
+
+static int
+blk_place(const struct volst *s, uint32_t b)
+{
+	if (!bit_get(s->sbm, b))
+		return P_FREE;
+	return s->aside && blk_closed(s, b) ? P_ASIDE : P_GOOD;
+}
+
+/* Whether something on the domain can be at a wrong place, or lacks a part, and
+ * another block is allocated that nothing uses: that can be the right one */
+static bool
+wrong_and_leaks(struct ck *ck)
+{
+	bool wrong = ck->dir_gaps, leak = false;
+	struct volst *s;
 	uint32_t i, b;
 
 	for (i = 0; i < ck->dom->nvol; i++) {
 		s = &ck->vol[i];
-		for (b = 0; s->sbm != NULL && b < s->pgs; b++) {
-			lost |= bit_get(s->used, b) && !bit_get(s->sbm, b);
-			leak |= blk_leaked(s, b);
-		}
+		for (b = 0; s->sbm != NULL && b < s->pgs && !leak; b++)
+			leak = blk_leaked(s, b);
 	}
-	return lost && leak;
+	for (i = 0; i < ck->dom->nvol && leak; i++) {
+		s = &ck->vol[i];
+		s->aside = aside_kept(ck, s);
+		for (b = 0; s->sbm != NULL && b < s->pgs && !wrong; b++)
+			wrong = bit_get(s->used, b) &&
+			    blk_place(s, b) != P_GOOD;
+	}
+	return wrong && leak;
 }
 
-/* The blocks of a file at a run of its map that are marked free.  Returns how
- * many of them stay so. */
+/* The blocks of a file at a run of its map that are marked free, or that no
+ * file can have.  Returns how many of them stay marked free. */
 static uint32_t
-free_place(struct ck *ck, uint32_t num, const advfs_run_t *r)
+wrong_place(struct ck *ck, uint32_t num, const advfs_run_t *r)
 {
+	static const char *const what[] = {
+		[P_FREE] = "marked free",
+		[P_ASIDE] = "set aside by mkfs",
+	};
 	static const char fmt[] = "tag %u: blocks %u-%u of volume %u, for its "
-	    "page %u, are marked free: its data can be in blocks that nothing "
-	    "uses";
+	    "page %u, are %s: its data can be in blocks that nothing uses";
 	struct volst *s = vol_st(ck, r->vd);
 	uint32_t b, n, k, nfree = 0;
+	int p;
 
 	if (s == NULL || s->sbm == NULL)
 		return 0;
 	for (b = 0; b < r->cnt && r->blk + b < s->pgs; b += n) {
-		for (n = 0; n < r->cnt - b && r->blk + b + n < s->pgs &&
-		    !bit_get(s->sbm, r->blk + b + n); n++)
+		p = blk_place(s, r->blk + b);
+		for (n = 1; n < r->cnt - b && r->blk + b + n < s->pgs &&
+		    blk_place(s, r->blk + b + n) == p; n++)
 			;
-		if (n == 0) {
-			n = 1;
+		if (p == P_GOOD)
 			continue;
-		}
 		/* If the bitmap can be at a wrong place, check_sbm() decides
-		 * what to do */
-		if (s->sbm_doubt && ck->opt->fix_all) {
+		 * what to do.  What mkfs set aside is not marked free. */
+		if (ck->opt->fix_all && (s->sbm_doubt || p == P_ASIDE)) {
 			fputs("        ", ck->opt->out);
 			fprintf(ck->opt->out, fmt, num, r->blk + b,
-			    r->blk + b + n - 1U, s->vd, r->page + b);
+			    r->blk + b + n - 1U, s->vd, r->page + b, what[p]);
 			fputc('\n', ck->opt->out);
 			continue;
 		}
 		if (prob(ck, RISK, fmt, num, r->blk + b, r->blk + b + n - 1U,
-		    s->vd, r->page + b))
+		    s->vd, r->page + b, what[p]))
 			done(ck, advfs_sbm_modify(ck->dom, s->vd, r->blk + b, n,
 			    true), "writing the storage bitmap");
-		else
+		else if (p == P_FREE)
 			nfree += n;
 		for (k = 0; k < n; k++)		/* this was reported */
 			bit_set(s->sbm, r->blk + b + k);
@@ -6795,14 +6884,17 @@ free_place(struct ck *ck, uint32_t num, const advfs_run_t *r)
 }
 
 /*
- * If the map of a file leads to blocks that are marked free, it can be a wrong
- * place.  The right one then looks like a leak.  Nothing tells that from a
- * damaged bitmap with a leak, so only -y may free it, and it has to name the
- * file.  Returns how many blocks were only reported.
+ * If the map of a file leads to blocks that are marked free, or that mkfs set
+ * aside, it can be a wrong place.  The right one then looks like a leak.  The
+ * same is so for a page that a directory lacks: it never has a hole.  Nothing
+ * tells that from a damaged bitmap with a leak, so only -y may free it, and it
+ * has to name the file.  Returns how many blocks were only reported.
  */
 static uint32_t
-free_places(struct ck *ck)
+wrong_places(struct ck *ck)
 {
+	static const char fmt[] = "directory %u lacks pages: they can be in "
+	    "blocks that nothing uses";
 	advfs_file_t f;
 	uint32_t num, i, nfree = 0;
 	int rc;
@@ -6812,6 +6904,13 @@ free_places(struct ck *ck)
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (ck->tag[num].state != T_FILE && ck->tag[num].state != T_DIR)
 			continue;
+		if (ck->tag[num].gap && !ck->opt->fix_all) {
+			(void)prob(ck, RISK, fmt, num);
+		} else if (ck->tag[num].gap) {
+			fputs("        ", ck->opt->out);
+			fprintf(ck->opt->out, fmt, num);
+			fputc('\n', ck->opt->out);
+		}
 		rc = advfs_file_open(ck->dom, num, &f);
 		if (rc != ADVFS_E_OK) {
 			if (rc == ADVFS_E_NOMEM)
@@ -6820,7 +6919,7 @@ free_places(struct ck *ck)
 		}
 		for (i = 0; i < f.map.nrun; i++) {
 			if (f.map.run[i].blk < ADVFS_PERM_HOLE_START)
-				nfree += free_place(ck, num, &f.map.run[i]);
+				nfree += wrong_place(ck, num, &f.map.run[i]);
 		}
 		advfs_file_close(&f);
 	}
@@ -6835,8 +6934,8 @@ check_sbm(struct ck *ck)
 	uint32_t i, b, from, nfree = 0;
 	int what, prev;
 
-	if (!ck->incomplete && free_and_leaks(ck))
-		nfree = free_places(ck);
+	if (!ck->incomplete && wrong_and_leaks(ck))
+		nfree = wrong_places(ck);
 	for (i = 0; i < ck->dom->nvol; i++) {
 		struct volst *s = &ck->vol[i];
 
@@ -7733,7 +7832,7 @@ round_init(struct ck *ck)
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	memset(ck->stake, 0xff, sizeof(ck->stake));
-	ck->sbm_kept = false;
+	ck->sbm_kept = ck->dir_gaps = false;
 	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
