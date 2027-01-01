@@ -78,6 +78,7 @@ DAMAGE_CFLAGS = -std=c99 -Wall -Wextra -Werror -O2 -I../../include \
            -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64 \
            -DIMAGES_DIR='"../images"' -DFSCK_PATH='"false"' \
            -DREPLAY_PATH='"false"' -DADVFSDB_PATH='"false"' \
+           -DMKFS_PATH='"false"' \
            -DFAULT_PATH='"false"'
 
 damage: damage.c ../unit/test_fsck.c $(LIBS)
