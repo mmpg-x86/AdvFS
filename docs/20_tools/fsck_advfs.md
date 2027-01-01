@@ -359,8 +359,13 @@ not in the list are lost too.
 What to do:
 
 1. Keep a copy of each volume.  Or at least copy the other files out with `-S`.
-2. Run `fsck_advfs -y` with all volumes.  It makes all other repairs and frees
-   nothing of these parts.  Keep its output, and read the list.
+2. Run `fsck_advfs -y -v` with all volumes.  It makes all other repairs and
+   frees nothing of these parts.  Keep the output of this first `-y` in a file
+   on another disk, and read the list.  No later run can tell all of it again.
+
+   ```
+   $ fsck_advfs -y -v <volumes> > /other/disk/first-y.txt
+   ```
 3. Look for the file in a backup.  The name is in the message.
 4. If there is none, copy the listed pages into a new file, one for each lost
    file.  A page and a block have 8192 bytes each.  Use one `dd` for each line,
@@ -377,7 +382,12 @@ What to do:
    parts of all files of the domain and removes their names.  For each file it
    says
    `volume <v>: mcell <p>.<c> has a part of file <n>, which has lost its start, and is not wanted`.
-   The data is gone then.  The volume ends clean if nothing else is wrong.
+   Before it frees them, it lists their pages and blocks again, in the same
+   lines as above, and then says
+   `These blocks of file <n> become free if nothing else uses them.  Only the first run with -y could tell if they can be of another file.`
+   The first `-y` can have repaired the other file.  Then nothing on the volume
+   shows the doubt any more.  The data is gone then.  The volume ends clean if
+   nothing else is wrong.
 
 `--drop-parts` works only if a plain `-y` has nothing left to repair, and the
 journal needs no replay.  Otherwise it writes nothing, exits with 4 and says:
