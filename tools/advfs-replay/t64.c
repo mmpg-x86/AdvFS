@@ -243,6 +243,10 @@ print_state(const struct show *s)
 	if (r->crash && r->newer > 0)
 		printf("log: %u pages on the disk already have changes that "
 		    "are left out, a recovery sets them back\n", r->newer);
+	else if (r->crash && r->maybe > 0)
+		printf("log: %u pages on the disk look as if they already have "
+		    "changes that are left out, but a crash can leave that\n",
+		    r->maybe);
 	else if (r->crash && r->unsure)
 		printf("log: it is not known whether the disk already has "
 		    "changes that are left out\n");

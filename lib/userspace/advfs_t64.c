@@ -1779,6 +1779,11 @@ log_apply(advfs_t64_t *t, bool raw)
 		    "left out, so the log was damaged after they were "
 		    "written.  With the log they go back to older contents.",
 		    t->replay.newer);
+	else if (crash && rc == ADVFS_E_OK && t->replay.maybe > 0)
+		note(t, "%u pages on the disk look as if they already have "
+		    "changes that are left out.  A crash can leave that.  But "
+		    "if the log was damaged, these pages go back to older "
+		    "contents.", t->replay.maybe);
 	else if (crash && rc == ADVFS_E_OK && t->replay.unsure)
 		note(t, "It is not known whether pages on the disk already "
 		    "have changes that are left out.  With the log these would "

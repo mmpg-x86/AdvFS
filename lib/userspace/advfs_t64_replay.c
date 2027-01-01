@@ -271,6 +271,12 @@ struct log {
 
 	uint32_t	*rec;		/* the current record */
 	/* Only for newer_find() */
+	bool		 absent;	/* a page lacks what it changed */
+	bool		 whole;		/* all of it can be read */
+	uint32_t	 nhave;		/* whole records that the disk has, */
+	uint32_t	 nlack;		/* or lacks, */
+	uint32_t	 later_have;	/* and those that start behind */
+	uint32_t	 later_lack;	/* the first page that is missing */
 	uint8_t		*lost;		/* its words from damaged blocks */
 	struct seen	*seen;		/* pages with changes behind the end */
 	uint32_t	 nseen;
@@ -1431,8 +1437,10 @@ records_find(struct log *log)
 struct seen {
 	const advfs_volume_t *v;
 	uint64_t	 at;
-	bool		 newer;		/* the disk has most of one record */
+	bool		 maybe;		/* the disk has most of this record, */
+	bool		 newer;		/* or of any */
 	uint8_t		 back[ADVFS_PGSZ / 8U];	/* bytes that would be lost */
+	uint8_t		 have[ADVFS_PGSZ / 8U];	/* bytes of a later record */
 };
 
 /* More work is only needed for a log that was made for that */
@@ -1482,7 +1490,7 @@ both_read(struct log *log, const struct seen *s, uint32_t off, uint32_t len,
 /*
  * Compare a range of a page with what the record has for it at pos.  Of the
  * bytes that are not all the same, *back are those that the disk has and that
- * would be lost.
+ * would be lost.  Later records come first.
  */
 static int
 range_compare(struct log *log, struct seen *s, uint32_t off, uint32_t pos,
@@ -1494,12 +1502,18 @@ range_compare(struct log *log, struct seen *s, uint32_t off, uint32_t pos,
 	int rc = both_read(log, s, off, len, disk, now);
 
 	for (i = 0; i < len && rc == ADVFS_E_OK; i++) {
+		const uint32_t k = (off + i) / 8U;
+		const uint8_t bit = (uint8_t)(1U << (off + i) % 8U);
+
 		if (log->lost[(pos + i) / 4U] != 0)
 			continue;
+		if (disk[i] == want[i])
+			s->have[k] |= bit;
+		else if ((s->have[k] & bit) == 0)
+			log->absent = true;
 		if (disk[i] == want[i] && now[i] != want[i]) {
 			(*back)++;
-			s->back[(off + i) / 8U] |=
-			    (uint8_t)(1U << (off + i) % 8U);
+			s->back[k] |= bit;
 		}
 		*all += disk[i] != want[i] || now[i] != want[i];
 	}
@@ -1570,10 +1584,13 @@ rec_compare(struct log *log, enum pass pass)
 			off = ADVFS_R32(x[i].off);
 			len = ADVFS_R32(x[i].len);
 			pos += off & 3U;
-			if (off > ADVFS_PGSZ || len > ADVFS_PGSZ - off)
+			if (off > ADVFS_PGSZ || len > ADVFS_PGSZ - off) {
+				log->whole = false;
 				return ADVFS_E_OK;
+			}
 			n = pos >= log->bytes ? 0 : log->bytes - pos < len ?
 			    log->bytes - (uint32_t)pos : len;
+			log->whole &= n == len;
 			if (s != NULL && n > 0) {
 				rc = range_compare(log, s, off, (uint32_t)pos,
 				    n, &back, &all);
@@ -1583,9 +1600,58 @@ rec_compare(struct log *log, enum pass pass)
 			pos = words_up(pos + len);
 		}
 		if (s != NULL && back > all / 2U)
-			s->newer = true;
+			s->maybe = true;
 	}
+	log->whole &= pos == log->bytes;
 	return ADVFS_E_OK;
+}
+
+/* Compare one record, and count it */
+static int
+rec_count(struct log *log, bool later)
+{
+	uint32_t i, pass;
+	int rc = ADVFS_E_OK;
+	bool have = false;
+
+	log->absent = false;
+	for (pass = META; pass <= RBMT && rc == ADVFS_E_OK; pass++)
+		rc = rec_compare(log, (enum pass)pass);
+	for (i = 0; i < log->nseen; i++) {
+		have |= log->seen[i].maybe;
+		log->seen[i].newer |= log->seen[i].maybe;
+		log->seen[i].maybe = false;
+	}
+	log->work += log->nseen;
+	if (log->whole && log->absent) {
+		log->nlack++;
+		log->later_lack += later;
+	} else if (log->whole && have) {
+		log->nhave++;
+		log->later_have += later;
+	}
+	return rc;
+}
+
+/*
+ * A change can put back what was there before, such as the removal of a new
+ * file.  Then a page that was never written looks as if it had it.  A crash
+ * must not be taken for damage, so more is needed than such a page:
+ *
+ * - a record that starts behind the first page that is missing.  Our module
+ *   waits for each write, so that page was complete before.  Tru64 UNIX can
+ *   have several on their way, but then it is unlikely that none of these
+ *   records changed anything else.
+ * - or many records, as they do not all put something back.
+ *
+ * Only those count that can be read to their end.  If less is known, it is only
+ * told.
+ */
+static bool
+is_damage(const struct log *log)
+{
+	return (log->later_have > 0 && log->later_lack == 0) ||
+	    (log->nhave >= 8U && log->nhave / 4U >= log->nlack);
 }
 
 /*
@@ -1675,8 +1741,11 @@ later_read(struct log *log, const uint32_t *bad, uint32_t page, uint32_t at)
 	if (!advfs_t64_lsn_gt(lsn, ADVFS_R32(log->res->rec.lsn.num)) ||
 	    advfs_t64_lsn_gt(lsn, most))
 		return false;
+	log->whole = true;
 	for (i = 1; ; i++) {
 		n = ADVFS_R32(rh->wordCnt) - HDR_WORDS;
+		log->whole &= i == 1U ||
+		    advfs_t64_lsn_gt(ADVFS_R32(rh->lsn.num), lsn);
 		if (n > MAX_WORDS - words)
 			break;
 		memcpy(log->rec + words, (const uint8_t *)rh + sizeof(*rh),
@@ -1689,8 +1758,9 @@ later_read(struct log *log, const uint32_t *bad, uint32_t page, uint32_t at)
 			    bad[page] >> (w / BLK_WORDS)) & 1U;
 		}
 		words += n;
-		if ((ADVFS_R32(rh->segment) & ADVFS_LOG_MORE_SEGS) == 0 ||
-		    i == log->pages)
+		if ((ADVFS_R32(rh->segment) & ADVFS_LOG_MORE_SEGS) == 0)
+			goto end;
+		if (i == log->pages)
 			break;
 		page = (page + 1U) % log->pages;
 		at = 0;
@@ -1699,6 +1769,10 @@ later_read(struct log *log, const uint32_t *bad, uint32_t page, uint32_t at)
 		    ~ADVFS_LOG_MORE_SEGS) == 0)
 			break;
 	}
+	log->whole = false;
+end:
+	for (k = 0; k < words; k++)
+		log->whole &= log->lost[k] == 0;
 	log->bytes = words * 4U;
 	log->work += words;
 	return true;
@@ -1715,9 +1789,12 @@ static int
 newer_find(struct log *log)
 {
 	const char *why = log->res->why;
-	const uint32_t n = log->res->left + 2U;
+	const uint32_t n = log->res->left + 2U < log->pages ?
+	    log->res->left + 2U : log->pages;
 	uint32_t *bad = calloc(log->pages, sizeof(*bad));
-	uint32_t i, at, page, pass;
+	/* The last page that counts can be the one that is not complete */
+	const uint32_t behind = log->state[log->end] & LP_COMPLETE ? 2U : 1U;
+	uint32_t i, at, page;
 	int rc = ADVFS_E_OK;
 
 	log->lost = malloc(MAX_WORDS);
@@ -1725,21 +1802,20 @@ newer_find(struct log *log)
 		free(bad);
 		return ADVFS_E_NOMEM;
 	}
-	for (i = 0; i < n && i < log->pages; i++) {
+	for (i = 0; i < n; i++) {
 		page = (log->end + i) % log->pages;
 		if (log->state[page] == 0)
 			bad[page] = blocks_fix(&log->pg[page]);
 	}
-	for (i = 0; i < n && i < log->pages; i++) {
+	/* From the last one on, see range_compare() */
+	for (i = n; i-- > 0;) {
 		page = (log->end + i) % log->pages;
-		for (at = 0; at < ADVFS_DATA_WORDS_PG - HDR_WORDS; at++) {
+		for (at = ADVFS_DATA_WORDS_PG - HDR_WORDS; at-- > 0;) {
 			if (!later_read(log, bad, page, at))
 				continue;
-			for (pass = META; pass <= RBMT; pass++) {
-				rc = rec_compare(log, (enum pass)pass);
-				if (rc != ADVFS_E_OK)
-					goto out;
-			}
+			rc = rec_count(log, i >= behind);
+			if (rc != ADVFS_E_OK)
+				goto out;
 			if (log->work > MAX_WORK) {
 				log->res->unsure = true;
 				goto out;
@@ -1749,6 +1825,10 @@ newer_find(struct log *log)
 		}
 	}
 	rc = newer_count(log);
+	if (!is_damage(log)) {
+		log->res->maybe = log->res->newer;
+		log->res->newer = 0;
+	}
 out:
 	free(bad);
 	log->res->why = why;

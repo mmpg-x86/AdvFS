@@ -34,9 +34,12 @@ def fail(*what):
 
 
 class Volume:
-    """A volume with changes of many files that are only in its log"""
+    """A volume with changes of many files that are only in its log.  back: and
+    a last one that puts a page back, 'all' of it or all 'but one' file, and
+    that does not count, as the log is not complete there: see lose()"""
 
-    def __init__(self, tmp, version, nrec, rng, big=False, first=0):
+    def __init__(self, tmp, version, nrec, rng, big=False, first=0,
+                 back=None):
         c = Case(tmp, 'v%d-log' % version)
         self.path = c.base + '.img'
         self.name = 'version %d, %d records from %d%s' % (
@@ -70,6 +73,12 @@ class Volume:
             self.dom.log_done([(SET_ROOT, bmt, page, [(off, data)])])
             if i < first:       # it is on the disk
                 v.mm[start + off:start + off + len(data)] = data
+        if back:
+            data = bytearray(base[start:start + 7900])
+            if back != 'all':
+                struct.pack_into('<2I', data, at + 12 - start, 60001, nrec)
+            self.dom.log_done([(SET_ROOT, bmt, page, [(0, bytes(data))])])
+            self.name += ', and one that puts back %s' % back
         self.dom.write_log(first)
         self.size = len(base)
         at = self.dom.log_blk * BLK
@@ -332,6 +341,13 @@ def logs(t, rng):
             vol.recovered(t, sorted(rng.sample(range(16),
                                                rng.randrange(1, 16))))
             n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 60)
+        # A file was made and removed, and nothing of both is in its place
+        for nrec, back in (3, 'but one'), (40, 'but one'), (3, 'all'), \
+                (40, 'all'):
+            vol = Volume(t.tmp, version, nrec, rng, back=back)
+            vol.lose(0, None, [0] + rng.sample(range(1, 16),
+                                               rng.randrange(8, 15)))
+            n += power_cuts(t, vol, rng, '-p', 12, vol.rest(vol.want))
         vol = Volume(t.tmp, version, 1, rng)
         vol.part()
         n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 40,
@@ -500,7 +516,11 @@ def log_damage(t, rng, runs):
                 lost = all(at - 8 <= vol.before.find(
                     data[ids:ids + 8], *vol.log) < at + BLK + 200
                     for ids in back) or big and at % PG == 0
-                if back and not lost and (mode == '-p' or not told):
+                # If some pages lack later changes, or only the last write is
+                # damaged, a crash could leave that, so -p only tells it
+                unclear = some or at // PG == used[-1] // PG
+                if back and not lost and not (told and (mode == '-y' or
+                                                        unclear)):
                     missed.append((what, len(back), 'older', out))
                 key = mode, rc, bool(back)
                 count[key] = count.get(key, 0) + 1

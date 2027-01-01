@@ -280,6 +280,19 @@ def crashes(log):
                     % ('full' if full else 'new', PGBLKS - len(cut)),
                     n + 2, n + 2, True)
 
+    # A change is put back, in a log page that is not complete, and no metadata
+    # was written.  The disk then looks as if it had that already.
+    old = struct.unpack_from('<I', log.base, log.stat + 12)[0]
+    for cut in ALL[1:], ALL[5:], ALL[15:], ALL[:1], ALL[3:9]:
+        for more in [], [w.tags(b'new!')]:
+            w = Writer(log)
+            n = w.rec([w.uid(77)])
+            w.rec([w.uid(old)] + more, n)
+            w.write({(1, 0): cut})
+            w.check('a change is put back%s, without blocks %d to %d' %
+                    (' with another' if more else '', cut[0], cut[-1]), 0, 1,
+                    True)
+
     # The recovery starts at a record that is not complete
     for before in 0, 1, 3:
         w = Writer(log)
