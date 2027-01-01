@@ -313,8 +313,9 @@ all rights of the group and of others.  Check the owner and the mode of the
 file afterwards, and set them with `chown` and `chmod` if they are wrong.
 
 Nothing is left to keep of a file without a name if it was deleted, if it has
-no blocks and no attributes, or if others use all its blocks.  Its mcells are
-leaks.
+no blocks and no attributes, or if others use all its blocks.  Another file does
+not count for that if some of its blocks have several owners: its map can be
+wrong.  The mcells of a file of which nothing is left are leaks.
 If its tag is still in use, that is an error which needs `-y`:
 `tag <n> leads to no file, and nothing is left of the one that it had`.  A file
 with a damaged extent map is kept, unless it was deleted.
