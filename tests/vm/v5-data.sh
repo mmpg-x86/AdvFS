@@ -590,8 +590,9 @@ if used("asked") // bs - 8 * mib // bs not in (0, 1):
 kid = os.fork()
 if not kid:
     fd = new("killed")
-    while True:
+    for n in range(100 * mib // bs):        # a fast machine would fill the volume
         os.write(fd, block)
+    signal.pause()
 time.sleep(0.5)
 os.kill(kid, signal.SIGKILL)
 os.waitpid(kid, 0)

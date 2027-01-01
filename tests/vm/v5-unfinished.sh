@@ -183,7 +183,8 @@ all() {		# block size
 		for ((now = 0; now < 5; now++)); do
 			restore full.img
 			mnt
-			python3 /tmp/files.py cut $M $i
+			# Earlier if that was too late
+			python3 /tmp/files.py cut $M "$(python3 -c "print($i / 2 ** $now)")"
 			sleep 0.5; umount $M
 			cp --sparse=always $I $W/cut.img
 			slow 100; dmesg -C
