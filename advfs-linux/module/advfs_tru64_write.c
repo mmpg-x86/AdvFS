@@ -577,6 +577,12 @@ static long t64_fallocate(struct file *file, int mode, loff_t offset,
 	    !t64_can_resize(T64_I(inode)))
 		return -EOPNOTSUPP;
 	inode_lock(inode);
+	/* The VFS has looked without the lock, which swapon has until the file
+	 * is a swap file */
+	if (IS_SWAPFILE(inode)) {
+		inode_unlock(inode);
+		return -ETXTBSY;
+	}
 	size = i_size_read(inode);
 	grows = !(mode & FALLOC_FL_KEEP_SIZE) && end > size;
 	err = grows ? inode_newsize_ok(inode, end) : 0;
