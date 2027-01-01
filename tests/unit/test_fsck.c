@@ -799,6 +799,64 @@ size_rounds(uint32_t what)
 }
 
 /*
+ * The map of a file leads to a block that is marked free, and another block
+ * seems to have no owner: one wrong word in the map looks like that, and then
+ * that block has the data.  -p must not free it, and -y has to name the file.
+ * With only one of both there is nothing to lose.
+ *	0  both, 1  only the free block, 2  only the other one
+ */
+static void
+test_wrong_place(void)
+{
+	static const char *const names[] = { "one" };
+	static const uint32_t tags[] = { 20 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t k;
+	int rc;
+
+	for (k = 0; k < 3; k++) {
+		printf("== the map of a file leads to a free block, %u\n", k);
+		CHECK(sh("cp clean.img f.img") == 0);
+		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 50U);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		if (k == 1)
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
+		if (k == 2)
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 50U, 1, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp f.img g.img") == 0);
+		CHECK(fsck("-p g.img") == (k == 0 ? 4 : 1));
+		CHECK((strstr(out, "tag 20: blocks 2050-2050 of volume 1, for "
+		    "its page 0, are marked free") != NULL) == (k == 0));
+		if (k == 0) {
+			CHECK(strstr(out, "Use -y to make all of them") !=
+			    NULL);
+			CHECK(sh("cmp f.img g.img") == 0);
+			CHECK(fsck("-n f.img") == 4);
+			CHECK(strstr(out, " 449 of 8192 blocks allocated") !=
+			    NULL);
+			CHECK(fsck("-y g.img") == 1);
+			CHECK(strstr(out, "tag 20: blocks 2050-2050") != NULL);
+			CHECK(strstr(out, "blocks 2020-2020 are allocated, but "
+			    "nothing uses them") != NULL);
+		}
+		CHECK(fsck("--strict g.img") == 0);
+	}
+}
+
+/*
  * The entry of volume 2 says that it is smaller, and one of two files with the
  * same block behind that end has a damaged map.  The domain root in front of
  * the entry is damaged as well.  To write that must not change the entry, or the
@@ -1027,8 +1085,10 @@ wrong_size(void)
 			rc |= advfs_rsv_write(&dom, 2, ADVFS_RSV_BMT, PAGE,
 			    &before);
 		}
-		if (t[i].near) {
+		/* Without this it could be the right block of the file */
+		if (t[i].far || t[i].near)
 			rc |= advfs_sbm_modify(&dom, 2, BLK + 20U, 1, false);
+		if (t[i].near) {
 			rc |= advfs_sbm_modify(&dom, 2, cnt - 20U, 1, true);
 		}
 		if (t[i].chain)
@@ -5991,6 +6051,7 @@ main(void)
 	size_rounds(7);
 	size_rounds(8);
 	size_rounds(9);
+	test_wrong_place();
 	size_second();
 	doubtful_size();
 	test_cell_of_other();
