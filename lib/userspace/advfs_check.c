@@ -53,6 +53,7 @@ struct volst {
 	uint32_t	 bmt_pages;
 	uint8_t		*own;		/* see map_owners() */
 	uint8_t		*twice;		/* blocks that several mcells have */
+	uint8_t		*hold;		/* see hold_load() */
 	uint64_t	 nown;		/* blocks counted for it, some twice */
 	uint64_t	 nkept;		/* the same for stray_keep() */
 	bool		 leaks;		/* it has blocks without an owner */
@@ -829,17 +830,64 @@ cell_alloc(struct ck *ck, uint32_t vd, advfs_cell_ref_t *c)
 	return ADVFS_E_NOENT;
 }
 
+static bool map_owners(struct ck *ck);
+
+/*
+ * If a file is kept although its map is damaged, its blocks are not known, and
+ * the storage bitmap can have them as free.  Then no block may be given away
+ * that any mcell has.
+ */
+static int
+hold_load(struct ck *ck)
+{
+	struct volst *s;
+	uint32_t i, b;
+
+	if (!ck->incomplete || ck->vol[0].hold != NULL)
+		return ADVFS_E_OK;
+	/* Without all of them, those that are known */
+	(void)map_owners(ck);
+	for (i = ck->dom->nvol; i-- > 0; ) {
+		s = &ck->vol[i];
+		if (s->hold == NULL)
+			s->hold = calloc(1, s->pgs / 8U + 1U);
+		if (s->hold == NULL) {
+			ck->nomem = true;
+			return ADVFS_E_NOMEM;
+		}
+		if (s->own != NULL)
+			memcpy(s->hold, s->own, s->pgs / 8U + 1U);
+	}
+	for (i = 0; i < ck->nraw; i++) {
+		s = vol_st(ck, ck->raw[i].ref.vd);
+		for (b = 0; s != NULL && b < ck->raw[i].cnt; b++)
+			bit_set(s->hold, ck->raw[i].blk + b);
+	}
+	return ADVFS_E_OK;
+}
+
+static bool
+blk_free(const struct volst *v, uint32_t b)
+{
+	return !bit_get(v->used, b) && !bit_get(v->sbm, b) &&
+	    (v->hold == NULL || !bit_get(v->hold, b));
+}
+
 /* Find cnt free blocks in a row and allocate them */
 static int
 blocks_alloc(struct ck *ck, uint32_t vd, uint32_t cnt, uint32_t *blk)
 {
 	struct volst *v = vol_st(ck, vd);
 	uint32_t b, run = 0, i;
+	int rc;
 
 	if (v == NULL || v->sbm == NULL || v->sbm_doubt)
 		return ADVFS_E_IO;	/* not the same as a full volume */
+	rc = hold_load(ck);
+	if (rc != ADVFS_E_OK)
+		return rc;
 	for (b = MIN_DATA_BLK; b < v->pgs; b++) {
-		if (bit_get(v->used, b) || bit_get(v->sbm, b)) {
+		if (!blk_free(v, b)) {
 			run = 0;
 			continue;
 		}
@@ -5755,13 +5803,16 @@ blocks_some(struct ck *ck, uint32_t vd, uint32_t max, uint32_t *from,
 {
 	struct volst *v = vol_st(ck, vd);
 	uint32_t b = *from, n;
+	int rc;
 
 	if (v->sbm_doubt)
 		return ADVFS_E_IO;
-	while (b < v->pgs && (bit_get(v->used, b) || bit_get(v->sbm, b)))
+	rc = hold_load(ck);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	while (b < v->pgs && !blk_free(v, b))
 		b++;
-	for (n = 0; n < max && n < v->pgs - b && !bit_get(v->used, b + n) &&
-	    !bit_get(v->sbm, b + n); n++) {
+	for (n = 0; n < max && n < v->pgs - b && blk_free(v, b + n); n++) {
 		bit_set(v->used, b + n);
 		bit_set(v->sbm, b + n);
 	}
@@ -5781,7 +5832,7 @@ blocks_left(const struct volst *v, uint32_t cnt)
 	uint32_t b;
 
 	for (b = MIN_DATA_BLK; v->sbm != NULL && b < v->pgs && cnt > 0; b++) {
-		if (!bit_get(v->used, b) && !bit_get(v->sbm, b))
+		if (blk_free(v, b))
 			cnt--;
 	}
 	return cnt == 0;
@@ -5953,6 +6004,9 @@ check_dups(struct ck *ck)
 		return;
 	if (ck->round == 1)
 		ck->res->shared = true;
+	/* For blocks_left() */
+	if (hold_load(ck) != ADVFS_E_OK)
+		return;
 	seen = calloc(ck->dom->nvol, sizeof(*seen));
 	for (i = 0; seen != NULL && i < ck->dom->nvol; i++) {
 		seen[i] = malloc(ck->vol[i].pgs / 8U + 1U);
@@ -7970,6 +8024,7 @@ round_free(struct ck *ck)
 		free(ck->vol[i].clash);
 		free(ck->vol[i].own);
 		free(ck->vol[i].twice);
+		free(ck->vol[i].hold);
 		free(ck->vol[i].cell);
 	}
 	free(ck->vol);
