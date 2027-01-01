@@ -189,6 +189,10 @@ class Dom:
                     for i in range(q - p):
                         pages[p + i] = self.vols[vd - 1].d[
                             (b + i * 16) * 512:(b + i * 16) * 512 + PG]
+            # A hole belongs to what comes after it
+            if d is not maps[-1][1]:
+                need(len(d) < 2 or d[-2][1] < NIL - 1, 'a hole at the end of extents', d, at)
+            need(len(d) > 1 or d is maps[0][1], 'a record without extents', at)
             at = d[-1][0]
         return recs, pages, perm
 

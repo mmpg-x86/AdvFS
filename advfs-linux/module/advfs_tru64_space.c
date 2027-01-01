@@ -777,6 +777,9 @@ static int t64_txn_put_record(struct super_block *sb, bool rsvd,
 
 	/* A file that grows at its end leaves full ones behind */
 	keep = r->first ? 1 : next->vd ? r->n / 2 : 31;
+	/* A hole goes with what is after it. The first record can be empty. */
+	if (!t64_has_blk(r->x[keep - 1].blk))
+		keep--;
 	new->first = false;
 	new->n = r->n - keep;
 	memcpy(new->x, &r->x[keep], new->n * sizeof(r->x[0]));
@@ -1925,12 +1928,26 @@ static int t64_txn_cut_extents(struct super_block *sb, const struct t64_xrec *r,
 	return 0;
 }
 
+/* Take a record out of the chain, but not the first one. @next: the one after
+ * it, without a vd if there is none. */
+static int t64_txn_drop_record(struct super_block *sb,
+    const struct t64_mcell_at *all, u32 i, const struct t64_mcell_at *next)
+{
+	int err;
+
+	err = t64_xrec_link(sb, false, i == 1, &all[i - 1], next);
+	if (!err)
+		err = t64_free_mcell(sb, &all[i]);
+	if (!err)
+		err = t64_xrec_count(sb, false, all[0], -1);
+	return err;
+}
+
 /* The record ends at @from now, or, if nothing is left of it, it is gone */
 static int t64_txn_cut_record(struct super_block *sb, struct t64_xrec *r,
     const struct t64_mcell_at *all, u32 i, u32 from, bool *gone)
 {
 	const struct t64_mcell_at none = {};
-	int err;
 
 	while (r->n > 1 && r->x[r->n - 2].page >= from)
 		r->n--;
@@ -1941,15 +1958,8 @@ static int t64_txn_cut_record(struct super_block *sb, struct t64_xrec *r,
 		r->n--;
 	r->x[r->n - 1].blk = T64_XTNT_TERM;
 	*gone = i && r->n == 1;
-	if (!*gone)
-		return t64_xrec_write(sb, false, r);
-
-	err = t64_xrec_link(sb, false, i == 1, &all[i - 1], &none);
-	if (!err)
-		err = t64_free_mcell(sb, &all[i]);
-	if (!err)
-		err = t64_xrec_count(sb, false, all[0], -1);
-	return err;
+	return *gone ? t64_txn_drop_record(sb, all, i, &none) :
+	    t64_xrec_write(sb, false, r);
 }
 
 /* The map in memory ends at @from too. It can keep a hole at its end. */
@@ -2138,25 +2148,58 @@ static int t64_xrec_punch(const struct t64_xrec *r, u32 page, u32 last,
 	return 0;
 }
 
-/* One transaction of t64_punch(), for the record @at. *page moves on, also over
- * the end of the record. *split: there is one record more. */
-static int t64_punch_some(struct inode *inode, const struct t64_mcell_at *at,
-    bool first, u32 *page, u32 last, bool *split)
+/*
+ * A hole at the end of a record belongs to the next one. Tru64 has no record
+ * that ends with a hole. @after is the next record, or has no entries if it
+ * stays as it is.
+ */
+static int t64_xrec_pass_hole(struct super_block *sb, struct t64_xrec *r,
+    const struct t64_mcell_at *next, struct t64_xrec *after,
+    struct t64_mcell_at *behind)
+{
+	int err;
+
+	after->n = 0;
+	if (!next->vd || r->n < 2 || t64_has_blk(r->x[r->n - 2].blk))
+		return 0;
+	err = t64_xrec_read(sb, false, next, false, after, behind);
+	if (err)
+		return err;
+	if (after->n < 2 || after->x[0].page != t64_xrec_end(r))
+		return -EUCLEAN;
+	r->n--;
+	if (t64_has_blk(after->x[0].blk)) {
+		memmove(&after->x[1], &after->x[0],
+		    after->n * sizeof(after->x[0]));
+		after->n++;
+	}
+	after->x[0].page = t64_xrec_end(r);
+	after->x[0].blk = T64_XTNT_TERM;
+	return 0;
+}
+
+/* One transaction of t64_punch(), for the record @i of the @n in @all. It leaves
+ * that list if nothing is left of it. *page moves on, also over the end of the
+ * record. *split: there is one record more. */
+static int t64_punch_some(struct inode *inode, struct t64_mcell_at *all,
+    u32 i, u32 *n, u32 *page, u32 last, bool *split)
 {
 	struct t64_inode *ti = T64_I(inode);
 	const struct t64_mcell_at file = { .vd = ti->vd, .mcid = ti->mcid };
 	struct super_block *sb = inode->i_sb;
-	struct t64_xrec *r, *new = NULL;
-	struct t64_mcell_at next;
+	struct t64_xrec *r, *new, *after;
+	struct t64_mcell_at next, behind;
 	struct t64_list list = {};
 	u32 to, k, freed = 0;
 	int err = -ENOMEM;
+	bool gone;
 
-	r = kmalloc(sizeof(*r), GFP_KERNEL);
-	new = kmalloc(sizeof(*new), GFP_KERNEL);
-	if (!r || !new)
-		goto out;
-	err = t64_xrec_read(sb, false, at, first, r, &next);
+	r = kmalloc_array(3, sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return -ENOMEM;
+	new = r + 1;
+	after = r + 2;
+	err = t64_xrec_read(sb, false, &all[i], !i, r, &next);
 	if (err || t64_xrec_end(r) <= *page)
 		goto out;
 	err = -EUCLEAN;
@@ -2164,10 +2207,15 @@ static int t64_punch_some(struct inode *inode, const struct t64_mcell_at *at,
 		goto out;
 	err = t64_xrec_punch(r, *page, last, new, &to);
 	if (!err)
+		err = t64_xrec_pass_hole(sb, new, &next, after, &behind);
+	if (!err)
 		err = t64_list_without(&ti->file.map, *page, to, &list);
 	if (err)
 		goto out;
-	*split = new->n > t64_xrec_room(new);
+	/* Only the first record can be without blocks */
+	gone = i && new->n == 1;
+	*split = new->n > t64_xrec_room(new) ||
+	    (after->n && after->n > t64_xrec_room(after));
 	/* A new mcell only if it takes one: the volume can be full */
 	err = t64_txn_begin_cells(sb, FILL_CHANGES + CUT_BITMAPS, *split);
 	if (err)
@@ -2182,8 +2230,11 @@ static int t64_punch_some(struct inode *inode, const struct t64_mcell_at *at,
 		    T64_PG_BLKS + from - r->x[k].page, end - from);
 		freed += end - from;
 	}
+	if (!err && after->n)
+		err = t64_txn_put_record(sb, false, &file, after, &behind);
 	if (!err)
-		err = t64_txn_put_record(sb, false, &file, new, &next);
+		err = gone ? t64_txn_drop_record(sb, all, i, &next) :
+		    t64_txn_put_record(sb, false, &file, new, &next);
 	if (!err)
 		err = t64_txn_count(inode, -(s64)freed * QUOTA_BLKS, 0);
 	if (err) {
@@ -2198,11 +2249,31 @@ static int t64_punch_some(struct inode *inode, const struct t64_mcell_at *at,
 	inode_sub_bytes(inode, (loff_t)freed * ADVFS_PGSZ);
 	t64_txn_commit(sb);
 	*page = to;
+	if (gone) {
+		--*n;
+		memmove(&all[i], &all[i + 1], (*n - i) * sizeof(*all));
+	}
 out:
 	kvfree(list.e);
-	kfree(new);
 	kfree(r);
 	return err;
+}
+
+/* The page after the last one that has blocks */
+u32 t64_blocks_end(struct t64_inode *ti)
+{
+	const struct t64_list *l;
+	u32 i, end;
+
+	down_read(&ti->map_sem);
+	l = ti->file.map.stripe;
+	for (i = ti->file.map.stripes ? l->count - 1 : 0; i; i--) {
+		if (t64_has_blk(l->e[i - 1].blk))
+			break;
+	}
+	end = i ? l->e[i].page : 0;
+	up_read(&ti->map_sem);
+	return end;
 }
 
 /*
@@ -2216,21 +2287,15 @@ int t64_punch(struct inode *inode, u32 page, u32 last)
 {
 	struct t64_inode *ti = T64_I(inode);
 	const struct t64_mcell_at at = { .vd = ti->vd, .mcid = ti->mcid };
-	const struct t64_list *l;
 	struct t64_mcell_at *all = NULL;
 	unsigned int nofs;
 	bool split = true;
-	u32 i, n = 0, end;
+	u32 i = 0, n = 0, end;
 	int err = 0;
 
 	mutex_lock(&ti->map_lock);
 	nofs = memalloc_nofs_save();
-	l = ti->file.map.stripe;
-	for (i = ti->file.map.stripes ? l->count - 1 : 0; i; i--) {
-		if (t64_has_blk(l->e[i - 1].blk))
-			break;
-	}
-	end = i ? l->e[i].page : 0;
+	end = t64_blocks_end(ti);
 	if (page >= end)
 		goto out;
 	if (last >= end) {
@@ -2238,12 +2303,14 @@ int t64_punch(struct inode *inode, u32 page, u32 last)
 		err = t64_cut_pages(inode, page);
 		goto out;
 	}
-	for (i = 0; page < last && !err; i++) {
+	while (page < last && !err) {
+		const u32 old = page;
+
 		if (split) {
 			kvfree(all);
 			all = t64_xrec_all(inode->i_sb, &at, &n);
-			err = PTR_ERR_OR_ZERO(all);
-			if (err) {
+			if (IS_ERR(all)) {
+				err = PTR_ERR(all);
 				all = NULL;
 				break;
 			}
@@ -2253,15 +2320,10 @@ int t64_punch(struct inode *inode, u32 page, u32 last)
 		err = -EUCLEAN;
 		if (i == n)
 			break;
-		for (;;) {
-			const u32 old = page;
-
-			err = t64_punch_some(inode, &all[i], !i, &page, last,
-			    &split);
-			if (err || split || page == old || page >= last)
-				break;
-			cond_resched();
-		}
+		err = t64_punch_some(inode, all, i, &n, &page, last, &split);
+		if (page == old)
+			i++;
+		cond_resched();
 	}
 	kvfree(all);
 out:
