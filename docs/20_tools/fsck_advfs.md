@@ -156,6 +156,12 @@ copy has the id and the UUID of volume 1.  A destroyed superblock is always an
 error.  `-p` and `-y` write nothing to any volume, and the exit status is 8.
 A superblock that is only damaged in part is repaired as above.
 
+This holds also if the domain root on volume 1 is damaged.  A copy is then good
+if it is valid, whatever its id and UUID.  `-n` ends with
+`INCOMPLETE: the superblock of a volume is destroyed, see above`, and `-p` and
+`-y` with `Nothing repaired: the superblock of a volume is destroyed, see
+above.`  The journal is not replayed to the disks.
+
 Nothing on the disk tells for sure which disk it is.  A disk that was taken out
 of the domain still has the id of the domain and its index in its RBMT, and
 another volume can have got the index since.  An older copy of the right disk
@@ -1401,7 +1407,7 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 | 0 | Clean.  Also: only leaks, without `--strict`. |
 | 1 | Errors or leaks were repaired. |
 | 4 | Errors are left.  With `--strict`, also: leaks are left. |
-| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, a volume of the domain is missing, or not enough memory. |
+| 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, a volume of the domain is missing, the superblock of a volume is destroyed, or not enough memory. |
 | 16 | Wrong usage. |
 
 `-p` or `-y` exit with 0 if the journal replay was all there was to do, even
