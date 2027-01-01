@@ -22,9 +22,18 @@ run() {
         run make test
         ;;
     tru64)
+        # All parts below, one after the other
+        for part in copy repair tools sim; do
+            EVIDENCE=${EVIDENCE:-evidence} run bash "$0" "tru64-$part"
+        done
+        ;;
+    tru64-copy | tru64-repair | tru64-tools)
         # tmpfs supports the complete set of attributes on the salvage target.
         # Keep the large mkfs reference images on disk.
-        run make -j2 tru64 SEED=1 RUNS=20 DUMPS=10 SALVAGE_TMPDIR=/dev/shm
+        run make -j2 -C tests/tru64-image "check-${1#tru64-}" \
+            SEED=1 RUNS=20 DUMPS=10 SALVAGE_TMPDIR=/dev/shm
+        ;;
+    tru64-sim)
         dir=$(mktemp -d)
         run sh tests/t64sim/build.sh "$dir"
         run env JOBS=2 sh tests/t64sim/run.sh "$dir" 800 1

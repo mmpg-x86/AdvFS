@@ -402,6 +402,26 @@ mark_files(advfs_dom_t *dom)
 	}
 }
 
+/*
+ * Whether the tag of a file leads to a copy of its first mcell, with the same
+ * map and attributes.  A damaged sector can be one of another page: then there
+ * are two such mcells, and the file is complete with either of them.
+ */
+static bool
+file_copied(advfs_dom_t *dom, const struct file *was)
+{
+	struct file now;
+	advfs_file_t f;
+	bool ok;
+
+	if (advfs_file_open(dom, was->num, &f) != ADVFS_E_OK)
+		return false;
+	ok = file_get(dom, &f.cell, &now) && now.sum == was->sum &&
+	    file_data(dom, was->num) == was->data;
+	advfs_file_close(&f);
+	return ok;
+}
+
 /* How many of them have lost something */
 static uint32_t
 count_lost(advfs_dom_t *dom, bool tags)
@@ -424,7 +444,7 @@ count_lost(advfs_dom_t *dom, bool tags)
 			    sizeof(f.cell)) == 0;
 			advfs_file_close(&f);
 		}
-		if (!ok)
+		if (!ok && !file_copied(dom, &files[i]))
 			n++;
 	}
 	return n;

@@ -28,7 +28,7 @@ publish recovery guidance and issue a corrected version after retesting.
 
 ## Evidence for either channel
 
-The Actions workflow runs three isolated jobs on pull requests, pushes to main
+The Actions workflow runs six isolated jobs on pull requests, pushes to main
 and manual dispatch. Each uploads a build log and environment record for
 30 days, including failed builds that reached the script. Kernel compilation
 does not test a mounted filesystem. Run mount tests only in a disposable VM.

@@ -13,6 +13,7 @@
 -e: there can be extent records without extents, which a test has made
 -m: only look if it was unmounted. If not, 1 is returned"""
 
+import array
 import mmap
 import struct
 import sys
@@ -39,7 +40,9 @@ class Vol:
         self.v4 = struct.unpack_from('<I', self.d, 32 * 512 + 12)[0] >> 27
         need(self.v4 in (2, 3, 4), 'version', self.v4)
         self.v4 = self.v4 == 4
-        self.seen = {}
+        self.clust = 16 if self.v4 else 2
+        self.seen = array.array('I', bytes(4 * (len(self.d) // (self.clust * 512))))
+        self.owners = [None]            # seen has the numbers of these
         self.cells = set()
 
     def recs(self, off):
@@ -54,10 +57,33 @@ class Vol:
             o += (cnt + 3) & ~3
 
     def claim(self, blk, n, who):
-        for b in range(blk, blk + n):
-            need(b not in self.seen, 'block', b, 'of', who, 'and',
-                 self.seen.get(b))
-            self.seen[b] = who
+        need(blk % self.clust == 0 and (blk + n) // self.clust <= len(self.seen),
+             'blocks', blk, 'of', who)
+        a, e = blk // self.clust, (blk + n) // self.clust
+        had = self.seen[a:e]
+        if any(had):
+            i = next(i for i, k in enumerate(had) if k)
+            need(False, 'block', (a + i) * self.clust, 'of', who, 'and',
+                 self.owners[had[i]])
+        if self.owners[-1] != who:
+            self.owners.append(who)
+        self.seen[a:e] = array.array('I', [len(self.owners) - 1]) * (e - a)
+
+
+class Pages(dict):
+    """The pages of a file, by number. Only where they are is in memory."""
+    def __init__(self, vols):
+        self.vols = vols
+
+    def put(self, page, vd, off):
+        dict.__setitem__(self, page, (off, vd))
+
+    def __getitem__(self, page):
+        off, vd = dict.__getitem__(self, page)
+        return self.vols[vd - 1].d[off:off + PG]
+
+    def get(self, page, default=None):
+        return self[page] if page in self else default
 
 
 def descs(b, cnt):
@@ -154,7 +180,7 @@ class Dom:
         return v, o
 
     def file(self, vd, mc, tag, settag):
-        recs, pages, perm = [], {}, set()
+        recs, pages, perm = [], Pages(self.vols), set()
         prim = (vd, mc)
         while vd:
             v, o = self.use(vd, mc, tag, settag)
@@ -188,8 +214,7 @@ class Dom:
                 elif b != NIL:
                     self.vols[vd - 1].claim(b, (q - p) * 16, (settag, tag))
                     for i in range(q - p):
-                        pages[p + i] = self.vols[vd - 1].d[
-                            (b + i * 16) * 512:(b + i * 16) * 512 + PG]
+                        pages.put(p + i, vd, (b + i * 16) * 512)
             # A hole belongs to what comes after it
             if d is not maps[-1][1]:
                 need(len(d) < 2 or d[-2][1] < NIL - 1, 'a hole at the end of extents', d, at)
@@ -432,8 +457,8 @@ class Dom:
                          'free frag in use')
 
     def sbm(self, v):
-        clust = 16 if self.v4 else 2
-        bits = set()
+        bits = bytearray(len(v.seen))
+        outside = []
         for p, b in v.files[1].items():
             w = struct.unpack_from('<2048I', v.d, b * 512)
             x = 0
@@ -441,11 +466,15 @@ class Dom:
                 x ^= u
                 for k in range(32) if u else ():
                     if u >> k & 1:
-                        bits.add(p * 65472 + i * 32 + k)
+                        n = p * 65472 + i * 32 + k
+                        if n < len(bits):
+                            bits[n] = 1
+                        else:
+                            outside.append(n)
             need(x == w[1], 'xor')
-        want = {b // clust for b in v.seen}
-        need(bits == want, 'bitmap', len(bits), len(want),
-             sorted(bits ^ want)[:5])
+        want = bytearray(k > 0 for k in v.seen)
+        need(bits == want and not outside, 'bitmap', sum(bits), sum(want),
+             [n for n in range(len(bits)) if bits[n] != want[n]][:5], outside[:5])
 
 
 def main():
