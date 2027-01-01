@@ -308,6 +308,13 @@ struct t64_file {
 
 #define T64_QUOTAS		2	/* users, groups */
 
+/* Blocks that a truncate has taken from the original of a file, see
+ * t64_load_cuts() */
+struct t64_cuts {
+	struct t64_cuts *next;		/* of the same file */
+	struct t64_mcell_at at;		/* the entry in the list */
+};
+
 struct t64_set {
 	struct t64_set *orig;		/* NULL: not a clone */
 	struct t64_file tagdir;
@@ -315,7 +322,7 @@ struct t64_set {
 	bool has_frags;
 	bool bad;			/* damaged, cannot be mounted */
 	bool clone;			/* also with bad, and no orig */
-	struct xarray cut;		/* tags of files, see t64_load_cuts() */
+	struct xarray cut;		/* struct t64_cuts of a tag */
 	u32 tag, tag_seq;
 	u32 orig_tag;
 	u32 root_tag, root_seq;

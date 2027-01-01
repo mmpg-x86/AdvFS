@@ -520,12 +520,148 @@ bool t64_is_logged(const struct t64_bf_attr *attr)
 	return safety == T64_SAFETY_AGENT || safety == T64_SAFETY_TEMPORARY;
 }
 
+/*
+ * Does one of these extents have pages that the file of a clone had, and does not
+ * have yet? @stripe: the pages are those of this stripe. -1: not striped.
+ * *end is where the extents before have ended.
+ */
+static int t64_extents_missing(const struct t64_vol *vol,
+    const struct t64_file *file, const struct t64_xtnt *x, u32 n, int stripe,
+    u32 *end)
+{
+	const struct t64_map *map = &file->map;
+	u32 i, page, left, vd, blk, count;
+	bool perm;
+	u64 at;
+
+	if (!vol || !n || le32_to_cpu(x[0].page) < *end)
+		return -EUCLEAN;
+	*end = le32_to_cpu(x[0].page);
+	for (i = 1; i < n; i++) {
+		page = *end;
+		*end = le32_to_cpu(x[i].page);
+		if (*end <= page)
+			return -EUCLEAN;
+		blk = le32_to_cpu(x[i - 1].blk);
+		if (!t64_has_blk(blk))
+			continue;
+		if (blk + (u64)(*end - page) * T64_PG_BLKS > vol->blk_cnt)
+			return -EUCLEAN;
+		for (; page < *end; page += min(count, left)) {
+			/* A segment can be as small as a page */
+			cond_resched();
+			if (fatal_signal_pending(current))
+				return -EINTR;
+			at = page;
+			left = *end - page;
+			if (stripe >= 0) {
+				u32 in = page % map->segment;
+
+				at = ((u64)(page / map->segment) *
+				    map->stripes + stripe) * map->segment + in;
+				left = min(left, map->segment - in);
+			}
+			if (at >= file->orig_pages)
+				break;
+			if (!t64_map_lookup(map, at, &vd, &blk, &count,
+			    &perm) && !perm)
+				return 1;
+		}
+	}
+	return 0;
+}
+
+/* The same for an entry in the list of deleted files. Its mcells are not always
+ * such as t64_load_map() expects them, see dealloc_stg() of Tru64. */
+static int t64_cut_missing(struct super_block *sb, const struct t64_file *file,
+    u32 tag, const struct t64_cuts *cut, struct t64_mcell *mc)
+{
+	const struct t64_shadow_xtnts *sr;
+	const struct t64_xtra_xtnts *er;
+	u32 vd, mcid, last, type, n, end = 0, stalled = 0;
+	const struct t64_xtnts *xr;
+	const struct t64_xtnt *x;
+	int stripe = -1, ret;
+
+	ret = t64_read_mcell(sb, false, cut->at.vd, cut->at.mcid, mc);
+	if (ret)
+		return ret;
+	xr = t64_find_rec(mc, T64_BSR_XTNTS, sizeof(*xr), NULL);
+	if (!xr)
+		return -EUCLEAN;
+	type = le32_to_cpu(xr->type);
+	if (type == T64_XMT_STRIPE) {
+		/* It was made a striped file after the clone, which has all */
+		if (!file->map.striped)
+			return 0;
+		n = le32_to_cpu(xr->rsvd[0]);
+		if (!n || n > file->map.stripes)
+			return -EUCLEAN;
+		stripe = n - 1;
+	} else if (type != T64_XMT_APPEND || file->map.striped) {
+		return -EUCLEAN;
+	}
+	vd = le32_to_cpu(xr->chain_vd);
+	mcid = le32_to_cpu(xr->chain_mcid);
+	if (type == T64_XMT_APPEND &&
+	    T64_SB(sb)->version >= T64_RBMT_VERSION) {
+		n = le16_to_cpu(xr->xcnt);
+		if (n > ARRAY_SIZE(xr->x))
+			return -EUCLEAN;
+		ret = t64_extents_missing(t64_vol(sb, cut->at.vd), file, xr->x,
+		    n, stripe, &end);
+	}
+	while (vd && !ret) {
+		cond_resched();
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		ret = t64_read_mcell(sb, false, vd, mcid, mc);
+		if (ret)
+			break;
+		if (le32_to_cpu(mc->tag.num) != tag)
+			return -EUCLEAN;
+		sr = t64_find_rec(mc, T64_BSR_SHADOW_XTNTS,
+		    offsetof(struct t64_shadow_xtnts, x), NULL);
+		er = t64_find_rec(mc, T64_BSR_XTRA_XTNTS,
+		    offsetof(struct t64_xtra_xtnts, x), NULL);
+		if (sr) {
+			n = le16_to_cpu(sr->xcnt);
+			x = sr->x;
+			if (!t64_find_rec(mc, T64_BSR_SHADOW_XTNTS,
+			    offsetof(struct t64_shadow_xtnts, x) +
+			    n * sizeof(*x), NULL))
+				return -EUCLEAN;
+		} else if (er) {
+			n = le16_to_cpu(er->xcnt);
+			x = er->x;
+			if (!t64_find_rec(mc, T64_BSR_XTRA_XTNTS,
+			    offsetof(struct t64_xtra_xtnts, x) +
+			    n * sizeof(*x), NULL))
+				return -EUCLEAN;
+		} else {
+			return -EUCLEAN;
+		}
+		/* A chain that is a loop does not get any further */
+		last = end;
+		ret = t64_extents_missing(t64_vol(sb, vd), file, x, n, stripe,
+		    &end);
+		if (end != last)
+			stalled = 0;
+		else if (++stalled > T64_MAX_VD)
+			return -EUCLEAN;
+		vd = le16_to_cpu(mc->next_vd);
+		mcid = le32_to_cpu(mc->next_mcid);
+	}
+	return ret;
+}
+
 /* The map of a file of a fileset, with that of the original for a clone */
 static int t64_open_file(struct super_block *sb, struct t64_set *set, u32 tag,
     u32 seq, u32 vd, u32 mcid, struct t64_file *file, bool *logged,
     bool deleting)
 {
 	const struct t64_bf_attr *attr;
+	const struct t64_cuts *cut;
 	struct t64_mcell *mc;
 	bool clone, out_of_sync;
 	int err;
@@ -561,7 +697,12 @@ static int t64_open_file(struct super_block *sb, struct t64_set *set, u32 tag,
 		goto out;
 
 	/* Without an error, the original would give what it has there now */
-	if (T64_SB(sb)->cuts_unknown || xa_load(&set->cut, tag)) {
+	err = T64_SB(sb)->cuts_unknown;
+	for (cut = xa_load(&set->cut, tag); cut && !err; cut = cut->next)
+		err = t64_cut_missing(sb, file, tag, cut, mc);
+	if (err == -ENOMEM || err == -EINTR)
+		goto out;
+	if (err) {
 		pr_err_ratelimited("file %u of clone %s is incomplete, a truncate of the original was not finished\n",
 		    sb->s_id, tag, set->name);
 		err = -EIO;
@@ -1836,6 +1977,37 @@ static int t64_open_frags(struct super_block *sb, struct t64_set *set)
 	return err;
 }
 
+/* An entry of the list belongs to the file @tag of @set */
+static int t64_add_cuts(struct t64_set *set, u32 tag,
+    const struct t64_mcell_at *at)
+{
+	struct t64_cuts *cut = kmalloc(sizeof(*cut), GFP_KERNEL);
+	int err;
+
+	if (!cut)
+		return -ENOMEM;
+	cut->at = *at;
+	cut->next = xa_load(&set->cut, tag);
+	err = xa_err(xa_store(&set->cut, tag, cut, GFP_KERNEL));
+	if (err)
+		kfree(cut);
+	return err;
+}
+
+static void t64_free_cuts(struct t64_set *set)
+{
+	struct t64_cuts *cut, *next;
+	unsigned long tag;
+
+	xa_for_each(&set->cut, tag, cut) {
+		for (; cut; cut = next) {
+			next = cut->next;
+			kfree(cut);
+		}
+	}
+	xa_destroy(&set->cut);
+}
+
 /* The files of clones that have blocks in the list of a volume. Tru64 goes on
  * with a truncate that was not finished when it mounts the domain: what the
  * clone does not have yet of these blocks gets a part of it. */
@@ -1882,7 +2054,7 @@ static int t64_load_cuts_of(struct super_block *sb, u32 vd)
 			err = -EUCLEAN;
 			break;
 		}
-		prev = mcid;
+		at.mcid = prev = mcid;
 		mcid = le32_to_cpu(xr->del_link[0]);
 		attr = t64_find_rec(mc, T64_BSR_ATTR, sizeof(*attr), NULL);
 		if (!attr || !attr->clone_id ||
@@ -1890,9 +2062,8 @@ static int t64_load_cuts_of(struct super_block *sb, u32 vd)
 			continue;
 		for (i = 0; i < ts->set_count && !err; i++) {
 			if (ts->sets[i].tag == le32_to_cpu(mc->set_tag.num))
-				err = xa_err(xa_store(&ts->sets[i].cut,
-				    le32_to_cpu(mc->tag.num), xa_mk_value(1),
-				    GFP_KERNEL));
+				err = t64_add_cuts(&ts->sets[i],
+				    le32_to_cpu(mc->tag.num), &at);
 		}
 	}
 	kfree(mc);
@@ -2287,7 +2458,7 @@ void advfs_tru64_kill_sb(struct super_block *sb)
 		t64_file_free(&ts->sets[i].tagdir);
 		t64_file_free(&ts->sets[i].frags);
 		if (!xa_empty(&ts->sets[i].cut))
-			xa_destroy(&ts->sets[i].cut);
+			t64_free_cuts(&ts->sets[i]);
 		if (ts->sets[i].dev)
 			free_anon_bdev(ts->sets[i].dev);
 	}
