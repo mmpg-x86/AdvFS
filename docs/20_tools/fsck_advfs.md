@@ -757,25 +757,25 @@ lead to the next one.  A damaged header of such a record is repaired like the
 others.
 
 While a place has a smaller size of a volume than the one that is used, the
-repairs of the superblock and of the volume attributes wait for the others, with
-`: this waits for the other repairs`.  So does the copy of the domain root on a
-volume other than 1, as its size entry is written with it.  If no file needs the
-smaller size, they follow in a round that starts with `Checking again, and
-repairing the sizes of the volumes.`  If a file needs it, as above, `-y` makes
-all other repairs, says `What the volumes say about their sizes was not
-repaired: with the larger one, the next run would free a file.` and exits with
-4.  A further `-y` changes nothing.  The storage bitmap of such a volume is not
-repaired either if it ends behind the smaller size and does not seem to be where
-the volume says: the page there does not have the files of the volume itself as
-in use.  A repair would make a wrong place look right.  The next run would then
-rule out the smaller size, and free the file.  No blocks are allocated on this
-volume either, so files that share blocks keep doing so.  The message then has a
-second line, `The storage bitmap was not repaired either: it does not seem to be
-where the volume says.`  A volume whose copy of the domain root was
-left out cannot be mounted until the size is settled.  A size that cannot be
-that of the volume does not count as a smaller one: one that ends before two
-files of the volume itself, or before its storage bitmap if that is really
-there.
+repairs of the superblock and of the volume attributes wait for the others,
+with `: this waits for the other repairs`.  So does the copy of the domain root
+on a volume other than 1, as its size entry is written with it.  If no file
+needs the smaller size, they follow in a round that starts with `Checking
+again, and repairing the sizes of the volumes.`  If a file needs it, as above,
+`-y` makes all other repairs, says `What the volumes say about their sizes was
+not repaired: with the larger one, the next run would free a file.` and exits
+with 4.  A further `-y` changes nothing.  The storage bitmap of such a volume
+is not repaired either if it ends behind the smaller size and does not seem to
+be where the volume says: the page there does not have the start of the volume
+and its metadata as in use.  A repair would make a wrong place look right.  The
+next run would then rule out the smaller size, and free the file.  No new
+blocks are allocated on any volume of the domain then, so files that share
+blocks keep doing so.  The message then has a second line, `The storage bitmap
+was not repaired either: it does not seem to be where the volume says.`  A
+volume whose copy of the domain root was left out cannot be mounted until the
+size is settled.  A size that cannot be that of the volume does not count as a
+smaller one: one that ends before two files of the volume itself, or before its
+storage bitmap if that is really there.
 
 The length of the storage bitmap can be damaged, too.  `fsck_advfs` reserves
 only as many of its pages as the larger size needs, of the one that the volume
@@ -786,13 +786,13 @@ long, and reaches over other metadata`.
 A length that is too large is an error of its own:
 `volume <v>: the storage bitmap has <n> pages, but the volume needs only <m>`.
 `-y` writes the right length if the bitmap is at its right place and its map is
-one run of blocks.  `-p` writes no repair then and exits with 4.  If the place
-is not sure, `-y` does not repair it either, and exits with 4.
+one run of blocks.  `-p` writes no repair then and exits with 4.  If one place
+also has a wrong size of the volume, `-y` repairs both in one run.
 
 The place can be damaged as well: see
 [A wrong place of the storage bitmap](#a-wrong-place-of-the-storage-bitmap).
-For such a volume its message is printed instead of the second line about the
-sizes.
+If nothing may be written because of it, that holds for the sizes and the
+length too.
 
 `-S` does not get the contents of the file with the damaged header: the copy
 reads as zeros, with `not complete: the file has no valid extent record`.  To
@@ -823,9 +823,14 @@ The message can also end with `, and something else has some of its blocks`.
 Then the shared blocks are in the mcells behind the first one.  Nothing is
 written to the file, also with `-y`, and `fsck_advfs` exits with 4.  The rest of
 the file can be good, but a copy of a shared block could show the contents of
-another file to the owner of this one.  Save the file with `-S`.  It
-[copies the file](#a-damaged-header-of-an-extent-map), but the contents of the
-copy can be wrong.
+another file to the owner of this one.  Save the files with `-S`.  It cannot
+copy the contents of this one.
+
+`tag <n>: the record with its extent map has a damaged header and no extents,
+but the rest of the map does not start at page 0`: a map always starts at page
+0, so the first pages of the file are lost.  The file stays as it is, also with
+`-y`, and `fsck_advfs` exits with 4.  Save the files with `-S`.  As above, it
+does not get the contents of this one: the copy reads as zeros.
 
 `-p` repairs an extent map only if also all of this is true:
 
@@ -858,41 +863,57 @@ see [Where the journal ends](advfs-replay.md#where-the-journal-ends).
 
 ### A wrong place of the storage bitmap
 
-A volume says where its storage bitmap is.  The page there looks like the bitmap
-if it has the first blocks of the volume's metadata files as in use.  If it does
-not, and a file has its data there, each change of the bitmap would write into
-that file.  `fsck_advfs` then does not write the bitmap, and allocates and frees
-nothing on that volume.  `-y` says:
+A volume says where its storage bitmap is.  The page there counts as the bitmap
+if it has the start of the volume (blocks 0 to 32), itself and the other
+metadata of the volume as in use.  A few of these bits can be wrong, at most 1
+in 8.  If more are, the bitmap is erased, or the place is wrong.  A file can
+have its data there, and each change of the bitmap would write into it.
+
+The bitmap is made anew at that place only if all of this is true:
+
+- its length is not too large,
+- it is known which blocks the files have,
+- no mcell leads to a block at that place,
+- the extent map of no file is damaged, or too short for its size.
+
+Then the check goes on.  `-n` shows the errors that come from the bits there,
+often very many `are in use, but marked free`, and their repairs write the
+bitmap.
+
+Otherwise the check stops, and nothing at all is written, also with `-y`.  Not
+even the journal is replayed.  The exit status is 4.  The message is, with `-n`
+as well:
 
 ```
-The storage bitmap of volume <v> was not repaired: where the volume says that it is, a file has its data.
+volume <v>: the storage bitmap is not where the volume says, and <reason>
 ```
 
-The exit status is 4, and there is one such line for each volume.  `-n` and `-p`
-do not print it.  They show the errors that come from the wrong place, often very
-many `are in use, but marked free`.
+| Reason | Meaning |
+|--------|---------|
+| `its length is wrong, too` | The bitmap has more pages than the volume needs. |
+| `it is not known which blocks the files have` | The mcells do not tell for all of them. |
+| `a file can have its data there` | An mcell leads to a block at that place. |
+| `the extent map of a file is damaged` | Not all blocks of that file can be marked.  A map that is too short for the size of the file counts, too: the file can have a hole at its end, or its blocks are lost. |
 
-- If the map of the file is whole, `-y` can move the file: it gives it a copy in
-  other blocks.  Then the bitmap is written to the place that the volume says,
-  and the volume can end clean.
-- If the file cannot be moved then, the bitmap is not written.  If another
-  repair, or the journal, has changed that page in memory by then, nothing at
-  all is written.  `-p` moves no file and writes nothing, and says that `-y`
-  makes all repairs.
-- If the extent map of the file has a damaged header, the file stays as it is,
-  with `tag <n>: the record with its extent map has a damaged header, and the
-  volume says that its storage bitmap is where the file has its blocks`.  The
-  other repairs of `-y` are made.
+It can also turn out only later in the run that not all blocks of the files are
+known.  `-y` then says this, and so does `-p` if nothing needs `-y`, and nothing
+is written either:
 
-If the owners of the blocks cannot be found out, the bitmap also stays as it is
-where its place is in doubt.
+```
+A storage bitmap is not where the volume says, and not all blocks of the files are known.  So nothing is repaired.
+```
 
-A repair that needs new blocks on a volume where the place is in doubt cannot be
-made yet.  Under its error it says
-`This waits: it is not known where the storage bitmap is.`  The run tries it
-again once another repair has settled the place.  If none does, the error stays.
+[`-S`](#copying-files-out) still saves the files.
 
-The better way is to correct the place, as `-y` otherwise takes the wrong one:
+A repair that needs new blocks cannot be made while the storage bitmap of any
+volume of the domain is in doubt, or while it is not known which blocks the
+files have.  Under its error it says
+`This waits: it is not known which blocks are free.`  The run tries it again
+once another repair has settled this.  If none does, the error stays.  A block
+that an mcell has is never taken, also if its file stays unrepaired.
+
+If the place is wrong, the better way is to correct it by hand.  Otherwise
+nothing is repaired, or `-y` takes the wrong place:
 
 1. Make a copy of all volumes, or save the files with `-S` first.  `-S` cannot
    copy the contents of a file with a damaged header.
