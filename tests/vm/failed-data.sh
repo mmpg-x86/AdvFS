@@ -269,6 +269,7 @@ def emergency():
 def bad_memory(name, fd, first):
     """The memory of some pages fails before they are written. Their data are lost, and nothing else."""
     data = OLD + NEW
+    run('dmesg', '-C')
     gone = first // 4096 * 4096, first // 4096 * 4096 + 5 * 4096, len(data) // 4096 * 4096
     for at in gone:
         pid = os.fork()                 # the page is dirty and mapped: the kernel kills who has it
@@ -279,6 +280,10 @@ def bad_memory(name, fd, first):
         status = os.waitpid(pid, 0)[1]
         if status not in (0, signal.SIGBUS):
             fail('%s: madvise: %#x' % (name, status))
+    r = subprocess.run(['dmesg'], stdout=subprocess.PIPE, text=True)
+    n = r.stdout.count('recovery action for dirty LRU page: Recovered')
+    if n != len(gone):
+        fail('%s: the kernel has dropped %d of %d dirty pages' % (name, n, len(gone)))
     if OTHER in os.pread(fd, 1 << 20, 0):
         fail(name + ': a read has old contents of the disk')
     if try_fsync(fd) != errno.EIO:
@@ -331,7 +336,10 @@ def test(how, tail):
     os.pwrite(fd, OLD, 0)
     os.fsync(fd)
     first = len(OLD) // PG * PG if tail else (len(OLD) + PG - 1) // PG * PG
-    os.pwrite(fd, NEW, len(OLD))
+    # The kernel may not split a large folio for one bad page, so that case gets small ones
+    ends = [*range(4096 - len(OLD) % 4096, len(NEW), 4096)] if how == 'memory' else []
+    for a, b in zip([0] + ends, ends + [len(NEW)]):
+        os.pwrite(fd, NEW[a:b], len(OLD) + a)
     where = blocks(fd, first)
     if not where or max(a + n for a, n in where) * 512 > USED:
         sys.exit('FAIL: the new blocks of the file: %s' % where)
