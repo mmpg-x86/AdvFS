@@ -804,9 +804,8 @@ The message can also end with `, and something else has some of its blocks`.
 Then the shared blocks are in the mcells behind the first one.  Nothing is
 written to the file, also with `-y`, and `fsck_advfs` exits with 4.  The rest of
 the file can be good, but a copy of a shared block could show the contents of
-another file to the owner of this one.  Save the file with `-S`.  It
-[copies the file](#a-damaged-header-of-an-extent-map), but the contents of the
-copy can be wrong.
+another file to the owner of this one.  Save the files with `-S`.  It cannot
+copy the contents of this one.
 
 `tag <n>: the record with its extent map has a damaged header and no extents,
 but the rest of the map does not start at page 0`: a map always starts at page
