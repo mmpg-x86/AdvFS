@@ -5238,6 +5238,9 @@ test_named_cells(bool deleted)
  *	   the right one would be freed.
  *	9  as 4, and a page number is wrong, so that the map ends there.
  *	10 the same as 0, and the second one has another sequence number, too.
+ *	11 as 2, with another sequence number in both, and a third one has the
+ *	   wrong tag with one more.  The map goes on as long as the number is the
+ *	   same, so a new tag has to go to all three.
  */
 static void
 test_part_tags(void)
@@ -5254,7 +5257,7 @@ test_part_tags(void)
 	uint32_t k;
 	int rc;
 
-	for (k = 0; k < 11; k++) {
+	for (k = 0; k < 12; k++) {
 		printf("== parts of a file with another tag, %u\n", k);
 		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
 		    0);
@@ -5295,6 +5298,8 @@ test_part_tags(void)
 		    &pg);
 		pg.bsMCA[k != 1 ? 0 : 11].tag.num = ADVFS_W32(k >= 4 &&
 		    k < 10 ? 30 : 13);
+		if (k == 11)
+			pg.bsMCA[0].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 3U);
 		if (k == 3) {
 			xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
 			    sizeof(*xr), NULL);
@@ -5336,7 +5341,23 @@ test_part_tags(void)
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0],
 			    &pg);
 		}
-		if (k >= 8) {
+		if (k == 11) {
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT,
+			    chain.page, &pg);
+			CHECK(pg.bsMCA[chain.cell].tag.num == ADVFS_W32(10));
+			pg.bsMCA[chain.cell].tag.num = ADVFS_W32(13);
+			pg.bsMCA[chain.cell].tag.seq = ADVFS_W32(
+			    ADVFS_TD_IN_USE | 3U);
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT,
+			    chain.page, &pg);
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[1],
+			    &pg);
+			CHECK(pg.bsMCA[5].tag.num == ADVFS_W32(10));
+			pg.bsMCA[5].tag.num = ADVFS_W32(13);
+			pg.bsMCA[5].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 4U);
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[1],
+			    &pg);
+		} else if (k >= 8) {
 			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT,
 			    chain.page, &pg);
 			xx = advfs_rec_find(&pg.bsMCA[chain.cell],
@@ -5368,6 +5389,16 @@ test_part_tags(void)
 			    "went on there\n") != NULL);
 			continue;
 		}
+		if (k == 11) {
+			/* Whole, with its old tag or another one */
+			CHECK(fsck("-y d.img") == 1);
+			CHECK(fsck("--strict d.img") == 0);
+			CHECK(fsck("-S q1 d.img") == 0);
+			CHECK(sh("find q1 -type f -exec cmp -s q0/long {} \\; "
+			    "-print | wc -l") == 0 && atoi(out) == 1);
+			CHECK(sh("cmp q0/other q1/other") == 0);
+			continue;
+		}
 		if (k >= 8) {
 			CHECK(sh("cp d.img d2.img") == 0);
 			CHECK(fsck("-y d.img") == 4);
@@ -5395,6 +5426,70 @@ test_part_tags(void)
 		CHECK(fsck("-S q1 d.img") == 0);
 		CHECK(sh("cmp q0/long q1/long && cmp q0/other q1/other") == 0);
 	}
+}
+
+/*
+ * Two lost files have the number of a third one in their tags, but not the same
+ * sequence number.  The map of the first one leads to the mcells of the other,
+ * and nobody knows which one has them: neither must lose them for a new tag.
+ */
+static void
+test_two_lost(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "other" };
+	static const uint32_t tags[] = { 13 };
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t i;
+	int rc;
+
+	printf("== two lost files with the same wrong number\n");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_file(&dom, 1, 13, S_IFREG | 0644U, 5, "live\n", true);
+	rc |= add_file(&dom, 2, 14, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 14U, 1, false);
+	rc |= make_long(&dom, 0, 10, pages);
+	/* Pages 22 to 39 are of the second file */
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	for (i = 0; i < LONG_CELLS; i++) {
+		pg.bsMCA[4U + i].tag.num = ADVFS_W32(13);
+		pg.bsMCA[4U + i].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE |
+		    (i < 4U ? 3U : 4U));
+	}
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	pg.bsMCA[0].tag.num = pg.bsMCA[2].tag.num = ADVFS_W32(13);
+	pg.bsMCA[0].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 3U);
+	pg.bsMCA[2].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 4U);
+	xr = advfs_rec_find(&pg.bsMCA[2], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.xCnt = 0;
+	xr->firstXtnt.mcellCnt = ADVFS_W16(1U + LONG_CELLS - 4U);
+	memset(xr->firstXtnt.bsXA, 0, sizeof(xr->firstXtnt.bsXA));
+	xr->chainVdIndex = ADVFS_W32(1);
+	xr->chainMCId.page = pages[0] & 0x7ffffffU;
+	xr->chainMCId.cell = 8;
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	memset(&rec, 0, sizeof(rec));
+	rc |= advfs_tag_write(&dom, 10, &rec);
+	rc |= advfs_tag_write(&dom, 14, &rec);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(sh("cp d.img e.img") == 0);
+	CHECK(fsck("-y d.img") == 4 && strstr(out, "can be of another one with "
+	    "the same tag and sequence 4") != NULL);
+	CHECK(sh("cmp d.img e.img") == 0);
 }
 
 /*
@@ -6544,6 +6639,7 @@ main(void)
 	test_lost_tags();
 	test_lost_name();
 	test_part_tags();
+	test_two_lost();
 	test_part_dir(0);
 	test_part_dir(1);
 	test_part_dir(2);

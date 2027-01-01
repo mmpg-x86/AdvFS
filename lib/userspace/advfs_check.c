@@ -5366,6 +5366,30 @@ later_count(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
 	return false;
 }
 
+/* Whether an mcell has the number of the file, but the sequence number of
+ * another lost one.  The map does not stop there, and either can have it. */
+static bool
+later_shared(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
+    void *arg)
+{
+	struct later *l = arg;
+	const uint32_t seq = ADVFS_R32(mc->tag.seq);
+	uint32_t i;
+
+	(void)c;
+	if (ADVFS_R32(mc->tag.num) != l->x.num || seq == l->x.seq)
+		return false;
+	for (i = stray_first(ck, l->x.num, seq); i < ck->nstray &&
+	    ck->stray[i].num == l->x.num && ck->stray[i].seq == seq; i++) {
+		if (ck->stray[i].first && !ck->stray[i].gone &&
+		    !cell_is(&ck->stray[i].ref, &l->x.ref)) {
+			l->seq = seq;
+			return true;
+		}
+	}
+	return false;
+}
+
 /* Whether an mcell has neither the new tag nor that of the first one.  Counts
  * those with the new one. */
 static bool
@@ -5391,7 +5415,8 @@ later_retag(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
 	struct later *l = arg;
 	advfs_bmt_page_t pg;
 
-	if (!cell_has_tag(mc, &l->x))
+	/* The map goes on as long as the number is the same */
+	if (ADVFS_R32(mc->tag.num) != l->x.num)
 		return false;
 	l->rc = cell_read(ck, c, &pg);
 	if (l->rc == ADVFS_E_OK) {
@@ -5708,21 +5733,64 @@ home_copy(struct ck *ck, const struct stray *x)
 	    cell_same(ck, &t->home, &pg.bsMCA[x->ref.cell]);
 }
 
-/* A file with the tag of another one, or with one that several have.  True if
- * its mcells have to stay as they are. */
+/* Whether nothing is left of a file that no tag leads to.  False if its map
+ * cannot be read. */
 static bool
-check_stray_file(struct ck *ck, struct stray *x)
+stray_gone(struct ck *ck, struct stray *x)
 {
 	const bool named = x->maybe && !tag_in_use(ck, x->num, x->seq);
 	advfs_file_t f;
-	uint32_t num;
 
 	if (advfs_file_open_cell(ck->dom, &x->ref, &f) != ADVFS_E_OK)
 		return false;
 	x->gone = !named && (home_copy(ck, x) ||
 	    file_gone(ck, &f, false));
 	advfs_file_close(&f);
-	if (x->gone)
+	return true;
+}
+
+/* Whether two files that no tag leads to can have the same mcells.  With a new
+ * tag for one of them the other would lose these. */
+static bool
+check_shared(struct ck *ck)
+{
+	const struct stray *x;
+	struct later l;
+	bool found = false;
+	uint32_t i;
+
+	for (i = 0; i < ck->nstray; i++) {
+		if (ck->stray[i].first && is_stray(ck, &ck->stray[i]))
+			(void)stray_gone(ck, &ck->stray[i]);
+	}
+	for (i = 0; i < ck->nstray; i++) {
+		x = &ck->stray[i];
+		if (!x->first || x->gone || !is_stray(ck, x))
+			continue;
+		memset(&l, 0, sizeof(l));
+		l.x = *x;
+		if (!later_cells(ck, x, later_shared, &l))
+			continue;
+		found = true;
+		(void)prob(ck, NOFIX, "volume %u: mcell %u.%u has a file with "
+		    "tag %u that no tag leads to, but later mcells can be of "
+		    "another one with the same tag and sequence %x",
+		    x->ref.vd, x->ref.page, x->ref.cell, x->num,
+		    l.seq & ~ADVFS_TD_IN_USE);
+		(void)strays_keep(ck, x->num, x->seq, false, true);
+		(void)strays_keep(ck, x->num, l.seq, false, true);
+	}
+	return found;
+}
+
+/* A file with the tag of another one, or with one that several have.  True if
+ * its mcells have to stay as they are. */
+static bool
+check_stray_file(struct ck *ck, struct stray *x)
+{
+	uint32_t num;
+
+	if (!stray_gone(ck, x) || x->gone)
 		return false;
 	num = prob(ck, RISK, "volume %u: mcell %u.%u has a file with tag %u, "
 	    "but the tag does not lead to it", x->ref.vd, x->ref.page,
@@ -5830,6 +5898,10 @@ check_lost(struct ck *ck)
 	if (ck->incomplete)
 		return;
 
+	if (check_shared(ck)) {
+		ck->incomplete = true;
+		return;
+	}
 	for (i = 0; i < ck->nstray; i++) {
 		if (ck->stray[i].first && is_stray(ck, &ck->stray[i]))
 			keep = check_stray_file(ck, &ck->stray[i]) || keep;
