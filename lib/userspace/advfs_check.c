@@ -44,6 +44,7 @@ struct volst {
 	uint8_t		*sbm;		/* the storage bitmap */
 	bool		 sbm_doubt;	/* it can be at a wrong place */
 	uint8_t		*maps;		/* blocks that a file has on disk */
+	uint8_t		*clash;		/* see clash_load() */
 	uint32_t	 ndup;
 	uint32_t	 pad;		/* mkfs has blocks below this one, and */
 	uint32_t	 pad_from;	/* from here to pad_to, allocated */
@@ -169,6 +170,7 @@ struct ck {
 	uint32_t	 names_tries;	/* files opened again for them */
 	uint8_t		 named;		/* N_, for named of the tags */
 	bool		 maps;		/* those of the volumes are set */
+	bool		 clash;		/* the same for clash */
 	bool		 crowded;	/* no space to separate shared blocks */
 	bool		 maybe_behind;	/* a file is kept only because one of
 					 * the sizes of its volume is smaller */
@@ -184,6 +186,7 @@ struct ck {
 	bool		 hold;		/* only report */
 	bool		 each;		/* print all messages of a kind */
 	bool		 dir_gaps;	/* a directory lacks pages */
+	bool		 root_dot;	/* the root directory had no right "." */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
 					 * its own, see check_missed() */
@@ -547,6 +550,20 @@ cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_file_t *f)
 			c.doubt = x->cnt - 1U;
 	}
 	cut_add(ck, &c);
+}
+
+/* Whether the map of a file is damaged, or was so before its repair */
+static bool
+map_hurt(const struct ck *ck, uint32_t num)
+{
+	const struct tagst *t = &ck->tag[num];
+	uint32_t i;
+
+	for (i = 0; i < ck->ncut; i++) {
+		if (ck->cut[i].num == num && ck->cut[i].seq == t->seq)
+			return true;
+	}
+	return t->broken;
 }
 
 #define NO_END	UINT64_MAX
@@ -3870,6 +3887,17 @@ cell_owns(struct ck *ck, struct volst *s, const advfs_mcell_t *mc,
 	return true;
 }
 
+/*
+ * Whether a block that is allocated needs something that uses it.  Those that
+ * mkfs set aside do not, except for the one where the root directory begins.
+ */
+static bool
+blk_ours(const struct volst *s, uint32_t b)
+{
+	return !bit_get(s->rsv, b) && (b >= s->pad || b + 16U == s->pad) &&
+	    (b < s->pad_from || b >= s->pad_to);
+}
+
 /* Whether some block of a volume is allocated, but no mcell has it */
 static bool
 has_leaks(const struct ck *ck, const struct volst *s, uint8_t *map)
@@ -3883,10 +3911,8 @@ has_leaks(const struct ck *ck, const struct volst *s, uint8_t *map)
 		for (b = 0; b < ck->raw[i].cnt; b++)
 			bit_set(map, ck->raw[i].blk + b);
 	}
-	for (b = s->pad; b < s->pgs; b++) {
-		if (bit_get(s->sbm, b) && !bit_get(map, b) &&
-		    !bit_get(s->rsv, b) &&
-		    (b < s->pad_from || b >= s->pad_to))
+	for (b = 0; b < s->pgs; b++) {
+		if (bit_get(s->sbm, b) && !bit_get(map, b) && blk_ours(s, b))
 			return true;
 	}
 	return false;
@@ -4992,8 +5018,7 @@ cut_at(const struct ck *ck, const advfs_cell_ref_t *c)
 static bool
 blk_leaked(const struct volst *s, uint32_t b)
 {
-	return bit_get(s->sbm, b) && !bit_get(s->used, b) && b >= s->pad &&
-	    (b < s->pad_from || b >= s->pad_to);
+	return bit_get(s->sbm, b) && !bit_get(s->used, b) && blk_ours(s, b);
 }
 
 /* Whether block blk + n can be of the run from blk on in the mcell at c, which
@@ -5204,6 +5229,88 @@ strays_find(struct ck *ck)
 	}
 }
 
+/*
+ * Note all blocks of the files that have some together with others.  One of
+ * these has a wrong map, and then the rest of its blocks can be of something
+ * else, too.
+ */
+static bool
+clash_load(struct ck *ck)
+{
+	const advfs_run_t *r;
+	struct volst *s;
+	advfs_file_t f;
+	uint32_t i, num, b;
+	bool any;
+	int rc;
+
+	if (ck->clash)
+		return true;
+	for (i = 0; i < ck->dom->nvol; i++) {
+		s = &ck->vol[i];
+		if (s->clash == NULL)
+			s->clash = calloc(1, s->pgs / 8U + 1U);
+		if (s->clash == NULL) {
+			ck->nomem = true;
+			return false;
+		}
+	}
+	for (num = 1; num < ck->ntags; num++) {
+		rc = advfs_file_open(ck->dom, num, &f);
+		if (rc == ADVFS_E_NOMEM || rc == ADVFS_E_IO) {
+			/* Any block can be in this one.  Do not open all files
+			 * again for the next question. */
+			for (i = 0; i < ck->dom->nvol; i++)
+				memset(ck->vol[i].clash, 0xff,
+				    ck->vol[i].pgs / 8U + 1U);
+			break;
+		}
+		if (rc != ADVFS_E_OK)
+			continue;
+		any = false;
+		for (i = 0; i < f.map.nrun && !any; i++) {
+			r = &f.map.run[i];
+			s = vol_st(ck, r->vd);
+			if (r->blk == ADVFS_XTNT_TERM || s == NULL)
+				continue;
+			for (b = r->blk; !any && b < s->pgs &&
+			    b - r->blk < r->cnt; b++)
+				any = bit_get(s->dup, b);
+		}
+		for (i = 0; i < f.map.nrun && any; i++) {
+			r = &f.map.run[i];
+			s = vol_st(ck, r->vd);
+			if (r->blk == ADVFS_XTNT_TERM || s == NULL)
+				continue;
+			for (b = r->blk; b < s->pgs && b - r->blk < r->cnt; b++)
+				bit_set(s->clash, b);
+		}
+		advfs_file_close(&f);
+	}
+	ck->clash = true;
+	return true;
+}
+
+/* Whether what has a block of this run can have it by mistake */
+static bool
+blocks_clash(struct ck *ck, uint32_t vd, uint32_t blk, uint32_t cnt)
+{
+	const struct volst *s = vol_st(ck, vd);
+	uint32_t i, b, ndup = 0;
+
+	for (i = 0; i < ck->dom->nvol; i++)
+		ndup += ck->vol[i].ndup;
+	if (s == NULL || ndup == 0)
+		return false;
+	if (!clash_load(ck))
+		return true;
+	for (b = blk; b < s->pgs && b - blk < cnt; b++) {
+		if (bit_get(s->clash, b))
+			return true;
+	}
+	return false;
+}
+
 /* Whether nothing would be lost with a file that nothing leads to.  tag: it has
  * one that is in use, so it was not deleted. */
 static bool
@@ -5225,6 +5332,7 @@ file_gone(struct ck *ck, const advfs_file_t *f, bool tag)
 		r = &f->map.run[i];
 		if (r->blk != ADVFS_XTNT_TERM &&
 		    (blocks_unused(ck, r->vd, r->blk, r->cnt) ||
+		    blocks_clash(ck, r->vd, r->blk, r->cnt) ||
 		    (tag && maybe_behind(ck, r->vd, r->blk + r->cnt))))
 			return false;
 	}
@@ -6386,7 +6494,8 @@ check_tree(struct ck *ck)
 			continue;
 		/*
 		 * A symlink gets its target before its name, so without a name
-		 * it is only one that was never finished.
+		 * it is only one that was never finished, unless its map is
+		 * damaged.
 		 */
 		if (t->no_target && t->names > 0) {
 			if (prob(ck, RISK, "symlink %u has lost its target",
@@ -6437,9 +6546,11 @@ check_tree(struct ck *ck)
 			continue;
 		}
 		/* What was never finished counts as deleted: a file gets its
-		 * links together with its name */
-		if (!t->guess && (t->state == T_DIR ? t->npages == 0 &&
-		    t->children == 0 : t->junk || t->no_target)) {
+		 * links together with its name.  If its map is damaged, it was
+		 * finished, and only looks empty. */
+		if (!t->guess && !map_hurt(ck, num) && (t->state == T_DIR ?
+		    t->npages == 0 && t->children == 0 :
+		    t->junk || t->no_target)) {
 			if (prob(ck, LEAK, "%s %u has no name and is empty",
 			    t->state == T_DIR ? "directory" : "file", num))
 				done(ck, tag_free(ck, num), "freeing the tag");
@@ -6460,6 +6571,8 @@ check_tree(struct ck *ck)
 		if (t->state != T_DIR || t->npages == 0 || t->broken ||
 		    t->stays)
 			continue;
+		if (num == ADVFS_TAG_ROOT)
+			ck->root_dot = t->dot != num;
 		if (t->dot == 0) {
 			if (prob(ck, SAFE, "directory %u has no \".\"", num))
 				done(ck, dir_add(ck, num, ".", num),
@@ -6839,6 +6952,28 @@ blk_place(const struct volst *s, uint32_t b)
 	return s->aside && blk_closed(s, b) ? P_ASIDE : P_GOOD;
 }
 
+/*
+ * Whether a block that blk_leaked() leaves alone had data, and nothing uses it
+ * now.  Files have such a block only after -y made a lost bitmap new, and then
+ * those without a file are free.
+ */
+static bool
+aside_lost(const struct volst *s)
+{
+	bool some = false, all = true;
+	uint32_t b;
+
+	for (b = 0; b < s->pgs && (b < s->pad || b < s->pad_to); b++) {
+		if (!blk_closed(s, b))
+			continue;
+		if (!bit_get(s->sbm, b))
+			all = false;
+		else if (!bit_get(s->used, b))
+			some = true;
+	}
+	return some && !all;
+}
+
 /* Whether something on the domain can be at a wrong place, or lacks a part, and
  * another block is allocated that nothing uses: that can be the right one */
 static bool
@@ -6848,8 +6983,15 @@ wrong_and_leaks(struct ck *ck)
 	struct volst *s;
 	uint32_t i, b;
 
+	/* If the first page of the root directory is not one of its own, and
+	 * nothing uses the block where it began, the names can be there */
+	s = vol_st(ck, 1);
+	if (ck->root_dot && s != NULL && s->sbm != NULL && s->pad >= 16U &&
+	    s->pad - 16U < s->pgs && blk_leaked(s, s->pad - 16U))
+		wrong = ck->tag[ADVFS_TAG_ROOT].gap = true;
 	for (i = 0; i < ck->dom->nvol; i++) {
 		s = &ck->vol[i];
+		leak = leak || (s->sbm != NULL && aside_lost(s));
 		for (b = 0; s->sbm != NULL && b < s->pgs && !leak; b++)
 			leak = blk_leaked(s, b);
 	}
@@ -7825,6 +7967,7 @@ round_free(struct ck *ck)
 		free(ck->vol[i].dup);
 		free(ck->vol[i].sbm);
 		free(ck->vol[i].maps);
+		free(ck->vol[i].clash);
 		free(ck->vol[i].own);
 		free(ck->vol[i].twice);
 		free(ck->vol[i].cell);
@@ -7854,10 +7997,11 @@ round_init(struct ck *ck)
 	ck->names_tries = 0;
 	ck->nkinds = 0;
 	ck->incomplete = ck->owners = ck->maps = false;
+	ck->clash = false;
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	memset(ck->stake, 0xff, sizeof(ck->stake));
-	ck->sbm_kept = ck->dir_gaps = false;
+	ck->sbm_kept = ck->dir_gaps = ck->root_dot = false;
 	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;

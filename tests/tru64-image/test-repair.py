@@ -13,6 +13,7 @@ import importlib
 import os
 import random
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -22,8 +23,8 @@ sys.dont_write_bytecode = True
 
 from mktru64 import Case, small_and_large                       # noqa: E402
 from tru64fs import (BLK, CELLS, M_BMT, M_LOG, M_MISC, M_RBMT,  # noqa: E402
-                     M_SBM, MCELL,
-                     NIL32, PG, PGBLKS, SET_ROOT, VD_DISMOUNTED, VD_MOUNTED,
+                     M_SBM, MCELL, NIL32, PG, PGBLKS, R_DIR_INDEX, R_FS_STAT,
+                     R_INDEX, SET_ROOT, VD_DISMOUNTED, VD_MOUNTED,
                      FileSet, mcid, records, rsvd_tag)
 
 deleted_file = importlib.import_module('test-check').deleted_file
@@ -959,6 +960,171 @@ def deletions(t, rng):
           (cuts, nfailed))
 
 
+def deleted_quotas(t):
+    """The quotas count a deleted file whose last user was there at the crash,
+    and the mount that frees it takes it off them.  Which files fsck_advfs
+    finishes is not asked here: after it the quotas have to fit those left."""
+    ids = 0, 7, 9, 100, 3000
+    gone = (                    # size, uid, gid, without a user, only its end
+        (5 * PG, 0, 0, False, False), (5 * PG, 100, 7, False, False),
+        (PG + 3000, 100, 9, False, False), (3000, 0, 0, False, False),
+        (2 * PG, 9, 3000, False, False), (PG + 2000, 3000, 100, False, False),
+        (3 * PG, 100, 100, True, False), (PG + 1000, 7, 0, True, False),
+        (5 * PG, 100, 0, False, True))
+    n = 0
+    for version in 3, 4:
+        size, blks, files = (32, 8, 20) if version < 4 else (48, 16, 32)
+        for some in gone, gone[:2] + gone[4:5], gone[2:4], gone[5:8]:
+            d = Case(t.tmp, 'dquota%d' % version).domain(version=version)
+            s = FileSet(d, 'set')
+            small_and_large(s)
+            for i, own in enumerate((0, 100, 3000)):
+                s.file('/own%d' % i, i * PG + 1000 * i, uid=own, gid=own)
+            for i, (length, uid, gid, tag_free, part) in enumerate(some):
+                deleted_file(d, s, part, tag_free, '/gone%d' % i, length, uid,
+                             gid)
+            d.finish(VD_MOUNTED)
+            # Where it is, tag, blocks, user, group
+            dels = [(f.bf.prim.off + 8, f.tag[0],
+                     len(f.bf.map) * 16 + f.frag[1] * 2, f.uid, f.gid)
+                    for f in s.deleted]
+            at = []
+            for name in '/quota.user', '/quota.group':
+                q = s.lookup(name)
+                at.append({i: q.bf.pg(i * size // PG)[1] + i * size % PG
+                           for i in ids if i * size // PG in q.bf.map})
+            path = d.vols[0].path
+            d.close()
+            with open(path, 'rb') as f:
+                before = f.read()
+
+            def says(data, k):
+                return {i: (struct.unpack_from('<Q', data, o + blks)[0],
+                            struct.unpack_from('<I', data, o + files)[0])
+                        for i, o in at[k].items()}
+
+            def mounted(data):
+                """What they say when the next mount has freed the rest"""
+                use = says(data, 0), says(data, 1)
+                for at, tag, cnt, *owners in dels:
+                    if struct.unpack_from('<I', data, at)[0] == tag:
+                        for u, own in zip(use, owners):
+                            u[own] = u[own][0] - cnt, u[own][1] - 1
+                return use
+
+            live = mounted(before)
+            what = 'version %d, %d deleted files with owners' % (version,
+                                                                 len(some))
+            # As they should be, as if the files had gone, and all wrong
+            for wrong in None, live, [dict.fromkeys(a, (5, 9)) for a in at]:
+                data = bytearray(before)
+                for k in (0, 1) if wrong else ():
+                    for i, o in at[k].items():
+                        struct.pack_into('<Q', data, o + blks, wrong[k][i][0])
+                        struct.pack_into('<I', data, o + files, wrong[k][i][1])
+                t.put(data)
+                rc, out, _ = t.run('-n', t.img)
+                if rc != 0 or ('the quota file says' in out) != (
+                        wrong is not None and wrong != (says(before, 0),
+                                                        says(before, 1))):
+                    fail(what, 'quotas', wrong, '-n', rc, out)
+                for mode in '-p', '-y':
+                    t.put(data)
+                    rc, out, _ = t.run(mode, t.img)
+                    if rc not in (0, 1) or '[ERR' in out:
+                        fail(what, mode, 'exit status', rc, out)
+                    after = t.get()
+                    r = subprocess.run([sys.executable, CHECK, '-d', t.img],
+                                       stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT)
+                    if r.returncode != 0:
+                        fail(what, mode, 'check.py:',
+                             r.stdout.decode(errors='replace'))
+                    if mounted(after) != live:
+                        fail(what, mode, 'quotas after the next mount:',
+                             mounted(after), 'not', live)
+                    for again in '-p', '-y':
+                        rc, out, groups = t.run(again, t.img)
+                        if rc != 0 or groups != [[]] or 'quota' in out:
+                            fail(what, mode, 'and', again, rc, out)
+                    n += 1
+    # Tru64 can count the index of a directory.  That stays in the quotas.
+    d = Case(t.tmp, 'dquota-index').domain(version=4)
+    s = FileSet(d, 'set')
+    s.mkdir('/many')
+    for i in range(700):
+        s.mknod('/many/entry-%d' % i, stat.S_IFIFO | 0o600)
+    deleted_file(d, s, False, False, '/gone0', 5 * PG)
+    deleted_file(d, s, False, False, '/gone1', PG + 3000)
+    d.finish(VD_MOUNTED)
+    at = [s.lookup(name).bf.pg(0) for name in ('/quota.user', '/quota.group')]
+    pages = s.lookup('/many').index.npages
+    for m, o in at:
+        blks, = struct.unpack_from('<Q', m, o + 16)
+        struct.pack_into('<Q', m, o + 16, blks + 16 * pages)
+    at = [o for _, o in at]
+    dels = [(f.bf.prim.off + 8, len(f.bf.map) * 16 + f.frag[1] * 2)
+            for f in s.deleted]
+    path = d.vols[0].path
+    d.close()
+    with open(path, 'rb') as f:
+        data = f.read()
+    for mode in '-p', '-y':
+        t.put(data)
+        rc, out, _ = t.run(mode, t.img)
+        after = t.get()
+        want = blks + 16 * pages - sum(
+            cnt for o, cnt in dels if not any(after[o:o + 4]))
+        if rc != 1 or any(struct.unpack_from('<Q', after, o + 16)[0] != want
+                          for o in at):
+            fail('quotas with the blocks of an index,', mode, rc, out)
+    print('%d repairs with the quotas of deleted files' % n)
+
+
+def unknown_quotas(t):
+    """Deleted files of user 100, whose quotas are 5 files too high: a directory
+    with an index, whose blocks Tru64 may have counted or not, and a file that
+    fsck_advfs finishes.  It can only take this file off.  The index itself is
+    not in the quotas, so those of user 0 are known."""
+    d = Case(t.tmp, 'dquota-unknown').domain(version=4)
+    s = FileSet(d, 'set')
+    small_and_large(s)
+    s.file('/own', PG, uid=100, gid=100)
+    deleted_file(d, s, False, False, '/many', 3 * PG, 100, 100)
+    deleted_file(d, s, False, False, '/file', 5 * PG, 100, 100)
+    deleted_file(d, s, False, False, '/index', 2 * PG)
+    many, _, index = s.deleted
+    many.bf.put_rec(R_DIR_INDEX, struct.pack('<2I', *index.tag))
+    # No FS_STAT: the record with what an index file begins with
+    cell, off, _ = index.bf.find_rec(R_FS_STAT)
+    cell.vol.mm[off - 2] = R_INDEX
+    del s.deleted[2]
+    d.finish(VD_MOUNTED)
+    at = [s.lookup(name).bf.pg(0) for name in ('/quota.user', '/quota.group')]
+    path = d.vols[0].path
+    right = []
+    for m, o in at:
+        for own, more in (100, 5), (0, 1):
+            files, = struct.unpack_from('<I', m, o + own * 48 + 32)
+            struct.pack_into('<I', m, o + own * 48 + 32, files + more)
+            right.append(files)
+    at = [o for _, o in at]
+    d.close()
+    with open(path, 'rb') as f:
+        data = f.read()
+    for mode in '-n', '-p', '-y':
+        t.put(data)
+        rc, out, _ = t.run(mode, t.img)
+        after = t.get()
+        got = [struct.unpack_from('<I', after, o + n * 48 + 32)[0]
+               for o in at for n in (100, 0)]
+        want = [n + more for n, more in
+                zip(right, (5, 1, 5, 1) if mode == '-n' else (4, 0, 4, 0))]
+        if rc != (mode != '-n') or got != want or \
+                ' 100 has' in out or ' 0 has' not in out:
+            fail('quotas that are not known,', mode, got, want, rc, out)
+
+
 def leaks_stay(t, rng):
     """Leaks do no harm.  If -p cannot repair them, it still writes the log"""
     for version in 3, 4:
@@ -1044,6 +1210,8 @@ def main(argv):
         frag_gap(t)
         lost_meta(t, rng)
         deletions(t, rng)
+        deleted_quotas(t)
+        unknown_quotas(t)
         leaks_stay(t, rng)
         damage(t, rng, runs)
     print('FAIL: %d' % nfail if nfail else 'PASS')

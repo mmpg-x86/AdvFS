@@ -1572,8 +1572,9 @@ const struct file_operations t64_quota_fops = {
 	.setlease	= generic_setlease,
 };
 
+/* @limit: the whole fileset has a limit */
 static int t64_quota_status(struct super_block *sb, const struct t64_set *set,
-    u32 *status)
+    u32 *status, bool *limit)
 {
 	const struct t64_file *dir = &T64_SB(sb)->set_dir;
 	u32 seq = set->tag_seq, pages, vd, mcid;
@@ -1582,6 +1583,7 @@ static int t64_quota_status(struct super_block *sb, const struct t64_set *set,
 	struct t64_mcell *mc;
 	int err;
 
+	*limit = false;
 	err = t64_tag_pages(sb, dir, &pages);
 	if (!err)
 		err = t64_tag_lookup(sb, dir, pages, set->tag, &seq, &vd,
@@ -1595,6 +1597,8 @@ static int t64_quota_status(struct super_block *sb, const struct t64_set *set,
 	    sizeof(*qa), NULL, mc);
 	if (!IS_ERR(qa)) {
 		*status = ADVFS_R32(qa->quotaStatus);
+		*limit = memchr_inv(qa, 0,
+		    offsetof(advfs_t64_quota_attr_t, blkTLimit));
 	} else if (PTR_ERR(qa) == -ENODATA) {
 		ba = t64_find_in_chain(sb, false, vd, mcid, T64_BSR_BFS_ATTR,
 		    sizeof(*ba), NULL, mc);
@@ -1625,6 +1629,44 @@ static int t64_check_quota(struct super_block *sb, struct inode *q)
 	return t64_reserve_map(sb, &ti->file.map);
 }
 
+/* Does a user or a group have a limit in this file? */
+static int t64_has_limit(struct super_block *sb, struct inode *q, bool *limit)
+{
+	const u64 pages = DIV_ROUND_UP_ULL(i_size_read(q), ADVFS_PGSZ);
+	const u32 words = sizeof(advfs_t64_dqblk_t) / sizeof(__le32);
+	u32 vd, blk, count, i;
+	u64 page = 0;
+	__le32 *buf;
+	int err = 0;
+
+	buf = kmalloc(ADVFS_PGSZ, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	for (; page < pages && !*limit && !err; page += count) {
+		if (!t64_lookup_block(T64_I(q), page, &vd, &blk, &count))
+			continue;
+		count = 1;
+		err = t64_page_read(t64_vol(sb, vd), blk, 0, buf, ADVFS_PGSZ);
+		/* An entry can cross a page, so the fields are counted from
+		 * the start of the file */
+		for (i = 0; i < ADVFS_PGSZ / sizeof(*buf) && !err; i++) {
+			u32 off = ((u32)page % words * (ADVFS_PGSZ / sizeof(*buf)) +
+			    i) % words * sizeof(*buf);
+
+			if (buf[i] &&
+			    (off < offsetof(advfs_t64_dqblk_t, curblocks) ||
+			     off == offsetof(advfs_t64_dqblk_t, ihardlimit) ||
+			     off == offsetof(advfs_t64_dqblk_t, isoftlimit)))
+				*limit = true;
+		}
+		if (fatal_signal_pending(current))
+			err = -EINTR;
+		cond_resched();
+	}
+	kfree(buf);
+	return err;
+}
+
 /* Open the quota files of all filesets, as the log can be written now */
 int t64_start_quota(struct super_block *sb)
 {
@@ -1635,7 +1677,8 @@ int t64_start_quota(struct super_block *sb)
 
 	for (i = 0; i < ts->set_count; i++) {
 		struct t64_set *set = &ts->sets[i];
-		int err = t64_quota_status(sb, set, &status);
+		bool limit;
+		int err = t64_quota_status(sb, set, &status, &limit);
 
 		for (k = 0; k < T64_QUOTAS && !err; k++) {
 			struct inode *q;
@@ -1654,12 +1697,24 @@ int t64_start_quota(struct super_block *sb)
 			}
 			set->quota[k] = q;
 			err = t64_check_quota(sb, q);
+			if (err)
+				break;
+			/* Only for a warning, so the mount goes on */
+			err = t64_has_limit(sb, q, &limit);
+			if (err && err != -EINTR) {
+				advfs_warn(sb, "cannot look for quota limits of %s: %d\n",
+				    set->name, err);
+				err = 0;
+			}
 		}
 		if (err) {
 			advfs_err(sb, "the quota files of %s cannot be used: %d\n",
 			    set->name, err);
 			return err;
 		}
+		if (limit)
+			advfs_warn(sb, "fileset %s has quota limits. They are NOT enforced, only the usage is kept.\n",
+			    set->name);
 	}
 	return 0;
 }
@@ -2180,7 +2235,7 @@ static int t64_xrec_pass_hole(struct super_block *sb, struct t64_xrec *r,
 
 /* One transaction of t64_punch(), for the record @i of the @n in @all. It leaves
  * that list if nothing is left of it. *page moves on, also over the end of the
- * record. *split: there is one record more. */
+ * record. *split: there are more records. */
 static int t64_punch_some(struct inode *inode, struct t64_mcell_at *all,
     u32 i, u32 *n, u32 *page, u32 last, bool *split)
 {
@@ -2190,7 +2245,7 @@ static int t64_punch_some(struct inode *inode, struct t64_mcell_at *all,
 	struct t64_xrec *r, *new, *after;
 	struct t64_mcell_at next, behind;
 	struct t64_list list = {};
-	u32 to, k, freed = 0;
+	u32 to, k, cells, freed = 0;
 	int err = -ENOMEM;
 	bool gone;
 
@@ -2214,10 +2269,11 @@ static int t64_punch_some(struct inode *inode, struct t64_mcell_at *all,
 		goto out;
 	/* Only the first record can be without blocks */
 	gone = i && new->n == 1;
-	*split = new->n > t64_xrec_room(new) ||
+	cells = (new->n > t64_xrec_room(new)) +
 	    (after->n && after->n > t64_xrec_room(after));
-	/* A new mcell only if it takes one: the volume can be full */
-	err = t64_txn_begin_cells(sb, FILL_CHANGES + CUT_BITMAPS, *split);
+	*split = cells;
+	/* New mcells only if it takes them: the volume can be full */
+	err = t64_txn_begin_cells(sb, FILL_CHANGES + CUT_BITMAPS, cells);
 	if (err)
 		goto out;
 	for (k = 0; k + 1 < r->n && !err; k++) {

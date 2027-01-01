@@ -61,16 +61,33 @@ struct t64_ck {
 					 * their pages */
 	struct t64_quota *quota;	/* what the quota files should say */
 	uint32_t	 nquota, quota_alloc;
+	struct t64_del	*del;		/* deleted files in the quotas */
+	uint32_t	 ndel, del_alloc;
 };
 
-/* An entry of a quota file that is wrong */
+/* A file in a list of deleted ones that had a user at the crash.  The mount
+ * that frees it takes it off the quotas.  They have to count it until then. */
+struct t64_del {
+	uint32_t	 set;		/* the tag of the fileset */
+	advfs_cell_ref_t cell;		/* its primary mcell */
+	uint32_t	 uid, gid;
+	uint64_t	 blks;
+	bool		 unsure;	/* these are not known */
+	bool		 gone;		/* the repair has finished it */
+};
+
+/* An entry of a quota file that is wrong, or will be when a deleted file is
+ * gone.  files and blks are without those of struct t64_del. */
 struct t64_quota {
 	uint32_t	 set;		/* the tag of the fileset */
 	uint32_t	 num, seq;	/* the tag of the quota file */
 	advfs_cell_ref_t cell;		/* its primary mcell */
+	bool		 group;
 	uint32_t	 id;		/* of the user or the group */
 	uint32_t	 files;
 	uint64_t	 blks;
+	uint32_t	 says_files;	/* the file now */
+	uint64_t	 says_blks;
 };
 
 void advfs_t64_problem(struct t64_ck *ck, enum t64_sev sev, const char *fmt,

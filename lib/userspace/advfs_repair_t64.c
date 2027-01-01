@@ -492,6 +492,21 @@ del_links(const struct fix *fx, const advfs_mcell_id_t *id)
 	    ((const uint8_t *)&xr->delLink[0] - mc->bsMR0));
 }
 
+/* The quotas do not count this file any more */
+static void
+del_gone(const struct fix *fx, const advfs_cell_ref_t *c)
+{
+	struct t64_del *d;
+	uint32_t i;
+
+	for (i = 0; i < fx->ck->ndel; i++) {
+		d = &fx->ck->del[i];
+		if (d->cell.vd == c->vd && d->cell.page == c->page &&
+		    d->cell.cell == c->cell)
+			d->gone = true;
+	}
+}
+
 /* The list was good when it was checked */
 static int
 deleted_finish(struct fix *fx)
@@ -535,6 +550,7 @@ deleted_finish(struct fix *fx)
 			return rc;
 		*link = next;
 		fx->res->files++;
+		del_gone(fx, &c);
 	}
 	return ADVFS_E_OK;
 }
@@ -662,6 +678,36 @@ page_there(const advfs_map_t *map, uint64_t page)
 	return false;
 }
 
+/* Count the deleted files that stay as well.  If it is not known what one of
+ * them has, only those that are gone are taken off. */
+static void
+quota_dels(const struct t64_ck *ck, struct t64_quota *q)
+{
+	const struct t64_del *d;
+	uint64_t gone_blks = 0;
+	uint32_t i, gone = 0;
+	bool unsure = false;
+
+	for (i = 0; i < ck->ndel; i++) {
+		d = &ck->del[i];
+		if (d->set != q->set || (q->group ? d->gid : d->uid) != q->id)
+			continue;
+		if (d->gone) {
+			gone++;
+			gone_blks += d->blks;
+		} else {
+			unsure |= d->unsure;
+			q->files++;
+			q->blks += d->blks;
+		}
+	}
+	if (unsure) {
+		q->files = q->says_files < gone ? 0 : q->says_files - gone;
+		q->blks = q->says_blks < gone_blks ? 0 :
+		    q->says_blks - gone_blks;
+	}
+}
+
 /* Only the use, not the limits.  An entry whose page has no blocks yet is made
  * when Tru64 needs it. */
 static int
@@ -781,8 +827,10 @@ advfs_t64_repair(advfs_t64_t *t, advfs_t64_fixed_t *res)
 	}
 	if (rc == ADVFS_E_OK)
 		rc = bitmap_fix(&fx);
-	for (i = 0; i < t->ck->nquota && rc == ADVFS_E_OK; i++)
+	for (i = 0; i < t->ck->nquota && rc == ADVFS_E_OK; i++) {
+		quota_dels(t->ck, &t->ck->quota[i]);
 		rc = quota_fix(&fx, &t->ck->quota[i]);
+	}
 	if (rc == ADVFS_E_OK)
 		res->pages = advfs_t64_change_pages(t);
 	free(fx.pg);

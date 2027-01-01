@@ -1287,6 +1287,10 @@ struct usage {
 	uint64_t	 blks;		/* of 512 bytes */
 	uint64_t	 idx;		/* those of the indexes of directories,
 					 * which Tru64 does not always count */
+	/* Of its deleted files, see dels_find() */
+	uint32_t	 del_files;
+	uint64_t	 del_blks;
+	bool		 unsure;	/* for some of them it is not known */
 };
 
 static int
@@ -1332,21 +1336,111 @@ quota_entry(const struct set_ck *sc, const advfs_map_t *map, uint32_t id,
 	}
 }
 
+/* What the quotas count of a deleted file, for its owners */
 static void
-quota_compare(struct set_ck *sc, uint32_t num, const char *what,
+del_count(struct t64_ck *ck, const advfs_t64_stat_t *st, struct t64_del *d)
+{
+	advfs_mcell_t mc;
+	advfs_map_t map;
+	uint32_t kb;
+	int rc;
+
+	d->unsure = true;
+	d->uid = ADVFS_R32(st->uid);
+	d->gid = ADVFS_R32(st->gid);
+	kb = ADVFS_R32(st->fragType);
+	/* Tru64 does not always count the index of a directory */
+	if (kb > ADVFS_T64_FRAG_MAX || advfs_t64_rec(&ck->t, false, &d->cell,
+	    ADVFS_T64_DIR_INDEX, 0, NULL, &mc) != NULL)
+		return;
+	rc = advfs_t64_map(&ck->t, false, &d->cell, &map);
+	if (rc != ADVFS_E_OK) {
+		ck->res->nomem |= rc == ADVFS_E_NOMEM;
+		return;
+	}
+	d->blks = (uint64_t)map_pages(&map) * ADVFS_T64_PG_BLKS +
+	    (uint64_t)kb * BLK_KB;
+	d->unsure = map.err != ADVFS_MAP_OK;
+	advfs_map_free(&map);
+}
+
+/*
+ * The deleted files of this fileset that the quotas still count.  The last user
+ * of a file takes it off them, and in the same transaction Tru64 sets its state
+ * to ADVFS_T64_BSRA_INVALID.  After a crash the next mount does that for those
+ * that are in the list with ADVFS_T64_BSRA_DELETING.  The index of a directory
+ * has no owner, so it is not one of them.
+ * was: bs_close_one(), del_clean_mcell_list()
+ */
+static void
+dels_find(struct set_ck *sc)
+{
+	struct t64_ck *ck = sc->ck;
+	const advfs_t64_attr_t *at;
+	const advfs_t64_stat_t *st;
+	const struct t64_table *tb;
+	struct t64_del *d;
+	advfs_cell_ref_t c;
+	advfs_mcell_t mc;
+	uint32_t i, k, n;
+
+	for (i = 0; i < ck->t.dom->nvol; i++) {
+		tb = &ck->bmt[i];
+		for (k = 0; k < tb->npages * ADVFS_BSPG_CELLS; k++) {
+			if ((tb->cell[k].flags & C_DEL) == 0 ||
+			    tb->cell[k].set != sc->s->tag)
+				continue;
+			c.vd = tb->vd;
+			c.page = k / ADVFS_BSPG_CELLS;
+			c.cell = k % ADVFS_BSPG_CELLS;
+			at = advfs_t64_rec(&ck->t, false, &c, ADVFS_BSR_ATTR,
+			    sizeof(*at), NULL, &mc);
+			if (at == NULL || ADVFS_R32(at->state) !=
+			    ADVFS_T64_BSRA_DELETING)
+				continue;
+			st = advfs_t64_rec(&ck->t, false, &c,
+			    ADVFS_BMTR_FS_STAT, sizeof(*st), NULL, &mc);
+			if (st == NULL)
+				continue;
+			if (ck->ndel == ck->del_alloc) {
+				n = 2U * ck->del_alloc + 16U;
+				d = realloc(ck->del, n * sizeof(*d));
+				if (d == NULL) {
+					ck->res->nomem = true;
+					return;
+				}
+				ck->del = d;
+				ck->del_alloc = n;
+			}
+			d = &ck->del[ck->ndel++];
+			memset(d, 0, sizeof(*d));
+			d->set = sc->s->tag;
+			d->cell = c;
+			del_count(ck, st, d);
+		}
+	}
+}
+
+static void
+quota_compare(struct set_ck *sc, uint32_t num, bool group,
     const struct usage *is, const struct usage *says)
 {
+	const uint64_t files = (uint64_t)is->files + is->del_files;
+	const uint64_t blks = is->blks + is->del_blks;
+	const bool same = files == says->files && says->blks >= blks &&
+	    says->blks - blks <= is->idx;
 	struct t64_ck *ck = sc->ck;
 	struct t64_quota *q;
 	uint32_t n;
 
-	if (says->blks >= is->blks && says->blks - is->blks <= is->idx &&
-	    is->files == says->files)
+	if (same && is->del_files == 0)
 		return;
-	advfs_t64_problem(ck, LEAK, "%s: %s %u has %u files with "
-	    "%llu blocks, but the quota file says %u with %llu.",
-	    sc->nm, what, says->id, is->files, (unsigned long long)is->blks,
-	    says->files, (unsigned long long)says->blks);
+	if (!same && !is->unsure)
+		advfs_t64_problem(ck, LEAK, "%s: %s %u has %llu files with "
+		    "%llu blocks, but the quota file says %u with %llu.",
+		    sc->nm, group ? "group" : "user", says->id,
+		    (unsigned long long)files, (unsigned long long)blks,
+		    says->files, (unsigned long long)says->blks);
 	if (ck->nquota == ck->quota_alloc) {
 		n = 2U * ck->quota_alloc + 64U;
 		q = realloc(ck->quota, n * sizeof(*q));
@@ -1362,9 +1456,13 @@ quota_compare(struct set_ck *sc, uint32_t num, const char *what,
 	q->num = num;
 	q->seq = sc->f[num].seq;
 	q->cell = sc->f[num].cell;
+	q->group = group;
 	q->id = says->id;
 	q->files = is->files;
-	q->blks = is->blks;
+	q->says_files = says->files;
+	q->says_blks = says->blks;
+	/* With what Tru64 has counted of the indexes */
+	q->blks = is->blks + (same ? says->blks - blks : 0);
 }
 
 static void
@@ -1373,8 +1471,8 @@ quota_file(struct set_ck *sc, uint32_t num, bool group)
 	struct t64_ck *ck = sc->ck;
 	const uint32_t size = ck->t.version >= ADVFS_T64_RBMT_VERSION ?
 	    sizeof(advfs_t64_dqblk_t) : sizeof(advfs_t64_dqblk_v3_t);
-	const char *what = group ? "group" : "user";
-	const struct usage none = { 0, 0, 0, 0 };
+	const struct usage none = { 0 };
+	const struct t64_del *d;
 	uint32_t i, k = 0, n = 0, page, have = NONE;
 	uint8_t pg[ADVFS_PGSZ];
 	struct usage *u, says;
@@ -1390,7 +1488,7 @@ quota_file(struct set_ck *sc, uint32_t num, bool group)
 			advfs_map_free(&f.map);
 		return;			/* reported */
 	}
-	u = calloc((size_t)sc->nf + 1U, sizeof(*u));
+	u = calloc((size_t)sc->nf + ck->ndel + 1U, sizeof(*u));
 	if (u == NULL) {
 		ck->res->nomem = true;
 		advfs_map_free(&f.map);
@@ -1407,12 +1505,25 @@ quota_file(struct set_ck *sc, uint32_t num, bool group)
 		u[n].idx = (uint64_t)fp->idx_pages * ADVFS_T64_PG_BLKS;
 		n++;
 	}
+	for (i = 0; i < ck->ndel; i++) {
+		d = &ck->del[i];
+		if (d->set != sc->s->tag)
+			continue;
+		u[n].id = group ? d->gid : d->uid;
+		u[n].del_files = 1;
+		u[n].del_blks = d->blks;
+		u[n].unsure = d->unsure;
+		n++;
+	}
 	qsort(u, n, sizeof(*u), usage_cmp);
 	for (i = 1; i < n; i++) {
 		if (u[i].id == u[k].id) {
 			u[k].files += u[i].files;
 			u[k].blks += u[i].blks;
 			u[k].idx += u[i].idx;
+			u[k].del_files += u[i].del_files;
+			u[k].del_blks += u[i].del_blks;
+			u[k].unsure |= u[i].unsure;
 		} else {
 			u[++k] = u[i];
 		}
@@ -1431,15 +1542,15 @@ quota_file(struct set_ck *sc, uint32_t num, bool group)
 				for (; k < n && u[k].id < id; k++) {
 					says = none;
 					says.id = u[k].id;
-					quota_compare(sc, num, what, &u[k], &says);
+					quota_compare(sc, num, group, &u[k], &says);
 				}
 				quota_entry(sc, &f.map, (uint32_t)id, pg,
 				    &have, &says);
 				if (k < n && u[k].id == id)
-					quota_compare(sc, num, what, &u[k++],
+					quota_compare(sc, num, group, &u[k++],
 					    &says);
 				else
-					quota_compare(sc, num, what, &none, &says);
+					quota_compare(sc, num, group, &none, &says);
 			}
 			next = end;
 		}
@@ -1447,7 +1558,7 @@ quota_file(struct set_ck *sc, uint32_t num, bool group)
 	for (; k < n; k++) {
 		says = none;
 		says.id = u[k].id;
-		quota_compare(sc, num, what, &u[k], &says);
+		quota_compare(sc, num, group, &u[k], &says);
 	}
 	free(u);
 	advfs_map_free(&f.map);
@@ -1469,6 +1580,7 @@ quotas_check(struct set_ck *sc)
 		if (num < sc->nf)
 			sc->f[num].flags |= F_NOQUOTA;
 	}
+	dels_find(sc);
 	for (i = 0; i < 2U && !sc->ck->res->nomem; i++) {
 		num = ADVFS_R32(c[4U + 2U * i]);
 		if (num == 0)

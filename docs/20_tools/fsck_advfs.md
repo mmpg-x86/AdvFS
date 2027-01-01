@@ -350,8 +350,9 @@ all rights of the group and of others.  Check the owner and the mode of the
 file afterwards, and set them with `chown` and `chmod` if they are wrong.
 
 Nothing is left to keep of a file without a name if it was deleted, if it has
-no blocks and no attributes, or if others use all its blocks.  Its mcells are
-leaks.
+no blocks and no attributes, or if others use all its blocks.  Another file does
+not count for that if some of its blocks have several owners: its map can be
+wrong.  The mcells of a file of which nothing is left are leaks.
 If its tag is still in use, that is an error which needs `-y`:
 `tag <n> leads to no file, and nothing is left of the one that it had`.  A file
 with a damaged extent map is kept, unless it was deleted.
@@ -722,6 +723,11 @@ mode, times, extended attributes and ACLs.  Only these are freed:
 - a directory without any page,
 - with `-y`, an empty file whose type was wrong.
 
+A symbolic link whose map is damaged only looks as if it had no target, and a
+directory can have no pages because of its damaged map.  These get a name in
+`lost+found` too, and `-p` then exits with 4.  `-y` then frees such a link, with
+`symlink <n> has lost its target`.
+
 A file whose mode has no valid type is an error that needs `-y`.  `-p` then
 writes no repair, and does not remove the file even if it has no name.  `-y`
 takes it for a file or a directory, going by its content.  If it has no name,
@@ -906,10 +912,23 @@ Two more cases are treated in the same way:
 - The map leads to blocks that `mkfs_advfs` set aside and never gives to a
   file.  It sets more space aside on volume 1 than it uses: around the storage
   bitmap, and behind the tag directory and the root directory.  Unused blocks
-  there are not reported as leaks.
+  there are not reported as leaks, except the first of those behind the root
+  directory (see below).
 - A directory has a hole, or its map ends before its size.  A directory never
   has a hole, so the blocks with the missing names can be those without an
   owner.
+
+The first of the blocks set aside for the root directory is treated as any
+other block.  If it is marked as used and nothing uses it, it is reported as
+`[LEAK]`, counts as a block without an owner, and `-y` frees it.  `-p` frees it
+too if nothing on the domain can be at a wrong place, also on a volume that an
+older `-y` has repaired.  The root directory counts as at a wrong place if
+its first page has no `.` with its own tag.
+
+Other blocks set aside that are marked as used and that nothing uses count as
+blocks without an owner here if others of them are marked free, although they
+are not reported as leaks.  Then the bitmap was made new, and files could get
+them.
 
 So in all three cases `-p` repairs nothing if the domain also has blocks
 without an owner, and exits with 4.  As with other repairs that need `-y`, it
@@ -951,6 +970,9 @@ Limits:
 - After `-y`, a file that leads into the space set aside still does.  If a
   later crash leaves blocks without an owner, `-p` refuses again, and `-y` is
   needed.  Copy the file to a new one, or delete it.
+- After a new bitmap, one or two files can rightly have all of the space set
+  aside.  Their maps look wrong then, and `-p` refuses if there is also a
+  leak.  This is rare.
 
 ## When the volume is written
 
@@ -1499,7 +1521,7 @@ Frags and quotas (each line begins with `Fileset "<name>":`):
 | `the list of groups with free frags of <k> KB goes to page <p>, which ...`, `... ends at page <p>, but the fileset says <q>.`, `there are <n> free groups of frags, but the fileset says <m>.` | A list of groups is wrong. |
 | `<n> frags of the group at page <p> are not free, but no file has them.`, `the group of frags at page <p> has free ones, but is in no list.` | Leak. |
 | `the quota file of the users, tag <n>, does not exist.` (or `groups`) | A quota file is lost. |
-| `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right. |
+| `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right.  A deleted file that still had a user at the crash is counted, as the mount that frees it takes it off the quotas.  A deleted file whose last user was gone is not counted, and the index of a directory never is.  If it is not known what a counted one has, for example a directory with an index, the entries of its owners are not reported. |
 
 ### Writing the log: -p and -y
 
@@ -1608,7 +1630,10 @@ These leaks are repaired:
 
 - free mcells and free tags that are in no list,
 - mcells that are in use but that no file has,
-- quota files: the numbers of files and blocks are set.  Limits are not changed,
+- quota files: the numbers of files and blocks are set.  Limits are not changed.
+  A deleted file is taken off them only if its deletion is finished.  One that
+  stays on the list stays counted.  If it is not known what it has, only
+  the files whose deletion is finished are taken off the entries of its owners,
 - deleted files, and ends cut off files, that still have blocks: the deletion is
   finished, as Tru64 does when it mounts the domain.
 
