@@ -163,10 +163,11 @@ class Dom:
             need(DELETED and mc not in v.free, 'deleted file', mc)
             o = v.pages[mc >> 5] * 512 + 16 + (mc & 31) * 292
             r = dict(v.recs(o))
-            need(struct.unpack_from('<I', r[2])[0] == 2, 'state of a deleted file')
+            state, = struct.unpack_from('<I', r[2])
+            need(state in (0, 2), 'state of a deleted file')
             tag, stag = struct.unpack_from('<2I', v.d, o + 8), struct.unpack_from('<2I', v.d, o + 16)
             need((stag, tag) not in v.deleted, 'loop in the deleted files')
-            v.deleted[stag, tag] = mc
+            v.deleted[stag, tag] = mc, state
             nxt, back = struct.unpack_from('<2I', r[1], 28)
             need(back == prev, 'list of deleted files')
             mc, prev = nxt, mc
@@ -223,7 +224,8 @@ class Dom:
         return recs, pages, perm
 
     def tagdir(self, pages, stag=None):
-        gone = {tag for v in self.vols for s, tag in v.deleted if s == stag}
+        gone = {tag: (vd, *at) for vd, v in enumerate(self.vols, 1)
+                for (s, tag), at in v.deleted.items() if s == stag}
         n = 0
         head, uninit = struct.unpack_from('<2I', pages[0], 16)
         listed = set()
@@ -250,7 +252,7 @@ class Dom:
                     need(i + 1 not in free, 'dead tag', p, i)
                     continue
                 if (p * 1022 + i, seq | 0x8000) in gone:
-                    gone.discard((p * 1022 + i, seq | 0x8000))
+                    del gone[p * 1022 + i, seq | 0x8000]
                     seq |= 0x8000
                 need((seq & 0x8000 == 0) == (i + 1 in free), 'tag', p, i)
                 if seq & 0x8000:
@@ -258,7 +260,10 @@ class Dom:
                     yield (p * 1022 + i, seq), vd, mc
             need(used == cnt and not dead, 'count of tags', used, cnt, dead)
             n += used
-        need(not gone, 'tags of deleted files', gone)
+        # The last user of a file has given its tag back, and sets state 0
+        for tag, (vd, mc, state) in gone.items():
+            need(state == 0, 'tag of a deleted file', tag)
+            yield tag, vd, mc
 
     def check(self):
         root = (NIL - 1, 0)
@@ -343,7 +348,9 @@ class Dom:
             use = {}
             for tag, (recs, pages, _) in files.items():
                 st = [b for t, b in recs if t == 255]
-                if st and tag not in (tags[:2], tags[2:]):
+                # The last user of a deleted file takes it off and sets state 0
+                if st and tag not in (tags[:2], tags[2:]) and \
+                        struct.unpack_from('<I', recs[0][1])[0] != 0:
                     own, = struct.unpack_from('<I', st[0], 12 + 4 * i)
                     u = use.setdefault(own, [0, 0])
                     u[0] += len(pages) * 16 + \
