@@ -2019,6 +2019,54 @@ test_tags(void)
 	advfs_dom_close(&dom);
 }
 
+/* A symlink or a directory without a name, whose map leads to a place behind
+ * the volume.  It has lost what it had, and is none that was never finished. */
+static void
+test_hurt_link(bool dir)
+{
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t i;
+	int rc;
+
+	printf("== a %s without a name and with a damaged map\n",
+	    dir ? "directory" : "symlink");
+	CHECK(sh("cp clean.img s.img") == 0);
+	CHECK(open_dom(&dom, "s.img") == ADVFS_E_OK);
+	if (dir) {
+		rc = add_file(&dom, 0, 20, S_IFDIR | 0755U, ADVFS_PGSZ, "",
+		    true);
+		rc |= make_dir(&dom, 20, 20);
+	} else {
+		rc = add_file(&dom, 0, 20, S_IFLNK | 0777U, 6, "target",
+		    true);
+	}
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(1U << 30);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-p s.img") == 4);
+	CHECK(dir || strstr(out, "file 20 has no name") != NULL);
+	CHECK(strstr(out, "is empty") == NULL);
+	CHECK(fsck("-y s.img") == 1);
+	CHECK(strstr(out, "is empty") == NULL);
+	CHECK(strstr(out, dir ? "directory 20 has no name: repairing" :
+	    "symlink 20 has lost its target: repairing") != NULL);
+	CHECK(fsck("--strict s.img") == 0);
+	if (!dir)
+		return;
+	CHECK(open_dom(&dom, "s.img") == ADVFS_E_OK);
+	CHECK(advfs_path_lookup(&dom, "/lost+found/#20", &i) == ADVFS_E_OK &&
+	    i == 20);
+	advfs_dom_close(&dom);
+}
+
 /*
  * A tag leads to an mcell with the tag of another file.  Only if that is all,
  * the file gets it back.  An mcell that was overwritten with the one of a file
@@ -6368,6 +6416,8 @@ main(void)
 	test_second_super();
 	test_tags();
 	test_maps();
+	test_hurt_link(false);
+	test_hurt_link(true);
 	test_map_head();
 	test_empty_count(false);
 	test_empty_count(true);
