@@ -808,6 +808,12 @@ another file to the owner of this one.  Save the file with `-S`.  It
 [copies the file](#a-damaged-header-of-an-extent-map), but the contents of the
 copy can be wrong.
 
+`tag <n>: the record with its extent map has a damaged header and no extents,
+but the rest of the map does not start at page 0`: a map always starts at page
+0, so the first pages of the file are lost.  The file stays as it is, also with
+`-y`, and `fsck_advfs` exits with 4.  Save the files with `-S`.  As above, it
+does not get the contents of this one: the copy reads as zeros.
+
 `-p` repairs an extent map only if also all of this is true:
 
 - the map is at most one run of blocks, in the first mcell, from page 0,

@@ -4252,6 +4252,44 @@ map_count_write(struct ck *ck, const advfs_file_t *f, uint32_t cnt)
 	return cell_write(ck, &f->cell, &pg);
 }
 
+/* Whether the first extent in the mcells behind the first one of the file num,
+ * at c, is not the one of page 0.  A map always begins there, with a hole if
+ * need be.  If the reference is wrong, the mcells with its tag tell it. */
+static bool
+chain_late(struct ck *ck, uint32_t num, const advfs_cell_ref_t *c)
+{
+	const advfs_extent_t *x;
+	advfs_cell_ref_t at = *c, next;
+	advfs_bmt_page_t pg;
+	uint32_t k, n, seq = 0;
+	bool raw, late = false;
+
+	for (k = 0; k < ADVFS_MAX_CHAIN; k++, at = next) {
+		if (vol_st(ck, at.vd) == NULL || at.cell >= ADVFS_BSPG_CELLS ||
+		    cell_read(ck, &at, &pg) != ADVFS_E_OK)
+			break;
+		if (k == 0)
+			seq = ADVFS_R32(pg.bsMCA[at.cell].tag.seq);
+		n = cell_extents(&pg.bsMCA[at.cell], &x, &next, &raw);
+		if (n > 0 && x[0].bfPage == 0)
+			return false;
+		if (ADVFS_R32(pg.bsMCA[at.cell].tag.num) != num)
+			break;
+		if (n > 0)
+			return true;
+		if (next.vd == 0 && (next.page != 0 || next.cell != 0))
+			next.vd = at.vd;
+	}
+	for (k = 0; k < ck->nxtra; k++) {
+		if (ck->xtra[k].num != num || ck->xtra[k].seq != seq)
+			continue;
+		if (ck->xtra[k].page == 0)
+			return false;
+		late = true;
+	}
+	return late;
+}
+
 /*
  * A damaged header of the extent map, with a map behind it.  Without it all
  * blocks of the file would be lost.  But if they are those of another file as
@@ -4310,6 +4348,12 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
 		    "has a damaged header, and something else has some of its "
 		    "blocks", num);
+		return true;
+	}
+	if (n == 0 && chain_late(ck, num, &f->cell)) {
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header and no extents, but the rest of the "
+		    "map does not start at page 0", num);
 		return true;
 	}
 
