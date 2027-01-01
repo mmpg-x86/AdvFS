@@ -850,8 +850,9 @@ del_list(struct t64_ck *ck, uint32_t vd, uint32_t first)
 	const advfs_t64_xtnts_t *xr;
 	const struct t64_cellst *st;
 	advfs_mcell_t mc;
+	const advfs_t64_attr_t *at;
 	struct id id;
-	uint32_t n = 0, nx;
+	uint32_t n = 0, nclone = 0, nx;
 
 	if (advfs_t64_cell(&ck->t, false, &c, &mc) != ADVFS_E_OK)
 		return;
@@ -878,9 +879,14 @@ del_list(struct t64_ck *ck, uint32_t vd, uint32_t first)
 		id.rsvd = false;
 		if (!chains(ck, &id, &c, "the list of deleted files", &nx))
 			return;
-		n++;
 		if (advfs_t64_cell(&ck->t, false, &c, &mc) != ADVFS_E_OK)
 			return;
+		at = advfs_rec_find(&mc, ADVFS_BSR_ATTR, sizeof(*at), NULL);
+		if (at != NULL && at->cloneId != 0 && ADVFS_R32(at->state) ==
+		    ADVFS_T64_BSRA_VALID)
+			nclone++;
+		else
+			n++;
 		xr = advfs_rec_find(&mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
 		if (xr == NULL)
 			return;		/* it is a primary one: cannot be */
@@ -890,6 +896,11 @@ del_list(struct t64_ck *ck, uint32_t vd, uint32_t first)
 		advfs_t64_problem(ck, LEAK, "Volume %u: %u deleted files, or ends of "
 		    "files, still have blocks.  Tru64 UNIX frees them when it "
 		    "mounts the domain.", vd, n);
+	if (nclone > 0)
+		advfs_t64_problem(ck, LEAK, "Volume %u: %u ends of files were "
+		    "cut off, but a clone can need their blocks.  When Tru64 "
+		    "UNIX mounts the domain, it gives the clone those that "
+		    "it lacks, and frees the others.", vd, nclone);
 }
 
 /* Whether a fileset is being deleted.  Its files go one after the other, and
