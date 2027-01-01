@@ -139,7 +139,10 @@ def look(path, name, st):
     for u in range(0, (len(got) + U - 1) // U):
         b = got[u * U:(u + 1) * U]
         ok = {st.now[u]} | st.may.get(u, set())
-        if not any(b == (unit(name, u, v) if v else bytes(U))[:len(b)] for v in ok):
+        # Memory can change while it goes to the disk. If the next write of it fails, or the
+        # power goes, a part of a sector is new and the rest is old. Both have to be allowed.
+        want = [(unit(name, u, v) if v else bytes(U))[:len(b)] for v in ok]
+        if b not in want and any(c not in w for c, w in zip(b, zip(*want))):
             what = ("an older version of it" if b.startswith(f"{name} {u} ".encode()) else
                     "zeros" if not any(b) else "the contents of something else")
             raise Stale(f"{name}: at {u * U} there is {what}: {b[:60]!r}, "
