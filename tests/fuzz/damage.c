@@ -9,9 +9,11 @@
  *	damage map seed image ...	mix up the mcells of two extent maps
  *	damage tags seed image ...	damage the tag directory
  *	damage first seed image ...	another tag in the first mcell of a file
+ *	damage parts seed image ...	several kinds of damage in one file
  *	damage list image ...		all files, and all names
  *	damage supers image ...		0 if the module takes all superblocks
  *	damage cells image ...		all files that the mcells know
+ *	damage blocks image ...		blocks that are allocated, and of files
  *
  * The damage makes it look as if nobody needs a file: its tag is lost, another
  * file has its blocks, and the directory with its name is damaged in several
@@ -732,6 +734,120 @@ damage_strange(advfs_dom_t *dom)
 	return tag || ncell_changed > 0;
 }
 
+/* A page number or a place in an mcell of a map */
+static void
+part_extent(advfs_dom_t *dom, const advfs_cell_ref_t *c, bool first)
+{
+	static const uint32_t add[] = { 1, 2, 5, 0xffffffffU };
+	advfs_mcell_t *mc = cell_get(dom, c);
+	advfs_extent_rec_t *xr = NULL;
+	advfs_xtra_xt_t *xx = NULL;
+	advfs_extent_t *x;
+	uint32_t n, i, blk = 0;
+
+	if (mc != NULL && first)
+		xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	else if (mc != NULL)
+		xx = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx),
+		    NULL);
+	if (xr == NULL && xx == NULL)
+		return;
+	x = xr != NULL ? xr->firstXtnt.bsXA : xx->bsXA;
+	n = xr != NULL ? ADVFS_R16(xr->firstXtnt.xCnt) : ADVFS_R16(xx->xCnt);
+	if (n == 0 || n > (xr != NULL ? ADVFS_BMT_XTNTS : ADVFS_BMT_XTRA_XTNTS))
+		return;
+	i = rnd(n < 4U ? n : 4U);
+	if (percent(50)) {
+		printf(" page-%u.%u.%u", c->page, c->cell, i);
+		x[i].bfPage = ADVFS_W32(ADVFS_R32(x[i].bfPage) + add[rnd(4)]);
+	} else {
+		blk = 200U + rnd(dom->vol[0].pgs - 200U);
+		printf(" block-%u.%u.%u-%u", c->page, c->cell, i, blk);
+		x[i].vdBlk = ADVFS_W32(blk);
+	}
+	cell_put(dom, c);
+}
+
+/* Something else in a file that lost its tag, or has a wrong chain: the repair
+ * of the one can make fsck believe the other */
+static void
+part_op(advfs_dom_t *dom, const struct file *x)
+{
+	const uint32_t n = x->f.map.ncell, k = rnd(n), what = rnd(100);
+	const advfs_cell_ref_t *c = &x->f.map.cell[k], *to;
+	const struct file *y;
+	advfs_mcell_t *mc;
+
+	if (what < 25U && k > 0) {
+		mc = cell_get(dom, c);
+		if (mc == NULL)
+			return;
+		printf(" tag-%u.%u", c->page, c->cell);
+		if (percent(70))
+			mc->tag.num = ADVFS_W32(file[rnd(nfile)].num +
+			    (percent(50) ? nfile : 0));
+		else
+			mc->tag.seq = ADVFS_W32(x->seq + 1U + rnd(3));
+		cell_put(dom, c);
+	} else if (what < 50U) {
+		y = percent(40) ? x : &file[rnd(nfile)];
+		if (y->f.map.ncell == 0)
+			y = x;
+		to = &y->f.map.cell[rnd(y->f.map.ncell)];
+		printf(" next-%u-%u.%u-of-%u", k, to->page, to->cell, y->num);
+		map_next(dom, c, k == 0, to);
+	} else if (what < 75U) {
+		part_extent(dom, c, k == 0);
+	} else if (what < 90U) {
+		damage(dom, x, x, SIZE);
+	} else if (k > 0) {
+		mc = cell_get(dom, c);
+		if (mc == NULL)
+			return;
+		printf(" zero-%u.%u", c->page, c->cell);
+		memset(mc->bsMR0, 0, sizeof(mc->bsMR0));
+		cell_put(dom, c);
+	}
+}
+
+/* One or two files with several mcells, each with more than one damage.  Often
+ * it lost its tag, and the first mcell has a wrong one. */
+static bool
+damage_parts(advfs_dom_t *dom)
+{
+	const struct file *x = NULL;
+	uint32_t n = percent(70) ? 1U : 2U, t, k;
+	advfs_mcell_t *mc;
+	bool any = false;
+
+	while (n-- > 0) {
+		for (t = 0; t < 40000U; t++) {
+			x = &file[rnd(nfile)];
+			if (x->f.map.ncell > 2U)
+				break;
+		}
+		if (t == 40000U)
+			return false;
+		printf(" %s %u:", is_dir(x) ? "directory" : "file", x->num);
+		if (percent(70)) {
+			damage(dom, x, x, TAG_CLEAR);
+			any = true;
+			mc = percent(85) ? cell_get(dom, &x->f.cell) : NULL;
+			if (mc != NULL) {
+				mc->tag.num = ADVFS_W32(file[rnd(nfile)].num +
+				    (percent(65) ? nfile : 0));
+				printf(" tag-%u", ADVFS_R32(mc->tag.num));
+				cell_put(dom, &x->f.cell);
+			}
+			if (percent(15))
+				damage(dom, x, x, UNLINKED);
+		}
+		for (k = 1U + rnd(3); k > 0; k--)
+			part_op(dom, x);
+	}
+	return any || ncell_changed > 0;
+}
+
 /* One word of an mcell in use, or of the first page of a directory, is wrong */
 static bool
 damage_word(advfs_dom_t *dom)
@@ -882,6 +998,11 @@ do_damage(char *const paths[], int n, const char *kind)
 	}
 	if (nfile > 0 && strcmp(kind, "strange") == 0) {
 		if (!damage_strange(&dom))
+			return 3;
+		goto write;
+	}
+	if (nfile > 0 && strcmp(kind, "parts") == 0) {
+		if (!damage_parts(&dom))
 			return 3;
 		goto write;
 	}
@@ -1299,6 +1420,42 @@ do_cells(char *const paths[], int n)
 	return 0;
 }
 
+/* Which blocks the storage bitmaps have as in use, and which ones are of files
+ * that are no directories */
+static int
+do_blocks(char *const paths[], int n)
+{
+	advfs_sbm_page_t pg;
+	const advfs_run_t *r;
+	advfs_dom_t dom;
+	uint32_t i, k, b;
+
+	if (advfs_dom_open(&dom, paths, n, 0) != ADVFS_E_OK)
+		return 2;
+	scan(&dom);
+	for (i = 0; i < dom.nvol; i++) {
+		for (b = 0; b < dom.vol[i].pgs; b++) {
+			if (b % ADVFS_SBM_BITS == 0 && advfs_rsv_read(&dom,
+			    dom.vol[i].vd, ADVFS_RSV_SBM, b / ADVFS_SBM_BITS,
+			    &pg) != ADVFS_E_OK)
+				break;
+			k = b % ADVFS_SBM_BITS;
+			if (ADVFS_R32(pg.map[k / 32U]) >> k % 32U & 1U)
+				printf("A %u %u\n", dom.vol[i].vd, b);
+		}
+	}
+	for (i = 0; i < nfile; i++) {
+		for (k = 0; k < file[i].f.map.nrun && !is_dir(&file[i]); k++) {
+			r = &file[i].f.map.run[k];
+			for (b = 0; r->blk != ADVFS_XTNT_TERM && b < r->cnt;
+			    b++)
+				printf("F %u %u\n", r->vd, r->blk + b);
+		}
+	}
+	advfs_dom_close(&dom);
+	return 0;
+}
+
 static int
 do_list(char *const paths[], int n)
 {
@@ -1362,10 +1519,12 @@ main(int argc, char *argv[])
 		return do_supers(argv + 2, argc - 2);
 	if (strcmp(what, "cells") == 0)
 		return do_cells(argv + 2, argc - 2);
+	if (strcmp(what, "blocks") == 0)
+		return do_blocks(argv + 2, argc - 2);
 	if (argc < 4) {
 		fprintf(stderr, "usage: damage build|long|dir|any|map|tags|"
-		    "first|strange|word seed image ...\n"
-		    "       damage list|supers|cells image ...\n");
+		    "first|strange|parts|word seed image ...\n"
+		    "       damage list|supers|cells|blocks image ...\n");
 		return 16;
 	}
 	state = strtoull(argv[2], NULL, 10) * 0x9e3779b97f4a7c15ULL +

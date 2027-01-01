@@ -8,7 +8,8 @@
 
 The kinds are dir, any, map, tags, first (the first mcells of files with more of
 them, also on two volumes), strange (many mcells of such a file have the tags of
-others, or lead to theirs), word (only one word is wrong) and all.
+others, or lead to theirs), parts (several kinds of damage in such a file), word
+(only one word is wrong) and all.
 
 For each number from first on, and for each kind of damage, a volume is
 damaged and repaired with -p and -y by both.  The exit status is 1 if the new one
@@ -22,6 +23,11 @@ damage of the tag
 directory it also is a loss if the new one frees a file that was good before the
 damage and is still complete, also when the old one does the same.  With -o
 there is a line for each volume with a difference.
+
+Both repair each volume twice with -y.  It is a loss if the new one then has
+freed a block with a page of a file that the old one keeps, or if its second run
+changes the volume, but not that of the old one.  With parts it also is one if
+it says that all is well, but a name leads to nothing that the old one has kept.
 """
 
 import argparse
@@ -249,13 +255,34 @@ def data(vols):
     return out
 
 
+def contents(vols, what):
+    """What is in the blocks that are allocated, or that files have"""
+    r = subprocess.run([DAMAGE, 'blocks', *vols], stdout=subprocess.PIPE)
+    if r.returncode not in (0, 2):
+        raise RuntimeError('damage blocks: %d' % r.returncode)
+    out = set()
+    fds = [os.open(v, os.O_RDONLY) for v in vols]
+    for line in r.stdout.decode().split('\n')[:-1]:
+        kind, vd, blk = line.split(' ')
+        if kind == what and int(vd) <= len(fds):
+            out.add(os.pread(fds[int(vd) - 1], PAGE, int(blk) * PAGE))
+    for fd in fds:
+        os.close(fd)
+    return out - {bytes(PAGE), b''}
+
+
+file_blocks = {}
+
+
 def compare(job):
     kind, seed = job
     rng = random.Random(seed)
     x = rng.random()
     base = rng.choice(volumes['long' if kind == 'map' or
-                              kind in ('first', 'strange') and x < .3 else
-                              'two' if kind in ('first', 'strange') else
+                              kind in ('first', 'strange', 'parts') and
+                              x < .3 else
+                              'two' if kind in ('first', 'strange', 'parts')
+                              else
                               'new' if x < .76 else 'clean' if x < .9 else
                               'other'])
     res = {'kind': kind, 'seed': seed,
@@ -291,8 +318,10 @@ def compare(job):
             good = {t: x for t, x in good.items() if t in named}
         if kind in ('strange', 'word'):
             had = pages(base, tmp)
+        if base[0] not in file_blocks:
+            file_blocks[base[0]] = contents(base, 'F')
         for mode in '-p', '-y':
-            got, wrong, left = {}, {}, {}
+            got, wrong, left, again, blocks = {}, {}, {}, {}, {}
             for who, prog in ('old', args.old), ('new', args.new):
                 vols = [os.path.join(tmp, '%s%d' % (who, i))
                         for i in range(len(base))]
@@ -305,6 +334,11 @@ def compare(job):
                 wrong[who] = kind in ('map', 'first') and rc in (0, 1) and \
                     any(got[who][1][0].get(k) != v for k, v in first.items()
                         if v[0] != DIR)
+                if mode == '-y':
+                    was = data(vols)
+                    fsck(prog, mode, vols)
+                    again[who] = data(vols) != was
+                    blocks[who] = contents(vols, 'A')
             # Of the new one: a domain without errors that cannot be mounted
             mount = rc in (0, 1) and subprocess.run(
                 [DAMAGE, 'supers', *vols]).returncode != 0
@@ -320,7 +354,7 @@ def compare(job):
                 lost = [x for x in lost if x[1][0] == DIR and
                         x[0] in whole or x[1][0] != DIR and
                         x[1] in first.values() and x[1] not in f2.values()]
-            elif kind == 'first':
+            elif kind in ('first', 'parts'):
                 # Not a file with the first pages of one that is whole in the
                 # new one
                 lost = [x for x in lost if x[1][0] == DIR or
@@ -330,7 +364,15 @@ def compare(job):
             if kind in ('strange', 'word') and not gone:
                 # Its pages are in another file, or the new one names them
                 lost = [x for x in lost if x[1][0] == DIR]
+            gave = len(file_blocks[base[0]] & blocks['old'] - blocks['new']) \
+                if blocks else 0
+            nameless = [k for k, t in names.items() if kind == 'parts' and
+                        rc2 in (0, 1) and n1.get(k) == t and n2.get(k) != t]
             res[mode] = {
+                'gave away': gave,
+                'nameless': nameless,
+                'again': bool(again) and again['new'] and not again['old'],
+                'again before': bool(again) and again['old'],
                 'less': gone,
                 'freed': [] if refuses else freed2,
                 'old freed': freed1,
@@ -355,15 +397,15 @@ def main():
     p.add_argument('-j', dest='jobs', type=int, default=4)
     p.add_argument('-k', dest='kind',
                    choices=('dir', 'any', 'map', 'tags', 'first', 'strange',
-                            'word', 'all'),
+                            'parts', 'word', 'all'),
                    default='all')
     p.add_argument('-o', dest='log')
     p.add_argument('first', nargs='?', type=int, default=1)
     p.add_argument('count', nargs='?', type=int, default=200)
     args = p.parse_args()
     args.old, args.new = map(os.path.abspath, (args.old, args.new))
-    kinds = ('dir', 'any', 'map', 'tags', 'first', 'strange', 'word') \
-        if args.kind == 'all' else (args.kind,)
+    kinds = ('dir', 'any', 'map', 'tags', 'first', 'strange', 'parts',
+             'word') if args.kind == 'all' else (args.kind,)
     jobs = [(k, s) for s in range(args.first, args.first + args.count)
             for k in kinds]
     cnt = collections.Counter()
@@ -387,26 +429,32 @@ def main():
                     crash = x['new'] not in (0, 1, 4, 8)
                     for what in ('lost', 'less', 'freed', 'old freed', 'more',
                                  'names', 'writes', 'refuses', 'unmountable',
-                                 'changed before', 'changed'):
+                                 'changed before', 'changed', 'gave away',
+                                 'nameless', 'again', 'again before'):
                         cnt[k, '%s: %s' % (m, what)] += bool(x[what])
                     cnt[k, m + ': crashed'] += crash
                     differ |= bool(x['lost'] or x['less'] or x['freed'] or
                                    x['more'] or x['names'] or x['writes'] or
                                    x['refuses'] or crash or
                                    x['unmountable'] or x['changed'] or
-                                   x['old'] != x['new'])
+                                   x['gave away'] or x['nameless'] or
+                                   x['again'] or x['old'] != x['new'])
                     worse = x['changed'] and not x['changed before']
                     if x['lost'] or x['less'] or x['freed'] or crash or \
-                            x['unmountable'] or worse:
+                            x['unmountable'] or worse or x['gave away'] or \
+                            x['nameless'] or x['again']:
                         failed = True
                         print('LOST' if x['lost'] else 'LESS' if x['less']
                               else 'FREED' if x['freed']
                               else 'CRASH' if crash else 'NO MOUNT'
-                              if x['unmountable'] else 'CHANGED',
+                              if x['unmountable'] else 'CHANGED' if worse
+                              else 'GAVE AWAY' if x['gave away']
+                              else 'NO NAME' if x['nameless'] else 'AGAIN',
                               k, r['seed'], r['volume'], m,
                               'exit status', x['old'], x['new'],
                               r['damage'], x['lost'][:3],
-                              x['freed'][:3], flush=True)
+                              x['freed'][:3], x['gave away'],
+                              x['nameless'][:3], flush=True)
                 if differ and log:
                     log.write(json.dumps(r) + '\n')
     for (k, what), n in sorted(cnt.items()):
