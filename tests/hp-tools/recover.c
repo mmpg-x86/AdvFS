@@ -276,8 +276,10 @@ open_tag(bfAccessT *dir, bfTagT tag, bfSetT *set)
 	vdi = m->tm_u.tm_s3.vdIndex;
 	mc = cell(vdi, m->tm_u.tm_s3.bfMCId, 0);
 	if (mc == NULL || !BS_BFTAG_EQL(mc->tag, tag) ||
-	    (attr = find_rec(mc, BSR_ATTR, sizeof(*attr))) == NULL ||
-	    attr->state != BSRA_VALID)
+	    (attr = find_rec(mc, BSR_ATTR, sizeof(*attr))) == NULL)
+		return NULL;
+	/* As in bs_map_bf(): a file that is being deleted is still changed */
+	if (attr->state != BSRA_VALID && attr->state != BSRA_DELETING)
 		return NULL;
 	a = new_access(vdi, m->tm_u.tm_s3.bfMCId, tag, set);
 	a->dataSafety = attr->cl.dataSafety;

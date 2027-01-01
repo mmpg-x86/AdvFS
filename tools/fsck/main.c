@@ -3,17 +3,22 @@
 /*
  * fsck_advfs -- check and repair an AdvFS domain
  *
- * Usage: fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...
+ * Usage: fsck_advfs [-n | -p | -y [--drop-parts]] [-v] [--strict] volume ...
  *        fsck_advfs -S directory volume ...
  *
  * Without an option, or with -n, nothing is written.  -p makes the repairs
  * that cannot lose anything and stops if there is more to do; -y (--repair)
- * makes all repairs.  -S copies all files that can be read to a directory.
+ * makes all repairs.  What is left of a file that has a name but not its start
+ * is kept, and only freed with --drop-parts.  -S copies all files that can be
+ * read to a directory.
  *
  * A journal that needs replay is replayed first, in memory if nothing may be
  * written.  Repairs are tried in memory too, and go to the disk only when a
  * whole check of the result has nothing more to repair.  The replayed journal
  * is written before them.
+ *
+ * Of volumes made by Tru64 UNIX only the log is written, and only if there is
+ * nothing else to repair.
  *
  * Space and files that nothing refers to are leaks.  A crash can leave them
  * behind and they do no harm, so they do not make a volume unclean, unless
@@ -47,11 +52,14 @@ static int
 usage(void)
 {
 	fprintf(stderr,
-	    "usage: fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...\n"
+	    "usage: fsck_advfs [-n | -p | -y [--drop-parts]] [-v] [--strict] "
+	    "volume ...\n"
 	    "       fsck_advfs -S directory volume ...\n"
 	    "  -n        check only (default)\n"
 	    "  -p, -a    make the repairs that cannot lose anything\n"
 	    "  -y        make all repairs (also --repair)\n"
+	    "  --drop-parts\n"
+	    "            with -y: free what is left of files without a start\n"
 	    "  -v        print every message\n"
 	    "  --strict  space or files without owner count as errors\n"
 	    "  -S dir    copy all files that can be read to dir\n");
@@ -177,21 +185,27 @@ reset(advfs_dom_t *dom)
 	return EX_OPER;
 }
 
-/*
- * Write the changes.  A signal has to wait: half of them on the disk is worse
- * than before.  With empty the old records of the journal go, too.
- */
-static int
-write_out(advfs_dom_t *dom, bool empty)
+/* A signal has to wait: half of the changes on the disk is worse than before */
+static void
+signals_hold(sigset_t *old)
 {
-	sigset_t set, old;
-	int rc, ret = EX_CLEAN;
+	sigset_t set;
 
 	sigemptyset(&set);
 	sigaddset(&set, SIGHUP);
 	sigaddset(&set, SIGINT);
 	sigaddset(&set, SIGTERM);
-	(void)sigprocmask(SIG_BLOCK, &set, &old);
+	(void)sigprocmask(SIG_BLOCK, &set, old);
+}
+
+/* Write the changes.  With empty the old records of the journal go, too. */
+static int
+write_out(advfs_dom_t *dom, bool empty)
+{
+	sigset_t old;
+	int rc, ret = EX_CLEAN;
+
+	signals_hold(&old);
 	rc = advfs_dom_commit(dom);
 	if (rc != ADVFS_E_OK) {
 		printf("[ERR]  writing the changes failed; run fsck again\n");
@@ -303,14 +317,46 @@ summary(const advfs_check_res_t *r)
 	    (unsigned long long)r->nused, (unsigned long long)r->ntotal);
 }
 
+/*
+ * What --drop-parts has to do after a check that says nothing and keeps nothing
+ * in memory: go on, leave it because something else needs a repair, or not
+ * free anything because the next check will say what stops it.
+ */
+enum drop { D_GO, D_LEFT, D_STOP, D_FAIL };
+
+static enum drop
+drop_first(advfs_dom_t *dom, const advfs_check_opt_t *opt)
+{
+	advfs_check_opt_t quiet = *opt;
+	advfs_check_res_t r;
+	bool changed;
+
+	quiet.out = fopen("/dev/null", "w");
+	if (quiet.out == NULL) {
+		printf("[ERR]  /dev/null cannot be opened, nothing was "
+		    "repaired\n");
+		return D_FAIL;
+	}
+	advfs_check(dom, &quiet, &r);
+	fclose(quiet.out);
+	changed = r.nfixed > 0 || dom->nchanged > 0;
+	advfs_dom_discard(dom);
+	(void)advfs_dom_identify(dom);	/* as it was when it was opened */
+	advfs_dom_load(dom);
+	if (r.fatal || r.missing_vol || r.nio > 0 || r.unstable || r.nomem)
+		return D_STOP;
+	return changed ? D_LEFT : D_GO;
+}
+
 static int
-run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
+run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict, bool drop)
 {
 	advfs_check_opt_t opt = { stdout, mode != M_CHECK, mode == M_ALL,
-	    verbose, false, NULL, NULL };
+	    verbose, false, NULL, NULL, false };
 	advfs_check_res_t r;
 	uint32_t jerr = 0, junk;
 	bool replayed, changed, dirty;
+	enum drop first = D_STOP;
 	int ret;
 
 	ret = replay(dom, mode, &jerr, &junk, &replayed, stdout);
@@ -322,6 +368,19 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 
 	/* Without a usable one -y goes on, as nobody can replay it */
 	opt.no_journal = mode == M_ALL && jerr > 0;
+	if (drop)
+		first = dirty || junk > 0 || jerr > 0 ? D_LEFT :
+		    drop_first(dom, &opt);
+	if (first == D_FAIL)
+		return EX_OPER;
+	if (first == D_LEFT) {
+		printf("NOT CLEAN: something else needs a repair first, so "
+		    "nothing was written.  Run fsck_advfs -y without "
+		    "--drop-parts, and read what it says about parts of "
+		    "files: that is what --drop-parts frees.\n");
+		return EX_LEFT;
+	}
+	opt.drop_parts = first == D_GO;
 	advfs_check(dom, &opt, &r);
 	summary(&r);
 	/* Also those that did not stop the check */
@@ -411,6 +470,23 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 		printf("Cleared the damaged pages of the journal.\n");
 	if (jerr > 0 && !journal_ok(dom))
 		r.nleft += jerr;
+	if (mode == M_ALL && r.nowhere != 0)
+		printf("An mcell with the tag of file %u fits nowhere in the "
+		    "extent map of that file.  Either a power cut has left it "
+		    "over, or it is a lost part of the map of this file, or "
+		    "of another one if its tag is damaged.  Nothing tells "
+		    "which, so nothing is freed that could belong to a file.  "
+		    "Delete no file yet: \"An mcell that fits nowhere\" in "
+		    "fsck_advfs.md tells how to go on.\n", r.nowhere);
+	if (r.nstart == 1)
+		printf("File %u has a name, but its start is lost.", r.part);
+	else if (r.nstart > 1)
+		printf("%u files have a name, but their start is lost.",
+		    r.nstart);
+	if (r.nstart > 0)
+		printf("  The rest is kept, as it can be the only copy.  \"A "
+		    "file without its start\" in fsck_advfs.md tells how to "
+		    "save it and how to go on.\n");
 	if (r.nleft > 0 || (strict && r.nleak_left > 0)) {
 		printf("NOT CLEAN: %u errors and %u leaks are left\n", r.nleft,
 		    r.nleak_left);
@@ -426,13 +502,113 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 	return EX_FIXED;
 }
 
-/* A domain made by Tru64 UNIX: only -n */
-static int
-run_tru64(advfs_dom_t *dom, bool verbose, bool strict)
-{
-	advfs_check_res_t r;
+/* What is to be repaired on a domain made by Tru64 UNIX */
+struct t64_job {
+	enum mode	 mode;
+	const advfs_check_res_t *res;
+	bool		 wrote;
+	int		 ret;
+};
 
-	advfs_t64_check(dom, stdout, verbose, &r);
+/* Why the changes in the log of a domain cannot be written, or NULL */
+static const char *
+t64_refuse(const struct t64_job *job, const advfs_t64_t *t)
+{
+	const advfs_check_res_t *r = job->res;
+	uint32_t i;
+
+	if (r->nio > 0)
+		return "Not everything could be read";
+	if (r->nerr > 0)
+		return "A volume made by Tru64 UNIX with errors cannot be "
+		    "repaired yet";
+	if (t->older)
+		return "Volumes older than version 3 are only checked";
+	if (t->dom->nvol > 1U)
+		return "Domains with more than one volume are only checked";
+	for (i = 0; i < t->nset; i++) {
+		if (t->set[i].orig_tag != 0)
+			return "Domains with clones are only checked";
+	}
+	if (t->replay.unfinished > 0)
+		return "Only Tru64 UNIX can take back the changes that were "
+		    "not finished";
+	/* What is in those pages is lost then */
+	if (job->mode == M_PREEN && t->replay.torn &&
+	    t->replay.left > ADVFS_T64_LOG_WRITE)
+		return "The last changes can be missing, so this needs -y";
+	if (job->mode == M_PREEN && t->replay.newer > 0)
+		return "The log seems to be older than the disk, but a power "
+		    "cut can look like this too, so this needs -y to replay "
+		    "the log";
+	if (job->mode == M_PREEN && t->replay.unsure)
+		return "The log can be older than the disk, so this needs -y";
+	return NULL;
+}
+
+/* The domain was checked, with the changes of its log in memory: write them */
+static void
+t64_repair(void *arg, advfs_t64_t *t)
+{
+	struct t64_job *job = arg;
+	const char *why;
+	sigset_t old;
+	int rc;
+
+	/* An unmounted domain has them on the disk, but a log of version 4 can
+	 * still be replayed */
+	if (job->res->nerr == 0 && !t->replay.crash && t->replay.pages == 0 &&
+	    t->replay.unfinished == 0)
+		return;
+	why = t64_refuse(job, t);
+	if (why != NULL) {
+		printf("%s: nothing was written.\n", why);
+		job->ret = job->res->nio > 0 ? EX_OPER : EX_LEFT;
+		return;
+	}
+	if (advfs_dom_in_use(t->dom)) {
+		job->ret = EX_OPER;
+		return;
+	}
+	printf("The log is written to the volume now.  You should have a copy "
+	    "of the volume.\n");
+	signals_hold(&old);
+	rc = advfs_t64_replay_write(t);
+	(void)sigprocmask(SIG_SETMASK, &old, NULL);
+	job->wrote = rc == ADVFS_E_OK;
+	if (rc == ADVFS_E_OK)
+		return;
+	job->ret = EX_OPER;
+	if (rc == ADVFS_E_CORRUPT || rc == ADVFS_E_NOMEM)
+		printf("[ERR]  %s: nothing was written\n",
+		    rc == ADVFS_E_NOMEM ? "not enough memory" :
+		    "the log cannot be written to this volume");
+	else
+		printf("[ERR]  writing the changes failed; run fsck again\n");
+}
+
+/* A domain made by Tru64 UNIX */
+static int
+run_tru64(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
+{
+	struct t64_job job = { mode, NULL, false, EX_CLEAN };
+	advfs_check_res_t r;
+	FILE *none;
+
+	job.res = &r;
+	advfs_t64_check_then(dom, stdout, verbose, &r,
+	    mode == M_CHECK ? NULL : t64_repair, &job);
+	/* What counts is what is on the disk now.  It is the same as before, so
+	 * say it only once. */
+	if (job.wrote) {
+		none = fopen("/dev/null", "w");
+		advfs_t64_check(dom, none != NULL ? none : stdout, verbose,
+		    &r);
+		if (none != NULL)
+			(void)fclose(none);
+		if (none != NULL && (r.nerr > 0 || r.fatal))
+			advfs_t64_check(dom, stdout, verbose, &r);
+	}
 	if (r.nio > 0)
 		printf("%u read errors: the device may be failing, copy it "
 		    "first.\n", r.nio);
@@ -458,12 +634,18 @@ run_tru64(advfs_dom_t *dom, bool verbose, bool strict)
 		printf("NOT KNOWN: not everything could be read\n");
 		return EX_OPER;
 	}
+	if (job.ret == EX_OPER)
+		return EX_OPER;		/* it was said why */
+	if (job.ret != EX_CLEAN) {
+		printf("NOT CLEAN: the log has to be replayed\n");
+		return job.ret;
+	}
 	if (r.nleak > 0) {
-		printf("%s: %u leaks\n", strict ? "NOT CLEAN" : "CLEAN",
-		    r.nleak);
+		printf("%s: %s%u leaks\n", strict ? "NOT CLEAN" : "CLEAN",
+		    job.wrote ? "the log was replayed, " : "", r.nleak);
 		return strict ? EX_LEFT : EX_CLEAN;
 	}
-	printf("CLEAN\n");
+	printf("CLEAN%s\n", job.wrote ? ": the log was replayed" : "");
 	return EX_CLEAN;
 }
 
@@ -504,7 +686,7 @@ main(int argc, char *argv[])
 {
 	enum mode mode = M_CHECK;
 	const char *salvage = NULL;
-	bool verbose = false, strict = false, ok = true;
+	bool verbose = false, strict = false, drop = false, ok = true;
 	const advfs_volume_t *v;
 	advfs_dom_t dom;
 	int i, ret, nmode = 0;
@@ -520,6 +702,8 @@ main(int argc, char *argv[])
 			ok = letter('y', &mode, &nmode, &verbose);
 		} else if (strcmp(a, "--strict") == 0) {
 			strict = true;
+		} else if (strcmp(a, "--drop-parts") == 0) {
+			drop = true;
 		} else if (strcmp(a, "-S") == 0) {
 			if (++i >= argc)
 				return usage();
@@ -531,7 +715,8 @@ main(int argc, char *argv[])
 		if (!ok)
 			return usage();
 	}
-	if (i >= argc || (salvage != NULL && mode != M_CHECK))
+	if (i >= argc || (salvage != NULL && mode != M_CHECK) ||
+	    (drop && mode != M_ALL))
 		return usage();
 
 	if (!advfs_io_posix_std())
@@ -539,8 +724,8 @@ main(int argc, char *argv[])
 	/* Messages of the library go to stderr: keep the order */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (advfs_dom_open(&dom, &argv[i], argc - i,
-	    mode != M_CHECK ? ADVFS_DOM_RW :
-	    ADVFS_DOM_TRU64) != ADVFS_E_OK)
+	    ADVFS_DOM_TRU64 | (mode != M_CHECK ? ADVFS_DOM_RW : 0)) !=
+	    ADVFS_E_OK)
 		return EX_OPER;
 	if (!dom.tru64 && no_advfs(&dom)) {
 		advfs_dom_close(&dom);
@@ -559,9 +744,9 @@ main(int argc, char *argv[])
 		ret = ret == ADVFS_E_OK ? EX_CLEAN :
 		    ret == ADVFS_E_CORRUPT ? EX_LEFT : EX_OPER;
 	} else if (dom.tru64) {
-		ret = run_tru64(&dom, verbose, strict);
+		ret = run_tru64(&dom, mode, verbose, strict);
 	} else {
-		ret = run(&dom, mode, verbose, strict);
+		ret = run(&dom, mode, verbose, strict, drop);
 	}
 	advfs_dom_close(&dom);
 	return ret;

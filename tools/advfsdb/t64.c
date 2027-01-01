@@ -471,15 +471,27 @@ print_map(const char *name, const advfs_map_t *m)
 	    m->err != ADVFS_MAP_OK ? m->why : "");
 }
 
+/* The blocks of a volume.  If its attributes are lost, those of the device. */
+static uint64_t
+vol_blks(const advfs_volume_t *v)
+{
+	return v->vd_blk_cnt != 0 ? v->vd_blk_cnt :
+	    (uint64_t)v->dev_pgs * ADVFS_T64_PG_BLKS;
+}
+
 /* Count the free space of a volume in the storage bitmap */
 static int
 print_free(const struct db *db, const advfs_volume_t *v, const advfs_map_t *m)
 {
-	const uint64_t n = v->vd_blk_cnt / bit_blks(db);
+	uint64_t n = vol_blks(v) / bit_blks(db);
 	uint64_t i, nfree = 0, run = 0, longest = 0;
 	uint32_t areas = 0, b;
 	advfs_sbm_page_t pg;
 
+	/* The device can be larger than the volume */
+	if (v->vd_blk_cnt == 0 && m->npages > 0 &&
+	    n > (uint64_t)m->npages * ADVFS_SBM_BITS)
+		n = (uint64_t)m->npages * ADVFS_SBM_BITS;
 	for (i = 0; i < n; i++) {
 		b = (uint32_t)(i % ADVFS_SBM_BITS);
 		if (b == 0 && advfs_t64_page(&db->t64, m,
@@ -497,8 +509,9 @@ print_free(const struct db *db, const advfs_volume_t *v, const advfs_map_t *m)
 			longest = run;
 	}
 	printf("  free            %6llu blocks in %u areas, the longest has "
-	    "%llu\n", (unsigned long long)nfree * bit_blks(db), areas,
-	    (unsigned long long)longest * bit_blks(db));
+	    "%llu%s\n", (unsigned long long)nfree * bit_blks(db), areas,
+	    (unsigned long long)longest * bit_blks(db), v->vd_blk_cnt != 0 ?
+	    "" : " (at most, as the size of the volume is not known)");
 	return 0;
 }
 
@@ -1143,11 +1156,17 @@ t64_owner(struct db *db)
 
 	if (!num_arg(db->argv[0], "block number", &o.blk))
 		return EX_USE;
-	if (o.blk >= v->vd_blk_cnt)
-		return fail("volume %u has %u blocks", v->vd, v->vd_blk_cnt);
+	if (o.blk >= vol_blks(v))
+		return fail("volume %u has %llu blocks", v->vd,
+		    (unsigned long long)vol_blks(v));
 	if (advfs_t64_map(&db->t64, true, &c, &map) != ADVFS_E_OK)
 		return fail("not enough memory");
 	b = o.blk / bit_blks(db);
+	if (v->vd_blk_cnt == 0 && map.err == ADVFS_MAP_OK &&
+	    b / ADVFS_SBM_BITS >= map.npages) {
+		advfs_map_free(&map);
+		return fail("volume %u has no block %u", v->vd, o.blk);
+	}
 	rc = advfs_t64_page(&db->t64, &map, b / ADVFS_SBM_BITS, &pg);
 	advfs_map_free(&map);
 	b %= ADVFS_SBM_BITS;

@@ -363,7 +363,7 @@ advfsdb: log does not work with volumes made by Tru64 UNIX
 
 ```
 $ advfsdb --rw v4-basic.img ls
-v4-basic.img: a volume made by Tru64 UNIX; only "fsck_advfs -n", which checks it, "fsck_advfs -S", which saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can read it.  Nothing was changed
+v4-basic.img: a volume made by Tru64 UNIX; only "fsck_advfs", which checks it and saves its files, "advfs-migrate", which moves them to a new volume, and "advfsdb" without --rw, which shows it, can use it.  Nothing was changed
 ```
 
 ```
