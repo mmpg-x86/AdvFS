@@ -1776,8 +1776,9 @@ log_apply(advfs_t64_t *t, bool raw)
 		    "write, so the last changes can be missing.");
 	if (crash && rc == ADVFS_E_OK && t->replay.newer > 0)
 		note(t, "%u pages on the disk already have changes that are "
-		    "left out, so the log was damaged after they were "
-		    "written.  With the log they go back to older contents.",
+		    "left out.  So the log was damaged after they were "
+		    "written, or in rare cases a power cut has left that.  "
+		    "With the log they go back to older contents.",
 		    t->replay.newer);
 	else if (crash && rc == ADVFS_E_OK && t->replay.maybe > 0)
 		note(t, "%u pages on the disk look as if they already have "

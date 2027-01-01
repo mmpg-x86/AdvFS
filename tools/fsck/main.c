@@ -479,7 +479,9 @@ t64_refuse(const struct t64_job *job, const advfs_t64_t *t)
 	    t->replay.left > ADVFS_T64_LOG_WRITE)
 		return "The last changes can be missing, so this needs -y";
 	if (job->mode == M_PREEN && t->replay.newer > 0)
-		return "The log is older than the disk, so this needs -y";
+		return "The log seems to be older than the disk, but a power "
+		    "cut can look like this too, so this needs -y to replay "
+		    "the log";
 	if (job->mode == M_PREEN && t->replay.unsure)
 		return "The log can be older than the disk, so this needs -y";
 	return NULL;
