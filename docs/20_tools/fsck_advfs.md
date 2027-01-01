@@ -162,9 +162,12 @@ the bitmap.
 | `domain root: the magic number is missing` | `-p` and `-y` write the number.  All else in the domain root is good. |
 | `domain root: the UUID is not that of the other volumes` | `-p` and `-y` take the UUID from the good copy on another volume.  It comes with a wrong checksum or a damaged domain root.  A damaged domain root needs `-y`. |
 
-A tag is damaged if its entry in the tag directory is not in use, or leads to
-no valid mcell, but the first mcell of its file is still there.  This holds
-for every file, also for the root directory and the fileset.
+A tag is damaged if its entry in the tag directory is not in use, leads to no
+valid mcell, or leads to a later mcell of its own file, but the first mcell of
+the file is still there.  This holds for every file, also for the root directory
+and the fileset.  `-S` copies a file whose tag leads to a later mcell whole, as
+it finds it by its mcells, but to `lost+found/#<tag>`, with a message and exit
+status 4.
 
 - If the entry has another sequence number than the mcell, it is only repaired
   if a directory has the file.  An mcell of a deleted file can still be there.
@@ -784,7 +787,10 @@ and there is no repair.
 status is 4, and the file is kept:
 
 - `tag <n> has no valid extent record, but other mcells have more of its map`:
-  other mcells of the file still have blocks of it.
+  other mcells of the file still have blocks of it.  This message is only for a
+  file whose first mcell is not known, or has no usable map.  If the real first
+  mcell is known, the tag is repaired instead, see
+  [A damaged tag](#a-damaged-tag-and-a-missing-domain-root).
 - `tag <n>: the record with its extent map has <k> extents, but there is only
   room for 2`, if the entries can be old ones.
 

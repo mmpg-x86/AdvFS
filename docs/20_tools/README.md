@@ -304,17 +304,19 @@ gets the blocks of one file, and the tag of that file is damaged.  `dir` also
 damages one directory and its parent.  `any` also damages other files, and
 sometimes the root.  `map` mixes up two extent maps: one to three mcells get
 the tag of the other file, or a reference leads to an mcell of the other one.
-`tags` damages sectors of the tag directory, often one of the BMT too, and often
-does more damage.  `first` takes a file with more than one mcell in its extent
-map and mostly gives its first mcell the tag of another file, or one that no
-file has.  Mostly the file's own tag slot is cleared too, and sometimes another
-of its mcells gets a wrong tag.  `strange` also takes a file with more than one
-mcell in its extent map.  Mostly some of its mcells, often the first one, get
-the tags of other files, or tags that no file has, and mostly the file's own tag
-slot is damaged.  In half of the volumes one or two of its mcells also lead to
-the wrong next mcell, of another file or of the same one.  `word` changes only
-one word of 4 bytes: mostly in an mcell that is in use, else in the first page
-of a directory.
+In some volumes the tag of a file leads to another mcell instead, half of the
+time to a later one of the same file.  `tags` damages sectors of the tag
+directory, often one of the BMT too, and often does more damage.  `first` takes
+a file with more than one mcell in its extent map and mostly gives its first
+mcell the tag of another file, or one that no file has.  Mostly the file's own
+tag slot is cleared too, and sometimes another of its mcells gets a wrong
+tag.  `strange` also takes a file with more than one mcell in its extent
+map.  Mostly some of its mcells, often the first one, get the tags of other
+files, or tags that no file has, and mostly the file's own tag slot is
+damaged.  In half of the volumes one or two of its mcells also lead to the
+wrong next mcell, of another file or of the same one.  `word` changes only one
+word of 4 bytes: mostly in an mcell that is in use, else in the first page of a
+directory.
 
 For `dir`, `any`, `tags` and `word` the volumes are 60 small new ones, to which
 `damage build` adds files and directories, and volumes of
@@ -324,16 +326,17 @@ to 6 mcells.  For `first` and `strange` about 70 % are volumes of
 `tests/old-volumes` with two devices, where the module writes first mcells
 without extents, and the rest are those of `damage long`.
 
-It fails if the current `fsck_advfs` loses a file that the older one keeps,
-or ends with a status other than 0, 1, 4 or 8.  A file under another tag is
-not lost, one with another size or other contents is.  A directory counts if
-it was one before the damage and is not one afterwards, and if no other
-directory has its names.  A `-p` that the
-current one refuses, with status 4 and nothing written, is no loss, as `-y`
-is still possible.  With `tags`, what is left of a damaged file is not lost,
-nor is a second file made from a copy of an mcell.  With `first`, a file of the
-older one counts only if it is as it was before the damage.  So a file with only
-the first pages of one that the current one has whole is not lost.
+It fails if the current `fsck_advfs` loses a file that the older one keeps, or
+ends with a status other than 0, 1, 4 or 8.  A file under another tag is not
+lost, one with another size or other contents is.  A file that the current one
+has as it was before the damage is not lost either.  A directory counts if it
+was one before the damage and is not one afterwards, and if no other directory
+has its names.  A `-p` that the current one refuses, with status 4 and nothing
+written, is no loss, as `-y` is still possible.  With `tags`, what is left of a
+damaged file is not lost, nor is a second file made from a copy of an
+mcell.  With `first`, a file of the older one counts only if it is as it was
+before the damage.  So a file with only the first pages of one that the current
+one has whole is not lost.
 
 With `strange` and `word` the files are also compared page by page.  The current
 `fsck_advfs` copies out all files with `-S`: once from the volume before the
@@ -361,6 +364,11 @@ With `map` and `first`, `changed` counts the repairs that end with status 0 or 1
 although a file is not what it was before the damage.  `changed before` is the
 same for the older `fsck_advfs`.  It fails only if the current one does this and
 the older one does not.
+
+A name that only the older one has put right with `-y`, so that it leads to what
+it did before the damage, is printed as `BROKEN` and counted as `broken`.  This
+is also so if the current one has written nothing.  It is no failure, but each
+one needs a reason.
 
 Only counted are files that only the current one keeps, names that are gone
 but for those in `lost+found` that `fsck_advfs` made up, refused `-p` runs, and writes where the older one wrote nothing.
