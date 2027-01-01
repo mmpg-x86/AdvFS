@@ -1418,6 +1418,46 @@ def swap(name, old, opts):
     judge(get(len(old)), name + ' with a swap file')
     print('%s: swapped %d KB' % (name, used), flush=True)
 
+def swap_frag(name, old, opts):
+    """The end of a swap file must not be in a frag, as other files are in that block too"""
+    put(old)
+    if not mount(opts):
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    n = 0
+    for f in files():
+        size = len(f.data)
+        if size < 2 * PG or not os.stat(f.path).st_blocks % 16:
+            continue
+        head = bytearray(4096)
+        struct.pack_into('<3I', head, 1024, 1, size // 4096 - 1, 0)
+        head[4086:] = b'SWAPSPACE2'
+        with open(f.path, 'r+b', buffering=0) as fd:
+            os.pwrite(fd.fileno(), head, 0)
+        f.data[:4096] = head
+        if not os.stat(f.path).st_blocks % 16:
+            fail('%s: %s has no frag any more' % (name, f.path))
+        if not libc.swapon(f.path.encode(), 0):
+            fail('%s: swapon takes %s, which has a frag' % (name, f.path))
+            libc.swapoff(f.path.encode())
+        elif ctypes.get_errno() != errno.EINVAL:
+            fail('%s: swapon of %s: %s' % (name, f.path, os.strerror(ctypes.get_errno())))
+        f.check(name + ', swapon with a frag')
+        # With a page in place of the frag it is a good one, if it has no holes
+        os.truncate(f.path, size + 1)
+        f.data += bytes(1)
+        run('sync')
+        if not libc.swapon(f.path.encode(), 0):
+            n += 1
+            if libc.swapoff(f.path.encode()):
+                fail('%s: swapoff of %s' % (name, f.path))
+        f.check(name + ', swapon without a frag')
+    umount()
+    judge(get(len(old)), name + ' with frags in swap files')
+    if not n:
+        fail(name + ': no file was good for swap without its frag')
+    print('%s: %d files are good for swap without their frag' % (name, n), flush=True)
+
 def shut_down(rnd, name, old, opts):
     """After a shutdown nothing is possible, and the next mount finds what was synced. The first two ways of it store
     all before."""
@@ -2977,6 +3017,8 @@ for name in [c for c in cases if c in me] or cases:
         damaged_groups(name, old, opts)
         deleted_frags(rnd, name, old, opts)
         full_frags(rnd, name, old, opts)
+        if name == 'v4-frags':              # the others have no large files with frags
+            swap_frag(name, old, opts)
     elif not crash:
         histories(rnd, name, old, opts, 250)
         grow_bmt(rnd, name, old, opts)
