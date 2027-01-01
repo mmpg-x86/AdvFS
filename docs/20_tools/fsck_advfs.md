@@ -236,7 +236,7 @@ mcell, then the other one is the file.
 | `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too in the case below. |
 | `tag <n> does not lead to its file, which has a name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too. |
 | `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file tag `<n>` again if nothing else uses it and no other mcell starts a file with it, and a new tag otherwise. |
-| `volume <v>: mcell <p>.<c> has a file with tag <n>, but later mcells and a name have tag <m>` | Gives the file tag `<m>`, and so its name. |
+| `volume <v>: mcell <p>.<c> has a file with tag <n>, but later mcells and a name have tag <m>` | Gives the file tag `<m>`, and so its name.  In [one case](#blocks-marked-free-and-blocks-that-nothing-uses) `-y` then writes nothing at all. |
 | `volume <v>: mcell <p>.<c> has a file with tag <n>, but later mcells and a name have tag <m>, and some of its mcells can be of another file` | Nothing, and no block is freed in this run.  It lists where the pages of the file are. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`.  For an empty file see below. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>, and it is not known which file it belongs to` | Nothing.  See below. |
@@ -883,7 +883,8 @@ without an owner, and exits with 4.  As with other repairs that need `-y`, it
 still writes a journal that it has replayed.  `-n` exits with 4, too.  `-y`
 names each such file or directory, and then repairs as it would without this
 rule: it marks blocks that are marked free as used, closes the hole of a
-directory, and frees the blocks without an owner.  The messages are:
+directory, and frees the blocks without an owner.  There is one exception,
+see below.  The messages are:
 
 ```
 tag <n>: blocks <a>-<b> of volume <v>, for its page <p>, are marked free: its data can be in blocks that nothing uses
@@ -905,6 +906,25 @@ With `-y` these lines are all printed.  `-n` prints only 20 of one kind without
 `-y` does not write over these blocks when it frees them.  But they are free
 then: later writes can, and so can `-y` itself if it needs new blocks, for
 example for `lost+found`.
+
+The exception: a file got its tag back from its later mcells in this run, and
+the domain has blocks without an owner and one of the three cases.  Then `-y`
+writes nothing at all, not even the replayed journal, and exits with 4, also
+with `--drop-parts`.  Without the repair of the tag, such a volume would end
+with an error and nothing would be freed.  With it, `-y` could free the right
+blocks of a file.  After the messages above it prints:
+
+```
+File <n> got its tag back, but a file can have wrong blocks, and what nothing uses can be the right ones.  So all of this is undone.
+NOT CLEAN: this damage cannot be repaired.  Nothing was written, not even the journal was replayed.  Save the files with -S.
+```
+
+If the blocks were marked as used in an earlier round, no file is named.  Then
+only `blocks <a>-<b> are in use, but marked free` above it has their numbers.
+
+Copy the files out [with `-S`](#copying-files-out).  Look at the named pages in
+the copies, and at the blocks without an owner with
+`advfsdb <volume> block <b>`.  Then make a new volume.
 
 Without blocks that have no owner, or without one of the three cases, `-p`
 repairs as before.  It then also closes the hole of a directory.
