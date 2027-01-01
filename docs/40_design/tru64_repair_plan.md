@@ -153,7 +153,7 @@ before this change, except those in the rows marked "rule of today".
 | Simulated power cuts after the change (names-crash runs, 8 seeds of 500) | All 4,000 were repaired with exit status 0. |
 | Power cuts, rule of today: also with a torn record of a recovery of Tru64 UNIX, and with a last change that puts a page back ([`test-repair.py`](../../tests/tru64-image/test-repair.py)) | 827 power cuts in two runs (seeds 1 and 3), no failure.  With the rule before, `-p` refused some of both kinds. |
 | Damage of single sectors and bits in the log, rule of today | 3,200 runs (seeds 41 and 42, 1,600 each).  In 99 runs `-p` wrote the log although pages went back to older contents.  At most 2 of 1,600 came without the message. |
-| Simulated power cuts, rule of today | 7,032 cuts of 800 logs with up to 31 pages on their way, where up to all changes put back older contents.  `-p` refused 1, in a log as only Tru64 UNIX writes it.  The rule before refused 251 of them.  In 250 `-p` wrote the log and told that pages look newer. |
+| Simulated power cuts of logs as Tru64 UNIX writes them, rule of today (measured by the fourth review, not by us) | 6,300 power cuts.  `-p` refused 27: none of 2,156 with one log page on its way, and 27 of 4,144 (0.65 percent) with several.  Logs of our own module were never refused.  `-y` gave the right contents in all. |
 
 ### A limit that stays
 
@@ -176,10 +176,23 @@ only if one of these holds:
 - At least 8 complete left-out records are on the disk, and at least four times
   as many as are missing there.
 
-Only records that can be read to their end count.  Else `-p` writes the log,
-exits as usual, and says before it writes that pages look newer.
+For the second rule, a record counts only if all of it can be read.  It is
+missing if any of its bytes is not on the disk, unless a later readable record
+explains this.  It is on the disk if it is not missing, and on at least one page
+more than half of the bytes that differ are on the disk and would be lost.
+Other records count as neither, and so do records that the replay leaves alone.
+So even 24 left-out records do not always lead to a refusal: in the reviewer's
+runs, `-p` still wrote the log in 20 of 24.
 
-An ordinary power cut must never be refused.  So some damage is not refused:
+If neither rule holds, `-p` writes the log, exits as usual, and says before it
+writes that pages look newer.
+
+In rare cases `-p` refuses an ordinary power cut of Tru64 UNIX with several log
+pages on their way.  A change is in the log but not yet in its place, the next
+log page is lost, and the page behind it reached the disk and holds only records
+that put those bytes back.  Nothing is written then, and `-y` replays the log.
+
+To keep such refusals rare, some damage is not refused:
 damage in the newest log page with few changes in it, and damage when only some
 of the changed pages were on the disk.  It is told with that message if pages
 look newer.
