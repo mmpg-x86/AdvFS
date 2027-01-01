@@ -32,6 +32,8 @@ typedef struct advfs_jtxn {
 	uint32_t	nrec;
 	bool		committed;
 	bool		partial;	/* the log lacks some of its records */
+	uint32_t	bad;		/* LSN of a damaged record behind the last
+					 * transaction, or 0 */
 } advfs_jtxn_t;
 
 typedef struct advfs_jrnl {

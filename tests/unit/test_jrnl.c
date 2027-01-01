@@ -670,6 +670,37 @@ cleared(advfs_dom_t *dom)
 	advfs_jrnl_free(&j);
 }
 
+/*
+ * A word of a record is damaged: 0 is the agent, 1 tells redo from undo, 3 is the
+ * mark of a commit record.  It cannot be replayed, and must not be left out
+ * without a word.
+ */
+static void
+unknown(advfs_dom_t *dom, uint32_t page, uint32_t word, uint32_t val)
+{
+	advfs_replay_t rr;
+	advfs_jrnl_t j;
+
+	printf("== word %u of the record in page %u is %u\n", word, page, val);
+	fill(dom, 1000);
+	CHECK(recover(dom, true) == NEW);
+	fill(dom, 1000);
+	/* Nothing is known to be on the disk */
+	unflushed = 6;
+	CHECK(log_links(dom, NLOG - 1U, 1006, NEW) == ADVFS_E_OK);
+	unflushed = 0;
+	CHECK(advfs_dom_commit(dom) == ADVFS_E_OK);
+	CHECK(recover(dom, true) == NEW);
+	val = ADVFS_W32(val);
+	memcpy(disk + (LOG + page) * ADVFS_PGSZ + sizeof(advfs_log_pg_hdr_t) +
+	    sizeof(advfs_log_rec_hdr_t) + word * 4U, &val, sizeof(val));
+	reopen(dom);
+	CHECK(advfs_jrnl_load(dom, &j, false) == ADVFS_E_OK);
+	CHECK(advfs_jrnl_replay(dom, &j, 0, &rr, stdout) != ADVFS_E_OK ||
+	    rr.nfail > 0);
+	advfs_jrnl_free(&j);
+}
+
 int
 main(void)
 {
@@ -729,6 +760,11 @@ main(void)
 	old_marker(&dom, false);
 	old_marker(&dom, true);
 	other_data(&dom);
+	unknown(&dom, 7, 0, 0);
+	unknown(&dom, 7, 0, 45);
+	unknown(&dom, 7, 1, 2);
+	unknown(&dom, 5, 1, 2);
+	unknown(&dom, 6, 3, 2);
 
 	dom.vol[0].io = io;
 	advfs_dom_close(&dom);

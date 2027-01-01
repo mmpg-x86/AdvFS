@@ -397,9 +397,7 @@ jrnl_collect(advfs_dom_t *dom, advfs_jrnl_t *j)
 			t->committed = true;
 			t->partial = words[3] != 0 &&
 			    (words[3] < lo || words[3] > lsn);
-			/* One of its pages has no record that can be read */
-			if (badrec != 0 && badrec >= words[3])
-				t->partial = true;
+			t->bad = badrec;
 			badrec = 0;
 			t->first = first;
 			/* What is in front of the first record is left from
@@ -413,7 +411,8 @@ jrnl_collect(advfs_dom_t *dom, advfs_jrnl_t *j)
 			continue;
 		}
 		p = page_payload(&pg, &n);
-		if (p == NULL || word_at(p, 0) == 0) {
+		/* It can as well be a commit record */
+		if (p == NULL || word_at(p, 0) == 0 || word_at(p, 1) > 1) {
 			badrec = lsn;
 			continue;
 		}
@@ -427,6 +426,11 @@ jrnl_collect(advfs_dom_t *dom, advfs_jrnl_t *j)
 			return ADVFS_E_NOMEM;
 		t->first = first;
 		t->nrec = j->nrec - first;
+	}
+	for (n = 0; n < j->ntxn; n++) {
+		t = &j->txn[n];
+		if (t->committed && t->bad > j->stable_lsn)
+			t->partial = true;
 	}
 	return ADVFS_E_OK;
 }
