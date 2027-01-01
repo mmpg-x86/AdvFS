@@ -4374,19 +4374,146 @@ map_goes_on(struct ck *ck, uint32_t num, uint32_t seq)
 	return false;
 }
 
+/* Whether a file has mcells with more extents than its first one leads to */
+static bool
+has_more(const struct ck *ck, uint32_t num, uint32_t seq)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->nxtra; i++) {
+		if (ck->xtra[i].num == num && ck->xtra[i].seq == seq)
+			return true;
+	}
+	return false;
+}
+
 /* Whether the record with the extent map of a file is there, and only the number
- * of its extents is impossible.  How many of them count is not known: those that
- * it had before can still be there. */
+ * of its extents is impossible.  If the first one is not for page 0, it is not
+ * only the number. */
 static bool
 map_bad_count(const advfs_file_t *f, uint32_t *n)
 {
 	const advfs_extent_rec_t *xr;
 
 	xr = advfs_rec_find(&f->mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
-	if (xr == NULL || ADVFS_R32(xr->blksPerPage) != ADVFS_PGSZ_IN_BLKS)
+	if (xr == NULL || ADVFS_R32(xr->blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
+	    ADVFS_R32(xr->firstXtnt.bsXA[0].bfPage) != 0)
 		return false;
 	*n = ADVFS_R16(xr->firstXtnt.xCnt);
 	return *n > ADVFS_BMT_XTNTS;
+}
+
+/* Whether all blocks of the first mcell of a file are in use, and nothing else
+ * has them.  *any: there are some. */
+static bool
+cell_alone(struct ck *ck, const advfs_cell_ref_t *c, const advfs_mcell_t *mc,
+    bool *any)
+{
+	const struct volst *s = vol_st(ck, c->vd);
+	const advfs_extent_t *x;
+	advfs_cell_ref_t next;
+	uint32_t i, b, k, n, blk, cnt;
+	bool raw;
+
+	*any = false;
+	if (s->sbm == NULL)
+		return false;
+	n = cell_extents(mc, &x, &next, &raw);
+	/* Its extents are damaged as well */
+	if (raw)
+		return false;
+	if (next.vd == 0 && (next.page != 0 || next.cell != 0))
+		next.vd = c->vd;
+	for (i = 0; i < n; i++) {
+		if (!cell_run(ck, s, x, i, n, &next, &blk, &cnt))
+			continue;
+		*any = true;
+		for (b = blk; b - blk < cnt; b++) {
+			if (bit_get(s->twice, b) || bit_get(s->rsv, b) ||
+			    !bit_get(s->sbm, b))
+				return false;
+		}
+		for (k = 0; k < ck->nraw; k++) {
+			if (!cell_in(&ck->raw[k].ref, c, 1) &&
+			    ck->raw[k].ref.vd == c->vd &&
+			    ck->raw[k].blk < blk + cnt &&
+			    blk < ck->raw[k].blk + ck->raw[k].cnt)
+				return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * How many extents the first mcell of a file has if the number is damaged, or 0
+ * if that is not sure.  The last extent of a map has no blocks, and if no other
+ * mcell goes on, it is here: behind the blocks of the first one, or the first
+ * one itself.  With other mcells the second one can be an old one, unless it has
+ * blocks: those of old ones are free by now, or belong to something else.  Or
+ * they have leaked.  But then the other mcells begin at page 0, or the blocks
+ * that the first one has behind the page of the old one are in use as well.
+ */
+static uint32_t
+map_count(struct ck *ck, const advfs_file_t *f)
+{
+	const advfs_extent_rec_t *xr;
+	const advfs_extent_t *x;
+	const struct volst *s = vol_st(ck, f->cell.vd);
+	advfs_cell_ref_t next;
+	uint32_t blk, cnt, b;
+	bool any, more, sure;
+
+	xr = advfs_rec_find(&f->mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (xr == NULL || s == NULL)
+		return 0;
+	x = xr->firstXtnt.bsXA;
+	more = xr->chainVdIndex != 0 || xr->chainMCId.page != 0 ||
+	    xr->chainMCId.cell != 0;
+	/* If there are others that it does not lead to, more is wrong */
+	if (!more && has_more(ck, f->tag.num, ADVFS_R32(f->mc.tag.seq)))
+		return 0;
+	if (ADVFS_R32(x[0].vdBlk) == ADVFS_XTNT_TERM)
+		return more ? 0 : 1;
+	if (ADVFS_R32(x[0].vdBlk) >= ADVFS_PERM_HOLE_START ||
+	    ADVFS_R32(x[1].bfPage) == 0 ||
+	    (more ? ADVFS_R32(x[1].vdBlk) >= ADVFS_PERM_HOLE_START :
+	    ADVFS_R32(x[1].vdBlk) != ADVFS_XTNT_TERM) ||
+	    !map_owners(ck) || !cell_alone(ck, &f->cell, &f->mc, &any) || !any)
+		return 0;
+	if (!more)
+		return 2;
+	next.vd = ADVFS_R32(xr->chainVdIndex);
+	next.page = xr->chainMCId.page;
+	next.cell = xr->chainMCId.cell;
+	if (next.vd == 0)
+		next.vd = f->cell.vd;
+	if (!cell_run_end(ck, s, x, 1, 2, &next, &f->mc.tag, &blk, &cnt,
+	    &sure) || !sure)
+		return 0;
+	b = ADVFS_R32(x[0].vdBlk) + ADVFS_R32(x[1].bfPage);
+	if (b < s->pgs && bit_get(s->sbm, b) && !bit_get(s->own, b) &&
+	    !bit_get(s->rsv, b))
+		return 0;
+	return 2;
+}
+
+/* Store how many extents the first mcell of a file has */
+static int
+map_count_write(struct ck *ck, const advfs_file_t *f, uint32_t cnt)
+{
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	int rc;
+
+	rc = cell_read(ck, &f->cell, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	xr = advfs_rec_find(&pg.bsMCA[f->cell.cell], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	if (xr == NULL)
+		return ADVFS_E_CORRUPT;
+	xr->firstXtnt.xCnt = ADVFS_W16((uint16_t)cnt);
+	return cell_write(ck, &f->cell, &pg);
 }
 
 /*
@@ -4484,60 +4611,6 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 		*f = g;
 	}
 	done(ck, rc, "writing the extent map");
-	return false;
-}
-
-/* Whether all blocks of the first mcell of a file are in use, and nothing else
- * has them.  *any: there are some. */
-static bool
-cell_alone(struct ck *ck, const advfs_cell_ref_t *c, const advfs_mcell_t *mc,
-    bool *any)
-{
-	const struct volst *s = vol_st(ck, c->vd);
-	const advfs_extent_t *x;
-	advfs_cell_ref_t next;
-	uint32_t i, b, k, n, blk, cnt;
-	bool raw;
-
-	*any = false;
-	if (s->sbm == NULL)
-		return false;
-	n = cell_extents(mc, &x, &next, &raw);
-	/* Its extents are damaged as well */
-	if (raw)
-		return false;
-	if (next.vd == 0 && (next.page != 0 || next.cell != 0))
-		next.vd = c->vd;
-	for (i = 0; i < n; i++) {
-		if (!cell_run(ck, s, x, i, n, &next, &blk, &cnt))
-			continue;
-		*any = true;
-		for (b = blk; b - blk < cnt; b++) {
-			if (bit_get(s->twice, b) || bit_get(s->rsv, b) ||
-			    !bit_get(s->sbm, b))
-				return false;
-		}
-		for (k = 0; k < ck->nraw; k++) {
-			if (!cell_in(&ck->raw[k].ref, c, 1) &&
-			    ck->raw[k].ref.vd == c->vd &&
-			    ck->raw[k].blk < blk + cnt &&
-			    blk < ck->raw[k].blk + ck->raw[k].cnt)
-				return false;
-		}
-	}
-	return true;
-}
-
-/* Whether a file has mcells with more extents than its first one leads to */
-static bool
-has_more(const struct ck *ck, uint32_t num, uint32_t seq)
-{
-	uint32_t i;
-
-	for (i = 0; i < ck->nxtra; i++) {
-		if (ck->xtra[i].num == num && ck->xtra[i].seq == seq)
-			return true;
-	}
 	return false;
 }
 
@@ -4728,7 +4801,7 @@ check_file(struct ck *ck, uint32_t num)
 	advfs_tag_record_t rec;
 	advfs_props_t props;
 	advfs_file_t f;
-	uint32_t i, n;
+	uint32_t i, n, cnt;
 	bool fixed, whole, told;
 	int rc;
 
@@ -4879,9 +4952,14 @@ check_file(struct ck *ck, uint32_t num)
 			    f.map.why);
 			ck->res->fatal = true;
 		} else if (map_bad_count(&f, &n)) {
-			(void)prob(ck, NOFIX, "tag %u: the record with its "
-			    "extent map has %u extents, but there is only room "
-			    "for %u", num, n, ADVFS_BMT_XTNTS);
+			cnt = map_count(ck, &f);
+			/* The next round reads the map */
+			if (prob(ck, cnt > 0 ? RISK : NOFIX,
+			    "tag %u: the record with its extent map has %u "
+			    "extents, but there is only room for %u", num, n,
+			    ADVFS_BMT_XTNTS))
+				done(ck, map_count_write(ck, &f, cnt),
+				    "writing the extent map");
 		} else if (map_goes_on(ck, num, t->seq)) {
 			(void)prob(ck, NOFIX, "tag %u %s, but other mcells "
 			    "have more of its map", num, f.map.why);

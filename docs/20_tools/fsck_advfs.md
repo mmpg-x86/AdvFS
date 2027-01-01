@@ -732,8 +732,25 @@ status is 4, and the file is kept:
 - `tag <n> has no valid extent record, but other mcells have more of its map`:
   other mcells of the file still have blocks of it.
 - `tag <n>: the record with its extent map has <k> extents, but there is only
-  room for 2`: only the number of extents is impossible.  The right one is not
-  known, as the entries behind it can be old ones.
+  room for 2`, if the entries can be old ones.
+
+The second message has a repair if only one number can be right.  `-y` writes it
+then, and `-p` repairs nothing and exits with 4:
+
+- 1, if the first entry has no blocks.  This needs a file without other mcells
+  of its map.
+- 2, if the first entry leads to blocks, all blocks of both are marked as used,
+  and nothing else has them.  Without other mcells the second entry is the end
+  of the map, so it has no blocks.  If another mcell goes on with the map, the
+  second entry has to lead to blocks, and its page has to come before the first
+  one of that mcell.  And if the block behind those of the first entry is marked
+  as used without an owner, the second entry can be an old one.
+
+If there are other mcells of the map, but the first one does not lead to them,
+no number is right for sure.
+
+If the first entry is not for page 0, more than the number is damaged.  Then the
+file is treated as one without a valid extent record.
 
 With several volumes the first mcell of a file can have no extents, and only
 lead to the next one.  A damaged header of such a record is repaired like the
