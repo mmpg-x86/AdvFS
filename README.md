@@ -35,12 +35,38 @@ them build on a single, validated description of the on-disk format.
   5, the project's own, is paused as a backup option. A NetBSD kernel module
   in [`advfs-bsd/module/`](advfs-bsd/module/), built on the same shared format
   code, stays a goal and is planned after Linux is ready for upstream.
-  Development is paused for now. See the
+  See the
   [roadmap](docs/40_design/linux_production_roadmap.md), the
   [requirements for the format versions](docs/40_design/format_requirements.md),
   the notes on [Tru64 volumes](docs/40_design/tru64_layout.md) and on
   [format version 5](docs/40_design/format_v5.md), and the
   [test results](docs/50_validation/results.md).
+
+## Format versions
+
+Versions 1 to 4 are the layouts that Tru64 UNIX wrote. Version 5 is this
+project's own. The table shows what is on `main`.
+
+| Version | Used by | Linux module | Userspace tools | mkfs |
+|---|---|---|---|---|
+| 1 | Field test only | Read-only, mount option `experimental`. A guess: read like version 2, no real volume to check it | Not supported | No |
+| 2 | AdvFS V1.0 and V2.0 | Read-only | Read, check and copy files out | No |
+| 3 | AdvFS V3.0 (new layout of the fragment file) | Read-only | Read, check and copy files out | No |
+| 4 | AdvFS V5.0, Tru64 UNIX 5 (larger quotas, RBMT, indexed directories) | Read. Writing is partial and for tests only, behind the mount option `tru64_write` | Read, check and copy files out | `mkfs_advfs -T` |
+| 5 | The project's own: 4, 16 or 64 KiB blocks, B+trees, checksums, 64-bit numbers | Refused | Refused | No |
+
+- No tool repairs a volume made by Tru64 UNIX. All real Tru64 volumes tried
+  so far are refused for writing.
+- **Without `-T`, `mkfs_advfs` does not make the Tru64 layout.** It makes a
+  layout of the project's own that also carries version number 4. The module
+  and the tools write and repair it. It is to be retired once xfstests run on
+  the Tru64 layout.
+- Version 5 is a backup option, paused as a plan for `main`. Its code is on
+  the `kernel/v5-*` branches, and the format can still change.
+
+Details: [requirements for the format versions](docs/40_design/format_requirements.md),
+[Tru64 volumes](docs/40_design/tru64_layout.md) and
+[format version 5](docs/40_design/format_v5.md).
 
 ## Repository layout
 
