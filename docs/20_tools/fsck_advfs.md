@@ -252,6 +252,8 @@ name `#<tag>` in a new `lost+found`.
 
 The tag in the first mcell of a file can be wrong.  If the next mcells of its map
 have another one that is free, and a name has that too, the file gets this one.
+If the mcells disagree, and some can be of another file, a name makes no
+difference.
 
 The mcell can also be a copy of that of file `<m>`, which has overwritten it.
 Then file `<n>` is lost.  `-y` frees its tag, with `tag <n> has no valid mcell`,
@@ -908,11 +910,12 @@ then: later writes can, and so can `-y` itself if it needs new blocks, for
 example for `lost+found`.
 
 The exception: a file got its tag back from its later mcells in this run, and
-the domain has blocks without an owner and one of the three cases.  Then `-y`
-writes nothing at all, not even the replayed journal, and exits with 4, also
-with `--drop-parts`.  Without the repair of the tag, such a volume would end
-with an error and nothing would be freed.  With it, `-y` could free the right
-blocks of a file.  After the messages above it prints:
+the domain has blocks without an owner.  Then `-y` writes nothing at all, not
+even the replayed journal, and exits with 4, also with `--drop-parts`.  This is
+so even if none of the three cases is there: with a wrong page number or a wrong
+reference, the map of the file can be cut, and `-y` would free the rest of the
+file.  Without the repair of the tag, such a volume ends with an error and keeps
+these blocks.  After the messages it prints:
 
 ```
 File <n> got its tag back, but a file can have wrong blocks, and what nothing uses can be the right ones.  So all of this is undone.
@@ -922,8 +925,8 @@ NOT CLEAN: this damage cannot be repaired.  Nothing was written, not even the jo
 If the blocks were marked as used in an earlier round, no file is named.  Then
 only `blocks <a>-<b> are in use, but marked free` above it has their numbers.
 
-Copy the files out [with `-S`](#copying-files-out).  Look at the named pages in
-the copies, and at the blocks without an owner with
+Copy the files out [with `-S`](#copying-files-out).  Look at the named pages, if
+any, in the copies, and at the blocks without an owner with
 `advfsdb <volume> block <b>`.  Then make a new volume.
 
 Without blocks that have no owner, or without one of the three cases, `-p`
