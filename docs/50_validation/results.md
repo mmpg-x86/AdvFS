@@ -490,6 +490,71 @@ do for the Tru64 layout; the others AdvFS does not have at all.
 
 The longer group auto is not finished, so it has no result yet.
 
+### xfstests on the Tru64 layout, 2027-01-01
+
+The first run of the whole xfstests group auto (801 tests) with
+`scripts/qemu-xfstests.sh -T`, on a Linux 6.18.44 debug kernel (KASAN,
+lockdep), with test and scratch volumes of 1 GB. The code is commit
+`d29c9cea`. It has branches that are not all on main (deleting and renaming,
+shutdown, direct I/O, preallocation, attributes, swap files).
+
+| Pass | Not run | Not passing |
+|---|---|---|
+| 360 | 436 | 5 |
+
+The 5 that did not pass:
+
+| Test | Cause | Now |
+|---|---|---|
+| 417 | A read-only mount could not be made writable with a remount | Passes with branch `kernel/tru64-remount-rw` |
+| 074 | Only slow: the limit was 1800 s | Passes in 4013 s |
+| 757 | Only slow: the replay of the log with many discards under the debug kernel | Passes in 4456 s, with `SOAK_DURATION=3600` and 12 GB |
+| 805 | A mistake of Linux 6.18's block layer | Fixed in mainline by `fe967191e585` |
+| 225 | A mistake of the test | Known failure |
+
+Tests which need more space ran again on large volumes. 048, 213, 256, 273,
+312, 320, 460 and 590 pass. 103, 274 and 275 first failed because
+[`check.py`](../../tests/tru64-image/check.py) used too much memory in the
+guest, and pass with the new `check.py`. 620 needs 17 TB, and Tru64 volumes
+end at 2 TB. 038 was not run. In a later run with 40 GB, 694 and 701 pass, and
+781 and 793 need a zoned device. 747 fails: it deletes files at random, and
+`quota.group` is one of them, which cannot be deleted. It is a known failure.
+
+31 quota tests were not run since the guest had no kernel config file. With it
+13 are still not run and 18 fail: 082, 219,
+230, 231, 232, 233, 234, 235, 280, 380, 381, 382, 566, 587, 600, 601, 681 and
+682. All 18 fail since quota limits are not enforced on Tru64 volumes yet.
+They, 225 and 805 are in the list of known failures,
+`tests/xfstests-known-tru64.txt`, so a new
+failure stands out.
+
+Why the 436 tests did not run in the first run:
+
+| Needs | Tests | What it means for us |
+|---|---|---|
+| Reflink or dedupe | 197 | Not planned or not possible in the version 4 format |
+| Encryption | 28 | The same |
+| exchangerange and related calls | 20 | The same |
+| fsverity | 13 | The same |
+| Atomic writes | 10 | The same |
+| A mark for unwritten space (009, 092, 094, 677, 679, 796, 797, 801) | 8 | The same |
+| DAX (413, 462, 470, 605, 606, 607, 608) | 7 | The same |
+| External log (487, 766) | 2 | The same |
+| fsmap (365, 746) | 2 | The same |
+| Casefold (556, 783) | 2 | The same |
+| ACLs, `trusted.*` and `security.*` attributes | 22 | Decided to stay unsupported for now |
+| `chattr` flags | 12 | Missing in the module, next |
+| NFS export (426, 467, 477, 756, 777) | 5 | Missing in the module, next |
+| FITRIM (251, 260, 288, 500, 537) | 5 | Written, branch not merged |
+| `O_TMPFILE` (004, 389, 509, 531) | 4 | Written, branch not merged |
+| `RENAME_WHITEOUT` (078, 585, 626, 700) | 4 | Written, branch not merged |
+| Collapse or insert range | 22 | Refused on purpose |
+| The guest's kernel config file | 31 | Test setup; see the quota tests above |
+| A larger volume | 17 | Test setup; see the large volumes above |
+| A kernel option or guest setting (570, 616, 617, 678, 703, 804) | 6 | Test setup |
+| A test program that was not built (010, 772) | 2 | Test setup |
+| Other single features, for example defragmenting or `fcntl` delegations | 17 | Not sorted into the classes above |
+
 ### Volumes made by the module and an independent reader, 2026-12-30
 
 Code of main at `eda5c8c8`. The volumes are in the Tru64 version 4 layout,
