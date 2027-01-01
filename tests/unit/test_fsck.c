@@ -6041,6 +6041,91 @@ test_two_lost(void)
 }
 
 /*
+ * A file with a name lost its tag and its first mcell, and the map of another
+ * one leads to the rest.  That one must not take the parts one by one, as
+ * nobody could tell then that they are of the lost file.  With intact, nothing
+ * is lost, but two parts of the other one have a tag that no file has.
+ */
+static void
+test_part_lost(bool intact)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "long", "lost" };
+	static const uint32_t tags[] = { 10, 13 };
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_mcell_id_t chain;
+	advfs_dom_t dom;
+	uint32_t i;
+	int rc;
+
+	printf("== %s\n", intact ? "two parts with the tag of no file" :
+	    "the parts of a lost file in the map of another one");
+	CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_file(&dom, 1, 13, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "lost\n",
+	    true);
+	rc |= add_names(&dom, names, tags, intact ? 1 : 2);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+	rc |= make_long(&dom, 0, 10, pages);
+	if (intact) {
+		memset(&rec, 0, sizeof(rec));
+		rc |= advfs_tag_write(&dom, 13, &rec);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		memset(&pg.bsMCA[1], 0, sizeof(pg.bsMCA[1]));
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	}
+	/* No block without an owner tells that something is lost */
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 13U, 1, false);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	if (intact) {
+		CHECK(fsck("-y d.img") <= 1);
+		CHECK(fsck("-S q0 d.img") == 0);
+	}
+
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	chain = xr->chainMCId;
+	CHECK(chain.page == pages[0]);
+	if (!intact) {
+		memset(&pg.bsMCA[1], 0, sizeof(pg.bsMCA[1]));
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		memset(&rec, 0, sizeof(rec));
+		rc |= advfs_tag_write(&dom, 13, &rec);
+		rc |= advfs_tag_relink(&dom, true);
+	}
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	for (i = 0; i < (intact ? 2U : LONG_CELLS); i++)
+		pg.bsMCA[chain.cell + i].tag.num = ADVFS_W32(intact ? 30 : 13);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	if (intact) {
+		CHECK(fsck("-y d.img") == 1);
+		CHECK(fsck("--strict d.img") == 0);
+		CHECK(fsck("-S q1 d.img") == 0);
+		CHECK(sh("cmp q0/long q1/long") == 0);
+		return;
+	}
+	CHECK(fsck("-y d.img") == 4);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0], &pg) ==
+	    ADVFS_E_OK);
+	for (i = 0; i < LONG_CELLS; i++)
+		CHECK(ADVFS_R32(pg.bsMCA[chain.cell + i].tag.num) == 13);
+	advfs_dom_close(&dom);
+}
+
+/*
  * Of file 3 only the second mcell is left.  Its name is in the second page of a
  * directory whose first page is damaged.  So the part has to be kept, and the
  * file 20, which has no name, comes to lost+found all the same.
@@ -7195,6 +7280,8 @@ main(void)
 	test_part_tags();
 	test_lost_empty();
 	test_two_lost();
+	test_part_lost(false);
+	test_part_lost(true);
 	test_part_dir(0);
 	test_part_dir(1);
 	test_part_dir(2);

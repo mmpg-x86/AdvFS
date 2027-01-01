@@ -99,6 +99,9 @@ struct tagst {
 	uint8_t		 ntwin;		/* mcells that could be home, up to 3 */
 	advfs_cell_ref_t twin[2];	/* the first two, if there are more */
 	bool		 home_named;	/* a directory has it */
+	bool		 any_name;	/* or a name of any file with this tag, */
+	bool		 more_names;	/* and not all have the same sequence */
+	uint16_t	 name_seq;	/* number, which is this one */
 	bool		 dark;		/* can have names that are not known */
 	bool		 named;		/* see find_named() */
 	bool		 lost;		/* in use, but leads to no file */
@@ -2789,11 +2792,17 @@ static int
 home_name(const advfs_dirent_t *de, void *arg)
 {
 	struct ck *ck = arg;
+	struct tagst *t;
 
-	if (de->tag.num < ck->ntags &&
-	    de->tag.seq == ck->tag[de->tag.num].home_seq &&
-	    strcmp(de->name, ".") != 0 && strcmp(de->name, "..") != 0)
-		ck->tag[de->tag.num].home_named = true;
+	if (de->tag.num >= ck->ntags || strcmp(de->name, ".") == 0 ||
+	    strcmp(de->name, "..") == 0)
+		return 0;
+	t = &ck->tag[de->tag.num];
+	if (de->tag.seq == t->home_seq)
+		t->home_named = true;
+	t->more_names |= t->any_name && de->tag.seq != t->name_seq;
+	t->any_name = true;
+	t->name_seq = (uint16_t)de->tag.seq;
 	return 0;
 }
 
@@ -2893,6 +2902,17 @@ has_home_name(struct ck *ck, uint32_t num)
 	    ck->names_tries < MAX_TRIES)
 		find_home_names(ck, true);
 	return t->home_named;
+}
+
+/* Whether a file with this tag can have a name.  It has no first mcell. */
+static bool
+lost_named(struct ck *ck, uint32_t num, uint32_t seq)
+{
+	const struct tagst *t = &ck->tag[num];
+
+	(void)has_home_name(ck, num);
+	return ck->names_lost || t->more_names ||
+	    (t->any_name && t->name_seq == (uint16_t)seq);
 }
 
 /* Make the tag lead to the first mcell of its file */
@@ -3306,7 +3326,10 @@ cell_needed(struct ck *ck, uint32_t num, const advfs_cell_ref_t *c)
 {
 	enum need need = NEED_NOT;
 	bool hole, moved = false;
+	const struct xtra *x;
+	advfs_bmt_page_t pg;
 	advfs_file_t f;
+	uint32_t i, seq;
 	int rc;
 
 	if (num >= ck->ntags)
@@ -3316,8 +3339,24 @@ cell_needed(struct ck *ck, uint32_t num, const advfs_cell_ref_t *c)
 		rc = advfs_file_open_cell(ck->dom, &ck->tag[num].home, &f);
 	if (rc == ADVFS_E_NOMEM)
 		ck->nomem = true;
+	if (rc == ADVFS_E_NOENT) {
+		/* A file that lost its tag and first mcell can still have a
+		 * name.  Then this is a part of it, like the others. */
+		if (cell_read(ck, c, &pg) != ADVFS_E_OK)
+			return NEED_UNKNOWN;
+		seq = ADVFS_R32(pg.bsMCA[c->cell].tag.seq);
+		for (i = chain_first(ck, num); i < ck->nxtra &&
+		    ck->xtra[i].num == num; i++) {
+			x = &ck->xtra[i];
+			if (x->seq == seq && !cell_in(&x->ref, c, 1) &&
+			    !cell_claimed(ck, &x->ref) &&
+			    lost_named(ck, num, seq))
+				return NEED_MAYBE;
+		}
+		return NEED_NOT;
+	}
 	if (rc != ADVFS_E_OK)
-		return rc == ADVFS_E_NOENT ? NEED_NOT : NEED_UNKNOWN;
+		return NEED_UNKNOWN;
 	if (cell_in(c, f.map.cell, f.map.ncell))
 		need = NEED_HAS;
 	else if (f.map.err != ADVFS_MAP_OK || f.map.npages < file_end(&f) ||
