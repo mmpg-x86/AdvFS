@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Why tests of xfstests do not run on AdvFS: what it is | pattern of the reason that the
+# test gives. A reason that is not in here is reported as something to look at.
+#   advfs   AdvFS does not have it
+#   setup   the guest does not have it, but AdvFS could not use it either, so nothing is lost
+#   size    runs with the volumes of 16 GB, see BIG in common.sh
+#   disk    wants another kind of disk
+advfs | ^Reflink not supported
+advfs | ^Dedupe not supported
+advfs | ^No encryption support
+advfs | inlinecrypt
+advfs | exchangerange|swapext|startupdate
+advfs | has no project ids
+advfs | no mark for unwritten space
+advfs | atomic writes not supported by this filesystem
+advfs | with dax|-o dax
+advfs | inode creation time not supported
+advfs | casefold
+advfs | fwzero
+advfs | chattr
+advfs | delayed allocation
+advfs | swap file allocation unit size must match page size
+advfs | file block size must match page size
+advfs | file alloc unit [0-9]+ larger than op length
+advfs | does not support huge file size
+advfs | not supported in _scratch_mkfs_blocksized
+advfs | can't mkfs .* with geometry
+advfs | duplicate fsid
+advfs | cross-device copy_file_range
+advfs | maximum label length
+advfs | SCRATCH_LOGDEV
+advfs | cannot mkfs zoned filesystem
+setup | fsverity utility required
+setup | duperemove utility required
+setup | pwrite doesn't support -A
+size | [Ss]cratch device( size)? too small
+size | Test device is too small
+size | requires at least [0-9]+GB free
+disk | write atomic not supported by this block device
+disk | requires a zoned block device
+# Until tests/xfstests-setup is in main. Remove them then, as these tests run with it.
+setup | does not define maximum ACL count
+setup | userspace hibernation to swap is enabled
+setup | Require selinux to be enabled
+# Only version 5
+advfs | FIBMAP|fibmap
+disk | scsi_debug

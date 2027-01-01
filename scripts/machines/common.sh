@@ -19,7 +19,7 @@ MAIN_REF=origin/main
 # Of tests/vm: those that take hours, or that need something
 NOT_OWN='/(tools-vs-kernel|tru64-(images|write|failed-data|damage|space|crash|log-end|names.*|attrs.*|frags.*|fuse|make-volumes)|posix-.*|bench|speed|v5-long|v5-large|large-volume|v5-damage|kunit|machine-.*|db-.*)\.sh$'
 # Tests that do not run on disks of 1 GB
-BIG=(generic/{038,048,213,256,273,274,275,312,320,460,590,620,694,701,747,801})
+BIG=(generic/{038,048,213,256,273,274,275,312,320,460,590,620,694,701,747,781,793,801})
 # These do not end in 3 hours on version 4 with KASAN. They need minutes with this kernel
 SLOW=(generic/558 generic/757) FAST=mainline-advfs-gcc-fast
 V5_REF=origin/m/v5-features
@@ -211,6 +211,9 @@ triage() {
 			[ ! -f "$d/console.log" ] || echo "$t: mounts of version 5:" \
 			    "$(grep -acE 'version 5, [0-9]+ volumes' "$d/console.log"), of version 4:" \
 			    "$(grep -ac 'mounted (ODS v4' "$d/console.log")" >> "$1/tally.txt"
+			# Why a test did not run
+			[ "$res" != notrun ] || echo "$t|$(grep -ahoE '\[not run\].*' "$d/check.log" |
+			    head -n 1 | sed 's/^\[not run\] *//')" >> "$1/notrun.txt"
 			rm -r -f "${d:?}"
 			continue
 		else
@@ -223,6 +226,14 @@ triage() {
 		n=$((n + 1))
 		bug "$name" "$line" "$d" "$3 $t" >&2
 	done < "$1/summary.txt"
+	# Each reason has to be one that somebody has looked at
+	if [ -f "$1/notrun.txt" ] && line=$(cut -d'|' -f2- "$1/notrun.txt" |
+	    grep -vEf <(sed -n 's/^[a-z]* *| *//p' "$HARNESS/scripts/machines/notrun-reasons.txt") | sort -u) &&
+	    [ -n "$line" ]; then
+		n=$((n + 1))
+		bug "notrun-$2" "tests on $2 do not run for a new reason: $(head -n 1 <<< "$line")" \
+		    "$1/notrun.txt" "$3" >&2
+	fi
 	echo "$n"
 }
 
