@@ -236,8 +236,8 @@ mcell, then the other one is the file.
 | `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too in the case below. |
 | `tag <n> does not lead to its file, which has a name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too. |
 | `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file tag `<n>` again if nothing else uses it and no other mcell starts a file with it, and a new tag otherwise. |
-| `volume <v>: mcell <p>.<c> has a file with tag <n>, but later mcells and a name have tag <m>` | Gives the file tag `<m>`, and so its name.  In [one case](#blocks-marked-free-and-blocks-that-nothing-uses) `-y` then writes nothing at all. |
-| `volume <v>: mcell <p>.<c> has a file with tag <n>, but later mcells and a name have tag <m>, and some of its mcells can be of another file` | Nothing, and no block is freed in this run.  It lists where the pages of the file are. |
+| `volume <v>: mcell <p>.<c> has a file with tag <n>, but later mcells and a name have tag <m>` | Gives the file tag `<m>`, and so its name.  In some cases `-y` then writes nothing at all, see below and [here](#blocks-marked-free-and-blocks-that-nothing-uses). |
+| `volume <v>: mcell <p>.<c> has a file with tag <n>, but later mcells and a name have tag <m>, and some of its mcells can be of another file` | Nothing is written at all, and the exit status is 4.  It lists where the pages of the file are. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`.  For an empty file see below. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>, and it is not known which file it belongs to` | Nothing.  See below. |
 | `volume <v>: mcell <p>.<c> has a part of file <n>, which has a name, but its tag and its first mcell are lost` | Keeps these mcells and their blocks.  See [A file without its start](#a-file-without-its-start). |
@@ -254,6 +254,21 @@ The tag in the first mcell of a file can be wrong.  If the next mcells of its ma
 have another one that is free, and a name has that too, the file gets this one.
 If the mcells disagree, and some can be of another file, a name makes no
 difference.
+
+`-y` writes nothing at all, not even the replayed journal, and exits with 4, if:
+
+- a file got its tag back, and a later step would free an mcell or a block that
+  its map led to before.  The message is `volume <v>: mcell <p>.<c> was of a
+  file that got its tag back, and would be freed`, or the same with `block <b>`.
+- it cannot give back a file that nothing leads to, for example because nobody
+  can tell which of two lost files has some mcells,
+- a file got a tag again, and an error is left that is not about
+  [a file without its start](#a-file-without-its-start).  The message is
+  `A file got a tag again, but not everything can be repaired.  So all of this
+  is undone.`
+
+Save the files with `-S` then.  If the only errors left are files without their
+start, the other repairs are written, and the exit status is 4.
 
 The mcell can also be a copy of that of file `<m>`, which has overwritten it.
 Then file `<n>` is lost.  `-y` frees its tag, with `tag <n> has no valid mcell`,
@@ -1020,6 +1035,8 @@ Nothing is written, not even the replayed journal, if:
 - a loop device has taken the image since it was opened,
 - the repairs do not come to an end,
 - `-y` has no space for a copy of shared blocks,
+- `-y` cannot safely give files their tags back, see
+  [A file that nothing leads to](#a-file-that-nothing-leads-to),
 - a file needs the smaller size of a volume, and after the other repairs
   something in use would be behind the size that the next run uses, or there
   would be no smaller size in front of the first block that the file shares,

@@ -316,11 +316,12 @@ the wrong next mcell, of another file or of the same one.  `parts` damages one
 or two files with at least 3 mcells: mostly the tag slot and the tag in the
 first mcell, and then 1 to 3 other things, such as the tag, page numbers or
 next mcell of an mcell, or the size.  `number` takes a file with at least 3
-mcells and gives the first of them all the same wrong tag number, mostly that of
-another file, but not all the same sequence number.  Mostly the file's own tag
-slot is damaged too.  `word` changes only
-one word of 4 bytes: mostly in an mcell that is in use, else in the first page
-of a directory.
+mcells and gives the first of them all the same wrong tag number, mostly that
+of another file, but not all the same sequence number.  Mostly the file's own
+tag slot is damaged too.  In some volumes one of these mcells in the middle
+also has no extents, or begins with the last page of the one in front of
+it.  `word` changes only one word of 4 bytes: mostly in an mcell that is in
+use, else in the first page of a directory.
 
 For `dir`, `any`, `tags` and `word` the volumes are 60 small new ones, to which
 `damage build` adds files and directories, and volumes of
