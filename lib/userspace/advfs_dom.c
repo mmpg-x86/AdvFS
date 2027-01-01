@@ -1423,6 +1423,20 @@ sbm_there(advfs_volume_t *v, const advfs_bmt_page_t *rbmt, uint32_t blk)
 	return true;
 }
 
+uint32_t
+advfs_sbm_place(uint32_t vd, uint32_t pgs)
+{
+	/* RBMT, BMT, boot blocks, tag directory and root directory */
+	const uint32_t first = MSFS_RESERVED_BLKS + 16U + 320U + 32U + 16U +
+	    16U;
+	uint32_t blk;
+
+	if (vd != 1)
+		return MSFS_RESERVED_BLKS + 1U;	/* behind the RBMT */
+	blk = ((pgs / 100U) * 40U + 15U) & ~15U;	/* at 40 percent */
+	return blk < first ? first : blk;
+}
+
 bool
 advfs_vol_sbm_doubt(advfs_volume_t *v)
 {
@@ -1792,6 +1806,8 @@ vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
 	if (first != NULL && v->vd != 1 && v->vd <= ADVFS_MAX_VDI)
 		s[2].cnt = member_size(first, v->vd - 1U, v->vd);
 	s[2].sure = true;
+	for (i = 0; i < 3U; i++)
+		v->told[i] = s[i].cnt;
 	sbm = sbm_pages(pg);
 	v->vd_blk_cnt = size_choose(v, s, 3, sbm, 0);
 	for (i = 0, sure = 0; i < 3U; i++)

@@ -2243,6 +2243,37 @@ static const char *const rsv_name[ADVFS_NRSV] = {
 	"RBMT", "storage bitmap", "tag directory", "log", "BMT", "misc"
 };
 
+/*
+ * Whether the storage bitmap has the place and the length that it was made with.
+ * What is in the blocks never tells that it is the bitmap: a file can have a
+ * copy of one.  At a wrong place, each repair could write to the blocks of a
+ * file, and use them for another one.
+ */
+static bool
+check_sbm_place(struct ck *ck, const advfs_volume_t *v)
+{
+	const advfs_map_t *m = &v->rsv[ADVFS_RSV_SBM];
+	const uint32_t size[] = { v->pgs, v->vd_blk_cnt, v->told[0],
+	    v->told[1], v->told[2] };
+	uint32_t i, blk, len;
+
+	/* If it is not known which size is right, any of them will do */
+	for (i = 0; i < sizeof(size) / sizeof(size[0]); i++) {
+		if (size[i] <= MSFS_RESERVED_BLKS)
+			continue;
+		if (m->nrun == 1 && m->npages == (size[i] - 1U) /
+		    ADVFS_SBM_BITS + 1U && m->run[0].vd == v->vd &&
+		    m->run[0].blk == advfs_sbm_place(v->vd, size[i]))
+			return true;
+	}
+	blk = advfs_sbm_place(v->vd, v->pgs);
+	len = (v->pgs - 1U) / ADVFS_SBM_BITS + 1U;
+	(void)prob(ck, NOFIX, "volume %u: the storage bitmap has %u pages and "
+	    "starts at block %u, but on a volume of this size it has %u and "
+	    "starts at block %u", v->vd, m->npages, m->run[0].blk, len, blk);
+	return false;
+}
+
 /* False if the domain cannot be checked any further */
 static bool
 check_reserved(struct ck *ck)
@@ -2336,6 +2367,9 @@ check_reserved(struct ck *ck)
 			    "storage bitmap is too short", v->vd);
 			ok = false;
 		}
+		/* -S does not write, and does without the bitmap */
+		if (ok && ck->opt->left_out == NULL && !check_sbm_place(ck, v))
+			ok = false;
 		if (v->vd == 1 && ck->dom->td_pages == 0) {
 			(void)prob(ck, NOFIX, "the tag directory cannot be "
 			    "read");
