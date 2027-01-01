@@ -142,6 +142,8 @@ struct cut {
 	uint32_t	 doubt;		/* pages in front of these that can be
 					 * wrong */
 	bool		 no_size;	/* nor is it known how large it was */
+	advfs_cell_ref_t next;		/* the mcell of another file where the
+					 * map went on */
 };
 
 /* A repair that did not work, known by the text of its message */
@@ -503,7 +505,8 @@ static void
 cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_file_t *f)
 {
 	const advfs_map_t *map = &f->map;
-	struct cut c = { num, seq, 0, 0, 0, f->has_attr && f->attr.size < 0 };
+	struct cut c = { num, seq, 0, 0, 0, f->has_attr && f->attr.size < 0,
+	    { 0, 0, 0 } };
 	const advfs_run_t *x;
 	uint32_t i, k, tail = map->nrun;
 
@@ -3760,18 +3763,19 @@ raw_add(struct ck *ck, const advfs_cell_ref_t *c, uint32_t blk, uint32_t cnt)
 	return true;
 }
 
-/* The blocks of extent i of the n in an mcell.  False if it has none. */
+/* The blocks of extent i of the n in an mcell.  False if it has none.  Not
+ * sure: nothing tells its end, or only the mcell of another file than tag. */
 static bool
 cell_run_end(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
-    uint32_t i, uint32_t n, const advfs_cell_ref_t *next, uint32_t *blk,
-    uint32_t *cnt, bool *sure)
+    uint32_t i, uint32_t n, const advfs_cell_ref_t *next,
+    const advfs_tag_t *tag, uint32_t *blk, uint32_t *cnt, bool *sure)
 {
 	const uint32_t page = ADVFS_R32(x[i].bfPage);
 	const advfs_extent_t *y;
 	advfs_cell_ref_t last;
 	advfs_bmt_page_t pg;
 	uint32_t end = page;
-	bool raw;
+	bool raw, other = false;
 
 	*blk = ADVFS_R32(x[i].vdBlk);
 	if (*blk == ADVFS_XTNT_TERM || *blk == ADVFS_PERM_HOLE_START ||
@@ -3781,10 +3785,13 @@ cell_run_end(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
 		end = ADVFS_R32(x[i + 1U].bfPage);
 	else if (next->vd != 0 && next->cell < ADVFS_BSPG_CELLS &&
 	    cell_read(ck, next, &pg) == ADVFS_E_OK &&
-	    cell_extents(&pg.bsMCA[next->cell], &y, &last, &raw) > 0)
+	    cell_extents(&pg.bsMCA[next->cell], &y, &last, &raw) > 0) {
 		end = ADVFS_R32(y[0].bfPage);
-	*sure = end > page;
-	*cnt = *sure ? end - page : 1U;
+		other = tag != NULL && memcmp(&pg.bsMCA[next->cell].tag, tag,
+		    sizeof(*tag)) != 0;
+	}
+	*sure = end > page && !other;
+	*cnt = end > page && !other ? end - page : 1U;
 	if (*cnt > s->pgs - *blk)
 		*cnt = s->pgs - *blk;
 	return true;
@@ -3797,7 +3804,7 @@ cell_run(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
 {
 	bool sure;
 
-	return cell_run_end(ck, s, x, i, n, next, blk, cnt, &sure);
+	return cell_run_end(ck, s, x, i, n, next, NULL, blk, cnt, &sure);
 }
 
 /* Note the blocks of an mcell.  False if there is no end of them: mcells with
@@ -4380,6 +4387,25 @@ cell_tag_fix(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 	return rc == ADVFS_E_OK;
 }
 
+/* The mcell behind the last one that a map has */
+static void
+cut_next(struct ck *ck, const advfs_file_t *f, advfs_cell_ref_t *next)
+{
+	const advfs_cell_ref_t *at;
+	const advfs_extent_t *x;
+	advfs_bmt_page_t pg;
+	bool raw;
+
+	if (f->map.ncell == 0)
+		return;
+	at = &f->map.cell[f->map.ncell - 1U];
+	if (cell_read(ck, at, &pg) != ADVFS_E_OK)
+		return;
+	(void)cell_extents(&pg.bsMCA[at->cell], &x, next, &raw);
+	if (next->vd == 0)
+		next->vd = at->vd;
+}
+
 static void
 check_file(struct ck *ck, uint32_t num)
 {
@@ -4554,6 +4580,8 @@ check_file(struct ck *ck, uint32_t num)
 		    f.map.npages)) {
 			n = ck->ncut;
 			cuts_note(ck, num, t->seq, &f);
+			if (f.map.err == ADVFS_MAP_CHAIN && ck->ncut > n)
+				cut_next(ck, &f, &ck->cut[n].next);
 			rc = map_store(ck, &f);
 			done(ck, rc, "writing the extent map");
 			if (rc == ADVFS_E_OK)
@@ -4742,6 +4770,95 @@ stray_kept(struct ck *ck, uint32_t num)
 	return true;
 }
 
+/* The file whose map was cut in front of this mcell, or 0 */
+static uint32_t
+cut_at(const struct ck *ck, const advfs_cell_ref_t *c)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->ncut; i++) {
+		if (cell_is(&ck->cut[i].next, c))
+			return ck->cut[i].num;
+	}
+	return 0;
+}
+
+/* Whether a block is allocated, but nothing uses it */
+static bool
+blk_leaked(const struct volst *s, uint32_t b)
+{
+	return bit_get(s->sbm, b) && !bit_get(s->used, b) && b >= s->pad &&
+	    (b < s->pad_from || b >= s->pad_to);
+}
+
+/* Whether block blk + n can be of the run from blk on in the mcell at c, which
+ * map_owners() took for cnt blocks.  The first one always is. */
+static bool
+run_has(const struct ck *ck, const struct volst *s, const advfs_cell_ref_t *c,
+    uint32_t blk, uint32_t cnt, uint32_t n)
+{
+	const uint32_t b = blk + n;
+	const struct raw *r;
+	uint32_t i;
+
+	if (n == 0)
+		return true;
+	if (b >= s->pgs || !blk_leaked(s, b) ||
+	    bit_get(n < cnt ? s->twice : s->own, b))
+		return false;
+	for (i = 0; i < ck->nraw; i++) {
+		r = &ck->raw[i];
+		if (r->ref.vd == s->vd && !cell_is(&r->ref, c) &&
+		    b >= r->blk && b - r->blk < r->cnt)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The next part of a run if nothing tells its end, from block *at of it on: what
+ * follows, is in use, and no file and no other mcell has.  Something else can
+ * have blocks in the middle.  Returns how many blocks it has, or 0.  Without the
+ * owners of all blocks, nothing may be freed.
+ */
+static uint32_t
+run_part(struct ck *ck, const struct volst *s, const advfs_cell_ref_t *c,
+    uint32_t blk, uint32_t cnt, uint32_t *at)
+{
+	uint32_t n;
+
+	if (s->sbm == NULL || !map_owners(ck)) {
+		ck->incomplete = true;
+		return *at == 0 ? 1U : 0;
+	}
+	while (*at < cnt && !run_has(ck, s, c, blk, cnt, *at))
+		++*at;
+	for (n = 0; run_has(ck, s, c, blk, cnt, *at + n); n++)
+		;
+	return n;
+}
+
+/* Say where some pages of a file are that has lost its start */
+static void
+stray_show(struct ck *ck, const struct stray *x, uint32_t page, uint32_t blk,
+    uint32_t cnt, const char *note, bool shared, uint32_t *shown)
+{
+	const uint32_t was = cut_at(ck, &x->ref);
+
+	if (shown == NULL || ((*shown)++ >= MAX_MSGS && !ck->opt->verbose))
+		return;
+	fprintf(ck->opt->out, "        file %u: pages %u-%u are in blocks "
+	    "%u-%u of volume %u%s%s", x->num, page, page + cnt - 1U, blk,
+	    blk + cnt - 1U, x->ref.vd, note, shared ?
+	    ", and some of these blocks can be of something else, too" : "");
+	if (was != 0)
+		fprintf(ck->opt->out, ", or they are of file %u, whose map "
+		    "went on there", was);
+	fputc('\n', ck->opt->out);
+	if (*shown == MAX_MSGS && !ck->opt->verbose)
+		fprintf(ck->opt->out, "        (use -v for more)\n");
+}
+
 /* Claim an mcell and its blocks, so that they stay, and everything else can be
  * repaired */
 static void
@@ -4751,8 +4868,8 @@ stray_keep(struct ck *ck, struct stray *x, uint32_t *shown)
 	const advfs_extent_t *xt;
 	advfs_cell_ref_t next;
 	advfs_bmt_page_t pg;
-	uint32_t i, b, n, blk, cnt;
-	bool raw, sure;
+	uint32_t i, b, n, blk, cnt, at, part;
+	bool raw, sure, shared;
 
 	if (cell_read(ck, &x->ref, &pg) != ADVFS_E_OK) {
 		ck->incomplete = true;
@@ -4764,27 +4881,31 @@ stray_keep(struct ck *ck, struct stray *x, uint32_t *shown)
 	if (next.vd == 0 && (next.page != 0 || next.cell != 0))
 		next.vd = x->ref.vd;
 	for (i = 0; i < n; i++) {
-		if (!cell_run_end(ck, s, xt, i, n, &next, &blk, &cnt,
-		    &sure))
+		if (!cell_run_end(ck, s, xt, i, n, &next,
+		    &pg.bsMCA[x->ref.cell].tag, &blk, &cnt, &sure))
 			continue;
-		s->nkept += cnt;
-		if (s->nkept > 4ULL * s->pgs) {
-			/* Random numbers, see cell_owns() */
-			ck->incomplete = true;
-			return;
+		if (!sure)
+			(void)cell_run(ck, s, xt, i, n, &next, &blk, &cnt);
+		for (at = 0; (part = sure ? cnt - at : run_part(ck, s,
+		    &x->ref, blk, cnt, &at)) > 0; at += part) {
+			s->nkept += part;
+			if (s->nkept > 4ULL * s->pgs) {
+				/* Random numbers, see cell_owns() */
+				ck->incomplete = true;
+				return;
+			}
+			shared = false;
+			for (b = blk + at; b - blk - at < part; b++) {
+				shared |= bit_get(s->used, b) ||
+				    (s->twice != NULL && bit_get(s->twice, b));
+				bit_set(s->used, b);
+			}
+			stray_show(ck, x, ADVFS_R32(xt[i].bfPage) + at,
+			    blk + at, part, sure ? "" : at + part > 1U ?
+			    ", but it can be fewer" :
+			    ", and it is not known if more follow", shared,
+			    shown);
 		}
-		for (b = blk; b - blk < cnt; b++)
-			bit_set(s->used, b);
-		if (shown == NULL || ((*shown)++ >= MAX_MSGS &&
-		    !ck->opt->verbose))
-			continue;
-		b = ADVFS_R32(xt[i].bfPage);
-		fprintf(ck->opt->out, "        file %u: pages %u-%u are in "
-		    "blocks %u-%u of volume %u%s\n", x->num, b, b + cnt - 1U,
-		    blk, blk + cnt - 1U, x->ref.vd, sure ? "" :
-		    ", and it is not known how many follow there");
-		if (*shown == MAX_MSGS && !ck->opt->verbose)
-			fprintf(ck->opt->out, "        (use -v for more)\n");
 	}
 }
 
@@ -6394,14 +6515,6 @@ sbm_run(struct ck *ck, const struct volst *s, uint32_t from, uint32_t to,
 			ck->res->nfreed += to - from;
 		done(ck, rc, "writing the storage bitmap");
 	}
-}
-
-/* Whether a block is allocated, but nothing uses it */
-static bool
-blk_leaked(const struct volst *s, uint32_t b)
-{
-	return bit_get(s->sbm, b) && !bit_get(s->used, b) && b >= s->pad &&
-	    (b < s->pad_from || b >= s->pad_to);
 }
 
 static void

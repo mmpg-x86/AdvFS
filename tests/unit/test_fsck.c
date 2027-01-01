@@ -4588,7 +4588,7 @@ test_named_cells(bool deleted)
 	uint8_t page[ADVFS_PGSZ];
 	advfs_tag_record_t rec;
 	advfs_extent_rec_t *xr;
-	advfs_xtra_xt_t *xx;
+	advfs_xtra_xt_t *xx, *xy;
 	advfs_sbm_page_t sbm;
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
@@ -4673,19 +4673,74 @@ test_named_cells(bool deleted)
 	    "file, but") != NULL);
 	CHECK(strstr(out, "\"part\" is tag 3, which is not in use") == NULL);
 
-	/* The mcell that tells how long the extent is, is lost */
+	/* The mcell that tells how long the extent is, is lost, and there is
+	 * the one of another file now.  The next block is in use, and no file
+	 * has it.  The one behind is of file 26, whose map has a hole now and
+	 * does not lead to that mcell.  Then comes one without a file again. */
 	CHECK(sh("cp h.img h2.img") == 0);
 	CHECK(open_dom(&dom, "h2.img") == ADVFS_E_OK);
 	pg.bsMCA[6].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
 	xx->xCnt = ADVFS_W16(1);
+	pg.bsMCA[6].nextVdIndex = ADVFS_W16(1);
+	pg.bsMCA[6].nextMCId.page = PAGE;
+	pg.bsMCA[6].nextMCId.cell = 10;
+	pg.bsMCA[10] = pg.bsMCA[6];
+	pg.bsMCA[10].tag.num = ADVFS_W32(23);
+	memset(&pg.bsMCA[10].nextMCId, 0, sizeof(pg.bsMCA[10].nextMCId));
+	xy = advfs_rec_find(&pg.bsMCA[10], ADVFS_BSR_XTRA_XTNTS, sizeof(*xy),
+	    NULL);
+	CHECK(xy != NULL);
+	if (xy == NULL)
+		return;
+	xy->bsXA[0].bfPage = ADVFS_W32(9);
+	xy->bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	pg.bsMCA[9] = pg.bsMCA[6];
+	pg.bsMCA[9].tag = pg.bsMCA[7].tag;
+	memset(&pg.bsMCA[9].nextMCId, 0, sizeof(pg.bsMCA[9].nextMCId));
+	pg.bsMCA[9].nextVdIndex = 0;
+	xy = advfs_rec_find(&pg.bsMCA[9], ADVFS_BSR_XTRA_XTNTS, sizeof(*xy),
+	    NULL);
+	xr = advfs_rec_find(&pg.bsMCA[7], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xy != NULL && xr != NULL);
+	if (xy == NULL || xr == NULL)
+		return;
+	xy->xCnt = ADVFS_W16(2);
+	xy->bsXA[0].bfPage = 0;
+	xy->bsXA[0].vdBlk = ADVFS_W32(blk + 2U);
+	xy->bsXA[1].bfPage = ADVFS_W32(1);
+	xy->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	CHECK(advfs_sbm_modify(&dom, 1, blk + 1U, 3, true) == ADVFS_E_OK &&
+	    advfs_sbm_modify(&dom, 1, BLK + 26U, 1, false) == ADVFS_E_OK);
 	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 	    ADVFS_E_OK && advfs_tag_relink(&dom, true) == ADVFS_E_OK &&
 	    advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
 	CHECK(fsck("-y h2.img") == 4);
-	CHECK(strstr(out, " of volume 1, and it is not known how many follow "
-	    "there\n") != NULL);
-	xx->xCnt = ADVFS_W16(2);
+	snprintf(line, sizeof(line), "file 3: pages 5-6 are in blocks %u-%u of "
+	    "volume 1, but it can be fewer\n", blk, blk + 1U);
+	CHECK(strstr(out, line) != NULL);
+	snprintf(line, sizeof(line), "file 3: pages 8-8 are in blocks %u-%u of "
+	    "volume 1, but it can be fewer\n", blk + 3U, blk + 3U);
+	CHECK(strstr(out, line) != NULL);
+	CHECK(strstr(out, "Freed") == NULL);
+	CHECK(strstr(out, "leaves out mcell 2.9") != NULL);
+
+	/* A file has the block, too */
+	CHECK(open_dom(&dom, "h2.img") == ADVFS_E_OK);
+	CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) == ADVFS_E_OK);
+	CHECK(pg.bsMCA[9].tag.num == ADVFS_W32(26));
+	xr = advfs_rec_find(&pg.bsMCA[7], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-y h2.img") == 4);
+	CHECK(strstr(out, ", and some of these blocks can be of something "
+	    "else, too") != NULL);
 
 	for (i = 0; i < 3; i++) {
 		CHECK(fsck(i == 0 ? "-p h.img" : "-y h.img") == 4);
@@ -4764,6 +4819,87 @@ test_named_cells(bool deleted)
 	CHECK(sh("cd s_h && cat copied right wrong new; find . -name part") ==
 	    0);
 	CHECK(strcmp(out, "kept\nright\nwrong\nnew\n") == 0);
+}
+
+/*
+ * A file with further mcells, and one of them has the tag of another file:
+ *	0  the first one, which has no extents, as with several volumes, and its
+ *	   own tag was cleared.  The other mcells tell which one that was.
+ *	1  the last one, with the tag of a file that has only a name.  Then
+ *	   the pages can be of both files.
+ */
+static void
+test_part_tags(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "long", "other" };
+	static const uint32_t tags[] = { 10, 13 };
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t k;
+	int rc;
+
+	for (k = 0; k < 2; k++) {
+		printf("== parts of a file with another tag, %u\n", k);
+		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
+		    0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
+		    "", true);
+		if (k == 0)
+			rc |= add_file(&dom, 1, 13, S_IFREG | 0644U, 5,
+			    "live\n", true);
+		rc |= add_names(&dom, names, tags, 2);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+		rc |= make_long(&dom, 0, 10, pages);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		if (k == 0) {
+			xr->firstXtnt.xCnt = 0;
+			memset(xr->firstXtnt.bsXA, 0,
+			    sizeof(xr->firstXtnt.bsXA));
+			rc |= advfs_sbm_modify(&dom, 1, LONG, 1, false);
+			rc |= advfs_sbm_modify(&dom, 1, LONG + 2U, 1, false);
+		}
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		if (k == 0) {
+			CHECK(fsck("-p d.img") <= 1);
+			CHECK(fsck("-S q0 d.img") == 0);
+		}
+
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, k == 0 ? PAGE : 3,
+		    &pg);
+		pg.bsMCA[k == 0 ? 0 : 11].tag.num = ADVFS_W32(13);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, k == 0 ? PAGE : 3,
+		    &pg);
+		if (k == 0) {
+			memset(&rec, 0, sizeof(rec));
+			rc |= advfs_tag_write(&dom, 10, &rec);
+			rc |= advfs_tag_relink(&dom, true);
+		}
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		if (k == 1) {
+			CHECK(fsck("-y d.img") == 4);
+			CHECK(strstr(out, ", or they are of file 10, whose map "
+			    "went on there\n") != NULL);
+			continue;
+		}
+		CHECK(fsck("-y d.img") == 1);
+		CHECK(fsck("--strict d.img") == 0);
+		CHECK(fsck("-S q1 d.img") == 0);
+		CHECK(sh("cmp q0/long q1/long && cmp q0/other q1/other") == 0);
+	}
 }
 
 /* The name of a file in the root directory has another sequence number */
@@ -5796,6 +5932,7 @@ main(void)
 	test_older();
 	test_lost_tags();
 	test_lost_name();
+	test_part_tags();
 	test_named_cells(false);
 	test_named_cells(true);
 	test_own_tag(false);
