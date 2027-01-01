@@ -493,6 +493,37 @@ new from a write before that is not stored yet.
 
 Truncate and `fallocate` wait for direct writes that are running.
 
+## Giving free blocks back to the device
+
+The ioctl `FITRIM` discards free blocks of a writable mount. The code is
+`t64_ioctl_fitrim()` in `advfs_tru64_space.c`. It takes one free run of the
+bitmap in memory after the other.
+
+| Step | What happens | A crash after it leaves |
+|---|---|---|
+| 1 | A free run, or up to 128 MB of it, is taken in memory | The volume as it was |
+| 2 | The device discards these blocks | The same. No file has them |
+| 3 | The blocks are free in memory again | The same |
+
+- Nothing on the volume changes. A block that was freed is only discarded when
+  the record with that transaction is durable. Until then its bit is set.
+- Nobody can take the blocks of a run while they are discarded. If no other
+  block can be had, a write waits for them and does not get `ENOSPC`.
+- `statfs` counts them as free.
+- `minlen` is about the whole free run in the range. So the last part of a long
+  run is discarded even if it is shorter. A run shorter than the discard
+  granularity of the device is left out too.
+
+| Error | When |
+|---|---|
+| `EPERM` | The caller has no `CAP_SYS_ADMIN` |
+| `EINVAL` | The length is less than 8 KiB, or the start is behind the volume |
+| `EROFS` | The mount is read-only |
+| `EIO` | The volume was [shut down](#shutting-down) |
+| `EOPNOTSUPP` | The device cannot discard |
+
+A fatal signal stops it with `EINTR`. The test is `tests/vm/tru64-trim.sh`.
+
 ## Extended attributes
 
 The code is in `advfs_tru64_attr.c`. Tru64 keeps a list of properties for a
@@ -685,7 +716,9 @@ From the outside in:
 3. `map_lock` of a quota file.
 4. The transaction: the `trans` mutex of the log. An alone transaction takes
    the `io` mutex before it.
-5. `space_lock` of the volume, for the bitmap in memory.
+5. `trim_lock` of the volume. `FITRIM` holds it for each run, without the
+   locks above. Who finds no free block during a discard waits with it.
+6. `space_lock` of the volume, for the bitmap in memory.
 
 `map_sem` (the extents of a file in memory), `bmt_sem` (the extents of the
 BMT), `tags_sem` (the extents and the number of pages of the tag directories)
@@ -770,6 +803,7 @@ The test is `tests/vm/tru64-remount.sh`.
 | Striped files, files whose data Tru64 logs | Cannot be written |
 | The RBMT | Cannot grow |
 | Quota files | Cannot be mapped with mmap on a writable mount |
+| The mount option `discard` | It is accepted and does nothing. Only [`FITRIM`](#giving-free-blocks-back-to-the-device) discards blocks |
 | Directories with an index file or a `DEC_` property | Get no new files, see [above](#directories-that-get-no-new-name) |
 | The mode of a file with a `DEC_` property | Cannot be changed |
 | ACLs, `trusted.*` and `security.*` | Not supported for now, setting one gets `EOPNOTSUPP`. See [the decision](tru64_layout.md#acls-and-other-namespaces) |
