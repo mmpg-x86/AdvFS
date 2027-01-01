@@ -483,13 +483,23 @@ with 4.
 
 All of the first list can be true, but the other file can need the mcell and
 the file is not complete with it, or the other file cannot be read.  If then no
-mcell of the file is left over, the map is not cut there.  The message is
+other mcell of the file can come next, the map is not cut there.  The message is
 `tag <n>: its extent map ends at page <p>, and the next mcell has the tag of
 another file, which can need it`.  No option repairs this, also not
 `--drop-parts`, and the exit status is 4.  The rest of the file is still on the
 volume.  The way on is to save the files with `-S` and to make a new volume.
 `-S` copies only the part of this file in front of that page, so restore it from
 a backup.
+
+File `<m>` can be gone, but a directory still has a name for it.  If the file
+of the map has a name itself, the mcell gets its tag only if this file is
+complete with the mcell, as above.  The name of file `<m>`, which leads to
+nothing, is then removed as usual, with a message that names it.  A file of the
+map without a name can be file `<m>` with a damaged tag.  Then the tag is not
+changed and the map is not cut there, with the same message.  The name stays,
+nothing of the file is freed, and the exit status is 4.  The root directory has
+no name either, but it is always tag 2, so it is treated like a file with a
+name.
 
 In other cases where the tag is not changed, the map is treated as before: `-y`
 links other mcells or cuts it, and says which pages are lost, or no option
@@ -585,13 +595,19 @@ made again.
 giving an mcell the tag of the file.  If after that there are blocks or mcells
 that nothing uses, or a map of this or another file had to be cut in front of
 the end of the file, then pages of a file can be missing, and what is left over
-can be these pages.  `-y` then undoes everything in memory and checks again
-without repairs of any extent map.
+can be these pages.  The same holds if two files then have the same block, and
+`-y` would give one of them a copy: one of the two has lost its own page.
+Blocks that two files have without such a repair of a map are separated as
+before.  If pages can be missing, `-y` undoes everything in memory and checks
+again without repairs of any extent map.
 It says:
 
 ```
 The extent map of file <n> got more mcells, but pages of a file can still be missing.  What nothing uses can be these pages, so all of this is undone.  Checking again without repairs of extent maps.
 ```
+
+If only a block that two files have is the reason, it says `Two files have the
+same block` in place of `What nothing uses can be these pages`.
 
 At the end it says:
 
@@ -602,10 +618,12 @@ The extent map of file <n> is damaged.  With the repair that fits best, pages of
 Other repairs that do not need the extent maps are still written.  The storage
 bitmap stays as it is: blocks that are `in use, but marked free` are listed
 without a repair, as the next `-y` would otherwise take the damaged map for the
-right one.  Directories stay as they are as well, as the map of one can lack an
-mcell with names.  The exit status is 4.  Another `-y` can repair more, for
-example after a tag was repaired in this run, but it frees nothing that could be
-the missing pages.  Only one file is named.
+right one.  Blocks that two files have stay as they are too, as the next `-y`
+could otherwise end with a clean volume although pages are lost.  Directories
+stay as they are as well, as the map of one can lack an mcell with names.  The
+exit status is 4.  Another `-y` can repair more, for example after a tag was
+repaired in this run, but it frees nothing that could be the missing pages.
+Only one file is named.
 
 What to do:
 
@@ -619,6 +637,9 @@ What to do:
    ```
    The extent map of file <n> got more mcells, but pages of a file can still be missing.  What was freed can have been these pages.
    ```
+
+   Or, if nothing was freed, `Two files had the same block, and each has a copy
+   now`.
 
    The volume is clean then, if nothing else is wrong.  The same run also
    [frees what is left of files without a start](#a-file-without-its-start) and
