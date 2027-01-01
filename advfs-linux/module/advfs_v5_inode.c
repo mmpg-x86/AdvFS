@@ -1137,13 +1137,20 @@ static unsigned long v5_hash(const struct v5_set *set, uint64_t file)
 	    BITS_PER_LONG > 32 ? 63 : 32);
 }
 
+/* Not with insert_inode_locked4(): iget5_locked() gives NULL for an inode from there
+ * until unlock_new_inode(), as if there was no memory. This way it waits. Who fails
+ * after this has to take the inode out of the cache before unlock_new_inode(). */
 int advfs_v5_insert(struct inode *inode)
 {
 	struct v5_inode *vi = V5_I(inode);
 	struct v5_key key = { .set = vi->set, .file = vi->file };
+	struct inode *old = inode_insert5(inode, v5_hash(vi->set, vi->file),
+	    v5_iget_test, NULL, &key);
 
-	return insert_inode_locked4(inode, v5_hash(vi->set, vi->file),
-	    v5_iget_test, &key);
+	if (old == inode)
+		return 0;
+	iput(old);
+	return -EBUSY;
 }
 
 /* Where the number of a file comes from. A name cannot go away meanwhile, as its
