@@ -193,7 +193,7 @@ no() { echo "FAIL: $*"; bad=1; }
 		[ $f != xfs ] || continue
 		grep -vE '^(pass|notrun) .*[^!]$' "$O/$f.txt" && no "$f"
 	done
-	[ ! -f "$O/stalls.txt" ] || echo "passed, with a processor that stood still because this computer is overloaded: $(cut -d' ' -f1 "$O/stalls.txt" | xargs)"
+	[ ! -f "$O/stalls.txt" ] || echo "passed, with a processor that stood still (overloaded computer) or memory that the test refused: $(cut -d' ' -f1 "$O/stalls.txt" | xargs)"
 	n=$(wc -l < "$O/xfs-new")
 	echo "xfstests without a pass, on main too: $(awk 'NR == FNR { new[$1]; next }
 	    ($1 !~ /pass|notrun/ || $4 == "!") && !($3 in new) { print $3 " (" $1 ")" }' "$O/xfs-new" "$O/xfs.txt" | xargs)"
