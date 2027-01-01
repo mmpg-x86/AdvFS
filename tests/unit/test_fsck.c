@@ -804,6 +804,9 @@ size_rounds(uint32_t what)
  * that block has the data.  -p must not free it, and -y has to name the file.
  * With only one of both there is nothing to lose.
  *	0  both, 1  only the free block, 2  only the other one
+ * A block that mkfs set aside is as wrong, although it is not marked free, but
+ * not if the bitmap no longer has all of them:
+ *	3  such a block, 4  another one of them is free
  */
 static void
 test_wrong_place(void)
@@ -813,11 +816,13 @@ test_wrong_place(void)
 	advfs_extent_rec_t *xr;
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
-	uint32_t k;
+	uint32_t k, b;
+	char msg[128];
 	int rc;
 
-	for (k = 0; k < 3; k++) {
-		printf("== the map of a file leads to a free block, %u\n", k);
+	for (k = 0; k < 5; k++) {
+		printf("== the map of a file leads to a wrong block, %u\n", k);
+		b = k < 3 ? BLK + 50U : 40U;
 		CHECK(sh("cp clean.img f.img") == 0);
 		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
 		rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
@@ -828,27 +833,32 @@ test_wrong_place(void)
 		CHECK(xr != NULL);
 		if (xr == NULL)
 			return;
-		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 50U);
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(b);
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 		if (k == 1)
 			rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
 		if (k == 2)
-			rc |= advfs_sbm_modify(&dom, 1, BLK + 50U, 1, true);
+			rc |= advfs_sbm_modify(&dom, 1, b, 1, true);
+		if (k == 4)
+			rc |= advfs_sbm_modify(&dom, 1, b + 1U, 1, false);
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
 		CHECK(sh("cp f.img g.img") == 0);
-		CHECK(fsck("-p g.img") == (k == 0 ? 4 : 1));
-		CHECK((strstr(out, "tag 20: blocks 2050-2050 of volume 1, for "
-		    "its page 0, are marked free") != NULL) == (k == 0));
-		if (k == 0) {
+		CHECK(fsck("-p g.img") == (k % 3U == 0 ? 4 : 1));
+		snprintf(msg, sizeof(msg), "tag 20: blocks %u-%u of volume 1, "
+		    "for its page 0, are %s: its data", b, b,
+		    k == 0 ? "marked free" : "set aside by mkfs");
+		CHECK((strstr(out, msg) != NULL) == (k % 3U == 0));
+		if (k % 3U == 0) {
 			CHECK(strstr(out, "Use -y to make all of them") !=
 			    NULL);
 			CHECK(sh("cmp f.img g.img") == 0);
 			CHECK(fsck("-n f.img") == 4);
 			CHECK(strstr(out, " 449 of 8192 blocks allocated") !=
 			    NULL);
+			CHECK(strstr(out, msg) != NULL);
 			CHECK(fsck("-y g.img") == 1);
-			CHECK(strstr(out, "tag 20: blocks 2050-2050") != NULL);
+			CHECK(strstr(out, msg) != NULL);
 			CHECK(strstr(out, "blocks 2020-2020 are allocated, but "
 			    "nothing uses them") != NULL);
 		}
