@@ -160,6 +160,8 @@ struct ck {
 					 * places that say so stay as they are */
 	bool		 sizes_kept;	/* so far */
 	bool		 sbm_kept;	/* a storage bitmap stays as it is */
+	bool		 no_sbm;	/* a repair needs blocks of a volume whose
+					 * bitmap can be at a wrong place */
 	bool		 spoiled;	/* nothing may be written, see
 					 * check_sbm() */
 	bool		 taken[ADVFS_MAX_VDI];	/* volumes with a file's data
@@ -278,6 +280,7 @@ prob(struct ck *ck, enum sev sev, const char *fmt, ...)
 			fix = false;
 		else
 			advfs_dom_save(ck->dom);
+		ck->no_sbm = false;
 	}
 
 	if (sev == LEAK)
@@ -450,9 +453,16 @@ done(struct ck *ck, int rc, const char *what)
 	for (i = ck->nclaim; i > 0; i--)
 		claim_undo(ck, &ck->claim[i - 1U]);
 	ck->nclaim = 0;
-	failed_add(ck, ck->msg);
 	if (rc == ADVFS_E_NOMEM)
 		ck->nomem = true;
+	/* Another repair can settle where the bitmap is, in any round */
+	if (ck->no_sbm) {
+		fputs("        This waits: it is not known where the storage "
+		    "bitmap is.\n", ck->opt->out);
+		ck->no_sbm = false;
+		return;
+	}
+	failed_add(ck, ck->msg);
 	fprintf(ck->opt->out, "[ERR]  %s failed (error %d)\n", what, rc);
 }
 
@@ -796,6 +806,8 @@ blocks_alloc(struct ck *ck, uint32_t vd, uint32_t cnt, uint32_t *blk)
 	struct volst *v = vol_st(ck, vd);
 	uint32_t b, run = 0, i;
 
+	if (v != NULL && v->sbm_doubt)
+		ck->no_sbm = true;
 	if (v == NULL || v->sbm == NULL || v->sbm_doubt)
 		return ADVFS_E_IO;	/* not the same as a full volume */
 	for (b = MIN_DATA_BLK; b < v->pgs; b++) {
@@ -5041,8 +5053,10 @@ blocks_some(struct ck *ck, uint32_t vd, uint32_t max, uint32_t *from,
 	struct volst *v = vol_st(ck, vd);
 	uint32_t b = *from, n;
 
-	if (v->sbm_doubt)
+	if (v->sbm_doubt) {
+		ck->no_sbm = true;
 		return ADVFS_E_IO;
+	}
 	while (b < v->pgs && (bit_get(v->used, b) || bit_get(v->sbm, b)))
 		b++;
 	for (n = 0; n < max && n < v->pgs - b && !bit_get(v->used, b + n) &&

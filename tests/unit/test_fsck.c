@@ -918,23 +918,47 @@ test_sbm_pages(void)
 
 /*
  * The volume says that its storage bitmap is where a file has its block.  The
- * map of the file is a good one, so -y moves it.
+ * map of the file is a good one, so -y moves it.  other: a file with a damaged
+ * map has the same block, and until that one is gone nothing can be allocated.
+ * One run has to be enough for both.
  */
 static void
-test_sbm_file(void)
+test_sbm_file(bool other)
 {
-	static const char *const names[] = { "one" };
-	static const uint32_t tags[] = { 20 };
+	static const char *const names[] = { "one", "two" };
+	static const uint32_t tags[] = { 20, 21 };
 	advfs_extent_rec_t *xr;
-	advfs_bmt_page_t rb;
+	advfs_mcell_rec_t *hdr;
+	advfs_tag_record_t rec;
+	advfs_bmt_page_t rb, pg;
 	advfs_dom_t dom;
 	int rc;
 
-	printf("== the storage bitmap is at the block of a file\n");
+	printf("== the storage bitmap is at the block of %s\n", other ?
+	    "two files" : "a file");
 	CHECK(sh("cp clean.img f.img") == 0);
 	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
 	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
-	rc |= add_names(&dom, names, tags, 1);
+	if (other) {
+		rc |= add_file(&dom, 1, 21, S_IFREG | 0644U, 4, "two\n", true);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
+		hdr = (advfs_mcell_rec_t *)(void *)pg.bsMCA[1].bsMR0;
+		CHECK(hdr->type == ADVFS_BSR_XTNTS);
+		hdr->type = 200;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		/* So its first mcell is free only one round later */
+		rc |= advfs_tag_read(&dom, 21, &rec);
+		rec.u.inuse.seqNo = ADVFS_W16((uint16_t)
+		    (ADVFS_R16(rec.u.inuse.seqNo) + 1U));
+		rc |= advfs_tag_write(&dom, 21, &rec);
+	}
+	rc |= add_names(&dom, names, tags, other ? 2 : 1);
 	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 	xr = advfs_rec_find(&rb.bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS,
 	    sizeof(*xr), NULL);
@@ -950,6 +974,7 @@ test_sbm_file(void)
 	CHECK(strstr(out, "Use -y to make all of them") != NULL);
 	CHECK(sh("cmp f.img g.img") == 0);
 	CHECK(fsck("-y f.img") == 1);
+	CHECK((strstr(out, "This waits") != NULL) == other);
 	CHECK(fsck("--strict f.img") == 0);
 	CHECK(sh("rm -rf sh && mkdir sh") == 0);
 	CHECK(fsck("-S sh f.img") == 0);
@@ -5596,7 +5621,8 @@ main(void)
 	test_sbm_long();
 	size_rounds(11);
 	test_sbm_pages();
-	test_sbm_file();
+	test_sbm_file(false);
+	test_sbm_file(true);
 	size_second();
 	doubtful_size();
 	test_cell_of_other();
