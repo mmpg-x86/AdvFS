@@ -552,6 +552,28 @@ removes all properties of that file. By HP's source, Tru64 writes these entries
 the same way. So the module does too, and its
 [test](../../tests/vm/tru64-space.sh) leaves these sizes out.
 
+## File flags
+
+`chattr` and `lsattr` work for the flags immutable (`i`), append only (`a`) and
+nodump (`d`). Setting any other flag gets `EOPNOTSUPP` ("Operation not
+supported"). The flags are in the field `flags` at offset 56 of the stat record,
+`BMTR_FS_STAT`. Tru64's AdvFS stores this field for `chflags(2)`, but does not
+look at it itself. The module takes the bit values of 4.4BSD, with the `UF_`
+flags of the owner in the low 16 bits and the `SF_` flags of root in the high
+ones. This is an assumption from BSD: no Tru64 document confirms the values.
+
+When Linux sets immutable or append only, it sets the `SF_` flag. One that is
+set already stays what it is, `UF_` or `SF_`. Nodump is `UF_NODUMP`. Bits that
+Linux does not know are kept.
+
+| File | What the flags do |
+|---|---|
+| Regular files and directories | As above |
+| Symbolic links, devices, pipes and sockets | They are kept, but have no effect on Linux, because nothing could take them away |
+| Quota files | Cannot be changed |
+
+On a read-only mount the flags can be read.
+
 ## Swap files
 
 A file on a writable mount can be a swap file, as on the project's own volumes.
