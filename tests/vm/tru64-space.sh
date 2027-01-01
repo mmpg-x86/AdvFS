@@ -1357,6 +1357,107 @@ def direct_at_end(rnd, name, old, opts):
     judge(get(len(old)), name + ', two direct writes at the end')
     print('%s: two direct writes at the end in %.1f s' % (name, took), flush=True)
 
+def swap(name, old, opts):
+    """A swap file, and FIBMAP"""
+    put(old)
+    if not mount(opts):
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def call(want, what, *args):
+        r = getattr(libc, args[0])(*args[1:])
+        got = ctypes.get_errno() if r else 0
+        if got != want:
+            fail('%s: %s: %s, not %s' % (name, what, os.strerror(got), os.strerror(want)))
+        return not r
+
+    path, size = M + '/swap', 4 << 20
+    head = bytearray(4096)
+    struct.pack_into('<3I', head, 1024, 1, size // 4096 - 1, 0)
+    head[4086:] = b'SWAPSPACE2'
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    os.ftruncate(fd, size)
+    os.pwrite(fd, head, 0)
+    call(errno.EINVAL, 'swap to a hole', 'swapon', path.encode(), 0)
+    fallocate(fd, 0, 0, size)
+    run('sync')
+    arg = bytearray(struct.pack('<QQIIII', 0, 1 << 60, 0, 0, 200, 0) + bytes(56 * 200))
+    fcntl.ioctl(fd, 0xC020660B, arg)
+    for i in range(struct.unpack_from('<I', arg, 20)[0]):
+        logical, physical, n = struct.unpack_from('<QQQ', arg, 32 + 56 * i)
+        for off in 0, n - 1024:
+            block, = struct.unpack('<i', fcntl.ioctl(fd, 1, struct.pack('<i', (logical + off) // 1024)))
+            if block != (physical + off) // 1024:
+                fail('%s: FIBMAP: %d, not %d' % (name, block, (physical + off) // 1024))
+    if call(0, 'swapon', 'swapon', path.encode(), 0):
+        data = os.urandom(1 << 20) * 3
+        m = mmap.mmap(-1, len(data), mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        m[:] = data
+        m.madvise(21)                       # MADV_PAGEOUT
+        used = int(open('/proc/swaps').read().split('\n')[1].split()[3])
+        if used < 1024:
+            fail('%s: only %d KB in the swap file' % (name, used))
+        for what, f in (('write', lambda: os.pwrite(fd, b'x', 0)), ('truncate', lambda: os.ftruncate(fd, 0)),
+                        ('hole', lambda: fallocate(fd, PUNCH | KEEP, 0, 1 << 20))):
+            try:
+                f()
+                fail('%s: %s of a swap file' % (name, what))
+            except OSError as e:
+                if e.errno != errno.ETXTBSY:
+                    fail('%s: %s of a swap file: %s' % (name, what, e))
+        if m[:] != data:
+            fail(name + ': something else comes back from the swap file')
+        m.madvise(21)
+        call(0, 'swapoff', 'swapoff', path.encode())
+        if m[:] != data:
+            fail(name + ': something else comes back with swapoff')
+        m.close()
+    os.close(fd)
+    os.unlink(path)
+    umount()
+    judge(get(len(old)), name + ' with a swap file')
+    print('%s: swapped %d KB' % (name, used), flush=True)
+
+def swap_frag(name, old, opts):
+    """The end of a swap file must not be in a frag, as other files are in that block too"""
+    put(old)
+    if not mount(opts):
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    n = 0
+    for f in files():
+        size = len(f.data)
+        if size < 2 * PG or not os.stat(f.path).st_blocks % 16:
+            continue
+        head = bytearray(4096)
+        struct.pack_into('<3I', head, 1024, 1, size // 4096 - 1, 0)
+        head[4086:] = b'SWAPSPACE2'
+        with open(f.path, 'r+b', buffering=0) as fd:
+            os.pwrite(fd.fileno(), head, 0)
+        f.data[:4096] = head
+        if not os.stat(f.path).st_blocks % 16:
+            fail('%s: %s has no frag any more' % (name, f.path))
+        if not libc.swapon(f.path.encode(), 0):
+            fail('%s: swapon takes %s, which has a frag' % (name, f.path))
+            libc.swapoff(f.path.encode())
+        elif ctypes.get_errno() != errno.EINVAL:
+            fail('%s: swapon of %s: %s' % (name, f.path, os.strerror(ctypes.get_errno())))
+        f.check(name + ', swapon with a frag')
+        # With a page in place of the frag it is a good one, if it has no holes
+        os.truncate(f.path, size + 1)
+        f.data += bytes(1)
+        run('sync')
+        if not libc.swapon(f.path.encode(), 0):
+            n += 1
+            if libc.swapoff(f.path.encode()):
+                fail('%s: swapoff of %s' % (name, f.path))
+        f.check(name + ', swapon without a frag')
+    umount()
+    judge(get(len(old)), name + ' with frags in swap files')
+    if not n:
+        fail(name + ': no file was good for swap without its frag')
+    print('%s: %d files are good for swap without their frag' % (name, n), flush=True)
+
 def shut_down(rnd, name, old, opts):
     """After a shutdown nothing is possible, and the next mount finds what was synced. The first two ways of it store
     all before."""
@@ -2916,6 +3017,8 @@ for name in [c for c in cases if c in me] or cases:
         damaged_groups(name, old, opts)
         deleted_frags(rnd, name, old, opts)
         full_frags(rnd, name, old, opts)
+        if name == 'v4-frags':              # the others have no large files with frags
+            swap_frag(name, old, opts)
     elif not crash:
         histories(rnd, name, old, opts, 250)
         grow_bmt(rnd, name, old, opts)
@@ -2923,6 +3026,7 @@ for name in [c for c in cases if c in me] or cases:
         reserved_full(rnd, name, old, opts)
         together(rnd, name, old, opts, 12)
         shut_down(rnd, name, old, opts)
+        swap(name, old, opts)
         fsx(rnd, name, old, opts)
         fsx(rnd, name, old, opts, ('-Z', '-R', '-W', '-r', '512', '-w', '512'))
         full(rnd, name, old, opts)
