@@ -186,6 +186,7 @@ struct ck {
 	bool		 hold;		/* only report */
 	bool		 each;		/* print all messages of a kind */
 	bool		 dir_gaps;	/* a directory lacks pages */
+	bool		 root_dot;	/* the root directory had no right "." */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
 					 * its own, see check_missed() */
@@ -3886,6 +3887,17 @@ cell_owns(struct ck *ck, struct volst *s, const advfs_mcell_t *mc,
 	return true;
 }
 
+/*
+ * Whether a block that is allocated needs something that uses it.  Those that
+ * mkfs set aside do not, except for the one where the root directory begins.
+ */
+static bool
+blk_ours(const struct volst *s, uint32_t b)
+{
+	return !bit_get(s->rsv, b) && (b >= s->pad || b + 16U == s->pad) &&
+	    (b < s->pad_from || b >= s->pad_to);
+}
+
 /* Whether some block of a volume is allocated, but no mcell has it */
 static bool
 has_leaks(const struct ck *ck, const struct volst *s, uint8_t *map)
@@ -3899,10 +3911,8 @@ has_leaks(const struct ck *ck, const struct volst *s, uint8_t *map)
 		for (b = 0; b < ck->raw[i].cnt; b++)
 			bit_set(map, ck->raw[i].blk + b);
 	}
-	for (b = s->pad; b < s->pgs; b++) {
-		if (bit_get(s->sbm, b) && !bit_get(map, b) &&
-		    !bit_get(s->rsv, b) &&
-		    (b < s->pad_from || b >= s->pad_to))
+	for (b = 0; b < s->pgs; b++) {
+		if (bit_get(s->sbm, b) && !bit_get(map, b) && blk_ours(s, b))
 			return true;
 	}
 	return false;
@@ -5008,8 +5018,7 @@ cut_at(const struct ck *ck, const advfs_cell_ref_t *c)
 static bool
 blk_leaked(const struct volst *s, uint32_t b)
 {
-	return bit_get(s->sbm, b) && !bit_get(s->used, b) && b >= s->pad &&
-	    (b < s->pad_from || b >= s->pad_to);
+	return bit_get(s->sbm, b) && !bit_get(s->used, b) && blk_ours(s, b);
 }
 
 /* Whether block blk + n can be of the run from blk on in the mcell at c, which
@@ -6562,6 +6571,8 @@ check_tree(struct ck *ck)
 		if (t->state != T_DIR || t->npages == 0 || t->broken ||
 		    t->stays)
 			continue;
+		if (num == ADVFS_TAG_ROOT)
+			ck->root_dot = t->dot != num;
 		if (t->dot == 0) {
 			if (prob(ck, SAFE, "directory %u has no \".\"", num))
 				done(ck, dir_add(ck, num, ".", num),
@@ -6941,6 +6952,28 @@ blk_place(const struct volst *s, uint32_t b)
 	return s->aside && blk_closed(s, b) ? P_ASIDE : P_GOOD;
 }
 
+/*
+ * Whether a block that blk_leaked() leaves alone had data, and nothing uses it
+ * now.  Files have such a block only after -y made a lost bitmap new, and then
+ * those without a file are free.
+ */
+static bool
+aside_lost(const struct volst *s)
+{
+	bool some = false, all = true;
+	uint32_t b;
+
+	for (b = 0; b < s->pgs && (b < s->pad || b < s->pad_to); b++) {
+		if (!blk_closed(s, b))
+			continue;
+		if (!bit_get(s->sbm, b))
+			all = false;
+		else if (!bit_get(s->used, b))
+			some = true;
+	}
+	return some && !all;
+}
+
 /* Whether something on the domain can be at a wrong place, or lacks a part, and
  * another block is allocated that nothing uses: that can be the right one */
 static bool
@@ -6950,8 +6983,15 @@ wrong_and_leaks(struct ck *ck)
 	struct volst *s;
 	uint32_t i, b;
 
+	/* If the first page of the root directory is not one of its own, and
+	 * nothing uses the block where it began, the names can be there */
+	s = vol_st(ck, 1);
+	if (ck->root_dot && s != NULL && s->sbm != NULL && s->pad >= 16U &&
+	    s->pad - 16U < s->pgs && blk_leaked(s, s->pad - 16U))
+		wrong = ck->tag[ADVFS_TAG_ROOT].gap = true;
 	for (i = 0; i < ck->dom->nvol; i++) {
 		s = &ck->vol[i];
+		leak = leak || (s->sbm != NULL && aside_lost(s));
 		for (b = 0; s->sbm != NULL && b < s->pgs && !leak; b++)
 			leak = blk_leaked(s, b);
 	}
@@ -7961,7 +8001,7 @@ round_init(struct ck *ck)
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	memset(ck->stake, 0xff, sizeof(ck->stake));
-	ck->sbm_kept = ck->dir_gaps = false;
+	ck->sbm_kept = ck->dir_gaps = ck->root_dot = false;
 	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
