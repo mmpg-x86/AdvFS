@@ -2180,7 +2180,7 @@ static int t64_xrec_pass_hole(struct super_block *sb, struct t64_xrec *r,
 
 /* One transaction of t64_punch(), for the record @i of the @n in @all. It leaves
  * that list if nothing is left of it. *page moves on, also over the end of the
- * record. *split: there is one record more. */
+ * record. *split: there are more records. */
 static int t64_punch_some(struct inode *inode, struct t64_mcell_at *all,
     u32 i, u32 *n, u32 *page, u32 last, bool *split)
 {
@@ -2190,7 +2190,7 @@ static int t64_punch_some(struct inode *inode, struct t64_mcell_at *all,
 	struct t64_xrec *r, *new, *after;
 	struct t64_mcell_at next, behind;
 	struct t64_list list = {};
-	u32 to, k, freed = 0;
+	u32 to, k, cells, freed = 0;
 	int err = -ENOMEM;
 	bool gone;
 
@@ -2214,10 +2214,11 @@ static int t64_punch_some(struct inode *inode, struct t64_mcell_at *all,
 		goto out;
 	/* Only the first record can be without blocks */
 	gone = i && new->n == 1;
-	*split = new->n > t64_xrec_room(new) ||
+	cells = (new->n > t64_xrec_room(new)) +
 	    (after->n && after->n > t64_xrec_room(after));
-	/* A new mcell only if it takes one: the volume can be full */
-	err = t64_txn_begin_cells(sb, FILL_CHANGES + CUT_BITMAPS, *split);
+	*split = cells;
+	/* New mcells only if it takes them: the volume can be full */
+	err = t64_txn_begin_cells(sb, FILL_CHANGES + CUT_BITMAPS, cells);
 	if (err)
 		goto out;
 	for (k = 0; k + 1 < r->n && !err; k++) {
