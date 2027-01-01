@@ -5232,6 +5232,8 @@ test_named_cells(bool deleted)
  *	5  as 4, but the last one has it, too.
  *	6  the same, and the map does not get to the last one.  So the tag can be
  *	   right, and the map leads to the mcells of another file.
+ *	7  as 4, and the last one has the tag of another file.  With its name the
+ *	   file would be cut there, and the blocks of that mcell would be freed.
  */
 static void
 test_part_tags(void)
@@ -5247,7 +5249,7 @@ test_part_tags(void)
 	uint32_t k;
 	int rc;
 
-	for (k = 0; k < 7; k++) {
+	for (k = 0; k < 8; k++) {
 		printf("== parts of a file with another tag, %u\n", k);
 		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
 		    0);
@@ -5287,7 +5289,7 @@ test_part_tags(void)
 		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, k != 1 ? PAGE : 3,
 		    &pg);
 		pg.bsMCA[k != 1 ? 0 : 11].tag.num = ADVFS_W32(k >= 4 &&
-		    k <= 6 ? 30 : 13);
+		    k <= 7 ? 30 : 13);
 		if (k == 3) {
 			xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
 			    sizeof(*xr), NULL);
@@ -5321,6 +5323,14 @@ test_part_tags(void)
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT,
 			    chain.page, &pg);
 		}
+		if (k == 7) {
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0],
+			    &pg);
+			CHECK(pg.bsMCA[11].tag.num == ADVFS_W32(10));
+			pg.bsMCA[11].tag.num = ADVFS_W32(13);
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0],
+			    &pg);
+		}
 		if (k != 1) {
 			memset(&rec, 0, sizeof(rec));
 			rc |= advfs_tag_write(&dom, 10, &rec);
@@ -5334,10 +5344,17 @@ test_part_tags(void)
 			    "went on there\n") != NULL);
 			continue;
 		}
-		if (k == 6) {
+		if (k >= 6) {
 			CHECK(fsck("-y d.img") == 4);
-			CHECK(strstr(out, "tag 30 does not lead to its file, "
-			    "which has no name") != NULL);
+			CHECK(strstr(out, "Freed ") == NULL);
+			CHECK(strstr(out, k == 6 ? "tag 30 does not lead to "
+			    "its file, which has no name" : "later mcells and "
+			    "a name have tag 10, and some of its mcells can be "
+			    "of another file") != NULL);
+			/* Of each of its mcells, also the last one */
+			CHECK(k == 6 || (strstr(out, "file 10: pages 2-2 are "
+			    "in blocks ") != NULL && strstr(out, "file 13: "
+			    "pages 37-37 are in blocks ") != NULL));
 			continue;
 		}
 		CHECK(fsck("-y d.img") == 1);

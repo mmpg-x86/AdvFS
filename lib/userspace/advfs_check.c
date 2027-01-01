@@ -5364,6 +5364,24 @@ later_count(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
 	return false;
 }
 
+/* Whether an mcell has neither the new tag nor that of the first one.  Counts
+ * those with the new one. */
+static bool
+later_other(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
+    void *arg)
+{
+	struct later *l = arg;
+	const struct stray new = { .num = l->num, .seq = l->seq };
+
+	(void)ck;
+	(void)c;
+	if (cell_has_tag(mc, &new)) {
+		l->cnt++;
+		return false;
+	}
+	return !cell_has_tag(mc, &l->x);
+}
+
 static bool
 later_retag(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
     void *arg)
@@ -5417,20 +5435,33 @@ tag_rest(struct ck *ck, const struct stray *x)
 }
 
 /* The tag with a name that is in the other mcells of a file.  If others have
- * the tag of the first one, but its map does not get to them, the tag is right and
- * the map is wrong. */
+ * the tag of the first one, but its map does not get to them, the tag is right
+ * and the map is wrong.  The map also has to get to all mcells with the name,
+ * and to none of another file.  If not, x gets the tag, but with *doubt: the map
+ * would be cut there, and what it has behind that would become free. */
 static bool
-name_tag(struct ck *ck, struct stray *x)
+name_tag(struct ck *ck, struct stray *x, bool *doubt)
 {
 	const uint32_t rest = tag_rest(ck, x);
 	struct later l = { .x = *x };
+	struct stray new = *x;
+
+	*doubt = false;
 
 	if (rest > 0) {
 		(void)later_cells(ck, x, later_count, &l);
 		if (l.cnt < rest)
 			return false;
 	}
-	return later_tag(ck, x, true);
+	if (!later_tag(ck, &new, true))
+		return false;
+	l.cnt = 0;
+	l.num = new.num;
+	l.seq = new.seq;
+	*doubt = later_cells(ck, x, later_other, &l) ||
+	    l.cnt < tag_rest(ck, &new);
+	*x = new;
+	return true;
 }
 
 /* The tag that a file had: that of its first mcell, or if this is damaged that
@@ -5440,9 +5471,15 @@ static bool
 old_tag(struct ck *ck, struct stray *x)
 {
 	const bool own = own_tag(ck, x);
+	struct stray new = *x;
+	bool doubt;
 
-	return (own && tag_named(ck, x)) || name_tag(ck, x) || own ||
-	    later_tag(ck, x, false);
+	if (!(own && tag_named(ck, x)) && name_tag(ck, &new, &doubt) &&
+	    (!doubt || !own)) {
+		*x = new;
+		return true;
+	}
+	return own || later_tag(ck, x, false);
 }
 
 /*
@@ -5513,6 +5550,55 @@ file_adopt(struct ck *ck, const struct stray *x)
 	return rc == ADVFS_E_OK ? num : 0;
 }
 
+/* All mcells of a file that nothing leads to: with keep they stay.  With show,
+ * where its pages are, so that a person can copy them.  Returns how many lines
+ * that took. */
+static uint32_t
+strays_keep(struct ck *ck, uint32_t num, uint32_t seq, bool keep, bool show)
+{
+	uint32_t shown = 0;
+	uint32_t i;
+
+	for (i = stray_first(ck, num, seq); i < ck->nstray &&
+	    ck->stray[i].num == num && ck->stray[i].seq == seq; i++) {
+		if (is_stray(ck, &ck->stray[i]))
+			stray_keep(ck, &ck->stray[i], keep,
+			    show ? &shown : NULL);
+	}
+	return shown;
+}
+
+/* Show what an mcell has that is neither of the file with the new tag nor of
+ * the one with that of the first mcell */
+static bool
+later_show(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
+    void *arg)
+{
+	struct later *l = arg;
+	const struct stray new = { .num = l->num, .seq = l->seq };
+	uint32_t i;
+
+	if (cell_has_tag(mc, &new) || cell_has_tag(mc, &l->x))
+		return false;
+	for (i = 0; i < ck->nstray; i++) {
+		if (cell_is(&ck->stray[i].ref, c))
+			stray_keep(ck, &ck->stray[i], false, &l->cnt);
+	}
+	return false;
+}
+
+/* Say where the pages of a file are whose mcells have different tags.  x is its
+ * first mcell, with the wrong tag. */
+static void
+later_list(struct ck *ck, const struct stray *x, const struct stray *new)
+{
+	struct later l = { .x = *x, .num = new->num, .seq = new->seq };
+
+	(void)strays_keep(ck, x->num, x->seq, false, true);
+	(void)strays_keep(ck, new->num, new->seq, false, true);
+	(void)later_cells(ck, x, later_show, &l);
+}
+
 /*
  * A file whose tag does not lead to it, and that no directory has.  It can be
  * an old one whose tag was given up, so it does not come back without being
@@ -5522,9 +5608,11 @@ static void
 check_lost_file(struct ck *ck, uint32_t num)
 {
 	struct tagst *t = &ck->tag[num];
-	struct stray old = { .num = num, .seq = t->home_seq, .ref = t->home };
+	const struct stray first = { .num = num, .seq = t->home_seq,
+	    .ref = t->home };
+	struct stray old = first;
 	advfs_file_t f;
-	bool gone = cell_claimed(ck, &t->home), ours = false;
+	bool gone = cell_claimed(ck, &t->home), ours = false, doubt;
 	const struct stray *x = stray_find(ck, num, t->home_seq);
 	const bool named = !gone && ((x != NULL && x->named) ||
 	    has_home_name(ck, num));
@@ -5558,10 +5646,18 @@ check_lost_file(struct ck *ck, uint32_t num)
 		return;
 	}
 	/* The first mcell can have a wrong tag that is free by chance */
-	if (!t->lost && !ours && !named && name_tag(ck, &old)) {
-		if (prob(ck, RISK, "volume %u: mcell %u.%u has a file with tag "
-		    "%u, but later mcells and a name have tag %u", t->home.vd,
-		    t->home.page, t->home.cell, num, old.num)) {
+	if (!t->lost && !ours && !named && name_tag(ck, &old, &doubt)) {
+		if (doubt) {
+			(void)prob(ck, NOFIX, "volume %u: mcell %u.%u has a "
+			    "file with tag %u, but later mcells and a name "
+			    "have tag %u, and some of its mcells can be of "
+			    "another file", t->home.vd, t->home.page,
+			    t->home.cell, num, old.num);
+			later_list(ck, &first, &old);
+		} else if (prob(ck, RISK, "volume %u: mcell %u.%u has a "
+		    "file with tag %u, but later mcells and a name have tag "
+		    "%u", t->home.vd, t->home.page, t->home.cell, num,
+		    old.num)) {
 			old.num = num;
 			old.seq = t->home_seq;
 			num = file_adopt(ck, &old);
@@ -5655,24 +5751,6 @@ tag_raise(struct ck *ck, uint32_t num, uint32_t seq)
 		return;
 	rec.u.free_slot.seqNo = ADVFS_W16((uint16_t)seq);
 	done(ck, advfs_tag_write(ck->dom, num, &rec), "writing the tag");
-}
-
-/* All mcells of a file that nothing leads to: with keep they stay.  With show,
- * where its pages are, so that a person can copy them.  Returns how many lines
- * that took. */
-static uint32_t
-strays_keep(struct ck *ck, uint32_t num, uint32_t seq, bool keep, bool show)
-{
-	uint32_t shown = 0;
-	uint32_t i;
-
-	for (i = stray_first(ck, num, seq); i < ck->nstray &&
-	    ck->stray[i].num == num && ck->stray[i].seq == seq; i++) {
-		if (is_stray(ck, &ck->stray[i]))
-			stray_keep(ck, &ck->stray[i], keep,
-			    show ? &shown : NULL);
-	}
-	return shown;
 }
 
 /*
