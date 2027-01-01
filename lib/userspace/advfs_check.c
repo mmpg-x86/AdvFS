@@ -5231,63 +5231,6 @@ is_lost_found(struct ck *ck, const advfs_file_t *f)
 	    advfs_dir_walk(ck->dom, f, not_found, NULL, &bad) == 0 && bad == 0;
 }
 
-/*
- * A file whose tag does not lead to it, and that no directory has.  It can be
- * an old one whose tag was given up, so it does not come back without being
- * asked for.  But a run that ends half way can leave a new lost+found so.
- */
-static void
-check_lost_file(struct ck *ck, uint32_t num)
-{
-	struct tagst *t = &ck->tag[num];
-	advfs_file_t f;
-	bool gone = cell_claimed(ck, &t->home), ours = false;
-	const struct stray *x = stray_find(ck, num, t->home_seq);
-	const bool named = !gone && ((x != NULL && x->named) ||
-	    has_home_name(ck, num));
-	int rc;
-
-	if (!gone) {
-		rc = advfs_file_open_cell(ck->dom, &t->home, &f);
-		if (rc != ADVFS_E_OK) {
-			io_error(ck, t->home.vd, "BMT page", t->home.page);
-			return;
-		}
-		/* A deleted file has no name */
-		gone = !named && !(x != NULL && x->maybe) &&
-		    file_gone(ck, &f, t->lost);
-		ours = !t->lost && is_lost_found(ck, &f);
-		advfs_file_close(&f);
-	}
-	if (gone) {
-		if (!t->lost) {
-			if (tag_forget(ck, num) != ADVFS_E_OK)
-				ck->incomplete = true;
-			return;
-		}
-		if (prob(ck, RISK, "tag %u leads to no file, and nothing is "
-		    "left of the one that it had", num)) {
-			done(ck, tag_free(ck, num), "freeing the tag");
-			if (t->state == T_FREE)
-				return;
-		}
-		ck->incomplete = true;
-		return;
-	}
-	if (prob(ck, ours || named ? SAFE : RISK,
-	    "tag %u does not lead to its file, which has %s "
-	    "name and starts at mcell %u.%u on volume %u", num,
-	    named ? "a" : "no", t->home.page, t->home.cell, t->home.vd) &&
-	    tag_restore(ck, num)) {
-		t->lost = t->broken = false;
-		check_file(ck, num);
-		return;
-	}
-	t->state = T_BAD;
-	t->broken = true;
-	ck->incomplete = true;
-}
-
 /* Whether a file can have the tag that its first mcell has: nothing else uses
  * it, and no other mcell says that it starts a file with this tag */
 static bool
@@ -5313,13 +5256,21 @@ own_tag(struct ck *ck, const struct stray *x)
 	return true;
 }
 
-/* The tag that a file had: that of its first mcell, or if this is damaged that
- * of the first later one that still has it, as far as its map goes on.  With a
- * new tag those would no longer be a part of it. */
+/* Whether a directory has a name for a file with this tag */
 static bool
-old_tag(struct ck *ck, struct stray *x)
+tag_named(const struct ck *ck, const struct stray *x)
 {
-	const struct stray first = *x;
+	const struct stray *y = stray_find(ck, x->num, x->seq);
+
+	return y != NULL && y->named;
+}
+
+/* Call fn for the mcells behind the first one of x as far as its map goes on,
+ * no matter which tags they have, until it returns true */
+static bool
+later_cells(struct ck *ck, const struct stray *x, bool (*fn)(struct ck *ck,
+    const advfs_mcell_t *mc, const advfs_cell_ref_t *c, void *arg), void *arg)
+{
 	const advfs_extent_rec_t *xr;
 	const advfs_xtra_xt_t *xx;
 	advfs_cell_ref_t c;
@@ -5327,8 +5278,6 @@ old_tag(struct ck *ck, struct stray *x)
 	const advfs_mcell_t *mc;
 	uint32_t n, len, page, open, left;
 
-	if (own_tag(ck, x))
-		return true;
 	if (cell_read(ck, &x->ref, &pg) != ADVFS_E_OK)
 		return false;
 	xr = advfs_rec_find(&pg.bsMCA[x->ref.cell], ADVFS_BSR_XTNTS,
@@ -5363,9 +5312,7 @@ old_tag(struct ck *ck, struct stray *x)
 		    ADVFS_R32(xx->bsXA[n - 1U].bfPage) <
 		    ADVFS_R32(xx->bsXA[0].bfPage))
 			break;
-		x->num = ADVFS_R32(mc->tag.num);
-		x->seq = ADVFS_R32(mc->tag.seq);
-		if (own_tag(ck, x))
+		if (fn(ck, mc, &c, arg))
 			return true;
 		page = ADVFS_R32(xx->bsXA[n - 1U].bfPage);
 		open = xx->bsXA[n - 1U].vdBlk != ADVFS_W32(ADVFS_XTNT_TERM);
@@ -5375,8 +5322,127 @@ old_tag(struct ck *ck, struct stray *x)
 		c.page = mc->nextMCId.page;
 		c.cell = mc->nextMCId.cell;
 	}
-	*x = first;
 	return false;
+}
+
+static bool
+cell_has_tag(const advfs_mcell_t *mc, const struct stray *x)
+{
+	return ADVFS_R32(mc->tag.num) == x->num &&
+	    ADVFS_R32(mc->tag.seq) == x->seq;
+}
+
+struct later {
+	struct stray	 x;
+	bool		 named;		/* only a tag with a name */
+	uint32_t	 cnt;
+	uint32_t	 num, seq;	/* the new tag */
+	int		 rc;
+};
+
+static bool
+later_own(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
+    void *arg)
+{
+	struct later *l = arg;
+
+	(void)c;
+	l->x.num = ADVFS_R32(mc->tag.num);
+	l->x.seq = ADVFS_R32(mc->tag.seq);
+	return own_tag(ck, &l->x) && (!l->named || tag_named(ck, &l->x));
+}
+
+static bool
+later_count(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
+    void *arg)
+{
+	struct later *l = arg;
+
+	(void)ck;
+	(void)c;
+	l->cnt += cell_has_tag(mc, &l->x);
+	return false;
+}
+
+static bool
+later_retag(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
+    void *arg)
+{
+	struct later *l = arg;
+	advfs_bmt_page_t pg;
+
+	if (!cell_has_tag(mc, &l->x))
+		return false;
+	l->rc = cell_read(ck, c, &pg);
+	if (l->rc == ADVFS_E_OK) {
+		pg.bsMCA[c->cell].tag.num = ADVFS_W32(l->num);
+		pg.bsMCA[c->cell].tag.seq = ADVFS_W32(l->seq);
+		l->rc = cell_write(ck, c, &pg);
+	}
+	return l->rc != ADVFS_E_OK;
+}
+
+/* The tag of the first of these mcells that the file can have.  named: only one
+ * with a name. */
+static bool
+later_tag(struct ck *ck, struct stray *x, bool named)
+{
+	struct later l = { .x = *x, .named = named };
+
+	if (!later_cells(ck, x, later_own, &l))
+		return false;
+	x->num = l.x.num;
+	x->seq = l.x.seq;
+	return true;
+}
+
+/* How many mcells behind the first one of x have its tag, if this is of no
+ * other file */
+static uint32_t
+tag_rest(struct ck *ck, const struct stray *x)
+{
+	uint32_t i, n = 0;
+
+	if (tag_in_use(ck, x->num, x->seq))
+		return 0;
+	for (i = stray_first(ck, x->num, x->seq); i < ck->nstray &&
+	    ck->stray[i].num == x->num && ck->stray[i].seq == x->seq; i++) {
+		if (cell_is(&ck->stray[i].ref, &x->ref))
+			continue;
+		if (ck->stray[i].first)
+			return 0;	/* they can be of that one */
+		n++;
+	}
+	return n;
+}
+
+/* The tag with a name that is in the other mcells of a file.  If others have
+ * the tag of the first one, but its map does not get to them, the tag is right and
+ * the map is wrong. */
+static bool
+name_tag(struct ck *ck, struct stray *x)
+{
+	const uint32_t rest = tag_rest(ck, x);
+	struct later l = { .x = *x };
+
+	if (rest > 0) {
+		(void)later_cells(ck, x, later_count, &l);
+		if (l.cnt < rest)
+			return false;
+	}
+	return later_tag(ck, x, true);
+}
+
+/* The tag that a file had: that of its first mcell, or if this is damaged that
+ * of a later one.  One with a name is better than one without.  With a new tag
+ * the later ones would no longer be a part of it. */
+static bool
+old_tag(struct ck *ck, struct stray *x)
+{
+	const bool own = own_tag(ck, x);
+
+	return (own && tag_named(ck, x)) || name_tag(ck, x) || own ||
+	    later_tag(ck, x, false);
 }
 
 /*
@@ -5388,6 +5454,7 @@ file_adopt(struct ck *ck, const struct stray *x)
 {
 	const advfs_cell_ref_t *c = &x->ref;
 	struct stray old = *x;
+	struct later l = { .x = *x, .rc = ADVFS_E_OK };
 	advfs_tag_record_t rec;
 	advfs_bmt_page_t pg;
 	advfs_props_t props;
@@ -5403,7 +5470,15 @@ file_adopt(struct ck *ck, const struct stray *x)
 	} else {
 		num = tag_new(ck, &seq);
 	}
-	rc = num != 0 ? advfs_file_open_cell(ck->dom, c, &f) : ADVFS_E_NOENT;
+	/* Others can have the same wrong tag */
+	if (num != 0 && num != x->num && tag_rest(ck, x) > 0) {
+		l.num = num;
+		l.seq = seq;
+		(void)later_cells(ck, x, later_retag, &l);
+	}
+	rc = num == 0 ? ADVFS_E_NOENT : l.rc;
+	if (rc == ADVFS_E_OK)
+		rc = advfs_file_open_cell(ck->dom, c, &f);
 	if (rc != ADVFS_E_OK) {
 		done(ck, rc, "finding a free tag");
 		return 0;
@@ -5436,6 +5511,84 @@ file_adopt(struct ck *ck, const struct stray *x)
 		rc = advfs_tag_relink(ck->dom, true);
 	done(ck, rc, "writing the tag");
 	return rc == ADVFS_E_OK ? num : 0;
+}
+
+/*
+ * A file whose tag does not lead to it, and that no directory has.  It can be
+ * an old one whose tag was given up, so it does not come back without being
+ * asked for.  But a run that ends half way can leave a new lost+found so.
+ */
+static void
+check_lost_file(struct ck *ck, uint32_t num)
+{
+	struct tagst *t = &ck->tag[num];
+	struct stray old = { .num = num, .seq = t->home_seq, .ref = t->home };
+	advfs_file_t f;
+	bool gone = cell_claimed(ck, &t->home), ours = false;
+	const struct stray *x = stray_find(ck, num, t->home_seq);
+	const bool named = !gone && ((x != NULL && x->named) ||
+	    has_home_name(ck, num));
+	int rc;
+
+	if (!gone) {
+		rc = advfs_file_open_cell(ck->dom, &t->home, &f);
+		if (rc != ADVFS_E_OK) {
+			io_error(ck, t->home.vd, "BMT page", t->home.page);
+			return;
+		}
+		/* A deleted file has no name */
+		gone = !named && !(x != NULL && x->maybe) &&
+		    file_gone(ck, &f, t->lost);
+		ours = !t->lost && is_lost_found(ck, &f);
+		advfs_file_close(&f);
+	}
+	if (gone) {
+		if (!t->lost) {
+			if (tag_forget(ck, num) != ADVFS_E_OK)
+				ck->incomplete = true;
+			return;
+		}
+		if (prob(ck, RISK, "tag %u leads to no file, and nothing is "
+		    "left of the one that it had", num)) {
+			done(ck, tag_free(ck, num), "freeing the tag");
+			if (t->state == T_FREE)
+				return;
+		}
+		ck->incomplete = true;
+		return;
+	}
+	/* The first mcell can have a wrong tag that is free by chance */
+	if (!t->lost && !ours && !named && name_tag(ck, &old)) {
+		if (prob(ck, RISK, "volume %u: mcell %u.%u has a file with tag "
+		    "%u, but later mcells and a name have tag %u", t->home.vd,
+		    t->home.page, t->home.cell, num, old.num)) {
+			old.num = num;
+			old.seq = t->home_seq;
+			num = file_adopt(ck, &old);
+			if (num != 0) {
+				memset(&t->home, 0, sizeof(t->home));
+				t->home_seq = 0;
+				check_file(ck, num);
+				return;
+			}
+		}
+		t->state = T_BAD;
+		t->broken = true;
+		ck->incomplete = true;
+		return;
+	}
+	if (prob(ck, ours || named ? SAFE : RISK,
+	    "tag %u does not lead to its file, which has %s "
+	    "name and starts at mcell %u.%u on volume %u", num,
+	    named ? "a" : "no", t->home.page, t->home.cell, t->home.vd) &&
+	    tag_restore(ck, num)) {
+		t->lost = t->broken = false;
+		check_file(ck, num);
+		return;
+	}
+	t->state = T_BAD;
+	t->broken = true;
+	ck->incomplete = true;
 }
 
 /* Whether an mcell is a copy of the first one of its file, which is in use */

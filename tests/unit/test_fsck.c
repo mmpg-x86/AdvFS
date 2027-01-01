@@ -5228,6 +5228,10 @@ test_named_cells(bool deleted)
  *	   the pages can be of both files.
  *	2  as 0, and the second one has the wrong tag, too.
  *	3  as 2, and both leave out the volume of the next one.
+ *	4  as 0, but no file has the wrong tag.
+ *	5  as 4, but the last one has it, too.
+ *	6  the same, and the map does not get to the last one.  So the tag can be
+ *	   right, and the map leads to the mcells of another file.
  */
 static void
 test_part_tags(void)
@@ -5243,7 +5247,7 @@ test_part_tags(void)
 	uint32_t k;
 	int rc;
 
-	for (k = 0; k < 4; k++) {
+	for (k = 0; k < 7; k++) {
 		printf("== parts of a file with another tag, %u\n", k);
 		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
 		    0);
@@ -5282,7 +5286,8 @@ test_part_tags(void)
 		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
 		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, k != 1 ? PAGE : 3,
 		    &pg);
-		pg.bsMCA[k != 1 ? 0 : 11].tag.num = ADVFS_W32(13);
+		pg.bsMCA[k != 1 ? 0 : 11].tag.num = ADVFS_W32(k >= 4 &&
+		    k <= 6 ? 30 : 13);
 		if (k == 3) {
 			xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
 			    sizeof(*xr), NULL);
@@ -5293,7 +5298,20 @@ test_part_tags(void)
 		}
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, k != 1 ? PAGE : 3,
 		    &pg);
-		if (k >= 2) {
+		if (k == 5 || k == 6) {
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[1],
+			    &pg);
+			CHECK(pg.bsMCA[11].tag.num == ADVFS_W32(10));
+			pg.bsMCA[11].tag.num = ADVFS_W32(30);
+			if (k == 6) {
+				pg.bsMCA[10].nextVdIndex = 0;
+				memset(&pg.bsMCA[10].nextMCId, 0,
+				    sizeof(pg.bsMCA[10].nextMCId));
+			}
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[1],
+			    &pg);
+		}
+		if (k == 2 || k == 3) {
 			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT,
 			    chain.page, &pg);
 			CHECK(pg.bsMCA[chain.cell].tag.num == ADVFS_W32(10));
@@ -5314,6 +5332,12 @@ test_part_tags(void)
 			CHECK(fsck("-y d.img") == 4);
 			CHECK(strstr(out, ", or they are of file 10, whose map "
 			    "went on there\n") != NULL);
+			continue;
+		}
+		if (k == 6) {
+			CHECK(fsck("-y d.img") == 4);
+			CHECK(strstr(out, "tag 30 does not lead to its file, "
+			    "which has no name") != NULL);
 			continue;
 		}
 		CHECK(fsck("-y d.img") == 1);

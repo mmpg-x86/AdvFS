@@ -236,6 +236,7 @@ mcell, then the other one is the file.
 | `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too in the case below. |
 | `tag <n> does not lead to its file, which has a name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too. |
 | `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file tag `<n>` again if nothing else uses it and no other mcell starts a file with it, and a new tag otherwise. |
+| `volume <v>: mcell <p>.<c> has a file with tag <n>, but later mcells and a name have tag <m>` | Gives the file tag `<m>`, and so its name. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`.  For an empty file see below. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>, and it is not known which file it belongs to` | Nothing.  See below. |
 | `volume <v>: mcell <p>.<c> has a part of file <n>, which has a name, but its tag and its first mcell are lost` | Keeps these mcells and their blocks.  See [A file without its start](#a-file-without-its-start). |
@@ -247,6 +248,9 @@ The exception is a directory that is not damaged and is empty, or has only
 names of the form `#<tag>`, when its tag is free.  A run that ends half way can
 leave a new `lost+found` like that.  `-p` gives it its tag back, and it gets a
 name `#<tag>` in a new `lost+found`.
+
+The tag in the first mcell of a file can be wrong.  If the next mcells of its map
+have another one that is free, and a name has that too, the file gets this one.
 
 The mcell can also be a copy of that of file `<m>`, which has overwritten it.
 Then file `<n>` is lost.  `-y` frees its tag, with `tag <n> has no valid mcell`,
