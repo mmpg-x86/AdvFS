@@ -383,6 +383,9 @@ struct t64_log_end {
 	advfs_log_rec_addr_t last;	/* the last record */
 	u32 incomplete;			/* transactions without an end */
 	bool skipped;			/* damaged, and not replayed */
+	/* Pages that were newer on the disk: the log was damaged later */
+	u32 newer;
+	bool unsure;			/* it is not known if there are any */
 };
 
 struct t64_jnl;
@@ -628,6 +631,7 @@ void t64_buf_drop(struct t64_buf *b);
 void t64_buf_put(struct t64_buf *b);
 bool t64_buf_pin(struct t64_buf *b);
 void t64_buf_unpin(struct t64_buf *b);
+const u8 *t64_buf_pinned(struct t64_vol *vol, u32 blk);
 int t64_vol_write_pinned(struct t64_vol *vol);
 int t64_page_read(struct t64_vol *vol, u32 blk, u32 off, void *buf, size_t len);
 int t64_page_copy(struct t64_vol *vol, u32 blk, void *buf);

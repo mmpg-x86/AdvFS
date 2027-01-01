@@ -57,6 +57,7 @@ typedef unsigned int gfp_t;
 #define container_of(p, t, m)	((t *)((char *)(p) - offsetof(t, m)))
 #define min(a, b)		((a) < (b) ? (a) : (b))
 #define max(a, b)		((a) > (b) ? (a) : (b))
+#define min_t(t, a, b)		min((t)(a), (t)(b))
 #define ALIGN(x, a)		(((x) + (a) - 1) / (a) * (a))
 #define GENMASK(h, l)		((2U << (h)) - (1U << (l)))
 #define ARRAY_SIZE(a)		(sizeof(a) / sizeof((a)[0]))
@@ -109,6 +110,7 @@ void sim_free(const void *p);
 #define kvzalloc(s, f)		sim_alloc(s, true)
 #define kmalloc(s, f)		sim_alloc(s, false)
 #define kvmalloc(s, f)		sim_alloc(s, false)
+#define kvcalloc(n, s, f)	sim_alloc((size_t)(n) * (s), true)
 #define kvmalloc_array(n, s, f)	sim_alloc((size_t)(n) * (s), false)
 #define kfree(p)		sim_free(p)
 #define kvfree(p)		sim_free(p)
@@ -148,6 +150,15 @@ static inline u32 sim_find_bit(const unsigned long *m, u32 n, u32 i,
 	return i;
 }
 
+static inline u32 bitmap_weight(const unsigned long *m, u32 n)
+{
+	u32 i, set = 0;
+
+	for (i = 0; i < n; i++)
+		set += test_bit(i, m);
+	return set;
+}
+
 struct list_head {
 	struct list_head *next, *prev;
 };
@@ -173,6 +184,11 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h)
 	n->prev = h->prev;
 	h->prev->next = n;
 	h->prev = n;
+}
+
+static inline void list_add(struct list_head *n, struct list_head *h)
+{
+	list_add_tail(n, h->next);
 }
 
 static inline void list_del_init(struct list_head *n)
