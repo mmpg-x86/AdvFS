@@ -2269,15 +2269,18 @@ static bool
 check_sbm_place(struct ck *ck, advfs_volume_t *v)
 {
 	const advfs_map_t *m = &v->rsv[ADVFS_RSV_SBM];
+	const uint32_t at = m->nrun > 0 ? m->run[0].blk : 0;
+	const uint32_t npages = m->npages;
 	uint32_t blk, len;
 
+	/* This can load the map again, and fail */
 	if (advfs_vol_sbm_placed(ck->dom, v))
 		return true;
 	blk = advfs_sbm_place(v->vd, v->pgs);
 	len = (v->pgs - 1U) / ADVFS_SBM_BITS + 1U;
 	(void)prob(ck, NOFIX, "volume %u: the storage bitmap has %u pages and "
 	    "starts at block %u, but on a volume of this size it has %u and "
-	    "starts at block %u", v->vd, m->npages, m->run[0].blk, len, blk);
+	    "starts at block %u", v->vd, npages, at, len, blk);
 	return false;
 }
 

@@ -1439,18 +1439,6 @@ advfs_sbm_place(uint32_t vd, uint32_t pgs)
 	return blk < first ? first : blk;
 }
 
-/*
- * Whether the storage bitmap of volume 1 cannot be at the place for a size: what
- * is there does not have the files of the volume itself.  If it is at another
- * place, that one alone never proves that it is the right one, as a file can
- * have a copy of a bitmap.
- */
-static bool
-sbm_not_for(advfs_volume_t *v, const advfs_bmt_page_t *rbmt, uint32_t cnt)
-{
-	return v->vd == 1 && !sbm_there(v, rbmt, advfs_sbm_place(1, cnt));
-}
-
 bool
 advfs_vol_sbm_doubt(advfs_volume_t *v)
 {
@@ -1640,6 +1628,7 @@ struct fend {
 	uint32_t		 end;
 	uint32_t		 blk, cnt;	/* look for these blocks */
 	uint32_t		 nfound;	/* extents that have some */
+	advfs_sbm_page_t	*own;	/* mark the blocks of all files here */
 };
 
 /* Whether the storage bitmap has the block as in use */
@@ -1684,7 +1673,7 @@ chain_page(const struct fend *e, enum advfs_rsv file, uint32_t vd,
 static void
 extents_end(struct fend *e, const advfs_extent_t *x, uint32_t n, uint32_t next)
 {
-	uint32_t i, blk, page, end, cnt, last;
+	uint32_t i, k, blk, page, end, cnt, last;
 
 	for (i = 0; i < n; i++) {
 		blk = ADVFS_R32(x[i].vdBlk);
@@ -1697,6 +1686,9 @@ extents_end(struct fend *e, const advfs_extent_t *x, uint32_t n, uint32_t next)
 			cnt = e->v->dev_pgs - blk;
 		last = blk + cnt - 1U;
 		e->nfound += blk < e->blk + e->cnt && last >= e->blk;
+		for (k = blk; e->own != NULL && k <= last &&
+		    k < ADVFS_SBM_BITS; k++)
+			e->own->map[k / 32U] |= ADVFS_W32(1U << (k % 32U));
 		if (last >= e->end && (e->all || (blk_used(e, blk) &&
 		    blk_used(e, last))))
 			e->end = last + 1U;
@@ -1791,6 +1783,58 @@ files_end(advfs_dom_t *dom, advfs_volume_t *v, bool all)
 	return e.end;
 }
 
+/* How many blocks are in use in only one of these: the first page of a storage
+ * bitmap at block blk, and own */
+static uint32_t
+sbm_diff(advfs_volume_t *v, uint32_t blk, const advfs_sbm_page_t *own)
+{
+	advfs_sbm_page_t pg;
+	uint32_t i, x, n = 0;
+
+	if (vol_read(v, blk, &pg) != ADVFS_E_OK)
+		return UINT32_MAX;
+	for (i = 0; i < ADVFS_SBM_WORDS; i++) {
+		for (x = pg.map[i] ^ own->map[i]; x != 0; x &= x - 1U)
+			n++;
+	}
+	return n;
+}
+
+/*
+ * Whether the storage bitmap of volume 1 cannot be at the place for a size:
+ * what is there does not have the files of the volume itself.  If it is at
+ * another place, that one alone never proves that it is the right one, as a
+ * file can have a copy of a bitmap.
+ *
+ * Old data behind the end of the volume can have these few blocks by chance.
+ * But it is far from what the files of the volume have, and the bitmap is not.
+ */
+static bool
+sbm_not_for(advfs_dom_t *dom, advfs_volume_t *v, const advfs_bmt_page_t *rbmt,
+    uint32_t cnt)
+{
+	advfs_sbm_page_t own;
+	struct fend e = { .dom = dom, .v = v, .page = UINT32_MAX,
+	    .all = true, .own = &own };
+	const uint32_t place = advfs_sbm_place(1, cnt);
+	const advfs_extent_rec_t *xr = advfs_rec_find(
+	    &rbmt->bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	uint32_t far;
+
+	if (v->vd != 1)
+		return false;
+	if (!sbm_there(v, rbmt, place))
+		return true;
+	if (xr == NULL)
+		return false;
+	memset(&own, 0, sizeof(own));
+	files_scan(&e, v);
+	far = sbm_diff(v, place, &own);
+	return far != UINT32_MAX && far >= ADVFS_SBM_BITS / 8U &&
+	    sbm_diff(v, ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk), &own) <
+	    far / 8U;
+}
+
 bool
 advfs_vol_sbm_placed(advfs_dom_t *dom, advfs_volume_t *v)
 {
@@ -1804,6 +1848,9 @@ advfs_vol_sbm_placed(advfs_dom_t *dom, advfs_volume_t *v)
 
 	if (m->nrun != 1 || m->run[0].vd != v->vd)
 		return false;
+	/* files_scan() loads the map again, which can fail */
+	e.blk = m->run[0].blk;
+	e.cnt = m->npages;
 	/* If it is not known which size is right, any of them will do */
 	for (i = 0; i < sizeof(size) / sizeof(size[0]); i++) {
 		if (size[i] > MSFS_RESERVED_BLKS && m->npages == (size[i] -
@@ -1818,11 +1865,9 @@ advfs_vol_sbm_placed(advfs_dom_t *dom, advfs_volume_t *v)
 	    vol_read(v, MSFS_RESERVED_BLKS, &rbmt) != ADVFS_E_OK ||
 	    advfs_bmt_page_validate(&rbmt) != ADVFS_E_OK ||
 	    !sbm_there(v, &rbmt, m->run[0].blk) ||
-	    !sbm_not_for(v, &rbmt, v->pgs))
+	    !sbm_not_for(dom, v, &rbmt, v->pgs))
 		return false;
 	/* And no file has its blocks: only its own record leads there */
-	e.blk = m->run[0].blk;
-	e.cnt = m->npages;
 	files_scan(&e, v);
 	return e.nfound == 1U;
 }
@@ -1931,7 +1976,7 @@ vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
 	 * other one, and no file is behind it */
 	made = dom != NULL ? size_made(v, s, pg, sbm) : 0;
 	if (made == v->vd_blk_cnt || (made != 0 && v->vd_blk_cnt != 0 &&
-	    !sbm_not_for(v, pg, v->vd_blk_cnt)) ||
+	    !sbm_not_for(dom, v, pg, v->vd_blk_cnt)) ||
 	    (made != 0 && files_end(dom, v, true) > made))
 		made = 0;
 	if (made != 0)

@@ -2548,9 +2548,11 @@ test_sbm_told(void)
 	CHECK(strstr(out, "but on a volume of this size") == NULL);
 }
 
-/* Another size in one place, or in both, of a volume on a larger device */
+/* Another size in one place, or in both, of a volume on a larger device.  copy:
+ * what is at the place of the bitmap for that size, 1 a copy of it, 2 all
+ * blocks in use, 3 old data that has those of the volume itself by chance */
 static void
-put_size(const char *name, uint32_t both, uint32_t cnt, bool copy)
+put_size(const char *name, uint32_t both, uint32_t cnt, uint32_t copy)
 {
 	const size_t mine = ADVFS_VOL_MEMBER_TBL_OFF;
 	advfs_vol_member_t vm;
@@ -2559,6 +2561,7 @@ put_size(const char *name, uint32_t both, uint32_t cnt, bool copy)
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
 	char path[64];
+	uint32_t i, x = 1;
 	int rc, fd;
 
 	CHECK(open_dom(&dom, name) == ADVFS_E_OK);
@@ -2581,6 +2584,10 @@ put_size(const char *name, uint32_t both, uint32_t cnt, bool copy)
 		return;
 	/* Behind the end that the volume had */
 	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	for (i = 8; copy >= 2 && i < sizeof(sbm); i++) {
+		x = x * 1103515245U + 12345U;
+		sbm[i] |= copy == 2 ? 0xff : (uint8_t)(x >> 16);
+	}
 	fd = open(path, O_WRONLY);
 	CHECK(fd >= 0 && pwrite(fd, sbm, sizeof(sbm), (off_t)advfs_sbm_place(1,
 	    cnt) * ADVFS_PGSZ) == (ssize_t)sizeof(sbm));
@@ -2593,30 +2600,38 @@ put_size(const char *name, uint32_t both, uint32_t cnt, bool copy)
  *	1  in both, as an older fsck wrote it: that is no damage
  *	2  in both, and there is a bitmap at the place for that size
  *	3  the same in one place
+ *	4  in one place, and all blocks of the page there are in use
+ *	5  the same in both
+ *	6  in one place, and old data is there
+ *	7  the same in both
  */
 static void
 test_sbm_larger(void)
 {
 	advfs_dom_t dom;
 	uint32_t k, cnt;
+	bool both;
 
-	for (k = 0; k < 4; k++) {
+	for (k = 0; k < 8; k++) {
+		both = k == 1 || k == 2 || k == 5 || k == 7;
 		printf("== the bitmap is that of a smaller volume, %u\n", k);
 		CHECK(sh("cp clean.img t.img && truncate -s 256M t.img") == 0);
 		CHECK(open_dom(&dom, "t.img") == ADVFS_E_OK);
 		cnt = dom.vol[0].vd_blk_cnt;
 		advfs_dom_close(&dom);
-		put_size("t.img", k == 1 || k == 2, 3U * cnt, k >= 2);
+		put_size("t.img", both, 3U * cnt, k / 2U);
 		CHECK(sh("cp t.img u.img") == 0);
-		CHECK(fsck("-y t.img") == (k == 0 ? 1 : k == 1 ? 0 : 4));
-		if (k > 0)
+		if (k == 2 || k == 3 || both)
+			CHECK(fsck("-p u.img") == (k == 2 || k == 3 ? 4 : 0));
+		CHECK(fsck("-y t.img") == (k == 2 || k == 3 ? 4 : !both));
+		if (k == 2 || k == 3 || both)
 			CHECK(sh("cmp t.img u.img") == 0);
-		if (k >= 2)
+		if (k == 2 || k == 3)
 			continue;
 		CHECK(fsck("--strict t.img") == 0);
 		CHECK(fsck("-p t.img") == 0);
 		CHECK(open_dom(&dom, "t.img") == ADVFS_E_OK);
-		CHECK(dom.vol[0].vd_blk_cnt == (k == 0 ? cnt : 3U * cnt));
+		CHECK(dom.vol[0].vd_blk_cnt == (both ? 3U * cnt : cnt));
 		advfs_dom_close(&dom);
 	}
 }
