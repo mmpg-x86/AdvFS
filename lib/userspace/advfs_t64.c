@@ -414,6 +414,7 @@ map_read(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 	advfs_mcell_t mc;
 	struct loop loop = { { 0, 0, 0 }, 0, 0 };
 	uint32_t n, len, seg, tag, nst = 0, i;
+	uint32_t of;			/* the stripe of what was cut off */
 	uint32_t want = 0, have = 0;	/* mcells of the map, or the stripe */
 	const bool holes = part;
 	bool stripe, broken;
@@ -430,6 +431,7 @@ map_read(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 	}
 	tag = mc.tag.num;
 	stripe = ADVFS_R32(xr->type) == ADVFS_BSXMT_STRIPE;
+	of = ADVFS_R32(xr->rsvd[0]);
 	part |= !rsvd && advfs_t64_part(&mc);
 	seg = ADVFS_R32(xr->segmentSize);
 	if (stripe && (seg == 0 || seg > UINT32_MAX / ADVFS_MAX_VDI)) {
@@ -514,6 +516,12 @@ map_read(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 	}
 	if (rc == ADVFS_E_OK && cur != NULL && have < want)
 		map_short(cur);
+	/* The last one leads nowhere, and not to an mcell on no volume.  No
+	 * number tells if a stripe is missing, but only what was cut off can
+	 * be a single one.  Without a clone it does not say which one. */
+	if (rc == ADVFS_E_OK && (c.page != 0 || c.cell != 0 ||
+	    (stripe && !part && of == 0 && nst == 1U)))
+		map_short(map);
 	if (stripe) {
 		map->nstripe = nst;
 		map->seg = seg;

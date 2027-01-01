@@ -571,7 +571,8 @@ class Bitfile:
                     cells[-1].set_next(new[0])
                 cells += new
             self.put_xtnts(None, 1, cells, (
-                2, self.stripe + 1 if self.stripe is not None else 0,
+                2, self.stripe + 1
+                if self.stripe is not None and self.clone_id else 0,
                 self.stripes[1]))
             return
         if not v4 and not self.npages:

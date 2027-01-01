@@ -18,7 +18,7 @@ import mktru64
 
 PG = 8192
 MCELL = 292
-R_XTNTS, R_ATTR, R_DEL_LIST, R_STAT = 1, 2, 14, 255
+R_XTNTS, R_ATTR, R_SHADOW, R_DEL_LIST, R_STAT = 1, 2, 6, 14, 255
 NOT_COMPLETE = 'not complete: the file is that of a clone'
 CUT = ('/cut', '/cut2')
 # What cannot be proved: from a damaged list, and where the original has new
@@ -65,7 +65,7 @@ class Image:
                  for off in range(page + 16, page + 16 + 28 * MCELL, MCELL)]
         first = [c for c in cells if c.num and c.set in (1, 2) and
                  R_XTNTS in c.recs and R_ATTR in c.recs]
-        self.all = first
+        self.all, self.cells = first, cells
         self.ends = [c for c in first if c.set == 2 and R_STAT not in c.recs]
         self.parts, self.files, self.others = {}, {}, []
         for name in tags:
@@ -304,17 +304,39 @@ def whole_file(t, v):
     i = Image(data, ())
     own, = [c for c in i.all if c.num == num and c.set == 2]
     orig, = [c for c in i.all if c.num == num and c.set == 1]
-    for what, at, val in (
+    # The map of the first stripe leads to that of the second one
+    lead, = [c for c in i.cells if c.num == num and c.set == 2 and
+             R_SHADOW in c.recs and c.vd != 0]
+    for what, at, *vals in (
             ('fileset of the clone', own.off + 16, 0x77),
             ('pages in a row in the clone', own.recs[R_XTNTS] + 24, 1),
-            ('pages in a row in the original', orig.recs[R_XTNTS] + 24, 1)):
+            ('pages in a row in the original', orig.recs[R_XTNTS] + 24, 1),
+            ('volume of the second stripe', lead.off + 4, 0),
+            ('second stripe', lead.off, 0, 0)):
         new = bytearray(data)
-        struct.pack_into('<I', new, at, val)
+        struct.pack_into('<%dI' % len(vals), new, at, *vals)
         with open(img, 'wb') as f:
             f.write(new)
         rc, log = t.salvage(img)
         if rc != 4 or '"whole" (tag' not in log:
             fail(case, what + ': /whole is not named', log)
+
+
+def no_clone(t, v):
+    """What was cut off from a striped file without a clone does not say which
+    stripe it is.  Its blocks still belong to it."""
+    c = mktru64.Case(t.tmp, v + 'stripe-cut')
+    s = mktru64.FileSet(c.domain(version=int(v[1])), 'set')
+    n = s.file('/cut', 64 * PG)
+    n.bf.stripes = (4, 8)
+    n.bf.cut(20)
+    n.size = n.bf.npages * PG
+    s.put_stat(n)
+    c.dom.finish()
+    c.dom.close()
+    got, log = t.text(0, '-n', c.base + '.img')
+    if 'no file has' in log or ' deleted files, or ends' not in log:
+        fail(v + 'stripe-cut', '-n: exit status', got, log)
 
 
 def main(argv):
@@ -329,6 +351,7 @@ def main(argv):
             damaged(t, v)
             stripes(t, v)
             whole_file(t, v)
+            no_clone(t, v)
     finally:
         t.remove()
         shutil.rmtree(t.tmp)
