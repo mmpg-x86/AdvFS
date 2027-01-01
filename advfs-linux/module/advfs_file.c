@@ -970,9 +970,8 @@ int advfs_getattr(advfs_idmap_t *idmap, const struct path *path,
 /* lsattr and chattr, as far as the flags on disk go */
 #define ADVFS_FL_SUPPORTED	(FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL)
 
-void advfs_set_inode_flags(struct inode *inode)
+void advfs_set_inode_flags(struct inode *inode, uint32_t bsd)
 {
-	uint32_t bsd = ADVFS_I(inode)->bsd_flags;
 	unsigned int flags = 0;
 
 	if (bsd & (ADVFS_UF_IMMUTABLE | ADVFS_SF_IMMUTABLE))
@@ -982,18 +981,45 @@ void advfs_set_inode_flags(struct inode *inode)
 	inode_set_flags(inode, flags, S_IMMUTABLE | S_APPEND);
 }
 
-int advfs_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa)
+void advfs_fill_fileattr(const struct inode *inode, uint32_t bsd,
+    advfs_fileattr_t *fa)
 {
-	struct inode *inode = d_inode(dentry);
 	u32 flags = 0;
 
 	if (IS_IMMUTABLE(inode))
 		flags |= FS_IMMUTABLE_FL;
 	if (IS_APPEND(inode))
 		flags |= FS_APPEND_FL;
-	if (ADVFS_I(inode)->bsd_flags & ADVFS_UF_NODUMP)
+	if (bsd & ADVFS_UF_NODUMP)
 		flags |= FS_NODUMP_FL;
 	fileattr_fill_flags(fa, flags);
+}
+
+/* What chattr wants, as the flags on disk. The others in @bsd stay. */
+int advfs_take_fileattr(const advfs_fileattr_t *fa, uint32_t *bsd)
+{
+	if (fileattr_has_fsx(fa) || fa->flags & ~ADVFS_FL_SUPPORTED)
+		return -EOPNOTSUPP;
+	/* One that is set stays what it is, the owner's or that of root */
+	if (!(fa->flags & FS_IMMUTABLE_FL))
+		*bsd &= ~(ADVFS_UF_IMMUTABLE | ADVFS_SF_IMMUTABLE);
+	else if (!(*bsd & ADVFS_UF_IMMUTABLE))
+		*bsd |= ADVFS_SF_IMMUTABLE;
+	if (!(fa->flags & FS_APPEND_FL))
+		*bsd &= ~(ADVFS_UF_APPEND | ADVFS_SF_APPEND);
+	else if (!(*bsd & ADVFS_UF_APPEND))
+		*bsd |= ADVFS_SF_APPEND;
+	*bsd &= ~ADVFS_UF_NODUMP;
+	if (fa->flags & FS_NODUMP_FL)
+		*bsd |= ADVFS_UF_NODUMP;
+	return 0;
+}
+
+int advfs_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa)
+{
+	struct inode *inode = d_inode(dentry);
+
+	advfs_fill_fileattr(inode, ADVFS_I(inode)->bsd_flags, fa);
 	return 0;
 }
 
@@ -1004,26 +1030,19 @@ int advfs_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
 	struct inode *inode = d_inode(dentry);
 	struct advfs_inode_info *ii = ADVFS_I(inode);
 	uint32_t bsd = ii->bsd_flags;
+	int err;
 
 	if (advfs_is_shutdown(inode->i_sb))
 		return -EIO;
-	if (fileattr_has_fsx(fa) || fa->flags & ~ADVFS_FL_SUPPORTED)
-		return -EOPNOTSUPP;
+	err = advfs_take_fileattr(fa, &bsd);
+	if (err)
+		return err;
 	/* A quota file that is in use stays immutable */
 	if (IS_NOQUOTA(inode))
 		return -EPERM;
 
-	bsd &= ~(ADVFS_UF_NODUMP | ADVFS_UF_IMMUTABLE | ADVFS_SF_IMMUTABLE |
-	    ADVFS_UF_APPEND | ADVFS_SF_APPEND);
-	if (fa->flags & FS_IMMUTABLE_FL)
-		bsd |= ADVFS_SF_IMMUTABLE;
-	if (fa->flags & FS_APPEND_FL)
-		bsd |= ADVFS_SF_APPEND;
-	if (fa->flags & FS_NODUMP_FL)
-		bsd |= ADVFS_UF_NODUMP;
-
 	WRITE_ONCE(ii->bsd_flags, bsd);
-	advfs_set_inode_flags(inode);
+	advfs_set_inode_flags(inode, bsd);
 	inode_set_ctime_current(inode);
 	mark_inode_dirty(inode);
 	return 0;

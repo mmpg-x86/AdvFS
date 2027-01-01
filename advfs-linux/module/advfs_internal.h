@@ -1029,7 +1029,10 @@ extern const struct export_operations advfs_export_ops;
 int advfs_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa);
 int advfs_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
     advfs_fileattr_t *fa);
-void advfs_set_inode_flags(struct inode *inode);
+void advfs_set_inode_flags(struct inode *inode, uint32_t bsd);
+void advfs_fill_fileattr(const struct inode *inode, uint32_t bsd,
+    advfs_fileattr_t *fa);
+int advfs_take_fileattr(const advfs_fileattr_t *fa, uint32_t *bsd);
 int advfs_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *iattr);
 

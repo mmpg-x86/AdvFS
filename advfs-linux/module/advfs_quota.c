@@ -140,7 +140,7 @@ static int advfs_quota_off(struct super_block *sb, int type)
 	if (!err) {
 		inode_lock(inode);
 		inode_set_flags(inode, 0, S_NOATIME | S_IMMUTABLE);
-		advfs_set_inode_flags(inode);
+		advfs_set_inode_flags(inode, ADVFS_I(inode)->bsd_flags);
 		inode_unlock(inode);
 	}
 	iput(inode);

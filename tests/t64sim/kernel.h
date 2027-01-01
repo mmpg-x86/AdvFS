@@ -84,6 +84,7 @@ void trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #define LINUX_VERSION_CODE KERNEL_VERSION(7, 1, 0)
 typedef struct mnt_idmap advfs_idmap_t;
+typedef struct file_kattr advfs_fileattr_t;
 struct dentry;
 struct folio;
 struct iattr;

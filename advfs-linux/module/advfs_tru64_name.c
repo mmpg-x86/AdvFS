@@ -1005,4 +1005,6 @@ const struct inode_operations t64_rw_dir_iops = {
 	.getattr	= t64_getattr,
 	.setattr	= t64_setattr,
 	.listxattr	= t64_listxattr,
+	.fileattr_get	= t64_fileattr_get,
+	.fileattr_set	= t64_fileattr_set,
 };

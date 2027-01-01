@@ -831,6 +831,10 @@ int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
 	struct inode *inode = d_inode(path->dentry);
 
 	generic_fillattr(idmap, request_mask, inode, stat);
+	generic_fill_statx_attr(inode, stat);
+	stat->attributes_mask |= STATX_ATTR_NODUMP;
+	if (READ_ONCE(T64_I(inode)->flags) & ADVFS_UF_NODUMP)
+		stat->attributes |= STATX_ATTR_NODUMP;
 	stat->dev = T64_I(inode)->set->dev;
 	stat->blksize = ADVFS_PGSZ;
 	if (!(request_mask & STATX_DIOALIGN) || !S_ISREG(inode->i_mode))
@@ -991,6 +995,8 @@ static const struct inode_operations t64_file_iops = {
 	.setattr	= t64_setattr,
 	.listxattr	= t64_listxattr,
 	.fiemap		= t64_fiemap,
+	.fileattr_get	= t64_fileattr_get,
+	.fileattr_set	= t64_fileattr_set,
 };
 
 static const struct inode_operations t64_fast_symlink_iops = {
@@ -1179,6 +1185,8 @@ static const struct file_operations t64_dir_fops = {
 
 static const struct inode_operations t64_dir_iops = {
 	.lookup		= t64_lookup,
+	.fileattr_get	= t64_fileattr_get,
+	.fileattr_set	= t64_fileattr_set,
 	.getattr	= t64_getattr,
 	.setattr	= t64_setattr,
 	.listxattr	= t64_listxattr,
@@ -1263,6 +1271,10 @@ int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	    le32_to_cpu(st->umtime) % NSEC_PER_SEC);
 	inode_set_ctime(inode, (s32)le32_to_cpu(st->ctime),
 	    le32_to_cpu(st->uctime) % NSEC_PER_SEC);
+	ti->flags = le32_to_cpu(st->flags);
+	/* Nothing could take them from other files */
+	if (S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode))
+		advfs_set_inode_flags(inode, ti->flags);
 	rdev = le32_to_cpu(st->rdev);
 	ti->vd = vd;
 	ti->mcid = mcid;
@@ -1420,6 +1432,7 @@ static struct inode *t64_alloc_inode(struct super_block *sb)
 	advfs_uw_init_inode(&ti->uw);
 	ti->size_cuts = 0;
 	ti->stored_size = 0;
+	ti->flags = 0;
 	return &ti->vfs_inode;
 }
 

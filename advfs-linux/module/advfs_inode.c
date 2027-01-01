@@ -3644,7 +3644,7 @@ static int advfs_fill_inode(struct inode *inode)
 		i_gid_write(inode, ADVFS_R32(fst.advfs_st_gid));
 		inode->i_size = (loff_t)ADVFS_R64(fst.advfs_st_size);
 		ADVFS_I(inode)->bsd_flags = ADVFS_R32(fst.advfs_st_flags);
-		advfs_set_inode_flags(inode);
+		advfs_set_inode_flags(inode, ADVFS_I(inode)->bsd_flags);
 		if (inode->i_size < 0 || inode->i_size > sb->s_maxbytes) {
 			advfs_corrupt(sb, "tag %u: impossible size %lld\n",
 			    ii->tag.num, inode->i_size);

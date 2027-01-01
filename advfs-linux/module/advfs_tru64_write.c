@@ -721,6 +721,39 @@ int t64_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
 	return 0;
 }
 
+/* lsattr and chattr. Tru64 stores these flags, but only for programs. */
+int t64_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa)
+{
+	struct inode *inode = d_inode(dentry);
+
+	advfs_fill_fileattr(inode, READ_ONCE(T64_I(inode)->flags), fa);
+	return 0;
+}
+
+/* The VFS has checked the permission to change these */
+int t64_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
+    advfs_fileattr_t *fa)
+{
+	struct inode *inode = d_inode(dentry);
+	struct t64_inode *ti = T64_I(inode);
+	u32 flags = ti->flags;
+	int err;
+
+	if (t64_is_shutdown(inode->i_sb))
+		return -EIO;
+	/* Each change of another file changes these */
+	if (t64_is_quota(ti))
+		return -EPERM;
+	err = advfs_take_fileattr(fa, &flags);
+	if (err)
+		return err;
+	WRITE_ONCE(ti->flags, flags);
+	advfs_set_inode_flags(inode, flags);
+	inode_set_ctime_current(inode);
+	mark_inode_dirty(inode);
+	return 0;
+}
+
 /*
  * The stat data. A crash after that must not show what was in new blocks before,
  * so what the file has for them goes to the volume before the size does. See
@@ -776,6 +809,7 @@ static int t64_store_inode(struct inode *inode)
 	ti->stored_size = t64_disk_size(inode);
 	put_unaligned_le64(ti->stored_size, &st->size);
 	st->mode = cpu_to_le32(inode->i_mode);
+	st->flags = cpu_to_le32(READ_ONCE(ti->flags));
 	t64_put_times(inode, st);
 	t64_txn_commit(sb);
 out:

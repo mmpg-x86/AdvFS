@@ -2062,6 +2062,132 @@ def few_links(name, old, opts):
         os.rename(other + '/three', few + '/three')
         umount()
 
+def file_flags(name, old, opts):
+    """chattr and lsattr: the flags that BSD has too, in the stat data"""
+    GET, SET = 0x80086601, 0x40086602
+    SYNC, IMMUTABLE, APPEND, NODUMP, NOATIME = 8, 16, 32, 64, 128
+    UF_NODUMP, UF_IMMUTABLE, ARCHIVED, SF_IMMUTABLE, SF_APPEND = 1, 2, 0x10000, 0x20000, 0x40000
+    def have(path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            return struct.unpack('<I', fcntl.ioctl(fd, GET, bytes(8))[:4])[0]
+        finally:
+            os.close(fd)
+    def chattr(path, flags, sync=False):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            fcntl.ioctl(fd, SET, struct.pack('<Q', flags))
+            if sync:
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+    def refused(want, what, f, *args):
+        try:
+            f(*args)
+        except OSError as e:
+            if e.errno != want:
+                fail('%s: %s: %s' % (name, what, e))
+        else:
+            fail('%s: %s: no error' % (name, what))
+    def stored(img, tag):
+        rec = mcell_of(img, tag)[1] + 24
+        while struct.unpack_from('<HB', img, rec)[1] != 255:
+            rec += (struct.unpack_from('<H', img, rec)[0] + 3) // 4 * 4
+        return rec + 4 + 56
+    put(old)
+    if not mount(opts):
+        return
+    d = M + '/new-flags'
+    os.mkdir(d)
+    want = {d + '/i': IMMUTABLE, d + '/a': APPEND, d + '/d': NODUMP, d + '/all': IMMUTABLE | APPEND | NODUMP,
+            d + '/none': 0, d + '/dir-i': IMMUTABLE, d + '/dir-a': APPEND}
+    for p in want:
+        if 'dir' in p:
+            os.mkdir(p)
+            open(p + '/old', 'w').close()
+        else:
+            with open(p, 'w') as f:
+                f.write('old')
+        if have(p):
+            fail('%s: a new file has flags' % name)
+    tags = {p: os.stat(p).st_ino for p in want}
+    os.symlink('none', d + '/link')
+    link = os.lstat(d + '/link').st_ino
+    for p in want:
+        chattr(p, want[p], True)
+    crash = get(len(old))
+    def check(what):
+        for p in want:
+            if have(p) != want[p]:
+                fail('%s%s: %s has flags %x' % (name, what, p, have(p)))
+        for p in '/i', '/all':
+            refused(errno.EPERM, 'write to ' + p + what, open, d + p, 'a')
+            refused(errno.EPERM, 'delete ' + p + what, os.unlink, d + p)
+            refused(errno.EPERM, 'chmod of ' + p + what, os.chmod, d + p, 0o600)
+            refused(errno.EPERM, 'attribute of ' + p + what, os.setxattr, d + p, 'user.x', b'1')
+        refused(errno.EPERM, 'truncate of a' + what, os.truncate, d + '/a', 0)
+        refused(errno.EPERM, 'no append to a' + what, open, d + '/a', 'r+')
+        with open(d + '/a', 'a') as f:
+            f.write('+')
+        refused(errno.EPERM, 'new file in dir-i' + what, open, d + '/dir-i/new', 'w')
+        refused(errno.EPERM, 'delete in dir-a' + what, os.unlink, d + '/dir-a/old')
+        open(d + '/dir-a/new', 'w').close()
+        refused(errno.EOPNOTSUPP, 'other flags' + what, chattr, d + '/none', NOATIME | SYNC)
+        refused(errno.EPERM, 'flags of a quota file' + what, chattr, M + '/quota.user', NODUMP)
+    check('')
+    umount()
+    clean = get(len(old))
+    judge(clean, name + ', flags')
+    for img, what in (clean, ' after a mount'), (crash, ' after a crash'):
+        put(img)
+        if not mount(opts):
+            continue
+        check(what)
+        umount()
+    img = bytearray(clean)
+    for p, x in want.items():
+        bits = sum(b for a, b in ((IMMUTABLE, SF_IMMUTABLE), (APPEND, SF_APPEND), (NODUMP, UF_NODUMP)) if x & a)
+        if struct.unpack_from('<I', img, stored(img, tags[p]))[0] != bits:
+            fail('%s: %s: wrong flags on the volume' % (name, p))
+    # A flag of the user from Tru64, and one that Linux does not know, which stays
+    at = stored(img, tags[d + '/none'])
+    struct.pack_into('<I', img, at, UF_IMMUTABLE | ARCHIVED)
+    # Nothing on Linux could take it from a link
+    struct.pack_into('<I', img, stored(img, link), SF_IMMUTABLE)
+    put(bytes(img))
+    if not mount(opts):
+        return
+    if have(d + '/none') != IMMUTABLE:
+        fail('%s: flags of Tru64: %x' % (name, have(d + '/none')))
+    os.unlink(d + '/link')
+    # Another flag does not make it one that only root can take away
+    chattr(d + '/none', IMMUTABLE | NODUMP)
+    umount()
+    img = get(len(old))
+    if struct.unpack_from('<I', img, stored(img, tags[d + '/none']))[0] != UF_IMMUTABLE | UF_NODUMP | ARCHIVED:
+        fail('%s: the flag of the owner is another one' % name)
+    if not mount(opts):
+        return
+    chattr(d + '/none', 0)
+    with open(d + '/none', 'a') as f:
+        f.write('+')
+    for p in want:
+        chattr(p, 0)
+    shutil.rmtree(d + '/dir-i')
+    umount()
+    img = get(len(old))
+    if struct.unpack_from('<I', img, stored(img, tags[d + '/none']))[0] != ARCHIVED:
+        fail('%s: a flag that Linux does not know is lost' % name)
+    judge(img, name + ', flags taken away')
+    # On a read-only mount they can be read
+    put(clean)
+    if mount(opts.replace('tru64_write,', '')):
+        if have(d + '/i') != IMMUTABLE or have(d + '/dir-a') != APPEND:
+            fail('%s: no flags on a read-only mount' % name)
+        refused(errno.EROFS, 'flags on a read-only mount', chattr, d + '/i', 0)
+        umount()
+    print('%s, flags: %d files' % (name, len(want)), flush=True)
+
 def tags_stay(name, old, opts):
     """Nothing but a lookup is allowed in .tags, and it cannot be removed"""
     put(old)
@@ -3040,6 +3166,7 @@ for name in [c for c in cases if c in me] or cases:
             names_full(rnd, name, old, opts)
             remove_all(name, old, opts)
             few_links(name, old, opts)
+            file_flags(name, old, opts)
             tags_stay(name, old, opts)
             empty_records(name, old, opts)
             record_behind(name, old, opts)

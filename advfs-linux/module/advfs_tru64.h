@@ -439,6 +439,7 @@ struct t64_inode {
 	struct advfs_unwritten uw;
 	/* Changes of the size to less, with map_lock */
 	u32 size_cuts;
+	u32 flags;			/* of the stat data, for chattr */
 	loff_t stored_size;		/* on the volume, with map_lock */
 	struct inode vfs_inode;
 };
@@ -584,6 +585,9 @@ struct t64_stat *t64_txn_stat(struct inode *inode);
 void t64_put_times(const struct inode *inode, struct t64_stat *st);
 int t64_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *attr);
+int t64_fileattr_get(struct dentry *dentry, advfs_fileattr_t *fa);
+int t64_fileattr_set(advfs_idmap_t *idmap, struct dentry *dentry,
+    advfs_fileattr_t *fa);
 int t64_write_inode(struct inode *inode, struct writeback_control *wbc);
 ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from);
 int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync);
