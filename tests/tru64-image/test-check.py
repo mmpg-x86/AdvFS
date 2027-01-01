@@ -72,6 +72,18 @@ class Test:
                 yield [first]
 
 
+def no_superblock(t, vols):
+    """All of the superblock is destroyed, on any of several volumes"""
+    for i, v in enumerate(vols):
+        with open(v, 'rb') as f, open(t.img, 'wb') as g:
+            data = bytearray(f.read())
+            data[8192:16384] = bytes(8192)
+            g.write(data)
+        rc, log = t.run(*vols[:i], t.img, *vols[i + 1:])
+        if rc != 4 or 'Volume %d: the superblock' % (i + 1) not in log:
+            fail(v, 'without a superblock: exit status', rc, log)
+
+
 def healthy(t):
     n = 0
     for vols in t.vols():
@@ -92,6 +104,7 @@ def healthy(t):
             rc, log = t.run(*vols, vols[0])
             if rc != 8 or 'are both volume' not in log:
                 fail(case, 'with a volume twice: exit status', rc, log)
+            no_superblock(t, vols)
     if n == 0:
         fail('no images in', t.images)
 
