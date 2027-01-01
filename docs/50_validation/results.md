@@ -461,10 +461,12 @@ changes one byte in a generated volume and asks `fsck_advfs -n` and `fixfdmn`.
 
 ## Honest gaps
 
-- The xfstests run on volumes in the Tru64 layout used code that is not on main
-  yet, and only the group quick.
-- Removing and renaming files and giving fragments back are not built, so they
-  are not tested.
+- The xfstests run on volumes in the Tru64 layout used code from before it was
+  merged, and only the group quick.
+- Removing and renaming files and giving fragments back are on main, with the
+  VM tests [`tru64-names.sh`](../../tests/vm/tru64-names.sh),
+  [`tru64-frags.sh`](../../tests/vm/tru64-frags.sh) and their crash tests. This
+  file does not record a run of them with that code.
 - No real Tru64 system has looked at anything that the project wrote. Nobody in
   the project has one.
 - No aged volume from real use is available. The public volumes are small test
