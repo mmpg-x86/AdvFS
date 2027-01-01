@@ -942,14 +942,22 @@ test_dir_gap(void)
 
 /*
  * The same for the first page of the root directory.  Its block is one of those
- * that mkfs set aside, and they never look like a leak.
- *	0  a hole  1  another place, which is free
+ * that mkfs set aside, and the others of them never look like a leak.
+ *	0  a hole  1  another place, which is free  2  one of the others
+ *	3  a page without an owner that was of another directory
+ * After -y said that all is well, -p has nothing to do.
  */
 static void
 test_root_gap(void)
 {
 	static const char *const names[] = { "one" };
 	static const uint32_t tags[] = { 20 };
+	static const char *const want[] = {
+		"tag 2 has a hole at the end, or two in a row, and blocks that "
+		"nothing uses can be from it",
+		"for its page 0, are marked free",
+		"for its page 0, are set aside by mkfs",
+		"directory 2 lacks pages: they can be in blocks" };
 	advfs_tag_record_t rec;
 	advfs_extent_rec_t *xr;
 	advfs_bmt_page_t pg;
@@ -957,7 +965,7 @@ test_root_gap(void)
 	uint32_t k;
 	int rc;
 
-	for (k = 0; k < 2; k++) {
+	for (k = 0; k < 4; k++) {
 		printf("== the root directory has lost its page, %u\n", k);
 		CHECK(sh("cp clean.img f.img") == 0);
 		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
@@ -973,17 +981,22 @@ test_root_gap(void)
 		if (xr == NULL)
 			return;
 		xr->firstXtnt.bsXA[0].vdBlk = k == 0 ?
-		    ADVFS_W32(ADVFS_XTNT_TERM) : ADVFS_W32(BLK + 50U);
+		    ADVFS_W32(ADVFS_XTNT_TERM) : k == 2 ? ADVFS_W32(100) :
+		    ADVFS_W32(BLK + 50U);
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT,
 		    rec.u.inuse.bfMCId.page, &pg);
+		if (k == 3) {
+			rc |= make_dir(&dom, 50, 21);
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 50U, 1, true);
+		}
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
 		CHECK(sh("cp f.img g.img") == 0);
 		CHECK(fsck("-p g.img") == 4);
 		CHECK(sh("cmp f.img g.img") == 0);
 		CHECK(fsck("-y g.img") == 1);
-		CHECK(strstr(out, k == 0 ? "directory 2 lacks pages: they can "
-		    "be in" : "for its page 0, are marked free") != NULL);
+		CHECK(strstr(out, want[k]) != NULL);
+		CHECK(fsck("-p g.img") == 0);
 		CHECK(fsck("--strict g.img") == 0);
 	}
 }
