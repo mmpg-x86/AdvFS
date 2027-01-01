@@ -1713,7 +1713,8 @@ class Names:
     def rename(self, rnd):
         if len(self.all) < 3:
             return
-        a, flag = rnd.choice(sorted(self.all)), rnd.choice((0, 0, 0, 0, 1, 2))     # NOREPLACE, EXCHANGE
+        a, flag = rnd.choice(sorted(self.all)), rnd.choice((0, 0, 0, 0, 1, 2, 4, 4))     # NOREPLACE, EXCHANGE, WHITEOUT
+        plain = flag in (0, 4)
         b = os.path.join(rnd.choice(self.dirs), self.name(rnd))
         if flag == 2 or rnd.random() < 0.4:
             b = rnd.choice(sorted(self.all))
@@ -1728,7 +1729,7 @@ class Names:
             want = errno.EINVAL
         elif a.startswith(b + '/'):
             want = errno.EINVAL if flag == 2 else errno.ENOTEMPTY
-        elif y and not flag and x is not y:
+        elif y and plain and x is not y:
             if is_dir[1] and not is_dir[0]:
                 want = errno.EISDIR
             elif is_dir[0] and not is_dir[1]:
@@ -1742,9 +1743,9 @@ class Names:
                 raise OSError(got, 'rename')
             fail('rename %d of %r to %r: %s, not %s' % (flag, a[-60:], b[-60:], os.strerror(got), os.strerror(want)))
             return
-        if want or (x is y and not flag):
+        if want or (x is y and plain):
             return                          # two names of a file stay as they are
-        if y and not flag:
+        if y and plain:
             y['links'] -= 1
             del self.all[b]
             if is_dir[1]:
@@ -1762,7 +1763,11 @@ class Names:
             return path
         self.all = {new(p): w for p, w in self.all.items()}
         self.dirs = [new(p) for p in self.dirs]
-        if flag != 2:
+        if flag == 4:                       # a device in place of the old name
+            d = os.stat(os.path.dirname(a))
+            self.all[a] = {'uid': 0, 'gid': d.st_gid if d.st_mode & stat.S_ISGID else 0, 'mode': stat.S_IFCHR,
+                           'links': 1, 'data': 0, 'ino': os.lstat(a).st_ino}
+        elif flag != 2:
             self.gone[a] = x
 
     def close(self, rnd=None):

@@ -26,6 +26,7 @@
 #define LINK_CHANGES	6	/* and a new name for a file */
 #define UNLINK_CHANGES	7	/* and the end of a name, or of a file */
 #define RENAME_CHANGES	12	/* all of them if it replaces a file */
+#define WHITEOUT_CHANGES 5	/* and a whiteout gets the old name */
 #define ENTRY_MIN	20	/* no free entry is made that is smaller */
 #define ATTR_BYTES	88	/* BSR_ATTR: t64_bf_attr has the first part */
 #define ATTR_CLIENT	offsetof(struct t64_bf_attr, data_safety)
@@ -607,10 +608,11 @@ static int t64_txn_begin_tag(struct super_block *sb, struct t64_set *set)
 	}
 }
 
-/* @dentry: its name, or NULL for a file without one, which is open as @file */
+/* @dentry: its name, or NULL for a file without one. The caller gets that in
+ * @nameless, still new, and with a link that it has to take away. */
 static int t64_new_file(advfs_idmap_t *idmap, struct inode *dir,
-    struct dentry *dentry, struct file *file, umode_t mode, dev_t rdev,
-    const char *target)
+    struct dentry *dentry, umode_t mode, dev_t rdev, const char *target,
+    struct inode **nameless)
 {
 	struct t64_new new = { .rdev = rdev, .target = target };
 	const int links = S_ISDIR(mode) ? 1 : 0;
@@ -660,9 +662,7 @@ static int t64_new_file(advfs_idmap_t *idmap, struct inode *dir,
 	if (!dentry) {
 		T64_I(inode)->deleting = true;
 		t64_txn_commit(sb);
-		/* This takes the link away */
-		d_tmpfile(file, inode);
-		unlock_new_inode(inode);
+		*nameless = inode;
 		return 0;
 	}
 	t64_dir_changed(dir, links, now);
@@ -683,16 +683,22 @@ fail:
 static int t64_new_name(advfs_idmap_t *idmap, struct inode *dir,
     struct dentry *dentry, umode_t mode, dev_t rdev, const char *target)
 {
-	return t64_new_file(idmap, dir, dentry, NULL, mode, rdev, target);
+	return t64_new_file(idmap, dir, dentry, mode, rdev, target, NULL);
 }
 
 static int t64_tmpfile(advfs_idmap_t *idmap, struct inode *dir,
     struct file *file, umode_t mode)
 {
 	int err = T64_SB(dir->i_sb)->jnl ? 0 : -EROFS;
+	struct inode *inode;
 
 	if (!err)
-		err = t64_new_file(idmap, dir, NULL, file, mode, 0, NULL);
+		err = t64_new_file(idmap, dir, NULL, mode, 0, NULL, &inode);
+	if (!err) {
+		/* This takes the link away */
+		d_tmpfile(file, inode);
+		unlock_new_inode(inode);
+	}
 	return finish_open_simple(file, err);
 }
 
@@ -928,8 +934,10 @@ static int t64_exchange(struct t64_moved *a, struct t64_moved *b)
 }
 
 /* @m gets the name @name at @slot, which was that of @old if there is one */
+/* @old: what had the new name. @whiteout: a file without a name, which gets the
+ * old one. Both can be NULL. */
 static int t64_move(struct t64_moved *m, const struct qstr *name,
-    const struct t64_slot *slot, struct inode *old)
+    const struct t64_slot *slot, struct inode *old, struct inode *whiteout)
 {
 	const bool is_dir = S_ISDIR(m->inode->i_mode), same = m->dir == m->to;
 	struct super_block *sb = m->dir->i_sb;
@@ -951,7 +959,8 @@ static int t64_move(struct t64_moved *m, const struct qstr *name,
 	if (!err && is_dir && !same)
 		err = t64_can_lose_dir(m->dir);
 	if (!err)
-		err = t64_txn_begin(sb, RENAME_CHANGES);
+		err = t64_txn_begin(sb, RENAME_CHANGES +
+		    (whiteout ? WHITEOUT_CHANGES : 0));
 	if (err)
 		return err;
 	now = current_time(m->dir);
@@ -965,8 +974,14 @@ static int t64_move(struct t64_moved *m, const struct qstr *name,
 	} else {
 		err = t64_txn_name(m->to, slot, name, m->inode, links, now);
 	}
-	if (!err)
+	if (!err && !whiteout)
 		err = t64_txn_remove_name(m->dir, &m->slot, m->inode);
+	if (!err && whiteout)
+		err = t64_txn_replace(m->dir, &m->slot, m->inode, whiteout);
+	if (!err && whiteout)
+		err = t64_txn_nlink(whiteout, 1, now);
+	if (!err && whiteout)
+		err = t64_txn_undelete(whiteout, m->dir);
 	if (!err && !same)
 		err = t64_txn_dir_stat(m->dir, is_dir ? -1 : 0, now);
 	if (!err)
@@ -981,6 +996,11 @@ static int t64_move(struct t64_moved *m, const struct qstr *name,
 	inode_set_ctime_to_ts(m->inode, now);
 	if (old)
 		t64_unnamed(old, nlink, now);
+	if (whiteout) {
+		inode_set_ctime_to_ts(whiteout, now);
+		set_nlink(whiteout, 1);
+		T64_I(whiteout)->deleting = false;
+	}
 	t64_txn_commit(sb);
 	return 0;
 }
@@ -993,10 +1013,11 @@ static int t64_rename(advfs_idmap_t *idmap, struct inode *old_dir,
 	struct t64_moved a = { .dir = old_dir, .to = new_dir,
 	    .inode = d_inode(old_dentry) };
 	struct t64_moved b = { .dir = new_dir, .to = old_dir, .inode = old };
+	struct inode *whiteout = NULL;
 	struct t64_slot slot;
 	int err;
 
-	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
 		return -EINVAL;
 	if (T64_I(old_dir)->set != T64_I(new_dir)->set)
 		return -EXDEV;
@@ -1015,10 +1036,21 @@ static int t64_rename(advfs_idmap_t *idmap, struct inode *old_dir,
 		err = t64_find_moved(&a, &old_dentry->d_name);
 	if (!err && (flags & RENAME_EXCHANGE))
 		err = t64_find_moved(&b, &new_dentry->d_name);
+	/* For overlayfs. If the rename fails, it is deleted like any other file
+	 * without a name. */
+	if (!err && (flags & RENAME_WHITEOUT)) {
+		err = t64_new_file(idmap, old_dir, NULL,
+		    S_IFCHR | WHITEOUT_MODE, WHITEOUT_DEV, NULL, &whiteout);
+		if (!err) {
+			clear_nlink(whiteout);
+			unlock_new_inode(whiteout);
+		}
+	}
 	if (err)
 		return err;
 	err = flags & RENAME_EXCHANGE ? t64_exchange(&a, &b) :
-	    t64_move(&a, &new_dentry->d_name, &slot, old);
+	    t64_move(&a, &new_dentry->d_name, &slot, old, whiteout);
+	iput(whiteout);
 	if (!err && (IS_DIRSYNC(old_dir) || IS_DIRSYNC(new_dir)))
 		err = t64_jnl_sync(old_dir->i_sb);
 	return err;
