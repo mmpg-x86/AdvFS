@@ -170,7 +170,7 @@ the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
 | 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main (PR 64 and 73) |
 | 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | On main (PR 73) |
 | 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | On main, without folders that have an index |
-| 10 | Clones: copy a page before it is overwritten | Not started |
+| 10 | Clones: copy a page before it is overwritten | [Design](tru64_clones.md), not started |
 | 7 | Folders with an index | Not started |
 | 8 | Writing property lists, making fragments, quota limits | Writing property lists is done, for `user.*`. The rest is not started |
 | 9 | Several volumes, striped files | Not started |
