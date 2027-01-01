@@ -180,6 +180,7 @@ struct ck {
 	bool		 sbm_kept;	/* a storage bitmap stays as it is */
 	bool		 waits;		/* hold is only for now */
 	bool		 hold;		/* only report */
+	bool		 each;		/* print all messages of a kind */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
 					 * its own, see check_missed() */
@@ -314,7 +315,7 @@ prob(struct ck *ck, enum sev sev, const char *fmt, ...)
 		ck->nkinds++;
 	}
 	if (i < MAX_KINDS && ck->kindcnt[i]++ >= MAX_MSGS &&
-	    !ck->opt->verbose) {
+	    !ck->opt->verbose && !ck->each) {
 		if (ck->kindcnt[i] == MAX_MSGS + 1U)
 			fprintf(ck->opt->out,
 			    "        (more of this kind are only counted)\n");
@@ -6558,13 +6559,110 @@ sbm_run(struct ck *ck, const struct volst *s, uint32_t from, uint32_t to,
 	}
 }
 
+/* Whether both a block that is in use, but marked free, and one that nothing
+ * uses, but allocated, are on the domain */
+static bool
+free_and_leaks(const struct ck *ck)
+{
+	bool lost = false, leak = false;
+	const struct volst *s;
+	uint32_t i, b;
+
+	for (i = 0; i < ck->dom->nvol; i++) {
+		s = &ck->vol[i];
+		for (b = 0; s->sbm != NULL && b < s->pgs; b++) {
+			lost |= bit_get(s->used, b) && !bit_get(s->sbm, b);
+			leak |= blk_leaked(s, b);
+		}
+	}
+	return lost && leak;
+}
+
+/* The blocks of a file at a run of its map that are marked free.  Returns how
+ * many of them stay so. */
+static uint32_t
+free_place(struct ck *ck, uint32_t num, const advfs_run_t *r)
+{
+	static const char fmt[] = "tag %u: blocks %u-%u of volume %u, for its "
+	    "page %u, are marked free: its data can be in blocks that nothing "
+	    "uses";
+	struct volst *s = vol_st(ck, r->vd);
+	uint32_t b, n, k, nfree = 0;
+
+	if (s == NULL || s->sbm == NULL)
+		return 0;
+	for (b = 0; b < r->cnt && r->blk + b < s->pgs; b += n) {
+		for (n = 0; n < r->cnt - b && r->blk + b + n < s->pgs &&
+		    !bit_get(s->sbm, r->blk + b + n); n++)
+			;
+		if (n == 0) {
+			n = 1;
+			continue;
+		}
+		/* If the bitmap can be at a wrong place, check_sbm() decides
+		 * what to do */
+		if (s->sbm_doubt && ck->opt->fix_all) {
+			fputs("        ", ck->opt->out);
+			fprintf(ck->opt->out, fmt, num, r->blk + b,
+			    r->blk + b + n - 1U, s->vd, r->page + b);
+			fputc('\n', ck->opt->out);
+			continue;
+		}
+		if (prob(ck, RISK, fmt, num, r->blk + b, r->blk + b + n - 1U,
+		    s->vd, r->page + b))
+			done(ck, advfs_sbm_modify(ck->dom, s->vd, r->blk + b, n,
+			    true), "writing the storage bitmap");
+		else
+			nfree += n;
+		for (k = 0; k < n; k++)		/* this was reported */
+			bit_set(s->sbm, r->blk + b + k);
+	}
+	return nfree;
+}
+
+/*
+ * If the map of a file leads to blocks that are marked free, it can be a wrong
+ * place.  The right one then looks like a leak.  Nothing tells that from a
+ * damaged bitmap with a leak, so only -y may free it, and it has to name the
+ * file.  Returns how many blocks were only reported.
+ */
+static uint32_t
+free_places(struct ck *ck)
+{
+	advfs_file_t f;
+	uint32_t num, i, nfree = 0;
+	int rc;
+
+	/* Later nothing tells any more which files these were */
+	ck->each = ck->opt->fix_all;
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+		if (ck->tag[num].state != T_FILE && ck->tag[num].state != T_DIR)
+			continue;
+		rc = advfs_file_open(ck->dom, num, &f);
+		if (rc != ADVFS_E_OK) {
+			if (rc == ADVFS_E_NOMEM)
+				ck->nomem = true;
+			continue;
+		}
+		for (i = 0; i < f.map.nrun; i++) {
+			if (f.map.run[i].blk < ADVFS_PERM_HOLE_START)
+				nfree += free_place(ck, num, &f.map.run[i]);
+		}
+		advfs_file_close(&f);
+	}
+	ck->each = false;
+	return nfree;
+}
+
 static void
 check_sbm(struct ck *ck)
 {
 	const bool hold = ck->hold;
-	uint32_t i, b, from;
+	uint32_t i, b, from, nfree = 0;
 	int what, prev;
 
+	if (!ck->incomplete && free_and_leaks(ck))
+		nfree = free_places(ck);
 	for (i = 0; i < ck->dom->nvol; i++) {
 		struct volst *s = &ck->vol[i];
 
@@ -6599,6 +6697,7 @@ check_sbm(struct ck *ck)
 			prev = what;
 		}
 	}
+	ck->res->nused -= nfree;	/* they only count as used here */
 	ck->hold = hold;
 }
 

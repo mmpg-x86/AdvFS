@@ -413,7 +413,8 @@ links them.  Mcells behind the size of the file are what a crash leaves when a
 file grows, and are leaks.
 
 If the map ends with an end entry exactly at the page where the mcell starts,
-and the blocks of the mcell are not allocated, it is a leak, which `-p` frees.
+and the blocks of the mcell are not allocated, it is a leak, which `-p` frees,
+except in the case of [blocks marked free](#blocks-marked-free-and-blocks-that-nothing-uses).
 
 Limit: a crash while something was written into a hole of a file that already
 had a larger size can leave mcells further on in the hole.  They look like
@@ -566,7 +567,9 @@ allocated, but that nothing used.` follows `<n> repairs written.`
 
 Limit: an entry in the middle of a file can be damaged so that it reads as a
 hole.  The file then looks like a sparse one, and `-p` frees the blocks of that
-hole.  The line with the number of freed blocks is the only sign.
+hole, except in the case of
+[blocks marked free](#blocks-marked-free-and-blocks-that-nothing-uses).  The
+line with the number of freed blocks is the only sign.
 
 ## Errors and leaks
 
@@ -593,10 +596,14 @@ deleted: its link count is wrong.  It is reported as `[LEAK] file <tag> has no n
 | | `-n` | `-p` | `-y` |
 |-|------|------|------|
 | Writes the replayed journal | no | yes | yes |
-| Gives leaked space back | no | yes | yes |
+| Gives leaked space back | no | yes, but see below | yes |
 | Puts files without a name into `lost+found` | no | yes | yes |
 | Repairs errors that lose nothing | no | yes | yes |
 | Repairs that can lose something | no | no | yes |
+
+`-p` does not free leaked blocks, and does not repair the storage bitmap, if
+there are also
+[blocks marked free](#blocks-marked-free-and-blocks-that-nothing-uses).
 
 Repairs that lose nothing are, for example, the storage bitmap, free lists,
 the checksum of the domain root, its UUID if another volume has the right one,
@@ -806,6 +813,40 @@ records that cannot be applied.
 
 A journal cannot be replayed if, for example, it has lost a page that it needs:
 see [Where the journal ends](advfs-replay.md#where-the-journal-ends).
+
+### Blocks marked free, and blocks that nothing uses
+
+The map of a file or directory can lead to blocks that the storage bitmap
+marks as free.  If the same domain also has blocks that are allocated and that
+nothing uses, the map can lead to a wrong place.  One wrong word in the map is
+enough for that.  Then the blocks without an owner are the real ones of the
+file.  Nothing tells this from a damaged bitmap together with a leak.
+
+So `-p` repairs nothing then, and exits with 4.  As with other repairs that
+need `-y`, it still writes a journal that it has replayed.  `-y` marks the
+blocks that the map leads to as used and frees the others.  Before that, it
+names each such file with its blocks:
+
+```
+tag <n>: blocks <a>-<b> of volume <v>, for its page <p>, are marked free: its data can be in blocks that nothing uses
+```
+
+With `-y` these lines are all printed.  `-n` prints only 20 of them without
+`-v`.  Do this:
+
+1. Run `fsck_advfs -n -v`.
+2. Copy the files out [with `-S`](#copying-files-out), and look at what each
+   named file has at the named page.  A page is 8 KiB, counted from 0.
+3. If that is wrong, look with `advfsdb <volume> block <b>` at the blocks of
+   the lines `blocks <a>-<b> are allocated, but nothing uses them`, and copy
+   them before you run `-y`.
+
+`-y` does not write over these blocks when it frees them.  But they are free
+then: later writes can, and so can `-y` itself if it needs new blocks, for
+example for `lost+found`.
+
+With only one of the two, blocks marked free or blocks that nothing uses, `-p`
+repairs as before.
 
 ## When the volume is written
 
@@ -1053,8 +1094,9 @@ ends before its size is then named:
 hole at its end can be named too.
 
 A crash while a file was being deleted can leave such areas too.  Then nothing
-is missing, and `fsck_advfs -p` frees them.  Look at the named files before you
-run `-p`: it ends the evidence.
+is missing, and `fsck_advfs -p` frees them, except in the case of
+[blocks marked free](#blocks-marked-free-and-blocks-that-nothing-uses).
+Look at the named files before you run `-p`: it ends the evidence.
 
 ### What is restored
 
