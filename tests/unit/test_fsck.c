@@ -3155,6 +3155,13 @@ test_cut_dir(void)
  *	2  the count of its extents
  *	3  the same, and it has none
  *	4  all of it
+ *	5  as 3, but the old extents are still behind the count
+ *	6  as 2, but the second extent has no blocks, and can be an old one
+ *	7  as 5, but the blocks of the old extents have leaked
+ *	8  as 2, but it has only the first extent, with two pages, and the block
+ *	   of an old one behind it has leaked
+ *	9  as 2, and the reference to the chain is lost
+ *	10 the same, and the file begins with a hole
  */
 static void
 test_map_head(void)
@@ -3163,13 +3170,14 @@ test_map_head(void)
 	static const char *const names[] = { "long" };
 	static const uint32_t tags[] = { 10 };
 	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
 	advfs_mcell_rec_t hdr;
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
 	uint32_t k;
 	int rc;
 
-	for (k = 0; k < 5; k++) {
+	for (k = 0; k < 11; k++) {
 		printf("== a damaged record in front of a good chain, %u\n", k);
 		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
 		    0);
@@ -3185,7 +3193,7 @@ test_map_head(void)
 		CHECK(xr != NULL);
 		if (xr == NULL)
 			return;
-		if (k != 2) {
+		if (k != 2 && k < 9) {
 			xr->firstXtnt.xCnt = 0;
 			memset(xr->firstXtnt.bsXA, 0,
 			    sizeof(xr->firstXtnt.bsXA));
@@ -3212,17 +3220,57 @@ test_map_head(void)
 			else
 				hdr.type = 200;
 			memcpy(pg.bsMCA[0].bsMR0, &hdr, sizeof(hdr));
-		} else if (k < 4) {
+		} else if (k != 4) {
 			xr->firstXtnt.xCnt = ADVFS_W16(200);
+			if (k == 5 || k == 7 || k == 8) {
+				xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(LONG);
+				xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(1);
+				xr->firstXtnt.bsXA[1].vdBlk =
+				    ADVFS_W32(LONG + 2U);
+			}
+			if (k > 8) {
+				xr->chainVdIndex = 0;
+				memset(&xr->chainMCId, 0,
+				    sizeof(xr->chainMCId));
+			}
+			if (k == 10)
+				xr->firstXtnt.bsXA[0].vdBlk =
+				    ADVFS_W32(ADVFS_XTNT_TERM);
+			if (k == 6) {
+				xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(LONG);
+				xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(1);
+				xr->firstXtnt.bsXA[1].vdBlk =
+				    ADVFS_W32(ADVFS_XTNT_TERM);
+				rc |= advfs_sbm_modify(&dom, 1, LONG, 1, true);
+			}
 		} else {
 			memset(pg.bsMCA[0].bsMR0, 0, sizeof(hdr) + sizeof(*xr));
 		}
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		if (k == 7 || k == 8) {
+			rc |= advfs_sbm_modify(&dom, 1, LONG, 1, true);
+			rc |= advfs_sbm_modify(&dom, 1, LONG + 2U, 1, true);
+		}
+		if (k == 7) {
+			/* Without an extent in front it begins at page 0 */
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0],
+			    &pg);
+			xx = advfs_rec_find(&pg.bsMCA[4], ADVFS_BSR_XTRA_XTNTS,
+			    sizeof(*xx), NULL);
+			CHECK(xx != NULL);
+			if (xx == NULL)
+				return;
+			xx->bsXA[0].bfPage = 0;
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0],
+			    &pg);
+		}
+		if (k == 8)
+			rc |= advfs_sbm_modify(&dom, 1, LONG + 1U, 1, true);
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
 
 		rc = fsck("-y d.img");
-		if (k >= 2) {
+		if (k > 2) {
 			/* Nobody can tell where the file begins, but the chain
 			 * stays */
 			CHECK(rc == 4);
@@ -3244,6 +3292,53 @@ test_map_head(void)
 		CHECK(fsck("-S q1 d.img") == 0);
 		CHECK(sh("cmp q0/long q1/long") == 0);
 	}
+}
+
+/*
+ * An empty file with a wrong number of extents, and behind its one there is an
+ * old one.  garbage: the first one is no extent either, so nothing is known.
+ */
+static void
+test_empty_count(bool garbage)
+{
+	static const char *const names[] = { "empty" };
+	static const uint32_t tags[] = { 20 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== an empty file with a wrong number of extents%s\n", garbage ?
+	    ", and no good one" : "");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 0, "", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.xCnt = ADVFS_W16(200);
+	xr->firstXtnt.bsXA[0].bfPage = garbage ? ADVFS_W32(UINT32_MAX) : 0;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(1);
+	xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(BLK + 20U);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp d.img g.img") == 0);
+	CHECK(fsck("-p g.img") == 4);
+	CHECK(sh("cmp d.img g.img") == 0);
+	CHECK(fsck("-y g.img") == 1);
+	CHECK((strstr(out, "has 200 extents, but there is only room for 2: "
+	    "repairing") != NULL) == !garbage);
+	CHECK(fsck("--strict g.img") == 0);
+	CHECK(sh("rm -rf sh && mkdir sh") == 0);
+	CHECK(fsck("-S sh g.img") == 0);
+	CHECK(sh("test -f sh/empty && test ! -s sh/empty") ==
+	    (garbage ? 1 : 0));
 }
 
 /* A sparse file whose first mcell has lost the way to the others.  Its map
@@ -3313,7 +3408,7 @@ test_hole(void)
 		CHECK(sh("cmp h.img w.img") == 0);
 		CHECK(fsck("-y h.img") == 1);
 		CHECK(fsck("--strict h.img") == 0);
-		CHECK(sh("mkdir sh && true") == 0);
+		CHECK(sh("rm -rf sh && mkdir sh") == 0);
 		CHECK(fsck("-S sh h.img") == 0);
 		CHECK(sh("tail -c 16384 sh/sparse | tr -d h | wc -c") == 0);
 		CHECK(atoi(out) == 0);
@@ -5516,10 +5611,8 @@ lost_name(const char *what, uint32_t dirtag, enum dirdamage damage)
 	for (cell = 0; cell < 2U; cell++)
 		CHECK(fsck("-p g.img") == 4);
 
-	/* Only the count of the extents is wrong in D_RECORD: that file is not
-	 * freed, and nobody can tell how many it has */
-	CHECK(fsck("-y g.img") == (damage == D_RECORD ? 4 : 1));
-	CHECK(fsck("--strict g.img") == (damage == D_RECORD ? 4 : 0));
+	CHECK(fsck("-y g.img") == 1);
+	CHECK(fsck("--strict g.img") == 0);
 	CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
 	CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
 	CHECK(f.has_attr && f.attr.size == 5 && f.map.nblks == 1);
@@ -6083,6 +6176,8 @@ main(void)
 	test_tags();
 	test_maps();
 	test_map_head();
+	test_empty_count(false);
+	test_empty_count(true);
 	wrong_size();
 	size_rounds(0);
 	size_rounds(1);
