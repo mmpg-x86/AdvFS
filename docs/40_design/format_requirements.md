@@ -258,8 +258,10 @@ The [common proofs](#how-it-is-proven-2) apply.
 - `fsck_advfs -n` checks the volume and `-S` copies files out. `-p` and `-y`
   [write its log](../20_tools/fsck_advfs.md#writing-the-log--p-and--y) and make
   [safe repairs](../20_tools/fsck_advfs.md#safe-repairs), for a domain of one
-  volume without clones. Other damage is not repaired yet, see the
-  [plan](tru64_repair_plan.md). `advfs-replay` only shows its log.
+  volume without clones. `-y` also
+  [repairs names](../20_tools/fsck_advfs.md#repairs-of-names). Other damage is
+  not repaired yet, see the [plan](tru64_repair_plan.md).
+  `advfs-replay` only shows its log.
 - `advfsdb` shows the volume and does not write to it. It refuses `log`,
   `export`, `frag`, `repair`, `poke` and `--rw`.
 - `advfs-migrate` copies the files to a new volume.

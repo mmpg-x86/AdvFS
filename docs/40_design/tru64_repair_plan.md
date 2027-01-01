@@ -12,9 +12,9 @@ is in [tru64_layout.md](tru64_layout.md).
 
 | Step | What it is | Status |
 |---|---|---|
-| 1 | `-p` and `-y` write the log, and nothing else | In review |
+| 1 | `-p` and `-y` write the log, and nothing else | Done |
 | 2 | Safe repairs with `-p` and `-y` | In review |
-| 3 | `-y` for indexes and names | Not started |
+| 3 | `-y` for indexes and names | In review |
 | 4 | `-y` for maps and fragments | Not started |
 | 5 | Domains with several volumes, clones and striped files | Not started |
 
@@ -178,11 +178,34 @@ mount must give the same tags, mcells and blocks.
 
 ## Step 3: `-y` for indexes and names
 
-- Drop a damaged index and build it again.
-- Repair `.` and `..`.
-- Take out names that lead nowhere.
-- Repair link counts.
-- Put files without a name into `lost+found`.
+`-y` repairs errors in names, and `-p` refuses them.  The domain must be as for
+step 2, and any error of another kind still means that nothing is written.  The
+code is in
+[`advfs_repair_t64_fs.c`](../../lib/userspace/advfs_repair_t64_fs.c).
+
+- Wrong or missing `.` and `..`, and the parent of a directory, are written.
+- Names that lead nowhere, names that are there twice and second names of a
+  directory are taken out.  A wrong sequence number in a name is corrected.
+- Link counts, the last entry and the type of a directory page are repaired.
+- Files without a name get one.
+- A damaged index is removed.  An index that no directory has is freed.
+
+The names are repaired in rounds with a check after each, then come the safe
+repairs, and all is written as one record of the log.
+
+This differs from the first plan:
+
+- An index is removed and not built again.  The directory works without it,
+  only slower.  This also hits the index of a directory whose names `-y`
+  changed.
+- There is no `lost+found`, as Tru64 has none.  A file gets the name `#TAG` in
+  the directory that it says it is in, or in the root directory.  `fixfdmn`
+  does the same.
+- No page is added to a directory.  If there is no room for a name, it goes into
+  the root directory.  If that is full too, nothing is written.
+
+What the manual says is in
+[fsck_advfs.md](../20_tools/fsck_advfs.md#repairs-of-names).
 
 ## Step 4: `-y` for maps and fragments
 
@@ -348,3 +371,20 @@ Two more mistakes were fixed after the numbers in the table were measured:
   `test-repair.py` makes both kinds of damage.
 - A full page of version 3 with the end mark of version 4 was not reported.
   `full_pages()` makes such a page.
+
+## Results of step 3
+
+All measured with the final program.
+
+| What | Result |
+|---|---|
+| HP's `fixfdmn` as judge (seeds 61, 62 and 63, 1,500 damaged volumes each) | After `fsck_advfs -y`, `fixfdmn` had no complaint on 1,485, 1,487 and 1,476 volumes.  It had one on 4, 5 and 6, see below.  `fsck_advfs` ended with 4 and wrote nothing on 2, 0 and 4, where two damages overlap. |
+| Mount of 48 repaired volumes with the Linux module | All 32 of version 4 were mounted read-write and directories were changed.  The kernel had no messages, and `fsck_advfs` and [`check.py`](../../tests/tru64-image/check.py) found them clean afterwards.  The 16 of version 3 cannot be mounted read-write by the module, as expected. |
+| `make check` in [`tests/tru64-image`](../../tests/tru64-image), the unit tests, and `make fuzz` with the default settings | All pass. |
+| VM tests [`tru64-crash`](../../tests/vm/tru64-crash.sh) (436 s), [`tru64-space`](../../tests/vm/tru64-space.sh) (1,281 s) and [`tru64-names-crash`](../../tests/vm/tru64-names-crash.sh) (1,385 s), with KASAN and lockdep | All pass. |
+
+The complaints of `fixfdmn` are only about reserved fields of an index, and
+about files without a name that it deletes.  None of them showed a wrong repair.
+
+Some directories with an index refuse new files with `EOPNOTSUPP`.  This is a
+limit of the module.
