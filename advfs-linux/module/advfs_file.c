@@ -115,8 +115,8 @@ static void advfs_readahead(struct readahead_control *rac)
 	    READ_ONCE(ADVFS_SB(rac->mapping->host->i_sb)->max_vd_index) > 1);
 }
 
-/* A swap file is written to its blocks directly. The VFS keeps them from
- * being freed, and advfs_migrate_inode_extents() does not move them. */
+/* A swap file is written to its blocks directly. Whoever frees or moves blocks
+ * looks for S_SWAPFILE with the inode lock, which the caller has. */
 static int advfs_swap_activate(struct swap_info_struct *sis,
     struct file *swap_file, sector_t *span)
 {
@@ -793,6 +793,12 @@ static long advfs_fallocate(struct file *file, int mode, loff_t offset,
 		return -EIO;
 
 	inode_lock(inode);
+
+	/* The VFS has looked without the lock, which swapon has until the file
+	 * is a swap file */
+	err = -ETXTBSY;
+	if (IS_SWAPFILE(inode))
+		goto out;
 
 	/* vfs_fallocate() has checked the range against s_maxbytes, and that
 	 * the flags go together */
