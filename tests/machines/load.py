@@ -295,11 +295,24 @@ class Writer:
         return len(new)
 
     def longer(self, name, got, allowed):
-        """The file has a longer and longer piece of one pattern"""
+        """The file has a longer and longer piece of one pattern. Of what nobody has synced
+        yet, a later piece can be on the disk before an earlier one, which is zeros then"""
         if got is None:
             return allowed[0] if allowed[0][0] == 0 else None
-        if len(got) < allowed[0][1] or got != self.stream(name, 0, len(got)):
+        safe, want = allowed[0][1], self.stream(name, 0, len(got))
+        if not safe <= len(got) <= max(a[1] for a in allowed) or got[:safe] != want[:safe]:
             return None
+        if got != want:
+            for i in (safe, *range(safe // 512 * 512 + 512, len(got), 512)):
+                end = i // 512 * 512 + 512
+                if got[i:end] != want[i:end] and any(got[i:end]):
+                    return None
+            tally("appended files with zeros where nothing was synced")
+            # Finish what was interrupted, so that it is safe from here on
+            fd = os.open(f"{self.top}/{name}", os.O_WRONLY)
+            os.pwrite(fd, want[safe:], safe)
+            os.fsync(fd)
+            os.close(fd)
         return (max(a[0] for a in allowed), len(got))
 
     def stream(self, name, start, end):
