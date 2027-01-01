@@ -17,6 +17,7 @@ IMAGES  ?= images
 SEED    ?= 1
 RUNS    ?= 200
 DUMPS   ?= 100
+NAMES   ?= 64
 LOOKS   ?= 50
 SALVAGE_TMPDIR ?= $(TMPDIR)
 
@@ -53,6 +54,7 @@ check: all
 	python3 test-check.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
 	TMPDIR="$(SALVAGE_TMPDIR)" python3 test-salvage.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
 	python3 test-repair.py ./fsck_trace $(IMAGES) $(SEED) $(RUNS)
+	python3 test-names.py ./fsck_trace $(IMAGES) $(SEED) $(NAMES)
 	python3 test-migrate.py ./migrate_san $(IMAGES) $(SEED) $(RUNS)
 	python3 test-metadump.py ./advfsdb_san ./fsck_san $(IMAGES) $(SEED) \
 	    $(DUMPS)

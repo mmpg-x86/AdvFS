@@ -7,7 +7,7 @@ LIB=	advfs_userspace
 SRCS=	advfs_io_posix.c advfs_dom.c advfs_jrnl.c advfs_check.c advfs_salvage.c advfs_props.c \
 	advfs_vdump.c advfs_t64.c advfs_metadump.c advfs_metadump_t64.c advfs_scramble.c advfs_compare.c \
 	advfs_check_t64.c advfs_check_t64_rec.c advfs_check_t64_fs.c \
-	advfs_t64_replay.c advfs_repair_t64.c
+	advfs_t64_replay.c advfs_repair_t64.c advfs_repair_t64_fs.c
 
 INCS=	include/advfs_io_posix.h include/advfs_dom.h include/advfs_jrnl.h include/advfs_check.h include/advfs_salvage.h include/advfs_props.h \
 	include/advfs_vdump.h include/advfs_t64.h \

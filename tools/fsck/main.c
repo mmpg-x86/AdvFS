@@ -465,6 +465,9 @@ t64_refuse(const struct t64_job *job, const advfs_t64_t *t)
 	if (r->nunsafe > 0)
 		return "Such errors on a volume made by Tru64 UNIX cannot be "
 		    "repaired yet";
+	if (r->nname > 0 && job->mode == M_PREEN)
+		return "Repairs of names can lose some of them, so this needs "
+		    "-y";
 	if (t->older)
 		return "Volumes older than version 3 are only checked";
 	if (t->dom->nvol > 1U)
@@ -577,6 +580,19 @@ t64_repair(void *arg, advfs_t64_t *t)
 		if (job->fixed.files > 0)
 			printf("Finished the deletion of %u files.\n",
 			    job->fixed.files);
+		if (job->fixed.names > 0)
+			printf("Took %u names out of their directories.\n",
+			    job->fixed.names);
+		if (job->fixed.attrs > 0)
+			printf("Corrected the link count or the parent of a "
+			    "file %u times.\n", job->fixed.attrs);
+		if (job->fixed.found > 0)
+			printf("Gave %u files without a name the name #TAG, "
+			    "where they were or in the\nroot directory.\n",
+			    job->fixed.found);
+		if (job->fixed.indexes > 0)
+			printf("Removed the indexes of %u directories.  They "
+			    "work without.\n", job->fixed.indexes);
 		if (job->fixed.kb > 0)
 			printf("Freed %llu KB that no file has.\n",
 			    (unsigned long long)job->fixed.kb);

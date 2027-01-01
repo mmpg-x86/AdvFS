@@ -43,6 +43,7 @@ advfs_t64_vproblem(struct t64_ck *ck, enum t64_sev sev, const char *where,
 	else
 		ck->res->nerr++;
 	ck->nsafe += sev == SAFE;
+	ck->nname += sev == NAME;
 	/* The format tells the kind */
 	for (i = 0; i < ck->nkinds && ck->kind[i] != fmt; i++)
 		continue;
@@ -1205,12 +1206,14 @@ advfs_t64_check_then(advfs_dom_t *dom, FILE *out, bool verbose,
 		    ck.nlacks);
 		ck.nsafe -= ck.nsafe > 0;
 	}
-	res->nunsafe = res->nerr - ck.nsafe;
+	res->nname = ck.nname;
+	res->nunsafe = res->nerr - ck.nsafe - ck.nname;
 	ck.t.ck = &ck;
 	if (fn != NULL && !res->nomem)
 		fn(arg, &ck.t);
 	tables_free(&ck, ck.rbmt);
 	tables_free(&ck, ck.bmt);
 	free(ck.quota);
+	free(ck.cure);
 	advfs_t64_close(&ck.t);
 }

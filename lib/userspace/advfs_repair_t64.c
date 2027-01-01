@@ -26,6 +26,8 @@
 struct fix {
 	struct t64_ck	*ck;
 	advfs_t64_t	*t;
+	advfs_t64_t	*w;		/* gets the changes, can be another one
+					 * of the same domain */
 	advfs_t64_fixed_t *res;
 	uint32_t	 vd;
 	bool		 v4;
@@ -207,7 +209,7 @@ bmt_store(struct fix *fx)
 		rc = advfs_t64_page(fx->t, fx->map, p, &old);
 		if (rc == ADVFS_E_OK && memcmp(&old, &fx->pg[p],
 		    sizeof(old)) != 0)
-			rc = advfs_t64_change(fx->t, &root_set, &tag, fx->map,
+			rc = advfs_t64_change(fx->w, &root_set, &tag, fx->map,
 			    p, &fx->pg[p]);
 	}
 	return rc;
@@ -253,7 +255,7 @@ tag_give(struct fix *fx, const advfs_t64_set_t *s, uint32_t set_seq,
 	set = root_set;
 	tag.num = ADVFS_W32(s->tag);
 	tag.seq = ADVFS_W32(set_seq);
-	return advfs_t64_change(fx->t, &set, &tag, &s->tagdir, page, &td);
+	return advfs_t64_change(fx->w, &set, &tag, &s->tagdir, page, &td);
 }
 
 /* Whether a tag that is not in use still counts, see tag_goes() of the check */
@@ -371,7 +373,7 @@ tags_fix(struct fix *fx, const advfs_tag_t *set_tag, const advfs_tag_t *tag,
 	for (p = 0; p < npages && rc == ADVFS_E_OK; p++) {
 		rc = advfs_t64_page(fx->t, map, p, &old);
 		if (rc == ADVFS_E_OK && memcmp(&old, &td[p], sizeof(old)) != 0)
-			rc = advfs_t64_change(fx->t, set_tag, tag, map, p,
+			rc = advfs_t64_change(fx->w, set_tag, tag, map, p,
 			    &td[p]);
 	}
 out:
@@ -607,12 +609,58 @@ bitmap_fix(struct fix *fx)
 			x ^= pg.map[i];
 		pg.xor_val = x;
 		if (memcmp(&old, &pg, sizeof(pg)) != 0)
-			rc = advfs_t64_change(fx->t, &root_set, &tag, &map, p,
+			rc = advfs_t64_change(fx->w, &root_set, &tag, &map, p,
 			    &pg);
 	}
-	fx->res->kb = freed * blks / 2U;
+	fx->res->kb += freed * blks / 2U;
 	advfs_map_free(&map);
 	free(used);
+	return rc;
+}
+
+int
+advfs_t64_blocks_give(advfs_t64_t *w, const struct t64_ck *ck,
+    const advfs_map_t *file)
+{
+	const uint32_t vd = ck->t.dom->vol[0].vd;
+	const uint32_t blks = advfs_t64_bit_blks(&ck->t);
+	const advfs_cell_ref_t c = { vd, 0, ADVFS_T64_CELL_SBM };
+	uint64_t at, end;
+	advfs_sbm_page_t pg;
+	uint32_t i, k, m, p;
+	advfs_map_t map;
+	advfs_tag_t tag;
+	int rc;
+
+	tag.num = ADVFS_W32(0U - (vd * ADVFS_T64_RSVD_TAGS +
+	    ADVFS_T64_CELL_SBM));
+	tag.seq = 0;
+	rc = advfs_t64_map(&ck->t, true, &c, &map);
+	if (rc == ADVFS_E_OK && map.err != ADVFS_MAP_OK)
+		rc = ADVFS_E_CORRUPT;
+	for (i = 0; i < file->nrun && rc == ADVFS_E_OK; i++) {
+		if (file->run[i].blk == ADVFS_XTNT_TERM)
+			continue;
+		at = file->run[i].blk / blks;
+		end = at + (uint64_t)file->run[i].cnt * ADVFS_T64_PG_BLKS /
+		    blks;
+		while (at < end && rc == ADVFS_E_OK) {
+			p = (uint32_t)(at / ADVFS_SBM_BITS);
+			rc = advfs_t64_page(&ck->t, &map, p, &pg);
+			for (; rc == ADVFS_E_OK && at < end &&
+			    at / ADVFS_SBM_BITS == p; at++) {
+				k = (uint32_t)(at % ADVFS_SBM_BITS);
+				m = ADVFS_W32(1U << (k % 32U)) &
+				    pg.map[k / 32U];
+				pg.map[k / 32U] ^= m;
+				pg.xor_val ^= m;
+			}
+			if (rc == ADVFS_E_OK)
+				rc = advfs_t64_change(w, &root_set, &tag, &map,
+				    p, &pg);
+		}
+	}
+	advfs_map_free(&map);
 	return rc;
 }
 
@@ -643,7 +691,7 @@ quota_put(struct fix *fx, const struct quota_file *qf, uint64_t at,
 		if (rc != ADVFS_E_OK)
 			break;
 		memcpy(pg + off, from, n);
-		rc = advfs_t64_change(fx->t, &qf->set, &qf->tag, &qf->map,
+		rc = advfs_t64_change(fx->w, &qf->set, &qf->tag, &qf->map,
 		    page, pg);
 	}
 	return rc;
@@ -725,14 +773,15 @@ rsvd_lists(struct fix *fx, const advfs_volume_t *v)
 		cells_list(&pg, p, false);
 		pg.nextFreePg = 0;
 		if (memcmp(&old, &pg, sizeof(pg)) != 0)
-			rc = advfs_t64_change(fx->t, &root_set, &tag, map, p,
+			rc = advfs_t64_change(fx->w, &root_set, &tag, map, p,
 			    &pg);
 	}
 	return rc;
 }
 
-int
-advfs_t64_repair(advfs_t64_t *t, advfs_t64_fixed_t *res)
+/* What can be counted again, the leaks and the deletions */
+static int
+safe_repairs(advfs_t64_t *w, advfs_t64_t *t, advfs_t64_fixed_t *res)
 {
 	const advfs_tag_t setdir = { ADVFS_W32(0U - (ADVFS_T64_RSVD_TAGS +
 	    ADVFS_T64_CELL_SETDIR)), 0 };
@@ -743,12 +792,10 @@ advfs_t64_repair(advfs_t64_t *t, advfs_t64_fixed_t *res)
 	uint32_t i, p, seq;
 	int rc;
 
-	memset(res, 0, sizeof(*res));
 	memset(&fx, 0, sizeof(fx));
-	if (t->dom->nvol != 1U || t->ck == NULL || v->vd != 1U)
-		return ADVFS_E_CORRUPT;
 	fx.ck = t->ck;
 	fx.t = t;
+	fx.w = w;
 	fx.res = res;
 	fx.vd = v->vd;
 	fx.v4 = t->version >= ADVFS_T64_RBMT_VERSION;
@@ -784,7 +831,64 @@ advfs_t64_repair(advfs_t64_t *t, advfs_t64_fixed_t *res)
 	for (i = 0; i < t->ck->nquota && rc == ADVFS_E_OK; i++)
 		rc = quota_fix(&fx, &t->ck->quota[i]);
 	if (rc == ADVFS_E_OK)
-		res->pages = advfs_t64_change_pages(t);
+		res->pages = advfs_t64_change_pages(w);
 	free(fx.pg);
 	return rc;
+}
+
+#define MAX_ROUNDS	32U
+
+struct round {
+	advfs_t64_t	*w;
+	advfs_t64_fixed_t *res;
+	bool		 more;		/* there was something in the names */
+	int		 rc;
+};
+
+/* The names first, as the rest needs a check without errors in them */
+static void
+round_one(void *arg, advfs_t64_t *t)
+{
+	struct round *r = arg;
+	const advfs_check_res_t *cr = t->ck->res;
+
+	r->more = cr->nname > 0;
+	if (cr->nunsafe > 0 || cr->nio > 0)
+		r->rc = ADVFS_E_CORRUPT;
+	else if (r->more)
+		r->rc = advfs_t64_cure(r->w, t->ck, r->res);
+	else
+		r->rc = safe_repairs(r->w, t, r->res);
+}
+
+int
+advfs_t64_repair(advfs_t64_t *t, advfs_t64_fixed_t *res)
+{
+	struct round r = { t, res, false, ADVFS_E_OK };
+	const bool no_log = t->dom->no_log;
+	advfs_check_res_t cr;
+	uint32_t i;
+	FILE *none;
+
+	memset(res, 0, sizeof(*res));
+	if (t->dom->nvol != 1U || t->ck == NULL || t->dom->vol[0].vd != 1U)
+		return ADVFS_E_CORRUPT;
+	round_one(&r, t);
+	if (r.rc != ADVFS_E_OK || !r.more)
+		return r.rc;
+	none = fopen("/dev/null", "w");
+	if (none == NULL)
+		return ADVFS_E_IO;
+	t->dom->no_log = true;
+	for (i = 0; r.rc == ADVFS_E_OK && r.more; i++) {
+		r.rc = ADVFS_E_CORRUPT;		/* if it is not called */
+		if (i == MAX_ROUNDS)
+			break;
+		advfs_t64_check_then(t->dom, none, false, &cr, round_one, &r);
+		if (cr.nomem)
+			r.rc = ADVFS_E_NOMEM;
+	}
+	t->dom->no_log = no_log;
+	(void)fclose(none);
+	return r.rc;
 }

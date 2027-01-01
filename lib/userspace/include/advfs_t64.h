@@ -295,6 +295,9 @@ int  advfs_t64_change(advfs_t64_t *t, const advfs_tag_t *set,
 /* How many pages of the log these changes need */
 uint32_t advfs_t64_change_pages(const advfs_t64_t *t);
 
+/* How many blocks of 512 bytes a bit of the storage bitmap is for */
+uint32_t advfs_t64_bit_blks(const advfs_t64_t *t);
+
 /* Mark all blocks that a file has on the only volume.  A bit is for blks blocks
  * of 512 bytes.  *used is for the caller to free. */
 int  advfs_t64_used(advfs_t64_t *t, uint8_t **used, uint64_t *nbits,
@@ -306,12 +309,17 @@ typedef struct advfs_t64_fixed {
 	uint32_t	 files;		/* deleted ones that are finished */
 	uint32_t	 left;		/* those that only Tru64 can finish */
 	uint64_t	 kb;		/* that are free now */
+	uint32_t	 names;		/* taken out of directories */
+	uint32_t	 attrs;		/* link counts and the like */
+	uint32_t	 found;		/* files that have a name again */
+	uint32_t	 indexes;	/* taken away from directories */
 } advfs_t64_fixed_t;
 
 /*
- * In fn of advfs_t64_check_then(), if there are no errors but those that can be
- * counted again: do that, free what no file has, and finish the deletions.  All
- * is done in memory, and has to be checked before it is written.
+ * In fn of advfs_t64_check_then(), if there are no errors but those in names and
+ * those that can be counted again: repair them, free what no file has, and
+ * finish the deletions.  All is done in memory, and has to be checked before it
+ * is written.
  */
 int  advfs_t64_repair(advfs_t64_t *t, advfs_t64_fixed_t *fixed);
 

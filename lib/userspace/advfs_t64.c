@@ -2403,6 +2403,12 @@ blocks_check(advfs_t64_t *t)
 	return rc;
 }
 
+uint32_t
+advfs_t64_bit_blks(const advfs_t64_t *t)
+{
+	return bit_blks(t);
+}
+
 int
 advfs_t64_used(advfs_t64_t *t, uint8_t **used, uint64_t *nbits, uint32_t *blks)
 {
