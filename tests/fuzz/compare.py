@@ -3,14 +3,16 @@
 #
 # A new fsck_advfs must not lose a file that an older one keeps.  Both repair
 # copies of the same damaged volumes, and the files that are left are compared.
-"""Usage: compare.py old-fsck new-fsck [-j jobs] [-k dir|any|both] [-o file]
+"""Usage: compare.py old-fsck new-fsck [-j jobs] [-k dir|any|map|all] [-o file]
                   [first [count]]
 
 For each number from first on, and for each kind of damage, a volume is
 damaged and repaired with -p and -y by both.  The exit status is 1 if the new one
 has lost something, or says that nothing is wrong any more with a domain that
-cannot be mounted.  A repair with -p that the new one refuses is no loss, as -y is
-still possible.  With -o there is a line for each volume with a difference.
+cannot be mounted.  The same if only the new one says so after it has changed a
+file whose extent map had some mcells of another one.  A repair with -p that the
+new one refuses is no loss, as -y is still possible.  With -o there is a line
+for each volume with a difference.
 """
 
 import argparse
@@ -31,6 +33,7 @@ EMPTY = os.path.join(HERE, 'fuzz_empty.img')
 DAMAGE = os.path.join(HERE, 'damage')
 MODULES = '1bbad26', '1d1c797', '41b2490'
 NEW_VOLUMES = 60
+LONG_VOLUMES = 40
 DIR = '40000'
 ROOT = '2'
 
@@ -52,17 +55,18 @@ def keep_programs(top):
 
 def make_volumes(top):
     """New small ones, and those of tests/old-volumes with many files"""
-    vols = {'new': [], 'clean': [], 'other': []}
-    for i in range(NEW_VOLUMES):
-        path = os.path.join(top, 'new%d.img' % i)
+    vols = {'new': [], 'long': [], 'clean': [], 'other': []}
+    for kind, how, i in [('new', 'build', i) for i in range(NEW_VOLUMES)] + \
+            [('long', 'long', i) for i in range(LONG_VOLUMES)]:
+        path = os.path.join(top, '%s%d.img' % (kind, i))
         copy([EMPTY], [path])
-        subprocess.run([DAMAGE, 'build', str(i + 1), path], check=True)
+        subprocess.run([DAMAGE, how, str(i + 1), path], check=True)
         # That did not set the trailers of directories and the link counts
         have = listing([path])
         if fsck(args.old, '-p', [path])[0] not in (0, 1) or \
                 fsck(args.new, '-n', [path])[0] != 0 or listing([path]) != have:
-            sys.exit('compare: new volume %d has errors' % (i + 1))
-        vols['new'].append([path])
+            sys.exit('compare: %s volume %d has errors' % (kind, i + 1))
+        vols[kind].append([path])
     for m in MODULES:
         for kind, parts in (('clean', ('clean',)), ('other', ('dirty',)),
                             ('other', ('two.1', 'two.2'))):
@@ -151,7 +155,8 @@ def compare(job):
     kind, seed = job
     rng = random.Random(seed)
     x = rng.random()
-    base = rng.choice(volumes['new' if x < .76 else 'clean' if x < .9 else
+    base = rng.choice(volumes['long' if kind == 'map' else
+                              'new' if x < .76 else 'clean' if x < .9 else
                               'other'])
     res = {'kind': kind, 'seed': seed,
            'volume': os.path.basename(base[0])}
@@ -169,13 +174,17 @@ def compare(job):
             raise RuntimeError('damage: %d' % r.returncode)
         before = data(bad)
         for mode in '-p', '-y':
-            got = {}
+            got, wrong = {}, {}
             for who, prog in ('old', args.old), ('new', args.new):
                 vols = [os.path.join(tmp, '%s%d' % (who, i))
                         for i in range(len(base))]
                 copy(bad, vols)
                 rc, journal = fsck(prog, mode, vols)
                 got[who] = rc, listing(vols), data(vols) != before
+                # It says that all is well, but a file is not what it was
+                wrong[who] = kind == 'map' and rc in (0, 1) and \
+                    any(got[who][1][0].get(k) != v for k, v in first.items()
+                        if v[0] != DIR)
             # Of the new one: a domain without errors that cannot be mounted
             mount = rc in (0, 1) and subprocess.run(
                 [DAMAGE, 'supers', *vols]).returncode != 0
@@ -191,7 +200,9 @@ def compare(job):
                 'more': missing(f2, f1, first, n2, n1),
                 'names': len(set(n1) - set(n2)),
                 'writes': w2 and not w1,
-                'unmountable': mount}
+                'unmountable': mount,
+                'changed before': wrong['old'],
+                'changed': wrong['new']}
     return res
 
 
@@ -202,14 +213,14 @@ def main():
     p.add_argument('old')
     p.add_argument('new')
     p.add_argument('-j', dest='jobs', type=int, default=4)
-    p.add_argument('-k', dest='kind', choices=('dir', 'any', 'both'),
-                   default='both')
+    p.add_argument('-k', dest='kind', choices=('dir', 'any', 'map', 'all'),
+                   default='all')
     p.add_argument('-o', dest='log')
     p.add_argument('first', nargs='?', type=int, default=1)
     p.add_argument('count', nargs='?', type=int, default=200)
     args = p.parse_args()
     args.old, args.new = map(os.path.abspath, (args.old, args.new))
-    kinds = ('dir', 'any') if args.kind == 'both' else (args.kind,)
+    kinds = ('dir', 'any', 'map') if args.kind == 'all' else (args.kind,)
     jobs = [(k, s) for s in range(args.first, args.first + args.count)
             for k in kinds]
     cnt = collections.Counter()
@@ -231,23 +242,26 @@ def main():
                 for m in '-p', '-y':
                     x = r[m]
                     crash = x['new'] not in (0, 1, 4, 8)
-                    for what in 'lost', 'more', 'names', 'writes', \
-                            'refuses', 'unmountable':
+                    for what in ('lost', 'more', 'names', 'writes', 'refuses',
+                                 'unmountable', 'changed before', 'changed'):
                         cnt[k, '%s: %s' % (m, what)] += bool(x[what])
                     cnt[k, m + ': crashed'] += crash
                     differ |= bool(x['lost'] or x['more'] or x['names'] or
                                    x['writes'] or x['refuses'] or crash or
-                                   x['unmountable'] or x['old'] != x['new'])
-                    if x['lost'] or crash or x['unmountable']:
+                                   x['unmountable'] or x['changed'] or
+                                   x['old'] != x['new'])
+                    worse = x['changed'] and not x['changed before']
+                    if x['lost'] or crash or x['unmountable'] or worse:
                         failed = True
                         print('LOST' if x['lost'] else 'CRASH' if crash else
-                              'NO MOUNT', k, r['seed'],
-                              r['volume'], m, 'exit status', x['old'], x['new'],
+                              'NO MOUNT' if x['unmountable'] else 'CHANGED',
+                              k, r['seed'], r['volume'], m,
+                              'exit status', x['old'], x['new'],
                               r['damage'], x['lost'][:3], flush=True)
                 if differ and log:
                     log.write(json.dumps(r) + '\n')
     for (k, what), n in sorted(cnt.items()):
-        print('%s: %-14s %d' % (k, what, n))
+        print('%s: %-18s %d' % (k, what, n))
     print('FAIL' if failed else 'PASS')
     return failed
 

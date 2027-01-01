@@ -3,8 +3,10 @@
  * damage.c -- make volumes for compare.py, damage them, and list their files.
  *
  *	damage build seed image		add directories and files to an empty volume
+ *	damage long seed image		the same, with extent maps of many mcells
  *	damage dir seed image ...	damage around one directory
  *	damage any seed image ...	and also files, parents and the root
+ *	damage map seed image ...	mix up the mcells of two extent maps
  *	damage list image ...		all files, and all names
  *	damage supers image ...		0 if the module takes all superblocks
  *
@@ -542,6 +544,79 @@ damage_any(advfs_dom_t *dom, const struct file *d, const struct file *f)
 		    ops[rnd(sizeof(ops) / sizeof(ops[0]))]);
 }
 
+/* Mcell c of a map says that it goes on in mcell to.  In the first one the map
+ * has the reference. */
+static void
+map_next(advfs_dom_t *dom, const advfs_cell_ref_t *c, bool first,
+    const advfs_cell_ref_t *to)
+{
+	advfs_mcell_t *mc = cell_get(dom, c);
+	advfs_extent_rec_t *xr;
+
+	if (mc == NULL)
+		return;
+	if (first) {
+		xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+		if (xr == NULL)
+			return;
+		xr->chainVdIndex = ADVFS_W32(to->vd);
+		xr->chainMCId.page = to->page & 0x7ffffffU;
+		xr->chainMCId.cell = to->cell & 0x1fU;
+	} else {
+		mc->nextVdIndex = ADVFS_W16((uint16_t)to->vd);
+		mc->nextMCId.page = to->page & 0x7ffffffU;
+		mc->nextMCId.cell = to->cell & 0x1fU;
+	}
+	cell_put(dom, c);
+}
+
+/* Two files with several mcells in their extent maps: one of these gets the tag
+ * of the other file, or leads to an mcell of that */
+static bool
+damage_maps(advfs_dom_t *dom)
+{
+	uint32_t n = percent(60) ? 1U : 2U + rnd(2), t, i, k;
+	const struct file *x = NULL, *y = NULL;
+	const advfs_cell_ref_t *a, *b;
+	advfs_mcell_t *mc;
+
+	for (t = 0; t < 40000U; t++) {
+		x = &file[rnd(nfile)];
+		y = &file[rnd(nfile)];
+		if (x != y && x->f.map.ncell > 2U && y->f.map.ncell > 2U)
+			break;
+	}
+	if (t == 40000U)
+		return false;
+	printf("files %u and %u:", x->num, y->num);
+	while (n-- > 0) {
+		i = rnd(x->f.map.ncell);
+		k = 1U + rnd(y->f.map.ncell - 1U);
+		a = &x->f.map.cell[i];
+		b = &y->f.map.cell[k];
+		if (percent(50)) {
+			mc = cell_get(dom, b);
+			if (mc == NULL)
+				continue;
+			printf(" tag-%u.%u", b->page, b->cell);
+			mc->tag.num = ADVFS_W32(x->num);
+			if (percent(30))
+				mc->tag.seq = ADVFS_W32(x->seq + rnd(2));
+			cell_put(dom, b);
+			continue;
+		}
+		printf(" next-%u.%u-%u.%u", a->page, a->cell, b->page, b->cell);
+		map_next(dom, a, i == 0, b);
+		if (i + 1U < x->f.map.ncell && percent(40)) {
+			/* And the other way round */
+			printf(" and back");
+			map_next(dom, &y->f.map.cell[k - 1U], k == 1U,
+			    &x->f.map.cell[i + 1U]);
+		}
+	}
+	return true;
+}
+
 /* All of the superblock of a volume is gone */
 static void
 damage_super(advfs_dom_t *dom)
@@ -555,8 +630,9 @@ damage_super(advfs_dom_t *dom)
 }
 
 static int
-do_damage(char *const paths[], int n, bool any)
+do_damage(char *const paths[], int n, const char *what)
 {
+	const bool any = strcmp(what, "any") == 0;
 	struct file *d, *f, *g;
 	advfs_dom_t dom;
 	int rc;
@@ -564,6 +640,11 @@ do_damage(char *const paths[], int n, bool any)
 	if (advfs_dom_open(&dom, paths, n, ADVFS_DOM_RW) != ADVFS_E_OK)
 		return 2;
 	scan(&dom);
+	if (nfile > 0 && strcmp(what, "map") == 0) {
+		if (!damage_maps(&dom))
+			return 3;
+		goto write;
+	}
 	if (nfile == 0 || !choose(&d, &f, &g, any))
 		return 3;
 	printf("directory %u in %u, file %u in %u, other file %u:", d->num,
@@ -581,6 +662,7 @@ do_damage(char *const paths[], int n, bool any)
 		damage_dir(&dom, d, f);
 	if (percent(dom.nvol > 1U ? 30 : 5))
 		damage_super(&dom);
+write:
 	putchar('\n');
 	rc = advfs_tag_relink(&dom, true);
 	if (rc == ADVFS_E_OK)
@@ -699,6 +781,132 @@ do_build(char *const paths[])
 	return rc != 0;
 }
 
+/* So many blocks are for each of these files */
+#define LONG_BLKS	280U
+
+/*
+ * A file with an extent map of 3 to 6 mcells in the BMT pages 3 and 4.  Its
+ * extents have up to 3 pages, some are holes, and between their blocks can be
+ * free ones.  used: the mcells that have been given to a file.
+ */
+static int
+long_file(advfs_dom_t *dom, uint32_t idx, uint32_t tag, uint32_t *used)
+{
+	uint32_t blk = LONG + idx * LONG_BLKS, npage = 0, ncell, i, k, n, len;
+	uint32_t off, bit;
+	advfs_cell_ref_t c[6];
+	uint8_t page[ADVFS_PGSZ];
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_fs_stat_t *st;
+	advfs_extent_t *x;
+	advfs_mcell_t *mc;
+	bool hole = true;
+	int rc;
+
+	ncell = 3U + rnd(4);
+	c[0].vd = 1;
+	c[0].page = PAGE;
+	c[0].cell = idx;
+	for (i = 1; i < ncell; i++) {
+		do {
+			bit = rnd(24);
+		} while ((*used >> bit) & 1U);
+		*used |= 1U << bit;
+		c[i].vd = 1;
+		c[i].page = 3U + bit % 2U;
+		c[i].cell = 4U + bit / 2U;
+	}
+	rc = add_file(dom, idx, tag, S_IFREG | 0644U, 0, "", true);
+	rc |= advfs_sbm_modify(dom, 1, BLK + tag, 1, false);
+	for (i = 0; i < ncell; i++) {
+		mc = cell_get(dom, &c[i]);
+		if (mc == NULL)
+			return -1;
+		if (i == 0) {
+			xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr),
+			    NULL);
+			if (xr == NULL)
+				return -1;
+			xr->firstXtnt.mcellCnt = ADVFS_W16((uint16_t)ncell);
+			x = xr->firstXtnt.bsXA;
+			n = 2;
+			xx = NULL;
+		} else {
+			memset(mc, 0, sizeof(*mc));
+			mc->tag.num = ADVFS_W32(tag);
+			mc->tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+			mc->linkSegment = ADVFS_W16((uint16_t)i);
+			off = 0;
+			xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS,
+			    sizeof(*xx));
+			xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+			x = xx->bsXA;
+			n = 1U + rnd(4);
+		}
+		for (k = 0; k < n; k++) {
+			len = 1U + rnd(3);
+			x[k].bfPage = ADVFS_W32(npage);
+			hole = !hole && percent(30);
+			if (hole) {
+				x[k].vdBlk = ADVFS_W32(ADVFS_PERM_HOLE_START);
+				npage += len;
+				continue;
+			}
+			/* Two extents that touch would be one */
+			blk += 1U + rnd(3);
+			x[k].vdBlk = ADVFS_W32(blk);
+			rc |= advfs_sbm_modify(dom, 1, blk, len, true);
+			while (len-- > 0) {
+				memset(page, (int)(tag + npage), sizeof(page));
+				snprintf((char *)page, 40, "page %u of %u\n",
+				    npage++, tag);
+				rc |= advfs_dom_write(dom, 1, blk++, page);
+			}
+		}
+		if (i + 1U == ncell) {
+			x[k].bfPage = ADVFS_W32(npage);
+			x[k++].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		}
+		if (xx != NULL)
+			xx->xCnt = ADVFS_W16((uint16_t)k);
+		cell_put(dom, &c[i]);
+		if (i > 0)
+			map_next(dom, &c[i - 1U], i == 1U, &c[i]);
+	}
+	mc = cell_get(dom, &c[0]);
+	st = mc == NULL ? NULL : advfs_rec_find(mc, ADVFS_BMTR_FS_STAT,
+	    sizeof(*st), NULL);
+	if (st == NULL)
+		return -1;
+	st->advfs_st_size = (int64_t)ADVFS_W64((uint64_t)npage * ADVFS_PGSZ);
+	cell_put(dom, &c[0]);
+	return rc;
+}
+
+/* Two or three files with long extent maps */
+static int
+do_long(char *const paths[])
+{
+	static const char *const names[] = { "one", "two", "three" };
+	static const uint32_t tags[] = { 10, 11, 12 };
+	const uint32_t n = 2U + rnd(2);
+	uint32_t i, used = 0;
+	advfs_dom_t dom;
+	int rc = 0;
+
+	if (advfs_dom_open(&dom, paths, 1, ADVFS_DOM_RW) != ADVFS_E_OK)
+		return 2;
+	in_dir = ADVFS_TAG_ROOT;
+	for (i = 0; i < n; i++)
+		rc |= long_file(&dom, i, tags[i], &used);
+	rc |= add_names(&dom, names, tags, n);
+	rc |= advfs_tag_relink(&dom, true);
+	rc |= advfs_dom_commit(&dom);
+	advfs_dom_close(&dom);
+	return rc != 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* What is on a volume                                                */
 /* ------------------------------------------------------------------ */
@@ -791,7 +999,8 @@ main(int argc, char *argv[])
 	if (strcmp(what, "supers") == 0)
 		return do_supers(argv + 2, argc - 2);
 	if (argc < 4) {
-		fprintf(stderr, "usage: damage build|dir|any seed image ...\n"
+		fprintf(stderr,
+		    "usage: damage build|long|dir|any|map seed image ...\n"
 		    "       damage list|supers image ...\n");
 		return 16;
 	}
@@ -801,5 +1010,7 @@ main(int argc, char *argv[])
 		(void)rnd(2);
 	if (strcmp(what, "build") == 0)
 		return do_build(argv + 3);
-	return do_damage(argv + 3, argc - 3, strcmp(what, "any") == 0);
+	if (strcmp(what, "long") == 0)
+		return do_long(argv + 3);
+	return do_damage(argv + 3, argc - 3, what);
 }
