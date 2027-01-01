@@ -307,7 +307,8 @@ without an error, with a hole, and the mcells in between are left out.  The
 message is `tag <n>: its extent map leaves out mcell <p>.<c> on volume <v>,
 which has page <q>`.  `-p` frees nothing and exits with 4.  `-y` puts the mcell
 back into the chain.  If it fits nowhere and the map has nothing for one of its
-pages, no option repairs that, and nothing of the file is freed.  This is
+pages, no option repairs that, and nothing of the file is freed.  See
+[An mcell that fits nowhere](#an-mcell-that-fits-nowhere).  This is
 reported only for an mcell with a page inside the size of the file, whose block
 is allocated and belongs to no file, or if the extent in front of the gap seems
 to go on over its blocks, or if the map has a wrong block where the mcell has
@@ -374,6 +375,46 @@ it is left over.
 A free list of a BMT page that leads to an mcell with a part of a file is
 damaged.  It is ignored as a whole when `fsck_advfs` looks for files, and is
 made again.
+
+### An mcell that fits nowhere
+
+Sometimes `tag <n>: its extent map leaves out mcell <p>.<c>` stays after `-y`,
+and the exit status is 4.  `-y` then also says, on one line:
+
+```
+An mcell with the tag of file <n> fits nowhere in the extent map of that file.
+Either a power cut has left it over, or it is a lost part of the map of this
+file, or of another one if its tag is damaged.  Nothing tells which, so nothing
+is freed that could belong to a file.  Delete no file yet: "An mcell that fits
+nowhere" in fsck_advfs.md tells how to go on.
+```
+
+The tag of the mcell says which file it belongs to, but the tag can be the
+damaged part.  Then file `<n>` can be whole, while the pages belong to another
+file.  `fsck_advfs` cannot tell.  **To delete file `<n>` and run `fsck_advfs
+-p` can then destroy pages of the other file for good.**
+
+All other repairs are written, but leaks are not reported or freed.  `-p` keeps
+ending with 4, also at boot.  Only one file is named.  There can be more, each
+with its `leaves out` line.
+
+Do these steps in this order:
+
+1. Copy all files out, [with `-S`](#copying-files-out) or from a read-only
+   mount, and keep that copy.  If there is room, keep an image of the volumes
+   too: only that still has the lost pages.
+2. Check file `<n>`, every other file that an `[ERR]` line of the first `-y` or
+   of `fsck_advfs -n` names, and as many of the other files as you have a
+   backup for.  The first `-y` can have repaired what told of the other file.
+   `advfsdb <volume> names <n>` shows the path of file `<n>`.  A file that is
+   too short, or has zeros where the backup has data, can be the one that lost
+   the pages.
+3. The safe way on is to make a new file system and copy the files to it.  Take
+   a damaged file from the backup.
+4. Keep the volume only if all files have been found good, or have been
+   restored from a backup.  Then copy file `<n>` to a new file, delete the
+   original with all its names, unmount, and run `fsck_advfs -p`.  This frees
+   the mcell and its blocks for good, whichever file they belonged to.
 
 ### A map that can have lost an extent
 
@@ -564,8 +605,18 @@ smaller size, they follow in a round that starts with `Checking again, and
 repairing the sizes of the volumes.`  If a file needs it, as above, `-y` makes
 all other repairs, says `What the volumes say about their sizes was not
 repaired: with the larger one, the next run would free a file.` and exits with
-4.  A further `-y` changes nothing.  A volume whose copy of the domain root was
-left out cannot be mounted until the size is settled.
+4.  A further `-y` changes nothing.  The storage bitmap of such a volume is not
+repaired either if it ends behind the smaller size and does not seem to be where
+the volume says: the page there does not have the files of the volume itself as
+in use.  A repair would make a wrong place look right.  The next run would then
+rule out the smaller size, and free the file.  No blocks are allocated on this
+volume either, so files that share blocks keep doing so.  The message then has a
+second line, `The storage bitmap was not repaired either: it does not seem to be
+where the volume says.`  A volume whose copy of the domain root was
+left out cannot be mounted until the size is settled.  A size that cannot be
+that of the volume does not count as a smaller one: one that ends before two
+files of the volume itself, or before its storage bitmap if that is really
+there.
 
 `-S` does not get the contents of the file with the damaged header: the copy
 reads as zeros, with `not complete: the file has no valid extent record`.  To
@@ -583,7 +634,9 @@ settle it, first make a copy of all volumes.
 - Making the sizes equal by hand loses data while the header is damaged.  With
   the larger size in all places, `-y` frees the file.  With the smaller size,
   `-y` cuts off what is behind it, from this file and from the other owner of
-  the block.  Do the latter only if the smaller size is known to be right.
+  the block.  Copies that `-y` made of shared blocks while the sizes differed
+  can be behind the smaller size, and are cut off with it too.  Do the latter
+  only if the smaller size is known to be right.
 
 The message can also end with `, and so has another one with the same blocks`.
 Either of the two files can have the right map, so neither is written, and
@@ -705,8 +758,9 @@ Nothing is written, not even the replayed journal, if:
 - a loop device has taken the image since it was opened,
 - the repairs do not come to an end,
 - `-y` has no space for a copy of shared blocks,
-- a file needs the smaller size of a volume, and the other repairs would change
-  which size is used, so the next run could free it,
+- a file needs the smaller size of a volume, and after the other repairs
+  something in use would be behind the size that the next run uses, or there
+  would be no smaller size in front of the first block that the file shares,
 - a volume is missing,
 - there is not enough memory for the check.  `fsck_advfs` then says
   `Not enough memory.` and exits with 8.

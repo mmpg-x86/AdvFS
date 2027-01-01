@@ -451,6 +451,13 @@ def test(how, tail):
             os.ftruncate(fd, len(OLD))
             want.cut(len(OLD))
             good(name + ', first', fd)
+        elif how == 'holes':
+            # In the blocks that failed. One of the holes gets new ones.
+            for op, at, n in (0x3, first + 2 * PG + 5, 3 * PG), (0x3, first + 7 * PG, PG), (0x10, first + 9 * PG + 7, 2 * PG):
+                if libc.fallocate(fd, op, ctypes.c_long(at), ctypes.c_long(n)):
+                    fail('%s: %s' % (name, os.strerror(ctypes.get_errno())))
+                want.each(lambda x: x.__setitem__(slice(at, at + n), bytes(n)))
+            put(fd, want, b'good', first + 7 * PG + 3000)
         elif how == 'moved':
             # The blocks that failed are 10 pages further up then
             fcntl.fcntl(fd, fcntl.F_SETFL, 0)
@@ -486,7 +493,7 @@ def test(how, tail):
     run('dmsetup', 'remove', 'failed')
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
-            'closed', 'shorter', 'old size', 'held', 'held, then good',
+            'closed', 'shorter', 'old size', 'holes', 'held', 'held, then good',
             'synced direct', 'moved', 'late', 'still broken', 'read-only', 'metadata', 'metadata, synced direct',
             'memory'):
     if TRU64 and how == 'moved':

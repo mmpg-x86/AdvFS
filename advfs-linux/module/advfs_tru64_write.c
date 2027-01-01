@@ -10,6 +10,7 @@
 
 #include "advfs_tru64.h"
 #include <linux/blkdev.h>
+#include <linux/falloc.h>
 #include <linux/filelock.h>
 #include <linux/iomap.h>
 #include <linux/pagemap.h>
@@ -458,6 +459,137 @@ static int t64_file_mmap(struct file *file, struct vm_area_struct *vma)
 	return 0;
 }
 
+/* All of the file from @pos to @end gets blocks. The new ones are cleared, also
+ * those behind the end of the file: Tru64 does not do that when it grows. */
+static int t64_fill_range(struct inode *inode, loff_t pos, loff_t end)
+{
+	struct t64_inode *ti = T64_I(inode);
+	u32 page = pos >> ADVFS_PGSHIFT;
+	const u32 last = (end - 1) >> ADVFS_PGSHIFT;
+	u32 vd, blk, count;
+	int err;
+
+	while (page <= last) {
+		if (t64_lookup_block(ti, page, &vd, &blk, &count)) {
+			if (count > last - page)
+				break;
+			page += count;
+			continue;
+		}
+		err = t64_fill(inode, page, last - page + 1, end);
+		if (err)
+			return err;
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		cond_resched();
+	}
+	return 0;
+}
+
+/* Clear a part of a page, or up to the end of the file */
+static int t64_zero_part(struct inode *inode, loff_t pos, loff_t end)
+{
+	end = min(end, i_size_read(inode));
+	if (pos >= end)
+		return 0;
+	return iomap_zero_range(inode, pos, end - pos, NULL, T64_IOMAP,
+	    &t64_write_ops, NULL);
+}
+
+/* Make the file from @pos to @end read as zeros. With @punch the pages that are
+ * inside lose their blocks. Called with the invalidate lock. */
+static int t64_zero_range(struct inode *inode, loff_t pos, loff_t end,
+    bool punch)
+{
+	const loff_t bsize = punch ? ADVFS_PGSZ : PAGE_SIZE;
+	struct address_space *mapping = inode->i_mapping;
+	const loff_t size = i_size_read(inode);
+	loff_t first = round_up(pos, bsize), last = round_down(end, bsize);
+	int err;
+
+	/* What is behind the end is cleared when the file grows */
+	if (end >= size)
+		last = punch ? max(last, round_up(size, bsize)) :
+		    round_up(size, bsize);
+	err = t64_zero_part(inode, pos, min(first, end));
+	if (!err && last >= first)
+		err = t64_zero_part(inode, last, end);
+	if (err || first >= last)
+		return err;
+
+	/* New blocks behind the end of the file on disk have what another file
+	 * has left there until writeback, see advfs_zero_file_range() */
+	err = filemap_write_and_wait_range(mapping, first, last - 1);
+	if (err)
+		return err;
+	truncate_pagecache_range(inode, first, last - 1);
+	if (punch)
+		return t64_punch(inode, first >> ADVFS_PGSHIFT,
+		    last >> ADVFS_PGSHIFT);
+	return t64_zero_blocks(inode, first, last);
+}
+
+/*
+ * Tru64 has no mark for space without data, so there are zeros on the volume
+ * for all of it. If that does not work, the new blocks behind the end are freed.
+ */
+static long t64_fallocate(struct file *file, int mode, loff_t offset,
+    loff_t len)
+{
+	struct inode *inode = file_inode(file);
+	const loff_t end = offset + len;
+	const bool punch = mode & FALLOC_FL_PUNCH_HOLE;
+	loff_t size;
+	bool grows;
+	int err;
+
+	if (t64_is_shutdown(inode->i_sb))
+		return -EIO;
+	if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_ZERO_RANGE |
+	    FALLOC_FL_PUNCH_HOLE) ||
+	    !t64_can_resize(T64_I(inode)))
+		return -EOPNOTSUPP;
+	inode_lock(inode);
+	size = i_size_read(inode);
+	grows = !(mode & FALLOC_FL_KEEP_SIZE) && end > size;
+	err = grows ? inode_newsize_ok(inode, end) : 0;
+	if (!err)
+		err = file_modified(file);
+	inode_dio_wait(inode);
+	if (!err)
+		err = t64_move_frag(inode, end);
+	if (!err && mode & (FALLOC_FL_ZERO_RANGE | FALLOC_FL_PUNCH_HOLE)) {
+		filemap_invalidate_lock(inode->i_mapping);
+		err = t64_zero_range(inode, offset, end, punch);
+		filemap_invalidate_unlock(inode->i_mapping);
+	}
+	/* First, so that it only clears blocks that the file had before */
+	if (!err && grows)
+		err = t64_clear_past_eof(inode, end);
+	if (!err && !punch) {
+		/* What was reserved before stays */
+		const loff_t old = max(size,
+		    (loff_t)t64_blocks_end(T64_I(inode)) << ADVFS_PGSHIFT);
+
+		err = t64_fill_range(inode, offset, end);
+		if (err && grows) {
+			int undo;
+
+			filemap_invalidate_lock(inode->i_mapping);
+			undo = t64_cut(inode, old);
+			filemap_invalidate_unlock(inode->i_mapping);
+			err = undo ? undo : err;
+		} else if (grows) {
+			truncate_setsize(inode, end);
+		}
+	}
+	mark_inode_dirty(inode);
+	inode_unlock(inode);
+	if (!err && (file->f_flags & O_DSYNC || IS_SYNC(inode)))
+		err = vfs_fsync(file, 0);
+	return err;
+}
+
 const struct file_operations t64_rw_file_fops = {
 	.open		= t64_file_open,
 	.llseek		= t64_llseek,
@@ -467,6 +599,7 @@ const struct file_operations t64_rw_file_fops = {
 	.fsync		= t64_fsync,
 	.splice_read	= t64_splice_read,
 	.splice_write	= iter_file_splice_write,
+	.fallocate	= t64_fallocate,
 	.setlease	= generic_setlease,
 	.unlocked_ioctl	= t64_ioctl,
 	.compat_ioctl	= t64_ioctl,

@@ -40,6 +40,8 @@ typedef struct advfs_check_res {
 	uint64_t	nfreed;		/* blocks that they freed as leaks */
 	uint32_t	nleft;		/* errors the last pass still found */
 	uint32_t	nleak_left;
+	uint32_t	nowhere;	/* a file with an mcell that fits
+					 * nowhere in its map, or 0 */
 	uint32_t	nio;		/* read errors */
 	uint32_t	rounds;
 	bool		fatal;		/* the domain cannot be read */

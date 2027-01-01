@@ -232,7 +232,8 @@ cat > "$I/opt/advfs/fsck.advfs" <<'FSCK'
 if [ -f /opt/advfs/check.py ]; then
 	# The module does not write through the page cache of the device
 	blockdev --flushbufs "${@: -1}"
-	exec python3 /opt/advfs/check.py "${@: -1}"
+	# Tests reserve space behind the ends of files
+	exec python3 /opt/advfs/check.py -c "${@: -1}"
 fi
 exec /opt/advfs/fsck_advfs "${@: -1}"
 FSCK

@@ -711,12 +711,12 @@ static int advfs_zero_file_range(struct inode *inode, loff_t start,
 	if (first >= last)
 		return 0;
 
-	/* A folio that reaches out of the range stays. It must not be dirty in
-	 * here, or writeback could go to blocks that are free by then. */
-	err = filemap_write_and_wait_range(inode->i_mapping, first, first);
-	if (!err)
-		err = filemap_write_and_wait_range(inode->i_mapping, last - 1,
-		    last - 1);
+	/* New blocks behind the end of the file on disk have what another file
+	 * has left there until writeback. Once their pages are gone, the size
+	 * can go to disk, and what follows can fail or be cut off by a crash.
+	 * A folio that reaches out of the range stays, and must not be dirty
+	 * in here, or writeback could go to blocks that are free by then. */
+	err = filemap_write_and_wait_range(inode->i_mapping, first, last - 1);
 	if (err)
 		return err;
 	truncate_pagecache_range(inode, first, last - 1);
