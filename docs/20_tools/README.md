@@ -243,9 +243,14 @@ is 3 plus a part of the number of runs:
 | Runs | Limit |
 |------|-------|
 | random, with errors left | 3 + 10 % |
+| random, which left only parts of files that have a name, but no start | 3 + 8 %, and 3 + 25 % with more than one volume |
 | random, beyond repair | 3 + 8 % |
 | random, in which all repairs lost files that the damage did not touch | 3 + 1 % |
 | wrong references that all repairs did not put right | 3 + 3 % |
+
+Runs that leave only such parts are counted on their own, not with those that
+have errors left.  See
+[A file without its start](fsck_advfs.md#a-file-without-its-start).
 
 `make fuzz` also fails if a volume is not clean at the start, or if no run
 could be checked.
