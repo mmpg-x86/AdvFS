@@ -62,6 +62,34 @@ toolcheck() { # the tools against the module: this one starts its own guests
 posix() { # label, tree, module, kernel, tools: pjdfstest and LTP, see tests/machines/compare.py
 	[ -d "$DATA/suites/ltp" ] || return 0
 	cp "$HARNESS/tests/machines/compare.py" "$DATA/suites/"
+	# LTP mounts its own volumes with mount(2), without the option that version 5 needs to be
+	# written. So this adds it.
+	gcc -shared -fPIC -O2 -x c -o "$DATA/suites/mount-v5.so" - <<-'C' || return
+	#define _GNU_SOURCE
+	#include <dlfcn.h>
+	#include <errno.h>
+	#include <stdio.h>
+	#include <string.h>
+	#include <sys/mount.h>
+	#include <unistd.h>
+	/* mount02 wants to see what the kernel says about a pointer to nowhere */
+	static int bad(const char *s)
+	{
+		return s && access(s, F_OK) && errno == EFAULT;
+	}
+	int mount(const char *dev, const char *dir, const char *type, unsigned long flags, const void *data)
+	{
+		int (*real)(const char *, const char *, const char *, unsigned long, const void *) =
+		    dlsym(RTLD_NEXT, "mount");
+		const char *old = data;
+		char o[4096];
+
+		if (!type || bad(type) || bad(old) || strcmp(type, "advfs") || (old && strstr(old, "experimental")))
+			return real(dev, dir, type, flags, data);
+		snprintf(o, sizeof(o), "experimental%s%s", old && *old ? "," : "", old ? old : "");
+		return real(dev, dir, type, flags, o);
+	}
+	C
 	# The tree for version 5 does not have them
 	[ "$2" = ct ] || cp "$HARNESS"/tests/vm/posix-*.sh "$T/$2/tests/vm/"
 	ADVFS_TEST_IMAGES=$DATA/suites run "$@" -j 3 -t 14400 -s 4G -d "$P" -- tests/vm/posix-{pjdfstest,ltp-syscalls,ltp-fs}.sh

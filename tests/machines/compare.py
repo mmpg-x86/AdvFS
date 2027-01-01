@@ -28,10 +28,9 @@ CALLS = re.compile(
     r"quotactl|read|remap_file|removexattr|rename|rmdir|sendfile|setxattr|splice|stat|statfs|"
     r"statvfs|statx|symlink|sync|tee|truncate|umask|umount|unlink|utime|vmsplice|write)")
 
-# LTP formats with blocks of 4 KiB for these, and version 4 has only 8 KiB
-NOT_V4 = {"lstat03", "lstat03_64", "stat04", "stat04_64"}
-# It wants to hear of compression, which AdvFS does not have
-NOT_ADVFS = {"statx04"}
+# LTP formats with blocks of 1 KiB for the first four, and AdvFS has at least 4 KiB. The last one
+# wants to hear of compression, which AdvFS does not have
+NOT_ADVFS = {"lstat03", "lstat03_64", "stat04", "stat04_64", "statx04"}
 # They end with a timeout after 25 and 10 minutes in our guests, on ext4 too
 TOO_LONG = {"readahead02", "statx11"}
 
@@ -85,6 +84,8 @@ def ltp(name, fs):
     env = dict(os.environ, LTPROOT=LTP, TMPDIR=tmp, LTP_DEV=SPARE, LTP_SINGLE_FS_TYPE=fs,
                LTP_DEV_FS_TYPE=fs, LTP_TIMEOUT_MUL="5", LTP_COLORIZE_OUTPUT="0", KCONFIG_SKIP_CHECK="1",
                PATH=f"{LTP}/testcases/bin:" + os.environ["PATH"])
+    if V5 and fs == "advfs":
+        env["LD_PRELOAD"] = "/images/mount-v5.so"   # see posix() in scripts/machines/xfs.sh
     st, text = run(["bash", "-c", LIST[name]], 1500, env, tmp)
     sh("bash", "-c", f"awk '$2 ~ \"^{tmp}/\" {{ print $2 }}' /proc/mounts | tac | xargs -r umount -l")
     shutil.rmtree(tmp, ignore_errors=True)
@@ -140,7 +141,7 @@ def test(name, fs, note=""):
     return bad
 
 only = open("/images/only").read().strip() if os.path.exists("/images/only") else "."
-names = sorted(n for n in LIST if re.search(only, n) and n not in NOT_ADVFS | TOO_LONG and (V5 or n not in NOT_V4))
+names = sorted(n for n in LIST if re.search(only, n) and n not in NOT_ADVFS | TOO_LONG)
 new("advfs")
 for name in names:
     res[name]["advfs"] = test(name, "advfs")
