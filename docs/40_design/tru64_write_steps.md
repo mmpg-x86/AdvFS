@@ -169,15 +169,32 @@ when the file grows.
 | 4 | Not for `PUNCH_HOLE`: blocks are taken for the holes and behind the end, cleared on the device, and put into the file in transactions | The old size. The file can have a part of the blocks, also behind its end |
 | 5 | The new size, if the file grows. It reaches the volume as [above](#storing-the-size) | The old size or the new one |
 
-If there is not enough space in step 4 for a file that grows, what it has behind
-its old end is given back. With `KEEP_SIZE` the blocks that it got stay.
+Before `ZERO_RANGE` and `PUNCH_HOLE` drop the cached pages of the range in step
+2, all dirty pages of the range are written out. New blocks behind the end of
+the file on disk have old contents until writeback. If their pages were dropped
+first, a failure or a crash could show those contents.
+
+If reserving space fails while the file grows, only the blocks that this call
+added behind the end are freed again. What was reserved earlier with
+`KEEP_SIZE` stays.
 
 ### Freeing pages in the middle of a file
 
-One transaction changes one extent record, and no more pages of the bitmap than
-a transaction has room for. A record can get up to two entries more by that. So
-a part of them can move to a new record, which needs a new mcell. An mcell is
-only asked for if it is needed, as the volume can be full.
+One transaction changes the extent record that has the pages, and no more pages
+of the bitmap than a transaction has room for. If the hole reaches the end of
+that record and another record follows, it changes the next record too. Tru64
+has no record that ends with a hole: HP's code (`imm_remove_page_map`) calls
+that impossible. The hole belongs to what comes after it. So the record ends
+where the hole begins, and the next record starts with the hole, merged with a
+hole that it already began with. If nothing is left of a record, it leaves the
+chain and its mcell is free. Only the first record of a file, in its primary
+mcell, can be without extents.
+
+A record can get up to two entries more by that, and the next record one. If a
+record has too many entries then, a part of them moves to a new record, which
+needs a new mcell. This can be the next record too. A hole at the place of the
+split goes to the new record. An mcell is only asked for if it is needed, as the
+volume can be full.
 
 If the pages reach to the last block of the file, the blocks are cut off from
 the first of these pages on instead. Tru64 has no record that ends with a hole
