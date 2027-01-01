@@ -492,8 +492,13 @@ class Bitfile:
             if not cur and not v4 and not subs:
                 vol = v or vol
             if len(cur) == cap or (v and v is not vol):
-                subs.append((vol, cur, page))
-                cur, vol, cap = [], v or vol, 31
+                # A hole goes with what is after it, and only the primary
+                # mcell can be without extents
+                hole = [cur.pop()] if cur and cur[-1][1] in (TERM, PERM) else []
+                if cur or (v4 and not subs):
+                    subs.append((vol, cur, hole[0][0] if hole else page))
+                    cap = 31
+                cur, vol = hole, v or vol
             cur.append((page, blk))
         subs.append((vol, cur, self.npages))
         if not v4 and not self.npages:

@@ -205,6 +205,10 @@ int  advfs_dom_identify(advfs_dom_t *dom);
 void advfs_dom_close(advfs_dom_t *dom);
 advfs_volume_t *advfs_dom_vol(const advfs_dom_t *dom, uint32_t vd);
 
+/* Whether the storage bitmap would rule out the smaller size of the volume, but
+ * can be at a wrong place: it does not have the files of the volume itself */
+bool advfs_vol_sbm_doubt(advfs_volume_t *v);
+
 /* Whether a volume says in its superblock that it is in the domain with this
  * id.  One that was taken out keeps its attributes, but not its superblock.
  * True for volume 1, whose superblock is the one of the domain. */

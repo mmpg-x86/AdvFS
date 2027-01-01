@@ -42,6 +42,7 @@ struct volst {
 	uint8_t		*rsv;		/* those of the reserved bitfiles */
 	uint8_t		*dup;		/* blocks with several owners */
 	uint8_t		*sbm;		/* the storage bitmap */
+	bool		 sbm_doubt;	/* it can be at a wrong place */
 	uint8_t		*maps;		/* blocks that a file has on disk */
 	uint32_t	 ndup;
 	uint32_t	 pad;		/* mkfs has blocks below this one, and */
@@ -149,9 +150,14 @@ struct ck {
 	bool		 crowded;	/* no space to separate shared blocks */
 	bool		 maybe_behind;	/* a file is kept only because one of
 					 * the sizes of its volume is smaller */
+	/* For each volume, in the order of the domain: where the first block
+	 * is that such a file has, and the end of all that is in use, or that a
+	 * map with a damaged header has. */
+	uint32_t	 stake[ADVFS_MAX_VDI], end[ADVFS_MAX_VDI];
 	bool		 keep_sizes;	/* a volume can be smaller, and the
 					 * places that say so stay as they are */
 	bool		 sizes_kept;	/* so far */
+	bool		 sbm_kept;	/* a storage bitmap stays as it is */
 	bool		 waits;		/* hold is only for now */
 	bool		 hold;		/* only report */
 	bool		 no_leaks;	/* the first round found none */
@@ -784,7 +790,7 @@ blocks_alloc(struct ck *ck, uint32_t vd, uint32_t cnt, uint32_t *blk)
 	struct volst *v = vol_st(ck, vd);
 	uint32_t b, run = 0, i;
 
-	if (v == NULL || v->sbm == NULL)
+	if (v == NULL || v->sbm == NULL || v->sbm_doubt)
 		return ADVFS_E_IO;	/* not the same as a full volume */
 	for (b = MIN_DATA_BLK; b < v->pgs; b++) {
 		if (bit_get(v->used, b) || bit_get(v->sbm, b)) {
@@ -2080,6 +2086,54 @@ fix_member(struct ck *ck, const advfs_volume_t *v, uint8_t buf[],
 	    "writing the superblock");
 }
 
+/* As only the owner can know what disk this is, nothing may be written */
+static void
+super_destroyed(struct ck *ck, const advfs_volume_t *v)
+{
+	(void)prob(ck, NOFIX, "volume %u: the superblock of %s is destroyed, "
+	    "and it can be the wrong disk or an older copy.  \"A destroyed "
+	    "superblock\" in fsck_advfs.md tells how to go on", v->vd, v->path);
+	ck->res->missing_vol = ck->res->no_super = true;
+}
+
+/*
+ * The domain root on volume 1 is damaged and stays so.  Look for volumes with a
+ * destroyed superblock all the same, as otherwise the journal would be replayed
+ * to what can be the wrong disk.  The id of the domain is that of volume 1, or
+ * what the root still has.
+ */
+static void
+check_supers(struct ck *ck, const advfs_domain_id_t *id)
+{
+	uint8_t buf[ADVFS_PGSZ];
+	const advfs_bmt_page_t *pg = (const void *)buf;
+	const advfs_domain_attr_t *da = NULL;
+	advfs_domain_id_t attr = *id;
+	advfs_domain_root_t dr;
+	const advfs_volume_t *v;
+	uint32_t i;
+
+	if (advfs_rsv_read(ck->dom, 1, ADVFS_RSV_RBMT, 0, buf) == ADVFS_E_OK)
+		da = advfs_rec_find(&pg->bsMCA[ADVFS_RBMT_ATTR_CELL],
+		    ADVFS_BSR_DMN_ATTR, sizeof(*da), NULL);
+	if (da != NULL)
+		attr = da->bfDomainId;
+	for (i = 0; i < ck->dom->nvol; i++) {
+		v = &ck->dom->vol[i];
+		if (advfs_vol_member(ck->dom, v, &attr) ||
+		    advfs_vol_member(ck->dom, v, id))
+			continue;
+		if (advfs_dom_read(ck->dom, v->vd, MSFS_FAKE_SB_BLK, buf) !=
+		    ADVFS_E_OK) {
+			io_error(ck, v->vd, "superblock at", MSFS_FAKE_SB_BLK);
+			continue;
+		}
+		memcpy(&dr, buf, sizeof(dr));
+		if (advfs_domain_root_validate(&dr) != ADVFS_E_OK)
+			super_destroyed(ck, v);
+	}
+}
+
 /*
  * The module mounts a volume only with a domain root that has the uuid of that
  * on volume 1.  The number of volumes in it can be an old one.  If the whole
@@ -2100,8 +2154,10 @@ check_roots(struct ck *ck)
 	if (advfs_dom_read(ck->dom, 1, MSFS_FAKE_SB_BLK, buf) != ADVFS_E_OK)
 		return;		/* reported already */
 	memcpy(&dr, buf, sizeof(dr));
-	if (advfs_domain_root_validate(&dr) != ADVFS_E_OK)
+	if (advfs_domain_root_validate(&dr) != ADVFS_E_OK) {
+		check_supers(ck, &dr.domain_id);
 		return;
+	}
 	for (i = 0; i < ck->dom->nvol; i++) {
 		v = &ck->dom->vol[i];
 		if (v->vd == 1)
@@ -2121,12 +2177,7 @@ check_roots(struct ck *ck)
 				fix_member(ck, v, buf, &dr);
 				continue;
 			}
-			(void)prob(ck, NOFIX, "volume %u: the superblock of "
-			    "%s is destroyed, and it can be the wrong disk or "
-			    "an older copy.  \"A destroyed superblock\" in "
-			    "fsck_advfs.md tells how to go on", v->vd,
-			    v->path);
-			ck->res->missing_vol = true;
+			super_destroyed(ck, v);
 			continue;
 		}
 		if (same)
@@ -2292,6 +2343,7 @@ load_sbm(struct ck *ck)
 	for (i = 0; i < ck->dom->nvol; i++) {
 		struct volst *s = &ck->vol[i];
 
+		s->sbm_doubt = advfs_vol_sbm_doubt(&ck->dom->vol[i]);
 		for (p = 0; p <= (s->pgs - 1U) / ADVFS_SBM_BITS; p++) {
 			if (advfs_rsv_read(ck->dom, s->vd, ADVFS_RSV_SBM, p,
 			    &pg) != ADVFS_E_OK) {
@@ -3814,7 +3866,7 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 	const struct volst *s = vol_st(ck, c->vd);
 	const struct raw *r, *o;
 	const uint32_t least = advfs_dom_vol(ck->dom, c->vd)->least;
-	uint32_t i, k, b;
+	uint32_t i, k, b, first = UINT32_MAX;
 
 	*same = *behind = false;
 	for (i = 0; i < ck->nraw; i++) {
@@ -3829,6 +3881,8 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 				*same = false;
 				return true;
 			}
+			if (b < first)
+				first = b;
 			break;
 		}
 		for (k = 0; k < ck->nraw && !*same; k++) {
@@ -3838,6 +3892,10 @@ map_shared(struct ck *ck, const advfs_cell_ref_t *c, bool *same, bool *behind)
 			    r->blk < o->blk + o->cnt;
 		}
 	}
+	i = (uint32_t)(s - ck->vol);
+	*behind = first != UINT32_MAX;
+	if (*behind && i < ADVFS_MAX_VDI && first < ck->stake[i])
+		ck->stake[i] = first;
 	return *same || *behind;
 }
 
@@ -4440,9 +4498,10 @@ maybe_behind(struct ck *ck, uint32_t vd, uint32_t end)
 	return v != NULL && v->least != 0 && end > v->least;
 }
 
-/* Whether nothing would be lost with a file that nothing leads to */
+/* Whether nothing would be lost with a file that nothing leads to.  tag: it has
+ * one that is in use, so it was not deleted. */
 static bool
-file_gone(struct ck *ck, const advfs_file_t *f)
+file_gone(struct ck *ck, const advfs_file_t *f, bool tag)
 {
 	const advfs_run_t *r;
 	uint32_t i;
@@ -4460,7 +4519,7 @@ file_gone(struct ck *ck, const advfs_file_t *f)
 		r = &f->map.run[i];
 		if (r->blk != ADVFS_XTNT_TERM &&
 		    (blocks_unused(ck, r->vd, r->blk, r->cnt) ||
-		    maybe_behind(ck, r->vd, r->blk + r->cnt)))
+		    (tag && maybe_behind(ck, r->vd, r->blk + r->cnt))))
 			return false;
 	}
 	/* Or the map of one of those is damaged, and has too many blocks.  If
@@ -4512,7 +4571,7 @@ check_lost_file(struct ck *ck, uint32_t num)
 			return;
 		}
 		/* A deleted file has no name */
-		gone = !named && file_gone(ck, &f);
+		gone = !named && file_gone(ck, &f, t->lost);
 		ours = !t->lost && is_lost_found(ck, &f);
 		advfs_file_close(&f);
 	}
@@ -4646,7 +4705,7 @@ check_lost(struct ck *ck)
 				    NULL || advfs_file_open_cell(ck->dom, &c,
 				    &f) != ADVFS_E_OK)
 					continue;
-				gone = file_gone(ck, &f);
+				gone = file_gone(ck, &f, false);
 				advfs_file_close(&f);
 				if (gone)
 					continue;
@@ -4672,6 +4731,8 @@ blocks_some(struct ck *ck, uint32_t vd, uint32_t max, uint32_t *from,
 	struct volst *v = vol_st(ck, vd);
 	uint32_t b = *from, n;
 
+	if (v->sbm_doubt)
+		return ADVFS_E_IO;
 	while (b < v->pgs && (bit_get(v->used, b) || bit_get(v->sbm, b)))
 		b++;
 	for (n = 0; n < max && n < v->pgs - b && !bit_get(v->used, b + n) &&
@@ -4834,6 +4895,8 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 			free(old);
 		}
 		done(ck, rc, "separating the blocks");
+		if (rc != ADVFS_E_OK)
+			ck->mixed = true;
 		/* These are the first ones of the run */
 		if (rc == ADVFS_E_OK && zeros > 0)
 			fprintf(ck->opt->out, "        tag %u: pages %u-%u led "
@@ -5777,6 +5840,7 @@ blk_leaked(const struct volst *s, uint32_t b)
 static void
 check_sbm(struct ck *ck)
 {
+	const bool hold = ck->hold;
 	uint32_t i, b, from;
 	int what, prev;
 
@@ -5785,6 +5849,13 @@ check_sbm(struct ck *ck)
 
 		if (s->sbm == NULL)
 			continue;
+		/* A file needs the smaller size of this volume.  To write the
+		 * bitmap to a wrong place would make that look right, and rule
+		 * the size out. */
+		ck->hold = i < ADVFS_MAX_VDI && ck->stake[i] != UINT32_MAX &&
+		    s->sbm_doubt;
+		ck->sbm_kept |= ck->hold;
+		ck->hold |= hold;
 		ck->res->ntotal += s->pgs;
 		for (b = 0, from = 0, prev = 0; b <= s->pgs; b++) {
 			what = 0;
@@ -5807,6 +5878,7 @@ check_sbm(struct ck *ck)
 			prev = what;
 		}
 	}
+	ck->hold = hold;
 }
 
 /* ------------------------------------------------------------------ */
@@ -6514,6 +6586,8 @@ check_missed(struct ck *ck, bool old, bool keep)
 			    x->ref.vd, x->page))
 				done(ck, cell_insert(ck, &f, x, at, piece,
 				    npiece), "linking the mcell");
+			else if (!place)
+				ck->res->nowhere = x->num;
 		}
 		free(piece);
 		advfs_file_close(&f);
@@ -6661,9 +6735,14 @@ round_init(struct ck *ck)
 	ck->incomplete = ck->owners = ck->maps = false;
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
+	memset(ck->stake, 0xff, sizeof(ck->stake));
+	ck->sbm_kept = false;
+	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
 	ck->res->fatal = ck->res->missing_vol = false;
+	ck->res->no_super = false;
+	ck->res->nowhere = 0;
 	ck->res->nfiles = ck->res->ndirs = ck->res->nother = 0;
 	ck->res->nused = ck->res->ntotal = 0;
 	ck->res->nio = 0;
@@ -6798,27 +6877,57 @@ journal_clean(advfs_dom_t *dom)
 	return clean;
 }
 
-/* Whether the next run will choose the same sizes after the repairs, and still
- * finds the smaller ones */
+/* The end of what is in use on each volume.  A map with a damaged header can
+ * stay as it is, and then only ck->raw has its blocks. */
+static void
+used_ends(struct ck *ck)
+{
+	const struct raw *r;
+	const struct volst *s;
+	uint32_t i, k, b;
+
+	for (i = 0; ck->vol != NULL && i < ck->dom->nvol &&
+	    i < ADVFS_MAX_VDI; i++) {
+		if (ck->vol[i].used == NULL)
+			continue;
+		for (b = ck->vol[i].pgs; b > ck->end[i]; b--) {
+			if (bit_get(ck->vol[i].used, b - 1U))
+				ck->end[i] = b;
+		}
+	}
+	for (k = 0; ck->vol != NULL && k < ck->nraw; k++) {
+		r = &ck->raw[k];
+		s = vol_st(ck, r->ref.vd);
+		i = s == NULL ? ADVFS_MAX_VDI : (uint32_t)(s - ck->vol);
+		if (i < ADVFS_MAX_VDI && r->blk + r->cnt > ck->end[i])
+			ck->end[i] = r->blk + r->cnt;
+	}
+}
+
+/*
+ * Whether the sizes that the next run will choose after the repairs keep the
+ * files as well.  They can be other ones than now.  Nothing that is in use may
+ * be behind the new end of its volume, and where a file needs the smaller size,
+ * there still has to be one in front of its first such block.
+ */
 static bool
-sizes_stay(struct ck *ck)
+sizes_keep(struct ck *ck)
 {
 	advfs_dom_t *dom = ck->dom;
-	uint32_t cnt[ADVFS_MAX_VDI], least[ADVFS_MAX_VDI], i;
+	uint32_t i;
 
 	if (dom->nvol > ADVFS_MAX_VDI)
 		return false;
-	for (i = 0; i < dom->nvol; i++) {
-		cnt[i] = dom->vol[i].pgs;
-		least[i] = size_differs(&dom->vol[i]) ? dom->vol[i].least : 0;
+	for (i = 0; i < dom->nvol; i++)
 		dom->vol[i].least = 0;
-	}
 	if (advfs_dom_identify(dom) != ADVFS_E_OK)
 		return false;
 	advfs_dom_load(dom);
 	for (i = 0; i < dom->nvol; i++) {
-		if (cnt[i] != dom->vol[i].pgs ||
-		    (least[i] != 0 && dom->vol[i].least != least[i]))
+		if (ck->end[i] > dom->vol[i].pgs ||
+		    (ck->stake[i] != UINT32_MAX &&
+		    (!size_differs(&dom->vol[i]) ||
+		    dom->vol[i].least > ck->stake[i])))
 			return false;
 	}
 	return true;
@@ -6851,6 +6960,7 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 			fprintf(opt->out, "Checking again after the "
 			    "repairs.\n");
 		check_round(&ck);
+		used_ends(&ck);
 		round_free(&ck);
 		if (ck.round == 1) {
 			res->nerr = ck.rerr;
@@ -6886,12 +6996,14 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 		res->fatal = true;
 	/* With one size everywhere, the next run would free that file */
 	if (ck.maybe_behind && o.fix_all && (!ck.keep_sizes ||
-	    !sizes_stay(&ck)))
+	    !sizes_keep(&ck)))
 		res->fatal = true;
 	else if (ck.maybe_behind && o.fix_all)
 		fprintf(opt->out, "What the volumes say about their sizes was "
 		    "not repaired: with the larger one, the next run would "
-		    "free a file.\n");
+		    "free a file.\n%s", ck.sbm_kept ? "The storage bitmap was "
+		    "not repaired either: it does not seem to be where the "
+		    "volume says.\n" : "");
 	/* Nothing is written in these cases */
 	if (!res->fatal && res->nio == 0 && !res->unstable &&
 	    advfs_dom_nio(dom) == 0)

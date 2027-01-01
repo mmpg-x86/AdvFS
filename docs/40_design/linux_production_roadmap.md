@@ -140,7 +140,7 @@ What writing on main does not do:
   directory with a property list.
 - It does not write striped files, or files whose data Tru64 logs.
 - It does not change the mode of a file that has a property list.
-- It does not enforce quota limits, and has no `fallocate` and no direct I/O.
+- It does not enforce quota limits.
 
 The other limits are
 in [tru64_write_steps.md](tru64_write_steps.md#known-limits).

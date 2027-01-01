@@ -100,5 +100,8 @@ done
 ls $M > /dev/null || fail "ls"
 echo new > $M/new && [ "$(cat $M/new)" = new ] || fail "a new file"
 umount $M
+mount -t advfs -o ro $D $M || { fail "no read-only mount"; exit 1; }
+sync $M/none || fail "fsync of a file without attributes, read-only"
+umount $M
 echo "$bad failures"
 [ $bad = 0 ]

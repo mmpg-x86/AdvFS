@@ -459,7 +459,6 @@ out:
 int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
-	const struct advfs_unwritten *uw = &ADVFS_I(inode)->uw;
 	int err, ret;
 
 	if (advfs_is_shutdown(inode->i_sb))
@@ -469,13 +468,8 @@ int advfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	if (ret)
 		return ret;
 
-	/* The size and the extent map. If the size could not be stored last
-	 * time, there is still something to do, also if the data are on disk
-	 * by now. */
-	if (S_ISREG(inode->i_mode) && (advfs_uw_any(uw) ||
-	    i_size_read(inode) > READ_ONCE(uw->safe_size)))
-		mark_inode_dirty_sync(inode);
-	ret = sync_inode_metadata(inode, 1);
+	/* The size and the extent map, also if that failed last time */
+	ret = advfs_sync_inode(inode);
 
 	/* The commit, and the data if there was nothing to commit */
 	err = advfs_log_force(ADVFS_SB(inode->i_sb));
@@ -710,12 +704,12 @@ static int advfs_zero_file_range(struct inode *inode, loff_t start,
 	if (first >= last)
 		return 0;
 
-	/* A folio that reaches out of the range stays. It must not be dirty in
-	 * here, or writeback could go to blocks that are free by then. */
-	err = filemap_write_and_wait_range(inode->i_mapping, first, first);
-	if (!err)
-		err = filemap_write_and_wait_range(inode->i_mapping, last - 1,
-		    last - 1);
+	/* New blocks behind the end of the file on disk have what another file
+	 * has left there until writeback. Once their pages are gone, the size
+	 * can go to disk, and what follows can fail or be cut off by a crash.
+	 * A folio that reaches out of the range stays, and must not be dirty
+	 * in here, or writeback could go to blocks that are free by then. */
+	err = filemap_write_and_wait_range(inode->i_mapping, first, last - 1);
 	if (err)
 		return err;
 	truncate_pagecache_range(inode, first, last - 1);

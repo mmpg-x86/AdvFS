@@ -697,6 +697,11 @@ int t64_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	}
 	iomap->type = IOMAP_MAPPED;
 	iomap->bdev = t64_vol(sb, vd)->bdev;
+	/* An O_DSYNC write can need the log too: the blocks can be new, also from
+	 * a write before. So its data are not enough. */
+	if ((flags & (IOMAP_WRITE | IOMAP_DIRECT)) ==
+	    (IOMAP_WRITE | IOMAP_DIRECT))
+		iomap->flags |= IOMAP_F_DIRTY;
 	if (!(flags & IOMAP_REPORT))
 		advfs_uw_trim(inode, &ti->uw, pos, flags, iomap);
 	return 0;
@@ -808,6 +813,18 @@ static int t64_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 	return iomap_fiemap(inode, info, start, len, T64_IOMAP);
 }
 
+/* Does direct I/O get what is on the volume, and is that all there is to it?
+ * Tru64 logs what it writes to a fragment. On a read-only mount only the memory
+ * can have that. */
+static bool t64_can_dio(struct inode *inode)
+{
+	const struct t64_inode *ti = T64_I(inode);
+
+	return S_ISREG(inode->i_mode) && !ti->logged && !ti->doubtful &&
+	    !t64_is_quota(ti) &&
+	    !(T64_SB(inode->i_sb)->replayed && ti->frag_kb);
+}
+
 int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
     struct kstat *stat, u32 request_mask, unsigned int flags)
 {
@@ -816,6 +833,24 @@ int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
 	generic_fillattr(idmap, request_mask, inode, stat);
 	stat->dev = T64_I(inode)->set->dev;
 	stat->blksize = ADVFS_PGSZ;
+	if ((request_mask & STATX_DIOALIGN) && t64_can_dio(inode)) {
+		const struct t64_sb *ts = T64_SB(inode->i_sb);
+		u32 vd;
+
+		/* The file can be on any of the volumes */
+		for (vd = 1; vd <= T64_MAX_VD; vd++) {
+			struct block_device *bdev = ts->vol[vd] ?
+			    ts->vol[vd]->bdev : NULL;
+
+			if (!bdev)
+				continue;
+			stat->dio_mem_align = max(stat->dio_mem_align,
+			    bdev_dma_alignment(bdev) + 1);
+			stat->dio_offset_align = max(stat->dio_offset_align,
+			    bdev_logical_block_size(bdev));
+		}
+		stat->result_mask |= STATX_DIOALIGN;
+	}
 	return 0;
 }
 
@@ -1047,10 +1082,59 @@ ssize_t t64_listxattr(struct dentry *dentry, char *buffer, size_t size)
 	return err == -ENODATA ? used : err;
 }
 
+int t64_file_open(struct inode *inode, struct file *file)
+{
+	if (t64_is_shutdown(inode->i_sb))
+		return -EIO;
+	if (t64_can_dio(inode))
+		file->f_mode |= FMODE_CAN_ODIRECT;
+	return generic_file_open(inode, file);
+}
+
+/* @size: that of the file, which ends with a whole block, if it is read so far */
+static ssize_t t64_dio_read_blocks(struct kiocb *iocb, struct iov_iter *to,
+    loff_t size)
+{
+	size_t behind = 0;
+	ssize_t ret;
+
+	if (iov_iter_count(to) > size - iocb->ki_pos) {
+		behind = iov_iter_count(to) - (size - iocb->ki_pos);
+		iov_iter_truncate(to, size - iocb->ki_pos);
+	}
+	ret = iomap_dio_rw(iocb, to, T64_IOMAP, NULL, 0, NULL, 0);
+	iov_iter_reexpand(to, iov_iter_count(to) + behind);
+	return ret;
+}
+
+static ssize_t t64_dio_read(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	ssize_t ret = -ENOTBLK;
+	loff_t size;
+
+	/* Who takes blocks away has the lock, and waits for those that have
+	 * begun */
+	inode_lock_shared(inode);
+	size = i_size_read(inode);
+	/* Tru64 can have left anything behind the end of a file. It would get
+	 * into the buffer, behind the bytes that are reported. */
+	if (iocb->ki_pos >= size)
+		ret = 0;
+	else if (iocb->ki_pos + (loff_t)iov_iter_count(to) <=
+	    round_down(size, i_blocksize(inode)) ||
+	    IS_ALIGNED(size, i_blocksize(inode)))
+		ret = t64_dio_read_blocks(iocb, to, size);
+	inode_unlock_shared(inode);
+	return ret == -ENOTBLK ? filemap_read(iocb, to, 0) : ret;
+}
+
 ssize_t t64_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	if (t64_is_shutdown(file_inode(iocb->ki_filp)->i_sb))
 		return -EIO;
+	if (iocb->ki_flags & IOCB_DIRECT)
+		return t64_dio_read(iocb, to);
 	return generic_file_read_iter(iocb, to);
 }
 
@@ -1114,6 +1198,7 @@ long t64_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 }
 
 static const struct file_operations t64_file_fops = {
+	.open		= t64_file_open,
 	.llseek		= t64_llseek,
 	.read_iter	= t64_read_iter,
 	.mmap		= generic_file_readonly_mmap,
@@ -2148,6 +2233,8 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_magic = MSFS_MAGIC;
 	/* iomap tells whose writes it submits */
 	sb->s_iflags |= SB_I_CGROUPWB;
+	/* No file has security attributes */
+	sb->s_flags |= SB_NOSEC;
 	if (!opts->tru64_write)
 		sb->s_flags |= SB_RDONLY;
 	sb->s_time_gran = 1;

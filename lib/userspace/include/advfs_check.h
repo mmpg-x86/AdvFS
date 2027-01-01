@@ -40,11 +40,14 @@ typedef struct advfs_check_res {
 	uint64_t	nfreed;		/* blocks that they freed as leaks */
 	uint32_t	nleft;		/* errors the last pass still found */
 	uint32_t	nleak_left;
+	uint32_t	nowhere;	/* a file with an mcell that fits
+					 * nowhere in its map, or 0 */
 	uint32_t	nio;		/* read errors */
 	uint32_t	rounds;
 	bool		fatal;		/* the domain cannot be read */
 	bool		nomem;		/* ... for lack of memory */
 	bool		missing_vol;	/* or one too many */
+	bool		no_super;	/* or one that nobody can tell */
 	bool		 shared;	/* blocks had several owners */
 	bool		unstable;	/* repairs did not come to an end */
 	/* What there is */

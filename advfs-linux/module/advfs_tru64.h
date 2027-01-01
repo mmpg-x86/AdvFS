@@ -512,6 +512,7 @@ extern const struct iomap_write_ops t64_write_ops;
 int t64_read_folio(struct file *file, struct folio *folio);
 void t64_readahead(struct readahead_control *rac);
 loff_t t64_llseek(struct file *file, loff_t offset, int whence);
+int t64_file_open(struct inode *inode, struct file *file);
 ssize_t t64_read_iter(struct kiocb *iocb, struct iov_iter *to);
 ssize_t t64_splice_read(struct file *in, loff_t *ppos,
     struct pipe_inode_info *pipe, size_t len, unsigned int flags);
@@ -535,6 +536,8 @@ struct t64_mcell *t64_txn_mcell(struct super_block *sb, bool rsvd,
 int t64_free_mcell(struct super_block *sb, const struct t64_mcell_at *at);
 int t64_fill(struct inode *inode, u32 page, u32 want, loff_t from);
 int t64_cut(struct inode *inode, loff_t size);
+int t64_punch(struct inode *inode, u32 page, u32 last);
+u32 t64_blocks_end(struct t64_inode *ti);
 int t64_take_file(struct super_block *sb, struct t64_vol *vol, u32 goal,
     u32 want, u32 *start);
 void t64_give(struct t64_vol *vol, u32 start, u32 count);
