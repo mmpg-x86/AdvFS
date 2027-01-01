@@ -502,7 +502,7 @@ def freezer(end, seed):
 
 def volumes(end, seed):
     r = random.Random(seed)
-    failed = set()
+    failed = False
     fine = (0, errno.ENOSPC, errno.EBUSY, errno.EINTR, errno.EINVAL,
             errno.ENOENT) + STOP
     while time.time() < end:
@@ -515,14 +515,13 @@ def volumes(end, seed):
         if spare and r.random() < 0.6:
             dev = r.choice(spare)
             got, what = vol_ioctl(1, dev, 0), "add"
-            # If the last step of an add cannot get into the log, the filesystem stops. It still
-            # has the device, but does not show it in /proc/mounts
-            if got == errno.EIO:
-                failed.add(dev)
-            elif got == errno.EEXIST and dev in failed:
+            # If the last step of an add or a removal cannot get into the log, the filesystem
+            # stops. It still has the device, but does not show it in /proc/mounts
+            if got == errno.EEXIST and failed:
                 got = errno.EIO
         else:
             got, what = vol_ioctl(2, "", r.randrange(2, 9)), "remove"
+        failed = failed or got == errno.EIO
         with open("/tmp/vols", "a") as f:
             f.write(f"{what} {errno.errorcode.get(got, 'OK')}\n")
         # Version 5 says ENOMEM when it finds a file that is just being made. Known, so it is only
