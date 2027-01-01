@@ -477,7 +477,7 @@ for k in range(8):
         if fd >= 0:
             opened += 1
             os.close(fd)
-        elif -fd not in (errno.ESTALE, errno.ENOMEM):
+        elif fd != -errno.ESTALE:
             print(f"guessed handle: {os.strerror(-fd)}")
             os._exit(1)
     if k >= 4 and not opened:
