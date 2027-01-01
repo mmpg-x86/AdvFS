@@ -15,6 +15,8 @@ import errno, fcntl, glob, hashlib, mmap, os, random, struct, subprocess, sys, t
 VDA, VDB, M, PG = '/dev/vda', '/dev/vdb', '/mnt/test', 8192
 bad = 0
 
+os.makedirs('/tmp/second', exist_ok=True)
+
 def fail(msg):
     global bad
     bad += 1
@@ -291,6 +293,37 @@ def storm(seconds):
         if os.waitpid(pid, 0)[1]:
             fail('storm')
 
+def limits(name, img, opts):
+    """Nothing looks at limits, so nobody may believe that they work"""
+    put(img)
+    for kind in 'usrquota', 'grpquota':
+        for way in opts, opts.replace('tru64_write,', ''):
+            if mount(way + ',' + kind):
+                fail('%s: mounted with %s' % (name, kind))
+                umount()
+            elif 'quota limits are not supported' not in run('dmesg').stdout:
+                fail('%s: no reason for the error with %s' % (name, kind))
+    if get(len(img)) != img:
+        fail(name + ': refused because of quotas, but written to')
+    if not mount(opts.replace('tru64_write,', '')):
+        return fail(name + ': no mount to look for the quota files')
+    at = []
+    for f in 'quota.user', 'quota.group':
+        with open(M + '/' + f, 'rb') as fd:
+            at.append(fiemap(fd)[0][1])
+    umount()
+    # Of user 0 and of group 170, whose entry goes on in the next page
+    for block, off, form in (at[0], 8, '<Q'), (at[1], 170 * 48 + 28, '<I'):
+        new = bytearray(img)
+        struct.pack_into(form, new, block + off, 1000)
+        put(bytes(new))
+        if not mount(opts):
+            fail(name + ': no mount with a limit')
+            continue
+        if 'has quota limits. They are NOT enforced' not in run('dmesg').stdout:
+            fail('%s: no warning about the limit at %d' % (name, off))
+        umount()
+
 rnd = random.Random(int(os.environ.get('SEED', '1')))
 hp = '/images/recover' if os.access('/images/recover', os.X_OK) else None
 writes = tested = refused = recovered = 0
@@ -330,6 +363,12 @@ for path in sorted(glob.glob('/images/*.img')):
         if not mount(opts + sets[0]):
             fail(name + ': no second mount')
             continue
+    if 'quota limits' in run('dmesg').stdout:
+        fail(name + ': a warning about limits that nobody has')
+    for what, opt in ('remount', 'remount,rw,usrquota'), ('second mount', opts + sets[0] + ',grpquota'):
+        r = run('mount', '-o', opt, M) if what == 'remount' else run('mount', '-t', 'advfs', '-o', opt, VDA, '/tmp/second')
+        if not r.returncode:
+            fail('%s: %s with quotas' % (name, what))
     vol = Volume(old)
     vol.may_change()
     if Volume(get(len(old))).state() != 1:
@@ -375,6 +414,7 @@ for path in sorted(glob.glob('/images/*.img')):
         fail(name + ': not marked as unmounted')
     fsck(clean, name + ' unmounted')
 
+    limits(name, clean, opts + sets[0])
     for what, img, files_are, opt in ((' unmounted', clean, later, ',norecovery'), (' unmounted', clean, later, ''),
                                       (' after a crash', crash, want, ''),
                                       (' after a crash, for writing', crash, want, ',tru64_write')):
