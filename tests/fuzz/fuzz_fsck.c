@@ -477,7 +477,7 @@ repair(advfs_dom_t *dom, FILE *out, advfs_check_res_t *res, bool fix,
     uint32_t *lost, uint32_t *gone, uint32_t *less)
 {
 	advfs_check_opt_t opt = { out, fix, false, true, true, NULL,
-	    NULL };
+	    NULL, false };
 	advfs_replay_t rr;
 	advfs_jrnl_t j;
 	bool junk, unstable = false;
@@ -565,7 +565,7 @@ try_ref(advfs_dom_t *dom, FILE *out, uint32_t num, bool attr, const char *what,
     uint32_t *silent, uint32_t *lost, uint32_t *given)
 {
 	advfs_check_opt_t opt = { out, true, false, true, true, NULL,
-	    NULL };
+	    NULL, false };
 	advfs_check_res_t res;
 	uint32_t tag;
 	bool told;

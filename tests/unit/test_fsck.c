@@ -4594,6 +4594,7 @@ test_named_cells(bool deleted)
 	advfs_dom_t dom;
 	uint32_t i, at = 0, v32, off = 0;
 	const char *fresh = "new";
+	char line[128];
 	advfs_dirent_t de;
 	uint16_t seq;
 	int rc = 0;
@@ -4659,6 +4660,33 @@ test_named_cells(bool deleted)
 	CHECK(strstr(out, "mcell 2.6 has a part of file 3, which has a name") !=
 	    NULL);
 
+	/* It is not known whose mcell file 24 has, so nothing is freed.  Then
+	 * no name may go either. */
+	CHECK(sh("cp h.img h2.img") == 0);
+	CHECK(open_dom(&dom, "h2.img") == ADVFS_E_OK);
+	CHECK(advfs_sbm_modify(&dom, 1, BLK + 24U, 1, false) == ADVFS_E_OK &&
+	    advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-y --drop-parts h2.img") == 4);
+	CHECK(strstr(out, "it is not known which file it belongs to") != NULL);
+	CHECK(strstr(out, "\"part\" is tag 3, which does not lead to its "
+	    "file, but") != NULL);
+	CHECK(strstr(out, "\"part\" is tag 3, which is not in use") == NULL);
+
+	/* The mcell that tells how long the extent is, is lost */
+	CHECK(sh("cp h.img h2.img") == 0);
+	CHECK(open_dom(&dom, "h2.img") == ADVFS_E_OK);
+	pg.bsMCA[6].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+	xx->xCnt = ADVFS_W16(1);
+	CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
+	    ADVFS_E_OK && advfs_tag_relink(&dom, true) == ADVFS_E_OK &&
+	    advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-y h2.img") == 4);
+	CHECK(strstr(out, " of volume 1, and it is not known how many follow "
+	    "there\n") != NULL);
+	xx->xCnt = ADVFS_W16(2);
+
 	for (i = 0; i < 3; i++) {
 		CHECK(fsck(i == 0 ? "-p h.img" : "-y h.img") == 4);
 		CHECK(i == 0 || strstr(out, "mcell 2.6 has a part of file 3, "
@@ -4716,6 +4744,26 @@ test_named_cells(bool deleted)
 	CHECK(strstr(out, "\"part\" is tag 3, which does not lead to its "
 	    "file, but") != NULL);
 	CHECK(sh("cmp h.img h2.img") == 0);
+
+	/* It says where the data is, and frees it only if that is wanted */
+	CHECK(fsck("-y h.img") == 4);
+	snprintf(line, sizeof(line), "file 3: pages 5-5 are in blocks %u-%u of "
+	    "volume 1\n", blk, blk);
+	CHECK(strstr(out, line) != NULL);
+	CHECK(strstr(out, "File 3 has a name, but its start is lost") != NULL);
+	snprintf(line, sizeof(line), "dd if=h.img bs=8192 skip=%u count=1 "
+	    "2>/dev/null | tr -d p | wc -c", blk);
+	CHECK(sh(line) == 0 && atoi(out) == 0);
+	CHECK(fsck("-p --drop-parts h.img") == 16);
+	CHECK(fsck("--drop-parts h.img") == 16);
+	CHECK(fsck("-y --drop-parts h.img") == 1);
+	CHECK(strstr(out, "CLEAN: repaired") != NULL);
+	CHECK(strstr(out, "Freed 1 blocks") != NULL);
+	CHECK(fsck("--strict h.img") == 0);
+	CHECK(sh("rm -rf s_h && mkdir s_h") == 0 && fsck("-S s_h h.img") == 0);
+	CHECK(sh("cd s_h && cat copied right wrong new; find . -name part") ==
+	    0);
+	CHECK(strcmp(out, "kept\nright\nwrong\nnew\n") == 0);
 }
 
 /* The name of a file in the root directory has another sequence number */

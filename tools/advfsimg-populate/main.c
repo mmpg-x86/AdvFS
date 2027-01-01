@@ -281,7 +281,7 @@ static bool
 is_new(advfs_dom_t *dom)
 {
 	advfs_check_opt_t opt = { stderr, false, false, false, false,
-	    NULL, NULL };
+	    NULL, NULL, false };
 	advfs_check_res_t res;
 	advfs_jrnl_t j;
 	bool clean;

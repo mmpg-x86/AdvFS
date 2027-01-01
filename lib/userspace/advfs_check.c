@@ -122,6 +122,7 @@ struct stray {
 	bool		 filled;	/* has something of a file */
 	bool		 kept;		/* claimed, but not for a file */
 	bool		 gone;		/* nothing is left of its file */
+	bool		 drop;		/* the owner does not want it */
 	advfs_cell_ref_t ref;
 };
 
@@ -3761,9 +3762,9 @@ raw_add(struct ck *ck, const advfs_cell_ref_t *c, uint32_t blk, uint32_t cnt)
 
 /* The blocks of extent i of the n in an mcell.  False if it has none. */
 static bool
-cell_run(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
+cell_run_end(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
     uint32_t i, uint32_t n, const advfs_cell_ref_t *next, uint32_t *blk,
-    uint32_t *cnt)
+    uint32_t *cnt, bool *sure)
 {
 	const uint32_t page = ADVFS_R32(x[i].bfPage);
 	const advfs_extent_t *y;
@@ -3782,10 +3783,21 @@ cell_run(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
 	    cell_read(ck, next, &pg) == ADVFS_E_OK &&
 	    cell_extents(&pg.bsMCA[next->cell], &y, &last, &raw) > 0)
 		end = ADVFS_R32(y[0].bfPage);
-	*cnt = end > page ? end - page : 1U;
+	*sure = end > page;
+	*cnt = *sure ? end - page : 1U;
 	if (*cnt > s->pgs - *blk)
 		*cnt = s->pgs - *blk;
 	return true;
+}
+
+static bool
+cell_run(struct ck *ck, const struct volst *s, const advfs_extent_t *x,
+    uint32_t i, uint32_t n, const advfs_cell_ref_t *next, uint32_t *blk,
+    uint32_t *cnt)
+{
+	bool sure;
+
+	return cell_run_end(ck, s, x, i, n, next, blk, cnt, &sure);
 }
 
 /* Note the blocks of an mcell.  False if there is no end of them: mcells with
@@ -4647,7 +4659,7 @@ stray_add(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c)
 	x = &ck->stray[ck->nstray++];
 	x->num = ADVFS_R32(mc->tag.num);
 	x->seq = ADVFS_R32(mc->tag.seq);
-	x->named = x->maybe = x->kept = false;
+	x->named = x->maybe = x->kept = x->drop = false;
 	x->first = advfs_rec_find(mc, ADVFS_BSR_XTNTS,
 	    sizeof(advfs_extent_rec_t), NULL) != NULL;
 	x->filled = cell_filled(mc);
@@ -4693,7 +4705,8 @@ stray_find(const struct ck *ck, uint32_t num, uint32_t seq)
 	    ck->stray[i].seq == seq ? &ck->stray[i] : NULL;
 }
 
-/* Whether there still are mcells with this tag that nothing leads to */
+/* Whether there still are mcells with this tag that nothing leads to.  Those
+ * that the owner does not want count as long as they cannot be freed. */
 static bool
 stray_left(struct ck *ck, uint32_t num)
 {
@@ -4703,6 +4716,8 @@ stray_left(struct ck *ck, uint32_t num)
 	    ck->stray[i].num == num; i++) {
 		if (tag_in_use(ck, num, ck->stray[i].seq))
 			continue;	/* of the file with this tag now */
+		if (ck->stray[i].drop && !ck->incomplete)
+			continue;
 		if (ck->stray[i].kept || is_stray(ck, &ck->stray[i]))
 			return true;
 	}
@@ -4719,6 +4734,8 @@ stray_kept(struct ck *ck, uint32_t num)
 	    ck->stray[i].num == num; i++) {
 		if (tag_in_use(ck, num, ck->stray[i].seq))
 			continue;	/* of the file with this tag now */
+		if (ck->stray[i].drop && !ck->incomplete)
+			continue;
 		if (is_stray(ck, &ck->stray[i]))
 			return false;
 	}
@@ -4728,14 +4745,14 @@ stray_kept(struct ck *ck, uint32_t num)
 /* Claim an mcell and its blocks, so that they stay, and everything else can be
  * repaired */
 static void
-stray_keep(struct ck *ck, struct stray *x)
+stray_keep(struct ck *ck, struct stray *x, uint32_t *shown)
 {
 	struct volst *s = vol_st(ck, x->ref.vd);
 	const advfs_extent_t *xt;
 	advfs_cell_ref_t next;
 	advfs_bmt_page_t pg;
 	uint32_t i, b, n, blk, cnt;
-	bool raw;
+	bool raw, sure;
 
 	if (cell_read(ck, &x->ref, &pg) != ADVFS_E_OK) {
 		ck->incomplete = true;
@@ -4747,7 +4764,8 @@ stray_keep(struct ck *ck, struct stray *x)
 	if (next.vd == 0 && (next.page != 0 || next.cell != 0))
 		next.vd = x->ref.vd;
 	for (i = 0; i < n; i++) {
-		if (!cell_run(ck, s, xt, i, n, &next, &blk, &cnt))
+		if (!cell_run_end(ck, s, xt, i, n, &next, &blk, &cnt,
+		    &sure))
 			continue;
 		s->nkept += cnt;
 		if (s->nkept > 4ULL * s->pgs) {
@@ -4757,6 +4775,16 @@ stray_keep(struct ck *ck, struct stray *x)
 		}
 		for (b = blk; b - blk < cnt; b++)
 			bit_set(s->used, b);
+		if (shown == NULL || ((*shown)++ >= MAX_MSGS &&
+		    !ck->opt->verbose))
+			continue;
+		b = ADVFS_R32(xt[i].bfPage);
+		fprintf(ck->opt->out, "        file %u: pages %u-%u are in "
+		    "blocks %u-%u of volume %u%s\n", x->num, b, b + cnt - 1U,
+		    blk, blk + cnt - 1U, x->ref.vd, sure ? "" :
+		    ", and it is not known how many follow there");
+		if (*shown == MAX_MSGS && !ck->opt->verbose)
+			fprintf(ck->opt->out, "        (use -v for more)\n");
 	}
 }
 
@@ -5140,16 +5168,18 @@ tag_raise(struct ck *ck, uint32_t num, uint32_t seq)
 	done(ck, advfs_tag_write(ck->dom, num, &rec), "writing the tag");
 }
 
-/* All mcells of a file that nothing leads to */
+/* All mcells of a file that nothing leads to.  With show, where its pages
+ * are, so that a person can copy them. */
 static void
-strays_keep(struct ck *ck, uint32_t num, uint32_t seq)
+strays_keep(struct ck *ck, uint32_t num, uint32_t seq, bool show)
 {
+	uint32_t shown = 0;
 	uint32_t i;
 
 	for (i = stray_first(ck, num, seq); i < ck->nstray &&
 	    ck->stray[i].num == num && ck->stray[i].seq == seq; i++) {
 		if (is_stray(ck, &ck->stray[i]))
-			stray_keep(ck, &ck->stray[i]);
+			stray_keep(ck, &ck->stray[i], show ? &shown : NULL);
 	}
 }
 
@@ -5160,27 +5190,36 @@ strays_keep(struct ck *ck, uint32_t num, uint32_t seq)
 static void
 check_stray_part(struct ck *ck, const struct stray *x)
 {
+	uint32_t i;
+
 	if (tag_in_use(ck, x->num, x->seq))
 		return;			/* see check_left() */
-	if (x->maybe && x->num < ck->ntags) {
+	if (x->maybe && x->num < ck->ntags && !ck->opt->drop_parts) {
 		(void)prob(ck, NOFIX, "volume %u: mcell %u.%u has a part of "
 		    "file %u, which has a name, but its tag and its first "
 		    "mcell are lost", x->ref.vd, x->ref.page, x->ref.cell,
 		    x->num);
+		ck->res->nparts++;
+		ck->res->nstart++;
+		ck->res->part = x->num;
+		strays_keep(ck, x->num, x->seq, true);
 		tag_raise(ck, x->num, x->seq);
-		strays_keep(ck, x->num, x->seq);
 		return;
 	}
 	if (!x->maybe && !ck->names_lost)
 		return;
 	if (!prob(ck, RISK, "volume %u: mcell %u.%u has a part of file %u, "
-	    "which %s", x->ref.vd, x->ref.page, x->ref.cell, x->num, x->maybe ?
-	    "has a name, but there is no place for its tag" :
-	    "can have a name in a directory that is damaged")) {
+	    "which %s", x->ref.vd, x->ref.page, x->ref.cell, x->num, !x->maybe ?
+	    "can have a name in a directory that is damaged" :
+	    x->num < ck->ntags ? "has lost its start, and is not wanted" :
+	    "has a name, but there is no place for its tag")) {
 		/* check_left() has to see the rest, as with -y */
-		strays_keep(ck, x->num, x->seq);
+		strays_keep(ck, x->num, x->seq, false);
 		return;
 	}
+	for (i = stray_first(ck, x->num, x->seq); i < ck->nstray &&
+	    ck->stray[i].num == x->num && ck->stray[i].seq == x->seq; i++)
+		ck->stray[i].drop = ck->opt->drop_parts;
 	/* check_bmt_free() does it, and only that counts as a repair: with a
 	 * problem that is found before it nothing is freed */
 	advfs_dom_keep(ck->dom);
@@ -5603,6 +5642,7 @@ check_name(struct ck *ck, uint32_t dir, const advfs_dirent_t *de, int kind,
 		    "does not lead to its file, but there are mcells of it",
 		    dir, nm, num);
 		if (stray_kept(ck, num)) {
+			ck->res->nparts++;
 			tag_raise(ck, num, de->tag.seq);
 			/* So the directory is not empty */
 			ck->tag[dir].children++;
@@ -7268,6 +7308,7 @@ round_init(struct ck *ck)
 	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
+	ck->res->nparts = ck->res->nstart = 0;
 	ck->res->fatal = ck->res->missing_vol = false;
 	ck->res->no_super = false;
 	ck->res->nowhere = 0;
