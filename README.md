@@ -62,7 +62,7 @@ project's own. The table shows what is on `main`.
   and the tools write and repair it. It is to be retired once xfstests run on
   the Tru64 layout.
 - Version 5 is a backup option, paused as a plan for `main`. Its code is on
-  the `kernel/v5-*` branches, and the format can still change.
+  the `kernel/v5-*` and `tools/v5-*` branches, and the format can still change.
 
 Details: [requirements for the format versions](docs/40_design/format_requirements.md),
 [Tru64 volumes](docs/40_design/tru64_layout.md) and

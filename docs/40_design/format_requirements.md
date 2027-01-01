@@ -320,6 +320,9 @@ As for [version 3](#version-3), with these differences:
   main since PR 78), and removes and renames them.
 - It does `O_DIRECT` reads and writes. Some cases still go through the page
   cache, see [Direct I/O](tru64_write_steps.md#direct-io).
+- It does `fallocate`: reserving space, `ZERO_RANGE` and `PUNCH_HOLE`, but not
+  collapsing or inserting a range. Zeros are written for all that is reserved,
+  see [Reserved space and holes](tru64_write_steps.md#reserved-space-and-holes).
 - It refuses to write, with a message, among others: several volumes, clones,
   damaged filesets, a log with changes that only Tru64 can finish, and devices
   that cannot write blocks of 512 bytes. All real Tru64 test volumes are
