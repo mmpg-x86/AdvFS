@@ -64,7 +64,8 @@ repairs.  The code is in
 These errors are repaired:
 
 - the free lists of mcells, their counts, and the list of pages that have free
-  mcells,
+  mcells.  This includes a full page of version 3 that has the end mark of
+  version 4 (-1 instead of 0).
 - in the tag directories: the page numbers, the counts of tags, the lists of
   free tags and the list of pages that have free tags,
 - the storage bitmap: blocks that files have but that are free in it, blocks
@@ -74,7 +75,7 @@ These errors are repaired:
 These leaks are repaired:
 
 - free mcells and free tags that are in no list,
-- mcells that are in use but that no file has,
+- mcells that are in use but whose file is gone,
 - quota files whose use does not fit the files.  The limits are not touched.
 
 The deletion of the files in the list of deleted files is finished, as Tru64 and
@@ -87,6 +88,10 @@ Free mcells and blocks are only given back if there is no other error.  This is
 stronger than the first plan, which asked only that no file has an unreadable
 map.
 
+An mcell that names a file in use, with the same tag and sequence number, is not
+a leak.  The chain of the file has lost it.  This is an error (`names_file()`
+and `unclaimed()`).
+
 The storage bitmap has a stricter rule, because a map can be wrong and show no
 error (`blocks_check()` and `advfs_t64_check_then()`).  It is for the whole
 domain.
@@ -97,7 +102,8 @@ domain.
   without a file are the real ones of that file.
 - Blocks in use that no file has are freed only if no file or directory lacks
   blocks for a page within its size, and the file of the fragments has all 16
-  pages of each group that it has a part of.  Else the check says
+  pages of each group that it has a part of.  An index of a directory has no
+  size, so any hole in it counts.  Else the check says
   `<n> files have no blocks for some of their pages.  These can be holes, or what is in use and no file has.`
 
 In both cases the exit status is 4 and nothing is written.  So a volume with
@@ -105,6 +111,26 @@ sparse files and such blocks is refused, although it can be only a leak.  This
 is on purpose, because nothing tells a hole from a lost part.  Blocks that files
 have but that are free in the bitmap, with nothing else, are still marked as
 used.
+
+### Files that the volume needs
+
+These are the RBMT, the BMT, the storage bitmap, the log, the boot blocks and
+the tag directories.  If the map of one of them lost a part, its blocks would
+look like a leak.  So the following is an error, nothing is written and the exit
+status is 4 (`meta_map()`, `rsvd_pages()` and `bmt_end_check()`):
+
+- One of them has a hole in its map.
+- The RBMT, the BMT, the storage bitmap or the boot blocks have no pages.
+- The boot blocks do not have their fixed number of pages.
+- The storage bitmap does not have the number of pages that the size of the
+  volume asks for.
+- The log has fewer pages than the domain stores for it.  More pages are no
+  error, because a log that was made shorter keeps its pages.
+- The RBMT or the boot blocks are not at their known place.
+- A tag directory has another number of pages than its first page says
+  (`unInitPg`).
+- The page behind the end of the BMT or the RBMT is among the blocks that are in
+  use but that no file has.  Nothing else tells how long a BMT is.
 
 ### Left out
 
@@ -314,3 +340,11 @@ not count the file of the fragments.  If it had only some of the 16 pages of a
 group, the blocks without a file were freed, although small files had their ends
 there.  Nothing was reported.  Now this file counts too.  `frag_gap()` in
 `test-repair.py` makes this damage.
+
+Two more mistakes were fixed after the numbers in the table were measured:
+
+- A wrong word in the map of a file that the volume needs, and a lost link
+  between the mcells of a file, made a leak that `-p` freed.  `lost_meta()` in
+  `test-repair.py` makes both kinds of damage.
+- A full page of version 3 with the end mark of version 4 was not reported.
+  `full_pages()` makes such a page.
