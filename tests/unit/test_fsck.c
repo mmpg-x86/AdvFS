@@ -5236,6 +5236,8 @@ test_named_cells(bool deleted)
  *	   file would be cut there, and the blocks of that mcell would be freed.
  *	8  as 4, and the map leads to a block that is marked free.  With its name
  *	   the right one would be freed.
+ *	9  as 4, and a page number is wrong, so that the map ends there.
+ *	10 the same as 0, and the second one has another sequence number, too.
  */
 static void
 test_part_tags(void)
@@ -5252,7 +5254,7 @@ test_part_tags(void)
 	uint32_t k;
 	int rc;
 
-	for (k = 0; k < 9; k++) {
+	for (k = 0; k < 11; k++) {
 		printf("== parts of a file with another tag, %u\n", k);
 		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
 		    0);
@@ -5291,8 +5293,8 @@ test_part_tags(void)
 		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
 		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, k != 1 ? PAGE : 3,
 		    &pg);
-		pg.bsMCA[k != 1 ? 0 : 11].tag.num = ADVFS_W32(k >= 4 ?
-		    30 : 13);
+		pg.bsMCA[k != 1 ? 0 : 11].tag.num = ADVFS_W32(k >= 4 &&
+		    k < 10 ? 30 : 13);
 		if (k == 3) {
 			xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
 			    sizeof(*xr), NULL);
@@ -5334,7 +5336,7 @@ test_part_tags(void)
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0],
 			    &pg);
 		}
-		if (k == 8) {
+		if (k >= 8) {
 			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT,
 			    chain.page, &pg);
 			xx = advfs_rec_find(&pg.bsMCA[chain.cell],
@@ -5342,7 +5344,14 @@ test_part_tags(void)
 			CHECK(xx != NULL);
 			if (xx == NULL)
 				return;
-			xx->bsXA[1].vdBlk = ADVFS_W32(BLK + 50U);
+			if (k == 8)
+				xx->bsXA[1].vdBlk = ADVFS_W32(BLK + 50U);
+			else
+				xx->bsXA[0].bfPage = ADVFS_W32(ADVFS_R32(
+				    xx->bsXA[0].bfPage) + 2U);
+			if (k == 10)
+				pg.bsMCA[chain.cell].tag.seq = ADVFS_W32(
+				    ADVFS_TD_IN_USE | 3U);
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT,
 			    chain.page, &pg);
 		}
@@ -5359,11 +5368,11 @@ test_part_tags(void)
 			    "went on there\n") != NULL);
 			continue;
 		}
-		if (k == 8) {
+		if (k >= 8) {
 			CHECK(sh("cp d.img d2.img") == 0);
 			CHECK(fsck("-y d.img") == 4);
-			CHECK(strstr(out, "tag 10: blocks 2050-2050 of volume "
-			    "1, for its page ") != NULL);
+			CHECK(k != 8 || strstr(out, "tag 10: blocks 2050-2050 "
+			    "of volume 1, for its page ") != NULL);
 			CHECK(strstr(out, "So all of this is undone") != NULL);
 			CHECK(sh("cmp d.img d2.img") == 0);
 			continue;

@@ -185,9 +185,6 @@ struct ck {
 	bool		 each;		/* print all messages of a kind */
 	uint32_t	 moved;		/* a file that got its tag back from
 					 * other mcells in any round, or 0 */
-	bool		 was_free;	/* a block of a file was marked free in
-					 * a round that did not know all owners
-					 */
 	bool		 dir_gaps;	/* a directory lacks pages */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
@@ -5480,7 +5477,7 @@ old_tag(struct ck *ck, struct stray *x)
 	bool doubt;
 
 	if (!(own && tag_named(ck, x)) && name_tag(ck, &new, &doubt) &&
-	    (!doubt || !own)) {
+	    !doubt) {
 		*x = new;
 		return true;
 	}
@@ -5509,7 +5506,7 @@ file_adopt(struct ck *ck, const struct stray *x)
 	if (old_tag(ck, &old)) {
 		num = old.num;
 		seq = (uint16_t)old.seq;
-		if (num != x->num)
+		if (num != x->num || seq != x->seq)
 			ck->moved = num;
 	} else {
 		num = tag_new(ck, &seq);
@@ -7057,7 +7054,8 @@ blk_place(const struct volst *s, uint32_t b)
 static bool
 wrong_and_leaks(struct ck *ck)
 {
-	bool wrong = ck->dir_gaps || (ck->moved != 0 && ck->was_free);
+	/* An older damage of a file that got its tag back is repaired by now */
+	bool wrong = ck->dir_gaps || ck->moved != 0;
 	bool leak = false;
 	struct volst *s;
 	uint32_t i, b;
@@ -7203,7 +7201,6 @@ check_sbm(struct ck *ck)
 					ck->res->nused++;
 				if (used && !alloc)
 					what = 1;
-				ck->was_free |= ck->incomplete && what == 1;
 				if (what == 0 && !ck->incomplete &&
 				    blk_leaked(s, b))
 					what = 2;
