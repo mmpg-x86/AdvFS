@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [userspace, kernel, tru64]
+        target: [userspace, kernel, tru64-copy, tru64-repair, tru64-tools, tru64-sim]
     steps:
       - name: Install build tools
         run: |
@@ -39,3 +39,16 @@ jobs:
           path: evidence/
           retention-days: 30
           if-no-files-found: warn
+
+  # One result for all parts, under the name that the single job had
+  tru64:
+    name: build (tru64)
+    needs: build
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: All builds and checks passed
+        env:
+          RESULT: ${{ needs.build.result }}
+        run: test "$RESULT" = success
