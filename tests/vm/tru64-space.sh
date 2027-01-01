@@ -2113,6 +2113,7 @@ def file_flags(name, old, opts):
     tags = {p: os.stat(p).st_ino for p in want}
     os.symlink('none', d + '/link')
     link = os.lstat(d + '/link').st_ino
+    quota = os.stat(M + '/quota.user').st_ino
     for p in want:
         chattr(p, want[p], True)
     crash = get(len(old))
@@ -2154,12 +2155,17 @@ def file_flags(name, old, opts):
     struct.pack_into('<I', img, at, UF_IMMUTABLE | ARCHIVED)
     # Nothing on Linux could take it from a link
     struct.pack_into('<I', img, stored(img, link), SF_IMMUTABLE)
+    # Or from a quota file
+    struct.pack_into('<I', img, stored(img, quota), SF_IMMUTABLE | SF_APPEND)
     put(bytes(img))
     if not mount(opts):
         return
     if have(d + '/none') != IMMUTABLE:
         fail('%s: flags of Tru64: %x' % (name, have(d + '/none')))
     os.unlink(d + '/link')
+    mode = os.stat(M + '/quota.user').st_mode & 0o7777
+    for m in mode ^ 0o040, mode:
+        os.chmod(M + '/quota.user', m)
     # Another flag does not make it one that only root can take away
     chattr(d + '/none', IMMUTABLE | NODUMP)
     umount()

@@ -1272,8 +1272,9 @@ int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	inode_set_ctime(inode, (s32)le32_to_cpu(st->ctime),
 	    le32_to_cpu(st->uctime) % NSEC_PER_SEC);
 	ti->flags = le32_to_cpu(st->flags);
-	/* Nothing could take them from other files */
-	if (S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode))
+	/* Nothing could take them from other files, nor from a quota file */
+	if ((S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode)) &&
+	    !t64_is_quota(ti))
 		advfs_set_inode_flags(inode, ti->flags);
 	rdev = le32_to_cpu(st->rdev);
 	ti->vd = vd;
