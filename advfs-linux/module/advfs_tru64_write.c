@@ -562,7 +562,9 @@ static int t64_zero_range(struct inode *inode, loff_t pos, loff_t end,
 
 /*
  * Tru64 has no mark for space without data, so there are zeros on the volume
- * for all of it. If that does not work, the new blocks behind the end are freed.
+ * for all of it. If that does not work and the file was to grow, the blocks that
+ * are new behind its last one are freed. Holes that were filled in front of
+ * that stay filled.
  */
 static long t64_fallocate(struct file *file, int mode, loff_t offset,
     loff_t len)

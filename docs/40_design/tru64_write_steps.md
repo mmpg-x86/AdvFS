@@ -175,9 +175,10 @@ Before `ZERO_RANGE` and `PUNCH_HOLE` drop the cached pages of the range in step
 the file on disk have old contents until writeback. If their pages were dropped
 first, a failure or a crash could show those contents.
 
-If reserving space fails while the file grows, only the blocks that this call
-added behind the end are freed again. What was reserved earlier with
-`KEEP_SIZE` stays.
+If reserving space fails while the file grows, the blocks that this call added
+behind the last block of the file are freed again. What was reserved earlier
+with `KEEP_SIZE` stays. Holes in front of the last block that this call had
+filled already also keep their new blocks, which are zeros.
 
 ### Freeing pages in the middle of a file
 
