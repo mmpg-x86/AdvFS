@@ -2314,6 +2314,16 @@ size_known(const advfs_volume_t *v)
 	    !v->size_doubt && !size_differs(v);
 }
 
+/* The same, also if -y writes that size to all places, or did it in a round
+ * before, as no file needs another one */
+static bool
+size_settled(const struct ck *ck, const advfs_volume_t *v)
+{
+	return size_known(v) || (ck->opt->fix_all && ck->round > 1 &&
+	    !ck->keep_sizes && v->vd_blk_cnt != 0 &&
+	    v->vd_blk_cnt <= v->dev_pgs);
+}
+
 /* Store that the storage bitmap has pages, which are less than it says */
 static int
 sbm_cut(struct ck *ck, advfs_volume_t *v, uint32_t pages)
@@ -2344,7 +2354,8 @@ check_sbm_len(struct ck *ck, advfs_volume_t *v, uint32_t most)
 {
 	const advfs_map_t *m = &v->rsv[ADVFS_RSV_SBM];
 	const bool one = m->nrun == 1U && m->ncell == 1U &&
-	    m->run[0].page == 0 && advfs_vol_sbm_there(v) && size_known(v);
+	    m->run[0].page == 0 && advfs_vol_sbm_there(v) &&
+	    size_settled(ck, v);
 
 	if (m->npages <= most)
 		return;
@@ -2385,7 +2396,8 @@ check_reserved(struct ck *ck)
 		}
 
 		/* The device can be larger than the volume */
-		most = size_known(v) ? sbm_need(s) : advfs_vol_sbm_most(v);
+		most = size_settled(ck, v) ? sbm_need(s) :
+		    advfs_vol_sbm_most(v);
 		(void)claim_blocks(ck, v->vd, 0, MSFS_RESERVED_BLKS + 1U);
 		for (f = 0; f < ADVFS_NRSV; f++) {
 			const advfs_map_t *m = &v->rsv[f];

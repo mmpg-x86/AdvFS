@@ -855,8 +855,9 @@ test_sbm_pages(void)
 		uint32_t	 pages;
 		const char	*size;	/* of the device, the volume has 64M */
 	} t[] = {
-		{ 4850, "64M" }, { 4850, "1G" }, { 2, "1G" }
+		{ 4850, "64M" }, { 4850, "1G" }, { 2, "1G" }, { 4850, "64M" }
 	};
+	advfs_vol_attr_t *va;
 	advfs_extent_rec_t *xr;
 	advfs_bmt_page_t rb;
 	advfs_dom_t dom;
@@ -877,6 +878,13 @@ test_sbm_pages(void)
 		if (xr == NULL)
 			return;
 		xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(t[i].pages);
+		va = advfs_rec_find(&rb.bsMCA[ADVFS_RBMT_ATTR_CELL],
+		    ADVFS_BSR_VD_ATTR, sizeof(*va), NULL);
+		CHECK(va != NULL);
+		if (va == NULL)
+			return;
+		if (i == 3)
+			va->vdBlkCnt = ADVFS_W32(ADVFS_R32(va->vdBlkCnt) - 8U);
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
