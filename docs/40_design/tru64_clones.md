@@ -89,8 +89,8 @@ file is split and that the clone has the page.
 |---|---|---|---|
 | `write()`, also with `O_APPEND` and `splice()` | Split, copies of the pages | `t64_write_iter()`, before pages get dirty | write |
 | Direct write, over old data or new | Split, copies | `t64_write_iter()`, before the I/O | direct |
-| Write through a mapping | Split, copies | `t64_page_mkwrite()` | mmap |
-| A write behind the end, or one that makes the file longer, which clears the rest of the last page | Split, a copy of that page | `t64_clear_past_eof()` | append |
+| Write through a mapping | Split, copies | `t64_page_mkwrite()`, before `file_update_time()` | mmap |
+| A write behind the end, or one that makes the file longer. It clears the rest of the last page, and the reserved pages up to the new end | Split, copies of all of these pages | `t64_clear_past_eof()` | append |
 | Truncate to a multiple of 8 KiB | Split, the blocks | `t64_cut()` | truncate |
 | Truncate to the middle of a page | Split, a copy of the page that stays, the blocks behind it | `t64_set_size()`, before the rest is cleared | truncate |
 | `fallocate()`: hole punched, whole pages | Split, the blocks | `t64_punch()` | holes |
@@ -99,14 +99,14 @@ file is split and that the clone has the page.
 | `fallocate()`: space reserved, or a hole filled by a write | Split, a permanent hole | The transaction that adds the block | holes |
 | Undo of a `fallocate()` that failed | Nothing: the blocks are new, and the permanent holes stay. Both read as zeros | `t64_cut()` | full volume |
 | The page that takes the place of a fragment, and the other way round | Split, a permanent hole or nothing, and a copy of the page of the frag file | `t64_txn_begin_*` of the fragment code | fragments |
-| Size, times, owner, mode, flags | Split | `t64_setattr()`, `t64_store_inode()` | attributes |
+| Size, times, owner, mode, flags | Split | Where the inode in memory changes: `t64_setattr()`, and before each `file_update_time()`. `t64_store_inode()` only checks, as writeback calls it | attributes |
 | Link count: `link()`, `unlink()`, `rename()` | Split | The transaction of the name | names |
 | Extended attributes | Split | `advfs_tru64_attr.c`, before the transaction | attributes |
 | A name in a directory: made, removed, changed, also the `..` of a directory that moves | Split of the directory, a copy of its page | The transaction of the name | names |
 | A directory gets a page more | Split | As above | names |
 | The last name goes: `unlink()`, `rmdir()`, `rename()` over a file | Split, `deleteWithClone` | `t64_txn_delete()` | delete |
 | A file without a name that is still open is written to | As a file with a name | As above | delete |
-| Quota files: each change of an owner, a size or a number of files | Split, copies | `t64_txn_count()`, before the transaction | quota |
+| Quota files: each change of an owner, a size or a number of files | Split, copies | The callers of `t64_txn_count()`, before `t64_txn_begin()`. It is in the transaction itself | quota |
 | Frag file: fragments taken and given back, groups made | Split, copies | `advfs_tru64_frag.c`, before the transaction | fragments |
 | Tag directory of the original | Nothing, the clone has its own | | |
 | Swap file | Not possible, see [below](#swap-files) | `t64_swap_activate()` | swap |
@@ -120,19 +120,47 @@ without a name from `O_TMPFILE`, which the clone does not have, whiteouts, which
 are names, and file handles. A handle can name a file with `deleteWithClone`.
 That has to give `ESTALE`, as its tag is still in use.
 
+### What is kept in memory
+
+For each file of the clone that is in use there is one object, `t64_cow`, found
+by the tag. The inode of the file in the clone has a reference to it, and so has
+that of the original once it is about to change. Those of the quota files and the
+frag file stay as long as the domain is mounted. It has
+
+- `lock`, a mutex. It is held for a split, a copy, and each transaction that
+  changes the map of the original, also if the clone gets nothing, and while
+  these wait for the disk. Loading the object from the volume takes it too.
+- the state: shared, split or out of sync, and the primary mcell
+- the map of the clone, and a copy of the map that the original had when the
+  object was loaded
+- `map_sem`, for the state and the maps. It is only held to look at them or to
+  change them, never for I/O.
+
+The state only goes from shared to split to out of sync, and the map of the clone
+only gets more pages. So if the clone has what it needs, that stays true, and
+the change can come later without `lock`.
+
+**The copy of the original's map does not get wrong.** It is only used for pages
+that the clone does not have. Each change of the original's map below
+`maxClonePgs` first gives the clone that page: the block, a copy or a permanent
+hole. So for all pages that the clone does not have, the original still has the
+map from the time of the split. The copy is loaded with `lock`, so the chain of
+records does not change meanwhile.
+
 ### Splitting a file
 
 One transaction, as on Tru64. It comes before the first change of anything in
 the file, also for its times, its link count, its attributes or a name in a
-directory. A crash leaves the file shared or split.
+directory. A crash leaves the file shared or split. The state in memory changes
+after the transaction and before the change for which it was made.
 
 An access time alone does not split a file. It stays in memory while the file is
 shared, and gets written with the next other change. Otherwise reading all files
 of a full volume would need an mcell for each.
 
-The inode of the clone can be loaded while the file gets split. Both take the
-same lock, one of a small table by the number of the tag. So a load sees the file
-before the split or after it.
+Two inodes of the same file can be loaded at once, and one can be split while the
+other is loaded. Both use the same `t64_cow`, which is loaded once. Nobody waits
+for the other inode.
 
 A file with many property list records needs more mcells than one transaction
 can change. How long a chain can get, and what Tru64 does with one that does not
@@ -140,8 +168,7 @@ fit, is an [open point](#open-points).
 
 ### Overwriting pages
 
-Each inode of the original has a lock for copies, `cow_lock`. Steps 1 to 6 run
-with it.
+Steps 1 to 6 run with `lock` of the file's `t64_cow`.
 
 1. Split the file if it is shared.
 2. Find the pages below `maxClonePgs` that the map of the clone in memory does
@@ -149,10 +176,9 @@ with it.
 3. Take blocks for them in memory. Copy the old contents from the disk to them.
    Flush the disk.
 4. One transaction: the blocks in the bitmap and in the map of the clone.
-5. Wait until this transaction is durable, and until no read of the clone uses
-   the old block any more.
-6. Only now put the blocks into the map of the clone in memory.
-7. Make the page dirty, or send the direct write.
+5. Wait until this transaction is durable.
+6. Put the blocks into the map of the clone in memory, with `map_sem`.
+7. Without `lock`: make the page dirty, or send the direct write.
 
 | A crash after step | Leaves |
 |---|---|
@@ -162,9 +188,13 @@ with it.
 
 **Why no data can come too early.** A page in the map of the clone in memory is
 a promise that its copy is durable. Nobody sees a copy between steps 4 and 6: a
-second write to the same page, direct or not, waits for `cow_lock`, and then
-finds either no copy or a durable one. Writeback only sees pages that got dirty
-in step 7. So writeback needs neither a check nor a wait, and takes no lock.
+second write to the same page, direct or not, waits for `lock`, and then finds
+either no copy or a durable one. Writeback only sees pages that got dirty in step
+7. So writeback needs neither a check nor a wait, and takes no lock.
+
+**Why a reader of the clone cannot get new data.** No reader is waited for. Each
+one looks at the map of the clone once more after its I/O, see
+[below](#reading-the-clone-at-the-same-time).
 
 A page that is dirty already has gone through this, because a clone cannot be
 made while the domain is mounted here. When making a clone gets built, it has to
@@ -176,9 +206,9 @@ disk, never the page cache of the original. Each page that got dirty after the
 mount has gone through this, so the disk has the old contents.
 
 A write with `IOCB_NOWAIT` only looks at the map of the clone. If a copy or a
-split is needed, or if `cow_lock` is taken, it returns `EAGAIN`, and the caller
-comes again from a thread that can wait. An asynchronous direct write waits for
-its copies before it is sent, and is asynchronous after that.
+split is needed, or if a lock is taken, it returns `EAGAIN`, and the caller comes
+again from a thread that can wait. An asynchronous direct write waits for its
+copies before it is sent, and is asynchronous after that.
 
 A write copies as many pages as it is going to change, up to 1 MiB at once, so
 that a large write needs one flush for each MiB and not for each page.
@@ -193,7 +223,12 @@ The pages of directories, of the quota files and of the frag file change in
 transactions. Their copies must be durable before the transaction that changes
 the page is written back. The change is found before the transaction begins, as
 for a place for a new name now. Then the pages get copied as above, in a
-transaction of their own that is durable before the other one begins.
+transaction of their own that is durable before the other one begins. The source
+is the page in the memory of the log, as it can be newer than the disk.
+
+Somebody else can take that place in the meantime. So the transaction checks that
+the clone has each page that it changes. If not, it ends without a change, and
+all starts again with the search.
 
 Quota files and the frag file change in nearly each transaction. So all of their
 pages that the clone needs are copied when the first one changes, if the file
@@ -202,13 +237,16 @@ has at most 1 MiB. Larger ones are copied in pieces of 1 MiB.
 ### Filling a hole
 
 The transaction that puts the block into the map of the original also puts a
-permanent hole into that of the clone.
+permanent hole into that of the clone. It runs with `lock`. In memory the clone
+gets its hole first, and the original its block after that. Nothing has to be
+durable before, as both are in one transaction.
 
 ### Freeing blocks
 
 Truncate, punching a hole, and the page that takes the place of a fragment. Each
 transaction of `t64_cut()` takes a part of the blocks out of the map of the
-original. For each of them it does one of two things in the same transaction:
+original. It runs with `lock`. For each block it does one of two things in the
+same transaction:
 
 - The clone has the page, or the page is behind `maxClonePgs`: the bit in the
   bitmap is cleared, as now.
@@ -219,7 +257,12 @@ after a truncate to the middle of a page, and both ends of a hole that is
 punched. Their rest is cleared through the page cache and then written over the
 old block, so they go through [the steps above](#overwriting-pages) first.
 
-If the file in the clone is out of sync, all blocks get free, as on Tru64.
+In memory the clone gets the block first, and the original loses it after that.
+
+If the file in the clone is out of sync, all blocks get free, as on Tru64. The
+map of the clone can need one more mcell for the blocks. If there is none, the
+truncate does not fail: the file in the clone gets the mark in the same
+transaction, and its blocks get free. Tru64 does that too.
 
 Tru64 needs its delete list for this, because its two halves
 are two transactions. Here both are in one, so a crash leaves each block with
@@ -238,8 +281,8 @@ like before. A file that is newer than the clone is deleted as now.
 
 **The quota is given back once.** `deleteWithClone` is the mark for that, on the
 disk and in the inode. A file that has it counts for nobody: blocks that it gets
-or loses later change no quota, and neither does freeing it at the end. That
-also holds after a crash, as the mark is in the same transaction as the quota.
+or loses later change no quota, and neither does `fchown()` nor freeing it at the
+end. That also holds after a crash, as the mark is in the same transaction as the quota.
 
 When a program closes such a file, only its inode goes. Nothing is deleted.
 
@@ -259,15 +302,73 @@ The kernel writes to a swap file without the file system, so no hook sees it.
 
 ### Reading the clone at the same time
 
-Both have one super block, and both can be mounted. Two things can go wrong:
+Both have one super block, and both can be mounted. HP holds its lock for copies
+over the lookup in both maps and the read (`bs_refpg_int()`,
+`bs/bs_buffer2.c:1112`). Here a read of the clone takes no lock for that long:
 
-- The clone has looked up a block in the original, which then gets overwritten
-  or freed before the read is done. Each read of the clone from a block of the
-  original counts on the inode of the original. Step 5, and giving blocks back,
-  wait until that count is 0.
-- The inode of the clone is in memory and the file gets split. The transaction
-  that splits it, or adds to its map, also changes the map in memory, with
-  `map_sem` of the clone's inode.
+1. Look at the map of the clone. If it has the page, read that. The rest of this
+   list is not needed then, as such a block never changes.
+2. Look at the copy of the original's map, and read the block from the disk. If
+   it has none, take zeros.
+3. Wait for the I/O. Look at the state and the map of the clone again. If it
+   still does not have the page, and the state is the same, the data are right.
+   If not, throw them away and start again. A mark that it is out of sync gives
+   an error.
+
+This is right because the clone always gets its page before anything else
+happens: before a write is sent, before a block is freed or moved, and before a
+block comes into a hole. So if the clone does not have the page in step 3, none
+of these had begun when the I/O ended. The maps do not have to be looked at in
+one step either: whatever happens between the two lookups shows in step 3.
+
+It cannot go on for ever, since a page comes into the map of the clone only once
+and the state changes at most twice.
+
+What this means for the code:
+
+- A page of the clone gets valid in the page cache after step 3, and not in the
+  end of the I/O, which cannot sleep. So clones get their own functions for
+  reading and for read-ahead. They send the I/O for all pages, wait for it, and
+  then check each page. Pages that are valid stay right, as a clone never changes.
+- A direct read of a clone goes through the page cache, as some others do now. So
+  its buffer can be a mapping of the original: no lock is held when that page is
+  written to.
+- The page of the frag file is read in the same way, with the `t64_cow` of the
+  frag file.
+- Property lists and all other records of a file in the clone are read from the
+  mcell that the `t64_cow` names, with the same check after that.
+- With pages of memory of more than 8 KiB, each part is checked.
+
+### Locks
+
+This is added to the [order of today](tru64_write_steps.md#lock-order), from the
+outside in:
+
+1. The inode lock, and the invalidate lock of the page cache
+2. The lock of a folio of the original. A write fault fills a hole with it.
+3. `clone_sem` of the fileset, shared. Only the start of
+   [deleting the clone](#deleting-the-clone) takes it alone.
+4. `lock` of a `t64_cow`, **of one file at a time**
+5. `map_lock` or `attr_sem` of the file, `map_lock` of a quota file, the
+   transaction, and `space_lock`, as today
+6. `map_sem` of a `t64_cow`, for a short time, like the other `map_sem`
+
+- A change of several files, for example `rename()` with two directories, the
+  quota files and the frag file, asks for each of them one after the other. What
+  the clone has got stays, so no two of these locks are needed at once.
+- Who has `lock` takes no folio lock, touches no memory of a user and does not
+  wait for a reader of the clone. Copies go from disk to disk through pages of
+  their own. Clearing a part of a page goes through the page cache, so it comes
+  after the copy and without `lock`.
+- Who has the lock of a folio of the clone only takes `map_sem`.
+- `lock` is only taken with `memalloc_nofs_save()`, and reading a clone allocates
+  memory in the same way. Freeing memory can evict a deleted inode, and that
+  needs `lock` of the quota files and the frag file.
+- The hooks come before `t64_txn_begin()` and before `map_lock`. Lockdep checks
+  it, and a function that changes a page checks that it was done.
+- Writeback and the code of the log take none of the new locks and wait for no
+  reader. An inode that writeback stores was split before it got dirty. If only
+  its access time changed and it is shared, it is not stored.
 
 ### No space
 
@@ -281,8 +382,8 @@ further than Tru64, so that no wrong contents can be read without an error:
   splitting other files, and their changes would show in the clone without an
   error.
 - It is durable before the new data is written and before an old block can be used
-  again. It takes the place of step 4, and step 5 waits for it. It needs no block
-  and no mcell, because the file is split already.
+  again. It takes the place of step 4, and step 5 waits for it. In step 6 the
+  state in memory changes. It needs no block and no mcell, because the file is split already.
 - If not even the split is possible, the change fails with `ENOSPC`. Tru64 goes on
   and marks only the fileset. The split needs an mcell, and with no free block the
   BMT cannot grow, so on a full volume this can happen often.
@@ -293,12 +394,21 @@ further than Tru64, so that no wrong contents can be read without an error:
 A message in the kernel log names the clone and the first file that lost its old
 contents.
 
-**A fileset that Tru64 has marked already.** A shared file of it can have changed
-without a mark of its own. There is no way to find out which ones have. The
-module keeps splitting and copying. If a shared file gets split, its copy in the
-clone gets the mark, as its contents are in doubt. Files that are split and have
-no mark are right. Shared files that nobody changes can still be read, with the
-warning at the mount that the module gives today.
+**A fileset that Tru64 has marked already.** Tru64 sets this mark in two cases:
+when it found no space for a copy, and when the original changed while a deletion
+of the clone was waiting, which it then could not do (`hold_cloneset()`,
+`bs/bs_bitfile_sets.c:6332`). In both cases later changes of any file can show in
+the clone without a mark of that file. There is no way to find out which files
+that are. So each page that the clone would read from the original is in doubt,
+in shared files and in split ones:
+
+- Reading such a page gives an error. Pages that the clone has itself are right.
+  Today the module only warns when it mounts such a domain. With the option
+  `experimental`, which already stands for guesses, it reads them as today. This
+  is a change for reading, so it comes before the rest.
+- Writing to the original goes on, and the module keeps splitting and copying. If
+  it splits a shared file, or changes a split file that does not have all pages,
+  the file in the clone gets its own mark.
 
 ### A full volume
 
@@ -336,8 +446,10 @@ Tru64 (`bs_bfs_delete()`, `bs/bs_bitfile_sets.c:4379`, and
 `delete_clone_set_tags()`, `:3633`):
 
 1. One transaction marks the clone as deleted and puts it on the list of filesets
-   to delete (`delPendingBfSet`). From here on a change in the original copies
-   nothing any more. It waits for changes that are in the middle of a copy.
+   to delete (`delPendingBfSet`). It is made with `clone_sem` taken alone, so no
+   change is in the middle of a copy. From here on a change in the original copies
+   nothing any more. Nobody reads the clone, as it is not mounted. Files of it
+   that are still in memory are evicted first.
 2. For each entry in the tag directory of the clone: a split file gives its
    blocks and mcells back, a shared one only loses its entry. If the original
    has `deleteWithClone`, it gets the state deleted and goes on the delete list
@@ -381,15 +493,15 @@ request:
 | A split file and its original that do not agree: `cloneCnt`, `maxClonePgs`. Found when the file is used | That file gives an error, the others go on |
 
 On a read-only mount, a file of a clone with blocks on the delete list gives an
-error for all of its data. That comes before the clone work, in a pull request of
-its own.
+error for all of its data. That is in a pull request of its own, on the branch
+`kernel/tru64-clone-read`.
 
 ## How it is checked
 
 | Check | What it shows |
 |---|---|
 | `tests/hp-tools/recover`, HP's recovery code, after a crash at any point | Tru64 can replay our log, with the same result as the module |
-| `fixfdmn`, HP's repair program, on each volume | HP's tool finds nothing to repair. It looks up the names in a clone's directories, checks the fragments of a clone against those of the original, and accepts `deleteWithClone` only with a `cloneCnt` above 0 (`fixfdmn_bmt.c:1838`) |
+| `fixfdmn`, HP's repair program, on each volume | HP's tool finds nothing to repair. It looks up the names in a clone's directories, checks the fragments of a clone against those of the original, and accepts `deleteWithClone` if the fileset has a clone (`fixfdmn_metadata.c:9905`) |
 | `tests/tru64-image/check.py` and `fsck_advfs -T` | Each block has one owner, `cloneCnt` and the entries agree. Both need more rules for split files |
 | `advfs-fuse` with its patch, and the reader of `fsck_advfs -S` | Two readers that do not share code with the module show the clone as it was |
 | A list with a checksum of each file in the clone, from before the first change | Each file in the clone reads as before, or gives an error because it has the mark. Nothing else is allowed. This is the main test, and it runs after each step and each crash |
@@ -399,7 +511,10 @@ Tests in the VM: random operations as in `tru64-names.sh` and `tru64-space.sh`
 on volumes with a clone, with the clone mounted and read at the same time. Power
 cuts with `dm-log-writes`. A full volume, full of data and then also without a free
 mcell. An old block that cannot be read, with `dm-dust`. Direct writes and
-writes of several threads to the same page. xfstests on an original that has a
+writes of several threads to the same page. A build option makes the steps of a
+copy and of a read wait at each point between two of them, so that each order is
+seen. A direct read of the clone into a mapping of the same page of the original.
+All of it with lockdep and with little memory. xfstests on an original that has a
 clone.
 
 The test volumes come from `tests/tru64-image`, which can make a clone, and from
@@ -427,7 +542,8 @@ Each is a pull request that leaves main working. Until the last one a domain
 with a clone stays read-only. Only a module that is built for tests can switch
 that off: it is an option of the build and not of the mount.
 
-1. Rules in `check.py` and `fsck_advfs`, more cases in the generator, and the
+1. Reading a fileset that Tru64 has marked as out of sync, see [No
+   space](#no-space). Rules in `check.py` and `fsck_advfs`, more cases in the generator, and the
    checks of [what keeps a domain read-only](#what-keeps-a-domain-read-only).
 2. Splitting a file, with a test that only changes attributes.
 3. Copying pages and permanent holes, the mark for files that are out of sync,
