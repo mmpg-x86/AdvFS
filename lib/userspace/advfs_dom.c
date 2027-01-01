@@ -1400,11 +1400,62 @@ size_score(const advfs_volume_t *v, uint32_t cnt, uint32_t sbm)
 	    (sbm > 0 && (cnt - 1U) / ADVFS_SBM_BITS == sbm - 1U ? 1U : 0U);
 }
 
-/* Whether two of the files of the volume itself, or more, reach behind this
- * size.  Then it cannot be that of the volume.  One of them can be damaged. */
+/* Whether the storage bitmap is at block blk: it has itself and all the other
+ * files of the volume as in use */
 static bool
-size_absurd(const advfs_bmt_page_t *rbmt, uint32_t dev_pgs, uint32_t cnt)
+sbm_there(advfs_volume_t *v, const advfs_bmt_page_t *rbmt, uint32_t blk)
 {
+	const advfs_extent_rec_t *xr;
+	advfs_sbm_page_t pg;
+	uint32_t i, b;
+
+	if (vol_read(v, blk, &pg) != ADVFS_E_OK)
+		return false;
+	for (i = 0; i < ADVFS_NRSV; i++) {
+		xr = advfs_rec_find(&rbmt->bsMCA[i], ADVFS_BSR_XTNTS,
+		    sizeof(*xr), NULL);
+		if (xr == NULL || ADVFS_R16(xr->firstXtnt.xCnt) < 2U)
+			continue;
+		b = ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk);
+		if (b < ADVFS_SBM_BITS && ((ADVFS_R32(pg.map[b / 32U]) >>
+		    (b % 32U)) & 1U) == 0)
+			return false;
+	}
+	return true;
+}
+
+bool
+advfs_vol_sbm_doubt(advfs_volume_t *v)
+{
+	advfs_bmt_page_t rbmt;
+	const advfs_extent_rec_t *xr;
+	uint32_t blk;
+
+	if (v->least == 0)
+		return false;
+	if (vol_read(v, MSFS_RESERVED_BLKS, &rbmt) != ADVFS_E_OK ||
+	    advfs_bmt_page_validate(&rbmt) != ADVFS_E_OK)
+		return true;
+	xr = advfs_rec_find(&rbmt.bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	if (xr == NULL || ADVFS_R16(xr->firstXtnt.xCnt) < 2U)
+		return true;
+	blk = ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk);
+	return blk + ADVFS_R32(xr->firstXtnt.bsXA[1].bfPage) > v->least &&
+	    !sbm_there(v, &rbmt, blk);
+}
+
+/*
+ * Whether two of the files of the volume itself, or more, reach behind this
+ * size.  Then it cannot be that of the volume.  The place of one of them can be
+ * damaged, so the storage bitmap alone is enough only if it is there.  Its
+ * length can be damaged as well, so then only the pages count that a volume of
+ * this size needs.
+ */
+static bool
+size_absurd(advfs_volume_t *v, const advfs_bmt_page_t *rbmt, uint32_t cnt)
+{
+	const uint32_t dev_pgs = v->dev_pgs;
 	const advfs_extent_rec_t *xr;
 	uint32_t i, blk, end, n = 0;
 
@@ -1415,8 +1466,12 @@ size_absurd(const advfs_bmt_page_t *rbmt, uint32_t dev_pgs, uint32_t cnt)
 			continue;
 		blk = ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk);
 		end = ADVFS_R32(xr->firstXtnt.bsXA[1].bfPage);
-		if (blk < dev_pgs && end > 0 && end <= dev_pgs - blk)
-			n += blk + end > cnt;
+		if (blk >= dev_pgs || end == 0 || end > dev_pgs - blk ||
+		    blk + end <= cnt)
+			continue;
+		n += i == ADVFS_RSV_SBM && blk < ADVFS_SBM_BITS &&
+		    blk + (cnt - 1U) / ADVFS_SBM_BITS + 1U > cnt &&
+		    sbm_there(v, rbmt, blk) ? 2U : 1U;
 	}
 	return n > 1U;
 }
@@ -1772,7 +1827,7 @@ vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
 	for (i = 0; i < 3U; i++) {
 		if (s[i].cnt > MSFS_RESERVED_BLKS &&
 		    (v->least == 0 || s[i].cnt < v->least) &&
-		    !size_absurd(pg, v->dev_pgs, s[i].cnt))
+		    !size_absurd(v, pg, s[i].cnt))
 			v->least = s[i].cnt;
 	}
 	/* Two places, or one and the device, are sure enough.  A size that

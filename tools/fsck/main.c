@@ -411,6 +411,14 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
 		printf("Cleared the damaged pages of the journal.\n");
 	if (jerr > 0 && !journal_ok(dom))
 		r.nleft += jerr;
+	if (mode == M_ALL && r.nowhere != 0)
+		printf("An mcell with the tag of file %u fits nowhere in the "
+		    "extent map of that file.  Either a power cut has left it "
+		    "over, or it is a lost part of the map of this file, or "
+		    "of another one if its tag is damaged.  Nothing tells "
+		    "which, so nothing is freed that could belong to a file.  "
+		    "Delete no file yet: \"An mcell that fits nowhere\" in "
+		    "fsck_advfs.md tells how to go on.\n", r.nowhere);
 	if (r.nleft > 0 || (strict && r.nleak_left > 0)) {
 		printf("NOT CLEAN: %u errors and %u leaks are left\n", r.nleft,
 		    r.nleak_left);
