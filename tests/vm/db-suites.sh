@@ -19,7 +19,7 @@ BASE=/data-srv/advfs-dev/databases
 B=$BASE/build/postgresql-18.7
 export PERL5LIB=$BASE/perl/usr/share/perl5:$BASE/perl/usr/lib/x86_64-linux-gnu/perl5/5.40
 # Everything takes longer in a kernel with all checks
-export PG_TEST_TIMEOUT_DEFAULT=1200 PGCTLTIMEOUT=1200 PGISOLATIONTIMEOUT=1200
+export PG_TEST_TIMEOUT_DEFAULT=1200 PGCTLTIMEOUT=1200 PGISOLATIONTIMEOUT=1200 MTR_START_TIMEOUT=1500
 pg_tree() {
 	mkdir -p $D/tree $BASE /opt/pg
 	unpack pgbuild $D/tree && unpack pg $D/tree || return 1

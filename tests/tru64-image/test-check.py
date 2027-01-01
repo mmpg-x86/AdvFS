@@ -216,12 +216,14 @@ def damaged(t):
                          (version, what), rc, log)
 
 
-def deleted_file(d, s, part, tag_free=True):
+def deleted_file(d, s, part, tag_free=True, path='/gone', size=5 * PG, uid=0,
+                 gid=0):
     """What is left when Tru64 stops while it frees blocks: with part those that
     the file has lost, else those of all of it.  Its tag is not in use then, but
-    counts as such until the last user of the file is gone, tag_free."""
+    counts as such until the last user of the file is gone, tag_free, who takes
+    it off the quotas as well."""
     v4 = d.version >= 4
-    n = s.file('/gone', 5 * PG)
+    n = s.file(path, size, uid=uid, gid=gid)
     vol = n.bf.vol
     if part:
         # was: odm_create_xtnt_rec(), pages 3 and 4 of the file
@@ -238,15 +240,28 @@ def deleted_file(d, s, part, tag_free=True):
     else:
         cell, mark = n.bf.prim, vol.mark
         n.bf.sync()
-        s.free_mcells = lambda bf: None
+        s.free_mcells = s.frag_free = lambda *args: None
         vol.mark = lambda blk, cnt, val=1: val and mark(blk, cnt, val)
         if not tag_free:
             s.tagdir.remove = s.tagdir.release
-        s.unlink('/gone')
+            s.deleted.append(n)
+        s.unlink(path)
+        s.put_stat(n)
         vol.mark = mark
-        struct.pack_into('<I', vol.mm, n.bf.attr_off, 2)
+        del s.free_mcells, s.frag_free
+        if not tag_free:
+            del s.tagdir.remove
+        # BSRA_INVALID or BSRA_DELETING
+        struct.pack_into('<I', vol.mm, n.bf.attr_off, 0 if tag_free else 2)
+    # At the head of the list
     heads = Mcell(vol, mcid(0 if v4 else 1, 0))
-    struct.pack_into('<I', vol.mm, heads.find(R_DEL_LIST)[0], cell.mc)
+    at = heads.find(R_DEL_LIST)[0]
+    first, = struct.unpack_from('<I', vol.mm, at)
+    struct.pack_into('<I', vol.mm, cell.find(R_XTNTS)[0] + 28, first)
+    if first:
+        struct.pack_into('<I', vol.mm, Mcell(vol, first).find(R_XTNTS)[0] + 32,
+                         cell.mc)
+    struct.pack_into('<I', vol.mm, at, cell.mc)
     return n.tag[0]
 
 

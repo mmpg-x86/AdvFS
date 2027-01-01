@@ -51,6 +51,8 @@ cfg=(--file "$output_dir/.config")
 	--enable TMPFS \
 	--enable EXT4_FS \
 	--enable BLK_DEV_LOOP \
+	--enable BLK_DEV_ZONED \
+	--module BLK_DEV_ZONED_LOOP \
 	--enable BLK_DEV_MD \
 	--enable MD \
 	--enable BLK_DEV_DM \
@@ -91,6 +93,8 @@ cfg=(--file "$output_dir/.config")
 	--enable SOFTLOCKUP_DETECTOR \
 	--enable WQ_WATCHDOG \
 	--enable MAGIC_SYSRQ \
+	--enable SECURITY_SELINUX \
+	--enable SECURITY_SELINUX_DEVELOP \
 	--enable IKCONFIG \
 	--enable IKCONFIG_PROC \
 	--enable FTRACE \

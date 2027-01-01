@@ -1711,6 +1711,9 @@ log_apply(advfs_t64_t *t, bool raw)
 	uint32_t i;
 	int rc;
 
+	/* The changes are in memory already, together with the repairs */
+	if (t->dom->no_log)
+		return ADVFS_E_OK;
 	log_state(t, &crash, &need);
 	t->replay.crash = crash;
 	if (!need)
@@ -2100,7 +2103,8 @@ bit(const uint8_t *map, uint64_t i)
 static uint32_t
 bit_blks(const advfs_t64_t *t)
 {
-	return t->version >= ADVFS_T64_RBMT_VERSION ? ADVFS_T64_PG_BLKS : 2U;
+	return t->version >= ADVFS_T64_RBMT_VERSION ? ADVFS_T64_PG_BLKS :
+	    ADVFS_T64_V3_BIT_BLKS;
 }
 
 static struct blocks *
@@ -2286,6 +2290,41 @@ frags_check(advfs_t64_t *t)
 }
 
 /*
+ * The page that comes behind the last one of a BMT can be among the blocks that
+ * no file has.  Then its map has lost the end, and the page is in use.  Nothing
+ * else tells how long a BMT is.
+ */
+static void
+bmt_end_check(advfs_t64_t *t, const struct blocks *b, const advfs_volume_t *v)
+{
+	const uint32_t blks = bit_blks(t), step = ADVFS_T64_PG_BLKS / blks;
+	const uint32_t bmt = v->rsv[ADVFS_RSV_BMT].npages;
+	const uint32_t rbmt = v->rsv[ADVFS_RSV_RBMT].npages;
+	const bool v4 = t->version >= ADVFS_T64_RBMT_VERSION;
+	const uint64_t end = (uint64_t)v->dev_pgs * step;
+	advfs_bmt_page_t pg;
+	uint64_t k;
+	uint32_t i;
+
+	for (k = 0; k + step <= end && k + step <= b->nbits; k++) {
+		for (i = 0; i < step && bit(b->sbm, k + i) &&
+		    !bit(b->used, k + i); i++)
+			;
+		if (i < step)
+			continue;
+		if (advfs_vol_read(advfs_dom_vol(t->dom, v->vd), k * blks *
+		    512U, &pg, sizeof(pg)) != 0)
+			continue;
+		if (!bmt_page_ok(t, &pg, NULL) || (pg.pageId != bmt &&
+		    (!v4 || pg.pageId != rbmt)))
+			continue;
+		bad(t, "Volume %u: page %u of a BMT is at block %llu, but no "
+		    "map has it.", v->vd, (uint32_t)pg.pageId,
+		    (unsigned long long)k * blks);
+	}
+}
+
+/*
  * Compare the maps with the storage bitmap.  All else here comes from the maps
  * of the files, so a map that leads to a wrong place, or that lacks a part and
  * does not show it, can only be noticed here.
@@ -2295,7 +2334,7 @@ blocks_check(advfs_t64_t *t)
 {
 	uint64_t nfree, nlost, ntwice, k;
 	struct blocks *b;
-	uint32_t i;
+	uint32_t i, volfree = 0, vollost = 0;
 	int rc = ADVFS_E_OK;
 
 	b = calloc(t->dom->nvol, sizeof(*b));
@@ -2333,17 +2372,25 @@ blocks_check(advfs_t64_t *t)
 			continue;
 		}
 		if (nfree > 0)
-			bad(t, "Volume %u: files have %llu KB that are free in "
-			    "the storage bitmap: they can have other data.",
+			bad(t, "Volume %u: files have %llu KB that are free "
+			    "in the storage bitmap: they can have other data.",
 			    t->dom->vol[i].vd,
 			    (unsigned long long)nfree * bit_blks(t) / 2U);
 		t->leaks = t->leaks || nlost > 0;
 		if (nlost > 0)
-			bad(t, "Volume %u: %llu KB are in use, but no file has "
-			    "them: files can lack a part, or be missing.",
+			bad(t, "Volume %u: %llu KB are in use, but no file "
+			    "has them: files can lack a part, or be missing.",
 			    t->dom->vol[i].vd,
 			    (unsigned long long)nlost * bit_blks(t) / 2U);
+		if (nlost > 0)
+			bmt_end_check(t, &b[i], &t->dom->vol[i]);
+		volfree += nfree > 0;
+		vollost += nlost > 0;
 	}
+	/* With both, a map can lead to a wrong place, maybe on another volume.
+	 * Then what no file has are the real blocks of the file. */
+	if (volfree == 0 || vollost == 0)
+		t->nsafe += volfree + vollost;
 	for (i = 0; i < t->dom->nvol && rc == ADVFS_E_OK; i++)
 		rc = blocks_files(t, b, &t->dom->vol[i], true);
 	frags_check(t);
@@ -2354,6 +2401,36 @@ blocks_check(advfs_t64_t *t)
 	}
 	free(b);
 	return rc;
+}
+
+int
+advfs_t64_used(advfs_t64_t *t, uint8_t **used, uint64_t *nbits, uint32_t *blks)
+{
+	const advfs_volume_t *v = &t->dom->vol[0];
+	struct blocks b;
+	int rc;
+
+	*used = NULL;
+	if (t->dom->nvol != 1U)
+		return ADVFS_E_CORRUPT;
+	memset(&b, 0, sizeof(b));
+	*blks = bit_blks(t);
+	*nbits = b.nbits = (v->dev_pgs + 1ULL) * ADVFS_T64_PG_BLKS / *blks;
+	b.used = calloc((size_t)(b.nbits / 8U + 1U), 1);
+	b.twice = calloc((size_t)(b.nbits / 8U + 1U), 1);
+	b.sbm = calloc((size_t)(b.nbits / 8U + 1U), 1);
+	rc = b.used == NULL || b.twice == NULL || b.sbm == NULL ?
+	    ADVFS_E_NOMEM : blocks_rsvd(t, &b, v);
+	if (rc == ADVFS_E_OK)
+		rc = blocks_files(t, &b, v, false);
+	free(b.twice);
+	free(b.sbm);
+	if (rc != ADVFS_E_OK) {
+		free(b.used);
+		return rc;
+	}
+	*used = b.used;
+	return ADVFS_E_OK;
 }
 
 bool

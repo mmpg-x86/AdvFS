@@ -18,6 +18,7 @@
 #include "advfs/ods.h"
 
 #define ADVFS_T64_PG_BLKS	16	/* blocks of 512 bytes in a page */
+#define ADVFS_T64_V3_BIT_BLKS	2U	/* for each bit of the storage bitmap */
 #define ADVFS_T64_RBMT_VERSION	4	/* reserved files have a BMT of their own */
 /* Tru64 makes a volume of version 2 one of 3 when it is mounted, but only in
  * page 0 of the BMT.  The others keep the 2.  Nothing else is different, but for
@@ -41,6 +42,7 @@
 #define ADVFS_T64_CELL_LOG	3U
 #define ADVFS_T64_CELL_BMT	4U	/* only in version 4 */
 #define ADVFS_T64_CELL_MISC	5U	/* boot blocks and superblock */
+#define ADVFS_T64_MISC_PGS	4U	/* at blocks 0 and 64, two of each */
 
 /* More record types */
 #define ADVFS_T64_SHADOW_XTNTS	6	/* advfs_t64_shadow_t */

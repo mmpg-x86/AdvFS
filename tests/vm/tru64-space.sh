@@ -23,7 +23,7 @@ VDA, VDB, M, PG = '/dev/vda', '/dev/vdb', '/mnt/test', 8192
 LW = '/dev/mapper/lw'
 MAX = 3 << 20
 KEEP, PUNCH, ZERO = 1, 2, 16               # for fallocate
-bad = 0
+bad = repaired = 0
 kept = False                                # there can be space behind the end of a file
 
 def fail(msg):
@@ -138,17 +138,22 @@ def hp_recovery(img, what):
 
 def repair(img, what, hp):
     """@hp: the same volume after the recovery of HP. Only the state in the first
-    page of the RBMT and one page of the log are not the same."""
+    page of the RBMT and one page of the log are not the same. If there was more
+    to repair, such as a deletion that was not finished, nothing is left of it."""
     path = '/tmp/repair.img'
     with open(path, 'wb') as f:
         f.write(img)
     r = run('/opt/advfs/fsck_advfs', '-y', path)
     again = run('/opt/advfs/fsck_advfs', '-n', path)
     new = open(path, 'rb').read()
-    # What is left of deleted files is an error that -y does not repair yet
-    if r.returncode == 4 and new == img and re.search(r'\d+ deleted files, or ends of files, still have', r.stdout):
-        return img
     other = [i for i in range(0, len(new), PG) if new[i:i + PG] != hp[i:i + PG]] if hp else []
+    if r.returncode == 1 and not again.returncode:
+        global repaired
+        repaired += 1
+        if 'deleted files' in again.stdout or ' are in use, but no file' in again.stdout:
+            fail('%s: left by fsck_advfs -y: %s' % (what, again.stdout[-600:]))
+        judge(new, what + ', repaired', True, True)
+        return new
     if r.returncode or again.returncode or len(other) > 2 or \
             any(i != 2 * PG and new[i + 4:i + 8] != b'\3\0\0\0' for i in other):
         fail('%s: fsck_advfs -y: %d, then %d, other pages %s: %s' % (
@@ -3282,7 +3287,7 @@ if names and not crash:
             names_refused(name, open('/images/%s.img' % name, 'rb').read(), name[3:])
 if names and crash and not frags and not refused:
     fail('no volume with a damaged log was refused')
-print('%d failures' % bad)
+print('%d volumes repaired, %d failures' % (repaired, bad))
 sys.exit(bad != 0)
 P
 python3 -u /tmp/space.py

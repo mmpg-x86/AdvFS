@@ -833,7 +833,11 @@ int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
 	generic_fillattr(idmap, request_mask, inode, stat);
 	stat->dev = T64_I(inode)->set->dev;
 	stat->blksize = ADVFS_PGSZ;
-	if ((request_mask & STATX_DIOALIGN) && t64_can_dio(inode)) {
+	if (!(request_mask & STATX_DIOALIGN) || !S_ISREG(inode->i_mode))
+		return 0;
+	/* For a file that cannot do it, both stay 0 */
+	stat->result_mask |= STATX_DIOALIGN;
+	if (t64_can_dio(inode)) {
 		const struct t64_sb *ts = T64_SB(inode->i_sb);
 		u32 vd;
 
@@ -849,7 +853,6 @@ int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
 			stat->dio_offset_align = max(stat->dio_offset_align,
 			    bdev_logical_block_size(bdev));
 		}
-		stat->result_mask |= STATX_DIOALIGN;
 	}
 	return 0;
 }
@@ -885,6 +888,9 @@ static ssize_t t64_dio_read(struct kiocb *iocb, struct iov_iter *to)
 	ssize_t ret = -ENOTBLK;
 	loff_t size;
 
+	if (!iov_iter_count(to))
+		return 0;
+	file_accessed(iocb->ki_filp);
 	/* Who takes blocks away has the lock, and waits for those that have
 	 * begun */
 	inode_lock_shared(inode);
@@ -2005,6 +2011,16 @@ static struct inode *t64_root(struct super_block *sb, struct t64_set *set)
 	return inode;
 }
 
+/* Who asks for quotas wants limits, and nothing here looks at them. mount(8)
+ * names the kernel log, and newer ones print the message of @fc too. */
+int advfs_tru64_no_quota(struct super_block *sb, struct fs_context *fc)
+{
+	if (!((const struct advfs_mount_opts *)fc->fs_private)->quota)
+		return 0;
+	advfs_err(sb, "quota limits are not supported on volumes of Tru64, mount it without usrquota and grpquota\n");
+	return invalf(fc, "quota limits are not supported on volumes of Tru64, mount it without usrquota and grpquota");
+}
+
 int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	const struct advfs_mount_opts *opts = fc->fs_private;
@@ -2015,6 +2031,9 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	int err;
 	bool clean = true;
 
+	err = advfs_tru64_no_quota(sb, fc);
+	if (err)
+		return err;
 	ts = kzalloc(sizeof(*ts), GFP_KERNEL);
 	if (!ts)
 		return -ENOMEM;
@@ -2136,8 +2155,12 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 	struct dentry *root;
 	struct inode *inode;
 	u32 i, found = 0;
+	int err;
 
 	/* The domain can be mounted already */
+	err = advfs_tru64_no_quota(sb, fc);
+	if (err)
+		return err;
 	if (ts->version < T64_KNOWN_VERSION &&
 	    !((struct advfs_mount_opts *)fc->fs_private)->experimental)
 		return invalf(fc, "a Tru64 domain of version %u needs the option experimental",

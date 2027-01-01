@@ -44,6 +44,7 @@ struct volst {
 	uint8_t		*sbm;		/* the storage bitmap */
 	bool		 sbm_doubt;	/* it can be at a wrong place */
 	uint8_t		*maps;		/* blocks that a file has on disk */
+	uint8_t		*clash;		/* see clash_load() */
 	uint32_t	 ndup;
 	uint32_t	 pad;		/* mkfs has blocks below this one, and */
 	uint32_t	 pad_from;	/* from here to pad_to, allocated */
@@ -55,6 +56,7 @@ struct volst {
 	uint64_t	 nown;		/* blocks counted for it, some twice */
 	uint64_t	 nkept;		/* the same for stray_keep() */
 	bool		 leaks;		/* it has blocks without an owner */
+	bool		 aside;		/* see aside_kept() */
 };
 
 /* Extents behind a damaged header */
@@ -77,6 +79,7 @@ struct tagst {
 	bool		 broken;	/* its map or a name has an error left */
 	bool		 stays;		/* a wrong entry is left, others are known */
 	bool		 twice;		/* such an entry is a name of it */
+	bool		 gap;		/* a directory that lacks pages */
 	bool		 no_target;	/* a symlink without its target */
 	bool		 deleted;	/* while it was in use */
 	bool		 fresh;		/* its attributes are new */
@@ -167,6 +170,7 @@ struct ck {
 	uint32_t	 names_tries;	/* files opened again for them */
 	uint8_t		 named;		/* N_, for named of the tags */
 	bool		 maps;		/* those of the volumes are set */
+	bool		 clash;		/* the same for clash */
 	bool		 crowded;	/* no space to separate shared blocks */
 	bool		 maybe_behind;	/* a file is kept only because one of
 					 * the sizes of its volume is smaller */
@@ -180,6 +184,9 @@ struct ck {
 	bool		 sbm_kept;	/* a storage bitmap stays as it is */
 	bool		 waits;		/* hold is only for now */
 	bool		 hold;		/* only report */
+	bool		 each;		/* print all messages of a kind */
+	bool		 dir_gaps;	/* a directory lacks pages */
+	bool		 root_dot;	/* the root directory had no right "." */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
 					 * its own, see check_missed() */
@@ -314,7 +321,7 @@ prob(struct ck *ck, enum sev sev, const char *fmt, ...)
 		ck->nkinds++;
 	}
 	if (i < MAX_KINDS && ck->kindcnt[i]++ >= MAX_MSGS &&
-	    !ck->opt->verbose) {
+	    !ck->opt->verbose && !ck->each) {
 		if (ck->kindcnt[i] == MAX_MSGS + 1U)
 			fprintf(ck->opt->out,
 			    "        (more of this kind are only counted)\n");
@@ -543,6 +550,20 @@ cuts_note(struct ck *ck, uint32_t num, uint32_t seq, const advfs_file_t *f)
 			c.doubt = x->cnt - 1U;
 	}
 	cut_add(ck, &c);
+}
+
+/* Whether the map of a file is damaged, or was so before its repair */
+static bool
+map_hurt(const struct ck *ck, uint32_t num)
+{
+	const struct tagst *t = &ck->tag[num];
+	uint32_t i;
+
+	for (i = 0; i < ck->ncut; i++) {
+		if (ck->cut[i].num == num && ck->cut[i].seq == t->seq)
+			return true;
+	}
+	return t->broken;
 }
 
 #define NO_END	UINT64_MAX
@@ -2239,6 +2260,28 @@ static const char *const rsv_name[ADVFS_NRSV] = {
 	"RBMT", "storage bitmap", "tag directory", "log", "BMT", "misc"
 };
 
+/*
+ * Whether the storage bitmap has the place and the length that it was made with.
+ * What is in the blocks never tells that it is the bitmap: a file can have a
+ * copy of one.  At a wrong place, each repair could write to the blocks of a
+ * file, and use them for another one.
+ */
+static bool
+check_sbm_place(struct ck *ck, advfs_volume_t *v)
+{
+	const advfs_map_t *m = &v->rsv[ADVFS_RSV_SBM];
+	uint32_t blk, len;
+
+	if (advfs_vol_sbm_placed(ck->dom, v))
+		return true;
+	blk = advfs_sbm_place(v->vd, v->pgs);
+	len = (v->pgs - 1U) / ADVFS_SBM_BITS + 1U;
+	(void)prob(ck, NOFIX, "volume %u: the storage bitmap has %u pages and "
+	    "starts at block %u, but on a volume of this size it has %u and "
+	    "starts at block %u", v->vd, m->npages, m->run[0].blk, len, blk);
+	return false;
+}
+
 /* False if the domain cannot be checked any further */
 static bool
 check_reserved(struct ck *ck)
@@ -2332,6 +2375,9 @@ check_reserved(struct ck *ck)
 			    "storage bitmap is too short", v->vd);
 			ok = false;
 		}
+		/* -S does not write, and does without the bitmap */
+		if (ok && ck->opt->left_out == NULL && !check_sbm_place(ck, v))
+			ok = false;
 		if (v->vd == 1 && ck->dom->td_pages == 0) {
 			(void)prob(ck, NOFIX, "the tag directory cannot be "
 			    "read");
@@ -3481,6 +3527,8 @@ check_attr(struct ck *ck, advfs_file_t *f, struct tagst *t)
 	want = (int64_t)f->map.npages * ADVFS_PGSZ;
 	if (t->state == T_DIR) {
 		ck->res->ndirs++;
+		if (f->attr.size > want)
+			ck->dir_gaps = t->gap = true;
 		if (f->attr.size != want && f->map.err == ADVFS_MAP_OK &&
 		    prob(ck, SAFE, "directory %u: size is %lld instead of "
 		    "%lld", num, (long long)f->attr.size, (long long)want)) {
@@ -3839,6 +3887,17 @@ cell_owns(struct ck *ck, struct volst *s, const advfs_mcell_t *mc,
 	return true;
 }
 
+/*
+ * Whether a block that is allocated needs something that uses it.  Those that
+ * mkfs set aside do not, except for the one where the root directory begins.
+ */
+static bool
+blk_ours(const struct volst *s, uint32_t b)
+{
+	return !bit_get(s->rsv, b) && (b >= s->pad || b + 16U == s->pad) &&
+	    (b < s->pad_from || b >= s->pad_to);
+}
+
 /* Whether some block of a volume is allocated, but no mcell has it */
 static bool
 has_leaks(const struct ck *ck, const struct volst *s, uint8_t *map)
@@ -3852,10 +3911,8 @@ has_leaks(const struct ck *ck, const struct volst *s, uint8_t *map)
 		for (b = 0; b < ck->raw[i].cnt; b++)
 			bit_set(map, ck->raw[i].blk + b);
 	}
-	for (b = s->pad; b < s->pgs; b++) {
-		if (bit_get(s->sbm, b) && !bit_get(map, b) &&
-		    !bit_get(s->rsv, b) &&
-		    (b < s->pad_from || b >= s->pad_to))
+	for (b = 0; b < s->pgs; b++) {
+		if (bit_get(s->sbm, b) && !bit_get(map, b) && blk_ours(s, b))
 			return true;
 	}
 	return false;
@@ -4084,92 +4141,59 @@ type_fits(struct ck *ck, const advfs_file_t *f)
 }
 
 /*
- * A damaged header of the extent map, with a map behind it.  Without it all
- * blocks of the file would be lost.  But if they are those of another file as
- * well, the map is wrong, and that file can be one that nothing leads to by
- * now.  Returns true if it was reported, but not repaired.
+ * Whether other mcells of this file have more of its map, with blocks.  One that
+ * has none can be left behind.
  */
 static bool
-check_map_rec(struct ck *ck, advfs_file_t *f)
+map_goes_on(struct ck *ck, uint32_t num, uint32_t seq)
 {
-	const uint32_t num = f->tag.num;
-	advfs_mcell_rec_t map;
-	advfs_extent_rec_t xr;
-	advfs_file_t g;
-	bool sure = false, same, behind, unsure;
-	uint32_t n;
-	int rc;
+	const advfs_extent_t *x;
+	advfs_cell_ref_t next;
+	advfs_bmt_page_t pg;
+	uint32_t i, k, n;
+	bool raw;
 
-	if (f->map.err != ADVFS_MAP_NOREC)
-		return false;
-	memcpy(&map, f->mc.bsMR0, sizeof(map));
-	memcpy(&xr, f->mc.bsMR0 + sizeof(map), sizeof(xr));
-	n = ADVFS_R16(xr.firstXtnt.xCnt);
-	if ((map.type == ADVFS_BSR_XTNTS &&
-	    map.bCnt == sizeof(map) + sizeof(xr)) ||
-	    ADVFS_R32(xr.blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
-	    n == 0 || n > ADVFS_BMT_XTNTS)
-		return false;
-	if (!map_owners(ck)) {
-		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
-		    "has a damaged header, and it is not known whether other "
-		    "files have its blocks", num);
-		return true;
-	}
-	if (map_shared(ck, &f->cell, &same, &behind)) {
-		if (behind) {
-			(void)prob(ck, NOFIX, "tag %u: the record with its "
-			    "extent map has a damaged header, and something "
-			    "else has some of its blocks, but these can be "
-			    "behind the end of the volume", num);
-			ck->maybe_behind = true;
-			return true;
+	for (i = 0; i < ck->nxtra; i++) {
+		if (ck->xtra[i].num != num || ck->xtra[i].seq != seq ||
+		    cell_read(ck, &ck->xtra[i].ref, &pg) != ADVFS_E_OK)
+			continue;
+		n = cell_extents(&pg.bsMCA[ck->xtra[i].ref.cell], &x, &next,
+		    &raw);
+		for (k = 0; k < n; k++) {
+			if (ADVFS_R32(x[k].vdBlk) < ADVFS_PERM_HOLE_START)
+				return true;
 		}
-		if (!same)
-			return false;
-		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
-		    "has a damaged header, and so has another one with the "
-		    "same blocks", num);
-		return true;
 	}
-	/* The rest can be most of the file, and good.  But a copy of the block
-	 * would show the other file to the owner of this one. */
-	if (chain_shared(ck, &f->cell)) {
-		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
-		    "has a damaged header, and something else has some of its "
-		    "blocks", num);
-		return true;
-	}
-
-	advfs_dom_save(ck->dom);
-	rc = map_rec_write(ck, f, &g);
-	if (rc == ADVFS_E_OK) {
-		sure = map_sure(ck, f, &xr, g.attr.size) && type_fits(ck, &g);
-		advfs_file_close(&g);
-	}
-	advfs_dom_undo(ck->dom);
-	/* If the map is wrong, its right blocks are some of those that nobody
-	 * has, and the ones that it leads to can be from a deleted file */
-	unsure = !sure && any_leaks(ck);
-	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its extent "
-	    "map has a damaged header%s", num, unsure ? ", and it is not sure "
-	    "that the blocks are its own: only the owner can use it then" : ""))
-		return true;
-	rc = map_rec_write(ck, f, &g);
-	if (rc == ADVFS_E_OK && unsure && g.has_attr &&
-	    (g.attr.mode & S_IFMT) == S_IFREG) {
-		g.attr.mode &= S_IFMT | 0700U;
-		rc = attr_store(ck, &g);
-		if (rc != ADVFS_E_OK)
-			advfs_file_close(&g);
-	}
-	if (rc == ADVFS_E_OK) {
-		ck->tag[num].unsure = unsure;
-		advfs_file_close(f);
-		*f = g;
-	}
-	done(ck, rc, "writing the extent map");
 	return false;
+}
+
+/* Whether a file has mcells with more extents than its first one leads to */
+static bool
+has_more(const struct ck *ck, uint32_t num, uint32_t seq)
+{
+	uint32_t i;
+
+	for (i = 0; i < ck->nxtra; i++) {
+		if (ck->xtra[i].num == num && ck->xtra[i].seq == seq)
+			return true;
+	}
+	return false;
+}
+
+/* Whether the record with the extent map of a file is there, and only the number
+ * of its extents is impossible.  If the first one is not for page 0, it is not
+ * only the number. */
+static bool
+map_bad_count(const advfs_file_t *f, uint32_t *n)
+{
+	const advfs_extent_rec_t *xr;
+
+	xr = advfs_rec_find(&f->mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (xr == NULL || ADVFS_R32(xr->blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
+	    ADVFS_R32(xr->firstXtnt.bsXA[0].bfPage) != 0)
+		return false;
+	*n = ADVFS_R16(xr->firstXtnt.xCnt);
+	return *n > ADVFS_BMT_XTNTS;
 }
 
 /* Whether all blocks of the first mcell of a file are in use, and nothing else
@@ -4213,16 +4237,211 @@ cell_alone(struct ck *ck, const advfs_cell_ref_t *c, const advfs_mcell_t *mc,
 	return true;
 }
 
-/* Whether a file has mcells with more extents than its first one leads to */
-static bool
-has_more(const struct ck *ck, uint32_t num, uint32_t seq)
+/*
+ * How many extents the first mcell of a file has if the number is damaged, or 0
+ * if that is not sure.  The last extent of a map has no blocks, and if no other
+ * mcell goes on, it is here: behind the blocks of the first one, or the first
+ * one itself.  With other mcells the second one can be an old one, unless it has
+ * blocks: those of old ones are free by now, or belong to something else.  Or
+ * they have leaked.  But then the other mcells begin at page 0, or the blocks
+ * that the first one has behind the page of the old one are in use as well.
+ */
+static uint32_t
+map_count(struct ck *ck, const advfs_file_t *f)
 {
-	uint32_t i;
+	const advfs_extent_rec_t *xr;
+	const advfs_extent_t *x;
+	const struct volst *s = vol_st(ck, f->cell.vd);
+	advfs_cell_ref_t next;
+	uint32_t blk, cnt, b;
+	bool any, more, sure;
 
-	for (i = 0; i < ck->nxtra; i++) {
-		if (ck->xtra[i].num == num && ck->xtra[i].seq == seq)
+	xr = advfs_rec_find(&f->mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (xr == NULL || s == NULL)
+		return 0;
+	x = xr->firstXtnt.bsXA;
+	more = xr->chainVdIndex != 0 || xr->chainMCId.page != 0 ||
+	    xr->chainMCId.cell != 0;
+	/* If there are others that it does not lead to, more is wrong */
+	if (!more && has_more(ck, f->tag.num, ADVFS_R32(f->mc.tag.seq)))
+		return 0;
+	if (ADVFS_R32(x[0].vdBlk) == ADVFS_XTNT_TERM)
+		return more ? 0 : 1;
+	if (ADVFS_R32(x[0].vdBlk) >= ADVFS_PERM_HOLE_START ||
+	    ADVFS_R32(x[1].bfPage) == 0 ||
+	    (more ? ADVFS_R32(x[1].vdBlk) >= ADVFS_PERM_HOLE_START :
+	    ADVFS_R32(x[1].vdBlk) != ADVFS_XTNT_TERM) ||
+	    !map_owners(ck) || !cell_alone(ck, &f->cell, &f->mc, &any) || !any)
+		return 0;
+	if (!more)
+		return 2;
+	next.vd = ADVFS_R32(xr->chainVdIndex);
+	next.page = xr->chainMCId.page;
+	next.cell = xr->chainMCId.cell;
+	if (next.vd == 0)
+		next.vd = f->cell.vd;
+	if (!cell_run_end(ck, s, x, 1, 2, &next, &f->mc.tag, &blk, &cnt,
+	    &sure) || !sure)
+		return 0;
+	b = ADVFS_R32(x[0].vdBlk) + ADVFS_R32(x[1].bfPage);
+	if (b < s->pgs && bit_get(s->sbm, b) && !bit_get(s->own, b) &&
+	    !bit_get(s->rsv, b))
+		return 0;
+	return 2;
+}
+
+/* Store how many extents the first mcell of a file has */
+static int
+map_count_write(struct ck *ck, const advfs_file_t *f, uint32_t cnt)
+{
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	int rc;
+
+	rc = cell_read(ck, &f->cell, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	xr = advfs_rec_find(&pg.bsMCA[f->cell.cell], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	if (xr == NULL)
+		return ADVFS_E_CORRUPT;
+	xr->firstXtnt.xCnt = ADVFS_W16((uint16_t)cnt);
+	return cell_write(ck, &f->cell, &pg);
+}
+
+/* Whether the first extent in the mcells behind the first one of the file num,
+ * at c, is not the one of page 0.  A map always begins there, with a hole if
+ * need be.  If the reference is wrong, the mcells with its tag tell it. */
+static bool
+chain_late(struct ck *ck, uint32_t num, const advfs_cell_ref_t *c)
+{
+	const advfs_extent_t *x;
+	advfs_cell_ref_t at = *c, next;
+	advfs_bmt_page_t pg;
+	uint32_t k, n, seq = 0;
+	bool raw, late = false;
+
+	for (k = 0; k < ADVFS_MAX_CHAIN; k++, at = next) {
+		if (vol_st(ck, at.vd) == NULL || at.cell >= ADVFS_BSPG_CELLS ||
+		    cell_read(ck, &at, &pg) != ADVFS_E_OK)
+			break;
+		if (k == 0)
+			seq = ADVFS_R32(pg.bsMCA[at.cell].tag.seq);
+		n = cell_extents(&pg.bsMCA[at.cell], &x, &next, &raw);
+		if (n > 0 && x[0].bfPage == 0)
+			return false;
+		if (ADVFS_R32(pg.bsMCA[at.cell].tag.num) != num)
+			break;
+		if (n > 0)
 			return true;
+		if (next.vd == 0 && (next.page != 0 || next.cell != 0))
+			next.vd = at.vd;
 	}
+	for (k = 0; k < ck->nxtra; k++) {
+		if (ck->xtra[k].num != num || ck->xtra[k].seq != seq)
+			continue;
+		if (ck->xtra[k].page == 0)
+			return false;
+		late = true;
+	}
+	return late;
+}
+
+/*
+ * A damaged header of the extent map, with a map behind it.  Without it all
+ * blocks of the file would be lost.  But if they are those of another file as
+ * well, the map is wrong, and that file can be one that nothing leads to by
+ * now.  Returns true if it was reported, but not repaired.
+ */
+static bool
+check_map_rec(struct ck *ck, advfs_file_t *f)
+{
+	const uint32_t num = f->tag.num;
+	advfs_mcell_rec_t map;
+	advfs_extent_rec_t xr;
+	advfs_file_t g;
+	bool sure = false, same, behind, unsure;
+	uint32_t n;
+	int rc;
+
+	if (f->map.err != ADVFS_MAP_NOREC)
+		return false;
+	memcpy(&map, f->mc.bsMR0, sizeof(map));
+	memcpy(&xr, f->mc.bsMR0 + sizeof(map), sizeof(xr));
+	n = ADVFS_R16(xr.firstXtnt.xCnt);
+	if ((map.type == ADVFS_BSR_XTNTS &&
+	    map.bCnt == sizeof(map) + sizeof(xr)) ||
+	    ADVFS_R32(xr.blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
+	    n > ADVFS_BMT_XTNTS)
+		return false;
+	/* With several volumes the first mcell can be without extents */
+	if (n == 0 && xr.chainMCId.page == 0 && xr.chainMCId.cell == 0)
+		return false;
+	if (!map_owners(ck)) {
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header, and it is not known whether other "
+		    "files have its blocks", num);
+		return true;
+	}
+	if (map_shared(ck, &f->cell, &same, &behind)) {
+		if (behind) {
+			(void)prob(ck, NOFIX, "tag %u: the record with its "
+			    "extent map has a damaged header, and something "
+			    "else has some of its blocks, but these can be "
+			    "behind the end of the volume", num);
+			ck->maybe_behind = true;
+			return true;
+		}
+		if (!same)
+			return false;
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header, and so has another one with the "
+		    "same blocks", num);
+		return true;
+	}
+	/* The rest can be most of the file, and good.  But a copy of the block
+	 * would show the other file to the owner of this one. */
+	if (chain_shared(ck, &f->cell)) {
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header, and something else has some of its "
+		    "blocks", num);
+		return true;
+	}
+	if (n == 0 && chain_late(ck, num, &f->cell)) {
+		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
+		    "has a damaged header and no extents, but the rest of the "
+		    "map does not start at page 0", num);
+		return true;
+	}
+
+	advfs_dom_save(ck->dom);
+	rc = map_rec_write(ck, f, &g);
+	if (rc == ADVFS_E_OK) {
+		sure = map_sure(ck, f, &xr, g.attr.size) && type_fits(ck, &g);
+		advfs_file_close(&g);
+	}
+	advfs_dom_undo(ck->dom);
+	/* If the map is wrong, its right blocks are some of those that nobody
+	 * has, and the ones that it leads to can be from a deleted file */
+	unsure = !sure && any_leaks(ck);
+	if (!prob(ck, sure ? SAFE : RISK, "tag %u: the record with its extent "
+	    "map has a damaged header%s", num, unsure ? ", and it is not sure "
+	    "that the blocks are its own: only the owner can use it then" : ""))
+		return true;
+	rc = map_rec_write(ck, f, &g);
+	if (rc == ADVFS_E_OK && unsure && g.has_attr &&
+	    (g.attr.mode & S_IFMT) == S_IFREG) {
+		g.attr.mode &= S_IFMT | 0700U;
+		rc = attr_store(ck, &g);
+		if (rc != ADVFS_E_OK)
+			advfs_file_close(&g);
+	}
+	if (rc == ADVFS_E_OK) {
+		ck->tag[num].unsure = unsure;
+		advfs_file_close(f);
+		*f = g;
+	}
+	done(ck, rc, "writing the extent map");
 	return false;
 }
 
@@ -4413,7 +4632,7 @@ check_file(struct ck *ck, uint32_t num)
 	advfs_tag_record_t rec;
 	advfs_props_t props;
 	advfs_file_t f;
-	uint32_t i, n;
+	uint32_t i, n, cnt;
 	bool fixed, whole, told;
 	int rc;
 
@@ -4563,6 +4782,18 @@ check_file(struct ck *ck, uint32_t num)
 			(void)prob(ck, NOFIX, "the root directory %s",
 			    f.map.why);
 			ck->res->fatal = true;
+		} else if (map_bad_count(&f, &n)) {
+			cnt = map_count(ck, &f);
+			/* The next round reads the map */
+			if (prob(ck, cnt > 0 ? RISK : NOFIX,
+			    "tag %u: the record with its extent map has %u "
+			    "extents, but there is only room for %u", num, n,
+			    ADVFS_BMT_XTNTS))
+				done(ck, map_count_write(ck, &f, cnt),
+				    "writing the extent map");
+		} else if (map_goes_on(ck, num, t->seq)) {
+			(void)prob(ck, NOFIX, "tag %u %s, but other mcells "
+			    "have more of its map", num, f.map.why);
 		} else if (prob(ck, RISK, "tag %u %s", num, f.map.why)) {
 			done(ck, tag_free(ck, num), "freeing the tag");
 			if (t->state == T_FREE) {
@@ -4787,8 +5018,7 @@ cut_at(const struct ck *ck, const advfs_cell_ref_t *c)
 static bool
 blk_leaked(const struct volst *s, uint32_t b)
 {
-	return bit_get(s->sbm, b) && !bit_get(s->used, b) && b >= s->pad &&
-	    (b < s->pad_from || b >= s->pad_to);
+	return bit_get(s->sbm, b) && !bit_get(s->used, b) && blk_ours(s, b);
 }
 
 /* Whether block blk + n can be of the run from blk on in the mcell at c, which
@@ -4999,6 +5229,88 @@ strays_find(struct ck *ck)
 	}
 }
 
+/*
+ * Note all blocks of the files that have some together with others.  One of
+ * these has a wrong map, and then the rest of its blocks can be of something
+ * else, too.
+ */
+static bool
+clash_load(struct ck *ck)
+{
+	const advfs_run_t *r;
+	struct volst *s;
+	advfs_file_t f;
+	uint32_t i, num, b;
+	bool any;
+	int rc;
+
+	if (ck->clash)
+		return true;
+	for (i = 0; i < ck->dom->nvol; i++) {
+		s = &ck->vol[i];
+		if (s->clash == NULL)
+			s->clash = calloc(1, s->pgs / 8U + 1U);
+		if (s->clash == NULL) {
+			ck->nomem = true;
+			return false;
+		}
+	}
+	for (num = 1; num < ck->ntags; num++) {
+		rc = advfs_file_open(ck->dom, num, &f);
+		if (rc == ADVFS_E_NOMEM || rc == ADVFS_E_IO) {
+			/* Any block can be in this one.  Do not open all files
+			 * again for the next question. */
+			for (i = 0; i < ck->dom->nvol; i++)
+				memset(ck->vol[i].clash, 0xff,
+				    ck->vol[i].pgs / 8U + 1U);
+			break;
+		}
+		if (rc != ADVFS_E_OK)
+			continue;
+		any = false;
+		for (i = 0; i < f.map.nrun && !any; i++) {
+			r = &f.map.run[i];
+			s = vol_st(ck, r->vd);
+			if (r->blk == ADVFS_XTNT_TERM || s == NULL)
+				continue;
+			for (b = r->blk; !any && b < s->pgs &&
+			    b - r->blk < r->cnt; b++)
+				any = bit_get(s->dup, b);
+		}
+		for (i = 0; i < f.map.nrun && any; i++) {
+			r = &f.map.run[i];
+			s = vol_st(ck, r->vd);
+			if (r->blk == ADVFS_XTNT_TERM || s == NULL)
+				continue;
+			for (b = r->blk; b < s->pgs && b - r->blk < r->cnt; b++)
+				bit_set(s->clash, b);
+		}
+		advfs_file_close(&f);
+	}
+	ck->clash = true;
+	return true;
+}
+
+/* Whether what has a block of this run can have it by mistake */
+static bool
+blocks_clash(struct ck *ck, uint32_t vd, uint32_t blk, uint32_t cnt)
+{
+	const struct volst *s = vol_st(ck, vd);
+	uint32_t i, b, ndup = 0;
+
+	for (i = 0; i < ck->dom->nvol; i++)
+		ndup += ck->vol[i].ndup;
+	if (s == NULL || ndup == 0)
+		return false;
+	if (!clash_load(ck))
+		return true;
+	for (b = blk; b < s->pgs && b - blk < cnt; b++) {
+		if (bit_get(s->clash, b))
+			return true;
+	}
+	return false;
+}
+
 /* Whether nothing would be lost with a file that nothing leads to.  tag: it has
  * one that is in use, so it was not deleted. */
 static bool
@@ -5020,6 +5332,7 @@ file_gone(struct ck *ck, const advfs_file_t *f, bool tag)
 		r = &f->map.run[i];
 		if (r->blk != ADVFS_XTNT_TERM &&
 		    (blocks_unused(ck, r->vd, r->blk, r->cnt) ||
+		    blocks_clash(ck, r->vd, r->blk, r->cnt) ||
 		    (tag && maybe_behind(ck, r->vd, r->blk + r->cnt))))
 			return false;
 	}
@@ -6016,6 +6329,8 @@ check_dir(struct ck *ck, uint32_t dir)
 			    x->blk + i, &ns);
 	}
 	names_free(&ns);
+	if (holes > 0)
+		ck->dir_gaps = ck->tag[dir].gap = true;
 
 	/* Close the gaps.  The size is put right in the next round. */
 	if (holes > 0 && f.map.err == ADVFS_MAP_OK &&
@@ -6179,7 +6494,8 @@ check_tree(struct ck *ck)
 			continue;
 		/*
 		 * A symlink gets its target before its name, so without a name
-		 * it is only one that was never finished.
+		 * it is only one that was never finished, unless its map is
+		 * damaged.
 		 */
 		if (t->no_target && t->names > 0) {
 			if (prob(ck, RISK, "symlink %u has lost its target",
@@ -6230,9 +6546,11 @@ check_tree(struct ck *ck)
 			continue;
 		}
 		/* What was never finished counts as deleted: a file gets its
-		 * links together with its name */
-		if (!t->guess && (t->state == T_DIR ? t->npages == 0 &&
-		    t->children == 0 : t->junk || t->no_target)) {
+		 * links together with its name.  If its map is damaged, it was
+		 * finished, and only looks empty. */
+		if (!t->guess && !map_hurt(ck, num) && (t->state == T_DIR ?
+		    t->npages == 0 && t->children == 0 :
+		    t->junk || t->no_target)) {
 			if (prob(ck, LEAK, "%s %u has no name and is empty",
 			    t->state == T_DIR ? "directory" : "file", num))
 				done(ck, tag_free(ck, num), "freeing the tag");
@@ -6253,6 +6571,8 @@ check_tree(struct ck *ck)
 		if (t->state != T_DIR || t->npages == 0 || t->broken ||
 		    t->stays)
 			continue;
+		if (num == ADVFS_TAG_ROOT)
+			ck->root_dot = t->dot != num;
 		if (t->dot == 0) {
 			if (prob(ck, SAFE, "directory %u has no \".\"", num))
 				done(ck, dir_add(ck, num, ".", num),
@@ -6558,13 +6878,231 @@ sbm_run(struct ck *ck, const struct volst *s, uint32_t from, uint32_t to,
 	}
 }
 
+/* Whether mkfs set a block aside, and nobody has it or a file that should not.
+ * The root directory has the first of its 16 blocks. */
+static bool
+blk_closed(const struct volst *s, uint32_t b)
+{
+	return !bit_get(s->rsv, b) && b + 16U != s->pad &&
+	    (b < s->pad || (b >= s->pad_from && b < s->pad_to));
+}
+
+/* Whether a file has blocks that mkfs set aside on a volume */
+static bool
+file_aside(struct ck *ck, const struct volst *s, uint32_t num)
+{
+	const advfs_run_t *r;
+	bool found = false;
+	advfs_file_t f;
+	uint32_t i, b;
+	int rc;
+
+	rc = advfs_file_open(ck->dom, num, &f);
+	if (rc != ADVFS_E_OK) {
+		ck->nomem |= rc == ADVFS_E_NOMEM;
+		return false;
+	}
+	for (i = 0; i < f.map.nrun && !found; i++) {
+		r = &f.map.run[i];
+		if (r->vd != s->vd || r->blk >= ADVFS_PERM_HOLE_START)
+			continue;
+		for (b = 0; b < r->cnt && r->blk + b < s->pgs && !found; b++)
+			found = blk_closed(s, r->blk + b);
+	}
+	advfs_file_close(&f);
+	return found;
+}
+
+/*
+ * Whether the space that mkfs set aside on a volume still is that.  The module
+ * never allocates it.  But after -y made a lost bitmap new, it was free, and
+ * files can have it, and some images are made with files there.  So if some of
+ * it is free, or more files than one or two damaged ones have it, it is not.
+ */
+static bool
+aside_kept(struct ck *ck, const struct volst *s)
+{
+	uint32_t b, num, n = 0;
+	bool taken = false;
+
+	if (s->sbm == NULL || s->pad_to == 0)
+		return false;
+	for (b = 0; b < s->pad_to && b < s->pgs; b++) {
+		if (!blk_closed(s, b))
+			continue;
+		if (!bit_get(s->sbm, b))
+			return false;
+		taken |= bit_get(s->used, b);
+	}
+	for (num = ADVFS_TAG_ROOT; taken && num < ck->ntags && n < 3U; num++) {
+		if (ck->tag[num].state == T_FILE || ck->tag[num].state == T_DIR)
+			n += file_aside(ck, s, num);
+	}
+	return taken && n < 3U;
+}
+
+/* How a file can have a block that is not its own */
+enum { P_GOOD, P_FREE, P_ASIDE };
+
+static int
+blk_place(const struct volst *s, uint32_t b)
+{
+	if (!bit_get(s->sbm, b))
+		return P_FREE;
+	return s->aside && blk_closed(s, b) ? P_ASIDE : P_GOOD;
+}
+
+/*
+ * Whether a block that blk_leaked() leaves alone had data, and nothing uses it
+ * now.  Files have such a block only after -y made a lost bitmap new, and then
+ * those without a file are free.
+ */
+static bool
+aside_lost(const struct volst *s)
+{
+	bool some = false, all = true;
+	uint32_t b;
+
+	for (b = 0; b < s->pgs && (b < s->pad || b < s->pad_to); b++) {
+		if (!blk_closed(s, b))
+			continue;
+		if (!bit_get(s->sbm, b))
+			all = false;
+		else if (!bit_get(s->used, b))
+			some = true;
+	}
+	return some && !all;
+}
+
+/* Whether something on the domain can be at a wrong place, or lacks a part, and
+ * another block is allocated that nothing uses: that can be the right one */
+static bool
+wrong_and_leaks(struct ck *ck)
+{
+	bool wrong = ck->dir_gaps, leak = false;
+	struct volst *s;
+	uint32_t i, b;
+
+	/* If the first page of the root directory is not one of its own, and
+	 * nothing uses the block where it began, the names can be there */
+	s = vol_st(ck, 1);
+	if (ck->root_dot && s != NULL && s->sbm != NULL && s->pad >= 16U &&
+	    s->pad - 16U < s->pgs && blk_leaked(s, s->pad - 16U))
+		wrong = ck->tag[ADVFS_TAG_ROOT].gap = true;
+	for (i = 0; i < ck->dom->nvol; i++) {
+		s = &ck->vol[i];
+		leak = leak || (s->sbm != NULL && aside_lost(s));
+		for (b = 0; s->sbm != NULL && b < s->pgs && !leak; b++)
+			leak = blk_leaked(s, b);
+	}
+	for (i = 0; i < ck->dom->nvol && leak; i++) {
+		s = &ck->vol[i];
+		s->aside = aside_kept(ck, s);
+		for (b = 0; s->sbm != NULL && b < s->pgs && !wrong; b++)
+			wrong = bit_get(s->used, b) &&
+			    blk_place(s, b) != P_GOOD;
+	}
+	return wrong && leak;
+}
+
+/* The blocks of a file at a run of its map that are marked free, or that no
+ * file can have.  Returns how many of them stay marked free. */
+static uint32_t
+wrong_place(struct ck *ck, uint32_t num, const advfs_run_t *r)
+{
+	static const char *const what[] = {
+		[P_FREE] = "marked free",
+		[P_ASIDE] = "set aside by mkfs",
+	};
+	static const char fmt[] = "tag %u: blocks %u-%u of volume %u, for its "
+	    "page %u, are %s: its data can be in blocks that nothing uses";
+	struct volst *s = vol_st(ck, r->vd);
+	uint32_t b, n, k, nfree = 0;
+	int p;
+
+	if (s == NULL || s->sbm == NULL)
+		return 0;
+	for (b = 0; b < r->cnt && r->blk + b < s->pgs; b += n) {
+		p = blk_place(s, r->blk + b);
+		for (n = 1; n < r->cnt - b && r->blk + b + n < s->pgs &&
+		    blk_place(s, r->blk + b + n) == p; n++)
+			;
+		if (p == P_GOOD)
+			continue;
+		/* If the bitmap can be at a wrong place, check_sbm() decides
+		 * what to do.  What mkfs set aside is not marked free. */
+		if (ck->opt->fix_all && (s->sbm_doubt || p == P_ASIDE)) {
+			fputs("        ", ck->opt->out);
+			fprintf(ck->opt->out, fmt, num, r->blk + b,
+			    r->blk + b + n - 1U, s->vd, r->page + b, what[p]);
+			fputc('\n', ck->opt->out);
+			continue;
+		}
+		if (prob(ck, RISK, fmt, num, r->blk + b, r->blk + b + n - 1U,
+		    s->vd, r->page + b, what[p]))
+			done(ck, advfs_sbm_modify(ck->dom, s->vd, r->blk + b, n,
+			    true), "writing the storage bitmap");
+		else if (p == P_FREE)
+			nfree += n;
+		for (k = 0; k < n; k++)		/* this was reported */
+			bit_set(s->sbm, r->blk + b + k);
+	}
+	return nfree;
+}
+
+/*
+ * If the map of a file leads to blocks that are marked free, or that mkfs set
+ * aside, it can be a wrong place.  The right one then looks like a leak.  The
+ * same is so for a page that a directory lacks: it never has a hole.  Nothing
+ * tells that from a damaged bitmap with a leak, so only -y may free it, and it
+ * has to name the file.  Returns how many blocks were only reported.
+ */
+static uint32_t
+wrong_places(struct ck *ck)
+{
+	static const char fmt[] = "directory %u lacks pages: they can be in "
+	    "blocks that nothing uses";
+	advfs_file_t f;
+	uint32_t num, i, nfree = 0;
+	int rc;
+
+	/* Later nothing tells any more which files these were */
+	ck->each = ck->opt->fix_all;
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+		if (ck->tag[num].state != T_FILE && ck->tag[num].state != T_DIR)
+			continue;
+		if (ck->tag[num].gap && !ck->opt->fix_all) {
+			(void)prob(ck, RISK, fmt, num);
+		} else if (ck->tag[num].gap) {
+			fputs("        ", ck->opt->out);
+			fprintf(ck->opt->out, fmt, num);
+			fputc('\n', ck->opt->out);
+		}
+		rc = advfs_file_open(ck->dom, num, &f);
+		if (rc != ADVFS_E_OK) {
+			if (rc == ADVFS_E_NOMEM)
+				ck->nomem = true;
+			continue;
+		}
+		for (i = 0; i < f.map.nrun; i++) {
+			if (f.map.run[i].blk < ADVFS_PERM_HOLE_START)
+				nfree += wrong_place(ck, num, &f.map.run[i]);
+		}
+		advfs_file_close(&f);
+	}
+	ck->each = false;
+	return nfree;
+}
+
 static void
 check_sbm(struct ck *ck)
 {
 	const bool hold = ck->hold;
-	uint32_t i, b, from;
+	uint32_t i, b, from, nfree = 0;
 	int what, prev;
 
+	if (!ck->incomplete && wrong_and_leaks(ck))
+		nfree = wrong_places(ck);
 	for (i = 0; i < ck->dom->nvol; i++) {
 		struct volst *s = &ck->vol[i];
 
@@ -6599,6 +7137,7 @@ check_sbm(struct ck *ck)
 			prev = what;
 		}
 	}
+	ck->res->nused -= nfree;	/* they only count as used here */
 	ck->hold = hold;
 }
 
@@ -7428,6 +7967,7 @@ round_free(struct ck *ck)
 		free(ck->vol[i].dup);
 		free(ck->vol[i].sbm);
 		free(ck->vol[i].maps);
+		free(ck->vol[i].clash);
 		free(ck->vol[i].own);
 		free(ck->vol[i].twice);
 		free(ck->vol[i].cell);
@@ -7457,10 +7997,11 @@ round_init(struct ck *ck)
 	ck->names_tries = 0;
 	ck->nkinds = 0;
 	ck->incomplete = ck->owners = ck->maps = false;
+	ck->clash = false;
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	memset(ck->stake, 0xff, sizeof(ck->stake));
-	ck->sbm_kept = false;
+	ck->sbm_kept = ck->dir_gaps = ck->root_dot = false;
 	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;

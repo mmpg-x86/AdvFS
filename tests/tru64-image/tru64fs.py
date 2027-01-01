@@ -80,6 +80,21 @@ def client_attr(safety=0, req=0, opt=0):
     return struct.pack('<3Ii4i2i2I3i', safety, req, opt, *([0] * 12))
 
 
+def records(data, kind):
+    """Offset of each mcell of a file with such a record, and of that"""
+    for page in range(2 * PG, len(data), PG):
+        for off in range(page + 16, page + 16 + CELLS * MCELL, MCELL):
+            tag, settag = struct.unpack_from('<I4xI', data, off + 8)
+            o = off + 24
+            while tag != 0 and settag != 0 and o + 4 <= off + MCELL:
+                size, k = struct.unpack_from('<HB', data, o)
+                if k == 0 or size < 4 or o + size > off + MCELL:
+                    break
+                if k == kind:
+                    yield off, o + 4
+                o += (size + 3) & ~3
+
+
 class Volume:
     def __init__(self, dom, idx, path, nblks):
         self.dom = dom
@@ -951,6 +966,7 @@ class FileSet:
         self.next_clone = (0, 0)
         self.fresh = {}
         self.files = {}
+        self.deleted = []	# files that the quotas still count
         self.shared = set()
         self.frag_grps = [[NIL32, NIL32] for _ in range(8)]
         self.frag_version = dom.frag_version
@@ -1558,7 +1574,7 @@ class FileSet:
         size = 48 if large else 32
         for q, of in zip(files, ('uid', 'gid')):
             use = {}
-            for n in self.nodes():
+            for n in (*self.nodes(), *self.deleted):
                 if n not in files:
                     u = use.setdefault(getattr(n, of), [0, 0])
                     u[0] += len(n.bf.map) * PGBLKS + n.frag[1] * 2

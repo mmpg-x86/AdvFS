@@ -1593,10 +1593,15 @@ advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log)
 {
 	advfs_replay_t rr;
 	advfs_jrnl_t j;
-	uint32_t nbad = 0;
+	uint32_t nbad = 0, i;
 	int rc;
 
 	memset(&rr, 0, sizeof(rr));
+	/* Nothing here needs the storage bitmap.  At a wrong place, the blocks
+	 * can be those of a file, which the journal must not change then. */
+	for (i = 0; i < dom->nvol; i++)
+		dom->sbm_kept |= !advfs_vol_sbm_placed(dom,
+		    &dom->vol[i]);
 	/* In memory; without a replay the last changes would be missing */
 	rc = advfs_jrnl_load(dom, &j, false);
 	if (rc == ADVFS_E_OK && !j.clean) {

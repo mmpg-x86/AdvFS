@@ -1328,9 +1328,13 @@ static int advfs_reconfigure(struct fs_context *fc)
 	struct advfs_mount_opts *opts = fc->fs_private;
 	uint32_t i;
 
-	if (advfs_tru64_sb(sb))
-		return fc->sb_flags_mask & SB_RDONLY ?
-		    advfs_tru64_reconfigure(sb, fc->sb_flags & SB_RDONLY) : 0;
+	if (advfs_tru64_sb(sb)) {
+		int err = advfs_tru64_no_quota(sb, fc);
+
+		if (err || !(fc->sb_flags_mask & SB_RDONLY))
+			return err;
+		return advfs_tru64_reconfigure(sb, fc->sb_flags & SB_RDONLY);
+	}
 
 	if (!sb_rdonly(sb) || (fc->sb_flags & SB_RDONLY)) {
 		if (!sb_rdonly(sb) && (fc->sb_flags & SB_RDONLY)) {

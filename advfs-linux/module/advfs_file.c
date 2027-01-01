@@ -115,8 +115,8 @@ static void advfs_readahead(struct readahead_control *rac)
 	    READ_ONCE(ADVFS_SB(rac->mapping->host->i_sb)->max_vd_index) > 1);
 }
 
-/* A swap file is written to its blocks directly. The VFS keeps them from
- * being freed, and advfs_migrate_inode_extents() does not move them. */
+/* A swap file is written to its blocks directly. Whoever frees or moves blocks
+ * looks for S_SWAPFILE with the inode lock, which the caller has. */
 static int advfs_swap_activate(struct swap_info_struct *sis,
     struct file *swap_file, sector_t *span)
 {
@@ -143,6 +143,13 @@ static sector_t advfs_bmap(struct address_space *mapping, sector_t block)
 	return iomap_bmap(mapping, block << shift, ADVFS_IOMAP) >> shift;
 }
 
+static int advfs_error_remove_folio(struct address_space *mapping,
+    struct folio *folio)
+{
+	return advfs_uw_remove_folio(mapping, folio,
+	    &ADVFS_I(mapping->host)->uw);
+}
+
 const struct address_space_operations advfs_aops = {
 	.bmap             = advfs_bmap,
 	.swap_activate    = advfs_swap_activate,
@@ -154,7 +161,7 @@ const struct address_space_operations advfs_aops = {
 	.invalidate_folio = iomap_invalidate_folio,
 	.migrate_folio    = filemap_migrate_folio,
 	.is_partially_uptodate = iomap_is_partially_uptodate,
-	.error_remove_folio = generic_error_remove_folio,
+	.error_remove_folio = advfs_error_remove_folio,
 };
 
 /* ------------------------------------------------------------------ */
@@ -180,6 +187,9 @@ static ssize_t advfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		ssize_t ret = 0;
 		loff_t size;
 
+		if (!iov_iter_count(to))
+			return 0;
+		file_accessed(iocb->ki_filp);
 		/* So that truncate can wait for those that have started
 		 * and none begins while it frees blocks */
 		inode_lock_shared(inode);
@@ -790,6 +800,12 @@ static long advfs_fallocate(struct file *file, int mode, loff_t offset,
 		return -EIO;
 
 	inode_lock(inode);
+
+	/* The VFS has looked without the lock, which swapon has until the file
+	 * is a swap file */
+	err = -ETXTBSY;
+	if (IS_SWAPFILE(inode))
+		goto out;
 
 	/* vfs_fallocate() has checked the range against s_maxbytes, and that
 	 * the flags go together */
