@@ -4909,6 +4909,15 @@ stray_keep(struct ck *ck, struct stray *x, uint32_t *shown)
 	}
 }
 
+/* Whether the names in a file count.  Its first page can be damaged, and
+ * check_dir() still finds those in the others. */
+static bool
+has_names(struct ck *ck, const advfs_file_t *f)
+{
+	return looks_like_dir(ck, f) || (f->has_attr &&
+	    (f->attr.mode & S_IFMT) == S_IFDIR);
+}
+
 static int
 stray_name(const advfs_dirent_t *de, void *arg)
 {
@@ -4966,12 +4975,13 @@ strays_find(struct ck *ck)
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (home_open(ck, num, &f) != ADVFS_E_OK)
 			continue;	/* see find_home_names() */
-		if (looks_like_dir(ck, &f))
+		if (ck->tag[num].state == T_DIR || has_names(ck, &f))
 			(void)advfs_dir_walk(ck->dom, &f, stray_name, ck,
 			    &bad);
 		advfs_file_close(&f);
 	}
-	/* One of them can be a directory, too */
+	/* One of them can be a directory, too.  If its first page is damaged,
+	 * its names count after check_stray_file() has given it a tag. */
 	for (i = 0; i < ck->nstray; i++) {
 		if (!ck->stray[i].first || advfs_file_open_cell(ck->dom,
 		    &ck->stray[i].ref, &f) != ADVFS_E_OK)

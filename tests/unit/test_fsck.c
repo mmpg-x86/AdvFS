@@ -4913,6 +4913,98 @@ test_part_tags(void)
 	}
 }
 
+/*
+ * Of file 3 only the second mcell is left.  Its name is in the second page of a
+ * directory whose first page is damaged.  So the part has to be kept, and the
+ * file 20, which has no name, comes to lost+found all the same.
+ *	1  the tag of the directory is lost, too
+ *	2  and its mcell has the tag of file 20
+ */
+static void
+test_part_dir(uint32_t kind)
+{
+	static const char *const names[] = { "dir" };
+	static const uint32_t tags[] = { 21 };
+	static const char *const inner[] = { "part" };
+	static const uint32_t itags[] = { 3 };
+	const uint32_t blk = BLK + 40U;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t off = 0;
+	int rc;
+
+	printf("== a part of a file with a name in a damaged directory, %u\n",
+	    kind);
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	in_dir = ADVFS_TAG_ROOT;
+	rc = add_file(&dom, 0, 20, S_IFREG | 0600U, 7, "noname\n", true);
+	nlink = 2;
+	rc |= add_file(&dom, 1, 21, S_IFDIR | 0755U, 2U * ADVFS_PGSZ, "",
+	    true);
+	nlink = 1;
+	in_dir = 0;
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= make_dir(&dom, 21, 21);
+	rc |= advfs_dom_copy(&dom, 1, BLK + 21U, BLK + 22U, false);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 22U, 1, true);
+	rc |= advfs_dom_read(&dom, 1, BLK + 22U, page);
+	memset(page, 0, 512);
+	page[5] = 2;			/* one free entry of 512 bytes */
+	rc |= advfs_dom_write(&dom, 1, BLK + 22U, page);
+	rc |= add_names_at(&dom, BLK + 22U, inner, itags, 1);
+	rc |= advfs_dom_read(&dom, 1, BLK + 21U, page);
+	memset(page, 0xa5, 512);
+	rc |= advfs_dom_write(&dom, 1, BLK + 21U, page);
+
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(2);
+	if (kind == 2)
+		pg.bsMCA[1].tag.num = ADVFS_W32(20);
+	memset(&pg.bsMCA[6], 0, sizeof(pg.bsMCA[6]));
+	pg.bsMCA[6].tag.num = ADVFS_W32(3);
+	pg.bsMCA[6].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+	pg.bsMCA[6].linkSegment = ADVFS_W32(1);
+	xx = rec_add(&pg.bsMCA[6], &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+	xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+	xx->xCnt = ADVFS_W16(2);
+	xx->bsXA[0].bfPage = ADVFS_W32(5);
+	xx->bsXA[0].vdBlk = ADVFS_W32(blk);
+	xx->bsXA[1].bfPage = ADVFS_W32(6);
+	xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_sbm_modify(&dom, 1, blk, 1, true);
+	if (kind > 0) {
+		memset(&rec, 0, sizeof(rec));
+		rc |= advfs_tag_write(&dom, 21, &rec);
+	}
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-y d.img") == 4);
+	CHECK(strstr(out, "mcell 2.6 has a part of file 3, which has a name") !=
+	    NULL);
+	CHECK(fsck("-y d.img") == 4);
+	CHECK(strstr(out, "1 errors and 0 leaks are left") != NULL ||
+	    strstr(out, "2 errors and 0 leaks are left") != NULL);
+	CHECK(sh("rm -rf s_d") == 0);
+	CHECK(fsck("-S s_d d.img") == 4);
+	CHECK(sh("cat s_d/lost+found/*20*") == 0);
+	CHECK(strcmp(out, "noname\n") == 0);
+	CHECK(fsck("-y --drop-parts d.img") == 1);
+	CHECK(strstr(out, "Freed 1 blocks") != NULL);
+	CHECK(fsck("--strict d.img") == 0);
+}
+
 /* The name of a file in the root directory has another sequence number */
 static int
 other_seq(advfs_dom_t *dom, uint32_t num)
@@ -5944,6 +6036,9 @@ main(void)
 	test_lost_tags();
 	test_lost_name();
 	test_part_tags();
+	test_part_dir(0);
+	test_part_dir(1);
+	test_part_dir(2);
 	test_named_cells(false);
 	test_named_cells(true);
 	test_own_tag(false);
