@@ -1143,7 +1143,7 @@ The log, the volumes and the filesets:
 | `<n> changes were not finished, and are left out as far as possible. ...` | Note.  Files that were changed last can be missing or incomplete. |
 | `The last write to the log is not complete, and is left out. ...` | Note.  Normal after a crash. |
 | `The last write to the log is not complete: <n> pages at the end of the log are left out. ...` | Note.  Up to 32 pages are normal after a crash.  With more, the last changes can be missing, and [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
-| `<n> pages on the disk already have changes that are left out, so the log was damaged after they were written.  ...` | Note.  [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
+| `<n> pages on the disk already have changes that are left out.  So the log was damaged after they were written, or in rare cases a power cut has left that.  ...` | Note.  [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
 | `<n> pages on the disk look as if they already have changes that are left out.  ...` | Note.  A crash can leave that, and [`-p` writes the log](#what--p-does-not-do-but--y-does). |
 | `It is not known whether pages on the disk already have changes that are left out.  ...` | Note.  [`-p` does not write the log](#what--p-does-not-do-but--y-does). |
 | `The end of the log is left out, ...`, `The log cannot be used: <why>. ...`, `The log has no record, and ...`, `The domain was unmounted, but it is not sure where its log ends. ...` | The log is damaged.  Not all of it, or none of it, was applied. |
@@ -1377,7 +1377,7 @@ its place only after its changes are in the log.  So this can mean that the log
 was damaged after they were written.  But a crash can also leave pages that only
 look so.  The last change can put back what was there before, as when a file is
 made and removed.  If nothing of that was on the disk, a page can look newer.  A
-power cut must not be refused.  So `-p` refuses because of such pages only if
+power cut should not be refused.  So `-p` refuses because of such pages only if
 one of these holds:
 
 - A record that starts behind the first missing page of the log is on the disk
@@ -1385,12 +1385,25 @@ one of these holds:
 - At least 8 complete left-out records are on the disk, and at least four times
   as many as are missing there.
 
-Only records that can be read to their end count.  `-p` then writes nothing.
+For the second rule, the records count like this:
+
+- A record counts only if all of it can be read.
+- It is missing if any of its bytes is not on the disk, unless a later record
+  that can be read explains this.
+- It is on the disk if it is not missing, and on at least one of its pages more
+  than half of the bytes that differ are on the disk and would be lost.
+- Other records count as neither, and so do records that the replay leaves
+  alone.
+
+So even 24 left-out records do not always lead to a refusal.  In a test of a
+reviewer, `-p` still wrote the log in 20 of 24 such runs.
+
+If one of the two rules holds, `-p` writes nothing.
 `-y` writes the log, and these pages go back to older contents.  It says so
 before it writes:
 
 ```
-<n> pages on the disk already have changes that are left out, so the log was damaged after they were written.  With the log they go back to older contents.
+<n> pages on the disk already have changes that are left out.  So the log was damaged after they were written, or in rare cases a power cut has left that.  With the log they go back to older contents.
 ```
 
 In the other cases where pages look newer, `-p` writes the log and exits as
@@ -1413,8 +1426,15 @@ It is not known whether pages on the disk already have changes that are left out
 ```
 
 The program sees all this from the contents of the pages, as metadata pages have
-no log position on disk.  This is a limit that stays.  An ordinary power cut
-must never be refused, so some damage is not refused either:
+no log position on disk.  This is a limit that stays.
+
+In rare cases `-p` refuses an ordinary power cut of Tru64 UNIX that had several
+log pages on their way.  It happens like this: a change is in the log but not
+yet in its place, the next log page is lost, and the page behind it reached the
+disk and holds only records that put those bytes back.  Nothing is written then,
+and `-y` replays the log.
+
+To keep such refusals rare, some damage is not refused either:
 
 - damage in the newest page of the log, if it has few changes,
 - damage when only some of the changed pages were on the disk.
@@ -1462,7 +1482,7 @@ that instead.  With only leaks, a refused safe repair says
 | `Domains with clones are only checked` | Writing them is not built yet. | The same. |
 | `Only Tru64 UNIX can take back the changes that were not finished` | The log has changes that were started and not completed. | Mount the volume on a Tru64 system, which finishes the recovery.  Without one, save the files with `-S`. |
 | `The last changes can be missing, so this needs -y` | More than 32 pages at the end of the log are left out.  Only with `-p`. | Make a copy, then use `-y`.  Or save the files with `-S` first. |
-| `The log is older than the disk, so this needs -y` | The disk has changes that are left out behind the end of the log, and this is [taken for damage](#what--p-does-not-do-but--y-does).  Only with `-p`. | Save the files with `-S` first.  Make a copy, then use `-y`. |
+| `The log seems to be older than the disk, but a power cut can look like this too, so this needs -y to replay the log` | The disk has changes that are left out behind the end of the log, and this is [taken for damage](#what--p-does-not-do-but--y-does).  In rare cases it is a power cut of Tru64 UNIX with several log pages on their way.  Nothing is written.  Only with `-p`. | Save the files with `-S` first.  Make a copy, then use `-y`. |
 | `The log can be older than the disk, so this needs -y` | It is not known whether the disk has such changes.  Only with `-p`. | The same. |
 | `Not everything could be read` | There are read errors.  The exit status is 8. | Copy the device to an image and work on the image. |
 
@@ -1615,7 +1635,7 @@ with the log.  They are not problems:
 | `The domain was not unmounted.  The last changes of <n> pages are taken from the log.` | As above, after a crash.  `<n>` can be 0. |
 | `The last write to the log is not complete, and is left out.  After a crash that is normal.` | The system stopped while it wrote to the log. |
 | `The last write to the log is not complete: <n> pages at the end of the log are left out.  ...` | Note.  The same, but newer pages are there behind one that is missing.  Up to 32 pages it goes on with `After a crash that is normal.`  That is the largest write of the driver of this project.  With more it says that the last changes can be missing: an old page in the middle of the log can be damage, too. |
-| `<n> pages on the disk already have changes that are left out, so the log was damaged after they were written.  With the log they go back to older contents.` | The copy has the older contents of these pages. |
+| `<n> pages on the disk already have changes that are left out.  So the log was damaged after they were written, or in rare cases a power cut has left that.  With the log they go back to older contents.` | The copy has the older contents of these pages. |
 | `<n> pages on the disk look as if they already have changes that are left out.  A crash can leave that.  But if the log was damaged, these pages go back to older contents.` | A crash can leave that.  If the log was damaged, the copy has the older contents of these pages. |
 | `It is not known whether pages on the disk already have changes that are left out.  With the log these would go back to older contents.` | The copy can have older contents of some pages. |
 

@@ -80,10 +80,12 @@ class Volume:
             if i < first:       # it is on the disk
                 v.mm[start + off:start + off + len(data)] = data
         if back:
-            data = bytearray(base[start:start + 7900])
+            # A record has room for 7900 bytes, with the two ids
+            off = max(at + 20 - start - 7900, 0)
+            data = bytearray(base[start + off:start + off + 7900])
             if back != 'all':
-                struct.pack_into('<2I', data, at + 12 - start, 60001, nrec)
-            self.dom.log_done([(SET_ROOT, bmt, page, [(0, bytes(data))])])
+                struct.pack_into('<2I', data, at + 12 - start - off, 60001, nrec)
+            self.dom.log_done([(SET_ROOT, bmt, page, [(off, bytes(data))])])
             self.name += ', and one that puts back %s' % back
         self.dom.write_log(first)
         self.size = len(base)
