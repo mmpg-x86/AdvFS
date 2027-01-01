@@ -108,6 +108,43 @@ the tag directory is missing:
 `the tag directory has <n> tags, but there are <m> files with higher ones`.
 Nothing is repaired and the exit status is 4.  Save the files with `-S`.
 
+### A wrong place or length of the storage bitmap
+
+The place and the length of the storage bitmap follow from the size of the
+volume.  On volume 1 `mkfs_advfs` puts it at 40 percent of the volume, rounded
+up to 16 blocks, but not before block 432.  On all other volumes the kernel
+module puts it at block 33.  It has one page for each 65472 blocks.
+
+If the record of the bitmap says something else, the message is:
+
+```
+volume <v>: the storage bitmap has <n> pages and starts at block <b>, but on a volume of this size it has <m> and starts at block <c>
+```
+
+Nothing is written, not even the journal is replayed, and there is no repair.
+The exit status is 4, with `-n`, `-p` and `-y`.  A file can have a copy of a
+bitmap in its data, so what is at the place proves nothing.  A repair could
+overwrite the blocks of a file.
+
+If the sizes that a volume stores differ, a bitmap that fits any of them is
+accepted.  On volume 1, `fsck_advfs` then takes the size that the record of the
+bitmap fits, if all of this is true:
+
+- a place that is not damaged has this size,
+- no file has a block behind it,
+- there is no bitmap at the place for the size that it would take otherwise.
+
+On volume 1 a bitmap can also be at the place of a smaller size.  An older
+`fsck_advfs` could write a larger size to all places.  This is accepted if the
+length fits the size, the blocks there hold a bitmap, there is none at the
+place for the size, and no file has these blocks.
+
+Save the files [with `-S`](#copying-files-out), which does not need the bitmap.
+It replays the journal in memory, but not its changes to the bitmaps, as the
+blocks there can be those of a file.
+Do not mount such a volume read-write: the kernel would use the wrong blocks as
+the bitmap.
+
 ### A damaged tag and a missing domain root
 
 | Message | What the repair does |
@@ -776,10 +813,11 @@ repairing the sizes of the volumes.`  If a file needs it, as above, `-y` makes
 all other repairs, says `What the volumes say about their sizes was not
 repaired: with the larger one, the next run would free a file.` and exits with
 4.  A further `-y` changes nothing.  The storage bitmap of such a volume is not
-repaired either if it ends behind the smaller size and does not seem to be where
-the volume says: the page there does not have the files of the volume itself as
-in use.  A repair would make a wrong place look right.  The next run would then
-rule out the smaller size, and free the file.  No blocks are allocated on this
+repaired either if it is at its right place but has been erased, and ends
+behind the smaller size: the page there does not have the files of the volume
+itself as in use.  The place can be the one of a wrong size, and a repair would
+make that size look right.  The next run would then rule out the smaller size,
+and free the file.  No blocks are allocated on this
 volume either, so files that share blocks keep doing so.  The message then has a
 second line, `The storage bitmap was not repaired either: it does not seem to be
 where the volume says.`  A volume whose copy of the domain root was
@@ -988,6 +1026,8 @@ records of the journal cannot be cleared`, and the exit status is 8.
 Nothing is written, not even the replayed journal, if:
 
 - the domain cannot be checked,
+- the storage bitmap has
+  [a wrong place or length](#a-wrong-place-or-length-of-the-storage-bitmap),
 - a read failed at any time since the volume was opened, even once,
 - a loop device has taken the image since it was opened,
 - the repairs do not come to an end,
@@ -1124,6 +1164,11 @@ If the check finds errors, `-S` prints their number and exits with 4:
 `fsck_advfs finds <n> errors in the volume.  Files that have no message here
 can have wrong contents too.`  This is for volumes that are not of Tru64 UNIX.
 For those see [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
+
+On a volume whose storage bitmap has
+[a wrong place or length](#a-wrong-place-or-length-of-the-storage-bitmap),
+`-S` reads the wrong blocks as the bitmap.  Messages about the bitmap and about
+blocks without an owner can come from this.
 
 - A journal that needs replay is replayed in memory.
 - If the tag of the root directory is damaged, the root directory is looked
