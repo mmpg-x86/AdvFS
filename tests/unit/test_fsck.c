@@ -2381,6 +2381,7 @@ test_maps(void)
 	CHECK(sh("cp u.img w.img") == 0);
 	CHECK(fsck("-p u.img") == 4);
 	CHECK(sh("cmp u.img w.img") == 0);
+	/* The mcell behind it has no blocks, so nothing leads to the file */
 	CHECK(fsck("-y u.img") == 1);
 	CHECK(fsck("--strict u.img") == 0);
 	CHECK(open_dom(&dom, "u.img") == ADVFS_E_OK);
@@ -3300,6 +3301,114 @@ test_cut_dir(void)
 	CHECK(sh("cmp d.img w.img") == 0);
 	CHECK(fsck("-y w.img") == 1);
 	CHECK(fsck("--strict w.img") == 0);
+}
+
+/*
+ * The record in front of a chain of extents is damaged.  The chain leads to the
+ * pages of the file, so it must not be freed.
+ *	0  its type, and it has no extent itself, as with several volumes
+ *	1  the same, and the storage bitmap seems to be too long
+ *	2  the count of its extents
+ *	3  the same, and it has none
+ *	4  all of it
+ */
+static void
+test_map_head(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "long" };
+	static const uint32_t tags[] = { 10 };
+	advfs_extent_rec_t *xr;
+	advfs_mcell_rec_t hdr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t k;
+	int rc;
+
+	for (k = 0; k < 5; k++) {
+		printf("== a damaged record in front of a good chain, %u\n", k);
+		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
+		    0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
+		    "", true);
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+		rc |= make_long(&dom, 0, 10, pages);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		if (k != 2) {
+			xr->firstXtnt.xCnt = 0;
+			memset(xr->firstXtnt.bsXA, 0,
+			    sizeof(xr->firstXtnt.bsXA));
+			rc |= advfs_sbm_modify(&dom, 1, LONG, 1, false);
+			rc |= advfs_sbm_modify(&dom, 1, LONG + 2U, 1, false);
+		}
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(fsck("-p d.img") <= 1);
+		CHECK(fsck("-S q0 d.img") == 0);
+
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		if (k < 2) {
+			memcpy(&hdr, pg.bsMCA[0].bsMR0, sizeof(hdr));
+			hdr.type = 200;
+			memcpy(pg.bsMCA[0].bsMR0, &hdr, sizeof(hdr));
+		} else if (k < 4) {
+			xr->firstXtnt.xCnt = ADVFS_W16(200);
+		} else {
+			memset(pg.bsMCA[0].bsMR0, 0, sizeof(hdr) + sizeof(*xr));
+		}
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		if (k == 1) {
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &pg);
+			xr = advfs_rec_find(&pg.bsMCA[ADVFS_RSV_SBM],
+			    ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+			CHECK(xr != NULL);
+			if (xr == NULL)
+				return;
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(4850);
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &pg);
+		}
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+
+		rc = fsck("-y d.img");
+		if (k >= 2) {
+			/* Nobody can tell where the file begins, but the chain
+			 * stays */
+			CHECK(rc == 4);
+			CHECK(strstr(out, k == 4 ? "but other mcells have more "
+			    "of its map" : "has 200 extents, but there is only "
+			    "room for 2") != NULL);
+			CHECK(sh("cp d.img again.img") == 0);
+			CHECK(fsck("-y d.img") == 4);
+			CHECK(sh("cmp d.img again.img") == 0);
+			CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+			CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0],
+			    &pg) == ADVFS_E_OK);
+			CHECK(ADVFS_R32(pg.bsMCA[5].tag.num) == 10);
+			advfs_dom_close(&dom);
+			continue;
+		}
+		CHECK(rc == 1);
+		CHECK((strstr(out, "the storage bitmap has 4850 pages, but the "
+		    "volume needs only 1") != NULL) == (k == 1));
+		CHECK(fsck("--strict d.img") == 0);
+		CHECK(fsck("-S q1 d.img") == 0);
+		CHECK(sh("cmp q0/long q1/long") == 0);
+	}
 }
 
 /* A sparse file whose first mcell has lost the way to the others.  Its map
@@ -4905,8 +5014,10 @@ lost_name(const char *what, uint32_t dirtag, enum dirdamage damage)
 	for (cell = 0; cell < 2U; cell++)
 		CHECK(fsck("-p g.img") == 4);
 
-	CHECK(fsck("-y g.img") == 1);
-	CHECK(fsck("--strict g.img") == 0);
+	/* Only the count of the extents is wrong in D_RECORD: that file is not
+	 * freed, and nobody can tell how many it has */
+	CHECK(fsck("-y g.img") == (damage == D_RECORD ? 4 : 1));
+	CHECK(fsck("--strict g.img") == (damage == D_RECORD ? 4 : 0));
 	CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
 	CHECK(advfs_file_open(&dom, 20, &f) == ADVFS_E_OK);
 	CHECK(f.has_attr && f.attr.size == 5 && f.map.nblks == 1);
@@ -5469,6 +5580,7 @@ main(void)
 	test_second_super();
 	test_tags();
 	test_maps();
+	test_map_head();
 	wrong_size();
 	size_rounds(0);
 	size_rounds(1);

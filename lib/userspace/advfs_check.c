@@ -4215,6 +4215,48 @@ type_fits(struct ck *ck, const advfs_file_t *f)
 }
 
 /*
+ * Whether other mcells of this file have more of its map, with blocks.  One that
+ * has none can be left behind.
+ */
+static bool
+map_goes_on(struct ck *ck, uint32_t num, uint32_t seq)
+{
+	const advfs_extent_t *x;
+	advfs_cell_ref_t next;
+	advfs_bmt_page_t pg;
+	uint32_t i, k, n;
+	bool raw;
+
+	for (i = 0; i < ck->nxtra; i++) {
+		if (ck->xtra[i].num != num || ck->xtra[i].seq != seq ||
+		    cell_read(ck, &ck->xtra[i].ref, &pg) != ADVFS_E_OK)
+			continue;
+		n = cell_extents(&pg.bsMCA[ck->xtra[i].ref.cell], &x, &next,
+		    &raw);
+		for (k = 0; k < n; k++) {
+			if (ADVFS_R32(x[k].vdBlk) < ADVFS_PERM_HOLE_START)
+				return true;
+		}
+	}
+	return false;
+}
+
+/* Whether the record with the extent map of a file is there, and only the number
+ * of its extents is impossible.  How many of them count is not known: those that
+ * it had before can still be there. */
+static bool
+map_bad_count(const advfs_file_t *f, uint32_t *n)
+{
+	const advfs_extent_rec_t *xr;
+
+	xr = advfs_rec_find(&f->mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (xr == NULL || ADVFS_R32(xr->blksPerPage) != ADVFS_PGSZ_IN_BLKS)
+		return false;
+	*n = ADVFS_R16(xr->firstXtnt.xCnt);
+	return *n > ADVFS_BMT_XTNTS;
+}
+
+/*
  * A damaged header of the extent map, with a map behind it.  Without it all
  * blocks of the file would be lost.  But if they are those of another file as
  * well, the map is wrong, and that file can be one that nothing leads to by
@@ -4239,7 +4281,10 @@ check_map_rec(struct ck *ck, advfs_file_t *f)
 	if ((map.type == ADVFS_BSR_XTNTS &&
 	    map.bCnt == sizeof(map) + sizeof(xr)) ||
 	    ADVFS_R32(xr.blksPerPage) != ADVFS_PGSZ_IN_BLKS ||
-	    n == 0 || n > ADVFS_BMT_XTNTS)
+	    n > ADVFS_BMT_XTNTS)
+		return false;
+	/* With several volumes the first mcell can be without extents */
+	if (n == 0 && xr.chainMCId.page == 0 && xr.chainMCId.cell == 0)
 		return false;
 	if (!map_owners(ck)) {
 		(void)prob(ck, NOFIX, "tag %u: the record with its extent map "
@@ -4678,6 +4723,13 @@ check_file(struct ck *ck, uint32_t num)
 			(void)prob(ck, NOFIX, "the root directory %s",
 			    f.map.why);
 			ck->res->fatal = true;
+		} else if (map_bad_count(&f, &n)) {
+			(void)prob(ck, NOFIX, "tag %u: the record with its "
+			    "extent map has %u extents, but there is only room "
+			    "for %u", num, n, ADVFS_BMT_XTNTS);
+		} else if (map_goes_on(ck, num, t->seq)) {
+			(void)prob(ck, NOFIX, "tag %u %s, but other mcells "
+			    "have more of its map", num, f.map.why);
 		} else if (prob(ck, RISK, "tag %u %s", num, f.map.why)) {
 			done(ck, tag_free(ck, num), "freeing the tag");
 			if (t->state == T_FREE) {
