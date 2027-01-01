@@ -323,6 +323,41 @@ def cut_clone(c, damage=None, **kw):
     c.dom.finish()
 
 
+def stripe_clone(c, **kw):
+    """The same with files that are striped, and more that can happen: a file
+    that got two times shorter, and new pages in the original where the clone
+    had others, or a hole."""
+    c.domain(**kw).leftovers = True
+    s = FileSet(c.dom, 'orig')
+    small_and_large(s)
+    files = (('/cut', (4, 8)), ('/cut2', (3, 8)), ('/once', (4, 8)),
+             ('/twice', None), ('/twice2', (2, 8)), ('/grown', None),
+             ('/hole', None), ('/stripe-hole', (2, 8)), ('/whole', (2, 8)))
+    for name, stripes in files:
+        holes = [(40, 50)] if 'hole' in name else []
+        n = s.file(name, 64 * PG + 300, holes=holes)
+        n.bf.stripes = stripes
+    cl = s.make_clone('clone')
+    s.lookup('/twice').bf.cut(50)
+    s.lookup('/twice2').bf.cut(50)
+    s.lookup('/whole').bf.write(5, b'changed after the clone ' * 341)
+    # Tru64 compares pages of a stripe with the number of those of the file
+    whole = cl.files[s.lookup('/whole').tag]
+    whole.perm.update(range(whole.max_clone_pgs, whole.max_clone_pgs + 9))
+    whole.npages = whole.max_clone_pgs + 9
+    for name, pages in (('/cut', 32), ('/cut2', 0), ('/once', 63),
+                        ('/twice', 20), ('/twice2', 20), ('/grown', 20),
+                        ('/hole', 32), ('/stripe-hole', 32)):
+        n = s.lookup(name)
+        n.bf.write(1, b'changed after the clone ' * 341)
+        n.bf.cut(pages)
+        if name in ('/grown', '/hole', '/stripe-hole'):
+            n.bf.regrow(pages, b'new in the original ' * 9000)
+        n.size = n.bf.npages * PG
+        s.put_stat(n)
+    c.dom.finish()
+
+
 def dirtylog(c, **kw):
     """The last changes are only in the log; not dismounted."""
     s = FileSet(c.domain(**kw), 'dirty')
@@ -478,6 +513,7 @@ CASES['v3-raised-frags'] = (raised_frags, {'version': 3, 'frag_version': 0})
 LARGE = {'v4-fraglog': (fraglog, {})}
 for v, kw in ('v4-', {}), ('v3-', {'version': 3}):
     LARGE[v + 'cut-clone'] = (cut_clone, kw)
+    LARGE[v + 'stripe-clone'] = (stripe_clone, kw)
     for d in 'id', 'orig', 'list':
         LARGE[v + 'bad-clone-' + d] = (cut_clone, dict(kw, damage=d))
 for v, kw in ('v4-', {}), ('v3-', {'version': 3}):

@@ -53,10 +53,12 @@ $(IMAGES)/done: mktru64.py tru64fs.py
 check: check-copy check-repair check-tools
 
 # What fsck_advfs says, and what it and advfs-migrate copy out
-check-copy: fsck_san migrate_san $(IMAGES)/done
+check-copy: fsck_san migrate_san advfsdb_san $(IMAGES)/done
 	python3 test-check.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
 	TMPDIR="$(SALVAGE_TMPDIR)" python3 test-salvage.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
 	python3 test-migrate.py ./migrate_san $(IMAGES) $(SEED) $(RUNS)
+	PYTHONDONTWRITEBYTECODE=1 python3 test-clone.py ./fsck_san ./migrate_san \
+	    ./advfsdb_san
 
 # What fsck_advfs -p and -y write
 check-repair: fsck_trace $(IMAGES)/done

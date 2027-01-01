@@ -274,9 +274,11 @@ class Mcell:
         return None
 
 
-def xtnts_rec(xa, count=1, chain=(0, 0), extra=0):
-    """bsXtntRT with room for extra more descriptors behind it"""
-    r = struct.pack('<7I', 0, chain[0], chain[1], 0, 0, PGBLKS, 0)
+def xtnts_rec(xa, count=1, chain=(0, 0), extra=0, kind=(0, 0, 0)):
+    """bsXtntRT with room for extra more descriptors behind it.  kind: 2 for a
+    striped file, rsvd1, and the pages in a row on a stripe"""
+    r = struct.pack('<7I', kind[0], chain[0], chain[1], kind[1], 0, PGBLKS,
+                    kind[2])
     r += bytes(8)			# delLink
     r += bytes(20)			# delRst
     if xa is None:			# version 3: not used
@@ -302,7 +304,10 @@ class Bitfile:
         self.clone_id = 0
         self.max_clone_pgs = 0
         self.orig = None
-        self.left = None		# what cut() has taken from it
+        self.left = ()			# what cut() has taken from it
+        self.stripes = None		# their number, and pages in a row
+        self.stripe = None		# the only one of them that this has
+        self.first = 0			# first page that the map is for
         self.safety, self.req = safety, req
         self.prim = vol.alloc_mcell(tag, fset.tag)
         self.init_prim()
@@ -392,9 +397,10 @@ class Bitfile:
             return m[o:o + PG]
         if self.orig and page not in self.perm and \
                 page < self.max_clone_pgs:
-            left = self.orig.left
-            return (left if left and page in left.map else
-                    self.orig).read(page)
+            for left in self.orig.left:
+                if left.first <= page < left.npages:
+                    return left.read(page)
+            return self.orig.read(page)
         return bytes(PG)
 
     # -- clones -------------------------------------------------------
@@ -412,7 +418,8 @@ class Bitfile:
         c.clone_id, c.clone_cnt = cs.clone_id, cs.clone_cnt
         c.max_clone_pgs = self.npages
         c.orig = self
-        c.left = None
+        c.left = ()
+        c.stripes, c.stripe, c.first = self.stripes, None, 0
         c.safety, c.req = self.safety, self.req
         c.prim = self.vol.alloc_mcell(self.tag, cs.tag)
         c.init_prim()
@@ -457,9 +464,20 @@ class Bitfile:
         left.__dict__.update(self.__dict__)
         left.fset = self.fset.clone or self.fset
         left.map = {p: b for p, b in self.map.items() if p >= page}
+        left.first = page
         left.perm = set()
         left.clone_id = 1 if self.fset.clone else 0
         left.clone_cnt = left.max_clone_pgs = 0
+        # A striped file leaves a part for each stripe
+        for left.stripe in range(self.stripes[0]) if self.stripes else (None,):
+            self.cut_part(left)
+        for p in left.map:
+            del self.map[p]
+        self.left += left,
+        self.npages = page
+
+    def cut_part(self, left):
+        """One chain of mcells with what was cut off"""
         left.prim = self.vol.alloc_mcell(self.tag, left.fset.tag)
         left.init_prim()
         # odm_create_xtnt_rec() sets only two fields, the state and cloneId
@@ -477,10 +495,13 @@ class Bitfile:
             at = Mcell(vol, old).find(R_XTNTS)[0]
             struct.pack_into('<I', vol.mm, at + 32, left.prim.mc)
         struct.pack_into('<I', vol.mm, head, left.prim.mc)
-        for p in left.map:
-            del self.map[p]
-        self.left = left
-        self.npages = page
+
+    def regrow(self, page, data):
+        """New pages while what was cut off is still in the list.  The clone
+        does not get the old ones from here."""
+        self.add_stg(page, rup(len(data), PG) // PG)
+        m, o = self.pg(page)
+        m[o:o + len(data)] = data
 
     def fresh(self):
         """Pages that got their storage after the clone was made."""
@@ -496,10 +517,25 @@ class Bitfile:
 
     # -- extent maps on disk -------------------------------------------
 
+    def on_stripe(self, i):
+        """What one stripe has, with the page numbers that it has there"""
+        n, seg = self.stripes
+        part = Bitfile.__new__(Bitfile)
+
+        def places(pages):
+            return {(p // seg // n) * seg + p % seg: p for p in pages
+                    if p // seg % n == i}
+        part.map = {q: self.map[p] for q, p in places(self.map).items()}
+        part.perm = set(places(self.perm))
+        part.npages = max([*part.map, *part.perm], default=-1) + 1
+        part.first = min(places(range(self.first, self.npages)), default=0) \
+            if self.stripe is not None else 0
+        return part
+
     def runs(self):
         """Descriptors: (page, volume or None, block)"""
         out = []
-        p = 0
+        p = self.first
         while p < self.npages:
             if p in self.map:
                 vol, blk = self.map[p]
@@ -524,10 +560,38 @@ class Bitfile:
     def sync(self):
         """Write the extent map; the last thing done with a file."""
         v4 = self.dom.version >= 4
+        if self.stripes:
+            which = range(self.stripes[0]) if self.stripe is None else \
+                (self.stripe,)
+            cells = []
+            for i in which:
+                part = self.on_stripe(i)
+                new, _, _ = self.map_cells(part.runs(), part.npages, False)
+                if cells:
+                    cells[-1].set_next(new[0])
+                cells += new
+            self.put_xtnts(None, 1, cells, (
+                2, self.stripe + 1 if self.stripe is not None else 0,
+                self.stripes[1]))
+            return
+        if not v4 and not self.npages:
+            return
+        cells, first, count = self.map_cells(self.runs(), self.npages, v4)
+        self.put_xtnts(first, count, cells)
+
+    def put_xtnts(self, first, count, cells, kind=(0, 0, 0)):
+        ch = (cells[0].vol.idx, cells[0].mc) if cells else (0, 0)
+        rec = xtnts_rec(first, count, ch, kind=kind)
+        self.prim.vol.mm[self.xt_off:self.xt_off + 76] = rec
+
+    def map_cells(self, runs, npages, v4):
+        """The mcells with these descriptors.  v4: the first one is in the
+        primary mcell."""
         # one sub extent map per mcell
         subs = []
+        first = None
         cur, vol, cap = [], self.vol, 1 if v4 else 30
-        for page, v, blk in self.runs():
+        for page, v, blk in runs:
             if not cur and not v4 and not subs:
                 vol = v or vol
             if len(cur) == cap or (v and v is not vol):
@@ -539,9 +603,7 @@ class Bitfile:
                     cap = 31
                 cur, vol = hole, v or vol
             cur.append((page, blk))
-        subs.append((vol, cur, self.npages))
-        if not v4 and not self.npages:
-            return
+        subs.append((vol, cur, npages))
         cells = []
         for i, (vol, xa, end) in enumerate(subs):
             xa = xa + [(end, TERM)]
@@ -559,9 +621,7 @@ class Bitfile:
             if cells:
                 cells[-1].set_next(c)
             cells.append(c)
-        ch = (cells[0].vol.idx, cells[0].mc) if cells else (0, 0)
-        rec = xtnts_rec(first if v4 else None, len(subs), ch)
-        self.prim.vol.mm[self.xt_off:self.xt_off + 76] = rec
+        return cells, first, len(subs)
 
 
 class TagDir:
