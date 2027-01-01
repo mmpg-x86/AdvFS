@@ -15,6 +15,12 @@ import subprocess
 import sys
 import time
 
+try:
+    import stale
+except ImportError:
+    stale = None
+    print("no stale.py: nobody looks for the old contents of other files", flush=True)
+
 FORMAT, DEV, SECS, SEED = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 V5, M, DBG = FORMAT == "v5", "/mnt/test", "/sys/kernel/debug"
 FAIL_DISK = f"/sys/class/block/{os.path.basename(DEV)}/make-it-fail"
@@ -37,6 +43,7 @@ def put(path, v):
 
 
 stuck = []
+zeroing = [0, 0]        # steps of stale.py, and how many got an error
 
 
 def dump():
@@ -113,8 +120,8 @@ def running():
                           check=False).returncode == 0
 
 
-def stress(where, secs):
-    subprocess.Popen([*FAILING, "/xfstests/ltp/fsstress", "-d", where,
+def stress(where, secs, pre):
+    subprocess.Popen([*pre, "/xfstests/ltp/fsstress", "-d", where,
                       "-p", str(rnd.choice((1, 4, 8))), "-n", "10000000",
                       "-s", str(rnd.randrange(1 << 30))], stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
@@ -137,10 +144,16 @@ def stress(where, secs):
     out("fsstress could not be killed for 300 s with errors, but ended without them")
 
 
+# KINDS in the environment: only these, for a closer look at one
+KINDS = os.environ.get("KINDS", "slab page both disk disk all" + " zeroing" * 2 * bool(stale)).split()
+
+
 def one(n):
-    kind = rnd.choice(("slab", "page", "both", "disk", "disk", "all"))
+    kind = rnd.choice(KINDS)
     if not mount():
         raise Bad("no mount without errors")
+    if stale and n % 3 == 0:
+        stale.junk(M, 400)
     if kind in ("slab", "both", "all"):
         fault("failslab", probability=rnd.choice((1, 1, 3, 10)), task_filter="Y",
               ignore_gfp_wait="N", interval=rnd.choice((1, 10, 100)))
@@ -153,7 +166,29 @@ def one(n):
         put(FAIL_DISK, 1)
         fault("fail_make_request", probability=rnd.choice((1, 1, 5)), task_filter="N",
               interval=rnd.choice((1, 50, 1000)))
-    stress(d, rnd.randrange(5, 40))
+    if kind == "zeroing":       # see "fail" in stale.py
+        put(FAIL_DISK, 1)
+        fault("fail_make_request", probability=rnd.choice((10, 50, 100)), task_filter="Y")
+    pre = FAILING if kind != "zeroing" else ()
+    secs = rnd.randrange(5, 40)
+    ranges = [] if not stale else [subprocess.Popen(
+        [*pre, sys.executable, os.path.abspath(stale.__file__), "work", f"{M}/z{i}",
+         f"/tmp/z{i}", str(secs), *(["fail"] if kind == "zeroing" else [])], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True) for i in range(2)]
+    stress(d, secs, pre)
+    late = time.time() + 120
+    for p in ranges:    # its time is over
+        while p.poll() is None and time.time() < late:
+            time.sleep(0.2)
+        if p.poll() is None:
+            p.kill()    # with errors it can wait for long, and that is looked at elsewhere
+            p.wait()
+        text = p.stdout.read()  # without memory python itself can fail, with nothing in it
+        if p.returncode == 1 and "FAIL" in text:
+            raise Bad("ranges: " + text[:2000])
+        if m := re.search(r"steps, errors: \((\d+), (\d+)\)", text):
+            zeroing[0] += int(m[1])
+            zeroing[1] += int(m[2])
     for _ in range(rnd.randrange(4)):   # the start and the end get errors too
         run("umount", M)
         if not os.path.ismount(M):
@@ -169,6 +204,11 @@ def one(n):
     # The log is replayed, now without errors
     if not mount():
         raise Bad(f"after errors ({kind}) it does not mount")
+    for i in range(2 if stale else 0):
+        try:
+            stale.check(f"{M}/z{i}", f"/tmp/z{i}")
+        except stale.Stale as e:
+            raise Bad(f"after errors ({kind}), ranges {i}: {e}") from None
     s = os.statvfs(M)
     if s.f_bavail < s.f_blocks * 0.4:
         need("find", M, "-mindepth", "1", "-maxdepth", "1", "-name", "r[0-9]*",
@@ -191,6 +231,8 @@ try:
     while time.time() < end:
         if n % 20 == 0:
             mkfs()
+            for i in range(2):
+                open(f"/tmp/z{i}", "w").close()
         k = one(n)
         kinds[k] = kinds.get(k, 0) + 1
         n += 1
@@ -210,4 +252,4 @@ if stuck:
     out(f"FAIL: {' and '.join(sorted(set(stuck)))} did not end while there were errors, "
         f"seed {SEED}, {len(stuck)} times in {n} rounds")
     sys.exit(1)
-out(f"{n} rounds, nothing found:", kinds)
+out(f"{n} rounds, nothing found:", kinds, "steps and errors of stale.py:", zeroing)

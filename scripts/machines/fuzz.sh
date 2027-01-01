@@ -70,7 +70,7 @@ faults() { # format
 	[ "$1" = v4 ] || { mod=v5 tools=v5tools; }
 	p=$(drive "$SERIAL" 3) || { sleep 300; return; }
 	IMG=$(mktemp -d "$CT/state/images.XXXXXX")
-	cp "$HARNESS/tests/machines/faults.py" "$IMG/"
+	cp "$HARNESS"/tests/machines/{faults,stale}.py "$IMG/"
 	echo "FORMAT=$1 WORK=$((MIN * 60)) SEED=$(counter faults-seed)" > "$IMG/settings"
 	export ADVFS_TEST_IMAGES=$IMG QEMU_CPUS=4 QEMU_MEM=4096
 	run "$1-faults" ct $mod $L $tools -j 1 -t $((MIN * 60 + 1800)) -s 4G -d "$p" -- \

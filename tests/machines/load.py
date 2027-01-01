@@ -18,12 +18,17 @@ memory is taken away. Runs in a VM, from tests/vm/machine-load.sh. At the first 
 ends with status 1, and what is needed to look at it is in /out.
 """
 import errno, fcntl, functools, itertools, mmap, os, random, re, shutil, signal, struct, subprocess, sys, time, traceback
+try:
+    import stale
+except ImportError:
+    stale = None
+    print("no stale.py: nobody looks for the old contents of other files", flush=True)
 MODE, FORMAT, SECS, SEED = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 V5 = FORMAT == "v5"
 M, CFG = "/mnt/test", "/sys/kernel/config/nullb"
 LED = sys.argv[6] if MODE == "soak" else "/tmp/ledger"
 FSSTRESS = "/xfstests/ltp/fsstress"
-NVOL, WRITERS = 4, 4
+NVOL, WRITERS, RANGES = 4, 4, 2 if stale else 0
 rnd = random.Random(SEED)
 count = {}
 
@@ -112,6 +117,8 @@ def cache_check():
     if got != old:
         raise Bad(f"the test is wrong: after a cut the disk has {got[:8]}, not the flushed data")
 
+MBPS = 0        # 0: as fast as it can be
+
 def new_disk(i, mib):
     d = f"{CFG}/nullb{i}"
     if os.path.isdir(d):
@@ -119,8 +126,11 @@ def new_disk(i, mib):
         os.rmdir(d)
     os.mkdir(d)
     for k, v in (("size", mib), ("blocksize", 4096), ("memory_backed", 1),
-                 ("cache_size", rnd.choice((8, 32, 128))), ("discard", 1),
-                 ("irqmode", 1), ("submit_queues", 4)):
+                 ("cache_size", rnd.choice((8, 32, 128))), ("discard", int(not MBPS)),
+                 ("irqmode", 1), ("submit_queues", 4),
+                 # A request that is larger than the limit allows in 20 ms waits forever,
+                 # and fstrim makes such ones
+                 ("max_sectors", 512), ("mbps", MBPS)):
         put(f"{d}/{k}", v)
     SIZE[i] = mib
     connect(i)
@@ -422,6 +432,20 @@ def child(f, *a):
 def writer(me, end):
     Writer(me).work(end)
 
+def ranges(i, end):
+    """Zeroes and punches ranges. What was on the disk before must not be seen"""
+    stale.work(f"{M}/z{i}", f"{LED}/z{i}", end - time.time())
+
+def zeroing(secs):
+    """Waits until a range is zeroed that is not on the disk yet. See stale.py"""
+    names = [f"{LED}/z{i}.now" for i in range(RANGES)]
+    late = time.time() + secs
+    while time.time() < late:
+        if any(map(os.path.exists, names)):
+            return True
+        time.sleep(0.0005)
+    return False
+
 def unsynced(n, end):
     """Files that nobody syncs, except the kernel after some time"""
     d = f"{M}/u"
@@ -532,10 +556,20 @@ def kernel_use():
     out("kernel:", ", ".join(use))
 
 def verify():
-    return sum(Writer(i).verify() for i in range(WRITERS))
+    files = sum(Writer(i).verify() for i in range(WRITERS))
+    for i in range(RANGES):
+        try:
+            n = stale.check(f"{M}/z{i}", f"{LED}/z{i}")
+        except stale.Stale as e:
+            raise Bad(f"ranges {i}: {e}")
+        count["files with zeroed ranges"] = count.get("files with zeroed ranges", 0) + n
+    return files
 
 def fresh(n):
+    global MBPS
     LAST.clear()
+    # On a slow disk a cut hits the middle of an operation more often
+    MBPS = rnd.choice((0, 0, 60))
     for i in range(NVOL):
         new_disk(i, 2048 if i == 0 else 1024)
     bs = rnd.choice((4, 4, 16, 64))
@@ -543,7 +577,7 @@ def fresh(n):
     os.makedirs(LED)
     cache_check()
     make(DEV[0], bs)
-    out(f"round {n}: new filesystem" + (f", blocks of {bs} KiB" if V5 else ""))
+    out(f"round {n}: new filesystem" + (f", {MBPS} MB/s" if MBPS else "") + (f", blocks of {bs} KiB" if V5 else ""))
     mount()
 
 def round(n):
@@ -551,6 +585,8 @@ def round(n):
         subprocess.run(["rm", "-rf", f"{M}/s"])
         tally("full")
     os.makedirs(f"{M}/s", exist_ok=True)
+    if stale and used() < 0.5:
+        stale.junk(M, rnd.choice((100, 300)))
     secs = rnd.uniform(3, 45)
     end = time.time() + secs + 1
     began = time.monotonic()
@@ -559,6 +595,7 @@ def round(n):
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               start_new_session=True)
     kids = [child(writer, i, end) for i in range(WRITERS)]
+    kids += [child(ranges, i, end + 2) for i in range(RANGES)]
     kids.append(child(unsynced, n, end))
     kids += [child(f, end, rnd.random()) for f in (freezer, volumes, others)
              if rnd.random() < 0.7]
@@ -569,6 +606,8 @@ def round(n):
             os.killpg(stress.pid, signal.SIGSTOP)
     how = rnd.choice(("power",) * 7 + ("down 0", "down 1", "down 2") + ("umount",) * 2)
     if how == "power":
+        if RANGES and rnd.random() < 0.5:
+            tally("power while a range is zeroed" if zeroing(3) else "power, no range was zeroed")
         fail_all()
     elif how != "umount":
         fd = os.open(M, os.O_RDONLY)
@@ -692,7 +731,8 @@ def soak(dev):
                               start_new_session=True)
     clean = rnd.random() < 0.25
     # Those that are in the way of a clean end stop before it. A reset hits all.
-    kids = [child(writer, i, end if clean else end + 600) for i in range(WRITERS)]
+    kids = [child(f, i, end if clean else end + 600)
+            for f, n in ((writer, WRITERS), (ranges, RANGES)) for i in range(n)]
     kids += [child(f, end - 10, rnd.random()) for f in (freezer, others)
              if rnd.random() < 0.7]
     while time.time() < end:

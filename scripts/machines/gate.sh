@@ -125,7 +125,7 @@ own() {
 
 settings() { # program, line
 	IMG=$(mktemp -d "$CT/state/images.XXXXXX")
-	cp "$HARNESS/tests/machines/$1" "$IMG/"
+	cp "$HARNESS/tests/machines/$1" "$HARNESS/tests/machines/stale.py" "$IMG/"
 	echo "$2" > "$IMG/settings"
 	export ADVFS_TEST_IMAGES=$IMG
 }

@@ -13,7 +13,7 @@ G=mainline-advfs-gcc-long
 load() { # mode, format, seconds of work, ledger
 	[ -z "${IMG:-}" ] || rm -r -f "${IMG:?}"
 	IMG=$(mktemp -d "$CT/state/images.XXXXXX")
-	cp "$HARNESS/tests/machines/load.py" "$IMG/"
+	cp "$HARNESS"/tests/machines/{load,stale}.py "$IMG/"
 	echo "MODE=$1 FORMAT=$2 WORK=$3 SEED=$(counter "$MACHINE-seed")" > "$IMG/settings"
 	[ -z "${4:-}" ] || [ ! -d "$4" ] || cp -r "$4" "$IMG/ledger"
 	export ADVFS_TEST_IMAGES=$IMG
