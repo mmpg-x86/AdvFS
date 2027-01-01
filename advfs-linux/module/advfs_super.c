@@ -1333,7 +1333,8 @@ static int advfs_reconfigure(struct fs_context *fc)
 
 		if (err || !(fc->sb_flags_mask & SB_RDONLY))
 			return err;
-		return advfs_tru64_reconfigure(sb, fc->sb_flags & SB_RDONLY);
+		return advfs_tru64_reconfigure(sb, fc->sb_flags & SB_RDONLY,
+		    opts->tru64_write);
 	}
 
 	if (!sb_rdonly(sb) || (fc->sb_flags & SB_RDONLY)) {

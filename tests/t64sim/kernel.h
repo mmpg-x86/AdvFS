@@ -50,6 +50,8 @@ typedef unsigned int gfp_t;
 #define READ_ONCE(x)		(x)
 #define WRITE_ONCE(x, v)	((x) = (v))
 #define smp_load_acquire(p)	(*(p))
+#define smp_store_release(p, v)	(*(p) = (v))
+#define smp_mb()		((void)0)
 #define xchg(p, v)							\
 	({ __typeof__(*(p)) old_ = *(p); *(p) = (v); old_; })
 #define cmpxchg(p, o, n)						\
@@ -399,6 +401,7 @@ typedef struct {
 struct super_block {
 	const char *s_id;
 	void *s_fs_info;
+	void *s_root;			/* NULL, as during a mount */
 	bool s_rdonly;
 };
 

@@ -932,6 +932,9 @@ static void t64_shutdown(struct super_block *sb)
 	if (!xchg(&T64_SB(sb)->shutdown, true)) {
 		advfs_info(sb, "shut down, unmount it\n");
 		advfs_report_error(sb, -ESHUTDOWN);
+		/* The domain can have got writable since then, see
+		 * t64_jnl_start() */
+		t64_jnl_shutdown(sb);
 	}
 }
 
@@ -977,17 +980,6 @@ long t64_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	return t64_ioctl_goingdown(file_inode(file)->i_sb,
 	    (u32 __user *)arg);
 }
-
-static const struct file_operations t64_file_fops = {
-	.open		= t64_file_open,
-	.llseek		= t64_llseek,
-	.read_iter	= t64_read_iter,
-	.mmap		= generic_file_readonly_mmap,
-	.splice_read	= t64_splice_read,
-	.setlease	= generic_setlease,
-	.unlocked_ioctl	= t64_ioctl,
-	.compat_ioctl	= t64_ioctl,
-};
 
 static const struct inode_operations t64_file_iops = {
 	.getattr	= t64_getattr,
@@ -1180,13 +1172,6 @@ static const struct file_operations t64_dir_fops = {
 	.compat_ioctl	= t64_ioctl,
 };
 
-static const struct inode_operations t64_dir_iops = {
-	.lookup		= t64_lookup,
-	.getattr	= t64_getattr,
-	.setattr	= t64_setattr,
-	.listxattr	= t64_listxattr,
-};
-
 /* ------------------------------------------------------------------ */
 /* Inodes                                                             */
 /* ------------------------------------------------------------------ */
@@ -1222,6 +1207,69 @@ static bool t64_split_frag(const struct t64_inode *ti)
 	return LINUX_VERSION_CODE < KERNEL_VERSION(6, 19, 0) && ti->frag_kb &&
 	    T64_SB(ti->vfs_inode.i_sb)->vol_count > 1 &&
 	    ti->frag % 8 + ti->frag_kb > 8;
+}
+
+/*
+ * How the contents of a file are read and written. That depends on what can
+ * happen to its blocks, which is known when the domain is writable.
+ */
+static int t64_use_blocks(struct inode *inode)
+{
+	const struct address_space_operations *ops = &t64_aops;
+	struct super_block *sb = inode->i_sb;
+	struct t64_inode *ti = T64_I(inode);
+	int err = 0;
+
+	/* Its blocks can be given to another file too */
+	ti->doubtful = smp_load_acquire(&T64_SB(sb)->jnl) &&
+	    !t64_all_used(t64_vol(sb, 1), &ti->file.map);
+	if (ti->doubtful)
+		advfs_warn(sb, "file %lu of %s has blocks that are free in the bitmap, it cannot be changed\n",
+		    (unsigned long)inode->i_ino, ti->set->name);
+	if ((T64_SB(sb)->replayed && (ti->logged || ti->frag_kb)) ||
+	    t64_split_frag(ti))
+		ops = &t64_parts_aops;
+	if (S_ISREG(inode->i_mode) && t64_can_overwrite(ti)) {
+		err = t64_check_data(sb, &ti->file.map);
+		if (!err)
+			ops = &t64_rw_aops;
+	}
+	inode->i_mapping->a_ops = ops;
+	return err;
+}
+
+/*
+ * The domain gets writable, and there are files in memory. They had no blocks
+ * to check then, and what the replay has changed was not on the volume. Nobody
+ * writes yet, but they can be read at the same time.
+ */
+void t64_use_all_blocks(struct super_block *sb)
+{
+	struct inode *inode, *last = NULL;
+
+	spin_lock(&sb->s_inode_list_lock);
+	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
+		if (!igrab(inode))
+			continue;
+		spin_unlock(&sb->s_inode_list_lock);
+		iput(last);
+		last = inode;
+		advfs_wait_new_inode(inode);
+		if (!is_bad_inode(inode)) {
+			filemap_invalidate_lock(inode->i_mapping);
+			if (t64_use_blocks(inode)) {
+				advfs_warn(sb, "file %lu of %s has blocks of other files, it cannot be changed\n",
+				    (unsigned long)inode->i_ino,
+				    T64_I(inode)->set->name);
+				T64_I(inode)->doubtful = true;
+			}
+			filemap_invalidate_unlock(inode->i_mapping);
+		}
+		cond_resched();
+		spin_lock(&sb->s_inode_list_lock);
+	}
+	spin_unlock(&sb->s_inode_list_lock);
+	iput(last);
 }
 
 int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
@@ -1285,30 +1333,18 @@ int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid)
 	inode_set_bytes(inode, ti->file.map.pages * ADVFS_PGSZ +
 	    ti->frag_kb * 1024);
 
-	/* Its blocks can be given to another file too */
-	ti->doubtful = T64_SB(sb)->jnl &&
-	    !t64_all_used(t64_vol(sb, 1), &ti->file.map);
-	if (ti->doubtful)
-		advfs_warn(sb, "file %lu of %s has blocks that are free in the bitmap, it cannot be changed\n",
-		    (unsigned long)inode->i_ino, ti->set->name);
-	err = 0;
-	inode->i_mapping->a_ops = (T64_SB(sb)->replayed &&
-	    (ti->logged || ti->frag_kb)) ||
-	    t64_split_frag(ti) ? &t64_parts_aops : &t64_aops;
+	err = t64_use_blocks(inode);
+	if (err)
+		goto out;
 	switch (inode->i_mode & S_IFMT) {
 	case S_IFREG:
 		inode->i_op = &t64_file_iops;
-		inode->i_fop = T64_SB(sb)->jnl ? &t64_rw_file_fops :
-		    &t64_file_fops;
-		if (T64_SB(sb)->jnl && t64_is_quota(ti))
-			inode->i_fop = &t64_quota_fops;
-		if (!t64_can_overwrite(ti))
-			break;
-		inode->i_mapping->a_ops = &t64_rw_aops;
-		err = t64_check_data(sb, &ti->file.map);
+		/* Also on a read-only mount, as that can get writable */
+		inode->i_fop = t64_is_quota(ti) && !ti->frag_kb ?
+		    &t64_quota_fops : &t64_rw_file_fops;
 		break;
 	case S_IFDIR:
-		inode->i_op = T64_SB(sb)->jnl ? &t64_rw_dir_iops : &t64_dir_iops;
+		inode->i_op = &t64_rw_dir_iops;
 		inode->i_fop = &t64_dir_fops;
 		target = t64_find_in_chain(sb, false, vd, mcid,
 		    T64_BMTR_DIR_INDEX, 0, NULL, mc);
@@ -1511,13 +1547,15 @@ static int t64_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
 	struct super_block *sb = dentry->d_sb;
 	struct t64_sb *ts = T64_SB(sb);
+	/* A remount can set it meanwhile */
+	const bool writes = smp_load_acquire(&ts->jnl);
 	u64 blks = 0, avail;
 	u32 idle, some;
 	u32 vd;
 	int err = 0;
 
 	mutex_lock(&ts->free_lock);
-	if (ts->jnl) {
+	if (writes) {
 		t64_count_idle(t64_vol(sb, 1), &idle, &some);
 		ts->free = (u64)idle * ADVFS_PGSZ;
 	} else if (!ts->free_known) {
@@ -1530,7 +1568,7 @@ static int t64_statfs(struct dentry *dentry, struct kstatfs *buf)
 			err = 0;
 		}
 	}
-	avail = ts->jnl ? some : ts->free / ADVFS_PGSZ;
+	avail = writes ? some : ts->free / ADVFS_PGSZ;
 	mutex_unlock(&ts->free_lock);
 	if (err)
 		return err;
@@ -2025,7 +2063,6 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	const struct advfs_mount_opts *opts = fc->fs_private;
 	struct inode *root = NULL;
-	struct t64_log_end end;
 	struct t64_sb *ts;
 	u32 vd, i;
 	int err;
@@ -2102,15 +2139,16 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (vd <= T64_MAX_VD && ts->norecovery) {
 		advfs_warn(sb, "the log is not replayed, files can be damaged or missing\n");
 	} else if (vd <= T64_MAX_VD || !sb_rdonly(sb)) {
-		err = t64_replay(sb, clean, &end);
+		err = t64_replay(sb, clean, &ts->end);
 		if (err) {
 			advfs_err(sb, "cannot replay the log: %d. Mount with norecovery to read the domain without its last changes.\n",
 			    err);
 			return err;
 		}
-		err = t64_check_newer(sb, &end);
+		err = t64_check_newer(sb, &ts->end);
 		if (err)
 			return err;
+		ts->end_known = true;
 	}
 
 	err = t64_load_sets(sb);
@@ -2119,7 +2157,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* Files in memory know what the replay has changed, so the domain gets
 	 * writable before there are any */
 	if (!sb_rdonly(sb)) {
-		err = t64_start_writing(sb, &end);
+		err = t64_start_writing(sb);
 		if (err)
 			return err;
 	}

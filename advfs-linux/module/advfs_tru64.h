@@ -412,6 +412,9 @@ struct t64_sb {
 	bool replayed;
 	bool shutdown;			/* until the next mount */
 	bool bad_sets;			/* damaged, or being deleted */
+	bool end_known;
+	bool stuck;			/* with jnl, but it cannot be used */
+	struct t64_log_end end;		/* what the replay of the mount found */
 	u32 version;
 	u32 set_count;
 	u32 vol_count;
@@ -503,6 +506,7 @@ struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
     u32 tag, u32 seq);
 int t64_hash_new(struct inode *inode, u32 tag, u32 seq);
 int t64_fill_inode(struct inode *inode, u32 vd, u32 mcid);
+void t64_use_all_blocks(struct super_block *sb);
 int t64_dir_page(struct inode *dir, u32 page, void *buf);
 bool t64_lookup_block(struct t64_inode *ti, u32 page, u32 *vd, u32 *blk,
     u32 *count);
@@ -593,7 +597,7 @@ ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from);
 int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 int t64_sync_fs(struct super_block *sb, int wait);
 int t64_freeze_fs(struct super_block *sb);
-int t64_start_writing(struct super_block *sb, const struct t64_log_end *end);
+int t64_start_writing(struct super_block *sb);
 void t64_stop_writing(struct super_block *sb);
 
 /* advfs_tru64_frag.c */

@@ -1091,6 +1091,10 @@ static const char *t64_why_not(struct super_block *sb,
 		return "it has more than one volume";
 	if (ts->norecovery)
 		return "the log was not replayed";
+	if (!ts->end_known)
+		return "it was never written to, and its log was not read. Mount it again with tru64_write";
+	if (end->newer || end->unsure)
+		return "its log is damaged, see fsck_advfs";
 	if (end->skipped)
 		return "the end of its log is damaged";
 	if (end->incomplete)
@@ -1110,9 +1114,26 @@ static const char *t64_why_not(struct super_block *sb,
 	return NULL;
 }
 
-int t64_start_writing(struct super_block *sb, const struct t64_log_end *end)
+/* Free what is only needed for writing */
+static void t64_forget_space(struct super_block *sb)
 {
-	const char *why = t64_why_not(sb, end);
+	struct t64_sb *ts = T64_SB(sb);
+
+	t64_stop_space(t64_vol(sb, 1));
+	kvfree(ts->rsvd);
+	ts->rsvd = NULL;
+	ts->rsvd_count = 0;
+}
+
+/*
+ * The domain gets writable, for a mount or for a remount. Nothing else writes
+ * until this is over, but after a remount files can be open, and be read.
+ */
+int t64_start_writing(struct super_block *sb)
+{
+	struct t64_sb *ts = T64_SB(sb);
+	const char *why = t64_why_not(sb, &ts->end);
+	const bool rdonly = sb_rdonly(sb);
 	int err;
 
 	if (why) {
@@ -1123,25 +1144,41 @@ int t64_start_writing(struct super_block *sb, const struct t64_log_end *end)
 	err = t64_check_reserved(sb);
 	if (!err)
 		err = t64_start_space(sb);
-	if (err)
-		return err;
-	/* The mount has read some blocks through it */
-	invalidate_bdev(sb->s_bdev);
-	err = t64_set_state(sb, T64_VD_MOUNTED);
-	if (err)
-		return err;
-	err = t64_jnl_start(sb, end);
-	if (err) {
-		advfs_err(sb, "cannot write the log: %d\n", err);
+	if (!err) {
+		/* The mount has read some blocks through it */
+		invalidate_bdev(sb->s_bdev);
+		err = t64_set_state(sb, T64_VD_MOUNTED);
+	}
+	if (!err) {
+		err = t64_jnl_start(sb, &ts->end);
+		if (err)
+			advfs_err(sb, "cannot write the log: %d\n", err);
+	}
+	if (!ts->jnl) {
+		t64_forget_space(sb);
 		return err;
 	}
-	/* All of that is in its place now */
-	T64_SB(sb)->replayed = false;
-	err = t64_start_quota(sb);
+	ts->stuck = true;
 	if (err)
+		return err;
+	/* All of that is in its place now */
+	WRITE_ONCE(ts->replayed, false);
+	err = t64_start_quota(sb);
+	if (err && !sb->s_root) {
 		t64_stop_writing(sb);
-	else
+	} else if (err) {
+		t64_stop_quota(sb);
+		t64_set_state(sb, T64_VD_DISMOUNTED);
+	} else {
+		/* Now it is known which blocks the quota files have */
+		t64_use_all_blocks(sb);
+		ts->stuck = false;
+		/* t64_txn_begin() looks for it */
+		sb->s_flags &= ~SB_RDONLY;
 		t64_finish_deleted(sb);
+		if (rdonly)
+			advfs_info(sb, "WRITABLE now, which is not complete and only for tests\n");
+	}
 	return err;
 }
 
@@ -1158,13 +1195,25 @@ void t64_stop_writing(struct super_block *sb)
 	t64_jnl_stop(sb, write);
 }
 
-int advfs_tru64_reconfigure(struct super_block *sb, bool rdonly)
+/* @may_write: with the option tru64_write */
+int advfs_tru64_reconfigure(struct super_block *sb, bool rdonly,
+    bool may_write)
 {
+	struct t64_sb *ts = T64_SB(sb);
 	int err;
 
 	if (rdonly == sb_rdonly(sb))
 		return 0;
-	if (!T64_SB(sb)->jnl) {
+	if (!rdonly && t64_is_shutdown(sb))
+		return -EIO;
+	if (!rdonly && !ts->jnl) {
+		if (!may_write) {
+			advfs_err(sb, "the option tru64_write is needed to write to the domain\n");
+			return -EROFS;
+		}
+		return t64_start_writing(sb);
+	}
+	if (!rdonly && ts->stuck) {
 		advfs_err(sb, "unmount the domain first and mount it with tru64_write to write to it\n");
 		return -EROFS;
 	}

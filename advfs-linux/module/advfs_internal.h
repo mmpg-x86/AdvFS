@@ -28,6 +28,7 @@
 #include <linux/rbtree.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/quotaops.h>
+#include <linux/writeback.h>
 
 /* ADVFS_KERNEL is set via Kbuild ccflags-y */
 #include "advfs/advfs_compat.h"
@@ -1270,6 +1271,16 @@ static inline bool advfs_inode_is_new(struct inode *inode)
 #endif
 }
 
+/* Until it is filled. That can have failed, then it is a bad one. */
+static inline void advfs_wait_new_inode(struct inode *inode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+	wait_on_new_inode(inode);
+#else
+	wait_on_inode(inode);
+#endif
+}
+
 /* The value of the attribute for an ACL, to be freed with kfree() */
 static inline void *advfs_acl_to_xattr(const struct posix_acl *acl, size_t *size)
 {
@@ -1298,7 +1309,8 @@ int advfs_tru64_no_quota(struct super_block *sb, struct fs_context *fc);
 int advfs_tru64_select(struct fs_context *fc, const char *name);
 bool advfs_tru64_sb(struct super_block *sb);
 void advfs_tru64_kill_sb(struct super_block *sb);
-int advfs_tru64_reconfigure(struct super_block *sb, bool rdonly);
+int advfs_tru64_reconfigure(struct super_block *sb, bool rdonly,
+    bool may_write);
 int advfs_tru64_init(void);
 void advfs_tru64_exit(void);
 

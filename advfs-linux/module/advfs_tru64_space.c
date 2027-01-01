@@ -1620,7 +1620,9 @@ static int t64_check_quota(struct super_block *sb, struct inode *q)
 	const struct t64_inode *ti = T64_I(q);
 	const struct t64_list *l = ti->file.map.stripe;
 
-	if (!S_ISREG(q->i_mode) || !ti->logged || ti->doubtful ||
+	/* On a remount it can have been in memory, without a look at its blocks */
+	if (!S_ISREG(q->i_mode) || !ti->logged ||
+	    !t64_all_used(t64_vol(sb, 1), &ti->file.map) ||
 	    ti->frag_kb || ti->file.map.stripes != 1 || ti->file.map.striped)
 		return -EUCLEAN;
 	/* It gets the size and the blocks together */

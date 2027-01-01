@@ -752,6 +752,8 @@ static bool t64_jnl_alloc(struct t64_jnl *j)
  * between. The record goes to the place of the missing one all the same. The
  * recovery of Tru64 looks for the end with a binary search. It would find that
  * place, and drop all that was written behind it.
+ *
+ * After an error there is no jnl, or on a remount one that cannot write.
  */
 int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end)
 {
@@ -806,10 +808,16 @@ int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end)
 		if (err)
 			goto fail;
 	}
-	ts->jnl = j;
+	/* With what t64_start_space() has read. Then the look for a shutdown,
+	 * as t64_shutdown() does it the other way round. */
+	smp_store_release(&ts->jnl, j);
+	smp_mb();
+	if (t64_is_shutdown(sb))
+		t64_jnl_shutdown(sb);
 	err = t64_jnl_clean(sb);
-	if (!err)
-		return 0;
+	/* Files that are open can use it already, so then it stays */
+	if (!err || sb->s_root)
+		return err;
 	ts->jnl = NULL;
 fail:
 	t64_jnl_free(j);

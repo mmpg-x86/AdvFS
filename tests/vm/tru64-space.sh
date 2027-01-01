@@ -2697,7 +2697,11 @@ def set_back(rnd, name, old, opts, seconds=100):
                     continue
                 if 'mount with norecovery' not in run('dmesg').stdout:
                     fail(each + ': no message on a read-only mount')
+                if not run('mount', '-o', 'remount,rw,' + opts, M).returncode:
+                    fail(each + ': a remount for writing worked')
                 run('umount', M)
+                if get(len(old)) != torn:
+                    fail(each + ': refused on a remount, but written')
                 continue
             mounted += 1
             now = all_files()

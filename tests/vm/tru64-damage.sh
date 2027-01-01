@@ -150,8 +150,18 @@ def main():
             for name in rnd.sample(sorted(names), min(2, len(names))) + [None]:
                 opt = ("norecovery" if rnd.random() < 0.3 else "ro") + volumes
                 opt += ",fileset=" + name if name else ""
-                writable = rnd.random() < 0.3 and quiet("mount", "-w", "-t", "advfs", "-o",
-                    "tru64_write" + (",fileset=" + name if name else ""), DISK, MNT)
+                which = ",fileset=" + name if name else ""
+                how = rnd.random()
+                writable = how < 0.3 and quiet("mount", "-w", "-t", "advfs", "-o",
+                    "tru64_write" + which, DISK, MNT)
+                # Or read-only first, and writable with files in memory
+                if 0.3 <= how < 0.45 and quiet("mount", "-r", "-t", "advfs", "-o", "ro" + which, DISK, MNT):
+                    read_all()
+                    writable = quiet("mount", "-o", "remount,rw,tru64_write", MNT)
+                    if not writable:
+                        read_all()
+                        if not quiet("umount", MNT):
+                            sys.exit("cannot unmount")
                 if writable:
                     written += 1
                     read_all()
