@@ -183,6 +183,11 @@ struct ck {
 	bool		 waits;		/* hold is only for now */
 	bool		 hold;		/* only report */
 	bool		 each;		/* print all messages of a kind */
+	uint32_t	 moved;		/* a file that got its tag back from
+					 * other mcells in any round, or 0 */
+	bool		 was_free;	/* a block of a file was marked free in
+					 * a round that did not know all owners
+					 */
 	bool		 dir_gaps;	/* a directory lacks pages */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
@@ -5504,6 +5509,8 @@ file_adopt(struct ck *ck, const struct stray *x)
 	if (old_tag(ck, &old)) {
 		num = old.num;
 		seq = (uint16_t)old.seq;
+		if (num != x->num)
+			ck->moved = num;
 	} else {
 		num = tag_new(ck, &seq);
 	}
@@ -7050,7 +7057,8 @@ blk_place(const struct volst *s, uint32_t b)
 static bool
 wrong_and_leaks(struct ck *ck)
 {
-	bool wrong = ck->dir_gaps, leak = false;
+	bool wrong = ck->dir_gaps || (ck->moved != 0 && ck->was_free);
+	bool leak = false;
 	struct volst *s;
 	uint32_t i, b;
 
@@ -7161,12 +7169,17 @@ wrong_places(struct ck *ck)
 static void
 check_sbm(struct ck *ck)
 {
-	const bool hold = ck->hold;
+	bool hold = ck->hold, undo = false;
 	uint32_t i, b, from, nfree = 0;
 	int what, prev;
 
-	if (!ck->incomplete && wrong_and_leaks(ck))
+	if (!ck->incomplete && wrong_and_leaks(ck)) {
+		/* More than one mistake is there, and the one that is repaired
+		 * stopped fsck from freeing what can be the data of a file */
+		undo = ck->opt->fix_all && ck->moved != 0;
+		ck->hold = hold = hold || undo;
 		nfree = wrong_places(ck);
+	}
 	for (i = 0; i < ck->dom->nvol; i++) {
 		struct volst *s = &ck->vol[i];
 
@@ -7190,7 +7203,9 @@ check_sbm(struct ck *ck)
 					ck->res->nused++;
 				if (used && !alloc)
 					what = 1;
-				else if (!ck->incomplete && blk_leaked(s, b))
+				ck->was_free |= ck->incomplete && what == 1;
+				if (what == 0 && !ck->incomplete &&
+				    blk_leaked(s, b))
 					what = 2;
 			}
 			if (what == prev)
@@ -7203,6 +7218,12 @@ check_sbm(struct ck *ck)
 	}
 	ck->res->nused -= nfree;	/* they only count as used here */
 	ck->hold = hold;
+	if (undo) {
+		fprintf(ck->opt->out, "File %u got its tag back, but a file "
+		    "can have wrong blocks, and what nothing uses can be the "
+		    "right ones.  So all of this is undone.\n", ck->moved);
+		ck->res->fatal = true;
+	}
 }
 
 /* ------------------------------------------------------------------ */
