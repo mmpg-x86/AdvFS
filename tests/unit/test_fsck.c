@@ -3017,6 +3017,9 @@ test_other_map(void)
  *	7  the file with the tag cannot be read, so nothing tells what it has
  *	8  like 2, but for all mcells behind it.  The map is not cut in front of
  *	   them
+ *	9  like 0, and there are blocks that nobody has.  They can be pages of a
+ *	   file, so its map is not repaired, and they are not freed
+ *	10 the same, but a reference leads to an mcell of the other file
  */
 static void
 test_wrong_owner(void)
@@ -3033,10 +3036,10 @@ test_wrong_owner(void)
 	bool good, more;
 	int rc;
 
-	for (k = 0; k < 9; k++) {
+	for (k = 0; k < 11; k++) {
 		printf("== an mcell of a map has another tag, %u\n", k);
-		good = k < 2 || k == 5;
-		more = k == 1 || k == 2 || k == 6 || k == 8;
+		good = k < 2 || k == 5 || k > 8;
+		more = k == 1 || k == 2 || k == 6 || k == 8 || k == 10;
 		CHECK(sh("cp clean.img d.img") == 0);
 		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
 		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
@@ -3098,13 +3101,29 @@ test_wrong_owner(void)
 				return;
 			xx->xCnt = ADVFS_W16(2);
 			xx->bsXA[0].vdBlk = ADVFS_W32(BLK + 11U + 1U);
-			xx->bsXA[1].bfPage = ADVFS_W32(50);
+			if (k == 10)	/* it could have a page of the gap */
+				xx->bsXA[0].bfPage = ADVFS_W32(16);
+			xx->bsXA[1].bfPage = ADVFS_W32(k == 10 ? 17U : 50U);
 			xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
 			rc |= advfs_sbm_modify(&dom, 1, BLK + 12U, 1, true);
 		}
+		if (k == 10) {
+			/* Its mcell is no free one any more */
+			CHECK(advfs_dom_commit(&dom) == ADVFS_E_OK);
+			advfs_dom_close(&dom);
+			CHECK(fsck("-p d.img") == 1);
+			CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		}
 		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
-		pg.bsMCA[7].tag.num = ADVFS_W32(k == 5 ? 99U : 11U);
+		if (k == 10) {
+			pg.bsMCA[6].nextMCId.page = 4;
+			pg.bsMCA[6].nextMCId.cell = 9;
+		} else {
+			pg.bsMCA[7].tag.num = ADVFS_W32(k == 5 ? 99U : 11U);
+		}
+		if (k > 8)
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 14U, 1, true);
 		if (k == 2 || k == 6 || k == 8)
 			pg.bsMCA[9].tag.num = ADVFS_W32(11);
 		for (i = 7; k == 8 && i < ADVFS_BSPG_CELLS; i++) {
@@ -3117,6 +3136,24 @@ test_wrong_owner(void)
 
 		CHECK(sh("cp d.img w.img") == 0);
 		CHECK(fsck("-p w.img") == 4 && sh("cmp d.img w.img") == 0);
+		for (i = 0; k > 8 && i < 2; i++) {
+			CHECK(fsck("-y w.img") == 4);
+			CHECK(strstr(out, "all of this is undone") != NULL);
+			CHECK(strstr(out, "The extent map of file 10 is "
+			    "damaged.") != NULL);
+			CHECK(strstr(out, "Freed") == NULL);
+			CHECK(sh("cmp d.img w.img") == 0);
+		}
+		if (k > 8) {
+			CHECK(fsck("-y --drop-parts w.img") == 1);
+			CHECK(strstr(out, "freed can have been these pages") !=
+			    NULL);
+			CHECK(fsck("--strict w.img") == 0);
+			CHECK(fsck("-S q1 w.img") == 0);
+			CHECK(sh("cmp $(find q0 -name long) "
+			    "$(find q1 -name long)") == 0);
+			continue;
+		}
 		rc = fsck("-y w.img");
 		CHECK(good ? rc == 1 : rc == 1 || rc == 4);
 		CHECK((strstr(out, "which can need it") != NULL) ==
@@ -3229,6 +3266,51 @@ test_map_size(void)
 		if (k == 1)
 			CHECK(sh("cat sh/long/in | tr -d '\\0'") == 0 &&
 			    strcmp(out, "two\n") == 0);
+	}
+}
+
+/*
+ * Two references between the mcells of a map are wrong.  The repair that fits
+ * best leaves pages over, so it is undone.  The storage bitmap has to stay then:
+ * with the blocks of the damaged map marked as used, the next -y took that map
+ * for the right one, and freed a page of the file.
+ */
+static void
+test_two_refs(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "long" };
+	static const uint32_t tags[] = { 10 };
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t i;
+	int rc;
+
+	printf("== two wrong references in a map\n");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+	rc |= make_long(&dom, 0, 10, pages);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-p d.img") <= 1);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+	pg.bsMCA[4].nextMCId.cell = 7;
+	pg.bsMCA[7].nextMCId.cell = 5;
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(sh("cp d.img w.img") == 0);
+	for (i = 0; i < 2; i++) {
+		CHECK(fsck("-y w.img") == 4);
+		CHECK(strstr(out, "all of this is undone") != NULL);
+		CHECK(strstr(out, "are in use, but marked free\n") != NULL);
+		CHECK(strstr(out, "Freed") == NULL);
+		CHECK(sh("cmp d.img w.img") == 0);
 	}
 }
 
@@ -3386,6 +3468,179 @@ test_cut_crowded(void)
 	CHECK(strstr(out, "there is no space for a copy") != NULL);
 	CHECK(strstr(out, "something else needs a repair") == NULL);
 	CHECK(sh("cmp d.img good.img") == 0);
+}
+
+/*
+ * All extents of a directory are in its second mcell, and the reference to that
+ * is lost.  If there is a block without a file (k 1), no extent map is repaired,
+ * and then the size of the directory must stay as well: with the size 0 the
+ * mcell would seem to be left over, and all in the directory would be lost.
+ */
+static void
+test_dir_next(void)
+{
+	static const char *const names[] = { "sub" };
+	static const char *const in[] = { "in" };
+	static const uint32_t tags[] = { 11 }, in_tags[] = { 12 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_xtra_xt_t *xx;
+	advfs_mcell_t *mc;
+	uint32_t k, off;
+	advfs_dom_t dom;
+	int rc;
+
+	for (k = 0; k < 2; k++) {
+		printf("== a directory without its second mcell, %u\n", k);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		nlink = 2;
+		in_dir = ADVFS_TAG_ROOT;
+		rc = add_file(&dom, 1, 11, S_IFDIR | 0755U, ADVFS_PGSZ, "",
+		    true);
+		nlink = 1;
+		in_dir = 0;
+		rc |= add_file(&dom, 2, 12, S_IFREG | 0644U, 5, "two\n", true);
+		rc |= make_dir(&dom, 11, 11);
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= add_names_at(&dom, BLK + 11U, in, in_tags, 1);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.mcellCnt = ADVFS_W16(2);
+		xr->firstXtnt.xCnt = 0;
+		memset(xr->firstXtnt.bsXA, 0, sizeof(xr->firstXtnt.bsXA));
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		mc = &pg.bsMCA[4];
+		memset(mc, 0, sizeof(*mc));
+		mc->tag.num = ADVFS_W32(11);
+		mc->tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+		mc->linkSegment = ADVFS_W16(1);
+		off = 0;
+		xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+		xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+		xx->xCnt = ADVFS_W16(2);
+		xx->bsXA[0].vdBlk = ADVFS_W32(BLK + 11U);
+		xx->bsXA[1].bfPage = ADVFS_W32(1);
+		xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		if (k == 1)
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 30U, 1, true);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		rc = fsck("-y d.img");
+		CHECK(rc == (k == 0 ? 1 : 4));
+		CHECK(strstr(out, "size is") == NULL);
+		CHECK((strstr(out, "all of this is undone") != NULL) ==
+		    (k == 1));
+		CHECK(fsck("-y d.img") == (k == 0 ? 0 : 4));
+		if (k == 1)
+			CHECK(fsck("-y --drop-parts d.img") == 1);
+		CHECK(fsck("--strict d.img") == 0);
+		CHECK(sh("rm -rf sh && mkdir sh") == 0);
+		CHECK(fsck("-S sh d.img") == 0);
+		CHECK(sh("cat sh/sub/in | tr -d '\\0'") == 0 &&
+		    strcmp(out, "two\n") == 0);
+	}
+}
+
+/*
+ * The map of a directory leaves one of its mcells out, and all extents of a file
+ * are in an mcell that its map lacks.  A block without a file undoes the repairs
+ * of both.  The directory must not lose the pages and names of the mcell then.
+ * In front of these pages it has others that are not its own, or with hole none.
+ */
+static void
+test_dir_skips(bool hole)
+{
+	static const char *const names[] = { "sub", "file" };
+	static const char *const dots[] = { ".", "..", "in" };
+	static const uint32_t tags[] = { 11, 10 };
+	static const uint32_t dtags[] = { 11, ADVFS_TAG_ROOT, 12 };
+	static const uint32_t pages[2] = { 3, 3 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_xtra_xt_t *xx;
+	advfs_mcell_t *mc;
+	uint32_t i, off = 0;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== a directory whose map leaves an mcell out%s\n",
+	    hole ? ", with a hole" : "");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 5, "one\n", true);
+	nlink = 2;
+	in_dir = ADVFS_TAG_ROOT;
+	rc |= add_file(&dom, 1, 11, S_IFDIR | 0755U, 40 * ADVFS_PGSZ, "", true);
+	nlink = 1;
+	in_dir = 0;
+	rc |= add_file(&dom, 2, 12, S_IFREG | 0644U, 5, "two\n", true);
+	rc |= add_names(&dom, names, tags, 2);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 11U, 1, false);
+	rc |= make_long(&dom, 1, 11, pages);
+	rc |= long_dir(&dom);
+	rc |= add_names_at(&dom, LONG, dots, dtags, 2);
+	/* Page 13 is in the third mcell */
+	rc |= add_names_at(&dom, LONG + 26U, &dots[2], &dtags[2], 1);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL) {
+		advfs_dom_close(&dom);
+		return;
+	}
+	xr->firstXtnt.mcellCnt = ADVFS_W16(2);
+	xr->firstXtnt.xCnt = 0;
+	memset(xr->firstXtnt.bsXA, 0, sizeof(xr->firstXtnt.bsXA));
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+	mc = &pg.bsMCA[14];
+	memset(mc, 0, sizeof(*mc));
+	mc->tag.num = ADVFS_W32(10);
+	mc->tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 1U);
+	mc->linkSegment = ADVFS_W16(1);
+	xx = rec_add(mc, &off, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx));
+	xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+	xx->xCnt = ADVFS_W16(2);
+	xx->bsXA[0].vdBlk = ADVFS_W32(BLK + 10U);
+	xx->bsXA[1].bfPage = ADVFS_W32(1);
+	xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	pg.bsMCA[5].nextMCId.cell = 7;
+	xx = advfs_rec_find(&pg.bsMCA[5], ADVFS_BSR_XTRA_XTNTS, sizeof(*xx),
+	    NULL);
+	CHECK(xx != NULL);
+	if (hole && xx != NULL) {
+		xx->bsXA[4].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+		rc |= advfs_sbm_modify(&dom, 1, LONG + 22U, 1, false);
+	}
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 30U, 1, true);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(sh("cp d.img w.img") == 0);
+	for (i = 0; i < 2; i++) {
+		CHECK(fsck("-y w.img") == 4);
+		CHECK(strstr(out, "all of this is undone") != NULL);
+		CHECK(strstr(out, hole ? "directory 11 has 1 holes\n" :
+		    "the trailer of page 12 is damaged\n") != NULL);
+		CHECK(strstr(out, "Freed") == NULL);
+		CHECK(sh("cmp d.img w.img") == 0);
+	}
+	CHECK(fsck("-y --drop-parts w.img") == 1);
+	CHECK(fsck("--strict w.img") == 0);
+	CHECK(sh("rm -rf sh && mkdir sh") == 0);
+	CHECK(fsck("-S sh w.img") == 0);
+	CHECK(sh("cat sh/file sh/sub/in | tr -d '\\0'") == 0 &&
+	    strcmp(out, "one\ntwo\n") == 0);
 }
 
 /*
@@ -5430,8 +5685,8 @@ test_named_cells(bool deleted)
  * A file with further mcells, and one of them has the tag of another file:
  *	0  the first one, which has no extents, as with several volumes, and its
  *	   own tag was cleared.  The other mcells tell which one that was.
- *	1  the last one, with the tag of a file that has only a name.  Then
- *	   the pages can be of both files.
+ *	1  the last one, with the tag of a file that has only a name.  No file
+ *	   with that needs it, so it stays in the map.
  *	2  as 0, and the second one has the wrong tag, too.
  *	3  as 2, and both leave out the volume of the next one.
  *	4  as 0, but no file has the wrong tag.
@@ -5634,9 +5889,10 @@ test_part_tags(void)
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
 		if (k == 1) {
-			CHECK(fsck("-y d.img") == 4);
-			CHECK(strstr(out, ", or they are of file 10, whose map "
-			    "went on there\n") != NULL);
+			CHECK(fsck("-y d.img") == 1);
+			CHECK(strstr(out, "has the tag 13, but no file with "
+			    "that needs it") != NULL);
+			CHECK(fsck("--strict d.img") == 0);
 			continue;
 		}
 		if (k == 11 || k == 12 || k == 14) {
@@ -6869,8 +7125,12 @@ main(void)
 	test_other_map();
 	test_wrong_owner();
 	test_map_size();
+	test_two_refs();
 	test_cut_lost();
 	test_cut_crowded();
+	test_dir_next();
+	test_dir_skips(false);
+	test_dir_skips(true);
 	test_cut_dir();
 
 	printf("== a volume of version 5\n");

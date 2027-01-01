@@ -478,6 +478,13 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict, bool drop)
 		    "which, so nothing is freed that could belong to a file.  "
 		    "Delete no file yet: \"An mcell that fits nowhere\" in "
 		    "fsck_advfs.md tells how to go on.\n", r.nowhere);
+	if (mode == M_ALL && r.guess != 0)
+		printf("The extent map of file %u is damaged.  With the repair "
+		    "that fits best, pages of a file can still be missing, "
+		    "so no extent map is repaired, and nothing is freed that "
+		    "could be these pages.  \"A broken chain of extent "
+		    "mcells\" in fsck_advfs.md tells how to save the files "
+		    "and how to go on.\n", r.guess);
 	if (r.nstart == 1)
 		printf("File %u has a name, but its start is lost.", r.part);
 	else if (r.nstart > 1)

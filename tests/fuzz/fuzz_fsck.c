@@ -738,6 +738,7 @@ main(int argc, char *argv[])
 {
 	uint32_t seed, i, runs, fatal = 0, left = 0, good = 0, bad = 0, r2 = 0;
 	uint32_t lost, less = 0, gone = 0, ngone = 0, n, tag, parts = 0;
+	uint32_t held = 0;
 	int rc;
 	bool refs;
 	enum jstate st;
@@ -843,6 +844,8 @@ main(int argc, char *argv[])
 			bad++;
 		} else if (a.nleft > 0 && a.nleft == a.nparts) {
 			parts++;
+		} else if (a.nleft > 0 && a.guess != 0) {
+			held++;
 		} else if (a.nleft > 0) {
 			left++;
 		} else {
@@ -857,6 +860,8 @@ main(int argc, char *argv[])
 	    left, fatal, bad);
 	printf("%u runs left only parts of files that have a name, but no "
 	    "start\n", parts);
+	printf("%u runs did not repair an extent map, as pages would be "
+	    "missing\n", held);
 	printf("%u files with undamaged mcells were lost by all repairs\n",
 	    gone);
 	printf("%u files had a damaged extent map that makes sense, and lost "
@@ -864,14 +869,15 @@ main(int argc, char *argv[])
 	advfs_dom_close(&dom);
 	free(meta);
 	free(files);
-	if (good + left + parts == 0)
+	if (good + left + parts + held == 0)
 		printf("No run was checked again.\n");
 	/* In a domain of two volumes, the first mcell of a file is often in
 	 * another page than the others */
 	if (limit("have errors left", left, runs, 10) |
 	    limit("left only parts of files", parts, runs, argc > 4 ? 25 : 8) |
+	    limit("did not repair an extent map", held, runs, 8) |
 	    limit("are beyond repair", fatal, runs, 8) |
 	    limit("lost undamaged files", ngone, runs, 1))
 		bad++;
-	return bad > 0 || good + left + parts == 0;
+	return bad > 0 || good + left + parts + held == 0;
 }

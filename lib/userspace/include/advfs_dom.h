@@ -255,6 +255,10 @@ void advfs_dom_discard(advfs_dom_t *dom);
 void advfs_dom_save(advfs_dom_t *dom);
 void advfs_dom_keep(advfs_dom_t *dom);
 void advfs_dom_undo(advfs_dom_t *dom);
+/* A copy of all changes in memory.  To go back to it frees it. */
+int  advfs_dom_mark(const advfs_dom_t *dom, struct advfs_undo **list);
+int  advfs_dom_rewind(advfs_dom_t *dom, struct advfs_undo **list);
+void advfs_dom_unmark(struct advfs_undo **list);
 
 /* A page of a reserved bitfile */
 int  advfs_rsv_read(advfs_dom_t *dom, uint32_t vd, enum advfs_rsv file,

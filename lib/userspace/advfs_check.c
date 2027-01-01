@@ -216,6 +216,15 @@ struct ck {
 	uint8_t		*freed;
 	uint32_t	 nfreed;	/* tags that the map has room for */
 	bool		 forgot;	/* it was cleared, for the last round */
+	uint32_t	 guess;		/* a file whose map goes on in more
+					 * mcells after a repair, in any round,
+					 * or 0 */
+	bool		 careful;	/* that left pages over: repair no
+					 * extent map */
+	uint32_t	 nloose;	/* mcells and runs of blocks that were
+					 * freed in any round, and maps that
+					 * were cut in front of the end of the
+					 * file */
 	uint32_t	 nbehind;	/* files behind the end of the tag
 					 * directory, */
 	uint32_t	 behind;	/* and the tag of one */
@@ -3377,6 +3386,14 @@ chain_gap(struct ck *ck, const advfs_file_t *f, const advfs_cell_ref_t *at,
 	return !*other;
 }
 
+/* Of a mistake in an extent map.  When nothing tells which mcell is of which
+ * file, all of them stay.  Otherwise the next run would find other ones. */
+static enum sev
+map_sev(const struct ck *ck)
+{
+	return ck->careful ? NOFIX : RISK;
+}
+
 /* Give the mcell at c this tag */
 static int
 cell_retag(struct ck *ck, const advfs_cell_ref_t *c, uint32_t num, uint32_t seq)
@@ -3469,8 +3486,8 @@ chain_retag(struct ck *ck, advfs_file_t *f, uint32_t seq, bool *doubt)
 		sure = false;
 	}
 	advfs_file_close(&g);
-	if (!sure || !prob(ck, RISK, "tag %u: mcell %u.%u on volume %u of its "
-	    "extent map has the tag %u, but no file with that needs it",
+	if (!sure || !prob(ck, map_sev(ck), "tag %u: mcell %u.%u on volume %u "
+	    "of its extent map has the tag %u, but no file with that needs it",
 	    f->tag.num, to.page, to.cell, to.vd, num))
 		return false;
 	rc = cell_retag(ck, &to, f->tag.num, seq);
@@ -3479,6 +3496,7 @@ chain_retag(struct ck *ck, advfs_file_t *f, uint32_t seq, bool *doubt)
 	done(ck, rc, "writing the mcell");
 	if (rc != ADVFS_E_OK)
 		return false;
+	ck->guess = f->tag.num;
 	advfs_file_close(f);
 	*f = g;
 	return true;
@@ -3571,9 +3589,9 @@ again:
 		    x->ref.page, x->ref.cell, x->ref.vd, x->page);
 		return false;
 	}
-	if (!prob(ck, RISK, "tag %u: its extent map ends at page %u, but there "
-	    "are mcells with %s up to page %u", f->tag.num, f->map.npages,
-	    good ? "the rest," : "more,", pages))
+	if (!prob(ck, map_sev(ck), "tag %u: its extent map ends at page %u, "
+	    "but there are mcells with %s up to page %u", f->tag.num,
+	    f->map.npages, good ? "the rest," : "more,", pages))
 		return false;
 	rc = chain_link(ck, at, have == 1U, &x->ref);
 	if (rc == ADVFS_E_OK)
@@ -3581,6 +3599,7 @@ again:
 	done(ck, rc, "linking the mcells");
 	if (rc != ADVFS_E_OK)
 		return false;
+	ck->guess = f->tag.num;
 	advfs_file_close(f);
 	*f = g;
 	/* The next reference can be wrong, too */
@@ -3811,9 +3830,11 @@ check_attr(struct ck *ck, advfs_file_t *f, struct tagst *t)
 		ck->res->ndirs++;
 		if (f->attr.size > want)
 			ck->dir_gaps = t->gap = true;
+		/* While the map lacks a part the size tells that it does */
 		if (f->attr.size != want && f->map.err == ADVFS_MAP_OK &&
-		    prob(ck, SAFE, "directory %u: size is %lld instead of "
-		    "%lld", num, (long long)f->attr.size, (long long)want)) {
+		    !t->broken && prob(ck, SAFE, "directory %u: size is %lld "
+		    "instead of %lld", num, (long long)f->attr.size,
+		    (long long)want)) {
 			f->attr.size = want;
 			changed = true;
 		}
@@ -5080,18 +5101,20 @@ check_file(struct ck *ck, uint32_t num)
 		t->broken = true;
 		ck->incomplete = true;
 	} else if (f.map.err != ADVFS_MAP_OK) {
-		if (prob(ck, RISK, "tag %u %s, behind page %u", num, f.map.why,
-		    f.map.npages)) {
+		if (prob(ck, map_sev(ck), "tag %u %s, behind page %u", num,
+		    f.map.why, f.map.npages)) {
 			n = ck->ncut;
 			cuts_note(ck, num, t->seq, &f);
 			if (f.map.err == ADVFS_MAP_CHAIN && ck->ncut > n)
 				cut_next(ck, &f, &ck->cut[n].next);
 			rc = map_store(ck, &f);
 			done(ck, rc, "writing the extent map");
-			if (rc == ADVFS_E_OK)
+			if (rc == ADVFS_E_OK) {
 				f.map.err = ADVFS_MAP_OK;
-			else
+				ck->nloose += f.map.npages < file_end(&f);
+			} else {
 				ck->ncut = n;
+			}
 		}
 		if (f.map.err != ADVFS_MAP_OK) {
 			t->broken = true;
@@ -6970,8 +6993,8 @@ check_tree(struct ck *ck)
 		 * it is only one that was never finished.
 		 */
 		if (t->no_target && t->names > 0) {
-			if (prob(ck, RISK, "symlink %u has lost its target",
-			    num))
+			if (prob(ck, t->broken ? map_sev(ck) : RISK,
+			    "symlink %u has lost its target", num))
 				done(ck, tag_free(ck, num), "freeing the tag");
 			continue;
 		}
@@ -7119,7 +7142,8 @@ static void
 check_bmt_free(struct ck *ck)
 {
 	advfs_bmt_page_t pg;
-	uint32_t i, p, n, cnt, orphans, listed;
+	uint32_t i, p, n, cnt, orphans, filled, listed;
+	int rc;
 
 	for (i = 0; i < ck->dom->nvol; i++) {
 		struct volst *s = &ck->vol[i];
@@ -7152,7 +7176,7 @@ check_bmt_free(struct ck *ck)
 				listed |= 1U << c.cell;
 				c.cell = pg.bsMCA[c.cell].nextMCId.cell;
 			}
-			orphans = 0;
+			orphans = filled = 0;
 			for (c.cell = 0; c.cell < ADVFS_BSPG_CELLS; c.cell++) {
 				if (cell_claimed(ck, &c))
 					continue;
@@ -7163,8 +7187,10 @@ check_bmt_free(struct ck *ck)
 				if (!(listed & (1U << c.cell)) ||
 				    (cell_filled(mc) && cell_of_file(ck,
 				    ADVFS_R32(mc->tag.num),
-				    ADVFS_R32(mc->tag.seq), &c)))
+				    ADVFS_R32(mc->tag.seq), &c))) {
 					orphans++;
+					filled += cell_filled(mc);
+				}
 			}
 			if (ck->incomplete && !bad && (used || orphans))
 				continue;	/* owners are not known */
@@ -7183,8 +7209,10 @@ check_bmt_free(struct ck *ck)
 			} else {
 				continue;
 			}
-			done(ck, bmt_relink(ck, s->vd, p),
-			    "writing the free list");
+			rc = bmt_relink(ck, s->vd, p);
+			if (rc == ADVFS_E_OK)
+				ck->nloose += filled;
+			done(ck, rc, "writing the free list");
 		}
 	}
 }
@@ -7340,8 +7368,10 @@ sbm_run(struct ck *ck, const struct volst *s, uint32_t from, uint32_t to,
 	    "volume %u: blocks %u-%u are allocated, but nothing uses them",
 	    s->vd, from, to - 1U)) {
 		rc = advfs_sbm_modify(ck->dom, s->vd, from, to - from, set);
-		if (rc == ADVFS_E_OK && !set)
+		if (rc == ADVFS_E_OK && !set) {
 			ck->res->nfreed += to - from;
+			ck->nloose++;
+		}
 		done(ck, rc, "writing the storage bitmap");
 	}
 }
@@ -7582,6 +7612,11 @@ check_sbm(struct ck *ck)
 		ck->hold = hold = hold || undo;
 		nfree = wrong_places(ck);
 	}
+	/* A map that stays damaged can lead to blocks of another file.  If these
+	 * were marked as used, the next run would take the map for a better
+	 * one than this run did. */
+	if (ck->careful && ck->incomplete)
+		hold = true;
 	for (i = 0; i < ck->dom->nvol; i++) {
 		struct volst *s = &ck->vol[i];
 
@@ -8326,10 +8361,10 @@ check_missed(struct ck *ck, bool old, bool keep)
 			last = x->num;		/* the next round has more */
 			if (ck->opt->left_out != NULL)
 				ck->opt->left_out(ck->opt->arg, x->num);
-			if (prob(ck, place ? RISK : NOFIX, "tag %u: its extent "
-			    "map leaves out mcell %u.%u on volume %u, which "
-			    "has page %u", x->num, x->ref.page, x->ref.cell,
-			    x->ref.vd, x->page))
+			if (prob(ck, place ? map_sev(ck) : NOFIX, "tag %u: its "
+			    "extent map leaves out mcell %u.%u on volume %u, "
+			    "which has page %u", x->num, x->ref.page,
+			    x->ref.cell, x->ref.vd, x->page))
 				done(ck, cell_insert(ck, &f, x, at, piece,
 				    npiece), "linking the mcell");
 			else if (!place)
@@ -8372,8 +8407,8 @@ check_odd(struct ck *ck)
 		if (t->odd == NULL || t->deleted ||
 		    (t->state != T_FILE && t->state != T_DIR))
 			continue;
-		if (!prob(ck, RISK, "tag %u %s, and blocks that nothing uses "
-		    "can be from it", num, t->odd)) {
+		if (!prob(ck, map_sev(ck), "tag %u %s, and blocks that nothing "
+		    "uses can be from it", num, t->odd)) {
 			keep = true;
 			continue;
 		}
@@ -8609,8 +8644,10 @@ check_round(struct ck *ck)
 		return;
 	}
 	check_dups(ck);
-	/* A repair of a directory could write to a block of another file */
-	ck->hold = ck->doubt || ck->crowded || ck->mixed;
+	/* A repair of a directory could write to a block of another file, or
+	 * close a hole whose pages are in an mcell that its map lacks */
+	ck->hold = ck->doubt || ck->crowded || ck->mixed ||
+	    (ck->careful && ck->incomplete);
 	check_tree(ck);
 	ck->hold = ck->doubt;
 	if (!ck->incomplete && held_lost(ck)) {
@@ -8694,12 +8731,39 @@ sizes_keep(struct ck *ck)
 	return true;
 }
 
+static void
+ck_free(struct ck *ck)
+{
+	free(ck->cut);
+	while (ck->nfailed > 0)
+		free(ck->failed[--ck->nfailed].msg);
+	free(ck->failed);
+	free(ck->freed);
+	free(ck->claim);
+	free(ck->held);
+}
+
+/*
+ * Whether a map that ended too early was given more mcells, and then there were
+ * blocks or mcells that nothing used, or a map was cut in front of the end of
+ * its file.  So pages can be missing, and what is left over can be them.
+ */
+static bool
+guess_lost(const struct ck *ck)
+{
+	return ck->guess != 0 && ck->nloose > 0 && !ck->res->fatal &&
+	    !ck->res->unstable && ck->res->nio == 0;
+}
+
 void
 advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
     advfs_check_res_t *res)
 {
 	advfs_check_opt_t o = *opt;
+	struct advfs_undo *start = NULL;
+	uint32_t guess = 0;
 	struct ck ck;
+	int rc;
 
 	/* Some of the others need the safe ones */
 	o.fix_safe |= o.fix_all;
@@ -8709,10 +8773,20 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 		o.fix_safe = o.fix_all = false;
 	}
 	memset(res, 0, sizeof(*res));
+	if (o.fix_all && !o.drop_parts &&
+	    advfs_dom_mark(dom, &start) != ADVFS_E_OK) {
+		fprintf(opt->out, "Not enough memory.\n");
+		res->fatal = res->nomem = true;
+		return;
+	}
+again:
+	memset(res, 0, sizeof(*res));
 	memset(&ck, 0, sizeof(ck));
 	ck.dom = dom;
 	ck.opt = &o;
 	ck.res = res;
+	ck.careful = guess != 0;
+	res->guess = guess;
 	for (ck.round = 1; ; ck.round++) {
 		if (ck.sizes_kept && !ck.keep_sizes)
 			fprintf(opt->out, "Checking again, and repairing the "
@@ -8760,6 +8834,32 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 			break;
 		}
 	}
+	if (o.fix_all && !o.drop_parts && !ck.careful && guess_lost(&ck)) {
+		fprintf(opt->out, "The extent map of file %u got more "
+		    "mcells, but pages of a file can still be missing.  What "
+		    "nothing uses can be these pages, so all of this is "
+		    "undone.  Checking again without repairs of extent "
+		    "maps.\n",
+		    ck.guess);
+		guess = ck.guess;
+		ck_free(&ck);
+		rc = advfs_dom_rewind(dom, &start);
+		if (rc == ADVFS_E_OK)
+			rc = advfs_dom_identify(dom);
+		if (rc == ADVFS_E_OK) {
+			advfs_dom_load(dom);
+			goto again;
+		}
+		fprintf(opt->out, "The volume cannot be checked again.\n");
+		res->fatal = true;
+		res->nomem = rc == ADVFS_E_NOMEM;
+		return;
+	}
+	advfs_dom_unmark(&start);
+	if (o.drop_parts && guess_lost(&ck))
+		fprintf(opt->out, "The extent map of file %u got more "
+		    "mcells, but pages of a file can still be missing.  What "
+		    "was freed can have been these pages.\n", ck.guess);
 	/* Without the tag of a file, which has a new one now, the next run or
 	 * a person could no longer find out what was wrong.  But --drop-parts
 	 * needs everything else to be repaired. */
@@ -8785,11 +8885,5 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 	if (!res->fatal && res->nio == 0 && !res->unstable &&
 	    advfs_dom_nio(dom) == 0)
 		cuts_print(&ck);
-	free(ck.cut);
-	while (ck.nfailed > 0)
-		free(ck.failed[--ck.nfailed].msg);
-	free(ck.failed);
-	free(ck.freed);
-	free(ck.claim);
-	free(ck.held);
+	ck_free(&ck);
 }

@@ -44,6 +44,9 @@ typedef struct advfs_check_res {
 	uint32_t	nleak_left;
 	uint32_t	nowhere;	/* a file with an mcell that fits
 					 * nowhere in its map, or 0 */
+	uint32_t	guess;		/* a file whose map was not repaired, as
+					 * pages of a file would be missing
+					 * after that, or 0 */
 	uint32_t	nparts;		/* errors left for a file without its
 					 * start, which is kept */
 	uint32_t	nstart;		/* these files, */

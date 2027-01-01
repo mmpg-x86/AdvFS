@@ -36,7 +36,7 @@ damage yet.  Make a copy of the volume first.  See
 | `-n` | Check only.  Nothing is written.  This is the default. |
 | `-p`, `-a` | Make the repairs that cannot lose anything. |
 | `-y`, `--repair` | Make all repairs. |
-| `--drop-parts` | With `-y`: free what is left of [files without a start](#a-file-without-its-start), and remove their names.  Their data is gone then.  Only if a plain `-y` has nothing left to repair: else nothing is written and the exit status is 4.  Without `-y` it is wrong usage, and the exit status is 16. |
+| `--drop-parts` | With `-y`: free what is left of [files without a start](#a-file-without-its-start), and remove their names.  Also repair extent maps [where pages can still be missing](#when-pages-can-still-be-missing), and free what is then left over.  What is freed is gone.  Only if a plain `-y` has nothing left to repair: else nothing is written and the exit status is 4.  Without `-y` it is wrong usage, and the exit status is 16. |
 | `-S dir` | [Copy all files](#copying-files-out) that can be read to `dir`.  The volume is not changed.  Not together with `-p` or `-y`.  `-v` and `--strict` have no effect. |
 | `-v` | Print every message.  Without it, at most 20 messages of one kind are printed in a round. |
 | `--strict` | Leaks make the volume not clean.  With `-p` and `-y`, these are the leaks that are left after the repairs. |
@@ -404,8 +404,10 @@ What to do:
    behind the end of the file.  Look at what is in the pages, above all on lines
    with one of the endings above.
 5. Then run `fsck_advfs -y --drop-parts` with all volumes.  It frees all such
-   parts of all files of the domain and removes their names.  For each file it
-   says
+   parts of all files of the domain and removes their names.  It also repairs
+   extent maps
+   [where pages can still be missing](#when-pages-can-still-be-missing), so read
+   that too.  For each file it says
    `volume <v>: mcell <p>.<c> has a part of file <n>, which has lost its start, and is not wanted`.
    Before it frees them, it lists their pages and blocks again, in the same
    lines as above, and then says
@@ -428,7 +430,9 @@ the next one is wrong, the rest of the map is cut off, but the mcells behind it
 still have the tag of the file.  The message is
 `tag <n>: its extent map ends at page <p>, but there are mcells with the rest,
 up to page <q>`, or `with more,` if the longer map is still damaged.  `-y`
-links them to the file again.  `-p` does not.
+links them to the file again, but see
+[When pages can still be missing](#when-pages-can-still-be-missing).  `-p` does
+not.
 
 In a sparse file the reference can be lost where a hole starts, and the map
 then ends without an error.  If the size of the file reaches the pages of the
@@ -449,10 +453,11 @@ that the blocks can be those of the file.  An extent ends where the next one
 starts, so a wrong link would give the file blocks of other files.  Otherwise
 the message is `tag <n>: its extent map ends at page <p>, and what is between
 that and mcell <p>.<c> on volume <v>, with page <q>, is not known`.  No option
-repairs that, the exit status is 4 and nothing of the file is freed; `-S` can
-copy the part in front of the damage.  With such an error `-p` writes no
-repair, and `-y` makes other repairs but does not report or free leaked mcells
-and blocks.
+repairs that, also not `--drop-parts`.  The exit status is 4 and nothing of the
+file is freed.  With such an error `-p` writes no repair, and `-y` makes other
+repairs but does not report or free leaked mcells and blocks.  The way on is to
+save the files with `-S`, which can copy the part in front of the damage, and
+to make a new volume.
 
 The reference can be right, but the mcell that it leads to has the tag of
 another file, or one that no file has.  `-y` gives the mcell the tag of the
@@ -480,13 +485,16 @@ All of the first list can be true, but the other file can need the mcell and
 the file is not complete with it, or the other file cannot be read.  If then no
 mcell of the file is left over, the map is not cut there.  The message is
 `tag <n>: its extent map ends at page <p>, and the next mcell has the tag of
-another file, which can need it`.  No option repairs this, and the exit status
-is 4.  The rest of the file is still on the volume.  `-S` copies only the part in
-front of that page, so restore the file from a backup.
+another file, which can need it`.  No option repairs this, also not
+`--drop-parts`, and the exit status is 4.  The rest of the file is still on the
+volume.  The way on is to save the files with `-S` and to make a new volume.
+`-S` copies only the part of this file in front of that page, so restore it from
+a backup.
 
 In other cases where the tag is not changed, the map is treated as before: `-y`
 links other mcells or cuts it, and says which pages are lost, or no option
-repairs it.
+repairs it.  What `-y` links or cuts here is undone
+[when pages can still be missing](#when-pages-can-still-be-missing).
 
 A reference can also lead to an mcell that another file has in its map, or of a
 file that cannot be read.  `-y` then links the next mcell of the file, unless
@@ -568,6 +576,51 @@ it is left over.
 A free list of a BMT page that leads to an mcell with a part of a file is
 damaged.  It is ignored as a whole when `fsck_advfs` looks for files, and is
 made again.
+
+#### When pages can still be missing
+
+`-y` can give a map that ended too early more mcells, by linking them or by
+giving an mcell the tag of the file.  If after that there are blocks or mcells
+that nothing uses, or a map of this or another file had to be cut in front of
+the end of the file, then pages of a file can be missing, and what is left over
+can be these pages.  `-y` then undoes everything in memory and checks again
+without repairs of any extent map.
+It says:
+
+```
+The extent map of file <n> got more mcells, but pages of a file can still be missing.  What nothing uses can be these pages, so all of this is undone.  Checking again without repairs of extent maps.
+```
+
+At the end it says:
+
+```
+The extent map of file <n> is damaged.  With the repair that fits best, pages of a file can still be missing, so no extent map is repaired, and nothing is freed that could be these pages.  "A broken chain of extent mcells" in fsck_advfs.md tells how to save the files and how to go on.
+```
+
+Other repairs that do not need the extent maps are still written.  The exit
+status is 4, and another `-y` gives the same result.  Only one file is named.
+
+What to do:
+
+1. Copy all volumes of the domain.  Or at least save the files with `-S`.  A
+   file that a message names can be incomplete in what `-S` saves, so compare it
+   with a backup.
+2. Run `fsck_advfs -y --drop-parts` with all volumes.  It makes the repair that
+   fits best, which brings back most pages, and frees what nothing uses.  It
+   names the pages that are known to be lost, and says:
+
+   ```
+   The extent map of file <n> got more mcells, but pages of a file can still be missing.  What was freed can have been these pages.
+   ```
+
+   The volume is clean then, if nothing else is wrong.  The same run also
+   [frees what is left of files without a start](#a-file-without-its-start) and
+   removes their names.
+3. Check the named files against the backup.
+
+Limit: blocks or mcells that a crash has left over look the same.  So a volume
+with a broken chain and such leaks also ends with 4, although nothing is lost.
+`--drop-parts` is the way on there too.
 
 ### An mcell that fits nowhere
 

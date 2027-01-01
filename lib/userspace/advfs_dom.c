@@ -326,6 +326,78 @@ advfs_dom_discard(advfs_dom_t *dom)
 	dom->nchanged = 0;
 }
 
+/* Copy all changes that are only in memory, for advfs_dom_rewind() */
+int
+advfs_dom_mark(const advfs_dom_t *dom, struct advfs_undo **list)
+{
+	const struct advfs_ovl *o;
+	struct advfs_undo *u;
+	uint32_t i, b;
+
+	*list = NULL;
+	for (i = 0; i < dom->nvol; i++) {
+		for (b = 0; dom->vol[i].ovl != NULL && b < OVL_BUCKETS; b++) {
+			for (o = dom->vol[i].ovl[b]; o != NULL; o = o->next) {
+				u = calloc(1, sizeof(*u));
+				if (u == NULL)
+					goto fail;
+				u->next = *list;
+				*list = u;
+				u->vol = &dom->vol[i];
+				u->blk = o->blk;
+				u->src = o->src;
+				u->copy = o->copy;
+				if (o->data == NULL)
+					continue;
+				u->data = malloc(ADVFS_PGSZ);
+				if (u->data == NULL)
+					goto fail;
+				memcpy(u->data, o->data, ADVFS_PGSZ);
+			}
+		}
+	}
+	return ADVFS_E_OK;
+fail:
+	advfs_dom_unmark(list);
+	return ADVFS_E_NOMEM;
+}
+
+void
+advfs_dom_unmark(struct advfs_undo **list)
+{
+	struct advfs_undo *u;
+
+	while ((u = *list) != NULL) {
+		*list = u->next;
+		free(u->data);
+		free(u);
+	}
+}
+
+/* Forget all changes but those of the list, and free it */
+int
+advfs_dom_rewind(advfs_dom_t *dom, struct advfs_undo **list)
+{
+	struct advfs_undo *u;
+	struct advfs_ovl *o;
+	int rc = ADVFS_E_OK;
+
+	advfs_dom_discard(dom);
+	for (u = *list; u != NULL && rc == ADVFS_E_OK; u = u->next) {
+		o = ovl_get(dom, u->vol, u->blk);
+		if (o == NULL) {
+			rc = ADVFS_E_NOMEM;
+			break;
+		}
+		o->src = u->src;
+		o->copy = u->copy;
+		o->data = u->data;
+		u->data = NULL;
+	}
+	advfs_dom_unmark(list);
+	return rc;
+}
+
 static int
 vol_flush(advfs_dom_t *dom)
 {
