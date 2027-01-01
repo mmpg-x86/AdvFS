@@ -176,6 +176,20 @@ bool t64_buf_pin(struct t64_buf *b)
 	return true;
 }
 
+/* The contents of a page that is pinned, NULL if it is not. For the replay, which
+ * is the only one that unpins pages later. */
+const u8 *t64_buf_pinned(struct t64_vol *vol, u32 blk)
+{
+	struct t64_buf *b = t64_buf_find(vol, blk);
+	const u8 *data = NULL;
+
+	if (b && test_bit(T64_BUF_PINNED, &b->flags))
+		data = b->data;
+	if (b)
+		t64_buf_put(b);
+	return data;
+}
+
 /* The device has the same contents again */
 void t64_buf_unpin(struct t64_buf *b)
 {

@@ -2595,6 +2595,191 @@ def log_after_gap(rnd, name, old, opts):
         if wrong:
             fail('%s: the recovery of HP gives other files in %d cases' % (what, wrong))
 
+def set_back(rnd, name, old, opts, seconds=100):
+    """A crash, and later a page of the log is damaged. The disk can have changes
+    that were behind it in the log, and the replay would set these back. Then
+    the volume does not get writable. After a power cut alone it always does,
+    as the module has only one record of the log on its way.
+
+    Some damage looks like a power cut, so some of these mounts set files back.
+    But none does where fsck_advfs sees it."""
+    ro = opts.replace('tru64_write,', '')
+    put(old)
+    if run('dmsetup', 'create', 'lw', '--table', '0 %d log-writes %s %s' % (len(old) // 512, VDA, VDB)).returncode:
+        sys.exit('FAIL: no dm-log-writes')
+    if not mount(opts, LW):
+        return
+    for i in range(300):
+        os.mkdir('%s/d%d' % (M, i))
+        if i % 3 == 2:
+            os.rename('%s/d%d' % (M, i), '%s/r%d' % (M, i))
+        elif i % 5 == 4:
+            os.rmdir('%s/d%d' % (M, i))
+        if i % 40 > 30:
+            with open('%s/f%d' % (M, i), 'wb') as f:
+                f.write(pattern(rnd, 'f', 0, rnd.randrange(1, 100000)))
+            if i > 80:
+                os.unlink('%s/f%d' % (M, i - 40))
+        if i % 8 == 7:
+            fd = os.open(M, os.O_RDONLY)
+            os.fsync(fd)
+            os.close(fd)
+        if i % 40 == 39:
+            run('sync')
+    run('dmsetup', 'message', 'lw', '0', 'mark', 'end')
+    umount()
+    run('dmsetup', 'remove', 'lw')
+    places = [b + k * PG for b, first, end in reserved(old, 3) for k in range(end - first)]
+    log = recorded(VDB)
+    log = log[:next(i for i, x in enumerate(log) if x[0] & MARK and x[2] == 'end')]
+    writes = [i for i, (flags, off, data) in enumerate(log) if not flags & MARK and off in places]
+    # Behind these the metadata went to their places, and in the middle of that
+    steps = sorted(zip(writes, writes[1:] + [len(log)]), key=lambda x: x[0] - x[1])
+    cuts = [k - back for i, k in steps[:12] for back in (0, 3)] + rnd.sample(range(writes[0] + 1, len(log)), 12)
+    print('%s: %d writes, %d of them to the log, %d crashes' % (name, len(log), len(writes), len(cuts)), flush=True)
+    end = time.monotonic() + seconds
+    refused = mounted = useless = silent = 0
+    for stop in cuts:
+        if time.monotonic() > end or bad > 5:
+            break
+        img = bytearray(old)
+        for flags, off, data in log[:stop]:
+            if not flags & MARK:
+                img[off:off + len(data)] = data
+        img = bytes(img)
+        what = '%s, crash after write %d of %d' % (name, stop, len(log))
+        put(img)
+        if not mount(ro):
+            continue
+        want = all_files()
+        umount()
+        if not mount(opts):                 # a power cut alone
+            continue
+        umount()
+        new = sorted((at for at in places if old[at:at + PG] != img[at:at + PG]),
+                     key=lambda at: -(struct.unpack_from('<I', img, at)[0] & ~1))
+        for back, at in enumerate(new[:6]):
+            torn = bytearray(img)
+            sector = rnd.randrange(1, 17)
+            if sector == 16:                # as if the last write had not reached the last one
+                torn[at + 15 * 512] ^= 1
+            else:
+                torn[at + sector * 512:at + sector * 512 + 512] = bytes(512)
+            torn = bytes(torn)
+            each = '%s, sector %d of page %d of the log is damaged, %d pages behind it' % (what, sector, places.index(at), back)
+            put(torn)
+            there = False
+            if mount(ro + ',norecovery'):
+                there = all_files() == want
+                run('umount', M)
+            fsck = run('/opt/advfs/fsck_advfs', '-n', VDA).stdout
+            run('dmesg', '-C')
+            r = run('mount', '-w', '-t', 'advfs', '-o', opts, VDA, M)
+            msg = run('dmesg').stdout
+            # -p does not replay such a log
+            seen = re.search(r'\d+ pages on the disk already have changes', fsck)
+            if seen and not r.returncode:
+                fail('%s: mounted, but fsck_advfs: %s' % (each, fsck[-400:]))
+            if r.returncode and not seen and 'the bitmap of the free blocks is damaged' in msg:
+                # It looks like a power cut. The result can still be one that
+                # is no good.
+                useless += 1
+                continue
+            if r.returncode:
+                if 'fsck_advfs -y' not in msg or 'newer on the disk' not in msg:
+                    fail('%s: no mount: %s' % (each, msg[-300:]))
+                    continue
+                refused += 1
+                if get(len(old)) != torn:
+                    fail(each + ': refused, but written')
+                if run('mount', '-r', '-t', 'advfs', '-o', ro, VDA, M).returncode:
+                    fail(each + ': no read-only mount')
+                    continue
+                if 'mount with norecovery' not in run('dmesg').stdout:
+                    fail(each + ': no message on a read-only mount')
+                run('umount', M)
+                continue
+            mounted += 1
+            now = all_files()
+            run('umount', M)
+            silent += there and now != want
+            judge(get(len(old)), each + ', mounted', True, False)
+    print('%s: damaged logs: %d refused, %d with a damaged bitmap, %d mounted, %d of these with older files' %
+          (name, refused, useless, mounted, silent), flush=True)
+    return refused
+
+def torn_record(rnd, name, old, opts):
+    """The power fails while a record gets to the log, and some of its blocks
+    are missing. A record that only puts back what was there before makes the
+    old pages look newer than the log. This is no reason to refuse a mount."""
+    def sync():
+        fd = os.open(M, os.O_RDONLY)
+        os.fsync(fd)
+        os.close(fd)
+    def folder():
+        os.mkdir(M + '/torn')
+        sync()
+        os.rmdir(M + '/torn')
+    def file():
+        with open(M + '/torn', 'wb') as f:
+            f.write(pattern(rnd, 'torn', 0, 50000))
+        sync()
+        os.unlink(M + '/torn')
+    def space():
+        fd = os.open(M + '/grows', os.O_RDWR)
+        os.posix_fallocate(fd, 0, 300 * PG)
+        os.fsync(fd)
+        os.ftruncate(fd, 8 * PG)
+        os.close(fd)
+    put(old)
+    if not mount(opts):
+        return
+    with open(M + '/grows', 'wb') as f:
+        f.write(bytes(8 * PG))
+    umount()
+    base = get(len(old))
+    places = {b + k * PG for b, first, end in reserved(old, 3) for k in range(end - first)}
+    tears = refused = 0
+    for change in folder, file, space:
+        put(base)
+        if run('dmsetup', 'create', 'lw', '--table', '0 %d log-writes %s %s' % (len(old) // 512, VDA, VDB)).returncode:
+            sys.exit('FAIL: no dm-log-writes')
+        if not mount(opts, LW):
+            return
+        # Nothing else is in the log that these pages would lack
+        change()
+        sync()
+        run('dmsetup', 'message', 'lw', '0', 'mark', 'end')
+        umount()
+        run('dmsetup', 'remove', 'lw')
+        log = recorded(VDB)
+        log = log[:next(i for i, x in enumerate(log) if x[0] & MARK and x[2] == 'end')]
+        img = bytearray(base)
+        for i, (flags, off, data) in enumerate(log):
+            if flags & MARK:
+                continue
+            for k in range(20 if data and off in places else 0):
+                n = len(data) // 512
+                # Some only of its first blocks, some without one of them, and others any
+                there = (set(range(rnd.randrange(1, n))) if k < 5 else
+                         set(range(n)) - {rnd.randrange(n)} if k < 15 else
+                         {b for b in range(n) if rnd.random() < 0.7})
+                torn = bytearray(img)
+                for b in there:
+                    torn[off + b * 512:off + b * 512 + 512] = data[b * 512:b * 512 + 512]
+                put(bytes(torn))
+                run('dmesg', '-C')
+                tears += 1
+                if run('mount', '-w', '-t', 'advfs', '-o', opts, VDA, M).returncode:
+                    refused += 1
+                    if refused < 6:
+                        fail('%s: %s, write %d, blocks %s of %d: no mount after a power cut: %s' %
+                             (name, change.__name__, i, sorted(there), n, run('dmesg').stdout[-300:]))
+                    continue
+                umount()
+            img[off:off + len(data)] = data
+    print('%s: %d torn records, %d not mounted' % (name, tears, refused), flush=True)
+
 def log_gap(rnd, name, old, opts):
     """A crash has lost a page in the middle of the last write to the log. The
     first record of the next mount must not damage that log either, if the
@@ -3034,6 +3219,7 @@ names = 'names' in me
 frags = 'frags' in me
 attributes = 'attrs' in me
 cases = ['v4-frags', 'v4-dirs', 'v4-tags'] if frags else ['v4-proplists', 'v4-basic'] if attributes else ['v4-basic', 'v4-extents', 'v4-sparse']
+refused = 0
 for name in [c for c in cases if c in me] or cases:
     old = used_up(open('/images/%s.img' % name, 'rb').read())
     opts = 'tru64_write,fileset=' + name[3:]
@@ -3048,6 +3234,8 @@ for name in [c for c in cases if c in me] or cases:
         if crash:
             name_crashes(rnd, name, old, opts, 20, 80)
             log_gap(rnd, name, old, opts)
+            refused += set_back(rnd, name, old, opts) or 0
+            torn_record(rnd, name, old, opts)
             log_after_gap(rnd, name, old, opts)
         else:
             new_names(rnd, name, old, opts, 400)
@@ -3097,6 +3285,8 @@ if names and not crash:
     for name in 'v4-dirs', 'v4-proplists':
         if os.path.exists('/images/%s.img' % name):
             names_refused(name, open('/images/%s.img' % name, 'rb').read(), name[3:])
+if names and crash and not frags and not refused:
+    fail('no volume with a damaged log was refused')
 print('%d volumes repaired, %d failures' % (repaired, bad))
 sys.exit(bad != 0)
 P

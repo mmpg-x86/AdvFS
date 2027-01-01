@@ -48,6 +48,26 @@ be as good as after a crash.
 Each page of the log is checked too: Tru64 stops with a panic if a recovery
 needs half of the log or more.
 
+## A damaged log
+
+After some crashes one of the last pages of the log is damaged. The simulator
+counts how often pages go back to older contents although the disk had all
+changes, and how often the replay says so.
+
+Then a page next to the damaged one is made to look as if Tru64 had written it,
+with a second record behind the one of the module. This is done once with the
+page in front of it and once with the page behind it. Then the replay must find
+exactly what a second build of the replay finds that only has the rule of
+`fsck_advfs`. `build.sh` makes that build, as `t64_replay_fsck()`. If the replay
+begins behind the changed page, it must find what it found without the change.
+
+When the damaged page is two pages before the newest page, the newest page
+loses its last block too. The page before it is then the newest complete one.
+Tru64 can write many small records to a page, up to 87. So the record on the
+newest page gets a later LSN, as if the page before it were full of small records
+and more were in front of it. The replay must find the same as without that. It
+looks as many LSNs ahead as two full pages can have, as `fsck_advfs` does.
+
 ## Limits
 
 There is one thread. Another transaction can come only where the log waits for

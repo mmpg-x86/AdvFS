@@ -1791,6 +1791,32 @@ int t64_tag_pages(struct super_block *sb, const struct t64_file *dir,
 	return err;
 }
 
+/*
+ * The replay has put older contents over metadata that were newer on the disk.
+ * That can be looked at, but nothing may be built on it.
+ */
+static int t64_check_newer(struct super_block *sb,
+    const struct t64_log_end *end)
+{
+	char what[64];
+
+	if (!end->newer && !end->unsure)
+		return 0;
+	if (end->newer)
+		scnprintf(what, sizeof(what), "%u pages of the metadata were newer",
+		    end->newer);
+	else
+		scnprintf(what, sizeof(what), "some metadata can be newer");
+	if (sb_rdonly(sb)) {
+		advfs_warn(sb, "the log is damaged, and %s on the disk. Files can be older, damaged or missing. See fsck_advfs, or mount with norecovery to read the domain without the log.\n",
+		    what);
+		return 0;
+	}
+	advfs_err(sb, "the log is damaged, and %s on the disk. The domain does not get writable, but a read-only mount works. A power cut can look like this too. fsck_advfs -y replays the log and repairs the domain. Before that, copy the files from a read-only mount or with fsck_advfs -S.\n",
+	    what);
+	return -EUCLEAN;
+}
+
 static int t64_open_set(struct super_block *sb, struct t64_set *set)
 {
 	u32 seq = set->tag_seq, vd, mcid, pages;
@@ -2082,6 +2108,9 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 			    err);
 			return err;
 		}
+		err = t64_check_newer(sb, &end);
+		if (err)
+			return err;
 	}
 
 	err = t64_load_sets(sb);
