@@ -561,6 +561,67 @@ for one with blocks that still have to be cleared. `FIBMAP` works too. On a
 domain of several volumes it gives 0, as it cannot say which volume a block is
 on.
 
+## A damaged log after a crash
+
+After a crash the log ends in front of the first page that is missing. A power
+cut can leave such a gap, as pages reach the disk in any order. Then nothing
+behind the gap is on the disk in its place, because metadata are written only
+after their changes are in the log.
+
+The page can also have been damaged later. Then the disk can have changes that
+the replay leaves out, and the replay puts older contents over them. HP's
+recovery does this too, and can leave a damaged domain.
+
+So after a crash the module searches the records behind the end of the log
+(`t64_log_newer()` in `advfs_tru64_log.c`). A byte counts as lost if the disk
+has what a record there wrote, and the replay takes it away. A page of the
+metadata looks newer on the disk if both of these are true:
+
+- Of the bytes that one change of one record touches and that differ, more than
+  half are lost.
+- Of all bytes of the page that differ between the disk and the result of the
+  replay, at least two fifths are lost.
+
+This is not a proof. A change can put back what was there before, such as the
+removal of a new file. Then a page that was never written looks newer. In
+simulated power cuts on 6.18.44, these two conditions alone refused 137 of 540
+healthy volumes. With the two below, 0 of 540 were refused.
+
+These were logs that the module wrote. Tru64 can have several pages of the log
+on their way to the disk at once. On such logs the rule also refuses a few real
+power cuts: 27 of 4,144 in a simulation by the tests of `fsck_advfs`, and none
+where only one page was on its way. Nothing is lost by that: a read-only mount
+works, and `fsck_advfs -y` replays the log.
+
+So a lost record counts only if both of these are true too:
+
+- It was durable. The module writes a record only when the one before it is
+  durable. So if another record begins on a page behind the first missing one,
+  that one was on the disk and was damaged later. The first missing one begins
+  on the last good page or the one after it. So the module takes no record of
+  these two pages unless one begins further on.
+- No page lacks what the record changed. Later records are looked at first, and
+  a byte that a later record has overwritten does not count as lacking.
+
+fsck_advfs has to get the same rule. Its present rule is the first two
+conditions only.
+
+| Case | What happens |
+|---|---|
+| Writable mount, a page is newer | Refused with `EUCLEAN`. Nothing is written. The message says that a power cut can look like this too, that a read-only mount works, and that `fsck_advfs -y` replays the log |
+| Read-only mount, a page is newer | It mounts, with a warning. With `norecovery` the log is not replayed |
+| It is not known if a page is newer | As above. The search is too much work, or a page cannot be read |
+| A gap, and no page is newer | Mounts as after any crash |
+| After a clean unmount | No search. A log with a damaged end that has changes is not replayed, as before. The domain then does not get writable |
+
+The limit: damage of the newest page or the newest record of the log looks like
+a crash. Then the volume mounts and the last changes are lost, or the mount is
+refused because the bitmap of the free blocks does not fit. Damage elsewhere
+can also go unnoticed, if it hides too much of a change.
+
+The tests are `set_back()` and `torn_record()` in `tests/vm/tru64-space.sh`,
+run by `tests/vm/tru64-names-crash.sh`.
+
 ## Lock order
 
 From the outside in:
@@ -619,3 +680,4 @@ When a file is read in:
 | The mode of a file with a `DEC_` property | Cannot be changed |
 | ACLs, `trusted.*` and `security.*` | Not supported for now, setting one gets `EOPNOTSUPP`. See [the decision](tru64_layout.md#acls-and-other-namespaces) |
 | Large directories | No index is made |
+| A damaged newest page or record of the log | It looks like a crash. The last changes are lost, or the mount is refused, see [above](#a-damaged-log-after-a-crash) |
