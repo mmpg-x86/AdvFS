@@ -65,7 +65,7 @@ results() {
 }
 
 xfs() {
-	local d t i list small large
+	local d t i list part small large
 	MACHINE=gate-xfs
 	# That of machine 1, which waits meanwhile, but first ends what it is doing
 	d=$(drive S666NE0T340002 3) || return
@@ -76,9 +76,16 @@ xfs() {
 		if (!(t in res) || (res[t] != "notrun" && (!short || secs[t] <= 400))) print secs[t] + 0, t; break } }' \
 	    "$XFSTESTS_DIR/tests/generic/group.list" | sort -rn | cut -d' ' -f2 |
 	    grep -vxF "$(printf '%s\n' "${SLOW[@]}")")
-	run xfs gate gate $G gate -j 16 -t 10800 -d "$d" -- "${list[@]}"
-	results > "$O/xfs.txt"
-	echo "$RUN" >> "$O/runs"
+	# In four parts, each with the slowest first. The number of guests is fixed when a part begins,
+	# and there is more memory when the other tests of the gate have ended
+	: > "$O/xfs.txt"
+	for i in 0 1 2 3; do
+		mapfile -t part < <(printf '%s\n' "${list[@]}" | awk -v i="$i" 'NR % 4 == i')
+		[ ${#part[@]} -gt 0 ] || continue
+		run xfs gate gate $G gate -j 16 -t 10800 -d "$d" -- "${part[@]}"
+		results >> "$O/xfs.txt"
+		echo "$RUN" >> "$O/runs"
+	done
 	QEMU_CPUS=4 run xfs-slow gate gate $FAST gate -j 2 -t 7200 -d "$d" -- "${SLOW[@]}"
 	results >> "$O/xfs.txt"
 	echo "$RUN" >> "$O/runs"
