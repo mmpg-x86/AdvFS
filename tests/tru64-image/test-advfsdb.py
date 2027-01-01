@@ -12,6 +12,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -205,6 +206,60 @@ def refused(t, case):
         fail(case, 'was written')
 
 
+def records(data, kind):
+    """Offset of each record of this kind with data, in any mcell in use"""
+    for page in range(2 * PG, len(data), PG):
+        for off in range(page + 16, page + 16 + 28 * 292, 292):
+            tag, settag = struct.unpack_from('<I4xI', data, off + 8)
+            o = off + 24
+            while tag != 0 and settag != 0 and o + 4 <= off + 292:
+                size, k = struct.unpack_from('<HB', data, o)
+                if k == 0 or size < 4 or o + size > off + 292:
+                    break
+                if k == kind and size > 4:
+                    yield o
+                o += (size + 3) & ~3
+
+
+def changed(vols, tmp, change):
+    """A copy of a volume with one change"""
+    with open(vols[0], 'rb') as f:
+        data = bytearray(f.read())
+    change(data)
+    path = os.path.join(tmp, 'x.img')
+    with open(path, 'wb') as f:
+        f.write(data)
+    return [path]
+
+
+def lost(t, tmp, version):
+    """Without the attributes of the volume"""
+    def attributes(data):
+        for o in records(bytes(data), 3):
+            data[o + 2] = 99
+
+    case = version + '-basic'
+    vols = t.vols(case)
+    free = [l for l in t.good(vols, 'volumes').splitlines()
+            if l.startswith('  free ')]
+    owner = t.good(vols, 'owner', '32')
+    vols = changed(vols, tmp, attributes)
+    rc, out, err = t.run(vols, 'volumes')
+    out = out.decode(errors='replace')
+    if rc != 1 or 'MISSING' not in out or len(free) != 1 or \
+            free[0] + ' (at most, ' not in out:
+        fail(case, 'volumes without attributes', rc, out, err, free)
+    rc, out, err = t.run(vols, 'owner', '32')
+    if rc != 0 or out.decode(errors='replace') != owner:
+        fail(case, 'owner without attributes', rc, out, err)
+    # The device is larger than what the storage bitmap has
+    with open(vols[0], 'r+b') as f:
+        f.truncate(4 << 30)
+    rc, out, err = t.run(vols, 'owner', str((4 << 30) // BLK - 1))
+    if rc != 1 or out or 'has no block' not in err:
+        fail(case, 'owner behind the storage bitmap', rc, out, err)
+
+
 def damaged(t, cases, seed, runs):
     tmp = tempfile.mkdtemp(prefix='advfsdb-tru64-')
     for n in range(seed, seed + runs):
@@ -272,6 +327,9 @@ def main(argv):
     for case in sorted(cases):
         overview(t, case, ['-r'] if 'dirtylog' in case else [])
     refused(t, 'v4-basic')
+    with tempfile.TemporaryDirectory(prefix='advfsdb-tru64-') as tmp:
+        lost(t, tmp, 'v3')
+        lost(t, tmp, 'v4')
     if nfail == 0:
         damaged(t, sorted(cases), seed, runs)
     print('advfsdb: %d images, %d damaged, %d failures' %
