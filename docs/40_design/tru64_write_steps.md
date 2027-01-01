@@ -586,18 +586,28 @@ This is not a proof. A change can put back what was there before, such as the
 removal of a new file. Then a page that was never written looks newer. In
 simulated power cuts on 6.18.44, these two conditions alone refused 137 of 540
 healthy volumes. With more conditions on the records, 0 of 540 were refused.
-That was measured before the last change of these conditions.
+That was measured before the last change of these conditions. All of these were
+logs that the module wrote.
 
-These were logs that the module wrote. Tru64 can have several pages of the log
-on their way to the disk at once. On such logs the rule also refuses a few real
-power cuts: 27 of 4,144 in a simulation by the tests of `fsck_advfs`, and none
-where only one page was on its way. Nothing is lost by that: a read-only mount
-works, and `fsck_advfs -y` replays the log.
+So more is needed than these two conditions. The module writes a record only
+when the one before it is durable. So in a log that it wrote, a record that
+begins behind the first missing one shows that the missing one was on the disk
+and was damaged later. Tru64 can have several pages of the log on their way to
+the disk at once, so there this shows nothing. A log counts as one of the
+module only if both of these are true:
 
-So more is needed. The module writes a record only when the one before it is
-durable. So a record that begins behind the first missing one shows that the
-missing one was on the disk and was damaged later. Where the first missing
-record can begin depends on the last page that counts:
+- All pages that the replay reads, and all readable pages behind the end of the
+  log up to the newest one, look like pages of the module: one record begins at
+  the start of the page and is the only one there. Pages of Tru64 from before
+  the place where the replay begins do not matter, because none of their records
+  is replayed.
+- The record behind the gap is a whole transaction without an agent, without
+  undo data and without an earlier record of the same transaction.
+
+A page that Tru64 wrote can look like that by chance, so this is not a perfect
+test.
+
+Where the first missing record can begin depends on the last page that counts:
 
 - If that page is complete, it begins on that page or the next one. Only a
   record that begins further on shows that it was durable.
@@ -606,16 +616,18 @@ record can begin depends on the last page that counts:
 
 A page that looks newer counts if one of these two rules says so:
 
-- The module's rule, for each record: a record that begins behind the first
-  missing record was seen, and no page lacks what the record that changed this
-  page has changed. Later records are looked at first, and a byte that a later
-  record has overwritten does not count as lacking.
+- The module's rule, only for logs of the module and for each record: a record
+  that begins behind the first missing record was seen, and no page lacks what
+  the record that changed this page has changed. Later records are looked at
+  first, and a byte that a later record has overwritten does not count as
+  lacking.
 - The rule of `fsck_advfs`, over all records that can be read whole: at least
   one record that begins behind the first missing record is on the disk and
   none of these is lacking, or at least 8 records are on the disk and at most a
   quarter as many are lacking.
 
-So the module refuses each log that `fsck_advfs -p` refuses as older than the
+For all other logs, also mixed ones, only the rule of `fsck_advfs` counts. So
+the module refuses each log that `fsck_advfs -p` refuses as older than the
 disk. It can also refuse one that `fsck_advfs -p` replays.
 
 | Case | What happens |
@@ -626,8 +638,20 @@ disk. It can also refuse one that `fsck_advfs -p` replays.
 | A gap, and no page is newer | Mounts as after any crash |
 | After a clean unmount | No search. A log with a damaged end that has changes is not replayed, as before. The domain then does not get writable |
 
-The 27 of 4,144 above are for the rule of `fsck_advfs`. How many more the rule
-of the module refuses on logs that Tru64 wrote was not measured.
+A real power cut can be refused too. This was measured with the simulator of
+the fourth review of the repair by `fsck_advfs`, which makes logs as Tru64
+writes them. Both got exactly the same power cuts. The code of the module ran in
+userspace, not in a VM.
+
+- With one log page on its way, neither refused any of 2,156 power cuts.
+- With several pages on their way, `fsck_advfs -p` refused 27 of 4,144 power
+  cuts (0.65 percent), and the module refused the same 27. When its own rule
+  was used for all logs, it refused 310 (7.5 percent).
+- All records in this simulation have an agent. If the agent is ignored, which
+  is the worst case, the module refuses 38 (0.9 percent).
+
+The replay gave the right contents in all 6,300 power cuts. Nothing is lost by
+a refusal: a read-only mount works, and `fsck_advfs -y` replays the log.
 
 The limits were measured in the simulator `tests/t64sim` with 3,200 random
 histories. No crash without damage was refused. One page of the log among the
