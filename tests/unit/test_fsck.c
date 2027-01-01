@@ -2198,10 +2198,15 @@ test_tags(void)
 	advfs_dom_close(&dom);
 }
 
-/* A symlink or a directory without a name, whose map leads to a place behind
- * the volume.  It has lost what it had, and is none that was never finished. */
+/*
+ * A symlink or a directory without a name, and with a damaged map.  It has lost
+ * what it had, and is none that was never finished.  The map
+ *	0  leads to a place behind the volume
+ *	1  has an extent without pages
+ *	2  has no entry
+ */
 static void
-test_hurt_link(bool dir)
+test_hurt_link(bool dir, uint32_t k)
 {
 	advfs_extent_rec_t *xr;
 	advfs_bmt_page_t pg;
@@ -2209,8 +2214,8 @@ test_hurt_link(bool dir)
 	uint32_t i;
 	int rc;
 
-	printf("== a %s without a name and with a damaged map\n",
-	    dir ? "directory" : "symlink");
+	printf("== a %s without a name and with a damaged map, %u\n",
+	    dir ? "directory" : "symlink", k);
 	CHECK(sh("cp clean.img s.img") == 0);
 	CHECK(open_dom(&dom, "s.img") == ADVFS_E_OK);
 	if (dir) {
@@ -2226,7 +2231,12 @@ test_hurt_link(bool dir)
 	CHECK(xr != NULL);
 	if (xr == NULL)
 		return;
-	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(1U << 30);
+	if (k == 0)
+		xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(1U << 30);
+	else if (k == 1)
+		xr->firstXtnt.bsXA[1].bfPage = 0;
+	else
+		xr->firstXtnt.xCnt = 0;
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
@@ -6918,8 +6928,8 @@ main(void)
 	test_clash_unread();
 	test_tags();
 	test_maps();
-	test_hurt_link(false);
-	test_hurt_link(true);
+	for (i = 0; i < 6U; i++)
+		test_hurt_link(i >= 3U, i % 3U);
 	test_map_head();
 	test_empty_count(false);
 	test_empty_count(true);

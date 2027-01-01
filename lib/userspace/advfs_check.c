@@ -564,7 +564,7 @@ map_hurt(const struct ck *ck, uint32_t num)
 		if (ck->cut[i].num == num && ck->cut[i].seq == t->seq)
 			return true;
 	}
-	return t->broken;
+	return t->broken || t->odd != NULL;
 }
 
 #define NO_END	UINT64_MAX
@@ -7918,6 +7918,7 @@ check_missed(struct ck *ck, bool old, bool keep)
 static bool
 check_odd(struct ck *ck)
 {
+	struct cut c = { .num = 0 };
 	const struct volst *s;
 	bool leaked = false, keep = false;
 	uint32_t i, b, num;
@@ -7947,6 +7948,12 @@ check_odd(struct ck *ck)
 		}
 		rc = advfs_file_open(ck->dom, num, &f);
 		if (rc == ADVFS_E_OK) {
+			/* For map_hurt() in the next round */
+			if (t->state == T_DIR || t->no_target || t->junk) {
+				c.num = num;
+				c.seq = t->seq;
+				cut_add(ck, &c);
+			}
 			rc = map_store(ck, &f);
 			advfs_file_close(&f);
 		}
