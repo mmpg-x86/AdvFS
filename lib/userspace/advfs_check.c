@@ -2240,6 +2240,61 @@ sbm_reaches(const struct volst *s, const advfs_map_t *m, uint32_t most)
 	return false;
 }
 
+/* How many pages a storage bitmap has at least for the size of its volume */
+static uint32_t
+sbm_need(const struct volst *s)
+{
+	return (s->pgs - 1U) / ADVFS_SBM_BITS + 1U;
+}
+
+/* Whether there is only one size that the volume can have, and all of it is on
+ * the device */
+static bool
+size_known(const advfs_volume_t *v)
+{
+	return v->vd_blk_cnt != 0 && v->vd_blk_cnt <= v->dev_pgs &&
+	    !v->size_doubt && !size_differs(v);
+}
+
+/* Store that the storage bitmap has pages, which are less than it says */
+static int
+sbm_cut(struct ck *ck, advfs_volume_t *v, uint32_t pages)
+{
+	advfs_map_t *m = &v->rsv[ADVFS_RSV_SBM];
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	int rc;
+
+	rc = advfs_rsv_read(ck->dom, v->vd, ADVFS_RSV_RBMT, 0, &pg);
+	if (rc != ADVFS_E_OK)
+		return rc;
+	xr = advfs_rec_find(&pg.bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	if (xr == NULL || xr->firstXtnt.xCnt != ADVFS_W16(2))
+		return ADVFS_E_CORRUPT;
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(pages);
+	rc = advfs_rsv_write(ck->dom, v->vd, ADVFS_RSV_RBMT, 0, &pg);
+	if (rc == ADVFS_E_OK)
+		m->run[0].cnt = m->npages = m->nblks = pages;
+	return rc;
+}
+
+/* The bitmap can have more pages than the volume needs, and then the blocks
+ * behind it do not belong to it.  Its place has to be right. */
+static void
+check_sbm_len(struct ck *ck, advfs_volume_t *v, uint32_t most)
+{
+	const advfs_map_t *m = &v->rsv[ADVFS_RSV_SBM];
+	const bool one = m->nrun == 1U && m->ncell == 1U &&
+	    m->run[0].page == 0 && advfs_vol_sbm_there(v) && size_known(v);
+
+	if (m->npages <= most)
+		return;
+	if (prob(ck, one ? RISK : NOFIX, "volume %u: the storage bitmap has %u "
+	    "pages, but the volume needs only %u", v->vd, m->npages, most))
+		done(ck, sbm_cut(ck, v, most), "writing the RBMT");
+}
+
 /* False if the domain cannot be checked any further */
 static bool
 check_reserved(struct ck *ck)
@@ -2271,7 +2326,8 @@ check_reserved(struct ck *ck)
 			return false;
 		}
 
-		most = advfs_vol_sbm_most(v);
+		/* The device can be larger than the volume */
+		most = size_known(v) ? sbm_need(s) : advfs_vol_sbm_most(v);
 		(void)claim_blocks(ck, v->vd, 0, MSFS_RESERVED_BLKS + 1U);
 		for (f = 0; f < ADVFS_NRSV; f++) {
 			const advfs_map_t *m = &v->rsv[f];
@@ -2340,6 +2396,8 @@ check_reserved(struct ck *ck)
 			    rsv_name[ADVFS_RSV_SBM]);
 			ok = false;
 		}
+		if (ok)
+			check_sbm_len(ck, &ck->dom->vol[i], most);
 		if (v->rsv[ADVFS_RSV_BMT].npages == 0 ||
 		    v->rsv[ADVFS_RSV_SBM].npages <= (v->pgs - 1U) /
 		    ADVFS_SBM_BITS) {
@@ -3845,13 +3903,6 @@ map_owners(struct ck *ck)
 	}
 	ck->own = OWN_KNOWN;
 	return true;
-}
-
-/* How many pages a storage bitmap has at least for the size of its volume */
-static uint32_t
-sbm_need(const struct volst *s)
-{
-	return (s->pgs - 1U) / ADVFS_SBM_BITS + 1U;
 }
 
 /* Whether a page at the place of the storage bitmap is another one in memory

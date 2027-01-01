@@ -858,6 +858,64 @@ test_sbm_long(void)
 	CHECK(sh("cmp f.img g.img") == 0);
 }
 
+/* The storage bitmap is where it was, but says that it has more pages than the
+ * volume needs.  What is behind it can be the data of files. */
+static void
+test_sbm_pages(void)
+{
+	static const struct {
+		uint32_t	 pages;
+		const char	*size;	/* of the device, the volume has 64M */
+	} t[] = {
+		{ 4850, "64M" }, { 4850, "1G" }, { 2, "1G" }
+	};
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t rb;
+	advfs_dom_t dom;
+	char text[128];
+	uint32_t i;
+	int rc;
+
+	for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		printf("== the storage bitmap has too many pages, %u\n", i);
+		snprintf(text, sizeof(text), "cp clean.img c.img && truncate "
+		    "-s %s c.img && cp c.img f.img", t[i].size);
+		CHECK(sh(text) == 0);
+		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
+		xr = advfs_rec_find(&rb.bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS,
+		    sizeof(*xr), NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(t[i].pages);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_RBMT, 0, &rb);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(fsck("-n f.img") == 4);
+		snprintf(text, sizeof(text), "the storage bitmap has %u pages, "
+		    "but the volume needs only 1", t[i].pages);
+		CHECK(strstr(out, text) != NULL);
+		CHECK(sh("cp f.img g.img") == 0);
+		CHECK(fsck("-p g.img") == 4);
+		CHECK(sh("cmp f.img g.img") == 0);
+		CHECK(fsck("-y f.img") == 1);
+		CHECK(fsck("--strict f.img") == 0);
+		CHECK(sh("cmp f.img c.img") == 0);
+	}
+
+	/* A part of the device is missing, so the bitmap is the right one */
+	printf("== the storage bitmap is made for a larger device\n");
+	CHECK(sh("rm -f big.img && truncate -s 1G big.img") == 0);
+	CHECK(sh(MKFS_PATH " -F big.img && truncate -s 700M big.img") == 0);
+	(void)fsck("-y big.img");
+	CHECK(strstr(out, "but the volume needs only") == NULL);
+	CHECK(open_dom(&dom, "big.img") == ADVFS_E_OK);
+	CHECK(dom.vol[0].rsv[ADVFS_RSV_SBM].npages == 3);
+	advfs_dom_close(&dom);
+	CHECK(sh("rm big.img") == 0);
+}
+
 /*
  * The volume says that its storage bitmap is where a file has its block.  The
  * map of the file is a good one, so -y moves it.
@@ -2267,6 +2325,9 @@ test_maps(void)
 	CHECK(sh("cmp u.img w.img") == 0);
 	rc = fsck("-y u.img");
 	CHECK(rc == 1 || rc == 4);
+	/* The length is not corrected as long as the place is wrong */
+	CHECK(strstr(out, "the storage bitmap has 2 pages, but the volume "
+	    "needs only 1\n") != NULL);
 	CHECK(sh("mkdir sm") == 0);
 	CHECK(fsck("-S sm u.img") == 0);
 	CHECK(sh("cat sm/lost+found/*20 sm/lost+found/*21") == 0);
@@ -5422,6 +5483,7 @@ main(void)
 	size_rounds(10);
 	test_sbm_long();
 	size_rounds(11);
+	test_sbm_pages();
 	test_sbm_file();
 	size_second();
 	doubtful_size();
