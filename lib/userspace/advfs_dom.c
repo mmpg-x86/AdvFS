@@ -964,8 +964,8 @@ map_add_entry(advfs_dom_t *dom, advfs_map_t *map, const advfs_cell_ref_t *c,
 /*
  * Read the extent map that starts in the mcell prim.  On an error the map
  * has everything in front of it; a run outside of the volume becomes a hole.
- * tag_num is what the chained mcells must have; the tags of reserved bitfiles
- * are not compared.
+ * tag_num is what the chained mcells must have, or ADVFS_MAP_ANY_TAG; the tags
+ * of reserved bitfiles are not compared.
  */
 int
 advfs_map_load(advfs_dom_t *dom, enum advfs_rsv file,
@@ -999,7 +999,8 @@ advfs_map_load(advfs_dom_t *dom, enum advfs_rsv file,
 			return map_fail(map, ADVFS_MAP_CHAIN,
 			    "continues on a damaged BMT page");
 		mc = &pg->bsMCA[cur.cell];
-		if (file == ADVFS_RSV_BMT && ADVFS_R32(mc->tag.num) != tag_num)
+		if (file == ADVFS_RSV_BMT && tag_num != ADVFS_MAP_ANY_TAG &&
+		    ADVFS_R32(mc->tag.num) != tag_num)
 			return map_fail(map, ADVFS_MAP_CHAIN,
 			    "continues in the mcell of another file");
 

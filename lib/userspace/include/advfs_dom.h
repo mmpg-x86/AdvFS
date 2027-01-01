@@ -269,7 +269,9 @@ int  advfs_rsv_write(advfs_dom_t *dom, uint32_t vd, enum advfs_rsv file,
 void *advfs_rec_find(const advfs_mcell_t *mc, uint32_t type, size_t min,
     uint32_t *len);
 
-/* Extent maps.  file says which table the mcells are in, RBMT or BMT. */
+/* Extent maps.  file says which table the mcells are in, RBMT or BMT.  With
+ * ADVFS_MAP_ANY_TAG the map goes on in mcells of any file. */
+#define ADVFS_MAP_ANY_TAG	0	/* no file has it */
 int  advfs_map_load(advfs_dom_t *dom, enum advfs_rsv file,
     const advfs_cell_ref_t *prim, uint32_t tag_num, advfs_map_t *map);
 void advfs_map_free(advfs_map_t *map);

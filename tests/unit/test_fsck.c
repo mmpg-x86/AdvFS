@@ -5241,6 +5241,12 @@ test_named_cells(bool deleted)
  *	11 as 2, with another sequence number in both, and a third one has the
  *	   wrong tag with one more.  The map goes on as long as the number is the
  *	   same, so a new tag has to go to all three.
+ *	12 the wrong tag is in all mcells, and one without extents is between
+ *	   them.  The map goes on behind it.
+ *	13 as 12, but one in the middle has lost its extents.  The repair of the
+ *	   map would free it.
+ *	14 as 11, and another file has one of its blocks.  For the copy it gets
+ *	   a shorter map, and its old mcells become free.
  */
 static void
 test_part_tags(void)
@@ -5254,10 +5260,10 @@ test_part_tags(void)
 	advfs_bmt_page_t pg;
 	advfs_mcell_id_t chain;
 	advfs_dom_t dom;
-	uint32_t k;
+	uint32_t k, i;
 	int rc;
 
-	for (k = 0; k < 12; k++) {
+	for (k = 0; k < 15; k++) {
 		printf("== parts of a file with another tag, %u\n", k);
 		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
 		    0);
@@ -5267,6 +5273,9 @@ test_part_tags(void)
 		if (k != 1)
 			rc |= add_file(&dom, 1, 13, S_IFREG | 0644U, 5,
 			    "live\n", true);
+		if (k == 14)
+			rc |= add_file(&dom, 2, 5, S_IFREG | 0644U, ADVFS_PGSZ,
+			    "", true);
 		rc |= add_names(&dom, names, tags, 2);
 		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
 		rc |= make_long(&dom, 0, 10, pages);
@@ -5298,7 +5307,7 @@ test_part_tags(void)
 		    &pg);
 		pg.bsMCA[k != 1 ? 0 : 11].tag.num = ADVFS_W32(k >= 4 &&
 		    k < 10 ? 30 : 13);
-		if (k == 11)
+		if (k >= 11)
 			pg.bsMCA[0].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 3U);
 		if (k == 3) {
 			xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
@@ -5341,7 +5350,19 @@ test_part_tags(void)
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0],
 			    &pg);
 		}
-		if (k == 11) {
+		if (k == 14) {
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+			xr = advfs_rec_find(&pg.bsMCA[2], ADVFS_BSR_XTNTS,
+			    sizeof(*xr), NULL);
+			CHECK(xr != NULL);
+			if (xr == NULL)
+				return;
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(LONG + 30U);
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE,
+			    &pg);
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 5U, 1, false);
+		}
+		if (k == 11 || k == 14) {
 			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT,
 			    chain.page, &pg);
 			CHECK(pg.bsMCA[chain.cell].tag.num == ADVFS_W32(10));
@@ -5356,6 +5377,29 @@ test_part_tags(void)
 			pg.bsMCA[5].tag.num = ADVFS_W32(13);
 			pg.bsMCA[5].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 4U);
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[1],
+			    &pg);
+		} else if (k >= 12) {
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0],
+			    &pg);
+			for (i = 4; i < 4U + LONG_CELLS; i++) {
+				CHECK(pg.bsMCA[i].tag.num == ADVFS_W32(10));
+				pg.bsMCA[i].tag.num = ADVFS_W32(13);
+				pg.bsMCA[i].tag.seq = ADVFS_W32(
+				    ADVFS_TD_IN_USE | 3U);
+			}
+			i = 5;
+			if (k == 12) {
+				i = 20;
+				pg.bsMCA[i] = pg.bsMCA[5];
+				pg.bsMCA[5].nextMCId.cell = i & 0x1fU;
+			}
+			xx = advfs_rec_find(&pg.bsMCA[i],
+			    ADVFS_BSR_XTRA_XTNTS, sizeof(*xx), NULL);
+			CHECK(xx != NULL);
+			if (xx == NULL)
+				return;
+			xx->xCnt = 0;
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0],
 			    &pg);
 		} else if (k >= 8) {
 			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT,
@@ -5389,7 +5433,7 @@ test_part_tags(void)
 			    "went on there\n") != NULL);
 			continue;
 		}
-		if (k == 11) {
+		if (k == 11 || k == 12 || k == 14) {
 			/* Whole, with its old tag or another one */
 			CHECK(fsck("-y d.img") == 1);
 			CHECK(fsck("--strict d.img") == 0);
@@ -5404,7 +5448,10 @@ test_part_tags(void)
 			CHECK(fsck("-y d.img") == 4);
 			CHECK(k != 8 || strstr(out, "tag 10: blocks 2050-2050 "
 			    "of volume 1, for its page ") != NULL);
-			CHECK(strstr(out, "So all of this is undone") != NULL);
+			CHECK(strstr(out, k == 9 ? "can be of another file" :
+			    k == 13 ? " was of a file that got its tag back, "
+			    "and would be freed" : "So all of this is undone")
+			    != NULL);
 			CHECK(sh("cmp d.img d2.img") == 0);
 			continue;
 		}
@@ -5429,6 +5476,45 @@ test_part_tags(void)
 }
 
 /*
+ * A symlink without a target and without a name has lost its tag.  It gets one
+ * again, and is removed then as one that was never finished.
+ */
+static void
+test_lost_empty(void)
+{
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== an empty symlink with the tag of another file\n");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 13, S_IFREG | 0644U, 5, "live\n", true);
+	rc |= add_file(&dom, 1, 10, S_IFLNK | 0777U, 0, "", false);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.xCnt = ADVFS_W16(1);
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	pg.bsMCA[1].tag.num = ADVFS_W32(13);
+	pg.bsMCA[1].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 3U);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+
+	CHECK(fsck("-y d.img") == 1);
+	CHECK(strstr(out, "but the tag does not lead to it: repairing") !=
+	    NULL);
+	CHECK(strstr(out, "has no name and is empty: repairing") != NULL);
+	CHECK(fsck("--strict d.img") == 0);
+}
+
+/*
  * Two lost files have the number of a third one in their tags, but not the same
  * sequence number.  The map of the first one leads to the mcells of the other,
  * and nobody knows which one has them: neither must lose them for a new tag.
@@ -5437,8 +5523,8 @@ static void
 test_two_lost(void)
 {
 	static const uint32_t pages[2] = { 3, 3 };
-	static const char *const names[] = { "other" };
-	static const uint32_t tags[] = { 13 };
+	static const char *const names[] = { "other", "one", "two" };
+	static const uint32_t tags[] = { 13, 10, 14 };
 	advfs_tag_record_t rec;
 	advfs_extent_rec_t *xr;
 	advfs_bmt_page_t pg;
@@ -5452,7 +5538,7 @@ test_two_lost(void)
 	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
 	rc |= add_file(&dom, 1, 13, S_IFREG | 0644U, 5, "live\n", true);
 	rc |= add_file(&dom, 2, 14, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
-	rc |= add_names(&dom, names, tags, 1);
+	rc |= add_names(&dom, names, tags, 3);
 	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
 	rc |= advfs_sbm_modify(&dom, 1, BLK + 14U, 1, false);
 	rc |= make_long(&dom, 0, 10, pages);
@@ -6639,6 +6725,7 @@ main(void)
 	test_lost_tags();
 	test_lost_name();
 	test_part_tags();
+	test_lost_empty();
 	test_two_lost();
 	test_part_dir(0);
 	test_part_dir(1);
