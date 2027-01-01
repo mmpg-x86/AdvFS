@@ -17,6 +17,9 @@
  * whole check of the result has nothing more to repair.  The replayed journal
  * is written before them.
  *
+ * Of volumes made by Tru64 UNIX only the log is written, and only if there is
+ * nothing else to repair.
+ *
  * Space and files that nothing refers to are leaks.  A crash can leave them
  * behind and they do no harm, so they do not make a volume unclean, unless
  * --strict is given.
@@ -182,21 +185,27 @@ reset(advfs_dom_t *dom)
 	return EX_OPER;
 }
 
-/*
- * Write the changes.  A signal has to wait: half of them on the disk is worse
- * than before.  With empty the old records of the journal go, too.
- */
-static int
-write_out(advfs_dom_t *dom, bool empty)
+/* A signal has to wait: half of the changes on the disk is worse than before */
+static void
+signals_hold(sigset_t *old)
 {
-	sigset_t set, old;
-	int rc, ret = EX_CLEAN;
+	sigset_t set;
 
 	sigemptyset(&set);
 	sigaddset(&set, SIGHUP);
 	sigaddset(&set, SIGINT);
 	sigaddset(&set, SIGTERM);
-	(void)sigprocmask(SIG_BLOCK, &set, &old);
+	(void)sigprocmask(SIG_BLOCK, &set, old);
+}
+
+/* Write the changes.  With empty the old records of the journal go, too. */
+static int
+write_out(advfs_dom_t *dom, bool empty)
+{
+	sigset_t old;
+	int rc, ret = EX_CLEAN;
+
+	signals_hold(&old);
 	rc = advfs_dom_commit(dom);
 	if (rc != ADVFS_E_OK) {
 		printf("[ERR]  writing the changes failed; run fsck again\n");
@@ -493,13 +502,113 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict, bool drop)
 	return EX_FIXED;
 }
 
-/* A domain made by Tru64 UNIX: only -n */
-static int
-run_tru64(advfs_dom_t *dom, bool verbose, bool strict)
-{
-	advfs_check_res_t r;
+/* What is to be repaired on a domain made by Tru64 UNIX */
+struct t64_job {
+	enum mode	 mode;
+	const advfs_check_res_t *res;
+	bool		 wrote;
+	int		 ret;
+};
 
-	advfs_t64_check(dom, stdout, verbose, &r);
+/* Why the changes in the log of a domain cannot be written, or NULL */
+static const char *
+t64_refuse(const struct t64_job *job, const advfs_t64_t *t)
+{
+	const advfs_check_res_t *r = job->res;
+	uint32_t i;
+
+	if (r->nio > 0)
+		return "Not everything could be read";
+	if (r->nerr > 0)
+		return "A volume made by Tru64 UNIX with errors cannot be "
+		    "repaired yet";
+	if (t->older)
+		return "Volumes older than version 3 are only checked";
+	if (t->dom->nvol > 1U)
+		return "Domains with more than one volume are only checked";
+	for (i = 0; i < t->nset; i++) {
+		if (t->set[i].orig_tag != 0)
+			return "Domains with clones are only checked";
+	}
+	if (t->replay.unfinished > 0)
+		return "Only Tru64 UNIX can take back the changes that were "
+		    "not finished";
+	/* What is in those pages is lost then */
+	if (job->mode == M_PREEN && t->replay.torn &&
+	    t->replay.left > ADVFS_T64_LOG_WRITE)
+		return "The last changes can be missing, so this needs -y";
+	if (job->mode == M_PREEN && t->replay.newer > 0)
+		return "The log seems to be older than the disk, but a power "
+		    "cut can look like this too, so this needs -y to replay "
+		    "the log";
+	if (job->mode == M_PREEN && t->replay.unsure)
+		return "The log can be older than the disk, so this needs -y";
+	return NULL;
+}
+
+/* The domain was checked, with the changes of its log in memory: write them */
+static void
+t64_repair(void *arg, advfs_t64_t *t)
+{
+	struct t64_job *job = arg;
+	const char *why;
+	sigset_t old;
+	int rc;
+
+	/* An unmounted domain has them on the disk, but a log of version 4 can
+	 * still be replayed */
+	if (job->res->nerr == 0 && !t->replay.crash && t->replay.pages == 0 &&
+	    t->replay.unfinished == 0)
+		return;
+	why = t64_refuse(job, t);
+	if (why != NULL) {
+		printf("%s: nothing was written.\n", why);
+		job->ret = job->res->nio > 0 ? EX_OPER : EX_LEFT;
+		return;
+	}
+	if (advfs_dom_in_use(t->dom)) {
+		job->ret = EX_OPER;
+		return;
+	}
+	printf("The log is written to the volume now.  You should have a copy "
+	    "of the volume.\n");
+	signals_hold(&old);
+	rc = advfs_t64_replay_write(t);
+	(void)sigprocmask(SIG_SETMASK, &old, NULL);
+	job->wrote = rc == ADVFS_E_OK;
+	if (rc == ADVFS_E_OK)
+		return;
+	job->ret = EX_OPER;
+	if (rc == ADVFS_E_CORRUPT || rc == ADVFS_E_NOMEM)
+		printf("[ERR]  %s: nothing was written\n",
+		    rc == ADVFS_E_NOMEM ? "not enough memory" :
+		    "the log cannot be written to this volume");
+	else
+		printf("[ERR]  writing the changes failed; run fsck again\n");
+}
+
+/* A domain made by Tru64 UNIX */
+static int
+run_tru64(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict)
+{
+	struct t64_job job = { mode, NULL, false, EX_CLEAN };
+	advfs_check_res_t r;
+	FILE *none;
+
+	job.res = &r;
+	advfs_t64_check_then(dom, stdout, verbose, &r,
+	    mode == M_CHECK ? NULL : t64_repair, &job);
+	/* What counts is what is on the disk now.  It is the same as before, so
+	 * say it only once. */
+	if (job.wrote) {
+		none = fopen("/dev/null", "w");
+		advfs_t64_check(dom, none != NULL ? none : stdout, verbose,
+		    &r);
+		if (none != NULL)
+			(void)fclose(none);
+		if (none != NULL && (r.nerr > 0 || r.fatal))
+			advfs_t64_check(dom, stdout, verbose, &r);
+	}
 	if (r.nio > 0)
 		printf("%u read errors: the device may be failing, copy it "
 		    "first.\n", r.nio);
@@ -525,12 +634,18 @@ run_tru64(advfs_dom_t *dom, bool verbose, bool strict)
 		printf("NOT KNOWN: not everything could be read\n");
 		return EX_OPER;
 	}
+	if (job.ret == EX_OPER)
+		return EX_OPER;		/* it was said why */
+	if (job.ret != EX_CLEAN) {
+		printf("NOT CLEAN: the log has to be replayed\n");
+		return job.ret;
+	}
 	if (r.nleak > 0) {
-		printf("%s: %u leaks\n", strict ? "NOT CLEAN" : "CLEAN",
-		    r.nleak);
+		printf("%s: %s%u leaks\n", strict ? "NOT CLEAN" : "CLEAN",
+		    job.wrote ? "the log was replayed, " : "", r.nleak);
 		return strict ? EX_LEFT : EX_CLEAN;
 	}
-	printf("CLEAN\n");
+	printf("CLEAN%s\n", job.wrote ? ": the log was replayed" : "");
 	return EX_CLEAN;
 }
 
@@ -609,8 +724,8 @@ main(int argc, char *argv[])
 	/* Messages of the library go to stderr: keep the order */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (advfs_dom_open(&dom, &argv[i], argc - i,
-	    mode != M_CHECK ? ADVFS_DOM_RW :
-	    ADVFS_DOM_TRU64) != ADVFS_E_OK)
+	    ADVFS_DOM_TRU64 | (mode != M_CHECK ? ADVFS_DOM_RW : 0)) !=
+	    ADVFS_E_OK)
 		return EX_OPER;
 	if (!dom.tru64 && no_advfs(&dom)) {
 		advfs_dom_close(&dom);
@@ -629,7 +744,7 @@ main(int argc, char *argv[])
 		ret = ret == ADVFS_E_OK ? EX_CLEAN :
 		    ret == ADVFS_E_CORRUPT ? EX_LEFT : EX_OPER;
 	} else if (dom.tru64) {
-		ret = run_tru64(&dom, verbose, strict);
+		ret = run_tru64(&dom, mode, verbose, strict);
 	} else {
 		ret = run(&dom, mode, verbose, strict, drop);
 	}

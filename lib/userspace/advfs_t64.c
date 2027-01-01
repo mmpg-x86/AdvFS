@@ -71,11 +71,11 @@ static int
 bytes_read(const advfs_t64_t *t, uint32_t vd, uint64_t off, void *buf,
     size_t len)
 {
-	const advfs_volume_t *v = advfs_dom_vol(t->dom, vd);
+	advfs_volume_t *v = advfs_dom_vol(t->dom, vd);
 
 	if (v == NULL)
 		return ADVFS_E_CORRUPT;
-	return v->io.read(v->io.ctx, off, buf, len) == 0 ? ADVFS_E_OK :
+	return advfs_vol_read(v, off, buf, len) == 0 ? ADVFS_E_OK :
 	    ADVFS_E_IO;
 }
 
@@ -93,13 +93,13 @@ page_read(const advfs_t64_t *t, const advfs_map_t *map, uint32_t page,
 }
 
 /*
- * An mcell of a file, or with rsvd one of a reserved bitfile.  The header of
- * its page is not looked at: with a damaged one the mcells can still be good,
- * and each has the tag that it must have.
+ * Where an mcell of a file is, or with rsvd one of a reserved bitfile.  The
+ * header of its page is not looked at: with a damaged one the mcells can still
+ * be good, and each has the tag that it must have.
  */
 static int
-cell_read(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *c,
-    advfs_mcell_t *mc)
+cell_place(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *c,
+    uint64_t *off)
 {
 	const advfs_volume_t *v = advfs_dom_vol(t->dom, c->vd);
 	const bool own_bmt = t->version >= ADVFS_T64_RBMT_VERSION;
@@ -117,8 +117,19 @@ cell_read(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *c,
 		blk = r->blk + (uint64_t)(c->page - r->page) *
 		    ADVFS_T64_PG_BLKS;
 	}
-	return bytes_read(t, c->vd, blk * ADVFS_BS_BLKSIZE +
-	    offsetof(advfs_bmt_page_t, bsMCA) + c->cell * sizeof(*mc), mc,
+	*off = blk * ADVFS_BS_BLKSIZE + offsetof(advfs_bmt_page_t, bsMCA) +
+	    c->cell * sizeof(advfs_mcell_t);
+	return ADVFS_E_OK;
+}
+
+static int
+cell_read(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *c,
+    advfs_mcell_t *mc)
+{
+	uint64_t off;
+	int rc = cell_place(t, rsvd, c, &off);
+
+	return rc != ADVFS_E_OK ? rc : bytes_read(t, c->vd, off, mc,
 	    sizeof(*mc));
 }
 
@@ -182,6 +193,31 @@ chain_find(const advfs_t64_t *t, bool rsvd, const advfs_cell_ref_t *prim,
 	}
 	*broken = true;
 	return NULL;
+}
+
+int
+advfs_t64_vol_attr(const advfs_t64_t *t, uint32_t vd, advfs_vol_attr_t *va,
+    uint64_t *off)
+{
+	advfs_cell_ref_t c = { vd, 0, ADVFS_T64_CELL_RBMT };
+	struct loop loop = { { 0, 0, 0 }, 0, 0 };
+	const void *rec;
+	advfs_mcell_t mc;
+
+	while (!in_loop(&loop, &c) && cell_place(t, true, &c, off) ==
+	    ADVFS_E_OK && bytes_read(t, c.vd, *off, &mc, sizeof(mc)) ==
+	    ADVFS_E_OK) {
+		rec = advfs_rec_find(&mc, ADVFS_BSR_VD_ATTR, sizeof(*va), NULL);
+		if (rec != NULL) {
+			memcpy(va, rec, sizeof(*va));
+			*off += (uint64_t)((const uint8_t *)rec -
+			    (const uint8_t *)&mc);
+			return c.vd == vd ? ADVFS_E_OK : ADVFS_E_CORRUPT;
+		}
+		if (!cell_next(&mc, &c))
+			break;
+	}
+	return ADVFS_E_CORRUPT;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1462,12 +1498,13 @@ vols_identify(advfs_t64_t *t)
 			v->dev_pgs = PERM / ADVFS_T64_PG_BLKS;
 		v->pgs = v->dev_pgs;
 		t->max_pgs += v->dev_pgs;
-		if (v->io.read(v->io.ctx, (uint64_t)MSFS_RESERVED_BLKS *
+		if (advfs_vol_read(v, (uint64_t)MSFS_RESERVED_BLKS *
 		    ADVFS_BS_BLKSIZE, &pg, sizeof(pg)) != 0)
 			continue;
 		if (version_of(&pg) >= FIRST_VALID_FS_VERSION &&
 		    version_of(&pg) <= LAST_VALID_FS_VERSION)
 			cnt[version_of(&pg)]++;
+		t->older |= pg.megaVersion < FIRST_VALID_FS_VERSION;
 		idx[i] = vol_index(&pg);
 		for (k = 0; k < i && idx[i] != 0; k++) {
 			if (idx[k] != idx[i])
@@ -1537,11 +1574,11 @@ bmt_scan(advfs_t64_t *t, advfs_volume_t *v)
 	}
 	for (at = 0; at < v->dev_pgs; at += SCAN_PGS) {
 		n = v->dev_pgs - at < SCAN_PGS ? v->dev_pgs - at : SCAN_PGS;
-		k = v->io.read(v->io.ctx, (uint64_t)at * ADVFS_PGSZ, buf,
+		k = advfs_vol_read(v, (uint64_t)at * ADVFS_PGSZ, buf,
 		    (size_t)n * ADVFS_PGSZ) != 0;
 		for (i = 0; i < n; i++) {
 			/* One bad place does not cost its neighbours */
-			if (k != 0 && v->io.read(v->io.ctx, (uint64_t)(at + i) *
+			if (k != 0 && advfs_vol_read(v, (uint64_t)(at + i) *
 			    ADVFS_PGSZ, buf + (size_t)i * ADVFS_PGSZ,
 			    ADVFS_PGSZ) != 0)
 				continue;
@@ -1675,6 +1712,7 @@ log_apply(advfs_t64_t *t, bool raw)
 	int rc;
 
 	log_state(t, &crash, &need);
+	t->replay.crash = crash;
 	if (!need)
 		return ADVFS_E_OK;
 	rc = advfs_t64_replay(t, NULL, &t->replay);
@@ -1736,6 +1774,21 @@ log_apply(advfs_t64_t *t, bool raw)
 		    t->replay.left <= ADVFS_T64_LOG_WRITE ?
 		    "After a crash that is normal." : "These are many for one "
 		    "write, so the last changes can be missing.");
+	if (crash && rc == ADVFS_E_OK && t->replay.newer > 0)
+		note(t, "%u pages on the disk already have changes that are "
+		    "left out.  So the log was damaged after they were "
+		    "written, or in rare cases a power cut has left that.  "
+		    "With the log they go back to older contents.",
+		    t->replay.newer);
+	else if (crash && rc == ADVFS_E_OK && t->replay.maybe > 0)
+		note(t, "%u pages on the disk look as if they already have "
+		    "changes that are left out.  A crash can leave that.  But "
+		    "if the log was damaged, these pages go back to older "
+		    "contents.", t->replay.maybe);
+	else if (crash && rc == ADVFS_E_OK && t->replay.unsure)
+		note(t, "It is not known whether pages on the disk already "
+		    "have changes that are left out.  With the log these would "
+		    "go back to older contents.");
 	return ADVFS_E_OK;
 }
 

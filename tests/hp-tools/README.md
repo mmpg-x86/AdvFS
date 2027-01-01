@@ -53,6 +53,9 @@ for a page of the BMT that only a record in the log adds is damage to it.
 The log itself stays as it is, and the volume stays marked as mounted. Replaying
 it again does the same again.
 
+`recover` also replays the changes of a file that is being deleted, as
+`bs_map_bf()` of HP does in a recovery.
+
 A transaction that was not finished has to be undone. That needs most of the
 kernel, so `recover` stops there with exit status 2.
 
@@ -74,10 +77,18 @@ the kernel module. HP's recovery replays what it wrote, and every byte is
 compared, so the writer and the recovery are checked against each other. The
 Makefile builds the library as `build/log-writer.so`, and the test calls it from
 Python. It has small and large records, a log that goes round, pages that are
-lost or torn in a crash, and random records. `make check` runs it. After that it
-can be run alone with another seed:
+lost or torn in a crash, two records that are on their way at once, a recovery
+that starts at a record which is not complete, and random records. `make check` runs it. After that it can be run
+alone with another seed:
 
     python3 test-log-writer.py 7
+
+`test-repaired-log.py` tests the record that `fsck_advfs -p` adds to a log. It
+repairs a generated volume of version 3 or 4 which lacks a page of the last
+write to its log. Then it adds up to 700 changes with a clean unmount and runs
+`recover`. That must change nothing. HP's recovery looks for the end of the log
+with a binary search, so the missing page is mostly one that the search looks
+at. `make check` runs it too. It takes a seed like the test above.
 
 ## What fixfdmn gets wrong, or does not know
 

@@ -11,7 +11,8 @@
 #   check.py   from tests/tru64-image, has to be there
 #   fixfdmn    HP's checker, from tests/hp-tools
 #   recover    the recovery of HP's kernel, from there too
-# fsck_advfs -n looks at each volume as well.
+# fsck_advfs -n looks at each volume as well. After a crash fsck_advfs -y writes
+# the log, as the recovery of HP does, and the module mounts some of these volumes.
 # kernel modules: dm-delay
 set -u
 [ -f /images/check.py ] || exit 77
@@ -134,6 +135,26 @@ def hp_recovery(img, what):
         fail('%s: recovery of HP: %d: %s' % (what, r.returncode, r.stdout[-300:]))
         return None
     return open('/tmp/hp.img', 'rb').read()
+
+def repair(img, what, hp):
+    """@hp: the same volume after the recovery of HP. Only the state in the first
+    page of the RBMT and one page of the log are not the same."""
+    path = '/tmp/repair.img'
+    with open(path, 'wb') as f:
+        f.write(img)
+    r = run('/opt/advfs/fsck_advfs', '-y', path)
+    again = run('/opt/advfs/fsck_advfs', '-n', path)
+    new = open(path, 'rb').read()
+    # What is left of deleted files is an error that -y does not repair yet
+    if r.returncode == 4 and new == img and re.search(r'\d+ deleted files, or ends of files, still have', r.stdout):
+        return img
+    other = [i for i in range(0, len(new), PG) if new[i:i + PG] != hp[i:i + PG]] if hp else []
+    if r.returncode or again.returncode or len(other) > 2 or \
+            any(i != 2 * PG and new[i + 4:i + 8] != b'\3\0\0\0' for i in other):
+        fail('%s: fsck_advfs -y: %d, then %d, other pages %s: %s' % (
+            what, r.returncode, again.returncode, other[:9], r.stdout[-600:]))
+        return img
+    return new
 
 def fallocate(fd, mode, off, n):
     libc = ctypes.CDLL(None, use_errno=True)
@@ -2313,10 +2334,14 @@ def crashes(rnd, name, old, opts, count, seconds, tight):
             n = stop
             crash = bytes(disk)
             what = '%s, crash after write %d of %d' % (name, n, len(log))
+            img = None
             if os.access('/images/recover', os.X_OK):
                 img = hp_recovery(crash, what)
                 if img:
                     judge(img, what + ', recovery of HP', True, not done % 4)
+            new = repair(crash, what, img)
+            if done % 2:
+                crash, what = new, what + ', after fsck_advfs -y'
             put(crash, have)
             have = None
             if not mount(opts):
@@ -2404,10 +2429,14 @@ def name_crashes(rnd, name, old, opts, count, seconds):
             pos = stop
             crash = bytes(disk)
             what = '%s, new names, crash after write %d of %d' % (name, pos, len(log))
+            img = None
             if os.access('/images/recover', os.X_OK):
                 img = hp_recovery(crash, what)
                 if img:
                     judge(img, what + ', recovery of HP', True, not done % 4, True)
+            new = repair(crash, what, img)
+            if done % 2:
+                crash, what = new, what + ', after fsck_advfs -y'
             put(crash, have)
             have = None
             if not mount(opts):
