@@ -5019,10 +5019,12 @@ old_tag(struct ck *ck, struct stray *x)
 	xr = advfs_rec_find(&pg.bsMCA[x->ref.cell], ADVFS_BSR_XTNTS,
 	    sizeof(*xr), NULL);
 	n = xr == NULL ? 0 : ADVFS_R16(xr->firstXtnt.xCnt);
-	if (n == 0 || n > ADVFS_BMT_XTNTS)
+	if (xr == NULL || n > ADVFS_BMT_XTNTS)
 		return false;
-	page = ADVFS_R32(xr->firstXtnt.bsXA[n - 1U].bfPage);
-	open = xr->firstXtnt.bsXA[n - 1U].vdBlk != ADVFS_W32(ADVFS_XTNT_TERM);
+	/* With several volumes the module leaves the first one empty */
+	page = n == 0 ? 0 : ADVFS_R32(xr->firstXtnt.bsXA[n - 1U].bfPage);
+	open = n > 0 && xr->firstXtnt.bsXA[n - 1U].vdBlk !=
+	    ADVFS_W32(ADVFS_XTNT_TERM);
 	c.vd = ADVFS_R32(xr->chainVdIndex);
 	c.page = xr->chainMCId.page;
 	c.cell = xr->chainMCId.cell;

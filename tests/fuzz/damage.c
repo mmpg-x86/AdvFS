@@ -8,6 +8,7 @@
  *	damage any seed image ...	and also files, parents and the root
  *	damage map seed image ...	mix up the mcells of two extent maps
  *	damage tags seed image ...	damage the tag directory
+ *	damage first seed image ...	another tag in the first mcell of a file
  *	damage list image ...		all files, and all names
  *	damage supers image ...		0 if the module takes all superblocks
  *	damage cells image ...		all files that the mcells know
@@ -620,6 +621,49 @@ damage_maps(advfs_dom_t *dom)
 	return true;
 }
 
+/*
+ * A file with further mcells in its extent map gets another tag in the first
+ * one, which has no extents if the domain has several volumes, and maybe in one
+ * of the others.  Mostly its own tag is lost, too.
+ */
+static bool
+damage_first(advfs_dom_t *dom)
+{
+	const struct file *x = NULL, *y;
+	const advfs_cell_ref_t *c;
+	advfs_mcell_t *mc;
+	uint32_t t, k, n;
+
+	for (t = 0; t < 40000U; t++) {
+		x = &file[rnd(nfile)];
+		if (x->f.map.ncell > 1U)
+			break;
+	}
+	if (t == 40000U)
+		return false;
+	printf("file %u:", x->num);
+	if (percent(85))
+		damage(dom, x, x, percent(80) ? TAG_CLEAR : TAG_SEQ);
+	n = percent(70) ? 1U : 2U;
+	for (k = percent(85) ? 0 : 1U; n-- > 0;
+	    k = 1U + rnd(x->f.map.ncell - 1U)) {
+		c = &x->f.map.cell[k];
+		mc = cell_get(dom, c);
+		if (mc == NULL)
+			continue;
+		y = &file[rnd(nfile)];
+		printf(" tag-%u.%u", c->page, c->cell);
+		mc->tag.num = ADVFS_W32(percent(80) ? y->num :
+		    y->num + nfile);
+		if (percent(30))
+			mc->tag.seq = ADVFS_W32(y->seq + rnd(2));
+		cell_put(dom, c);
+	}
+	if (percent(15))
+		damage(dom, x, x, percent(50) ? CHAIN_BYTE : MAP);
+	return true;
+}
+
 /* All of the superblock of a volume is gone */
 static void
 damage_super(advfs_dom_t *dom)
@@ -701,6 +745,11 @@ do_damage(char *const paths[], int n, const char *kind)
 	scan(&dom);
 	if (nfile > 0 && strcmp(kind, "map") == 0) {
 		if (!damage_maps(&dom))
+			return 3;
+		goto write;
+	}
+	if (nfile > 0 && strcmp(kind, "first") == 0) {
+		if (!damage_first(&dom))
 			return 3;
 		goto write;
 	}
@@ -1174,8 +1223,8 @@ main(int argc, char *argv[])
 	if (strcmp(what, "cells") == 0)
 		return do_cells(argv + 2, argc - 2);
 	if (argc < 4) {
-		fprintf(stderr, "usage: damage build|long|dir|any|map|tags "
-		    "seed image ...\n       damage list|supers|cells image "
+		fprintf(stderr, "usage: damage build|long|dir|any|map|tags|"
+		    "first seed image ...\n       damage list|supers|cells image "
 		    "...\n");
 		return 16;
 	}

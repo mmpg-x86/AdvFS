@@ -3,14 +3,17 @@
 #
 # A new fsck_advfs must not lose a file that an older one keeps.  Both repair
 # copies of the same damaged volumes, and the files that are left are compared.
-"""Usage: compare.py old-fsck new-fsck [-j jobs] [-k dir|any|map|tags|all]
+"""Usage: compare.py old-fsck new-fsck [-j jobs] [-k kind]
                   [-o file] [first [count]]
+
+The kinds are dir, any, map, tags, first (the first mcells of files with more of
+them, also on two volumes) and all.
 
 For each number from first on, and for each kind of damage, a volume is
 damaged and repaired with -p and -y by both.  The exit status is 1 if the new one
 has lost something, or says that nothing is wrong any more with a domain that
 cannot be mounted.  The same if only the new one says so after it has changed a
-file whose extent map had some mcells of another one.  A repair with -p that the
+file with the damage of map or first.  A repair with -p that the
 new one refuses is no loss, as -y is still possible.  With damage of the tag
 directory it also is a loss if the new one frees a file that was good before the
 damage and is still complete, also when the old one does the same.  With -o
@@ -57,7 +60,7 @@ def keep_programs(top):
 
 def make_volumes(top):
     """New small ones, and those of tests/old-volumes with many files"""
-    vols = {'new': [], 'long': [], 'clean': [], 'other': []}
+    vols = {'new': [], 'long': [], 'clean': [], 'other': [], 'two': []}
     for kind, how, i in [('new', 'build', i) for i in range(NEW_VOLUMES)] + \
             [('long', 'long', i) for i in range(LONG_VOLUMES)]:
         path = os.path.join(top, '%s%d.img' % (kind, i))
@@ -82,6 +85,8 @@ def make_volumes(top):
                 copy([paths[-1] + '.full'], [paths[-1]])
                 os.unlink(paths[-1] + '.full')
             vols[kind].append(paths)
+            if len(paths) > 1:
+                vols['two'].append(paths)
     return vols
 
 
@@ -187,7 +192,9 @@ def compare(job):
     kind, seed = job
     rng = random.Random(seed)
     x = rng.random()
-    base = rng.choice(volumes['long' if kind == 'map' else
+    base = rng.choice(volumes['long' if kind == 'map' or
+                              kind == 'first' and x < .3 else
+                              'two' if kind == 'first' else
                               'new' if x < .76 else 'clean' if x < .9 else
                               'other'])
     res = {'kind': kind, 'seed': seed,
@@ -231,7 +238,7 @@ def compare(job):
                 got[who] = rc, listing(vols), data(vols) != before, \
                     freed(good, parts, rc, vols)
                 # It says that all is well, but a file is not what it was
-                wrong[who] = kind == 'map' and rc in (0, 1) and \
+                wrong[who] = kind in ('map', 'first') and rc in (0, 1) and \
                     any(got[who][1][0].get(k) != v for k, v in first.items()
                         if v[0] != DIR)
             # Of the new one: a domain without errors that cannot be mounted
@@ -248,6 +255,11 @@ def compare(job):
                 # a copy of an mcell
                 lost = [x for x in lost if x[1][0] == DIR and
                         x[0] in whole or x[1][0] != DIR and
+                        x[1] in first.values() and x[1] not in f2.values()]
+            elif kind == 'first':
+                # Not a file with the first pages of one that is whole in the
+                # new one
+                lost = [x for x in lost if x[1][0] == DIR or
                         x[1] in first.values() and x[1] not in f2.values()]
             res[mode] = {
                 'freed': [] if refuses else freed2,
@@ -272,14 +284,14 @@ def main():
     p.add_argument('new')
     p.add_argument('-j', dest='jobs', type=int, default=4)
     p.add_argument('-k', dest='kind',
-                   choices=('dir', 'any', 'map', 'tags', 'all'),
+                   choices=('dir', 'any', 'map', 'tags', 'first', 'all'),
                    default='all')
     p.add_argument('-o', dest='log')
     p.add_argument('first', nargs='?', type=int, default=1)
     p.add_argument('count', nargs='?', type=int, default=200)
     args = p.parse_args()
     args.old, args.new = map(os.path.abspath, (args.old, args.new))
-    kinds = ('dir', 'any', 'map', 'tags') if args.kind == 'all' else \
+    kinds = ('dir', 'any', 'map', 'tags', 'first') if args.kind == 'all' else \
         (args.kind,)
     jobs = [(k, s) for s in range(args.first, args.first + args.count)
             for k in kinds]
