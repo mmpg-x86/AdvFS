@@ -256,8 +256,9 @@ The [common proofs](#how-it-is-proven-2) apply.
   lists and fragments. Striped files, property lists, index files, symbolic
   links and device nodes have not been tested on a real volume.
 - `fsck_advfs -n` checks the volume and `-S` copies files out. `-p` and `-y`
-  only [write its log](../20_tools/fsck_advfs.md#writing-the-log--p-and--y), for
-  a domain of one volume without clones. They do not repair damage yet, see the
+  [write its log](../20_tools/fsck_advfs.md#writing-the-log--p-and--y) and make
+  [safe repairs](../20_tools/fsck_advfs.md#safe-repairs), for a domain of one
+  volume without clones. Other damage is not repaired yet, see the
   [plan](tru64_repair_plan.md). `advfs-replay` only shows its log.
 - `advfsdb` shows the volume and does not write to it. It refuses `log`,
   `export`, `frag`, `repair`, `poke` and `--rw`.

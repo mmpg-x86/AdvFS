@@ -7,7 +7,8 @@
 [`lib/userspace/advfs_t64.c`](../../lib/userspace/advfs_t64.c),
 [`lib/userspace/advfs_check_t64.c`](../../lib/userspace/advfs_check_t64.c),
 [`lib/userspace/advfs_check_t64_rec.c`](../../lib/userspace/advfs_check_t64_rec.c),
-[`lib/userspace/advfs_check_t64_fs.c`](../../lib/userspace/advfs_check_t64_fs.c).
+[`lib/userspace/advfs_check_t64_fs.c`](../../lib/userspace/advfs_check_t64_fs.c),
+[`lib/userspace/advfs_repair_t64.c`](../../lib/userspace/advfs_repair_t64.c).
 
 ---
 
@@ -23,9 +24,10 @@ fsck_advfs -S directory volume ...
 Give all volumes of the domain.  See [Several volumes](#several-volumes).
 
 A volume made by Tru64 UNIX can be checked with `-n`, and its files can be
-copied out with `-S`.  `-p` and `-y` only write its log to the volume, for
-example after a crash.  They do not repair damage yet.  Make a copy of the
-volume first.  See [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
+copied out with `-S`.  `-p` and `-y` write its log to the volume, for example
+after a crash, and make [safe repairs](#safe-repairs).  They do not repair other
+damage yet.  Make a copy of the volume first.  See
+[Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 ## Options
 
@@ -944,7 +946,8 @@ could not be finished, for example because the target is full.
 `fsck_advfs` checks (`-n`) and copies out (`-S`) domains that Tru64 UNIX made,
 of the on-disk versions 2, 3 and 4.  With `-p` and `-y` it can also
 [write the log](#writing-the-log--p-and--y) of a domain of version 3 or 4 that
-has one volume and no clones.  It does not repair damage yet.
+has one volume and no clones, and make [safe repairs](#safe-repairs) on it.  It
+does not repair other damage yet.
 
 **Make a copy of each volume before you use `-p` or `-y`.**
 
@@ -1044,8 +1047,8 @@ These volumes were made by the generator in
 
 `[ERR]` is damage.  `[LEAK]` is lost space, or work that Tru64 finishes or
 repairs itself, for example files that it was deleting, or quota values after a
-crash, which `quotacheck` repairs.  `fsck_advfs` does not repair either of
-them yet.  Leaks stay also when `-p` or `-y` write the log.
+crash, which `quotacheck` repairs.  `-p` and `-y` repair some errors and some
+leaks, see [safe repairs](#safe-repairs).
 
 #### Exit status of the check
 
@@ -1101,6 +1104,7 @@ Blocks:
 | `Volume <v>: <k> KB belong to more than one file.` | Two maps have the same blocks. |
 | `Volume <v>: files have <k> KB that are free in the storage bitmap: ...` | Tru64 could give these blocks to another file. |
 | `Volume <v>: <k> KB are in use, but no file has them: ...` | A file can lack a part.  This is an error here, not a leak. |
+| `<n> files have no blocks for some of their pages.  These can be holes, or what is in use and no file has.` | Comes with the line above.  Then the blocks are [not freed](#safe-repairs). |
 | `Volume <v>: the storage bitmap cannot be read, ...`, `Volume <v>: page <p> of the storage bitmap has a wrong checksum.` | The storage bitmap is damaged. |
 | `Fileset "<name>": the frag file is lost: ...`, `... is damaged: ...`, `... has blocks of other files: ...` | Small files and the ends of others can be lost or wrong. |
 
@@ -1163,8 +1167,8 @@ Frags and quotas (each line begins with `Fileset "<name>":`):
 ### Writing the log: -p and -y
 
 Tru64 writes changes of metadata to its log first.  After a crash, some of them
-are only there.  `-p` and `-y` write them to their places on the volume.  This
-is the only thing that they write.
+are only there.  `-p` and `-y` write them to their places on the volume.  They
+also make [safe repairs](#safe-repairs).
 
 **Make a copy of each volume first.**  For an image:
 
@@ -1179,38 +1183,42 @@ have no checksum.  A damaged bit inside the changes themselves is not found, and
 the wrong bytes go to the volume.  Damage in the last record is not found either,
 as it looks like a crash.
 
-A volume that was not unmounted, here a copy of the generated image
-`v4-dirtylog.img`:
+For example, for a volume that was not unmounted:
 
 ```
-$ fsck_advfs -p v4-dirtylog.img
-The domain was not unmounted.  The last changes of 1 pages are taken from the log.
-[LEAK] Fileset "dirty": user 3 has 0 files with 0 blocks, but the quota file says 1 with 12304.
-[LEAK] Fileset "dirty": user 7 has 1 files with 2 blocks, but the quota file says 0 with 0.
-[LEAK] Fileset "dirty": user 8 has 1 files with 16 blocks, but the quota file says 0 with 0.
-[LEAK] Fileset "dirty": user 9 has 1 files with 12304 blocks, but the quota file says 0 with 0.
-[LEAK] Fileset "dirty": user 100 has 1 files with 16 blocks, but the quota file says 3 with 34.
-The log is written to the volume now.  You should have a copy of the volume.
-1 filesets, 15 files, 20 of 56 mcells in use
-CLEAN: the log was replayed, 5 leaks
+$ fsck_advfs -p copy.img
 ```
+
+The messages of the check come first, as with `-n`.  Then
+`The log is written to the volume now.  You should have a copy of the volume.`,
+or `The repairs are written to the volume now.  You should have a copy of the
+volume.` if there is something to repair.  The last line is `CLEAN: the log was
+replayed` or `CLEAN: repaired`.
 
 #### What happens
 
 1. The log is applied in memory, and the whole result is checked, as with `-n`.
-2. If the check finds no error and nothing else
-   [speaks against it](#when-nothing-is-written), the changed pages are written.
-3. The log gets a new, empty record right behind its end, so that the old ones
+2. If there are errors that can be counted again, or leaks, the
+   [safe repairs](#safe-repairs) are made in memory, and the result is checked
+   again.
+3. If no error is left and nothing else
+   [speaks against it](#when-nothing-is-written), the pages from the log are
+   written.
+4. The repairs go into the log as one record, and then to their places.  After a
+   crash in the middle, the next run finds all of them in the log, or none.
+5. The log gets a new, empty record right behind its end, so that the old ones
    are not replayed again.
-4. The volume is marked as unmounted.
-5. The volume is checked once more.  The last lines are about what is on it now.
+6. The volume is marked as unmounted.
+7. The volume is checked once more.  The last lines are about what is on it now.
+
+Without repairs, step 4 is left out.
 
 If the run is stopped, or the power fails, run `fsck_advfs` again with the same
 option.  It does the same again.
 
 #### A volume that needs nothing
 
-A clean volume is not changed:
+A volume with nothing to replay and nothing to repair is not changed:
 
 ```
 $ fsck_advfs -p v4-basic.img
@@ -1218,13 +1226,82 @@ $ fsck_advfs -p v4-basic.img
 CLEAN
 ```
 
-This is so if the domain was unmounted and the disk has all that the log has.
-It also holds for version 2, clones and several volumes.  A volume of version 4
+This is so if the domain was unmounted, the disk has all that the log has, and
+there are no errors or leaks that can be repaired.  Version 2, clones and several
+volumes are never changed.  A volume of version 4
 can have changes in its log after a clean unmount.  Then they are written, as
 after a crash.
 
 `-p` and `-y` need write access to the volume, also if there is nothing to
 write.  A second run after a repair finds nothing to write.
+
+#### Safe repairs
+
+These are numbers and lists that can be counted again from the rest of the
+domain.  `-p` and `-y` make the same ones.  They are made only if the check finds
+no other error.
+
+These errors are repaired:
+
+| Errors | What is done |
+|--------|--------------|
+| A wrong list or count of free mcells in a page, a page that leads to a page that does not exist, a wrong list of pages with free mcells | The lists and counts are made again. |
+| A tag directory page with a wrong page number or wrong counts, a wrong list of free tags, a wrong list of pages with free tags | The numbers and lists are made again. |
+| `files have <k> KB that are free in the storage bitmap` | The blocks are marked as in use.  Not if the domain also has blocks in use that no file has. |
+| `<k> KB are in use, but no file has them` | The blocks are freed.  Only in the case below. |
+| `page <p> of the storage bitmap has a wrong checksum` | The checksum is written again. |
+
+The storage bitmap and the maps of the files can disagree in two ways.  In these
+cases nothing is repaired or written, and the exit status is 4:
+
+- Files have blocks that are free in the bitmap, and blocks are in use that no
+  file has.  This is for the whole domain: one volume can have the first and
+  another one the second.  A map can lead to a wrong place then, and the blocks
+  without a file are the real ones of that file.
+- Blocks are in use that no file has, and a file or a directory has no blocks
+  for a page within its size.  The same holds if the file of the fragments has
+  only some of the 16 pages of a group.  The message is
+  `<n> files have no blocks for some of their pages.  These can be holes, or what is in use and no file has.`
+
+So a volume with sparse files and such blocks is refused, although it can be
+only a leak.  This is on purpose, as nothing tells a hole from a part that a map
+has lost.
+
+These leaks are repaired:
+
+- free mcells and free tags that are in no list,
+- mcells that are in use but that no file has,
+- quota files: the numbers of files and blocks are set.  Limits are not changed,
+- deleted files, and ends cut off files, that still have blocks: the deletion is
+  finished, as Tru64 does when it mounts the domain.
+
+These stay as leaks:
+
+- deletions of files with a fragment, of directories with an index, of index
+  files and of striped files.  Only Tru64 can finish them,
+- deleted files of a fileset that cannot be found,
+- filesets that were being deleted, and their mcells,
+- leaks of fragments and of groups of fragments,
+- pages that a file or a directory has behind its size,
+- quota entries whose page has no blocks yet, and in version 3 a number of
+  blocks that does not fit in 32 bits.
+
+All other errors have no repair yet.  With one of them nothing is written, also
+no safe repair and not the log.
+
+Sometimes the volume has only leaks, and they cannot be repaired.  The message is
+then `<reason>: they stay.`  The log is written without these repairs, if it has
+to be written.  The run ends as for a volume with leaks: exit status 0, or 4
+with `--strict`.  The reasons are those in the table of
+[when nothing is written](#when-nothing-is-written), and
+`The leaks cannot be repaired`.  With `Not enough memory` nothing is written.
+
+After the repairs are written, these lines can follow:
+
+| Message | Meaning |
+|---------|---------|
+| `Finished the deletion of <n> files.` | Also counts ends that were cut off files. |
+| `Freed <n> KB that no file has.` | These blocks are now free in the storage bitmap. |
 
 #### What -p does not do, but -y does
 
@@ -1308,11 +1385,18 @@ record and mark the volume as unmounted.
 
 The message ends with `: nothing was written.`  The last line is then
 `NOT CLEAN: the log has to be replayed`.  With errors or read errors it says
-that instead.
+that instead.  With only leaks, a refused safe repair says
+[`they stay`](#safe-repairs) instead.
 
 | Message begins with | Why | What to do |
 |---------------------|-----|------------|
-| `A volume made by Tru64 UNIX with errors cannot be repaired yet` | The check found errors, also after the log was applied in memory. | See [A damaged volume](#a-damaged-volume). |
+| `Such errors on a volume made by Tru64 UNIX cannot be repaired yet` | The check found errors that cannot be counted again, also after the log was applied in memory.  This includes [two cases of the storage bitmap](#safe-repairs). | See [A damaged volume](#a-damaged-volume). |
+| `The errors cannot be repaired` | The safe repairs could not be made, or they change nothing. | The same. |
+| `The repairs would leave errors` | The check of the repaired volume, in memory, still finds errors. | The same. |
+| `There are more repairs than one record of the log can have` | The repairs need more than 32 pages of the log.  This holds for `-p` and `-y`. | Save the files with `-S`, or move them with [`advfs-migrate`](advfs-migrate.md). |
+| `So many repairs at once need -y` | The repairs and the pages left out at the end of the log are more than 32 together.  Only with `-p`. | Make a copy, then use `-y`. |
+| `Not enough memory` | There was not enough memory for the repairs.  The exit status is 8, and there is no `the log has to be replayed` line. | Run it again with more free memory. |
+| `/dev/null cannot be opened` | The program needs it to check the repairs. | Make `/dev/null` usable, and run it again. |
 | `Volumes older than version 3 are only checked` | A volume of the domain has version 2 or older. | Save the files with `-S`, or move them with [`advfs-migrate`](advfs-migrate.md). |
 | `Domains with more than one volume are only checked` | Writing them is not built yet. | The same. |
 | `Domains with clones are only checked` | Writing them is not built yet. | The same. |
@@ -1341,10 +1425,10 @@ written.
 
 | Message | Meaning and what to do |
 |---------|------------------------|
-| `The log is written to the volume now.  You should have a copy of the volume.` | Writing starts.  A signal (hang-up, interrupt or terminate) waits until it is done. |
-| `[ERR]  writing the changes failed; run fsck again` | A write or a flush failed.  Check the device, copy it if it may be failing, and run the same command again.  The next run writes all pages from the log again, also those that read the same.  After a failed flush, the program first tells the system to forget the pages that it keeps in memory, so that the next run reads what the disk has.  The exit status is 8.  No `CLEAN` or `NOT CLEAN` line follows. |
+| `The log is written to the volume now.  You should have a copy of the volume.`, or `The repairs are written ...` | Writing starts.  A signal (hang-up, interrupt or terminate) waits until it is done. |
+| `[ERR]  writing the changes failed; run fsck again` | A write or a flush failed.  Check the device, copy it if it may be failing, and run the same command again.  The next run writes the pages again, also those that read the same.  After a failed flush, the program first tells the system to forget the pages that it keeps in memory, so that the next run reads what the disk has.  The exit status is 8.  No `CLEAN` or `NOT CLEAN` line follows. |
 | `[ERR]  not enough memory: nothing was written` | Run it again with more free memory.  The exit status is 8. |
-| `[ERR]  the log cannot be written to this volume: nothing was written` | The program cannot write this log safely.  One reason is a full log: the place for the new record is still needed by the recovery.  Save the files with `-S`.  The exit status is 8. |
+| `[ERR]  the log cannot be written to this volume: nothing was written` | The program cannot write this log safely.  Reasons are a full log, where the place for the new record is still needed by the recovery, or a small log, where the repairs need more than a quarter of it.  Save the files with `-S`.  The exit status is 8. |
 | `<volume>: it is in use by a loop device` | The image was given to a loop device while `fsck_advfs` ran.  Nothing was written.  Detach it and run again.  The exit status is 8. |
 
 A volume that cannot be opened for writing is refused before the check, for
@@ -1356,17 +1440,23 @@ example with `<volume>: Permission denied`,
 
 | Code | Last line | Meaning |
 |------|-----------|---------|
-| 0 | `CLEAN` or `CLEAN: <n> leaks` | Nothing had to be written. |
+| 0 | `CLEAN` or `CLEAN: <n> leaks` | Nothing had to be written.  Leaks that cannot be repaired stay. |
 | 0 | `CLEAN: the log was replayed` or `CLEAN: the log was replayed, <n> leaks` | The log was written.  The status is 0, not 1. |
+| 1 | `CLEAN: repaired` or `CLEAN: repaired, <n> leaks` | The repairs were written, and with them the log. |
 | 4 | `NOT CLEAN: the log has to be replayed` | `fsck_advfs` refuses.  Nothing was written. |
 | 4 | `NOT CLEAN: <e> errors, <l> leaks` | There are errors.  Nothing was written. |
-| 4 | `NOT CLEAN: <n> leaks` or `NOT CLEAN: the log was replayed, <n> leaks` | `--strict` was given and there are leaks.  In the second case the log was written. |
+| 4 | `NOT CLEAN: <n> leaks`, `NOT CLEAN: the log was replayed, <n> leaks` or `NOT CLEAN: repaired, <n> leaks` | `--strict` was given and there are leaks.  In the last two cases the volume was written. |
 | 8 | | A read or write error, a missing volume, a volume that cannot be opened, or not enough memory. |
 
 ### A damaged volume
 
-`-p` and `-y` do not repair damage on a volume of Tru64 yet.  See
+Apart from the [safe repairs](#safe-repairs), `-p` and `-y` do not repair
+damage on a volume of Tru64 yet.  See
 [the plan](../40_design/tru64_repair_plan.md).
+
+This includes a volume whose storage bitmap and maps disagree in one of the two
+[cases that are not repaired](#safe-repairs).  A file can then have a wrong or a
+lost part, so compare the copies with a backup.
 
 1. Make a copy of each volume, and work on the copies.
 2. Save the files with `-S`, see below, or move them to a new volume with
@@ -1621,7 +1711,7 @@ fsck_advfs: zero.img: this is not an AdvFS volume
 | Code | Meaning |
 |------|---------|
 | 0 | Clean.  Also: only leaks, without `--strict`. |
-| 1 | Errors or leaks were repaired.  Not used for volumes of Tru64 UNIX. |
+| 1 | Errors or leaks were repaired. |
 | 4 | Errors are left.  With `--strict`, also: leaks are left. |
 | 8 | Operational error: cannot open, read or write, not an AdvFS volume, a volume of format version 5 or newer, a volume of the domain is missing, or not enough memory. |
 | 16 | Wrong usage. |

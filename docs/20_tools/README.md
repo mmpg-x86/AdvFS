@@ -153,8 +153,9 @@ one of version 4.
   or their metadata.  Besides these,
   [`advfs-replay`](advfs-replay.md#volumes-made-by-tru64-unix) shows their log,
   and `fsck_advfs -p` and `-y`
-  [write it to the volume](fsck_advfs.md#writing-the-log--p-and--y).  Nothing
-  repairs damage on them yet.  `advfsdb` refuses `log`, `export`, `frag`, `repair`,
+  [write it to the volume](fsck_advfs.md#writing-the-log--p-and--y).  They
+  also make [safe repairs](fsck_advfs.md#safe-repairs).  Other damage is not
+  repaired yet.  `advfsdb` refuses `log`, `export`, `frag`, `repair`,
   `poke` and `--rw` for them.  The other tools and modes refuse them.  Support is
   limited to
   [what was tested](../50_validation/tru64_images.md#what-was-tested), and no
