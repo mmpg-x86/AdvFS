@@ -83,6 +83,8 @@ typedef struct advfs_map {
 	uint32_t	 ncell_alloc;
 	uint32_t	 npages;	/* page behind the last run */
 	uint32_t	 nblks;		/* pages that have a block */
+	uint32_t	 nstripe;	/* of Tru64, and the pages in a row on */
+	uint32_t	 seg;		/* each of them; 0: not striped */
 	/* The last entry that was read: where a damaged map can be cut */
 	advfs_cell_ref_t last_cell;
 	uint32_t	 last_idx;

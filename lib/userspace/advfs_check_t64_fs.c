@@ -1051,17 +1051,23 @@ grp_head(struct set_ck *sc, struct frags *fr, uint32_t grp,
 	const uint32_t page = grp * ADVFS_T64_FRAG_GRP_PGS;
 	const uint32_t kb = ADVFS_R32(h->fragType);
 	const uint32_t first = ADVFS_R32(h->firstFrag);
+	const advfs_tag_t *tag = s->orig_tag != 0 ? &sc->attr.origSetTag :
+	    &sc->attr.bfSetId.dirTag;
 	const char *why = NULL;
+	bool other;
 
+	/* A clone that has lost the tag of its original */
+	if (s->orig_tag != 0 && ADVFS_R32(tag->num) == 0)
+		other = ADVFS_R32(h->setId.dirTag.num) != s->orig_tag;
+	else
+		other = memcmp(&h->setId.dirTag, tag, sizeof(*tag)) != 0;
 	if (kb > ADVFS_T64_FRAG_MAX)
 		why = "a type that does not exist";
 	else
 		fr->type[grp] = (uint8_t)kb;
 	if (why == NULL && ADVFS_R32(h->self) != page)
 		why = "the number of another page";
-	else if (why == NULL && memcmp(&h->setId.dirTag, s->orig_tag != 0 ?
-	    &sc->attr.origSetTag : &sc->attr.bfSetId.dirTag,
-	    sizeof(h->setId.dirTag)) != 0)
+	else if (why == NULL && other)
 		why = "the number of another fileset";
 	else if (why == NULL && memcmp(&h->setId.domainId,
 	    &sc->attr.bfSetId.domainId, sizeof(h->setId.domainId)) != 0)

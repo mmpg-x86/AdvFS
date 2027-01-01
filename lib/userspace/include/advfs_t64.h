@@ -25,7 +25,9 @@ typedef struct advfs_t64_set {
 	struct advfs_t64 *t;
 	uint32_t	 tag;		/* in the directory of the filesets */
 	uint32_t	 orig_tag;	/* of the original, 0: not a clone */
+	bool		 clone;		/* also one without a known original */
 	struct advfs_t64_set *orig;	/* NULL also if it is lost */
+	uint32_t	 next_tag;	/* of the clone of this one */
 	uint32_t	 nclone;	/* that it says it has */
 	uint32_t	 frag_tag;	/* 0: no frag file */
 	char		 name[ADVFS_BFS_NAME_SZ + 1];	/* can be empty */
@@ -42,6 +44,16 @@ typedef struct advfs_t64_home {
 	uint32_t	 set, num, seq;
 	advfs_cell_ref_t cell;
 } advfs_t64_home_t;
+
+/* Blocks that the original has lost in a truncate, and that belong to a file of
+ * its clone.  Tru64 gives them to it in the next step, or after a crash when it
+ * mounts the domain. */
+typedef struct advfs_t64_cut {
+	advfs_t64_home_t home;		/* with the tags of the clone's file */
+	bool		 listed;	/* in the list of deleted files */
+	bool		 good;		/* as Tru64 makes them */
+	uint32_t	 stripe;	/* which one this is from, 0: none */
+} advfs_t64_cut_t;
 
 /* What the names of the properties of Tru64 get in front, and how those of its
  * access control lists start then */
@@ -148,6 +160,12 @@ typedef struct advfs_t64 {
 	advfs_t64_home_t *home;		/* sorted; from all mcells */
 	uint32_t	 nhome, home_alloc;
 	bool		 have_homes;
+	bool		 short_homes;	/* and some of these were not read */
+	advfs_t64_cut_t	*cut;		/* sorted; until have_cuts all files that
+					 * are being deleted */
+	uint32_t	 ncut, cut_alloc;
+	bool		 have_cuts;
+	bool		 cuts_unsure;	/* there can be more */
 	advfs_t64_home_t *shared;	/* files with blocks of others */
 	uint32_t	 nshared;
 	bool		 leaks;		/* blocks in use without a file */
