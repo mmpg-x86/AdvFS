@@ -404,6 +404,7 @@ module and `fsck_advfs` no longer accept it.
 ## Open points
 
 - No aged volume from real use is available. There are only small test volumes.
-- How ACLs map between Linux and Tru64.
+- How ACLs map between Linux and Tru64. They are
+  [not supported](tru64_layout.md#acls-and-other-namespaces) for now.
 - Device numbers: how Tru64 splits them is not confirmed by a real volume.
 - Whether a real Tru64 mounts what the project writes.

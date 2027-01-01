@@ -85,7 +85,9 @@
 #define T64_LINK_LEN		1023	/* what Tru64 has buffers for */
 #define T64_DIR_BLK		512	/* no entry crosses a border of these */
 
+#define T64_PL_LARGE		(1ULL << 56)	/* flag of a property */
 #define T64_PL_DELETED		(1ULL << 57)	/* flag of a property */
+#define T64_PL_RESERVED		(0xffULL << 56)	/* other flags are of users */
 #define T64_PL_NAME_MAX		255
 #define T64_PL_NUM_VERSION	4	/* the records have numbers */
 
@@ -432,6 +434,7 @@ struct t64_inode {
 	 * that of a quota file, and before a transaction. */
 	struct mutex map_lock;
 	struct rw_semaphore map_sem;	/* for the contents of file.map */
+	struct rw_semaphore attr_sem;	/* property list, before a transaction */
 	u32 cuts;			/* times that it got shorter, map_sem */
 	struct advfs_unwritten uw;
 	/* Changes of the size to less, with map_lock */
@@ -522,6 +525,10 @@ struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
     unsigned int flags);
 int t64_getattr(advfs_idmap_t *idmap, const struct path *path,
     struct kstat *stat, u32 mask, unsigned int flags);
+
+/* advfs_tru64_attr.c */
+extern const struct xattr_handler * const t64_xattr_handlers[];
+int t64_no_acl(struct inode *inode);
 ssize_t t64_listxattr(struct dentry *dentry, char *buffer, size_t size);
 
 /* advfs_tru64_space.c */
@@ -575,7 +582,6 @@ bool t64_can_overwrite(const struct t64_inode *ti);
 bool t64_can_resize(const struct t64_inode *ti);
 struct t64_stat *t64_txn_stat(struct inode *inode);
 void t64_put_times(const struct inode *inode, struct t64_stat *st);
-int t64_no_properties(struct inode *inode);
 int t64_setattr(advfs_idmap_t *idmap, struct dentry *dentry,
     struct iattr *attr);
 int t64_write_inode(struct inode *inode, struct writeback_control *wbc);
