@@ -2879,6 +2879,28 @@ tag_damaged(struct ck *ck, uint32_t num, const advfs_tag_record_t *rec,
 	return true;
 }
 
+/*
+ * Whether a tag leads to an mcell that is not the first one of its file, as it
+ * has no extent record, and another one is, with a map.
+ */
+static bool
+tag_inside(struct ck *ck, uint32_t num, const advfs_file_t *f)
+{
+	const struct tagst *t = &ck->tag[num];
+	advfs_file_t g;
+	bool is;
+
+	if (f->map.err != ADVFS_MAP_NOREC || t->home.vd == 0 ||
+	    t->home_seq != t->seq || cell_is(&t->home, &f->cell) ||
+	    advfs_rec_find(&f->mc, ADVFS_BMTR_FS_STAT, sizeof(advfs_fs_stat_t),
+	    NULL) != NULL)
+		return false;
+	is = advfs_file_open_cell(ck->dom, &t->home, &g) == ADVFS_E_OK &&
+	    g.map.err != ADVFS_MAP_NOREC && g.map.err != ADVFS_MAP_IO;
+	advfs_file_close(&g);
+	return is;
+}
+
 /* ------------------------------------------------------------------ */
 /* Broken chains of mcells                                            */
 /* ------------------------------------------------------------------ */
@@ -4670,6 +4692,10 @@ check_file(struct ck *ck, uint32_t num)
 	t->state = T_BAD;
 
 	rc = advfs_file_open(ck->dom, num, &f);
+	if (rc == ADVFS_E_OK && tag_inside(ck, num, &f)) {
+		advfs_file_close(&f);
+		rc = ADVFS_E_CORRUPT;
+	}
 	if (rc != ADVFS_E_OK && rc != ADVFS_E_IO &&
 	    tag_damaged(ck, num, &rec, &fixed)) {
 		if (!fixed)

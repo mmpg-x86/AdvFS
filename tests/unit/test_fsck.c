@@ -4021,6 +4021,57 @@ test_empty_count(bool garbage)
 	    (garbage ? 1 : 0));
 }
 
+/* The tag of a file leads to one of the mcells with the rest of its map.  The
+ * file is whole, so only the tag is wrong. */
+static void
+test_tag_inside(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "long" };
+	static const uint32_t tags[] = { 10 };
+	advfs_tag_record_t rec;
+	advfs_dom_t dom;
+	uint32_t k;
+	int rc;
+
+	printf("== a tag that leads into the middle of its file\n");
+	CHECK(sh("cp clean.img ti.img && rm -rf q0 && mkdir q0") == 0);
+	CHECK(open_dom(&dom, "ti.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+	rc |= make_long(&dom, 0, 10, pages);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-p ti.img") <= 1);
+	CHECK(fsck("--strict ti.img") == 0);
+	CHECK(fsck("-S q0 ti.img") == 0);
+
+	for (k = 0; k < LONG_CELLS; k++) {
+		CHECK(sh("cp ti.img d.img && rm -rf q1 && mkdir q1") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = advfs_tag_read(&dom, 10, &rec);
+		rec.u.inuse.bfMCId.page = pages[0] & 0x7ffffffU;
+		rec.u.inuse.bfMCId.cell = (4U + k) & 0x1fU;
+		rc |= advfs_tag_write(&dom, 10, &rec);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+
+		CHECK(fsck("d.img") == 4);
+		CHECK(strstr(out, "tag 10 is damaged, its file starts at") !=
+		    NULL);
+		/* Found by its mcells, it is copied whole */
+		CHECK(fsck("-S q1 d.img") == 4);
+		CHECK(strstr(out, "(tag 10)") != NULL);
+		CHECK(sh("cmp q0/long 'q1/lost+found/#10'") == 0);
+		CHECK(fsck(k % 2U == 0 ? "-p d.img" : "-y d.img") == 1);
+		CHECK(fsck("--strict d.img") == 0);
+		CHECK(sh("rm -rf q1 && mkdir q1") == 0);
+		CHECK(fsck("-S q1 d.img") == 0);
+		CHECK(sh("cmp q0/long q1/long") == 0);
+	}
+}
+
 /* A sparse file whose first mcell has lost the way to the others.  Its map
  * ends well, as there is a hole. */
 static void
@@ -6860,6 +6911,7 @@ main(void)
 	test_hurt_link(false);
 	test_hurt_link(true);
 	test_map_head();
+	test_tag_inside();
 	test_empty_count(false);
 	test_empty_count(true);
 	for (i = 0; i < 12U; i++)
