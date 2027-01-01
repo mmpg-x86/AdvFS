@@ -75,8 +75,9 @@ def umount(damaged=False):
             fail('messages: ' + log[-500:])
             break
 
-def judge(img, what, crashed=False, hp=True, deleted=False, torn=False):
+def judge(img, what, crashed=False, hp=True, deleted=False, torn=False, empty=False):
     """@crashed: a truncate can have been in the middle. @deleted: the end of a file too.
+    @empty: there can be a record without extents.
     @torn: a page of the log is damaged, with newer ones behind it"""
     deleted = deleted or crashed and frags
     crashed = crashed or kept
@@ -85,7 +86,8 @@ def judge(img, what, crashed=False, hp=True, deleted=False, torn=False):
     os.makedirs('/tmp/judge/fdmns/domain')
     with open(path, 'wb') as f:
         f.write(img)
-    r = run('python3', '/images/check.py', *(['-c'] if crashed else []), *(['-d'] if deleted else []), path)
+    r = run('python3', '/images/check.py', *(['-c'] if crashed else []), *(['-d'] if deleted else []),
+            *(['-e'] if empty else []), path)
     if r.returncode:
         fail('%s: check.py: %s' % (what, r.stdout[-400:]))
         if not os.path.exists('/out/bad.img.gz'):
@@ -1994,7 +1996,7 @@ def empty_records(name, old, opts):
     if 'not free yet' in run('dmesg').stdout:
         fail(name + ': the file with an empty record was not freed')
     judge(get(len(old)), name + ' empty record')
-    judge(crash, name + ' empty record, crash', True, False)
+    judge(crash, name + ' empty record, crash', True, False, empty=True)
 
     # The extent of the link
     bmt = reserved(img, 4)[-1][0] // 512
