@@ -102,6 +102,37 @@ class Volume:
             ' of a full log' if before else '')
         self.lost = no
 
+    def recovered(self, t, blocks):
+        """Tru64 UNIX wanted to put a record behind the end that lose() made,
+        and only these blocks of it were written.  Its LSN is as far behind the
+        last record as that of fsck_advfs is behind the newest page."""
+        def word(at):
+            return struct.unpack_from('<I', self.before, at)[0]
+        t.put(self.before)
+        rc, out, groups = t.run('-p', t.img)
+        if rc != 0 or len(groups) < 2 or len(groups[1]) != 1:
+            fail(self.name, 'no record: exit status', rc, out)
+            return
+        at, rec = groups[1][0]
+        newest = max(word(a) for a in range(*self.log, PG))
+        h = at - PG + 32
+        while word(h + 4) != 0:
+            h += word(h + 32) * 4
+        lsn = word(h + 40) + struct.unpack_from('<I', rec)[0] - newest
+        rec = bytearray(rec)
+        struct.pack_into('<I', rec, 0, lsn)
+        struct.pack_into('<I', rec, 32 + 40, lsn)
+        for b in range(1, PGBLKS):
+            struct.pack_into('<I', rec, b * BLK,
+                             lsn | struct.unpack_from('<I', rec, b * BLK)[0] &
+                             1)
+        self.before = bytearray(self.before)
+        for b in blocks:
+            self.before[at + b * BLK:at + (b + 1) * BLK] = \
+                rec[b * BLK:(b + 1) * BLK]
+        self.before = bytes(self.before)
+        self.name += ', blocks %s of the record of a recovery' % (blocks,)
+
     def part(self):
         """The only record goes on in a page that was never written, so nothing
         is to be done"""
@@ -294,6 +325,13 @@ def logs(t, rng):
             vol.lose(4)
             vol.lose(rng.randrange(1, 4), None, blocks)
             n += power_cuts(t, vol, rng, '-p', 40)
+        # The recovery of Tru64 UNIX was stopped there, too
+        for nrec, big in (300, False), (62, True):
+            vol = Volume(t.tmp, version, nrec, rng, big)
+            vol.lose(rng.randrange(1, 4))
+            vol.recovered(t, sorted(rng.sample(range(16),
+                                               rng.randrange(1, 16))))
+            n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 60)
         vol = Volume(t.tmp, version, 1, rng)
         vol.part()
         n += power_cuts(t, vol, rng, rng.choice(('-p', '-y')), 40,

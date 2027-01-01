@@ -705,7 +705,9 @@ was_before(const struct log *log, uint32_t page, uint32_t newest, uint32_t lsn)
  * others still have what was there before, or nothing.  All that was written
  * has an LSN behind last: that of the write before the crash, or of the record
  * that the recovery puts right behind the end, which is far behind the newest
- * page.  A crash can stop both, one after the other.
+ * page.  A crash can stop both, one after the other.  Tru64 counts the LSN of
+ * that record from the last one in front of it, and this program from the
+ * newest page.  So there can be two of them, if both stopped.
  */
 static bool
 half_written(const struct log *log, uint32_t page, uint32_t newest,
@@ -713,8 +715,10 @@ half_written(const struct log *log, uint32_t page, uint32_t newest,
 {
 	const uint32_t most = advfs_t64_lsn_add(log->res->lsn, log->pages *
 	    PAGE_LSNS);
+	const uint32_t near = log->pages / 4U * PAGE_LSNS;
 	const advfs_log_pg_t *pg = &log->pg[page];
-	uint32_t i, k, l, new[2] = { 0, 0 }, old = 0, blks = 0, bits = 0;
+	uint32_t i, k, l, new[3] = { 0, 0, 0 }, old = 0, blks = 0, bits = 0;
+	uint32_t n = 0;
 
 	for (i = 0; i < ADVFS_PGSZ_IN_BLKS; i++) {
 		if (i == 0) {
@@ -728,9 +732,13 @@ half_written(const struct log *log, uint32_t page, uint32_t newest,
 		}
 		if (l != 0 && advfs_t64_lsn_gt(l, last)) {
 			k = advfs_t64_lsn_gt(l, log->res->lsn);
+			if (k == 1U && new[1] != 0 && l != new[1])
+				k = 2;
 			if ((new[k] != 0 && l != new[k]) ||
-			    advfs_t64_lsn_gt(l, most))
+			    advfs_t64_lsn_gt(l, most) || (k == 2U &&
+			    l - new[1] > near && new[1] - l > near))
 				return false;
+			n += new[k] == 0;
 			new[k] = l;
 		} else {
 			if (blks != 0 && l != old)
@@ -739,9 +747,9 @@ half_written(const struct log *log, uint32_t page, uint32_t newest,
 			old = l;
 		}
 	}
-	if (blks == 0 && (new[0] == 0 || new[1] == 0))
+	if (blks == 0 && n < 2U)
 		return bits == 3U;	/* its second write is not complete */
-	return (new[0] != 0 || new[1] != 0) && (blks == 0 ||
+	return n > 0 && (blks == 0 ||
 	    ((was_before(log, page, newest, old) ||
 	    was_left(log, page, old)) && !is_written(pg, blks, last)));
 }
