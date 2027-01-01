@@ -670,6 +670,10 @@ again, when leaks may have been freed.  If there is still not enough space in
 the last round, `-y` writes nothing, not even the replayed journal, and exits
 with 4: `Save the files with -S.`
 
+While a file with a damaged map or header is kept, a copy never goes to a block
+that an mcell still names, even if the storage bitmap has it as free.  Without
+other free blocks this is the same as a full volume.
+
 With `-p`, files without a name get the name `#<tag>` in `lost+found`, and
 `lost+found` becomes the directory in their attributes.  If the name is taken,
 it is `#<tag>.<n>`.
