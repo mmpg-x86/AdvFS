@@ -331,7 +331,9 @@ Measured on 2026-12-31.
 | Quotas of deleted files (`deleted_quotas()` in `test-repair.py`), versions 3 and 4, files with and without frags, owners 0, 7, 9, 100 and 3000, quotas right and wrong before | 48 repairs.  The test fails with the old program. |
 | Quotas of a user with a deleted directory that has an index (`unknown_quotas()`) | Nothing tells if Tru64 counted the index.  A wrong entry is not reported, and only the files whose deletion is finished are taken off it. |
 | After the change for the quotas of deleted files: the 48 repaired volumes mounted in a VM, those of version 4 writable | The quotas are exact after the repair and after the mount. |
-| [`tru64-frags-crash`](../../tests/vm/tru64-frags-crash.sh) with `SEED=3647012502`, which failed before this change, `tru64-crash` and `tru64-space` | All three pass.  `tru64-crash`: 43 crashes, 0 failures. |
+| [`tru64-frags-crash`](../../tests/vm/tru64-frags-crash.sh) with seven seeds: 3647012502, 4160627770, 22, 101, 102, 7 and 2000007 | All seven pass.  Before this change about half of the runs failed.  The seed does not decide that, as the time of each crash differs, so one run that passes proves little. |
+| A volume that such a run left after a crash | `-p` and `-y` give the right quotas.  The program from before this change gives two wrong ones each time. |
+| `tru64-crash`, `tru64-space` and [`tru64-names-crash`](../../tests/vm/tru64-names-crash.sh) | All three pass.  `tru64-crash`: 43 crashes, 0 failures. |
 
 The power cuts found a mistake.  Before version 4 the page with the state of the
 volume also has the heads of the free lists.  So writing the repaired page
