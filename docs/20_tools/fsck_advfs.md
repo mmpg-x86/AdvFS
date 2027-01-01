@@ -1454,7 +1454,7 @@ Frags and quotas (each line begins with `Fileset "<name>":`):
 | `the list of groups with free frags of <k> KB goes to page <p>, which ...`, `... ends at page <p>, but the fileset says <q>.`, `there are <n> free groups of frags, but the fileset says <m>.` | A list of groups is wrong. |
 | `<n> frags of the group at page <p> are not free, but no file has them.`, `the group of frags at page <p> has free ones, but is in no list.` | Leak. |
 | `the quota file of the users, tag <n>, does not exist.` (or `groups`) | A quota file is lost. |
-| `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right. |
+| `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right.  A deleted file that still had a user at the crash is counted, as the mount that frees it takes it off the quotas.  A deleted file whose last user was gone is not counted, and the index of a directory never is.  If it is not known what a counted one has, for example a directory with an index, the entries of its owners are not reported. |
 
 ### Writing the log: -p and -y
 
@@ -1563,7 +1563,10 @@ These leaks are repaired:
 
 - free mcells and free tags that are in no list,
 - mcells that are in use but that no file has,
-- quota files: the numbers of files and blocks are set.  Limits are not changed,
+- quota files: the numbers of files and blocks are set.  Limits are not changed.
+  A deleted file is taken off them only if its deletion is finished.  One that
+  stays on the list stays counted.  If it is not known what it has, only
+  the files whose deletion is finished are taken off the entries of its owners,
 - deleted files, and ends cut off files, that still have blocks: the deletion is
   finished, as Tru64 does when it mounts the domain.
 

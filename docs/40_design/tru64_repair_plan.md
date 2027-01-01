@@ -84,6 +84,12 @@ blocks and mcells are freed, it is taken out of the list, and its tag is put in
 the list of free tags, if the tag is not free already.  Ends that were cut off
 files are in this list too.
 
+The quotas count a file in this list if it still had a user at the crash (state
+`BSRA_DELETING`).  The mount that frees it takes it off them.  So `-p` and `-y`
+take such a file off the quotas only if they finish its deletion.  If the last
+user was gone (state `BSRA_INVALID`), its tag is free, the quotas do not count
+it, and only its storage is left to free.
+
 Free mcells and blocks are only given back if there is no other error.  This is
 stronger than the first plan, which asked only that no file has an unreadable
 map.
@@ -138,6 +144,7 @@ These stay as they are:
 
 - deletions of files with a fragment, of directories with an index, of index
   files and of striped files.  Only Tru64 can finish them (`can_finish()`).
+  The quotas go on counting those that had a user,
 - deleted files of a fileset that cannot be found,
 - filesets that were being deleted, and their mcells,
 - leaks of fragments and of groups of fragments,
@@ -321,6 +328,10 @@ Measured on 2026-12-31.
 | Leaks that do not fit next to a torn log, versions 3 and 4 (`leaks_stay()` in `test-repair.py`) | The log is written and the leaks stay. |
 | VM tests [`tru64-crash`](../../tests/vm/tru64-crash.sh), [`tru64-names-crash`](../../tests/vm/tru64-names-crash.sh) and [`tru64-space`](../../tests/vm/tru64-space.sh), with `fsck_advfs -y` after each crash, on a mainline kernel with KASAN and lockdep | All three pass.  `tru64-crash`: 47 crashes, 0 volumes with safe repairs, 0 failures.  `tru64-names-crash`: 47 crashes with new names and further cuts of the log, 41 volumes with safe repairs, 0 failures.  `tru64-space`: 0 volumes with safe repairs, 0 failures. |
 | Long runs with random damage (seeds 301 to 303, 2,000 volumes each) | 4,049 of 6,000 volumes could be repaired (1,360, 1,339 and 1,350).  All three runs pass. |
+| Quotas of deleted files (`deleted_quotas()` in `test-repair.py`), versions 3 and 4, files with and without frags, owners 0, 7, 9, 100 and 3000, quotas right and wrong before | 48 repairs.  The test fails with the old program. |
+| Quotas of a user with a deleted directory that has an index (`unknown_quotas()`) | Nothing tells if Tru64 counted the index.  A wrong entry is not reported, and only the files whose deletion is finished are taken off it. |
+| After the change for the quotas of deleted files: the 48 repaired volumes mounted in a VM, those of version 4 writable | The quotas are exact after the repair and after the mount. |
+| [`tru64-frags-crash`](../../tests/vm/tru64-frags-crash.sh) with `SEED=3647012502`, which failed before this change, `tru64-crash` and `tru64-space` | All three pass.  `tru64-crash`: 43 crashes, 0 failures. |
 
 The power cuts found a mistake.  Before version 4 the page with the state of the
 volume also has the heads of the free lists.  So writing the repaired page
@@ -348,3 +359,16 @@ Two more mistakes were fixed after the numbers in the table were measured:
   `test-repair.py` makes both kinds of damage.
 - A full page of version 3 with the end mark of version 4 was not reported.
   `full_pages()` makes such a page.
+
+One more mistake was in `main` since PR 146.  The list of deleted files has
+files of two kinds (`bs_close_one()` and `del_clean_mcell_list()` of HP):
+
+- `BSRA_DELETING` (2): the last user was still there at the crash.  The quotas
+  count the file, and the next mount takes it off them when it frees it.
+- `BSRA_INVALID` (0): the last user is gone.  The tag is free and the quotas do
+  not count the file.  Only its storage is freed later.
+
+The check expected the quotas not to count a file of the first kind.  So `-p`
+and `-y` took it off the quotas but left it on the list, and the next mount took
+it off again.  The user and the group then had one file and its blocks too few.
+No file was lost.  A new run of `-p` or `-y` corrects such quotas.
