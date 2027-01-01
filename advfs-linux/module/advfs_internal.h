@@ -1294,6 +1294,7 @@ static inline void *advfs_acl_to_xattr(const struct posix_acl *acl, size_t *size
 
 /* advfs_tru64.c */
 int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc);
+int advfs_tru64_no_quota(struct super_block *sb, struct fs_context *fc);
 int advfs_tru64_select(struct fs_context *fc, const char *name);
 bool advfs_tru64_sb(struct super_block *sb);
 void advfs_tru64_kill_sb(struct super_block *sb);

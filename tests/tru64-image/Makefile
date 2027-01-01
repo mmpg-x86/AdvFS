@@ -20,7 +20,7 @@ DUMPS   ?= 100
 LOOKS   ?= 50
 SALVAGE_TMPDIR ?= $(TMPDIR)
 
-.PHONY: all check clean
+.PHONY: all check check-copy check-repair check-tools clean
 
 all: fsck_san fsck_trace migrate_san advfsdb_san replay_san mkfs_san $(IMAGES)/done
 
@@ -49,11 +49,21 @@ $(IMAGES)/done: mktru64.py tru64fs.py
 	PYTHONDONTWRITEBYTECODE=1 python3 mktru64.py $(IMAGES)
 	touch $@
 
-check: all
+# The parts can run side by side.  Each test belongs to one of them.
+check: check-copy check-repair check-tools
+
+# What fsck_advfs says, and what it and advfs-migrate copy out
+check-copy: fsck_san migrate_san $(IMAGES)/done
 	python3 test-check.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
 	TMPDIR="$(SALVAGE_TMPDIR)" python3 test-salvage.py ./fsck_san $(IMAGES) $(SEED) $(RUNS)
-	python3 test-repair.py ./fsck_trace $(IMAGES) $(SEED) $(RUNS)
 	python3 test-migrate.py ./migrate_san $(IMAGES) $(SEED) $(RUNS)
+
+# What fsck_advfs -p and -y write
+check-repair: fsck_trace $(IMAGES)/done
+	python3 test-repair.py ./fsck_trace $(IMAGES) $(SEED) $(RUNS)
+
+# advfsdb, advfs-replay and mkfs_advfs
+check-tools: advfsdb_san fsck_san replay_san mkfs_san $(IMAGES)/done
 	python3 test-metadump.py ./advfsdb_san ./fsck_san $(IMAGES) $(SEED) \
 	    $(DUMPS)
 	python3 test-advfsdb.py ./advfsdb_san $(IMAGES) $(SEED) $(LOOKS)

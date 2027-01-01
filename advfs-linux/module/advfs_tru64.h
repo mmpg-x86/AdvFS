@@ -439,6 +439,7 @@ struct t64_inode {
 	struct advfs_unwritten uw;
 	/* Changes of the size to less, with map_lock */
 	u32 size_cuts;
+	u32 skips;			/* times that it was read-only when stored */
 	loff_t stored_size;		/* on the volume, with map_lock */
 	struct inode vfs_inode;
 };

@@ -23,7 +23,7 @@ VDA, VDB, M, PG = '/dev/vda', '/dev/vdb', '/mnt/test', 8192
 LW = '/dev/mapper/lw'
 MAX = 3 << 20
 KEEP, PUNCH, ZERO = 1, 2, 16               # for fallocate
-bad = 0
+bad = repaired = 0
 kept = False                                # there can be space behind the end of a file
 
 def fail(msg):
@@ -138,17 +138,22 @@ def hp_recovery(img, what):
 
 def repair(img, what, hp):
     """@hp: the same volume after the recovery of HP. Only the state in the first
-    page of the RBMT and one page of the log are not the same."""
+    page of the RBMT and one page of the log are not the same. If there was more
+    to repair, such as a deletion that was not finished, nothing is left of it."""
     path = '/tmp/repair.img'
     with open(path, 'wb') as f:
         f.write(img)
     r = run('/opt/advfs/fsck_advfs', '-y', path)
     again = run('/opt/advfs/fsck_advfs', '-n', path)
     new = open(path, 'rb').read()
-    # What is left of deleted files is an error that -y does not repair yet
-    if r.returncode == 4 and new == img and re.search(r'\d+ deleted files, or ends of files, still have', r.stdout):
-        return img
     other = [i for i in range(0, len(new), PG) if new[i:i + PG] != hp[i:i + PG]] if hp else []
+    if r.returncode == 1 and not again.returncode:
+        global repaired
+        repaired += 1
+        if 'deleted files' in again.stdout or ' are in use, but no file' in again.stdout:
+            fail('%s: left by fsck_advfs -y: %s' % (what, again.stdout[-600:]))
+        judge(new, what + ', repaired', True, True)
+        return new
     if r.returncode or again.returncode or len(other) > 2 or \
             any(i != 2 * PG and new[i + 4:i + 8] != b'\3\0\0\0' for i in other):
         fail('%s: fsck_advfs -y: %d, then %d, other pages %s: %s' % (
@@ -1481,9 +1486,13 @@ def swap_frag(name, old, opts):
 
 def shut_down(rnd, name, old, opts):
     """After a shutdown nothing is possible, and the next mount finds what was synced. The first two ways of it store
-    all before."""
+    all before. The last one is that the device goes away."""
+    virtio = os.path.basename(os.path.realpath('/sys/block/%s/device' % os.path.basename(VDA)))
+    def driver(what):
+        with open('/sys/bus/virtio/drivers/virtio_blk/' + what, 'w') as f:
+            f.write(virtio)
     put(old)
-    for mode in 0, 1, 2, 2:
+    for mode in 0, 1, 2, 2, 3:
         if not mount(opts):
             return
         pool = files()
@@ -1500,7 +1509,10 @@ def shut_down(rnd, name, old, opts):
         path = pool[0].path
         fd = os.open(path, os.O_RDWR)
         top = os.open(M, os.O_RDONLY)
-        fcntl.ioctl(top, 0x8004587d, struct.pack('<I', mode))
+        if mode < 3:
+            fcntl.ioctl(top, 0x8004587d, struct.pack('<I', mode))
+        else:
+            driver('unbind')
         for call, text in ((lambda: os.pread(fd, 100, 0), 'read'), (lambda: os.pwrite(fd, b'x', 0), 'write'),
                            (lambda: os.fsync(fd), 'fsync'), (lambda: os.ftruncate(fd, 5), 'truncate'),
                            (lambda: os.fchmod(fd, 0o600), 'chmod'), (lambda: fallocate(fd, 0, 0, 1 << 20), 'fallocate'),
@@ -1511,15 +1523,24 @@ def shut_down(rnd, name, old, opts):
             except OSError as e:
                 if e.errno != errno.EIO:
                     fail('%s: %s: %s' % (what, text, e))
+        # Once more is no error
+        for again in 0, 1, 2:
+            fcntl.ioctl(top, 0x8004587d, struct.pack('<I', again))
+        if run('mount', '-o', 'remount,ro', M).returncode == 0:
+            fail(what + ': a remount says that all is stored')
         os.close(fd)
         os.close(top)
         umount()
+        if mode == 3:
+            driver('bind')
+            while not os.path.exists(VDA):
+                time.sleep(0.1)
         img = get(len(old))
         judge(img, what, True, False)
         if not mount(opts):
             return
-        for f, (f.data, f.owner) in zip(pool, then if mode == 2 else [(bytes(f.data), f.owner) for f in pool]):
-            if mode == 2 and f in changed:
+        for f, (f.data, f.owner) in zip(pool, then if mode >= 2 else [(bytes(f.data), f.owner) for f in pool]):
+            if mode >= 2 and f in changed:
                 f.check_crash(what)
             else:
                 f.check(what)
@@ -3076,7 +3097,7 @@ if names and not crash:
     for name in 'v4-dirs', 'v4-proplists':
         if os.path.exists('/images/%s.img' % name):
             names_refused(name, open('/images/%s.img' % name, 'rb').read(), name[3:])
-print('%d failures' % bad)
+print('%d volumes repaired, %d failures' % (repaired, bad))
 sys.exit(bad != 0)
 P
 python3 -u /tmp/space.py

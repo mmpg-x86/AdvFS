@@ -943,6 +943,9 @@ static long t64_ioctl_goingdown(struct super_block *sb, u32 __user *arg)
 
 	if (get_user(mode, arg))
 		return -EFAULT;
+	/* It cannot be frozen any more */
+	if (mode <= ADVFS_GOING_NOLOGFLUSH && t64_is_shutdown(sb))
+		return 0;
 	switch (mode) {
 	case ADVFS_GOING_DEFAULT:
 		err = bdev_freeze(sb->s_bdev);
@@ -1419,6 +1422,7 @@ static struct inode *t64_alloc_inode(struct super_block *sb)
 	ti->cuts = 0;
 	advfs_uw_init_inode(&ti->uw);
 	ti->size_cuts = 0;
+	ti->skips = 0;
 	ti->stored_size = 0;
 	return &ti->vfs_inode;
 }
@@ -1981,6 +1985,16 @@ static struct inode *t64_root(struct super_block *sb, struct t64_set *set)
 	return inode;
 }
 
+/* Who asks for quotas wants limits, and nothing here looks at them. mount(8)
+ * names the kernel log, and newer ones print the message of @fc too. */
+int advfs_tru64_no_quota(struct super_block *sb, struct fs_context *fc)
+{
+	if (!((const struct advfs_mount_opts *)fc->fs_private)->quota)
+		return 0;
+	advfs_err(sb, "quota limits are not supported on volumes of Tru64, mount it without usrquota and grpquota\n");
+	return invalf(fc, "quota limits are not supported on volumes of Tru64, mount it without usrquota and grpquota");
+}
+
 int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	const struct advfs_mount_opts *opts = fc->fs_private;
@@ -1991,6 +2005,9 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	int err;
 	bool clean = true;
 
+	err = advfs_tru64_no_quota(sb, fc);
+	if (err)
+		return err;
 	ts = kzalloc(sizeof(*ts), GFP_KERNEL);
 	if (!ts)
 		return -ENOMEM;
@@ -2109,8 +2126,12 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 	struct dentry *root;
 	struct inode *inode;
 	u32 i, found = 0;
+	int err;
 
 	/* The domain can be mounted already */
+	err = advfs_tru64_no_quota(sb, fc);
+	if (err)
+		return err;
 	if (ts->version < T64_KNOWN_VERSION &&
 	    !((struct advfs_mount_opts *)fc->fs_private)->experimental)
 		return invalf(fc, "a Tru64 domain of version %u needs the option experimental",

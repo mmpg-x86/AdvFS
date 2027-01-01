@@ -1,0 +1,27 @@
+# Tests of xfstests that fail on volumes in the layout of Tru64, with the cause.
+# scripts/qemu-xfstests.sh -T calls a failure of these "known". A crash, a hang or a
+# report of the kernel counts as with every other test. Take a test out as soon as it
+# passes on all kernels.
+#
+# test		cause
+generic/082	quota limits are not enforced on Tru64 volumes yet
+generic/219	quota limits are not enforced on Tru64 volumes yet
+generic/225	a mistake of the test
+generic/230	quota limits are not enforced on Tru64 volumes yet
+generic/231	quota limits are not enforced on Tru64 volumes yet
+generic/232	quota limits are not enforced on Tru64 volumes yet
+generic/233	quota limits are not enforced on Tru64 volumes yet
+generic/234	quota limits are not enforced on Tru64 volumes yet
+generic/235	quota limits are not enforced on Tru64 volumes yet
+generic/280	quota limits are not enforced on Tru64 volumes yet
+generic/380	quota limits are not enforced on Tru64 volumes yet
+generic/381	quota limits are not enforced on Tru64 volumes yet
+generic/382	quota limits are not enforced on Tru64 volumes yet
+generic/566	quota limits are not enforced on Tru64 volumes yet
+generic/587	quota limits are not enforced on Tru64 volumes yet
+generic/600	quota limits are not enforced on Tru64 volumes yet
+generic/601	quota limits are not enforced on Tru64 volumes yet
+generic/681	quota limits are not enforced on Tru64 volumes yet
+generic/682	quota limits are not enforced on Tru64 volumes yet
+generic/747	the test deletes files at random, also quota.group, which nobody can delete (needs 2 GB)
+generic/805	a mistake of Linux 6.18 in the block layer, fixed by fe967191e585
