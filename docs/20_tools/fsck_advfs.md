@@ -500,8 +500,10 @@ A reference can also lead to an mcell that another file has in its map, or of a
 file that cannot be read.  `-y` then links the next mcell of the file, unless
 one can have been lost in between.
 
-If a map already has all pages up to the size of the file, an mcell with pages
-behind that is not linked to it.
+If a map ends without an error and has all pages up to the size of the file, an
+mcell with pages behind that is not linked to it.  If the map ends with an
+error, such mcells are linked again.  A regular file then keeps its size, and
+`-S` tells that there is data behind the end.
 
 A reference can also lead to a later mcell of the same file.  The map then ends
 without an error, with a hole, and the mcells in between are left out.  The
@@ -597,8 +599,13 @@ At the end it says:
 The extent map of file <n> is damaged.  With the repair that fits best, pages of a file can still be missing, so no extent map is repaired, and nothing is freed that could be these pages.  "A broken chain of extent mcells" in fsck_advfs.md tells how to save the files and how to go on.
 ```
 
-Other repairs that do not need the extent maps are still written.  The exit
-status is 4, and another `-y` gives the same result.  Only one file is named.
+Other repairs that do not need the extent maps are still written.  The storage
+bitmap stays as it is: blocks that are `in use, but marked free` are listed
+without a repair, as the next `-y` would otherwise take the damaged map for the
+right one.  Directories stay as they are as well, as the map of one can lack an
+mcell with names.  The exit status is 4.  Another `-y` can repair more, for
+example after a tag was repaired in this run, but it frees nothing that could be
+the missing pages.  Only one file is named.
 
 What to do:
 

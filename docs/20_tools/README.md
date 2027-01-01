@@ -334,14 +334,15 @@ mcells without extents, and the rest are those of `damage long`.
 
 It fails if the current `fsck_advfs` loses a file that the older one keeps, or
 ends with a status other than 0, 1, 4 or 8.  A file under another tag is not
-lost, one with another size or other contents is.  A directory counts if it was
-one before the damage and is not one afterwards, and if no other directory has
-its names.  A `-p` that the current one refuses, with status 4 and nothing
-written, is no loss, as `-y` is still possible.  With `tags`, what is left of a
-damaged file is not lost, nor is a second file made from a copy of an
-mcell.  With `first` and `parts`, a file of the older one counts only if it is
-as it was before the damage.  So a file with only the first pages of one that
-the current one has whole is not lost.
+lost, one with another size or other contents is.  A file that is again what it
+was before the damage is not lost either, even if the older one made something
+else of it.  A directory counts if it was one before the damage and is not one
+afterwards, and if no other directory has its names.  A `-p` that the current
+one refuses, with status 4 and nothing written, is no loss, as `-y` is still
+possible.  With `tags`, what is left of a damaged file is not lost, nor is a
+second file made from a copy of an mcell.  With `first` and `parts`, a file of
+the older one counts only if it is as it was before the damage.  So a file with
+only the first pages of one that the current one has whole is not lost.
 
 With `strange`, `word` and `number` the files are also compared page by
 page.  The current `fsck_advfs` copies out all files with `-S`: once from the
@@ -368,11 +369,20 @@ It also fails with these results:
   one's.  `damage blocks` lists the allocated blocks and those of files.
 - `NO NAME`: with `parts`, the current one ends with status 0 or 1, but a name
   that the older one has kept no longer leads to its file.
-- `AGAIN`: the second `-y` of the current one changes the volume, that of the
+- `AGAIN`: the second `-y` of the current one frees something, that of the
   older one does not.
 - `STUCK`: the first `-y` ends with status 0 or 1, but `-p` after the second
   one, as at the next boot, does not end with 0.  It fails only if the older one
   does not have the same.
+
+If the current one ends with status 4 and frees nothing, all blocks are still
+there.  Then what a file lacks is counted as `left`, not as lost, and a page
+that would be `less` as `not named`.  Neither makes the run fail.
+
+Damage of the `map` kind can leave neither one with all of a file.  So with
+`map` a file that the older `fsck_advfs` does not fully restore either is not
+lost if all files of the current one have together at least as many of their
+original pages.
 
 With `tags` it also fails if the current `fsck_advfs` has `freed` something,
 even if the older one does the same.  This is a file that had a name and that
@@ -387,9 +397,9 @@ the current one does this and the older one does not.
 
 At the end there is a table of counts for each kind, with `-p` and `-y` apart.
 `unmountable` is `NO MOUNT`, `nameless` is `NO NAME`, and `stuck` is `STUCK`.
-`again before` is a second `-y` of the older one that changes the volume, and
-`stuck before` is `STUCK` of the older one.  Some lines are only
-information: `more` for files that only the current one keeps, `names` for
+`stuck before` is `STUCK` of the older one.  Some lines are only information:
+`repaired later` for a second `-y` of the current one that changes the volume,
+`more` for files that only the current one keeps, `names` for
 names that are gone (not the `#<tag>` names), `refuses` for refused repairs
 where the older one wrote, and `writes` where only the current one wrote.
 
