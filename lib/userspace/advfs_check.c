@@ -78,6 +78,7 @@ struct tagst {
 	bool		 broken;	/* its map or a name has an error left */
 	bool		 stays;		/* a wrong entry is left, others are known */
 	bool		 twice;		/* such an entry is a name of it */
+	bool		 gap;		/* a directory that lacks pages */
 	bool		 no_target;	/* a symlink without its target */
 	bool		 deleted;	/* while it was in use */
 	bool		 fresh;		/* its attributes are new */
@@ -182,6 +183,7 @@ struct ck {
 	bool		 waits;		/* hold is only for now */
 	bool		 hold;		/* only report */
 	bool		 each;		/* print all messages of a kind */
+	bool		 dir_gaps;	/* a directory lacks pages */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
 					 * its own, see check_missed() */
@@ -3483,6 +3485,8 @@ check_attr(struct ck *ck, advfs_file_t *f, struct tagst *t)
 	want = (int64_t)f->map.npages * ADVFS_PGSZ;
 	if (t->state == T_DIR) {
 		ck->res->ndirs++;
+		if (f->attr.size > want)
+			ck->dir_gaps = t->gap = true;
 		if (f->attr.size != want && f->map.err == ADVFS_MAP_OK &&
 		    prob(ck, SAFE, "directory %u: size is %lld instead of "
 		    "%lld", num, (long long)f->attr.size, (long long)want)) {
@@ -6018,6 +6022,8 @@ check_dir(struct ck *ck, uint32_t dir)
 			    x->blk + i, &ns);
 	}
 	names_free(&ns);
+	if (holes > 0)
+		ck->dir_gaps = ck->tag[dir].gap = true;
 
 	/* Close the gaps.  The size is put right in the next round. */
 	if (holes > 0 && f.map.err == ADVFS_MAP_OK &&
@@ -6634,12 +6640,12 @@ blk_place(const struct volst *s, uint32_t b)
 	return s->aside && blk_closed(s, b) ? P_ASIDE : P_GOOD;
 }
 
-/* Whether a block that is in use can be a wrong one, and another is allocated
- * that nothing uses: that can be the right one */
+/* Whether something on the domain can be at a wrong place, or lacks a part, and
+ * another block is allocated that nothing uses: that can be the right one */
 static bool
 wrong_and_leaks(struct ck *ck)
 {
-	bool wrong = false, leak = false;
+	bool wrong = ck->dir_gaps, leak = false;
 	struct volst *s;
 	uint32_t i, b;
 
@@ -6705,13 +6711,16 @@ wrong_place(struct ck *ck, uint32_t num, const advfs_run_t *r)
 
 /*
  * If the map of a file leads to blocks that are marked free, or that mkfs set
- * aside, it can be a wrong place.  The right one then looks like a leak.
- * Nothing tells that from a damaged bitmap with a leak, so only -y may free it,
- * and it has to name the file.  Returns how many blocks were only reported.
+ * aside, it can be a wrong place.  The right one then looks like a leak.  The
+ * same is so for a page that a directory lacks: it never has a hole.  Nothing
+ * tells that from a damaged bitmap with a leak, so only -y may free it, and it
+ * has to name the file.  Returns how many blocks were only reported.
  */
 static uint32_t
 wrong_places(struct ck *ck)
 {
+	static const char fmt[] = "directory %u lacks pages: they can be in "
+	    "blocks that nothing uses";
 	advfs_file_t f;
 	uint32_t num, i, nfree = 0;
 	int rc;
@@ -6721,6 +6730,13 @@ wrong_places(struct ck *ck)
 	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
 		if (ck->tag[num].state != T_FILE && ck->tag[num].state != T_DIR)
 			continue;
+		if (ck->tag[num].gap && !ck->opt->fix_all) {
+			(void)prob(ck, RISK, fmt, num);
+		} else if (ck->tag[num].gap) {
+			fputs("        ", ck->opt->out);
+			fprintf(ck->opt->out, fmt, num);
+			fputc('\n', ck->opt->out);
+		}
 		rc = advfs_file_open(ck->dom, num, &f);
 		if (rc != ADVFS_E_OK) {
 			if (rc == ADVFS_E_NOMEM)
@@ -7642,7 +7658,7 @@ round_init(struct ck *ck)
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	memset(ck->stake, 0xff, sizeof(ck->stake));
-	ck->sbm_kept = false;
+	ck->sbm_kept = ck->dir_gaps = false;
 	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
