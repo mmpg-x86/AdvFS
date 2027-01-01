@@ -275,14 +275,19 @@ def data(vols):
 
 
 def contents(vols, what):
-    """What is in the blocks that are allocated, or that files have"""
+    """What is in the blocks that are allocated, or that files have.  None: this
+    is not known, as a storage bitmap cannot be read."""
     r = subprocess.run([DAMAGE, 'blocks', *vols], stdout=subprocess.PIPE)
+    if r.returncode == 3:
+        return None
     if r.returncode not in (0, 2):
         raise RuntimeError('damage blocks: %d' % r.returncode)
     out = set()
     fds = [os.open(v, os.O_RDONLY) for v in vols]
     for line in r.stdout.decode().split('\n')[:-1]:
         kind, vd, blk = line.split(' ')
+        if kind == 'X' and what == 'F':
+            raise RuntimeError('file %s has a damaged map' % vd)
         if kind == what and int(vd) <= len(fds):
             out.add(os.pread(fds[int(vd) - 1], PAGE, int(blk) * PAGE))
     for fd in fds:
@@ -403,12 +408,14 @@ def compare(job):
             if kind in ('strange', 'word', 'number') and not gone:
                 # Its pages are in another file, or the new one names them
                 lost = [x for x in lost if x[1][0] == DIR]
+            unknown = None in blocks.values()
             away = len(file_blocks[base[0]] & blocks['old'] - blocks['new']) \
-                if blocks else 0
+                if blocks and not unknown else 0
             nameless = [k for k, t in names.items() if kind == 'parts' and
                         rc2 in (0, 1) and n1.get(k) == t and n2.get(k) != t]
             res[mode] = {
                 'gave away': away,
+                'blocks not known': unknown,
                 'nameless': nameless,
                 'again': bool(again) and again['new'][1] and
                 not again['old'][1],
@@ -475,8 +482,9 @@ def main():
                                  'freed', 'old freed', 'more', 'names',
                                  'writes', 'refuses',
                                  'unmountable', 'changed before', 'changed',
-                                 'gave away', 'nameless', 'again',
-                                 'repaired later', 'stuck', 'stuck before'):
+                                 'gave away', 'blocks not known',
+                                 'nameless', 'again', 'repaired later',
+                                 'stuck', 'stuck before'):
                         cnt[k, '%s: %s' % (m, what)] += bool(x[what])
                     cnt[k, m + ': crashed'] += crash
                     differ |= bool(x['lost'] or x['less'] or x['freed'] or

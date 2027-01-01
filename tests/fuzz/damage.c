@@ -799,6 +799,15 @@ damage_number(advfs_dom_t *dom)
 	return true;
 }
 
+/* The number of a file, or in so many percent of all cases one that is free */
+static uint32_t
+any_num(uint32_t pct)
+{
+	const uint32_t num = file[rnd(nfile)].num;
+
+	return percent(pct) ? num + nfile : num;
+}
+
 /* A page number or a place in an mcell of a map */
 static void
 part_extent(advfs_dom_t *dom, const advfs_cell_ref_t *c, bool first)
@@ -808,25 +817,34 @@ part_extent(advfs_dom_t *dom, const advfs_cell_ref_t *c, bool first)
 	advfs_extent_rec_t *xr = NULL;
 	advfs_xtra_xt_t *xx = NULL;
 	advfs_extent_t *x;
-	uint32_t n, i, blk = 0;
+	uint32_t n, i, len = 0, room = ADVFS_BMT_XTNTS, blk, pgs = 0;
 
+	for (i = 0; i < dom->nvol; i++) {
+		if (dom->vol[i].vd == c->vd)
+			pgs = dom->vol[i].pgs;
+	}
+	if (pgs <= 200U)
+		return;
 	if (mc != NULL && first)
 		xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
 	else if (mc != NULL)
-		xx = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS, sizeof(*xx),
-		    NULL);
+		xx = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+		    offsetof(advfs_xtra_xt_t, bsXA), &len);
 	if (xr == NULL && xx == NULL)
 		return;
+	if (xx != NULL)
+		room = (len - (uint32_t)offsetof(advfs_xtra_xt_t, bsXA)) /
+		    (uint32_t)sizeof(advfs_extent_t);
 	x = xr != NULL ? xr->firstXtnt.bsXA : xx->bsXA;
 	n = xr != NULL ? ADVFS_R16(xr->firstXtnt.xCnt) : ADVFS_R16(xx->xCnt);
-	if (n == 0 || n > (xr != NULL ? ADVFS_BMT_XTNTS : ADVFS_BMT_XTRA_XTNTS))
+	if (n == 0 || n > room)
 		return;
 	i = rnd(n < 4U ? n : 4U);
 	if (percent(50)) {
 		printf(" page-%u.%u.%u", c->page, c->cell, i);
 		x[i].bfPage = ADVFS_W32(ADVFS_R32(x[i].bfPage) + add[rnd(4)]);
 	} else {
-		blk = 200U + rnd(dom->vol[0].pgs - 200U);
+		blk = 200U + rnd(pgs - 200U);
 		printf(" block-%u.%u.%u-%u", c->page, c->cell, i, blk);
 		x[i].vdBlk = ADVFS_W32(blk);
 	}
@@ -849,8 +867,7 @@ part_op(advfs_dom_t *dom, const struct file *x)
 			return;
 		printf(" tag-%u.%u", c->page, c->cell);
 		if (percent(70))
-			mc->tag.num = ADVFS_W32(file[rnd(nfile)].num +
-			    (percent(50) ? nfile : 0));
+			mc->tag.num = ADVFS_W32(any_num(50));
 		else
 			mc->tag.seq = ADVFS_W32(x->seq + 1U + rnd(3));
 		cell_put(dom, c);
@@ -899,8 +916,7 @@ damage_parts(advfs_dom_t *dom)
 			any = true;
 			mc = percent(85) ? cell_get(dom, &x->f.cell) : NULL;
 			if (mc != NULL) {
-				mc->tag.num = ADVFS_W32(file[rnd(nfile)].num +
-				    (percent(65) ? nfile : 0));
+				mc->tag.num = ADVFS_W32(any_num(65));
 				printf(" tag-%u", ADVFS_R32(mc->tag.num));
 				cell_put(dom, &x->f.cell);
 			}
@@ -1527,14 +1543,18 @@ do_blocks(char *const paths[], int n)
 		for (b = 0; b < dom.vol[i].pgs; b++) {
 			if (b % ADVFS_SBM_BITS == 0 && advfs_rsv_read(&dom,
 			    dom.vol[i].vd, ADVFS_RSV_SBM, b / ADVFS_SBM_BITS,
-			    &pg) != ADVFS_E_OK)
-				break;
+			    &pg) != ADVFS_E_OK) {
+				advfs_dom_close(&dom);
+				return 3;	/* nothing tells what is free */
+			}
 			k = b % ADVFS_SBM_BITS;
 			if (ADVFS_R32(pg.map[k / 32U]) >> k % 32U & 1U)
 				printf("A %u %u\n", dom.vol[i].vd, b);
 		}
 	}
 	for (i = 0; i < nfile; i++) {
+		if (file[i].f.map.err != ADVFS_MAP_OK)
+			printf("X %u 0\n", file[i].num);	/* not all */
 		for (k = 0; k < file[i].f.map.nrun && !is_dir(&file[i]); k++) {
 			r = &file[i].f.map.run[k];
 			for (b = 0; r->blk != ADVFS_XTNT_TERM && b < r->cnt;
