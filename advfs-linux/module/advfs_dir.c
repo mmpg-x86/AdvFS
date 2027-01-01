@@ -286,6 +286,18 @@ static unsigned int advfs_dtype(struct super_block *sb, uint32_t tag,
 	    ((const advfs_fs_stat_t *)(hdr + 1))->advfs_st_mode));
 }
 
+/* The size of the entry is right already. An empty name would be the folder itself
+ * for programs, and they could go into it for ever. */
+static bool advfs_dir_name_ok(const advfs_dir_entry_t *e)
+{
+	uint32_t len = ADVFS_R16(e->namecount);
+
+	return len && len <= NAME_MAX &&
+	    ADVFS_DIR_ENTRY_TAG_OFF(len) + sizeof(advfs_tag_t) <=
+	    ADVFS_R16(e->size) &&
+	    !memchr(e->name, 0, len) && !memchr(e->name, '/', len);
+}
+
 static int advfs_readdir(struct file *file, struct dir_context *ctx)
 {
 	struct inode *dir = file_inode(file);
@@ -355,12 +367,11 @@ static int advfs_readdir(struct file *file, struct dir_context *ctx)
 				goto out;
 			}
 			cond_resched();
-			if (ADVFS_DIR_ENTRY_TAG_OFF(ADVFS_R16(e->namecount)) +
-			    sizeof(advfs_tag_t) > ADVFS_R16(e->size)) {
-				advfs_corrupt(dir->i_sb, "ino %llu: a name has no room for its tag\n",
-				    (unsigned long long)dir->i_ino);
-				err = -EUCLEAN;
-				goto out;
+			if (!advfs_dir_name_ok(e)) {
+				advfs_corrupt(dir->i_sb, "ino %llu: bad name at %lld, the others are listed\n",
+				    (unsigned long long)dir->i_ino,
+				    entry_pos - 2);
+				continue;
 			}
 
 			if (!dir_emit(ctx, e->name, ADVFS_R16(e->namecount),
