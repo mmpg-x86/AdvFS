@@ -1098,7 +1098,7 @@ static const char *t64_why_not(struct super_block *sb,
 	if (ts->bad_sets)
 		return "a fileset is damaged or was being deleted";
 	for (i = 0; i < ts->set_count; i++) {
-		if (ts->sets[i].orig_tag)
+		if (ts->sets[i].clone)
 			return "it has a clone fileset";
 	}
 	if (vol->cluster != T64_PG_BLKS)
