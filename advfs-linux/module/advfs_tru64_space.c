@@ -26,7 +26,8 @@
  * transactions that change the use. Limits are not enforced.
  *
  * Locks: map_lock of the file, that of a quota file, the transaction, and then
- * one of map_sem, bmt_sem, rsvd_sem and space_lock.
+ * one of map_sem, bmt_sem, rsvd_sem and space_lock. trim_lock is before
+ * space_lock, and its holder takes no other one.
  */
 
 #include "advfs_tru64.h"
@@ -50,6 +51,7 @@
 #define FILL_CHANGES	12			/* pages that t64_fill() changes */
 #define CUT_CHANGES	22			/* the same for a part of t64_cut() */
 #define CUT_BITMAPS	12U			/* those of the bitmap among them */
+#define TRIM_MAX	16384U			/* pages that a discard takes */
 #define QUOTA_BLKS	T64_PG_BLKS		/* a page in units of the quota */
 
 /* The first pages of a run of blocks, for the transaction to free them */
@@ -138,9 +140,16 @@ static int t64_take(struct super_block *sb, struct t64_vol *vol, u32 goal,
 
 	keep = meta ? 0 : t64_keep(vol);
 	mutex_lock(&vol->space_lock);
-	if (vol->idle <= keep) {
+	while (vol->idle <= keep) {
+		bool wait = vol->trimming;
+
 		mutex_unlock(&vol->space_lock);
-		return -ENOSPC;
+		if (!wait)
+			return -ENOSPC;
+		/* A discard has the last ones, and gives them back */
+		mutex_lock(&vol->trim_lock);
+		mutex_lock(&vol->space_lock);
+		mutex_unlock(&vol->trim_lock);
 	}
 	want = min(want, vol->idle - keep);
 	n = t64_free_at(vol, goal, want);
@@ -179,9 +188,117 @@ void t64_give(struct t64_vol *vol, u32 start, u32 count)
 void t64_count_idle(struct t64_vol *vol, u32 *idle, u32 *avail)
 {
 	mutex_lock(&vol->space_lock);
-	*idle = vol->idle + vol->freed;
+	*idle = vol->idle + vol->freed + vol->trimming;
 	*avail = *idle - min(*idle, t64_keep(vol));
 	mutex_unlock(&vol->space_lock);
+}
+
+/*
+ * Take the next free run of at least @min pages from *@pos on, up to @end, or
+ * its first TRIM_MAX pages. Then @more is set, and the rest comes with the next
+ * call. Returns how many, 0 if there is none.
+ */
+static u32 t64_take_trim(struct t64_vol *vol, u32 *pos, u32 end, u32 min,
+    bool *more)
+{
+	u32 at, n = 0;
+
+	mutex_lock(&vol->space_lock);
+	for (at = *pos; at < end; at += n) {
+		at = find_next_zero_bit(vol->used, end, at);
+		if (at >= end)
+			break;
+		n = find_next_bit(vol->used, end, at) - at;
+		if (n >= min || (*more && at == *pos))
+			break;
+	}
+	n = at < end ? n : 0;
+	*more = n > TRIM_MAX;
+	n = min(n, TRIM_MAX);
+	if (n) {
+		bitmap_set(vol->used, at, n);
+		vol->idle -= n;
+		vol->trimming = n;
+	}
+	mutex_unlock(&vol->space_lock);
+	*pos = at;
+	return n;
+}
+
+/*
+ * The range is in bytes of the volume. While the device discards blocks, nobody
+ * can take them. They were freed by durable transactions, so that no file has
+ * them after a crash.
+ */
+long t64_ioctl_fitrim(struct file *file, unsigned long arg)
+{
+	struct fstrim_range __user *user = (struct fstrim_range __user *)arg;
+	struct super_block *sb = file_inode(file)->i_sb;
+	struct t64_vol *vol = t64_vol(sb, 1);
+	u64 end, min, trimmed = 0;
+	struct fstrim_range range;
+	bool more = false;
+	u32 pos, n;
+	int err;
+
+	if (copy_from_user(&range, user, sizeof(range)))
+		return -EFAULT;
+	if (range.len < ADVFS_PGSZ)
+		return -EINVAL;
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+	err = -EROFS;
+	if (!T64_SB(sb)->jnl)
+		goto out;
+	err = -EIO;
+	if (t64_is_shutdown(sb))
+		goto out;
+	err = -EOPNOTSUPP;
+	if (!bdev_max_discard_sectors(vol->bdev))
+		goto out;
+	err = -EINVAL;
+	if (range.start >= (u64)vol->clusters * ADVFS_PGSZ)
+		goto out;
+	err = 0;
+	if (check_add_overflow(range.start, range.len, &end))
+		end = U64_MAX;
+	end = min_t(u64, end / ADVFS_PGSZ, vol->clusters);
+	min = max_t(u64, range.minlen, bdev_discard_granularity(vol->bdev));
+	min = min / ADVFS_PGSZ + !!(min % ADVFS_PGSZ);
+	pos = DIV_ROUND_UP_ULL(range.start, ADVFS_PGSZ);
+	while (!err && pos < end && min <= end) {
+		mutex_lock(&vol->trim_lock);
+		n = t64_take_trim(vol, &pos, end, min, &more);
+		if (n) {
+			err = blkdev_issue_discard(vol->bdev,
+			    (sector_t)pos * T64_PG_BLKS,
+			    (sector_t)n * T64_PG_BLKS, GFP_NOFS);
+			mutex_lock(&vol->space_lock);
+			bitmap_clear(vol->used, pos, n);
+			vol->idle += n;
+			vol->trimming = 0;
+			mutex_unlock(&vol->space_lock);
+		}
+		mutex_unlock(&vol->trim_lock);
+		if (!n)
+			break;
+		pos += n;
+		if (!err) {
+			trimmed += n;
+			if (t64_is_shutdown(sb))
+				err = -EIO;
+			else if (fatal_signal_pending(current))
+				err = -EINTR;
+		}
+		cond_resched();
+	}
+out:
+	mnt_drop_write_file(file);
+	range.len = trimmed * ADVFS_PGSZ;
+	if (!err && copy_to_user(user, &range, sizeof(range)))
+		err = -EFAULT;
+	return err;
 }
 
 /* What a transaction has freed. It is durable, or, without @give, has failed. */
@@ -1021,7 +1138,7 @@ static int t64_grow_bmt(struct super_block *sb, u32 cells)
 	    l->e[l->count - 2].page : 0;
 	/* Not all that is left: files need it too */
 	mutex_lock(&vol->space_lock);
-	want = clamp(vol->idle / 8, 1, BMT_GROW);
+	want = clamp((vol->idle + vol->trimming) / 8, 1, BMT_GROW);
 	mutex_unlock(&vol->space_lock);
 	n = t64_take(sb, vol, goal, want, true, &start);
 	err = min(n, 0);

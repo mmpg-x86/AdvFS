@@ -367,12 +367,14 @@ struct t64_vol {
 	struct xarray bufs;		/* t64_buf by first block */
 	struct rw_semaphore bmt_sem;	/* for the contents of bmt */
 	/* With jnl, see advfs_tru64_space.c. In pages of 8 KB. */
+	struct mutex trim_lock;		/* before space_lock */
 	struct mutex space_lock;
 	struct t64_map sbm;
 	unsigned long *used;		/* a bit for each */
 	u32 clusters;			/* how many there are */
 	u32 idle;			/* bits that are clear */
 	u32 freed;			/* by transactions that are not durable */
+	u32 trimming;			/* taken for a discard */
 	u32 cursor;			/* where to look next */
 };
 
@@ -556,6 +558,7 @@ u32 t64_blocks_end(struct t64_inode *ti);
 int t64_take_file(struct super_block *sb, struct t64_vol *vol, u32 goal,
     u32 want, u32 *start);
 void t64_give(struct t64_vol *vol, u32 start, u32 count);
+long t64_ioctl_fitrim(struct file *file, unsigned long arg);
 int t64_sbm_change(struct super_block *sb, struct t64_vol *vol, u32 start,
     u32 count, bool set);
 struct t64_mcell *t64_new_mcell(struct super_block *sb, bool rsvd, u32 vd,

@@ -973,10 +973,12 @@ static long t64_ioctl_goingdown(struct super_block *sb, u32 __user *arg)
 
 long t64_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	if (cmd != ADVFS_IOC_GOINGDOWN)
+	if (cmd != ADVFS_IOC_GOINGDOWN && cmd != FITRIM)
 		return -ENOTTY;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
+	if (cmd == FITRIM)
+		return t64_ioctl_fitrim(file, arg);
 	return t64_ioctl_goingdown(file_inode(file)->i_sb,
 	    (u32 __user *)arg);
 }
@@ -1653,6 +1655,7 @@ static int t64_add_volume(struct super_block *sb, struct block_device *bdev,
 	xa_init(&vol->bufs);
 	vol->all_bufs = &ts->bufs;
 	init_rwsem(&vol->bmt_sem);
+	mutex_init(&vol->trim_lock);
 	mutex_init(&vol->space_lock);
 	/* All reads go around the page cache of the device */
 	err = sync_blockdev(bdev);
