@@ -101,7 +101,7 @@ elif CMD == "join":
         if not at:
             sys.exit(f"no part on volume {first} in front of one on {second}: {vols}")
         pos = (at[0] + 1) * PART - SIZE
-        for i in range(60):
+        for i in range(300):
             put(pos + SIZE, "first")
             put(pos, "first")
             (v, a), (w, b) = where(pos, "first"), where(pos + SIZE, "first")
