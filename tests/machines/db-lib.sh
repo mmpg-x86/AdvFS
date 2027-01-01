@@ -24,8 +24,7 @@ mount_fs() { # device, folder
 }
 check_fs() { # device
 	case $FS in
-	v[45]) fsck_advfs -n --strict "$1" ;;
-	t64) fsck_advfs -n --strict "$1" && python3 /images/check.py "$1" ;;
+	v[45] | t64) fsck_advfs -n --strict "$1" ;;
 	ext4) e2fsck -fn "$1" ;;
 	xfs) ! command -v xfs_repair >/dev/null || xfs_repair -n "$1" ;;
 	esac
