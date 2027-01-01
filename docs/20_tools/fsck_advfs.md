@@ -871,6 +871,15 @@ Two more cases are treated in the same way:
   has a hole, so the blocks with the missing names can be those without an
   owner.
 
+Some blocks that `mkfs_advfs` set aside count as blocks without an owner here,
+although they are not reported as leaks:
+
+- the first of the blocks set aside for the root directory, if it is marked as
+  used and nothing uses it,
+- blocks set aside that are marked as used and that nothing uses, if others of
+  them are marked free.  Then the bitmap was made new, and files could get
+  them.
+
 So in all three cases `-p` repairs nothing if the domain also has blocks
 without an owner, and exits with 4.  As with other repairs that need `-y`, it
 still writes a journal that it has replayed.  `-n` exits with 4, too.  `-y`
@@ -911,6 +920,12 @@ Limits:
 - After `-y`, a file that leads into the space set aside still does.  If a
   later crash leaves blocks without an owner, `-p` refuses again, and `-y` is
   needed.  Copy the file to a new one, or delete it.
+- If the root directory no longer has the first block that was set aside for
+  it, `-y` leaves that block as used, without an owner.  From then on one of
+  the three cases is enough for `-p` to refuse, also without a leak.
+- After a new bitmap, one or two files can rightly have all of the space set
+  aside.  Their maps look wrong then, and `-p` refuses if there is also a
+  leak.  This is rare.
 
 ## When the volume is written
 
