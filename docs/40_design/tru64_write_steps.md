@@ -600,6 +600,49 @@ When a file is read in:
 - If a file that could be written has a block of a reserved file, tag directory,
   frag file or quota file, it counts as damaged and cannot be opened.
 
+## What keeps a domain read-only
+
+A mount with `tru64_write` fails with `EROFS` for each of these, and the kernel
+log names the reason (`t64_why_not()` in `advfs_tru64_write.c`). The pieces are
+those of the [layout plan](tru64_layout.md#the-eleven-pieces).
+
+| Reason | What writing to it still needs |
+|---|---|
+| A clone fileset | The work in [tru64_clones.md](tru64_clones.md) |
+| More than one volume | Piece 9, see below |
+| A version before 4 | Version 3 is piece 11: units of 1 KiB, no RBMT, other extent records. Versions 1 and 2 are in no piece |
+| The log has changes that did not end | Taking them back, which only Tru64 can do. The module needs the undo, see below |
+| The domain was unmounted, and the end of its log is damaged | In no piece. The log is not replayed, as it can be older than the files |
+| The log was not replayed (`norecovery`) | A mount without `norecovery` |
+| A fileset is damaged or was being deleted | In no piece. The module cannot repair a fileset or finish deleting one |
+| The bitmap does not count pages, the device cannot write blocks of 512 bytes, or it is smaller than the volume | Not planned |
+
+The other checks [before a domain is written
+to](#what-is-checked-before-a-domain-is-written-to) let the mount fail too.
+
+For several volumes, these parts of the code use volume 1 only:
+
+- free space: only the bitmap of volume 1 is loaded, and blocks are taken and
+  freed there,
+- the metadata table: finding free mcells and growing it,
+- the deferred delete list: only that of volume 1 is finished at mount, and a
+  file whose first mcell is on another volume cannot be deleted,
+- a larger tag directory gets its pages on volume 1,
+- the checks of the reserved files, and the mark that the domain is mounted.
+
+Piece 9 needs these for each volume, and writes to maps over several volumes.
+There is one log for the domain. The code that writes it already flushes and
+writes back all volumes.
+
+A change in Tru64's log is a tree of records. If its last record is missing,
+Tru64 applies the others and takes them back with the undo functions of about 30
+agents. The module does this only in memory, by not applying the records that
+have something to undo, see `advfs_tru64_log.c`. `recover` of
+[tests/hp-tools](../../tests/hp-tools/README.md) stops at such a change too.
+
+The work on clones opens only single volumes of version 4. The order after it is
+not decided. The layout plan proposes pieces 7, 8, 9 and 11.
+
 ## Known limits
 
 | Limit | What it means |
