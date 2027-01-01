@@ -50,6 +50,7 @@ elif what == "make":
             os.pwrite(fd, block(k, i), i * bs)
         os.close(fd)
 elif what == "cut":
+    full = [os.stat(f"{m}/t{k}").st_blocks for k in (0, 1)]
     for k in range(3):
         if os.fork() == 0:
             try:
@@ -61,11 +62,12 @@ elif what == "cut":
                 os._exit(e.errno)
             os._exit(0)
     root = os.open(m, 0)
-    # Until all three have begun
+    # Until all three have begun. A truncate shows the new size before the journal has
+    # it, but the blocks are only gone with the first transaction.
     while True:
         try:
             if os.path.exists(f"{m}/gone") or any(
-                os.stat(f"{m}/t{k}").st_size != keep for k in (0, 1)):
+                os.stat(f"{m}/t{k}").st_blocks >= full[k] for k in (0, 1)):
                 continue
         except OSError:
             pass
@@ -214,8 +216,12 @@ all() {		# block size
 		check "$1 $i: unmount"
 		quick 5 mnt || fail "$1 $i: no second mount"
 		sleep 0.5
-		quick 5 fsfreeze -f $M && quick 5 python3 /tmp/files.py check $M &&
-		    quick 5 fsfreeze -u $M || fail "$1 $i: freeze"
+		if quick 5 fsfreeze -f $M; then
+			quick 5 python3 /tmp/files.py check $M || fail "$1 $i: frozen"
+			quick 5 fsfreeze -u $M || fail "$1 $i: thaw"
+		else
+			fail "$1 $i: freeze"
+		fi
 		cut; quick 5 umount $M
 		quick 5 mnt || fail "$1 $i: no mount after another cut"
 		python3 /tmp/files.py check $M || fail "$1 $i: after another cut"
@@ -242,6 +248,19 @@ all() {		# block size
 # all the rest
 damaged() {	# block size, files
 	local ms i
+	# A cut that has left something of all three, with small files that is not each one
+	for ((i = 0; i < 20; i++)); do
+		restore full.img
+		slow 0
+		mnt && python3 /tmp/files.py cut $M 0
+		sleep 0.5; umount $M
+		cp --sparse=always $I $W/cut.img
+		dmesg -C
+		mnt && finished
+		umount $M
+		[ "$(state 'finished deleting or truncating 3 files')" = 0 ] || break
+	done
+	[ $i -lt 20 ] || { fail "$1: no cut has left all three files"; return; }
 	# With an empty journal, or that would repair what gets wrong
 	restore cut.img
 	slow 1000
