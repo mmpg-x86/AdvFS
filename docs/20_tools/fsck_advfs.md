@@ -128,8 +128,9 @@ for every file, also for the root directory and the fileset.
 - If the entry has another sequence number than the mcell, it is only repaired
   if a directory has the file.  An mcell of a deleted file can still be there.
   This condition does not apply to the root directory and the fileset.
-- If two mcells have the same tag and sequence number, the entry is not
-  repaired.
+- If two mcells where a file starts have the same tag and sequence number, the
+  entry is only repaired if it is
+  [clear which is the file](#a-file-that-nothing-leads-to).
 
 If the file of the root directory or of the fileset cannot be found this way,
 there is no repair.  The message is then
@@ -210,17 +211,33 @@ damaged.**
 
 A file can still be there although its tag does not lead to it, and the tag
 cannot be repaired as above.  This is an error, not a leak.  `-p` reports it,
-writes no repair and exits with 4, except in the case below the table.  It does
-not free the mcells or blocks of such a file.  `-y` gives the file its tag back,
-or a new one if the tag is that of another file or of several.  A file without a
-name then gets one in `lost+found`.
+writes no repair and exits with 4, except where the table or the text below it
+says otherwise.  It does not free the mcells or blocks of such a file.  `-y`
+gives the file its tag back, or a new one if the tag is that of another file or
+of several.  A file without a name then gets one in `lost+found`.
+
+An mcell that nothing leads to is no leak while a directory has a name for its
+tag, and that tag is not in use.  A directory that nothing leads to counts too,
+and so does a name with another sequence number.  This holds only for a name
+that can be read, and for a tag that the tag directory has a place for, as
+below.
+
+A file can have two first mcells with the same tag and sequence number.  If
+they are the same byte for byte, the first one is the file.  If they differ,
+the tag of another file leads to one of them, and that file has no other first
+mcell, then the other one is the file.
 
 | Message | What `-y` does |
 |---------|----------------|
 | `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too in the case below. |
-| `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file a new tag. |
+| `tag <n> does not lead to its file, which has a name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too. |
+| `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file tag `<n>` again if nothing else uses it and no other mcell starts a file with it, and a new tag otherwise. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`.  For an empty file see below. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>, and it is not known which file it belongs to` | Nothing.  See below. |
+| `volume <v>: mcell <p>.<c> has a part of file <n>, which has a name, but its tag and its first mcell are lost` | Keeps these mcells and their blocks.  See below. |
+| `volume <v>: mcell <p>.<c> has a part of file <n>, which can have a name in a directory that is damaged` | Frees the mcells.  `-p` writes no repair. |
+| `volume <v>: mcell <p>.<c> has a part of file <n>, which has a name, but there is no place for its tag` | Frees the mcells and removes the name.  `-p` writes no repair. |
+| `tag <n> is free with sequence <x>, but something of a file with sequence <y> is left` | Gives the free tag the sequence number `<y>`.  See below. |
 
 The exception is a directory that is not damaged and is empty, or has only
 names of the form `#<tag>`, when its tag is free.  A run that ends half way can
@@ -231,6 +248,30 @@ The mcell can also be a copy of that of file `<m>`, which has overwritten it.
 Then file `<n>` is lost.  `-y` frees its tag, with `tag <n> has no valid mcell`,
 and removes its name.  File `<m>` does not change, and no copy of it is made.
 
+In the case of `its tag and its first mcell are lost`, the start of the file is
+lost.  The rest is not freed, and other files are not affected.  There is no
+repair.  `-p` writes no repair.  `-y` repairs everything else, and exits with
+4, also in every later run.  The name stays, with
+`directory <d>: "<name>" is tag <n>, which does not lead to its file, but there
+are mcells of it`.  To get rid of it, copy the files to a new volume.  `-S`
+leaves this file out.
+
+The tag of such a file is free.  A new file must not get the same tag with the
+same sequence number, as it would be opened under the old name.  So
+`fsck_advfs` raises the sequence number of the free tag if it is lower.  This
+repair loses nothing, but `-p` does not write it here, because of the other
+error.
+
+Limit: if a directory is damaged so that not all names can be read, its names
+are lost for good.  `-y` then frees later mcells of a file that can have had
+such a name, and exits with 1 if nothing else is left.  `-p` frees none.  The
+same is so for a tag number that the tag directory has no place for, although
+the name can be read.
+
+Limit: if the tag is in use and leads to a first mcell that is destroyed, `-y`
+frees the tag, the name and the rest of the file.  It says
+`tag <n> has no valid mcell` first.
+
 It is not known which file the mcell belongs to if
 
 - the attributes name a third file,
@@ -239,7 +280,8 @@ It is not known which file the mcell belongs to if
 - one of its blocks is free in the storage bitmap,
 - the owners of all blocks cannot be found out,
 - or file `<m>` cannot be checked: its mcell cannot be read or has another tag,
-  or its tag is free, but a name still leads to it or this run has freed it.
+  or its tag is free, no other first mcell of it is found, and a name still
+  leads to it or this run has freed it.
 
 The mcell can also be the old one of a file that was deleted, when a write was
 lost.  So unless the attributes name file `<n>`, it is also not known if
@@ -263,8 +305,8 @@ can use the file then`.  `-y` still writes `<n>` into the mcell, but takes away
 all rights of the group and of others.  Check the owner and the mode of the
 file afterwards, and set them with `chown` and `chmod` if they are wrong.
 
-Nothing is left to keep of a file that was deleted, of one without blocks and
-attributes, or of one whose blocks are all in use by others.  Its mcells are
+Nothing is left to keep of a file without a name if it was deleted, if it has
+no blocks and no attributes, or if others use all its blocks.  Its mcells are
 leaks.
 If its tag is still in use, that is an error which needs `-y`:
 `tag <n> leads to no file, and nothing is left of the one that it had`.  A file
