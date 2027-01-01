@@ -7,14 +7,18 @@
                   [-o file] [first [count]]
 
 The kinds are dir, any, map, tags, first (the first mcells of files with more of
-them, also on two volumes) and all.
+them, also on two volumes), strange (many mcells of such a file have the tags of
+others, or lead to theirs), word (only one word is wrong) and all.
 
 For each number from first on, and for each kind of damage, a volume is
 damaged and repaired with -p and -y by both.  The exit status is 1 if the new one
 has lost something, or says that nothing is wrong any more with a domain that
 cannot be mounted.  The same if only the new one says so after it has changed a
 file with the damage of map or first.  A repair with -p that the
-new one refuses is no loss, as -y is still possible.  With damage of the tag
+new one refuses is no loss, as -y is still possible.  With strange and word it
+also is a loss if a page that a file had before is in no file any more, and the
+new one does not say where it is, but the old one still has it in a file.  With
+damage of the tag
 directory it also is a loss if the new one frees a file that was good before the
 damage and is still complete, also when the old one does the same.  With -o
 there is a line for each volume with a difference.
@@ -27,6 +31,7 @@ import lzma
 import multiprocessing
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +46,7 @@ NEW_VOLUMES = 60
 LONG_VOLUMES = 40
 DIR = '40000'
 ROOT = '2'
+PAGE = 8192
 
 
 def copy(src, dst):
@@ -154,6 +160,61 @@ def missing(have, other, first, names, onames):
     return out
 
 
+def pages(vols, tmp):
+    """What is in the pages of all files, without those that are empty"""
+    top = os.path.join(tmp, 'pages')
+    subprocess.run([args.new, '-S', top, *vols], stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+    subprocess.run(['chmod', '-R', 'u+rwX', top], stderr=subprocess.DEVNULL)
+    out = set()
+    for where, _, files in os.walk(top):
+        for name in files:
+            path = os.path.join(where, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            with open(path, 'rb', buffering=0) as f:
+                at = 0
+                while True:
+                    # A file can be large, and have nothing but holes
+                    try:
+                        at = os.lseek(f.fileno(), at, os.SEEK_DATA)
+                    except OSError:
+                        break
+                    end = os.lseek(f.fileno(), at, os.SEEK_HOLE)
+                    for i in range(at // PAGE * PAGE, end, PAGE):
+                        out.add(os.pread(f.fileno(), PAGE, i).rstrip(b'\0'))
+                    at = end
+    shutil.rmtree(top, ignore_errors=True)
+    return out - {b''}
+
+
+def told(text, vols):
+    """The pages of which fsck says where they are"""
+    out = set()
+    for m in re.finditer(r'are in blocks (\d+)-(\d+) of volume (\d+)', text):
+        first, last, v = map(int, m.groups())
+        if not 0 < v <= len(vols):
+            continue
+        with open(vols[v - 1], 'rb') as f:
+            f.seek(first * PAGE)
+            for _ in range(first, last + 1):
+                page = f.read(PAGE)
+                if not page:
+                    break
+                out.add(page.rstrip(b'\0'))
+    return out
+
+
+def less(before, vols, tmp):
+    """How many of these pages only the old one has in a file"""
+    there = before & pages(vols['old'], tmp) - pages(vols['new'], tmp)
+    if there:
+        r = subprocess.run([args.new, '-n', '-v', *vols['new']],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        there -= told(r.stdout.decode(errors='replace'), vols['new'])
+    return len(there)
+
+
 def fsck(prog, mode, vols):
     """The exit status, and whether only the journal was replayed"""
     try:
@@ -193,8 +254,8 @@ def compare(job):
     rng = random.Random(seed)
     x = rng.random()
     base = rng.choice(volumes['long' if kind == 'map' or
-                              kind == 'first' and x < .3 else
-                              'two' if kind == 'first' else
+                              kind in ('first', 'strange') and x < .3 else
+                              'two' if kind in ('first', 'strange') else
                               'new' if x < .76 else 'clean' if x < .9 else
                               'other'])
     res = {'kind': kind, 'seed': seed,
@@ -228,13 +289,16 @@ def compare(job):
             # Without a name, and with blocks that others have as well, a file
             # looks like one that was deleted
             good = {t: x for t, x in good.items() if t in named}
+        if kind in ('strange', 'word'):
+            had = pages(base, tmp)
         for mode in '-p', '-y':
-            got, wrong = {}, {}
+            got, wrong, left = {}, {}, {}
             for who, prog in ('old', args.old), ('new', args.new):
                 vols = [os.path.join(tmp, '%s%d' % (who, i))
                         for i in range(len(base))]
                 copy(bad, vols)
                 rc, journal = fsck(prog, mode, vols)
+                left[who] = vols
                 got[who] = rc, listing(vols), data(vols) != before, \
                     freed(good, parts, rc, vols)
                 # It says that all is well, but a file is not what it was
@@ -261,7 +325,13 @@ def compare(job):
                 # new one
                 lost = [x for x in lost if x[1][0] == DIR or
                         x[1] in first.values() and x[1] not in f2.values()]
+            gone = kind in ('strange', 'word') and not refuses and \
+                less(had, left, tmp)
+            if kind in ('strange', 'word') and not gone:
+                # Its pages are in another file, or the new one names them
+                lost = [x for x in lost if x[1][0] == DIR]
             res[mode] = {
+                'less': gone,
                 'freed': [] if refuses else freed2,
                 'old freed': freed1,
                 'old': rc1, 'new': rc2,
@@ -284,15 +354,16 @@ def main():
     p.add_argument('new')
     p.add_argument('-j', dest='jobs', type=int, default=4)
     p.add_argument('-k', dest='kind',
-                   choices=('dir', 'any', 'map', 'tags', 'first', 'all'),
+                   choices=('dir', 'any', 'map', 'tags', 'first', 'strange',
+                            'word', 'all'),
                    default='all')
     p.add_argument('-o', dest='log')
     p.add_argument('first', nargs='?', type=int, default=1)
     p.add_argument('count', nargs='?', type=int, default=200)
     args = p.parse_args()
     args.old, args.new = map(os.path.abspath, (args.old, args.new))
-    kinds = ('dir', 'any', 'map', 'tags', 'first') if args.kind == 'all' else \
-        (args.kind,)
+    kinds = ('dir', 'any', 'map', 'tags', 'first', 'strange', 'word') \
+        if args.kind == 'all' else (args.kind,)
     jobs = [(k, s) for s in range(args.first, args.first + args.count)
             for k in kinds]
     cnt = collections.Counter()
@@ -314,21 +385,22 @@ def main():
                 for m in '-p', '-y':
                     x = r[m]
                     crash = x['new'] not in (0, 1, 4, 8)
-                    for what in ('lost', 'freed', 'old freed', 'more', 'names',
-                                 'writes', 'refuses', 'unmountable',
+                    for what in ('lost', 'less', 'freed', 'old freed', 'more',
+                                 'names', 'writes', 'refuses', 'unmountable',
                                  'changed before', 'changed'):
                         cnt[k, '%s: %s' % (m, what)] += bool(x[what])
                     cnt[k, m + ': crashed'] += crash
-                    differ |= bool(x['lost'] or x['freed'] or x['more'] or
-                                   x['names'] or x['writes'] or
+                    differ |= bool(x['lost'] or x['less'] or x['freed'] or
+                                   x['more'] or x['names'] or x['writes'] or
                                    x['refuses'] or crash or
                                    x['unmountable'] or x['changed'] or
                                    x['old'] != x['new'])
                     worse = x['changed'] and not x['changed before']
-                    if x['lost'] or x['freed'] or crash or \
+                    if x['lost'] or x['less'] or x['freed'] or crash or \
                             x['unmountable'] or worse:
                         failed = True
-                        print('LOST' if x['lost'] else 'FREED' if x['freed']
+                        print('LOST' if x['lost'] else 'LESS' if x['less']
+                              else 'FREED' if x['freed']
                               else 'CRASH' if crash else 'NO MOUNT'
                               if x['unmountable'] else 'CHANGED',
                               k, r['seed'], r['volume'], m,

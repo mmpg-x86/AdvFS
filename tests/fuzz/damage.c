@@ -120,6 +120,7 @@ scan(advfs_dom_t *dom)
 /* ------------------------------------------------------------------ */
 
 static advfs_bmt_page_t bmt;
+static uint32_t ncell_changed;		/* pages of it, by cell_put() */
 
 static advfs_mcell_t *
 cell_get(advfs_dom_t *dom, const advfs_cell_ref_t *c)
@@ -128,10 +129,26 @@ cell_get(advfs_dom_t *dom, const advfs_cell_ref_t *c)
 	    ADVFS_E_OK ? &bmt.bsMCA[c->cell] : NULL;
 }
 
+/* A volume that is not damaged as it was told would look like a good repair */
+static void
+must(int rc, const char *what)
+{
+	if (rc == ADVFS_E_OK)
+		return;
+	fprintf(stderr, "damage: %s failed (error %d)\n", what, rc);
+	exit(16);
+}
+
 static void
 cell_put(advfs_dom_t *dom, const advfs_cell_ref_t *c)
 {
-	(void)advfs_rsv_write(dom, c->vd, ADVFS_RSV_BMT, c->page, &bmt);
+	advfs_bmt_page_t old;
+
+	must(advfs_rsv_read(dom, c->vd, ADVFS_RSV_BMT, c->page, &old),
+	    "reading a page of the BMT");
+	ncell_changed += memcmp(&old, &bmt, sizeof(old)) != 0;
+	must(advfs_rsv_write(dom, c->vd, ADVFS_RSV_BMT, c->page, &bmt),
+	    "changing a page of the BMT");
 }
 
 static void
@@ -664,6 +681,116 @@ damage_first(advfs_dom_t *dom)
 	return true;
 }
 
+/* A file with several mcells: many of them have the tag of other files, and its
+ * chain can lead to those of others, or back */
+static bool
+damage_strange(advfs_dom_t *dom)
+{
+	const struct file *x = NULL, *y, *z;
+	const advfs_cell_ref_t *c;
+	const bool same = percent(60), tag = percent(70);
+	advfs_mcell_t *mc;
+	uint32_t t, k, n;
+
+	for (t = 0; t < 40000U; t++) {
+		x = &file[rnd(nfile)];
+		if (x->f.map.ncell > 1U)
+			break;
+	}
+	if (t == 40000U)
+		return false;
+	printf("file %u:", x->num);
+	if (tag)
+		damage(dom, x, x, percent(80) ? TAG_CLEAR : TAG_SEQ);
+	y = &file[rnd(nfile)];
+	n = percent(80) ? 1U + rnd(x->f.map.ncell + 1U) : 0;
+	for (k = percent(75) ? 0 : 1U; n-- > 0;
+	    k = 1U + rnd(x->f.map.ncell - 1U)) {
+		c = &x->f.map.cell[k];
+		mc = cell_get(dom, c);
+		if (mc == NULL)
+			continue;
+		if (!same)
+			y = &file[rnd(nfile)];
+		printf(" tag-%u.%u", c->page, c->cell);
+		mc->tag.num = ADVFS_W32(percent(80) ? y->num :
+		    y->num + nfile);
+		if (percent(30))
+			mc->tag.seq = ADVFS_W32(y->seq + rnd(2));
+		cell_put(dom, c);
+	}
+	for (n = percent(50) ? 1U + rnd(2) : 0; n > 0; n--) {
+		k = rnd(x->f.map.ncell);
+		z = percent(20) ? x : &file[rnd(nfile)];
+		if (z->f.map.ncell == 0)
+			continue;
+		c = &z->f.map.cell[rnd(z->f.map.ncell)];
+		printf(" next-%u-%u.%u-of-%u", k, c->page, c->cell, z->num);
+		map_next(dom, &x->f.map.cell[k], k == 0, c);
+	}
+	/* A link can be the one that was there */
+	return tag || ncell_changed > 0;
+}
+
+/* One word of an mcell in use, or of the first page of a directory, is wrong */
+static bool
+damage_word(advfs_dom_t *dom)
+{
+	const struct file *x;
+	uint8_t page[ADVFS_PGSZ];
+	uint32_t vd = 0, blk = 0, c, at, t, v, was, n;
+	advfs_cell_ref_t r = { 0, 0, 0 };
+	advfs_mcell_t *mc = NULL;
+	uint8_t *p;
+
+	t = rnd(100);
+	if (t < 75U) {
+		for (n = 0; n < 40000U; n++) {
+			r.vd = dom->vol[rnd(dom->nvol)].vd;
+			x = &file[rnd(nfile)];
+			r.page = percent(20) || x->f.map.ncell == 0 ? 0 :
+			    x->f.map.cell[rnd(x->f.map.ncell)].page;
+			r.cell = rnd(ADVFS_BSPG_CELLS);
+			mc = cell_get(dom, &r);
+			if (mc != NULL && mc->tag.num != 0)
+				break;
+		}
+		if (n == 40000U)
+			return false;
+		p = (uint8_t *)mc;
+		at = rnd(percent(70) ? 40U : sizeof(*mc) / 4U) * 4U;
+		printf("mcell %u.%u of %u on volume %u, tag %u,", r.page,
+		    r.cell, at, r.vd, ADVFS_R32(mc->tag.num));
+	} else {
+		x = &file[rnd(nfile)];
+		for (n = 0; n < 40000U && (!is_dir(x) ||
+		    !advfs_map_find(&x->f.map, 0, &vd, &blk)); n++)
+			x = &file[rnd(nfile)];
+		if (n == 40000U)
+			return false;
+		must(advfs_dom_read(dom, vd, blk, page), "reading a directory");
+		p = page;
+		at = rnd(percent(70) ? 64U : ADVFS_PGSZ / 4U) * 4U;
+		printf("directory %u at %u,", x->num, at);
+	}
+	memcpy(&was, p + at, sizeof(was));
+	c = rnd(5);
+	v = c == 0 ? 0 : c == 1 ? was ^ ADVFS_W32(1U << rnd(32)) :
+	    c == 2 ? ADVFS_W32(rnd(4096)) : c == 3 ?
+	    ADVFS_W32(ADVFS_R32(was) + 1U) : ADVFS_W32((rnd(65536) << 16) |
+	    rnd(65536));
+	if (v == was)
+		v = ~was;
+	printf(" %x is %x", ADVFS_R32(was), ADVFS_R32(v));
+	memcpy(p + at, &v, sizeof(v));
+	if (p == page)
+		must(advfs_dom_write(dom, vd, blk, page),
+		    "changing a directory");
+	else
+		cell_put(dom, &r);
+	return true;
+}
+
 /* All of the superblock of a volume is gone */
 static void
 damage_super(advfs_dom_t *dom)
@@ -752,6 +879,19 @@ do_damage(char *const paths[], int n, const char *kind)
 		if (!damage_first(&dom))
 			return 3;
 		goto write;
+	}
+	if (nfile > 0 && strcmp(kind, "strange") == 0) {
+		if (!damage_strange(&dom))
+			return 3;
+		goto write;
+	}
+	if (nfile > 0 && strcmp(kind, "word") == 0) {
+		if (!damage_word(&dom))
+			return 3;
+		putchar('\n');
+		rc = advfs_dom_commit(&dom);
+		advfs_dom_close(&dom);
+		return rc != ADVFS_E_OK;
 	}
 	if (nfile == 0 || !choose(&d, &f, &g, any))
 		return 3;
@@ -1224,8 +1364,8 @@ main(int argc, char *argv[])
 		return do_cells(argv + 2, argc - 2);
 	if (argc < 4) {
 		fprintf(stderr, "usage: damage build|long|dir|any|map|tags|"
-		    "first seed image ...\n       damage list|supers|cells image "
-		    "...\n");
+		    "first|strange|word seed image ...\n"
+		    "       damage list|supers|cells image ...\n");
 		return 16;
 	}
 	state = strtoull(argv[2], NULL, 10) * 0x9e3779b97f4a7c15ULL +
