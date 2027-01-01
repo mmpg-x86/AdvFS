@@ -49,7 +49,7 @@ static u32 rnd(u32 n)
 static struct counts {
 	long crashes, replays, txns, aborted, nested, records, errors, rounds,
 	    memory, longest, freed, alone, damaged, unusable, back, told,
-	    torn, torn_told;
+	    torn, torn_told, mixed, mixed_less, mixed_before;
 } count;
 
 /* ------------------------------------------------------------------ */
@@ -894,6 +894,11 @@ static void other_txn(void)
 	count.nested++;
 }
 
+/* See build.sh */
+int t64_replay_fsck(struct super_block *s, bool clean, struct t64_log_end *end);
+static int (*replay)(struct super_block *s, bool clean,
+    struct t64_log_end *end) = t64_replay;
+
 /* Mount without writing: what is there? @end is for t64_jnl_start(). */
 static int mount_ro(struct t64_log_end *end)
 {
@@ -916,7 +921,7 @@ static int mount_ro(struct t64_log_end *end)
 		ts.vol[i] = &vol[i];
 	}
 	count.replays++;
-	return t64_replay(&sb, was_clean, end);
+	return replay(&sb, was_clean, end);
 }
 
 static void unmount(void)
@@ -1021,6 +1026,97 @@ static bool place_all(void)
 	return !err && !has_failed;
 }
 
+/*
+ * Make a page of the log look as if Tru64 had written it: behind the record of
+ * the module there is one more, of a transaction that changes nothing. False if
+ * it has no room, or is not the whole record.
+ */
+static bool make_tru64(advfs_log_pg_t *pg)
+{
+	const u32 words = ADVFS_LOG_REC_HDR_WORDS + sizeof(advfs_t64_done_t) / 4;
+	advfs_log_rec_hdr_t *first = (void *)pg->data, *rh;
+	const u32 at = first->wordCnt;
+	u32 i;
+
+	if (!pg->hdr.thisPageLSN.num || first->segment || pg->hdr.curLastRec ||
+	    at < words || at > ADVFS_DATA_WORDS_PG - words)
+		return false;
+	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++)
+		memcpy((u8 *)pg + i * T64_BLK, &pg->trlr.lsnOverwriteVal[i - 1],
+		    sizeof(u32));
+	rh = (void *)&pg->data[at];
+	memcpy(rh, first, words * 4);
+	rh->wordCnt = words;
+	rh->clientWordCnt = words - ADVFS_LOG_REC_HDR_WORDS;
+	first->nextRec = first->firstSeg;
+	first->nextRec.offset = at;
+	rh->prevRec = first->firstSeg;
+	rh->firstSeg = first->nextRec;
+	pg->hdr.prevLastRec = 0;
+	pg->hdr.curLastRec = at;
+	for (i = 1; i < ADVFS_PGSZ_IN_BLKS; i++) {
+		memcpy(&pg->trlr.lsnOverwriteVal[i - 1], (u8 *)pg + i * T64_BLK,
+		    sizeof(u32));
+		memcpy((u8 *)pg + i * T64_BLK, &pg->hdr.thisPageLSN,
+		    sizeof(u32));
+	}
+	return true;
+}
+
+static advfs_log_pg_t *log_page(u32 page)
+{
+	return (void *)(disk[log_vd] + (LOG_START + page % LOG_PAGES *
+	    T64_PG_BLKS) * T64_BLK);
+}
+
+/* The page where a replay begins that ends with this one */
+static u32 replay_start(u32 end)
+{
+	const advfs_log_rec_hdr_t *rh = (void *)log_page(end)->data;
+	const advfs_t64_done_t *done;
+
+	done = (void *)&log_page(rh->firstSeg.page)->data[ADVFS_LOG_REC_HDR_WORDS];
+	return done->redo.page;
+}
+
+/*
+ * A page of the log is damaged, and now @page is from Tru64. Then only the rule
+ * of fsck_advfs counts, or nothing changes if the replay begins behind that page.
+ * @was: what was found without it.
+ */
+static void mixed(u32 page, const struct t64_log_end *was)
+{
+	const u32 start = replay_start(was->page);
+	const bool before = (page + LOG_PAGES - start) % LOG_PAGES >=
+	    LOG_PAGES / 2;
+	advfs_log_pg_t *pg = log_page(page);
+	static advfs_log_pg_t old;
+	static struct t64_log_end end, fsck;
+	int err;
+
+	old = *pg;
+	if (!make_tru64(pg))
+		return;
+	err = mount_ro(&end);
+	unmount();
+	replay = t64_replay_fsck;
+	CHECK(mount_ro(&fsck) == err);
+	replay = t64_replay;
+	unmount();
+	*pg = old;
+	if (err)
+		return;
+	trace("with page %u from Tru64, %u seen\n", page % LOG_PAGES, end.newer);
+	if (before) {
+		CHECK(end.newer == was->newer && end.unsure == was->unsure);
+		count.mixed_before += end.newer > fsck.newer;
+		return;
+	}
+	CHECK(end.newer == fsck.newer && end.unsure == fsck.unsure);
+	count.mixed++;
+	count.mixed_less += end.newer < was->newer;
+}
+
 /* After a crash a page of the log is damaged. Does the replay see it if it puts
  * pages back that the disk has? @all: the disk has all of them. */
 static void damage(const struct t64_log_end *good, bool all)
@@ -1029,7 +1125,7 @@ static void damage(const struct t64_log_end *good, bool all)
 	const u32 dist = rnd(4);
 	const bool torn = rnd(2);
 	const u32 page = (good->page + LOG_PAGES - dist) % LOG_PAGES;
-	u8 *pg = disk[log_vd] + (LOG_START + page * T64_PG_BLKS) * T64_BLK;
+	u8 *pg = (void *)log_page(page);
 	static struct t64_log_end end;
 	static u32 i, back;
 	int err;
@@ -1064,8 +1160,14 @@ static void damage(const struct t64_log_end *good, bool all)
 	}
 	trace("page %u of the log is damaged, %u pages go back, %u seen\n",
 	    page, back, end.newer);
-	memcpy(pg, old, sizeof(old));
 	unmount();
+	if (!err) {
+		/* Ours behind those of Tru64, and the other way round */
+		mixed(page + LOG_PAGES - 1, &end);
+		if (dist)
+			mixed(page + 1, &end);
+	}
+	memcpy(pg, old, sizeof(old));
 }
 
 static void start(struct t64_log_end *end)
@@ -1262,10 +1364,13 @@ int main(int argc, char **argv)
 	printf("%ld times the log was damaged: %ld times not usable, %ld times pages went back that were all there, %ld of these were seen, and %ld of %ld with a torn page\n",
 	    count.damaged, count.unusable, count.back, count.told,
 	    count.torn_told, count.torn);
+	printf("%ld times one of its pages was from Tru64, %ld times less was seen then, and %ld times not, as the replay began behind it\n",
+	    count.mixed, count.mixed_less, count.mixed_before);
 	/* Some damage looks like a crash. But the page before the newest one
 	 * can also be the one where the log ends, without its last record. */
 	CHECK(count.back < 20 || count.told * 10 >= count.back);
 	/* With few pinned pages, few of these records are still needed */
 	CHECK(MAX_PINNED < 100 || count.torn < 20 || count.torn_told);
+	CHECK(count.back < 20 || count.mixed_less);
 	return 0;
 }

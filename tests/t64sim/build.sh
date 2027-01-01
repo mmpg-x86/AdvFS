@@ -27,16 +27,27 @@ mkdir -p "$OUT/module/linux/sched"
 : >"$OUT/module/linux/sched/mm.h"
 : >"$OUT/module/linux/sched/signal.h"
 
+# The same replay, but only with the rule of fsck_advfs for a damaged log
+L=$OUT/module/advfs_tru64_log.c
+sed -e 's/^int t64_replay(/int t64_replay_fsck(/' \
+	-e '/log->later |= later && t64_newer_ours(log);/d' \
+	"$L" >"$OUT/module/log_fsck.c"
+[ "$(diff "$L" "$OUT/module/log_fsck.c" | grep -c '^<')" = 2 ] || {
+	echo "the rule for our own logs is not where it was" >&2
+	exit 1
+}
+
 build()
 {
 	name=$1
 	shift
 	${CC:-gcc} -std=gnu11 -g -Wall -Wno-address-of-packed-member \
-		-Wno-unused-but-set-variable \
+		-Wno-unused-but-set-variable -Wno-unused-function \
 		-I"$OUT/module" -I"$HERE" -I"$REPO/include" \
 		-I"$REPO/lib/advfs/include" "$@" "$HERE/sim.c" \
 		"$OUT/module/advfs_tru64_buf.c" \
 		"$OUT/module/advfs_tru64_log.c" \
+		"$OUT/module/log_fsck.c" \
 		"$REPO/lib/advfs/advfs_t64_log.c" -o "$OUT/$name"
 }
 

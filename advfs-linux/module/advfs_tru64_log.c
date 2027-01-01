@@ -94,7 +94,8 @@ struct t64_log {
 	/* Whole records whose changes the disk has, and that it lacks. Those of
 	 * "later" begin behind the first page that is missing. */
 	u32 have, lack, later_have, later_lack;
-	bool later;			/* such a record was there */
+	bool alone;			/* all pages there look like ours */
+	bool later;			/* such a record of ours was there */
 	u32 work;			/* what the search has cost */
 };
 
@@ -964,6 +965,26 @@ static int t64_newer_pages(struct t64_log *log)
 	return 0;
 }
 
+/*
+ * Can it be from advfs_t64_rec_end()? That begins each record on a page of its
+ * own, and each one is a whole transaction. Tru64 fills its pages up, so most of
+ * them look different.
+ */
+static bool t64_newer_alone(const advfs_log_pg_t *pg)
+{
+	return !pg->hdr.chkBit && !pg->hdr.curLastRec &&
+	    ADVFS_R16(pg->hdr.prevLastRec) == 0xffff;
+}
+
+static bool t64_newer_ours(const struct t64_log *log)
+{
+	const advfs_t64_done_t *done = (const void *)log->rec;
+
+	return log->alone && !log->before.lsn.num && !done->level &&
+	    !done->member && !done->agent && !done->undo_bytes &&
+	    !done->root_done_bytes && !done->op_redo_bytes;
+}
+
 /* Compare one record, and count it. @later: it begins behind the first page
  * that is missing. */
 static int t64_newer_record(struct t64_log *log, bool later)
@@ -973,7 +994,7 @@ static int t64_newer_record(struct t64_log *log, bool later)
 	int err;
 
 	log->absent = false;
-	log->later |= later;
+	log->later |= later && t64_newer_ours(log);
 	err = t64_newer_pages(log);
 	list_for_each_entry(s, &log->seen, list) {
 		log->work++;
@@ -998,9 +1019,11 @@ static int t64_newer_record(struct t64_log *log, bool later)
  * A change can put back what was there before, such as the removal of a new
  * file. Then a page that was never written looks as if it had it. A power cut
  * must not make a volume unusable, so more is needed than such a page. This
- * module waits for each record before it writes the next one. So if a record
- * begins behind the first page that is missing, that page was complete before.
- * Then a page counts if no page lacks what the same record changed.
+ * module waits for each record before it writes the next one. So if a record of
+ * it begins behind the first page that is missing, that page was complete
+ * before. Then a page counts if no page lacks what the same record changed.
+ * Tru64 has several pages on their way at the same time, so there that is no
+ * proof.
  *
  * The rest is the rule of is_damage() in fsck_advfs, which looks at all records
  * together. It is here so that the module never writes to a volume that
@@ -1091,6 +1114,7 @@ static bool t64_newer_read(struct t64_log *log, const u32 *bad, u32 count,
 	if (ADVFS_R32(done->type) != ADVFS_T64_LOG_DONE || memcmp(&done->dmn,
 	    T64_SB(log->sb)->domain_id, sizeof(done->dmn)))
 		return false;
+	log->before = rh->prevClientRec;
 	lsn = ADVFS_R32(rh->lsn.num);
 	if (!advfs_t64_lsn_gt(lsn, ADVFS_R32(log->found->last.lsn.num)) ||
 	    advfs_t64_lsn_gt(lsn, log->found->lsn + T64_LOG_PAGE_LSNS))
@@ -1146,7 +1170,7 @@ static int t64_log_newer(struct t64_log *log)
 {
 	/* The page behind the newest one can be damaged too */
 	u32 count = min((log->newest + log->pages - log->end) % log->pages + 2,
-	    log->pages), i, at;
+	    log->pages), i, at, lsn;
 	/* The first missing record begins on the last page that counts if that
 	 * is not complete, and else there or on the next one */
 	const u32 behind = log->state[log->end] & T64_LP_COMPLETE ? 2 : 1;
@@ -1163,12 +1187,24 @@ static int t64_log_newer(struct t64_log *log)
 	t64_file_free(&log->set);
 	log->set_tag = 0;
 	log->file_ok = false;
+	log->alone = true;
 	for (i = 0; i < count; i++) {
 		u32 page = (log->end + i) % log->pages;
 
 		if (!log->state[page])
 			bad[i] = t64_newer_fix(&log->pg[page]);
+		else if (i && i < count - 1)
+			log->alone &= t64_newer_alone(&log->pg[page]);
 	}
+	/* And those that the replay has read */
+	err = t64_log_start(log, log->end, &i, &at, &lsn);
+	if (err) {
+		err = err < 0 ? err : -EUCLEAN;
+		goto out;
+	}
+	for (; i != log->end; i = (i + 1) % log->pages)
+		log->alone &= t64_newer_alone(&log->pg[i]);
+	log->alone &= t64_newer_alone(&log->pg[i]);
 	/* From the last one on, see t64_newer_range() */
 	for (i = count; i-- > 0;) {
 		for (at = T64_LOG_WORDS - T64_LOG_HDR_WORDS; at-- > 0;) {
