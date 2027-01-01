@@ -333,6 +333,7 @@ static int move_tree(struct part *p)
 /* Something without an inode */
 static int move_part(struct part *p)
 {
+	unsigned int tries = 0;
 	struct advfs5_extent x;
 	int err;
 
@@ -341,8 +342,11 @@ static int move_part(struct part *p)
 	p->pos = p->goal = p->to = 0;
 	while ((err = next_piece(p, &x)) > 0) {
 		err = move_piece(p);
+		if (err == -ENOSPC && advfs_v5_flush_accepted(p->sb, &tries))
+			continue;
 		if (err)
 			break;
+		tries = 0;
 	}
 	return err ? err : move_tree(p);
 }
@@ -377,8 +381,10 @@ static int move_contents(struct part *p)
 {
 	struct inode *inode = p->inode;
 	const uint32_t bits = V5_SB(p->sb)->blk_bits;
+	unsigned int tries = 0;
 	struct advfs5_extent x;
 	loff_t from, to;
+	bool full;
 	int err;
 
 	/* Without a lock to find something, as nothing new gets there */
@@ -395,15 +401,23 @@ static int move_contents(struct part *p)
 		from = p->pos << bits;
 		to = from + COPY_MOST - 1;
 		err = p->meta ? 0 : wait_for_pages(inode, from, to);
-		if (!err)
+		full = false;
+		if (!err) {
 			err = move_piece(p);
+			full = err == -ENOSPC;
+		}
 		/* The target of a link is read without these locks */
 		if (!err && !p->meta)
 			err = wait_for_pages(inode, from, to);
 		filemap_invalidate_unlock(inode->i_mapping);
 		inode_unlock(inode);
+		/* What files only have because they grow, and what is kept for data
+		 * that is not written yet, can be all that is missing */
+		if (full && advfs_v5_flush_accepted(p->sb, &tries))
+			continue;
 		if (err)
 			break;
+		tries = 0;
 	}
 	return err;
 }

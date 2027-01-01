@@ -597,6 +597,7 @@ int advfs_v5_run_dir(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg, bool beside, struct inode **dir);
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
     advfs_v5_done_fn done, void *arg, bool beside);
+bool advfs_v5_flush_accepted(struct super_block *sb, unsigned int *tries);
 void advfs_v5_forget_ahead(struct inode *inode);
 void advfs_v5_cut_ahead(struct inode *inode);
 bool advfs_v5_cut_all_ahead(struct super_block *sb, struct inode *like,

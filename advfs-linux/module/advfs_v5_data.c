@@ -402,7 +402,7 @@ static bool v5_try_flush_data(struct super_block *sb)
  * filesystem, as then most of them are free again. False if another try is of no use.
  * tries begins with 0. The caller has no folio lock.
  */
-static bool v5_flush_accepted(struct super_block *sb, unsigned int *tries)
+bool advfs_v5_flush_accepted(struct super_block *sb, unsigned int *tries)
 {
 	struct v5_sb *vs = V5_SB(sb);
 	const uint64_t most = ACC_FILE + ACC_PIECE + ACC_LEN / ACC_PART;
@@ -438,7 +438,7 @@ int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
 
 	do {
 		err = advfs_v5_run_dir(sb, fn, done, arg, beside, &dir);
-	} while (err == -ENOSPC && v5_flush_accepted(sb, &tries));
+	} while (err == -ENOSPC && advfs_v5_flush_accepted(sb, &tries));
 	if (!dir || (err != -ENOSPC && err != -EDQUOT))
 		return err;
 	/* The name is more important than an index. The caller has the lock of the
@@ -451,6 +451,11 @@ int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
 #else
 void advfs_v5_flush_data(struct super_block *sb)
 {
+}
+
+bool advfs_v5_flush_accepted(struct super_block *sb, unsigned int *tries)
+{
+	return false;
 }
 
 int advfs_v5_run_flush(struct super_block *sb, advfs_v5_txn_fn fn,
@@ -1509,7 +1514,7 @@ static ssize_t v5_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			break;
 		}
 		if (!iov_iter_count(from) ||
-		    !v5_flush_accepted(inode->i_sb, &tries))
+		    !advfs_v5_flush_accepted(inode->i_sb, &tries))
 			break;
 	}
 	if (!done)
@@ -1986,7 +1991,7 @@ static long v5_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
 	do {
 		err = v5_fallocate_once(file, mode, pos, len, &begun);
 	} while (!begun && ((err == -ENOSPC &&
-	    v5_flush_accepted(inode->i_sb, &tries)) || (err == -EDQUOT &&
+	    advfs_v5_flush_accepted(inode->i_sb, &tries)) || (err == -EDQUOT &&
 	    !tries++ && advfs_v5_cut_all_ahead(inode->i_sb, inode, false))));
 	if (!err && (file->f_flags & O_DSYNC || IS_SYNC(inode)))
 		err = vfs_fsync(file, 0);
@@ -2011,7 +2016,7 @@ static vm_fault_t v5_page_mkwrite(struct vm_fault *vmf)
 		ret = iomap_page_mkwrite(vmf, V5_IOMAP, NULL);
 		v5_write_end(file_inode(file), idx);
 		filemap_invalidate_unlock_shared(file->f_mapping);
-	} while (ret == VM_FAULT_SIGBUS && v5_flush_accepted(sb, &tries));
+	} while (ret == VM_FAULT_SIGBUS && advfs_v5_flush_accepted(sb, &tries));
 	sb_end_pagefault(sb);
 	return ret;
 }
