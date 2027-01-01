@@ -13,7 +13,7 @@ is in [tru64_layout.md](tru64_layout.md).
 | Step | What it is | Status |
 |---|---|---|
 | 1 | `-p` and `-y` write the log, and nothing else | In review |
-| 2 | Safe repairs with `-p` | Not started |
+| 2 | Safe repairs with `-p` and `-y` | In review |
 | 3 | `-y` for indexes and names | Not started |
 | 4 | `-y` for maps and fragments | Not started |
 | 5 | Domains with several volumes, clones and striped files | Not started |
@@ -23,7 +23,8 @@ Each step is one pull request.
 ## Step 1: write the log
 
 `-p` and `-y` replay the log in memory, check the whole result, and write only
-if the check finds no error.
+if the check finds no error.  Step 2 also lets errors pass that can be counted
+again, and repairs them.
 
 The order on the disk is:
 
@@ -51,31 +52,129 @@ These are refused, and nothing is written:
   recovery code outside its kernel stops there too.
 - read errors.
 
-## Step 2: safe repairs with `-p`
+## Step 2: safe repairs
 
-Numbers that can be counted again:
+`-p` and `-y` make the same safe repairs.  They are made in memory, the whole
+result is checked again, and they are written only if no error is left.  If the
+check finds any other error, nothing is written.  If there are only leaks and
+they cannot be repaired, they stay, and the log is written without these
+repairs.  The code is in
+[`advfs_repair_t64.c`](../../lib/userspace/advfs_repair_t64.c).
 
-- quotas,
-- bitmap bits that are used but free,
-- free lists of mcells, pages and tags,
-- summary numbers.
+These errors are repaired:
 
-Leaks are freed only if no file has an unreadable map.
+- the free lists of mcells, their counts, and the list of pages that have free
+  mcells.  This includes a full page of version 3 that has the end mark of
+  version 4 (-1 instead of 0).
+- in the tag directories: the page numbers, the counts of tags, the lists of
+  free tags and the list of pages that have free tags,
+- the storage bitmap: blocks that files have but that are free in it, blocks
+  that are in use but no file has them, and wrong checksums.  The first two have
+  limits, see below.
 
-`-p` also finishes the deletion of the files in the list of deleted files, as
-Tru64 and our kernel module do when they mount a domain writable.  For each
-file:
+These leaks are repaired:
 
-- free its blocks and mcells,
-- take it out of the list,
-- count its tag as free in the page of the tag directory, and put the tag in the
-  list of free tags.
+- free mcells and free tags that are in no list,
+- mcells that are in use but whose file is gone,
+- quota files whose use does not fit the files.  The limits are not touched.
 
-If the last names are gone but the fileset still has a clone that uses the file,
-it is not touched.
+The deletion of the files in the list of deleted files is finished, as Tru64 and
+our kernel module do when they mount a domain writable.  For each file its
+blocks and mcells are freed, it is taken out of the list, and its tag is put in
+the list of free tags, if the tag is not free already.  Ends that were cut off
+files are in this list too.
 
-The judges for this are `fixfdmn` and the mount of our module.  The mount must
-give the same tags, mcells and blocks.
+Free mcells and blocks are only given back if there is no other error.  This is
+stronger than the first plan, which asked only that no file has an unreadable
+map.
+
+An mcell that names a file in use, with the same tag and sequence number, is not
+a leak.  The chain of the file has lost it.  This is an error (`names_file()`
+and `unclaimed()`).
+
+The storage bitmap has a stricter rule, because a map can be wrong and show no
+error (`blocks_check()` and `advfs_t64_check_then()`).  It is for the whole
+domain.
+
+- If there are both blocks of files that are free in the bitmap and blocks in
+  use that no file has, nothing is repaired.  One volume can have the first and
+  another one the second.  A map can lead to a wrong place then, and the blocks
+  without a file are the real ones of that file.
+- Blocks in use that no file has are freed only if no file or directory lacks
+  blocks for a page within its size, and the file of the fragments has all 16
+  pages of each group that it has a part of.  An index of a directory has no
+  size, so any hole in it counts.  Else the check says
+  `<n> files have no blocks for some of their pages.  These can be holes, or what is in use and no file has.`
+
+In both cases the exit status is 4 and nothing is written.  So a volume with
+sparse files and such blocks is refused, although it can be only a leak.  This
+is on purpose, because nothing tells a hole from a lost part.  Blocks that files
+have but that are free in the bitmap, with nothing else, are still marked as
+used.
+
+### Files that the volume needs
+
+These are the RBMT, the BMT, the storage bitmap, the log, the boot blocks and
+the tag directories.  If the map of one of them lost a part, its blocks would
+look like a leak.  So the following is an error, nothing is written and the exit
+status is 4 (`meta_map()`, `rsvd_pages()` and `bmt_end_check()`):
+
+- One of them has a hole in its map.
+- The RBMT, the BMT, the storage bitmap or the boot blocks have no pages.
+- The boot blocks do not have their fixed number of pages.
+- The storage bitmap does not have the number of pages that the size of the
+  volume asks for.
+- The log has fewer pages than the domain stores for it.  More pages are no
+  error, because a log that was made shorter keeps its pages.
+- The RBMT or the boot blocks are not at their known place.
+- A tag directory has another number of pages than its first page says
+  (`unInitPg`).
+- The page behind the end of the BMT or the RBMT is among the blocks that are in
+  use but that no file has.  Nothing else tells how long a BMT is.
+
+### Left out
+
+These stay as they are:
+
+- deletions of files with a fragment, of directories with an index, of index
+  files and of striped files.  Only Tru64 can finish them (`can_finish()`).
+- deleted files of a fileset that cannot be found,
+- filesets that were being deleted, and their mcells,
+- leaks of fragments and of groups of fragments,
+- pages that a file or a directory has behind its size,
+- quota entries whose page has no blocks yet, and in version 3 a number of
+  blocks that does not fit in 32 bits,
+- volumes of version 2, domains with several volumes and clones.
+
+### How it is written
+
+All repairs are one record of the log.  So after a crash all of them are there,
+or none.  The order is:
+
+1. The pages of the log replay, then a flush.
+2. The state "mounted", if the volume is not already marked so, then a flush.
+3. The record with all repairs, then a flush.
+4. The repaired pages, then a flush.
+5. A new, empty record, then a flush.
+6. The state "unmounted", then a flush.
+
+The record has at most 32 pages, for `-p` and `-y`, and at most a quarter of the
+log.  `-p` also makes no repairs if the record and the pages left out at the end
+of the log are more than 32 together.
+
+### A limit that stays
+
+No recovery, neither ours nor the kernel module, reads a record of more than
+65,536 words.  So the record has at most 32 pages.  A volume of 10 GB with every
+page of the storage bitmap damaged is repaired (19 pages).  One of 20 GB is
+refused ([`test-mkfs.py`](../../tests/tru64-image/test-mkfs.py)).
+
+The way out for later is several records that are each consistent.
+
+### Judges
+
+The judges are `fixfdmn` and the mount of our module.  For the deletions the
+mount must give the same tags, mcells and blocks.
 
 ## Step 3: `-y` for indexes and names
 
@@ -208,3 +307,44 @@ one bit of the log.  It accepts at most 1 + runs/1000 cases where older contents
 come back without a warning, or where `-p` only warns although all pages were on
 the disk and the damage is not in the newest log page.  It does not count cases
 where the change is in the damaged sector or its record begins there.
+
+## Results of step 2
+
+Measured on 2026-12-31.
+
+| What | Result |
+|---|---|
+| Damage that can be counted again ([`test-repair.py`](../../tests/tru64-image/test-repair.py), seeds 211 to 216, 400 volumes each) | 2,261 volumes repaired, 3,432 power cuts, 776 failed writes and flushes, no failure. |
+| The same, seed 903 with 1,500 volumes, before the change for the fragments | 1,404 volumes repaired, 2,136 power cuts, 542 failed writes and flushes, no failure. |
+| Deletions that were not finished, and quotas that are behind (seed 7) | 240 power cuts, 200 failed writes and flushes, no failure. |
+| Random damage (seed 7, 200 volumes) | 133 could be repaired, no wrong write. |
+| Leaks that do not fit next to a torn log, versions 3 and 4 (`leaks_stay()` in `test-repair.py`) | The log is written and the leaks stay. |
+| VM tests [`tru64-crash`](../../tests/vm/tru64-crash.sh), [`tru64-names-crash`](../../tests/vm/tru64-names-crash.sh) and [`tru64-space`](../../tests/vm/tru64-space.sh), with `fsck_advfs -y` after each crash, on a mainline kernel with KASAN and lockdep | All three pass.  `tru64-crash`: 47 crashes, 0 volumes with safe repairs, 0 failures.  `tru64-names-crash`: 47 crashes with new names and further cuts of the log, 41 volumes with safe repairs, 0 failures.  `tru64-space`: 0 volumes with safe repairs, 0 failures. |
+| Long runs with random damage (seeds 301 to 303, 2,000 volumes each) | 4,049 of 6,000 volumes could be repaired (1,360, 1,339 and 1,350).  All three runs pass. |
+
+The power cuts found a mistake.  Before version 4 the page with the state of the
+volume also has the heads of the free lists.  So writing the repaired page
+marked the volume as unmounted before the last record of the log was there.  The
+page is now written with the state "mounted".
+
+A long run found another one.  If the list of the pages with free mcells led to
+a full page that leads to itself, the repair did not end.  The same was possible
+in the list of the tag pages with free tags.  Both are fixed.  `test-repair.py`
+now makes such lists on purpose (`full_pages()` and `full_tags()`).
+
+A review found a third one.  A wrong map could make the repair free the real
+blocks of a file.  `wrong_maps()` in `test-repair.py` covers it.
+
+Reading the code found a fourth one.  The rule for files that lack blocks did
+not count the file of the fragments.  If it had only some of the 16 pages of a
+group, the blocks without a file were freed, although small files had their ends
+there.  Nothing was reported.  Now this file counts too.  `frag_gap()` in
+`test-repair.py` makes this damage.
+
+Two more mistakes were fixed after the numbers in the table were measured:
+
+- A wrong word in the map of a file that the volume needs, and a lost link
+  between the mcells of a file, made a leak that `-p` freed.  `lost_meta()` in
+  `test-repair.py` makes both kinds of damage.
+- A full page of version 3 with the end mark of version 4 was not reported.
+  `full_pages()` makes such a page.

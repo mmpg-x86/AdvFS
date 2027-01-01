@@ -95,6 +95,35 @@ class Test:
         self.check(rc == 0 and ' 0 problems' in out, size, rc, out)
 
 
+    def bitmap(self, gb):
+        """Each page of the storage bitmap is wrong.  The repair has to fit into
+        one record of the log, or nothing is written."""
+        rc, out = self.make('-F', '-s', '%dg' % gb)
+        self.check(rc == 0, gb, 'GB', rc, out)
+        dom = Empty([self.ref], gb * 1024 * MB // BLK, no_frags=True)
+        at, n = dom.vols[0].sbm * BLK, gb * 2
+        dom.close()
+        with open(self.img, 'r+b') as f:
+            f.seek(at)
+            good = f.read(n * PG)
+            bad = good
+            for i in range(0, (n - 1) * PG, PG):
+                bad = bad[:i + 4] + b'\xff' * (PG - 4) + bad[i + PG:]
+        for mode in '-p', '-y':
+            with open(self.img, 'r+b') as f:
+                f.seek(at)
+                f.write(bad)
+            rc, out = self.run(self.fsck, mode, self.img)
+            with open(self.img, 'rb') as f:
+                f.seek(at)
+                now = f.read(n * PG)
+            if gb > 16:
+                self.check(rc == 4 and 'more repairs than' in out and
+                           now == bad, gb, 'GB', mode, rc, out)
+            else:
+                self.check(rc == 1 and now == good, gb, 'GB', mode, rc, out)
+
+
 def main(argv):
     if len(argv) != 3:
         print(__doc__)
@@ -125,6 +154,9 @@ def main(argv):
                 rc, out = t.make('-F', '-s', str(pgs * PG), '-l', log)
                 t.check(rc == 0 and os.path.getsize(t.img) == pgs * PG,
                         pgs, 'pages', rc, out)
+
+        t.bitmap(10)
+        t.bitmap(20)
 
         # From one layout to the other
         for args in ((), ('-T',)):
