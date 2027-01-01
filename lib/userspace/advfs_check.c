@@ -149,6 +149,15 @@ struct cut {
 					 * map went on */
 };
 
+/* Pages of a file that are a copy now, as another one had their blocks, too */
+struct twin {
+	uint32_t	 num, seq;
+	uint32_t	 page;
+	uint32_t	 vd, blk, cnt;	/* the blocks, the other one has them */
+	bool		 told;		/* with the tag of the other one */
+	bool		 gone;		/* the file was removed after that */
+};
+
 /* A repair that did not work, known by the text of its message */
 struct failed {
 	char		*msg;
@@ -201,6 +210,10 @@ struct ck {
 	struct claim	*claim;		/* made by the current repair */
 	uint32_t	 nclaim, claim_alloc;
 	struct cut	*cut;
+	struct twin	*twin;		/* see twins_print() */
+	uint32_t	 ntwins, twin_alloc;
+	uint32_t	 twin_max;	/* blocks of the largest one */
+	uint32_t	*twin_of;	/* by tag, see twin_line() */
 	uint32_t	 ncut;
 	struct failed	*failed;
 	uint32_t	 nfailed, failed_alloc;
@@ -674,6 +687,175 @@ cuts_print(struct ck *ck)
 	cutmsg_flush(ck, &m);
 	if (open)
 		advfs_file_close(&f);
+}
+
+/* These pages of a file are going to be a copy */
+static int
+twin_add(struct ck *ck, const advfs_tag_t *tag, uint32_t page, uint32_t vd,
+    uint32_t blk, uint32_t cnt)
+{
+	struct twin *p;
+	uint32_t n;
+
+	if (ck->ntwins == ck->twin_alloc) {
+		n = ck->twin_alloc * 2U + 16U;
+		p = realloc(ck->twin, n * sizeof(*p));
+		if (p == NULL)
+			return ADVFS_E_NOMEM;
+		ck->twin = p;
+		ck->twin_alloc = n;
+	}
+	p = &ck->twin[ck->ntwins++];
+	p->num = tag->num;
+	p->seq = tag->seq;
+	p->page = page;
+	p->vd = vd;
+	p->blk = blk;
+	p->cnt = cnt;
+	p->told = p->gone = false;
+	return ADVFS_E_OK;
+}
+
+static int
+twin_cmp(const void *va, const void *vb)
+{
+	const struct twin *a = va, *b = vb;
+
+	if (a->vd != b->vd)
+		return a->vd < b->vd ? -1 : 1;
+	if (a->blk != b->blk)
+		return a->blk < b->blk ? -1 : 1;
+	if (a->num != b->num)
+		return a->num < b->num ? -1 : 1;
+	return a->page < b->page ? -1 : a->page > b->page;
+}
+
+/* Whether to print one more line about the copy, of those for this file.  Each
+ * other file gets at least one. */
+static bool
+twin_line(struct ck *ck, const struct twin *w, uint32_t num, uint32_t *lines)
+{
+	if (ck->twin_of == NULL || w->num >= ck->ntags)
+		return true;
+	if ((*lines)++ < MAX_MSGS || ck->opt->verbose ||
+	    ck->twin_of[w->num] != num) {
+		ck->twin_of[w->num] = num;
+		return true;
+	}
+	return false;
+}
+
+/* A file that kept blocks of a copy, in this run of its map */
+static void
+twins_run(struct ck *ck, uint32_t num, const advfs_run_t *x, uint32_t *lines,
+    uint32_t *more)
+{
+	uint32_t lo, hi, i, from, to;
+	struct twin *w;
+
+	/* The first copy that can reach into the run */
+	for (lo = 0, hi = ck->ntwins; lo < hi; ) {
+		i = lo + (hi - lo) / 2U;
+		w = &ck->twin[i];
+		if (w->vd < x->vd || (w->vd == x->vd &&
+		    w->blk + ck->twin_max <= x->blk))
+			lo = i + 1U;
+		else
+			hi = i;
+	}
+	for (i = lo; i < ck->ntwins; i++) {
+		w = &ck->twin[i];
+		if (w->vd != x->vd || w->blk >= x->blk + x->cnt)
+			break;
+		from = w->blk > x->blk ? w->blk : x->blk;
+		to = w->blk + w->cnt < x->blk + x->cnt ? w->blk + w->cnt :
+		    x->blk + x->cnt;
+		if (from >= to)
+			continue;
+		w->told = true;
+		if (!twin_line(ck, w, num, lines)) {
+			(*more)++;
+			continue;
+		}
+		if (w->gone)
+			fprintf(ck->opt->out, "tag %u: its pages %u-%u had the "
+			    "same blocks as a file that was removed, and can "
+			    "have wrong contents\n", num,
+			    x->page + (from - x->blk),
+			    x->page + (to - x->blk) - 1U);
+		else
+			fprintf(ck->opt->out, "tag %u: its pages %u-%u had the "
+			    "same blocks as pages %u-%u of tag %u, so one of "
+			    "both has wrong contents there\n", w->num,
+			    w->page + (from - w->blk),
+			    w->page + (to - w->blk) - 1U,
+			    x->page + (from - x->blk),
+			    x->page + (to - x->blk) - 1U, num);
+	}
+}
+
+/*
+ * Nothing tells which of two files had the right block, and a wrong page number
+ * or block number in one map can give it a block of the other.  So name both of
+ * them, after the last round: a map can have changed since, or a file is gone.
+ */
+static void
+twins_print(struct ck *ck)
+{
+	uint32_t i, num, lines, more;
+	struct twin *w;
+	advfs_file_t f;
+
+	if (ck->ntwins == 0)
+		return;
+	/* Without it there is no limit */
+	ck->twin_of = calloc(ck->ntags, sizeof(*ck->twin_of));
+	for (i = 0; i < ck->ntwins; i++) {
+		w = &ck->twin[i];
+		if (w->cnt > ck->twin_max)
+			ck->twin_max = w->cnt;
+		/* Those of a file come one after the other */
+		if (i > 0 && w->num == w[-1].num && w->seq == w[-1].seq) {
+			w->gone = w[-1].gone;
+			continue;
+		}
+		w->gone = true;
+		if (advfs_file_open(ck->dom, w->num, &f) == ADVFS_E_OK) {
+			w->gone = f.tag.seq != w->seq;
+			advfs_file_close(&f);
+		}
+	}
+	qsort(ck->twin, ck->ntwins, sizeof(*ck->twin), twin_cmp);
+	for (num = ADVFS_TAG_ROOT; num < ck->ntags; num++) {
+		if (advfs_file_open(ck->dom, num, &f) != ADVFS_E_OK)
+			continue;
+		lines = more = 0;
+		for (i = 0; i < f.map.nrun; i++) {
+			if (f.map.run[i].blk != ADVFS_XTNT_TERM)
+				twins_run(ck, num, &f.map.run[i], &lines,
+				    &more);
+		}
+		advfs_file_close(&f);
+		if (more > 0)
+			fprintf(ck->opt->out, "tag %u: and %u more runs of "
+			    "pages like this\n", num, more);
+	}
+	lines = more = 0;
+	for (i = 0; i < ck->ntwins; i++) {
+		w = &ck->twin[i];
+		if (w->told || w->gone)
+			continue;
+		if (!twin_line(ck, w, 1, &lines))
+			more++;
+		else
+			fprintf(ck->opt->out, "tag %u: its pages %u-%u had the "
+			    "same blocks as something else, and can have wrong "
+			    "contents\n", w->num, w->page,
+			    w->page + w->cnt - 1U);
+	}
+	if (more > 0)
+		fprintf(ck->opt->out, "and %u more runs of pages like this\n",
+		    more);
 }
 
 static void
@@ -5865,7 +6047,7 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 	bool clash = false, cut = false, fix = false;
 	advfs_run_t *old = f->map.run;
 	uint32_t b, to = 0, nrun = f->map.nrun, need = 0, pieces = 1;
-	uint32_t zeros = 0;
+	uint32_t zeros = 0, n;
 	int kind, rc;
 
 	for (b = x.blk; b < x.blk + x.cnt; b++) {
@@ -5918,6 +6100,16 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 			f->map.run[r].blk = x.blk;
 		} else if (f->map.run != old) {
 			free(old);
+		}
+		for (b = 0; b < x.cnt && rc == ADVFS_E_OK; b += n) {
+			kind = dup_kind(s, seen, x.blk + b);
+			for (n = 1; b + n < x.cnt &&
+			    dup_kind(s, seen, x.blk + b + n) == kind; n++)
+				;
+			if (kind == DUP_FILE)
+				ck->nomem |= twin_add(ck, &f->tag,
+				    x.page + b, x.vd, x.blk + b, n) !=
+				    ADVFS_E_OK;
 		}
 		done(ck, rc, "separating the blocks");
 		if (rc != ADVFS_E_OK)
@@ -8280,9 +8472,13 @@ advfs_check(advfs_dom_t *dom, const advfs_check_opt_t *opt,
 		    "volume says.\n" : "");
 	/* Nothing is written in these cases */
 	if (!res->fatal && res->nio == 0 && !res->unstable &&
-	    advfs_dom_nio(dom) == 0)
+	    advfs_dom_nio(dom) == 0) {
 		cuts_print(&ck);
+		twins_print(&ck);
+	}
 	free(ck.cut);
+	free(ck.twin);
+	free(ck.twin_of);
 	while (ck.nfailed > 0)
 		free(ck.failed[--ck.nfailed].msg);
 	free(ck.failed);

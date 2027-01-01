@@ -3393,6 +3393,124 @@ other_cell(advfs_dom_t *dom, uint32_t cell, uint32_t page, uint32_t n,
 }
 
 /*
+ * A page number in a map is one too low.  So page 26, which was a hole, has the
+ * block of page 27, and that one the block of another file.  Nothing tells which
+ * of both is right, so each gets a copy, and -y has to name both of them.
+ * With gone, the other file was deleted while it was open, and -y removes it.
+ */
+static void
+test_page_number(bool gone)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "long", "other" };
+	static const uint32_t tags[] = { 10, 11 };
+	advfs_extent_rec_t *xr;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== a wrong page number gives a file the block of %s\n",
+	    gone ? "a deleted one" : "another");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	nlink = gone ? 0 : 1;
+	rc |= add_file(&dom, 1, 11, S_IFREG | 0644U, 6, "", true);
+	nlink = 1;
+	rc |= add_names(&dom, names, tags, gone ? 1 : 2);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 2, false);
+	rc |= make_long(&dom, 0, 10, pages);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(LONG + 55U);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	rc |= advfs_sbm_modify(&dom, 1, LONG + 55U, 1, true);
+	/* Pages 25 and 26 are a hole */
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+	xx = advfs_rec_find(&pg.bsMCA[8], ADVFS_BSR_XTRA_XTNTS, sizeof(*xx),
+	    NULL);
+	CHECK(xx != NULL);
+	if (xx == NULL)
+		return;
+	xx->xCnt = ADVFS_W16(4);
+	xx->bsXA[3].vdBlk = ADVFS_W32(ADVFS_PERM_HOLE_START);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+	rc |= advfs_sbm_modify(&dom, 1, LONG + 50U, 1, false);
+	rc |= advfs_sbm_modify(&dom, 1, LONG + 52U, 1, false);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	if (!gone) {
+		CHECK(fsck("-p d.img") <= 1);
+		CHECK(fsck("--strict d.img") == 0);
+	}
+
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+	xx = advfs_rec_find(&pg.bsMCA[9], ADVFS_BSR_XTRA_XTNTS, sizeof(*xx),
+	    NULL);
+	CHECK(xx != NULL);
+	if (xx == NULL)
+		return;
+	CHECK(xx->bsXA[0].bfPage == ADVFS_W32(27));
+	xx->bsXA[0].bfPage = ADVFS_W32(26);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-p d.img") == 4);
+	CHECK(strstr(out, "had the same blocks") == NULL);
+	CHECK(fsck("-y d.img") == 1);
+	CHECK(strstr(out, gone ? "tag 10: its pages 27-27 had the same blocks "
+	    "as a file that was removed, and can have wrong contents\n" :
+	    "tag 11: its pages 0-0 had the same blocks as pages 27-27 of tag "
+	    "10, so one of both has wrong contents there\n") != NULL);
+	CHECK(fsck("--strict d.img") == 0);
+	CHECK(strstr(out, "had the same blocks") == NULL);
+}
+
+/* Two files have the same 40 blocks, each in a run of its own.  Not all of them
+ * are listed, if that is not wanted. */
+static void
+test_same_map(void)
+{
+	static const uint32_t p[2] = { 3, 3 }, q[2] = { 4, 4 };
+	static const char *const names[] = { "a", "b" };
+	static const uint32_t tags[] = { 10, 11 };
+	const char *s;
+	advfs_dom_t dom;
+	uint32_t k, n;
+	int rc;
+
+	printf("== two files with the same blocks\n");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_file(&dom, 1, 11, S_IFREG | 0644U, 40 * ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 2);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 2, false);
+	rc |= make_long(&dom, 0, 10, p);
+	rc |= make_long(&dom, 1, 11, q);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	for (k = 0; k < 2; k++) {
+		CHECK(sh("cp d.img w.img") == 0);
+		CHECK(fsck(k == 0 ? "-y w.img" : "-y -v w.img") == 1);
+		for (n = 0, s = out; (s = strstr(s, " of tag 10, so one of ")) !=
+		    NULL; s++)
+			n++;
+		CHECK(n == (k == 0 ? 20U : 40U));
+		CHECK((strstr(out, "tag 10: and 20 more runs of pages like "
+		    "this\n") != NULL) == (k == 0));
+		CHECK(fsck("--strict w.img") == 0);
+	}
+}
+
+/*
  * A crash has left mcells of another map, with blocks for pages that are holes
  * in the one that is in use.  The file is whole.  But one wrong tag or
  * reference can make a damaged map look the same, so nothing is freed.  It says
@@ -6978,6 +7096,9 @@ main(void)
 	test_own_tag(true);
 	test_next_tag();
 	test_wrong_home();
+	test_page_number(false);
+	test_page_number(true);
+	test_same_map();
 	late_name(19, "-p g.img", false);
 	late_name(19, "-y g.img", false);
 	late_name(19, "-y g.img", true);
