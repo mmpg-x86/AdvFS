@@ -280,7 +280,7 @@ mkdir -p "$I/opt/lib/modules/$V"
 # xfstests skips tests if it cannot read which options the kernel has. Not each
 # kernel has /proc/config.gz.
 install -D -m 644 "$BUILD/.config" "$I/boot/config-$V"
-for m in scsi/scsi_common scsi/scsi_mod scsi/sd_mod scsi/scsi_debug md/dm-zero; do
+for m in scsi/scsi_common scsi/scsi_mod scsi/sd_mod scsi/scsi_debug md/dm-zero block/zloop; do
 	[ ! -f "$BUILD/drivers/$m.ko" ] ||
 		cp "$BUILD/drivers/$m.ko" "$I/opt/lib/modules/$V/"
 done
@@ -325,6 +325,17 @@ awk -F: '{ print $1 ":*:20000:0:99999:7:::" }' "$I/etc/passwd" > "$I/etc/shadow"
 echo advfs-vm > "$I/etc/hostname"
 printf '127.0.0.1 localhost advfs-vm\n' > "$I/etc/hosts"
 ln -s /proc/mounts "$I/etc/mtab"
+# generic/700 wants labels of SELinux. The kernel has a program that writes a policy
+# which allows everything, for the filesystems it knows. Volumes of Tru64 have no place
+# for labels.
+if [[ " ${TESTS[*]} " == *" generic/700 "* ]] && [ -x "$BUILD/scripts/selinux/mdp/mdp" ] &&
+    command -v checkpolicy > /dev/null; then
+	"$BUILD/scripts/selinux/mdp/mdp" -m "$WORK/policy.conf" "$WORK/file_contexts"
+	# checkpolicy can be older than the kernel and not know all of its capabilities
+	sed -i '/^policycap/d; 0,/^fs_use_xattr/s//fs_use_xattr advfs user_u:object_r:base_t:s0;\n&/' \
+	    "$WORK/policy.conf"
+	checkpolicy -U allow -M -o "$I/opt/advfs/selinux-policy" "$WORK/policy.conf" > /dev/null
+fi
 cat > "$I/etc/xfstests.config" <<'CONFIG'
 export FSTYP=advfs
 export TEST_DEV=/dev/vda
@@ -398,6 +409,14 @@ for m in dm-bufio dm-flakey dm-snapshot dm-persistent-data dm-bio-prison \
 done
 chown -R 2000:2000 /home/fsgqa
 chmod 1777 /tmp /var/tmp
+# Programs cannot use it then, but the device is still there, and generic/570 looks for it
+! grep -qs disabled /sys/power/disk || rm -f /dev/snapshot
+if grep -q lsm=selinux /proc/cmdline && [ -f /opt/advfs/selinux-policy ]; then
+	mount -t selinuxfs selinuxfs /sys/fs/selinux
+	dd if=/opt/advfs/selinux-policy of=/sys/fs/selinux/load bs=16M 2>/dev/null &&
+		echo 'export SELINUX_MOUNT_OPTIONS="-o context=user_u:object_r:base_t:s0"' \
+		    >> /etc/xfstests.config
+fi
 if grep -q advfs_atomic /proc/cmdline; then
 	modprobe scsi_debug add_host=2 per_host_store=1 dev_size_mb=512 atomic_wr=1
 	while ! [ -b /dev/sda -a -b /dev/sdb ]; do sleep 0.1; done
@@ -487,6 +506,7 @@ run_one() {
 	fi
 	[ -z "$ATOMIC" ] || extra+=" advfs_atomic"
 	[ -z "$OVERLAY" ] || extra+=" advfs_overlay"
+	[ "$t" != generic/700 ] || [ -n "$TRU64" ] || extra+=" lsm=selinux"
 	echo "$LIMIT" > "$d/limit"
 	local disks=() list=() dev start
 	read -ra list <<< "$DISK_LIST"
@@ -523,7 +543,7 @@ run_one() {
 		$ACCEL -smp "${QEMU_CPUS:-2}" -m "${QEMU_MEM:-3072}" \
 		-display none -serial "file:$d/console.log" -no-reboot -nic none \
 		-kernel "$BZIMAGE" -initrd "$WORK/initrd.gz" \
-		-append "console=ttyS0 panic=-1 no5lvl nokaslr loglevel=8 printk.time=1 kmemleak=on rdinit=/init $extra" \
+		-append "console=ttyS0 panic=-1 no5lvl nokaslr loglevel=8 printk.time=1 kmemleak=on nohibernate rdinit=/init $extra" \
 		-virtfs "local,path=$d,mount_tag=out,security_model=none" \
 		"${disks[@]}" \
 		-drive "file=$PROGRAMS,format=raw,if=none,id=programs,readonly=on" \
@@ -560,7 +580,7 @@ export -f run_one
 ACCEL="${QEMU_ACCEL[*]}"
 export ROOT OUT WORK SIZE LIMIT BZIMAGE PROGRAMS BUILD KO ACCEL
 KNOWN=${TRU64:+$ROOT/tests/xfstests-known-tru64.txt}
-export KNOWN DISK_LIST SLICE LOG_SIZE ATOMIC OVERLAY
+export KNOWN DISK_LIST SLICE LOG_SIZE ATOMIC OVERLAY TRU64
 
 {
 	echo "commit $(git describe --always --dirty --abbrev=12)"
