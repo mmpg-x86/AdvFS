@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # databases.sh -- PostgreSQL and MySQL all the time, with db.sh. Needs no drive.
 #
-# A turn is for version 4 or 5: the main and the concurrency tests of PostgreSQL, then
+# A turn is for version 4, version 5 or the layout of Tru64 (t64): the main and the concurrency tests of PostgreSQL, then
 # CUT_SECS seconds of load and power cuts for each of the two. Once a day and version also
 # the long suites: recovery and backup of PostgreSQL, InnoDB of MySQL.
 MACHINE=databases
@@ -12,10 +12,10 @@ TAP=(src/test/recovery src/bin/pg_basebackup src/bin/pg_rewind src/bin/pg_combin
     src/bin/pg_verifybackup src/bin/pg_checksums src/bin/pg_ctl src/bin/initdb)
 export QEMU_CPUS=4 QEMU_MEM=${QEMU_MEM:-5000}
 
-db() { # v4|v5, seconds, what, arguments
+db() { # v4|v5|t64, seconds, what, arguments
 	local f=$1 secs=$2 what=$3 mod=main tools=main ko td null commit cmd label=$1-$3
 	shift 3
-	[ "$f" = v4 ] || { mod=v5 tools=v5tools; }
+	[ "$f" != v5 ] || { mod=v5 tools=v5tools; }
 	room
 	ko=$(module $mod $L) && td=$(tooldir $tools) && null=$(nullblk $L) || { sleep 600; return 1; }
 	commit=${ko#"$CT/build/$mod-"} commit=${commit:0:8}
@@ -39,7 +39,9 @@ db() { # v4|v5, seconds, what, arguments
 while :; do
 	reload
 	update
-	for f in v4 v5; do
+	# As soon as db.sh knows them
+	t64=; ! grep -q "|t64|" "$HARNESS/scripts/machines/db.sh" || t64=t64
+	for f in v4 v5 $t64; do
 		db $f 5400 pg-regress 1
 		db $f 5400 pg-isolation 1
 		db $f "$CUT_SECS" cuts-pg
