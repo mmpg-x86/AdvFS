@@ -12,6 +12,7 @@ import glob
 import importlib
 import os
 import random
+import re
 import shutil
 import stat
 import struct
@@ -1084,8 +1085,9 @@ def deleted_quotas(t):
 def unknown_quotas(t):
     """Deleted files of user 100, whose quotas are 5 files too high: a directory
     with an index, whose blocks Tru64 may have counted or not, and a file that
-    fsck_advfs finishes.  It can only take this file off.  The index itself is
-    not in the quotas, so those of user 0 are known."""
+    fsck_advfs finishes.  So the number of files is known, and the least number
+    of blocks, but not if there are too many.  The index itself is not in the
+    quotas, so those of user 0 are known."""
     d = Case(t.tmp, 'dquota-unknown').domain(version=4)
     s = FileSet(d, 'set')
     small_and_large(s)
@@ -1102,27 +1104,43 @@ def unknown_quotas(t):
     d.finish(VD_MOUNTED)
     at = [s.lookup(name).bf.pg(0) for name in ('/quota.user', '/quota.group')]
     path = d.vols[0].path
-    right = []
-    for m, o in at:
-        for own, more in (100, 5), (0, 1):
-            files, = struct.unpack_from('<I', m, o + own * 48 + 32)
-            struct.pack_into('<I', m, o + own * 48 + 32, files + more)
-            right.append(files)
-    at = [o for _, o in at]
+    owners = [(o, own) for _, o in at for own in (100, 0)]
     d.close()
     with open(path, 'rb') as f:
-        data = f.read()
-    for mode in '-n', '-p', '-y':
-        t.put(data)
-        rc, out, _ = t.run(mode, t.img)
-        after = t.get()
-        got = [struct.unpack_from('<I', after, o + n * 48 + 32)[0]
-               for o in at for n in (100, 0)]
-        want = [n + more for n, more in
-                zip(right, (5, 1, 5, 1) if mode == '-n' else (4, 0, 4, 0))]
-        if rc != (mode != '-n') or got != want or \
-                ' 100 has' in out or ' 0 has' not in out:
-            fail('quotas that are not known,', mode, got, want, rc, out)
+        before = f.read()
+
+    def says(data):
+        return [(struct.unpack_from('<I', data, o + own * 48 + 32)[0],
+                 struct.unpack_from('<Q', data, o + own * 48 + 16)[0])
+                for o, own in owners]
+
+    right = says(before)
+    gone = [(1, 5 * 16) if own else (0, 0) for _, own in owners]
+    for files, blks in (0, 0), (5, 0), (0, -16), (-1, -48), (0, 1000), (9, 99):
+        data = bytearray(before)
+        for (o, own), (n, k) in zip(owners, right):
+            struct.pack_into('<I', data, o + own * 48 + 32, n + files)
+            struct.pack_into('<Q', data, o + own * 48 + 16, k + blks)
+        for mode in '-n', '-p', '-y':
+            t.put(data)
+            rc, out, _ = t.run(mode, t.img)
+            got = says(t.get())
+            if mode == '-n':
+                want = [(n + files, k + blks) for n, k in right]
+            else:
+                want = [(n - x, k - y + (max(blks, 0) if own else 0))
+                        for (n, k), (x, y), (_, own) in
+                        zip(right, gone, owners)]
+            what = 'quotas that are not known', files, blks, mode
+            if rc not in (0, 1) or '[ERR' in out or got != want or \
+                    (re.search(' 100 has [0-9]+ files', out) is not None) != (
+                        files != 0 or blks < 0) or \
+                    ('can be too many' in out) != (blks > 0) or \
+                    (' 0 has' in out) != (files != 0 or blks != 0):
+                fail(*what, got, want, rc, out)
+            if mode != '-n' and blks <= 0 and \
+                    t.run('-n', t.img)[1].count('has') > 0:
+                fail(*what, 'not right after the repair')
 
 
 def leaks_stay(t, rng):

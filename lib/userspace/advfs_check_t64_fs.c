@@ -1345,22 +1345,25 @@ del_count(struct t64_ck *ck, const advfs_t64_stat_t *st, struct t64_del *d)
 	uint32_t kb;
 	int rc;
 
+	/* At least as many as it has here.  Tru64 does not always count the
+	 * index of a directory. */
 	d->unsure = true;
 	d->uid = ADVFS_R32(st->uid);
 	d->gid = ADVFS_R32(st->gid);
 	kb = ADVFS_R32(st->fragType);
-	/* Tru64 does not always count the index of a directory */
-	if (kb > ADVFS_T64_FRAG_MAX || advfs_t64_rec(&ck->t, false, &d->cell,
-	    ADVFS_T64_DIR_INDEX, 0, NULL, &mc) != NULL)
+	if (kb > ADVFS_T64_FRAG_MAX)
 		return;
 	rc = advfs_t64_map(&ck->t, false, &d->cell, &map);
 	if (rc != ADVFS_E_OK) {
 		ck->res->nomem |= rc == ADVFS_E_NOMEM;
 		return;
 	}
-	d->blks = (uint64_t)map_pages(&map) * ADVFS_T64_PG_BLKS +
-	    (uint64_t)kb * BLK_KB;
-	d->unsure = map.err != ADVFS_MAP_OK;
+	if (map.err == ADVFS_MAP_OK) {
+		d->blks = (uint64_t)map_pages(&map) * ADVFS_T64_PG_BLKS +
+		    (uint64_t)kb * BLK_KB;
+		d->unsure = advfs_t64_rec(&ck->t, false, &d->cell,
+		    ADVFS_T64_DIR_INDEX, 0, NULL, &mc) != NULL;
+	}
 	advfs_map_free(&map);
 }
 
@@ -1425,6 +1428,9 @@ static void
 quota_compare(struct set_ck *sc, uint32_t num, bool group,
     const struct usage *is, const struct usage *says)
 {
+	static const char many[] = "       %s: the quota file says that %s %u "
+	    "has %llu blocks.  This can be too many, as it is not known what "
+	    "a deleted file has.\n";
 	const uint64_t files = (uint64_t)is->files + is->del_files;
 	const uint64_t blks = is->blks + is->del_blks;
 	const bool same = files == says->files && says->blks >= blks &&
@@ -1441,6 +1447,17 @@ quota_compare(struct set_ck *sc, uint32_t num, bool group,
 		    sc->nm, group ? "group" : "user", says->id,
 		    (unsigned long long)files, (unsigned long long)blks,
 		    says->files, (unsigned long long)says->blks);
+	else if (!same && (files != says->files || says->blks < blks))
+		advfs_t64_problem(ck, LEAK, "%s: %s %u has %llu files with at "
+		    "least %llu blocks, but the quota file says %u with %llu.",
+		    sc->nm, group ? "group" : "user", says->id,
+		    (unsigned long long)files, (unsigned long long)blks,
+		    says->files, (unsigned long long)says->blks);
+	if (is->unsure && says->blks > blks + is->idx &&
+	    advfs_t64_show(ck, many))
+		fprintf(ck->out, many, sc->nm,
+		    group ? "group" : "user", says->id,
+		    (unsigned long long)says->blks);
 	if (ck->nquota == ck->quota_alloc) {
 		n = 2U * ck->quota_alloc + 64U;
 		q = realloc(ck->quota, n * sizeof(*q));
@@ -1459,7 +1476,6 @@ quota_compare(struct set_ck *sc, uint32_t num, bool group,
 	q->group = group;
 	q->id = says->id;
 	q->files = is->files;
-	q->says_files = says->files;
 	q->says_blks = says->blks;
 	/* With what Tru64 has counted of the indexes */
 	q->blks = is->blks + (same ? says->blks - blks : 0);

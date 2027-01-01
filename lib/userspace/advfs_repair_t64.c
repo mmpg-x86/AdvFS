@@ -678,14 +678,15 @@ page_there(const advfs_map_t *map, uint64_t page)
 	return false;
 }
 
-/* Count the deleted files that stay as well.  If it is not known what one of
- * them has, only those that are gone are taken off. */
+/* Count the deleted files that stay as well.  If one of them can have more
+ * blocks than are known, only those of the files that are gone are taken off.
+ * But at least the known ones stay. */
 static void
 quota_dels(const struct t64_ck *ck, struct t64_quota *q)
 {
 	const struct t64_del *d;
 	uint64_t gone_blks = 0;
-	uint32_t i, gone = 0;
+	uint32_t i;
 	bool unsure = false;
 
 	for (i = 0; i < ck->ndel; i++) {
@@ -693,7 +694,6 @@ quota_dels(const struct t64_ck *ck, struct t64_quota *q)
 		if (d->set != q->set || (q->group ? d->gid : d->uid) != q->id)
 			continue;
 		if (d->gone) {
-			gone++;
 			gone_blks += d->blks;
 		} else {
 			unsure |= d->unsure;
@@ -701,11 +701,9 @@ quota_dels(const struct t64_ck *ck, struct t64_quota *q)
 			q->blks += d->blks;
 		}
 	}
-	if (unsure) {
-		q->files = q->says_files < gone ? 0 : q->says_files - gone;
-		q->blks = q->says_blks < gone_blks ? 0 :
-		    q->says_blks - gone_blks;
-	}
+	if (unsure && q->says_blks > gone_blks &&
+	    q->says_blks - gone_blks > q->blks)
+		q->blks = q->says_blks - gone_blks;
 }
 
 /* Only the use, not the limits.  An entry whose page has no blocks yet is made
