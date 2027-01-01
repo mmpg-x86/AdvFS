@@ -155,7 +155,9 @@ static void
 tag_op(advfs_dom_t *dom, const struct file *x, enum op op,
     const struct file *other)
 {
+	const advfs_cell_ref_t *c;
 	advfs_tag_record_t r;
+	uint32_t n;
 
 	if (advfs_tag_read(dom, op == TAG_OTHER ? other->num : x->num, &r) !=
 	    ADVFS_E_OK)
@@ -166,9 +168,18 @@ tag_op(advfs_dom_t *dom, const struct file *x, enum op op,
 		r.u.inuse.seqNo = ADVFS_W16((uint16_t)(x->seq + 1U + rnd(3)));
 	else if (op == TAG_OTHER)
 		r.u.inuse.seqNo = ADVFS_W16((uint16_t)(x->seq + rnd(2)));
-	else if (op == TAG_CELL)
-		r.u.inuse.bfMCId.cell = rnd(ADVFS_BSPG_CELLS) & 0x1fU;
-	else
+	else if (op == TAG_CELL) {
+		n = rnd(ADVFS_BSPG_CELLS);
+		r.u.inuse.bfMCId.cell = n & 0x1fU;
+		if (n % 2U == 0 && x->f.map.ncell > 1U) {
+			/* A later one of the same file */
+			c = &x->f.map.cell[1U + n / 2U %
+			    (x->f.map.ncell - 1U)];
+			r.u.inuse.vdIndex = ADVFS_W16((uint16_t)c->vd);
+			r.u.inuse.bfMCId.page = c->page & 0x7ffffffU;
+			r.u.inuse.bfMCId.cell = c->cell & 0x1fU;
+		}
+	} else
 		r.u.inuse.seqNo &= ADVFS_W16(0x7fff);
 	(void)advfs_tag_write(dom, x->num, &r);
 }
@@ -592,7 +603,8 @@ map_next(advfs_dom_t *dom, const advfs_cell_ref_t *c, bool first,
 }
 
 /* Two files with several mcells in their extent maps: one of these gets the tag
- * of the other file, or leads to an mcell of that */
+ * of the other file, or leads to an mcell of that.  Or the tag of a file leads to
+ * another mcell. */
 static bool
 damage_maps(advfs_dom_t *dom)
 {
@@ -610,6 +622,10 @@ damage_maps(advfs_dom_t *dom)
 	if (t == 40000U)
 		return false;
 	printf("files %u and %u:", x->num, y->num);
+	if (percent(15)) {
+		damage(dom, x, x, TAG_CELL);
+		return true;
+	}
 	while (n-- > 0) {
 		i = rnd(x->f.map.ncell);
 		k = 1U + rnd(y->f.map.ncell - 1U);

@@ -22,6 +22,10 @@ damage of the tag
 directory it also is a loss if the new one frees a file that was good before the
 damage and is still complete, also when the old one does the same.  With -o
 there is a line for each volume with a difference.
+
+Names of files that only the old one has put right with -y are printed as BROKEN,
+also if the new one has written nothing.  This is no failure, but each of them
+needs a reason.
 """
 
 import argparse
@@ -145,8 +149,8 @@ def missing(have, other, first, names, onames):
     out = []
     for tag, x in have.items():
         y = other.get(tag)
-        if x == y:
-            continue
+        if x == y or x[0] != DIR and y is not None and y == first.get(tag):
+            continue            # the same, or what it was before the damage
         if x[0] == DIR:
             if first.get(tag, x)[0] == DIR and (y is None or y[0] != DIR) and \
                     tag in first and not (dirs[tag] and any(
@@ -158,6 +162,15 @@ def missing(have, other, first, names, onames):
         else:
             out.append((tag, x, y))
     return out
+
+
+def broken(names, first, old, new):
+    """The names that lead to what they did before the damage after the old one
+    only.  The new one can have left the damage as it was."""
+    def right(f, n):
+        return {k for k, t in names.items()
+                if n.get(k) == t and f.get(t) == first.get(t)}
+    return sorted(right(*old) - right(*new))
 
 
 def pages(vols, tmp):
@@ -343,6 +356,9 @@ def compare(job):
                 'unmountable': mount,
                 'changed before': wrong['old'],
                 'changed': wrong['new']}
+            # With -p the new one can leave more to -y
+            res[mode]['broken'] = broken(names, first, got['old'][1],
+                                         got['new'][1]) if mode == '-y' else []
     return res
 
 
@@ -384,6 +400,12 @@ def main():
                 differ = False
                 for m in '-p', '-y':
                     x = r[m]
+                    cnt[k, m + ': broken'] += bool(x['broken'])
+                    if x['broken']:
+                        # No failure, but each of them needs a reason
+                        print('BROKEN', k, r['seed'], r['volume'], m,
+                              'exit status', x['old'], x['new'],
+                              r['damage'], x['broken'][:3], flush=True)
                     crash = x['new'] not in (0, 1, 4, 8)
                     for what in ('lost', 'less', 'freed', 'old freed', 'more',
                                  'names', 'writes', 'refuses', 'unmountable',
