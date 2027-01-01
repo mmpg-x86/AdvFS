@@ -2103,7 +2103,8 @@ bit(const uint8_t *map, uint64_t i)
 static uint32_t
 bit_blks(const advfs_t64_t *t)
 {
-	return t->version >= ADVFS_T64_RBMT_VERSION ? ADVFS_T64_PG_BLKS : 2U;
+	return t->version >= ADVFS_T64_RBMT_VERSION ? ADVFS_T64_PG_BLKS :
+	    ADVFS_T64_V3_BIT_BLKS;
 }
 
 static struct blocks *
@@ -2289,6 +2290,41 @@ frags_check(advfs_t64_t *t)
 }
 
 /*
+ * The page that comes behind the last one of a BMT can be among the blocks that
+ * no file has.  Then its map has lost the end, and the page is in use.  Nothing
+ * else tells how long a BMT is.
+ */
+static void
+bmt_end_check(advfs_t64_t *t, const struct blocks *b, const advfs_volume_t *v)
+{
+	const uint32_t blks = bit_blks(t), step = ADVFS_T64_PG_BLKS / blks;
+	const uint32_t bmt = v->rsv[ADVFS_RSV_BMT].npages;
+	const uint32_t rbmt = v->rsv[ADVFS_RSV_RBMT].npages;
+	const bool v4 = t->version >= ADVFS_T64_RBMT_VERSION;
+	const uint64_t end = (uint64_t)v->dev_pgs * step;
+	advfs_bmt_page_t pg;
+	uint64_t k;
+	uint32_t i;
+
+	for (k = 0; k + step <= end && k + step <= b->nbits; k++) {
+		for (i = 0; i < step && bit(b->sbm, k + i) &&
+		    !bit(b->used, k + i); i++)
+			;
+		if (i < step)
+			continue;
+		if (advfs_vol_read(advfs_dom_vol(t->dom, v->vd), k * blks *
+		    512U, &pg, sizeof(pg)) != 0)
+			continue;
+		if (!bmt_page_ok(t, &pg, NULL) || (pg.pageId != bmt &&
+		    (!v4 || pg.pageId != rbmt)))
+			continue;
+		bad(t, "Volume %u: page %u of a BMT is at block %llu, but no "
+		    "map has it.", v->vd, (uint32_t)pg.pageId,
+		    (unsigned long long)k * blks);
+	}
+}
+
+/*
  * Compare the maps with the storage bitmap.  All else here comes from the maps
  * of the files, so a map that leads to a wrong place, or that lacks a part and
  * does not show it, can only be noticed here.
@@ -2346,6 +2382,8 @@ blocks_check(advfs_t64_t *t)
 			    "has them: files can lack a part, or be missing.",
 			    t->dom->vol[i].vd,
 			    (unsigned long long)nlost * bit_blks(t) / 2U);
+		if (nlost > 0)
+			bmt_end_check(t, &b[i], &t->dom->vol[i]);
 		volfree += nfree > 0;
 		vollost += nlost > 0;
 	}

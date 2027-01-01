@@ -21,7 +21,8 @@ import tempfile
 sys.dont_write_bytecode = True
 
 from mktru64 import Case, small_and_large                       # noqa: E402
-from tru64fs import (BLK, CELLS, M_BMT, M_RBMT, MCELL,        # noqa: E402
+from tru64fs import (BLK, CELLS, M_BMT, M_LOG, M_MISC, M_RBMT,  # noqa: E402
+                     M_SBM, MCELL,
                      NIL32, PG, PGBLKS, SET_ROOT, VD_DISMOUNTED, VD_MOUNTED,
                      FileSet, mcid, records, rsvd_tag)
 
@@ -828,6 +829,52 @@ def wrong_maps(t):
                          'exit status', rc, out)
 
 
+def lost_meta(t):
+    """One wrong word in the map of a file that the volume itself needs.  What it
+    has lost looks like blocks without an owner, and must not be freed."""
+    def first(data, cell, kind=1):
+        """Where the count of extents of a reserved file is"""
+        at = RSVD + 16 + cell * MCELL
+        return [o for c, o in records(data, kind) if c == at][0] + 58
+
+    for version in 3, 4:
+        name = os.path.join(t.images, 'v%d-proplists.img' % version)
+        with open(name, 'rb') as f:
+            before = f.read()
+        bmt, _ = rsvd_tag(1, M_BMT if version >= 4 else M_RBMT)
+        ends = [o for c, o in records(before, 5)
+                if struct.unpack_from('<I', before, c + 8)[0] == bmt]
+        # The count and the extents: the place, the old word and the new one
+        end = ends[-1] + 4 + 8 * (struct.unpack_from(
+            '<H', before, ends[-1] + 2)[0] - 1)
+        pages, = struct.unpack_from('<I', before, end)
+        misc = first(before, M_MISC)
+        cases = [
+            ('the boot blocks are lost', misc, '<H', 3, 1),
+            ('the boot blocks have lost a page', misc + 18, '<I', 4, 3),
+            ('the log has lost a page', first(before, M_LOG) + 10, '<I', 512,
+             511),
+            ('the BMT has lost its last page', end, '<I', pages, pages - 1)]
+        if version >= 4:
+            cases.append(('the RBMT is lost', first(before, 0) + 10, '<I', 1,
+                          0))
+        else:
+            cases.append(('the bitmap has lost a page', first(before, M_SBM) +
+                          10, '<I', 2, 1))
+        for what, at, fmt, old, new in cases:
+            what = 'version %d: %s' % (version, what)
+            if old != struct.unpack_from(fmt, before, at)[0]:
+                fail(what, 'found', struct.unpack_from(fmt, before, at)[0])
+                continue
+            data = bytearray(before)
+            struct.pack_into(fmt, data, at, new)
+            t.put(data)
+            for mode in '-p', '-y':
+                rc, out, groups = t.run(mode, t.img)
+                if rc != 4 or groups != [[]]:
+                    fail(what, mode, 'exit status', rc, out)
+
+
 def deletions(t, rng):
     """Files whose deletion was not finished, and quotas that are behind"""
     cuts = nfailed = 0
@@ -971,6 +1018,7 @@ def main(argv):
         full_tags(t)
         wrong_maps(t)
         frag_gap(t)
+        lost_meta(t)
         deletions(t, rng)
         leaks_stay(t, rng)
         damage(t, rng, runs)

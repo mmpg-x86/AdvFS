@@ -428,6 +428,84 @@ map_count(struct t64_ck *ck, const struct id *id, const advfs_mcell_t *prim,
 		    "but it says %u.", name_of(ck, id, nm), n, want);
 }
 
+/* How many pages a reserved file has to have, or NONE */
+static uint32_t
+rsvd_pages(const struct t64_ck *ck, const advfs_volume_t *v, uint32_t cell)
+{
+	const advfs_cell_ref_t dmn = { v->vd, 0, ADVFS_T64_CELL_RBMT };
+	const advfs_domain_mattr_t *ma;
+	advfs_mcell_t mc;
+	uint32_t bits;
+
+	if (cell == ADVFS_T64_CELL_MISC)
+		return ADVFS_T64_MISC_PGS;
+	if (cell == ADVFS_T64_CELL_SBM) {
+		bits = v->vd_blk_cnt / (ck->rbmt != NULL ?
+		    ADVFS_T64_PG_BLKS : ADVFS_T64_V3_BIT_BLKS);
+		return bits == 0 ? NONE : (bits - 1U) / ADVFS_SBM_BITS + 1U;
+	}
+	if (cell != ADVFS_T64_CELL_LOG)
+		return NONE;
+	ma = advfs_t64_rec(&ck->t, true, &dmn, ADVFS_BSR_DMN_MATTR,
+	    sizeof(*ma), NULL, &mc);
+	/* Each volume has the place for it, but only one has the log */
+	return ma == NULL || ADVFS_R32(ma->ftxLogTag.num) != 0U - (v->vd *
+	    ADVFS_T64_RSVD_TAGS + cell) ? NONE : ADVFS_R32(ma->ftxLogPgs);
+}
+
+/*
+ * The files that the volume itself needs, and the tag directories.  If one of
+ * them lacks some pages, these look like blocks that were lost, and a repair
+ * would free them.  So all that is known of these maps has to be right.
+ */
+static void
+meta_map(struct t64_ck *ck, const struct id *id, uint32_t vd,
+    const advfs_map_t *map)
+{
+	const uint32_t cell = (0U - id->num) % ADVFS_T64_RSVD_TAGS;
+	const advfs_volume_t *v = advfs_dom_vol(ck->t.dom, vd);
+	uint32_t i, want, page = 0;
+	const advfs_run_t *r;
+	bool place = true;
+	char nm[NAME_SZ];
+
+	for (i = 0; i < map->nrun; i++) {
+		r = &map->run[i];
+		if (r->blk >= ADVFS_PERM_HOLE_START || r->page != page)
+			break;
+		page += r->cnt;
+	}
+	if (i < map->nrun)
+		advfs_t64_problem(ck, ERR, "%s has no blocks for its page %u.",
+		    name_of(ck, id, nm), page);
+	if (!id->rsvd || v == NULL || i < map->nrun)
+		return;
+	want = rsvd_pages(ck, v, cell);
+	if (page == 0 && cell != ADVFS_T64_CELL_LOG &&
+	    cell != ADVFS_T64_CELL_SETDIR)
+		advfs_t64_problem(ck, ERR, "%s has no pages.",
+		    name_of(ck, id, nm));
+	/* A log that was made shorter keeps its pages */
+	else if (want != NONE && (page < want || (page > want &&
+	    cell != ADVFS_T64_CELL_LOG)))
+		advfs_t64_problem(ck, ERR, "%s has %u pages instead of %u.",
+		    name_of(ck, id, nm), page, want);
+	if (page == 0)
+		return;
+	if (cell == ADVFS_T64_CELL_RBMT)
+		place = map->run[0].blk == MSFS_RESERVED_BLKS;
+	/* The first 16 KB, and those with the superblock and what is behind */
+	for (i = 0; cell == ADVFS_T64_CELL_MISC && i < map->nrun; i++) {
+		r = &map->run[i];
+		place = place && (r->page < 2U ? r->page + r->cnt <= 2U &&
+		    r->blk == r->page * ADVFS_T64_PG_BLKS : r->blk ==
+		    (r->page + 2U) * ADVFS_T64_PG_BLKS);
+	}
+	if (!place)
+		advfs_t64_problem(ck, ERR, "%s is not where each volume has "
+		    "it.", name_of(ck, id, nm));
+}
+
 /* The records of a file, but not those of the file system */
 static void
 bitfile(struct t64_ck *ck, const struct id *id, const advfs_cell_ref_t *prim,
@@ -456,6 +534,8 @@ bitfile(struct t64_ck *ck, const struct id *id, const advfs_cell_ref_t *prim,
 		ck->res->nomem = true;
 	else if (map.err != ADVFS_MAP_OK)
 		advfs_t64_problem(ck, ERR, "%s %s.", name_of(ck, id, nm), map.why);
+	else if (id->rsvd || (int32_t)id->set < 0)
+		meta_map(ck, id, prim->vd, &map);
 	advfs_map_free(&map);
 }
 
@@ -674,8 +754,12 @@ rsvd_files(struct t64_ck *ck, uint32_t vd)
 		if (c.cell == ADVFS_T64_CELL_BMT && ck->rbmt == NULL)
 			continue;
 		st = advfs_t64_cell_at(ck, true, &c);
+		if (st == NULL)
+			advfs_t64_problem(ck, ERR, "Volume %u: the map of the "
+			    "%s does not have its first page.", vd,
+			    ck->rbmt != NULL ? "RBMT" : "BMT");
 		if (st == NULL || (st->flags & C_LOST) != 0)
-			return;		/* reported */
+			return;		/* the others are reported */
 		id.set = ROOT_SET;
 		id.set_seq = 0;
 		id.num = 0U - (base + c.cell);

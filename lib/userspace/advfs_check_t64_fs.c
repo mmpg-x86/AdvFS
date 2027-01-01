@@ -198,8 +198,12 @@ lacks_pages(const struct file *f, const advfs_t64_stat_t *st,
 	const advfs_run_t *r;
 	uint32_t i;
 
-	if ((f->flags & F_DEAD) || (!is_dir(f) && (f->mode & S_IFMT) !=
-	    S_IFREG))
+	if (f->flags & F_DEAD)
+		return false;
+	/* The index of a directory has no size */
+	if (f->flags & F_INDEX)
+		need = map->npages;
+	else if (!is_dir(f) && (f->mode & S_IFMT) != S_IFREG)
 		return false;
 	if (f->kb != 0)
 		need = ADVFS_R32(st->fragPage);
@@ -240,6 +244,8 @@ file_check(struct set_ck *sc, uint32_t num)
 	if (advfs_t64_rec(&ck->t, false, &f->cell, ADVFS_T64_INDEX_FILE, 0,
 	    NULL, &mc) != NULL) {
 		f->flags |= F_INDEX;
+		memset(&st, 0, sizeof(st));
+		ck->nlacks += lacks_pages(f, &st, &of.map);
 		goto out;
 	}
 	sr = advfs_t64_rec(&ck->t, false, &f->cell, ADVFS_BMTR_FS_STAT,
