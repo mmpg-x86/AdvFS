@@ -96,12 +96,13 @@ elif CMD == "join":
         put(i * PART + PART // 2, "part")
         vols.append(where(i * PART + PART // 2, "part")[0])
     hits = 0
-    for first, second in ((1, 2), (2, 1)):
+    # Volume 1 is nearly full, so the other one has to be behind it both times
+    for first, second in ((2, 1), (1, 2)):
         at = [i for i in range(63) if vols[i:i + 2] == [first, second]]
         if not at:
             sys.exit(f"no part on volume {first} in front of one on {second}: {vols}")
         pos = (at[0] + 1) * PART - SIZE
-        for i in range(300):
+        for i in range(60):
             put(pos + SIZE, "first")
             put(pos, "first")
             (v, a), (w, b) = where(pos, "first"), where(pos + SIZE, "first")
@@ -116,7 +117,10 @@ elif CMD == "join":
                 break
             # The volume that is behind the other one gives away some blocks
             n, vd = (a + 1 - b, w) if b < a + 1 else (b - a - 1, v)
-            if v != w and n:
+            if v != w and 0 < n < 8:        # as the blocks above are taken
+                for k in range(n):
+                    put(vols.index(vd) * PART + (900 << 20) + (i * 8 + k) * 2 * SIZE, "step")
+            elif v != w and n:
                 os.posix_fallocate(f, vols.index(vd) * PART + (i + 2) * (16 << 20),
                                    min(n * SIZE, 12 << 20))
             libc.fallocate(f, 3, ctypes.c_long(pos), ctypes.c_long(2 * SIZE))
