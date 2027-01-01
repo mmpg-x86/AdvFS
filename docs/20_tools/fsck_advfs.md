@@ -866,19 +866,23 @@ Two more cases are treated in the same way:
 - The map leads to blocks that `mkfs_advfs` set aside and never gives to a
   file.  It sets more space aside on volume 1 than it uses: around the storage
   bitmap, and behind the tag directory and the root directory.  Unused blocks
-  there are not reported as leaks.
+  there are not reported as leaks, except the first of those behind the root
+  directory (see below).
 - A directory has a hole, or its map ends before its size.  A directory never
   has a hole, so the blocks with the missing names can be those without an
   owner.
 
-Some blocks that `mkfs_advfs` set aside count as blocks without an owner here,
-although they are not reported as leaks:
+The first of the blocks set aside for the root directory is treated as any
+other block.  If it is marked as used and nothing uses it, it is reported as
+`[LEAK]`, counts as a block without an owner, and `-y` frees it.  `-p` frees it
+too if nothing on the domain can be at a wrong place, also on a volume that an
+older `-y` has repaired.  The root directory counts as at a wrong place if
+its first page has no `.` with its own tag.
 
-- the first of the blocks set aside for the root directory, if it is marked as
-  used and nothing uses it,
-- blocks set aside that are marked as used and that nothing uses, if others of
-  them are marked free.  Then the bitmap was made new, and files could get
-  them.
+Other blocks set aside that are marked as used and that nothing uses count as
+blocks without an owner here if others of them are marked free, although they
+are not reported as leaks.  Then the bitmap was made new, and files could get
+them.
 
 So in all three cases `-p` repairs nothing if the domain also has blocks
 without an owner, and exits with 4.  As with other repairs that need `-y`, it
@@ -920,9 +924,6 @@ Limits:
 - After `-y`, a file that leads into the space set aside still does.  If a
   later crash leaves blocks without an owner, `-p` refuses again, and `-y` is
   needed.  Copy the file to a new one, or delete it.
-- If the root directory no longer has the first block that was set aside for
-  it, `-y` leaves that block as used, without an owner.  From then on one of
-  the three cases is enough for `-p` to refuse, also without a leak.
 - After a new bitmap, one or two files can rightly have all of the space set
   aside.  Their maps look wrong then, and `-p` refuses if there is also a
   leak.  This is rare.
