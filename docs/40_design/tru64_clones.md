@@ -14,8 +14,10 @@ for version 5. File names with a line are HP's source in
 | 2 | Delete a clone | Getting its space back without Tru64 |
 | 3 | Make a clone | New backups on Linux |
 
-Only step 1 is planned in detail here. A clone itself is never written to by a
-user. Tru64 allows one clone for a fileset (`BS_MAX_CLONES`).
+Steps 1 and 2 belong together: with a clone, deleting files gives no space back,
+so a full volume needs a way to delete the clone. Both are built before the
+module writes to a domain with a clone. Step 3 is not planned in detail here. A
+clone itself is never written to by a user. Tru64 allows one clone for a fileset (`BS_MAX_CLONES`).
 
 Clones are not the only reason why a real volume is refused. The module also
 refuses domains of several volumes, domains of version 3, and a log with
@@ -167,6 +169,49 @@ fileset. The file then looks shared, and the clone shows the new contents
 without an error for that file. Here the change fails with `ENOSPC` instead.
 That needs only an mcell, so it is rare.
 
+### A full volume
+
+With a clone, deleting a file that the clone has gives no space back, and it can
+even fail with `ENOSPC`, if there is no mcell for the split. Truncating it gives
+back only what the clone does not need. This frees space:
+
+| Action | Gives back | Can it fail on a full volume? |
+|---|---|---|
+| Delete a file that is newer than the clone | All of its blocks | No, as now |
+| Delete the clone | All blocks that only the clone has, and all files with `deleteWithClone` | No, see [below](#deleting-the-clone) |
+
+So the error for a file that cannot be deleted comes with one line in the kernel
+log for each mount: the volume is full, the clone with this name holds space,
+and deleting it gives the space back. The documentation says the same. The
+number of blocks that only the clone has is not stored anywhere on a Tru64
+volume, so the message cannot name it.
+
+### Deleting the clone
+
+With the ioctl and the tool `rmfset` from [clones.md](clones.md), for
+`CAP_SYS_ADMIN`. A clone that is mounted gets `EBUSY`. The steps are those of
+Tru64 (`bs_bfs_delete()`, `bs/bs_bitfile_sets.c:4379`, and
+`delete_clone_set_tags()`, `:3633`):
+
+1. One transaction marks the clone as deleted and puts it on the list of filesets
+   to delete (`delPendingBfSet`). From here on a change in the original copies
+   nothing any more.
+2. For each entry in the tag directory of the clone: a split file gives its
+   blocks and mcells back, a shared one only loses its entry. If the original
+   has `deleteWithClone`, it is deleted in the same transaction, as a file
+   without names is now.
+3. The last transactions free the tag directory of the clone, take the clone off
+   the list and out of the original fileset, and set the number of clones to 0.
+
+None of these steps takes a block or an mcell. They only change records that
+exist and free things, always from the end of a map, so no map gets longer. The
+log has its own space. So it works on a full volume, and a test does it with no
+free block and no free mcell.
+
+After a crash, Tru64 finds the clone on the list and goes on with step 2. The
+module does the same when it mounts for writing. A read-only mount does not show
+such a clone.
+
 ## How it is checked
 
 | Check | What it shows |
@@ -195,14 +240,15 @@ volume.
 ## Order of work
 
 Each is a pull request that leaves main working. Until the last one a domain
-with a clone stays refused.
+with a clone stays read-only, and only the tests can switch that off.
 
 1. Rules in `check.py` and `fsck_advfs`, and more cases in the generator.
 2. Splitting a file, with a test that only changes attributes.
 3. Copying pages and permanent holes, with reads of the clone at the same time.
 4. Moving freed blocks to the clone.
-5. Deleting. Directories, quota files and the frag file.
-6. Crash tests, full volumes, xfstests. Then domains with a clone can be
+5. Deleting files. Directories, quota files and the frag file.
+6. Deleting the clone, also after a crash and on a full volume.
+7. Crash tests, full volumes, xfstests. Then domains with a clone can be
    written.
 
 ## Open points
