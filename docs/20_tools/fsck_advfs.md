@@ -413,7 +413,7 @@ file grows, and are leaks.
 
 If the map ends with an end entry exactly at the page where the mcell starts,
 and the blocks of the mcell are not allocated, it is a leak, which `-p` frees,
-except in the case of [blocks marked free](#blocks-marked-free-and-blocks-that-nothing-uses).
+except in [these cases](#blocks-marked-free-and-blocks-that-nothing-uses).
 
 Limit: a crash while something was written into a hole of a file that already
 had a larger size can leave mcells further on in the hole.  They look like
@@ -566,9 +566,12 @@ allocated, but that nothing used.` follows `<n> repairs written.`
 
 Limit: an entry in the middle of a file can be damaged so that it reads as a
 hole.  The file then looks like a sparse one, and `-p` frees the blocks of that
-hole, except in the case of
-[blocks marked free](#blocks-marked-free-and-blocks-that-nothing-uses).  The
-line with the number of freed blocks is the only sign.
+hole, except in
+[these cases](#blocks-marked-free-and-blocks-that-nothing-uses).  The
+line with the number of freed blocks is the only sign.  Nothing tells such an
+entry from a punched hole: a crash while many pieces of a file were freed can
+leave one piece allocated that fits the hole exactly.  Directories are an
+exception, as they never have a hole.
 
 ## Errors and leaks
 
@@ -601,8 +604,9 @@ deleted: its link count is wrong.  It is reported as `[LEAK] file <tag> has no n
 | Repairs that can lose something | no | no | yes |
 
 `-p` does not free leaked blocks, and does not repair the storage bitmap, if
-there are also
-[blocks marked free](#blocks-marked-free-and-blocks-that-nothing-uses).
+a file or directory can
+lack the right blocks, and other blocks have no owner: see
+[Blocks marked free, and blocks that nothing uses](#blocks-marked-free-and-blocks-that-nothing-uses).
 
 Repairs that lose nothing are, for example, the storage bitmap, free lists,
 the checksum of the domain root, its UUID if another volume has the right one,
@@ -821,21 +825,36 @@ nothing uses, the map can lead to a wrong place.  One wrong word in the map is
 enough for that.  Then the blocks without an owner are the real ones of the
 file.  Nothing tells this from a damaged bitmap together with a leak.
 
-So `-p` repairs nothing then, and exits with 4.  As with other repairs that
-need `-y`, it still writes a journal that it has replayed.  `-y` marks the
-blocks that the map leads to as used and frees the others.  Before that, it
-names each such file with its blocks:
+Two more cases are treated in the same way:
+
+- The map leads to blocks that `mkfs_advfs` set aside and never gives to a
+  file.  It sets more space aside on volume 1 than it uses: around the storage
+  bitmap, and behind the tag directory and the root directory.  Unused blocks
+  there are not reported as leaks.
+- A directory has a hole, or its map ends before its size.  A directory never
+  has a hole, so the blocks with the missing names can be those without an
+  owner.
+
+So in all three cases `-p` repairs nothing if the domain also has blocks
+without an owner, and exits with 4.  As with other repairs that need `-y`, it
+still writes a journal that it has replayed.  `-n` exits with 4, too.  `-y`
+names each such file or directory, and then repairs as it would without this
+rule: it marks blocks that are marked free as used, closes the hole of a
+directory, and frees the blocks without an owner.  The messages are:
 
 ```
 tag <n>: blocks <a>-<b> of volume <v>, for its page <p>, are marked free: its data can be in blocks that nothing uses
+tag <n>: blocks <a>-<b> of volume <v>, for its page <p>, are set aside by mkfs: its data can be in blocks that nothing uses
+directory <n> lacks pages: they can be in blocks that nothing uses
 ```
 
-With `-y` these lines are all printed.  `-n` prints only 20 of them without
+With `-y` these lines are all printed.  `-n` prints only 20 of one kind without
 `-v`.  Do this:
 
 1. Run `fsck_advfs -n -v`.
 2. Copy the files out [with `-S`](#copying-files-out), and look at what each
-   named file has at the named page.  A page is 8 KiB, counted from 0.
+   named file has at the named page.  A page is 8 KiB, counted from 0.  For a
+   directory, look for names that are missing.
 3. If that is wrong, look with `advfsdb <volume> block <b>` at the blocks of
    the lines `blocks <a>-<b> are allocated, but nothing uses them`, and copy
    them before you run `-y`.
@@ -844,8 +863,18 @@ With `-y` these lines are all printed.  `-n` prints only 20 of them without
 then: later writes can, and so can `-y` itself if it needs new blocks, for
 example for `lost+found`.
 
-With only one of the two, blocks marked free or blocks that nothing uses, `-p`
-repairs as before.
+Without blocks that have no owner, or without one of the three cases, `-p`
+repairs as before.  It then also closes the hole of a directory.
+
+Limits:
+
+- If some of the space that `mkfs_advfs` set aside is marked free, the bitmap
+  was probably made new, and files can have that space.  The same is so if
+  more than two files have some of it.  `fsck_advfs` then does not treat a map
+  that leads there as wrong.
+- After `-y`, a file that leads into the space set aside still does.  If a
+  later crash leaves blocks without an owner, `-p` refuses again, and `-y` is
+  needed.  Copy the file to a new one, or delete it.
 
 ## When the volume is written
 
@@ -1090,8 +1119,8 @@ ends before its size is then named:
 hole at its end can be named too.
 
 A crash while a file was being deleted can leave such areas too.  Then nothing
-is missing, and `fsck_advfs -p` frees them, except in the case of
-[blocks marked free](#blocks-marked-free-and-blocks-that-nothing-uses).
+is missing, and `fsck_advfs -p` frees them, except in
+[these cases](#blocks-marked-free-and-blocks-that-nothing-uses).
 Look at the named files before you run `-p`: it ends the evidence.
 
 ### What is restored
