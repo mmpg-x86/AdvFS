@@ -5502,6 +5502,70 @@ tag_rest(struct ck *ck, const struct stray *x)
 	return n;
 }
 
+static bool stray_gone(struct ck *ck, struct stray *x);
+
+static bool
+later_has(struct ck *ck, const advfs_mcell_t *mc, const advfs_cell_ref_t *c,
+    void *arg)
+{
+	(void)ck;
+	(void)c;
+	return cell_has_tag(mc, arg);
+}
+
+/* Whether the map of another file that no tag leads to also gets to mcells with
+ * this tag.  Then nothing tells which of the two had it: a wrong reference can
+ * lead from one to the other. */
+static bool
+tag_reached(struct ck *ck, const struct stray *x, struct stray *new)
+{
+	struct stray *y;
+	uint32_t i;
+
+	for (i = 0; i < ck->nstray; i++) {
+		y = &ck->stray[i];
+		if (y->first && !cell_is(&y->ref, &x->ref) && is_stray(ck, y) &&
+		    later_cells(ck, y, later_has, new) &&
+		    !(stray_gone(ck, y) && y->gone))
+			return true;
+	}
+	return false;
+}
+
+/* Whether the map of x, no matter which tags it has, has pages behind the size
+ * in the first mcell.  Then the rest can be of another file. */
+static bool
+size_wrong(struct ck *ck, const struct stray *x)
+{
+	const advfs_run_t *r;
+	advfs_file_t f;
+	advfs_map_t map;
+	bool wrong = false;
+	uint32_t i;
+
+	if (advfs_file_open_cell(ck->dom, &x->ref, &f) != ADVFS_E_OK)
+		return true;
+	memset(&map, 0, sizeof(map));
+	(void)advfs_map_load(ck->dom, ADVFS_RSV_BMT, &x->ref,
+	    ADVFS_MAP_ANY_TAG, &map);
+	for (i = 0; i < map.nrun; i++) {
+		r = &map.run[i];
+		wrong = wrong || (r->blk != ADVFS_XTNT_TERM &&
+		    r->page >= file_end(&f));
+	}
+	advfs_map_free(&map);
+	advfs_file_close(&f);
+	return wrong;
+}
+
+/* Whether the mcells with the tag that name_tag() found can be those of another
+ * file */
+static bool
+name_shared(struct ck *ck, const struct stray *x, struct stray *new)
+{
+	return tag_reached(ck, x, new) || size_wrong(ck, x);
+}
+
 /* The tag with a name that is in the other mcells of a file.  If others have
  * the tag of the first one, but its map does not get to them, the tag is right
  * and the map is wrong.  The map also has to get to all mcells with the name,
@@ -5527,7 +5591,7 @@ name_tag(struct ck *ck, struct stray *x, bool *doubt)
 	l.num = new.num;
 	l.seq = new.seq;
 	*doubt = later_cells(ck, x, later_other, &l) ||
-	    l.cnt < tag_rest(ck, &new);
+	    l.cnt < tag_rest(ck, &new) || name_shared(ck, x, &new);
 	*x = new;
 	return true;
 }
@@ -5692,6 +5756,17 @@ later_list(struct ck *ck, const struct stray *x, const struct stray *new)
 	(void)later_cells(ck, x, later_show, &l);
 }
 
+/* Nothing is done about a file if name_tag() is in doubt */
+static void
+file_doubt(struct ck *ck, const struct stray *x, const struct stray *new)
+{
+	(void)prob(ck, NOFIX, "volume %u: mcell %u.%u has a file with tag %u, "
+	    "but later mcells and a name have tag %u, and some of its mcells "
+	    "can be of another file", x->ref.vd, x->ref.page, x->ref.cell,
+	    x->num, new->num);
+	later_list(ck, x, new);
+}
+
 /*
  * A file whose tag does not lead to it, and that no directory has.  It can be
  * an old one whose tag was given up, so it does not come back without being
@@ -5741,12 +5816,7 @@ check_lost_file(struct ck *ck, uint32_t num)
 	/* The first mcell can have a wrong tag that is free by chance */
 	if (!t->lost && !ours && !named && name_tag(ck, &old, &doubt)) {
 		if (doubt) {
-			(void)prob(ck, NOFIX, "volume %u: mcell %u.%u has a "
-			    "file with tag %u, but later mcells and a name "
-			    "have tag %u, and some of its mcells can be of "
-			    "another file", t->home.vd, t->home.page,
-			    t->home.cell, num, old.num);
-			later_list(ck, &first, &old);
+			file_doubt(ck, &first, &old);
 			ck->res->fatal = ck->opt->fix_all;
 		} else if (prob(ck, RISK, "volume %u: mcell %u.%u has a "
 		    "file with tag %u, but later mcells and a name have tag "
@@ -5853,10 +5923,17 @@ check_shared(struct ck *ck)
 static bool
 check_stray_file(struct ck *ck, struct stray *x)
 {
+	struct stray new = *x;
 	uint32_t num;
+	bool doubt;
 
 	if (!stray_gone(ck, x) || x->gone)
 		return false;
+	if (!(own_tag(ck, x) && tag_named(ck, x)) &&
+	    name_tag(ck, &new, &doubt) && name_shared(ck, x, &new)) {
+		file_doubt(ck, x, &new);
+		return true;
+	}
 	num = prob(ck, RISK, "volume %u: mcell %u.%u has a file with tag %u, "
 	    "but the tag does not lead to it", x->ref.vd, x->ref.page,
 	    x->ref.cell, x->num) ? file_adopt(ck, x) : 0;

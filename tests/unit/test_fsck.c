@@ -5711,6 +5711,88 @@ other_seq(advfs_dom_t *dom, uint32_t num)
 }
 
 /*
+ * Two files have lost their tags, and a wrong reference in the first one leads to
+ * the mcells of the second one.  Nothing tells whose these are, so neither may
+ * get the name that is for them.
+ *	0  the first mcell of the first file has a tag that is free, and that of the
+ *	   second one the tag of a third file
+ *	1  both have a free one
+ *	2  both have that of the third file
+ */
+static void
+test_lost_shared(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "one", "two", "three" };
+	static const uint32_t tags[] = { 10, 11, 12 };
+	static const uint32_t wrong[3][2] = { { 40, 12 }, { 40, 41 },
+	    { 12, 12 } };
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t k, i;
+	int rc;
+
+	for (k = 0; k < 3; k++) {
+		printf("== two lost files with the same mcells, %u\n", k);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 4, "one\n", true);
+		rc |= add_file(&dom, 1, 11, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
+		    "", true);
+		rc |= add_file(&dom, 2, 12, S_IFREG | 0644U, 6, "three\n",
+		    true);
+		rc |= add_names(&dom, names, tags, 3);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 11U, 1, false);
+		rc |= make_long(&dom, 1, 11, pages);
+		/* Page 1 is a hole, so no block is left over if the first mcell
+		 * is alone */
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.bsXA[1].vdBlk = ADVFS_W32(ADVFS_PERM_HOLE_START);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		rc |= advfs_sbm_modify(&dom, 1, LONG + 2U, 1, false);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(fsck("-p d.img") <= 1);
+		CHECK(fsck("--strict d.img") == 0);
+
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->chainVdIndex = ADVFS_W32(1);
+		xr->chainMCId.page = 3;
+		xr->chainMCId.cell = 4;
+		for (i = 0; i < 2; i++)
+			pg.bsMCA[i].tag.num = ADVFS_W32(wrong[k][i]);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		memset(&rec, 0, sizeof(rec));
+		rc |= advfs_tag_write(&dom, 10, &rec);
+		rc |= advfs_tag_write(&dom, 11, &rec);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp d.img w.img") == 0);
+		for (i = 0; i < 2; i++) {
+			CHECK(fsck("-y w.img") == 4);
+			CHECK(strstr(out, "have tag 11, and some of its mcells "
+			    "can be of another file") != NULL);
+			CHECK(sh("cmp d.img w.img") == 0);
+		}
+	}
+}
+
+/*
  * The tag of a file is lost, and the header of its attributes is damaged.  It
  * gets the same tag again, as names in damaged directories can lead to that.
  * And a part of file 3, while a directory has lost a name that can be its one:
@@ -6725,6 +6807,7 @@ main(void)
 	test_lost_tags();
 	test_lost_name();
 	test_part_tags();
+	test_lost_shared();
 	test_lost_empty();
 	test_two_lost();
 	test_part_dir(0);
