@@ -37,6 +37,9 @@ fuzz_new.img: $(MKFS) $(FILL)
 	$(MKFS) -F -s 64m $@ >/dev/null
 	$(FILL) $@ >/dev/null
 
+fuzz_empty.img: $(MKFS)
+	$(MKFS) -F -s 64m $@ >/dev/null
+
 fuzz_one.img: $(OLD).clean.img.xz
 	xz -dc $< >$@
 
@@ -63,6 +66,23 @@ check-image: fuzz_fsck $(IMAGE)
 	seq 0 $$(($(JOBS) - 1)) | \
 	    xargs -P $(JOBS) -I N ./fuzz_fsck refs N $(STEP) $(IMAGE)
 
+.PHONY: compare
+# OLD_FSCK: an older fsck_advfs.  The new one must keep every file it keeps.
+compare: damage fuzz_empty.img $(FSCK)
+	./compare.py -j $(JOBS) $(OLD_FSCK) $(FSCK) $(SEED) $(RUNS)
+
+# It adds files with the functions of the unit test, which starts the tools
+LIBS     = $(LIB)/libadvfs_userspace.a ../../lib/advfs/libadvfs.a
+DAMAGE_CFLAGS = -std=c99 -Wall -Wextra -Werror -O2 -I../../include \
+           -I../../lib/advfs/include -I../../lib/userspace/include -I../unity \
+           -D_XOPEN_SOURCE=700 -D_DEFAULT_SOURCE -D_FILE_OFFSET_BITS=64 \
+           -DIMAGES_DIR='"../images"' -DFSCK_PATH='"false"' \
+           -DREPLAY_PATH='"false"' -DADVFSDB_PATH='"false"' \
+           -DFAULT_PATH='"false"'
+
+damage: damage.c ../unit/test_fsck.c $(LIBS)
+	$(CC) $(DAMAGE_CFLAGS) -o $@ damage.c $(LIBS)
+
 clean:
-	rm -f fuzz_fsck fuzz_fsck.img fuzz_new.img fuzz_one.img
+	rm -f damage fuzz_fsck fuzz_fsck.img fuzz_empty.img fuzz_new.img fuzz_one.img
 	rm -f fuzz_two.1.img fuzz_two.2.img

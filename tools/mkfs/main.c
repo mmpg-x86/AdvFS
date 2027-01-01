@@ -1465,7 +1465,7 @@ static int
 check_volume(int fd, const char *path, const uint8_t sb[ADVFS_PGSZ])
 {
 	advfs_check_opt_t opt = { stderr, false, false, false, false,
-	    NULL, NULL };
+	    NULL, NULL, false };
 	advfs_check_res_t res;
 	struct stat a, b;
 	char *paths[1];

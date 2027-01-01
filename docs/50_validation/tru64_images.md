@@ -21,9 +21,9 @@ and nothing from them may be committed to this repository.
 
 `fsck_advfs -S` copies the files of domains that Tru64 UNIX made, of the
 on-disk versions 2, 3 and 4.  See
-[Volumes of Tru64 UNIX](../20_tools/fsck_advfs.md#volumes-of-tru64-unix).  All
-other tools and modes refuse such volumes.  Support is limited to what is
-listed here.  No Tru64 system was available.
+[Volumes of Tru64 UNIX](../20_tools/fsck_advfs.md#volumes-of-tru64-unix).
+That section also says which other tools and modes take such volumes.  Support
+is limited to what is listed here.  No Tru64 system was available.
 
 **Generated images** (`make tru64`).  26 domains, versions 2, 3 and 4, made by
 `tests/tru64-image/mktru64.py` from the layout in the HP sources.  All files
@@ -398,8 +398,8 @@ print(f'byte {off}: 0x{magic:08X}', '(MATCH)' if magic == 0x11081953 else '(NO M
 
 Note the byte offset formula for a **real Tru64 image**: the OG
 `MSFS_FAKE_SB_BLK = 16` and `MSFS_RESERVED_BLKS = 32` constants are in
-512-byte (`DEV_BSIZE`) units.  Our port's `read_blk()` multiplies by
-`ADVFS_PGSZ = 8192` instead, so our tools use a different physical placement.
+512-byte (`DEV_BSIZE`) units.  The format of our port counts blocks of
+`ADVFS_PGSZ = 8192` bytes instead, so its physical placement is different.
 See §4 for the full comparison.
 
 ---
@@ -423,12 +423,12 @@ BMT first page     byte  48 * 512  =  24 576     byte  48 * 8192 = 393 216
 Tag directory      byte  96 * 512  =  49 152     byte 400 * 8192 = 3 276 800
 ```
 
-**Consequence:** our layout cannot be used to read a real Tru64 image.
-`advfsdb` refuses such a volume, and `fsck_advfs -S` can copy its files out.
-To examine the structures you must either:
-
-1. Use the Python one-liner in §3 to manually locate structures, or
-2. Add a `--512` flag to `advfsdb` that uses 512-byte block units.
+**Consequence:** the two layouts are not interchangeable.  `fsck_advfs -n`,
+`fsck_advfs -S`, `advfs-migrate` and `advfsdb` read volumes of Tru64 UNIX as
+they are, and do not write to them.  `fsck_advfs -p` and `-y` can
+[write the log](../20_tools/fsck_advfs.md#writing-the-log--p-and--y) of such a
+volume.  In `advfsdb` the block numbers of such a
+volume count 512 bytes.
 
 ### On-disk structure comparison
 
@@ -450,11 +450,11 @@ placement differs.
 
 ### `advfsdb verify` on a real V4 image
 
-`advfsdb` refuses a Tru64 volume, so `verify` does not run on it.  On other
-volumes `verify` prints a `[OK]` line for the journal and the
-tag directory, an `[ERR]` or `[LEAK]` line for each problem, a summary, and
-`verify: OK` or `verify: FAILED`.  See
-[advfsdb.md](../20_tools/advfsdb.md).
+On a Tru64 volume `verify` does the check of `fsck_advfs -n`.  It prints an
+`[ERR]` or `[LEAK]` line for each problem, a summary, and a last line that
+begins with `verify:`.  On other volumes it also prints `[OK]` lines for the
+journal and the tag directory.  See
+[advfsdb.md](../20_tools/advfsdb.md#volumes-made-by-tru64-unix).
 
 Expected differences from a volume made by `mkfs_advfs`:
 - no domain root at byte 0 of the fake superblock
@@ -476,11 +476,7 @@ is a regular BMT page, not an RBMT page.  Cell assignments differ:
 | 5 | `BFM_MISC_V3` — fake-sb owner | `BFM_MISC` — fake-sb owner |
 | 6 | (not present in V3) | domain/volume attrs |
 
-`advfsdb verify` on a V3 image will find `megaVersion=3` and succeed if V3
-support is fully implemented in `ods_validate.h`; currently `FIRST_VALID_FS_VERSION = 3`
-so validation accepts version 3.  However `BSR_VD_ATTR` and `BSR_DMN_ATTR`
-live in cell 4 (V3 `BFM_BMT_EXT_V3`), not cell 6, so `scan_rbmt` needs to
-scan the full range.
+`advfsdb` and `fsck_advfs -n` read volumes of version 3 as well.
 
 ---
 
@@ -575,61 +571,30 @@ BSR_VD_ATTR (cell 6):
   stgCluster=128
 ```
 
-### Step 4 — Run `advfsdb` with block-unit adjustment
+### Step 4 — Look at the image with `advfsdb`
 
-Until `advfsdb` supports a `--512` mode, use an offset-adjusted copy:
-
-```bash
-# Create a version of the image padded to align real structures
-# to our 8192-byte block boundaries
-python3 - <<'EOF'
-import sys, shutil
-
-src = '/path/to/tru64_disk.img'
-dst = '/tmp/tru64_aligned.img'
-
-SRC_BLKSZ = 512
-DST_BLKSZ = 8192
-RATIO = DST_BLKSZ // SRC_BLKSZ   # 16
-
-with open(src,'rb') as f_in, open(dst,'wb') as f_out:
-    while True:
-        blk = f_in.read(SRC_BLKSZ)
-        if not blk:
-            break
-        # pad each 512-byte block to 8192 bytes
-        f_out.write(blk + b'\x00' * (DST_BLKSZ - SRC_BLKSZ))
-
-print(f'Written {dst}')
-print('Run: ./tools/advfsdb/advfsdb', dst, 'verify')
-EOF
-
-./tools/advfsdb/advfsdb /tmp/tru64_aligned.img verify
-./tools/advfsdb/advfsdb /tmp/tru64_aligned.img domain
-./tools/advfsdb/advfsdb /tmp/tru64_aligned.img block 32 as bmt
-```
-
-Note: this padding trick works for inspection-only because it preserves the
-relative structure of each page while shifting their byte offsets to match
-what our tools expect.  Extent references (vdBlk fields within the RBMT)
-will still point to the unaligned locations and will not resolve correctly
-in `block` commands — those require the full `--512` mode.
-
-### Step 5 — Run `fsck_advfs` and compare
+`advfsdb` reads the image as it is and does not write to it:
 
 ```bash
-./tools/fsck/fsck_advfs /tmp/tru64_aligned.img 2>&1 | tee /tmp/fsck_real.txt
-
-# Compare against our mkfs image
-./tools/fsck/fsck_advfs /tmp/test.img 2>&1 | tee /tmp/fsck_mkfs.txt
-
-diff /tmp/fsck_mkfs.txt /tmp/fsck_real.txt
+./tools/advfsdb/advfsdb "$IMAGE" verify
+./tools/advfsdb/advfsdb "$IMAGE" domain
+./tools/advfsdb/advfsdb "$IMAGE" volumes
+./tools/advfsdb/advfsdb "$IMAGE" block 32 as bmt
 ```
 
-`fsck_advfs` exits 0 for a clean volume, 4 if errors are left and 8 if it
-cannot work on the file (see [fsck_advfs.md](../20_tools/fsck_advfs.md)).
-These commands are for the padded copy of step 4, and what they report for it
-is not known.  On the image itself `fsck_advfs` only takes `-S`.
+Block numbers count 512 bytes.  Give the other volumes of a domain with `-V`,
+and select one of several filesets with `-s`.  See
+[advfsdb.md](../20_tools/advfsdb.md#volumes-made-by-tru64-unix).
+
+### Step 5 — Check the image with `fsck_advfs`
+
+```bash
+./tools/fsck/fsck_advfs -n "$IMAGE"
+```
+
+Give all volumes of the domain.  The exit status is 0 without errors, 4 with
+errors and 8 if the check is not complete (see
+[fsck_advfs.md](../20_tools/fsck_advfs.md#exit-status-of-the-check)).
 
 ### Step 6 — Record reference values
 

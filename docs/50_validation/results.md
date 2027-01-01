@@ -174,6 +174,8 @@ All rounds below are with the corrected disk.
 | Version 4, MySQL (ended by the time limit) | 41 | 36 | 5 | 6,636 | 67 |
 | Version 5, PostgreSQL | 49 | 41 | 8 | 56,900 | 66 |
 | Version 5, MySQL | 62 | 50 | 12 | 29,259 | 47 |
+| Version 5 at `0b4d8cd7`, PostgreSQL | 90 | 72 | 18 | 127,853 | 54 |
+| Version 5 at `0b4d8cd7`, MySQL | 93 | 70 | 23 | 40,827 | 50 |
 
 No confirmed write was lost. No database check and no `fsck` found damage. KASAN,
 lockdep and the module reported nothing, so no bug in the kernel module was
@@ -186,8 +188,11 @@ A short repeat on main at `d0b03e01` gave the same: all 235 tests of the
 PostgreSQL main suite passed in 435 s with the start of the VM, and 13 rounds
 under PostgreSQL with 10 power cuts and 15,004 confirmed writes lost nothing.
 
+`0b4d8cd7` is the version 5 branch with a later fix for failed writes. Only the
+crash rounds ran on it, not the test suites.
+
 On versions 4 and 5 a round takes 45 to 80 s, after 2 to 12 minutes of
-preparation. An hour gives 40 to 60 rounds.
+preparation. An hour gives 40 to 70 rounds.
 
 ### The corrected disk
 
@@ -211,11 +216,93 @@ these corrections are not counted.
 - The skipped MySQL tests did not run.
 - PostgreSQL's test servers switch `fsync` off. The main and isolation suites
   ran on a server with it on, the TAP tests start their own servers.
-- Nothing ran on Tru64 volumes yet. That needs deleting and renaming of files.
+- Tru64 volumes came later, see [below](#tru64-volumes-2026-12-31-and-2027-01-01).
 - The rounds are few compared with the long run of power cuts above.
 - Under KASAN the PostgreSQL recovery tests used 5,821 s of kernel processor
   time on version 4, 1,864 s on ext4 and 999 s on version 5. This is a hint at
   slow spots in version 4 that nobody has looked into.
+
+### Tru64 volumes, 2026-12-31 and 2027-01-01
+
+The volumes were made by `mkfs_advfs -T` (Tru64 version 4 layout, one volume)
+and mounted with `tru64_write`. None was a real Tru64 volume. VM, kernel and
+test programs are those above, with the name `t64` in `db.sh`. The simulated
+disk has sectors of 512 bytes, as Tru64 metadata is in pieces of 1024 bytes.
+
+Three states of main ran: `4e768307` (the first with deleting and renaming),
+`876379c1` (also shutdown by ioctl) and `f43f7dec` (also direct I/O,
+preallocation and holes).
+
+At `4e768307`, what the databases need worked: shared mmap for writing, rename,
+links, `O_DSYNC` and `copy_file_range`. Missing were direct I/O (MySQL's default
+for its files, it can use `fsync`), holes (optional, for MySQL's page
+compression), `fallocate` (both databases go on without it), and `O_TMPFILE` and
+user attributes (neither needs them). The crash test uses direct I/O and holes
+only where a new volume has them.
+
+| Suite | Code | Result |
+|---|---|---|
+| PostgreSQL main, 235 tests | `4e768307` | All pass, 453 s with VM start |
+| PostgreSQL main, again | `f43f7dec` | All pass, 419 s with VM start |
+| PostgreSQL isolation, 130 tests | `4e768307` | All pass, 482 s with VM start |
+| PostgreSQL TAP, recovery and backup, 1590 tests | `4e768307` | All pass, 3909 s |
+| MySQL, `innodb_flush_method=fsync` | `4e768307` | Stopped by hand at 77 % after 2 h 20 min, 5 failures |
+| MySQL, `fsync`, more time to start | `876379c1` | 4 fail, 14373 s |
+| MySQL, default settings (direct I/O) | `f43f7dec` | 1 fail, 4202 s |
+
+The MySQL runs are the `innodb`, `innodb_undo` and `innodb_zip` suites.
+
+In the first run four of the five failed because the server did not start within
+180 s. At `876379c1` the failures were `innodb_open_file_hang`, `lob_recovery`,
+`temp_table_savepoint` and `innodb_undo.truncate_xa`. At `f43f7dec` those four
+pass, and only `innodb.alter_kill` fails, as on ext4.
+
+`fsck_advfs --strict` was clean after all suites that ran to their end.
+
+#### The slow spot
+
+A write behind the end of a file cleared the gap on the device at once and
+waited. Without `fallocate` in the filesystem, glibc's `posix_fallocate` writes
+one byte in each 8 KB block, and each block cost at least one disk write.
+
+| Measured | Tru64 volume | Version 4 |
+|---|---|---|
+| `posix_fallocate` of 8 MB, at `876379c1` | 1.9 s, 2048 disk writes, 2049 more in `fsync` | 1 disk write |
+| New MySQL data folder, 32 KB pages, at `4e768307` | 74 s, 61541 disk writes | 8.5 s, 2906 disk writes |
+| `posix_fallocate` of 8 MB, at `f43f7dec` | 1 disk write | 1 disk write |
+| New MySQL data folder, 32 KB pages, at `f43f7dec` | 11.6 s, 3126 disk writes | Not measured |
+
+ext4 needs no disk write for the `posix_fallocate`, before `fsync`.
+
+`f43f7dec` has `fallocate`, so glibc does not do that any more. The clearing
+itself is as before, on version 4 too: a program that writes one byte in each KB
+behind the end still costs 8192 disk writes for 8 MB on both, at `f43f7dec`.
+
+#### Crash rounds
+
+| Code and database | Rounds | Power cuts | Shutdowns | Confirmed writes | Seconds per round |
+|---|---|---|---|---|---|
+| `4e768307`, PostgreSQL | 14 | 14 | 0 | 14,422 | 67 |
+| `4e768307`, MySQL | 13 | 13 | 0 | 2,316 | 70 |
+| `876379c1`, PostgreSQL | 68 | 61 | 7 | 64,983 | 72 |
+| `876379c1`, MySQL | 71 | 61 | 10 | 16,122 | 66 |
+| `f43f7dec`, PostgreSQL | 39 | 30 | 9 | 56,916 | 79 |
+| `f43f7dec`, MySQL | 40 | 33 | 7 | 17,565 | 72 |
+
+Nothing was lost, there was no damage and no kernel report. At `f43f7dec` some
+disks used direct I/O.
+
+After a cut, `fsck_advfs --strict` reports leaks: files with blocks behind their
+end. Tru64 allows that, so the test accepts exactly this message and no other.
+[`check.py -c`](../../tests/tru64-image/check.py) looked at each volume too.
+MySQL's first run stopped on these leaks after one round, before the test knew
+them. That round is not counted.
+
+#### Limits
+
+One volume only, made by our own tools, with no fragments made by Tru64. Image
+files and a disk in memory. No Tru64 system has looked at the volumes, and HP's
+tools did not check them.
 
 ## HP's tools as judges
 
@@ -327,6 +414,36 @@ volume. In one directory four programs made 8,800 names. The crash part cuts the
 power at points of a recorded run. The images are checked by `check.py`, by HP's
 `fixfdmn` and by HP's recovery code.
 
+### Old data after a crash, 2026-12-31
+
+`tru64-crash.sh` failed once in about 15 runs, on mainline: on a nearly full
+volume, a file had the old contents of a freed block after a crash.
+
+The cause was in the code on main, for volumes mounted with `tru64_write`. It
+needs these steps:
+
+1. A file with a hole at its end is stored.
+2. It gets shorter by only that hole. No block is freed, so there was no
+   transaction, and the volume kept the larger size.
+3. A write behind the new end gets a new block. It counted as behind the end,
+   so it was not cleared.
+4. Another file is synced. The log then has the new block, but neither the new
+   size nor the data.
+5. The power fails. The file has its larger size again, and shows what was in
+   the block before, which can be from another file.
+
+Now new blocks are also cleared up to the size that is on the volume
+([rule](../40_design/tru64_write_steps.md#a-write)).
+
+| Test of these steps | Before | After |
+|---|---|---|
+| Tru64 volumes, `hole_cut` in `tru64-space.sh` | 28 of 40 show old data | 40 of 40 good |
+| The project's own layout, `crash-hole.sh` | 20 of 20 good | 20 of 20 good |
+
+The own layout stores the size and the blocks in one transaction, so it did not
+have this mistake. The crash tests now keep the volume and the recorded writes
+of the first crash that fails.
+
 ### xfstests on the Tru64 layout, 2026-12-31
 
 The first run of the xfstests group quick (652 tests) with
@@ -426,10 +543,12 @@ changes one byte in a generated volume and asks `fsck_advfs -n` and `fixfdmn`.
 
 ## Honest gaps
 
-- The xfstests run on volumes in the Tru64 layout used code that is not on main
-  yet, and only the group quick.
-- Removing and renaming files and giving fragments back are not built, so they
-  are not tested.
+- The xfstests run on volumes in the Tru64 layout used code from before it was
+  merged, and only the group quick.
+- Removing and renaming files and giving fragments back are on main, with the
+  VM tests [`tru64-names.sh`](../../tests/vm/tru64-names.sh),
+  [`tru64-frags.sh`](../../tests/vm/tru64-frags.sh) and their crash tests. This
+  file does not record a run of them with that code.
 - No real Tru64 system has looked at anything that the project wrote. Nobody in
   the project has one.
 - No aged volume from real use is available. The public volumes are small test

@@ -59,6 +59,8 @@ typedef struct advfs_run {
 	uint32_t	vd;
 	advfs_cell_ref_t cell;		/* where the entry of the run is */
 	uint32_t	idx;		/* its place in that mcell */
+	bool		bad;		/* a hole, as its blocks are not on
+					 * the volume */
 } advfs_run_t;
 
 /* What can be wrong with an extent map */
@@ -107,8 +109,9 @@ typedef struct advfs_volume {
 	uint32_t	 pgs;		/* pages of the volume that exist */
 	uint32_t	 vd_blk_cnt;	/* size that is on the volume, 0: none */
 	bool		 size_doubt;	/* another place has another one */
-	uint32_t	 least;		/* the smallest one that a place had
-					 * since it was opened, 0: none */
+	uint32_t	 least;		/* the smallest possible one that a
+					 * place had since it was opened, 0:
+					 * none */
 	uint32_t	 nio;		/* reads that failed */
 	advfs_map_t	 rsv[ADVFS_NRSV];
 	struct advfs_ovl **ovl;		/* changed pages, hashed by block */
@@ -179,7 +182,7 @@ bool advfs_fd_lock(int fd, const char *path);
  * A volume made by Tru64 UNIX is refused with ADVFS_E_LEGACY_IMAGE: all block
  * numbers on it would be taken for others.  With ADVFS_DOM_TRU64 a domain of
  * such volumes is opened, and dom->tru64 is set.  Nothing of it is loaded; that
- * is for advfs_t64_open().
+ * is for advfs_t64_open().  The functions here that write are not for it.
  *
  * A volume of a version that is newer than these tools is refused with
  * ADVFS_E_BAD_VERSION, whatever else is damaged: a repair would make it one of
@@ -200,6 +203,10 @@ void advfs_dom_load(advfs_dom_t *dom);
 int  advfs_dom_identify(advfs_dom_t *dom);
 void advfs_dom_close(advfs_dom_t *dom);
 advfs_volume_t *advfs_dom_vol(const advfs_dom_t *dom, uint32_t vd);
+
+/* Whether the storage bitmap would rule out the smaller size of the volume, but
+ * can be at a wrong place: it does not have the files of the volume itself */
+bool advfs_vol_sbm_doubt(advfs_volume_t *v);
 
 /* Whether a volume says in its superblock that it is in the domain with this
  * id.  One that was taken out keeps its attributes, but not its superblock.
@@ -232,6 +239,11 @@ bool advfs_dom_same(advfs_dom_t *dom, uint32_t vd, uint32_t blk, uint32_t vd2,
  * page can be wrong.  Nor if a loop device uses an image by now.
  */
 int  advfs_dom_commit(advfs_dom_t *dom);
+/* Whether one of the volumes was given to a loop device after it was opened.
+ * Says so on stderr. */
+bool advfs_dom_in_use(const advfs_dom_t *dom);
+/* Bytes of a volume, as advfs_dom_nio() counts them if that fails */
+int  advfs_vol_read(advfs_volume_t *v, uint64_t off, void *buf, size_t len);
 /* The number of reads that failed */
 uint32_t advfs_dom_nio(const advfs_dom_t *dom);
 void advfs_dom_discard(advfs_dom_t *dom);

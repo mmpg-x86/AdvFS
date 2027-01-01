@@ -15,6 +15,9 @@
  * Only replay without --dry-run writes to the volume, and only when all of the
  * journal could be replayed.
  *
+ * Of volumes made by Tru64 UNIX it only shows the log: all but "replay" without
+ * --dry-run.
+ *
  * The exit status is 0, 1 if there is an error, and 2 for a usage error.
  */
 
@@ -26,6 +29,7 @@
 #include "advfs_dom.h"
 #include "advfs_io_posix.h"
 #include "advfs_jrnl.h"
+#include "replay.h"
 
 static int
 usage(void)
@@ -304,7 +308,7 @@ cmd_replay(advfs_dom_t *dom, const advfs_jrnl_t *j, uint32_t to_lsn, bool dry)
 int
 main(int argc, char *argv[])
 {
-	enum { SCAN, DUMP, VERIFY, REPLAY } what;
+	enum cmd what;
 	char *paths[ADVFS_MAX_VDI];
 	bool dry = false;
 	uint32_t to_lsn = 0;
@@ -321,19 +325,19 @@ main(int argc, char *argv[])
 	paths[0] = argv[i++];
 	cmd = argv[i++];
 	if (strcmp(cmd, "scan") == 0)
-		what = SCAN;
+		what = CMD_SCAN;
 	else if (strcmp(cmd, "dump") == 0)
-		what = DUMP;
+		what = CMD_DUMP;
 	else if (strcmp(cmd, "verify") == 0)
-		what = VERIFY;
+		what = CMD_VERIFY;
 	else if (strcmp(cmd, "replay") == 0)
-		what = REPLAY;
+		what = CMD_REPLAY;
 	else
 		return usage();
 	for (; i < argc; i++) {
-		if (what == REPLAY && strcmp(argv[i], "--dry-run") == 0)
+		if (what == CMD_REPLAY && strcmp(argv[i], "--dry-run") == 0)
 			dry = true;
-		else if (what != REPLAY || strcmp(argv[i], "--to-lsn") != 0 ||
+		else if (what != CMD_REPLAY || strcmp(argv[i], "--to-lsn") != 0 ||
 		    i + 1 >= argc || !advfs_parse_u32(argv[++i], &to_lsn) ||
 		    to_lsn == 0)
 			return usage();
@@ -342,13 +346,25 @@ main(int argc, char *argv[])
 	if (!advfs_io_posix_std())
 		return 1;
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	if (advfs_dom_open(&dom, paths, npaths, what == REPLAY && !dry ?
-	    ADVFS_DOM_RW : 0) != ADVFS_E_OK)
+	rc = advfs_dom_open(&dom, paths, npaths, what == CMD_REPLAY && !dry ?
+	    ADVFS_DOM_RW : ADVFS_DOM_TRU64);
+	if (rc == ADVFS_E_LEGACY_IMAGE)
+		fprintf(stderr, "advfs-replay: \"replay --dry-run\" shows "
+		    "what is only in its log\n");
+	if (rc != ADVFS_E_OK)
 		return 1;
 	if (dom.in_use)
 		printf("The volume is in use: what is reported can be "
 		    "wrong.\n");
-	rc = advfs_jrnl_load(&dom, &j, what == DUMP);
+	if (dom.tru64) {
+		if (to_lsn != 0)
+			fprintf(stderr, "advfs-replay: --to-lsn is not for "
+			    "volumes made by Tru64 UNIX\n");
+		rc = to_lsn != 0 ? 2 : t64_log(&dom, what);
+		advfs_dom_close(&dom);
+		return rc;
+	}
+	rc = advfs_jrnl_load(&dom, &j, what == CMD_DUMP);
 	if (rc == ADVFS_E_IO) {
 		rc = read_errors(&dom);
 	} else if (rc == ADVFS_E_NOMEM) {
@@ -358,14 +374,14 @@ main(int argc, char *argv[])
 		fprintf(stderr, "advfs-replay: %s: there is no usable "
 		    "journal\n", paths[0]);
 		rc = 1;
-	} else if (what == SCAN) {
+	} else if (what == CMD_SCAN) {
 		rc = cmd_scan(&dom, &j);
-	} else if (what == DUMP) {
+	} else if (what == CMD_DUMP) {
 		advfs_jrnl_print(&j, stdout);
 		printf("dump: %u records in %u transactions\n", j.nrec,
 		    j.ntxn);
 		rc = no_records(&j);
-	} else if (what == VERIFY) {
+	} else if (what == CMD_VERIFY) {
 		rc = cmd_verify(&dom, &j);
 	} else {
 		rc = cmd_replay(&dom, &j, to_lsn, dry);

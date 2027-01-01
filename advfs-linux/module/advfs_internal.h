@@ -746,6 +746,12 @@ advfs_kern_extent_lookup(const struct advfs_xt_map *map, advfs_fob_t fob)
 /* advfs_inode_info                                                   */
 /* ------------------------------------------------------------------ */
 
+/* A mcell of a file: its volume and its place in that volume's BMT */
+struct advfs_cell_ref {
+	uint32_t		vd;
+	advfs_mcell_id_t	id;
+};
+
 struct advfs_inode_info {
 	advfs_tag_t          tag;
 	advfs_mcell_id_t     primary_mcid;
@@ -755,6 +761,9 @@ struct advfs_inode_info {
 	 * fits the primary mcell. Protected by xt_lock. */
 	uint16_t             xtra_vd;
 	advfs_mcell_id_t     xtra_mcid;
+	/* First mcell of a chain that belongs to the file, but not to its map,
+	 * as the primary mcell on disk has it. Protected by xt_lock. */
+	struct advfs_cell_ref unused;
 
 	/* Protected by xt_lock for writers, RCU for readers (writeback). */
 	struct mutex         xt_lock;
@@ -784,6 +793,9 @@ struct advfs_inode_info {
 	struct advfs_unwritten uw;
 	/* Changes of the size to less. Protected by xt_lock. */
 	unsigned int         size_cuts;
+	/* The inode could not be stored last time. It is clean nevertheless.
+	 * Changes under xt_lock. */
+	bool                 unsaved;
 
 	uint32_t             bsd_flags;	/* advfs_st_flags */
 
@@ -819,12 +831,6 @@ static inline struct advfs_xt_map *advfs_xt_locked(struct advfs_inode_info *ii)
 	return rcu_dereference_protected(ii->xt,
 	    lockdep_is_held(&ii->xt_lock));
 }
-
-/* A mcell of a file: its volume and its place in that volume's BMT */
-struct advfs_cell_ref {
-	uint32_t		vd;
-	advfs_mcell_id_t	id;
-};
 
 static inline bool advfs_cell_set(const struct advfs_cell_ref *c)
 {
@@ -896,6 +902,7 @@ int advfs_log_read_raw(struct advfs_sb_info *sbi, uint32_t pg_idx,
     advfs_log_pg_t *pg_out);
 int advfs_log_read_page(struct advfs_sb_info *sbi, uint32_t pg_idx,
     advfs_log_pg_t *pg_out);
+void advfs_log_unreadable(const struct advfs_sb_info *sbi, uint32_t pg_idx);
 void advfs_log_make_pg_safe(advfs_log_pg_t *pg);
 void advfs_log_restore_pg(advfs_log_pg_t *pg);
 
@@ -918,6 +925,7 @@ void advfs_evict_inode(struct inode *inode);
 int advfs_write_inode(struct inode *inode, struct writeback_control *wbc);
 int advfs_store_inode(struct inode *inode);
 int advfs_store_inode_free(struct inode *inode, struct list_head *freed);
+int advfs_sync_inode(struct inode *inode);
 int advfs_log_attr(struct inode *inode, struct advfs_ftx_handle *parent);
 void advfs_stat_times(advfs_fs_stat_t *fst, struct timespec64 atime,
     struct timespec64 mtime, struct timespec64 ctime);
@@ -1087,14 +1095,15 @@ struct advfs_run {
 
 /*
  * What the transaction for an extent map can take along: runs that the map
- * is new to, runs that it has lost, and mcells that it does not need any more.
- * With the two mcells of the map that is at most 14 pages and 27 records.
+ * is new to, runs that it has lost, mcells that it does not need any more, and
+ * new ones. advfs_inode_commit() checks that it fits.
  */
 #define ADVFS_SET_RUNS		8
 #define ADVFS_SET_PAGES		4
 #define ADVFS_CLEAR_RUNS	14
 #define ADVFS_CLEAR_PAGES	5
 #define ADVFS_CLEAR_CELLS	3
+#define ADVFS_NEW_CELLS		2
 
 /* Runs, each on one page of the SBM, that are to go into one transaction */
 struct advfs_bits {
@@ -1235,6 +1244,9 @@ DECLARE_IOMAP_ITER_NEXT(advfs_iomap_next);
 #else
 extern const struct iomap_ops advfs_iomap_ops;
 #define ADVFS_IOMAP	(&advfs_iomap_ops)
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+extern const struct iomap_write_ops advfs_write_ops;
 #endif
 int advfs_writepages(struct address_space *mapping,
     struct writeback_control *wbc);

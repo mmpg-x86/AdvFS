@@ -60,12 +60,20 @@ posix_write(void *ctx, uint64_t off, const void *buf, size_t len)
 	return ADVFS_E_OK;
 }
 
+/*
+ * After a failed fsync(2) the system can keep the new pages in memory as if they
+ * were on the disk.  The next program would read them, find nothing to do, and
+ * its fsync(2) would succeed.  So forget them: then it finds what the disk has.
+ */
 static int
 posix_flush(void *ctx)
 {
 	int fd = *(const int *)ctx;
 
-	return (fsync(fd) == 0) ? ADVFS_E_OK : ADVFS_E_IO;
+	if (fsync(fd) == 0)
+		return ADVFS_E_OK;
+	(void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+	return ADVFS_E_IO;
 }
 
 void

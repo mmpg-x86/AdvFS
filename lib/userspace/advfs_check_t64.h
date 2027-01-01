@@ -26,6 +26,8 @@ enum t64_sev { ERR, LEAK };
 #define C_SEEN		0x04U	/* a chain has it */
 #define C_FREE		0x08U	/* it is in the list of its page */
 #define C_LOST		0x10U	/* its page cannot be read */
+#define C_DEL		0x20U	/* the first one of a file in a list of deleted
+				 * files */
 
 struct t64_cellst {
 	uint32_t	 set, set_seq, num, seq;
@@ -52,6 +54,7 @@ struct t64_ck {
 	const char	*kind[MAX_KINDS];
 	uint32_t	 kindcnt[MAX_KINDS];
 	uint32_t	 nkinds;
+	uint32_t	 nleft_out;	/* indexes that metadump left out */
 };
 
 void advfs_t64_problem(struct t64_ck *ck, enum t64_sev sev, const char *fmt,

@@ -79,7 +79,7 @@ locally only. See the [validation guide](../50_validation/tru64_images.md).
 | Version 1 | HP's header only says field test. It is read like version 2 |
 | Index files, property lists, striped files | Built after HP's source only. The public volumes have none. `fixfdmn` checks the first two |
 | A log that needs recovery | Generated after HP's source |
-| How ACLs map between Linux and Tru64 | Open |
+| How ACLs map between Linux and Tru64 | How Tru64 stores an ACL is not known. [Not supported](#acls-and-other-namespaces) for now |
 | Whether a real Tru64 mounts what the project writes | Nobody in the project has a Tru64 system or licence |
 | Aged volumes from real use | None is available |
 
@@ -96,6 +96,27 @@ images until the metadata-only copy works for Tru64 volumes. That copy,
 | Attribute, name and value together | Up to 1,548 bytes |
 | Unwritten space | None, see [the options](unwritten_space.md). Seven xfstests ask for it: generic/009, 092, 094, 677, 679, 796 and 797 |
 | Large attribute values | generic/020 and generic/486 ask for 64 KiB. The [xfstests patch](../../tests/xfstests-advfs.patch) tells them the largest value of AdvFS |
+
+## ACLs and other namespaces
+
+**Decided (2026-12-31):** ACLs that are set on Linux are not supported on this
+layout for now. Tru64 would keep them under names that it does not know, but
+would not enforce them. The group bits of the mode hold the mask of an ACL
+then, so a group could get more rights on Tru64 than on Linux.
+
+`trusted.*` and `security.*` are treated the same way until there is another
+decision. Setting an ACL or a name of these two namespaces gets `EOPNOTSUPP`
+("Operation not supported"). Only `user.*` is supported, see
+[how](tru64_write_steps.md#extended-attributes).
+
+Tru64's own ACLs are in the `DEC_ACL...` properties. How they are stored is not
+in the public source. So a file with one keeps its mode (`chmod` is refused),
+and a directory with one gets no new files.
+
+Rejected for now was to store them as properties with the names
+`system.posix_acl_...`, `trusted....` and `security....`, so that standard
+tools and the ACL tests of xfstests work. These names would have to be kept out
+of `user.*`, where a property `security.x` is `user.security.x` today.
 
 ## The project's own version 4 against Tru64 version 4
 
@@ -148,10 +169,10 @@ the writer is [`lib/advfs/advfs_t64_log.c`](../../lib/advfs/advfs_t64_log.c).
 | 3 | A log writer in Tru64's format, with a power cut simulator | On main |
 | 4 | Writable mount behind an option (`tru64_write`): overwrite data in place, times, owner, mode | On main (PR 64 and 73) |
 | 5 | Space: bitmap, extents, growing metadata table. New data, truncate, holes. Quota usage is kept here | On main (PR 73) |
-| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | On main in part (PR 78): create and links. Delete and rename are not built |
+| 6 | Names: create, delete, rename, links, folders without an index. Giving a fragment back | On main, without folders that have an index |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
-| 8 | Writing property lists, making fragments, quota limits | Not started |
+| 8 | Writing property lists, making fragments, quota limits | Writing property lists is done, for `user.*`. The rest is not started |
 | 9 | Several volumes, striped files | Not started |
 | 11 | Version 3: 1 KiB units, no RBMT, other extent records | Not started |
 
@@ -165,9 +186,9 @@ truncate, the usage in the quota files, a growing BMT, extents over many
 mcells, and the free space in `statfs`. See
 [tru64_write_steps.md](tru64_write_steps.md).
 
-The part of piece 6 that is on main since PR 78 adds new files, directories,
-hard links, symbolic links and device nodes, and a growing tag directory.
-Removing and renaming files and giving fragments back are still missing.
+Piece 6 adds new files, directories, hard links, symbolic links and device
+nodes, and a growing tag directory (PR 78), and removing files, renaming them
+and giving fragments back.
 
 During replay writeback, `t64_vol_write_pinned()` takes a reference under
 the XArray lock before testing the pin. The simulator checks that a failed
@@ -179,8 +200,7 @@ write keeps the pin and that a successful retry allows reclamation.
 
 - Domains with clone filesets, several volumes or striped files, and version 3,
   are explicitly read-only, with a message, until their piece exists.
-- A file with a fragment must not grow before piece 6. With the code on main
-  its size cannot change at all.
+- A file with a fragment gets a block for it before it grows.
 - Only drives with a logical sector of 512 bytes are written. A physical sector
   of 4 KiB is fine.
 - The log is proven against HP's recovery code in user space.
@@ -231,6 +251,17 @@ volumes only.
 | New mcells | `BSR_ATTR`, `BSR_XTNTS` and the stat data fill the first one. `BSR_INHERIT` (16) or the target of a symbolic link (`BMTR_FS_DATA`, 254) is in a second one |
 | Index of a directory | A directory has one if it has the record `BMTR_DIR_INDEX` (249). Tru64 gives a directory of more than one page an index, but can also use one without |
 
+### What the module relies on when it deletes files and gives fragments back
+
+It was built after HP's source.
+
+| Structure | What the module relies on |
+|---|---|
+| Deferred delete list | Doubly linked. The head is in the record `BSR_DEF_DEL_MCELL_LIST` (14) of the first mcell of the BMT, the links are in `BSR_XTNTS` of each file. 0 is the end |
+| Header of a group of the frag file | A group is 16 pages: 128 slots of 1 KB, and the first one is the header. It has its own page number, the size of its fragments, the number of free ones and the version, which must be 1. A group with `lastFreeFrag` 1 is damaged and left alone |
+| `freeList` of a group | 128 numbers of 2 bytes at offset 48. Number 0 is the first free slot, and the number of a free slot is the next one. `freeFrags` says how many there are |
+| Lists of groups | In the record `BSR_BFS_ATTR` of the fileset, at offset 152: 8 pairs of the first and the last page, one pair for each size in KB. `0xffffffff` is none. Each header has the next group of its list. A group gets to the end of its list when its first fragment becomes free. Pair 0 is HP's list of free groups, which the module does not change |
+
 ## The tools plan
 
 **Proposal.**
@@ -243,7 +274,7 @@ volumes only.
 | 4 | `advfsdb metadump` for Tru64 volumes: names scrambled by default, no file contents | On main |
 | 5 | `mkfs_advfs` for the Tru64 layout: version 4, one volume, a log of at least 512 pages, one fileset with the flag "no fragments" (0x0002) | On main, with `-T` |
 | 6 | `fsck_advfs -n` for the Tru64 layout | On main |
-| 7 | `fsck_advfs -p` and `-y` | Not started |
+| 7 | `fsck_advfs -p` and `-y`, in [steps of their own](tru64_repair_plan.md) | Step 1 (write the log) in review, the other steps not started |
 | 8 | Fuzzing against HP's tool | Not started |
 | 9 | Retire the project's own version 4 | Not started |
 

@@ -1579,6 +1579,15 @@ static const advfs_src_ops_t own_ops = {
 	.gaps		= own_gaps,
 };
 
+void
+advfs_src_own(advfs_src_t *src, advfs_dom_t *dom)
+{
+	memset(src, 0, sizeof(*src));
+	src->op = &own_ops;
+	src->dom = dom;
+	src->td_pages = dom->td_pages;
+}
+
 uint32_t
 advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log)
 {
@@ -1614,11 +1623,7 @@ advfs_src_init(advfs_src_t *src, advfs_dom_t *dom, FILE *log)
 		    "last changes can be missing.\n", j.njunk, j.npages);
 	}
 	advfs_jrnl_free(&j);
-
-	memset(src, 0, sizeof(*src));
-	src->op = &own_ops;
-	src->dom = dom;
-	src->td_pages = dom->td_pages;
+	advfs_src_own(src, dom);
 	return nbad;
 }
 

@@ -59,11 +59,14 @@ tests/unit/test_units
 
 # Local-only AI reviews, sashiko reports and agent history (never published)
 _localreviews/
+tests/fuzz/damage
 tests/fuzz/fuzz_fsck
 tests/integration/test_full_pipeline
 tests/tru64-image/fsck_san
+tests/tru64-image/fsck_trace
 tests/tru64-image/migrate_san
 tests/tru64-image/advfsdb_san
+tests/tru64-image/replay_san
 tests/tru64-image/mkfs_san
 tests/tru64-image/images/
 __pycache__/

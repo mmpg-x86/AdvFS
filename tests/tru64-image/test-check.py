@@ -72,6 +72,18 @@ class Test:
                 yield [first]
 
 
+def no_superblock(t, vols):
+    """All of the superblock is destroyed, on any of several volumes"""
+    for i, v in enumerate(vols):
+        with open(v, 'rb') as f, open(t.img, 'wb') as g:
+            data = bytearray(f.read())
+            data[8192:16384] = bytes(8192)
+            g.write(data)
+        rc, log = t.run(*vols[:i], t.img, *vols[i + 1:])
+        if rc != 4 or 'Volume %d: the superblock' % (i + 1) not in log:
+            fail(v, 'without a superblock: exit status', rc, log)
+
+
 def healthy(t):
     n = 0
     for vols in t.vols():
@@ -92,6 +104,7 @@ def healthy(t):
             rc, log = t.run(*vols, vols[0])
             if rc != 8 or 'are both volume' not in log:
                 fail(case, 'with a volume twice: exit status', rc, log)
+            no_superblock(t, vols)
     if n == 0:
         fail('no images in', t.images)
 
@@ -203,9 +216,10 @@ def damaged(t):
                          (version, what), rc, log)
 
 
-def deleted_file(d, s, part):
+def deleted_file(d, s, part, tag_free=True):
     """What is left when Tru64 stops while it frees blocks: with part those that
-    the file has lost, else those of all of it"""
+    the file has lost, else those of all of it.  Its tag is not in use then, but
+    counts as such until the last user of the file is gone, tag_free."""
     v4 = d.version >= 4
     n = s.file('/gone', 5 * PG)
     vol = n.bf.vol
@@ -226,11 +240,14 @@ def deleted_file(d, s, part):
         n.bf.sync()
         s.free_mcells = lambda bf: None
         vol.mark = lambda blk, cnt, val=1: val and mark(blk, cnt, val)
+        if not tag_free:
+            s.tagdir.remove = s.tagdir.release
         s.unlink('/gone')
         vol.mark = mark
         struct.pack_into('<I', vol.mm, n.bf.attr_off, 2)
     heads = Mcell(vol, mcid(0 if v4 else 1, 0))
     struct.pack_into('<I', vol.mm, heads.find(R_DEL_LIST)[0], cell.mc)
+    return n.tag[0]
 
 
 def special(t):
@@ -254,15 +271,44 @@ def special(t):
         d.finish()
         look('no filesets', d)
 
-        for part in (False, True):
+        for part, tag_free in (False, True), (False, False), (True, True):
             for clone in (False, True):
-                d, s = domain('del%d%d' % (part, clone), version)
-                deleted_file(d, s, part)
+                d, s = domain('del%d%d%d' % (part, tag_free, clone), version)
+                deleted_file(d, s, part, tag_free)
                 if clone:
                     s.make_clone('copy')
                 d.finish(state=VD_MOUNTED)
-                look('delete list, part %s, clone %s' % (part, clone), d,
+                look('delete list, part %s, tag free %s, clone %s' %
+                     (part, tag_free, clone), d,
                      '^.LEAK. .*: 1 deleted files')
+
+        # Until the file is gone its tag must not be given to another one:
+        # neither the page nor a free tag leads to it
+        for first in (True, False):
+            d, s = domain('tagfree%d' % first, version)
+            tag = deleted_file(d, s, False, False)
+            d.finish(state=VD_MOUNTED)
+            m, off = s.dirbf.pg(0)
+            slot, = struct.unpack_from('<H', m, off + 8)
+            struct.pack_into('<H' if first else '<I', m,
+                             off + (8 if first else 12 + 8 * slot), tag + 1)
+            rc, log = t.run(d.vols[0].path)
+            if rc != 4 or not re.search('^.ERR. .* free tags of page 0 goes to '
+                                        'place %d, which is not free' % tag,
+                                        log, re.M):
+                fail('version %d, tag of a deleted file in the list of free '
+                     'ones: exit status' % version, rc, log)
+
+        # It counts as in use without a file in the list
+        d, s = domain('tagcount', version)
+        tag = s.file('/gone', PG).tag
+        s.tagdir.release(tag)
+        d.finish(state=VD_MOUNTED)
+        rc, log = t.run(d.vols[0].path)
+        if rc != 4 or not re.search('^.ERR. .* tags in use and 0 used up, but '
+                                    'says', log, re.M):
+            fail('version %d, wrong count of tags: exit status' % version, rc,
+                 log)
 
         d, one, two = domain('delset', version, 2)
         d.finish(state=VD_MOUNTED)

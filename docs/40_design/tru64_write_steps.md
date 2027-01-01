@@ -5,8 +5,8 @@ This is about the Linux kernel module and volumes in the Tru64 layout, version
 volumes are still refused.
 
 **State:** all of this is on main. Using and freeing space is on main since
-PR 73, new files and names since PR 78. Removing and renaming files is not
-built.
+PR 73, new files and names since PR 78. Deleting files, renaming and fragments
+came after that.
 
 The layout facts that the code relies on are in
 [tru64_layout.md](tru64_layout.md#what-the-module-relies-on-when-it-uses-and-frees-space)
@@ -19,9 +19,13 @@ The test numbers are in
 | Code | What it does |
 |---|---|
 | `advfs_tru64_space.c` | Bitmap, mcells, extents, a larger BMT and tag directory, quota, truncate, chown |
-| `advfs_tru64_name.c` | New files, directories and names |
+| `advfs_tru64_name.c` | New files, directories and names, renaming |
 | `advfs_tru64_write.c` | Writes, the size, mmap, fsync, mount and unmount |
 | `advfs_tru64_jnl.c` | Transactions, the log, when freed blocks are given back |
+| `advfs_unwritten.c` | Blocks whose data could not be written, also used for our own layout |
+| `advfs_tru64_attr.c` | Property lists, as extended attributes |
+| `advfs_tru64_del.c` | Deleting files |
+| `advfs_tru64_frag.c` | Giving back fragments |
 
 ## Rules for all changes
 
@@ -51,13 +55,15 @@ block takes these steps.
 | 5 | One transaction: bits in the bitmap, the extent, the use in the quota files | The old size. The file can have blocks behind its end |
 | 6 | The data goes to the page cache | As after step 5 |
 | 7 | Writeback writes the data | As after step 5 |
-| 8 | The size is stored: see below | The new size with the new data |
+| 8 | The size is stored: see below | The new size with the new data. If a write of the data failed, see below |
 
 Notes:
 
 - Step 4 clears the blocks that begin before the end of the file, or before the
-  position of the write. The others are behind the end. The size on the volume
-  does not move over them before the data are there.
+  position of the write, or before the size that is on the volume. That one can
+  still be larger: a file that got shorter by only a hole gets no transaction
+  for that, so its new size comes with the inode. The others are behind the end.
+  The size on the volume does not move over them before the data are there.
 - There are no unwritten extents in this layout. So clearing is the only way.
 - If there is no free block, the log is synced first. That gives back what was
   freed a moment ago. Then the module tries once more.
@@ -70,15 +76,33 @@ Notes:
 ### Storing the size
 
 The size on the volume is never more than `safe_size`: up to there the blocks
-have what was written to them, or zeros.
+have what was written to them, or zeros. In front of `safe_size`, a failed
+write of a block leaves the size as it is.
 
-1. The module writes the range from `safe_size` to the size, and waits for it.
-2. If any data write of the file has failed since the inode was read, the size
-   is not stored. The call gets the error.
-3. Then a transaction writes the size with the other stat data.
+A write of new data behind `safe_size` can fail. Its page is clean then, and
+nobody writes it again. So the module notes the block before the page leaves
+writeback (`struct advfs_unwritten`). It does the same if writeback finds no
+place for a page.
 
-`map_lock` is dropped during step 1. If the file was cut off in that time, the
-loop starts again.
+| Step | What happens | A crash after it leaves |
+|---|---|---|
+| 1 | The range from `safe_size` to the size is written, and waited for | The old size |
+| 2 | Noted blocks are cleared on the device | The old size |
+| 3 | `safe_size` becomes the size, or the start of the first block that is still noted | The old size |
+| 4 | A transaction stores the size, at most `safe_size`, with the other stat data | Before the record is durable: the old size. After that: the new size. Blocks that were cleared are zeros |
+
+If a block cannot be cleared in step 2, the size on the volume stays in front of
+it. The rest of the inode is stored nevertheless, and the call gets `EIO`. The
+next one who stores the inode tries to clear it again. A later write of the
+block that gets to the disk ends this too.
+
+While a block is noted, a read that does not find it in the page cache gives
+zeros. A block that also has good data, in front of `safe_size`, is read as it
+is. A write to a noted block clears what it does not cover. Good data further
+up in the file stays. Who wrote the lost data gets the error from `fsync`.
+
+`map_lock` is dropped during steps 1 and 2. If the file was cut off in that
+time, the loop starts again.
 
 A quota file is different. It gets its size and its blocks in the same
 transaction, after all of them were cleared.
@@ -107,7 +131,8 @@ Each transaction of step 3:
 - ends the extent record there, or frees the mcell of a record that is empty,
 - takes the blocks off the quota of the owners,
 - stores the new size. If not all data up to there are written yet, it stores
-  the smaller `safe_size`, see [above](#storing-the-size).
+  the smaller `safe_size`, see [above](#storing-the-size). A cut also forgets
+  the noted blocks behind the new end.
 
 The first of them already stores that size. A crash between them leaves it, and
 some blocks behind the end, which Tru64 allows. The next truncate frees
@@ -116,10 +141,70 @@ them, also one that does not change the size.
 The freed blocks can be used again once the record is durable. A crash before
 that leaves them in the old file, so no other file can have them yet.
 
+## Reserved space and holes
+
+`fallocate()` reserves space, makes a range read as zeros, or takes blocks out
+of a file. The code is `t64_fallocate()` in `advfs_tru64_write.c`, with
+`t64_fill()` and `t64_punch()` in `advfs_tru64_space.c`.
+
+| Mode | What it does |
+|---|---|
+| Plain | The holes in the range get blocks. The file grows if the range ends behind it |
+| `KEEP_SIZE` | The same. The size stays |
+| `ZERO_RANGE` | The range reads as zeros and has blocks. With or without `KEEP_SIZE` |
+| `PUNCH_HOLE` | The range reads as zeros, and its whole pages of 8 KiB lose their blocks |
+| Collapse, insert and all others | Refused with `EOPNOTSUPP` |
+
+A file that cannot change its size, such as a striped one, gets `EOPNOTSUPP`
+too.
+
+Tru64 has no mark for space without data. So zeros are written for all that is
+reserved, also behind the end of the file. Tru64 does not clear those blocks
+when the file grows.
+
+| Step | What happens | A crash after it leaves |
+|---|---|---|
+| 1 | If the range reaches the page of a [fragment](#the-end-of-a-file-that-is-a-fragment) or goes behind it, the file gets a page of its own for it | The old contents |
+| 2 | `ZERO_RANGE` and `PUNCH_HOLE`: parts of pages are cleared in the page cache. Whole pages are cleared on the device, or freed for `PUNCH_HOLE` | A part of the range as zeros or as a hole |
+| 3 | If the file grows: what is behind the old end is cleared | The old size |
+| 4 | Not for `PUNCH_HOLE`: blocks are taken for the holes and behind the end, cleared on the device, and put into the file in transactions | The old size. The file can have a part of the blocks, also behind its end |
+| 5 | The new size, if the file grows. It reaches the volume as [above](#storing-the-size) | The old size or the new one |
+
+Before `ZERO_RANGE` and `PUNCH_HOLE` drop the cached pages of the range in step
+2, all dirty pages of the range are written out. New blocks behind the end of
+the file on disk have old contents until writeback. If their pages were dropped
+first, a failure or a crash could show those contents.
+
+If reserving space fails while the file grows, only the blocks that this call
+added behind the end are freed again. What was reserved earlier with
+`KEEP_SIZE` stays.
+
+### Freeing pages in the middle of a file
+
+One transaction changes the extent record that has the pages, and no more pages
+of the bitmap than a transaction has room for. If the hole reaches the end of
+that record and another record follows, it changes the next record too. Tru64
+has no record that ends with a hole: HP's code (`imm_remove_page_map`) calls
+that impossible. The hole belongs to what comes after it. So the record ends
+where the hole begins, and the next record starts with the hole, merged with a
+hole that it already began with. If nothing is left of a record, it leaves the
+chain and its mcell is free. Only the first record of a file, in its primary
+mcell, can be without extents.
+
+A record can get up to two entries more by that, and the next record one. If a
+record has too many entries then, a part of them moves to a new record, which
+needs a new mcell. This can be the next record too. A hole at the place of the
+split goes to the new record. An mcell is only asked for if it is needed, as the
+volume can be full.
+
+If the pages reach to the last block of the file, the blocks are cut off from
+the first of these pages on instead. Tru64 has no record that ends with a hole
+behind the last block.
+
 ## New files and names
 
 The module can make files, directories, hard links, symbolic links, device
-nodes, pipes and sockets. It cannot remove or rename them.
+nodes, pipes and sockets.
 
 ### A new file
 
@@ -173,12 +258,16 @@ can have 65,533 links.
 | Directory | New files | Hard links into it |
 |---|---|---|
 | With an index file | Refused | Refused |
-| With a property list | Refused | Allowed |
+| With a property of the system (`DEC_...`) | Refused | Allowed |
 | Striped, not logged, or one of its blocks counts as free | Refused | Refused |
+| `.tags` | Refused | Refused |
 
-The call gets `EOPNOTSUPP`. A name added to a directory with an index would
-have to go into the index too, which the module cannot write yet. A property
-list can hold an ACL that new files get, which the module does not apply.
+The call gets `EOPNOTSUPP`, or `EACCES` for `.tags`, as on Tru64. There a name
+in `.tags` is the number of a file. The attributes of the fileset have the number
+of `.tags`, so it cannot be removed either. A name added to a directory with an
+index would have to go into the index too, which the module cannot write yet. A
+[property of the system](#extended-attributes) can be an ACL that new files get,
+which the module does not apply.
 
 A large directory that the module made has no index. A lookup reads its pages
 one after the other.
@@ -237,13 +326,248 @@ A crash leaves either the old owner with the old usage, or the new owner with
 the new usage. The blocks that count are those of the file and its fragment. The
 quota files are not counted.
 
+## Deleting a file
+
+The code is in
+`advfs_tru64_del.c`. It covers `unlink`, `rmdir` and a file that a rename
+replaces.
+
+Removing a name that is not the last one is one transaction: the name, the
+times of the directory, and the link count and change time of the file.
+
+For the last name, the same transaction also
+
+- sets the state in `BSR_ATTR` to "deleting",
+- marks the tag as not in use,
+- puts the first mcell of the file on the deferred delete list of the volume.
+
+The file keeps its blocks, its mcells and its fragment, because it can still be
+open. When nobody uses it any more, the module frees them. After a crash, the
+next writable mount does this for the files on the list.
+
+| Step | What happens | A crash after it leaves |
+|---|---|---|
+| 1 | One transaction: the name goes, and the file is on the list | Before the record is durable: the old file with its name. After that: no name. The file is on the list with all that it has |
+| 2 | If the file has a fragment, one transaction gives it back | On the list, without the fragment |
+| 3 | Transactions free the blocks, from the last extent record on, and take them off the quota | On the list, with fewer blocks |
+| 4 | Transactions free the mcells after the first one, up to 10 at a time | On the list, with fewer mcells |
+| 5 | The last of these also takes the file off the list, frees the first mcell, makes the tag free with the next sequence number and counts one file less in the quota | Before the record is durable: as after step 4. After that: the file is gone |
+
+A tag that was used too often is not used again.
+
+If freeing fails, there is a message and the file stays on the list. The next
+writable mount frees what it can. A file on the list that the module cannot
+free (its state is not "deleting", or it is one of the refused kinds) stays
+there, with a warning. Tru64 puts other things on this list too, such as blocks
+that were cut off from a file.
+
+A directory must be empty. The removal of the last name is refused with
+`EOPNOTSUPP` for a directory with an index, for a striped file, for a file
+whose first mcell is not on volume 1 and for a quota file (`t64_can_delete()`).
+A file with a block that belongs to a reserved file gets `EUCLEAN`.
+A file with blocks that are free in the bitmap gets `EUCLEAN`. A name in a
+directory that the module cannot change (with an index, striped or not logged)
+cannot be removed either.
+
+## Renaming
+
+The code is
+`t64_rename()` in `advfs_tru64_name.c`.
+
+All of a rename is in one transaction, also when the target is replaced. So a
+crash leaves all old names or all new names. The only thing before it: if the
+new directory has no room for the name, it gets one more page, in a transaction
+of its own. A crash then leaves the old names and a longer directory.
+
+| Case | What the transaction changes |
+|---|---|
+| Plain rename | The name in the new directory, the old name, the times of the directories, and the change time and `dir_tag` of the file |
+| Target exists | The entry of the target gets the tag of the moved file. The target loses a link. Without a link it goes on the deferred delete list, as [above](#deleting-a-file) |
+| `RENAME_NOREPLACE` | As a plain rename. A target that exists is refused before |
+| `RENAME_EXCHANGE` | The two entries get the tag of each other, and both files get a new `dir_tag` |
+| A directory gets another parent | Also its entry `..`, and the link counts of the old and the new parent |
+
+A directory can only replace an empty directory.
+
+Refused:
+
+| Call | Error |
+|---|---|
+| Other flags, such as `RENAME_WHITEOUT` | `EINVAL` |
+| From one fileset into another | `EXDEV` |
+| One of the two directories has an index, is striped or is not logged. The same for a directory that gets another parent | `EOPNOTSUPP` |
+| The target would lose its last name and [cannot be deleted](#deleting-a-file) | `EOPNOTSUPP`, or `EUCLEAN` |
+
+## The end of a file that is a fragment
+
+The code is in
+`advfs_tru64_frag.c`.
+
+The last page of a small file can be a fragment of 1 to 7 KB in the frag file.
+The module makes no new fragments. Before the page of a fragment changes, or
+the file gets longer, the page moves to a page of its own. This is for a write
+that reaches it or goes behind it, a write fault of mmap in it, and a truncate
+that makes the file longer or ends inside the fragment.
+
+| Step | What happens | A crash after it leaves |
+|---|---|---|
+| 1 | A free page is taken. What is in the fragment, and zeros, are written to it | The old file |
+| 2 | One transaction: bitmap, extent and quota for the page, and the fragment is given back | Before the record is durable: the old file with its fragment. After that: the file with the page |
+
+A truncate inside the fragment needs a free page too. So it can fail with
+`ENOSPC` on a full volume.
+
+A truncate to the start of that page or in front of it, and deleting the file,
+give the fragment back in one transaction without a new page.
+
+If the list of free fragments in a group is not right, the module takes nothing
+back into it. A file with a fragment there cannot change its last page or get
+longer. If it is deleted, it stays on the delete list with its blocks. Tru64
+goes on in that case and leaves the fragment lost.
+
+So the data in the frag file are never written. Only the headers of its groups
+change, through the log. This matters because a header is in one 8 KB page with
+data of other files. A free fragment keeps what it had.
+
+HP gives a completely free group back to the list of free groups, if its
+tunable `AdvfsFragGroupDealloc` is set and the group is not the only one in its
+list
+([`bs_frag_dealloc()`](../../advfs-bsd/legacy-msfs/dist/bs/bs_bitfile_sets.c)).
+The module does not do that. Both are valid.
+
+A crash in the middle of deleting a file can leave the file on the deferred
+delete list with its fragment. The next writable mount of the module gives it
+back. By HP's source, Tru64 does so too when it finishes the delete
+(`ddl_complete_delete()` in
+[`bs_delete.c`](../../advfs-bsd/legacy-msfs/dist/bs/bs_delete.c)). If that
+function fails, Tru64 frees only the blocks and mcells, and the fragment stays
+in use without a file. This has not been run with Tru64's code.
+
+## Shutting down
+
+A shut down volume is left as after a power failure. This happens in two cases:
+
+- the ioctl `ADVFS_IOC_GOINGDOWN`, on a file or directory of the volume. It
+  needs `CAP_SYS_ADMIN`,
+- the block layer says that a device went away.
+
+| Mode of the ioctl | What happens first |
+|---|---|
+| `ADVFS_GOING_DEFAULT` | The first volume is frozen, and thawed after the shutdown |
+| `ADVFS_GOING_LOGFLUSH` | The file data are written, and the log is synced |
+| `ADVFS_GOING_NOLOGFLUSH` | Nothing |
+
+After that nothing is written. Reads and changes get `EIO`, and dirty pages are
+dropped. A record of the log that has begun is finished. This lasts until the
+next mount, which replays the log.
+
+## Direct I/O
+
+Reads and writes with `O_DIRECT` do not go through the page cache, as on the
+project's own volumes. They work for regular files, except quota files, files
+whose data Tru64 logs, and files that count as damaged. `statx()` reports the
+alignment. Reads also work on a read-only mount.
+
+A read-only mount after a crash replays the log only in memory. Files whose end
+is in a fragment then have no direct I/O, as the volume can still have the old
+fragment.
+
+| Case | How it is done |
+|---|---|
+| A write inside the file, to blocks that it has | Direct. It can run together with others |
+| A write that needs new blocks or makes the file longer | Direct. It has the file for itself, and the call waits for it |
+| A write that reaches a fragment or goes behind it | The page of the fragment moves to [a page of its own](#the-end-of-a-file-that-is-a-fragment) first. Then as above |
+| A write to a file with blocks that [could not be written](#storing-the-size) | Through the page cache |
+| A read that ends in front of the last block of 1 KiB, or of a file that ends with a whole block | Direct |
+| Any other read that reaches the last block | Through the page cache |
+
+The reason for the last row: Tru64 can have left anything behind the end of a
+file. A direct read of the whole block would put that into the buffer.
+
+A write also goes through the page cache if the pages that the cache has of the
+range cannot be dropped.
+
+A write with `O_DSYNC` always syncs the inode and the log. Its blocks can be
+new from a write before that is not stored yet.
+
+Truncate and `fallocate` wait for direct writes that are running.
+
+## Extended attributes
+
+The code is in `advfs_tru64_attr.c`. Tru64 keeps a list of properties for a
+file: names with values, in records of its mcells. The property `NAME` is the
+extended attribute `user.NAME`. They are written on version 4 volumes that are
+mounted with `tru64_write`. Setting an ACL, a `trusted.*` or a `security.*`
+attribute gets `EOPNOTSUPP`, see
+[why](tru64_layout.md#acls-and-other-namespaces).
+
+### The records
+
+An entry has a head record, `BSR_PROPLIST_HEAD`. A long entry also has data
+records, `BSR_PROPLIST_DATA`. The body of an entry is the name with its NUL,
+then the value, each padded to 8 bytes.
+
+| Record | After the record header of 4 bytes |
+|---|---|
+| Head | Flags (8 bytes), number of the entry (4), 4 bytes of 0, length of the name with its NUL (4), length of the value (4), then the body or its start |
+| Data | Number of the entry (4 bytes), number of the segment (4), then the next part of the body |
+
+| Entry | Size of the body | Where it goes |
+|---|---|---|
+| Short | Up to 130 bytes | One head record, in any mcell of the file that has room and no part of a long entry. Else in a new mcell |
+| Long (flag "large") | Up to 1,548 bytes | New mcells for itself, behind the first one of the file. The head record holds 236 bytes of the body, each data record 252. Each of these records fills its mcell |
+
+A value that is too long gets `ENOSPC`. A file whose chain of mcells has about
+1,000 of them gets `ENOSPC` too.
+
+### A change
+
+Setting, replacing or removing one attribute is one transaction, with the change
+time of the file. So a crash leaves the old value or the new one.
+
+- A short entry that keeps the length of its record is overwritten in place.
+- Else a new short entry takes the place of a deleted one of the same size, or
+  goes behind the records of an mcell.
+- An old short entry is only marked as deleted, as Tru64 does. If its mcell has
+  nothing but deleted entries, and is not the first one of the file, the mcell
+  is freed.
+- The mcells of an old long entry are freed.
+
+### Names of the system
+
+Names that begin with `DEC_` belong to the system, ACLs among them
+(`DEC_ACL...`). What is in them is not known. They can be read, but setting and
+removing them gets `EPERM`. A file with one keeps its mode: `chmod` gets
+`EOPNOTSUPP`. A directory with one gets
+[no new files](#directories-that-get-no-new-name). Other properties have no such
+effect.
+
+### What `fixfdmn` says about some sizes
+
+`correct_chain_proplist()` of HP's `fixfdmn` counts the record header of 4 bytes
+in the head record as data. So for a long entry whose padded name and padded
+value are together 240, 744 or 1,248 bytes, it thinks that the entry is complete
+one mcell early. It then reports "Missing Head of prop list", and a repair by it
+removes all properties of that file. By HP's source, Tru64 writes these entries
+the same way. So the module does too, and its
+[test](../../tests/vm/tru64-space.sh) leaves these sizes out.
+
+## Swap files
+
+A file on a writable mount can be a swap file, as on the project's own volumes.
+`swapon` syncs it first. It is refused for a file whose end is a fragment, and
+for one with blocks that still have to be cleared. `FIBMAP` works too. On a
+domain of several volumes it gives 0, as it cannot say which volume a block is
+on.
+
 ## Lock order
 
 From the outside in:
 
 1. The inode lock (`i_rwsem`), of the directory for a new name, and for
    truncate and write faults the invalidate lock of the page cache.
-2. `map_lock` of the file.
+2. `map_lock` of the file. For extended attributes `attr_sem` of the file
+   instead.
 3. `map_lock` of a quota file.
 4. The transaction: the `trans` mutex of the log. An alone transaction takes
    the `io` mutex before it.
@@ -281,15 +605,16 @@ When a file is read in:
 | Limit | What it means |
 |---|---|
 | Two ordinary files with the same block | On a damaged volume this is not found without a scan of all files. Only the blocks of reserved files, tag directories, frag files and quota files are checked |
-| A failed data write | After it, and after the page was dropped from memory, a read in the same mount can show what was in the block before |
-| Size after a failed data write | A larger size of that file is not stored any more while its inode is in memory |
+| A failed data write behind `safe_size` | The data of that block is lost. The blocks are noted in memory only. The size on the volume does not move over a block that could not be cleared |
+| A failed overwrite in front of `safe_size` | The block can keep old data of the same file, or a part of the new data |
 | Quota limits | Not enforced. Only the usage is kept |
-| Preallocation | None. No `fallocate`, no direct I/O |
-| Files whose end is in a fragment | Their size cannot change |
+| Collapsing or inserting a range | Refused |
+| Making fragments | Not done. A file that had one has a whole page after the change |
+| Deleting a directory with an index, or a striped file | Refused, see [above](#deleting-a-file) |
 | Striped files, files whose data Tru64 logs | Cannot be written |
 | The RBMT | Cannot grow |
 | Quota files | Cannot be mapped with mmap on a writable mount |
-| Removing and renaming files | Not built yet |
-| Giving fragments back | Not built yet |
-| Directories with an index file or a property list | Get no new files, see [above](#directories-that-get-no-new-name) |
+| Directories with an index file or a `DEC_` property | Get no new files, see [above](#directories-that-get-no-new-name) |
+| The mode of a file with a `DEC_` property | Cannot be changed |
+| ACLs, `trusted.*` and `security.*` | Not supported for now, setting one gets `EOPNOTSUPP`. See [the decision](tru64_layout.md#acls-and-other-namespaces) |
 | Large directories | No index is made |

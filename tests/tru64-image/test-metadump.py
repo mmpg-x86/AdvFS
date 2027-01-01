@@ -223,6 +223,14 @@ def good(t, case):
             fail(name, 'the log is not what it should be')
         if '-l' in opts and 'WARNING: the log' not in log:
             fail(name, 'no warning', log)
+        # What is right must not look damaged.  The log is empty in a copy.
+        if not dirty or '-l' in opts:
+            a, b = (run(t.fsck, '-n', *v) for v in (vols, copies))
+            if a[0] != b[0]:
+                fail(name, 'fsck_advfs -n:', b[0], 'and not', a[0], b[1])
+            if ('without the indexes' in b[1]) != (
+                    case.startswith('v4-dirs') and not opts):
+                fail(name, 'fsck_advfs -n: the indexes:', b[1])
         rc2, log, out2 = t.salvage(copies)
         # Some attributes have names that Linux cannot have, until they are
         # scrambled
@@ -311,8 +319,8 @@ def main(argv):
     try:
         cases = {os.path.basename(p)[:-len('.img')].split('.')[0]
                  for p in glob.glob(os.path.join(argv[3], '*.img'))}
-        if len(cases) != 31:
-            fail('there are', len(cases), 'images and not 31')
+        if len(cases) != 32:
+            fail('there are', len(cases), 'images and not 32')
         damaged(t, {c: good(t, c) for c in sorted(cases)}, seed, runs)
     finally:
         t.clean()

@@ -462,18 +462,40 @@ bitfile(struct t64_ck *ck, const struct id *id, const advfs_cell_ref_t *prim,
 /* Tag directories                                                    */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Whether a tag that is no longer in use still counts as such.  Tru64 releases
+ * the tag when the last name of a file goes, and with the last user of the file
+ * it counts one less and puts the tag in the list of free ones.  Until then the
+ * file is in the list of deleted files, and the tag still tells its mcell.  A
+ * clone has the page of its original, which is the fileset orig.
+ */
+static bool
+tag_goes(const struct t64_ck *ck, const struct id *dir, uint32_t orig,
+    uint32_t num, const advfs_tag_record_t *rec)
+{
+	const advfs_cell_ref_t c = { ADVFS_R16(rec->u.inuse.vdIndex),
+	    rec->u.inuse.bfMCId.page, rec->u.inuse.bfMCId.cell };
+	const struct t64_cellst *st = cell_at(ck, false, &c);
+
+	return st != NULL && (st->flags & C_DEL) != 0 && st->num == num &&
+	    (st->set == (dir->rsvd ? ROOT_SET : dir->num) ||
+	    (orig != 0 && st->set == orig)) &&
+	    st->seq == (ADVFS_R16(rec->u.inuse.seqNo) | ADVFS_TD_IN_USE);
+}
+
 /* The list of free tags of a page, and what its header counts.  Returns how
  * many are free. */
 static uint32_t
-free_tags(struct t64_ck *ck, const char *nm, uint32_t page,
-    const advfs_tdir_pg_t *td)
+free_tags(struct t64_ck *ck, const struct id *dir, uint32_t orig,
+    const char *nm, uint32_t page, const advfs_tdir_pg_t *td)
 {
 	uint8_t seen[ADVFS_TD_TAGS_PG] = { 0 };
 	uint32_t i, next, seq, nused = 0, ndead = 0, nfree = 0, n = 0;
 
 	for (i = page == 0 ? 1U : 0U; i < ADVFS_TD_TAGS_PG; i++) {
 		seq = ADVFS_R16(td->tMapA[i].u.inuse.seqNo);
-		if (seq & ADVFS_TD_IN_USE)
+		if ((seq & ADVFS_TD_IN_USE) || tag_goes(ck, dir, orig, page *
+		    ADVFS_TD_TAGS_PG + i, &td->tMapA[i]))
 			nused++;
 		else if (seq == ADVFS_TD_DEAD_SLOT)
 			ndead++;
@@ -492,7 +514,9 @@ free_tags(struct t64_ck *ck, const char *nm, uint32_t page,
 		seq = i < ADVFS_TD_TAGS_PG ?
 		    ADVFS_R16(td->tMapA[i].u.inuse.seqNo) : 0;
 		if (i >= ADVFS_TD_TAGS_PG || (page == 0 && i == 0) ||
-		    seen[i] || seq >= ADVFS_TD_DEAD_SLOT) {
+		    seen[i] || seq >= ADVFS_TD_DEAD_SLOT ||
+		    tag_goes(ck, dir, orig, page * ADVFS_TD_TAGS_PG + i,
+		    &td->tMapA[i])) {
 			advfs_t64_problem(ck, ERR, "%s: the list of free tags of page "
 			    "%u goes to place %u, which is not free or was "
 			    "there before.", nm, page, i);
@@ -507,9 +531,10 @@ free_tags(struct t64_ck *ck, const char *nm, uint32_t page,
 	return nfree;
 }
 
-/* The pages of a tag directory */
+/* The pages of a tag directory.  orig: the original, if it is that of a clone */
 static void
-tag_table(struct t64_ck *ck, const struct id *id, const advfs_map_t *dir)
+tag_table(struct t64_ck *ck, const struct id *id, uint32_t orig,
+    const advfs_map_t *dir)
 {
 	const uint32_t npages = advfs_t64_tag_pages(&ck->t, dir);
 	uint8_t *left;		/* 1: has free tags, 2: is in the list */
@@ -536,7 +561,7 @@ tag_table(struct t64_ck *ck, const struct id *id, const advfs_map_t *dir)
 		if (ADVFS_R32(td.tpPgHdr.currPage) != p)
 			advfs_t64_problem(ck, ERR, "%s: page %u says that it is page "
 			    "%u.", nm, p, ADVFS_R32(td.tpPgHdr.currPage));
-		left[p] = free_tags(ck, nm, p, &td) > 0;
+		left[p] = free_tags(ck, id, orig, nm, p, &td) > 0;
 		if (p > 0)
 			continue;
 		head = ADVFS_R32(td.tMapA[0].u.anchor.freeListHead);
@@ -702,6 +727,33 @@ log_ids(struct t64_ck *ck, uint32_t vd)
 	free(pg);
 }
 
+/* Mark the files in the list of deleted ones, for the check of the tags.
+ * del_list() tells what is wrong with it. */
+static void
+del_mark(struct t64_ck *ck, uint32_t vd, uint32_t first)
+{
+	advfs_cell_ref_t c = { vd, first, 0 };
+	const advfs_mcell_id_t *rec;
+	const advfs_t64_xtnts_t *xr;
+	struct t64_cellst *st;
+	advfs_mcell_t mc;
+
+	if (advfs_t64_cell(&ck->t, false, &c, &mc) != ADVFS_E_OK)
+		return;
+	rec = advfs_rec_find(&mc, ADVFS_T64_DEL_LIST, 2U * sizeof(*rec), NULL);
+	while (rec != NULL && !is_nil(rec)) {
+		c.page = rec->page;
+		c.cell = rec->cell;
+		st = cell_at(ck, false, &c);
+		if (st == NULL || (st->flags & (C_PRIM | C_DEL)) != C_PRIM ||
+		    advfs_t64_cell(&ck->t, false, &c, &mc) != ADVFS_E_OK)
+			return;
+		st->flags |= C_DEL;
+		xr = advfs_rec_find(&mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+		rec = xr == NULL ? NULL : (const void *)&xr->delLink[0];
+	}
+}
+
 /* Files that have lost their tag, but not yet all of their blocks, and blocks
  * that others do not have any more.  What is left of a map can be anything. */
 static void
@@ -829,7 +881,8 @@ volume(struct t64_ck *ck, const advfs_volume_t *v)
 	advfs_map_t map;
 	uint32_t magic, p, i, x;
 
-	if (v->io.read(v->io.ctx, ADVFS_TRU64_MAGIC_OFF, &magic,
+	if (advfs_vol_read(advfs_dom_vol(ck->t.dom, v->vd),
+	    ADVFS_TRU64_MAGIC_OFF, &magic,
 	    sizeof(magic)) != 0 || ADVFS_R32(magic) != MSFS_MAGIC)
 		advfs_t64_problem(ck, ERR, "Volume %u: the superblock does not have the "
 		    "magic number of AdvFS.", v->vd);
@@ -923,6 +976,7 @@ tables_check(struct t64_ck *ck)
 			table_load(ck, &ck->rbmt[i], NONE);
 		table_load(ck, &ck->bmt[i], first);
 		free_pages(ck, &ck->bmt[i], first);
+		del_mark(ck, dom->vol[i].vd, first);
 	}
 	for (i = 0; i < dom->nvol; i++) {
 		rsvd_files(ck, dom->vol[i].vd);
@@ -934,7 +988,7 @@ tables_check(struct t64_ck *ck)
 	id.seq = 0;
 	id.rsvd = true;
 	if (ck->t.setdir.nrun > 0) {
-		tag_table(ck, &id, &ck->t.setdir);
+		tag_table(ck, &id, 0, &ck->t.setdir);
 		tag_files(ck, NULL, ROOT_SET, 0, &ck->t.setdir);
 	}
 	id.set = ROOT_SET;
@@ -949,7 +1003,7 @@ tables_check(struct t64_ck *ck)
 			continue;
 		id.num = s->tag;
 		if (s->cell.vd != 0) {
-			tag_table(ck, &id, &s->tagdir);
+			tag_table(ck, &id, s->orig_tag, &s->tagdir);
 			tag_files(ck, s, s->tag, set_seq(ck, s), &s->tagdir);
 		}
 	}
@@ -970,6 +1024,13 @@ tables_check(struct t64_ck *ck)
 void
 advfs_t64_check(advfs_dom_t *dom, FILE *out, bool verbose,
     advfs_check_res_t *res)
+{
+	advfs_t64_check_then(dom, out, verbose, res, NULL, NULL);
+}
+
+void
+advfs_t64_check_then(advfs_dom_t *dom, FILE *out, bool verbose,
+    advfs_check_res_t *res, void (*fn)(void *arg, advfs_t64_t *t), void *arg)
 {
 	struct t64_ck ck;
 	int rc;
@@ -1004,8 +1065,14 @@ advfs_t64_check(advfs_dom_t *dom, FILE *out, bool verbose,
 		tables_check(&ck);
 	if (res->nomem)
 		fprintf(stderr, "not enough memory\n");
+	if (ck.nleft_out > 0)
+		fprintf(out, "This is a copy of advfsdb metadump without the "
+		    "indexes of %u directories, so these were not checked.\n",
+		    ck.nleft_out);
 	tables_free(&ck, ck.rbmt);
 	tables_free(&ck, ck.bmt);
-	advfs_t64_close(&ck.t);
 	res->nio = advfs_dom_nio(dom);
+	if (fn != NULL && !res->nomem)
+		fn(arg, &ck.t);
+	advfs_t64_close(&ck.t);
 }

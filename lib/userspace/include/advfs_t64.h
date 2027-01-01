@@ -12,6 +12,8 @@
 
 #include <stdio.h>
 
+#include "advfs/ods_tru64.h"
+
 #include "advfs_check.h"
 #include "advfs_dom.h"
 #include "advfs_salvage.h"
@@ -46,6 +48,10 @@ typedef struct advfs_t64_home {
 #define ADVFS_T64_PROP		"user.tru64."
 #define ADVFS_T64_ACL		ADVFS_T64_PROP "DEC_ACL"
 
+/* A crash can leave the pages of one write of the module in any order, and it
+ * has no more than these.  Of Tru64 this is not known. */
+#define ADVFS_T64_LOG_WRITE	32U
+
 /* What was found in the log */
 typedef struct advfs_t64_replay {
 	uint32_t	 records;	/* that the recovery starts with */
@@ -54,10 +60,73 @@ typedef struct advfs_t64_replay {
 	bool		 cut;		/* what is behind a damaged place
 					 * does not count */
 	bool		 torn;		/* the last write is not complete */
+	uint32_t	 left;		/* pages from its end to the newest one,
+					 * which are left out if torn */
+	uint32_t	 newer;		/* pages on the disk that have changes
+					 * which are left out, so that the
+					 * replay sets them back */
+	uint32_t	 maybe;		/* the same, but it can also have been a
+					 * crash */
+	bool		 unsure;	/* if there are such pages */
 	bool		 none;		/* no page of it has a record */
 	bool		 junk;		/* but one of these was written */
+	uint32_t	 npages;	/* of the log */
+	uint32_t	 first, last;	/* those of the recovery, if there are
+					 * records */
+	uint32_t	 tag;		/* 0 - that of the log */
+	uint32_t	 lsn;		/* the newest one; 0: no records */
+	advfs_log_rec_addr_t rec;	/* the last record, as on the disk */
+	advfs_domain_id_t dmn;		/* as on the disk */
 	const char	*why;		/* it cannot be used */
+	/* Set by advfs_t64_open() and advfs_t64_log_show(), not by the
+	 * recovery: */
+	bool		 crash;		/* the domain was not unmounted */
+	/* Only by advfs_t64_log_show(): */
+	bool		 need;		/* Tru64 looks at it at the next mount */
+	uint32_t	 version;	/* of the domain */
+	uint32_t	 nbad;		/* other problems that were reported */
 } advfs_t64_replay_t;
+
+/* What a page of the log is */
+enum advfs_t64_logpg {
+	ADVFS_T64_LOGPG_BLANK,		/* never had a record */
+	ADVFS_T64_LOGPG_OK,
+	ADVFS_T64_LOGPG_CUT,		/* its last record is not complete, and
+					 * is left out */
+	ADVFS_T64_LOGPG_TORN,		/* written in part, not usable */
+	ADVFS_T64_LOGPG_BAD		/* not a page of this log */
+};
+
+/* A record of the log: a part of a change */
+typedef struct advfs_t64_logrec {
+	uint32_t	 page, off;	/* off in words */
+	uint32_t	 lsn;
+	uint32_t	 id;		/* of the change */
+	int		 level, member;	/* both 0: the last part */
+	uint32_t	 pass;		/* ADVFS_T64_PASS_* */
+	uint32_t	 agent;
+	uint32_t	 undo_bytes, root_done_bytes, op_redo_bytes;
+	bool		 left_out;	/* as its change is not finished */
+} advfs_t64_logrec_t;
+
+/*
+ * For programs that show the log.  page is called for each page, then rec for
+ * each record of the recovery, followed by change for each page that it
+ * changes.  Then apply is called for each of these that the recovery changes in
+ * memory, with its place on a volume in bytes.  redo and x are as on the disk;
+ * the ranges are inside of the page.  With a damaged log it ends early.
+ */
+typedef struct advfs_t64_watch {
+	void	*ctx;
+	void	(*page)(void *ctx, uint32_t no, uint32_t lsn,
+		    enum advfs_t64_logpg what);
+	void	(*rec)(void *ctx, const advfs_t64_logrec_t *rec);
+	void	(*change)(void *ctx, const advfs_t64_redo_t *redo,
+		    const advfs_t64_range_t *x);
+	void	(*apply)(void *ctx, uint32_t lsn, uint32_t pass,
+		    const advfs_t64_redo_t *redo, const advfs_t64_range_t *x,
+		    uint32_t vd, uint64_t off);
+} advfs_t64_watch_t;
 
 struct advfs_t64_ovl;
 
@@ -65,7 +134,8 @@ typedef struct advfs_t64 {
 	advfs_dom_t	*dom;
 	FILE		*log;
 	const char	*pre;		/* in front of each problem */
-	uint32_t	 version;
+	uint32_t	 version;	/* 3 or 4; what is older counts as 3 */
+	bool		 older;		/* a volume has version 2 */
 	uint32_t	 nbad;		/* problems reported to log */
 	bool		 missing_vol;	/* the domain has more volumes */
 	advfs_map_t	 setdir;	/* the directory of the filesets */
@@ -119,6 +189,8 @@ enum advfs_t64_use {
 typedef struct advfs_t64_bf {
 	enum advfs_t64_use use;
 	uint32_t	 vd;		/* where its primary mcell is */
+	uint32_t	 set, num;	/* its tags, 0 for a reserved file */
+	bool		 dead;		/* it is being deleted */
 	const advfs_map_t *map;		/* its own blocks */
 	uint32_t	 pages;		/* those behind were never written, and
 					 * have what was there before */
@@ -189,9 +261,34 @@ int  advfs_t64_file(const advfs_t64_set_t *set, const advfs_cell_ref_t *c,
  * Apply the log in memory: all reads of the volumes find the changed pages then,
  * until advfs_t64_replay_free().  If it cannot be used, res->why tells it, and
  * the volumes are as before.  The maps in vol[].rsv have to be loaded again.
+ * watch can be NULL.  res was cleared by the caller, who can have set what is
+ * not from the log.
  */
-int  advfs_t64_replay(advfs_t64_t *t, advfs_t64_replay_t *res);
+int  advfs_t64_replay(advfs_t64_t *t, const advfs_t64_watch_t *watch,
+    advfs_t64_replay_t *res);
 void advfs_t64_replay_free(advfs_t64_t *t);
+
+/*
+ * Write what advfs_t64_open() has taken from the log to its place, and mark the
+ * domain as unmounted.  Before that the log gets a new record, so that nobody
+ * replays the old ones again.  At each moment the volume can be repaired in the
+ * same way again.  The caller has checked the domain.  Only for a domain that
+ * was opened with ADVFS_DOM_RW, has one volume, and no unfinished changes.
+ * ADVFS_E_CORRUPT: nothing was written.
+ */
+int  advfs_t64_replay_write(advfs_t64_t *t);
+
+/* The attributes of a volume, and where they are on it in bytes */
+int  advfs_t64_vol_attr(const advfs_t64_t *t, uint32_t vd, advfs_vol_attr_t *va,
+    uint64_t *off);
+
+/*
+ * Show the log of the volumes, also if no recovery needs it.  Damage that is
+ * not in the log is reported to out.  Only fails without memory, or if a volume
+ * was given twice; else see res.
+ */
+int  advfs_t64_log_show(advfs_dom_t *dom, FILE *out, const char *pre,
+    const advfs_t64_watch_t *watch, advfs_t64_replay_t *res);
 
 /*
  * Check the domain and write what is wrong to out.  Nothing is repaired.
@@ -199,5 +296,9 @@ void advfs_t64_replay_free(advfs_t64_t *t);
  */
 void advfs_t64_check(advfs_dom_t *dom, FILE *out, bool verbose,
     advfs_check_res_t *res);
+/* The same, and then call fn with the open domain, which has the changes of the
+ * log in memory.  It is not called if the volumes do not belong together. */
+void advfs_t64_check_then(advfs_dom_t *dom, FILE *out, bool verbose,
+    advfs_check_res_t *res, void (*fn)(void *arg, advfs_t64_t *t), void *arg);
 
 #endif /* _ADVFS_T64_H_ */

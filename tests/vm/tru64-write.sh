@@ -6,7 +6,7 @@
 #   ADVFS_TEST_IMAGES=<dir> scripts/qemu-xfstests.sh <bzImage> <advfs.ko> \
 #       tests/vm/tru64-write.sh
 # If there is a program /images/recover, the recovery of HP's kernel from
-# tests/hp-tools, it replays the logs too.
+# tests/hp-tools, it replays the logs too. fsck_advfs -n looks at each volume.
 set -u
 ls /images/*v4*.img >/dev/null 2>&1 || exit 77
 umount /mnt/test 2>/dev/null
@@ -53,6 +53,14 @@ def umount():
         if word in log:
             fail('messages: ' + log[-500:])
             break
+
+def fsck(img, what):
+    """What our checker says about it"""
+    with open('/tmp/fsck.img', 'wb') as f:
+        f.write(img)
+    r = run('/opt/advfs/fsck_advfs', '-n', '/tmp/fsck.img')
+    if r.returncode:
+        fail('%s: fsck_advfs: %d %s' % (what, r.returncode, r.stdout[-600:]))
 
 def expect(what, err, f, *args, **kw):
     try:
@@ -198,7 +206,7 @@ def change(rnd, vol):
         except OSError as e:
             fail('open %s: %s' % (p, e))
             continue
-        data = [x for x in fiemap(fd) if x[0] < size]
+        data = places(fd)
         st = os.fstat(fd)
         try:
             for i in range(rnd.randrange(1, 4) if data else 0):
@@ -212,7 +220,7 @@ def change(rnd, vol):
                         fail('%s: short write' % p)
                 else:
                     lo = (logical + off) & -PG
-                    m = mmap.mmap(fd, min(size - lo, 1 << 20), offset=lo)
+                    m = mmap.mmap(fd, min(logical + length - lo, 1 << 20), offset=lo)
                     m[logical + off - lo:logical + off - lo + cnt] = new
                     if rnd.randrange(2):
                         m.flush()
@@ -237,24 +245,12 @@ def change(rnd, vol):
         vol.allow(at + 32, 24)              # times
     return n
 
-def errors():
-    """What does not work yet must say so, and change nothing"""
-    not_yet = (errno.EOPNOTSUPP, errno.EPERM, errno.EACCES)
-    for p in files():
-        expect('unlink', not_yet, os.unlink, p)
-        expect('rename', not_yet, os.rename, p, M + '/new')
-        break
-    for p in files():
-        st = os.stat(p)
-        size, tail = st.st_size, st.st_size % PG
-        if not tail or st.st_blocks * 512 != size - tail + (tail + 1023) // 1024 * 1024 or tail > 7168:
-            continue
-        # The end is in the frag file
-        expect('truncate', not_yet, os.truncate, p, size + 1)
-        expect('truncate', not_yet, os.truncate, p, size - 1)
-        with open(p, 'r+b', buffering=0) as f:
-            expect('write behind the end', not_yet, os.pwrite, f.fileno(), b'x', size)
-        break
+def places(fd):
+    """The extents of a file up to its end. Not those in the frag file: a write moves
+    them to a page of the file, see tru64-frags.sh."""
+    st = os.fstat(fd)
+    end = st.st_size if not st.st_blocks % 16 else st.st_size // PG * PG
+    return [(a, b, min(n, end - a)) for a, b, n in fiemap(fd) if a < end]
 
 def storm(seconds):
     """Several programs at once. They write what the files have already."""
@@ -270,7 +266,7 @@ def storm(seconds):
             while time.monotonic() < end:
                 p = rnd.choice(all_files)
                 fd = os.open(p, os.O_RDWR)
-                x = [x for x in fiemap(fd) if x[0] < os.fstat(fd).st_size]
+                x = places(fd)
                 if x and not p.startswith(M + '/quota.'):
                     off, _, length = rnd.choice(x)      # a hole would get blocks
                     data = os.pread(fd, min(length, 1 << rnd.randrange(17)), off)
@@ -339,8 +335,7 @@ for path in sorted(glob.glob('/images/*.img')):
     if Volume(get(len(old))).state() != 1:
         fail(name + ': not marked as mounted')
     before = snapshot()
-    errors()
-    compare(name + ' after errors', before)
+    compare(name + ' mounted for writing', before)
     run('sync')
     now = get(len(old))
     for at in vol.stats.values():
@@ -378,6 +373,7 @@ for path in sorted(glob.glob('/images/*.img')):
     changes(old, clean, vol.ok, name + ' after the unmount')
     if Volume(clean).state() != 2:
         fail(name + ': not marked as unmounted')
+    fsck(clean, name + ' unmounted')
 
     for what, img, files_are, opt in ((' unmounted', clean, later, ',norecovery'), (' unmounted', clean, later, ''),
                                       (' after a crash', crash, want, ''),
@@ -392,6 +388,8 @@ for path in sorted(glob.glob('/images/*.img')):
         umount()
         if 'tru64_write' not in opt and get(len(img)) != img:
             fail(name + what + opt + ': written to')
+        if 'tru64_write' in opt:
+            fsck(get(len(img)), name + what)
     if hp:
         with open('/tmp/hp.img', 'wb') as f:
             f.write(crash)

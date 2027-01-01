@@ -17,6 +17,35 @@
 #include "advfs_internal.h"
 #include <linux/iomap.h>
 
+/* What the mapping of a page depends on */
+static u64 advfs_map_cookie(struct inode *inode)
+{
+	const struct advfs_inode_info *ii = ADVFS_I(inode);
+
+	return (u64)smp_load_acquire(&ii->uw.gen) << 32 |
+	    smp_load_acquire(&ii->xt_gen);
+}
+
+/*
+ * A long write keeps its mapping while it waits for writeback, and its next
+ * page can fail to be written and leave the page cache meanwhile. The rest of
+ * the block must not come from the disk then. With the folio locked.
+ */
+static bool advfs_iomap_valid(struct inode *inode, const struct iomap *iomap)
+{
+	return iomap->validity_cookie == advfs_map_cookie(inode);
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+const struct iomap_write_ops advfs_write_ops = {
+	.iomap_valid = advfs_iomap_valid,
+};
+#else
+static const struct iomap_folio_ops advfs_folio_ops = {
+	.iomap_valid = advfs_iomap_valid,
+};
+#endif
+
 /* With IOMAP_REPORT it is where the blocks are, whatever they have in them */
 int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
     unsigned flags, struct iomap *iomap, struct iomap *srcmap)
@@ -34,7 +63,12 @@ int advfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	uint32_t vd_index = ii->primary_vd;	/* a hole needs some volume */
 	bool boundary = false;
 	int new = 0;			/* pages that were a hole */
+	bool clear = false;		/* and have zeros on disk now */
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+	if (flags & (IOMAP_WRITE | IOMAP_ZERO))
+		iomap->folio_ops = &advfs_folio_ops;
+#endif
 	if (advfs_is_shutdown(sb))
 		return -EIO;
 	if (pos >= sb->s_maxbytes)
@@ -46,7 +80,7 @@ again:
 
 	/* Take what is needed from the map before it can be replaced. An old
 	 * number with a new map only costs another lookup. */
-	iomap->validity_cookie = smp_load_acquire(&ii->xt_gen);
+	iomap->validity_cookie = advfs_map_cookie(inode);
 	rcu_read_lock();
 	map = rcu_dereference(ii->xt);
 	kxt = advfs_kern_extent_lookup(map, fob);
@@ -79,9 +113,10 @@ again:
 		 * clears it. Everything else needs a page of zeros. */
 		uint32_t count = advfs_to_blks_up(sbi, min_t(loff_t,
 		    pos - page_start + length, ADVFS_FILL_BYTES));
-		int ret = advfs_extent_fill(inode, fob, count, NULL,
-		    pos > page_start || page_start < i_size_read(inode));
+		int ret;
 
+		clear = pos > page_start || page_start < i_size_read(inode);
+		ret = advfs_extent_fill(inode, fob, count, NULL, clear);
 		if (ret < 0)
 			return ret;
 		new = ret;
@@ -116,7 +151,13 @@ again:
 		vdblk += fob - advfs_to_blks(sbi, start);
 		start = page_start;
 		end = page_start + advfs_to_bytes(sbi, new);
-		iomap->flags |= IOMAP_F_NEW;
+		/* A direct write clears the rest of its blocks. One through
+		 * the page cache must not get the flag: it can wait before
+		 * its last block, and by then mmap can have put data into the
+		 * rest of that, which are on disk and nowhere else. It takes
+		 * the rest from the disk, or zeros behind the end. */
+		if ((flags & IOMAP_DIRECT) && !clear)
+			iomap->flags |= IOMAP_F_NEW;
 	}
 
 	/* An O_DSYNC direct write can need more than its data on disk: the
@@ -130,7 +171,9 @@ again:
 		unsigned long state = READ_ONCE(inode->i_state);
 #endif
 
-		if (new || pos + length > i_size_read(inode) ||
+		if (new || READ_ONCE(ii->unsaved) ||
+		    pos + length > i_size_read(inode) ||
+		    i_size_read(inode) > READ_ONCE(ii->uw.safe_size) ||
 		    (state & (I_DIRTY_DATASYNC | I_SYNC)))
 			iomap->flags |= IOMAP_F_DIRTY;
 #ifdef ADVFS_ATOMIC_WRITES
@@ -192,8 +235,7 @@ static int advfs_writeback_map(struct inode *inode, loff_t offset,
 	int err;
 
 	if (iomap->type == IOMAP_MAPPED &&
-	    iomap->validity_cookie ==
-	    smp_load_acquire(&ADVFS_I(inode)->xt_gen) &&
+	    advfs_iomap_valid(inode, iomap) &&
 	    offset >= iomap->offset &&
 	    offset < iomap->offset + iomap->length)
 		return 0;

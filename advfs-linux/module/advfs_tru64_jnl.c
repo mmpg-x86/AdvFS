@@ -24,7 +24,10 @@
  *
  * Blocks that a transaction frees can be used again once that is durable. Until
  * then a crash leaves them in the file that they were in. A transaction that
- * failed has not freed them.
+ * failed has not freed them. If they had metadata, like the pages of a deleted
+ * directory, those must not go to their places later. The record that frees the
+ * blocks is the first one that does not need them, so they are dropped when it is
+ * made. No copy of them is on its way then.
  *
  * Locks: io, then trans. Records are made with both of them. While they are
  * written there can be new transactions, those have only the second one. If
@@ -113,6 +116,15 @@ static int t64_jnl_fail(struct t64_jnl *j, int err)
 		advfs_report_error(j->sb, err);
 	}
 	return -EIO;
+}
+
+/* The same without an error. A record that has begun is finished. */
+void t64_jnl_shutdown(struct super_block *sb)
+{
+	struct t64_jnl *j = T64_SB(sb)->jnl;
+
+	if (j)
+		WRITE_ONCE(j->failed, true);
 }
 
 /* ------------------------------------------------------------------ */
@@ -328,6 +340,29 @@ static void t64_unpin(struct t64_jnl *j, u32 n)
 	}
 }
 
+/* The next record frees the blocks of this page. The reference of the caller goes
+ * too. */
+void t64_jnl_forget(struct t64_jnl *j, struct t64_buf *b)
+{
+	struct t64_dirty *d = b->dirty;
+
+	lockdep_assert_held(&j->io);
+	lockdep_assert_held(&j->trans);
+	if (d) {
+		if (!list_empty(&d->batch)) {
+			list_del(&d->batch);
+			j->words -= d->words;
+		}
+		if (d->pin) {
+			list_del(&d->pinned);
+			j->nr_pinned--;
+		}
+		b->dirty = NULL;
+		kfree(d);
+	}
+	t64_buf_drop(b);
+}
+
 /*
  * One step: the open batch becomes durable, and then some pinned pages go to
  * their places if there are too many, or with @all. @last: there is a record in
@@ -344,6 +379,7 @@ static int t64_step(struct t64_jnl *j, bool all, bool last, bool hold)
 	if (READ_ONCE(j->failed))
 		return -EIO;
 	if (last || !list_empty(&j->batch)) {
+		t64_runs_forget(j, &j->runs);
 		pages = t64_make_record(j);
 		if (!pages)
 			return t64_jnl_fail(j, -EUCLEAN);
@@ -448,6 +484,12 @@ int t64_txn_begin(struct super_block *sb, u32 most)
 			err = -EIO;
 			break;
 		}
+		/* The volume is marked as unmounted, or will be after the end
+		 * of the transactions before this one */
+		if (sb_rdonly(sb)) {
+			err = -EROFS;
+			break;
+		}
 		if (advfs_t64_rec_pages(j->words + most * PAGE_WORDS) <=
 		    j->max_rec) {
 			t64_txn_start(j, most, nofs);
@@ -481,7 +523,7 @@ int t64_txn_begin_alone(struct super_block *sb, u32 most)
 	nofs = memalloc_nofs_save();
 	mutex_lock(&j->io);
 	mutex_lock(&j->trans);
-	err = t64_step(j, false, false, true);
+	err = sb_rdonly(sb) ? -EROFS : t64_step(j, false, false, true);
 	if (!err) {
 		t64_txn_start(j, most, nofs);
 		return 0;
@@ -705,6 +747,11 @@ static bool t64_jnl_alloc(struct t64_jnl *j)
  * places, then a new record says that the ones before it are not needed any
  * more. Until that is durable, the same replay can be done again. @end is what
  * t64_replay() has found.
+ *
+ * After a crash the log can have newer pages behind its end, with a missing one in
+ * between. The record goes to the place of the missing one all the same. The
+ * recovery of Tru64 looks for the end with a binary search. It would find that
+ * place, and drop all that was written behind it.
  */
 int t64_jnl_start(struct super_block *sb, const struct t64_log_end *end)
 {

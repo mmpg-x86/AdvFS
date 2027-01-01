@@ -17,6 +17,7 @@ Related files:
 | [tru64_layout.md](tru64_layout.md) | The Tru64 layout: what is known and guessed, and how writing is built |
 | [format_v5.md](format_v5.md) | The design of format version 5 (paused) |
 | [tru64_write_steps.md](tru64_write_steps.md) | How each change to a Tru64 volume goes to the disk, and the known limits |
+| [tru64_repair_plan.md](tru64_repair_plan.md) | The steps in which `fsck_advfs` learns to repair Tru64 volumes |
 | [results.md](../50_validation/results.md) | Test results by code and format |
 | [clones.md](clones.md) | How clones work |
 | [unwritten_space.md](unwritten_space.md) | Options for `fallocate()` without unwritten space |
@@ -67,12 +68,18 @@ formats for lack of users and maintenance
   files can grow and shrink, holes are filled, and owner and group change
   ([PR 73](https://github.com/mmpg-x86/AdvFS/pull/73)). Files, directories,
   links, symbolic links and device nodes can be made
-  ([PR 78](https://github.com/mmpg-x86/AdvFS/pull/78)). See
+  ([PR 78](https://github.com/mmpg-x86/AdvFS/pull/78)), removed
+  ([PR 115](https://github.com/mmpg-x86/AdvFS/pull/115)) and renamed
+  ([PR 117](https://github.com/mmpg-x86/AdvFS/pull/117)). There is direct I/O
+  ([PR 126](https://github.com/mmpg-x86/AdvFS/pull/126)) and `fallocate`
+  ([PR 127](https://github.com/mmpg-x86/AdvFS/pull/127)), without collapsing
+  or inserting a range. See
   [the pieces](#the-eleven-pieces-of-writing) for the remaining limits.
 - The tools in [docs/20_tools](../20_tools/README.md): `mkfs_advfs`,
   `fsck_advfs`, `advfsdb`, `advfs-replay`, `advfs-vrestore` and
   `advfs-migrate`. On Tru64 volumes `fsck_advfs -S` and `advfs-migrate` copy
-  files out, `advfsdb metadump` copies the metadata
+  files out, `fsck_advfs -n` checks them
+  ([PR 87](https://github.com/mmpg-x86/AdvFS/pull/87)), `advfsdb metadump` copies the metadata
   ([PR 61](https://github.com/mmpg-x86/AdvFS/pull/61)), and `mkfs_advfs -T`
   makes a new volume of version 4
   ([PR 63](https://github.com/mmpg-x86/AdvFS/pull/63)).
@@ -90,8 +97,8 @@ formats for lack of users and maintenance
 
 | State | What |
 |---|---|
-| Unfinished | `fsck_advfs` for the Tru64 layout |
-| Not started | Removing and renaming files, giving fragments back, and all other later pieces |
+| Not started | Repair of Tru64 volumes by `fsck_advfs` |
+| Not started | Folders with an index, and all other later pieces |
 | Paused | Format version 5, on branches outside main ([format_v5.md](format_v5.md)) |
 
 ## The order
@@ -101,9 +108,9 @@ formats for lack of users and maintenance
 | Part | What it is | State |
 |---|---|---|
 | A | Finish the work on the old formats on main | Largely on main, see [What was done before](#what-was-done-before) |
-| B | mkfs and fsck for the real Tru64 version 4 layout | mkfs on main (`-T`, not the default). fsck unfinished |
+| B | mkfs and fsck for the real Tru64 version 4 layout | mkfs on main (`-T`, not the default). fsck checks (`-n`), does not repair |
 | C | Writing to Tru64 volumes in the module | See the pieces below |
-| D | xfstests on a Tru64 layout volume, with KASAN and power cuts. The project's own version 4 is retired | Not started |
+| D | xfstests on a Tru64 layout volume, with KASAN and power cuts. The project's own version 4 is retired | Begun: a [first run](../50_validation/results.md#xfstests-on-the-tru64-layout-2026-12-31) of group quick |
 | E | Releases outside the kernel tree, a list of users, and an early question to the Linux file system mailing list | Not started |
 | F | The patch series | Not started |
 
@@ -122,10 +129,10 @@ Part C, about 14,000 lines in total (an estimate). The order is 1, 2, 3, 4, 5,
 | 3 | A log writer in Tru64's format, with a power cut simulator | On main (PR 59 and 60) |
 | 4 | A writable mount behind an option: overwrite in place, times, owner, mode | On main (PR 64 and 73) |
 | 5 | Space: bitmap, extents, a growing metadata table. New data, truncate, holes, quota usage | On main (PR 73) |
-| 6 | Names: create, delete, rename, links, folders without an index | On main in part (PR 78): create and links. Delete and rename are not built |
+| 6 | Names: create, delete, rename, links, folders without an index | On main, without folders that have an index |
 | 10 | Clones: copy a page before it is overwritten | Not started |
 | 7 | Folders with an index | Not started |
-| 8 | Property lists, making fragments, quota limits | Not started |
+| 8 | Property lists, making fragments, quota limits | Property lists are written, for `user.*`. The rest is not started |
 | 9 | Several volumes and striped files | Not started |
 | 11 | Version 3 | Not started |
 
@@ -135,13 +142,12 @@ clone fileset.
 
 What writing on main does not do:
 
-- It does not remove or rename files.
 - It makes no new names in a directory with an index, and no new files in a
-  directory with a property list.
+  directory with a property of the system (`DEC_...`), which can be an ACL.
 - It does not write striped files, or files whose data Tru64 logs.
-- It does not change the mode of a file that has a property list.
-- Files whose end is in a fragment keep their size.
-- It does not enforce quota limits, and has no `fallocate` and no direct I/O.
+- It does not change the mode of a file that has such a property.
+- It does not support ACLs, `trusted.*` or `security.*`.
+- It does not enforce quota limits.
 
 The other limits are
 in [tru64_write_steps.md](tru64_write_steps.md#known-limits).
@@ -164,8 +170,10 @@ write keeps the pin and that a successful retry allows reclamation.
    recovery. Done, on main (PR 70).
 3. Finish using and freeing space (piece 5). Done, on main (PR 73).
 
-Next come deleting and renaming files and giving fragments back (the rest of
-piece 6), then the first xfstests run on a Tru64 layout volume.
+4. Deleting and renaming files and giving fragments back (the rest of piece 6).
+   Done.
+
+Next come the features that xfstests need on the Tru64 layout.
 
 ## Tools for the Tru64 layout
 
@@ -176,7 +184,7 @@ piece 6), then the first xfstests run on a Tru64 layout volume.
 | 3 | HP's log recovery in user space | On main |
 | 4 | `advfsdb metadump` for Tru64 volumes, names scrambled by default, no file contents | On main (PR 61) |
 | 5 | `mkfs_advfs` for the Tru64 layout | On main (PR 63), with `-T` |
-| 6 | `fsck_advfs -n` for the Tru64 layout | Unfinished |
+| 6 | `fsck_advfs -n` for the Tru64 layout | On main (PR 87) |
 | 7 | `fsck_advfs -p` and `-y` | Not started |
 | 8 | Fuzzing against HP's tool | Not started |
 | 9 | Retire the project's own version 4 | Not started |
@@ -248,6 +256,6 @@ The requirements for each are in
 | Tru64 1 | Field test only | Read-only, option `experimental`, a guess | Stays so |
 | Tru64 2 | AdvFS V1.0 and V2.0 | Read-only | Stays read-only |
 | Tru64 3 | AdvFS V3.0 | Read-only | Writing comes last (piece 11) |
-| Tru64 4 | AdvFS V5.0 (Tru64 5) | Read-only. With `tru64_write`, writes and makes files. Made by `mkfs_advfs -T` | Read, write and make |
+| Tru64 4 | AdvFS V5.0 (Tru64 5) | Read-only. With `tru64_write`, writes, makes, removes and renames files. Made by `mkfs_advfs -T` | Read, write and make |
 | The project's own 4 | `mkfs_advfs` without `-T` | Read and write | Retired |
 | Version 5 | Branches only | Refused | Paused |

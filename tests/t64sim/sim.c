@@ -533,6 +533,7 @@ int t64_read_mcell(struct super_block *s, bool rsvd, u32 vd, u32 mcid,
 	(void)s;
 	CHECK(!rsvd && vd == 1);
 	mc->tag.num = mcid == 4 ? SET_TAG : mcid;
+	mc->tag.seq = 1;
 	mc->set_tag.num = mcid == 4 ? -2U : SET_TAG;
 	return 0;
 }
@@ -729,6 +730,20 @@ void t64_runs_done(struct list_head *runs, bool give)
 		}
 		list_del(&r->list);
 		sim_free(r);
+	}
+}
+
+/* Only file data are freed here, and the log has no buffers for those */
+void t64_runs_forget(struct t64_jnl *j, const struct list_head *runs)
+{
+	const struct run *r;
+
+	(void)j;
+	list_for_each_entry(r, runs, list) {
+		u32 blk = DATA_START + r->n;
+
+		CHECK(!t64_buf_next(&vol[r->n % vols + 1], &blk,
+		    DATA_START + r->n));
 	}
 }
 

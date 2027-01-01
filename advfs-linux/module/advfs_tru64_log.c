@@ -479,9 +479,10 @@ static int t64_log_find_rsvd(struct t64_log *log, u32 tag, u32 page, u32 *vd,
 	return 0;
 }
 
-/* Is it the mcell of this file, and are the pages of the file logged? */
+/* Is it the mcell of this file, and are the pages of the file logged? The tag
+ * directory can be older than the mcell here. */
 static int t64_log_check_file(struct super_block *sb, u32 set_tag, u32 tag,
-    u32 vd, u32 mcid)
+    u32 seq, u32 vd, u32 mcid)
 {
 	const struct t64_bf_attr *attr;
 	struct t64_mcell *mc = kmalloc(sizeof(*mc), GFP_KERNEL);
@@ -491,6 +492,7 @@ static int t64_log_check_file(struct super_block *sb, u32 set_tag, u32 tag,
 		return -ENOMEM;
 	err = t64_read_mcell(sb, false, vd, mcid, mc);
 	if (!err && (le32_to_cpu(mc->tag.num) != tag ||
+	    le32_to_cpu(mc->tag.seq) != seq ||
 	    le32_to_cpu(mc->set_tag.num) != set_tag))
 		err = -EUCLEAN;
 	if (!err) {
@@ -522,7 +524,7 @@ static int t64_log_open(struct t64_log *log, u32 set_tag, u32 tag, u32 seq,
 		err = t64_tag_lookup(sb, is_set ? &log->set_dir : &log->set,
 		    pages, tag, &seq, &vd, &mcid);
 	if (!err)
-		err = t64_log_check_file(sb, set_tag, tag, vd, mcid);
+		err = t64_log_check_file(sb, set_tag, tag, seq, vd, mcid);
 	if (!err)
 		err = t64_load_map(sb, false, vd, mcid, &file->map);
 	return err;

@@ -1,8 +1,8 @@
 # Unwritten space: what the two version 4 layouts can do without it
 
 Status: decided on 2026-12-30 by the maintainer: the seven tests are listed as
-not applicable. The own version 4 keeps writing zeros. The rest of the
-recommendation is not implemented.
+not applicable. Both version 4 layouts write zeros. Option C is not
+implemented.
 
 "Unwritten" means that a file has blocks which read as zeros although nobody
 wrote zeros to them. Neither the project's own version 4 nor the
@@ -28,9 +28,9 @@ Read in the code and in test output:
 - generic/757 is very slow for the same reason: the zeros are real writes. In a
   test run its first replay round wrote 802 blocks of 1 MB, and there can be up
   to 100 rounds.
-- Tru64 layout: no `fallocate` at all
-  ([limits](tru64_write_steps.md#known-limits)). The seven tests need the
-  `falloc` command, so they should say "not run". This has not been run.
+- Tru64 layout: `fallocate()` writes zeros too
+  ([how](tru64_write_steps.md#reserved-space-and-holes)). The seven tests ask
+  for the "unwritten" label, so they are not applicable on this layout.
 
 ## What others do
 
@@ -110,8 +110,7 @@ a note in memory. It would only please the tests and be false after a remount.
 
 1. **A for both layouts.**
 2. In the Tru64 layout, keep refusing `fallocate` until writing there passes its
-   other xfstests, then add A. Until then programs see B, and that has to be
-   listed as a limit.
+   other xfstests, then add A. Done: the Tru64 layout has A now.
 3. C only later, if a measurement shows a need.
 4. Mark the seven tests "not run" for a format without unwritten space, through
    the [xfstests patch](../../tests/xfstests-advfs.patch), with the reason
