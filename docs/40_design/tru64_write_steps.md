@@ -209,7 +209,8 @@ nodes, pipes and sockets.
 
 ### A new file
 
-This is for everything but a hard link.
+This is for everything but a hard link. A
+[file without a name](#a-file-without-a-name) differs in a few points.
 
 | Step | What happens | A crash after it leaves |
 |---|---|---|
@@ -253,6 +254,38 @@ One transaction: the name in the directory, the times and link count of the
 directory, and the link count and change time of the file. A place for the name
 is found first, as in step 1. A link into another fileset gets `EXDEV`. A file
 can have 65,533 links.
+
+### A file without a name
+
+`open()` with `O_TMPFILE` makes a file in the state of a
+[deleted file](#deleting-a-file) that is open: its state is "deleting", its tag
+is not in use, its link count is 0, and it is on the list of the files to
+delete. All of that is in the one transaction that makes the file.
+
+The steps are those of [a new file](#a-new-file), without the place for a name
+and without the change of the directory. When nobody uses the file any more,
+the module frees it. After a crash, the next writable mount does that, as for
+any deleted file.
+
+`linkat()` can give it a name. A place for the name is found first. Then one
+transaction has the name, the times of the directory, the link count and change
+time of the file, the state, the removal from the list, the tag, and the tag of
+the directory in the stat data. The file can have been opened in another
+directory. With `O_EXCL` it can never get a name, as the VFS refuses that.
+
+| Step | A crash after it leaves |
+|---|---|
+| `open()`, once its record is durable | A file on the list. The next writable mount frees it |
+| `linkat()`, before its record is durable | The same |
+| `linkat()`, after that | The file with its name |
+
+`open()` does not have the inode lock of the directory. So what new files
+inherit is read with `attr_sem`.
+
+Of the [directories that get no new name](#directories-that-get-no-new-name),
+only one with a property of the system also refuses `open()` with `O_TMPFILE`.
+The checks for the others run only when a name is made. So `open()` works
+there, and `linkat()` into them is refused.
 
 ### Directories that get no new name
 
