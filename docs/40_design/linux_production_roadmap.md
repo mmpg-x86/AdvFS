@@ -67,12 +67,18 @@ formats for lack of users and maintenance
   files can grow and shrink, holes are filled, and owner and group change
   ([PR 73](https://github.com/mmpg-x86/AdvFS/pull/73)). Files, directories,
   links, symbolic links and device nodes can be made
-  ([PR 78](https://github.com/mmpg-x86/AdvFS/pull/78)). See
+  ([PR 78](https://github.com/mmpg-x86/AdvFS/pull/78)), removed
+  ([PR 115](https://github.com/mmpg-x86/AdvFS/pull/115)) and renamed
+  ([PR 117](https://github.com/mmpg-x86/AdvFS/pull/117)). There is direct I/O
+  ([PR 126](https://github.com/mmpg-x86/AdvFS/pull/126)) and `fallocate`
+  ([PR 127](https://github.com/mmpg-x86/AdvFS/pull/127)), without collapsing
+  or inserting a range. See
   [the pieces](#the-eleven-pieces-of-writing) for the remaining limits.
 - The tools in [docs/20_tools](../20_tools/README.md): `mkfs_advfs`,
   `fsck_advfs`, `advfsdb`, `advfs-replay`, `advfs-vrestore` and
   `advfs-migrate`. On Tru64 volumes `fsck_advfs -S` and `advfs-migrate` copy
-  files out, `advfsdb metadump` copies the metadata
+  files out, `fsck_advfs -n` checks them
+  ([PR 87](https://github.com/mmpg-x86/AdvFS/pull/87)), `advfsdb metadump` copies the metadata
   ([PR 61](https://github.com/mmpg-x86/AdvFS/pull/61)), and `mkfs_advfs -T`
   makes a new volume of version 4
   ([PR 63](https://github.com/mmpg-x86/AdvFS/pull/63)).
@@ -90,7 +96,7 @@ formats for lack of users and maintenance
 
 | State | What |
 |---|---|
-| Unfinished | `fsck_advfs` for the Tru64 layout |
+| Not started | Repair of Tru64 volumes by `fsck_advfs` |
 | Not started | Folders with an index, and all other later pieces |
 | Paused | Format version 5, on branches outside main ([format_v5.md](format_v5.md)) |
 
@@ -101,9 +107,9 @@ formats for lack of users and maintenance
 | Part | What it is | State |
 |---|---|---|
 | A | Finish the work on the old formats on main | Largely on main, see [What was done before](#what-was-done-before) |
-| B | mkfs and fsck for the real Tru64 version 4 layout | mkfs on main (`-T`, not the default). fsck unfinished |
+| B | mkfs and fsck for the real Tru64 version 4 layout | mkfs on main (`-T`, not the default). fsck checks (`-n`), does not repair |
 | C | Writing to Tru64 volumes in the module | See the pieces below |
-| D | xfstests on a Tru64 layout volume, with KASAN and power cuts. The project's own version 4 is retired | Not started |
+| D | xfstests on a Tru64 layout volume, with KASAN and power cuts. The project's own version 4 is retired | Begun: a [first run](../50_validation/results.md#xfstests-on-the-tru64-layout-2026-12-31) of group quick |
 | E | Releases outside the kernel tree, a list of users, and an early question to the Linux file system mailing list | Not started |
 | F | The patch series | Not started |
 
@@ -139,7 +145,7 @@ What writing on main does not do:
   directory with a property list.
 - It does not write striped files, or files whose data Tru64 logs.
 - It does not change the mode of a file that has a property list.
-- It does not enforce quota limits, and has no `fallocate`.
+- It does not enforce quota limits.
 
 The other limits are
 in [tru64_write_steps.md](tru64_write_steps.md#known-limits).
@@ -176,7 +182,7 @@ Next come the features that xfstests need on the Tru64 layout.
 | 3 | HP's log recovery in user space | On main |
 | 4 | `advfsdb metadump` for Tru64 volumes, names scrambled by default, no file contents | On main (PR 61) |
 | 5 | `mkfs_advfs` for the Tru64 layout | On main (PR 63), with `-T` |
-| 6 | `fsck_advfs -n` for the Tru64 layout | Unfinished |
+| 6 | `fsck_advfs -n` for the Tru64 layout | On main (PR 87) |
 | 7 | `fsck_advfs -p` and `-y` | Not started |
 | 8 | Fuzzing against HP's tool | Not started |
 | 9 | Retire the project's own version 4 | Not started |
@@ -248,6 +254,6 @@ The requirements for each are in
 | Tru64 1 | Field test only | Read-only, option `experimental`, a guess | Stays so |
 | Tru64 2 | AdvFS V1.0 and V2.0 | Read-only | Stays read-only |
 | Tru64 3 | AdvFS V3.0 | Read-only | Writing comes last (piece 11) |
-| Tru64 4 | AdvFS V5.0 (Tru64 5) | Read-only. With `tru64_write`, writes and makes files. Made by `mkfs_advfs -T` | Read, write and make |
+| Tru64 4 | AdvFS V5.0 (Tru64 5) | Read-only. With `tru64_write`, writes, makes, removes and renames files. Made by `mkfs_advfs -T` | Read, write and make |
 | The project's own 4 | `mkfs_advfs` without `-T` | Read and write | Retired |
 | Version 5 | Branches only | Refused | Paused |

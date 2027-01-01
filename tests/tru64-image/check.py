@@ -5,9 +5,13 @@
 # the storage bitmap against all extent maps, the tag directories against
 # the mcells, frag groups, directory pages and index files.  It does not
 # show that the layout is right: it shares the constants of the writer.
-"""Usage: check.py [-c] [-d] volume-1 [volume-2 ...]
+"""Usage: check.py [-c] [-d] [-e] volume-1 [volume-2 ...]
+       check.py -m volume
 -c: after a crash, which can leave files with blocks behind their ends
--d: there can be deleted files that still have blocks and mcells"""
+    (a program can have reserved them too, with FALLOC_FL_KEEP_SIZE)
+-d: there can be deleted files that still have blocks and mcells
+-e: there can be extent records without extents, which a test has made
+-m: only look if it was unmounted. If not, 1 is returned"""
 
 import mmap
 import struct
@@ -15,7 +19,7 @@ import sys
 
 NIL = 0xffffffff
 PG = 8192
-CRASHED = DELETED = False
+CRASHED = DELETED = EMPTY = False
 
 
 class Bad(Exception):
@@ -186,6 +190,10 @@ class Dom:
                     for i in range(q - p):
                         pages[p + i] = self.vols[vd - 1].d[
                             (b + i * 16) * 512:(b + i * 16) * 512 + PG]
+            # A hole belongs to what comes after it
+            if d is not maps[-1][1]:
+                need(len(d) < 2 or d[-2][1] < NIL - 1, 'a hole at the end of extents', d, at)
+            need(len(d) > 1 or d is maps[0][1] or EMPTY, 'a record without extents', at)
             at = d[-1][0]
         return recs, pages, perm
 
@@ -441,13 +449,19 @@ class Dom:
 
 
 def main():
-    global CRASHED, DELETED
+    global CRASHED, DELETED, EMPTY
     vols = sys.argv[1:]
-    while vols[0] in ('-c', '-d'):
-        if vols.pop(0) == '-c':
-            CRASHED = True
-        else:
-            DELETED = True
+    if vols[0] == '-m':
+        v, attr, at = Vol(vols[1]), {}, 32 * 512 + 16
+        while 3 not in attr:
+            attr = dict(v.recs(at))
+            at = 32 * 512 + 16 + struct.unpack_from('<I', v.d, at)[0] * 292
+        return struct.unpack_from('<I', attr[3], 8)[0] == 1
+    while vols[0] in ('-c', '-d', '-e'):
+        opt = vols.pop(0)
+        CRASHED |= opt == '-c'
+        DELETED |= opt == '-d'
+        EMPTY |= opt == '-e'
     try:
         d = Dom(vols)
         print('%s: %d file sets, %d files' % (vols[0], *d.check()))

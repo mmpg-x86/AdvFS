@@ -607,7 +607,7 @@ static int
 cmd_verify(struct db *db)
 {
 	advfs_check_opt_t opt = { stdout, false, false, false, false,
-	    NULL, NULL };
+	    NULL, NULL, false };
 	advfs_check_res_t r;
 	advfs_replay_t rr;
 	advfs_tdir_pg_t td;
@@ -1007,6 +1007,8 @@ cmd_stat(struct db *db)
 
 	if (file_open(db, db->argv[0], &f) != 0)
 		return EX_BAD;
+	/* The volume can have less of it than the size says */
+	memset(target, 0, sizeof(target));
 	printf("Tag %u.%x\n", f.tag.num, f.tag.seq);
 	print_attr(&f);
 	if (f.has_attr && (f.attr.mode & S_IFMT) == S_IFLNK &&

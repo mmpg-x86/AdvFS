@@ -16,7 +16,7 @@ Read [A damaged volume](README.md#a-damaged-volume) before a repair.
 ## Synopsis
 
 ```
-fsck_advfs [-n | -p | -y] [-v] [--strict] volume ...
+fsck_advfs [-n | -p | -y [--drop-parts]] [-v] [--strict] volume ...
 fsck_advfs -S directory volume ...
 ```
 
@@ -33,6 +33,7 @@ copied out with `-S`.  It cannot be repaired: `-p` and `-y` refuse it.  See
 | `-n` | Check only.  Nothing is written.  This is the default. |
 | `-p`, `-a` | Make the repairs that cannot lose anything. |
 | `-y`, `--repair` | Make all repairs. |
+| `--drop-parts` | With `-y`: free what is left of [files without a start](#a-file-without-its-start), and remove their names.  Their data is gone then.  Only if a plain `-y` has nothing left to repair: else nothing is written and the exit status is 4.  Without `-y` it is wrong usage, and the exit status is 16. |
 | `-S dir` | [Copy all files](#copying-files-out) that can be read to `dir`.  The volume is not changed.  Not together with `-p` or `-y`.  `-v` and `--strict` have no effect. |
 | `-v` | Print every message.  Without it, at most 20 messages of one kind are printed in a round. |
 | `--strict` | Leaks make the volume not clean.  With `-p` and `-y`, these are the leaks that are left after the repairs. |
@@ -128,8 +129,9 @@ for every file, also for the root directory and the fileset.
 - If the entry has another sequence number than the mcell, it is only repaired
   if a directory has the file.  An mcell of a deleted file can still be there.
   This condition does not apply to the root directory and the fileset.
-- If two mcells have the same tag and sequence number, the entry is not
-  repaired.
+- If two mcells where a file starts have the same tag and sequence number, the
+  entry is only repaired if it is
+  [clear which is the file](#a-file-that-nothing-leads-to).
 
 If the file of the root directory or of the fileset cannot be found this way,
 there is no repair.  The message is then
@@ -210,17 +212,33 @@ damaged.**
 
 A file can still be there although its tag does not lead to it, and the tag
 cannot be repaired as above.  This is an error, not a leak.  `-p` reports it,
-writes no repair and exits with 4, except in the case below the table.  It does
-not free the mcells or blocks of such a file.  `-y` gives the file its tag back,
-or a new one if the tag is that of another file or of several.  A file without a
-name then gets one in `lost+found`.
+writes no repair and exits with 4, except where the table or the text below it
+says otherwise.  It does not free the mcells or blocks of such a file.  `-y`
+gives the file its tag back, or a new one if the tag is that of another file or
+of several.  A file without a name then gets one in `lost+found`.
+
+An mcell that nothing leads to is no leak while a directory has a name for its
+tag, and that tag is not in use.  A directory that nothing leads to counts too,
+and so does a name with another sequence number.  This holds only for a name
+that can be read, and for a tag that the tag directory has a place for, as
+below.
+
+A file can have two first mcells with the same tag and sequence number.  If
+they are the same byte for byte, the first one is the file.  If they differ,
+the tag of another file leads to one of them, and that file has no other first
+mcell, then the other one is the file.
 
 | Message | What `-y` does |
 |---------|----------------|
 | `tag <n> does not lead to its file, which has no name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too in the case below. |
-| `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file a new tag. |
+| `tag <n> does not lead to its file, which has a name and starts at mcell <p>.<c> on volume <v>` | Points the tag to this mcell.  `-p` does this too. |
+| `volume <v>: mcell <p>.<c> has a file with tag <n>, but the tag does not lead to it` | Gives the file tag `<n>` again if nothing else uses it and no other mcell starts a file with it, and a new tag otherwise. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>` | Writes `<n>` into the mcell, if everything else shows that it is that of file `<n>`.  For an empty file see below. |
 | `tag <n>: its mcell <p>.<c> on volume <v> has the tag <m>, and it is not known which file it belongs to` | Nothing.  See below. |
+| `volume <v>: mcell <p>.<c> has a part of file <n>, which has a name, but its tag and its first mcell are lost` | Keeps these mcells and their blocks.  See [A file without its start](#a-file-without-its-start). |
+| `volume <v>: mcell <p>.<c> has a part of file <n>, which can have a name in a directory that is damaged` | Frees the mcells.  `-p` writes no repair. |
+| `volume <v>: mcell <p>.<c> has a part of file <n>, which has a name, but there is no place for its tag` | Frees the mcells and removes the name.  `-p` writes no repair. |
+| `tag <n> is free with sequence <x>, but something of a file with sequence <y> is left` | Gives the free tag the sequence number `<y>`.  See below. |
 
 The exception is a directory that is not damaged and is empty, or has only
 names of the form `#<tag>`, when its tag is free.  A run that ends half way can
@@ -229,7 +247,34 @@ name `#<tag>` in a new `lost+found`.
 
 The mcell can also be a copy of that of file `<m>`, which has overwritten it.
 Then file `<n>` is lost.  `-y` frees its tag, with `tag <n> has no valid mcell`,
-and removes its name.  File `<m>` does not change, and no copy of it is made.
+and removes its name, if the file has no later mcells.  File `<m>` does not
+change, and no copy of it is made.
+
+In the case of `its tag and its first mcell are lost`, the start of the file is
+lost.  The rest is kept.  See
+[A file without its start](#a-file-without-its-start).
+
+The tag of such a file is free.  A new file must not get the same tag with the
+same sequence number, as it would be opened under the old name.  So
+`fsck_advfs` raises the sequence number of the free tag if it is lower.  This
+repair loses nothing, but `-p` does not write it here, because of the other
+error.
+
+Limit: the sequence number of a tag has 15 bits.  The module goes on from 7fff
+to the start again.  So after up to 32,768 new files in the same tag, a kept
+name can open another file.  Finish the repair soon.
+
+Limit: if a directory is damaged so that not all names can be read, its names
+are lost for good.  `-y` then frees later mcells of a file that can have had
+such a name, and exits with 1 if nothing else is left.  `-p` frees none.  The
+same is so for a tag number that the tag directory has no place for, although
+the name can be read.
+
+Limit: if the tag is in use and leads to a first mcell that is destroyed, `-y`
+frees the tag, and says `tag <n> has no valid mcell`.  Then the file counts as
+[one without its start](#a-file-without-its-start): its later mcells and its
+name are kept, and the exit status is 4.  If it has no later mcells, the name is
+removed too.
 
 It is not known which file the mcell belongs to if
 
@@ -239,7 +284,8 @@ It is not known which file the mcell belongs to if
 - one of its blocks is free in the storage bitmap,
 - the owners of all blocks cannot be found out,
 - or file `<m>` cannot be checked: its mcell cannot be read or has another tag,
-  or its tag is free, but a name still leads to it or this run has freed it.
+  or its tag is free, no other first mcell of it is found, and a name still
+  leads to it or this run has freed it.
 
 The mcell can also be the old one of a file that was deleted, when a write was
 lost.  So unless the attributes name file `<n>`, it is also not known if
@@ -263,12 +309,92 @@ can use the file then`.  `-y` still writes `<n>` into the mcell, but takes away
 all rights of the group and of others.  Check the owner and the mode of the
 file afterwards, and set them with `chown` and `chmod` if they are wrong.
 
-Nothing is left to keep of a file that was deleted, of one without blocks and
-attributes, or of one whose blocks are all in use by others.  Its mcells are
+Nothing is left to keep of a file without a name if it was deleted, if it has
+no blocks and no attributes, or if others use all its blocks.  Its mcells are
 leaks.
 If its tag is still in use, that is an error which needs `-y`:
 `tag <n> leads to no file, and nothing is left of the one that it had`.  A file
 with a damaged extent map is kept, unless it was deleted.
+
+### A file without its start
+
+The tag and the first mcell of a file can be destroyed while its name and later
+mcells are still there.  In every mode `fsck_advfs` says then:
+
+```
+volume <v>: mcell <p>.<c> has a part of file <n>, which has a name, but its tag and its first mcell are lost
+        file <n>: pages <a>-<b> are in blocks <c>-<d> of volume <v>
+directory <d>: "<name>" is tag <n>, which does not lead to its file, but there are mcells of it
+```
+
+The second line comes once for each run of blocks of the file.  After 20 of
+them, the rest is printed only with `-v`.  A line can have these endings, also
+several of them, in this order:
+
+| Ending | Meaning |
+|--------|---------|
+| `, but it can be fewer` | Nothing tells where the run ends.  All blocks that follow, are in use and that no other mcell has are kept and listed with it.  Some of them can be something else.  If something else has blocks in the middle, these are left out and the rest comes on a line of its own. |
+| `, and it is not known if more follow` | The same, but there is no such block behind the first one, or the storage bitmap cannot be read.  In that case nothing is freed. |
+| `, and some of these blocks can be of something else, too` | Another mcell or file has some of them, or can have them. |
+| `, or they are of file <m>, whose map went on there` | The map of file `<m>` was cut in front of this mcell.  So the mcell may have got a wrong tag, and the pages can be those of file `<m>`. |
+
+The last one is known only in the run that cuts the map.  So read the output of
+the first `-y`: a later run no longer says it.  In general a listed page can
+belong to another file if the tag number in an mcell was damaged.  So look at
+the contents before you use them.
+
+At the end comes this, or the number of such files if there are several:
+
+```
+File <n> has a name, but its start is lost.  The rest is kept, as it can be the only copy.  "A file without its start" in fsck_advfs.md tells how to save it and how to go on.
+```
+
+The mcells and their blocks are kept, and other files are not affected.  `-p`
+writes no repair.  `-y` repairs everything else, and exits with 4, also in every
+later run.  The module cannot open or delete such a name: it reports damage
+(`EUCLEAN`), so `rm` does not help.  `-S` leaves the file out.  The first mcell
+had the size and the attributes of the file, so these are lost.  Pages that are
+not in the list are lost too.
+
+What to do:
+
+1. Keep a copy of each volume.  Or at least copy the other files out with `-S`.
+2. Run `fsck_advfs -y -v` with all volumes.  It makes all other repairs and
+   frees nothing of these parts.  Keep the output of this first `-y` in a file
+   on another disk, and read the list.  No later run can tell all of it again.
+
+   ```
+   $ fsck_advfs -y -v <volumes> > /other/disk/first-y.txt
+   ```
+3. Look for the file in a backup.  The name is in the message.
+4. If there is none, copy the listed pages into a new file, one for each lost
+   file.  A page and a block have 8192 bytes each.  Use one `dd` for each line,
+   with the volume that the line names:
+
+   ```
+   $ dd if=<volume> of=part bs=8192 skip=<c> seek=<a> count=<d-c+1> conv=notrunc
+   ```
+
+   The size of the file is not known.  So the last page can have old bytes
+   behind the end of the file.  Look at what is in the pages, above all on lines
+   with one of the endings above.
+5. Then run `fsck_advfs -y --drop-parts` with all volumes.  It frees all such
+   parts of all files of the domain and removes their names.  For each file it
+   says
+   `volume <v>: mcell <p>.<c> has a part of file <n>, which has lost its start, and is not wanted`.
+   Before it frees them, it lists their pages and blocks again, in the same
+   lines as above, and then says
+   `These blocks of file <n> become free if nothing else uses them.  Only the first run with -y could tell if they can be of another file.`
+   The first `-y` can have repaired the other file.  Then nothing on the volume
+   shows the doubt any more.  The data is gone then.  The volume ends clean if
+   nothing else is wrong.
+
+`--drop-parts` works only if a plain `-y` has nothing left to repair, and the
+journal needs no replay.  Otherwise it writes nothing, exits with 4 and says:
+
+```
+NOT CLEAN: something else needs a repair first, so nothing was written.  Run fsck_advfs -y without --drop-parts, and read what it says about parts of files: that is what --drop-parts frees.
+```
 
 ### A broken chain of extent mcells
 
