@@ -2726,6 +2726,94 @@ def attrs(rnd, name, old, opts, count):
         judge(get(len(old)), name + ' more attributes after a crash')
     print('%s: %d attributes of %d files' % (name, sum(len(x) for x in a.all.values()), len(a.all)), flush=True)
 
+def damaged_attrs(name, old, opts):
+    """Records of attributes with wrong lengths, and mcells of another file, are errors. Flags of users stay."""
+    put(old)
+    if not mount(opts):
+        return
+    path, names, size = M + '/damaged', ['user.dmg%02d' % i for i in range(8)], 72
+    open(path, 'w').close()
+    for n in names:
+        os.setxattr(path, n, n.encode() * 9)        # 100 bytes each
+    tag = os.stat(path).st_ino
+    umount()
+    good = get(len(old))
+    places = {}
+    for b, first, end in reserved(good, 4):
+        for cell in (b + p * PG + 16 + c * 292 for p in range(end - first) for c in range(28)):
+            if struct.unpack_from('<I', good, cell + 8)[0] != tag or struct.unpack_from('<i', good, cell + 16)[0] <= 0:
+                continue
+            off = 0
+            while off <= 264:
+                n, kind = struct.unpack_from('<HB', good, cell + 24 + off)
+                if not kind:
+                    break
+                if kind == 19:
+                    places.setdefault(cell, []).append((off, n, 'user.' + good[cell + 24 + off + 28:].split(b'\0', 1)[0][:20].decode()))
+                off += (n + 3) // 4 * 4
+    # The mcell that only has attributes, with two of them
+    two = [(c, p) for c, p in places.items() if len(p) == 2 and p[0][0] == 0]
+    if not two:
+        fail('%s: no mcell with two attributes: %s' % (name, places))
+        return
+    cell, ((_, _, one), (off, _, _)) = two[0]
+    rec, deleted = cell + 24, 1 << 57
+    head = lambda n: struct.pack('<HBBQ', n, 19, 0, deleted)
+    for what, at, data in (('length 0', off, head(0)), ('length 4', off, head(4)), ('length 27', off, head(27)),
+                           ('a length behind the mcell', off, head(264 - off + 8)),
+                           ('a header at the end', off, head(264 - off)),
+                           ('another number', -16 + 4, struct.pack('<I', 0x4321)), ('another fileset', -8, struct.pack('<I', 77))):
+        img = bytearray(good)
+        img[rec + at:rec + at + len(data)] = data
+        if what == 'a header at the end':
+            img[rec + 264:rec + 268] = struct.pack('<HBB', 4, 19, 0)
+        put(bytes(img))
+        if not mount(opts):
+            continue
+        try:
+            os.removexattr(path, one)
+            fail('%s: removed an attribute beside one with %s' % (name, what))
+        except OSError as e:
+            if e.errno != errno.EUCLEAN:
+                fail('%s: %s: %s' % (name, what, e))
+        if at == off and os.getxattr(path, one) != one.encode() * 9:
+            fail('%s: %s: another value' % (name, what))
+        # Others can be changed, and nothing waits for ever
+        beside = M + '/beside'
+        open(beside, 'w').close()
+        os.setxattr(beside, 'user.a', b'x')
+        os.removexattr(beside, 'user.a')
+        os.unlink(beside)
+        umount(True)
+        now = get(len(old))
+        if now[rec:rec + 268] != bytes(img[rec:rec + 268]):
+            fail('%s: %s: the mcell has changed' % (name, what))
+    # Programs of Tru64 can set flags for themselves
+    img = bytearray(good)
+    img[rec + 4:rec + 11] = bytes(range(1, 8))
+    for value in b'y' * size, b'z' * 20, b'z' * 1000:
+        put(bytes(img))
+        if not mount(opts):
+            return
+        os.setxattr(path, one, value)
+        if os.getxattr(path, one) != value:
+            fail(name + ': an attribute with flags: another value')
+        umount()
+        now, seen = get(len(old)), []
+        key = one[5:].encode() + b'\0'
+        for b, first, end in reserved(now, 4):
+            area = now[b:b + (end - first) * PG]
+            i = area.find(key)
+            while i >= 0:
+                flags, = struct.unpack_from('<Q', area, i - 24)
+                if area[i - 26] == 19 and not flags & deleted:
+                    seen.append(flags & (1 << 56) - 1)
+                i = area.find(key, i + 1)
+        if seen != [int.from_bytes(bytes(range(1, 8)), 'little')]:
+            fail('%s: flags of an attribute with %d bytes: %s' % (name, len(value), seen))
+        judge(now, name + ' flags of an attribute')
+    print('%s: damaged attributes' % name, flush=True)
+
 def attr_crashes(rnd, name, old, opts, count, seconds):
     """What was synced is there, and of each change all or nothing"""
     put(old)
@@ -2804,6 +2892,7 @@ for name in [c for c in cases if c in me] or cases:
             attr_crashes(rnd, name, old, opts, 20, 80)
         else:
             attrs(rnd, name, old, opts, 1500)
+            damaged_attrs(name, old, opts)
     elif names:
         if crash:
             name_crashes(rnd, name, old, opts, 20, 80)
