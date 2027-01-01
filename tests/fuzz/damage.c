@@ -738,13 +738,14 @@ damage_strange(advfs_dom_t *dom)
 /*
  * The first mcells of a file all have the tag number of another one, or one that
  * nobody has, but not the same sequence number.  The map goes on as long as the
- * number is the same.
+ * number is the same, also behind an mcell without extents.
  */
 static bool
 damage_number(advfs_dom_t *dom)
 {
 	const struct file *x = NULL, *y = NULL;
 	const advfs_cell_ref_t *c;
+	advfs_xtra_xt_t *xx;
 	advfs_mcell_t *mc;
 	uint32_t t, k, n, num, seq;
 
@@ -775,6 +776,25 @@ damage_number(advfs_dom_t *dom)
 		mc->tag.seq = ADVFS_W32(seq);
 		cell_put(dom, c);
 	}
+	if (n < 3U || percent(60))
+		return true;
+	/* One in the middle has no extents, or its first page is that of the
+	 * last one in front of it.  The map goes on behind it, too. */
+	c = &x->f.map.cell[1U + rnd(n - 2U)];
+	mc = cell_get(dom, c);
+	xx = mc == NULL ? NULL : advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
+	    sizeof(*xx), NULL);
+	if (xx == NULL)
+		return true;
+	if (percent(50) || xx->bsXA[0].bfPage == 0) {
+		printf(" empty-%u.%u", c->page, c->cell);
+		xx->xCnt = 0;
+	} else {
+		printf(" page-%u.%u", c->page, c->cell);
+		xx->bsXA[0].bfPage = ADVFS_W32(ADVFS_R32(xx->bsXA[0].bfPage) -
+		    1U);
+	}
+	cell_put(dom, c);
 	return true;
 }
 
