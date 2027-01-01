@@ -297,9 +297,9 @@ $ make -C tests/fuzz compare OLD_FSCK=/absolute/path/to/older/fsck_advfs
 A new `fsck_advfs` must not lose a file that an older one keeps.
 `tests/fuzz/compare.py` lets `tests/fuzz/damage` damage a volume.  Then the
 older and the current `fsck_advfs` each repair a copy of it, once with `-p`
-and once with `-y`.  Both run `-y` twice on their copy.
+and once with `-y`.  Both run `-y` twice on their copy, and after that `-p`.
 
-There are eight kinds of damage.  With `dir` and `any`, another file mostly
+There are nine kinds of damage.  With `dir` and `any`, another file mostly
 gets the blocks of one file, and the tag of that file is damaged.  `dir` also
 damages one directory and its parent.  `any` also damages other files, and
 sometimes the root.  `map` mixes up two extent maps: one to three mcells get
@@ -315,7 +315,10 @@ slot is damaged.  In half of the volumes one or two of its mcells also lead to
 the wrong next mcell, of another file or of the same one.  `parts` damages one
 or two files with at least 3 mcells: mostly the tag slot and the tag in the
 first mcell, and then 1 to 3 other things, such as the tag, page numbers or
-next mcell of an mcell, or the size.  `word` changes only
+next mcell of an mcell, or the size.  `number` takes a file with at least 3
+mcells and gives the first of them all the same wrong tag number, mostly that of
+another file, but not all the same sequence number.  Mostly the file's own tag
+slot is damaged too.  `word` changes only
 one word of 4 bytes: mostly in an mcell that is in use, else in the first page
 of a directory.
 
@@ -323,9 +326,9 @@ For `dir`, `any`, `tags` and `word` the volumes are 60 small new ones, to which
 `damage build` adds files and directories, and volumes of
 [tests/old-volumes](../../tests/old-volumes/README.md).  For `map` they are 40
 new ones from `damage long`, with two or three files whose extent maps have 3
-to 6 mcells.  For `first`, `strange` and `parts` about 70 % are volumes of
-`tests/old-volumes` with two devices, where the module writes first mcells
-without extents, and the rest are those of `damage long`.
+to 6 mcells.  For `first`, `strange`, `parts` and `number` about 70 % are
+volumes of `tests/old-volumes` with two devices, where the module writes first
+mcells without extents, and the rest are those of `damage long`.
 
 It fails if the current `fsck_advfs` loses a file that the older one keeps, or
 ends with a status other than 0, 1, 4 or 8.  A file under another tag is not
@@ -338,21 +341,21 @@ mcell.  With `first` and `parts`, a file of the older one counts only if it is
 as it was before the damage.  So a file with only the first pages of one that
 the current one has whole is not lost.
 
-With `strange` and `word` the files are also compared page by page.  The current
-`fsck_advfs` copies out all files with `-S`: once from the volume before the
-damage, and once from each of the two repaired ones.  Only the contents of the
-pages of 8 KiB count, not in which file or at which place they are.  Zeros at
-the end of a page are ignored, and so are pages with only zeros.  A page is
-`less` if a file had it before the damage and a file of the older one still has
-it, but no file of the current one.  A page that the current one names is not
-counted.  For this, `-n -v` is run on the volume that it repaired, and the
-blocks of the lines with `are in blocks` are read.  A repair that the current
-one refuses, with status 4 or 8 and nothing written, is not compared.  Any page
-that is `less` makes the run fail.
+With `strange`, `word` and `number` the files are also compared page by
+page.  The current `fsck_advfs` copies out all files with `-S`: once from the
+volume before the damage, and once from each of the two repaired ones.  Only
+the contents of the pages of 8 KiB count, not in which file or at which place
+they are.  Zeros at the end of a page are ignored, and so are pages with only
+zeros.  A page is `less` if a file had it before the damage and a file of the
+older one still has it, but no file of the current one.  A page that the
+current one names is not counted.  For this, `-n -v` is run on the volume that
+it repaired, and the blocks of the lines with `are in blocks` are read.  A
+repair that the current one refuses, with status 4 or 8 and nothing written, is
+not compared.  Any page that is `less` makes the run fail.
 
-For these two kinds, a file that is missing counts as lost only if some page of
-the volume is `less`, of this file or of another one.  Directories count as with
-the other kinds.
+For these three kinds, a file that is missing counts as lost only if some page
+of the volume is `less`, of this file or of another one.  Directories count as
+with the other kinds.
 
 It also fails with these results:
 
@@ -365,6 +368,9 @@ It also fails with these results:
   that the older one has kept no longer leads to its file.
 - `AGAIN`: the second `-y` of the current one changes the volume, that of the
   older one does not.
+- `STUCK`: the first `-y` ends with status 0 or 1, but `-p` after the second
+  one, as at the next boot, does not end with 0.  It fails only if the older one
+  does not have the same.
 
 With `tags` it also fails if the current `fsck_advfs` has `freed` something,
 even if the older one does the same.  This is a file that had a name and that
@@ -378,20 +384,21 @@ same for the older `fsck_advfs`.  It fails, with `CHANGED`, only if
 the current one does this and the older one does not.
 
 At the end there is a table of counts for each kind, with `-p` and `-y` apart.
-`unmountable` is `NO MOUNT`, `nameless` is `NO NAME`, and `again before` is a
-second `-y` of the older one that changes the volume.  Some lines are only
+`unmountable` is `NO MOUNT`, `nameless` is `NO NAME`, and `stuck` is `STUCK`.
+`again before` is a second `-y` of the older one that changes the volume, and
+`stuck before` is `STUCK` of the older one.  Some lines are only
 information: `more` for files that only the current one keeps, `names` for
 names that are gone (not the `#<tag>` names), `refuses` for refused repairs
 where the older one wrote, and `writes` where only the current one wrote.
 
 `SEED` is the number of the first volume, 1 if not set.  `RUNS` is how many
-numbers are taken, 1000 if not set.  Each is run with all eight kinds.
+numbers are taken, 1000 if not set.  Each is run with all nine kinds.
 `JOBS` is the number of processes, by default the number of CPUs.
 
 The script has `-k dir`, `any`, `map`, `tags`, `first`, `strange`, `parts`,
-`word` or `all`, the default, and `-o file`, which writes a line for each
-volume with a difference.  To repeat one volume, give its number, a count of 1
-and its kind, after `make compare` has built the programs:
+`number`, `word` or `all`, the default, and `-o file`, which writes a line for
+each volume with a difference.  To repeat one volume, give its number, a count
+of 1 and its kind, after `make compare` has built the programs:
 
 ```
 $ cd tests/fuzz
