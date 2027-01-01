@@ -150,10 +150,33 @@ def umount():
         time.sleep(0.2)
     raise Bad("umount: " + p.stderr)
 
+LOST = re.compile(r"^\[LEAK\] volume \d+: blocks (\d+)-(\d+) are allocated, but nothing uses them$", re.M)
+
+def lost_blocks():
+    """See check() in load.py: version 4 can lose the new blocks of a file that got more than 8
+    new areas at one fsync(). That is known, and -p gives the space back. Nothing else may
+    be wrong."""
+    cmd = ["/opt/advfs/fsck_advfs", "-n", "--strict", DEV]
+    text = subprocess.run([cmd[0], "-v", *cmd[1:]], capture_output=True, text=True, errors="replace").stdout
+    n = re.search(r"^NOT CLEAN: (\d+) leaks, ", text, re.M)
+    odd = [l for l in text.splitlines() if re.match(r"\[(?!OK)", l) and not LOST.match(l)]
+    if not n or odd or int(n[1]) != len(LOST.findall(text)):
+        return False
+    out("known: blocks that no file has:",
+        sum(int(b) - int(a) + 1 for a, b in LOST.findall(text)), "in", n[1], "areas")
+    tally("checks with lost blocks (known)")
+    run(cmd[0], "-p", DEV, ok=(0, 1))
+    run(*cmd)
+    return True
+
 def fsck(when):
     try:
         if FS in ("v4", "v5"):
-            run("/opt/advfs/fsck_advfs", "-n", "--strict", DEV)
+            try:
+                run("/opt/advfs/fsck_advfs", "-n", "--strict", DEV)
+            except Bad:
+                if FS != "v4" or not lost_blocks():
+                    raise
         elif FS == "ext4":
             run("e2fsck", "-fn", DEV)
         elif shutil.which("xfs_repair"):

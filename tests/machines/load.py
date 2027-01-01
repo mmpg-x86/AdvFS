@@ -213,7 +213,7 @@ def check(vols, when):
     try:
         run(fsck, "-n", "--strict", *vols)
     except Bad as e:
-        text = run(fsck, "-n", "--strict", *vols, ok=range(-64, 256))  # all of it
+        text = run(fsck, "-n", "-v", "--strict", *vols, ok=range(-64, 256))  # all of it
         if not only_blocks(text):
             raise Bad(f"after {when}: {e}")
         # Known: a file that gets more than 8 new areas at one fsync() has them marked before
