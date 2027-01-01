@@ -1,16 +1,16 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# The data of new blocks at the end of a file cannot be written. They still have
-# what another file has left there, and the file must never show that. What is
-# written to the file later, and is good, must stay. For scripts/qemu-xfstests.sh, which runs it in a
-# VM:
+# The data of new blocks at the end of a file cannot be written, or the memory
+# that has them fails before. They still have what another file has left there,
+# and the file must never show that. What is written to the file later, and is
+# good, must stay. For scripts/qemu-xfstests.sh, which runs it in a VM:
 #   scripts/qemu-xfstests.sh <bzImage> <advfs.ko> tests/vm/failed-data.sh
 # MKFS_OPTIONS are for mkfs.advfs. tru64-failed-data.sh is this file too, and uses
 # volumes in the layout of Tru64.
 set -u
 umount /mnt/test 2>/dev/null
 cat > /tmp/failed.py <<'P'
-import ctypes, errno, fcntl, hashlib, mmap, os, struct, subprocess, sys, threading, time
+import ctypes, errno, fcntl, hashlib, mmap, os, signal, struct, subprocess, sys, threading, time
 libc = ctypes.CDLL(None, use_errno=True)
 TRU64 = len(sys.argv) > 1
 MOUNT = ['mount', '-t', 'advfs', '-o', 'tru64_write' if TRU64 else 'defaults']
@@ -266,6 +266,34 @@ def emergency():
     run('umount', M)
     print('emergency', flush=True)
 
+def bad_memory(name, fd, first):
+    """The memory of some pages fails before they are written. Their data are lost, and nothing else."""
+    data = OLD + NEW
+    gone = first // 4096 * 4096, first // 4096 * 4096 + 5 * 4096, len(data) // 4096 * 4096
+    for at in gone:
+        pid = os.fork()                 # the page is dirty and mapped: the kernel kills who has it
+        if not pid:
+            with mmap.mmap(fd, min(4096, len(data) - at), prot=mmap.PROT_READ, offset=at) as m:
+                m.madvise(100)          # MADV_HWPOISON
+            os._exit(0)
+        status = os.waitpid(pid, 0)[1]
+        if status not in (0, signal.SIGBUS):
+            fail('%s: madvise: %#x' % (name, status))
+    if OTHER in os.pread(fd, 1 << 20, 0):
+        fail(name + ': a read has old contents of the disk')
+    if try_fsync(fd) != errno.EIO:
+        fail(name + ': no error from fsync')
+    good(name, fd)
+    os.close(fd)
+    remount()
+    want = Want(data, len(data))
+    for at in gone:
+        want.zeros[max(at, len(OLD)):at + 4096] = bytes(min(at + 4096, len(data)) - max(at, len(OLD)))
+    look(name, want, 0o644)
+    print('%s: %d bytes' % (name, len(want)), flush=True)
+    run('umount', M)
+    run('dmsetup', 'remove', 'failed')
+
 def read_only(name, fd):
     """There are blocks that could not be cleared either. Nobody writes to the volume after a remount."""
     if try_fsync(fd) != errno.EIO:
@@ -307,6 +335,9 @@ def test(how, tail):
     where = blocks(fd, first)
     if not where or max(a + n for a, n in where) * 512 > USED:
         sys.exit('FAIL: the new blocks of the file: %s' % where)
+    if how == 'memory':
+        bad_memory(name, fd, first)
+        return
     switch(where)
     if how in ('held', 'held, then good', 'synced direct'):
         gone = Want(OLD + NEW, len(OLD))
@@ -456,7 +487,8 @@ def test(how, tail):
 
 for how in ('fsync', 'sync', 'append', 'gap', 'direct', 'inside', 'again', 'evicted', 'evicted append', 'evicted inside',
             'closed', 'shorter', 'old size', 'held', 'held, then good',
-            'synced direct', 'moved', 'late', 'still broken', 'read-only', 'metadata', 'metadata, synced direct'):
+            'synced direct', 'moved', 'late', 'still broken', 'read-only', 'metadata', 'metadata, synced direct',
+            'memory'):
     if TRU64 and how == 'moved':
         continue             # they have no way to do that
     for tail in False, True:

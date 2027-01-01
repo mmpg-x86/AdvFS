@@ -143,6 +143,13 @@ static sector_t advfs_bmap(struct address_space *mapping, sector_t block)
 	return iomap_bmap(mapping, block << shift, ADVFS_IOMAP) >> shift;
 }
 
+static int advfs_error_remove_folio(struct address_space *mapping,
+    struct folio *folio)
+{
+	return advfs_uw_remove_folio(mapping, folio,
+	    &ADVFS_I(mapping->host)->uw);
+}
+
 const struct address_space_operations advfs_aops = {
 	.bmap             = advfs_bmap,
 	.swap_activate    = advfs_swap_activate,
@@ -154,7 +161,7 @@ const struct address_space_operations advfs_aops = {
 	.invalidate_folio = iomap_invalidate_folio,
 	.migrate_folio    = filemap_migrate_folio,
 	.is_partially_uptodate = iomap_is_partially_uptodate,
-	.error_remove_folio = generic_error_remove_folio,
+	.error_remove_folio = advfs_error_remove_folio,
 };
 
 /* ------------------------------------------------------------------ */

@@ -229,6 +229,12 @@ static int t64_writepages(struct address_space *mapping,
 	return iomap_writepages(&ctx.wpc);
 }
 
+static int t64_error_remove_folio(struct address_space *mapping,
+    struct folio *folio)
+{
+	return advfs_uw_remove_folio(mapping, folio, &T64_I(mapping->host)->uw);
+}
+
 const struct address_space_operations t64_rw_aops = {
 	.read_folio	= t64_read_folio,
 	.readahead	= t64_readahead,
@@ -238,7 +244,7 @@ const struct address_space_operations t64_rw_aops = {
 	.invalidate_folio = iomap_invalidate_folio,
 	.migrate_folio	= filemap_migrate_folio,
 	.is_partially_uptodate = iomap_is_partially_uptodate,
-	.error_remove_folio = generic_error_remove_folio,
+	.error_remove_folio = t64_error_remove_folio,
 };
 
 /* See advfs_dio_write_end_io() */
