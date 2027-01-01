@@ -276,6 +276,9 @@ done
 # Tests load these with modprobe
 V=$(cat "$BUILD/include/config/kernel.release")
 mkdir -p "$I/opt/lib/modules/$V"
+# xfstests skips tests if it cannot read which options the kernel has. Not each
+# kernel has /proc/config.gz.
+install -D -m 644 "$BUILD/.config" "$I/boot/config-$V"
 for m in scsi/scsi_common scsi/scsi_mod scsi/sd_mod scsi/scsi_debug md/dm-zero; do
 	[ ! -f "$BUILD/drivers/$m.ko" ] ||
 		cp "$BUILD/drivers/$m.ko" "$I/opt/lib/modules/$V/"
