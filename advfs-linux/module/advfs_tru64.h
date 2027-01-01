@@ -566,6 +566,8 @@ struct t64_tagmap *t64_txn_new_tag(struct super_block *sb,
     const struct t64_set *set, struct t64_tag *tag);
 int t64_txn_unuse_tag(struct super_block *sb, const struct t64_set *set,
     u32 tag, u32 seq);
+int t64_txn_reuse_tag(struct super_block *sb, const struct t64_set *set,
+    u32 tag, u32 seq);
 int t64_txn_free_tag(struct super_block *sb, const struct t64_set *set,
     u32 tag, u32 seq);
 int t64_grow_tags(struct super_block *sb, struct t64_set *set);
@@ -622,6 +624,7 @@ extern const struct inode_operations t64_rw_dir_iops;
 /* advfs_tru64_del.c */
 int t64_can_delete(struct inode *inode);
 int t64_txn_delete(struct inode *inode);
+int t64_txn_undelete(struct inode *inode, struct inode *dir);
 void t64_delete_inode(struct inode *inode);
 void t64_finish_deleted(struct super_block *sb);
 

@@ -1190,6 +1190,22 @@ int t64_txn_unuse_tag(struct super_block *sb, const struct t64_set *set,
 	return 0;
 }
 
+/* It has got a name again */
+int t64_txn_reuse_tag(struct super_block *sb, const struct t64_set *set,
+    u32 tag, u32 seq)
+{
+	struct t64_tagdir_hdr *h = t64_txn_tag_page(sb, set, tag / T64_TAGS_PG);
+	struct t64_tagmap *map;
+
+	if (IS_ERR(h))
+		return PTR_ERR(h);
+	map = t64_tagmap_at(h, tag, seq & ~T64_TD_IN_USE);
+	if (!map)
+		return -EUCLEAN;
+	map->seq = cpu_to_le16(seq);
+	return 0;
+}
+
 /* The next file can have this tag, with another sequence number. Changes two
  * pages. */
 int t64_txn_free_tag(struct super_block *sb, const struct t64_set *set, u32 tag,

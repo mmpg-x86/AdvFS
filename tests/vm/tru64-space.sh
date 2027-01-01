@@ -1580,7 +1580,7 @@ class Names:
         return os.fsdecode(name + b'-' + fill if fill else name)
 
     def op(self, rnd, kind=None):
-        kinds = ['file', 'file', 'file', 'empty', 'dir', 'symlink', 'long symlink', 'link', 'node']
+        kinds = ['file', 'file', 'file', 'tmpfile', 'tmpfile', 'empty', 'dir', 'symlink', 'long symlink', 'link', 'node']
         kind = kind or rnd.choice(kinds + ['rename'] * 4 + ['remove'] * (4 if len(self.all) < self.many else 14))
         if kind == 'remove':
             return self.remove(rnd)
@@ -1645,11 +1645,33 @@ class Names:
             else:
                 want['mode'] = stat.S_IFREG | rnd.choice((0o644, 0o600, 0o755))
                 want['data'] = b'' if kind == 'empty' else pattern(rnd, path, 0, rnd.randrange(1, 30000))
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, want['mode'] & 0o777)
-                self.all[path] = want
-                if os.write(fd, want['data']) != len(want['data']):
-                    fail('%s: short write' % path)
-                os.close(fd)
+                if kind == 'tmpfile':       # without a name
+                    where = d if os.stat(d).st_mode & stat.S_ISGID else rnd.choice([d, M])
+                    fd = os.open(where, os.O_TMPFILE | os.O_RDWR, want['mode'] & 0o777)
+                    if os.fstat(fd).st_nlink:
+                        fail('%s: a new file without a name has a link' % path)
+                else:
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, want['mode'] & 0o777)
+                    self.all[path] = want
+                try:
+                    if os.write(fd, want['data']) != len(want['data']):
+                        fail('%s: short write' % path)
+                    if kind == 'tmpfile' and rnd.random() < 0.4:
+                        if rnd.random() < 0.3:
+                            os.fsync(fd)
+                        # It is never there, so it is deleted when it is closed
+                        self.open.append((fd, path, bytearray(want['data'])))
+                        fd = None
+                        if len(self.open) > 5:
+                            self.close(rnd)
+                        return
+                    if kind == 'tmpfile':
+                        libc = ctypes.CDLL(None, use_errno=True)
+                        if libc.linkat(-100, b'/proc/self/fd/%d' % fd, -100, os.fsencode(path), 0x400):
+                            raise OSError(ctypes.get_errno(), 'linkat')
+                finally:
+                    if fd is not None:
+                        os.close(fd)
             self.all[path] = want
             want['ino'] = os.lstat(path).st_ino
         finally:
@@ -2196,6 +2218,41 @@ def record_behind(name, old, opts):
     umount()
     if 'not free yet' in run('dmesg').stdout:
         fail(name + ': a file was not freed')
+
+def first_name(name, old, opts):
+    """A file without a name gets one in another directory than the one it was
+    opened in, and knows that one then"""
+    put(old)
+    if not mount(opts):
+        return
+    for d in 'one', 'two':
+        os.mkdir(M + '/new-' + d)
+    fd = os.open(M + '/new-one', os.O_TMPFILE | os.O_RDWR, 0o600)
+    os.write(fd, b'first name')
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.linkat(-100, b'/proc/self/fd/%d' % fd, -100, os.fsencode(M + '/new-two/file'), 0x400):
+        fail('%s: first name: %s' % (name, os.strerror(ctypes.get_errno())))
+    os.close(fd)
+    fd = os.open(M + '/new-one', os.O_TMPFILE | os.O_EXCL | os.O_RDWR, 0o600)
+    if not libc.linkat(-100, b'/proc/self/fd/%d' % fd, -100, os.fsencode(M + '/new-two/never'), 0x400):
+        fail(name + ': a file that may not have a name got one')
+    os.close(fd)
+    os.rmdir(M + '/new-one')
+    tag, parent = os.stat(M + '/new-two/file').st_ino, os.stat(M + '/new-two').st_ino
+    umount()
+    img = get(len(old))
+    judge(img, name + ' first name')
+    page, cell, rec = mcell_of(img, tag)
+    rec = cell + 24
+    while rec < cell + 292:
+        size, kind = struct.unpack_from('<HB', img, rec)
+        if kind == 255 or not kind or not size:
+            break
+        rec += (size + 3) // 4 * 4
+    if img[rec + 2] != 255:
+        fail(name + ': first name: no record with the attributes')
+    elif struct.unpack_from('<I', img, rec + 64)[0] != parent:
+        fail('%s: the file is in directory %d and has %d' % (name, parent, struct.unpack_from('<I', img, rec + 64)[0]))
 
 def unlink_mapped(name, old, opts, seconds=20):
     """Writes through a mapping give a file blocks while its name goes"""
@@ -3251,6 +3308,7 @@ for name in [c for c in cases if c in me] or cases:
             tags_stay(name, old, opts)
             empty_records(name, old, opts)
             record_behind(name, old, opts)
+            first_name(name, old, opts)
             unlink_mapped(name, old, opts)
     elif frags and not crash:
         histories(rnd, name, old, opts, 400)

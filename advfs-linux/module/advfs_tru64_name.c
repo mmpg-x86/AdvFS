@@ -23,7 +23,7 @@
 #include <linux/unaligned.h>
 
 #define NAME_CHANGES	14	/* pages that a new file changes */
-#define LINK_CHANGES	3	/* and a new name for a file */
+#define LINK_CHANGES	6	/* and a new name for a file */
 #define UNLINK_CHANGES	7	/* and the end of a name, or of a file */
 #define RENAME_CHANGES	12	/* all of them if it replaces a file */
 #define ENTRY_MIN	20	/* no free entry is made that is smaller */
@@ -547,8 +547,11 @@ static int t64_get_inherit(struct inode *dir, struct t64_inherit *res)
 
 	if (!mc)
 		return -ENOMEM;
+	/* O_TMPFILE comes without the inode lock of the directory */
+	down_read(&T64_I(dir)->attr_sem);
 	rec = t64_find_in_chain(dir->i_sb, false, ti->vd, ti->mcid,
 	    T64_BSR_INHERIT, sizeof(*res), NULL, mc);
+	up_read(&T64_I(dir)->attr_sem);
 	memset(res, 0, sizeof(*res));
 	if (!IS_ERR(rec))
 		memcpy(res, rec, sizeof(*res));
@@ -604,8 +607,10 @@ static int t64_txn_begin_tag(struct super_block *sb, struct t64_set *set)
 	}
 }
 
-static int t64_new_name(advfs_idmap_t *idmap, struct inode *dir,
-    struct dentry *dentry, umode_t mode, dev_t rdev, const char *target)
+/* @dentry: its name, or NULL for a file without one, which is open as @file */
+static int t64_new_file(advfs_idmap_t *idmap, struct inode *dir,
+    struct dentry *dentry, struct file *file, umode_t mode, dev_t rdev,
+    const char *target)
 {
 	struct t64_new new = { .rdev = rdev, .target = target };
 	const int links = S_ISDIR(mode) ? 1 : 0;
@@ -624,7 +629,7 @@ static int t64_new_name(advfs_idmap_t *idmap, struct inode *dir,
 	err = t64_no_acl(dir);
 	if (!err)
 		err = t64_get_inherit(dir, &new.inherit);
-	if (!err)
+	if (!err && dentry)
 		err = t64_find_slot(dir, dentry->d_name.len, &slot);
 	if (err)
 		return err;
@@ -646,11 +651,19 @@ static int t64_new_name(advfs_idmap_t *idmap, struct inode *dir,
 		goto fail;
 	err = t64_txn_new_file(dir, inode, &new);
 	if (!err)
-		err = t64_txn_name(dir, &slot, &dentry->d_name, inode, links,
-		    now);
+		err = dentry ? t64_txn_name(dir, &slot, &dentry->d_name, inode,
+		    links, now) : t64_txn_nlink(inode, 0, now);
 	if (err) {
 		t64_txn_abort(sb);
 		goto fail;
+	}
+	if (!dentry) {
+		T64_I(inode)->deleting = true;
+		t64_txn_commit(sb);
+		/* This takes the link away */
+		d_tmpfile(file, inode);
+		unlock_new_inode(inode);
+		return 0;
 	}
 	t64_dir_changed(dir, links, now);
 	t64_txn_commit(sb);
@@ -665,6 +678,22 @@ fail:
 	else
 		iget_failed(inode);
 	return err;
+}
+
+static int t64_new_name(advfs_idmap_t *idmap, struct inode *dir,
+    struct dentry *dentry, umode_t mode, dev_t rdev, const char *target)
+{
+	return t64_new_file(idmap, dir, dentry, NULL, mode, rdev, target);
+}
+
+static int t64_tmpfile(advfs_idmap_t *idmap, struct inode *dir,
+    struct file *file, umode_t mode)
+{
+	int err = T64_SB(dir->i_sb)->jnl ? 0 : -EROFS;
+
+	if (!err)
+		err = t64_new_file(idmap, dir, NULL, file, mode, 0, NULL);
+	return finish_open_simple(file, err);
 }
 
 static int t64_mknod(advfs_idmap_t *idmap, struct inode *dir,
@@ -729,6 +758,8 @@ static int t64_link(struct dentry *old, struct inode *dir,
 	err = t64_txn_name(dir, &slot, &dentry->d_name, inode, 0, now);
 	if (!err)
 		err = t64_txn_nlink(inode, inode->i_nlink + 1, now);
+	if (!err && !inode->i_nlink)
+		err = t64_txn_undelete(inode, dir);
 	if (err) {
 		t64_txn_abort(sb);
 		return err;
@@ -736,6 +767,7 @@ static int t64_link(struct dentry *old, struct inode *dir,
 	t64_dir_changed(dir, 0, now);
 	inode_set_ctime_to_ts(inode, now);
 	inc_nlink(inode);
+	T64_I(inode)->deleting = false;
 	t64_txn_commit(sb);
 	ihold(inode);
 	d_instantiate(dentry, inode);
@@ -1002,6 +1034,7 @@ const struct inode_operations t64_rw_dir_iops = {
 	.rmdir		= t64_rmdir,
 	.rename		= t64_rename,
 	.mknod		= t64_mknod,
+	.tmpfile	= t64_tmpfile,
 	.getattr	= t64_getattr,
 	.setattr	= t64_setattr,
 	.listxattr	= t64_listxattr,

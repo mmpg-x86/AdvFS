@@ -12,6 +12,8 @@
  * After a crash the list has the files that were not finished. The next mount
  * for writing does that, and Tru64 does it too.
  *
+ * A file from O_TMPFILE is made in this state, and leaves it if it gets a name.
+ *
  * The list is doubly linked, from the record BSR_DEF_DEL_MCELL_LIST in the first
  * mcell of the BMT through the records BSR_XTNTS. 0 is the end.
  */
@@ -157,6 +159,44 @@ int t64_txn_delete(struct inode *inode)
 	memset(xr->del_rst, 0, sizeof(xr->del_rst));
 	err = t64_txn_unuse_tag(sb, ti->set, inode->i_ino, inode->i_generation);
 	return err ? err : t64_txn_list_add(sb, ti->mcid);
+}
+
+/*
+ * A file from O_TMPFILE gets its first name in this transaction, in @dir. Until
+ * now it was a deleted file that is open. Changes MARK_CHANGES pages. After its
+ * end the caller clears ti->deleting.
+ */
+int t64_txn_undelete(struct inode *inode, struct inode *dir)
+{
+	const struct t64_inode *ti = T64_I(inode);
+	const struct t64_mcell_at at = { .vd = ti->vd, .mcid = ti->mcid };
+	struct super_block *sb = inode->i_sb;
+	struct t64_bf_attr *attr;
+	struct t64_stat *st;
+	__le32 *me;
+	int err;
+
+	attr = t64_txn_rec(sb, false, at, T64_BSR_ATTR, sizeof(*attr));
+	if (IS_ERR(attr))
+		return PTR_ERR(attr);
+	if (attr->state != cpu_to_le32(T64_BSRA_DELETING))
+		return -EUCLEAN;
+	attr->state = cpu_to_le32(T64_BSRA_VALID);
+	err = t64_txn_list_del(sb, ti->mcid);
+	if (err)
+		return err;
+	me = t64_txn_links(sb, ti->mcid);
+	if (IS_ERR(me))
+		return PTR_ERR(me);
+	me[0] = me[1] = 0;
+	/* It can have been opened in another directory */
+	st = t64_txn_stat(inode);
+	if (IS_ERR(st))
+		return PTR_ERR(st);
+	st->dir_tag.num = cpu_to_le32((u32)dir->i_ino);
+	st->dir_tag.seq = cpu_to_le32(dir->i_generation);
+	return t64_txn_reuse_tag(sb, ti->set, inode->i_ino,
+	    inode->i_generation);
 }
 
 /* The blocks are free. Free the mcells, the last ones together with the tag. */
