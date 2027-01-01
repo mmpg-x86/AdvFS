@@ -585,7 +585,8 @@ metadata looks newer on the disk if both of these are true:
 This is not a proof. A change can put back what was there before, such as the
 removal of a new file. Then a page that was never written looks newer. In
 simulated power cuts on 6.18.44, these two conditions alone refused 137 of 540
-healthy volumes. With the two below, 0 of 540 were refused.
+healthy volumes. With more conditions on the records, 0 of 540 were refused.
+That was measured before the last change of these conditions.
 
 These were logs that the module wrote. Tru64 can have several pages of the log
 on their way to the disk at once. On such logs the rule also refuses a few real
@@ -593,18 +594,29 @@ power cuts: 27 of 4,144 in a simulation by the tests of `fsck_advfs`, and none
 where only one page was on its way. Nothing is lost by that: a read-only mount
 works, and `fsck_advfs -y` replays the log.
 
-So a lost record counts only if both of these are true too:
+So more is needed. The module writes a record only when the one before it is
+durable. So a record that begins behind the first missing one shows that the
+missing one was on the disk and was damaged later. Where the first missing
+record can begin depends on the last page that counts:
 
-- It was durable. The module writes a record only when the one before it is
-  durable. So if another record begins on a page behind the first missing one,
-  that one was on the disk and was damaged later. The first missing one begins
-  on the last good page or the one after it. So the module takes no record of
-  these two pages unless one begins further on.
-- No page lacks what the record changed. Later records are looked at first, and
-  a byte that a later record has overwritten does not count as lacking.
+- If that page is complete, it begins on that page or the next one. Only a
+  record that begins further on shows that it was durable.
+- If that page has lost its own last record, that is the missing one. A record
+  that begins on the next page shows that already.
 
-fsck_advfs has to get the same rule. Its present rule is the first two
-conditions only.
+A page that looks newer counts if one of these two rules says so:
+
+- The module's rule, for each record: a record that begins behind the first
+  missing record was seen, and no page lacks what the record that changed this
+  page has changed. Later records are looked at first, and a byte that a later
+  record has overwritten does not count as lacking.
+- The rule of `fsck_advfs`, over all records that can be read whole: at least
+  one record that begins behind the first missing record is on the disk and
+  none of these is lacking, or at least 8 records are on the disk and at most a
+  quarter as many are lacking.
+
+So the module refuses each log that `fsck_advfs -p` refuses as older than the
+disk. It can also refuse one that `fsck_advfs -p` replays.
 
 | Case | What happens |
 |---|---|
@@ -614,13 +626,29 @@ conditions only.
 | A gap, and no page is newer | Mounts as after any crash |
 | After a clean unmount | No search. A log with a damaged end that has changes is not replayed, as before. The domain then does not get writable |
 
-The limit: damage of the newest page or the newest record of the log looks like
-a crash. Then the volume mounts and the last changes are lost, or the mount is
-refused because the bitmap of the free blocks does not fit. Damage elsewhere
-can also go unnoticed, if it hides too much of a change.
+The 27 of 4,144 above are for the rule of `fsck_advfs`. How many more the rule
+of the module refuses on logs that Tru64 wrote was not measured.
+
+The limits were measured in the simulator `tests/t64sim` with 3,200 random
+histories. No crash without damage was refused. One page of the log among the
+three before the newest was damaged after a crash:
+
+- Where the disk already had all changes and the replay put pages back, a bit
+  less than half of the cases were seen (2,597 of 5,779).
+- Where the writes to their places were still going on at the crash, far fewer
+  were seen (20 of 318, in a run with 5,000 histories).
+
+The main reason, for about 3 of 4 of the unseen cases in a sample of 400
+histories: no record begins behind the damaged page, because the last record is
+longer than a page and only goes on there. That looks exactly like a power cut
+in the middle of the last write, so nothing can tell them apart. Another reason
+is that a page lacks some change of the later record because it had not been
+written yet. In the unseen cases the mount works and some metadata is older
+than before. Damage of the newest page or record can also make the mount fail,
+because the bitmap of the free blocks does not fit.
 
 The tests are `set_back()` and `torn_record()` in `tests/vm/tru64-space.sh`,
-run by `tests/vm/tru64-names-crash.sh`.
+run by `tests/vm/tru64-names-crash.sh`, and `tests/t64sim`.
 
 ## Lock order
 
@@ -680,4 +708,4 @@ When a file is read in:
 | The mode of a file with a `DEC_` property | Cannot be changed |
 | ACLs, `trusted.*` and `security.*` | Not supported for now, setting one gets `EOPNOTSUPP`. See [the decision](tru64_layout.md#acls-and-other-namespaces) |
 | Large directories | No index is made |
-| A damaged newest page or record of the log | It looks like a crash. The last changes are lost, or the mount is refused, see [above](#a-damaged-log-after-a-crash) |
+| A damaged page or record near the end of the log | Often it looks like a crash. The mount works with some metadata older than before, or it is refused, see [above](#a-damaged-log-after-a-crash) |
