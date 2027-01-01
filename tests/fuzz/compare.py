@@ -8,26 +8,28 @@
 
 The kinds are dir, any, map, tags, first (the first mcells of files with more of
 them, also on two volumes), strange (many mcells of such a file have the tags of
-others, or lead to theirs), parts (several kinds of damage in such a file), word
+others, or lead to theirs), parts (several kinds of damage in such a file),
+number (the first mcells of such a file have the same wrong tag number), word
 (only one word is wrong) and all.
 
-For each number from first on, and for each kind of damage, a volume is
-damaged and repaired with -p and -y by both.  The exit status is 1 if the new one
-has lost something, or says that nothing is wrong any more with a domain that
+For each number from first on, and for each kind of damage, a volume is damaged
+and repaired with -p and -y by both.  The exit status is 1 if the new one has
+lost something, or says that nothing is wrong any more with a domain that
 cannot be mounted.  The same if only the new one says so after it has changed a
-file with the damage of map or first.  A repair with -p that the
-new one refuses is no loss, as -y is still possible.  With strange and word it
+file with the damage of map or first.  A repair with -p that the new one
+refuses is no loss, as -y is still possible.  With strange, word and number it
 also is a loss if a page that a file had before is in no file any more, and the
 new one does not say where it is, but the old one still has it in a file.  With
-damage of the tag
-directory it also is a loss if the new one frees a file that was good before the
-damage and is still complete, also when the old one does the same.  With -o
-there is a line for each volume with a difference.
+damage of the tag directory it also is a loss if the new one frees a file that
+was good before the damage and is still complete, also when the old one does
+the same.  With -o there is a line for each volume with a difference.
 
 Both repair each volume twice with -y.  It is a loss if the new one then has
 freed a block with a page of a file that the old one keeps, or if its second run
 changes the volume, but not that of the old one.  With parts it also is one if
 it says that all is well, but a name leads to nothing that the old one has kept.
+It also is one if after a -y that ended with 0 or 1, and a second -y, -p does
+not end with 0 for the new one only.
 """
 
 import argparse
@@ -279,9 +281,11 @@ def compare(job):
     rng = random.Random(seed)
     x = rng.random()
     base = rng.choice(volumes['long' if kind == 'map' or
-                              kind in ('first', 'strange', 'parts') and
+                              kind in ('first', 'strange', 'parts', 'number')
+                              and
                               x < .3 else
-                              'two' if kind in ('first', 'strange', 'parts')
+                              'two' if kind in ('first', 'strange', 'parts',
+                                                'number')
                               else
                               'new' if x < .76 else 'clean' if x < .9 else
                               'other'])
@@ -316,12 +320,13 @@ def compare(job):
             # Without a name, and with blocks that others have as well, a file
             # looks like one that was deleted
             good = {t: x for t, x in good.items() if t in named}
-        if kind in ('strange', 'word'):
+        if kind in ('strange', 'word', 'number'):
             had = pages(base, tmp)
         if base[0] not in file_blocks:
             file_blocks[base[0]] = contents(base, 'F')
         for mode in '-p', '-y':
             got, wrong, left, again, blocks = {}, {}, {}, {}, {}
+            stuck = {}
             for who, prog in ('old', args.old), ('new', args.new):
                 vols = [os.path.join(tmp, '%s%d' % (who, i))
                         for i in range(len(base))]
@@ -339,6 +344,9 @@ def compare(job):
                     fsck(prog, mode, vols)
                     again[who] = data(vols) != was
                     blocks[who] = contents(vols, 'A')
+                    # As at the next boot.  Nothing is left to do.
+                    stuck[who] = rc in (0, 1) and \
+                        fsck(prog, '-p', vols)[0] != 0
             # Of the new one: a domain without errors that cannot be mounted
             mount = rc in (0, 1) and subprocess.run(
                 [DAMAGE, 'supers', *vols]).returncode != 0
@@ -359,9 +367,9 @@ def compare(job):
                 # new one
                 lost = [x for x in lost if x[1][0] == DIR or
                         x[1] in first.values() and x[1] not in f2.values()]
-            gone = kind in ('strange', 'word') and not refuses and \
+            gone = kind in ('strange', 'word', 'number') and not refuses and \
                 less(had, left, tmp)
-            if kind in ('strange', 'word') and not gone:
+            if kind in ('strange', 'word', 'number') and not gone:
                 # Its pages are in another file, or the new one names them
                 lost = [x for x in lost if x[1][0] == DIR]
             gave = len(file_blocks[base[0]] & blocks['old'] - blocks['new']) \
@@ -373,6 +381,8 @@ def compare(job):
                 'nameless': nameless,
                 'again': bool(again) and again['new'] and not again['old'],
                 'again before': bool(again) and again['old'],
+                'stuck': bool(stuck) and stuck['new'] and not stuck['old'],
+                'stuck before': bool(stuck) and stuck['old'],
                 'less': gone,
                 'freed': [] if refuses else freed2,
                 'old freed': freed1,
@@ -397,7 +407,7 @@ def main():
     p.add_argument('-j', dest='jobs', type=int, default=4)
     p.add_argument('-k', dest='kind',
                    choices=('dir', 'any', 'map', 'tags', 'first', 'strange',
-                            'parts', 'word', 'all'),
+                            'parts', 'number', 'word', 'all'),
                    default='all')
     p.add_argument('-o', dest='log')
     p.add_argument('first', nargs='?', type=int, default=1)
@@ -405,7 +415,7 @@ def main():
     args = p.parse_args()
     args.old, args.new = map(os.path.abspath, (args.old, args.new))
     kinds = ('dir', 'any', 'map', 'tags', 'first', 'strange', 'parts',
-             'word') if args.kind == 'all' else (args.kind,)
+             'number', 'word') if args.kind == 'all' else (args.kind,)
     jobs = [(k, s) for s in range(args.first, args.first + args.count)
             for k in kinds]
     cnt = collections.Counter()
@@ -430,7 +440,8 @@ def main():
                     for what in ('lost', 'less', 'freed', 'old freed', 'more',
                                  'names', 'writes', 'refuses', 'unmountable',
                                  'changed before', 'changed', 'gave away',
-                                 'nameless', 'again', 'again before'):
+                                 'nameless', 'again', 'again before',
+                                 'stuck', 'stuck before'):
                         cnt[k, '%s: %s' % (m, what)] += bool(x[what])
                     cnt[k, m + ': crashed'] += crash
                     differ |= bool(x['lost'] or x['less'] or x['freed'] or
@@ -438,18 +449,20 @@ def main():
                                    x['refuses'] or crash or
                                    x['unmountable'] or x['changed'] or
                                    x['gave away'] or x['nameless'] or
-                                   x['again'] or x['old'] != x['new'])
+                                   x['again'] or x['stuck'] or
+                                   x['old'] != x['new'])
                     worse = x['changed'] and not x['changed before']
                     if x['lost'] or x['less'] or x['freed'] or crash or \
                             x['unmountable'] or worse or x['gave away'] or \
-                            x['nameless'] or x['again']:
+                            x['nameless'] or x['again'] or x['stuck']:
                         failed = True
                         print('LOST' if x['lost'] else 'LESS' if x['less']
                               else 'FREED' if x['freed']
                               else 'CRASH' if crash else 'NO MOUNT'
                               if x['unmountable'] else 'CHANGED' if worse
                               else 'GAVE AWAY' if x['gave away']
-                              else 'NO NAME' if x['nameless'] else 'AGAIN',
+                              else 'NO NAME' if x['nameless']
+                              else 'AGAIN' if x['again'] else 'STUCK',
                               k, r['seed'], r['volume'], m,
                               'exit status', x['old'], x['new'],
                               r['damage'], x['lost'][:3],

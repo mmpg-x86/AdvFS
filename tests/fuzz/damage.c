@@ -9,6 +9,7 @@
  *	damage map seed image ...	mix up the mcells of two extent maps
  *	damage tags seed image ...	damage the tag directory
  *	damage first seed image ...	another tag in the first mcell of a file
+ *	damage number seed image ...	the same wrong tag number in its mcells
  *	damage parts seed image ...	several kinds of damage in one file
  *	damage list image ...		all files, and all names
  *	damage supers image ...		0 if the module takes all superblocks
@@ -734,6 +735,49 @@ damage_strange(advfs_dom_t *dom)
 	return tag || ncell_changed > 0;
 }
 
+/*
+ * The first mcells of a file all have the tag number of another one, or one that
+ * nobody has, but not the same sequence number.  The map goes on as long as the
+ * number is the same.
+ */
+static bool
+damage_number(advfs_dom_t *dom)
+{
+	const struct file *x = NULL, *y = NULL;
+	const advfs_cell_ref_t *c;
+	advfs_mcell_t *mc;
+	uint32_t t, k, n, num, seq;
+
+	for (t = 0; t < 40000U; t++) {
+		x = &file[rnd(nfile)];
+		y = &file[rnd(nfile)];
+		if (x != y && x->f.map.ncell > 2U)
+			break;
+	}
+	if (t == 40000U)
+		return false;
+	printf("file %u:", x->num);
+	if (percent(90))
+		damage(dom, x, x, percent(80) ? TAG_CLEAR : TAG_SEQ);
+	num = percent(80) ? y->num : y->num + nfile;
+	n = percent(20) ? x->f.map.ncell : 2U + rnd(x->f.map.ncell - 1U);
+	seq = y->seq + 1U + rnd(3);
+	for (k = 0; k < n; k++) {
+		c = &x->f.map.cell[k];
+		mc = cell_get(dom, c);
+		if (mc == NULL)
+			continue;
+		/* The first two are mostly the same, and the others often not */
+		if (k > 0 && percent(k == 1U ? 30 : 60))
+			seq = percent(30) ? x->seq : y->seq + rnd(5);
+		printf(" tag-%u.%u-%u.%x", c->page, c->cell, num, seq);
+		mc->tag.num = ADVFS_W32(num);
+		mc->tag.seq = ADVFS_W32(seq);
+		cell_put(dom, c);
+	}
+	return true;
+}
+
 /* A page number or a place in an mcell of a map */
 static void
 part_extent(advfs_dom_t *dom, const advfs_cell_ref_t *c, bool first)
@@ -998,6 +1042,11 @@ do_damage(char *const paths[], int n, const char *kind)
 	}
 	if (nfile > 0 && strcmp(kind, "strange") == 0) {
 		if (!damage_strange(&dom))
+			return 3;
+		goto write;
+	}
+	if (nfile > 0 && strcmp(kind, "number") == 0) {
+		if (!damage_number(&dom))
 			return 3;
 		goto write;
 	}
@@ -1523,7 +1572,7 @@ main(int argc, char *argv[])
 		return do_blocks(argv + 2, argc - 2);
 	if (argc < 4) {
 		fprintf(stderr, "usage: damage build|long|dir|any|map|tags|"
-		    "first|strange|parts|word seed image ...\n"
+		    "first|strange|parts|number|word seed image ...\n"
 		    "       damage list|supers|cells|blocks image ...\n");
 		return 16;
 	}
