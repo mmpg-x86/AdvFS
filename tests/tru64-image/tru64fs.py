@@ -966,6 +966,7 @@ class FileSet:
         self.next_clone = (0, 0)
         self.fresh = {}
         self.files = {}
+        self.deleted = []	# files that the quotas still count
         self.shared = set()
         self.frag_grps = [[NIL32, NIL32] for _ in range(8)]
         self.frag_version = dom.frag_version
@@ -1573,7 +1574,7 @@ class FileSet:
         size = 48 if large else 32
         for q, of in zip(files, ('uid', 'gid')):
             use = {}
-            for n in self.nodes():
+            for n in (*self.nodes(), *self.deleted):
                 if n not in files:
                     u = use.setdefault(getattr(n, of), [0, 0])
                     u[0] += len(n.bf.map) * PGBLKS + n.frag[1] * 2
