@@ -4941,6 +4941,7 @@ test_part_tags(void)
  * file 20, which has no name, comes to lost+found all the same.
  *	1  the tag of the directory is lost, too
  *	2  and its mcell has the tag of file 20
+ *	3  as 0, and the part has six runs that are too long
  */
 static void
 test_part_dir(uint32_t kind)
@@ -4957,6 +4958,8 @@ test_part_dir(uint32_t kind)
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
 	uint32_t off = 0;
+	char line[128];
+	uint32_t i;
 	int rc;
 
 	printf("== a part of a file with a name in a damaged directory, %u\n",
@@ -5002,9 +5005,17 @@ test_part_dir(uint32_t kind)
 	xx->bsXA[0].vdBlk = ADVFS_W32(blk);
 	xx->bsXA[1].bfPage = ADVFS_W32(6);
 	xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+	if (kind == 3) {
+		xx->xCnt = ADVFS_W16(7);
+		for (i = 1; i < 7; i++) {
+			xx->bsXA[i].bfPage = ADVFS_W32(i << 24);
+			xx->bsXA[i].vdBlk = ADVFS_W32(i == 6 ? ADVFS_XTNT_TERM :
+			    blk);
+		}
+	}
 	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 	rc |= advfs_sbm_modify(&dom, 1, blk, 1, true);
-	if (kind > 0) {
+	if (kind == 1 || kind == 2) {
 		memset(&rec, 0, sizeof(rec));
 		rc |= advfs_tag_write(&dom, 21, &rec);
 	}
@@ -5016,14 +5027,22 @@ test_part_dir(uint32_t kind)
 	CHECK(strstr(out, "mcell 2.6 has a part of file 3, which has a name") !=
 	    NULL);
 	CHECK(fsck("-y d.img") == 4);
-	CHECK(strstr(out, "1 errors and 0 leaks are left") != NULL ||
+	CHECK(strstr(out, kind == 3 ? "3 errors and 0 leaks are left" :
+	    "1 errors and 0 leaks are left") != NULL ||
 	    strstr(out, "2 errors and 0 leaks are left") != NULL);
 	CHECK(sh("rm -rf s_d") == 0);
 	CHECK(fsck("-S s_d d.img") == 4);
 	CHECK(sh("cat s_d/lost+found/*20*") == 0);
 	CHECK(strcmp(out, "noname\n") == 0);
+	/* It names them again before they are free */
 	CHECK(fsck("-y --drop-parts d.img") == 1);
-	CHECK(strstr(out, "Freed 1 blocks") != NULL);
+	snprintf(line, sizeof(line), "file 3: pages 5-5 are in blocks %u-%u of "
+	    "volume 1\n", blk, blk);
+	/* Those of kind 3 were too many to tell all, and come free as well */
+	CHECK(kind == 3 || strstr(out, line) != NULL);
+	CHECK(strstr(out, "These blocks of file 3 become free if ") != NULL);
+	CHECK(strstr(out, kind == 3 ? "Freed 6136 blocks" : "Freed 1 blocks") !=
+	    NULL);
 	CHECK(fsck("--strict d.img") == 0);
 }
 
@@ -6061,6 +6080,7 @@ main(void)
 	test_part_dir(0);
 	test_part_dir(1);
 	test_part_dir(2);
+	test_part_dir(3);
 	test_named_cells(false);
 	test_named_cells(true);
 	test_own_tag(false);

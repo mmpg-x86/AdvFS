@@ -4819,16 +4819,16 @@ run_has(const struct ck *ck, const struct volst *s, const advfs_cell_ref_t *c,
  * The next part of a run if nothing tells its end, from block *at of it on: what
  * follows, is in use, and no file and no other mcell has.  Something else can
  * have blocks in the middle.  Returns how many blocks it has, or 0.  Without the
- * owners of all blocks, nothing may be freed.
+ * owners of all blocks, nothing may be freed if this is to keep them.
  */
 static uint32_t
 run_part(struct ck *ck, const struct volst *s, const advfs_cell_ref_t *c,
-    uint32_t blk, uint32_t cnt, uint32_t *at)
+    uint32_t blk, uint32_t cnt, uint32_t *at, bool keep)
 {
 	uint32_t n;
 
 	if (s->sbm == NULL || !map_owners(ck)) {
-		ck->incomplete = true;
+		ck->incomplete = ck->incomplete || keep;
 		return *at == 0 ? 1U : 0;
 	}
 	while (*at < cnt && !run_has(ck, s, c, blk, cnt, *at))
@@ -4859,10 +4859,10 @@ stray_show(struct ck *ck, const struct stray *x, uint32_t page, uint32_t blk,
 		fprintf(ck->opt->out, "        (use -v for more)\n");
 }
 
-/* Claim an mcell and its blocks, so that they stay, and everything else can be
- * repaired */
+/* Say what an mcell has.  With keep, claim it and its blocks, so that they stay,
+ * and everything else can be repaired. */
 static void
-stray_keep(struct ck *ck, struct stray *x, uint32_t *shown)
+stray_keep(struct ck *ck, struct stray *x, bool keep, uint32_t *shown)
 {
 	struct volst *s = vol_st(ck, x->ref.vd);
 	const advfs_extent_t *xt;
@@ -4875,8 +4875,10 @@ stray_keep(struct ck *ck, struct stray *x, uint32_t *shown)
 		ck->incomplete = true;
 		return;
 	}
-	cell_claim(ck, &x->ref, true);
-	x->kept = true;
+	if (keep) {
+		cell_claim(ck, &x->ref, true);
+		x->kept = true;
+	}
 	n = cell_extents(&pg.bsMCA[x->ref.cell], &xt, &next, &raw);
 	if (next.vd == 0 && (next.page != 0 || next.cell != 0))
 		next.vd = x->ref.vd;
@@ -4887,18 +4889,19 @@ stray_keep(struct ck *ck, struct stray *x, uint32_t *shown)
 		if (!sure)
 			(void)cell_run(ck, s, xt, i, n, &next, &blk, &cnt);
 		for (at = 0; (part = sure ? cnt - at : run_part(ck, s,
-		    &x->ref, blk, cnt, &at)) > 0; at += part) {
+		    &x->ref, blk, cnt, &at, keep)) > 0; at += part) {
 			s->nkept += part;
 			if (s->nkept > 4ULL * s->pgs) {
 				/* Random numbers, see cell_owns() */
-				ck->incomplete = true;
+				ck->incomplete = ck->incomplete || keep;
 				return;
 			}
 			shared = false;
 			for (b = blk + at; b - blk - at < part; b++) {
 				shared |= bit_get(s->used, b) ||
 				    (s->twice != NULL && bit_get(s->twice, b));
-				bit_set(s->used, b);
+				if (keep)
+					bit_set(s->used, b);
 			}
 			stray_show(ck, x, ADVFS_R32(xt[i].bfPage) + at,
 			    blk + at, part, sure ? "" : at + part > 1U ?
@@ -5321,10 +5324,11 @@ tag_raise(struct ck *ck, uint32_t num, uint32_t seq)
 	done(ck, advfs_tag_write(ck->dom, num, &rec), "writing the tag");
 }
 
-/* All mcells of a file that nothing leads to.  With show, where its pages
- * are, so that a person can copy them. */
-static void
-strays_keep(struct ck *ck, uint32_t num, uint32_t seq, bool show)
+/* All mcells of a file that nothing leads to: with keep they stay.  With show,
+ * where its pages are, so that a person can copy them.  Returns how many lines
+ * that took. */
+static uint32_t
+strays_keep(struct ck *ck, uint32_t num, uint32_t seq, bool keep, bool show)
 {
 	uint32_t shown = 0;
 	uint32_t i;
@@ -5332,8 +5336,10 @@ strays_keep(struct ck *ck, uint32_t num, uint32_t seq, bool show)
 	for (i = stray_first(ck, num, seq); i < ck->nstray &&
 	    ck->stray[i].num == num && ck->stray[i].seq == seq; i++) {
 		if (is_stray(ck, &ck->stray[i]))
-			stray_keep(ck, &ck->stray[i], show ? &shown : NULL);
+			stray_keep(ck, &ck->stray[i], keep,
+			    show ? &shown : NULL);
 	}
+	return shown;
 }
 
 /*
@@ -5355,7 +5361,7 @@ check_stray_part(struct ck *ck, const struct stray *x)
 		ck->res->nparts++;
 		ck->res->nstart++;
 		ck->res->part = x->num;
-		strays_keep(ck, x->num, x->seq, true);
+		(void)strays_keep(ck, x->num, x->seq, true, true);
 		tag_raise(ck, x->num, x->seq);
 		return;
 	}
@@ -5367,9 +5373,14 @@ check_stray_part(struct ck *ck, const struct stray *x)
 	    x->num < ck->ntags ? "has lost its start, and is not wanted" :
 	    "has a name, but there is no place for its tag")) {
 		/* check_left() has to see the rest, as with -y */
-		strays_keep(ck, x->num, x->seq, false);
+		(void)strays_keep(ck, x->num, x->seq, true, false);
 		return;
 	}
+	if (ck->opt->drop_parts &&
+	    strays_keep(ck, x->num, x->seq, false, true) > 0 && !ck->incomplete)
+		fprintf(ck->opt->out, "        These blocks of file %u become "
+		    "free if nothing else uses them.  Only the first run with "
+		    "-y could tell if they can be of another file.\n", x->num);
 	for (i = stray_first(ck, x->num, x->seq); i < ck->nstray &&
 	    ck->stray[i].num == x->num && ck->stray[i].seq == x->seq; i++)
 		ck->stray[i].drop = ck->opt->drop_parts;
