@@ -560,10 +560,17 @@ static int t64_open_file(struct super_block *sb, struct t64_set *set, u32 tag,
 	if (err || !clone)
 		goto out;
 
+	/* Without an error, the original would give what it has there now */
+	if (T64_SB(sb)->cuts_unknown || xa_load(&set->cut, tag)) {
+		pr_err_ratelimited("file %u of clone %s is incomplete, a truncate of the original was not finished\n",
+		    sb->s_id, tag, set->name);
+		err = -EIO;
+		goto out;
+	}
 	if (out_of_sync) {
 		/* There was no room to save a page before it was changed */
-		advfs_err(sb, "file %u of clone %s is incomplete\n", tag,
-		    set->name);
+		pr_err_ratelimited("file %u of clone %s is incomplete\n",
+		    sb->s_id, tag, set->name);
 		err = -EIO;
 		goto out;
 	}
@@ -1825,11 +1832,97 @@ static int t64_open_frags(struct super_block *sb, struct t64_set *set)
 	return err;
 }
 
+/* The files of clones that have blocks in the list of a volume. Tru64 goes on
+ * with a truncate that was not finished when it mounts the domain: what the
+ * clone does not have yet of these blocks gets a part of it. */
+static int t64_load_cuts_of(struct super_block *sb, u32 vd)
+{
+	struct t64_sb *ts = T64_SB(sb);
+	struct t64_mcell_at at = { .vd = vd };
+	u32 mcid, seen = 0, n = 0, limit = 1;
+	const struct t64_bf_attr *attr;
+	const struct t64_xtnts *xr;
+	const __le32 *head;
+	struct t64_mcell *mc;
+	u32 i, blk, count;
+	bool perm;
+	int err;
+
+	/* In the first page of the BMT that is not for the reserved files. A
+	 * small volume of version 3 can be without it, and has no list then. */
+	if (ts->version < T64_RBMT_VERSION) {
+		if (!t64_map_lookup(&ts->vol[vd]->bmt, 1, &i, &blk, &count,
+		    &perm))
+			return 0;
+		at.mcid = 1 << 5;
+	}
+	mc = kmalloc(sizeof(*mc), GFP_KERNEL);
+	if (!mc)
+		return -ENOMEM;
+	head = t64_find_rec_at(sb, false, &at, T64_BSR_DEL_LIST,
+	    2 * sizeof(*head), NULL, mc);
+	err = PTR_ERR_OR_ZERO(head);
+	mcid = err ? 0 : le32_to_cpu(head[0]);
+	while (mcid && !err) {
+		err = -EUCLEAN;
+		if (mcid == seen)	/* a loop */
+			break;
+		if (++n == limit) {
+			seen = mcid;
+			limit *= 2;
+		}
+		err = -EINTR;
+		if (fatal_signal_pending(current))
+			break;
+		cond_resched();
+		err = t64_read_mcell(sb, false, vd, mcid, mc);
+		if (err)
+			break;
+		xr = t64_find_rec(mc, T64_BSR_XTNTS, sizeof(*xr), NULL);
+		if (!xr) {
+			err = -EUCLEAN;
+			break;
+		}
+		mcid = le32_to_cpu(xr->del_link[0]);
+		attr = t64_find_rec(mc, T64_BSR_ATTR, sizeof(*attr), NULL);
+		if (!attr || !attr->clone_id ||
+		    le32_to_cpu(attr->state) != T64_BSRA_VALID)
+			continue;
+		for (i = 0; i < ts->set_count && !err; i++) {
+			if (ts->sets[i].tag == le32_to_cpu(mc->set_tag.num))
+				err = xa_err(xa_store(&ts->sets[i].cut,
+				    le32_to_cpu(mc->tag.num), xa_mk_value(1),
+				    GFP_KERNEL));
+		}
+	}
+	kfree(mc);
+	return err;
+}
+
+static int t64_load_cuts(struct super_block *sb)
+{
+	struct t64_sb *ts = T64_SB(sb);
+	int err = 0;
+	u32 vd;
+
+	for (vd = 1; vd <= T64_MAX_VD && !err; vd++) {
+		if (ts->vol[vd])
+			err = t64_load_cuts_of(sb, vd);
+	}
+	if (!err || err == -ENOMEM || err == -EINTR)
+		return err;
+	ts->cuts_unknown = true;
+	advfs_err(sb, "the list of deleted files is damaged: %d. Files of a clone that changed in the original cannot be read.\n",
+	    err);
+	return 0;
+}
+
 /* All filesets are opened, as a mount of another one gets this super block */
 static int t64_load_sets(struct super_block *sb)
 {
 	struct t64_sb *ts = T64_SB(sb);
 	struct t64_mcell *mc;
+	bool clones = false;
 	u32 pages, tag, i, j;
 	int err;
 
@@ -1912,13 +2005,28 @@ static int t64_load_sets(struct super_block *sb)
 			set->quota_tag[i] = le32_to_cpu(ba->quota_tag[i].num);
 			set->quota_seq[i] = le32_to_cpu(ba->quota_tag[i].seq);
 		}
-		set->clone_cnt = ba->clone_cnt;
-		if (ba->clone_id)
-			set->orig_tag = le32_to_cpu(ba->orig_tag.num);
 		memcpy(set->name, ba->name, T64_SET_NAME);
+		set->clone_cnt = ba->clone_cnt;
+		set->orig_tag = le32_to_cpu(ba->orig_tag.num);
+		set->clone = ba->clone_id || set->orig_tag;
+		/* Read as an original, what it does not have would be holes */
+		if (!ba->clone_id != !set->orig_tag) {
+			advfs_err(sb, "fileset %s is a clone, and its original is not known\n",
+			    set->name);
+			set->bad = true;
+		}
+		clones |= set->clone;
 		if (le16_to_cpu(ba->flags) & T64_BFS_OUT_OF_SYNC)
 			advfs_warn(sb, "clone %s is incomplete, the domain was full\n",
 			    set->name);
+	}
+
+	for (i = 0; i < ts->set_count; i++)
+		xa_init(&ts->sets[i].cut);
+	if (clones) {
+		err = t64_load_cuts(sb);
+		if (err)
+			goto out;
 	}
 
 	/* A damaged fileset does not keep the others from being read. The maps
@@ -1933,10 +2041,10 @@ static int t64_load_sets(struct super_block *sb)
 		}
 		for (j = 0; set->orig_tag && j < ts->set_count; j++) {
 			if (ts->sets[j].tag == set->orig_tag &&
-			    !ts->sets[j].orig_tag)
+			    !ts->sets[j].clone)
 				set->orig = &ts->sets[j];
 		}
-		err = set->orig_tag && !set->orig ? -EUCLEAN :
+		err = set->bad || (set->clone && !set->orig) ? -EUCLEAN :
 		    t64_open_set(sb, set);
 		if (err && err != -EUCLEAN && err != -ENOENT && err != -EIO)
 			goto out;
@@ -2121,7 +2229,7 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 
 	for (i = 0; i < ts->set_count; i++) {
 		if (name ? strcmp(ts->sets[i].name, name) :
-		    ts->sets[i].orig_tag != 0)
+		    ts->sets[i].clone)
 			continue;
 		found++;
 		set = &ts->sets[i];
@@ -2133,7 +2241,7 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 			advfs_err(sb, "the domain has more than one fileset, choose with fileset=\n");
 		for (i = 0; i < ts->set_count; i++)
 			advfs_err(sb, "fileset %s%s\n", ts->sets[i].name,
-			    ts->sets[i].orig_tag ? " (clone)" : "");
+			    ts->sets[i].clone ? " (clone)" : "");
 		return name ? -ENOENT : -EINVAL;
 	}
 	if (set->bad)
@@ -2161,6 +2269,8 @@ void advfs_tru64_kill_sb(struct super_block *sb)
 	for (i = 0; i < ts->set_count; i++) {
 		t64_file_free(&ts->sets[i].tagdir);
 		t64_file_free(&ts->sets[i].frags);
+		if (!xa_empty(&ts->sets[i].cut))
+			xa_destroy(&ts->sets[i].cut);
 		if (ts->sets[i].dev)
 			free_anon_bdev(ts->sets[i].dev);
 	}

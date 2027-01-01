@@ -190,7 +190,8 @@ class Volume:
             struct.pack_into('<I', m, ho, nextpg)
             nextpg = end
         struct.pack_into('<3I', m, off, nxt, nextpg, nfree)
-        m[co:co + MCELL] = bytes(MCELL)
+        m[co:co + MCELL] = (b'\x5a' if self.dom.leftovers else
+                            b'\0') * MCELL
         struct.pack_into('<IHH4I', m, co, 0, 0, seg, *tag, *settag)
         struct.pack_into('<HBB', m, co + MR0, 4, 0, 0)
         return Mcell(self, mc)
@@ -301,6 +302,7 @@ class Bitfile:
         self.clone_id = 0
         self.max_clone_pgs = 0
         self.orig = None
+        self.left = None		# what cut() has taken from it
         self.safety, self.req = safety, req
         self.prim = vol.alloc_mcell(tag, fset.tag)
         self.init_prim()
@@ -390,7 +392,9 @@ class Bitfile:
             return m[o:o + PG]
         if self.orig and page not in self.perm and \
                 page < self.max_clone_pgs:
-            return self.orig.read(page)
+            left = self.orig.left
+            return (left if left and page in left.map else
+                    self.orig).read(page)
         return bytes(PG)
 
     # -- clones -------------------------------------------------------
@@ -408,6 +412,7 @@ class Bitfile:
         c.clone_id, c.clone_cnt = cs.clone_id, cs.clone_cnt
         c.max_clone_pgs = self.npages
         c.orig = self
+        c.left = None
         c.safety, c.req = self.safety, self.req
         c.prim = self.vol.alloc_mcell(self.tag, cs.tag)
         c.init_prim()
@@ -442,6 +447,40 @@ class Bitfile:
         c.add_stg(page, 1)
         m, o = c.pg(page)
         m[o:o + PG] = data
+
+    def cut(self, page):
+        """A crash in a truncate: the blocks from page on are in the list of
+        their volume, with the tags of the clone's file (create_xtnt_map_hdr()
+        in bs_stg.c).  The next mount gives the clone what it does not have."""
+        self.cow_meta()
+        left = Bitfile.__new__(Bitfile)
+        left.__dict__.update(self.__dict__)
+        left.fset = self.fset.clone or self.fset
+        left.map = {p: b for p, b in self.map.items() if p >= page}
+        left.perm = set()
+        left.clone_id = 1 if self.fset.clone else 0
+        left.clone_cnt = left.max_clone_pgs = 0
+        left.prim = self.vol.alloc_mcell(self.tag, left.fset.tag)
+        left.init_prim()
+        # odm_create_xtnt_rec() sets only two fields, the state and cloneId
+        m, at = left.prim.vol.mm, left.attr_off
+        n = left.prim.find(R_ATTR)[1]
+        m[at + 4:at + 12] = b'\x5a' * 8
+        m[at + 16:at + n] = b'\x5a' * (n - 16)
+        left.sync()
+        vol = left.prim.vol
+        v4 = self.dom.version >= 4
+        head = Mcell(vol, mcid(0 if v4 else 1, 0)).find(R_DEL_LIST)[0]
+        old, = struct.unpack_from('<I', vol.mm, head)
+        struct.pack_into('<I', vol.mm, left.xt_off + 28, old)
+        if old:
+            at = Mcell(vol, old).find(R_XTNTS)[0]
+            struct.pack_into('<I', vol.mm, at + 32, left.prim.mc)
+        struct.pack_into('<I', vol.mm, head, left.prim.mc)
+        for p in left.map:
+            del self.map[p]
+        self.left = left
+        self.npages = page
 
     def fresh(self):
         """Pages that got their storage after the clone was made."""
@@ -601,6 +640,9 @@ class Domain:
         self.version = version
         self.frag_version = frag_version
         self.no_frags = no_frags
+        # New mcells have something of the file that had them before, as Tru64
+        # does not clear them
+        self.leftovers = False
         self.old_log = old_log          # volume 2 had the log before
         self.cluster = 16 if version >= 4 else 2
         self.id = id_
