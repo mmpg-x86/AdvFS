@@ -3037,6 +3037,11 @@ test_cut_crowded(void)
 	if (strstr(out, "is lost") != NULL || strstr(out, "no space") == NULL)
 		printf("%s\n", out);
 	CHECK(sh("cmp d.img good.img") == 0);
+	/* The same when it first looks for other damage */
+	CHECK(fsck("-y --drop-parts d.img") == 4);
+	CHECK(strstr(out, "there is no space for a copy") != NULL);
+	CHECK(strstr(out, "something else needs a repair") == NULL);
+	CHECK(sh("cmp d.img good.img") == 0);
 }
 
 /*
@@ -4667,6 +4672,12 @@ test_named_cells(bool deleted)
 	CHECK(advfs_sbm_modify(&dom, 1, BLK + 24U, 1, false) == ADVFS_E_OK &&
 	    advfs_dom_commit(&dom) == ADVFS_E_OK);
 	advfs_dom_close(&dom);
+	/* Nobody has seen yet what would be freed */
+	CHECK(sh("cp h2.img h3.img") == 0);
+	CHECK(fsck("-y --drop-parts h2.img") == 4);
+	CHECK(strstr(out, "something else needs a repair first") != NULL);
+	CHECK(sh("cmp h2.img h3.img") == 0);
+	CHECK(fsck("-y h2.img") == 4);
 	CHECK(fsck("-y --drop-parts h2.img") == 4);
 	CHECK(strstr(out, "it is not known which file it belongs to") != NULL);
 	CHECK(strstr(out, "\"part\" is tag 3, which does not lead to its "

@@ -308,6 +308,37 @@ summary(const advfs_check_res_t *r)
 	    (unsigned long long)r->nused, (unsigned long long)r->ntotal);
 }
 
+/*
+ * What --drop-parts has to do after a check that says nothing and keeps nothing
+ * in memory: go on, leave it because something else needs a repair, or not
+ * free anything because the next check will say what stops it.
+ */
+enum drop { D_GO, D_LEFT, D_STOP, D_FAIL };
+
+static enum drop
+drop_first(advfs_dom_t *dom, const advfs_check_opt_t *opt)
+{
+	advfs_check_opt_t quiet = *opt;
+	advfs_check_res_t r;
+	bool changed;
+
+	quiet.out = fopen("/dev/null", "w");
+	if (quiet.out == NULL) {
+		printf("[ERR]  /dev/null cannot be opened, nothing was "
+		    "repaired\n");
+		return D_FAIL;
+	}
+	advfs_check(dom, &quiet, &r);
+	fclose(quiet.out);
+	changed = r.nfixed > 0 || dom->nchanged > 0;
+	advfs_dom_discard(dom);
+	(void)advfs_dom_identify(dom);	/* as it was when it was opened */
+	advfs_dom_load(dom);
+	if (r.fatal || r.missing_vol || r.nio > 0 || r.unstable || r.nomem)
+		return D_STOP;
+	return changed ? D_LEFT : D_GO;
+}
+
 static int
 run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict, bool drop)
 {
@@ -316,6 +347,7 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict, bool drop)
 	advfs_check_res_t r;
 	uint32_t jerr = 0, junk;
 	bool replayed, changed, dirty;
+	enum drop first = D_STOP;
 	int ret;
 
 	ret = replay(dom, mode, &jerr, &junk, &replayed, stdout);
@@ -327,7 +359,19 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict, bool drop)
 
 	/* Without a usable one -y goes on, as nobody can replay it */
 	opt.no_journal = mode == M_ALL && jerr > 0;
-	opt.drop_parts = drop;
+	if (drop)
+		first = dirty || junk > 0 || jerr > 0 ? D_LEFT :
+		    drop_first(dom, &opt);
+	if (first == D_FAIL)
+		return EX_OPER;
+	if (first == D_LEFT) {
+		printf("NOT CLEAN: something else needs a repair first, so "
+		    "nothing was written.  Run fsck_advfs -y without "
+		    "--drop-parts, and read what it says about parts of "
+		    "files: that is what --drop-parts frees.\n");
+		return EX_LEFT;
+	}
+	opt.drop_parts = first == D_GO;
 	advfs_check(dom, &opt, &r);
 	summary(&r);
 	/* Also those that did not stop the check */
