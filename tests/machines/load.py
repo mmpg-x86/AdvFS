@@ -556,8 +556,16 @@ def make(dev, bs):
 BUGS = re.compile(r"BUG:|WARNING:|KASAN|UBSAN|possible circular|blocked for more|Oops|"
                   r"general protection|does not own|run fsck|damaged")
 
+def races(log):
+    """The log without the KCSAN reports in which none of the two sides is ours. The page
+    cache and the scheduler have some on purpose"""
+    def ours(m):
+        sides = re.findall(r"(?:read|write)[^\n]* of \d+ bytes by [^\n]*\n([^\n]*)", m[0])
+        return m[0] if any("[advfs]" in l for l in sides) else ""
+    return re.sub(r"[^\n]*BUG: KCSAN:.*?\n[^\n]*={20,}", ours, log, flags=re.S)
+
 def kernel():
-    log = run("dmesg", "-c")
+    log = races(run("dmesg", "-c"))
     hits = [l for l in log.splitlines() if BUGS.search(l) and "or is not there" not in l]
     if hits:
         raise Bad("kernel: " + "\n".join(hits[:10]))
