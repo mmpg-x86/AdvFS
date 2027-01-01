@@ -38,6 +38,7 @@ size | Test device is too small
 size | requires at least [0-9]+GB free
 disk | write atomic not supported by this block device
 disk | requires a zoned block device
+setup | zoned loopback device
 # Until tests/xfstests-setup is in main. Remove them then, as these tests run with it.
 setup | does not define maximum ACL count
 setup | userspace hibernation to swap is enabled
