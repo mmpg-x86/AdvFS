@@ -147,7 +147,7 @@ class File:
 
     def op(self, rnd, full=False):
         kind = rnd.choice(('write', 'write', 'append', 'behind', 'truncate', 'truncate', 'sparse', 'mmap', 'chown',
-                           'fsync', 'check', 'empty'))
+                           'fsync', 'check', 'empty', 'direct', 'direct', 'direct read'))
         size = len(self.data)
         fd = os.open(self.path, os.O_RDWR)
         try:
@@ -178,6 +178,13 @@ class File:
                 os.fchown(fd, *self.owner)
             elif kind == 'fsync':
                 os.fsync(fd)
+            elif kind == 'direct':
+                n = rnd.randrange(1, 1 << rnd.randrange(1, 10)) * 512
+                off = rnd.randrange((size + 100000) // 512 if rnd.randrange(4) == 0 else size // 512 + 1) * 512
+                if off + n <= MAX:
+                    self.direct(rnd, off, n)
+            elif kind == 'direct read':
+                self.direct_read(rnd)
             elif kind == 'check':
                 self.check('in use')
         finally:
@@ -198,6 +205,38 @@ class File:
         while done < n:                 # a full volume takes a part, and then none
             done += os.pwrite(fd, new[done:], off + done)
         self.data[off:off + n] = new
+
+    def direct(self, rnd, off, n):
+        """A write that does not go through the page cache"""
+        buf = mmap.mmap(-1, n)
+        new = pattern(rnd, self.path, off, n)
+        buf[:] = new
+        fd = os.open(self.path, os.O_RDWR | os.O_DIRECT | rnd.choice((0, 0, os.O_DSYNC)))
+        try:
+            done = 0
+            while done < n:
+                done += os.pwritev(fd, [memoryview(buf)[done:]], off + done)
+        finally:
+            os.close(fd)
+        if off > len(self.data):
+            self.data += bytes(off - len(self.data))
+        self.data[off:off + n] = new
+
+    def direct_read(self, rnd):
+        """Also nothing behind the end may get into the buffer"""
+        size = len(self.data)
+        off = rnd.randrange(size // 512 + 1) * 512
+        n = rnd.randrange(1, 200) * 512
+        buf = mmap.mmap(-1, n)
+        buf[:] = b'\xaa' * n
+        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECT)
+        got = os.preadv(fd, [buf], off)
+        os.close(fd)
+        want = bytes(self.data[off:off + n])
+        if got != len(want) or buf[:got] != want:
+            fail('%s: direct read of %d at %d: %d bytes, of %d in the file' % (self.path, n, off, got, size))
+        elif buf[got:].strip(b'\xaa\0'):
+            fail('%s: direct read of %d at %d: something behind the end at %d' % (self.path, n, off, size))
 
     def cut(self, fd, size):
         os.ftruncate(fd, size)
@@ -233,6 +272,37 @@ class File:
                        zip(c, own + c[12:], self.old[i:i + 16].ljust(16, b'\0'))):
                     fail('%s: %s has something else at %d: %s' % (what, self.path, i, c.hex()))
                     return
+
+class AsyncWrite:
+    """A direct write that is on its way when this returns"""
+    def __init__(self, path, data, off):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.buf = mmap.mmap(-1, len(data))
+        self.buf[:] = data
+        self.fd = os.open(path, os.O_RDWR | os.O_DIRECT)
+        self.ctx = ctypes.c_ulong()
+        at = ctypes.addressof(ctypes.c_char.from_buffer(self.buf))
+        # struct iocb: data, key, flags, op, priority, fd, buf, nbytes, offset, ...
+        self.cb = ctypes.create_string_buffer(struct.pack('<QIIHhIQQqQII', 0, 0, 0, 1, 0, self.fd, at, len(data), off, 0, 0, 0))
+        self.list = ctypes.c_void_p(ctypes.addressof(self.cb))
+        self.size = len(data)
+        self.call(206, 1, ctypes.byref(self.ctx))                       # io_setup
+        self.call(209, self.ctx, 1, ctypes.byref(self.list))            # io_submit
+
+    def call(self, nr, *args):
+        r = self.libc.syscall(ctypes.c_long(nr), *args)
+        if r < 0:
+            sys.exit('FAIL: asynchronous write: ' + os.strerror(ctypes.get_errno()))
+        return r
+
+    def wait(self):
+        event = ctypes.create_string_buffer(32)
+        self.call(208, self.ctx, ctypes.c_long(1), ctypes.c_long(1), event, None)     # io_getevents
+        res = struct.unpack('<QQqq', event.raw)[2]
+        if res != self.size:
+            fail('asynchronous write: %d' % res)
+        self.call(207, self.ctx)                                        # io_destroy
+        os.close(self.fd)
 
 class FragFile(File):
     """Its end is in the frag file, until the first change that needs a page"""
@@ -1035,6 +1105,42 @@ def slow_disk(rnd, name, old, opts):
     judge(get(len(old)), name + ', crash with a slow disk', True)
     print('%s: %d records before the data' % (name, n), flush=True)
 
+def direct_at_end(rnd, name, old, opts):
+    """A direct write up to the end of the file writes zeros up to the end of the
+    block as well. Another one from there on may not overtake them, so it has to
+    wait for the first one. Both take the time of two writes then."""
+    put(old)
+    bad_blocks(len(old), [])
+    if not mount(opts, '/dev/mapper/bad'):
+        return
+    f, size, ms = files()[0], 4 * PG + 512, 4000
+    with open(f.path, 'r+b') as fd:
+        f.cut(fd.fileno(), 0)
+        f.write(fd.fileno(), rnd, 0, size)
+    run('sync')
+    f.direct(rnd, 0, 512)               # the first one looks for a capability to remove
+    with open(f.path, 'rb') as fd:
+        slow = [(at // 512, n // 512) for at, n in extents(fd, 0)]
+    bad_blocks(len(old), slow, ms)
+    new = pattern(rnd, f.path, 4 * PG, 512)
+    start = time.monotonic()
+    # A synchronous write would keep the lock until it is done
+    aio = AsyncWrite(f.path, new, 4 * PG)
+    f.data[4 * PG:size] = new
+    f.direct(rnd, size, 512)
+    took = time.monotonic() - start
+    aio.wait()
+    if took < 2 * ms / 1000 - 0.1:
+        fail('%s: a direct write at the end did not wait for the one before: %.1f s' % (name, took))
+    bad_blocks(len(old), [])
+    open('/proc/sys/vm/drop_caches', 'w').write('3')
+    f.check(name + ', two direct writes at the end')
+    if run('umount', M).returncode:
+        sys.exit('FAIL: umount after two direct writes')
+    run('dmsetup', 'remove', 'bad')
+    judge(get(len(old)), name + ', two direct writes at the end')
+    print('%s: two direct writes at the end in %.1f s' % (name, took), flush=True)
+
 def shut_down(rnd, name, old, opts):
     """After a shutdown nothing is possible, and the next mount finds what was synced. The first two ways of it store
     all before."""
@@ -1083,12 +1189,12 @@ def shut_down(rnd, name, old, opts):
         judge(get(len(old)), what + ', after the next mount', True)
     print(name + ': shut down', flush=True)
 
-def fsx(rnd, name, old, opts):
+def fsx(rnd, name, old, opts, direct=()):
     put(old)
     if not mount(opts):
         return
     f = files()[0]
-    r = run('/xfstests/ltp/fsx', '-q', '-N', '15000', '-l', '600000', '-S', str(rnd.randrange(1, 1 << 30)),
+    r = run('/xfstests/ltp/fsx', '-q', '-N', '15000', '-l', '600000', '-S', str(rnd.randrange(1, 1 << 30)), *direct,
             '-P', '/tmp', f.path)
     if r.returncode:
         fail('%s: fsx: %s' % (name, r.stdout[-1500:]))
@@ -2264,6 +2370,7 @@ for name in [c for c in cases if c in me] or cases:
         together(rnd, name, old, opts, 12)
         shut_down(rnd, name, old, opts)
         fsx(rnd, name, old, opts)
+        fsx(rnd, name, old, opts, ('-Z', '-R', '-W', '-r', '512', '-w', '512'))
         full(rnd, name, old, opts)
         tail(name, old, opts)
         hole_cut(name, old, opts)
@@ -2271,6 +2378,7 @@ for name in [c for c in cases if c in me] or cases:
         damaged(rnd, name, old, opts)
         bad_disk(rnd, name, old, opts)
         slow_disk(rnd, name, old, opts)
+        direct_at_end(rnd, name, old, opts)
     else:
         for tight in False, True:
             crashes(rnd, name, old, opts, 25, 40, tight)
