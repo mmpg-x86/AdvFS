@@ -6814,6 +6814,33 @@ blk_place(const struct volst *s, uint32_t b)
 	return s->aside && blk_closed(s, b) ? P_ASIDE : P_GOOD;
 }
 
+/*
+ * Whether a block that blk_leaked() leaves alone had data, and nothing uses it
+ * now.  The root directory begins with the first of the 16 blocks that mkfs set
+ * aside for it.  Files have the others only after -y made a lost bitmap new, and
+ * then those without a file are free.
+ */
+static bool
+aside_lost(const struct volst *s)
+{
+	bool some = false, all = true;
+	uint32_t b;
+
+	if (s->pad >= 16U && s->pad - 16U < s->pgs && !bit_get(s->rsv,
+	    s->pad - 16U) && !bit_get(s->used, s->pad - 16U) &&
+	    bit_get(s->sbm, s->pad - 16U))
+		return true;
+	for (b = 0; b < s->pgs && (b < s->pad || b < s->pad_to); b++) {
+		if (!blk_closed(s, b))
+			continue;
+		if (!bit_get(s->sbm, b))
+			all = false;
+		else if (!bit_get(s->used, b))
+			some = true;
+	}
+	return some && !all;
+}
+
 /* Whether something on the domain can be at a wrong place, or lacks a part, and
  * another block is allocated that nothing uses: that can be the right one */
 static bool
@@ -6825,6 +6852,7 @@ wrong_and_leaks(struct ck *ck)
 
 	for (i = 0; i < ck->dom->nvol; i++) {
 		s = &ck->vol[i];
+		leak = leak || (s->sbm != NULL && aside_lost(s));
 		for (b = 0; s->sbm != NULL && b < s->pgs && !leak; b++)
 			leak = blk_leaked(s, b);
 	}

@@ -934,6 +934,54 @@ test_dir_gap(void)
 }
 
 /*
+ * The same for the first page of the root directory.  Its block is one of those
+ * that mkfs set aside, and they never look like a leak.
+ *	0  a hole  1  another place, which is free
+ */
+static void
+test_root_gap(void)
+{
+	static const char *const names[] = { "one" };
+	static const uint32_t tags[] = { 20 };
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t k;
+	int rc;
+
+	for (k = 0; k < 2; k++) {
+		printf("== the root directory has lost its page, %u\n", k);
+		CHECK(sh("cp clean.img f.img") == 0);
+		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
+		rc |= add_names(&dom, names, tags, 1);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		rc = advfs_tag_read(&dom, ADVFS_TAG_ROOT, &rec);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT,
+		    rec.u.inuse.bfMCId.page, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[rec.u.inuse.bfMCId.cell],
+		    ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+		CHECK(rc == ADVFS_E_OK && xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.bsXA[0].vdBlk = k == 0 ?
+		    ADVFS_W32(ADVFS_XTNT_TERM) : ADVFS_W32(BLK + 50U);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT,
+		    rec.u.inuse.bfMCId.page, &pg);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp f.img g.img") == 0);
+		CHECK(fsck("-p g.img") == 4);
+		CHECK(sh("cmp f.img g.img") == 0);
+		CHECK(fsck("-y g.img") == 1);
+		CHECK(strstr(out, k == 0 ? "directory 2 lacks pages: they can "
+		    "be in" : "for its page 0, are marked free") != NULL);
+		CHECK(fsck("--strict g.img") == 0);
+	}
+}
+
+/*
  * The entry of volume 2 says that it is smaller, and one of two files with the
  * same block behind that end has a damaged map.  The domain root in front of
  * the entry is damaged as well.  To write that must not change the entry, or the
@@ -6384,6 +6432,7 @@ main(void)
 	size_rounds(9);
 	test_wrong_place();
 	test_dir_gap();
+	test_root_gap();
 	size_second();
 	doubtful_size();
 	test_cell_of_other();
