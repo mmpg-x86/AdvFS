@@ -336,10 +336,12 @@ run() {
 
 # tru64_write <label> <tree> <module tree> <kernel> <tools tree>: writes to copies of made
 # Tru64 volumes, with other work each time. Never with the real ones. In that folder are
-# also fixfdmn and recover from tests/hp-tools, which say if a volume is right.
+# also fixfdmn and recover from tests/hp-tools of the same tree, which say if a volume is right.
+# HP's source for them is in $CT/state, see "make get" there.
 tru64_write() {
-	local d g=$T/$2/tests/tru64-image
-	d=$CT/images/tru64-$(cat "$g"/{mktru64,tru64fs,check}.py | sha1sum | cut -c1-10)
+	local d g=$T/$2/tests/tru64-image hp=$T/$2/tests/hp-tools
+	local hpsrc=("$hp"/{Makefile,messages.py,recover.c,kernel.c,kernel.h,tru64.c,tru64.h})
+	d=$CT/images/tru64-$(cat "$g"/{mktru64,tru64fs,check}.py "${hpsrc[@]}" | sha1sum | cut -c1-10)
 	(
 		flock 8
 		[ ! -d "$d" ] || exit 0
@@ -347,7 +349,11 @@ tru64_write() {
 		mkdir -p "$d.new/all"
 		(cd "$g" && PYTHONDONTWRITEBYTECODE=1 python3 mktru64.py "$d.new/all") > "$d.new/log" 2>&1 || exit 1
 		mv "$d.new"/all/v4-* "$d.new/" && rm -r -f "${d:?}.new/all"
-		cp "$g/check.py" "$CT/images/tru64-made/"{fixfdmn,recover} "$d.new/"
+		mkdir "$d.new/hp"
+		cp "${hpsrc[@]}" "$CT/state/advfs_tru64_src_v1.tar.gz" "$d.new/hp/"
+		make -C "$d.new/hp" fixfdmn recover >> "$d.new/log" 2>&1 || exit 1
+		cp "$d.new/hp/"{fixfdmn,recover} "$g/check.py" "$d.new/" || exit 1
+		rm -r -f "${d:?}.new/hp"
 		mv "$d.new" "$d"
 	) 8> "$CT/state/tru64-made.lock"
 	[ -d "$d" ] || { say "no Tru64 volumes, see $d.new/log"; BAD=1; return 1; }
