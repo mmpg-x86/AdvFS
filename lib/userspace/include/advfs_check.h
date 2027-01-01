@@ -33,6 +33,8 @@ typedef struct advfs_check_opt {
 typedef struct advfs_check_res {
 	uint32_t	nerr;		/* errors that the first pass found */
 	uint32_t	nunsafe;	/* those that need fix_all */
+	uint32_t	nname;		/* Tru64 UNIX: those in names that can
+					 * be repaired */
 	uint32_t	nleak;		/* leaks that the first pass found */
 	uint32_t	nlost;		/* those that are blocks without a
 					 * file: perhaps a map lacks them */

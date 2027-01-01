@@ -29,6 +29,8 @@
 #define F_NOQUOTA	0x020U
 #define F_WALK		0x040U	/* on the way up from another one */
 #define F_ROOTED	0x080U	/* a way leads up to the root */
+#define F_DOT		0x100U	/* "." is wrong in this directory */
+#define F_DOTDOT	0x200U	/* ".." has another name, or is free */
 
 struct file {
 	uint32_t	 seq, flags;
@@ -39,7 +41,9 @@ struct file {
 	uint32_t	 pages;		/* that have blocks */
 	uint32_t	 idx_pages;	/* those of the index of a directory */
 	advfs_tag_t	 dir;		/* where it says that it is */
+	advfs_tag_t	 dotdot;	/* and its ".." */
 	uint32_t	 parent;	/* where the name of a directory is */
+	uint32_t	 name_page, name_off;	/* and its place there */
 };
 
 struct set_ck {
@@ -56,6 +60,7 @@ struct entry {
 	uint64_t	 off, hash;
 	uint32_t	 size;
 	bool		 used, lost;	/* lost: free, but in no index */
+	bool		 dots;		/* it has to be "." or ".." */
 };
 
 struct entries {
@@ -93,6 +98,29 @@ static bool
 is_dir(const struct file *f)
 {
 	return (f->mode & S_IFMT) == S_IFDIR;
+}
+
+/* How -y can repair what is wrong with a name.  num is the directory. */
+static struct t64_cure *
+cure_add(struct set_ck *sc, enum t64_cure_kind kind, uint32_t num,
+    uint32_t page, uint32_t off)
+{
+	static struct t64_cure none;
+	struct t64_ck *ck = sc->ck;
+	struct t64_cure *c;
+
+	if (!grow(ck, (void **)&ck->cure, ck->ncure, &ck->cure_alloc,
+	    sizeof(*c)))
+		return &none;
+	c = &ck->cure[ck->ncure++];
+	memset(c, 0, sizeof(*c));
+	c->kind = kind;
+	c->set = sc->s->tag;
+	c->num = num;
+	c->cell = sc->f[num].cell;
+	c->page = page;
+	c->off = off;
+	return c;
 }
 
 /* ------------------------------------------------------------------ */
@@ -227,6 +255,7 @@ file_check(struct set_ck *sc, uint32_t num)
 	advfs_t64_stat_t st;
 	advfs_mcell_t mc;
 	advfs_file_t of;
+	uint32_t len;
 	int rc;
 
 	rc = advfs_t64_file(sc->s, &f->cell, &of);
@@ -242,8 +271,12 @@ file_check(struct set_ck *sc, uint32_t num)
 	if (num == sc->s->frag_tag)
 		goto out;
 	if (advfs_t64_rec(&ck->t, false, &f->cell, ADVFS_T64_INDEX_FILE, 0,
-	    NULL, &mc) != NULL) {
+	    &len, &mc) != NULL) {
 		f->flags |= F_INDEX;
+		/* Else it can be another record with a wrong type */
+		if (len != sizeof(advfs_t64_index_t))
+			advfs_t64_problem(ck, ERR, "%s: tag %u has a record of "
+			    "an index with %u bytes.", sc->nm, num, len);
 		memset(&st, 0, sizeof(st));
 		ck->nlacks += lacks_pages(f, &st, &of.map);
 		goto out;
@@ -572,72 +605,231 @@ done:
 	free(lv.e);
 	advfs_map_free(&f.map);
 out:
-	if (why != NULL)
-		advfs_t64_problem(ck, ERR, "%s: the index of directory %u "
+	if (why != NULL) {
+		advfs_t64_problem(ck, NAME, "%s: the index of directory %u "
 		    "(tag %u) %s.", sc->nm, num, tag.num, why);
+		(void)cure_add(sc, CURE_INDEX, num, 0, 0);
+	}
 }
 
 /* ------------------------------------------------------------------ */
 /* Directories                                                        */
 /* ------------------------------------------------------------------ */
 
-/* One that has a name.  first: 1 and 2 are the first two of the directory. */
+/* The first two entries of a directory.  False: it can be that of another
+ * file. */
+static bool
+dots_check(struct set_ck *sc, uint32_t num, const advfs_dirent_t *de,
+    uint32_t first, const char *nm)
+{
+	const char *want = first == 1U ? "." : "..";
+	struct file *f = &sc->f[num];
+	const bool named = strcmp(de->name, want) == 0;
+
+	if (first == 2U)
+		f->dotdot = de->tag;
+	if (named && (first == 1U ? de->tag.num == num &&
+	    de->tag.seq == f->seq : de->tag.num == f->dir.num &&
+	    de->tag.seq == f->dir.seq))
+		return true;
+	if (!named && de->tag.num != (first == 1U ? num : f->dir.num)) {
+		advfs_t64_problem(sc->ck, ERR, "%s: directory %u has \"%s\" for "
+		    "tag %u where \"%s\" has to be.", sc->nm, num, nm,
+		    de->tag.num, want);
+		return false;
+	}
+	if (first == 1U)
+		f->flags |= F_DOT;
+	else if (!named)
+		f->flags |= F_DOTDOT;
+	if (named && first == 2U)
+		advfs_t64_problem(sc->ck, NAME, "%s: directory %u says that it "
+		    "is in %u, but its \"..\" is %u.", sc->nm, num, f->dir.num,
+		    de->tag.num);
+	else
+		advfs_t64_problem(sc->ck, NAME, "%s: directory %u has \"%s\" "
+		    "for tag %u as its \"%s\".", sc->nm, num, nm, de->tag.num,
+		    want);
+	return true;
+}
+
+/* One that has a name, at page, off.  first: 1 and 2 are the first two of the
+ * directory. */
 static void
 name_check(struct set_ck *sc, uint32_t num, const advfs_dirent_t *de,
-    uint32_t first)
+    uint32_t page, uint32_t off, uint32_t first)
 {
 	struct t64_ck *ck = sc->ck;
-	const char *want = first == 1U ? "." : "..";
 	char nm[4U * ADVFS_DIR_MAX_NAME + 8U];
 	const char *why = NULL;
+	struct t64_cure *c;
 	struct file *f;
+	bool other;
 
 	(void)advfs_name_str(de->name, de->namelen, nm, sizeof(nm));
 	f = de->tag.num < sc->nf ? &sc->f[de->tag.num] : NULL;
+	if (first <= 2U) {
+		(void)dots_check(sc, num, de, first, nm);
+		return;
+	}
 	if (f == NULL || !(f->flags & F_USED))
 		why = "does not exist";
 	else if (f->seq != de->tag.seq)
 		why = "is another file now";
-	else if (f->flags & F_INDEX || de->tag.num == sc->s->frag_tag)
+	else if (f->flags & F_INDEX) {
+		/* It can be a file whose attributes are damaged */
+		advfs_t64_problem(ck, ERR, "%s: directory %u has the name "
+		    "\"%s\" for tag %u, which is the index of a directory.",
+		    sc->nm, num, nm, de->tag.num);
+		return;
+	} else if (de->tag.num == sc->s->frag_tag)
 		why = "is no file that can have a name";
-	else if (first > 2U && de->tag.num > ROOT_TAG && de->tag.num <=
+	else if (de->tag.num > ROOT_TAG && de->tag.num <=
 	    LAST_ROOT_TAG && num != ROOT_TAG)
 		why = "can only be in the root directory";
 	if (why != NULL) {
-		advfs_t64_problem(ck, ERR, "%s: directory %u has the name "
+		advfs_t64_problem(ck, NAME, "%s: directory %u has the name "
 		    "\"%s\" for tag %u, which %s.", sc->nm, num, nm,
 		    de->tag.num, why);
+		c = cure_add(sc, CURE_DROP, num, page, off);
+		if (f != NULL && (f->flags & F_USED) &&
+		    de->tag.num > LAST_ROOT_TAG &&
+		    de->tag.num != sc->s->frag_tag)
+			c->tag.num = de->tag.num;
 		return;
 	}
 	f->found++;
-	if (first <= 2U) {
-		if (strcmp(de->name, want) != 0 || (first == 1U &&
-		    de->tag.num != num))
-			advfs_t64_problem(ck, ERR, "%s: directory %u has "
-			    "\"%s\" for tag %u where \"%s\" has to be.",
-			    sc->nm, num, nm, de->tag.num, want);
-		else if (first == 2U && (sc->f[num].dir.num != de->tag.num ||
-		    sc->f[num].dir.seq != de->tag.seq))
-			advfs_t64_problem(ck, ERR, "%s: directory %u says that "
-			    "it is in %u, but its \"..\" is %u.", sc->nm, num,
-			    sc->f[num].dir.num, de->tag.num);
+	if (strcmp(de->name, ".") == 0 || strcmp(de->name, "..") == 0) {
+		advfs_t64_problem(ck, NAME, "%s: directory %u has \"%s\" twice.",
+		    sc->nm, num, nm);
+		(void)cure_add(sc, CURE_DROP, num, page, off);
 		return;
 	}
-	if (strcmp(de->name, ".") == 0 || strcmp(de->name, "..") == 0)
-		advfs_t64_problem(ck, ERR, "%s: directory %u has \"%s\" twice.",
-		    sc->nm, num, nm);
 	if (!is_dir(f))
 		return;
 	if (f->parent != 0 || de->tag.num == ROOT_TAG) {
-		advfs_t64_problem(ck, ERR, "%s: directory %u has a second name, "
+		advfs_t64_problem(ck, NAME, "%s: directory %u has a second name, "
 		    "\"%s\" in directory %u.", sc->nm, de->tag.num, nm, num);
-		return;
+		/* The one that the directory knows of stays */
+		other = de->tag.num != ROOT_TAG && f->dir.num == num &&
+		    f->parent != num;
+		if (!other) {
+			(void)cure_add(sc, CURE_DROP, num, page, off);
+			return;
+		}
+		(void)cure_add(sc, CURE_DROP, f->parent, f->name_page,
+		    f->name_off);
 	}
 	f->parent = num;
-	if (f->dir.num != num)
-		advfs_t64_problem(ck, ERR, "%s: directory %u is in %u, but says "
-		    "that it is in %u.", sc->nm, de->tag.num, num,
-		    f->dir.num);
+	f->name_page = page;
+	f->name_off = off;
+}
+
+/* Whether this name is not needed, as the file has others */
+static bool
+more_names(const struct set_ck *sc, uint32_t num)
+{
+	return num >= sc->nf || !(sc->f[num].flags & F_USED) ||
+	    (!is_dir(&sc->f[num]) && sc->f[num].found > 1U);
+}
+
+/* Of a name that is there twice, the one stays that its file needs */
+static void
+names_once(struct set_ck *sc)
+{
+	struct t64_cure *c;
+	uint32_t i, p;
+
+	for (i = 0; i < sc->ck->ncure; i++) {
+		c = &sc->ck->cure[i];
+		if (c->kind != CURE_TWICE || c->set != sc->s->tag ||
+		    c->other == 0 || more_names(sc, c->tag.num) ||
+		    !more_names(sc, c->other))
+			continue;
+		p = c->page;
+		c->page = c->page2;
+		c->page2 = p;
+		p = c->off;
+		c->off = c->off2;
+		c->off2 = p;
+	}
+}
+
+/* If a name is for an older file with the same tag, and the one of now has no
+ * name but says that it is in this directory, the number in the name is wrong.
+ */
+static void
+names_again(struct set_ck *sc)
+{
+	struct t64_ck *ck = sc->ck;
+	struct t64_cure *c;
+	struct file *f;
+	uint32_t i;
+
+	for (i = 0; i < ck->ncure; i++) {
+		c = &ck->cure[i];
+		if (c->kind != CURE_DROP || c->set != sc->s->tag ||
+		    c->tag.num == 0)
+			continue;
+		f = &sc->f[c->tag.num];
+		/* Or if it says that it has more names than were found */
+		if (is_dir(f) ? f->parent != 0 : f->found != 0 &&
+		    f->found >= f->nlink)
+			continue;
+		if ((is_dir(f) || f->found == 0) && (f->dir.num != c->num ||
+		    f->dir.seq != sc->f[c->num].seq))
+			continue;
+		c->kind = CURE_TAG;
+		c->tag.seq = f->seq;
+		f->found++;
+		if (is_dir(f)) {
+			f->parent = c->num;
+			f->name_page = c->page;
+			f->name_off = c->off;
+		}
+	}
+}
+
+/* Whether each directory is where it says.  Only after all names were seen.
+ * "." and ".." count for where they have to lead, as they are corrected. */
+static void
+parents_check(struct set_ck *sc)
+{
+	struct t64_cure *c;
+	uint32_t i, k, up;
+	struct file *f;
+
+	for (i = 1; i < sc->nf; i++) {
+		f = &sc->f[i];
+		if (!is_dir(f))
+			continue;
+		up = i == ROOT_TAG ? ROOT_TAG : f->parent;
+		if (f->flags & F_DOT) {
+			c = cure_add(sc, CURE_DOT, i, 0, 0);
+			c->tag.num = i;
+			c->tag.seq = f->seq;
+		}
+		f->found++;
+		k = up != 0 ? up : f->dotdot.num;
+		if (k != 0 && k < sc->nf)
+			sc->f[k].found++;
+		if (up == 0)
+			continue;	/* reported with the links */
+		if (f->dir.num != up || f->dir.seq != sc->f[up].seq) {
+			advfs_t64_problem(sc->ck, NAME, "%s: directory %u is in "
+			    "%u, but says that it is in %u.", sc->nm, i, up,
+			    f->dir.num);
+			c = cure_add(sc, CURE_PARENT, i, 0, 0);
+			c->tag.num = up;
+			c->tag.seq = sc->f[up].seq;
+		}
+		if ((f->flags & F_DOTDOT) || f->dotdot.num != up ||
+		    f->dotdot.seq != sc->f[up].seq) {
+			c = cure_add(sc, CURE_DOTDOT, i, 0, 0);
+			c->tag.num = up;
+			c->tag.seq = sc->f[up].seq;
+		}
+	}
 }
 
 /* A page of a directory.  False: a part of it cannot be used. */
@@ -694,10 +886,13 @@ dir_page(struct set_ck *sc, uint32_t num, uint32_t page, uint8_t *pg,
 			    off);
 		nent++;
 		if (kind == 1)
-			name_check(sc, num, &de, page == 0 ? nent : 3U);
-		else if (page == 0 && nent <= 2U && kind == 0)
-			advfs_t64_problem(ck, ERR, "%s: directory %u has no "
+			name_check(sc, num, &de, page, off, page == 0 ?
+			    nent : 3U);
+		else if (page == 0 && nent <= 2U && kind == 0) {
+			advfs_t64_problem(ck, NAME, "%s: directory %u has no "
 			    "\"%s\".", sc->nm, num, nent == 1U ? "." : "..");
+			sc->f[num].flags |= nent == 1U ? F_DOT : F_DOTDOT;
+		}
 		if (!grow(ck, (void **)&all->e, all->n, &all->alloc,
 		    sizeof(*all->e)))
 			return false;
@@ -707,6 +902,7 @@ dir_page(struct set_ck *sc, uint32_t num, uint32_t page, uint8_t *pg,
 		e->used = kind != 0;
 		e->hash = kind == 1 ? name_hash(de.name) : 0;
 		e->lost = false;
+		e->dots = page == 0 && nent <= 2U;
 		if (kind == 0) {
 			memcpy(&nlen, pg + off + 6, sizeof(nlen));
 			k = (uint32_t)ADVFS_DIR_ENTRY_TAG_OFF(ADVFS_R16(nlen));
@@ -725,13 +921,17 @@ dir_page(struct set_ck *sc, uint32_t num, uint32_t page, uint8_t *pg,
 		names->e[names->n++] = *e;
 	}
 	memcpy(&db, pg + ADVFS_DIR_BLOCK_OFF, sizeof(db));
-	if (ADVFS_R32(db.lastEntry_offset) != last)
-		advfs_t64_problem(ck, ERR, "%s: directory %u, page %u: the last "
+	if (ADVFS_R32(db.lastEntry_offset) != last) {
+		(void)cure_add(sc, CURE_LAST, num, page, last);
+		advfs_t64_problem(ck, NAME, "%s: directory %u, page %u: the last "
 		    "entry is at %u, but the page says %u.", sc->nm, num, page,
 		    last, ADVFS_R32(db.lastEntry_offset));
-	if (ADVFS_R32(db.pageType) != ADVFS_DIR_PAGE_SEQ)
-		advfs_t64_problem(ck, ERR, "%s: directory %u, page %u has the "
+	}
+	if (ADVFS_R32(db.pageType) != ADVFS_DIR_PAGE_SEQ) {
+		(void)cure_add(sc, CURE_LAST, num, page, last);
+		advfs_t64_problem(ck, NAME, "%s: directory %u, page %u has the "
 		    "type %u.", sc->nm, num, page, ADVFS_R32(db.pageType));
+	}
 	return ok;
 }
 
@@ -763,24 +963,72 @@ names_twice(struct set_ck *sc, uint32_t num, const advfs_map_t *map,
 	char nm[4U * ADVFS_DIR_MAX_NAME + 8U];
 	const struct entry *e = names->e;
 	advfs_dirent_t a, b;
+	struct t64_cure *c;
 	uint32_t i, k;
 	bool same;
 
 	for (i = 1; i < names->n; i++) {
-		if (e[i].hash != e[i - 1U].hash ||
+		/* One in place of "." or ".." gets the right name */
+		if (e[i].hash != e[i - 1U].hash || e[i].dots ||
 		    !name_at(sc, map, e[i].off, &b))
 			continue;
 		/* Others with the same hash can be between the two */
 		for (k = i, same = false; !same && k > 0 && i - k < 100U &&
 		    e[k - 1U].hash == e[i].hash; k--)
-			same = name_at(sc, map, e[k - 1U].off, &a) &&
+			same = !e[k - 1U].dots &&
+			    name_at(sc, map, e[k - 1U].off, &a) &&
 			    strcmp(a.name, b.name) == 0;
 		if (!same)
 			continue;
-		advfs_t64_problem(sc->ck, ERR, "%s: directory %u has the name "
+		advfs_t64_problem(sc->ck, NAME, "%s: directory %u has the name "
 		    "\"%s\" twice.", sc->nm, num, advfs_name_str(b.name,
 		    b.namelen, nm, sizeof(nm)));
+		c = cure_add(sc, CURE_TWICE, num, (uint32_t)(e[i].off /
+		    ADVFS_PGSZ), (uint32_t)(e[i].off % ADVFS_PGSZ));
+		c->tag.num = b.tag.num;
+		c->page2 = (uint32_t)(e[k].off / ADVFS_PGSZ);
+		c->off2 = (uint32_t)(e[k].off % ADVFS_PGSZ);
+		c->other = a.tag.num;
 	}
+}
+
+/* Whether a page behind the end of a directory has names of files that exist.
+ * Then the size can be wrong, and not the page. */
+static bool
+names_behind(const struct set_ck *sc, const advfs_map_t *map, uint32_t end)
+{
+	const struct file *f;
+	uint32_t i, page, off, size;
+	uint8_t pg[ADVFS_PGSZ];
+	advfs_dirent_t de;
+	uint16_t v16;
+
+	for (i = 0; i < map->nrun; i++) {
+		page = map->run[i].page > end ? map->run[i].page : end;
+		for (; page < map->run[i].page + map->run[i].cnt; page++) {
+			/* What cannot be read can have them, too */
+			if (map->run[i].blk < ADVFS_PERM_HOLE_START &&
+			    advfs_t64_page(&sc->ck->t, map, page, pg) !=
+			    ADVFS_E_OK)
+				return true;
+			for (off = 0; off <= ADVFS_DIR_USABLE_SZ -
+			    ADVFS_DIR_ENTRY_MIN; off += size) {
+				memcpy(&v16, pg + off + 4, sizeof(v16));
+				size = ADVFS_R16(v16);
+				if (size < ADVFS_DIR_ENTRY_MIN || size % 4U)
+					break;
+				if (!name_at(sc, map, (uint64_t)page *
+				    ADVFS_PGSZ + off, &de) ||
+				    de.tag.num >= sc->nf)
+					continue;
+				f = &sc->f[de.tag.num];
+				if ((f->flags & F_USED) &&
+				    f->seq == de.tag.seq)
+					return true;
+			}
+		}
+	}
+	return false;
 }
 
 static void
@@ -829,6 +1077,10 @@ dir_check(struct set_ck *sc, uint32_t num)
 	if (at < end && f.map.err == ADVFS_MAP_OK && !ck->res->nomem)
 		advfs_t64_problem(ck, ERR, "%s: directory %u has %u pages, but "
 		    "page %u has no blocks.", sc->nm, num, end, at);
+	else if (map_pages(&f.map) > end && names_behind(sc, &f.map, end))
+		advfs_t64_problem(ck, ERR, "%s: directory %u has %u pages "
+		    "behind its end, and there are names in them.", sc->nm, num,
+		    map_pages(&f.map) - end);
 	else if (map_pages(&f.map) > end)
 		advfs_t64_problem(ck, LEAK, "%s: directory %u has %u pages "
 		    "behind its end.", sc->nm, num, map_pages(&f.map) - end);
@@ -858,15 +1110,115 @@ dirs_rooted(struct set_ck *sc)
 		    !(f[k].flags & (F_WALK | F_ROOTED)); k = f[k].parent)
 			f[k].flags |= F_WALK;
 		/* One without a name is reported with the links */
-		if (f[k].flags & F_WALK)
-			advfs_t64_problem(sc->ck, ERR, "%s: directory %u is in "
+		if (f[k].flags & F_WALK) {
+			advfs_t64_problem(sc->ck, NAME, "%s: directory %u is in "
 			    "itself, and no way leads there from the root.",
 			    sc->nm, k);
+			(void)cure_add(sc, CURE_TWICE, f[k].parent,
+			    f[k].name_page, f[k].name_off);
+		}
 		for (k = i; f[k].flags & F_WALK; k = n) {
 			n = f[k].parent;
 			f[k].flags = (f[k].flags & ~F_WALK) | F_ROOTED;
 		}
 	}
+}
+
+/* No directory has this index.  One with attributes is not only that. */
+static void
+index_unused(struct set_ck *sc, uint32_t num)
+{
+	const advfs_cell_ref_t *cell = &sc->f[num].cell;
+	advfs_mcell_t mc;
+	uint32_t len;
+	const char *why = "";
+
+	/* It is the index that -y took from a directory if its record is right.
+	 * Its pages can be damaged then. */
+	if (advfs_t64_rec(&sc->ck->t, false, cell, ADVFS_BMTR_FS_STAT, 0, NULL,
+	    &mc) != NULL)
+		why = ", and it has the attributes of a file";
+	else if (advfs_t64_rec(&sc->ck->t, false, cell, ADVFS_T64_INDEX_FILE, 0,
+	    &len, &mc) == NULL || len != sizeof(advfs_t64_index_t))
+		why = ", and its record is damaged";
+	advfs_t64_problem(sc->ck, why[0] != 0 ? ERR : NAME, "%s: tag %u is the "
+	    "index of a directory, but no directory has it%s.", sc->nm, num,
+	    why);
+	if (why[0] == 0)
+		(void)cure_add(sc, CURE_UNUSED, num, 0, 0);
+}
+
+/* Whether a file can get a name in the directory where it says that it is.  Not
+ * in one that is in the file itself.  Others on the way up without a name get
+ * one as well. */
+static bool
+can_stay(const struct set_ck *sc, uint32_t num)
+{
+	const struct file *f = &sc->f[num], *d;
+	uint32_t up, left = sc->nf;
+
+	do {
+		up = f->parent;
+		if (up == 0) {
+			up = f->dir.num;
+			d = up != 0 && up < sc->nf ? &sc->f[up] : NULL;
+			if (d == NULL || !is_dir(d) || d->seq != f->dir.seq)
+				return f != &sc->f[num];
+		}
+		if (up == num)
+			return false;
+		f = &sc->f[up];
+	} while (up != ROOT_TAG && left-- > 0);
+	return true;
+}
+
+/* A file without a name gets one where it says that it is, or in the root
+ * directory.  Tru64 has no lost+found, and its fixfdmn does the same. */
+static void
+name_lost(struct set_ck *sc, uint32_t num)
+{
+	const struct file *f = &sc->f[num];
+	const bool there = num > LAST_ROOT_TAG && can_stay(sc, num);
+	struct t64_cure *c;
+
+	if (num == ROOT_TAG || !is_dir(&sc->f[ROOT_TAG])) {
+		advfs_t64_problem(sc->ck, ERR, "%s: there is no root "
+		    "directory.", sc->nm);
+		return;
+	}
+	if (num > LAST_ROOT_TAG && f->dir.num != 0 && f->dir.num < sc->nf &&
+	    f->dir.num != sc->s->frag_tag &&
+	    (sc->f[f->dir.num].flags & F_USED) &&
+	    sc->f[f->dir.num].seq == f->dir.seq && !is_dir(&sc->f[f->dir.num])) {
+		/* Its name can be there, if only the mode is damaged */
+		advfs_t64_problem(sc->ck, ERR, "%s: tag %u says that it is in "
+		    "%u, which is no directory.", sc->nm, num, f->dir.num);
+		return;
+	}
+	c = cure_add(sc, CURE_NAME, there ? f->dir.num : ROOT_TAG, 0, 0);
+	c->tag.num = num;
+	c->tag.seq = f->seq;
+	c->file = f->cell;
+	c->root = sc->f[ROOT_TAG].cell;
+	c->is_dir = is_dir(f);
+	c->other = f->dir.num != c->num || f->dir.seq != sc->f[c->num].seq;
+}
+
+/* Whether a name that leads nowhere is in the directory of this file.  It can
+ * be that of the file. */
+static bool
+name_dropped(const struct set_ck *sc, const struct file *f)
+{
+	const struct t64_cure *c;
+	uint32_t i;
+
+	for (i = 0; i < sc->ck->ncure; i++) {
+		c = &sc->ck->cure[i];
+		if (c->kind == CURE_DROP && c->set == sc->s->tag &&
+		    c->num == f->dir.num)
+			return true;
+	}
+	return false;
 }
 
 static void
@@ -879,22 +1231,32 @@ links_check(struct set_ck *sc)
 	for (i = 1; i < sc->nf; i++) {
 		f = &sc->f[i];
 		if ((f->flags & (F_INDEX | F_INDEXED | F_DEAD)) == F_INDEX)
-			advfs_t64_problem(ck, ERR, "%s: tag %u is the index of a "
-			    "directory, but no directory has it.", sc->nm, i);
+			index_unused(sc, i);
+		if ((f->flags & F_DEAD) && f->found > 0 && sc->s->orig_tag == 0)
+			advfs_t64_problem(ck, ERR, "%s: tag %u has a name, but "
+			    "says that it was deleted.", sc->nm, i);
 		if (!(f->flags & F_STAT) || (f->flags & F_DEAD))
 			continue;
-		if (f->found == 0 && f->nlink == 0)
+		if (f->found == 0 && f->nlink == 0 && name_dropped(sc, f))
+			advfs_t64_problem(ck, ERR, "%s: tag %u has no link, but "
+			    "a name in its directory leads nowhere.", sc->nm,
+			    i);
+		else if (f->found == 0 && f->nlink == 0)
 			advfs_t64_problem(ck, LEAK, "%s: tag %u was deleted "
 			    "while it was in use, and is still there.", sc->nm,
 			    i);
 		else if (f->found == 0 || (is_dir(f) && i != ROOT_TAG &&
-		    f->parent == 0))
-			advfs_t64_problem(ck, ERR, "%s: no name leads to tag "
+		    f->parent == 0)) {
+			advfs_t64_problem(ck, NAME, "%s: no name leads to tag "
 			    "%u, a %s in directory %u.", sc->nm, i, is_dir(f) ?
 			    "directory" : "file", f->dir.num);
-		else if (f->found != f->nlink)
-			advfs_t64_problem(ck, ERR, "%s: tag %u has %u links, "
+			name_lost(sc, i);
+		} else if (f->found != f->nlink) {
+			advfs_t64_problem(ck, NAME, "%s: tag %u has %u links, "
 			    "but says %u.", sc->nm, i, f->found, f->nlink);
+			cure_add(sc, f->nlink == 0 ? CURE_ALIVE : CURE_LINKS,
+			    i, 0, 0)->links = f->found;
+		}
 	}
 }
 
@@ -1640,6 +2002,9 @@ advfs_t64_check_files(struct t64_ck *ck, const advfs_t64_set_t *s)
 			dir_check(&sc, i);
 	}
 	if (!ck->res->nomem) {
+		names_again(&sc);
+		names_once(&sc);
+		parents_check(&sc);
 		dirs_rooted(&sc);
 		links_check(&sc);
 		frags_check(&sc);

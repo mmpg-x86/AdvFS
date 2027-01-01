@@ -17,6 +17,7 @@ IMAGES  ?= images
 SEED    ?= 1
 RUNS    ?= 200
 DUMPS   ?= 100
+NAMES   ?= 64
 LOOKS   ?= 50
 SALVAGE_TMPDIR ?= $(TMPDIR)
 
@@ -61,6 +62,7 @@ check-copy: fsck_san migrate_san $(IMAGES)/done
 # What fsck_advfs -p and -y write
 check-repair: fsck_trace $(IMAGES)/done
 	python3 test-repair.py ./fsck_trace $(IMAGES) $(SEED) $(RUNS)
+	python3 test-names.py ./fsck_trace $(IMAGES) $(SEED) $(NAMES)
 
 # advfsdb, advfs-replay and mkfs_advfs
 check-tools: advfsdb_san fsck_san replay_san mkfs_san $(IMAGES)/done

@@ -23,7 +23,8 @@ checked, see "Compared with real volumes".
 `make -C tests/tru64-image check`, or `make tru64` in the top directory, makes
 the images in `images/`.  `test-salvage.py` compares what `fsck_advfs -S`
 copies out with the listings.  `test-migrate.py` runs `advfs-migrate` on the
-images.
+images.  `test-names.py` damages names, link counts, parents and indexes, and
+checks that `fsck_advfs -y` repairs them and loses no file.
 
 ## Usage
 
