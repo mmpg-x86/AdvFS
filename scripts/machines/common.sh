@@ -217,7 +217,7 @@ triage() {
 			name="$res-$2-$t" line="$t on $2: $res after $secs s"
 			# Our own programs say what is wrong
 			flag=$(cat "$d"/{long,faults}.txt 2>/dev/null | grep -am 1 'FAIL: ' |
-			    sed -E 's/.*FAIL: //; s/0x[0-9a-f]+|[0-9]+/N/g' | cut -c1-140)
+			    sed -E 's/.*FAIL: //; s/\bz[0-9a-f]{12,}/zN/g; s/0x[0-9a-f]+|[0-9]+/N/g' | cut -c1-140)
 			[ -z "$flag" ] || name="$2-$flag" line="$2: $flag"
 		fi
 		n=$((n + 1))
