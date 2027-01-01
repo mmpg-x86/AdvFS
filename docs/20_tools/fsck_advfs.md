@@ -139,6 +139,19 @@ On volume 1 a bitmap can also be at the place of a smaller size.  An older
 length fits the size, the blocks there hold a bitmap, there is none at the
 place for the size, and no file has these blocks.
 
+In both cases `fsck_advfs` reads the page at the place for the other size, to
+see if there is a bitmap.  It is none if that page has a few blocks of the
+metadata files as free.  It is also none if the page is far from the blocks that
+all files of the volume have, and the bitmap that the record leads to is not.
+Far means that they differ in at least an eighth of the blocks of one page of a
+bitmap.  Not far means less than an eighth of that difference.  Only the first
+page of a bitmap is compared.  So old data behind the end of a smaller volume is
+not taken for a bitmap only because these few blocks are in use in it.
+
+The contents of a page can only speak against a place.  A page that agrees with
+the files proves nothing, as it can be a copy.  With a copy of the bitmap at
+that place, the exit status is still 4.
+
 Save the files [with `-S`](#copying-files-out), which does not need the bitmap.
 It replays the journal in memory, but not its changes to the bitmaps, as the
 blocks there can be those of a file.
