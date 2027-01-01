@@ -33,7 +33,7 @@ copied out with `-S`.  It cannot be repaired: `-p` and `-y` refuse it.  See
 | `-n` | Check only.  Nothing is written.  This is the default. |
 | `-p`, `-a` | Make the repairs that cannot lose anything. |
 | `-y`, `--repair` | Make all repairs. |
-| `--drop-parts` | With `-y`: free what is left of [files without a start](#a-file-without-its-start), and remove their names.  Their data is gone then.  Without `-y` it is wrong usage, and the exit status is 16. |
+| `--drop-parts` | With `-y`: free what is left of [files without a start](#a-file-without-its-start), and remove their names.  Their data is gone then.  Only if a plain `-y` has nothing left to repair: else nothing is written and the exit status is 4.  Without `-y` it is wrong usage, and the exit status is 16. |
 | `-S dir` | [Copy all files](#copying-files-out) that can be read to `dir`.  The volume is not changed.  Not together with `-p` or `-y`.  `-v` and `--strict` have no effect. |
 | `-v` | Print every message.  Without it, at most 20 messages of one kind are printed in a round. |
 | `--strict` | Leaks make the volume not clean.  With `-p` and `-y`, these are the leaks that are left after the repairs. |
@@ -328,11 +328,22 @@ directory <d>: "<name>" is tag <n>, which does not lead to its file, but there a
 ```
 
 The second line comes once for each run of blocks of the file.  After 20 of
-them, the rest is printed only with `-v`.  If it ends with
-`, and it is not known how many follow there`, the mcell that tells the length
-is lost.  Then only the first block is kept, and the blocks behind it can have
-more of the file.  At the end comes this, or the number of such files if there
-are several:
+them, the rest is printed only with `-v`.  A line can have these endings, also
+several of them, in this order:
+
+| Ending | Meaning |
+|--------|---------|
+| `, but it can be fewer` | Nothing tells where the run ends.  All blocks that follow, are in use and that no other mcell has are kept and listed with it.  Some of them can be something else.  If something else has blocks in the middle, these are left out and the rest comes on a line of its own. |
+| `, and it is not known if more follow` | The same, but there is no such block behind the first one, or the storage bitmap cannot be read.  In that case nothing is freed. |
+| `, and some of these blocks can be of something else, too` | Another mcell or file has some of them, or can have them. |
+| `, or they are of file <m>, whose map went on there` | The map of file `<m>` was cut in front of this mcell.  So the mcell may have got a wrong tag, and the pages can be those of file `<m>`. |
+
+The last one is known only in the run that cuts the map.  So read the output of
+the first `-y`: a later run no longer says it.  In general a listed page can
+belong to another file if the tag number in an mcell was damaged.  So look at
+the contents before you use them.
+
+At the end comes this, or the number of such files if there are several:
 
 ```
 File <n> has a name, but its start is lost.  The rest is kept, as it can be the only copy.  "A file without its start" in fsck_advfs.md tells how to save it and how to go on.
@@ -347,10 +358,11 @@ not in the list are lost too.
 
 What to do:
 
-1. Keep a copy of each volume, made before `-y`.  `-n` prints the same list.  Or
-   at least copy the other files out with `-S`.
-2. Look for the file in a backup.  The name is in the message.
-3. If there is none, copy the listed pages into a new file, one for each lost
+1. Keep a copy of each volume.  Or at least copy the other files out with `-S`.
+2. Run `fsck_advfs -y` with all volumes.  It makes all other repairs and frees
+   nothing of these parts.  Keep its output, and read the list.
+3. Look for the file in a backup.  The name is in the message.
+4. If there is none, copy the listed pages into a new file, one for each lost
    file.  A page and a block have 8192 bytes each.  Use one `dd` for each line,
    with the volume that the line names:
 
@@ -359,14 +371,20 @@ What to do:
    ```
 
    The size of the file is not known.  So the last page can have old bytes
-   behind the end of the file.  Where it is not known how many blocks follow,
-   take more of them, from the copy made before `-y`, and look at what is in
-   them.
-4. Then run `fsck_advfs -y --drop-parts` with all volumes.  It frees all such
-   parts of all files of the domain, removes their names and makes the other
-   repairs.  For each file it says
+   behind the end of the file.  Look at what is in the pages, above all on lines
+   with one of the endings above.
+5. Then run `fsck_advfs -y --drop-parts` with all volumes.  It frees all such
+   parts of all files of the domain and removes their names.  For each file it
+   says
    `volume <v>: mcell <p>.<c> has a part of file <n>, which has lost its start, and is not wanted`.
    The data is gone then.  The volume ends clean if nothing else is wrong.
+
+`--drop-parts` works only if a plain `-y` has nothing left to repair, and the
+journal needs no replay.  Otherwise it writes nothing, exits with 4 and says:
+
+```
+NOT CLEAN: something else needs a repair first, so nothing was written.  Run fsck_advfs -y without --drop-parts, and read what it says about parts of files: that is what --drop-parts frees.
+```
 
 ### A broken chain of extent mcells
 

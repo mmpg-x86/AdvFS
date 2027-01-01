@@ -295,19 +295,24 @@ A new `fsck_advfs` must not lose a file that an older one keeps.
 older and the current `fsck_advfs` each repair a copy of it, once with `-p`
 and once with `-y`.
 
-There are four kinds of damage.  With `dir` and `any`, another file mostly
+There are five kinds of damage.  With `dir` and `any`, another file mostly
 gets the blocks of one file, and the tag of that file is damaged.  `dir` also
 damages one directory and its parent.  `any` also damages other files, and
 sometimes the root.  `map` mixes up two extent maps: one to three mcells get
 the tag of the other file, or a reference leads to an mcell of the other one.
 `tags` damages sectors of the tag directory, often one of the BMT too, and often
-does more damage.
+does more damage.  `first` takes a file with more than one mcell in its extent
+map and mostly gives its first mcell the tag of another file, or one that no
+file has.  Mostly the file's own tag slot is cleared too, and sometimes another
+of its mcells gets a wrong tag.
 
 For `dir`, `any` and `tags` the volumes are 60 small new ones, to which
 `damage build` adds files and directories, and volumes of
 [tests/old-volumes](../../tests/old-volumes/README.md).  For `map` they are 40
 new ones from `damage long`, with two or three files whose extent maps have 3
-to 6 mcells.
+to 6 mcells.  For `first` about 70 % are volumes of `tests/old-volumes` with two
+devices, where the module writes first mcells without extents, and the rest are
+those of `damage long`.
 
 It fails if the current `fsck_advfs` loses a file that the older one keeps,
 or ends with a status other than 0, 1, 4 or 8.  A file under another tag is
@@ -316,7 +321,9 @@ it was one before the damage and is not one afterwards, and if no other
 directory has its names.  A `-p` that the
 current one refuses, with status 4 and nothing written, is no loss, as `-y`
 is still possible.  With `tags`, what is left of a damaged file is not lost,
-nor is a second file made from a copy of an mcell.
+nor is a second file made from a copy of an mcell.  With `first`, a file of the
+older one counts only if it is as it was before the damage.  So a file with only
+the first pages of one that the current one has whole is not lost.
 
 With `tags` it also fails if the current `fsck_advfs` has `freed` something,
 even if the older one does the same.  This is a file that had a name and that
@@ -324,21 +331,21 @@ the damage left complete, or an mcell of a file that has a name but no tag.  If
 another file got the blocks, only files that still have a name count.  `old
 freed` is the same for the older one, and is only information.
 
-With `map`, `changed` counts the repairs that end with status 0 or 1 although a
-file is not what it was before the damage.  `changed before` is the same for
-the older `fsck_advfs`.  It fails only if the current one does this and the
-older one does not.
+With `map` and `first`, `changed` counts the repairs that end with status 0 or 1
+although a file is not what it was before the damage.  `changed before` is the
+same for the older `fsck_advfs`.  It fails only if the current one does this and
+the older one does not.
 
 Only counted are files that only the current one keeps, names that are gone
 but for those in `lost+found` that `fsck_advfs` made up, refused `-p` runs, and writes where the older one wrote nothing.
 
 `SEED` is the number of the first volume, 1 if not set.  `RUNS` is how many
-numbers are taken, 1000 if not set.  Each is run with all four kinds.
+numbers are taken, 1000 if not set.  Each is run with all five kinds.
 `JOBS` is the number of processes, by default the number of CPUs.
 
-The script has `-k dir`, `any`, `map`, `tags` or `all`, the default, and
-`-o file`, which writes a line for each volume with a difference.  To repeat one
-volume, give its number, a count of 1 and its kind, after `make compare` has
+The script has `-k dir`, `any`, `map`, `tags`, `first` or `all`, the default,
+and `-o file`, which writes a line for each volume with a difference.  To repeat
+one volume, give its number, a count of 1 and its kind, after `make compare` has
 built the programs:
 
 ```
