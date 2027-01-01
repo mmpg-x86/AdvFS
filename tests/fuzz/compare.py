@@ -14,22 +14,25 @@ number (the first mcells of such a file have the same wrong tag number), word
 
 For each number from first on, and for each kind of damage, a volume is damaged
 and repaired with -p and -y by both.  The exit status is 1 if the new one has
-lost something, or says that nothing is wrong any more with a domain that
-cannot be mounted.  The same if only the new one says so after it has changed a
-file with the damage of map or first.  A repair with -p that the new one
-refuses is no loss, as -y is still possible.  With strange, word and number it
-also is a loss if a page that a file had before is in no file any more, and the
-new one does not say where it is, but the old one still has it in a file.  With
-damage of the tag directory it also is a loss if the new one frees a file that
-was good before the damage and is still complete, also when the old one does
-the same.  With -o there is a line for each volume with a difference.
+lost something, or says that nothing is wrong any more with a domain that cannot
+be mounted.  The same if only the new one says so after it has changed a file
+with the damage of map or first.  A repair with -p that the new
+one refuses is no loss, as -y is still possible.  If the new one ends with 4
+and frees nothing, what a file lacks is no loss either, as all blocks are still
+there: these are counted as left.  With strange, word and number it also is a
+loss if a page that a file had before is in no file any more, and the new one
+does not say where it is, but the old one still has it in a file.  If that one ends with 4 and
+frees nothing, it is counted as not named.  With damage of the tag directory it
+also is a loss if the new one frees a file that was good before the damage and is
+still complete, also when the old one does the same.  With -o there is a line for
+each volume with a difference.
 
 Both repair each volume twice with -y.  It is a loss if the new one then has
-freed a block with a page of a file that the old one keeps, or if its second run
-changes the volume, but not that of the old one.  With parts it also is one if
-it says that all is well, but a name leads to nothing that the old one has kept.
-It also is one if after a -y that ended with 0 or 1, and a second -y, -p does
-not end with 0 for the new one only.
+freed a block with a page of a file that the old one keeps, or if only the new
+one frees something in its second run.  With parts it also is one if it says that
+all is well, but a name leads to nothing that the old one has kept.  It also is
+one if after a -y that ended with 0 or 1, and a second -y, -p does not end with 0
+for the new one only.
 """
 
 import argparse
@@ -136,6 +139,18 @@ def cells(vols):
         {x[0] for x in lines if len(x) == 1}
 
 
+def file_pages(vols):
+    """Which pages the files have, by number and contents"""
+    r = subprocess.run([DAMAGE, 'pages', *vols], stdout=subprocess.PIPE)
+    if r.returncode not in (0, 2):
+        raise RuntimeError('damage pages: %d' % r.returncode)
+    out = collections.defaultdict(set)
+    for line in r.stdout.decode().split('\n')[:-1]:
+        num, page = line.split(' ')
+        out[num].add(page)
+    return out
+
+
 def entries(names):
     """What each directory has"""
     out = collections.defaultdict(set)
@@ -153,8 +168,8 @@ def missing(have, other, first, names, onames):
     out = []
     for tag, x in have.items():
         y = other.get(tag)
-        if x == y:
-            continue
+        if x == y or (x[0] != DIR and y is not None and y == first.get(tag)):
+            continue                    # y is what it was before the damage
         if x[0] == DIR:
             if first.get(tag, x)[0] == DIR and (y is None or y[0] != DIR) and \
                     tag in first and not (dirs[tag] and any(
@@ -224,13 +239,15 @@ def less(before, vols, tmp):
 
 
 def fsck(prog, mode, vols):
-    """The exit status, and whether only the journal was replayed"""
+    """The exit status, whether only the journal was replayed, and whether any
+    blocks were freed"""
     try:
         r = subprocess.run([prog, mode, *vols], stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=300)
     except subprocess.TimeoutExpired:
-        return 'timeout', False
-    return r.returncode, b'so nothing but the journal was' in r.stdout
+        return 'timeout', False, True
+    return r.returncode, b'so nothing but the journal was' in r.stdout, \
+        b'\nFreed ' in r.stdout
 
 
 def freed(good, parts, rc, vols):
@@ -325,24 +342,25 @@ def compare(job):
         if base[0] not in file_blocks:
             file_blocks[base[0]] = contents(base, 'F')
         for mode in '-p', '-y':
-            got, wrong, left, again, blocks = {}, {}, {}, {}, {}
-            stuck = {}
+            got, wrong, kept, repaired = {}, {}, {}, {}
+            again, blocks, stuck = {}, {}, {}
             for who, prog in ('old', args.old), ('new', args.new):
                 vols = [os.path.join(tmp, '%s%d' % (who, i))
                         for i in range(len(base))]
                 copy(bad, vols)
-                rc, journal = fsck(prog, mode, vols)
-                left[who] = vols
+                rc, journal, gave = fsck(prog, mode, vols)
+                repaired[who] = vols
                 got[who] = rc, listing(vols), data(vols) != before, \
                     freed(good, parts, rc, vols)
                 # It says that all is well, but a file is not what it was
                 wrong[who] = kind in ('map', 'first') and rc in (0, 1) and \
                     any(got[who][1][0].get(k) != v for k, v in first.items()
                         if v[0] != DIR)
+                kept[who] = file_pages(vols) if kind == 'map' else {}
                 if mode == '-y':
                     was = data(vols)
-                    fsck(prog, mode, vols)
-                    again[who] = data(vols) != was
+                    more = fsck(prog, mode, vols)[2]
+                    again[who] = data(vols) != was, more
                     blocks[who] = contents(vols, 'A')
                     # As at the next boot.  Nothing is left to do.
                     stuck[who] = rc in (0, 1) and \
@@ -355,7 +373,7 @@ def compare(job):
             # With 4 or 8 and nothing written the files are as they were, and that
             # is from the new one, too.  8 is for a destroyed superblock.
             refuses = rc2 in (4, 8) and (journal or not w2)
-            lost = missing(f1, f2, first, n1, n2)
+            lost = [] if refuses else missing(f1, f2, first, n1, n2)
             if kind == 'tags':
                 # Not what is left of a damaged file, or a second file made from
                 # a copy of an mcell
@@ -367,28 +385,44 @@ def compare(job):
                 # new one
                 lost = [x for x in lost if x[1][0] == DIR or
                         x[1] in first.values() and x[1] not in f2.values()]
+            elif kind == 'map':
+                # If neither one has all of a file, its own pages count.  One that
+                # two files want can only be in one of them.
+                was = file_pages(base)
+                n = {w: {t: len(k[t] & was[t]) for t in was}
+                     for w, k in kept.items()}
+                if sum(n['new'].values()) >= sum(n['old'].values()):
+                    lost = [x for x in lost if x[1] == first[x[0]]]
+            left = []
+            # It says that there are errors, and all blocks are still there
+            stays = rc2 == 4 and not gave
+            if stays:
+                left, lost = lost, []
             gone = kind in ('strange', 'word', 'number') and not refuses and \
-                less(had, left, tmp)
+                less(had, repaired, tmp)
             if kind in ('strange', 'word', 'number') and not gone:
                 # Its pages are in another file, or the new one names them
                 lost = [x for x in lost if x[1][0] == DIR]
-            gave = len(file_blocks[base[0]] & blocks['old'] - blocks['new']) \
+            away = len(file_blocks[base[0]] & blocks['old'] - blocks['new']) \
                 if blocks else 0
             nameless = [k for k, t in names.items() if kind == 'parts' and
                         rc2 in (0, 1) and n1.get(k) == t and n2.get(k) != t]
             res[mode] = {
-                'gave away': gave,
+                'gave away': away,
                 'nameless': nameless,
-                'again': bool(again) and again['new'] and not again['old'],
-                'again before': bool(again) and again['old'],
+                'again': bool(again) and again['new'][1] and
+                not again['old'][1],
+                'repaired later': bool(again) and again['new'][0],
                 'stuck': bool(stuck) and stuck['new'] and not stuck['old'],
                 'stuck before': bool(stuck) and stuck['old'],
-                'less': gone,
+                'less': gone and not stays,
+                'not named': gone and stays,
                 'freed': [] if refuses else freed2,
                 'old freed': freed1,
                 'old': rc1, 'new': rc2,
                 'refuses': refuses and w1,
-                'lost': [] if refuses else lost,
+                'lost': lost,
+                'left': left,
                 'more': missing(f2, f1, first, n2, n1),
                 'names': len(set(n1) - set(n2)),
                 'writes': w2 and not w1,
@@ -437,15 +471,17 @@ def main():
                 for m in '-p', '-y':
                     x = r[m]
                     crash = x['new'] not in (0, 1, 4, 8)
-                    for what in ('lost', 'less', 'freed', 'old freed', 'more',
-                                 'names', 'writes', 'refuses', 'unmountable',
-                                 'changed before', 'changed', 'gave away',
-                                 'nameless', 'again', 'again before',
-                                 'stuck', 'stuck before'):
+                    for what in ('lost', 'left', 'less', 'not named',
+                                 'freed', 'old freed', 'more', 'names',
+                                 'writes', 'refuses',
+                                 'unmountable', 'changed before', 'changed',
+                                 'gave away', 'nameless', 'again',
+                                 'repaired later', 'stuck', 'stuck before'):
                         cnt[k, '%s: %s' % (m, what)] += bool(x[what])
                     cnt[k, m + ': crashed'] += crash
                     differ |= bool(x['lost'] or x['less'] or x['freed'] or
-                                   x['more'] or x['names'] or x['writes'] or
+                                   x['not named'] or x['more'] or
+                                   x['names'] or x['writes'] or
                                    x['refuses'] or crash or
                                    x['unmountable'] or x['changed'] or
                                    x['gave away'] or x['nameless'] or

@@ -12,6 +12,7 @@
  *	damage number seed image ...	the same wrong tag number in its mcells
  *	damage parts seed image ...	several kinds of damage in one file
  *	damage list image ...		all files, and all names
+ *	damage pages image ...		a fingerprint of each page of all files
  *	damage supers image ...		0 if the module takes all superblocks
  *	damage cells image ...		all files that the mcells know
  *	damage blocks image ...		blocks that are allocated, and of files
@@ -1370,27 +1371,46 @@ list_name(const advfs_dirent_t *de, void *arg)
 }
 
 /* Of the pages that a file has, and where they are in it.  Damage can give it
- * an endless hole. */
+ * an endless hole.  What is behind the end of the file is no part of it.  With
+ * print that of each page alone is printed. */
 static uint64_t
-file_hash(advfs_dom_t *dom, const advfs_file_t *f)
+file_hash(advfs_dom_t *dom, const advfs_file_t *f, bool print)
 {
-	uint64_t hash = 14695981039346656037ULL ^ f->map.npages, word;
+	const uint64_t size = f->has_attr && f->attr.size >= 0 ?
+	    (uint64_t)f->attr.size : UINT64_MAX;
+	const uint64_t start = 14695981039346656037ULL;
+	uint64_t hash = start, word, at;
 	const advfs_run_t *r;
 	uint8_t pg[ADVFS_PGSZ];
 	uint32_t i, p, k;
+	bool there;
 
 	for (i = 0; i < f->map.nrun; i++) {
 		r = &f->map.run[i];
 		for (p = 0; r->blk != ADVFS_XTNT_TERM && p < r->cnt; p++) {
-			hash = (hash ^ (r->page + p)) * 1099511628211ULL;
-			if (advfs_dom_read(dom, r->vd, r->blk + p, pg) !=
-			    ADVFS_E_OK)
+			at = ((uint64_t)r->page + p) * ADVFS_PGSZ;
+			if (at >= size)
 				break;
+			there = advfs_dom_read(dom, r->vd, r->blk + p, pg) ==
+			    ADVFS_E_OK;
+			if (!there && print)
+				continue;	/* this page is lost */
+			if (!there)
+				memset(pg, 0xa5, sizeof(pg));
+			if (size - at < ADVFS_PGSZ)
+				memset(pg + (size - at), 0,
+				    ADVFS_PGSZ - (size_t)(size - at));
+			if (print)
+				hash = start;
+			hash = (hash ^ (r->page + p)) * 1099511628211ULL;
 			for (k = 0; k < ADVFS_PGSZ; k += 8U) {
 				memcpy(&word, pg + k, 8);
 				hash = (hash ^ word) * 1099511628211ULL;
 				hash ^= hash >> 29;
 			}
+			if (print)
+				printf("%u %016llx\n", f->tag.num,
+				    (unsigned long long)hash);
 		}
 	}
 	return hash;
@@ -1480,7 +1500,8 @@ do_cells(char *const paths[], int n)
 					    f.attr.mode & S_IFMT,
 					    (long long)f.attr.size,
 					    (unsigned long long)
-					    file_hash(&dom, &f));
+					    file_hash(&dom, &f,
+					    false));
 				advfs_file_close(&f);
 			}
 		}
@@ -1526,7 +1547,7 @@ do_blocks(char *const paths[], int n)
 }
 
 static int
-do_list(char *const paths[], int n)
+do_list(char *const paths[], int n, bool pages)
 {
 	uint32_t i, bad;
 	advfs_dom_t dom;
@@ -1537,15 +1558,19 @@ do_list(char *const paths[], int n)
 	for (i = 0; i < nfile; i++) {
 		struct file *x = &file[i];
 
+		if (pages) {
+			(void)file_hash(&dom, &x->f, true);
+			continue;
+		}
 		printf("F %u %o %lld %016llx\n", x->num, x->mode & S_IFMT,
 		    is_dir(x) ? 0LL : (long long)x->f.attr.size,
 		    is_dir(x) ? 0ULL : (unsigned long long)
-		    file_hash(&dom, &x->f));
+		    file_hash(&dom, &x->f, false));
 		if (is_dir(x))
 			(void)advfs_dir_walk(&dom, &x->f, list_name, x, &bad);
 	}
 	advfs_dom_close(&dom);
-	return 0;
+	return fflush(stdout) != 0 || ferror(stdout) ? 1 : 0;
 }
 
 /* Whether all volumes have a domain root, with the same uuid */
@@ -1582,8 +1607,8 @@ main(int argc, char *argv[])
 	const char *what = argc > 2 ? argv[1] : "";
 	uint32_t i;
 
-	if (strcmp(what, "list") == 0)
-		return do_list(argv + 2, argc - 2);
+	if (strcmp(what, "list") == 0 || strcmp(what, "pages") == 0)
+		return do_list(argv + 2, argc - 2, what[0] == 'p');
 	if (strcmp(what, "supers") == 0)
 		return do_supers(argv + 2, argc - 2);
 	if (strcmp(what, "cells") == 0)
@@ -1593,7 +1618,7 @@ main(int argc, char *argv[])
 	if (argc < 4) {
 		fprintf(stderr, "usage: damage build|long|dir|any|map|tags|"
 		    "first|strange|parts|number|word seed image ...\n"
-		    "       damage list|supers|cells|blocks image ...\n");
+		    "       damage list|pages|supers|cells|blocks image ...\n");
 		return 16;
 	}
 	state = strtoull(argv[2], NULL, 10) * 0x9e3779b97f4a7c15ULL +
