@@ -1490,6 +1490,108 @@ set_member(const char *name, uint32_t i, uint32_t vd)
 	return rc;
 }
 
+/* A file without a tag and a name is no deleted one just because its block is
+ * in the map of another file, if that one has blocks of a third file as well */
+static void
+test_clash(void)
+{
+	static const uint32_t tags[] = { 10, 11 };
+	static const char *const names[] = { "wide", "good" };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== a file whose block is in a wrong map\n");
+	CHECK(sh("cp clean.img t.img") == 0);
+	CHECK(open_dom(&dom, "t.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 3 * ADVFS_PGSZ, "wide\n",
+	    true);
+	rc |= add_file(&dom, 1, 11, S_IFREG | 0644U, 5, "good\n", true);
+	rc |= add_file(&dom, 2, 12, S_IFREG | 0644U, 5, "lost\n", false);
+	rc |= add_names(&dom, names, tags, 2);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	CHECK(xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(3);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-n t.img") == 4);
+	CHECK(strstr(out, "tag 12 does not lead to its file") != NULL);
+	CHECK(fsck("-y t.img") == 1);
+	CHECK(fsck("--strict t.img") == 0);
+	CHECK(sh("rm -rf q0 && mkdir q0") == 0);
+	(void)fsck("-S q0 t.img");
+	CHECK(sh("grep -qax lost \"$(find q0 -name '#12')\"") == 0);
+	CHECK(sh("grep -qax good \"$(find q0 -name good)\"") == 0);
+}
+
+/* The same with a file that cannot be read: its blocks are not known then, and
+ * the files are not all opened again for each one without a tag */
+static void
+test_clash_unread(void)
+{
+	static const uint32_t tags[] = { 10, 11 };
+	static const char *const names[] = { "wide", "good" };
+	advfs_extent_rec_t *xr;
+	advfs_tag_record_t rec;
+	advfs_bmt_page_t pg;
+	uint32_t i, hits[2];
+	const char *p;
+	advfs_dom_t dom;
+	char cmd[1024];
+	uint32_t blk = 0;
+	int rc;
+
+	printf("== files whose blocks are in a wrong map, and one is unreadable\n");
+	for (i = 0; i < 2U; i++) {
+		CHECK(sh("cp clean.img t.img") == 0);
+		CHECK(open_dom(&dom, "t.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 9 * ADVFS_PGSZ,
+		    "wide\n", true);
+		rc |= add_file(&dom, 1, 11, S_IFREG | 0644U, 5, "good\n", true);
+		rc |= add_file(&dom, 2, 12, S_IFREG | 0644U, 5, "lost\n", false);
+		if (i > 0) {
+			rc |= add_file(&dom, 3, 13, S_IFREG | 0644U, 5,
+			    "lost\n", false);
+			rc |= add_file(&dom, 4, 14, S_IFREG | 0644U, 5,
+			    "lost\n", false);
+			rc |= add_file(&dom, 5, 15, S_IFREG | 0644U, 5,
+			    "lost\n", false);
+		}
+		rc |= add_names(&dom, names, tags, 2);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(9);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		/* A file in another page of the BMT */
+		memset(&rec, 0, sizeof(rec));
+		rec.u.inuse.seqNo = ADVFS_W16(ADVFS_TD_IN_USE | 1U);
+		rec.u.inuse.vdIndex = ADVFS_W16(1);
+		rec.u.inuse.bfMCId.page = PAGE + 1U;
+		rc |= advfs_tag_write(&dom, 20, &rec);
+		blk = dom.vol[0].rsv[ADVFS_RSV_BMT].run[0].blk + PAGE + 1U;
+		CHECK(dom.vol[0].rsv[ADVFS_RSV_BMT].run[0].cnt > PAGE + 1U);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		snprintf(cmd, sizeof(cmd), "FAULT_PAGE=%u LD_PRELOAD=%s %s -n "
+		    "t.img", blk, FAULT_PATH, FSCK_PATH);
+		CHECK(sh(cmd) == 8);
+		for (p = out, hits[i] = 0; (p = strstr(p, "io_fault")) != NULL;
+		    p++)
+			hits[i]++;
+	}
+	printf("%u and %u reads failed\n", hits[0], hits[1]);
+	CHECK(hits[0] > 0 && hits[0] == hits[1]);
+}
+
 /*
  * The superblock of volume 2 is destroyed, with its copy of the domain root and
  * its entry of the volume table.  Nothing tells for sure what disk this is, so
@@ -6683,6 +6785,8 @@ main(void)
 	CHECK(sh(cmd) == 0);
 	test_no_root();
 	test_second_super();
+	test_clash();
+	test_clash_unread();
 	test_tags();
 	test_maps();
 	test_hurt_link(false);
