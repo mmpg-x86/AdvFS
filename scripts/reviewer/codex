@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# codex -- the Codex CLI for a review, which can't leave its sandbox
+#
+# sashiko has no setting for more options of the CLI it starts, so
+# sashiko-review.sh puts this directory first in its PATH. Without these
+# options a reviewer may ask to run a command outside the sandbox, and a rule
+# in ~/.codex/rules that allows "bash" answers yes to any command.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+real=
+while IFS= read -r f; do
+	[ "$(cd "$(dirname "$f")" && pwd -P)" != "$here" ] || continue
+	real=$f
+	break
+done < <(type -aP codex)
+[ -n "$real" ] || { echo "codex: not found" >&2; exit 127; }
+
+[ "${1:-}" = exec ] || exec "$real" "$@"
+shift
+exec "$real" exec --ignore-rules -c 'approval_policy="never"' "$@"

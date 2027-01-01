@@ -32,6 +32,9 @@
 #   7. Codex reviews at effort high, risky changes at xhigh (SASHIKO_EFFORT
 #      overrides).
 #   8. All worktrees, logs, and reports use /data-srv/advfs-dev (not /).
+#   9. The reviewer works in a copy of the repository that is deleted after the
+#      review, never in the worktree, and can't run a command outside its
+#      sandbox (scripts/reviewer/codex).
 #
 # Profiles (chosen strictly from *.c / *.h files touched by a commit):
 #   linux  sashiko --project linux                         advfs-linux/*.[ch], lib/kernel/*.[ch],
@@ -44,7 +47,11 @@ set -euo pipefail
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
 ROOT=$(git rev-parse --show-toplevel)
+REVIEWER=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/reviewer
 cd "$ROOT"
+# A hook has GIT_DIR set, which would lead git in the copy back to this one
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
 
 DATA_DIR="${ADVFS_DATA_DIR:-/data-srv/advfs-dev}"
 if [ -d "/data-srv" ]; then
@@ -176,6 +183,36 @@ print(sum(1 for d in docs for f in findings(d) if isinstance(f, dict)
 EOF
 }
 
+COPY=
+REVIEW_PID=
+
+drop_copy() {
+	[ -z "$REVIEW_PID" ] || kill "$REVIEW_PID" 2>/dev/null || true
+	REVIEW_PID=
+	case "$COPY" in */sashiko-copy.??????) rm -rf -- "$COPY" ;; esac
+	COPY=
+}
+trap drop_copy EXIT
+trap 'exit 143' HUP INT TERM
+
+# A repository of its own with the commit and its history in $COPY/src. Not a
+# worktree and not a local clone, so nothing in it leads to the real .git.
+make_copy() { # commit
+	local sha refs
+	sha=$(git rev-parse --verify "$1^{commit}") || return 1
+	refs=("$sha:refs/heads/review")
+	if git rev-parse -q --verify refs/remotes/origin/main >/dev/null; then
+		refs+=("refs/remotes/origin/main:refs/remotes/origin/main")
+	fi
+	COPY=$(mktemp -d "${TMPDIR:-/tmp}/sashiko-copy.XXXXXX") || return 1
+	mkdir "$COPY/tmp" &&
+	git init -q --template= "$COPY/src" &&
+	git -C "$COPY/src" -c protocol.version=2 -c gc.auto=0 fetch -q --no-tags \
+	    "file://$ROOT" "${refs[@]}" &&
+	git -C "$COPY/src" checkout -q --detach "$sha" &&
+	cp -R "$ROOT/.sashiko/netbsd" "$COPY/prompts"
+}
+
 run_profile() {
 	local c=$1 prof=$2 mkey=$3 mcfg=$4 id rep log tmp rc
 	id=$(patch_id "$c")
@@ -205,6 +242,17 @@ run_profile() {
 		sed "s/^effort = .*/effort = \"$effort\"/" "$mcfg" > "$OUT/.runtime.$effort.codex-cli.toml"
 		mcfg="$OUT/.runtime.$effort.codex-cli.toml"
 	fi
+	if [ ! -x "$REVIEWER/codex" ]; then
+		echo "  $prof [$mkey]: $REVIEWER/codex is missing" >&2
+		return 1
+	fi
+	mcfg=$(realpath "$mcfg")
+	drop_copy
+	if ! make_copy "$c"; then
+		echo "  $prof [$mkey]: cannot make a copy of the repository" >&2
+		drop_copy
+		return 1
+	fi
 	local args=(review --settings "$mcfg" --format json)
 	if [ "$CHEAP" = 1 ]; then
 		args+=(--cheap)
@@ -216,7 +264,7 @@ run_profile() {
 	fi
 	case "$prof" in
 	linux) args+=(--project linux --custom-prompt "$(cat "$ROOT/.sashiko/linux-context.md")$round") ;;
-	bsd)   args+=(--project qemu --prompts "$ROOT/.sashiko/netbsd"
+	bsd)   args+=(--project qemu --prompts "$COPY/prompts"
 		  --custom-prompt "$(cat "$ROOT/.sashiko/bsd-context.md")$round") ;;
 	*)     die "unknown profile: $prof" ;;
 	esac
@@ -224,8 +272,13 @@ run_profile() {
 	tmp=$(mktemp "$OUT/.tmp.XXXXXX")
 	echo "  $prof [$mkey]: running sashiko (${effort:+effort=$effort, }cheap=$CHEAP, timeout=${limit}s, log: $log)"
 	rc=0
-	timeout --kill-after=15 "$limit" "$SASHIKO" "${args[@]}" "$c" </dev/null >"$tmp" 2>"$log" &
+	(
+		cd "$COPY/src" || exit 2
+		export PATH="$REVIEWER:$PATH" TMPDIR="$COPY/tmp"
+		exec timeout --kill-after=15 "$limit" "$SASHIKO" "${args[@]}" "$c"
+	) </dev/null >"$tmp" 2>"$log" &
 	local pid=$!
+	REVIEW_PID=$pid
 	# sashiko waits for a new quota, which takes hours for agy
 	while [ "$mkey" = agy ] && kill -0 "$pid" 2>/dev/null; do
 		if grep -q "quota reached" "$log"; then
@@ -236,6 +289,8 @@ run_profile() {
 		sleep 2
 	done
 	wait "$pid" || rc=$?
+	REVIEW_PID=
+	drop_copy
 	if [ "${SASHIKO_NO_AI:-0}" = 1 ] && [ "$rc" -eq 0 ]; then
 		mv "$tmp" "$OUT/$id.$prof.$mkey.noai.json"
 		echo "  $prof [$mkey]: dry run OK (no AI; does not count as a review)"
@@ -428,7 +483,7 @@ case "${1:-}" in
 	[ $# -eq 3 ] || [ $# -eq 4 ] || die 'usage: --waive <commit> <linux|bsd> [<model>] "<reason>"'
 	waive "$@" ;;
 -h|--help)
-	sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ;;
+	sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' ;;
 -*)
 	die "unknown option: $1 (see --help)" ;;
 *)
