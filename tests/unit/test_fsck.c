@@ -3395,24 +3395,27 @@ static void
 test_map_head(void)
 {
 	static const uint32_t pages[2] = { 3, 3 };
-	static const char *const names[] = { "long" };
-	static const uint32_t tags[] = { 10 };
+	static const char *const names[] = { "long", "other" };
+	static const uint32_t tags[] = { 10, 11 };
 	advfs_extent_rec_t *xr;
 	advfs_xtra_xt_t *xx;
 	advfs_mcell_rec_t hdr;
 	advfs_bmt_page_t pg;
 	advfs_dom_t dom;
-	uint32_t k;
+	uint32_t k, n, off;
 	int rc;
 
-	for (k = 0; k < 11; k++) {
+	for (k = 0; k < 14; k++) {
 		printf("== a damaged record in front of a good chain, %u\n", k);
 		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
 		    0);
 		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
 		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
 		    "", true);
-		rc |= add_names(&dom, names, tags, 1);
+		if (k > 11)
+			rc |= add_file(&dom, 1, 11, S_IFREG | 0644U,
+			    41 * ADVFS_PGSZ, "other\n", true);
+		rc |= add_names(&dom, names, tags, k > 11 ? 2 : 1);
 		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
 		rc |= make_long(&dom, 0, 10, pages);
 		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
@@ -3421,12 +3424,36 @@ test_map_head(void)
 		CHECK(xr != NULL);
 		if (xr == NULL)
 			return;
-		if (k != 2 && k < 9) {
+		if (k != 2 && k != 9 && k != 10) {
 			xr->firstXtnt.xCnt = 0;
 			memset(xr->firstXtnt.bsXA, 0,
 			    sizeof(xr->firstXtnt.bsXA));
 			rc |= advfs_sbm_modify(&dom, 1, LONG, 1, false);
 			rc |= advfs_sbm_modify(&dom, 1, LONG + 2U, 1, false);
+		}
+		if (k > 11) {
+			/* A hole, and then page 40 in an mcell of its own */
+			xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS,
+			    sizeof(*xr), NULL);
+			CHECK(xr != NULL);
+			if (xr == NULL)
+				return;
+			xr->chainVdIndex = ADVFS_W32(1);
+			xr->chainMCId.page = PAGE & 0x7ffffffU;
+			xr->chainMCId.cell = 2;
+			memset(&pg.bsMCA[2], 0, sizeof(pg.bsMCA[2]));
+			pg.bsMCA[2].tag = pg.bsMCA[1].tag;
+			pg.bsMCA[2].linkSegment = ADVFS_W16(1);
+			off = 0;
+			xx = rec_add(&pg.bsMCA[2], &off, ADVFS_BSR_XTRA_XTNTS,
+			    sizeof(*xx));
+			xx->blksPerPage = ADVFS_W16(ADVFS_PGSZ_IN_BLKS);
+			xx->xCnt = ADVFS_W16(2);
+			xx->bsXA[0].bfPage = ADVFS_W32(40);
+			xx->bsXA[0].vdBlk = ADVFS_W32(BLK + 50U);
+			xx->bsXA[1].bfPage = ADVFS_W32(41);
+			xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 50U, 1, true);
 		}
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
@@ -3441,7 +3468,12 @@ test_map_head(void)
 		CHECK(xr != NULL);
 		if (xr == NULL)
 			return;
-		if (k < 2) {
+		if (k > 11) {
+			/* And the reference is that of the other file */
+			xr->chainMCId.page = PAGE & 0x7ffffffU;
+			xr->chainMCId.cell = 2;
+		}
+		if (k < 2 || k > 10) {
 			memcpy(&hdr, pg.bsMCA[0].bsMR0, sizeof(hdr));
 			hdr.type = 200;
 			memcpy(pg.bsMCA[0].bsMR0, &hdr, sizeof(hdr));
@@ -3476,8 +3508,9 @@ test_map_head(void)
 			rc |= advfs_sbm_modify(&dom, 1, LONG, 1, true);
 			rc |= advfs_sbm_modify(&dom, 1, LONG + 2U, 1, true);
 		}
-		if (k == 7) {
-			/* Without an extent in front it begins at page 0 */
+		if (k < 2 || k == 7 || k == 12) {
+			/* Without an extent in front it begins at page 0,
+			 * and that is a hole if the map is a good one */
 			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0],
 			    &pg);
 			xx = advfs_rec_find(&pg.bsMCA[4], ADVFS_BSR_XTRA_XTNTS,
@@ -3485,6 +3518,13 @@ test_map_head(void)
 			CHECK(xx != NULL);
 			if (xx == NULL)
 				return;
+			if (k != 7) {
+				n = ADVFS_R16(xx->xCnt);
+				memmove(&xx->bsXA[1], &xx->bsXA[0],
+				    n * sizeof(xx->bsXA[0]));
+				xx->xCnt = ADVFS_W16((uint16_t)(n + 1U));
+				xx->bsXA[0].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+			}
 			xx->bsXA[0].bfPage = 0;
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0],
 			    &pg);
@@ -3505,13 +3545,14 @@ test_map_head(void)
 		advfs_dom_close(&dom);
 
 		rc = fsck("-y d.img");
-		if (k > 2) {
+		if (k > 2 && k != 12) {
 			/* Nobody can tell where the file begins, but the chain
 			 * stays */
 			CHECK(rc == 4);
 			CHECK(strstr(out, k == 4 ? "but other mcells have more "
-			    "of its map" : "has 200 extents, but there is only "
-			    "room for 2") != NULL);
+			    "of its map" : k == 11 ? "the rest of the map does "
+			    "not start at page 0" : k == 13 ? "tag 10" : "has 200 extents, but there "
+			    "is only room for 2") != NULL);
 			CHECK(sh("cp d.img again.img") == 0);
 			CHECK(fsck("-y d.img") == 4);
 			CHECK(sh("cmp d.img again.img") == 0);
