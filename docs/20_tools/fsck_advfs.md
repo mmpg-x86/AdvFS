@@ -25,8 +25,9 @@ Give all volumes of the domain.  See [Several volumes](#several-volumes).
 
 A volume made by Tru64 UNIX can be checked with `-n`, and its files can be
 copied out with `-S`.  `-p` and `-y` write its log to the volume, for example
-after a crash, and make [safe repairs](#safe-repairs).  They do not repair other
-damage yet.  Make a copy of the volume first.  See
+after a crash, and make [safe repairs](#safe-repairs).  `-y` also
+[repairs names](#repairs-of-names).  Other damage is not repaired yet.  Make a
+copy of the volume first.  See
 [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
 
 ## Options
@@ -1289,8 +1290,9 @@ could not be finished, for example because the target is full.
 `fsck_advfs` checks (`-n`) and copies out (`-S`) domains that Tru64 UNIX made,
 of the on-disk versions 2, 3 and 4.  With `-p` and `-y` it can also
 [write the log](#writing-the-log--p-and--y) of a domain of version 3 or 4 that
-has one volume and no clones, and make [safe repairs](#safe-repairs) on it.  It
-does not repair other damage yet.
+has one volume and no clones, and make [safe repairs](#safe-repairs) on it.
+`-y` also [repairs errors in names](#repairs-of-names).  Other damage is not
+repaired yet.
 
 **Make a copy of each volume before you use `-p` or `-y`.**
 
@@ -1391,7 +1393,8 @@ These volumes were made by the generator in
 `[ERR]` is damage.  `[LEAK]` is lost space, or work that Tru64 finishes or
 repairs itself, for example files that it was deleting, or quota values after a
 crash, which `quotacheck` repairs.  `-p` and `-y` repair some errors and some
-leaks, see [safe repairs](#safe-repairs).
+leaks, see [safe repairs](#safe-repairs), and `-y` repairs
+[errors in names](#repairs-of-names).
 
 #### Exit status of the check
 
@@ -1485,15 +1488,21 @@ Attributes, names and directories (each line begins with `Fileset "<name>":`):
 | `tag <n> has no attributes.`, `tag <n> has the mode <m>, which is no kind of file.`, `tag <n> has the size <s>.` | The attributes of the file are damaged. |
 | `tag <n> is a symbolic link of <s> bytes, but its target is lost.`, or `shorter` | The target of the link is damaged. |
 | `tag <n> has <p> pages, but its size is only <s> bytes.` | Leak. |
+| `tag <n> has a record of an index with <k> bytes.` | The record has the wrong length.  It can be another record with a wrong type.  No repair. |
 | `directory <d> has the size <s>, which is not one of whole pages.`, `page <p> of directory <d> cannot be read.`, `directory <d> has <n> pages, but page <p> has no blocks.` | The directory is damaged. |
 | `directory <d> has <n> pages behind its end.` | Leak. |
-| `directory <d>, page <p>: the entry at <o> ...`, `the name at <o> has no end`, `the last entry is at <o>, but the page says <m>`, `directory <d>, page <p> has the type <t>.` | A page of the directory is damaged. |
-| `directory <d> has the name "<x>" for tag <n>, which ...` | The name leads to no file, to another one, or to one that cannot have a name here. |
-| `directory <d> has no "."` (or `".."`), `... has "<x>" for tag <n> where ".." has to be.`, `... has "." twice.`, `... has the name "<x>" twice.` | Wrong names in the directory. |
-| `directory <d> says that it is in <a>, but its ".." is <b>.`, `directory <d> is in <a>, but says that it is in <b>.`, `directory <d> has a second name, ...`, `directory <d> is in itself, ...` | The tree of directories is wrong. |
-| `no name leads to tag <n>, a file in directory <d>.`, `tag <n> has <a> links, but says <b>.` | The names and the link count do not agree. |
+| `directory <d> has <n> pages behind its end, and there are names in them.` | These are names of files that exist, or such a page cannot be read.  The size of the directory can be damaged.  No repair. |
+| `directory <d>, page <p>: the entry at <o> ...`, `the name at <o> has no end`, `the last entry is at <o>, but the page says <m>`, `directory <d>, page <p> has the type <t>.` | A page of the directory is damaged.  [`-y` repairs](#repairs-of-names) only the last entry and the type. |
+| `directory <d> has the name "<x>" for tag <n>, which ...` | The name leads to no file, to another one, or to one that cannot have a name here.  [`-y` repairs it](#repairs-of-names). |
+| `directory <d> has the name "<x>" for tag <n>, which is the index of a directory.` | It can be a file whose attributes are damaged.  No repair. |
+| `directory <d> has no "."` (or `".."`), `... has "<x>" for tag <n> as its ".."` (or `"."`), `... has "." twice.`, `... has the name "<x>" twice.`, `... has "<x>" for tag <n> where ".." has to be.` | Wrong names in the directory.  [`-y` repairs them](#repairs-of-names), but not the last one. |
+| `directory <d> says that it is in <a>, but its ".." is <b>.`, `directory <d> is in <a>, but says that it is in <b>.`, `directory <d> has a second name, ...`, `directory <d> is in itself, ...` | The tree of directories is wrong.  [`-y` repairs it](#repairs-of-names). |
+| `no name leads to tag <n>, a file in directory <d>.`, `tag <n> has <a> links, but says <b>.` | The names and the link count do not agree.  [`-y` repairs it](#repairs-of-names). |
 | `tag <n> was deleted while it was in use, and is still there.` | Leak. |
-| `the index of directory <d> (tag <n>) ...`, `tag <n> is the index of a directory, but no directory has it.` | An index is damaged, or does not fit the directory. |
+| `tag <n> says that it is in <d>, which is no directory.` | No name leads to the file.  Its name can be in `<d>`, if only the mode of `<d>` is damaged.  No repair. |
+| `tag <n> has no link, but a name in its directory leads nowhere.` | That name can be the one of the file.  No repair. |
+| `tag <n> has a name, but says that it was deleted.` | The attributes or the name are damaged.  Not said of a clone.  No repair. |
+| `the index of directory <d> (tag <n>) ...`, `tag <n> is the index of a directory, but no directory has it.` (the line can go on) | An index is damaged, or does not fit the directory.  [`-y` repairs it](#repairs-of-names), but not an index that has the attributes of a file or a damaged record. |
 | `This is a copy of advfsdb metadump without the indexes of <n> directories, so these were not checked.` | No damage.  `advfsdb metadump` replaces the names in a volume, so it leaves out the indexes made from them.  This line begins without a fileset. |
 
 Frags and quotas (each line begins with `Fileset "<name>":`):
@@ -1511,7 +1520,8 @@ Frags and quotas (each line begins with `Fileset "<name>":`):
 
 Tru64 writes changes of metadata to its log first.  After a crash, some of them
 are only there.  `-p` and `-y` write them to their places on the volume.  They
-also make [safe repairs](#safe-repairs).
+also make [safe repairs](#safe-repairs), and `-y`
+[repairs names](#repairs-of-names).
 
 **Make a copy of each volume first.**  For an image:
 
@@ -1543,7 +1553,8 @@ replayed` or `CLEAN: repaired`.
 1. The log is applied in memory, and the whole result is checked, as with `-n`.
 2. If there are errors that can be counted again, or leaks, the
    [safe repairs](#safe-repairs) are made in memory, and the result is checked
-   again.
+   again.  With errors in names, `-y`
+   [repairs those first](#repairs-of-names).
 3. If no error is left and nothing else
    [speaks against it](#when-nothing-is-written), the pages from the log are
    written.
@@ -1582,7 +1593,8 @@ write.  A second run after a repair finds nothing to write.
 
 These are numbers and lists that can be counted again from the rest of the
 domain.  `-p` and `-y` make the same ones.  They are made only if the check finds
-no other error.
+no other error.  With `-y`, [errors in names](#repairs-of-names) are repaired
+first.
 
 These errors are repaired:
 
@@ -1632,8 +1644,9 @@ These stay as leaks:
 - quota entries whose page has no blocks yet, and in version 3 a number of
   blocks that does not fit in 32 bits.
 
-All other errors have no repair yet.  With one of them nothing is written, also
-no safe repair and not the log.
+[Errors in names](#repairs-of-names) are repaired by `-y`.  All other errors
+have no repair yet.  With one of them nothing is written, also no other repair
+and not the log.
 
 Sometimes the volume has only leaks, and they cannot be repaired.  The message is
 then `<reason>: they stay.`  The log is written without these repairs, if it has
@@ -1648,8 +1661,91 @@ After the repairs are written, these lines can follow:
 |---------|---------|
 | `Finished the deletion of <n> files.` | Also counts ends that were cut off files. |
 | `Freed <n> KB that no file has.` | These blocks are now free in the storage bitmap. |
+| `Took <n> names out of their directories.` | Only with `-y`. |
+| `Corrected the link count or the parent of a file <n> times.` | Only with `-y`. |
+| `Gave <n> files without a name the name #TAG, where they were or in the root directory.` | Only with `-y`.  This is printed on two lines.  It counts `.tags` and the quota files too. |
+| `Removed the indexes of <n> directories.  They work without.` | Only with `-y`. |
+
+A corrected number in a name, a new `.` or `..`, a corrected end of a directory
+page and a freed index that no directory had have no line of their own.
+
+#### Repairs of names
+
+Only `-y` makes them, on a domain of version 3 or 4 with one volume and no
+clones, and only if the check finds no error without a repair.  The other
+reasons for [writing nothing](#when-nothing-is-written) hold too.  `-p` writes
+nothing, not even the log, says
+`Repairs of names can lose some of them, so this needs -y: nothing was written.`
+and exits with 4.
+
+No file is removed by these repairs, and the contents of no file change.  But
+names can be lost.  So can the place of a directory in the tree, and indexes.
+Save the files with `-S` first, and keep a copy of the volume.
+
+| Error | What `-y` does |
+|-------|----------------|
+| A name for a file that does not exist, is another one now, or cannot have a name there | The name is taken out.  If it only has the wrong sequence number, the number is corrected instead.  This is done if the file has no other name and says that it is in this directory, or if it says that it has more links than names were found. |
+| A name twice, or a second `.` or `..` | One is taken out.  A name in the place of `.` or `..` does not count as the same name twice.  It gets the right name. |
+| A second name of a directory | One is taken out.  The one in the directory that it says it is in stays, if there is one. |
+| A directory that is in itself | One name on the way round is taken out.  The directory then gets a new one. |
+| A missing `.` or `..`, or one for the wrong tag | It is written.  Not if the entry there has another name and another tag. |
+| A directory that says it is in another one than the one with its name | It gets that one as its parent. |
+| A wrong link count | It is set to the number of names.  `.` and `..` count for the directories where they have to lead. |
+| A wrong place of the last entry of a directory page, or a wrong page type | It is written. |
+| A file or directory that no name leads to | It [gets a name](#names-for-files-without-one). |
+| A damaged index | The [index is removed](#indexes). |
+| An index that no directory has | It is freed.  Not if it has the attributes of a file or a damaged record. |
+
+The names are repaired in rounds, and the volume is checked after each one.
+Then come the safe repairs.  All of it is written as one record of the log.
+
+##### Damaged attributes
+
+Damage in the attributes of a file can look like damage in names.  A repair of
+names could then lose a name or a file.  So nothing is written and the exit
+status is 4 in these cases:
+
+- A name leads to the index of a directory.
+- A record of an index has the wrong length.
+- A file without a name says that it is in a file that is no directory.
+- A directory has names of files that exist in pages behind its end.
+- A file has no link, and a name in its directory leads nowhere.
+- A file has a name, but says that it was deleted.
+
+The messages are in [the check](#messages-of-the-check).
+
+##### Names for files without one
+
+The file `<n>` gets the name `#<n>`.  If that name is taken, it gets `#<n>.1`,
+`#<n>.2` and so on, up to `#<n>.99`.  The three files that the file system keeps
+for itself get their own names: `.tags`, `quota.user` and `quota.group`, in the
+root directory.
+
+A file gets its name in the directory where it says that it is.  It gets it in
+the root directory if that one does not exist, or is inside the file itself.
+There is no `lost+found`, as Tru64 has none.  If the file says that it is in a
+file that exists and is no directory, nothing is written.
+
+The name goes into a free place of the pages that the directory has.  No page is
+added.  If there is no room, the file gets its name in the root directory.  If
+that is full too, the message is
+`The errors cannot be repaired: nothing was written.` and the exit status is 4.
+
+##### Indexes
+
+A large directory has an index for its names.  `-y` removes a damaged one and
+does not build it again.  This also happens to the index of a directory that
+`-y` adds a name to or takes one out of, as the index no longer fits.
+
+The directory works without its index.  It is slower if it is large.  Tru64 only
+makes an index when a directory gets its second page, so it does not come back
+by itself.  Copying the names to a new directory gives one.
+
+The blocks of a removed index are freed.
 
 #### What -p does not do, but -y does
+
+`-p` does not [repair names](#repairs-of-names).
 
 The end of the log can be incomplete, because the last write to it did not
 finish.  These pages are left out.  Up to 32 of them are normal after a crash,
@@ -1756,8 +1852,9 @@ that instead.  With only leaks, a refused safe repair says
 
 | Message begins with | Why | What to do |
 |---------------------|-----|------------|
-| `Such errors on a volume made by Tru64 UNIX cannot be repaired yet` | The check found errors that cannot be counted again, also after the log was applied in memory.  This includes [two cases of the storage bitmap](#safe-repairs). | See [A damaged volume](#a-damaged-volume). |
-| `The errors cannot be repaired` | The safe repairs could not be made, or they change nothing. | The same. |
+| `Such errors on a volume made by Tru64 UNIX cannot be repaired yet` | The check found errors that cannot be counted again and are not [in names](#repairs-of-names), also after the log was applied in memory.  This includes [two cases of the storage bitmap](#safe-repairs). | See [A damaged volume](#a-damaged-volume). |
+| `The errors cannot be repaired` | The repairs could not be made, or they change nothing.  For example, the root directory has no room for a [new name](#names-for-files-without-one). | The same. |
+| `Repairs of names can lose some of them, so this needs -y` | There are [errors in names](#repairs-of-names).  Only with `-p`. | Save the files with `-S`, make a copy, then use `-y`. |
 | `The repairs would leave errors` | The check of the repaired volume, in memory, still finds errors. | The same. |
 | `There are more repairs than one record of the log can have` | The repairs need more than 32 pages of the log.  This holds for `-p` and `-y`. | Save the files with `-S`, or move them with [`advfs-migrate`](advfs-migrate.md). |
 | `So many repairs at once need -y` | The repairs and the pages left out at the end of the log are more than 32 together.  Only with `-p`. | Make a copy, then use `-y`. |
@@ -1816,8 +1913,9 @@ example with `<volume>: Permission denied`,
 
 ### A damaged volume
 
-Apart from the [safe repairs](#safe-repairs), `-p` and `-y` do not repair
-damage on a volume of Tru64 yet.  See
+Apart from the [safe repairs](#safe-repairs) and, with `-y`, the
+[repairs of names](#repairs-of-names), damage on a volume of Tru64 is not
+repaired yet.  A volume with any such damage is not written at all.  See
 [the plan](../40_design/tru64_repair_plan.md).
 
 This includes a volume whose storage bitmap and maps disagree in one of the two
