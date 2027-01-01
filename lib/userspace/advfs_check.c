@@ -3015,25 +3015,6 @@ chain_first(const struct ck *ck, uint32_t num)
 	return lo;
 }
 
-/* Whether any mcell of the file is not in its map.  If it cannot come behind
- * that, one of those in the map is wrong. */
-static bool
-chain_left(struct ck *ck, const advfs_file_t *f, uint32_t seq)
-{
-	const struct xtra *x;
-	uint32_t i;
-
-	for (i = chain_first(ck, f->tag.num); i < ck->nxtra; i++) {
-		x = &ck->xtra[i];
-		if (x->num != f->tag.num)
-			break;
-		if (x->seq == seq && !cell_claimed(ck, &x->ref) &&
-		    !cell_in(&x->ref, f->map.cell, f->map.ncell))
-			return true;
-	}
-	return false;
-}
-
 /*
  * The first mcell of the file that can come behind the have ones of its chain
  * in cell, or NULL.  only is false if another one starts with the same page:
@@ -3318,6 +3299,7 @@ cell_missed(struct ck *ck, const advfs_file_t *f, const advfs_cell_ref_t *c,
 
 enum need {
 	NEED_NOT,
+	NEED_NAME,	/* the file is lost, but can have a name */
 	NEED_MAYBE,	/* it lacks its pages, or has others in their place */
 	NEED_UNKNOWN,	/* the file cannot be read */
 	NEED_HAS	/* it is in its map */
@@ -3356,7 +3338,7 @@ cell_needed(struct ck *ck, uint32_t num, const advfs_cell_ref_t *c)
 			    lost_named(ck, num, seq))
 				return NEED_MAYBE;
 		}
-		return NEED_NOT;
+		return lost_named(ck, num, seq) ? NEED_NAME : NEED_NOT;
 	}
 	if (rc != ADVFS_E_OK)
 		return NEED_UNKNOWN;
@@ -3493,6 +3475,12 @@ chain_retag(struct ck *ck, advfs_file_t *f, uint32_t seq, bool *doubt)
 	if (num == 0 || num == f->tag.num)
 		return false;
 	need = cell_needed(ck, num, &to);
+	/* A file without a name can be that one with another tag.  Then the name
+	 * would go, and nothing would tell whose it was.  The root directory has
+	 * none, but always the same tag. */
+	if (need == NEED_NAME)
+		need = f->tag.num == ADVFS_TAG_ROOT ||
+		    has_home_name(ck, f->tag.num) ? NEED_MAYBE : NEED_UNKNOWN;
 	if (need == NEED_HAS || !chain_owners(ck))
 		return false;
 
@@ -3585,7 +3573,7 @@ again:
 	if (have == 0)
 		return true;
 	x = chain_find(ck, f, seq, f->map.cell, have, &only);
-	if (x == NULL && doubt && !chain_left(ck, f, seq)) {
+	if (x == NULL && doubt) {
 		/* Without it the rest of the file would be lost */
 		(void)prob(ck, NOFIX, "tag %u: its extent map ends at page %u, "
 		    "and the next mcell has the tag of another file, which can "

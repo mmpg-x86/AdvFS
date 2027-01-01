@@ -2906,6 +2906,86 @@ other_cell(advfs_dom_t *dom, uint32_t cell, uint32_t page, uint32_t n,
 }
 
 /*
+ * The last mcell of the map of the root directory has the tag of no file.  So
+ * not all names are known, and that file could have one.  But the root directory
+ * cannot be that file, although nothing has a name for it.
+ */
+static void
+test_root_part(void)
+{
+	static const char *const names[] = { "last" };
+	static const uint32_t tags[] = { 10 };
+	uint8_t page[ADVFS_PGSZ];
+	advfs_extent_rec_t *xr;
+	advfs_dir_block_t tr;
+	advfs_fs_stat_t *st;
+	advfs_bmt_page_t pg;
+	advfs_mcell_t *mc;
+	advfs_file_t f;
+	advfs_dom_t dom;
+	uint32_t n, at;
+	uint16_t v16;
+	int rc;
+
+	printf("== the last mcell of the root directory has another tag\n");
+	CHECK(sh("cp clean.img d.img") == 0);
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	CHECK(advfs_file_open(&dom, ADVFS_TAG_ROOT, &f) == ADVFS_E_OK);
+	n = f.map.npages;
+	at = f.cell.cell;
+	rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 5, "last\n", true);
+	/* One more page for it, with one name */
+	memset(page, 0, sizeof(page));
+	v16 = ADVFS_W16(ADVFS_DIR_USABLE_SZ);
+	memcpy(page + 4, &v16, 2);
+	memset(&tr, 0, sizeof(tr));
+	tr.largestFreeSpace = ADVFS_W32(ADVFS_DIR_USABLE_SZ);
+	tr.pageType = ADVFS_W32(ADVFS_DIR_PAGE_SEQ);
+	memcpy(page + ADVFS_DIR_BLOCK_OFF, &tr, sizeof(tr));
+	rc |= advfs_dom_write(&dom, 1, LONG + 2U * n, page);
+	rc |= advfs_sbm_modify(&dom, 1, LONG + 2U * n, 1, true);
+	rc |= add_names_at(&dom, LONG + 2U * n, names, tags, 1);
+	rc |= other_cell(&dom, 4, n, 1, 0);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
+	pg.bsMCA[4].tag = f.mc.tag;
+	pg.bsMCA[4].linkSegment = ADVFS_W16(1);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
+	rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, f.cell.page, &pg);
+	mc = &pg.bsMCA[at];
+	xr = advfs_rec_find(mc, ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	st = advfs_rec_find(mc, ADVFS_BMTR_FS_STAT, sizeof(*st), NULL);
+	CHECK(xr != NULL && st != NULL);
+	if (xr == NULL || st == NULL)
+		return;
+	xr->firstXtnt.mcellCnt = ADVFS_W16(2);
+	xr->chainVdIndex = ADVFS_W32(1);
+	xr->chainMCId.page = 4;
+	xr->chainMCId.cell = 4;
+	st->advfs_st_size = (int64_t)ADVFS_W64((uint64_t)(n + 1U) *
+	    ADVFS_PGSZ);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, f.cell.page, &pg);
+	advfs_file_close(&f);
+	rc |= advfs_tag_relink(&dom, true);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-p d.img") <= 1);
+	CHECK(fsck("--strict d.img") == 0);
+
+	CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+	rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
+	pg.bsMCA[4].tag.num = ADVFS_W32(99);
+	rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-y d.img") == 1);
+	CHECK(strstr(out, "has the tag 99, but no file with that needs it") !=
+	    NULL);
+	CHECK(fsck("--strict d.img") == 0);
+	CHECK(sh("rm -rf q0 && mkdir q0") == 0 && fsck("-S q0 d.img") == 0);
+	CHECK(sh("cat q0/last") == 0 && strcmp(out, "last\n") == 0);
+}
+
+/*
  * A crash has left mcells of another map, with blocks for pages that are holes
  * in the one that is in use.  The file is whole.  But one wrong tag or
  * reference can make a damaged map look the same, so nothing is freed.  It says
@@ -5845,6 +5925,10 @@ test_named_cells(bool deleted)
  *	   map would free it.
  *	14 as 11, and another file has one of its blocks.  For the copy it gets
  *	   a shorter map, and its old mcells become free.
+ *	15 as 1, but the map is that of a file without a name.  So it can be the
+ *	   one that the name is for, and the name has to stay.
+ *	16 as 15, and there is an old mcell with its tag that fits nowhere.  That
+ *	   is no reason to cut the map.
  */
 static void
 test_part_tags(void)
@@ -5859,22 +5943,25 @@ test_part_tags(void)
 	advfs_mcell_id_t chain;
 	advfs_dom_t dom;
 	uint32_t k, i;
+	bool last;
 	int rc;
 
-	for (k = 0; k < 15; k++) {
+	for (k = 0; k < 17; k++) {
+		last = k == 1 || k > 14;
 		printf("== parts of a file with another tag, %u\n", k);
 		CHECK(sh("cp clean.img d.img && rm -rf q0 q1 && mkdir q0 q1") ==
 		    0);
 		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
 		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
 		    "", true);
-		if (k != 1)
+		if (!last)
 			rc |= add_file(&dom, 1, 13, S_IFREG | 0644U, 5,
 			    "live\n", true);
 		if (k == 14)
 			rc |= add_file(&dom, 2, 5, S_IFREG | 0644U, ADVFS_PGSZ,
 			    "", true);
-		rc |= add_names(&dom, names, tags, 2);
+		rc |= k > 14 ? add_names(&dom, names + 1, tags + 1, 1) :
+		    add_names(&dom, names, tags, 2);
 		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
 		rc |= make_long(&dom, 0, 10, pages);
 		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
@@ -5884,7 +5971,7 @@ test_part_tags(void)
 		if (xr == NULL)
 			return;
 		chain = xr->chainMCId;
-		if (k != 1) {
+		if (!last) {
 			xr->firstXtnt.xCnt = 0;
 			memset(xr->firstXtnt.bsXA, 0,
 			    sizeof(xr->firstXtnt.bsXA));
@@ -5895,17 +5982,17 @@ test_part_tags(void)
 		rc |= advfs_tag_relink(&dom, true);
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
-		if (k != 1) {
+		if (!last) {
 			CHECK(fsck("-p d.img") <= 1);
 			CHECK(fsck("-S q0 d.img") == 0);
 		}
 
 		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
-		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, k != 1 ? PAGE : 3,
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, !last ? PAGE : 3,
 		    &pg);
-		pg.bsMCA[k != 1 ? 0 : 11].tag.num = ADVFS_W32(k >= 4 &&
+		pg.bsMCA[!last ? 0 : 11].tag.num = ADVFS_W32(k >= 4 &&
 		    k < 10 ? 30 : 13);
-		if (k >= 11)
+		if (k >= 11 && k < 15)
 			pg.bsMCA[0].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 3U);
 		if (k == 3) {
 			xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS,
@@ -5915,7 +6002,7 @@ test_part_tags(void)
 				return;
 			xr->chainVdIndex = 0;
 		}
-		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, k != 1 ? PAGE : 3,
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, !last ? PAGE : 3,
 		    &pg);
 		if (k == 5 || k == 6) {
 			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[1],
@@ -5930,6 +6017,8 @@ test_part_tags(void)
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[1],
 			    &pg);
 		}
+		if (k == 16)
+			rc |= other_cell(&dom, 4, 5, 1, 0);
 		if (k == 2 || k == 3) {
 			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT,
 			    chain.page, &pg);
@@ -5976,7 +6065,7 @@ test_part_tags(void)
 			pg.bsMCA[5].tag.seq = ADVFS_W32(ADVFS_TD_IN_USE | 4U);
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[1],
 			    &pg);
-		} else if (k >= 12) {
+		} else if (k >= 12 && k < 15) {
 			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, pages[0],
 			    &pg);
 			for (i = 4; i < 4U + LONG_CELLS; i++) {
@@ -5999,7 +6088,7 @@ test_part_tags(void)
 			xx->xCnt = 0;
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, pages[0],
 			    &pg);
-		} else if (k >= 8) {
+		} else if (k >= 8 && k < 15) {
 			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT,
 			    chain.page, &pg);
 			xx = advfs_rec_find(&pg.bsMCA[chain.cell],
@@ -6018,7 +6107,7 @@ test_part_tags(void)
 			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT,
 			    chain.page, &pg);
 		}
-		if (k != 1) {
+		if (!last) {
 			memset(&rec, 0, sizeof(rec));
 			rc |= advfs_tag_write(&dom, 10, &rec);
 			rc |= advfs_tag_relink(&dom, true);
@@ -6030,6 +6119,17 @@ test_part_tags(void)
 			CHECK(strstr(out, "has the tag 13, but no file with "
 			    "that needs it") != NULL);
 			CHECK(fsck("--strict d.img") == 0);
+			continue;
+		}
+		if (k > 14) {
+			for (i = 0; i < 2; i++) {
+				CHECK(fsck("-y d.img") == 4);
+				CHECK(strstr(out, "which can need it") !=
+				    NULL);
+				CHECK(strstr(out, "\"other\" is tag 13, which "
+				    "does not lead to its file") != NULL);
+				CHECK(strstr(out, "Freed") == NULL);
+			}
 			continue;
 		}
 		if (k == 11 || k == 12 || k == 14) {
@@ -7416,6 +7516,7 @@ main(void)
 	test_lost_tags();
 	test_lost_name();
 	test_part_tags();
+	test_root_part();
 	test_lost_empty();
 	test_two_lost();
 	test_part_lost(false);
