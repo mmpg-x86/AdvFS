@@ -1116,8 +1116,10 @@ static bool t64_newer_read(struct t64_log *log, const u32 *bad, u32 count,
 		return false;
 	log->before = rh->prevClientRec;
 	lsn = ADVFS_R32(rh->lsn.num);
+	/* At most the records of the newest page and of the one behind it */
 	if (!advfs_t64_lsn_gt(lsn, ADVFS_R32(log->found->last.lsn.num)) ||
-	    advfs_t64_lsn_gt(lsn, log->found->lsn + T64_LOG_PAGE_LSNS))
+	    advfs_t64_lsn_gt(lsn, advfs_t64_lsn_add(log->found->lsn,
+	    T64_LOG_PAGE_LSNS)))
 		return false;
 	log->whole = true;
 	for (;;) {

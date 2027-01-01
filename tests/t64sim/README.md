@@ -61,6 +61,13 @@ exactly what a second build of the replay finds that only has the rule of
 `fsck_advfs`. `build.sh` makes that build, as `t64_replay_fsck()`. If the replay
 begins behind the changed page, it must find what it found without the change.
 
+When the damaged page is two pages before the newest page, the newest page
+loses its last block too. The page before it is then the newest complete one.
+Tru64 can write many small records to a page, up to 87. So the record on the
+newest page gets a later LSN, as if the page before it were full of small records
+and more were in front of it. The replay must find the same as without that. It
+looks as many LSNs ahead as two full pages can have, as `fsck_advfs` does.
+
 ## Limits
 
 There is one thread. Another transaction can come only where the log waits for

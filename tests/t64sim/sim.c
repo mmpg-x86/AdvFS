@@ -49,7 +49,8 @@ static u32 rnd(u32 n)
 static struct counts {
 	long crashes, replays, txns, aborted, nested, records, errors, rounds,
 	    memory, longest, freed, alone, damaged, unusable, back, told,
-	    torn, torn_told, mixed, mixed_less, mixed_before;
+	    torn, torn_told, mixed, mixed_less, mixed_before, full,
+	    full_seen;
 } count;
 
 /* ------------------------------------------------------------------ */
@@ -1117,6 +1118,48 @@ static void mixed(u32 page, const struct t64_log_end *was)
 	count.mixed_less += end.newer < was->newer;
 }
 
+/*
+ * The log is damaged, and now the last block of its newest page @page is lost
+ * too. Then the page before it is the newest one that is complete. Tru64 can
+ * write many small records to a page. The record of @page must be seen in the
+ * same way if the page before is full of them, and if more are in front of it.
+ */
+static void full_page(u32 page)
+{
+	const u32 most = ADVFS_DATA_WORDS_PG / (ADVFS_LOG_REC_HDR_WORDS +
+	    sizeof(advfs_t64_done_t) / 4);
+	advfs_log_pg_t *pg = log_page(page);
+	const u32 lsn = pg->hdr.thisPageLSN.num;
+	advfs_log_rec_hdr_t *rh = (void *)pg->data;
+	static advfs_log_pg_t old;
+	static struct t64_log_end end, full;
+	u32 i, w, next;
+	int err;
+
+	old = *pg;
+	memset((u8 *)pg + (ADVFS_PGSZ_IN_BLKS - 1) * T64_BLK, 0, T64_BLK);
+	err = mount_ro(&end);
+	unmount();
+	if (!err) {
+		next = advfs_t64_lsn_add(lsn, most - 1);
+		pg->hdr.thisPageLSN.num = next;
+		rh->lsn.num = advfs_t64_lsn_add(next, most / 2);
+		for (i = 1; i < ADVFS_PGSZ_IN_BLKS - 1; i++) {
+			memcpy(&w, (u8 *)pg + i * T64_BLK, sizeof(w));
+			w = next | (w & 1);
+			memcpy((u8 *)pg + i * T64_BLK, &w, sizeof(w));
+		}
+		CHECK(!mount_ro(&full));
+		unmount();
+		trace("with %u records more before that of page %u, %u seen\n",
+		    most - 1 + most / 2, page, full.newer);
+		CHECK(full.newer == end.newer && full.unsure == end.unsure);
+		count.full++;
+		count.full_seen += full.newer != 0;
+	}
+	*pg = old;
+}
+
 /* After a crash a page of the log is damaged. Does the replay see it if it puts
  * pages back that the disk has? @all: the disk has all of them. */
 static void damage(const struct t64_log_end *good, bool all)
@@ -1166,6 +1209,8 @@ static void damage(const struct t64_log_end *good, bool all)
 		mixed(page + LOG_PAGES - 1, &end);
 		if (dist)
 			mixed(page + 1, &end);
+		if (dist == 2)
+			full_page(good->page);
 	}
 	memcpy(pg, old, sizeof(old));
 }
@@ -1366,11 +1411,13 @@ int main(int argc, char **argv)
 	    count.torn_told, count.torn);
 	printf("%ld times one of its pages was from Tru64, %ld times less was seen then, and %ld times not, as the replay began behind it\n",
 	    count.mixed, count.mixed_less, count.mixed_before);
+	printf("%ld times the newest page was full of small records, and %ld times changes behind it were seen\n",
+	    count.full, count.full_seen);
 	/* Some damage looks like a crash. But the page before the newest one
 	 * can also be the one where the log ends, without its last record. */
 	CHECK(count.back < 20 || count.told * 10 >= count.back);
 	/* With few pinned pages, few of these records are still needed */
 	CHECK(MAX_PINNED < 100 || count.torn < 20 || count.torn_told);
-	CHECK(count.back < 20 || count.mixed_less);
+	CHECK(count.back < 20 || (count.mixed_less && count.full_seen));
 	return 0;
 }
