@@ -2052,9 +2052,18 @@ lost_files(void)
 		CHECK(advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg) ==
 		    ADVFS_E_OK);
 		res = check(true, true);
-		CHECK(res.nleft > 0 && !res.fatal);
 		CHECK(advfs_file_open(&dom, FIRST, &f) == ADVFS_E_OK);
-		CHECK(f.map.npages < 34U && f.map.err != ADVFS_MAP_OK);
+		if (how == 1) {
+			/* Only its tag is wrong, and the file it names has no
+			 * use for it */
+			CHECK(res.nleft == 0 && !res.fatal);
+			CHECK(f.map.npages == 40U &&
+			    f.map.err == ADVFS_MAP_OK);
+		} else {
+			CHECK(res.nleft > 0 && !res.fatal);
+			CHECK(f.map.npages < 34U &&
+			    f.map.err != ADVFS_MAP_OK);
+		}
 		advfs_file_close(&f);
 		/* The end of the file is still there */
 		CHECK(advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &now) ==

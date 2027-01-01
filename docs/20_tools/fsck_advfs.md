@@ -454,6 +454,47 @@ copy the part in front of the damage.  With such an error `-p` writes no
 repair, and `-y` makes other repairs but does not report or free leaked mcells
 and blocks.
 
+The reference can be right, but the mcell that it leads to has the tag of
+another file, or one that no file has.  `-y` gives the mcell the tag of the
+file whose map leads to it, if all of this is true:
+
+- the map of the file ends before its size,
+- the mcell with the reference has the sequence number of the first mcell of the
+  file.  Else it is of an older file, and so is what is behind it,
+- the other file does not have the mcell in its map,
+- the pages of the mcell follow on,
+- its blocks are allocated, and no other file has them,
+- no mcell with the tag of the file that is left over can have these pages.
+
+The other file can lack these pages too: its map is damaged or shorter than its
+size, it has a hole there, or it has other blocks in their place.  Then the
+file must be complete with the mcell, exactly up to its size, and no mcell with
+its tag may be left over.  If the other file cannot be read, the tag is never
+changed.
+
+The message is `tag <n>: mcell <p>.<c> on volume <v> of its extent map has the
+tag <m>, but no file with that needs it`.  `-p` does not repair it, and exits
+with 4.
+
+All of the first list can be true, but the other file can need the mcell and
+the file is not complete with it, or the other file cannot be read.  If then no
+mcell of the file is left over, the map is not cut there.  The message is
+`tag <n>: its extent map ends at page <p>, and the next mcell has the tag of
+another file, which can need it`.  No option repairs this, and the exit status
+is 4.  The rest of the file is still on the volume.  `-S` copies only the part in
+front of that page, so restore the file from a backup.
+
+In other cases where the tag is not changed, the map is treated as before: `-y`
+links other mcells or cuts it, and says which pages are lost, or no option
+repairs it.
+
+A reference can also lead to an mcell that another file has in its map, or of a
+file that cannot be read.  `-y` then links the next mcell of the file, unless
+one can have been lost in between.
+
+If a map already has all pages up to the size of the file, an mcell with pages
+behind that is not linked to it.
+
 A reference can also lead to a later mcell of the same file.  The map then ends
 without an error, with a hole, and the mcells in between are left out.  The
 message is `tag <n>: its extent map leaves out mcell <p>.<c> on volume <v>,

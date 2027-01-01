@@ -3003,6 +3003,136 @@ test_other_map(void)
 	CHECK(fsck("--strict d.img") == 0);
 }
 
+/*
+ * An mcell in the middle of an extent map has the tag of another file.  It
+ * belongs to the map that leads to it, unless the other file needs it.
+ *	0  the other file has one page
+ *	1  it has a hole where the pages of the mcell are, so it can lack them
+ *	2  like 1, and one more mcell of the map has a wrong tag, so nothing tells
+ *	   which of both files they are of
+ *	3  the other file leads to it as well
+ *	4  one of its blocks is one of the other file
+ *	5  no file has the tag
+ *	6  like 2, but no hole: the extent in front of it goes on over the pages
+ *	7  the file with the tag cannot be read, so nothing tells what it has
+ *	8  like 2, but for all mcells behind it.  The map is not cut in front of
+ *	   them
+ */
+static void
+test_wrong_owner(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "long", "other" };
+	static const uint32_t tags[] = { 10, 11 };
+	advfs_extent_rec_t *xr;
+	advfs_fs_stat_t *st;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t i, k;
+	bool good, more;
+	int rc;
+
+	for (k = 0; k < 9; k++) {
+		printf("== an mcell of a map has another tag, %u\n", k);
+		good = k < 2 || k == 5;
+		more = k == 1 || k == 2 || k == 6 || k == 8;
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
+		    "", true);
+		rc |= add_file(&dom, 1, 11, S_IFREG | 0644U, 6, "other\n",
+		    true);
+		rc |= add_names(&dom, names, tags, 2);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+		rc |= make_long(&dom, 0, 10, pages);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("rm -rf q0 q1 && mkdir q0 q1") == 0);
+		CHECK(fsck("-p d.img") <= 1);
+		CHECK(fsck("-S q0 d.img") == 0);
+
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[1], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		st = advfs_rec_find(&pg.bsMCA[1], ADVFS_BMTR_FS_STAT,
+		    sizeof(*st), NULL);
+		CHECK(xr != NULL && st != NULL);
+		if (xr == NULL || st == NULL)
+			return;
+		if (more) {
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(1);
+			xr->firstXtnt.bsXA[1].vdBlk =
+			    ADVFS_W32(ADVFS_PERM_HOLE_START);
+			xr->chainVdIndex = ADVFS_W32(1);
+			xr->chainMCId.page = 4;
+			xr->chainMCId.cell = 9;
+			st->advfs_st_size = (int64_t)ADVFS_W64(50ULL *
+			    ADVFS_PGSZ);
+			if (k == 6)
+				xr->firstXtnt.xCnt = ADVFS_W16(1);
+		} else if (k == 3) {
+			xr->chainVdIndex = ADVFS_W32(1);
+			xr->chainMCId.page = 3;
+			xr->chainMCId.cell = 7;
+			st->advfs_st_size = (int64_t)ADVFS_W64(40ULL *
+			    ADVFS_PGSZ);
+		} else if (k == 4) {
+			/* Pages 17 to 21 are in mcell 3.7 */
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(LONG + 38U);
+		} else if (k == 7) {
+			pg.bsMCA[1].tag.num = ADVFS_W32(77);
+			st->advfs_st_ino.num = ADVFS_W32(78);
+		}
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		if (more) {
+			rc |= other_cell(&dom, 9, 49, 0, 0);
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
+			pg.bsMCA[9].tag.num = ADVFS_W32(11);
+			xx = advfs_rec_find(&pg.bsMCA[9], ADVFS_BSR_XTRA_XTNTS,
+			    sizeof(*xx), NULL);
+			CHECK(xx != NULL);
+			if (xx == NULL)
+				return;
+			xx->xCnt = ADVFS_W16(2);
+			xx->bsXA[0].vdBlk = ADVFS_W32(BLK + 11U + 1U);
+			xx->bsXA[1].bfPage = ADVFS_W32(50);
+			xx->bsXA[1].vdBlk = ADVFS_W32(ADVFS_XTNT_TERM);
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 4, &pg);
+			rc |= advfs_sbm_modify(&dom, 1, BLK + 12U, 1, true);
+		}
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		pg.bsMCA[7].tag.num = ADVFS_W32(k == 5 ? 99U : 11U);
+		if (k == 2 || k == 6 || k == 8)
+			pg.bsMCA[9].tag.num = ADVFS_W32(11);
+		for (i = 7; k == 8 && i < ADVFS_BSPG_CELLS; i++) {
+			if (pg.bsMCA[i].tag.num == ADVFS_W32(10))
+				pg.bsMCA[i].tag.num = ADVFS_W32(11);
+		}
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+
+		CHECK(sh("cp d.img w.img") == 0);
+		CHECK(fsck("-p w.img") == 4 && sh("cmp d.img w.img") == 0);
+		rc = fsck("-y w.img");
+		CHECK(good ? rc == 1 : rc == 1 || rc == 4);
+		CHECK((strstr(out, "which can need it") != NULL) ==
+		    (k == 3 || k == 8));
+		CHECK((k != 2 && k < 6) || rc == 4);
+		CHECK((strstr(out, "no file with that needs it") != NULL) ==
+		    good);
+		if (!good)
+			continue;
+		CHECK(fsck("--strict w.img") == 0);
+		CHECK(fsck("-S q1 w.img") == 0);
+		CHECK(sh("cmp $(find q0 -name long) $(find q1 -name long)") ==
+		    0);
+	}
+}
+
 /* Empty pages for a directory with a map from make_long() */
 static int
 long_dir(advfs_dom_t *dom)
@@ -3024,6 +3154,82 @@ long_dir(advfs_dom_t *dom)
 		rc |= advfs_dom_write(dom, 1, LONG + 2U * i, page);
 	}
 	return rc;
+}
+
+/*
+ * The size of a file (k 0) or of a directory (k 1) is too small, and a reference
+ * in its map is wrong, too.  The map has all pages for the size, but the mcells
+ * behind that are a part of it: they must not be freed.
+ */
+static void
+test_map_size(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "long" };
+	static const char *const in[] = { "in" };
+	static const char *const dots[] = { ".", ".." };
+	static const uint32_t tags[] = { 10 }, in_tags[] = { 12 };
+	static const uint32_t dot_tags[] = { 10, ADVFS_TAG_ROOT };
+	advfs_fs_stat_t *st;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	uint32_t k;
+	int rc;
+
+	for (k = 0; k < 2; k++) {
+		printf("== a wrong size and a wrong reference in one file, %u\n",
+		    k);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		nlink = k == 1 ? 2 : 1;
+		in_dir = k == 1 ? ADVFS_TAG_ROOT : 0;
+		rc = add_file(&dom, 0, 10, (k == 1 ? S_IFDIR : S_IFREG) | 0700U,
+		    40 * ADVFS_PGSZ, "", true);
+		nlink = 1;
+		in_dir = 0;
+		if (k == 1)
+			rc |= add_file(&dom, 2, 12, S_IFREG | 0644U, 5,
+			    "two\n", true);
+		rc |= add_names(&dom, names, tags, 1);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 10U, 1, false);
+		rc |= make_long(&dom, 0, 10, pages);
+		if (k == 1) {
+			rc |= long_dir(&dom);
+			rc |= add_names_at(&dom, LONG, dots, dot_tags, 2);
+			rc |= add_names_at(&dom, LONG + 60U, in, in_tags, 1);
+		}
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(fsck("-p d.img") <= 1);
+		CHECK(fsck("--strict d.img") == 0);
+
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		st = advfs_rec_find(&pg.bsMCA[0], ADVFS_BMTR_FS_STAT,
+		    sizeof(*st), NULL);
+		CHECK(st != NULL);
+		if (st == NULL)
+			return;
+		st->advfs_st_size = (int64_t)ADVFS_W64(2ULL * ADVFS_PGSZ);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		/* The third one goes back to the second one */
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		pg.bsMCA[6].nextMCId.cell = 5;
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+
+		CHECK(fsck("-y d.img") == 1);
+		CHECK(strstr(out, "Freed") == NULL);
+		CHECK(fsck("-y d.img") == 0);
+		CHECK(sh("rm -rf sh && mkdir sh") == 0);
+		/* It tells that data is behind the end of the file */
+		CHECK(fsck("-S sh d.img") == (k == 0 ? 4 : 0));
+		if (k == 1)
+			CHECK(sh("cat sh/long/in | tr -d '\\0'") == 0 &&
+			    strcmp(out, "two\n") == 0);
+	}
 }
 
 /*
@@ -6661,6 +6867,8 @@ main(void)
 	test_cut_shared();
 	test_cut_damaged();
 	test_other_map();
+	test_wrong_owner();
+	test_map_size();
 	test_cut_lost();
 	test_cut_crowded();
 	test_cut_dir();
