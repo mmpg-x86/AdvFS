@@ -44,6 +44,7 @@ struct volst {
 	uint8_t		*sbm;		/* the storage bitmap */
 	bool		 sbm_doubt;	/* it can be at a wrong place */
 	uint8_t		*maps;		/* blocks that a file has on disk */
+	uint8_t		*clash;		/* see clash_load() */
 	uint32_t	 ndup;
 	uint32_t	 pad;		/* mkfs has blocks below this one, and */
 	uint32_t	 pad_from;	/* from here to pad_to, allocated */
@@ -169,6 +170,7 @@ struct ck {
 	uint32_t	 names_tries;	/* files opened again for them */
 	uint8_t		 named;		/* N_, for named of the tags */
 	bool		 maps;		/* those of the volumes are set */
+	bool		 clash;		/* the same for clash */
 	bool		 crowded;	/* no space to separate shared blocks */
 	bool		 maybe_behind;	/* a file is kept only because one of
 					 * the sizes of its volume is smaller */
@@ -5179,6 +5181,88 @@ strays_find(struct ck *ck)
 	}
 }
 
+/*
+ * Note all blocks of the files that have some together with others.  One of
+ * these has a wrong map, and then the rest of its blocks can be of something
+ * else, too.
+ */
+static bool
+clash_load(struct ck *ck)
+{
+	const advfs_run_t *r;
+	struct volst *s;
+	advfs_file_t f;
+	uint32_t i, num, b;
+	bool any;
+	int rc;
+
+	if (ck->clash)
+		return true;
+	for (i = 0; i < ck->dom->nvol; i++) {
+		s = &ck->vol[i];
+		if (s->clash == NULL)
+			s->clash = calloc(1, s->pgs / 8U + 1U);
+		if (s->clash == NULL) {
+			ck->nomem = true;
+			return false;
+		}
+	}
+	for (num = 1; num < ck->ntags; num++) {
+		rc = advfs_file_open(ck->dom, num, &f);
+		if (rc == ADVFS_E_NOMEM || rc == ADVFS_E_IO) {
+			/* Any block can be in this one.  Do not open all files
+			 * again for the next question. */
+			for (i = 0; i < ck->dom->nvol; i++)
+				memset(ck->vol[i].clash, 0xff,
+				    ck->vol[i].pgs / 8U + 1U);
+			break;
+		}
+		if (rc != ADVFS_E_OK)
+			continue;
+		any = false;
+		for (i = 0; i < f.map.nrun && !any; i++) {
+			r = &f.map.run[i];
+			s = vol_st(ck, r->vd);
+			if (r->blk == ADVFS_XTNT_TERM || s == NULL)
+				continue;
+			for (b = r->blk; !any && b < s->pgs &&
+			    b - r->blk < r->cnt; b++)
+				any = bit_get(s->dup, b);
+		}
+		for (i = 0; i < f.map.nrun && any; i++) {
+			r = &f.map.run[i];
+			s = vol_st(ck, r->vd);
+			if (r->blk == ADVFS_XTNT_TERM || s == NULL)
+				continue;
+			for (b = r->blk; b < s->pgs && b - r->blk < r->cnt; b++)
+				bit_set(s->clash, b);
+		}
+		advfs_file_close(&f);
+	}
+	ck->clash = true;
+	return true;
+}
+
+/* Whether what has a block of this run can have it by mistake */
+static bool
+blocks_clash(struct ck *ck, uint32_t vd, uint32_t blk, uint32_t cnt)
+{
+	const struct volst *s = vol_st(ck, vd);
+	uint32_t i, b, ndup = 0;
+
+	for (i = 0; i < ck->dom->nvol; i++)
+		ndup += ck->vol[i].ndup;
+	if (s == NULL || ndup == 0)
+		return false;
+	if (!clash_load(ck))
+		return true;
+	for (b = blk; b < s->pgs && b - blk < cnt; b++) {
+		if (bit_get(s->clash, b))
+			return true;
+	}
+	return false;
+}
+
 /* Whether nothing would be lost with a file that nothing leads to.  tag: it has
  * one that is in use, so it was not deleted. */
 static bool
@@ -5200,6 +5284,7 @@ file_gone(struct ck *ck, const advfs_file_t *f, bool tag)
 		r = &f->map.run[i];
 		if (r->blk != ADVFS_XTNT_TERM &&
 		    (blocks_unused(ck, r->vd, r->blk, r->cnt) ||
+		    blocks_clash(ck, r->vd, r->blk, r->cnt) ||
 		    (tag && maybe_behind(ck, r->vd, r->blk + r->cnt))))
 			return false;
 	}
@@ -7800,6 +7885,7 @@ round_free(struct ck *ck)
 		free(ck->vol[i].dup);
 		free(ck->vol[i].sbm);
 		free(ck->vol[i].maps);
+		free(ck->vol[i].clash);
 		free(ck->vol[i].own);
 		free(ck->vol[i].twice);
 		free(ck->vol[i].cell);
@@ -7829,6 +7915,7 @@ round_init(struct ck *ck)
 	ck->names_tries = 0;
 	ck->nkinds = 0;
 	ck->incomplete = ck->owners = ck->maps = false;
+	ck->clash = false;
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	memset(ck->stake, 0xff, sizeof(ck->stake));
