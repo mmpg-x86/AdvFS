@@ -2250,22 +2250,13 @@ static const char *const rsv_name[ADVFS_NRSV] = {
  * file, and use them for another one.
  */
 static bool
-check_sbm_place(struct ck *ck, const advfs_volume_t *v)
+check_sbm_place(struct ck *ck, advfs_volume_t *v)
 {
 	const advfs_map_t *m = &v->rsv[ADVFS_RSV_SBM];
-	const uint32_t size[] = { v->pgs, v->vd_blk_cnt, v->told[0],
-	    v->told[1], v->told[2] };
-	uint32_t i, blk, len;
+	uint32_t blk, len;
 
-	/* If it is not known which size is right, any of them will do */
-	for (i = 0; i < sizeof(size) / sizeof(size[0]); i++) {
-		if (size[i] <= MSFS_RESERVED_BLKS)
-			continue;
-		if (m->nrun == 1 && m->npages == (size[i] - 1U) /
-		    ADVFS_SBM_BITS + 1U && m->run[0].vd == v->vd &&
-		    m->run[0].blk == advfs_sbm_place(v->vd, size[i]))
-			return true;
-	}
+	if (advfs_vol_sbm_placed(ck->dom, v))
+		return true;
 	blk = advfs_sbm_place(v->vd, v->pgs);
 	len = (v->pgs - 1U) / ADVFS_SBM_BITS + 1U;
 	(void)prob(ck, NOFIX, "volume %u: the storage bitmap has %u pages and "

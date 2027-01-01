@@ -777,6 +777,8 @@ advfs_rsv_write(advfs_dom_t *dom, uint32_t vd, enum advfs_rsv file,
 	const advfs_volume_t *v = advfs_dom_vol(dom, vd);
 	uint32_t blk, bvd;
 
+	if (dom->sbm_kept && file == ADVFS_RSV_SBM)
+		return ADVFS_E_OK;
 	if (v != NULL && file == ADVFS_RSV_RBMT && page == 0)
 		return advfs_dom_write(dom, vd, MSFS_RESERVED_BLKS, buf);
 	if (v == NULL || !advfs_map_find(&v->rsv[file], page, &bvd, &blk))
@@ -1437,6 +1439,18 @@ advfs_sbm_place(uint32_t vd, uint32_t pgs)
 	return blk < first ? first : blk;
 }
 
+/*
+ * Whether the storage bitmap of volume 1 cannot be at the place for a size: what
+ * is there does not have the files of the volume itself.  If it is at another
+ * place, that one alone never proves that it is the right one, as a file can
+ * have a copy of a bitmap.
+ */
+static bool
+sbm_not_for(advfs_volume_t *v, const advfs_bmt_page_t *rbmt, uint32_t cnt)
+{
+	return v->vd == 1 && !sbm_there(v, rbmt, advfs_sbm_place(1, cnt));
+}
+
 bool
 advfs_vol_sbm_doubt(advfs_volume_t *v)
 {
@@ -1588,6 +1602,33 @@ size_told(const struct size s[3], uint32_t cnt)
 	return 0;
 }
 
+/*
+ * The size that volume 1 was made with, if a place has it: the storage bitmap is
+ * where mkfs puts it for this size.  0: there is none, or more than one.
+ */
+static uint32_t
+size_made(const advfs_volume_t *v, const struct size s[3],
+    const advfs_bmt_page_t *rbmt, uint32_t sbm)
+{
+	const advfs_extent_rec_t *xr = advfs_rec_find(
+	    &rbmt->bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	uint32_t i, res = 0;
+
+	if (v->vd != 1 || sbm == 0 || xr == NULL)
+		return 0;
+	for (i = 0; i < 3U; i++) {
+		if (s[i].cnt <= MSFS_RESERVED_BLKS || s[i].cnt > v->dev_pgs ||
+		    !s[i].sure || advfs_sbm_place(1, s[i].cnt) !=
+		    ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk) ||
+		    (s[i].cnt - 1U) / ADVFS_SBM_BITS != sbm - 1U)
+			continue;
+		if (res != 0 && res != s[i].cnt)
+			return 0;
+		res = s[i].cnt;
+	}
+	return res;
+}
+
 /* For files_end() */
 struct fend {
 	advfs_dom_t		*dom;
@@ -1597,6 +1638,8 @@ struct fend {
 	bool			 ok;	/* it could be read */
 	bool			 all;	/* the bitmap does not matter */
 	uint32_t		 end;
+	uint32_t		 blk, cnt;	/* look for these blocks */
+	uint32_t		 nfound;	/* extents that have some */
 };
 
 /* Whether the storage bitmap has the block as in use */
@@ -1653,6 +1696,7 @@ extents_end(struct fend *e, const advfs_extent_t *x, uint32_t n, uint32_t next)
 		if (cnt > e->v->dev_pgs - blk)
 			cnt = e->v->dev_pgs - blk;
 		last = blk + cnt - 1U;
+		e->nfound += blk < e->blk + e->cnt && last >= e->blk;
 		if (last >= e->end && (e->all || (blk_used(e, blk) &&
 		    blk_used(e, last))))
 			e->end = last + 1U;
@@ -1664,9 +1708,10 @@ extents_end(struct fend *e, const advfs_extent_t *x, uint32_t n, uint32_t next)
  * are for this volume.  A damaged one can be wrong, so only those count that
  * the storage bitmap has as in use, or with all any of them.
  */
-static uint32_t
-files_end(advfs_dom_t *dom, advfs_volume_t *v, bool all)
+static void
+files_scan(struct fend *e, advfs_volume_t *v)
 {
+	advfs_dom_t *dom = e->dom;
 	uint8_t buf[ADVFS_PGSZ];
 	const advfs_bmt_page_t *pg = (const void *)buf;
 	const enum advfs_rsv file[3] = { ADVFS_RSV_SBM, ADVFS_RSV_RBMT,
@@ -1674,8 +1719,6 @@ files_end(advfs_dom_t *dom, advfs_volume_t *v, bool all)
 	const advfs_extent_rec_t *xr;
 	const advfs_xtra_xt_t *xx;
 	const advfs_mcell_t *mc;
-	struct fend e = { .dom = dom, .v = v, .page = UINT32_MAX,
-	    .all = all };
 	uint32_t f, page, i, n, len, room, pgs;
 
 	/* What was loaded is replaced: advfs_dom_load() comes later.  A map can
@@ -1716,8 +1759,8 @@ files_end(advfs_dom_t *dom, advfs_volume_t *v, bool all)
 				n = xr == NULL ? 0 :
 				    ADVFS_R16(xr->firstXtnt.xCnt);
 				if (n > 0 && n <= ADVFS_BMT_XTNTS)
-					extents_end(&e, xr->firstXtnt.bsXA, n,
-					    chain_page(&e, file[f], ADVFS_R32(
+					extents_end(e, xr->firstXtnt.bsXA, n,
+					    chain_page(e, file[f], ADVFS_R32(
 					    xr->chainVdIndex),
 					    &xr->chainMCId));
 				xx = advfs_rec_find(mc, ADVFS_BSR_XTRA_XTNTS,
@@ -1729,14 +1772,59 @@ files_end(advfs_dom_t *dom, advfs_volume_t *v, bool all)
 				    (uint32_t)sizeof(advfs_extent_t);
 				n = ADVFS_R16(xx->xCnt);
 				if (n <= ADVFS_BMT_XTRA_XTNTS && n <= room)
-					extents_end(&e, xx->bsXA, n,
-					    chain_page(&e, file[f], ADVFS_R16(
+					extents_end(e, xx->bsXA, n,
+					    chain_page(e, file[f], ADVFS_R16(
 					    mc->nextVdIndex), &mc->nextMCId));
 			}
 		}
 	}
 	v->pgs = pgs;
+}
+
+static uint32_t
+files_end(advfs_dom_t *dom, advfs_volume_t *v, bool all)
+{
+	struct fend e = { .dom = dom, .v = v, .page = UINT32_MAX,
+	    .all = all };
+
+	files_scan(&e, v);
 	return e.end;
+}
+
+bool
+advfs_vol_sbm_placed(advfs_dom_t *dom, advfs_volume_t *v)
+{
+	struct fend e = { .dom = dom, .v = v, .page = UINT32_MAX,
+	    .all = true };
+	const advfs_map_t *m = &v->rsv[ADVFS_RSV_SBM];
+	const uint32_t size[] = { v->pgs, v->vd_blk_cnt, v->told[0],
+	    v->told[1], v->told[2] };
+	advfs_bmt_page_t rbmt;
+	uint32_t i;
+
+	if (m->nrun != 1 || m->run[0].vd != v->vd)
+		return false;
+	/* If it is not known which size is right, any of them will do */
+	for (i = 0; i < sizeof(size) / sizeof(size[0]); i++) {
+		if (size[i] > MSFS_RESERVED_BLKS && m->npages == (size[i] -
+		    1U) / ADVFS_SBM_BITS + 1U && m->run[0].blk ==
+		    advfs_sbm_place(v->vd, size[i]))
+			return true;
+	}
+	/* An older fsck could write a larger size in all places.  Then the
+	 * bitmap is where it was made, and not at the place for that size. */
+	if (v->vd != 1 || m->npages != (v->pgs - 1U) / ADVFS_SBM_BITS + 1U ||
+	    m->run[0].blk >= advfs_sbm_place(1, v->pgs) ||
+	    vol_read(v, MSFS_RESERVED_BLKS, &rbmt) != ADVFS_E_OK ||
+	    advfs_bmt_page_validate(&rbmt) != ADVFS_E_OK ||
+	    !sbm_there(v, &rbmt, m->run[0].blk) ||
+	    !sbm_not_for(v, &rbmt, v->pgs))
+		return false;
+	/* And no file has its blocks: only its own record leads there */
+	e.blk = m->run[0].blk;
+	e.cnt = m->npages;
+	files_scan(&e, v);
+	return e.nfound == 1U;
 }
 
 /*
@@ -1770,7 +1858,7 @@ vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
 	advfs_domain_root_t dr;
 	advfs_vol_member_t vm;
 	struct size s[3] = { { 0, false }, { 0, false }, { 0, false } };
-	uint32_t avd = 0, mvd = 0, tvd, sbm, cnt, end = 0, votes, sure;
+	uint32_t avd = 0, mvd = 0, tvd, sbm, cnt, end = 0, votes, sure, made;
 	bool other;
 
 	v->vd = i + 1U;
@@ -1839,6 +1927,15 @@ vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
 	}
 	if (v->vd_blk_cnt != 0 && v->vd_blk_cnt < cnt)
 		v->vd_blk_cnt = end > cnt ? 0 : size_told(s, cnt);
+	/* The storage bitmap was made for one of the sizes, and not for the
+	 * other one, and no file is behind it */
+	made = dom != NULL ? size_made(v, s, pg, sbm) : 0;
+	if (made == v->vd_blk_cnt || (made != 0 && v->vd_blk_cnt != 0 &&
+	    !sbm_not_for(v, pg, v->vd_blk_cnt)) ||
+	    (made != 0 && files_end(dom, v, true) > made))
+		made = 0;
+	if (made != 0)
+		v->vd_blk_cnt = made;
 	for (i = 0; i < 3U; i++) {
 		if (s[i].cnt > MSFS_RESERVED_BLKS &&
 		    (v->least == 0 || s[i].cnt < v->least) &&
@@ -1858,7 +1955,8 @@ vol_identify(advfs_dom_t *dom, advfs_volume_t *v, uint32_t i,
 		    s[i].cnt != v->vd_blk_cnt &&
 		    (sbm == 0 || size_score(v, s[i].cnt, sbm) != 0);
 	}
-	if (v->vd_blk_cnt == 0 || votes > 1U || v->vd_blk_cnt == v->dev_pgs)
+	if (v->vd_blk_cnt == 0 || votes > 1U || v->vd_blk_cnt == v->dev_pgs ||
+	    made != 0)
 		v->size_doubt = false;
 	/* If a place has another one, and less than two undamaged ones agree,
 	 * the bitmap can be wrong, too.  The device cuts off nothing. */

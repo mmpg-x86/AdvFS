@@ -130,6 +130,7 @@ typedef struct advfs_dom {
 	int		 td_err;	/* why there can be more of them, or 0 */
 	bool		 tru64;		/* only advfs_t64.h can read it */
 	bool		 no_log;	/* what its log has is in memory */
+	bool		 sbm_kept;	/* the storage bitmaps are not written */
 } advfs_dom_t;
 
 /* Attributes of a file, in host byte order */
@@ -214,6 +215,10 @@ bool advfs_vol_sbm_doubt(advfs_volume_t *v);
  * pages.  Nothing else puts it anywhere than mk_compute_layout() of mkfs_advfs,
  * for volume 1, and advfs_format_new_volume() of the module, for all others. */
 uint32_t advfs_sbm_place(uint32_t vd, uint32_t pgs);
+
+/* Whether the storage bitmap has the place and the length that it was made
+ * with.  The volume has to be loaded. */
+bool advfs_vol_sbm_placed(advfs_dom_t *dom, advfs_volume_t *v);
 
 /* Whether a volume says in its superblock that it is in the domain with this
  * id.  One that was taken out keeps its attributes, but not its superblock.

@@ -2398,6 +2398,115 @@ test_sbm_told(void)
 	CHECK(strstr(out, "but on a volume of this size") == NULL);
 }
 
+/* Another size in one place, or in both, of a volume on a larger device */
+static void
+put_size(const char *name, uint32_t both, uint32_t cnt, bool copy)
+{
+	const size_t mine = ADVFS_VOL_MEMBER_TBL_OFF;
+	advfs_vol_member_t vm;
+	uint8_t sb[ADVFS_PGSZ], sbm[ADVFS_PGSZ];
+	advfs_vol_attr_t *va;
+	advfs_bmt_page_t pg;
+	advfs_dom_t dom;
+	char path[64];
+	int rc, fd;
+
+	CHECK(open_dom(&dom, name) == ADVFS_E_OK);
+	rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_SBM, 0, sbm);
+	rc |= advfs_dom_read(&dom, 1, MSFS_FAKE_SB_BLK, sb);
+	memcpy(&vm, sb + mine, sizeof(vm));
+	vm.vdBlkCnt = ADVFS_W32(cnt);
+	memcpy(sb + mine, &vm, sizeof(vm));
+	rc |= advfs_dom_write(&dom, 1, MSFS_FAKE_SB_BLK, sb);
+	rc |= advfs_dom_read(&dom, 1, MSFS_RESERVED_BLKS, &pg);
+	va = advfs_rec_find(&pg.bsMCA[ADVFS_RBMT_ATTR_CELL], ADVFS_BSR_VD_ATTR,
+	    sizeof(*va), NULL);
+	CHECK(va != NULL);
+	if (va != NULL && both)
+		va->vdBlkCnt = ADVFS_W32(cnt);
+	rc |= advfs_dom_write(&dom, 1, MSFS_RESERVED_BLKS, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	if (!copy)
+		return;
+	/* Behind the end that the volume had */
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	fd = open(path, O_WRONLY);
+	CHECK(fd >= 0 && pwrite(fd, sbm, sizeof(sbm), (off_t)advfs_sbm_place(1,
+	    cnt) * ADVFS_PGSZ) == (ssize_t)sizeof(sbm));
+	close(fd);
+}
+
+/*
+ * The bitmap is where it was made, but the volume says that it is larger.
+ *	0  in one place, which is put right
+ *	1  in both, as an older fsck wrote it: that is no damage
+ *	2  in both, and there is a bitmap at the place for that size
+ *	3  the same in one place
+ */
+static void
+test_sbm_larger(void)
+{
+	advfs_dom_t dom;
+	uint32_t k, cnt;
+
+	for (k = 0; k < 4; k++) {
+		printf("== the bitmap is that of a smaller volume, %u\n", k);
+		CHECK(sh("cp clean.img t.img && truncate -s 256M t.img") == 0);
+		CHECK(open_dom(&dom, "t.img") == ADVFS_E_OK);
+		cnt = dom.vol[0].vd_blk_cnt;
+		advfs_dom_close(&dom);
+		put_size("t.img", k == 1 || k == 2, 3U * cnt, k >= 2);
+		CHECK(sh("cp t.img u.img") == 0);
+		CHECK(fsck("-y t.img") == (k == 0 ? 1 : k == 1 ? 0 : 4));
+		if (k > 0)
+			CHECK(sh("cmp t.img u.img") == 0);
+		if (k >= 2)
+			continue;
+		CHECK(fsck("--strict t.img") == 0);
+		CHECK(fsck("-p t.img") == 0);
+		CHECK(open_dom(&dom, "t.img") == ADVFS_E_OK);
+		CHECK(dom.vol[0].vd_blk_cnt == (k == 0 ? cnt : 3U * cnt));
+		advfs_dom_close(&dom);
+	}
+}
+
+/* -S replays the journal in memory.  If the bitmap is at a wrong place, that
+ * must not change the file there. */
+static void
+test_sbm_salvage(void)
+{
+	static const char *const names[] = { "one" };
+	static const uint32_t tags[] = { 20 };
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	uint8_t zero[ADVFS_PGSZ];
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== -S with a journal and a wrong place of the bitmap\n");
+	memset(zero, 0, sizeof(zero));
+	CHECK(sh("cp clean.img t.img") == 0);
+	CHECK(open_dom(&dom, "t.img") == ADVFS_E_OK);
+	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, ADVFS_PGSZ, "", true);
+	rc |= add_names(&dom, names, tags, 1);
+	rc |= advfs_dom_write(&dom, 1, BLK + 20U, zero);
+	rc |= make_log(&dom, LOG, 4);
+	rc |= log_blocks(&dom, BLK + 200U, 3);
+	rc |= advfs_dom_read(&dom, 1, MSFS_RESERVED_BLKS, &pg);
+	xr = advfs_rec_find(&pg.bsMCA[ADVFS_RSV_SBM], ADVFS_BSR_XTNTS,
+	    sizeof(*xr), NULL);
+	CHECK(rc == ADVFS_E_OK && xr != NULL);
+	if (xr == NULL)
+		return;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(BLK + 20U);
+	rc |= advfs_dom_write(&dom, 1, MSFS_RESERVED_BLKS, &pg);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	(void)fsck("-S wp t.img");
+	CHECK(sh("head -c 8192 /dev/zero | cmp - wp/one") == 0);
+}
+
 /* The place of the storage bitmap depends on the size of the volume */
 static void
 test_sbm_sizes(void)
@@ -6535,6 +6644,8 @@ main(void)
 		test_sbm_place(1U + i / 6U, i % 6U);
 	test_sbm_told();
 	test_sbm_sizes();
+	test_sbm_larger();
+	test_sbm_salvage();
 	wrong_size();
 	size_rounds(0);
 	size_rounds(1);
