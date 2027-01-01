@@ -872,12 +872,23 @@ Two more cases are treated in the same way:
   has a hole, so the blocks with the missing names can be those without an
   owner.
 
-The first of the blocks set aside for the root directory is treated as any
-other block.  If it is marked as used and nothing uses it, it is reported as
-`[LEAK]`, counts as a block without an owner, and `-y` frees it.  `-p` frees it
-too if nothing on the domain can be at a wrong place, also on a volume that an
-older `-y` has repaired.  The root directory counts as at a wrong place if
-its first page has no `.` with its own tag.
+The Linux module never moves the root directory.  So if the first of the blocks
+set aside for it is marked as used and nothing uses it, the root directory
+always counts as at a wrong place, whatever its first page says.  A page that
+the directory had before looks as good as the right one.  The block is reported
+as `[LEAK]` and counts as a block without an owner.  `-p` repairs nothing and
+exits with 4, and so does `-n`.  `-y` names directory 2, with `directory 2 lacks
+pages: they can be in blocks that nothing uses`, and frees the block.
+
+This is also so on a volume that an older `-y` has repaired and where the block
+was left as used.  There one run of `-y` is needed.  After that `-p` has nothing
+to do.
+
+One exception: after a repair the root directory can have its page elsewhere
+for good, and the module can then give this block to a file.  If another file
+has the block when `fsck_advfs` starts, this rule does not count in that
+run.  So after an ordinary crash, `-p` can free the block of a file that was
+deleted while it was open.
 
 Other blocks set aside that are marked as used and that nothing uses count as
 blocks without an owner here if others of them are marked free, although they
