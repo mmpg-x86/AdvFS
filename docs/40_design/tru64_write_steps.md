@@ -714,6 +714,48 @@ When a file is read in:
 - If a file that could be written has a block of a reserved file, tag directory,
   frag file or quota file, it counts as damaged and cannot be opened.
 
+## A remount for writing
+
+`mount -o remount,rw,tru64_write` makes a domain writable that was mounted
+read-only. The option `tru64_write` is needed, unless the domain was writable
+before. Then `remount,rw` only marks the volume as mounted again. A domain that
+was shut down is refused.
+
+The first time, `t64_start_writing()` does the same as for a mount, in this
+order:
+
+1. The reasons for refusal, also what the replay found about the log. The mount
+   keeps that for a remount.
+2. The checks of the reserved files, tag directories, frag files and bitmap.
+3. The volume is marked as mounted.
+4. The log starts. The pages that the replay changed go to their places, then a
+   new record is written.
+5. The quota files are checked and used.
+6. The files in memory are checked, see below. Then the domain is writable, and
+   deletions that were not finished are finished.
+
+A domain whose log was not read is refused. That is one that was never used, so
+all volumes are marked as virgin, or one mounted with `norecovery`. A domain
+with newer pages on the disk is refused too, see
+[above](#a-damaged-log-after-a-crash). A read-only mount of it works.
+
+Files can be open, also with mmap. Each file in memory is checked again: its
+blocks against the bitmap, and how they are read and written. Others can read
+meanwhile. Nothing is written to files, as the domain stays read-only for the
+VFS until the log and the quota files are ready.
+
+After an error the domain stays read-only:
+
+- Before the log is in use, what was set up for writing is freed. The remount
+  can be tried again. The volume can stay marked as mounted, and a part of the
+  replayed pages can be in their places. The log still has all of them.
+- After that, open files can use the log already, so it stays. Another remount
+  for writing is refused. Unmount, then mount with `tru64_write`. If the log
+  could not be written, the volume stays marked as mounted. If the quota files
+  cannot be used, it is marked as unmounted.
+
+The test is `tests/vm/tru64-remount.sh`.
+
 ## Known limits
 
 | Limit | What it means |
