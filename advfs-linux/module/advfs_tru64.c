@@ -1843,7 +1843,7 @@ static int t64_load_cuts_of(struct super_block *sb, u32 vd)
 {
 	struct t64_sb *ts = T64_SB(sb);
 	struct t64_mcell_at at = { .vd = vd };
-	u32 mcid, seen = 0, n = 0, limit = 1;
+	u32 mcid, prev = 0;
 	const struct t64_bf_attr *attr;
 	const struct t64_xtnts *xr;
 	const __le32 *head;
@@ -1868,13 +1868,6 @@ static int t64_load_cuts_of(struct super_block *sb, u32 vd)
 	err = PTR_ERR_OR_ZERO(head);
 	mcid = err ? 0 : le32_to_cpu(head[0]);
 	while (mcid && !err) {
-		err = -EUCLEAN;
-		if (mcid == seen)	/* a loop */
-			break;
-		if (++n == limit) {
-			seen = mcid;
-			limit *= 2;
-		}
 		err = -EINTR;
 		if (fatal_signal_pending(current))
 			break;
@@ -1883,10 +1876,13 @@ static int t64_load_cuts_of(struct super_block *sb, u32 vd)
 		if (err)
 			break;
 		xr = t64_find_rec(mc, T64_BSR_XTNTS, sizeof(*xr), NULL);
-		if (!xr) {
+		/* Without that a list with a wrong link could seem to end, or go
+		 * on for ever */
+		if (!xr || le32_to_cpu(xr->del_link[1]) != prev) {
 			err = -EUCLEAN;
 			break;
 		}
+		prev = mcid;
 		mcid = le32_to_cpu(xr->del_link[0]);
 		attr = t64_find_rec(mc, T64_BSR_ATTR, sizeof(*attr), NULL);
 		if (!attr || !attr->clone_id ||
