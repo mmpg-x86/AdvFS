@@ -90,6 +90,11 @@ struct t64_log {
 	struct list_head seen;		/* struct t64_seen */
 	u32 seen_count;
 	bool absent;			/* a page lacks some of this record */
+	bool whole;			/* nothing of it is missing */
+	/* Whole records whose changes the disk has, and that it lacks. Those of
+	 * "later" begin behind the first page that is missing. */
+	u32 have, lack, later_have, later_lack;
+	bool later;			/* such a record was there */
 	u32 work;			/* what the search has cost */
 };
 
@@ -98,7 +103,8 @@ struct t64_seen {
 	struct list_head list;
 	u32 vd, blk;
 	bool maybe;			/* the disk has most of this record, */
-	bool newer;			/* or of one that it can have */
+	bool newer;			/* or of any, */
+	bool sure;			/* or of one that no page lacks */
 	const u8 *now;			/* after the replay */
 	DECLARE_BITMAP(back, ADVFS_PGSZ);	/* bytes that would be lost */
 	DECLARE_BITMAP(have, ADVFS_PGSZ);	/* bytes of a later record */
@@ -914,7 +920,7 @@ static int t64_newer_pages(struct t64_log *log)
 		int err = -ENOENT;
 
 		if (count > (log->bytes - pos - sizeof(*redo)) / sizeof(*x))
-			return 0;
+			break;
 		pos += sizeof(*redo) + (u64)count * sizeof(*x);
 		if (count && (s32)tag < 0)
 			err = t64_log_find_rsvd(log, tag,
@@ -930,13 +936,18 @@ static int t64_newer_pages(struct t64_log *log)
 			s = t64_seen_get(log, vd, blk);
 		if (IS_ERR(s))
 			return PTR_ERR(s);
+		log->work += count;
 		for (i = 0; i < count; i++) {
 			u32 off = ADVFS_R32(x[i].off);
 			u32 len = ADVFS_R32(x[i].len);
 
 			pos += off & 3;
-			if (off > ADVFS_PGSZ || len > ADVFS_PGSZ - off)
+			if (off > ADVFS_PGSZ || len > ADVFS_PGSZ - off) {
+				log->whole = false;
 				return 0;
+			}
+			if (pos + len > log->bytes)
+				log->whole = false;
 			if (s && pos < log->bytes)
 				t64_newer_range(log, s, off, pos,
 				    min_t(u64, len, log->bytes - pos), &back,
@@ -948,28 +959,57 @@ static int t64_newer_pages(struct t64_log *log)
 		if (log->work > T64_NEWER_WORK)
 			return -E2BIG;
 	}
+	if (pos != log->bytes)
+		log->whole = false;
 	return 0;
 }
 
-/*
- * A change can also put back what was there before, such as the removal of a
- * new file. Then a page that was never written looks as if it had it. So a
- * record counts only if no page lacks what it changed.
- */
-static int t64_newer_record(struct t64_log *log)
+/* Compare one record, and count it. @later: it begins behind the first page
+ * that is missing. */
+static int t64_newer_record(struct t64_log *log, bool later)
 {
 	struct t64_seen *s;
+	bool have = false;
 	int err;
 
 	log->absent = false;
+	log->later |= later;
 	err = t64_newer_pages(log);
 	list_for_each_entry(s, &log->seen, list) {
 		log->work++;
-		if (s->maybe && !log->absent)
-			s->newer = true;
+		have |= s->maybe;
+		s->newer |= s->maybe;
+		s->sure |= s->maybe && !log->absent && log->later;
 		s->maybe = false;
 	}
-	return err;
+	if (log->whole && log->absent) {
+		log->lack++;
+		log->later_lack += later;
+	} else if (log->whole && have) {
+		log->have++;
+		log->later_have += later;
+	}
+	return err ?: log->work > T64_NEWER_WORK ? -E2BIG : 0;
+}
+
+/*
+ * Whether all pages count that look newer, or only those with t64_seen.sure.
+ *
+ * A change can put back what was there before, such as the removal of a new
+ * file. Then a page that was never written looks as if it had it. A power cut
+ * must not make a volume unusable, so more is needed than such a page. This
+ * module waits for each record before it writes the next one. So if a record
+ * begins behind the first page that is missing, that page was complete before.
+ * Then a page counts if no page lacks what the same record changed.
+ *
+ * The rest is the rule of is_damage() in fsck_advfs, which looks at all records
+ * together. It is here so that the module never writes to a volume that
+ * fsck_advfs -p refuses.
+ */
+static bool t64_newer_all(const struct t64_log *log)
+{
+	return (log->later_have && !log->later_lack) ||
+	    (log->have >= 8 && log->have / 4 >= log->lack);
 }
 
 /*
@@ -981,13 +1021,14 @@ static int t64_newer_record(struct t64_log *log)
  */
 static u32 t64_newer_count(struct t64_log *log)
 {
+	const bool any = t64_newer_all(log);
 	const struct t64_seen *s;
 	u32 n = 0;
 
 	list_for_each_entry(s, &log->seen, list) {
 		u32 back = bitmap_weight(s->back, ADVFS_PGSZ), all = 0, i;
 
-		if (!s->newer || !back)
+		if (!(any ? s->newer : s->sure) || !back)
 			continue;
 		for (i = 0; i < ADVFS_PGSZ; i++)
 			all += s->disk[i] != s->now[i];
@@ -1054,12 +1095,15 @@ static bool t64_newer_read(struct t64_log *log, const u32 *bad, u32 count,
 	if (!advfs_t64_lsn_gt(lsn, ADVFS_R32(log->found->last.lsn.num)) ||
 	    advfs_t64_lsn_gt(lsn, log->found->lsn + T64_LOG_PAGE_LSNS))
 		return false;
+	log->whole = true;
 	for (;;) {
 		u32 n = ADVFS_R32(rh->wordCnt) - T64_LOG_HDR_WORDS, k;
 		u32 lost = i < count ? bad[i] : 0;
 
-		if (n > T64_LOG_MAX_REC - words)
+		if (n > T64_LOG_MAX_REC - words) {
+			log->whole = false;
 			break;
+		}
 		memcpy(log->rec + words * 4, rh + 1, n * 4);
 		for (k = 0; k < n; k++) {
 			u32 w = hdr + at + k, blk = w / (T64_BLK / 4);
@@ -1068,15 +1112,20 @@ static bool t64_newer_read(struct t64_log *log, const u32 *bad, u32 count,
 			log->lost[words + k] = (lost >> blk |
 			    (w % (T64_BLK / 4) ? 0 :
 			     lost >> (ADVFS_PGSZ_IN_BLKS - 1))) & 1;
+			log->whole &= !log->lost[words + k];
 		}
 		words += n;
-		if (!(ADVFS_R32(rh->segment) & ADVFS_LOG_MORE_SEGS) ||
-		    ++i >= log->pages)
+		if (!(ADVFS_R32(rh->segment) & ADVFS_LOG_MORE_SEGS))
 			break;
 		at = 0;
-		rh = t64_log_hdr(&log->pg[(log->end + i) % log->pages], 0);
-		if (!rh || !(ADVFS_R32(rh->segment) & ~ADVFS_LOG_MORE_SEGS))
+		rh = ++i < log->pages ? t64_log_hdr(&log->pg[(log->end + i) %
+		    log->pages], 0) : NULL;
+		/* The next page can be older, or have another record */
+		if (!rh || !(ADVFS_R32(rh->segment) & ~ADVFS_LOG_MORE_SEGS)) {
+			log->whole = false;
 			break;
+		}
+		log->whole &= advfs_t64_lsn_gt(ADVFS_R32(rh->lsn.num), lsn);
 	}
 	log->bytes = words * 4;
 	log->work += words;
@@ -1088,12 +1137,7 @@ static bool t64_newer_read(struct t64_log *log, const u32 *bad, u32 count,
  * crash the disk has none of the changes that are behind the end of the log. If
  * it does, the log was damaged later, and the replay sets pages back. The
  * records there need not follow each other, so they are looked for everywhere.
- * The repair of the log in fsck_advfs has to use the same rule.
- *
- * What a page has cannot prove that, see t64_newer_record(), and a power cut
- * must never make a volume unusable. But t64_write_record() waits for each
- * record before the next one is written. So the first one that is missing was
- * durable if another one begins on a page behind it, and only then these count.
+ * What a page has cannot prove that, see t64_newer_all().
  *
  * What is damaged can hide such a change. If that is the last record, it looks
  * like a crash.
@@ -1103,8 +1147,10 @@ static int t64_log_newer(struct t64_log *log)
 	/* The page behind the newest one can be damaged too */
 	u32 count = min((log->newest + log->pages - log->end) % log->pages + 2,
 	    log->pages), i, at;
+	/* The first missing record begins on the last page that counts if that
+	 * is not complete, and else there or on the next one */
+	const u32 behind = log->state[log->end] & T64_LP_COMPLETE ? 2 : 1;
 	struct t64_seen *s, *next;
-	bool later = false;
 	u32 *bad;
 	int err = -ENOMEM;
 
@@ -1128,11 +1174,7 @@ static int t64_log_newer(struct t64_log *log)
 		for (at = T64_LOG_WORDS - T64_LOG_HDR_WORDS; at-- > 0;) {
 			if (!t64_newer_read(log, bad, count, i, at))
 				continue;
-			/* The first missing one begins on one of these two */
-			if (i < 2 && !later)
-				break;
-			later = true;
-			err = t64_newer_record(log);
+			err = t64_newer_record(log, i >= behind);
 			if (err)
 				goto out;
 			cond_resched();

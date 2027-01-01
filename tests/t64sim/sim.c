@@ -48,7 +48,8 @@ static u32 rnd(u32 n)
 
 static struct counts {
 	long crashes, replays, txns, aborted, nested, records, errors, rounds,
-	    memory, longest, freed, alone;
+	    memory, longest, freed, alone, damaged, unusable, back, told,
+	    torn, torn_told;
 } count;
 
 /* ------------------------------------------------------------------ */
@@ -998,7 +999,73 @@ static void look(struct t64_log_end *end)
 	crash_at = 0;
 	err = mount_ro(end);
 	CHECK(!err && !end->skipped);
+	/* A crash alone is no damage */
+	CHECK(!end->newer && !end->unsure);
 	check_replayed();
+}
+
+/* All pages get to their places, but the recovery would still begin with the
+ * oldest of them. */
+static bool place_all(void)
+{
+	struct t64_jnl *j = ts.jnl;
+	int err;
+
+	mutex_lock(&j->io);
+	mutex_lock(&j->trans);
+	do {
+		err = t64_step(j, true, false, true);
+	} while (!err && !list_empty(&j->pinned) && j->nr_pinned > MAX_PLACE);
+	mutex_unlock(&j->trans);
+	mutex_unlock(&j->io);
+	return !err && !has_failed;
+}
+
+/* After a crash a page of the log is damaged. Does the replay see it if it puts
+ * pages back that the disk has? @all: the disk has all of them. */
+static void damage(const struct t64_log_end *good, bool all)
+{
+	static u8 found[ADVFS_PGSZ], old[ADVFS_PGSZ];
+	const u32 dist = rnd(4);
+	const bool torn = rnd(2);
+	const u32 page = (good->page + LOG_PAGES - dist) % LOG_PAGES;
+	u8 *pg = disk[log_vd] + (LOG_START + page * T64_PG_BLKS) * T64_BLK;
+	static struct t64_log_end end;
+	static u32 i, back;
+	int err;
+
+	unmount();
+	memcpy(old, pg, sizeof(old));
+	if (torn)		/* as if the last block was not written */
+		pg[(ADVFS_PGSZ_IN_BLKS - 1) * T64_BLK] ^= 1;
+	else
+		memset(pg + (1 + rnd(ADVFS_PGSZ_IN_BLKS - 1)) * T64_BLK, 0,
+		    T64_BLK);
+	err = mount_ro(&end);
+	CHECK(!err || err == -EUCLEAN);
+	count.damaged++;
+	count.unusable += err != 0;
+	for (i = back = 0; i < metas && !err; i++) {
+		const u8 *d = disk[meta_vd(i)] + (u64)meta_blk(i) * T64_BLK;
+
+		CHECK(!t64_page_read(&vol[meta_vd(i)], meta_blk(i), 0, found,
+		    sizeof(found)));
+		back += !memcmp(d, now[i], ADVFS_PGSZ) &&
+		    memcmp(d, found, ADVFS_PGSZ);
+	}
+	/* Nothing can show that the newest page was there */
+	if (back && dist && all) {
+		count.back++;
+		count.told += end.newer || end.unsure;
+		if (torn && dist == 1) {
+			count.torn++;
+			count.torn_told += end.newer || end.unsure;
+		}
+	}
+	trace("page %u of the log is damaged, %u pages go back, %u seen\n",
+	    page, back, end.newer);
+	memcpy(pg, old, sizeof(old));
+	unmount();
 }
 
 static void start(struct t64_log_end *end)
@@ -1040,6 +1107,7 @@ static void history(void)
 {
 	static struct t64_log_end end;
 	static u32 round, rounds, i;
+	static bool all;
 	int err;
 
 	reset_all();
@@ -1088,6 +1156,7 @@ static void history(void)
 	rounds = 1 + rnd(6);
 	for (round = 0; round < rounds; round++) {
 		steps = 0;
+		all = false;
 		crash_at = rnd(8) ? 1 + rnd(rnd(4) ? 3000 : 100) : 0;
 		has_failed = false;
 		io_fails = rnd(6) ? 0 : 1 + rnd(rnd(2) ? 2000 : 60);
@@ -1099,6 +1168,13 @@ static void history(void)
 			start(&end);
 			if (ts.jnl)
 				use(1 + rnd(rnd(3) ? 600 : 30));
+			if (ts.jnl && rnd(3) == 0 && place_all()) {
+				/* A crash that loses nothing */
+				while (nr_ops)
+					op_apply(0);
+				all = true;
+				longjmp(crashed, 1);
+			}
 			err = t64_jnl_stop(&sb, true);
 			CHECK(!err || (err == -EIO && has_failed));
 			was_clean = !err && !has_failed;
@@ -1120,6 +1196,10 @@ static void history(void)
 		if (rnd(3) == 0) {
 			/* Again the same, without writing */
 			unmount();
+			look(&end);
+		}
+		for (i = was_clean || !end.lsn ? 0 : all ? 8 : rnd(2); i; i--) {
+			damage(&end, all);
 			look(&end);
 		}
 	}
@@ -1179,5 +1259,13 @@ int main(int argc, char **argv)
 	    count.nested, count.aborted, count.alone, count.freed,
 	    count.records, count.rounds,
 	    count.longest, count.errors, count.memory);
+	printf("%ld times the log was damaged: %ld times not usable, %ld times pages went back that were all there, %ld of these were seen, and %ld of %ld with a torn page\n",
+	    count.damaged, count.unusable, count.back, count.told,
+	    count.torn_told, count.torn);
+	/* Some damage looks like a crash. But the page before the newest one
+	 * can also be the one where the log ends, without its last record. */
+	CHECK(count.back < 20 || count.told * 10 >= count.back);
+	/* With few pinned pages, few of these records are still needed */
+	CHECK(MAX_PINNED < 100 || count.torn < 20 || count.torn_told);
 	return 0;
 }
