@@ -511,11 +511,9 @@ static int t64_zero_range(struct inode *inode, loff_t pos, loff_t end,
 	if (err || first >= last)
 		return err;
 
-	/* A folio that reaches out of the range stays, see
-	 * advfs_zero_file_range() */
-	err = filemap_write_and_wait_range(mapping, first, first);
-	if (!err)
-		err = filemap_write_and_wait_range(mapping, last - 1, last - 1);
+	/* New blocks behind the end of the file on disk have what another file
+	 * has left there until writeback, see advfs_zero_file_range() */
+	err = filemap_write_and_wait_range(mapping, first, last - 1);
 	if (err)
 		return err;
 	truncate_pagecache_range(inode, first, last - 1);
