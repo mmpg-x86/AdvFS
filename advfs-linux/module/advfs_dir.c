@@ -502,6 +502,40 @@ static void tag_set_free_head(advfs_tdir_pg_t *tdir, uint32_t page,
 	tdir->tpPgHdr.nextFreeMap = slot;
 }
 
+/* This slot has had all its sequence numbers. With another one, an old name or
+ * handle could mean the new file. So it counts as allocated from now on. */
+static void tag_retire(advfs_tdir_pg_t *tdir, uint32_t slot)
+{
+	tdir->tMapA[slot].u.free_slot.nextFreeMap = 0;
+	tdir->tpPgHdr.numDeadTMaps++;
+}
+
+/* The first free slot of a page, 0 if there is none. Older modules have left
+ * dead ones in the list, these go. */
+static uint32_t tag_first_free(struct advfs_sb_info *sbi,
+    struct advfs_ftx_handle *handle, advfs_tdir_pg_t *tdir, uint32_t page,
+    struct buffer_head *bh)
+{
+	uint32_t slot, next;
+
+	for (;;) {
+		slot = page ? tdir->tpPgHdr.nextFreeMap :
+		    tdir->tMapA[0].u.anchor.freeListHead;
+		/* The caller looks at the others */
+		if (!slot || slot >= ADVFS_TD_TAGS_PG ||
+		    tdir->tMapA[slot].u.free_slot.seqNo != ADVFS_TD_DEAD_SLOT)
+			return slot;
+		next = tdir->tMapA[slot].u.free_slot.nextFreeMap;
+		if (next >= ADVFS_TD_TAGS_PG)
+			return slot;
+		tag_retire(tdir, slot);
+		tag_set_free_head(tdir, page, next);
+		tdir->tpPgHdr.numAllocTMaps++;
+		advfs_meta_account(handle, &sbi->tagdir, page, false);
+		advfs_ftx_mark_dirty(handle, bh);
+	}
+}
+
 /* Log the slot of a tag as it is now in tdir, the pinned copy of its page */
 static int tag_log(struct advfs_sb_info *sbi, struct advfs_ftx_handle *handle,
     const advfs_tdir_pg_t *tdir, uint32_t num, const advfs_tag_record_t *old)
@@ -542,8 +576,7 @@ int advfs_tag_alloc(struct super_block *sb,
 			err = PTR_ERR(tdir);
 			goto fail;
 		}
-		slot = page ? tdir->tpPgHdr.nextFreeMap :
-		    tdir->tMapA[0].u.anchor.freeListHead;
+		slot = tag_first_free(sbi, &handle, tdir, page, bh);
 		if (slot)
 			break;
 		/* This transaction has taken the last one */
@@ -556,6 +589,7 @@ int advfs_tag_alloc(struct super_block *sb,
 	tr = &tdir->tMapA[slot];
 	old = *tr;
 	if ((old.u.inuse.seqNo & ADVFS_TD_IN_USE) ||
+	    old.u.free_slot.seqNo >= ADVFS_TD_DEAD_SLOT ||
 	    old.u.free_slot.nextFreeMap >= ADVFS_TD_TAGS_PG)
 		goto fail;
 
@@ -626,12 +660,16 @@ int advfs_tag_free(struct super_block *sb,
 
 	/* Clear IN_USE, reinsert into free list */
 	tr->u.free_slot.seqNo = old.u.inuse.seqNo & ~ADVFS_TD_IN_USE;
-	tr->u.free_slot.nextFreeMap = page ? tdir->tpPgHdr.nextFreeMap :
-	    tdir->tMapA[0].u.anchor.freeListHead;
-	tag_set_free_head(tdir, page, slot);
-	if (tdir->tpPgHdr.numAllocTMaps > 0)
-		tdir->tpPgHdr.numAllocTMaps--;
-	advfs_meta_account(&handle, &sbi->tagdir, page, true);
+	if (tr->u.free_slot.seqNo == ADVFS_TD_DEAD_SLOT) {
+		tag_retire(tdir, slot);
+	} else {
+		tr->u.free_slot.nextFreeMap = page ? tdir->tpPgHdr.nextFreeMap :
+		    tdir->tMapA[0].u.anchor.freeListHead;
+		tag_set_free_head(tdir, page, slot);
+		if (tdir->tpPgHdr.numAllocTMaps > 0)
+			tdir->tpPgHdr.numAllocTMaps--;
+		advfs_meta_account(&handle, &sbi->tagdir, page, true);
+	}
 
 	advfs_ftx_mark_dirty(&handle, bh);
 
