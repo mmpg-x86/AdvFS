@@ -310,6 +310,9 @@ another file`.  It is also given if:
 - the map of another file that no tag leads to gets to mcells with the tag `<m>`
   too.  One of the two references is wrong then, and nothing tells which.
 - the map has pages behind the size in the first mcell.
+- the mcells agree on the tag, but the map leads to blocks that are marked free,
+  or that another file has.  A page number in the map can be wrong then, and the
+  pages behind it would be at a wrong place.
 
 This also holds for a file whose first mcell has the tag of another file that is
 in use, and that would get a new tag otherwise.  Nothing is written, and the
@@ -323,6 +326,11 @@ exit status is 4.  `-S` copies the files out.
 - it cannot give back a file that nothing leads to, for example because nobody
   can tell which of two lost files has some mcells,
 - some of the mcells of a file can be of another file, as above,
+- a file got the tag of its later mcells back, and it turns out that another
+  file has some of its blocks.  The message is `tag <n>: some of the blocks
+  <b>-<c> at page <p> have another owner, and one of the two files got its tag
+  back`.  One of the two maps is wrong, and a copy of the blocks would hide
+  that.
 - a file got a tag again, and an error is left that is not about
   [a file without its start](#a-file-without-its-start).  The message is
   `A file got a tag again, but not everything can be repaired.  So all of this
