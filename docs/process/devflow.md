@@ -242,6 +242,30 @@ too; the author's own reports do not count then. Codex uses effort `high`, and
 By default sashiko runs a single-stage review (`--cheap`); `SASHIKO_CHEAP=0`
 runs the full multi-stage one.
 
+## Where the reviewer works
+
+The reviewer works in a repository of its own,
+`$TMPDIR/sashiko-copy.XXXXXX`: the commit with its history and `origin/main`,
+with no remote, no shared objects and no linked worktree. It is deleted after
+the review, also when the review is stopped. So the reviewer can't reach the
+worktree or the real `.git` by accident, and of the code it sees only what is
+committed.
+
+Codex also gets `--ignore-rules` and `approval_policy="never"` from
+`scripts/reviewer/codex`, which comes first in `PATH` for that call only. So a
+command outside the read-only sandbox is refused, whatever
+`~/.codex/config.toml` and `~/.codex/rules` say; those files are not changed.
+Without this, a rule that allows `bash` approved any command outside the
+sandbox, and on 2027-01-01 the cleanup of a reviewer's test program deleted a
+worktree. Since Codex can write nowhere, it can't compile test programs in a
+review.
+
+What is checked and what blocks is the same as without the copy.
+
+`tests/scripts/test-sashiko-review.sh` tests it. With `--codex` it also asks the
+real Codex to write and delete outside its copy, which needs the network and a
+Codex sign-in.
+
 ## Setup (once per clone)
 
 ```sh
@@ -273,6 +297,8 @@ scripts/sashiko-review.sh --waive "$root" bsd   "initial import of existing code
    `_localreviews/sashiko/`, which is gitignored. Reviews are keyed by
    `git patch-id`, so a rebase that does not change a commit's diff keeps its
    review; `SASHIKO_FORCE=1` reviews again. No reviews start during a rebase.
+   The reviewer works in [a copy](#where-the-reviewer-works), not in the
+   checkout.
 2. **pre-push hook** runs `scripts/sashiko-review.sh --check` on every commit
    being pushed and refuses the push if a required review is missing,
    unreadable, or has an introduced Critical/High finding.

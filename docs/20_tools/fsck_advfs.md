@@ -108,6 +108,56 @@ the tag directory is missing:
 `the tag directory has <n> tags, but there are <m> files with higher ones`.
 Nothing is repaired and the exit status is 4.  Save the files with `-S`.
 
+### A wrong place or length of the storage bitmap
+
+The place and the length of the storage bitmap follow from the size of the
+volume.  On volume 1 `mkfs_advfs` puts it at 40 percent of the volume, rounded
+up to 16 blocks, but not before block 432.  On all other volumes the kernel
+module puts it at block 33.  It has one page for each 65472 blocks.
+
+If the record of the bitmap says something else, the message is:
+
+```
+volume <v>: the storage bitmap has <n> pages and starts at block <b>, but on a volume of this size it has <m> and starts at block <c>
+```
+
+Nothing is written, not even the journal is replayed, and there is no repair.
+The exit status is 4, with `-n`, `-p` and `-y`.  A file can have a copy of a
+bitmap in its data, so what is at the place proves nothing.  A repair could
+overwrite the blocks of a file.
+
+If the sizes that a volume stores differ, a bitmap that fits any of them is
+accepted.  On volume 1, `fsck_advfs` then takes the size that the record of the
+bitmap fits, if all of this is true:
+
+- a place that is not damaged has this size,
+- no file has a block behind it,
+- there is no bitmap at the place for the size that it would take otherwise.
+
+On volume 1 a bitmap can also be at the place of a smaller size.  An older
+`fsck_advfs` could write a larger size to all places.  This is accepted if the
+length fits the size, the blocks there hold a bitmap, there is none at the
+place for the size, and no file has these blocks.
+
+In both cases `fsck_advfs` reads the page at the place for the other size, to
+see if there is a bitmap.  It is none if that page has a few blocks of the
+metadata files as free.  It is also none if the page is far from the blocks that
+all files of the volume have, and the bitmap that the record leads to is not.
+Far means that they differ in at least an eighth of the blocks of one page of a
+bitmap.  Not far means less than an eighth of that difference.  Only the first
+page of a bitmap is compared.  So old data behind the end of a smaller volume is
+not taken for a bitmap only because these few blocks are in use in it.
+
+The contents of a page can only speak against a place.  A page that agrees with
+the files proves nothing, as it can be a copy.  With a copy of the bitmap at
+that place, the exit status is still 4.
+
+Save the files [with `-S`](#copying-files-out), which does not need the bitmap.
+It replays the journal in memory, but not its changes to the bitmaps, as the
+blocks there can be those of a file.
+Do not mount such a volume read-write: the kernel would use the wrong blocks as
+the bitmap.
+
 ### A damaged tag and a missing domain root
 
 | Message | What the repair does |
@@ -346,8 +396,9 @@ all rights of the group and of others.  Check the owner and the mode of the
 file afterwards, and set them with `chown` and `chmod` if they are wrong.
 
 Nothing is left to keep of a file without a name if it was deleted, if it has
-no blocks and no attributes, or if others use all its blocks.  Its mcells are
-leaks.
+no blocks and no attributes, or if others use all its blocks.  Another file does
+not count for that if some of its blocks have several owners: its map can be
+wrong.  The mcells of a file of which nothing is left are leaks.
 If its tag is still in use, that is an error which needs `-y`:
 `tag <n> leads to no file, and nothing is left of the one that it had`.  A file
 with a damaged extent map is kept, unless it was deleted.
@@ -705,6 +756,10 @@ again, when leaks may have been freed.  If there is still not enough space in
 the last round, `-y` writes nothing, not even the replayed journal, and exits
 with 4: `Save the files with -S.`
 
+While a file with a damaged map or header is kept, a copy never goes to a block
+that an mcell still names, even if the storage bitmap has it as free.  Without
+other free blocks this is the same as a full volume.
+
 With `-p`, files without a name get the name `#<tag>` in `lost+found`, and
 `lost+found` becomes the directory in their attributes.  If the name is taken,
 it is `#<tag>.<n>`.
@@ -717,6 +772,11 @@ mode, times, extended attributes and ACLs.  Only these are freed:
 - a symbolic link without its target,
 - a directory without any page,
 - with `-y`, an empty file whose type was wrong.
+
+A symbolic link whose map is damaged only looks as if it had no target, and a
+directory can have no pages because of its damaged map.  These get a name in
+`lost+found` too, and `-p` then exits with 4.  `-y` then frees such a link, with
+`symlink <n> has lost its target`.
 
 A file whose mode has no valid type is an error that needs `-y`.  `-p` then
 writes no repair, and does not remove the file even if it has no name.  `-y`
@@ -809,10 +869,11 @@ repairing the sizes of the volumes.`  If a file needs it, as above, `-y` makes
 all other repairs, says `What the volumes say about their sizes was not
 repaired: with the larger one, the next run would free a file.` and exits with
 4.  A further `-y` changes nothing.  The storage bitmap of such a volume is not
-repaired either if it ends behind the smaller size and does not seem to be where
-the volume says: the page there does not have the files of the volume itself as
-in use.  A repair would make a wrong place look right.  The next run would then
-rule out the smaller size, and free the file.  No blocks are allocated on this
+repaired either if it is at its right place but has been erased, and ends
+behind the smaller size: the page there does not have the files of the volume
+itself as in use.  The place can be the one of a wrong size, and a repair would
+make that size look right.  The next run would then rule out the smaller size,
+and free the file.  No blocks are allocated on this
 volume either, so files that share blocks keep doing so.  The message then has a
 second line, `The storage bitmap was not repaired either: it does not seem to be
 where the volume says.`  A volume whose copy of the domain root was
@@ -901,10 +962,34 @@ Two more cases are treated in the same way:
 - The map leads to blocks that `mkfs_advfs` set aside and never gives to a
   file.  It sets more space aside on volume 1 than it uses: around the storage
   bitmap, and behind the tag directory and the root directory.  Unused blocks
-  there are not reported as leaks.
+  there are not reported as leaks, except the first of those behind the root
+  directory (see below).
 - A directory has a hole, or its map ends before its size.  A directory never
   has a hole, so the blocks with the missing names can be those without an
   owner.
+
+The Linux module never moves the root directory.  So if the first of the blocks
+set aside for it is marked as used and nothing uses it, the root directory
+always counts as at a wrong place, whatever its first page says.  A page that
+the directory had before looks as good as the right one.  The block is reported
+as `[LEAK]` and counts as a block without an owner.  `-p` repairs nothing and
+exits with 4, and so does `-n`.  `-y` names directory 2, with `directory 2 lacks
+pages: they can be in blocks that nothing uses`, and frees the block.
+
+This is also so on a volume that an older `-y` has repaired and where the block
+was left as used.  There one run of `-y` is needed.  After that `-p` has nothing
+to do.
+
+One exception: after a repair the root directory can have its page elsewhere
+for good, and the module can then give this block to a file.  If another file
+has the block when `fsck_advfs` starts, this rule does not count in that
+run.  So after an ordinary crash, `-p` can free the block of a file that was
+deleted while it was open.
+
+Other blocks set aside that are marked as used and that nothing uses count as
+blocks without an owner here if others of them are marked free, although they
+are not reported as leaks.  Then the bitmap was made new, and files could get
+them.
 
 So in all three cases `-p` repairs nothing if the domain also has blocks
 without an owner, and exits with 4.  As with other repairs that need `-y`, it
@@ -967,6 +1052,9 @@ Limits:
 - After `-y`, a file that leads into the space set aside still does.  If a
   later crash leaves blocks without an owner, `-p` refuses again, and `-y` is
   needed.  Copy the file to a new one, or delete it.
+- After a new bitmap, one or two files can rightly have all of the space set
+  aside.  Their maps look wrong then, and `-p` refuses if there is also a
+  leak.  This is rare.
 
 ## When the volume is written
 
@@ -1042,6 +1130,8 @@ records of the journal cannot be cleared`, and the exit status is 8.
 Nothing is written, not even the replayed journal, if:
 
 - the domain cannot be checked,
+- the storage bitmap has
+  [a wrong place or length](#a-wrong-place-or-length-of-the-storage-bitmap),
 - a read failed at any time since the volume was opened, even once,
 - a loop device has taken the image since it was opened,
 - the repairs do not come to an end,
@@ -1180,6 +1270,11 @@ If the check finds errors, `-S` prints their number and exits with 4:
 `fsck_advfs finds <n> errors in the volume.  Files that have no message here
 can have wrong contents too.`  This is for volumes that are not of Tru64 UNIX.
 For those see [Volumes of Tru64 UNIX](#volumes-of-tru64-unix).
+
+On a volume whose storage bitmap has
+[a wrong place or length](#a-wrong-place-or-length-of-the-storage-bitmap),
+`-S` reads the wrong blocks as the bitmap.  Messages about the bitmap and about
+blocks without an owner can come from this.
 
 - A journal that needs replay is replayed in memory.
 - If the tag of the root directory is damaged, the root directory is looked
@@ -1510,7 +1605,7 @@ Frags and quotas (each line begins with `Fileset "<name>":`):
 | `the list of groups with free frags of <k> KB goes to page <p>, which ...`, `... ends at page <p>, but the fileset says <q>.`, `there are <n> free groups of frags, but the fileset says <m>.` | A list of groups is wrong. |
 | `<n> frags of the group at page <p> are not free, but no file has them.`, `the group of frags at page <p> has free ones, but is in no list.` | Leak. |
 | `the quota file of the users, tag <n>, does not exist.` (or `groups`) | A quota file is lost. |
-| `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right. |
+| `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right.  A deleted file that still had a user at the crash is counted, as the mount that frees it takes it off the quotas.  A deleted file whose last user was gone is not counted, and the index of a directory never is.  If it is not known what a counted one has, for example a directory with an index, the entries of its owners are not reported. |
 
 ### Writing the log: -p and -y
 
@@ -1619,7 +1714,10 @@ These leaks are repaired:
 
 - free mcells and free tags that are in no list,
 - mcells that are in use but that no file has,
-- quota files: the numbers of files and blocks are set.  Limits are not changed,
+- quota files: the numbers of files and blocks are set.  Limits are not changed.
+  A deleted file is taken off them only if its deletion is finished.  One that
+  stays on the list stays counted.  If it is not known what it has, only
+  the files whose deletion is finished are taken off the entries of its owners,
 - deleted files, and ends cut off files, that still have blocks: the deletion is
   finished, as Tru64 does when it mounts the domain.
 

@@ -48,6 +48,8 @@ int	advfs_uw_fix(struct inode *inode, struct advfs_unwritten *uw,
 	    struct mutex *map_lock, advfs_uw_begin_t begin);
 void	advfs_uw_no_place(struct inode *inode, struct advfs_unwritten *uw,
 	    loff_t pos);
+int	advfs_uw_remove_folio(struct address_space *mapping,
+	    struct folio *folio, struct advfs_unwritten *uw);
 bool	advfs_uw_wants(struct advfs_unwritten *uw,
 	    const struct iomap_ioend *ioend);
 void	advfs_uw_end_bio(struct bio *bio, struct advfs_unwritten *uw);
