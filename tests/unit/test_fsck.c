@@ -949,11 +949,34 @@ test_dir_gap(void)
 	}
 }
 
+/* The map of a file has a wrong number of extents */
+static int
+break_map(advfs_dom_t *dom, uint32_t tag)
+{
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	int rc;
+
+	rc = advfs_tag_read(dom, tag, &rec);
+	rc |= advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, rec.u.inuse.bfMCId.page,
+	    &pg);
+	xr = advfs_rec_find(&pg.bsMCA[rec.u.inuse.bfMCId.cell],
+	    ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (rc != ADVFS_E_OK || xr == NULL)
+		return ADVFS_E_CORRUPT;
+	xr->firstXtnt.xCnt = ADVFS_W16(99);
+	return advfs_rsv_write(dom, 1, ADVFS_RSV_BMT,
+	    rec.u.inuse.bfMCId.page, &pg);
+}
+
 /*
  * The same for the first page of the root directory.  Its block is one of those
  * that mkfs set aside, and the others of them never look like a leak.
  *	0  a hole  1  another place, which is free  2  one of the others
  *	3  a page without an owner that was of another directory
+ *	4  such a page that was of the root directory  5  like 3, but the first
+ *	round does not know all blocks that are used
  * After -y said that all is well, -p has nothing to do.
  */
 static void
@@ -966,6 +989,8 @@ test_root_gap(void)
 		"nothing uses can be from it",
 		"for its page 0, are marked free",
 		"for its page 0, are set aside by mkfs",
+		"directory 2 lacks pages: they can be in blocks",
+		"directory 2 lacks pages: they can be in blocks",
 		"directory 2 lacks pages: they can be in blocks" };
 	advfs_tag_record_t rec;
 	advfs_extent_rec_t *xr;
@@ -974,7 +999,7 @@ test_root_gap(void)
 	uint32_t k;
 	int rc;
 
-	for (k = 0; k < 4; k++) {
+	for (k = 0; k < 6; k++) {
 		printf("== the root directory has lost its page, %u\n", k);
 		CHECK(sh("cp clean.img f.img") == 0);
 		CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
@@ -994,10 +1019,12 @@ test_root_gap(void)
 		    ADVFS_W32(BLK + 50U);
 		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT,
 		    rec.u.inuse.bfMCId.page, &pg);
-		if (k == 3) {
-			rc |= make_dir(&dom, 50, 21);
+		if (k >= 3U) {
+			rc |= make_dir(&dom, 50, k == 4U ? ADVFS_TAG_ROOT : 21);
 			rc |= advfs_sbm_modify(&dom, 1, BLK + 50U, 1, true);
 		}
+		if (k == 5U)
+			rc |= break_map(&dom, 20);
 		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
 		advfs_dom_close(&dom);
 		CHECK(sh("cp f.img g.img") == 0);
@@ -1008,6 +1035,59 @@ test_root_gap(void)
 		CHECK(fsck("-p g.img") == 0);
 		CHECK(fsck("--strict g.img") == 0);
 	}
+}
+
+/* The first entry in the map of a file */
+static int
+map_first(advfs_dom_t *dom, uint32_t tag, uint32_t blk)
+{
+	advfs_tag_record_t rec;
+	advfs_extent_rec_t *xr;
+	advfs_bmt_page_t pg;
+	int rc;
+
+	rc = advfs_tag_read(dom, tag, &rec);
+	rc |= advfs_rsv_read(dom, 1, ADVFS_RSV_BMT, rec.u.inuse.bfMCId.page,
+	    &pg);
+	xr = advfs_rec_find(&pg.bsMCA[rec.u.inuse.bfMCId.cell],
+	    ADVFS_BSR_XTNTS, sizeof(*xr), NULL);
+	if (rc != ADVFS_E_OK || xr == NULL)
+		return ADVFS_E_CORRUPT;
+	xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(blk);
+	return advfs_rsv_write(dom, 1, ADVFS_RSV_BMT,
+	    rec.u.inuse.bfMCId.page, &pg);
+}
+
+/*
+ * An older -y has given the root directory a new page, and a file got the block
+ * of the first one.  It was open and without a name when the machine stopped.
+ * -p has to free it, or the domain would not be mounted after each such crash.
+ */
+static void
+root_reused(void)
+{
+	uint8_t page[ADVFS_PGSZ];
+	advfs_dom_t dom;
+	int rc;
+
+	printf("== the first block of the root directory is of a deleted file\n");
+	CHECK(sh("cp clean.img f.img") == 0);
+	CHECK(open_dom(&dom, "f.img") == ADVFS_E_OK);
+	nlink = 0;
+	rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
+	nlink = 1;
+	rc |= advfs_dom_read(&dom, 1, ROOT, page);
+	rc |= advfs_dom_write(&dom, 1, BLK + 50U, page);
+	rc |= map_first(&dom, ADVFS_TAG_ROOT, BLK + 50U);
+	rc |= map_first(&dom, 20, ROOT);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 50U, 1, true);
+	rc |= advfs_sbm_modify(&dom, 1, BLK + 20U, 1, false);
+	CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+	advfs_dom_close(&dom);
+	CHECK(fsck("-p f.img") == 1);
+	CHECK(strstr(out, "lacks pages") == NULL);
+	CHECK(fsck("-p f.img") == 0);
+	CHECK(fsck("--strict f.img") == 0);
 }
 
 /*
@@ -6970,6 +7050,7 @@ main(void)
 	test_wrong_place();
 	test_dir_gap();
 	test_root_gap();
+	root_reused();
 	size_second();
 	doubtful_size();
 	test_cell_of_other();

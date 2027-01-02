@@ -187,7 +187,9 @@ struct ck {
 	bool		 hold;		/* only report */
 	bool		 each;		/* print all messages of a kind */
 	bool		 dir_gaps;	/* a directory lacks pages */
-	bool		 root_dot;	/* the root directory had no right "." */
+	bool		 root_reused;	/* another file has, or had in an
+					 * earlier round, the block where the
+					 * root directory began */
 	bool		 no_leaks;	/* the first round found none */
 	bool		 doubt;		/* a file can have blocks that are not
 					 * its own, see check_missed() */
@@ -713,6 +715,17 @@ claim_blocks(struct ck *ck, uint32_t vd, uint32_t blk, uint32_t cnt)
 		}
 	}
 	return dup;
+}
+
+/* Note if a file that is not the root directory has its first block */
+static void
+root_reused(struct ck *ck, const advfs_run_t *r)
+{
+	const struct volst *v = vol_st(ck, r->vd);
+
+	if (r->vd == 1U && v != NULL && v->pad >= 16U && r->blk <= v->pad -
+	    16U && v->pad - 16U - r->blk < r->cnt)
+		ck->root_reused = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -4885,9 +4898,12 @@ check_file(struct ck *ck, uint32_t num)
 	t->npages = f.map.npages;
 	t->odd = f.map.odd;
 	for (i = 0; i < f.map.nrun; i++) {
-		if (f.map.run[i].blk != ADVFS_XTNT_TERM)
-			(void)claim_blocks(ck, f.map.run[i].vd,
-			    f.map.run[i].blk, f.map.run[i].cnt);
+		if (f.map.run[i].blk == ADVFS_XTNT_TERM)
+			continue;
+		(void)claim_blocks(ck, f.map.run[i].vd, f.map.run[i].blk,
+		    f.map.run[i].cnt);
+		if (num != ADVFS_TAG_ROOT)
+			root_reused(ck, &f.map.run[i]);
 	}
 	advfs_file_close(&f);
 	return;
@@ -6628,8 +6644,6 @@ check_tree(struct ck *ck)
 		if (t->state != T_DIR || t->npages == 0 || t->broken ||
 		    t->stays)
 			continue;
-		if (num == ADVFS_TAG_ROOT)
-			ck->root_dot = t->dot != num;
 		if (t->dot == 0) {
 			if (prob(ck, SAFE, "directory %u has no \".\"", num))
 				done(ck, dir_add(ck, num, ".", num),
@@ -7040,10 +7054,12 @@ wrong_and_leaks(struct ck *ck)
 	struct volst *s;
 	uint32_t i, b;
 
-	/* If the first page of the root directory is not one of its own, and
-	 * nothing uses the block where it began, the names can be there */
+	/* If nothing uses the block where the root directory began, it is at
+	 * another place now, and the names can be there.  A page that it had
+	 * before looks as good as the right one.  But after a repair it can be
+	 * elsewhere for good, and then the block was given to a file. */
 	s = vol_st(ck, 1);
-	if (ck->root_dot && s != NULL && s->sbm != NULL && s->pad >= 16U &&
+	if (!ck->root_reused && s != NULL && s->sbm != NULL && s->pad >= 16U &&
 	    s->pad - 16U < s->pgs && blk_leaked(s, s->pad - 16U))
 		wrong = ck->tag[ADVFS_TAG_ROOT].gap = true;
 	for (i = 0; i < ck->dom->nvol; i++) {
@@ -8066,7 +8082,7 @@ round_init(struct ck *ck)
 	ck->crowded = ck->maybe_behind = ck->doubt = ck->mixed = false;
 	ck->own = OWN_NOT_YET;
 	memset(ck->stake, 0xff, sizeof(ck->stake));
-	ck->sbm_kept = ck->dir_gaps = ck->root_dot = false;
+	ck->sbm_kept = ck->dir_gaps = false;
 	memset(ck->end, 0, sizeof(ck->end));
 	ck->named = N_UNKNOWN;
 	ck->lost_found = ck->nbehind = 0;
