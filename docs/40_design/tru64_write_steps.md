@@ -561,6 +561,40 @@ for one with blocks that still have to be cleared. `FIBMAP` works too. On a
 domain of several volumes it gives 0, as it cannot say which volume a block is
 on.
 
+## File handles
+
+NFS export and `open_by_handle_at()` work on the Tru64 layout. A handle names
+the fileset and the file, each by its tag and sequence number. It can name the
+parent directory too.
+
+| Type | Length | What it names |
+|---|---|---|
+| `0xa1` | 4 words of 4 bytes | Fileset and file |
+| `0xa2` | 6 words | Fileset, file and parent directory |
+
+All filesets of a domain have the same tags. As the handle names the fileset, it
+is never taken for a file of another one.
+
+A client can send any handle. One of a file that is gone gets `ESTALE`, and no
+damage is reported. While the file is just being made, the answer is `ENOMEM`,
+and `nfsd` lets the client try again.
+
+The filesets of a domain share one super block and one block device. So each
+exported fileset needs its own `fsid=` in `/etc/exports`, for example:
+
+```
+/srv/users     *(rw,fsid=1,subtree_check)
+/srv/projects  *(rw,fsid=2,subtree_check)
+```
+
+A client that makes up handles can also reach the other filesets of the domain,
+as they are one super block for `nfsd`. The option `subtree_check` prevents
+that. Without it, export a fileset only to clients that may see all of them.
+
+This was tested with `open_by_handle_at()` and with the xfstests generic/426,
+467, 477, 756 and 777. There has been no test with a real NFS server and client
+yet.
+
 ## Lock order
 
 From the outside in:

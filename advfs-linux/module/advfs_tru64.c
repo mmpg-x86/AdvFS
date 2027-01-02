@@ -36,6 +36,7 @@
  */
 
 #include "advfs_tru64.h"
+#include <linux/exportfs.h>
 #include <linux/filelock.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
@@ -1128,53 +1129,68 @@ out:
 	return err;
 }
 
-struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
-    unsigned int flags)
+/* -ENOENT: there is no such name */
+static int t64_find_name(struct inode *dir, const char *name, u32 len,
+    struct t64_tag *tag)
 {
-	struct inode *inode = NULL;
-	struct t64_tag tag;
 	u64 page, pages;
 	void *buf;
-	int err = 0;
+	int err;
 
 	if (t64_is_shutdown(dir->i_sb))
-		return ERR_PTR(-EIO);
-	if (dentry->d_name.len > NAME_MAX)
-		return ERR_PTR(-ENAMETOOLONG);
+		return -EIO;
 	buf = kvmalloc(ADVFS_PGSZ, GFP_KERNEL);
 	if (!buf)
-		return ERR_PTR(-ENOMEM);
+		return -ENOMEM;
 	pages = DIV_ROUND_UP_ULL(i_size_read(dir), ADVFS_PGSZ);
-	for (page = 0; page < pages && !inode; page++) {
+	for (page = 0; page < pages; page++) {
 		const struct t64_dirent *de;
 		u32 off = 0;
 
 		err = fatal_signal_pending(current) ? -EINTR :
 		    t64_dir_page(dir, page, buf);
 		if (err)
-			break;
-		while ((de = t64_next_dirent(dir, buf, &off, &tag))) {
-			if (le16_to_cpu(de->namelen) == dentry->d_name.len &&
-			    !memcmp(de->name, dentry->d_name.name,
-			    dentry->d_name.len)) {
-				inode = t64_iget(dir->i_sb, T64_I(dir)->set,
-				    le32_to_cpu(tag.num),
-				    le32_to_cpu(tag.seq));
-				break;
-			}
+			goto out;
+		while ((de = t64_next_dirent(dir, buf, &off, tag))) {
+			if (le16_to_cpu(de->namelen) == len &&
+			    !memcmp(de->name, name, len))
+				goto out;
 			off += le16_to_cpu(de->size);
 		}
 		cond_resched();
 	}
+	err = -ENOENT;
+out:
 	kvfree(buf);
+	return err;
+}
+
+/* The file with this name, or NULL */
+static struct inode *t64_named(struct inode *dir, const char *name, u32 len)
+{
+	struct inode *inode;
+	struct t64_tag tag;
+	int err = t64_find_name(dir, name, len, &tag);
+
 	if (err)
-		return ERR_PTR(err);
+		return err == -ENOENT ? NULL : ERR_PTR(err);
+	inode = t64_iget(dir->i_sb, T64_I(dir)->set, le32_to_cpu(tag.num),
+	    le32_to_cpu(tag.seq));
 	if (IS_ERR(inode) && PTR_ERR(inode) == -ENOENT) {
-		advfs_corrupt(dir->i_sb, "directory %lu: %pd does not exist\n",
-		    (unsigned long)dir->i_ino, dentry);
+		advfs_corrupt(dir->i_sb, "directory %lu: %*pE does not exist\n",
+		    (unsigned long)dir->i_ino, (int)len, name);
 		return ERR_PTR(-EUCLEAN);
 	}
-	return d_splice_alias(inode, dentry);
+	return inode;
+}
+
+struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
+    unsigned int flags)
+{
+	if (dentry->d_name.len > NAME_MAX)
+		return ERR_PTR(-ENAMETOOLONG);
+	return d_splice_alias(t64_named(dir, dentry->d_name.name,
+	    dentry->d_name.len), dentry);
 }
 
 static const struct file_operations t64_dir_fops = {
@@ -1363,22 +1379,31 @@ out:
 	return err;
 }
 
-struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
-    u32 tag, u32 seq)
+static int t64_set_lookup(struct super_block *sb, struct t64_set *set,
+    u32 tag, u32 *seq, u32 *vd, u32 *mcid)
 {
-	struct t64_key key = { .set = set, .tag = tag };
-	struct inode *inode;
 	unsigned int nofs;
-	u32 vd, mcid;
 	int err;
 
 	/* What it needs memory for may not wait for a transaction */
 	nofs = memalloc_nofs_save();
 	down_read(&T64_SB(sb)->tags_sem);
-	err = t64_tag_lookup(sb, &set->tagdir, set->tag_pages, tag, &seq, &vd,
-	    &mcid);
+	err = t64_tag_lookup(sb, &set->tagdir, set->tag_pages, tag, seq, vd,
+	    mcid);
 	up_read(&T64_SB(sb)->tags_sem);
 	memalloc_nofs_restore(nofs);
+	return err;
+}
+
+struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
+    u32 tag, u32 seq)
+{
+	struct t64_key key = { .set = set, .tag = tag };
+	struct inode *inode;
+	u32 vd, mcid;
+	int err;
+
+	err = t64_set_lookup(sb, set, tag, &seq, &vd, &mcid);
 	if (err == -EUCLEAN)
 		advfs_corrupt(sb, "file %u of %s is damaged\n", tag, set->name);
 	if (err)
@@ -1410,6 +1435,159 @@ int t64_hash_new(struct inode *inode, u32 tag, u32 seq)
 	inode->i_generation = seq;
 	return insert_inode_locked4(inode, tag, t64_iget_test, &key);
 }
+
+/* ------------------------------------------------------------------ */
+/* File handles, for NFS and open_by_handle_at()                      */
+/* ------------------------------------------------------------------ */
+
+/* A domain has several filesets with the same tags, so a handle names both */
+#define T64_FH		0xa1		/* fileset and file, a tag for each */
+#define T64_FH_PARENT	0xa2		/* and the directory */
+#define T64_FH_LEN	4		/* in units of 4 bytes */
+#define T64_FH_PARENT_LEN 6
+
+static int t64_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
+    struct inode *parent)
+{
+	const int len = parent ? T64_FH_PARENT_LEN : T64_FH_LEN;
+	const struct t64_set *set = T64_I(inode)->set;
+	bool fits = *max_len >= len;
+
+	*max_len = len;
+	if (!fits)
+		return FILEID_INVALID;
+	fh[0] = set->tag;
+	fh[1] = set->tag_seq;
+	fh[2] = inode->i_ino;
+	fh[3] = inode->i_generation;
+	if (!parent)
+		return T64_FH;
+	fh[4] = parent->i_ino;
+	fh[5] = parent->i_generation;
+	return T64_FH_PARENT;
+}
+
+/*
+ * A handle can be of any file: one that is gone, one without a name that is
+ * still open, or one that no name leads to, like the index of a directory. So
+ * nothing here is damage of the volume.
+ */
+static struct inode *t64_fh_inode(struct super_block *sb, struct t64_set *set,
+    u32 tag, u32 seq)
+{
+	struct t64_key key = { .set = set, .tag = tag };
+	struct inode *inode;
+	u32 vd, mcid;
+	int err;
+
+	if (!tag || !seq)
+		return ERR_PTR(-ESTALE);
+	inode = ilookup5(sb, tag, t64_iget_test, &key);
+	if (!inode) {
+		/* Not in the hash for a tag that has no file */
+		err = t64_set_lookup(sb, set, tag, &seq, &vd, &mcid);
+		if (err)
+			return ERR_PTR(err == -ENOMEM ? err : -ESTALE);
+		inode = iget5_locked(sb, tag, t64_iget_test, t64_iget_set,
+		    &key);
+		/* Or this file is being made right now. nfsd tells the client
+		 * to try again. */
+		if (!inode)
+			return ERR_PTR(-ENOMEM);
+		if (advfs_inode_is_new(inode)) {
+			/* It can have been deleted until now. From here on
+			 * that waits for this inode. */
+			inode->i_generation = seq;
+			err = t64_set_lookup(sb, set, tag, &seq, &vd, &mcid);
+			if (!err)
+				err = t64_fill_inode(inode, vd, mcid);
+			if (err) {
+				iget_failed(inode);
+				return ERR_PTR(err == -EUCLEAN ||
+				    err == -ENOENT ? -ESTALE : err);
+			}
+			unlock_new_inode(inode);
+		}
+	}
+	if (is_bad_inode(inode) || inode->i_generation != seq) {
+		iput(inode);
+		return ERR_PTR(-ESTALE);
+	}
+	return inode;
+}
+
+static struct dentry *t64_fh_dentry(struct super_block *sb, const __u32 *fh,
+    const __u32 *file)
+{
+	struct t64_sb *ts = T64_SB(sb);
+	u32 i;
+
+	if (t64_is_shutdown(sb))
+		return ERR_PTR(-EIO);
+	for (i = 0; i < ts->set_count; i++) {
+		struct t64_set *set = &ts->sets[i];
+
+		if (set->tag == fh[0] && set->tag_seq == fh[1] && !set->bad)
+			return d_obtain_alias(t64_fh_inode(sb, set, file[0],
+			    file[1]));
+	}
+	return ERR_PTR(-ESTALE);
+}
+
+static struct dentry *t64_fh_to_dentry(struct super_block *sb, struct fid *fid,
+    int fh_len, int fh_type)
+{
+	if (fh_len < T64_FH_LEN || (fh_type != T64_FH &&
+	    fh_type != T64_FH_PARENT))
+		return NULL;
+	return t64_fh_dentry(sb, fid->raw, fid->raw + 2);
+}
+
+static struct dentry *t64_fh_to_parent(struct super_block *sb, struct fid *fid,
+    int fh_len, int fh_type)
+{
+	if (fh_len < T64_FH_PARENT_LEN || fh_type != T64_FH_PARENT)
+		return NULL;
+	return t64_fh_dentry(sb, fid->raw, fid->raw + 4);
+}
+
+static struct dentry *t64_get_parent(struct dentry *child)
+{
+	struct inode *dir = d_inode(child);
+	struct t64_tag tag;
+	int err;
+
+	/* The root of a fileset that is not mounted */
+	if (dir->i_ino == T64_I(dir)->set->root_tag)
+		return ERR_PTR(-ESTALE);
+	err = t64_find_name(dir, "..", 2, &tag);
+	if (err)
+		return ERR_PTR(err == -ENOENT ? -ESTALE : err);
+	/* Both can have been removed since the handle was looked up */
+	return d_obtain_alias(t64_fh_inode(dir->i_sb, T64_I(dir)->set,
+	    le32_to_cpu(tag.num), le32_to_cpu(tag.seq)));
+}
+
+/* What nfsd has told a client must survive a crash */
+static int t64_commit_metadata(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	int err, ret;
+
+	if (!T64_SB(sb)->jnl)
+		return 0;
+	err = sync_inode_metadata(inode, 1);
+	ret = t64_jnl_sync(sb);
+	return err ? err : ret;
+}
+
+static const struct export_operations t64_export_ops = {
+	.encode_fh	= t64_encode_fh,
+	.fh_to_dentry	= t64_fh_to_dentry,
+	.fh_to_parent	= t64_fh_to_parent,
+	.get_parent	= t64_get_parent,
+	.commit_metadata = t64_commit_metadata,
+};
 
 static struct inode *t64_alloc_inode(struct super_block *sb)
 {
@@ -2123,6 +2301,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_fs_info = ts;
 	sb->s_op = &t64_sops;
 	sb->s_xattr = t64_xattr_handlers;
+	sb->s_export_op = &t64_export_ops;
 	mutex_init(&ts->free_lock);
 	init_rwsem(&ts->rsvd_sem);
 	init_rwsem(&ts->tags_sem);

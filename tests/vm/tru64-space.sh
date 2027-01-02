@@ -2078,6 +2078,161 @@ def few_links(name, old, opts):
         os.rename(other + '/three', few + '/three')
         umount()
 
+def handle(path):
+    """What an NFS server gives to a client: type and bytes"""
+    libc = ctypes.CDLL(None, use_errno=True)
+    buf = ctypes.create_string_buffer(struct.pack('<Ii', 128, 0) + bytes(128), 136)
+    if libc.name_to_handle_at(-100, os.fsencode(path), buf, ctypes.byref(ctypes.c_int()), 0):
+        raise OSError(ctypes.get_errno(), 'name_to_handle_at')
+    size, kind = struct.unpack_from('<Ii', buf.raw)
+    return kind, buf.raw[8:8 + size]
+
+def by_handle(h, flags=os.O_RDONLY):
+    libc = ctypes.CDLL(None, use_errno=True)
+    root = os.open(M, os.O_RDONLY)
+    try:
+        fd = libc.open_by_handle_at(root, struct.pack('<Ii', len(h[1]), h[0]) + h[1], flags)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), 'open_by_handle_at')
+        return fd
+    finally:
+        os.close(root)
+
+def handles(rnd, name, old, opts):
+    """File handles: of files that are there, that are gone, and made up"""
+    def stale(h, what):
+        try:
+            os.close(by_handle(h))
+        except OSError as e:
+            if e.errno != errno.ESTALE:
+                fail('%s, handle of %s: %s' % (name, what, e))
+        else:
+            fail('%s, handle of %s: no error' % (name, what))
+    def same(h, path, what):
+        try:
+            fd = by_handle(h)
+        except OSError as e:
+            return fail('%s, handle of %s%s: %s' % (name, path, what, e))
+        got = os.fstat(fd)
+        os.close(fd)
+        if got.st_ino != os.lstat(path).st_ino or got.st_mode != os.lstat(path).st_mode:
+            fail('%s, handle of %s%s: another file' % (name, path, what))
+    put(old)
+    if not mount(opts):
+        return
+    top = M + '/new-handles'
+    os.makedirs(top + '/a/b/c')
+    for p in '/f', '/a/f', '/a/b/f', '/a/b/c/f', '/gone', '/open':
+        with open(top + p, 'w') as f:
+            f.write(p)
+    paths = [os.path.join(d, n) for d, dirs, names in os.walk(M) for n in dirs + names]
+    all_of = {p: handle(p) for p in [M] + paths if not os.path.islink(p)}
+    for p, h in all_of.items():
+        same(h, p, '')
+    gone, still = all_of.pop(top + '/gone'), all_of.pop(top + '/open')
+    os.unlink(top + '/gone')
+    stale(gone, 'a deleted file')
+    with open(top + '/open', 'r+') as f:
+        os.unlink(top + '/open')
+        fd = by_handle(still)
+        if os.read(fd, 9) != b'/open':
+            fail(name + ', handle of an open file without a name: other contents')
+        os.close(fd)
+    stale(still, 'a file that was open without a name')
+    # New files get the tags of the old ones
+    for i in range(50):
+        open(top + '/again%d' % i, 'w').close()
+    stale(gone, 'a tag with a new file')
+    os.rename(top + '/a/b', top + '/moved')
+    all_of = {p.replace(top + '/a/b', top + '/moved'): h for p, h in all_of.items()}
+    for ro in False, True:
+        umount()
+        if not mount(opts.replace('tru64_write,', '') if ro else opts):
+            return
+        some = list(all_of.items())
+        rnd.shuffle(some)                   # the lowest directories first or last
+        for p, h in some:
+            same(h, p, ' after a mount')
+        stale(gone, 'a deleted file after a mount')
+        # Made up: all tags and sequence numbers, other filesets, and none of it is damage
+        kind, h = all_of[top]
+        fset = h[:8]
+        for tag in range(0, 300):
+            for seq in 0, 0x8001, 0x8002, 1, 0xffffffff:
+                try:
+                    os.close(by_handle((kind & 0xff, fset + struct.pack('<II', tag, seq))))
+                except OSError as e:
+                    if e.errno not in (errno.ESTALE, errno.ENXIO, errno.ELOOP):
+                        fail('%s, handle with tag %d, %x: %s' % (name, tag, seq, e))
+        for bad_one in (struct.pack('<II', 77, 0x8001) + h[8:], h[:4] + b'\1\0\0\0' + h[8:], h[:12], b''):
+            try:
+                os.close(by_handle((kind & 0xff, bad_one)))
+            except OSError as e:
+                if e.errno not in (errno.ESTALE, errno.EINVAL):
+                    fail('%s, handle %s: %s' % (name, bad_one.hex(), e))
+            else:
+                fail('%s, handle %s: no error' % (name, bad_one.hex()))
+        if 'corrupt' in run('dmesg').stdout:
+            fail('%s, handles: damage: %s' % (name, run('dmesg').stdout[-300:]))
+    umount()
+    # Handles of files that come and go at the same time
+    if not mount(opts):
+        return
+    for d in 'hand-one', 'hand-two':
+        os.mkdir(M + '/' + d)
+    kids = []
+    for d in 'hand-one', 'hand-two':
+        pid = os.fork()
+        if not pid:
+            end = time.monotonic() + 8
+            i = 0
+            while time.monotonic() < end:
+                p = M + '/%s/%d' % (d, i % 7)
+                i += 1
+                try:
+                    with open(p, 'x') as f:
+                        f.write('x')
+                except FileExistsError:
+                    os.unlink(p)
+            os._exit(0)
+        kids.append(pid)
+    # A directory goes, and then the one that it was in
+    pid = os.fork()
+    if not pid:
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            os.makedirs(M + '/hand-dir/in')
+            os.removedirs(M + '/hand-dir/in')
+        os._exit(0)
+    kids.append(pid)
+    kind, h = handle(M + '/hand-one')
+    first, seqs = struct.unpack_from('<I', h, 8)[0], set()
+    opened, end = 0, time.monotonic() + 8
+    while time.monotonic() < end:
+        for p in M + '/hand-one/3', M + '/hand-two/3', M + '/hand-dir/in':
+            try:
+                seqs.add(struct.unpack_from('<I', handle(p)[1], 12)[0])
+            except OSError:
+                pass
+        for tag in range(first, first + 20):
+            for seq in list(seqs)[-4:]:
+                try:
+                    os.close(by_handle((kind & 0xff, h[:8] + struct.pack('<II', tag, seq))))
+                    opened += 1
+                except OSError as e:
+                    # ENOMEM: the file is being made, so nobody has its handle yet
+                    if e.errno not in (errno.ESTALE, errno.ENOMEM):
+                        fail('%s, handles together: %s' % (name, e))
+                        break
+    for pid in kids:
+        if os.waitpid(pid, 0)[1]:
+            fail(name + ', handles together: a program failed')
+    if 'corrupt' in run('dmesg').stdout:
+        fail('%s, handles together: damage: %s' % (name, run('dmesg').stdout[-300:]))
+    umount()
+    judge(get(len(old)), name + ', handles')
+    print('%s, handles: %d files, %d opened while files come and go' % (name, len(all_of), opened), flush=True)
+
 def tags_stay(name, old, opts):
     """Nothing but a lookup is allowed in .tags, and it cannot be removed"""
     put(old)
@@ -3056,6 +3211,7 @@ for name in [c for c in cases if c in me] or cases:
             names_full(rnd, name, old, opts)
             remove_all(name, old, opts)
             few_links(name, old, opts)
+            handles(rnd, name, old, opts)
             tags_stay(name, old, opts)
             empty_records(name, old, opts)
             record_behind(name, old, opts)
