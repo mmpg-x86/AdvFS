@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """dbcuts.py -- lose the power under a database, and check that nothing is lost
 
-dbcuts.py <pg|mysql> <v4|v5|t64|ext4|xfs> <seconds> <seed>
+dbcuts.py <pg|mysql> <v4|v5|t64|ext4|xfs> <seconds> <seed> [direct] [unsynced]
 
 The disk is in memory (null_blk) and has a write cache that is lost with the power. In each
 round clients change tables, and write down what the database has confirmed. Then the disk
@@ -14,6 +14,13 @@ Between two disks the settings of the database change, such as how it writes its
 Runs in a VM, from tests/vm/db-cuts.sh. ext4 and XFS are there to compare. t64 is AdvFS on a
 volume in the layout of Tru64 UNIX. What a filesystem cannot do yet is not used.
 
+With O_DIRECT, MySQL never syncs its doublewrite files. ext4 and XFS store the size of a new
+file with the next commit of their log, so they have the files anyway. AdvFS stores it when
+the inode is written, up to 30 seconds later, and after a power cut they are empty. Then
+nothing repairs a page that was written in part. A filesystem may do that, so dblwr-sync.so
+from scripts/machines/db.sh syncs them. "direct" takes only O_DIRECT, and "unsynced" leaves
+MySQL as it is.
+
 The filesystem is on a dm-linear device. null_blk alone would not do: when its power goes, the
 block layer first tells the filesystem on it to write everything, and only then the cache is
 lost. So first the device below the filesystem is replaced by one that has only errors. Each
@@ -21,6 +28,7 @@ new disk is tested for this. null_blk needs tests/machines/null_blk-cache.patch.
 """
 import ctypes, fcntl, glob, hashlib, mmap, os, random, re, shutil, signal, struct, subprocess, sys, threading, time, traceback
 DB, FS, SECS, SEED = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+OPTIONS = sys.argv[5:]
 CFG, M, DEV = "/sys/kernel/config/nullb/nullb0", "/mnt/cut", "/dev/mapper/cut"
 SIZE = 3072
 UID = 2000
@@ -359,6 +367,11 @@ class MySQL:
              "innodb_redo_log_capacity": rnd.choice(("16M", "64M")),
              "innodb_extend_and_initialize": rnd.choice(("ON", "OFF")),
              "innodb_flush_neighbors": rnd.choice((0, 1))}
+        if "direct" in OPTIONS:
+            s["innodb_flush_method"] = "O_DIRECT"
+        self.env = dict(ENV)
+        if s["innodb_flush_method"] == "O_DIRECT" and "unsynced" not in OPTIONS:
+            self.env["LD_PRELOAD"] = "/images/dblwr-sync.so"
         # Page compression makes holes in the files
         self.holes = "holes" in CAN and s["innodb_page_size"] == "16k" and rnd.random() < 0.6
         shown = ", ".join(f"{k[7:]} {v}" for k, v in s.items()) + (", page compression" if self.holes else "")
@@ -375,7 +388,7 @@ class MySQL:
         return shown
 
     def start(self):
-        self.p = subprocess.Popen([f"{MY}/bin/mysqld", "--defaults-file=/tmp/my.cnf"], env=ENV,
+        self.p = subprocess.Popen([f"{MY}/bin/mysqld", "--defaults-file=/tmp/my.cnf"], env=self.env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, user=UID,
                                   group=UID, extra_groups=[])
         end = time.time() + 800

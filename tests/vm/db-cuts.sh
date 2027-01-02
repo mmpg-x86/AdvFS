@@ -22,6 +22,6 @@ cuts-mysql) unpack mysql /mnt/prog || exit 1 ;;
 esac
 # Until some minutes before the VM is stopped. A slow start has taken a part already
 read -r up _ < /proc/uptime
-python3 /images/dbcuts.py "${WHAT#cuts-}" "$FS" $(($(cat /out/limit) - ${up%.*} - 480)) "$SEED" 2>&1 |
+python3 /images/dbcuts.py "${WHAT#cuts-}" "$FS" $(($(cat /out/limit) - ${up%.*} - 480)) "$SEED" ${ARGS:-} 2>&1 |
 	tee /out/long.txt
 [ "${PIPESTATUS[0]}" = 0 ]
