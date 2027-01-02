@@ -261,6 +261,12 @@ static sector_t t64_bmap(struct address_space *mapping, sector_t block)
 	return iomap_bmap(mapping, block, T64_IOMAP);
 }
 
+static int t64_error_remove_folio(struct address_space *mapping,
+    struct folio *folio)
+{
+	return advfs_uw_remove_folio(mapping, folio, &T64_I(mapping->host)->uw);
+}
+
 const struct address_space_operations t64_rw_aops = {
 	.bmap		= t64_bmap,
 	.swap_activate	= t64_swap_activate,
@@ -272,7 +278,7 @@ const struct address_space_operations t64_rw_aops = {
 	.invalidate_folio = iomap_invalidate_folio,
 	.migrate_folio	= filemap_migrate_folio,
 	.is_partially_uptodate = iomap_is_partially_uptodate,
-	.error_remove_folio = generic_error_remove_folio,
+	.error_remove_folio = t64_error_remove_folio,
 };
 
 /* See advfs_dio_write_end_io() */
@@ -360,7 +366,9 @@ ssize_t t64_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			return ret;
 	}
 	inode_lock(inode);
-	ret = generic_write_checks(iocb, from);
+	/* It can have been waiting for the lock */
+	ret = t64_is_shutdown(inode->i_sb) ? -EIO :
+	    generic_write_checks(iocb, from);
 	if (ret <= 0)
 		goto out;
 	size = i_size_read(inode);
@@ -418,6 +426,7 @@ int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = file->f_mapping->host;
 	struct super_block *sb = inode->i_sb;
+	const u32 skips = READ_ONCE(T64_I(inode)->skips);
 	const bool rdonly = sb_rdonly(sb);
 	int err, ret;
 	bool again;
@@ -443,7 +452,8 @@ int t64_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 	ret = ret ? ret : err;
 	/* It waits for a mount that writes. A remount can have been going on,
 	 * from or to read-only: then nothing was stored either. */
-	if (!ret && (rdonly || sb_rdonly(sb)) && t64_not_stored(inode))
+	if (!ret && (rdonly || skips != READ_ONCE(T64_I(inode)->skips)) &&
+	    t64_not_stored(inode))
 		ret = -EIO;
 	/* The inode can have been written before, with an error */
 	err = file_check_and_advance_wb_err(file);
@@ -558,7 +568,9 @@ static int t64_zero_range(struct inode *inode, loff_t pos, loff_t end,
 
 /*
  * Tru64 has no mark for space without data, so there are zeros on the volume
- * for all of it. If that does not work, the new blocks behind the end are freed.
+ * for all of it. If that does not work and the file was to grow, the blocks that
+ * are new behind its last one are freed. Holes that were filled in front of
+ * that stay filled.
  */
 static long t64_fallocate(struct file *file, int mode, loff_t offset,
     loff_t len)
@@ -570,13 +582,15 @@ static long t64_fallocate(struct file *file, int mode, loff_t offset,
 	bool grows;
 	int err;
 
-	if (t64_is_shutdown(inode->i_sb))
-		return -EIO;
 	if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_ZERO_RANGE |
 	    FALLOC_FL_PUNCH_HOLE) ||
 	    !t64_can_resize(T64_I(inode)))
 		return -EOPNOTSUPP;
 	inode_lock(inode);
+	if (t64_is_shutdown(inode->i_sb)) {
+		inode_unlock(inode);
+		return -EIO;
+	}
 	/* The VFS has looked without the lock, which swapon has until the file
 	 * is a swap file */
 	if (IS_SWAPFILE(inode)) {
@@ -772,8 +786,10 @@ static int t64_store_inode(struct inode *inode)
 		return -EIO;
 	/* The volume is marked as unmounted then. What could not be stored
 	 * before that waits for a mount that writes. */
-	if (sb_rdonly(sb))
+	if (sb_rdonly(sb)) {
+		WRITE_ONCE(ti->skips, READ_ONCE(ti->skips) + 1);
 		return 0;
+	}
 	mutex_lock(&ti->map_lock);
 	while (S_ISREG(inode->i_mode) &&
 	    (i_size_read(inode) > ti->uw.safe_size || advfs_uw_any(&ti->uw))) {
@@ -796,8 +812,10 @@ static int t64_store_inode(struct inode *inode)
 	}
 	err = t64_txn_begin(sb, 1);
 	if (err) {
-		if (err == -EROFS)	/* it has become read-only */
+		if (err == -EROFS) {	/* it has become read-only */
+			WRITE_ONCE(ti->skips, READ_ONCE(ti->skips) + 1);
 			err = 0;
+		}
 		goto out;
 	}
 	st = t64_txn_stat(inode);
@@ -1114,7 +1132,7 @@ static const char *t64_why_not(struct super_block *sb,
 	if (ts->bad_sets)
 		return "a fileset is damaged or was being deleted";
 	for (i = 0; i < ts->set_count; i++) {
-		if (ts->sets[i].orig_tag)
+		if (ts->sets[i].clone)
 			return "it has a clone fileset";
 	}
 	if (vol->cluster != T64_PG_BLKS)

@@ -314,6 +314,8 @@ struct t64_set {
 	struct t64_file frags;
 	bool has_frags;
 	bool bad;			/* damaged, cannot be mounted */
+	bool clone;			/* also with bad, and no orig */
+	struct xarray cut;		/* tags of files, see t64_load_cuts() */
 	u32 tag, tag_seq;
 	u32 orig_tag;
 	u32 root_tag, root_seq;
@@ -409,6 +411,7 @@ struct t64_sb {
 	bool replayed;
 	bool shutdown;			/* until the next mount */
 	bool bad_sets;			/* damaged, or being deleted */
+	bool cuts_unknown;		/* see t64_load_cuts() */
 	u32 version;
 	u32 set_count;
 	u32 vol_count;
@@ -440,6 +443,7 @@ struct t64_inode {
 	/* Changes of the size to less, with map_lock */
 	u32 size_cuts;
 	u32 flags;			/* of the stat data, for chattr */
+	u32 skips;			/* times that it was read-only when stored */
 	loff_t stored_size;		/* on the volume, with map_lock */
 	struct inode vfs_inode;
 };

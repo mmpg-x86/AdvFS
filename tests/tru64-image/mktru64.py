@@ -15,8 +15,8 @@ import os
 import stat
 import sys
 
-from tru64fs import (M_BMT, M_RBMT, PG, SET_ROOT, VD_MOUNTED, Domain,
-                     FileSet, rsvd_tag)
+from tru64fs import (M_BMT, M_RBMT, PG, R_DEL_LIST, SET_ROOT, VD_MOUNTED,
+                     Domain, FileSet, Mcell, mcid, rsvd_tag)
 
 MB = 2048				# blocks
 
@@ -292,6 +292,37 @@ def clone(c, **kw):
     c.dom.finish()
 
 
+def cut_clone(c, damage=None, **kw):
+    """The machine stopped while the original got shorter.  The clone gets the
+    pages when Tru64 mounts the domain.  Until then it lacks those of /cut and
+    /cut2, and all others are to be read as before."""
+    c.domain(**kw).leftovers = True
+    s = FileSet(c.dom, 'orig')
+    small_and_large(s)
+    for name in '/cut', '/cut2', '/changed':
+        s.file(name, 20 * PG)
+    cl = s.make_clone('clone')
+    s.lookup('/changed').bf.write(5, b'changed after the clone ' * 341)
+    for name, pages in ('/cut', 4), ('/cut2', 0):
+        n = s.lookup(name)
+        n.bf.write(1, b'changed after the clone ' * 341)
+        n.bf.cut(pages)
+        n.size = pages * PG
+        s.put_stat(n)
+    if damage == 'id':
+        cl.clone_id = 0
+        cl.put_attr()
+    elif damage == 'orig':
+        cl.orig = None
+        cl.put_attr()
+        cl.orig = s
+    elif damage == 'list':
+        vol = s.lookup('/cut').bf.vol
+        cell = Mcell(vol, mcid(0 if c.dom.version >= 4 else 1, 0))
+        vol.mm[cell.find(R_DEL_LIST)[0] + 3] = 0x7f
+    c.dom.finish()
+
+
 def dirtylog(c, **kw):
     """The last changes are only in the log; not dismounted."""
     s = FileSet(c.domain(**kw), 'dirty')
@@ -442,8 +473,13 @@ CASES['v2-frags'] = (old_frags, {'version': 3, 'frag_version': 0})
 CASES['v2-clone'] = (old_clone, {'version': 3, 'frag_version': 0})
 CASES['v3-raised-frags'] = (raised_frags, {'version': 3, 'frag_version': 0})
 
-# These are only made if they are named. Most of them take long.
+# These are only made if they are named. Most of them take long, and the clones
+# that were cut are not complete.
 LARGE = {'v4-fraglog': (fraglog, {})}
+for v, kw in ('v4-', {}), ('v3-', {'version': 3}):
+    LARGE[v + 'cut-clone'] = (cut_clone, kw)
+    for d in 'id', 'orig', 'list':
+        LARGE[v + 'bad-clone-' + d] = (cut_clone, dict(kw, damage=d))
 for v, kw in ('v4-', {}), ('v3-', {'version': 3}):
     LARGE[v + 'large-dirs'] = (dirs, dict(kw, count=20000, mb=256))
     LARGE[v + 'many-volumes'] = (many_volumes, kw)

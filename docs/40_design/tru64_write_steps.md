@@ -175,9 +175,10 @@ Before `ZERO_RANGE` and `PUNCH_HOLE` drop the cached pages of the range in step
 the file on disk have old contents until writeback. If their pages were dropped
 first, a failure or a crash could show those contents.
 
-If reserving space fails while the file grows, only the blocks that this call
-added behind the end are freed again. What was reserved earlier with
-`KEEP_SIZE` stays.
+If reserving space fails while the file grows, the blocks that this call added
+behind the last block of the file are freed again. What was reserved earlier
+with `KEEP_SIZE` stays. Holes in front of the last block that this call had
+filled already also keep their new blocks, which are zeros.
 
 ### Freeing pages in the middle of a file
 
@@ -582,6 +583,40 @@ for one with blocks that still have to be cleared. `FIBMAP` works too. On a
 domain of several volumes it gives 0, as it cannot say which volume a block is
 on.
 
+## File handles
+
+NFS export and `open_by_handle_at()` work on the Tru64 layout. A handle names
+the fileset and the file, each by its tag and sequence number. It can name the
+parent directory too.
+
+| Type | Length | What it names |
+|---|---|---|
+| `0xa1` | 4 words of 4 bytes | Fileset and file |
+| `0xa2` | 6 words | Fileset, file and parent directory |
+
+All filesets of a domain have the same tags. As the handle names the fileset, it
+is never taken for a file of another one.
+
+A client can send any handle. One of a file that is gone gets `ESTALE`, and no
+damage is reported. While the file is just being made, the answer is `ENOMEM`,
+and `nfsd` lets the client try again.
+
+The filesets of a domain share one super block and one block device. So each
+exported fileset needs its own `fsid=` in `/etc/exports`, for example:
+
+```
+/srv/users     *(rw,fsid=1,subtree_check)
+/srv/projects  *(rw,fsid=2,subtree_check)
+```
+
+A client that makes up handles can also reach the other filesets of the domain,
+as they are one super block for `nfsd`. The option `subtree_check` prevents
+that. Without it, export a fileset only to clients that may see all of them.
+
+This was tested with `open_by_handle_at()` and with the xfstests generic/426,
+467, 477, 756 and 777. There has been no test with a real NFS server and client
+yet.
+
 ## Lock order
 
 From the outside in:
@@ -629,7 +664,7 @@ When a file is read in:
 | Two ordinary files with the same block | On a damaged volume this is not found without a scan of all files. Only the blocks of reserved files, tag directories, frag files and quota files are checked |
 | A failed data write behind `safe_size` | The data of that block is lost. The blocks are noted in memory only. The size on the volume does not move over a block that could not be cleared |
 | A failed overwrite in front of `safe_size` | The block can keep old data of the same file, or a part of the new data |
-| Quota limits | Not enforced. Only the usage is kept |
+| Quota limits | Not enforced. Only the usage is kept. A mount with `usrquota` or `grpquota` gets `EINVAL`. If a user, a group or the fileset has a limit from Tru64, a mount for writing says in the kernel log that it does not count |
 | Collapsing or inserting a range | Refused |
 | Making fragments | Not done. A file that had one has a whole page after the change |
 | Deleting a directory with an index, or a striped file | Refused, see [above](#deleting-a-file) |

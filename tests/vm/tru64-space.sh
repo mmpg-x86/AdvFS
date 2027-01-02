@@ -1486,9 +1486,13 @@ def swap_frag(name, old, opts):
 
 def shut_down(rnd, name, old, opts):
     """After a shutdown nothing is possible, and the next mount finds what was synced. The first two ways of it store
-    all before."""
+    all before. The last one is that the device goes away."""
+    virtio = os.path.basename(os.path.realpath('/sys/block/%s/device' % os.path.basename(VDA)))
+    def driver(what):
+        with open('/sys/bus/virtio/drivers/virtio_blk/' + what, 'w') as f:
+            f.write(virtio)
     put(old)
-    for mode in 0, 1, 2, 2:
+    for mode in 0, 1, 2, 2, 3:
         if not mount(opts):
             return
         pool = files()
@@ -1505,7 +1509,10 @@ def shut_down(rnd, name, old, opts):
         path = pool[0].path
         fd = os.open(path, os.O_RDWR)
         top = os.open(M, os.O_RDONLY)
-        fcntl.ioctl(top, 0x8004587d, struct.pack('<I', mode))
+        if mode < 3:
+            fcntl.ioctl(top, 0x8004587d, struct.pack('<I', mode))
+        else:
+            driver('unbind')
         for call, text in ((lambda: os.pread(fd, 100, 0), 'read'), (lambda: os.pwrite(fd, b'x', 0), 'write'),
                            (lambda: os.fsync(fd), 'fsync'), (lambda: os.ftruncate(fd, 5), 'truncate'),
                            (lambda: os.fchmod(fd, 0o600), 'chmod'), (lambda: fallocate(fd, 0, 0, 1 << 20), 'fallocate'),
@@ -1516,15 +1523,24 @@ def shut_down(rnd, name, old, opts):
             except OSError as e:
                 if e.errno != errno.EIO:
                     fail('%s: %s: %s' % (what, text, e))
+        # Once more is no error
+        for again in 0, 1, 2:
+            fcntl.ioctl(top, 0x8004587d, struct.pack('<I', again))
+        if run('mount', '-o', 'remount,ro', M).returncode == 0:
+            fail(what + ': a remount says that all is stored')
         os.close(fd)
         os.close(top)
         umount()
+        if mode == 3:
+            driver('bind')
+            while not os.path.exists(VDA):
+                time.sleep(0.1)
         img = get(len(old))
         judge(img, what, True, False)
         if not mount(opts):
             return
-        for f, (f.data, f.owner) in zip(pool, then if mode == 2 else [(bytes(f.data), f.owner) for f in pool]):
-            if mode == 2 and f in changed:
+        for f, (f.data, f.owner) in zip(pool, then if mode >= 2 else [(bytes(f.data), f.owner) for f in pool]):
+            if mode >= 2 and f in changed:
                 f.check_crash(what)
             else:
                 f.check(what)
@@ -2193,6 +2209,161 @@ def file_flags(name, old, opts):
         refused(errno.EROFS, 'flags on a read-only mount', chattr, d + '/i', 0)
         umount()
     print('%s, flags: %d files' % (name, len(want)), flush=True)
+
+def handle(path):
+    """What an NFS server gives to a client: type and bytes"""
+    libc = ctypes.CDLL(None, use_errno=True)
+    buf = ctypes.create_string_buffer(struct.pack('<Ii', 128, 0) + bytes(128), 136)
+    if libc.name_to_handle_at(-100, os.fsencode(path), buf, ctypes.byref(ctypes.c_int()), 0):
+        raise OSError(ctypes.get_errno(), 'name_to_handle_at')
+    size, kind = struct.unpack_from('<Ii', buf.raw)
+    return kind, buf.raw[8:8 + size]
+
+def by_handle(h, flags=os.O_RDONLY):
+    libc = ctypes.CDLL(None, use_errno=True)
+    root = os.open(M, os.O_RDONLY)
+    try:
+        fd = libc.open_by_handle_at(root, struct.pack('<Ii', len(h[1]), h[0]) + h[1], flags)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), 'open_by_handle_at')
+        return fd
+    finally:
+        os.close(root)
+
+def handles(rnd, name, old, opts):
+    """File handles: of files that are there, that are gone, and made up"""
+    def stale(h, what):
+        try:
+            os.close(by_handle(h))
+        except OSError as e:
+            if e.errno != errno.ESTALE:
+                fail('%s, handle of %s: %s' % (name, what, e))
+        else:
+            fail('%s, handle of %s: no error' % (name, what))
+    def same(h, path, what):
+        try:
+            fd = by_handle(h)
+        except OSError as e:
+            return fail('%s, handle of %s%s: %s' % (name, path, what, e))
+        got = os.fstat(fd)
+        os.close(fd)
+        if got.st_ino != os.lstat(path).st_ino or got.st_mode != os.lstat(path).st_mode:
+            fail('%s, handle of %s%s: another file' % (name, path, what))
+    put(old)
+    if not mount(opts):
+        return
+    top = M + '/new-handles'
+    os.makedirs(top + '/a/b/c')
+    for p in '/f', '/a/f', '/a/b/f', '/a/b/c/f', '/gone', '/open':
+        with open(top + p, 'w') as f:
+            f.write(p)
+    paths = [os.path.join(d, n) for d, dirs, names in os.walk(M) for n in dirs + names]
+    all_of = {p: handle(p) for p in [M] + paths if not os.path.islink(p)}
+    for p, h in all_of.items():
+        same(h, p, '')
+    gone, still = all_of.pop(top + '/gone'), all_of.pop(top + '/open')
+    os.unlink(top + '/gone')
+    stale(gone, 'a deleted file')
+    with open(top + '/open', 'r+') as f:
+        os.unlink(top + '/open')
+        fd = by_handle(still)
+        if os.read(fd, 9) != b'/open':
+            fail(name + ', handle of an open file without a name: other contents')
+        os.close(fd)
+    stale(still, 'a file that was open without a name')
+    # New files get the tags of the old ones
+    for i in range(50):
+        open(top + '/again%d' % i, 'w').close()
+    stale(gone, 'a tag with a new file')
+    os.rename(top + '/a/b', top + '/moved')
+    all_of = {p.replace(top + '/a/b', top + '/moved'): h for p, h in all_of.items()}
+    for ro in False, True:
+        umount()
+        if not mount(opts.replace('tru64_write,', '') if ro else opts):
+            return
+        some = list(all_of.items())
+        rnd.shuffle(some)                   # the lowest directories first or last
+        for p, h in some:
+            same(h, p, ' after a mount')
+        stale(gone, 'a deleted file after a mount')
+        # Made up: all tags and sequence numbers, other filesets, and none of it is damage
+        kind, h = all_of[top]
+        fset = h[:8]
+        for tag in range(0, 300):
+            for seq in 0, 0x8001, 0x8002, 1, 0xffffffff:
+                try:
+                    os.close(by_handle((kind & 0xff, fset + struct.pack('<II', tag, seq))))
+                except OSError as e:
+                    if e.errno not in (errno.ESTALE, errno.ENXIO, errno.ELOOP):
+                        fail('%s, handle with tag %d, %x: %s' % (name, tag, seq, e))
+        for bad_one in (struct.pack('<II', 77, 0x8001) + h[8:], h[:4] + b'\1\0\0\0' + h[8:], h[:12], b''):
+            try:
+                os.close(by_handle((kind & 0xff, bad_one)))
+            except OSError as e:
+                if e.errno not in (errno.ESTALE, errno.EINVAL):
+                    fail('%s, handle %s: %s' % (name, bad_one.hex(), e))
+            else:
+                fail('%s, handle %s: no error' % (name, bad_one.hex()))
+        if 'corrupt' in run('dmesg').stdout:
+            fail('%s, handles: damage: %s' % (name, run('dmesg').stdout[-300:]))
+    umount()
+    # Handles of files that come and go at the same time
+    if not mount(opts):
+        return
+    for d in 'hand-one', 'hand-two':
+        os.mkdir(M + '/' + d)
+    kids = []
+    for d in 'hand-one', 'hand-two':
+        pid = os.fork()
+        if not pid:
+            end = time.monotonic() + 8
+            i = 0
+            while time.monotonic() < end:
+                p = M + '/%s/%d' % (d, i % 7)
+                i += 1
+                try:
+                    with open(p, 'x') as f:
+                        f.write('x')
+                except FileExistsError:
+                    os.unlink(p)
+            os._exit(0)
+        kids.append(pid)
+    # A directory goes, and then the one that it was in
+    pid = os.fork()
+    if not pid:
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            os.makedirs(M + '/hand-dir/in')
+            os.removedirs(M + '/hand-dir/in')
+        os._exit(0)
+    kids.append(pid)
+    kind, h = handle(M + '/hand-one')
+    first, seqs = struct.unpack_from('<I', h, 8)[0], set()
+    opened, end = 0, time.monotonic() + 8
+    while time.monotonic() < end:
+        for p in M + '/hand-one/3', M + '/hand-two/3', M + '/hand-dir/in':
+            try:
+                seqs.add(struct.unpack_from('<I', handle(p)[1], 12)[0])
+            except OSError:
+                pass
+        for tag in range(first, first + 20):
+            for seq in list(seqs)[-4:]:
+                try:
+                    os.close(by_handle((kind & 0xff, h[:8] + struct.pack('<II', tag, seq))))
+                    opened += 1
+                except OSError as e:
+                    # ENOMEM: the file is being made, so nobody has its handle yet
+                    if e.errno not in (errno.ESTALE, errno.ENOMEM):
+                        fail('%s, handles together: %s' % (name, e))
+                        break
+    for pid in kids:
+        if os.waitpid(pid, 0)[1]:
+            fail(name + ', handles together: a program failed')
+    if 'corrupt' in run('dmesg').stdout:
+        fail('%s, handles together: damage: %s' % (name, run('dmesg').stdout[-300:]))
+    umount()
+    judge(get(len(old)), name + ', handles')
+    print('%s, handles: %d files, %d opened while files come and go' % (name, len(all_of), opened), flush=True)
 
 def tags_stay(name, old, opts):
     """Nothing but a lookup is allowed in .tags, and it cannot be removed"""
@@ -3173,6 +3344,7 @@ for name in [c for c in cases if c in me] or cases:
             remove_all(name, old, opts)
             few_links(name, old, opts)
             file_flags(name, old, opts)
+            handles(rnd, name, old, opts)
             tags_stay(name, old, opts)
             empty_records(name, old, opts)
             record_behind(name, old, opts)

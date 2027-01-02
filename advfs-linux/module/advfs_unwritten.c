@@ -5,7 +5,8 @@
  * New blocks behind the end of a file on disk (safe_size) are not cleared when
  * the file gets them. That is fine as long as the size on disk only moves after
  * their data are there. If the write of the data fails, the page is clean
- * nevertheless and nobody writes it again. Such a block has what another file
+ * nevertheless and nobody writes it again. The same is true if the memory of a
+ * page fails before it is written. Such a block has what another file
  * has left in it, and so the file remembers which ones these are:
  *
  *  - Reads that do not find it in the page cache see zeros.
@@ -321,6 +322,17 @@ void advfs_uw_no_place(struct inode *inode, struct advfs_unwritten *uw,
 		folio_put(folio);
 	}
 	advfs_uw_note(uw, pos, to);
+}
+
+/* For error_remove_folio: the memory of a page is bad. Its data are lost, also if
+ * nobody has written them yet. The folio is locked. */
+int advfs_uw_remove_folio(struct address_space *mapping, struct folio *folio,
+    struct advfs_unwritten *uw)
+{
+	if (folio_test_dirty(folio))
+		advfs_uw_note(uw, folio_pos(folio),
+		    folio_pos(folio) + folio_size(folio));
+	return generic_error_remove_folio(mapping, folio);
 }
 
 /* Until the last of these is finished, its pages keep the inode */

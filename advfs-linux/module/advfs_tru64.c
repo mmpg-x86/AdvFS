@@ -36,6 +36,7 @@
  */
 
 #include "advfs_tru64.h"
+#include <linux/exportfs.h>
 #include <linux/filelock.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
@@ -560,10 +561,17 @@ static int t64_open_file(struct super_block *sb, struct t64_set *set, u32 tag,
 	if (err || !clone)
 		goto out;
 
+	/* Without an error, the original would give what it has there now */
+	if (T64_SB(sb)->cuts_unknown || xa_load(&set->cut, tag)) {
+		pr_err_ratelimited("file %u of clone %s is incomplete, a truncate of the original was not finished\n",
+		    sb->s_id, tag, set->name);
+		err = -EIO;
+		goto out;
+	}
 	if (out_of_sync) {
 		/* There was no room to save a page before it was changed */
-		advfs_err(sb, "file %u of clone %s is incomplete\n", tag,
-		    set->name);
+		pr_err_ratelimited("file %u of clone %s is incomplete\n",
+		    sb->s_id, tag, set->name);
 		err = -EIO;
 		goto out;
 	}
@@ -947,6 +955,9 @@ static long t64_ioctl_goingdown(struct super_block *sb, u32 __user *arg)
 
 	if (get_user(mode, arg))
 		return -EFAULT;
+	/* It cannot be frozen any more */
+	if (mode <= ADVFS_GOING_NOLOGFLUSH && t64_is_shutdown(sb))
+		return 0;
 	switch (mode) {
 	case ADVFS_GOING_DEFAULT:
 		err = bdev_freeze(sb->s_bdev);
@@ -1124,53 +1135,68 @@ out:
 	return err;
 }
 
-struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
-    unsigned int flags)
+/* -ENOENT: there is no such name */
+static int t64_find_name(struct inode *dir, const char *name, u32 len,
+    struct t64_tag *tag)
 {
-	struct inode *inode = NULL;
-	struct t64_tag tag;
 	u64 page, pages;
 	void *buf;
-	int err = 0;
+	int err;
 
 	if (t64_is_shutdown(dir->i_sb))
-		return ERR_PTR(-EIO);
-	if (dentry->d_name.len > NAME_MAX)
-		return ERR_PTR(-ENAMETOOLONG);
+		return -EIO;
 	buf = kvmalloc(ADVFS_PGSZ, GFP_KERNEL);
 	if (!buf)
-		return ERR_PTR(-ENOMEM);
+		return -ENOMEM;
 	pages = DIV_ROUND_UP_ULL(i_size_read(dir), ADVFS_PGSZ);
-	for (page = 0; page < pages && !inode; page++) {
+	for (page = 0; page < pages; page++) {
 		const struct t64_dirent *de;
 		u32 off = 0;
 
 		err = fatal_signal_pending(current) ? -EINTR :
 		    t64_dir_page(dir, page, buf);
 		if (err)
-			break;
-		while ((de = t64_next_dirent(dir, buf, &off, &tag))) {
-			if (le16_to_cpu(de->namelen) == dentry->d_name.len &&
-			    !memcmp(de->name, dentry->d_name.name,
-			    dentry->d_name.len)) {
-				inode = t64_iget(dir->i_sb, T64_I(dir)->set,
-				    le32_to_cpu(tag.num),
-				    le32_to_cpu(tag.seq));
-				break;
-			}
+			goto out;
+		while ((de = t64_next_dirent(dir, buf, &off, tag))) {
+			if (le16_to_cpu(de->namelen) == len &&
+			    !memcmp(de->name, name, len))
+				goto out;
 			off += le16_to_cpu(de->size);
 		}
 		cond_resched();
 	}
+	err = -ENOENT;
+out:
 	kvfree(buf);
+	return err;
+}
+
+/* The file with this name, or NULL */
+static struct inode *t64_named(struct inode *dir, const char *name, u32 len)
+{
+	struct inode *inode;
+	struct t64_tag tag;
+	int err = t64_find_name(dir, name, len, &tag);
+
 	if (err)
-		return ERR_PTR(err);
+		return err == -ENOENT ? NULL : ERR_PTR(err);
+	inode = t64_iget(dir->i_sb, T64_I(dir)->set, le32_to_cpu(tag.num),
+	    le32_to_cpu(tag.seq));
 	if (IS_ERR(inode) && PTR_ERR(inode) == -ENOENT) {
-		advfs_corrupt(dir->i_sb, "directory %lu: %pd does not exist\n",
-		    (unsigned long)dir->i_ino, dentry);
+		advfs_corrupt(dir->i_sb, "directory %lu: %*pE does not exist\n",
+		    (unsigned long)dir->i_ino, (int)len, name);
 		return ERR_PTR(-EUCLEAN);
 	}
-	return d_splice_alias(inode, dentry);
+	return inode;
+}
+
+struct dentry *t64_lookup(struct inode *dir, struct dentry *dentry,
+    unsigned int flags)
+{
+	if (dentry->d_name.len > NAME_MAX)
+		return ERR_PTR(-ENAMETOOLONG);
+	return d_splice_alias(t64_named(dir, dentry->d_name.name,
+	    dentry->d_name.len), dentry);
 }
 
 static const struct file_operations t64_dir_fops = {
@@ -1366,22 +1392,31 @@ out:
 	return err;
 }
 
-struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
-    u32 tag, u32 seq)
+static int t64_set_lookup(struct super_block *sb, struct t64_set *set,
+    u32 tag, u32 *seq, u32 *vd, u32 *mcid)
 {
-	struct t64_key key = { .set = set, .tag = tag };
-	struct inode *inode;
 	unsigned int nofs;
-	u32 vd, mcid;
 	int err;
 
 	/* What it needs memory for may not wait for a transaction */
 	nofs = memalloc_nofs_save();
 	down_read(&T64_SB(sb)->tags_sem);
-	err = t64_tag_lookup(sb, &set->tagdir, set->tag_pages, tag, &seq, &vd,
-	    &mcid);
+	err = t64_tag_lookup(sb, &set->tagdir, set->tag_pages, tag, seq, vd,
+	    mcid);
 	up_read(&T64_SB(sb)->tags_sem);
 	memalloc_nofs_restore(nofs);
+	return err;
+}
+
+struct inode *t64_iget(struct super_block *sb, struct t64_set *set,
+    u32 tag, u32 seq)
+{
+	struct t64_key key = { .set = set, .tag = tag };
+	struct inode *inode;
+	u32 vd, mcid;
+	int err;
+
+	err = t64_set_lookup(sb, set, tag, &seq, &vd, &mcid);
 	if (err == -EUCLEAN)
 		advfs_corrupt(sb, "file %u of %s is damaged\n", tag, set->name);
 	if (err)
@@ -1414,6 +1449,159 @@ int t64_hash_new(struct inode *inode, u32 tag, u32 seq)
 	return insert_inode_locked4(inode, tag, t64_iget_test, &key);
 }
 
+/* ------------------------------------------------------------------ */
+/* File handles, for NFS and open_by_handle_at()                      */
+/* ------------------------------------------------------------------ */
+
+/* A domain has several filesets with the same tags, so a handle names both */
+#define T64_FH		0xa1		/* fileset and file, a tag for each */
+#define T64_FH_PARENT	0xa2		/* and the directory */
+#define T64_FH_LEN	4		/* in units of 4 bytes */
+#define T64_FH_PARENT_LEN 6
+
+static int t64_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
+    struct inode *parent)
+{
+	const int len = parent ? T64_FH_PARENT_LEN : T64_FH_LEN;
+	const struct t64_set *set = T64_I(inode)->set;
+	bool fits = *max_len >= len;
+
+	*max_len = len;
+	if (!fits)
+		return FILEID_INVALID;
+	fh[0] = set->tag;
+	fh[1] = set->tag_seq;
+	fh[2] = inode->i_ino;
+	fh[3] = inode->i_generation;
+	if (!parent)
+		return T64_FH;
+	fh[4] = parent->i_ino;
+	fh[5] = parent->i_generation;
+	return T64_FH_PARENT;
+}
+
+/*
+ * A handle can be of any file: one that is gone, one without a name that is
+ * still open, or one that no name leads to, like the index of a directory. So
+ * nothing here is damage of the volume.
+ */
+static struct inode *t64_fh_inode(struct super_block *sb, struct t64_set *set,
+    u32 tag, u32 seq)
+{
+	struct t64_key key = { .set = set, .tag = tag };
+	struct inode *inode;
+	u32 vd, mcid;
+	int err;
+
+	if (!tag || !seq)
+		return ERR_PTR(-ESTALE);
+	inode = ilookup5(sb, tag, t64_iget_test, &key);
+	if (!inode) {
+		/* Not in the hash for a tag that has no file */
+		err = t64_set_lookup(sb, set, tag, &seq, &vd, &mcid);
+		if (err)
+			return ERR_PTR(err == -ENOMEM ? err : -ESTALE);
+		inode = iget5_locked(sb, tag, t64_iget_test, t64_iget_set,
+		    &key);
+		/* Or this file is being made right now. nfsd tells the client
+		 * to try again. */
+		if (!inode)
+			return ERR_PTR(-ENOMEM);
+		if (advfs_inode_is_new(inode)) {
+			/* It can have been deleted until now. From here on
+			 * that waits for this inode. */
+			inode->i_generation = seq;
+			err = t64_set_lookup(sb, set, tag, &seq, &vd, &mcid);
+			if (!err)
+				err = t64_fill_inode(inode, vd, mcid);
+			if (err) {
+				iget_failed(inode);
+				return ERR_PTR(err == -EUCLEAN ||
+				    err == -ENOENT ? -ESTALE : err);
+			}
+			unlock_new_inode(inode);
+		}
+	}
+	if (is_bad_inode(inode) || inode->i_generation != seq) {
+		iput(inode);
+		return ERR_PTR(-ESTALE);
+	}
+	return inode;
+}
+
+static struct dentry *t64_fh_dentry(struct super_block *sb, const __u32 *fh,
+    const __u32 *file)
+{
+	struct t64_sb *ts = T64_SB(sb);
+	u32 i;
+
+	if (t64_is_shutdown(sb))
+		return ERR_PTR(-EIO);
+	for (i = 0; i < ts->set_count; i++) {
+		struct t64_set *set = &ts->sets[i];
+
+		if (set->tag == fh[0] && set->tag_seq == fh[1] && !set->bad)
+			return d_obtain_alias(t64_fh_inode(sb, set, file[0],
+			    file[1]));
+	}
+	return ERR_PTR(-ESTALE);
+}
+
+static struct dentry *t64_fh_to_dentry(struct super_block *sb, struct fid *fid,
+    int fh_len, int fh_type)
+{
+	if (fh_len < T64_FH_LEN || (fh_type != T64_FH &&
+	    fh_type != T64_FH_PARENT))
+		return NULL;
+	return t64_fh_dentry(sb, fid->raw, fid->raw + 2);
+}
+
+static struct dentry *t64_fh_to_parent(struct super_block *sb, struct fid *fid,
+    int fh_len, int fh_type)
+{
+	if (fh_len < T64_FH_PARENT_LEN || fh_type != T64_FH_PARENT)
+		return NULL;
+	return t64_fh_dentry(sb, fid->raw, fid->raw + 4);
+}
+
+static struct dentry *t64_get_parent(struct dentry *child)
+{
+	struct inode *dir = d_inode(child);
+	struct t64_tag tag;
+	int err;
+
+	/* The root of a fileset that is not mounted */
+	if (dir->i_ino == T64_I(dir)->set->root_tag)
+		return ERR_PTR(-ESTALE);
+	err = t64_find_name(dir, "..", 2, &tag);
+	if (err)
+		return ERR_PTR(err == -ENOENT ? -ESTALE : err);
+	/* Both can have been removed since the handle was looked up */
+	return d_obtain_alias(t64_fh_inode(dir->i_sb, T64_I(dir)->set,
+	    le32_to_cpu(tag.num), le32_to_cpu(tag.seq)));
+}
+
+/* What nfsd has told a client must survive a crash */
+static int t64_commit_metadata(struct inode *inode)
+{
+	struct super_block *sb = inode->i_sb;
+	int err, ret;
+
+	if (!T64_SB(sb)->jnl)
+		return 0;
+	err = sync_inode_metadata(inode, 1);
+	ret = t64_jnl_sync(sb);
+	return err ? err : ret;
+}
+
+static const struct export_operations t64_export_ops = {
+	.encode_fh	= t64_encode_fh,
+	.fh_to_dentry	= t64_fh_to_dentry,
+	.fh_to_parent	= t64_fh_to_parent,
+	.get_parent	= t64_get_parent,
+	.commit_metadata = t64_commit_metadata,
+};
+
 static struct inode *t64_alloc_inode(struct super_block *sb)
 {
 	struct t64_inode *ti;
@@ -1432,6 +1620,7 @@ static struct inode *t64_alloc_inode(struct super_block *sb)
 	ti->cuts = 0;
 	advfs_uw_init_inode(&ti->uw);
 	ti->size_cuts = 0;
+	ti->skips = 0;
 	ti->stored_size = 0;
 	ti->flags = 0;
 	return &ti->vfs_inode;
@@ -1839,11 +2028,97 @@ static int t64_open_frags(struct super_block *sb, struct t64_set *set)
 	return err;
 }
 
+/* The files of clones that have blocks in the list of a volume. Tru64 goes on
+ * with a truncate that was not finished when it mounts the domain: what the
+ * clone does not have yet of these blocks gets a part of it. */
+static int t64_load_cuts_of(struct super_block *sb, u32 vd)
+{
+	struct t64_sb *ts = T64_SB(sb);
+	struct t64_mcell_at at = { .vd = vd };
+	u32 mcid, seen = 0, n = 0, limit = 1;
+	const struct t64_bf_attr *attr;
+	const struct t64_xtnts *xr;
+	const __le32 *head;
+	struct t64_mcell *mc;
+	u32 i, blk, count;
+	bool perm;
+	int err;
+
+	/* In the first page of the BMT that is not for the reserved files. A
+	 * small volume of version 3 can be without it, and has no list then. */
+	if (ts->version < T64_RBMT_VERSION) {
+		if (!t64_map_lookup(&ts->vol[vd]->bmt, 1, &i, &blk, &count,
+		    &perm))
+			return 0;
+		at.mcid = 1 << 5;
+	}
+	mc = kmalloc(sizeof(*mc), GFP_KERNEL);
+	if (!mc)
+		return -ENOMEM;
+	head = t64_find_rec_at(sb, false, &at, T64_BSR_DEL_LIST,
+	    2 * sizeof(*head), NULL, mc);
+	err = PTR_ERR_OR_ZERO(head);
+	mcid = err ? 0 : le32_to_cpu(head[0]);
+	while (mcid && !err) {
+		err = -EUCLEAN;
+		if (mcid == seen)	/* a loop */
+			break;
+		if (++n == limit) {
+			seen = mcid;
+			limit *= 2;
+		}
+		err = -EINTR;
+		if (fatal_signal_pending(current))
+			break;
+		cond_resched();
+		err = t64_read_mcell(sb, false, vd, mcid, mc);
+		if (err)
+			break;
+		xr = t64_find_rec(mc, T64_BSR_XTNTS, sizeof(*xr), NULL);
+		if (!xr) {
+			err = -EUCLEAN;
+			break;
+		}
+		mcid = le32_to_cpu(xr->del_link[0]);
+		attr = t64_find_rec(mc, T64_BSR_ATTR, sizeof(*attr), NULL);
+		if (!attr || !attr->clone_id ||
+		    le32_to_cpu(attr->state) != T64_BSRA_VALID)
+			continue;
+		for (i = 0; i < ts->set_count && !err; i++) {
+			if (ts->sets[i].tag == le32_to_cpu(mc->set_tag.num))
+				err = xa_err(xa_store(&ts->sets[i].cut,
+				    le32_to_cpu(mc->tag.num), xa_mk_value(1),
+				    GFP_KERNEL));
+		}
+	}
+	kfree(mc);
+	return err;
+}
+
+static int t64_load_cuts(struct super_block *sb)
+{
+	struct t64_sb *ts = T64_SB(sb);
+	int err = 0;
+	u32 vd;
+
+	for (vd = 1; vd <= T64_MAX_VD && !err; vd++) {
+		if (ts->vol[vd])
+			err = t64_load_cuts_of(sb, vd);
+	}
+	if (!err || err == -ENOMEM || err == -EINTR)
+		return err;
+	ts->cuts_unknown = true;
+	advfs_err(sb, "the list of deleted files is damaged: %d. Files of a clone that changed in the original cannot be read.\n",
+	    err);
+	return 0;
+}
+
 /* All filesets are opened, as a mount of another one gets this super block */
 static int t64_load_sets(struct super_block *sb)
 {
 	struct t64_sb *ts = T64_SB(sb);
 	struct t64_mcell *mc;
+	bool clones = false;
 	u32 pages, tag, i, j;
 	int err;
 
@@ -1926,13 +2201,28 @@ static int t64_load_sets(struct super_block *sb)
 			set->quota_tag[i] = le32_to_cpu(ba->quota_tag[i].num);
 			set->quota_seq[i] = le32_to_cpu(ba->quota_tag[i].seq);
 		}
-		set->clone_cnt = ba->clone_cnt;
-		if (ba->clone_id)
-			set->orig_tag = le32_to_cpu(ba->orig_tag.num);
 		memcpy(set->name, ba->name, T64_SET_NAME);
+		set->clone_cnt = ba->clone_cnt;
+		set->orig_tag = le32_to_cpu(ba->orig_tag.num);
+		set->clone = ba->clone_id || set->orig_tag;
+		/* Read as an original, what it does not have would be holes */
+		if (!ba->clone_id != !set->orig_tag) {
+			advfs_err(sb, "fileset %s is a clone, and its original is not known\n",
+			    set->name);
+			set->bad = true;
+		}
+		clones |= set->clone;
 		if (le16_to_cpu(ba->flags) & T64_BFS_OUT_OF_SYNC)
 			advfs_warn(sb, "clone %s is incomplete, the domain was full\n",
 			    set->name);
+	}
+
+	for (i = 0; i < ts->set_count; i++)
+		xa_init(&ts->sets[i].cut);
+	if (clones) {
+		err = t64_load_cuts(sb);
+		if (err)
+			goto out;
 	}
 
 	/* A damaged fileset does not keep the others from being read. The maps
@@ -1947,10 +2237,10 @@ static int t64_load_sets(struct super_block *sb)
 		}
 		for (j = 0; set->orig_tag && j < ts->set_count; j++) {
 			if (ts->sets[j].tag == set->orig_tag &&
-			    !ts->sets[j].orig_tag)
+			    !ts->sets[j].clone)
 				set->orig = &ts->sets[j];
 		}
-		err = set->orig_tag && !set->orig ? -EUCLEAN :
+		err = set->bad || (set->clone && !set->orig) ? -EUCLEAN :
 		    t64_open_set(sb, set);
 		if (err && err != -EUCLEAN && err != -ENOENT && err != -EIO)
 			goto out;
@@ -1995,6 +2285,16 @@ static struct inode *t64_root(struct super_block *sb, struct t64_set *set)
 	return inode;
 }
 
+/* Who asks for quotas wants limits, and nothing here looks at them. mount(8)
+ * names the kernel log, and newer ones print the message of @fc too. */
+int advfs_tru64_no_quota(struct super_block *sb, struct fs_context *fc)
+{
+	if (!((const struct advfs_mount_opts *)fc->fs_private)->quota)
+		return 0;
+	advfs_err(sb, "quota limits are not supported on volumes of Tru64, mount it without usrquota and grpquota\n");
+	return invalf(fc, "quota limits are not supported on volumes of Tru64, mount it without usrquota and grpquota");
+}
+
 int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	const struct advfs_mount_opts *opts = fc->fs_private;
@@ -2005,6 +2305,9 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	int err;
 	bool clean = true;
 
+	err = advfs_tru64_no_quota(sb, fc);
+	if (err)
+		return err;
 	ts = kzalloc(sizeof(*ts), GFP_KERNEL);
 	if (!ts)
 		return -ENOMEM;
@@ -2012,6 +2315,7 @@ int advfs_tru64_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_fs_info = ts;
 	sb->s_op = &t64_sops;
 	sb->s_xattr = t64_xattr_handlers;
+	sb->s_export_op = &t64_export_ops;
 	mutex_init(&ts->free_lock);
 	init_rwsem(&ts->rsvd_sem);
 	init_rwsem(&ts->tags_sem);
@@ -2123,8 +2427,12 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 	struct dentry *root;
 	struct inode *inode;
 	u32 i, found = 0;
+	int err;
 
 	/* The domain can be mounted already */
+	err = advfs_tru64_no_quota(sb, fc);
+	if (err)
+		return err;
 	if (ts->version < T64_KNOWN_VERSION &&
 	    !((struct advfs_mount_opts *)fc->fs_private)->experimental)
 		return invalf(fc, "a Tru64 domain of version %u needs the option experimental",
@@ -2135,7 +2443,7 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 
 	for (i = 0; i < ts->set_count; i++) {
 		if (name ? strcmp(ts->sets[i].name, name) :
-		    ts->sets[i].orig_tag != 0)
+		    ts->sets[i].clone)
 			continue;
 		found++;
 		set = &ts->sets[i];
@@ -2147,7 +2455,7 @@ int advfs_tru64_select(struct fs_context *fc, const char *name)
 			advfs_err(sb, "the domain has more than one fileset, choose with fileset=\n");
 		for (i = 0; i < ts->set_count; i++)
 			advfs_err(sb, "fileset %s%s\n", ts->sets[i].name,
-			    ts->sets[i].orig_tag ? " (clone)" : "");
+			    ts->sets[i].clone ? " (clone)" : "");
 		return name ? -ENOENT : -EINVAL;
 	}
 	if (set->bad)
@@ -2175,6 +2483,8 @@ void advfs_tru64_kill_sb(struct super_block *sb)
 	for (i = 0; i < ts->set_count; i++) {
 		t64_file_free(&ts->sets[i].tagdir);
 		t64_file_free(&ts->sets[i].frags);
+		if (!xa_empty(&ts->sets[i].cut))
+			xa_destroy(&ts->sets[i].cut);
 		if (ts->sets[i].dev)
 			free_anon_bdev(ts->sets[i].dev);
 	}
