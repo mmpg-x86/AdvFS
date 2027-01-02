@@ -940,6 +940,22 @@ test_dir_gap(void)
 	}
 }
 
+/* The first block that the module would give to a file */
+static uint32_t
+next_free(advfs_dom_t *dom)
+{
+	advfs_sbm_page_t pg;
+	uint32_t b;
+
+	if (advfs_rsv_read(dom, 1, ADVFS_RSV_SBM, 0, &pg) != ADVFS_E_OK)
+		return 0;
+	for (b = MSFS_RESERVED_BLKS + 128U; b < 32U * 100U; b++) {
+		if ((ADVFS_R32(pg.map[b / 32U]) >> b % 32U & 1U) == 0)
+			return b;
+	}
+	return 0;
+}
+
 /* The map of a file has a wrong number of extents */
 static int
 break_map(advfs_dom_t *dom, uint32_t tag)
@@ -1023,7 +1039,19 @@ test_root_gap(void)
 		CHECK(sh("cmp f.img g.img") == 0);
 		CHECK(fsck("-y g.img") == 1);
 		CHECK(strstr(out, want[k]) != NULL);
+		CHECK(strstr(out, "first page of the root directory was moved "
+		    "from block") != NULL);
 		CHECK(fsck("-p g.img") == 0);
+		CHECK(fsck("--strict g.img") == 0);
+		CHECK(fsck("-y g.img") == 0);
+
+		/* A crash in front of the write of a map leaves the block
+		 * without an owner */
+		CHECK(open_dom(&dom, "g.img") == ADVFS_E_OK);
+		rc = advfs_sbm_modify(&dom, 1, next_free(&dom), 1, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(fsck("-p g.img") == 1);
 		CHECK(fsck("--strict g.img") == 0);
 	}
 }
@@ -2636,6 +2664,71 @@ test_faults(void)
 	CHECK(sh("cp rep.img w.img && cp d.img v.img") == 0);
 	(void)replay("v.img replay <&- >&- 2>&-");
 	CHECK(same("v.img", "w.img"));
+}
+
+/*
+ * The root directory is at another block, and the one where it began is free.
+ * If -y stops while it moves the page back, no name may be lost.  And if that
+ * block cannot be read, the other repairs are made all the same.
+ */
+static void
+root_faults(void)
+{
+	static const char *const names[] = { "one", "gone" };
+	static const uint32_t tags[] = { 20, 15 };
+	uint8_t page[ADVFS_PGSZ], was[ADVFS_PGSZ];
+	uint32_t m, k, blk;
+	advfs_dom_t dom;
+	bool hit;
+	int rc;
+
+	for (m = 0; m < 2; m++) {
+		printf("== faults while the root directory is moved, %u\n", m);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 20, S_IFREG | 0644U, 4, "one\n", true);
+		rc |= advfs_dom_read(&dom, 1, ROOT, was);
+		rc |= add_names(&dom, names, tags, 1U + m);
+		rc |= advfs_dom_read(&dom, 1, ROOT, page);
+		rc |= advfs_dom_write(&dom, 1, BLK + 50U, page);
+		rc |= advfs_dom_write(&dom, 1, ROOT, was);
+		rc |= map_first(&dom, ADVFS_TAG_ROOT, BLK + 50U);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 50U, 1, true);
+		rc |= advfs_sbm_modify(&dom, 1, ROOT, 1, false);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(fsck("-n d.img") == (m == 0 ? 0 : 4));
+
+		for (k = 1, hit = true; hit && k < 100; k++) {
+			CHECK(sh("cp d.img w.img") == 0);
+			rc = fault("FAULT_WRITE", k, "-y w.img", &hit);
+			CHECK(rc == (hit ? 99 : 1));
+			if (!hit) {
+				CHECK(strstr(out, "was moved from") != NULL);
+				CHECK(sscanf(strstr(out, "What was there"),
+				    "What was there is in block %u", &blk) ==
+				    1);
+				CHECK(open_dom(&dom, "w.img") == ADVFS_E_OK);
+				CHECK(advfs_dom_read(&dom, 1, blk, page) ==
+				    ADVFS_E_OK);
+				CHECK(memcmp(page, was, sizeof(was)) == 0);
+				advfs_dom_close(&dom);
+			}
+			CHECK(fsck("-y w.img") <= 1);
+			CHECK(strstr(out, "no name") == NULL);
+			CHECK(fsck("-y w.img") == 0);
+			CHECK(fsck("--strict w.img") == 0);
+		}
+		printf("%u writes\n", k - 2U);
+		CHECK(k > 6 && k < 100);
+
+		CHECK(sh("cp d.img w.img") == 0);
+		CHECK(fault("FAULT_PAGE", ROOT, "-y w.img", &hit) == (int)m &&
+		    hit);
+		CHECK(strstr(out, "could not be moved back") != NULL);
+		CHECK(fsck("--strict w.img") == 0);
+	}
 }
 
 /*
@@ -6552,6 +6645,7 @@ main(void)
 	test_meta_file(ADVFS_RSV_TAGDIR);
 	test_meta_file(ADVFS_RSV_LOG);
 	test_faults();
+	root_faults();
 	test_cut();
 	test_cut_shared();
 	test_cut_damaged();

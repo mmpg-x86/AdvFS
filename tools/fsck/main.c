@@ -348,14 +348,52 @@ drop_first(advfs_dom_t *dom, const advfs_check_opt_t *opt)
 	return changed ? D_LEFT : D_GO;
 }
 
+/*
+ * All is repaired, but the root directory is not where mkfs puts it.  Move it
+ * back, or a plain crash can look like a lost page later.  If that cannot be
+ * done, the domain is as good as before.
+ */
+static int
+root_back(advfs_dom_t *dom, const advfs_check_opt_t *opt, bool *moved)
+{
+	advfs_check_opt_t quiet = *opt;
+	advfs_check_res_t r;
+
+	quiet.out = fopen("/dev/null", "w");
+	if (quiet.out == NULL)
+		return EX_CLEAN;
+	quiet.move_root = true;
+	quiet.no_journal = false;
+	advfs_dom_discard(dom);
+	(void)advfs_dom_identify(dom);
+	advfs_dom_load(dom);
+	advfs_check(dom, &quiet, &r);
+	fclose(quiet.out);
+	if (r.root_to == 0 || r.fatal || r.unstable || r.nleft > 0 ||
+	    r.nfixed != 1U || advfs_dom_nio(dom) > 0) {
+		advfs_dom_discard(dom);
+		printf("The first page of the root directory is not where "
+		    "mkfs_advfs puts it, and could not be moved back.\n");
+		return EX_CLEAN;
+	}
+	if (write_out(dom, true) != EX_CLEAN)
+		return EX_OPER;
+	*moved = true;
+	printf("The first page of the root directory was moved from block %u "
+	    "to block %u, where mkfs_advfs puts it.  What was there is in "
+	    "block %u now, which is free.\n", r.root_from, r.root_to,
+	    r.root_old);
+	return EX_CLEAN;
+}
+
 static int
 run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict, bool drop)
 {
 	advfs_check_opt_t opt = { stdout, mode != M_CHECK, mode == M_ALL,
-	    verbose, false, NULL, NULL, false };
+	    verbose, false, NULL, NULL, false, false };
 	advfs_check_res_t r;
 	uint32_t jerr = 0, junk;
-	bool replayed, changed, dirty;
+	bool replayed, changed, dirty, moved = false;
 	enum drop first = D_STOP;
 	int ret;
 
@@ -492,7 +530,9 @@ run(advfs_dom_t *dom, enum mode mode, bool verbose, bool strict, bool drop)
 		    r.nleak_left);
 		return EX_LEFT;
 	}
-	if (r.nfixed == 0 && jerr == 0 && junk == 0) {
+	if (r.root_away && root_back(dom, &opt, &moved) != EX_CLEAN)
+		return EX_OPER;
+	if (r.nfixed == 0 && jerr == 0 && junk == 0 && !moved) {
 		printf("CLEAN: %s\n", replayed ?
 		    "the journal was replayed, nothing else to fix" :
 		    "nothing to fix");

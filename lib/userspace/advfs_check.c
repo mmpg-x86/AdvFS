@@ -7929,6 +7929,101 @@ round_init(struct ck *ck)
 	return true;
 }
 
+/* Give the root directory a copy of its first page at blk, which is free, and
+ * *old the contents that blk had */
+static int
+root_copy(struct ck *ck, advfs_file_t *f, uint32_t blk, uint32_t *old)
+{
+	const uint32_t from = f->map.run[0].blk;
+	uint8_t page[ADVFS_PGSZ];
+	advfs_run_t *run;
+	int rc;
+
+	bit_set(vol_st(ck, 1)->used, blk);
+	rc = blocks_alloc(ck, 1, 1, old);
+	/* The copy is made when all is written, and must not fail then.  It is
+	 * on the disk before the block is written. */
+	if (rc == ADVFS_E_OK)
+		rc = advfs_dom_read(ck->dom, 1, blk, page);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_dom_copy(ck->dom, 1, blk, *old, false);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_dom_read(ck->dom, 1, from, page);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_dom_write(ck->dom, 1, blk, page);
+	if (rc != ADVFS_E_OK)
+		return rc;
+
+	/* The page is a run of its own, and what is left of the first one */
+	run = calloc(f->map.nrun + 1U, sizeof(*run));
+	if (run == NULL)
+		return ADVFS_E_NOMEM;
+	memcpy(run + 1, f->map.run, f->map.nrun * sizeof(*run));
+	run[0] = run[1];
+	run[0].cnt = 1;
+	run[0].blk = blk;
+	run[1].page++;
+	run[1].blk++;
+	if (--run[1].cnt == 0)
+		memmove(run + 1, run + 2, (f->map.nrun - 1U) * sizeof(*run));
+	else
+		f->map.nrun++;
+	free(f->map.run);
+	f->map.run = run;
+	f->map.nrun_alloc = f->map.nrun;
+	rc = map_store(ck, f);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_sbm_modify(ck->dom, 1, blk, 1, true);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_sbm_modify(ck->dom, 1, from, 1, false);
+	if (rc == ADVFS_E_OK)
+		rc = advfs_sbm_modify(ck->dom, 1, *old, 1, false);
+	return rc;
+}
+
+/*
+ * After all is repaired, the first page of the root directory can be elsewhere
+ * than mkfs put it.  If a file gets that block and the machine stops before it
+ * is in the map, wrong_and_leaks() takes it for the lost page, and -p refuses.
+ * So opt->move_root puts the page back there.  This needs a run of its own: the
+ * block must be free on the disk, too, or a write that stops half way could
+ * leave the map with the old contents.  Those can still be of use, as -y had to
+ * give them up, so they go to another free block.
+ */
+static void
+root_home(struct ck *ck)
+{
+	const struct volst *s = vol_st(ck, 1);
+	advfs_check_res_t *res = ck->res;
+	uint32_t blk, old = 0;
+	advfs_file_t f;
+	int rc;
+
+	res->root_away = false;
+	if (!ck->opt->fix_all || ck->rfixed > 0 || ck->rerr > 0 ||
+	    ck->rleak > 0 || ck->res->fatal || ck->res->nio > 0 ||
+	    ck->incomplete || ck->keep_sizes || ck->nomem || ck->root_reused ||
+	    s == NULL || s->sbm == NULL || s->sbm_doubt || s->pad < 16U ||
+	    s->pad - 16U >= s->pgs)
+		return;
+	blk = s->pad - 16U;
+	if (bit_get(s->used, blk) || bit_get(s->sbm, blk) ||
+	    advfs_file_open(ck->dom, ADVFS_TAG_ROOT, &f) != ADVFS_E_OK)
+		return;
+	res->root_away = f.cell.vd == 1U && f.map.err == ADVFS_MAP_OK &&
+	    f.map.nrun > 0 && f.map.run[0].page == 0 &&
+	    f.map.run[0].vd == 1U && f.map.run[0].blk != ADVFS_XTNT_TERM;
+	if (res->root_away && ck->opt->move_root) {
+		res->root_from = f.map.run[0].blk;
+		advfs_dom_save(ck->dom);
+		rc = root_copy(ck, &f, blk, &old);
+		done(ck, rc, "moving the root directory");
+		res->root_to = rc == ADVFS_E_OK ? blk : 0;
+		res->root_old = old;
+	}
+	advfs_file_close(&f);
+}
+
 static void
 check_round(struct ck *ck)
 {
@@ -8016,6 +8111,7 @@ check_round(struct ck *ck)
 		ck->res->incomplete = ck->incomplete;
 	check_sbm(ck);
 	ck->hold = false;
+	root_home(ck);
 }
 
 /* What is only in the journal looks like damage until it is replayed */

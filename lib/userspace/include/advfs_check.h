@@ -28,6 +28,8 @@ typedef struct advfs_check_opt {
 	void		*arg;
 	bool		 drop_parts;	/* with fix_all: free what is left of a
 					 * file without its start */
+	bool		 move_root;	/* with fix_all, if root_away was set
+					 * and the repairs are written */
 } advfs_check_opt_t;
 
 typedef struct advfs_check_res {
@@ -56,6 +58,12 @@ typedef struct advfs_check_res {
 	bool		no_super;	/* or one that nobody can tell */
 	bool		 shared;	/* blocks had several owners */
 	bool		unstable;	/* repairs did not come to an end */
+	bool		 root_away;	/* the first page of the root directory
+					 * is not where mkfs puts it, but that
+					 * block is free */
+	uint32_t	root_from;	/* move_root moved it from here, */
+	uint32_t	root_to;	/* to there, or 0 if it did not, */
+	uint32_t	root_old;	/* and what was there to this block */
 	/* What there is */
 	uint32_t	nfiles, ndirs, nother;
 	uint64_t	nused, ntotal;	/* blocks */
