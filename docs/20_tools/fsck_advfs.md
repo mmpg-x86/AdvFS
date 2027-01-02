@@ -1549,7 +1549,9 @@ Frags and quotas (each line begins with `Fileset "<name>":`):
 | `the list of groups with free frags of <k> KB goes to page <p>, which ...`, `... ends at page <p>, but the fileset says <q>.`, `there are <n> free groups of frags, but the fileset says <m>.` | A list of groups is wrong. |
 | `<n> frags of the group at page <p> are not free, but no file has them.`, `the group of frags at page <p> has free ones, but is in no list.` | Leak. |
 | `the quota file of the users, tag <n>, does not exist.` (or `groups`) | A quota file is lost. |
-| `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right.  A deleted file that still had a user at the crash is counted, as the mount that frees it takes it off the quotas.  A deleted file whose last user was gone is not counted, and the index of a directory never is.  If it is not known what a counted one has, for example a directory with an index, the entries of its owners are not reported. |
+| `user <u> has <n> files with <b> blocks, but the quota file says ...` (or `group`) | Leak.  Normal after a crash; `quotacheck` repairs it.  Tru64 does not always count the blocks of the index of a directory, so both numbers are right.  A deleted file that still had a user at the crash is counted, as the mount that frees it takes it off the quotas.  A deleted file whose last user was gone is not counted, and the index of a directory never is.  If it is not known what a counted one has, see the next row. |
+| `user <u> has <n> files with at least <b> blocks, but the quota file says ...` (or `group`) | Leak.  It is not known what a deleted file of the owner has, for example a directory with an index or a file whose map cannot be read.  The number of files is known, and the least number of blocks.  The quota file has another number of files or fewer blocks. |
+| `the quota file says that user <u> has <b> blocks.  This can be too many, as it is not known what a deleted file has.` (or `group`) | A note, not a problem.  The quota file has more blocks than are known.  It can be right. |
 
 ### Writing the log: -p and -y
 
@@ -1660,15 +1662,18 @@ These leaks are repaired:
 - mcells that are in use but that no file has,
 - quota files: the numbers of files and blocks are set.  Limits are not changed.
   A deleted file is taken off them only if its deletion is finished.  One that
-  stays on the list stays counted.  If it is not known what it has, only
-  the files whose deletion is finished are taken off the entries of its owners,
+  stays on the list stays counted.  The number of files is always set.  If it
+  is not known what a file that stays has, the blocks in the entries of its
+  owners are only lowered by those of the files whose deletion is finished, and
+  never below the known ones,
 - deleted files, and ends cut off files, that still have blocks: the deletion is
   finished, as Tru64 does when it mounts the domain.
 
 These stay as leaks:
 
-- deletions of files with a fragment, of directories with an index, of index
-  files and of striped files.  Only Tru64 can finish them,
+- deletions of files with a fragment.  Tru64 and our kernel module finish them,
+- deletions of directories with an index, of index files and of striped files.
+  Only Tru64 can finish them,
 - deleted files of a fileset that cannot be found,
 - filesets that were being deleted, and their mcells,
 - leaks of fragments and of groups of fragments,

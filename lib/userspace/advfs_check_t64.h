@@ -72,7 +72,7 @@ struct t64_del {
 	advfs_cell_ref_t cell;		/* its primary mcell */
 	uint32_t	 uid, gid;
 	uint64_t	 blks;
-	bool		 unsure;	/* these are not known */
+	bool		 unsure;	/* it can have more */
 	bool		 gone;		/* the repair has finished it */
 };
 
@@ -86,8 +86,7 @@ struct t64_quota {
 	uint32_t	 id;		/* of the user or the group */
 	uint32_t	 files;
 	uint64_t	 blks;
-	uint32_t	 says_files;	/* the file now */
-	uint64_t	 says_blks;
+	uint64_t	 says_blks;	/* the file now */
 };
 
 void advfs_t64_problem(struct t64_ck *ck, enum t64_sev sev, const char *fmt,
@@ -96,6 +95,10 @@ void advfs_t64_problem(struct t64_ck *ck, enum t64_sev sev, const char *fmt,
 /* The same, with where in front of it */
 void advfs_t64_vproblem(struct t64_ck *ck, enum t64_sev sev, const char *where,
     const char *fmt, va_list ap) __attribute__((format(printf, 4, 0)));
+
+/* Whether one more line of this kind is shown, for those that are no problem of
+ * their own.  Each format at its own address is a kind. */
+bool advfs_t64_show(struct t64_ck *ck, const char *fmt);
 
 /* What each table is called */
 const char *advfs_t64_table_name(const struct t64_ck *ck,

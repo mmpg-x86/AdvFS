@@ -90,6 +90,12 @@ take such a file off the quotas only if they finish its deletion.  If the last
 user was gone (state `BSRA_INVALID`), its tag is free, the quotas do not count
 it, and only its storage is left to free.
 
+It is not always known how many blocks such a file has: it can be a directory
+with an index, which Tru64 does not always count, or its map cannot be read.  A
+file whose map cannot be read counts as a file without blocks.  The number of
+files and the least number of blocks are still checked and repaired.  If the
+quota file has more blocks than that, the check says that it can be too many.
+
 Free mcells and blocks are only given back if there is no other error.  This is
 stronger than the first plan, which asked only that no file has an unreadable
 map.
@@ -142,9 +148,11 @@ status is 4 (`meta_map()`, `rsvd_pages()` and `bmt_end_check()`):
 
 These stay as they are:
 
-- deletions of files with a fragment, of directories with an index, of index
-  files and of striped files.  Only Tru64 can finish them (`can_finish()`).
-  The quotas go on counting those that had a user,
+- deletions of files with a fragment.  `fsck_advfs` leaves them
+  (`can_finish()`), Tru64 and our kernel module finish them,
+- deletions of directories with an index, of index files and of striped files.
+  Only Tru64 can finish them,
+- the quotas go on counting those of these files that had a user,
 - deleted files of a fileset that cannot be found,
 - filesets that were being deleted, and their mcells,
 - leaks of fragments and of groups of fragments,
@@ -329,7 +337,7 @@ Measured on 2026-12-31.
 | VM tests [`tru64-crash`](../../tests/vm/tru64-crash.sh), [`tru64-names-crash`](../../tests/vm/tru64-names-crash.sh) and [`tru64-space`](../../tests/vm/tru64-space.sh), with `fsck_advfs -y` after each crash, on a mainline kernel with KASAN and lockdep | All three pass.  `tru64-crash`: 47 crashes, 0 volumes with safe repairs, 0 failures.  `tru64-names-crash`: 47 crashes with new names and further cuts of the log, 41 volumes with safe repairs, 0 failures.  `tru64-space`: 0 volumes with safe repairs, 0 failures. |
 | Long runs with random damage (seeds 301 to 303, 2,000 volumes each) | 4,049 of 6,000 volumes could be repaired (1,360, 1,339 and 1,350).  All three runs pass. |
 | Quotas of deleted files (`deleted_quotas()` in `test-repair.py`), versions 3 and 4, files with and without frags, owners 0, 7, 9, 100 and 3000, quotas right and wrong before | 48 repairs.  The test fails with the old program. |
-| Quotas of a user with a deleted directory that has an index (`unknown_quotas()`) | Nothing tells if Tru64 counted the index.  A wrong entry is not reported, and only the files whose deletion is finished are taken off it. |
+| Quotas of a user with a deleted directory that has an index (`unknown_quotas()`) | Nothing tells if Tru64 counted the index.  The number of files and the least number of blocks are checked and repaired.  More blocks than that are kept, and the check says that they can be too many. |
 | After the change for the quotas of deleted files: the 48 repaired volumes mounted in a VM, those of version 4 writable | The quotas are exact after the repair and after the mount. |
 | [`tru64-frags-crash`](../../tests/vm/tru64-frags-crash.sh) with seven seeds: 3647012502, 4160627770, 22, 101, 102, 7 and 2000007 | All seven pass.  Before this change about half of the runs failed.  The seed does not decide that, as the time of each crash differs, so one run that passes proves little. |
 | A volume that such a run left after a crash | `-p` and `-y` give the right quotas.  The program from before this change gives two wrong ones each time. |

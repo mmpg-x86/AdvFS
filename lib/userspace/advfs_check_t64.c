@@ -32,30 +32,36 @@ struct id {
 /* Messages                                                           */
 /* ------------------------------------------------------------------ */
 
-void
-advfs_t64_vproblem(struct t64_ck *ck, enum t64_sev sev, const char *where,
-    const char *fmt, va_list ap)
+/* Whether one more line of a kind is shown.  The format tells the kind. */
+bool
+advfs_t64_show(struct t64_ck *ck, const char *fmt)
 {
 	uint32_t i;
 
-	if (sev == LEAK)
-		ck->res->nleak++;
-	else
-		ck->res->nerr++;
-	ck->nsafe += sev == SAFE;
-	/* The format tells the kind */
 	for (i = 0; i < ck->nkinds && ck->kind[i] != fmt; i++)
 		continue;
 	if (i == ck->nkinds && i < MAX_KINDS) {
 		ck->kind[i] = fmt;
 		ck->nkinds++;
 	}
-	if (i < MAX_KINDS && ck->kindcnt[i]++ >= MAX_MSGS && !ck->verbose) {
-		if (ck->kindcnt[i] == MAX_MSGS + 1U)
-			fprintf(ck->out, "       ... more like this, -v shows "
-			    "all\n");
+	if (i == MAX_KINDS || ck->kindcnt[i]++ < MAX_MSGS || ck->verbose)
+		return true;
+	if (ck->kindcnt[i] == MAX_MSGS + 1U)
+		fprintf(ck->out, "       ... more like this, -v shows all\n");
+	return false;
+}
+
+void
+advfs_t64_vproblem(struct t64_ck *ck, enum t64_sev sev, const char *where,
+    const char *fmt, va_list ap)
+{
+	if (sev == LEAK)
+		ck->res->nleak++;
+	else
+		ck->res->nerr++;
+	ck->nsafe += sev == SAFE;
+	if (!advfs_t64_show(ck, fmt))
 		return;
-	}
 	fputs(sev == LEAK ? "[LEAK] " : "[ERR]  ", ck->out);
 	fputs(where, ck->out);
 	vfprintf(ck->out, fmt, ap);
