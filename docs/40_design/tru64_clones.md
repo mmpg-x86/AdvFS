@@ -261,8 +261,10 @@ In memory the clone gets the block first, and the original loses it after that.
 
 If the file in the clone is out of sync, all blocks get free, as on Tru64. The
 map of the clone can need one more mcell for the blocks. If there is none, the
-truncate does not fail: the file in the clone gets the mark in the same
-transaction, and its blocks get free. Tru64 does that too.
+truncate does not fail: the file in the clone gets the mark, and its blocks get
+free. Tru64 does that too. The mark has a transaction of its own, which is
+durable before the one that frees the first block begins, see [No
+space](#no-space).
 
 Tru64 needs its delete list for this, because its two halves
 are two transactions. Here both are in one, so a crash leaves each block with
@@ -285,6 +287,13 @@ or loses later change no quota, and neither does `fchown()` nor freeing it at th
 end. That also holds after a crash, as the mark is in the same transaction as the quota.
 
 When a program closes such a file, only its inode goes. Nothing is deleted.
+
+The clone can be deleted at the same time. So the transaction that takes the last
+name away looks itself, inside, whether the clone is still there and not marked as
+deleted. If it is not, the file must not get `deleteWithClone`, as nobody would
+free it then: the transaction ends without a change, and the file is deleted as
+one without a clone. `clone_sem`, held shared from that look to the end of the
+transaction, keeps the answer true.
 
 ### Swap files
 
@@ -314,6 +323,12 @@ over the lookup in both maps and the read (`bs_refpg_int()`,
    still does not have the page, and the state is the same, the data are right.
    If not, throw them away and start again. A mark that it is out of sync gives
    an error.
+
+Both sides use `map_sem`. The second look of a reader takes it after the wait for
+the I/O. The one who switches the map releases it before the write is sent, and
+before a block that the original gives up can be used again. Loading a pointer
+or a counter without the lock would not be enough. No sequence counter is needed,
+as the map of the clone only gets more pages.
 
 This is right because the clone always gets its page before anything else
 happens: before a write is sent, before a block is freed or moved, and before a
@@ -364,6 +379,11 @@ outside in:
 - `lock` is only taken with `memalloc_nofs_save()`, and reading a clone allocates
   memory in the same way. Freeing memory can evict a deleted inode, and that
   needs `lock` of the quota files and the frag file.
+- A hole in a quota file is filled before `lock` of the file that changes is taken.
+  Today `t64_fill_locked()` and `t64_chown()` do that under the `map_lock` of the
+  file. It needs `lock` of the quota file now, and only one `lock` is held at a
+  time. So both get the blocks for the quota files first, with a check in the
+  transaction that they are there, and start again if not.
 - The hooks come before `t64_txn_begin()` and before `map_lock`. Lockdep checks
   it, and a function that changes a page checks that it was done.
 - Writeback and the code of the log take none of the new locks and wait for no
@@ -374,7 +394,8 @@ outside in:
 
 If there is no block for a copy, the original goes on and the clone is damaged,
 as on Tru64. Otherwise a forgotten backup stops a server. But the module goes
-further than Tru64, so that no wrong contents can be read without an error:
+further than Tru64, so that no change that it makes itself can be read in the
+clone without an error:
 
 - The mark goes only to the file (`outOfSyncClone` in its attributes, in the mcell
   of the clone), not to the fileset. Tru64 also looks at the mark of each file,
@@ -384,6 +405,14 @@ further than Tru64, so that no wrong contents can be read without an error:
 - It is durable before the new data is written and before an old block can be used
   again. It takes the place of step 4, and step 5 waits for it. In step 6 the
   state in memory changes. It needs no block and no mcell, because the file is split already.
+- **Whoever sets a mark makes it durable before they release `lock`**, with a sync
+  of the log. That holds for each way to set it: no block for a copy, an old page
+  that cannot be read, a truncate without an mcell, and a split or a change in a
+  fileset that Tru64 has marked. With the mark in memory, nobody copies pages of
+  this file any more. So if the mark got lost in a power cut, a later write could
+  be on the disk, and the clone would show it without an error.
+- The state in memory changes before a block of the file can be used again, also
+  by the same transaction.
 - If not even the split is possible, the change fails with `ENOSPC`. Tru64 goes on
   and marks only the fileset. The split needs an mcell, and with no free block the
   BMT cannot grow, so on a full volume this can happen often.
@@ -399,16 +428,27 @@ when it found no space for a copy, and when the original changed while a deletio
 of the clone was waiting, which it then could not do (`hold_cloneset()`,
 `bs/bs_bitfile_sets.c:6332`). In both cases later changes of any file can show in
 the clone without a mark of that file. There is no way to find out which files
-that are. So each page that the clone would read from the original is in doubt,
-in shared files and in split ones:
+that are. Pages that the clone has itself can be wrong too: while the deletion was
+waiting, a page was changed without a copy, and that is only known in memory
+(`noClone`). After the file is opened again, a truncate gives the changed page to
+the clone, as it only looks at the mark of the file (`xfer_xtnts_to_clone()`,
+`bs/bs_delete.c:2401`). So no page of such a clone can be shown to be right.
 
-- Reading such a page gives an error. Pages that the clone has itself are right.
-  Today the module only warns when it mounts such a domain. With the option
-  `experimental`, which already stands for guesses, it reads them as today. This
-  is a change for reading, so it comes before the rest.
+The module does what Tru64 does:
+
+- A file with a mark of its own gives `EIO` for each page (`bs/bs_buffer2.c:1094`
+  and `:1366`).
+- All other files can be read. An error for a part of the pages would only look
+  safe, and would take away data that can be read today. There is no option for
+  it.
+- The mount prints a warning with the name of the clone. It says that files of it
+  may have newer data than at the time of the clone, and also newer sizes, owners,
+  times and attributes. Tru64 prints "do not continue to use this clone fileset"
+  (`bs/bs_bitfile_sets.c:3140`).
 - Writing to the original goes on, and the module keeps splitting and copying. If
   it splits a shared file, or changes a split file that does not have all pages,
-  the file in the clone gets its own mark.
+  the file in the clone gets its own mark. What the module writes never depends on
+  the mark of the fileset.
 
 ### A full volume
 
@@ -453,7 +493,9 @@ Tru64 (`bs_bfs_delete()`, `bs/bs_bitfile_sets.c:4379`, and
 2. For each entry in the tag directory of the clone: a split file gives its
    blocks and mcells back, a shared one only loses its entry. If the original
    has `deleteWithClone`, it gets the state deleted and goes on the delete list
-   in the same transaction.
+   in the same transaction. A file is split only if the mcell has the tag of the
+   clone's fileset and that of the file. The original of a shared one can be
+   deleted by now, and its mcell can belong to another file.
 3. The last transactions free the tag directory of the clone, take the clone off
    the list and out of the original fileset, and set the number of clones to 0.
 
@@ -492,9 +534,8 @@ request:
 | A half-deleted clone, until pull request 7 is in | Finishing it is not tested enough before |
 | A split file and its original that do not agree: `cloneCnt`, `maxClonePgs`. Found when the file is used | That file gives an error, the others go on |
 
-On a read-only mount, a file of a clone with blocks on the delete list gives an
-error for all of its data. That is in a pull request of its own, on the branch
-`kernel/tru64-clone-read`.
+On a read-only mount, a file of a clone gives an error for all of its data if it
+lacks a page that is on the delete list. This is built already.
 
 ## How it is checked
 
@@ -513,7 +554,10 @@ cuts with `dm-log-writes`. A full volume, full of data and then also without a f
 mcell. An old block that cannot be read, with `dm-dust`. Direct writes and
 writes of several threads to the same page. A build option makes the steps of a
 copy and of a read wait at each point between two of them, so that each order is
-seen. A direct read of the clone into a mapping of the same page of the original.
+seen. A power cut right after a write to a page of a file that has just got the
+mark, for each way to get it: after the mount the file gives an error, or its
+old contents. A direct read of the clone into a mapping of the same page of the
+original.
 All of it with lockdep and with little memory. xfstests on an original that has a
 clone.
 
@@ -542,9 +586,9 @@ Each is a pull request that leaves main working. Until the last one a domain
 with a clone stays read-only. Only a module that is built for tests can switch
 that off: it is an option of the build and not of the mount.
 
-1. Reading a fileset that Tru64 has marked as out of sync, see [No
-   space](#no-space). Rules in `check.py` and `fsck_advfs`, more cases in the generator, and the
-   checks of [what keeps a domain read-only](#what-keeps-a-domain-read-only).
+1. Rules in `check.py` and `fsck_advfs`, more cases in the generator, the text of
+   the [warning](#no-space) for a fileset that Tru64 has marked, and the checks of
+   [what keeps a domain read-only](#what-keeps-a-domain-read-only).
 2. Splitting a file, with a test that only changes attributes.
 3. Copying pages and permanent holes, the mark for files that are out of sync,
    swap files, with reads of the clone at the same time.
