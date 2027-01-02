@@ -144,6 +144,7 @@ struct held {
 	uint32_t	 num;		/* the new tag */
 	uint32_t	 vd, blk, cnt;
 	advfs_cell_ref_t cell;
+	bool		 by_name;	/* see old_tag() */
 };
 
 /* Pages that a file has lost when its extent map was repaired */
@@ -1276,7 +1277,7 @@ tag_forget(struct ck *ck, uint32_t num)
 
 /* Remember what a file has before its mcells get another tag, see held_lost() */
 static int
-held_add(struct ck *ck, uint32_t num, const advfs_map_t *map,
+held_add(struct ck *ck, uint32_t num, bool by_name, const advfs_map_t *map,
     const advfs_props_t *props)
 {
 	const uint32_t n = map->nrun + map->ncell + props->ncell;
@@ -1291,6 +1292,7 @@ held_add(struct ck *ck, uint32_t num, const advfs_map_t *map,
 	for (i = 0; i < n; i++) {
 		h = &p[ck->nheld];
 		h->num = num;
+		h->by_name = by_name;
 		if (i < map->nrun) {
 			if (map->run[i].blk == ADVFS_XTNT_TERM)
 				continue;
@@ -1324,6 +1326,22 @@ held_drop(struct ck *ck, uint32_t num, bool empty)
 	ck->nheld = n;
 }
 
+/* Whether a file that got the tag of its later mcells has some of these */
+static bool
+held_named(const struct ck *ck, const advfs_run_t *r)
+{
+	const struct held *h;
+	uint32_t i;
+
+	for (i = 0; i < ck->nheld; i++) {
+		h = &ck->held[i];
+		if (h->by_name && h->cnt > 0 && h->vd == r->vd &&
+		    h->blk < r->blk + r->cnt && r->blk < h->blk + h->cnt)
+			return true;
+	}
+	return false;
+}
+
 /* A file got a copy of blocks that it shared, and can have other mcells */
 static void
 held_renew(struct ck *ck, uint32_t num)
@@ -1331,6 +1349,7 @@ held_renew(struct ck *ck, uint32_t num)
 	advfs_props_t props;
 	advfs_file_t f;
 	uint32_t i;
+	bool by_name;
 	int rc;
 
 	for (i = 0; i < ck->nheld && ck->held[i].num != num; i++)
@@ -1339,8 +1358,9 @@ held_renew(struct ck *ck, uint32_t num)
 		return;
 	rc = advfs_props_load(ck->dom, &f, &props);
 	if (rc == ADVFS_E_OK) {
+		by_name = ck->held[i].by_name;
 		held_drop(ck, num, false);
-		rc = held_add(ck, num, &f.map, &props);
+		rc = held_add(ck, num, by_name, &f.map, &props);
 		advfs_props_free(&props);
 	}
 	if (rc == ADVFS_E_NOMEM)
@@ -5733,38 +5753,46 @@ tag_reached(struct ck *ck, const struct stray *x, struct stray *new)
 }
 
 /* Whether the map of x, no matter which tags it has, has pages behind the size
- * in the first mcell.  Then the rest can be of another file. */
+ * in the first mcell.  Then the rest can be of another file.  With blocks also
+ * whether some of its blocks are marked free or have another owner.  Then a
+ * page number in it can be wrong, and what is behind that at a wrong place. */
 static bool
-size_wrong(struct ck *ck, const struct stray *x)
+map_wrong(struct ck *ck, const struct stray *x, bool blocks)
 {
+	const struct volst *s;
 	const advfs_run_t *r;
 	advfs_file_t f;
 	advfs_map_t map;
 	bool wrong = false;
-	uint32_t i;
+	uint32_t i, b;
 
 	if (advfs_file_open_cell(ck->dom, &x->ref, &f) != ADVFS_E_OK)
 		return true;
 	memset(&map, 0, sizeof(map));
 	(void)advfs_map_load(ck->dom, ADVFS_RSV_BMT, &x->ref,
 	    ADVFS_MAP_ANY_TAG, &map);
-	for (i = 0; i < map.nrun; i++) {
+	for (i = 0; i < map.nrun && !wrong; i++) {
 		r = &map.run[i];
-		wrong = wrong || (r->blk != ADVFS_XTNT_TERM &&
-		    r->page >= file_end(&f));
+		if (r->blk == ADVFS_XTNT_TERM)
+			continue;
+		wrong = r->page >= file_end(&f);
+		s = blocks ? vol_st(ck, r->vd) : NULL;
+		for (b = r->blk; s != NULL && b < s->pgs &&
+		    b - r->blk < r->cnt && !wrong; b++)
+			wrong = bit_get(s->used, b) || (s->sbm != NULL &&
+			    !s->sbm_doubt && !bit_get(s->sbm, b));
 	}
 	advfs_map_free(&map);
 	advfs_file_close(&f);
 	return wrong;
 }
 
-/* Whether the mcells with the tag that name_tag() found can be those of another
- * file */
-static bool
-name_shared(struct ck *ck, const struct stray *x, struct stray *new)
-{
-	return tag_reached(ck, x, new) || size_wrong(ck, x);
-}
+/* What speaks against the tag that name_tag() found */
+enum doubt {
+	D_NONE,
+	D_TAGS,		/* the mcells disagree, and a name does not decide it */
+	D_FILE,		/* they can be of another file, or the map is wrong */
+};
 
 /* The tag with a name that is in the other mcells of a file.  If others have
  * the tag of the first one, but its map does not get to them, the tag is right
@@ -5772,14 +5800,13 @@ name_shared(struct ck *ck, const struct stray *x, struct stray *new)
  * and to none of another file.  If not, x gets the tag, but with *doubt: the map
  * would be cut there, and what it has behind that would become free. */
 static bool
-name_tag(struct ck *ck, struct stray *x, bool *doubt)
+name_tag(struct ck *ck, struct stray *x, enum doubt *doubt)
 {
 	const uint32_t rest = tag_rest(ck, x);
 	struct later l = { .x = *x };
 	struct stray new = *x;
 
-	*doubt = false;
-
+	*doubt = D_NONE;
 	if (rest > 0) {
 		(void)later_cells(ck, x, later_count, &l);
 		if (l.cnt < rest)
@@ -5790,24 +5817,31 @@ name_tag(struct ck *ck, struct stray *x, bool *doubt)
 	l.cnt = 0;
 	l.num = new.num;
 	l.seq = new.seq;
-	*doubt = later_cells(ck, x, later_other, &l) ||
-	    l.cnt < tag_rest(ck, &new) || name_shared(ck, x, &new);
+	if (tag_reached(ck, x, &new) || map_wrong(ck, x, false))
+		*doubt = D_FILE;
+	else if (later_cells(ck, x, later_other, &l) ||
+	    l.cnt < tag_rest(ck, &new))
+		*doubt = D_TAGS;
+	else if (map_wrong(ck, x, true))
+		*doubt = D_FILE;
 	*x = new;
 	return true;
 }
 
 /* The tag that a file had: that of its first mcell, or if this is damaged that
  * of a later one.  One with a name is better than one without.  With a new tag
- * the later ones would no longer be a part of it. */
+ * the later ones would no longer be a part of it.  by_name: its first mcell has
+ * another one, and the name decides it. */
 static bool
-old_tag(struct ck *ck, struct stray *x)
+old_tag(struct ck *ck, struct stray *x, bool *by_name)
 {
 	const bool own = own_tag(ck, x);
 	struct stray new = *x;
-	bool doubt;
+	enum doubt doubt;
 
-	if (!(own && tag_named(ck, x)) && name_tag(ck, &new, &doubt) &&
-	    !doubt) {
+	*by_name = !(own && tag_named(ck, x)) && name_tag(ck, &new, &doubt) &&
+	    doubt == D_NONE;
+	if (*by_name) {
 		*x = new;
 		return true;
 	}
@@ -5857,9 +5891,10 @@ file_adopt(struct ck *ck, const struct stray *x)
 	advfs_file_t f;
 	uint32_t num;
 	uint16_t seq = 0;
+	bool by_name;
 	int rc;
 
-	if (old_tag(ck, &old)) {
+	if (old_tag(ck, &old, &by_name)) {
 		num = old.num;
 		seq = (uint16_t)old.seq;
 		if (num != x->num || seq != x->seq)
@@ -5883,7 +5918,8 @@ file_adopt(struct ck *ck, const struct stray *x)
 	    all.err == ADVFS_MAP_IO))
 		rc = ADVFS_E_IO;
 	if (rc == ADVFS_E_OK)
-		rc = held_add(ck, num, &f.map, &props);
+		rc = held_add(ck, num, by_name, by_name ? &all : &f.map,
+		    &props);
 	/* The first mcell is in both lists */
 	if (rc == ADVFS_E_OK)
 		rc = cells_retag(ck, all.cell, all.ncell, x->num, num, seq);
@@ -5980,7 +6016,8 @@ check_lost_file(struct ck *ck, uint32_t num)
 	    .ref = t->home };
 	struct stray old = first;
 	advfs_file_t f;
-	bool gone = cell_claimed(ck, &t->home), ours = false, doubt;
+	bool gone = cell_claimed(ck, &t->home), ours = false;
+	enum doubt doubt;
 	const struct stray *x = stray_find(ck, num, t->home_seq);
 	const bool named = !gone && ((x != NULL && x->named) ||
 	    has_home_name(ck, num));
@@ -6015,7 +6052,7 @@ check_lost_file(struct ck *ck, uint32_t num)
 	}
 	/* The first mcell can have a wrong tag that is free by chance */
 	if (!t->lost && !ours && !named && name_tag(ck, &old, &doubt)) {
-		if (doubt) {
+		if (doubt != D_NONE) {
 			file_doubt(ck, &first, &old);
 			ck->res->fatal = ck->opt->fix_all;
 		} else if (prob(ck, RISK, "volume %u: mcell %u.%u has a "
@@ -6124,13 +6161,13 @@ static bool
 check_stray_file(struct ck *ck, struct stray *x)
 {
 	struct stray new = *x;
+	enum doubt doubt;
 	uint32_t num;
-	bool doubt;
 
 	if (!stray_gone(ck, x) || x->gone)
 		return false;
 	if (!(own_tag(ck, x) && tag_named(ck, x)) &&
-	    name_tag(ck, &new, &doubt) && name_shared(ck, x, &new)) {
+	    name_tag(ck, &new, &doubt) && doubt == D_FILE) {
 		file_doubt(ck, x, &new);
 		return true;
 	}
@@ -6395,6 +6432,15 @@ dup_run(struct ck *ck, advfs_file_t *f, uint32_t r, uint8_t *seen)
 		clash = clash || kind != DUP_NONE;
 		need += kind == DUP_FILE;
 		zeros += kind == DUP_META;
+	}
+	/* Then one of the two maps is wrong, and a copy would hide that */
+	if (clash && held_named(ck, &x)) {
+		(void)prob(ck, NOFIX, "tag %u: some of the blocks %u-%u at "
+		    "page %u have another owner, and one of the two files got "
+		    "its tag back", f->tag.num, x.blk, x.blk + x.cnt - 1U,
+		    x.page);
+		ck->res->fatal = ck->opt->fix_all;
+		clash = false;
 	}
 	if (clash && f->map.err == ADVFS_MAP_OK && !blocks_left(s, need)) {
 		/* The leaks can be enough for the next round */
@@ -8708,6 +8754,8 @@ check_round(struct ck *ck)
 		return;
 	}
 	check_dups(ck);
+	if (ck->res->fatal)
+		return;
 	/* A repair of a directory could write to a block of another file */
 	ck->hold = ck->doubt || ck->crowded || ck->mixed;
 	check_tree(ck);

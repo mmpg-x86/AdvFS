@@ -5887,8 +5887,7 @@ test_named_cells(bool deleted)
  *	   right, and the map leads to the mcells of another file.
  *	7  as 4, and the last one has the tag of another file.  With its name the
  *	   file would be cut there, and the blocks of that mcell would be freed.
- *	8  as 4, and the map leads to a block that is marked free.  With its name
- *	   the right one would be freed.
+ *	8  as 4, and the map leads to a block that is marked free.
  *	9  as 4, and a page number is wrong, so that the map ends there.
  *	10 the same as 0, and the second one has another sequence number, too.
  *	11 as 2, with another sequence number in both, and a third one has the
@@ -6099,9 +6098,7 @@ test_part_tags(void)
 		if (k >= 8) {
 			CHECK(sh("cp d.img d2.img") == 0);
 			CHECK(fsck("-y d.img") == 4);
-			CHECK(k != 8 || strstr(out, "tag 10: blocks 2050-2050 "
-			    "of volume 1, for its page ") != NULL);
-			CHECK(strstr(out, k == 9 ? "can be of another file" :
+			CHECK(strstr(out, k < 10 ? "can be of another file" :
 			    k == 13 ? " was of a file that got its tag back, "
 			    "and would be freed" : "So all of this is undone")
 			    != NULL);
@@ -6441,6 +6438,133 @@ test_lost_shared(void)
 			CHECK(strstr(out, "have tag 11, and some of its mcells "
 			    "can be of another file") != NULL);
 			CHECK(sh("cmp d.img w.img") == 0);
+		}
+	}
+}
+
+/*
+ * The first mcell of a file has a tag that is free, and a page number in the
+ * last mcell of its map is one too small, so that a page is at the place of a
+ * hole and the map gets to one block more.  The file gets its tag back only
+ * without the second damage.
+ *	0  the page number is right
+ *	1  that block is free
+ *	2  another file has it
+ *	3  the page number is right, but a third file has one of its blocks.
+ *	   That one has lost its tag, too, and gets it back first.
+ *	4  the same with a file without a name, which gets its tag back later
+ */
+static void
+test_lost_shifted(void)
+{
+	static const uint32_t pages[2] = { 3, 3 };
+	static const char *const names[] = { "one", "two", "three" };
+	static const uint32_t tags[] = { 10, 11, 12 };
+	const char *want;
+	uint32_t last;
+	advfs_extent_rec_t *xr;
+	advfs_tag_record_t rec;
+	advfs_xtra_xt_t *xx;
+	advfs_bmt_page_t pg, bpg;
+	advfs_dom_t dom;
+	uint32_t k, i;
+	int rc;
+
+	for (k = 0; k < 5; k++) {
+		last = k == 4 ? 50 : 12;
+		want = k == 4 ? "and one of the two files got its tag back" :
+		    "have tag 11, and some of its mcells can be of another "
+		    "file";
+		printf("== a lost file with a wrong page number, %u\n", k);
+		CHECK(sh("cp clean.img d.img") == 0);
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = add_file(&dom, 0, 10, S_IFREG | 0644U, 4, "one\n", true);
+		rc |= add_file(&dom, 1, 11, S_IFREG | 0644U, 40 * ADVFS_PGSZ,
+		    "", true);
+		rc |= add_file(&dom, 2, last, S_IFREG | 0644U, 6, "three\n",
+		    true);
+		rc |= add_names(&dom, names, tags, k == 4 ? 2 : 3);
+		rc |= advfs_sbm_modify(&dom, 1, BLK + 11U, 1, false);
+		rc |= make_long(&dom, 1, 11, pages);
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		xr = advfs_rec_find(&pg.bsMCA[0], ADVFS_BSR_XTNTS, sizeof(*xr),
+		    NULL);
+		CHECK(xr != NULL);
+		if (xr == NULL)
+			return;
+		/* Page 36 is a hole */
+		rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &bpg);
+		xx = advfs_rec_find(&bpg.bsMCA[2U + LONG_CELLS],
+		    ADVFS_BSR_XTRA_XTNTS, sizeof(*xx), NULL);
+		CHECK(xx != NULL);
+		if (xx == NULL)
+			return;
+		CHECK(ADVFS_R32(xx->bsXA[4].bfPage) == 36);
+		xx->bsXA[4].vdBlk = ADVFS_W32(ADVFS_PERM_HOLE_START);
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &bpg);
+		rc |= advfs_sbm_modify(&dom, 1, LONG + 72U, 1, false);
+		/* The block behind that of page 37 */
+		if (k == 2) {
+			rc |= advfs_sbm_modify(&dom, 1,
+			    ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk), 1, false);
+			rc |= advfs_sbm_modify(&dom, 1, LONG + 75U, 1, true);
+			rc |= advfs_dom_copy(&dom, 1,
+			    ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk), LONG + 75U,
+			    false);
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(LONG + 75U);
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE,
+			    &pg);
+		}
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		if (k < 4) {
+			CHECK(fsck("-p d.img") <= 1);
+			CHECK(fsck("--strict d.img") == 0);
+		}
+
+		CHECK(open_dom(&dom, "d.img") == ADVFS_E_OK);
+		rc = advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		pg.bsMCA[1].tag.num = ADVFS_W32(40);
+		if (k >= 3) {
+			xr = advfs_rec_find(&pg.bsMCA[2], ADVFS_BSR_XTNTS,
+			    sizeof(*xr), NULL);
+			CHECK(xr != NULL);
+			if (xr == NULL)
+				return;
+			rc |= advfs_sbm_modify(&dom, 1,
+			    ADVFS_R32(xr->firstXtnt.bsXA[0].vdBlk), 1, false);
+			/* With a block of its own in front of that */
+			rc |= advfs_sbm_modify(&dom, 1, LONG + 77U, 1, true);
+			xr->firstXtnt.bsXA[0].vdBlk = ADVFS_W32(LONG + 77U);
+			CHECK(ADVFS_R32(xr->firstXtnt.bsXA[1].bfPage) == 1);
+			xr->firstXtnt.bsXA[1].bfPage = ADVFS_W32(2);
+		}
+		rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, PAGE, &pg);
+		if (k == 1 || k == 2) {
+			rc |= advfs_rsv_read(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+			xx = advfs_rec_find(&pg.bsMCA[3U + LONG_CELLS],
+			    ADVFS_BSR_XTRA_XTNTS, sizeof(*xx), NULL);
+			CHECK(xx != NULL);
+			if (xx == NULL)
+				return;
+			CHECK(ADVFS_R32(xx->bsXA[0].bfPage) == 37);
+			xx->bsXA[0].bfPage = ADVFS_W32(36);
+			rc |= advfs_rsv_write(&dom, 1, ADVFS_RSV_BMT, 3, &pg);
+		}
+		memset(&rec, 0, sizeof(rec));
+		rc |= advfs_tag_write(&dom, 11, &rec);
+		if (k >= 3)
+			rc |= advfs_tag_write(&dom, last, &rec);
+		rc |= advfs_tag_relink(&dom, true);
+		CHECK(rc == ADVFS_E_OK && advfs_dom_commit(&dom) == ADVFS_E_OK);
+		advfs_dom_close(&dom);
+		CHECK(sh("cp d.img w.img") == 0);
+		for (i = 0; i < 2; i++) {
+			CHECK(fsck("-y w.img") == (k > 0 ? 4 :
+			    i == 0 ? 1 : 0));
+			CHECK(k == 0 || strstr(out, want) != NULL);
+			CHECK(k == 0 || sh("cmp d.img w.img") == 0);
 		}
 	}
 }
@@ -7475,6 +7599,7 @@ main(void)
 	test_lost_name();
 	test_part_tags();
 	test_lost_shared();
+	test_lost_shifted();
 	test_lost_empty();
 	test_two_lost();
 	test_part_dir(0);
