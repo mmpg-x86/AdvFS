@@ -884,11 +884,33 @@ This is also so on a volume that an older `-y` has repaired and where the block
 was left as used.  There one run of `-y` is needed.  After that `-p` has nothing
 to do.
 
-One exception: after a repair the root directory can have its page elsewhere
-for good, and the module can then give this block to a file.  If another file
-has the block when `fsck_advfs` starts, this rule does not count in that
-run.  So after an ordinary crash, `-p` can free the block of a file that was
-deleted while it was open.
+`-y` first writes all repairs.  Then, if nothing is left to repair, it moves
+the first page of the root directory back to the block where `mkfs_advfs` puts
+it, if that block is free.  This is a second write.  If it stops half way, the
+directory is at one of both places: run `-y` again.  The old contents of that
+block are copied to another free block.  The message is:
+
+```
+The first page of the root directory was moved from block <a> to block <b>, where mkfs_advfs puts it.  What was there is in block <c> now, which is free.
+```
+
+So names in the old contents can still be looked at with
+`advfsdb <volume> block <c>`, until something is written there.  Without the
+move, a new file could get block `<b>`.  A crash before that block is in the map
+of the file would then make `-p` exit with 4.  The move happens once.  It is
+also done on a volume that an older `-y` has left like that.  `-y` then exits
+with 1.
+
+If the block cannot be read, or there is no free block for the copy, the
+directory stays where it is.  The exit status does not change because of that.
+The message is then `The first page of the root directory is not where
+mkfs_advfs puts it, and could not be moved back.`
+
+Limit: if another file has the block, the root directory stays elsewhere.  If
+another file has it when `fsck_advfs` starts, the rule above does not count in
+that run.  So after an ordinary crash, `-p` can free the block of a file that
+was deleted while it was open.  If that file is deleted later, a crash can make
+one run of `-y` necessary.
 
 Other blocks set aside that are marked as used and that nothing uses count as
 blocks without an owner here if others of them are marked free, although they
@@ -921,7 +943,9 @@ With `-y` these lines are all printed.  `-n` prints only 20 of one kind without
 
 `-y` does not write over these blocks when it frees them.  But they are free
 then: later writes can, and so can `-y` itself if it needs new blocks, for
-example for `lost+found`.
+example for `lost+found` or for the copy of the block where the root directory
+is moved back to.  That block itself gets the page of the root directory, after
+its contents are copied.
 
 Without blocks that have no owner, or without one of the three cases, `-p`
 repairs as before.  It then also closes the hole of a directory.
@@ -954,6 +978,10 @@ same is so for a journal that `-y` gives up.  If the repairs of the first check
 cannot be made again, the message is `the journal was replayed, but the repairs
 cannot be made again; run fsck again`, and the exit status is 8.  This also
 happens if a read fails after the first step.
+
+After these steps, `-y` can move the first page of the root directory
+[back to its block](#blocks-marked-free-and-blocks-that-nothing-uses), in one
+more write.
 
 Limit: if blocks had several owners, everything is written in one step, because
 the replay alone could write to a block of a file.  If that step is
