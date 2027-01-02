@@ -47,7 +47,7 @@ mounts() { # label, module tree, tools tree, sizes
 		# After what was changed comes the reason
 		why=$(grep -aE 'BUG:|WARNING:|KASAN|UBSAN|Oops|circular|fsck|mount|hang|died|protection' "$f" |
 		    grep -av '^base ' | head -n 1 |
-		    sed -E 's/^\[[^]]*\] *//; s/0x[0-9a-f]+|[0-9]{3,}/N/g' | cut -c1-200)
+		    sed -E 's/^\[[^]]*\] *//; s/CPU#[0-9]+/CPU/; s/0x[0-9a-f]+|[0-9]{3,}/N/g' | cut -c1-200)
 		f=${f%.txt}
 		mkdir -p "$f.bug" && mv "$f".{txt,patch,img} "$f.bug/" 2>/dev/null
 		bug "$1-$(sed 's/.*-\(report\|crash\|hang\|differs\).*/\1/' <<< "$f")-${why:-unknown}" \

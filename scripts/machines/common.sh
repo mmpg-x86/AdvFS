@@ -183,7 +183,7 @@ injected_oom() { # folder of a test
 # The first real line that the kernel has reported, without what changes each time
 kernel_line() {
 	grep -avE 'Call Trace:' "$1" | head -n 1 | tr -d '\r' |
-	    sed -E 's/^\[[^]]*\]( *\[[^]]*\])? *//; s/0x[0-9a-f]+/N/g; s/(CPU|PID|pid): *[0-9]+/\1/g; s/[0-9]{3,}/N/g; s/ +/ /g'
+	    sed -E 's/^\[[^]]*\]( *\[[^]]*\])? *//; s/0x[0-9a-f]+/N/g; s/(CPU|PID|pid)(: *|#)[0-9]+/\1/g; s/[0-9]{3,}/N/g; s/ +/ /g'
 }
 
 # triage <results> <label> <command>: a bug for each test that is not right. Prints how many.
