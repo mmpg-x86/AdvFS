@@ -3,6 +3,7 @@
 """dbcuts.py -- lose the power under a database, and check that nothing is lost
 
 dbcuts.py <pg|mysql> <v4|v5|t64|ext4|xfs> <seconds> <seed> [direct] [unsynced]
+dbcuts.py size <v4|v5|t64|ext4|xfs> <seconds> <seed>
 
 The disk is in memory (null_blk) and has a write cache that is lost with the power. In each
 round clients change tables, and write down what the database has confirmed. Then the disk
@@ -19,7 +20,8 @@ file with the next commit of their log, so they have the files anyway. AdvFS sto
 the inode is written, up to 30 seconds later, and after a power cut they are empty. Then
 nothing repairs a page that was written in part. A filesystem may do that, so dblwr-sync.so
 from scripts/machines/db.sh syncs them. "direct" takes only O_DIRECT, and "unsynced" leaves
-MySQL as it is.
+MySQL as it is. "size" needs no database. It shows after how many seconds a new file is there
+that was written like these, and fails if it ever is not.
 
 The filesystem is on a dm-linear device. null_blk alone would not do: when its power goes, the
 block layer first tells the filesystem on it to write everything, and only then the cache is
@@ -232,6 +234,60 @@ def kernel():
     hits = [l for l in log.splitlines() if BUGS.search(l)]
     if hits:
         raise Bad("kernel: " + "\n".join(hits[:10]))
+
+# ---- a new file that nobody syncs
+
+def sizes():
+    def write(path, c):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_DIRECT, 0o644)
+        buf = mmap.mmap(-1, 1 << 20)
+        buf[:] = c * (1 << 20)
+        for i in range(4):
+            if os.pwritev(fd, [buf], i << 20) != 1 << 20:
+                raise Bad(f"short write to {path}")
+        os.close(fd)
+    lost = 0
+    for wait in (0, 1, 6, 45):
+        new_disk()
+        make()
+        mount()
+        write(f"{M}/old", b"\0")
+        run("sync")
+        log = os.open(f"{M}/log", os.O_RDWR | os.O_CREAT, 0o644)
+        write(f"{M}/old", b"o")
+        write(f"{M}/new", b"n")
+        end, n = time.time() + wait, 0
+        while n == 0 or time.time() < end:
+            os.write(log, b"l" * 512)
+            os.fsync(log)
+            n += 1
+            time.sleep(0.05)
+        cut()
+        os.close(log)
+        umount()
+        disconnect()
+        connect()
+        mount()
+        res = []
+        for name, size in (("old", 4 << 20), ("new", 4 << 20), ("log", n * 512)):
+            data = open(f"{M}/{name}", "rb").read() if os.path.exists(f"{M}/{name}") else b""
+            good = data.count(name[:1].encode())
+            res.append(f"{name} " + ("right" if good == len(data) == size else f"{good} of {size} bytes, size {len(data)}"))
+            if name == "log" and good != size:
+                raise Bad("synced data are lost: " + ", ".join(res))
+            lost += good != size
+        out(f"cut after {wait} s, {n} syncs of log: " + ", ".join(res))
+        umount()
+        disconnect()
+    out("all files are right" if not lost else f"{lost} times a file without a sync was not there")
+    sys.exit(bool(lost))
+
+if DB == "size":
+    try:
+        sizes()
+    except Bad as e:
+        out("FAIL:", e)
+        sys.exit(1)
 
 # ---- the databases
 

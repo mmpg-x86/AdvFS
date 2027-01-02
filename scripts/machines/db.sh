@@ -6,6 +6,7 @@
 #
 # what is one of
 #   cuts-pg, cuts-mysql     load and power cuts until the time is over; arguments of dbcuts.py
+#   cuts-size               power cuts after a new file was written without a sync
 #   pg-regress, pg-isolation  arguments: how often
 #   pg-tap                  arguments: folders of PostgreSQL that have such tests
 #   mysql                   arguments of mysql-test-run, such as --suite=innodb
@@ -26,7 +27,7 @@ while getopts t:o:s:S: o; do
 	esac
 done
 shift $((OPTIND - 1))
-[ $# -ge 5 ] || { sed -n '3,16s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+[ $# -ge 5 ] || { sed -n '3,17s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 WHAT=$1 FS=$2 KERNEL=$3 KO=$4 TOOLS=$5
 shift 5
 OUT=${OUT:-$DATA/results/databases/$(date +%m%d-%H%M%S)-$FS-$WHAT}
